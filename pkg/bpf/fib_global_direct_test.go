@@ -295,6 +295,10 @@ var (
 	}
 )
 
+// multipathFlows is the number of flows per family to the two-path routes; the
+// kernel's multipath hash key is random per boot, so they all take one path with odds 2^-31.
+const multipathFlows = 32
+
 // globalCases are the lookups of the global VRF on the ingress port.
 func (e *fibEqEnv) globalCases(t *testing.T) ([]fibEqCase, []probeCase) {
 	const dt4, dt6 = "fc00:d4::1", "fc00:d6::1"
@@ -303,7 +307,7 @@ func (e *fibEqEnv) globalCases(t *testing.T) ([]fibEqCase, []probeCase) {
 	for _, dst := range globalV4Dsts {
 		cs = append(cs, dt4Case(t, dt4, "198.51.100.7", dst, e.in), gtp4eCase(t, dst, e.in))
 	}
-	for i := 1; i <= 8; i++ { // multipath: the hash takes source and destination
+	for i := 1; i <= multipathFlows; i++ { // multipath: the hash takes source and destination
 		cs = append(cs, dt4Case(t, dt4, fmt.Sprintf("198.51.100.%d", 10+i), fmt.Sprintf("10.95.0.%d", i), e.in),
 			gtp4eCase(t, fmt.Sprintf("10.95.0.%d", i), e.in))
 	}
@@ -311,7 +315,7 @@ func (e *fibEqEnv) globalCases(t *testing.T) ([]fibEqCase, []probeCase) {
 		cs = append(cs, dt6Case(t, dt6, "2001:db8:6::1", dst, e.in))
 		ps = append(ps, probeCase{"2001:db8:6::1", dst, e.in})
 	}
-	for i := 1; i <= 8; i++ {
+	for i := 1; i <= multipathFlows; i++ {
 		src, dst := fmt.Sprintf("2001:db8:6::%x", 0x10+i), fmt.Sprintf("fc00:e10::%x", i)
 		cs = append(cs, dt6Case(t, dt6, src, dst, e.in))
 		ps = append(ps, probeCase{src, dst, e.in})
@@ -439,7 +443,7 @@ func TestFibGlobalDirectMatchesFullLookup(t *testing.T) {
 			checkSameProbe(t, h, probes)
 			// The multipath flows do spread over both paths.
 			outs := map[uint32]bool{}
-			for i := 1; i <= 8; i++ {
+			for i := 1; i <= multipathFlows; i++ {
 				_, ifx, _ := h.probe(probeCase{fmt.Sprintf("2001:db8:6::%x", 0x10+i), fmt.Sprintf("fc00:e10::%x", i), e.in})
 				outs[ifx] = true
 			}
