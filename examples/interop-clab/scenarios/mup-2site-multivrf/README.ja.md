@@ -70,9 +70,12 @@ mup-2site を参照)。
 `test.sh` は最初に、検査に使う道具が alpine のノードにあることを確かめます。
 dn-a / dn-b の tcpdump と gnb-a / gnb-b の python3 です。ノードは起動時に
 `apk add` でこれらを取得し、失敗すると最大 5 回まで繰り返し、出力を
-`/tmp/apk.log` に残します。それでも道具が無いノードは start script をエラーで
-終えますが、containerlab はそのまま deploy を続けるので、test がこの確認で
-失敗し、そのノードの `/tmp/apk.log` を表示します。
+`/tmp/apk.log` に残します。取得は eth1 にアドレスを付ける前に行います。Docker
+の内蔵 DNS は container の中から問い合わせを転送するので、resolver が DN の
+subnet の中にある runner (AWS の VPC resolver `10.0.0.2`) では、DN の eth1 が
+問い合わせを mup-pe へ送ってしまうためです。それでも道具が無いノードは
+start script をエラーで終えますが、containerlab はそのまま deploy を続けるので、
+test がこの確認で失敗し、そのノードの `/tmp/apk.log` を表示します。
 
 次に control plane を検証します。mup-gw が VPN ごとの DSD を 2 本とも apply
 したこと (`65100:21` と `65100:22` のそれぞれで、最後の DSD の log 行が withdraw

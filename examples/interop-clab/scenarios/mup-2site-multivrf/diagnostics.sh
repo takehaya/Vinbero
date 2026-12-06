@@ -41,10 +41,17 @@ done
 for site in gnb-a gnb-b dn-a dn-b core; do
     node="$P-$site"
     run docker inspect --format 'image={{.Image}} state={{.State.Status}} pid={{.State.Pid}}' "$node"
-    # The test tools are fetched by apk in the node's start script.
+    # The test tools are fetched by apk in the node's start script; the
+    # resolver it used is on the ExtServers line of resolv.conf.
     case $site in
-        gnb-*) run docker exec "$node" sh -c 'command -v python3'; run docker exec "$node" cat /tmp/apk.log ;;
-        dn-*) run docker exec "$node" sh -c 'command -v tcpdump'; run docker exec "$node" cat /tmp/apk.log ;;
+        gnb-*) run docker exec "$node" sh -c 'command -v python3' ;;
+        dn-*) run docker exec "$node" sh -c 'command -v tcpdump' ;;
+    esac
+    case $site in
+        gnb-*|dn-*)
+            run docker exec "$node" cat /tmp/apk.log
+            run docker exec "$node" cat /etc/resolv.conf
+            ;;
     esac
     run docker exec "$node" ip address show
     run docker exec "$node" ip route show

@@ -72,9 +72,13 @@ here; see mup-2site for the full bidirectional path):
 `test.sh` first checks that the alpine nodes have the tools the checks run
 with: tcpdump on dn-a / dn-b and python3 on gnb-a / gnb-b. The nodes fetch
 them with `apk add` at boot, retried up to five times, with the output kept
-in `/tmp/apk.log`. A node that still lacks its tool ends its start script
-with an error, but containerlab goes on with the deploy, so the test fails
-at this check and prints the node's `/tmp/apk.log`.
+in `/tmp/apk.log`. The fetch runs before eth1 gets its address: Docker's
+embedded DNS forwards lookups from inside the container, and on a runner
+whose resolver is inside the DN subnet (an AWS VPC resolver at `10.0.0.2`)
+the DN's eth1 would take them to mup-pe. A node that still lacks its tool
+ends its start script with an error, but containerlab goes on with the
+deploy, so the test fails at this check and prints the node's
+`/tmp/apk.log`.
 
 It then asserts the control plane: mup-gw applied both per-VPN DSDs (for
 each of `65100:21` and `65100:22`, the latest DSD log line is an apply, not a
