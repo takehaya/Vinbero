@@ -3,7 +3,7 @@
 #
 # Sends uplink GTP-U/IPv4 toward the N3 endpoint (mup-gw) and receives the
 # downlink GTP-U the access gateway's End.M.GTP4.E emits. python3 (stdlib
-# send_gtpu.py) + tcpdump are installed at boot.
+# send_gtpu.py and check_gtpu.py) + tcpdump are installed at boot.
 #
 #   eth1  gNB <-> mup-gw  N3  172.16.0.0/24  (gNB = .1, mup-gw = .254)
 set -u
