@@ -1132,6 +1132,10 @@ func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunct
 		aux = bpf.NewSidAuxL2(uint16(sidFunc.BdId), bridgeIfindex)
 
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP4_E:
+		argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP4_E", 9, true)
+		if err != nil {
+			return nil, nil, err
+		}
 		// Exactly one source of the GTP-U outer IPv4 source: the static
 		// gtp_v4_src_addr, or extraction from the outer IPv6 SA at
 		// gtp_v4_src_position (RFC 9433 §6.6). Presence-checked (not zero-
@@ -1149,20 +1153,30 @@ func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunct
 			if pos > 96 {
 				return nil, nil, fmt.Errorf("gtp_v4_src_position %d out of range (0..96)", pos)
 			}
-			aux = bpf.NewSidAuxGtp4e(uint8(sidFunc.ArgsOffset), [4]uint8{}, true, uint8(pos))
+			aux = bpf.NewSidAuxGtp4e(argsOffset, [4]uint8{}, true, uint8(pos))
 		} else {
 			gtpV4Src, err := bpf.ParseIPv4Optional(sidFunc.GtpV4SrcAddr)
 			if err != nil {
 				return nil, nil, err
 			}
-			aux = bpf.NewSidAuxGtp4e(uint8(sidFunc.ArgsOffset), gtpV4Src, false, 0)
+			aux = bpf.NewSidAuxGtp4e(argsOffset, gtpV4Src, false, 0)
 		}
 
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI:
-		aux = bpf.NewSidAuxGtp6d(uint8(sidFunc.ArgsOffset))
+		// End.M.GTP6.D writes the arguments into the next SID, not its own
+		// DA, so its trigger prefix may be a /128.
+		argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_D / END_M_GTP6_D_DI", 5, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		aux = bpf.NewSidAuxGtp6d(argsOffset)
 
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E:
+		argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_E", 5, true)
+		if err != nil {
+			return nil, nil, err
+		}
 		srcAddr, err := bpf.ParseIPv6(sidFunc.SrcAddr)
 		if err != nil {
 			return nil, nil, err
@@ -1171,7 +1185,7 @@ func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunct
 		if err != nil {
 			return nil, nil, err
 		}
-		aux = bpf.NewSidAuxGtp6e(uint8(sidFunc.ArgsOffset), srcAddr, dstAddr)
+		aux = bpf.NewSidAuxGtp6e(argsOffset, srcAddr, dstAddr)
 
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
@@ -1248,6 +1262,31 @@ func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunct
 	}
 
 	return entry, aux, nil
+}
+
+// gtpArgsOffset checks args_offset for a GTP behavior whose
+// Args.Mob.Session is argsLen bytes long (9 for GTP4, 5 for GTP6): the
+// arguments must fit the 16-byte SID, so the offset is at most 16 - argsLen.
+// The check runs on the uint32 before the uint8 conversion, so a value such
+// as 263 is refused instead of wrapping to 7. When the behavior reads the
+// arguments from its own DA (argsInDA), the trigger prefix must also end at
+// or before args_offset: a longer prefix covers argument bits and never
+// matches a DA that carries arguments.
+func gtpArgsOffset(sidFunc *v1.SidFunction, name string, argsLen uint32, argsInDA bool) (uint8, error) {
+	off := sidFunc.ArgsOffset
+	if maxOff := 16 - argsLen; off > maxOff {
+		return 0, fmt.Errorf("%s args_offset %d out of range (0..%d)", name, off, maxOff)
+	}
+	if argsInDA {
+		p, err := netip.ParsePrefix(sidFunc.TriggerPrefix)
+		if err != nil {
+			return 0, fmt.Errorf("trigger_prefix: %w", err)
+		}
+		if p.Bits() > int(off)*8 {
+			return 0, fmt.Errorf("%s trigger_prefix /%d covers the Args.Mob.Session at args_offset %d (must be /%d or shorter)", name, p.Bits(), off, off*8)
+		}
+	}
+	return uint8(off), nil
 }
 
 // validateProxyFieldScope rejects behavior-specific fields set on the

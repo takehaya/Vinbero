@@ -2683,14 +2683,16 @@ func TestXDPProgEndMGtp4EV4SrcFromOuter(t *testing.T) {
 func TestXDPProgEndMGtp6D(t *testing.T) {
 	h := newXDPTestHelper(t)
 
-	// End.M.GTP6.D: SRv6 with GTP-U payload → strip GTP-U, encode Args in next segment DA
-	// args_offset=3: GTP6 uses mask & 0x0B, so 3 stays 3
-	argsOffset := uint8(3)
+	// End.M.GTP6.D: SRv6 with GTP-U payload → strip GTP-U, encode Args in
+	// the next segment's DA at args_offset. Offset 7 puts the 5 bytes at
+	// DA[7..11]; the bytes around them must still be the next segment's, so
+	// an offset the data plane moved (7 & 0x0B = 3) fails here.
+	const argsOffset = 7
 	h.createSidFunctionGTP6D("fc00:1::1/128", argsOffset)
 
 	teid := uint32(0xAABBCCDD)
 	qfi := uint8(9)
-	nextSeg := net.ParseIP("fc00:2::1")
+	nextSeg := []byte(net.ParseIP("fc00:2::1").To16()) // []byte: %x of a net.IP prints its String()
 
 	pkt, err := buildSRv6WithGTPUPayload(
 		net.ParseIP("fc00::1"),   // outerSrc
@@ -2710,34 +2712,26 @@ func TestXDPProgEndMGtp6D(t *testing.T) {
 	if ret != XDP_PASS && ret != XDP_REDIRECT && ret != XDP_DROP {
 		t.Fatalf("Unexpected action %d", ret)
 	}
-
-	// Verify output is still IPv6 (SRv6 with modified DA)
-	if len(outPkt) < ethHeaderLen+ipv6HeaderLen {
-		t.Logf("Output packet too short (%d bytes), action=%d", len(outPkt), ret)
-		return
+	if len(outPkt) < ethHeaderLen+ipv6HeaderLen || len(outPkt) >= len(pkt) {
+		t.Fatalf("GTP-U not stripped: %d -> %d bytes, action=%d", len(pkt), len(outPkt), ret)
+	}
+	if etherType := binary.BigEndian.Uint16(outPkt[12:14]); etherType != 0x86DD {
+		t.Fatalf("EtherType not IPv6 (0x%04X), action=%d", etherType, ret)
 	}
 
-	etherType := binary.BigEndian.Uint16(outPkt[12:14])
-	if etherType != 0x86DD {
-		t.Logf("EtherType not IPv6 (0x%04X), action=%d", etherType, ret)
-		return
+	// RFC 9433 §6.1 GTP6 order: [QFI|R|U(1)][TEID(4)], QFI in the high 6 bits.
+	da := outPkt[ethHeaderLen+24 : ethHeaderLen+40]
+	if !bytes.Equal(da[:argsOffset], nextSeg[:argsOffset]) {
+		t.Errorf("DA[0:%d] = %x, want the next segment's %x", argsOffset, da[:argsOffset], nextSeg[:argsOffset])
 	}
-
-	// Verify DA has Args.Mob.Session encoded at argsOffset
-	daStart := ethHeaderLen + 24
-	if len(outPkt) >= daStart+16 {
-		da := outPkt[daStart : daStart+16]
-		off := int(argsOffset)
-		// RFC 9433 §6.1 GTP6 order: [QFI|R|U(1)][TEID(4)], QFI in the high 6 bits.
-		gotQFI := (da[off] >> 2) & 0x3F
-		if gotQFI != qfi {
-			t.Errorf("QFI in DA[%d]: got %d, want %d", off, gotQFI, qfi)
-		}
-		gotTEID := binary.BigEndian.Uint32(da[off+1 : off+5])
-		if gotTEID != teid {
-			t.Errorf("TEID in DA[%d:%d]: got 0x%08X, want 0x%08X", off+1, off+5, gotTEID, teid)
-		}
-		t.Logf("SUCCESS: SRv6+GTP-U → SRv6 with Args (TEID=0x%08X, QFI=%d, action=%d)", teid, qfi, ret)
+	if gotQFI := (da[argsOffset] >> 2) & 0x3F; gotQFI != qfi {
+		t.Errorf("QFI in DA[%d]: got %d, want %d", argsOffset, gotQFI, qfi)
+	}
+	if gotTEID := binary.BigEndian.Uint32(da[argsOffset+1 : argsOffset+5]); gotTEID != teid {
+		t.Errorf("TEID in DA[%d:%d]: got 0x%08X, want 0x%08X", argsOffset+1, argsOffset+5, gotTEID, teid)
+	}
+	if !bytes.Equal(da[argsOffset+5:], nextSeg[argsOffset+5:]) {
+		t.Errorf("DA[%d:] = %x, want the next segment's %x", argsOffset+5, da[argsOffset+5:], nextSeg[argsOffset+5:])
 	}
 }
 
@@ -2745,8 +2739,7 @@ func TestXDPProgEndMGtp6E(t *testing.T) {
 	h := newXDPTestHelper(t)
 
 	// End.M.GTP6.E: SRv6 with Args in DA → GTP-U/IPv6
-	// /64 prefix: bytes 0-7 are prefix, bytes 8+ are Args
-	// args_offset=8: GTP6 uses mask & 0x0B → 8 & 11 = 8
+	// /64 prefix: bytes 0-7 are prefix, args_offset=8 puts the Args in bytes 8-12
 	gtpSrcAddr, _ := ParseIPv6("2001:db8::1")
 	gtpDstAddr, _ := ParseIPv6("2001:db8::2")
 	h.createSidFunctionGTP6E("fc00:1::/64", 8, gtpSrcAddr, gtpDstAddr)
@@ -2829,6 +2822,136 @@ func TestXDPProgEndMGtp6E(t *testing.T) {
 
 				t.Logf("SUCCESS: SRv6 → GTP-U/IPv6 (TEID=0x%08X, QFI=%d, E=%v, pktlen %d→%d)",
 					tt.teid, tt.qfi, hasExt, len(pkt), len(outPkt))
+			}
+		})
+	}
+}
+
+// TestXDPProgEndMGtp6EArgsOffset reads Args.Mob.Session at an offset whose
+// low bits a mask would change (7 & 0x0B = 3): the TEID and QFI must come
+// from DA[7..11], on both the SRH and the reduced-encap (no-SRH) path.
+func TestXDPProgEndMGtp6EArgsOffset(t *testing.T) {
+	const argsOffset = 7
+	teid := uint32(0xDEADBEEF)
+	qfi := uint8(9)
+	gtpSrcAddr, _ := ParseIPv6("2001:db8::1")
+	gtpDstAddr, _ := ParseIPv6("2001:db8::2")
+
+	// RFC 9433 §6.1 GTP6 order: [QFI|R|U(1)][TEID(4)], QFI in the high 6 bits.
+	da := net.ParseIP("fc00:1::").To16()
+	da[argsOffset] = (qfi & 0x3F) << 2
+	binary.BigEndian.PutUint32(da[argsOffset+1:argsOffset+5], teid)
+
+	for _, tt := range []struct {
+		name  string
+		noSRH bool
+	}{{"SRH", false}, {"no-SRH (reduced encap)", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newXDPTestHelper(t)
+			h.createSidFunctionGTP6E("fc00:1::/56", argsOffset, gtpSrcAddr, gtpDstAddr)
+
+			innerSrc, innerDst := net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4()
+			var pkt []byte
+			var err error
+			if tt.noSRH {
+				pkt, err = buildEncapsulatedPacketNoSRH(net.ParseIP("fc00::1"), net.IP(da), innerSrc, innerDst, innerTypeIPv4)
+			} else {
+				pkt, err = buildSRv6PacketWithInnerIPv4(net.ParseIP("fc00::1"), net.IP(da), []net.IP{net.IP(da)}, 0, innerSrc, innerDst)
+			}
+			if err != nil {
+				t.Fatalf("Failed to build packet: %v", err)
+			}
+
+			ret, outPkt := h.run(pkt)
+
+			// FIB lookup fails in the test env → XDP_DROP after encap is fine;
+			// the rewritten bytes are still inspectable.
+			if ret != XDP_PASS && ret != XDP_REDIRECT && ret != XDP_DROP {
+				t.Fatalf("Unexpected action %d", ret)
+			}
+			gtpOffset := ethHeaderLen + 40 + 8
+			if len(outPkt) < gtpOffset+8 {
+				t.Fatalf("Output packet too short (%d bytes), action=%d", len(outPkt), ret)
+			}
+			etherType := binary.BigEndian.Uint16(outPkt[12:14])
+			nextHdr := outPkt[ethHeaderLen+6]
+			dport := binary.BigEndian.Uint16(outPkt[ethHeaderLen+40+2 : ethHeaderLen+40+4])
+			if etherType != 0x86DD || nextHdr != 17 || dport != 2152 {
+				t.Fatalf("not GTP-U/IPv6: ethertype 0x%04X nexthdr %d dport %d, action=%d", etherType, nextHdr, dport, ret)
+			}
+			if gotTEID := binary.BigEndian.Uint32(outPkt[gtpOffset+4 : gtpOffset+8]); gotTEID != teid {
+				t.Errorf("TEID: got 0x%08X, want 0x%08X (read from DA[%d:%d])", gotTEID, teid, argsOffset+1, argsOffset+5)
+			}
+			// PDU Session Container QFI octet (3GPP TS 38.415: QFI in the low 6 bits).
+			// Layout: GTP-U(8) + opt(4) + PSC[len,flags,qfi,next].
+			if len(outPkt) <= gtpOffset+15 || outPkt[gtpOffset]&0x04 == 0 {
+				t.Fatalf("no PDU Session Container for QFI=%d (flags 0x%02X)", qfi, outPkt[gtpOffset])
+			}
+			if gotQFI := outPkt[gtpOffset+14] & 0x3F; gotQFI != qfi {
+				t.Errorf("PSC QFI: got %d, want %d", gotQFI, qfi)
+			}
+		})
+	}
+}
+
+// TestXDPProgEndMGtpArgsOffsetOutOfRange: the API refuses an args_offset
+// past the end of the SID (GTP4 > 7, GTP6 > 11), but a map can still hold
+// one, written straight into it or kept in a pinned map from an older
+// daemon. The data plane drops such a packet untouched instead of moving the
+// offset into range and reading or writing the arguments elsewhere.
+func TestXDPProgEndMGtpArgsOffsetOutOfRange(t *testing.T) {
+	gtp6Src, _ := ParseIPv6("2001:db8::1")
+	gtp6Dst, _ := ParseIPv6("2001:db8::2")
+	outerSrc := net.ParseIP("fc00::1")
+	sid := net.ParseIP("fc00:1::1")
+	innerSrc, innerDst := net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4()
+	srv6 := func() ([]byte, error) {
+		return buildSRv6PacketWithInnerIPv4(outerSrc, sid, []net.IP{sid}, 0, innerSrc, innerDst)
+	}
+	noSRH := func() ([]byte, error) {
+		return buildEncapsulatedPacketNoSRH(outerSrc, sid, innerSrc, innerDst, innerTypeIPv4)
+	}
+
+	for _, tt := range []struct {
+		name  string
+		setup func(h *xdpTestHelper)
+		build func() ([]byte, error)
+	}{
+		{"End.M.GTP4.E offset 8", func(h *xdpTestHelper) {
+			h.createSidFunctionGTP4E("fc00:1::/56", [4]byte{10, 0, 0, 1}, 8)
+		}, srv6},
+		{"End.M.GTP4.E offset 8 no-SRH", func(h *xdpTestHelper) {
+			h.createSidFunctionGTP4E("fc00:1::/56", [4]byte{10, 0, 0, 1}, 8)
+		}, noSRH},
+		{"End.M.GTP4.E offset 15", func(h *xdpTestHelper) {
+			h.createSidFunctionGTP4E("fc00:1::/56", [4]byte{10, 0, 0, 1}, 15)
+		}, srv6},
+		{"End.M.GTP6.E offset 12", func(h *xdpTestHelper) {
+			h.createSidFunctionGTP6E("fc00:1::/56", 12, gtp6Src, gtp6Dst)
+		}, srv6},
+		{"End.M.GTP6.E offset 12 no-SRH", func(h *xdpTestHelper) {
+			h.createSidFunctionGTP6E("fc00:1::/56", 12, gtp6Src, gtp6Dst)
+		}, noSRH},
+		{"End.M.GTP6.D offset 12", func(h *xdpTestHelper) {
+			h.createSidFunctionGTP6D("fc00:1::1/128", 12)
+		}, func() ([]byte, error) {
+			return buildSRv6WithGTPUPayload(outerSrc, sid, net.ParseIP("fc00:2::1"),
+				0xAABBCCDD, 9, 12, innerSrc, innerDst)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newXDPTestHelper(t)
+			tt.setup(h)
+			pkt, err := tt.build()
+			if err != nil {
+				t.Fatalf("Failed to build packet: %v", err)
+			}
+			ret, outPkt := h.run(pkt)
+			if ret != XDP_DROP {
+				t.Errorf("action = %d, want XDP_DROP", ret)
+			}
+			if !bytes.Equal(outPkt, pkt) {
+				t.Errorf("packet changed (%d -> %d bytes); an out-of-range offset must drop it untouched", len(pkt), len(outPkt))
 			}
 		})
 	}

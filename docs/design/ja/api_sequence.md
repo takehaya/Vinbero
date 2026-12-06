@@ -437,32 +437,32 @@ sequenceDiagram
 
     Note over Op,GW: Uplink: GTP-U/IPv4 → SRv6 (H.M.GTP4.D)
 
-    Op->>GW: Headendv4Create<br/>{mode: H.M.GTP4.D,<br/>trigger_prefix: "10.0.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"],<br/>args_offset: 8}
+    Op->>GW: Headendv4Create<br/>{mode: H.M.GTP4.D,<br/>trigger_prefix: "10.0.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"],<br/>args_offset: 7}
     GW-->>GW: BPF headend_v4_map 書き込み (args_offset含む)
     GW-->>Op: Created
 
     Note over Op,GW: Uplink: GTP-U/IPv6 → SRv6 (End.M.GTP6.D)
 
-    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1::g6d/128",<br/>action: End.M.GTP6.D,<br/>args_offset: 8}
+    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>args_offset: 8}
     GW-->>GW: aux map (gtp6d variant) 書き込み
     GW-->>Op: Created
 
     Note over Op,GW: Downlink: SRv6 → GTP-U/IPv6 (End.M.GTP6.E)
 
-    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1::g6e/128",<br/>action: End.M.GTP6.E,<br/>src_addr: "fc00:1::1",<br/>dst_addr: "fc00:3::1",<br/>args_offset: 8}
+    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1:6e::/64",<br/>action: End.M.GTP6.E,<br/>src_addr: "fc00:1::1",<br/>dst_addr: "fc00:3::1",<br/>args_offset: 8}
     GW-->>GW: aux map (gtp6e variant) 書き込み
     GW-->>Op: Created
 
     Note over Op,GW: Downlink: SRv6 → GTP-U/IPv4 (End.M.GTP4.E)
 
-    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1::g4e/128",<br/>action: End.M.GTP4.E,<br/>gtp_v4_src_addr: "10.0.0.1",<br/>args_offset: 8}
+    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1:4e::/56",<br/>action: End.M.GTP4.E,<br/>gtp_v4_src_addr: "10.0.0.1",<br/>args_offset: 7}
     GW-->>GW: aux map (gtp4e variant) 書き込み
     GW-->>Op: Created
 
     Note over Op,GW: GTP-U ↔ SRv6 変換 Ready
 ```
 
-**args_offsetについて:** SIDの128ビット中、`args_offset` バイト目から Args.Mob.Session (TEID等) を格納する。0-15の範囲で指定。
+**args_offsetについて:** SIDの128ビット中、`args_offset` バイト目から Args.Mob.Session (TEID等) を格納します。Args.Mob.Session は GTP4 (End.M.GTP4.E、H.M.GTP4.D) が 9 バイト、GTP6 (End.M.GTP6.D、End.M.GTP6.D.Di、End.M.GTP6.E、H.M.GTP6.D) が 5 バイトで、SID に収まる範囲として GTP4 は 0-7、GTP6 は 0-11 を指定します。範囲外の値は API が拒否します。End.M.GTP4.E と End.M.GTP6.E は自身の宛先アドレスから引数を読むので、`trigger_prefix` の長さは `args_offset`×8 ビット以下にします (`args_offset` 7 なら /56 以下、8 なら /64 以下)。End.M.GTP6.D は引数を次の SID に書くので、自身の SID は /128 で登録できます。
 
 ---
 

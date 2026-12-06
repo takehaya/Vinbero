@@ -213,8 +213,11 @@ func (s *Headendv4Server) protoToEntry(headend *v1.Headendv4) (*bpf.HeadendEntry
 		return nil, err
 	}
 
-	if headend.ArgsOffset > 15 {
-		return nil, fmt.Errorf("args_offset must be 0-15, got %d", headend.ArgsOffset)
+	// H.M.GTP4.D writes the 9-byte Args.Mob.Session at args_offset, so
+	// offset+9 must fit the 16-byte SID: max 7. The BPF drops anything
+	// larger, so reject it here for a create-time error instead.
+	if headend.ArgsOffset > 7 {
+		return nil, fmt.Errorf("args_offset must be 0-7, got %d", headend.ArgsOffset)
 	}
 
 	return &bpf.HeadendEntry{

@@ -327,6 +327,102 @@ func TestProtoToEntry_Gtp4eSrcConfig(t *testing.T) {
 	}
 }
 
+// TestProtoToEntry_GtpArgsOffset pins the args_offset bounds of the GTP
+// behaviors: the Args.Mob.Session (9 bytes for GTP4, 5 for GTP6) must fit
+// the 16-byte SID, the uint32 is checked before it narrows to the aux byte
+// (263 must not wrap to 7), and End.M.GTP4.E / End.M.GTP6.E refuse a
+// trigger prefix longer than args_offset*8, which would cover argument bits.
+// End.M.GTP6.D writes the arguments into the next SID, so its /128 stays.
+func TestProtoToEntry_GtpArgsOffset(t *testing.T) {
+	s := newProtoToEntryServer()
+	const (
+		gtp4e  = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP4_E
+		gtp6d  = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D
+		gtp6di = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI
+		gtp6e  = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E
+	)
+	cases := []struct {
+		name    string
+		action  v1.Srv6LocalAction
+		prefix  string
+		offset  uint32
+		wantErr string // substring; empty = expect success
+	}{
+		{"GTP4.E offset 0 /0", gtp4e, "::/0", 0, ""},
+		{"GTP4.E offset 8", gtp4e, "fc00:1::/56", 8, "args_offset 8 out of range (0..7)"},
+		{"GTP4.E offset 263", gtp4e, "fc00:1::/56", 263, "args_offset 263 out of range (0..7)"},
+		{"GTP4.E /56 at offset 7", gtp4e, "fc00:1::/56", 7, ""},
+		{"GTP4.E /57 at offset 7", gtp4e, "fc00:1::/57", 7, "trigger_prefix /57 covers the Args.Mob.Session at args_offset 7 (must be /56 or shorter)"},
+		{"GTP4.E /128 at offset 7", gtp4e, "fc00:1::1/128", 7, "must be /56 or shorter"},
+		{"GTP6.E offset 11", gtp6e, "fc00:1::/64", 11, ""},
+		{"GTP6.E offset 12", gtp6e, "fc00:1::/64", 12, "args_offset 12 out of range (0..11)"},
+		{"GTP6.E offset 263", gtp6e, "fc00:1::/56", 263, "args_offset 263 out of range (0..11)"},
+		{"GTP6.E /64 at offset 8", gtp6e, "fc00:1::/64", 8, ""},
+		{"GTP6.E /65 at offset 8", gtp6e, "fc00:1::/65", 8, "must be /64 or shorter"},
+		{"GTP6.E /128 at offset 8", gtp6e, "fc00:1::1/128", 8, "must be /64 or shorter"},
+		{"GTP6.D /128 offset 11", gtp6d, "fc00:1::1/128", 11, ""},
+		{"GTP6.D offset 12", gtp6d, "fc00:1::1/128", 12, "args_offset 12 out of range (0..11)"},
+		{"GTP6.D offset 263", gtp6d, "fc00:1::1/128", 263, "args_offset 263 out of range (0..11)"},
+		{"GTP6.D.Di /128 offset 11", gtp6di, "fc00:1::1/128", 11, ""},
+		{"GTP6.D.Di offset 12", gtp6di, "fc00:1::1/128", 12, "args_offset 12 out of range (0..11)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sf := &v1.SidFunction{
+				Action:        tc.action,
+				TriggerPrefix: tc.prefix,
+				ArgsOffset:    tc.offset,
+			}
+			switch tc.action {
+			case gtp4e:
+				sf.GtpV4SrcAddr = "10.0.0.1"
+			case gtp6e:
+				sf.SrcAddr = "2001:db8::1"
+				sf.DstAddr = "2001:db8::2"
+			}
+			_, aux, err := s.protoToEntry(sf)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			// All three aux variants keep args_offset in the first byte.
+			if got := aux.Nexthop.Nexthop[0]; uint32(got) != tc.offset {
+				t.Errorf("stored args_offset = %d, want %d", got, tc.offset)
+			}
+		})
+	}
+}
+
+// TestHeadendv4ArgsOffsetBounds: H.M.GTP4.D writes the 9-byte GTP4
+// Args.Mob.Session, so the headend accepts offsets 0..7 only (the data
+// plane drops a larger one).
+func TestHeadendv4ArgsOffsetBounds(t *testing.T) {
+	s := NewHeadendv4Server(nil, nil)
+	for _, tc := range []struct {
+		offset uint32
+		ok     bool
+	}{{0, true}, {7, true}, {8, false}, {15, false}, {263, false}} {
+		_, err := s.protoToEntry(&v1.Headendv4{
+			Mode:          v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D,
+			TriggerPrefix: "10.0.0.0/24",
+			SrcAddr:       "fc00:1::1",
+			Segments:      []string{"fc00:3::3"},
+			ArgsOffset:    tc.offset,
+		})
+		if tc.ok && err != nil {
+			t.Errorf("args_offset %d: unexpected error %v", tc.offset, err)
+		}
+		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "args_offset must be 0-7")) {
+			t.Errorf("args_offset %d: want the 0-7 error, got %v", tc.offset, err)
+		}
+	}
+}
+
 // TestProtoToEntry_EndASValidation covers the proxy forward-direction
 // validation and the aux layout round trip for END_AS.
 func TestProtoToEntry_EndASValidation(t *testing.T) {

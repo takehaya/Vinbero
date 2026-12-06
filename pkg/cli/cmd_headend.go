@@ -24,7 +24,7 @@ func headendV4Command() *cli.Command {
 					&cli.StringFlag{Name: "src-addr", Required: true, Usage: "Outer IPv6 source address"},
 					&cli.StringFlag{Name: "segments", Required: true, Usage: "Segment list (comma-separated)"},
 					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS", Usage: "Headend mode (H_ENCAPS, H_INSERT, H_M_GTP4_D)"},
-					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in SID (for H.M.GTP4.D)"},
+					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in SID, 0..7 (for H.M.GTP4.D)"},
 					headendVRFFlag(),
 				},
 				Action: func(c *cli.Context) error {
@@ -129,7 +129,7 @@ func headendV6Command() *cli.Command {
 					&cli.StringFlag{Name: "src-addr", Required: true},
 					&cli.StringFlag{Name: "segments", Required: true, Usage: "Segment list (comma-separated)"},
 					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS", Usage: "Headend mode (H_ENCAPS, H_INSERT, H_M_GTP6_D)"},
-					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in SID (for H.M.GTP6.D)"},
+					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in SID, 0..11 (for H.M.GTP6.D)"},
 					headendVRFFlag(),
 				},
 				Action: func(c *cli.Context) error {
