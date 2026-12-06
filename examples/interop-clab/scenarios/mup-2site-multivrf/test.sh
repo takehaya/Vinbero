@@ -6,11 +6,17 @@
 # membership (vbctl vrf ac-add) classifies each access interface to a vrf_id,
 # which keys the F-TEID lookup; the PE's per-VPN End.DT4 delivers into separate
 # kernel VRFs. It proves, end to end:
-#   1. control plane: the GW installs BOTH T2STs — identical {endpoint, TEID}
-#      — under distinct vrf_ids, each behind a gate of its own VRF;
+#   0. readiness: the alpine nodes have the tools the checks run with
+#      (tcpdump on dn-a / dn-b, python3 on gnb-a / gnb-b);
+#   1. control plane: the GW applies both per-VPN DSDs and installs BOTH
+#      T2STs — identical {endpoint, TEID} — under distinct vrf_ids, each
+#      behind a gate of its own VRF;
 #   2. uplink isolation A: a GTP-U burst from gnb-a reaches dn-a and ONLY
 #      dn-a, even though dn-b would accept the byte-identical inner packet;
 #   3. uplink isolation B: the mirror case from gnb-b.
+# A capture-based check is evaluated only when its capture ran for the whole
+# burst; otherwise it fails, so "nothing received" cannot pass without a
+# capture behind it.
 set -u
 
 P=clab-mup-2site-multivrf
@@ -31,12 +37,42 @@ echo "=============================================="
 echo " mup-2site-multivrf interop (two VPNs, one GW, overlapping F-TEIDs)"
 echo "=============================================="
 
+# --- 0. Lab readiness: the tools the checks below run with ------------------
+# dn/start.sh and gnb/start.sh fetch them with apk at boot. containerlab only
+# logs a start script that exits non-zero and goes on with the deploy, so a
+# failed fetch has to be caught here, not left to look like a quiet capture.
+echo ""; echo "[0] lab readiness (test tools on the alpine nodes)"
+need_tool() {
+    local node=$1 tool=$2 label=$3
+    if dexec "$node" sh -c "command -v $tool" >/dev/null 2>&1; then
+        ok "$label has $tool"
+    else
+        ng "$label has no $tool (apk add failed at boot); its /tmp/apk.log:"
+        dexec "$node" cat /tmp/apk.log 2>&1 | sed 's/^/      /'
+    fi
+}
+need_tool "$DNA" tcpdump dn-a
+need_tool "$DNB" tcpdump dn-b
+need_tool "$GNBA" python3 gnb-a
+need_tool "$GNBB" python3 gnb-b
+
 # --- 1. Control plane: both T2STs install under distinct VRFs ---------------
 echo ""; echo "[1] control plane (per-VRF F-TEID install)"
-if retry bash -c "docker exec $GW grep -c 'MUP DSD segment discovery' /var/log/vinberod.log | grep -q '^2$'"; then
-    ok "mup-gw received both per-VPN DSDs"
+# Each per-VPN DSD must be applied: the latest DSD log line for its RD is an
+# apply, not a withdraw, and carries that VPN's direct SID. Lines are not
+# counted, because the same DSD can be applied more than once: a vrf-bgp bind
+# that changes the import filter replays the received MUP routes through the
+# applier, and each apply logs a line.
+dsd_applied() {
+    docker exec "$GW" grep 'MUP DSD segment discovery' /var/log/vinberod.log \
+        | grep -F "\"rd\": \"$1\"" | tail -n 1 \
+        | grep -F '"withdraw": false' | grep -qF "\"sid\": \"$2\""
+}
+if retry dsd_applied 65100:21 fd00:d:0:1:: && retry dsd_applied 65100:22 fd00:d:0:2::; then
+    ok "mup-gw applied both per-VPN DSDs (65100:21 -> fd00:d:0:1::, 65100:22 -> fd00:d:0:2::)"
 else
-    ng "mup-gw did not receive both DSDs"; dexec "$GW" grep 'MUP DSD' /var/log/vinberod.log || true
+    ng "mup-gw did not apply both per-VPN DSDs"
+    dexec "$GW" grep 'MUP DSD' /var/log/vinberod.log | sed 's/^/      /'
 fi
 # The two T2STs carry the SAME {endpoint, TEID}; without per-VRF keying the
 # second install would overwrite the first. The install log carries the vrf_id
@@ -62,39 +98,64 @@ else
     dexec "$GW" vbctl headend-v4 list --all-vrfs || true
 fi
 
+# capture_ready PID ERRFILE: true once the tcpdump behind PID has opened its
+# capture (it prints "listening on" to stderr then); false if the process
+# exits first or does not get there within 5 seconds.
+capture_ready() {
+    local pid=$1 err=$2
+    for _ in $(seq 1 25); do
+        kill -0 "$pid" 2>/dev/null || return 1
+        grep -q 'listening on' "$err" && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
 # run_isolation SENDER WANT_DN OTHER_DN LABEL_WANT LABEL_OTHER
 # Sends a GTP-U burst from SENDER and asserts the decapped inner packet
 # reaches WANT_DN and only WANT_DN. The inner packets of the two VPNs are
 # byte-identical, so which DN container captures them is the entire signal.
+# A capture that had not opened before the burst, or exited before it ended,
+# fails its check instead of being read: the empty output of a tcpdump that
+# never ran would otherwise pass the leak check.
 run_isolation() {
     local sender=$1 want=$2 other=$3 lwant=$4 lother=$5
-    local wcap ocap wpid opid
-    wcap=$(mktemp); ocap=$(mktemp)
-    dexec "$want" timeout 10 tcpdump -nnli eth1 "icmp and src $UE" >"$wcap" 2>/dev/null &
+    local wcap ocap werr oerr wpid opid wok=1 ook=1
+    wcap=$(mktemp); ocap=$(mktemp); werr=$(mktemp); oerr=$(mktemp)
+    dexec "$want" timeout 15 tcpdump -nnli eth1 "icmp and src $UE" >"$wcap" 2>"$werr" &
     wpid=$!
-    dexec "$other" timeout 10 tcpdump -nnli eth1 "icmp and src $UE" >"$ocap" 2>/dev/null &
+    dexec "$other" timeout 15 tcpdump -nnli eth1 "icmp and src $UE" >"$ocap" 2>"$oerr" &
     opid=$!
-    sleep 1
+    capture_ready "$wpid" "$werr" || wok=0
+    capture_ready "$opid" "$oerr" || ook=0
     for _ in 1 2 3; do
         dexec "$sender" python3 /send_gtpu.py --n3-endpoint "$N3" --teid "$TEID" \
             --inner-src "$UE" --inner-dst "$DNHOST" --count 3 >/dev/null 2>&1
         sleep 1
     done
+    kill -0 "$wpid" 2>/dev/null || wok=0
+    kill -0 "$opid" 2>/dev/null || ook=0
     wait "$wpid" "$opid" 2>/dev/null
-    if grep -q "$UE > $DNHOST" "$wcap"; then
+    if [ "$wok" -eq 0 ]; then
+        ng "$lwant capture was not running for the whole burst; receive check not evaluated"
+        sed 's/^/      /' "$werr" | head -5
+    elif grep -q "$UE > $DNHOST" "$wcap"; then
         ok "$lwant received the decapped uplink inner packet"
         sed 's/^/      /' "$wcap" | head -2
     else
         ng "$lwant did not receive the uplink inner packet"
         echo "      mup-gw uplink state:"; dexec "$GW" vbctl headend-v4 list --all-vrfs 2>/dev/null | sed 's/^/      /' || true
     fi
-    if grep -q "$UE > $DNHOST" "$ocap"; then
+    if [ "$ook" -eq 0 ]; then
+        ng "$lother capture was not running for the whole burst; leak check not evaluated"
+        sed 's/^/      /' "$oerr" | head -5
+    elif grep -q "$UE > $DNHOST" "$ocap"; then
         ng "$lother received traffic that belongs to the other VPN (VRF leak)"
         sed 's/^/      /' "$ocap" | head -4
     else
         ok "$lother received nothing (no cross-VRF leak)"
     fi
-    rm -f "$wcap" "$ocap"
+    rm -f "$wcap" "$ocap" "$werr" "$oerr"
 }
 
 # --- 2. Uplink isolation, VPN-A ----------------------------------------------
