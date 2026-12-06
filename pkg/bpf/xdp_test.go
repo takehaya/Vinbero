@@ -2692,7 +2692,7 @@ func TestXDPProgEndMGtp6D(t *testing.T) {
 
 	teid := uint32(0xAABBCCDD)
 	qfi := uint8(9)
-	nextSeg := net.ParseIP("fc00:2::1").To16()
+	nextSeg := []byte(net.ParseIP("fc00:2::1").To16()) // []byte: %x of a net.IP prints its String()
 
 	pkt, err := buildSRv6WithGTPUPayload(
 		net.ParseIP("fc00::1"),   // outerSrc
