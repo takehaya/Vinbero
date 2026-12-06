@@ -90,7 +90,7 @@ pre-commit:
 
     golangci-lint:
       glob: "**/*.go"
-      run: golangci-lint run --fix
+      run: golangci-lint run --timeout 5m --fix
 
     ansible-lint:
       glob: "{scripts/share_server,ansible}/**/*.{yml,yaml}"
