@@ -4,6 +4,8 @@
 # A MUP Controller (mup-c) advertises BGP MUP routes (SAFI 85); a Vinbero MUP-GW
 # and MUP-PE program the SRv6 GTP data plane; emulated gNB / DN drive real traffic.
 # It proves, end to end:
+#   0. readiness: the alpine nodes have the tools the checks run with
+#      (tcpdump on dn, python3 and tcpdump on gnb);
 #   1. control plane: mup-gw installs the T2ST uplink F-TEID gate, mup-pe
 #      installs the T1ST downlink H.Encaps (apply log + headend_v4 map), and
 #      the downlink outer IPv6 source embeds the UPF N3 anchor per
@@ -13,6 +15,8 @@
 #   3. downlink data: DN -> mup-pe (H.Encaps) -SRv6-> mup-gw (End.M.GTP4.E)
 #      -> gNB receives GTP-U sourced from the UPF anchor, carrying the
 #      session's TEID and QFI.
+# A capture-based check is evaluated only when its capture ran for the whole
+# burst; otherwise it fails and says so, instead of reporting a lost packet.
 set -u
 
 P=clab-mup-2site
@@ -34,6 +38,24 @@ retry() { local i; for i in $(seq 1 30); do "$@" >/dev/null 2>&1 && return 0; sl
 echo "=============================================="
 echo " mup-2site interop (MUP-C -> MUP-GW/MUP-PE -> gNB/DN data path)"
 echo "=============================================="
+
+# --- 0. Lab readiness: the tools the checks below run with ------------------
+# dn/start.sh and gnb/start.sh fetch them with apk at boot. containerlab only
+# logs a start script that exits non-zero and goes on with the deploy, so a
+# failed fetch has to be caught here, not left to look like a lost packet.
+echo ""; echo "[0] lab readiness (test tools on the alpine nodes)"
+need_tool() {
+    local node=$1 tool=$2 label=$3
+    if dexec "$node" sh -c "command -v $tool" >/dev/null 2>&1; then
+        ok "$label has $tool"
+    else
+        ng "$label has no $tool (apk add failed at boot); its /tmp/apk.log:"
+        dexec "$node" cat /tmp/apk.log 2>&1 | sed 's/^/      /'
+    fi
+}
+need_tool "$DN" tcpdump dn
+need_tool "$GNB" python3 gnb
+need_tool "$GNB" tcpdump gnb
 
 # --- 1. Control plane: SID resolution then data-plane install ---------------
 # The controller's T1ST/T2ST carry NO SID, so an install can ONLY happen if the
@@ -86,36 +108,58 @@ else
     ng "mup-gw did not resolve/install the T2ST uplink gate"; dexec "$PA" vbctl headend-v4 list --vrf global || true
 fi
 
+# capture_ready PID ERRFILE: true once the tcpdump behind PID has opened its
+# capture (it prints "listening on" to stderr then); false if the process
+# exits first or does not get there within 5 seconds.
+capture_ready() {
+    local pid=$1 err=$2
+    for _ in $(seq 1 25); do
+        kill -0 "$pid" 2>/dev/null || return 1
+        grep -q 'listening on' "$err" && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
 # --- 2. Uplink: gNB GTP-U -> ... -> DN receives the inner packet ------------
+# A capture that had not opened before the burst, or exited before it ended,
+# fails the check instead of being read.
 echo ""; echo "[2] uplink data plane (gNB GTP-U -> SRv6 -> End.DT4 -> DN)"
-ucap=$(mktemp)
-dexec "$DN" timeout 10 tcpdump -nnli eth1 "icmp and src $UE" >"$ucap" 2>/dev/null &
+ucap=$(mktemp); uerr=$(mktemp); uok=1
+dexec "$DN" timeout 15 tcpdump -nnli eth1 "icmp and src $UE" >"$ucap" 2>"$uerr" &
 upid=$!
-sleep 1
+capture_ready "$upid" "$uerr" || uok=0
 for _ in 1 2 3; do
     dexec "$GNB" python3 /send_gtpu.py --n3-endpoint "$N3" --teid "$TEID" \
         --inner-src "$UE" --inner-dst "$DNHOST" --count 3 >/dev/null 2>&1
     sleep 1
 done
+kill -0 "$upid" 2>/dev/null || uok=0
 wait "$upid" 2>/dev/null
-if grep -q "$UE > $DNHOST" "$ucap" || grep -qi "$UE" "$ucap"; then
+if [ "$uok" -eq 0 ]; then
+    ng "DN capture was not running for the whole burst; receive check not evaluated"
+    sed 's/^/      /' "$uerr" | head -5
+elif grep -q "$UE > $DNHOST" "$ucap" || grep -qi "$UE" "$ucap"; then
     ok "DN received the decapped uplink inner packet ($UE -> $DNHOST)"
     sed 's/^/      /' "$ucap" | head -2
 else
     ng "DN did not receive the uplink inner packet"
     echo "      mup-gw uplink entries:"; dexec "$PA" vbctl headend-v4 list --vrf global 2>/dev/null | sed 's/^/      /' || true
 fi
-rm -f "$ucap"
+rm -f "$ucap" "$uerr"
 
 # --- 3. Downlink: DN -> ... -> gNB receives GTP-U ---------------------------
 echo ""; echo "[3] downlink data plane (DN -> SRv6 -> End.M.GTP4.E -> gNB GTP-U)"
-dcap=$(mktemp)
+# Both checks below read this one capture, so both fail without reading it if
+# it had not opened before the ping burst or exited before the burst ended.
+dcap=$(mktemp); derr=$(mktemp); dok=1
 DPCAP=/tmp/downlink.pcap
 dexec "$GNB" rm -f "$DPCAP"
-dexec "$GNB" timeout 10 tcpdump -nni eth1 -U -w "$DPCAP" "udp port 2152" 2>/dev/null &
+dexec "$GNB" timeout 15 tcpdump -nni eth1 -U -w "$DPCAP" "udp port 2152" 2>"$derr" &
 dpid=$!
-sleep 1
-dexec "$DN" ping -c 5 -i 0.5 -W 2 "$UE" >/dev/null 2>&1 &
+capture_ready "$dpid" "$derr" || dok=0
+dexec "$DN" ping -c 5 -i 0.5 -W 2 "$UE" >/dev/null 2>&1
+kill -0 "$dpid" 2>/dev/null || dok=0
 wait "$dpid" 2>/dev/null
 dexec "$GNB" tcpdump -nnr "$DPCAP" >"$dcap" 2>/dev/null
 # The GTP-U must be sourced from the UPF N3 anchor and addressed to the gNB
@@ -127,7 +171,10 @@ dexec "$GNB" tcpdump -nnr "$DPCAP" >"$dcap" 2>/dev/null
 # they stay literal in the regex.
 N3_RE=${N3//./\\.}
 GNB_RE=${GNB_IP//./\\.}
-if grep -qE "$N3_RE\.[0-9]+ > $GNB_RE\.2152" "$dcap"; then
+if [ "$dok" -eq 0 ]; then
+    ng "gNB capture was not running for the whole burst; UPF anchor check not evaluated"
+    sed 's/^/      /' "$derr" | head -5
+elif grep -qE "$N3_RE\.[0-9]+ > $GNB_RE\.2152" "$dcap"; then
     ok "gNB received downlink GTP-U from the UPF anchor ($N3) for the UE session"
     sed 's/^/      /' "$dcap" | head -2
 else
@@ -135,7 +182,7 @@ else
     sed 's/^/      /' "$dcap" | head -4
     echo "      mup-pe headend entries:"; dexec "$PD" vbctl headend-v4 list --vrf vrf-cust 2>/dev/null | sed 's/^/      /' || true
 fi
-rm -f "$dcap"
+rm -f "$dcap" "$derr"
 # The GTP-U must carry the session's TEID and QFI. End.M.GTP4.E reads the gNB
 # address, TEID and QFI from the Args.Mob.Session that mup-pe wrote into the
 # SID. If the two nodes disagree on the argument offset or layout, the packet
@@ -144,7 +191,9 @@ rm -f "$dcap"
 # decodes every downlink G-PDU in the capture (TEID from the GTP-U header, QFI
 # from the PDU Session Container) and fails unless there is at least one and
 # all of them carry the expected values.
-if gtpu=$(dexec "$GNB" python3 /check_gtpu.py "$DPCAP" --dst "$GNB_IP" --teid "$TEID" --qfi "$QFI" 2>&1); then
+if [ "$dok" -eq 0 ]; then
+    ng "gNB capture was not running for the whole burst; TEID/QFI check not evaluated"
+elif gtpu=$(dexec "$GNB" python3 /check_gtpu.py "$DPCAP" --dst "$GNB_IP" --teid "$TEID" --qfi "$QFI" 2>&1); then
     ok "downlink GTP-U at the gNB carries the session TEID $TEID and QFI $QFI"
     printf '%s\n' "$gtpu" | sed 's/^/      /'
 else

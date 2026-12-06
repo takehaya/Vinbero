@@ -91,7 +91,17 @@ mup-gw には MUP の binding が無いので、セッションは default-allow
   `End.M.GTP4.E` が同じビット位置 (`--gtp-v4-src-position 64`) から取り出す。
   anchor は embed → extract の鎖を通しで運ばれる。
 
-`test.sh` は各 edge ノードが相手の discovery 経路を受信し、セッションを解決して
+`test.sh` は最初に、検査に使う道具が alpine のノードにあることを確かめます。
+dn の tcpdump と、gnb の python3 と tcpdump です。ノードは起動時に `apk add`
+でこれらを取得し、失敗すると最大 5 回まで繰り返し、出力を `/tmp/apk.log` に
+残します。取得は eth1 にアドレスを付ける前に行います。Docker の内蔵 DNS は
+container の中から問い合わせを転送するので、resolver が DN の subnet の中に
+ある runner (AWS の VPC resolver `10.0.0.2`) では、DN の eth1 が問い合わせを
+mup-pe へ送ってしまうためです。それでも道具が無いノードは start script を
+エラーで終えますが、containerlab はそのまま deploy を続けるので、test が
+この確認で失敗し、そのノードの `/tmp/apk.log` を表示します。
+
+次に、各 edge ノードが相手の discovery 経路を受信し、セッションを解決して
 install したこと (apply ログ + `headend_v4` map) を検証します。controller の経路
 が SID を持たないため、これは SID 解決が動いた証明になります。downlink headend
 の source が UPF anchor を embed していること (RFC 9433 §6.6) も検証します。
@@ -105,6 +115,11 @@ gNB が capture した GTP-U G-PDU をすべてデコードし、GTP-U ヘッダ
 食い違うと、G-PDU が gNB に届かないか、届いても TEID か QFI が違うので、この
 検査が失敗します。uplink の GTP-U は stdlib のみの `send_gtpu.py` で生成し、downlink の
 pcap は stdlib のみの `check_gtpu.py` でデコードします (どちらも scapy 不要)。
+
+各 capture は burst の前に開いていて (tcpdump が `listening on` を出力)、burst
+の後もまだ動いている必要があります。そうでなければ、その capture を読む検査は
+パケットが届かなかったとは報告せず、capture が動いていなかったことを示して
+FAIL になります。
 
 ## 実行
 
