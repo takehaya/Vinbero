@@ -58,7 +58,11 @@ static __always_inline int gtp4e_parse_args(
     struct gtp4e_args *out)
 {
     void *data_end = (void *)(long)ctx->data_end;
-    __u8 off = aux->gtp4e.args_offset & 0x07;  // max 7 (offset + 9 <= 16)
+    // offset + 9 <= 16. Drop an out-of-range offset instead of masking it,
+    // which would read the arguments from another position in the DA.
+    __u8 off = aux->gtp4e.args_offset;
+    if (off > 7)
+        return -1;
     __u8 *da_ptr = (__u8 *)&ip6h->daddr + off;
     if ((void *)(da_ptr + 9) > data_end)
         return -1;

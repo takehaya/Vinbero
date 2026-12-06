@@ -151,7 +151,11 @@ static __always_inline int process_end_m_gtp6_d(
 
     // Encode Args.Mob.Session into scratch DA and SRH segment
     {
-        __u8 g6off = aux ? (aux->gtp6d.args_offset & 0x0B) : 0;
+        // offset + 5 <= 16. The packet is still untouched here (only the
+        // scratch copy was changed), so an out-of-range offset drops it as is.
+        __u8 g6off = aux ? aux->gtp6d.args_offset : 0;
+        if (g6off > 11)
+            return XDP_DROP;
         __be32 teid_be = bpf_htonl(teid);
         __u8 qfi_rqi = ENCODE_QFI_RQI(qfi, rqi);
 
@@ -295,7 +299,10 @@ static __always_inline int gtp6e_parse_args(
     struct gtp6e_args *out)
 {
     void *data_end = (void *)(long)ctx->data_end;
-    __u8 off = aux->gtp6e.args_offset & 0x0B;  // per-entry, max 11
+    // offset + 5 <= 16. Drop an out-of-range offset instead of masking it.
+    __u8 off = aux->gtp6e.args_offset;
+    if (off > 11)
+        return -1;
     __u8 *da_ptr = (__u8 *)&ip6h->daddr + off;
     if ((void *)(da_ptr + 5) > data_end)
         return -1;
