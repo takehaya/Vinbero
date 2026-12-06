@@ -83,10 +83,11 @@ mup-gw には MUP の binding が無いので、セッションは default-allow
 - downlink `DN → gNB`: DN が UE `10.1.0.1` へ送る。mup-pe の H.Encaps (UE
   prefix → interwork SID `fd00:a:0:1::`、offset 7 に `Args.Mob.Session(gNB,
   TEID, QFI)`) が SRv6 で mup-gw へ。mup-gw の `End.M.GTP4.E` が args を
-  読み GTP-U/IPv4 を gNB へ。gNB は UPF N3 anchor (`172.16.0.254`) を送信元と
-  する GTP-U (UDP/2152) を受信。outer IPv6 source には mup-pe の per-VRF
-  `mup_gtp4_source_prefix` (`fd00:d::/64`、RFC 9433 §6.6) の直後にその anchor
-  (同一 RD の T2ST endpoint) を埋め込み (`fd00:d::ac10:fe:0:0`)、mup-gw の
+  読み GTP-U/IPv4 を gNB へ。gNB はセッションの TEID と QFI を載せ、UPF N3
+  anchor (`172.16.0.254`) を送信元とする GTP-U (UDP/2152) を受信。outer IPv6
+  source には mup-pe の per-VRF `mup_gtp4_source_prefix` (`fd00:d::/64`、
+  RFC 9433 §6.6) の直後にその anchor (同一 RD の T2ST endpoint) を埋め込み
+  (`fd00:d::ac10:fe:0:0`)、mup-gw の
   `End.M.GTP4.E` が同じビット位置 (`--gtp-v4-src-position 64`) から取り出す。
   anchor は embed → extract の鎖を通しで運ばれる。
 
@@ -95,8 +96,15 @@ install したこと (apply ログ + `headend_v4` map) を検証します。cont
 が SID を持たないため、これは SID 解決が動いた証明になります。downlink headend
 の source が UPF anchor を embed していること (RFC 9433 §6.6) も検証します。
 あわせて双方向のデータ経路 (DN で decap された uplink inner、gNB で UPF anchor
-を送信元とする downlink GTP-U を tcpdump 確認) も検証します。uplink の GTP-U は
-stdlib のみの `send_gtpu.py` (scapy 不要) で生成します。
+を送信元とする downlink GTP-U を tcpdump 確認) も検証します。downlink の検査では
+gNB が capture した GTP-U G-PDU をすべてデコードし、GTP-U ヘッダの TEID が
+セッションの 256、PDU Session Container の QFI がセッションの 9 であることも
+確かめます。どちらも controller の T1ST (`mup-c/start.sh`) が運ぶ値です。
+`End.M.GTP4.E` は gNB アドレス、TEID、QFI を mup-pe が SID に書いた
+`Args.Mob.Session` から読みます。引数の offset や配置が mup-pe と mup-gw で
+食い違うと、G-PDU が gNB に届かないか、届いても TEID か QFI が違うので、この
+検査が失敗します。uplink の GTP-U は stdlib のみの `send_gtpu.py` で生成し、downlink の
+pcap は stdlib のみの `check_gtpu.py` でデコードします (どちらも scapy 不要)。
 
 ## 実行
 

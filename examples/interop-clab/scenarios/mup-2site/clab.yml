@@ -34,6 +34,7 @@ topology:
       binds:
         - gnb/start.sh:/start.sh
         - send_gtpu.py:/send_gtpu.py
+        - check_gtpu.py:/check_gtpu.py
       exec:
         - sh /start.sh
 

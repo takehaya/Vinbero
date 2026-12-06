@@ -11,7 +11,8 @@
 #   2. uplink data: gNB GTP-U -> mup-gw (F-TEID) -SRv6-> mup-pe (End.DT4) ->
 #      DN receives the decapped inner packet;
 #   3. downlink data: DN -> mup-pe (H.Encaps) -SRv6-> mup-gw (End.M.GTP4.E)
-#      -> gNB receives GTP-U sourced from the UPF anchor.
+#      -> gNB receives GTP-U sourced from the UPF anchor, carrying the
+#      session's TEID and QFI.
 set -u
 
 P=clab-mup-2site
@@ -21,7 +22,8 @@ UE=10.1.0.1            # T1ST UE prefix
 DNHOST=10.0.0.1        # DN host (uplink inner dst)
 N3=172.16.0.254        # T2ST endpoint (gNB's GTP-U outer dst)
 GNB_IP=172.16.0.1      # T1ST gNB endpoint (downlink GTP-U outer dst)
-TEID=256               # session TEID (0x100)
+TEID=256               # session TEID (0x100; T1ST and T2ST in mup-c/start.sh)
+QFI=9                  # session QFI (T1ST in mup-c/start.sh)
 
 pass=0; fail=0
 ok() { echo "  PASS: $1"; pass=$((pass + 1)); }
@@ -108,11 +110,14 @@ rm -f "$ucap"
 # --- 3. Downlink: DN -> ... -> gNB receives GTP-U ---------------------------
 echo ""; echo "[3] downlink data plane (DN -> SRv6 -> End.M.GTP4.E -> gNB GTP-U)"
 dcap=$(mktemp)
-dexec "$GNB" timeout 10 tcpdump -nnli eth1 "udp port 2152" >"$dcap" 2>/dev/null &
+DPCAP=/tmp/downlink.pcap
+dexec "$GNB" rm -f "$DPCAP"
+dexec "$GNB" timeout 10 tcpdump -nni eth1 -U -w "$DPCAP" "udp port 2152" 2>/dev/null &
 dpid=$!
 sleep 1
 dexec "$DN" ping -c 5 -i 0.5 -W 2 "$UE" >/dev/null 2>&1 &
 wait "$dpid" 2>/dev/null
+dexec "$GNB" tcpdump -nnr "$DPCAP" >"$dcap" 2>/dev/null
 # The GTP-U must be sourced from the UPF N3 anchor and addressed to the gNB
 # endpoint, not just be any UDP/2152 packet. The anchor reaches the gNB through
 # the full RFC 9433 §6.6 chain: mup-pe embeds it in the outer IPv6 source and
@@ -131,6 +136,23 @@ else
     echo "      mup-pe headend entries:"; dexec "$PD" vbctl headend-v4 list --vrf vrf-cust 2>/dev/null | sed 's/^/      /' || true
 fi
 rm -f "$dcap"
+# The GTP-U must carry the session's TEID and QFI. End.M.GTP4.E reads the gNB
+# address, TEID and QFI from the Args.Mob.Session that mup-pe wrote into the
+# SID. If the two nodes disagree on the argument offset or layout, the packet
+# either goes to another address (no G-PDU reaches the gNB) or reaches it with
+# a wrong TEID or QFI, and this check fails in both cases. check_gtpu.py
+# decodes every downlink G-PDU in the capture (TEID from the GTP-U header, QFI
+# from the PDU Session Container) and fails unless there is at least one and
+# all of them carry the expected values.
+if gtpu=$(dexec "$GNB" python3 /check_gtpu.py "$DPCAP" --dst "$GNB_IP" --teid "$TEID" --qfi "$QFI" 2>&1); then
+    ok "downlink GTP-U at the gNB carries the session TEID $TEID and QFI $QFI"
+    printf '%s\n' "$gtpu" | sed 's/^/      /'
+else
+    ng "downlink GTP-U at the gNB does not carry the session TEID $TEID and QFI $QFI"
+    printf '%s\n' "$gtpu" | sed 's/^/      /'
+    echo "      mup-pe headend entries (the SID carries the args):"; dexec "$PD" vbctl headend-v4 list --vrf vrf-cust 2>/dev/null | sed 's/^/      /' || true
+    echo "      mup-gw End.M.GTP4.E (args offset):"; dexec "$PA" vbctl sid list 2>/dev/null | sed 's/^/      /' || true
+fi
 
 echo ""
 echo "=============================================="
