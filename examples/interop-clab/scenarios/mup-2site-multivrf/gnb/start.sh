@@ -12,10 +12,21 @@ set -u
 ip addr add 172.16.0.1/24 dev eth1 2>/dev/null || true
 ip link set eth1 up
 
-# Toolchain for the data-path test (stdlib send_gtpu.py + tcpdump).
-apk add --no-cache python3 tcpdump >/dev/null 2>&1 || true
-
 # Pre-resolve the access gateway so the first GTP-U send does not ARP-drop.
 ping -c 1 -W 2 172.16.0.254 >/dev/null 2>&1 || true
+
+# python3 runs the stdlib send_gtpu.py that test.sh sends with. alpine:3.20
+# does not ship it, so it is fetched at boot; a failed fetch is retried, and
+# its output kept in /tmp/apk.log for test.sh and diagnostics.sh to show.
+for i in 1 2 3 4 5; do
+    apk add --no-cache python3 >>/tmp/apk.log 2>&1 && break
+    echo "[start.sh] apk add attempt $i failed" >>/tmp/apk.log
+    [ "$i" -lt 5 ] && sleep $((i * 2))
+done
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "[start.sh] gnb NOT ready: python3 is missing after 5 apk add attempts; /tmp/apk.log:"
+    cat /tmp/apk.log
+    exit 1
+fi
 
 echo "[start.sh] gnb ready (N3 172.16.0.1 -> mup-gw 172.16.0.254)"

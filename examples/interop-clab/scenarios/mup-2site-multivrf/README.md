@@ -69,12 +69,30 @@ here; see mup-2site for the full bidirectional path):
 - `gnb-b → dn-b`: the byte-identical packet enters on eth2 → vrf_id 2 →
   direct SID `fd00:d:0:2::` → vrf-b → dn-b.
 
-`test.sh` asserts the control plane (both T2STs installed under distinct
-vrf_ids, each behind a gate of its own VRF: the gate is a headend entry, and
-a packet is looked up in the headend entries of the VRF its AC classifies it
-to, so vpn-a and vpn-b each have one and the global VRF none) and, for each VPN, that the burst reaches its
-own DN and that the other DN — which would happily accept the byte-identical
-inner packet — captures nothing (no cross-VRF leak).
+`test.sh` first checks that the alpine nodes have the tools the checks run
+with: tcpdump on dn-a / dn-b and python3 on gnb-a / gnb-b. The nodes fetch
+them with `apk add` at boot, retried up to five times, with the output kept
+in `/tmp/apk.log`. A node that still lacks its tool ends its start script
+with an error, but containerlab goes on with the deploy, so the test fails
+at this check and prints the node's `/tmp/apk.log`.
+
+It then asserts the control plane: mup-gw applied both per-VPN DSDs (for
+each of `65100:21` and `65100:22`, the latest DSD log line is an apply, not a
+withdraw, and carries that VPN's direct SID; lines are not counted, because
+a `vrf-bgp bind` that changes the import filter replays the received MUP
+routes and logs the same DSD again), and both T2STs are installed under
+distinct vrf_ids, each behind a gate of its own VRF (the gate is a headend
+entry, and a packet is looked up in the headend entries of the VRF its AC
+classifies it to, so vpn-a and vpn-b each have one and the global VRF none).
+For each VPN, the burst must reach its own DN, and the other DN — which would
+happily accept the byte-identical inner packet — must capture nothing (no
+cross-VRF leak). Each capture must have opened (tcpdump printed `listening
+on`) before the burst and still be running after it; if not, the check that
+reads it fails rather than passing on an empty capture.
+
+When a CI step fails, `diagnostics.sh` prints the full vinberod log and the
+vbctl and ip state of mup-gw, mup-pe and mup-c, and the tool check and
+`/tmp/apk.log` of the gNBs and DNs.
 
 ## Run
 

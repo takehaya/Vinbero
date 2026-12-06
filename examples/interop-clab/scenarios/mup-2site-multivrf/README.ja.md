@@ -67,12 +67,30 @@ mup-2site を参照)。
 - `gnb-b → dn-b`: byte 単位で同一のパケットが eth2 に入る → vrf_id 2 →
   direct SID `fd00:d:0:2::` → vrf-b → dn-b。
 
-`test.sh` は control plane (同一 {endpoint, TEID} の T2ST 2 本が別 vrf_id に
-install され、それぞれ自分の VRF の gate を持つこと。gate は headend エントリで、
+`test.sh` は最初に、検査に使う道具が alpine のノードにあることを確かめます。
+dn-a / dn-b の tcpdump と gnb-a / gnb-b の python3 です。ノードは起動時に
+`apk add` でこれらを取得し、失敗すると最大 5 回まで繰り返し、出力を
+`/tmp/apk.log` に残します。それでも道具が無いノードは start script をエラーで
+終えますが、containerlab はそのまま deploy を続けるので、test がこの確認で
+失敗し、そのノードの `/tmp/apk.log` を表示します。
+
+次に control plane を検証します。mup-gw が VPN ごとの DSD を 2 本とも apply
+したこと (`65100:21` と `65100:22` のそれぞれで、最後の DSD の log 行が withdraw
+ではなく apply で、その VPN の direct SID を持つこと。行数は数えません。import
+filter を変える `vrf-bgp bind` は受信済みの MUP 経路を replay し、同じ DSD を
+もう一度 log に書くためです) と、同一 {endpoint, TEID} の T2ST 2 本が別 vrf_id に
+install され、それぞれ自分の VRF の gate を持つこと (gate は headend エントリで、
 パケットは AC が分類した VRF の headend エントリで引かれるので、vpn-a と vpn-b
-に 1 本ずつあり、global VRF には無い) と、VPN ごとに自分の DN へ届き、
-byte 単位で同一の inner を受け入れてしまうはずのもう一方の DN には何も
-届かないこと (cross-VRF leak なし) を検証します。
+に 1 本ずつあり、global VRF には無い) です。続いて VPN ごとに、burst が自分の
+DN へ届き、byte 単位で同一の inner を受け入れてしまうはずのもう一方の DN には
+何も届かないこと (cross-VRF leak なし) を検証します。各 capture は burst の前に
+開いていて (tcpdump が `listening on` を出力)、burst の後もまだ動いている必要が
+あります。そうでなければ、その capture を読む判定は空の capture で PASS せず、
+FAIL になります。
+
+CI の step が失敗すると、`diagnostics.sh` が mup-gw、mup-pe、mup-c の vinberod
+の log 全体と vbctl / ip の状態、gNB と DN の道具の有無と `/tmp/apk.log` を
+出力します。
 
 ## 実行
 
