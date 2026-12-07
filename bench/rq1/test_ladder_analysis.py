@@ -73,6 +73,21 @@ class PooledTests(unittest.TestCase):
         self.assertIn('latency_median_ci95_us', got)
 
 
+class MeasurableTests(unittest.TestCase):
+    def test_only_measurable_moves_reach_the_pooled_statistics(self):
+        moves = [{'measurable': True, 'latency_us': 40.0}, {'measurable': True, 'latency_us': None},
+                 {'measurable': False, 'latency_us': None}, {'measurable': False, 'latency_us': None}]
+        self.assertEqual(analysis.measured_latencies(moves), [40.0, None])
+        rows = [dict(phase='measure', state='complete', level='r100', valid=True, passed=False, unmet=['sentinel_latency_max_us'],
+                     initial_ok=True, latencies=[40.0, None], sentinel_unmeasurable=2, sentinel_lost=0, old_after_first_new=0,
+                     other_endpoint=0, sentinel_misdelivered=0, drain_us=None, cpu_s=1.0, cpu_per_1k_s=None)]
+        item = analysis.summarize_cell(rows, EXAMPLE, 1, 20)
+        self.assertEqual(item['sentinel_unmeasurable'], 2)
+        self.assertEqual((item['sentinel']['events'], item['sentinel']['undetected']), (2, 1))
+        empty = analysis.summarize_cell([dict(rows[0], initial_ok=False, latencies=[])], EXAMPLE, 1, 20)
+        self.assertEqual(empty['sentinel'], {}, 'a cell without a ready trial reports no latency at all')
+
+
 class ScheduleTests(unittest.TestCase):
     def test_williams_design_balances_positions_and_carryover(self):
         for n in range(4, 9):

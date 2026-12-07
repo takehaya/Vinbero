@@ -147,8 +147,9 @@ class SentinelTests(unittest.TestCase):
             ladder_trial(root)
             # Four moves (B, A, B, A at 1.0, 2.0, 3.0, 4.0 ms); versions are
             # applied in order but late: B at 1.02 ms, A only at 3.2 ms (move
-            # 1 misses its window), B at 3.5 ms, A at 4.1 ms. The B seen at
-            # 3.5 ms is move 2's version and must not become move 3's.
+            # 1 misses its window), B at 3.5 ms, A at 4.1 ms. Move 2 (to B at
+            # 3.0 ms) would otherwise be credited with traffic that never left
+            # PE B; after the undetected move nothing can be attributed.
             events = [json.loads(l) for l in (root / 'events.jsonl').read_text().splitlines()]
             events += [{'kind': 'sentinel', 'tag': 3, 'prefix': check.PREFIX, 'sid': check.SID_B, 'start_ns': 3_000_000},
                        {'kind': 'sentinel', 'tag': 4, 'prefix': check.PREFIX, 'sid': check.SID_A, 'start_ns': 4_000_000}]
@@ -172,6 +173,37 @@ class SentinelTests(unittest.TestCase):
             self.assertEqual([m['measurable'] for m in got['moves']], [True, True, False, False])
             self.assertEqual([m['latency_us'] for m in got['moves']], [25.0, None, None, None])
             self.assertEqual((got['sentinel_undetected'], got['sentinel_unmeasurable']), (1, 2))
+
+    def test_an_in_flight_probe_does_not_credit_the_next_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # Three moves (B, A, B at 1.0, 2.0, 3.0 ms). A lands at 2.985 ms,
+            # so move 1 is detected; the probe sent at 2.980 ms still took the
+            # B path and arrives after the next move (3.001 ms). B is only
+            # applied at 3.5 ms: move 2 must not get 1 µs from that probe.
+            events = [json.loads(l) for l in (root / 'events.jsonl').read_text().splitlines()]
+            events.append({'kind': 'sentinel', 'tag': 3, 'prefix': check.PREFIX, 'sid': check.SID_B, 'start_ns': 3_000_000})
+            (root / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+            switches = [(1_020_000, 'pe-b'), (2_985_000, 'pe-a'), (3_500_000, 'pe-b')]
+            sent, pea, peb = [], [], []
+            for seq in range(360):
+                t = 900_000 + seq * STEP
+                sent.append(f'{seq},1,{t}')
+                where = 'pe-a'
+                for at, endpoint in switches:
+                    if t >= at:
+                        where = endpoint
+                delay = 21_000 if t == 2_980_000 else 5_000
+                (pea if where == 'pe-a' else peb).append(f'{seq},1,{where},{t + delay}')
+            (root / 'sent.csv').write_text('seq,tag,sent_unix_ns\n' + '\n'.join(sent) + '\n')
+            (root / 'pea.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(peb) + '\n')
+            (root / 'sender-schedule.json').write_text(json.dumps({'rate': 100000, 'start_unix_ns': 900_000, 'duration_ns': 3_600_000,
+                                                                  'requested_start_unix_ns': 900_000}))
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            self.assertEqual(got['moves'][1]['latency_us'], 995.0)
+            self.assertEqual(got['moves'][2]['latency_us'], 505.0, 'move 2 converges when B lands at 3.5 ms')
 
     def test_corrupt_capture_is_an_instrument_failure(self):
         with tempfile.TemporaryDirectory() as directory:

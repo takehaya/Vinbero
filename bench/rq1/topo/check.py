@@ -360,23 +360,27 @@ class ProbeIndex:
         return [seq for _t, seq in self.by_send[lo:hi]]
 
     def first_arrival(self, endpoint, at, sent_floor, sent_ceiling):
+        """(receive time, send time) of the first arrival at endpoint from at
+        on, of a probe sent in [sent_floor, sent_ceiling); None without one."""
         values = self.at_endpoint.get(endpoint, [])
         for recv, sent_at in values[bisect.bisect_left(values, (at, -1)):]:
             if sent_floor <= sent_at < sent_ceiling:
-                return recv
+                return recv, sent_at
         return None
 
 
-def move_metrics(index, moves, index_, arrivals, end_ns, measurable=True):
+def move_metrics(index, moves, index_, arrivals, end_ns, measurable=True, sent_floor=0):
     at, sid = moves[index]
     new = ENDPOINTS[sid]
     old = ENDPOINTS[moves[index - 1][1]] if index else "pe-a"
     until = moves[index + 1][0] if index + 1 < len(moves) else end_ns
     # The first arrival on the new path after the move. Probes sent before
     # the move but still in flight count, as in the single-move trial; a
-    # probe sent before the previous move, or after the next one, belongs to
-    # another transition, so a move that never converged stays undetected.
-    first_new = index_.first_arrival(new, at, moves[index - 1][0] if index else 0, until)
+    # probe sent before sent_floor (the probe that showed the previous move
+    # in effect), or after the next move, belongs to another transition, so a
+    # move that never converged stays undetected.
+    first = index_.first_arrival(new, at, sent_floor, until)
+    first_new, first_sent = first if first else (None, None)
     window = index_.sent_between(at, until)
     lost = misdelivered = old_after = other = 0
     for seq in window:
@@ -391,6 +395,7 @@ def move_metrics(index, moves, index_, arrivals, end_ns, measurable=True):
             else:
                 old_after += 1
     return {"index": index, "at_ns": at, "old": old, "new": new, "sent": len(window), "measurable": measurable,
+            "first_new_sent_ns": first_sent,
             "latency_us": (first_new - at) / 1000 if first_new is not None and measurable else None,
             "converged_after_next_move": first_new is not None and first_new >= until,
             "lost": lost, "misdelivered": misdelivered, "old_after_first_new": old_after, "other_endpoint": other}
@@ -444,11 +449,15 @@ def sentinel_metrics(trial, events):
     # later arrival on the same PE may come from that late version instead:
     # the rest of the cell is unmeasurable (no latency, not undetected), and
     # the cell already fails through the undetected move.
-    per_move, measurable = [], True
+    # A probe sent before the one that first showed a move in effect may
+    # still have taken the older path, so the next move only counts arrivals
+    # of probes sent after it.
+    per_move, measurable, floor = [], True, 0
     for i in range(len(moves)):
-        move = move_metrics(i, moves, index, arrivals, end_ns, measurable)
+        move = move_metrics(i, moves, index, arrivals, end_ns, measurable, floor)
         per_move.append(move)
         measurable = measurable and move["latency_us"] is not None
+        floor = max(moves[i][0], move["first_new_sent_ns"] or 0)
     before = [seq for seq, (t, _tag) in sent.items() if t < moves[0][0]]
     initial_other = sum(any(e != "pe-a" for e in arrivals.get(seq, {})) for seq in before)
     if not any("pe-a" in arrivals.get(seq, {}) for seq in before):

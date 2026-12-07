@@ -486,6 +486,12 @@ def same_value(value, text):
     return text == str(value)
 
 
+def measured_latencies(moves):
+    """The latencies of a trial's measurable sentinel moves; None marks one
+    that was not detected."""
+    return [m['latency_us'] for m in moves if m['measurable']]
+
+
 def pooled_latency(cells, seed, repetitions):
     """Median and p99 of every sentinel move over the cells' blocks, with a
     block bootstrap when there are enough blocks. An undetected move counts
@@ -555,7 +561,7 @@ def summarize_cell(rows, thresholds, seed, repetitions):
     else:
         item['drain_us'] = median_with_ci([r.get('drain_us') for r in valid], seed, repetitions)
         item['sentinel'] = pooled_latency([r for r in valid if r.get('initial_ok')], seed, repetitions)
-        item['sentinel']['unmeasurable'] = sum(r.get('sentinel_unmeasurable') or 0 for r in valid)
+        item['sentinel_unmeasurable'] = sum(r.get('sentinel_unmeasurable') or 0 for r in valid)
         for key in ('sentinel_lost', 'old_after_first_new', 'other_endpoint', 'sentinel_misdelivered'):
             item[key] = sum(r.get(key) or 0 for r in valid)
     item['plugin_dropped'] = sum(r.get('plugin_dropped') or 0 for r in valid)
@@ -600,7 +606,7 @@ def summarize_ladder(work, manifest, repetitions=2000):
         if task['state'] == 'complete':
             try:
                 verdict = validate_ladder_run(work, task, manifest)
-                row['latencies'] = [m['latency_us'] for m in verdict.pop('moves', []) if m['measurable']]
+                row['latencies'] = measured_latencies(verdict.pop('moves', []))
                 row.update(verdict)
                 row['valid'] = not verdict['quality_flags']
                 if thresholds and row['valid']:

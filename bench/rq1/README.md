@@ -272,7 +272,9 @@ row from the raw records alone:
   come from that late version, and the remaining moves of the cell are
   unmeasurable (`sentinel_unmeasurable`; no latency, not undetected). The cell
   fails through the undetected move, which counts as infinitely late in the
-  pooled statistics.
+  pooled statistics. A move also counts only arrivals of probes sent after the
+  probe that showed the previous move in effect, since earlier ones may still
+  have taken the older path.
 - `drain_us`: the first `rq1mapwatch` sweep that matched every expected entry,
   minus the start of the last successful load update. `burst_us` uses the
   start of the first update instead. The resolution is the sweep interval or
@@ -335,9 +337,10 @@ rule; `ladder-thresholds.example.json` shows the format with example values:
 `analysis.py` validates every trial from its raw records and writes
 `trials.csv`, `summary.json` and `report.md`. Per mode and rate it reports the
 valid, invalid and passing blocks (with a Wilson interval), the unmet limits,
-the sentinel latency median and p99 over every move of every valid block
-(nearest rank; with fewer than 100 moves only the maximum, marked
-`n_below_min`; an undetected move counts as infinitely late), the drain, burst
+the sentinel latency median and p99 over every measurable move of every valid
+block (nearest rank; with fewer than 100 moves only the maximum, marked
+`n_below_min`; an undetected move counts as infinitely late) with the number of
+unmeasurable moves beside them, the drain, burst
 and CPU medians, and block-bootstrap 95% intervals from 10 blocks on.
 `--criteria-ref` is copied into every `run.json`.
 
