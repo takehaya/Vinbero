@@ -338,6 +338,36 @@ func (p *PluginOps) ApplyBegin(kind uint32) (uint64, error) {
 	return gen, nil
 }
 
+func (p *PluginOps) decodeChunkHeadends(kind v1.PluginApplyKind, raw []*v1.PluginHeadendEntry) ([]declaredHeadend, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var src netip.Addr
+	if p.encapSource != nil {
+		if resolved, err := p.encapSource(); err != nil {
+			p.logger.Debug("resolving the encap source for a plugin declaration", zap.Error(err))
+		} else {
+			src = resolved
+		}
+	}
+	af := AFv4
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6 {
+		af = AFv6
+	}
+	entries := make([]declaredHeadend, 0, len(raw))
+	for _, e := range raw {
+		prefix, entry, err := DecodeHeadendEntry(e, af, src)
+		if err != nil {
+			return nil, fmt.Errorf("apply put: %w", err)
+		}
+		entries = append(entries, declaredHeadend{
+			HeadendDesired: HeadendDesired{TriggerPrefix: prefix, Entry: entry},
+			VRFName:        e.GetVrf(),
+		})
+	}
+	return entries, nil
+}
+
 // ApplyPut accumulates a chunk into an open transaction. Nothing reaches
 // the data plane here: a chunk that arrives and is then followed by a trap
 // must leave no trace.
@@ -362,20 +392,11 @@ func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 		return fmt.Errorf("apply put: transaction %d would hold %d entries, limit %d",
 			generation, len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared, p.maxEntries)
 	}
-	// Entries are counted, and so are the bytes inside them. A count alone
-	// bounds nothing: the repeated and string fields of one entry have no
-	// length of their own, so a guest can stay under both the entry limit
-	// and the per-chunk buffer limit and still make the host hold gigabytes
-	// -- by never committing, which is also why nothing here reclaims it.
 	size := chunkSize(&msg)
 	if txn.bytes+size > p.maxBytes {
 		return fmt.Errorf("apply put: transaction %d would hold %d bytes, limit %d",
 			generation, txn.bytes+size, p.maxBytes)
 	}
-	// A transaction is opened for one kind, and the apply reads only the
-	// field that kind names. A chunk carrying any other field is a
-	// declaration the plugin believes it made and the host would drop in
-	// silence, so it is refused instead.
 	if err := checkChunkKind(txn.kind, &msg); err != nil {
 		return fmt.Errorf("apply put: %w", err)
 	}
@@ -392,43 +413,11 @@ func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 		return nil
 	}
 
-	// Decoded into locals first, and merged into the transaction only
-	// once the whole chunk decodes. A guest that ignores the error this
-	// returns and commits anyway would otherwise apply the surviving half
-	// of a chunk the host said it had refused.
-	var (
-		entries []declaredHeadend
-		routes  []AdvertisedRoute
-		sids    []LocalSID
-	)
-	if len(msg.GetHeadendEntries()) > 0 {
-		// Resolved here, not at startup: a locator registered over RPC
-		// after the daemon came up is the common case, and an address
-		// captured before that is the one that did not exist yet.
-		var src netip.Addr
-		if p.encapSource != nil {
-			resolved, err := p.encapSource()
-			if err != nil {
-				p.logger.Debug("resolving the encap source for a plugin declaration", zap.Error(err))
-			} else {
-				src = resolved
-			}
-		}
-		af := AFv4
-		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6 {
-			af = AFv6
-		}
-		for _, e := range msg.GetHeadendEntries() {
-			prefix, entry, err := DecodeHeadendEntry(e, af, src)
-			if err != nil {
-				return fmt.Errorf("apply put: %w", err)
-			}
-			entries = append(entries, declaredHeadend{
-				HeadendDesired: HeadendDesired{TriggerPrefix: prefix, Entry: entry},
-				VRFName:        e.GetVrf(),
-			})
-		}
+	entries, err := p.decodeChunkHeadends(txn.kind, msg.GetHeadendEntries())
+	if err != nil {
+		return err
 	}
+	var routes []AdvertisedRoute
 	for _, r := range msg.GetAdvertisedRoutes() {
 		route, err := DecodeAdvertisedRoute(r)
 		if err != nil {
@@ -436,6 +425,7 @@ func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 		}
 		routes = append(routes, route)
 	}
+	var sids []LocalSID
 	for _, s := range msg.GetLocalSids() {
 		sid, err := DecodeLocalSID(s)
 		if err != nil {
@@ -1181,21 +1171,7 @@ func (p *PluginOps) retire() {
 // It is expressed as a reconcile of the subset that is still allowed,
 // because that is the operation the sets already implement: what is not
 // declared is pruned.
-func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
-	if p.strictInputs {
-		if err := p.Flush(); err != nil {
-			return 0, err
-		}
-		return 0, nil
-	}
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-
-	if p.services != nil {
-		if err := p.services.flush(p.owner); err != nil {
-			return 0, err
-		}
-	}
+func (p *PluginOps) pruneOutOfScopeHeadendsLocked() (int, error) {
 	var (
 		removed  int
 		firstErr error
@@ -1213,8 +1189,6 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 			if e.Entry == nil {
 				continue
 			}
-			// An entry of a VRF that no longer has a name is outside every
-			// scope.
 			name, named := heldVRFName(p.vrfs, e.VRF)
 			if named && p.caps.Has(wasm.CapHeadend) && p.guard.checkHeadendIn(af, name, e.TriggerPrefix, e.Entry.Mode) == nil {
 				keep = append(keep, e)
@@ -1223,39 +1197,61 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 		if len(keep) == len(held) {
 			continue
 		}
-		// This host cleanup only retains a subset of already-owned entries.
-		// A lowered quota must not prevent revocation while the other family
-		// still exceeds that quota. Guest declarations keep the normal limit.
 		res, err := p.headend.ApplySet(p.owner, af, keep, -1)
 		removed += res.Pruned
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
+	return removed, firstErr
+}
 
-	if p.localSIDs != nil {
-		held := p.localSIDs.LiveSIDs(p.owner)
-		keep := make([]LocalSID, 0, len(held))
-		for _, s := range held {
-			if p.caps.Has(wasm.CapLocalSID) && p.guard.checkLocalSID(s) == nil {
-				keep = append(keep, s)
-			}
+func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bool, error) {
+	if p.localSIDs == nil {
+		return 0, false, nil
+	}
+	held := p.localSIDs.LiveSIDs(p.owner)
+	keep := make([]LocalSID, 0, len(held))
+	for _, s := range held {
+		if p.caps.Has(wasm.CapLocalSID) && p.guard.checkLocalSID(s) == nil {
+			keep = append(keep, s)
 		}
-		if len(keep) != len(held) {
-			pruned, err := p.withdrawSIDReferencesLocked(ctx, keep)
-			removed += pruned
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				return removed, firstErr
-			}
-			res, err := p.localSIDs.PruneExcept(p.owner, keep)
-			removed += res.Pruned
-			if err != nil && firstErr == nil {
-				firstErr = err
-			}
+	}
+	if len(keep) == len(held) {
+		return 0, false, nil
+	}
+	removed, err := p.withdrawSIDReferencesLocked(ctx, keep)
+	if err != nil {
+		return removed, true, err
+	}
+	res, err := p.localSIDs.PruneExcept(p.owner, keep)
+	return removed + res.Pruned, false, err
+}
+
+func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
+	if p.strictInputs {
+		if err := p.Flush(); err != nil {
+			return 0, err
 		}
+		return 0, nil
+	}
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+
+	if p.services != nil {
+		if err := p.services.flush(p.owner); err != nil {
+			return 0, err
+		}
+	}
+	removed, firstErr := p.pruneOutOfScopeHeadendsLocked()
+
+	sidRemoved, abort, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
+	removed += sidRemoved
+	if err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if abort {
+		return removed, firstErr
 	}
 
 	if pruned, err := p.reconcileAdvertisedLocked(ctx); err != nil {

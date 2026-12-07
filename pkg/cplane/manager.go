@@ -585,29 +585,57 @@ func sameInputAuthority(old *plugin, reg Registration) bool {
 // preserving compatible, healthy state until the new instance re-declares
 // its desired set. Changed authority or configuration and unrestored input
 // state still follow the fail-closed prune before replay.
-func (m *Manager) Register(ctx context.Context, reg Registration) error {
+func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	if err := bpf.ValidatePluginBundleName(reg.Name); err != nil {
-		return err
+		return nil, err
 	}
-	if err := m.validateBackend(&reg); err != nil {
-		return err
+	if err := m.validateBackend(reg); err != nil {
+		return nil, err
 	}
-	// A capability with nothing in the scope to exercise it on is an inert
-	// registration: it runs, declares, and has every declaration refused,
-	// which reads as a broken plugin. Refused here rather than at the RPC
-	// so the restore path is held to it too -- a stored registration gone
-	// incoherent is refused instead of restored into that state.
 	policy, err := parseInputPolicy(reg.Input, reg.Families)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if policy != nil {
 		reg.Input = policy.spec
 		if m.snapshots == nil {
-			return fmt.Errorf("context input API requires a snapshot source")
+			return nil, fmt.Errorf("context input API requires a snapshot source")
 		}
 	}
 	if err := ScopeCoversCapabilities(reg.Capabilities, reg.Scope); err != nil {
+		return nil, err
+	}
+	return policy, nil
+}
+
+func (m *Manager) acquirePluginClaims(reg Registration) ([]uint16, error) {
+	if m.claims != nil {
+		previousClaims := m.claims.Claims(reg.Name)
+		if err := m.claims.Replace(reg.Name, reg.Behaviors); err != nil {
+			return nil, err
+		}
+		return previousClaims, nil
+	}
+	if len(reg.Behaviors) > 0 {
+		return nil, fmt.Errorf("cplane: plugin %q claims behaviors but no claim registry is configured", reg.Name)
+	}
+	return nil, nil
+}
+
+func (m *Manager) subscribePlugin(reg Registration) (func(), error) {
+	if m.source == nil {
+		return nil, nil
+	}
+	subscribe := m.source.Register
+	if qs, ok := m.source.(QuietSource); ok {
+		subscribe = qs.RegisterQuiet
+	}
+	return subscribe(reg.Name, reg.Families, m.handlerFor(reg.Name))
+}
+
+func (m *Manager) Register(ctx context.Context, reg Registration) error {
+	policy, err := m.prepareRegistration(&reg)
+	if err != nil {
 		return err
 	}
 	m.registerMu.Lock()
@@ -621,41 +649,15 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	if err := m.checkInputRegistration(reg, policy); err != nil {
 		return err
 	}
-
-	// Slots and locators are exclusive across plugins. A slot holds one
-	// program, so two plugins granted one slot would have one's SID dispatch
-	// into the other's program and read its aux under the wrong layout. A
-	// locator is a plugin's SID space, and advertising a SID is bounded to
-	// it, so two plugins sharing a locator would let one advertise a prefix
-	// pointing at the other's SID. Refused here, the same way a behavior
-	// claim another plugin holds is, so a region granted twice is caught
-	// before anything is installed.
 	if err := m.checkGrantsExclusive(reg.Name, reg.Scope); err != nil {
 		return err
 	}
-
-	// Claims are set before anything is instantiated, so a behavior another
-	// plugin holds stops the registration early. The previous set is kept
-	// so a failure can put it back: releasing the claims of a plugin that
-	// is still running would hand its routes straight to the built-in
-	// appliers, which is worse than the failed upgrade.
-	var previousClaims []uint16
-	if m.claims != nil {
-		previousClaims = m.claims.Claims(reg.Name)
-		// Replace rather than release-then-claim: an upgrade that drops a
-		// behavior must give it up, and doing that as two steps leaves a
-		// window where another plugin can take a codepoint this one still
-		// holds, which restoreClaims could then not put back.
-		if err := m.claims.Replace(reg.Name, reg.Behaviors); err != nil {
-			return err
-		}
-	} else if len(reg.Behaviors) > 0 {
-		return fmt.Errorf("cplane: plugin %q claims behaviors but no claim registry is configured", reg.Name)
+	previousClaims, err := m.acquirePluginClaims(reg)
+	if err != nil {
+		return err
 	}
 
 	reg.Limits = m.limits.Merge(reg.Limits)
-	// The running generation must not borrow bytes an API caller can mutate
-	// after registration: every restart uses the same module and config.
 	reg.Module = bytes.Clone(reg.Module)
 	reg.Config = bytes.Clone(reg.Config)
 	ownRegistrationAuthority(&reg)
@@ -666,38 +668,16 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		return err
 	}
 
-	// Everything that can still fail happens before the running plugin is
-	// touched. Subscribing is the last of those, and on an upgrade it used
-	// to run after the old instance had already been stopped -- so a
-	// subscription the demux refused left the operator with neither
-	// version registered, the old one closed and unrecoverable, and its
-	// state sitting in the maps.
-	var cancel func()
-	if m.source != nil {
-		subscribe := m.source.Register
-		if qs, ok := m.source.(QuietSource); ok {
-			subscribe = qs.RegisterQuiet
-		}
-		var err error
-		// The handler resolves the plugin by name at delivery time, so
-		// until the swap below it still reaches the version that is
-		// running. The overlap costs a duplicate event, which a consumer
-		// declaring desired sets absorbs.
-		cancel, err = subscribe(reg.Name, reg.Families, m.handlerFor(reg.Name))
-		if err != nil {
-			// Nothing has been published, so tearing the new one down
-			// leaves no trace of it, and the version that was running is
-			// still running.
-			m.teardown(ctx, p)
-			m.restoreClaims(reg.Name, previousClaims)
-			return fmt.Errorf("cplane: subscribe plugin %q: %w", reg.Name, err)
-		}
+	cancel, err := m.subscribePlugin(reg)
+	if err != nil {
+		m.teardown(ctx, p)
+		m.restoreClaims(reg.Name, previousClaims)
+		return fmt.Errorf("cplane: subscribe plugin %q: %w", reg.Name, err)
 	}
 
 	m.mu.Lock()
 	old, existed := m.plugins[reg.Name]
 	preserveInput := sameInputAuthority(old, reg) && bytes.Equal(old.reg.Config, reg.Config)
-	// Reserve registration replay before the new generation becomes observable.
 	p.pendingSnapshots++
 	defer func() {
 		m.mu.Lock()
@@ -717,26 +697,9 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		}
 	}
 	if existed {
-		// Stop the old instance without flushing: the new one inherits the
-		// owner tag and re-declares over the same state. This also cancels
-		// its subscription, ending the overlap.
 		m.teardown(ctx, old)
 	}
 
-	// The state under this owner is inherited whether it came from the
-	// instance just torn down or from before a daemon restart, and a
-	// registration must remove what its capabilities or scope no longer cover.
-	// The plugin cannot do this itself: its own declaration of that
-	// state is now refused, and refused whole, so it would simply stop
-	// reconciling with the old entries still installed.
-	//
-	// Not gated on having replaced something: a restore goes through here
-	// with nothing in the registry and its predecessor's writes still
-	// pinned in the maps, which is the same situation.
-	// An unchanged input authority and byte-identical configuration can keep the
-	// last complete forwarding set until the replacement's replay publishes.
-	// Recheck after closing the old
-	// worker: its final in-flight call may have discovered an input/output fault.
 	if !preserveInput || !old.ops.inputHandoffClean() {
 		if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
 			return m.failPrune(ctx, reg, p, removed, err)
@@ -746,12 +709,6 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		}
 	}
 
-	// The claim reaches back over routes that arrived before it, now that
-	// nothing else can fail. Retracting them from the built-in appliers is
-	// not undoable, so it waits until the plugin that is meant to take
-	// them over is built and subscribed: a module refused at admission
-	// would otherwise leave those routes removed from the appliers with
-	// nothing left implementing them.
 	if (m.claims != nil && len(reg.Behaviors) > 0) || (policy != nil && policy.hasDelegation()) {
 		if r, ok := m.source.(BuiltinRetractor); ok {
 			r.RetractClaimedFromBuiltins()
@@ -759,31 +716,11 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	}
 
 	if m.snapshots != nil {
-		// The snapshot comes before publication. What the plugin declared
-		// from configure is held either way, and holding it across the
-		// replay means its first applied declaration describes the whole
-		// network rather than the events that happened to be in the queue
-		// -- which, on a plugin that declares a desired set, is the
-		// difference between converging and pruning everything it owns.
-		//
-		// Registration replay has no completion barrier and can arrive
-		// before the new plugin is visible. Always take our own snapshot.
 		m.snapshot(p)
-	}
-
-	// A replay publishes on the worker after end-of-replay is handled.
-	// A source without snapshots has no such barrier to wait for.
-	if m.snapshots == nil {
+	} else {
 		m.publish(p, inst)
 	}
 
-	// Recorded only once it is actually running, so a module that could
-	// not start is not something a restart tries again forever.
-	//
-	// A failure here is reported rather than logged past. The plugin is
-	// running, so it is not undone, but "registered" means it survives a
-	// restart: an operator told it succeeded would find it gone, or find
-	// the version it replaced, with nothing having said so.
 	if err := m.store.Save(reg); err != nil {
 		m.logger.Error("a plugin is running but could not be persisted; "+
 			"it will not survive a restart",
@@ -792,10 +729,6 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 			"so it will not survive a restart: %w", reg.Name, err)
 	}
 
-	// A successful registration is, by definition, not unrestored. Clearing
-	// any stale record here is what keeps Forget from later deleting this now
-	// running plugin from the registry without tearing it down: Forget acts
-	// only on names still recorded unrestored.
 	m.clearUnrestored(reg.Name)
 
 	m.logger.Info("control-plane plugin registered",
