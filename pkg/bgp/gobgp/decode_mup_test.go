@@ -37,6 +37,67 @@ func TestDecodeMUP_ISD(t *testing.T) {
 	}
 }
 
+// mupServiceSID builds a Prefix-SID attribute with one SRv6 L3 Service TLV
+// carrying sid, behavior and the given SID Structure.
+func mupServiceSID(sid string, behavior gobgppkt.SRBehavior, st *gobgppkt.SRv6SIDStructureSubSubTLV) *gobgppkt.PathAttributePrefixSID {
+	info := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr(sid), behavior, st)
+	return gobgppkt.NewPathAttributePrefixSID(gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, info))
+}
+
+// An ISD keeps the SID Structure and endpoint behavior signalled with its SID,
+// here the 32/16/8/0 a gateway sends when it does not signal the argument
+// length.
+func TestDecodeMUP_ISDServiceSID(t *testing.T) {
+	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
+	nlri := gobgppkt.NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("192.0.2.0/24"))
+	st := gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 8, 0, 0, 0)
+
+	got := decodeMUPRoute(mupPath(nlri, mupServiceSID("fd00:a:0:100::", gobgppkt.ENDM_GTP4E, st)))
+	if got == nil {
+		t.Fatal("decodeMUPRoute returned nil")
+	}
+	if got.SRv6SID != "fd00:a:0:100::" {
+		t.Errorf("sid = %q, want fd00:a:0:100::", got.SRv6SID)
+	}
+	want := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8}
+	if got.SIDStructure != want {
+		t.Errorf("structure = %+v, want %+v", got.SIDStructure, want)
+	}
+	if got.EndpointBehavior != uint16(gobgppkt.ENDM_GTP4E) {
+		t.Errorf("behavior = %d, want End.M.GTP4.E (%d)", got.EndpointBehavior, gobgppkt.ENDM_GTP4E)
+	}
+}
+
+// Without a Prefix-SID attribute the SID, structure and behavior all stay zero.
+func TestDecodeMUP_ISDWithoutPrefixSID(t *testing.T) {
+	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
+	nlri := gobgppkt.NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("192.0.2.0/24"))
+
+	got := decodeMUPRoute(mupPath(nlri))
+	if got == nil {
+		t.Fatal("decodeMUPRoute returned nil")
+	}
+	if got.SRv6SID != "" || !got.SIDStructure.IsZero() || got.EndpointBehavior != 0 {
+		t.Errorf("sid/structure/behavior = %q/%+v/%d, want all zero", got.SRv6SID, got.SIDStructure, got.EndpointBehavior)
+	}
+}
+
+// An invalid SID Structure makes the whole Information Sub-TLV unusable: the
+// SID is dropped together with its structure and behavior.
+func TestDecodeMUP_ISDInvalidStructureDropsSID(t *testing.T) {
+	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
+	nlri := gobgppkt.NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("192.0.2.0/24"))
+	bad := gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 8, 72, 0, 64) // offset without transposition length
+
+	got := decodeMUPRoute(mupPath(nlri, mupServiceSID("fd00:a:0:100::", gobgppkt.ENDM_GTP4E, bad)))
+	if got == nil {
+		t.Fatal("decodeMUPRoute returned nil")
+	}
+	if got.SRv6SID != "" || !got.SIDStructure.IsZero() || got.EndpointBehavior != 0 {
+		t.Errorf("sid/structure/behavior = %q/%+v/%d, want all zero", got.SRv6SID, got.SIDStructure, got.EndpointBehavior)
+	}
+}
+
 func TestDecodeMUP_DSD(t *testing.T) {
 	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
 	nlri := gobgppkt.NewMUPDirectSegmentDiscoveryRoute(rd, netip.MustParseAddr("192.0.2.1"))

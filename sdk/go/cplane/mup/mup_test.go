@@ -120,6 +120,9 @@ func TestDownlinkRejectsUnsafeProfile(t *testing.T) {
 		"function-overlap":  func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) { p.Right.Service.Value.Structure.Function = 16 },
 		"short-argument":    func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) { p.Right.Service.Value.Structure.Argument = 64 },
 		"missing-structure": func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) { p.Right.Service.Value.HasStructure = false },
+		"zero-function": func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) {
+			p.Right.Service.Value.Structure = gobgppath.SIDStructure{LocatorBlock: 32, LocatorNode: 24, Argument: 72}
+		},
 		"missing-sid": func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) {
 			p.Right.Service = resolve.Absent[gobgppath.ServiceSID]("missing")
 		},
@@ -136,6 +139,28 @@ func TestDownlinkRejectsUnsafeProfile(t *testing.T) {
 				t.Fatal("unsafe profile accepted")
 			}
 		})
+	}
+}
+
+// A gateway that does not signal the argument length (AL 0) still gets its
+// arguments at the end of the function: 32/16/8/0 at byte 7.
+func TestDownlinkAcceptsUnsignalledArgumentLength(t *testing.T) {
+	a := ST1Selector().Project(entry(bgp.NewMUPType1SessionTransformedRoute(rd(), prefix("10.0.0.1/32"), teid(256), 9, addr("172.16.0.1"), nil))).Value
+	attr := bgp.NewPathAttributePrefixSID(bgp.NewSRv6ServiceTLV(bgp.TLVTypeSRv6L3Service, bgp.NewSRv6InformationSubTLV(addr("fd00:a:0:100::"), bgp.ENDM_GTP4E, bgp.NewSRv6SIDStructureSubSubTLV(32, 16, 8, 0, 0, 0))))
+	b := ISDSelector().Project(entry(bgp.NewMUPInterworkSegmentDiscoveryRoute(rd(), prefix("172.16.0.0/24")), attr))
+	if b.State != resolve.Present || b.Value.Service.Value.Structure.Argument != 0 {
+		t.Fatalf("projection %v", b)
+	}
+	pair := resolve.Pair[ST1, ISD]{Left: a, Right: b.Value, Context: "mobile"}
+	out, err := BuildDownlink(pair, DownlinkContext{Source: addr("fd00:feed::1"), ArgsOffset: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Entry.Segments) != 1 || out.Entry.Segments[0] != "fd00:a:0:1ac:1000:124:0:100" {
+		t.Fatalf("unexpected output %+v", out)
+	}
+	if _, err := BuildDownlink(pair, DownlinkContext{Source: addr("fd00:feed::1"), ArgsOffset: 6}); err == nil {
+		t.Fatal("configured offset that differs from the SID structure accepted")
 	}
 }
 func event(t *testing.T, n *bgp.MUPNLRI, peer string, attrs ...bgp.PathAttributeInterface) cplane.Event {

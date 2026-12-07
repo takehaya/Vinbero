@@ -12,7 +12,9 @@ import (
 )
 
 // DownlinkContext supplies the complete SRv6 outer source and the remote
-// GTP4 profile's byte offset. It never discovers an UPF anchor from an ST2.
+// GTP4 profile's byte offset. BuildDownlink rejects an ISD whose SID
+// Structure puts the arguments elsewhere (see ArgsOffset). It never
+// discovers an UPF anchor from an ST2.
 // RQI is explicit because the pinned ST1 codec carries QFI but no RQI field.
 type DownlinkContext struct {
 	Source     netip.Addr
@@ -37,6 +39,8 @@ func serviceForBuild(v resolve.Value[gobgppath.ServiceSID]) (gobgppath.ServiceSI
 
 // BuildDownlink encodes RFC 9433's GTP4 Args.Mob.Session into the selected
 // ISD SID. A missing/invalid SID rejects this pair, never selects another ISD.
+// The ISD must carry a SID Structure that ArgsOffset accepts for the GTP4
+// argument area at ctx.ArgsOffset.
 func BuildDownlink(pair resolve.Pair[ST1, ISD], ctx DownlinkContext) (cplane.ForwardingHeadend, error) {
 	var out cplane.ForwardingHeadend
 	s, d := pair.Left, pair.Right
@@ -59,14 +63,19 @@ func BuildDownlink(pair resolve.Pair[ST1, ISD], ctx DownlinkContext) (cplane.For
 	if sid.Behavior != uint16(bgp.ENDM_GTP4E) {
 		return out, fmt.Errorf("selected ISD is not End.M.GTP4.E")
 	}
-	st := sid.Structure
-	functionEnd := int(st.LocatorBlock) + int(st.LocatorNode) + int(st.Function)
-	if !sid.HasStructure || st.Function == 0 || int(st.LocatorBlock)+int(st.LocatorNode) == 0 || ctx.ArgsOffset > 7 || functionEnd != int(ctx.ArgsOffset)*8 || st.Argument < 72 {
-		return out, fmt.Errorf("SID structure does not protect the configured 72-bit GTP4 argument area")
+	if !sid.HasStructure {
+		return out, fmt.Errorf("SID structure does not protect the GTP4 argument area: %w", ErrNoSIDStructure)
+	}
+	argsOffset, err := ArgsOffset(sid.Structure, GTP4ArgsLen, GTP4MaxArgsOffset)
+	if err != nil {
+		return out, fmt.Errorf("SID structure does not protect the GTP4 argument area: %w", err)
+	}
+	if argsOffset != ctx.ArgsOffset {
+		return out, fmt.Errorf("SID structure puts the GTP4 arguments at byte %d, not at the configured args_offset %d", argsOffset, ctx.ArgsOffset)
 	}
 	bytes := sid.Address.As16()
 	endpoint := s.Endpoint.As4()
-	offset := int(ctx.ArgsOffset)
+	offset := int(argsOffset)
 	copy(bytes[offset:offset+4], endpoint[:])
 	bytes[offset+4] = (s.QFI << 2) | (ctx.RQI << 1)
 	binary.BigEndian.PutUint32(bytes[offset+5:offset+9], s.TEID)

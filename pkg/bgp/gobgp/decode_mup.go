@@ -13,10 +13,11 @@ import (
 // decodeMUPRoute builds the Vinbero view of a received BGP MUP path (SAFI 85,
 // Architecture Type 1 / 3GPP-5G, draft-mpmz-bess-mup-safi). One envelope covers
 // all four route types; the type switch fills only the fields that type carries.
-// The SRv6 segment SID (interwork/direct locator:function) comes from the
-// Prefix-SID attribute's SRv6 Services TLV via the shared decodeSRv6SID, and the
-// MUP Extended Community segment identifier (used to resolve a T2ST against its
-// Direct Segment) from decodeMUPSegmentID.
+// The SRv6 segment SID (interwork/direct locator:function), its SID Structure
+// and its endpoint behavior come from the Prefix-SID attribute's SRv6 Services
+// TLV via decodeMUPServiceSID, and the MUP Extended Community segment
+// identifier (used to resolve a T2ST against its Direct Segment) from
+// decodeMUPSegmentID.
 //
 // Returns nil when the path is not a 3GPP-5G MUP NLRI so the caller skips it.
 func decodeMUPRoute(p *apiutil.Path) *bgp.MUPRoute {
@@ -27,8 +28,8 @@ func decodeMUPRoute(p *apiutil.Path) *bgp.MUPRoute {
 	r := &bgp.MUPRoute{
 		RTs:     decodeRouteTargets(p.Attrs),
 		NextHop: decodeNextHop(p.Attrs),
-		SRv6SID: decodeSRv6SID(p.Attrs, 0, gobgppkt.TLVTypeSRv6L3Service),
 	}
+	r.SRv6SID, r.SIDStructure, r.EndpointBehavior = decodeMUPServiceSID(p.Attrs)
 	r.SegmentID2, r.SegmentID4 = decodeMUPSegmentID(p.Attrs)
 
 	switch rt := nlri.RouteTypeData.(type) {
@@ -81,6 +82,24 @@ func decodeMUPRoute(p *apiutil.Path) *bgp.MUPRoute {
 		return nil
 	}
 	return r
+}
+
+// decodeMUPServiceSID returns the segment SID, its SID Structure and its
+// endpoint behavior. All three come from one Information Sub-TLV of the SRv6
+// L3 Service TLV, as in decodeVPNRoute, so the structure and behavior always
+// describe the SID returned with them. MUP NLRIs carry no MPLS label, so the
+// label input is 0. All three are zero when the path has no usable SID,
+// including one whose SID Structure fails validation.
+func decodeMUPServiceSID(attrs []gobgppkt.PathAttributeInterface) (string, bgp.SIDStructure, uint16) {
+	sid, st, behavior, ok := srv6ServiceSID(attrs, 0, gobgppkt.TLVTypeSRv6L3Service)
+	if !ok {
+		return "", bgp.SIDStructure{}, 0
+	}
+	addr, ok := netip.AddrFromSlice(sid)
+	if !ok {
+		return "", bgp.SIDStructure{}, 0
+	}
+	return addr.String(), st, behavior
 }
 
 // rdString renders a route distinguisher, tolerating a nil interface value.
