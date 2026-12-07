@@ -265,8 +265,16 @@ row from the raw records alone:
   single-move trial. A flagged cell is invalid.
 
 An arm that cannot keep up does not fail the trial; only instrument failures
-(setup, BGP, readiness, a load call that fails, inconsistent captures, a
-listing mismatch) do.
+(setup, a load generator that exits or whose call fails, inconsistent
+captures, a listing mismatch) do. An arm that never reaches the initial state
+within 120 s while the generator runs (for example a plugin that runs out of
+memory and restarts) ends the trial early with `initial_ok: false`,
+`not-ready.json` (the readiness error, whether the daemon and relay were
+alive, the plugin's statistics and any guest error in the daemon log) and a
+failing cell. The per-trial daemon configuration raises the `headendv4` and
+`ecmp_group` capacities above `LOAD_PREFIXES`: the builtin applier puts each
+VPN prefix in its own ECMP group, and the default of 1,024 groups would refuse
+the 1,025th prefix.
 
 ## Ladder suites and the pass rule
 

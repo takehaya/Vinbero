@@ -138,7 +138,8 @@ def ladder_session(root, modes=('builtin',), levels=('r0', 'r100'), blocks=2):
         trial.mkdir(parents=True)
         burst = task['level'].startswith('b')
         updates = 0 if task['level'] == 'r0' else 8
-        test_ladder.ladder_trial(trial, prefixes=4, updates=updates, burst=8 if burst else 0, sentinel=not burst)
+        test_ladder.ladder_trial(trial, prefixes=4, updates=updates, burst=analysis.level_value(task['level']) if burst else 0,
+                                 sentinel=not burst, rate=0 if burst else analysis.level_value(task['level']))
         (directory / 'bin').mkdir()
         for name in manifest['sha256']:
             (directory / 'bin' / Path(name).name).write_bytes(Path(name).name.encode())
@@ -165,6 +166,28 @@ def ladder_session(root, modes=('builtin',), levels=('r0', 'r100'), blocks=2):
 
 
 class LadderSummaryTests(unittest.TestCase):
+    def test_not_ready_arm_fails_the_cell_and_the_suite_goes_on(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = ladder_session(root, levels=('b8',), blocks=2)
+            task = manifest['tasks'][0]
+            directory = root / 'runs' / task['id']
+            trial = directory / 'trial-1'
+            for name in ('expected.json', 'drain.json', 'final.json', 'samples.jsonl', 'initial.json', 'mapcompare.json',
+                         'mapwatch-affinity.json', 'sampler-affinity.json'):
+                (trial / name).unlink(missing_ok=True)
+            suite.write_json(trial / 'not-ready.json', dict(reason='readiness failed: plugin is dead', load_rate=0, load_burst=8,
+                                                            prefixes=4, daemon_alive=True, relay_alive=None,
+                                                            plugin={'restarts': '5', 'dead': True}, guest_errors=['out of memory']))
+            verdict = check.ladder_verdict(trial)
+            values = ['1', task['mode']] + ['' if verdict.get(k) is None else str(verdict[k]) for k in check.LADDER_FIELDS[2:]]
+            (directory / 'results.csv').write_text(','.join(check.LADDER_FIELDS) + '\n' + ','.join(values) + '\n')
+            rows, summary = analysis.summarize(root)
+            self.assertTrue(summary['complete'], [r['error'] for r in rows if r['error']])
+            cell = summary['cells']['builtin']['b8']
+            self.assertEqual((cell['valid'], cell['passed'], cell['not_ready']), (2, 1, 1))
+            self.assertEqual(rows[0]['plugin_restarts'], 5)
+
     def test_session_is_validated_and_judged(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

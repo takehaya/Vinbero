@@ -29,7 +29,7 @@ MODES = ("builtin", "builtin-idle", "cplane", "cplane-native", "relay", "direct"
 GROUP_MODES = ("builtin", "builtin-idle")
 # results.csv of a ladder trial; analysis.py recomputes every column from the raw records.
 LADDER_FIELDS = ("trial", "mode", "load_rate", "load_burst", "prefixes", "updates_ok", "updates_skipped",
-                 "sentinel_skipped", "sentinel_moves", "sentinel_latency_max_us", "sentinel_lost",
+                 "sentinel_skipped", "initial_ok", "sentinel_moves", "sentinel_latency_max_us", "sentinel_lost",
                  "old_after_first_new", "other_endpoint", "sentinel_misdelivered", "drain_us", "burst_us",
                  "final_ok", "plugin_dropped", "plugin_snapshots", "cpu_s", "cpu_per_1k_s", "probes_sent",
                  "probes_received", "quality_flags")
@@ -454,14 +454,53 @@ def sentinel_metrics(trial, events):
     }
 
 
+def not_ready_record(args):
+    """What is known about an arm that never reached the initial state."""
+    reason = Path(args.readiness).read_text().strip().splitlines()[-1:] or ["readiness failed"]
+    record = {"reason": reason[0], "load_rate": args.load_rate, "load_burst": args.load_burst, "prefixes": args.prefixes,
+              "daemon_alive": process_alive(args.daemon_pid), "relay_alive": process_alive(args.relay_pid) if args.relay_pid else None,
+              "plugin": None, "guest_errors": []}
+    log = Path(args.daemon_log).read_text(errors="replace") if Path(args.daemon_log).exists() else ""
+    record["guest_errors"] = sorted({m for m in ("out of memory", "unreachable", "stack overflow") if m in log})
+    if record["daemon_alive"] and args.mode in PLUGIN_MODES:
+        try:
+            plugins = rpc(args.rpc, "PluginService", "CplanePluginStats").get("plugins", [])
+            record["plugin"] = plugins[0] if plugins else None
+        except (OSError, ValueError) as error:
+            record["plugin_error"] = str(error)
+    return record
+
+
+def process_alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] not in ("Z", "X")
+    except (OSError, IndexError):
+        return False
+
+
+def not_ready_verdict(trial):
+    record = json.loads((trial / "not-ready.json").read_text())
+    plugin = record.get("plugin") or {}
+    return {"load_rate": record["load_rate"], "load_burst": record["load_burst"], "prefixes": record["prefixes"],
+            "initial_ok": False, "initial_error": record["reason"], "sentinel": not record["load_burst"],
+            "slots": 0, "updates_ok": 0, "updates_skipped": 0, "sentinel_skipped": 0,
+            "drain_matched": False, "drain_applicable": not record["load_burst"], "drain_us": None, "burst_us": None,
+            "final_ok": False, "final_error": record["reason"], "daemon_alive": record["daemon_alive"],
+            "plugin_restarts": int(plugin["restarts"]) if "restarts" in plugin else None,
+            "plugin_dead": bool(plugin.get("dead")) if plugin else None,
+            "guest_errors": ";".join(record["guest_errors"]), "quality_flags": ""}
+
+
 def ladder_verdict(trial):
     """Everything the ladder analysis needs from one trial directory."""
     trial = Path(trial)
+    if (trial / "not-ready.json").exists():
+        return not_ready_verdict(trial)
     expected = json.loads((trial / "expected.json").read_text())
     if not expected["complete"] or expected["family"] != "vpnv4":
         raise ValueError(f"load generator did not complete: {expected.get('error')}")
     events = read_events(trial / "events.jsonl")
-    verdict = {"load_rate": expected["rate"], "load_burst": expected["burst"], "prefixes": len(expected["prefixes"]),
+    verdict = {"initial_ok": True, "load_rate": expected["rate"], "load_burst": expected["burst"], "prefixes": len(expected["prefixes"]),
                "slots": expected["slots"], "updates_ok": expected["updates_ok"], "updates_skipped": expected["updates_skipped"],
                "sentinel_skipped": expected["sentinel_skipped"], "sentinel": expected["sentinel"]}
     flags = []
@@ -480,7 +519,7 @@ def ladder_verdict(trial):
     verdict["mapwatch_max_sweep_us"] = drain["max_sweep_ns"] / 1000
     updated = expected["updates_ok"] > 0
     verdict["drain_applicable"] = updated and not expected["burst"]
-    verdict["drain_us"] = (observed - expected["last_update_start_ns"]) / 1000 if observed and updated else None
+    verdict["drain_us"] = (observed - expected["last_update_start_ns"]) / 1000 if observed and verdict["drain_applicable"] else None
     verdict["burst_us"] = (observed - expected["first_update_start_ns"]) / 1000 if observed and expected["burst"] else None
     final = json.loads((trial / "final.json").read_text())
     verdict["final_ok"] = final["final_ok"]
@@ -553,6 +592,17 @@ def main():
     ladder.add_argument("--trial-number", default="1")
     ladder.add_argument("--mode", choices=MODES)
     commands.add_parser("ladder-header", help="print the results.csv header of a ladder trial")
+    ready = commands.add_parser("not-ready", help="record an arm that never reached the initial state")
+    ready.add_argument("--rpc", default="127.0.0.1:18081")
+    ready.add_argument("--mode", choices=MODES, required=True)
+    ready.add_argument("--readiness", required=True)
+    ready.add_argument("--daemon-log", required=True)
+    ready.add_argument("--daemon-pid", type=int, required=True)
+    ready.add_argument("--relay-pid", type=int)
+    ready.add_argument("--load-rate", type=int, required=True)
+    ready.add_argument("--load-burst", type=int, required=True)
+    ready.add_argument("--prefixes", type=int, required=True)
+    ready.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "capture":
         verify_capture(args.sent, args.recv, args.change_ns)
@@ -569,6 +619,8 @@ def main():
                 csv.writer(stream).writerow(values)
     elif args.command == "ladder-header":
         print(",".join(LADDER_FIELDS))
+    elif args.command == "not-ready":
+        args.out.write_text(json.dumps(not_ready_record(args), indent=2) + "\n")
     else:
         run_wait(args)
 

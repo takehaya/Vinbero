@@ -442,18 +442,26 @@ def validate_ladder_run(work, task, manifest):
     if config != manifest['affinity']:
         raise ValueError(f"{task['id']}: CPU assignment changed")
     trial = directory / 'trial-1'
-    records = {'daemon': 'daemon', 'bgp': 'bgp', 'mapwatch': 'observer', 'sampler': 'observer'}
-    if not burst:
-        records.update(sender='sender', receiver_a='receiver_a', receiver_b='receiver_b')
+    verdict = check.ladder_verdict(trial)
+    # An arm that never reached the initial state stops the trial before the
+    # observers and the probes start.
+    records = {'daemon': 'daemon', 'bgp': 'bgp'}
+    if verdict['initial_ok']:
+        records.update(mapwatch='observer', sampler='observer')
+        if not burst:
+            records.update(sender='sender', receiver_a='receiver_a', receiver_b='receiver_b')
     if task['mode'] in ('relay', 'direct'):
         records['relay'] = 'daemon'
     check_affinity(trial, task, config, records)
-    load = check.load_prefixes('10.1.0.0', int(wanted['LOAD_PREFIXES']), check.SID_A)
-    check.verify(read_json(trial / 'initial.json'), task['mode'], None if burst else check.SID_A, None, load)
-    verdict = check.ladder_verdict(trial)
-    compare = read_json(trial / 'mapcompare.json')
-    if compare.get('equal') is not True:
-        verdict['quality_flags'] = ';'.join(filter(None, [verdict['quality_flags'], 'mapcompare_unstable']))
+    if (verdict['load_rate'], verdict['load_burst'], verdict['prefixes']) != (
+            0 if burst else level_value(task['level']), level_value(task['level']) if burst else 0, int(wanted['LOAD_PREFIXES'])):
+        raise ValueError(f"{task['id']}: the trial ran another load than scheduled")
+    if verdict['initial_ok']:
+        load = check.load_prefixes('10.1.0.0', int(wanted['LOAD_PREFIXES']), check.SID_A)
+        check.verify(read_json(trial / 'initial.json'), task['mode'], None if burst else check.SID_A, None, load)
+        compare = read_json(trial / 'mapcompare.json')
+        if compare.get('equal') is not True:
+            verdict['quality_flags'] = ';'.join(filter(None, [verdict['quality_flags'], 'mapcompare_unstable']))
     rows = list(csv_rows(directory / 'results.csv', list(check.LADDER_FIELDS)))
     if len(rows) != 1 or rows[0][:2] != ['1', task['mode']]:
         raise ValueError(f"{task['id']}: expected exactly one result row")
@@ -530,24 +538,23 @@ def summarize_cell(rows, thresholds, seed, repetitions):
     passed = [r for r in valid if r['passed']]
     item = {'planned': len(measured), 'completed': len(complete), 'failed': sum(r['state'] == 'failed' for r in measured),
             'valid': len(valid), 'invalid': len(complete) - len(valid), 'passed': len(passed),
+            'not_ready': sum(r.get('initial_ok') is False for r in valid),
             'pass_fraction': len(passed) / len(valid) if valid else None, 'pass_fraction_ci95': wilson(len(passed), len(valid)),
             'unmet': {}}
     for r in valid:
         for key in r['unmet']:
             item['unmet'][key] = item['unmet'].get(key, 0) + 1
-    item['cpu_per_1k_s'] = median_with_ci([r['cpu_per_1k_s'] for r in valid], seed, repetitions)
-    item['cpu_s'] = median_with_ci([r['cpu_s'] for r in valid], seed, repetitions)
+    item['cpu_per_1k_s'] = median_with_ci([r.get('cpu_per_1k_s') for r in valid], seed, repetitions)
+    item['cpu_s'] = median_with_ci([r.get('cpu_s') for r in valid], seed, repetitions)
     item['host_steal_s'] = median_with_ci([r.get('host_steal_s') for r in complete], seed, repetitions)
     item['host_loadavg_max'] = max([r['host_loadavg_max'] for r in complete if r.get('host_loadavg_max') is not None], default=None)
     if burst:
-        item['burst_us'] = median_with_ci([r['burst_us'] for r in valid], seed, repetitions)
+        item['burst_us'] = median_with_ci([r.get('burst_us') for r in valid], seed, repetitions)
     else:
-        item['drain_us'] = median_with_ci([r['drain_us'] for r in valid], seed, repetitions)
-        item['sentinel'] = pooled_latency(valid, seed, repetitions)
-        item['sentinel_lost'] = sum(r['sentinel_lost'] for r in valid)
-        item['old_after_first_new'] = sum(r['old_after_first_new'] for r in valid)
-        item['other_endpoint'] = sum(r['other_endpoint'] for r in valid)
-        item['sentinel_misdelivered'] = sum(r['sentinel_misdelivered'] for r in valid)
+        item['drain_us'] = median_with_ci([r.get('drain_us') for r in valid], seed, repetitions)
+        item['sentinel'] = pooled_latency([r for r in valid if r.get('initial_ok')], seed, repetitions)
+        for key in ('sentinel_lost', 'old_after_first_new', 'other_endpoint', 'sentinel_misdelivered'):
+            item[key] = sum(r.get(key) or 0 for r in valid)
     item['plugin_dropped'] = sum(r.get('plugin_dropped') or 0 for r in valid)
     item['plugin_restarted'] = sum(bool(r.get('plugin_restarted')) for r in valid)
     return item

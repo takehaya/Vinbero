@@ -17,7 +17,7 @@ def write_jsonl(path, records):
 
 
 def ladder_trial(root, prefixes=4, updates=8, burst=0, sentinel=True, drain_matched=True, final_ok=True,
-                 skipped=0, relay=False):
+                 skipped=0, relay=False, rate=100):
     """A synthetic ladder trial. Two sentinel moves (to PE B at 1.0 ms, back
     to PE A at 2.0 ms) switch the probes at 1.02 ms and 2.03 ms. One probe is
     lost, one arrives at the old PE after the new one was seen, and one probe
@@ -33,7 +33,7 @@ def ladder_trial(root, prefixes=4, updates=8, burst=0, sentinel=True, drain_matc
                    {'kind': 'sentinel', 'tag': 2, 'prefix': check.PREFIX, 'sid': check.SID_A, 'start_ns': 2_000_000, 'end_ns': 2_000_500}]
     write_jsonl(root / 'events.jsonl', events)
     expected = {'complete': True, 'error': '', 'family': 'vpnv4', 'start_ns': 1_000_000, 'end_ns': 2_100_000,
-                'rate': 0 if burst else 100, 'burst': burst, 'duration_ns': 1_000_000, 'sessions': None, 'prefixes': load,
+                'rate': 0 if burst else rate, 'burst': burst, 'duration_ns': 1_000_000, 'sessions': None, 'prefixes': load,
                 'sentinel': sentinel, 'sentinel_prefix': check.PREFIX if sentinel else '', 'sentinel_sid': check.SID_A if sentinel else '',
                 'sentinel_successful_updates': 2 if sentinel else 0, 'sentinel_skipped': 0, 'slots': updates + skipped,
                 'updates_ok': updates, 'updates_failed': 0, 'updates_skipped': skipped,
@@ -133,6 +133,7 @@ class VerdictTests(unittest.TestCase):
             v = check.ladder_verdict(directory)
             self.assertEqual(v['burst_us'], 949.9)  # from the first update start
             self.assertFalse(v['drain_applicable'])
+            self.assertIsNone(v['drain_us'], 'a burst has no drain')
             self.assertNotIn('sentinel_moves', v)
 
     def test_idle_rate_and_failures_are_recorded(self):
@@ -154,6 +155,31 @@ class VerdictTests(unittest.TestCase):
             (Path(directory) / 'expected.json').write_text(json.dumps(expected))
             with self.assertRaises(ValueError):
                 check.ladder_verdict(directory)
+
+
+class NotReadyTests(unittest.TestCase):
+    def test_arm_that_never_got_ready_is_a_failing_cell(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / 'readiness.log'
+            log.write_text('readiness failed: headend prefixes differ: 4088 present, 4096 expected\n')
+            (root / 'daemon.log').write_text('WARN restarting ... runtime: out of memory: cannot allocate\n')
+            args = type('Args', (), dict(readiness=log, daemon_log=root / 'daemon.log', daemon_pid=1 << 30, relay_pid=None,
+                                         load_rate=0, load_burst=4096, prefixes=4096, mode='cplane', rpc='127.0.0.1:1'))()
+            record = check.not_ready_record(args)
+            self.assertEqual(record['reason'], 'readiness failed: headend prefixes differ: 4088 present, 4096 expected')
+            self.assertEqual(record['guest_errors'], ['out of memory'])
+            self.assertFalse(record['daemon_alive'])
+            (root / 'not-ready.json').write_text(json.dumps(record))
+            v = check.ladder_verdict(root)
+            self.assertFalse(v['initial_ok'])
+            self.assertFalse(v['final_ok'])
+            self.assertIsNone(v['burst_us'])
+            self.assertEqual(v['quality_flags'], '', 'an arm result, not an invalid cell')
+            for field in check.LADDER_FIELDS[2:]:
+                self.assertIn(field, v.keys() | {'sentinel_moves', 'sentinel_latency_max_us', 'sentinel_lost', 'old_after_first_new',
+                                                 'other_endpoint', 'sentinel_misdelivered', 'plugin_dropped', 'plugin_snapshots',
+                                                 'cpu_s', 'cpu_per_1k_s', 'probes_sent', 'probes_received'})
 
 
 def node_state(mode, load, sid=check.SID_A):

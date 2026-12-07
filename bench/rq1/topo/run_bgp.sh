@@ -326,6 +326,20 @@ wait_file() {
     echo "timed out waiting for $path" >&2
     return 1
 }
+# The arm never reached the initial state. With the generator still running
+# that is the arm's result, recorded as a failing cell; a dead generator is
+# an instrument failure.
+not_ready() {
+    cat "$trial_dir/readiness.log" >&2
+    kill -0 "$load_pid" || { echo "the load generator exited before the initial state was reached" >&2; return 1; }
+    ip netns exec "$ns_rt" python3 "$SCRIPT_DIR/check.py" not-ready --mode "$MODE" --readiness "$trial_dir/readiness.log" \
+        --daemon-log "$trial_dir/daemon.log" --daemon-pid "$daemon_pid" ${relay_pid:+--relay-pid "$relay_pid"} \
+        --load-rate "${LOAD_RATE:-0}" --load-burst "${LOAD_BURST:-0}" --prefixes "$LOAD_PREFIXES" --out "$trial_dir/not-ready.json"
+    cleanup_trial
+    python3 "$SCRIPT_DIR/check.py" ladder --trial "$trial_dir" --out "$trial_dir/verdict.json" \
+        --row 8 --trial-number "$trial" --mode "$MODE"
+    echo "initial_ok=False $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["reason"])' "$trial_dir/not-ready.json")" > "$trial_dir/summary.txt"
+}
 # One step of the update ladder. rq1mupload offers LOAD_PREFIXES VPNv4 /32s
 # moving between PE A and PE B at LOAD_RATE (or one LOAD_BURST) on the same
 # session as the sentinel 10.0.2.0/24, which moves once per second and
@@ -354,7 +368,10 @@ ladder_trial() {
         -log "$trial_dir/events.jsonl" -expected "$trial_dir/expected.json" -stop-file "$trial_dir/stop-load" \
         -ready-timeout 180s -hold 300s > "$trial_dir/loadgen.log" 2>&1 &
     load_pid=$!; pids+=("$load_pid")
-    check "${wait_flags[@]}" --timeout 120 --out "$trial_dir/initial.json"
+    if ! check "${wait_flags[@]}" --timeout 120 --out "$trial_dir/initial.json" 2> "$trial_dir/readiness.log"; then
+        not_ready
+        return
+    fi
     local targets=(daemon="$daemon_pid")
     [[ -z "$relay_pid" ]] || targets+=(relay="$relay_pid")
     launch observer sampler "$ns_rt" python3 "$SCRIPT_DIR/sample.py" --hz 10 --host --out "$trial_dir/samples.jsonl" \
@@ -435,9 +452,11 @@ if os.environ.get('RQ1_COMPOSITION')=='1':
 elif mode == 'cplane-native':
     config=config.replace('    enabled: false\n  pin_maps:', native)
 if os.environ['LADDER'] == '1':
-    # Room for every load prefix and the sentinel.
+    # Room for every load prefix and the sentinel. The builtin applier puts
+    # each VPN prefix in its own ECMP group, so it needs as many groups.
     capacity = max(1024, int(os.environ['LOAD_PREFIXES']) + 64)
     config=config.replace('    headendv4:\n      capacity: 1024', f'    headendv4:\n      capacity: {capacity}')
+    config=config.replace('  entries:\n', f'  entries:\n    ecmp_group:\n      capacity: {capacity}\n', 1)
 Path(target).write_text(config)
 PY
     bgp_flags=()
