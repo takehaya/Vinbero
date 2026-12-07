@@ -99,6 +99,76 @@ func DecodeConfig(data []byte, grants cplane.Grants) (Config, error) {
 // whenever the registration grants anything there. The check is advisory:
 // it reports the conflict at Configure, and the host still enforces the
 // registration on every declaration.
+func (r Routing) resolveHeadendVRF(granted []string) (string, error) {
+	if r.HeadendVRF == nil {
+		return "", nil
+	}
+	if *r.HeadendVRF == "" {
+		return "", fmt.Errorf("routing.headend_vrf must not be empty; omit it for the global VRF")
+	}
+	if *r.HeadendVRF != "global" && len(granted) > 0 && !slices.Contains(granted, *r.HeadendVRF) {
+		return "", fmt.Errorf("routing.headend_vrf %s is outside the registration's VRFs (%s)", *r.HeadendVRF, strings.Join(granted, ", "))
+	}
+	return *r.HeadendVRF, nil
+}
+
+func (r Routing) resolveSIDFields(g cplane.Grants, c *Config) error {
+	var err error
+	// Explicit values are checked on their own before they are compared
+	// with the grant, so an empty name or slot 0 is reported as such.
+	if r.Locator != nil && *r.Locator == "" {
+		return fmt.Errorf("routing.locator must not be empty")
+	}
+	if c.Locator, err = pick("routing.locator", r.Locator, g.Locators, "locator"); err != nil {
+		return err
+	}
+	// The endpoint plugin PROG_ARRAY ABI reserves slots [32,64).
+	if r.Slot != nil && !validSlot(*r.Slot) {
+		return fmt.Errorf("routing.slot must be in [32,64) to allocate a SID (got %d)", *r.Slot)
+	}
+	if c.Slot, err = pick("routing.slot", r.Slot, g.EndpointSlots, "endpoint slot"); err != nil {
+		return err
+	}
+	if !validSlot(c.Slot) {
+		return fmt.Errorf("routing.slot must be in [32,64) to allocate a SID (got %d)", c.Slot)
+	}
+	if r.DecapVRF == nil {
+		return nil
+	}
+	if *r.DecapVRF == "" {
+		return fmt.Errorf("routing.decap_vrf must not be empty")
+	}
+	if len(g.VRFs) > 0 && !slices.Contains(g.VRFs, *r.DecapVRF) {
+		return fmt.Errorf("routing.decap_vrf %s is outside the registration's VRFs (%s)", *r.DecapVRF, strings.Join(g.VRFs, ", "))
+	}
+	c.DecapVRF = *r.DecapVRF
+	return nil
+}
+
+func (r Routing) resolveAdvertiseFields(g cplane.Grants, c *Config) error {
+	var err error
+	if r.VRF != nil && *r.VRF == "" {
+		return fmt.Errorf("routing.vrf must not be empty")
+	}
+	if c.VRF, err = pick("routing.vrf", r.VRF, g.VRFs, "VRF"); err != nil {
+		return err
+	}
+	if r.Prefix == nil || r.NextHop == nil {
+		return fmt.Errorf("routing.prefix and routing.next_hop are both required to advertise")
+	}
+	prefix, err := netip.ParsePrefix(*r.Prefix)
+	if err != nil || !prefix.Addr().Is4() {
+		return fmt.Errorf("routing.prefix: invalid IPv4 prefix %q", *r.Prefix)
+	}
+	c.Prefix = prefix.Masked().String()
+	nextHop, err := netip.ParseAddr(*r.NextHop)
+	if err != nil || !nextHop.Is6() || nextHop.Is4In6() || nextHop.Zone() != "" || !nextHop.IsGlobalUnicast() {
+		return fmt.Errorf("routing.next_hop: expected a usable IPv6 address (got %q)", *r.NextHop)
+	}
+	c.NextHop = nextHop.String()
+	return nil
+}
+
 func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 	var c Config
 	var err error
@@ -108,68 +178,22 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 	if c.HeadendPrefixes, c.ReceiveNone, err = headendPrefixes(r.HeadendPrefixes, g.HeadendPrefixes); err != nil {
 		return Config{}, err
 	}
-	if r.HeadendVRF != nil {
-		if *r.HeadendVRF == "" {
-			return Config{}, fmt.Errorf("routing.headend_vrf must not be empty; omit it for the global VRF")
-		}
-		if *r.HeadendVRF != "global" && len(g.VRFs) > 0 && !slices.Contains(g.VRFs, *r.HeadendVRF) {
-			return Config{}, fmt.Errorf("routing.headend_vrf %s is outside the registration's VRFs (%s)", *r.HeadendVRF, strings.Join(g.VRFs, ", "))
-		}
-		c.HeadendVRF = *r.HeadendVRF
+	if c.HeadendVRF, err = r.resolveHeadendVRF(g.VRFs); err != nil {
+		return Config{}, err
 	}
 	advertises := r.Prefix != nil || r.VRF != nil || r.NextHop != nil
 	if !advertises && r.Locator == nil && r.Slot == nil && r.DecapVRF == nil {
 		return c, nil
 	}
-	// Explicit values are checked on their own before they are compared
-	// with the grant, so an empty name or slot 0 is reported as such.
-	if r.Locator != nil && *r.Locator == "" {
-		return Config{}, fmt.Errorf("routing.locator must not be empty")
-	}
-	if c.Locator, err = pick("routing.locator", r.Locator, g.Locators, "locator"); err != nil {
+	if err = r.resolveSIDFields(g, &c); err != nil {
 		return Config{}, err
-	}
-	// The endpoint plugin PROG_ARRAY ABI reserves slots [32,64).
-	if r.Slot != nil && !validSlot(*r.Slot) {
-		return Config{}, fmt.Errorf("routing.slot must be in [32,64) to allocate a SID (got %d)", *r.Slot)
-	}
-	if c.Slot, err = pick("routing.slot", r.Slot, g.EndpointSlots, "endpoint slot"); err != nil {
-		return Config{}, err
-	}
-	if !validSlot(c.Slot) {
-		return Config{}, fmt.Errorf("routing.slot must be in [32,64) to allocate a SID (got %d)", c.Slot)
-	}
-	if r.DecapVRF != nil {
-		if *r.DecapVRF == "" {
-			return Config{}, fmt.Errorf("routing.decap_vrf must not be empty")
-		}
-		if len(g.VRFs) > 0 && !slices.Contains(g.VRFs, *r.DecapVRF) {
-			return Config{}, fmt.Errorf("routing.decap_vrf %s is outside the registration's VRFs (%s)", *r.DecapVRF, strings.Join(g.VRFs, ", "))
-		}
-		c.DecapVRF = *r.DecapVRF
 	}
 	if !advertises {
 		return c, nil
 	}
-	if r.VRF != nil && *r.VRF == "" {
-		return Config{}, fmt.Errorf("routing.vrf must not be empty")
-	}
-	if c.VRF, err = pick("routing.vrf", r.VRF, g.VRFs, "VRF"); err != nil {
+	if err = r.resolveAdvertiseFields(g, &c); err != nil {
 		return Config{}, err
 	}
-	if r.Prefix == nil || r.NextHop == nil {
-		return Config{}, fmt.Errorf("routing.prefix and routing.next_hop are both required to advertise")
-	}
-	prefix, err := netip.ParsePrefix(*r.Prefix)
-	if err != nil || !prefix.Addr().Is4() {
-		return Config{}, fmt.Errorf("routing.prefix: invalid IPv4 prefix %q", *r.Prefix)
-	}
-	c.Prefix = prefix.Masked().String()
-	nextHop, err := netip.ParseAddr(*r.NextHop)
-	if err != nil || !nextHop.Is6() || nextHop.Is4In6() || nextHop.Zone() != "" || !nextHop.IsGlobalUnicast() {
-		return Config{}, fmt.Errorf("routing.next_hop: expected a usable IPv6 address (got %q)", *r.NextHop)
-	}
-	c.NextHop = nextHop.String()
 	return c, nil
 }
 

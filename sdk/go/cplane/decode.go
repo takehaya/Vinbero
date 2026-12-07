@@ -104,122 +104,104 @@ func decodeEvent(data []byte) (Event, error) {
 	return out, err
 }
 
+func decodeBytesString(d *wire.Decoder, dst *string) bool {
+	if d.Type != wire.Bytes {
+		return false
+	}
+	*dst = string(d.Bytes)
+	return true
+}
+
+func decodeBytesAppendString(d *wire.Decoder, dst *[]string) bool {
+	if d.Type != wire.Bytes {
+		return false
+	}
+	*dst = append(*dst, string(d.Bytes))
+	return true
+}
+
+func decodeVarintUint32(d *wire.Decoder, dst *uint32) bool {
+	if d.Type != wire.Varint || d.Uint > 1<<32-1 {
+		return false
+	}
+	*dst = uint32(d.Uint)
+	return true
+}
+
+func decodeRouteField(d *wire.Decoder, out *Route) bool {
+	switch d.Field {
+	case 1:
+		return decodeBytesString(d, &out.Family)
+	case 2:
+		if d.Type != wire.Varint {
+			return false
+		}
+		out.Withdraw = d.Uint != 0
+		return true
+	case 3:
+		return decodeBytesString(d, &out.Peer)
+	case 4:
+		return decodeVarintUint32(d, &out.PathID)
+	case 5:
+		return decodeVarintUint32(d, &out.EndpointBehavior)
+	case 6:
+		return decodeBytesString(d, &out.RD)
+	case 7:
+		return decodeBytesString(d, &out.Prefix)
+	case 8:
+		return decodeBytesString(d, &out.SRv6SID)
+	case 9:
+		return decodeBytesString(d, &out.NextHop)
+	case 10:
+		return decodeBytesAppendString(d, &out.RouteTargets)
+	default:
+		return decodeRouteExtendedField(d, out)
+	}
+}
+
+func decodeRouteExtendedField(d *wire.Decoder, out *Route) bool {
+	switch d.Field {
+	case 11:
+		return decodeVarintUint32(d, &out.Color)
+	case 12:
+		return decodeBytesString(d, &out.MAC)
+	case 13:
+		return decodeBytesString(d, &out.IPAddr)
+	case 14:
+		return decodeVarintUint32(d, &out.EthernetTag)
+	case 15:
+		if d.Type != wire.Bytes {
+			return false
+		}
+		out.ESI = append([]byte(nil), d.Bytes...)
+	case 16:
+		if d.Type != wire.Bytes {
+			return false
+		}
+		v, err := decodeUnknownAttribute(d.Bytes)
+		if err != nil {
+			return false
+		}
+		out.UnknownAttributes = append(out.UnknownAttributes, v)
+	case 17:
+		if d.Type != wire.Bytes {
+			return false
+		}
+		v, err := decodeBGPPath(d.Bytes)
+		if err != nil {
+			return false
+		}
+		out.BGPPath = v
+	case 18:
+		return decodeBytesAppendString(d, &out.Contexts)
+	}
+	return true
+}
+
 func decodeRoute(data []byte) (Route, error) {
 	var out Route
 	err := decodeMessage(data, func(d *wire.Decoder) bool {
-		switch d.Field {
-		case 1:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			out.Family = string(d.Bytes)
-		case 2:
-			if d.Type != wire.Varint {
-				return false
-			}
-			out.Withdraw = d.Uint != 0
-		case 3:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			out.Peer = string(d.Bytes)
-		case 4:
-			if d.Type != wire.Varint {
-				return false
-			}
-			if d.Uint > 1<<32-1 {
-				return false
-			}
-			out.PathID = uint32(d.Uint)
-		case 5:
-			if d.Type != wire.Varint {
-				return false
-			}
-			if d.Uint > 1<<32-1 {
-				return false
-			}
-			out.EndpointBehavior = uint32(d.Uint)
-		case 6:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			out.RD = string(d.Bytes)
-		case 7:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			out.Prefix = string(d.Bytes)
-		case 8:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			out.SRv6SID = string(d.Bytes)
-		case 9:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			out.NextHop = string(d.Bytes)
-		case 10:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			out.RouteTargets = append(out.RouteTargets, string(d.Bytes))
-		case 11:
-			if d.Type != wire.Varint {
-				return false
-			}
-			if d.Uint > 1<<32-1 {
-				return false
-			}
-			out.Color = uint32(d.Uint)
-		case 12:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			out.MAC = string(d.Bytes)
-		case 13:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			out.IPAddr = string(d.Bytes)
-		case 14:
-			if d.Type != wire.Varint {
-				return false
-			}
-			if d.Uint > 1<<32-1 {
-				return false
-			}
-			out.EthernetTag = uint32(d.Uint)
-		case 15:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			out.ESI = append([]byte(nil), d.Bytes...)
-		case 16:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			v, err := decodeUnknownAttribute(d.Bytes)
-			if err != nil {
-				return false
-			}
-			out.UnknownAttributes = append(out.UnknownAttributes, v)
-		case 18:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			out.Contexts = append(out.Contexts, string(d.Bytes))
-		case 17:
-			if d.Type != wire.Bytes {
-				return false
-			}
-			v, err := decodeBGPPath(d.Bytes)
-			if err != nil {
-				return false
-			}
-			out.BGPPath = v
-		}
-		return true
+		return decodeRouteField(d, &out)
 	})
 	return out, err
 }
