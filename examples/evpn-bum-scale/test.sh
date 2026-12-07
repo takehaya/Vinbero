@@ -322,6 +322,16 @@ echo "=========================================="
 fails=0
 drop_snapshot "$TMP/drops.before"
 for s in $(seq 1 "$NUM_PES"); do
+    # Resolve the other hosts one at a time first. Every ARP request is
+    # flooded to all remote PEs, so 32 at once would put 32 x 32 copies on
+    # the sender's uplink in one go: more than a veth's XDP ring (256
+    # frames) holds in native XDP, and the copies dropped there, or a ping
+    # behind them, would cost the pair a ping (the drop counters below
+    # show it). One at a time, a request's 32 copies fit.
+    for d in $(seq 1 "$NUM_PES"); do
+        [ "$s" = "$d" ] && continue
+        ip netns exec "ebs-ce$s" ping -c 1 -W 1 -q "10.100.0.$d" > /dev/null 2>&1 || true
+    done
     pings=()
     for d in $(seq 1 "$NUM_PES"); do
         [ "$s" = "$d" ] && continue
@@ -339,7 +349,7 @@ for s in $(seq 1 "$NUM_PES"); do
 done
 drop_snapshot "$TMP/drops.after"
 # A pair may lose one of its two pings; the lost ones and the counters that
-# grew meanwhile say where frames went missing.
+# grew meanwhile (warm-up included) say where frames went missing.
 lost=$(grep -l ' 50% packet loss' "$TMP"/ping.*.* 2> /dev/null | sed 's/.*ping\.//' | tr '\n' ' ')
 print_info "pairs that lost one of two pings: ${lost:-none}"
 print_info "drop counters that grew during the pings:"
