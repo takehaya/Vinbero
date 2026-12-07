@@ -216,6 +216,39 @@ capture_stop_all() {
     wait "${CAP_PIDS[@]}" 2> /dev/null || true
 }
 
+# drop_snapshot <file>: every counter a lost frame of this test can show up
+# in: the kernel's per-CPU backlog drops and squeezes, each veth's drop and
+# XDP error counters (both ends: PE, core and host side) and each PE's
+# Vinbero drop counters. One "<where> <counter> <value>" line each.
+drop_snapshot() {
+    local i cpu=0 line ns dev ns_dev
+    {
+        while read -r -a line; do
+            echo "softnet cpu$cpu.dropped $((16#${line[1]}))"
+            echo "softnet cpu$cpu.squeezed $((16#${line[2]}))"
+            cpu=$((cpu + 1))
+        done < /proc/net/softnet_stat
+        for i in $(seq 1 "$NUM_PES"); do
+            for ns_dev in "ebs-pe$i:ebs-u$i" "ebs-pe$i:ebs-a$i" "ebs-core:ebs-c$i" "ebs-ce$i:ebs-h$i"; do
+                ns=${ns_dev%%:*} dev=${ns_dev#*:}
+                ip netns exec "$ns" ethtool -S "$dev" 2> /dev/null |
+                    awk -v w="$dev" '$1 ~ /drop|err/ {sub(":", "", $1); print w, $1, $2}'
+                ip -n "$ns" -s -s link show dev "$dev" 2> /dev/null |
+                    awk -v w="$dev" '/RX:/ {getline; print w, "rx_dropped", $4} /TX:/ {getline; print w, "tx_dropped", $4}'
+            done
+            vbctl "$i" stats show 2> /dev/null |
+                awk -v w="pe$i" '$1 ~ /DROP|ABORTED|STALE|NO_NEIGH|MISMATCH|SURPLUS|FAIL|SHARED/ {print w, $1, $2}'
+        done
+    } > "$1"
+}
+
+# drop_report <before> <after>: prints the counters that grew.
+drop_report() {
+    awk 'NR == FNR {v[$1 " " $2] = $3; next}
+        ($3 - v[$1 " " $2]) > 0 {printf "  %s %s +%d\n", $1, $2, $3 - v[$1 " " $2]; n++}
+        END {if (!n) print "  (none)"}' "$1" "$2"
+}
+
 # check_flood <desc> <tag> <sender> [skip]: every PE but the sender received
 # exactly one copy from the core and delivered exactly one to its host; no PE
 # sent one back into the core; the sender's host got none back. [skip] is a
@@ -287,6 +320,7 @@ echo "=========================================="
 echo "Known unicast"
 echo "=========================================="
 fails=0
+drop_snapshot "$TMP/drops.before"
 for s in $(seq 1 "$NUM_PES"); do
     pings=()
     for d in $(seq 1 "$NUM_PES"); do
@@ -303,6 +337,13 @@ for s in $(seq 1 "$NUM_PES"); do
         fi
     done
 done
+drop_snapshot "$TMP/drops.after"
+# A pair may lose one of its two pings; the lost ones and the counters that
+# grew meanwhile say where frames went missing.
+lost=$(grep -l ' 50% packet loss' "$TMP"/ping.*.* 2> /dev/null | sed 's/.*ping\.//' | tr '\n' ' ')
+print_info "pairs that lost one of two pings: ${lost:-none}"
+print_info "drop counters that grew during the pings:"
+drop_report "$TMP/drops.before" "$TMP/drops.after"
 expect_eq "host pairs without connectivity" "$fails" 0
 
 dst=$((NUM_PES / 2 + 1))
