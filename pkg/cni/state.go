@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // Attachment records what ADD set up for one {container, interface}, so DEL
@@ -54,8 +52,8 @@ func (a Attachment) isL2() bool { return a.Mode == ModeL2 }
 // Store keeps one JSON file per attachment under a directory.
 type Store struct {
 	Dir string
-	// lockedAt is when Lock returned: when the command began, for telling
-	// whether it began during a vinberod outage (unreachableSince).
+	// lockedAt is when LockAttachment returned: when the command began, for
+	// telling whether it began during a vinberod outage (unreachableSince).
 	lockedAt time.Time
 }
 
@@ -70,24 +68,6 @@ func checkKey(containerID, ifName string) error {
 		}
 	}
 	return nil
-}
-
-// Lock takes an exclusive lock on the directory for one ADD, DEL or CHECK,
-// so two commands for the same attachment never interleave their steps.
-func (s *Store) Lock() (unlock func(), err error) {
-	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create %s: %w", s.Dir, err)
-	}
-	f, err := os.OpenFile(filepath.Join(s.Dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("lock %s: %w", s.Dir, err)
-	}
-	s.lockedAt = time.Now()
-	return func() { _ = f.Close() }, nil
 }
 
 // Get returns the record, or ok=false when there is none.

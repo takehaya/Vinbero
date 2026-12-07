@@ -76,8 +76,8 @@ type NetConf struct {
 	// DataDir holds the per-attachment records DEL and CHECK read.
 	DataDir string `json:"dataDir,omitempty"`
 	// OpLog, when set, is a file the plugin appends one JSON line to for
-	// every ADD, DEL and CHECK (OpEntry): when it started, got the lock and
-	// ended, and the error it returned.
+	// every ADD, DEL and CHECK (OpEntry): when it started, got the lock of
+	// its attachment and ended, and the error it returned.
 	OpLog string `json:"opLog,omitempty"`
 }
 

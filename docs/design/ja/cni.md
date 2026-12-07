@@ -101,9 +101,9 @@ vinberod に接続できない、または時間内に応答が無い (停止中
 3. vinberod の応答を待って `DeviceDetach` と `VrfAcRemove` をやり直します。待つのは、その停止で plugin が最初に vinberod に届かなかった時刻から 10 秒までです。vinberod が戻れば、普通の DEL と同じく終わります
 4. 応答が無いまま締切を過ぎても、記録を消して成功を返します。stderr に warning を出し、op log の `daemonUnreachable` を立てます
 
-停止は `dataDir` ごとに数えます。L3 mode の記録の片付け (DEL、ADD の巻き戻しや前の attachment の片付け、掃除。L2 mode の command の掃除も含みます) が vinberod に届かないまま上の順で進むと、`dataDir` の `.daemon-unreachable` に停止の始まりと、最後に届かなかった時刻を書きます。成功した ADD と、vinberod から応答を得た L3 mode の片付けと L3 mode の CHECK はこの file を消します。CHECK は書かず、L2 mode の片付けと CHECK は書きも消しもしません。最後に届かなかった時刻から 2 秒以内に lock を取った command は同じ停止の中にあります。2 秒より後に lock を取った command が vinberod に届かなければ、新しい停止を数えます。同じ停止の中の command は、ADD の配線 (netlink の手順を含みます。L2 mode も同じです) と、L3 mode の片付けの最初の試みを締切で切ります。締切まで 1 秒も無いときは 1 秒で切ります。L2 mode の片付けと、どちらの mode の CHECK も RPC を切りません。
+停止は `dataDir` ごとに数えます。L3 mode の記録の片付け (DEL、ADD の巻き戻しや前の attachment の片付け、掃除。L2 mode の command の掃除も含みます) が vinberod に届かないまま上の順で進むと、`dataDir` の `.daemon-unreachable` に停止の始まりと、最後に届かなかった時刻を書きます。成功した ADD と、vinberod から応答を得た L3 mode の片付けと L3 mode の CHECK はこの file を消します。CHECK は書かず、L2 mode の片付けと CHECK は書きも消しもしません。最後に届かなかった時刻から 2 秒以内に attachment の lock ([lock](#lock)) を取った command は同じ停止の中にあります。2 秒より後に lock を取った command が vinberod に届かなければ、新しい停止を数えます。同じ停止の中の command は、ADD の配線 (netlink の手順を含みます。L2 mode も同じです) と、L3 mode の片付けの最初の試みを締切で切ります。締切まで 1 秒も無いときは 1 秒で切ります。L2 mode の片付けと、どちらの mode の CHECK も RPC を切りません。
 
-このため、止まっている (接続を拒む) vinberod では、lock で並んだ L3 mode の DEL は同じ締切まで待ち、1 つずつ 10 秒待つことはありません。同じ停止の中で締切の後に lock を取った DEL は待ちません。DEL の間が 2 秒より空けば、次の DEL は新しい停止としてまた 10 秒まで待ちます。vinberod が一度戻ってまた止まった場合は、その間に command が来なくても別の停止になります (1 つの command の実行中に戻ってまた止まった場合は同じ停止です)。lock を取ってから vinberod に届かないと分かるまでの時間 (遅い IPAM ADD など) では停止は区切れません。接続はできるのに応答しない vinberod では、各 RPC が timeout (10 秒) まで待ちます。停止の最初の L3 mode の DEL は `DeviceDetach` と `VrfAcRemove` で 20 秒かかり、その後に並んだ L3 mode の DEL は締切か 1 秒で切ります。L2 mode の DEL は 4 つの RPC で 40 秒かかります。L2 mode の片付けと CHECK は停止を書かないので、それらが 2 秒より長く待った後の command は、新しい停止として数えます。L2 mode の network だけが使う `dataDir` では停止を数えないので、どの command も RPC ごとの timeout まで待ちます。
+このため、止まっている (接続を拒む) vinberod では、同時に動く L3 mode の DEL も続けて来る DEL も同じ締切まで待ち、1 つずつ 10 秒待つことはありません。待つ間も、別の pod の command は進みます。同じ停止の中で締切の後に lock を取った DEL は待ちません。DEL の間が 2 秒より空けば、次の DEL は新しい停止としてまた 10 秒まで待ちます。vinberod が一度戻ってまた止まった場合は、その間に command が来なくても別の停止になります (1 つの command の実行中に戻ってまた止まった場合は同じ停止です)。lock を取ってから vinberod に届かないと分かるまでの時間 (遅い IPAM ADD など) では停止は区切れません。接続はできるのに応答しない vinberod では、各 RPC が timeout (10 秒) まで待ちます。停止の最初の L3 mode の DEL は `DeviceDetach` と `VrfAcRemove` で 20 秒かかり、その後に並んだ L3 mode の DEL は締切か 1 秒で切ります。L2 mode の DEL は 4 つの RPC で 40 秒かかります。L2 mode の片付けと CHECK は停止を書かないので、それらが 2 秒より長く待った後の command は、新しい停止として数えます。L2 mode の network だけが使う `dataDir` では停止を数えないので、どの command も RPC ごとの timeout まで待ちます。
 
 vinberod に残る AC と attach は vinberod が自分で消します。AC は `remove_with_interface` 付きなので、vinberod は veth の消えた AC を、起動時の reconcile か、次の AC の RPC (同じ node の次の ADD や DEL) の reconcile で外します ([vrf.md](vrf.md#ingress-facet))。veth を、待つ前に消すのは、待つ間に vinberod が起動しても、起動時の reconcile が AC を外せるようにするためです。attach は、vinberod が link の削除を見て忘れ、再起動時にも interface の無い記録を捨てます ([device_attach.md](device_attach.md#消えた-interface-の後始末))。停止中に消した /32 は、vinberod が起動時に VRF table を読み直すので広告されません。
 
@@ -117,11 +117,25 @@ runtime の crash や node の再起動では、DEL が一度も来ないまま 
 
 pod の netns と一緒に kernel が消した /32 は、vinberod が link の削除を見て VRF table を読み直し、広告を取り下げます ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。DEL が netns より後に来た場合も同じです。
 
-掃除は `dataDir` の lock を持って行うので、記録を書いてから veth を作るまでの途中の ADD を片付けることはありません。network configuration を持たない記録 (前の版の plugin の記録) は対象外です。
+掃除は、片付ける attachment の lock を待たずに取れたときだけ、記録がまだあり host veth がまだ無いことを確かめ直してから片付けます。その attachment の command が動いている間 (記録を書いてから veth を作るまでの ADD を含みます) は飛ばし、次の掃除でやり直します。network configuration を持たない記録 (前の版の plugin の記録) は対象外です。
 
 掃除は同じ `dataDir` を使う ADD と DEL の中で走ります。DEL の来ない pod が消えた後、その node で CNI の command が 1 つも来なければ、記録と lease は次の command まで残ります (AC は vinberod の次の起動か次の AC の RPC で外れます)。
 
 CNI 1.1 の GC (`cni.dev/valid-attachments`) には対応しません。containerd の CRI は GC を呼ばず、Multus は GC を cluster network にだけ渡すので、secondary network の plugin には届かないためです。
+
+### lock
+
+ADD / DEL / CHECK は、その attachment (container ID と interface 名) の lock を、始めから終わりまで持ちます。lock は `dataDir/locks/` の attachment ごとの file の flock で、同じ attachment の command は 1 つずつ進み、記録、veth、アドレス、vinberod の状態が混ざりません。別の attachment の command は、IPAM と vinberod の RPC を含めて並行に進みます。IPAM plugin はもともと並行する command に耐え (runtime は別の pod の CNI を同時に呼びます)、vinberod は RPC を自分で 1 つずつ処理します。
+
+複数の attachment が共有するものだけは、`dataDir` の lock (`dataDir/.node.lock`) を短く持って 1 つずつ行います。
+
+- VRF と binding の確認と作成 (`VrfShow` と `VrfCreate`、`VrfBgpList` と `VrfBgpBind`)。同じ VRF の最初の pod が同時に来ても、bind するのは 1 つで、残りは既存の binding を確かめます (`VrfBgpBind` は既存の binding を置き換えるためです)
+- L2 mode の bridge domain の確認、binding、bridge の hardening
+- 停止の印 (`.daemon-unreachable`) と掃除の印 (`.swept`) の読み書き
+
+attachment の lock を持ったまま `dataDir` の lock を取ることはありますが、逆はありません。掃除は別の attachment の lock を待たずに取るので、lock どうしが待ち合うことはありません。attachment の記録が無くなった command は、lock を離す前に lock の file を消します。同じ file で待っていた command は、lock を取った後に file が消えていれば開き直すので、1 つの attachment の lock を 2 つの command が同時に持つことはありません。
+
+前の版の plugin は、command の全体で `dataDir/.lock` を排他で持ちます。この版の command は `.lock` を共有で全体に持つので、この版どうしは並行に進み、upgrade の途中で前の版の command と同時に動くことはありません。
 
 ### 操作の記録
 
@@ -139,7 +153,7 @@ CNI 1.1 の GC (`cni.dev/valid-attachments`) には対応しません。containe
 | `podNamespace` / `podName` | `CNI_ARGS` の `K8S_POD_NAMESPACE` / `K8S_POD_NAME`。無ければ省きます |
 | `address` | 成功した ADD が返した pod のアドレス |
 | `start` | plugin が command を受け取った時刻 |
-| `locked` | `dataDir` の lock を取った時刻。同じ `dataDir` を使う ADD / DEL / CHECK は、network が違ってもこの lock で 1 つずつ進むので、`start` との差が待ち時間です。lock を取る前に失敗した場合は省きます |
+| `locked` | その attachment の lock ([lock](#lock)) を取った時刻。`start` との差が、同じ attachment の別の command を待った時間です。lock を取る前に失敗した場合は省きます |
 | `end` | plugin の処理を終えた時刻。ADD の結果を stdout に書き出すのはこの後です |
 | `error` | 失敗したときのエラー |
 | `daemonUnreachable` | vinberod に届かないまま attachment を片付けたとき `true` ([vinberod に届かないとき](#vinberod-に届かないとき)) |

@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,8 +20,11 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
 
-// recorder collects the calls of every fake in one ordered log.
+// recorder collects the calls of every fake in one ordered log. mu makes
+// the fakes safe for commands that run at once; a test reads the fields
+// once those commands are done.
 type recorder struct {
+	mu    sync.Mutex
 	calls []string
 	// fail makes the call whose log line starts with this prefix fail.
 	fail string
@@ -40,10 +44,31 @@ type recorder struct {
 	links map[string]bool
 	// ipamDels are the owners IPAM DEL released, in order.
 	ipamDels []Owner
+	// slow delays the calls whose log line starts with a key, outside mu,
+	// so commands that run at once overlap there.
+	slow map[string]time.Duration
+}
+
+// locked runs fn under mu.
+func (r *recorder) locked(fn func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fn()
 }
 
 func (r *recorder) do(format string, args ...any) error {
 	call := fmt.Sprintf(format, args...)
+	r.mu.Lock()
+	var delay time.Duration
+	for prefix, d := range r.slow {
+		if strings.HasPrefix(call, prefix) {
+			delay = d
+		}
+	}
+	r.mu.Unlock()
+	time.Sleep(delay)
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.calls = append(r.calls, call)
 	if r.down && strings.HasPrefix(call, "rpc ") {
 		if r.upAfter > 0 {
@@ -73,10 +98,12 @@ func (f fakeNet) CreateVeth(ns, podIf, hostIf, tmpIf string, mtu int) (Veth, err
 	if err := f.r.do("veth %s %s %s mtu=%d", ns, podIf, hostIf, mtu); err != nil {
 		return Veth{}, err
 	}
-	if f.r.links == nil {
-		f.r.links = map[string]bool{}
-	}
-	f.r.links[hostIf] = true
+	f.r.locked(func() {
+		if f.r.links == nil {
+			f.r.links = map[string]bool{}
+		}
+		f.r.links[hostIf] = true
+	})
 	return Veth{HostMAC: hostMAC, PodMAC: podMAC}, nil
 }
 func (f fakeNet) ConfigurePod(p PodConfig) error {
@@ -93,16 +120,18 @@ func (f fakeNet) DeleteVeth(hostIf string) error {
 	if err := f.r.do("veth-del %s", hostIf); err != nil {
 		return err
 	}
-	delete(f.r.links, hostIf)
+	f.r.locked(func() { delete(f.r.links, hostIf) })
 	return nil
 }
 
 // HostLinks is not logged: the sweep reads it, and most tests do not care.
 func (f fakeNet) HostLinks() (map[string]struct{}, error) {
 	out := map[string]struct{}{}
-	for name := range f.r.links {
-		out[name] = struct{}{}
-	}
+	f.r.locked(func() {
+		for name := range f.r.links {
+			out[name] = struct{}{}
+		}
+	})
 	return out, nil
 }
 func (f fakeNet) CheckPod(p PodConfig) error   { return f.r.do("check-pod %s %s", p.IfName, p.Address) }
@@ -150,7 +179,7 @@ func (f fakeIPAM) Del(_ context.Context, typ string, _ []byte, owner Owner) erro
 	if err := f.r.do("ipam-del %s", typ); err != nil {
 		return err
 	}
-	f.r.ipamDels = append(f.r.ipamDels, owner)
+	f.r.locked(func() { f.r.ipamDels = append(f.r.ipamDels, owner) })
 	return nil
 }
 func (f fakeIPAM) Check(_ context.Context, typ string, _ []byte) error {
@@ -214,18 +243,21 @@ func (f *fakeDaemon) AttachDevice(_ context.Context, ifname, mode string) error 
 	if err := f.r.do("rpc device-attach %s %s", ifname, mode); err != nil {
 		return err
 	}
-	f.attached[ifname] = true
+	f.r.locked(func() { f.attached[ifname] = true })
 	return nil
 }
 func (f *fakeDaemon) DetachDevice(ctx context.Context, ifname string) error {
 	if err := f.r.hang(ctx, "device-detach"); err != nil {
 		return err
 	}
-	delete(f.attached, ifname)
+	f.r.locked(func() { delete(f.attached, ifname) })
 	return f.r.do("rpc device-detach %s", ifname)
 }
 func (f *fakeDaemon) DeviceAttached(_ context.Context, ifname string) (bool, error) {
-	return f.attached[ifname], f.r.do("rpc device-list")
+	err := f.r.do("rpc device-list")
+	var attached bool
+	f.r.locked(func() { attached = f.attached[ifname] })
+	return attached, err
 }
 func (f *fakeDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) error {
 	if err := f.r.hang(ctx, "bd-verify"); err != nil {
@@ -243,18 +275,23 @@ func (f *fakeDaemon) CreateL2Circuit(_ context.Context, ifname string, bdID uint
 	if err := f.r.do("rpc hl2-create %s bd=%d", ifname, bdID); err != nil {
 		return err
 	}
-	if f.circuits == nil {
-		f.circuits = map[string]uint32{}
-	}
-	f.circuits[ifname] = bdID
+	f.r.locked(func() {
+		if f.circuits == nil {
+			f.circuits = map[string]uint32{}
+		}
+		f.circuits[ifname] = bdID
+	})
 	return nil
 }
 func (f *fakeDaemon) DeleteL2Circuit(_ context.Context, ifname string) error {
-	delete(f.circuits, ifname)
+	f.r.locked(func() { delete(f.circuits, ifname) })
 	return f.r.do("rpc hl2-delete %s", ifname)
 }
 func (f *fakeDaemon) L2CircuitPresent(_ context.Context, ifname string, bdID uint32) (bool, error) {
-	return f.circuits[ifname] == bdID && bdID != 0, f.r.do("rpc hl2-list")
+	err := f.r.do("rpc hl2-list")
+	var present bool
+	f.r.locked(func() { present = f.circuits[ifname] == bdID && bdID != 0 })
+	return present, err
 }
 
 func newTestPlugin(t *testing.T, ip string) (*Plugin, *recorder, string) {

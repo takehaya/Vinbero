@@ -45,9 +45,8 @@ type OpEntry struct {
 	PodName      string `json:"podName,omitempty"`
 	// Address is the pod address a successful ADD returned.
 	Address string `json:"address,omitempty"`
-	// Start is when the command began, Locked when it held the lock on the
-	// attachment directory (absent when it failed before), End when it
-	// returned.
+	// Start is when the command began, Locked when it held the lock of its
+	// attachment (absent when it failed before), End when it returned.
 	Start  Stamp  `json:"start"`
 	Locked Stamp  `json:"locked,omitzero"`
 	End    Stamp  `json:"end"`

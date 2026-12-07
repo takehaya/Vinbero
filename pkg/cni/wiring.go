@@ -73,11 +73,11 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 		return nil, fmt.Errorf("CNI_IFNAME: %w", err)
 	}
 	store := p.Store(conf.DataDir)
-	unlock, err := store.Lock()
+	lock, err := store.LockAttachment(args.ContainerID, args.IfName)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
+	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
 	ctx := context.Background()
 	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
@@ -169,16 +169,8 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 		return nil, err
 	}
 
-	if err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID); err != nil {
+	if err := store.withNodeLock(func() error { return provisionVRF(ctx, daemon, conf) }); err != nil {
 		return nil, err
-	}
-	if conf.WantsBinding() {
-		if err := daemon.EnsureBinding(ctx, Binding{
-			VRF: conf.VRF, RD: conf.RD, RTs: conf.RTs, Locator: conf.Locator,
-			MaxPrefixes: conf.MaxPrefixes, Redistribute: []string{"static"},
-		}); err != nil {
-			return nil, err
-		}
 	}
 	if err := p.Net.EnslaveHost(a.HostVeth, conf.VRF); err != nil {
 		return nil, err
@@ -222,6 +214,24 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 		res.Routes = append(res.Routes, &types.Route{Dst: *prefixToIPNet(r), GW: net.IP(podGateway.AsSlice())})
 	}
 	return res, nil
+}
+
+// provisionVRF makes sure of the VRF and, when the network configuration
+// carries one, its BGP binding. Both are a check, then a create or a bind,
+// shared by every pod of the VRF: run it under the node lock, so a second
+// first pod checks the binding the first one made instead of binding again
+// (VrfBgpBind replaces an existing binding).
+func provisionVRF(ctx context.Context, daemon Daemon, conf *NetConf) error {
+	if err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID); err != nil {
+		return err
+	}
+	if !conf.WantsBinding() {
+		return nil
+	}
+	return daemon.EnsureBinding(ctx, Binding{
+		VRF: conf.VRF, RD: conf.RD, RTs: conf.RTs, Locator: conf.Locator,
+		MaxPrefixes: conf.MaxPrefixes, Redistribute: []string{"static"},
+	})
 }
 
 // podAddress picks the IPv4 address from the IPAM result and the routes
@@ -283,11 +293,11 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	}
 	op.useConf(conf)
 	store := p.Store(conf.DataDir)
-	unlock, err := store.Lock()
+	lock, err := store.LockAttachment(args.ContainerID, args.IfName)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
 	ctx := context.Background()
 	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
@@ -400,11 +410,11 @@ func (p *Plugin) check(args *skel.CmdArgs, op *opRecorder) error {
 	}
 	op.useConf(conf)
 	store := p.Store(conf.DataDir)
-	unlock, err := store.Lock()
+	lock, err := store.LockAttachment(args.ContainerID, args.IfName)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
 	a, ok, err := store.Get(args.ContainerID, args.IfName)
 	if err != nil {
