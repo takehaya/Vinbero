@@ -1,0 +1,89 @@
+# Contributing to Vinbero
+
+Thank you for your interest in contributing to Vinbero. This guide covers local setup, code quality gates, artifact generation, testing, and pull request conventions.
+
+If you are using an AI coding assistant (Claude Code, Antigravity, Codex, Cursor, etc.), see [AGENTS.md](./AGENTS.md) (imported by [CLAUDE.md](./CLAUDE.md)) for concise agent-oriented guidelines.
+
+## Prerequisites & Tool Setup
+
+- **Go**: version specified in `go.mod`
+- **Docker**: required for reproducible eBPF compilation via `make bpf-gen` (`Dockerfile.bpf`)
+- **clang / LLVM**: required for building C XDP plugin examples (`make sdk-test`)
+- **Linux with root / `CAP_BPF` privileges**: required for privileged BPF and netns tests
+
+Install all lint and complexity tools (including `golangci-lint`, `buf`, `yamllint`, `taplo`, and `cccc`) and enable git hooks:
+
+```bash
+make install-lint-tools
+export PATH="${HOME}/.local/bin:${PATH}"
+lefthook install
+```
+
+## Code Complexity Gate (`cccc`)
+
+Vinbero uses [`cccc`](https://github.com/moznion/cccc) to keep cognitive load low across both Go and eBPF C code. Configuration lives in [`cccc.toml`](./cccc.toml) and is enforced in both `lefthook` (`pre-commit`) and GitHub Actions (`.github/workflows/lint.yaml`):
+
+- **Max Cognitive Complexity**: `30`
+- **Max Cyclomatic Complexity**: `30`
+- **Scope**: production Go (`cmd/`, `pkg/`, `sdk/go/`, `identity.go`) and C/BPF (`src/`, `sdk/c/`, `sdk/examples/`). Generated files (`api/**`, `**/*_bpfeb.go`, `**/*_bpfel.go`), tests (`**/*_test.go`), and `bench/**` are excluded.
+
+Common commands:
+
+```bash
+# Check the entire repository (same gate as CI)
+make complexity
+
+# Check only specific files while developing
+cccc --violations pkg/server/sid_function.go src/xdp_main.c
+
+# Inspect the most complex functions in a directory
+cccc --top-cognitive 10 pkg/
+```
+
+Tips for keeping complexity under the threshold:
+
+- Use guard clauses (early `return` / `continue`) to flatten nested conditionals.
+- Split large handlers or loops into focused helpers (validation, encoding/decoding, rollback/cleanup).
+- In BPF C (`src/`), use `static __always_inline` helpers and verify kernel loading with `TestBpfLoad` after refactoring.
+
+## Code Generation & Committed Artifacts
+
+Several generated artifacts are committed and checked for drift in CI:
+
+| When you modify | Run | Committed outputs |
+| --- | --- | --- |
+| `proto/**` | `make protobuf-gen` | `api/**` |
+| `src/**` | `make bpf-gen` | `pkg/bpf/bpf_bpfeb.{go,o}`, `pkg/bpf/bpf_bpfel.{go,o}` |
+| `sdk/go/cplane/**` or `sdk/examples/cplane-custom-behavior/**` | `make cplane-example` | `sdk/examples/cplane-custom-behavior/plugin.wasm` |
+| `pkg/cplane/**/testdata/*.wat` | `make cplane-wasm-testdata` | `pkg/cplane/**/testdata/*.wasm` |
+
+## Building, Linting, and Testing
+
+```bash
+# Build all binaries and smoke-test them
+make build && make test-runnable
+
+# Complexity and static analysis
+make complexity
+golangci-lint run --timeout 5m ./cmd/... ./pkg/... ./sdk/go/...
+
+# C XDP plugin SDK contract tests (positive and negative)
+make sdk-test && make sdk-test-negative
+
+# Go unit tests (non-privileged packages)
+go test -race ./cmd/... ./pkg/server/... ./pkg/headend/... ./pkg/bgp/apply/... ./pkg/cli/...
+
+# Control-plane WASM parity tests (run without -race on the full suites, matching CI)
+VINBERO_CPLANE_PARITY=1 go test ./pkg/cplane/... ./sdk/go/cplaneharness/
+
+# Privileged BPF and netns runtime tests
+go test -exec "sudo env PATH=$PATH" -race ./pkg/vinbero/... ./pkg/bgp/gobgp/...
+go test -exec "sudo env PATH=$PATH" ./pkg/bpf -run '^TestBpfLoad$'
+```
+
+## Commit Messages & Pull Requests
+
+- **Conventional Commits**: enforced by the `lefthook` `commit-msg` hook:
+  `<type>(<scope>): <description>` where `<type>` is one of `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, or `hotfix`.
+- **Pre-commit hooks**: run `lefthook run pre-commit` before pushing to ensure formatting, YAML/TOML linting, `golangci-lint`, and `cccc` all pass cleanly.
+- **Pull Requests**: fill in `.github/PULL_REQUEST_TEMPLATE.md` (`# What`, `# Why`, `# How`, `# Merge criteria`) with clear verification evidence.
