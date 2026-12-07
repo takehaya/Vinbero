@@ -92,15 +92,18 @@ def balanced_orders(n):
     return rows
 
 
-def cell_id(mode, level):
-    return mode if level is None else f'{mode}-{level}'
+def cell_id(mode, level, build=None):
+    label = mode if build is None else f'{mode}@{build}'
+    return label if level is None else f'{label}-{level}'
 
 
 def schedule(blocks, warmups, seed, smoke=False, cells=None, design='balanced'):
-    """Tasks for warm-up and measurement blocks. A cell is (mode, level);
-    level is None for a single route move, rN for N updates/s on the ladder
-    and bN for one burst of N updates. Every block runs every cell once."""
-    cells = list(cells or [(mode, None) for mode in MODES])
+    """Tasks for warm-up and measurement blocks. A cell is (mode, level) or
+    (mode, level, build); level is None for a single route move, rN for N
+    updates/s on the ladder and bN for one burst of N updates, and build names
+    the daemon build when a suite compares several. Every block runs every
+    cell once."""
+    cells = [tuple(c) + (None,) * (3 - len(c)) for c in (cells or [(mode, None) for mode in MODES])]
     if not cells or len(set(cells)) != len(cells):
         raise ValueError('cells must be distinct and nonempty')
     if type(blocks) is not int or blocks < 1 or blocks > 300:
@@ -126,11 +129,13 @@ def schedule(blocks, warmups, seed, smoke=False, cells=None, design='balanced'):
     result = []
     for phase, sequences in [('warmup', [cells] * warmups), ('measure', orders)]:
         for block, sequence in enumerate(sequences, 1):
-            for mode, level in sequence:
-                task = {'id': f'{len(result)+1:03d}-{cell_id(mode, level)}', 'phase': phase,
+            for mode, level, build in sequence:
+                task = {'id': f'{len(result)+1:03d}-{cell_id(mode, level, build)}', 'phase': phase,
                         'block': block, 'mode': mode, 'state': 'pending'}
                 if level is not None:
                     task['level'] = level
+                if build is not None:
+                    task['build'] = build
                 result.append(task)
     return result
 
@@ -345,6 +350,53 @@ def ladder_env(ladder, task):
     return env
 
 
+BUILD_NAME = re.compile(r'[a-z][a-z0-9_]{0,15}')
+
+
+def parse_builds(args, modes, ladder):
+    """Daemon builds to compare within each block, or None. The checkout's
+    out/bin/vinberod is the build named --build-name; every --build adds
+    NAME=PATH. The modes in --build-modes (default all) run on every build,
+    the others only on the checkout's build."""
+    if not args.build:
+        if args.build_modes:
+            raise ValueError('--build-modes needs --build')
+        return None
+    if not ladder:
+        raise ValueError('daemon builds can be compared on the update ladder only')
+    base = args.build_name
+    if not BUILD_NAME.fullmatch(base):
+        raise ValueError('a build name is a lowercase letter followed by up to 15 of [a-z0-9_]')
+    extra = {}
+    for spec in args.build:
+        name, sep, path = spec.partition('=')
+        if not sep or not BUILD_NAME.fullmatch(name) or name == base or name in extra:
+            raise ValueError(f'--build must be a new NAME=PATH with a valid name: {spec!r}')
+        path = Path(path)
+        if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError(f'--build {name}: {path} is not an absolute path to an executable')
+        extra[name] = str(path)
+    build_modes = tuple(args.build_modes.split(',')) if args.build_modes else tuple(modes)
+    if len(set(build_modes)) != len(build_modes) or not set(build_modes) <= set(modes):
+        raise ValueError('--build-modes must name distinct selected modes')
+    return {'base': base, 'extra': extra, 'modes': list(build_modes)}
+
+
+def builds_of(builds, mode):
+    """The builds a mode runs on, or [None] when the suite compares none."""
+    if not builds:
+        return [None]
+    return [builds['base']] + (list(builds['extra']) if mode in builds['modes'] else [])
+
+
+def build_env(builds, task, source):
+    """VINBEROD for a task on an added build; the checkout's build needs none."""
+    build = task.get('build')
+    if not builds or build is None or build == builds['base']:
+        return {}
+    return {'VINBEROD': str(source / 'builds' / build / 'vinberod')}
+
+
 def load_thresholds(path):
     """Read and check a ladder pass-rule file (see ladder-thresholds.example.json)."""
     import analysis
@@ -373,7 +425,8 @@ def prepare(args):
         raise ValueError('shared cores are supported only with --smoke')
     if ladder and 'observer' not in config['cpus']:
         raise ValueError('the update ladder needs observer CPUs in the affinity configuration')
-    cells = [(m, level) for m in modes for level in (ladder['levels'] if ladder else [None])]
+    builds = parse_builds(args, modes, ladder)
+    cells = [(m, level, b) for m in modes for level in (ladder['levels'] if ladder else [None]) for b in builds_of(builds, m)]
     tasks = schedule(2 if args.smoke else args.blocks, 0 if args.smoke else args.warmups,
                      args.seed, args.smoke, cells, args.design)
     rate = 10000 if args.smoke else (args.rate or (10000 if ladder else 100000))
@@ -392,7 +445,7 @@ def prepare(args):
     manifest = {'version': 1, 'kind': 'smoke' if args.smoke else 'performance',
                 'state': 'planned', 'seed': args.seed, 'rate': rate, 'modes': list(modes),
                 'design': 'smoke' if args.smoke else args.design, 'ladder': ladder,
-                'thresholds': thresholds, 'criteria_ref': args.criteria_ref,
+                'thresholds': thresholds, 'criteria_ref': args.criteria_ref, 'builds': builds,
                 'affinity': config, 'topology': topology, 'tasks': tasks,
                 'trial_timeout_s': timeout, 'created_at': now()}
     if args.plan:
@@ -407,7 +460,8 @@ def prepare(args):
     for command in ('bash', 'ip', 'ethtool', 'timeout', 'flock', 'ping6', 'git', 'cp', 'taskset'):
         if not shutil.which(command):
             raise ValueError(f'missing executable: {command}')
-    required = estimate_bytes(rate, ladder, tasks, modes)
+    required = estimate_bytes(rate, ladder, tasks, modes) + sum(
+        Path(p).stat().st_size for p in (builds or {}).get('extra', {}).values()) * (len(tasks) + 1)
     parent = Path(args.work).absolute().parent if args.work else Path('/tmp')
     if shutil.disk_usage(parent).free < required:
         raise ValueError(f'need approximately {required / 2**30:.1f} GiB free for snapshots and raw records')
@@ -429,6 +483,11 @@ def prepare(args):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, target)
             hashes[name] = digest(target)
+        for build, origin in (builds or {}).get('extra', {}).items():
+            target = source / 'builds' / build / 'vinberod'
+            target.parent.mkdir(parents=True)
+            shutil.copy2(origin, target)
+            hashes[f'builds/{build}/vinberod'] = digest(target)
         manifest['sha256'] = hashes
         write_json(work / 'source.json', manifest['source'])
         write_json(work / 'affinity.json', config)
@@ -497,7 +556,8 @@ def execute(work):
             write_json(work / 'suite.json', manifest)
             child_env = dict(env, MODE=task['mode'], RATE=str(manifest['rate']), WORK=str(active),
                              AFFINITY_FILE=str(work / 'affinity.json'), SOURCE_METADATA=str(work / 'source.json'),
-                             CRITERIA_REF=manifest.get('criteria_ref') or '', **ladder_env(manifest.get('ladder'), task))
+                             CRITERIA_REF=manifest.get('criteria_ref') or '', **ladder_env(manifest.get('ladder'), task),
+                             **build_env(manifest.get('builds'), task, source))
             print(f"{task['id']} {task['phase']} block={task['block']}", flush=True)
             log = work / f"{task['id']}.log"
             code = runner.run(['bash', str(source / 'bench/rq1/topo/run_bgp.sh'), '1'],
@@ -575,6 +635,11 @@ def build_parser():
     ladder.add_argument('--no-log-updates', action='store_true', help='do not log every load update (counts remain)')
     ladder.add_argument('--thresholds', type=Path, help='pass-rule JSON; required for a performance ladder')
     parser.add_argument('--criteria-ref', default='', help='free-form reference to the criteria version, recorded in every run.json')
+    builds = parser.add_argument_group('daemon builds (update ladder)')
+    builds.add_argument('--build', action='append', metavar='NAME=PATH',
+                        help='also run on this vinberod build, interleaved in every block (repeatable)')
+    builds.add_argument('--build-name', default='current', help='name of the checkout\'s out/bin/vinberod (default current)')
+    builds.add_argument('--build-modes', help='comma-separated modes that run on every build (default all selected modes)')
     parser.add_argument('--plan', action='store_true', help='print the schedule without changing the network or filesystem')
     parser.add_argument('--smoke', action='store_true', help='two blocks at 10k pps, shared CPUs, no warm-up or speed gate')
     parser.add_argument('--execute', type=Path, help=argparse.SUPPRESS)

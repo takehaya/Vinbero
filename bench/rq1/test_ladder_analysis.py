@@ -135,18 +135,21 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(suite.parse_modes('composition-wasm', False), ('composition-wasm',))
 
 
-def ladder_session(root, modes=('builtin',), levels=('r0', 'r100'), blocks=2):
+def ladder_session(root, modes=('builtin',), levels=('r0', 'r100'), blocks=2, builds=None):
     """A complete smoke-style ladder session whose trials are the synthetic
-    fixture, with every artifact the validation reads."""
+    fixture, with every artifact the validation reads. builds compares the
+    checkout's daemon with others, as suite.parse_builds describes them."""
     ladder = {'levels': list(levels), 'prefixes': 4, 'seconds': 1, 'burst_prefixes': 4, 'burst_seconds': 1,
               'relay_batch': 1, 'relay_batch_window': '0s', 'mapwatch_interval': '1ms', 'log_updates': True}
     config = dict(version=1, allow_shared_cores=True, gomaxprocs=1, cpus={r: [0] for r in suite.affinity.ROLES + ('observer',)})
-    cells = [(m, lvl) for m in modes for lvl in levels]
+    cells = [(m, lvl, b) for m in modes for lvl in levels for b in suite.builds_of(builds, m)]
     manifest = dict(version=1, kind='performance', state='complete', seed=5, rate=100000, modes=list(modes), design='shuffled',
-                    ladder=ladder, thresholds=EXAMPLE, criteria_ref='ref-1', affinity=config,
+                    ladder=ladder, thresholds=EXAMPLE, criteria_ref='ref-1', affinity=config, builds=builds,
                     tasks=suite.schedule(blocks, 0, 5, cells=cells, design='shuffled'),
                     source=dict(commit='a' * 40, dirty=False), calibration=dict(enforced=True, quality_errors=[]),
                     sha256={name: hashlib.sha256(Path(name).name.encode()).hexdigest() for name in suite.BINARIES})
+    for build in (builds or {}).get('extra', {}):
+        manifest['sha256'][f'builds/{build}/vinberod'] = hashlib.sha256(f'vinberod-{build}'.encode()).hexdigest()
     for task in manifest['tasks']:
         task.update(state='complete', exit_code=0)
         directory = root / 'runs' / task['id']
@@ -157,14 +160,18 @@ def ladder_session(root, modes=('builtin',), levels=('r0', 'r100'), blocks=2):
         test_ladder.ladder_trial(trial, prefixes=4, updates=updates, burst=analysis.level_value(task['level']) if burst else 0,
                                  sentinel=not burst, rate=0 if burst else analysis.level_value(task['level']))
         (directory / 'bin').mkdir()
-        for name in manifest['sha256']:
-            (directory / 'bin' / Path(name).name).write_bytes(Path(name).name.encode())
+        binaries = {Path(n).name: n for n in suite.BINARIES}
+        if builds and task.get('build') != builds['base']:
+            binaries['vinberod'] = f"builds/{task['build']}/vinberod"
+        for name, key in binaries.items():
+            content = f"vinberod-{task['build']}" if key.startswith('builds/') else name
+            (directory / 'bin' / name).write_bytes(content.encode())
         suite.write_json(directory / 'status.json', dict(exit_code=0, completed_trials=1, requested_trials=1))
         suite.write_json(directory / 'affinity.json', {'config': config})
         env = suite.ladder_env(ladder, task)
         suite.write_json(directory / 'run.json', dict(
             mode=task['mode'], rate=100000, trials=1, source_commit='a' * 40, source_dirty=False, criteria_ref='ref-1',
-            artifacts={'bin/' + Path(n).name: sha for n, sha in manifest['sha256'].items()},
+            artifacts={'bin/' + name: manifest['sha256'][key] for name, key in binaries.items()},
             ladder=dict(load_rate=int(env['LOAD_RATE']) if 'LOAD_RATE' in env else None,
                         load_burst=int(env['LOAD_BURST']) if 'LOAD_BURST' in env else None,
                         load_prefixes=int(env['LOAD_PREFIXES']), load_seconds=int(env['LOAD_SECONDS']))))
@@ -179,6 +186,52 @@ def ladder_session(root, modes=('builtin',), levels=('r0', 'r100'), blocks=2):
         (directory / 'results.csv').write_text(','.join(check.LADDER_FIELDS) + '\n' + ','.join(values) + '\n')
     suite.write_json(root / 'suite.json', manifest)
     return manifest
+
+
+class BuildTests(unittest.TestCase):
+    def test_builds_are_interleaved_cells(self):
+        with tempfile.TemporaryDirectory() as directory:
+            exe = Path(directory) / 'vinberod-after'
+            exe.write_text('#!/bin/sh\n')
+            exe.chmod(0o755)
+            parse = suite.build_parser().parse_args
+            args = parse(['--smoke', '--modes', 'builtin,cplane-native', '--load-rates', '0,100', '--build', f'after={exe}',
+                          '--build-name', 'before', '--build-modes', 'cplane-native'])
+            builds = suite.parse_builds(args, ('builtin', 'cplane-native'), suite.ladder_config(args))
+            self.assertEqual(builds, {'base': 'before', 'extra': {'after': str(exe)}, 'modes': ['cplane-native']})
+            self.assertEqual(suite.builds_of(builds, 'builtin'), ['before'])
+            self.assertEqual(suite.builds_of(builds, 'cplane-native'), ['before', 'after'])
+            cells = [(m, lvl, b) for m in ('builtin', 'cplane-native') for lvl in ('r0', 'r100') for b in suite.builds_of(builds, m)]
+            tasks = suite.schedule(2, 0, 3, cells=cells, design='shuffled')
+            self.assertEqual(len(tasks), 12)
+            self.assertEqual(sum(t['id'].endswith('cplane-native@after-r100') for t in tasks), 2)
+            after = next(t for t in tasks if t.get('build') == 'after')
+            self.assertEqual(suite.build_env(builds, after, Path('/s')), {'VINBEROD': '/s/builds/after/vinberod'})
+            before = next(t for t in tasks if t.get('build') == 'before')
+            self.assertEqual(suite.build_env(builds, before, Path('/s')), {})
+            for bad in (['--build', f'current={exe}'], ['--build', f'Bad={exe}'], ['--build', 'after=relative/vinberod'],
+                        ['--build', f'after={exe}', '--build', f'after={exe}'], ['--build', f'after={exe}', '--build-modes', 'relay'],
+                        ['--build-modes', 'builtin']):
+                with self.assertRaises(ValueError, msg=bad):
+                    suite.parse_builds(parse(['--smoke', '--modes', 'builtin', '--load-rates', '0'] + bad), ('builtin',), {})
+            with self.assertRaises(ValueError):
+                suite.parse_builds(parse(['--smoke', '--build', f'after={exe}']), ('builtin',), None)
+
+    def test_each_build_is_validated_and_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            builds = {'base': 'before', 'extra': {'after': '/x/vinberod'}, 'modes': ['builtin']}
+            manifest = ladder_session(root, levels=('r100',), builds=builds)
+            rows, summary = analysis.summarize(root)
+            self.assertTrue(summary['complete'], [r['error'] for r in rows if r['error']])
+            self.assertEqual(set(summary['cells']), {'builtin@before', 'builtin@after'})
+            self.assertEqual({r['arm'] for r in rows}, {'builtin@before', 'builtin@after'})
+            # A trial of the added build that ran the checkout's daemon is refused.
+            task = next(t for t in manifest['tasks'] if t['build'] == 'after')
+            (root / 'runs' / task['id'] / 'bin' / 'vinberod').write_bytes(b'vinberod')
+            rows, summary = analysis.summarize(root)
+            bad = next(r for r in rows if r['id'] == task['id'])
+            self.assertIn('stored executable changed: vinberod', bad['error'])
 
 
 class LadderSummaryTests(unittest.TestCase):

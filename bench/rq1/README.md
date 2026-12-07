@@ -355,6 +355,23 @@ sudo python3 bench/rq1/suite.py --affinity /tmp/rq1-affinity.json \
 `affinity.py` accepts an optional `observer` role and `suggest` assigns it;
 the ladder requires it. The relay runs on the daemon's CPUs.
 
+To compare daemon builds in the same blocks, add `--build NAME=PATH` for each
+other `vinberod` (absolute path) and name the checkout's own build with
+`--build-name` (default `current`). The modes in `--build-modes` (default all)
+then run as one cell per build, `mode@build`, interleaved with the others in
+every block; the remaining modes run on the checkout's build only. Each added
+build is copied into the session and hashed like the other executables, and a
+trial is validated against the build it was scheduled on. The summary reports
+cells, R* and the burst per `mode@build`. Only `vinberod` differs between
+builds; the WASM module and the instruments are the checkout's.
+
+```sh
+sudo python3 bench/rq1/suite.py --affinity /tmp/rq1-affinity.json \
+  --modes builtin,cplane-native,cplane --build-name before --build after=/opt/vinberod-after/vinberod \
+  --build-modes cplane-native,cplane --design shuffled --blocks 20 --warmups 0 \
+  --load-rates 0,100,300,1000 --thresholds /path/to/thresholds.json --work /tmp/rq1-builds1
+```
+
 ## Reading the daemon's headend tables
 
 `make bench-rq1-build` also builds `out/bench/rq1mapwatch`, a read-only
