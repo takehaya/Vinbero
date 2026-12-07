@@ -14,8 +14,9 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/libs/install_utils.sh"
 
-# Ensure ~/.local/bin directory exists
+# Ensure ~/.local/bin directory exists and is on PATH
 mkdir -p "${HOME}/.local/bin"
+export PATH="${HOME}/.local/bin:${PATH}"
 
 # Update package list once
 echo "Updating package list..."
@@ -44,6 +45,15 @@ install_tool "golangci-lint" "go install github.com/golangci/golangci-lint/cmd/g
 
 # taplo (TOML linter)
 install_tool "taplo" "curl -fsSL https://github.com/tamasfe/taplo/releases/latest/download/taplo-linux-x86_64.gz | gzip -d - | install -m 755 /dev/stdin ~/.local/bin/taplo"
+
+# cccc (Cognitive and Cyclomatic Complexity analyzer)
+CCCC_VERSION="v1.10.2"
+case "$(uname -m)" in
+    x86_64|amd64) CCCC_TARGET="x86_64-unknown-linux-musl" ;;
+    aarch64|arm64) CCCC_TARGET="aarch64-unknown-linux-musl" ;;
+    *) echo "Unsupported architecture for cccc: $(uname -m)" >&2; exit 1 ;;
+esac
+install_tool "cccc" "curl -fsSL https://github.com/moznion/cccc/releases/download/${CCCC_VERSION}/cccc-${CCCC_VERSION}-${CCCC_TARGET}.tar.gz | tar -xzO cccc | install -m 755 /dev/stdin ~/.local/bin/cccc"
 
 echo ""
 echo "✅ All lint tools have been installed successfully!"
