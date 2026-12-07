@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -165,9 +166,15 @@ func (s *Session) Stop(ctx context.Context) error {
 	// management loop cannot hang us. StopBgp may return before Serve clears
 	// isServing; wait for Serve itself before Stop calls StopBgp again, or
 	// that call can enqueue into a management channel with no reader.
+	//
+	// AllowGracefulRestart closes the sessions that negotiated Graceful
+	// Restart without a NOTIFICATION, so those neighbors keep this node's
+	// routes as stale for the Restart Time (RFC 4724 Section 4.2) instead of
+	// removing them. A session without the capability still gets its Cease,
+	// as it did before the capability could be configured.
 	done := make(chan error, 1)
 	go func() {
-		err := srv.StopBgp(ctx, &gobgpapi.StopBgpRequest{})
+		err := srv.StopBgp(ctx, &gobgpapi.StopBgpRequest{AllowGracefulRestart: true})
 		<-serveDone
 		srv.Stop()
 		done <- err
@@ -229,6 +236,10 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 			PassiveMode: p.Passive,
 		},
 		AfiSafis: afiSafis,
+	}
+	if gr := p.GracefulRestart; gr != nil {
+		peer.GracefulRestart = gracefulRestartToAPI(gr)
+		enableGracefulRestartFamilies(afiSafis, p.Families, gr.Families)
 	}
 	if err := srv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: peer}); err != nil {
 		return fmt.Errorf("add peer %s: %w", p.Neighbor, err)
@@ -327,6 +338,31 @@ func familiesToAfiSafis(fs []bgp.Family, addPathsReceive bool) ([]*gobgpapi.AfiS
 		out = append(out, as)
 	}
 	return out, nil
+}
+
+// gracefulRestartToAPI builds the neighbor's graceful restart settings. The
+// selection deferral of a restart is bounded by the Restart Time too: a
+// restarted speaker waits that long at most for its neighbors' End-of-RIB
+// markers before it advertises its own routes.
+func gracefulRestartToAPI(gr *bgp.GracefulRestart) *gobgpapi.GracefulRestart {
+	return &gobgpapi.GracefulRestart{
+		Enabled:         true,
+		RestartTime:     gr.RestartTimeSec,
+		DeferralTime:    gr.RestartTimeSec,
+		LocalRestarting: gr.Restarting,
+	}
+}
+
+// enableGracefulRestartFamilies lists the families whose forwarding state is
+// kept in the capability. afiSafis is in the order of families.
+func enableGracefulRestartFamilies(afiSafis []*gobgpapi.AfiSafi, families, kept []bgp.Family) {
+	for i, f := range families {
+		if slices.Contains(kept, f) {
+			afiSafis[i].MpGracefulRestart = &gobgpapi.MpGracefulRestart{
+				Config: &gobgpapi.MpGracefulRestartConfig{Enabled: true},
+			}
+		}
+	}
 }
 
 // sessionStateString normalizes the gobgp enum (e.g.

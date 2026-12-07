@@ -98,6 +98,26 @@ func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) {
 	}
 }
 
+// PinPath is the directory settings.pin_maps pins the control maps under.
+func PinPath(cfg *config.Config) string {
+	if cfg.Setting.PinMaps.Path == "" {
+		return "/sys/fs/bpf/vinbero"
+	}
+	return cfg.Setting.PinMaps.Path
+}
+
+// PinnedStateExists reports whether an earlier run left its control maps
+// pinned under PinPath, so a load reuses them and the forwarding state they
+// hold survived the restart. Call it before ReadCollection, which pins the
+// maps it creates. False when pin_maps is off: then nothing survives.
+func PinnedStateExists(cfg *config.Config) bool {
+	if cfg == nil || !cfg.Setting.PinMaps.Enabled {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(PinPath(cfg), pinnedControlMaps[0]))
+	return err == nil
+}
+
 func buildCollectionOptions(spec *ebpf.CollectionSpec, cfg *config.Config) (*ebpf.CollectionOptions, string, error) {
 	collOpts := &ebpf.CollectionOptions{}
 	if cfg == nil {
@@ -116,10 +136,7 @@ func buildCollectionOptions(spec *ebpf.CollectionSpec, cfg *config.Config) (*ebp
 	if !cfg.Setting.PinMaps.Enabled {
 		return collOpts, "", nil
 	}
-	pinPath := cfg.Setting.PinMaps.Path
-	if pinPath == "" {
-		pinPath = "/sys/fs/bpf/vinbero"
-	}
+	pinPath := PinPath(cfg)
 	if err := os.MkdirAll(pinPath, 0o755); err != nil {
 		return nil, "", fmt.Errorf("failed to create pin directory %q: %w", pinPath, err)
 	}

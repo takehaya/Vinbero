@@ -93,6 +93,10 @@ type bgpComponents struct {
 	vrfExp       server.VrfExporter
 	evpnCoord    *server.EvpnCoordinator
 	evpnES       server.EvpnEsHook
+	// retainedSIDs are the auto-advertise service SIDs an earlier run
+	// installed, under graceful restart; nil otherwise. Built whether or
+	// not this run advertises, so they are reserved and swept either way.
+	retainedSIDs *export.RetainedSIDs
 }
 
 func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *vrfbgp.Manager) error {
@@ -176,6 +180,12 @@ func initBGPControlPlane(
 	if !bgpEnabled {
 		return bc, nil
 	}
+	// Under graceful restart the service SIDs the earlier run advertised are
+	// reserved now: the locators are registered, and nothing has allocated
+	// from them yet (the exporters and the plugins come later).
+	if cfg.Setting.GracefulRestart.Enabled {
+		bc.retainedSIDs = export.RetainSIDs(vin.GetMapOperations(), locatorMgr, lg.Named("bgp.export"))
+	}
 	// Load config-time VRF <-> route-target bindings before the BGP session
 	// starts receiving. EVPN routes require a bridge-domain binding to be
 	// installed; applying bindings here (rather than via VrfBgpBind after
@@ -219,7 +229,7 @@ func initBGPControlPlane(
 		cfg.BGP.Global.SourceLocator,
 		cfg.BGP.Global.LocalASN,
 		lg,
-		apply.WithHeadendWriter(headendReconciler),
+		applierOptions(cfg, headendReconciler)...,
 	)
 	bc.applier.SetMUPDefaultAllow(cfg.BGP.Global.MupDefaultAllow)
 	// The config vrf_bindings were registered before the applier existed,
@@ -249,6 +259,11 @@ func initBGPControlPlane(
 			},
 			lg,
 		)
+		// Under graceful restart each VRF takes back the SIDs the earlier
+		// run advertised for it.
+		if bc.retainedSIDs != nil {
+			bc.exporter.SetRetainedSIDs(bc.retainedSIDs)
+		}
 		// Assign server.VrfExporter only when exporter is non-nil so no typed
 		// nil leaks into the interface and VrfBgpServer's nil check holds.
 		bc.vrfExp = bc.exporter
@@ -282,6 +297,17 @@ func initBGPControlPlane(
 		bc.evpnES = bc.evpnExporter
 	}
 	return bc, nil
+}
+
+// applierOptions are the route applier's options: it shares the headend
+// writer with the plugins, and under graceful restart it keeps the earlier
+// run's forwarding state (apply.WithGracefulRestart).
+func applierOptions(cfg *config.Config, headendReconciler *headend.Reconciler) []apply.Option {
+	opts := []apply.Option{apply.WithHeadendWriter(headendReconciler)}
+	if cfg.Setting.GracefulRestart.Enabled {
+		opts = append(opts, apply.WithGracefulRestart())
+	}
+	return opts
 }
 
 // startOptionalProber starts the SRv6 liveness prober when enabled. It probes
@@ -472,6 +498,9 @@ func run(cliCtx *cli.Context) error {
 		}
 	}()
 
+	// Whether an earlier run left its forwarding state for a graceful restart
+	// to keep. Read before NewVinbero, which pins the maps it creates.
+	restarted := cfg.Setting.GracefulRestart.Enabled && bpf.PinnedStateExists(cfg)
 	vin, err := vinbero.NewVinbero(cfg, lg)
 	if err != nil {
 		return fmt.Errorf("initialize vinbero: %w", err)
@@ -558,7 +587,7 @@ func run(cliCtx *cli.Context) error {
 	}
 
 	if bc.session != nil {
-		bgpCleanup, err := startBGPRuntime(ctx, cfg, vin, bc, srv, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, &routeDemux, lg)
+		bgpCleanup, err := startBGPRuntime(ctx, cfg, restarted, vin, bc, srv, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, &routeDemux, lg)
 		if err != nil {
 			return err
 		}
@@ -569,7 +598,8 @@ func run(cliCtx *cli.Context) error {
 	// VrfBgpBind that arrives drives an already-running auto-advertise path
 	// rather than registering a table the watcher has not started yet. The
 	// deferred shutdown runs first on teardown (LIFO), stopping new RPCs
-	// before the exporter withdraws and the BGP session drops.
+	// before the exporter withdraws (under graceful restart: detaches) and
+	// the BGP session drops.
 	if err := srv.StartAsync(); err != nil {
 		return fmt.Errorf("start server: %w", err)
 	}
@@ -601,7 +631,7 @@ func bringUpDaemonDataPlane(
 			return err
 		}
 		if bgpEnabled {
-			if err := purgeBGPHeadends(vin.GetMapOperations(), cfg.BGP.Global.LocalASN, lg); err != nil {
+			if err := purgeBGPHeadends(vin.GetMapOperations(), cfg.BGP.Global.LocalASN, cfg.Setting.GracefulRestart.Enabled, lg); err != nil {
 				return err
 			}
 			if err := purgeBGPEVPN(vin.GetMapOperations(), cfg.BGP.Global.LocalASN, lg); err != nil {
@@ -661,6 +691,7 @@ func makeBGPReplayHooks(bc *bgpComponents, routeDemux **demux.Demux, lg *zap.Log
 func startBGPRuntime(
 	ctx context.Context,
 	cfg *config.Config,
+	restarted bool,
 	vin *vinbero.Vinbero,
 	bc *bgpComponents,
 	srv *server.Server,
@@ -688,25 +719,38 @@ func startBGPRuntime(
 		}
 	}()
 
+	// The neighbors are read before anything starts, so a config error fails
+	// the start here; they are added further down, once the demux has
+	// subscribed.
+	peers, err := bgpPeerConfigs(cfg, restarted)
+	if err != nil {
+		return nil, fmt.Errorf("start BGP: %w", err)
+	}
 	// Registered before the Start attempt so a partial failure (global up,
-	// peers half-added) still gets torn down.
+	// peers half-added) still gets torn down. Under graceful restart the
+	// sessions close without a NOTIFICATION (gobgp.Session.Stop), so the
+	// peers keep this node's routes until it is back.
 	cleanups = append(cleanups, func() {
 		if err := bc.session.Stop(context.Background()); err != nil {
 			lg.Warn("BGP session stop failed", zap.Error(err))
 		}
 	})
-	if err := startBGPSession(ctx, bc.session, cfg.BGP); err != nil {
+	if err := startBGPSpeaker(ctx, bc.session, cfg.BGP); err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
 	// Drop BGP-learned kernel FIB routes on shutdown so they do not outlive
 	// the process. Runs after routeDemux.Stop (appended below, so executed
 	// earlier in LIFO order) has drained subscription callbacks, so they
-	// cannot re-install routes.
-	cleanups = append(cleanups, func() {
-		if err := bc.applier.CleanupFIB(); err != nil {
-			lg.Warn("BGP FIB cleanup failed", zap.Error(err))
-		}
-	})
+	// cannot re-install routes. Under graceful restart they stay: the
+	// restarted daemon keeps them until BGP delivers them again
+	// (apply.Applier.SweepRetained).
+	if !cfg.Setting.GracefulRestart.Enabled {
+		cleanups = append(cleanups, func() {
+			if err := bc.applier.CleanupFIB(); err != nil {
+				lg.Warn("BGP FIB cleanup failed", zap.Error(err))
+			}
+		})
+	}
 
 	// One subscription per daemon, fanned out by the demux. The applier is
 	// consumer zero; later consumers (plugins) register with the same demux
@@ -741,16 +785,34 @@ func startBGPRuntime(
 	if err != nil {
 		return nil, fmt.Errorf("build control-plane plugin manager: %w", err)
 	}
+	// Under graceful restart the End-of-RIB markers decide when the earlier
+	// run's forwarding state goes; the demux hands them over in stream order,
+	// after the routes they end. Nil otherwise.
+	restartSync := newRestartSync(cfg, peers, bc, lg)
+	if restartSync != nil {
+		routeDemux.SetEndOfRIBHandler(restartSync.EndOfRIB)
+	}
 	// Plugins are stopped, not flushed, on shutdown: the daemon going away is
 	// not the operator taking a plugin away, and its entries should still be
 	// there when it comes back. Appending routeDemux.Stop before
 	// cplaneMgr.Close preserves LIFO teardown order (Close -> Stop ->
-	// CleanupFIB -> session.Stop).
+	// CleanupFIB -> session.Stop; no CleanupFIB under graceful restart).
 	if err := routeDemux.Start(); err != nil {
 		return nil, fmt.Errorf("subscribe BGP routes: %w", err)
 	}
 	cleanups = append(cleanups, routeDemux.Stop, func() { cplaneMgr.Close(context.Background()) })
 	srv.SetCplaneManager(cplaneMgr)
+	// The neighbors are added only now that the demux is subscribed, so every
+	// route and End-of-RIB marker reaches it live, in the order gobgp
+	// processed them. Subscribing to a rib that already held routes would
+	// replay them, and gobgp queues the End-of-RIB markers it has already
+	// received ahead of that replay: a restarted daemon would then remove the
+	// earlier run's state before the routes that keep it were applied. With
+	// no neighbor yet the rib is empty, so the subscription replays nothing
+	// and each route reaches the applier once, live.
+	if err := addBGPPeers(ctx, bc.session, peers); err != nil {
+		return nil, fmt.Errorf("start BGP: %w", err)
+	}
 
 	// Bring back what a previous run was running. A plugin that fails to
 	// restore is logged and skipped inside Restore: refusing to finish
@@ -759,17 +821,75 @@ func startBGPRuntime(
 	if err := cplaneMgr.Restore(ctx); err != nil {
 		lg.Warn("restoring control-plane plugins", zap.Error(err))
 	}
-	expCleanups, err := startBGPExporters(ctx, vin, vrfBgpMgr, bc, lg)
+	expCleanups, err := startBGPExporters(ctx, cfg, vin, vrfBgpMgr, bc, lg)
 	if err != nil {
 		return nil, err
 	}
 	cleanups = append(cleanups, expCleanups...)
+	if restartSync != nil {
+		// Stopped first on shutdown, so no sweep runs while the daemon
+		// tears down: what is left is the next run's to sweep. Armed only
+		// now that the exporter has taken back the SIDs it keeps, since the
+		// sweep removes the others.
+		cleanups = append(cleanups, restartSync.Stop)
+		restartSync.Arm()
+	}
 	committed = true
 	return runCleanups, nil
 }
 
+// newRestartSync builds what removes the forwarding state the earlier run
+// left, under graceful restart: the applier's and the exporter's, once every
+// neighbor sent the End-of-RIB marker of each graceful restart family it is
+// configured with, or settings.graceful_restart.restart_time_sec after now.
+// Nil without graceful restart.
+func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponents, lg *zap.Logger) *apply.RestartSync {
+	gr := cfg.Setting.GracefulRestart
+	if !gr.Enabled {
+		return nil
+	}
+	sweep := func(reason string, elapsed time.Duration) {
+		res, err := bc.applier.SweepRetained()
+		sids := bc.retainedSIDs.Sweep()
+		lg.Info("graceful restart: removed the forwarding state of the earlier run that BGP did not deliver again",
+			zap.String("reason", reason), zap.Duration("after", elapsed),
+			zap.Int("vpn_triggers", res.Triggers), zap.Int("vpn_groups", res.Groups),
+			zap.Int("unicast_routes", res.Unicast), zap.Int("service_sids", sids), zap.Int("failed", res.Failed))
+		if err != nil {
+			lg.Warn("graceful restart: some of the earlier run's forwarding state could not be removed", zap.Error(err))
+		}
+	}
+	return apply.NewRestartSync(restartWaits(peers, lg), time.Duration(gr.RestartTimeSec)*time.Second, sweep, lg)
+}
+
+// restartWaits is, for each neighbor, the graceful restart families it is
+// configured with: the End-of-RIB markers a restart waits for. A neighbor
+// with none of them is not waited for, so it cannot hold the sweep back.
+func restartWaits(peers []bgp.PeerConfig, lg *zap.Logger) []apply.RestartPeer {
+	var waits []apply.RestartPeer
+	for _, p := range peers {
+		addr, err := netip.ParseAddr(p.Neighbor)
+		if err != nil {
+			lg.Warn("graceful restart: neighbor address does not parse; its End-of-RIB is not waited for",
+				zap.String("neighbor", p.Neighbor), zap.Error(err))
+			continue
+		}
+		var fams []bgp.Family
+		for _, f := range p.Families {
+			if slices.Contains(apply.GracefulRestartFamilies, f) {
+				fams = append(fams, f)
+			}
+		}
+		if len(fams) > 0 {
+			waits = append(waits, apply.RestartPeer{Peer: addr, Families: fams})
+		}
+	}
+	return waits
+}
+
 func startBGPExporters(
 	ctx context.Context,
+	cfg *config.Config,
 	vin *vinbero.Vinbero,
 	vrfBgpMgr *vrfbgp.Manager,
 	bc *bgpComponents,
@@ -780,12 +900,13 @@ func startBGPExporters(
 	// redistribute set and starts watching. Starting after the demux means
 	// its replay of the existing routes advertises boot-time prefixes through
 	// an already-running advertiser; the appended Stop withdraws them before
-	// the session drops (LIFO).
+	// the session drops (LIFO). Under graceful restart Detach leaves them,
+	// and their SIDs, to the restarted daemon.
 	if bc.exporter != nil {
 		if err := bc.exporter.Start(ctx); err != nil {
 			return nil, fmt.Errorf("start auto-advertise: %w", err)
 		}
-		cleanups = append(cleanups, bc.exporter.Stop)
+		cleanups = append(cleanups, exporterShutdown(bc.exporter, cfg.Setting.GracefulRestart.Enabled))
 	}
 	// EVPN RT2 auto-advertise: feed the FDBWatcher's local MAC events to the
 	// EVPN exporter. The sink is set here, after the FDBWatcher has already
@@ -807,7 +928,7 @@ func startBGPExporters(
 		// EVPN auto-advertise for boot-provisioned bridge domains: the runtime
 		// paths (VrfBridgeAttach / commitBinding) never ran for facets that
 		// came from the state file or the config, so enable them here. This
-		// must run after startBGPSession (the RT3 push needs a started session
+		// must run after startBGPSpeaker (the RT3 push needs a started session
 		// -- it is not retried on failure) and after SetMACSink above (the FDB
 		// replay reaches the exporter only once the sink is wired).
 		for _, b := range vrfBgpMgr.List() {
@@ -827,28 +948,56 @@ func startBGPExporters(
 	return cleanups, nil
 }
 
-// startBGPSession brings up the in-process BGP speaker and registers
-// every neighbor from the config. Peer FSMs run asynchronously; this
-// function returns once they are configured, not once they reach
-// ESTABLISHED.
-func startBGPSession(ctx context.Context, session bgp.Session, cfg config.BGPConfig) error {
-	if err := session.Start(ctx, bgp.GlobalConfig{
+// exporterStopper is the shutdown surface of the auto-advertise exporter.
+type exporterStopper interface {
+	Stop()
+	Detach()
+}
+
+// exporterShutdown is the exporter's step of the BGP teardown: Stop
+// withdraws its routes and removes their SIDs, as it always has; under
+// graceful restart Detach leaves both for the restarted daemon.
+func exporterShutdown(e exporterStopper, gracefulRestart bool) func() {
+	if gracefulRestart {
+		return e.Detach
+	}
+	return e.Stop
+}
+
+// startBGPSpeaker brings up the in-process BGP speaker, without neighbors
+// (addBGPPeers).
+func startBGPSpeaker(ctx context.Context, session bgp.Session, cfg config.BGPConfig) error {
+	return session.Start(ctx, bgp.GlobalConfig{
 		LocalASN:   cfg.Global.LocalASN,
 		RouterID:   cfg.Global.RouterID,
 		ListenPort: cfg.Global.ListenPort,
-	}); err != nil {
-		return err
+	})
+}
+
+// bgpPeerConfigs reads the neighbors of the config. Under graceful restart
+// each negotiates it for apply.GracefulRestartFamilies, and restarted sets
+// the Restart State and Forwarding State bits: the pinned maps an earlier run
+// left were found, so the forwarding state survived.
+func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error) {
+	var gr *bgp.GracefulRestart
+	if g := cfg.Setting.GracefulRestart; g.Enabled {
+		gr = &bgp.GracefulRestart{
+			RestartTimeSec: g.RestartTimeSec,
+			Families:       apply.GracefulRestartFamilies,
+			Restarting:     restarted,
+		}
 	}
-	for _, p := range cfg.Peers {
+	peers := make([]bgp.PeerConfig, 0, len(cfg.BGP.Peers))
+	for _, p := range cfg.BGP.Peers {
 		families := make([]bgp.Family, 0, len(p.Families))
 		for _, f := range p.Families {
 			fam, err := bgp.ParseFamily(f)
 			if err != nil {
-				return fmt.Errorf("peer %s: %w", p.Neighbor, err)
+				return nil, fmt.Errorf("peer %s: %w", p.Neighbor, err)
 			}
 			families = append(families, fam)
 		}
-		if err := session.AddPeer(ctx, bgp.PeerConfig{
+		peers = append(peers, bgp.PeerConfig{
 			Neighbor:        p.Neighbor,
 			PeerASN:         p.PeerASN,
 			HoldTimeSec:     p.HoldTimeSec,
@@ -857,7 +1006,18 @@ func startBGPSession(ctx context.Context, session bgp.Session, cfg config.BGPCon
 			Passive:         p.Passive,
 			ConnectRetrySec: p.ConnectRetrySec,
 			AddPathsReceive: p.AddPathsReceive,
-		}); err != nil {
+			GracefulRestart: gr,
+		})
+	}
+	return peers, nil
+}
+
+// addBGPPeers registers every neighbor with the started speaker. Peer FSMs
+// run asynchronously; this returns once they are configured, not once they
+// reach ESTABLISHED.
+func addBGPPeers(ctx context.Context, session bgp.Session, peers []bgp.PeerConfig) error {
+	for _, p := range peers {
+		if err := session.AddPeer(ctx, p); err != nil {
 			return err
 		}
 	}
@@ -989,8 +1149,19 @@ func restoreVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, m
 // daemon was down -- and would forward that VRF's packets to another
 // tenant's PE until the route is received again. The routes are rebuilt as
 // BGP delivers them. A failure is fatal for the same reason.
-func purgeBGPHeadends(ops apply.HeadendPurgeOps, localASN uint32, lg *zap.Logger) error {
-	n, err := apply.PurgeBuiltinHeadends(ops, localASN)
+//
+// Under graceful restart (keepVPN) the VPN triggers stay and forward until
+// BGP has delivered their routes again: the applier keeps them as the
+// earlier run's state and sweeps what is not delivered again
+// (apply.WithGracefulRestart). A binding changed while the daemon was down
+// takes effect at that sweep. The MUP entries go as before
+// (apply.PurgeBuiltinMUPHeadends).
+func purgeBGPHeadends(ops apply.HeadendPurgeOps, localASN uint32, keepVPN bool, lg *zap.Logger) error {
+	purge := apply.PurgeBuiltinHeadends
+	if keepVPN {
+		purge = apply.PurgeBuiltinMUPHeadends
+	}
+	n, err := purge(ops, localASN)
 	if err != nil {
 		return fmt.Errorf("remove the headend entries an earlier run's BGP applier wrote: %w", err)
 	}

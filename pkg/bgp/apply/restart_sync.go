@@ -1,0 +1,142 @@
+package apply
+
+import (
+	"net/netip"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+)
+
+// RestartPeer is a peer a restarted daemon waits for, and the families whose
+// End-of-RIB marker it waits for from that peer.
+type RestartPeer struct {
+	Peer     netip.Addr
+	Families []bgp.Family
+}
+
+type restartWait struct {
+	peer   netip.Addr
+	family bgp.Family
+}
+
+// RestartSync decides when the forwarding state an earlier run left is
+// removed (RFC 4724 Section 4.1): once every peer has sent the End-of-RIB
+// marker of every family it waits for, or once the restart time runs out,
+// whichever comes first. A peer that never comes up, or never sends the
+// marker (one without the Graceful Restart Capability, which gobgp sends the
+// marker to only when the capability was negotiated), is waited for until
+// the restart time runs out.
+//
+// The sweep does not run before Arm, which the daemon calls once its start is
+// complete: what the sweep removes depends on what every component took back
+// from the earlier run (the exporter's SIDs), and the routes may well all
+// arrive before that. It runs at most once, and never after Stop.
+type RestartSync struct {
+	mu      sync.Mutex
+	pending map[restartWait]struct{}
+	// reason is why the sweep is due ("" while it is not); armed allows
+	// it to run; done records that it ran or was stopped.
+	reason string
+	armed  bool
+	done   bool
+	timer  *time.Timer
+	// sweeping counts a sweep that started; Stop waits for it.
+	sweeping sync.WaitGroup
+	start    time.Time
+	sweep    func(reason string, elapsed time.Duration)
+	logger   *zap.Logger
+}
+
+// NewRestartSync starts waiting for peers, and the timer that ends the wait
+// after timeout. sweep runs once, with why it ran and how long after
+// NewRestartSync, on the goroutine that delivered the last marker, the
+// timer's, or Arm's. It must not call back into the RestartSync.
+func NewRestartSync(peers []RestartPeer, timeout time.Duration, sweep func(reason string, elapsed time.Duration), logger *zap.Logger) *RestartSync {
+	r := &RestartSync{
+		pending: make(map[restartWait]struct{}),
+		start:   time.Now(),
+		sweep:   sweep,
+		logger:  logger,
+	}
+	for _, p := range peers {
+		for _, f := range p.Families {
+			r.pending[restartWait{peer: p.Peer.Unmap(), family: f}] = struct{}{}
+		}
+	}
+	if len(r.pending) == 0 {
+		r.reason = "no peer to wait for"
+	}
+	r.timer = time.AfterFunc(timeout, func() { r.due("restart time expired") })
+	return r
+}
+
+// EndOfRIB records the End-of-RIB marker peer sent for family. It is the
+// demux's End-of-RIB handler, so the routes the marker ends are applied by
+// the time it is called.
+func (r *RestartSync) EndOfRIB(peer netip.Addr, family bgp.Family) {
+	r.mu.Lock()
+	k := restartWait{peer: peer.Unmap(), family: family}
+	if _, ok := r.pending[k]; !ok || r.done {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.pending, k)
+	left := len(r.pending)
+	r.mu.Unlock()
+	r.logger.Info("graceful restart: End-of-RIB received",
+		zap.Stringer("peer", peer), zap.String("family", string(family)), zap.Int("waiting_for", left))
+	if left == 0 {
+		r.due("End-of-RIB from every peer")
+	}
+}
+
+// Arm lets the sweep run: at once if it is already due, otherwise when it
+// becomes due.
+func (r *RestartSync) Arm() {
+	r.mu.Lock()
+	r.armed = true
+	r.mu.Unlock()
+	r.run()
+}
+
+// Stop ends the wait without sweeping: the daemon is stopping, and what the
+// earlier run left is the next run's to sweep. A sweep that already started
+// is waited for, so none runs once Stop returns. It must not be called from
+// the sweep.
+func (r *RestartSync) Stop() {
+	r.mu.Lock()
+	r.done = true
+	r.mu.Unlock()
+	r.timer.Stop()
+	r.sweeping.Wait()
+}
+
+// due records why the sweep is due, keeping the first reason, and runs it if
+// armed.
+func (r *RestartSync) due(reason string) {
+	r.mu.Lock()
+	if r.reason == "" {
+		r.reason = reason
+	}
+	r.mu.Unlock()
+	r.run()
+}
+
+// run sweeps once if the sweep is due and armed.
+func (r *RestartSync) run() {
+	r.mu.Lock()
+	if r.done || !r.armed || r.reason == "" {
+		r.mu.Unlock()
+		return
+	}
+	r.done = true
+	reason := r.reason
+	r.sweeping.Add(1)
+	r.mu.Unlock()
+	defer r.sweeping.Done()
+	r.timer.Stop()
+	r.sweep(reason, time.Since(r.start))
+}
