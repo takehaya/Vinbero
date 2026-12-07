@@ -157,3 +157,91 @@ The BGP session remains alive until the driver creates `stop`, allowing final
 map and packet checks before withdrawal.
 All event times describe the source API boundary; they do not establish the
 receiver's enqueue rate or prove that every intermediate version was applied.
+
+## Reading the daemon's headend tables
+
+`make bench-rq1-build` also builds `out/bench/rq1mapwatch`, a read-only
+observer of one running vinberod. It opens the maps through the daemon's own
+file descriptors (`/proc/<pid>/fdinfo`, shared with `vinbero-ecmpdemo` in
+`bench/rq1/daemonmap`), so several daemons on one kernel cannot be confused.
+It needs root.
+
+It reads `headend_v4_map` and `headend_v6_map` of every VRF; the MUP downlink
+entries that a composition plugin builds from ST1 and ISD routes live there
+too. The MUP uplink tables are not read. An entry that references an ECMP
+group is reported with the group's member slots (`paths`, from
+`ecmp_group_map` and `ecmp_path_map`) and its liveness bitmap
+(`ecmp_live_map`). `forwarding` lists the distinct segment lists the data
+plane can use for the entry, following its path selection: live members with
+a nonzero weight, every member with a nonzero weight when none is live, and
+the trigger's own segments when the group is missing or unusable, has no
+weight, or a selected member slot is empty.
+
+```sh
+sudo out/bench/rq1mapwatch snapshot -pid "$daemon_pid"
+sudo out/bench/rq1mapwatch watch -pid "$daemon_pid" -interval 1ms \
+  -log "$work/maps.jsonl" -stop-file "$work/stop" \
+  -expected "$work/expected.json" -result "$work/drain.json"
+sudo out/bench/rq1mapwatch wait -pid "$daemon_pid" -expected "$work/expected.json" -timeout 30s
+```
+
+`snapshot` prints the entries once, with the fields `vinbero headend-v4 list`
+shows plus the group members. `watch` appends one JSONL record per change
+(`set` with the new entry, `del` with the key), framed by `start` and `stop`
+records that carry the poll interval, sweep counts and the longest sweep.
+Every change record carries the bounds of the sweep that first saw it, as
+CLOCK_REALTIME (`*_unix_ns`, comparable with the other instruments) and
+CLOCK_MONOTONIC (`*_mono_ns`) nanoseconds. The tables are read element by
+element, with `BPF_MAP_LOOKUP_BATCH` where the kernel offers it for the map
+type (LPM tries from Linux 5.13) and `GetNextKey` + `Lookup` otherwise, so a
+sweep is not an atomic snapshot; `read_method` records which was used. The
+interval is the time between sweep starts. A sweep longer than the interval
+delays the next one, counted as an overrun, and missed sweeps are not caught
+up. The resolution of every reported time is therefore the larger of the
+interval and the sweep duration.
+
+The expected set is a JSON file that may appear while `watch` runs:
+
+```json
+{"match": "subset", "reference_unix_ns": 1765000000000000000,
+ "entries": [{"table": "headend_v4", "vrf": 0, "prefix": "10.1.0.0/32",
+              "segments": ["fd00:b::100"]}]}
+```
+
+`entries` is required, so a file without it cannot match by accident; other
+fields are ignored. Write the file with a rename; one that does not parse is
+retried for a second before the run fails. An entry matches when its
+`forwarding` is exactly that one segment list; the other fields of the entry
+are not compared. `subset` ignores keys that are not listed; `exact` also
+requires them to be absent. Once every entry matches, the result names the
+first sweep from which the tables have matched without interruption, even when
+the file arrived later than that. A change to a field other than the
+forwarding is logged but does not move that sweep. `drain_ns` is that sweep's end minus
+`reference_unix_ns`, an upper bound; `drain_lower_ns` uses the start of the
+previous sweep instead. A set that has not matched within `-match-timeout`
+(`-timeout` for `wait`) of being loaded is reported with `matched: false`, the
+number of mismatched keys and a sample of them. `wait` exits 3 in that case.
+
+The observer stops with an error when the daemon exits (watched through a
+pidfd, so a reused PID is not mistaken for the daemon), because the handles it
+holds would keep showing the last state of maps nobody writes any more. The
+handles bypass the daemon's owner bookkeeping; `rq1mapwatch` never writes.
+
+## Process CPU and memory sampler
+
+`bench/rq1/topo/sample.py` records the cumulative user and system CPU seconds
+of all threads (`/proc/<pid>/stat`), the thread count and `VmRSS` / `VmHWM`
+(`/proc/<pid>/status`) of named processes:
+
+```sh
+sudo python3 bench/rq1/topo/sample.py --hz 10 --out "$work/samples.jsonl" \
+  --stop-file "$work/stop" daemon="$daemon_pid" relay="$relay_pid"
+```
+
+Each tick writes one line per process with wall and monotonic nanoseconds. A
+late tick is skipped rather than bunched. A process that exits, or whose PID
+starts to name another process (detected by its start time), gets one
+`exited` line and is not sampled again. CPU time comes in clock ticks
+(usually 10 ms). `sample.cpu_between()` interpolates the CPU seconds used in a
+wall-clock interval that lies inside the sampled period, so the error is about
+one tick per endpoint.
