@@ -251,7 +251,7 @@ class BuildTests(unittest.TestCase):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_bytes(b'x' * 1000)
             copies = 1000 * len(suite.binaries(('builtin',)))
-            ladder = {'seconds': 30, 'burst_seconds': 10}
+            ladder = {'seconds': 30, 'burst_seconds': 10, 'prefixes': 512, 'burst_prefixes': 4096}
             tasks = [{'level': 'r0'}, {'level': 'r1000'}, {'level': 'b4096'}]
             with patch.object(suite, 'ROOT', root):
                 one = suite.estimate_bytes(0, None, [{}], ('builtin',))
@@ -260,7 +260,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(one, int(copies * 1.2))
             self.assertEqual(many, one, 'every trial hard-links the same snapshot')
             probes = 10 * 32 * 100
-            raws = [probes, probes + 1000 * 30 * 1000, probes + 4096 * 1000]
+            raws = [probes + 512 * 3000, probes + 1000 * 30 * 1000 + 512 * 3000, probes + 4096 * 1000 + 4096 * 3000]
             self.assertEqual(levels, int((copies + sum(raws) + max(raws)) * 1.2),
                              'each trial is charged for its own level')
 

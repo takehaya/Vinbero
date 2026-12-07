@@ -199,13 +199,22 @@ if [[ -n "$SOURCE_METADATA" ]]; then
     SOURCE_METADATA="$SCRIPT_DIR/source.json"
 fi
 mkdir "$WORK/bin"
-# A later build must not change subsequent trials or invalidate the hashes.
-# suite.py runs every trial from its own frozen, root-owned snapshot and sets
-# LINK_EXECUTABLES=1, so a trial hard-links instead of copying; a standalone
-# run copies, because the checkout may be rebuilt while it runs.
+# A later build must not change subsequent trials or invalidate the hashes,
+# so a standalone run copies: its checkout may be rebuilt while it runs.
+# suite.py runs every trial from the session's frozen, root-owned snapshot
+# and sets LINK_EXECUTABLES to that snapshot, which must be the tree this
+# script runs from; a trial then hard-links the snapshot's files. A link
+# that fails is an error, because the suite's disk check counts one copy.
 snapshot_executable() {
-    if [[ "${LINK_EXECUTABLES:-0}" == 1 ]] && ln -- "$1" "$2" 2>/dev/null; then return; fi
-    cp --reflink=auto -- "$1" "$2"
+    if [[ -z "${LINK_EXECUTABLES:-}" ]]; then
+        cp --reflink=auto -- "$1" "$2"
+        return
+    fi
+    if [[ "$LINK_EXECUTABLES" != "$REPO_ROOT" || "$1" != "$REPO_ROOT"/* ]]; then
+        echo "LINK_EXECUTABLES must name the snapshot this script runs from ($REPO_ROOT), which must hold $1" >&2
+        exit 2
+    fi
+    ln -- "$1" "$2" || { echo "cannot hard-link $1 into the trial" >&2; exit 2; }
 }
 snapshot_executable "$VINBEROD" "$WORK/bin/vinberod"
 snapshot_executable "$VBCTL" "$WORK/bin/vinbero"

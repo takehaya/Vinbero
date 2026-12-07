@@ -416,13 +416,17 @@ def load_thresholds(path):
 def raw_bytes(rate, ladder, task):
     """An upper bound on the raw records of one trial. A probe costs about
     60 bytes across the sender's and receivers' records, an update about
-    700 across the generator's log and mapwatch's; the bound allows for
-    either to grow by a third. A burst offers its updates once."""
+    700 across the generator's log and mapwatch's, and an advertised prefix
+    about 2 KB across the initial advertisement and the state listings; the
+    bound allows for each to grow by a third or more. A burst offers its
+    updates once."""
     if not ladder:
         return rate * 3 * 100
     level = task.get('level', 'r0')
-    updates = int(level[1:]) * (1 if level.startswith('b') else ladder['seconds'])
-    return rate * (ladder['seconds'] + 2) * 100 + updates * 1000
+    burst = level.startswith('b')
+    updates = int(level[1:]) * (1 if burst else ladder['seconds'])
+    prefixes = ladder['burst_prefixes'] if burst else ladder['prefixes']
+    return rate * (ladder['seconds'] + 2) * 100 + updates * 1000 + prefixes * 3000
 
 
 def estimate_bytes(rate, ladder, tasks, modes):
@@ -574,7 +578,7 @@ def execute(work):
             write_json(work / 'suite.json', manifest)
             child_env = dict(env, MODE=task['mode'], RATE=str(manifest['rate']), WORK=str(active),
                              AFFINITY_FILE=str(work / 'affinity.json'), SOURCE_METADATA=str(work / 'source.json'),
-                             LINK_EXECUTABLES='1',
+                             LINK_EXECUTABLES=str(source),
                              CRITERIA_REF=manifest.get('criteria_ref') or '', **ladder_env(manifest.get('ladder'), task),
                              **build_env(manifest.get('builds'), task, source))
             print(f"{task['id']} {task['phase']} block={task['block']}", flush=True)
