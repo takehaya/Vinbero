@@ -35,6 +35,16 @@ type Attachment struct {
 	Address netip.Prefix `json:"address,omitzero"`
 	PodMAC  string       `json:"podMac,omitempty"`
 	HostMAC string       `json:"hostMac,omitempty"`
+	// Conf is the network configuration ADD ran with, and CNIArgs its
+	// CNI_ARGS: what undoing the attachment without its DEL needs (the
+	// sweep for attachments whose pod is gone). A record without Conf was
+	// written by an older plugin.
+	Conf    json.RawMessage `json:"conf,omitempty"`
+	CNIArgs string          `json:"cniArgs,omitempty"`
+	// DaemonKeepsAC is set when vinberod answered VrfAcAdd without
+	// remove_with_interface: it keeps the AC after the veth is gone, so the
+	// veth stays until the AC is removed.
+	DaemonKeepsAC bool `json:"daemonKeepsAC,omitempty"`
 }
 
 // isL2 reports whether the record is an L2 attachment.

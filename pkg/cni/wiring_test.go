@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"connectrpc.com/connect"
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
 	current "github.com/containernetworking/cni/pkg/types/100"
@@ -22,11 +23,29 @@ type recorder struct {
 	calls []string
 	// fail makes the call whose log line starts with this prefix fail.
 	fail string
+	// down makes every vinberod RPC fail as an unreachable vinberod does;
+	// upAfter, when set, ends that after so many more RPCs.
+	down    bool
+	upAfter int
+	// links are the host veths the fake netlink has (CreateVeth adds,
+	// DeleteVeth removes).
+	links map[string]bool
+	// ipamDels are the owners IPAM DEL released, in order.
+	ipamDels []Owner
 }
 
 func (r *recorder) do(format string, args ...any) error {
 	call := fmt.Sprintf(format, args...)
 	r.calls = append(r.calls, call)
+	if r.down && strings.HasPrefix(call, "rpc ") {
+		if r.upAfter > 0 {
+			r.upAfter--
+			if r.upAfter == 0 {
+				r.down = false
+			}
+		}
+		return connect.NewError(connect.CodeUnavailable, errors.New("dial tcp 127.0.0.1:8080: connect: connection refused"))
+	}
 	if r.fail != "" && strings.HasPrefix(call, r.fail) {
 		return errors.New("injected failure: " + call)
 	}
@@ -43,7 +62,14 @@ type fakeNet struct {
 }
 
 func (f fakeNet) CreateVeth(ns, podIf, hostIf, tmpIf string, mtu int) (Veth, error) {
-	return Veth{HostMAC: hostMAC, PodMAC: podMAC}, f.r.do("veth %s %s %s mtu=%d", ns, podIf, hostIf, mtu)
+	if err := f.r.do("veth %s %s %s mtu=%d", ns, podIf, hostIf, mtu); err != nil {
+		return Veth{}, err
+	}
+	if f.r.links == nil {
+		f.r.links = map[string]bool{}
+	}
+	f.r.links[hostIf] = true
+	return Veth{HostMAC: hostMAC, PodMAC: podMAC}, nil
 }
 func (f fakeNet) ConfigurePod(p PodConfig) error {
 	return f.r.do("pod %s %s routes=%v gw=%s", p.IfName, p.Address, p.Routes, p.GwMAC)
@@ -56,7 +82,20 @@ func (f fakeNet) DelHostRoute(h HostConfig) error {
 	return f.r.do("route-del %s table=%d %s", h.Veth, h.TableID, h.PodIP)
 }
 func (f fakeNet) DeleteVeth(hostIf string) error {
-	return f.r.do("veth-del %s", hostIf)
+	if err := f.r.do("veth-del %s", hostIf); err != nil {
+		return err
+	}
+	delete(f.r.links, hostIf)
+	return nil
+}
+
+// HostLinks is not logged: the sweep reads it, and most tests do not care.
+func (f fakeNet) HostLinks() (map[string]struct{}, error) {
+	out := map[string]struct{}{}
+	for name := range f.r.links {
+		out[name] = struct{}{}
+	}
+	return out, nil
 }
 func (f fakeNet) CheckPod(p PodConfig) error   { return f.r.do("check-pod %s %s", p.IfName, p.Address) }
 func (f fakeNet) CheckHost(h HostConfig) error { return f.r.do("check-host %s %s", h.Veth, h.PodIP) }
@@ -94,8 +133,12 @@ func (f fakeIPAM) Add(_ context.Context, typ string, _ []byte) (*current.Result,
 	ipn.IP, _, _ = net.ParseCIDR(f.ip)
 	return &current.Result{IPs: []*current.IPConfig{{Address: *ipn}}}, nil
 }
-func (f fakeIPAM) Del(_ context.Context, typ string, _ []byte) error {
-	return f.r.do("ipam-del %s", typ)
+func (f fakeIPAM) Del(_ context.Context, typ string, _ []byte, owner Owner) error {
+	if err := f.r.do("ipam-del %s", typ); err != nil {
+		return err
+	}
+	f.r.ipamDels = append(f.r.ipamDels, owner)
+	return nil
 }
 func (f fakeIPAM) Check(_ context.Context, typ string, _ []byte) error {
 	if err := f.r.do("ipam-check %s", typ); err != nil {
@@ -118,6 +161,8 @@ type fakeDaemon struct {
 	r        *recorder
 	attached map[string]bool
 	circuits map[string]uint32
+	// keepsAC answers VrfAcAdd as a vinberod without remove_with_interface.
+	keepsAC bool
 }
 
 func (f *fakeDaemon) EnsureVRF(_ context.Context, name string, table uint32) error {
@@ -126,8 +171,11 @@ func (f *fakeDaemon) EnsureVRF(_ context.Context, name string, table uint32) err
 func (f *fakeDaemon) EnsureBinding(_ context.Context, b Binding) error {
 	return f.r.do("rpc vrf-bgp-bind %s %s %s", b.VRF, b.RD, b.Locator)
 }
-func (f *fakeDaemon) AddAC(_ context.Context, vrf, ifname string) error {
-	return f.r.do("rpc ac-add %s %s", vrf, ifname)
+func (f *fakeDaemon) AddAC(_ context.Context, vrf, ifname string) (bool, error) {
+	if err := f.r.do("rpc ac-add %s %s", vrf, ifname); err != nil {
+		return false, err
+	}
+	return !f.keepsAC, nil
 }
 func (f *fakeDaemon) RemoveAC(_ context.Context, vrf, ifname string) error {
 	return f.r.do("rpc ac-remove %s %s", vrf, ifname)

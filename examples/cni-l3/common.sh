@@ -15,7 +15,12 @@ POD2=cnil3-pod2   # on PE2
 # tenant-b uses tenant-a's subnets: POD1X gets POD1's address, POD2X POD2's.
 POD1X=cnil3-pod1x # on PE1
 POD2X=cnil3-pod2x # on PE2
-NAMESPACES=("$PE1" "$PE2" "$POD1" "$POD1B" "$POD2" "$POD1X" "$POD2X")
+# On PE1, for DELs while vinberod is unavailable and pods gone without one.
+POD3=cnil3-pod3
+POD4=cnil3-pod4
+POD5=cnil3-pod5
+POD6=cnil3-pod6
+NAMESPACES=("$PE1" "$PE2" "$POD1" "$POD1B" "$POD2" "$POD1X" "$POD2X" "$POD3" "$POD4" "$POD5" "$POD6")
 VINBEROD_BIN="$REPO_ROOT/out/bin/vinberod"
 VINBERO_BIN="$REPO_ROOT/out/bin/vinbero"
 CNI_BIN="$REPO_ROOT/out/bin/vinbero-cni"

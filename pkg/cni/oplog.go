@@ -52,6 +52,12 @@ type OpEntry struct {
 	Locked Stamp  `json:"locked,omitzero"`
 	End    Stamp  `json:"end"`
 	Error  string `json:"error,omitempty"`
+	// DaemonUnreachable: the command undid an attachment without vinberod,
+	// which removes the AC and the attachment of the deleted veth itself.
+	DaemonUnreachable bool `json:"daemonUnreachable,omitempty"`
+	// Swept counts the attachments whose pod was gone without a DEL that
+	// the command undid as well.
+	Swept int `json:"swept,omitempty"`
 }
 
 // opRecorder collects the entry of one command and writes it when the
@@ -96,6 +102,10 @@ func (r *opRecorder) useConf(conf *NetConf) {
 }
 
 func (r *opRecorder) lockHeld() { r.entry.Locked = now() }
+
+func (r *opRecorder) withoutDaemon() { r.entry.DaemonUnreachable = true }
+
+func (r *opRecorder) swept(n int) { r.entry.Swept += n }
 
 // finish stamps the end and appends the entry. A failed write only warns
 // on stderr: the log is for observation and never changes the result the

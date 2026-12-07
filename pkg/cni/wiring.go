@@ -22,7 +22,9 @@ const rpcTimeout = 10 * time.Second
 // IPAM runs the delegated IPAM plugin named in the network configuration.
 type IPAM interface {
 	Add(ctx context.Context, ipamType string, conf []byte) (*current.Result, error)
-	Del(ctx context.Context, ipamType string, conf []byte) error
+	// Del releases the address of owner, which DEL passes as its own and
+	// the sweep (sweepOrphans) as the gone pod's.
+	Del(ctx context.Context, ipamType string, conf []byte, owner Owner) error
 	Check(ctx context.Context, ipamType string, conf []byte) error
 }
 
@@ -78,13 +80,15 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 	defer unlock()
 	op.lockHeld()
 	ctx := context.Background()
+	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
 	daemon := p.Daemon(conf.Server)
+	u := undoFor(conf, args, false)
 
 	// ADD without DEL: start from scratch, releasing the old address.
 	if old, ok, err := store.Get(args.ContainerID, args.IfName); err != nil {
 		return nil, err
 	} else if ok {
-		if err := p.teardown(ctx, daemon, store, conf, args, old); err != nil {
+		if _, err := p.teardown(ctx, daemon, store, old, u); err != nil {
 			return nil, fmt.Errorf("clean up the previous attachment: %w", err)
 		}
 	}
@@ -104,6 +108,8 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 		Bridge:      conf.Bridge,
 		BdID:        conf.BdID,
 		HostVeth:    hostIf,
+		Conf:        args.StdinData,
+		CNIArgs:     args.Args,
 	}
 	var routes []netip.Prefix
 	if conf.Mode == ModeL2 {
@@ -112,13 +118,13 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 		a.Address, routes, err = podAddress(ipamRes)
 	}
 	if err != nil {
-		_ = p.IPAM.Del(ctx, conf.IPAM.Type, args.StdinData)
+		_ = p.IPAM.Del(ctx, conf.IPAM.Type, args.StdinData, u.owner)
 		return nil, err
 	}
 	// Record before touching anything, so a DEL after a failed ADD finds
 	// what to undo.
 	if err := store.Put(a); err != nil {
-		_ = p.IPAM.Del(ctx, conf.IPAM.Type, args.StdinData)
+		_ = p.IPAM.Del(ctx, conf.IPAM.Type, args.StdinData, u.owner)
 		return nil, fmt.Errorf("record attachment: %w", err)
 	}
 	var res *current.Result
@@ -131,11 +137,16 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 		res.DNS = ipamRes.DNS
 	}
 	if err != nil {
-		if terr := p.teardown(ctx, daemon, store, conf, args, a); terr != nil {
+		withoutDaemon, terr := p.teardown(ctx, daemon, store, a, u)
+		if withoutDaemon {
+			op.withoutDaemon()
+		}
+		if terr != nil {
 			return nil, fmt.Errorf("%w (cleanup: %v)", err, terr)
 		}
 		return nil, err
 	}
+	store.reachable()
 	return res, nil
 }
 
@@ -169,8 +180,15 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 	if err := p.Net.EnslaveHost(a.HostVeth, conf.VRF); err != nil {
 		return nil, err
 	}
-	if err := daemon.AddAC(ctx, conf.VRF, a.HostVeth); err != nil {
+	removedWithVeth, err := daemon.AddAC(ctx, conf.VRF, a.HostVeth)
+	if err != nil {
 		return nil, err
+	}
+	if !removedWithVeth {
+		a.DaemonKeepsAC = true
+		if err := store.Put(*a); err != nil {
+			return nil, fmt.Errorf("record attachment: %w", err)
+		}
 	}
 	if err := daemon.AttachDevice(ctx, a.HostVeth, conf.DeviceMode); err != nil {
 		return nil, err
@@ -246,7 +264,8 @@ func podAddress(r *current.Result) (netip.Prefix, []netip.Prefix, error) {
 
 // Del runs CNI DEL and records it in the opLog. Every step treats
 // "already gone" as done, so a DEL without a record, a repeated DEL or one
-// after a failed ADD succeeds.
+// after a failed ADD succeeds. A DEL vinberod does not answer for still
+// undoes the attachment (teardownWithoutDaemon).
 func (p *Plugin) Del(args *skel.CmdArgs) error {
 	op := beginOp("DEL", args)
 	err := p.del(args, op)
@@ -267,32 +286,64 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	}
 	defer unlock()
 	op.lockHeld()
+	ctx := context.Background()
+	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
 	a, ok, err := store.Get(args.ContainerID, args.IfName)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		// No record: ADD never got far, or the record was lost. The veth
-		// name is derived, so the data-plane state can still be undone;
-		// the kernel drops the route with the veth.
+		// No record: ADD never got far, the record was lost, or this DEL
+		// repeats one that finished. The veth name is derived, so the
+		// data-plane state can still be undone; the kernel drops the route
+		// with the veth. An AC this plugin added goes with the veth, so the
+		// veth may go first here too.
 		host, _ := vethNames(args.ContainerID, args.IfName)
 		a = Attachment{
 			ContainerID: args.ContainerID, IfName: args.IfName,
 			Mode: conf.Mode, VRF: conf.VRF, TableID: conf.TableID,
-			Bridge: conf.Bridge, BdID: conf.BdID, HostVeth: host,
+			Bridge: conf.Bridge, BdID: conf.BdID, HostVeth: host, Conf: args.StdinData,
 		}
 	}
-	return p.teardown(context.Background(), p.Daemon(conf.Server), store, conf, args, a)
+	withoutDaemon, err := p.teardown(ctx, p.Daemon(conf.Server), store, a, undoFor(conf, args, true))
+	if withoutDaemon {
+		op.withoutDaemon()
+	}
+	return err
+}
+
+// undo is how teardown releases an attachment's address, and whether it
+// waits for an unreachable vinberod.
+type undo struct {
+	ipamType string
+	// conf is the network configuration IPAM DEL reads.
+	conf  []byte
+	owner Owner
+	// wait: DEL waits for vinberod (teardownWithoutDaemon); ADD and the
+	// sweep do not.
+	wait bool
+}
+
+// undoFor is the undo of the command's own attachment.
+func undoFor(conf *NetConf, args *skel.CmdArgs, wait bool) undo {
+	return undo{
+		ipamType: conf.IPAM.Type,
+		conf:     args.StdinData,
+		owner:    Owner{ContainerID: args.ContainerID, IfName: args.IfName, Netns: args.Netns, Args: args.Args},
+		wait:     wait,
+	}
 }
 
 // teardown undoes an attachment in the reverse order of setup and drops the
 // record once every step succeeded; on error the record stays for a retry.
 // It dispatches on the recorded mode, so DEL of an L2 attachment made by a
 // newer plugin, and of an L3 one made by an older plugin with no mode field,
-// both undo the right wiring.
-func (p *Plugin) teardown(ctx context.Context, daemon Daemon, store *Store, conf *NetConf, args *skel.CmdArgs, a Attachment) error {
+// both undo the right wiring. When vinberod does not answer and the veth may
+// go first, an L3 teardown finishes without vinberod (teardownWithoutDaemon)
+// and reports so; an L2 one keeps its order (teardownL2).
+func (p *Plugin) teardown(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) (bool, error) {
 	if a.isL2() {
-		return p.teardownL2(ctx, daemon, store, conf, args, a)
+		return false, p.teardownL2(ctx, daemon, store, a, u)
 	}
 	var errs []error
 	if a.Address.IsValid() {
@@ -300,22 +351,29 @@ func (p *Plugin) teardown(ctx context.Context, daemon Daemon, store *Store, conf
 			Veth: a.HostVeth, VRF: a.VRF, TableID: a.TableID, PodIP: a.Address.Addr(),
 		}))
 	}
-	errs = append(errs, daemon.DetachDevice(ctx, a.HostVeth))
-	acErr := daemon.RemoveAC(ctx, a.VRF, a.HostVeth)
-	errs = append(errs, acErr)
-	// While the AC is still registered the veth stays, so the AC keeps
+	started := time.Now()
+	detachErr, acErr := releaseDaemon(ctx, daemon, a)
+	unreachable := daemonUnreachable(detachErr) || daemonUnreachable(acErr)
+	if unreachable && a.vethMayGoFirst() {
+		return p.teardownWithoutDaemon(ctx, daemon, store, a, u, started, errors.Join(detachErr, acErr), errs)
+	}
+	if !unreachable {
+		store.reachable()
+	}
+	errs = append(errs, detachErr, acErr)
+	// While vinberod keeps the AC, the veth stays, so the AC keeps
 	// resolving, and the address stays leased with it. The retried DEL
 	// finishes both.
 	if acErr == nil {
 		errs = append(errs,
 			p.Net.DeleteVeth(a.HostVeth),
-			p.IPAM.Del(ctx, conf.IPAM.Type, args.StdinData),
+			p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner),
 		)
 	}
 	if err := errors.Join(errs...); err != nil {
-		return err
+		return false, err
 	}
-	return store.Delete(a.ContainerID, a.IfName)
+	return false, store.Delete(a.ContainerID, a.IfName)
 }
 
 // checkNotImplemented recognizes an IPAM plugin without CHECK support:
