@@ -35,6 +35,12 @@ type config struct {
 	sessions, prefixes, rate, burst, behavior                   int
 	sentinel, logUpdates                                        bool
 	duration, hold, readyTimeout                                time.Duration
+	// A fixed route is advertised with the initial routes and never moves;
+	// a trigger route is advertised once, triggerAfter into the window.
+	// Both are VPNv4 routes to sidA with their own endpoint behavior.
+	fixedPrefix, triggerPrefix     string
+	fixedBehavior, triggerBehavior int
+	triggerAfter                   time.Duration
 }
 
 const (
@@ -112,6 +118,13 @@ type expectedState struct {
 	SentinelSID     string         `json:"sentinel_sid"`
 	SentinelVersion int            `json:"sentinel_successful_updates"`
 	SentinelSkipped int            `json:"sentinel_skipped"`
+	FixedPrefix     string         `json:"fixed_prefix,omitempty"`
+	// The trigger route's advertise call; zero when there is none or it was
+	// never offered.
+	TriggerPrefix  string `json:"trigger_prefix,omitempty"`
+	TriggerStartNS int64  `json:"trigger_start_ns,omitempty"`
+	TriggerEndNS   int64  `json:"trigger_end_ns,omitempty"`
+	TriggerError   string `json:"trigger_error,omitempty"`
 	// Counters over the scheduled load slots. Skipped slots were not
 	// offered because the generator was already late for the next slot.
 	Slots          int `json:"slots"`
@@ -299,8 +312,14 @@ func loadSlots(c config) (int, error) {
 				return 0, fmt.Errorf("sentinel-prefix must be a masked IPv4 prefix")
 			}
 		}
+		if err := checkExtraRoutes(c); err != nil {
+			return 0, err
+		}
 	default:
 		return 0, fmt.Errorf("family must be %s or %s", familyMUP, familyVPNv4)
+	}
+	if c.family != familyVPNv4 && (c.fixedPrefix != "" || c.triggerPrefix != "" || c.fixedBehavior != 0 || c.triggerBehavior != 0 || c.triggerAfter != 0) {
+		return 0, fmt.Errorf("the fixed and trigger routes need family %s", familyVPNv4)
 	}
 	if c.rate < 0 || c.rate > maxRate || c.burst < 0 || c.burst > maxBurst || c.rate != 0 && c.burst != 0 {
 		return 0, fmt.Errorf("select rate 1..%d or burst 1..%d, exclusively (both 0: sentinel only)", maxRate, maxBurst)
@@ -319,6 +338,51 @@ func loadSlots(c config) (int, error) {
 		return 0, fmt.Errorf("load exceeds %d scheduled update slots", maxSlots)
 	}
 	return slots, nil
+}
+
+// checkExtraRoutes validates the fixed and trigger routes of a VPNv4 run.
+func checkExtraRoutes(c config) error {
+	var extra []netip.Prefix
+	for _, r := range []struct {
+		name, prefix string
+		behavior     int
+	}{{"fixed", c.fixedPrefix, c.fixedBehavior}, {"trigger", c.triggerPrefix, c.triggerBehavior}} {
+		if r.prefix == "" {
+			if r.behavior != 0 {
+				return fmt.Errorf("%s-behavior needs %s-prefix", r.name, r.name)
+			}
+			continue
+		}
+		p, err := netip.ParsePrefix(r.prefix)
+		if err != nil || !p.Addr().Is4() || p != p.Masked() {
+			return fmt.Errorf("%s-prefix must be a masked IPv4 prefix", r.name)
+		}
+		if r.behavior < 0 || r.behavior > 65535 {
+			return fmt.Errorf("%s-behavior must be 0..65535", r.name)
+		}
+		extra = append(extra, p)
+	}
+	if len(extra) == 2 && extra[0].Overlaps(extra[1]) {
+		return fmt.Errorf("fixed-prefix and trigger-prefix overlap")
+	}
+	if c.triggerPrefix == "" {
+		if c.triggerAfter != 0 {
+			return fmt.Errorf("trigger-after needs trigger-prefix")
+		}
+	} else if c.triggerAfter <= 0 || c.triggerAfter >= c.duration {
+		return fmt.Errorf("trigger-after must fall inside the load window")
+	}
+	return nil
+}
+
+// overlapsExtra reports a fixed or trigger route that overlaps p.
+func overlapsExtra(c config, p netip.Prefix) string {
+	for _, extra := range []string{c.fixedPrefix, c.triggerPrefix} {
+		if extra != "" && netip.MustParsePrefix(extra).Overlaps(p) {
+			return extra
+		}
+	}
+	return ""
 }
 
 // generator holds the speaker and the state one run changes. Only the load
@@ -378,6 +442,13 @@ func (g *generator) advertiseInitial(ctx context.Context) error {
 				return err
 			}
 		}
+		if g.c.fixedPrefix != "" {
+			if err := g.call(event{Kind: "fixed", Initial: true, RouteType: "vpn", Index: -1, Prefix: g.c.fixedPrefix, SID: sidA, DecisionNS: now()}, func() error {
+				return g.speaker.Advertise(ctx, vpnRoute(g.c.fixedPrefix, sidA, g.c.nextHop, g.c.fixedBehavior))
+			}); err != nil {
+				return err
+			}
+		}
 	}
 	if !g.c.sentinel {
 		return nil
@@ -427,6 +498,25 @@ func (g *generator) runSentinel(ctx context.Context, start time.Time, active tim
 		errs = errors.Join(errs, g.record.write(e))
 	}
 	return errs
+}
+
+// runTrigger advertises the trigger route once, triggerAfter into the
+// window. Only this goroutine changes the trigger fields.
+func (g *generator) runTrigger(ctx context.Context, start time.Time) error {
+	planned := start.Add(g.c.triggerAfter)
+	if err := waitUntil(ctx, planned); err != nil {
+		return err
+	}
+	e := event{Kind: "trigger", RouteType: "vpn", Index: -1, Prefix: g.c.triggerPrefix, SID: sidA, PlannedNS: planned.UnixNano(), DecisionNS: time.Now().UnixNano()}
+	e.StartNS = time.Now().UnixNano()
+	err := g.speaker.Advertise(ctx, vpnRoute(g.c.triggerPrefix, sidA, g.c.nextHop, g.c.triggerBehavior))
+	e.EndNS = time.Now().UnixNano()
+	g.state.TriggerStartNS, g.state.TriggerEndNS = e.StartNS, e.EndNS
+	if err != nil {
+		e.Error = err.Error()
+		g.state.TriggerError = e.Error
+	}
+	return errors.Join(err, g.record.write(e))
 }
 
 // loadUpdate builds the update for slot i and the call that offers it.
@@ -515,7 +605,37 @@ func (g *generator) finalize() {
 	if g.c.sentinel {
 		entries = append(entries, expectedEntry{Table: "headend_v4", Prefix: g.c.sentinelPrefix, Segments: []string{g.state.SentinelSID}})
 	}
+	// The fixed route never moves. The trigger route is left out: what its
+	// receiver installs for it is what a run with one observes.
+	if g.c.fixedPrefix != "" {
+		entries = append(entries, expectedEntry{Table: "headend_v4", Prefix: g.c.fixedPrefix, Segments: []string{sidA}})
+	}
 	g.state.Match, g.state.Entries = "subset", &entries
+}
+
+// checkOverlaps refuses a sentinel, fixed or trigger route that overlaps a
+// load prefix or one another: each must be its own headend entry.
+func checkOverlaps(c config, load []prefixState) error {
+	if c.family != familyVPNv4 {
+		return nil
+	}
+	if c.sentinel {
+		sentinel := netip.MustParsePrefix(c.sentinelPrefix)
+		if extra := overlapsExtra(c, sentinel); extra != "" {
+			return fmt.Errorf("sentinel-prefix %s overlaps %s", c.sentinelPrefix, extra)
+		}
+		for _, r := range load {
+			if sentinel.Overlaps(netip.MustParsePrefix(r.Prefix)) {
+				return fmt.Errorf("sentinel-prefix %s overlaps load prefix %s", c.sentinelPrefix, r.Prefix)
+			}
+		}
+	}
+	for _, r := range load {
+		if extra := overlapsExtra(c, netip.MustParsePrefix(r.Prefix)); extra != "" {
+			return fmt.Errorf("%s overlaps load prefix %s", extra, r.Prefix)
+		}
+	}
+	return nil
 }
 
 func checkPaths(c config) error {
@@ -563,12 +683,8 @@ func run(ctx context.Context, c config) (retErr error) {
 	if err != nil {
 		return err
 	}
-	if c.sentinel && c.family == familyVPNv4 {
-		for _, r := range g.vpn {
-			if p := netip.MustParsePrefix(r.Prefix); netip.MustParsePrefix(c.sentinelPrefix).Overlaps(p) {
-				return fmt.Errorf("sentinel-prefix %s overlaps load prefix %s", c.sentinelPrefix, r.Prefix)
-			}
-		}
+	if err := checkOverlaps(c, g.vpn); err != nil {
+		return err
 	}
 	file, err := os.OpenFile(c.log, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -580,6 +696,7 @@ func run(ctx context.Context, c config) (retErr error) {
 	if c.sentinel {
 		g.state.SentinelPrefix = g.sentinelRoute(sidA).Prefix
 	}
+	g.state.FixedPrefix, g.state.TriggerPrefix = c.fixedPrefix, c.triggerPrefix
 	saved := false
 	defer func() {
 		if !saved {
@@ -621,8 +738,16 @@ func run(ctx context.Context, c config) (retErr error) {
 		}
 		sentinelDone <- g.runSentinel(ctx, start, active)
 	}()
+	triggerDone := make(chan error, 1)
+	go func() {
+		if c.triggerPrefix == "" {
+			triggerDone <- nil
+			return
+		}
+		triggerDone <- g.runTrigger(ctx, start)
+	}()
 	loadErr := g.runLoad(ctx, start, active, slots)
-	loadErr = errors.Join(loadErr, <-sentinelDone, waitUntil(ctx, start.Add(active)))
+	loadErr = errors.Join(loadErr, <-sentinelDone, <-triggerDone, waitUntil(ctx, start.Add(active)))
 	g.finalize()
 	g.state.EndNS, g.state.Complete = time.Now().UnixNano(), loadErr == nil
 	if loadErr != nil {
@@ -678,6 +803,11 @@ func main() {
 	flag.DurationVar(&c.hold, "hold", 120*time.Second, "maximum session hold after expected state is saved")
 	flag.StringVar(&c.log, "log", "", "new JSONL event log")
 	flag.StringVar(&c.expected, "expected", "", "new atomic JSON of final speaker-accepted state, not receiver state")
+	flag.StringVar(&c.fixedPrefix, "fixed-prefix", "", "vpnv4: one more prefix, advertised to "+sidA+" with the initial routes and never moved")
+	flag.IntVar(&c.fixedBehavior, "fixed-behavior", 0, "vpnv4: SRv6 endpoint behavior of the fixed prefix; 0 uses the family default")
+	flag.StringVar(&c.triggerPrefix, "trigger-prefix", "", "vpnv4: one more prefix, advertised to "+sidA+" once, trigger-after into the load window")
+	flag.IntVar(&c.triggerBehavior, "trigger-behavior", 0, "vpnv4: SRv6 endpoint behavior of the trigger prefix; 0 uses the family default")
+	flag.DurationVar(&c.triggerAfter, "trigger-after", 0, "when the trigger prefix is advertised, from the start of the load window; inside the window")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

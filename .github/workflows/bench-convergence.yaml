@@ -93,6 +93,20 @@ jobs:
             --load-rates 0,1000 --load-prefixes 64 --load-seconds 3 --work /tmp/rq1-ci-ladder
           sudo MODE=relay RATE=10000 LOAD_BURST=512 LOAD_PREFIXES=512 LOAD_SECONDS=2 \
             WORK=/tmp/rq1-ci-burst ./bench/rq1/topo/run_bgp.sh 1
+      # Functional only: a trap in the fault plugin must be recorded and the
+      # plugin restarted; the detection time on a shared runner is not judged.
+      - name: Exercise a fault run
+        run: |
+          make bench-faulty
+          sudo MODE=fault FAULT=trap RATE=10000 LOAD_RATE=0 LOAD_PREFIXES=64 LOAD_SECONDS=8 FAULT_AT=2 \
+            WORK=/tmp/rq1-ci-fault ./bench/rq1/topo/run_bgp.sh 1
+          sudo python3 -c 'import json, sys; v = json.load(open(sys.argv[1])); print(v); assert v["detect_ms"] is not None and v["restart_ms"] is not None and v["daemon_alive"], v' \
+            /tmp/rq1-ci-fault/trial-1/fault-verdict.json
+          # A daemon killed by its memory.max must still yield a verdict.
+          sudo MODE=fault FAULT=allocbomb FAULT_BACKEND=native DAEMON_MEMORY_MAX=1G RATE=10000 LOAD_RATE=0 \
+            LOAD_PREFIXES=64 LOAD_SECONDS=8 FAULT_AT=2 WORK=/tmp/rq1-ci-fault-oom ./bench/rq1/topo/run_bgp.sh 1
+          sudo python3 -c 'import json, sys; v = json.load(open(sys.argv[1])); print(v); assert v["impact"] == "node" and not v["daemon_alive"], v' \
+            /tmp/rq1-ci-fault-oom/trial-1/fault-verdict.json
       - name: Package private measurement diagnostics
         if: always()
         run: |
@@ -100,7 +114,7 @@ jobs:
           # diagnostic archive needs to be readable by upload-artifact.
           sudo tar -C /tmp --ignore-failed-read -czf - -- \
             rq1-ci-suite rq1-ci-relay rq1-ci-direct rq1-ci-cplane-native \
-            rq1-ci-composition-native rq1-ci-composition-wasm rq1-ci-ladder rq1-ci-burst \
+            rq1-ci-composition-native rq1-ci-composition-wasm rq1-ci-ladder rq1-ci-burst rq1-ci-fault rq1-ci-fault-oom \
             > "$RUNNER_TEMP/convergence-instrument.tar.gz"
       - name: Preserve measurement diagnostics
         if: always()
