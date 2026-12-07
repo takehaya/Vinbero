@@ -51,6 +51,7 @@ for site in pe-osaka-a pe-osaka-b; do
     run docker exec "$node" ip address show
     run docker exec "$node" ip route show vrf vrf-cust
     run docker exec "$node" ip -6 route show table all
+    run docker exec "$node" ip neigh show
     run docker exec "$node" ip -6 neigh show
 done
 
