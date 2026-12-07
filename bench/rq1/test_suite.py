@@ -111,8 +111,8 @@ class ScheduleTests(unittest.TestCase):
             config = affinity.suggest(shared=True)
             config['allow_shared_cores'] = False
             suite.write_json(root / 'affinity.json', config)
-            args = type('Args', (), dict(smoke=False, affinity=root / 'affinity.json',
-                                         blocks=6, warmups=0, seed=1, rate=1, plan=True))()
+            args = suite.build_parser().parse_args(['--affinity', str(root / 'affinity.json'), '--blocks', '6',
+                                                    '--warmups', '0', '--seed', '1', '--rate', '1', '--plan'])
             with patch.object(affinity, 'validate'), self.assertRaisesRegex(ValueError, 'between 2'):
                 suite.prepare(args)
 

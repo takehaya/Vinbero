@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Run a balanced builtin / idle-plugin / cplane convergence experiment."""
+"""Run a balanced, seeded convergence experiment over several modes, either
+single route moves or the update ladder (modes x update rates)."""
 
 import argparse
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import re
 import shutil
 import signal
 import stat
@@ -21,18 +23,32 @@ import time
 import affinity
 
 ROOT = Path(__file__).resolve().parents[2]
+ALL_MODES = ('builtin', 'builtin-idle', 'cplane', 'cplane-native', 'relay', 'direct',
+             'composition-native', 'composition-wasm')
+# The default selection, and the modes the update ladder supports.
 MODES = ('builtin', 'builtin-idle', 'cplane')
+LADDER_MODES = ('builtin', 'builtin-idle', 'cplane', 'cplane-native', 'relay', 'direct')
 CLEANUP_GRACE_SECONDS = 15
 SCRIPTS = [
     'bench/rq1/suite.py', 'bench/rq1/analysis.py', 'bench/rq1/affinity.py',
     'bench/rq1/topo/run_bgp.sh', 'bench/rq1/topo/setup.sh', 'bench/rq1/topo/teardown.sh',
-    'bench/rq1/topo/check.py', 'bench/rq1/topo/vinbero-bgp.yml', 'examples/common/netns.sh',
+    'bench/rq1/topo/check.py', 'bench/rq1/topo/sample.py', 'bench/rq1/topo/vinbero-bgp.yml',
+    'examples/common/netns.sh',
     'bench/rq1/topo/composition-config.json', 'bench/rq1/topo/composition-policy.json',
     'go.mod', 'go.sum',
 ]
 BINARIES = ['out/bin/vinberod', 'out/bin/vinbero', 'out/bench/rq1probe',
-            'out/bench/rq1bgp', 'out/bench/rq1relay',
+            'out/bench/rq1bgp', 'out/bench/rq1relay', 'out/bench/rq1mupload', 'out/bench/rq1mapwatch',
             'sdk/examples/cplane-custom-behavior/plugin.wasm']
+COMPOSITION_WASM = 'out/cplane-route-composition.wasm'
+# The WASM run_bgp.sh copies to bin/plugin.wasm for each mode that loads one.
+PLUGIN_WASM = {'cplane': 'sdk/examples/cplane-custom-behavior/plugin.wasm',
+               'builtin-idle': 'sdk/examples/cplane-custom-behavior/plugin.wasm',
+               'composition-wasm': COMPOSITION_WASM}
+
+
+def binaries(modes):
+    return BINARIES + ([COMPOSITION_WASM] if any(m.startswith('composition-') for m in modes) else [])
 
 
 def now():
@@ -56,26 +72,66 @@ def write_json(path, value):
         Path(temporary).unlink(missing_ok=True)
 
 
-def schedule(blocks, warmups, seed, smoke=False):
+def balanced_orders(n):
+    """Orders of n cells in which every cell takes every position equally
+    often: all permutations up to three cells, a Williams design (also
+    balancing which cell precedes which) from four on."""
+    if n <= 3:
+        return list(itertools.permutations(range(n)))
+    first, low, high = [0], 1, n - 1
+    for k in range(1, n):
+        if k % 2:
+            first.append(low)
+            low += 1
+        else:
+            first.append(high)
+            high -= 1
+    rows = [tuple((x + r) % n for x in first) for r in range(n)]
+    if n % 2:
+        rows += [row[::-1] for row in rows]
+    return rows
+
+
+def cell_id(mode, level):
+    return mode if level is None else f'{mode}-{level}'
+
+
+def schedule(blocks, warmups, seed, smoke=False, cells=None, design='balanced'):
+    """Tasks for warm-up and measurement blocks. A cell is (mode, level);
+    level is None for a single route move, rN for N updates/s on the ladder
+    and bN for one burst of N updates. Every block runs every cell once."""
+    cells = list(cells or [(mode, None) for mode in MODES])
+    if not cells or len(set(cells)) != len(cells):
+        raise ValueError('cells must be distinct and nonempty')
     if type(blocks) is not int or blocks < 1 or blocks > 300:
         raise ValueError('blocks must be between 1 and 300')
-    if not smoke and blocks % 6:
-        raise ValueError('blocks must be a multiple of 6 to balance all mode orders')
     if not 0 <= warmups <= 30:
         raise ValueError('warmups must be between 0 and 30')
     if not 0 <= seed < 2**64:
         raise ValueError('seed must be an unsigned 64-bit integer')
     if smoke:
-        orders = [MODES, tuple(reversed(MODES))]
-    else:
-        orders = list(itertools.permutations(MODES)) * (blocks // 6)
+        orders = [cells, list(reversed(cells))][:blocks]
+    elif design == 'balanced':
+        rows = balanced_orders(len(cells))
+        if blocks % len(rows):
+            raise ValueError(f'blocks must be a multiple of {len(rows)} to balance the order of {len(cells)} cells; '
+                             'use --design shuffled otherwise')
+        orders = [[cells[i] for i in row] for row in rows] * (blocks // len(rows))
         random.Random(seed).shuffle(orders)
+    elif design == 'shuffled':
+        rng = random.Random(seed)
+        orders = [rng.sample(cells, len(cells)) for _ in range(blocks)]
+    else:
+        raise ValueError('design must be balanced or shuffled')
     result = []
-    for phase, sequences in [('warmup', [MODES] * warmups), ('measure', orders)]:
-        for block, modes in enumerate(sequences, 1):
-            for mode in modes:
-                result.append({'id': f'{len(result)+1:03d}-{mode}', 'phase': phase,
-                               'block': block, 'mode': mode, 'state': 'pending'})
+    for phase, sequences in [('warmup', [cells] * warmups), ('measure', orders)]:
+        for block, sequence in enumerate(sequences, 1):
+            for mode, level in sequence:
+                task = {'id': f'{len(result)+1:03d}-{cell_id(mode, level)}', 'phase': phase,
+                        'block': block, 'mode': mode, 'state': 'pending'}
+                if level is not None:
+                    task['level'] = level
+                result.append(task)
     return result
 
 
@@ -90,12 +146,22 @@ def trusted_directory(path):
     return path
 
 
+def local_filesystem(path):
+    """Refuse 9p, a VM's view of a host directory: a read concurrent with an
+    append there can lose the appended lines that readiness waits look for."""
+    kind = subprocess.run(['stat', '-f', '-c', '%T', '--', str(path)], capture_output=True, text=True, check=True).stdout.strip()
+    if kind == 'v9fs':
+        raise ValueError(f'{path} is on a 9p filesystem, where concurrent reads lose appended log lines; use a local tmpfs')
+
+
 def new_work(path):
     if path is None:
         trusted_directory('/tmp')
+        local_filesystem('/tmp')
         return Path(tempfile.mkdtemp(prefix='vinbero-rq1-suite.', dir='/tmp'))
     path = Path(os.path.abspath(path))
     trusted_directory(path.parent)
+    local_filesystem(path.parent)
     path.mkdir(mode=0o700)  # Existing paths, including symlinks, are refused.
     return path
 
@@ -227,39 +293,124 @@ def recover_topology(run_dir, source, log):
     owned.unlink()
 
 
+def parse_modes(text, ladder):
+    modes = tuple(text.split(','))
+    allowed = LADDER_MODES if ladder else ALL_MODES
+    if not modes or len(set(modes)) != len(modes) or not set(modes) <= set(allowed):
+        raise ValueError('modes must be distinct names from: ' + ', '.join(allowed))
+    return modes
+
+
+def ladder_config(args):
+    """The update ladder's fixed parameters, or None for single route moves."""
+    if args.load_rates is None and args.load_burst is None:
+        return None
+    rates = [] if args.load_rates is None else [int(r) for r in args.load_rates.split(',')]
+    if len(set(rates)) != len(rates) or any(not 0 <= r <= 100000 for r in rates):
+        raise ValueError('load rates must be distinct integers in 0..100000')
+    if args.load_burst is not None and not 1 <= args.load_burst <= 1000000:
+        raise ValueError('load burst must be 1..1000000')
+    if not 1 <= args.load_prefixes <= 4095 or not 1 <= args.burst_prefixes <= 4096:
+        raise ValueError('load prefixes must be 1..4095 and burst prefixes 1..4096')
+    if not 1 <= args.load_seconds <= 300 or not 1 <= args.burst_seconds <= 300:
+        raise ValueError('load and burst seconds must be 1..300')
+    interval = re.fullmatch(r'([1-9][0-9]*)(us|ms)', args.mapwatch_interval)
+    if not interval or int(interval[1]) * (1 if interval[2] == 'us' else 1000) > 10000:
+        raise ValueError('mapwatch interval must be a whole number of us or ms, at most 10ms')
+    if not re.fullmatch(r'[0-9]+(ns|us|ms|s)', args.relay_batch_window) or not 1 <= args.relay_batch <= 65536:
+        raise ValueError('relay batch must be 1..65536 and its window a Go duration such as 1ms')
+    levels = [f'r{r}' for r in sorted(rates)] + ([f'b{args.load_burst}'] if args.load_burst else [])
+    return {'levels': levels, 'prefixes': args.load_prefixes, 'seconds': args.load_seconds,
+            'burst_prefixes': args.burst_prefixes, 'burst_seconds': args.burst_seconds,
+            'relay_batch': args.relay_batch, 'relay_batch_window': args.relay_batch_window,
+            'mapwatch_interval': args.mapwatch_interval, 'log_updates': not args.no_log_updates}
+
+
+LADDER_ENV = ('LOAD_RATE', 'LOAD_BURST', 'LOAD_PREFIXES', 'LOAD_SECONDS', 'LOAD_LOG_UPDATES', 'RELAY_BATCH',
+              'RELAY_BATCH_WINDOW', 'MAPWATCH_INTERVAL', 'CRITERIA_REF')
+
+
+def ladder_env(ladder, task):
+    """The run_bgp.sh environment of one ladder task."""
+    if not ladder:
+        return {}
+    level = task['level']
+    burst = level.startswith('b')
+    env = {'LOAD_PREFIXES': str(ladder['burst_prefixes'] if burst else ladder['prefixes']),
+           'LOAD_SECONDS': str(ladder['burst_seconds'] if burst else ladder['seconds']),
+           'LOAD_LOG_UPDATES': '1' if ladder['log_updates'] else '0',
+           'RELAY_BATCH': str(ladder['relay_batch']), 'RELAY_BATCH_WINDOW': ladder['relay_batch_window'],
+           'MAPWATCH_INTERVAL': ladder['mapwatch_interval']}
+    env['LOAD_BURST' if burst else 'LOAD_RATE'] = level[1:]
+    return env
+
+
+def load_thresholds(path):
+    """Read and check a ladder pass-rule file (see ladder-thresholds.example.json)."""
+    import analysis
+    thresholds = json.loads(Path(path).read_text())
+    analysis.validate_thresholds(thresholds)
+    return thresholds
+
+
+def estimate_bytes(rate, ladder, tasks, modes):
+    # Every trial keeps its own executable snapshots, even on filesystems
+    # without reflinks, plus its raw records.
+    copies = sum((ROOT / name).stat().st_size for name in binaries(modes))
+    raw = rate * 3 * 100
+    if ladder:
+        top = max([int(level[1:]) for level in ladder['levels']] + [0])
+        raw = rate * (ladder['seconds'] + 2) * 150 + top * max(ladder['seconds'], ladder['burst_seconds']) * 600
+    return int((copies + raw) * (len(tasks) + 1) * 1.2)
+
+
 def prepare(args):
+    ladder = ladder_config(args)
+    modes = parse_modes(args.modes, ladder is not None)
     config = affinity.suggest(shared=True) if args.smoke else json.loads(args.affinity.read_text())
     topology = affinity.validate(config)
     if config['allow_shared_cores'] and not args.smoke:
         raise ValueError('shared cores are supported only with --smoke')
+    if ladder and 'observer' not in config['cpus']:
+        raise ValueError('the update ladder needs observer CPUs in the affinity configuration')
+    cells = [(m, level) for m in modes for level in (ladder['levels'] if ladder else [None])]
     tasks = schedule(2 if args.smoke else args.blocks, 0 if args.smoke else args.warmups,
-                     args.seed, args.smoke)
-    rate = 10000 if args.smoke else args.rate
+                     args.seed, args.smoke, cells, args.design)
+    rate = 10000 if args.smoke else (args.rate or (10000 if ladder else 100000))
     if not 2 <= rate <= 1000000:
         raise ValueError('rate must be between 2 and 1000000 for one-second calibration')
+    thresholds = None
+    if args.thresholds is not None:
+        thresholds = load_thresholds(args.thresholds)
+        if not ladder:
+            raise ValueError('--thresholds applies to the update ladder')
+        if args.load_burst and 'burst' not in thresholds:
+            raise ValueError('a burst cell needs a burst section in the thresholds')
+    elif ladder and not args.smoke:
+        raise ValueError('a performance ladder needs --thresholds')
+    timeout = 180 if not ladder else 240 + max(ladder['seconds'], ladder['burst_seconds'])
     manifest = {'version': 1, 'kind': 'smoke' if args.smoke else 'performance',
-                'state': 'planned', 'seed': args.seed, 'rate': rate,
+                'state': 'planned', 'seed': args.seed, 'rate': rate, 'modes': list(modes),
+                'design': 'smoke' if args.smoke else args.design, 'ladder': ladder,
+                'thresholds': thresholds, 'criteria_ref': args.criteria_ref,
                 'affinity': config, 'topology': topology, 'tasks': tasks,
-                'trial_timeout_s': 180, 'created_at': now()}
+                'trial_timeout_s': timeout, 'created_at': now()}
     if args.plan:
         print(json.dumps(manifest, indent=2))
         return
     if os.geteuid() != 0:
         raise ValueError('run the suite with sudo after make bench-rq1-build')
     os.umask(0o077)
-    for name in SCRIPTS + BINARIES:
+    for name in SCRIPTS + binaries(modes):
         if not (ROOT / name).is_file():
             raise ValueError(f'missing {name}; run make bench-rq1-build')
     for command in ('bash', 'ip', 'ethtool', 'timeout', 'flock', 'ping6', 'git', 'cp', 'taskset'):
         if not shutil.which(command):
             raise ValueError(f'missing executable: {command}')
-    # Every trial keeps its own executable snapshots, even on filesystems
-    # without reflinks. Account for them before starting a long experiment.
-    copies = sum((ROOT / name).stat().st_size for name in BINARIES)
-    required = int((copies + rate * 3 * 100) * (len(tasks) + 1) * 1.2)
+    required = estimate_bytes(rate, ladder, tasks, modes)
     parent = Path(args.work).absolute().parent if args.work else Path('/tmp')
     if shutil.disk_usage(parent).free < required:
-        raise ValueError(f'need approximately {required / 2**30:.1f} GiB free for snapshots and raw CSV')
+        raise ValueError(f'need approximately {required / 2**30:.1f} GiB free for snapshots and raw records')
     work = new_work(args.work)
     manifest['estimated_bytes'] = required
     manifest['state'] = 'preparing'
@@ -273,7 +424,7 @@ def prepare(args):
         (work / 'source.diff').write_bytes(subprocess.check_output(['git', 'diff', 'HEAD'], cwd=ROOT))
         source = work / 'source'
         hashes = {}
-        for name in SCRIPTS + BINARIES:
+        for name in SCRIPTS + binaries(modes):
             target = source / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, target)
@@ -308,7 +459,7 @@ def execute(work):
     env = dict(os.environ)
     # A caller's single-run overrides must not redirect any suite child.
     for key in ('OUT', 'WORK', 'MODE', 'RATE', 'TOPO_NS_PREFIX', 'TOPOLOGY_OWNED_FILE',
-                'VINBEROD', 'VBCTL', 'WASM', 'AFFINITY_FILE', 'SOURCE_METADATA', 'GOMAXPROCS'):
+                'VINBEROD', 'VBCTL', 'WASM', 'AFFINITY_FILE', 'SOURCE_METADATA', 'GOMAXPROCS') + LADDER_ENV:
         env.pop(key, None)
     manifest.update(state='calibrating', started_at=now())
     write_json(work / 'suite.json', manifest)
@@ -345,7 +496,8 @@ def execute(work):
             manifest['state'] = 'running'
             write_json(work / 'suite.json', manifest)
             child_env = dict(env, MODE=task['mode'], RATE=str(manifest['rate']), WORK=str(active),
-                             AFFINITY_FILE=str(work / 'affinity.json'), SOURCE_METADATA=str(work / 'source.json'))
+                             AFFINITY_FILE=str(work / 'affinity.json'), SOURCE_METADATA=str(work / 'source.json'),
+                             CRITERIA_REF=manifest.get('criteria_ref') or '', **ladder_env(manifest.get('ladder'), task))
             print(f"{task['id']} {task['phase']} block={task['block']}", flush=True)
             log = work / f"{task['id']}.log"
             code = runner.run(['bash', str(source / 'bench/rq1/topo/run_bgp.sh'), '1'],
@@ -398,17 +550,39 @@ def execute(work):
     return exit_code
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--affinity', type=Path, help='CPU assignment from affinity.py suggest, reviewed for this host')
     parser.add_argument('--work', type=Path, help='new private output directory; defaults to a fresh /tmp directory')
     parser.add_argument('--seed', type=int, default=20260915)
-    parser.add_argument('--blocks', type=int, default=30, help='trials per mode; must be a multiple of 6')
-    parser.add_argument('--warmups', type=int, default=3, help='warm-up trials per mode')
-    parser.add_argument('--rate', type=int, default=100000)
+    parser.add_argument('--blocks', type=int, default=30, help='trials per cell; balanced designs need a multiple of the design size')
+    parser.add_argument('--warmups', type=int, default=3, help='warm-up blocks before measuring')
+    parser.add_argument('--rate', type=int, help='probe packets per second (default 100000; 10000 on the ladder)')
+    parser.add_argument('--modes', default=','.join(MODES), help='comma-separated modes; default ' + ','.join(MODES))
+    parser.add_argument('--design', choices=('balanced', 'shuffled'), default='balanced',
+                        help='balanced: every cell in every position equally often (blocks must be a multiple of '
+                             'the design); shuffled: an independent seeded order per block')
+    ladder = parser.add_argument_group('update ladder')
+    ladder.add_argument('--load-rates', help='comma-separated update rates per second, e.g. 0,100,1000; 0 moves only the sentinel')
+    ladder.add_argument('--load-burst', type=int, help='add one burst cell of this many updates per mode')
+    ladder.add_argument('--load-prefixes', type=int, default=512)
+    ladder.add_argument('--load-seconds', type=int, default=20)
+    ladder.add_argument('--burst-prefixes', type=int, default=4096, help='prefixes of the burst cell; each gets one update when equal to the burst')
+    ladder.add_argument('--burst-seconds', type=int, default=5, help='load window of the burst cell')
+    ladder.add_argument('--relay-batch', type=int, default=1, help='relay and direct: route events per write')
+    ladder.add_argument('--relay-batch-window', default='0s', help='relay and direct: collect a batch this long (Go duration)')
+    ladder.add_argument('--mapwatch-interval', default='1ms', help='rq1mapwatch sweep interval (Go duration, at most 10ms)')
+    ladder.add_argument('--no-log-updates', action='store_true', help='do not log every load update (counts remain)')
+    ladder.add_argument('--thresholds', type=Path, help='pass-rule JSON; required for a performance ladder')
+    parser.add_argument('--criteria-ref', default='', help='free-form reference to the criteria version, recorded in every run.json')
     parser.add_argument('--plan', action='store_true', help='print the schedule without changing the network or filesystem')
     parser.add_argument('--smoke', action='store_true', help='two blocks at 10k pps, shared CPUs, no warm-up or speed gate')
     parser.add_argument('--execute', type=Path, help=argparse.SUPPRESS)
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if args.execute:
         return execute(args.execute)

@@ -18,6 +18,9 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,7 +54,7 @@ func TestIPv4SessionRange(t *testing.T) {
 }
 
 func TestFiniteLoadWindow(t *testing.T) {
-	c := config{sessions: 512, rate: 200, duration: 5 * time.Minute, hold: 120 * time.Second, readyTimeout: time.Minute}
+	c := config{family: familyMUP, sentinel: true, sessions: 512, rate: 200, duration: 5 * time.Minute, hold: 120 * time.Second, readyTimeout: time.Minute}
 	if slots, err := loadSlots(c); err != nil || slots != 60_000 {
 		t.Fatalf("maximum finite load: slots=%d error=%v", slots, err)
 	}
@@ -279,4 +282,220 @@ func TestLiveRouteReplacements(t *testing.T) {
 			return false
 		})
 	}
+}
+
+func TestVPNv4LoadBounds(t *testing.T) {
+	base := config{family: familyVPNv4, sentinel: true, sentinelPrefix: "10.0.2.0/24", prefixes: 512, behavior: 0,
+		duration: 20 * time.Second, hold: time.Minute, readyTimeout: time.Minute}
+	for _, tc := range []struct {
+		name  string
+		edit  func(*config)
+		slots int
+	}{
+		{"sentinel only", func(c *config) {}, 0},
+		{"10k per second", func(c *config) { c.rate = 10_000 }, 200_000},
+		{"highest rate", func(c *config) { c.rate = maxRate; c.duration = 30 * time.Second }, maxSlots},
+		{"burst of 4096 without sentinel", func(c *config) { c.burst, c.prefixes, c.sentinel = 4096, 4096, false }, 4096},
+		{"largest prefix set", func(c *config) { c.prefixes = maxPrefixes; c.rate = 100 }, 2000},
+	} {
+		c := base
+		tc.edit(&c)
+		if slots, err := loadSlots(c); err != nil || slots != tc.slots {
+			t.Errorf("%s: slots=%d err=%v", tc.name, slots, err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*config)
+	}{
+		{"rate and burst", func(c *config) { c.rate, c.burst = 100, 10 }},
+		{"rate too high", func(c *config) { c.rate = maxRate + 1 }},
+		{"too many slots", func(c *config) { c.rate = maxRate; c.duration = 31 * time.Second }},
+		{"negative rate", func(c *config) { c.rate = -1 }},
+		{"no prefixes", func(c *config) { c.prefixes = 0 }},
+		{"too many prefixes", func(c *config) { c.prefixes = maxPrefixes + 1 }},
+		{"nothing to do", func(c *config) { c.sentinel = false }},
+		{"unmasked sentinel", func(c *config) { c.sentinelPrefix = "10.0.2.2/24" }},
+		{"IPv6 sentinel", func(c *config) { c.sentinelPrefix = "2001:db8::/64" }},
+		{"behavior out of range", func(c *config) { c.behavior = 65536 }},
+		{"unknown family", func(c *config) { c.family = "evpn" }},
+	} {
+		c := base
+		tc.edit(&c)
+		if _, err := loadSlots(c); err == nil {
+			t.Errorf("%s: accepted %+v", tc.name, c)
+		}
+	}
+}
+
+func TestVPNSIDAlternatesAndABurstChangesEveryPrefix(t *testing.T) {
+	if vpnSID(0) != sidA || vpnSID(1) != sidB || vpnSID(2) != sidA {
+		t.Fatal("SIDs must alternate starting from PE A")
+	}
+	routes, err := vpnPrefixes("10.1.0.0", 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if routes[0].Prefix != "10.1.0.0/32" || routes[4095].Prefix != "10.1.15.255/32" || routes[0].SID != sidA {
+		t.Fatalf("range: %+v %+v", routes[0], routes[4095])
+	}
+	g := &generator{c: config{family: familyVPNv4, sentinel: false}, vpn: routes}
+	for i := 0; i < 4096; i++ {
+		_, _, commit := g.loadUpdate(context.Background(), i, time.Time{}, time.Time{})
+		commit()
+	}
+	g.finalize()
+	for i, e := range *g.state.Entries {
+		if len(e.Segments) != 1 || e.Segments[0] != sidB || e.Prefix != routes[i].Prefix || e.Table != "headend_v4" {
+			t.Fatalf("a burst of one update per prefix must leave every prefix on PE B: %+v", e)
+		}
+	}
+	if len(*g.state.Entries) != 4096 {
+		t.Fatalf("entries without the sentinel: %d", len(*g.state.Entries))
+	}
+}
+
+func TestWaitUntilDoesNotOvershootShortSlots(t *testing.T) {
+	var overshoot []time.Duration
+	for i := 0; i < 21; i++ {
+		at := time.Now().Add(300 * time.Microsecond)
+		if err := waitUntil(context.Background(), at); err != nil {
+			t.Fatal(err)
+		}
+		overshoot = append(overshoot, time.Since(at))
+	}
+	slices.Sort(overshoot)
+	// A plain timer overshoots by about a millisecond; spinning should not.
+	if overshoot[10] > 600*time.Microsecond || overshoot[0] < 0 {
+		t.Fatalf("median overshoot %s", overshoot[10])
+	}
+	at := time.Now().Add(20 * time.Millisecond)
+	if err := waitUntil(context.Background(), at); err != nil || time.Now().Before(at) {
+		t.Fatal("long wait returned early")
+	}
+}
+
+// A real TCP peer receives the VPNv4 workload: every load prefix and the
+// sentinel end on the SID the expected set names, and the counters account
+// for every slot.
+func TestVPNv4LoadOverRealSession(t *testing.T) {
+	ctx := context.Background()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	source := gobgp.NewSession(zap.NewNop())
+	if err := source.Start(ctx, bgp.GlobalConfig{LocalASN: 65100, RouterID: "10.255.0.2", ListenPort: int32(port)}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = source.Stop(ctx) })
+	if err := source.AddPeer(ctx, bgp.PeerConfig{Neighbor: "127.0.0.1", PeerASN: 65100, Passive: true, Families: []bgp.Family{bgp.FamilyVPNv4}}); err != nil {
+		t.Fatal(err)
+	}
+	sink := gobgpsrv.NewBgpServer()
+	go sink.Serve()
+	t.Cleanup(sink.Stop)
+	if err := sink.StartBgp(ctx, &gobgpapi.StartBgpRequest{Global: &gobgpapi.Global{Asn: 65100, RouterId: "10.255.0.1", ListenPort: -1}}); err != nil {
+		t.Fatal(err)
+	}
+	family := &gobgpapi.AfiSafi{Config: &gobgpapi.AfiSafiConfig{Family: &gobgpapi.Family{Afi: gobgpapi.Family_AFI_IP, Safi: gobgpapi.Family_SAFI_MPLS_VPN}}}
+	if err := sink.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65100}, Transport: &gobgpapi.Transport{RemoteAddress: "127.0.0.1", RemotePort: uint32(port), LocalAddress: "127.0.0.1"}, AfiSafis: []*gobgpapi.AfiSafi{family}}}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		peers, err := source.Peers(ctx)
+		if err == nil && len(peers) == 1 && peers[0].SessionState == "established" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("peer not established")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	logFile, err := os.Create(filepath.Join(t.TempDir(), "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	g := &generator{c: config{family: familyVPNv4, nextHop: "127.0.0.1", rate: 200, prefixes: 8, behavior: 0,
+		sentinel: true, sentinelPrefix: "10.0.2.0/24", logUpdates: false}, speaker: source, record: &recorder{enc: json.NewEncoder(logFile)}}
+	if g.vpn, err = vpnPrefixes("10.1.0.0", 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.advertiseInitial(ctx); err != nil {
+		t.Fatal(err)
+	}
+	start, active := time.Now().Add(50*time.Millisecond), 1500*time.Millisecond
+	done := make(chan error, 1)
+	go func() { done <- g.runSentinel(ctx, start, active) }()
+	if err := g.runLoad(ctx, start, active, 300); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	g.finalize()
+	st := g.state
+	if st.UpdatesOK+st.UpdatesSkipped != 300 || st.UpdatesFailed != 0 || st.SentinelVersion+st.SentinelSkipped != 2 ||
+		st.FirstUpdateStartNS < start.UnixNano() || st.LastUpdateStartNS < st.FirstUpdateStartNS ||
+		st.ReferenceUnixNS != max(st.LastUpdateStartNS, st.ReferenceUnixNS) || st.ReferenceUnixNS < st.LastUpdateStartNS {
+		t.Fatalf("counters: %+v", st)
+	}
+	want := make(map[string]string)
+	for _, e := range *st.Entries {
+		want[e.Prefix] = e.Segments[0]
+	}
+	if len(want) != 9 || want["10.0.2.0/24"] != st.SentinelSID {
+		t.Fatalf("expected set: %v", want)
+	}
+	for {
+		got := make(map[string]string)
+		if err := sink.ListPath(apiutil.ListPathRequest{TableType: gobgpapi.TableType_TABLE_TYPE_GLOBAL, Family: gobgppkt.RF_IPv4_VPN}, func(n gobgppkt.NLRI, paths []*apiutil.Path) {
+			for _, p := range paths {
+				prefix := strings.SplitN(n.String(), ":", 3)[2]
+				got[prefix] = serviceSID(p.Attrs)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if reflect.DeepEqual(got, want) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("receiver RIB %v, expected %v", got, want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	raw, err := os.ReadFile(logFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"kind":"update"`) || !strings.Contains(string(raw), `"kind":"sentinel"`) {
+		t.Fatal("-log-updates=false must log the sentinel but not the load updates")
+	}
+}
+
+func serviceSID(attrs []gobgppkt.PathAttributeInterface) string {
+	for _, attr := range attrs {
+		psid, ok := attr.(*gobgppkt.PathAttributePrefixSID)
+		if !ok {
+			continue
+		}
+		for _, tlv := range psid.TLVs {
+			service, ok := tlv.(*gobgppkt.SRv6ServiceTLV)
+			if !ok {
+				continue
+			}
+			for _, sub := range service.SubTLVs {
+				if info, ok := sub.(*gobgppkt.SRv6InformationSubTLV); ok {
+					addr, _ := netip.AddrFromSlice(info.SID)
+					return addr.String()
+				}
+			}
+		}
+	}
+	return ""
 }

@@ -134,11 +134,19 @@ A replay that runs out of memory fails the benchmark with the guest's report.
 injects one selected fault, built as WASM and as a native controller from one
 source, for measuring how far the failure of one plugin reaches.
 
-## Concurrent MUP update source
+## Concurrent update source
 
-`make bench-rq1-build` also builds `out/bench/rq1mupload` for a persistent
-BGP session with 64 or 512 IPv4 ST1 routes, one fixed ISD, and an independently
-scheduled VPNv4 sentinel route carrying custom behavior `0x8001`.
+`make bench-rq1-build` also builds `out/bench/rq1mupload`, which holds one BGP
+session and offers bounded updates on it. With `-family mup` (the default) it
+advertises 64 or 512 IPv4 ST1 routes and one fixed ISD; with `-family vpnv4`
+it advertises `-prefixes` N consecutive VPNv4 /32s (up to 65,536) from
+`-base-address`, each starting on `fd00:a::100` (PE A) and moving between that
+SID and `fd00:b::100` (PE B) with every successful update. Both families
+also advertise a VPNv4 sentinel, which moves between the same two SIDs once per
+second on the same session: `10.250.0.1/32` for MUP, `-sentinel-prefix` for
+VPNv4 (it must not overlap a load prefix). `-behavior` sets the endpoint
+behavior of the VPNv4 routes (default the custom `0x8001`; 0 uses the family
+default) and `-sentinel=false` leaves the sentinel out.
 Run it inside a prepared speaker namespace, for example:
 
 ```sh
@@ -151,27 +159,192 @@ ip netns exec "$speaker_ns" out/bench/rq1mupload \
 
 After the initial `ready` message, gate the receiver's complete forwarding maps
 before atomically publishing a future Unix nanosecond timestamp in `start-at`.
-Use `-burst 512` instead of `-rate` for the immediate burst profile.
-The sentinel remains active for three seconds in that profile.
-Late rate slots are recorded as skipped and are not replayed as catch-up bursts.
-Each successful update alternates between two TEIDs distinct from the initial
-value, with an independent version counter for every prefix.
+`-rate` offers 1 to 100,000 updates per second, one prefix after another, for
+`-duration` (at most 300 s and 3,000,000 slots); `-rate 0` without a burst
+moves only the sentinel. `-burst N` offers N updates at once instead; the MUP
+burst profile keeps the sentinel active for three seconds, the VPNv4 one for
+`-duration`. Waits shorter than 2 ms spin on the clock, because Go timers
+overshoot by about a millisecond, which would skip slots at the higher rates;
+give the generator its own CPU. A slot that is already past when the generator
+reaches it is recorded as skipped and is not replayed as a catch-up burst:
+skipped slots mean the generator could not keep up, and `expected.json`
+counts them.
+Each successful MUP update alternates between two TEIDs distinct from the
+initial value, with an independent version counter for every prefix.
 The primary RT remains `65000:7`; updates also alternate the test-only RT
 `65000:1000`/`65000:1001` according to that successful per-prefix version.
 This forces GoBGP to announce replacements: its ST1 key excludes TEID, and
 its path-attribute comparison excludes the MP_REACH_NLRI carrying the TEID.
 The additional RT does not grant controller authorization or change its match.
 The instrument does not withdraw routes between versions.
-A real TCP BGP test checks that the receiving RIB contains exactly one current
-ST1 path and receives the sentinel's changing SID with its behavior intact.
+Real TCP BGP tests check that the receiving RIB contains exactly one current
+path per prefix, with the expected TEID or SID and the behavior intact.
 
-The JSONL records planned times, API call bounds, versions, errors and skips.
-`expected.json` records the final speaker-accepted state; it is not a receiver
-RIB export, and `complete: true` does not imply zero skipped slots.
+The JSONL records planned times, API call bounds, versions, errors and skips;
+`-log-updates=false` keeps only the initial routes, the sentinel and failed
+updates. `expected.json` records the final speaker-accepted state with the
+counts of successful, failed and skipped updates and the call bounds of the
+first and the last successful update. It is not a receiver RIB export, and
+`complete: true` does not imply zero skipped slots. For VPNv4 it is also an
+`rq1mapwatch` expected set: `entries` lists every load prefix and the sentinel
+with its final SID, and `reference_unix_ns` is the start of the last
+successful update of either.
 The BGP session remains alive until the driver creates `stop`, allowing final
 map and packet checks before withdrawal.
 All event times describe the source API boundary; they do not establish the
 receiver's enqueue rate or prove that every intermediate version was applied.
+
+## Relay sinks and batching
+
+`rq1relay` is the speaker outside the daemon. `-sink=rpc` (the default) writes
+every learned VPNv4 route through `Headendv4Create` / `Headendv4Delete`.
+`-sink=map -daemon-pid PID` writes `headend_v4_map` of that daemon itself,
+through its map file descriptors, with the entry the RPC would build; that
+skips the RPC and the daemon's owner tags and encapsulation-neighbour hook,
+so it bounds the cost of an external writer from below. The bench topology
+resolves its neighbours before any trial, so the missing hook does not change
+forwarding there.
+
+`-batch B` lets one write carry up to B route events. With `-batch-window 0`
+(the default) the writer takes only what is already queued, so batching never
+adds waiting; `-batch-window D` keeps collecting for D after the first event
+of a batch (Go timers make that at least about a millisecond). Events of one
+batch are reduced to the last one per prefix and go out as one Delete and one
+Create RPC, or as one batch map update and delete. LPM tries accept
+`BPF_MAP_UPDATE_BATCH` from Linux 5.13 (the generic implementation, which
+writes the elements one at a time inside the syscall and is not atomic); on an
+older kernel the map sink falls back to one element per syscall. `-queue`
+bounds the events waiting for the writer; `-on-overflow fail` (the default)
+ends the run when it is full, `block` holds the speaker's callback instead.
+On exit the relay prints `relay_stats` with the batches, events, entries and
+calls it made and whether batch map updates were used.
+
+## The update ladder
+
+`run_bgp.sh` turns each trial into one step of an update ladder when
+`LOAD_RATE` (0 to 100,000 updates/s) or `LOAD_BURST` is set. It supports
+`builtin`, `builtin-idle`, `cplane`, `cplane-native`, `relay` and `direct`.
+`cplane-native` registers the native catalog build of the same
+custom-behavior controller that `cplane` runs as WASM; `direct` is `relay`
+with `-sink=map`. Every trial uses fresh namespaces and a fresh daemon:
+
+1. `rq1mupload -family vpnv4` advertises `LOAD_PREFIXES` (default 512) /32s
+   from `10.1.0.0` and, for a rate, the sentinel `10.0.2.0/24`, which carries
+   the probes exactly as in the single-move trial. A burst runs without the
+   sentinel: the builtin applier tracks at most 4,096 VPN destinations and the
+   data plane holds 4,096 ECMP groups, so 4,096 prefixes leave no room for it.
+   The plugin modes get the scope `10.0.2.0/24` and `10.1.0.0/16`.
+2. Once the node forwards every initial route, `topo/sample.py` and
+   `rq1mapwatch watch` start on the `observer` CPUs, the receivers and the
+   sender start, and the load starts two seconds later. Probes run from one
+   second before the load until one second after it (`RATE` packets/s; use at
+   least 10,000).
+3. The load runs for `LOAD_SECONDS` (default 20). The sentinel moves once per
+   second, so a 20 s cell has 20 moves.
+4. `rq1mapwatch` waits for `expected.json` and records when the tables first
+   matched it. The trial then records the final RPC state (`final.json`),
+   requires `rq1mapwatch snapshot` to equal both the RPC listing and
+   `vinbero --json headend-v4|v6 list --all-vrfs` (`mapcompare.json`), and
+   tears the topology down.
+
+`RELAY_BATCH` and `RELAY_BATCH_WINDOW` set the relay's batching;
+`MAPWATCH_INTERVAL` (default `1ms`) its sweep interval; `LOAD_LOG_UPDATES=0`
+drops the per-update log lines; `CRITERIA_REF` is copied into `run.json`.
+In the ladder the relay blocks instead of failing on a full queue.
+
+```sh
+sudo MODE=direct RATE=10000 LOAD_RATE=1000 WORK=/tmp/rq1-direct-1k \
+  ./bench/rq1/topo/run_bgp.sh 1
+```
+
+`check.py ladder` derives each trial's `verdict.json` and its `results.csv`
+row from the raw records alone:
+
+- Per sentinel move: the latency from the start of the advertise call to the
+  first probe on the new PE; `lost`, probes sent between this move and the
+  next that reached no PE; `misdelivered`, those that reached the old PE before
+  the first new arrival (reported, not judged); `old_after_first_new`, those
+  that reached the old PE after it; and `other_endpoint`, deliveries to a PE
+  that was neither (including the new PE before the first move). Deliveries to
+  an unexpected PE are counted, not treated as invalid captures.
+- `drain_us`: the first `rq1mapwatch` sweep that matched every expected entry,
+  minus the start of the last successful load update. `burst_us` uses the
+  start of the first update instead. The resolution is the sweep interval or
+  the sweep duration, whichever is larger (`drain_resolution_us`).
+- `cpu_s` and `cpu_per_1k_s`: CPU seconds of the daemon and the relay from the
+  load start until the drain sweep (or the end of the load window), and the
+  same per 1,000 successful updates.
+- `final_ok`: the RPC state equals the generator's final state, and a plugin
+  is alive without pending declarations. Its dropped events, restarts,
+  quarantined events and resync snapshots during the measurement are recorded
+  beside it (`plugin_dropped`, `plugin_snapshots`): a plugin that falls behind
+  drops events and recovers from a fresh snapshot, which shows in the drain.
+- `quality_flags`: `generator_skipped_slots`, `matched_before_reference` (the
+  tables matched before the update they should reflect, as with a burst of two
+  rounds over the same prefixes) and the probe flags of the single-move trial.
+  A flagged cell is invalid.
+
+An arm that cannot keep up does not fail the trial; only instrument failures
+(setup, a load generator that exits or whose call fails, inconsistent
+captures, a listing mismatch, a daemon whose RPC stops answering) do. An arm
+whose state is read but never reaches the initial routes within 120 s while
+the generator runs (for example a plugin that runs out of memory and
+restarts) ends the trial early with `initial_ok: false`,
+`not-ready.json` (the readiness error, whether the daemon and relay were
+alive, the plugin's statistics and any guest error in the daemon log) and a
+failing cell. The per-trial daemon configuration raises the `headendv4` and
+`ecmp_group` capacities above `LOAD_PREFIXES`: the builtin applier puts each
+VPN prefix in its own ECMP group, and the default of 1,024 groups would refuse
+the 1,025th prefix.
+
+## Ladder suites and the pass rule
+
+`suite.py` measures any selection of modes with `--modes` (default
+`builtin,builtin-idle,cplane`). A block runs every cell once. `--design
+balanced` (the default) uses all orders of up to three cells and a Williams
+design from four on (every cell in every position equally often, and every
+cell after every other equally often), so `--blocks` must be a multiple of the
+design size; `--design shuffled` draws an independent seeded order per block.
+The latency comparison uses the first mode as the reference.
+
+`--load-rates 0,100,300,1000,3000,10000` makes the cells modes x rates, and
+`--load-burst 4096` adds one burst cell per mode (`--burst-prefixes`,
+`--burst-seconds`). A performance ladder needs `--thresholds`, a JSON pass
+rule; `ladder-thresholds.example.json` shows the format with example values:
+
+- `cell`: limits a valid rate cell must meet: a number is a maximum, a boolean
+  must match. A metric that is missing fails, except the drain of a cell
+  without load updates. The limits may name `sentinel_latency_max_us`,
+  `sentinel_lost`, `old_after_first_new`, `other_endpoint`, `drain_us`,
+  `burst_us`, `final_ok` and `initial_ok`; `sentinel_misdelivered` and the CPU
+  cost are reported only.
+- `r_star`: R* is the highest rate R above 0 such that R and every lower rate
+  above 0 each have at least `min_valid_blocks` valid blocks of which at least
+  `min_pass_fraction` pass; the rate-0 cell (the sentinel alone) is reported
+  but does not bound R*. A rate with fewer valid blocks cannot be decided; the
+  result then says `limited_by: instrument`.
+- `burst.cell` and `burst.min_passing`: the burst cell passes in at least that
+  many valid blocks.
+
+`analysis.py` validates every trial from its raw records and writes
+`trials.csv`, `summary.json` and `report.md`. Per mode and rate it reports the
+valid, invalid and passing blocks (with a Wilson interval), the unmet limits,
+the sentinel latency median and p99 over every move of every valid block
+(nearest rank; with fewer than 100 moves only the maximum, marked
+`n_below_min`; an undetected move counts as infinitely late), the drain, burst
+and CPU medians, and block-bootstrap 95% intervals from 10 blocks on.
+`--criteria-ref` is copied into every `run.json`.
+
+```sh
+python3 bench/rq1/affinity.py suggest --daemon-cores 2 > /tmp/rq1-affinity.json
+sudo python3 bench/rq1/suite.py --affinity /tmp/rq1-affinity.json \
+  --modes direct,relay,builtin,cplane-native,cplane --design shuffled --blocks 20 --warmups 0 \
+  --load-rates 0,100,300,1000,3000,10000 --thresholds bench/rq1/ladder-thresholds.example.json \
+  --work /tmp/rq1-ladder1
+```
+
+`affinity.py` accepts an optional `observer` role and `suggest` assigns it;
+the ladder requires it. The relay runs on the daemon's CPUs.
 
 ## Reading the daemon's headend tables
 

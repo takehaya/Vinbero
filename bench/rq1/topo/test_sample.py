@@ -89,6 +89,27 @@ class Run(unittest.TestCase):
             self.assertEqual(series, sorted(series))
 
 
+class Host(unittest.TestCase):
+    def test_host_records(self):
+        with tempfile.TemporaryDirectory() as root:
+            fake_proc(root, 10)
+            (Path(root) / 'stat').write_text(f'cpu  {4*TICKS} 0 {TICKS} {50*TICKS} {TICKS} 0 0 {2*TICKS} 0 0\ncpu0 1 2 3\n')
+            (Path(root) / 'loadavg').write_text('3.50 2.00 1.00 2/300 1234\n')
+            self.assertEqual(sample.read_host(Path(root)), {'loadavg1': 3.5, 'steal_s': 2, 'busy_s': 7})
+            out = Path(root) / 'samples.jsonl'
+            calls = {'n': 0}
+
+            def stopped():
+                calls['n'] += 1
+                return calls['n'] > 2
+
+            sample.run({'daemon': 10}, out, 200, proc=Path(root), stopped=stopped, host=True)
+            self.assertEqual(len(sample.load_host(out)), 2)
+            self.assertEqual(list(sample.load(out)), ['daemon'], 'host records are not a process')
+            with self.assertRaises(ValueError):
+                sample.parse_targets(['_host=1'])
+
+
 class Interpolate(unittest.TestCase):
     samples = [(1000, 1.0, 10), (2000, 2.0, 30), (4000, 2.5, 20)]
 
