@@ -47,7 +47,7 @@ def run_artifacts(root, task, manifest):
         plugins, groups = [], []
         if task['mode'] in ('builtin-idle', 'cplane'):
             idle = task['mode'] == 'builtin-idle'
-            plugins = [dict(name=check.PLUGIN, endpointBehaviors=[0xFE01], capabilities=['headend'],
+            plugins = [dict(name=check.PLUGIN, endpointBehaviors=[0x8001], capabilities=['headend'],
                             families=['vpnv6' if idle else 'vpnv4'], deliveryIdle=True,
                             scope={'headendPrefixes': [check.IDLE_PREFIX if idle else check.PREFIX]},
                             headendEntries=0 if idle else 1, since='2026-09-15T00:00:00Z', snapshots='1')]

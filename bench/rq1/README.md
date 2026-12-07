@@ -123,7 +123,7 @@ raising limits after seeing results.
 
 `make bench-rq1-build` also builds `out/bench/rq1mupload` for a persistent
 BGP session with 64 or 512 IPv4 ST1 routes, one fixed ISD, and an independently
-scheduled VPNv4 sentinel route carrying custom behavior `0xfe01`.
+scheduled VPNv4 sentinel route carrying custom behavior `0x8001`.
 Run it inside a prepared speaker namespace, for example:
 
 ```sh

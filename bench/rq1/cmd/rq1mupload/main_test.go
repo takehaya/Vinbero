@@ -272,7 +272,7 @@ func TestLiveRouteReplacements(t *testing.T) {
 							continue
 						}
 						addr, ok := netip.AddrFromSlice(info.SID)
-						return ok && addr.String() == sid && info.EndpointBehavior == 65025
+						return ok && addr.String() == sid && info.EndpointBehavior == 32769
 					}
 				}
 			}

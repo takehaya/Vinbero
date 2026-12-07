@@ -78,7 +78,7 @@ def verify(state, mode, sid, previous=None):
         if mode == "composition-native":
             require(plugin.get("nativeId") == "mup-composition" and plugin.get("nativeVersion") == "1" and plugin.get("nativeIdentity"), "wrong native implementation")
     else:
-        require(plugin.get("endpointBehaviors") == [0xFE01], "wrong behavior claim")
+        require(plugin.get("endpointBehaviors") == [0x8001], "wrong behavior claim")
         require(plugin.get("capabilities") == ["headend"], "wrong capabilities")
     require(not plugin.get("dead"), "plugin is dead")
     for field in ("droppedEvents", "restarts", "quarantinedEvents", "pendingDeclarations", "localSids", "advertisedRoutes"):

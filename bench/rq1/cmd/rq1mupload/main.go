@@ -178,7 +178,7 @@ func st1Route(prefix string, teid uint32, version int, nextHop string) bgp.MUPRo
 
 func sentinelRoute(sid, nextHop string) bgp.VPNRoute {
 	return bgp.VPNRoute{Family: bgp.FamilyVPNv4, Prefix: "10.250.0.1/32", RD: "65100:100",
-		RTs: []string{"65100:100"}, SRv6SID: sid, NextHop: nextHop, EndpointBehavior: 65025}
+		RTs: []string{"65100:100"}, SRv6SID: sid, NextHop: nextHop, EndpointBehavior: 32769}
 }
 
 // loadSlots bounds the source workload before creating files or a BGP session.
