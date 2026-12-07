@@ -146,8 +146,9 @@ mark worker and sweeper finish a collection when the callbacks never block;
 without it the heap can grow on every call until the memory limit.
 
 `make cplane-example` builds the committed example with standard Go. The runtime
-limits remain 16 MiB of linear memory and 2 seconds per call by default. The
-harness tests 50,000 update/withdraw pairs within that memory limit; larger
+limits are 64 MiB of linear memory and 2 seconds per call by default; the memory
+limit is a ceiling, and linear memory grows only as the guest uses it. The
+harness tests 50,000 update/withdraw pairs within 16 MiB; larger
 route views may require a higher limit, which the daemon takes from
 `settings.cplane_plugins.limits.max_memory_pages`. `Harness.MemoryStats` reports
 the pages a plugin's instance holds, and `vinbero plugin cplane stats` shows the

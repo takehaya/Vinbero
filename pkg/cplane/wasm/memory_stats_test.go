@@ -84,3 +84,14 @@ func TestMemoryStatsAfterATimeout(t *testing.T) {
 		t.Fatalf("stats after the timeout = %+v, want %+v", got, before)
 	}
 }
+
+// A limit above the WebAssembly maximum is refused, not passed to wazero.
+func TestMemoryLimitAboveTheMaximumIsRefused(t *testing.T) {
+	if _, err := instantiate(t, "grow", Config{Limits: Limits{MaxMemoryPages: 65537}}); !errors.Is(err, ErrAdmission) {
+		t.Fatalf("error = %v, want an admission error", err)
+	}
+	inst := mustInstantiate(t, "grow", Config{Limits: Limits{MaxMemoryPages: 65536}})
+	if got := inst.MemoryStats().MaxPages; got != 65536 {
+		t.Fatalf("max pages = %d, want the 65536 maximum", got)
+	}
+}

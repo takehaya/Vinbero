@@ -10,7 +10,8 @@ import (
 )
 
 // The live set stays bounded: each route is immediately withdrawn. Enough
-// churn to exhaust the 16 MiB budget if the guest never collects garbage.
+// churn to exhaust a 16 MiB budget, a quarter of the default, if the guest
+// never collects garbage.
 const soakRounds = 50000
 const soakMemoryPages = 256
 
