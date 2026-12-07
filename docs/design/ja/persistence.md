@@ -457,7 +457,7 @@ Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete`
 | data plane の program (XDP / TC) | pin した link。前回の program が前回の map で転送を続ける | 引き継いで、起動の最後に自分の program に差し替える |
 | BGP で受けた経路 (VPNv4 / VPNv6 / IPv6 unicast) | headend の trigger と ECMP group、kernel の経路 | 受け直したものは書き直し、受け直さなかったものは掃除で消す |
 | BGP で受けた経路 (EVPN / MUP / SR Policy) | 残らない (起動時に消す) | 受け直すと戻る |
-| auto-advertise | 相手の経路 (stale)、End.DT4 / DT6 の SID | 同じ SID で、VRF table にある prefix を広告し直す。neighbor を足す前に広告し終えるのを待つ (最大 5 秒) ので、この node の End-of-RIB より先に届く。table から消えた prefix は、この node の End-of-RIB で相手が消す |
+| auto-advertise | 相手の経路 (stale)、End.DT4 / DT6 の SID | 同じ SID で、VRF table にある prefix を広告し直す。neighbor を足す前に広告し終えるのを待つので、この node の End-of-RIB より先に届く (待つのは最大 5 秒で、それを超えると End-of-RIB が先に届きうる)。table から消えた prefix は、この node の End-of-RIB で相手が消す |
 | EVPN auto-advertise | 残らない (停止で withdraw する) | 起動で広告し直す |
 | operator の RPC の entry (`sid`、`hv4` / `hv6`、`peer`、`fdb` など) | pin した map の entry (`pin_maps` で残り、`graceful_restart` には関係しない) | そのまま |
 | operator の BGP 広告 (`bgp advertise-*`) | 相手の経路 (stale) だけ | 広告し直さない。この node の End-of-RIB で相手が消すので、再起動の後に入れ直す |

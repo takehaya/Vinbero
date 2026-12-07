@@ -166,14 +166,23 @@ func TestRestartSyncStopWaitsForSweep(t *testing.T) {
 
 // The restart time counts from Arm: the time the daemon takes to start
 // before it (the auto-advertise replay, adding the peers) does not use it up.
+// No timer runs before Arm; the one Arm starts sweeps when it runs out.
 func TestRestartSyncTimerStartsAtArm(t *testing.T) {
 	s := newSweepLog()
 	r := NewRestartSync(twoPeers(), 30*time.Millisecond, s.sweep, zap.NewNop())
 	defer r.Stop()
-	time.Sleep(90 * time.Millisecond) // the start takes longer than the restart time
+	r.mu.Lock()
+	before := r.timer
+	r.mu.Unlock()
+	if before != nil {
+		t.Fatal("the restart timer runs before Arm")
+	}
 	r.Arm()
-	if s.count() != 0 {
-		t.Fatalf("swept at Arm (%v): the restart time ran before it", s.reasons)
+	r.mu.Lock()
+	after := r.timer
+	r.mu.Unlock()
+	if after == nil {
+		t.Fatal("Arm started no restart timer")
 	}
 	select {
 	case <-s.ran:
