@@ -17,12 +17,13 @@ import (
 // directory lock do not wait one after the other. Tests shorten it.
 var daemonWait = 10 * time.Second
 
-// outageGap ends an outage: when no command found vinberod unreachable for
-// this long, the next command that does begins a new one. The DELs queued
+// outageGap ends an outage: when a command begins this long after the last
+// command that found vinberod unreachable, and finds it unreachable too, it
+// begins a new outage. The DELs queued
 // on the directory lock follow each other within milliseconds, so they stay
 // in one outage; vinberod back in between and down again is a new one,
 // even when no command reached it meanwhile to end the first.
-const outageGap = 2 * time.Second
+var outageGap = 2 * time.Second
 
 // outageProbe bounds the first try of a teardown in an outage whose
 // deadline has passed: a vinberod that is back answers within it, a hung
@@ -49,24 +50,41 @@ func warnf(format string, args ...any) {
 
 // unreachableSince records that vinberod was unreachable at t and returns
 // when the outage began. The outage goes on while commands keep finding
-// vinberod unreachable; after outageGap without one (or with times after t:
-// the clock was set back), t begins a new one.
+// vinberod unreachable; when this command began (took the lock) outageGap
+// or more after the last finding (or the times are after t: the clock was
+// set back), t begins a new one. The command's start counts, not t: what
+// it did before reaching vinberod (a slow IPAM ADD, an RPC that hung) must
+// not end the outage.
 func (s *Store) unreachableSince(t time.Time) time.Time {
-	start, last, ok := s.readOutage()
-	if !ok || last.After(t) || start.After(last) || t.Sub(last) > outageGap {
+	start, ok := s.ongoingOutage(t)
+	if !ok {
 		start = t
 	}
 	s.writeOutage(start, t)
 	return start
 }
 
-// outageContext bounds the vinberod part of a teardown that begins at t
-// during an outage: by its deadline, or by outageProbe from t once that has
-// passed. Outside an outage ctx is returned as it is, and each RPC has its
-// own timeout.
-func (s *Store) outageContext(ctx context.Context, t time.Time) (context.Context, context.CancelFunc) {
+// ongoingOutage returns when the outage the command is in began, if it
+// began during one (see unreachableSince); t is now.
+func (s *Store) ongoingOutage(t time.Time) (time.Time, bool) {
 	start, last, ok := s.readOutage()
-	if !ok || last.After(t) || start.After(last) || t.Sub(last) > outageGap {
+	began := t
+	if !s.lockedAt.IsZero() && s.lockedAt.Before(t) {
+		began = s.lockedAt
+	}
+	if !ok || last.After(t) || start.After(last) || began.Sub(last) > outageGap {
+		return time.Time{}, false
+	}
+	return start, true
+}
+
+// outageContext bounds the vinberod calls a command makes from t, if the
+// command began during an outage: by the outage's deadline, or by
+// outageProbe from t once that has passed. Otherwise ctx is returned as it
+// is, and each RPC has its own timeout.
+func (s *Store) outageContext(ctx context.Context, t time.Time) (context.Context, context.CancelFunc) {
+	start, ok := s.ongoingOutage(t)
+	if !ok {
 		return ctx, func() {}
 	}
 	deadline := start.Add(daemonWait)

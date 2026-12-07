@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -53,6 +54,9 @@ func (a Attachment) isL2() bool { return a.Mode == ModeL2 }
 // Store keeps one JSON file per attachment under a directory.
 type Store struct {
 	Dir string
+	// lockedAt is when Lock returned: when the command began, for telling
+	// whether it began during a vinberod outage (unreachableSince).
+	lockedAt time.Time
 }
 
 func (s *Store) path(containerID, ifName string) string {
@@ -82,6 +86,7 @@ func (s *Store) Lock() (unlock func(), err error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("lock %s: %w", s.Dir, err)
 	}
+	s.lockedAt = time.Now()
 	return func() { _ = f.Close() }, nil
 }
 

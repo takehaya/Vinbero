@@ -127,12 +127,15 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 		_ = p.IPAM.Del(ctx, conf.IPAM.Type, args.StdinData, u.owner)
 		return nil, fmt.Errorf("record attachment: %w", err)
 	}
+	// In an outage the wiring's RPCs get its deadline, as a teardown's do.
+	sctx, cancel := store.outageContext(ctx, time.Now())
 	var res *current.Result
 	if conf.Mode == ModeL2 {
-		res, err = p.setupL2(ctx, daemon, store, conf, args, &a, tmpIf)
+		res, err = p.setupL2(sctx, daemon, store, conf, args, &a, tmpIf)
 	} else {
-		res, err = p.setup(ctx, daemon, store, conf, args, &a, tmpIf, routes)
+		res, err = p.setup(sctx, daemon, store, conf, args, &a, tmpIf, routes)
 	}
+	cancel()
 	if res != nil && conf.DNS.IsEmpty() {
 		res.DNS = ipamRes.DNS
 	}

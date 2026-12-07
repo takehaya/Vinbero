@@ -228,6 +228,66 @@ func TestQueuedDelsAgainstAHungDaemon(t *testing.T) {
 	}
 }
 
+// shortGap sets outageGap for one test.
+func shortGap(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := outageGap
+	outageGap = d
+	t.Cleanup(func() { outageGap = old })
+}
+
+// The outage ends outageGap after the last finding, which is shorter than
+// daemonWait: vinberod back for longer than the gap and down again is a new
+// outage whose DELs wait.
+func TestOutageEndsAfterTheGap(t *testing.T) {
+	shortWait(t, time.Second)
+	shortGap(t, 200*time.Millisecond)
+	p, r, dir := newTestPlugin(t, "10.100.1.5/24")
+	args := testArgs("c1", "tenant-a", 100, "")
+	if _, err := p.Add(args); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	(&Store{Dir: dir}).writeOutage(now.Add(-time.Minute), now.Add(-500*time.Millisecond))
+	r.down = true
+	start := time.Now()
+	if err := p.Del(args); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took < 800*time.Millisecond {
+		t.Errorf("DEL took %v; 500 ms after the last finding it is a new outage and waits daemonWait", took)
+	}
+}
+
+// What a command does before it finds vinberod unreachable (here a slow
+// IPAM ADD) does not end the outage: the DEL after it does not wait again.
+func TestSlowCommandKeepsTheOutage(t *testing.T) {
+	shortWait(t, 600*time.Millisecond)
+	shortGap(t, 200*time.Millisecond)
+	p, r, _ := newTestPlugin(t, "10.100.1.5/24")
+	a, b := testArgs("c1", "tenant-a", 100, ""), testArgs("c2", "tenant-a", 100, "")
+	for _, args := range []*skel.CmdArgs{a, b} {
+		if _, err := p.Add(args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.down = true
+	if err := p.Del(a); err != nil {
+		t.Fatal(err)
+	}
+	p.IPAM = fakeIPAM{r: r, ip: "10.100.1.6/24", delay: 400 * time.Millisecond}
+	if _, err := p.Add(testArgs("c3", "tenant-a", 100, "")); err == nil {
+		t.Fatal("ADD succeeded without vinberod")
+	}
+	start := time.Now()
+	if err := p.Del(b); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 250*time.Millisecond {
+		t.Errorf("DEL after the slow ADD took %v; the outage's deadline has passed, so it must not wait", took)
+	}
+}
+
 // DELs queued behind one that waited out the deadline do not wait again.
 func TestQueuedDelsWaitOnce(t *testing.T) {
 	shortWait(t, 500*time.Millisecond)
