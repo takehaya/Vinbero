@@ -33,12 +33,16 @@ func headendV4Command() *cli.Command {
 					if err != nil {
 						return err
 					}
+					argsOffset, err := uint32Flag(c, "args-offset")
+					if err != nil {
+						return err
+					}
 					entry := &v1.Headendv4{
 						Mode:          mode,
 						TriggerPrefix: c.String("trigger-prefix"),
 						SrcAddr:       c.String("src-addr"),
 						Segments:      strings.Split(c.String("segments"), ","),
-						ArgsOffset:    uint32(c.Uint("args-offset")),
+						ArgsOffset:    argsOffset,
 						VrfName:       c.String("vrf"),
 					}
 					resp, err := clients.Hv4.Headendv4Create(context.Background(),
@@ -138,12 +142,16 @@ func headendV6Command() *cli.Command {
 					if err != nil {
 						return err
 					}
+					argsOffset, err := uint32Flag(c, "args-offset")
+					if err != nil {
+						return err
+					}
 					entry := &v1.Headendv6{
 						Mode:          mode,
 						TriggerPrefix: c.String("trigger-prefix"),
 						SrcAddr:       c.String("src-addr"),
 						Segments:      strings.Split(c.String("segments"), ","),
-						ArgsOffset:    uint32(c.Uint("args-offset")),
+						ArgsOffset:    argsOffset,
 						VrfName:       c.String("vrf"),
 					}
 					resp, err := clients.Hv6.Headendv6Create(context.Background(),
@@ -244,12 +252,20 @@ func headendL2Command() *cli.Command {
 					if err != nil {
 						return err
 					}
+					vlanID, err := uint32Flag(c, "vlan-id")
+					if err != nil {
+						return err
+					}
+					bdID, err := uint32Flag(c, "bd-id")
+					if err != nil {
+						return err
+					}
 					entry := &v1.HeadendL2{
 						InterfaceName: c.String("interface"),
-						VlanId:        uint32(c.Uint("vlan-id")),
+						VlanId:        vlanID,
 						SrcAddr:       c.String("src-addr"),
 						Segments:      strings.Split(c.String("segments"), ","),
-						BdId:          uint32(c.Uint("bd-id")),
+						BdId:          bdID,
 						Mode:          mode,
 						Esi:           c.String("esi"),
 					}
@@ -270,9 +286,13 @@ func headendL2Command() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					vlanID, err := uint32Flag(c, "vlan-id")
+					if err != nil {
+						return err
+					}
 					target := &v1.HeadendL2DeleteTarget{
 						InterfaceName: c.String("interface"),
-						VlanId:        uint32(c.Uint("vlan-id")),
+						VlanId:        vlanID,
 					}
 					resp, err := clients.Hl2.HeadendL2Delete(context.Background(),
 						connect.NewRequest(&v1.HeadendL2DeleteRequest{Targets: []*v1.HeadendL2DeleteTarget{target}}))

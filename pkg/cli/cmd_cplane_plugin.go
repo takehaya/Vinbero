@@ -132,6 +132,10 @@ func cplaneSubcommand() *cli.Command {
 					if err != nil {
 						return err
 					}
+					tickMs, err := uint32Flag(c, "tick-ms")
+					if err != nil {
+						return err
+					}
 					var input *v1.CplaneInputPolicy
 					if path := c.String("input-policy"); path != "" {
 						data, err := os.ReadFile(path)
@@ -154,7 +158,7 @@ func cplaneSubcommand() *cli.Command {
 							Families:          c.StringSlice("family"),
 							EndpointBehaviors: behaviors,
 							Capabilities:      c.StringSlice("capability"),
-							TickIntervalMs:    uint32(c.Uint("tick-ms")),
+							TickIntervalMs:    tickMs,
 							Scope: &v1.CplanePluginScope{
 								Locators:        c.StringSlice("locator"),
 								Vrfs:            c.StringSlice("vrf"),
@@ -321,7 +325,7 @@ func uintSliceToUint32(flag string, in []uint) ([]uint32, error) {
 	out := make([]uint32, 0, len(in))
 	for _, v := range in {
 		if uint64(v) > math.MaxUint32 {
-			return nil, fmt.Errorf("--%s %d does not fit a slot number", flag, v)
+			return nil, fmt.Errorf("--%s %d out of range (max %d)", flag, v, uint32(math.MaxUint32))
 		}
 		out = append(out, uint32(v))
 	}

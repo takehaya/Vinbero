@@ -30,6 +30,10 @@ func bgpCommand() *cli.Command {
 					&cli.UintFlag{Name: "color", Usage: "Color Extended Community for SR Policy steering (0 = none)"},
 				},
 				Action: func(c *cli.Context) error {
+					color, err := uint32Flag(c, "color")
+					if err != nil {
+						return err
+					}
 					r := &v1.BgpVpnRoute{
 						Family:       c.String("family"),
 						Prefix:       c.String("prefix"),
@@ -37,7 +41,7 @@ func bgpCommand() *cli.Command {
 						RouteTargets: csvFlag(c.String("rts")),
 						Srv6Sid:      c.String("sid"),
 						NextHop:      c.String("next-hop"),
-						Color:        uint32(c.Uint("color")),
+						Color:        color,
 					}
 					clients := clientsFromContext(c)
 					resp, err := clients.BgpRoute.BgpAdvertiseVpn(context.Background(),
@@ -104,12 +108,24 @@ func bgpCommand() *cli.Command {
 					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (IPv6)"},
 				},
 				Action: func(c *cli.Context) error {
+					color, err := uint32Flag(c, "color")
+					if err != nil {
+						return err
+					}
+					preference, err := uint32Flag(c, "preference")
+					if err != nil {
+						return err
+					}
+					distinguisher, err := uint32Flag(c, "distinguisher")
+					if err != nil {
+						return err
+					}
 					p := &v1.BgpSrPolicy{
-						Color:         uint32(c.Uint("color")),
+						Color:         color,
 						Endpoint:      c.String("endpoint"),
 						Segments:      csvFlag(c.String("segments")),
-						Preference:    uint32(c.Uint("preference")),
-						Distinguisher: uint32(c.Uint("distinguisher")),
+						Preference:    preference,
+						Distinguisher: distinguisher,
 						NextHop:       c.String("next-hop"),
 					}
 					clients := clientsFromContext(c)
@@ -130,10 +146,18 @@ func bgpCommand() *cli.Command {
 					&cli.UintFlag{Name: "distinguisher", Usage: "Candidate path distinguisher"},
 				},
 				Action: func(c *cli.Context) error {
+					color, err := uint32Flag(c, "color")
+					if err != nil {
+						return err
+					}
+					distinguisher, err := uint32Flag(c, "distinguisher")
+					if err != nil {
+						return err
+					}
 					k := &v1.BgpSrPolicyKey{
-						Color:         uint32(c.Uint("color")),
+						Color:         color,
 						Endpoint:      c.String("endpoint"),
-						Distinguisher: uint32(c.Uint("distinguisher")),
+						Distinguisher: distinguisher,
 					}
 					clients := clientsFromContext(c)
 					resp, err := clients.BgpRoute.BgpWithdrawSrPolicy(context.Background(),
@@ -157,11 +181,15 @@ func bgpCommand() *cli.Command {
 					&cli.StringFlag{Name: "esi", Usage: esiUsage + " Optional; empty is single-homed."},
 				},
 				Action: func(c *cli.Context) error {
+					etag, err := uint32Flag(c, "ethernet-tag")
+					if err != nil {
+						return err
+					}
 					m := &v1.BgpEvpnMac{
 						Rd:           c.String("rd"),
 						RouteTargets: csvFlag(c.String("route-targets")),
 						Mac:          c.String("mac"),
-						EthernetTag:  uint32(c.Uint("ethernet-tag")),
+						EthernetTag:  etag,
 						Sid:          c.String("sid"),
 						NextHop:      c.String("next-hop"),
 						Esi:          c.String("esi"),
@@ -184,9 +212,13 @@ func bgpCommand() *cli.Command {
 					&cli.StringFlag{Name: "mac", Required: true, Usage: "MAC address"},
 				},
 				Action: func(c *cli.Context) error {
+					etag, err := uint32Flag(c, "ethernet-tag")
+					if err != nil {
+						return err
+					}
 					k := &v1.BgpEvpnMacKey{
 						Rd:          c.String("rd"),
-						EthernetTag: uint32(c.Uint("ethernet-tag")),
+						EthernetTag: etag,
 						Mac:         c.String("mac"),
 					}
 					clients := clientsFromContext(c)
@@ -209,10 +241,14 @@ func bgpCommand() *cli.Command {
 					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop / originating router (IPv6)"},
 				},
 				Action: func(c *cli.Context) error {
+					etag, err := uint32Flag(c, "ethernet-tag")
+					if err != nil {
+						return err
+					}
 					m := &v1.BgpEvpnImet{
 						Rd:           c.String("rd"),
 						RouteTargets: csvFlag(c.String("route-targets")),
-						EthernetTag:  uint32(c.Uint("ethernet-tag")),
+						EthernetTag:  etag,
 						Sid:          c.String("sid"),
 						NextHop:      c.String("next-hop"),
 					}
@@ -233,9 +269,13 @@ func bgpCommand() *cli.Command {
 					&cli.UintFlag{Name: "ethernet-tag", Usage: "EVPN Ethernet Tag ID"},
 				},
 				Action: func(c *cli.Context) error {
+					etag, err := uint32Flag(c, "ethernet-tag")
+					if err != nil {
+						return err
+					}
 					k := &v1.BgpEvpnImetKey{
 						Rd:          c.String("rd"),
-						EthernetTag: uint32(c.Uint("ethernet-tag")),
+						EthernetTag: etag,
 					}
 					clients := clientsFromContext(c)
 					resp, err := clients.BgpRoute.BgpWithdrawEvpnImet(context.Background(),
@@ -306,7 +346,10 @@ func bgpCommand() *cli.Command {
 					&cli.BoolFlag{Name: "single-active", Usage: "Set the Single-Active bit on the per-ES form (forbids aliasing)"},
 				},
 				Action: func(c *cli.Context) error {
-					etag := uint32(c.Uint("ethernet-tag"))
+					etag, err := uint32Flag(c, "ethernet-tag")
+					if err != nil {
+						return err
+					}
 					if c.Bool("per-es") {
 						etag = evpnMaxEthernetTag
 					}
@@ -338,7 +381,10 @@ func bgpCommand() *cli.Command {
 					&cli.UintFlag{Name: "ethernet-tag", Usage: "EVPN Ethernet Tag ID (per-EVI form)"},
 				},
 				Action: func(c *cli.Context) error {
-					etag := uint32(c.Uint("ethernet-tag"))
+					etag, err := uint32Flag(c, "ethernet-tag")
+					if err != nil {
+						return err
+					}
 					if c.Bool("per-es") {
 						etag = evpnMaxEthernetTag
 					}
@@ -361,7 +407,10 @@ func bgpCommand() *cli.Command {
 				Usage: "Advertise a BGP MUP route (SAFI 85; --route-type isd|dsd|t1st|t2st)",
 				Flags: mupRouteFlags(true),
 				Action: func(c *cli.Context) error {
-					r := mupRouteFromFlags(c)
+					r, err := mupRouteFromFlags(c)
+					if err != nil {
+						return err
+					}
 					clients := clientsFromContext(c)
 					resp, err := clients.BgpRoute.BgpAdvertiseMup(context.Background(),
 						connect.NewRequest(&v1.BgpAdvertiseMupRequest{Routes: []*v1.BgpMupRoute{r}}))
@@ -376,7 +425,10 @@ func bgpCommand() *cli.Command {
 				Usage: "Withdraw a previously advertised BGP MUP route",
 				Flags: mupKeyFlags(),
 				Action: func(c *cli.Context) error {
-					r := mupRouteFromFlags(c)
+					r, err := mupRouteFromFlags(c)
+					if err != nil {
+						return err
+					}
 					clients := clientsFromContext(c)
 					resp, err := clients.BgpRoute.BgpWithdrawMup(context.Background(),
 						connect.NewRequest(&v1.BgpWithdrawMupRequest{Routes: []*v1.BgpMupRoute{r}}))
@@ -435,22 +487,46 @@ func mupKeyFlags() []cli.Flag {
 
 // mupRouteFromFlags assembles a BgpMupRoute from the shared MUP command flags.
 // Unset fields stay zero; the server validates per route type.
-func mupRouteFromFlags(c *cli.Context) *v1.BgpMupRoute {
+func mupRouteFromFlags(c *cli.Context) (*v1.BgpMupRoute, error) {
+	teid, err := uint32Flag(c, "teid")
+	if err != nil {
+		return nil, err
+	}
+	teidLen, err := uint32Flag(c, "teid-len")
+	if err != nil {
+		return nil, err
+	}
+	qfi, err := uint32Flag(c, "qfi")
+	if err != nil {
+		return nil, err
+	}
+	rqi, err := uint32Flag(c, "rqi")
+	if err != nil {
+		return nil, err
+	}
+	segmentID2, err := uint32Flag(c, "segment-id2")
+	if err != nil {
+		return nil, err
+	}
+	segmentID4, err := uint32Flag(c, "segment-id4")
+	if err != nil {
+		return nil, err
+	}
 	return &v1.BgpMupRoute{
 		RouteType:    c.String("route-type"),
 		Rd:           c.String("rd"),
 		RouteTargets: csvFlag(c.String("route-targets")),
 		Prefix:       c.String("prefix"),
 		Address:      c.String("address"),
-		Teid:         uint32(c.Uint("teid")),
-		TeidLen:      uint32(c.Uint("teid-len")),
-		Qfi:          uint32(c.Uint("qfi")),
-		Rqi:          uint32(c.Uint("rqi")),
+		Teid:         teid,
+		TeidLen:      teidLen,
+		Qfi:          qfi,
+		Rqi:          rqi,
 		Endpoint:     c.String("endpoint"),
 		Source:       c.String("source"),
-		SegmentId2:   uint32(c.Uint("segment-id2")),
-		SegmentId4:   uint32(c.Uint("segment-id4")),
+		SegmentId2:   segmentID2,
+		SegmentId4:   segmentID4,
 		Srv6Sid:      c.String("sid"),
 		NextHop:      c.String("next-hop"),
-	}
+	}, nil
 }

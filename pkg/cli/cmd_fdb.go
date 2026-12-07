@@ -38,11 +38,19 @@ func fdbCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
-					_, err := clients.Fdb.FdbCreate(context.Background(),
+					bdID, err := uint32Flag(c, "bd-id")
+					if err != nil {
+						return err
+					}
+					oif, err := uint32Flag(c, "oif")
+					if err != nil {
+						return err
+					}
+					_, err = clients.Fdb.FdbCreate(context.Background(),
 						connect.NewRequest(&v1.FdbCreateRequest{
-							BdId: uint32(c.Uint("bd-id")),
+							BdId: bdID,
 							Mac:  c.String("mac"),
-							Oif:  uint32(c.Uint("oif")),
+							Oif:  oif,
 						}))
 					if err != nil {
 						return err
@@ -60,9 +68,13 @@ func fdbCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
-					_, err := clients.Fdb.FdbDelete(context.Background(),
+					bdID, err := uint32Flag(c, "bd-id")
+					if err != nil {
+						return err
+					}
+					_, err = clients.Fdb.FdbDelete(context.Background(),
 						connect.NewRequest(&v1.FdbDeleteRequest{
-							BdId: uint32(c.Uint("bd-id")),
+							BdId: bdID,
 							Mac:  c.String("mac"),
 						}))
 					if err != nil {
@@ -82,9 +94,13 @@ func fdbCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					bdID, err := uint32Flag(c, "bd-id")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.Fdb.FdbFlush(context.Background(),
 						connect.NewRequest(&v1.FdbFlushRequest{
-							BdId:       uint32(c.Uint("bd-id")),
+							BdId:       bdID,
 							KeepStatic: c.Bool("keep-static"),
 						}))
 					if err != nil {

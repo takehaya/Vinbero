@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"math"
 	"os"
 	"sort"
 	"strings"
@@ -51,9 +50,9 @@ func vrfBgpBindFlags(requireVRF bool) []cli.Flag {
 // --import-rts / --export-rts are passed through unchanged so the server's
 // Normalize step expands them.
 func buildBindingFromFlags(c *cli.Context) (*v1.VrfBgpBinding, error) {
-	maxPfx := c.Uint("max-prefixes")
-	if maxPfx > math.MaxUint32 {
-		return nil, fmt.Errorf("max-prefixes %d out of range (max %d)", maxPfx, uint32(math.MaxUint32))
+	maxPfx, err := uint32Flag(c, "max-prefixes")
+	if err != nil {
+		return nil, err
 	}
 	families, err := parseRTFlags(c.StringSlice("rt"))
 	if err != nil {
@@ -66,7 +65,7 @@ func buildBindingFromFlags(c *cli.Context) (*v1.VrfBgpBinding, error) {
 		DefaultLocator:      c.String("default-locator"),
 		Rd:                  c.String("rd"),
 		Redistribute:        csvFlag(c.String("redistribute")),
-		MaxPrefixes:         uint32(maxPfx),
+		MaxPrefixes:         maxPfx,
 		Families:            families,
 		MupGtp4SourcePrefix: c.String("mup-gtp4-source-prefix"),
 	}, nil

@@ -25,11 +25,19 @@ func vlanTableCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					tableID, err := uint32Flag(c, "table-id")
+					if err != nil {
+						return err
+					}
+					vlanID, err := uint32Flag(c, "vlan-id")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.VlanTbl.VlanTableCreate(context.Background(),
 						connect.NewRequest(&v1.VlanTableCreateRequest{
 							Entries: []*v1.VlanTableEntry{{
-								TableId:       uint32(c.Uint("table-id")),
-								VlanId:        uint32(c.Uint("vlan-id")),
+								TableId:       tableID,
+								VlanId:        vlanID,
 								InterfaceName: c.String("interface"),
 							}},
 						}))
@@ -48,11 +56,19 @@ func vlanTableCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					tableID, err := uint32Flag(c, "table-id")
+					if err != nil {
+						return err
+					}
+					vlanID, err := uint32Flag(c, "vlan-id")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.VlanTbl.VlanTableDelete(context.Background(),
 						connect.NewRequest(&v1.VlanTableDeleteRequest{
 							Entries: []*v1.VlanTableEntry{{
-								TableId: uint32(c.Uint("table-id")),
-								VlanId:  uint32(c.Uint("vlan-id")),
+								TableId: tableID,
+								VlanId:  vlanID,
 							}},
 						}))
 					if err != nil {
@@ -70,8 +86,12 @@ func vlanTableCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					tableID, err := uint32Flag(c, "table-id")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.VlanTbl.VlanTableFlush(context.Background(),
-						connect.NewRequest(&v1.VlanTableFlushRequest{TableId: uint32(c.Uint("table-id"))}))
+						connect.NewRequest(&v1.VlanTableFlushRequest{TableId: tableID}))
 					if err != nil {
 						return err
 					}
@@ -87,9 +107,13 @@ func vlanTableCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					tableID, err := uint32Flag(c, "table-id")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.VlanTbl.VlanTableList(context.Background(),
 						connect.NewRequest(&v1.VlanTableListRequest{
-							TableId: uint32(c.Uint("table-id")),
+							TableId: tableID,
 						}))
 					if err != nil {
 						return err

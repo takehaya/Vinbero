@@ -1,0 +1,23 @@
+package cli
+
+import (
+	"fmt"
+	"math"
+
+	"github.com/urfave/cli/v2"
+)
+
+// uint32Flag reads a uint flag whose request field is a uint32.
+//
+// The flag parser accepts the full width of uint, which is 64 bits on the
+// platforms this runs on, so a plain conversion wraps: --args-offset
+// 4294967303 would be sent as 7 and pass the daemon's range check, and
+// --bd-id 4294967296 on a flush would become 0, which means every BD. A value
+// that does not fit is refused before any request is sent.
+func uint32Flag(c *cli.Context, name string) (uint32, error) {
+	v := c.Uint(name)
+	if uint64(v) > math.MaxUint32 {
+		return 0, fmt.Errorf("--%s %d out of range (max %d)", name, v, uint32(math.MaxUint32))
+	}
+	return uint32(v), nil
+}

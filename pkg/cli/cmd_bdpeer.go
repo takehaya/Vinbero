@@ -37,8 +37,12 @@ func bdPeerCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
+					bdID, err := uint32Flag(c, "bd-id")
+					if err != nil {
+						return err
+					}
 					peer := &v1.BdPeer{
-						BdId:     uint32(c.Uint("bd-id")),
+						BdId:     bdID,
 						SrcAddr:  c.String("src-addr"),
 						Segments: strings.Split(c.String("segments"), ","),
 						Mode:     mode,
@@ -60,8 +64,12 @@ func bdPeerCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					bdID, err := uint32Flag(c, "bd-id")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.Peer.BdPeerDelete(context.Background(),
-						connect.NewRequest(&v1.BdPeerDeleteRequest{BdIds: []uint32{uint32(c.Uint("bd-id"))}}))
+						connect.NewRequest(&v1.BdPeerDeleteRequest{BdIds: []uint32{bdID}}))
 					if err != nil {
 						return err
 					}
@@ -80,8 +88,12 @@ func bdPeerCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					bdID, err := uint32Flag(c, "bd-id")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.Peer.BdPeerFlush(context.Background(),
-						connect.NewRequest(&v1.BdPeerFlushRequest{BdId: uint32(c.Uint("bd-id"))}))
+						connect.NewRequest(&v1.BdPeerFlushRequest{BdId: bdID}))
 					if err != nil {
 						return err
 					}
@@ -97,8 +109,12 @@ func bdPeerCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					bdID, err := uint32Flag(c, "bd-id")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.Peer.BdPeerList(context.Background(),
-						connect.NewRequest(&v1.BdPeerListRequest{BdId: uint32(c.Uint("bd-id"))}))
+						connect.NewRequest(&v1.BdPeerListRequest{BdId: bdID}))
 					if err != nil {
 						return err
 					}

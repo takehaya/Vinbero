@@ -44,16 +44,40 @@ func locatorCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
+					blockLen, err := uint32Flag(c, "block-len")
+					if err != nil {
+						return err
+					}
+					nodeLen, err := uint32Flag(c, "node-len")
+					if err != nil {
+						return err
+					}
+					functionLen, err := uint32Flag(c, "function-len")
+					if err != nil {
+						return err
+					}
+					argumentLen, err := uint32Flag(c, "argument-len")
+					if err != nil {
+						return err
+					}
+					functionAutoStart, err := uint32Flag(c, "function-auto-start")
+					if err != nil {
+						return err
+					}
+					functionAutoEnd, err := uint32Flag(c, "function-auto-end")
+					if err != nil {
+						return err
+					}
 					loc := &v1.Locator{
 						Name:              c.String("name"),
 						Prefix:            c.String("prefix"),
-						BlockLen:          uint32(c.Uint("block-len")),
-						NodeLen:           uint32(c.Uint("node-len")),
-						FunctionLen:       uint32(c.Uint("function-len")),
-						ArgumentLen:       uint32(c.Uint("argument-len")),
+						BlockLen:          blockLen,
+						NodeLen:           nodeLen,
+						FunctionLen:       functionLen,
+						ArgumentLen:       argumentLen,
 						Behavior:          behavior,
-						FunctionAutoStart: uint32(c.Uint("function-auto-start")),
-						FunctionAutoEnd:   uint32(c.Uint("function-auto-end")),
+						FunctionAutoStart: functionAutoStart,
+						FunctionAutoEnd:   functionAutoEnd,
 					}
 					clients := clientsFromContext(c)
 					resp, err := clients.Locator.LocatorCreate(context.Background(),

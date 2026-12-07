@@ -10,14 +10,22 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
-func srPolicyDefFromFlags(c *cli.Context) *v1.SrPolicyDef {
+func srPolicyDefFromFlags(c *cli.Context) (*v1.SrPolicyDef, error) {
+	color, err := uint32Flag(c, "color")
+	if err != nil {
+		return nil, err
+	}
+	preference, err := uint32Flag(c, "preference")
+	if err != nil {
+		return nil, err
+	}
 	return &v1.SrPolicyDef{
-		Color:      uint32(c.Uint("color")),
+		Color:      color,
 		Endpoint:   c.String("endpoint"),
 		Segments:   csvFlag(c.String("segments")),
-		Preference: uint32(c.Uint("preference")),
+		Preference: preference,
 		Advertise:  c.Bool("advertise"),
-	}
+	}, nil
 }
 
 func srPolicyCommand() *cli.Command {
@@ -43,8 +51,12 @@ func srPolicyCommand() *cli.Command {
 				Flags: defFlags,
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					policy, err := srPolicyDefFromFlags(c)
+					if err != nil {
+						return err
+					}
 					resp, err := clients.SrPolicy.SrPolicyCreate(context.Background(),
-						connect.NewRequest(&v1.SrPolicyCreateRequest{Policies: []*v1.SrPolicyDef{srPolicyDefFromFlags(c)}}))
+						connect.NewRequest(&v1.SrPolicyCreateRequest{Policies: []*v1.SrPolicyDef{policy}}))
 					if err != nil {
 						return err
 					}
@@ -57,8 +69,12 @@ func srPolicyCommand() *cli.Command {
 				Flags: defFlags,
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					policy, err := srPolicyDefFromFlags(c)
+					if err != nil {
+						return err
+					}
 					resp, err := clients.SrPolicy.SrPolicyUpdate(context.Background(),
-						connect.NewRequest(&v1.SrPolicyUpdateRequest{Policies: []*v1.SrPolicyDef{srPolicyDefFromFlags(c)}}))
+						connect.NewRequest(&v1.SrPolicyUpdateRequest{Policies: []*v1.SrPolicyDef{policy}}))
 					if err != nil {
 						return err
 					}
@@ -71,9 +87,13 @@ func srPolicyCommand() *cli.Command {
 				Flags: keyFlags,
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					color, err := uint32Flag(c, "color")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.SrPolicy.SrPolicyDelete(context.Background(),
 						connect.NewRequest(&v1.SrPolicyDeleteRequest{Keys: []*v1.SrPolicyKey{{
-							Color:    uint32(c.Uint("color")),
+							Color:    color,
 							Endpoint: c.String("endpoint"),
 						}}}))
 					if err != nil {
