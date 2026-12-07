@@ -174,26 +174,50 @@ check_dynamic_arp "$CE_OSAKA" "$CE_TOKYO_ADDR" "$CE_TOKYO_MAC" "ce-osaka"
 
 # Directly capture the ARP broadcast encapped toward the peer's End.DT2M SID,
 # isolating the RT3 flood path (a unicast-only setup could resolve ARP too, so
-# the dynamic-resolve check above is necessary but not sufficient). Drop the
-# resolved neighbour first (needs net-tools' arp -d) so the ping re-ARPs.
-docker exec "$CE_TOKYO" apk add --no-cache net-tools >/dev/null 2>&1
-docker exec "$CE_TOKYO" arp -d "$CE_OSAKA_ADDR" >/dev/null 2>&1
-fcap=$(mktemp)
-dexec "$CORE" timeout 8 tcpdump -nli any "ip6 and dst $OSAKA_DT2M" >"$fcap" 2>/dev/null &
+# the dynamic-resolve check above is necessary but not sufficient). A resolved
+# or stale neighbour entry is refreshed with unicast probes, which go to the
+# End.DT2U SID, so each ping is preceded by `ip neigh flush` (busybox ip, in
+# the same exec to leave no gap) and starts from a broadcast ARP request.
+#
+# capture_ready PID ERRFILE: true once the tcpdump behind PID has opened its
+# capture (it prints "listening on" to stderr then); false if the process
+# exits first or does not get there within 5 seconds.
+capture_ready() {
+    local pid=$1 err=$2
+    for _ in $(seq 1 25); do
+        kill -0 "$pid" 2>/dev/null || return 1
+        grep -q 'listening on' "$err" && return 0
+        sleep 0.2
+    done
+    return 1
+}
+fcap=$(mktemp); ferr=$(mktemp); flog=$(mktemp); fok=1; flush_ok=1
+dexec "$CORE" timeout 15 tcpdump -nli any "ip6 and dst $OSAKA_DT2M" >"$fcap" 2>"$ferr" &
 fpid=$!
-sleep 1
+capture_ready "$fpid" "$ferr" || fok=0
 for _ in 1 2 3; do
-    docker exec "$CE_TOKYO" ping -c 1 -W 2 "$CE_OSAKA_ADDR" >/dev/null 2>&1
+    # The exit status is the flush's; the ping only has to trigger the ARP.
+    # shellcheck disable=SC2016 # $1 and $? are expanded by the node's shell
+    dexec "$CE_TOKYO" sh -c \
+        'ip neigh flush to "$1" dev eth1; rc=$?; ping -c 1 -W 2 "$1" >/dev/null 2>&1; exit $rc' \
+        sh "$CE_OSAKA_ADDR" >>"$flog" 2>&1 || flush_ok=0
     sleep 1
 done
+kill -0 "$fpid" 2>/dev/null || fok=0
 wait "$fpid" 2>/dev/null
-if grep -qi "ARP" "$fcap"; then
+if [ "$flush_ok" -eq 0 ]; then
+    ng "ce-tokyo: ip neigh flush failed, so the pings may not re-ARP; flood check not evaluated"
+    sed 's/^/      /' "$flog" | head -10
+elif [ "$fok" -eq 0 ]; then
+    ng "core capture was not running for the whole burst; flood check not evaluated"
+    sed 's/^/      /' "$ferr" | head -5
+elif grep -qi "ARP" "$fcap"; then
     ok "ce-tokyo: ARP broadcast flooded toward End.DT2M SID $OSAKA_DT2M (RT3 flood path confirmed)"
     grep -i ARP "$fcap" | head -1 | sed 's/^/      /'
 else
     ng "ce-tokyo: no ARP flood captured toward $OSAKA_DT2M (RT3 flood path not exercised)"
 fi
-rm -f "$fcap"
+rm -f "$fcap" "$ferr" "$flog"
 
 # --- 4. The EVPN binding made over the API survives a daemon restart --------
 echo ""

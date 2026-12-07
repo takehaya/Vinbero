@@ -46,7 +46,12 @@ header.
    far bridge — BGP-learned RT2 actually drives the L2 forwarding path.
 3. **BUM flood.** The customer hosts carry no static ARP: the ARP broadcast is
    flooded over the EVPN toward each peer's End.DT2M SID and resolved
-   dynamically, after which unicast follows over RT2.
+   dynamically, after which unicast follows over RT2. To see the flood
+   itself, ce-tokyo drops its entry for ce-osaka with busybox `ip neigh flush`
+   right before each of three pings, so each ping starts with a broadcast ARP
+   request, and core must capture one encapsulated toward pe-osaka's End.DT2M
+   SID. The capture must have opened before the pings and still be running
+   after them.
 4. **Binding and locator across a restart.** pe-osaka's `vbctl vrf-bgp bind`
    and `vbctl locator create` are not repeated after its vinberod restarts:
    the binding and LOC1 (the source locator) come back from the state file,
