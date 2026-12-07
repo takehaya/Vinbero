@@ -117,6 +117,200 @@ class SentinelTests(unittest.TestCase):
             self.assertIsNone(got['moves'][0]['latency_us'])
             self.assertEqual(got['moves'][1]['old_after_first_new'], 1)
 
+    def test_a_move_onto_a_path_already_taken_is_unmeasurable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # A third move, back to PE B, while the move to PE A never took
+            # effect: traffic stays on PE B from 1.02 ms on.
+            with (root / 'events.jsonl').open('a') as stream:
+                stream.write(json.dumps({'kind': 'sentinel', 'tag': 3, 'prefix': check.PREFIX, 'sid': check.SID_B,
+                                         'start_ns': 2_100_000, 'end_ns': 2_100_500}) + '\n')
+            sent = [l.split(',') for l in (root / 'sent.csv').read_text().splitlines()[1:]]
+            pea = ['seq,tag,endpoint,recv_unix_ns'] + [f'{s},1,pe-a,{int(t) + 5000}' for s, _tag, t in sent if int(t) < 1_020_000]
+            peb = ['seq,tag,endpoint,recv_unix_ns'] + [f'{s},1,pe-b,{int(t) + 5000}' for s, _tag, t in sent if int(t) >= 1_020_000]
+            (root / 'pea.csv').write_text('\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('\n'.join(peb) + '\n')
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            first, second, third = got['moves']
+            self.assertTrue(first['measurable'] and second['measurable'])
+            self.assertEqual(first['latency_us'], 25.0)
+            self.assertIsNone(second['latency_us'], 'the move to PE A never took effect')
+            self.assertFalse(third['measurable'], 'after a move that never took effect, arrivals cannot be attributed')
+            self.assertIsNone(third['latency_us'])
+            self.assertEqual((got['sentinel_undetected'], got['sentinel_unmeasurable']), (1, 1))
+            self.assertIsNone(got['sentinel_latency_max_us'])
+
+    def test_a_late_version_is_not_credited_to_a_later_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # Four moves (B, A, B, A at 1.0, 2.0, 3.0, 4.0 ms); versions are
+            # applied in order but late: B at 1.02 ms, A only at 3.2 ms (move
+            # 1 misses its window), B at 3.5 ms, A at 4.1 ms. Move 2 (to B at
+            # 3.0 ms) would otherwise be credited with traffic that never left
+            # PE B; after the undetected move nothing can be attributed.
+            events = [json.loads(l) for l in (root / 'events.jsonl').read_text().splitlines()]
+            events += [{'kind': 'sentinel', 'tag': 3, 'prefix': check.PREFIX, 'sid': check.SID_B, 'start_ns': 3_000_000},
+                       {'kind': 'sentinel', 'tag': 4, 'prefix': check.PREFIX, 'sid': check.SID_A, 'start_ns': 4_000_000}]
+            (root / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+            switches = [(1_020_000, 'pe-b'), (3_200_000, 'pe-a'), (3_500_000, 'pe-b'), (4_100_000, 'pe-a')]
+            sent, pea, peb = [], [], []
+            for seq in range(460):
+                t = 900_000 + seq * STEP
+                sent.append(f'{seq},1,{t}')
+                where = 'pe-a'
+                for at, endpoint in switches:
+                    if t >= at:
+                        where = endpoint
+                (pea if where == 'pe-a' else peb).append(f'{seq},1,{where},{t + 5000}')
+            (root / 'sent.csv').write_text('seq,tag,sent_unix_ns\n' + '\n'.join(sent) + '\n')
+            (root / 'pea.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(peb) + '\n')
+            (root / 'sender-schedule.json').write_text(json.dumps({'rate': 100000, 'start_unix_ns': 900_000, 'duration_ns': 4_600_000,
+                                                                  'requested_start_unix_ns': 900_000}))
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            self.assertEqual([m['measurable'] for m in got['moves']], [True, True, False, False])
+            self.assertEqual([m['latency_us'] for m in got['moves']], [25.0, None, None, None])
+            self.assertEqual((got['sentinel_undetected'], got['sentinel_unmeasurable']), (1, 2))
+
+    def test_an_in_flight_probe_does_not_credit_the_next_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # Three moves (B, A, B at 1.0, 2.0, 3.0 ms). A lands at 2.985 ms,
+            # so move 1 is detected; the probe sent at 2.980 ms still took the
+            # B path and arrives after the next move (3.001 ms). B is only
+            # applied at 3.5 ms: move 2 must not get 1 µs from that probe.
+            events = [json.loads(l) for l in (root / 'events.jsonl').read_text().splitlines()]
+            events.append({'kind': 'sentinel', 'tag': 3, 'prefix': check.PREFIX, 'sid': check.SID_B, 'start_ns': 3_000_000})
+            (root / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+            switches = [(1_020_000, 'pe-b'), (2_985_000, 'pe-a'), (3_500_000, 'pe-b')]
+            sent, pea, peb = [], [], []
+            for seq in range(360):
+                t = 900_000 + seq * STEP
+                sent.append(f'{seq},1,{t}')
+                where = 'pe-a'
+                for at, endpoint in switches:
+                    if t >= at:
+                        where = endpoint
+                delay = 21_000 if t == 2_980_000 else 5_000
+                (pea if where == 'pe-a' else peb).append(f'{seq},1,{where},{t + delay}')
+            (root / 'sent.csv').write_text('seq,tag,sent_unix_ns\n' + '\n'.join(sent) + '\n')
+            (root / 'pea.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(peb) + '\n')
+            (root / 'sender-schedule.json').write_text(json.dumps({'rate': 100000, 'start_unix_ns': 900_000, 'duration_ns': 3_600_000,
+                                                                  'requested_start_unix_ns': 900_000}))
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            self.assertEqual(got['moves'][1]['latency_us'], 995.0)
+            self.assertEqual(got['moves'][2]['latency_us'], 505.0, 'move 2 converges when B lands at 3.5 ms')
+
+    def test_a_move_seen_only_after_the_next_one_ends_attribution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # Three moves (B, A, B at 1.0, 2.0, 3.0 ms). A lands at 2.0 ms +
+            # 990 µs; the probe sent at 2.990 ms reaches A only at 3.002 ms,
+            # after move 2 started. Move 1 is late, and move 2 is unmeasurable.
+            events = [json.loads(l) for l in (root / 'events.jsonl').read_text().splitlines()]
+            events.append({'kind': 'sentinel', 'tag': 3, 'prefix': check.PREFIX, 'sid': check.SID_B, 'start_ns': 3_000_000})
+            (root / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+            switches = [(1_020_000, 'pe-b'), (2_990_000, 'pe-a'), (3_030_000, 'pe-b')]
+            sent, pea, peb = [], [], []
+            for seq in range(360):
+                t = 900_000 + seq * STEP
+                sent.append(f'{seq},1,{t}')
+                where = 'pe-a'
+                for at, endpoint in switches:
+                    if t >= at:
+                        where = endpoint
+                delay = 12_000 if t == 2_990_000 else 5_000
+                (pea if where == 'pe-a' else peb).append(f'{seq},1,{where},{t + delay}')
+            (root / 'sent.csv').write_text('seq,tag,sent_unix_ns\n' + '\n'.join(sent) + '\n')
+            (root / 'pea.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(peb) + '\n')
+            (root / 'sender-schedule.json').write_text(json.dumps({'rate': 100000, 'start_unix_ns': 900_000, 'duration_ns': 3_600_000,
+                                                                  'requested_start_unix_ns': 900_000}))
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            late = got['moves'][1]
+            self.assertTrue(late['converged_after_next_move'])
+            self.assertIsNone(late['latency_us'], 'a move seen after the next one did not take effect in its window')
+            self.assertEqual(late['late_latency_us'], 1002.0)
+            self.assertFalse(got['moves'][2]['measurable'])
+            self.assertEqual((got['sentinel_undetected'], got['sentinel_unmeasurable']), (1, 1))
+            self.assertIsNone(got['sentinel_latency_max_us'], 'the cell fails')
+
+    def test_a_late_started_move_cannot_pass_by_converging_after_the_next(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # Move 1 (to A) starts 0.4 ms late at 2.4 ms, the next at 3.0 ms:
+            # its window is 0.6 ms. A lands at 3.1 ms, 0.7 ms after the move
+            # but after the next move: below a 0.9 ms limit, yet not in time.
+            events = [json.loads(l) for l in (root / 'events.jsonl').read_text().splitlines()]
+            for e in events:
+                if e.get('tag') == 2:
+                    e['start_ns'] = 2_400_000
+            events.append({'kind': 'sentinel', 'tag': 3, 'prefix': check.PREFIX, 'sid': check.SID_B, 'start_ns': 3_000_000})
+            (root / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+            switches = [(1_020_000, 'pe-b'), (2_990_000, 'pe-a'), (3_500_000, 'pe-b')]
+            sent, pea, peb = [], [], []
+            for seq in range(360):
+                t = 900_000 + seq * STEP
+                sent.append(f'{seq},1,{t}')
+                where = 'pe-a'
+                for at, endpoint in switches:
+                    if t >= at:
+                        where = endpoint
+                delay = 110_000 if t == 2_990_000 else 5_000
+                (pea if where == 'pe-a' else peb).append(f'{seq},1,{where},{t + delay}')
+            (root / 'sent.csv').write_text('seq,tag,sent_unix_ns\n' + '\n'.join(sent) + '\n')
+            (root / 'pea.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(peb) + '\n')
+            (root / 'sender-schedule.json').write_text(json.dumps({'rate': 100000, 'start_unix_ns': 900_000, 'duration_ns': 3_600_000,
+                                                                  'requested_start_unix_ns': 900_000}))
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            self.assertIsNone(got['moves'][1]['latency_us'])
+            self.assertEqual(got['moves'][1]['late_latency_us'], 700.0)
+            self.assertIsNone(got['sentinel_latency_max_us'])
+
+    def test_a_duplicate_of_the_showing_probe_does_not_show_the_next_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # The probe that shows move 0 (sent 1.020 ms, at PE B) is also
+            # delivered to PE A at 2.001 ms, after move 1 to PE A started;
+            # A never takes effect, so move 1 must stay undetected.
+            sent = [l.split(',') for l in (root / 'sent.csv').read_text().splitlines()[1:]]
+            pea = ['seq,tag,endpoint,recv_unix_ns'] + [f'{s},1,pe-a,{int(t) + 5000}' for s, _tag, t in sent if int(t) < 1_020_000]
+            peb = ['seq,tag,endpoint,recv_unix_ns'] + [f'{s},1,pe-b,{int(t) + 5000}' for s, _tag, t in sent if int(t) >= 1_020_000]
+            shown = next(s for s, _tag, t in sent if int(t) == 1_020_000)
+            pea.append(f'{shown},1,pe-a,2001000')
+            (root / 'pea.csv').write_text('\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('\n'.join(peb) + '\n')
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            self.assertEqual(got['moves'][0]['latency_us'], 25.0)
+            self.assertIsNone(got['moves'][1]['latency_us'], 'the duplicate of the probe that showed move 0 does not show move 1')
+
+    def test_the_last_move_is_not_late_without_a_next_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # The last move (to A at 2.0 ms) is seen at PE A only through the
+            # last probe, which arrives after the sender stopped.
+            sent = [l.split(',') for l in (root / 'sent.csv').read_text().splitlines()[1:]]
+            last = sent[-1]
+            pea = [l for l in (root / 'pea.csv').read_text().splitlines() if l.startswith('seq') or int(l.split(',')[3]) < 2_000_000]
+            peb = [l for l in (root / 'peb.csv').read_text().splitlines() if l.startswith('seq') or int(l.split(',')[3]) < 2_000_000]
+            peb += [f'{s},1,pe-b,{int(t) + 5000}' for s, _tag, t in sent[:-1] if int(t) >= 2_000_000]
+            pea.append(f'{last[0]},1,pe-a,{int(last[2]) + 5000}')
+            (root / 'pea.csv').write_text('\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('\n'.join(peb) + '\n')
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            final = got['moves'][-1]
+            self.assertFalse(final['converged_after_next_move'])
+            self.assertEqual(final['latency_us'], (int(last[2]) + 5000 - 2_000_000) / 1000)
+
     def test_corrupt_capture_is_an_instrument_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -236,7 +430,7 @@ class NotReadyTests(unittest.TestCase):
             self.assertIsNone(v['burst_us'])
             self.assertEqual(v['quality_flags'], '', 'an arm result, not an invalid cell')
             for field in check.LADDER_FIELDS[2:]:
-                self.assertIn(field, v.keys() | {'sentinel_moves', 'sentinel_latency_max_us', 'sentinel_lost', 'old_after_first_new',
+                self.assertIn(field, v.keys() | {'sentinel_moves', 'sentinel_unmeasurable', 'sentinel_latency_max_us', 'sentinel_lost', 'old_after_first_new',
                                                  'other_endpoint', 'sentinel_misdelivered', 'plugin_dropped', 'plugin_snapshots',
                                                  'cpu_s', 'cpu_per_1k_s', 'probes_sent', 'probes_received'})
 

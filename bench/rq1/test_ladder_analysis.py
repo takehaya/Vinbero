@@ -19,6 +19,8 @@ class ThresholdTests(unittest.TestCase):
     def test_example_is_valid_and_typos_are_refused(self):
         analysis.validate_thresholds(EXAMPLE)
         for edit in (lambda t: t['cell'].update(drain_ms=100), lambda t: t['cell'].update(final_ok=1),
+                     lambda t: t['cell'].update(sentinel_latency_max_us=1_000_000),
+                     lambda t: t['cell'].pop('sentinel_latency_max_us'),
                      lambda t: t['cell'].update(sentinel_misdelivered=0), lambda t: t['cell'].update(cpu_per_1k_s=1),
                      lambda t: t['cell'].update(drain_us=-1), lambda t: t['r_star'].update(min_pass_fraction=1.5),
                      lambda t: t['r_star'].pop('min_valid_blocks'), lambda t: t['burst'].update(min_passing=0),
@@ -27,6 +29,11 @@ class ThresholdTests(unittest.TestCase):
             edit(bad)
             with self.assertRaises(ValueError):
                 analysis.validate_thresholds(bad)
+
+    def test_an_undetected_move_fails_the_cell(self):
+        row = dict(sentinel_latency_max_us=None, sentinel_lost=0, old_after_first_new=0, other_endpoint=0,
+                   drain_us=500, drain_applicable=True, final_ok=True)
+        self.assertEqual(analysis.unmet(row, EXAMPLE['cell']), ['sentinel_latency_max_us'])
 
     def test_unmet_limits(self):
         row = dict(sentinel_latency_max_us=900, sentinel_lost=0, old_after_first_new=0, other_endpoint=0,
@@ -71,6 +78,21 @@ class PooledTests(unittest.TestCase):
         self.assertEqual(got['undetected'], 10)
         self.assertIsNone(got['latency_p99_us'], 'an undetected move is infinitely late')
         self.assertIn('latency_median_ci95_us', got)
+
+
+class MeasurableTests(unittest.TestCase):
+    def test_only_measurable_moves_reach_the_pooled_statistics(self):
+        moves = [{'measurable': True, 'latency_us': 40.0}, {'measurable': True, 'latency_us': None},
+                 {'measurable': False, 'latency_us': None}, {'measurable': False, 'latency_us': None}]
+        self.assertEqual(analysis.measured_latencies(moves), [40.0, None])
+        rows = [dict(phase='measure', state='complete', level='r100', valid=True, passed=False, unmet=['sentinel_latency_max_us'],
+                     initial_ok=True, latencies=[40.0, None], sentinel_unmeasurable=2, sentinel_lost=0, old_after_first_new=0,
+                     other_endpoint=0, sentinel_misdelivered=0, drain_us=None, cpu_s=1.0, cpu_per_1k_s=None)]
+        item = analysis.summarize_cell(rows, EXAMPLE, 1, 20)
+        self.assertEqual(item['sentinel_unmeasurable'], 2)
+        self.assertEqual((item['sentinel']['events'], item['sentinel']['undetected']), (2, 1))
+        empty = analysis.summarize_cell([dict(rows[0], initial_ok=False, latencies=[])], EXAMPLE, 1, 20)
+        self.assertEqual(empty['sentinel'], {}, 'a cell without a ready trial reports no latency at all')
 
 
 class ScheduleTests(unittest.TestCase):

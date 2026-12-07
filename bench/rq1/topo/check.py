@@ -32,7 +32,7 @@ MODES = ("builtin", "builtin-idle", "cplane", "cplane-native", "relay", "direct"
 GROUP_MODES = ("builtin", "builtin-idle")
 # results.csv of a ladder trial; analysis.py recomputes every column from the raw records.
 LADDER_FIELDS = ("trial", "mode", "load_rate", "load_burst", "prefixes", "updates_ok", "updates_skipped",
-                 "sentinel_skipped", "initial_ok", "sentinel_moves", "sentinel_latency_max_us", "sentinel_lost",
+                 "sentinel_skipped", "initial_ok", "sentinel_moves", "sentinel_unmeasurable", "sentinel_latency_max_us", "sentinel_lost",
                  "old_after_first_new", "other_endpoint", "sentinel_misdelivered", "drain_us", "burst_us",
                  "final_ok", "plugin_dropped", "plugin_snapshots", "cpu_s", "cpu_per_1k_s", "probes_sent",
                  "probes_received", "quality_flags")
@@ -351,7 +351,7 @@ class ProbeIndex:
         self.at_endpoint = {}
         for seq, where in arrivals.items():
             for endpoint, at in where.items():
-                self.at_endpoint.setdefault(endpoint, []).append((at, sent[seq][0]))
+                self.at_endpoint.setdefault(endpoint, []).append((at, sent[seq][0], seq))
         for values in self.at_endpoint.values():
             values.sort()
 
@@ -359,24 +359,33 @@ class ProbeIndex:
         lo, hi = bisect.bisect_left(self.send_times, start), bisect.bisect_left(self.send_times, until)
         return [seq for _t, seq in self.by_send[lo:hi]]
 
-    def first_arrival(self, endpoint, at, sent_floor, sent_ceiling):
+    def first_arrival(self, endpoint, at, sent_floor, sent_ceiling, exclude=None):
+        """(receive time, send time, seq) of the first arrival at endpoint
+        from at on, of a probe other than exclude sent in [sent_floor,
+        sent_ceiling); None without one."""
         values = self.at_endpoint.get(endpoint, [])
-        for recv, sent_at in values[bisect.bisect_left(values, (at, -1)):]:
-            if sent_floor <= sent_at < sent_ceiling:
-                return recv
+        for recv, sent_at, seq in values[bisect.bisect_left(values, (at, -1, -1)):]:
+            if sent_floor <= sent_at < sent_ceiling and seq != exclude:
+                return recv, sent_at, seq
         return None
 
 
-def move_metrics(index, moves, index_, arrivals, end_ns):
+def move_metrics(index, moves, index_, arrivals, end_ns, measurable=True, sent_floor=0, exclude=None):
     at, sid = moves[index]
     new = ENDPOINTS[sid]
     old = ENDPOINTS[moves[index - 1][1]] if index else "pe-a"
     until = moves[index + 1][0] if index + 1 < len(moves) else end_ns
     # The first arrival on the new path after the move. Probes sent before
     # the move but still in flight count, as in the single-move trial; a
-    # probe sent before the previous move, or after the next one, belongs to
-    # another transition, so a move that never converged stays undetected.
-    first_new = index_.first_arrival(new, at, moves[index - 1][0] if index else 0, until)
+    # probe sent before sent_floor (the probe that showed the previous move
+    # in effect), or after the next move, belongs to another transition, so a
+    # move that never converged stays undetected.
+    first = index_.first_arrival(new, at, sent_floor, until, exclude)
+    first_new, first_sent, first_seq = first if first else (None, None, None)
+    # Seen only after the next move started: the move did not take effect
+    # within its own window, so it counts as undetected. The late latency is
+    # kept for reporting.
+    late = first_new is not None and first_new >= until and index + 1 < len(moves)
     window = index_.sent_between(at, until)
     lost = misdelivered = old_after = other = 0
     for seq in window:
@@ -390,9 +399,11 @@ def move_metrics(index, moves, index_, arrivals, end_ns):
                 misdelivered += 1
             else:
                 old_after += 1
-    return {"index": index, "at_ns": at, "old": old, "new": new, "sent": len(window),
-            "latency_us": (first_new - at) / 1000 if first_new is not None else None,
-            "converged_after_next_move": first_new is not None and first_new >= until,
+    return {"index": index, "at_ns": at, "old": old, "new": new, "sent": len(window), "measurable": measurable,
+            "first_new_sent_ns": first_sent, "first_new_seq": first_seq,
+            "latency_us": (first_new - at) / 1000 if first_new is not None and measurable and not late else None,
+            "late_latency_us": (first_new - at) / 1000 if late and measurable else None,
+            "converged_after_next_move": late,
             "lost": lost, "misdelivered": misdelivered, "old_after_first_new": old_after, "other_endpoint": other}
 
 
@@ -425,7 +436,9 @@ def sentinel_metrics(trial, events):
     """Per-move convergence of the sentinel and totals over the trial.
 
     A move's latency runs from the start of the sentinel's advertise call to
-    the first probe on the new endpoint. lost counts probes sent after the
+    the first probe on the new endpoint. The moves after the first one that
+    did not take effect within its window are unmeasurable: they have no
+    latency and do not count as undetected. lost counts probes sent after the
     move, before the next one, that reached no endpoint; old_after_first_new
     those that reached the old endpoint after the new one had been seen;
     other_endpoint those that reached an endpoint that was neither."""
@@ -435,18 +448,37 @@ def sentinel_metrics(trial, events):
     sent, arrivals, duplicates, negatives = probe_records(trial)
     end_ns = max(t for t, _tag in sent.values()) + 1
     index = ProbeIndex(sent, arrivals)
-    per_move = [move_metrics(i, moves, index, arrivals, end_ns) for i in range(len(moves))]
+    # The sentinel alternates between two SIDs, so an arrival on a PE says
+    # which of them is installed, not which version. While every move takes
+    # effect within its own window the versions are applied in order and
+    # each first arrival belongs to its move. After a move that did not, a
+    # later arrival on the same PE may come from that late version instead:
+    # the rest of the cell is unmeasurable (no latency, not undetected), and
+    # the cell already fails through the undetected move.
+    # A probe sent before the one that first showed a move in effect may
+    # still have taken the older path, so the next move only counts arrivals
+    # of probes sent after it.
+    per_move, measurable, floor, shown_by = [], True, 0, None
+    for i in range(len(moves)):
+        move = move_metrics(i, moves, index, arrivals, end_ns, measurable, floor, shown_by)
+        per_move.append(move)
+        measurable = measurable and move["latency_us"] is not None
+        floor = max(moves[i][0], move["first_new_sent_ns"] or 0)
+        # The probe that showed this move in effect cannot also show the
+        # next one, even as a duplicate delivered to the other PE.
+        shown_by = move["first_new_seq"]
     before = [seq for seq, (t, _tag) in sent.items() if t < moves[0][0]]
     initial_other = sum(any(e != "pe-a" for e in arrivals.get(seq, {})) for seq in before)
     if not any("pe-a" in arrivals.get(seq, {}) for seq in before):
         raise ValueError("initial traffic never reached pe-a")
-    latencies = [m["latency_us"] for m in per_move]
+    latencies = [m["latency_us"] for m in per_move if m["measurable"]]
     detected = [v for v in latencies if v is not None]
     quality, flags = probe_quality(trial, sent, arrivals, negatives)
     received = len(arrivals)
     return {
         "sentinel_moves": len(per_move),
-        "sentinel_undetected": len(per_move) - len(detected),
+        "sentinel_unmeasurable": len(per_move) - len(latencies),
+        "sentinel_undetected": len(latencies) - len(detected),
         "sentinel_latency_max_us": max(latencies) if len(detected) == len(latencies) else None,
         "sentinel_latency_median_us": statistics.median(detected) if detected else None,
         "sentinel_lost": sum(m["lost"] for m in per_move),

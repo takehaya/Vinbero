@@ -268,7 +268,18 @@ row from the raw records alone:
   the first new arrival (reported, not judged); `old_after_first_new`, those
   that reached the old PE after it; and `other_endpoint`, deliveries to a PE
   that was neither (including the new PE before the first move). Deliveries to
-  an unexpected PE are counted, not treated as invalid captures.
+  an unexpected PE are counted, not treated as invalid captures. The sentinel
+  alternates between two SIDs, so an arrival names the PE, not the version:
+  once a move has not taken effect within its own window (a probe sent and
+  received before the next move reached the new PE), a later arrival may
+  come from that late version, and the remaining moves of the cell are
+  unmeasurable (`sentinel_unmeasurable`; no latency, not undetected). The cell
+  fails through the undetected move, which counts as infinitely late in the
+  pooled statistics. A move also counts only arrivals of probes sent after the
+  probe that showed the previous move in effect, since earlier ones may still
+  have taken the older path. A move first seen after the next move started did
+  not take effect within its window: it counts as undetected, and its late
+  latency is kept as `late_latency_us`.
 - `drain_us`: the first `rq1mapwatch` sweep that matched every expected entry,
   minus the start of the last successful load update. `burst_us` uses the
   start of the first update instead. The resolution is the sweep interval or
@@ -316,7 +327,10 @@ rule; `ladder-thresholds.example.json` shows the format with example values:
 
 - `cell`: limits a valid rate cell must meet: a number is a maximum, a boolean
   must match. A metric that is missing fails, except the drain of a cell
-  without load updates. The limits may name `sentinel_latency_max_us`,
+  without load updates. `sentinel_latency_max_us` is required, since it is what
+  fails a cell whose sentinel move never took effect, and must stay below the
+  1 s move interval, the range in which a move's latency belongs to its own
+  advertisement. The limits may name `sentinel_latency_max_us`,
   `sentinel_lost`, `old_after_first_new`, `other_endpoint`, `drain_us`,
   `burst_us`, `final_ok` and `initial_ok`; `sentinel_misdelivered` and the CPU
   cost are reported only.
@@ -331,9 +345,10 @@ rule; `ladder-thresholds.example.json` shows the format with example values:
 `analysis.py` validates every trial from its raw records and writes
 `trials.csv`, `summary.json` and `report.md`. Per mode and rate it reports the
 valid, invalid and passing blocks (with a Wilson interval), the unmet limits,
-the sentinel latency median and p99 over every move of every valid block
-(nearest rank; with fewer than 100 moves only the maximum, marked
-`n_below_min`; an undetected move counts as infinitely late), the drain, burst
+the sentinel latency median and p99 over every measurable move of every valid
+block (nearest rank; with fewer than 100 moves only the maximum, marked
+`n_below_min`; an undetected move counts as infinitely late) with the number of
+unmeasurable moves beside them, the drain, burst
 and CPU medians, and block-bootstrap 95% intervals from 10 blocks on.
 `--criteria-ref` is copied into every `run.json`.
 
