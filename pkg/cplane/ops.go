@@ -1176,21 +1176,6 @@ func (p *PluginOps) retire() {
 	p.pending = nil
 }
 
-// PruneOutOfScope removes state this owner's capabilities or scope no longer
-// cover, and reports how much it removed. Revoking a capability must retract its
-// state here: the replacement guest cannot declare even an empty set of that kind.
-//
-// Narrowing a scope also needs host intervention. The apply path refuses a
-// declaration naming anything outside the scope, and refuses it whole -- so
-// a plugin that goes on declaring
-// what it declared before the change never reconciles, and what it wrote
-// under the wider scope stays installed. Withdrawing that here is what
-// makes the narrowing mean something immediately, rather than at the mercy
-// of a plugin that may never be updated.
-//
-// It is expressed as a reconcile of the subset that is still allowed,
-// because that is the operation the sets already implement: what is not
-// declared is pruned.
 func (p *PluginOps) pruneOutOfScopeHeadendsLocked() (int, error) {
 	var (
 		removed  int
@@ -1248,6 +1233,21 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 	return removed + res.Pruned, false, err
 }
 
+// PruneOutOfScope removes state this owner's capabilities or scope no longer
+// cover, and reports how much it removed. Revoking a capability must retract its
+// state here: the replacement guest cannot declare even an empty set of that kind.
+//
+// Narrowing a scope also needs host intervention. The apply path refuses a
+// declaration naming anything outside the scope, and refuses it whole -- so
+// a plugin that goes on declaring
+// what it declared before the change never reconciles, and what it wrote
+// under the wider scope stays installed. Withdrawing that here is what
+// makes the narrowing mean something immediately, rather than at the mercy
+// of a plugin that may never be updated.
+//
+// It is expressed as a reconcile of the subset that is still allowed,
+// because that is the operation the sets already implement: what is not
+// declared is pruned.
 func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	if p.strictInputs {
 		if err := p.Flush(); err != nil {

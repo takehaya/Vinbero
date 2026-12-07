@@ -16,19 +16,7 @@
 #include "core/srv6_fib.h"
 
 // ========== End.M.GTP6.D: GTP-U/IPv6 → SRv6 (RFC 9433) ==========
-//
-// Receives: [Eth][IPv6(DA=SID)][SRH][UDP:2152][GTP-U(+ext)][Inner IP]
-// Produces: [Eth][IPv6(DA=next SID)][SRH(SL--)][Inner IP]
-//
-// The SRv6 packet carries GTP-U payload. This endpoint:
-// 1. Verifies SL > 0 and the payload is GTP-U
-// 2. Extracts TEID/QFI from GTP-U headers
-// 3. Strips UDP + GTP-U portion, advances SRv6 (decrement SL, update DA)
-// 4. Encodes Args.Mob.Session into the next SID
-// 5. FIB lookup + redirect
-//
-// Note: This function processes the GTP-U tunnel carried WITHIN the SRv6 packet,
-// NOT a GTP-U outer tunnel. The SRH nexthdr must be IPPROTO_UDP (17).
+
 // Tiered fixed-size memcpy lengths for ETH(14)+IPv6(40)+SRH:
 // 1seg=78, 2seg=94, 3seg=110, 4seg=126.
 enum {
@@ -157,6 +145,18 @@ static __always_inline int gtp6d_restore_outer_headers(
     return 0;
 }
 
+// Receives: [Eth][IPv6(DA=SID)][SRH][UDP:2152][GTP-U(+ext)][Inner IP]
+// Produces: [Eth][IPv6(DA=next SID)][SRH(SL--)][Inner IP]
+//
+// The SRv6 packet carries GTP-U payload. This endpoint:
+// 1. Verifies SL > 0 and the payload is GTP-U
+// 2. Extracts TEID/QFI from GTP-U headers
+// 3. Strips UDP + GTP-U portion, advances SRv6 (decrement SL, update DA)
+// 4. Encodes Args.Mob.Session into the next SID
+// 5. FIB lookup + redirect
+//
+// Note: This function processes the GTP-U tunnel carried WITHIN the SRv6 packet,
+// NOT a GTP-U outer tunnel. The SRH nexthdr must be IPPROTO_UDP (17).
 static __always_inline int process_end_m_gtp6_d(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,

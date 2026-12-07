@@ -675,34 +675,6 @@ func subprogMapEntries(
 	return entries
 }
 
-// checkROWrites scans the program -- the entry body and every subprogram --
-// for stores whose target is a vinbero shared RO map, or whose target cannot
-// be statically resolved. The check is a no-op when roMaps is empty, for
-// back-compat with callers that don't yet supply the set (notably tests).
-//
-// Provenance is tracked per register: a store is attributed to the map its
-// destination pointer was loaded from, following LoadMapPtr, register MOVs,
-// map-lookup returns, and constant/register pointer arithmetic (p += off
-// still points into the same map's value, so laundering a write through an
-// offset does not erase the map identity). At each subprogram boundary,
-// R1..R5 start with direct call-site map names; an RO map wins disagreements.
-// Seed-derived identities stop at branch targets, and nested calls propagate
-// for at most the kernel's eight call frames.
-//
-// A resolved write to an RO map is flagged anywhere it occurs, so an
-// integrity-map write hidden in a noinline helper is caught, not only one in
-// the entry body. An unresolved store is flagged fail-closed in the entry
-// body (it cannot be proven to miss an integrity map) but not inside a
-// subprogram when its argument remains unresolved. The only added rejection
-// is an RO shared-map write through a directly passed, resolved pointer;
-// everything else accepted by this check remains accepted.
-//
-// Historically this scanned only the entry body: the epilogue body appended
-// after it stores to slot_stats_* through a map pointer passed as an argument,
-// which the tracker cannot resolve and would have flagged. That false positive
-// is now avoided by not flagging unresolved stores inside a subprogram, rather
-// than by stopping at the first one -- so a resolved integrity-map write in a
-// helper is no longer invisible.
 func checkStoreInstruction(
 	in asm.Instruction,
 	idx int,
@@ -783,6 +755,34 @@ func formatROViolations(specName string, violations []roViolation) error {
 	)
 }
 
+// checkROWrites scans the program -- the entry body and every subprogram --
+// for stores whose target is a vinbero shared RO map, or whose target cannot
+// be statically resolved. The check is a no-op when roMaps is empty, for
+// back-compat with callers that don't yet supply the set (notably tests).
+//
+// Provenance is tracked per register: a store is attributed to the map its
+// destination pointer was loaded from, following LoadMapPtr, register MOVs,
+// map-lookup returns, and constant/register pointer arithmetic (p += off
+// still points into the same map's value, so laundering a write through an
+// offset does not erase the map identity). At each subprogram boundary,
+// R1..R5 start with direct call-site map names; an RO map wins disagreements.
+// Seed-derived identities stop at branch targets, and nested calls propagate
+// for at most the kernel's eight call frames.
+//
+// A resolved write to an RO map is flagged anywhere it occurs, so an
+// integrity-map write hidden in a noinline helper is caught, not only one in
+// the entry body. An unresolved store is flagged fail-closed in the entry
+// body (it cannot be proven to miss an integrity map) but not inside a
+// subprogram when its argument remains unresolved. The only added rejection
+// is an RO shared-map write through a directly passed, resolved pointer;
+// everything else accepted by this check remains accepted.
+//
+// Historically this scanned only the entry body: the epilogue body appended
+// after it stores to slot_stats_* through a map pointer passed as an argument,
+// which the tracker cannot resolve and would have flagged. That false positive
+// is now avoided by not flagging unresolved stores inside a subprogram, rather
+// than by stopping at the first one -- so a resolved integrity-map write in a
+// helper is no longer invisible.
 func checkROWrites(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
 	if len(roMaps) == 0 {
 		return nil

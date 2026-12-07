@@ -168,20 +168,6 @@ func bindingFamiliesToProto(in map[bgp.Family]vrfbgp.FamilyPolicy) map[string]*v
 	return out
 }
 
-// commitBinding swaps the binding in the manager and re-drives the exporter
-// and EVPN coordinator. Every mutation RPC funnels through here so the
-// manager + exporter + EVPN state stays in lock-step. Caller must hold s.mu.
-//
-// A binding the config file does not declare is saved to the state file
-// before the manager holds it. A success means the binding is applied and
-// saved; an error means the bindings in the manager and in the state file
-// are unchanged, and so is the exporter unless the error says restoring it
-// failed. A VRF object the attempt created stays, like any VRF a binding
-// ensured.
-//
-// Normalize runs before the exporter reads ExportRTs and EVPN reads
-// Families: a caller that set only Families (or only the legacy lists)
-// would otherwise hand the exporter a half-populated binding.
 func (s *VrfBgpServer) applyExporterBinding(updated, prev vrfbgp.Binding, existed bool) (func(error) error, error) {
 	if s.exporter != nil {
 		if err := s.exporter.AddVRF(updated); err != nil {
@@ -245,6 +231,20 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 	}
 }
 
+// commitBinding swaps the binding in the manager and re-drives the exporter
+// and EVPN coordinator. Every mutation RPC funnels through here so the
+// manager + exporter + EVPN state stays in lock-step. Caller must hold s.mu.
+//
+// A binding the config file does not declare is saved to the state file
+// before the manager holds it. A success means the binding is applied and
+// saved; an error means the bindings in the manager and in the state file
+// are unchanged, and so is the exporter unless the error says restoring it
+// failed. A VRF object the attempt created stays, like any VRF a binding
+// ensured.
+//
+// Normalize runs before the exporter reads ExportRTs and EVPN reads
+// Families: a caller that set only Families (or only the legacy lists)
+// would otherwise hand the exporter a half-populated binding.
 func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 	if updated.VRFName == "" {
 		return vrfbgp.ErrEmptyVRFName

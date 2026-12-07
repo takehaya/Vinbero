@@ -4,28 +4,6 @@
 // Included from xdp_prog.c — not compiled standalone.
 // Depends on headend/srv6_encaps_l2.h (must be included before this file).
 
-// Look up the BD peer to encap towards, given the local L2 entry. Returns:
-//   non-NULL  -> encap with this headend_entry (caller does the tail-call)
-//   NULL      -> no BD encap was selected; *out_action carries the action
-//                the caller should bubble up (-1 means "no BD; fall through
-//                to the no-BD path", XDP_PASS means "leave to kernel").
-//
-// FDB src learning, broadcast/multicast BUM meta, and missing-FDB BUM meta
-// (or, for an xdp-mode BD, the devmap flood and the local unicast redirect)
-// are all handled here so the caller stays simple. Keeping the bpf_tail_call
-// out of this helper is intentional and enforced as an invariant: any second
-// lexical bpf_tail_call site into headend_l2_progs in the same translation
-// unit causes the kernel to silently drop the redirected frame on the first
-// callsite, even when that branch is dead code at runtime.
-//
-// Repro (kernel 6.x, observed 2026-05): two lexical bpf_tail_call sites in
-// xdp_main.c targeting the same PROG_ARRAY (headend_l2_progs) cause the
-// first site's XDP_REDIRECT (set by the target program's bpf_redirect()
-// call) to be silently dropped. The xdp:xdp_redirect{_err,_map_err}
-// tracepoints do not fire. Collapsing all callers to a single inline
-// bpf_tail_call instruction in try_l2_headend below restores delivery.
-// Root cause is not yet pinned down — verifier register-state merge / JIT
-// dispatch / per-CPU bpf_redirect_info aliasing are all suspects.
 static __always_inline void fdb_learn_source(
     struct xdp_md *ctx,
     struct ethhdr *eth,
@@ -73,6 +51,28 @@ static __always_inline int fdb_flood_from_ac(
     return bum_mark_for_tc(ctx, bum_mode, vlan_id);
 }
 
+// Look up the BD peer to encap towards, given the local L2 entry. Returns:
+//   non-NULL  -> encap with this headend_entry (caller does the tail-call)
+//   NULL      -> no BD encap was selected; *out_action carries the action
+//                the caller should bubble up (-1 means "no BD; fall through
+//                to the no-BD path", XDP_PASS means "leave to kernel").
+//
+// FDB src learning, broadcast/multicast BUM meta, and missing-FDB BUM meta
+// (or, for an xdp-mode BD, the devmap flood and the local unicast redirect)
+// are all handled here so the caller stays simple. Keeping the bpf_tail_call
+// out of this helper is intentional and enforced as an invariant: any second
+// lexical bpf_tail_call site into headend_l2_progs in the same translation
+// unit causes the kernel to silently drop the redirected frame on the first
+// callsite, even when that branch is dead code at runtime.
+//
+// Repro (kernel 6.x, observed 2026-05): two lexical bpf_tail_call sites in
+// xdp_main.c targeting the same PROG_ARRAY (headend_l2_progs) cause the
+// first site's XDP_REDIRECT (set by the target program's bpf_redirect()
+// call) to be silently dropped. The xdp:xdp_redirect{_err,_map_err}
+// tracepoints do not fire. Collapsing all callers to a single inline
+// bpf_tail_call instruction in try_l2_headend below restores delivery.
+// Root cause is not yet pinned down — verifier register-state merge / JIT
+// dispatch / per-CPU bpf_redirect_info aliasing are all suspects.
 static __always_inline struct headend_entry *try_bd_peer_lookup(
     struct xdp_md *ctx,
     struct headend_entry *l2_entry,
