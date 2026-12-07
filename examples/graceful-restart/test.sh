@@ -5,6 +5,7 @@
 # devices over and sweep what it kept within 10 s of starting; the service
 # SID PE1 encapsulates to must not change. The same SIGTERM restart without
 # graceful restart is run last, to show the probe does see an outage.
+# GRST_TERM_RESTARTS and GRST_KILL_RESTARTS change the number of restarts.
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -239,8 +240,8 @@ eventually "PE1 imported pod2's /32" headend_to 1 "$ip2"
 eventually "PE2 imported pod1's /32" headend_to 2 "$ip1"
 eventually "pod1 -> pod2 across the PEs" ping_once
 
-for n in 1 2 3; do restart_pe2 TERM "$n"; done
-for n in 1 2 3; do restart_pe2 KILL "$n"; done
+for ((n = 1; n <= ${GRST_TERM_RESTARTS:-3}; n++)); do restart_pe2 TERM "$n"; done
+for ((n = 1; n <= ${GRST_KILL_RESTARTS:-3}; n++)); do restart_pe2 KILL "$n"; done
 
 echo "--- the same restart without graceful restart"
 stop_pe 1

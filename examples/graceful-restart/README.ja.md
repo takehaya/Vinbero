@@ -11,7 +11,7 @@ pod1 (PE1) から pod2 (PE2) へ 2 ms ごとに ping を送りながら、PE2 �
 - PE1 の End-of-RIB を受けて、保っていた転送の状態の掃除を起動から 10 s 以内に終えた
 - PE1 の encap 先が、新しい exporter が引き継いだ PE2 の同じ End.DT4 の SID のまま
 
-再起動ごとに、送った ping と失われた ping、daemon の起動から掃除までの時間を `RESULT` の行に出します。最後に両 PE を graceful restart なしで起動し直し (pin に残った link を外します)、PE2 を SIGTERM でもう 1 回再起動します。このときは ping が失われることを確かめ、probe が停止を検出できることを示します。
+再起動ごとに、送った ping と失われた ping、daemon の起動から掃除までの時間を `RESULT` の行に出します。最後に両 PE を graceful restart なしで起動し直し (pin に残った link を外します)、PE2 を SIGTERM でもう 1 回再起動します。このときは ping が失われることを確かめ、probe が停止を検出できることを示します。`GRST_TERM_RESTARTS` と `GRST_KILL_RESTARTS` で graceful restart の回数を変えられます (既定はどちらも 3 回)。
 
 `host-local` は `$CNI_PLUGIN_DIR`、`/opt/cni/bin`、`/usr/lib/cni` の順に探します (Debian と Ubuntu では `apt install containernetworking-plugins`)。
 
