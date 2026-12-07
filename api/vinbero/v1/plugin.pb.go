@@ -1842,7 +1842,8 @@ type CplanePluginStat struct {
 	// declarations simply stop reflecting routes it never saw.
 	DroppedEvents uint64 `protobuf:"varint,4,opt,name=dropped_events,json=droppedEvents,proto3" json:"dropped_events,omitempty"`
 	// Restarts counts instances lost to a trap or an overrun budget since
-	// the last successful delivery.
+	// the last successful delivery or tick to an instance that had finished
+	// its replay.
 	Restarts uint32 `protobuf:"varint,5,opt,name=restarts,proto3" json:"restarts,omitempty"`
 	// Quarantined counts events the plugin asked the host to stop
 	// redelivering.
