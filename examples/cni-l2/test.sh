@@ -43,6 +43,7 @@ cleanup() {
     for node in "${!pids[@]}"; do kill -TERM "${pids[$node]}" 2>/dev/null || true; done
     for node in "${!pids[@]}"; do wait "${pids[$node]}" 2>/dev/null || true; done
     if ((rc != 0)); then
+        if [[ -e "$work/bgp-sockets.txt" ]]; then cat "$work/bgp-sockets.txt"; fi
         for log in "$work"/*.log; do echo "--- BGP peer events in $log"; grep -a 'Topic=Peer' "$log" || true; done
         for log in "$work"/*.log; do echo "--- $log"; tail -60 "$log"; done
     fi
@@ -71,7 +72,15 @@ pass() { print_success "$1"; PASS=$((PASS + 1)); }
 fail() { print_error "$1"; FAIL=$((FAIL + 1)); }
 check() { local d=$1; shift; if "$@" >/dev/null 2>&1; then pass "$d"; else fail "$d"; fi; }
 check_not() { local d=$1; shift; if "$@" >/dev/null 2>&1; then fail "$d"; else pass "$d"; fi; }
-eventually() { local d=$1; shift; if wait_for "$d" "$@"; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); fi; }
+eventually() { local d=$1; shift; if wait_for "$d" "$@"; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); bgp_sockets; fi; }
+bgp_sockets() {
+    local ns
+    [[ -e "$work/bgp-sockets.txt" ]] && return 0
+    for ns in "$PE1" "$PE2"; do
+        echo "--- BGP sockets in $ns at the first timeout"
+        ip netns exec "$ns" ss -tano '( sport = :179 or dport = :179 )' 2>&1 || true
+    done > "$work/bgp-sockets.txt"
+}
 
 # netconf <node> <tenant>: one subnet (10.200.0.0/16) shared across nodes with
 # per-node host-local ranges; tenant-l2b reuses tenant-l2's addresses in its
@@ -135,6 +144,10 @@ remote_mac() {
     ctl "cnil2-pe$1" --json fdb list | jq -e --arg m "$(echo "$2" | tr 'A-Z' 'a-z')" --argjson b "$3" \
         'any(.[]?; (.mac|ascii_downcase) == $m and .bd_id == $b and .is_remote)'
 }
+# has_bd_peer <node> <bd>: the PE has at least one remote BUM flood peer (RT3).
+has_bd_peer() {
+    ctl "cnil2-pe$1" --json bd-peer list --bd-id "$2" | jq -e 'length >= 1'
+}
 ping_from() { ip netns exec "$1" ping -c 2 -W 2 "$2"; }
 in_echos() {
     ip netns exec "$1" awk '/^Icmp:/ { if (!c) { for (i=1;i<=NF;i++) if ($i=="InEchos") c=i } else { print $c; exit } }' /proc/net/snmp
@@ -185,6 +198,8 @@ check "br-l2 has no IPv6 address" test -z "$(ip -n "$PE1" -o -6 addr show dev br
 
 eventually "PE2 learned pod1's MAC as remote" remote_mac 2 "$mac1" 100
 eventually "PE1 learned pod2's MAC as remote (silent pre-advertise)" remote_mac 1 "$mac2" 100
+eventually "PE1 installed PE2's BUM flood peer (bd 100)" has_bd_peer 1 100
+eventually "PE2 installed PE1's BUM flood peer (bd 100)" has_bd_peer 2 100
 check "pod1 -> pod2 across the PEs (ARP + ping over SRv6)" ping_from "$POD1" "$ip2"
 check "pod2 -> pod1b across the PEs" ping_from "$POD2" "$ip1b"
 check "pod1 -> pod1b on the same PE" ping_from "$POD1" "$ip1b"
@@ -223,6 +238,7 @@ done
 ping_from "$POD1" "$ip1b" >/dev/null 2>&1 || true
 ping_from "$POD1X" "$ip2x" >/dev/null 2>&1 || true
 check "pod1x's host veth is a member of br-l2b" in_vrf_bridge 1 "$(host_veth "$POD1X")" br-l2b
+eventually "PE2 imported pod1's new MAC into bd 100" remote_mac 2 02:00:00:00:be:ef 100
 eventually "PE2 imported pod1x's MAC into bd 200" remote_mac 2 02:00:00:00:be:ef 200
 check "pod2 -> $ip1 reaches tenant-l2's pod1 only, not pod1x" reaches_only "$POD2" "$ip1" "$POD1" "$POD1X"
 check "pod2x -> $ip1x reaches tenant-l2b's pod1x only, not pod1" reaches_only "$POD2X" "$ip1x" "$POD1X" "$POD1"
@@ -260,14 +276,22 @@ rm -f "$work/udp-open"
 udp_probe "$work/udp-open"
 check "negative control: with rp_filter off the probe is delivered" test -e "$work/udp-open"
 ip netns exec "$PE1" sysctl -qw net.ipv4.conf.br-l2.rp_filter=1
-# ND for the bridge: with disable_ipv6 the bridge has no link-local to answer.
+# ND for the bridge: with disable_ipv6 the bridge has no link-local to answer
+# (ff02::1 would be answered by the other pods on the bridge domain).
+brll1=$(python3 -c 'import ipaddress,sys; b=[int(x,16) for x in sys.argv[1].split(":")]; b[0]^=2; print(ipaddress.IPv6Address(bytes([0xfe,0x80,0,0,0,0,0,0,b[0],b[1],b[2],0xff,0xfe,b[3],b[4],b[5]])))' "$brmac1")
 check_not "ND for the bridge gets no reply (disable_ipv6)" \
-    ip netns exec "$POD1B" ping -6 -c1 -W2 "ff02::1%net1"
-# Negative control: re-enabling IPv6 gives the bridge a link-local.
+    ip netns exec "$POD1B" ping -6 -c1 -W2 "$brll1%net1"
+# Negative control: re-enabling IPv6 gives the bridge a link-local and it answers.
 ip netns exec "$PE1" sysctl -qw net.ipv6.conf.br-l2.disable_ipv6=0 || true
 eventually "negative control: with disable_ipv6 off the bridge gets a link-local" \
-    bash -c 'ip -n '"$PE1"' -o -6 addr show dev br-l2 scope link | grep -q inet6'
+    bash -c 'ip -n '"$PE1"' -o -6 addr show dev br-l2 scope link -tentative | grep -q inet6'
+brll_actual=$(ip -n "$PE1" -o -6 addr show dev br-l2 scope link | awk '{print $4}' | cut -d/ -f1 | head -n1)
+eventually "negative control: with disable_ipv6 off the bridge answers ND/ping6" \
+    ip netns exec "$POD1B" ping -6 -c1 -W2 "$brll_actual%net1"
 ip netns exec "$PE1" sysctl -qw net.ipv6.conf.br-l2.disable_ipv6=1
+ip -n "$POD1B" -6 neigh flush dev net1 2>/dev/null || true
+check_not "bridge stops answering once disable_ipv6=1 is restored" \
+    ip netns exec "$POD1B" ping -6 -c1 -W1 "$brll_actual%net1"
 check "pod-to-pod still works after the hardening checks" ping_from "$POD1" "$ip1b"
 
 echo "--- MTU at the boundary with DF set ---"
@@ -313,7 +337,7 @@ for d in "1 $POD1 tenant-l2" "1 $POD1B tenant-l2" "1 $PODS tenant-l2" "1 $POD1X 
     check "DEL $2" cni "$1" DEL "$2" "$3"
 done
 check "the bridge stays after the last pod (PE1)" ip -n "$PE1" link show br-l2
-check "CHECK after DEL fails" cni 1 CHECK "$POD1"
+check_not "CHECK after DEL fails" cni 1 CHECK "$POD1"
 
 echo "=========================================="
 echo "Passed: $PASS  Failed: $FAIL"

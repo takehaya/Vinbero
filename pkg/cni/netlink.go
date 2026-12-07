@@ -70,7 +70,7 @@ type Netops interface {
 	HardenBridge(bridge string) error
 	// CheckBridgeHardening verifies HardenBridge is in effect.
 	CheckBridgeHardening(bridge string) error
-	// AddStaticFDB adds a permanent static FDB entry for the pod MAC on the
+	// AddStaticFDB adds a static (non-aging, forwarding) FDB entry for the pod MAC on the
 	// host veth, so the pod's MAC is advertised as an EVPN RT2 even before
 	// the pod sends a frame. Idempotent.
 	AddStaticFDB(hostIf string, mac net.HardwareAddr) error

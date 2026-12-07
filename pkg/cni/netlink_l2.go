@@ -37,7 +37,7 @@ type sysctlSetting struct {
 	why      string
 }
 
-func bridgeHardening(bridge string) []sysctlSetting {
+func bridgeHardening() []sysctlSetting {
 	return []sysctlSetting{
 		{"/proc/sys/net/ipv6/conf/%s/disable_ipv6", "1", false,
 			"no IPv6 stack on the bridge (no link-local, no ND replies, no IPv6 forwarding from it)"},
@@ -70,7 +70,7 @@ func (kernelNetops) HardenBridge(bridge string) error {
 	if _, err := netlink.LinkByName(bridge); err != nil {
 		return fmt.Errorf("bridge %s: %w", bridge, err)
 	}
-	for _, s := range bridgeHardening(bridge) {
+	for _, s := range bridgeHardening() {
 		path := fmt.Sprintf(s.path, bridge)
 		if s.optional {
 			if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
@@ -88,7 +88,7 @@ func (kernelNetops) CheckBridgeHardening(bridge string) error {
 	if _, err := netlink.LinkByName(bridge); err != nil {
 		return fmt.Errorf("bridge %s: %w", bridge, err)
 	}
-	for _, s := range bridgeHardening(bridge) {
+	for _, s := range bridgeHardening() {
 		path := fmt.Sprintf(s.path, bridge)
 		got, err := readSysctl(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -182,9 +182,13 @@ func fdbNeigh(hostIf string, mac net.HardwareAddr) (*netlink.Neigh, netlink.Link
 		return nil, nil, err
 	}
 	return &netlink.Neigh{
-		LinkIndex:    l.Attrs().Index,
-		Family:       unix.AF_BRIDGE,
-		State:        netlink.NUD_PERMANENT,
+		LinkIndex: l.Attrs().Index,
+		Family:    unix.AF_BRIDGE,
+		// NUD_NOARP ("bridge fdb add ... master static"): non-aging forwarding
+		// entry (is_static=1, is_local=0). NUD_PERMANENT would set is_local=1,
+		// making the bridge deliver frames for podMAC to its own host stack
+		// instead of forwarding them out hostIf.
+		State:        netlink.NUD_NOARP,
 		Flags:        netlink.NTF_MASTER,
 		HardwareAddr: mac,
 	}, l, nil
@@ -196,7 +200,7 @@ func (kernelNetops) AddStaticFDB(hostIf string, mac net.HardwareAddr) error {
 		return err
 	}
 	// Replace, not append: a retried ADD must not leave two FDB entries for
-	// the same MAC. A permanent entry on a bridge port (not the port's own
+	// the same MAC. A static entry on a bridge port (not the port's own
 	// MAC) is synced to fdb_map and advertised as RT2 by the FDB watcher.
 	if err := netlink.NeighSet(n); err != nil {
 		return fmt.Errorf("static fdb %s dev %s: %w", mac, hostIf, err)

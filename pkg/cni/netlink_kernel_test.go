@@ -171,3 +171,112 @@ func TestKernelNetopsLifecycle(t *testing.T) {
 		t.Errorf("rollback removed the foreign veth: %v", err)
 	}
 }
+
+func TestKernelNetopsL2Lifecycle(t *testing.T) {
+	podNS := withHostAndPodNetns(t)
+	br := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-l2"}}
+	if err := netlink.LinkAdd(br); err != nil {
+		t.Fatalf("add bridge: %v", err)
+	}
+	brLink, err := netlink.LinkByName("br-l2")
+	if err != nil {
+		t.Fatalf("lookup bridge: %v", err)
+	}
+	if err := netlink.LinkSetUp(brLink); err != nil {
+		t.Fatalf("bridge up: %v", err)
+	}
+
+	k := kernelNetops{}
+	if err := k.CheckBridgeHardening("br-l2"); err == nil {
+		t.Error("CheckBridgeHardening before HardenBridge succeeded")
+	}
+	for range 2 {
+		if err := k.HardenBridge("br-l2"); err != nil {
+			t.Fatalf("HardenBridge: %v", err)
+		}
+	}
+	if err := k.CheckBridgeHardening("br-l2"); err != nil {
+		t.Errorf("CheckBridgeHardening: %v", err)
+	}
+
+	host, tmp := vethNames("c1-l2", "net1")
+	veth, err := k.CreateVeth(podNS, "net1", host, tmp, 1422)
+	if err != nil {
+		t.Fatalf("CreateVeth: %v", err)
+	}
+	if err := k.CheckL2Host(host, "br-l2"); err == nil {
+		t.Error("CheckL2Host before bridge enslavement succeeded")
+	}
+	hostLink, err := netlink.LinkByName(host)
+	if err != nil {
+		t.Fatalf("lookup host veth: %v", err)
+	}
+	if err := netlink.LinkSetMaster(hostLink, brLink); err != nil {
+		t.Fatalf("enslave host veth to bridge: %v", err)
+	}
+	if err := k.LinkUp(host); err != nil {
+		t.Fatalf("LinkUp: %v", err)
+	}
+	if err := k.CheckL2Host(host, "br-l2"); err != nil {
+		t.Errorf("CheckL2Host: %v", err)
+	}
+
+	for range 2 {
+		if err := k.AddStaticFDB(host, veth.PodMAC); err != nil {
+			t.Fatalf("AddStaticFDB: %v", err)
+		}
+	}
+	fdbEntries, err := netlink.NeighList(hostLink.Attrs().Index, unix.AF_BRIDGE)
+	if err != nil {
+		t.Fatalf("list bridge FDB: %v", err)
+	}
+	var foundFDB bool
+	for _, n := range fdbEntries {
+		if n.HardwareAddr.String() == veth.PodMAC.String() &&
+			n.State&netlink.NUD_NOARP != 0 &&
+			n.State&netlink.NUD_PERMANENT == 0 {
+			foundFDB = true
+			break
+		}
+	}
+	if !foundFDB {
+		t.Errorf("non-local static FDB (NUD_NOARP) for %s not found in %+v", veth.PodMAC, fdbEntries)
+	}
+
+	pc := PodL2Config{Netns: podNS, IfName: "net1", Address: netip.MustParsePrefix("10.200.1.5/16")}
+	if err := k.ConfigurePodL2(pc); err != nil {
+		t.Fatalf("ConfigurePodL2: %v", err)
+	}
+	if err := k.CheckPodL2(pc); err != nil {
+		t.Errorf("CheckPodL2: %v", err)
+	}
+
+	h, closeNS, err := openNetns(podNS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNS()
+	pl, err := h.LinkByName("net1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pl.Attrs().MTU != 1422 {
+		t.Errorf("pod MTU = %d, want 1422", pl.Attrs().MTU)
+	}
+	addrs, _ := h.AddrList(pl, unix.AF_INET)
+	if len(addrs) != 1 || addrs[0].IPNet.String() != "10.200.1.5/16" {
+		t.Errorf("pod addresses = %v, want [10.200.1.5/16]", addrs)
+	}
+
+	for range 2 {
+		if err := k.DelStaticFDB(host, veth.PodMAC); err != nil {
+			t.Fatalf("DelStaticFDB: %v", err)
+		}
+	}
+	if err := k.DeleteVeth(host); err != nil {
+		t.Fatalf("DeleteVeth: %v", err)
+	}
+	if err := k.DelStaticFDB(host, veth.PodMAC); err != nil {
+		t.Errorf("DelStaticFDB without the veth: %v", err)
+	}
+}

@@ -14,15 +14,19 @@ for ns in "${NAMESPACES[@]}"; do
         exit 1
     fi
 done
-if ip link show cnil2-u1 >/dev/null 2>&1; then
-    print_error "cnil2-u1 already exists"
-    exit 1
-fi
+for dev in cnil2-u1 cnil2-u2 cnil2-c1 cnil2-c2; do
+    if ip link show "$dev" >/dev/null 2>&1; then
+        print_error "$dev already exists"
+        exit 1
+    fi
+done
 
 created=()
 cleanup_partial() {
     for ns in "${created[@]}"; do delete_netns "$ns"; done
-    ip link delete cnil2-u1 2>/dev/null || true
+    for dev in cnil2-u1 cnil2-u2 cnil2-c1 cnil2-c2; do
+        ip link delete "$dev" 2>/dev/null || true
+    done
 }
 trap cleanup_partial EXIT
 for ns in "${NAMESPACES[@]}"; do
@@ -31,13 +35,19 @@ for ns in "${NAMESPACES[@]}"; do
     ip -n "$ns" link set lo up
 done
 
-ip link add cnil2-u1 type veth peer name cnil2-u2
-ip link set cnil2-u1 netns "$PE1"
-ip link set cnil2-u2 netns "$PE2"
-ip -n "$PE1" link set cnil2-u1 name eth1
-ip -n "$PE2" link set cnil2-u2 name eth1
-ip -n "$PE1" link set eth1 up
-ip -n "$PE2" link set eth1 up
+# Join PE1 and PE2 through a plain L2 core bridge rather than a direct
+# veth-to-veth link: TC BUM's bpf_redirect keeps skb->redirected set across a
+# direct veth peer, which causes generic XDP on the receiver to skip End.DT2M.
+ip -n "$CORE" link add cnil2-cbr type bridge
+ip -n "$CORE" link set cnil2-cbr up
+for i in 1 2; do
+    pe="cnil2-pe$i"
+    ip link add "cnil2-u$i" netns "$pe" type veth peer name "cnil2-c$i" netns "$CORE"
+    ip -n "$CORE" link set "cnil2-c$i" master cnil2-cbr
+    ip -n "$CORE" link set "cnil2-c$i" up
+    ip -n "$pe" link set "cnil2-u$i" name eth1
+    ip -n "$pe" link set eth1 up
+done
 
 configure_veth "$PE1" eth1 2001:db8:12::1/64
 configure_veth "$PE2" eth1 2001:db8:12::2/64

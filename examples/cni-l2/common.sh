@@ -7,6 +7,7 @@ EXAMPLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$EXAMPLE_DIR/../.." && pwd)"
 source "$EXAMPLE_DIR/../common/test_utils.sh"
 
+CORE=cnil2-core
 PE1=cnil2-pe1
 PE2=cnil2-pe2
 POD1=cnil2-pod1   # tenant-l2, PE1
@@ -15,7 +16,7 @@ PODS=cnil2-pods   # tenant-l2, PE1, silent (never sends)
 POD1X=cnil2-pod1x # tenant-l2b, PE1 (same subnet/MAC as tenant-l2)
 POD2=cnil2-pod2   # tenant-l2, PE2
 POD2X=cnil2-pod2x # tenant-l2b, PE2
-NAMESPACES=("$PE1" "$PE2" "$POD1" "$POD1B" "$PODS" "$POD1X" "$POD2" "$POD2X")
+NAMESPACES=("$CORE" "$PE1" "$PE2" "$POD1" "$POD1B" "$PODS" "$POD1X" "$POD2" "$POD2X")
 VINBEROD_BIN="$REPO_ROOT/out/bin/vinberod"
 VINBERO_BIN="$REPO_ROOT/out/bin/vinbero"
 CNI_BIN="$REPO_ROOT/out/bin/vinbero-cni"

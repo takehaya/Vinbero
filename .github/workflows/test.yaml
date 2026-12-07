@@ -284,6 +284,7 @@ jobs:
           - custom-cdplane-behavior
           - device-attach
           - cni-l3
+          - cni-l2
         # settings.l2.bum_mode. Every example runs in the default tc mode; the
         # BUM examples also run in xdp mode, in generic XDP (on a runner
         # kernel whose generic broadcast copies share a buffer, that checks
@@ -350,7 +351,7 @@ jobs:
           make cplane-custom-cdplane-behavior
 
       - name: Install the CNI reference plugins (host-local IPAM)
-        if: matrix.example == 'cni-l3'
+        if: matrix.example == 'cni-l3' || matrix.example == 'cni-l2'
         run: sudo apt-get install -y --no-install-recommends containernetworking-plugins
 
       - name: Setup test environment
