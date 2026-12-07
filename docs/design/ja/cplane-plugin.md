@@ -779,6 +779,9 @@ WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と�
 transaction) に入れられる entry の数は、その宣言が数えられる quota に合わせます。headend の
 宣言は headend の quota、広告と local SID はそれぞれの quota、composition は headend と広告の
 quota の合計です。下限は 4096、上限は 131072 で、無制限の quota でも 1 回の宣言はこの上限までです。
+宣言の大きさは許される entry 1 件あたり 512 byte (wire の大きさ) までで、16 MiB を下回りません。
+envelope の `max_paths` を送らない古い host と、その field を知らない古い SDK で作った guest では
+既定の 4096 path のままなので、それを超える経路を持つには host と guest の両方をこの版にします。
 memory 上限が path の数に足りないと、guest は入力の不足を報告する代わりに memory を使い切って
 trap し、再起動を繰り返した後に止まります。`max_paths` と memory 上限は合わせて決めます。
 

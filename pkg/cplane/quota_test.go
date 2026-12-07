@@ -378,3 +378,29 @@ func TestTransactionEntryOverrideRefuses(t *testing.T) {
 		t.Fatalf("put of 3 entries with an override of 2 = %v, want refused", err)
 	}
 }
+
+// A declaration's byte limit grows with its entry limit, so one the quota
+// admits is not refused for its size; an explicit setting overrides it.
+func TestTransactionByteLimitFollowsTheEntryLimit(t *testing.T) {
+	headend := v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4
+	for _, tc := range []struct {
+		quota, override, want int
+	}{
+		{0, 0, 16 << 20},
+		{131072, 0, 131072 * 512},
+		{-1, 0, 131072 * 512},
+		{131072, 4096, 4096},
+	} {
+		ops, err := NewPluginOps(PluginOpsConfig{
+			Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(),
+			Capabilities: testCaps(), Guard: testGuard(), EncapSource: testEncapSource,
+			Quotas: Quotas{MaxHeadendEntries: tc.quota}, MaxBytesPerTransaction: tc.override,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ops.byteLimit(headend); got != tc.want {
+			t.Errorf("quota %d, override %d: byte limit %d, want %d", tc.quota, tc.override, got, tc.want)
+		}
+	}
+}
