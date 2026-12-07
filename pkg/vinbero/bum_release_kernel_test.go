@@ -233,3 +233,28 @@ func TestBumFloodOfACrashReleasedAtStart_Kernel(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A load whose bum_flood_map cannot be pinned builds no flood devmap at all:
+// a crash would leave the set where no later start finds it. The bridge
+// domains keep the tc path. Needs root.
+func TestBumFloodNotBuiltWithoutItsPin_Kernel(t *testing.T) {
+	withKernelNetns(t)
+	dir := bpffsDir(t)
+	// A pinned map where the link pins and generations go: pinning fails.
+	block, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = block.Close() }()
+	if err := block.Pin(filepath.Join(dir, "links")); err != nil {
+		t.Fatal(err)
+	}
+	v := newBumVinbero(t, dir, false)
+	defer func() { _ = v.Close() }()
+	if v.gen != "" {
+		t.Fatalf("generation %s pinned under a file", v.gen)
+	}
+	if !v.bumSync.Released() {
+		t.Error("the flood devmaps are still built although bum_flood_map is not pinned")
+	}
+}

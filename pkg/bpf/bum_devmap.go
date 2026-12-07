@@ -183,6 +183,13 @@ func (s *BumDevmapSync) Release() error {
 	return err
 }
 
+// Released reports whether Release ran: no devmap is built any more.
+func (s *BumDevmapSync) Released() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.released
+}
+
 // NewBumDevmapSync binds the sync to a loaded collection. modeOf returns the
 // effective BUM_MODE_* of a BD (config default or override). A nil uplink
 // resolver uses the collection's probe program (ProbeUplinkResolver).

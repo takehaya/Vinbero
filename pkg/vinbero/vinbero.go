@@ -132,21 +132,38 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 	// Links pinned without their tail-call tables would keep a program
 	// attached whose tail calls all fail once the process is gone: worse
 	// than detaching. Without the tables, nothing is pinned.
-	switch pinned := v.pinGeneration(gr, cfg.Setting.PinMaps.Enabled); {
+	pinned := v.pinGeneration(gr, cfg.Setting.PinMaps.Enabled)
+	switch {
 	case gr && pinned:
 		v.pins = bpffsLinkPins{dir: v.linkPinDir, logger: logger}
 	case gr:
 		logger.Warn("graceful restart: the data plane detaches when vinberod stops")
 	}
-	// The flood devmaps close the reference cycle, so they are built only
-	// once bum_flood_map is pinned with its generation: a crash in between
-	// would leave a set nothing names.
-	if v.bumSync != nil {
-		if err := v.bumSync.SyncAll(); err != nil {
-			logger.Warn("xdp BUM: initial devmap build incomplete", zap.Error(err))
-		}
-	}
+	v.startBumFlood(pinned)
 	return v, nil
+}
+
+// startBumFlood builds the xdp BUM flood devmaps. They close the reference
+// cycle, so they are built only once bum_flood_map is pinned with its
+// generation (pinned; true without pin_maps, where nothing is pinned): a
+// crash before would leave a set nothing names. When the pin failed, none is
+// built at all, and the bridge domains in xdp mode keep the tc path
+// (counted as BUM_XDP_FALLBACK).
+func (v *Vinbero) startBumFlood(pinned bool) {
+	if v.bumSync == nil {
+		return
+	}
+	if !pinned {
+		v.logger.Warn("xdp BUM: bum_flood_map is not pinned with its load, so no flood devmap is built; " +
+			"bridge domains in xdp mode replicate BUM in tc (counted as BUM_XDP_FALLBACK)")
+		if err := v.bumSync.Release(); err != nil {
+			v.logger.Warn("xdp BUM: release the flood devmaps", zap.Error(err))
+		}
+		return
+	}
+	if err := v.bumSync.SyncAll(); err != nil {
+		v.logger.Warn("xdp BUM: initial devmap build incomplete", zap.Error(err))
+	}
 }
 
 // setupBumXDP writes the per-BD mode overrides and sets up the sync that
