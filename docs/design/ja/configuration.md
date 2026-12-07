@@ -237,11 +237,11 @@ WASM の plugin が使っている memory は `vinbero plugin cplane stats` の 
 |---:|---:|---:|
 | 512 | 12 MiB | 14 MiB |
 | 2,048 | 19 MiB | 24 MiB |
-| 4,096 | 26 MiB | 32 MiB (13 回中 1 回は 32 MiB で足りない) |
+| 4,095 | 26 MiB | 32 MiB を超えることがある (最大 36 MiB を観測) |
 | 8,192 | 44 MiB | 48 MiB |
 | 16,384 | 64 MiB を超える | 64 MiB を超える |
 
-既定の 64 MiB はこの controller の 8,192 session 分の memory に当たります。それだけの session を持つには、input policy の `max_paths` (既定 4096) と `quotas.max_headend_entries` (既定 4096) も上げます。controller や build の toolchain で値は変わるので、実際の値は harness の `MemoryStats` と `MEM_PAGES` で確かめ、余裕を足して決めます。
+既定の 64 MiB はこの controller の 8,192 session 分の memory に当たります。それだけの session を持つには、input policy の `max_paths` (既定 4096) を session の数に ISD などの経路を足した数以上に、`quotas.max_headend_entries` (既定 4096) を下りの entry と上りの entry の合計以上に上げます (共有される MUP の gate は数えません)。16,384 session では replay の終わりの評価が `call_timeout_ms` の既定 (2 秒) を超えることがあるので、memory と合わせて call timeout も見直します。controller や build の toolchain で値は変わるので、実際の値は harness の `MemoryStats` と `MEM_PAGES` で確かめ、余裕を足して決めます。
 
 ### `vrfs.*`
 
