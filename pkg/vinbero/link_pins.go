@@ -12,6 +12,8 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // The kinds of link a device attachment pins.
@@ -173,9 +175,14 @@ func sweepLinkPins(dir string, keep map[int]bool, logger *zap.Logger) (int, erro
 	return n, errors.Join(errs...)
 }
 
-// progArrayDir is where the tail-call tables of each loaded generation are
-// pinned, under the link pin directory: progs/<id of the XDP entry program>.
+// progArrayDir is where each loaded generation pins the objects that must
+// outlive its process, under the link pin directory: progs/<id of the XDP
+// entry program>/. They are its tail-call tables (under graceful restart)
+// and its bum_flood_map (in xdp BUM mode, with pin_maps).
 const progArrayDir = "progs"
+
+// bumFloodPin is the name bum_flood_map is pinned under in a generation.
+const bumFloodPin = "bum_flood_map"
 
 // progArrays are the collection's tail-call tables (PROG_ARRAY), by name.
 func progArrays(maps any) map[string]*ebpf.Map {
@@ -191,37 +198,94 @@ func progArrays(maps any) map[string]*ebpf.Map {
 	return out
 }
 
-// pinTailCalls pins this process's tail-call tables, so a program it
-// attached keeps its tail calls once the process is gone: the kernel empties
-// a PROG_ARRAY when its last user reference closes, and every tail call then
-// fails. The pins are removed when a later process has put its own programs
-// in place (dropEarlierTailCalls). It reports whether every table is pinned;
-// what it pinned is removed again when one is not.
-func (v *Vinbero) pinTailCalls() bool {
+// pinGeneration pins what this load needs pinned past its process:
+//
+//   - Under graceful restart (tailCalls), the tail-call tables. A program the
+//     process attached keeps its tail calls once the process is gone only
+//     so: the kernel empties a PROG_ARRAY when its last user reference
+//     closes, and every tail call then fails.
+//   - In xdp BUM mode with pin_maps (bumFlood), bum_flood_map. Its inner
+//     devmaps hold bum_remote_egress, which uses bum_flood_map, a reference
+//     cycle nothing in the kernel breaks (bpf.ReleaseBumFlood). Close breaks
+//     it on a stop; the pin lets a later process break it for a process that
+//     crashed, or whose programs it took over under graceful restart.
+//
+// A later process releases the generation once no program of it is attached
+// (dropEarlierGenerations). It reports whether everything asked for is
+// pinned; when something is not, it pins nothing.
+func (v *Vinbero) pinGeneration(tailCalls, bumFlood bool) bool {
+	pins := map[string]*ebpf.Map{}
+	if tailCalls {
+		pins = progArrays(v.obj.BpfMaps)
+	}
+	if bumFlood && v.bumSync != nil {
+		pins[bumFloodPin] = v.obj.BumFloodMap
+	}
+	if len(pins) == 0 {
+		return true
+	}
 	gen, err := v.generation()
-	if err != nil {
-		v.logger.Warn("graceful restart: tail-call tables not pinned", zap.Error(err))
-		return false
-	}
 	dir := filepath.Join(v.linkPinDir, progArrayDir, gen)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		v.logger.Warn("graceful restart: tail-call tables not pinned", zap.Error(err))
-		return false
+	if err == nil {
+		err = os.MkdirAll(dir, 0o755)
 	}
-	for name, m := range progArrays(v.obj.BpfMaps) {
-		if err := m.Pin(filepath.Join(dir, name)); err != nil {
-			v.logger.Warn("graceful restart: tail-call table not pinned", zap.String("map", name), zap.Error(err))
-			_ = os.RemoveAll(dir)
-			return false
+	for name, m := range pins {
+		if err != nil {
+			break
+		}
+		if err = m.Pin(filepath.Join(dir, name)); err != nil {
+			err = fmt.Errorf("pin %s: %w", name, err)
 		}
 	}
+	if err != nil {
+		v.logger.Warn("the objects this load must leave pinned are not pinned", zap.Error(err))
+		if gen != "" {
+			_ = os.RemoveAll(dir)
+		}
+		return false
+	}
+	v.gen = gen
 	return true
 }
 
+// generation names this process's load: the id of its XDP entry program.
+func (v *Vinbero) generation() (string, error) {
+	info, err := v.obj.VinberoMain.Info()
+	if err != nil {
+		return "", err
+	}
+	id, ok := info.ID()
+	if !ok {
+		return "", errors.New("the kernel reports no program id")
+	}
+	return strconv.FormatUint(uint64(id), 10), nil
+}
+
+// keepGenerations is what a drop of the earlier generations keeps: this
+// load's, and that of every load a pinned XDP link still runs. After a
+// take-over or a sweep no earlier link should be left, but one whose unpin
+// failed would otherwise keep running with its tail-call tables emptied and
+// its flood devmaps gone. When the links cannot be read, it keeps every
+// generation.
+func (v *Vinbero) keepGenerations() map[string]bool {
+	keep, err := liveGenerations(v.linkPinDir)
+	if err != nil {
+		v.logger.Warn("reading the pinned links; keeping every generation", zap.Error(err))
+		return map[string]bool{keepAll: true}
+	}
+	if v.gen != "" {
+		keep[v.gen] = true
+	}
+	return keep
+}
+
+// keepAll in a keep set keeps every generation.
+const keepAll = "*"
+
 // liveGenerations names the loads whose XDP program a pinned link runs. The
-// tail-call tables of the others serve no attached program: a start that
-// pinned its own and then failed before it took the links over left them.
-// (The TC program makes no tail call.)
+// generations of the others serve no attached program: a start that pinned
+// its own and then failed before it took the links over left them. (The TC
+// program makes no tail call.)
 func liveGenerations(linkPinDir string) (map[string]bool, error) {
 	entries, err := os.ReadDir(linkPinDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -249,62 +313,30 @@ func liveGenerations(linkPinDir string) (map[string]bool, error) {
 	return live, nil
 }
 
-// keepTailCalls is what a drop of the earlier tail-call tables keeps: those
-// of gen ("" for none) and of every load a pinned XDP link still runs. After
-// a take-over or a sweep no earlier link should be left, but one whose unpin
-// failed would otherwise keep running with empty tables. When the links
-// cannot be read, it keeps every load.
-func (v *Vinbero) keepTailCalls(gen string) map[string]bool {
-	keep, err := liveGenerations(v.linkPinDir)
-	if err != nil {
-		v.logger.Warn("reading the pinned links; keeping every tail-call set", zap.Error(err))
-		return map[string]bool{"*": true, gen: true}
-	}
-	if gen != "" {
-		keep[gen] = true
-	}
-	return keep
-}
-
-// dropUnusedTailCalls removes, at a graceful restart, the tail-call tables
-// of earlier loads no pinned link runs. A load that cannot be read keeps
-// everything: removing the tables a running program uses breaks its
-// forwarding, keeping an unused set only costs memory until the next
-// take-over removes it.
-func (v *Vinbero) dropUnusedTailCalls() {
+// dropUnusedGenerations releases, at a graceful restart, the generations of
+// earlier loads no pinned link runs. A link that cannot be read keeps
+// everything: releasing what a running program uses breaks its forwarding,
+// keeping an unused set only costs memory until the next take-over.
+func (v *Vinbero) dropUnusedGenerations() {
 	live, err := liveGenerations(v.linkPinDir)
 	if err == nil {
-		err = dropEarlierTailCalls(v.linkPinDir, live)
+		err = dropEarlierGenerations(v.linkPinDir, live, v.logger)
 	}
 	if err != nil {
-		v.logger.Warn("graceful restart: removing the tail-call tables no attached program uses", zap.Error(err))
+		v.logger.Warn("graceful restart: releasing the generations no attached program uses", zap.Error(err))
 	}
 }
 
-// generation names this process's load: the id of its XDP entry program.
-func (v *Vinbero) generation() (string, error) {
-	info, err := v.obj.VinberoMain.Info()
-	if err != nil {
-		return "", err
-	}
-	id, ok := info.ID()
-	if !ok {
-		return "", errors.New("the kernel reports no program id")
-	}
-	return strconv.FormatUint(uint64(id), 10), nil
-}
-
-// dropEarlierTailCalls removes the tail-call tables loads pinned, but the
-// ones of the loads in keep, all of them when keep is empty, none when keep
-// holds "*".
-func dropEarlierTailCalls(linkPinDir string, keep map[string]bool) error {
-	dir := filepath.Join(linkPinDir, progArrayDir)
-	if keep["*"] {
+// dropEarlierGenerations releases what loads left pinned, but the
+// generations in keep, all of them when keep is empty, none when it holds
+// keepAll. Each one's bum_flood_map is emptied first, which breaks its
+// reference cycle, and then its pins go, which frees its tail-call tables
+// and the rest.
+func dropEarlierGenerations(linkPinDir string, keep map[string]bool, logger *zap.Logger) error {
+	if linkPinDir == "" || keep[keepAll] {
 		return nil
 	}
-	if len(keep) == 0 {
-		return os.RemoveAll(dir)
-	}
+	dir := filepath.Join(linkPinDir, progArrayDir)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -314,9 +346,40 @@ func dropEarlierTailCalls(linkPinDir string, keep map[string]bool) error {
 	}
 	var errs []error
 	for _, e := range entries {
-		if !keep[e.Name()] {
-			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
+		if keep[e.Name()] {
+			continue
+		}
+		gen := filepath.Join(dir, e.Name())
+		if err := releaseBumFloodPin(gen, logger); err != nil {
+			// Removed now, its set would stay until reboot; kept, the next
+			// start tries again.
+			errs = append(errs, err)
+			continue
+		}
+		if err := os.RemoveAll(gen); err != nil {
+			errs = append(errs, err)
 		}
 	}
+	if len(keep) == 0 && len(errs) == 0 {
+		errs = append(errs, os.RemoveAll(dir))
+	}
 	return errors.Join(errs...)
+}
+
+// releaseBumFloodPin empties the bum_flood_map pinned in a generation, if it
+// has one.
+func releaseBumFloodPin(gen string, logger *zap.Logger) error {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(gen, bumFloodPin), nil)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open the bum_flood_map of %s: %w", gen, err)
+	}
+	defer func() { _ = m.Close() }()
+	n, err := bpf.ReleaseBumFlood(m)
+	if n > 0 {
+		logger.Info("Released the xdp BUM flood devmaps of an earlier run", zap.String("generation", filepath.Base(gen)), zap.Int("bridge_domains", n))
+	}
+	return err
 }

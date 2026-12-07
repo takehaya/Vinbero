@@ -167,6 +167,27 @@ type BumDevmapSync struct {
 	retryPoll  time.Duration // see bumExcludedRetry
 	// routeSt follows the watch's subscription (WatchRoutes).
 	routeSt *netlinksub.State
+	// released is set by Release: no rebuild installs a devmap after it.
+	released bool
+}
+
+// Release empties bum_flood_map (ReleaseBumFlood) for a daemon that stops
+// for good, and keeps every later rebuild from installing a devmap again:
+// the route watch is not joined at shutdown, and a rebuild it ran after the
+// release would close the reference cycle once more.
+func (s *BumDevmapSync) Release() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.released = true
+	_, err := ReleaseBumFlood(s.objs.BumFloodMap)
+	return err
+}
+
+// Released reports whether Release ran: no devmap is built any more.
+func (s *BumDevmapSync) Released() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.released
 }
 
 // NewBumDevmapSync binds the sync to a loaded collection. modeOf returns the
@@ -638,6 +659,9 @@ func (s *BumDevmapSync) installLocked(builds []*bdBuild, seen map[string]struct{
 			b.close()
 		}
 	}()
+	if s.released {
+		return nil
+	}
 	failed := map[uint16]string{}
 	if s.native {
 		added := false
@@ -1119,4 +1143,39 @@ func (m *MapOperations) resyncBum(bdIDs ...uint16) {
 			s.logger.Warn("xdp BUM: devmap rebuild failed", zap.Uint16("bd_id", bd), zap.Error(err))
 		}
 	}
+}
+
+// ReleaseBumFlood empties bum_flood_map and returns how many bridge domains
+// it removed. Each inner flood devmap holds bum_remote_egress on its remote
+// slots, and bum_remote_egress uses bum_flood_map: a reference cycle. A
+// PROG_ARRAY is emptied by the kernel when its last user reference closes,
+// but a devmap and a map of maps have no such hook, so without this the
+// collection's flood maps, its egress program and the maps that program uses
+// (bum_plan_ring and the others) stay allocated after the process is gone.
+// Removing the outer entries breaks the cycle. Call it once no program the
+// collection loaded is attached, or when the process stops for good: a
+// frame flooded after it takes the tc path.
+func ReleaseBumFlood(m *ebpf.Map) (int, error) {
+	var (
+		key  uint32
+		keys []uint32
+		val  ebpf.MapID
+	)
+	it := m.Iterate()
+	for it.Next(&key, &val) {
+		keys = append(keys, key)
+	}
+	if err := it.Err(); err != nil {
+		return 0, fmt.Errorf("list bum_flood_map: %w", err)
+	}
+	n := 0
+	var errs []error
+	for _, k := range keys {
+		if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, fmt.Errorf("remove bum_flood_map[%d]: %w", k, err))
+			continue
+		}
+		n++
+	}
+	return n, errors.Join(errs...)
 }

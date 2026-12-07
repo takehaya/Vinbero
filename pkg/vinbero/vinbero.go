@@ -43,7 +43,10 @@ type Vinbero struct {
 	// graceful restart detaches the links an earlier run left there.
 	pins       linkPins
 	linkPinDir string
-	logger     *zap.Logger
+	// gen names this load when it pinned objects of its own
+	// (pinGeneration); "" otherwise.
+	gen    string
+	logger *zap.Logger
 }
 
 func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
@@ -77,6 +80,18 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		return nil, err
 	}
 
+	// The devices are resolved before anything is loaded: an error return
+	// after setupBumXDP would leave its flood devmaps' reference cycle
+	// behind (bpf.ReleaseBumFlood).
+	var devices []net.Interface
+	for _, deviceName := range cfg.InternalConfig.Devices {
+		iface, err := net.InterfaceByName(deviceName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get interface %s: %w", deviceName, err)
+		}
+		devices = append(devices, *iface)
+	}
+
 	obj, err := bpf.ReadCollection(cfg.BpfConstants(), cfg)
 	if err != nil {
 		return nil, fmt.Errorf("fail to bpf load: %w", err)
@@ -101,16 +116,6 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		}
 	}
 
-	// resolve device interfaces
-	var devices []net.Interface
-	for _, deviceName := range cfg.InternalConfig.Devices {
-		iface, err := net.InterfaceByName(deviceName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get interface %s: %w", deviceName, err)
-		}
-		devices = append(devices, *iface)
-	}
-
 	v := &Vinbero{
 		cfg:     cfg,
 		obj:     obj,
@@ -120,25 +125,52 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		logger:  logger,
 	}
 	v.linkPinDir = linkPinDir
-	if cfg.Setting.GracefulRestart.Enabled {
-		v.dropUnusedTailCalls()
-		// Links pinned without their tail-call tables would keep a program
-		// attached whose tail calls all fail once the process is gone:
-		// worse than detaching. Without the tables, nothing is pinned.
-		if v.pinTailCalls() {
-			v.pins = bpffsLinkPins{dir: v.linkPinDir, logger: logger}
-		} else {
-			logger.Warn("graceful restart: the data plane detaches when vinberod stops")
-		}
+	gr := cfg.Setting.GracefulRestart.Enabled
+	if gr {
+		v.dropUnusedGenerations()
 	}
+	// Links pinned without their tail-call tables would keep a program
+	// attached whose tail calls all fail once the process is gone: worse
+	// than detaching. Without the tables, nothing is pinned.
+	pinned := v.pinGeneration(gr, cfg.Setting.PinMaps.Enabled)
+	switch {
+	case gr && pinned:
+		v.pins = bpffsLinkPins{dir: v.linkPinDir, logger: logger}
+	case gr:
+		logger.Warn("graceful restart: the data plane detaches when vinberod stops")
+	}
+	v.startBumFlood(pinned)
 	return v, nil
 }
 
-// setupBumXDP writes the per-BD mode overrides and builds the xdp-mode
-// devmaps from whatever headend_l2 / bd_peer state the maps already hold
-// (pinned maps after a restart); every later mutation rebuilds its BD.
-// When xdp mode is unavailable only the overrides are written, and no BD
-// gets a devmap.
+// startBumFlood builds the xdp BUM flood devmaps. They close the reference
+// cycle, so they are built only once bum_flood_map is pinned with its
+// generation (pinned; true without pin_maps, where nothing is pinned): a
+// crash before would leave a set nothing names. When the pin failed, none is
+// built at all, and the bridge domains in xdp mode keep the tc path
+// (counted as BUM_XDP_FALLBACK).
+func (v *Vinbero) startBumFlood(pinned bool) {
+	if v.bumSync == nil {
+		return
+	}
+	if !pinned {
+		v.logger.Warn("xdp BUM: bum_flood_map is not pinned with its load, so no flood devmap is built; " +
+			"bridge domains in xdp mode replicate BUM in tc (counted as BUM_XDP_FALLBACK)")
+		if err := v.bumSync.Release(); err != nil {
+			v.logger.Warn("xdp BUM: release the flood devmaps", zap.Error(err))
+		}
+		return
+	}
+	if err := v.bumSync.SyncAll(); err != nil {
+		v.logger.Warn("xdp BUM: initial devmap build incomplete", zap.Error(err))
+	}
+}
+
+// setupBumXDP writes the per-BD mode overrides and sets up the sync that
+// builds the xdp-mode devmaps from whatever headend_l2 / bd_peer state the
+// maps already hold (pinned maps after a restart); NewVinbero runs its
+// first build, and every later mutation rebuilds its BD. When xdp mode is
+// unavailable only the overrides are written, and no BD gets a devmap.
 func setupBumXDP(obj *bpf.BpfObjects, mapOps *bpf.MapOperations, l2 *config.L2Config, native bool, logger *zap.Logger) (*bpf.BumDevmapSync, error) {
 	for bd, mode := range l2.BumModeOverrides() {
 		if err := mapOps.SetBdBumMode(bd, mode); err != nil {
@@ -152,9 +184,6 @@ func setupBumXDP(obj *bpf.BpfObjects, mapOps *bpf.MapOperations, l2 *config.L2Co
 	bs.SetNeighKeeper(bpf.KeepNeighResolved)
 	bs.SetNativeXDP(native)
 	mapOps.SetBumDevmapSync(bs)
-	if err := bs.SyncAll(); err != nil {
-		logger.Warn("xdp BUM: initial devmap build incomplete", zap.Error(err))
-	}
 	logger.Info("BUM replication in XDP enabled",
 		zap.String("default_mode", l2.BumMode), zap.Int("bd_overrides", len(l2.BridgeDomains)),
 		zap.Bool("native_xdp", native))
@@ -446,6 +475,27 @@ func (v *Vinbero) GetMapOperations() *bpf.MapOperations {
 	return v.mapOps
 }
 
+// releaseGeneration breaks, when the daemon stops for good, the reference
+// cycle of the xdp BUM flood devmaps (bpf.BumDevmapSync.Release), and
+// removes what this load pinned of its own. Under graceful restart both
+// stay: the programs stay attached and still flood through the devmaps, and
+// the next process releases them once it has replaced the programs.
+func (v *Vinbero) releaseGeneration() error {
+	if v.pins != nil {
+		return nil
+	}
+	if v.bumSync != nil {
+		if err := v.bumSync.Release(); err != nil {
+			// The pins stay: the next start empties the map and removes them.
+			return fmt.Errorf("release the xdp BUM flood devmaps: %w", err)
+		}
+	}
+	if v.gen != "" {
+		return os.RemoveAll(filepath.Join(v.linkPinDir, progArrayDir, v.gen))
+	}
+	return nil
+}
+
 // GetConfig returns the configuration
 func (v *Vinbero) GetConfig() *config.Config {
 	return v.cfg
@@ -465,6 +515,9 @@ func (v *Vinbero) Close() error {
 		stop()
 	}
 	if err := v.closeAllDevices(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := v.releaseGeneration(); err != nil {
 		errs = append(errs, err)
 	}
 	if err := v.obj.Close(); err != nil {

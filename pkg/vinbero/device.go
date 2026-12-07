@@ -541,8 +541,8 @@ func (v *Vinbero) detachLeftoverLinksLocked() {
 	if err != nil {
 		v.logger.Warn("detaching the links an earlier run left pinned", zap.Error(err))
 	}
-	if err := dropEarlierTailCalls(v.linkPinDir, v.keepTailCalls("")); err != nil {
-		v.logger.Warn("removing the tail-call tables an earlier run left pinned", zap.Error(err))
+	if err := dropEarlierGenerations(v.linkPinDir, v.keepGenerations(), v.logger); err != nil {
+		v.logger.Warn("releasing what an earlier run left pinned", zap.Error(err))
 	}
 	if n > 0 {
 		v.logger.Info("Detached the links an earlier run left pinned; settings.graceful_restart is off", zap.Int("links", n))
@@ -598,14 +598,10 @@ func (v *Vinbero) TakeOverPrograms() error {
 			zap.Int("devices", taken), zap.Int("failed", len(errs)))
 	}
 	// No earlier program is attached now: those taken over run this
-	// process's, the others were detached. Their tail-call tables can go.
-	if v.pins != nil && v.obj != nil {
-		gen, err := v.generation()
-		if err == nil {
-			err = dropEarlierTailCalls(v.linkPinDir, v.keepTailCalls(gen))
-		}
-		if err != nil {
-			v.logger.Warn("graceful restart: removing the earlier tail-call tables", zap.Error(err))
+	// process's, the others were detached. What their loads pinned can go.
+	if v.pins != nil {
+		if err := dropEarlierGenerations(v.linkPinDir, v.keepGenerations(), v.logger); err != nil {
+			v.logger.Warn("graceful restart: releasing what the earlier runs left pinned", zap.Error(err))
 		}
 	}
 	return errors.Join(errs...)
