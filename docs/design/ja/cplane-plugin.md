@@ -710,7 +710,10 @@ SDK の `routes.View` と `resolve.Engine` は、制限を指定しないと env
 `max_paths` に合わせて保持する path の数、byte 数 (1 path あたり 2 KiB、最小 8 MiB)、
 評価の work (1 path あたり 256、最小 2^20) を決めます。MUP と EVPN の controller は
 この既定を使うので、policy の `max_paths` を上げると guest が保持できる経路も増えます。
-WASM の memory 上限は別の設定 (`settings.cplane_plugins.limits.max_memory_pages`) です。
+WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が持てる
+量の quota (`settings.cplane_plugins.quotas.max_headend_entries` など) は別の設定です。
+4096 を超える session を持つ MUP の controller には quota も上げます。1 回の宣言に入れられる
+entry の数は、quota のうち最大のものに合わせ、4096 を下回りません。
 
 ## claim と built-in state の関係
 

@@ -231,7 +231,11 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 	}
 	maxEntries := cfg.MaxEntriesPerTransaction
 	if maxEntries <= 0 {
-		maxEntries = 4096
+		// A desired set is declared whole, in one transaction, so one has to
+		// carry as many entries as the quotas let a plugin hold. A smaller
+		// fixed cap would refuse a set the quota admits.
+		q := cfg.Quotas.withDefaults()
+		maxEntries = max(4096, q.MaxHeadendEntries, q.MaxAdvertisedRoutes, q.MaxLocalSIDs)
 	}
 	// A transaction's memory is capped as well as its entry count. The
 	// default is generous next to any real desired set -- a few thousand

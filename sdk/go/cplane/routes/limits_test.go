@@ -36,8 +36,12 @@ func TestLimitsFollowTheHostsMaxPaths(t *testing.T) {
 		if got := v.Limits(); got.MaxPaths != tc.paths || got.MaxBytes != tc.size {
 			t.Errorf("host %d, given %+v: limits %+v, want %d paths and %d bytes", tc.host, tc.given, got, tc.paths, tc.size)
 		}
-		if _, err := resolve.NewEngine(v, resolve.Limits{}); err != nil {
+		e, err := resolve.NewEngine(v, resolve.Limits{})
+		if err != nil {
 			t.Fatal(err)
+		}
+		if got := e.Limits().MaxWork; got != tc.work {
+			t.Errorf("host %d, given %+v: work %d, want %d", tc.host, tc.given, got, tc.work)
 		}
 	}
 }

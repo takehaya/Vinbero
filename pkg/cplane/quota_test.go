@@ -252,3 +252,44 @@ func TestTransactionMemoryIsCapped(t *testing.T) {
 		t.Errorf("accepted %d bytes against a 4096 byte budget", got)
 	}
 }
+
+// A desired set is declared in one transaction, so a transaction carries as
+// many entries as the quota lets the plugin hold. A raised quota is not cut
+// back to the default by the transaction's own limit.
+func TestTransactionCarriesWhatTheQuotaAllows(t *testing.T) {
+	entries := make([]*v1.PluginHeadendEntry, 5000)
+	for i := range entries {
+		entries[i] = &v1.PluginHeadendEntry{TriggerPrefix: fmt.Sprintf("10.1.%d.%d/32", i/256, i%256), Segments: []string{"fd00:2::1"}}
+	}
+	chunk, err := proto.Marshal(&v1.PluginApplyChunk{HeadendEntries: entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		quota int
+		fits  bool
+	}{{0, false}, {8192, true}} {
+		ops, err := NewPluginOps(PluginOpsConfig{
+			Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(),
+			Capabilities: testCaps(), Guard: testGuard(), EncapSource: testEncapSource,
+			Quotas: Quotas{MaxHeadendEntries: tc.quota},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ops.Publish(); err != nil {
+			t.Fatal(err)
+		}
+		gen, err := ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = ops.ApplyPut(gen, chunk)
+		if tc.fits && err != nil {
+			t.Fatalf("quota %d: a 5000-entry set was refused: %v", tc.quota, err)
+		}
+		if !tc.fits && (err == nil || !strings.Contains(err.Error(), "limit 4096")) {
+			t.Fatalf("quota %d: put = %v, want the default 4096-entry transaction limit", tc.quota, err)
+		}
+	}
+}

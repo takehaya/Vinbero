@@ -244,6 +244,7 @@ func NewEngine(v *routes.View, limits Limits) (*Engine, error) {
 	}
 	return &Engine{view: v, limits: limits, rules: map[string]evaluator{}}, nil
 }
+func (e *Engine) Limits() Limits { return e.limits }
 func (e *Engine) Status() Status {
 	s := e.status
 	s.Issues = append([]Issue(nil), s.Issues...)

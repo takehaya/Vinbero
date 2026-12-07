@@ -16,6 +16,10 @@ type InputConfig struct {
 	Contexts []InputContext
 	MaxPaths uint32
 }
+
+// MaxInputPaths is the largest max_paths an input policy may set.
+const MaxInputPaths = 65536
+
 type InputContext struct {
 	Name     string
 	Families []string
@@ -75,6 +79,9 @@ func DecodeInputConfig(data []byte, features uint64) (InputConfig, error) {
 	}
 	if out.Version != 1 {
 		return InputConfig{}, fmt.Errorf("unsupported input version %d", out.Version)
+	}
+	if out.MaxPaths > MaxInputPaths {
+		return InputConfig{}, fmt.Errorf("input max_paths %d exceeds %d", out.MaxPaths, MaxInputPaths)
 	}
 	if out.Codec != BGPPathCodec {
 		return InputConfig{}, fmt.Errorf("host BGP path codec %q differs from this guest's %q: rebuild the plugin with the SDK of the host's Vinbero version", out.Codec, BGPPathCodec)
