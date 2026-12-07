@@ -479,6 +479,8 @@ nothing_left "pod6 (no DEL): swept while vinberod is stopped" local_leftovers "$
 check "op log: the DEL swept pod6" \
     jq -se --arg c "$POD3" '[.[] | select(.command == "DEL" and .containerId == $c)] | last | .swept == 1' "$work/ops-pe1.jsonl"
 start_pe 1
+# CHECK reaches vinberod, which ends the outage: the next stop is a new one.
+check "CHECK pod4 after the restart" cni 1 CHECK "$POD4"
 nothing_left "pod3: vinberod dropped its AC and attachment at the restart" daemon_leftovers "${rveth[$POD3]}"
 nothing_left "pod6: vinberod dropped its AC and attachment at the restart" daemon_leftovers "${rveth[$POD6]}"
 check_not "the dropped ACs are not in PE1's state file" \

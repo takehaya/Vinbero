@@ -5,9 +5,9 @@
 Runs the `vinbero` CNI plugin the way a container runtime does, with
 `CNI_COMMAND` in the environment and the network configuration on stdin.
 Two PE namespaces run vinberod with an iBGP VPNv4 session between their
-loopbacks; empty namespaces stand in for pods: `pod1`, `pod1b` and `pod1x`
-on PE1, `pod2` and `pod2x` on PE2. IPAM is the reference `host-local`
-plugin.
+loopbacks; empty namespaces stand in for pods: `pod1`, `pod1b`, `pod1x`
+and `pod3` to `pod6` on PE1, `pod2` and `pod2x` on PE2. IPAM is the
+reference `host-local` plugin.
 
 `pod1`, `pod1b` and `pod2` are in tenant-a (table 100, route target
 65000:100). `pod1x` and `pod2x` are in tenant-b (table 200, route target
@@ -42,6 +42,15 @@ The test checks that:
 - a veth that vanishes before its DEL does not block other pods' ADD and DEL
 - DEL withdraws the /32, detaches and deletes the veth, removes the AC and
   releases the address; a second DEL succeeds
+- a pod whose network namespace is gone before its DEL (`pod5`): the DEL
+  succeeds, nothing is left on PE1 or in vinberod, and PE2 drops the /32
+- with PE1's vinberod stopped, a DEL (`pod3`) waits 10 s for it, then
+  removes the veth, the address and the record and succeeds; a pod whose
+  namespace goes without any DEL (`pod6`) is swept by that command; after
+  the restart vinberod has dropped both pods' ACs and attachments, and
+  neither /32 is advertised again
+- a DEL during a vinberod restart (`pod4`) waits for it and ends as a
+  normal DEL
 
 The test looks for `host-local` in `$CNI_PLUGIN_DIR`, `/opt/cni/bin` and
 `/usr/lib/cni` (Debian and Ubuntu: `apt install containernetworking-plugins`).

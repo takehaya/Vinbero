@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/containernetworking/cni/pkg/skel"
@@ -24,9 +25,12 @@ type recorder struct {
 	// fail makes the call whose log line starts with this prefix fail.
 	fail string
 	// down makes every vinberod RPC fail as an unreachable vinberod does;
-	// upAfter, when set, ends that after so many more RPCs.
+	// upAfter, when set, ends that after so many more RPCs. hangFor makes
+	// DeviceDetach and VrfAcRemove hang that long (vinberod's RPC timeout),
+	// or until their context ends, and fail with DeadlineExceeded.
 	down    bool
 	upAfter int
+	hangFor time.Duration
 	// links are the host veths the fake netlink has (CreateVeth adds,
 	// DeleteVeth removes).
 	links map[string]bool
@@ -177,8 +181,22 @@ func (f *fakeDaemon) AddAC(_ context.Context, vrf, ifname string) (bool, error) 
 	}
 	return !f.keepsAC, nil
 }
-func (f *fakeDaemon) RemoveAC(_ context.Context, vrf, ifname string) error {
+func (f *fakeDaemon) RemoveAC(ctx context.Context, vrf, ifname string) error {
+	if err := f.r.hang(ctx); err != nil {
+		return err
+	}
 	return f.r.do("rpc ac-remove %s %s", vrf, ifname)
+}
+
+func (r *recorder) hang(ctx context.Context) error {
+	if r.hangFor == 0 {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(r.hangFor):
+	}
+	return connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)
 }
 func (f *fakeDaemon) AttachDevice(_ context.Context, ifname, mode string) error {
 	if err := f.r.do("rpc device-attach %s %s", ifname, mode); err != nil {
@@ -187,7 +205,10 @@ func (f *fakeDaemon) AttachDevice(_ context.Context, ifname, mode string) error 
 	f.attached[ifname] = true
 	return nil
 }
-func (f *fakeDaemon) DetachDevice(_ context.Context, ifname string) error {
+func (f *fakeDaemon) DetachDevice(ctx context.Context, ifname string) error {
+	if err := f.r.hang(ctx); err != nil {
+		return err
+	}
 	delete(f.attached, ifname)
 	return f.r.do("rpc device-detach %s", ifname)
 }

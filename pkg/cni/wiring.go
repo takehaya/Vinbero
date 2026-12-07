@@ -352,7 +352,9 @@ func (p *Plugin) teardown(ctx context.Context, daemon Daemon, store *Store, a At
 		}))
 	}
 	started := time.Now()
-	detachErr, acErr := releaseDaemon(ctx, daemon, a)
+	dctx, cancel := store.outageContext(ctx, started)
+	detachErr, acErr := releaseDaemon(dctx, daemon, a)
+	cancel()
 	unreachable := daemonUnreachable(detachErr) || daemonUnreachable(acErr)
 	if unreachable && a.vethMayGoFirst() {
 		return p.teardownWithoutDaemon(ctx, daemon, store, a, u, started, errors.Join(detachErr, acErr), errs)
@@ -431,6 +433,9 @@ func (p *Plugin) check(args *skel.CmdArgs, op *opRecorder) error {
 		return err
 	}
 	attached, err := p.Daemon(conf.Server).DeviceAttached(ctx, a.HostVeth)
+	if !daemonUnreachable(err) {
+		store.reachable()
+	}
 	if err != nil {
 		return err
 	}

@@ -165,6 +165,69 @@ func TestDelWaitSharesTheOutageDeadline(t *testing.T) {
 	}
 }
 
+// A CHECK that reaches vinberod ends the outage, so a DEL of a later stop
+// waits again even right after the last DEL gave up.
+func TestCheckEndsTheOutage(t *testing.T) {
+	shortWait(t, 400*time.Millisecond)
+	p, r, dir := newTestPlugin(t, "10.100.1.5/24")
+	a, b := testArgs("c1", "tenant-a", 100, ""), testArgs("c2", "tenant-a", 100, "")
+	for _, args := range []*skel.CmdArgs{a, b} {
+		if _, err := p.Add(args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.down = true
+	if err := p.Del(a); err != nil {
+		t.Fatal(err)
+	}
+	r.down = false
+	if err := p.Check(b); err != nil {
+		t.Fatalf("CHECK: %v", err)
+	}
+	if hasMarker(dir) {
+		t.Fatal("CHECK reached vinberod and the outage marker stayed")
+	}
+	r.down = true
+	start := time.Now()
+	if err := p.Del(b); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took < 300*time.Millisecond {
+		t.Errorf("DEL of the new stop took %v, want the wait", took)
+	}
+}
+
+// A hung vinberod: the first DEL of the outage spends vinberod's RPC
+// timeouts, a DEL queued behind it only outageProbe.
+func TestQueuedDelsAgainstAHungDaemon(t *testing.T) {
+	shortWait(t, 200*time.Millisecond)
+	old := outageProbe
+	outageProbe = 50 * time.Millisecond
+	t.Cleanup(func() { outageProbe = old })
+	p, r, _ := newTestPlugin(t, "10.100.1.5/24")
+	a, b := testArgs("c1", "tenant-a", 100, ""), testArgs("c2", "tenant-a", 100, "")
+	for _, args := range []*skel.CmdArgs{a, b} {
+		if _, err := p.Add(args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.hangFor = time.Second
+	start := time.Now()
+	if err := p.Del(a); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took < 2*time.Second {
+		t.Errorf("first DEL took %v, want the two RPC timeouts", took)
+	}
+	start = time.Now()
+	if err := p.Del(b); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Errorf("queued DEL took %v, want about outageProbe", took)
+	}
+}
+
 // DELs queued behind one that waited out the deadline do not wait again.
 func TestQueuedDelsWaitOnce(t *testing.T) {
 	shortWait(t, 500*time.Millisecond)

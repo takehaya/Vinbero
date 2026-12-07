@@ -24,6 +24,11 @@ var daemonWait = 10 * time.Second
 // even when no command reached it meanwhile to end the first.
 const outageGap = 2 * time.Second
 
+// outageProbe bounds the first try of a teardown in an outage whose
+// deadline has passed: a vinberod that is back answers within it, a hung
+// one does not hold every queued DEL for its RPC timeouts. Tests shorten it.
+var outageProbe = time.Second
+
 // sweepInterval is how often ADD and DEL look for attachments whose pod is
 // gone without a DEL (sweepOrphans). Tests change it.
 var sweepInterval = 10 * time.Second
@@ -53,6 +58,22 @@ func (s *Store) unreachableSince(t time.Time) time.Time {
 	}
 	s.writeOutage(start, t)
 	return start
+}
+
+// outageContext bounds the vinberod part of a teardown that begins at t
+// during an outage: by its deadline, or by outageProbe from t once that has
+// passed. Outside an outage ctx is returned as it is, and each RPC has its
+// own timeout.
+func (s *Store) outageContext(ctx context.Context, t time.Time) (context.Context, context.CancelFunc) {
+	start, last, ok := s.readOutage()
+	if !ok || last.After(t) || start.After(last) || t.Sub(last) > outageGap {
+		return ctx, func() {}
+	}
+	deadline := start.Add(daemonWait)
+	if probe := t.Add(outageProbe); deadline.Before(probe) {
+		deadline = probe
+	}
+	return context.WithDeadline(ctx, deadline)
 }
 
 // stillUnreachable records that vinberod was unreachable at t, in the
