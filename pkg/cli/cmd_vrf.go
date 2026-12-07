@@ -187,6 +187,7 @@ func vrfCommand() *cli.Command {
 					&cli.StringFlag{Name: "vrf", Required: true, Usage: "VRF name (reserved name \"global\" maps the AC to the underlay, vrf_id 0)"},
 					&cli.StringFlag{Name: "interface", Required: true, Usage: "Ingress interface name"},
 					&cli.UintFlag{Name: "vlan", Usage: "VLAN ID (0 = untagged)"},
+					&cli.BoolFlag{Name: "remove-with-interface", Usage: "Remove the AC once its interface is gone, instead of keeping it until ac-remove"},
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
@@ -197,7 +198,10 @@ func vrfCommand() *cli.Command {
 					resp, err := clients.Vrf.VrfAcAdd(context.Background(),
 						connect.NewRequest(&v1.VrfAcAddRequest{
 							Name: c.String("vrf"),
-							Ac:   &v1.VrfAc{InterfaceName: c.String("interface"), Vlan: vlan},
+							Ac: &v1.VrfAc{
+								InterfaceName: c.String("interface"), Vlan: vlan,
+								RemoveWithInterface: c.Bool("remove-with-interface"),
+							},
 						}))
 					if err != nil {
 						return err

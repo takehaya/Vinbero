@@ -335,3 +335,142 @@ func TestWatchersRetryAFailedListing(t *testing.T) {
 		eventually(t, "the repeated replay", func() bool { return slices.Contains(ops.learned(), mac.String()) })
 	})
 }
+
+type fakeLinkSubs struct {
+	mu    sync.Mutex
+	chans []chan<- netlink.LinkUpdate
+}
+
+func (f *fakeLinkSubs) subscribe(ch chan<- netlink.LinkUpdate, _ <-chan struct{}, _ netlink.LinkSubscribeOptions) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.chans = append(f.chans, ch)
+	return nil
+}
+
+func (f *fakeLinkSubs) last() (chan<- netlink.LinkUpdate, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.chans) == 0 {
+		return nil, 0
+	}
+	return f.chans[len(f.chans)-1], len(f.chans)
+}
+
+// The kernel drops the IPv4 routes of a deleted device without an
+// RTM_DELROUTE: a link deletion makes the watcher remove the prefixes whose
+// route is gone, and deliver nothing for the others. A bridge port leaving
+// its bridge (RTM_DELLINK of family AF_BRIDGE) is not a deletion. A link
+// subscription that comes back looks again.
+func TestRouteWatcherRemovesRoutesOfADeletedLink(t *testing.T) {
+	shortResubscribe(t)
+	r := func(cidr string) netlink.Route { return newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, cidr)) }
+	var mu sync.Mutex
+	table := []netlink.Route{r("10.1.0.1/32"), r("10.1.0.2/32"), r("10.1.0.3/32")}
+	lists := 0
+	sink := &lockedSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.subscribe = (&fakeRouteSubs{}).subscribe
+	links := &fakeLinkSubs{}
+	w.linkSubscribe = links.subscribe
+	w.routeList = func(uint32) ([]netlink.Route, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		lists++
+		return slices.Clone(table), nil
+	}
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	call := func(cidr string, added bool) sinkCall {
+		return sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: added}
+	}
+	eventually(t, "the replay at Start", func() bool { return len(sink.get()) == 3 })
+	eventually(t, "a link subscription", func() bool { _, n := links.last(); return n == 1 })
+	listed := func() int { mu.Lock(); defer mu.Unlock(); return lists }
+	// Start's resync and the look of the first link subscription.
+	eventually(t, "the listing of the first link subscription", func() bool { return listed() >= 2 })
+
+	// A bridge port leaving its bridge: no listing, nothing delivered.
+	ch, _ := links.last()
+	n0 := listed()
+	port := netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_DELLINK}}
+	port.Family = unix.AF_BRIDGE
+	ch <- port
+	ch <- netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
+	time.Sleep(50 * time.Millisecond)
+	if listed() != n0 || len(sink.get()) != 3 {
+		t.Errorf("a bridge port leaving or a new link listed the tables (%d -> %d) or delivered %v", n0, listed(), sink.get()[3:])
+	}
+
+	// The pod veth of 10.1.0.2 is deleted; its route went with it.
+	mu.Lock()
+	table = []netlink.Route{r("10.1.0.1/32"), r("10.1.0.3/32")}
+	mu.Unlock()
+	n1 := len(sink.get())
+	ch <- netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_DELLINK}}
+	eventually(t, "the removal of 10.1.0.2", func() bool { return slices.Contains(sink.get()[n1:], call("10.1.0.2/32", false)) })
+	if got := sink.get()[n1:]; len(got) != 1 {
+		t.Errorf("a link deletion delivered %v, want only the removal of 10.1.0.2", got)
+	}
+
+	// Deleted while the link subscription was down: caught when it is back.
+	mu.Lock()
+	table = []netlink.Route{r("10.1.0.1/32")}
+	mu.Unlock()
+	close(ch)
+	eventually(t, "a second link subscription", func() bool { _, n := links.last(); return n == 2 })
+	eventually(t, "the removal of 10.1.0.3", func() bool { return slices.Contains(sink.get(), call("10.1.0.3/32", false)) })
+	if slices.Contains(sink.get(), call("10.1.0.1/32", false)) {
+		t.Error("removed a prefix whose route is still there")
+	}
+}
+
+// A listing after a link deletion that fails is retried, so the removal is
+// not lost until the next deletion.
+func TestRouteWatcherRetriesAFailedPrune(t *testing.T) {
+	shortResubscribe(t)
+	r := func(cidr string) netlink.Route { return newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, cidr)) }
+	var mu sync.Mutex
+	table := []netlink.Route{r("10.1.0.1/32"), r("10.1.0.2/32")}
+	failNext := false
+	lists := 0
+	sink := &lockedSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.subscribe = (&fakeRouteSubs{}).subscribe
+	links := &fakeLinkSubs{}
+	w.linkSubscribe = links.subscribe
+	w.routeList = func(uint32) ([]netlink.Route, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		lists++
+		if failNext {
+			failNext = false
+			return nil, errors.New("results may be incomplete or inconsistent")
+		}
+		return slices.Clone(table), nil
+	}
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	eventually(t, "the replay at Start", func() bool { return len(sink.get()) == 2 })
+	eventually(t, "a link subscription", func() bool { _, n := links.last(); return n == 1 })
+	// Start's resync and the look of the first link subscription.
+	eventually(t, "the first listings", func() bool { mu.Lock(); defer mu.Unlock(); return lists >= 2 })
+	mu.Lock()
+	table = []netlink.Route{r("10.1.0.1/32")}
+	failNext = true
+	mu.Unlock()
+	ch, _ := links.last()
+	ch <- netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_DELLINK}}
+	del := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.2/32"), added: false}
+	eventually(t, "the removal after the retry", func() bool { return slices.Contains(sink.get(), del) })
+}

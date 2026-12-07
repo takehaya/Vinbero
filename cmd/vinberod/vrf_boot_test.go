@@ -265,3 +265,50 @@ func mustEnsure(t *testing.T, m *vrf.Manager, name string) vrf.VRF {
 	}
 	return v
 }
+
+// A pod veth deleted while the daemon was down: its AC, saved as going with
+// its interface, is gone after the boot, from the manager and from the state
+// file. A runtime AC without the mark stays, skipped; one whose interface
+// exists keeps working with its mark.
+func TestRestoreVRFs_RemovesACsThatGoWithTheirInterface(t *testing.T) {
+	resMgr, path := resourceManagerAt(t, `{"vrfs":[],"bridges":[],"vrf_objects":{"next_vrf_id":2,"entries":[
+		{"name":"a","vrf_id":1,"runtime_acs":[
+			{"interface":"lo","vlan":0,"remove_with_interface":true},
+			{"interface":"vb-gone0","vlan":0,"remove_with_interface":true},
+			{"interface":"vb-kept0","vlan":0}]}]}}`)
+	mgr := vrf.NewManager()
+	prog := &recordingProg{}
+	if err := restoreVRFs(config.VRFsConfig{}, nil, false, mgr, prog, nil, resMgr, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := mgr.Get("a")
+	want := []vrf.AC{{Interface: "lo"}, {Interface: "vb-kept0"}}
+	if len(v.ACs) != 2 || v.ACs[0] != want[0] || v.ACs[1] != want[1] {
+		t.Errorf("ACs after the boot = %v, want %v", v.ACs, want)
+	}
+	if !mgr.RemovesWithInterface("a", vrf.AC{Interface: "lo"}) {
+		t.Error("lo lost its mark")
+	}
+	if prog.mapping[bpf.IngressACKey{Ifindex: loIfindex}] != 1 || len(prog.mapping) != 1 {
+		t.Errorf("mapping = %v, want only lo", prog.mapping)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		VrfObjects struct {
+			Entries []struct {
+				RuntimeACs []netresource.ManagedAC `json:"runtime_acs"`
+			} `json:"entries"`
+		} `json:"vrf_objects"`
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		t.Fatal(err)
+	}
+	saved := st.VrfObjects.Entries[0].RuntimeACs
+	if len(saved) != 2 || saved[0] != (netresource.ManagedAC{Interface: "lo", RemoveWithInterface: true}) ||
+		saved[1] != (netresource.ManagedAC{Interface: "vb-kept0"}) {
+		t.Errorf("saved runtime_acs = %+v, want lo (marked) and vb-kept0", saved)
+	}
+}

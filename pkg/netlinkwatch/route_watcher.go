@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/fib"
 	"github.com/takehaya/vinbero/pkg/netlinksub"
@@ -62,8 +63,16 @@ type RouteWatcher struct {
 	routeList func(table uint32) ([]netlink.Route, error)
 	// subSt follows the subscription and logs its state changes.
 	subSt *netlinksub.State
-	done  chan struct{}
-	wg    sync.WaitGroup
+	// linkSubscribe opens the link event stream (tests replace it), and
+	// linkSt follows it. The kernel drops the IPv4 routes of a deleted
+	// device without an RTM_DELROUTE, so a link deletion sends on linkGone
+	// (buffered, one pending at most) and follow removes the prefixes whose
+	// route went with it (pruneGone).
+	linkSubscribe func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, options netlink.LinkSubscribeOptions) error
+	linkSt        *netlinksub.State
+	linkGone      chan struct{}
+	done          chan struct{}
+	wg            sync.WaitGroup
 }
 
 // routeSinkEntry is one registered sink and the id its removal is keyed by.
@@ -83,8 +92,12 @@ func NewRouteWatcher(sink RouteSink, logger *zap.Logger) *RouteWatcher {
 		subscribe: netlink.RouteSubscribeWithOptions,
 		routeList: listTable,
 		done:      make(chan struct{}),
+
+		linkSubscribe: netlink.LinkSubscribeWithOptions,
+		linkGone:      make(chan struct{}, 1),
 	}
 	w.subSt = netlinksub.New(w.logger, "routes")
+	w.linkSt = netlinksub.New(w.logger, "route watch: links")
 	if sink != nil {
 		w.nextSinkID++
 		w.sinks = append(w.sinks, routeSinkEntry{id: w.nextSinkID, sink: sink})
@@ -164,22 +177,108 @@ func (w *RouteWatcher) UnregisterTable(table uint32) {
 // follow, so the latest state wins. A subscription that ends (e.g. an ENOBUFS
 // overflow) is subscribed again (netlinksub) and the tables are resynced:
 // their routes are delivered as adds again, and a prefix delivered before
-// whose route is gone now is delivered as removed.
+// whose route is gone now is delivered as removed. A deleted link makes it
+// remove the prefixes whose route the kernel dropped with the device
+// (followLinks).
 func (w *RouteWatcher) Start(ctx context.Context) error {
 	ns, err := netns.Get()
 	if err != nil {
 		return fmt.Errorf("route watcher: %w", err)
 	}
+	linkNs, err := netns.Get()
+	if err != nil {
+		_ = ns.Close()
+		return fmt.Errorf("route watcher: %w", err)
+	}
 	updates, stop, err := w.subscribeRoutes()
 	if err != nil {
 		_ = ns.Close()
+		_ = linkNs.Close()
 		return err
 	}
 	w.wg.Go(func() {
 		defer func() { _ = ns.Close() }()
 		w.follow(ctx, ns, updates, stop)
 	})
+	w.wg.Go(func() {
+		defer func() { _ = linkNs.Close() }()
+		w.followLinks(ctx, linkNs)
+	})
 	return nil
+}
+
+// followLinks signals linkGone for every link deletion in ns, and once per
+// (re)subscription, so a deletion missed while it was not subscribed is
+// caught too. A subscription that ends is opened again after a wait that
+// grows with each failed attempt (netlinksub).
+func (w *RouteWatcher) followLinks(ctx context.Context, ns netns.NsHandle) {
+	quit := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-w.done:
+		}
+		close(quit)
+	}()
+	restored := false
+	for {
+		updates := make(chan netlink.LinkUpdate, 256)
+		stop := make(chan struct{})
+		err := w.linkSubscribe(updates, stop, netlink.LinkSubscribeOptions{
+			Namespace:         &ns,
+			ReceiveBufferSize: 1 << 20,
+			ErrorCallback:     w.linkSt.OnError,
+		})
+		var d time.Duration
+		if err == nil {
+			if restored {
+				w.linkSt.Restored()
+			}
+			w.kickPrune()
+			ended := w.forwardLinkDeletions(quit, updates)
+			close(stop)
+			go drain(updates)
+			if !ended {
+				return
+			}
+			d = w.linkSt.Ended()
+		} else {
+			close(stop)
+			d = w.linkSt.Failed(err)
+		}
+		restored = true
+		if !netlinksub.Wait(quit, d) {
+			return
+		}
+	}
+}
+
+// forwardLinkDeletions signals linkGone for each link deletion until the
+// subscription ends (true) or quit is closed (false). A port leaving a
+// bridge also sends RTM_DELLINK (family AF_BRIDGE) and is not a deletion.
+func (w *RouteWatcher) forwardLinkDeletions(quit <-chan struct{}, updates <-chan netlink.LinkUpdate) bool {
+	for {
+		select {
+		case <-quit:
+			return false
+		case u, ok := <-updates:
+			if !ok {
+				return true
+			}
+			if u.Header.Type == unix.RTM_DELLINK && u.Family != unix.AF_BRIDGE {
+				w.kickPrune()
+			}
+		}
+	}
+}
+
+// kickPrune asks follow to run pruneGone; a request already pending covers
+// this one.
+func (w *RouteWatcher) kickPrune() {
+	select {
+	case w.linkGone <- struct{}{}:
+	default:
+	}
 }
 
 // subscribeRoutes subscribes to route updates in the calling thread's
@@ -227,6 +326,12 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 			return
 		case <-again:
 			again = listing.Result(w.resync())
+		case <-w.linkGone:
+			// A failed listing is retried as a resync, whose removals
+			// cover the prune.
+			if err := w.pruneGone(); err != nil {
+				again = listing.Result(err)
+			}
 		case update, ok := <-updates:
 			if ok {
 				w.handleRouteUpdate(update)
@@ -250,7 +355,17 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 // added: removals first, so a prefix cap (max_prefixes) frees its room
 // before the adds. A table whose listing fails is left as it is, and the
 // error is returned for a retry.
-func (w *RouteWatcher) resync() error {
+func (w *RouteWatcher) resync() error { return w.listTables(true) }
+
+// pruneGone is resync without the adds: it removes the prefixes whose route
+// is gone and delivers nothing else, for a link deletion (the kernel drops
+// the IPv4 routes of a deleted device without an RTM_DELROUTE). Like resync
+// it runs in follow between route updates, so an update that arrives during
+// the listing is applied after it and the latest state wins.
+func (w *RouteWatcher) pruneGone() error { return w.listTables(false) }
+
+// listTables is resync (withAdds) and pruneGone.
+func (w *RouteWatcher) listTables(withAdds bool) error {
 	type reg struct {
 		protos map[int]struct{}
 		gen    uint64
@@ -284,6 +399,9 @@ func (w *RouteWatcher) resync() error {
 		w.mu.RUnlock()
 		for _, p := range gone {
 			w.sendAs(table, r.gen, p, false)
+		}
+		if !withAdds {
+			continue
 		}
 		for p := range present {
 			w.sendAs(table, r.gen, p, true)

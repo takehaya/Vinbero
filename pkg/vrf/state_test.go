@@ -50,7 +50,7 @@ func addRuntimeAC(t *testing.T, m *Manager, name string, ac AC) {
 	if _, err := m.AddAC(name, ac); err != nil {
 		t.Fatalf("AddAC: %v", err)
 	}
-	m.MarkRuntimeAC(name, ac)
+	m.MarkRuntimeAC(name, ac, false)
 }
 
 // Ids survive a restart whatever order the next run touches the VRFs in, and
@@ -435,5 +435,156 @@ func TestState_IDSpaceExhaustion(t *testing.T) {
 	err := NewManager().Restore(State{NextID: math.MaxUint32, VRFs: []PersistedVRF{{Name: "a", ID: 1}}})
 	if err == nil || !strings.Contains(err.Error(), "next_vrf_id") {
 		t.Errorf("Restore with watermark MaxUint32 = %v, want refused", err)
+	}
+}
+
+// goneResolver resolves the names given and reports every other interface
+// gone, as vrf.ResolveByName does.
+func goneResolver(names map[string]uint32) func(string) (uint32, error) {
+	return func(n string) (uint32, error) {
+		if idx, ok := names[n]; ok {
+			return idx, nil
+		}
+		return 0, fmt.Errorf("%w: %s", ErrInterfaceGone, n)
+	}
+}
+
+// An AC that goes with its interface is removed, and the removal saved, by
+// the first Reconcile that finds the interface gone: the one of a restart
+// for a pod deleted while the daemon was down, or the next AC change while it
+// runs. The other runtime ACs stay, skipped.
+func TestState_ACRemovedWithItsInterface(t *testing.T) {
+	store := &fakeStore{}
+	m := NewManager()
+	m.SetStore(store)
+	pod := AC{"vb0", 0}
+	addRuntimeAC(t, m, "tenant", pod)
+	m.MarkRuntimeAC("tenant", pod, true)
+	addRuntimeAC(t, m, "tenant", AC{"tap0", 0})
+	if err := m.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	st := store.last(t)
+	if !reflect.DeepEqual(st.VRFs[0].RemoveWithInterface, []AC{pod}) {
+		t.Fatalf("saved remove_with_interface = %v, want [%v]", st.VRFs[0].RemoveWithInterface, pod)
+	}
+
+	m2 := restart(t, st)
+	m2.SetStore(store)
+	if !m2.RemovesWithInterface("tenant", pod) {
+		t.Fatal("restored AC lost its remove-with-interface mark")
+	}
+	fp := &fakeProg{}
+	if err := m2.Reconcile(goneResolver(map[string]uint32{"tap0": 7}), fp); err != nil {
+		t.Fatalf("Reconcile with the pod veth gone: %v", err)
+	}
+	v, _ := m2.Get("tenant")
+	if !reflect.DeepEqual(v.ACs, []AC{{"tap0", 0}}) || len(v.RemoveWithInterface) != 0 {
+		t.Errorf("after Reconcile ACs = %v (with interface %v), want only tap0", v.ACs, v.RemoveWithInterface)
+	}
+	if m2.IsRuntimeAC("tenant", pod) {
+		t.Error("the removed AC kept its runtime mark")
+	}
+	if len(fp.mapping) != 1 || fp.mapping[bpf.IngressACKey{Ifindex: 7}] != v.ID {
+		t.Errorf("mapping = %v, want only tap0", fp.mapping)
+	}
+	saved := store.last(t).VRFs[0]
+	if !reflect.DeepEqual(saved.RuntimeACs, []AC{{"tap0", 0}}) || len(saved.RemoveWithInterface) != 0 {
+		t.Errorf("saved after the removal = %+v, want only tap0", saved)
+	}
+
+	// tap0 is gone too, but it does not go with its interface.
+	if err := m2.Reconcile(goneResolver(nil), &fakeProg{}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if v, _ := m2.Get("tenant"); !reflect.DeepEqual(v.ACs, []AC{{"tap0", 0}}) {
+		t.Errorf("ACs = %v, want tap0 kept", v.ACs)
+	}
+}
+
+// The AC goes only once the data plane no longer has it: a failed map write
+// keeps it, in memory and in the state file, for the next Reconcile. The
+// front door goes off with the last AC.
+func TestState_ACWithInterfaceKeptOnMapWriteFailure(t *testing.T) {
+	store := &fakeStore{}
+	m := NewManager()
+	m.SetStore(store)
+	pod := AC{"vb0", 0}
+	addRuntimeAC(t, m, "tenant", pod)
+	m.MarkRuntimeAC("tenant", pod, true)
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	saves := len(store.saved)
+	fp := &fakeProg{err: errors.New("map update failed")}
+	if err := m.Reconcile(goneResolver(nil), fp); err == nil {
+		t.Fatal("Reconcile hid the map write failure")
+	}
+	if !m.RemovesWithInterface("tenant", pod) || len(store.saved) != saves {
+		t.Fatal("the AC went although the data plane still has it")
+	}
+	fp.err = nil
+	fp.enabled = true
+	if err := m.Reconcile(goneResolver(nil), fp); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := m.Get("tenant"); len(v.ACs) != 0 || fp.enabled {
+		t.Errorf("after the write ACs = %v, front door enabled %v; want none and off", v.ACs, fp.enabled)
+	}
+}
+
+// The AC goes only when the interface is reported gone: a lookup that fails
+// otherwise says nothing about it, and Reconcile fails as before.
+func TestState_ACWithInterfaceKeptOnLookupFailure(t *testing.T) {
+	m := NewManager()
+	pod := AC{"vb0", 0}
+	addRuntimeAC(t, m, "tenant", pod)
+	m.MarkRuntimeAC("tenant", pod, true)
+	if err := m.Reconcile(func(string) (uint32, error) { return 0, errors.New("ENOBUFS") }, &fakeProg{}); err == nil {
+		t.Fatal("a lookup failure must stay fatal")
+	}
+	if !m.RemovesWithInterface("tenant", pod) {
+		t.Error("the AC went on a lookup failure")
+	}
+}
+
+// The mark follows the last add, and goes with the AC: a removal, a release
+// to the config, and a new add without it all clear it.
+func TestState_RemoveWithInterfaceMarkFollowsTheAC(t *testing.T) {
+	m := NewManager()
+	pod := AC{"vb0", 0}
+	addRuntimeAC(t, m, "tenant", pod)
+	m.MarkRuntimeAC("tenant", pod, true)
+	m.MarkRuntimeAC("tenant", pod, false)
+	if m.RemovesWithInterface("tenant", pod) {
+		t.Error("an add without the mark kept it")
+	}
+	m.MarkRuntimeAC("tenant", pod, true)
+	m.RemoveAC("tenant", pod)
+	addRuntimeAC(t, m, "tenant", pod)
+	if m.RemovesWithInterface("tenant", pod) {
+		t.Error("RemoveAC kept the mark for the next add")
+	}
+	m.MarkRuntimeAC("tenant", pod, true)
+	if _, ok := m.ReleaseRuntimeAC(pod); !ok {
+		t.Fatal("ReleaseRuntimeAC did not find the AC")
+	}
+	if m.RemovesWithInterface("tenant", pod) {
+		t.Error("an AC the config took over kept the mark")
+	}
+	// A mark for an AC the VRF does not hold is not recorded.
+	m.MarkRuntimeAC("tenant", AC{"vb9", 0}, true)
+	if m.RemovesWithInterface("tenant", AC{"vb9", 0}) {
+		t.Error("marked an AC the VRF does not hold")
+	}
+}
+
+func TestState_RestoreRefusesMarkOutsideRuntimeACs(t *testing.T) {
+	m := NewManager()
+	err := m.Restore(State{NextID: 2, VRFs: []PersistedVRF{{
+		Name: "a", ID: 1, RuntimeACs: []AC{{"vb0", 0}}, RemoveWithInterface: []AC{{"vb1", 0}},
+	}}})
+	if err == nil || !strings.Contains(err.Error(), "not one of its runtime ACs") {
+		t.Errorf("Restore = %v, want the mark outside the runtime ACs refused", err)
 	}
 }

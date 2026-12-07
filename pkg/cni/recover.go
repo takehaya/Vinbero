@@ -1,0 +1,314 @@
+package cni
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// daemonWait is how long after the plugin first found vinberod unreachable
+// a DEL still waits for it to answer: long enough for a restart. Every DEL
+// of one outage waits for the same deadline, so DELs queued on the
+// directory lock do not wait one after the other. Tests shorten it.
+var daemonWait = 10 * time.Second
+
+// outageGap ends an outage: when a command begins this long after the last
+// command that found vinberod unreachable, and finds it unreachable too, it
+// begins a new outage. The DELs queued
+// on the directory lock follow each other within milliseconds, so they stay
+// in one outage; vinberod back in between and down again is a new one,
+// even when no command reached it meanwhile to end the first.
+var outageGap = 2 * time.Second
+
+// outageProbe is the least time a command in an outage gives its vinberod
+// calls (an ADD's wiring, a teardown's first try) when the outage's
+// deadline has passed or is closer: a vinberod that is back answers within
+// it, a hung one does not hold every queued command for its RPC timeouts.
+// Tests shorten it.
+var outageProbe = time.Second
+
+// sweepInterval is how often ADD and DEL look for attachments whose pod is
+// gone without a DEL (sweepOrphans). Tests change it.
+var sweepInterval = 10 * time.Second
+
+const (
+	// unreachableMarker holds when the current vinberod outage began and
+	// when vinberod was last found unreachable, as two Unix times in
+	// nanoseconds. An L3 teardown that goes on without vinberod writes it
+	// (teardownWithoutDaemon); a successful ADD, and an L3 teardown or CHECK
+	// that gets an answer from vinberod, removes it. L2 teardowns and
+	// CHECKs leave it alone.
+	unreachableMarker = ".daemon-unreachable"
+	// sweptMarker's mtime is when the last sweep ran.
+	sweptMarker = ".swept"
+)
+
+func warnf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "vinbero: "+format+"\n", args...)
+}
+
+// unreachableSince records that vinberod, tried from tried on, was
+// unreachable until now, and returns when the outage began. The outage goes
+// on while commands keep finding vinberod unreachable; when this command
+// began (took the lock) outageGap or more after the last finding (or the
+// times are after now: the clock was set back), tried begins a new one. The
+// command's start counts: what it did before reaching vinberod (a slow IPAM
+// ADD, an RPC that hung) must not end the outage.
+func (s *Store) unreachableSince(tried, now time.Time) time.Time {
+	start, ok := s.ongoingOutage(now)
+	if !ok {
+		start = tried
+	}
+	s.writeOutage(start, now)
+	return start
+}
+
+// ongoingOutage returns when the outage the command is in began, if it
+// began during one (see unreachableSince); t is now.
+func (s *Store) ongoingOutage(t time.Time) (time.Time, bool) {
+	start, last, ok := s.readOutage()
+	began := t
+	if !s.lockedAt.IsZero() && s.lockedAt.Before(t) {
+		began = s.lockedAt
+	}
+	if !ok || last.After(t) || start.After(last) || began.Sub(last) > outageGap {
+		return time.Time{}, false
+	}
+	return start, true
+}
+
+// outageContext bounds the vinberod calls a command makes from t, if the
+// command began during an outage: by the outage's deadline, but never to
+// less than outageProbe from t. Otherwise ctx is returned as it is, and
+// each RPC has its own timeout.
+func (s *Store) outageContext(ctx context.Context, t time.Time) (context.Context, context.CancelFunc) {
+	start, ok := s.ongoingOutage(t)
+	if !ok {
+		return ctx, func() {}
+	}
+	deadline := start.Add(daemonWait)
+	if probe := t.Add(outageProbe); deadline.Before(probe) {
+		deadline = probe
+	}
+	return context.WithDeadline(ctx, deadline)
+}
+
+// stillUnreachable records that vinberod was unreachable at t, in the
+// outage unreachableSince began.
+func (s *Store) stillUnreachable(t time.Time) {
+	if start, _, ok := s.readOutage(); ok && !start.After(t) {
+		s.writeOutage(start, t)
+	}
+}
+
+func (s *Store) readOutage() (start, last time.Time, ok bool) {
+	data, err := os.ReadFile(filepath.Join(s.Dir, unreachableMarker))
+	if err != nil {
+		return time.Time{}, time.Time{}, false
+	}
+	var startNs, lastNs int64
+	if _, err := fmt.Sscan(string(data), &startNs, &lastNs); err != nil {
+		return time.Time{}, time.Time{}, false
+	}
+	return time.Unix(0, startNs), time.Unix(0, lastNs), true
+}
+
+func (s *Store) writeOutage(start, last time.Time) {
+	p := filepath.Join(s.Dir, unreachableMarker)
+	if err := os.WriteFile(p, fmt.Appendf(nil, "%d %d\n", start.UnixNano(), last.UnixNano()), 0o600); err != nil {
+		warnf("record the vinberod outage in %s: %v", p, err)
+	}
+}
+
+// reachable ends the outage: vinberod answered.
+func (s *Store) reachable() {
+	p := filepath.Join(s.Dir, unreachableMarker)
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		warnf("remove %s: %v", p, err)
+	}
+}
+
+// sweepDue reports whether the last sweep is interval or more before t (or
+// after t: the clock was set back), and if so records t as this sweep's
+// time.
+func (s *Store) sweepDue(t time.Time, interval time.Duration) bool {
+	p := filepath.Join(s.Dir, sweptMarker)
+	if st, err := os.Stat(p); err == nil && !st.ModTime().After(t) && t.Sub(st.ModTime()) < interval {
+		return false
+	}
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		warnf("record the sweep in %s: %v", p, err)
+		return false
+	}
+	_ = os.Chtimes(p, t, t)
+	return true
+}
+
+// List returns the records in the directory. A file that does not decode,
+// or is not named after the attachment it records, is skipped.
+func (s *Store) List() ([]Attachment, error) {
+	entries, err := os.ReadDir(s.Dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []Attachment
+	for _, e := range entries {
+		name := e.Name()
+		if !e.Type().IsRegular() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(s.Dir, name))
+		if err != nil {
+			continue
+		}
+		var a Attachment
+		if json.Unmarshal(data, &a) != nil || checkKey(a.ContainerID, a.IfName) != nil ||
+			s.path(a.ContainerID, a.IfName) != filepath.Join(s.Dir, name) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+// vethMayGoFirst reports whether the veth and the address may go before
+// vinberod has removed the AC, because vinberod removes the AC itself once
+// the veth is gone (VrfAcAdd remove_with_interface). That holds for a record
+// this plugin wrote, unless vinberod answered that it keeps the AC. A
+// record of an older plugin (no Conf) keeps the veth until the AC is gone.
+func (a Attachment) vethMayGoFirst() bool {
+	return len(a.Conf) > 0 && !a.DaemonKeepsAC
+}
+
+// releaseVethAndAddress deletes the veth and then releases the address. A
+// veth that could not be deleted keeps its address: the pod may still
+// use it, and a record kept for a retry is not swept while the veth is
+// there.
+func (p *Plugin) releaseVethAndAddress(ctx context.Context, a Attachment, u undo) error {
+	if err := p.Net.DeleteVeth(a.HostVeth); err != nil {
+		return err
+	}
+	return p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner)
+}
+
+// releaseDaemon takes the attachment off the data plane and out of the VRF
+// in vinberod.
+func releaseDaemon(ctx context.Context, daemon Daemon, a Attachment) (detachErr, acErr error) {
+	detachErr = daemon.DetachDevice(ctx, a.HostVeth)
+	acErr = daemon.RemoveAC(ctx, a.VRF, a.HostVeth)
+	return detachErr, acErr
+}
+
+// teardownWithoutDaemon finishes a teardown vinberod did not answer for
+// (daemonErr), which began at started. The veth, with the pod's interface,
+// and the address go first. A DEL (u.wait) then waits for vinberod to take
+// the attachment off the data plane and out of the VRF, until daemonWait
+// after the outage began. Without an answer the record goes anyway:
+// vinberod removes the AC once it finds the veth gone and forgets the
+// attachment of a deleted interface. If vinberod answers with an error, the
+// record stays for a retry, as for any failed step. errs are the errors of
+// the steps before. It reports whether vinberod never answered.
+func (p *Plugin) teardownWithoutDaemon(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo, started time.Time, daemonErr error, errs []error) (bool, error) {
+	since := store.unreachableSince(started, time.Now())
+	errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
+	if err := errors.Join(errs...); err != nil {
+		// The outage goes on for the commands queued behind this one,
+		// however long the deletions took.
+		store.stillUnreachable(time.Now())
+		return false, err
+	}
+	err := daemonErr
+	if u.wait {
+		err = waitForDaemon(ctx, daemon, a, since.Add(daemonWait), err)
+	}
+	switch {
+	case err == nil:
+		store.reachable()
+	case !daemonUnreachable(err):
+		store.reachable() // vinberod answered: the outage is over
+		return false, err
+	default:
+		store.stillUnreachable(time.Now())
+		warnf("vinberod did not answer; container %s interface %s is undone without it, and vinberod removes the AC of %s once it finds the veth gone: %v",
+			a.ContainerID, a.IfName, a.HostVeth, err)
+	}
+	return err != nil, store.Delete(a.ContainerID, a.IfName)
+}
+
+// waitForDaemon retries the vinberod part of a teardown until vinberod
+// answers or deadline passes, and returns the last error.
+func waitForDaemon(ctx context.Context, daemon Daemon, a Attachment, deadline time.Time, err error) error {
+	for delay := 50 * time.Millisecond; daemonUnreachable(err); delay = min(2*delay, time.Second) {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return err
+		}
+		time.Sleep(min(delay, left))
+		rctx, cancel := context.WithDeadline(ctx, deadline)
+		detachErr, acErr := releaseDaemon(rctx, daemon, a)
+		cancel()
+		err = errors.Join(detachErr, acErr)
+	}
+	return err
+}
+
+// sweepOrphans undoes, at most every sweepInterval, the attachments in the
+// directory whose host veth is gone. The veth pair goes with the pod's
+// network namespace, so their pod is gone and its DEL never came: the
+// runtime crashed, the node restarted, or the DEL was lost on the way. The
+// caller holds the directory lock, so no ADD is between writing its record
+// and creating its veth. The command's own attachment (selfID, selfIf) is
+// the command's to undo, and a record of an older plugin has no network
+// configuration to release its address with; both are left alone. It
+// returns how many it undid.
+func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf string) int {
+	if !store.sweepDue(time.Now(), sweepInterval) {
+		return 0
+	}
+	recs, err := store.List()
+	if err != nil {
+		warnf("sweep %s: %v", store.Dir, err)
+		return 0
+	}
+	links, err := p.Net.HostLinks()
+	if err != nil {
+		warnf("sweep %s: %v", store.Dir, err)
+		return 0
+	}
+	n := 0
+	for _, a := range recs {
+		if (a.ContainerID == selfID && a.IfName == selfIf) || len(a.Conf) == 0 || a.HostVeth == "" {
+			continue
+		}
+		if _, ok := links[a.HostVeth]; ok {
+			continue
+		}
+		if err := p.undoOrphan(ctx, store, a); err != nil {
+			warnf("undo container %s interface %s, whose veth %s is gone: %v", a.ContainerID, a.IfName, a.HostVeth, err)
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// undoOrphan undoes an attachment with the network configuration and
+// CNI_ARGS its ADD recorded, as its DEL would have, without waiting for an
+// unreachable vinberod.
+func (p *Plugin) undoOrphan(ctx context.Context, store *Store, a Attachment) error {
+	conf, err := ParseConf(a.Conf)
+	if err != nil {
+		return fmt.Errorf("recorded network configuration: %w", err)
+	}
+	_, err = p.teardown(ctx, p.Daemon(conf.Server), store, a, undo{
+		ipamType: conf.IPAM.Type,
+		conf:     a.Conf,
+		owner:    Owner{ContainerID: a.ContainerID, IfName: a.IfName, Args: a.CNIArgs},
+	})
+	return err
+}

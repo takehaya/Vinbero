@@ -9,7 +9,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"connectrpc.com/connect"
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
 	current "github.com/containernetworking/cni/pkg/types/100"
@@ -22,11 +24,36 @@ type recorder struct {
 	calls []string
 	// fail makes the call whose log line starts with this prefix fail.
 	fail string
+	// down makes every vinberod RPC fail as an unreachable vinberod does;
+	// upAfter, when set, ends that after so many more RPCs. hangFor makes
+	// EnsureVRF, EnsureBridgeDomain, DeviceDetach and VrfAcRemove hang that
+	// long (vinberod's RPC timeout), or until their context ends, and fail
+	// with DeadlineExceeded.
+	down    bool
+	upAfter int
+	hangFor time.Duration
+	// hangOnly, when set, limits hangFor to the RPCs it names
+	// ("vrf-create", "bd-verify", "device-detach", "ac-remove").
+	hangOnly map[string]bool
+	// links are the host veths the fake netlink has (CreateVeth adds,
+	// DeleteVeth removes).
+	links map[string]bool
+	// ipamDels are the owners IPAM DEL released, in order.
+	ipamDels []Owner
 }
 
 func (r *recorder) do(format string, args ...any) error {
 	call := fmt.Sprintf(format, args...)
 	r.calls = append(r.calls, call)
+	if r.down && strings.HasPrefix(call, "rpc ") {
+		if r.upAfter > 0 {
+			r.upAfter--
+			if r.upAfter == 0 {
+				r.down = false
+			}
+		}
+		return connect.NewError(connect.CodeUnavailable, errors.New("dial tcp 127.0.0.1:8080: connect: connection refused"))
+	}
 	if r.fail != "" && strings.HasPrefix(call, r.fail) {
 		return errors.New("injected failure: " + call)
 	}
@@ -43,7 +70,14 @@ type fakeNet struct {
 }
 
 func (f fakeNet) CreateVeth(ns, podIf, hostIf, tmpIf string, mtu int) (Veth, error) {
-	return Veth{HostMAC: hostMAC, PodMAC: podMAC}, f.r.do("veth %s %s %s mtu=%d", ns, podIf, hostIf, mtu)
+	if err := f.r.do("veth %s %s %s mtu=%d", ns, podIf, hostIf, mtu); err != nil {
+		return Veth{}, err
+	}
+	if f.r.links == nil {
+		f.r.links = map[string]bool{}
+	}
+	f.r.links[hostIf] = true
+	return Veth{HostMAC: hostMAC, PodMAC: podMAC}, nil
 }
 func (f fakeNet) ConfigurePod(p PodConfig) error {
 	return f.r.do("pod %s %s routes=%v gw=%s", p.IfName, p.Address, p.Routes, p.GwMAC)
@@ -56,7 +90,20 @@ func (f fakeNet) DelHostRoute(h HostConfig) error {
 	return f.r.do("route-del %s table=%d %s", h.Veth, h.TableID, h.PodIP)
 }
 func (f fakeNet) DeleteVeth(hostIf string) error {
-	return f.r.do("veth-del %s", hostIf)
+	if err := f.r.do("veth-del %s", hostIf); err != nil {
+		return err
+	}
+	delete(f.r.links, hostIf)
+	return nil
+}
+
+// HostLinks is not logged: the sweep reads it, and most tests do not care.
+func (f fakeNet) HostLinks() (map[string]struct{}, error) {
+	out := map[string]struct{}{}
+	for name := range f.r.links {
+		out[name] = struct{}{}
+	}
+	return out, nil
 }
 func (f fakeNet) CheckPod(p PodConfig) error   { return f.r.do("check-pod %s %s", p.IfName, p.Address) }
 func (f fakeNet) CheckHost(h HostConfig) error { return f.r.do("check-host %s %s", h.Veth, h.PodIP) }
@@ -84,9 +131,13 @@ type fakeIPAM struct {
 	r        *recorder
 	ip       string
 	checkErr error
+	// delay slows ADD down, as an IPAM plugin behind a busy API server;
+	// delDelay slows DEL down.
+	delay, delDelay time.Duration
 }
 
 func (f fakeIPAM) Add(_ context.Context, typ string, _ []byte) (*current.Result, error) {
+	time.Sleep(f.delay)
 	if err := f.r.do("ipam-add %s", typ); err != nil {
 		return nil, err
 	}
@@ -94,8 +145,13 @@ func (f fakeIPAM) Add(_ context.Context, typ string, _ []byte) (*current.Result,
 	ipn.IP, _, _ = net.ParseCIDR(f.ip)
 	return &current.Result{IPs: []*current.IPConfig{{Address: *ipn}}}, nil
 }
-func (f fakeIPAM) Del(_ context.Context, typ string, _ []byte) error {
-	return f.r.do("ipam-del %s", typ)
+func (f fakeIPAM) Del(_ context.Context, typ string, _ []byte, owner Owner) error {
+	time.Sleep(f.delDelay)
+	if err := f.r.do("ipam-del %s", typ); err != nil {
+		return err
+	}
+	f.r.ipamDels = append(f.r.ipamDels, owner)
+	return nil
 }
 func (f fakeIPAM) Check(_ context.Context, typ string, _ []byte) error {
 	if err := f.r.do("ipam-check %s", typ); err != nil {
@@ -118,19 +174,41 @@ type fakeDaemon struct {
 	r        *recorder
 	attached map[string]bool
 	circuits map[string]uint32
+	// keepsAC answers VrfAcAdd as a vinberod without remove_with_interface.
+	keepsAC bool
 }
 
-func (f *fakeDaemon) EnsureVRF(_ context.Context, name string, table uint32) error {
+func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) error {
+	if err := f.r.hang(ctx, "vrf-create"); err != nil {
+		return err
+	}
 	return f.r.do("rpc vrf-create %s %d", name, table)
 }
 func (f *fakeDaemon) EnsureBinding(_ context.Context, b Binding) error {
 	return f.r.do("rpc vrf-bgp-bind %s %s %s", b.VRF, b.RD, b.Locator)
 }
-func (f *fakeDaemon) AddAC(_ context.Context, vrf, ifname string) error {
-	return f.r.do("rpc ac-add %s %s", vrf, ifname)
+func (f *fakeDaemon) AddAC(_ context.Context, vrf, ifname string) (bool, error) {
+	if err := f.r.do("rpc ac-add %s %s", vrf, ifname); err != nil {
+		return false, err
+	}
+	return !f.keepsAC, nil
 }
-func (f *fakeDaemon) RemoveAC(_ context.Context, vrf, ifname string) error {
+func (f *fakeDaemon) RemoveAC(ctx context.Context, vrf, ifname string) error {
+	if err := f.r.hang(ctx, "ac-remove"); err != nil {
+		return err
+	}
 	return f.r.do("rpc ac-remove %s %s", vrf, ifname)
+}
+
+func (r *recorder) hang(ctx context.Context, rpc string) error {
+	if r.hangFor == 0 || (r.hangOnly != nil && !r.hangOnly[rpc]) {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(r.hangFor):
+	}
+	return connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)
 }
 func (f *fakeDaemon) AttachDevice(_ context.Context, ifname, mode string) error {
 	if err := f.r.do("rpc device-attach %s %s", ifname, mode); err != nil {
@@ -139,14 +217,20 @@ func (f *fakeDaemon) AttachDevice(_ context.Context, ifname, mode string) error 
 	f.attached[ifname] = true
 	return nil
 }
-func (f *fakeDaemon) DetachDevice(_ context.Context, ifname string) error {
+func (f *fakeDaemon) DetachDevice(ctx context.Context, ifname string) error {
+	if err := f.r.hang(ctx, "device-detach"); err != nil {
+		return err
+	}
 	delete(f.attached, ifname)
 	return f.r.do("rpc device-detach %s", ifname)
 }
 func (f *fakeDaemon) DeviceAttached(_ context.Context, ifname string) (bool, error) {
 	return f.attached[ifname], f.r.do("rpc device-list")
 }
-func (f *fakeDaemon) EnsureBridgeDomain(_ context.Context, vrf, bridge string, bdID uint32) error {
+func (f *fakeDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) error {
+	if err := f.r.hang(ctx, "bd-verify"); err != nil {
+		return err
+	}
 	return f.r.do("rpc bd-verify %s %s %d", vrf, bridge, bdID)
 }
 func (f *fakeDaemon) AddBridgeMember(_ context.Context, vrf, ifname string) error {

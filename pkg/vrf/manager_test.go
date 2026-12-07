@@ -14,9 +14,14 @@ type fakeProg struct {
 	enabled     bool
 	defaultDeny bool
 	denyAction  uint8
+	// err fails SetIngressVrf.
+	err error
 }
 
 func (f *fakeProg) SetIngressVrf(m map[bpf.IngressACKey]uint32) error {
+	if f.err != nil {
+		return f.err
+	}
 	f.mapping = m
 	return nil
 }
@@ -407,9 +412,9 @@ func TestManager_Reconcile_SkipsVanishedRuntimeAC(t *testing.T) {
 	}
 	m := NewManager()
 	_, _ = m.AddAC("a", AC{"vb0", 0})
-	m.MarkRuntimeAC("a", AC{"vb0", 0})
+	m.MarkRuntimeAC("a", AC{"vb0", 0}, false)
 	_, _ = m.AddAC("a", AC{"vb1", 0})
-	m.MarkRuntimeAC("a", AC{"vb1", 0})
+	m.MarkRuntimeAC("a", AC{"vb1", 0}, false)
 	fp := &fakeProg{}
 	if err := m.Reconcile(gone(map[string]uint32{"vb1": 21}), fp); err != nil {
 		t.Fatalf("Reconcile with a vanished runtime AC: %v", err)

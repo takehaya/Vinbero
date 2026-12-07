@@ -4,6 +4,8 @@
 # pod-to-pod traffic over SRv6, the /32 VPNv4 advertisement, and that DEL
 # withdraws the route and detaches the veth. A second tenant reuses the
 # first tenant's subnets, down to the addresses, and the two stay apart.
+# Last, DELs while vinberod is stopped or restarting, and pods whose
+# network namespace goes without a DEL, leave nothing behind.
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -122,6 +124,7 @@ netconf() {
   "tableId": $table,
   $binding
   "dataDir": "$work/cni-pe$node",
+  "opLog": "$work/ops-pe$node.jsonl",
   "ipam": {
     "type": "host-local",
     "dataDir": "$work/ipam-pe$node",
@@ -399,6 +402,108 @@ check "DEL pod2" cni 2 DEL $POD2
 eventually "PE1 withdrew pod2's /32" no_headend_to 1 "$ip2"
 check "only the config device is left (PE1)" only_config_device 1
 check "the VRF stays after the last pod" ip -n "$PE1" link show tenant-a
+
+# vinberod unavailable during DELs, and pods gone without a DEL, on PE1.
+# local_leftovers <pod> <ip> <veth>: what the pod's attachment left on PE1
+# that the kernel and the files show; daemon_leftovers: what vinberod
+# holds for it. Each prints one word per item, nothing when clean.
+local_leftovers() {
+    local pod=$1 ip=$2 veth=$3 out=()
+    [[ -e "$work/cni-pe1/${pod}_net1.json" ]] && out+=(record)
+    [[ -e "$work/ipam-pe1/tenant-a/$ip" ]] && out+=(lease)
+    ip -n "$PE1" link show "$veth" >/dev/null 2>&1 && out+=(veth)
+    static_route 1 "$ip" >/dev/null 2>&1 && out+=(route)
+    echo "${out[*]}"
+}
+daemon_leftovers() {
+    local veth=$1 out=()
+    has_ac 1 "$veth" >/dev/null 2>&1 && out+=(ac)
+    device_attached 1 "$veth" >/dev/null 2>&1 && out+=(device)
+    echo "${out[*]}"
+}
+nothing_left() {
+    local desc=$1 left
+    shift
+    left=$("$@")
+    if [[ -z "$left" ]]; then pass "$desc"; else fail "$desc (left: $left)"; fi
+}
+veth_gone() {
+    ! ip -n "$PE1" link show "$1" >/dev/null 2>&1
+}
+# last_del_without_daemon <pod>: the opLog's last DEL of the pod finished
+# without vinberod.
+last_del_without_daemon() {
+    jq -se --arg c "$1" '[.[] | select(.command == "DEL" and .containerId == $c)] | last | .daemonUnreachable == true and (.error | not)' \
+        "$work/ops-pe1.jsonl"
+}
+no_ac_left() {
+    ctl "$PE1" --json vrf show | jq -e '[.vrfs[]? | select(.name == "tenant-a") | .acs[]?] | length == 0'
+}
+last_del_clean() {
+    jq -se --arg c "$1" '[.[] | select(.command == "DEL" and .containerId == $c)] | last | (.daemonUnreachable | not) and (.error | not)' \
+        "$work/ops-pe1.jsonl"
+}
+
+declare -A rip=() rveth=()
+for pod in "$POD3" "$POD4" "$POD5" "$POD6"; do
+    check "ADD $pod on PE1" cni_add 1 "$pod"
+    rip[$pod]=$(pod_ip "$pod")
+    rveth[$pod]=$(host_veth "$pod")
+    eventually "PE2 imported $pod's /32" headend_to 2 "${rip[$pod]}"
+done
+
+# A pod whose network namespace is already gone: its DEL succeeds and
+# leaves nothing behind.
+ip netns del "$POD5"
+eventually "pod5's veth went with its network namespace" veth_gone "${rveth[$POD5]}"
+check "DEL pod5 after its network namespace went" cni 1 DEL "$POD5"
+nothing_left "pod5: nothing left on PE1" local_leftovers "$POD5" "${rip[$POD5]}" "${rveth[$POD5]}"
+nothing_left "pod5: nothing left in vinberod" daemon_leftovers "${rveth[$POD5]}"
+eventually "PE2 withdrew pod5's /32" no_headend_to 2 "${rip[$POD5]}"
+
+# vinberod stopped. pod6's namespace goes and no DEL ever comes for it;
+# the next command sweeps it (the last sweep is set back past the 10 s
+# interval). pod3's DEL waits 10 s for vinberod, then finishes without it.
+stop_pe 1
+ip netns del "$POD6"
+touch -d '1 minute ago' "$work/cni-pe1/.swept"
+eventually "pod6's veth went with its network namespace" veth_gone "${rveth[$POD6]}"
+t0=$(date +%s)
+check "DEL pod3 with vinberod stopped" cni 1 DEL "$POD3"
+waited=$(($(date +%s) - t0))
+echo "DEL pod3 took ${waited}s"
+check "the DEL waited about 10 s for vinberod" test "$waited" -ge 9 -a "$waited" -le 25
+check "op log: pod3's DEL finished without vinberod" last_del_without_daemon "$POD3"
+nothing_left "pod3: nothing left on PE1 while vinberod is stopped" local_leftovers "$POD3" "${rip[$POD3]}" "${rveth[$POD3]}"
+nothing_left "pod6 (no DEL): swept while vinberod is stopped" local_leftovers "$POD6" "${rip[$POD6]}" "${rveth[$POD6]}"
+check "op log: the DEL swept pod6" \
+    jq -se --arg c "$POD3" '[.[] | select(.command == "DEL" and .containerId == $c)] | last | .swept == 1' "$work/ops-pe1.jsonl"
+start_pe 1
+# CHECK reaches vinberod, which ends the outage: the next stop is a new one.
+check "CHECK pod4 after the restart" cni 1 CHECK "$POD4"
+nothing_left "pod3: vinberod dropped its AC and attachment at the restart" daemon_leftovers "${rveth[$POD3]}"
+nothing_left "pod6: vinberod dropped its AC and attachment at the restart" daemon_leftovers "${rveth[$POD6]}"
+check_not "the dropped ACs are not in PE1's state file" \
+    grep -q -e "${rveth[$POD3]}" -e "${rveth[$POD6]}" "$work/pe1-state.json"
+eventually "PE2 imported pod4's /32 again after the restart" headend_to 2 "${rip[$POD4]}"
+check "PE1 did not advertise pod3's /32 again" no_headend_to 2 "${rip[$POD3]}"
+check "PE1 did not advertise pod6's /32 again" no_headend_to 2 "${rip[$POD6]}"
+
+# vinberod restarting: a DEL in the outage waits for it and ends as usual.
+stop_pe 1
+cni 1 DEL "$POD4" > "$work/del-pod4.out" 2>&1 &
+del_pid=$!
+sleep 1
+start_pe 1
+del_rc=0
+wait "$del_pid" || del_rc=$?
+check "DEL pod4 during the restart" test "$del_rc" -eq 0
+check "op log: pod4's DEL finished with vinberod" last_del_clean "$POD4"
+nothing_left "pod4: nothing left on PE1" local_leftovers "$POD4" "${rip[$POD4]}" "${rveth[$POD4]}"
+nothing_left "pod4: nothing left in vinberod" daemon_leftovers "${rveth[$POD4]}"
+eventually "PE2 withdrew pod4's /32" no_headend_to 2 "${rip[$POD4]}"
+check "only the config device is left (PE1) at the end" only_config_device 1
+check "no AC is left in tenant-a (PE1)" no_ac_left
 
 echo "=========================================="
 echo "Passed: $PASS  Failed: $FAIL"

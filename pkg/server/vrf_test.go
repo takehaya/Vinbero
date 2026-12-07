@@ -1534,3 +1534,105 @@ func TestVrfServer_ShowTableHeldOpen(t *testing.T) {
 		t.Errorf("table_held_open = %v, want the circuit on vrf-a only", got)
 	}
 }
+
+// An AC added with remove_with_interface says so in the answers, is saved
+// with the mark, and goes at the next AC change after its interface is gone;
+// a repeated add takes the request's mark.
+func TestVrfServer_AcRemovedWithInterface(t *testing.T) {
+	s, _ := newTestVrfServer()
+	store := &fakeVrfStore{}
+	s.mgr.SetStore(store)
+	present := map[string]uint32{"vb-a": 21, "vb-b": 22, "tap0": 23}
+	s.resolve = func(n string) (uint32, error) {
+		if i, ok := present[n]; ok {
+			return i, nil
+		}
+		return 0, fmt.Errorf("%w: %s", vrf.ErrInterfaceGone, n)
+	}
+	ctx := context.Background()
+	add := func(name string, withIf bool) *v1.Vrf {
+		t.Helper()
+		resp, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+			Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: name, RemoveWithInterface: withIf},
+		}))
+		if err != nil {
+			t.Fatalf("add %s: %v", name, err)
+		}
+		return resp.Msg.GetVrf()
+	}
+	marked := func(v *v1.Vrf, name string) bool {
+		return slices.ContainsFunc(v.GetAcs(), func(ac *v1.VrfAc) bool {
+			return ac.GetInterfaceName() == name && ac.GetRemoveWithInterface()
+		})
+	}
+	if v := add("vb-a", true); !marked(v, "vb-a") {
+		t.Errorf("VrfAcAdd answer %v does not mark vb-a", v.GetAcs())
+	}
+	add("tap0", false)
+	if v := add("vb-b", false); marked(v, "vb-b") {
+		t.Error("vb-b marked without asking")
+	}
+	if v := add("vb-b", true); !marked(v, "vb-b") {
+		t.Error("a repeated add did not take the mark")
+	}
+	saved := store.saved[len(store.saved)-1].VRFs[0]
+	if !slices.Equal(saved.RemoveWithInterface, []vrf.AC{{Interface: "vb-a"}, {Interface: "vb-b"}}) {
+		t.Errorf("saved marks %v, want vb-a and vb-b", saved.RemoveWithInterface)
+	}
+
+	delete(present, "vb-a")
+	delete(present, "tap0")
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{
+		Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: "vb-b"},
+	})); err != nil {
+		t.Fatalf("remove vb-b: %v", err)
+	}
+	show, err := s.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{}))
+	if err != nil {
+		t.Fatalf("VrfShow: %v", err)
+	}
+	var acs []string
+	for _, v := range show.Msg.GetVrfs() {
+		for _, ac := range v.GetAcs() {
+			acs = append(acs, ac.GetInterfaceName())
+		}
+	}
+	if !slices.Equal(acs, []string{"tap0"}) {
+		t.Errorf("ACs after the change = %v, want only tap0 (vb-a went with its interface)", acs)
+	}
+	if last := store.saved[len(store.saved)-1].VRFs[0]; !slices.Equal(last.RuntimeACs, []vrf.AC{{Interface: "tap0"}}) {
+		t.Errorf("saved %v, want only tap0", last.RuntimeACs)
+	}
+}
+
+// A repeated add decides for its own reconcile: without the mark, an AC
+// whose interface is already gone stays (skipped) instead of going.
+func TestVrfServer_RepeatedAcAddDecidesBeforeTheReconcile(t *testing.T) {
+	s, _ := newTestVrfServer()
+	present := map[string]uint32{"vb-a": 21}
+	s.resolve = func(n string) (uint32, error) {
+		if i, ok := present[n]; ok {
+			return i, nil
+		}
+		return 0, fmt.Errorf("%w: %s", vrf.ErrInterfaceGone, n)
+	}
+	ctx := context.Background()
+	add := func(withIf bool) *v1.Vrf {
+		t.Helper()
+		resp, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+			Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: "vb-a", RemoveWithInterface: withIf},
+		}))
+		if err != nil {
+			t.Fatalf("add: %v", err)
+		}
+		return resp.Msg.GetVrf()
+	}
+	add(true)
+	delete(present, "vb-a")
+	if v := add(false); len(v.GetAcs()) != 1 || v.GetAcs()[0].GetRemoveWithInterface() {
+		t.Errorf("ACs after the add without the mark = %v, want vb-a kept and unmarked", v.GetAcs())
+	}
+	if v := add(true); len(v.GetAcs()) != 0 {
+		t.Errorf("ACs after the add with the mark = %v, want vb-a gone with its interface", v.GetAcs())
+	}
+}

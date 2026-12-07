@@ -57,6 +57,9 @@ type Netops interface {
 	DeleteVeth(hostIf string) error
 	CheckPod(p PodConfig) error
 	CheckHost(h HostConfig) error
+	// HostLinks lists the names of the interfaces in the host network
+	// namespace, in one dump.
+	HostLinks() (map[string]struct{}, error)
 
 	// --- L2 mode ---
 	// LinkUp brings a host interface up; a missing one is an error.
@@ -338,6 +341,18 @@ func (kernelNetops) CheckHost(h HostConfig) error {
 		return fmt.Errorf("route %s/32 dev %s table %d proto static is missing", h.PodIP, h.Veth, h.TableID)
 	}
 	return nil
+}
+
+func (kernelNetops) HostLinks() (map[string]struct{}, error) {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return nil, fmt.Errorf("list interfaces: %w", err)
+	}
+	out := make(map[string]struct{}, len(links))
+	for _, l := range links {
+		out[l.Attrs().Name] = struct{}{}
+	}
+	return out, nil
 }
 
 func prefixToIPNet(p netip.Prefix) *net.IPNet {

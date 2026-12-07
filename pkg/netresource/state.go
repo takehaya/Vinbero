@@ -165,6 +165,9 @@ type ManagedVrfObject struct {
 type ManagedAC struct {
 	Interface string `json:"interface"`
 	VLAN      uint16 `json:"vlan"`
+	// RemoveWithInterface: the AC is removed once its interface is gone
+	// instead of being skipped (VrfAcAdd remove_with_interface).
+	RemoveWithInterface bool `json:"remove_with_interface,omitempty"`
 }
 
 // ManagedDevice is a runtime-attached device: the interface name and the

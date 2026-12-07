@@ -740,8 +740,9 @@ func (s *VrfServer) VrfAcAdd(
 	}
 	// Roll back only what this call changed: if the AC was already present
 	// (added == false), a reconcile failure must not remove the pre-existing
-	// AC. A VRF this call created goes again; its id stays retired.
-	undo := func() error { return nil }
+	// AC, only put its mark back. A VRF this call created goes again; its id
+	// stays retired.
+	undo := s.remarkRuntimeAC(name, acVal, added, ac.GetRemoveWithInterface())
 	if added {
 		undo = func() error {
 			s.mgr.RemoveAC(name, acVal)
@@ -759,7 +760,7 @@ func (s *VrfServer) VrfAcAdd(
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	if added {
-		s.mgr.MarkRuntimeAC(name, acVal)
+		s.mgr.MarkRuntimeAC(name, acVal, ac.GetRemoveWithInterface())
 	}
 	if err := s.mgr.Save(); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, notSaved("ac added", err))
@@ -767,6 +768,24 @@ func (s *VrfServer) VrfAcAdd(
 	id, _ := s.mgr.IDForName(name)
 	v, _ := s.mgr.ByID(id)
 	return connect.NewResponse(&v1.VrfAcAddResponse{Vrf: vrfToProto(v)}), nil
+}
+
+// remarkRuntimeAC gives a runtime AC that a repeated VrfAcAdd names the
+// request's remove_with_interface before the reconcile, so the request
+// decides whether that reconcile removes it when its interface is gone, and
+// returns the undo that puts the old mark back. A new AC is marked after
+// its first reconcile (it must resolve first); one of the config stays the
+// config's.
+func (s *VrfServer) remarkRuntimeAC(name string, ac vrf.AC, added, removeWithInterface bool) func() error {
+	was := s.mgr.RemovesWithInterface(name, ac)
+	if added || !s.mgr.IsRuntimeAC(name, ac) || was == removeWithInterface {
+		return func() error { return nil }
+	}
+	s.mgr.MarkRuntimeAC(name, ac, removeWithInterface)
+	return func() error {
+		s.mgr.MarkRuntimeAC(name, ac, was)
+		return nil
+	}
 }
 
 // dropCreatedVRF removes a VRF the failed call created, unless a headend
@@ -880,6 +899,7 @@ func (s *VrfServer) VrfAcRemove(
 	name := req.Msg.GetName()
 	acVal := vrf.AC{Interface: ac.GetInterfaceName(), VLAN: uint16(ac.GetVlan())}
 	wasRuntime := s.mgr.IsRuntimeAC(name, acVal)
+	withIf := s.mgr.RemovesWithInterface(name, acVal)
 	removed := s.mgr.RemoveAC(name, acVal)
 	// Roll back only what this call changed: if the AC was already absent
 	// (removed == false), a reconcile failure must not create it via the undo.
@@ -890,7 +910,7 @@ func (s *VrfServer) VrfAcRemove(
 				return err
 			}
 			if wasRuntime {
-				s.mgr.MarkRuntimeAC(name, acVal)
+				s.mgr.MarkRuntimeAC(name, acVal, withIf)
 			}
 			return nil
 		}
@@ -983,7 +1003,10 @@ func (s *VrfServer) VrfShow(
 func vrfToProto(v vrf.VRF) *v1.Vrf {
 	acs := make([]*v1.VrfAc, 0, len(v.ACs))
 	for _, ac := range v.ACs {
-		acs = append(acs, &v1.VrfAc{InterfaceName: ac.Interface, Vlan: uint32(ac.VLAN)})
+		acs = append(acs, &v1.VrfAc{
+			InterfaceName: ac.Interface, Vlan: uint32(ac.VLAN),
+			RemoveWithInterface: slices.Contains(v.RemoveWithInterface, ac),
+		})
 	}
 	out := &v1.Vrf{Name: v.Name, VrfId: v.ID, Acs: acs}
 	if v.Device != nil {

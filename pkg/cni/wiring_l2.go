@@ -51,7 +51,7 @@ func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf 
 	}
 	// AC before the circuit and the device, so the front door classifies
 	// the port to the tenant before any frame can arrive.
-	if err := daemon.AddAC(ctx, conf.VRF, a.HostVeth); err != nil {
+	if _, err := daemon.AddAC(ctx, conf.VRF, a.HostVeth); err != nil {
 		return nil, err
 	}
 	if err := daemon.CreateL2Circuit(ctx, a.HostVeth, conf.BdID); err != nil {
@@ -88,8 +88,10 @@ func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf 
 // teardownL2 undoes an L2 attachment in reverse. Forwarding is stopped before
 // the port is released: the static FDB, the circuit and the device go first,
 // then the AC and the bridge membership. The veth and the lease are freed only
-// once the AC and the membership are gone, so a retried DEL finishes them.
-func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, conf *NetConf, args *skel.CmdArgs, a Attachment) error {
+// once the AC and the membership are gone, so a retried DEL finishes them;
+// that holds while vinberod does not answer too, and once the pod's network
+// namespace is gone the sweep (sweepOrphans) retries.
+func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) error {
 	var errs []error
 	if a.PodMAC != "" {
 		if mac, err := net.ParseMAC(a.PodMAC); err == nil {
@@ -103,10 +105,7 @@ func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, co
 	memErr := daemon.RemoveBridgeMember(ctx, a.VRF, a.HostVeth)
 	errs = append(errs, memErr)
 	if acErr == nil && memErr == nil {
-		errs = append(errs,
-			p.Net.DeleteVeth(a.HostVeth),
-			p.IPAM.Del(ctx, conf.IPAM.Type, args.StdinData),
-		)
+		errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err

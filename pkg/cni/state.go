@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -35,6 +36,16 @@ type Attachment struct {
 	Address netip.Prefix `json:"address,omitzero"`
 	PodMAC  string       `json:"podMac,omitempty"`
 	HostMAC string       `json:"hostMac,omitempty"`
+	// Conf is the network configuration ADD ran with, and CNIArgs its
+	// CNI_ARGS: what undoing the attachment without its DEL needs (the
+	// sweep for attachments whose pod is gone). A record without Conf was
+	// written by an older plugin.
+	Conf    json.RawMessage `json:"conf,omitempty"`
+	CNIArgs string          `json:"cniArgs,omitempty"`
+	// DaemonKeepsAC is set when vinberod answered VrfAcAdd without
+	// remove_with_interface: it keeps the AC after the veth is gone, so the
+	// veth stays until the AC is removed.
+	DaemonKeepsAC bool `json:"daemonKeepsAC,omitempty"`
 }
 
 // isL2 reports whether the record is an L2 attachment.
@@ -43,6 +54,9 @@ func (a Attachment) isL2() bool { return a.Mode == ModeL2 }
 // Store keeps one JSON file per attachment under a directory.
 type Store struct {
 	Dir string
+	// lockedAt is when Lock returned: when the command began, for telling
+	// whether it began during a vinberod outage (unreachableSince).
+	lockedAt time.Time
 }
 
 func (s *Store) path(containerID, ifName string) string {
@@ -72,6 +86,7 @@ func (s *Store) Lock() (unlock func(), err error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("lock %s: %w", s.Dir, err)
 	}
+	s.lockedAt = time.Now()
 	return func() { _ = f.Close() }, nil
 }
 

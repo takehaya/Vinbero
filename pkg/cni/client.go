@@ -2,6 +2,7 @@ package cni
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -39,7 +40,10 @@ type Daemon interface {
 	// binding is kept; it must use the same RD and the binding's
 	// redistribution list.
 	EnsureBinding(ctx context.Context, b Binding) error
-	AddAC(ctx context.Context, vrf, ifname string) error
+	// AddAC adds the veth as an AC of the VRF that vinberod removes once
+	// the veth is gone, and reports whether vinberod said it will (a
+	// vinberod without remove_with_interface keeps the AC).
+	AddAC(ctx context.Context, vrf, ifname string) (removedWithVeth bool, err error)
 	RemoveAC(ctx context.Context, vrf, ifname string) error
 	AttachDevice(ctx context.Context, ifname, mode string) error
 	// DetachDevice succeeds when the device is not attached.
@@ -90,6 +94,20 @@ func NewDaemon(serverURL string) Daemon {
 		hl2:     vinberov1connect.NewHeadendL2ServiceClient(c, serverURL),
 		timeout: rpcTimeout,
 	}
+}
+
+// daemonUnreachable reports an error that says vinberod did not answer: no
+// connection (it is stopped or restarting) or no reply in time. Any other
+// error is vinberod's answer.
+func daemonUnreachable(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch connect.CodeOf(err) {
+	case connect.CodeUnavailable, connect.CodeDeadlineExceeded:
+		return true
+	}
+	return errors.Is(err, context.DeadlineExceeded)
 }
 
 func opErrors(errs []*v1.OperationError) error {
@@ -238,16 +256,18 @@ func checkRouteTargets(cur *v1.VrfBgpBinding, want Binding) error {
 	return nil
 }
 
-func (d *rpcDaemon) AddAC(ctx context.Context, vrf, ifname string) error {
+func (d *rpcDaemon) AddAC(ctx context.Context, vrf, ifname string) (bool, error) {
 	ctx, cancel := d.bound(ctx)
 	defer cancel()
-	_, err := d.vrf.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
-		Name: vrf, Ac: &v1.VrfAc{InterfaceName: ifname},
+	resp, err := d.vrf.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+		Name: vrf, Ac: &v1.VrfAc{InterfaceName: ifname, RemoveWithInterface: true},
 	}))
 	if err != nil {
-		return fmt.Errorf("VrfAcAdd %s/%s: %w", vrf, ifname, err)
+		return false, fmt.Errorf("VrfAcAdd %s/%s: %w", vrf, ifname, err)
 	}
-	return nil
+	return slices.ContainsFunc(resp.Msg.GetVrf().GetAcs(), func(ac *v1.VrfAc) bool {
+		return ac.GetInterfaceName() == ifname && ac.GetVlan() == 0 && ac.GetRemoveWithInterface()
+	}), nil
 }
 
 func (d *rpcDaemon) RemoveAC(ctx context.Context, vrf, ifname string) error {

@@ -816,6 +816,12 @@ service VrfService {
 message VrfAc {
   string interface_name = 1; // ingress port (resolved to ifindex by server)
   uint32 vlan = 2; // VLAN ID (0 = untagged)
+  // VrfAcAdd: remove the AC once its interface is gone, instead of keeping
+  // it until VrfAcRemove. For an interface whose owner adds the AC again
+  // whenever it creates the interface (a pod veth of the CNI plugin).
+  // Ignored by VrfAcRemove. Server-reported in VrfShow and the VrfAcAdd
+  // response.
+  bool remove_with_interface = 3;
 }
 
 // VrfPolicy is the global ingress policy. default_deny drops (or passes, per
