@@ -437,8 +437,8 @@ Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete`
 `settings.graceful_restart.enabled` (`pin_maps` が必要) を有効にすると、BGP で学んだ経路の転送を再起動の間も続けます。考え方は BGP Graceful Restart (RFC 4724) の restarting speaker と同じです。BGP 側の動きは [srv6_bgp.md](srv6_bgp.md#graceful-restart) にあります。
 
 - **停止**: auto-advertise の経路を withdraw せず、End.DT4 / DT6 の SID も消しません。BGP の kernel の経路 (`ipv6_unicast`) も消しません。session は NOTIFICATION を送らずに閉じるので、相手は経路を stale として保ちます。crash (SIGKILL) でも TCP が閉じるだけなので、相手は同じように保ちます。
-- **起動**: 前回の BGP applier が書いた VPN の trigger と ECMP group、BGP の kernel の経路を消さずに残し、「前回の状態」として覚えます。auto-advertise は、前回の End.DT4 / DT6 の SID のうち、VRF の device と behavior が同じものを引き継ぎます。新しく割り当てると、相手の stale の経路が指す SID が別の VRF に decap されうるためです。前回の SID の function は、locator の登録の直後に予約するので、plugin などに割り当てられることはありません。
-- **前回の状態の掃除**: config の全 neighbor から、`vpnv4` / `vpnv6` / `ipv6_unicast` のうちその neighbor に設定した family の End-of-RIB が届くか、起動から `restart_time_sec` が過ぎると、前回の状態のうち、この起動で経路を受け直さなかったものを消します。trigger を先に、ECMP group を後に消し、どの VRF も引き継がなかった SID も消します。log に `graceful restart: removed the forwarding state of the earlier run` を 1 行出し、`after` が起動 (BGP の起動) からの時間です。
+- **起動**: 前回の BGP applier が書いた VPN の trigger と ECMP group、BGP の kernel の経路を消さずに残し、「前回の状態」として覚えます。auto-advertise は、前回の End.DT4 / DT6 の SID のうち、VRF の device と behavior が同じものを引き継ぎます。新しく割り当てると、相手の stale の経路が指す SID が別の VRF に decap されうるためです。前回の SID の function は、locator の登録の直後に予約するので、plugin などに割り当てられることはありません。locator が無くなった SID は予約できず、引き継ぎもしませんが、掃除で消します。起動が途中で失敗したときは、withdraw も SID の削除もしません (次の起動が引き継ぐか消します)。
+- **前回の状態の掃除**: config の全 neighbor から、`vpnv4` / `vpnv6` / `ipv6_unicast` のうちその neighbor に設定した family の End-of-RIB が届くか、起動から `restart_time_sec` が過ぎると、前回の状態のうち、この起動で経路を受け直さなかったものを消します。trigger を先に、ECMP group を後に消し、どの VRF も引き継がなかった SID も消します (`auto_advertise` を無効にして再起動した場合も同じです)。log に `graceful restart: removed the forwarding state of the earlier run` を 1 行出し、`after` が起動 (BGP の起動) からの時間です。
 - **前回の状態があったか**: pin dir に前回の map が残っていたときだけ、相手に「転送の状態を保った」と伝えます (Capability の Restart State bit と Forwarding State bit)。host の再起動の後など、pin dir が空のときは伝えません。
 
 作り手ごとに、`graceful_restart` で再起動を越えて残るものは次のとおりです。

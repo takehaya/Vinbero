@@ -237,6 +237,11 @@ func (t *vpnGroupTable) reset() {
 		t.logger.Info("swept ecmp group left by a previous run", zap.Uint32("group_id", id))
 	}
 
+	// The kept groups are known from the owner table even if the group
+	// table cannot be read below: allocate above them either way.
+	for _, id := range t.retainedIDs {
+		t.nextID = max(t.nextID, id)
+	}
 	groups, err := t.ecmp.ListEcmpGroups()
 	if err != nil {
 		t.logger.Error("list ecmp groups; id allocation may collide with surviving groups", zap.Error(err))

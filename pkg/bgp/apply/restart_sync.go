@@ -43,9 +43,11 @@ type RestartSync struct {
 	armed  bool
 	done   bool
 	timer  *time.Timer
-	start  time.Time
-	sweep  func(reason string, elapsed time.Duration)
-	logger *zap.Logger
+	// sweeping counts a sweep that started; Stop waits for it.
+	sweeping sync.WaitGroup
+	start    time.Time
+	sweep    func(reason string, elapsed time.Duration)
+	logger   *zap.Logger
 }
 
 // NewRestartSync starts waiting for peers, and the timer that ends the wait
@@ -101,12 +103,15 @@ func (r *RestartSync) Arm() {
 }
 
 // Stop ends the wait without sweeping: the daemon is stopping, and what the
-// earlier run left is the next run's to sweep.
+// earlier run left is the next run's to sweep. A sweep that already started
+// is waited for, so none runs once Stop returns. It must not be called from
+// the sweep.
 func (r *RestartSync) Stop() {
 	r.mu.Lock()
 	r.done = true
 	r.mu.Unlock()
 	r.timer.Stop()
+	r.sweeping.Wait()
 }
 
 // due records why the sweep is due, keeping the first reason, and runs it if
@@ -129,7 +134,9 @@ func (r *RestartSync) run() {
 	}
 	r.done = true
 	reason := r.reason
+	r.sweeping.Add(1)
 	r.mu.Unlock()
+	defer r.sweeping.Done()
 	r.timer.Stop()
 	r.sweep(reason, time.Since(r.start))
 }

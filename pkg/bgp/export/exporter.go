@@ -129,10 +129,19 @@ type Exporter struct {
 	// Stop waits on this before withdrawing so a late dump cannot re-advertise
 	// after Close.
 	dumpWG sync.WaitGroup
-	// retained holds the service SIDs an earlier run installed, kept for a
-	// graceful restart (RetainEarlierRun) until a VRF takes one back or
-	// SweepRetainedSIDs removes it. Guarded by mu.
-	retained map[netip.Addr]retainedSID
+	// retained holds the service SIDs an earlier run installed, under a
+	// graceful restart (SetRetainedSIDs); nil otherwise. With it, EnableVRF
+	// takes a VRF's earlier SIDs back, and a failed start leaves what it
+	// found in place.
+	retained *RetainedSIDs
+}
+
+// SetRetainedSIDs makes the exporter take back the service SIDs an earlier
+// run installed (graceful restart). Call it before Start.
+func (e *Exporter) SetRetainedSIDs(r *RetainedSIDs) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.retained = r
 }
 
 // New wires an Exporter and its RouteWatcher. nextHop is the advertising PE's
@@ -225,8 +234,16 @@ func (e *Exporter) enableBindings() ([]string, error) {
 // unwind disables the VRFs already enabled in a Start that then failed, so a
 // partial startup leaves no Endpoint SID installed and no orphaned state. It is
 // the transactional counterpart of EnableVRF's own DT4-rollback-on-DT6-failure.
+// Under a graceful restart the start fails with the earlier run's routes still
+// held by the peers and its program still forwarding, so the VRFs are only
+// forgotten: nothing is withdrawn and no SID removed (the next start takes
+// them back or sweeps them).
 func (e *Exporter) unwind(names []string) {
 	for _, name := range names {
+		if e.retained != nil {
+			e.forgetVRF(name)
+			continue
+		}
 		e.DisableVRF(name)
 	}
 	// Roll the underlay registration back too, so a failure after the underlay
@@ -322,8 +339,12 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	}
 	v6SID, err := e.installEndpointSID(b.DefaultLocator, ifindex, endpointActionDT6)
 	if err != nil {
-		// Roll the End.DT4 SID back so a half-enabled VRF leaves no orphan.
-		e.removeEndpointSID(v4SID)
+		// Roll the End.DT4 SID back so a half-enabled VRF leaves no orphan. One
+		// the earlier run installed goes back to the retained SIDs instead:
+		// its stale routes still need it.
+		if !e.retained.giveBack(v4SID) {
+			e.removeEndpointSID(v4SID)
+		}
 		return 0, fmt.Errorf("vrf %q: install End.DT6 SID: %w", b.VRFName, err)
 	}
 
@@ -366,6 +387,17 @@ func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 	delete(e.vrfs, vrfName)
 	e.logger.Info("VRF disabled for auto advertise", zap.String("vrf", vrfName))
 	return st.table, true
+}
+
+// forgetVRF drops a VRF's state without withdrawing its routes or removing
+// its SIDs, for unwind under a graceful restart.
+func (e *Exporter) forgetVRF(vrfName string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if st, ok := e.vrfs[vrfName]; ok {
+		delete(e.byTable, st.table)
+		delete(e.vrfs, vrfName)
+	}
 }
 
 // Close disables every enabled VRF and withdraws the underlay prefixes. It is
@@ -699,7 +731,7 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 // run installed for the same VRF device and behavior is taken back instead
 // (RetainEarlierRun); it is in the map already. The caller holds e.mu.
 func (e *Exporter) installEndpointSID(locatorName string, ifindex uint32, action uint8) (netip.Addr, error) {
-	if sid, ok := e.adoptRetainedLocked(locatorName, ifindex, action); ok {
+	if sid, ok := e.retained.adopt(locatorName, ifindex, action); ok {
 		return sid, nil
 	}
 	sid, _, err := e.locators.AllocateSID(locatorName, nil)

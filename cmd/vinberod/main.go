@@ -93,6 +93,10 @@ type bgpComponents struct {
 	vrfExp       server.VrfExporter
 	evpnCoord    *server.EvpnCoordinator
 	evpnES       server.EvpnEsHook
+	// retainedSIDs are the auto-advertise service SIDs an earlier run
+	// installed, under graceful restart; nil otherwise. Built whether or
+	// not this run advertises, so they are reserved and swept either way.
+	retainedSIDs *export.RetainedSIDs
 }
 
 func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *vrfbgp.Manager) error {
@@ -176,6 +180,12 @@ func initBGPControlPlane(
 	if !bgpEnabled {
 		return bc, nil
 	}
+	// Under graceful restart the service SIDs the earlier run advertised are
+	// reserved now: the locators are registered, and nothing has allocated
+	// from them yet (the exporters and the plugins come later).
+	if cfg.Setting.GracefulRestart.Enabled {
+		bc.retainedSIDs = export.RetainSIDs(vin.GetMapOperations(), locatorMgr, lg.Named("bgp.export"))
+	}
 	// Load config-time VRF <-> route-target bindings before the BGP session
 	// starts receiving. EVPN routes require a bridge-domain binding to be
 	// installed; applying bindings here (rather than via VrfBgpBind after
@@ -249,11 +259,10 @@ func initBGPControlPlane(
 			},
 			lg,
 		)
-		// Under graceful restart the service SIDs the earlier run advertised
-		// are taken back now: the locators are registered, and nothing has
-		// allocated from them yet (the plugins restore later).
-		if cfg.Setting.GracefulRestart.Enabled {
-			bc.exporter.RetainEarlierRun()
+		// Under graceful restart each VRF takes back the SIDs the earlier
+		// run advertised for it.
+		if bc.retainedSIDs != nil {
+			bc.exporter.SetRetainedSIDs(bc.retainedSIDs)
 		}
 		// Assign server.VrfExporter only when exporter is non-nil so no typed
 		// nil leaks into the interface and VrfBgpServer's nil check holds.
@@ -841,10 +850,7 @@ func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponent
 	}
 	sweep := func(reason string, elapsed time.Duration) {
 		res, err := bc.applier.SweepRetained()
-		sids := 0
-		if bc.exporter != nil {
-			sids = bc.exporter.SweepRetainedSIDs()
-		}
+		sids := bc.retainedSIDs.Sweep()
 		lg.Info("graceful restart: removed the forwarding state of the earlier run that BGP did not deliver again",
 			zap.String("reason", reason), zap.Duration("after", elapsed),
 			zap.Int("vpn_triggers", res.Triggers), zap.Int("vpn_groups", res.Groups),

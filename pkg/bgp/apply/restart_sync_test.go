@@ -131,3 +131,35 @@ func TestRestartSyncNoPeers(t *testing.T) {
 		t.Fatalf("sweeps = %d, want 1", s.count())
 	}
 }
+
+// Stop waits for a sweep that already started: none runs once it returns.
+func TestRestartSyncStopWaitsForSweep(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	finished := false
+	r := NewRestartSync(nil, time.Hour, func(string, time.Duration) {
+		close(entered)
+		<-release
+		finished = true
+	}, zap.NewNop())
+	go r.Arm()
+	<-entered
+	stopped := make(chan struct{})
+	go func() {
+		r.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while the sweep was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after the sweep finished")
+	}
+	if !finished {
+		t.Error("the sweep did not finish before Stop returned")
+	}
+}

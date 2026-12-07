@@ -3,13 +3,15 @@ package export
 import (
 	"fmt"
 	"net/netip"
+	"sync"
 
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
 )
 
-// sidInventory is what RetainEarlierRun reads from sid_function_map.
+// sidInventory is what RetainSIDs reads from sid_function_map.
 // *bpf.MapOperations satisfies it.
 type sidInventory interface {
 	ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error)
@@ -25,90 +27,119 @@ type retainedSID struct {
 	ifindex uint32
 }
 
-// RetainEarlierRun keeps the End.DT4 and End.DT6 service SIDs an earlier
-// run's exporter left in the pinned sid_function_map, for a graceful
-// restart. Its peers may still hold its routes, and those name these SIDs,
-// so each is reserved in its locator now, before anything else allocates
-// from it, and EnableVRF hands it back to the VRF whose device it decaps
-// into instead of minting a new one: a new SID could be the old one of
-// another VRF, and the stale routes of that VRF would then be decapsulated
-// into this one. SweepRetainedSIDs removes the ones no VRF took. Call it once
-// the locators are registered, before Start. It returns how many it kept.
-func (e *Exporter) RetainEarlierRun() int {
-	inv, ok := e.sidOps.(sidInventory)
+// RetainedSIDs keeps the End.DT4 and End.DT6 service SIDs an earlier run's
+// auto-advertise exporter left in the pinned sid_function_map, for a
+// graceful restart. The peers may still hold that run's routes, and those
+// name these SIDs. Each is reserved in its locator at once, before anything
+// else allocates from it, and the exporter hands it back to the VRF whose
+// device it decaps into instead of minting a new one: a new SID could be the
+// old one of another VRF, and that VRF's stale routes would then be
+// decapsulated into this one. Sweep removes the ones no VRF took back, also
+// when this run has no exporter at all.
+type RetainedSIDs struct {
+	mu       sync.Mutex
+	sidOps   SidOps
+	locators *locator.Manager
+	logger   *zap.Logger
+	// kept are reserved and wait for a VRF; adopted were handed to one in
+	// this run. orphans could not be reserved (their locator is gone, or
+	// another holds the function): nothing can take them back, and Sweep
+	// removes them without releasing a function.
+	kept    map[netip.Addr]retainedSID
+	adopted map[netip.Addr]retainedSID
+	orphans map[netip.Addr]struct{}
+	swept   bool
+}
+
+// RetainSIDs finds and reserves the service SIDs an earlier run's exporter
+// installed. Call it once the locators are registered and before anything
+// allocates from them. sidOps must also read the map (sidInventory, as
+// *bpf.MapOperations does); otherwise nothing is retained.
+func RetainSIDs(sidOps SidOps, locators *locator.Manager, logger *zap.Logger) *RetainedSIDs {
+	r := &RetainedSIDs{
+		sidOps:   sidOps,
+		locators: locators,
+		logger:   logger,
+		kept:     make(map[netip.Addr]retainedSID),
+		adopted:  make(map[netip.Addr]retainedSID),
+		orphans:  make(map[netip.Addr]struct{}),
+	}
+	inv, ok := sidOps.(sidInventory)
 	if !ok {
-		return 0
+		return r
 	}
 	entries, err := inv.ListSidFunctions()
 	if err != nil {
-		e.logger.Error("graceful restart: list the service SIDs an earlier run installed; new ones are minted", zap.Error(err))
-		return 0
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.retained == nil {
-		e.retained = make(map[netip.Addr]retainedSID)
+		logger.Error("graceful restart: list the service SIDs an earlier run installed; new ones are minted", zap.Error(err))
+		return r
 	}
 	for prefix, entry := range entries {
 		if entry.Action != endpointActionDT4 && entry.Action != endpointActionDT6 {
 			continue
 		}
-		sid, r, err := e.retainSIDLocked(inv, prefix, entry)
-		if err != nil {
-			e.logger.Warn("graceful restart: service SID of an earlier run not kept",
-				zap.String("sid", prefix), zap.Error(err))
-			continue
-		}
-		if sid.IsValid() {
-			e.retained[sid] = r
-		}
+		r.retain(inv, prefix, entry)
 	}
-	e.logger.Info("graceful restart: keeping the service SIDs of the earlier run", zap.Int("sids", len(e.retained)))
-	return len(e.retained)
+	logger.Info("graceful restart: keeping the service SIDs of the earlier run",
+		zap.Int("sids", len(r.kept)), zap.Int("unreserved", len(r.orphans)))
+	return r
 }
 
-// retainSIDLocked reserves one earlier-run SID in its locator. A SID that is
-// not the exporter's (another owner, not a /128) returns the zero Addr and no
-// error. Callers hold e.mu.
-func (e *Exporter) retainSIDLocked(inv sidInventory, prefix string, entry *bpf.SidFunctionEntry) (netip.Addr, retainedSID, error) {
+// retain records one earlier-run SID: kept when its function could be
+// reserved, an orphan otherwise. A SID that is not the exporter's (another
+// owner, not a /128) is skipped.
+func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFunctionEntry) {
 	owner, found, err := inv.GetSidFunctionOwner(prefix)
-	if err != nil {
-		return netip.Addr{}, retainedSID{}, fmt.Errorf("read owner: %w", err)
-	}
 	p, perr := netip.ParsePrefix(prefix)
-	if !found || owner != bpf.OwnerBuiltin || perr != nil || p.Bits() != 128 {
-		return netip.Addr{}, retainedSID{}, nil
+	if err != nil || !found || owner != bpf.OwnerBuiltin || perr != nil || p.Bits() != 128 {
+		return
 	}
 	sid := p.Addr()
-	loc, ok := e.locators.FindByContaining(sid)
+	rs, err := r.reserve(inv, sid, entry)
+	if err != nil {
+		r.logger.Warn("graceful restart: service SID of an earlier run cannot be taken back; it is removed at the sweep",
+			zap.String("sid", prefix), zap.Error(err))
+		r.orphans[sid] = struct{}{}
+		return
+	}
+	r.kept[sid] = rs
+}
+
+// reserve takes sid's function in the locator that contains it.
+func (r *RetainedSIDs) reserve(inv sidInventory, sid netip.Addr, entry *bpf.SidFunctionEntry) (retainedSID, error) {
+	loc, ok := r.locators.FindByContaining(sid)
 	if !ok {
-		return netip.Addr{}, retainedSID{}, fmt.Errorf("no registered locator contains it")
+		return retainedSID{}, fmt.Errorf("no registered locator contains it")
 	}
 	fn, ok, err := loc.ParseSID(sid)
 	if err != nil || !ok {
-		return netip.Addr{}, retainedSID{}, fmt.Errorf("not a SID of locator %q", loc.Name)
+		return retainedSID{}, fmt.Errorf("not a SID of locator %q", loc.Name)
 	}
 	if built, berr := loc.BuildSID(fn); berr != nil || built != sid {
-		return netip.Addr{}, retainedSID{}, fmt.Errorf("not a function SID of locator %q", loc.Name)
+		return retainedSID{}, fmt.Errorf("not a function SID of locator %q", loc.Name)
 	}
 	aux, err := inv.GetSidAux(uint32(entry.AuxIndex))
 	if err != nil {
-		return netip.Addr{}, retainedSID{}, fmt.Errorf("read aux: %w", err)
+		return retainedSID{}, fmt.Errorf("read aux: %w", err)
 	}
-	if _, _, err := e.locators.AllocateSID(loc.Name, &fn); err != nil {
-		return netip.Addr{}, retainedSID{}, fmt.Errorf("reserve function %d of locator %q: %w", fn, loc.Name, err)
+	if _, _, err := r.locators.AllocateSID(loc.Name, &fn); err != nil {
+		return retainedSID{}, fmt.Errorf("reserve function %d of locator %q: %w", fn, loc.Name, err)
 	}
-	return sid, retainedSID{locator: loc.Name, action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux)}, nil
+	return retainedSID{locator: loc.Name, action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux)}, nil
 }
 
-// adoptRetainedLocked hands an earlier-run SID that decaps into ifindex with
-// action, from locatorName, to the caller, which then owns it like one it
-// minted. Callers hold e.mu.
-func (e *Exporter) adoptRetainedLocked(locatorName string, ifindex uint32, action uint8) (netip.Addr, bool) {
-	for sid, r := range e.retained {
-		if r.locator == locatorName && r.ifindex == ifindex && r.action == action {
-			delete(e.retained, sid)
-			e.logger.Info("graceful restart: service SID of the earlier run kept",
+// adopt hands a kept SID that decaps into ifindex with action, from
+// locatorName, to the caller, which owns it from now on like one it minted.
+func (r *RetainedSIDs) adopt(locatorName string, ifindex uint32, action uint8) (netip.Addr, bool) {
+	if r == nil {
+		return netip.Addr{}, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for sid, k := range r.kept {
+		if k.locator == locatorName && k.ifindex == ifindex && k.action == action {
+			delete(r.kept, sid)
+			r.adopted[sid] = k
+			r.logger.Info("graceful restart: service SID of the earlier run kept",
 				zap.String("sid", sid.String()), zap.Uint32("vrf_ifindex", ifindex), zap.Uint8("action", action))
 			return sid, true
 		}
@@ -116,18 +147,58 @@ func (e *Exporter) adoptRetainedLocked(locatorName string, ifindex uint32, actio
 	return netip.Addr{}, false
 }
 
-// SweepRetainedSIDs removes the earlier-run SIDs no VRF took back, and
-// returns how many it removed: their VRF is gone or no longer advertised, so
-// nothing this run advertises names them. Call it once the routes the peers
-// held from the earlier run have been replaced, with the applier's sweep.
-func (e *Exporter) SweepRetainedSIDs() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	n := 0
-	for sid := range e.retained {
-		e.removeEndpointSID(sid)
-		n++
+// giveBack returns an adopted SID to the kept ones, for a rollback: the
+// enable that took it failed, and the earlier routes naming it still need
+// it. It reports false for a SID that was not adopted, and after the sweep:
+// then no earlier route names it any more, and the caller removes it.
+func (r *RetainedSIDs) giveBack(sid netip.Addr) bool {
+	if r == nil {
+		return false
 	}
-	e.retained = nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k, ok := r.adopted[sid]
+	if !ok || r.swept {
+		return false
+	}
+	delete(r.adopted, sid)
+	r.kept[sid] = k
+	return true
+}
+
+// Sweep removes the earlier-run SIDs no VRF took back, and returns how many
+// it removed: their VRF is gone or no longer advertised, so nothing this run
+// advertises names them. Call it once the routes the peers held from the
+// earlier run have been replaced, with the applier's sweep. Later calls
+// remove nothing.
+func (r *RetainedSIDs) Sweep() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.swept = true
+	n := 0
+	for sid := range r.kept {
+		if r.delete(sid) {
+			r.locators.ReleaseSID(sid)
+			n++
+		}
+	}
+	for sid := range r.orphans {
+		if r.delete(sid) {
+			n++
+		}
+	}
+	clear(r.kept)
+	clear(r.orphans)
 	return n
+}
+
+func (r *RetainedSIDs) delete(sid netip.Addr) bool {
+	if err := r.sidOps.DeleteSidFunction(sid.String()+"/128", bpf.OwnerBuiltin); err != nil {
+		r.logger.Warn("graceful restart: remove a service SID of the earlier run", zap.String("sid", sid.String()), zap.Error(err))
+		return false
+	}
+	return true
 }

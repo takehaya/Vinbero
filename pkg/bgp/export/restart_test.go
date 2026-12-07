@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 
+	"go.uber.org/zap"
+
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
@@ -62,12 +64,14 @@ func earlierRunSIDs(e *Exporter, base *fakeSidOps) *inventorySidOps {
 // A graceful restart hands each VRF the SIDs the earlier run installed for
 // it, mints nothing, keeps the earlier SIDs from being allocated to anything
 // else meanwhile, and the sweep removes the one no VRF took.
-func TestRetainEarlierRunAdoptsServiceSIDs(t *testing.T) {
+func TestRetainSIDsAdoptsServiceSIDs(t *testing.T) {
 	e, adv, base := newTestExporter(t)
 	inv := earlierRunSIDs(e, base)
-	if n := e.RetainEarlierRun(); n != 3 {
-		t.Fatalf("RetainEarlierRun kept %d SIDs, want 3", n)
+	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	if len(r.kept) != 3 {
+		t.Fatalf("RetainSIDs kept %d SIDs, want 3", len(r.kept))
 	}
+	e.SetRetainedSIDs(r)
 	// Auto allocation starts at 0x10: the reservation must keep the earlier
 	// run's functions away from anyone else.
 	other, _, err := e.locators.AllocateSID("LOC1", nil)
@@ -95,8 +99,8 @@ func TestRetainEarlierRunAdoptsServiceSIDs(t *testing.T) {
 		t.Errorf("advertised SIDs %v, want the earlier run's fd00:1:1:10:: and fd00:1:1:11::", sids)
 	}
 
-	if n := e.SweepRetainedSIDs(); n != 1 {
-		t.Fatalf("SweepRetainedSIDs removed %d, want 1", n)
+	if n := r.Sweep(); n != 1 {
+		t.Fatalf("Sweep removed %d, want 1", n)
 	}
 	if !slices.Equal(inv.deleted, []string{"fd00:1:1:12::/128"}) {
 		t.Errorf("deleted %v, want only the gone VRF's SID", inv.deleted)
@@ -105,12 +109,67 @@ func TestRetainEarlierRunAdoptsServiceSIDs(t *testing.T) {
 	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err != nil {
 		t.Errorf("the swept SID's function was not released: %v", err)
 	}
-	if n := e.SweepRetainedSIDs(); n != 0 {
+	if n := r.Sweep(); n != 0 {
 		t.Errorf("second sweep removed %d", n)
 	}
 }
 
-// Without RetainEarlierRun the exporter mints its SIDs, as it always has.
+// A SID whose locator is gone cannot be taken back, but it is still swept:
+// left in place it would decap into its old VRF device for good.
+func TestRetainSIDsSweepsUnreservable(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	inv.add("fd00:9:9:10::/128", endpointActionDT4, 10, bpf.OwnerBuiltin) // no locator
+	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	if len(r.orphans) != 1 {
+		t.Fatalf("orphans = %v, want the SID outside every locator", r.orphans)
+	}
+	r.Sweep()
+	if !slices.Contains(inv.deleted, "fd00:9:9:10::/128") {
+		t.Errorf("deleted %v, want the unreservable SID among them", inv.deleted)
+	}
+}
+
+// An enable that fails after taking an earlier SID gives it back rather than
+// removing it; the sweep then removes it.
+func TestRetainSIDsRollbackGivesBack(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	delete(inv.entries, "fd00:1:1:11::/128") // no earlier End.DT6: EnableVRF mints one
+	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	e.SetRetainedSIDs(r)
+	base.failOnCall = 1 // the End.DT6 install fails
+	if _, err := e.EnableVRF(testBinding()); err == nil {
+		t.Fatal("EnableVRF succeeded although the End.DT6 install failed")
+	}
+	if len(inv.deleted) != 0 {
+		t.Fatalf("the rollback removed %v, want the earlier End.DT4 kept", inv.deleted)
+	}
+	if _, ok := r.kept[netip.MustParseAddr("fd00:1:1:10::")]; !ok {
+		t.Errorf("the earlier End.DT4 is not kept again after the rollback: %v", r.kept)
+	}
+}
+
+// A start that fails under a graceful restart withdraws nothing and removes
+// no SID: the earlier run's routes are still held by the peers.
+func TestUnwindUnderGracefulRestartKeepsRoutes(t *testing.T) {
+	e, adv, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	e.SetRetainedSIDs(RetainSIDs(inv, e.locators, zap.NewNop()))
+	if _, err := e.EnableVRF(testBinding()); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+	e.OnRoute(testTable, netip.MustParsePrefix("10.0.0.0/24"), true)
+	e.unwind([]string{"vrf1"})
+	if len(adv.withdrawn) != 0 || len(inv.deleted) != 0 {
+		t.Errorf("unwind withdrew %v and removed %v, want nothing", adv.withdrawn, inv.deleted)
+	}
+	if len(e.vrfs) != 0 {
+		t.Errorf("unwind kept VRF state %v", e.vrfs)
+	}
+}
+
+// Without retained SIDs the exporter mints its SIDs, as it always has.
 func TestEnableVRFWithoutRetainMints(t *testing.T) {
 	e, _, base := newTestExporter(t)
 	inv := earlierRunSIDs(e, base)
