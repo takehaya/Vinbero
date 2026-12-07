@@ -110,7 +110,7 @@ pin 対象は `pkg/bpf/bpf.go` の `pinnedControlMaps` に並ぶ制御マップ�
 
 ### `settings.graceful_restart.*`
 
-vinberod を再起動しても (計画した停止でも crash でも)、BGP で学んだ経路の転送を続けるためのオプションです。デフォルト無効で、`settings.pin_maps.enabled` が必要です (無ければ設定の読み込みで失敗します)。仕組みと対象は [srv6_bgp.md の graceful restart](srv6_bgp.md#graceful-restart) を参照してください。
+vinberod を再起動しても (計画した停止でも crash でも)、転送を続けるためのオプションです。XDP / TC の link を pin して停止の間も attach したままにし、BGP で学んだ経路の転送を受け直すまで続けます。デフォルト無効で、`settings.pin_maps.enabled` が必要です (無ければ設定の読み込みで失敗します)。仕組みと対象は [persistence.md の graceful restart](persistence.md#graceful-restart) と [srv6_bgp.md の graceful restart](srv6_bgp.md#graceful-restart) を参照してください。BGP を使わない daemon でも、data plane の保持は効きます。
 
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|

@@ -106,6 +106,7 @@ sudo ./teardown.sh # クリーンアップ
 | `device-attach/` | DeviceService | device の実行時 attach と detach、再起動後の再 attach、bridge member の実行時追加 |
 | `cni-l3/` | CNI plugin | `vinbero` CNI plugin で 2 PE の pod を VRF に接続する。ADD / CHECK / DEL、VPNv4 /32 の広告と withdraw |
 | `cni-l2/` | CNI plugin | `vinbero` CNI plugin で 2 PE の pod を EVPN bridge domain に接続する。ADD / CHECK / DEL、node をまたぐ ARP / ping、bridge domain の分離、bridge の host stack hardening |
+| `graceful-restart/` | settings.graceful_restart | 2 PE の pod の間に ping を流しながら vinberod を SIGTERM と SIGKILL で再起動する。ping の損失 0、device の引き継ぎ、End-of-RIB の後の掃除 |
 
 ### Plugin Extension
 

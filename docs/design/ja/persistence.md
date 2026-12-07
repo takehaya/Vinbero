@@ -25,7 +25,7 @@
 | BGP で受信した経路 (headend、EVPN の FDB と peer、ES の member と DF 選出、SR Policy) | BGP | session が上がって経路を受け直すと書き直す。`graceful_restart` では VPNv4 / VPNv6 / IPv6 unicast の転送を受け直すまで続ける |
 | operator の BGP 広告 (`bgp advertise-*`)、MUP route (`mup create`)、local SR Policy (`sr-policy`) | 戻らない | `pin_maps` の有無にかかわらず、再起動の後に API から入れ直す |
 | 登録済み plugin (`PROG_ARRAY`) | 戻らない (pin しない) | register RPC を再実行 |
-| XDP プログラムの attach | 戻らない (fd とともに消える) | 起動時に `internal.devices` と `state.json` の device に attach し直す |
+| XDP プログラムの attach | 戻らない (fd とともに消える)。`graceful_restart` では pin した link が残る | 起動時に `internal.devices` と `state.json` の device に attach し直す。`graceful_restart` では残った link を引き継ぐ ([XDP program の attach](#xdp-program-の-attach)) |
 | Global stats / per-slot stats | 戻らない (pin しない) | 自然増加で埋まる |
 
 API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、locator、auto-advertise) と、EVPN auto-advertise で組んだ L2 segment (bridge facet、member、AC、回線、binding、locator) は、`pin_maps: false` でも再起動の後に何も入れ直さずに戻ります。`sid create` と `bgp advertise-evpn-*` で手で組んだ L2 segment は、SID が `pin_maps` でだけ残り、BGP 広告はどちらでも残らないので、入れ直しが要ります。
@@ -294,7 +294,7 @@ settings:
 以下は永続化対象外です:
 - `stats_map`, `slot_stats_*` (3 本): カウンタは再起動でリセットするのが自然
 - `scratch_map`, `tailcall_ctx_map`: per-CPU の ephemeral 一時領域
-- `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs` (PROG_ARRAY): プログラム FD が毎回異なるので pin しても意味がない
+- `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs` (PROG_ARRAY): プログラム FD が毎回異なるので、次の process が引き継ぐ形では pin しない。`graceful_restart` では、attach したまま残る program のために load ごとの名前で pin する ([XDP program の attach](#xdp-program-の-attach))
 - `ecmp_live_map`: prober の生死判定は意図的に pin しません。restart 前の古い判定が path を blackhole しないよう、prober が再登録するまでは miss = 全 path live に倒します
 
 ### in-memory の採番と pin された参照
@@ -390,14 +390,18 @@ Phase 1d までは `vbctl plugin aux alloc` で払い出した「独立 aux」(S
 
 ## XDP program の attach
 
-`ip link set dev eth0 xdp off` しない限り、カーネルは XDP プログラムを持ち続けます。ただし:
+XDP と TC (TCX) の program は bpf_link で attach します。
 
-- `link.AttachXDP()` が返す `link.Link` は daemon のプロセス lifetime に縛られる
-- daemon が **正常終了**: `Close()` で明示的に XDP detach (`pkg/vinbero/vinbero.go::Close`)
-- daemon が **異常終了** (OOM kill / SIGKILL 等): kernel が fd を reap し自動 detach
-- daemon が **別プロセスとして再起動**: attach 済みと衝突するとロードエラー。対処: `ip link set dev <iface> xdp off` で前の XDP を剥がしてから起動。`make remove-ebpfmap` も補助的に使える
-
-現状は bpf_link ベースで attach しているので、daemon がいない状態で XDP が残ることは基本的にありません。
+- 既定 (`graceful_restart` 無効): link は pin しません。daemon の正常終了では `Close()` で外し (`pkg/vinbero/vinbero.go::Close`)、異常終了 (OOM kill / SIGKILL 等) では kernel が fd を閉じて外します。起動すると `internal.devices` と state の device に attach し直すので、停止から attach までの間、この node を通る転送は止まります
+- `settings.graceful_restart.enabled`: link を `<pin_maps.path>/links/` に pin します (`xdp_<ifindex>_<mode>`、`tcx_<ifindex>`)。daemon が止まっても (crash でも) link は attach したまま残り、program は前回の process が load した map (pin した map と、前回の process の pin しない map) で転送を続けます
+  - tail call の table (`PROG_ARRAY`) も、load ごとに `links/progs/<XDP の entry program の id>/` に pin します。kernel は `PROG_ARRAY` の最後の user reference が閉じると中身を空にするので、pin しないと、process が終わった時点で attach したままの program の tail call がすべて失敗します
+  - 次の daemon は attach の段で、interface の ifindex と XDP の mode が同じ pin を引き継ぎます。program はまだ前回のものです。ifindex が違う pin (interface を作り直した) と mode の違う pin は外してから attach し直すので、その device だけ短く止まります
+  - 起動の最後 (BGP の runtime、plugin、exporter の起動の後、RPC server の起動の前) に、引き継いだ link の program を自分の program に差し替えます (`bpf_link_update`)。差し替えは atomic で、program の無い瞬間はありません。この時点で、自分の program が読む pin しない map (`ingress_vrf_map`、policy、ES、prober の `ecmp_live_map` など) は書き終わっています。差し替えに失敗した link は外して attach し直します
+  - state の device を attach し直した後、どの device にも引き継がれなかった pin (config から外した device など) は外します。`DeviceDetach` と interface の消滅でも pin を外します
+  - 差し替えの後、前の世代の tail call の table の pin を外します。`graceful_restart` を無効にした起動は、link とあわせて外します
+  - 差し替えるまで、前回の program の stats と FDB 学習の event は前回の map に入り、捨てられます。登録した XDP plugin は前回の program の `PROG_ARRAY` にあり、差し替えると使われなくなります ([Plugin 登録](#plugin-登録))
+  - daemon が戻らないと、program は前回の状態のまま動き続けます。外すには、`graceful_restart` を無効にして起動するか (起動時に `links/` の pin を外します)、`links/` の pin を消します
+- 別のプロセスが XDP を attach していると、attach は失敗します。`ip link set dev <iface> xdp off` で外してから起動します
 
 `vbctl device attach` で実行時に attach した device は `state.json` の `devices` に記録され、次の起動で attach し直されます。interface が消えている entry は起動を止めずに捨てます。詳細は [device_attach.md](device_attach.md) を参照してください。
 
@@ -436,6 +440,7 @@ Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete`
 
 `settings.graceful_restart.enabled` (`pin_maps` が必要) を有効にすると、BGP で学んだ経路の転送を再起動の間も続けます。考え方は BGP Graceful Restart (RFC 4724) の restarting speaker と同じです。BGP 側の動きは [srv6_bgp.md](srv6_bgp.md#graceful-restart) にあります。
 
+- **data plane**: XDP / TC の link を pin するので、停止 (crash を含む) の後も program は attach したまま、前回の map で転送を続けます。次の daemon が link を引き継ぎ、起動を終えてから自分の program に差し替えます ([XDP program の attach](#xdp-program-の-attach))。
 - **停止**: auto-advertise の経路を withdraw せず、End.DT4 / DT6 の SID も消しません。BGP の kernel の経路 (`ipv6_unicast`) も消しません。session は NOTIFICATION を送らずに閉じるので、相手は経路を stale として保ちます。crash (SIGKILL) でも TCP が閉じるだけなので、相手は同じように保ちます。
 - **起動**: 前回の BGP applier が書いた VPN の trigger と ECMP group、BGP の kernel の経路を消さずに残し、「前回の状態」として覚えます。auto-advertise は、前回の End.DT4 / DT6 の SID のうち、VRF の device と behavior が同じものを引き継ぎます。新しく割り当てると、相手の stale の経路が指す SID が別の VRF に decap されうるためです。前回の SID の function は、locator の登録の直後に予約するので、plugin などに割り当てられることはありません。locator が無くなった SID は予約できず、引き継ぎもしませんが、掃除で消します。起動が途中で失敗したときは、withdraw も SID の削除もしません (次の起動が引き継ぐか消します)。
 - **前回の状態の掃除**: config の全 neighbor から、`vpnv4` / `vpnv6` / `ipv6_unicast` のうちその neighbor に設定した family の End-of-RIB が届くか、起動から `restart_time_sec` が過ぎると、前回の状態のうち、この起動で経路を受け直さなかったものを消します。trigger を先に、ECMP group を後に消し、どの VRF も引き継がなかった SID も消します (`auto_advertise` を無効にして再起動した場合も同じです)。log に `graceful restart: removed the forwarding state of the earlier run` を 1 行出し、`after` が起動 (BGP の起動) からの時間です。
@@ -445,6 +450,7 @@ Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete`
 
 | 作り手 | 残るもの | 再起動の後 |
 |---|---|---|
+| data plane の program (XDP / TC) | pin した link。前回の program が前回の map で転送を続ける | 引き継いで、起動の最後に自分の program に差し替える |
 | BGP で受けた経路 (VPNv4 / VPNv6 / IPv6 unicast) | headend の trigger と ECMP group、kernel の経路 | 受け直したものは書き直し、受け直さなかったものは掃除で消す |
 | BGP で受けた経路 (EVPN / MUP / SR Policy) | 残らない (起動時に消す) | 受け直すと戻る |
 | auto-advertise | 相手の経路 (stale)、End.DT4 / DT6 の SID | 同じ SID で、VRF table にある prefix を広告し直す。table から消えた prefix は、この node の End-of-RIB で相手が消す |
@@ -459,7 +465,6 @@ Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete`
 - EVPN、MUP、SR Policy の経路は今までどおりです。起動時に消して受け直し、Capability にもこの family を載せないので、相手も session が閉じた時点で消します。
 - cplane plugin が書いた状態は今までどおりです。restore した plugin は、経路が届く前に宣言し直して前回の entry を消します ([cplane-plugin.md](cplane-plugin.md))。
 - 登録した XDP plugin は、今までどおり登録し直しが要ります ([Plugin 登録](#plugin-登録))。
-- XDP / TC の program は、今までどおり停止で外れ、起動で attach し直します ([XDP program の attach](#xdp-program-の-attach))。その間、この node を通る転送は止まります。
 - 停止中に binding を変えた場合、前回の entry は掃除まで前の binding のまま転送します (最大 `restart_time_sec`)。
 - 掃除までは、前回と今回の ECMP group が `ecmp_group_map` に同時に載ります。`settings.entries.ecmp_group.capacity` に両方の余裕が要ります。
 
@@ -471,8 +476,8 @@ Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete`
 
 1. **上流ルーティングで draining** (可能なら)。SID を減らす / BGP で切り離すなど
 2. `vinberod` 停止
-3. (必要なら) `ip link set dev <iface> xdp off` を実行
-4. `vinberod -c vinbero.yml` 再起動 → Ethernet Segment と L2 headend の回線の復元、Bridge/VRF reconcile、vrf_id と実行時 AC と ingress policy の復元、XDP attach、API で作った binding と locator の復元 が自動で走る
+3. (必要なら) `ip link set dev <iface> xdp off` を実行。`graceful_restart` では実行しません (残した link を次の daemon が引き継ぎます)
+4. `vinberod -c vinbero.yml` 再起動 → Ethernet Segment と L2 headend の回線の復元、Bridge/VRF reconcile、vrf_id と実行時 AC と ingress policy の復元、XDP attach (`graceful_restart` では引き継ぎ)、API で作った binding と locator の復元 が自動で走る
 5. SID / Headend を再投入:
    - `pin_maps: false`: **外部コントローラから全部再投入**
    - `pin_maps: true`: RPC で入れたエントリは bpffs から復元されるので再投入不要。BGP を有効にした起動では、BGP の applier が書いたエントリは起動時に消え、経路を受信し直すと戻ります。`graceful_restart` を有効にすると、VPNv4 / VPNv6 / IPv6 unicast のエントリは消えず、受け直すまでそのまま転送します ([graceful restart](#graceful-restart))
@@ -484,8 +489,8 @@ schema を変更したときは手順 3 の後に `rm -rf /sys/fs/bpf/vinbero/` 
 
 ## 将来拡張候補
 
-- daemon hand-off による **hitless restart** (XDP link の継承 + pin 済み map 引き継ぎで無停止更新)
+- EVPN、MUP、cplane plugin の状態の graceful restart (EVPN は BD peer の index の引き継ぎ、plugin は End-of-RIB の通知と restore 時に消さないことが要ります)
 - Plugin の auto re-register (`plugins:` セクションを vinbero.yml に追加し、起動時に自動ロード)
 - schema migration ツール (`vinbero admin pin-migrate` 等で capacity 変更を無停止適用)
 
-これらは未実装です。現状は `pin_maps: true` でデータは残せますが、再登録が必要なのは XDP attach と plugin、capacity/schema 変更時のリロードです。
+これらは未実装です。現状は `pin_maps: true` でデータは残せますが、plugin の再登録と、capacity/schema 変更時のリロードが要ります。XDP の attach は、`graceful_restart` が無効なら起動ごとに attach し直します。
