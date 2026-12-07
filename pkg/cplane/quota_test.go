@@ -266,6 +266,7 @@ func TestTransactionEntryLimitFollowsTheQuotas(t *testing.T) {
 		{Quotas{MaxHeadendEntries: 16384}.withDefaults(), 16384 + 4096 + 256},
 		{Quotas{MaxHeadendEntries: 10, MaxAdvertisedRoutes: 10, MaxLocalSIDs: 10}, 4096},
 		{Quotas{MaxHeadendEntries: -1}.withDefaults(), math.MaxInt32},
+		{Quotas{MaxHeadendEntries: math.MaxInt, MaxAdvertisedRoutes: math.MaxInt, MaxLocalSIDs: 1}, math.MaxInt32},
 	} {
 		if got := transactionEntryLimit(tc.q); got != tc.want {
 			t.Errorf("quotas %+v: limit %d, want %d", tc.q, got, tc.want)

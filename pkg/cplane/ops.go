@@ -388,7 +388,9 @@ func transactionEntryLimit(q Quotas) int {
 	if q.MaxHeadendEntries < 0 || q.MaxAdvertisedRoutes < 0 || q.MaxLocalSIDs < 0 {
 		return math.MaxInt32
 	}
-	return max(4096, q.MaxHeadendEntries+q.MaxAdvertisedRoutes+q.MaxLocalSIDs)
+	// Each quota is at most MaxInt32 here, so the sum cannot overflow.
+	sum := int64(min(q.MaxHeadendEntries, math.MaxInt32)) + int64(min(q.MaxAdvertisedRoutes, math.MaxInt32)) + int64(min(q.MaxLocalSIDs, math.MaxInt32))
+	return int(max(4096, min(sum, math.MaxInt32)))
 }
 
 // ApplyPut accumulates a chunk into an open transaction. Nothing reaches
