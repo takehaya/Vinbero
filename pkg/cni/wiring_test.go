@@ -127,8 +127,9 @@ type fakeIPAM struct {
 	r        *recorder
 	ip       string
 	checkErr error
-	// delay slows ADD down, as an IPAM plugin behind a busy API server.
-	delay time.Duration
+	// delay slows ADD down, as an IPAM plugin behind a busy API server;
+	// delDelay slows DEL down.
+	delay, delDelay time.Duration
 }
 
 func (f fakeIPAM) Add(_ context.Context, typ string, _ []byte) (*current.Result, error) {
@@ -141,6 +142,7 @@ func (f fakeIPAM) Add(_ context.Context, typ string, _ []byte) (*current.Result,
 	return &current.Result{IPs: []*current.IPConfig{{Address: *ipn}}}, nil
 }
 func (f fakeIPAM) Del(_ context.Context, typ string, _ []byte, owner Owner) error {
+	time.Sleep(f.delDelay)
 	if err := f.r.do("ipam-del %s", typ); err != nil {
 		return err
 	}

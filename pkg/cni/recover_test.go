@@ -248,8 +248,9 @@ func TestAddInAnOutageIsBounded(t *testing.T) {
 	}
 }
 
-// A hung first try whose teardown then fails still records when vinberod
-// was last found unreachable, so the next command stays in the outage.
+// A hung first try whose teardown then fails, after a slow IPAM DEL, still
+// records when vinberod was last found unreachable, so the next command
+// stays in the outage.
 func TestFailedTeardownStillRecordsTheOutage(t *testing.T) {
 	shortWait(t, 100*time.Millisecond)
 	shortGap(t, 200*time.Millisecond)
@@ -258,9 +259,11 @@ func TestFailedTeardownStillRecordsTheOutage(t *testing.T) {
 	if _, err := p.Add(args); err != nil {
 		t.Fatal(err)
 	}
-	r.hangFor, r.fail = 300*time.Millisecond, "veth-del"
+	// A slow IPAM DEL that fails after the hung try.
+	p.IPAM = fakeIPAM{r: r, ip: "10.100.1.5/24", delDelay: 300 * time.Millisecond}
+	r.hangFor, r.fail = 300*time.Millisecond, "ipam-del"
 	if err := p.Del(args); err == nil {
-		t.Fatal("DEL hid the failed veth deletion")
+		t.Fatal("DEL hid the failed IPAM DEL")
 	}
 	_, last, ok := (&Store{Dir: dir}).readOutage()
 	if !ok || time.Since(last) > 150*time.Millisecond {

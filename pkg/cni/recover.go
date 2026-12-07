@@ -25,9 +25,11 @@ var daemonWait = 10 * time.Second
 // even when no command reached it meanwhile to end the first.
 var outageGap = 2 * time.Second
 
-// outageProbe bounds the first try of a teardown in an outage whose
-// deadline has passed: a vinberod that is back answers within it, a hung
-// one does not hold every queued DEL for its RPC timeouts. Tests shorten it.
+// outageProbe is the least time a command in an outage gives its vinberod
+// calls (an ADD's wiring, a teardown's first try) when the outage's
+// deadline has passed or is closer: a vinberod that is back answers within
+// it, a hung one does not hold every queued command for its RPC timeouts.
+// Tests shorten it.
 var outageProbe = time.Second
 
 // sweepInterval is how often ADD and DEL look for attachments whose pod is
@@ -202,6 +204,9 @@ func (p *Plugin) teardownWithoutDaemon(ctx context.Context, daemon Daemon, store
 	since := store.unreachableSince(started, time.Now())
 	errs = append(errs, p.Net.DeleteVeth(a.HostVeth), p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner))
 	if err := errors.Join(errs...); err != nil {
+		// The outage goes on for the commands queued behind this one,
+		// however long the deletions took.
+		store.stillUnreachable(time.Now())
 		return false, err
 	}
 	err := daemonErr
