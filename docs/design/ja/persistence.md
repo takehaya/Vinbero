@@ -441,6 +441,19 @@ Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete`
 - **前回の状態の掃除**: config の全 neighbor から、`vpnv4` / `vpnv6` / `ipv6_unicast` のうちその neighbor に設定した family の End-of-RIB が届くか、起動から `restart_time_sec` が過ぎると、前回の状態のうち、この起動で経路を受け直さなかったものを消します。trigger を先に、ECMP group を後に消し、どの VRF も引き継がなかった SID も消します。log に `graceful restart: removed the forwarding state of the earlier run` を 1 行出し、`after` が起動 (BGP の起動) からの時間です。
 - **前回の状態があったか**: pin dir に前回の map が残っていたときだけ、相手に「転送の状態を保った」と伝えます (Capability の Restart State bit と Forwarding State bit)。host の再起動の後など、pin dir が空のときは伝えません。
 
+作り手ごとに、`graceful_restart` で再起動を越えて残るものは次のとおりです。
+
+| 作り手 | 残るもの | 再起動の後 |
+|---|---|---|
+| BGP で受けた経路 (VPNv4 / VPNv6 / IPv6 unicast) | headend の trigger と ECMP group、kernel の経路 | 受け直したものは書き直し、受け直さなかったものは掃除で消す |
+| BGP で受けた経路 (EVPN / MUP / SR Policy) | 残らない (起動時に消す) | 受け直すと戻る |
+| auto-advertise | 相手の経路 (stale)、End.DT4 / DT6 の SID | 同じ SID で、VRF table にある prefix を広告し直す。table から消えた prefix は、この node の End-of-RIB で相手が消す |
+| EVPN auto-advertise | 残らない (停止で withdraw する) | 起動で広告し直す |
+| operator の RPC の entry (`sid`、`hv4` / `hv6`、`peer`、`fdb` など) | pin した map の entry (`pin_maps` で残り、`graceful_restart` には関係しない) | そのまま |
+| operator の BGP 広告 (`bgp advertise-*`) | 相手の経路 (stale) だけ | 広告し直さない。この node の End-of-RIB で相手が消すので、再起動の後に入れ直す |
+| cplane plugin | 登録 (cplane store。`settings.cplane_plugins.enabled` で `--bgp-enabled` のとき)、pin した map の entry | restore した plugin が宣言し直し、宣言しなかった entry を消す。経路が届く前に宣言すると、その間 entry が消える |
+| XDP plugin | 残らない | 登録し直す |
+
 対象外のもの:
 
 - EVPN、MUP、SR Policy の経路は今までどおりです。起動時に消して受け直し、Capability にもこの family を載せないので、相手も session が閉じた時点で消します。
