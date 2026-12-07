@@ -34,8 +34,10 @@ const (
 // actually executes: the argument starts at that function's args_offset,
 // so FL = args_offset*8 - (LBL+LNL) and AL is the behavior's argument width.
 // The function must match the behavior the ISD advertises (End.M.GTP4.E for
-// an IPv4 prefix, End.M.GTP6.E for an IPv6 one). An error means the layout
-// cannot be derived and the caller keeps loc.
+// an IPv4 prefix, End.M.GTP6.E for an IPv6 one). FL must be positive: a
+// receiver deriving the argument offset from the structure rejects a zero
+// function length. An error means the layout cannot be derived and the
+// caller keeps loc.
 func isdSIDStructure(mr bgp.MUPRoute, loc bgp.SIDStructure, sids SidFunctionReader) (bgp.SIDStructure, error) {
 	prefix, err := netip.ParsePrefix(mr.Prefix)
 	if err != nil {
@@ -51,8 +53,11 @@ func isdSIDStructure(mr bgp.MUPRoute, loc bgp.SIDStructure, sids SidFunctionRead
 	}
 	locLen := int(loc.LocatorBlockLen) + int(loc.LocatorNodeLen)
 	funcLen := int(off)*8 - locLen
-	if funcLen < 0 || locLen+funcLen+argLen > 128 {
-		return bgp.SIDStructure{}, fmt.Errorf("args_offset %d does not fit the %d-bit locator and a %d-bit argument", off, locLen, argLen)
+	if funcLen <= 0 {
+		return bgp.SIDStructure{}, fmt.Errorf("args_offset %d leaves no function bits after the %d-bit locator", off, locLen)
+	}
+	if locLen+funcLen+argLen > 128 {
+		return bgp.SIDStructure{}, fmt.Errorf("args_offset %d leaves no room for the %d-bit argument", off, argLen)
 	}
 	return bgp.SIDStructure{
 		LocatorBlockLen: loc.LocatorBlockLen,

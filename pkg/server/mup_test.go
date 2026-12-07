@@ -680,10 +680,14 @@ func TestMupServer_ISDStructureFallsBackToLocator(t *testing.T) {
 		{name: "End.M.GTP4.E for an IPv6 ISD", sids: newFakeSidFunctions(t, gtp4eSidFunction("fd00:a:0:100::/56", 7)),
 			prefix: "2001:db8:5::/64", why: "is SRV6_LOCAL_ACTION_END_M_GTP4_E,"},
 		{name: "argument starts inside the locator", sids: newFakeSidFunctions(t, gtp4eSidFunction("fd00:a::/40", 5)),
-			prefix: "172.16.0.0/24", why: "args_offset 5 does not fit"},
+			prefix: "172.16.0.0/24", why: "args_offset 5 leaves no function bits"},
+		// A zero function length: receivers that derive the offset from the
+		// structure reject it.
+		{name: "argument starts right after the locator", sids: newFakeSidFunctions(t, gtp4eSidFunction("fd00:a::/48", 6)),
+			prefix: "172.16.0.0/24", why: "args_offset 6 leaves no function bits"},
 		{name: "argument runs past the SID", sids: gtp4eAux(map[uint32]*bpf.SidAuxEntry{
 			1: bpf.NewSidAuxGtp4e(8, [bpf.IPv4AddrLen]uint8{}, true, 64),
-		}), prefix: "172.16.0.0/24", why: "args_offset 8 does not fit"},
+		}), prefix: "172.16.0.0/24", why: "args_offset 8 leaves no room"},
 		{name: "aux missing", sids: gtp4eAux(nil), prefix: "172.16.0.0/24", why: "aux entry 1"},
 		{name: "entry replaced between the reads", sids: &swappingSidFunctions{
 			fakeSidFunctions: newFakeSidFunctions(t, gtp4eSidFunction("fd00:a:0:100::/56", 7)),
