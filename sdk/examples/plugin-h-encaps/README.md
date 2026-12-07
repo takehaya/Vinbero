@@ -1,0 +1,32 @@
+# plugin-h-encaps
+
+SRv6 H.Encaps (RFC 8986 Section 5.1) of an IPv4 packet, written as a
+headend_v4 plugin. It takes the built-in H.Encaps's per-packet steps in the
+same order: make room in front of the packet, write the outer IPv6 header
+(flow label from the dispatcher's flow hash) and an SRH that holds the
+segment list last segment first, put the Ethernet header back, and look the
+first segment up in the FIB. Like the built-in, it encapsulates in a
+subprogram.
+
+It exists to compare a plugin slot with the built-in program on the same
+work: `pkg/bpf/plugin_slot_bench_test.go` checks that its output matches
+the built-in H.Encaps byte for byte and times both.
+
+Where it differs from the built-in H.Encaps:
+
+- No SR Policy steering. A headend entry with a policy (color) is dropped.
+- No redirect. A plugin cannot call `bpf_redirect`, so when the FIB resolves
+  the first segment the packet goes to the kernel, which forwards it. The
+  built-in redirects it from XDP.
+
+## Build and register
+
+```sh
+make -C sdk/examples/plugin-h-encaps BPF_CLANG=clang-18
+out/bin/vinbero plugin validate \
+  --prog sdk/examples/plugin-h-encaps/plugin.o --program plugin_h_encaps
+vinbero plugin register --type headend_v4 --index 16 \
+  --prog sdk/examples/plugin-h-encaps/plugin.o --program plugin_h_encaps
+vinbero hv4 create --trigger-prefix 192.0.2.0/24 --src-addr fc00::1 \
+  --segments fc00::200 --mode 16
+```
