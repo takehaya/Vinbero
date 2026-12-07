@@ -26,8 +26,8 @@ type recorder struct {
 	fail string
 	// down makes every vinberod RPC fail as an unreachable vinberod does;
 	// upAfter, when set, ends that after so many more RPCs. hangFor makes
-	// DeviceDetach and VrfAcRemove hang that long (vinberod's RPC timeout),
-	// or until their context ends, and fail with DeadlineExceeded.
+	// EnsureVRF, DeviceDetach and VrfAcRemove hang that long (vinberod's RPC
+	// timeout), or until their context ends, and fail with DeadlineExceeded.
 	down    bool
 	upAfter int
 	hangFor time.Duration
@@ -172,7 +172,10 @@ type fakeDaemon struct {
 	keepsAC bool
 }
 
-func (f *fakeDaemon) EnsureVRF(_ context.Context, name string, table uint32) error {
+func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) error {
+	if err := f.r.hang(ctx); err != nil {
+		return err
+	}
 	return f.r.do("rpc vrf-create %s %d", name, table)
 }
 func (f *fakeDaemon) EnsureBinding(_ context.Context, b Binding) error {

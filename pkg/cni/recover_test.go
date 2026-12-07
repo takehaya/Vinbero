@@ -228,6 +228,46 @@ func TestQueuedDelsAgainstAHungDaemon(t *testing.T) {
 	}
 }
 
+// An ADD in an outage whose deadline has passed gives its wiring RPCs only
+// outageProbe: a hung vinberod does not hold the lock for an RPC timeout.
+func TestAddInAnOutageIsBounded(t *testing.T) {
+	shortWait(t, 200*time.Millisecond)
+	old := outageProbe
+	outageProbe = 50 * time.Millisecond
+	t.Cleanup(func() { outageProbe = old })
+	p, r, dir := newTestPlugin(t, "10.100.1.5/24")
+	now := time.Now()
+	(&Store{Dir: dir}).writeOutage(now.Add(-time.Minute), now.Add(-100*time.Millisecond))
+	r.hangFor = 2 * time.Second
+	start := time.Now()
+	if _, err := p.Add(testArgs("c1", "tenant-a", 100, "")); err == nil {
+		t.Fatal("ADD succeeded against a hung vinberod")
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("ADD took %v, want about two probes", took)
+	}
+}
+
+// A hung first try whose teardown then fails still records when vinberod
+// was last found unreachable, so the next command stays in the outage.
+func TestFailedTeardownStillRecordsTheOutage(t *testing.T) {
+	shortWait(t, 100*time.Millisecond)
+	shortGap(t, 200*time.Millisecond)
+	p, r, dir := newTestPlugin(t, "10.100.1.5/24")
+	args := testArgs("c1", "tenant-a", 100, "")
+	if _, err := p.Add(args); err != nil {
+		t.Fatal(err)
+	}
+	r.hangFor, r.fail = 300*time.Millisecond, "veth-del"
+	if err := p.Del(args); err == nil {
+		t.Fatal("DEL hid the failed veth deletion")
+	}
+	_, last, ok := (&Store{Dir: dir}).readOutage()
+	if !ok || time.Since(last) > 150*time.Millisecond {
+		t.Errorf("last finding %v ago, want the end of the hung try", time.Since(last))
+	}
+}
+
 // shortGap sets outageGap for one test.
 func shortGap(t *testing.T, d time.Duration) {
 	t.Helper()

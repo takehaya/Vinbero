@@ -48,19 +48,19 @@ func warnf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "vinbero: "+format+"\n", args...)
 }
 
-// unreachableSince records that vinberod was unreachable at t and returns
-// when the outage began. The outage goes on while commands keep finding
-// vinberod unreachable; when this command began (took the lock) outageGap
-// or more after the last finding (or the times are after t: the clock was
-// set back), t begins a new one. The command's start counts, not t: what
-// it did before reaching vinberod (a slow IPAM ADD, an RPC that hung) must
-// not end the outage.
-func (s *Store) unreachableSince(t time.Time) time.Time {
-	start, ok := s.ongoingOutage(t)
+// unreachableSince records that vinberod, tried from tried on, was
+// unreachable until now, and returns when the outage began. The outage goes
+// on while commands keep finding vinberod unreachable; when this command
+// began (took the lock) outageGap or more after the last finding (or the
+// times are after now: the clock was set back), tried begins a new one. The
+// command's start counts: what it did before reaching vinberod (a slow IPAM
+// ADD, an RPC that hung) must not end the outage.
+func (s *Store) unreachableSince(tried, now time.Time) time.Time {
+	start, ok := s.ongoingOutage(now)
 	if !ok {
-		start = t
+		start = tried
 	}
-	s.writeOutage(start, t)
+	s.writeOutage(start, now)
 	return start
 }
 
@@ -79,9 +79,9 @@ func (s *Store) ongoingOutage(t time.Time) (time.Time, bool) {
 }
 
 // outageContext bounds the vinberod calls a command makes from t, if the
-// command began during an outage: by the outage's deadline, or by
-// outageProbe from t once that has passed. Otherwise ctx is returned as it
-// is, and each RPC has its own timeout.
+// command began during an outage: by the outage's deadline, but never to
+// less than outageProbe from t. Otherwise ctx is returned as it is, and
+// each RPC has its own timeout.
 func (s *Store) outageContext(ctx context.Context, t time.Time) (context.Context, context.CancelFunc) {
 	start, ok := s.ongoingOutage(t)
 	if !ok {
@@ -199,7 +199,7 @@ func releaseDaemon(ctx context.Context, daemon Daemon, a Attachment) (detachErr,
 // record stays for a retry, as for any failed step. errs are the errors of
 // the steps before. It reports whether vinberod never answered.
 func (p *Plugin) teardownWithoutDaemon(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo, started time.Time, daemonErr error, errs []error) (bool, error) {
-	since := store.unreachableSince(started)
+	since := store.unreachableSince(started, time.Now())
 	errs = append(errs, p.Net.DeleteVeth(a.HostVeth), p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner))
 	if err := errors.Join(errs...); err != nil {
 		return false, err
