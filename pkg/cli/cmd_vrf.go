@@ -44,10 +44,14 @@ func vrfCommand() *cli.Command {
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
 					members := splitMembers(c.String("members"))
+					tableID, err := uint32Flag(c, "table-id")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.Vrf.VrfCreate(context.Background(),
 						connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{
 							Name:                 c.String("name"),
-							TableId:              uint32(c.Uint("table-id")),
+							TableId:              tableID,
 							Members:              members,
 							EnableL3MdevRule:     c.Bool("enable-l3mdev-rule"),
 							NoUnreachableDefault: c.Bool("no-unreachable-default"),
@@ -96,12 +100,16 @@ func vrfCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					bdID, err := uint32Flag(c, "bd-id")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.Vrf.VrfBridgeAttach(context.Background(),
 						connect.NewRequest(&v1.VrfBridgeAttachRequest{
 							VrfName: c.String("vrf"),
 							Bridge: &v1.Bridge{
 								Name:    c.String("name"),
-								BdId:    uint32(c.Uint("bd-id")),
+								BdId:    bdID,
 								Members: splitMembers(c.String("members")),
 							},
 						}))
@@ -182,10 +190,14 @@ func vrfCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					vlan, err := uint32Flag(c, "vlan")
+					if err != nil {
+						return err
+					}
 					resp, err := clients.Vrf.VrfAcAdd(context.Background(),
 						connect.NewRequest(&v1.VrfAcAddRequest{
 							Name: c.String("vrf"),
-							Ac:   &v1.VrfAc{InterfaceName: c.String("interface"), Vlan: uint32(c.Uint("vlan"))},
+							Ac:   &v1.VrfAc{InterfaceName: c.String("interface"), Vlan: vlan},
 						}))
 					if err != nil {
 						return err
@@ -205,10 +217,14 @@ func vrfCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
-					_, err := clients.Vrf.VrfAcRemove(context.Background(),
+					vlan, err := uint32Flag(c, "vlan")
+					if err != nil {
+						return err
+					}
+					_, err = clients.Vrf.VrfAcRemove(context.Background(),
 						connect.NewRequest(&v1.VrfAcRemoveRequest{
 							Name: c.String("vrf"),
-							Ac:   &v1.VrfAc{InterfaceName: c.String("interface"), Vlan: uint32(c.Uint("vlan"))},
+							Ac:   &v1.VrfAc{InterfaceName: c.String("interface"), Vlan: vlan},
 						}))
 					if err != nil {
 						return err

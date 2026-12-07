@@ -76,9 +76,13 @@ func pluginCommand() *cli.Command {
 						return fmt.Errorf("failed to read BPF ELF file %s: %w", elfPath, err)
 					}
 
+					index, err := uint32Flag(c, "index")
+					if err != nil {
+						return err
+					}
 					req := &v1.PluginRegisterRequest{
 						MapType: c.String("type"),
-						Index:   uint32(c.Uint("index")),
+						Index:   index,
 						BpfElf:  elfBytes,
 						Program: c.String("program"),
 					}
@@ -103,12 +107,16 @@ func pluginCommand() *cli.Command {
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
 
+					index, err := uint32Flag(c, "index")
+					if err != nil {
+						return err
+					}
 					req := &v1.PluginUnregisterRequest{
 						MapType: c.String("type"),
-						Index:   uint32(c.Uint("index")),
+						Index:   index,
 					}
 
-					_, err := clients.Plugin.PluginUnregister(context.Background(), connect.NewRequest(req))
+					_, err = clients.Plugin.PluginUnregister(context.Background(), connect.NewRequest(req))
 					if err != nil {
 						return err
 					}
@@ -230,9 +238,13 @@ func pluginAuxCommand() *cli.Command {
 						return fmt.Errorf("one of --json, --json-file or --raw is required")
 					}
 					clients := clientsFromContext(c)
+					slot, err := uint32Flag(c, "slot")
+					if err != nil {
+						return err
+					}
 					req := &v1.PluginAuxAllocRequest{
 						MapType: c.String("map-type"),
-						Slot:    uint32(c.Uint("slot")),
+						Slot:    slot,
 					}
 					if js != "" {
 						req.Payload = &v1.PluginAuxAllocRequest_Json{Json: js}
@@ -260,10 +272,18 @@ func pluginAuxCommand() *cli.Command {
 						return fmt.Errorf("one of --json, --json-file or --raw is required")
 					}
 					clients := clientsFromContext(c)
+					index, err := uint32Flag(c, "index")
+					if err != nil {
+						return err
+					}
+					slot, err := uint32Flag(c, "slot")
+					if err != nil {
+						return err
+					}
 					req := &v1.PluginAuxUpdateRequest{
-						Index:   uint32(c.Uint("index")),
+						Index:   index,
 						MapType: c.String("map-type"),
-						Slot:    uint32(c.Uint("slot")),
+						Slot:    slot,
 					}
 					if js != "" {
 						req.Payload = &v1.PluginAuxUpdateRequest_Json{Json: js}
@@ -284,10 +304,18 @@ func pluginAuxCommand() *cli.Command {
 				Flags: []cli.Flag{typeFlag, slotFlag, indexFlag},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					index, err := uint32Flag(c, "index")
+					if err != nil {
+						return err
+					}
+					slot, err := uint32Flag(c, "slot")
+					if err != nil {
+						return err
+					}
 					req := &v1.PluginAuxGetRequest{
-						Index:   uint32(c.Uint("index")),
+						Index:   index,
 						MapType: c.String("map-type"),
-						Slot:    uint32(c.Uint("slot")),
+						Slot:    slot,
 					}
 					resp, err := clients.Plugin.PluginAuxGet(context.Background(), connect.NewRequest(req))
 					if err != nil {
@@ -304,12 +332,20 @@ func pluginAuxCommand() *cli.Command {
 				Flags: []cli.Flag{typeFlag, slotFlag, indexFlag},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
-					req := &v1.PluginAuxFreeRequest{
-						Index:   uint32(c.Uint("index")),
-						MapType: c.String("map-type"),
-						Slot:    uint32(c.Uint("slot")),
+					index, err := uint32Flag(c, "index")
+					if err != nil {
+						return err
 					}
-					_, err := clients.Plugin.PluginAuxFree(context.Background(), connect.NewRequest(req))
+					slot, err := uint32Flag(c, "slot")
+					if err != nil {
+						return err
+					}
+					req := &v1.PluginAuxFreeRequest{
+						Index:   index,
+						MapType: c.String("map-type"),
+						Slot:    slot,
+					}
+					_, err = clients.Plugin.PluginAuxFree(context.Background(), connect.NewRequest(req))
 					if err != nil {
 						return err
 					}
@@ -323,9 +359,13 @@ func pluginAuxCommand() *cli.Command {
 				Flags: []cli.Flag{typeFlag, slotFlag},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					slot, err := uint32Flag(c, "slot")
+					if err != nil {
+						return err
+					}
 					req := &v1.PluginAuxPurgeRequest{
 						MapType: c.String("map-type"),
-						Slot:    uint32(c.Uint("slot")),
+						Slot:    slot,
 					}
 					resp, err := clients.Plugin.PluginAuxPurge(context.Background(), connect.NewRequest(req))
 					if err != nil {
@@ -346,9 +386,13 @@ func pluginAuxCommand() *cli.Command {
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					slot, err := uint32Flag(c, "slot")
+					if err != nil {
+						return err
+					}
 					req := &v1.PluginAuxListRequest{
 						MapType:   c.String("map-type"),
-						Slot:      uint32(c.Uint("slot")),
+						Slot:      slot,
 						MatchSlot: c.Bool("match-slot"),
 					}
 					resp, err := clients.Plugin.PluginAuxList(context.Background(), connect.NewRequest(req))

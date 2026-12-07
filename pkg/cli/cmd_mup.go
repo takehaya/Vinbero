@@ -20,8 +20,12 @@ func mupCommand() *cli.Command {
 				Flags: mupRouteFlags(false),
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					r, err := mupRouteFromFlags(c)
+					if err != nil {
+						return err
+					}
 					resp, err := clients.Mup.MupCreate(context.Background(),
-						connect.NewRequest(&v1.MupCreateRequest{Routes: []*v1.BgpMupRoute{mupRouteFromFlags(c)}}))
+						connect.NewRequest(&v1.MupCreateRequest{Routes: []*v1.BgpMupRoute{r}}))
 					if err != nil {
 						return err
 					}
@@ -34,8 +38,12 @@ func mupCommand() *cli.Command {
 				Flags: mupRouteFlags(false),
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					r, err := mupRouteFromFlags(c)
+					if err != nil {
+						return err
+					}
 					resp, err := clients.Mup.MupUpdate(context.Background(),
-						connect.NewRequest(&v1.MupUpdateRequest{Routes: []*v1.BgpMupRoute{mupRouteFromFlags(c)}}))
+						connect.NewRequest(&v1.MupUpdateRequest{Routes: []*v1.BgpMupRoute{r}}))
 					if err != nil {
 						return err
 					}
@@ -48,8 +56,12 @@ func mupCommand() *cli.Command {
 				Flags: mupKeyFlags(),
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					r, err := mupRouteFromFlags(c)
+					if err != nil {
+						return err
+					}
 					resp, err := clients.Mup.MupDelete(context.Background(),
-						connect.NewRequest(&v1.MupDeleteRequest{Routes: []*v1.BgpMupRoute{mupRouteFromFlags(c)}}))
+						connect.NewRequest(&v1.MupDeleteRequest{Routes: []*v1.BgpMupRoute{r}}))
 					if err != nil {
 						return err
 					}

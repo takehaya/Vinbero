@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"math"
 	"os"
 	"strings"
 
@@ -170,6 +169,22 @@ func sidCreateAction(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	bdID, err := uint32Flag(c, "bd-id")
+	if err != nil {
+		return err
+	}
+	oif, err := uint32Flag(c, "oif")
+	if err != nil {
+		return err
+	}
+	argsOffset, err := uint32Flag(c, "args-offset")
+	if err != nil {
+		return err
+	}
+	tableID, err := uint32Flag(c, "table-id")
+	if err != nil {
+		return err
+	}
 
 	sid := &v1.SidFunction{
 		Action:         action,
@@ -180,14 +195,14 @@ func sidCreateAction(c *cli.Context) error {
 		Nexthop:        c.String("nexthop"),
 		Flavor:         flavor,
 		VrfName:        c.String("vrf-name"),
-		BdId:           uint32(c.Uint("bd-id")),
+		BdId:           bdID,
 		BridgeName:     c.String("bridge-name"),
-		Oif:            uint32(c.Uint("oif")),
+		Oif:            oif,
 		Segments:       parseCommaSeparatedFlag(c.String("segments")),
 		HeadendMode:    headendMode,
-		ArgsOffset:     uint32(c.Uint("args-offset")),
+		ArgsOffset:     argsOffset,
 		GtpV4SrcAddr:   c.String("gtp-v4-src-addr"),
-		TableId:        uint32(c.Uint("table-id")),
+		TableId:        tableID,
 		PluginAuxRaw:   pluginAuxRaw,
 		PluginAuxJson:  pluginAuxJSON,
 		PluginAuxIndex: pluginAuxIndex,
@@ -263,7 +278,10 @@ func parseSidPluginAuxFlags(c *cli.Context) ([]byte, string, uint32, error) {
 	if pluginAuxJSON != "" && pluginAuxRaw != nil {
 		return nil, "", 0, fmt.Errorf("--plugin-aux-hex and --plugin-aux-json* are mutually exclusive")
 	}
-	pluginAuxIndex := uint32(c.Uint("plugin-aux-index"))
+	pluginAuxIndex, err := uint32Flag(c, "plugin-aux-index")
+	if err != nil {
+		return nil, "", 0, err
+	}
 	if pluginAuxIndex != 0 && (pluginAuxRaw != nil || pluginAuxJSON != "") {
 		return nil, "", 0, fmt.Errorf("--plugin-aux-index is mutually exclusive with --plugin-aux-hex and --plugin-aux-json*")
 	}
@@ -286,36 +304,49 @@ func parseSidLocatorRef(c *cli.Context) (*v1.LocatorRef, error) {
 	}
 	locatorRef := &v1.LocatorRef{Name: name}
 	if c.IsSet("locator-function") {
-		raw := c.Uint("locator-function")
-		if uint64(raw) > math.MaxUint32 {
-			return nil, fmt.Errorf("--locator-function %d exceeds uint32", raw)
+		fn, err := uint32Flag(c, "locator-function")
+		if err != nil {
+			return nil, err
 		}
-		fn := uint32(raw)
 		locatorRef.Function = &fn
 	}
 	return locatorRef, nil
 }
 
-func optionalUint32Flag(c *cli.Context, name string) *uint32 {
+func optionalUint32Flag(c *cli.Context, name string) (*uint32, error) {
 	if !c.IsSet(name) {
-		return nil
+		return nil, nil
 	}
-	v := uint32(c.Uint(name))
-	return &v
+	v, err := uint32Flag(c, name)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
 }
 
 func applySidOptionalFlags(c *cli.Context, sid *v1.SidFunction) error {
+	var err error
 	// IsSet, not a zero check: position 0 is a valid setting
 	// (extract from the very start of the outer IPv6 SA).
-	sid.UsidBlockLen = optionalUint32Flag(c, "usid-block-len")
-	sid.CsidLen = optionalUint32Flag(c, "csid-len")
+	if sid.UsidBlockLen, err = optionalUint32Flag(c, "usid-block-len"); err != nil {
+		return err
+	}
+	if sid.CsidLen, err = optionalUint32Flag(c, "csid-len"); err != nil {
+		return err
+	}
 	if c.IsSet("target-block") {
 		tb := c.String("target-block")
 		sid.TargetBlock = &tb
 	}
-	sid.GtpV4SrcPosition = optionalUint32Flag(c, "gtp-v4-src-position")
-	sid.IfaceIn = optionalUint32Flag(c, "iface-in")
-	sid.VlanIn = optionalUint32Flag(c, "vlan-in")
+	if sid.GtpV4SrcPosition, err = optionalUint32Flag(c, "gtp-v4-src-position"); err != nil {
+		return err
+	}
+	if sid.IfaceIn, err = optionalUint32Flag(c, "iface-in"); err != nil {
+		return err
+	}
+	if sid.VlanIn, err = optionalUint32Flag(c, "vlan-in"); err != nil {
+		return err
+	}
 	if it := c.String("inner-type"); it != "" {
 		innerType, err := resolveProxyInnerType(it)
 		if err != nil {
@@ -326,7 +357,9 @@ func applySidOptionalFlags(c *cli.Context, sid *v1.SidFunction) error {
 	if mac := c.String("service-mac"); mac != "" {
 		sid.ServiceMac = &mac
 	}
-	sid.HopLimitMargin = optionalUint32Flag(c, "hop-limit-margin")
+	if sid.HopLimitMargin, err = optionalUint32Flag(c, "hop-limit-margin"); err != nil {
+		return err
+	}
 	if name := c.String("service-name"); name != "" {
 		sid.ServiceName = &name
 	}
