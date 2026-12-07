@@ -20,6 +20,7 @@ class ThresholdTests(unittest.TestCase):
         analysis.validate_thresholds(EXAMPLE)
         for edit in (lambda t: t['cell'].update(drain_ms=100), lambda t: t['cell'].update(final_ok=1),
                      lambda t: t['cell'].update(sentinel_latency_max_us=1_000_000),
+                     lambda t: t['cell'].pop('sentinel_latency_max_us'),
                      lambda t: t['cell'].update(sentinel_misdelivered=0), lambda t: t['cell'].update(cpu_per_1k_s=1),
                      lambda t: t['cell'].update(drain_us=-1), lambda t: t['r_star'].update(min_pass_fraction=1.5),
                      lambda t: t['r_star'].pop('min_valid_blocks'), lambda t: t['burst'].update(min_passing=0),
@@ -28,6 +29,11 @@ class ThresholdTests(unittest.TestCase):
             edit(bad)
             with self.assertRaises(ValueError):
                 analysis.validate_thresholds(bad)
+
+    def test_an_undetected_move_fails_the_cell(self):
+        row = dict(sentinel_latency_max_us=None, sentinel_lost=0, old_after_first_new=0, other_endpoint=0,
+                   drain_us=500, drain_applicable=True, final_ok=True)
+        self.assertEqual(analysis.unmet(row, EXAMPLE['cell']), ['sentinel_latency_max_us'])
 
     def test_unmet_limits(self):
         row = dict(sentinel_latency_max_us=900, sentinel_lost=0, old_after_first_new=0, other_endpoint=0,

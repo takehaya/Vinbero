@@ -385,7 +385,7 @@ def move_metrics(index, moves, index_, arrivals, end_ns, measurable=True, sent_f
     # Seen only after the next move started: the move did not take effect
     # within its own window, so it counts as undetected. The late latency is
     # kept for reporting.
-    late = first_new is not None and first_new >= until
+    late = first_new is not None and first_new >= until and index + 1 < len(moves)
     window = index_.sent_between(at, until)
     lost = misdelivered = old_after = other = 0
     for seq in window:

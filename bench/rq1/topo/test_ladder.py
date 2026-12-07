@@ -292,6 +292,25 @@ class SentinelTests(unittest.TestCase):
             self.assertEqual(got['moves'][0]['latency_us'], 25.0)
             self.assertIsNone(got['moves'][1]['latency_us'], 'the duplicate of the probe that showed move 0 does not show move 1')
 
+    def test_the_last_move_is_not_late_without_a_next_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # The last move (to A at 2.0 ms) is seen at PE A only through the
+            # last probe, which arrives after the sender stopped.
+            sent = [l.split(',') for l in (root / 'sent.csv').read_text().splitlines()[1:]]
+            last = sent[-1]
+            pea = [l for l in (root / 'pea.csv').read_text().splitlines() if l.startswith('seq') or int(l.split(',')[3]) < 2_000_000]
+            peb = [l for l in (root / 'peb.csv').read_text().splitlines() if l.startswith('seq') or int(l.split(',')[3]) < 2_000_000]
+            peb += [f'{s},1,pe-b,{int(t) + 5000}' for s, _tag, t in sent[:-1] if int(t) >= 2_000_000]
+            pea.append(f'{last[0]},1,pe-a,{int(last[2]) + 5000}')
+            (root / 'pea.csv').write_text('\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('\n'.join(peb) + '\n')
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            final = got['moves'][-1]
+            self.assertFalse(final['converged_after_next_move'])
+            self.assertEqual(final['latency_us'], (int(last[2]) + 5000 - 2_000_000) / 1000)
+
     def test_corrupt_capture_is_an_instrument_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
