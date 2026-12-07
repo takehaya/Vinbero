@@ -47,6 +47,13 @@ type Vinbero struct {
 }
 
 func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
+	linkPinDir := filepath.Join(bpf.PinPath(cfg), "links")
+	if !cfg.Setting.GracefulRestart.Enabled {
+		// What a graceful restart run left attached goes first: a start
+		// that fails later (a bad state file, a load error) must not leave
+		// the earlier programs forwarding with nobody updating their maps.
+		(&Vinbero{linkPinDir: linkPinDir, logger: logger}).detachLeftoverLinksLocked()
+	}
 	if l2 := &cfg.Setting.L2; l2.ConfiguresXDP() {
 		if err := checkBumXDPKernel(kernelRealtimePath); err != nil {
 			return nil, err
@@ -112,7 +119,7 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		bumSync: bumSync,
 		logger:  logger,
 	}
-	v.linkPinDir = filepath.Join(bpf.PinPath(cfg), "links")
+	v.linkPinDir = linkPinDir
 	if cfg.Setting.GracefulRestart.Enabled {
 		v.dropUnusedTailCalls()
 		// Links pinned without their tail-call tables would keep a program

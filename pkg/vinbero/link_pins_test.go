@@ -14,6 +14,9 @@ import (
 type fakePins struct {
 	ops    *fakeLinkOps
 	pinned map[string]*fakeLink // pin name -> link
+	// takeErr and pinErr fail take and pin of a kind (pinXDP, pinTCX).
+	takeErr map[string]error
+	pinErr  map[string]error
 }
 
 func newFakePins(ops *fakeLinkOps) *fakePins {
@@ -21,6 +24,9 @@ func newFakePins(ops *fakeLinkOps) *fakePins {
 }
 
 func (p *fakePins) take(kind string, ifindex int, mode string) (link.Link, bool, error) {
+	if err := p.takeErr[kind]; err != nil {
+		return nil, false, err
+	}
 	for name, l := range p.pinned {
 		k, i, m, _ := parsePinName(name)
 		if k != kind || i != ifindex {
@@ -37,6 +43,9 @@ func (p *fakePins) take(kind string, ifindex int, mode string) (link.Link, bool,
 }
 
 func (p *fakePins) pin(l link.Link, kind string, ifindex int, mode string) error {
+	if err := p.pinErr[kind]; err != nil {
+		return err
+	}
 	fl := l.(*fakeLink)
 	fl.pins = p
 	fl.pinName = pinName(kind, ifindex, mode)
@@ -248,5 +257,49 @@ func TestParsePinName(t *testing.T) {
 		if ok != tc.ok || k != tc.kind || i != tc.ifindex || m != tc.mode {
 			t.Errorf("parsePinName(%q) = %q %d %q %v", tc.name, k, i, m, ok)
 		}
+	}
+}
+
+// A pinned link that cannot be read fails the attach rather than attaching
+// a second TCX program next to it, and leaves the device as the earlier run
+// left it: both of its links pinned and attached.
+func TestGracefulRestart_UnreadablePinFailsTheAttach(t *testing.T) {
+	ops := newFakeLinkOps("eth0")
+	pins := newFakePins(ops)
+	v1 := newPinnedVinbero(t, ops, pins, "", "eth0")
+	if err := v1.AttachConfigDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.closeAllDevices(); err != nil {
+		t.Fatal(err)
+	}
+	pins.takeErr = map[string]error{pinTCX: errors.New("pin cannot be loaded")}
+	v2 := newPinnedVinbero(t, ops, pins, "", "eth0")
+	if err := v2.AttachConfigDevices(); err == nil {
+		t.Fatal("AttachConfigDevices succeeded with a TCX pin that cannot be read")
+	}
+	if ops.open["tc:10"] != 0 {
+		t.Errorf("a new TCX link was attached next to the pinned one (%d open)", ops.open["tc:10"])
+	}
+	if got := pins.attached(); !slices.Equal(got, []string{"tc:10", "xdp:10"}) {
+		t.Errorf("attached = %v, want the earlier run's two links, still pinned", got)
+	}
+}
+
+// A device whose TCX link cannot be pinned has its XDP link unpinned too:
+// the pair detaches together when the daemon stops.
+func TestGracefulRestart_HalfPinnedDeviceDetachesWhole(t *testing.T) {
+	ops := newFakeLinkOps("eth0")
+	pins := newFakePins(ops)
+	pins.pinErr = map[string]error{pinTCX: errors.New("bpffs full")}
+	v := newPinnedVinbero(t, ops, pins, "", "eth0")
+	if err := v.AttachConfigDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.closeAllDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if got := pins.attached(); len(got) != 0 {
+		t.Errorf("attached after the stop = %v, want nothing", got)
 	}
 }

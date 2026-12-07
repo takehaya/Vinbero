@@ -268,6 +268,10 @@ func TestGracefulRestart_KernelLeftoversDetachedWithoutPinMaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = v2.Close() }()
+	// Already gone before anything else of the start can fail.
+	if xdp, tc := programIDs(t, "kgr4"); xdp != 0 || len(tc) != 0 {
+		t.Fatalf("after NewVinbero: xdp=%d tcx=%v, want the earlier links detached", xdp, tc)
+	}
 	if err := v2.AttachConfigDevices(); err != nil {
 		t.Fatalf("AttachConfigDevices with a link left pinned: %v", err)
 	}
