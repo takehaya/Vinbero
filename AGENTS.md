@@ -35,19 +35,23 @@ Vinbero enforces cognitive and cyclomatic complexity limits using [`cccc`](https
 
 ## Code Generation & Committed Artifacts
 
-CI checks for drift on generated artifacts; regenerate whenever their inputs change:
+Regenerate and commit generated outputs locally whenever their inputs change:
 
-- Editing `src/**`: run `make bpf-gen` (updates `pkg/bpf/bpf_bpf{eb,el}.{go,o}`) and verify kernel loading with `sudo env PATH="$PATH" go test ./pkg/bpf -run '^TestBpfLoad$'`.
-- Editing `sdk/go/cplane/**` or `sdk/examples/cplane-custom-behavior/**`: run `make cplane-example` (updates committed `sdk/examples/cplane-custom-behavior/plugin.wasm`). If `.wat` fixtures change, also run `make cplane-wasm-testdata`.
-- Editing `proto/**`: run `make protobuf-gen` (updates `api/**`).
+- **WASM control-plane artifacts** (PR drift-checked by `.github/workflows/test.yaml` `Control-plane Plugin Artifacts`):
+  - Editing `sdk/go/cplane/**` or `sdk/examples/cplane-custom-behavior/**`: run `make cplane-example` (updates committed `sdk/examples/cplane-custom-behavior/plugin.wasm`). If `.wat` fixtures change, also run `make cplane-wasm-testdata`.
+- **BPF objects** (**not** drift-checked on PRs — PR CI loads the committed `.o` directly; `.github/workflows/bpf_generate.yaml` runs on `push` only):
+  - Editing `src/**`: run `make bpf-gen` locally (updates `pkg/bpf/bpf_bpf{eb,el}.{go,o}`) and commit the updated objects in the same PR so PR tests actually exercise the edited C, then verify kernel loading with `sudo env PATH="$PATH" go test ./pkg/bpf -run '^TestBpfLoad$'`.
+- **Protobuf bindings** (**not** drift-checked by CI):
+  - Editing `proto/**`: run `make protobuf-gen` locally (updates `api/**`) and commit the updated bindings in the same PR.
 
 ## Static & Runtime Invariants
 
 - **BPF static invariants** (`pkg/bpf/tailcall_invariant_test.go`):
   - `bpf_tail_call(..., &headend_l2_progs, ...)` must appear at only one lexical site (`src/dispatch/l2_headend.c`).
   - Bare `bpf_redirect(...)` in XDP paths must go through the redirect helper (`tc_do_single_pe_encap_impl` in `src/l2vpn/tc_bum.h` is the sole TC exception).
-- **WASM parity tests**: avoid combining `VINBERO_CPLANE_PARITY=1` with `-race` across the full `./pkg/cplane/...` or `./sdk/go/cplaneharness/` suites (`wazero`'s compiler is ~10x slower under `-race`). Match `.github/workflows/test.yaml`:
-  - `VINBERO_CPLANE_PARITY=1 go test ./pkg/cplane/... ./sdk/go/cplaneharness/`
+- **WASM parity tests (`-race`)**: CI (`.github/workflows/test.yaml`) runs `VINBERO_CPLANE_PARITY=1` **with `-race`** and `-timeout 35m` across `./pkg/cplane/...` (`Unit Test` job), and runs `./sdk/go/cplaneharness` under `-race -timeout 35m` in its own parallel job (`Unit Test (cplane harness)`) because `wazero`'s compiler under `-race` exceeds Go's default 10m timeout. Keep `-race` enabled when verifying `pkg/cplane` or `sdk/go/cplaneharness`:
+  - Fast iteration: `VINBERO_CPLANE_PARITY=1 go test -race -run '<TestPattern>' ./pkg/cplane/...`
+  - Full package run (matching CI): `VINBERO_CPLANE_PARITY=1 go test -race -timeout 35m ./pkg/cplane/...` and `go test -race -timeout 35m ./sdk/go/cplaneharness`
 
 ## Verification & Commit Checklist
 
