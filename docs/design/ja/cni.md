@@ -94,7 +94,7 @@ CHECK は記録、IPAM CHECK (whereabouts のように CHECK を実装しない 
 
 ### vinberod に届かないとき
 
-vinberod に接続できない、または時間内に応答が無い (停止中や再起動中) DEL は、次の順で片付けて成功を返します。Multus の thick plugin は DEL の失敗を runtime に返さず、runtime も DEL を再実行しないので、DEL を失敗させると残ったものを片付ける機会がありません。
+vinberod に接続できない、または時間内に応答が無い (停止中や再起動中) L3 mode の DEL は、次の順で片付けて成功を返します (L2 mode は [L2 mode の ADD / DEL / CHECK](#add--del--check-1) を参照してください)。Multus の thick plugin は DEL の失敗を runtime に返さず、runtime も DEL を再実行しないので、DEL を失敗させると残ったものを片付ける機会がありません。
 
 1. /32 と neighbour を消します (vinberod は要りません)
 2. `DeviceDetach` と `VrfAcRemove` が届かなければ、すぐに veth を消し (pod の interface もここで消えます)、IPAM DEL を行います
@@ -368,7 +368,7 @@ ADD は次の順です。VRF 0 への露出を避けるため、pod 側は最後
 7. tc BUM では pod MAC を bridge の static FDB に登録します
 8. 最後に pod 側に on-link アドレスを付けて up にします
 
-DEL は記録の mode に従い逆順に、static FDB、`HeadendL2Delete`、`DeviceDetach`、`VrfAcRemove`、bridge member の削除、veth の削除、IPAM DEL を行います。転送を先に止めてから AC と member を外し、AC と member が消えるまで veth と lease を解放しません。`not_found` はその対象の成功として扱います。netns 消失、veth 消失、DEL の再実行に対応します。bridge domain と binding は最後の pod が消えても残します。
+DEL は記録の mode に従い逆順に、static FDB、`HeadendL2Delete`、`DeviceDetach`、`VrfAcRemove`、bridge member の削除、veth の削除、IPAM DEL を行います。転送を先に止めてから AC と member を外し、AC と member が消えるまで veth と lease を解放しません。`not_found` はその対象の成功として扱います。netns 消失、veth 消失、DEL の再実行に対応します。bridge domain と binding は最後の pod が消えても残します。vinberod に届かない間も、L3 mode と違ってこの順を保ち ([vinberod に届かないとき](#vinberod-に届かないとき) の順は取りません)、記録を残してエラーを返します。pod の netns が消えて veth が無くなった後は、掃除 ([pod が DEL なしに消えたとき](#pod-が-del-なしに消えたとき)) が vinberod に届いたときに残りを片付けます。
 
 CHECK は記録、IPAM CHECK、pod の on-link アドレス、bridge の hardening、host veth の member 所属、`bd_id` の回線、device attach を確かめます。`mode` の無い旧記録は L3 として読むので、古い plugin が作った attachment の DEL と CHECK はそのまま動きます。
 

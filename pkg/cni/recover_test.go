@@ -630,3 +630,47 @@ func (f *acVrfClient) VrfAcAdd(_ context.Context, req *connect.Request[v1.VrfAcA
 	ac := &v1.VrfAc{InterfaceName: req.Msg.GetAc().GetInterfaceName(), RemoveWithInterface: !f.keeps}
 	return connect.NewResponse(&v1.VrfAcAddResponse{Vrf: &v1.Vrf{Name: req.Msg.GetName(), Acs: []*v1.VrfAc{ac}}}), nil
 }
+
+// An L2 attachment keeps its order without vinberod: the veth and the
+// lease stay until the AC and the bridge membership are gone, and the DEL
+// fails without waiting. Once the pod's namespace is gone, the sweep
+// finishes it when vinberod answers again.
+func TestL2WithoutDaemonKeepsItsOrderAndIsSwept(t *testing.T) {
+	shortWait(t, 5*time.Second)
+	sweepEvery(t, 0)
+	p, r, dir := newTestPlugin(t, "10.200.1.5/24")
+	args := testArgsL2("c1", "")
+	if _, err := p.Add(args); err != nil {
+		t.Fatal(err)
+	}
+	host, _ := vethNames("c1", "net1")
+	r.calls, r.down = nil, true
+	start := time.Now()
+	if err := p.Del(args); err == nil {
+		t.Fatal("L2 DEL succeeded without removing the AC and the membership")
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("L2 DEL took %v; it does not wait", took)
+	}
+	if callIndex(r.calls, "veth-del") >= 0 || callIndex(r.calls, "ipam-del") >= 0 {
+		t.Errorf("veth or lease released before the AC and the membership: %v", r.calls)
+	}
+	if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); !ok {
+		t.Fatal("record dropped")
+	}
+
+	delete(r.links, host) // the pod's namespace went with its veth
+	r.down, r.ipamDels = false, nil
+	if _, err := p.Add(testArgs("c2", "tenant-a", 100, "")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); ok {
+		t.Error("the sweep left the L2 record")
+	}
+	if !slices.ContainsFunc(r.ipamDels, func(o Owner) bool { return o.ContainerID == "c1" }) {
+		t.Errorf("IPAM DEL owners = %+v, want c1's lease released", r.ipamDels)
+	}
+	if callIndex(r.calls, "rpc bridge-member-remove tenant-l2 "+host) < 0 {
+		t.Errorf("calls %v, want the membership removed", r.calls)
+	}
+}
