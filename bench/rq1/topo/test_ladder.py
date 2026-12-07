@@ -117,6 +117,62 @@ class SentinelTests(unittest.TestCase):
             self.assertIsNone(got['moves'][0]['latency_us'])
             self.assertEqual(got['moves'][1]['old_after_first_new'], 1)
 
+    def test_a_move_onto_a_path_already_taken_is_unmeasurable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # A third move, back to PE B, while the move to PE A never took
+            # effect: traffic stays on PE B from 1.02 ms on.
+            with (root / 'events.jsonl').open('a') as stream:
+                stream.write(json.dumps({'kind': 'sentinel', 'tag': 3, 'prefix': check.PREFIX, 'sid': check.SID_B,
+                                         'start_ns': 2_100_000, 'end_ns': 2_100_500}) + '\n')
+            sent = [l.split(',') for l in (root / 'sent.csv').read_text().splitlines()[1:]]
+            pea = ['seq,tag,endpoint,recv_unix_ns'] + [f'{s},1,pe-a,{int(t) + 5000}' for s, _tag, t in sent if int(t) < 1_020_000]
+            peb = ['seq,tag,endpoint,recv_unix_ns'] + [f'{s},1,pe-b,{int(t) + 5000}' for s, _tag, t in sent if int(t) >= 1_020_000]
+            (root / 'pea.csv').write_text('\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('\n'.join(peb) + '\n')
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            first, second, third = got['moves']
+            self.assertTrue(first['measurable'] and second['measurable'])
+            self.assertEqual(first['latency_us'], 25.0)
+            self.assertIsNone(second['latency_us'], 'the move to PE A never took effect')
+            self.assertFalse(third['measurable'], 'after a move that never took effect, arrivals cannot be attributed')
+            self.assertIsNone(third['latency_us'])
+            self.assertEqual((got['sentinel_undetected'], got['sentinel_unmeasurable']), (1, 1))
+            self.assertIsNone(got['sentinel_latency_max_us'])
+
+    def test_a_late_version_is_not_credited_to_a_later_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # Four moves (B, A, B, A at 1.0, 2.0, 3.0, 4.0 ms); versions are
+            # applied in order but late: B at 1.02 ms, A only at 3.2 ms (move
+            # 1 misses its window), B at 3.5 ms, A at 4.1 ms. The B seen at
+            # 3.5 ms is move 2's version and must not become move 3's.
+            events = [json.loads(l) for l in (root / 'events.jsonl').read_text().splitlines()]
+            events += [{'kind': 'sentinel', 'tag': 3, 'prefix': check.PREFIX, 'sid': check.SID_B, 'start_ns': 3_000_000},
+                       {'kind': 'sentinel', 'tag': 4, 'prefix': check.PREFIX, 'sid': check.SID_A, 'start_ns': 4_000_000}]
+            (root / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+            switches = [(1_020_000, 'pe-b'), (3_200_000, 'pe-a'), (3_500_000, 'pe-b'), (4_100_000, 'pe-a')]
+            sent, pea, peb = [], [], []
+            for seq in range(460):
+                t = 900_000 + seq * STEP
+                sent.append(f'{seq},1,{t}')
+                where = 'pe-a'
+                for at, endpoint in switches:
+                    if t >= at:
+                        where = endpoint
+                (pea if where == 'pe-a' else peb).append(f'{seq},1,{where},{t + 5000}')
+            (root / 'sent.csv').write_text('seq,tag,sent_unix_ns\n' + '\n'.join(sent) + '\n')
+            (root / 'pea.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(peb) + '\n')
+            (root / 'sender-schedule.json').write_text(json.dumps({'rate': 100000, 'start_unix_ns': 900_000, 'duration_ns': 4_600_000,
+                                                                  'requested_start_unix_ns': 900_000}))
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            self.assertEqual([m['measurable'] for m in got['moves']], [True, True, False, False])
+            self.assertEqual([m['latency_us'] for m in got['moves']], [25.0, None, None, None])
+            self.assertEqual((got['sentinel_undetected'], got['sentinel_unmeasurable']), (1, 2))
+
     def test_corrupt_capture_is_an_instrument_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -236,7 +292,7 @@ class NotReadyTests(unittest.TestCase):
             self.assertIsNone(v['burst_us'])
             self.assertEqual(v['quality_flags'], '', 'an arm result, not an invalid cell')
             for field in check.LADDER_FIELDS[2:]:
-                self.assertIn(field, v.keys() | {'sentinel_moves', 'sentinel_latency_max_us', 'sentinel_lost', 'old_after_first_new',
+                self.assertIn(field, v.keys() | {'sentinel_moves', 'sentinel_unmeasurable', 'sentinel_latency_max_us', 'sentinel_lost', 'old_after_first_new',
                                                  'other_endpoint', 'sentinel_misdelivered', 'plugin_dropped', 'plugin_snapshots',
                                                  'cpu_s', 'cpu_per_1k_s', 'probes_sent', 'probes_received'})
 

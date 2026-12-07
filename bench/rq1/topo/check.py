@@ -32,7 +32,7 @@ MODES = ("builtin", "builtin-idle", "cplane", "cplane-native", "relay", "direct"
 GROUP_MODES = ("builtin", "builtin-idle")
 # results.csv of a ladder trial; analysis.py recomputes every column from the raw records.
 LADDER_FIELDS = ("trial", "mode", "load_rate", "load_burst", "prefixes", "updates_ok", "updates_skipped",
-                 "sentinel_skipped", "initial_ok", "sentinel_moves", "sentinel_latency_max_us", "sentinel_lost",
+                 "sentinel_skipped", "initial_ok", "sentinel_moves", "sentinel_unmeasurable", "sentinel_latency_max_us", "sentinel_lost",
                  "old_after_first_new", "other_endpoint", "sentinel_misdelivered", "drain_us", "burst_us",
                  "final_ok", "plugin_dropped", "plugin_snapshots", "cpu_s", "cpu_per_1k_s", "probes_sent",
                  "probes_received", "quality_flags")
@@ -367,7 +367,7 @@ class ProbeIndex:
         return None
 
 
-def move_metrics(index, moves, index_, arrivals, end_ns):
+def move_metrics(index, moves, index_, arrivals, end_ns, measurable=True):
     at, sid = moves[index]
     new = ENDPOINTS[sid]
     old = ENDPOINTS[moves[index - 1][1]] if index else "pe-a"
@@ -390,8 +390,8 @@ def move_metrics(index, moves, index_, arrivals, end_ns):
                 misdelivered += 1
             else:
                 old_after += 1
-    return {"index": index, "at_ns": at, "old": old, "new": new, "sent": len(window),
-            "latency_us": (first_new - at) / 1000 if first_new is not None else None,
+    return {"index": index, "at_ns": at, "old": old, "new": new, "sent": len(window), "measurable": measurable,
+            "latency_us": (first_new - at) / 1000 if first_new is not None and measurable else None,
             "converged_after_next_move": first_new is not None and first_new >= until,
             "lost": lost, "misdelivered": misdelivered, "old_after_first_new": old_after, "other_endpoint": other}
 
@@ -425,7 +425,9 @@ def sentinel_metrics(trial, events):
     """Per-move convergence of the sentinel and totals over the trial.
 
     A move's latency runs from the start of the sentinel's advertise call to
-    the first probe on the new endpoint. lost counts probes sent after the
+    the first probe on the new endpoint. The moves after the first one that
+    did not take effect within its window are unmeasurable: they have no
+    latency and do not count as undetected. lost counts probes sent after the
     move, before the next one, that reached no endpoint; old_after_first_new
     those that reached the old endpoint after the new one had been seen;
     other_endpoint those that reached an endpoint that was neither."""
@@ -435,18 +437,30 @@ def sentinel_metrics(trial, events):
     sent, arrivals, duplicates, negatives = probe_records(trial)
     end_ns = max(t for t, _tag in sent.values()) + 1
     index = ProbeIndex(sent, arrivals)
-    per_move = [move_metrics(i, moves, index, arrivals, end_ns) for i in range(len(moves))]
+    # The sentinel alternates between two SIDs, so an arrival on a PE says
+    # which of them is installed, not which version. While every move takes
+    # effect within its own window the versions are applied in order and
+    # each first arrival belongs to its move. After a move that did not, a
+    # later arrival on the same PE may come from that late version instead:
+    # the rest of the cell is unmeasurable (no latency, not undetected), and
+    # the cell already fails through the undetected move.
+    per_move, measurable = [], True
+    for i in range(len(moves)):
+        move = move_metrics(i, moves, index, arrivals, end_ns, measurable)
+        per_move.append(move)
+        measurable = measurable and move["latency_us"] is not None
     before = [seq for seq, (t, _tag) in sent.items() if t < moves[0][0]]
     initial_other = sum(any(e != "pe-a" for e in arrivals.get(seq, {})) for seq in before)
     if not any("pe-a" in arrivals.get(seq, {}) for seq in before):
         raise ValueError("initial traffic never reached pe-a")
-    latencies = [m["latency_us"] for m in per_move]
+    latencies = [m["latency_us"] for m in per_move if m["measurable"]]
     detected = [v for v in latencies if v is not None]
     quality, flags = probe_quality(trial, sent, arrivals, negatives)
     received = len(arrivals)
     return {
         "sentinel_moves": len(per_move),
-        "sentinel_undetected": len(per_move) - len(detected),
+        "sentinel_unmeasurable": len(per_move) - len(latencies),
+        "sentinel_undetected": len(latencies) - len(detected),
         "sentinel_latency_max_us": max(latencies) if len(detected) == len(latencies) else None,
         "sentinel_latency_median_us": statistics.median(detected) if detected else None,
         "sentinel_lost": sum(m["lost"] for m in per_move),

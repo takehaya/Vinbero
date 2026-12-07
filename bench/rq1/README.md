@@ -266,7 +266,13 @@ row from the raw records alone:
   the first new arrival (reported, not judged); `old_after_first_new`, those
   that reached the old PE after it; and `other_endpoint`, deliveries to a PE
   that was neither (including the new PE before the first move). Deliveries to
-  an unexpected PE are counted, not treated as invalid captures.
+  an unexpected PE are counted, not treated as invalid captures. The sentinel
+  alternates between two SIDs, so an arrival names the PE, not the version:
+  once a move has not taken effect within its own window, a later arrival may
+  come from that late version, and the remaining moves of the cell are
+  unmeasurable (`sentinel_unmeasurable`; no latency, not undetected). The cell
+  fails through the undetected move, which counts as infinitely late in the
+  pooled statistics.
 - `drain_us`: the first `rq1mapwatch` sweep that matched every expected entry,
   minus the start of the last successful load update. `burst_us` uses the
   start of the first update instead. The resolution is the sweep interval or
