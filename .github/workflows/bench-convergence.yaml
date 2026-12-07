@@ -39,7 +39,7 @@ permissions:
 jobs:
   smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -61,20 +61,28 @@ jobs:
       - name: Exercise balanced builtin, idle plugin and cplane conditions
         run: |
           sudo python3 bench/rq1/suite.py --smoke --work /tmp/rq1-ci-suite
-      - name: Exercise relay and shared-controller paths
+      - name: Exercise relay, direct, native plugin and shared-controller paths
         run: |
-          for mode in relay composition-native composition-wasm; do
+          for mode in relay direct cplane-native composition-native composition-wasm; do
             sudo MODE="$mode" RATE=10000 WORK="/tmp/rq1-ci-$mode" \
               ./bench/rq1/topo/run_bgp.sh 1
           done
+      # Functional only: each cell must run to a verdict; the pass rule is
+      # not applied to timings from a shared runner.
+      - name: Exercise the update ladder
+        run: |
+          sudo python3 bench/rq1/suite.py --smoke --modes builtin,direct,cplane-native \
+            --load-rates 0,1000 --load-prefixes 64 --load-seconds 3 --work /tmp/rq1-ci-ladder
+          sudo MODE=relay RATE=10000 LOAD_BURST=512 LOAD_PREFIXES=512 LOAD_SECONDS=2 \
+            WORK=/tmp/rq1-ci-burst ./bench/rq1/topo/run_bgp.sh 1
       - name: Package private measurement diagnostics
         if: always()
         run: |
           # Keep the active run directories private. Only the completed
           # diagnostic archive needs to be readable by upload-artifact.
           sudo tar -C /tmp --ignore-failed-read -czf - -- \
-            rq1-ci-suite rq1-ci-relay \
-            rq1-ci-composition-native rq1-ci-composition-wasm \
+            rq1-ci-suite rq1-ci-relay rq1-ci-direct rq1-ci-cplane-native \
+            rq1-ci-composition-native rq1-ci-composition-wasm rq1-ci-ladder rq1-ci-burst \
             > "$RUNNER_TEMP/convergence-instrument.tar.gz"
       - name: Preserve measurement diagnostics
         if: always()

@@ -4,6 +4,7 @@ package headend
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -120,6 +121,10 @@ type Result struct {
 	Created int
 	Updated int
 	Pruned  int
+	// Unchanged counts declared entries a diff apply left alone because
+	// they already held the declared value. A full apply rewrites every
+	// declared entry and leaves this zero.
+	Unchanged int
 }
 
 // Total is the number of entries the reconcile touched.
@@ -146,6 +151,11 @@ func (r Result) Total() int { return r.Created + r.Updated + r.Pruned }
 // Leases are taken for the whole declared set before anything is written,
 // so a set overlapping another owner's key is rejected before it has
 // changed the data plane.
+//
+// This function keeps no state, so every call is a full apply: it reads
+// what the owner holds from the maps and rewrites every declared entry.
+// Reconciler.ApplySet keeps a record of each owner's last apply and writes
+// only the difference.
 func ApplySet(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, af Family, desired []Desired, quota int) (Result, error) {
 	return applySets(ops, leases, owner, []familySet{{af: af, desired: desired}}, quota)
 }
@@ -154,12 +164,85 @@ type familySet struct {
 	af      Family
 	desired []Desired
 	byID    map[ID]*bpf.HeadendEntry
-	keys    []ID
+	// keys is every declared key, in declaration order.
+	keys []ID
+	// base is the record of the owner's last apply in this family that
+	// this one is a diff against. Nil for a full apply, which reads what
+	// the owner holds from the maps instead.
+	base *appliedSet
+	// write is the declared keys this apply writes, in sorted order: every
+	// declared key on a full apply, the added and changed ones on a diff.
+	write []ID
+	// stale is what the owner holds and did not declare, in sorted order.
+	stale   []ID
 	taken   []string
 	current map[ID]struct{}
 }
 
-func prepareFamilySets(ops MapOps, owner bpf.OwnerTag, sets []familySet, quota int) error {
+// holds reports whether the owner held key before this apply: per the
+// record on a diff, per the maps on a full apply.
+func (x *familySet) holds(key ID) bool {
+	if x.base != nil {
+		_, ok := x.base.entries[key]
+		return ok
+	}
+	_, ok := x.current[key]
+	return ok
+}
+
+// planWrites picks the declared keys the apply writes, in sorted order so
+// a retry repeats the same sequence. A full apply writes every one, which
+// is also what repairs an entry changed behind the reconciler's back. A
+// diff skips an entry whose recorded value is the declared one.
+func (x *familySet) planWrites() {
+	if x.base == nil {
+		x.write = slices.Clone(x.keys)
+		sortIDs(x.write)
+		return
+	}
+	x.write = nil
+	for _, key := range x.keys {
+		if old, ok := x.base.entries[key]; ok && old == *x.byID[key] {
+			continue
+		}
+		x.write = append(x.write, key)
+	}
+	sortIDs(x.write)
+}
+
+// planPrunes lists what the owner holds and did not declare.
+func (x *familySet) planPrunes() {
+	if x.base != nil {
+		x.stale = undeclared(x.base.entries, x.byID)
+		return
+	}
+	x.stale = undeclared(x.current, x.byID)
+}
+
+func undeclared[V any](held map[ID]V, declared map[ID]*bpf.HeadendEntry) []ID {
+	var out []ID
+	for key := range held {
+		if _, keep := declared[key]; !keep {
+			out = append(out, key)
+		}
+	}
+	sortIDs(out)
+	return out
+}
+
+// heldCount reports how many entries the owner holds in a family the
+// apply does not declare, for the quota.
+type heldCount func(Family) (int, error)
+
+// scanHeld counts from the maps.
+func scanHeld(ops MapOps, owner bpf.OwnerTag) heldCount {
+	return func(af Family) (int, error) {
+		held, err := ownedIDs(ops, owner, af)
+		return len(held), err
+	}
+}
+
+func prepareFamilySets(ops MapOps, sets []familySet, quota int, held heldCount) error {
 	var present [2]bool
 	total := 0
 	for i := range sets {
@@ -187,7 +270,6 @@ func prepareFamilySets(ops MapOps, owner bpf.OwnerTag, sets []familySet, quota i
 			x.byID[key] = d.Entry
 			x.keys = append(x.keys, key)
 		}
-		sortIDs(x.keys)
 		total += len(x.keys)
 	}
 	if quota < 0 {
@@ -195,11 +277,11 @@ func prepareFamilySets(ops MapOps, owner bpf.OwnerTag, sets []familySet, quota i
 	}
 	for _, af := range []Family{AFv4, AFv6} {
 		if !present[af] {
-			held, err := ownedIDs(ops, owner, af)
+			n, err := held(af)
 			if err != nil {
 				return err
 			}
-			total += len(held)
+			total += n
 		}
 	}
 	if total > quota {
@@ -208,9 +290,13 @@ func prepareFamilySets(ops MapOps, owner bpf.OwnerTag, sets []familySet, quota i
 	return nil
 }
 
+// checkSetOwnership refuses the apply before it writes anything when a key
+// it is about to write belongs to someone else. A key a diff leaves alone
+// is the owner's by its record; its lease is still checked when the apply
+// takes the leases of the whole declared set.
 func checkSetOwnership(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet) error {
 	for _, x := range sets {
-		for _, key := range x.keys {
+		for _, key := range x.write {
 			if leases != nil {
 				if holder, held := leases.HolderOf(x.af.leaseKind(), leaseKey(key)); held && holder != owner {
 					return &ownership.LeaseError{Kind: x.af.leaseKind(), Key: leaseKey(key), Holder: holder}
@@ -228,20 +314,19 @@ func checkSetOwnership(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag,
 	return nil
 }
 
+// releasePending frees the leases of every declared key no set's owner held
+// before the apply, for a failure that stops the apply partway.
+func releasePending(leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet) {
+	for i := range sets {
+		releaseUnwritten(leases, &sets[i], sets[i].keys, owner)
+	}
+}
+
 func pruneStaleHeadends(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet, res *Result) error {
 	for _, x := range sets {
-		var stale []ID
-		for key := range x.current {
-			if _, keep := x.byID[key]; !keep {
-				stale = append(stale, key)
-			}
-		}
-		sortIDs(stale)
-		for _, key := range stale {
+		for _, key := range x.stale {
 			if err := deleteHeadend(ops, x.af, key, owner); err != nil {
-				for _, pending := range sets {
-					releaseUnwritten(leases, pending.af, pending.keys, pending.current, owner)
-				}
+				releasePending(leases, owner, sets)
 				return fmt.Errorf("apply %s set: prune %q: %w", x.af, key, err)
 			}
 			if leases != nil {
@@ -249,12 +334,15 @@ func pruneStaleHeadends(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag
 			}
 			res.Pruned++
 		}
+		// What only a scan finds is left to a full apply: a diff knows
+		// nothing beyond its record.
+		if x.base != nil {
+			continue
+		}
 		n, err := pruneUnlisted(ops, x.af, owner)
 		res.Pruned += n
 		if err != nil {
-			for _, pending := range sets {
-				releaseUnwritten(leases, pending.af, pending.keys, pending.current, owner)
-			}
+			releasePending(leases, owner, sets)
 			return fmt.Errorf("apply %s set: %w", x.af, err)
 		}
 	}
@@ -262,41 +350,71 @@ func pruneStaleHeadends(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag
 }
 
 func writeDesiredHeadends(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet, res *Result) error {
-	for i, x := range sets {
-		for j, key := range x.keys {
+	for i := range sets {
+		x := &sets[i]
+		for j, key := range x.write {
 			if err := createHeadend(ops, x.af, key, x.byID[key], owner); err != nil {
-				releaseUnwritten(leases, x.af, x.keys[j:], x.current, owner)
-				for _, pending := range sets[i+1:] {
-					releaseUnwritten(leases, pending.af, pending.keys, pending.current, owner)
-				}
+				releaseUnwritten(leases, x, x.write[j:], owner)
+				releasePending(leases, owner, sets[i+1:])
 				return fmt.Errorf("apply %s set: write %q: %w", x.af, key, err)
 			}
-			if _, existed := x.current[key]; existed {
+			if x.holds(key) {
 				res.Updated++
 			} else {
 				res.Created++
 			}
 		}
+		res.Unchanged += len(x.keys) - len(x.write)
 	}
 	return nil
 }
 
-// applySets reserves every declared key before pruning either family. A
-// single-family caller still counts retained keys in the other family.
+// applySets is the stateless apply: every family in full, against what
+// the maps say the owner holds.
 func applySets(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet, quota int) (Result, error) {
-	var res Result
+	res, _, err := applyFamilySets(ops, leases, owner, sets, quota, scanHeld(ops, owner))
+	return res, err
+}
+
+// applyFamilySets reserves every declared key before pruning either
+// family. A single-family caller still counts retained keys in the other
+// family, through held. A set with a base is applied as a diff against it;
+// one without is applied in full.
+//
+// touched reports whether a failure came after the apply began to change
+// the maps. Before that the maps are as they were; after it, what the
+// owner holds is known only by reading them again.
+func applyFamilySets(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet, quota int, held heldCount) (res Result, touched bool, err error) {
 	if owner == "" {
-		return res, bpf.ErrEmptyOwner
+		return res, false, bpf.ErrEmptyOwner
 	}
 	if ops == nil {
-		return res, errors.New("apply headend set: nil map ops")
+		return res, false, errors.New("apply headend set: nil map ops")
 	}
-	if err := prepareFamilySets(ops, owner, sets, quota); err != nil {
-		return res, err
+	if err := prepareFamilySets(ops, sets, quota, held); err != nil {
+		return res, false, err
+	}
+	for i := range sets {
+		sets[i].planWrites()
 	}
 	if err := checkSetOwnership(ops, leases, owner, sets); err != nil {
-		return res, err
+		return res, false, err
 	}
+	if err := takeSetLeases(ops, leases, owner, sets); err != nil {
+		return res, false, err
+	}
+	if err := pruneStaleHeadends(ops, leases, owner, sets, &res); err != nil {
+		return res, true, err
+	}
+	if err := writeDesiredHeadends(ops, leases, owner, sets, &res); err != nil {
+		return res, true, err
+	}
+	return res, false, nil
+}
+
+// takeSetLeases leases every declared key and works out what each family
+// prunes. On failure it releases what it took.
+func takeSetLeases(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet) error {
 	rollback := func() {
 		for _, x := range sets {
 			releaseAll(leases, x.af, x.taken, owner)
@@ -308,25 +426,22 @@ func applySets(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []
 			sets[i].taken, err = leases.AcquireAll(sets[i].af.leaseKind(), leaseKeys(sets[i].keys), owner)
 			if err != nil {
 				rollback()
-				return res, err
+				return err
 			}
 		}
 	}
 	for i := range sets {
-		var err error
-		sets[i].current, err = ownedIDs(ops, owner, sets[i].af)
-		if err != nil {
-			rollback()
-			return res, err
+		if sets[i].base == nil {
+			var err error
+			sets[i].current, err = ownedIDs(ops, owner, sets[i].af)
+			if err != nil {
+				rollback()
+				return err
+			}
 		}
+		sets[i].planPrunes()
 	}
-	if err := pruneStaleHeadends(ops, leases, owner, sets, &res); err != nil {
-		return res, err
-	}
-	if err := writeDesiredHeadends(ops, leases, owner, sets, &res); err != nil {
-		return res, err
-	}
-	return res, nil
+	return nil
 }
 
 // PruneOwner removes every headend entry an owner holds in one
@@ -398,15 +513,15 @@ func releaseAll(leases *ownership.Leases, af Family, keys []string, owner bpf.Ow
 // entry for, leaving alone the ones it already holds from an earlier
 // apply. A lease dropped for a key whose entry is still installed would
 // let another owner take a key it cannot actually write.
-func releaseUnwritten(leases *ownership.Leases, af Family, keys []ID, current map[ID]struct{}, owner bpf.OwnerTag) {
+func releaseUnwritten(leases *ownership.Leases, x *familySet, keys []ID, owner bpf.OwnerTag) {
 	if leases == nil {
 		return
 	}
 	for _, key := range keys {
-		if _, live := current[key]; live {
+		if x.holds(key) {
 			continue
 		}
-		leases.Release(af.leaseKind(), leaseKey(key), owner)
+		leases.Release(x.af.leaseKind(), leaseKey(key), owner)
 	}
 }
 

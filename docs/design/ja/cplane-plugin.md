@@ -318,7 +318,7 @@ withdraw されるためです。
 のではなく存在しません。
 
 書き込みの基本形は owner ごとの desired-set apply です。plugin は望ましい
-集合を丸ごと宣言し、core が現状との差分を計算して適用します。core だけが
+集合を丸ごと宣言し、core が差分を計算して適用します。core だけが
 差分を持つので、途中で死んだ plugin は同じ集合を宣言し直すだけで収束し、
 順序付き編集列のどこまで送ったかを覚える必要がありません。
 
@@ -328,6 +328,69 @@ apply は transaction ではありません。BPF map に複数 entry を atomic
 を作りません。ABI の `apply_begin` が開く「transaction」は宣言 chunk を
 積むための staging の単位で、commit までは何も適用されないという意味です。
 map への適用が atomic だという意味ではありません。
+
+### headend の差分適用
+
+headend の宣言は、共有の headend reconciler が owner と family ごとに持つ
+「前回 apply に成功した集合」(以下、記録) との差分として適用します。増えた
+entry と値が変わった entry を書き、無くなった entry を消し、同じ entry には
+触りません。owner map の全走査もしません。宣言は全量のままなので、plugin
+から見た結果は全量の apply と同じです。headend v4/v6 の宣言と composition の
+headend が対象です。composition の MUP uplink と EVPN の service map は別の
+apply で、この記録は使いません。
+
+次の場合は全量 apply にします。owner map を走査して owner が持つ entry を
+求め、宣言に無い entry と、一覧に出ない形の key を prune し、宣言した全
+entry を書き直します。成功したら記録を作り直します。
+
+- 記録が無いとき。daemon の起動直後 (pinned map を引き継いだ再起動を含む)
+  と、plugin の instance の開始 (登録、upgrade、trap からの再起動、restore)
+  の後の最初の宣言です。
+- その family の最後の全量 apply から 30 秒以上たったとき。
+- 直前の apply が map を変え始めた後で失敗したとき。
+
+差分でも検査は省きません。宣言の全 entry について scope、prefix の正規化と
+重複、VRF、quota (宣言の件数と、宣言しなかった family で持っている件数の
+合計) を検査し、全 key の lease を取ります。他 owner が lease を持つ key は、
+値が変わっていなくても宣言ごと拒否します。書く key は書く前に BPF の owner
+map でも owner を確かめ、1 つでも他 owner なら何も書かずに拒否します。書き
+込みと削除そのものも BPF 側で owner を検査します。同じ entry について省く
+のは、owner の lookup と書き直しだけです。
+
+途中で失敗したときの記録は次のとおりです。
+
+- 検査、quota、所有権、lease での拒否は map に触る前なので、記録を残します。
+- map を変え始めた後の失敗では、その apply の family の記録を捨てます。
+  どこまで書けたかは map を読み直さないと分からないためです。次の宣言は
+  全量 apply になり、map から差分を求め直して収束します。
+
+つまり「前回の集合」は最後に成功した apply の集合で、失敗の後は map が正
+です。
+
+全量の書き直しには、host の外で変えられた entry (bpftool での削除や書き
+換え、owner tag を偽った外部の書き込み) を直す役目もあります。差分はこれ
+を見ないので、そうした変更は次の全量 apply まで、つまり最大で 30 秒と次の
+宣言まで残ります。plugin の instance を再起動するか同じ名前で登録し直せば、
+その後の最初の宣言で直ります。宣言が無い間に直らないのは全量 apply と同じ
+で、時間で動く照合はありません。記録にある entry の owner を host の外で書き
+換えた場合は、その entry を宣言から外した commit が owner の不一致で失敗し、
+記録を捨てて次の全量 apply で収束します。
+
+記録が正しいのは、その owner の entry を変える書き込みがすべて reconciler
+を通る間です。reconciler を通る記録の外の変更 (同じ owner の増分の書き込み
+と削除、owner の prune) は記録を捨てます。scope の縮小での prune は map から
+読んだ部分集合を適用するので、記録を捨てて全量 apply にします。operator の
+RPC と built-in の applier は他 owner の entry を BPF の owner 検査で書けない
+ので、plugin の記録をずらしません。
+
+delivery queue があふれたときの snapshot での回復は plugin の入力を作り直す
+もので、記録とは独立です。replay の後の宣言も全量の集合なので、記録との
+差分で、聞き逃した間に変わった分だけを書きます。replay を理由に全量 apply
+にはしません。queue があふれるのは plugin が追いつけないときで、そこに
+全量の apply を足すと遅れが増えるためです。
+
+記録を持たない `headend.ApplySet` と `cplane.ApplyHeadendSet` は、常に全量
+apply です。
 
 同一 key を 2 owner が書く状況は宣言時に fail-closed で弾きます。desired
 set は owner ごとに差分を取るので、2 owner が同じ key を宣言すると互いに
@@ -701,9 +764,23 @@ grants を誤読しても宣言が拒否されるだけで、書ける範囲は�
 guest は、`grants` を提供しない host では import の検査で起動前に拒否されます。
 
 MUP と EVPN の context input envelope には grants を入れていません。envelope が
-運ぶのは、host が経路を絞り込む context の割り当てと operator の payload です。
+運ぶのは、host が経路を絞り込む context の割り当て、host が一度に渡す path の
+上限 (input policy の `max_paths`。既定 4096、最大 65536) と operator の payload です。
 grants は context 登録の plugin も同じ関数で読めるので、envelope の形式は
 変えずに済みます。
+
+SDK の `routes.View` と `resolve.Engine` は、制限を指定しないと envelope の
+`max_paths` に合わせて保持する path の数、byte 数 (1 path あたり 2 KiB、最小 8 MiB)、
+評価の work (1 path あたり 256、最小 2^20) を決めます。MUP と EVPN の controller は
+この既定を使うので、policy の `max_paths` を上げると guest が保持できる経路も増えます。
+WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が持てる
+量の quota (`settings.cplane_plugins.quotas.max_headend_entries` など) は別の設定です。
+4096 を超える session を持つ MUP の controller には quota も上げます。1 回の宣言 (1 つの
+transaction) に入れられる entry の数は、その宣言が数えられる quota に合わせます。headend の
+宣言は headend の quota、広告と local SID はそれぞれの quota、composition は headend と広告の
+quota の合計です。下限は 4096、上限は 131072 で、無制限の quota でも 1 回の宣言はこの上限までです。
+memory 上限が path の数に足りないと、guest は入力の不足を報告する代わりに memory を使い切って
+trap し、再起動を繰り返した後に止まります。`max_paths` と memory 上限は合わせて決めます。
 
 ## claim と built-in state の関係
 
@@ -814,19 +891,25 @@ session 側で producer を記録し、withdraw は自分が出した経路に�
 
 ## 既知の限界
 
-reconcile は owner の現在の集合を map の全走査で求めます。lease 表は同じ
-情報を持っているので置き換えられますが、置き換えていません。全走査は
-lease と entry がずれたときにそれを捕まえる唯一の場所でもあり、本設計の
-review で実際に見つかった不具合はどれもそのずれでした。速さのために backstop
-を外す判断は、いまの証拠と逆を向いています。
+headend の差分適用 (上記) は、owner の集合を map の全走査で求める処理を、
+記録が無いとき、失敗の後、instance の開始と 30 秒ごとの全量 apply に限り
+ます。全走査は lease や記録と entry がずれたときにそれを捕まえる場所なので
+消してはいません。その代わり、host の外で変えられた entry は次の全量 apply
+まで残ります。間隔は reconciler の `SetFullApplyInterval` で変えられますが、
+daemon の設定項目にはしていません。
 
-その結果、reconcile の時間は map の大きさに比例します。reconcile は plugin
-をまたいで applyMu で直列化され、guest の call budget は host を待つ時間も
-数えるので、大きな map と多数の plugin が揃うと、隣の plugin の reconcile を
-待つ間に自分の budget が尽きて instance を失うことがあります。budget 超過は
-instance を作り直して収束するので転送は保たれますが、隔離としては不完全です。
-map が大きい環境で plugin を多数動かす場合は、call budget を map の規模に
-見合う値に上げてください。
+差分でも、host は宣言の全 entry を decode し、scope、正規化、quota、lease を
+検査します。宣言が全量である以上この部分は entry 数に比例し、1 entry だけ
+変わった宣言でも宣言の大きさに比例する CPU を使います。省けるのは BPF map
+への syscall (走査、owner の lookup、書き直し) です。
+
+全量 apply の時間は map の大きさに比例します。reconcile は plugin をまたいで
+applyMu で直列化され、guest の call budget は host を待つ時間も数えるので、
+大きな map と多数の plugin が揃うと、隣の plugin の reconcile を待つ間に自分
+の budget が尽きて instance を失うことがあります。budget 超過は instance を
+作り直して収束するので転送は保たれますが、隔離としては不完全です。map が
+大きい環境で plugin を多数動かす場合は、call budget を map の規模に見合う値
+に上げてください。
 
 binding の `MaxPrefixes` は、plugin の広告と auto-advertise の広告を別々に
 数えます。exporter の経路数は `pkg/bgp/export` の側にあってここからは見えない
@@ -864,7 +947,7 @@ SID は名前を復元できず、記録された owner から判定できる en
 
 | surface | 追跡場所 | restore 直後の prune | 再登録の prune | unregister の flush |
 |---|---|---|---|---|
-| headend | BPF map。owner ごとに全走査する | owner 記録がある entry は見える | 見える | 見える。広告と local SID の後に消し、失敗した entry と lease は残る |
+| headend | BPF map。reconciler が owner ごとに前回の apply の集合を記録し、全量 apply で全走査する | owner 記録がある entry は見える | 見える | 見える。広告と local SID の後に消し、失敗した entry と lease は残る |
 | local SID | cplane store の inventory と、それを復元した live 集合 | store 有効時は見える。削除対象だけを撤去する | 見える | 再宣言前でも inventory から削除できる。予約は map 撤去と inventory 更新の完了後に解放する |
 | 広告 | in-memory の live 集合。wire の所有は gobgp session の producer が追跡する | 見えない。再起動直後は空で、wire 側も session ごと消えている | 見える | 見える。最初に withdraw する |
 | behavior claim | demux の claim registry。withdraw の判定は path 単位の ledger も使う | prune の対象外。起動時に manifest から demux start より先に予約する | prune の対象外。upgrade は instantiate より前に新集合へ置換する | flush の対象外。flush 成功後に解放する |
@@ -1290,10 +1373,12 @@ callback が block しない plugin でも、これで GC の background の mar
 回収を終えられます。譲らないと、呼び出しの途中で始まった GC が終わらず、heap が呼び出しのたびに
 memory 上限まで増えることがあります。
 
-既定の memory 上限は 16 MiB、call timeout は 2 秒です。harness はこの memory 上限で
-50,000 回の advertise / withdraw を実行し、GC による回収を確認します。保持する経路が
-増える plugin では、daemon の `settings.cplane_plugins.limits.max_memory_pages` で上限を
-上げてから登録します ([configuration.md](configuration.md#settingscplane_plugins))。
+既定の memory 上限は 64 MiB、call timeout は 2 秒です。harness は 16 MiB の上限で
+50,000 回の advertise / withdraw を実行し、GC による回収を確認します。既定の上限は
+MUP の合成 controller の 8,192 session 分の memory に当たります (その数を持つには input policy の
+`max_paths` と headend の quota も上げます)。それより多くの経路を保持する plugin では、
+daemon の `settings.cplane_plugins.limits.max_memory_pages` で上限を上げてから登録します
+([configuration.md](configuration.md#settingscplane_plugins) に目安があります)。
 必要な量は harness の `MemoryStats` と、稼働中の `stats` の `MEM_PAGES` で確かめられます。
 
 小さい artifact が必要な場合は `make cplane-example-tinygo` で TinyGo 0.43.0 版の

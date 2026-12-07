@@ -8,6 +8,9 @@ from pathlib import Path
 import sys
 
 ROLES = ("daemon", "sender", "receiver_a", "receiver_b", "bgp")
+# The ladder's observers (rq1mapwatch and the /proc sampler) run on their own
+# CPUs. Configurations without the role remain valid for the single-move trial.
+OPTIONAL_ROLES = ("observer",)
 
 
 def cpu_topology(cpus, sysfs=Path('/sys/devices/system/cpu')):
@@ -30,8 +33,8 @@ def validate(config, allowed=None, topology=None):
     if config.get('version') != 1 or not isinstance(config.get('allow_shared_cores'), bool):
         raise ValueError('affinity needs version=1 and boolean allow_shared_cores')
     roles = config.get('cpus', {})
-    if set(roles) != set(ROLES):
-        raise ValueError('affinity must specify exactly: ' + ', '.join(ROLES))
+    if not set(ROLES) <= set(roles) <= set(ROLES + OPTIONAL_ROLES):
+        raise ValueError('affinity must specify ' + ', '.join(ROLES) + ' and may add ' + ', '.join(OPTIONAL_ROLES))
     selected = set()
     for role, cpus in roles.items():
         if not isinstance(cpus, list) or not cpus or any(type(c) is not int or c < 0 for c in cpus):
@@ -62,12 +65,13 @@ def validate(config, allowed=None, topology=None):
 def suggest(daemon_cores=4, shared=False):
     cpus = sorted(os.sched_getaffinity(0))
     topology = cpu_topology(cpus)
+    roles_out = ROLES + OPTIONAL_ROLES
     if shared:
         return {'version': 1, 'allow_shared_cores': True, 'gomaxprocs': len(cpus),
-                'cpus': {role: cpus for role in ROLES}}
+                'cpus': {role: cpus for role in roles_out}}
     if daemon_cores < 1:
         raise ValueError('daemon-cores must be positive')
-    needed = daemon_cores + len(ROLES) - 1
+    needed = daemon_cores + len(roles_out) - 1
     for node in sorted({v['node'] for v in topology.values()}):
         distinct = {}
         for cpu, info in topology.items():
@@ -76,7 +80,7 @@ def suggest(daemon_cores=4, shared=False):
         available = list(distinct.values())
         if len(available) >= needed:
             roles = {'daemon': available[:daemon_cores]}
-            roles.update({role: [cpu] for role, cpu in zip(ROLES[1:], available[daemon_cores:needed])})
+            roles.update({role: [cpu] for role, cpu in zip(roles_out[1:], available[daemon_cores:needed])})
             return {'version': 1, 'allow_shared_cores': False, 'gomaxprocs': daemon_cores, 'cpus': roles}
     raise ValueError(f'need {needed} distinct allowed physical cores on one NUMA node; '
                      'use --shared only for a functional smoke test')
@@ -92,7 +96,7 @@ def main():
     inspect.add_argument('config', type=Path)
     launch = sub.add_parser('exec')
     launch.add_argument('--config', type=Path, required=True)
-    launch.add_argument('--role', choices=ROLES, required=True)
+    launch.add_argument('--role', choices=ROLES + OPTIONAL_ROLES, required=True)
     launch.add_argument('--record', type=Path, required=True)
     launch.add_argument('argv', nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -107,6 +111,8 @@ def main():
     argv = args.argv[1:] if args.argv[:1] == ['--'] else args.argv
     if not argv:
         raise ValueError('exec needs a program after --')
+    if args.role not in config['cpus']:
+        raise ValueError(f'the affinity configuration has no {args.role} CPUs')
     assigned = set(config['cpus'][args.role])
     os.sched_setaffinity(0, assigned)
     if set(os.sched_getaffinity(0)) != assigned:

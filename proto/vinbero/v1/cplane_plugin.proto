@@ -372,6 +372,11 @@ message PluginInputConfig {
   bytes payload = 2;
   string codec = 3;
   repeated PluginInputContext contexts = 4;
+  // The most paths the host delivers to this plugin at once: the input
+  // policy's max_paths, or its default. A guest sizes the route view it
+  // keeps from it, so the guest holds what the host is willing to send.
+  // Zero from an older host means the guest's own default.
+  uint32 max_paths = 5;
 }
 
 message PluginInputContext {

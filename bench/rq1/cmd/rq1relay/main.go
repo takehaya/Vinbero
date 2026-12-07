@@ -15,6 +15,12 @@
 // The translation from a VPN route to a headend entry is done here because that
 // is the point of the design: the forwarding node exposes a table, and whoever
 // holds the speaker decides what goes in it.
+//
+// With -sink=map the same process writes the daemon's headend_v4_map itself,
+// through the daemon's map file descriptors, skipping the RPC and everything
+// behind it. That bounds the reflection cost from below for a speaker outside
+// the daemon. -batch and -batch-window group route events into one RPC or
+// one batch map update.
 package main
 
 import (
@@ -28,6 +34,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/takehaya/vinbero/bench/rq1/daemonmap"
 
 	"connectrpc.com/connect"
 	"go.uber.org/zap"
@@ -50,31 +58,47 @@ func main() {
 	rpcAddr := fs.String("rpc", "127.0.0.1:18081", "address of the forwarding node's RPC")
 	encapSrc := fs.String("encap-src", "fd00:100::", "outer source address written into the entry")
 	hold := fs.Duration("hold", 0, "how long to stay up; 0 waits for a signal")
+	sink := fs.String("sink", "rpc", "rpc: Headendv4Create/Delete; map: write the daemon's headend_v4_map directly")
+	daemonPID := fs.Int("daemon-pid", 0, "vinberod pid whose map is written (-sink=map)")
+	batchMax := fs.Int("batch", 1, "route events per write, 1..65536; queued events are taken without waiting")
+	batchWindow := fs.Duration("batch-window", 0, "keep collecting a batch this long after its first event (0: take only what is queued)")
+	queueDepth := fs.Int("queue", 256, "route events that may wait for the writer")
+	overflow := fs.String("on-overflow", "fail", "fail: a full queue ends the run; block: hold the speaker's callback until there is room")
 	_ = fs.Parse(os.Args[1:])
 
 	if *neighbor == "" {
 		fatal("rq1relay needs -neighbor")
 	}
+	if *batchMax < 1 || *batchMax > 65536 || *batchWindow < 0 || *batchWindow > time.Second || *queueDepth < 1 || *queueDepth > 1<<20 {
+		fatal("invalid -batch, -batch-window or -queue")
+	}
+	if *overflow != "fail" && *overflow != "block" {
+		fatal("-on-overflow must be fail or block")
+	}
+	stats := &sinkStats{Sink: *sink, BatchMax: *batchMax, WindowNS: batchWindow.Nanoseconds()}
+	defer func() { fmt.Fprintln(os.Stderr, "relay_stats", stats.json()) }()
 
 	ctx := context.Background()
-	client := vinberov1connect.NewHeadendv4ServiceClient(
-		&http.Client{
-			Transport: &http2.Transport{
-				AllowHTTP: true,
-				DialTLSContext: func(ctx context.Context, network, a string, _ *tls.Config) (net.Conn, error) {
-					var d net.Dialer
-					return d.DialContext(ctx, network, a)
-				},
-			},
-		},
-		"http://"+*rpcAddr,
-	)
-
-	// Establish the connection before any route can arrive, so the first
-	// update does not pay for the handshake. A speaker that has been up for
-	// a while would have a warm session too.
-	if _, err := client.Headendv4List(ctx, connect.NewRequest(&v1.Headendv4ListRequest{})); err != nil {
-		fatal("reach the forwarding node: %v", err)
+	var apply func(context.Context, []bgp.RouteEvent) error
+	switch *sink {
+	case "rpc":
+		apply = rpcApply(dialDaemon(ctx, *rpcAddr), *encapSrc, stats)
+	case "map":
+		if *daemonPID <= 0 {
+			fatal("-sink=map needs -daemon-pid")
+		}
+		maps, err := daemonmap.Open(*daemonPID, "headend_v4_map")
+		if err != nil {
+			fatal("open the daemon's map: %v", err)
+		}
+		defer maps.Close()
+		m, err := newMapSink(maps["headend_v4_map"], *encapSrc, stats)
+		if err != nil {
+			fatal("%v", err)
+		}
+		apply = m.apply
+	default:
+		fatal("-sink must be rpc or map")
 	}
 
 	session := gobgp.NewSession(zap.NewNop())
@@ -87,9 +111,7 @@ func main() {
 	}
 	defer func() { _ = session.Stop(ctx) }()
 
-	worker := newRelayWorker(ctx, 256, func(ctx context.Context, ev bgp.RouteEvent) error {
-		return applyRoute(ctx, client, *encapSrc, ev)
-	})
+	worker := newRelayWorker(ctx, *queueDepth, batchOptions{max: *batchMax, window: *batchWindow}, *overflow == "block", apply)
 	defer worker.close()
 	cancel, err := session.Subscribe(bgp.FamilyVPNv4, worker.submit)
 	if err != nil {
@@ -122,10 +144,34 @@ func main() {
 	defer signal.Stop(sig)
 	select {
 	case err := <-worker.failed:
+		fmt.Fprintln(os.Stderr, "relay_stats", stats.json())
 		fatal("reflection failed: %v", err)
 	case <-elapsed:
 	case <-sig:
 	}
+}
+
+// dialDaemon connects to the forwarding node's RPC and checks that it
+// answers. Establishing the connection before any route can arrive keeps the
+// first update from paying for the handshake; a speaker that has been up for
+// a while would have a warm session too.
+func dialDaemon(ctx context.Context, addr string) vinberov1connect.Headendv4ServiceClient {
+	client := vinberov1connect.NewHeadendv4ServiceClient(
+		&http.Client{
+			Transport: &http2.Transport{
+				AllowHTTP: true,
+				DialTLSContext: func(ctx context.Context, network, a string, _ *tls.Config) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, network, a)
+				},
+			},
+		},
+		"http://"+addr,
+	)
+	if _, err := client.Headendv4List(ctx, connect.NewRequest(&v1.Headendv4ListRequest{})); err != nil {
+		fatal("reach the forwarding node: %v", err)
+	}
+	return client
 }
 
 func fatal(format string, args ...any) {

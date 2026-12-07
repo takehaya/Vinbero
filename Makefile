@@ -258,7 +258,7 @@ bench-rq1-test: ## Check the convergence instrument and measurement guards witho
 	python3 -m unittest discover -s bench/rq1/topo -p 'test_*.py'
 	bash -n bench/rq1/topo/run_bgp.sh bench/rq1/topo/setup.sh bench/rq1/topo/teardown.sh
 
-bench-rq1-bgp: ## Measure BGP convergence; MODE=builtin|builtin-idle|cplane|relay, TRIALS=n, RATE=pps
+bench-rq1-bgp: ## Measure BGP convergence; MODE=builtin|builtin-idle|cplane|cplane-native|relay|direct, TRIALS=n, RATE=pps
 	sudo MODE=$(or $(MODE),builtin) RATE=$(or $(RATE),100000) ./bench/rq1/topo/run_bgp.sh $(or $(TRIALS),10)
 
 bench-rq1-suite: ## Run balanced three-condition measurements; AFFINITY=path is required
