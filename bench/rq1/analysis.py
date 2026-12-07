@@ -483,7 +483,11 @@ def validate_ladder_run(work, task, manifest):
         load = check.load_prefixes('10.1.0.0', int(wanted['LOAD_PREFIXES']), check.SID_A)
         check.verify(read_json(trial / 'initial.json'), task['mode'], None if burst else check.SID_A, None, load)
         compare = read_json(trial / 'mapcompare.json')
-        if compare.get('equal') is not True:
+        # Tables that keep moving after the trial cannot be checked against
+        # the daemon. An arm that never converged explains that, and fails
+        # the cell on final_ok; only a cell that reports convergence is
+        # invalidated, because its tables were not verified.
+        if compare.get('equal') is not True and verdict['final_ok'] is not False:
             verdict['quality_flags'] = ';'.join(filter(None, [verdict['quality_flags'], 'mapcompare_unstable']))
     rows = list(csv_rows(directory / 'results.csv', list(check.LADDER_FIELDS)))
     if len(rows) != 1 or rows[0][:2] != ['1', task['mode']]:
