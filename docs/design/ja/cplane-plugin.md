@@ -1284,6 +1284,11 @@ wazero が `_initialize` で Go runtime と package を初期化してから SDK
 実時計、SDK の `NowMonotonic` と tick は host が渡す plugin 用の時計です。guest は
 host から呼ばれている間だけ動き、定期処理には tick を使います。callback の data を
 使う goroutine は callback 内で完了させます。sleep 中も call timeout を守ります。
+ほかの goroutine は、呼び出しを処理している goroutine が block するか譲ったときにしか動きません。
+そこで adapter は `configure`、`handle_events`、`on_tick` が戻る前に 1 回 scheduler に譲ります。
+callback が block しない plugin でも、これで GC の background の mark worker と sweeper が
+回収を終えられます。譲らないと、呼び出しの途中で始まった GC が終わらず、heap が呼び出しのたびに
+memory 上限まで増えることがあります。
 
 既定の memory 上限は 16 MiB、call timeout は 2 秒です。harness はこの memory 上限で
 50,000 回の advertise / withdraw を実行し、GC による回収を確認します。保持する経路が
