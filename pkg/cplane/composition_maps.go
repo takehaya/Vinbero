@@ -164,20 +164,7 @@ func (s *compositionMaps) releaseGates(owner bpf.OwnerTag, keep map[gateKey]bool
 func ownedUplink(k bpf.MupUplinkV4Key) uplinkDesired {
 	return uplinkDesired{instance: binary.BigEndian.Uint32(k.Instance[:]), endpoint: netip.AddrFrom4(k.Endpoint).String(), teid: binary.BigEndian.Uint32(k.Teid[:]), bits: uint8(k.Prefixlen - 64)}
 }
-func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesired, write bool) error {
-	if s.maps == nil {
-		if len(desired) > 0 {
-			return fmt.Errorf("MUP maps unavailable")
-		}
-		return nil
-	}
-	want := map[string]uplinkDesired{}
-	for _, u := range desired {
-		if old, dup := want[u.key()]; dup && old.entry != u.entry {
-			return fmt.Errorf("ambiguous MUP forwarding key")
-		}
-		want[u.key()] = u
-	}
+func (s *compositionMaps) pruneUplinks(owner bpf.OwnerTag, want map[string]uplinkDesired) error {
 	existing, err := s.maps.ListMupUplinkV4Owners()
 	if err != nil {
 		return err
@@ -202,24 +189,40 @@ func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesir
 	v6, err := s.maps.ListMupUplinkV6Owners()
 	if err != nil {
 		return errors.Join(append(errs, err)...)
-	} else {
-		for k, o := range v6 {
-			if o == owner {
-				ep := netip.AddrFrom16(k.Endpoint).String()
-				instance := binary.BigEndian.Uint32(k.Instance[:])
-				if err := s.maps.DeleteMupUplinkV6Owned(instance, ep, binary.BigEndian.Uint32(k.Teid[:]), uint8(k.Prefixlen-160), owner); err != nil {
-					errs = append(errs, err)
-					keepGates[gateKey{vrf: mupGateVRF(instance), endpoint: ep}] = true
-				}
-			}
+	}
+	for k, o := range v6 {
+		if o != owner {
+			continue
+		}
+		ep := netip.AddrFrom16(k.Endpoint).String()
+		instance := binary.BigEndian.Uint32(k.Instance[:])
+		if err := s.maps.DeleteMupUplinkV6Owned(instance, ep, binary.BigEndian.Uint32(k.Teid[:]), uint8(k.Prefixlen-160), owner); err != nil {
+			errs = append(errs, err)
+			keepGates[gateKey{vrf: mupGateVRF(instance), endpoint: ep}] = true
 		}
 	}
-	// Do not release a gate while any delete for that owner is outstanding.
 	if err := s.releaseGates(owner, keepGates); err != nil {
 		errs = append(errs, err)
 	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
+	return errors.Join(errs...)
+}
+
+func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesired, write bool) error {
+	if s.maps == nil {
+		if len(desired) > 0 {
+			return fmt.Errorf("MUP maps unavailable")
+		}
+		return nil
+	}
+	want := map[string]uplinkDesired{}
+	for _, u := range desired {
+		if old, dup := want[u.key()]; dup && old.entry != u.entry {
+			return fmt.Errorf("ambiguous MUP forwarding key")
+		}
+		want[u.key()] = u
+	}
+	if err := s.pruneUplinks(owner, want); err != nil {
+		return err
 	}
 	if !write {
 		return nil
@@ -307,20 +310,14 @@ func (s *compositionMaps) evpnSegmentUpdates(owner bpf.OwnerTag, current map[str
 	return updates, nil
 }
 
-func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, write bool) error {
-	if s.maps == nil {
-		if len(desired) > 0 {
-			return fmt.Errorf("EVPN maps unavailable")
-		}
-		return nil
-	}
+func collectDesiredEVPN(desired []peerDesired) (map[string]peerDesired, map[bpf.FdbKey]string, error) {
 	want := map[string]peerDesired{}
 	macWant := map[bpf.FdbKey]string{}
 	for _, p := range desired {
 		key := p.key()
 		if old, ok := want[key]; ok {
 			if old.entry.SrcAddr != p.entry.SrcAddr {
-				return fmt.Errorf("ambiguous EVPN peer source")
+				return nil, nil, fmt.Errorf("ambiguous EVPN peer source")
 			}
 			if p.entry.FloodExclude == 0 {
 				old.entry.FloodExclude = 0
@@ -331,86 +328,58 @@ func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, w
 			want[key] = p
 		}
 		for _, mac := range p.macs {
-			var bytes [6]byte
-			copy(bytes[:], mac)
-			fk := bpf.FdbKey{BdId: p.bd, Mac: bytes}
+			var b [6]byte
+			copy(b[:], mac)
+			fk := bpf.FdbKey{BdId: p.bd, Mac: b}
 			if previous, ok := macWant[fk]; ok && previous != key {
-				return fmt.Errorf("ambiguous EVPN MAC")
+				return nil, nil, fmt.Errorf("ambiguous EVPN MAC")
 			}
 			macWant[fk] = key
 		}
 	}
-	fdbs, err := s.maps.ListFdbOwners()
-	if err != nil {
-		return err
-	}
-	peers, err := s.maps.ListBdPeerOwners()
-	if err != nil {
-		return err
-	}
-	// Recover peer identity after a daemon restart. Reverse keys are immutable
-	// for a retained slot; unknown remnants are deleted before allocating anew.
-	current := s.peers[owner]
-	if current == nil {
-		current = map[string]bpf.BdPeerKey{}
-		s.peers[owner] = current
-	}
-	updates, err := s.evpnSegmentUpdates(owner, current, want, peers)
-	if err != nil {
-		return err
-	}
-	// A held peer whose index is outside the range its desired entry takes
-	// (bpf.PeerRangeFor: a flood output added to a unicast-only peer, or
-	// the last one removed from a flood peer) is not rewritten in place but
-	// pruned and installed again in its range.
-	inRange := func(key string, pk bpf.BdPeerKey) bool {
-		p := want[key]
-		return bpf.PeerRangeFor(&p.entry).Contains(pk.Index)
-	}
-	for key, oldKey := range updates {
-		if !inRange(key, current[oldKey]) {
-			delete(updates, key)
+	return want, macWant, nil
+}
+
+func (s *compositionMaps) deleteOwnerBDMacs(owner bpf.OwnerTag, bdID uint16, fdbs map[bpf.FdbKey]bpf.OwnerTag) error {
+	var errs []error
+	for fk, fo := range fdbs {
+		if fo == owner && fk.BdId == bdID {
+			if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
-	keepPeers := map[bpf.BdPeerKey]bool{}
-	for key, pk := range current {
-		if _, ok := want[key]; ok && inRange(key, pk) {
-			keepPeers[pk] = true
-		}
-	}
-	for _, oldKey := range updates {
-		keepPeers[current[oldKey]] = true
-	}
-	// Rewrite MACs after peer preparation. First remove only MACs absent from
-	// the new desired set; a failed delete keeps every peer dependency reserved.
+	return errors.Join(errs...)
+}
+
+func (s *compositionMaps) pruneStaleEVPN(
+	owner bpf.OwnerTag,
+	fdbs map[bpf.FdbKey]bpf.OwnerTag,
+	peers map[bpf.BdPeerKey]bpf.OwnerTag,
+	macWant map[bpf.FdbKey]string,
+	keepPeers map[bpf.BdPeerKey]bool,
+	current map[string]bpf.BdPeerKey,
+) error {
 	var errs []error
 	for fk, o := range fdbs {
-		if o == owner {
-			if _, keep := macWant[fk]; !keep {
-				if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
-					errs = append(errs, err)
-				}
+		if o != owner {
+			continue
+		}
+		if _, keep := macWant[fk]; !keep {
+			if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
-	// On cold recovery no peer identity is trusted. Remove controlled MACs before
-	// releasing old slots, including MACs that will be recreated in the same set.
 	for pk, o := range peers {
 		if o != owner || keepPeers[pk] {
 			continue
 		}
-		for fk, fo := range fdbs {
-			if fo == owner && fk.BdId == pk.BdId {
-				if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
-					errs = append(errs, err)
-				}
-			}
-		}
-		if len(errs) > 0 {
-			return errors.Join(errs...)
+		if err := s.deleteOwnerBDMacs(owner, pk.BdId, fdbs); err != nil {
+			return err
 		}
 		if _, err := s.maps.DeleteBdPeerOwned(pk.BdId, pk.Index, owner); err != nil {
 			return err
@@ -421,9 +390,15 @@ func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, w
 			}
 		}
 	}
-	if !write {
-		return nil
-	}
+	return nil
+}
+
+func (s *compositionMaps) writeDesiredEVPN(
+	owner bpf.OwnerTag,
+	want map[string]peerDesired,
+	current map[string]bpf.BdPeerKey,
+	updates map[string]string,
+) error {
 	keys := make([]string, 0, len(want))
 	for k := range want {
 		keys = append(keys, k)
@@ -460,6 +435,61 @@ func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, w
 		}
 	}
 	return nil
+}
+
+func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, write bool) error {
+	if s.maps == nil {
+		if len(desired) > 0 {
+			return fmt.Errorf("EVPN maps unavailable")
+		}
+		return nil
+	}
+	want, macWant, err := collectDesiredEVPN(desired)
+	if err != nil {
+		return err
+	}
+	fdbs, err := s.maps.ListFdbOwners()
+	if err != nil {
+		return err
+	}
+	peers, err := s.maps.ListBdPeerOwners()
+	if err != nil {
+		return err
+	}
+	current := s.peers[owner]
+	if current == nil {
+		current = map[string]bpf.BdPeerKey{}
+		s.peers[owner] = current
+	}
+	updates, err := s.evpnSegmentUpdates(owner, current, want, peers)
+	if err != nil {
+		return err
+	}
+	inRange := func(key string, pk bpf.BdPeerKey) bool {
+		p := want[key]
+		return bpf.PeerRangeFor(&p.entry).Contains(pk.Index)
+	}
+	for key, oldKey := range updates {
+		if !inRange(key, current[oldKey]) {
+			delete(updates, key)
+		}
+	}
+	keepPeers := map[bpf.BdPeerKey]bool{}
+	for key, pk := range current {
+		if _, ok := want[key]; ok && inRange(key, pk) {
+			keepPeers[pk] = true
+		}
+	}
+	for _, oldKey := range updates {
+		keepPeers[current[oldKey]] = true
+	}
+	if err := s.pruneStaleEVPN(owner, fdbs, peers, macWant, keepPeers, current); err != nil {
+		return err
+	}
+	if !write {
+		return nil
+	}
+	return s.writeDesiredEVPN(owner, want, current, updates)
 }
 func (s *compositionMaps) apply(owner bpf.OwnerTag, u []uplinkDesired, e []peerDesired) error {
 	s.mu.Lock()

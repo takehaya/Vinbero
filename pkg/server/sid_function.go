@@ -286,6 +286,67 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 //     the uSID locator and materialize block + node + function as a /64.
 //     The allocation doubles as the uSID claim, so claimUsidFunction is
 //     skipped for locator_ref entries.
+func (s *SidFunctionServer) getUsidLocator(name string, action v1.Srv6LocalAction) (locator.Locator, error) {
+	loc, ok := s.locatorMgr.Get(name)
+	if !ok {
+		return locator.Locator{}, fmt.Errorf("locator %q: %w", name, locator.ErrLocatorNotFound)
+	}
+	if loc.Behavior != locator.BehaviorUSID {
+		return locator.Locator{}, fmt.Errorf("locator %q: %s from locator_ref needs a usid locator; a classic locator's SIDs are /128 service SIDs", name, action)
+	}
+	return loc, nil
+}
+
+func (s *SidFunctionServer) allocateUsidFunctionPrefix(
+	sidFunc *v1.SidFunction,
+	loc locator.Locator,
+	action v1.Srv6LocalAction,
+	requested *uint32,
+) (func(), error) {
+	noop := func() {}
+	name := sidFunc.GetLocatorRef().GetName()
+	if action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA &&
+		action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS {
+		// An F3216 locator can only mint a 32-bit C-SID (node +
+		// function = bits [32..64)); a 16-bit C-SID at block 32 is the
+		// node field, which the locator prefix already fixes.
+		if sidFunc.CsidLen != nil && *sidFunc.CsidLen != 32 {
+			return noop, fmt.Errorf("locator_ref REPLACE-CSID mints csid_len 32 only (got %d)", *sidFunc.CsidLen)
+		}
+		if sidFunc.UsidBlockLen != nil && *sidFunc.UsidBlockLen != uint32(loc.BlockLen) {
+			return noop, fmt.Errorf("usid_block_len %d contradicts locator %q (block %d)", *sidFunc.UsidBlockLen, name, loc.BlockLen)
+		}
+		if sidFunc.UsidBlockLen == nil {
+			bl := uint32(loc.BlockLen)
+			sidFunc.UsidBlockLen = &bl
+		}
+	}
+	prefixBits := int(loc.BlockLen) + int(loc.NodeLen) + int(loc.FunctionLen)
+	sid, _, err := s.locatorMgr.AllocateSID(name, requested)
+	if err != nil {
+		// SidFunctionCreate is an upsert: a pinned function whose CSID
+		// is already held by this very entry re-resolves to the same
+		// prefix without allocating (and without a rollback that would
+		// release the live entry's claim).
+		if requested != nil && errors.Is(err, locator.ErrFunctionInUse) {
+			if reSid, berr := loc.BuildSID(*requested); berr == nil {
+				prefix := netip.PrefixFrom(reSid, prefixBits).String()
+				ours, oerr := s.usidClaimIsOurs(prefix)
+				if oerr != nil {
+					return noop, oerr
+				}
+				if ours {
+					sidFunc.TriggerPrefix = prefix
+					return noop, nil
+				}
+			}
+		}
+		return noop, fmt.Errorf("locator %q: %w", name, err)
+	}
+	sidFunc.TriggerPrefix = netip.PrefixFrom(sid, prefixBits).String()
+	return func() { s.locatorMgr.ReleaseSID(sid) }, nil
+}
+
 func (s *SidFunctionServer) resolveLocatorRef(sidFunc *v1.SidFunction) (func(), error) {
 	noop := func() {}
 	ref := sidFunc.GetLocatorRef()
@@ -309,21 +370,11 @@ func (s *SidFunctionServer) resolveLocatorRef(sidFunc *v1.SidFunction) (func(), 
 	}
 
 	action := v1.Srv6LocalAction(sidFunc.Action)
-	usidShaped := func() (locator.Locator, error) {
-		loc, ok := s.locatorMgr.Get(ref.GetName())
-		if !ok {
-			return locator.Locator{}, fmt.Errorf("locator %q: %w", ref.GetName(), locator.ErrLocatorNotFound)
-		}
-		if loc.Behavior != locator.BehaviorUSID {
-			return locator.Locator{}, fmt.Errorf("locator %q: %s from locator_ref needs a usid locator; a classic locator's SIDs are /128 service SIDs", ref.GetName(), action)
-		}
-		return loc, nil
-	}
 	switch action {
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS:
-		loc, err := usidShaped()
+		loc, err := s.getUsidLocator(ref.GetName(), action)
 		if err != nil {
 			return noop, err
 		}
@@ -341,52 +392,11 @@ func (s *SidFunctionServer) resolveLocatorRef(sidFunc *v1.SidFunction) (func(), 
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS_REPLACE,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS_REPLACE:
-		loc, err := usidShaped()
+		loc, err := s.getUsidLocator(ref.GetName(), action)
 		if err != nil {
 			return noop, err
 		}
-		if action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA &&
-			action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS {
-			// An F3216 locator can only mint a 32-bit C-SID (node +
-			// function = bits [32..64)); a 16-bit C-SID at block 32 is the
-			// node field, which the locator prefix already fixes.
-			if sidFunc.CsidLen != nil && *sidFunc.CsidLen != 32 {
-				return noop, fmt.Errorf("locator_ref REPLACE-CSID mints csid_len 32 only (got %d)", *sidFunc.CsidLen)
-			}
-			if sidFunc.UsidBlockLen != nil && *sidFunc.UsidBlockLen != uint32(loc.BlockLen) {
-				return noop, fmt.Errorf("usid_block_len %d contradicts locator %q (block %d)", *sidFunc.UsidBlockLen, ref.GetName(), loc.BlockLen)
-			}
-			if sidFunc.UsidBlockLen == nil {
-				bl := uint32(loc.BlockLen)
-				sidFunc.UsidBlockLen = &bl
-			}
-		}
-		prefixBits := int(loc.BlockLen) + int(loc.NodeLen) + int(loc.FunctionLen)
-		sid, _, err := s.locatorMgr.AllocateSID(ref.GetName(), requested)
-		if err != nil {
-			// SidFunctionCreate is an upsert: a pinned function whose CSID
-			// is already held by this very entry re-resolves to the same
-			// prefix without allocating (and without a rollback that would
-			// release the live entry's claim). Only a definite in-use
-			// collision qualifies -- any other allocation error (a raced
-			// forced locator delete, a lookup failure) must surface rather
-			// than masquerade as a successful upsert.
-			if requested != nil && errors.Is(err, locator.ErrFunctionInUse) {
-				reSid, berr := loc.BuildSID(*requested)
-				if berr == nil {
-					prefix := netip.PrefixFrom(reSid, prefixBits).String()
-					if ours, oerr := s.usidClaimIsOurs(prefix); oerr != nil {
-						return noop, oerr
-					} else if ours {
-						sidFunc.TriggerPrefix = prefix
-						return noop, nil
-					}
-				}
-			}
-			return noop, fmt.Errorf("locator %q: %w", ref.GetName(), err)
-		}
-		sidFunc.TriggerPrefix = netip.PrefixFrom(sid, prefixBits).String()
-		return func() { s.locatorMgr.ReleaseSID(sid) }, nil
+		return s.allocateUsidFunctionPrefix(sidFunc, loc, action, requested)
 	}
 
 	sid, _, err := s.locatorMgr.AllocateSID(ref.GetName(), requested)
@@ -808,48 +818,31 @@ func (s *SidFunctionServer) SidFunctionFlush(
 	return connect.NewResponse(&v1.SidFunctionFlushResponse{DeletedCount: count}), nil
 }
 
-// protoToEntry converts a protobuf SidFunction to a BPF generic entry + optional aux entry
-func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunctionEntry, *bpf.SidAuxEntry, error) {
-	// SidFunctionEntry.Action is uint8, so any value > 255 (or negative) would
-	// be silently truncated and produce an entry whose stored action disagrees
-	// with the action used to derive the plugin owner tag. Reject up front.
-	if sidFunc.Action < 0 || sidFunc.Action > 255 {
-		return nil, nil, fmt.Errorf("action %d out of uint8 range [0, 255]", sidFunc.Action)
+// remapLbsSidFunction maps LBS behaviors onto their base behavior plus the
+// target_block property (RFC 9800 Sec.7).
+func remapLbsSidFunction(sidFunc *v1.SidFunction) (*v1.SidFunction, string, error) {
+	baseMap := map[v1.Srv6LocalAction]v1.Srv6LocalAction{
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS:          v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS:         v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS_REPLACE:  v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS_REPLACE: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 	}
-	if err := validateProxyFieldScope(sidFunc); err != nil {
-		return nil, nil, err
-	}
-	// The LBS behaviors are the base behavior plus a target-block SID
-	// property (RFC 9800 Sec.7): map them onto the base action here, and
-	// let entryToProto report them back from the aux.
-	lbsTarget := ""
-	switch v1.Srv6LocalAction(sidFunc.Action) {
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS_REPLACE,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS_REPLACE:
+	if base, ok := baseMap[v1.Srv6LocalAction(sidFunc.Action)]; ok {
 		if sidFunc.TargetBlock == nil || *sidFunc.TargetBlock == "" {
-			return nil, nil, fmt.Errorf("the LBS behaviors require target_block")
+			return nil, "", fmt.Errorf("the LBS behaviors require target_block")
 		}
-		lbsTarget = *sidFunc.TargetBlock
-		base := map[v1.Srv6LocalAction]v1.Srv6LocalAction{
-			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS:          v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
-			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS:         v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
-			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS_REPLACE:  v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
-			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS_REPLACE: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
-		}[v1.Srv6LocalAction(sidFunc.Action)]
-		sidFunc = cloneSidFunctionWithAction(sidFunc, base)
-	default:
-		if sidFunc.TargetBlock != nil {
-			return nil, nil, fmt.Errorf("target_block is only valid for the LBS behaviors")
-		}
+		return cloneSidFunctionWithAction(sidFunc, base), *sidFunc.TargetBlock, nil
 	}
+	if sidFunc.TargetBlock != nil {
+		return nil, "", fmt.Errorf("target_block is only valid for the LBS behaviors")
+	}
+	return sidFunc, "", nil
+}
 
-	// Same convention as the proxy field scope: an action-specific field on
-	// the wrong action is rejected, not silently dropped (it would otherwise
-	// vanish on a Get -> Create round trip).
+func validateSidActionFields(sidFunc *v1.SidFunction) error {
+	action := v1.Srv6LocalAction(sidFunc.Action)
 	if sidFunc.UsidBlockLen != nil {
-		switch v1.Srv6LocalAction(sidFunc.Action) {
+		switch action {
 		case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT,
@@ -857,25 +850,18 @@ func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunct
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
 		default:
-			return nil, nil, fmt.Errorf("usid_block_len is only valid for END_UN / END_UA / END_UT / END_REPLACE / END_X_REPLACE / END_T_REPLACE")
+			return fmt.Errorf("usid_block_len is only valid for END_UN / END_UA / END_UT / END_REPLACE / END_X_REPLACE / END_T_REPLACE")
 		}
 	}
 	if sidFunc.CsidLen != nil {
-		switch v1.Srv6LocalAction(sidFunc.Action) {
-		// The LBS remap above already turned END_LBS_REPLACE /
-		// END_XLBS_REPLACE into their base actions, so only those appear
-		// here; the message still names the API-level actions.
+		switch action {
 		case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
 		default:
-			return nil, nil, fmt.Errorf("csid_len is only valid for END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE")
+			return fmt.Errorf("csid_len is only valid for END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE")
 		}
 	}
-
-	// The C side stores the flavor as a u8 scalar; reject unknown enum
-	// values here, or a value congruent to a known one modulo 256 (260,
-	// -252) would silently alias to it through the cast below.
 	switch sidFunc.Flavor {
 	case v1.Srv6LocalFlavor_SRV6_LOCAL_FLAVOR_UNSPECIFIED,
 		v1.Srv6LocalFlavor_SRV6_LOCAL_FLAVOR_NONE,
@@ -883,15 +869,8 @@ func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunct
 		v1.Srv6LocalFlavor_SRV6_LOCAL_FLAVOR_USP,
 		v1.Srv6LocalFlavor_SRV6_LOCAL_FLAVOR_USD:
 	default:
-		return nil, nil, fmt.Errorf("unknown flavor %d", sidFunc.Flavor)
+		return fmt.Errorf("unknown flavor %d", sidFunc.Flavor)
 	}
-	entry := &bpf.SidFunctionEntry{
-		Action: uint8(sidFunc.Action),
-		Flavor: uint8(sidFunc.Flavor),
-	}
-
-	// 3-way exclusive: plugin_aux_raw, plugin_aux_json, plugin_aux_index
-	// cannot appear together on the same SidFunction.
 	exclusives := 0
 	if len(sidFunc.PluginAuxRaw) > 0 {
 		exclusives++
@@ -903,13 +882,323 @@ func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunct
 		exclusives++
 	}
 	if exclusives > 1 {
-		return nil, nil, fmt.Errorf("plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive")
+		return fmt.Errorf("plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive")
+	}
+	return nil
+}
+
+func buildUsidAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex uint32) (*bpf.SidAuxEntry, error) {
+	blockLen := uint32(32)
+	if sidFunc.UsidBlockLen != nil {
+		blockLen = *sidFunc.UsidBlockLen
+	}
+	if blockLen != 32 {
+		return nil, fmt.Errorf("usid_block_len %d is not supported (F3216 only: 32)", blockLen)
+	}
+	p, err := netip.ParsePrefix(sidFunc.TriggerPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("trigger_prefix: %w", err)
+	}
+	p16 := p.Masked().Addr().As16()
+	if p16[4] == 0 && p16[5] == 0 {
+		return nil, fmt.Errorf("uSID node CSID must be non-zero (0 is the container terminator)")
+	}
+	var nexthop [16]uint8
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA {
+		if p.Bits() != int(blockLen)+32 {
+			return nil, fmt.Errorf("uA trigger_prefix must be /%d (block + node + function), got /%d", blockLen+32, p.Bits())
+		}
+		if p16[6] == 0 && p16[7] == 0 {
+			return nil, fmt.Errorf("uA function CSID must be non-zero (0 is the container terminator)")
+		}
+		if nexthop, err = parseIPv6Nexthop("uA", sidFunc.Nexthop); err != nil {
+			return nil, err
+		}
+	} else {
+		if p.Bits() != int(blockLen)+16 {
+			return nil, fmt.Errorf("uN/uT trigger_prefix must be /%d (block + node), got /%d", blockLen+16, p.Bits())
+		}
+		if sidFunc.Nexthop != "" {
+			return nil, fmt.Errorf("uN/uT do not take a nexthop (use uA)")
+		}
+	}
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT {
+		if sidFunc.VrfName == "" {
+			return nil, fmt.Errorf("uT requires a vrf_name")
+		}
+		if err := requireVrfDevice(sidFunc.VrfName); err != nil {
+			return nil, err
+		}
+		return bpf.NewSidAuxUsidVrf(vrfIfindex, uint8(blockLen/8)), nil
+	}
+	if sidFunc.VrfName != "" {
+		return nil, fmt.Errorf("uN/uA do not take a vrf_name (use uT)")
+	}
+	return bpf.NewSidAuxUsid(nexthop, uint8(blockLen/8)), nil
+}
+
+func buildReplaceAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex uint32) (*bpf.SidAuxEntry, uint8, error) {
+	isTReplace := action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE
+	if isTReplace {
+		if sidFunc.Nexthop != "" {
+			return nil, 0, fmt.Errorf("END_REPLACE / END_T_REPLACE do not take a nexthop (use END_X_REPLACE)")
+		}
+		if sidFunc.VrfName == "" {
+			return nil, 0, fmt.Errorf("END_T_REPLACE requires a vrf_name")
+		}
+		if err := requireVrfDevice(sidFunc.VrfName); err != nil {
+			return nil, 0, err
+		}
+	} else if sidFunc.VrfName != "" {
+		return nil, 0, fmt.Errorf("END_REPLACE / END_X_REPLACE do not take a vrf_name (use END_T_REPLACE)")
+	}
+	if sidFunc.UsidBlockLen == nil {
+		return nil, 0, fmt.Errorf("REPLACE-CSID requires usid_block_len (the locator block length in bits)")
+	}
+	blockLen := *sidFunc.UsidBlockLen
+	csidLen := uint32(32)
+	if sidFunc.CsidLen != nil {
+		csidLen = *sidFunc.CsidLen
+	}
+	if csidLen != 32 && csidLen != 16 {
+		return nil, 0, fmt.Errorf("csid_len %d is not supported (RFC 9800: 32 or 16)", csidLen)
+	}
+	if blockLen == 0 || blockLen%8 != 0 || blockLen+csidLen > 120 {
+		return nil, 0, fmt.Errorf("usid_block_len %d is invalid for REPLACE-CSID (byte-aligned, block + csid_len <= 120)", blockLen)
+	}
+	p, err := netip.ParsePrefix(sidFunc.TriggerPrefix)
+	if err != nil {
+		return nil, 0, fmt.Errorf("trigger_prefix: %w", err)
+	}
+	if p.Bits() != int(blockLen+csidLen) {
+		return nil, 0, fmt.Errorf("REPLACE-CSID trigger_prefix must be /%d (block + csid), got /%d", blockLen+csidLen, p.Bits())
+	}
+	p16 := p.Masked().Addr().As16()
+	csidZero := true
+	for i := blockLen / 8; i < (blockLen+csidLen)/8; i++ {
+		if p16[i] != 0 {
+			csidZero = false
+		}
+	}
+	if csidZero {
+		return nil, 0, fmt.Errorf("REPLACE-CSID C-SID must be non-zero (0 is the container terminator)")
+	}
+	var nexthop [16]uint8
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE {
+		if nexthop, err = parseIPv6Nexthop("END_X_REPLACE", sidFunc.Nexthop); err != nil {
+			return nil, 0, err
+		}
+	} else if sidFunc.Nexthop != "" {
+		return nil, 0, fmt.Errorf("END_REPLACE / END_T_REPLACE do not take a nexthop (use END_X_REPLACE)")
+	}
+	if isTReplace {
+		return bpf.NewSidAuxReplaceVrf(vrfIfindex, uint8(blockLen/8), uint8(csidLen/8)),
+			uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE), nil
+	}
+	return bpf.NewSidAuxReplace(nexthop, uint8(blockLen/8), uint8(csidLen/8)), uint8(action), nil
+}
+
+func buildGtp4eAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP4_E", 9, true)
+	if err != nil {
+		return nil, err
+	}
+	hasSrcPos := sidFunc.GtpV4SrcPosition != nil
+	switch {
+	case sidFunc.GtpV4SrcAddr == "" && !hasSrcPos:
+		return nil, fmt.Errorf("END_M_GTP4_E requires gtp_v4_src_addr or gtp_v4_src_position")
+	case sidFunc.GtpV4SrcAddr != "" && hasSrcPos:
+		return nil, fmt.Errorf("gtp_v4_src_addr and gtp_v4_src_position are mutually exclusive")
+	}
+	if hasSrcPos {
+		pos := sidFunc.GetGtpV4SrcPosition()
+		if pos > 96 {
+			return nil, fmt.Errorf("gtp_v4_src_position %d out of range (0..96)", pos)
+		}
+		return bpf.NewSidAuxGtp4e(argsOffset, [4]uint8{}, true, uint8(pos)), nil
+	}
+	gtpV4Src, err := bpf.ParseIPv4Optional(sidFunc.GtpV4SrcAddr)
+	if err != nil {
+		return nil, err
+	}
+	return bpf.NewSidAuxGtp4e(argsOffset, gtpV4Src, false, 0), nil
+}
+
+func buildEndAnAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	name := sidFunc.GetServiceName()
+	if name == "" {
+		return nil, nil
+	}
+	if len(name) > bpf.SidAuxServiceNameMax {
+		return nil, fmt.Errorf("service_name exceeds %d characters", bpf.SidAuxServiceNameMax)
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] > 0x7e {
+			return nil, fmt.Errorf("service_name must be printable ASCII")
+		}
+	}
+	return bpf.NewSidAuxServiceName(name), nil
+}
+
+func (s *SidFunctionServer) buildActionAux(
+	action v1.Srv6LocalAction,
+	sidFunc *v1.SidFunction,
+	entry *bpf.SidFunctionEntry,
+	vrfIfindex uint32,
+) (*bpf.SidAuxEntry, error) {
+	switch action {
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46:
+		if vrfIfindex != 0 {
+			return bpf.NewSidAuxL3Vrf(vrfIfindex), nil
+		}
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X:
+		nexthop, err := bpf.ParseIPv6(sidFunc.Nexthop)
+		if err != nil {
+			return nil, err
+		}
+		return bpf.NewSidAuxNexthop(nexthop), nil
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT:
+		return buildUsidAux(action, sidFunc, vrfIfindex)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
+		aux, storedAction, err := buildReplaceAux(action, sidFunc, vrfIfindex)
+		if err != nil {
+			return nil, err
+		}
+		entry.Action = storedAction
+		return aux, nil
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2:
+		aux := &bpf.SidAuxEntry{}
+		binary.NativeEndian.PutUint32(aux.Nexthop.Nexthop[:4], sidFunc.Oif)
+		return aux, nil
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2V:
+		if sidFunc.TableId > 65535 {
+			return nil, fmt.Errorf("table_id %d exceeds maximum 65535", sidFunc.TableId)
+		}
+		return bpf.NewSidAuxDx2v(uint16(sidFunc.TableId)), nil
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M:
+		return buildL2Aux(sidFunc)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP4_E:
+		return buildGtp4eAux(sidFunc)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI:
+		// End.M.GTP6.D writes the arguments into the next SID, not its own
+		// DA, so its trigger prefix may be a /128.
+		argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_D / END_M_GTP6_D_DI", 5, false)
+		if err != nil {
+			return nil, err
+		}
+		return bpf.NewSidAuxGtp6d(argsOffset), nil
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E:
+		return buildGtp6eAux(sidFunc)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
+		return s.buildB6Aux(sidFunc)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
+		svc, err := s.buildServiceAux(sidFunc)
+		if err != nil {
+			return nil, err
+		}
+		return bpf.NewSidAuxService(svc), nil
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AN:
+		return buildEndAnAux(sidFunc)
+	}
+	return nil, nil
+}
+
+func buildL2Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	bridgeIfindex := uint32(0)
+	if sidFunc.BridgeName != "" {
+		idx, err := resolveIfindex(sidFunc.BridgeName)
+		if err != nil {
+			return nil, fmt.Errorf("bridge %q: %w", sidFunc.BridgeName, err)
+		}
+		bridgeIfindex = idx
+	}
+	return bpf.NewSidAuxL2(uint16(sidFunc.BdId), bridgeIfindex), nil
+}
+
+func buildGtp6eAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_E", 5, true)
+	if err != nil {
+		return nil, err
+	}
+	srcAddr, err := bpf.ParseIPv6(sidFunc.SrcAddr)
+	if err != nil {
+		return nil, err
+	}
+	dstAddr, err := bpf.ParseIPv6(sidFunc.DstAddr)
+	if err != nil {
+		return nil, err
+	}
+	return bpf.NewSidAuxGtp6e(argsOffset, srcAddr, dstAddr), nil
+}
+
+func (s *SidFunctionServer) buildB6Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	if len(sidFunc.Segments) == 0 {
+		return nil, nil
+	}
+	policyEntry, err := s.buildPolicyEntry(sidFunc)
+	if err != nil {
+		return nil, fmt.Errorf("policy: %w", err)
+	}
+	return bpf.NewSidAuxB6Policy(policyEntry), nil
+}
+
+func (s *SidFunctionServer) buildPluginFallbackAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	if len(sidFunc.PluginAuxRaw) > 0 {
+		if len(sidFunc.PluginAuxRaw) > bpf.SidAuxPluginRawMax {
+			return nil, fmt.Errorf(
+				"plugin_aux_raw length %d exceeds maximum %d",
+				len(sidFunc.PluginAuxRaw), bpf.SidAuxPluginRawMax,
+			)
+		}
+		return bpf.NewSidAuxPluginRaw(sidFunc.PluginAuxRaw), nil
+	}
+	if sidFunc.PluginAuxJson != "" {
+		raw, err := s.encodePluginAuxJSON(sidFunc)
+		if err != nil {
+			return nil, err
+		}
+		return bpf.NewSidAuxPluginRaw(raw), nil
+	}
+	return nil, nil
+}
+
+// protoToEntry converts a protobuf SidFunction to a BPF generic entry + optional aux entry
+func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunctionEntry, *bpf.SidAuxEntry, error) {
+	// SidFunctionEntry.Action is uint8, so any value > 255 (or negative) would
+	// be silently truncated and produce an entry whose stored action disagrees
+	// with the action used to derive the plugin owner tag. Reject up front.
+	if sidFunc.Action < 0 || sidFunc.Action > 255 {
+		return nil, nil, fmt.Errorf("action %d out of uint8 range [0, 255]", sidFunc.Action)
+	}
+	if err := validateProxyFieldScope(sidFunc); err != nil {
+		return nil, nil, err
+	}
+	var lbsTarget string
+	var err error
+	if sidFunc, lbsTarget, err = remapLbsSidFunction(sidFunc); err != nil {
+		return nil, nil, err
+	}
+	if err := validateSidActionFields(sidFunc); err != nil {
+		return nil, nil, err
 	}
 
-	// plugin_aux_index: the aux slot is already populated by PluginAuxAlloc.
-	// Wire entry.AuxIndex; ownership verification happens atomically inside
-	// CreateSidFunctionWithAuxIndex so a racing PluginAuxFree cannot reassign
-	// the index between check and bind.
+	entry := &bpf.SidFunctionEntry{
+		Action: uint8(sidFunc.Action),
+		Flavor: uint8(sidFunc.Flavor),
+	}
+
 	if sidFunc.PluginAuxIndex != 0 {
 		action := uint32(sidFunc.Action)
 		if action < bpf.EndpointPluginBase || action >= bpf.EndpointProgMax {
@@ -923,8 +1212,6 @@ func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunct
 		return entry, nil, nil
 	}
 
-	// Resolve vrf_name → vrf_ifindex for End.T/DT4/DT6/DT46. The resolved
-	// ifindex is stored in the l3vrf aux variant below.
 	var vrfIfindex uint32
 	if sidFunc.VrfName != "" {
 		idx, err := resolveIfindex(sidFunc.VrfName)
@@ -934,322 +1221,17 @@ func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunct
 		vrfIfindex = idx
 	}
 
-	// Build aux entry based on action type
-	var aux *bpf.SidAuxEntry
 	action := v1.Srv6LocalAction(sidFunc.Action)
-
-	switch action {
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46:
-		if vrfIfindex != 0 {
-			aux = bpf.NewSidAuxL3Vrf(vrfIfindex)
-		}
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X:
-		nexthop, err := bpf.ParseIPv6(sidFunc.Nexthop)
+	aux, err := s.buildActionAux(action, sidFunc, entry, vrfIfindex)
+	if err != nil {
+		return nil, nil, err
+	}
+	if aux == nil {
+		aux, err = s.buildPluginFallbackAux(sidFunc)
 		if err != nil {
 			return nil, nil, err
-		}
-		aux = bpf.NewSidAuxNexthop(nexthop)
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT:
-		blockLen := uint32(32)
-		if sidFunc.UsidBlockLen != nil {
-			blockLen = *sidFunc.UsidBlockLen
-		}
-		if blockLen != 32 {
-			return nil, nil, fmt.Errorf("usid_block_len %d is not supported (F3216 only: 32)", blockLen)
-		}
-		p, err := netip.ParsePrefix(sidFunc.TriggerPrefix)
-		if err != nil {
-			return nil, nil, fmt.Errorf("trigger_prefix: %w", err)
-		}
-		// The LPM entry covers block + node (uN) or block + node + function
-		// (uA); the Argument tail must stay outside the prefix (RFC 9800
-		// Sec.5.3). The 16 bits after the block are the node CSID, and 0
-		// is the reserved container terminator for both shapes.
-		p16 := p.Masked().Addr().As16()
-		if p16[4] == 0 && p16[5] == 0 {
-			return nil, nil, fmt.Errorf("uSID node CSID must be non-zero (0 is the container terminator)")
-		}
-		var nexthop [16]uint8
-		if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA {
-			if p.Bits() != int(blockLen)+32 {
-				return nil, nil, fmt.Errorf("uA trigger_prefix must be /%d (block + node + function), got /%d", blockLen+32, p.Bits())
-			}
-			// The function field is itself a CSID; 0 is the container
-			// terminator, and a /64 ending in it would shadow the uN /48
-			// for terminal DAs.
-			fn16 := p.Masked().Addr().As16()
-			if fn16[6] == 0 && fn16[7] == 0 {
-				return nil, nil, fmt.Errorf("uA function CSID must be non-zero (0 is the container terminator)")
-			}
-			var err error
-			if nexthop, err = parseIPv6Nexthop("uA", sidFunc.Nexthop); err != nil {
-				return nil, nil, err
-			}
-		} else {
-			// uN and uT share the /48 node-SID shape (RFC 9800 Sec.4.1.3:
-			// uT differs from uN only in the bound FIB table).
-			if p.Bits() != int(blockLen)+16 {
-				return nil, nil, fmt.Errorf("uN/uT trigger_prefix must be /%d (block + node), got /%d", blockLen+16, p.Bits())
-			}
-			if sidFunc.Nexthop != "" {
-				return nil, nil, fmt.Errorf("uN/uT do not take a nexthop (use uA)")
-			}
-		}
-		if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT {
-			// A uT without a VRF would silently degrade to uN semantics
-			// (ingress-table forwarding, including the NO_NEIGH kernel
-			// hand-off uT must not do), so the binding is mandatory --
-			// and it must be an actual VRF device: resolveIfindex accepts
-			// any interface name, and a non-VRF ifindex would again mean
-			// an ingress-context lookup.
-			if sidFunc.VrfName == "" {
-				return nil, nil, fmt.Errorf("uT requires a vrf_name")
-			}
-			if err := requireVrfDevice(sidFunc.VrfName); err != nil {
-				return nil, nil, err
-			}
-			aux = bpf.NewSidAuxUsidVrf(vrfIfindex, uint8(blockLen/8))
-		} else {
-			// Same convention as usid_block_len above: a field on the
-			// wrong action is rejected, not silently dropped.
-			if sidFunc.VrfName != "" {
-				return nil, nil, fmt.Errorf("uN/uA do not take a vrf_name (use uT)")
-			}
-			aux = bpf.NewSidAuxUsid(nexthop, uint8(blockLen/8))
-		}
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
-		isTReplace := action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE
-		if isTReplace {
-			// Reject the mis-scoped field before the VRF checks so the
-			// error names the field even when the named device is not a
-			// VRF (a request wrong in both ways). Note a nonexistent
-			// vrf_name still fails earlier, at the generic ifindex
-			// resolution shared by every action.
-			if sidFunc.Nexthop != "" {
-				return nil, nil, fmt.Errorf("END_REPLACE / END_T_REPLACE do not take a nexthop (use END_X_REPLACE)")
-			}
-			// Same rationale as uT: without a VRF the entry would silently
-			// degrade to End(REP) semantics (ingress-table forwarding), and
-			// a non-VRF interface name would again mean an ingress-context
-			// lookup.
-			if sidFunc.VrfName == "" {
-				return nil, nil, fmt.Errorf("END_T_REPLACE requires a vrf_name")
-			}
-			if err := requireVrfDevice(sidFunc.VrfName); err != nil {
-				return nil, nil, err
-			}
-		} else if sidFunc.VrfName != "" {
-			return nil, nil, fmt.Errorf("END_REPLACE / END_X_REPLACE do not take a vrf_name (use END_T_REPLACE)")
-		}
-		if sidFunc.UsidBlockLen == nil {
-			return nil, nil, fmt.Errorf("REPLACE-CSID requires usid_block_len (the locator block length in bits)")
-		}
-		blockLen := *sidFunc.UsidBlockLen
-		csidLen := uint32(32)
-		if sidFunc.CsidLen != nil {
-			csidLen = *sidFunc.CsidLen
-		}
-		if csidLen != 32 && csidLen != 16 {
-			return nil, nil, fmt.Errorf("csid_len %d is not supported (RFC 9800: 32 or 16)", csidLen)
-		}
-		// The data plane writes the C-SID at [block..block+csid) and keeps
-		// the index bits in the last byte, so both must be byte-aligned
-		// and leave that byte free.
-		if blockLen == 0 || blockLen%8 != 0 || blockLen+csidLen > 120 {
-			return nil, nil, fmt.Errorf("usid_block_len %d is invalid for REPLACE-CSID (byte-aligned, block + csid_len <= 120)", blockLen)
-		}
-		p, err := netip.ParsePrefix(sidFunc.TriggerPrefix)
-		if err != nil {
-			return nil, nil, fmt.Errorf("trigger_prefix: %w", err)
-		}
-		if p.Bits() != int(blockLen+csidLen) {
-			return nil, nil, fmt.Errorf("REPLACE-CSID trigger_prefix must be /%d (block + csid), got /%d", blockLen+csidLen, p.Bits())
-		}
-		// C-SID 0 is the reserved container terminator (RFC 9800 Sec.5).
-		p16 := p.Masked().Addr().As16()
-		csidZero := true
-		for i := blockLen / 8; i < (blockLen+csidLen)/8; i++ {
-			if p16[i] != 0 {
-				csidZero = false
-			}
-		}
-		if csidZero {
-			return nil, nil, fmt.Errorf("REPLACE-CSID C-SID must be non-zero (0 is the container terminator)")
-		}
-		var nexthop [16]uint8
-		if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE {
-			var err error
-			if nexthop, err = parseIPv6Nexthop("END_X_REPLACE", sidFunc.Nexthop); err != nil {
-				return nil, nil, err
-			}
-		} else if sidFunc.Nexthop != "" {
-			return nil, nil, fmt.Errorf("END_REPLACE / END_T_REPLACE do not take a nexthop (use END_X_REPLACE)")
-		}
-		if isTReplace {
-			// Stored as END_REPLACE with the VRF aliased into the aux
-			// leading bytes, the same property trick as uT and the LBS
-			// actions: the data plane branches on the aux, so no new
-			// tail-call slot is consumed. List reports it back as
-			// END_T_REPLACE from the non-zero leading word (an End(REP)
-			// aux is zero there, and End.X(REP) never reads it as a VRF).
-			aux = bpf.NewSidAuxReplaceVrf(vrfIfindex, uint8(blockLen/8), uint8(csidLen/8))
-			entry.Action = uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE)
-		} else {
-			aux = bpf.NewSidAuxReplace(nexthop, uint8(blockLen/8), uint8(csidLen/8))
-		}
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2:
-		// DX2 stores OIF as uint32 in first 4 bytes of aux nexthop
-		aux = &bpf.SidAuxEntry{}
-		binary.NativeEndian.PutUint32(aux.Nexthop.Nexthop[:4], sidFunc.Oif)
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2V:
-		if sidFunc.TableId > 65535 {
-			return nil, nil, fmt.Errorf("table_id %d exceeds maximum 65535", sidFunc.TableId)
-		}
-		aux = bpf.NewSidAuxDx2v(uint16(sidFunc.TableId))
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M:
-		bridgeIfindex := uint32(0)
-		if sidFunc.BridgeName != "" {
-			idx, err := resolveIfindex(sidFunc.BridgeName)
-			if err != nil {
-				return nil, nil, fmt.Errorf("bridge %q: %w", sidFunc.BridgeName, err)
-			}
-			bridgeIfindex = idx
-		}
-		aux = bpf.NewSidAuxL2(uint16(sidFunc.BdId), bridgeIfindex)
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP4_E:
-		argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP4_E", 9, true)
-		if err != nil {
-			return nil, nil, err
-		}
-		// Exactly one source of the GTP-U outer IPv4 source: the static
-		// gtp_v4_src_addr, or extraction from the outer IPv6 SA at
-		// gtp_v4_src_position (RFC 9433 §6.6). Presence-checked (not zero-
-		// checked) so position 0 stays expressible.
-		hasSrcPos := sidFunc.GtpV4SrcPosition != nil
-		switch {
-		case sidFunc.GtpV4SrcAddr == "" && !hasSrcPos:
-			return nil, nil, fmt.Errorf("END_M_GTP4_E requires gtp_v4_src_addr or gtp_v4_src_position")
-		case sidFunc.GtpV4SrcAddr != "" && hasSrcPos:
-			return nil, nil, fmt.Errorf("gtp_v4_src_addr and gtp_v4_src_position are mutually exclusive")
-		}
-		if hasSrcPos {
-			pos := sidFunc.GetGtpV4SrcPosition()
-			// 96 leaves exactly 32 bits of the outer IPv6 SA for the IPv4.
-			if pos > 96 {
-				return nil, nil, fmt.Errorf("gtp_v4_src_position %d out of range (0..96)", pos)
-			}
-			aux = bpf.NewSidAuxGtp4e(argsOffset, [4]uint8{}, true, uint8(pos))
-		} else {
-			gtpV4Src, err := bpf.ParseIPv4Optional(sidFunc.GtpV4SrcAddr)
-			if err != nil {
-				return nil, nil, err
-			}
-			aux = bpf.NewSidAuxGtp4e(argsOffset, gtpV4Src, false, 0)
-		}
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI:
-		// End.M.GTP6.D writes the arguments into the next SID, not its own
-		// DA, so its trigger prefix may be a /128.
-		argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_D / END_M_GTP6_D_DI", 5, false)
-		if err != nil {
-			return nil, nil, err
-		}
-		aux = bpf.NewSidAuxGtp6d(argsOffset)
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E:
-		argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_E", 5, true)
-		if err != nil {
-			return nil, nil, err
-		}
-		srcAddr, err := bpf.ParseIPv6(sidFunc.SrcAddr)
-		if err != nil {
-			return nil, nil, err
-		}
-		dstAddr, err := bpf.ParseIPv6(sidFunc.DstAddr)
-		if err != nil {
-			return nil, nil, err
-		}
-		aux = bpf.NewSidAuxGtp6e(argsOffset, srcAddr, dstAddr)
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
-		if len(sidFunc.Segments) > 0 {
-			policyEntry, err := s.buildPolicyEntry(sidFunc)
-			if err != nil {
-				return nil, nil, fmt.Errorf("policy: %w", err)
-			}
-			aux = bpf.NewSidAuxB6Policy(policyEntry)
-		}
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
-		svc, err := s.buildServiceAux(sidFunc)
-		if err != nil {
-			return nil, nil, err
-		}
-		aux = bpf.NewSidAuxService(svc)
-
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AN:
-		// SR-aware service: the packet processing is plain End; the aux
-		// only carries NF-catalog metadata for discovery.
-		if name := sidFunc.GetServiceName(); name != "" {
-			if len(name) > bpf.SidAuxServiceNameMax {
-				return nil, nil, fmt.Errorf("service_name exceeds %d characters", bpf.SidAuxServiceNameMax)
-			}
-			// The aux stores the name as null-terminated ASCII, so an
-			// embedded NUL or a multi-byte character would be silently
-			// truncated or mangled on read-back. Reject up front.
-			for i := 0; i < len(name); i++ {
-				if name[i] < 0x20 || name[i] > 0x7e {
-					return nil, nil, fmt.Errorf("service_name must be printable ASCII")
-				}
-			}
-			aux = bpf.NewSidAuxServiceName(name)
 		}
 	}
-
-	// Plugin-defined auxiliary payload. Only populated for plugin actions
-	// (action value >= EndpointPluginBase) that have no built-in aux variant
-	// above; the built-in variants take precedence so a caller cannot shadow
-	// an End.X nexthop with arbitrary bytes. The 3-way mutex check above
-	// already rejected any combination of raw / json / index, so at this
-	// point at most one of hasRaw / hasJSON is set.
-	hasRaw := len(sidFunc.PluginAuxRaw) > 0
-	hasJSON := sidFunc.PluginAuxJson != ""
-	if aux == nil && hasRaw {
-		if len(sidFunc.PluginAuxRaw) > bpf.SidAuxPluginRawMax {
-			return nil, nil, fmt.Errorf(
-				"plugin_aux_raw length %d exceeds maximum %d",
-				len(sidFunc.PluginAuxRaw), bpf.SidAuxPluginRawMax,
-			)
-		}
-		aux = bpf.NewSidAuxPluginRaw(sidFunc.PluginAuxRaw)
-	}
-	if aux == nil && hasJSON {
-		raw, err := s.encodePluginAuxJSON(sidFunc)
-		if err != nil {
-			return nil, nil, err
-		}
-		aux = bpf.NewSidAuxPluginRaw(raw)
-	}
-
 	if lbsTarget != "" {
 		tgt, tgtLen, err := parseTargetBlock(lbsTarget, action, sidFunc)
 		if err != nil {
@@ -1260,7 +1242,6 @@ func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunct
 		}
 		bpf.NewSidAuxUsidTarget(aux, tgt, tgtLen)
 	}
-
 	return entry, aux, nil
 }
 
@@ -1523,6 +1504,137 @@ func (s *SidFunctionServer) encodePluginAuxJSON(sidFunc *v1.SidFunction) ([]byte
 	return EncodePluginAux(auxType, payload)
 }
 
+func populateUsidProto(sf *v1.SidFunction, action v1.Srv6LocalAction, aux *bpf.SidAuxEntry) {
+	nexthop, blockLenBytes := bpf.SidAuxUsidData(aux)
+	blockLen := uint32(blockLenBytes) * 8
+	sf.UsidBlockLen = &blockLen
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA {
+		sf.Nexthop = bpf.FormatIPv6(nexthop)
+	}
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT {
+		sf.VrfName = ifindexToName(bpf.SidAuxL3VrfData(aux))
+	}
+	if tgt, tgtLen := bpf.SidAuxUsidTargetData(aux); tgtLen != 0 {
+		reportLbs(sf, action, tgt, tgtLen)
+	}
+}
+
+func populateReplaceProto(sf *v1.SidFunction, action v1.Srv6LocalAction, aux *bpf.SidAuxEntry) {
+	nexthop, blockLenBytes, csidLenBytes := bpf.SidAuxReplaceData(aux)
+	blockLen := uint32(blockLenBytes) * 8
+	csidLen := uint32(csidLenBytes) * 8
+	sf.UsidBlockLen = &blockLen
+	sf.CsidLen = &csidLen
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE {
+		sf.Nexthop = bpf.FormatIPv6(nexthop)
+	} else if vrfIfindex := bpf.SidAuxL3VrfData(aux); vrfIfindex != 0 {
+		sf.Action = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE
+		sf.VrfName = ifindexToName(vrfIfindex)
+	}
+	if tgt, tgtLen := bpf.SidAuxUsidTargetData(aux); tgtLen != 0 {
+		reportLbs(sf, action, tgt, tgtLen)
+	}
+}
+
+func (s *SidFunctionServer) populateServiceProto(sf *v1.SidFunction, prefix string, action v1.Srv6LocalAction, aux *bpf.SidAuxEntry) {
+	svc := bpf.SidAuxServiceData(aux)
+	sf.Oif = svc.IfaceOut
+	ifaceIn := svc.IfaceIn
+	sf.IfaceIn = &ifaceIn
+	if svc.VlanIn != 0 {
+		vlanIn := uint32(svc.VlanIn)
+		sf.VlanIn = &vlanIn
+	}
+	switch svc.InnerType {
+	case bpf.SvcInnerIPv4:
+		sf.InnerType = v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV4
+	case bpf.SvcInnerIPv6:
+		sf.InnerType = v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV6
+	case bpf.SvcInnerEthernet:
+		sf.InnerType = v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_ETHERNET
+	}
+	if svc.Flags&bpf.SvcAuxFStaticMac != 0 {
+		mac := net.HardwareAddr(svc.Dmac[:]).String()
+		sf.ServiceMac = &mac
+	}
+	switch action {
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD:
+		if svc.HopLimitMargin != 0 {
+			margin := uint32(svc.HopLimitMargin)
+			sf.HopLimitMargin = &margin
+		}
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS:
+		if ing, err := s.mapOps.GetServiceIngress(svc.IfaceIn, svc.VlanIn); err == nil {
+			sf.Segments = bpf.FormatSegments(ing.Encap.Segments, ing.Encap.NumSegments)
+			sf.SrcAddr = bpf.FormatIPv6(ing.Encap.SrcAddr)
+		} else {
+			s.logger.Warn("END_AS SID has no return-circuit binding (its static CACHE is unreadable)",
+				zap.String("trigger_prefix", prefix),
+				zap.Uint32("iface_in", svc.IfaceIn), zap.Uint32("vlan_in", uint32(svc.VlanIn)),
+				zap.Error(err))
+		}
+	}
+}
+
+func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix string, action v1.Srv6LocalAction, aux *bpf.SidAuxEntry) {
+	switch action {
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46:
+		sf.VrfName = ifindexToName(bpf.SidAuxL3VrfData(aux))
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X:
+		sf.Nexthop = bpf.FormatIPv6(aux.Nexthop.Nexthop)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT:
+		populateUsidProto(sf, action, aux)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE:
+		populateReplaceProto(sf, action, aux)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2:
+		sf.Oif = binary.NativeEndian.Uint32(aux.Nexthop.Nexthop[:4])
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2V:
+		sf.TableId = uint32(bpf.SidAuxDx2vData(aux))
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M:
+		bdID, bridgeIfindex := bpf.SidAuxL2Data(aux)
+		sf.BdId = uint32(bdID)
+		sf.BridgeName = ifindexToName(bridgeIfindex)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP4_E:
+		argsOffset, gtpV4Src, fromOuter, srcPos := bpf.SidAuxGtp4eData(aux)
+		sf.ArgsOffset = uint32(argsOffset)
+		if fromOuter {
+			pos := uint32(srcPos)
+			sf.GtpV4SrcPosition = &pos
+		} else {
+			sf.GtpV4SrcAddr = bpf.FormatIPv4Optional(gtpV4Src)
+		}
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI:
+		sf.ArgsOffset = uint32(aux.Nexthop.Nexthop[0])
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E:
+		argsOffset, srcAddr, dstAddr := bpf.SidAuxGtp6eData(aux)
+		sf.ArgsOffset = uint32(argsOffset)
+		sf.SrcAddr = bpf.FormatIPv6(srcAddr)
+		sf.DstAddr = bpf.FormatIPv6(dstAddr)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
+		policy := bpf.SidAuxB6PolicyData(aux)
+		sf.Segments = bpf.FormatSegments(policy.Segments, policy.NumSegments)
+		sf.HeadendMode = v1.Srv6HeadendBehavior(policy.Mode)
+		sf.SrcAddr = bpf.FormatIPv6(policy.SrcAddr)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
+		s.populateServiceProto(sf, prefix, action, aux)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AN:
+		if name := bpf.SidAuxServiceNameData(aux); name != "" {
+			sf.ServiceName = &name
+		}
+	}
+}
+
 // entryToProto converts a BPF map entry to a protobuf SidFunction
 func (s *SidFunctionServer) entryToProto(prefix string, entry *bpf.SidFunctionEntry) *v1.SidFunction {
 	sf := &v1.SidFunction{
@@ -1537,154 +1649,11 @@ func (s *SidFunctionServer) entryToProto(prefix string, entry *bpf.SidFunctionEn
 		sf.PluginAuxIndex = uint32(entry.AuxIndex)
 	}
 
-	// Read aux data if present
 	if entry.AuxIndex != 0 {
-		aux, err := s.mapOps.GetSidAux(uint32(entry.AuxIndex))
-		if err == nil && aux != nil {
-			action := v1.Srv6LocalAction(entry.Action)
-			switch action {
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T,
-				v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4,
-				v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
-				v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46:
-				sf.VrfName = ifindexToName(bpf.SidAuxL3VrfData(aux))
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X:
-				sf.Nexthop = bpf.FormatIPv6(aux.Nexthop.Nexthop)
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
-				v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
-				v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT:
-				nexthop, blockLenBytes := bpf.SidAuxUsidData(aux)
-				blockLen := uint32(blockLenBytes) * 8
-				sf.UsidBlockLen = &blockLen
-				if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA {
-					sf.Nexthop = bpf.FormatIPv6(nexthop)
-				}
-				if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT {
-					sf.VrfName = ifindexToName(bpf.SidAuxL3VrfData(aux))
-				}
-				// A target block turns uN/uA into End.LBS/End.XLBS.
-				if tgt, tgtLen := bpf.SidAuxUsidTargetData(aux); tgtLen != 0 {
-					reportLbs(sf, action, tgt, tgtLen)
-				}
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
-				v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE:
-				nexthop, blockLenBytes, csidLenBytes := bpf.SidAuxReplaceData(aux)
-				blockLen := uint32(blockLenBytes) * 8
-				csidLen := uint32(csidLenBytes) * 8
-				sf.UsidBlockLen = &blockLen
-				sf.CsidLen = &csidLen
-				if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE {
-					sf.Nexthop = bpf.FormatIPv6(nexthop)
-				} else if vrfIfindex := bpf.SidAuxL3VrfData(aux); vrfIfindex != 0 {
-					// A non-zero leading word on an End(REP) aux is the
-					// End.T(REP) VRF binding (End.X(REP)'s leading bytes
-					// are a real nexthop and never reach this branch).
-					sf.Action = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE
-					sf.VrfName = ifindexToName(vrfIfindex)
-				}
-				if tgt, tgtLen := bpf.SidAuxUsidTargetData(aux); tgtLen != 0 {
-					reportLbs(sf, action, tgt, tgtLen)
-				}
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2:
-				sf.Oif = binary.NativeEndian.Uint32(aux.Nexthop.Nexthop[:4])
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2V:
-				sf.TableId = uint32(bpf.SidAuxDx2vData(aux))
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2,
-				v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M:
-				bdID, bridgeIfindex := bpf.SidAuxL2Data(aux)
-				sf.BdId = uint32(bdID)
-				sf.BridgeName = ifindexToName(bridgeIfindex)
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP4_E:
-				argsOffset, gtpV4Src, fromOuter, srcPos := bpf.SidAuxGtp4eData(aux)
-				sf.ArgsOffset = uint32(argsOffset)
-				if fromOuter {
-					pos := uint32(srcPos)
-					sf.GtpV4SrcPosition = &pos
-				} else {
-					sf.GtpV4SrcAddr = bpf.FormatIPv4Optional(gtpV4Src)
-				}
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D,
-				v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI:
-				sf.ArgsOffset = uint32(aux.Nexthop.Nexthop[0])
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E:
-				argsOffset, srcAddr, dstAddr := bpf.SidAuxGtp6eData(aux)
-				sf.ArgsOffset = uint32(argsOffset)
-				sf.SrcAddr = bpf.FormatIPv6(srcAddr)
-				sf.DstAddr = bpf.FormatIPv6(dstAddr)
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
-				v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
-				policy := bpf.SidAuxB6PolicyData(aux)
-				sf.Segments = bpf.FormatSegments(policy.Segments, policy.NumSegments)
-				sf.HeadendMode = v1.Srv6HeadendBehavior(policy.Mode)
-				sf.SrcAddr = bpf.FormatIPv6(policy.SrcAddr)
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
-				v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD,
-				v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
-				svc := bpf.SidAuxServiceData(aux)
-				sf.Oif = svc.IfaceOut
-				ifaceIn := svc.IfaceIn
-				sf.IfaceIn = &ifaceIn
-				if svc.VlanIn != 0 {
-					vlanIn := uint32(svc.VlanIn)
-					sf.VlanIn = &vlanIn
-				}
-				switch svc.InnerType {
-				case bpf.SvcInnerIPv4:
-					sf.InnerType = v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV4
-				case bpf.SvcInnerIPv6:
-					sf.InnerType = v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV6
-				case bpf.SvcInnerEthernet:
-					sf.InnerType = v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_ETHERNET
-				}
-				if svc.Flags&bpf.SvcAuxFStaticMac != 0 {
-					mac := net.HardwareAddr(svc.Dmac[:]).String()
-					sf.ServiceMac = &mac
-				}
-				switch action {
-				case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD:
-					if svc.HopLimitMargin != 0 {
-						margin := uint32(svc.HopLimitMargin)
-						sf.HopLimitMargin = &margin
-					}
-				case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS:
-					// End.AS only: the static CACHE lives in the return-
-					// circuit binding (AD learns it per-chain, AM carries
-					// the state inside the packet — nothing to show). A
-					// live End.AS SID always has a binding with segments
-					// (buildServiceIngress requires them), so a lookup
-					// failure here is an inconsistency, not empty data —
-					// log it rather than returning a SID that reads as
-					// "no segments".
-					if ing, err := s.mapOps.GetServiceIngress(svc.IfaceIn, svc.VlanIn); err == nil {
-						sf.Segments = bpf.FormatSegments(ing.Encap.Segments, ing.Encap.NumSegments)
-						sf.SrcAddr = bpf.FormatIPv6(ing.Encap.SrcAddr)
-					} else {
-						s.logger.Warn("END_AS SID has no return-circuit binding (its static CACHE is unreadable)",
-							zap.String("trigger_prefix", prefix),
-							zap.Uint32("iface_in", svc.IfaceIn), zap.Uint32("vlan_in", uint32(svc.VlanIn)),
-							zap.Error(err))
-					}
-				}
-
-			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AN:
-				if name := bpf.SidAuxServiceNameData(aux); name != "" {
-					sf.ServiceName = &name
-				}
-			}
+		if aux, err := s.mapOps.GetSidAux(uint32(entry.AuxIndex)); err == nil && aux != nil {
+			s.populateSidProtoFromAux(sf, prefix, v1.Srv6LocalAction(entry.Action), aux)
 		}
 	}
-
 	return sf
 }
 

@@ -424,83 +424,105 @@ func (p *Plan[L, R]) evaluate(v *routes.View, b *budget) {
 		index[k] = append(index[k], i)
 	})
 	v.Range(func(entry routes.Entry) {
-		if b.exceeded || !selected(entry, r.Context, r.Left.Families) || !b.spend(1) {
-			return
-		}
-		x := r.Left.Project(entry)
-		if x.State == Missing {
-			return
-		}
-		if x.State != Present {
-			b.issue(Issue{r.Name, "invalid_left", x.Reason, entry.Key})
-			return
-		}
-		keys, reason := r.Match.leftKeys(x.Value, &p.probe)
-		if reason != "" {
-			b.issue(Issue{r.Name, "invalid_left_field", reason, entry.Key})
-			return
-		}
-		best, bestRank, ties := -1, 0, 0
-		count := len(keys.values)
-		prefixes := keys.address.IsValid()
-		if prefixes {
-			count = keys.address.BitLen() + 1
-		}
-		for j := 0; j < count; j++ {
-			if !b.spend(1) {
-				return
-			}
-			var candidates []int
-			if prefixes {
-				// Prefixes are visited in order, so length also marks cached
-				// empty buckets. The right index is immutable during this walk.
-				if j == len(p.probe.candidates) {
-					if p.probe.candidates == nil {
-						p.probe.candidates = make([][]int, 0, count)
-					}
-					p.probe.candidates = append(p.probe.candidates, index[netip.PrefixFrom(keys.address, count-1-j).Masked()])
-				}
-				candidates = p.probe.candidates[j]
-			} else {
-				candidates = index[keys.values[j]]
-			}
-			for _, i := range candidates {
-				if !b.spend(1) {
-					return
-				}
-				c := right[i]
-				ok, why := r.Match.match(x.Value, c.value)
-				if why != "" {
-					b.issue(Issue{r.Name, "invalid_match", why, entry.Key})
-				}
-				if !ok {
-					continue
-				}
-				rank := 0
-				if r.Rank != nil {
-					n, e := read(*r.Rank, c.value)
-					if e != "" {
-						b.issue(Issue{r.Name, "invalid_rank", e, entry.Key})
-						continue
-					}
-					rank = n
-				}
-				if best < 0 || rank > bestRank {
-					best, bestRank, ties = i, rank, 1
-				} else if rank == bestRank {
-					ties++
-				}
-			}
-		}
-		if best < 0 {
-			b.issue(Issue{r.Name, "unresolved", "no matching candidate", entry.Key})
-			return
-		}
-		if ties != 1 {
-			b.issue(Issue{r.Name, "ambiguous", "multiple distinct highest-ranked candidates", entry.Key})
-			return
-		}
-		c := right[best]
-		p.pairs = append(p.pairs, Pair[L, R]{x.Value, c.value, r.Context, v.Status().Revision, []cplane.BGPPathKey{entry.Key}, append([]cplane.BGPPathKey(nil), c.keys...)})
+		p.evaluateLeftEntry(entry, v, right, index, b)
 	})
+}
+
+func (p *Plan[L, R]) stepCandidates(keys probeKeys, index map[any][]int, j, count int, prefixes bool) []int {
+	if !prefixes {
+		return index[keys.values[j]]
+	}
+	// Prefixes are visited in order, so length also marks cached
+	// empty buckets. The right index is immutable during this walk.
+	if j == len(p.probe.candidates) {
+		if p.probe.candidates == nil {
+			p.probe.candidates = make([][]int, 0, count)
+		}
+		p.probe.candidates = append(p.probe.candidates, index[netip.PrefixFrom(keys.address, count-1-j).Masked()])
+	}
+	return p.probe.candidates[j]
+}
+
+func (p *Plan[L, R]) rankCandidates(
+	entry routes.Entry,
+	leftVal L,
+	candidates []int,
+	right []candidate[R],
+	b *budget,
+	best, bestRank, ties *int,
+) bool {
+	r := p.rule
+	for _, i := range candidates {
+		if !b.spend(1) {
+			return false
+		}
+		c := right[i]
+		ok, why := r.Match.match(leftVal, c.value)
+		if why != "" {
+			b.issue(Issue{r.Name, "invalid_match", why, entry.Key})
+		}
+		if !ok {
+			continue
+		}
+		rank := 0
+		if r.Rank != nil {
+			n, e := read(*r.Rank, c.value)
+			if e != "" {
+				b.issue(Issue{r.Name, "invalid_rank", e, entry.Key})
+				continue
+			}
+			rank = n
+		}
+		if *best < 0 || rank > *bestRank {
+			*best, *bestRank, *ties = i, rank, 1
+		} else if rank == *bestRank {
+			*ties++
+		}
+	}
+	return true
+}
+
+func (p *Plan[L, R]) evaluateLeftEntry(entry routes.Entry, v *routes.View, right []candidate[R], index map[any][]int, b *budget) {
+	r := p.rule
+	if b.exceeded || !selected(entry, r.Context, r.Left.Families) || !b.spend(1) {
+		return
+	}
+	x := r.Left.Project(entry)
+	if x.State == Missing {
+		return
+	}
+	if x.State != Present {
+		b.issue(Issue{r.Name, "invalid_left", x.Reason, entry.Key})
+		return
+	}
+	keys, reason := r.Match.leftKeys(x.Value, &p.probe)
+	if reason != "" {
+		b.issue(Issue{r.Name, "invalid_left_field", reason, entry.Key})
+		return
+	}
+	best, bestRank, ties := -1, 0, 0
+	count := len(keys.values)
+	prefixes := keys.address.IsValid()
+	if prefixes {
+		count = keys.address.BitLen() + 1
+	}
+	for j := 0; j < count; j++ {
+		if !b.spend(1) {
+			return
+		}
+		candidates := p.stepCandidates(keys, index, j, count, prefixes)
+		if !p.rankCandidates(entry, x.Value, candidates, right, b, &best, &bestRank, &ties) {
+			return
+		}
+	}
+	if best < 0 {
+		b.issue(Issue{r.Name, "unresolved", "no matching candidate", entry.Key})
+		return
+	}
+	if ties != 1 {
+		b.issue(Issue{r.Name, "ambiguous", "multiple distinct highest-ranked candidates", entry.Key})
+		return
+	}
+	c := right[best]
+	p.pairs = append(p.pairs, Pair[L, R]{x.Value, c.value, r.Context, v.Status().Revision, []cplane.BGPPathKey{entry.Key}, append([]cplane.BGPPathKey(nil), c.keys...)})
 }

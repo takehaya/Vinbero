@@ -92,6 +92,10 @@ pre-commit:
       glob: "**/*.go"
       run: golangci-lint run --timeout 5m --fix
 
+    cccc:
+      glob: "**/*.{go,c,h}"
+      run: cccc --violations {staged_files}
+
     ansible-lint:
       glob: "{scripts/share_server,ansible}/**/*.{yml,yaml}"
       run: ansible-lint --fix -x role-name {staged_files}

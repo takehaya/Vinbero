@@ -167,6 +167,28 @@ func (m *MapOperations) CreateBdPeerOwned(bdID, index uint16, entry *HeadendEntr
 	defer m.bdPeerLifecycle.Unlock()
 	return m.createBdPeerOwnedLocked(bdID, index, entry, esi, remoteSrc, writeReverse, owner)
 }
+func (m *MapOperations) checkBdPeerReverseOwnerLocked(bdID, index uint16, remoteSrc [IPv6AddrLen]byte, owner OwnerTag) error {
+	var existing BdPeerReverseVal
+	err := m.objs.BdPeerReverseMap.Lookup(&BdPeerReverseKey{BdId: bdID, SrcAddr: remoteSrc}, &existing)
+	if err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil
+		}
+		return err
+	}
+	if existing.Index == index {
+		return nil
+	}
+	tag, ok, err := m.bdPeerOwners.Lookup(&BdPeerKey{BdId: bdID, Index: existing.Index})
+	if err != nil {
+		return err
+	}
+	if (ok && tag != owner) || (!ok && strings.HasPrefix(string(owner), "plugin:")) {
+		return fmt.Errorf("%w: BD reverse entry belongs to another peer", ErrEntryOwnerMismatch)
+	}
+	return nil
+}
+
 func (m *MapOperations) createBdPeerOwnedLocked(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool, owner OwnerTag) error {
 	defer m.encapWrote(headendDst(entry)...)
 	if entry == nil {
@@ -190,21 +212,8 @@ func (m *MapOperations) createBdPeerOwnedLocked(bdID, index uint16, entry *Heade
 		}
 	}
 	if writeReverse {
-		var existing BdPeerReverseVal
-		err := m.objs.BdPeerReverseMap.Lookup(&BdPeerReverseKey{BdId: bdID, SrcAddr: remoteSrc}, &existing)
-		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		if err := m.checkBdPeerReverseOwnerLocked(bdID, index, remoteSrc, owner); err != nil {
 			return err
-		}
-		if err == nil && existing.Index != index {
-			// The reverse key is shared across slots. It cannot be taken from
-			// another producer, even when the new forward slot is free.
-			tag, ok, err := m.bdPeerOwners.Lookup(&BdPeerKey{BdId: bdID, Index: existing.Index})
-			if err != nil {
-				return err
-			}
-			if (ok && tag != owner) || (!ok && strings.HasPrefix(string(owner), "plugin:")) {
-				return fmt.Errorf("%w: BD reverse entry belongs to another peer", ErrEntryOwnerMismatch)
-			}
 		}
 	}
 	if !owned {

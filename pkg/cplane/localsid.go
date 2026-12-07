@@ -201,6 +201,79 @@ func (l *LocalSIDSet) prepareDesired(desired []LocalSID, quota int) (map[string]
 // Releases run first: a name dropped from the set gives its address back
 // before any new one is taken, so a plugin cycling through names does not
 // hold two allocations for one purpose.
+func (l *LocalSIDSet) updateHeldSameLocator(
+	owner bpf.OwnerTag,
+	current map[string]AllocatedSID,
+	name string,
+	got AllocatedSID,
+	want LocalSID,
+) (AllocatedSID, error) {
+	if err := l.removeEntry(owner, got); err != nil {
+		return AllocatedSID{}, err
+	}
+	auxIndex, err := l.install(owner, got.SID, want)
+	if err != nil {
+		if errors.Is(err, errInstallEntryStranded) {
+			strandedGot := got
+			strandedGot.stranded = true
+			strandedGot.auxIndex = 0
+			l.mu.Lock()
+			current[name] = strandedGot
+			l.mu.Unlock()
+			return AllocatedSID{}, err
+		}
+		l.alloc.ReleaseSID(got.SID)
+		l.mu.Lock()
+		delete(current, name)
+		l.mu.Unlock()
+		return AllocatedSID{}, err
+	}
+	updated := AllocatedSID{
+		Name: name, SID: got.SID, Locator: want.Locator,
+		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...),
+		decapVRF: want.DecapVRF, auxIndex: auxIndex,
+	}
+	l.mu.Lock()
+	current[name] = updated
+	l.mu.Unlock()
+	return updated, nil
+}
+
+func (l *LocalSIDSet) allocateAndInstall(
+	owner bpf.OwnerTag,
+	current map[string]AllocatedSID,
+	name string,
+	want LocalSID,
+) (AllocatedSID, error) {
+	sid, _, err := l.alloc.AllocateSID(want.Locator, nil)
+	if err != nil {
+		return AllocatedSID{}, fmt.Errorf("local sid %q: allocate from %q: %w", name, want.Locator, err)
+	}
+	auxIndex, err := l.install(owner, sid, want)
+	if err != nil {
+		if errors.Is(err, errInstallEntryStranded) {
+			l.mu.Lock()
+			current[name] = AllocatedSID{
+				Name: name, SID: sid, Locator: want.Locator,
+				slot: want.Slot, decapVRF: want.DecapVRF, stranded: true,
+			}
+			l.mu.Unlock()
+			return AllocatedSID{}, err
+		}
+		l.alloc.ReleaseSID(sid)
+		return AllocatedSID{}, err
+	}
+	allocated := AllocatedSID{
+		Name: name, SID: sid, Locator: want.Locator,
+		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...),
+		decapVRF: want.DecapVRF, auxIndex: auxIndex,
+	}
+	l.mu.Lock()
+	current[name] = allocated
+	l.mu.Unlock()
+	return allocated, nil
+}
+
 func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) ([]AllocatedSID, ApplyResult, error) {
 	l.opMu.Lock()
 	defer l.opMu.Unlock()
@@ -257,64 +330,20 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 		l.mu.Unlock()
 
 		if held && got.matches(want) {
-			// Nothing about it changed, so nothing is written. Rewriting
-			// would not be free: installing an entry with aux allocates a
-			// fresh aux index every time and never frees the previous one,
-			// so a plugin redeclaring its set on every event -- which is
-			// exactly what the desired-set model asks for -- would leak an
-			// index per apply until the allocator gave out.
 			out = append(out, got)
 			res.Updated++
 			continue
 		}
 		if held && got.Locator == want.Locator {
-			// Same address, different contents. The entry is removed
-			// before the new one is written so the aux index the old one
-			// held is freed rather than orphaned by the rebind -- but the
-			// address itself stays, because it is still this plugin's and
-			// may already have been advertised.
-			if err := l.removeEntry(owner, got); err != nil {
-				return nil, res, err
-			}
-			auxIndex, err := l.install(owner, got.SID, want)
+			updated, err := l.updateHeldSameLocator(owner, current, name, got, want)
 			if err != nil {
-				if errors.Is(err, errInstallEntryStranded) {
-					// The dispatch entry is still live at got.SID but has no
-					// grant. Keep the address and mark the record stranded so
-					// the next reconcile cannot mistake it for up to date --
-					// it removes the entry by prefix and reinstalls -- rather
-					// than releasing an address the map still uses.
-					//
-					// The old aux index was freed. Only a successful install
-					// can confirm the new dispatch and grant.
-					strandedGot := got
-					strandedGot.stranded = true
-					strandedGot.auxIndex = 0
-					l.mu.Lock()
-					current[name] = strandedGot
-					l.mu.Unlock()
-					return nil, res, err
-				}
-				l.alloc.ReleaseSID(got.SID)
-				l.mu.Lock()
-				delete(current, name)
-				l.mu.Unlock()
 				return nil, res, err
 			}
-			updated := AllocatedSID{
-				Name: name, SID: got.SID, Locator: want.Locator,
-				slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...),
-				decapVRF: want.DecapVRF, auxIndex: auxIndex,
-			}
-			l.mu.Lock()
-			current[name] = updated
-			l.mu.Unlock()
 			out = append(out, updated)
 			res.Updated++
 			continue
 		}
 		if held {
-			// It moved to another locator, which is a different address.
 			if err := l.remove(owner, got); err != nil {
 				return nil, res, err
 			}
@@ -323,40 +352,10 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 			l.mu.Unlock()
 		}
 
-		sid, _, err := l.alloc.AllocateSID(want.Locator, nil)
+		allocated, err := l.allocateAndInstall(owner, current, name, want)
 		if err != nil {
-			return nil, res, fmt.Errorf("local sid %q: allocate from %q: %w", name, want.Locator, err)
-		}
-		auxIndex, err := l.install(owner, sid, want)
-		if err != nil {
-			if errors.Is(err, errInstallEntryStranded) {
-				// The dispatch entry is live at sid but the rollback failed, so
-				// it has no grant. Track it as stranded (auxIndex unknown, so 0
-				// -- the map-layer delete withdraws any grant regardless) so a
-				// later reconcile always removes it by prefix and reinstalls
-				// rather than mistaking it for up to date; releasing the address
-				// would collide with the still-live entry.
-				l.mu.Lock()
-				current[name] = AllocatedSID{
-					Name: name, SID: sid, Locator: want.Locator,
-					slot: want.Slot, decapVRF: want.DecapVRF, stranded: true,
-				}
-				l.mu.Unlock()
-				return nil, res, err
-			}
-			// Give the address back rather than leaking it: nothing points
-			// at it, and the pool is finite.
-			l.alloc.ReleaseSID(sid)
 			return nil, res, err
 		}
-		allocated := AllocatedSID{
-			Name: name, SID: sid, Locator: want.Locator,
-			slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...),
-			decapVRF: want.DecapVRF, auxIndex: auxIndex,
-		}
-		l.mu.Lock()
-		current[name] = allocated
-		l.mu.Unlock()
 		out = append(out, allocated)
 		res.Created++
 	}

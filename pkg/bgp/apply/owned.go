@@ -143,6 +143,13 @@ func (a *Applier) retryMUPOwnedCleanup() {
 	if recovery.rescan && !a.scanMUPOwned() {
 		return
 	}
+	keep := a.sweepPendingMUPUplinks(recovery)
+	owner := bpf.OwnerTag(string(bpf.OwnerBGPMUPGate(a.localASN)) + ":recovery")
+	a.keepMUPRecoveryGates(recovery, keep, owner)
+	a.releaseUnusedMUPRecoveryGates(recovery, keep, owner)
+}
+
+func (a *Applier) sweepPendingMUPUplinks(recovery *mupStartupRecovery) map[mupGateKey]netip.Addr {
 	keep := map[mupGateKey]netip.Addr{}
 	for k := range recovery.pending {
 		var err error
@@ -160,7 +167,10 @@ func (a *Applier) retryMUPOwnedCleanup() {
 			delete(recovery.pending, k)
 		}
 	}
-	owner := bpf.OwnerTag(string(bpf.OwnerBGPMUPGate(a.localASN)) + ":recovery")
+	return keep
+}
+
+func (a *Applier) keepMUPRecoveryGates(recovery *mupStartupRecovery, keep map[mupGateKey]netip.Addr, owner bpf.OwnerTag) {
 	for gk, ep := range keep {
 		dp := a.mupT2STDataPlane(ep, ep.String())
 		af, _ := gateFamily(gk.prefix)
@@ -181,6 +191,9 @@ func (a *Applier) retryMUPOwnedCleanup() {
 			a.logger.Error("restore MUP recovery gate", zap.Error(err))
 		}
 	}
+}
+
+func (a *Applier) releaseUnusedMUPRecoveryGates(recovery *mupStartupRecovery, keep map[mupGateKey]netip.Addr, owner bpf.OwnerTag) {
 	for gk := range recovery.gates {
 		if _, held := keep[gk]; held {
 			continue

@@ -433,6 +433,53 @@ func (a *AdvertiseSet) originate(ctx context.Context, adv Advertiser, r Advertis
 // Everything the encoder will parse is parsed here instead, because the
 // encoder runs after the withdraw phase: a value that only fails there
 // turns one bad route into a partial apply.
+func normalizeAdvertisedVPN(r *AdvertisedRoute) error {
+	if r.VRF == "" {
+		return fmt.Errorf("advertise: %s %s names no VRF, and a VPN route takes its route distinguisher from one",
+			r.Family, r.Prefix)
+	}
+	if len(r.RouteTargets) > maxRouteTargets {
+		return fmt.Errorf("advertise: %s %s declares %d route targets, limit %d",
+			r.Family, r.Prefix, len(r.RouteTargets), maxRouteTargets)
+	}
+	if r.SRv6SID != "" {
+		sid, err := netip.ParseAddr(r.SRv6SID)
+		if err != nil || !sid.Is6() {
+			return fmt.Errorf("advertise: %s %s SRv6 SID %q is not an IPv6 address", r.Family, r.Prefix, r.SRv6SID)
+		}
+		r.SRv6SID = sid.String()
+	}
+	if r.EndpointBehavior != 0 && r.SRv6SID == "" {
+		return fmt.Errorf("advertise: %s %s declares endpoint behavior %d but no SRv6 SID to carry it",
+			r.Family, r.Prefix, r.EndpointBehavior)
+	}
+	return nil
+}
+
+func normalizeAdvertisedIPv6Unicast(r AdvertisedRoute) error {
+	if r.SRv6SID != "" {
+		return fmt.Errorf("advertise: %s %s carries no SRv6 SID; %s cannot be advertised with it",
+			r.Family, r.Prefix, r.SRv6SID)
+	}
+	if r.EndpointBehavior != 0 {
+		return fmt.Errorf("advertise: %s %s carries no SID TLV, so endpoint behavior %d cannot be advertised with it",
+			r.Family, r.Prefix, r.EndpointBehavior)
+	}
+	if r.RD != "" {
+		return fmt.Errorf("advertise: %s %s is not a VPN route, so it cannot carry route distinguisher %q",
+			r.Family, r.Prefix, r.RD)
+	}
+	if r.VRF != "" {
+		return fmt.Errorf("advertise: %s %s is not a VPN route, so it belongs to no VRF and cannot name %q",
+			r.Family, r.Prefix, r.VRF)
+	}
+	if len(r.RouteTargets) > 0 {
+		return fmt.Errorf("advertise: %s %s is not a VPN route, so it cannot carry route targets",
+			r.Family, r.Prefix)
+	}
+	return nil
+}
+
 func normalizeAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	if !r.Family.Valid() {
 		return r, fmt.Errorf("advertise: unknown family %q", r.Family)
@@ -440,11 +487,6 @@ func normalizeAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	if r.Prefix == "" {
 		return r, fmt.Errorf("advertise: %s route has no prefix", r.Family)
 	}
-	// The lease key is the NLRI, so it has to be the NLRI as it goes on
-	// the wire. 10.0.0.1/24 and 10.0.0.0/24 are the same route to BGP but
-	// different strings, and leasing the string would let a second plugin
-	// take a lease on a route the first is already originating and
-	// supersede it with no error anywhere.
 	pfx, err := netip.ParsePrefix(r.Prefix)
 	if err != nil {
 		return r, fmt.Errorf("advertise: %s prefix %q: %w", r.Family, r.Prefix, err)
@@ -455,75 +497,26 @@ func normalizeAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 		if !pfx.Addr().Is4() {
 			return r, fmt.Errorf("advertise: %s prefix %s is not IPv4", r.Family, r.Prefix)
 		}
-	case bgp.FamilyVPNv6, bgp.FamilyIPv6Unicast:
+		if err := normalizeAdvertisedVPN(&r); err != nil {
+			return r, err
+		}
+	case bgp.FamilyVPNv6:
 		if pfx.Addr().Is4() {
 			return r, fmt.Errorf("advertise: %s prefix %s is not IPv6", r.Family, r.Prefix)
 		}
-	}
-	switch r.Family {
-	case bgp.FamilyVPNv4, bgp.FamilyVPNv6:
-		// The VRF is what the plugin declares; the route distinguisher is
-		// derived from that VRF's binding and is empty until it has been.
-		// This runs on both sides of that step -- once when the
-		// declaration is decoded, once when the set is applied -- so the
-		// VRF is what is required here.
-		if r.VRF == "" {
-			return r, fmt.Errorf("advertise: %s %s names no VRF, and a VPN route takes its route distinguisher from one",
-				r.Family, r.Prefix)
-		}
-		// Route targets go out as one extended communities attribute, and
-		// a BGP attribute is not unbounded: enough of them and the update
-		// this node sends is one its peers refuse, which costs the session
-		// rather than the route. The limit is far above any real VPN.
-		if len(r.RouteTargets) > maxRouteTargets {
-			return r, fmt.Errorf("advertise: %s %s declares %d route targets, limit %d",
-				r.Family, r.Prefix, len(r.RouteTargets), maxRouteTargets)
-		}
-		if r.SRv6SID != "" {
-			sid, err := netip.ParseAddr(r.SRv6SID)
-			if err != nil || !sid.Is6() {
-				return r, fmt.Errorf("advertise: %s %s SRv6 SID %q is not an IPv6 address", r.Family, r.Prefix, r.SRv6SID)
-			}
-			r.SRv6SID = sid.String()
-		}
-		// A behavior with no SID has nowhere to go: the encoder builds the
-		// SID TLV only when there is a SID, so the codepoint the plugin
-		// asked for would be dropped and the commit would still succeed.
-		if r.EndpointBehavior != 0 && r.SRv6SID == "" {
-			return r, fmt.Errorf("advertise: %s %s declares endpoint behavior %d but no SRv6 SID to carry it",
-				r.Family, r.Prefix, r.EndpointBehavior)
+		if err := normalizeAdvertisedVPN(&r); err != nil {
+			return r, err
 		}
 	case bgp.FamilyIPv6Unicast:
-		// An IPv6 unicast advertisement carries neither, so accepting them
-		// would drop what the plugin asked for while reporting success.
-		if r.SRv6SID != "" {
-			return r, fmt.Errorf("advertise: %s %s carries no SRv6 SID; %s cannot be advertised with it",
-				r.Family, r.Prefix, r.SRv6SID)
+		if pfx.Addr().Is4() {
+			return r, fmt.Errorf("advertise: %s prefix %s is not IPv6", r.Family, r.Prefix)
 		}
-		if r.EndpointBehavior != 0 {
-			return r, fmt.Errorf("advertise: %s %s carries no SID TLV, so endpoint behavior %d cannot be advertised with it",
-				r.Family, r.Prefix, r.EndpointBehavior)
-		}
-		if r.RD != "" {
-			return r, fmt.Errorf("advertise: %s %s is not a VPN route, so it cannot carry route distinguisher %q",
-				r.Family, r.Prefix, r.RD)
-		}
-		if r.VRF != "" {
-			return r, fmt.Errorf("advertise: %s %s is not a VPN route, so it belongs to no VRF and cannot name %q",
-				r.Family, r.Prefix, r.VRF)
-		}
-		if len(r.RouteTargets) > 0 {
-			return r, fmt.Errorf("advertise: %s %s is not a VPN route, so it cannot carry route targets",
-				r.Family, r.Prefix)
+		if err := normalizeAdvertisedIPv6Unicast(r); err != nil {
+			return r, err
 		}
 	default:
 		return r, fmt.Errorf("advertise: family %s cannot be originated by a plugin", r.Family)
 	}
-	// The next hop is where a peer is told to send the traffic, and the
-	// daemon has no defensible guess at it: the encap source is a locator
-	// address, not necessarily the BGP transport address, and picking one
-	// silently would advertise a route peers cannot follow. Say so here
-	// rather than letting it surface as a parse error deep in the encoder.
 	if r.NextHop == "" {
 		return r, fmt.Errorf("advertise: %s %s has no next hop", r.Family, r.Prefix)
 	}

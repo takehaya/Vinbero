@@ -429,18 +429,9 @@ func (a *Applier) applyEVPNMacIP(r *bgp.EVPNRoute, withdraw bool) {
 		a.withdrawEVPNMac(fk, prev)
 	}
 
-	src, err := a.encapSource()
-	if err != nil {
-		// Without the source locator a MAC behind a PE whose peer is
-		// already written is still installed, with the source the peer
-		// carries; a new peer waits for the locator.
-		st, tracked := a.evpn.peers[pk]
-		if !tracked || st.src == ([bpf.IPv6AddrLen]byte{}) {
-			a.logger.Error("build EVPN headend entry",
-				zap.String("mac", r.MAC), zap.Error(err))
-			return
-		}
-		src = st.src
+	src, ok := a.resolveEVPNMacIPSource(pk, r)
+	if !ok {
+		return
 	}
 	entry, err := buildL2HeadendEntryFrom(src, r.SRv6SID, bdID, true)
 	if err != nil {
@@ -449,31 +440,9 @@ func (a *Applier) applyEVPNMacIP(r *bgp.EVPNRoute, withdraw bool) {
 		return
 	}
 	rsrc := remoteSrcOrLocal(r.RemoteSrc, entry.SrcAddr)
-	var idx uint16
-	if st, tracked := a.evpn.peers[pk]; tracked {
-		// The PE already has a peer in this BD: refresh it in place and
-		// bump the reference count.
-		if err := a.fdbBd.CreateBdPeerOwned(bdID, st.index, entry, r.ESI, rsrc, true, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
-			a.evpnUnwritten()
-			a.logger.Error("install EVPN bd_peer",
-				zap.Uint16("bd_id", bdID), zap.Error(err))
-			return
-		}
-		st.refs++
-		st.src, st.esi = entry.SrcAddr, r.ESI
-		idx = st.index
-	} else {
-		// Probe-and-create runs inside one critical section: probing here
-		// and creating later would race another writer (a plugin) onto the
-		// same free slot. The entry is FloodExclude, so it takes an index
-		// of the unicast range, not a flood slot.
-		newIdx, err := a.fdbBd.CreateBdPeerAtFreeIndexOwned(bdID, entry, r.ESI, rsrc, true, bpf.OwnerBGPEVPN(a.localASN))
-		if err != nil {
-			a.evpnPeerNotWritten(bdID, r, err)
-			return
-		}
-		a.evpn.peers[pk] = &evpnPeerState{index: newIdx, refs: 1, src: entry.SrcAddr, esi: r.ESI}
-		idx = newIdx
+	idx, ok := a.acquireEVPNPeer(bdID, pk, r, entry, rsrc)
+	if !ok {
+		return
 	}
 	// A MAC behind an aliased segment points at the segment's ES peer, so
 	// every all-active PE forwards for it; otherwise at the advertising PE's
@@ -488,20 +457,7 @@ func (a *Applier) applyEVPNMacIP(r *bgp.EVPNRoute, withdraw bool) {
 	if err := a.fdbBd.CreateFdbOwned(bdID, mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
 		a.evpnUnwritten()
 		a.logger.Error("install EVPN FDB", zap.String("mac", r.MAC), zap.Error(err))
-		if rIdx, gone := a.evpn.releaseIndex(pk); gone {
-			if existed, derr := a.fdbBd.DeleteBdPeerOwned(bdID, rIdx, bpf.OwnerBGPEVPN(a.localASN)); derr != nil && existed {
-				// Same recovery contract as withdrawEVPNMac: the peer entry
-				// survived the failed rollback, so re-pin the index (refs 0)
-				// -- releasing it would orphan the slot and a re-learn would
-				// allocate a duplicate.
-				a.evpn.peers[pk] = &evpnPeerState{index: rIdx, refs: 0}
-				a.logger.Error("roll back EVPN bd_peer",
-					zap.Uint16("bd_id", bdID), zap.Uint16("index", rIdx), zap.Error(derr))
-			} else if derr != nil {
-				a.logger.Error("roll back EVPN bd_peer (slot already free)",
-					zap.Uint16("bd_id", bdID), zap.Uint16("index", rIdx), zap.Error(derr))
-			}
-		}
+		a.rollbackEVPNPeerOnFDBError(bdID, pk)
 		return
 	}
 	st := evpnFdbState{bdID: bdID, mac: mac, peer: pk, esi: r.ESI, pe: r.NextHop}
@@ -514,6 +470,68 @@ func (a *Applier) applyEVPNMacIP(r *bgp.EVPNRoute, withdraw bool) {
 	a.evpn.macContribs[mk][fk] = struct{}{}
 	a.logger.Info("EVPN MAC installed",
 		zap.String("mac", r.MAC), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
+}
+
+func (a *Applier) resolveEVPNMacIPSource(pk evpnPeerKey, r *bgp.EVPNRoute) ([bpf.IPv6AddrLen]byte, bool) {
+	src, err := a.encapSource()
+	if err == nil {
+		return src, true
+	}
+	// Without the source locator a MAC behind a PE whose peer is already
+	// written is still installed, with the source the peer carries; a new peer
+	// waits for the locator.
+	st, tracked := a.evpn.peers[pk]
+	if !tracked || st.src == ([bpf.IPv6AddrLen]byte{}) {
+		a.logger.Error("build EVPN headend entry",
+			zap.String("mac", r.MAC), zap.Error(err))
+		return [bpf.IPv6AddrLen]byte{}, false
+	}
+	return st.src, true
+}
+
+func (a *Applier) acquireEVPNPeer(bdID uint16, pk evpnPeerKey, r *bgp.EVPNRoute, entry *bpf.HeadendEntry, rsrc [bpf.IPv6AddrLen]byte) (uint16, bool) {
+	if st, tracked := a.evpn.peers[pk]; tracked {
+		// The PE already has a peer in this BD: refresh it in place and bump
+		// the reference count.
+		if err := a.fdbBd.CreateBdPeerOwned(bdID, st.index, entry, r.ESI, rsrc, true, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
+			a.evpnUnwritten()
+			a.logger.Error("install EVPN bd_peer",
+				zap.Uint16("bd_id", bdID), zap.Error(err))
+			return 0, false
+		}
+		st.refs++
+		st.src, st.esi = entry.SrcAddr, r.ESI
+		return st.index, true
+	}
+	// Probe-and-create runs inside one critical section: probing here and
+	// creating later would race another writer (a plugin) onto the same free
+	// slot. The entry is FloodExclude, so it takes an index of the unicast
+	// range, not a flood slot.
+	newIdx, err := a.fdbBd.CreateBdPeerAtFreeIndexOwned(bdID, entry, r.ESI, rsrc, true, bpf.OwnerBGPEVPN(a.localASN))
+	if err != nil {
+		a.evpnPeerNotWritten(bdID, r, err)
+		return 0, false
+	}
+	a.evpn.peers[pk] = &evpnPeerState{index: newIdx, refs: 1, src: entry.SrcAddr, esi: r.ESI}
+	return newIdx, true
+}
+
+func (a *Applier) rollbackEVPNPeerOnFDBError(bdID uint16, pk evpnPeerKey) {
+	rIdx, gone := a.evpn.releaseIndex(pk)
+	if !gone {
+		return
+	}
+	if existed, derr := a.fdbBd.DeleteBdPeerOwned(bdID, rIdx, bpf.OwnerBGPEVPN(a.localASN)); derr != nil && existed {
+		// Same recovery contract as withdrawEVPNMac: the peer entry survived
+		// the failed rollback, so re-pin the index (refs 0) -- releasing it
+		// would orphan the slot and a re-learn would allocate a duplicate.
+		a.evpn.peers[pk] = &evpnPeerState{index: rIdx, refs: 0}
+		a.logger.Error("roll back EVPN bd_peer",
+			zap.Uint16("bd_id", bdID), zap.Uint16("index", rIdx), zap.Error(derr))
+	} else if derr != nil {
+		a.logger.Error("roll back EVPN bd_peer (slot already free)",
+			zap.Uint16("bd_id", bdID), zap.Uint16("index", rIdx), zap.Error(derr))
+	}
 }
 
 // indexMACByES records that one PE taught this MAC on a multi-homed segment,

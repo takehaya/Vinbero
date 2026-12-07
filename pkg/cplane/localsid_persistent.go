@@ -67,6 +67,64 @@ func (l *LocalSIDSet) saveSID(owner bpf.OwnerTag, got AllocatedSID) error {
 	return l.inventory.save(l.inventoryRecords("", ""))
 }
 
+func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want LocalSID) (AllocatedSID, bool, error) {
+	l.mu.Lock()
+	got, held := l.live[owner][name]
+	l.mu.Unlock()
+	if held && got.Locator != want.Locator {
+		if err := l.removePersistent(owner, got); err != nil {
+			return AllocatedSID{}, false, err
+		}
+		held = false
+	}
+	if l.persistentAlloc == nil {
+		return AllocatedSID{}, false, fmt.Errorf("local SID inventory requires a persistent allocator")
+	}
+	sid, reservation, err := l.persistentAlloc.AllocateReservedSID(sidReservationKey(owner, name), want.Locator)
+	if err != nil {
+		return AllocatedSID{}, false, fmt.Errorf("local sid %q: reserve: %w", name, err)
+	}
+	if held && got.matches(want) {
+		return got, true, nil
+	}
+	if !held {
+		if err := l.checkSIDAvailable(sid.String() + "/128"); err != nil {
+			l.persistentAlloc.ReleaseReservedSID(reservation.Key)
+			return AllocatedSID{}, false, err
+		}
+	} else {
+		l.markSIDUnconfirmed(owner, got)
+		if err := l.removePersistentEntry(owner, got); err != nil {
+			return AllocatedSID{}, false, err
+		}
+	}
+	pending := AllocatedSID{
+		Name: name, SID: sid, Locator: want.Locator,
+		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...), decapVRF: want.DecapVRF,
+		reservation: reservation, stranded: true,
+	}
+	if err := l.saveSID(owner, pending); err != nil {
+		return AllocatedSID{}, false, err
+	}
+	pending.recoverOwnerless = true
+	l.mu.Lock()
+	l.live[owner][name] = pending
+	l.mu.Unlock()
+
+	auxIndex, err := l.install(owner, sid, want)
+	if err != nil {
+		return AllocatedSID{}, false, err
+	}
+	installed := pending
+	installed.auxIndex = auxIndex
+	installed.stranded = false
+	installed.recoverOwnerless = false
+	l.mu.Lock()
+	l.live[owner][name] = installed
+	l.mu.Unlock()
+	return installed, held, nil
+}
+
 func (l *LocalSIDSet) applyPersistent(owner bpf.OwnerTag, byName map[string]LocalSID, names []string) ([]AllocatedSID, ApplyResult, error) {
 	var res ApplyResult
 	l.mu.Lock()
@@ -87,73 +145,12 @@ func (l *LocalSIDSet) applyPersistent(owner bpf.OwnerTag, byName map[string]Loca
 	sort.Strings(names)
 	out := make([]AllocatedSID, 0, len(names))
 	for _, name := range names {
-		want := byName[name]
-		l.mu.Lock()
-		got, held := l.live[owner][name]
-		l.mu.Unlock()
-		if held && got.Locator != want.Locator {
-			if err := l.removePersistent(owner, got); err != nil {
-				return nil, res, err
-			}
-			held = false
-		}
-		if l.persistentAlloc == nil {
-			return nil, res, fmt.Errorf("local SID inventory requires a persistent allocator")
-		}
-		sid, reservation, err := l.persistentAlloc.AllocateReservedSID(sidReservationKey(owner, name), want.Locator)
-		if err != nil {
-			return nil, res, fmt.Errorf("local sid %q: reserve: %w", name, err)
-		}
-		if held && got.matches(want) {
-			out = append(out, got)
-			res.Updated++
-			continue
-		}
-		if !held {
-			// Do not persist a new claim over an existing dispatch. Otherwise
-			// an error followed by a restart could turn that new record into
-			// authority to recover somebody else's ownerless entry.
-			if err := l.checkSIDAvailable(sid.String() + "/128"); err != nil {
-				l.persistentAlloc.ReleaseReservedSID(reservation.Key)
-				return nil, res, err
-			}
-		}
-		if held {
-			// The previous durable record remains authoritative while its
-			// entry is removed. Only then may the replacement be persisted.
-			l.markSIDUnconfirmed(owner, got)
-			if err := l.removePersistentEntry(owner, got); err != nil {
-				return nil, res, err
-			}
-		}
-		pending := AllocatedSID{Name: name, SID: sid, Locator: want.Locator,
-			slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...), decapVRF: want.DecapVRF,
-			reservation: reservation, stranded: true,
-		}
-		if err := l.saveSID(owner, pending); err != nil {
-			return nil, res, err
-		}
-		// A partial map write can leave dispatch without its owner row. The
-		// durable record now authorizes recovery of this install attempt too.
-		pending.recoverOwnerless = true
-		l.mu.Lock()
-		l.live[owner][name] = pending
-		l.mu.Unlock()
-		// Rebuild using the current map's aux index and current VRF resolver.
-		// Even an installed record loaded from disk is unconfirmed this run.
-		auxIndex, err := l.install(owner, sid, want)
+		installed, updated, err := l.applyPersistentEntry(owner, name, byName[name])
 		if err != nil {
 			return nil, res, err
 		}
-		installed := pending
-		installed.auxIndex = auxIndex
-		installed.stranded = false
-		installed.recoverOwnerless = false
-		l.mu.Lock()
-		l.live[owner][name] = installed
-		l.mu.Unlock()
 		out = append(out, installed)
-		if held {
+		if updated {
 			res.Updated++
 		} else {
 			res.Created++

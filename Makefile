@@ -97,6 +97,10 @@ lint-ci: ## Run lefthook for CI
 		lefthook run pre-commit --file $$FILES; \
 	fi
 
+.PHONY: complexity
+complexity: ## Check cognitive and cyclomatic complexity with cccc
+	cccc --violations .
+
 .PHONY: nilaway
 nilaway: ## Run nil check lint
 	nilaway -fix -include-pkgs="$(PACKAGE)" \

@@ -77,6 +77,110 @@ func parseTEIDScope(raw string) (teidScope, error) {
 func rtFamily(f string) bool {
 	return f == "vpnv4" || f == "vpnv6" || f == "evpn" || f == "mup_ipv4" || f == "mup_ipv6"
 }
+func familySubscribed(families []bgp.Family, parsed bgp.Family) bool {
+	if len(families) == 0 {
+		return true
+	}
+	for _, want := range families {
+		if want == parsed {
+			return true
+		}
+	}
+	return false
+}
+
+func parseInputGrant(ctxName string, g *v1.CplaneInputGrant, families []bgp.Family, familySet map[string]bool) (inputGrant, error) {
+	if g == nil || len(g.Families) == 0 || len(g.Families) > 8 || len(g.RouteTargets) > 128 || len(g.Peers) > 128 || len(g.Prefixes) > 128 {
+		return inputGrant{}, fmt.Errorf("input %q: invalid grant bounds", ctxName)
+	}
+	grant := inputGrant{families: map[string]bool{}, rts: map[string]bool{}}
+	for _, f := range g.Families {
+		parsed, e := bgp.ParseFamily(f)
+		if e != nil {
+			return inputGrant{}, e
+		}
+		if !familySubscribed(families, parsed) {
+			return inputGrant{}, fmt.Errorf("input %q: family %s outside subscription", ctxName, f)
+		}
+		if rtFamily(f) && len(g.RouteTargets) == 0 {
+			return inputGrant{}, fmt.Errorf("input %q: RT-based family %s needs route targets", ctxName, f)
+		}
+		if !rtFamily(f) && (len(g.RouteTargets) > 0 || len(g.Prefixes) == 0 || len(g.Peers) == 0) {
+			return inputGrant{}, fmt.Errorf("input %q: %s needs explicit prefixes and peers without RTs", ctxName, f)
+		}
+		grant.families[f] = true
+		familySet[f] = true
+	}
+	for _, raw := range g.RouteTargets {
+		rt, e := gp.ParseRouteTarget(raw)
+		if e != nil {
+			return inputGrant{}, e
+		}
+		data, e := rt.Serialize()
+		if e != nil {
+			return inputGrant{}, e
+		}
+		grant.rts[string(data)] = true
+	}
+	for _, raw := range g.Prefixes {
+		p, e := inputPrefix(raw, false)
+		if e != nil {
+			return inputGrant{}, e
+		}
+		grant.prefixes = append(grant.prefixes, p)
+	}
+	for _, raw := range g.Peers {
+		p, e := inputPrefix(raw, true)
+		if e != nil {
+			return inputGrant{}, e
+		}
+		grant.peers = append(grant.peers, p)
+	}
+	return grant, nil
+}
+
+func parseInputContext(c *v1.CplaneInputContext, families []bgp.Family) (inputContext, error) {
+	ctx := inputContext{spec: c}
+	familySet := map[string]bool{}
+	for _, g := range c.Grants {
+		grant, err := parseInputGrant(c.Name, g, families, familySet)
+		if err != nil {
+			return inputContext{}, err
+		}
+		ctx.grants = append(ctx.grants, grant)
+	}
+	for f := range familySet {
+		ctx.families = append(ctx.families, f)
+	}
+	sort.Strings(ctx.families)
+	for _, raw := range c.EndpointPrefixes {
+		p, e := inputPrefix(raw, false)
+		if e != nil {
+			return inputContext{}, e
+		}
+		ctx.endpoints = append(ctx.endpoints, p)
+	}
+	for _, raw := range c.TeidPrefixes {
+		p, e := parseTEIDScope(raw)
+		if e != nil {
+			return inputContext{}, e
+		}
+		ctx.teids = append(ctx.teids, p)
+	}
+	for _, t := range c.DelegateMupTypes {
+		if t != 3 && t != 4 {
+			return inputContext{}, fmt.Errorf("input %q: only MUP ST1/ST2 may be delegated", c.Name)
+		}
+	}
+	if len(c.DelegateMupTypes) > 0 && !familySet["mup_ipv4"] && !familySet["mup_ipv6"] {
+		return inputContext{}, fmt.Errorf("input %q: MUP delegation without MUP input", c.Name)
+	}
+	if c.DelegateEvpn && (c.BridgeDomain == 0 || c.BridgeDomain > 65535 || !familySet["evpn"]) {
+		return inputContext{}, fmt.Errorf("input %q: EVPN delegation needs a bridge domain and EVPN grant", c.Name)
+	}
+	return ctx, nil
+}
+
 func parseInputPolicy(raw *v1.CplaneInputPolicy, families []bgp.Family) (*inputPolicy, error) {
 	if raw == nil {
 		return nil, nil
@@ -103,91 +207,9 @@ func parseInputPolicy(raw *v1.CplaneInputPolicy, families []bgp.Family) (*inputP
 			return nil, fmt.Errorf("input: invalid/duplicate context or grant count")
 		}
 		names[c.Name] = true
-		ctx := inputContext{spec: c}
-		familySet := map[string]bool{}
-		for _, g := range c.Grants {
-			if g == nil || len(g.Families) == 0 || len(g.Families) > 8 || len(g.RouteTargets) > 128 || len(g.Peers) > 128 || len(g.Prefixes) > 128 {
-				return nil, fmt.Errorf("input %q: invalid grant bounds", c.Name)
-			}
-			grant := inputGrant{families: map[string]bool{}, rts: map[string]bool{}}
-			for _, f := range g.Families {
-				parsed, e := bgp.ParseFamily(f)
-				if e != nil {
-					return nil, e
-				}
-				if len(families) > 0 {
-					allowed := false
-					for _, want := range families {
-						allowed = allowed || want == parsed
-					}
-					if !allowed {
-						return nil, fmt.Errorf("input %q: family %s outside subscription", c.Name, f)
-					}
-				}
-				if rtFamily(f) && len(g.RouteTargets) == 0 {
-					return nil, fmt.Errorf("input %q: RT-based family %s needs route targets", c.Name, f)
-				}
-				if !rtFamily(f) && (len(g.RouteTargets) > 0 || len(g.Prefixes) == 0 || len(g.Peers) == 0) {
-					return nil, fmt.Errorf("input %q: %s needs explicit prefixes and peers without RTs", c.Name, f)
-				}
-				grant.families[f] = true
-				familySet[f] = true
-			}
-			for _, raw := range g.RouteTargets {
-				rt, e := gp.ParseRouteTarget(raw)
-				if e != nil {
-					return nil, e
-				}
-				data, e := rt.Serialize()
-				if e != nil {
-					return nil, e
-				}
-				grant.rts[string(data)] = true
-			}
-			for _, raw := range g.Prefixes {
-				p, e := inputPrefix(raw, false)
-				if e != nil {
-					return nil, e
-				}
-				grant.prefixes = append(grant.prefixes, p)
-			}
-			for _, raw := range g.Peers {
-				p, e := inputPrefix(raw, true)
-				if e != nil {
-					return nil, e
-				}
-				grant.peers = append(grant.peers, p)
-			}
-			ctx.grants = append(ctx.grants, grant)
-		}
-		for f := range familySet {
-			ctx.families = append(ctx.families, f)
-		}
-		sort.Strings(ctx.families)
-		for _, raw := range c.EndpointPrefixes {
-			p, e := inputPrefix(raw, false)
-			if e != nil {
-				return nil, e
-			}
-			ctx.endpoints = append(ctx.endpoints, p)
-		}
-		for _, raw := range c.TeidPrefixes {
-			p, e := parseTEIDScope(raw)
-			if e != nil {
-				return nil, e
-			}
-			ctx.teids = append(ctx.teids, p)
-		}
-		for _, t := range c.DelegateMupTypes {
-			if t != 3 && t != 4 {
-				return nil, fmt.Errorf("input %q: only MUP ST1/ST2 may be delegated", c.Name)
-			}
-		}
-		if len(c.DelegateMupTypes) > 0 && !familySet["mup_ipv4"] && !familySet["mup_ipv6"] {
-			return nil, fmt.Errorf("input %q: MUP delegation without MUP input", c.Name)
-		}
-		if c.DelegateEvpn && (c.BridgeDomain == 0 || c.BridgeDomain > 65535 || !familySet["evpn"]) {
-			return nil, fmt.Errorf("input %q: EVPN delegation needs a bridge domain and EVPN grant", c.Name)
+		ctx, err := parseInputContext(c, families)
+		if err != nil {
+			return nil, err
 		}
 		policy.contexts = append(policy.contexts, ctx)
 	}
@@ -234,48 +256,65 @@ func nativePrefix(n gp.NLRI) (netip.Prefix, bool) {
 	}
 	return netip.Prefix{}, false
 }
-func (c *inputContext) matches(family string, peer netip.Addr, path *gobgppath.Path) bool {
+func pathRouteTargets(attrs []gp.PathAttributeInterface) map[string]bool {
 	rts := map[string]bool{}
-	for _, attr := range path.Attributes {
-		if a, ok := attr.(*gp.PathAttributeExtendedCommunities); ok {
-			for _, ec := range a.Value {
-				_, sub := ec.GetTypes()
-				if sub == gp.EC_SUBTYPE_ROUTE_TARGET {
-					if raw, e := ec.Serialize(); e == nil {
-						rts[string(raw)] = true
-					}
+	for _, attr := range attrs {
+		a, ok := attr.(*gp.PathAttributeExtendedCommunities)
+		if !ok {
+			continue
+		}
+		for _, ec := range a.Value {
+			_, sub := ec.GetTypes()
+			if sub == gp.EC_SUBTYPE_ROUTE_TARGET {
+				if raw, e := ec.Serialize(); e == nil {
+					rts[string(raw)] = true
 				}
 			}
 		}
 	}
-	for _, g := range c.grants {
-		if !g.families[family] {
-			continue
-		}
-		peerOK := len(g.peers) == 0
-		for _, p := range g.peers {
-			peerOK = peerOK || p.Contains(peer)
-		}
-		if !peerOK {
-			continue
-		}
-		rtOK := len(g.rts) == 0
+	return rts
+}
+
+func (g *inputGrant) matches(family string, peer netip.Addr, rts map[string]bool, prefix netip.Prefix, hasPrefix bool) bool {
+	if !g.families[family] {
+		return false
+	}
+	if len(g.peers) > 0 && !endpointAllowed(peer, g.peers) {
+		return false
+	}
+	if len(g.rts) > 0 {
+		rtOK := false
 		for rt := range g.rts {
-			rtOK = rtOK || rts[rt]
-		}
-		if !rtOK {
-			continue
-		}
-		prefixOK := len(g.prefixes) == 0
-		if n, ok := nativePrefix(path.NLRI); ok {
-			for _, p := range g.prefixes {
-				prefixOK = prefixOK || prefixWithin(p, n)
+			if rts[rt] {
+				rtOK = true
+				break
 			}
 		}
-		if !prefixOK {
-			continue
+		if !rtOK {
+			return false
 		}
+	}
+	if len(g.prefixes) == 0 {
 		return true
+	}
+	if !hasPrefix {
+		return false
+	}
+	for _, p := range g.prefixes {
+		if prefixWithin(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *inputContext) matches(family string, peer netip.Addr, path *gobgppath.Path) bool {
+	rts := pathRouteTargets(path.Attributes)
+	n, hasPrefix := nativePrefix(path.NLRI)
+	for i := range c.grants {
+		if c.grants[i].matches(family, peer, rts, n, hasPrefix) {
+			return true
+		}
 	}
 	return false
 }
@@ -401,6 +440,73 @@ func (p *inputPolicy) delegates(ev bgp.RouteEvent, target func(bgp.RouteEvent) (
 	}
 	return false
 }
+func contextsConflictDelegation(a, b *v1.CplaneInputContext) (evpnConflict, mupConflict bool) {
+	evpnConflict = a.DelegateEvpn && b.DelegateEvpn && a.BridgeDomain == b.BridgeDomain
+	mupConflict = len(a.DelegateMupTypes) > 0 && len(b.DelegateMupTypes) > 0 && a.MupVrf == b.MupVrf
+	return evpnConflict, mupConflict
+}
+
+func (m *Manager) checkUnrestoredDelegationConflictsLocked(regName string, policy *inputPolicy) error {
+	for name, u := range m.unrestored {
+		if name == regName {
+			continue
+		}
+		if u.input == nil {
+			if len(policy.contexts) > 0 && m.services != nil {
+				owners, err := m.services.inventoryOwners()
+				if err != nil {
+					return err
+				}
+				if owners[bpf.OwnerPluginBundle(name)] {
+					return fmt.Errorf("unknown forwarding grant held by unrestored %s; clean up first", name)
+				}
+			}
+			continue
+		}
+		for _, a := range policy.contexts {
+			for _, b := range u.input.Contexts {
+				evpnC, mupC := contextsConflictDelegation(a.spec, b)
+				if evpnC || mupC {
+					return fmt.Errorf("delegation held by unrestored %s", name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) checkContextDelegationLocked(reg Registration, c inputContext) error {
+	if len(c.spec.DelegateMupTypes) > 0 && !reg.Capabilities.Has(wasm.CapMUP) {
+		return fmt.Errorf("MUP delegation requires mup capability")
+	}
+	if c.spec.DelegateEvpn && !reg.Capabilities.Has(wasm.CapEVPN) {
+		return fmt.Errorf("EVPN delegation requires evpn capability")
+	}
+	if c.spec.MupVrf != "" && !reg.Scope.allowsVRF(c.spec.MupVrf) && len(c.spec.DelegateMupTypes) > 0 {
+		return fmt.Errorf("MUP context VRF outside plugin scope")
+	}
+	for _, t := range c.spec.DelegateMupTypes {
+		if t == 4 && (len(c.endpoints) == 0 || len(c.teids) == 0) {
+			return fmt.Errorf("ST2 delegation needs explicit endpoint and TEID scopes")
+		}
+	}
+	for name, other := range m.plugins {
+		if name == reg.Name || other.input == nil {
+			continue
+		}
+		for _, held := range other.input.policy.contexts {
+			evpnC, mupC := contextsConflictDelegation(c.spec, held.spec)
+			if evpnC {
+				return fmt.Errorf("bridge domain is delegated to %s", name)
+			}
+			if mupC {
+				return fmt.Errorf("MUP instance is delegated to %s", name)
+			}
+		}
+	}
+	return nil
+}
+
 func (m *Manager) checkInputRegistration(reg Registration, policy *inputPolicy) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -421,57 +527,12 @@ func (m *Manager) checkInputRegistration(reg Registration, policy *inputPolicy) 
 	if _, ok := m.source.(delegationSource); !ok {
 		return fmt.Errorf("source does not support explicit built-in delegation")
 	}
-	for name, u := range m.unrestored {
-		if name == reg.Name {
-			continue
-		}
-		for _, a := range policy.contexts {
-			if u.input == nil {
-				if m.services != nil {
-					owners, err := m.services.inventoryOwners()
-					if err != nil {
-						return err
-					}
-					if owners[bpf.OwnerPluginBundle(name)] {
-						return fmt.Errorf("unknown forwarding grant held by unrestored %s; clean up first", name)
-					}
-				}
-				continue
-			}
-			for _, b := range u.input.Contexts {
-				if (a.spec.DelegateEvpn && b.DelegateEvpn && a.spec.BridgeDomain == b.BridgeDomain) || (len(a.spec.DelegateMupTypes) > 0 && len(b.DelegateMupTypes) > 0 && a.spec.MupVrf == b.MupVrf) {
-					return fmt.Errorf("delegation held by unrestored %s", name)
-				}
-			}
-		}
+	if err := m.checkUnrestoredDelegationConflictsLocked(reg.Name, policy); err != nil {
+		return err
 	}
 	for _, c := range policy.contexts {
-		if len(c.spec.DelegateMupTypes) > 0 && !reg.Capabilities.Has(wasm.CapMUP) {
-			return fmt.Errorf("MUP delegation requires mup capability")
-		}
-		if c.spec.DelegateEvpn && !reg.Capabilities.Has(wasm.CapEVPN) {
-			return fmt.Errorf("EVPN delegation requires evpn capability")
-		}
-		if c.spec.MupVrf != "" && !reg.Scope.allowsVRF(c.spec.MupVrf) && len(c.spec.DelegateMupTypes) > 0 {
-			return fmt.Errorf("MUP context VRF outside plugin scope")
-		}
-		for _, t := range c.spec.DelegateMupTypes {
-			if t == 4 && (len(c.endpoints) == 0 || len(c.teids) == 0) {
-				return fmt.Errorf("ST2 delegation needs explicit endpoint and TEID scopes")
-			}
-		}
-		for name, other := range m.plugins {
-			if name == reg.Name || other.input == nil {
-				continue
-			}
-			for _, held := range other.input.policy.contexts {
-				if c.spec.DelegateEvpn && held.spec.DelegateEvpn && c.spec.BridgeDomain == held.spec.BridgeDomain {
-					return fmt.Errorf("bridge domain is delegated to %s", name)
-				}
-				if len(c.spec.DelegateMupTypes) > 0 && len(held.spec.DelegateMupTypes) > 0 && c.spec.MupVrf == held.spec.MupVrf {
-					return fmt.Errorf("MUP instance is delegated to %s", name)
-				}
-			}
+		if err := m.checkContextDelegationLocked(reg, c); err != nil {
+			return err
 		}
 	}
 	return nil

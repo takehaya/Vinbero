@@ -80,6 +80,237 @@ type compositionDesired struct {
 	routes  []AdvertisedRoute
 }
 
+func (p *PluginOps) normalizeForwardingHeadend(h *v1.PluginForwardingHeadend, out *compositionDesired) error {
+	if h == nil || h.Entry == nil || !p.caps.Has(wasm.CapHeadend) {
+		return fmt.Errorf("headend capability and entry required")
+	}
+	if _, err := p.outputContext(h.Context); err != nil {
+		return err
+	}
+	prefix, err := netip.ParsePrefix(h.Entry.TriggerPrefix)
+	if err != nil {
+		return err
+	}
+	af := AFv4
+	if prefix.Addr().Is6() {
+		af = AFv6
+	}
+	trigger, e, err := DecodeHeadendEntry(h.Entry, af, netip.Addr{})
+	if err != nil {
+		return err
+	}
+	if _, err = outputAddress(h.Entry.SrcAddr); err != nil {
+		return err
+	}
+	for _, seg := range h.Entry.Segments {
+		if _, err = outputAddress(seg); err != nil {
+			return err
+		}
+	}
+	if err = p.guard.checkHeadendIn(af, h.Entry.Vrf, trigger, e.Mode); err != nil {
+		return err
+	}
+	d := declaredHeadend{HeadendDesired: HeadendDesired{TriggerPrefix: trigger, Entry: e}, VRFName: h.Entry.Vrf}
+	resolved, err := resolveDeclared(p.vrfs, []declaredHeadend{d})
+	if err != nil {
+		return err
+	}
+	d.HeadendDesired = resolved[0]
+	if af == AFv4 {
+		out.v4 = append(out.v4, d)
+	} else {
+		out.v6 = append(out.v6, d)
+	}
+	return nil
+}
+
+func teidAllowed(teid, bits uint32, scopes []teidScope) bool {
+	for _, g := range scopes {
+		gm := ^uint32(0) << (32 - g.bits)
+		if uint32(g.bits) <= bits && teid&gm == g.value {
+			return true
+		}
+	}
+	return false
+}
+
+func endpointAllowed(endpoint netip.Addr, scopes []netip.Prefix) bool {
+	for _, g := range scopes {
+		if g.Contains(endpoint) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PluginOps) normalizeMupUplink(u *v1.PluginMupUplink) (uplinkDesired, error) {
+	if u == nil || !p.caps.Has(wasm.CapMUP) || !p.caps.Has(wasm.CapHeadend) {
+		return uplinkDesired{}, fmt.Errorf("MUP uplink requires mup and headend capabilities")
+	}
+	c, err := p.outputContext(u.Context)
+	if err != nil {
+		return uplinkDesired{}, err
+	}
+	if !containsUint32(c.spec.DelegateMupTypes, 4) {
+		return uplinkDesired{}, fmt.Errorf("ST2 input was not delegated")
+	}
+	endpoint, err := netip.ParseAddr(u.Endpoint)
+	if err != nil || !endpoint.Is4() || !endpoint.IsGlobalUnicast() {
+		return uplinkDesired{}, fmt.Errorf("GTP4 endpoint required")
+	}
+	if !endpointAllowed(endpoint, c.endpoints) {
+		return uplinkDesired{}, fmt.Errorf("MUP endpoint outside grant")
+	}
+	if u.TeidBits > 32 {
+		return uplinkDesired{}, fmt.Errorf("invalid TEID prefix length")
+	}
+	mask := ^uint32(0) << (32 - u.TeidBits)
+	teid := u.Teid & mask
+	if !teidAllowed(teid, u.TeidBits, c.teids) {
+		return uplinkDesired{}, fmt.Errorf("TEID outside grant")
+	}
+	gate := netip.PrefixFrom(endpoint, 32).String()
+	if err = p.guard.checkHeadend(AFv4, gate, uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID)); err != nil {
+		return uplinkDesired{}, err
+	}
+	if p.resolveMUPInstance == nil {
+		return uplinkDesired{}, fmt.Errorf("MUP instance resolver unavailable")
+	}
+	instance, err := p.resolveMUPInstance(c.spec.MupVrf)
+	if err != nil {
+		return uplinkDesired{}, err
+	}
+	e, err := outputEntry(u.Segments, u.SrcAddr, uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS))
+	if err != nil {
+		return uplinkDesired{}, err
+	}
+	e.ArgsOffset = bpf.MupArgsOffsetNone
+	return uplinkDesired{instance: instance, endpoint: endpoint.String(), teid: teid, bits: uint8(u.TeidBits), entry: e}, nil
+}
+
+func (p *PluginOps) normalizeEvpnForward(v *v1.PluginEvpnForward) (peerDesired, error) {
+	if v == nil || !p.caps.Has(wasm.CapEVPN) {
+		return peerDesired{}, fmt.Errorf("EVPN capability required")
+	}
+	c, err := p.outputContext(v.Context)
+	if err != nil {
+		return peerDesired{}, err
+	}
+	if !c.spec.DelegateEvpn || c.spec.BridgeDomain == 0 || c.spec.BridgeDomain > 65535 {
+		return peerDesired{}, fmt.Errorf("EVPN bridge domain not delegated")
+	}
+	e, err := outputEntry(v.Segments, v.SrcAddr, uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2))
+	if err != nil {
+		return peerDesired{}, err
+	}
+	e.BdId = uint16(c.spec.BridgeDomain)
+	if !v.Flood {
+		e.FloodExclude = 1
+	}
+	remote, err := outputAddress(v.RemoteSrc)
+	if err != nil {
+		return peerDesired{}, err
+	}
+	d := peerDesired{bd: e.BdId, entry: e, remote: remote.As16()}
+	if v.Mac != "" {
+		mac, err := net.ParseMAC(v.Mac)
+		if err != nil || len(mac) != 6 || mac[0]&1 != 0 || bytes.Equal(mac, make([]byte, 6)) {
+			return peerDesired{}, fmt.Errorf("unicast MAC required")
+		}
+		d.macs = []net.HardwareAddr{mac}
+	} else if !v.Flood {
+		return peerDesired{}, fmt.Errorf("EVPN output requires MAC or flood")
+	}
+	return d, nil
+}
+
+func validateEVPNPeerConflicts(evpnPeers []peerDesired) (peerCount, macCount int, err error) {
+	macs := map[string]string{}
+	reverse := map[string]string{}
+	peers := map[string]peerDesired{}
+	for _, v := range evpnPeers {
+		if len(v.macs) > 0 {
+			key := fmt.Sprintf("%d/%x", v.bd, v.remote)
+			if old, ok := reverse[key]; ok && old != v.key() {
+				return 0, 0, fmt.Errorf("ambiguous EVPN unicast reverse peer")
+			}
+			reverse[key] = v.key()
+		}
+		if old, ok := peers[v.key()]; ok && old.entry.SrcAddr != v.entry.SrcAddr {
+			return 0, 0, fmt.Errorf("ambiguous EVPN source")
+		}
+		peers[v.key()] = v
+		for _, mac := range v.macs {
+			k := fmt.Sprintf("%d/%s", v.bd, mac)
+			if old, ok := macs[k]; ok && old != v.key() {
+				return 0, 0, fmt.Errorf("ambiguous EVPN MAC")
+			}
+			macs[k] = v.key()
+		}
+	}
+	return len(peers), len(macs), nil
+}
+
+func (p *PluginOps) validateCompositionConflicts(out *compositionDesired) error {
+	keys := map[bpf.HeadendID]bpf.HeadendEntry{}
+	for _, set := range [][]declaredHeadend{out.v4, out.v6} {
+		for _, h := range set {
+			if old, ok := keys[h.ID()]; ok && old != *h.Entry {
+				return fmt.Errorf("ambiguous headend trigger")
+			}
+			keys[h.ID()] = *h.Entry
+		}
+	}
+	us := map[string]bpf.HeadendEntry{}
+	for _, u := range out.uplinks {
+		if _, ok := keys[bpf.HeadendID{VRF: u.gate().vrf, Prefix: u.endpoint + "/32"}]; ok {
+			return fmt.Errorf("headend trigger conflicts with MUP gate")
+		}
+		if old, ok := us[u.key()]; ok && old != u.entry {
+			return fmt.Errorf("ambiguous MUP key")
+		}
+		us[u.key()] = u.entry
+	}
+	peerCount, macCount, err := validateEVPNPeerConflicts(out.peers)
+	if err != nil {
+		return err
+	}
+	if len(out.v4)+len(out.v6)+len(us)+peerCount+macCount > p.quotas.MaxHeadendEntries && p.quotas.MaxHeadendEntries >= 0 {
+		return fmt.Errorf("forwarding quota exceeded")
+	}
+	return nil
+}
+
+func (p *PluginOps) normalizeBgpAdvertisement(a *v1.PluginBgpAdvertisement) (AdvertisedRoute, error) {
+	if a == nil || !p.caps.Has(wasm.CapAdvertise) || p.advertise == nil {
+		return AdvertisedRoute{}, fmt.Errorf("advertise capability unavailable")
+	}
+	c, err := p.outputContext(a.Context)
+	if err != nil {
+		return AdvertisedRoute{}, err
+	}
+	if p.advertise.advertiserFor(p.owner) == nil {
+		return AdvertisedRoute{}, fmt.Errorf("advertiser unavailable")
+	}
+	r, err := decodeRawAdvertisement(a)
+	if err != nil {
+		return AdvertisedRoute{}, err
+	}
+	if !contextFamily(c, string(r.Family)) {
+		return AdvertisedRoute{}, fmt.Errorf("advertised family outside context")
+	}
+	if r, err = p.guard.resolveAdvertised(r); err != nil {
+		return AdvertisedRoute{}, err
+	}
+	if err = p.sidIsOwned(r); err != nil {
+		return AdvertisedRoute{}, err
+	}
+	if r, err = normalizeAdvertised(r); err != nil {
+		return AdvertisedRoute{}, err
+	}
+	return p.advertise.canonicalize(r)
+}
+
 func (p *PluginOps) normalizeComposition(m *v1.PluginApplyChunk) (compositionDesired, error) {
 	var out compositionDesired
 	if m == nil || m.DesiredRevision == 0 {
@@ -89,217 +320,29 @@ func (p *PluginOps) normalizeComposition(m *v1.PluginApplyChunk) (compositionDes
 		return out, fmt.Errorf("composition entry limit exceeded")
 	}
 	for _, h := range m.ForwardingHeadends {
-		if h == nil || h.Entry == nil || !p.caps.Has(wasm.CapHeadend) {
-			return out, fmt.Errorf("headend capability and entry required")
-		}
-		if _, err := p.outputContext(h.Context); err != nil {
+		if err := p.normalizeForwardingHeadend(h, &out); err != nil {
 			return out, err
-		}
-		prefix, err := netip.ParsePrefix(h.Entry.TriggerPrefix)
-		if err != nil {
-			return out, err
-		}
-		af := AFv4
-		if prefix.Addr().Is6() {
-			af = AFv6
-		}
-		trigger, e, err := DecodeHeadendEntry(h.Entry, af, netip.Addr{})
-		if err != nil {
-			return out, err
-		}
-		if _, err = outputAddress(h.Entry.SrcAddr); err != nil {
-			return out, err
-		}
-		for _, seg := range h.Entry.Segments {
-			if _, err = outputAddress(seg); err != nil {
-				return out, err
-			}
-		}
-		if err = p.guard.checkHeadendIn(af, h.Entry.Vrf, trigger, e.Mode); err != nil {
-			return out, err
-		}
-		d := declaredHeadend{HeadendDesired: HeadendDesired{TriggerPrefix: trigger, Entry: e}, VRFName: h.Entry.Vrf}
-		resolved, err := resolveDeclared(p.vrfs, []declaredHeadend{d})
-		if err != nil {
-			return out, err
-		}
-		d.HeadendDesired = resolved[0]
-		if af == AFv4 {
-			out.v4 = append(out.v4, d)
-		} else {
-			out.v6 = append(out.v6, d)
 		}
 	}
 	for _, u := range m.MupUplinks {
-		if u == nil || !p.caps.Has(wasm.CapMUP) || !p.caps.Has(wasm.CapHeadend) {
-			return out, fmt.Errorf("MUP uplink requires mup and headend capabilities")
-		}
-		c, err := p.outputContext(u.Context)
+		d, err := p.normalizeMupUplink(u)
 		if err != nil {
 			return out, err
 		}
-		if !containsUint32(c.spec.DelegateMupTypes, 4) {
-			return out, fmt.Errorf("ST2 input was not delegated")
-		}
-		endpoint, err := netip.ParseAddr(u.Endpoint)
-		if err != nil || !endpoint.Is4() || !endpoint.IsGlobalUnicast() {
-			return out, fmt.Errorf("GTP4 endpoint required")
-		}
-		allowed := false
-		for _, g := range c.endpoints {
-			if g.Contains(endpoint) {
-				allowed = true
-			}
-		}
-		if !allowed {
-			return out, fmt.Errorf("MUP endpoint outside grant")
-		}
-		if u.TeidBits > 32 {
-			return out, fmt.Errorf("invalid TEID prefix length")
-		}
-		mask := ^uint32(0) << (32 - u.TeidBits)
-		teid := u.Teid & mask
-		allowed = false
-		for _, g := range c.teids {
-			gm := ^uint32(0) << (32 - g.bits)
-			if uint32(g.bits) <= u.TeidBits && teid&gm == g.value {
-				allowed = true
-			}
-		}
-		if !allowed {
-			return out, fmt.Errorf("TEID outside grant")
-		}
-		gate := netip.PrefixFrom(endpoint, 32).String()
-		if err = p.guard.checkHeadend(AFv4, gate, uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID)); err != nil {
-			return out, err
-		}
-		if p.resolveMUPInstance == nil {
-			return out, fmt.Errorf("MUP instance resolver unavailable")
-		}
-		instance, err := p.resolveMUPInstance(c.spec.MupVrf)
-		if err != nil {
-			return out, err
-		}
-		e, err := outputEntry(u.Segments, u.SrcAddr, uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS))
-		if err != nil {
-			return out, err
-		}
-		e.ArgsOffset = bpf.MupArgsOffsetNone
-		out.uplinks = append(out.uplinks, uplinkDesired{instance: instance, endpoint: endpoint.String(), teid: teid, bits: uint8(u.TeidBits), entry: e})
+		out.uplinks = append(out.uplinks, d)
 	}
 	for _, v := range m.EvpnForwards {
-		if v == nil || !p.caps.Has(wasm.CapEVPN) {
-			return out, fmt.Errorf("EVPN capability required")
-		}
-		c, err := p.outputContext(v.Context)
+		d, err := p.normalizeEvpnForward(v)
 		if err != nil {
 			return out, err
-		}
-		if !c.spec.DelegateEvpn || c.spec.BridgeDomain == 0 || c.spec.BridgeDomain > 65535 {
-			return out, fmt.Errorf("EVPN bridge domain not delegated")
-		}
-		e, err := outputEntry(v.Segments, v.SrcAddr, uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2))
-		if err != nil {
-			return out, err
-		}
-		e.BdId = uint16(c.spec.BridgeDomain)
-		if !v.Flood {
-			e.FloodExclude = 1
-		}
-		remote, err := outputAddress(v.RemoteSrc)
-		if err != nil {
-			return out, err
-		}
-		d := peerDesired{bd: e.BdId, entry: e, remote: remote.As16()}
-		if v.Mac != "" {
-			mac, err := net.ParseMAC(v.Mac)
-			if err != nil || len(mac) != 6 || mac[0]&1 != 0 || bytes.Equal(mac, make([]byte, 6)) {
-				return out, fmt.Errorf("unicast MAC required")
-			}
-			d.macs = []net.HardwareAddr{mac}
-		} else if !v.Flood {
-			return out, fmt.Errorf("EVPN output requires MAC or flood")
 		}
 		out.peers = append(out.peers, d)
 	}
-	// Validate conflicting desired keys before mutating any live state.
-	keys := map[bpf.HeadendID]bpf.HeadendEntry{}
-	for _, set := range [][]declaredHeadend{out.v4, out.v6} {
-		for _, h := range set {
-			if old, ok := keys[h.ID()]; ok && old != *h.Entry {
-				return out, fmt.Errorf("ambiguous headend trigger")
-			}
-			keys[h.ID()] = *h.Entry
-		}
-	}
-	us := map[string]bpf.HeadendEntry{}
-	for _, u := range out.uplinks {
-		// The uplink's gate is an entry of the VRF mupGateVRF names.
-		if _, ok := keys[bpf.HeadendID{VRF: u.gate().vrf, Prefix: u.endpoint + "/32"}]; ok {
-			return out, fmt.Errorf("headend trigger conflicts with MUP gate")
-		}
-		if old, ok := us[u.key()]; ok && old != u.entry {
-			return out, fmt.Errorf("ambiguous MUP key")
-		}
-		us[u.key()] = u.entry
-	}
-	macs := map[string]string{}
-	reverse := map[string]string{}
-	peers := map[string]peerDesired{}
-	for _, v := range out.peers {
-		if len(v.macs) > 0 {
-			key := fmt.Sprintf("%d/%x", v.bd, v.remote)
-			if old, ok := reverse[key]; ok && old != v.key() {
-				return out, fmt.Errorf("ambiguous EVPN unicast reverse peer")
-			}
-			reverse[key] = v.key()
-		}
-		if old, ok := peers[v.key()]; ok && old.entry.SrcAddr != v.entry.SrcAddr {
-			return out, fmt.Errorf("ambiguous EVPN source")
-		}
-		peers[v.key()] = v
-		for _, mac := range v.macs {
-			k := fmt.Sprintf("%d/%s", v.bd, mac)
-			if old, ok := macs[k]; ok && old != v.key() {
-				return out, fmt.Errorf("ambiguous EVPN MAC")
-			}
-			macs[k] = v.key()
-		}
-	}
-	// Count owned forwarding keys; raw declarations have separate transaction bounds.
-	if len(out.v4)+len(out.v6)+len(us)+len(peers)+len(macs) > p.quotas.MaxHeadendEntries && p.quotas.MaxHeadendEntries >= 0 {
-		return out, fmt.Errorf("forwarding quota exceeded")
+	if err := p.validateCompositionConflicts(&out); err != nil {
+		return out, err
 	}
 	for _, a := range m.BgpAdvertisements {
-		if a == nil || !p.caps.Has(wasm.CapAdvertise) || p.advertise == nil {
-			return out, fmt.Errorf("advertise capability unavailable")
-		}
-		c, err := p.outputContext(a.Context)
-		if err != nil {
-			return out, err
-		}
-		if p.advertise.advertiserFor(p.owner) == nil {
-			return out, fmt.Errorf("advertiser unavailable")
-		}
-		r, err := decodeRawAdvertisement(a)
-		if err != nil {
-			return out, err
-		}
-		if !contextFamily(c, string(r.Family)) {
-			return out, fmt.Errorf("advertised family outside context")
-		}
-		r, err = p.guard.resolveAdvertised(r)
-		if err != nil {
-			return out, err
-		}
-		if err = p.sidIsOwned(r); err != nil {
-			return out, err
-		}
-		r, err = normalizeAdvertised(r)
-		if err != nil {
-			return out, err
-		}
-		r, err = p.advertise.canonicalize(r)
+		r, err := p.normalizeBgpAdvertisement(a)
 		if err != nil {
 			return out, err
 		}
@@ -411,6 +454,89 @@ func (p *PluginOps) applyComposition(txn *applyTxn) error {
 	return nil
 }
 
+func decodeAdvertisementFamily(nlri gp.NLRI, prefix netip.Prefix, w *v1.PluginBGPPath) (bgp.Family, error) {
+	switch n := nlri.(type) {
+	case *gp.LabeledVPNIPAddrPrefix:
+		if w.Safi != 128 || (w.Afi != 1 && w.Afi != 2) {
+			return "", fmt.Errorf("unsupported VPN family")
+		}
+		rd, err := n.RD.Serialize()
+		if err != nil || !bytes.Equal(rd, make([]byte, 8)) || len(n.Labels.Labels) != 1 || n.Labels.Labels[0] != 0 {
+			return "", fmt.Errorf("VPN output requires zero RD and label placeholders")
+		}
+		if prefix.Addr().Is4() {
+			return bgp.FamilyVPNv4, nil
+		}
+		return bgp.FamilyVPNv6, nil
+	case *gp.IPAddrPrefix:
+		if w.Afi != 2 || w.Safi != 1 {
+			return "", fmt.Errorf("unsupported unicast family")
+		}
+		if !prefix.Addr().Is6() {
+			return "", fmt.Errorf("only IPv6 unicast output supported")
+		}
+		return bgp.FamilyIPv6Unicast, nil
+	default:
+		return "", fmt.Errorf("unsupported advertisement family")
+	}
+}
+
+func validatePrefixSIDAttribute(x *gp.PathAttributePrefixSID, family bgp.Family) error {
+	if byte(x.Flags)&^byte(0x10) != 0xc0 {
+		return fmt.Errorf("unsupported Prefix-SID flags")
+	}
+	if family == bgp.FamilyIPv6Unicast || len(x.TLVs) != 1 {
+		return fmt.Errorf("unsupported Prefix-SID shape")
+	}
+	svc, ok := x.TLVs[0].(*gp.SRv6ServiceTLV)
+	if !ok || svc.Type != gp.TLVTypeSRv6L3Service || len(svc.SubTLVs) != 1 {
+		return fmt.Errorf("single L3 service required")
+	}
+	info, ok := svc.SubTLVs[0].(*gp.SRv6InformationSubTLV)
+	if !ok || len(info.SubSubTLVs) > 1 {
+		return fmt.Errorf("single SID information required")
+	}
+	if len(info.SubSubTLVs) == 1 {
+		if _, ok := info.SubSubTLVs[0].(*gp.SRv6SIDStructureSubSubTLV); !ok {
+			return fmt.Errorf("unsupported SID sub-TLV")
+		}
+	}
+	return nil
+}
+
+func validateAdvertisementAttribute(attr gp.PathAttributeInterface, raw []byte, w *v1.PluginBGPPath, r *AdvertisedRoute) error {
+	encoded, err := attr.Serialize()
+	if err != nil || !bytes.Equal(encoded, raw) {
+		return fmt.Errorf("non-reproducible output attribute")
+	}
+	switch x := attr.(type) {
+	case *gp.PathAttributeOrigin:
+		if byte(x.Flags)&^byte(0x10) != 0x40 {
+			return fmt.Errorf("unsupported ORIGIN flags")
+		}
+		if x.Value != 0 {
+			return fmt.Errorf("only IGP origin supported")
+		}
+	case *gp.PathAttributeMpReachNLRI:
+		if byte(x.Flags)&^byte(0x10) != 0x80 {
+			return fmt.Errorf("unsupported MP_REACH flags")
+		}
+		if len(x.Value) != 1 || x.Value[0].ID != 0 || x.LinkLocalNexthop.IsValid() || x.AFI != uint16(w.Afi) || x.SAFI != uint8(w.Safi) {
+			return fmt.Errorf("single matching MP_REACH required")
+		}
+		nlri, err := x.Value[0].NLRI.Serialize()
+		if err != nil || !bytes.Equal(nlri, w.Nlri) {
+			return fmt.Errorf("MP_REACH NLRI mismatch")
+		}
+		r.NextHop = x.Nexthop.String()
+	case *gp.PathAttributePrefixSID:
+		return validatePrefixSIDAttribute(x, r.Family)
+	default:
+		return fmt.Errorf("unsupported output attribute %d", attr.GetType())
+	}
+	return nil
+}
+
 // decodeRawAdvertisement accepts the documented single-service SRv6 profile.
 // Attributes that the host cannot reproduce are refused, never discarded.
 func decodeRawAdvertisement(a *v1.PluginBgpAdvertisement) (AdvertisedRoute, error) {
@@ -430,30 +556,8 @@ func decodeRawAdvertisement(a *v1.PluginBgpAdvertisement) (AdvertisedRoute, erro
 		return r, fmt.Errorf("unsupported advertisement NLRI")
 	}
 	r.Prefix = prefix.Masked().String()
-	switch n := path.NLRI.(type) {
-	case *gp.LabeledVPNIPAddrPrefix:
-		if w.Safi != 128 || (w.Afi != 1 && w.Afi != 2) {
-			return r, fmt.Errorf("unsupported VPN family")
-		}
-		rd, err := n.RD.Serialize()
-		if err != nil || !bytes.Equal(rd, make([]byte, 8)) || len(n.Labels.Labels) != 1 || n.Labels.Labels[0] != 0 {
-			return r, fmt.Errorf("VPN output requires zero RD and label placeholders")
-		}
-		if prefix.Addr().Is4() {
-			r.Family = bgp.FamilyVPNv4
-		} else {
-			r.Family = bgp.FamilyVPNv6
-		}
-	case *gp.IPAddrPrefix:
-		if w.Afi != 2 || w.Safi != 1 {
-			return r, fmt.Errorf("unsupported unicast family")
-		}
-		if !prefix.Addr().Is6() {
-			return r, fmt.Errorf("only IPv6 unicast output supported")
-		}
-		r.Family = bgp.FamilyIPv6Unicast
-	default:
-		return r, fmt.Errorf("unsupported advertisement family")
+	if r.Family, err = decodeAdvertisementFamily(path.NLRI, prefix, w); err != nil {
+		return r, err
 	}
 	seen := map[gp.BGPAttrType]bool{}
 	for i, attr := range path.Attributes {
@@ -461,52 +565,8 @@ func decodeRawAdvertisement(a *v1.PluginBgpAdvertisement) (AdvertisedRoute, erro
 			return r, fmt.Errorf("duplicate output attribute")
 		}
 		seen[attr.GetType()] = true
-		encoded, err := attr.Serialize()
-		if err != nil || !bytes.Equal(encoded, w.Attributes[i]) {
-			return r, fmt.Errorf("non-reproducible output attribute")
-		}
-		switch x := attr.(type) {
-		case *gp.PathAttributeOrigin:
-			if byte(x.Flags)&^byte(0x10) != 0x40 {
-				return r, fmt.Errorf("unsupported ORIGIN flags")
-			}
-			if x.Value != 0 {
-				return r, fmt.Errorf("only IGP origin supported")
-			}
-		case *gp.PathAttributeMpReachNLRI:
-			if byte(x.Flags)&^byte(0x10) != 0x80 {
-				return r, fmt.Errorf("unsupported MP_REACH flags")
-			}
-			if len(x.Value) != 1 || x.Value[0].ID != 0 || x.LinkLocalNexthop.IsValid() || x.AFI != uint16(w.Afi) || x.SAFI != uint8(w.Safi) {
-				return r, fmt.Errorf("single matching MP_REACH required")
-			}
-			nlri, err := x.Value[0].NLRI.Serialize()
-			if err != nil || !bytes.Equal(nlri, w.Nlri) {
-				return r, fmt.Errorf("MP_REACH NLRI mismatch")
-			}
-			r.NextHop = x.Nexthop.String()
-		case *gp.PathAttributePrefixSID:
-			if byte(x.Flags)&^byte(0x10) != 0xc0 {
-				return r, fmt.Errorf("unsupported Prefix-SID flags")
-			}
-			if r.Family == bgp.FamilyIPv6Unicast || len(x.TLVs) != 1 {
-				return r, fmt.Errorf("unsupported Prefix-SID shape")
-			}
-			svc, ok := x.TLVs[0].(*gp.SRv6ServiceTLV)
-			if !ok || svc.Type != gp.TLVTypeSRv6L3Service || len(svc.SubTLVs) != 1 {
-				return r, fmt.Errorf("single L3 service required")
-			}
-			info, ok := svc.SubTLVs[0].(*gp.SRv6InformationSubTLV)
-			if !ok || len(info.SubSubTLVs) > 1 {
-				return r, fmt.Errorf("single SID information required")
-			}
-			if len(info.SubSubTLVs) == 1 {
-				if _, ok := info.SubSubTLVs[0].(*gp.SRv6SIDStructureSubSubTLV); !ok {
-					return r, fmt.Errorf("unsupported SID sub-TLV")
-				}
-			}
-		default:
-			return r, fmt.Errorf("unsupported output attribute %d", attr.GetType())
+		if err := validateAdvertisementAttribute(attr, w.Attributes[i], w, &r); err != nil {
+			return r, err
 		}
 	}
 	if !seen[gp.BGP_ATTR_TYPE_ORIGIN] || !seen[gp.BGP_ATTR_TYPE_MP_REACH_NLRI] {

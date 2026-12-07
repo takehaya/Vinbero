@@ -80,3 +80,16 @@ jobs:
             git status --porcelain
             git diff
           fi
+
+  complexity:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Check complexity (cccc)
+        uses: moznion/cccc-action@v1
+        with:
+          path: .
+          version: v1.10.2
+          args: --violations

@@ -250,30 +250,11 @@ func (a *Applier) sweepEVPNState() (int, bool) {
 	if perr != nil {
 		a.logger.Error("list bd_peers; stale EVPN aliasing state may be left behind", zap.Error(perr))
 		sweepOK = false
-	} else if fdbs, err := a.fdbBd.ListFdb(); err != nil {
-		a.logger.Error("list fdb; stale EVPN aliasing pointers may be left behind", zap.Error(err))
-		sweepOK = false
 	} else {
-		for k, e := range fdbs {
-			if e.IsRemote == 0 || !isESSweepIndex(k.BdId, e.PeerIndex, esPeers) {
-				continue
-			}
-			tag, owned, oerr := a.fdbBd.GetFdbOwner(k.BdId, net.HardwareAddr(k.Mac[:]))
-			if oerr != nil {
-				a.logger.Error("read EVPN FDB owner", zap.Error(oerr))
-				sweepOK = false
-				continue
-			}
-			if owned && tag != bpf.OwnerBGPEVPN(a.localASN) {
-				continue
-			}
-			if derr := a.fdbBd.DeleteFdbOwned(k.BdId, net.HardwareAddr(k.Mac[:]), bpf.OwnerBGPEVPN(a.localASN)); derr != nil {
-				a.logger.Error("sweep stale EVPN aliasing FDB entry",
-					zap.Uint16("bd_id", k.BdId), zap.Error(derr))
-				sweepOK = false
-			} else {
-				removed++
-			}
+		n, ok := a.sweepStaleESFdbPointers(esPeers)
+		removed += n
+		if !ok {
+			sweepOK = false
 		}
 	}
 
@@ -285,40 +266,9 @@ func (a *Applier) sweepEVPNState() (int, bool) {
 	if !sweepOK {
 		a.logger.Error("EVPN startup sweep incomplete; leaving previous run's ES peers and groups installed")
 	} else {
-		for k := range esPeers {
-			// Only the ES ranges: an index outside them is not ours to
-			// sweep by range (a flood or unicast peer is swept by owner
-			// above, and something injected into the map directly must
-			// survive).
-			if !isESSweepIndex(k.BdId, k.Index, esPeers) {
-				continue
-			}
-			tag, owned, oerr := a.fdbBd.GetBdPeerOwner(k.BdId, k.Index)
-			if oerr != nil {
-				a.logger.Error("read EVPN peer owner", zap.Error(oerr))
-				sweepOK = false
-				continue
-			}
-			if owned && tag != bpf.OwnerBGPEVPN(a.localASN) {
-				continue
-			}
-			if existed, derr := a.fdbBd.DeleteBdPeerOwned(k.BdId, k.Index, bpf.OwnerBGPEVPN(a.localASN)); derr != nil && existed {
-				a.logger.Error("sweep stale EVPN ES peer",
-					zap.Uint16("bd_id", k.BdId), zap.Uint16("index", k.Index), zap.Error(derr))
-				sweepOK = false
-				continue
-			} else if derr != nil {
-				// The slot is free (a concurrent delete, or a cleanup
-				// failure on an already-empty slot): the sweep's goal for
-				// this index is met, so it must not block the stale-group
-				// cleanup below.
-				a.logger.Warn("sweep stale EVPN ES peer (slot already free)",
-					zap.Uint16("bd_id", k.BdId), zap.Uint16("index", k.Index), zap.Error(derr))
-			}
-			a.logger.Info("swept EVPN ES peer left by a previous run",
-				zap.Uint16("bd_id", k.BdId), zap.Uint16("index", k.Index))
-			removed++
-		}
+		n, ok := a.sweepStaleESPeers(esPeers)
+		removed += n
+		sweepOK = ok
 	}
 	if sweepOK {
 		n, ok := a.sweepDanglingLearnedFDB()
@@ -345,6 +295,76 @@ func (a *Applier) sweepEVPNState() (int, bool) {
 		removed++
 	}
 	return removed, sweepOK
+}
+
+func (a *Applier) sweepStaleESFdbPointers(esPeers map[bpf.BdPeerKey]*bpf.HeadendEntry) (int, bool) {
+	fdbs, err := a.fdbBd.ListFdb()
+	if err != nil {
+		a.logger.Error("list fdb; stale EVPN aliasing pointers may be left behind", zap.Error(err))
+		return 0, false
+	}
+	removed := 0
+	ok := true
+	for k, e := range fdbs {
+		if e.IsRemote == 0 || !isESSweepIndex(k.BdId, e.PeerIndex, esPeers) {
+			continue
+		}
+		tag, owned, oerr := a.fdbBd.GetFdbOwner(k.BdId, net.HardwareAddr(k.Mac[:]))
+		if oerr != nil {
+			a.logger.Error("read EVPN FDB owner", zap.Error(oerr))
+			ok = false
+			continue
+		}
+		if owned && tag != bpf.OwnerBGPEVPN(a.localASN) {
+			continue
+		}
+		if derr := a.fdbBd.DeleteFdbOwned(k.BdId, net.HardwareAddr(k.Mac[:]), bpf.OwnerBGPEVPN(a.localASN)); derr != nil {
+			a.logger.Error("sweep stale EVPN aliasing FDB entry",
+				zap.Uint16("bd_id", k.BdId), zap.Error(derr))
+			ok = false
+		} else {
+			removed++
+		}
+	}
+	return removed, ok
+}
+
+func (a *Applier) sweepStaleESPeers(esPeers map[bpf.BdPeerKey]*bpf.HeadendEntry) (int, bool) {
+	removed := 0
+	ok := true
+	for k := range esPeers {
+		// Only the ES ranges: an index outside them is not ours to sweep by
+		// range (a flood or unicast peer is swept by owner above, and
+		// something injected into the map directly must survive).
+		if !isESSweepIndex(k.BdId, k.Index, esPeers) {
+			continue
+		}
+		tag, owned, oerr := a.fdbBd.GetBdPeerOwner(k.BdId, k.Index)
+		if oerr != nil {
+			a.logger.Error("read EVPN peer owner", zap.Error(oerr))
+			ok = false
+			continue
+		}
+		if owned && tag != bpf.OwnerBGPEVPN(a.localASN) {
+			continue
+		}
+		if existed, derr := a.fdbBd.DeleteBdPeerOwned(k.BdId, k.Index, bpf.OwnerBGPEVPN(a.localASN)); derr != nil && existed {
+			a.logger.Error("sweep stale EVPN ES peer",
+				zap.Uint16("bd_id", k.BdId), zap.Uint16("index", k.Index), zap.Error(derr))
+			ok = false
+			continue
+		} else if derr != nil {
+			// The slot is free (a concurrent delete, or a cleanup failure on
+			// an already-empty slot): the sweep's goal for this index is met,
+			// so it must not block the stale-group cleanup below.
+			a.logger.Warn("sweep stale EVPN ES peer (slot already free)",
+				zap.Uint16("bd_id", k.BdId), zap.Uint16("index", k.Index), zap.Error(derr))
+		}
+		a.logger.Info("swept EVPN ES peer left by a previous run",
+			zap.Uint16("bd_id", k.BdId), zap.Uint16("index", k.Index))
+		removed++
+	}
+	return removed, ok
 }
 
 // seedEVPNGroupIDs starts the segment group ids above every high-partition
@@ -651,106 +671,31 @@ func (a *Applier) reconcileESKeyOnce(dk esDestKey) esOutcome {
 		}
 		return esDone
 	}
-	// One source for the whole write, recorded in the fingerprint, so a
-	// source locator registered again under another prefix rewrites the
-	// group and its ES peer, and an unchanged one writes nothing.
-	src, err := a.encapSource()
-	if err != nil {
-		switch {
-		case d != nil && d.hasSrc:
-			// A membership change is never deferred: without the source
-			// locator the group is rewritten with the source its entries
-			// already carry, so a member that left is out of it now.
-			src = d.src
-		case d != nil && d.programmed:
-			// Programmed state whose source is unknown: unwind to per-PE
-			// forwarding, which carries its own sources.
-			if !a.dissolveESDest(dk, d) {
-				return esFailed
-			}
-			return esWaiting
-		default:
-			// Never formed: the segment stays on per-PE forwarding until
-			// the locator is registered.
-			return esWaiting
-		}
+	src, outcome, ok := a.resolveESEncapSource(dk, d)
+	if !ok {
+		return outcome
 	}
 	if d == nil {
-		if len(a.evpn.esDests) >= maxTrackedESDest {
-			a.logger.Warn("EVPN segment table full; not aliasing",
-				zap.Uint16("bd_id", dk.bdID), zap.Int("max", maxTrackedESDest))
+		var allocated bool
+		d, allocated = a.allocESDest(dk)
+		if !allocated {
 			return esDone
 		}
-		id, err := a.evpn.allocESGroupID()
-		if err != nil {
-			a.logger.Error("allocate EVPN ecmp group id", zap.Error(err))
-			return esDone
-		}
-		idx := a.freeESPeerIndex(dk.bdID)
-		if idx >= bpf.EsPeerIndexBase+bpf.MaxEsPeersPerBd {
-			a.logger.Error("EVPN ES peer range full in bridge domain; not aliasing",
-				zap.Uint16("bd_id", dk.bdID))
-			a.evpn.freeGroupIDs = append(a.evpn.freeGroupIDs, id)
-			return esDone
-		}
-		d = &esDest{groupID: id, peerIdx: idx}
-		a.evpn.esDests[dk] = d
 	}
 
-	fingerprint := make([]string, len(members), len(members)+1)
-	for i, m := range members {
-		// The PE is part of it: with an anycast SID the surviving member's
-		// probe destination changes even when the SID does not.
-		fingerprint[i] = m.sid + ">" + m.pe
-	}
-	fingerprint = append(fingerprint, "src="+netip.AddrFrom16(src).String())
+	fingerprint := esFingerprint(members, src)
 	if d.active && slices.Equal(fingerprint, d.installed) {
 		return esDone
 	}
 
-	// fail unwinds a half-done reconcile back to per-PE forwarding. The
-	// programmed state cannot be trusted after a failed write -- a failed
-	// CreateBdPeer even removes the forward entry as its own rollback, so
-	// an FDB entry left aimed at the ES peer might point at nothing. When
-	// the teardown completes the dest is dropped and rebuilt from scratch
-	// by the next event; while any of its state resists removal the dest
-	// -- and its group id -- stay reserved (fingerprint cleared), so
-	// nothing else can be handed its index or id in the meantime.
-	fail := func() esOutcome {
-		d.active = false
-		// The registration describes the member layout this reconcile just
-		// tried to replace; against whatever half-written state remains,
-		// its bitmap would mask the wrong members. Drop to fail-open first,
-		// whatever else the teardown manages.
-		a.prober.Unregister(d.groupID)
-		if !a.teardownESDest(dk, d) {
-			d.installed = nil
-			a.logger.Error("EVPN aliasing unwind incomplete; keeping dest for rebuild",
-				zap.Uint16("bd_id", dk.bdID), zap.Uint32("group_id", d.groupID))
-			return esFailed
-		}
-		a.prober.Unregister(d.groupID)
-		delete(a.evpn.esDests, dk)
-		a.evpn.freeGroupIDs = append(a.evpn.freeGroupIDs, d.groupID)
-		return esFailed
-	}
-
-	paths := make([]bpf.EcmpPath, 0, len(members))
-	for _, m := range members {
-		entry, err := buildL2HeadendEntryFrom(src, m.sid, dk.bdID, true)
-		if err != nil {
-			a.logger.Error("build EVPN aliasing member",
-				zap.Uint16("bd_id", dk.bdID), zap.String("sid", m.sid), zap.Error(err))
-			return fail()
-		}
-		// Equal weights, like the VPN groups: BGP has no notion of relative
-		// capacity between the PEs.
-		paths = append(paths, bpf.EcmpPath{Entry: entry, Weight: 1})
+	paths, ok := a.buildESGroupPaths(dk, src, members)
+	if !ok {
+		return a.unwindFailedESDest(dk, d)
 	}
 	if err := a.ecmp.PutEcmpGroup(d.groupID, paths, a.esGroupOwner()); err != nil {
 		a.logger.Error("install EVPN aliasing group",
 			zap.Uint16("bd_id", dk.bdID), zap.Uint32("group_id", d.groupID), zap.Error(err))
-		return fail()
+		return a.unwindFailedESDest(dk, d)
 	}
 	d.programmed = true
 	// The group's entries carry src from here on, whatever the rest of
@@ -773,14 +718,14 @@ func (a *Applier) reconcileESKeyOnce(dk esDestKey) esOutcome {
 	if err != nil {
 		a.logger.Error("build EVPN ES peer entry",
 			zap.Uint16("bd_id", dk.bdID), zap.Error(err))
-		return fail()
+		return a.unwindFailedESDest(dk, d)
 	}
 	trigger.GroupId = d.groupID
 	var noRemoteSrc [bpf.IPv6AddrLen]byte
 	if err := a.fdbBd.CreateBdPeerOwned(dk.bdID, d.peerIdx, trigger, dk.esi, noRemoteSrc, false, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
 		a.logger.Error("install EVPN ES peer",
 			zap.Uint16("bd_id", dk.bdID), zap.Uint16("index", d.peerIdx), zap.Error(err))
-		return fail()
+		return a.unwindFailedESDest(dk, d)
 	}
 	d.installed = fingerprint
 	if !d.active || d.needRepoint {
@@ -798,6 +743,113 @@ func (a *Applier) reconcileESKeyOnce(dk esDestKey) esOutcome {
 		zap.Uint16("bd_id", dk.bdID), zap.Uint32("group_id", d.groupID),
 		zap.Int("members", len(members)))
 	return esDone
+}
+
+// resolveESEncapSource picks one encap source for the whole ES write, falling
+// back to the existing dest's source or dissolving/waiting when the locator is
+// unavailable.
+func (a *Applier) resolveESEncapSource(dk esDestKey, d *esDest) ([bpf.IPv6AddrLen]byte, esOutcome, bool) {
+	// One source for the whole write, recorded in the fingerprint, so a
+	// source locator registered again under another prefix rewrites the
+	// group and its ES peer, and an unchanged one writes nothing.
+	src, err := a.encapSource()
+	if err == nil {
+		return src, esDone, true
+	}
+	switch {
+	case d != nil && d.hasSrc:
+		// A membership change is never deferred: without the source locator
+		// the group is rewritten with the source its entries already carry, so
+		// a member that left is out of it now.
+		return d.src, esDone, true
+	case d != nil && d.programmed:
+		// Programmed state whose source is unknown: unwind to per-PE
+		// forwarding, which carries its own sources.
+		if !a.dissolveESDest(dk, d) {
+			return [bpf.IPv6AddrLen]byte{}, esFailed, false
+		}
+		return [bpf.IPv6AddrLen]byte{}, esWaiting, false
+	default:
+		// Never formed: the segment stays on per-PE forwarding until the
+		// locator is registered.
+		return [bpf.IPv6AddrLen]byte{}, esWaiting, false
+	}
+}
+
+func (a *Applier) allocESDest(dk esDestKey) (*esDest, bool) {
+	if len(a.evpn.esDests) >= maxTrackedESDest {
+		a.logger.Warn("EVPN segment table full; not aliasing",
+			zap.Uint16("bd_id", dk.bdID), zap.Int("max", maxTrackedESDest))
+		return nil, false
+	}
+	id, err := a.evpn.allocESGroupID()
+	if err != nil {
+		a.logger.Error("allocate EVPN ecmp group id", zap.Error(err))
+		return nil, false
+	}
+	idx := a.freeESPeerIndex(dk.bdID)
+	if idx >= bpf.EsPeerIndexBase+bpf.MaxEsPeersPerBd {
+		a.logger.Error("EVPN ES peer range full in bridge domain; not aliasing",
+			zap.Uint16("bd_id", dk.bdID))
+		a.evpn.freeGroupIDs = append(a.evpn.freeGroupIDs, id)
+		return nil, false
+	}
+	d := &esDest{groupID: id, peerIdx: idx}
+	a.evpn.esDests[dk] = d
+	return d, true
+}
+
+func esFingerprint(members []esMember, src [bpf.IPv6AddrLen]byte) []string {
+	fingerprint := make([]string, len(members), len(members)+1)
+	for i, m := range members {
+		// The PE is part of it: with an anycast SID the surviving member's
+		// probe destination changes even when the SID does not.
+		fingerprint[i] = m.sid + ">" + m.pe
+	}
+	return append(fingerprint, "src="+netip.AddrFrom16(src).String())
+}
+
+func (a *Applier) buildESGroupPaths(dk esDestKey, src [bpf.IPv6AddrLen]byte, members []esMember) ([]bpf.EcmpPath, bool) {
+	paths := make([]bpf.EcmpPath, 0, len(members))
+	for _, m := range members {
+		entry, err := buildL2HeadendEntryFrom(src, m.sid, dk.bdID, true)
+		if err != nil {
+			a.logger.Error("build EVPN aliasing member",
+				zap.Uint16("bd_id", dk.bdID), zap.String("sid", m.sid), zap.Error(err))
+			return nil, false
+		}
+		// Equal weights, like the VPN groups: BGP has no notion of relative
+		// capacity between the PEs.
+		paths = append(paths, bpf.EcmpPath{Entry: entry, Weight: 1})
+	}
+	return paths, true
+}
+
+// unwindFailedESDest unwinds a half-done reconcile back to per-PE forwarding.
+// The programmed state cannot be trusted after a failed write -- a failed
+// CreateBdPeer even removes the forward entry as its own rollback, so an FDB
+// entry left aimed at the ES peer might point at nothing. When the teardown
+// completes the dest is dropped and rebuilt from scratch by the next event;
+// while any of its state resists removal the dest -- and its group id -- stay
+// reserved (fingerprint cleared), so nothing else can be handed its index or
+// id in the meantime.
+func (a *Applier) unwindFailedESDest(dk esDestKey, d *esDest) esOutcome {
+	d.active = false
+	// The registration describes the member layout this reconcile just tried
+	// to replace; against whatever half-written state remains, its bitmap
+	// would mask the wrong members. Drop to fail-open first, whatever else the
+	// teardown manages.
+	a.prober.Unregister(d.groupID)
+	if !a.teardownESDest(dk, d) {
+		d.installed = nil
+		a.logger.Error("EVPN aliasing unwind incomplete; keeping dest for rebuild",
+			zap.Uint16("bd_id", dk.bdID), zap.Uint32("group_id", d.groupID))
+		return esFailed
+	}
+	a.prober.Unregister(d.groupID)
+	delete(a.evpn.esDests, dk)
+	a.evpn.freeGroupIDs = append(a.evpn.freeGroupIDs, d.groupID)
+	return esFailed
 }
 
 // dissolveESDest tears one {bd, ESI} back down to per-PE forwarding: the

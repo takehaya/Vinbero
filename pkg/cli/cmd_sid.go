@@ -56,163 +56,7 @@ func sidFunctionCommand() *cli.Command {
 					&cli.StringFlag{Name: "plugin-aux-json-file", Usage: "Path to a file containing plugin aux JSON"},
 					&cli.UintFlag{Name: "plugin-aux-index", Usage: "Reference an aux index previously returned by `plugin aux alloc` (mutually exclusive with --plugin-aux-hex/--plugin-aux-json*)"},
 				},
-				Action: func(c *cli.Context) error {
-					clients := clientsFromContext(c)
-					action, err := resolveAction(c.String("action"))
-					if err != nil {
-						return err
-					}
-
-					var flavor v1.Srv6LocalFlavor
-					if f := c.String("flavor"); f != "" {
-						var err error
-						flavor, err = resolveFlavor(f)
-						if err != nil {
-							return err
-						}
-					}
-
-					var headendMode v1.Srv6HeadendBehavior
-					if m := c.String("headend-mode"); m != "" {
-						var err error
-						headendMode, err = resolveMode(m)
-						if err != nil {
-							return err
-						}
-					}
-
-					var segments []string
-					if s := c.String("segments"); s != "" {
-						segments = strings.Split(s, ",")
-						for i := range segments {
-							segments[i] = strings.TrimSpace(segments[i])
-						}
-					}
-
-					var pluginAuxRaw []byte
-					if hx := c.String("plugin-aux-hex"); hx != "" {
-						decoded, err := hex.DecodeString(hx)
-						if err != nil {
-							return fmt.Errorf("invalid plugin-aux-hex: %w", err)
-						}
-						if len(decoded) > bpf.SidAuxPluginRawMax {
-							return fmt.Errorf("plugin-aux-hex decodes to %d bytes, max %d",
-								len(decoded), bpf.SidAuxPluginRawMax)
-						}
-						pluginAuxRaw = decoded
-					}
-
-					pluginAuxJSON := c.String("plugin-aux-json")
-					if jsonPath := c.String("plugin-aux-json-file"); jsonPath != "" {
-						if pluginAuxJSON != "" {
-							return fmt.Errorf("--plugin-aux-json and --plugin-aux-json-file are mutually exclusive")
-						}
-						body, err := os.ReadFile(jsonPath)
-						if err != nil {
-							return fmt.Errorf("read %s: %w", jsonPath, err)
-						}
-						pluginAuxJSON = string(body)
-					}
-					if pluginAuxJSON != "" && pluginAuxRaw != nil {
-						return fmt.Errorf("--plugin-aux-hex and --plugin-aux-json* are mutually exclusive")
-					}
-					pluginAuxIndex := uint32(c.Uint("plugin-aux-index"))
-					if pluginAuxIndex != 0 && (pluginAuxRaw != nil || pluginAuxJSON != "") {
-						return fmt.Errorf("--plugin-aux-index is mutually exclusive with --plugin-aux-hex and --plugin-aux-json*")
-					}
-					var locatorRef *v1.LocatorRef
-					if name := c.String("locator-ref"); name != "" {
-						if c.String("trigger-prefix") != "" {
-							return fmt.Errorf("--locator-ref and --trigger-prefix are mutually exclusive")
-						}
-						locatorRef = &v1.LocatorRef{Name: name}
-						if c.IsSet("locator-function") {
-							raw := c.Uint("locator-function")
-							if uint64(raw) > math.MaxUint32 {
-								return fmt.Errorf("--locator-function %d exceeds uint32", raw)
-							}
-							fn := uint32(raw)
-							locatorRef.Function = &fn
-						}
-					} else if c.IsSet("locator-function") {
-						return fmt.Errorf("--locator-function requires --locator-ref")
-					}
-					if c.String("trigger-prefix") == "" && locatorRef == nil {
-						return fmt.Errorf("either --trigger-prefix or --locator-ref must be set")
-					}
-
-					sid := &v1.SidFunction{
-						Action:         action,
-						TriggerPrefix:  c.String("trigger-prefix"),
-						LocatorRef:     locatorRef,
-						SrcAddr:        c.String("src-addr"),
-						DstAddr:        c.String("dst-addr"),
-						Nexthop:        c.String("nexthop"),
-						Flavor:         flavor,
-						VrfName:        c.String("vrf-name"),
-						BdId:           uint32(c.Uint("bd-id")),
-						BridgeName:     c.String("bridge-name"),
-						Oif:            uint32(c.Uint("oif")),
-						Segments:       segments,
-						HeadendMode:    headendMode,
-						ArgsOffset:     uint32(c.Uint("args-offset")),
-						GtpV4SrcAddr:   c.String("gtp-v4-src-addr"),
-						TableId:        uint32(c.Uint("table-id")),
-						PluginAuxRaw:   pluginAuxRaw,
-						PluginAuxJson:  pluginAuxJSON,
-						PluginAuxIndex: pluginAuxIndex,
-					}
-					// IsSet, not a zero check: position 0 is a valid setting
-					// (extract from the very start of the outer IPv6 SA).
-					if c.IsSet("usid-block-len") {
-						blockLen := uint32(c.Uint("usid-block-len"))
-						sid.UsidBlockLen = &blockLen
-					}
-					if c.IsSet("csid-len") {
-						csidLen := uint32(c.Uint("csid-len"))
-						sid.CsidLen = &csidLen
-					}
-					if c.IsSet("target-block") {
-						tb := c.String("target-block")
-						sid.TargetBlock = &tb
-					}
-					if c.IsSet("gtp-v4-src-position") {
-						pos := uint32(c.Uint("gtp-v4-src-position"))
-						sid.GtpV4SrcPosition = &pos
-					}
-					if c.IsSet("iface-in") {
-						ifaceIn := uint32(c.Uint("iface-in"))
-						sid.IfaceIn = &ifaceIn
-					}
-					if c.IsSet("vlan-in") {
-						vlanIn := uint32(c.Uint("vlan-in"))
-						sid.VlanIn = &vlanIn
-					}
-					if it := c.String("inner-type"); it != "" {
-						innerType, err := resolveProxyInnerType(it)
-						if err != nil {
-							return err
-						}
-						sid.InnerType = innerType
-					}
-					if mac := c.String("service-mac"); mac != "" {
-						sid.ServiceMac = &mac
-					}
-					if c.IsSet("hop-limit-margin") {
-						margin := uint32(c.Uint("hop-limit-margin"))
-						sid.HopLimitMargin = &margin
-					}
-					if name := c.String("service-name"); name != "" {
-						sid.ServiceName = &name
-					}
-
-					resp, err := clients.Sid.SidFunctionCreate(context.Background(),
-						connect.NewRequest(&v1.SidFunctionCreateRequest{SidFunctions: []*v1.SidFunction{sid}}))
-					if err != nil {
-						return err
-					}
-					return printOperationResult(resp.Msg.Created, resp.Msg.Errors, "SID function")
-				},
+				Action: sidCreateAction,
 			},
 			{
 				Name:  "delete",
@@ -306,4 +150,185 @@ func sidFunctionCommand() *cli.Command {
 			},
 		},
 	}
+}
+
+func sidCreateAction(c *cli.Context) error {
+	clients := clientsFromContext(c)
+	action, err := resolveAction(c.String("action"))
+	if err != nil {
+		return err
+	}
+	flavor, headendMode, err := parseSidEnumFlags(c)
+	if err != nil {
+		return err
+	}
+	pluginAuxRaw, pluginAuxJSON, pluginAuxIndex, err := parseSidPluginAuxFlags(c)
+	if err != nil {
+		return err
+	}
+	locatorRef, err := parseSidLocatorRef(c)
+	if err != nil {
+		return err
+	}
+
+	sid := &v1.SidFunction{
+		Action:         action,
+		TriggerPrefix:  c.String("trigger-prefix"),
+		LocatorRef:     locatorRef,
+		SrcAddr:        c.String("src-addr"),
+		DstAddr:        c.String("dst-addr"),
+		Nexthop:        c.String("nexthop"),
+		Flavor:         flavor,
+		VrfName:        c.String("vrf-name"),
+		BdId:           uint32(c.Uint("bd-id")),
+		BridgeName:     c.String("bridge-name"),
+		Oif:            uint32(c.Uint("oif")),
+		Segments:       parseCommaSeparatedFlag(c.String("segments")),
+		HeadendMode:    headendMode,
+		ArgsOffset:     uint32(c.Uint("args-offset")),
+		GtpV4SrcAddr:   c.String("gtp-v4-src-addr"),
+		TableId:        uint32(c.Uint("table-id")),
+		PluginAuxRaw:   pluginAuxRaw,
+		PluginAuxJson:  pluginAuxJSON,
+		PluginAuxIndex: pluginAuxIndex,
+	}
+	if err := applySidOptionalFlags(c, sid); err != nil {
+		return err
+	}
+
+	resp, err := clients.Sid.SidFunctionCreate(context.Background(),
+		connect.NewRequest(&v1.SidFunctionCreateRequest{SidFunctions: []*v1.SidFunction{sid}}))
+	if err != nil {
+		return err
+	}
+	return printOperationResult(resp.Msg.Created, resp.Msg.Errors, "SID function")
+}
+
+func parseSidEnumFlags(c *cli.Context) (v1.Srv6LocalFlavor, v1.Srv6HeadendBehavior, error) {
+	var flavor v1.Srv6LocalFlavor
+	if f := c.String("flavor"); f != "" {
+		var err error
+		flavor, err = resolveFlavor(f)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	var headendMode v1.Srv6HeadendBehavior
+	if m := c.String("headend-mode"); m != "" {
+		var err error
+		headendMode, err = resolveMode(m)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	return flavor, headendMode, nil
+}
+
+func parseCommaSeparatedFlag(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts
+}
+
+func parseSidPluginAuxFlags(c *cli.Context) ([]byte, string, uint32, error) {
+	var pluginAuxRaw []byte
+	if hx := c.String("plugin-aux-hex"); hx != "" {
+		decoded, err := hex.DecodeString(hx)
+		if err != nil {
+			return nil, "", 0, fmt.Errorf("invalid plugin-aux-hex: %w", err)
+		}
+		if len(decoded) > bpf.SidAuxPluginRawMax {
+			return nil, "", 0, fmt.Errorf("plugin-aux-hex decodes to %d bytes, max %d",
+				len(decoded), bpf.SidAuxPluginRawMax)
+		}
+		pluginAuxRaw = decoded
+	}
+
+	pluginAuxJSON := c.String("plugin-aux-json")
+	if jsonPath := c.String("plugin-aux-json-file"); jsonPath != "" {
+		if pluginAuxJSON != "" {
+			return nil, "", 0, fmt.Errorf("--plugin-aux-json and --plugin-aux-json-file are mutually exclusive")
+		}
+		body, err := os.ReadFile(jsonPath)
+		if err != nil {
+			return nil, "", 0, fmt.Errorf("read %s: %w", jsonPath, err)
+		}
+		pluginAuxJSON = string(body)
+	}
+	if pluginAuxJSON != "" && pluginAuxRaw != nil {
+		return nil, "", 0, fmt.Errorf("--plugin-aux-hex and --plugin-aux-json* are mutually exclusive")
+	}
+	pluginAuxIndex := uint32(c.Uint("plugin-aux-index"))
+	if pluginAuxIndex != 0 && (pluginAuxRaw != nil || pluginAuxJSON != "") {
+		return nil, "", 0, fmt.Errorf("--plugin-aux-index is mutually exclusive with --plugin-aux-hex and --plugin-aux-json*")
+	}
+	return pluginAuxRaw, pluginAuxJSON, pluginAuxIndex, nil
+}
+
+func parseSidLocatorRef(c *cli.Context) (*v1.LocatorRef, error) {
+	name := c.String("locator-ref")
+	if name == "" {
+		if c.IsSet("locator-function") {
+			return nil, fmt.Errorf("--locator-function requires --locator-ref")
+		}
+		if c.String("trigger-prefix") == "" {
+			return nil, fmt.Errorf("either --trigger-prefix or --locator-ref must be set")
+		}
+		return nil, nil
+	}
+	if c.String("trigger-prefix") != "" {
+		return nil, fmt.Errorf("--locator-ref and --trigger-prefix are mutually exclusive")
+	}
+	locatorRef := &v1.LocatorRef{Name: name}
+	if c.IsSet("locator-function") {
+		raw := c.Uint("locator-function")
+		if uint64(raw) > math.MaxUint32 {
+			return nil, fmt.Errorf("--locator-function %d exceeds uint32", raw)
+		}
+		fn := uint32(raw)
+		locatorRef.Function = &fn
+	}
+	return locatorRef, nil
+}
+
+func optionalUint32Flag(c *cli.Context, name string) *uint32 {
+	if !c.IsSet(name) {
+		return nil
+	}
+	v := uint32(c.Uint(name))
+	return &v
+}
+
+func applySidOptionalFlags(c *cli.Context, sid *v1.SidFunction) error {
+	// IsSet, not a zero check: position 0 is a valid setting
+	// (extract from the very start of the outer IPv6 SA).
+	sid.UsidBlockLen = optionalUint32Flag(c, "usid-block-len")
+	sid.CsidLen = optionalUint32Flag(c, "csid-len")
+	if c.IsSet("target-block") {
+		tb := c.String("target-block")
+		sid.TargetBlock = &tb
+	}
+	sid.GtpV4SrcPosition = optionalUint32Flag(c, "gtp-v4-src-position")
+	sid.IfaceIn = optionalUint32Flag(c, "iface-in")
+	sid.VlanIn = optionalUint32Flag(c, "vlan-in")
+	if it := c.String("inner-type"); it != "" {
+		innerType, err := resolveProxyInnerType(it)
+		if err != nil {
+			return err
+		}
+		sid.InnerType = innerType
+	}
+	if mac := c.String("service-mac"); mac != "" {
+		sid.ServiceMac = &mac
+	}
+	sid.HopLimitMargin = optionalUint32Flag(c, "hop-limit-margin")
+	if name := c.String("service-name"); name != "" {
+		sid.ServiceName = &name
+	}
+	return nil
 }

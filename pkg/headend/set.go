@@ -159,6 +159,128 @@ type familySet struct {
 	current map[ID]struct{}
 }
 
+func prepareFamilySets(ops MapOps, owner bpf.OwnerTag, sets []familySet, quota int) error {
+	var present [2]bool
+	total := 0
+	for i := range sets {
+		x := &sets[i]
+		if x.af != AFv4 && x.af != AFv6 {
+			return fmt.Errorf("invalid headend family %d", x.af)
+		}
+		present[x.af] = true
+		x.byID = make(map[ID]*bpf.HeadendEntry, len(x.desired))
+		for _, d := range x.desired {
+			prefix, err := canonicalPrefix(x.af, d.TriggerPrefix)
+			if err != nil {
+				return err
+			}
+			if d.Entry == nil {
+				return fmt.Errorf("apply %s set: nil entry for %q", x.af, d.TriggerPrefix)
+			}
+			key := ID{VRF: d.VRF, Prefix: prefix}
+			if key.VRF != vrf.GlobalVRFID && !holdsVRFs(ops) {
+				return fmt.Errorf("apply %s set: %s: %w", x.af, key, ErrGlobalVRFOnly)
+			}
+			if _, dup := x.byID[key]; dup {
+				return fmt.Errorf("apply %s set: %q declared twice", x.af, key)
+			}
+			x.byID[key] = d.Entry
+			x.keys = append(x.keys, key)
+		}
+		sortIDs(x.keys)
+		total += len(x.keys)
+	}
+	if quota < 0 {
+		return nil
+	}
+	for _, af := range []Family{AFv4, AFv6} {
+		if !present[af] {
+			held, err := ownedIDs(ops, owner, af)
+			if err != nil {
+				return err
+			}
+			total += len(held)
+		}
+	}
+	if total > quota {
+		return &ownership.QuotaError{What: "headend entries", Declared: total, Quota: quota}
+	}
+	return nil
+}
+
+func checkSetOwnership(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet) error {
+	for _, x := range sets {
+		for _, key := range x.keys {
+			if leases != nil {
+				if holder, held := leases.HolderOf(x.af.leaseKind(), leaseKey(key)); held && holder != owner {
+					return &ownership.LeaseError{Kind: x.af.leaseKind(), Key: leaseKey(key), Holder: holder}
+				}
+			}
+			holder, found, err := getOwner(ops, x.af, key)
+			if err != nil {
+				return fmt.Errorf("read %s owner of %q: %w", x.af, key, err)
+			}
+			if found && holder != owner {
+				return ownerConflict(x.af, key, holder, owner)
+			}
+		}
+	}
+	return nil
+}
+
+func pruneStaleHeadends(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet, res *Result) error {
+	for _, x := range sets {
+		var stale []ID
+		for key := range x.current {
+			if _, keep := x.byID[key]; !keep {
+				stale = append(stale, key)
+			}
+		}
+		sortIDs(stale)
+		for _, key := range stale {
+			if err := deleteHeadend(ops, x.af, key, owner); err != nil {
+				for _, pending := range sets {
+					releaseUnwritten(leases, pending.af, pending.keys, pending.current, owner)
+				}
+				return fmt.Errorf("apply %s set: prune %q: %w", x.af, key, err)
+			}
+			if leases != nil {
+				leases.Release(x.af.leaseKind(), leaseKey(key), owner)
+			}
+			res.Pruned++
+		}
+		n, err := pruneUnlisted(ops, x.af, owner)
+		res.Pruned += n
+		if err != nil {
+			for _, pending := range sets {
+				releaseUnwritten(leases, pending.af, pending.keys, pending.current, owner)
+			}
+			return fmt.Errorf("apply %s set: %w", x.af, err)
+		}
+	}
+	return nil
+}
+
+func writeDesiredHeadends(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet, res *Result) error {
+	for i, x := range sets {
+		for j, key := range x.keys {
+			if err := createHeadend(ops, x.af, key, x.byID[key], owner); err != nil {
+				releaseUnwritten(leases, x.af, x.keys[j:], x.current, owner)
+				for _, pending := range sets[i+1:] {
+					releaseUnwritten(leases, pending.af, pending.keys, pending.current, owner)
+				}
+				return fmt.Errorf("apply %s set: write %q: %w", x.af, key, err)
+			}
+			if _, existed := x.current[key]; existed {
+				res.Updated++
+			} else {
+				res.Created++
+			}
+		}
+	}
+	return nil
+}
+
 // applySets reserves every declared key before pruning either family. A
 // single-family caller still counts retained keys in the other family.
 func applySets(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet, quota int) (Result, error) {
@@ -169,67 +291,11 @@ func applySets(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []
 	if ops == nil {
 		return res, errors.New("apply headend set: nil map ops")
 	}
-	var present [2]bool
-	total := 0
-	for i := range sets {
-		x := &sets[i]
-		if x.af != AFv4 && x.af != AFv6 {
-			return res, fmt.Errorf("invalid headend family %d", x.af)
-		}
-		present[x.af] = true
-		x.byID = make(map[ID]*bpf.HeadendEntry, len(x.desired))
-		for _, d := range x.desired {
-			prefix, err := canonicalPrefix(x.af, d.TriggerPrefix)
-			if err != nil {
-				return res, err
-			}
-			if d.Entry == nil {
-				return res, fmt.Errorf("apply %s set: nil entry for %q", x.af, d.TriggerPrefix)
-			}
-			key := ID{VRF: d.VRF, Prefix: prefix}
-			if key.VRF != vrf.GlobalVRFID && !holdsVRFs(ops) {
-				return res, fmt.Errorf("apply %s set: %s: %w", x.af, key, ErrGlobalVRFOnly)
-			}
-			if _, dup := x.byID[key]; dup {
-				return res, fmt.Errorf("apply %s set: %q declared twice", x.af, key)
-			}
-			x.byID[key] = d.Entry
-			x.keys = append(x.keys, key)
-		}
-		sortIDs(x.keys)
-		total += len(x.keys)
+	if err := prepareFamilySets(ops, owner, sets, quota); err != nil {
+		return res, err
 	}
-	if quota >= 0 {
-		for _, af := range []Family{AFv4, AFv6} {
-			if !present[af] {
-				held, err := ownedIDs(ops, owner, af)
-				if err != nil {
-					return res, err
-				}
-				total += len(held)
-			}
-		}
-		if total > quota {
-			return res, &ownership.QuotaError{What: "headend entries", Declared: total, Quota: quota}
-		}
-	}
-	// Persisted owners survive restart, and direct operator writes do not
-	// take leases. Check both before reserving or deleting any working key.
-	for _, x := range sets {
-		for _, key := range x.keys {
-			if leases != nil {
-				if holder, held := leases.HolderOf(x.af.leaseKind(), leaseKey(key)); held && holder != owner {
-					return res, &ownership.LeaseError{Kind: x.af.leaseKind(), Key: leaseKey(key), Holder: holder}
-				}
-			}
-			holder, found, err := getOwner(ops, x.af, key)
-			if err != nil {
-				return res, fmt.Errorf("read %s owner of %q: %w", x.af, key, err)
-			}
-			if found && holder != owner {
-				return res, ownerConflict(x.af, key, holder, owner)
-			}
-		}
+	if err := checkSetOwnership(ops, leases, owner, sets); err != nil {
+		return res, err
 	}
 	rollback := func() {
 		for _, x := range sets {
@@ -254,50 +320,11 @@ func applySets(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []
 			return res, err
 		}
 	}
-	for _, x := range sets {
-		var stale []ID
-		for key := range x.current {
-			if _, keep := x.byID[key]; !keep {
-				stale = append(stale, key)
-			}
-		}
-		sortIDs(stale)
-		for _, key := range stale {
-			if err := deleteHeadend(ops, x.af, key, owner); err != nil {
-				for _, pending := range sets {
-					releaseUnwritten(leases, pending.af, pending.keys, pending.current, owner)
-				}
-				return res, fmt.Errorf("apply %s set: prune %q: %w", x.af, key, err)
-			}
-			if leases != nil {
-				leases.Release(x.af.leaseKind(), leaseKey(key), owner)
-			}
-			res.Pruned++
-		}
-		n, err := pruneUnlisted(ops, x.af, owner)
-		res.Pruned += n
-		if err != nil {
-			for _, pending := range sets {
-				releaseUnwritten(leases, pending.af, pending.keys, pending.current, owner)
-			}
-			return res, fmt.Errorf("apply %s set: %w", x.af, err)
-		}
+	if err := pruneStaleHeadends(ops, leases, owner, sets, &res); err != nil {
+		return res, err
 	}
-	for i, x := range sets {
-		for j, key := range x.keys {
-			if err := createHeadend(ops, x.af, key, x.byID[key], owner); err != nil {
-				releaseUnwritten(leases, x.af, x.keys[j:], x.current, owner)
-				for _, pending := range sets[i+1:] {
-					releaseUnwritten(leases, pending.af, pending.keys, pending.current, owner)
-				}
-				return res, fmt.Errorf("apply %s set: write %q: %w", x.af, key, err)
-			}
-			if _, existed := x.current[key]; existed {
-				res.Updated++
-			} else {
-				res.Created++
-			}
-		}
+	if err := writeDesiredHeadends(ops, leases, owner, sets, &res); err != nil {
+		return res, err
 	}
 	return res, nil
 }

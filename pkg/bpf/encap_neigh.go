@@ -773,6 +773,61 @@ func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink
 // owned ones no destination uses, reading each device's neighbours once. On
 // the devices in relink, whose carrier came back, it marks the unresolved
 // managed entries managed again (remarkAfterCarrier).
+func (k *EncapNeighKeeper) dumpDeviceNeighbours(byDev map[neighGroup][]NeighTarget) (map[neighGroup]map[string]netlink.Neigh, []error) {
+	dumps := map[neighGroup]map[string]netlink.Neigh{}
+	var errs []error
+	for g := range byDev {
+		neighs, err := k.neigh.list(g.ifindex, g.family)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("list the neighbours of %d: %w", g.ifindex, err))
+			continue
+		}
+		m := make(map[string]netlink.Neigh, len(neighs))
+		for _, n := range neighs {
+			m[n.IP.String()] = n
+		}
+		dumps[g] = m
+	}
+	return dumps, errs
+}
+
+func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
+	ts []NeighTarget,
+	dump map[string]netlink.Neigh,
+	relink map[uint32]struct{},
+) []error {
+	var errs []error
+	for _, t := range ts {
+		key := t.key()
+		n, exists := dump[t.IP.String()]
+		if exists && neighStatic(n) {
+			continue
+		}
+		if exists && neighManaged(n) {
+			if _, up := relink[t.Ifindex]; up && remarkAfterCarrier(n) {
+				if err := k.neigh.setManaged(t.Ifindex, t.IP); err != nil {
+					k.logger.Debug("cannot re-probe an encapsulation next hop after its carrier came back",
+						zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP), zap.Error(err))
+				}
+			}
+			continue
+		}
+		if err := k.neigh.setManaged(t.Ifindex, t.IP); err != nil {
+			k.warnOnce("keep "+key, "cannot keep an encapsulation next hop resolved", err,
+				zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
+			errs = append(errs, err)
+			continue
+		}
+		delete(k.warned, "keep "+key)
+		if _, mine := k.owned[key]; !mine {
+			k.logger.Info("keeping an encapsulation next hop resolved",
+				zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
+		}
+		k.owned[key] = t
+	}
+	return errs
+}
+
 func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
 	wanted := map[string]NeighTarget{}
 	for _, ts := range k.dests {
@@ -799,58 +854,14 @@ func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
 			}
 		}
 	}
-	dumps := map[neighGroup]map[string]netlink.Neigh{}
-	var errs []error
-	for g := range byDev {
-		neighs, err := k.neigh.list(g.ifindex, g.family)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("list the neighbours of %d: %w", g.ifindex, err))
-			continue
-		}
-		m := make(map[string]netlink.Neigh, len(neighs))
-		for _, n := range neighs {
-			m[n.IP.String()] = n
-		}
-		dumps[g] = m
-	}
+	dumps, errs := k.dumpDeviceNeighbours(byDev)
 	for g, ts := range byDev {
 		dump, ok := dumps[g]
 		if !ok {
 			continue
 		}
-		for _, t := range ts {
-			key := t.key()
-			n, exists := dump[t.IP.String()]
-			if exists && neighStatic(n) {
-				continue
-			}
-			if exists && neighManaged(n) {
-				// Already managed, by this keeper or someone else.
-				if _, up := relink[t.Ifindex]; up && remarkAfterCarrier(n) {
-					if err := k.neigh.setManaged(t.Ifindex, t.IP); err != nil {
-						k.logger.Debug("cannot re-probe an encapsulation next hop after its carrier came back",
-							zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP), zap.Error(err))
-					}
-				}
-				continue
-			}
-			if err := k.neigh.setManaged(t.Ifindex, t.IP); err != nil {
-				k.warnOnce("keep "+key, "cannot keep an encapsulation next hop resolved", err,
-					zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
-				errs = append(errs, err)
-				continue
-			}
-			delete(k.warned, "keep "+key)
-			if _, mine := k.owned[key]; !mine {
-				k.logger.Info("keeping an encapsulation next hop resolved",
-					zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
-			}
-			k.owned[key] = t
-		}
+		errs = append(errs, k.ensureGroupNeighboursLocked(ts, dump, relink)...)
 	}
-	// Ownership ends only when the entry is gone or is no longer the
-	// keeper's to remove; a release whose dump or delete failed stays owned
-	// and is retried by a later pass.
 	usedBy := map[string][]netip.Addr{}
 	for d, ts := range k.dropped {
 		for _, t := range ts {
@@ -1086,10 +1097,87 @@ func (c carrierState) cameUp(u netlink.LinkUpdate) bool {
 // One that comes back resyncs what its events cover: the set is re-resolved
 // (routes), every kept entry is checked (neighbours), or every device up
 // with its carrier counts as having got it back (links).
+func (k *EncapNeighKeeper) handleNeighUpdate(u netlink.NeighUpdate, rearm map[int32]time.Time, pending func()) {
+	switch {
+	case u.Type == unix.RTM_DELNEIGH && k.keepsNeigh(u.LinkIndex, u.IP):
+		k.setFlag(false, true)
+		pending()
+	case u.Type == unix.RTM_NEWNEIGH && u.State == netlink.NUD_FAILED:
+		dev := int32(u.LinkIndex)
+		if until, ok := rearm[dev]; ok && time.Now().Before(until) && k.keepsNeigh(u.LinkIndex, u.IP) {
+			delete(rearm, dev)
+			k.carrierUp(uint32(dev))
+			pending()
+		}
+	}
+}
+
+func (k *EncapNeighKeeper) handleLinkUpdate(u netlink.LinkUpdate, carrier carrierState, rearm map[int32]time.Time, pending func()) {
+	if carrier.cameUp(u) && k.hasNexthopsOn(int(u.Index)) {
+		k.carrierUp(uint32(u.Index))
+		pending()
+		rearm[u.Index] = time.Now().Add(encapNeighCarrierWindow)
+	} else if !carrier[u.Index] {
+		delete(rearm, u.Index) // down again, or gone
+	}
+}
+
+func watchChannels(routes *routeSub, neighs *neighSub, links *linkSub) (<-chan netlink.RouteUpdate, <-chan struct{}, <-chan netlink.NeighUpdate, <-chan netlink.LinkUpdate) {
+	var (
+		routesC   <-chan netlink.RouteUpdate
+		nexthopsC <-chan struct{}
+		neighsC   <-chan netlink.NeighUpdate
+		linksC    <-chan netlink.LinkUpdate
+	)
+	if routes != nil {
+		routesC, nexthopsC = routes.routes, routes.nexthops
+	}
+	if neighs != nil {
+		neighsC = neighs.updates
+	}
+	if links != nil {
+		linksC = links.updates
+	}
+	return routesC, nexthopsC, neighsC, linksC
+}
+
+func (k *EncapNeighKeeper) retryRouteSub(reroute func()) (*routeSub, <-chan time.Time) {
+	sub, err := k.subRoutes()
+	if err != nil {
+		return nil, time.After(k.routeSt.Failed(err))
+	}
+	k.routeSt.Restored()
+	reroute()
+	return sub, nil
+}
+
+func (k *EncapNeighKeeper) retryNeighSub(pending func()) (*neighSub, <-chan time.Time) {
+	sub, err := k.subNeighs()
+	if err != nil {
+		return nil, time.After(k.neighSt.Failed(err))
+	}
+	k.neighSt.Restored()
+	k.setFlag(false, true)
+	pending()
+	return sub, nil
+}
+
+func (k *EncapNeighKeeper) retryLinkSub(rearm map[int32]time.Time, pending func()) (*linkSub, carrierState, <-chan time.Time) {
+	sub, err := k.subLinks()
+	if err != nil {
+		return nil, nil, time.After(k.linkSt.Failed(err))
+	}
+	k.linkSt.Restored()
+	carrier := carrierState{}
+	clear(rearm)
+	if k.resyncCarrier(carrier, rearm) {
+		pending()
+	}
+	return sub, carrier, nil
+}
+
 func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *neighSub, links *linkSub) {
 	defer func() {
-		// The subscriptions' readers block on a full channel; drained, they
-		// see the closed socket and end.
 		if routes != nil {
 			close(routes.done)
 			go drain(routes.routes)
@@ -1104,8 +1192,6 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 		}
 	}()
 	carrier := carrierState{}
-	// rearm holds, per device whose carrier came back, until when the first
-	// failure of a kept entry on it asks for one more mark.
 	rearm := map[int32]time.Time{}
 	resweep := time.NewTicker(k.resweep)
 	defer resweep.Stop()
@@ -1122,8 +1208,6 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 		k.setFlag(true, false)
 		pending()
 	}
-	// While a subscription is down its channels are nil, which a select
-	// never picks, and its retry channel fires for the next attempt.
 	var routeRetry, neighRetry, linkRetry <-chan time.Time
 	routesDown := func() {
 		close(routes.done)
@@ -1132,21 +1216,7 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 		routeRetry = time.After(k.routeSt.Ended())
 	}
 	for {
-		var (
-			routesC   <-chan netlink.RouteUpdate
-			nexthopsC <-chan struct{}
-			neighsC   <-chan netlink.NeighUpdate
-			linksC    <-chan netlink.LinkUpdate
-		)
-		if routes != nil {
-			routesC, nexthopsC = routes.routes, routes.nexthops
-		}
-		if neighs != nil {
-			neighsC = neighs.updates
-		}
-		if links != nil {
-			linksC = links.updates
-		}
+		routesC, nexthopsC, neighsC, linksC := watchChannels(routes, neighs, links)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -1164,15 +1234,7 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 			}
 			reroute()
 		case <-routeRetry:
-			routeRetry = nil
-			sub, err := k.subRoutes()
-			if err != nil {
-				routeRetry = time.After(k.routeSt.Failed(err))
-				continue
-			}
-			routes = sub
-			k.routeSt.Restored()
-			reroute()
+			routes, routeRetry = k.retryRouteSub(reroute)
 		case u, ok := <-neighsC:
 			if !ok {
 				close(neighs.done)
@@ -1180,29 +1242,9 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 				neighRetry = time.After(k.neighSt.Ended())
 				continue
 			}
-			switch {
-			case u.Type == unix.RTM_DELNEIGH && k.keepsNeigh(u.LinkIndex, u.IP):
-				k.setFlag(false, true)
-				pending()
-			case u.Type == unix.RTM_NEWNEIGH && u.State == netlink.NUD_FAILED:
-				dev := int32(u.LinkIndex)
-				if until, ok := rearm[dev]; ok && time.Now().Before(until) && k.keepsNeigh(u.LinkIndex, u.IP) {
-					delete(rearm, dev)
-					k.carrierUp(uint32(dev))
-					pending()
-				}
-			}
+			k.handleNeighUpdate(u, rearm, pending)
 		case <-neighRetry:
-			neighRetry = nil
-			sub, err := k.subNeighs()
-			if err != nil {
-				neighRetry = time.After(k.neighSt.Failed(err))
-				continue
-			}
-			neighs = sub
-			k.neighSt.Restored()
-			k.setFlag(false, true)
-			pending()
+			neighs, neighRetry = k.retryNeighSub(pending)
 		case u, ok := <-linksC:
 			if !ok {
 				close(links.done)
@@ -1210,29 +1252,12 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 				linkRetry = time.After(k.linkSt.Ended())
 				continue
 			}
-			if carrier.cameUp(u) && k.hasNexthopsOn(int(u.Index)) {
-				k.carrierUp(uint32(u.Index))
-				pending()
-				rearm[u.Index] = time.Now().Add(encapNeighCarrierWindow)
-			} else if !carrier[u.Index] {
-				delete(rearm, u.Index) // down again, or gone
-			}
+			k.handleLinkUpdate(u, carrier, rearm, pending)
 		case <-linkRetry:
-			linkRetry = nil
-			sub, err := k.subLinks()
-			if err != nil {
-				linkRetry = time.After(k.linkSt.Failed(err))
-				continue
-			}
-			links = sub
-			k.linkSt.Restored()
-			// The event of a carrier that came back while the subscription
-			// was down is lost: every device up with its carrier now counts
-			// as having got it back.
-			carrier = carrierState{}
-			clear(rearm)
-			if k.resyncCarrier(carrier, rearm) {
-				pending()
+			var nextCarrier carrierState
+			links, nextCarrier, linkRetry = k.retryLinkSub(rearm, pending)
+			if nextCarrier != nil {
+				carrier = nextCarrier
 			}
 		case <-k.wake:
 			pending()

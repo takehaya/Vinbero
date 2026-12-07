@@ -109,6 +109,79 @@ func (v *View) incomplete(sequence uint64, reason string) cplane.EventResult {
 	return cplane.EventResult{Sequence: sequence, Disposition: cplane.InputIncomplete, Reason: reason}
 }
 
+func (v *View) collectAllowedContexts(raw []string, family string) ([]string, bool) {
+	contexts := make([]string, 0, len(raw))
+	seen := map[string]bool{}
+	for _, ctx := range raw {
+		if !v.Allows(ctx, family) {
+			return nil, false
+		}
+		if !seen[ctx] {
+			contexts = append(contexts, ctx)
+			seen[ctx] = true
+		}
+	}
+	return contexts, true
+}
+
+func routeStoredSize(k cplane.BGPPathKey, r cplane.Route, contexts []string) int {
+	size := len(k.Codec) + len(k.Destination) + len(k.Peer) + len(r.BGPPath.NLRI) + 128
+	for _, a := range r.BGPPath.Attributes {
+		size += len(a) + 24
+	}
+	for _, ctx := range contexts {
+		size += len(ctx) + 16
+	}
+	return size
+}
+
+func (v *View) applyRouteEvent(ev cplane.Event) (cplane.EventResult, bool) {
+	if v.status.Issue != "" {
+		return cplane.EventResult{}, false
+	}
+	r := ev.Route
+	k, ok := r.BGPKey()
+	if !ok {
+		return v.incomplete(ev.Sequence, "routes: input has no usable identity"), true
+	}
+	previousOrdering := v.ordered
+	old, held := v.paths[k]
+	if held {
+		v.bytes -= old.bytes
+		delete(v.paths, k)
+		v.ordered = nil
+	}
+	v.status.Revision++
+	if r.Withdraw || len(r.Contexts) == 0 {
+		return cplane.EventResult{}, false
+	}
+	contexts, valid := v.collectAllowedContexts(r.Contexts, r.Family)
+	if !valid {
+		return v.incomplete(ev.Sequence, "routes: input names an ungranted context or family"), true
+	}
+	path, err := gobgppath.Decode(r)
+	if err != nil {
+		return cplane.EventResult{Sequence: ev.Sequence, Disposition: cplane.Quarantine, Reason: err.Error()}, true
+	}
+	size := routeStoredSize(k, r, contexts)
+	if len(v.paths) >= v.limits.MaxPaths || size > v.limits.MaxBytes-v.bytes {
+		return v.incomplete(ev.Sequence, "routes: input budget exceeded"), true
+	}
+	sort.Strings(contexts)
+	if !held {
+		old = new(stored)
+	}
+	// Reuse the slot only after acceptance: failures leave the old key absent.
+	*old = stored{Entry{k, r.Family, contexts, path}, size}
+	v.paths[k] = old
+	v.ordered = nil
+	if held {
+		v.ordered = previousOrdering
+	}
+	v.bytes += size
+	return cplane.EventResult{}, false
+}
+
 // Update removes the previous key before decoding or accepting its replacement.
 // Only a new, complete BGP replay recovers an incomplete view.
 func (v *View) Update(events []cplane.Event) []cplane.EventResult {
@@ -129,71 +202,9 @@ func (v *View) Update(events []cplane.Event) []cplane.EventResult {
 				v.status.Revision++
 			}
 		case cplane.EventRoute:
-			if v.status.Issue != "" {
-				continue
+			if res, has := v.applyRouteEvent(ev); has {
+				results = append(results, res)
 			}
-			r := ev.Route
-			k, ok := r.BGPKey()
-			if !ok {
-				results = append(results, v.incomplete(ev.Sequence, "routes: input has no usable identity"))
-				continue
-			}
-			previousOrdering := v.ordered
-			old, held := v.paths[k]
-			if held {
-				v.bytes -= old.bytes
-				delete(v.paths, k)
-				v.ordered = nil
-			}
-			v.status.Revision++
-			if r.Withdraw || len(r.Contexts) == 0 {
-				continue
-			}
-			valid := true
-			contexts := make([]string, 0, len(r.Contexts))
-			seen := map[string]bool{}
-			for _, ctx := range r.Contexts {
-				if !v.Allows(ctx, r.Family) {
-					valid = false
-					break
-				}
-				if !seen[ctx] {
-					contexts = append(contexts, ctx)
-					seen[ctx] = true
-				}
-			}
-			if !valid {
-				results = append(results, v.incomplete(ev.Sequence, "routes: input names an ungranted context or family"))
-				continue
-			}
-			path, err := gobgppath.Decode(r)
-			if err != nil {
-				results = append(results, cplane.EventResult{Sequence: ev.Sequence, Disposition: cplane.Quarantine, Reason: err.Error()})
-				continue
-			}
-			size := len(k.Codec) + len(k.Destination) + len(k.Peer) + len(r.BGPPath.NLRI) + 128
-			for _, a := range r.BGPPath.Attributes {
-				size += len(a) + 24
-			}
-			for _, ctx := range contexts {
-				size += len(ctx) + 16
-			}
-			if len(v.paths) >= v.limits.MaxPaths || size > v.limits.MaxBytes-v.bytes {
-				results = append(results, v.incomplete(ev.Sequence, "routes: input budget exceeded"))
-				continue
-			}
-			sort.Strings(contexts)
-			if !held {
-				old = new(stored)
-			}
-			// Reuse the slot only after acceptance: failures leave the old key absent.
-			*old = stored{Entry{k, r.Family, contexts, path}, size}
-			v.paths[k] = old
-			v.ordered = nil
-			if held {
-				v.ordered = previousOrdering
-			}
-			v.bytes += size
 		}
 	}
 	return results

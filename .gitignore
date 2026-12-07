@@ -221,3 +221,6 @@ examples/interop-clab/scenarios/*/clab-*/
 # benchmark run artifacts
 /benchmark/results/
 /bench/results/
+
+# cccc results cache
+.cccc.cache

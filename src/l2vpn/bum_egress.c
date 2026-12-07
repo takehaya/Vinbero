@@ -136,6 +136,19 @@ static __always_inline bool bum_is_local_ac(__u16 bd_id, __u32 ifindex)
     return flood && bpf_map_lookup_elem(flood, &ifindex) != NULL;
 }
 
+static __always_inline struct bum_plan_uplink *bum_find_plan_uplink(
+    struct bum_plan *plan,
+    __u32 egress_if)
+{
+    for (__u32 u = 0; u < BUM_PLAN_MAX_UPLINKS; u++) {
+        if (u >= plan->n_uplinks)
+            break;
+        if (plan->up[u].ifindex == egress_if)
+            return &plan->up[u];
+    }
+    return NULL;
+}
+
 static __noinline int bum_remote_egress_body(struct xdp_md *ctx, __u64 seq, __u32 ingress_if, __u32 egress_if)
 {
     void *data = (void *)(long)ctx->data;
@@ -154,15 +167,7 @@ static __noinline int bum_remote_egress_body(struct xdp_md *ctx, __u64 seq, __u3
         return XDP_DROP;
     }
 
-    struct bum_plan_uplink *up = NULL;
-    for (__u32 u = 0; u < BUM_PLAN_MAX_UPLINKS; u++) {
-        if (u >= plan->n_uplinks)
-            break;
-        if (plan->up[u].ifindex == egress_if) {
-            up = &plan->up[u];
-            break;
-        }
-    }
+    struct bum_plan_uplink *up = bum_find_plan_uplink(plan, egress_if);
     // The devmap holds one entry per peer behind the uplink, plus the
     // device's local AC entry when it is an AC of the BD too; the plan
     // lists fewer slots when split horizon or flood_exclude removed some.

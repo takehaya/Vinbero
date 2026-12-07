@@ -1,0 +1,17 @@
+# Cognitive and Cyclomatic Complexity configuration
+# https://github.com/moznion/cccc
+
+languages = ["go", "c"]
+exclude = [
+  ".claude/**",
+  "api/**",
+  "bench/**",
+  "**/*_bpfeb.go",
+  "**/*_bpfel.go",
+  "**/*_test.go",
+]
+
+max-cognitive = 30
+max-cyclomatic = 30
+format = "simple"
+cache = true
