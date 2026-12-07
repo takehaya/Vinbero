@@ -337,6 +337,18 @@ func (h *Harness) LastDeclaration() (Declaration, bool) {
 	return all[len(all)-1], true
 }
 
+// MemoryStats reports the running instance's linear memory, in 64 KiB
+// pages, as of its last call. Linear memory never shrinks, so Pages is the
+// instance's high-water mark; a plugin that holds more state as routes
+// arrive can be checked against the limit it will run under. Restart
+// starts a new instance, whose figure starts again from its initial size.
+func (h *Harness) MemoryStats() wasm.MemoryStats {
+	h.mu.Lock()
+	inst := h.inst
+	h.mu.Unlock()
+	return inst.MemoryStats()
+}
+
 // Logs returns the lines the plugin wrote through the log host function.
 func (h *Harness) Logs() []string { return h.ops.logLines() }
 

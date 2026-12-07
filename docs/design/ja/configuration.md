@@ -181,6 +181,34 @@ settings:
     max_segments: 10
 ```
 
+### `settings.cplane_plugins.*`
+
+control-plane plugin ([cplane-plugin.md](cplane-plugin.md)) の保存先と、1 つの plugin が持てる量 (quota) と実行に使える量 (limits) を決めます。`0` または省略で既定値になります。
+
+| キー | デフォルト | 説明 |
+|---|---|---|
+| `enabled` | `true` | 登録を `path` に保存し、daemon の再起動後に戻す。`false` でも登録と実行はできる |
+| `native_enabled` | `true` | daemon に組み込んだ native controller の登録を許す |
+| `path` | `/var/lib/vinbero/cplane-plugins` | 登録の保存先 |
+| `quotas.max_headend_entries` | `4096` | 1 plugin が持てる headend の key (v4 と v6 の合計)。負の値で無制限 |
+| `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限 |
+| `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限 |
+| `limits.max_module_bytes` | `16777216` (16 MiB) | 読み込む WASM module の大きさの上限 |
+| `limits.max_memory_pages` | `256` (16 MiB) | WASM の linear memory の上限。単位は 64 KiB の page |
+| `limits.call_timeout_ms` | `2000` | guest を 1 回呼ぶときの時間の上限。超えると instance を作り直す |
+| `limits.max_buffer_bytes` | `4194304` (4 MiB) | 1 回の event batch や返り値の大きさの上限 |
+
+```yaml
+settings:
+  cplane_plugins:
+    limits:
+      max_memory_pages: 1024   # 64 MiB
+```
+
+`limits` は登録の時点の値を登録と一緒に保存します。再起動後の restore は保存した値を使うので、設定を変えた値はその後に登録した plugin に効きます。登録済みの plugin に当てるには登録し直します。設定で指定しなかった項目は保存せず、その時点の設定か既定値を使います。native controller は `max_module_bytes` と `max_memory_pages` の対象外で、`call_timeout_ms` は host の関数を呼んだときと処理が戻ったときに確かめるだけです (実行中の処理は止めません)。
+
+WASM の plugin が使っている memory は `vinbero plugin cplane stats` の `MEM_PAGES` に `現在/最大/上限` の page 数で出ます ([cplane-plugin.md](cplane-plugin.md#運用))。
+
 ### `vrfs.*`
 
 VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md) を参照)。runtime の変更は `vbctl vrf` / `VrfService` で行い、この section は加算的です。entry を消しても作成済みの kernel device は消えません (削除は明示的な `vbctl vrf delete`)。

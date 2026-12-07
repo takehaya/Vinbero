@@ -1411,6 +1411,10 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 		return
 	}
 	old := p.inst
+	// The failed instance's memory figure outlives it: an instance lost to
+	// running out of memory is the one an operator most needs to see. It is
+	// kept before the swap so no stats read sees the peak go down.
+	p.counters.retired(instanceMemory(old))
 	p.inst = inst
 	p.worker.handler = inst.HandleEvents
 	m.mu.Unlock()
