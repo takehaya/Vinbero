@@ -125,6 +125,10 @@ burst and still be running after it. If not, the checks that read it fail
 and say that the capture was not running, rather than reporting a lost
 packet.
 
+When a CI step fails, `diagnostics.sh` prints the full vinberod log and the
+vbctl and ip state of mup-gw, mup-pe and mup-c, and the tool check,
+`/tmp/apk.log` and `resolv.conf` of gnb and dn.
+
 ## Run
 
 ```bash

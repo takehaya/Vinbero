@@ -47,3 +47,5 @@ make all SCENARIO=ecmp-2site
 ```
 
 Docker、containerlab、sudo が必要です。ホスト kernel に `vrf` モジュールが要ります (`modprobe vrf`)。デプロイ済みのラボに対しては `make test SCENARIO=ecmp-2site` で assert だけ再実行できます。
+
+CI の step が失敗すると、`diagnostics.sh` が pe-tokyo の vinberod の log 全体と ECMP group・prober の状態、pe-osaka-a と pe-osaka-b の BGP・SRv6 の状態と `frr.log`、全ノードのアドレス・経路・neighbour を出力します。

@@ -46,11 +46,27 @@ header.
    far bridge — BGP-learned RT2 actually drives the L2 forwarding path.
 3. **BUM flood.** The customer hosts carry no static ARP: the ARP broadcast is
    flooded over the EVPN toward each peer's End.DT2M SID and resolved
-   dynamically, after which unicast follows over RT2.
+   dynamically, after which unicast follows over RT2. To see the flood
+   itself, ce-tokyo drops its entry for ce-osaka with busybox `ip neigh flush`
+   right before each of three pings, so each ping starts with a broadcast ARP
+   request, and core must capture one encapsulated toward pe-osaka's End.DT2M
+   SID. The capture must have opened before the pings and still be running
+   after them.
 4. **Binding and locator across a restart.** pe-osaka's `vbctl vrf-bgp bind`
    and `vbctl locator create` are not repeated after its vinberod restarts:
    the binding and LOC1 (the source locator) come back from the state file,
    and pe-tokyo's RT2 installs ce-tokyo's MAC into bd 100 again.
+
+`test.sh` first checks that core has tcpdump, which the captures on the core
+links run with. core fetches it with `apk add` at boot, retried up to five
+times, with the output kept in `/tmp/apk.log`. If it is still missing, core's
+start script ends with an error, but containerlab goes on with the deploy, so
+the test fails at this check and prints core's `/tmp/apk.log`. The test
+itself installs nothing.
+
+When a CI step fails, `diagnostics.sh` prints the full vinberod log and the
+vbctl, ip and bridge state of both PEs, core's tool check, `/tmp/apk.log` and
+`resolv.conf`, and the addresses, routes and neighbours of every node.
 
 ## Scope
 

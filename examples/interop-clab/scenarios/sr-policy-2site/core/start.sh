@@ -17,8 +17,13 @@ set -u
 # busybox `ip` cannot program seg6local, and this scenario makes `core` an
 # SRv6 waypoint (an End segment in the SR Policy), so install the full
 # iproute2 (and tcpdump for the chain assertion). The containerlab nodes
-# have outbound network during deploy.
-apk add --no-cache iproute2 tcpdump >/dev/null 2>&1 || true
+# have outbound network during deploy. A failed fetch is retried, and the
+# output is kept in /tmp/apk.log for test.sh to show.
+for i in 1 2 3 4 5; do
+    apk add --no-cache iproute2 tcpdump >>/tmp/apk.log 2>&1 && break
+    echo "[start.sh] apk add attempt $i failed" >>/tmp/apk.log
+    [ "$i" -lt 5 ] && sleep $((i * 2))
+done
 
 # --- interface addressing --------------------------------------------------
 ip link set eth1 up
@@ -63,5 +68,17 @@ ip -6 route replace fd00:300:0:ee::1/128 encap seg6local action End dev eth2
 # is forwarded immediately rather than queued behind NDP resolution.
 ping6 -c 1 -W 2 2001:db8:1::1 >/dev/null 2>&1 || true
 ping6 -c 1 -W 2 2001:db8:2::1 >/dev/null 2>&1 || true
+
+# iproute2's ip lists seg6local in its route help; busybox's does not.
+missing=
+ip route help 2>&1 | grep -q seg6local || missing="$missing iproute2"
+command -v tcpdump >/dev/null 2>&1 || missing="$missing tcpdump"
+if [ -n "$missing" ]; then
+    echo "[start.sh] core NOT ready: missing$missing after 5 apk add attempts; /tmp/apk.log:"
+    cat /tmp/apk.log
+    echo "[start.sh] /etc/resolv.conf:"
+    cat /etc/resolv.conf
+    exit 1
+fi
 
 echo "[start.sh] core IPv6 router ready"

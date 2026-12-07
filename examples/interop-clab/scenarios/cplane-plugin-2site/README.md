@@ -145,6 +145,7 @@ make test SCENARIO=cplane-plugin-2site CPLANE_BACKEND=wasm
 The scope checks preserve the receiving plugin's running backend.
 An explicit `CPLANE_BACKEND` also checks that both PEs use the requested backend.
 CI rebuilds the WASM example from the current shared source, runs this scenario separately with `native` and `wasm`, and retains both PE logs, stats and manifests.
+When a CI step fails, `diagnostics.sh` also prints the full vinberod log, the plugin, SID and headend state of both PEs, and the routes of every node.
 Build that artifact with standard Go using `make cplane-example`; TinyGo is optional.
 The native and WASM entrypoints use the same shared controller source.
 
