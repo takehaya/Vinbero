@@ -32,7 +32,7 @@ graph LR
 `fd00:b::100` へ変更します。両 PE の customer address は `10.0.2.2` で共通です。
 受信側は kernel End.DT4 を使い、eBPF plugin は登録しません。headend の XDP mode は
 generic、統計と liveness prober は無効です。WASM の memory 上限は daemon の既定に頼らず、
-設定 (`topo/vinbero-bgp.yml`) で 1,024 page (64 MiB) に固定します。
+設定 (`bench/rq1/topo/vinbero-bgp.yml`) で 1,024 page (64 MiB) に固定します。
 
 cplane は [Go example](../sdk/examples/cplane-custom-behavior/README.md) を受信専用で登録し、
 `headend` capability と `10.0.2.0/24` の scope だけを付与します。

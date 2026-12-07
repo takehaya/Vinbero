@@ -27,10 +27,11 @@ internal:
 settings:
   state_path: '@STATE_PATH@'
   cplane_plugins:
-    enabled: false
     # Pinned so a change of the daemon's default does not change a run.
+    # Keep it above enabled: run_bgp.sh edits the text after that line.
     limits:
       max_memory_pages: 1024
+    enabled: false
   pin_maps:
     enabled: false
   enable_stats: false
