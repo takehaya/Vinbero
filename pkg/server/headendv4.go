@@ -215,9 +215,16 @@ func (s *Headendv4Server) protoToEntry(headend *v1.Headendv4) (*bpf.HeadendEntry
 
 	// H.M.GTP4.D writes the 9-byte Args.Mob.Session at args_offset, so
 	// offset+9 must fit the 16-byte SID: max 7. The BPF drops anything
-	// larger, so reject it here for a create-time error instead.
-	if headend.ArgsOffset > 7 {
-		return nil, fmt.Errorf("args_offset must be 0-7, got %d", headend.ArgsOffset)
+	// larger, so reject it here for a create-time error instead. No other
+	// built-in mode reads args_offset from this entry (the F-TEID
+	// H.M.GTP4.D takes it from the session entry), so the other modes take
+	// any byte offset within the SID, 0-15. Both checks run on the uint32,
+	// so a value such as 263 is refused instead of wrapping in the uint8.
+	if headend.Mode == v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D && headend.ArgsOffset > 7 {
+		return nil, fmt.Errorf("args_offset must be 0-7 for H_M_GTP4_D, got %d", headend.ArgsOffset)
+	}
+	if headend.ArgsOffset > 15 {
+		return nil, fmt.Errorf("args_offset must be 0-15, got %d", headend.ArgsOffset)
 	}
 
 	return &bpf.HeadendEntry{
