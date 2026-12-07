@@ -23,6 +23,11 @@ func newKernelVinberoPinned(t *testing.T, statePath, pinDir string) *Vinbero {
 	yaml := fmt.Sprintf("internal:\n  bpf:\n    device_mode: generic\nsettings:\n  state_path: %s\n", statePath)
 	if pinDir != "" {
 		yaml += fmt.Sprintf("  pin_maps:\n    enabled: true\n    path: %s\n", pinDir)
+	} else {
+		// A pin path of its own: a start without graceful restart detaches
+		// the links left under it, and the default one may be another
+		// daemon's.
+		yaml += fmt.Sprintf("  pin_maps:\n    path: %s\n", filepath.Join(filepath.Dir(statePath), "pins"))
 	}
 	cfg, err := config.Load(yaml)
 	if err != nil {

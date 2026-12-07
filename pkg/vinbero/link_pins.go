@@ -249,6 +249,23 @@ func liveGenerations(linkPinDir string) (map[string]bool, error) {
 	return live, nil
 }
 
+// keepTailCalls is what a drop of the earlier tail-call tables keeps: those
+// of gen ("" for none) and of every load a pinned XDP link still runs. After
+// a take-over or a sweep no earlier link should be left, but one whose unpin
+// failed would otherwise keep running with empty tables. When the links
+// cannot be read, it keeps every load.
+func (v *Vinbero) keepTailCalls(gen string) map[string]bool {
+	keep, err := liveGenerations(v.linkPinDir)
+	if err != nil {
+		v.logger.Warn("reading the pinned links; keeping every tail-call set", zap.Error(err))
+		return map[string]bool{"*": true, gen: true}
+	}
+	if gen != "" {
+		keep[gen] = true
+	}
+	return keep
+}
+
 // dropUnusedTailCalls removes, at a graceful restart, the tail-call tables
 // of earlier loads no pinned link runs. A load that cannot be read keeps
 // everything: removing the tables a running program uses breaks its
@@ -278,9 +295,13 @@ func (v *Vinbero) generation() (string, error) {
 }
 
 // dropEarlierTailCalls removes the tail-call tables loads pinned, but the
-// ones of the loads in keep, all of them when keep is empty.
+// ones of the loads in keep, all of them when keep is empty, none when keep
+// holds "*".
 func dropEarlierTailCalls(linkPinDir string, keep map[string]bool) error {
 	dir := filepath.Join(linkPinDir, progArrayDir)
+	if keep["*"] {
+		return nil
+	}
 	if len(keep) == 0 {
 		return os.RemoveAll(dir)
 	}

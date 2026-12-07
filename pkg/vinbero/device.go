@@ -503,14 +503,14 @@ func (v *Vinbero) ReconcileDevices() error {
 // attached anew below, and an XDP link still in place would refuse that.
 // Caller holds v.devMu.
 func (v *Vinbero) detachLeftoverLinksLocked() {
-	if v.pins != nil {
+	if v.pins != nil || v.linkPinDir == "" {
 		return
 	}
 	n, err := sweepLinkPins(v.linkPinDir, nil, v.logger)
 	if err != nil {
 		v.logger.Warn("detaching the links an earlier run left pinned", zap.Error(err))
 	}
-	if err := dropEarlierTailCalls(v.linkPinDir, nil); err != nil {
+	if err := dropEarlierTailCalls(v.linkPinDir, v.keepTailCalls("")); err != nil {
 		v.logger.Warn("removing the tail-call tables an earlier run left pinned", zap.Error(err))
 	}
 	if n > 0 {
@@ -571,7 +571,7 @@ func (v *Vinbero) TakeOverPrograms() error {
 	if v.pins != nil && v.obj != nil {
 		gen, err := v.generation()
 		if err == nil {
-			err = dropEarlierTailCalls(v.linkPinDir, map[string]bool{gen: true})
+			err = dropEarlierTailCalls(v.linkPinDir, v.keepTailCalls(gen))
 		}
 		if err != nil {
 			v.logger.Warn("graceful restart: removing the earlier tail-call tables", zap.Error(err))
