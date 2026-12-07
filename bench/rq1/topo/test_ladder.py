@@ -205,6 +205,38 @@ class SentinelTests(unittest.TestCase):
             self.assertEqual(got['moves'][1]['latency_us'], 995.0)
             self.assertEqual(got['moves'][2]['latency_us'], 505.0, 'move 2 converges when B lands at 3.5 ms')
 
+    def test_a_move_seen_only_after_the_next_one_ends_attribution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # Three moves (B, A, B at 1.0, 2.0, 3.0 ms). A lands at 2.0 ms +
+            # 990 µs; the probe sent at 2.990 ms reaches A only at 3.002 ms,
+            # after move 2 started. Move 1 is late, and move 2 is unmeasurable.
+            events = [json.loads(l) for l in (root / 'events.jsonl').read_text().splitlines()]
+            events.append({'kind': 'sentinel', 'tag': 3, 'prefix': check.PREFIX, 'sid': check.SID_B, 'start_ns': 3_000_000})
+            (root / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+            switches = [(1_020_000, 'pe-b'), (2_990_000, 'pe-a'), (3_030_000, 'pe-b')]
+            sent, pea, peb = [], [], []
+            for seq in range(360):
+                t = 900_000 + seq * STEP
+                sent.append(f'{seq},1,{t}')
+                where = 'pe-a'
+                for at, endpoint in switches:
+                    if t >= at:
+                        where = endpoint
+                delay = 12_000 if t == 2_990_000 else 5_000
+                (pea if where == 'pe-a' else peb).append(f'{seq},1,{where},{t + delay}')
+            (root / 'sent.csv').write_text('seq,tag,sent_unix_ns\n' + '\n'.join(sent) + '\n')
+            (root / 'pea.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(pea) + '\n')
+            (root / 'peb.csv').write_text('seq,tag,endpoint,recv_unix_ns\n' + '\n'.join(peb) + '\n')
+            (root / 'sender-schedule.json').write_text(json.dumps({'rate': 100000, 'start_unix_ns': 900_000, 'duration_ns': 3_600_000,
+                                                                  'requested_start_unix_ns': 900_000}))
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            self.assertEqual(got['moves'][1]['latency_us'], 1002.0)
+            self.assertTrue(got['moves'][1]['converged_after_next_move'])
+            self.assertFalse(got['moves'][2]['measurable'])
+            self.assertEqual(got['sentinel_unmeasurable'], 1)
+
     def test_corrupt_capture_is_an_instrument_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

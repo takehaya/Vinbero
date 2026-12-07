@@ -456,8 +456,12 @@ def sentinel_metrics(trial, events):
     for i in range(len(moves)):
         move = move_metrics(i, moves, index, arrivals, end_ns, measurable, floor)
         per_move.append(move)
-        measurable = measurable and move["latency_us"] is not None
-        floor = max(moves[i][0], move["first_new_sent_ns"] or 0)
+        # Taking effect within its own window means arriving before the next
+        # move as well as being sent before it.
+        measurable = measurable and move["latency_us"] is not None and not move["converged_after_next_move"]
+        # Exclusive: the probe that showed this move in effect cannot also
+        # show the next one, even as a duplicate delivered to the other PE.
+        floor = max(moves[i][0], (move["first_new_sent_ns"] or 0) + 1)
     before = [seq for seq, (t, _tag) in sent.items() if t < moves[0][0]]
     initial_other = sum(any(e != "pe-a" for e in arrivals.get(seq, {})) for seq in before)
     if not any("pe-a" in arrivals.get(seq, {}) for seq in before):

@@ -268,7 +268,8 @@ row from the raw records alone:
   that was neither (including the new PE before the first move). Deliveries to
   an unexpected PE are counted, not treated as invalid captures. The sentinel
   alternates between two SIDs, so an arrival names the PE, not the version:
-  once a move has not taken effect within its own window, a later arrival may
+  once a move has not taken effect within its own window (a probe sent and
+  received before the next move reached the new PE), a later arrival may
   come from that late version, and the remaining moves of the cell are
   unmeasurable (`sentinel_unmeasurable`; no latency, not undetected). The cell
   fails through the undetected move, which counts as infinitely late in the
@@ -322,7 +323,9 @@ rule; `ladder-thresholds.example.json` shows the format with example values:
 
 - `cell`: limits a valid rate cell must meet: a number is a maximum, a boolean
   must match. A metric that is missing fails, except the drain of a cell
-  without load updates. The limits may name `sentinel_latency_max_us`,
+  without load updates. `sentinel_latency_max_us` must stay below the 1 s move
+  interval, the range in which a move's latency belongs to its own
+  advertisement. The limits may name `sentinel_latency_max_us`,
   `sentinel_lost`, `old_after_first_new`, `other_endpoint`, `drain_us`,
   `burst_us`, `final_ok` and `initial_ok`; `sentinel_misdelivered` and the CPU
   cost are reported only.
