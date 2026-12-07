@@ -1304,10 +1304,12 @@ callback が block しない plugin でも、これで GC の background の mar
 回収を終えられます。譲らないと、呼び出しの途中で始まった GC が終わらず、heap が呼び出しのたびに
 memory 上限まで増えることがあります。
 
-既定の memory 上限は 16 MiB、call timeout は 2 秒です。harness はこの memory 上限で
-50,000 回の advertise / withdraw を実行し、GC による回収を確認します。保持する経路が
-増える plugin では、daemon の `settings.cplane_plugins.limits.max_memory_pages` で上限を
-上げてから登録します ([configuration.md](configuration.md#settingscplane_plugins))。
+既定の memory 上限は 64 MiB、call timeout は 2 秒です。harness は 16 MiB の上限で
+50,000 回の advertise / withdraw を実行し、GC による回収を確認します。既定の上限は
+MUP の合成 controller の 8,192 session 分の memory に当たります (その数を持つには input policy の
+`max_paths` と headend の quota も上げます)。それより多くの経路を保持する plugin では、
+daemon の `settings.cplane_plugins.limits.max_memory_pages` で上限を上げてから登録します
+([configuration.md](configuration.md#settingscplane_plugins) に目安があります)。
 必要な量は harness の `MemoryStats` と、稼働中の `stats` の `MEM_PAGES` で確かめられます。
 
 小さい artifact が必要な場合は `make cplane-example-tinygo` で TinyGo 0.43.0 版の
