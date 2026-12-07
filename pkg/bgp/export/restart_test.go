@@ -294,3 +294,18 @@ func TestRetainSIDsSweepSkipsAKeptSIDRewritten(t *testing.T) {
 		t.Errorf("deleted %v, want the unchanged earlier SIDs among them", inv.deleted)
 	}
 }
+
+// A kept SID the sweep cannot read again is removed, as when the whole map
+// cannot be read: left in place it would decap into its old VRF for good.
+func TestRetainSIDsSweepRemovesWhatItCannotReadAgain(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	clear(inv.aux) // every aux read fails from now on
+	if n := r.Sweep(); n != 3 {
+		t.Errorf("Sweep removed %d, want the 3 kept SIDs", n)
+	}
+	if !slices.Contains(inv.deleted, "fd00:1:1:12::/128") {
+		t.Errorf("deleted %v, want the gone VRF's SID among them", inv.deleted)
+	}
+}

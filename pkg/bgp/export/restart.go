@@ -116,7 +116,8 @@ func exporterSID(inv sidInventory, prefix string) (netip.Addr, bool) {
 }
 
 // serviceSIDs reads the exporter's End.DT4 and End.DT6 entries now in the
-// map, by SID, with the action and VRF device each decaps into.
+// map, by SID, with the action and VRF device each decaps into. Any read
+// that fails fails it: a SID it could not read is not one that changed.
 func (r *RetainedSIDs) serviceSIDs() (map[netip.Addr]retainedSID, error) {
 	entries, err := r.inv.ListSidFunctions()
 	if err != nil {
@@ -127,15 +128,19 @@ func (r *RetainedSIDs) serviceSIDs() (map[netip.Addr]retainedSID, error) {
 		if entry.Action != endpointActionDT4 && entry.Action != endpointActionDT6 {
 			continue
 		}
-		sid, ok := exporterSID(r.inv, prefix)
-		if !ok {
+		owner, found, err := r.inv.GetSidFunctionOwner(prefix)
+		if err != nil {
+			return nil, fmt.Errorf("owner of %s: %w", prefix, err)
+		}
+		p, perr := netip.ParsePrefix(prefix)
+		if !found || owner != bpf.OwnerBuiltin || perr != nil || p.Bits() != 128 {
 			continue
 		}
 		aux, err := r.inv.GetSidAux(uint32(entry.AuxIndex))
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("aux of %s: %w", prefix, err)
 		}
-		out[sid] = retainedSID{action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux)}
+		out[p.Addr()] = retainedSID{action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux)}
 	}
 	return out, nil
 }
