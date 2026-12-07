@@ -2,11 +2,13 @@ package vinbero
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/cilium/ebpf/link"
+	"go.uber.org/zap"
 )
 
 // fakePins is a linkPins over fakeLinkOps: a pinned link stays attached
@@ -302,4 +304,59 @@ func TestGracefulRestart_HalfPinnedDeviceDetachesWhole(t *testing.T) {
 	if got := pins.attached(); len(got) != 0 {
 		t.Errorf("attached after the stop = %v, want nothing", got)
 	}
+}
+
+// A generation whose bum_flood_map cannot be opened (here a plain file, not a
+// pinned map) keeps its pins, and so does the progs directory holding it:
+// removed, its flood devmaps would stay in the kernel until reboot. The
+// others are removed. This needs no root: nothing is loaded.
+func TestDropEarlierGenerationsKeepsWhatCannotBeReleased(t *testing.T) {
+	linkPinDir := t.TempDir()
+	progs := filepath.Join(linkPinDir, progArrayDir)
+	for _, gen := range []string{"11", "12", "13"} {
+		if err := os.MkdirAll(filepath.Join(progs, gen), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(progs, "12", bumFloodPin), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := dropEarlierGenerations(linkPinDir, map[string]bool{"13": true}, zap.NewNop()); err == nil {
+		t.Error("no error for the generation that could not be released")
+	}
+	if got := gens(t, progs); !slices.Equal(got, []string{"12", "13"}) {
+		t.Errorf("generations left = %v, want 12 (not released) and 13 (kept)", got)
+	}
+	if err := dropEarlierGenerations(linkPinDir, nil, zap.NewNop()); err == nil {
+		t.Error("no error for the generation that could not be released")
+	}
+	if got := gens(t, progs); !slices.Equal(got, []string{"12"}) {
+		t.Errorf("generations left after a drop of all = %v, want 12 only", got)
+	}
+	if err := os.Remove(filepath.Join(progs, "12", bumFloodPin)); err != nil {
+		t.Fatal(err)
+	}
+	if err := dropEarlierGenerations(linkPinDir, nil, zap.NewNop()); err != nil {
+		t.Fatalf("drop of all: %v", err)
+	}
+	if _, err := os.Stat(progs); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("progs directory left after everything was released: %v", err)
+	}
+	// keepAll keeps everything, a missing directory is no error.
+	if err := dropEarlierGenerations(linkPinDir, map[string]bool{keepAll: true}, zap.NewNop()); err != nil {
+		t.Errorf("keepAll: %v", err)
+	}
+}
+
+func gens(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		out = append(out, e.Name())
+	}
+	return out
 }

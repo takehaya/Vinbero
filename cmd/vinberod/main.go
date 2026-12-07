@@ -505,7 +505,11 @@ func run(cliCtx *cli.Context) error {
 	if err != nil {
 		return fmt.Errorf("initialize vinbero: %w", err)
 	}
-	defer func() { _ = vin.Close() }()
+	defer func() {
+		if err := vin.Close(); err != nil {
+			lg.Warn("closing the data plane", zap.Error(err))
+		}
+	}()
 
 	if err := vin.InitResourceManager(); err != nil {
 		return fmt.Errorf("init resource manager: %w", err)
