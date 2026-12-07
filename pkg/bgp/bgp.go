@@ -142,6 +142,26 @@ type PeerConfig struct {
 	// This is receive-only. Vinbero does not advertise multiple paths for
 	// its own NLRIs, so the send direction stays off.
 	AddPathsReceive bool
+	// GracefulRestart negotiates BGP Graceful Restart (RFC 4724) with this
+	// neighbor. Nil leaves the capability out of the OPEN.
+	GracefulRestart *GracefulRestart
+}
+
+// GracefulRestart is the graceful restart a session negotiates.
+type GracefulRestart struct {
+	// RestartTimeSec is the Restart Time advertised to the neighbor, and
+	// how long this speaker defers its own advertisements after a restart
+	// while it waits for the neighbor's End-of-RIB markers.
+	RestartTimeSec uint32
+	// Families are the families whose forwarding state this node keeps
+	// across a restart. Only they are listed in the capability: the
+	// neighbor removes this node's routes of every other family as soon as
+	// the session goes down, as it would without graceful restart.
+	Families []Family
+	// Restarting sets the Restart State bit, and the Forwarding State bit
+	// of every family above: this speaker has just restarted and kept the
+	// forwarding state. Set it only when that state really survived.
+	Restarting bool
 }
 
 // PeerState is a read-only snapshot of a neighbor's session.
@@ -307,6 +327,11 @@ type RouteEvent struct {
 	// import: there the plugin, not the built-in, programs the prefix. It is
 	// nil on every other event, and plugins never see it.
 	ExcludedVRFs []uint32
+	// EndOfRIB marks the End-of-RIB marker (RFC 4724 Section 2) the peer in
+	// Source sent for Family: the peer has sent all of its routes of the
+	// family. The event carries no route, and it reaches the subscriber
+	// after every route the peer sent before the marker.
+	EndOfRIB bool
 }
 
 // BGPPathCodec identifies the packet codec, including the MUP framing fork.

@@ -406,12 +406,25 @@ flowchart LR
 
 Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。
 
+## graceful restart
+
+`settings.graceful_restart.enabled` を有効にすると、vinberod は BGP Graceful Restart (RFC 4724) を各 session で交換し、再起動の間も VPNv4 / VPNv6 / IPv6 unicast の転送を続けます。`settings.pin_maps.enabled` が必要です。転送の状態 (headend の entry、ECMP group、SID) は pin した map に残るためです。data plane 側の扱いは [persistence.md](persistence.md#graceful-restart) にあります。
+
+- **Capability**: 各 neighbor に、Restart Time (`restart_time_sec`) と、family ごとの tuple を `vpnv4`、`vpnv6`、`ipv6_unicast` のうちその neighbor に設定したものについて送ります。EVPN、MUP、SR Policy は載せません。相手はこれらの family の経路を、session が閉じた時点でいつもどおり消します。
+- **停止 (この node が restarting speaker)**: auto-advertise は経路を withdraw せず、session は NOTIFICATION を送らずに閉じます。相手 (helper) は TCP が閉じたのを見て、この node の経路を stale として Restart Time の間保ち、転送にも使い続けます。crash でも TCP が閉じるので同じです。graceful restart を交換していない session には、今までどおり NOTIFICATION (Cease) を送ります。
+- **起動**: 前回の map が残っていれば、OPEN の Restart State bit と各 family の Forwarding State bit を立てます。GoBGP は、全 neighbor から End-of-RIB を受けるまで (または `restart_time_sec` まで) この node の経路の広告を待ち (selection deferral)、その後で経路と End-of-RIB を送ります。相手は、受け直さなかった stale の経路をそこで消します。
+- **受信した経路**: 前回の applier が書いた entry は、起動時に消さずに残します。新しい session で経路が届くと同じ entry を書き直し、全 neighbor の End-of-RIB が届くか `restart_time_sec` が過ぎると、届かなかった分を消します。End-of-RIB は経路と同じ購読で届き、その前の経路を applier が書いた後に数えます。このため neighbor は、demux が購読した後に足します (GoBGP は購読の時点で受けていた End-of-RIB を、その前の経路の再送より先に渡すためです)。
+- **helper として**: 相手が graceful restart を交換していれば、相手の再起動の間、相手の経路を stale として保ちます。この node の applier には withdraw が届かないので、entry もそのまま残ります。相手が戻って End-of-RIB を送ると、GoBGP が受け直さなかった経路を withdraw し、applier が entry を消します。FRR は既定で helper として動くので、FRR の側に設定は要りません。
+
+上がらない neighbor があると、その neighbor の End-of-RIB を `restart_time_sec` まで待ちます。その間、他の neighbor への新しい経路の広告も遅れます (前回の経路は相手が保っています)。
+
 ## 今後の BGP SRv6 サービス
 
 この資料は SRv6 over BGP の置き場所なので、今後追加するサービスもここに積みます。いずれも本文と同じメンタルモデル (RD/RT による区別とインストール、color と SR Policy の steering、MUP の segment discovery 解決) が下敷きになります。新しいサービスを足すときは、本文の VPNv4/v6・EVPN・MUP の節と同じ粒度で、何を RD/RT で区別し、何を service SID に紐付け、Vinbero がどの役割分担で install するかを書き足します。
 
 ## 参照 RFC
 
+- RFC 4724 — Graceful Restart Mechanism for BGP (restarting speaker と helper、End-of-RIB、Restart State / Forwarding State bit)
 - RFC 9252 — BGP ベースの SRv6 services (L3VPN service SID と transposition、§6 EVPN と Local Bias、§8 steering)
 - RFC 9256 — SR Policy アーキテクチャ (candidate path、§2.9 active 選定、protocol-origin)
 - RFC 9830 — Advertising SR Policies in BGP (SAFI 73 NLRI、Tunnel Encap、Segment Type B)

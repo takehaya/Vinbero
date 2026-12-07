@@ -26,6 +26,7 @@ package demux
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"sync"
 
 	"go.uber.org/zap"
@@ -79,6 +80,9 @@ type Demux struct {
 	// importVRFs names the VRFs the built-in applier places a VPN path in.
 	// Nil until SetVPNImportResolver is called; see builtinDeliveryState.
 	importVRFs func(*bgp.VPNRoute) []uint32
+	// endOfRIB receives the End-of-RIB markers. Nil until
+	// SetEndOfRIBHandler is called; the markers are dropped then.
+	endOfRIB func(peer netip.Addr, family bgp.Family)
 
 	// lifecycleMu serializes subscription publication with Stop and restart.
 	lifecycleMu sync.Mutex
@@ -118,6 +122,18 @@ func (d *Demux) SetVPNImportResolver(resolve func(*bgp.VPNRoute) []uint32) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.importVRFs = resolve
+}
+
+// SetEndOfRIBHandler installs the function that receives each End-of-RIB
+// marker a peer sends. It is called on the dispatch goroutine, after every
+// route the peer sent before the marker has reached the consumers, so the
+// routes it ends are applied by the time it runs. It must not block. The
+// markers reach no consumer: they carry no route, and a plugin has no use
+// for a session-level event it cannot tell from a route. Call before Start.
+func (d *Demux) SetEndOfRIBHandler(h func(peer netip.Addr, family bgp.Family)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.endOfRIB = h
 }
 
 // Register adds a plugin consumer. See RegisterBuiltin for Vinbero's own
@@ -282,6 +298,15 @@ func (d *Demux) Stop() {
 // on a gobgp-internal goroutine, so it must not block: it only filters and
 // calls the consumers, which carry the same no-blocking contract.
 func (d *Demux) dispatch(ev bgp.RouteEvent) {
+	if ev.EndOfRIB {
+		d.mu.RLock()
+		h := d.endOfRIB
+		d.mu.RUnlock()
+		if h != nil {
+			h(ev.Source.Peer, ev.Family)
+		}
+		return
+	}
 	// Drop this node's own advertisements. The post-policy stream carries
 	// them once anything in the process advertises, and a consumer acting
 	// on its own route would install self-pointing state (an own EVPN RT3

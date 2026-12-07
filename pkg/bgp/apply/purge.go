@@ -45,6 +45,26 @@ func IsBuiltinRouteOwner(localASN uint32, owner bpf.OwnerTag) bool {
 // with plugins; a gate with no uplink behind it forwards nothing), are left
 // alone. It returns how many entries it removed, and every failure.
 func PurgeBuiltinHeadends(ops HeadendPurgeOps, localASN uint32) (int, error) {
+	return purgeBuiltinHeadendsWhere(ops, localASN, func(owner bpf.OwnerTag) bool {
+		return IsBuiltinRouteOwner(localASN, owner)
+	})
+}
+
+// PurgeBuiltinMUPHeadends is PurgeBuiltinHeadends for a graceful restart
+// (WithGracefulRestart): it removes the MUP downlink entries and the MUP
+// uplink entries, and leaves the VPN triggers, which the applier keeps until
+// BGP has delivered their routes again (Applier.SweepRetained). MUP is not
+// one of the GracefulRestartFamilies.
+func PurgeBuiltinMUPHeadends(ops HeadendPurgeOps, localASN uint32) (int, error) {
+	mup := string(bpf.OwnerBGPMUP(localASN, ""))
+	return purgeBuiltinHeadendsWhere(ops, localASN, func(owner bpf.OwnerTag) bool {
+		return strings.HasPrefix(string(owner), mup)
+	})
+}
+
+// purgeBuiltinHeadendsWhere removes the MUP uplink entries of localASN and
+// the headend entries whose owner match selects.
+func purgeBuiltinHeadendsWhere(ops HeadendPurgeOps, localASN uint32, match func(bpf.OwnerTag) bool) (int, error) {
 	removed, err := purgeBuiltinMUPUplinks(ops, localASN)
 	errs := []error{err}
 	for _, f := range []struct {
@@ -61,7 +81,7 @@ func PurgeBuiltinHeadends(ops HeadendPurgeOps, localASN uint32) (int, error) {
 			continue
 		}
 		for id, owner := range owners {
-			if !IsBuiltinRouteOwner(localASN, owner) {
+			if !match(owner) {
 				continue
 			}
 			if err := f.del(id.VRF, id.Prefix, owner); err != nil {
