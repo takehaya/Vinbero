@@ -100,7 +100,7 @@ func TestFailedRegistrationRestoresBuiltinLiveClaims(t *testing.T) {
 			reg := Registration{
 				Name: "observer", Backend: BackendNative, NativeID: native.BGPObserver,
 				// Keep plugin delivery independent of the VPN built-in collector.
-				Families: []bgp.Family{bgp.FamilyEVPN}, Behaviors: []uint16{0xFE01},
+				Families: []bgp.Family{bgp.FamilyEVPN}, Behaviors: []uint16{0x8001},
 			}
 			if tc.upgrade {
 				if err := m.Register(ctx, reg); err != nil {
@@ -117,7 +117,7 @@ func TestFailedRegistrationRestoresBuiltinLiveClaims(t *testing.T) {
 			}
 			private := control
 			private.VPN = &bgp.VPNRoute{RD: "65000:1", Prefix: "10.21.0.0/24"}
-			private.EndpointBehavior = 0xFE01
+			private.EndpointBehavior = 0x8001
 			controlKey := pathKey{control.VPN.Prefix, control.Source}
 			privateKey := pathKey{private.VPN.Prefix, private.Source}
 			feed.emit(control)
@@ -125,7 +125,7 @@ func TestFailedRegistrationRestoresBuiltinLiveClaims(t *testing.T) {
 				t.Fatalf("initial built-in set: %v", installed)
 			}
 			source.beforeFailure = func() {
-				if claims.IsClaimed(0xFE01) == tc.upgrade {
+				if claims.IsClaimed(0x8001) == tc.upgrade {
 					t.Fatal("live event did not occur under the tentative claims")
 				}
 				feed.emit(private)
@@ -149,7 +149,7 @@ func TestFailedRegistrationRestoresBuiltinLiveClaims(t *testing.T) {
 			}
 			var wantClaims []uint16
 			if tc.upgrade {
-				wantClaims = []uint16{0xFE01}
+				wantClaims = []uint16{0x8001}
 			}
 			if got := claims.Claims(reg.Name); !slices.Equal(got, wantClaims) {
 				t.Fatalf("claims after rollback = %v, want %v", got, wantClaims)

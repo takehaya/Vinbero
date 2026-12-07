@@ -238,6 +238,11 @@ built-in applier に配りません。
   や End.DX4 も現在正しく扱えています。それらを claim 可能にすると本物の
   L3VPN 経路が built-in から逸れます。運用上の規則は「標準 codepoint は
   Vinbero のもの、plugin は割り当て外の codepoint を使う」です。
+- plugin 用の codepoint は IANA の Private Use 範囲 (0x8000–0x87FF) から
+  選びます。この文書と example も 0x8001 を使います。0x8800–0xFFFE は
+  IANA の Reserved、0xFFFF は Opaque で、private 用の範囲ではありません。
+  claim の検査は 0、標準 codepoint、他の plugin が保持中の codepoint を
+  拒否する拒否リストなので、これらの値も claim は通ります。
 
 UPDATE で behavior が変わった場合も担当を切り替えます。built-in に渡した
 path が claimed へ変わったら、以前の配送内容を withdraw として渡してから
@@ -1139,7 +1144,7 @@ WASM のみの plugin は次のように `--wasm` で明示して追加できま
 
 ```sh
 vinbero plugin cplane register --name custom-behavior --wasm plugin.wasm \
-    --behavior 0xFE01 --family vpnv4 \
+    --behavior 0x8001 --family vpnv4 \
     --capability headend --capability advertise --capability local_sid \
     --locator main --vrf vpn-a \
     --headend-prefix 10.7.0.0/16 --endpoint-slot 33 --tick-ms 1000
@@ -1149,7 +1154,7 @@ vinbero plugin cplane unregister --name custom-behavior
 ```
 
 この例は `--config` を渡していません。plugin は登録内容を読み、claim した
-`0xFE01` の経路のうち headend scope の `10.7.0.0/16` に収まるものを受信します。
+`0x8001` の経路のうち headend scope の `10.7.0.0/16` に収まるものを受信します。
 SID の確保と広告には、広告する prefix と next hop を JSON の設定で渡します。
 locator、VRF、slot は登録内容から決まります
 ([独自 behavior の例](../../../sdk/examples/cplane-custom-behavior/README.md#configuration))。

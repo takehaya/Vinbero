@@ -57,7 +57,7 @@ func TestRegistrationCacheDoesNotKeepIncompatibleHistory(t *testing.T) {
 		{"limits", func(r *Registration) { r.Limits.MaxBufferBytes = 1 << 20 }},
 		{"input", func(r *Registration) { r.Input = &v1.CplaneInputPolicy{Version: 1} }},
 		{"families", func(r *Registration) { r.Families = []bgp.Family{bgp.FamilyVPNv6} }},
-		{"behaviors", func(r *Registration) { r.Behaviors = []uint16{0xFE01} }},
+		{"behaviors", func(r *Registration) { r.Behaviors = []uint16{0x8001} }},
 		{"native", func(r *Registration) { r.Backend, r.NativeID, r.Module = BackendNative, native.BGPObserver, nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -112,7 +112,7 @@ func TestRegistrationCacheOwnsAuthorityAndMatchesDefaultLimits(t *testing.T) {
 	ctx := context.Background()
 	m, _ := newTestManager(t, newFakeSource(), newFakeClaims())
 	reg := Registration{Name: "cache-owned", Module: fixtureModule(t, "echo"), Capabilities: wasm.Capabilities{wasm.CapHeadend: {}},
-		Scope: testScope(), Families: []bgp.Family{bgp.FamilyVPNv4}, Behaviors: []uint16{0xFE01}}
+		Scope: testScope(), Families: []bgp.Family{bgp.FamilyVPNv4}, Behaviors: []uint16{0x8001}}
 	if err := m.Register(ctx, reg); err != nil {
 		t.Fatal(err)
 	}
@@ -122,9 +122,9 @@ func TestRegistrationCacheOwnsAuthorityAndMatchesDefaultLimits(t *testing.T) {
 	reg.Scope.Locators[0], reg.Scope.VRFs[0] = "changed", "changed"
 	reg.Scope.HeadendPrefixes[0] = netip.MustParsePrefix("192.0.2.0/24")
 	reg.Scope.HeadendV4Slots[0], reg.Scope.HeadendV6Slots[0], reg.Scope.EndpointSlots[0] = 100, 101, 102
-	reg.Families[0], reg.Behaviors[0] = bgp.FamilyVPNv6, 0xFE02
+	reg.Families[0], reg.Behaviors[0] = bgp.FamilyVPNv6, 0x8002
 	if !reflect.DeepEqual(old.reg.Scope, testScope()) || !old.reg.Capabilities.Has(wasm.CapHeadend) ||
-		old.reg.Families[0] != bgp.FamilyVPNv4 || old.reg.Behaviors[0] != 0xFE01 {
+		old.reg.Families[0] != bgp.FamilyVPNv4 || old.reg.Behaviors[0] != 0x8001 {
 		t.Fatal("caller mutated the running registration's authority")
 	}
 	reg = old.reg

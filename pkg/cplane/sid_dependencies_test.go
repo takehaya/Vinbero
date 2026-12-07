@@ -68,8 +68,8 @@ func TestExampleReplacementKeepsReferencedSIDsWhenPublicationFails(t *testing.T)
 		wantSIDs int
 	}{
 		{"disable sending", nil, 0},
-		{"change locator", exampleConfig(0xFE01, "second", "10.7.0.0/24", testVRF, 33, "2001:db8::1"), 1},
-		{"change endpoint slot", exampleConfig(0xFE01, "main", "10.7.0.0/24", testVRF, 34, "2001:db8::1"), 1},
+		{"change locator", exampleConfig(0x8001, "second", "10.7.0.0/24", testVRF, 33, "2001:db8::1"), 1},
+		{"change endpoint slot", exampleConfig(0x8001, "main", "10.7.0.0/24", testVRF, 34, "2001:db8::1"), 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newSIDDependencyFixture(t)

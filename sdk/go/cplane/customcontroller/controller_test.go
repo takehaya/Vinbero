@@ -30,9 +30,9 @@ func (*recordingHost) Commit(uint64) cplane.Status { return cplane.StatusOK }
 func (*recordingHost) Abort(uint64)                {}
 
 func TestJSONConfigurationMatchesTypedDeclarations(t *testing.T) {
-	data := []byte(`{"schema_version":1,"routing":{"behavior":65026,"locator":"main","prefix":"10.7.0.1/24",
+	data := []byte(`{"schema_version":1,"routing":{"behavior":32770,"locator":"main","prefix":"10.7.0.1/24",
 		"vrf":"blue","slot":33,"next_hop":"2001:db8::1","decap_vrf":"blue","headend_prefixes":["10.0.1.0/8"]}}`)
-	config := Config{Behavior: 0xfe02, Locator: "main", Prefix: "10.7.0.0/24",
+	config := Config{Behavior: 0x8002, Locator: "main", Prefix: "10.7.0.0/24",
 		VRF: "blue", Slot: 33, NextHop: "2001:db8::1", DecapVRF: "blue",
 		HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
 	hosts := []*recordingHost{{}, {}}
@@ -49,7 +49,7 @@ func TestJSONConfigurationMatchesTypedDeclarations(t *testing.T) {
 	}
 	for _, controller := range []*Controller{decoded, typed} {
 		controller.Update([]cplane.Event{{Kind: cplane.EventLocalSID, LocalSID: cplane.LocalSIDAllocated{Name: "self", SID: "fd00::1"}}})
-		controller.Update([]cplane.Event{{Kind: cplane.EventRoute, Route: cplane.Route{Family: "vpnv4", Prefix: "10.1.0.0/24", SRv6SID: "fd00:2::1", EndpointBehavior: 0xfe02}}})
+		controller.Update([]cplane.Event{{Kind: cplane.EventRoute, Route: cplane.Route{Family: "vpnv4", Prefix: "10.1.0.0/24", SRv6SID: "fd00:2::1", EndpointBehavior: 0x8002}}})
 		controller.Tick(1)
 	}
 	if !reflect.DeepEqual(hosts[0].calls, hosts[1].calls) {
@@ -58,7 +58,7 @@ func TestJSONConfigurationMatchesTypedDeclarations(t *testing.T) {
 }
 
 var senderGrants = cplane.Grants{
-	Capabilities: []string{"headend", "advertise", "local_sid"}, Behaviors: []uint32{0xfe01},
+	Capabilities: []string{"headend", "advertise", "local_sid"}, Behaviors: []uint32{0x8001},
 	Locators: []string{"main"}, VRFs: []string{"vpn-a"}, EndpointSlots: []uint32{33},
 	HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.2.0.0/16"), netip.MustParsePrefix("2001:db8::/32")},
 }
@@ -72,22 +72,22 @@ func TestConfigurationDefaultsFromGrants(t *testing.T) {
 		want   Config
 	}{
 		{"no grants, no config", ``, cplane.Grants{}, Config{Behavior: DefaultBehavior}},
-		{"receiver without config", ``, senderGrants, Config{Behavior: 0xfe01, HeadendPrefixes: prefixes}},
-		{"receiver with schema only", `{"schema_version":1}`, senderGrants, Config{Behavior: 0xfe01, HeadendPrefixes: prefixes}},
+		{"receiver without config", ``, senderGrants, Config{Behavior: 0x8001, HeadendPrefixes: prefixes}},
+		{"receiver with schema only", `{"schema_version":1}`, senderGrants, Config{Behavior: 0x8001, HeadendPrefixes: prefixes}},
 		{"narrower receive prefix", `{"schema_version":1,"routing":{"headend_prefixes":["10.2.3.0/24"]}}`, senderGrants,
-			Config{Behavior: 0xfe01, HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.2.3.0/24")}}},
+			Config{Behavior: 0x8001, HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.2.3.0/24")}}},
 		{"keep a SID", `{"schema_version":1,"routing":{"slot":33}}`, senderGrants,
-			Config{Behavior: 0xfe01, Locator: "main", Slot: 33, HeadendPrefixes: prefixes}},
+			Config{Behavior: 0x8001, Locator: "main", Slot: 33, HeadendPrefixes: prefixes}},
 		{"sender", `{"schema_version":1,"routing":{"prefix":"10.1.0.0/16","next_hop":"2001:db8::1"}}`, senderGrants,
-			Config{Behavior: 0xfe01, Locator: "main", Slot: 33, VRF: "vpn-a", Prefix: "10.1.0.0/16", NextHop: "2001:db8::1", HeadendPrefixes: prefixes}},
-		{"sender with explicit grant values", `{"schema_version":1,"routing":{"behavior":65025,"locator":"main","slot":33,"vrf":"vpn-a","decap_vrf":"vpn-a","prefix":"10.1.0.0/16","next_hop":"2001:db8::1"}}`, senderGrants,
-			Config{Behavior: 0xfe01, Locator: "main", Slot: 33, VRF: "vpn-a", DecapVRF: "vpn-a", Prefix: "10.1.0.0/16", NextHop: "2001:db8::1", HeadendPrefixes: prefixes}},
+			Config{Behavior: 0x8001, Locator: "main", Slot: 33, VRF: "vpn-a", Prefix: "10.1.0.0/16", NextHop: "2001:db8::1", HeadendPrefixes: prefixes}},
+		{"sender with explicit grant values", `{"schema_version":1,"routing":{"behavior":32769,"locator":"main","slot":33,"vrf":"vpn-a","decap_vrf":"vpn-a","prefix":"10.1.0.0/16","next_hop":"2001:db8::1"}}`, senderGrants,
+			Config{Behavior: 0x8001, Locator: "main", Slot: 33, VRF: "vpn-a", DecapVRF: "vpn-a", Prefix: "10.1.0.0/16", NextHop: "2001:db8::1", HeadendPrefixes: prefixes}},
 		{"receiver in a tenant VRF", `{"schema_version":1,"routing":{"headend_vrf":"vpn-a"}}`, senderGrants,
-			Config{Behavior: 0xfe01, HeadendVRF: "vpn-a", HeadendPrefixes: prefixes}},
+			Config{Behavior: 0x8001, HeadendVRF: "vpn-a", HeadendPrefixes: prefixes}},
 		{"receiver in the global VRF by name", `{"schema_version":1,"routing":{"headend_vrf":"global"}}`, senderGrants,
-			Config{Behavior: 0xfe01, HeadendVRF: "global", HeadendPrefixes: prefixes}},
-		{"unchecked axes without grants", `{"schema_version":1,"routing":{"behavior":65026,"locator":"other","slot":40,"headend_prefixes":["192.0.2.0/24"]}}`, cplane.Grants{},
-			Config{Behavior: 0xfe02, Locator: "other", Slot: 40, HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}},
+			Config{Behavior: 0x8001, HeadendVRF: "global", HeadendPrefixes: prefixes}},
+		{"unchecked axes without grants", `{"schema_version":1,"routing":{"behavior":32770,"locator":"other","slot":40,"headend_prefixes":["192.0.2.0/24"]}}`, cplane.Grants{},
+			Config{Behavior: 0x8002, Locator: "other", Slot: 40, HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := DecodeConfig([]byte(tc.data), tc.grants)
@@ -103,7 +103,7 @@ func TestConfigurationDefaultsFromGrants(t *testing.T) {
 
 func TestConfigurationContradictingGrantsIsRejected(t *testing.T) {
 	several := senderGrants
-	several.Behaviors = []uint32{0xfe01, 0xfe02}
+	several.Behaviors = []uint32{0x8001, 0x8002}
 	several.Locators = []string{"main", "second"}
 	several.EndpointSlots = []uint32{33, 34}
 	several.VRFs = []string{"vpn-a", "vpn-b"}
@@ -119,9 +119,9 @@ func TestConfigurationContradictingGrantsIsRejected(t *testing.T) {
 		{"binary", "\x08\x81\xfc\x03", senderGrants, "configuration must be a JSON object"},
 		{"missing schema", `{"routing":{}}`, senderGrants, "schema_version is required"},
 		{"unknown key", `{"schema_version":1,"endpoint":{}}`, senderGrants, `unknown key "endpoint"`},
-		{"unclaimed behavior", `{"schema_version":1,"routing":{"behavior":65026}}`, senderGrants,
-			"routing.behavior 0xFE02 is not claimed by the registration (claims 0xFE01)"},
-		{"ambiguous behavior", ``, several, "routing.behavior is required: the registration claims several behaviors (0xFE01, 0xFE02)"},
+		{"unclaimed behavior", `{"schema_version":1,"routing":{"behavior":32770}}`, senderGrants,
+			"routing.behavior 0x8002 is not claimed by the registration (claims 0x8001)"},
+		{"ambiguous behavior", ``, several, "routing.behavior is required: the registration claims several behaviors (0x8001, 0x8002)"},
 		{"behavior out of range", `{"schema_version":1,"routing":{"behavior":65536}}`, cplane.Grants{}, "between 1 and 65535"},
 		{"prefix outside scope", `{"schema_version":1,"routing":{"headend_prefixes":["10.0.0.0/8"]}}`, senderGrants,
 			"routing.headend_prefixes: 10.0.0.0/8 is outside the headend scope (10.2.0.0/16)"},
@@ -140,18 +140,18 @@ func TestConfigurationContradictingGrantsIsRejected(t *testing.T) {
 		{"explicit empty prefix", `{"schema_version":1,"routing":{"prefix":"","next_hop":"2001:db8::1"}}`, senderGrants, "routing.prefix: invalid IPv4 prefix"},
 		{"locator outside scope", `{"schema_version":1,"routing":{"locator":"second","slot":33}}`, senderGrants,
 			"routing.locator second is outside the registration's locators (main)"},
-		{"ambiguous locator", `{"schema_version":1,"routing":{"behavior":65025,"slot":33}}`, several,
+		{"ambiguous locator", `{"schema_version":1,"routing":{"behavior":32769,"slot":33}}`, several,
 			"routing.locator is required: the registration grants several locators (main, second)"},
 		{"slot outside scope", `{"schema_version":1,"routing":{"slot":34}}`, senderGrants,
 			"routing.slot 34 is outside the registration's endpoint slots (33)"},
-		{"ambiguous slot", `{"schema_version":1,"routing":{"behavior":65025,"locator":"main"}}`, several,
+		{"ambiguous slot", `{"schema_version":1,"routing":{"behavior":32769,"locator":"main"}}`, several,
 			"routing.slot is required: the registration grants several endpoint slots (33, 34)"},
 		{"missing locator", `{"schema_version":1,"routing":{"slot":33}}`, cplane.Grants{},
 			"routing.locator is required: the registration grants no locator"},
 		{"reserved slot", `{"schema_version":1,"routing":{"locator":"main","slot":31}}`, cplane.Grants{}, "routing.slot must be in [32,64)"},
 		{"vrf outside scope", `{"schema_version":1,"routing":{"vrf":"vpn-b","prefix":"10.1.0.0/16","next_hop":"2001:db8::1"}}`, senderGrants,
 			"routing.vrf vpn-b is outside the registration's VRFs (vpn-a)"},
-		{"ambiguous vrf", `{"schema_version":1,"routing":{"behavior":65025,"locator":"main","slot":33,"prefix":"10.1.0.0/16","next_hop":"2001:db8::1"}}`, several,
+		{"ambiguous vrf", `{"schema_version":1,"routing":{"behavior":32769,"locator":"main","slot":33,"prefix":"10.1.0.0/16","next_hop":"2001:db8::1"}}`, several,
 			"routing.vrf is required: the registration grants several VRFs (vpn-a, vpn-b)"},
 		{"decap vrf outside scope", `{"schema_version":1,"routing":{"decap_vrf":"vpn-b"}}`, senderGrants,
 			"routing.decap_vrf vpn-b is outside the registration's VRFs (vpn-a)"},
@@ -192,7 +192,7 @@ func TestIPv6OnlyHeadendScopeReceivesNothing(t *testing.T) {
 	if len(logs) != 1 || !strings.Contains(logs[0], "accepting no IPv4 routes") {
 		t.Fatalf("logs = %q", logs)
 	}
-	if controller.acceptsRoute(cplane.Route{Family: "vpnv4", Prefix: "10.2.0.0/24", SRv6SID: "fd00::1", EndpointBehavior: 0xfe01}) {
+	if controller.acceptsRoute(cplane.Route{Family: "vpnv4", Prefix: "10.2.0.0/24", SRv6SID: "fd00::1", EndpointBehavior: 0x8001}) {
 		t.Fatal("accepted an IPv4 route outside every headend prefix")
 	}
 	if len(host.calls) == 0 || host.calls[0].kind != cplane.LocalSIDs {
@@ -215,7 +215,7 @@ func TestTypedConfigurationOwnsMutableValues(t *testing.T) {
 	if !reflect.DeepEqual(first, host.calls[len(host.calls)-1].data) || controller.config.AuxRaw[0] != 1 {
 		t.Fatal("caller mutation changed retried SID declaration")
 	}
-	if !controller.acceptsRoute(cplane.Route{Family: "vpnv4", Prefix: "10.1.0.0/24", SRv6SID: "fd00::1", EndpointBehavior: 0xfe01}) {
+	if !controller.acceptsRoute(cplane.Route{Family: "vpnv4", Prefix: "10.1.0.0/24", SRv6SID: "fd00::1", EndpointBehavior: 0x8001}) {
 		t.Fatal("caller mutation changed routing filter")
 	}
 }

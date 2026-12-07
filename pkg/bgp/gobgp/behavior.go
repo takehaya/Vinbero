@@ -18,8 +18,9 @@ import (
 //
 // The rule an operator sees is simple: standardized behaviors belong to
 // Vinbero, and a plugin's own behavior uses a codepoint outside the
-// assigned space. New RFC assignments must be added here even when the
-// pinned GoBGP version has no constant for them.
+// assigned space, normally one from IANA Private Use (0x8000-0x87FF).
+// New RFC assignments must be added here even when the pinned GoBGP
+// version has no constant for them.
 func BuiltinEndpointBehaviors() []uint16 {
 	behaviors := []gobgppkt.SRBehavior{
 		gobgppkt.END,

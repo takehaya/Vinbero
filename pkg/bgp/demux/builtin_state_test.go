@@ -27,7 +27,7 @@ func TestBuiltinDeliveryStateFamilyGrouping(t *testing.T) {
 	for _, family := range []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyEVPN, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6} {
 		t.Run(string(family), func(t *testing.T) {
 			state := newBuiltinDeliveryState(forwardingKey)
-			claimed := func(ev bgp.RouteEvent) bool { return ev.EndpointBehavior == 0xFE01 }
+			claimed := func(ev bgp.RouteEvent) bool { return ev.EndpointBehavior == 0x8001 }
 			route := func(rd string, behavior uint16) bgp.RouteEvent {
 				ev := peerEvent(family, "192.0.2.1")
 				ev.EndpointBehavior = behavior
@@ -45,7 +45,7 @@ func TestBuiltinDeliveryStateFamilyGrouping(t *testing.T) {
 				}
 				return ev
 			}
-			ordinary, private := route("65000:1", 0x0013), route("65000:2", 0xFE01)
+			ordinary, private := route("65000:1", 0x0013), route("65000:2", 0x8001)
 			assertDeliveryActions(t, state.handle(ordinary, false, claimed), ordinary)
 			got := state.handle(private, false, claimed)
 			if ordinary.VPN != nil {
@@ -85,7 +85,7 @@ func TestReleasedClaimReplaysPrivatePathOnSiblingEvent(t *testing.T) {
 			}
 			defer d.Stop()
 			ordinary := vpnEvent("65000:1", "10.0.0.0/24", 0x0013)
-			private := vpnEvent("65000:2", "10.0.0.0/24", 0xFE01)
+			private := vpnEvent("65000:2", "10.0.0.0/24", 0x8001)
 			src.emit(ordinary)
 			src.emit(private)
 			before := got.len()
@@ -128,7 +128,7 @@ func TestBuiltinCleanupDispatchPrecedesPluginUpdate(t *testing.T) {
 	defer d.Stop()
 	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x0013))
 	trace = nil
-	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0xFE01))
+	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x8001))
 	if !slices.Equal(trace, []string{"withdraw", "plugin"}) {
 		t.Fatalf("dispatch order = %v, want cleanup before plugin update", trace)
 	}
@@ -136,9 +136,9 @@ func TestBuiltinCleanupDispatchPrecedesPluginUpdate(t *testing.T) {
 
 func TestBuiltinDeliveryScanDoesNotKeepWithdrawnPaths(t *testing.T) {
 	state := newBuiltinDeliveryState(forwardingKey)
-	claimed := func(ev bgp.RouteEvent) bool { return ev.EndpointBehavior == 0xFE01 }
+	claimed := func(ev bgp.RouteEvent) bool { return ev.EndpointBehavior == 0x8001 }
 	scan := state.beginScan()
-	route := vpnEvent("65000:1", "10.0.0.0/24", 0xFE01)
+	route := vpnEvent("65000:1", "10.0.0.0/24", 0x8001)
 	state.handle(route, false, claimed)
 	state.handle(withdrawal(route), true, claimed)
 	assertDeliveryActions(t, state.retract(scan, route, claimed))
@@ -157,15 +157,15 @@ func TestBuiltinDeliveryStateExcludesClaimedVRFs(t *testing.T) {
 	placement := map[string][]uint32{"65000:1": {1, 2}, "65000:2": {2}, "65000:3": {3}, "65000:4": {1, 2}}
 	state := newBuiltinDeliveryState(forwardingKey)
 	state.vrfs = func(ev bgp.RouteEvent) ([]uint32, bool) { return placement[ev.VPN.RD], ev.VPN != nil }
-	claimed := func(ev bgp.RouteEvent) bool { return ev.EndpointBehavior == 0xFE01 }
+	claimed := func(ev bgp.RouteEvent) bool { return ev.EndpointBehavior == 0x8001 }
 	excluding := func(ev bgp.RouteEvent, vrfs ...uint32) bgp.RouteEvent {
 		ev.ExcludedVRFs = vrfs
 		return ev
 	}
 	shared := vpnEventFrom("192.0.2.1", "65000:1", "10.0.0.0/24", 0x0013)
 	other := vpnEventFrom("192.0.2.3", "65000:3", "10.0.0.0/24", 0x0013)
-	private := vpnEventFrom("192.0.2.2", "65000:2", "10.0.0.0/24", 0xFE01)
-	wide := vpnEventFrom("192.0.2.4", "65000:4", "10.0.0.0/24", 0xFE01)
+	private := vpnEventFrom("192.0.2.2", "65000:2", "10.0.0.0/24", 0x8001)
+	wide := vpnEventFrom("192.0.2.4", "65000:4", "10.0.0.0/24", 0x8001)
 
 	assertDeliveryActions(t, state.handle(shared, false, claimed), shared)
 	assertDeliveryActions(t, state.handle(other, false, claimed), other)
@@ -186,9 +186,9 @@ func TestBuiltinDeliveryStateExcludesClaimedVRFs(t *testing.T) {
 func TestBuiltinDeliveryStateUnknownPlacementWithholdsTheGroup(t *testing.T) {
 	state := newBuiltinDeliveryState(forwardingKey)
 	state.vrfs = func(bgp.RouteEvent) ([]uint32, bool) { return nil, false }
-	claimed := func(ev bgp.RouteEvent) bool { return ev.EndpointBehavior == 0xFE01 }
+	claimed := func(ev bgp.RouteEvent) bool { return ev.EndpointBehavior == 0x8001 }
 	ordinary := vpnEventFrom("192.0.2.1", "65000:1", "10.0.0.0/24", 0x0013)
-	private := vpnEventFrom("192.0.2.2", "65000:2", "10.0.0.0/24", 0xFE01)
+	private := vpnEventFrom("192.0.2.2", "65000:2", "10.0.0.0/24", 0x8001)
 	assertDeliveryActions(t, state.handle(ordinary, false, claimed), ordinary)
 	assertDeliveryActions(t, state.handle(private, false, claimed), withdrawal(ordinary), withdrawal(private))
 }

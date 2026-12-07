@@ -11,7 +11,7 @@ host1                 PE1                     PE2                  host2
                                      -> End.DT4 -> vrf-cust
 ```
 
-PE2 allocates a service SID and advertises `10.2.0.0/24` with endpoint behavior `0xFE01`.
+PE2 allocates a service SID and advertises `10.2.0.0/24` with endpoint behavior `0x8001`.
 PE1 receives the route and installs a headend entry pointing at that SID, in `vrf-cust`.
 PE1's `eth2` is an access circuit of `vrf-cust`, so the CE's packets are looked up in that VRF; `pe1.json` sets `routing.headend_vrf` and the registration grants `--vrf vrf-cust` for it.
 PE2's endpoint permits outer IPv6 source `fd00:100::/128`, then uses the host's VRF grant to call End.DT4.
@@ -149,7 +149,7 @@ PE1:
 
 ```sh
 vinbero plugin cplane register --name custom-cdplane-behavior \
-  --config pe1.json --behavior 0xFE01 --family vpnv4 --tick-ms 1000 \
+  --config pe1.json --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
   --capability headend --headend-prefix 10.2.0.0/24 --vrf vrf-cust
 ```
 
@@ -160,7 +160,7 @@ vinbero plugin register --type endpoint --index 32 \
   --prog sdk/examples/plugin-custom-cdplane-behavior/plugin.o \
   --program plugin_custom_cdplane_behavior
 vinbero plugin cplane register --name custom-cdplane-behavior \
-  --config pe2.json --behavior 0xFE01 --family vpnv4 --tick-ms 1000 \
+  --config pe2.json --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
   --capability advertise --capability local_sid \
   --vrf vrf-cust --locator LOC2 --endpoint-slot 32
 ```

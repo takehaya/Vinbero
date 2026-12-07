@@ -25,9 +25,9 @@ func TestParseBehaviorFlags(t *testing.T) {
 		{name: "empty", in: nil},
 		{name: "decimal", in: []string{"19"}, want: []uint32{19}},
 		{name: "hex", in: []string{"0x0013"}, want: []uint32{0x13}},
-		{name: "uppercase hex", in: []string{"0XFE01"}, want: []uint32{0xFE01}},
-		{name: "mixed", in: []string{"0xFE01", "65000"}, want: []uint32{0xFE01, 65000}},
-		{name: "whitespace", in: []string{" 0xFE01 "}, want: []uint32{0xFE01}},
+		{name: "uppercase hex", in: []string{"0X800A"}, want: []uint32{0x800A}},
+		{name: "mixed", in: []string{"0x8001", "32770"}, want: []uint32{0x8001, 0x8002}},
+		{name: "whitespace", in: []string{" 0x8001 "}, want: []uint32{0x8001}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

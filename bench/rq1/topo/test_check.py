@@ -14,7 +14,7 @@ def state(mode="cplane", sid="fd00:a::100"):
     groups = []
     if mode in ("cplane", "builtin-idle", "composition-native", "composition-wasm"):
         idle = mode == "builtin-idle"
-        plugins = [{"name": check.PLUGIN, "endpointBehaviors": [0xFE01], "capabilities": ["headend"],
+        plugins = [{"name": check.PLUGIN, "endpointBehaviors": [0x8001], "capabilities": ["headend"],
                     "families": ["vpnv6" if idle else "vpnv4"], "deliveryIdle": True,
                     "scope": {"headendPrefixes": [check.IDLE_PREFIX if idle else check.PREFIX]},
                     "headendEntries": 0 if idle else 1, "since": "2026-09-08T00:00:00Z", "snapshots": "1"}]

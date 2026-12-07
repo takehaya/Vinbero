@@ -13,18 +13,18 @@ var reservedForTest = []uint16{0x0013, 0x0014}
 
 func TestClaimAssignsCodepoints(t *testing.T) {
 	r := NewClaimRegistry(reservedForTest)
-	if err := r.Claim("acl-prefix", []uint16{0xFE01, 0xFE02}); err != nil {
+	if err := r.Claim("acl-prefix", []uint16{0x8001, 0x8002}); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	holder, ok := r.HolderOf(0xFE01)
+	holder, ok := r.HolderOf(0x8001)
 	if !ok || holder != "acl-prefix" {
-		t.Fatalf("HolderOf(0xFE01) = (%q, %v), want acl-prefix", holder, ok)
+		t.Fatalf("HolderOf(0x8001) = (%q, %v), want acl-prefix", holder, ok)
 	}
-	if !r.IsClaimed(0xFE02) {
-		t.Error("0xFE02 should be claimed")
+	if !r.IsClaimed(0x8002) {
+		t.Error("0x8002 should be claimed")
 	}
-	if r.IsClaimed(0xFE03) {
-		t.Error("0xFE03 was never claimed")
+	if r.IsClaimed(0x8003) {
+		t.Error("0x8003 was never claimed")
 	}
 }
 
@@ -40,13 +40,13 @@ func TestClaimRejectsReservedCodepoint(t *testing.T) {
 
 func TestClaimRejectsConflict(t *testing.T) {
 	r := NewClaimRegistry(reservedForTest)
-	if err := r.Claim("first", []uint16{0xFE01}); err != nil {
+	if err := r.Claim("first", []uint16{0x8001}); err != nil {
 		t.Fatalf("first claim: %v", err)
 	}
-	if err := r.Claim("second", []uint16{0xFE01}); err == nil {
+	if err := r.Claim("second", []uint16{0x8001}); err == nil {
 		t.Fatal("a second plugin claiming the same codepoint must fail")
 	}
-	if holder, _ := r.HolderOf(0xFE01); holder != "first" {
+	if holder, _ := r.HolderOf(0x8001); holder != "first" {
 		t.Errorf("holder = %q, want the original claimant", holder)
 	}
 }
@@ -55,14 +55,14 @@ func TestClaimRejectsConflict(t *testing.T) {
 // left owning half its behaviors.
 func TestClaimIsAllOrNothing(t *testing.T) {
 	r := NewClaimRegistry(reservedForTest)
-	if err := r.Claim("other", []uint16{0xFE02}); err != nil {
+	if err := r.Claim("other", []uint16{0x8002}); err != nil {
 		t.Fatalf("setup claim: %v", err)
 	}
-	// 0xFE01 is free, 0xFE02 is taken: the whole call must fail.
-	if err := r.Claim("newcomer", []uint16{0xFE01, 0xFE02}); err == nil {
+	// 0x8001 is free, 0x8002 is taken: the whole call must fail.
+	if err := r.Claim("newcomer", []uint16{0x8001, 0x8002}); err == nil {
 		t.Fatal("a claim containing a conflict must fail")
 	}
-	if r.IsClaimed(0xFE01) {
+	if r.IsClaimed(0x8001) {
 		t.Error("the free codepoint was taken despite the claim failing")
 	}
 }
@@ -71,10 +71,10 @@ func TestClaimIsAllOrNothing(t *testing.T) {
 // does, and must not be read as a conflict with itself.
 func TestReclaimSameNameSucceeds(t *testing.T) {
 	r := NewClaimRegistry(reservedForTest)
-	if err := r.Claim("acl-prefix", []uint16{0xFE01}); err != nil {
+	if err := r.Claim("acl-prefix", []uint16{0x8001}); err != nil {
 		t.Fatalf("first claim: %v", err)
 	}
-	if err := r.Claim("acl-prefix", []uint16{0xFE01, 0xFE02}); err != nil {
+	if err := r.Claim("acl-prefix", []uint16{0x8001, 0x8002}); err != nil {
 		t.Fatalf("re-claim by the same plugin: %v", err)
 	}
 }
@@ -90,21 +90,21 @@ func TestClaimRejectsZero(t *testing.T) {
 
 func TestReleaseFreesCodepoints(t *testing.T) {
 	r := NewClaimRegistry(reservedForTest)
-	if err := r.Claim("acl-prefix", []uint16{0xFE01, 0xFE02}); err != nil {
+	if err := r.Claim("acl-prefix", []uint16{0x8001, 0x8002}); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
 	r.Release("acl-prefix")
-	if r.IsClaimed(0xFE01) || r.IsClaimed(0xFE02) {
+	if r.IsClaimed(0x8001) || r.IsClaimed(0x8002) {
 		t.Fatal("Release must free every codepoint the plugin held")
 	}
-	if err := r.Claim("successor", []uint16{0xFE01}); err != nil {
+	if err := r.Claim("successor", []uint16{0x8001}); err != nil {
 		t.Fatalf("claiming a released codepoint: %v", err)
 	}
 }
 
 func TestNilRegistryClaimsNothing(t *testing.T) {
 	var r *ClaimRegistry
-	if r.IsClaimed(0xFE01) {
+	if r.IsClaimed(0x8001) {
 		t.Fatal("a nil registry must claim nothing")
 	}
 }
@@ -115,7 +115,7 @@ func TestClaimedRouteWithheldFromBuiltin(t *testing.T) {
 	src := &fakeSource{}
 	d := New(src, src, nil)
 	claims := NewClaimRegistry(reservedForTest)
-	if err := claims.Claim("acl-prefix", []uint16{0xFE01}); err != nil {
+	if err := claims.Claim("acl-prefix", []uint16{0x8001}); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
 	d.SetClaimRegistry(claims)
@@ -132,7 +132,7 @@ func TestClaimedRouteWithheldFromBuiltin(t *testing.T) {
 	}
 
 	claimedRoute := peerEvent(bgp.FamilyVPNv4, "192.0.2.1")
-	claimedRoute.EndpointBehavior = 0xFE01
+	claimedRoute.EndpointBehavior = 0x8001
 	src.emit(claimedRoute)
 	if builtin.len() != 0 {
 		t.Errorf("built-in consumer saw a claimed route: %d events, want 0", builtin.len())
@@ -156,13 +156,13 @@ func TestClaimedRouteWithheldFromBuiltin(t *testing.T) {
 // registers after a claim does not pick claimed routes up from the rib.
 func TestClaimedRouteWithheldFromBuiltinOnReplay(t *testing.T) {
 	claimedRoute := peerEvent(bgp.FamilyVPNv4, "192.0.2.1")
-	claimedRoute.EndpointBehavior = 0xFE01
+	claimedRoute.EndpointBehavior = 0x8001
 	src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{
 		bgp.FamilyVPNv4: {claimedRoute, peerEvent(bgp.FamilyVPNv4, "192.0.2.2")},
 	}}
 	d := New(src, src, nil)
 	claims := NewClaimRegistry(reservedForTest)
-	if err := claims.Claim("acl-prefix", []uint16{0xFE01}); err != nil {
+	if err := claims.Claim("acl-prefix", []uint16{0x8001}); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
 	d.SetClaimRegistry(claims)
@@ -177,7 +177,7 @@ func TestClaimedRouteWithheldFromBuiltinOnReplay(t *testing.T) {
 	if builtin.len() != 1 {
 		t.Fatalf("replay delivered %d events to the built-in consumer, want 1 unclaimed", builtin.len())
 	}
-	if builtin.got[0].EndpointBehavior == 0xFE01 {
+	if builtin.got[0].EndpointBehavior == 0x8001 {
 		t.Error("the claimed route reached the built-in consumer through the replay")
 	}
 }
@@ -195,7 +195,7 @@ func TestNoRegistryDeliversEverythingToBuiltin(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 	ev := peerEvent(bgp.FamilyVPNv4, "192.0.2.1")
-	ev.EndpointBehavior = 0xFE01
+	ev.EndpointBehavior = 0x8001
 	src.emit(ev)
 	if builtin.len() != 1 {
 		t.Fatalf("got %d events, want 1", builtin.len())
@@ -218,17 +218,17 @@ func TestPeerEventIsNotLocal(t *testing.T) {
 // upgrade that narrows the set actually gives the dropped codepoints up.
 func TestReplaceNarrowsTheClaimSet(t *testing.T) {
 	r := NewClaimRegistry(reservedForTest)
-	if err := r.Replace("acl-prefix", []uint16{0xFE01, 0xFE02}); err != nil {
+	if err := r.Replace("acl-prefix", []uint16{0x8001, 0x8002}); err != nil {
 		t.Fatalf("first replace: %v", err)
 	}
-	if err := r.Replace("acl-prefix", []uint16{0xFE01}); err != nil {
+	if err := r.Replace("acl-prefix", []uint16{0x8001}); err != nil {
 		t.Fatalf("narrowing replace: %v", err)
 	}
-	if r.IsClaimed(0xFE02) {
+	if r.IsClaimed(0x8002) {
 		t.Fatal("a dropped codepoint stayed claimed")
 	}
 	// Which means another plugin can take it.
-	if err := r.Replace("successor", []uint16{0xFE02}); err != nil {
+	if err := r.Replace("successor", []uint16{0x8002}); err != nil {
 		t.Fatalf("claiming the released codepoint: %v", err)
 	}
 }
@@ -238,23 +238,23 @@ func TestReplaceNarrowsTheClaimSet(t *testing.T) {
 // asked for something impossible.
 func TestReplaceRejectionKeepsTheOldSet(t *testing.T) {
 	r := NewClaimRegistry(reservedForTest)
-	if err := r.Replace("holder", []uint16{0xFE01}); err != nil {
+	if err := r.Replace("holder", []uint16{0x8001}); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
-	if err := r.Replace("newcomer", []uint16{0xFE02}); err != nil {
+	if err := r.Replace("newcomer", []uint16{0x8002}); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
 	// newcomer tries to take a codepoint holder owns.
-	if err := r.Replace("newcomer", []uint16{0xFE01, 0xFE03}); err == nil {
+	if err := r.Replace("newcomer", []uint16{0x8001, 0x8003}); err == nil {
 		t.Fatal("a conflicting replace was accepted")
 	}
-	if holder, _ := r.HolderOf(0xFE01); holder != "holder" {
-		t.Errorf("0xFE01 moved to %q", holder)
+	if holder, _ := r.HolderOf(0x8001); holder != "holder" {
+		t.Errorf("0x8001 moved to %q", holder)
 	}
-	if holder, _ := r.HolderOf(0xFE02); holder != "newcomer" {
+	if holder, _ := r.HolderOf(0x8002); holder != "newcomer" {
 		t.Error("the rejected replace dropped the plugin's existing claim")
 	}
-	if r.IsClaimed(0xFE03) {
+	if r.IsClaimed(0x8003) {
 		t.Error("a rejected replace took one of the codepoints anyway")
 	}
 }
@@ -263,13 +263,13 @@ func TestReplaceRejectionKeepsTheOldSet(t *testing.T) {
 // with no behaviors means.
 func TestReplaceWithNothingReleases(t *testing.T) {
 	r := NewClaimRegistry(reservedForTest)
-	if err := r.Replace("acl-prefix", []uint16{0xFE01}); err != nil {
+	if err := r.Replace("acl-prefix", []uint16{0x8001}); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
 	if err := r.Replace("acl-prefix", nil); err != nil {
 		t.Fatalf("empty replace: %v", err)
 	}
-	if r.IsClaimed(0xFE01) {
+	if r.IsClaimed(0x8001) {
 		t.Fatal("an empty replace left a claim behind")
 	}
 }
@@ -288,7 +288,7 @@ func TestNilRegistryReplace(t *testing.T) {
 	if err := r.Replace("acl-prefix", nil); err != nil {
 		t.Fatalf("empty replace on a nil registry: %v", err)
 	}
-	if err := r.Replace("acl-prefix", []uint16{0xFE01}); err == nil {
+	if err := r.Replace("acl-prefix", []uint16{0x8001}); err == nil {
 		t.Fatal("a nil registry accepted a claim")
 	}
 }

@@ -4,7 +4,7 @@
 #
 # The plugin is granted `advertise` and `local_sid`. Its config selects
 # the prefix, locator and eBPF endpoint slot. The daemon allocates the SID;
-# the plugin advertises it with behavior codepoint 0xFE01, whose meaning
+# the plugin advertises it with behavior codepoint 0x8001, whose meaning
 # is supplied by the receiving plugin.
 #
 # The endpoint dispatches to the plugin's own eBPF half in slot 32, then
@@ -128,7 +128,7 @@ ip route replace 10.2.0.0/24 dev eth2 table 100
 # --- the control-plane plugin ----------------------------------------------
 # The plugin's JSON configuration names only what the registration below
 # does not: the prefix to advertise, its next hop (this node's loopback) and
-# the VRF its End.DT4 handoff decaps into. The behavior (0xFE01), the locator
+# the VRF its End.DT4 handoff decaps into. The behavior (0x8001), the locator
 # it allocates a SID from (LOC2), the VRF it advertises into (vrf-cust) and
 # the slot of its own eBPF half (32) come from the registration's claim and
 # scope, which the plugin reads in Configure.
@@ -166,7 +166,7 @@ esac
     --name custom-behavior \
     "${backend_args[@]}" \
     --config /tmp/plugin-config.json \
-    --behavior 0xFE01 \
+    --behavior 0x8001 \
     --family vpnv4 --tick-ms 1000 \
     --capability advertise --capability local_sid \
     --vrf vrf-cust --locator LOC2 --endpoint-slot 32 || true

@@ -35,7 +35,7 @@ func (m *Manager) unregisterUnrestored(name string) error {
 			r.RefreshBuiltinClaims()
 		}
 	}
-	// Refresh while private behaviors are still claimed, as for running plugins.
+	// Refresh while the plugin's behaviors are still claimed, as for running plugins.
 	if m.claims != nil {
 		m.claims.Release(name)
 	}

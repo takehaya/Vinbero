@@ -16,7 +16,7 @@ func TestDecodeHostEventsAndOwnTheirBuffers(t *testing.T) {
 	batch := &v1.PluginEventBatch{Events: []*v1.PluginEvent{
 		{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Sequence: 99, Route: &v1.PluginRoute{
 			Family: "vpnv6", IsWithdraw: true, Peer: "2001:db8::1", PathId: 0xffffffff,
-			EndpointBehavior: 0xfe01, Rd: "65000:1", Prefix: "2001:db8:1::/64",
+			EndpointBehavior: 0x8001, Rd: "65000:1", Prefix: "2001:db8:1::/64",
 			Srv6Sid: "fc00::1", NextHop: "2001:db8::2", RouteTargets: []string{"65000:1", "65000:2"},
 			Color: 42, Mac: "02:00:00:00:00:01", IpAddr: "10.0.0.1", EthernetTag: 12, Esi: []byte{1, 2, 3},
 			UnknownAttrs: []*v1.PluginUnknownAttribute{{Type: 253, Flags: 192, Value: []byte{4, 5, 6}}},
@@ -42,7 +42,7 @@ func TestDecodeHostEventsAndOwnTheirBuffers(t *testing.T) {
 	want := []cplane.Event{
 		{Kind: cplane.EventRoute, Sequence: 99, Route: cplane.Route{
 			Family: "vpnv6", Withdraw: true, Peer: "2001:db8::1", PathID: 0xffffffff,
-			EndpointBehavior: 0xfe01, RD: "65000:1", Prefix: "2001:db8:1::/64", SRv6SID: "fc00::1",
+			EndpointBehavior: 0x8001, RD: "65000:1", Prefix: "2001:db8:1::/64", SRv6SID: "fc00::1",
 			NextHop: "2001:db8::2", RouteTargets: []string{"65000:1", "65000:2"}, Color: 42,
 			MAC: "02:00:00:00:00:01", IPAddr: "10.0.0.1", EthernetTag: 12, ESI: []byte{1, 2, 3},
 			UnknownAttributes: []cplane.UnknownAttribute{{Type: 253, Flags: 192, Value: []byte{4, 5, 6}}},
@@ -161,9 +161,9 @@ func TestTypedDeclarationsMatchHostProtobuf(t *testing.T) {
 		},
 			&v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{{TriggerPrefix: "10.0.0.0/24", Segments: []string{"fc00::1"}, Vrf: "vpn-a"}}}},
 		{"advertise", cplane.Advertise, func(c *cplane.Client) error {
-			return c.ApplyAdvertise([]cplane.AdvertisedRoute{{Family: "vpnv4", Prefix: "10.0.0.0/24", SRv6SID: "fc00::1", EndpointBehavior: 0xfe01, NextHop: "2001:db8::1", VRF: "vpn-a"}})
+			return c.ApplyAdvertise([]cplane.AdvertisedRoute{{Family: "vpnv4", Prefix: "10.0.0.0/24", SRv6SID: "fc00::1", EndpointBehavior: 0x8001, NextHop: "2001:db8::1", VRF: "vpn-a"}})
 		},
-			&v1.PluginApplyChunk{AdvertisedRoutes: []*v1.PluginAdvertisedRoute{{Family: "vpnv4", Prefix: "10.0.0.0/24", Srv6Sid: "fc00::1", EndpointBehavior: 0xfe01, NextHop: "2001:db8::1", Vrf: "vpn-a"}}}},
+			&v1.PluginApplyChunk{AdvertisedRoutes: []*v1.PluginAdvertisedRoute{{Family: "vpnv4", Prefix: "10.0.0.0/24", Srv6Sid: "fc00::1", EndpointBehavior: 0x8001, NextHop: "2001:db8::1", Vrf: "vpn-a"}}}},
 		{"local SID", cplane.LocalSIDs, func(c *cplane.Client) error {
 			return c.ApplyLocalSIDs([]cplane.LocalSID{{Name: "self", Locator: "main", Slot: 33, AuxRaw: []byte{1, 2, 3}, DecapVRF: "vpn-a"}})
 		},

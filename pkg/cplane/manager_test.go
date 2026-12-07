@@ -483,7 +483,7 @@ func TestUnregisterFlushesOwnedState(t *testing.T) {
 	src := newFakeSource()
 	claims := newFakeClaims()
 	m, ops := newTestManager(t, src, claims)
-	reg := Registration{Name: "declare", Module: declareModule(t), Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: testScope()}
+	reg := Registration{Name: "declare", Module: declareModule(t), Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope()}
 	if err := m.Register(context.Background(), reg); err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -553,7 +553,7 @@ func TestRegisterRejectedWhenClaimFails(t *testing.T) {
 	err := m.Register(context.Background(), Registration{
 		Name:         "declare",
 		Module:       declareModule(t),
-		Behaviors:    []uint16{0xFE01},
+		Behaviors:    []uint16{0x8001},
 		Capabilities: testCaps(), Scope: testScope(),
 	})
 	if err == nil {
@@ -575,7 +575,7 @@ func TestFailedInstantiationReleasesClaim(t *testing.T) {
 	err := m.Register(context.Background(), Registration{
 		Name:      "broken",
 		Module:    []byte("not wasm at all"),
-		Behaviors: []uint16{0xFE01},
+		Behaviors: []uint16{0x8001},
 	})
 	if err == nil {
 		t.Fatal("a malformed module was accepted")
@@ -603,7 +603,7 @@ func TestClaimWithoutRegistryIsRefused(t *testing.T) {
 	err := m.Register(context.Background(), Registration{
 		Name:         "declare",
 		Module:       declareModule(t),
-		Behaviors:    []uint16{0xFE01},
+		Behaviors:    []uint16{0x8001},
 		Capabilities: testCaps(), Scope: testScope(),
 	})
 	if err == nil {
@@ -638,7 +638,7 @@ func TestEncodeRouteEventCarriesUnknownAttributes(t *testing.T) {
 	ev := bgp.RouteEvent{
 		Family:           bgp.FamilyVPNv4,
 		Source:           bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1"), PathID: 7},
-		EndpointBehavior: 0xFE01,
+		EndpointBehavior: 0x8001,
 		VPN: &bgp.VPNRoute{
 			RD: "65000:1", Prefix: "10.0.0.0/24", SRv6SID: "fd00:1::100",
 			NextHop: "2001:db8::1", RTs: []string{"65000:1"}, Color: 100,
@@ -649,8 +649,8 @@ func TestEncodeRouteEventCarriesUnknownAttributes(t *testing.T) {
 	if got.GetFamily() != "vpnv4" || got.GetPeer() != "192.0.2.1" || got.GetPathId() != 7 {
 		t.Fatalf("identity fields wrong: %+v", got)
 	}
-	if got.GetEndpointBehavior() != 0xFE01 {
-		t.Errorf("endpoint behavior = %#x, want 0xFE01", got.GetEndpointBehavior())
+	if got.GetEndpointBehavior() != 0x8001 {
+		t.Errorf("endpoint behavior = %#x, want 0x8001", got.GetEndpointBehavior())
 	}
 	if got.GetRd() != "65000:1" || got.GetPrefix() != "10.0.0.0/24" || got.GetSrv6Sid() != "fd00:1::100" {
 		t.Errorf("VPN fields wrong: %+v", got)
@@ -1161,7 +1161,7 @@ func TestFailedInstantiationLeavesNoState(t *testing.T) {
 	err = m.Register(context.Background(), Registration{
 		Name:   "custom-behavior",
 		Module: examplePlugin(t),
-		Config: append(exampleConfig(0xFE01, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
+		Config: append(exampleConfig(0x8001, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
 			// A trailing byte that cannot be parsed, so configure returns
 			// non-zero after it has already declared.
 			0xff),
@@ -1203,8 +1203,8 @@ func TestFailedUpgradeLeavesTheRunningPluginAlone(t *testing.T) {
 	good := Registration{
 		Name:         "custom-behavior",
 		Module:       examplePlugin(t),
-		Config:       exampleConfig(0xFE01, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
-		Behaviors:    []uint16{0xFE01},
+		Config:       exampleConfig(0x8001, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
+		Behaviors:    []uint16{0x8001},
 		Capabilities: testCaps(), Scope: testScope(),
 	}
 	if err := m.Register(context.Background(), good); err != nil {
@@ -1587,7 +1587,7 @@ func TestUnregisterDoesNotHandTheRoutesToTheBuiltins(t *testing.T) {
 
 	reg := Registration{
 		Name: "declare", Module: declareModule(t),
-		Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: testScope(),
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(),
 	}
 	if err := m.Register(context.Background(), reg); err != nil {
 		t.Fatalf("register: %v", err)
@@ -1678,7 +1678,7 @@ func TestAPluginThatCannotBeRestoredIsVisibleAndCanBeForgotten(t *testing.T) {
 	store := newTestStore(t)
 	broken := Registration{
 		Name: "broken", Module: []byte("not a wasm module"),
-		Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: testScope(),
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(),
 	}
 	if err := store.Save(broken); err != nil {
 		t.Fatalf("save: %v", err)
@@ -1703,7 +1703,7 @@ func TestAPluginThatCannotBeRestoredIsVisibleAndCanBeForgotten(t *testing.T) {
 	if unrestored[0].Reason == "" {
 		t.Error("nothing says why it would not start")
 	}
-	if len(unrestored[0].Behaviors) != 1 || unrestored[0].Behaviors[0] != 0xFE01 {
+	if len(unrestored[0].Behaviors) != 1 || unrestored[0].Behaviors[0] != 0x8001 {
 		t.Errorf("behaviors = %v, want the codepoint still claimed on its behalf", unrestored[0].Behaviors)
 	}
 	// The claim really is still held, which is why this matters.
@@ -1794,7 +1794,7 @@ func TestAFailedRegistrationDoesNotRetractFromTheBuiltins(t *testing.T) {
 	err := m.Register(context.Background(), Registration{
 		Name:         "broken",
 		Module:       []byte("not a wasm module"),
-		Behaviors:    []uint16{0xFE01},
+		Behaviors:    []uint16{0x8001},
 		Capabilities: testCaps(), Scope: testScope(),
 	})
 	if err == nil {
@@ -1810,7 +1810,7 @@ func TestAFailedRegistrationDoesNotRetractFromTheBuiltins(t *testing.T) {
 	// A registration that succeeds does retract, since that is the point.
 	if err := m.Register(context.Background(), Registration{
 		Name: "declare", Module: declareModule(t),
-		Behaviors: []uint16{0xFE02}, Capabilities: testCaps(), Scope: testScope(),
+		Behaviors: []uint16{0x8002}, Capabilities: testCaps(), Scope: testScope(),
 	}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -2006,7 +2006,7 @@ func TestARegistrationWhosePruneFailsIsStoppedButPersisted(t *testing.T) {
 	// First registration installs the fixture's declared entry.
 	wide := Registration{
 		Name: "declare", Module: declareModule(t),
-		Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: testScope(),
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(),
 	}
 	if err := m.Register(context.Background(), wide); err != nil {
 		t.Fatalf("register wide: %v", err)
@@ -2046,7 +2046,7 @@ func TestARegistrationWhosePruneFailsIsStoppedButPersisted(t *testing.T) {
 	}
 	err = m.Register(context.Background(), Registration{
 		Name: "declare", Module: declareModule(t),
-		Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: narrow,
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: narrow,
 	})
 	if err == nil {
 		t.Fatal("re-register reported success while state outside the new scope is still installed")
@@ -2102,7 +2102,7 @@ func makeUnrestoredViaFailedPrune(t *testing.T, m *Manager, src *fakeSource, ops
 	t.Helper()
 	if err := m.Register(context.Background(), Registration{
 		Name: name, Module: declareModule(t),
-		Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: testScope(),
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(),
 	}); err != nil {
 		t.Fatalf("register wide: %v", err)
 	}
@@ -2134,7 +2134,7 @@ func makeUnrestoredViaFailedPrune(t *testing.T, m *Manager, src *fakeSource, ops
 	}
 	if err := m.Register(context.Background(), Registration{
 		Name: name, Module: declareModule(t),
-		Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: narrow,
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: narrow,
 	}); err == nil {
 		t.Fatal("re-register reported success while state outside the new scope is still installed")
 	}
@@ -2198,7 +2198,7 @@ func TestASuccessfulReRegisterClearsTheUnrestoredRecord(t *testing.T) {
 	// reached.
 	if err := m.Register(context.Background(), Registration{
 		Name: "declare", Module: declareModule(t),
-		Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: testScope(),
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(),
 	}); err != nil {
 		t.Fatalf("re-register: %v", err)
 	}
@@ -2242,12 +2242,12 @@ func TestForgetRefusesAPluginThatIsRunning(t *testing.T) {
 	m, _ := newTestManager(t, src, claims)
 	if err := m.Register(context.Background(), Registration{
 		Name: "declare", Module: declareModule(t),
-		Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: testScope(),
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(),
 	}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
 	// Simulate the window: the plugin is running and also recorded unrestored.
-	m.recordUnrestored(Registration{Name: "declare", Behaviors: []uint16{0xFE01}}, errContext("persist failed"))
+	m.recordUnrestored(Registration{Name: "declare", Behaviors: []uint16{0x8001}}, errContext("persist failed"))
 
 	if err := m.Forget("declare"); err == nil || !strings.Contains(err.Error(), "running") {
 		t.Fatalf("Forget acted on a running plugin: %v", err)

@@ -183,9 +183,9 @@ func TestAdvertiseUnicast(t *testing.T) {
 // on the route. It is not checked against the behaviors vinbero knows,
 // because an unrecognized one is exactly the point.
 func TestVPNEndpointBehaviorOverride(t *testing.T) {
-	r := bgp.VPNRoute{Family: bgp.FamilyVPNv4, EndpointBehavior: 0xFE01}
-	if got := vpnEndpointBehavior(r); uint16(got) != 0xFE01 {
-		t.Fatalf("behavior = %#x, want the route's own %#x", uint16(got), 0xFE01)
+	r := bgp.VPNRoute{Family: bgp.FamilyVPNv4, EndpointBehavior: 0x8001}
+	if got := vpnEndpointBehavior(r); uint16(got) != 0x8001 {
+		t.Fatalf("behavior = %#x, want the route's own %#x", uint16(got), 0x8001)
 	}
 	// Zero still means the family default, so ordinary routes are
 	// unaffected.

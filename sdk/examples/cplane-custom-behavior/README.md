@@ -6,8 +6,8 @@ The implementation lives in the shared [`customcontroller`](../../go/cplane/cust
 This example supplies the WASM entry points and host transport; the daemon's native adapter calls the same controller.
 
 This is the control-plane half of the case the plugin mechanism exists for.
-You define a behavior of your own, number it outside the standardized
-codepoint space, implement its forwarding as a data-plane plugin in an eBPF
+You define a behavior of your own, number it from the IANA Private Use
+range (0x8000–0x87FF), implement its forwarding as a data-plane plugin in an eBPF
 slot, and let this half of the plugin claim the codepoint, watch for routes
 carrying it, and program the headend entries that steer traffic into the
 SID each advertisement names.
@@ -117,7 +117,7 @@ register a receive-only instance handling `10.7.0.0/16`:
 ./out/bin/vinbero plugin cplane register \
     --name custom-behavior \
     --wasm sdk/examples/cplane-custom-behavior/plugin.wasm \
-    --behavior 0xFE01 \
+    --behavior 0x8001 \
     --family vpnv4 \
     --capability headend \
     --headend-prefix 10.7.0.0/16 \
@@ -144,7 +144,7 @@ EOF
     --name custom-behavior \
     --wasm sdk/examples/cplane-custom-behavior/plugin.wasm \
     --config /tmp/custom-behavior.json \
-    --behavior 0xFE01 \
+    --behavior 0x8001 \
     --family vpnv4 \
     --capability headend --capability advertise --capability local_sid \
     --headend-prefix 10.7.0.0/16 \
@@ -183,7 +183,7 @@ registration instead of being ignored.
 {
   "schema_version": 1,
   "routing": {
-    "behavior": 65025,
+    "behavior": 32769,
     "headend_prefixes": ["10.7.0.0/16"],
     "locator": "main",
     "slot": 33,
@@ -200,7 +200,7 @@ value, leave the key out and the plugin takes it from the registration:
 
 | key | meaning | when omitted |
 |---|---|---|
-| `behavior` | endpoint behavior codepoint to steer | the claimed behavior if exactly one is claimed; `0xFE01` if none |
+| `behavior` | endpoint behavior codepoint to steer | the claimed behavior if exactly one is claimed; `0x8001` if none |
 | `headend_prefixes` | IPv4 receive prefixes (CIDR) | the IPv4 prefixes of the headend scope; none at all if the scope has only IPv6 prefixes |
 | `headend_vrf` | VRF the headend entries of received routes are declared in; packets are looked up in the VRF of the access circuit they enter on, so a receiver serving a tenant names the tenant's VRF (the registration must grant it with `--vrf`). The claim keeps Vinbero's own applier off a received route's prefix only in the VRFs that import the route's route targets, so name one of those | the global VRF; it is not taken from the scope's VRFs, which also serve advertisements and decapsulation |
 | `locator` | locator to take a local SID from | the scope's locator, if it lists exactly one |

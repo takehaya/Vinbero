@@ -9,7 +9,7 @@ import (
 )
 
 func TestBehaviorMatchesVPNServiceSID(t *testing.T) {
-	r := bgp.VPNRoute{Family: bgp.FamilyVPNv4, Prefix: "10.0.0.0/24", RD: "65000:100", SRv6SID: "fd00:1::", NextHop: "2001:db8::1", EndpointBehavior: 0xfe01}
+	r := bgp.VPNRoute{Family: bgp.FamilyVPNv4, Prefix: "10.0.0.0/24", RD: "65000:100", SRv6SID: "fd00:1::", NextHop: "2001:db8::1", EndpointBehavior: 0x8001}
 	p, err := encodeVPNPath(r)
 	if err != nil {
 		t.Fatal(err)
@@ -37,7 +37,7 @@ func TestBehaviorMatchesEVPNServiceSID(t *testing.T) {
 	}
 	for _, attr := range p.Attrs {
 		if psid, ok := attr.(*gobgppkt.PathAttributePrefixSID); ok {
-			l3 := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:2::"), gobgppkt.SRBehavior(0xfe01)))
+			l3 := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:2::"), gobgppkt.SRBehavior(0x8001)))
 			psid.TLVs = append([]gobgppkt.PrefixSIDTLVInterface{l3}, psid.TLVs...)
 		}
 	}

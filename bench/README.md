@@ -33,12 +33,12 @@ generic、統計と liveness prober は無効です。
 
 cplane は [Go example](../sdk/examples/cplane-custom-behavior/README.md) を受信専用で登録し、
 `headend` capability と `10.0.2.0/24` の scope だけを付与します。
-claim できる private behavior `0xFE01` を広告し、builtin / relay は標準 End.DT4 の
+claim できる IANA Private Use の behavior `0x8001` を広告し、builtin / relay は標準 End.DT4 の
 `0x0013` を広告します。builtin の codepoint を plugin が claim する制約は変更しません。
-この private codepoint の転送動作を End.DT4 と同じにするのは、この測定 topology 内の設定です。
+この Private Use codepoint の転送動作を End.DT4 と同じにするのは、この測定 topology 内の設定です。
 
 builtin-idle は cplane と同一の WASM を読み込み、`vpnv6` だけを購読し、scope を
-`10.0.254.0/24` に限定します。`0xFE01` を claim しますが、流す経路は builtin と同じ
+`10.0.254.0/24` に限定します。`0x8001` を claim しますが、流す経路は builtin と同じ
 vpnv4 / `0x0013` です。初期 replay が完了し、plugin の所有 headend が0件であることを
 確認します。tick は cplane と同じ1秒周期で動きます。builtin-idle と builtin の比較では、
 WASM の登録と定期処理がある状態で builtin の反映時間がどう変わるかを調べます。

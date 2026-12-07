@@ -11,8 +11,9 @@ import (
 )
 
 // DefaultBehavior is used when neither the configuration nor the
-// registration's behavior claim names one.
-const DefaultBehavior = 0xFE01
+// registration's behavior claim names one. It is in IANA Private Use
+// (0x8000-0x87FF).
+const DefaultBehavior = 0x8001
 
 // Config describes routing and opaque endpoint data. Registration separately
 // grants capabilities and scope; AuxRaw has meaning only to the Dplane plugin.

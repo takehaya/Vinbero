@@ -5,7 +5,7 @@
 # plugin does the whole job it exists for:
 #   1. both plugins are registered and running;
 #   2. pe-osaka's plugin originates a VPN route carrying its own SRv6
-#      endpoint behavior codepoint (0xFE01), which no standard assigns;
+#      endpoint behavior codepoint (0x8001, from IANA Private Use);
 #   3. pe-tokyo's plugin -- not vinbero's own applier -- turns that route
 #      into a headend entry, because the claimed codepoint withholds it
 #      from the applier;
@@ -41,9 +41,9 @@ TOKYO_LOOPBACK=2001:db8:ff::1
 OSAKA_LOOPBACK=2001:db8:ff::2
 
 # The behavior codepoint pe-osaka's plugin stamps into the SID TLV.
-# 0xFE01 is outside the standardized space on purpose: vinbero refuses a
-# claim on any behavior it implements itself.
-PLUGIN_BEHAVIOR=0xFE01
+# 0x8001 is from IANA Private Use (0x8000-0x87FF) on purpose: vinbero
+# refuses a claim on any behavior it implements itself.
+PLUGIN_BEHAVIOR=0x8001
 
 # The block the plugin allocates its SID from, and the eBPF slot that SID
 # dispatches to. The address itself is not spelled here: the plugin asks
@@ -377,7 +377,7 @@ dexec "$PE_TOKYO" sh -c 'echo "{\"schema_version\":1,\"routing\":{\"headend_pref
 # returns the plugin's error to the CLI; WASM logs it through the daemon.
 if out=$(dexec "$PE_TOKYO" vbctl plugin cplane register \
     --name custom-behavior "${backend_args[@]}" --config /tmp/plugin-config.json \
-    --behavior 0xFE01 --family vpnv4 --tick-ms 1000 \
+    --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
     --capability headend --headend-prefix 10.99.0.0/16 2>&1); then
     ng "a configuration outside the headend scope was accepted"
 else
@@ -396,7 +396,7 @@ fi
 # assertions in step 1 would not.
 if dexec "$PE_TOKYO" vbctl plugin cplane register \
     --name custom-behavior "${backend_args[@]}" --config /tmp/plugin-config.json \
-    --behavior 0xFE01 --family vpnv4 --tick-ms 1000 \
+    --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
     --capability headend >/dev/null 2>&1; then
     if retry_n 10 bash -c "! docker exec $PE_TOKYO vbctl headend-v4 list --vrf global 2>/dev/null | grep -q '$OSAKA_PREFIX'"; then
         ok "$OSAKA_PREFIX was not installed under a scope that does not cover it"
@@ -418,7 +418,7 @@ fi
 # comes back, so the refusal above was the scope and not a broken plugin.
 if dexec "$PE_TOKYO" vbctl plugin cplane register \
     --name custom-behavior "${backend_args[@]}" \
-    --behavior 0xFE01 --family vpnv4 --tick-ms 1000 \
+    --behavior 0x8001 --family vpnv4 --tick-ms 1000 \
     --capability headend --headend-prefix 10.2.0.0/16 >/dev/null 2>&1; then
     if retry_n 10 bash -c "docker exec $PE_TOKYO vbctl headend-v4 list --vrf global 2>/dev/null | grep -q '$OSAKA_PREFIX'"; then
         ok "$OSAKA_PREFIX came back once the scope covered it"

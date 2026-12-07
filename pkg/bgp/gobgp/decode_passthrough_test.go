@@ -42,7 +42,7 @@ func TestDecodeEndpointBehavior(t *testing.T) {
 // an operator's own behavior looks exactly like this, and a plugin claiming
 // it can only do so if the number reaches the control plane.
 func TestDecodeEndpointBehaviorKeepsUnrecognizedCodepoint(t *testing.T) {
-	const experimental = 0xFE01
+	const experimental = 0x8001
 	psid := prefixSIDWithBehavior(netip.MustParseAddr("fd00:1:1::200"), experimental)
 	if got := decodeEndpointBehavior([]gobgppkt.PathAttributeInterface{psid}, 0, gobgppkt.TLVTypeSRv6L3Service); got != experimental {
 		t.Errorf("decodeEndpointBehavior = %#x, want %#x", got, experimental)

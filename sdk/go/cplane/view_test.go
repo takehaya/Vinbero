@@ -16,7 +16,7 @@ func viewCount(v *cplane.RouteView) int {
 }
 
 func TestRouteViewSeparatesInputIdentityFromForwardingPrefix(t *testing.T) {
-	base := cplane.Route{Family: "vpnv4", RD: "65000:1", Prefix: "10.0.0.7/24", Peer: "192.0.2.1", EndpointBehavior: 0xfe01, SRv6SID: "fc00::1"}
+	base := cplane.Route{Family: "vpnv4", RD: "65000:1", Prefix: "10.0.0.7/24", Peer: "192.0.2.1", EndpointBehavior: 0x8001, SRv6SID: "fc00::1"}
 	v := cplane.RouteView{}
 	v.Update([]cplane.Event{routeEvent(base)})
 	alternatives := []cplane.Route{base, base, base}

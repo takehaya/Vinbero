@@ -108,7 +108,7 @@ func TestStatsReportWhatAPluginHolds(t *testing.T) {
 	if err := m.Register(context.Background(), Registration{
 		Name:         "declare",
 		Module:       declareModule(t),
-		Behaviors:    []uint16{0xFE01},
+		Behaviors:    []uint16{0x8001},
 		Capabilities: testCaps(), Scope: testScope(),
 	}); err != nil {
 		t.Fatalf("register: %v", err)
@@ -127,7 +127,7 @@ func TestStatsReportWhatAPluginHolds(t *testing.T) {
 	if s.HeadendEntries != 1 {
 		t.Errorf("headend entries = %d, want the one it declared", s.HeadendEntries)
 	}
-	if len(s.Behaviors) != 1 || s.Behaviors[0] != 0xFE01 {
+	if len(s.Behaviors) != 1 || s.Behaviors[0] != 0x8001 {
 		t.Errorf("behaviors = %v", s.Behaviors)
 	}
 	if strings.Join(s.Capabilities, ",") == "" {

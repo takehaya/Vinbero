@@ -15,7 +15,7 @@ import (
 func TestGrantsMatchHostProtobuf(t *testing.T) {
 	data, err := proto.Marshal(&v1.PluginGrants{
 		Version: 1, Capabilities: []string{"advertise", "headend"}, Families: []string{"vpnv4"},
-		Behaviors: []uint32{0xfe01, 0xfe02}, Locators: []string{"main"}, Vrfs: []string{"vpn-a", "vpn-b"},
+		Behaviors: []uint32{0x8001, 0x8002}, Locators: []string{"main"}, Vrfs: []string{"vpn-a", "vpn-b"},
 		HeadendPrefixes: []string{"10.2.0.0/16", "2001:db8::/32"},
 		HeadendV4Slots:  []uint32{16}, HeadendV6Slots: []uint32{17}, EndpointSlots: []uint32{33, 0xffffffff},
 	})
@@ -33,7 +33,7 @@ func TestGrantsMatchHostProtobuf(t *testing.T) {
 	}
 	want := cplane.Grants{
 		Capabilities: []string{"advertise", "headend"}, Families: []string{"vpnv4"},
-		Behaviors: []uint32{0xfe01, 0xfe02}, Locators: []string{"main"}, VRFs: []string{"vpn-a", "vpn-b"},
+		Behaviors: []uint32{0x8001, 0x8002}, Locators: []string{"main"}, VRFs: []string{"vpn-a", "vpn-b"},
 		HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.2.0.0/16"), netip.MustParsePrefix("2001:db8::/32")},
 		HeadendV4Slots:  []uint32{16}, HeadendV6Slots: []uint32{17}, EndpointSlots: []uint32{33, 0xffffffff, 34},
 	}

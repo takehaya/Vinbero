@@ -14,7 +14,7 @@ import (
 // registration cannot: here, the prefix to advertise and its next hop.
 func TestSDKPluginConfiguresFromGrants(t *testing.T) {
 	opts := cplaneharness.Options{
-		Behaviors: []uint16{0xFE02},
+		Behaviors: []uint16{0x8002},
 		Scope: cplane.ScopeSpec{Locators: []string{"main"}, VRFs: []string{"vpn-a"},
 			HeadendPrefixes: []string{"10.2.0.0/16"}, EndpointSlots: []uint32{33}},
 	}
@@ -24,7 +24,7 @@ func TestSDKPluginConfiguresFromGrants(t *testing.T) {
 		r.EndpointBehavior = behavior
 		return r
 	}
-	for _, r := range []*v1.PluginRoute{route("10.2.1.0/24", 0xFE02), route("10.3.0.0/24", 0xFE02), route("10.2.2.0/24", 0xFE01)} {
+	for _, r := range []*v1.PluginRoute{route("10.2.1.0/24", 0x8002), route("10.3.0.0/24", 0x8002), route("10.2.2.0/24", 0x8001)} {
 		if _, err := receiver.Route(r); err != nil {
 			t.Fatal(err)
 		}
@@ -171,7 +171,7 @@ func TestSDKPluginRetriesLatestHeadendWithoutNewRouteEvent(t *testing.T) {
 
 func TestSDKPluginRetriesLocalSIDBeforeAdvertising(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
-		Config:      exampleConfig(0xFE01, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Config:      exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
 		DenyCommits: true,
 	})
 	if len(h.Declarations()) != 0 {
@@ -192,7 +192,7 @@ func TestSDKPluginRetriesLocalSIDBeforeAdvertising(t *testing.T) {
 
 func TestSDKPluginRetriesCleanupAfterSendingIsDisabled(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
-		Config: exampleConfig(0xFE01, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Config: exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
 	})
 	before := len(h.Declarations())
 	h.SetDenyCommits(true)
@@ -218,7 +218,7 @@ func TestSDKPluginRetriesCleanupAfterSendingIsDisabled(t *testing.T) {
 
 func TestSDKPluginReallocatesWhenLocatorChanges(t *testing.T) {
 	config := func(locator string) []byte {
-		return exampleConfig(0xFE01, locator, "10.7.0.0/24", "vpn-a", 33, "2001:db8::1")
+		return exampleConfig(0x8001, locator, "10.7.0.0/24", "vpn-a", 33, "2001:db8::1")
 	}
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{Config: config("main")})
 	advertisedSID := func() string {
@@ -244,7 +244,7 @@ func TestSDKPluginReallocatesWhenLocatorChanges(t *testing.T) {
 func TestSDKSenderDoesNotRetryAnUnavailableHeadendKind(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
 		Capabilities: []string{"advertise", "local_sid"},
-		Config:       exampleConfig(0xFE01, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Config:       exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
 	})
 	if _, err := h.Deliver(replayMarker(v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY, "bgp")); err != nil {
 		t.Fatal(err)
@@ -281,7 +281,7 @@ func TestSDKSenderDoesNotRetryUnavailableSenderKinds(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
 				Capabilities: tt.caps,
-				Config:       exampleConfig(0xFE01, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+				Config:       exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
 			})
 			before := len(h.Logs())
 			for i := 1; i <= 3; i++ {

@@ -195,7 +195,7 @@ data = dict(mode=mode, rate=int(rate), trials=int(trials), namespace_prefix=pref
             kernel=platform.release(), machine=platform.machine(), cpu_affinity=sorted(os.sched_getaffinity(0)),
             kernel_cmdline=Path('/proc/cmdline').read_text().strip(),
             source_commit=provenance['commit'], source_dirty=provenance['dirty'],
-            endpoint_behavior='MUP ST1+ISD / GTP4 argument SID' if mode.startswith('composition-') else ('0xfe01' if mode == 'cplane' else '0x0013'),
+            endpoint_behavior='MUP ST1+ISD / GTP4 argument SID' if mode.startswith('composition-') else ('0x8001' if mode == 'cplane' else '0x0013'),
             sink_profile='synthetic kernel End.DT4, no GTP/UPF conversion' if mode.startswith('composition-') else 'kernel End.DT4',
             endpoint='kernel End.DT4', xdp_mode='generic', persistence=False,
             artifacts={str(Path(p).resolve()): digest(p) for p in artifacts if Path(p).is_file()})
@@ -281,13 +281,13 @@ PY
         plugin_family=vpnv4
         plugin_prefix=10.0.2.0/24
         if [[ "$MODE" == cplane ]]; then
-            behavior=65025
+            behavior=32769
         else
             plugin_family=vpnv6
             plugin_prefix=10.0.254.0/24
         fi
         ctl plugin cplane register --name rq1-receiver --wasm "$WASM" \
-            --behavior 0xFE01 --family "$plugin_family" --capability headend \
+            --behavior 0x8001 --family "$plugin_family" --capability headend \
             --headend-prefix "$plugin_prefix" --tick-ms 1000 > "$trial_dir/register.log"
     elif [[ "$MODE" == relay ]]; then
         launch daemon relay "$ns_rt" "$RELAY" -neighbor fd00:12::2 -rpc 127.0.0.1:18081 > "$trial_dir/relay.log" 2>&1 &

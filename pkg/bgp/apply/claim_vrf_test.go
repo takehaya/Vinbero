@@ -10,9 +10,9 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-// pluginBehavior is a codepoint outside the standardized space, as an
+// pluginBehavior is a codepoint from IANA Private Use (0x8000-0x87FF), as an
 // operator's own behavior is.
-const pluginBehavior = 0xFE01
+const pluginBehavior = 0x8001
 
 // ribSource is a route source with a loc-rib, so a test can run the replay a
 // binding change requests.
