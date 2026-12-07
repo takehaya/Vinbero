@@ -381,9 +381,12 @@ def validate_thresholds(thresholds):
     if thresholds.get('version') != 1:
         raise ValueError('thresholds need version 1')
     limits(thresholds.get('cell'), 'cell')
-    # A move's latency is attributed to its own advertisement only while it
-    # takes effect within the one-second move interval.
-    if thresholds['cell'].get('sentinel_latency_max_us', 0) >= SENTINEL_INTERVAL_US:
+    # The latency limit is what fails a cell with an undetected sentinel
+    # move, and a move's latency is attributed to its own advertisement only
+    # while it takes effect within the one-second move interval.
+    if 'sentinel_latency_max_us' not in thresholds['cell']:
+        raise ValueError('cell.sentinel_latency_max_us is required: it is what fails a cell whose sentinel move never took effect')
+    if thresholds['cell']['sentinel_latency_max_us'] >= SENTINEL_INTERVAL_US:
         raise ValueError(f'cell.sentinel_latency_max_us must be below the {SENTINEL_INTERVAL_US} µs sentinel move interval')
     rule = thresholds.get('r_star', {})
     if (type(rule.get('min_valid_blocks')) is not int or rule['min_valid_blocks'] < 1 or
@@ -686,19 +689,21 @@ def write_ladder_outputs(work, rows, summary):
             lines.append(f"| {mode} | {result['r_star'] if result['r_star'] is not None else '-'} | {result['limited_by']} | "
                          f"{result['first_unmet_rate'] if result['first_unmet_rate'] is not None else '-'} |")
         lines += ['', 'limited_by が instrument の条件は、有効な block が足りず判定できなかったことを示します。', '']
-    lines += ['| 条件 | 水準 | 有効 / 予定 | 合格 | sentinel 中央値 µs | sentinel p99 µs | drain 中央値 µs | burst 中央値 µs | 1k 更新あたり CPU 秒 |',
-              '|---|---|---:|---:|---:|---:|---:|---:|---:|']
+    lines += ['| 条件 | 水準 | 有効 / 予定 | 合格 | sentinel 中央値 µs | sentinel p99 µs | 測れない移動 | drain 中央値 µs | burst 中央値 µs | 1k 更新あたり CPU 秒 |',
+              '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|']
     for mode, levels in summary['cells'].items():
         for level, cell in levels.items():
             sentinel = cell.get('sentinel', {})
             p99 = sentinel.get('latency_p99_us')
             p99_text = fmt(p99) if p99 is not None else (f"max {fmt(sentinel.get('latency_max_us'))}" if sentinel else '-')
             lines.append(f"| {mode} | {level} | {cell['valid']} / {cell['planned']} | {cell['passed']} | "
-                         f"{fmt(sentinel.get('latency_median_us'))} | {p99_text} | {fmt(cell.get('drain_us', {}).get('median'))} | "
+                         f"{fmt(sentinel.get('latency_median_us'))} | {p99_text} | {cell.get('sentinel_unmeasurable', '-')} | "
+                         f"{fmt(cell.get('drain_us', {}).get('median'))} | "
                          f"{fmt(cell.get('burst_us', {}).get('median'))} | {fmt(cell['cpu_per_1k_s'].get('median'), 3)} |")
     lines += ['', 'sentinel の遅延は広告の API 呼び出しの開始から新しい endpoint への最初の probe まで、drain は最後に成功した更新の開始から',
               'rq1mapwatch が全 prefix の一致を見た sweep の終わりまでです。burst は最初の更新の開始から同じ sweep までです。',
-              '合否は thresholds の値で判定し、generator の slot の欠落や probe の品質の問題がある cell は無効として数えません。', '',
+              '合否は thresholds の値で判定し、generator の slot の欠落や probe の品質の問題がある cell は無効として数えません。',
+              '測れない移動は、それより前の移動が自分の窓の中で効かなかったため、遅延を帰属できない移動の数です。分布から除いています。', '',
               '失敗・未完了・warm-up の行も [全試行の CSV](trials.csv) に残しています。', '',
               '[集計 JSON](summary.json) と [測定条件](suite.json) に詳細を保存しています。', '']
     (work / 'report.md').write_text('\n'.join(lines))

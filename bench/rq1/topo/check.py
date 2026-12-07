@@ -351,7 +351,7 @@ class ProbeIndex:
         self.at_endpoint = {}
         for seq, where in arrivals.items():
             for endpoint, at in where.items():
-                self.at_endpoint.setdefault(endpoint, []).append((at, sent[seq][0]))
+                self.at_endpoint.setdefault(endpoint, []).append((at, sent[seq][0], seq))
         for values in self.at_endpoint.values():
             values.sort()
 
@@ -359,17 +359,18 @@ class ProbeIndex:
         lo, hi = bisect.bisect_left(self.send_times, start), bisect.bisect_left(self.send_times, until)
         return [seq for _t, seq in self.by_send[lo:hi]]
 
-    def first_arrival(self, endpoint, at, sent_floor, sent_ceiling):
-        """(receive time, send time) of the first arrival at endpoint from at
-        on, of a probe sent in [sent_floor, sent_ceiling); None without one."""
+    def first_arrival(self, endpoint, at, sent_floor, sent_ceiling, exclude=None):
+        """(receive time, send time, seq) of the first arrival at endpoint
+        from at on, of a probe other than exclude sent in [sent_floor,
+        sent_ceiling); None without one."""
         values = self.at_endpoint.get(endpoint, [])
-        for recv, sent_at in values[bisect.bisect_left(values, (at, -1)):]:
-            if sent_floor <= sent_at < sent_ceiling:
-                return recv, sent_at
+        for recv, sent_at, seq in values[bisect.bisect_left(values, (at, -1, -1)):]:
+            if sent_floor <= sent_at < sent_ceiling and seq != exclude:
+                return recv, sent_at, seq
         return None
 
 
-def move_metrics(index, moves, index_, arrivals, end_ns, measurable=True, sent_floor=0):
+def move_metrics(index, moves, index_, arrivals, end_ns, measurable=True, sent_floor=0, exclude=None):
     at, sid = moves[index]
     new = ENDPOINTS[sid]
     old = ENDPOINTS[moves[index - 1][1]] if index else "pe-a"
@@ -379,8 +380,12 @@ def move_metrics(index, moves, index_, arrivals, end_ns, measurable=True, sent_f
     # probe sent before sent_floor (the probe that showed the previous move
     # in effect), or after the next move, belongs to another transition, so a
     # move that never converged stays undetected.
-    first = index_.first_arrival(new, at, sent_floor, until)
-    first_new, first_sent = first if first else (None, None)
+    first = index_.first_arrival(new, at, sent_floor, until, exclude)
+    first_new, first_sent, first_seq = first if first else (None, None, None)
+    # Seen only after the next move started: the move did not take effect
+    # within its own window, so it counts as undetected. The late latency is
+    # kept for reporting.
+    late = first_new is not None and first_new >= until and index + 1 < len(moves)
     window = index_.sent_between(at, until)
     lost = misdelivered = old_after = other = 0
     for seq in window:
@@ -395,9 +400,10 @@ def move_metrics(index, moves, index_, arrivals, end_ns, measurable=True, sent_f
             else:
                 old_after += 1
     return {"index": index, "at_ns": at, "old": old, "new": new, "sent": len(window), "measurable": measurable,
-            "first_new_sent_ns": first_sent,
-            "latency_us": (first_new - at) / 1000 if first_new is not None and measurable else None,
-            "converged_after_next_move": first_new is not None and first_new >= until,
+            "first_new_sent_ns": first_sent, "first_new_seq": first_seq,
+            "latency_us": (first_new - at) / 1000 if first_new is not None and measurable and not late else None,
+            "late_latency_us": (first_new - at) / 1000 if late and measurable else None,
+            "converged_after_next_move": late,
             "lost": lost, "misdelivered": misdelivered, "old_after_first_new": old_after, "other_endpoint": other}
 
 
@@ -452,16 +458,15 @@ def sentinel_metrics(trial, events):
     # A probe sent before the one that first showed a move in effect may
     # still have taken the older path, so the next move only counts arrivals
     # of probes sent after it.
-    per_move, measurable, floor = [], True, 0
+    per_move, measurable, floor, shown_by = [], True, 0, None
     for i in range(len(moves)):
-        move = move_metrics(i, moves, index, arrivals, end_ns, measurable, floor)
+        move = move_metrics(i, moves, index, arrivals, end_ns, measurable, floor, shown_by)
         per_move.append(move)
-        # Taking effect within its own window means arriving before the next
-        # move as well as being sent before it.
-        measurable = measurable and move["latency_us"] is not None and not move["converged_after_next_move"]
-        # Exclusive: the probe that showed this move in effect cannot also
-        # show the next one, even as a duplicate delivered to the other PE.
-        floor = max(moves[i][0], (move["first_new_sent_ns"] or 0) + 1)
+        measurable = measurable and move["latency_us"] is not None
+        floor = max(moves[i][0], move["first_new_sent_ns"] or 0)
+        # The probe that showed this move in effect cannot also show the
+        # next one, even as a duplicate delivered to the other PE.
+        shown_by = move["first_new_seq"]
     before = [seq for seq, (t, _tag) in sent.items() if t < moves[0][0]]
     initial_other = sum(any(e != "pe-a" for e in arrivals.get(seq, {})) for seq in before)
     if not any("pe-a" in arrivals.get(seq, {}) for seq in before):

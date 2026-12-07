@@ -275,7 +275,9 @@ row from the raw records alone:
   fails through the undetected move, which counts as infinitely late in the
   pooled statistics. A move also counts only arrivals of probes sent after the
   probe that showed the previous move in effect, since earlier ones may still
-  have taken the older path.
+  have taken the older path. A move first seen after the next move started did
+  not take effect within its window: it counts as undetected, and its late
+  latency is kept as `late_latency_us`.
 - `drain_us`: the first `rq1mapwatch` sweep that matched every expected entry,
   minus the start of the last successful load update. `burst_us` uses the
   start of the first update instead. The resolution is the sweep interval or
@@ -323,8 +325,9 @@ rule; `ladder-thresholds.example.json` shows the format with example values:
 
 - `cell`: limits a valid rate cell must meet: a number is a maximum, a boolean
   must match. A metric that is missing fails, except the drain of a cell
-  without load updates. `sentinel_latency_max_us` must stay below the 1 s move
-  interval, the range in which a move's latency belongs to its own
+  without load updates. `sentinel_latency_max_us` is required, since it is what
+  fails a cell whose sentinel move never took effect, and must stay below the
+  1 s move interval, the range in which a move's latency belongs to its own
   advertisement. The limits may name `sentinel_latency_max_us`,
   `sentinel_lost`, `old_after_first_new`, `other_endpoint`, `drain_us`,
   `burst_us`, `final_ok` and `initial_ok`; `sentinel_misdelivered` and the CPU
