@@ -56,6 +56,7 @@ pod から別 node の pod への packet は host veth の XDP で、pod の VRF
 | `deviceMode` | `generic` | host veth の XDP attach mode。`generic` / `driver` |
 | `mtu` | 1436 | veth 両端の MTU |
 | `dataDir` | `/var/lib/vinbero/cni` | attachment の記録を置く directory。記録は container ID と interface 名ごとの file で、DEL と CHECK が読みます |
+| `opLog` | 無し | ADD / DEL / CHECK の 1 回ごとに JSON を 1 行追記する file の絶対 path ([操作の記録](#操作の記録)) |
 | `ipam` | 必須 | 委譲先の IPAM plugin の設定 |
 
 binding の扱いは次のとおりです。
@@ -88,6 +89,30 @@ DEL は記録を読み、逆順に /32 と neighbour の削除 (withdraw)、`Dev
 VRF と binding は最後の pod が消えても残します。
 
 CHECK は記録、IPAM CHECK (whereabouts のように CHECK を実装しない IPAM plugin の "not implemented" は無視します)、pod 側のアドレス、host 側の VRF 所属と /32、`DeviceList` の attach を確かめます。
+
+### 操作の記録
+
+`opLog` を書くと、plugin は ADD / DEL / CHECK を 1 回実行するごとに、その file に JSON を 1 行追記します (JSON Lines)。attachment の記録は DEL が成功すると消えますが、この file には DEL も残ります。Multus の thick plugin のように DEL の失敗を runtime に返さない環境では、どの pod の DEL がなぜ失敗したかをこの file で確かめられます。
+
+```json
+{"command":"ADD","containerId":"7f3c...","ifName":"net1","network":"tenant-a","podNamespace":"default","podName":"web-1","address":"10.100.1.2","start":{"wall":"2026-01-01T00:00:00.100000000Z","monoNs":81234567890},"locked":{"wall":"2026-01-01T00:00:00.101000000Z","monoNs":81235567890},"end":{"wall":"2026-01-01T00:00:00.180000000Z","monoNs":81314567890}}
+```
+
+| field | 意味 |
+|---|---|
+| `command` | `ADD`、`DEL`、`CHECK` |
+| `containerId` / `ifName` | runtime が渡した container ID と interface 名 |
+| `network` | network configuration の `name` |
+| `podNamespace` / `podName` | `CNI_ARGS` の `K8S_POD_NAMESPACE` / `K8S_POD_NAME`。無ければ省きます |
+| `address` | 成功した ADD が返した pod のアドレス |
+| `start` | plugin が command を受け取った時刻 |
+| `locked` | `dataDir` の lock を取った時刻。同じ `dataDir` を使う ADD / DEL / CHECK は、network が違ってもこの lock で 1 つずつ進むので、`start` との差が待ち時間です。lock を取る前に失敗した場合は省きます |
+| `end` | 結果を返す直前の時刻 |
+| `error` | 失敗したときのエラー |
+
+時刻は wall clock (UTC) と `CLOCK_MONOTONIC` の ns (`monoNs`) の 2 つです。`monoNs` は wall clock を合わせ直しても戻ったり飛んだりせず、同じ kernel の上の process どうし (time namespace を分けていない container を含む) で引き算できます。
+
+network configuration が読めない (JSON の誤りや必須 field の欠落) command は、file の path が分からないので記録しません。file に書けなくても command の結果は変わらず、plugin は stderr に warning を出すだけです。plugin は追記するだけで file を回転しないので、大きくなったら運用側で切り詰めます。書き込みは `O_APPEND` で、1 行を 1 回の write で書きます。並行する command の行は混ざらず、切り詰めた後の行は file の先頭から続きます。
 
 ## vinberod 側に必要な設定
 

@@ -7,6 +7,7 @@ package cni
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/containernetworking/cni/pkg/types"
@@ -59,6 +60,10 @@ type NetConf struct {
 	MTU int `json:"mtu,omitempty"`
 	// DataDir holds the per-attachment records DEL and CHECK read.
 	DataDir string `json:"dataDir,omitempty"`
+	// OpLog, when set, is a file the plugin appends one JSON line to for
+	// every ADD, DEL and CHECK (OpEntry): when it started, got the lock and
+	// ended, and the error it returned.
+	OpLog string `json:"opLog,omitempty"`
 }
 
 // ParseConf decodes and validates a network configuration and fills in the
@@ -121,6 +126,9 @@ func (c *NetConf) validate() error {
 	}
 	if c.MTU < 68 || c.MTU > 65535 {
 		return fmt.Errorf("mtu %d out of range (68..65535)", c.MTU)
+	}
+	if c.OpLog != "" && !filepath.IsAbs(c.OpLog) {
+		return fmt.Errorf("opLog %q: want an absolute path", c.OpLog)
 	}
 	return c.validateBinding()
 }

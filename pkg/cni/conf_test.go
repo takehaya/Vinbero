@@ -20,6 +20,9 @@ func TestParseConfDefaults(t *testing.T) {
 	if c.WantsBinding() {
 		t.Error("no rd/rts/locator but WantsBinding")
 	}
+	if c.OpLog != "" {
+		t.Errorf("opLog = %q, want off by default", c.OpLog)
+	}
 
 	c, err = ParseConf([]byte(`{"cniVersion":"1.0.0","name":"n","type":"vinbero","vrf":"v","tableId":7,
 		"rd":"65000:100","rts":[{"family":"vpnv4","rt":"65000:100","direction":"both"}],"locator":"LOC1",
@@ -60,6 +63,7 @@ func TestParseConfRejects(t *testing.T) {
 		{"empty rt", map[string]string{"rd": `"65000:1"`, "locator": `"L"`, "rts": `[{"family":"vpnv4"}]`}, "rt is required"},
 		{"bad direction", map[string]string{"rd": `"65000:1"`, "locator": `"L"`, "rts": `[{"family":"vpnv4","rt":"1:1","direction":"in"}]`}, "direction"},
 		{"max without binding", map[string]string{"maxPrefixes": `5`}, "maxPrefixes"},
+		{"relative opLog", map[string]string{"opLog": `"ops.jsonl"`}, "absolute path"},
 		{"not json", nil, "parse"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -53,12 +53,20 @@ func vethNames(containerID, ifName string) (host, tmp string) {
 	return "vb" + h[:11], "vp" + h[:11]
 }
 
-// Add runs CNI ADD.
+// Add runs CNI ADD and records it in the opLog.
 func (p *Plugin) Add(args *skel.CmdArgs) (*current.Result, error) {
+	op := beginOp("ADD", args)
+	res, err := p.add(args, op)
+	op.finish(res, err)
+	return res, err
+}
+
+func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error) {
 	conf, err := ParseConf(args.StdinData)
 	if err != nil {
 		return nil, err
 	}
+	op.useConf(conf)
 	if err := validIfname(args.IfName); err != nil {
 		return nil, fmt.Errorf("CNI_IFNAME: %w", err)
 	}
@@ -68,6 +76,7 @@ func (p *Plugin) Add(args *skel.CmdArgs) (*current.Result, error) {
 		return nil, err
 	}
 	defer unlock()
+	op.lockHeld()
 	ctx := context.Background()
 	daemon := p.Daemon(conf.Server)
 
@@ -222,19 +231,29 @@ func podAddress(r *current.Result) (netip.Prefix, []netip.Prefix, error) {
 	return addr, routes, nil
 }
 
-// Del runs CNI DEL. Every step treats "already gone" as done, so a DEL
-// without a record, a repeated DEL or one after a failed ADD succeeds.
+// Del runs CNI DEL and records it in the opLog. Every step treats
+// "already gone" as done, so a DEL without a record, a repeated DEL or one
+// after a failed ADD succeeds.
 func (p *Plugin) Del(args *skel.CmdArgs) error {
+	op := beginOp("DEL", args)
+	err := p.del(args, op)
+	op.finish(nil, err)
+	return err
+}
+
+func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	conf, err := ParseConf(args.StdinData)
 	if err != nil {
 		return err
 	}
+	op.useConf(conf)
 	store := p.Store(conf.DataDir)
 	unlock, err := store.Lock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	op.lockHeld()
 	a, ok, err := store.Get(args.ContainerID, args.IfName)
 	if err != nil {
 		return err
@@ -286,18 +305,27 @@ func checkNotImplemented(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "not implemented")
 }
 
-// Check runs CNI CHECK.
+// Check runs CNI CHECK and records it in the opLog.
 func (p *Plugin) Check(args *skel.CmdArgs) error {
+	op := beginOp("CHECK", args)
+	err := p.check(args, op)
+	op.finish(nil, err)
+	return err
+}
+
+func (p *Plugin) check(args *skel.CmdArgs, op *opRecorder) error {
 	conf, err := ParseConf(args.StdinData)
 	if err != nil {
 		return err
 	}
+	op.useConf(conf)
 	store := p.Store(conf.DataDir)
 	unlock, err := store.Lock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	op.lockHeld()
 	a, ok, err := store.Get(args.ContainerID, args.IfName)
 	if err != nil {
 		return err
