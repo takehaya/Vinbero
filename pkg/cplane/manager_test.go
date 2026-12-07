@@ -970,6 +970,94 @@ func TestRestartCounterResetsOnSuccess(t *testing.T) {
 	}
 }
 
+// A plugin that fails on a route it is replayed is restarted into the same
+// failure. Each replay starts with a marker the plugin handles, and that is
+// not the plugin recovering: the restart limit must still stop it rather
+// than restart it forever.
+func TestAPluginThatFailsOnItsReplayIsStopped(t *testing.T) {
+	src := newFakeSource()
+	m, _ := newTestManager(t, src, newFakeClaims())
+	route := bgp.RouteEvent{Family: bgp.FamilyVPNv4, VPN: &bgp.VPNRoute{Family: bgp.FamilyVPNv4, Prefix: "10.99.200.0/24",
+		RD: "65100:100", SRv6SID: "fd00:a::100", NextHop: "fd00:12::2"}}
+	src.seedRib(route)
+	// The fixture traps on batches over 24 bytes: the markers fit, a route
+	// does not.
+	for _, b := range []*v1.PluginEventBatch{m.startOfReplayBatch(ReplaySourceBGP), m.endOfReplayBatch(ReplaySourceBGP), m.routeBatch(route)} {
+		raw, err := proto.Marshal(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if marker := len(b.Events[0].GetReplaySource()) > 0; marker != (len(raw) <= 24) {
+			t.Fatalf("fixture threshold: a %d-byte batch of kind %v", len(raw), b.Events[0].Kind)
+		}
+	}
+	module, err := os.ReadFile(filepath.Join("testdata", "traproute.wasm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Register(context.Background(), Registration{
+		Name: "replaytrap", Module: module, Capabilities: testCaps(), Scope: testScope(),
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, ok := m.StatsFor("replaytrap")
+		if ok && st.Dead {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a plugin that fails on its replay was not stopped: restarts=%d", st.Restarts)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// The same plugin, started healthy: its first instance finishes its replay
+// before the route that fails it arrives live. Each replacement's replay
+// then fails on that route; the replacement has not finished a replay of
+// its own, so its start marker must not reset the counter either.
+func TestAPluginThatStartsHealthyAndThenFailsOnItsReplayIsStopped(t *testing.T) {
+	src := newFakeSource()
+	m, _ := newTestManager(t, src, newFakeClaims())
+	module, err := os.ReadFile(filepath.Join("testdata", "traproute.wasm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Register(context.Background(), Registration{
+		Name: "latertrap", Module: module, Capabilities: testCaps(), Scope: testScope(),
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		m.mu.Lock()
+		replayed := m.plugins["latertrap"].replayed
+		m.mu.Unlock()
+		if replayed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the first instance never finished its replay")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	route := bgp.RouteEvent{Family: bgp.FamilyVPNv4, VPN: &bgp.VPNRoute{Family: bgp.FamilyVPNv4, Prefix: "10.99.200.0/24",
+		RD: "65100:100", SRv6SID: "fd00:a::100", NextHop: "fd00:12::2"}}
+	src.seedRib(route)
+	src.emit("latertrap", route)
+	for {
+		st, ok := m.StatsFor("latertrap")
+		if ok && st.Dead {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a plugin that fails on its replay after starting healthy was not stopped: restarts=%d", st.Restarts)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // A snapshot must reach the plugin whole. Dropping part of it would leave
 // the plugin declaring a set that prunes the routes it never saw, so the
 // replay path blocks rather than dropping.

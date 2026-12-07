@@ -219,6 +219,12 @@ type plugin struct {
 	worker           *worker
 	cancel           func()
 	restarts         int
+	// replayed is set once the current instance has been replayed the rib
+	// and published (m.mu). Until then a successful delivery does not reset
+	// restarts: the replay's own markers succeed even for an instance that
+	// fails on a route it is replayed, which would otherwise keep the
+	// counter below maxRestarts and restart it forever.
+	replayed bool
 	// dead marks an instance that failed and was not restarted, so events
 	// stop being handed to a module that cannot take them.
 	dead bool
@@ -1421,6 +1427,7 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	// kept before the swap so no stats read sees the peak go down.
 	p.counters.retired(instanceMemory(old))
 	p.inst = inst
+	p.replayed = false
 	p.worker.handler = inst.HandleEvents
 	m.mu.Unlock()
 	p.counters.restarted()
@@ -1621,6 +1628,11 @@ func (m *Manager) publish(p *plugin, inst pluginInstance) {
 	if err := p.ops.finishInputReplay(); err != nil {
 		return
 	}
+	m.mu.Lock()
+	if m.plugins[p.name] == p && p.inst == inst {
+		p.replayed = true
+	}
+	m.mu.Unlock()
 	if err := p.ops.Publish(); err != nil {
 		m.logger.Warn("applying what a plugin declared before replay completed",
 			zap.String("plugin", p.name), zap.Error(err))
@@ -1672,7 +1684,18 @@ func (m *Manager) tick(p *plugin) error {
 	if dead {
 		return nil
 	}
-	return inst.Tick(context.Background(), m.nowMonotonic())
+	if err := inst.Tick(context.Background(), m.nowMonotonic()); err != nil {
+		return err
+	}
+	// A successful tick shows a replayed instance working, as a delivery
+	// does: a plugin that only ticks must not have its rare failures
+	// add up over its lifetime.
+	m.mu.Lock()
+	if p.inst == inst && p.replayed {
+		p.restarts = 0
+	}
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *Manager) nowMonotonic() int64 { return int64(time.Since(m.started)) }
@@ -1749,13 +1772,17 @@ func (m *Manager) routeBatch(ev bgp.RouteEvent) *v1.PluginEventBatch {
 
 // delivered runs after a batch the plugin handled without failing.
 //
-// It resets the restart counter, so maxRestarts bounds consecutive
-// failures rather than a plugin's lifetime total: a plugin that recovers
-// and then fails again months later should not be treated as one that
-// cannot start.
+// Once the instance has completed its replay it resets the restart
+// counter, so maxRestarts bounds consecutive failures rather than a
+// plugin's lifetime total: a plugin that recovers and then fails again
+// months later should not be treated as one that cannot start. A batch
+// handled during the replay does not count as recovering, so a plugin that
+// fails on what it is replayed is stopped by the limit.
 func (m *Manager) delivered(p *plugin, status *v1.PluginEventStatus) {
 	m.mu.Lock()
-	p.restarts = 0
+	if p.replayed {
+		p.restarts = 0
+	}
 	m.mu.Unlock()
 	m.reportStatus(p, status)
 }
