@@ -42,6 +42,7 @@ func TestHeadendv4RPCRoundTrip(t *testing.T) {
 			SrcAddr:       "fc00::1",
 			DstAddr:       "::",
 			Segments:      []string{"fc00:2::1", "fc00:3::1"},
+			ArgsOffset:    12, // past H.M.GTP4.D's 0-7, valid for H.Encaps
 		},
 		{
 			Mode:          v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_RED,
