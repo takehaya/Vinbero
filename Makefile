@@ -318,6 +318,13 @@ cplane-custom-cdplane-behavior: ## Build the JSON-configured custom Cplane and D
 		GOTOOLCHAIN=go$(CPLANE_ARTIFACT_GO) GOOS=wasip1 GOARCH=wasm $(GOCMD) build -mod=readonly -buildmode=c-shared -trimpath \
 			-buildvcs=false -ldflags="-s -w" -o ../../../out/cplane-custom-cdplane-behavior.wasm .
 
+.PHONY: bench-faulty
+bench-faulty: ## Build the fault-injection plugin as WASM and a daemon that links its native controller
+	mkdir -p out/bench
+	GOOS=wasip1 GOARCH=wasm $(GOCMD) build -buildmode=c-shared -trimpath -buildvcs=false -ldflags="-s -w" \
+		-o out/bench/faulty.wasm ./bench/rq1/plugins/faulty/wasm
+	$(GOCMD) build -buildvcs=false -tags faultinject -o out/bench/vinberod-faultinject ./cmd/vinberod
+
 .PHONY: bench-cplane-build
 bench-cplane-build: cplane-route-composition cplane-route-composition-observer bench-rq1-build ## Build identical-controller native/WASM measurement artifacts
 	go test -c -o out/bench/cplane-runtime.test ./pkg/cplane/native

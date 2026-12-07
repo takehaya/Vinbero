@@ -131,6 +131,11 @@ jobs:
           test -n "$pkgs"
           VINBERO_CPLANE_PARITY=1 go test -exec "sudo -E" -race -covermode=atomic -coverprofile=coverage.out -v -timeout 35m $pkgs
 
+      # The fault-injection controller is linked only by its build tag, so
+      # the run above does not see it.
+      - name: Test the fault-injection native controller
+        run: go test -race -count=1 -tags faultinject -run 'Faulty' ./pkg/cplane/native
+
   # The harness package alone takes about 18 minutes, so it runs beside the
   # rest of the unit tests instead of after them.
   unit-test-cplane-harness:
