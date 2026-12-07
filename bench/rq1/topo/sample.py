@@ -6,6 +6,8 @@ system CPU seconds (all threads, from /proc/<pid>/stat), thread count and
 resident memory (VmRSS and VmHWM from /proc/<pid>/status). Times are wall
 (CLOCK_REALTIME) and CLOCK_MONOTONIC nanoseconds read at the same moment.
 A process that exits, or whose PID is reused, gets one final "exited" line.
+With --host every tick also records the host's 1-minute load average and its
+cumulative steal time (a VM's CPU time taken by the hypervisor) as "_host".
 """
 
 import argparse
@@ -42,17 +44,25 @@ def read_proc(pid, proc=Path('/proc')):
             'rss_kib': memory.get('VmRSS', 0), 'hwm_kib': memory.get('VmHWM', 0)}
 
 
+def read_host(proc=Path('/proc')):
+    """Load average and cumulative steal and busy CPU seconds of the host."""
+    fields = (proc / 'stat').read_text().splitlines()[0].split()
+    ticks = [int(v) for v in fields[1:9]]  # user nice system idle iowait irq softirq steal
+    return {'loadavg1': float((proc / 'loadavg').read_text().split()[0]), 'steal_s': ticks[7] / CLOCK_TICKS,
+            'busy_s': (sum(ticks) - ticks[3] - ticks[4]) / CLOCK_TICKS}
+
+
 def parse_targets(values):
     targets = {}
     for value in values:
         name, sep, pid = value.partition('=')
-        if not sep or not name or not pid.isdigit() or int(pid) <= 0 or name in targets:
+        if not sep or not name or name.startswith('_') or not pid.isdigit() or int(pid) <= 0 or name in targets:
             raise ValueError(f'target must be a unique NAME=PID: {value!r}')
         targets[name] = int(pid)
     return targets
 
 
-def run(targets, out, hz, stop_file=None, duration=None, proc=Path('/proc'), stopped=lambda: False):
+def run(targets, out, hz, stop_file=None, duration=None, proc=Path('/proc'), stopped=lambda: False, host=False):
     """Sample until every target exited, the stop file exists, duration elapses or stopped() is true."""
     period = 1 / hz
     start = time.monotonic()
@@ -73,6 +83,8 @@ def run(targets, out, hz, stop_file=None, duration=None, proc=Path('/proc'), sto
                 else:
                     record.update(sample)
                 stream.write(json.dumps(record) + '\n')
+            if host:
+                stream.write(json.dumps({'name': '_host', 'tick': tick, 'unix_ns': wall, 'mono_ns': mono, **read_host(proc)}) + '\n')
             stream.flush()
             if stop_file is not None and stop_file.exists():
                 break
@@ -88,12 +100,22 @@ def load(path):
     series = {}
     for line in Path(path).read_text().splitlines():
         record = json.loads(line)
-        if record.get('exited'):
+        if record.get('exited') or record['name'].startswith('_'):
             continue
         series.setdefault(record['name'], []).append((record['unix_ns'], record['cpu_s'], record['rss_kib']))
     for samples in series.values():
         samples.sort()
     return series
+
+
+def load_host(path):
+    """The host records of a sample file as [(unix_ns, steal_s, loadavg1)] in time order."""
+    out = []
+    for line in Path(path).read_text().splitlines():
+        record = json.loads(line)
+        if record['name'] == '_host':
+            out.append((record['unix_ns'], record['steal_s'], record['loadavg1']))
+    return sorted(out)
 
 
 def _at(samples, when):
@@ -128,6 +150,7 @@ def main():
     parser.add_argument('--hz', type=float, default=10, help='samples per second (default 10)')
     parser.add_argument('--stop-file', type=Path, help='stop after the tick that sees this file')
     parser.add_argument('--duration', type=float, help='stop after this many seconds')
+    parser.add_argument('--host', action='store_true', help='also record the load average and steal time')
     parser.add_argument('--proc', type=Path, default=Path('/proc'), help=argparse.SUPPRESS)
     parser.add_argument('targets', nargs='+', metavar='NAME=PID')
     args = parser.parse_args()
@@ -141,7 +164,7 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    run(targets, args.out, args.hz, args.stop_file, args.duration, args.proc, lambda: flag['stop'])
+    run(targets, args.out, args.hz, args.stop_file, args.duration, args.proc, lambda: flag['stop'], args.host)
 
 
 if __name__ == '__main__':

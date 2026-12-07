@@ -8,7 +8,9 @@
 | `builtin` | daemon 内の built-in applier が処理します | 単一 member の ECMP group を作成します |
 | `builtin-idle` | 同じ Go WASM を登録し、builtin が経路を処理します | builtin と同じ ECMP group を作成します |
 | `cplane` | daemon 内の wazero が Go WASM example を実行します | plugin が直接 headend を宣言します |
+| `cplane-native` | 同じ custom-behavior controller の native catalog build を daemon 内で実行します | plugin が直接 headend を宣言します |
 | `relay` | 別 process の GoBGP speaker が RPC で反映します | RPC が直接 headend を設定します |
+| `direct` | 別 process の GoBGP speaker が daemon の `headend_v4_map` に直接書き込みます | owner tag を付けずに headend を設定します |
 
 `inproc` は `builtin` の別名として使えます。cplane と builtin の差には queue、codec、
 plugin の経路処理、host の検証、map の書き込みが含まれます。ECMP group の有無も異なるため、
@@ -74,6 +76,9 @@ make bench-rq1-bgp MODE=relay TRIALS=30
 性能比較には suite を使います。既定では各条件3回の warm-up の後、30 block を実行します。
 各 block は builtin、builtin-idle、cplane を1回ずつ含みます。6通りの順番を5回ずつ使い、
 seed で並べ替えます。合計99試行です。`--blocks` は6の倍数で変更できます。
+`--modes` で他の mode も選べます。4条件以上では Williams design を使うため、`--blocks` は
+その行数の倍数にします。継続的な更新レートの段階 (`--load-rates`) と合否の規則は
+[bench/rq1/README.md](rq1/README.md) で説明します。
 
 ```sh
 python3 bench/rq1/affinity.py suggest --daemon-cores 4 > /tmp/rq1-affinity.json

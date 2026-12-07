@@ -1,6 +1,7 @@
 #!/bin/bash
-# Compare BGP -> builtin/builtin-idle/cplane/relay -> forwarding, with fixed kernel End.DT4
-# endpoints. Requires make bench-rq1-build; run with sudo MODE=cplane ./run_bgp.sh.
+# Compare BGP -> builtin/builtin-idle/cplane/cplane-native/relay/direct -> forwarding, with
+# fixed kernel End.DT4 endpoints. Requires make bench-rq1-build; run with sudo MODE=cplane
+# ./run_bgp.sh. LOAD_RATE or LOAD_BURST turns each trial into one step of the update ladder.
 set -euo pipefail
 
 # Parse the whole driver before starting a long run. Bash otherwise reads
@@ -14,7 +15,7 @@ AFFINITY_FILE="${AFFINITY_FILE:-}"
 cd "$REPO_ROOT"
 MODE="${MODE:-builtin}"
 [[ "$MODE" != inproc ]] || MODE=builtin
-case "$MODE" in builtin|builtin-idle|cplane|relay|composition-native|composition-wasm) ;; *) echo "MODE must be builtin, builtin-idle, cplane, relay, composition-native or composition-wasm" >&2; exit 2 ;; esac
+case "$MODE" in builtin|builtin-idle|cplane|cplane-native|relay|direct|composition-native|composition-wasm) ;; *) echo "MODE must be builtin, builtin-idle, cplane, cplane-native, relay, direct, composition-native or composition-wasm" >&2; exit 2 ;; esac
 export RQ1_COMPOSITION=0
 if [[ "$MODE" == composition-* ]]; then export RQ1_COMPOSITION=1; fi
 TRIALS="${1:-10}"
@@ -30,6 +31,33 @@ if (( ${#RATE} > 10 )) || (( RATE > 1000000000 )); then
     echo "RATE exceeds nanosecond pacing resolution" >&2
     exit 2
 fi
+# The update ladder: LOAD_RATE updates/s (0 moves only the sentinel) or one
+# LOAD_BURST, over LOAD_PREFIXES VPNv4 /32s, for LOAD_SECONDS.
+LOAD_RATE="${LOAD_RATE:-}"
+LOAD_BURST="${LOAD_BURST:-}"
+LOAD_PREFIXES="${LOAD_PREFIXES:-512}"
+LOAD_SECONDS="${LOAD_SECONDS:-20}"
+LOAD_LOG_UPDATES="${LOAD_LOG_UPDATES:-1}"
+RELAY_BATCH="${RELAY_BATCH:-1}"
+RELAY_BATCH_WINDOW="${RELAY_BATCH_WINDOW:-0s}"
+MAPWATCH_INTERVAL="${MAPWATCH_INTERVAL:-1ms}"
+CRITERIA_REF="${CRITERIA_REF:-}"
+LADDER=0
+if [[ -n "$LOAD_RATE" || -n "$LOAD_BURST" ]]; then
+    LADDER=1
+    [[ -z "$LOAD_RATE" || -z "$LOAD_BURST" ]] || { echo "LOAD_RATE and LOAD_BURST are exclusive" >&2; exit 2; }
+    case "$MODE" in builtin|builtin-idle|cplane|cplane-native|relay|direct) ;; *) echo "the update ladder supports builtin, builtin-idle, cplane, cplane-native, relay and direct" >&2; exit 2 ;; esac
+    [[ "$LOAD_PREFIXES" =~ ^[1-9][0-9]{0,3}$ && "$LOAD_SECONDS" =~ ^[1-9][0-9]{0,2}$ ]] && (( LOAD_SECONDS <= 300 )) || { echo "LOAD_PREFIXES must be 1..4096 and LOAD_SECONDS 1..300" >&2; exit 2; }
+    if [[ -n "$LOAD_RATE" ]]; then
+        # The builtin applier tracks 4,096 VPN destinations: the load and the sentinel.
+        [[ "$LOAD_RATE" =~ ^(0|[1-9][0-9]{0,5})$ ]] && (( LOAD_RATE <= 100000 && LOAD_PREFIXES <= 4095 )) || { echo "LOAD_RATE must be 0..100000 with at most 4095 prefixes" >&2; exit 2; }
+    else
+        [[ "$LOAD_BURST" =~ ^[1-9][0-9]{0,5}$ ]] && (( LOAD_BURST <= 1000000 && LOAD_PREFIXES <= 4096 )) || { echo "LOAD_BURST must be 1..1000000 with at most 4096 prefixes" >&2; exit 2; }
+    fi
+    [[ "$RELAY_BATCH" =~ ^[1-9][0-9]{0,4}$ && "$RELAY_BATCH_WINDOW" =~ ^[0-9]+(ns|us|ms|s)$ && "$MAPWATCH_INTERVAL" =~ ^[1-9][0-9]*(us|ms)$ ]] || { echo "invalid RELAY_BATCH, RELAY_BATCH_WINDOW or MAPWATCH_INTERVAL" >&2; exit 2; }
+    [[ "$LOAD_LOG_UPDATES" == 0 || "$LOAD_LOG_UPDATES" == 1 ]] || { echo "LOAD_LOG_UPDATES must be 0 or 1" >&2; exit 2; }
+fi
+(( ${#CRITERIA_REF} <= 200 )) || { echo "CRITERIA_REF is limited to 200 characters" >&2; exit 2; }
 [[ "$EUID" == 0 ]] || { echo "run with sudo after make bench-rq1-build" >&2; exit 2; }
 
 VINBEROD="${VINBEROD:-${REPO_ROOT}/out/bin/vinberod}"
@@ -37,16 +65,25 @@ VBCTL="${VBCTL:-${REPO_ROOT}/out/bin/vinbero}"
 PROBE="${REPO_ROOT}/out/bench/rq1probe"
 CHURN="${REPO_ROOT}/out/bench/rq1bgp"
 RELAY="${REPO_ROOT}/out/bench/rq1relay"
+LOADGEN="${REPO_ROOT}/out/bench/rq1mupload"
+MAPWATCH="${REPO_ROOT}/out/bench/rq1mapwatch"
 default_wasm="${REPO_ROOT}/sdk/examples/cplane-custom-behavior/plugin.wasm"
 if [[ "$RQ1_COMPOSITION" == 1 ]]; then default_wasm="${REPO_ROOT}/out/cplane-route-composition.wasm"; fi
 WASM="${WASM:-$default_wasm}"
-for bin in "$VINBEROD" "$VBCTL" "$PROBE" "$CHURN" "$RELAY"; do
+for bin in "$VINBEROD" "$VBCTL" "$PROBE" "$CHURN" "$RELAY" "$LOADGEN" "$MAPWATCH"; do
     [[ -x "$bin" ]] || { echo "missing executable $bin; run make bench-rq1-build" >&2; exit 2; }
 done
 if [[ ( "$MODE" == cplane || "$MODE" == builtin-idle || "$MODE" == composition-wasm ) && ! -r "$WASM" ]]; then echo "missing WASM: $WASM" >&2; exit 2; fi
 for command in ip python3 ethtool timeout flock ping6 git cp; do command -v "$command" >/dev/null; done
 
 umask 077
+# Readiness waits read logs that other processes append to. On 9p (a VM's
+# view of a host directory) a concurrent read can lose appended lines.
+work_parent="$(dirname -- "$(realpath -m -- "${WORK:-/tmp/vinbero-rq1.x}")")"
+if [[ "$(stat -f -c %T -- "$work_parent")" == v9fs ]]; then
+    echo "WORK must not be on a 9p filesystem, where concurrent reads lose appended log lines; use a local tmpfs" >&2
+    exit 2
+fi
 WORK="$(python3 - "${WORK:-}" <<'PY'
 import os, stat, sys, tempfile
 from pathlib import Path
@@ -147,7 +184,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir "$WORK/instrument"
-cp "$SCRIPT_DIR/"{setup.sh,teardown.sh,check.py,vinbero-bgp.yml,run_bgp.sh,composition-config.json,composition-policy.json} "$WORK/instrument/"
+cp "$SCRIPT_DIR/"{setup.sh,teardown.sh,check.py,sample.py,vinbero-bgp.yml,run_bgp.sh,composition-config.json,composition-policy.json} "$WORK/instrument/"
 cp "$REPO_ROOT/examples/common/netns.sh" "$WORK/instrument/netns.sh"
 cp "$REPO_ROOT/bench/rq1/affinity.py" "$WORK/instrument/affinity.py"
 SCRIPT_DIR="$WORK/instrument"
@@ -168,16 +205,21 @@ cp --reflink=auto -- "$VBCTL" "$WORK/bin/vinbero"
 cp --reflink=auto -- "$PROBE" "$WORK/bin/rq1probe"
 cp --reflink=auto -- "$CHURN" "$WORK/bin/rq1bgp"
 cp --reflink=auto -- "$RELAY" "$WORK/bin/rq1relay"
+cp --reflink=auto -- "$LOADGEN" "$WORK/bin/rq1mupload"
+cp --reflink=auto -- "$MAPWATCH" "$WORK/bin/rq1mapwatch"
 VINBEROD="$WORK/bin/vinberod"
 VBCTL="$WORK/bin/vinbero"
 PROBE="$WORK/bin/rq1probe"
 CHURN="$WORK/bin/rq1bgp"
 RELAY="$WORK/bin/rq1relay"
+LOADGEN="$WORK/bin/rq1mupload"
+MAPWATCH="$WORK/bin/rq1mapwatch"
 if [[ "$MODE" == cplane || "$MODE" == builtin-idle || "$MODE" == composition-wasm ]]; then
     cp --reflink=auto -- "$WASM" "$WORK/bin/plugin.wasm"
     WASM="$WORK/bin/plugin.wasm"
 fi
-python3 - "$WORK/run.json" "$MODE" "$RATE" "$TRIALS" "$TOPO_NS_PREFIX" "$SOURCE_METADATA" "$VINBEROD" "$VBCTL" "$PROBE" "$CHURN" "$RELAY" "$WASM" "$SCRIPT_DIR/"* <<'PY'
+export LADDER LOAD_RATE LOAD_BURST LOAD_PREFIXES LOAD_SECONDS LOAD_LOG_UPDATES RELAY_BATCH RELAY_BATCH_WINDOW MAPWATCH_INTERVAL CRITERIA_REF
+python3 - "$WORK/run.json" "$MODE" "$RATE" "$TRIALS" "$TOPO_NS_PREFIX" "$SOURCE_METADATA" "$VINBEROD" "$VBCTL" "$PROBE" "$CHURN" "$RELAY" "$LOADGEN" "$MAPWATCH" "$WASM" "$SCRIPT_DIR/"* <<'PY'
 import hashlib, json, os, platform, re, subprocess, sys
 from pathlib import Path
 out, mode, rate, trials, prefix, source, *artifacts = sys.argv[1:]
@@ -195,13 +237,26 @@ data = dict(mode=mode, rate=int(rate), trials=int(trials), namespace_prefix=pref
             kernel=platform.release(), machine=platform.machine(), cpu_affinity=sorted(os.sched_getaffinity(0)),
             kernel_cmdline=Path('/proc/cmdline').read_text().strip(),
             source_commit=provenance['commit'], source_dirty=provenance['dirty'],
-            endpoint_behavior='MUP ST1+ISD / GTP4 argument SID' if mode.startswith('composition-') else ('0x8001' if mode == 'cplane' else '0x0013'),
+            endpoint_behavior='MUP ST1+ISD / GTP4 argument SID' if mode.startswith('composition-') else ('0x8001' if mode in ('cplane', 'cplane-native') else '0x0013'),
             sink_profile='synthetic kernel End.DT4, no GTP/UPF conversion' if mode.startswith('composition-') else 'kernel End.DT4',
             endpoint='kernel End.DT4', xdp_mode='generic', persistence=False,
+            loadavg=list(os.getloadavg()), criteria_ref=os.environ['CRITERIA_REF'],
             artifacts={str(Path(p).resolve()): digest(p) for p in artifacts if Path(p).is_file()})
+if os.environ['LADDER'] == '1':
+    env = os.environ
+    data['ladder'] = dict(load_rate=int(env['LOAD_RATE']) if env['LOAD_RATE'] else None,
+                          load_burst=int(env['LOAD_BURST']) if env['LOAD_BURST'] else None,
+                          load_prefixes=int(env['LOAD_PREFIXES']), load_seconds=int(env['LOAD_SECONDS']),
+                          sentinel=not env['LOAD_BURST'], log_updates=env['LOAD_LOG_UPDATES'] == '1',
+                          relay_sink={'relay': 'rpc', 'direct': 'map'}.get(mode), relay_batch=int(env['RELAY_BATCH']),
+                          relay_batch_window=env['RELAY_BATCH_WINDOW'], mapwatch_interval=env['MAPWATCH_INTERVAL'])
 Path(out).write_text(json.dumps(data, indent=2) + '\n')
 PY
-echo "trial,mode,latency_us,lost,misdelivered,sample_gap_us" >&8
+if [[ "$LADDER" == 1 ]]; then
+    python3 "$SCRIPT_DIR/check.py" ladder-header >&8
+else
+    echo "trial,mode,latency_us,lost,misdelivered,sample_gap_us" >&8
+fi
 
 ctl() { timeout 5 ip netns exec "$ns_rt" "$VBCTL" -s http://127.0.0.1:18081 "$@"; }
 check() { ip netns exec "$ns_rt" python3 "$SCRIPT_DIR/check.py" wait --mode "$MODE" "$@"; }
@@ -237,26 +292,166 @@ wait_child() {
     return "$status"
 }
 
+# The same custom-behavior controller, as the WASM example or its native
+# catalog build. builtin-idle registers the WASM on a disjoint family and scope.
+register_plugin() {
+    local family=vpnv4 artifact=(--wasm "$WASM") scope=()
+    if [[ "$MODE" == builtin-idle ]]; then
+        family=vpnv6
+        scope=(--headend-prefix 10.0.254.0/24)
+    else
+        for prefix in "$@"; do scope+=(--headend-prefix "$prefix"); done
+    fi
+    [[ "$MODE" != cplane-native ]] || artifact=(--native custom-behavior --native-version 1)
+    ctl plugin cplane register --name rq1-receiver "${artifact[@]}" \
+        --behavior 0x8001 --family "$family" --capability headend \
+        "${scope[@]}" --tick-ms 1000 > "$trial_dir/register.log"
+}
+# relay writes through the RPC; direct writes headend_v4_map itself. The
+# ladder holds a full queue in the speaker instead of failing the run.
+start_relay() {
+    local flags=(-neighbor fd00:12::2 -rpc 127.0.0.1:18081 -batch "$RELAY_BATCH" -batch-window "$RELAY_BATCH_WINDOW")
+    [[ "$MODE" != direct ]] || flags+=(-sink map -daemon-pid "$daemon_pid")
+    [[ "$LADDER" != 1 ]] || flags+=(-queue 65536 -on-overflow block)
+    launch daemon relay "$ns_rt" "$RELAY" "${flags[@]}" > "$trial_dir/relay.log" 2>&1 &
+    relay_pid=$!; pids+=("$relay_pid")
+}
+wait_file() {
+    local path=$1 seconds=$2 pid=${3:-}
+    for ((attempt = 0; attempt < seconds * 10; attempt++)); do
+        if [[ -e "$path" ]]; then return; fi
+        if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then echo "process $pid exited before $path appeared" >&2; return 1; fi
+        sleep 0.1
+    done
+    echo "timed out waiting for $path" >&2
+    return 1
+}
+# One step of the update ladder. rq1mupload offers LOAD_PREFIXES VPNv4 /32s
+# moving between PE A and PE B at LOAD_RATE (or one LOAD_BURST) on the same
+# session as the sentinel 10.0.2.0/24, which moves once per second and
+# carries the probes. rq1mapwatch and the sampler observe from their own CPU.
+ladder_trial() {
+    local behavior=0 sentinel=1 load_flags=() wait_flags=(--load-prefixes "$LOAD_PREFIXES" --load-base 10.1.0.0)
+    [[ -z "$LOAD_BURST" ]] || sentinel=0
+    case "$MODE" in cplane|cplane-native) behavior=32769 ;; esac
+    relay_pid=""
+    case "$MODE" in
+        cplane|cplane-native|builtin-idle) register_plugin 10.0.2.0/24 10.1.0.0/16 ;;
+        relay|direct) start_relay ;;
+    esac
+    if (( sentinel )); then
+        load_flags=(-rate "$LOAD_RATE" -sentinel-prefix 10.0.2.0/24)
+        wait_flags+=(--sid fd00:a::100)
+    else
+        load_flags=(-burst "$LOAD_BURST" -sentinel=false)
+        wait_flags+=(--no-sentinel)
+    fi
+    local log_updates=true
+    [[ "$LOAD_LOG_UPDATES" == 1 ]] || log_updates=false
+    launch bgp bgp "$ns_pea" "$LOADGEN" -family vpnv4 -neighbor fd00:12::1 -next-hop fd00:12::2 \
+        -prefixes "$LOAD_PREFIXES" -base-address 10.1.0.0 -behavior "$behavior" "${load_flags[@]}" \
+        -duration "${LOAD_SECONDS}s" -log-updates="$log_updates" -start-file "$trial_dir/start-at" \
+        -log "$trial_dir/events.jsonl" -expected "$trial_dir/expected.json" -stop-file "$trial_dir/stop-load" \
+        -ready-timeout 180s -hold 300s > "$trial_dir/loadgen.log" 2>&1 &
+    load_pid=$!; pids+=("$load_pid")
+    check "${wait_flags[@]}" --timeout 120 --out "$trial_dir/initial.json"
+    local targets=(daemon="$daemon_pid")
+    [[ -z "$relay_pid" ]] || targets+=(relay="$relay_pid")
+    launch observer sampler "$ns_rt" python3 "$SCRIPT_DIR/sample.py" --hz 10 --host --out "$trial_dir/samples.jsonl" \
+        --stop-file "$trial_dir/stop-observe" "${targets[@]}" > "$trial_dir/sampler.log" 2>&1 &
+    sampler_pid=$!; pids+=("$sampler_pid")
+    launch observer mapwatch "$ns_rt" "$MAPWATCH" watch -pid "$daemon_pid" -interval "$MAPWATCH_INTERVAL" \
+        -log "$trial_dir/maps.jsonl" -stop-file "$trial_dir/stop-observe" -expected "$trial_dir/expected.json" \
+        -result "$trial_dir/drain.json" -match-timeout 30s > "$trial_dir/mapwatch.log" 2>&1 &
+    mapwatch_pid=$!; pids+=("$mapwatch_pid")
+    if (( sentinel )); then
+        launch receiver_a receiver_a "$ns_pea" "$PROBE" recv -bind 0.0.0.0:9999 -name pe-a -duration 0 -out "$trial_dir/pea.csv" > "$trial_dir/pea.log" 2>&1 &
+        pid_a=$!; pids+=("$pid_a")
+        launch receiver_b receiver_b "$ns_peb" "$PROBE" recv -bind 0.0.0.0:9999 -name pe-b -duration 0 -out "$trial_dir/peb.csv" > "$trial_dir/peb.log" 2>&1 &
+        pid_b=$!; pids+=("$pid_b")
+        wait_receiver "$pid_a" "$trial_dir/pea.log"
+        wait_receiver "$pid_b" "$trial_dir/peb.log"
+        launch sender sender "$ns_src" "$PROBE" send -target 10.0.2.2:9999 -rate "$RATE" -duration "$((LOAD_SECONDS + 2))s" -tag 1 \
+            -start-file "$trial_dir/send-at" -schedule "$trial_dir/sender-schedule.json" -out "$trial_dir/sent.csv" > "$trial_dir/sender.log" 2>&1 &
+        pid_s=$!; pids+=("$pid_s")
+        wait_receiver "$pid_s" "$trial_dir/sender.log"
+        kill -0 "$pid_a" "$pid_b"
+    fi
+    # Probes start a second before the load and end a second after it.
+    local start_at=$(( $(date +%s%N) + 2000000000 ))
+    if (( sentinel )); then
+        printf '%s\n' "$((start_at - 1000000000))" > "$trial_dir/send-at.tmp"
+        mv "$trial_dir/send-at.tmp" "$trial_dir/send-at"
+    fi
+    printf '%s\n' "$start_at" > "$trial_dir/start-at.tmp"
+    mv "$trial_dir/start-at.tmp" "$trial_dir/start-at"
+    if (( sentinel )); then
+        wait_child "$pid_s"
+        sleep 2 # receive drain, as in the single-move trial
+        kill -0 "$pid_a" "$pid_b"
+        kill -TERM "$pid_a" "$pid_b"
+        wait_child "$pid_a"
+        wait_child "$pid_b"
+    fi
+    wait_file "$trial_dir/expected.json" $((LOAD_SECONDS + 60)) "$load_pid"
+    wait_file "$trial_dir/drain.json" 45 "$mapwatch_pid"
+    kill -0 "$daemon_pid" "$load_pid"
+    if [[ -n "$relay_pid" ]]; then kill -0 "$relay_pid"; fi
+    ip netns exec "$ns_rt" python3 "$SCRIPT_DIR/check.py" final --mode "$MODE" --expected "$trial_dir/expected.json" \
+        --previous "$trial_dir/initial.json" --out "$trial_dir/final.json"
+    ctl --json headend-v4 list --all-vrfs > "$trial_dir/cli-v4.json"
+    ctl --json headend-v6 list --all-vrfs > "$trial_dir/cli-v6.json"
+    ip netns exec "$ns_rt" python3 "$SCRIPT_DIR/check.py" mapcompare --mapwatch "$MAPWATCH" --pid "$daemon_pid" \
+        --cli "$trial_dir/cli-v4.json" "$trial_dir/cli-v6.json" --out "$trial_dir/mapcompare.json"
+    : > "$trial_dir/stop-load"
+    wait_child "$load_pid"
+    : > "$trial_dir/stop-observe"
+    wait_child "$mapwatch_pid"
+    wait_child "$sampler_pid"
+    cleanup_trial
+    python3 "$SCRIPT_DIR/check.py" ladder --trial "$trial_dir" --out "$trial_dir/verdict.json" \
+        --row 8 --trial-number "$trial" --mode "$MODE"
+    python3 - "$trial_dir/verdict.json" > "$trial_dir/summary.txt" <<'PY'
+import json, sys
+v = json.load(open(sys.argv[1]))
+print(' '.join(f'{k}={v.get(k)}' for k in ('updates_ok', 'updates_skipped', 'sentinel_latency_max_us', 'sentinel_lost',
+                                          'old_after_first_new', 'drain_us', 'burst_us', 'final_ok', 'cpu_per_1k_s', 'quality_flags')))
+PY
+}
+
 for ((trial=1; trial<=TRIALS; trial++)); do
     trial_dir="$WORK/trial-$trial"
     mkdir "$trial_dir"
     "$SCRIPT_DIR/setup.sh" > "$trial_dir/setup.log" 2>&1
-    python3 - "$SCRIPT_DIR/vinbero-bgp.yml" "$trial_dir/vinbero.yml" "$TOPO_NS_PREFIX" "$trial_dir/state.json" <<'PY'
+    python3 - "$SCRIPT_DIR/vinbero-bgp.yml" "$trial_dir/vinbero.yml" "$TOPO_NS_PREFIX" "$trial_dir/state.json" "$MODE" <<'PY'
 import json, sys
 from pathlib import Path
-source, target, prefix, state = sys.argv[1:]
+source, target, prefix, state, mode = sys.argv[1:]
 import os
 config=Path(source).read_text().replace('@PREFIX@', prefix).replace("'@STATE_PATH@'",json.dumps(state))
+native = '    enabled: false\n    native_enabled: true\n  pin_maps:'
 if os.environ.get('RQ1_COMPOSITION')=='1':
-    config=config.replace('        - vpnv4','        - mup_ipv4').replace('    enabled: false\n  pin_maps:', '    enabled: false\n    native_enabled: true\n  pin_maps:')
+    config=config.replace('        - vpnv4','        - mup_ipv4').replace('    enabled: false\n  pin_maps:', native)
+elif mode == 'cplane-native':
+    config=config.replace('    enabled: false\n  pin_maps:', native)
+if os.environ['LADDER'] == '1':
+    # Room for every load prefix and the sentinel.
+    capacity = max(1024, int(os.environ['LOAD_PREFIXES']) + 64)
+    config=config.replace('    headendv4:\n      capacity: 1024', f'    headendv4:\n      capacity: {capacity}')
 Path(target).write_text(config)
 PY
     bgp_flags=()
-    [[ "$MODE" == relay ]] || bgp_flags+=(--bgp-enabled)
+    [[ "$MODE" == relay || "$MODE" == direct ]] || bgp_flags+=(--bgp-enabled)
     launch daemon daemon "$ns_rt" "$VINBEROD" --config "$trial_dir/vinbero.yml" "${bgp_flags[@]}" > "$trial_dir/daemon.log" 2>&1 &
     daemon_pid=$!; pids+=("$daemon_pid")
     check --out "$trial_dir/empty.json"
     ctl locator create --name LOC1 --prefix fd00:100::/48 --block-len 32 --node-len 16 --function-len 16 --argument-len 64 --behavior classic > "$trial_dir/locator.log"
+    if [[ "$LADDER" == 1 ]]; then
+        ladder_trial
+        completed=$trial
+        echo "trial $trial ($MODE ladder): $(cat "$trial_dir/summary.txt")"
+        continue
+    fi
 
     behavior=0
     relay_pid=""
@@ -277,21 +472,11 @@ PY
             --headend-prefix 10.0.2.0/24 --input-policy "$SCRIPT_DIR/composition-policy.json" \
             --config "$SCRIPT_DIR/composition-config.json" --tick-ms 1000 > "$trial_dir/register.log"
         churn_flags=(-mup -rd 65000:7 -rts 65000:7)
-    elif [[ "$MODE" == cplane || "$MODE" == builtin-idle ]]; then
-        plugin_family=vpnv4
-        plugin_prefix=10.0.2.0/24
-        if [[ "$MODE" == cplane ]]; then
-            behavior=32769
-        else
-            plugin_family=vpnv6
-            plugin_prefix=10.0.254.0/24
-        fi
-        ctl plugin cplane register --name rq1-receiver --wasm "$WASM" \
-            --behavior 0x8001 --family "$plugin_family" --capability headend \
-            --headend-prefix "$plugin_prefix" --tick-ms 1000 > "$trial_dir/register.log"
-    elif [[ "$MODE" == relay ]]; then
-        launch daemon relay "$ns_rt" "$RELAY" -neighbor fd00:12::2 -rpc 127.0.0.1:18081 > "$trial_dir/relay.log" 2>&1 &
-        relay_pid=$!; pids+=("$relay_pid")
+    elif [[ "$MODE" == cplane || "$MODE" == cplane-native || "$MODE" == builtin-idle ]]; then
+        [[ "$MODE" == builtin-idle ]] || behavior=32769
+        register_plugin 10.0.2.0/24
+    elif [[ "$MODE" == relay || "$MODE" == direct ]]; then
+        start_relay
     fi
     launch bgp bgp "$ns_pea" "$CHURN" -neighbor fd00:12::1 -next-hop fd00:12::2 \
         -initial-sid "$initial_base" -change-to "$changed_base" -behavior "$behavior" "${churn_flags[@]}" \

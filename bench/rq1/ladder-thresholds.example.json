@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "note": "Example values. Each run records the file it used; copy and adjust it before a measurement.",
+  "cell": {
+    "sentinel_latency_max_us": 10000,
+    "sentinel_lost": 0,
+    "old_after_first_new": 0,
+    "other_endpoint": 0,
+    "drain_us": 100000,
+    "final_ok": true
+  },
+  "r_star": {
+    "min_valid_blocks": 18,
+    "min_pass_fraction": 0.9
+  },
+  "burst": {
+    "cell": {
+      "burst_us": 1000000,
+      "final_ok": true
+    },
+    "min_passing": 18
+  }
+}
