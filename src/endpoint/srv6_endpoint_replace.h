@@ -191,6 +191,200 @@ static __always_inline int replace_local_redispatch(
     return -1; // empty slot or ctx write failure: fail closed
 }
 
+static __always_inline int replace_commit_csid(
+    void *data_end,
+    __u8 *da,
+    struct sid_aux_entry *aux,
+    __u32 c,
+    __u8 idx,
+    int csid_bytes,
+    __u8 idx_mask)
+{
+    if (aux->usid.target_block_len_bytes)
+        return replace_write_csid_lbs(da, aux, c, idx, csid_bytes, idx_mask);
+    da[15] = (da[15] & ~idx_mask) | idx;
+    return replace_write_csid(da, data_end, aux, c, csid_bytes);
+}
+
+// S02 terminal check when SL == 0. Returns 1 if the C-SID sequence
+// terminates here (*out_action holds the XDP action), or 0 to continue.
+static __always_inline int replace_handle_terminal(
+    struct xdp_md *ctx,
+    struct ipv6hdr *ip6h,
+    struct ipv6_sr_hdr *srh,
+    void *data_end,
+    struct sid_function_entry *entry,
+    struct sid_aux_entry *aux,
+    int is_endx,
+    int csid_bytes,
+    __u8 idx,
+    __u16 l3_offset,
+    int *out_action)
+{
+    int terminal = (idx == 0);
+    if (!terminal) {
+        __u32 c;
+        if (replace_read_csid(srh, data_end, 0, idx - 1, csid_bytes, &c) != 0) {
+            *out_action = XDP_DROP;
+            return 1;
+        }
+        terminal = (c == 0);
+    }
+    if (!terminal)
+        return 0;
+
+    // USD applies only to tunnelled payloads (RFC 8986 Sec.4.16.3
+    // keeps normal upper-layer processing otherwise, so e.g. an
+    // ICMPv6 ping to the SID itself still reaches the kernel).
+    // End.X(REP) forwards the exposed packet over the adjacency.
+    if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
+        (srh->nexthdr == IPPROTO_IPIP || srh->nexthdr == IPPROTO_IPV6)) {
+        if (is_endx)
+            *out_action = endpoint_handle_usd_nexthop(ctx, ip6h, srh,
+                                                      aux->usid.nexthop, l3_offset);
+        else
+            // End.T(REP) decaps into its VRF table; a plain End(REP)
+            // aux has a zero leading word and falls back to ingress.
+            *out_action = endpoint_handle_usd(ctx, ip6h, srh, entry,
+                                              aux_vrf_or_ingress_ifindex(aux, ctx),
+                                              l3_offset);
+        return 1;
+    }
+    // USP strips the SRH and FIB-forwards the exposed DA: like
+    // classic End.T, the bound VRF is the lookup context for
+    // End.T(REP) (zero leading aux word falls back to ingress).
+    if (entry->flavor == SRV6_LOCAL_FLAVOR_USP) {
+        *out_action = endpoint_handle_usp(ctx, ip6h, srh, entry,
+                                          is_endx ? ctx->ingress_ifindex
+                                                  : aux_vrf_or_ingress_ifindex(aux, ctx),
+                                          l3_offset);
+        return 1;
+    }
+    *out_action = XDP_PASS;
+    return 1;
+}
+
+// R06-R10: container exhausted early; load the next SID as a full 128-bit DA.
+static __always_inline int replace_exhaust_container(
+    struct xdp_md *ctx,
+    struct ipv6hdr *ip6h,
+    struct ipv6_sr_hdr *srh,
+    void *data_end,
+    __u8 *da,
+    struct sid_function_entry *entry,
+    struct sid_aux_entry *aux,
+    int is_endx,
+    __u8 sl,
+    __u16 l3_offset)
+{
+    if (sl == 0)
+        return XDP_DROP; // S02 would have terminated; malformed
+    __u8 nsl = sl - 1;
+    void *seg_base = (void *)srh + 8;
+    if (copy_segment_by_index(da, seg_base, data_end, nsl) != 0)
+        return XDP_DROP;
+    srh->segments_left = nsl;
+    ip6h->hop_limit--;
+    // PSP inserted after R09 (RFC 9800 Sec.4.2.8) runs first --
+    // it is this entry's own obligation and must not be skipped
+    // when the loaded SID happens to live on this node. The
+    // re-dispatch then follows the packet's post-PSP shape. End.X
+    // forwards over the adjacency instead of by the DA, so only
+    // End(REP) can land on itself.
+    int stripped = 0;
+    if (nsl == 0 && entry->flavor == SRV6_LOCAL_FLAVOR_PSP) {
+        if (endpoint_strip_srh_at(ctx, ip6h, srh, entry, l3_offset) != 0)
+            return XDP_DROP;
+        stripped = 1;
+    }
+    if (!is_endx &&
+        replace_local_redispatch(ctx, !stripped, l3_offset) != 0)
+        return XDP_DROP;
+    // End.X(REP) keeps the ingress context: its aux leading bytes
+    // are a real nexthop, not a VRF ifindex. End(REP)/End.T(REP)
+    // resolve through aux_vrf_or_ingress_ifindex -- zero for a
+    // plain End(REP), the bound VRF for End.T(REP).
+    return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,
+                        l3_offset,
+                        is_endx ? ctx->ingress_ifindex
+                                : aux_vrf_or_ingress_ifindex(aux, ctx));
+}
+
+// R01-R11 & R19-R21: walk within the current container (idx != 0).
+// Returns 1 if finished/dropped (*out_action holds the XDP action), or 0 to continue to R20.
+static __always_inline int replace_advance_in_container(
+    struct xdp_md *ctx,
+    struct ipv6hdr *ip6h,
+    struct ipv6_sr_hdr *srh,
+    void *data_end,
+    __u8 *da,
+    struct sid_function_entry *entry,
+    struct sid_aux_entry *aux,
+    int is_endx,
+    int csid_bytes,
+    __u8 idx,
+    __u8 idx_mask,
+    __u8 sl,
+    __u8 last,
+    __u16 l3_offset,
+    int *out_action)
+{
+    if (sl > last) {
+        *out_action = XDP_DROP;
+        return 1;
+    }
+    idx--;
+    __u32 c;
+    if (replace_read_csid(srh, data_end, sl, idx, csid_bytes, &c) != 0) {
+        *out_action = XDP_DROP;
+        return 1;
+    }
+    if (c == 0) {
+        *out_action = replace_exhaust_container(ctx, ip6h, srh, data_end, da, entry,
+                                                aux, is_endx, sl, l3_offset);
+        return 1;
+    }
+    // R19-R21: replace the C-SID part of the DA in place (or, for
+    // End.LBS/End.XLBS, compose it on the target block).
+    ip6h->hop_limit--;
+    if (replace_commit_csid(data_end, da, aux, c, idx, csid_bytes, idx_mask) != 0) {
+        *out_action = XDP_DROP;
+        return 1;
+    }
+    return 0;
+}
+
+// R12-R18: cross into the next packed container (idx == 0).
+// Returns 0 on success, or -1 on drop.
+static __always_inline int replace_cross_container(
+    struct ipv6hdr *ip6h,
+    struct ipv6_sr_hdr *srh,
+    void *data_end,
+    __u8 *da,
+    struct sid_aux_entry *aux,
+    int csid_bytes,
+    __u8 idx_mask,
+    __u8 sl,
+    __u8 last)
+{
+    if (sl > last + 1 || sl == 0)
+        return -1;
+    __u8 nsl = sl - 1;
+    __u8 idx = idx_mask; // K-1
+    __u32 c;
+    if (replace_read_csid(srh, data_end, nsl, idx, csid_bytes, &c) != 0)
+        return -1;
+    // Position K-1 of a packed container is its first C-SID, which a
+    // well-formed sequence never leaves zero (the reserved
+    // terminator); forwarding on it would write an unroutable C-SID
+    // into the DA, so treat it as malformed.
+    if (c == 0)
+        return -1;
+    srh->segments_left = nsl;
+    ip6h->hop_limit--;
+    return replace_commit_csid(data_end, da, aux, c, idx, csid_bytes, idx_mask);
+}
+
 // End / End.X with REPLACE-CSID, shared core. is_endx and csid_bytes are
 // literals at every call site (the dead branches fold away).
 static __always_inline int process_end_replace_core(
@@ -245,42 +439,12 @@ static __always_inline int process_end_replace_core(
     if (last >= MAX_SEGMENTS || srh->hdrlen < 2 * (last + 1))
         return XDP_DROP;
 
-    // S02: the C-SID sequence ends here when SL is consumed and the
-    // current container has nothing left below the index.
     if (sl == 0) {
-        int terminal = (idx == 0);
-        if (!terminal) {
-            __u32 c;
-            if (replace_read_csid(srh, data_end, 0, idx - 1, csid_bytes, &c) != 0)
-                return XDP_DROP;
-            terminal = (c == 0);
-        }
-        if (terminal) {
-            // USD applies only to tunnelled payloads (RFC 8986 Sec.4.16.3
-            // keeps normal upper-layer processing otherwise, so e.g. an
-            // ICMPv6 ping to the SID itself still reaches the kernel).
-            // End.X(REP) forwards the exposed packet over the adjacency.
-            if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
-                (srh->nexthdr == IPPROTO_IPIP || srh->nexthdr == IPPROTO_IPV6)) {
-                if (is_endx)
-                    return endpoint_handle_usd_nexthop(ctx, ip6h, srh,
-                                                       aux->usid.nexthop, l3_offset);
-                // End.T(REP) decaps into its VRF table; a plain End(REP)
-                // aux has a zero leading word and falls back to ingress.
-                return endpoint_handle_usd(ctx, ip6h, srh, entry,
-                                           aux_vrf_or_ingress_ifindex(aux, ctx),
-                                           l3_offset);
-            }
-            // USP strips the SRH and FIB-forwards the exposed DA: like
-            // classic End.T, the bound VRF is the lookup context for
-            // End.T(REP) (zero leading aux word falls back to ingress).
-            if (entry->flavor == SRV6_LOCAL_FLAVOR_USP)
-                return endpoint_handle_usp(ctx, ip6h, srh, entry,
-                                           is_endx ? ctx->ingress_ifindex
-                                                   : aux_vrf_or_ingress_ifindex(aux, ctx),
-                                           l3_offset);
-            return XDP_PASS;
-        }
+        int term_action = XDP_DROP;
+        if (replace_handle_terminal(ctx, ip6h, srh, data_end, entry, aux,
+                                    is_endx, csid_bytes, idx, l3_offset,
+                                    &term_action))
+            return term_action;
     }
 
     // The sequence advances: this node is a hop and spends a hop limit
@@ -290,86 +454,15 @@ static __always_inline int process_end_replace_core(
         return XDP_DROP;
 
     if (idx != 0) {
-        // R01-R11: keep walking the current container.
-        if (sl > last)
-            return XDP_DROP;
-        idx--;
-        __u32 c;
-        if (replace_read_csid(srh, data_end, sl, idx, csid_bytes, &c) != 0)
-            return XDP_DROP;
-        if (c == 0) {
-            // R06-R10: container exhausted early; load the next SID as a
-            // full 128-bit DA (its own Argument replaces the index bits).
-            if (sl == 0)
-                return XDP_DROP; // S02 would have terminated; malformed
-            __u8 nsl = sl - 1;
-            void *seg_base = (void *)srh + 8;
-            if (copy_segment_by_index(da, seg_base, data_end, nsl) != 0)
-                return XDP_DROP;
-            srh->segments_left = nsl;
-            ip6h->hop_limit--;
-            // PSP inserted after R09 (RFC 9800 Sec.4.2.8) runs first --
-            // it is this entry's own obligation and must not be skipped
-            // when the loaded SID happens to live on this node. The
-            // re-dispatch then follows the packet's post-PSP shape. End.X
-            // forwards over the adjacency instead of by the DA, so only
-            // End(REP) can land on itself.
-            int stripped = 0;
-            if (nsl == 0 && entry->flavor == SRV6_LOCAL_FLAVOR_PSP) {
-                if (endpoint_strip_srh_at(ctx, ip6h, srh, entry, l3_offset) != 0)
-                    return XDP_DROP;
-                stripped = 1;
-            }
-            if (!is_endx &&
-                replace_local_redispatch(ctx, !stripped, l3_offset) != 0)
-                return XDP_DROP;
-            // End.X(REP) keeps the ingress context: its aux leading bytes
-            // are a real nexthop, not a VRF ifindex. End(REP)/End.T(REP)
-            // resolve through aux_vrf_or_ingress_ifindex -- zero for a
-            // plain End(REP), the bound VRF for End.T(REP).
-            return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,
-                                l3_offset,
-                                is_endx ? ctx->ingress_ifindex
-                                        : aux_vrf_or_ingress_ifindex(aux, ctx));
-        }
-        // R19-R21: replace the C-SID part of the DA in place (or, for
-        // End.LBS/End.XLBS, compose it on the target block).
-        ip6h->hop_limit--;
-        if (aux->usid.target_block_len_bytes) {
-            if (replace_write_csid_lbs(da, aux, c, idx, csid_bytes, idx_mask) != 0)
-                return XDP_DROP;
-        } else {
-            da[15] = (da[15] & ~idx_mask) | idx;
-            if (replace_write_csid(da, data_end, aux, c, csid_bytes) != 0)
-                return XDP_DROP;
-        }
-    } else {
-        // R12-R18: cross into the next packed container.
-        if (sl > last + 1)
-            return XDP_DROP;
-        if (sl == 0)
-            return XDP_DROP; // S02 would have terminated; malformed
-        __u8 nsl = sl - 1;
-        idx = idx_mask; // K-1
-        __u32 c;
-        if (replace_read_csid(srh, data_end, nsl, idx, csid_bytes, &c) != 0)
-            return XDP_DROP;
-        // Position K-1 of a packed container is its first C-SID, which a
-        // well-formed sequence never leaves zero (the reserved
-        // terminator); forwarding on it would write an unroutable C-SID
-        // into the DA, so treat it as malformed.
-        if (c == 0)
-            return XDP_DROP;
-        srh->segments_left = nsl;
-        ip6h->hop_limit--;
-        if (aux->usid.target_block_len_bytes) {
-            if (replace_write_csid_lbs(da, aux, c, idx, csid_bytes, idx_mask) != 0)
-                return XDP_DROP;
-        } else {
-            da[15] = (da[15] & ~idx_mask) | idx;
-            if (replace_write_csid(da, data_end, aux, c, csid_bytes) != 0)
-                return XDP_DROP;
-        }
+        int adv_action = XDP_DROP;
+        if (replace_advance_in_container(ctx, ip6h, srh, data_end, da, entry,
+                                         aux, is_endx, csid_bytes, idx,
+                                         idx_mask, sl, last, l3_offset,
+                                         &adv_action))
+            return adv_action;
+    } else if (replace_cross_container(ip6h, srh, data_end, da, aux,
+                                       csid_bytes, idx_mask, sl, last) != 0) {
+        return XDP_DROP;
     }
 
     // PSP (the R20 insertion point) runs before the local re-dispatch for

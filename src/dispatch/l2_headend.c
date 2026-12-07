@@ -26,6 +26,53 @@
 // bpf_tail_call instruction in try_l2_headend below restores delivery.
 // Root cause is not yet pinned down — verifier register-state merge / JIT
 // dispatch / per-CPU bpf_redirect_info aliasing are all suspects.
+static __always_inline void fdb_learn_source(
+    struct xdp_md *ctx,
+    struct ethhdr *eth,
+    __u16 bd_id,
+    __u8 bum_mode)
+{
+    struct fdb_key key = { .bd_id = bd_id };
+    __builtin_memcpy(key.mac, eth->h_source, ETH_ALEN);
+    struct fdb_entry *existing = bpf_map_lookup_elem(&fdb_map, &key);
+    if (!existing) {
+        struct fdb_entry learn_val = {
+            .oif = ctx->ingress_ifindex,
+            .last_seen = bpf_ktime_get_ns(),
+        };
+        if (bpf_map_update_elem(&fdb_map, &key, &learn_val, BPF_NOEXIST) == 0 &&
+            bum_mode == BUM_MODE_XDP)
+            bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex, FDB_EVENT_ADD);
+        return;
+    }
+
+    union fdb_forward old = fdb_read_forward(existing);
+    if (old.is_static)
+        return;
+    if (!old.is_remote && old.oif != ctx->ingress_ifindex) {
+        union fdb_forward next = { .oif = ctx->ingress_ifindex };
+        if (fdb_replace_forward(existing, old, next)) {
+            existing->last_seen = bpf_ktime_get_ns();
+            if (bum_mode == BUM_MODE_XDP)
+                bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex,
+                                   FDB_EVENT_MOVE);
+        }
+    } else if (!old.is_remote || !bd_peer_index_is_es(old.peer_index)) {
+        existing->last_seen = bpf_ktime_get_ns();
+    }
+}
+
+static __always_inline int fdb_flood_from_ac(
+    struct xdp_md *ctx,
+    __u16 bd_id,
+    __u8 bum_mode,
+    __u16 vlan_id)
+{
+    if (bum_mode == BUM_MODE_XDP)
+        return bum_xdp_flood_from_ac(ctx, bd_id, vlan_id);
+    return bum_mark_for_tc(ctx, bum_mode, vlan_id);
+}
+
 static __always_inline struct headend_entry *try_bd_peer_lookup(
     struct xdp_md *ctx,
     struct headend_entry *l2_entry,
@@ -45,67 +92,40 @@ static __always_inline struct headend_entry *try_bd_peer_lookup(
         return NULL;
     }
 
-    struct fdb_key key = { .bd_id = l2_entry->bd_id };
+    __u16 bd_id = l2_entry->bd_id;
     // tc unless settings.l2 put this BD in xdp mode (see l2vpn/bum_xdp.h).
-    __u8 bum_mode = bum_bd_mode(l2_entry->bd_id);
+    __u8 bum_mode = bum_bd_mode(bd_id);
 
-    __builtin_memcpy(key.mac, eth->h_source, ETH_ALEN);
-    struct fdb_entry *existing = bpf_map_lookup_elem(&fdb_map, &key);
-    if (!existing) {
-        struct fdb_entry learn_val = {
-            .oif = ctx->ingress_ifindex,
-            .last_seen = bpf_ktime_get_ns(),
-        };
-        if (bpf_map_update_elem(&fdb_map, &key, &learn_val, BPF_NOEXIST) == 0 &&
-            bum_mode == BUM_MODE_XDP)
-            bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex, FDB_EVENT_ADD);
-    } else {
-        union fdb_forward old = fdb_read_forward(existing);
-        if (!old.is_static) {
-            if (!old.is_remote && old.oif != ctx->ingress_ifindex) {
-                union fdb_forward next = { .oif = ctx->ingress_ifindex };
-                if (fdb_replace_forward(existing, old, next)) {
-                    existing->last_seen = bpf_ktime_get_ns();
-                    if (bum_mode == BUM_MODE_XDP)
-                        bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex,
-                                           FDB_EVENT_MOVE);
-                }
-            } else if (!old.is_remote || !bd_peer_index_is_es(old.peer_index)) {
-                existing->last_seen = bpf_ktime_get_ns();
-            }
-        }
-    }
+    fdb_learn_source(ctx, eth, bd_id, bum_mode);
 
     if (eth->h_dest[0] & 0x01) {
-        *out_action = bum_mode == BUM_MODE_XDP ? bum_xdp_flood_from_ac(ctx, key.bd_id, vlan_id)
-                                               : bum_mark_for_tc(ctx, bum_mode, vlan_id);
+        *out_action = fdb_flood_from_ac(ctx, bd_id, bum_mode, vlan_id);
         return NULL;
     }
 
+    struct fdb_key key = { .bd_id = bd_id };
     __builtin_memcpy(key.mac, eth->h_dest, ETH_ALEN);
     struct fdb_entry *dst_fdb = bpf_map_lookup_elem(&fdb_map, &key);
-    if (dst_fdb) {
-        union fdb_forward dst = fdb_read_forward(dst_fdb);
-        if (dst.is_remote) {
-            struct bd_peer_key pk = { .bd_id = key.bd_id, .index = dst.peer_index };
-            struct headend_entry *pe = bpf_map_lookup_elem(&bd_peer_map, &pk);
-            if (pe) {
-                return pe;
-            }
-        } else if (bum_mode == BUM_MODE_XDP && bum_xdp_served(key.bd_id)) {
-            // The bridge is off the path in xdp mode: deliver to the learned
-            // port directly. A MAC learned on the ingress port itself is
-            // dropped, as the bridge would (no hairpin). A BD without a
-            // devmap is left to the bridge, like its BUM.
-            *out_action = dst.oif == ctx->ingress_ifindex ? XDP_DROP : xdp_redirect_dev(dst.oif);
-            return NULL;
-        }
-        *out_action = XDP_PASS;
+    if (!dst_fdb) {
+        *out_action = fdb_flood_from_ac(ctx, bd_id, bum_mode, vlan_id);
         return NULL;
     }
 
-    *out_action = bum_mode == BUM_MODE_XDP ? bum_xdp_flood_from_ac(ctx, key.bd_id, vlan_id)
-                                           : bum_mark_for_tc(ctx, bum_mode, vlan_id);
+    union fdb_forward dst = fdb_read_forward(dst_fdb);
+    if (dst.is_remote) {
+        struct bd_peer_key pk = { .bd_id = bd_id, .index = dst.peer_index };
+        struct headend_entry *pe = bpf_map_lookup_elem(&bd_peer_map, &pk);
+        if (pe)
+            return pe;
+    } else if (bum_mode == BUM_MODE_XDP && bum_xdp_served(bd_id)) {
+        // The bridge is off the path in xdp mode: deliver to the learned
+        // port directly. A MAC learned on the ingress port itself is
+        // dropped, as the bridge would (no hairpin). A BD without a
+        // devmap is left to the bridge, like its BUM.
+        *out_action = dst.oif == ctx->ingress_ifindex ? XDP_DROP : xdp_redirect_dev(dst.oif);
+        return NULL;
+    }
+    *out_action = XDP_PASS;
     return NULL;
 }
 

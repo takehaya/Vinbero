@@ -357,6 +357,41 @@ static __always_inline void bum_plan_add_slot(struct bum_plan *plan, __u64 u, __
 // a slot key misses, or BUM_BCAST_NO_META.
 // A global function on purpose: the verifier checks it once, not once per
 // path of vinbero_main that reaches the flood.
+static __always_inline int bum_resolve_slot_uplink(
+    struct bum_plan *plan,
+    void *flood,
+    __u32 uplink,
+    __u32 src_if,
+    __u32 *prev_uplink,
+    __u64 *prev_u,
+    __u64 *out_u)
+{
+    __u64 u = *prev_u;
+    if (u < BUM_PLAN_MAX_UPLINKS && uplink == *prev_uplink) {
+        *out_u = u;
+        return 0;
+    }
+    // 64 bits and opaque, so the bound checked below is the
+    // register the item accesses use, not a fresh zero extension.
+    u = (__u32)bum_plan_uplink_item(plan, uplink);
+    asm volatile("" : "+r"(u));
+    if (u >= BUM_PLAN_MAX_UPLINKS)
+        return -1; // the control plane keeps a BD within the items
+    if (u >= plan->n_uplinks) {
+        plan->up[u].ifindex = uplink;
+        plan->up[u].slots = 0;
+        plan->up[u].n = 0;
+        plan->up[u].next_idx = 0;
+        // Local ACs are keyed by their ifindex.
+        plan->up[u].local = uplink != src_if && bpf_map_lookup_elem(flood, &uplink) != NULL;
+        plan->n_uplinks = (__u8)(u + 1);
+    }
+    *prev_uplink = uplink;
+    *prev_u = u;
+    *out_u = u;
+    return 0;
+}
+
 __noinline int bum_xdp_broadcast(struct xdp_md *ctx, __u32 bd_id, __u32 vlan_id)
 {
     if (!ctx)
@@ -415,27 +450,9 @@ __noinline int bum_xdp_broadcast(struct xdp_md *ctx, __u32 bd_id, __u32 vlan_id)
         if (!dv)
             return BUM_BCAST_NO_DEVMAP;
         __u32 uplink = dv->ifindex;
-        __u64 u = prev_u;
-        if (u >= BUM_PLAN_MAX_UPLINKS || uplink != prev_uplink) {
-            // 64 bits and opaque, so the bound checked below is the
-            // register the item accesses use, not a fresh zero extension.
-            u = (__u32)bum_plan_uplink_item(plan, uplink);
-            asm volatile("" : "+r"(u));
-            if (u >= BUM_PLAN_MAX_UPLINKS)
-                return BUM_BCAST_NO_DEVMAP; // the control plane keeps a BD within the items
-            if (u >= plan->n_uplinks) {
-                plan->up[u].ifindex = uplink;
-                plan->up[u].slots = 0;
-                plan->up[u].n = 0;
-                plan->up[u].next_idx = 0;
-                // Local ACs are keyed by their ifindex.
-                plan->up[u].local = uplink != src_if && bpf_map_lookup_elem(flood, &uplink) != NULL;
-                plan->n_uplinks = (__u8)(u + 1);
-            }
-            prev_uplink = uplink;
-            prev_u = u;
-        }
-
+        __u64 u = 0;
+        if (bum_resolve_slot_uplink(plan, flood, uplink, src_if, &prev_uplink, &prev_u, &u) != 0)
+            return BUM_BCAST_NO_DEVMAP;
         bum_plan_add_slot(plan, u, bd_id, i, uplink == src_if, src_esi_set ? src_ext : NULL, pkt_len);
     }
 

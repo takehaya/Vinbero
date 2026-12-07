@@ -82,6 +82,71 @@ static __always_inline int tc_srv6_fib_lookup_and_update(
     return 0;
 }
 
+static __always_inline int tc_compute_pe_srh_len(
+    const struct headend_entry *entry,
+    bool reduced,
+    bool *out_no_srh,
+    int *out_reduced_count,
+    int *out_srh_len)
+{
+    bool no_srh = reduced && (entry->num_segments == 1);
+    *out_no_srh = no_srh;
+    *out_reduced_count = 0;
+    *out_srh_len = 0;
+    if (no_srh)
+        return 0;
+
+    if (reduced) {
+        int reduced_count = entry->num_segments - 1;
+        if (reduced_count < 1 || reduced_count > MAX_SEGMENTS - 1)
+            return -1;
+        *out_reduced_count = reduced_count;
+        *out_srh_len = 8 + (16 * reduced_count);
+    } else {
+        *out_srh_len = 8 + (16 * entry->num_segments);
+    }
+    return 0;
+}
+
+static __always_inline int tc_write_pe_srh(
+    struct ipv6_sr_hdr *srh,
+    void *data_end,
+    struct headend_entry *entry,
+    int srh_len,
+    int reduced_count,
+    bool reduced)
+{
+    if ((void *)srh + 8 > data_end)
+        return -1;
+    // srh_len is bounded where it is computed, but the compiler may
+    // keep it in a stack slot as an unbounded 64-bit value, which the
+    // 6.6 verifier then refuses to add to a packet pointer. Check it
+    // again where it is used; the barrier keeps the check.
+    asm volatile("" : "+r"(srh_len));
+    if (srh_len < 8 || srh_len > 8 + 16 * MAX_SEGMENTS)
+        return -1;
+    if ((void *)srh + 8 + srh_len - 8 > data_end)
+        return -1;
+
+    srh->nexthdr = IPPROTO_ETHERNET;
+    srh->hdrlen = (srh_len >> 3) - 1;
+    srh->type = IPV6_SRCRT_TYPE_4;
+    srh->flags = 0;
+    srh->tag = 0;
+
+    void *srh_segments = (void *)srh + 8;
+    if (reduced) {
+        // TODO: should be reduced_count per RFC 8986, but BPF verifier rejects it
+        // in TC context. XDP path uses the correct value.
+        srh->segments_left = reduced_count - 1;
+        srh->first_segment = reduced_count - 1;
+        return copy_segments_to_srh_reduced(srh_segments, data_end, entry->segments, entry->num_segments);
+    }
+    srh->segments_left = entry->num_segments - 1;
+    srh->first_segment = entry->num_segments - 1;
+    return copy_segments_to_srh(srh_segments, data_end, entry->segments, entry->num_segments);
+}
+
 // Unified Mode 2 encap: single clone for one PE, then redirect.
 // Handles both full SRH (reduced=false) and reduced SRH (reduced=true).
 // Uses bpf_skb_change_head (no skb->protocol restriction).
@@ -110,21 +175,11 @@ static __noinline int tc_do_single_pe_encap_impl(
     int vlan_extra = needs_vlan ? 4 : 0;
     __u16 l2_frame_len = (__u16)(skb->len) + (__u16)vlan_extra;
 
-    // Compute SRH size
-    bool no_srh = reduced && (entry->num_segments == 1);
+    bool no_srh = false;
     int srh_len = 0;
     int reduced_count = 0;
-
-    if (!no_srh) {
-        if (reduced) {
-            reduced_count = entry->num_segments - 1;
-            if (reduced_count < 1 || reduced_count > MAX_SEGMENTS - 1)
-                return TC_ACT_SHOT;
-            srh_len = 8 + (16 * reduced_count);
-        } else {
-            srh_len = 8 + (16 * entry->num_segments);
-        }
-    }
+    if (tc_compute_pe_srh_len(entry, reduced, &no_srh, &reduced_count, &srh_len) != 0)
+        return TC_ACT_SHOT;
 
     int new_headers_len = (int)sizeof(struct ethhdr) + (int)sizeof(struct ipv6hdr) + srh_len;
 
@@ -156,44 +211,9 @@ static __noinline int tc_do_single_pe_encap_impl(
         build_outer_ipv6(outer_ip6h, IPPROTO_ROUTING, srh_len + l2_frame_len,
                          entry->src_addr, &entry->segments[0],
                          0 /* L2 dispatch does not hash; label 0 */);
-
-        // SRH
         struct ipv6_sr_hdr *srh = (struct ipv6_sr_hdr *)(outer_ip6h + 1);
-        if ((void *)srh + 8 > data_end)
+        if (tc_write_pe_srh(srh, data_end, entry, srh_len, reduced_count, reduced) != 0)
             return TC_ACT_SHOT;
-        // srh_len is bounded where it is computed, but the compiler may
-        // keep it in a stack slot as an unbounded 64-bit value, which the
-        // 6.6 verifier then refuses to add to a packet pointer. Check it
-        // again where it is used; the barrier keeps the check.
-        asm volatile("" : "+r"(srh_len));
-        if (srh_len < 8 || srh_len > 8 + 16 * MAX_SEGMENTS)
-            return TC_ACT_SHOT;
-        if ((void *)srh + 8 + srh_len - 8 > data_end)
-            return TC_ACT_SHOT;
-
-        srh->nexthdr = IPPROTO_ETHERNET;
-        srh->hdrlen = (srh_len >> 3) - 1;
-        srh->type = IPV6_SRCRT_TYPE_4;
-        srh->flags = 0;
-        srh->tag = 0;
-
-        if (reduced) {
-            // TODO: should be reduced_count per RFC 8986, but BPF verifier rejects it
-            // in TC context. XDP path uses the correct value.
-            srh->segments_left = reduced_count - 1;
-            srh->first_segment = reduced_count - 1;
-
-            void *srh_segments = (void *)srh + 8;
-            if (copy_segments_to_srh_reduced(srh_segments, data_end, entry->segments, entry->num_segments) != 0)
-                return TC_ACT_SHOT;
-        } else {
-            srh->segments_left = entry->num_segments - 1;
-            srh->first_segment = entry->num_segments - 1;
-
-            void *srh_segments = (void *)srh + 8;
-            if (copy_segments_to_srh(srh_segments, data_end, entry->segments, entry->num_segments) != 0)
-                return TC_ACT_SHOT;
-        }
     }
 
     // FIB lookup for next-hop MAC

@@ -29,6 +29,134 @@
 //
 // Note: This function processes the GTP-U tunnel carried WITHIN the SRv6 packet,
 // NOT a GTP-U outer tunnel. The SRH nexthdr must be IPPROTO_UDP (17).
+// Tiered fixed-size memcpy lengths for ETH(14)+IPv6(40)+SRH:
+// 1seg=78, 2seg=94, 3seg=110, 4seg=126.
+enum {
+    GTP6D_TIER1 = 78,
+    GTP6D_TIER2 = 94,
+    GTP6D_TIER3 = 110,
+    GTP6D_TIER4 = 126,
+    GTP6D_SCR_IPV6_OFF = 14,
+    GTP6D_SCR_SRH_OFF = 54,
+};
+
+// Save outer headers (unmodified) to scratch using tiered fixed-size memcpy.
+// Returns -1 on success (*out_copy_size set), or an XDP action (>= 0) on abort.
+static __always_inline int gtp6d_save_outer_headers(
+    void *data,
+    void *data_end,
+    __u16 outer_headers,
+    struct scratch_buf *scratch,
+    __u16 *out_copy_size)
+{
+    if (outer_headers <= GTP6D_TIER1) {
+        if (data + GTP6D_TIER1 > data_end)
+            return XDP_DROP;
+        __builtin_memcpy(scratch->data, data, GTP6D_TIER1);
+        *out_copy_size = GTP6D_TIER1;
+        return -1;
+    }
+    if (outer_headers <= GTP6D_TIER2) {
+        if (data + GTP6D_TIER2 > data_end)
+            return XDP_DROP;
+        __builtin_memcpy(scratch->data, data, GTP6D_TIER2);
+        *out_copy_size = GTP6D_TIER2;
+        return -1;
+    }
+    if (outer_headers <= GTP6D_TIER3) {
+        if (data + GTP6D_TIER3 > data_end)
+            return XDP_DROP;
+        __builtin_memcpy(scratch->data, data, GTP6D_TIER3);
+        *out_copy_size = GTP6D_TIER3;
+        return -1;
+    }
+    if (outer_headers <= GTP6D_TIER4) {
+        if (data + GTP6D_TIER4 > data_end)
+            return XDP_DROP;
+        __builtin_memcpy(scratch->data, data, GTP6D_TIER4);
+        *out_copy_size = GTP6D_TIER4;
+        return -1;
+    }
+    return XDP_PASS;
+}
+
+// Mutate outer headers in scratch buffer: [ETH(14)][IPv6(40)][SRH(8+segments)].
+// Returns 0 on success, or -1 when aux->gtp6d.args_offset exceeds 11.
+static __always_inline int gtp6d_mutate_scratch(
+    struct scratch_buf *scratch,
+    __u8 new_sl,
+    __u8 inner_nexthdr,
+    __u16 new_payload,
+    void *next_seg,
+    struct sid_aux_entry *aux,
+    __u32 teid,
+    __u8 qfi,
+    __u8 rqi)
+{
+    // offset + 5 <= 16. The packet is still untouched here (only the
+    // scratch copy is changed), so an out-of-range offset drops it as is.
+    __u8 g6off = aux ? aux->gtp6d.args_offset : 0;
+    if (g6off > 11)
+        return -1;
+
+    scratch->data[GTP6D_SCR_SRH_OFF + 3] = new_sl;
+    scratch->data[GTP6D_SCR_SRH_OFF + 0] = inner_nexthdr;
+
+    scratch->data[GTP6D_SCR_IPV6_OFF + 4] = (__u8)(new_payload >> 8);
+    scratch->data[GTP6D_SCR_IPV6_OFF + 5] = (__u8)(new_payload & 0xFF);
+
+    __builtin_memcpy(scratch->data + GTP6D_SCR_IPV6_OFF + 24, next_seg, 16);
+
+    // Encode Args.Mob.Session into scratch DA and SRH segment.
+    // RFC 9433 §6.1 GTP6 order: [QFI|R|U (1)][TEID (4)].
+    __be32 teid_be = bpf_htonl(teid);
+    __u8 qfi_rqi = ENCODE_QFI_RQI(qfi, rqi);
+
+    __u8 da_off = GTP6D_SCR_IPV6_OFF + 24 + g6off;
+    if (da_off + 5 <= SCRATCH_BUF_SIZE) {
+        scratch->data[da_off] = qfi_rqi;
+        __builtin_memcpy(scratch->data + da_off + 1, &teid_be, 4);
+    }
+
+    __u16 seg_off = GTP6D_SCR_SRH_OFF + 8 + (__u16)new_sl * 16 + g6off;
+    if (seg_off + 5 <= SCRATCH_BUF_SIZE) {
+        scratch->data[seg_off] = qfi_rqi;
+        __builtin_memcpy(scratch->data + seg_off + 1, &teid_be, 4);
+    }
+    return 0;
+}
+
+// Write modified headers back from scratch (exact tier size, no inner overwrite).
+static __always_inline int gtp6d_restore_outer_headers(
+    void *data,
+    void *data_end,
+    struct scratch_buf *scratch,
+    __u16 copy_size)
+{
+    if (copy_size == GTP6D_TIER1) {
+        if (data + GTP6D_TIER1 > data_end)
+            return -1;
+        __builtin_memcpy(data, scratch->data, GTP6D_TIER1);
+        return 0;
+    }
+    if (copy_size == GTP6D_TIER2) {
+        if (data + GTP6D_TIER2 > data_end)
+            return -1;
+        __builtin_memcpy(data, scratch->data, GTP6D_TIER2);
+        return 0;
+    }
+    if (copy_size == GTP6D_TIER3) {
+        if (data + GTP6D_TIER3 > data_end)
+            return -1;
+        __builtin_memcpy(data, scratch->data, GTP6D_TIER3);
+        return 0;
+    }
+    if (data + GTP6D_TIER4 > data_end)
+        return -1;
+    __builtin_memcpy(data, scratch->data, GTP6D_TIER4);
+    return 0;
+}
+
 static __always_inline int process_end_m_gtp6_d(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
@@ -39,12 +167,8 @@ static __always_inline int process_end_m_gtp6_d(
 {
     void *data_end = (void *)(long)ctx->data_end;
 
-    // SRH nexthdr must indicate UDP (GTP-U payload)
-    if (srh->nexthdr != IPPROTO_UDP)
-        return XDP_PASS;
-
-    // SL must be > 0 (not the last segment)
-    if (srh->segments_left == 0)
+    // SRH nexthdr must indicate UDP (GTP-U payload) and SL must be > 0.
+    if (srh->nexthdr != IPPROTO_UDP || srh->segments_left == 0)
         return XDP_PASS;
 
     // Parse GTP-U from the payload after SRH
@@ -56,11 +180,6 @@ static __always_inline int process_end_m_gtp6_d(
     struct gtpu_parsed gtp_info = {};
     if (gtpu_parse(udp_ptr, data_end, &gtp_info) != 0)
         return XDP_PASS;
-
-    // Save GTP info
-    __u32 teid = gtp_info.teid;
-    __u8 qfi = gtp_info.qfi;
-    __u8 rqi = gtp_info.rqi;
 
     __u8 inner_nexthdr;
     if (detect_inner_proto((void *)udp_ptr + sizeof(struct udphdr) + gtp_info.hdr_total_len,
@@ -93,90 +212,16 @@ static __always_inline int process_end_m_gtp6_d(
         return XDP_DROP;
 
     void *data = (void *)(long)ctx->data;
-
-    // Bounds check: need outer_headers readable for save.
-    // Use tiered fixed-size memcpy to avoid overwriting inner payload on restore.
-    // ETH(14)+IPv6(40)+SRH: 1seg=78, 2seg=94, 3seg=110, 4seg=126
-    #define TIER1 78
-    #define TIER2 94
-    #define TIER3 110
-    #define TIER4 126
-
-    __u16 copy_size;
-    if (outer_headers <= TIER1) {
-        if (data + TIER1 > data_end) return XDP_DROP;
-        copy_size = TIER1;
-    } else if (outer_headers <= TIER2) {
-        if (data + TIER2 > data_end) return XDP_DROP;
-        copy_size = TIER2;
-    } else if (outer_headers <= TIER3) {
-        if (data + TIER3 > data_end) return XDP_DROP;
-        copy_size = TIER3;
-    } else if (outer_headers <= TIER4) {
-        if (data + TIER4 > data_end) return XDP_DROP;
-        copy_size = TIER4;
-    } else {
-        return XDP_PASS;
-    }
-
-    // Step 1: Save outer headers (unmodified) to scratch
-    if (copy_size == TIER1)
-        __builtin_memcpy(scratch->data, data, TIER1);
-    else if (copy_size == TIER2)
-        __builtin_memcpy(scratch->data, data, TIER2);
-    else if (copy_size == TIER3)
-        __builtin_memcpy(scratch->data, data, TIER3);
-    else
-        __builtin_memcpy(scratch->data, data, TIER4);
+    __u16 copy_size = 0;
+    int save_action = gtp6d_save_outer_headers(data, data_end, outer_headers, scratch, &copy_size);
+    if (save_action >= 0)
+        return save_action;
 
     // Step 2: Mutate headers in scratch buffer (not in the packet).
-    // scratch layout: [ETH(14)][IPv6(40)][SRH(8+segments)]
-    // Modify: SRH.segments_left, SRH.nexthdr, IPv6.daddr, IPv6.payload_len
-    #define SCR_IPV6_OFF  14
-    #define SCR_SRH_OFF   54
-
-    // SRH.segments_left
-    scratch->data[SCR_SRH_OFF + 3] = new_sl;
-
-    // SRH.nexthdr
-    scratch->data[SCR_SRH_OFF + 0] = inner_nexthdr;
-
-    // IPv6.payload_len (bytes 4-5 of IPv6 header)
     __u16 new_payload = bpf_htons(old_payload - gtp_strip);
-    scratch->data[SCR_IPV6_OFF + 4] = (__u8)(new_payload >> 8);
-    scratch->data[SCR_IPV6_OFF + 5] = (__u8)(new_payload & 0xFF);
-
-    // IPv6 DA = next segment (bytes 24-39 of IPv6 header)
-    __builtin_memcpy(scratch->data + SCR_IPV6_OFF + 24, next_seg, 16);
-
-    // Encode Args.Mob.Session into scratch DA and SRH segment
-    {
-        // offset + 5 <= 16. The packet is still untouched here (only the
-        // scratch copy was changed), so an out-of-range offset drops it as is.
-        __u8 g6off = aux ? aux->gtp6d.args_offset : 0;
-        if (g6off > 11)
-            return XDP_DROP;
-        __be32 teid_be = bpf_htonl(teid);
-        __u8 qfi_rqi = ENCODE_QFI_RQI(qfi, rqi);
-
-        // Patch DA in scratch (offset 14+24+g6off). RFC 9433 §6.1 GTP6 order:
-        // [QFI|R|U (1)][TEID (4)].
-        __u8 da_off = SCR_IPV6_OFF + 24 + g6off;
-        if (da_off + 5 <= SCRATCH_BUF_SIZE) {
-            scratch->data[da_off] = qfi_rqi;
-            __builtin_memcpy(scratch->data + da_off + 1, &teid_be, 4);
-        }
-
-        // Patch SRH segment[new_sl] in scratch (offset 54+8+new_sl*16+g6off)
-        __u16 seg_off = SCR_SRH_OFF + 8 + (__u16)new_sl * 16 + g6off;
-        if (seg_off + 5 <= SCRATCH_BUF_SIZE) {
-            scratch->data[seg_off] = qfi_rqi;
-            __builtin_memcpy(scratch->data + seg_off + 1, &teid_be, 4);
-        }
-    }
-
-    #undef SCR_IPV6_OFF
-    #undef SCR_SRH_OFF
+    if (gtp6d_mutate_scratch(scratch, new_sl, inner_nexthdr, new_payload, next_seg,
+                             aux, gtp_info.teid, gtp_info.qfi, gtp_info.rqi) != 0)
+        return XDP_DROP;
 
     // Step 3: Strip ETH + IPv6 + SRH + UDP + GTP-U
     int total_strip = (int)(outer_headers + gtp_strip);
@@ -190,25 +235,8 @@ static __always_inline int process_end_m_gtp6_d(
     // Step 5: Write modified headers back from scratch (exact size, no inner overwrite)
     data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
-
-    if (copy_size == TIER1) {
-        if (data + TIER1 > data_end) return XDP_DROP;
-        __builtin_memcpy(data, scratch->data, TIER1);
-    } else if (copy_size == TIER2) {
-        if (data + TIER2 > data_end) return XDP_DROP;
-        __builtin_memcpy(data, scratch->data, TIER2);
-    } else if (copy_size == TIER3) {
-        if (data + TIER3 > data_end) return XDP_DROP;
-        __builtin_memcpy(data, scratch->data, TIER3);
-    } else {
-        if (data + TIER4 > data_end) return XDP_DROP;
-        __builtin_memcpy(data, scratch->data, TIER4);
-    }
-
-    #undef TIER1
-    #undef TIER2
-    #undef TIER3
-    #undef TIER4
+    if (gtp6d_restore_outer_headers(data, data_end, scratch, copy_size) != 0)
+        return XDP_DROP;
 
     // FIB lookup and redirect
     struct ethhdr *new_eth = data;
