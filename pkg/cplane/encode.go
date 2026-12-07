@@ -57,6 +57,7 @@ func EncodeRouteEvent(ev bgp.RouteEvent) *v1.PluginRoute {
 		out.NextHop = ev.VPN.NextHop
 		out.RouteTargets = append(out.RouteTargets, ev.VPN.RTs...)
 		out.Color = ev.VPN.Color
+		out.SidStructure = encodeSIDStructure(ev.VPN.SIDStructure)
 	case ev.Unicast != nil:
 		out.Prefix = ev.Unicast.Prefix
 		out.NextHop = ev.Unicast.NextHop
@@ -75,6 +76,7 @@ func EncodeRouteEvent(ev bgp.RouteEvent) *v1.PluginRoute {
 		out.Rd = ev.MUP.RD
 		out.Prefix = ev.MUP.Prefix
 		out.RouteTargets = append(out.RouteTargets, ev.MUP.RTs...)
+		out.SidStructure = encodeSIDStructure(ev.MUP.SIDStructure)
 	case ev.SRPolicy != nil:
 		out.Color = ev.SRPolicy.Color
 		if ev.SRPolicy.Endpoint.IsValid() {
@@ -82,6 +84,20 @@ func EncodeRouteEvent(ev bgp.RouteEvent) *v1.PluginRoute {
 		}
 	}
 	return out
+}
+
+func encodeSIDStructure(st bgp.SIDStructure) *v1.PluginSidStructure {
+	if st.IsZero() {
+		return nil
+	}
+	return &v1.PluginSidStructure{
+		LocatorBlockLen:     uint32(st.LocatorBlockLen),
+		LocatorNodeLen:      uint32(st.LocatorNodeLen),
+		FunctionLen:         uint32(st.FunctionLen),
+		ArgumentLen:         uint32(st.ArgumentLen),
+		TranspositionLen:    uint32(st.TranspositionLen),
+		TranspositionOffset: uint32(st.TranspositionOffset),
+	}
 }
 
 // DecodeHeadendEntry converts a plugin's declared entry into the BPF entry

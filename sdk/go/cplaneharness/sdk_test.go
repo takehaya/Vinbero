@@ -326,3 +326,55 @@ func TestSDKSenderDoesNotRetryUnavailableSenderKinds(t *testing.T) {
 		})
 	}
 }
+
+func TestSDKPluginParameterizedLocalSIDAndHeadendArgument(t *testing.T) {
+	sender := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
+		Capabilities: []string{"advertise", "local_sid"},
+		Behaviors:    []uint16{0x8001},
+		Scope:        cplane.ScopeSpec{Locators: []string{"main"}, VRFs: []string{"vpn-a"}, EndpointSlots: []uint32{33}},
+		Config:       []byte(`{"schema_version":1,"routing":{"prefix":"10.77.0.0/24","next_hop":"2001:db8::1","argument_len":32}}`),
+	})
+	var sidDecl *v1.PluginLocalSid
+	var advRoute *v1.PluginAdvertisedRoute
+	for _, d := range sender.Declarations() {
+		if len(d.LocalSIDs) == 1 {
+			sidDecl = d.LocalSIDs[0]
+		}
+		if len(d.Routes) == 1 {
+			advRoute = d.Routes[0]
+		}
+	}
+	if sidDecl == nil || sidDecl.GetArgumentLen() != 32 {
+		t.Fatalf("sender local SID declaration = %+v, want argument_len=32", sidDecl)
+	}
+	if advRoute == nil || advRoute.GetSrv6Sid() != "fd00:bb:0:1::" {
+		t.Fatalf("sender advertised route = %+v, want srv6_sid=fd00:bb:0:1::", advRoute)
+	}
+
+	// Surviving Restart() preserves the allocated SID and argument_len.
+	sender.Restart()
+	last, ok := sender.LastDeclaration()
+	if !ok || len(last.Routes) != 1 || last.Routes[0].GetSrv6Sid() != "fd00:bb:0:1::" {
+		t.Fatalf("after restart last declaration = %+v, want re-advertised fd00:bb:0:1::", last)
+	}
+
+	// Receiver embeds 0x12345678 into the received SID using its SID Structure.
+	receiver := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
+		Capabilities: []string{"headend"},
+		Behaviors:    []uint16{0x8001},
+		Scope:        cplane.ScopeSpec{HeadendPrefixes: []string{"10.0.0.0/8"}},
+		Config:       []byte(`{"schema_version":1,"routing":{"headend_argument_len":32,"headend_argument":305419896}}`),
+	})
+	route := advertise(advRoute.GetPrefix(), advRoute.GetSrv6Sid())
+	route.EndpointBehavior = 0x8001
+	route.SidStructure = &v1.PluginSidStructure{
+		LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 32,
+	}
+	if _, err := receiver.Route(route); err != nil {
+		t.Fatalf("receiver Route: %v", err)
+	}
+	decl, ok := receiver.LastDeclaration()
+	if !ok || len(decl.Entries) != 1 || len(decl.Entries[0].Segments) != 1 || decl.Entries[0].Segments[0] != "fd00:bb:0:1:1234:5678::" {
+		t.Fatalf("receiver headend declaration = %+v, want segment fd00:bb:0:1:1234:5678::", decl)
+	}
+}

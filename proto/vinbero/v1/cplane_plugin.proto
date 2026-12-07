@@ -113,6 +113,20 @@ message PluginRoute {
   PluginBGPPath bgp_path = 17;
   // Operator-authorized input memberships; supplied only with input API v1.
   repeated string contexts = 18;
+  // SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) decoded from the
+  // route's SRv6 service SID, absent when the route carries none.
+  PluginSidStructure sid_structure = 19;
+}
+
+// PluginSidStructure describes the bit layout of an SRv6 SID (RFC 9252
+// Section 3.2.1.1).
+message PluginSidStructure {
+  uint32 locator_block_len = 1;
+  uint32 locator_node_len = 2;
+  uint32 function_len = 3;
+  uint32 argument_len = 4;
+  uint32 transposition_len = 5;
+  uint32 transposition_offset = 6;
 }
 
 message PluginBGPPath {
@@ -178,6 +192,9 @@ message PluginLocalSidAllocated {
   string sid = 2;
   // Locator it came from.
   string locator = 3;
+  // Effective SRv6 SID Structure (LBL/LNL/FL/AL) installed for this SID,
+  // populated when the host has the locator layout.
+  PluginSidStructure sid_structure = 4;
 }
 
 // PluginEventBatch is what the host hands to handle_events.
@@ -336,6 +353,15 @@ message PluginLocalSid {
   // It must be a VRF in the plugin's scope. Empty leaves a plugin whose half
   // completes without a built-in handoff unaffected.
   string decap_vrf = 5;
+  // ArgumentLen, when non-zero, is the bit width of the argument this SID's
+  // behavior accepts immediately after LOC:FUNC (0 < argument_len <=
+  // locator.argument_len). Zero (the default) installs an exact /128 dispatch
+  // entry with AL=0 in SID Structure. When non-zero, the host installs the
+  // dispatch entry at /(block_len + node_len + function_len) in
+  // sid_function_map so packets carrying arguments (LOC:FUNC:ARG::, RFC 8986
+  // Section 3.1) match via LPM, and advertises SID Structure
+  // (LBL/LNL/FL/argument_len) for this SID.
+  uint32 argument_len = 6;
 }
 
 // PluginApplyChunk is one instalment of a declared set.

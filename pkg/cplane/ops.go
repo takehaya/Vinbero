@@ -12,11 +12,17 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/headend"
 	"github.com/takehaya/vinbero/pkg/vrf"
 )
+
+type notifiedSID struct {
+	sid       netip.Addr
+	structure bgp.SIDStructure
+}
 
 // PluginOps is the capability surface behind one plugin's host functions.
 //
@@ -58,8 +64,9 @@ type PluginOps struct {
 	quotas      Quotas
 	onLocalSIDs func([]AllocatedSID) bool
 	// notifiedSIDs remembers which allocations this instance has already
-	// been told about, keyed by name and carrying the address it was given.
-	notifiedSIDs map[string]netip.Addr
+	// been told about, keyed by name and carrying the address and SID
+	// structure it was given.
+	notifiedSIDs map[string]notifiedSID
 	encapSource  func() (netip.Addr, error)
 	logger       *zap.Logger
 	// applyMu is shared by every plugin under one manager, and is held for
@@ -251,7 +258,7 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 		localSIDs:      cfg.LocalSIDs,
 		quotas:         cfg.Quotas.withDefaults(),
 		onLocalSIDs:    cfg.OnLocalSIDs,
-		notifiedSIDs:   make(map[string]netip.Addr),
+		notifiedSIDs:   make(map[string]notifiedSID),
 		encapSource:    cfg.EncapSource,
 		headend:        reconciler,
 		leases:         reconciler.Leases(),
@@ -877,8 +884,9 @@ func (p *PluginOps) checkScope(txn *applyTxn) error {
 			// to share its locator. Checked here, where the owner's live SID
 			// set is known; a SID not yet allocated fails and the reconcile
 			// retries once the local-SID declaration has been applied. The
-			// behavior is checked with it, against the registration's claims.
-			if err := p.checkOwnAdvertisement(out); err != nil {
+			// behavior and SID Structure are checked and bound with it.
+			out, err = p.bindOwnedAdvertisementSID(out, false)
+			if err != nil {
 				return fmt.Errorf("apply commit: %w", err)
 			}
 			resolved = append(resolved, out)
@@ -906,6 +914,46 @@ func (p *PluginOps) checkScope(txn *applyTxn) error {
 		}
 	}
 	return nil
+}
+
+// bindOwnedAdvertisementSID enforces SID ownership and claimed behavior, then
+// binds or checks the route's SID Structure against the local SID's installed
+// layout. For high-level advertisements (rawPacket=false), an unset structure
+// is derived from the owned local SID; for raw composition advertisements
+// (rawPacket=true), a parameterized local SID (AL > 0) must carry its matching
+// SID Structure explicitly so the wire matches what the guest serialized.
+func (p *PluginOps) bindOwnedAdvertisementSID(r AdvertisedRoute, rawPacket bool) (AdvertisedRoute, error) {
+	if err := p.checkOwnAdvertisement(r); err != nil {
+		return r, err
+	}
+	if r.SRv6SID == "" || p.localSIDs == nil {
+		return r, nil
+	}
+	sid, err := netip.ParseAddr(r.SRv6SID)
+	if err != nil {
+		return r, fmt.Errorf("advertise: %s %s SRv6 SID %q: %w", r.Family, r.Prefix, r.SRv6SID, err)
+	}
+	st, ok := p.localSIDs.SIDStructure(p.owner, sid)
+	if !ok || st.IsZero() {
+		return r, nil
+	}
+	if r.SIDStructure.IsZero() {
+		if rawPacket && st.ArgumentLen > 0 {
+			return r, fmt.Errorf("advertise: %s %s raw Prefix-SID for parameterized local SID %s must carry SID Structure %d/%d/%d/%d",
+				r.Family, r.Prefix, r.SRv6SID, st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen, st.ArgumentLen)
+		}
+		if !rawPacket {
+			r.SIDStructure = st
+		}
+		return r, nil
+	}
+	if r.SIDStructure != st {
+		return r, fmt.Errorf("advertise: %s %s SID Structure %d/%d/%d/%d does not match local SID %s layout %d/%d/%d/%d",
+			r.Family, r.Prefix,
+			r.SIDStructure.LocatorBlockLen, r.SIDStructure.LocatorNodeLen, r.SIDStructure.FunctionLen, r.SIDStructure.ArgumentLen,
+			r.SRv6SID, st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen, st.ArgumentLen)
+	}
+	return r, nil
 }
 
 // checkOwnAdvertisement refuses an advertisement naming what is not this
@@ -1119,7 +1167,8 @@ func (p *PluginOps) freshAllocations(allocated []AllocatedSID) []AllocatedSID {
 	fresh := make([]AllocatedSID, 0, len(allocated))
 	for _, got := range allocated {
 		live[got.Name] = struct{}{}
-		if was, told := p.notifiedSIDs[got.Name]; told && was == got.SID {
+		want := notifiedSID{sid: got.SID, structure: got.Structure}
+		if was, told := p.notifiedSIDs[got.Name]; told && was == want {
 			continue
 		}
 		fresh = append(fresh, got)
@@ -1139,7 +1188,7 @@ func (p *PluginOps) recordNotified(fresh []AllocatedSID) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, got := range fresh {
-		p.notifiedSIDs[got.Name] = got.SID
+		p.notifiedSIDs[got.Name] = notifiedSID{sid: got.SID, structure: got.Structure}
 	}
 }
 
@@ -1186,7 +1235,7 @@ func (p *PluginOps) BeginInstance() {
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	p.pending = nil
-	p.notifiedSIDs = make(map[string]netip.Addr)
+	p.notifiedSIDs = make(map[string]notifiedSID)
 	p.published = false
 	if p.strictInputs {
 		p.latestComposition = nil
@@ -1442,7 +1491,8 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context) (int, error) 
 		// still claims: a plugin that released its local SID, or was
 		// re-registered without the claim, stops advertising the route on the
 		// next reconcile, the same bound the apply path applies.
-		if err := p.checkOwnAdvertisement(resolved); err != nil {
+		resolved, err = p.bindOwnedAdvertisementSID(resolved, false)
+		if err != nil {
 			continue
 		}
 		// The RD comes off the binding verbatim, but the live keys were

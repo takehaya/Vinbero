@@ -1746,9 +1746,10 @@ func (m *Manager) deliverLocalSIDs(p *plugin, sids []AllocatedSID) bool {
 			Kind:     v1.PluginEventKind_PLUGIN_EVENT_KIND_LOCAL_SID,
 			Sequence: m.seq.Add(1),
 			LocalSid: &v1.PluginLocalSidAllocated{
-				Name:    s.Name,
-				Sid:     s.SID.String(),
-				Locator: s.Locator,
+				Name:         s.Name,
+				Sid:          s.SID.String(),
+				Locator:      s.Locator,
+				SidStructure: encodeSIDStructure(s.Structure),
 			},
 		})
 	}

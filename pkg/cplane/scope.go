@@ -342,7 +342,15 @@ func (g *Guard) checkLocalSID(s LocalSID) error {
 	if g == nil {
 		return fmt.Errorf("local sid %q: this plugin has no scope, so it may not allocate SIDs", s.Name)
 	}
-	return g.scope.CheckLocalSID(s)
+	if err := g.scope.CheckLocalSID(s); err != nil {
+		return err
+	}
+	if s.ArgumentLen > 0 && g.locators != nil {
+		if loc, ok := g.locators.Get(s.Locator); ok {
+			return checkLocatorArgumentLen(s.Name, loc, s.ArgumentLen)
+		}
+	}
+	return nil
 }
 
 // resolveAdvertised fills in what the plugin is not allowed to say and

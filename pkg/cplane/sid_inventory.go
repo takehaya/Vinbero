@@ -18,15 +18,16 @@ import (
 const sidInventoryVersion = 1
 
 type sidRecord struct {
-	Owner    bpf.OwnerTag    `json:"-"`
-	Plugin   string          `json:"plugin"`
-	Name     string          `json:"name"`
-	SID      netip.Addr      `json:"sid"`
-	Locator  locator.Locator `json:"locator"`
-	Function uint32          `json:"function"`
-	Slot     uint32          `json:"slot"`
-	AuxRaw   []byte          `json:"aux_raw,omitempty"`
-	DecapVRF string          `json:"decap_vrf,omitempty"`
+	Owner       bpf.OwnerTag    `json:"-"`
+	Plugin      string          `json:"plugin"`
+	Name        string          `json:"name"`
+	SID         netip.Addr      `json:"sid"`
+	Locator     locator.Locator `json:"locator"`
+	Function    uint32          `json:"function"`
+	Slot        uint32          `json:"slot"`
+	AuxRaw      []byte          `json:"aux_raw,omitempty"`
+	DecapVRF    string          `json:"decap_vrf,omitempty"`
+	ArgumentLen uint32          `json:"argument_len,omitempty"`
 }
 
 type sidInventory struct {
@@ -120,6 +121,9 @@ func (s *sidInventoryStore) load() ([]sidRecord, error) {
 		if err := r.Locator.Validate(); err != nil {
 			return nil, err
 		}
+		if err := checkLocatorArgumentLen(r.Name, r.Locator, r.ArgumentLen); err != nil {
+			return nil, err
+		}
 		sid, err := r.Locator.BuildSID(r.Function)
 		if err != nil || sid != r.SID || r.SID.Zone() != "" {
 			return nil, fmt.Errorf("local SID inventory %q/%q has inconsistent address", r.Owner, r.Name)
@@ -165,7 +169,10 @@ func (s *sidInventoryStore) save(records []sidRecord) error {
 }
 
 func (r sidRecord) desired() LocalSID {
-	return LocalSID{Name: r.Name, Locator: r.Locator.Name, Slot: r.Slot, AuxRaw: r.AuxRaw, DecapVRF: r.DecapVRF}
+	return LocalSID{
+		Name: r.Name, Locator: r.Locator.Name, Slot: r.Slot,
+		AuxRaw: r.AuxRaw, DecapVRF: r.DecapVRF, ArgumentLen: r.ArgumentLen,
+	}
 }
 
 func sidReservationKey(owner bpf.OwnerTag, name string) string {

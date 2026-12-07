@@ -45,6 +45,15 @@ func NewWithConfig(config Config, client *cplane.Client, log func(cplane.LogLeve
 	if config.Behavior > 0xffff {
 		return nil, fmt.Errorf("behavior must fit in 16 bits")
 	}
+	if config.ArgumentLen > 128 {
+		return nil, fmt.Errorf("argument_len must be <= 128")
+	}
+	if config.HeadendArgumentLen > 64 {
+		return nil, fmt.Errorf("headend_argument_len must be <= 64")
+	}
+	if config.HeadendArgumentLen > 0 && config.HeadendArgumentLen < 64 && (config.HeadendArgument>>config.HeadendArgumentLen) != 0 {
+		return nil, fmt.Errorf("headend_argument 0x%x overflows %d bits", config.HeadendArgument, config.HeadendArgumentLen)
+	}
 	config.HeadendPrefixes = append([]netip.Prefix(nil), config.HeadendPrefixes...)
 	for i, prefix := range config.HeadendPrefixes {
 		if !prefix.IsValid() || !prefix.Addr().Is4() {
@@ -116,7 +125,7 @@ func (c *Controller) reconcile() {
 		if c.config.allocates() {
 			desired = []cplane.LocalSID{{
 				Name: localSIDName, Locator: c.config.Locator, Slot: c.config.Slot,
-				DecapVRF: c.config.DecapVRF, AuxRaw: c.config.AuxRaw,
+				DecapVRF: c.config.DecapVRF, AuxRaw: c.config.AuxRaw, ArgumentLen: c.config.ArgumentLen,
 			}}
 		}
 		err := c.client.ApplyLocalSIDs(desired)
@@ -165,14 +174,14 @@ func (c *Controller) reconcile() {
 // BGP best-path selection; another plugin can choose its own policy here.
 func (c *Controller) headendEntries() []cplane.HeadendEntry {
 	type candidate struct {
-		key cplane.PathKey
-		sid string
+		key   cplane.PathKey
+		route cplane.Route
 	}
 	chosen := map[string]candidate{}
 	c.routes.Range(func(key cplane.PathKey, route cplane.Route) {
 		old, found := chosen[key.Prefix]
 		if !found || lessPath(key, old.key) {
-			chosen[key.Prefix] = candidate{key, route.SRv6SID}
+			chosen[key.Prefix] = candidate{key, route}
 		}
 	})
 	prefixes := make([]string, 0, len(chosen))
@@ -182,9 +191,30 @@ func (c *Controller) headendEntries() []cplane.HeadendEntry {
 	sort.Strings(prefixes)
 	entries := make([]cplane.HeadendEntry, 0, len(prefixes))
 	for _, prefix := range prefixes {
-		entries = append(entries, cplane.HeadendEntry{TriggerPrefix: prefix, Segments: []string{chosen[prefix].sid}, VRF: c.config.HeadendVRF})
+		seg, ok := c.resolveSegment(prefix, chosen[prefix].route)
+		if !ok {
+			continue
+		}
+		entries = append(entries, cplane.HeadendEntry{TriggerPrefix: prefix, Segments: []string{seg}, VRF: c.config.HeadendVRF})
 	}
 	return entries
+}
+
+func (c *Controller) resolveSegment(prefix string, route cplane.Route) (string, bool) {
+	if c.config.HeadendArgumentLen == 0 {
+		return route.SRv6SID, true
+	}
+	base, err := netip.ParseAddr(route.SRv6SID)
+	if err != nil {
+		c.log(cplane.LogWarn, fmt.Sprintf("skipping %s: invalid SRv6 SID %q: %v", prefix, route.SRv6SID, err))
+		return "", false
+	}
+	withArg, err := cplane.WithSIDArgument(base, route.SIDStructure, uint8(c.config.HeadendArgumentLen), c.config.HeadendArgument)
+	if err != nil {
+		c.log(cplane.LogWarn, fmt.Sprintf("skipping %s: %v", prefix, err))
+		return "", false
+	}
+	return withArg.String(), true
 }
 
 // The example has no overlapping open transactions. In ABI 1 an optional kind

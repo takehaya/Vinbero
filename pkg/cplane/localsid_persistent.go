@@ -27,9 +27,11 @@ func (l *LocalSIDSet) enablePersistence(store *Store) error {
 		if l.live[r.Owner] == nil {
 			l.live[r.Owner] = make(map[string]AllocatedSID)
 		}
+		prefixLen, st := layoutFromLocator(r.Locator, r.ArgumentLen)
 		l.live[r.Owner][r.Name] = AllocatedSID{
-			Name: r.Name, SID: r.SID, Locator: r.Locator.Name, slot: r.Slot,
+			Name: r.Name, SID: r.SID, Locator: r.Locator.Name, Structure: st, slot: r.Slot,
 			auxRaw: append([]byte(nil), r.AuxRaw...), decapVRF: r.DecapVRF,
+			argumentLen: r.ArgumentLen, prefixLen: prefixLen,
 			reservation: r.reservation(), stranded: true, recoverOwnerless: true,
 		}
 	}
@@ -48,7 +50,7 @@ func (l *LocalSIDSet) inventoryRecords(skipOwner bpf.OwnerTag, skipName string) 
 			records = append(records, sidRecord{
 				Owner: owner, Name: name, SID: got.SID, Locator: got.reservation.Locator,
 				Function: got.reservation.Function, Slot: got.slot,
-				AuxRaw: got.auxRaw, DecapVRF: got.decapVRF,
+				AuxRaw: got.auxRaw, DecapVRF: got.decapVRF, ArgumentLen: got.argumentLen,
 			})
 		}
 	}
@@ -68,6 +70,9 @@ func (l *LocalSIDSet) saveSID(owner bpf.OwnerTag, got AllocatedSID) error {
 }
 
 func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want LocalSID) (AllocatedSID, bool, error) {
+	if _, _, err := resolveLocalSIDLayout(l.alloc, want); err != nil {
+		return AllocatedSID{}, false, err
+	}
 	l.mu.Lock()
 	got, held := l.live[owner][name]
 	l.mu.Unlock()
@@ -84,23 +89,36 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	if err != nil {
 		return AllocatedSID{}, false, fmt.Errorf("local sid %q: reserve: %w", name, err)
 	}
+	if err := checkLocatorArgumentLen(name, reservation.Locator, want.ArgumentLen); err != nil {
+		if !held {
+			l.persistentAlloc.ReleaseReservedSID(reservation.Key)
+		}
+		return AllocatedSID{}, false, err
+	}
+	prefixLen, st := layoutFromLocator(reservation.Locator, want.ArgumentLen)
 	if held && got.matches(want) {
 		return got, true, nil
 	}
 	if !held {
-		if err := l.checkSIDAvailable(sid.String() + "/128"); err != nil {
+		if err := l.checkSIDAvailable(formatSIDPrefix(sid, prefixLen)); err != nil {
 			l.persistentAlloc.ReleaseReservedSID(reservation.Key)
 			return AllocatedSID{}, false, err
 		}
 	} else {
+		if targetPrefix := formatSIDPrefix(sid, prefixLen); targetPrefix != got.dispatchPrefix() {
+			if err := l.checkSIDAvailable(targetPrefix); err != nil {
+				return AllocatedSID{}, false, err
+			}
+		}
 		l.markSIDUnconfirmed(owner, got)
 		if err := l.removePersistentEntry(owner, got); err != nil {
 			return AllocatedSID{}, false, err
 		}
 	}
 	pending := AllocatedSID{
-		Name: name, SID: sid, Locator: want.Locator,
+		Name: name, SID: sid, Locator: want.Locator, Structure: st,
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...), decapVRF: want.DecapVRF,
+		argumentLen: want.ArgumentLen, prefixLen: prefixLen,
 		reservation: reservation, stranded: true,
 	}
 	if err := l.saveSID(owner, pending); err != nil {
@@ -111,7 +129,7 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	l.live[owner][name] = pending
 	l.mu.Unlock()
 
-	auxIndex, err := l.install(owner, sid, want)
+	auxIndex, err := l.install(owner, sid, prefixLen, want)
 	if err != nil {
 		return AllocatedSID{}, false, err
 	}
@@ -199,7 +217,7 @@ func (l *LocalSIDSet) removePersistentEntry(owner bpf.OwnerTag, got AllocatedSID
 	if l.sids == nil {
 		return fmt.Errorf("local sid %q: SID maps unavailable for cleanup", got.Name)
 	}
-	prefix := got.SID.String() + "/128"
+	prefix := got.dispatchPrefix()
 	actual, owned, err := l.sids.GetSidFunctionOwner(prefix)
 	if err != nil {
 		return err

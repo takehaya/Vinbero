@@ -302,7 +302,7 @@ func (p *PluginOps) normalizeBgpAdvertisement(a *v1.PluginBgpAdvertisement) (Adv
 	if r, err = p.guard.resolveAdvertised(r); err != nil {
 		return AdvertisedRoute{}, err
 	}
-	if err = p.checkOwnAdvertisement(r); err != nil {
+	if r, err = p.bindOwnedAdvertisementSID(r, true); err != nil {
 		return AdvertisedRoute{}, err
 	}
 	if r, err = normalizeAdvertised(r); err != nil {

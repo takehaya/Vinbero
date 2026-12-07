@@ -31,12 +31,20 @@ type Config struct {
 	Slot     uint32
 	NextHop  string
 	DecapVRF string
+	// ArgumentLen, when non-zero, is the bit width of the argument accepted
+	// by this plugin's local SID immediately after LOC:FUNC.
+	ArgumentLen uint32
 	// HeadendVRF is the VRF the received routes' headend entries are
 	// declared in: empty is the global VRF. Packets are looked up in the
 	// VRF of the access circuit they enter on, so a receiver serving a
 	// tenant names the tenant's VRF.
-	HeadendVRF      string
-	HeadendPrefixes []netip.Prefix
+	HeadendVRF string
+	// HeadendArgumentLen, when non-zero, embeds HeadendArgument (width
+	// 1..64 bits) into each received route's SID using its advertised
+	// SIDStructure via cplane.WithSIDArgument (fail-closed on mismatch).
+	HeadendArgumentLen uint32
+	HeadendArgument    uint64
+	HeadendPrefixes    []netip.Prefix
 	// ReceiveNone accepts no routes. Resolve sets it when the headend scope
 	// has no IPv4 prefix, where the host would refuse every IPv4 entry.
 	// Otherwise an empty HeadendPrefixes accepts every IPv4 prefix.
@@ -53,15 +61,18 @@ func (c Config) advertises() bool {
 // takes the value the registration already determines. A key that is present
 // is validated as given, including an empty string or zero.
 type Routing struct {
-	Behavior        *uint32   `json:"behavior"`
-	Locator         *string   `json:"locator"`
-	Prefix          *string   `json:"prefix"`
-	VRF             *string   `json:"vrf"`
-	Slot            *uint32   `json:"slot"`
-	NextHop         *string   `json:"next_hop"`
-	DecapVRF        *string   `json:"decap_vrf"`
-	HeadendVRF      *string   `json:"headend_vrf"`
-	HeadendPrefixes *[]string `json:"headend_prefixes"`
+	Behavior           *uint32   `json:"behavior"`
+	Locator            *string   `json:"locator"`
+	Prefix             *string   `json:"prefix"`
+	VRF                *string   `json:"vrf"`
+	Slot               *uint32   `json:"slot"`
+	NextHop            *string   `json:"next_hop"`
+	DecapVRF           *string   `json:"decap_vrf"`
+	ArgumentLen        *uint32   `json:"argument_len"`
+	HeadendVRF         *string   `json:"headend_vrf"`
+	HeadendArgumentLen *uint32   `json:"headend_argument_len"`
+	HeadendArgument    *uint64   `json:"headend_argument"`
+	HeadendPrefixes    *[]string `json:"headend_prefixes"`
 }
 
 type configuration struct {
@@ -132,6 +143,39 @@ func (r Routing) resolveSIDFields(g cplane.Grants, c *Config) error {
 	return nil
 }
 
+func (r Routing) resolveArgumentFields(c *Config) error {
+	if r.ArgumentLen != nil {
+		if *r.ArgumentLen > 128 {
+			return fmt.Errorf("routing.argument_len must be <= 128 (got %d)", *r.ArgumentLen)
+		}
+		c.ArgumentLen = *r.ArgumentLen
+	}
+	return nil
+}
+
+func (r Routing) resolveHeadendArgumentFields(c *Config) error {
+	if r.HeadendArgumentLen == nil {
+		if r.HeadendArgument != nil {
+			return fmt.Errorf("routing.headend_argument requires routing.headend_argument_len")
+		}
+		return nil
+	}
+	width := *r.HeadendArgumentLen
+	if width == 0 || width > 64 {
+		return fmt.Errorf("routing.headend_argument_len must be in [1,64] (got %d)", width)
+	}
+	var arg uint64
+	if r.HeadendArgument != nil {
+		arg = *r.HeadendArgument
+	}
+	if width < 64 && (arg>>width) != 0 {
+		return fmt.Errorf("routing.headend_argument 0x%x overflows %d bits", arg, width)
+	}
+	c.HeadendArgumentLen = width
+	c.HeadendArgument = arg
+	return nil
+}
+
 func (r Routing) resolveAdvertiseFields(g cplane.Grants, c *Config) error {
 	var err error
 	if r.VRF != nil && *r.VRF == "" {
@@ -188,11 +232,17 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 	if c.HeadendVRF, err = r.resolveHeadendVRF(g.VRFs); err != nil {
 		return Config{}, err
 	}
+	if err = r.resolveHeadendArgumentFields(&c); err != nil {
+		return Config{}, err
+	}
 	advertises := r.Prefix != nil || r.VRF != nil || r.NextHop != nil
-	if !advertises && r.Locator == nil && r.Slot == nil && r.DecapVRF == nil {
+	if !advertises && r.Locator == nil && r.Slot == nil && r.DecapVRF == nil && r.ArgumentLen == nil {
 		return c, nil
 	}
 	if err = r.resolveSIDFields(g, &c); err != nil {
+		return Config{}, err
+	}
+	if err = r.resolveArgumentFields(&c); err != nil {
 		return Config{}, err
 	}
 	if !advertises {

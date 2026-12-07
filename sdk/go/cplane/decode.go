@@ -194,6 +194,15 @@ func decodeRouteExtendedField(d *wire.Decoder, out *Route) bool {
 		out.BGPPath = v
 	case 18:
 		return decodeBytesAppendString(d, &out.Contexts)
+	case 19:
+		if d.Type != wire.Bytes {
+			return false
+		}
+		v, err := decodeSIDStructure(d.Bytes)
+		if err != nil {
+			return false
+		}
+		out.SIDStructure = v
 	}
 	return true
 }
@@ -253,6 +262,45 @@ func decodeLocalSIDAllocated(data []byte) (LocalSIDAllocated, error) {
 				return false
 			}
 			out.Locator = string(d.Bytes)
+		case 4:
+			if d.Type != wire.Bytes {
+				return false
+			}
+			v, err := decodeSIDStructure(d.Bytes)
+			if err != nil {
+				return false
+			}
+			out.SIDStructure = v
+		}
+		return true
+	})
+	return out, err
+}
+
+func decodeVarintUint8(d *wire.Decoder, dst *uint8) bool {
+	if d.Type != wire.Varint || d.Uint > 0xff {
+		return false
+	}
+	*dst = uint8(d.Uint)
+	return true
+}
+
+func decodeSIDStructure(data []byte) (SIDStructure, error) {
+	var out SIDStructure
+	err := decodeMessage(data, func(d *wire.Decoder) bool {
+		switch d.Field {
+		case 1:
+			return decodeVarintUint8(d, &out.LocatorBlockLen)
+		case 2:
+			return decodeVarintUint8(d, &out.LocatorNodeLen)
+		case 3:
+			return decodeVarintUint8(d, &out.FunctionLen)
+		case 4:
+			return decodeVarintUint8(d, &out.ArgumentLen)
+		case 5:
+			return decodeVarintUint8(d, &out.TranspositionLen)
+		case 6:
+			return decodeVarintUint8(d, &out.TranspositionOffset)
 		}
 		return true
 	})
