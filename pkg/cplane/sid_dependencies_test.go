@@ -40,6 +40,8 @@ func newSIDDependencyFixture(t *testing.T) *sidDependencyFixture {
 	}
 	f.ops, err = NewPluginOps(PluginOpsConfig{
 		Owner: ownerA, Headend: newFakeHeadendOps(), Capabilities: testCaps(), Guard: testGuard(),
+		// The example advertises the behavior its registration claims.
+		Behaviors: []uint16{0x8001},
 		LocalSIDs: f.sids, Advertise: f.advertisements, Quotas: Quotas{MaxLocalSIDs: 1},
 		OnLocalSIDs: func(allocated []AllocatedSID) bool {
 			f.notifications = append(f.notifications, allocated...)

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
+	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -526,6 +528,50 @@ func normalizeAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	}
 	r.NextHop = nh.String()
 	return r, nil
+}
+
+// familyDefaultBehavior is the codepoint the encoder puts in the SID TLV
+// when a VPN route names none: End.DT4 for VPNv4 and End.DT6 for VPNv6,
+// which is what vinbero's own advertisements carry. Zero for a family with
+// no SID TLV.
+func familyDefaultBehavior(f bgp.Family) uint16 {
+	switch f {
+	case bgp.FamilyVPNv4:
+		return uint16(gp.END_DT4)
+	case bgp.FamilyVPNv6:
+		return uint16(gp.END_DT6)
+	default:
+		return 0
+	}
+}
+
+// CheckAdvertisedBehavior refuses an advertisement whose endpoint behavior
+// is neither the family default nor one the registration claimed.
+//
+// Remote nodes decide by the codepoint who acts on a route, so a plugin
+// advertising another plugin's codepoint takes that plugin's routes on
+// every receiver, and one advertising a behavior it never claimed tells
+// them the SID does something it does not. The family default, 0 or the
+// same codepoint spelled out, is what vinbero itself advertises for a VPN
+// route.
+//
+// It is exported because the conformance harness runs it too.
+func CheckAdvertisedBehavior(r AdvertisedRoute, claimed []uint16) error {
+	b := r.EndpointBehavior
+	if b == 0 || b == familyDefaultBehavior(r.Family) || slices.Contains(claimed, b) {
+		return nil
+	}
+	claims := "it claims none"
+	if len(claimed) > 0 {
+		held := make([]string, 0, len(claimed))
+		for _, cp := range claimed {
+			held = append(held, fmt.Sprintf("0x%04X", cp))
+		}
+		claims = "it claims " + strings.Join(held, ", ")
+	}
+	return fmt.Errorf("advertise: %s %s carries endpoint behavior 0x%04X, which this plugin's registration does not claim (%s); "+
+		"a plugin may advertise only a behavior it claimed, or 0 for the family default",
+		r.Family, r.Prefix, b, claims)
 }
 
 // indexOf finds a key's position in a sorted slice.

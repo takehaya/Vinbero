@@ -244,6 +244,20 @@ built-in applier に配りません。
   claim の検査は 0、標準 codepoint、他の plugin が保持中の codepoint を
   拒否する拒否リストなので、これらの値も claim は通ります。
 
+claim は plugin が広告する側も縛ります。plugin の広告が SID TLV に載せる
+endpoint behavior は、登録で claim した codepoint か、family の既定値に限ります。
+既定値は 0 か、それを明示した codepoint (vpnv4 は End.DT4、vpnv6 は End.DT6) で、
+Vinbero 自身の VPN 広告と同じ wire になります。composition の宣言は 0 を書けない
+ので、明示した既定値も 0 と同じに扱います。受信側はこの codepoint で経路を
+plugin と built-in のどちらに配るかを決めます。claim していない codepoint を広告
+できると、別の plugin の codepoint を名乗って受信側でその plugin に経路を渡させたり、
+local の data plane に無い behavior を SID に付けたりできてしまいます。そこで
+それ以外の codepoint (claim していない Private Use、他の plugin が claim した
+codepoint、End.DT46 などの標準 codepoint) を含む宣言は集合ごと拒否します。
+advertise と composition の宣言、binding 変更時の再導出、登録時の prune は同じ
+検査を通るので、claim を外して再登録すると、その codepoint を載せた経路は
+withdraw されます。この照合の粒度は既知の限界の節に書きます。
+
 UPDATE で behavior が変わった場合も担当を切り替えます。built-in に渡した
 path が claimed へ変わったら、以前の配送内容を withdraw として渡してから
 新しい UPDATE を plugin に配ります。
@@ -677,7 +691,7 @@ native backend は同じ bytes を adapter が decode し、共有 controller �
 WASM と native で plugin が見る値は一致します。
 
 grants は plugin への情報であって、権限ではありません。host は宣言のたびに
-登録内容で capability、scope、owner を検査し、grants を参照しません。plugin が
+登録内容で capability、scope、claim、owner を検査し、grants を参照しません。plugin が
 grants を誤読しても宣言が拒否されるだけで、書ける範囲は広がりません。
 設定の値が grants と食い違うことを `configure` で検出して失敗させるのは plugin の
 判断で、こうすると operator は登録時点で誤りに気付けます。
@@ -830,7 +844,15 @@ prefix が locator に含まれるかと、VRF に binding があるかは daemo
 依存するので harness では判定しません。harness には scope を operator と同じ
 文字列の形で渡し、`ParseScope` を通します。daemon が拒否する scope (4-in-6 の
 prefix や範囲外の slot) は harness でも拒否され、harness が daemon より緩くなる
-のを防ぎます。
+のを防ぎます。scope を渡した harness は、広告の behavior も claim と照合します。
+
+広告の behavior の検査は codepoint と claim の照合で、SID ごとに data plane が
+実際に何を実行するかとの照合ではありません。local SID の宣言は locator、slot、
+aux、decap VRF を持ちますが codepoint を持たず、plugin の program が tail call
+する built-in も host からは見えないためです。そのため claim した codepoint は
+その plugin が確保したどの SID にも付けられます。family の既定値も、decap VRF の
+grant が無く built-in の decap に渡せない SID に付けられます。SID と codepoint を
+結ぶには、local SID の宣言にその SID が実装する codepoint を持たせる必要があります。
 
 cplane store が有効な場合、local SID の inventory は guest の起動前に復元され、
 restore-time の scope prune からも見えます。prune は権限を失った SID だけを削除し、

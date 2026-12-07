@@ -49,6 +49,7 @@ func TestNativeCustomBehaviorIntegration(t *testing.T) {
 		{"restart", TestExamplePluginConvergesAfterRestart},
 		{"configured behavior", TestExamplePluginHonoursConfiguredBehavior},
 		{"sender loop", TestExamplePluginCompletesTheLoop},
+		{"claimed advertisement", TestExamplePluginAdvertisesOnlyItsClaimedBehavior},
 		{"unregister", TestExamplePluginUnregisterRetractsEverything},
 		{"multiple paths", TestExamplePluginKeepsAPrefixWhileAnyPathRemains},
 		{"replay", TestExamplePluginDropsItsViewOnReplay},

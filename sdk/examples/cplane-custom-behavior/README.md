@@ -221,9 +221,13 @@ locator, VRF or slot outside its scope fails registration with an error naming
 both values. When the registration lists several candidates and the
 configuration names none, registration fails and asks for one. An axis the
 registration grants nothing on is not checked; the host still refuses every
-declaration outside the scope. A headend scope with only IPv6 prefixes leaves
-this IPv4 receiver nothing to install, so it accepts no routes and logs that
-once; a sending configuration still starts.
+declaration outside the scope. The host also holds every advertisement to the
+claim: it carries only a codepoint the registration claims, so a sending
+registration claims its behavior with `--behavior`. Without the claim the
+plugin still starts and falls back to `0x8001`, and the host refuses its
+advertisement. A headend scope with only IPv6 prefixes leaves this IPv4
+receiver nothing to install, so it accepts no routes and logs that once; a
+sending configuration still starts.
 
 The configuration picks the mode:
 

@@ -101,8 +101,10 @@ type Options struct {
 	// Behaviors are the endpoint behavior codepoints the registration
 	// claims, and Families the BGP families it subscribes to (empty means
 	// every family). The harness delivers whatever events a test gives it;
-	// these only shape the grants the plugin reads, together with
-	// Capabilities and Scope.
+	// these shape the grants the plugin reads, together with Capabilities
+	// and Scope. When Scope is given, Behaviors also bound what the plugin
+	// may advertise, as they do in the daemon: a claimed codepoint or the
+	// family default.
 	Behaviors []uint16
 	Families  []string
 }
@@ -142,7 +144,8 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 	// transaction is opened. Without that here, a plugin granted only
 	// advertise could open a headend transaction, pass conformance, and
 	// be refused in production.
-	h.ops = &recorder{denyCommits: opts.DenyCommits, caps: caps, scope: scope}
+	h.ops = &recorder{denyCommits: opts.DenyCommits, caps: caps, scope: scope,
+		behaviors: append([]uint16(nil), opts.Behaviors...)}
 	inst, err := wasm.Instantiate(context.Background(), wasm.Config{
 		NowMonotonic: h.now.Load,
 		Name:         "harness",
@@ -386,6 +389,7 @@ type recorder struct {
 	nextSID      int
 	caps         wasm.Capabilities
 	scope        cplane.Scope
+	behaviors    []uint16
 }
 
 // beginInstance puts the recorder back into the state a fresh instance
@@ -458,7 +462,10 @@ func (r *recorder) ApplyPut(generation uint64, chunk []byte) error {
 	validate := cplane.ValidateChunk
 	if !r.scope.Empty() {
 		validate = func(k v1.PluginApplyKind, m *v1.PluginApplyChunk) error {
-			return cplane.ValidateChunkInScope(k, m, r.scope)
+			if err := cplane.ValidateChunkInScope(k, m, r.scope); err != nil {
+				return err
+			}
+			return checkClaimedBehaviors(m, r.behaviors)
 		}
 	}
 	if err := validate(kind, &msg); err != nil {
@@ -467,6 +474,21 @@ func (r *recorder) ApplyPut(generation uint64, chunk []byte) error {
 	acc.HeadendEntries = append(acc.HeadendEntries, msg.GetHeadendEntries()...)
 	acc.AdvertisedRoutes = append(acc.AdvertisedRoutes, msg.GetAdvertisedRoutes()...)
 	acc.LocalSids = append(acc.LocalSids, msg.GetLocalSids()...)
+	return nil
+}
+
+// checkClaimedBehaviors is the daemon's check that each advertised route
+// carries a behavior the registration claimed or its family default.
+func checkClaimedBehaviors(m *v1.PluginApplyChunk, claimed []uint16) error {
+	for _, raw := range m.GetAdvertisedRoutes() {
+		route, err := cplane.DecodeAdvertisedRoute(raw)
+		if err != nil {
+			return err
+		}
+		if err := cplane.CheckAdvertisedBehavior(route, claimed); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

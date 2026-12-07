@@ -52,6 +52,37 @@ func TestSDKPluginConfiguresFromGrants(t *testing.T) {
 	}
 }
 
+// Given a scope, the harness holds an advertisement to the registration's
+// claims as the daemon does. With no claim the example still configures --
+// it falls back to 0x8001 -- and the harness, like the daemon, refuses to
+// advertise it.
+func TestHarnessChecksTheAdvertisedBehaviorAgainstTheClaims(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		behaviors []uint16
+		want      int
+	}{
+		{"claimed", []uint16{0x8001}, 1},
+		{"unclaimed", nil, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
+				Capabilities: []string{"advertise", "local_sid"},
+				Behaviors:    tt.behaviors,
+				Scope:        cplane.ScopeSpec{Locators: []string{"main"}, VRFs: []string{"vpn-a"}, EndpointSlots: []uint32{33}},
+				Config:       []byte(`{"schema_version":1,"routing":{"prefix":"10.7.0.0/24","next_hop":"2001:db8::1"}}`),
+			})
+			routes := 0
+			for _, d := range h.Declarations() {
+				routes += len(d.Routes)
+			}
+			if routes != tt.want {
+				t.Fatalf("advertised %d routes, want %d: %+v", routes, tt.want, h.Declarations())
+			}
+		})
+	}
+}
+
 func replayMarker(kind v1.PluginEventKind, source string) *v1.PluginEvent {
 	return &v1.PluginEvent{Kind: kind, ReplaySource: source}
 }

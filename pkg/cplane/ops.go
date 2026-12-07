@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 
@@ -43,6 +44,9 @@ type PluginOps struct {
 	owner                            bpf.OwnerTag
 	headend                          *headend.Reconciler
 	caps                             wasm.Capabilities
+	// behaviors are the endpoint behavior codepoints the registration
+	// claimed, which bound what an advertisement may carry.
+	behaviors []uint16
 	// guard bounds which keys this plugin may name, and derives the parts
 	// of an advertisement that are not the plugin's to spell. A nil guard
 	// permits nothing: a plugin whose operator said nothing about where it
@@ -158,6 +162,10 @@ type PluginOpsConfig struct {
 	// Guard bounds which keys the plugin may name. Nil permits nothing,
 	// which is the right default for a registration that named no scope.
 	Guard *Guard
+	// Behaviors are the endpoint behavior codepoints the registration
+	// claimed. An advertisement may carry one of them or its family's
+	// default, nothing else.
+	Behaviors []uint16
 	// Advertise is the send side. Nil leaves a plugin unable to originate,
 	// which is what a daemon without BGP can honestly offer.
 	Advertise *AdvertiseSet
@@ -246,6 +254,7 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 		applyMu:        applyMu,
 		caps:           cfg.Capabilities,
 		guard:          cfg.Guard,
+		behaviors:      slices.Clone(cfg.Behaviors),
 		advertise:      cfg.Advertise,
 		localSIDs:      cfg.LocalSIDs,
 		quotas:         cfg.Quotas.withDefaults(),
@@ -811,8 +820,9 @@ func (p *PluginOps) checkScope(txn *applyTxn) error {
 			// so it cannot point a prefix at another party's SID that happens
 			// to share its locator. Checked here, where the owner's live SID
 			// set is known; a SID not yet allocated fails and the reconcile
-			// retries once the local-SID declaration has been applied.
-			if err := p.sidIsOwned(out); err != nil {
+			// retries once the local-SID declaration has been applied. The
+			// behavior is checked with it, against the registration's claims.
+			if err := p.checkOwnAdvertisement(out); err != nil {
 				return fmt.Errorf("apply commit: %w", err)
 			}
 			resolved = append(resolved, out)
@@ -840,6 +850,16 @@ func (p *PluginOps) checkScope(txn *applyTxn) error {
 		}
 	}
 	return nil
+}
+
+// checkOwnAdvertisement refuses an advertisement naming what is not this
+// plugin's: an SRv6 SID it was not allocated, or an endpoint behavior it
+// did not claim. Every path that originates a plugin's route runs it.
+func (p *PluginOps) checkOwnAdvertisement(r AdvertisedRoute) error {
+	if err := p.sidIsOwned(r); err != nil {
+		return err
+	}
+	return CheckAdvertisedBehavior(r, p.behaviors)
 }
 
 // sidIsOwned refuses a VPN advertisement whose SRv6 SID is not one this
@@ -1352,10 +1372,11 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context) (int, error) 
 		if err != nil {
 			continue
 		}
-		// The SID must still be one this plugin holds: a plugin that released
-		// its local SID while leaving the advertisement live stops advertising
-		// it on the next reconcile, the same bound the apply path applies.
-		if err := p.sidIsOwned(resolved); err != nil {
+		// The SID must still be one this plugin holds, and the behavior one it
+		// still claims: a plugin that released its local SID, or was
+		// re-registered without the claim, stops advertising the route on the
+		// next reconcile, the same bound the apply path applies.
+		if err := p.checkOwnAdvertisement(resolved); err != nil {
 			continue
 		}
 		// The RD comes off the binding verbatim, but the live keys were

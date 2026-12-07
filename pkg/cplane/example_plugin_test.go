@@ -560,6 +560,7 @@ func TestExamplePluginRetriesDroppedSIDNotification(t *testing.T) {
 	ops, err := NewPluginOps(PluginOpsConfig{
 		Owner: owner, Headend: newFakeHeadendOps(), Capabilities: testCaps(),
 		Guard:     NewGuard(testScope(), testLocators(), testBindings()),
+		Behaviors: []uint16{0x8001},
 		LocalSIDs: localSIDs, Advertise: advertise,
 		OnLocalSIDs: func(allocated []AllocatedSID) bool {
 			attempts++
