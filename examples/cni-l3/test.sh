@@ -508,9 +508,10 @@ check "no AC is left in tenant-a (PE1)" no_ac_left
 # Several pods at once on PE1: each command locks only its own attachment,
 # so their ADDs and DELs run side by side as separate plugin processes.
 # Each pod is wired and reachable, and afterwards nothing is left.
-# ran_at_once <command> <pods...>: in the opLog, two of the pods' last
-# <command>s overlapped between taking their lock and ending (with one lock
-# for the node they could not).
+# ran_at_once <command> <pods...>: in the opLog, three of the pods' last
+# <command>s were between taking their lock and ending at one instant. With
+# one lock for the node, a command takes it only after the one before let go
+# (`end` is stamped just after that), so no three can meet.
 ran_at_once() {
     local cmd=$1
     shift
@@ -518,8 +519,7 @@ ran_at_once() {
         [.[] | select(.command == $cmd and (.containerId | IN($ARGS.positional[])))]
         | group_by(.containerId) | map(last)
         | [.[] | {from: .locked.monoNs, to: .end.monoNs}] as $iv
-        | any(range(0; $iv | length) as $i | range($i + 1; $iv | length) as $j
-              | ([$iv[$i].to, $iv[$j].to] | min) > ([$iv[$i].from, $iv[$j].from] | max))' \
+        | any($iv[] as $a | [$iv[] | select(.from <= $a.from and .to > $a.from)] | length >= 3)' \
         "$@" < "$work/ops-pe1.jsonl"
 }
 declare -A cpid=()
@@ -565,14 +565,31 @@ done
 # wired or fully gone. A DEL after the rounds leaves nothing.
 race_pod=${PODS_AT_ONCE[0]}
 race_veth=${rveth[$race_pod]}
-# wired_or_gone: the record, the veth, the attachment and the AC agree.
+# wired_or_gone: the record, the veth, the attachment, the AC, the lease
+# (host-local keeps the container ID in each lease file) and the route
+# agree.
 wired_or_gone() {
-    local rec=0 veth=0 dev=0 ac=0
+    local rec=0 veth=0 dev=0 ac=0 lease=0 route=0 addr
     [[ -e "$work/cni-pe1/${race_pod}_net1.json" ]] && rec=1
     ip -n "$PE1" link show "$race_veth" >/dev/null 2>&1 && veth=1
     device_attached 1 "$race_veth" >/dev/null 2>&1 && dev=1
     has_ac 1 "$race_veth" >/dev/null 2>&1 && ac=1
-    [[ "$rec$veth$dev$ac" == 0000 || "$rec$veth$dev$ac" == 1111 ]]
+    grep -rlq "$race_pod" "$work/ipam-pe1/tenant-a/" 2>/dev/null && lease=1
+    if ((rec)); then
+        addr=$(jq -r '.address | split("/")[0]' "$work/cni-pe1/${race_pod}_net1.json")
+        static_route 1 "$addr" >/dev/null 2>&1 && route=1
+    fi
+    [[ "$rec$veth$dev$ac$lease$route" == 000000 || "$rec$veth$dev$ac$lease$route" == 111111 ]]
+}
+# raced: in the opLog, an ADD and a DEL of the pod were running at once.
+raced() {
+    jq -se --arg c "$race_pod" '
+        [.[] | select(.containerId == $c)] as $all
+        | [$all[] | select(.command == "ADD")] as $adds
+        | [$all[] | select(.command == "DEL")] as $dels
+        | any($adds[] as $a | $dels[] as $d
+              | ([$a.end.monoNs, $d.end.monoNs] | min) > ([$a.start.monoNs, $d.start.monoNs] | max))' \
+        < "$work/ops-pe1.jsonl"
 }
 for round in 1 2 3 4 5; do
     cni_add 1 "$race_pod" & a=$!
@@ -583,6 +600,7 @@ for round in 1 2 3 4 5; do
     check "race round $round: ADD and DEL of one pod both succeed" test "$arc" -eq 0 -a "$drc" -eq 0
     check "race round $round: the pod is fully wired or fully gone" wired_or_gone
 done
+check "an ADD and a DEL of the pod did race (one waited for the other)" raced
 race_ip=$(jq -r '.ips[0].address | split("/")[0]' "$work/$race_pod.json" 2>/dev/null || echo none)
 check "DEL after the racing ADDs and DELs" cni 1 DEL "$race_pod"
 nothing_left "racing ADD and DEL: nothing left on PE1" local_leftovers "$race_pod" "$race_ip" "${rveth[$race_pod]}"
