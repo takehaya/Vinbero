@@ -491,6 +491,19 @@ func slotBenchEnvInt(t *testing.T, name string, def int) int {
 	return n
 }
 
+func slotBenchEnvSeed(t *testing.T) uint64 {
+	t.Helper()
+	v := os.Getenv("VINBERO_SLOT_BENCH_SEED")
+	if v == "" {
+		return 1
+	}
+	seed, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		t.Fatalf("VINBERO_SLOT_BENCH_SEED=%q: %v", v, err)
+	}
+	return seed
+}
+
 func slotBenchConfigFromEnv(t *testing.T, out string) slotBenchConfig {
 	t.Helper()
 	return slotBenchConfig{
@@ -498,7 +511,7 @@ func slotBenchConfigFromEnv(t *testing.T, out string) slotBenchConfig {
 		runs:   slotBenchEnvInt(t, "VINBERO_SLOT_BENCH_RUNS", 30),
 		repeat: slotBenchEnvInt(t, "VINBERO_SLOT_BENCH_REPEAT", 1_000_000),
 		cpu:    slotBenchEnvInt(t, "VINBERO_SLOT_BENCH_CPU", -1),
-		seed:   uint64(slotBenchEnvInt(t, "VINBERO_SLOT_BENCH_SEED", 1)),
+		seed:   slotBenchEnvSeed(t),
 	}
 }
 
@@ -637,10 +650,12 @@ type slotBenchMeta struct {
 }
 
 // slotProgSizes is a loaded program's size as the kernel reports it,
-// subprograms included.
+// subprograms included. The kernel may withhold either (kptr_restrict,
+// JIT off); Err says why, and a withheld size is left out.
 type slotProgSizes struct {
-	Insns      int    `json:"xlated_insns"`
-	JitedBytes uint32 `json:"jited_bytes"`
+	Insns      int    `json:"xlated_insns,omitempty"`
+	JitedBytes uint32 `json:"jited_bytes,omitempty"`
+	Err        string `json:"error,omitempty"`
 }
 
 type slotBenchRow struct {
@@ -685,7 +700,7 @@ func (b *slotBench) meta() slotBenchMeta {
 		meta.FrameLen[a.scenario.name] = len(a.scenario.frame)
 	}
 	for name, prog := range b.programs {
-		meta.Programs[name] = slotProgramSizes(t, prog)
+		meta.Programs[name] = slotProgramSizes(prog)
 	}
 	for _, object := range []string{slotPluginEndObject, slotPluginEncapsObject} {
 		raw, err := os.ReadFile(object)
@@ -698,21 +713,27 @@ func (b *slotBench) meta() slotBenchMeta {
 	return meta
 }
 
-func slotProgramSizes(t *testing.T, prog *ebpf.Program) slotProgSizes {
-	t.Helper()
+func slotProgramSizes(prog *ebpf.Program) slotProgSizes {
 	info, err := prog.Info()
 	if err != nil {
-		t.Fatal(err)
+		return slotProgSizes{Err: err.Error()}
 	}
-	xlated, err := info.TranslatedSize()
-	if err != nil {
-		t.Fatal(err)
+	var sizes slotProgSizes
+	var errs []error
+	if xlated, err := info.TranslatedSize(); err == nil {
+		sizes.Insns = xlated / asm.InstructionSize
+	} else {
+		errs = append(errs, fmt.Errorf("translated size: %w", err))
 	}
-	jited, err := info.JitedSize()
-	if err != nil {
-		t.Fatal(err)
+	if jited, err := info.JitedSize(); err == nil {
+		sizes.JitedBytes = jited
+	} else {
+		errs = append(errs, fmt.Errorf("JIT size: %w", err))
 	}
-	return slotProgSizes{Insns: xlated / asm.InstructionSize, JitedBytes: jited}
+	if err := errors.Join(errs...); err != nil {
+		sizes.Err = err.Error()
+	}
+	return sizes
 }
 
 // slotBench holds the loaded state of one measurement.
