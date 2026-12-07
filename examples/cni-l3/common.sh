@@ -20,7 +20,9 @@ POD3=cnil3-pod3
 POD4=cnil3-pod4
 POD5=cnil3-pod5
 POD6=cnil3-pod6
-NAMESPACES=("$PE1" "$PE2" "$POD1" "$POD1B" "$POD2" "$POD1X" "$POD2X" "$POD3" "$POD4" "$POD5" "$POD6")
+# On PE1, for commands of several pods at once.
+PODS_AT_ONCE=(cnil3-pod7 cnil3-pod8 cnil3-pod9 cnil3-pod10 cnil3-pod11 cnil3-pod12)
+NAMESPACES=("$PE1" "$PE2" "$POD1" "$POD1B" "$POD2" "$POD1X" "$POD2X" "$POD3" "$POD4" "$POD5" "$POD6" "${PODS_AT_ONCE[@]}")
 VINBEROD_BIN="$REPO_ROOT/out/bin/vinberod"
 VINBERO_BIN="$REPO_ROOT/out/bin/vinbero"
 CNI_BIN="$REPO_ROOT/out/bin/vinbero-cni"

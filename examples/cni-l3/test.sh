@@ -505,6 +505,62 @@ eventually "PE2 withdrew pod4's /32" no_headend_to 2 "${rip[$POD4]}"
 check "only the config device is left (PE1) at the end" only_config_device 1
 check "no AC is left in tenant-a (PE1)" no_ac_left
 
+# Several pods at once on PE1: each command locks only its own attachment,
+# so their ADDs and DELs run side by side as separate plugin processes.
+# Each pod is wired and reachable, and afterwards nothing is left.
+declare -A cpid=()
+for pod in "${PODS_AT_ONCE[@]}"; do
+    cni_add 1 "$pod" & cpid[$pod]=$!
+done
+for pod in "${PODS_AT_ONCE[@]}"; do
+    rc=0
+    wait "${cpid[$pod]}" || rc=$?
+    check "ADD $pod at once with the others" test "$rc" -eq 0
+done
+for pod in "${PODS_AT_ONCE[@]}"; do
+    rip[$pod]=$(pod_ip "$pod")
+    rveth[$pod]=$(host_veth "$pod")
+    check "$pod has its own address on net1" pod_has "$pod" "${rip[$pod]}"
+done
+distinct=$(for pod in "${PODS_AT_ONCE[@]}"; do echo "${rip[$pod]}"; done | sort -u | wc -l)
+check "the pods added at once got distinct addresses" test "$distinct" -eq "${#PODS_AT_ONCE[@]}"
+check "pods added at once reach each other" ping_from "${PODS_AT_ONCE[0]}" "${rip[${PODS_AT_ONCE[1]}]}"
+for pod in "${PODS_AT_ONCE[@]}"; do
+    check "$pod's host veth is attached" device_attached 1 "${rveth[$pod]}"
+    check "$pod's host veth is an AC" has_ac 1 "${rveth[$pod]}"
+    eventually "PE2 imported $pod's /32" headend_to 2 "${rip[$pod]}"
+done
+for pod in "${PODS_AT_ONCE[@]}"; do
+    cni 1 DEL "$pod" > "$work/del-$pod.out" 2>&1 & cpid[$pod]=$!
+done
+for pod in "${PODS_AT_ONCE[@]}"; do
+    rc=0
+    wait "${cpid[$pod]}" || rc=$?
+    check "DEL $pod at once with the others" test "$rc" -eq 0
+done
+for pod in "${PODS_AT_ONCE[@]}"; do
+    nothing_left "$pod: nothing left on PE1 after the DELs at once" local_leftovers "$pod" "${rip[$pod]}" "${rveth[$pod]}"
+    nothing_left "$pod: nothing left in vinberod after the DELs at once" daemon_leftovers "${rveth[$pod]}"
+    eventually "PE2 withdrew $pod's /32" no_headend_to 2 "${rip[$pod]}"
+done
+
+# ADD and DEL of one pod racing: they take turns on the attachment's lock,
+# and a DEL after both leaves nothing.
+race_pod=${PODS_AT_ONCE[0]}
+for _ in 1 2 3 4 5; do
+    cni_add 1 "$race_pod" & a=$!
+    cni 1 DEL "$race_pod" > /dev/null 2>&1 & d=$!
+    wait "$a" || true
+    wait "$d" || true
+done
+race_ip=$(jq -r '.ips[0].address | split("/")[0]' "$work/$race_pod.json" 2>/dev/null || echo none)
+check "DEL after the racing ADDs and DELs" cni 1 DEL "$race_pod"
+nothing_left "racing ADD and DEL: nothing left on PE1" local_leftovers "$race_pod" "$race_ip" "${rveth[$race_pod]}"
+# host-local keeps the container ID in each lease file.
+check "racing ADD and DEL: no lease of the pod is left" bash -c "! grep -rlq '$race_pod' '$work/ipam-pe1/tenant-a/'"
+nothing_left "racing ADD and DEL: nothing left in vinberod" daemon_leftovers "${rveth[$race_pod]}"
+check "no lock file is left for the pods" bash -c "! ls '$work/cni-pe1/locks/' 2>/dev/null | grep -q ."
+
 echo "=========================================="
 echo "Passed: $PASS  Failed: $FAIL"
 echo "=========================================="
