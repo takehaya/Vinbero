@@ -140,6 +140,7 @@ egress program も、念のため共有を検出します。コピーの `ctx->d
 - egress program は出力デバイスを変えられません。FIB の結果が devmap の uplink と違うコピーは破棄し、`BUM_UPLINK_MISMATCH` を数えます。control plane が uplink をどう決め、変化にどう追従するかは「ECMP の underlay」の節を参照してください。
 - egress program は、next hop の neighbor エントリーが解決していないコピーを kernel に渡して解決させることができません（メインの program は `XDP_PASS` で渡します）。そこで control plane は、devmap を組み立てるたびに、各スロットの uplink の next hop（経路の gateway、on-link なら peer 自身）を managed の neighbor エントリー（`NTF_EXT_MANAGED`、`ip neigh` の `managed extern_learn`）にします。kernel は、通信がなくてもこのエントリーを解決し、解決したまま保ちます。next hop が応答しない間も定期的に解決を試みます（`extern_learn` は、失敗中のエントリーを neighbor の GC に消させないために付けます）。静的なエントリー（permanent、noarp）はそのままにします。managed にしたエントリーは、vinberod が止まっても残ります。まだ解決していないコピーは破棄し、`BUM_EGRESS_NO_NEIGH` を数えます。
 - uplink の MTU は「内側フレーム + 外側 IPv6 + SRH」以上にしてください（devmap の MTU 確認は encap 前の長さで行われます）。
+- native XDP では、BUM フレーム 1 つのリモートへのコピー（スロットの数だけ）が、uplink の XDP の送信キューにまとめて入ります。kernel は NAPI poll の終わりの flush で受け側を起こすので、1 回の poll で多くの BUM フレームを受けると、コピーが送り先のキューに収まらないことがあります。veth の受け側のリングは 256 フレームで、スロット 32 個の BD なら BUM フレーム 8 つ分です。収まらないコピーは kernel が破棄し、送り側の veth の `ethtool -S` の `tx_queue_<n>_xdp_xmit_errors` に数えます。vinbero の統計では、egress program が encap したところで `BUM_EGRESS_TX` に数えたままです。
 
 ## ECMP の underlay
 
