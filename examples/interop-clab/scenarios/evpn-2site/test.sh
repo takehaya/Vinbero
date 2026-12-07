@@ -4,6 +4,7 @@
 # Two Vinbero PEs run an SRv6 EVPN L2VPN (ELAN). They exchange customer MACs
 # as BGP EVPN RT2 (MAC/IP) and their BUM flood endpoints as RT3 (Inclusive
 # Multicast). It proves:
+#   0. readiness: core has tcpdump, which the captures below run with;
 #   1. each PE LEARNED the peer's MAC over BGP -- the RT2 appears in fdb_map
 #      as a remote entry pointing at a bd_peer, and the RT3 installs a second
 #      bd_peer toward the peer's End.DT2M flood SID;
@@ -57,6 +58,24 @@ retry_n() {
 echo "=============================================="
 echo " evpn-2site interop test (EVPN RT2 over SRv6)"
 echo "=============================================="
+
+# --- 0. Lab readiness: the tool the captures below run with -----------------
+# core/start.sh fetches tcpdump with apk at boot. containerlab only logs a
+# start script that exits non-zero and goes on with the deploy, so a failed
+# fetch has to be caught here, not left to look like a packet that was not
+# encapsulated.
+echo ""
+echo "[0] lab readiness (test tools on the alpine nodes)"
+need_tool() {
+    local node=$1 tool=$2 label=$3
+    if dexec "$node" sh -c "command -v $tool" >/dev/null 2>&1; then
+        ok "$label has $tool"
+    else
+        ng "$label has no $tool (apk add failed at boot); its /tmp/apk.log:"
+        dexec "$node" cat /tmp/apk.log 2>&1 | sed 's/^/      /'
+    fi
+}
+need_tool "$CORE" tcpdump core
 
 # --- 1. Each PE learned the peer's MAC over BGP (RT2 -> fdb_map) ------------
 echo ""

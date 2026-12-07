@@ -3,6 +3,8 @@
 #
 # Builds on l3vpn-2site and adds color-based SR Policy steering with a
 # multi-hop service chain. It proves:
+#   0. readiness: core has iproute2's ip (for its seg6local End SID) and
+#      tcpdump (for the chain capture);
 #   1. the iBGP session is ESTABLISHED;
 #   2. the operator-defined TWO-segment SR Policy is installed
 #      (vbctl sr-policy list shows [core End, FRR End]);
@@ -64,6 +66,28 @@ retry_n() {
 echo "=============================================="
 echo " sr-policy-2site interop scenario test (Vinbero <-> FRR)"
 echo "=============================================="
+
+# --- 0. Lab readiness: the tools the core waypoint runs with ----------------
+# core/start.sh fetches them with apk at boot. containerlab only logs a start
+# script that exits non-zero and goes on with the deploy, so a failed fetch
+# has to be caught here, not left to look like a missing End SID or an
+# unsteered packet.
+echo ""
+echo "[0] lab readiness (test tools on the alpine nodes)"
+# need_tool NODE TOOL LABEL [CHECK]: CHECK is a shell command run in NODE
+# (default: TOOL is on the PATH).
+need_tool() {
+    local node=$1 tool=$2 label=$3 check=${4:-"command -v $2"}
+    if dexec "$node" sh -c "$check" >/dev/null 2>&1; then
+        ok "$label has $tool"
+    else
+        ng "$label has no $tool (apk add failed at boot); its /tmp/apk.log:"
+        dexec "$node" cat /tmp/apk.log 2>&1 | sed 's/^/      /'
+    fi
+}
+# busybox ip is always there; iproute2's ip is the one that knows seg6local.
+need_tool "$CORE" iproute2 core 'ip route help 2>&1 | grep -q seg6local'
+need_tool "$CORE" tcpdump core
 
 # --- 1. iBGP session ESTABLISHED -------------------------------------------
 echo ""

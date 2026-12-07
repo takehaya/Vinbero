@@ -82,6 +82,14 @@ individually; `make status|logs SCENARIO=sr-policy-bgp-2site` dump state.
 
 ## What `test.sh` checks
 
+Before these checks, `test.sh` makes sure the waypoint has iproute2's `ip`
+(busybox `ip` cannot program the seg6local End SID) and tcpdump (the detour
+capture). The waypoint fetches both with `apk add` at boot, retried up to
+five times, with the output kept in `/tmp/apk.log`. If one is still missing,
+its start script ends with an error, but containerlab goes on with the
+deploy, so the test fails at this check and prints the waypoint's
+`/tmp/apk.log`.
+
 1. SR Policies are exchanged edge-to-edge: pe-tokyo learns pe-osaka's SR
    Policy and pe-osaka learns pe-tokyo's, each origin bgp with the waypoint
    End SID as its transport segment.
@@ -91,7 +99,7 @@ individually; `make status|logs SCENARIO=sr-policy-bgp-2site` dump state.
    directions, and the packets captured on the core<->waypoint link carry the
    waypoint End SID as their outer destination -- the SR-TE detour.
 
-A pass prints `RESULT: 8 passed, 0 failed`.
+A pass prints `RESULT: 10 passed, 0 failed`.
 
 ## Notes
 

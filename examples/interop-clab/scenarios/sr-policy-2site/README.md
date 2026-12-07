@@ -87,6 +87,13 @@ state. Shared images live in `../../images/`.
 
 ## What `test.sh` checks
 
+Before these checks, `test.sh` makes sure core has iproute2's `ip` (busybox
+`ip` cannot program the seg6local End SID) and tcpdump (the chain capture).
+core fetches both with `apk add` at boot, retried up to five times, with the
+output kept in `/tmp/apk.log`. If one is still missing, core's start script
+ends with an error, but containerlab goes on with the deploy, so the test
+fails at this check and prints core's `/tmp/apk.log`.
+
 1. iBGP session ESTABLISHED.
 2. The two-segment local SR Policy is installed — `vbctl sr-policy list`
    shows both `fd00:300:0:ee::1` and `fd00:200:0:ee::1`.
@@ -115,7 +122,7 @@ state. Shared images live in `../../images/`.
    to forward to an address the node itself owns, so probing "through" it
    to the loopback could never succeed.
 
-A pass prints `RESULT: 13 passed, 0 failed`.
+A pass prints `RESULT: 16 passed, 0 failed`.
 
 ## Notes
 

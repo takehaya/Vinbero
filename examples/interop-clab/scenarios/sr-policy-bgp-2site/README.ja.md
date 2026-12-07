@@ -52,11 +52,13 @@ make all SCENARIO=sr-policy-bgp-2site
 
 ## `test.sh` が検証すること
 
+これらの検証の前に、`test.sh` は waypoint に iproute2 の `ip` (busybox の `ip` は seg6local の End SID を設定できません) と tcpdump (経由の capture に使います) があることを確かめます。waypoint は起動時に `apk add` で両方を取得し、失敗すると最大 5 回まで繰り返し、出力を `/tmp/apk.log` に残します。それでも足りなければ start script はエラーで終わりますが、containerlab はそのまま deploy を続けるので、test がこの確認で失敗し、waypoint の `/tmp/apk.log` を表示します。
+
 1. SR Policy が edge 同士で交換されます。pe-tokyo は pe-osaka の SR Policy を、pe-osaka は pe-tokyo の SR Policy を、それぞれ origin bgp・transport = waypoint End SID で学習します。
 2. color 経路が学習済み policy に解決します。各 PE の `headend_v4` map に相手の prefix が入り、policy に active candidate が付きます。
 3. データ面が双方向で TE されます。`ce-tokyo ↔ ce-osaka` の ping が両方向通り、waypoint との link で捕捉したパケットの outer DA が waypoint End SID になります。これが SR-TE で waypoint を経由している証明です。
 
-pass すると `RESULT: 8 passed, 0 failed` が出ます。
+pass すると `RESULT: 10 passed, 0 failed` が出ます。
 
 ## 注記
 

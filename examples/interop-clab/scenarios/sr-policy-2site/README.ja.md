@@ -49,6 +49,8 @@ make all SCENARIO=sr-policy-2site     # build + deploy + test + destroy
 
 ## `test.sh` が検証すること
 
+これらの検証の前に、`test.sh` は core に iproute2 の `ip`（busybox の `ip` は seg6local の End SID を設定できません）と tcpdump（チェインの capture に使います）があることを確かめます。core は起動時に `apk add` で両方を取得し、失敗すると最大 5 回まで繰り返し、出力を `/tmp/apk.log` に残します。それでも足りなければ core の start script はエラーで終わりますが、containerlab はそのまま deploy を続けるので、test がこの確認で失敗し、core の `/tmp/apk.log` を表示します。
+
 1. iBGP セッションが ESTABLISHED になります。
 2. 2 セグメントの local SR Policy がインストールされます。`vbctl sr-policy list` に `fd00:300:0:ee::1` と `fd00:200:0:ee::1` の両方が出ます。
 3. `vbctl bgp advertise-sr-policy` が実機で広報に成功します。これは encode 経路のスモークです。FRR 10.2 は SAFI 73 の受信に非対応なので、受信と decode の interop は gobgp の e2e テストでカバーします。
@@ -57,7 +59,7 @@ make all SCENARIO=sr-policy-2site     # build + deploy + test + destroy
 6. negative を確認します。color を持たず policy にマッチしない逆方向（`ce-osaka → ce-tokyo`）も通常の L3VPN として転送されます。color steering が無 color トラフィックを壊しません。
 7. prober の probe が steered チェインを辿ることを確認します。SRv6 self-probe は policy の非終端 transport（core End）を埋め込んでから FRR の loopback に到達するので、core の waypoint End SID を消すと、PE 自体への疎通は完全に生きているのに数 probe 間隔で path が down になります。SID を戻すと path と steered データ面が復旧します。PE へ直行する probe ではこの故障は観測できません。transport の終端 segment（FRR 自身の End）は probe に含めません。endpoint ノードに着地する segment であり、Linux の End は自ノードが所有する address への転送を拒否するため、そこを通り抜けて loopback へ届く probe は成立しないからです。
 
-pass すると `RESULT: 13 passed, 0 failed` が出ます。
+pass すると `RESULT: 16 passed, 0 failed` が出ます。
 
 ## 注記
 

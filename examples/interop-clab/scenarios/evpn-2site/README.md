@@ -57,6 +57,13 @@ header.
    the binding and LOC1 (the source locator) come back from the state file,
    and pe-tokyo's RT2 installs ce-tokyo's MAC into bd 100 again.
 
+`test.sh` first checks that core has tcpdump, which the captures on the core
+links run with. core fetches it with `apk add` at boot, retried up to five
+times, with the output kept in `/tmp/apk.log`. If it is still missing, core's
+start script ends with an error, but containerlab goes on with the deploy, so
+the test fails at this check and prints core's `/tmp/apk.log`. The test
+itself installs nothing.
+
 ## Scope
 
 RT2 (unicast) + RT3 (Inclusive Multicast / BUM flood); the customer hosts
