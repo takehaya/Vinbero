@@ -48,7 +48,7 @@ Docker・`containerlab`・`sudo` が必要です。`examples/interop-clab/` か�
 make all SCENARIO=sr-policy-bgp-2site
 ```
 
-`make build|deploy|test|destroy SCENARIO=sr-policy-bgp-2site` で個別実行、`make status|logs SCENARIO=sr-policy-bgp-2site` で状態を確認できます。
+`make build|deploy|test|destroy SCENARIO=sr-policy-bgp-2site` で個別実行できます。`bash scenarios/sr-policy-bgp-2site/diagnostics.sh` は全ノードの状態を出力し、CI は step が失敗するとこれを実行します。両 PE の vinberod の log 全体と SR Policy の状態、waypoint の道具の有無と `/tmp/apk.log`、`resolv.conf`、全ノードの経路です。
 
 ## `test.sh` が検証すること
 

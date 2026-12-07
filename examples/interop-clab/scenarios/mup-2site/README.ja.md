@@ -121,6 +121,10 @@ pcap は stdlib のみの `check_gtpu.py` でデコードします (どちらも
 パケットが届かなかったとは報告せず、capture が動いていなかったことを示して
 FAIL になります。
 
+CI の step が失敗すると、`diagnostics.sh` が mup-gw、mup-pe、mup-c の vinberod
+の log 全体と vbctl / ip の状態、gnb と dn の道具の有無と `/tmp/apk.log`、
+`resolv.conf` を出力します。
+
 ## 実行
 
 ```bash

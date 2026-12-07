@@ -78,7 +78,10 @@ make all SCENARIO=sr-policy-bgp-2site
 ```
 
 `make build|deploy|test|destroy SCENARIO=sr-policy-bgp-2site` run the steps
-individually; `make status|logs SCENARIO=sr-policy-bgp-2site` dump state.
+individually. `bash scenarios/sr-policy-bgp-2site/diagnostics.sh` dumps the
+state of every node, and CI runs it when a step fails: the full vinberod log
+and SR Policy state of both PEs, the waypoint's tool check, `/tmp/apk.log`
+and `resolv.conf`, and the routes of every node.
 
 ## What `test.sh` checks
 

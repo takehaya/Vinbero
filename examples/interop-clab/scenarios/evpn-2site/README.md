@@ -64,6 +64,10 @@ start script ends with an error, but containerlab goes on with the deploy, so
 the test fails at this check and prints core's `/tmp/apk.log`. The test
 itself installs nothing.
 
+When a CI step fails, `diagnostics.sh` prints the full vinberod log and the
+vbctl, ip and bridge state of both PEs, core's tool check, `/tmp/apk.log` and
+`resolv.conf`, and the addresses, routes and neighbours of every node.
+
 ## Scope
 
 RT2 (unicast) + RT3 (Inclusive Multicast / BUM flood); the customer hosts

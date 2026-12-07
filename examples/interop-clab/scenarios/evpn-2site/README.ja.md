@@ -31,6 +31,8 @@ graph LR
 
 `test.sh` は最初に、core の link での capture に使う tcpdump が core にあることを確かめる。core は起動時に `apk add` で tcpdump を取得し、失敗すると最大 5 回まで繰り返し、出力を `/tmp/apk.log` に残す。それでも無ければ core の start script はエラーで終わるが、containerlab はそのまま deploy を続けるので、test がこの確認で失敗し、core の `/tmp/apk.log` を表示する。test 自身は何も install しない。
 
+CI の step が失敗すると、`diagnostics.sh` が両 PE の vinberod の log 全体と vbctl / ip / bridge の状態、core の道具の有無と `/tmp/apk.log`、`resolv.conf`、全ノードのアドレス・経路・neighbour を出力する。
+
 ## スコープ
 
 RT2 (ユニキャスト) と RT3 (Inclusive Multicast / BUM flood)。customer host は flood 越しに ARP を動的解決する。multi-homing (RT4 / ESI / DF election) と、データプレーンで学習した MAC の自動広告は後のフェーズで、ここでは各 PE が起動時に自分の customer MAC と flood 宛先を明示的に広告する。

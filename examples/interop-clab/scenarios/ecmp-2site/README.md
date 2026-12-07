@@ -76,3 +76,8 @@ make all SCENARIO=ecmp-2site
 Needs Docker, containerlab and sudo; the host kernel must have the `vrf`
 module (`modprobe vrf`). `make test SCENARIO=ecmp-2site` re-runs the
 assertions against a deployed lab.
+
+When a CI step fails, `diagnostics.sh` prints the full vinberod log, ECMP
+groups and prober state of pe-tokyo, the BGP and SRv6 state and `frr.log` of
+pe-osaka-a and pe-osaka-b, and the addresses, routes and neighbours of every
+node.
