@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"runtime"
@@ -474,6 +475,7 @@ type slotBenchConfig struct {
 	runs   int
 	repeat int
 	cpu    int // -1: not pinned
+	seed   uint64
 }
 
 func slotBenchEnvInt(t *testing.T, name string, def int) int {
@@ -496,8 +498,13 @@ func slotBenchConfigFromEnv(t *testing.T, out string) slotBenchConfig {
 		runs:   slotBenchEnvInt(t, "VINBERO_SLOT_BENCH_RUNS", 30),
 		repeat: slotBenchEnvInt(t, "VINBERO_SLOT_BENCH_REPEAT", 1_000_000),
 		cpu:    slotBenchEnvInt(t, "VINBERO_SLOT_BENCH_CPU", -1),
+		seed:   uint64(slotBenchEnvInt(t, "VINBERO_SLOT_BENCH_SEED", 1)),
 	}
 }
+
+// settleRepeat is the length of the unrecorded run of the same arm that
+// precedes each measured run.
+func (c slotBenchConfig) settleRepeat() int { return max(c.repeat/10, 1) }
 
 // pinThread locks the calling goroutine to its OS thread and that thread to
 // cpu. restore gives the thread its previous affinity back and unlocks it, so
@@ -552,7 +559,9 @@ func TestPinThreadRestoresAffinity(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var before unix.CPUSet
-	if err := unix.SchedGetaffinity(0, &before); err != nil {
+	if err := unix.SchedGetaffinity(0, &before); errors.Is(err, unix.EINVAL) {
+		t.Skip("the affinity mask does not fit unix.CPUSet (over 1024 CPUs)")
+	} else if err != nil {
 		t.Fatal(err)
 	}
 	if before.Count() < 2 {
@@ -611,17 +620,27 @@ func cpuSteal(t *testing.T, cpu int) uint64 {
 }
 
 type slotBenchMeta struct {
-	Type      string            `json:"type"`
-	Kernel    string            `json:"kernel"`
-	Go        string            `json:"go"`
-	CPUModel  string            `json:"cpu_model"`
-	CPU       int               `json:"pinned_cpu"`
-	Runs      int               `json:"runs"`
-	Repeat    int               `json:"repeat"`
-	Arms      []string          `json:"arms"`
-	FrameLen  map[string]int    `json:"frame_len"`
-	Objects   map[string]string `json:"object_sha256"`
-	StartedAt string            `json:"started_at"`
+	Type         string                   `json:"type"`
+	Kernel       string                   `json:"kernel"`
+	Go           string                   `json:"go"`
+	CPUModel     string                   `json:"cpu_model"`
+	CPU          int                      `json:"pinned_cpu"`
+	Runs         int                      `json:"runs"`
+	Repeat       int                      `json:"repeat"`
+	SettleRepeat int                      `json:"settle_repeat"`
+	Seed         uint64                   `json:"order_seed"`
+	Arms         []string                 `json:"arms"`
+	FrameLen     map[string]int           `json:"frame_len"`
+	Objects      map[string]string        `json:"object_sha256"`
+	Programs     map[string]slotProgSizes `json:"programs"`
+	StartedAt    string                   `json:"started_at"`
+}
+
+// slotProgSizes is a loaded program's size as the kernel reports it,
+// subprograms included.
+type slotProgSizes struct {
+	Insns      int    `json:"xlated_insns"`
+	JitedBytes uint32 `json:"jited_bytes"`
 }
 
 type slotBenchRow struct {
@@ -640,7 +659,8 @@ type slotBenchRow struct {
 	StealTicks uint64 `json:"steal_ticks"`
 }
 
-func slotBenchMetaFor(t *testing.T, cfg slotBenchConfig, arms []slotArm) slotBenchMeta {
+func (b *slotBench) meta() slotBenchMeta {
+	t, cfg := b.t, b.cfg
 	t.Helper()
 	var uts unix.Utsname
 	if err := unix.Uname(&uts); err != nil {
@@ -648,8 +668,8 @@ func slotBenchMetaFor(t *testing.T, cfg slotBenchConfig, arms []slotArm) slotBen
 	}
 	meta := slotBenchMeta{
 		Type: "meta", Kernel: unix.ByteSliceToString(uts.Release[:]), Go: runtime.Version(),
-		CPU: cfg.cpu, Runs: cfg.runs, Repeat: cfg.repeat,
-		FrameLen: map[string]int{}, Objects: map[string]string{},
+		CPU: cfg.cpu, Runs: cfg.runs, Repeat: cfg.repeat, SettleRepeat: cfg.settleRepeat(), Seed: cfg.seed,
+		FrameLen: map[string]int{}, Objects: map[string]string{}, Programs: map[string]slotProgSizes{},
 		StartedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	if info, err := os.ReadFile("/proc/cpuinfo"); err == nil {
@@ -660,9 +680,12 @@ func slotBenchMetaFor(t *testing.T, cfg slotBenchConfig, arms []slotArm) slotBen
 			}
 		}
 	}
-	for _, a := range arms {
+	for _, a := range b.arms {
 		meta.Arms = append(meta.Arms, a.name)
 		meta.FrameLen[a.scenario.name] = len(a.scenario.frame)
+	}
+	for name, prog := range b.programs {
+		meta.Programs[name] = slotProgramSizes(t, prog)
 	}
 	for _, object := range []string{slotPluginEndObject, slotPluginEncapsObject} {
 		raw, err := os.ReadFile(object)
@@ -675,14 +698,33 @@ func slotBenchMetaFor(t *testing.T, cfg slotBenchConfig, arms []slotArm) slotBen
 	return meta
 }
 
+func slotProgramSizes(t *testing.T, prog *ebpf.Program) slotProgSizes {
+	t.Helper()
+	info, err := prog.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	xlated, err := info.TranslatedSize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	jited, err := info.JitedSize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slotProgSizes{Insns: xlated / asm.InstructionSize, JitedBytes: jited}
+}
+
 // slotBench holds the loaded state of one measurement.
 type slotBench struct {
-	t       *testing.T
-	cfg     slotBenchConfig
-	arms    []slotArm
-	rewinds map[string]*slotRewind // by arm name
-	want    map[string][]byte      // expected output by arm name
-	wantRet map[string]uint32
+	t        *testing.T
+	cfg      slotBenchConfig
+	rng      *rand.Rand
+	arms     []slotArm
+	rewinds  map[string]*slotRewind   // by arm name
+	want     map[string][]byte        // expected output by arm name
+	wantRet  map[string]uint32        // expected action by arm name
+	programs map[string]*ebpf.Program // sizes go into the meta line
 }
 
 func newSlotBench(t *testing.T, cfg slotBenchConfig) *slotBench {
@@ -692,10 +734,16 @@ func newSlotBench(t *testing.T, cfg slotBenchConfig) *slotBench {
 		slotEndFrame(t, []string{"fd00:1:100::3", slotBenchSID}, 1))
 	encaps := newSlotEncapsScenario(t, h, loadSlotPlugin(t, h, slotPluginEncapsObject, slotPluginEncapsProgram, nil, true),
 		slotEncapsFrame(t), []string{"fc00::200"})
-	b := &slotBench{t: t, cfg: cfg, rewinds: map[string]*slotRewind{}, want: map[string][]byte{}, wantRet: map[string]uint32{}}
+	b := &slotBench{
+		t: t, cfg: cfg, rng: rand.New(rand.NewPCG(cfg.seed, 0)),
+		rewinds: map[string]*slotRewind{}, want: map[string][]byte{}, wantRet: map[string]uint32{},
+		programs: map[string]*ebpf.Program{"vinbero_main": h.objs.VinberoMain},
+	}
 	floor := newSlotFloorProgram(t)
 	for _, s := range []*slotScenario{end, encaps} {
+		b.programs[s.name+"/builtin"], b.programs[s.name+"/plugin"] = s.builtin, s.plugin
 		main := newSlotRewind(t, s.frame, h.objs.VinberoMain)
+		b.programs["rewind/"+s.name] = main.prog
 		for _, a := range s.arms() {
 			b.arms = append(b.arms, a)
 			b.rewinds[a.name] = main
@@ -727,13 +775,21 @@ func (b *slotBench) verify() {
 	}
 }
 
+// measure times one run of arm a. An unrecorded, shorter run of the same arm
+// goes first, so that every measured run follows the same arm: what a run
+// leaves behind (a short floor run, a different packet) otherwise biases
+// whichever arm comes next.
 func (b *slotBench) measure(a slotArm, phase string, block, pos int) slotBenchRow {
 	b.t.Helper()
 	a.apply(b.t)
+	rw := b.rewinds[a.name]
+	if ret, _, err := rw.prog.Benchmark(a.scenario.frame, b.cfg.settleRepeat(), nil); err != nil || ret != b.wantRet[a.name] {
+		b.t.Fatalf("%s: settle run: action %d, %v", a.name, ret, err)
+	}
 	row := slotBenchRow{Type: "run", Phase: phase, Block: block, Position: pos, Arm: a.name}
 	steal := cpuSteal(b.t, b.cfg.cpu)
 	start := time.Now()
-	ret, perPkt, err := b.rewinds[a.name].prog.Benchmark(a.scenario.frame, b.cfg.repeat, func() { row.Restarts++ })
+	ret, perPkt, err := rw.prog.Benchmark(a.scenario.frame, b.cfg.repeat, func() { row.Restarts++ })
 	wall := time.Since(start)
 	if err != nil {
 		b.t.Fatalf("%s: %v", a.name, err)
@@ -746,14 +802,12 @@ func (b *slotBench) measure(a slotArm, phase string, block, pos int) slotBenchRo
 	return row
 }
 
-// block measures every arm once. The order rotates by one arm per block, so
-// that no arm always runs first or right after the same arm's setup.
+// block measures every arm once, in an order drawn afresh for each block
+// from the seeded generator.
 func (b *slotBench) block(enc *json.Encoder, phase string, block int) {
 	b.t.Helper()
-	n := len(b.arms)
-	for pos := range n {
-		a := b.arms[(block+pos)%n]
-		if err := enc.Encode(b.measure(a, phase, block, pos)); err != nil {
+	for pos, i := range b.rng.Perm(len(b.arms)) {
+		if err := enc.Encode(b.measure(b.arms[i], phase, block, pos)); err != nil {
 			b.t.Fatal(err)
 		}
 	}
@@ -778,7 +832,7 @@ func TestPluginSlotBench(t *testing.T) {
 	}
 	defer f.Close()
 	enc := json.NewEncoder(f)
-	if err := enc.Encode(slotBenchMetaFor(t, cfg, b.arms)); err != nil {
+	if err := enc.Encode(b.meta()); err != nil {
 		t.Fatal(err)
 	}
 	// The full output check runs before the warmup and after the last block,
