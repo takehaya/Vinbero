@@ -163,6 +163,46 @@ func (r *vpnReplayer) startLocked() {
 	}
 }
 
+func (r *vpnReplayer) recordFailure(
+	series uint64,
+	again []bgp.Family,
+	againTracked bool,
+	failing int,
+	delay time.Duration,
+	err error,
+) bool {
+	r.mu.Lock()
+	if r.series != series {
+		for _, fam := range again {
+			r.dirty[fam] = struct{}{}
+		}
+		r.dirtyTracked = r.dirtyTracked || againTracked
+		r.mu.Unlock()
+		return false
+	}
+	r.attempts++
+	if r.attempts > r.maxRetries {
+		r.attempts = 0
+		r.gaveUpAt = r.now()
+		r.retryTracked = false
+		r.running = false
+		r.mu.Unlock()
+		r.logger.Error("giving up retrying failed writes until the next replay request",
+			zap.Int("retries", r.maxRetries), zap.Int("still_failing", failing),
+			zap.Any("families", again), zap.Bool("tracked", againTracked), zap.Error(err))
+		return true
+	}
+	for _, fam := range again {
+		r.retry[fam] = struct{}{}
+	}
+	r.retryTracked = r.retryTracked || againTracked
+	r.mu.Unlock()
+	r.logger.Warn("writes failed; retrying",
+		zap.Any("families", again), zap.Bool("tracked", againTracked),
+		zap.Int("still_failing", failing), zap.Duration("retry_in", delay), zap.Error(err))
+	return false
+}
+
 func (r *vpnReplayer) run() {
 	delay := r.retryMin
 	var series uint64
@@ -189,8 +229,6 @@ func (r *vpnReplayer) run() {
 		clear(r.dirty)
 		tracked := r.dirtyTracked
 		r.dirtyTracked = false
-		// A wake for work taken here is spent: it must not cut short the
-		// backoff after this attempt.
 		select {
 		case <-r.wake:
 		default:
@@ -201,7 +239,6 @@ func (r *vpnReplayer) run() {
 		var err error
 		switch {
 		case len(families) > 0:
-			// The replay runs the tracked pass after it.
 			err = r.replay(families)
 		case tracked:
 			err = r.tracked()
@@ -214,43 +251,9 @@ func (r *vpnReplayer) run() {
 			}
 			continue
 		}
-		r.mu.Lock()
-		if r.series != series {
-			// A request arrived during the attempt and started a fresh
-			// series, which runs now; the failed work goes with it.
-			for _, fam := range again {
-				r.dirty[fam] = struct{}{}
-			}
-			r.dirtyTracked = r.dirtyTracked || againTracked
-			r.mu.Unlock()
-			continue
-		}
-		r.attempts++
-		if r.attempts > r.maxRetries {
-			// The worker stops in the same locked section that gives up, so
-			// a request made after it finds no series running: one caused
-			// by a failure is held to the cool-down, any other starts a new
-			// worker. Nothing else is pending: a request made since this
-			// attempt started would have changed the series.
-			r.attempts = 0
-			r.gaveUpAt = r.now()
-			// Failure-caused requests merged in since are given up with it.
-			r.retryTracked = false
-			r.running = false
-			r.mu.Unlock()
-			r.logger.Error("giving up retrying failed writes until the next replay request",
-				zap.Int("retries", r.maxRetries), zap.Int("still_failing", failing),
-				zap.Any("families", again), zap.Bool("tracked", againTracked), zap.Error(err))
+		if r.recordFailure(series, again, againTracked, failing, delay, err) {
 			return
 		}
-		for _, fam := range again {
-			r.retry[fam] = struct{}{}
-		}
-		r.retryTracked = r.retryTracked || againTracked
-		r.mu.Unlock()
-		r.logger.Warn("writes failed; retrying",
-			zap.Any("families", again), zap.Bool("tracked", againTracked),
-			zap.Int("still_failing", failing), zap.Duration("retry_in", delay), zap.Error(err))
 	}
 }
 

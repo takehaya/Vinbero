@@ -182,35 +182,19 @@ func bindingFamiliesToProto(in map[bgp.Family]vrfbgp.FamilyPolicy) map[string]*v
 // Normalize runs before the exporter reads ExportRTs and EVPN reads
 // Families: a caller that set only Families (or only the legacy lists)
 // would otherwise hand the exporter a half-populated binding.
-func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
-	// Refused before anything below can act on it: the Ensure further
-	// down would otherwise create a VRF without a name, which the next
-	// VRF save writes and the next start refuses.
-	if updated.VRFName == "" {
-		return vrfbgp.ErrEmptyVRFName
-	}
-	updated = updated.Normalize()
-	prev, existed := s.mgr.Get(updated.VRFName)
+func (s *VrfBgpServer) applyExporterBinding(updated, prev vrfbgp.Binding, existed bool) (func(error) error, error) {
 	if s.exporter != nil {
 		if err := s.exporter.AddVRF(updated); err != nil {
 			reason := fmt.Errorf("auto advertise: %w", err)
 			if existed {
 				if rerr := s.exporter.AddVRF(prev); rerr != nil {
-					// Restoring prev in the exporter failed; surface both
-					// errors. The manager was never touched so prev still
-					// lives there -- do NOT Unbind(updated.VRFName) because
-					// that would delete prev (same key) and leave the
-					// manager empty while it is the authoritative state.
-					return fmt.Errorf("%w; restoring prior binding failed: %v", reason, rerr)
+					return nil, fmt.Errorf("%w; restoring prior binding failed: %v", reason, rerr)
 				}
 			}
-			return reason
+			return nil, reason
 		}
 	}
-	// undoExporter puts the exporter back to the binding the manager still
-	// holds, after a failure past AddVRF(updated). A second failure surfaces
-	// alongside err so the operator sees the divergence.
-	undoExporter := func(err error) error {
+	undo := func(err error) error {
 		if s.exporter == nil {
 			return err
 		}
@@ -223,40 +207,11 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 		}
 		return err
 	}
-	// The binding reaches the state file before the manager publishes it,
-	// so the route applier and the plugins never use a binding a restart
-	// would lose, and a failed write changes nothing. Ensure first: the
-	// saved binding's VRF is saved with it, and Bind then cannot fail on
-	// the VRF.
-	if _, err := s.mgr.VRF().Ensure(updated.VRFName); err != nil {
-		return undoExporter(err)
-	}
-	if err := s.mgr.SaveWith(updated); err != nil {
-		return undoExporter(fmt.Errorf("binding of vrf %q not changed: %w: %v", updated.VRFName, errBindingNotSaved, err))
-	}
-	if err := s.mgr.Bind(updated); err != nil {
-		// The file now holds updated; put it back to what the manager holds.
-		if serr := s.mgr.Save(); serr != nil {
-			err = fmt.Errorf("%w; the state file still holds the rejected binding: %v", err, serr)
-		}
-		return undoExporter(err)
-	}
+	return undo, nil
+}
+
+func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed bool) {
 	if s.evpn != nil {
-		// Disable the bridge domain when the caller dropped the evpn export
-		// RTs explicitly (so EVPN is unwanted even though the facet stays
-		// attached); the bd comes from the VRF's bridge facet, read under
-		// the shared s.mu so a concurrent detach cannot race it. Enable then
-		// fires when EVPN is still desired AND something EVPN-relevant
-		// actually changed; otherwise a per-RT mutation on a non-EVPN family
-		// (vpnv4 RT add / remove) would re-run EnableBD -> replayFDB -> RT2
-		// origination for every learned MAC, an O(N) BGP storm on an
-		// unrelated edit.
-		//
-		// "EVPN advertised" requires at least one export-direction RT under
-		// FamilyEVPN: pushing RT3/RT2 with an empty extended-community RT
-		// list (e.g. `family add --family evpn` without --rt, or an
-		// import-only EVPN binding) is unimportable on every peer and
-		// causes churn, so treat such bindings as not-advertised here.
 		hadEvpn := len(prev.ExportRTsForFamily(bgp.FamilyEVPN)) > 0
 		hasEvpn := len(updated.ExportRTsForFamily(bgp.FamilyEVPN)) > 0
 		evpnRemoved := hadEvpn && !hasEvpn
@@ -269,49 +224,50 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 			s.evpn.Enable(updated)
 		}
 	}
-	// Replay the EVPN loc-rib when this mutation widened the binding's
-	// import surface (a new binding with import RTs, or an import RT added):
-	// routes that arrived while nothing matched them were dropped fail-closed
-	// and the watch stream never re-delivers them. Strictly widen-only -- an
-	// import RT removed rescues nothing and would only rescan the rib into
-	// per-route "matches no binding" warns. Gated on the bridge facet
-	// (without it the replayed routes would just drop again) and on the
-	// import direction, which is independent of the coordinator's export-RT
-	// gate above (a receive-only PE imports without advertising).
 	if s.evpnReplay != nil && hasNewImportRT(prev, updated, bgp.FamilyEVPN) {
 		if v, ok := s.mgr.VRF().Get(updated.VRFName); ok && v.Bridge != nil {
 			s.evpnReplay()
 		}
 	}
 	if s.mupSrc != nil && mupGTP4SrcFieldsChanged(existed, prev, updated) {
-		// The manager already holds the updated binding, so the reconcile
-		// resolves the new prefix; this hook fires only on the success path
-		// (a rolled-back commit leaves prev in place and nothing to redo).
 		if updated.RD != "" {
 			s.mupSrc.ReconcileMUPGTP4SrcForRD(updated.RD)
 		}
 		if existed && prev.RD != updated.RD && prev.RD != "" {
-			// An RD move strands the embed on the old RD's sessions; revert
-			// them to the plain encap source.
 			s.mupSrc.ReconcileMUPGTP4SrcForRD(prev.RD)
 		}
 	}
 	if s.mupSrc != nil && mupUplinkFieldsChanged(prev, updated) {
 		s.mupSrc.ReconcileMUPUplinkInstances()
 	}
-	// A plugin that originates into this VRF took its route distinguisher,
-	// its route targets and its prefix cap from the binding that just
-	// changed. Nothing re-reads them on its own, so without this the paths
-	// on the wire would keep carrying what the binding used to say until
-	// the plugin next happened to redeclare -- which an event-driven plugin
-	// may not do for a long time.
-	//
-	// Unconditional rather than gated on which fields moved: every field a
-	// plugin route derives from lives here, and a gate that missed one
-	// would fail silently in the direction that matters.
 	if s.cplane != nil {
 		s.cplane.ReconcileAdvertised(context.Background())
 	}
+}
+
+func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
+	if updated.VRFName == "" {
+		return vrfbgp.ErrEmptyVRFName
+	}
+	updated = updated.Normalize()
+	prev, existed := s.mgr.Get(updated.VRFName)
+	undoExporter, err := s.applyExporterBinding(updated, prev, existed)
+	if err != nil {
+		return err
+	}
+	if _, err := s.mgr.VRF().Ensure(updated.VRFName); err != nil {
+		return undoExporter(err)
+	}
+	if err := s.mgr.SaveWith(updated); err != nil {
+		return undoExporter(fmt.Errorf("binding of vrf %q not changed: %w: %v", updated.VRFName, errBindingNotSaved, err))
+	}
+	if err := s.mgr.Bind(updated); err != nil {
+		if serr := s.mgr.Save(); serr != nil {
+			err = fmt.Errorf("%w; the state file still holds the rejected binding: %v", err, serr)
+		}
+		return undoExporter(err)
+	}
+	s.notifyBindingCommit(prev, updated, existed)
 	return nil
 }
 
@@ -491,6 +447,41 @@ func (s *VrfBgpServer) bindOne(b *v1.VrfBgpBinding) (*v1.VrfBgpBinding, *v1.Oper
 	return bindingToProto(stored), nil
 }
 
+func (s *VrfBgpServer) unbindSingleVRF(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, existed := s.mgr.Get(name)
+	var facetBD uint16
+	if v, ok := s.mgr.VRF().Get(name); ok && v.Bridge != nil {
+		facetBD = v.Bridge.BdID
+	}
+	var err error
+	if !existed {
+		err = s.mgr.Unbind(name)
+	} else if serr := s.mgr.SaveWithout(name); serr != nil {
+		err = fmt.Errorf("binding of vrf %q not removed: %w: %v", name, errBindingNotSaved, serr)
+	} else {
+		err = s.mgr.Unbind(name)
+	}
+	if err != nil {
+		return err
+	}
+	if s.exporter != nil {
+		s.exporter.RemoveVRF(name)
+	}
+	if s.evpn != nil && existed && facetBD != 0 {
+		s.evpn.Disable(facetBD)
+	}
+	if s.mupSrc != nil && existed && prev.MupGTP4SourcePrefix.IsValid() && prev.RD != "" {
+		s.mupSrc.ReconcileMUPGTP4SrcForRD(prev.RD)
+	}
+	if s.mupSrc != nil && existed &&
+		(len(importRTsForFamily(prev, bgp.FamilyMUPIPv4)) > 0 || len(importRTsForFamily(prev, bgp.FamilyMUPIPv6)) > 0) {
+		s.mupSrc.ReconcileMUPUplinkInstances()
+	}
+	return nil
+}
+
 func (s *VrfBgpServer) VrfBgpUnbind(
 	_ context.Context,
 	req *connect.Request[v1.VrfBgpUnbindRequest],
@@ -499,65 +490,16 @@ func (s *VrfBgpServer) VrfBgpUnbind(
 		UnboundVrfNames: make([]string, 0),
 		Errors:          make([]*v1.OperationError, 0),
 	}
-	// A binding that is gone leaves the plugin routes derived from it with
-	// nothing to derive from, so they come off the wire. Done once after
-	// the batch rather than per VRF: the reconcile walks every plugin's
-	// whole set either way.
 	unbound := false
 	for _, name := range req.Msg.VrfNames {
-		// Hold s.mu across the manager Unbind + exporter/EVPN teardown so
-		// a concurrent same-VRF bind cannot interleave; capture the prior
-		// binding (and the VRF's bridge facet, the bd's single source)
-		// before Unbind so the EVPN teardown can disable its BD.
-		s.mu.Lock()
-		prev, existed := s.mgr.Get(name)
-		var facetBD uint16
-		if v, ok := s.mgr.VRF().Get(name); ok && v.Bridge != nil {
-			facetBD = v.Bridge.BdID
-		}
-		// The state file drops the binding first: a failed write leaves it
-		// bound, and a restart never brings back one the RPC removed.
-		var err error
-		if !existed {
-			err = s.mgr.Unbind(name)
-		} else if serr := s.mgr.SaveWithout(name); serr != nil {
-			err = fmt.Errorf("binding of vrf %q not removed: %w: %v", name, errBindingNotSaved, serr)
-		} else {
-			err = s.mgr.Unbind(name)
-		}
-		if err == nil {
-			if s.exporter != nil {
-				s.exporter.RemoveVRF(name)
-			}
-			if s.evpn != nil && existed && facetBD != 0 {
-				s.evpn.Disable(facetBD)
-			}
-			if s.mupSrc != nil && existed && prev.MupGTP4SourcePrefix.IsValid() && prev.RD != "" {
-				// The binding is gone, so the reconcile reverts the RD's
-				// installed downlinks to the plain encap source.
-				s.mupSrc.ReconcileMUPGTP4SrcForRD(prev.RD)
-			}
-			if s.mupSrc != nil && existed &&
-				(len(importRTsForFamily(prev, bgp.FamilyMUPIPv4)) > 0 || len(importRTsForFamily(prev, bgp.FamilyMUPIPv6)) > 0) {
-				// The removed binding imported MUP RTs, so a T2ST it matched may
-				// now match a different binding (different VRF) or none (global
-				// VRF). Re-key the affected sessions. The VRF objects and the
-				// ingress_vrf_map are untouched (a binding unbind does not delete
-				// the VRF).
-				s.mupSrc.ReconcileMUPUplinkInstances()
-			}
-		}
-		s.mu.Unlock()
-		if err == nil {
-			unbound = true
-		}
-		if err != nil {
+		if err := s.unbindSingleVRF(name); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
 				TriggerPrefix: name,
 				Reason:        err.Error(),
 			})
 			continue
 		}
+		unbound = true
 		resp.UnboundVrfNames = append(resp.UnboundVrfNames, name)
 	}
 	if unbound && s.cplane != nil {

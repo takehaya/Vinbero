@@ -150,83 +150,26 @@ func (s *PluginServer) SnapshotEntries(mapTypeFilter string) []PluginEntryInfo {
 	return out
 }
 
-func (s *PluginServer) PluginRegister(
-	ctx context.Context,
-	req *connect.Request[v1.PluginRegisterRequest],
-) (*connect.Response[v1.PluginRegisterResponse], error) {
-	msg := req.Msg
-
+func validatePluginRegisterRequest(msg *v1.PluginRegisterRequest) error {
 	if len(msg.BpfElf) == 0 {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("bpf_elf is empty"))
+		return fmt.Errorf("bpf_elf is empty")
 	}
 	if msg.Program == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("program is required"))
+		return fmt.Errorf("program is required")
 	}
-	// Constrain program / map_type to the BPF section-name alphabet so a
-	// caller cannot smuggle newlines or quotes through to the audit log
-	// and forge a synthetic event line in stdout-grep style monitoring.
 	if !validPluginIdent(msg.Program) {
-		return nil, connect.NewError(connect.CodeInvalidArgument,
-			fmt.Errorf("program must match [A-Za-z_][A-Za-z0-9_]{0,63}"))
+		return fmt.Errorf("program must match [A-Za-z_][A-Za-z0-9_]{0,63}")
 	}
 	if !validPluginIdent(msg.MapType) {
-		return nil, connect.NewError(connect.CodeInvalidArgument,
-			fmt.Errorf("map_type must match [A-Za-z_][A-Za-z0-9_]{0,63}"))
+		return fmt.Errorf("map_type must match [A-Za-z_][A-Za-z0-9_]{0,63}")
 	}
+	return nil
+}
 
-	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(msg.BpfElf))
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to parse BPF ELF: %w", err))
-	}
-
-	// The shared-RO set is rebuilt per call so a future runtime
-	// reconfiguration can change it without rebooting; the helper is
-	// O(1) per name so the cost is in the noise compared to ELF parsing.
-	roSet := bpf.SharedReadOnlyMapNamesSet()
-	if _, err := bpf.ValidatePluginCollection(spec, msg.Program, roSet); err != nil {
-		// In warn mode we keep loading the plugin but surface every
-		// detected violation to the audit log so ops can see who would
-		// be rejected once enforce is flipped on. Other validator
-		// failures (forbidden helper, missing epilogue, BTF mismatch,
-		// ...) are not warn-eligible and always reject.
-		// A write to a dispatch/aux integrity map is never warn-downgradable:
-		// it lets the plugin forge the action the aux discriminator reads or
-		// install a SID function outside its scope, so no deployment may run
-		// it regardless of ro_enforce.
-		if s.roEnforce == bpf.ROEnforceWarn && errors.Is(err, bpf.ErrPluginROWrite) &&
-			!errors.Is(err, bpf.ErrPluginIntegrityMapWrite) {
-			s.logger.Warn("plugin RO write violation (warn-only)",
-				zap.String("program", msg.Program),
-				zap.String("map_type", msg.MapType),
-				zap.Uint32("slot", msg.Index),
-				zap.Error(err),
-			)
-		} else {
-			return nil, connect.NewError(connect.CodeInvalidArgument, err)
-		}
-	}
-
-	// The plugin ELF ships its own copy of shared `const volatile` vars
-	// (notably enable_stats). Rewrite them to match vinbero's runtime
-	// config so that gated helpers like stats_inc() behave consistently
-	// between the main data plane and the plugin.
-	for name, value := range s.bpfConstants {
-		varSpec, ok := spec.Variables[name]
-		if !ok {
-			continue
-		}
-		if err := varSpec.Set(value); err != nil {
-			return nil, connect.NewError(connect.CodeInternal,
-				fmt.Errorf("failed to rewrite BPF constant %s: %w", name, err))
-		}
-	}
-
-	// Build map replacements: for maps that exist in both the plugin spec
-	// and vinbero's shared maps. Update the spec's MaxEntries to match the
-	// runtime map (plugin ELF has compile-time defaults, but vinbero config
-	// may override them at runtime). Classify each replacement as RO or RW
-	// so PluginList / audit can show intent; any map declared by the plugin
-	// ELF that is not a shared vinbero map is recorded as plugin-owned.
+func (s *PluginServer) buildPluginMapReplacements(
+	spec *ebpf.CollectionSpec,
+	msg *v1.PluginRegisterRequest,
+) (map[string]*ebpf.Map, []string, []string, []string) {
 	sharedRO := s.mapOps.GetSharedReadOnlyMaps()
 	sharedRW := s.mapOps.GetSharedReadWriteMaps()
 	replacements := make(map[string]*ebpf.Map)
@@ -261,6 +204,51 @@ func (s *PluginServer) PluginRegister(
 		zap.Strings("shared_rw", usedRW),
 		zap.Strings("owned_maps", ownedMaps),
 	)
+	return replacements, usedRO, usedRW, ownedMaps
+}
+
+func (s *PluginServer) PluginRegister(
+	ctx context.Context,
+	req *connect.Request[v1.PluginRegisterRequest],
+) (*connect.Response[v1.PluginRegisterResponse], error) {
+	msg := req.Msg
+
+	if err := validatePluginRegisterRequest(msg); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(msg.BpfElf))
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to parse BPF ELF: %w", err))
+	}
+
+	roSet := bpf.SharedReadOnlyMapNamesSet()
+	if _, err := bpf.ValidatePluginCollection(spec, msg.Program, roSet); err != nil {
+		if s.roEnforce == bpf.ROEnforceWarn && errors.Is(err, bpf.ErrPluginROWrite) &&
+			!errors.Is(err, bpf.ErrPluginIntegrityMapWrite) {
+			s.logger.Warn("plugin RO write violation (warn-only)",
+				zap.String("program", msg.Program),
+				zap.String("map_type", msg.MapType),
+				zap.Uint32("slot", msg.Index),
+				zap.Error(err),
+			)
+		} else {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+	}
+
+	for name, value := range s.bpfConstants {
+		varSpec, ok := spec.Variables[name]
+		if !ok {
+			continue
+		}
+		if err := varSpec.Set(value); err != nil {
+			return nil, connect.NewError(connect.CodeInternal,
+				fmt.Errorf("failed to rewrite BPF constant %s: %w", name, err))
+		}
+	}
+
+	replacements, usedRO, usedRW, ownedMaps := s.buildPluginMapReplacements(spec, msg)
 
 	// Load the collection with shared map references from vinbero.
 	// This allows the plugin to access tailcall_ctx_map, stats_map, etc.
