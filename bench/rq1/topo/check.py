@@ -638,20 +638,25 @@ def run_wait(args):
     load = load_prefixes(args.load_base, args.load_prefixes, args.load_sid) if args.load_prefixes else None
     sid = None if args.no_sentinel else args.sid
     deadline = time.monotonic() + args.timeout
-    last_error = "no attempts"
+    last_error, observed = "no attempts", False
     while time.monotonic() < deadline:
         try:
             state = snapshot(args.rpc, args.mode)
+        except (OSError, ValueError) as error:
+            last_error, observed = f"the daemon's RPC did not answer: {error}", False
+            time.sleep(0.2)
+            continue
+        try:
             verify(state, args.mode, sid, previous, load)
             args.out.write_text(json.dumps(state, indent=2) + "\n")
             return
-        except (AssertionError, OSError, ValueError, KeyError) as error:
-            last_error = str(error)
+        except (AssertionError, ValueError, KeyError) as error:
+            last_error, observed = str(error), True
             time.sleep(0.2)
     print(f"readiness failed: {last_error}", file=sys.stderr)
-    # A distinct status: the state was observed and never became ready, as
-    # opposed to this check failing for its own reasons.
-    raise SystemExit(NOT_READY_EXIT)
+    # NOT_READY_EXIT only when the last attempt read the node's state and it
+    # was not ready; a daemon whose RPC stopped answering is not a result.
+    raise SystemExit(NOT_READY_EXIT if observed else 1)
 
 
 def run_final(args):

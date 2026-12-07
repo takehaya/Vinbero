@@ -185,16 +185,37 @@ class VerdictTests(unittest.TestCase):
 
 class NotReadyTests(unittest.TestCase):
     def test_readiness_timeout_has_its_own_status(self):
-        import subprocess, sys
-        with tempfile.TemporaryDirectory() as directory:
-            out = Path(directory) / 'initial.json'
-            result = subprocess.run([sys.executable, check.__file__, 'wait', '--rpc', '127.0.0.1:9', '--mode', 'builtin',
-                                     '--timeout', '0.3', '--out', str(out)], capture_output=True, text=True)
-            self.assertEqual(result.returncode, check.NOT_READY_EXIT)
-            self.assertIn('readiness failed:', result.stderr)
-            bad = subprocess.run([sys.executable, check.__file__, 'wait', '--mode', 'nonsense', '--out', str(out)],
-                                 capture_output=True, text=True)
-            self.assertNotIn(bad.returncode, (0, check.NOT_READY_EXIT))
+        import http.server, subprocess, sys, threading
+
+        class Node(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                body = {'headendv4s': []} if 'Headendv4' in self.path else {}
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Node)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                out = Path(directory) / 'initial.json'
+                wait = [sys.executable, check.__file__, 'wait', '--mode', 'builtin', '--timeout', '0.5', '--out', str(out),
+                        '--sid', check.SID_A]
+                answered = subprocess.run(wait + ['--rpc', f'127.0.0.1:{server.server_port}'], capture_output=True, text=True)
+                self.assertEqual(answered.returncode, check.NOT_READY_EXIT, answered.stderr)
+                self.assertIn('readiness failed: expected exactly one headend entry', answered.stderr)
+                silent = subprocess.run(wait + ['--rpc', '127.0.0.1:9'], capture_output=True, text=True)
+                self.assertEqual(silent.returncode, 1, 'an RPC that never answers is not an observed state')
+                self.assertIn('did not answer', silent.stderr)
+        finally:
+            server.shutdown()
 
     def test_arm_that_never_got_ready_is_a_failing_cell(self):
         with tempfile.TemporaryDirectory() as directory:
