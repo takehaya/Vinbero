@@ -128,7 +128,8 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 		return nil, fmt.Errorf("record attachment: %w", err)
 	}
 	// In an outage the wiring's RPCs get its deadline, as a teardown's do.
-	sctx, cancel := store.outageContext(ctx, time.Now())
+	wiring := time.Now()
+	sctx, cancel := store.outageContext(ctx, wiring)
 	var res *current.Result
 	if conf.Mode == ModeL2 {
 		res, err = p.setupL2(sctx, daemon, store, conf, args, &a, tmpIf)
@@ -149,7 +150,7 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 		}
 		return nil, err
 	}
-	store.reachable()
+	store.reachable(wiring)
 	return res, nil
 }
 
@@ -373,7 +374,7 @@ func (p *Plugin) teardown(ctx context.Context, daemon Daemon, store *Store, a At
 		return p.teardownWithoutDaemon(ctx, daemon, store, a, u, started, errors.Join(detachErr, acErr), errs)
 	}
 	if !unreachable {
-		store.reachable()
+		store.reachable(started)
 	}
 	errs = append(errs, detachErr, acErr)
 	// While vinberod keeps the AC, the veth stays, so the AC keeps
@@ -442,9 +443,10 @@ func (p *Plugin) check(args *skel.CmdArgs, op *opRecorder) error {
 	}); err != nil {
 		return err
 	}
+	asked := time.Now()
 	attached, err := p.Daemon(conf.Server).DeviceAttached(ctx, a.HostVeth)
 	if !daemonUnreachable(err) {
-		store.reachable()
+		store.reachable(asked)
 	}
 	if err != nil {
 		return err

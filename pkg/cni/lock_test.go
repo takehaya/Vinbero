@@ -394,3 +394,24 @@ func TestOlderPluginCommandExcludesNewOnes(t *testing.T) {
 		t.Errorf("older plugin's .lock after the command ended: %v", err)
 	}
 }
+
+// An answer from vinberod ends the outage only if no command found vinberod
+// unreachable after the answered calls began: a CHECK that was answered
+// just before vinberod went down, but reports late, keeps the outage a
+// concurrent DEL has recorded meanwhile.
+func TestLateAnswerKeepsANewerOutage(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	asked := time.Now()
+	failed := asked.Add(100 * time.Millisecond)
+	if err := s.withNodeLock(func() error { s.writeOutage(failed, failed); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	s.reachable(asked)
+	if !hasMarker(s.Dir) {
+		t.Fatal("an answer older than the last finding ended the outage")
+	}
+	s.reachable(failed.Add(time.Millisecond))
+	if hasMarker(s.Dir) {
+		t.Error("an answer newer than the last finding kept the outage")
+	}
+}

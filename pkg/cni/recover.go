@@ -146,14 +146,19 @@ func (s *Store) writeOutage(start, last time.Time) {
 	}
 }
 
-// reachable ends the outage: vinberod answered. Without a marker (the
-// common case) it takes no lock.
-func (s *Store) reachable() {
+// reachable ends the outage: vinberod answered calls made from since on.
+// A finding of an unreachable vinberod after since is newer than that
+// answer (another command found vinberod gone meanwhile) and keeps the
+// outage. Without a marker (the common case) it takes no lock.
+func (s *Store) reachable(since time.Time) {
 	p := filepath.Join(s.Dir, unreachableMarker)
 	if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
 		return
 	}
 	err := s.withNodeLock(func() error {
+		if _, last, ok := s.readOutage(); ok && last.After(since) {
+			return nil
+		}
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -268,15 +273,15 @@ func (p *Plugin) teardownWithoutDaemon(ctx context.Context, daemon Daemon, store
 		store.stillUnreachable(time.Now())
 		return false, err
 	}
-	err := daemonErr
+	err, tried := daemonErr, started
 	if u.wait {
-		err = waitForDaemon(ctx, daemon, a, since.Add(daemonWait), err)
+		tried, err = waitForDaemon(ctx, daemon, a, since.Add(daemonWait), err, started)
 	}
 	switch {
 	case err == nil:
-		store.reachable()
+		store.reachable(tried)
 	case !daemonUnreachable(err):
-		store.reachable() // vinberod answered: the outage is over
+		store.reachable(tried) // vinberod answered: the outage is over
 		return false, err
 	default:
 		store.stillUnreachable(time.Now())
@@ -287,20 +292,22 @@ func (p *Plugin) teardownWithoutDaemon(ctx context.Context, daemon Daemon, store
 }
 
 // waitForDaemon retries the vinberod part of a teardown until vinberod
-// answers or deadline passes, and returns the last error.
-func waitForDaemon(ctx context.Context, daemon Daemon, a Attachment, deadline time.Time, err error) error {
+// answers or deadline passes, and returns when the try that gave the last
+// error began (tried for the first try's) and that error.
+func waitForDaemon(ctx context.Context, daemon Daemon, a Attachment, deadline time.Time, err error, tried time.Time) (time.Time, error) {
 	for delay := 50 * time.Millisecond; daemonUnreachable(err); delay = min(2*delay, time.Second) {
 		left := time.Until(deadline)
 		if left <= 0 {
-			return err
+			return tried, err
 		}
 		time.Sleep(min(delay, left))
+		tried = time.Now()
 		rctx, cancel := context.WithDeadline(ctx, deadline)
 		detachErr, acErr := releaseDaemon(rctx, daemon, a)
 		cancel()
 		err = errors.Join(detachErr, acErr)
 	}
-	return err
+	return tried, err
 }
 
 // sweepOrphans undoes, at most every sweepInterval, the attachments in the
