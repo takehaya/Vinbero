@@ -23,12 +23,19 @@ start() {
     return 1
 }
 
+# gone PID: the process exited. Nothing in the container reaps vinberod (its
+# parent, an earlier docker exec, is gone, and PID 1 is `sleep infinity`),
+# so an exited daemon stays a zombie that kill -0 still finds.
+gone() {
+    [ ! -e "/proc/$1" ] || grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null
+}
+
 stop() {
     local pid
     pid=$(cat "$PID")
     kill -"$1" "$pid"
     for _ in $(seq 1 400); do
-        kill -0 "$pid" 2>/dev/null || return 0
+        gone "$pid" && return 0
         sleep 0.05
     done
     echo "vinberod $pid did not exit" >&2

@@ -323,48 +323,74 @@ p=[x for v in d.values() if isinstance(v,dict) for x in v.get('paths',[])]; \
 sys.exit(0 if p and not any(x.get('stale') for x in p) else 1)"
 }
 
-# probe_result N: wait for ce-tokyo's probe N to end and print
-# "<sent> <lost> <longest gap between replies in ms>".
+# probe_result N: stop ce-tokyo's probe N and print "<sent> <lost> <longest
+# gap between replies in ms> <time of the last reply>".
 probe_result() {
     local f=/tmp/ping-$1.txt _
-    for _ in $(seq 1 120); do
+    dexec "$CE_TOKYO" pkill -INT -x ping 2>/dev/null || true
+    for _ in $(seq 1 30); do
         dexec "$CE_TOKYO" sh -c 'pgrep -x ping >/dev/null' || break
         sleep 1
     done
     dexec "$CE_TOKYO" sh -c "
 tx=\$(grep -oE '[0-9]+ packets transmitted' $f | cut -d' ' -f1)
 rx=\$(grep -oE '[0-9]+ received' $f | cut -d' ' -f1)
-gap=\$(awk -F'[][]' '/time=/ { if (p) { g = \$2 - p; if (g > m) m = g } p = \$2 } END { printf \"%.0f\", m * 1000 }' $f)
+gap=\$(awk -F'[][]' '/time=/ { if (p) { g = \$2 - p; if (g > m) m = g } p = \$2 } END { printf \"%.0f %.3f\", m * 1000, p }' $f)
 echo \"\${tx:-0} \$(( \${tx:-0} - \${rx:-0} )) \$gap\""
 }
 
 # sweep_after FROM: wait for the restarted daemon's sweep, logged after line
-# FROM of its log, and print the seconds from its start to the log line.
+# FROM of its log, and print the seconds from its start to the log line and
+# the time it saw the line. The sweep must come from FRR's End-of-RIB, not
+# from the restart timer: FRR, as the helper, sends one.
 sweep_after() {
-    local from=$1 _
+    local from=$1 _ line
     for _ in $(seq 1 1800); do
-        if dexec "$PE_TOKYO" sh -c "tail -n +$from /var/log/vinberod.log | grep -q 'removed the forwarding state of the earlier run'"; then
-            dexec "$PE_TOKYO" sh -c 'awk -v s=$(cat /var/run/vinberod.started) -v n=$(date +%s.%N) "BEGIN { printf \"%.2f\", n - s }"'
+        line=$(dexec "$PE_TOKYO" sh -c "tail -n +$from /var/log/vinberod.log | grep -m1 'removed the forwarding state of the earlier run'" || true)
+        if [ -n "$line" ]; then
+            case $line in
+            *'End-of-RIB from every peer'*) ;;
+            *) echo "not-eor"; return 1 ;;
+            esac
+            dexec "$PE_TOKYO" sh -c 'awk -v s=$(cat /var/run/vinberod.started) -v n=$(date +%s.%N) "BEGIN { printf \"%.2f %.3f\", n - s, n }"'
             return 0
         fi
         sleep 0.05
     done
-    echo timeout
+    echo "timeout"
     return 1
 }
 
+# The probe runs until each restart is over (FRR holds the route again,
+# fresh); it is a count far beyond that, and probe_result stops it.
 n=0
 for sig in TERM TERM TERM KILL KILL KILL; do
     n=$((n + 1))
-    dexec -d "$CE_TOKYO" sh -c "ping -D -O -i 0.002 -c 5000 $CE_OSAKA_ADDR > /tmp/ping-$n.txt 2>&1"
+    dexec "$CE_TOKYO" rm -f "/tmp/ping-$n.txt"
+    dexec -d "$CE_TOKYO" sh -c "ping -D -O -i 0.002 -c 150000 $CE_OSAKA_ADDR > /tmp/ping-$n.txt 2>&1"
     sleep 1
-    from=$(($(dexec "$PE_TOKYO" sh -c 'wc -l < /var/log/vinberod.log') + 1))
-    if ! dexec "$PE_TOKYO" bash /vinberod.sh restart "$sig"; then
-        ng "restart $n ($sig): vinberod did not come back"
-        continue
+    lines=$(dexec "$PE_TOKYO" sh -c 'wc -l < /var/log/vinberod.log') || lines=""
+    if [ -z "$lines" ] || ! dexec "$PE_TOKYO" bash /vinberod.sh restart "$sig"; then
+        ng "restart $n ($sig): vinberod did not come back; no further restart"
+        probe_result "$n" >/dev/null
+        break
     fi
-    resync=$(sweep_after "$from") || true
-    read -r sent lost gap < <(probe_result "$n")
+    sweep=$(sweep_after "$((lines + 1))") || true
+    read -r resync swept_at <<< "$sweep"
+    if [ "$resync" != timeout ] && [ "$resync" != not-eor ]; then
+        ok "restart $n ($sig): Vinbero swept the earlier state ${resync}s after it started, on FRR's End-of-RIB"
+    else
+        ng "restart $n ($sig): no sweep after FRR's End-of-RIB ($resync)"
+        swept_at=0
+    fi
+    if retry frr_route_fresh; then
+        ok "restart $n ($sig): FRR holds $TOKYO_PREFIX again, not stale"
+    else
+        ng "restart $n ($sig): FRR's route for $TOKYO_PREFIX is missing or still stale"
+        dexec "$PE_OSAKA" vtysh -c "show bgp ipv4 vpn $TOKYO_PREFIX" | sed 's/^/      /' || true
+    fi
+    sleep 1
+    read -r sent lost gap last < <(probe_result "$n")
     echo "  RESULT signal=$sig n=$n sent=$sent lost=$lost max_gap_ms=$gap resync_s=$resync"
     if [ "${sent:-0}" -gt 1000 ] && [ "${lost:-1}" -eq 0 ]; then
         ok "restart $n ($sig): no ping lost ($sent sent, longest gap ${gap} ms)"
@@ -372,16 +398,11 @@ for sig in TERM TERM TERM KILL KILL KILL; do
         ng "restart $n ($sig): $lost of $sent pings lost, longest gap ${gap} ms"
         dexec "$CE_TOKYO" sh -c "grep -v 'time=' /tmp/ping-$n.txt | head -20" | sed 's/^/      /'
     fi
-    if [ "$resync" != timeout ]; then
-        ok "restart $n ($sig): Vinbero swept the earlier state ${resync}s after it started"
+    # The probe covered the whole restart: its last reply came after the sweep.
+    if awk -v l="${last:-0}" -v s="${swept_at:-0}" 'BEGIN { exit !(s > 0 && l > s) }'; then
+        ok "restart $n ($sig): the probe was still answered after the sweep"
     else
-        ng "restart $n ($sig): Vinbero did not sweep the earlier state"
-    fi
-    if retry frr_route_fresh; then
-        ok "restart $n ($sig): FRR holds $TOKYO_PREFIX again, not stale"
-    else
-        ng "restart $n ($sig): FRR's route for $TOKYO_PREFIX is missing or still stale"
-        dexec "$PE_OSAKA" vtysh -c "show bgp ipv4 vpn $TOKYO_PREFIX" | sed 's/^/      /' || true
+        ng "restart $n ($sig): the probe's last reply (${last:-none}) is not after the sweep (${swept_at:-none})"
     fi
 done
 
