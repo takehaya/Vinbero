@@ -232,7 +232,7 @@ class BuildTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 suite.parse_builds(parse(['--smoke', '--build', f'after={exe}']), ('builtin',), None)
 
-    def test_disk_estimate_charges_a_build_only_to_its_tasks(self):
+    def test_disk_estimate_counts_one_snapshot_per_build(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'out/bin').mkdir(parents=True)
@@ -240,10 +240,29 @@ class BuildTests(unittest.TestCase):
             big = root / 'big'
             big.write_bytes(b'x' * 1000)
             builds = {'base': 'current', 'extra': {'big': str(big)}, 'modes': ['cplane']}
-            tasks = [{'build': 'current'}] * 8 + [{'build': 'big'}] * 2 + [{}] * 5
             with patch.object(suite, 'ROOT', root):
-                self.assertEqual(suite.build_bytes(builds, tasks), 1000 + 2 * 900)
-                self.assertEqual(suite.build_bytes(None, tasks), 0)
+                self.assertEqual(suite.build_bytes(builds), 1000, 'trials hard-link the snapshot')
+                self.assertEqual(suite.build_bytes(None), 0)
+
+    def test_disk_estimate_counts_executables_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in suite.binaries(('builtin',)):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(b'x' * 1000)
+            copies = 1000 * len(suite.binaries(('builtin',)))
+            ladder = {'seconds': 30, 'burst_seconds': 10}
+            tasks = [{'level': 'r0'}, {'level': 'r1000'}, {'level': 'b4096'}]
+            with patch.object(suite, 'ROOT', root):
+                one = suite.estimate_bytes(0, None, [{}], ('builtin',))
+                many = suite.estimate_bytes(0, None, [{}] * 99, ('builtin',))
+                levels = suite.estimate_bytes(10, ladder, tasks, ('builtin',))
+            self.assertEqual(one, int(copies * 1.2))
+            self.assertEqual(many, one, 'every trial hard-links the same snapshot')
+            probes = 10 * 32 * 100
+            raws = [probes, probes + 1000 * 30 * 1000, probes + 4096 * 1000]
+            self.assertEqual(levels, int((copies + sum(raws) + max(raws)) * 1.2),
+                             'each trial is charged for its own level')
 
     def test_each_build_is_validated_and_reported(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -200,13 +200,20 @@ if [[ -n "$SOURCE_METADATA" ]]; then
 fi
 mkdir "$WORK/bin"
 # A later build must not change subsequent trials or invalidate the hashes.
-cp --reflink=auto -- "$VINBEROD" "$WORK/bin/vinberod"
-cp --reflink=auto -- "$VBCTL" "$WORK/bin/vinbero"
-cp --reflink=auto -- "$PROBE" "$WORK/bin/rq1probe"
-cp --reflink=auto -- "$CHURN" "$WORK/bin/rq1bgp"
-cp --reflink=auto -- "$RELAY" "$WORK/bin/rq1relay"
-cp --reflink=auto -- "$LOADGEN" "$WORK/bin/rq1mupload"
-cp --reflink=auto -- "$MAPWATCH" "$WORK/bin/rq1mapwatch"
+# suite.py runs every trial from its own frozen, root-owned snapshot and sets
+# LINK_EXECUTABLES=1, so a trial hard-links instead of copying; a standalone
+# run copies, because the checkout may be rebuilt while it runs.
+snapshot_executable() {
+    if [[ "${LINK_EXECUTABLES:-0}" == 1 ]] && ln -- "$1" "$2" 2>/dev/null; then return; fi
+    cp --reflink=auto -- "$1" "$2"
+}
+snapshot_executable "$VINBEROD" "$WORK/bin/vinberod"
+snapshot_executable "$VBCTL" "$WORK/bin/vinbero"
+snapshot_executable "$PROBE" "$WORK/bin/rq1probe"
+snapshot_executable "$CHURN" "$WORK/bin/rq1bgp"
+snapshot_executable "$RELAY" "$WORK/bin/rq1relay"
+snapshot_executable "$LOADGEN" "$WORK/bin/rq1mupload"
+snapshot_executable "$MAPWATCH" "$WORK/bin/rq1mapwatch"
 VINBEROD="$WORK/bin/vinberod"
 VBCTL="$WORK/bin/vinbero"
 PROBE="$WORK/bin/rq1probe"
@@ -215,7 +222,7 @@ RELAY="$WORK/bin/rq1relay"
 LOADGEN="$WORK/bin/rq1mupload"
 MAPWATCH="$WORK/bin/rq1mapwatch"
 if [[ "$MODE" == cplane || "$MODE" == builtin-idle || "$MODE" == composition-wasm ]]; then
-    cp --reflink=auto -- "$WASM" "$WORK/bin/plugin.wasm"
+    snapshot_executable "$WASM" "$WORK/bin/plugin.wasm"
     WASM="$WORK/bin/plugin.wasm"
 fi
 export LADDER LOAD_RATE LOAD_BURST LOAD_PREFIXES LOAD_SECONDS LOAD_LOG_UPDATES RELAY_BATCH RELAY_BATCH_WINDOW MAPWATCH_INTERVAL CRITERIA_REF
