@@ -539,6 +539,12 @@ class ListingTests(unittest.TestCase):
         cycle = iter([b, a])
         got = check.compare_listings(lambda: a, lambda: next(cycle), lambda: a)
         self.assertEqual((got["equal"], got["attempts"]), (True, 2))
+        # A source that keeps differing is caught even while another one
+        # flickers.
+        c = [("headend_v4", 0, "10.0.2.0/24", "m", "s", "d", ("z",), 0)]
+        flicker = iter([a, c] * 5)
+        with self.assertRaisesRegex(ValueError, "rq1mapwatch differs"):
+            check.compare_listings(lambda: a, lambda: b, lambda: next(flicker))
         # An arm still applying moves the tables between the reads: unstable,
         # not a difference, even when the CLI saw another state.
         moving = iter([a, b] * 10)

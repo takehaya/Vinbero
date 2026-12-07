@@ -256,32 +256,32 @@ def compare_listings(read_rpc, read_maps, read_cli=None, attempts=5):
     when read_cli is given, while the tables stand still: the RPC is read
     before and after the map snapshot and the CLI listing. Equal RPC reads
     can still bracket a change and its reversal, so a difference is an
-    instrument failure only when two consecutive windows see the same one
-    over the same state; a state that keeps moving, as when an arm has not
-    converged, is reported as unstable."""
-    seen = None
+    instrument failure only when two consecutive windows see the same one,
+    from the same source over the same state; a state that keeps moving, as
+    when an arm has not converged, is reported as unstable."""
+    seen = {}
     for attempt in range(1, attempts + 1):
         before = read_rpc()
         maps = read_maps()
         cli = read_cli() if read_cli else None
         after = read_rpc()
         if before != after:
-            seen = None
+            seen = {}
             time.sleep(0.2)
             continue
-        diffs = [(name, listing) for name, listing in (("rq1mapwatch", maps), ("the vinbero CLI", cli))
-                 if listing is not None and listing != before]
+        diffs = {name: listing for name, listing in (("rq1mapwatch", maps), ("the vinbero CLI", cli))
+                 if listing is not None and listing != before}
         if not diffs:
             result = {"equal": True, "entries": len(before), "attempts": attempt}
             if read_cli:
                 result["cli_equal"] = True
             return result
-        if seen == (before, diffs):
-            name, listing = diffs[0]
-            only_rpc = sorted(set(before) - set(listing))
-            only_other = sorted(set(listing) - set(before))
-            raise ValueError(f"{name} differs from the RPC listing: rpc-only {only_rpc[:3]} other-only {only_other[:3]}")
-        seen = (before, diffs)
+        for name, listing in diffs.items():
+            if seen.get(name) == (before, listing):
+                only_rpc = sorted(set(before) - set(listing))
+                only_other = sorted(set(listing) - set(before))
+                raise ValueError(f"{name} differs from the RPC listing: rpc-only {only_rpc[:3]} other-only {only_other[:3]}")
+        seen = {name: (before, listing) for name, listing in diffs.items()}
         time.sleep(0.2)
     return {"equal": None, "unstable": True, "attempts": attempts}
 
