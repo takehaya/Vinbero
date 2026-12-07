@@ -335,7 +335,9 @@ rule; `ladder-thresholds.example.json` shows the format with example values:
   without load updates. `sentinel_latency_max_us` is required, since it is what
   fails a cell whose sentinel move never took effect, and must stay below the
   1 s move interval, the range in which a move's latency belongs to its own
-  advertisement. The limits may name `sentinel_latency_max_us`,
+  advertisement. `final_ok: true` is required in `cell` and `burst.cell`,
+  since it is what fails a cell whose arm never converged. The limits may
+  name `sentinel_latency_max_us`,
   `sentinel_lost`, `old_after_first_new`, `other_endpoint`, `drain_us`,
   `burst_us`, `final_ok` and `initial_ok`; `sentinel_misdelivered` and the CPU
   cost are reported only.

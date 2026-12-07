@@ -534,6 +534,11 @@ class ListingTests(unittest.TestCase):
         self.assertNotIn("cli_equal", check.compare_listings(lambda: a, lambda: a))
         with self.assertRaisesRegex(ValueError, "CLI differs"):
             check.compare_listings(lambda: a, lambda: a, lambda: b)
+        # A change and its reversal between equal RPC reads is retried, not
+        # reported as a difference.
+        cycle = iter([b, a])
+        got = check.compare_listings(lambda: a, lambda: next(cycle), lambda: a)
+        self.assertEqual((got["equal"], got["attempts"]), (True, 2))
         # An arm still applying moves the tables between the reads: unstable,
         # not a difference, even when the CLI saw another state.
         moving = iter([a, b] * 10)
