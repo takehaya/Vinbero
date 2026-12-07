@@ -105,6 +105,13 @@ jobs:
           make -C sdk/examples/plugin-custom-cdplane-behavior BPF_CLANG=clang-18
           VINBERO_CPLANE_PARITY=1 go test -race -run '^TestCDplaneMalformedConfigPreservesRunningInstance$' ./pkg/cplane
 
+      # pkg/bpf's TestPluginSlotEquivalence compares these plugins with the
+      # built-in programs, and skips when their objects are missing.
+      - name: Build the plugin slot fixtures
+        run: |
+          make -C sdk/examples/plugin-end BPF_CLANG=clang-18
+          make -C sdk/examples/plugin-h-encaps BPF_CLANG=clang-18
+
       - name: Test EVPN controller with anonymous owned BPF maps
         run: go test -exec "sudo env VINBERO_CPLANE_PARITY=1 VINBERO_CPLANE_EVPN_BPF=1" -race -timeout 35m -run '^TestEVPNControllerOwnedBPFMaps$' ./pkg/cplane
 

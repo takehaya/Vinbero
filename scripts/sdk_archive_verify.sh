@@ -82,7 +82,7 @@ fi
 #    MAKEFILE_PLUGIN points at the template shipped inside the tarball so the
 #    in-tree relative include (../../c/Makefile.plugin) is bypassed.
 EXAMPLES_SRC="${EXAMPLES_SRC:-$ROOT/sdk/examples}"
-for ex in plugin-counter simple-acl plugin-counter-l2 plugin-custom-sh plugin-custom-cdplane-behavior; do
+for ex in plugin-counter simple-acl plugin-counter-l2 plugin-custom-sh plugin-custom-cdplane-behavior plugin-end plugin-h-encaps; do
   exdir="$WORK/examples/$ex"
   mkdir -p "$exdir"
   cp "$EXAMPLES_SRC/$ex/Makefile" "$EXAMPLES_SRC/$ex/plugin.c" "$exdir/"
@@ -118,5 +118,11 @@ fi
 "$VBCTL" plugin validate \
   --prog "$WORK/examples/plugin-custom-cdplane-behavior/plugin.o" \
   --program plugin_custom_cdplane_behavior
+"$VBCTL" plugin validate \
+  --prog "$WORK/examples/plugin-end/plugin.o" \
+  --program plugin_end
+"$VBCTL" plugin validate \
+  --prog "$WORK/examples/plugin-h-encaps/plugin.o" \
+  --program plugin_h_encaps
 
 echo "[verify] OK"

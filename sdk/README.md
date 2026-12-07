@@ -209,6 +209,11 @@ layout (it is decoded from the on-wire raw bytes via
   (`vinbero_ipv6_prefix_t`), three-router E2E demo
 - `examples/simple-acl/` - IPv6 source ACL via hash map,
   `CALL_WITH_CONST_L3` helper demo (build + validate only)
+- `examples/plugin-end/` - SRv6 End written as an endpoint plugin, with the
+  packet rewritten in a subprogram; compared with the built-in End by
+  `pkg/bpf/plugin_slot_bench_test.go`
+- `examples/plugin-h-encaps/` - SRv6 H.Encaps of IPv4 written as a
+  headend_v4 plugin; compared with the built-in H.Encaps by the same test
 
 ## Observability
 
