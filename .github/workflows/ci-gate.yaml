@@ -1,0 +1,75 @@
+---
+# Reusable gate that decides whether a push run should do any work.
+#
+# A push to a branch that has an open pull request in this repository is
+# already covered by that pull request's run, so the gate outputs
+# run=false. The exception is a pull request with a merge conflict:
+# GitHub starts no pull_request run for it, so the push run does the work.
+# For pull request events, pushes to main, tag pushes and manual runs the
+# gate job is skipped and `run` is empty; callers treat anything but
+# 'false' as "run".
+name: CI gate
+
+on:
+  workflow_call:
+    outputs:
+      run:
+        description: "'false' when an open pull request covers this push, otherwise 'true' or empty"
+        value: ${{ jobs.decide.outputs.run }}
+
+jobs:
+  decide:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Look for an open pull request from this branch
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Prints "<open PRs> <conflicting> <mergeability unknown>", counting
+          # only pull requests whose head is this repository's branch (a fork
+          # can use the same branch name).
+          lookup() {
+            gh pr list --repo "$REPO" --head "$BRANCH" --state open \
+              --json isCrossRepository,mergeable \
+              --jq '[.[] | select(.isCrossRepository | not)]
+                | "\(length) \(map(select(.mergeable == "CONFLICTING")) | length) \(map(select(.mergeable == "UNKNOWN")) | length)"'
+          }
+          # GitHub computes mergeability after a push; wait up to a minute for
+          # it. Any lookup failure, or no answer in time, runs the workflow.
+          run=true
+          reason="mergeability of the pull request is still unknown"
+          for _ in 1 2 3 4 5 6; do
+            if ! counts="$(lookup)"; then
+              reason="could not list pull requests"
+              echo "::warning::Could not list pull requests for ${BRANCH}."
+              break
+            fi
+            read -r open conflicting unknown <<<"$counts"
+            if [[ "$open" -eq 0 ]]; then
+              reason="no open pull request"
+              break
+            fi
+            if [[ "$conflicting" -gt 0 ]]; then
+              reason="its pull request has a merge conflict, so no pull_request run starts"
+              break
+            fi
+            if [[ "$unknown" -eq 0 ]]; then
+              run=false
+              reason="its open pull request's run covers this push"
+              break
+            fi
+            sleep 10
+          done
+          echo "${BRANCH}: ${reason}; run=${run}."
+          echo "run=${run}" >> "$GITHUB_OUTPUT"

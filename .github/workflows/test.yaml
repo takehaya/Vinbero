@@ -14,6 +14,7 @@ on:
       - 'pkg/**'
       - 'cmd/**'
       - '.github/workflows/test.yaml'
+      - '.github/workflows/ci-gate.yaml'
   pull_request:
     paths:
       - 'go.*'
@@ -26,10 +27,27 @@ on:
       - 'pkg/**'
       - 'cmd/**'
       - '.github/workflows/test.yaml'
+      - '.github/workflows/ci-gate.yaml'
+
+concurrency:
+  # A newer push to a pull request, or to a branch other than main, cancels
+  # the older run still in progress. Runs on main and manual runs get a
+  # group of their own (the run ID) and are never cancelled.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref != 'refs/heads/main' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Skips the run for a push to a branch with an open pull request: the
+  # pull_request run tests that head. See ci-gate.yaml.
+  gate:
+    uses: ./.github/workflows/ci-gate.yaml
+    permissions:
+      pull-requests: read
+
   build:
     name: Build
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -71,6 +89,9 @@ jobs:
     name: Unit Test
     runs-on: ubuntu-24.04
     needs: build
+    # An explicit condition: the implicit success() also checks the
+    # skipped gate job behind build and would skip this job.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     permissions:
       contents: read
     steps:
@@ -158,6 +179,9 @@ jobs:
     name: Unit Test (cplane harness)
     runs-on: ubuntu-24.04
     needs: build
+    # An explicit condition: the implicit success() also checks the
+    # skipped gate job behind build and would skip this job.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     permissions:
       contents: read
     steps:
@@ -180,6 +204,9 @@ jobs:
     name: SDK Archive Verify
     runs-on: ubuntu-24.04
     needs: build
+    # An explicit condition: the implicit success() also checks the
+    # skipped gate job behind build and would skip this job.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     permissions:
       contents: read
     steps:
@@ -203,6 +230,8 @@ jobs:
 
   cplane-plugin-artifacts:
     name: Control-plane Plugin Artifacts
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -256,6 +285,9 @@ jobs:
     name: Integration Test - ${{ matrix.example }}${{ matrix.bum_mode != 'tc' && format(' (bum_mode {0})', matrix.bum_mode) || '' }}
     runs-on: ubuntu-24.04
     needs: build
+    # An explicit condition: the implicit success() also checks the
+    # skipped gate job behind build and would skip this job.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     permissions:
       contents: read
     strategy:
