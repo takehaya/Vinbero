@@ -65,7 +65,7 @@ func TestSweepOwnMaps(t *testing.T) {
 	if r.readMethod() != "batch" {
 		t.Logf("kernel refused batch lookups; read_method=%s", r.readMethod())
 	}
-	r.v4.batch, r.v6.batch, r.grp.batch, r.path.batch = false, false, false, false
+	r.v4.batch, r.v6.batch, r.grp.batch, r.path.batch, r.lv.batch = false, false, false, false, false
 	began = time.Now()
 	iterated, err := sweep(r)
 	if err != nil {
@@ -79,7 +79,7 @@ func TestSweepOwnMaps(t *testing.T) {
 	for _, e := range batched {
 		if e.GroupID != 0 {
 			groups++
-			if got := e.forwarding(); len(got) != 1 || got[0][0] != "fd00:b::100" {
+			if got := e.Forwarding; len(got) != 1 || got[0][0] != "fd00:b::100" {
 				t.Fatalf("group %d not resolved: %+v", e.GroupID, e)
 			}
 		}
@@ -103,6 +103,7 @@ func createMaps(t *testing.T) map[string]*ebpf.Map {
 		{Name: mapHeadendV6, Type: ebpf.LPMTrie, KeySize: uint32(binary.Size(bpf.HeadendV6Key{})), ValueSize: entrySize, MaxEntries: 1024, Flags: 1},
 		{Name: mapEcmpGroup, Type: ebpf.Hash, KeySize: 4, ValueSize: uint32(binary.Size(bpf.EcmpGroupInfo{})), MaxEntries: 4096},
 		{Name: mapEcmpPath, Type: ebpf.Hash, KeySize: uint32(binary.Size(bpf.EcmpPathKey{})), ValueSize: entrySize, MaxEntries: 32768},
+		{Name: mapEcmpLive, Type: ebpf.Hash, KeySize: 4, ValueSize: 8, MaxEntries: 4096},
 	}
 	maps := make(map[string]*ebpf.Map)
 	for _, s := range specs {

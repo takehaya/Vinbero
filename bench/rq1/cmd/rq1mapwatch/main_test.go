@@ -5,11 +5,13 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
@@ -19,6 +21,7 @@ type fakeReader struct {
 	v6  map[bpf.HeadendV6Key]bpf.HeadendEntry
 	grp map[uint32]bpf.EcmpGroupInfo
 	pth map[bpf.EcmpPathKey]bpf.HeadendEntry
+	lv  map[uint32]uint64
 	// repeat returns every v4 key twice, as a restarted LPM walk can.
 	repeat     bool
 	groupReads int
@@ -51,6 +54,13 @@ func (f *fakeReader) groups(fn func(*uint32, *bpf.EcmpGroupInfo)) error {
 
 func (f *fakeReader) paths(fn func(*bpf.EcmpPathKey, *bpf.HeadendEntry)) error {
 	for k, v := range f.pth {
+		fn(&k, &v)
+	}
+	return nil
+}
+
+func (f *fakeReader) live(fn func(*uint32, *uint64)) error {
+	for k, v := range f.lv {
 		fn(&k, &v)
 	}
 	return nil
@@ -124,14 +134,15 @@ func TestSweepDecodesBothTablesAndResolvesGroups(t *testing.T) {
 		t.Fatalf("order or duplicates: %v", keys)
 	}
 	g := entries[0]
-	if g.GroupID != 7 || g.GroupMissing || !g.GroupIncomplete || len(g.Paths) != 1 || g.Paths[0].Weight != 1 ||
-		!slices.Equal(g.Paths[0].Segments, []string{"fd00:b::100"}) {
+	if g.GroupID != 7 || g.GroupMissing || len(g.Paths) != 2 || g.Paths[0].Weight != 1 || g.Paths[1].Weight != 3 ||
+		!slices.Equal(g.Paths[0].Segments, []string{"fd00:b::100"}) || !g.Paths[1].Missing || !g.Paths[0].Live || g.LiveBitmap != nil {
 		t.Fatalf("group not resolved: %+v", g)
 	}
-	if got := g.forwarding(); len(got) != 1 || got[0][0] != "fd00:b::100" {
-		t.Fatalf("a group's members, not the trigger, forward: %v", got)
+	// Member 1 is selected but absent, so its share falls back to the trigger.
+	if !sameForwarding(g.Forwarding, [][]string{{"fd00:b::100"}, {"fd00:a::100"}}) {
+		t.Fatalf("forwarding %v", g.Forwarding)
 	}
-	if d := entries[2]; !d.GroupMissing || d.forwarding()[0][0] != "fd00:a::100" {
+	if d := entries[2]; !d.GroupMissing || !sameForwarding(d.Forwarding, [][]string{{"fd00:a::100"}}) {
 		t.Fatalf("a missing group falls back to the trigger: %+v", d)
 	}
 	plain := entries[1]
@@ -235,11 +246,81 @@ func TestMatchTimeIsWhenTheLastExpectedValueAppeared(t *testing.T) {
 	}
 }
 
-func TestMatchUsesGroupMembers(t *testing.T) {
+func member(index uint32, weight uint16, live bool, sid string) Path {
+	return Path{Index: index, Weight: weight, Live: live, Segments: []string{sid}}
+}
+
+// forwarding mirrors ecmp_select_path and ecmp_resolve_headend.
+func TestForwardingFollowsTheDataPlaneSelection(t *testing.T) {
+	a, b, c := "fd00:a::100", "fd00:b::100", "fd00:c::100"
+	group := func(paths ...Path) Entry {
+		e := entry("10.0.2.0/24", a)
+		e.GroupID = 4
+		e.Paths = paths
+		return e
+	}
+	for _, tc := range []struct {
+		name string
+		e    Entry
+		want [][]string
+	}{
+		{"no group", entry("10.0.2.0/24", a), [][]string{{a}}},
+		{"one member", group(member(0, 1, true, b)), [][]string{{b}}},
+		{"dead member is skipped", group(member(0, 1, false, b), member(1, 1, true, c)), [][]string{{c}}},
+		{"all dead fails open", group(member(0, 1, false, b), member(1, 1, false, c)), [][]string{{b}, {c}}},
+		{"zero weight is never selected", group(member(0, 0, true, b), member(1, 2, true, c)), [][]string{{c}}},
+		{"no weight falls back to the trigger", group(member(0, 0, true, b)), [][]string{{a}}},
+		{"same segments on two members", group(member(0, 1, true, b), member(1, 1, true, b)), [][]string{{b}}},
+		{"absent member falls back", group(Path{Index: 0, Weight: 1, Live: true, Missing: true}), [][]string{{a}}},
+	} {
+		if got := tc.e.forwarding(); !sameForwarding(got, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	empty := group(Path{Index: 0, Weight: 1, Live: true, Missing: true})
+	empty.Segments = nil
+	if got := empty.forwarding(); len(got) != 0 {
+		t.Fatalf("a fallback without segments drops: %v", got)
+	}
+	missing := entry("10.0.2.0/24", a)
+	missing.GroupID, missing.GroupMissing = 4, true
+	if got := missing.forwarding(); !sameForwarding(got, [][]string{{a}}) {
+		t.Fatalf("missing group: %v", got)
+	}
+}
+
+func TestSweepReadsLiveness(t *testing.T) {
+	g := encap(t, "fd00:100::", "fd00:a::100")
+	g.GroupId = 5
+	bad := encap(t, "fd00:100::", "fd00:a::100")
+	bad.GroupId = 6
+	r := &fakeReader{
+		v4:  map[bpf.HeadendV4Key]bpf.HeadendEntry{v4key(t, 0, "10.0.2.0/24"): g, v4key(t, 0, "10.0.3.0/24"): bad},
+		grp: map[uint32]bpf.EcmpGroupInfo{5: {NumPaths: 2, Weight: [8]uint16{1, 1}}, 6: {NumPaths: 9}},
+		pth: map[bpf.EcmpPathKey]bpf.HeadendEntry{
+			{GroupId: 5, PathIndex: 0}: encap(t, "fd00:100::", "fd00:b::100"),
+			{GroupId: 5, PathIndex: 1}: encap(t, "fd00:100::", "fd00:c::100"),
+		},
+		lv: map[uint32]uint64{5: 0b10},
+	}
+	entries, err := sweep(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := entries[0]; e.LiveBitmap == nil || *e.LiveBitmap != 2 || e.Paths[0].Live || !e.Paths[1].Live ||
+		!sameForwarding(e.Forwarding, [][]string{{"fd00:c::100"}}) {
+		t.Fatalf("liveness: %+v", e)
+	}
+	if e := entries[1]; !e.GroupMissing || len(e.Paths) != 0 {
+		t.Fatalf("a path count above 8 makes the group unusable: %+v", e)
+	}
+}
+
+func TestMatchUsesForwarding(t *testing.T) {
 	tr := newTracker()
 	g := entry("10.0.2.0/24", "fd00:a::100")
 	g.GroupID = 4
-	g.Paths = []Path{{Weight: 1, Segments: []string{"fd00:b::100"}}}
+	g.Paths = []Path{member(0, 1, true, "fd00:b::100")}
 	tr.update([]Entry{g}, stamp(1))
 	if ok, _, _, _ := tr.match(expect("subset", 0, want("10.0.2.0/24", "fd00:a::100")), 10); ok {
 		t.Fatal("the trigger's fallback segments matched while the group forwards elsewhere")
@@ -247,10 +328,22 @@ func TestMatchUsesGroupMembers(t *testing.T) {
 	if ok, _, _, _ := tr.match(expect("subset", 0, want("10.0.2.0/24", "fd00:b::100")), 10); !ok {
 		t.Fatal("the group member did not match")
 	}
-	g.Paths = append(g.Paths, Path{Weight: 1, Segments: []string{"fd00:b::100"}})
+	g.Paths = []Path{member(0, 1, true, "fd00:b::100"), member(1, 1, true, "fd00:c::100")}
 	tr.update([]Entry{g}, stamp(2))
 	if ok, _, _, _ := tr.match(expect("subset", 0, want("10.0.2.0/24", "fd00:b::100")), 10); ok {
-		t.Fatal("a two-member group matched a single expected path")
+		t.Fatal("a group spreading over two segment lists matched one")
+	}
+	// A change that keeps the forwarding (a weight, the source, the mode)
+	// is logged but does not move the match time.
+	g.Paths = []Path{member(0, 1, true, "fd00:b::100")}
+	tr.update([]Entry{g}, stamp(3))
+	g.Paths = []Path{member(0, 7, true, "fd00:b::100")}
+	g.Src = "fd00:101::"
+	if changes := tr.update([]Entry{g}, stamp(4)); len(changes) != 1 {
+		t.Fatalf("the weight and source change must be logged: %+v", changes)
+	}
+	if ok, at, _, _ := tr.match(expect("subset", 0, want("10.0.2.0/24", "fd00:b::100")), 10); !ok || at.Sweep != 3 {
+		t.Fatalf("match time moved with a non-forwarding change: ok=%v at=%+v", ok, at)
 	}
 }
 
@@ -308,17 +401,21 @@ func TestChangeRecordIsFlat(t *testing.T) {
 }
 
 func TestEntryEqualCoversEveryField(t *testing.T) {
-	base := entry("10.1.0.1/32", "fd00:a::100")
-	base.Paths = []Path{{Weight: 1, Segments: []string{"fd00:b::100"}}}
-	same := base
-	if !base.equal(&same) {
+	fresh := func() Entry {
+		e := entry("10.1.0.1/32", "fd00:a::100")
+		e.Paths = []Path{member(0, 1, true, "fd00:b::100")}
+		bitmap := uint64(1)
+		e.LiveBitmap = &bitmap
+		e.Forwarding = [][]string{{"fd00:b::100"}}
+		return e
+	}
+	base := fresh()
+	if same := fresh(); !base.equal(&same) {
 		t.Fatal("identical entries differ")
 	}
-	v := reflect.ValueOf(&same).Elem()
-	for i := 0; i < v.NumField(); i++ {
-		changed := base
-		changed.Segments = slices.Clone(base.Segments)
-		changed.Paths = []Path{{Weight: 1, Segments: []string{"fd00:b::100"}}}
+	typ := reflect.TypeOf(base)
+	for i := 0; i < typ.NumField(); i++ {
+		changed := fresh()
 		f := reflect.ValueOf(&changed).Elem().Field(i)
 		switch f.Kind() {
 		case reflect.String:
@@ -329,16 +426,92 @@ func TestEntryEqualCoversEveryField(t *testing.T) {
 			f.SetBool(!f.Bool())
 		case reflect.Slice:
 			f.Set(reflect.Append(f, f.Index(0)))
+		case reflect.Pointer:
+			other := *base.LiveBitmap + 1
+			f.Set(reflect.ValueOf(&other))
 		default:
-			t.Fatalf("field %s of kind %s is not covered by this test", v.Type().Field(i).Name, f.Kind())
+			t.Fatalf("field %s of kind %s is not covered by this test", typ.Field(i).Name, f.Kind())
 		}
 		if base.equal(&changed) {
-			t.Fatalf("a change of %s is not detected", v.Type().Field(i).Name)
+			t.Fatalf("a change of %s is not detected", typ.Field(i).Name)
 		}
 	}
-	changed := base
-	changed.Paths = []Path{{Weight: 2, Segments: []string{"fd00:b::100"}}}
+	for name, edit := range map[string]func(*Path){
+		"index": func(p *Path) { p.Index++ }, "weight": func(p *Path) { p.Weight++ }, "live": func(p *Path) { p.Live = !p.Live },
+		"missing": func(p *Path) { p.Missing = !p.Missing }, "segments": func(p *Path) { p.Segments = []string{"fd00:c::100"} },
+	} {
+		changed := fresh()
+		edit(&changed.Paths[0])
+		if base.equal(&changed) {
+			t.Fatalf("a member %s change is not detected", name)
+		}
+	}
+	changed := fresh()
+	changed.LiveBitmap = nil
 	if base.equal(&changed) {
-		t.Fatal("a member weight change is not detected")
+		t.Fatal("removing the liveness entry is not detected")
+	}
+}
+
+// A producer that does not rename its file into place exposes a truncated
+// document for a moment; that must not end the run unless it persists.
+func TestPartialExpectationIsRetried(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "expected.json")
+	w := &watcher{cfg: watchConfig{expected: path}}
+	if err := w.loadExpected(); err != nil || w.exp != nil {
+		t.Fatalf("absent file: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"entries":[{"table":"headend_v4",`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.loadExpected(); err != nil || w.exp != nil {
+		t.Fatalf("a truncated file must be retried: %v", err)
+	}
+	w.badSince -= 2 * partialGrace.Nanoseconds()
+	if err := w.loadExpected(); err == nil {
+		t.Fatal("a file that stays truncated must end the run")
+	}
+	w.badSince = 0
+	if err := os.WriteFile(path, []byte(`{"match":"most","entries":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.loadExpected(); err == nil {
+		t.Fatal("a complete but invalid expectation must end the run at once")
+	}
+	if err := os.WriteFile(path, []byte(`{"entries":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.loadExpected(); err != nil || w.exp == nil {
+		t.Fatalf("valid file: %v", err)
+	}
+}
+
+func TestWatchProcessSeesExit(t *testing.T) {
+	child := exec.Command("sleep", "30")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited, release, err := watchProcess(child.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if gone, err := exited(); gone || err != nil {
+		t.Fatalf("running child reported gone=%v err=%v", gone, err)
+	}
+	_ = child.Process.Kill()
+	_ = child.Wait()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if gone, err := exited(); err != nil || gone {
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("exit not seen")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

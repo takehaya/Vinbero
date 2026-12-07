@@ -21,6 +21,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -128,6 +129,8 @@ type record struct {
 type watcher struct {
 	cfg      watchConfig
 	reader   *mapReader
+	exited   func() (bool, error)
+	badSince int64 // mono time the expected file was first unreadable JSON
 	tracker  *tracker
 	log      *bufio.Writer
 	enc      *json.Encoder
@@ -182,6 +185,12 @@ func runWatch(ctx context.Context, args []string, waitMode bool) (bool, error) {
 	}
 	defer r.Close()
 	w.reader = r
+	exited, release, err := watchProcess(c.pid)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	w.exited = exited
 	err = w.run(ctx)
 	w.writeStop(err)
 	return w.matched, errors.Join(err, w.flush())
@@ -251,8 +260,8 @@ func (w *watcher) run(ctx context.Context) error {
 		if err := w.flush(); err != nil {
 			return err
 		}
-		if err := unix.Kill(w.cfg.pid, 0); errors.Is(err, unix.ESRCH) {
-			return fmt.Errorf("vinberod %d exited; its maps are no longer current", w.cfg.pid)
+		if gone, err := w.exited(); err != nil || gone {
+			return errors.Join(err, fmt.Errorf("vinberod %d exited; its maps are no longer current", w.cfg.pid))
 		}
 		done, err := w.control(err == nil)
 		if err != nil || done {
@@ -299,14 +308,7 @@ func (w *watcher) sweepOnce(prevStart int64) (Stamp, error) {
 // returns true when the run should end.
 func (w *watcher) control(sweepOK bool) (bool, error) {
 	if w.cfg.expected != "" && w.exp == nil {
-		exp, err := loadExpectation(w.cfg.expected)
-		switch {
-		case err == nil:
-			w.exp = exp
-			w.loaded, w.loadMono = clock()
-			w.write(map[string]any{"kind": "expected", "unix_ns": w.loaded, "entries": len(*exp.Entries), "match": exp.Match,
-				"reference_unix_ns": exp.ReferenceUnixNS})
-		case !errors.Is(err, os.ErrNotExist):
+		if err := w.loadExpected(); err != nil {
 			return true, err
 		}
 	}
@@ -326,6 +328,56 @@ func (w *watcher) control(sweepOK bool) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// partialGrace is how long an expected file may stay unparsable JSON, as a
+// file still being written by a producer that does not rename it into place.
+const partialGrace = time.Second
+
+func (w *watcher) loadExpected() error {
+	exp, err := loadExpectation(w.cfg.expected)
+	var syntax *json.SyntaxError
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case errors.As(err, &syntax) || errors.Is(err, io.ErrUnexpectedEOF):
+		_, mono := clock()
+		if w.badSince == 0 {
+			w.badSince = mono
+		}
+		if mono-w.badSince < partialGrace.Nanoseconds() {
+			return nil
+		}
+		return err
+	case err != nil:
+		return err
+	}
+	w.exp = exp
+	w.loaded, w.loadMono = clock()
+	w.write(map[string]any{"kind": "expected", "unix_ns": w.loaded, "entries": len(*exp.Entries), "match": exp.Match,
+		"reference_unix_ns": exp.ReferenceUnixNS})
+	return nil
+}
+
+// watchProcess reports whether pid has exited. A pidfd survives PID reuse;
+// kernels without pidfd_open fall back to signal 0.
+func watchProcess(pid int) (func() (bool, error), func(), error) {
+	fd, err := unix.PidfdOpen(pid, 0)
+	if errors.Is(err, unix.ENOSYS) {
+		return func() (bool, error) { return errors.Is(unix.Kill(pid, 0), unix.ESRCH), nil }, func() {}, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("watch vinberod %d: %w", pid, err)
+	}
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	exited := func() (bool, error) {
+		n, err := unix.Poll(poll, 0)
+		if errors.Is(err, unix.EINTR) {
+			return false, nil
+		}
+		return n > 0, err
+	}
+	return exited, func() { _ = unix.Close(fd) }, nil
 }
 
 func (w *watcher) resolve() error {

@@ -169,8 +169,13 @@ It needs root.
 It reads `headend_v4_map` and `headend_v6_map` of every VRF; the MUP downlink
 entries that a composition plugin builds from ST1 and ISD routes live there
 too. The MUP uplink tables are not read. An entry that references an ECMP
-group is reported with the group's members (`paths`), which are what the data
-plane forwards to; the trigger's own segments are then only the fallback.
+group is reported with the group's member slots (`paths`, from
+`ecmp_group_map` and `ecmp_path_map`) and its liveness bitmap
+(`ecmp_live_map`). `forwarding` lists the distinct segment lists the data
+plane can use for the entry, following its path selection: live members with
+a nonzero weight, every member with a nonzero weight when none is live, and
+the trigger's own segments when the group is missing or unusable, has no
+weight, or a selected member slot is empty.
 
 ```sh
 sudo out/bench/rq1mapwatch snapshot -pid "$daemon_pid"
@@ -204,18 +209,21 @@ The expected set is a JSON file that may appear while `watch` runs:
 ```
 
 `entries` is required, so a file without it cannot match by accident; other
-fields are ignored. An entry matches when it forwards along exactly that one
-segment list: the trigger's segments, or the single member of the group it
-references. `subset` ignores keys that are not listed; `exact` also requires
-them to be absent. Once every entry matches, the result names the first sweep
-from which the tables have matched without interruption, even when the file
-arrived later than that. `drain_ns` is that sweep's end minus
+fields are ignored. Write the file with a rename; one that does not parse is
+retried for a second before the run fails. An entry matches when its
+`forwarding` is exactly that one segment list; the other fields of the entry
+are not compared. `subset` ignores keys that are not listed; `exact` also
+requires them to be absent. Once every entry matches, the result names the
+first sweep from which the tables have matched without interruption, even when
+the file arrived later than that. A change to a field other than the
+forwarding is logged but does not move that sweep. `drain_ns` is that sweep's end minus
 `reference_unix_ns`, an upper bound; `drain_lower_ns` uses the start of the
 previous sweep instead. A set that has not matched within `-match-timeout`
 (`-timeout` for `wait`) of being loaded is reported with `matched: false`, the
 number of mismatched keys and a sample of them. `wait` exits 3 in that case.
 
-The observer stops with an error when the daemon exits, because the handles it
+The observer stops with an error when the daemon exits (watched through a
+pidfd, so a reused PID is not mistaken for the daemon), because the handles it
 holds would keep showing the last state of maps nobody writes any more. The
 handles bypass the daemon's owner bookkeeping; `rq1mapwatch` never writes.
 

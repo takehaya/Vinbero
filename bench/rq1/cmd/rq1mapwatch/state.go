@@ -24,8 +24,12 @@ type Stamp struct {
 }
 
 type observed struct {
-	entry Entry
-	since Stamp // the sweep that first saw this value
+	entry      Entry
+	forwarding [][]string
+	// since is the sweep that first saw this forwarding. Changes to other
+	// fields are logged but do not move it, because matching compares
+	// forwarding only.
+	since Stamp
 }
 
 // Change is one difference between consecutive sweeps.
@@ -35,16 +39,16 @@ type Change struct {
 	Entry *Entry `json:"entry,omitempty"`
 }
 
-// tracker keeps the latest sweep and, per key, when its current value (or
-// its absence) was first observed.
+// tracker keeps the latest sweep, when each key's current forwarding was
+// first observed, and the latest sweep that removed any key.
 type tracker struct {
-	current map[Key]*observed
-	removed map[Key]Stamp // absent keys that were present earlier
-	first   *Stamp
+	current     map[Key]*observed
+	lastRemoval *Stamp
+	first       *Stamp
 }
 
 func newTracker() *tracker {
-	return &tracker{current: make(map[Key]*observed), removed: make(map[Key]Stamp)}
+	return &tracker{current: make(map[Key]*observed)}
 }
 
 // update applies one sweep and returns what changed, in key order.
@@ -59,17 +63,22 @@ func (t *tracker) update(entries []Entry, at Stamp) []Change {
 		e := entries[i]
 		k := e.key()
 		seen[k] = true
-		if old, ok := t.current[k]; ok && old.entry.equal(&e) {
+		old, ok := t.current[k]
+		if ok && old.entry.equal(&e) {
 			continue
 		}
-		t.current[k] = &observed{entry: e, since: at}
-		delete(t.removed, k)
-		changes = append(changes, Change{Op: "set", Key: k, Entry: &t.current[k].entry})
+		next := &observed{entry: e, forwarding: e.forwarding(), since: at}
+		if ok && sameForwarding(old.forwarding, next.forwarding) {
+			next.since = old.since
+		}
+		t.current[k] = next
+		changes = append(changes, Change{Op: "set", Key: k, Entry: &next.entry})
 	}
 	for k := range t.current {
 		if !seen[k] {
 			delete(t.current, k)
-			t.removed[k] = at
+			removed := at
+			t.lastRemoval = &removed
 			changes = append(changes, Change{Op: "del", Key: k})
 		}
 	}
@@ -97,8 +106,8 @@ type Expectation struct {
 	Entries *[]ExpectedEntry `json:"entries"`
 }
 
-// ExpectedEntry is one key and the segment list it must forward with: the
-// trigger's own segments, or the single member of the group it references.
+// ExpectedEntry is one key and the single segment list all of its traffic
+// must take (see Entry.forwarding). Other fields are not compared.
 type ExpectedEntry struct {
 	Table    string   `json:"table"`
 	VRF      uint32   `json:"vrf"`
@@ -147,8 +156,10 @@ type Mismatch struct {
 
 // match compares the latest sweep with the expectation. When it matches, at
 // is the first sweep from which it has matched without interruption: the
-// latest sweep that set an expected key to its current value or, for exact
-// matching, removed a key that is not expected.
+// latest sweep that gave an expected key its current forwarding or, for
+// exact matching, removed any key. A removed key that is expected again
+// was re-added after its removal, and one that is not expected and still
+// present prevents the match, so the latest removal of any key is exact.
 func (t *tracker) match(e *Expectation, limit int) (ok bool, at Stamp, mismatches int, sample []Mismatch) {
 	if t.first != nil {
 		at = *t.first
@@ -168,7 +179,7 @@ func (t *tracker) match(e *Expectation, limit int) (ok bool, at Stamp, mismatche
 			note(Mismatch{Key: k, Want: x.Segments})
 			continue
 		}
-		got := cur.entry.forwarding()
+		got := cur.forwarding
 		if len(got) != 1 || !slices.Equal(got[0], x.Segments) {
 			note(Mismatch{Key: k, Want: x.Segments, Got: got})
 			continue
@@ -178,13 +189,11 @@ func (t *tracker) match(e *Expectation, limit int) (ok bool, at Stamp, mismatche
 	if e.Match == "exact" {
 		for k, cur := range t.current {
 			if !expected[k] {
-				note(Mismatch{Key: k, Got: cur.entry.forwarding()})
+				note(Mismatch{Key: k, Got: cur.forwarding})
 			}
 		}
-		for k, removedAt := range t.removed {
-			if !expected[k] {
-				at = later(at, removedAt)
-			}
+		if t.lastRemoval != nil {
+			at = later(at, *t.lastRemoval)
 		}
 	}
 	slices.SortFunc(sample, func(a, b Mismatch) int {

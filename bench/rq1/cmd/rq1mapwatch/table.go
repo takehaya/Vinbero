@@ -25,6 +25,7 @@ const (
 	mapHeadendV6 = "headend_v6_map"
 	mapEcmpGroup = "ecmp_group_map"
 	mapEcmpPath  = "ecmp_path_map"
+	mapEcmpLive  = "ecmp_live_map"
 
 	// headendKeyVRFBits matches HEADEND_KEY_VRF_BITS: the vrf_id field at
 	// the front of the matched data of every headend key.
@@ -32,8 +33,8 @@ const (
 )
 
 // Entry is one headend entry as the data plane holds it. When the entry
-// references an ECMP group, Paths lists the members the data plane forwards
-// to; the trigger's own segments are then only its fallback.
+// references an ECMP group, Paths lists the group's members as the data
+// plane sees them; Forwarding then tells where traffic can go.
 type Entry struct {
 	Table      string   `json:"table"`
 	VRF        uint32   `json:"vrf"`
@@ -45,19 +46,26 @@ type Entry struct {
 	ArgsOffset uint8    `json:"args_offset"`
 	PolicyID   uint32   `json:"policy_id,omitempty"`
 	GroupID    uint32   `json:"group_id,omitempty"`
-	Paths      []Path   `json:"paths,omitempty"`
-	// GroupMissing marks a group reference with no group entry: the data
-	// plane then forwards with the trigger itself.
-	GroupMissing bool `json:"group_missing,omitempty"`
-	// GroupIncomplete marks a group whose info names a path slot that is
-	// absent from ecmp_path_map.
-	GroupIncomplete bool `json:"group_incomplete,omitempty"`
+	// GroupMissing marks a group reference with no usable group info (none,
+	// or a path count outside 1..8): the data plane then forwards with the
+	// trigger itself.
+	GroupMissing bool   `json:"group_missing,omitempty"`
+	Paths        []Path `json:"paths,omitempty"`
+	// LiveBitmap is the group's ecmp_live_map value; absent means every
+	// member is live.
+	LiveBitmap *uint64 `json:"live_bitmap,omitempty"`
+	// Forwarding lists the distinct segment lists traffic for this entry can
+	// take, following the data plane's path selection. Empty means drop.
+	Forwarding [][]string `json:"forwarding"`
 }
 
-// Path is one ECMP group member.
+// Path is one ECMP group member slot below the group's path count.
 type Path struct {
+	Index    uint32   `json:"index"`
 	Weight   uint16   `json:"weight"`
-	Segments []string `json:"segments"`
+	Live     bool     `json:"live"`
+	Missing  bool     `json:"missing,omitempty"` // no ecmp_path_map entry
+	Segments []string `json:"segments,omitempty"`
 }
 
 // Key identifies an entry across sweeps.
@@ -73,29 +81,73 @@ func (e *Entry) key() Key { return Key{Table: e.Table, VRF: e.VRF, Prefix: e.Pre
 func (e *Entry) equal(o *Entry) bool {
 	if e.Table != o.Table || e.VRF != o.VRF || e.Prefix != o.Prefix || e.Mode != o.Mode || e.Src != o.Src ||
 		e.Dst != o.Dst || e.ArgsOffset != o.ArgsOffset || e.PolicyID != o.PolicyID || e.GroupID != o.GroupID ||
-		e.GroupMissing != o.GroupMissing || e.GroupIncomplete != o.GroupIncomplete ||
-		!slices.Equal(e.Segments, o.Segments) || len(e.Paths) != len(o.Paths) {
+		e.GroupMissing != o.GroupMissing || !slices.Equal(e.Segments, o.Segments) || len(e.Paths) != len(o.Paths) ||
+		(e.LiveBitmap == nil) != (o.LiveBitmap == nil) || e.LiveBitmap != nil && *e.LiveBitmap != *o.LiveBitmap {
 		return false
 	}
 	for i := range e.Paths {
-		if e.Paths[i].Weight != o.Paths[i].Weight || !slices.Equal(e.Paths[i].Segments, o.Paths[i].Segments) {
+		a, b := e.Paths[i], o.Paths[i]
+		if a.Index != b.Index || a.Weight != b.Weight || a.Live != b.Live || a.Missing != b.Missing || !slices.Equal(a.Segments, b.Segments) {
 			return false
 		}
 	}
-	return true
+	return sameForwarding(e.Forwarding, o.Forwarding)
 }
 
-// forwarding returns the segment lists traffic for the entry may take:
-// the group members when the group resolves, otherwise the trigger.
+func sameForwarding(a, b [][]string) bool {
+	return slices.EqualFunc(a, b, func(x, y []string) bool { return slices.Equal(x, y) })
+}
+
+// forwarding follows ecmp_resolve_headend: an entry without a group, or
+// whose group info is missing or unusable, forwards with its own segments.
+// Otherwise traffic is spread over the live members with a nonzero weight,
+// or over every member with a nonzero weight when none of them is live
+// (fail-open); with no weight at all it falls back to the trigger. A
+// selected member missing from ecmp_path_map also falls back to the
+// trigger, and a fallback to a trigger without segments drops the packet.
 func (e *Entry) forwarding() [][]string {
-	if e.GroupID != bpf.EcmpGroupNone && !e.GroupMissing && len(e.Paths) > 0 {
-		out := make([][]string, len(e.Paths))
-		for i, p := range e.Paths {
-			out[i] = p.Segments
+	trigger := func() [][]string {
+		if len(e.Segments) == 0 {
+			return nil
+		}
+		return [][]string{e.Segments}
+	}
+	if e.GroupID == bpf.EcmpGroupNone || e.GroupMissing {
+		return trigger()
+	}
+	selected := func(liveOnly bool) []Path {
+		var out []Path
+		for _, p := range e.Paths {
+			if p.Weight > 0 && (p.Live || !liveOnly) {
+				out = append(out, p)
+			}
 		}
 		return out
 	}
-	return [][]string{e.Segments}
+	candidates := selected(true)
+	if len(candidates) == 0 {
+		candidates = selected(false)
+	}
+	if len(candidates) == 0 {
+		return trigger()
+	}
+	var out [][]string
+	add := func(segments []string) {
+		for _, have := range out {
+			if slices.Equal(have, segments) {
+				return
+			}
+		}
+		out = append(out, segments)
+	}
+	for _, p := range candidates {
+		if !p.Missing {
+			add(p.Segments)
+		} else if fb := trigger(); fb != nil {
+			add(fb[0])
+		}
+	}
+	return out
 }
 
 // reader is the read-only view of the daemon maps one sweep needs.
@@ -104,6 +156,7 @@ type reader interface {
 	headendsV6(fn func(*bpf.HeadendV6Key, *bpf.HeadendEntry)) error
 	groups(fn func(*uint32, *bpf.EcmpGroupInfo)) error
 	paths(fn func(*bpf.EcmpPathKey, *bpf.HeadendEntry)) error
+	live(fn func(*uint32, *uint64)) error
 }
 
 // batchChunk elements are read per batch syscall. Hash maps refuse a batch
@@ -166,10 +219,11 @@ type mapReader struct {
 	v6   *scanner[bpf.HeadendV6Key, bpf.HeadendEntry]
 	grp  *scanner[uint32, bpf.EcmpGroupInfo]
 	path *scanner[bpf.EcmpPathKey, bpf.HeadendEntry]
+	lv   *scanner[uint32, uint64]
 }
 
 func openReader(pid int) (*mapReader, error) {
-	maps, err := daemonmap.Open(pid, mapHeadendV4, mapHeadendV6, mapEcmpGroup, mapEcmpPath)
+	maps, err := daemonmap.Open(pid, mapHeadendV4, mapHeadendV6, mapEcmpGroup, mapEcmpPath, mapEcmpLive)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +233,7 @@ func openReader(pid int) (*mapReader, error) {
 		v6:   newScanner[bpf.HeadendV6Key, bpf.HeadendEntry](maps[mapHeadendV6]),
 		grp:  newScanner[uint32, bpf.EcmpGroupInfo](maps[mapEcmpGroup]),
 		path: newScanner[bpf.EcmpPathKey, bpf.HeadendEntry](maps[mapEcmpPath]),
+		lv:   newScanner[uint32, uint64](maps[mapEcmpLive]),
 	}, nil
 }
 
@@ -205,6 +260,8 @@ func (r *mapReader) groups(fn func(*uint32, *bpf.EcmpGroupInfo)) error { return 
 func (r *mapReader) paths(fn func(*bpf.EcmpPathKey, *bpf.HeadendEntry)) error {
 	return r.path.scan(fn)
 }
+
+func (r *mapReader) live(fn func(*uint32, *uint64)) error { return r.lv.scan(fn) }
 
 // headendPrefix decodes the trigger prefix of a headend key: prefixlen is the
 // vrf_id field plus the prefix length of the address.
@@ -261,6 +318,9 @@ func sweep(r reader) ([]Entry, error) {
 	if err := resolveGroups(r, entries); err != nil {
 		return nil, err
 	}
+	for i := range entries {
+		entries[i].Forwarding = entries[i].forwarding()
+	}
 	sort.Slice(entries, func(i, j int) bool { return lessKey(entries[i].key(), entries[j].key()) })
 	return entries, nil
 }
@@ -284,8 +344,8 @@ func dedupe(entries []Entry) []Entry {
 // resolveGroups attaches the members of every referenced ECMP group. The
 // group tables are read after the triggers: the daemon writes paths, then
 // group info, then the trigger, so a trigger is never newer than what is
-// read for it here. A group rewritten between the two reads can still look
-// incomplete for one sweep.
+// read for it here. A group rewritten between the reads can look
+// inconsistent for one sweep.
 func resolveGroups(r reader, entries []Entry) error {
 	referenced := false
 	for i := range entries {
@@ -304,26 +364,34 @@ func resolveGroups(r reader, entries []Entry) error {
 	}); err != nil {
 		return fmt.Errorf("read %s: %w", mapEcmpPath, err)
 	}
+	bitmaps := make(map[uint32]uint64)
+	if err := r.live(func(id *uint32, bitmap *uint64) { bitmaps[*id] = *bitmap }); err != nil {
+		return fmt.Errorf("read %s: %w", mapEcmpLive, err)
+	}
 	for i := range entries {
-		e := &entries[i]
-		if e.GroupID == bpf.EcmpGroupNone {
-			continue
-		}
-		info, ok := infos[e.GroupID]
-		if !ok {
-			e.GroupMissing = true
-			continue
-		}
-		for j := 0; j < int(info.NumPaths) && j < len(info.Weight); j++ {
-			segments, ok := members[bpf.EcmpPathKey{GroupId: e.GroupID, PathIndex: uint32(j)}]
-			if !ok {
-				e.GroupIncomplete = true
-				continue
-			}
-			e.Paths = append(e.Paths, Path{Weight: info.Weight[j], Segments: segments})
-		}
+		attachGroup(&entries[i], infos, members, bitmaps)
 	}
 	return nil
+}
+
+func attachGroup(e *Entry, infos map[uint32]bpf.EcmpGroupInfo, members map[bpf.EcmpPathKey][]string, bitmaps map[uint32]uint64) {
+	if e.GroupID == bpf.EcmpGroupNone {
+		return
+	}
+	info, ok := infos[e.GroupID]
+	if !ok || info.NumPaths < 1 || int(info.NumPaths) > len(info.Weight) {
+		e.GroupMissing = true
+		return
+	}
+	live := ^uint64(0)
+	if bitmap, ok := bitmaps[e.GroupID]; ok {
+		live = bitmap
+		e.LiveBitmap = &bitmap
+	}
+	for j := uint32(0); j < uint32(info.NumPaths); j++ {
+		segments, ok := members[bpf.EcmpPathKey{GroupId: e.GroupID, PathIndex: j}]
+		e.Paths = append(e.Paths, Path{Index: j, Weight: info.Weight[j], Live: live>>j&1 == 1, Missing: !ok, Segments: segments})
+	}
 }
 
 func lessKey(a, b Key) bool {
