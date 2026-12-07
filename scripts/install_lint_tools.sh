@@ -16,6 +16,7 @@ source "${SCRIPT_DIR}/libs/install_utils.sh"
 
 # Ensure ~/.local/bin directory exists and is on PATH
 mkdir -p "${HOME}/.local/bin"
+CALLER_PATH="${PATH}"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 # Update package list once
@@ -70,6 +71,7 @@ install_golangci_lint() {
 }
 
 install_pinned_tool "golangci-lint" "${GOLANGCI_LINT_VERSION}" "golangci_lint_version" "install_golangci_lint"
+warn_if_shadowed "golangci-lint" "${GOLANGCI_LINT_VERSION}" "golangci_lint_version" "${CALLER_PATH}"
 
 # taplo (TOML linter)
 install_tool "taplo" "curl -fsSL https://github.com/tamasfe/taplo/releases/latest/download/taplo-linux-x86_64.gz | gzip -d - | install -m 755 /dev/stdin ~/.local/bin/taplo"

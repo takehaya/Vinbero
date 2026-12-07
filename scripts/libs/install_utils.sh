@@ -68,6 +68,29 @@ install_pinned_tool() {
     return 1
 }
 
+# Function to warn when the caller's PATH would run another version of a tool
+# than the one install_pinned_tool just checked (the install scripts put
+# ~/.local/bin first on their own PATH only)
+# how to use:
+#   warn_if_shadowed "golangci-lint" "2.15.0" "golangci_lint_version" "${CALLER_PATH}"
+warn_if_shadowed() {
+    local tool="$1"
+    local version="$2"
+    local version_cmd="$3"
+    local caller_path="$4"
+    local path found
+
+    path="$(PATH="${caller_path}"; command -v "$tool" || true)"
+    if [[ -z "$path" ]]; then
+        echo "! ${tool} is not on your PATH; add ${HOME}/.local/bin to it"
+        return 0
+    fi
+    found="$(PATH="${caller_path}"; hash -r; eval "${version_cmd}" || true)"
+    if [[ "$found" != "$version" ]]; then
+        echo "! ${path} comes first on your PATH and reports version '${found:-unknown}', not ${version}; put ${HOME}/.local/bin before it"
+    fi
+}
+
 # This file is intended to be sourced as a library
 # If executed directly, do nothing and exit
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
