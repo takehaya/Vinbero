@@ -339,6 +339,15 @@ entry と値が変わった entry を書き、無くなった entry を消し、
 headend が対象です。composition の MUP uplink と EVPN の service map は別の
 apply で、この記録は使いません。
 
+composition は、宣言 (revision を除く) が前回 apply に成功したものと byte
+単位で同じで、そこから導いた値も同じなら、composition としての正規化と検査
+(scope など) だけをして、その revision を適用済みにします。同じ集合でも並べ
+方が違えば別の宣言として扱います。reconciler には進まないので、所有権と
+lease の検査も、map への書き込みも広告もしません。この宣言は 30 秒を過ぎ
+ても全量 apply になりません。host が前回の composition を覚えていないとき
+(instance の開始の後、入力を失った後、出力の適用が途中で失敗した後) は、
+この省略をせずに apply します。
+
 次の場合は全量 apply にします。owner map を走査して owner が持つ entry を
 求め、宣言に無い entry と、一覧に出ない形の key を prune し、宣言した全
 entry を書き直します。成功したら記録を作り直します。
@@ -370,11 +379,13 @@ map でも owner を確かめ、1 つでも他 owner なら何も書かずに拒
 全量の書き直しには、host の外で変えられた entry (bpftool での削除や書き
 換え、owner tag を偽った外部の書き込み) を直す役目もあります。差分はこれ
 を見ないので、そうした変更は次の全量 apply まで、つまり最大で 30 秒と次の
-宣言まで残ります。plugin の instance を再起動するか同じ名前で登録し直せば、
-その後の最初の宣言で直ります。宣言が無い間に直らないのは全量 apply と同じ
-で、時間で動く照合はありません。記録にある entry の owner を host の外で書き
-換えた場合は、その entry を宣言から外した commit が owner の不一致で失敗し、
-記録を捨てて次の全量 apply で収束します。
+宣言まで残ります。composition では上の省略が起きた宣言は apply しないので、
+30 秒を過ぎた後に省略されない宣言が来るまで残ります。同じ宣言を繰り返す
+composition では、省略が続く間は直りません。plugin の instance を再起動する
+か同じ名前で登録し直せば、その後の最初の宣言で直ります。宣言が無い間に直ら
+ないのは全量 apply と同じで、時間で動く照合はありません。記録にある entry
+の owner を host の外で書き換えた場合は、差分の apply でその entry を宣言から
+外すと owner の不一致で失敗し、記録を捨てて次の全量 apply で収束します。
 
 記録が正しいのは、その owner の entry を変える書き込みがすべて reconciler
 を通る間です。reconciler を通る記録の外の変更 (同じ owner の増分の書き込み
@@ -383,11 +394,14 @@ map でも owner を確かめ、1 つでも他 owner なら何も書かずに拒
 RPC と built-in の applier は他 owner の entry を BPF の owner 検査で書けない
 ので、plugin の記録をずらしません。
 
-delivery queue があふれたときの snapshot での回復は plugin の入力を作り直す
-もので、記録とは独立です。replay の後の宣言も全量の集合なので、記録との
-差分で、聞き逃した間に変わった分だけを書きます。replay を理由に全量 apply
-にはしません。queue があふれるのは plugin が追いつけないときで、そこに
-全量の apply を足すと遅れが増えるためです。
+input policy を持たない plugin では、delivery queue があふれたときの
+snapshot での回復は plugin の入力を作り直すもので、記録とは独立です。replay
+の後の宣言も全量の集合で、ほかの宣言と同じ規則で apply します。記録が新し
+ければ差分になり、聞き逃した間に変わった分だけを書きます。replay を理由に
+全量 apply にはしません。queue があふれるのは plugin が追いつけないときで、
+そこに全量の apply を足すと遅れが増えるためです。input policy を持つ plugin
+は、入力を失うと owner の状態を撤去し (記録も捨てます)、replay の後の宣言を
+空の状態から全量 apply します。
 
 記録を持たない `headend.ApplySet` と `cplane.ApplyHeadendSet` は、常に全量
 apply です。
