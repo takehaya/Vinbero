@@ -179,6 +179,8 @@ func (m *MapOperations) checkBdPeerReverseOwnerLocked(bdID, index uint16, remote
 	if existing.Index == index {
 		return nil
 	}
+	// The reverse key is shared across slots. It cannot be taken from
+	// another producer, even when the new forward slot is free.
 	tag, ok, err := m.bdPeerOwners.Lookup(&BdPeerKey{BdId: bdID, Index: existing.Index})
 	if err != nil {
 		return err
