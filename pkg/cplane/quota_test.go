@@ -275,9 +275,9 @@ func TestTransactionEntryLimitFollowsTheQuotas(t *testing.T) {
 		{Quotas{MaxHeadendEntries: 16384}.withDefaults(), headend, 16384},
 		{Quotas{MaxHeadendEntries: 16384}.withDefaults(), composition, 16384 + 4096},
 		{Quotas{MaxHeadendEntries: 10, MaxAdvertisedRoutes: 10, MaxLocalSIDs: 10}, composition, 4096},
-		// Unbounded quotas count as the most paths a plugin can be given.
+		// An unbounded quota allows what the largest finite one does.
 		{Quotas{MaxLocalSIDs: -1}.withDefaults(), headend, 4096},
-		{Quotas{MaxHeadendEntries: -1}.withDefaults(), headend, 65536},
+		{Quotas{MaxHeadendEntries: -1}.withDefaults(), headend, 131072},
 		{Quotas{MaxHeadendEntries: -1, MaxAdvertisedRoutes: -1}, composition, 131072},
 		{Quotas{MaxHeadendEntries: math.MaxInt, MaxAdvertisedRoutes: math.MaxInt}, composition, 131072},
 	} {
@@ -323,5 +323,58 @@ func TestTransactionCarriesWhatTheQuotaAllows(t *testing.T) {
 		if !tc.fits && (err == nil || !strings.Contains(err.Error(), "limit 4096")) {
 			t.Fatalf("quota %d: put = %v, want the default 4,096-entry transaction limit", tc.quota, err)
 		}
+	}
+}
+
+// The per-kind limit is what the put path enforces, for every kind: a
+// composition counts forwarding entries and advertisements against the two
+// quotas added, and a local-SID set against the default floor.
+func TestPutEnforcesTheLimitOfItsKind(t *testing.T) {
+	p, _ := compositionOps(t)
+	uplinks := make([]*v1.PluginMupUplink, 8193)
+	for i := range uplinks {
+		uplinks[i] = &v1.PluginMupUplink{Context: "mobile"}
+	}
+	chunk, err := proto.Marshal(&v1.PluginApplyChunk{DesiredRevision: 1, MupUplinks: uplinks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := p.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ApplyPut(g, chunk); err == nil || !strings.Contains(err.Error(), "limit 8192") {
+		t.Fatalf("composition put of 8,193 entries = %v, want the 8,192-entry composition limit", err)
+	}
+	p.ApplyAbort(g)
+}
+
+// A positive MaxEntriesPerTransaction overrides the derived limit.
+func TestTransactionEntryOverrideRefuses(t *testing.T) {
+	ops, err := NewPluginOps(PluginOpsConfig{
+		Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(),
+		Capabilities: testCaps(), Guard: testGuard(), EncapSource: testEncapSource,
+		MaxEntriesPerTransaction: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	gen, err := ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk, err := proto.Marshal(&v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{
+		{TriggerPrefix: "10.1.0.1/32", Segments: []string{"fd00:2::1"}},
+		{TriggerPrefix: "10.1.0.2/32", Segments: []string{"fd00:2::1"}},
+		{TriggerPrefix: "10.1.0.3/32", Segments: []string{"fd00:2::1"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.ApplyPut(gen, chunk); err == nil || !strings.Contains(err.Error(), "limit 2") {
+		t.Fatalf("put of 3 entries with an override of 2 = %v, want refused", err)
 	}
 }

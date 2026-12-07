@@ -715,7 +715,7 @@ WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と�
 4096 を超える session を持つ MUP の controller には quota も上げます。1 回の宣言 (1 つの
 transaction) に入れられる entry の数は、その宣言が数えられる quota に合わせます。headend の
 宣言は headend の quota、広告と local SID はそれぞれの quota、composition は headend と広告の
-quota の合計です。下限は 4096、上限は 131072 で、無制限の quota は 65536 として数えます。
+quota の合計です。下限は 4096、上限は 131072 で、無制限の quota でも 1 回の宣言はこの上限までです。
 memory 上限が path の数に足りないと、guest は入力の不足を報告する代わりに memory を使い切って
 trap し、再起動を繰り返した後に止まります。`max_paths` と memory 上限は合わせて決めます。
 

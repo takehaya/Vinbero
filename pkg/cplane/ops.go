@@ -381,9 +381,6 @@ func (p *PluginOps) decodeChunkHeadends(kind v1.PluginApplyKind, raw []*v1.Plugi
 const (
 	minTransactionEntries = 4096
 	maxTransactionEntries = 1 << 17
-	// unboundedQuotaEntries stands in for an unbounded quota: the most
-	// paths a plugin can be given as input.
-	unboundedQuotaEntries = 65536
 )
 
 // entryLimit is how many entries a transaction of kind may carry.
@@ -398,11 +395,12 @@ func (p *PluginOps) entryLimit(kind v1.PluginApplyKind) int {
 // it is charged against. A desired set is declared whole, in one
 // transaction, and a composition carries forwarding entries and
 // advertisements together, so its limit is the two quotas added. The
-// result is never below 4,096 and never above 131,072.
+// result is never below 4,096 and never above 131,072, which is also what
+// an unbounded quota allows in one declaration.
 func transactionEntryLimit(q Quotas, kind v1.PluginApplyKind) int {
 	quota := func(n int) int {
 		if n < 0 {
-			return unboundedQuotaEntries
+			return maxTransactionEntries
 		}
 		return min(n, maxTransactionEntries)
 	}
