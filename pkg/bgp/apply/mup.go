@@ -2,6 +2,7 @@ package apply
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -13,14 +14,69 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
 	"github.com/takehaya/vinbero/pkg/vrf"
+	"github.com/takehaya/vinbero/sdk/go/cplane/gobgppath"
+	"github.com/takehaya/vinbero/sdk/go/cplane/mup"
 )
 
-// mupDefaultArgsOffset is the byte offset within the SID where Args.Mob.Session
-// begins on the downlink path (RFC 9433 GTP4: 9 bytes, so offset <= 7). 7 matches
-// a /48 locator + 1-byte function, the convention the gtp4-encap example uses,
-// and MUST equal the args_offset configured on the remote interwork End.M.GTP4.E.
-// Deriving it from the SID Structure sub-TLV is a future refinement (G5).
+// mupDefaultArgsOffset is the byte offset within the interwork SID where the
+// downlink argument area begins when the SID arrives without a SID Structure
+// (RFC 9433: the gNB IPv4 and Args.Mob.Session for GTP4, Args.Mob.Session
+// alone for GTP6). 7 matches a /48 locator + 1-byte function. With no
+// structure to read, it MUST equal the args_offset configured on the remote
+// End.M.GTP4.E / End.M.GTP6.E. A SID that carries a structure gets its offset
+// from that structure instead (mupDownlinkArgsLayout).
 const mupDefaultArgsOffset = 7
+
+// SRv6 Endpoint Behavior codepoints the downlink layout check compares the
+// advertised behavior with (RFC 9433 §10.2, RFC 8986 §10.2).
+const (
+	behaviorEndMGTP6E uint16 = 0x0047
+	behaviorEndMGTP4E uint16 = 0x0048
+	behaviorOpaque    uint16 = 0xFFFF
+)
+
+// mupArgsLayout is where the downlink arguments go in one advertised
+// interwork SID: the byte offset and what it was taken from, or err, the
+// reason no headend may be composed onto that SID.
+type mupArgsLayout struct {
+	offset uint8
+	source string
+	err    error
+}
+
+// mupDownlinkArgsLayout derives the downlink argument layout of an
+// interwork SID from the SID Structure and endpoint behavior advertised with
+// it. gtp4 selects the profile by the gNB endpoint's family: IPv4 is GTP4
+// (End.M.GTP4.E, 9 argument bytes), IPv6 is GTP6 (End.M.GTP6.E, 5 bytes).
+// A behavior other than 0 (none signalled) and Opaque must be the profile's.
+// No structure means mupDefaultArgsOffset; any other structure goes through
+// mup.ArgsOffset, and a structure it rejects rejects the SID.
+func mupDownlinkArgsLayout(gtp4 bool, st bgp.SIDStructure, behavior uint16) mupArgsLayout {
+	argsLen, maxOffset, want, name := uint8(mup.GTP6ArgsLen), uint8(mup.GTP6MaxArgsOffset), behaviorEndMGTP6E, "End.M.GTP6.E"
+	if gtp4 {
+		argsLen, maxOffset, want, name = mup.GTP4ArgsLen, mup.GTP4MaxArgsOffset, behaviorEndMGTP4E, "End.M.GTP4.E"
+	}
+	if behavior != 0 && behavior != behaviorOpaque && behavior != want {
+		return mupArgsLayout{err: fmt.Errorf("endpoint behavior 0x%04x is not %s (0x%04x)", behavior, name, want)}
+	}
+	off, err := mup.ArgsOffset(gobgppath.SIDStructure{
+		LocatorBlock: st.LocatorBlockLen, LocatorNode: st.LocatorNodeLen,
+		Function: st.FunctionLen, Argument: st.ArgumentLen,
+		TranspositionLength: st.TranspositionLen, TranspositionOffset: st.TranspositionOffset,
+	}, argsLen, maxOffset)
+	if errors.Is(err, mup.ErrNoSIDStructure) {
+		return mupArgsLayout{offset: mupDefaultArgsOffset, source: fmt.Sprintf("no SID structure, default %d", mupDefaultArgsOffset)}
+	}
+	if err != nil {
+		return mupArgsLayout{err: err}
+	}
+	return mupArgsLayout{offset: off, source: "SID structure " + formatMUPSIDStructure(st)}
+}
+
+// formatMUPSIDStructure renders a structure as LBL/LNL/FL/AL for the log.
+func formatMUPSIDStructure(st bgp.SIDStructure) string {
+	return fmt.Sprintf("%d/%d/%d/%d", st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen, st.ArgumentLen)
+}
 
 // mupT1STKey identifies an installed downlink (T1ST) headend for withdrawal:
 // the {RD, UE prefix} the H.Encaps entry is keyed on.
@@ -48,12 +104,16 @@ type (
 
 // mupISDEntry is an Interwork Segment Discovery route: the prefix it covers, the
 // interwork SID (locator:function) a T1ST whose gNB endpoint falls inside that
-// prefix resolves to, and the route-targets that scope which sessions it may
-// resolve -- same-VPN membership, see rtsIntersect.
+// prefix resolves to, the route-targets that scope which sessions it may
+// resolve -- same-VPN membership, see rtsIntersect -- and where the downlink
+// arguments go in that SID. The layout is derived once per advertisement: a
+// prefix only covers endpoints of its own family, so the prefix's family is
+// the family of every gNB endpoint the ISD resolves.
 type mupISDEntry struct {
 	prefix netip.Prefix
 	sid    string
 	rts    []string
+	layout mupArgsLayout
 }
 
 // mupDSDEntry is a Direct Segment Discovery route: the MUP segment id it carries,
@@ -111,6 +171,10 @@ type mupSessionState struct {
 	// of the source locator and that this was logged, so the reconciles that
 	// every discovery-route event runs do not log it again.
 	awaitingSource bool
+	// ownLayout is the downlink argument layout of the route's own SID,
+	// derived (and a rejection logged) once per advertisement. It applies
+	// when no ISD resolves the session. T1ST only.
+	ownLayout mupArgsLayout
 }
 
 // mupUpsertSession returns the session state for key, creating it when absent.
@@ -254,7 +318,9 @@ func (a *Applier) applyMUPISD(r *bgp.MUPRoute, withdraw bool) {
 				zap.String("rd", r.RD), zap.String("prefix", r.Prefix))
 			return
 		}
-		a.mupISD[key] = mupISDEntry{prefix: prefix, sid: r.SRv6SID, rts: slices.Clone(r.RTs)}
+		layout := mupDownlinkArgsLayout(prefix.Addr().Is4(), r.SIDStructure, r.EndpointBehavior)
+		a.mupISD[key] = mupISDEntry{prefix: prefix, sid: r.SRv6SID, rts: slices.Clone(r.RTs), layout: layout}
+		a.logMUPISDArgsLayout(r, layout)
 	}
 	a.logger.Info("MUP ISD segment discovery",
 		zap.Bool("withdraw", withdraw), zap.String("rd", r.RD),
@@ -262,6 +328,23 @@ func (a *Applier) applyMUPISD(r *bgp.MUPRoute, withdraw bool) {
 	for k := range a.mupT1ST {
 		a.reconcileMUPT1ST(k)
 	}
+}
+
+// logMUPISDArgsLayout reports, once per ISD advertisement, where the
+// downlink arguments go in the ISD's SID and what that was derived from, or
+// why the sessions the ISD resolves get no downlink.
+func (a *Applier) logMUPISDArgsLayout(r *bgp.MUPRoute, layout mupArgsLayout) {
+	if layout.err != nil {
+		a.logger.Warn("MUP ISD SID cannot carry the downlink arguments; sessions it resolves are not installed",
+			zap.String("rd", r.RD), zap.String("prefix", r.Prefix), zap.String("sid", r.SRv6SID),
+			zap.String("structure", formatMUPSIDStructure(r.SIDStructure)),
+			zap.Uint16("endpoint_behavior", r.EndpointBehavior), zap.Error(layout.err))
+		return
+	}
+	a.logger.Info("MUP ISD downlink args offset",
+		zap.String("rd", r.RD), zap.String("prefix", r.Prefix), zap.String("sid", r.SRv6SID),
+		zap.Uint8("args_offset", layout.offset), zap.String("source", layout.source),
+		zap.Uint16("endpoint_behavior", r.EndpointBehavior))
 }
 
 // applyMUPDSD records (or removes) a Direct Segment Discovery route in the
@@ -312,27 +395,32 @@ func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw bool) {
 	}
 }
 
-// resolveInterworkSID returns the interwork SID for a T1ST: the
-// longest-match ISD, within the session's VPN (RT-scoped via rtsIntersect),
-// whose prefix contains the gNB endpoint. Falls back to the route's own
-// Prefix-SID; "" means unresolvable (defer the session). On a longest-prefix
-// tie across RDs the lexicographically lowest SID wins, so resolution stays
-// deterministic regardless of map iteration order.
-func (a *Applier) resolveInterworkSID(r *bgp.MUPRoute, ep netip.Addr) string {
-	best, bestBits := "", -1
-	for _, e := range a.mupISD {
+// resolveInterworkSID returns the interwork SID for a T1ST and the downlink
+// argument layout that goes with it: the longest-match ISD, within the
+// session's VPN (RT-scoped via rtsIntersect), whose prefix contains the gNB
+// endpoint. Falls back to the route's own Prefix-SID; "" means unresolvable
+// (defer the session). The selected ISD is used even when its layout is
+// rejected: a shorter ISD or the own SID is not tried instead. On a
+// longest-prefix tie across RDs the lexicographically lowest SID wins, then
+// the lowest RD, so resolution stays deterministic regardless of map
+// iteration order.
+func (a *Applier) resolveInterworkSID(st *mupSessionState, ep netip.Addr) (string, mupArgsLayout) {
+	r := &st.route
+	var best mupISDEntry
+	bestRD, bestBits := "", -1
+	for k, e := range a.mupISD {
 		if !rtsIntersect(e.rts, r.RTs) || !e.prefix.Contains(ep) {
 			continue
 		}
 		bits := e.prefix.Bits()
-		if bits > bestBits || (bits == bestBits && e.sid < best) {
-			best, bestBits = e.sid, bits
+		if bits > bestBits || (bits == bestBits && (e.sid < best.sid || (e.sid == best.sid && k.rd < bestRD))) {
+			best, bestRD, bestBits = e, k.rd, bits
 		}
 	}
-	if best != "" {
-		return best
+	if bestBits >= 0 {
+		return best.sid, best.layout
 	}
-	return r.SRv6SID
+	return r.SRv6SID, st.ownLayout
 }
 
 // resolveDirectSID returns the direct SID for a T2ST: the DSD within the
@@ -395,7 +483,8 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 		a.logger.Error("parse MUP T1ST UE prefix", zap.String("ue_prefix", r.Prefix), zap.Error(err))
 		return
 	}
-	if _, err := netip.ParseAddr(r.Endpoint); err != nil {
+	endpoint, err := netip.ParseAddr(r.Endpoint)
+	if err != nil {
 		a.logger.Error("parse MUP T1ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
 		return
 	}
@@ -421,7 +510,24 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 	}
 	st.route = *r
 	st.fam = fam
+	st.ownLayout = a.mupT1STOwnLayout(r, endpoint)
 	a.reconcileMUPT1ST(key)
+}
+
+// mupT1STOwnLayout derives the downlink argument layout of a T1ST's own SID
+// for the fallback, and logs a rejection once per advertisement.
+func (a *Applier) mupT1STOwnLayout(r *bgp.MUPRoute, endpoint netip.Addr) mupArgsLayout {
+	if r.SRv6SID == "" {
+		return mupArgsLayout{}
+	}
+	layout := mupDownlinkArgsLayout(!endpoint.Is6(), r.SIDStructure, r.EndpointBehavior)
+	if layout.err != nil {
+		a.logger.Warn("MUP T1ST own SRv6 SID cannot carry the downlink arguments; the session installs only through an ISD",
+			zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix), zap.String("sid", r.SRv6SID),
+			zap.String("structure", formatMUPSIDStructure(r.SIDStructure)),
+			zap.Uint16("endpoint_behavior", r.EndpointBehavior), zap.Error(layout.err))
+	}
+	return layout
 }
 
 // reconcileMUPT1ST (re)programs one downlink session: it resolves the interwork
@@ -439,35 +545,8 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 	uePrefix, _ := netip.ParsePrefix(r.Prefix) // validated in applyMUPT1ST
 	endpoint, _ := netip.ParseAddr(r.Endpoint) // validated in applyMUPT1ST
 
-	base := a.resolveInterworkSID(r, endpoint)
-	if base == "" {
-		if st.installedSID != "" {
-			a.uninstallMUPT1ST(st)
-		}
-		// Log the deferral only on the transition into it, not on every unrelated
-		// ISD/DSD event that re-reconciles this still-deferred session.
-		if !st.deferLogged {
-			a.logger.Info("MUP T1ST downlink deferred (no interwork SID yet)",
-				zap.String("ue_prefix", r.Prefix), zap.String("endpoint", r.Endpoint))
-			st.deferLogged = true
-		}
-		return true
-	}
-	st.deferLogged = false
-
-	// GTP6 args carry only TEID+QFI (the gNB IPv6 lives in the End.M.GTP6.E aux);
-	// GTP4 args also carry the gNB IPv4 destination.
-	var composed string
-	var err error
-	if endpoint.Is6() {
-		composed, err = bpf.ComposeGTP6ArgsSID(base, mupDefaultArgsOffset, r.TEID, r.QFI, r.RQI)
-	} else {
-		composed, err = bpf.ComposeGTP4ArgsSID(base, mupDefaultArgsOffset, r.Endpoint, r.TEID, r.QFI, r.RQI)
-	}
-	if err != nil {
-		a.logger.Error("compose MUP T1ST interwork SID",
-			zap.String("ue_prefix", r.Prefix), zap.String("sid", base),
-			zap.String("endpoint", r.Endpoint), zap.Error(err))
+	composed, offset, ok := a.composeMUPT1ST(st, endpoint)
+	if !ok {
 		return true
 	}
 
@@ -516,8 +595,62 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 	a.logger.Info("MUP T1ST downlink installed",
 		zap.Uint32("vrf_id", vrfID), zap.String("ue_prefix", r.Prefix), zap.String("endpoint", r.Endpoint),
 		zap.Uint32("teid", r.TEID), zap.Uint8("qfi", r.QFI), zap.String("sid", composed),
-		zap.String("src", netip.AddrFrom16(entry.SrcAddr).String()))
+		zap.Uint8("args_offset", offset), zap.String("src", netip.AddrFrom16(entry.SrcAddr).String()))
 	return true
+}
+
+// composeMUPT1ST resolves a downlink session's interwork SID and composes
+// Args.Mob.Session onto it at the offset the SID's layout gives. ok=false
+// means no headend may be installed: the SID is unresolved (the session is
+// deferred), its layout was rejected, or the composition failed. A headend
+// installed from an earlier SID is then removed, so the data plane never
+// keeps an entry the current routes no longer back.
+func (a *Applier) composeMUPT1ST(st *mupSessionState, endpoint netip.Addr) (string, uint8, bool) {
+	r := &st.route
+	base, layout := a.resolveInterworkSID(st, endpoint)
+	if base == "" {
+		if st.installedSID != "" {
+			a.uninstallMUPT1ST(st)
+		}
+		// Log the deferral only on the transition into it, not on every unrelated
+		// ISD/DSD event that re-reconciles this still-deferred session.
+		if !st.deferLogged {
+			a.logger.Info("MUP T1ST downlink deferred (no interwork SID yet)",
+				zap.String("ue_prefix", r.Prefix), zap.String("endpoint", r.Endpoint))
+			st.deferLogged = true
+		}
+		return "", 0, false
+	}
+	st.deferLogged = false
+	if layout.err != nil {
+		// The rejection was logged when the route that carries the SID was
+		// received (logMUPISDArgsLayout / mupT1STOwnLayout), not here on
+		// every reconcile.
+		if st.installedSID != "" {
+			a.uninstallMUPT1ST(st)
+		}
+		return "", 0, false
+	}
+
+	// GTP6 args carry only TEID+QFI (the gNB IPv6 lives in the End.M.GTP6.E aux);
+	// GTP4 args also carry the gNB IPv4 destination.
+	var composed string
+	var err error
+	if endpoint.Is6() {
+		composed, err = bpf.ComposeGTP6ArgsSID(base, layout.offset, r.TEID, r.QFI, r.RQI)
+	} else {
+		composed, err = bpf.ComposeGTP4ArgsSID(base, layout.offset, r.Endpoint, r.TEID, r.QFI, r.RQI)
+	}
+	if err != nil {
+		a.logger.Error("compose MUP T1ST interwork SID",
+			zap.String("ue_prefix", r.Prefix), zap.String("sid", base),
+			zap.String("endpoint", r.Endpoint), zap.Error(err))
+		if st.installedSID != "" {
+			a.uninstallMUPT1ST(st)
+		}
+		return "", 0, false
+	}
+	return composed, layout.offset, true
 }
 
 // mupGTP4SrcPrefixForRD returns the GTP4 downlink source prefix of the unique

@@ -90,7 +90,9 @@ direction it does not face stays deferred or dormant.
   toward the gNB. The interwork SID is the 48-bit locator `fd00:a::/48`, one
   function byte (`01`) and a zero 72-bit argument, and mup-gw's ISD advertises
   that layout as its SID Structure, 32/16/8/72, taken from the `End.M.GTP4.E`
-  rather than from the locator's 32/16/16/64. gNB receives GTP-U (UDP/2152) with
+  rather than from the locator's 32/16/16/64. mup-pe derives the argument
+  offset from that structure (32+16+8 bits = byte 7) rather than assuming it.
+  gNB receives GTP-U (UDP/2152) with
   the session TEID and QFI, sourced from the UPF N3 anchor (`172.16.0.254`).
   The outer IPv6 source embeds that anchor (the same-RD T2ST endpoint) right after
   mup-pe's per-VRF `mup_gtp4_source_prefix` (`fd00:d::/64`, RFC 9433 §6.6) →
@@ -110,7 +112,9 @@ deploy, so the test fails at this check and prints the node's
 `/tmp/apk.log`.
 
 It then asserts that mup-gw advertised its ISD with the SID Structure of its
-`End.M.GTP4.E` (32/16/8/72, from mup-gw's log), that each edge node received
+`End.M.GTP4.E` (32/16/8/72, from mup-gw's log), that mup-pe derived argument
+offset 7 from that structure (its `MUP ISD downlink args offset` log line),
+that each edge node received
 its peer's discovery route and then
 resolved + installed the session (apply log + `headend_v4` map) — proving SID
 resolution, since the controller's routes carry no SID — that the downlink

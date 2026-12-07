@@ -7,7 +7,8 @@
 #   0. readiness: the alpine nodes have the tools the checks run with
 #      (tcpdump on dn, python3 and tcpdump on gnb);
 #   1. control plane: mup-gw advertises its ISD with the SID Structure of its
-#      End.M.GTP4.E (32/16/8/72), mup-gw installs the T2ST uplink F-TEID gate,
+#      End.M.GTP4.E (32/16/8/72), mup-pe derives the downlink argument offset
+#      7 from it, mup-gw installs the T2ST uplink F-TEID gate,
 #      mup-pe installs the T1ST downlink H.Encaps (apply log + headend_v4 map),
 #      and the downlink outer IPv6 source embeds the UPF N3 anchor per
 #      RFC 9433 §6.6 (per-VRF mup_gtp4_source_prefix + same-RD T2ST endpoint);
@@ -79,6 +80,15 @@ if retry bash -c "docker exec $PD grep -q 'MUP ISD segment discovery' /var/log/v
     ok "mup-pe received mup-gw's ISD (interwork segment discovery)"
 else
     ng "mup-pe never received the ISD (full-mesh iBGP or advertise failed)"
+fi
+# mup-pe takes the downlink argument offset from the ISD's SID Structure:
+# 32+16+8 bits put the arguments at byte 7, where mup-gw's End.M.GTP4.E
+# (--args-offset 7) reads them.
+if retry bash -c "docker exec $PD grep -F 'MUP ISD downlink args offset' /var/log/vinberod.log | grep -F 'SID structure 32/16/8/72' | grep -qE '\"args_offset\": ?7[,}]'"; then
+    ok "mup-pe derived downlink args offset 7 from the ISD's SID Structure 32/16/8/72"
+else
+    ng "mup-pe did not derive downlink args offset 7 from the ISD's SID Structure 32/16/8/72"
+    dexec "$PD" grep -E 'MUP ISD (downlink args offset|SID cannot carry)' /var/log/vinberod.log | sed 's/^/      /' || true
 fi
 if retry bash -c "docker exec $PD vbctl headend-v4 list --vrf vrf-cust 2>/dev/null | grep -q '$UE'" \
    && retry bash -c "docker exec $PD grep -q 'MUP T1ST downlink installed' /var/log/vinberod.log"; then
