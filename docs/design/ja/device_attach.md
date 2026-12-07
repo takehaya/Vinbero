@@ -12,7 +12,7 @@ attach は interface ごとに管理します。1 つの attach は XDP の entr
 - `settings.l2.bum_mode: xdp` で動いている daemon では、`internal.bpf.device_mode` と違う mode の attach を `FAILED_PRECONDITION` で拒否します。xdp モードの BUM の BPF program は 1 つの XDP mode 向けに作られるためです (下の「xdp モードの BUM」を参照)
 - `internal.devices` の interface も同じ経路で attach します。config が持ち主なので state file には記録せず、detach は拒否し、mode は `internal.bpf.device_mode` に固定します
 
-bpf_link は pin しません。attach は daemon の lifetime に縛られ、daemon が終了すると kernel から外れます。再起動後の復旧は state file からの再 attach で行います ([persistence.md](persistence.md) の他の資源と同じ考え方です)。
+bpf_link は既定では pin しません。attach は daemon の lifetime に縛られ、daemon が終了すると kernel から外れます。再起動後の復旧は state file からの再 attach で行います ([persistence.md](persistence.md) の他の資源と同じ考え方です)。`settings.graceful_restart.enabled` のときは link を pin し、daemon が止まっても attach したまま残します。次の daemon はその link を引き継ぎます ([persistence.md の XDP program の attach](persistence.md#xdp-program-の-attach))。
 
 ## API
 
@@ -57,6 +57,7 @@ RPC で attach した device は state file (`settings.state_path`) の `devices
 - interface が消えている entry (daemon の停止中に pod が消えた、host が再起動した) と mode が不正な entry は、warning を出して state から外します
 - それ以外の理由で attach に失敗した entry は、warning を出して state に残します。一時的な失敗で device を忘れないためです。次の起動で attach し直し、不要なら `DeviceDetach` で記録を消せます
 - `internal.devices` に移った名前の entry は、config が持ち主になるので外します
+- `graceful_restart` では、1 と 3 で pin した link を引き継ぎ、引き継げなかった device だけを新しく attach します。3 の後、どの device にも引き継がれなかった pin (config から外した device、state から外れた device、attach し直せなかった device) を外します。`DeviceDetach` と interface の消滅でも pin を外します
 
 state への書き込みに失敗した場合、attach / detach の結果は残したままエラーを返します。attach は retry すれば state も書き直します。detach の retry は、device が既に外れていても state を書き直して成功します。
 

@@ -1,0 +1,57 @@
+# PE1. The VRF and its BGP binding are declared here, so they come back with
+# the daemon; the CNI network configuration only names the VRF. test.sh
+# fills in the state file, the pin directory and graceful_restart.enabled.
+internal:
+  devices: [eth1]
+  bpf:
+    device_mode: generic
+  server:
+    bind: "127.0.0.1:8084"
+  logger:
+    level: info
+    format: text
+    no_color: true
+settings:
+  state_path: __STATE_PATH__
+  pin_maps:
+    enabled: true
+    path: __PIN_PATH__
+  graceful_restart:
+    enabled: __GRACEFUL_RESTART__
+    restart_time_sec: 30
+vrfs:
+  entries:
+    - name: tenant-a
+      table_id: 100
+bgp:
+  global:
+    local_asn: 65100
+    router_id: "10.255.0.1"
+    listen_port: 179
+    source_locator: LOC1
+    auto_advertise: true
+    next_hop: "2001:db8:ff::1"
+  locators:
+    - name: LOC1
+      prefix: fd00:1::/48
+      block_len: 32
+      node_len: 16
+      function_len: 16
+      argument_len: 64
+      behavior: classic
+  vrf_bindings:
+    - vrf_name: tenant-a
+      rd: "65100:1"
+      default_locator: LOC1
+      redistribute: [static]
+      families:
+        vpnv4:
+          route_targets:
+            - rt: "65000:100"
+              direction: both
+  peers:
+    - neighbor: "2001:db8:ff::2"
+      peer_asn: 65100
+      hold_time_sec: 30
+      keepalive_sec: 10
+      families: [vpnv4]

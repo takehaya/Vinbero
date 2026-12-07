@@ -307,9 +307,12 @@ func (g *Guard) checkHeadendIn(af AddressFamily, vrfName, trigger string, mode u
 // isPluginHeadendSlot reports whether a mode falls in the range reserved
 // for plugin data-plane halves rather than vinbero's own behaviors. The
 // three headend map types share one plugin slot range, so v4 stands for
-// all of them.
+// all of them. It compares against the range rather than asking
+// bpf.ValidatePluginSlot, which builds an error for every built-in mode, and
+// this runs for every entry of every declaration.
 func isPluginHeadendSlot(mode uint8) bool {
-	return bpf.ValidatePluginSlot(bpf.MapTypeHeadendV4, uint32(mode)) == nil
+	base, limit, err := bpf.PluginSlotRange(bpf.MapTypeHeadendV4)
+	return err == nil && uint32(mode) >= base && uint32(mode) < limit
 }
 
 // CheckLocalSID refuses a SID allocated from a locator the plugin was not

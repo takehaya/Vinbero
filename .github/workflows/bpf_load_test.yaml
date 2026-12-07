@@ -11,6 +11,7 @@ on:
       - 'pkg/cplane/evpn_packet_test.go'
       - 'pkg/cplane/evpn_packet_wire_test.go'
       - '.github/workflows/bpf_load_test.yaml'
+      - '.github/workflows/ci-gate.yaml'
   pull_request:
     paths:
       - '**.h'
@@ -20,10 +21,27 @@ on:
       - 'pkg/cplane/evpn_packet_test.go'
       - 'pkg/cplane/evpn_packet_wire_test.go'
       - '.github/workflows/bpf_load_test.yaml'
+      - '.github/workflows/ci-gate.yaml'
+
+concurrency:
+  # A newer push to a pull request, or to a branch other than main, cancels
+  # the older run still in progress. Runs on main and manual runs get a
+  # group of their own (the run ID) and are never cancelled.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref != 'refs/heads/main' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Skips the run for a push to a branch with an open pull request: the
+  # pull_request run tests that head. See ci-gate.yaml.
+  gate:
+    uses: ./.github/workflows/ci-gate.yaml
+    permissions:
+      pull-requests: read
+
   bpf-load-test:
     name: BPF load test (kernel ${{ matrix.kernel }})
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:

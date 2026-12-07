@@ -17,11 +17,15 @@ import (
 )
 
 // fakeLink stands in for a bpf_link; the embedded nil interface supplies the
-// unexported marker method, and only Close is ever called.
+// unexported marker method, and only Close (and, when pinned, Unpin) is ever
+// called.
 type fakeLink struct {
 	link.Link
 	ops  *fakeLinkOps
 	name string
+	// pins and pinName are set once the link is pinned (fakePins).
+	pins    *fakePins
+	pinName string
 }
 
 func (l *fakeLink) Close() error {
@@ -36,6 +40,10 @@ type fakeLinkOps struct {
 	tcErr     error
 	open      map[string]int // live links per "xdp:<ifindex>" / "tc:<ifindex>"
 	attaches  int
+	// replaced lists the links whose program replace put this process's
+	// program on; replaceErr fails it.
+	replaced   []string
+	replaceErr error
 }
 
 func newFakeLinkOps(names ...string) *fakeLinkOps {
@@ -80,6 +88,14 @@ func (f *fakeLinkOps) attachTC(ifindex int) (link.Link, error) {
 	key := fmt.Sprintf("tc:%d", ifindex)
 	f.open[key]++
 	return &fakeLink{ops: f, name: key}, nil
+}
+
+func (f *fakeLinkOps) replace(l link.Link, kind string) error {
+	if f.replaceErr != nil {
+		return f.replaceErr
+	}
+	f.replaced = append(f.replaced, l.(*fakeLink).name)
+	return nil
 }
 
 // live is the number of links not closed yet.

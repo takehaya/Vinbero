@@ -85,7 +85,9 @@ func newKernelVinbero(t *testing.T, statePath string, devices ...string) *Vinber
 	for _, d := range devices {
 		yaml += fmt.Sprintf("    - %s\n", d)
 	}
-	yaml += fmt.Sprintf("settings:\n  state_path: %s\n", statePath)
+	// A pin path of its own: a start without graceful restart detaches the
+	// links left under it, and the default one may be another daemon's.
+	yaml += fmt.Sprintf("settings:\n  state_path: %s\n  pin_maps:\n    path: %s\n", statePath, filepath.Join(filepath.Dir(statePath), "pins"))
 	cfg, err := config.Load(yaml)
 	if err != nil {
 		t.Fatalf("config: %v", err)

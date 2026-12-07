@@ -738,6 +738,11 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		// subscription, ending the overlap.
 		m.teardown(ctx, old)
 	}
+	// The new instance's first headend apply reads the maps in full rather
+	// than diffing against the reconciler's record of its predecessor's, as
+	// a restarted instance's does. Nothing of the old instance can apply any
+	// more, so nothing re-creates that record before the new one publishes.
+	p.ops.headend.ForgetApplied(p.ops.owner)
 
 	// The state under this owner is inherited whether it came from the
 	// instance just torn down or from before a daemon restart, and a
