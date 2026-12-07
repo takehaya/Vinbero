@@ -38,7 +38,7 @@ the custom-behavior `routing` object:
 |---|---|---|---|
 | `spin` (`busy`) | loops without returning; `duration_ms` bounds it | the call timeout (`call_timeout_ms`, default 2 s); the instance is replaced | not interrupted: an unbounded loop holds the plugin's worker for good; a bounded one returns and then fails the cooperative deadline |
 | `trap` (`panic`) | panics once | the trap fails the call; the instance is replaced | the host recovers the panic; the instance is replaced |
-| `oom` (`allocbomb`) | allocates `step_bytes` (default 1 MiB) at a time and keeps it, up to `limit_bytes` (default: until an allocation fails) | the linear-memory limit (`max_memory_pages`); the guest runtime reports out of memory and traps | the daemon's heap grows until `limit_bytes`, or until the process is killed |
+| `oom` (`allocbomb`) | allocates `step_bytes` (default 1 MiB) at a time and keeps it, up to `limit_bytes` (default: until an allocation fails) | the linear-memory limit (`max_memory_pages`); the guest runtime reports `out of memory` or `cannot allocate memory` and traps | the daemon's heap grows until `limit_bytes`, or until the process is killed |
 | `quota` | declares `entries` (default 4,097, one past the default headend quota) /32 headend entries pointing at `segment`, on every call | the headend quota refuses the commit; the plugin keeps running | the same |
 | `crashloop` | panics on every call, including on a replayed trigger | each restarted instance fails again; after 5 consecutive restarts the plugin is stopped (`dead`) | the same |
 | `logflood` | writes `lines` (default 1,000) log lines on every call | the host passes 64 lines a second per plugin and drops the rest | the same |
@@ -85,7 +85,7 @@ The daemon records each fault in its log and in `vinbero plugin cplane stats`:
 
 | Fault | Daemon log | Stats |
 |---|---|---|
-| spin, trap, oom, panic, bounded busy | `restarting a control-plane plugin after a failed call`, with the error (call budget, trap, guest stderr with `out of memory`, `native: controller panicked`, `cooperative call deadline`) | `SINCE` moves to the new instance; `MEM_PAGES` keeps the failed instance's figure as its peak |
+| spin, trap, oom, panic, bounded busy | `restarting a control-plane plugin after a failed call`, with the error (call budget, trap, guest stderr with `out of memory` or `cannot allocate memory`, `native: controller panicked`, `cooperative call deadline`) | `SINCE` moves to the new instance; `MEM_PAGES` keeps the failed instance's figure as its peak |
 | crashloop | the same per restart, then `control-plane plugin stopped after repeated failures` | `STATE` becomes `stopped` |
 | quota | `plugin apply_commit failed`, with the quota error | `HEADEND` stays at what was applied before |
 | logflood | `dropped log lines from a plugin writing faster than the limit`, once a second | none |

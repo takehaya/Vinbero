@@ -223,7 +223,10 @@ func TestWASMTrapFailsOnceAndRecovers(t *testing.T) {
 }
 
 // oom grows linear memory until the limit refuses it. The guest runtime
-// reports the failure on stderr and the stats show how far it got.
+// reports the failure on stderr and the stats show how far it got. Which
+// allocation is the one refused -- a heap span ("out of memory") or the
+// runtime's own metadata ("cannot allocate memory") -- depends on the Go
+// release that built the module and on where its collector stood.
 func TestWASMOutOfMemoryStopsAtTheLimit(t *testing.T) {
 	const pages = 128
 	inst, _ := instantiate(t, faultConfig("oom", ""), wasm.Limits{MaxMemoryPages: pages})
@@ -231,7 +234,7 @@ func TestWASMOutOfMemoryStopsAtTheLimit(t *testing.T) {
 	if err == nil || errors.Is(err, wasm.ErrCallTimeout) {
 		t.Fatalf("error = %v, want the allocation to fail", err)
 	}
-	if !strings.Contains(err.Error(), "out of memory") {
+	if !strings.Contains(err.Error(), "out of memory") && !strings.Contains(err.Error(), "cannot allocate memory") {
 		t.Fatalf("error = %v, want the guest's out-of-memory report", err)
 	}
 	if got := inst.MemoryStats(); got.MaxPages != pages || got.Pages <= pages/2 {
