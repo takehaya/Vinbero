@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,12 @@ type Vinbero struct {
 	l2         *L2Circuits        // set by InitResourceManager
 	es         *EthernetSegments  // set by InitResourceManager
 	bumSync    *bpf.BumDevmapSync // nil unless a BD runs in xdp BUM mode
+	// pins keeps the device links pinned under settings.graceful_restart;
+	// nil otherwise. linkPinDir is where they are pinned, under the pin_maps
+	// path; it is set whether or not pin_maps is on, so a start without
+	// graceful restart detaches the links an earlier run left there.
+	pins       linkPins
+	linkPinDir string
 	logger     *zap.Logger
 }
 
@@ -97,14 +104,27 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		devices = append(devices, *iface)
 	}
 
-	return &Vinbero{
+	v := &Vinbero{
 		cfg:     cfg,
 		obj:     obj,
 		mapOps:  mapOps,
 		devices: devices,
 		bumSync: bumSync,
 		logger:  logger,
-	}, nil
+	}
+	v.linkPinDir = filepath.Join(bpf.PinPath(cfg), "links")
+	if cfg.Setting.GracefulRestart.Enabled {
+		v.dropUnusedTailCalls()
+		// Links pinned without their tail-call tables would keep a program
+		// attached whose tail calls all fail once the process is gone:
+		// worse than detaching. Without the tables, nothing is pinned.
+		if v.pinTailCalls() {
+			v.pins = bpffsLinkPins{dir: v.linkPinDir, logger: logger}
+		} else {
+			logger.Warn("graceful restart: the data plane detaches when vinberod stops")
+		}
+	}
+	return v, nil
 }
 
 // setupBumXDP writes the per-BD mode overrides and builds the xdp-mode

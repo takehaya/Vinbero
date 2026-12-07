@@ -594,6 +594,17 @@ func run(cliCtx *cli.Context) error {
 		defer bgpCleanup()
 	}
 
+	// Under graceful restart the devices taken over from the earlier process
+	// still run its programs, with the maps it loaded. Everything this
+	// process's programs read is written by now -- the classification before
+	// the attach, the BGP runtime, the plugins and the exporters above -- so
+	// its programs take their place here, in one atomic replace per link,
+	// before the RPC server accepts a change. A device that could not be
+	// taken over is logged, not fatal: it is attached anew or left off.
+	if err := vin.TakeOverPrograms(); err != nil {
+		lg.Error("graceful restart: taking over the devices", zap.Error(err))
+	}
+
 	// Start the RPC server only after the exporter is watching, so a
 	// VrfBgpBind that arrives drives an already-running auto-advertise path
 	// rather than registering a table the watcher has not started yet. The

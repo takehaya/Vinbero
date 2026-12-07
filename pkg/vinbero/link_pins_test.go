@@ -1,0 +1,252 @@
+package vinbero
+
+import (
+	"errors"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/cilium/ebpf/link"
+)
+
+// fakePins is a linkPins over fakeLinkOps: a pinned link stays attached
+// after its fd is closed, as a bpffs pin keeps it.
+type fakePins struct {
+	ops    *fakeLinkOps
+	pinned map[string]*fakeLink // pin name -> link
+}
+
+func newFakePins(ops *fakeLinkOps) *fakePins {
+	return &fakePins{ops: ops, pinned: map[string]*fakeLink{}}
+}
+
+func (p *fakePins) take(kind string, ifindex int, mode string) (link.Link, bool, error) {
+	for name, l := range p.pinned {
+		k, i, m, _ := parsePinName(name)
+		if k != kind || i != ifindex {
+			continue
+		}
+		if m != mode {
+			delete(p.pinned, name)
+			continue
+		}
+		p.ops.open[l.name]++ // the take opens a new fd
+		return l, true, nil
+	}
+	return nil, false, nil
+}
+
+func (p *fakePins) pin(l link.Link, kind string, ifindex int, mode string) error {
+	fl := l.(*fakeLink)
+	fl.pins = p
+	fl.pinName = pinName(kind, ifindex, mode)
+	p.pinned[fl.pinName] = fl
+	return nil
+}
+
+func (p *fakePins) sweep(keep map[int]bool) (int, error) {
+	n := 0
+	for name := range p.pinned {
+		if _, i, _, _ := parsePinName(name); !keep[i] {
+			delete(p.pinned, name)
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (l *fakeLink) Unpin() error {
+	if l.pins != nil {
+		delete(l.pins.pinned, l.pinName)
+	}
+	return nil
+}
+
+// attached is the kinds and ifindexes still attached: an open fd or a pin.
+func (p *fakePins) attached() []string {
+	set := map[string]bool{}
+	for k, n := range p.ops.open {
+		if n > 0 {
+			set[k] = true
+		}
+	}
+	for _, l := range p.pinned {
+		set[l.name] = true
+	}
+	return slices.Sorted(func(yield func(string) bool) {
+		for k := range set {
+			if !yield(k) {
+				return
+			}
+		}
+	})
+}
+
+func newPinnedVinbero(t *testing.T, ops *fakeLinkOps, pins *fakePins, statePath string, configDevices ...string) *Vinbero {
+	t.Helper()
+	v := newTestVinbero(t, ops, statePath, configDevices...)
+	v.pins = pins
+	return v
+}
+
+// Under graceful restart the links stay attached when the daemon stops; the
+// next process takes them over, attaches nothing new, and puts its own
+// programs on them only when told to.
+func TestGracefulRestart_DevicesStayAttachedAndAreTakenOver(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("eth0", "veth1")
+	pins := newFakePins(ops)
+	v1 := newPinnedVinbero(t, ops, pins, statePath, "eth0")
+	if err := v1.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if _, err := v1.AttachDevice("veth1", ""); err != nil {
+		t.Fatalf("AttachDevice: %v", err)
+	}
+	if err := v1.closeAllDevices(); err != nil {
+		t.Fatalf("closeAllDevices: %v", err)
+	}
+	want := []string{"tc:10", "tc:11", "xdp:10", "xdp:11"}
+	if got := pins.attached(); !slices.Equal(got, want) {
+		t.Fatalf("attached after the daemon stopped = %v, want %v", got, want)
+	}
+
+	attaches := ops.attaches
+	v2 := newPinnedVinbero(t, ops, pins, statePath, "eth0")
+	if err := v2.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if err := v2.ReconcileDevices(); err != nil {
+		t.Fatalf("ReconcileDevices: %v", err)
+	}
+	if ops.attaches != attaches {
+		t.Errorf("the restart attached %d new XDP links, want the pinned ones taken over", ops.attaches-attaches)
+	}
+	if len(ops.replaced) != 0 {
+		t.Fatalf("programs replaced before TakeOverPrograms: %v", ops.replaced)
+	}
+	if err := v2.TakeOverPrograms(); err != nil {
+		t.Fatalf("TakeOverPrograms: %v", err)
+	}
+	if got := slices.Sorted(slices.Values(ops.replaced)); !slices.Equal(got, want) {
+		t.Errorf("replaced %v, want %v", got, want)
+	}
+	ops.replaced = nil
+	if err := v2.TakeOverPrograms(); err != nil || len(ops.replaced) != 0 {
+		t.Errorf("a second TakeOverPrograms replaced %v (%v)", ops.replaced, err)
+	}
+
+	// An operator's detach takes the device off for good: its pins go.
+	if err := v2.DetachDevice("veth1"); err != nil {
+		t.Fatalf("DetachDevice: %v", err)
+	}
+	if err := v2.closeAllDevices(); err != nil {
+		t.Fatalf("closeAllDevices: %v", err)
+	}
+	if got := pins.attached(); !slices.Equal(got, []string{"tc:10", "xdp:10"}) {
+		t.Errorf("attached after detach and stop = %v, want eth0 only", got)
+	}
+}
+
+// A device the restarted daemon does not attach any more (dropped from
+// internal.devices) loses its pinned links.
+func TestGracefulRestart_SweepsPinsOfDevicesNotAttached(t *testing.T) {
+	ops := newFakeLinkOps("eth0", "eth1")
+	pins := newFakePins(ops)
+	v1 := newPinnedVinbero(t, ops, pins, filepath.Join(t.TempDir(), "state.json"), "eth0", "eth1")
+	if err := v1.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if err := v1.closeAllDevices(); err != nil {
+		t.Fatal(err)
+	}
+	v2 := newPinnedVinbero(t, ops, pins, filepath.Join(t.TempDir(), "state.json"), "eth0")
+	if err := v2.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if err := v2.ReconcileDevices(); err != nil {
+		t.Fatalf("ReconcileDevices: %v", err)
+	}
+	if err := v2.closeAllDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if got := pins.attached(); !slices.Equal(got, []string{"tc:10", "xdp:10"}) {
+		t.Errorf("attached = %v, want eth0 only", got)
+	}
+}
+
+// A program that cannot be replaced is detached and attached anew rather
+// than left running the earlier process's program.
+func TestGracefulRestart_ReplaceFailureReattaches(t *testing.T) {
+	ops := newFakeLinkOps("eth0")
+	pins := newFakePins(ops)
+	v1 := newPinnedVinbero(t, ops, pins, "", "eth0")
+	if err := v1.AttachConfigDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.closeAllDevices(); err != nil {
+		t.Fatal(err)
+	}
+	v2 := newPinnedVinbero(t, ops, pins, "", "eth0")
+	if err := v2.AttachConfigDevices(); err != nil {
+		t.Fatal(err)
+	}
+	attaches := ops.attaches
+	ops.replaceErr = errors.New("link update not supported")
+	if err := v2.TakeOverPrograms(); err != nil {
+		t.Fatalf("TakeOverPrograms: %v", err)
+	}
+	if ops.attaches != attaches+1 {
+		t.Errorf("XDP attaches = %d, want one new attach after the failed replace", ops.attaches-attaches)
+	}
+	a := v2.attached["eth0"]
+	if a == nil || a.xdpTaken || a.tcTaken {
+		t.Fatalf("eth0 after the reattach = %+v", a)
+	}
+}
+
+// A device attached in another XDP mode than its pinned link is attached
+// anew in the mode asked for.
+func TestGracefulRestart_ModeChangeAttachesAnew(t *testing.T) {
+	ops := newFakeLinkOps("eth0")
+	pins := newFakePins(ops)
+	v1 := newPinnedVinbero(t, ops, pins, "", "eth0")
+	if err := v1.AttachConfigDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.closeAllDevices(); err != nil {
+		t.Fatal(err)
+	}
+	v2 := newPinnedVinbero(t, ops, pins, "", "eth0")
+	v2.cfg.InternalConfig.BpfOptions.DeviceMode = "generic"
+	attaches := ops.attaches
+	if err := v2.AttachConfigDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if ops.attaches != attaches+1 {
+		t.Errorf("XDP attaches = %d, want a new one in generic mode", ops.attaches-attaches)
+	}
+	if a := v2.attached["eth0"]; a == nil || a.xdpTaken || !a.tcTaken {
+		t.Errorf("eth0 = %+v, want a new XDP link and the TCX link taken over", a)
+	}
+}
+
+func TestParsePinName(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, mode string
+		ifindex          int
+		ok               bool
+	}{
+		{pinName(pinXDP, 7, "generic"), pinXDP, "generic", 7, true},
+		{pinName(pinTCX, 9, ""), pinTCX, "", 9, true},
+		{"xdp_7", "", "", 0, false},
+		{"tcx_9_x", "", "", 0, false},
+		{"sid_function_map", "", "", 0, false},
+		{"xdp_a_generic", "", "", 0, false},
+	} {
+		k, i, m, ok := parsePinName(tc.name)
+		if ok != tc.ok || k != tc.kind || i != tc.ifindex || m != tc.mode {
+			t.Errorf("parsePinName(%q) = %q %d %q %v", tc.name, k, i, m, ok)
+		}
+	}
+}
