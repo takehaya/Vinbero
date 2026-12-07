@@ -297,3 +297,38 @@ func TestPluginDiffApplyLeavesOtherProducersAlone(t *testing.T) {
 		t.Errorf("a refused declaration wrote %v", got)
 	}
 }
+
+// A same-name re-registration that keeps the input handoff does not flush,
+// so nothing else forgets the reconciler's record of the old instance. The
+// new instance's first apply is still a full one, and repairs an entry
+// changed behind the host's back.
+func TestReregistrationAppliesHeadendsInFull(t *testing.T) {
+	reg := handoffRegistration(t, BackendNative)
+	f := &handoffMaps{serviceFake: newServiceFake()}
+	src := &handoffSource{compositionSource: &compositionSource{newFakeSource()}}
+	src.setRib(mupFixture(t)...)
+	m := handoffManager(t, src, f)
+	if err := m.Register(context.Background(), reg); err != nil {
+		t.Fatal(err)
+	}
+	handoffIdle(t, m)
+	before, ok := f.getV4("10.0.0.1/32")
+	if !ok {
+		t.Fatalf("the plugin installed %v", sortedV4(f.fakeHeadendOps))
+	}
+	deleted := f.uplinkDeletes
+	f.tamperV4(func(main map[string]*bpf.HeadendEntry, _ map[string]bpf.OwnerTag) {
+		main["10.0.0.1/32"] = &bpf.HeadendEntry{}
+	})
+
+	if err := m.Register(context.Background(), reg); err != nil {
+		t.Fatal(err)
+	}
+	handoffIdle(t, m)
+	if f.uplinkDeletes != deleted {
+		t.Fatal("the re-registration flushed; the test no longer covers the kept handoff")
+	}
+	if got, ok := f.getV4("10.0.0.1/32"); !ok || *got != *before {
+		t.Errorf("after the re-registration = %+v, want %+v", got, before)
+	}
+}
