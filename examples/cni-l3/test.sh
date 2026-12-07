@@ -508,6 +508,20 @@ check "no AC is left in tenant-a (PE1)" no_ac_left
 # Several pods at once on PE1: each command locks only its own attachment,
 # so their ADDs and DELs run side by side as separate plugin processes.
 # Each pod is wired and reachable, and afterwards nothing is left.
+# ran_at_once <command> <pods...>: in the opLog, two of the pods' last
+# <command>s overlapped between taking their lock and ending (with one lock
+# for the node they could not).
+ran_at_once() {
+    local cmd=$1
+    shift
+    jq -se --arg cmd "$cmd" --args '
+        [.[] | select(.command == $cmd and (.containerId | IN($ARGS.positional[])))]
+        | group_by(.containerId) | map(last)
+        | [.[] | {from: .locked.monoNs, to: .end.monoNs}] as $iv
+        | any(range(0; $iv | length) as $i | range($i + 1; $iv | length) as $j
+              | ([$iv[$i].to, $iv[$j].to] | min) > ([$iv[$i].from, $iv[$j].from] | max))' \
+        "$@" < "$work/ops-pe1.jsonl"
+}
 declare -A cpid=()
 for pod in "${PODS_AT_ONCE[@]}"; do
     cni_add 1 "$pod" & cpid[$pod]=$!
@@ -524,6 +538,7 @@ for pod in "${PODS_AT_ONCE[@]}"; do
 done
 distinct=$(for pod in "${PODS_AT_ONCE[@]}"; do echo "${rip[$pod]}"; done | sort -u | wc -l)
 check "the pods added at once got distinct addresses" test "$distinct" -eq "${#PODS_AT_ONCE[@]}"
+check "the ADDs ran at once, not one after the other" ran_at_once ADD "${PODS_AT_ONCE[@]}"
 check "pods added at once reach each other" ping_from "${PODS_AT_ONCE[0]}" "${rip[${PODS_AT_ONCE[1]}]}"
 for pod in "${PODS_AT_ONCE[@]}"; do
     check "$pod's host veth is attached" device_attached 1 "${rveth[$pod]}"
@@ -538,6 +553,7 @@ for pod in "${PODS_AT_ONCE[@]}"; do
     wait "${cpid[$pod]}" || rc=$?
     check "DEL $pod at once with the others" test "$rc" -eq 0
 done
+check "the DELs ran at once, not one after the other" ran_at_once DEL "${PODS_AT_ONCE[@]}"
 for pod in "${PODS_AT_ONCE[@]}"; do
     nothing_left "$pod: nothing left on PE1 after the DELs at once" local_leftovers "$pod" "${rip[$pod]}" "${rveth[$pod]}"
     nothing_left "$pod: nothing left in vinberod after the DELs at once" daemon_leftovers "${rveth[$pod]}"
@@ -545,13 +561,27 @@ for pod in "${PODS_AT_ONCE[@]}"; do
 done
 
 # ADD and DEL of one pod racing: they take turns on the attachment's lock,
-# and a DEL after both leaves nothing.
+# so both succeed, and whichever ran last decides: the pod is either fully
+# wired or fully gone. A DEL after the rounds leaves nothing.
 race_pod=${PODS_AT_ONCE[0]}
-for _ in 1 2 3 4 5; do
+race_veth=${rveth[$race_pod]}
+# wired_or_gone: the record, the veth, the attachment and the AC agree.
+wired_or_gone() {
+    local rec=0 veth=0 dev=0 ac=0
+    [[ -e "$work/cni-pe1/${race_pod}_net1.json" ]] && rec=1
+    ip -n "$PE1" link show "$race_veth" >/dev/null 2>&1 && veth=1
+    device_attached 1 "$race_veth" >/dev/null 2>&1 && dev=1
+    has_ac 1 "$race_veth" >/dev/null 2>&1 && ac=1
+    [[ "$rec$veth$dev$ac" == 0000 || "$rec$veth$dev$ac" == 1111 ]]
+}
+for round in 1 2 3 4 5; do
     cni_add 1 "$race_pod" & a=$!
-    cni 1 DEL "$race_pod" > /dev/null 2>&1 & d=$!
-    wait "$a" || true
-    wait "$d" || true
+    cni 1 DEL "$race_pod" > "$work/race-del.out" 2>&1 & d=$!
+    arc=0 drc=0
+    wait "$a" || arc=$?
+    wait "$d" || drc=$?
+    check "race round $round: ADD and DEL of one pod both succeed" test "$arc" -eq 0 -a "$drc" -eq 0
+    check "race round $round: the pod is fully wired or fully gone" wired_or_gone
 done
 race_ip=$(jq -r '.ips[0].address | split("/")[0]' "$work/$race_pod.json" 2>/dev/null || echo none)
 check "DEL after the racing ADDs and DELs" cni 1 DEL "$race_pod"
