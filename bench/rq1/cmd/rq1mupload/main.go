@@ -1,7 +1,10 @@
 //go:build bench
 
-// rq1mupload offers bounded MUP updates to a real BGP peer. API call times are
-// source-side bounds, not receiver enqueue or application timestamps.
+// rq1mupload offers bounded route updates to a real BGP peer over one
+// session: MUP ST1 sessions joined with a fixed ISD, or plain VPNv4 /32
+// prefixes whose SRv6 SID moves between two PEs, plus a VPNv4 sentinel moved
+// once per second. API call times are source-side bounds, not receiver
+// enqueue or application timestamps.
 package main
 
 import (
@@ -14,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,9 +31,29 @@ import (
 
 type config struct {
 	neighbor, nextHop, base, startFile, stopFile, log, expected string
-	sessions, rate, burst                                       int
+	family, sentinelPrefix                                      string
+	sessions, prefixes, rate, burst, behavior                   int
+	sentinel, logUpdates                                        bool
 	duration, hold, readyTimeout                                time.Duration
 }
+
+const (
+	familyMUP   = "mup"
+	familyVPNv4 = "vpnv4"
+
+	// The two service SIDs a VPNv4 prefix or the sentinel moves between:
+	// PE A terminates the first, PE B the second.
+	sidA = "fd00:a::100"
+	sidB = "fd00:b::100"
+
+	vpnRD = "65100:100"
+
+	maxRate     = 100_000
+	maxBurst    = 1_000_000
+	maxPrefixes = 65_536
+	// maxSlots bounds one run: 300 seconds at 10,000 updates per second.
+	maxSlots = 3_000_000
+)
 
 type event struct {
 	Kind       string `json:"kind"`
@@ -54,19 +78,56 @@ type sessionState struct {
 	Version int    `json:"successful_updates"`
 }
 
+// prefixState is one VPNv4 load prefix. Version counts successful updates;
+// the SID is sidA after an even number and sidB after an odd number.
+type prefixState struct {
+	Prefix  string `json:"prefix"`
+	SID     string `json:"sid"`
+	Version int    `json:"successful_updates"`
+}
+
+// expectedEntry is one entry of the expected set that rq1mapwatch reads.
+type expectedEntry struct {
+	Table    string   `json:"table"`
+	VRF      uint32   `json:"vrf"`
+	Prefix   string   `json:"prefix"`
+	Segments []string `json:"segments"`
+}
+
 // Only the update goroutine changes Sessions; only the sentinel goroutine
 // changes Sentinel. A join precedes reading either for the final oracle.
 type expectedState struct {
 	Complete        bool           `json:"complete"`
 	Error           string         `json:"error"`
+	Family          string         `json:"family"`
 	StartNS         int64          `json:"start_ns"`
 	EndNS           int64          `json:"end_ns"`
 	Rate            int            `json:"rate"`
 	Burst           int            `json:"burst"`
 	DurationNS      int64          `json:"duration_ns"`
 	Sessions        []sessionState `json:"sessions"`
+	Prefixes        []prefixState  `json:"prefixes,omitempty"`
+	Sentinel        bool           `json:"sentinel"`
+	SentinelPrefix  string         `json:"sentinel_prefix,omitempty"`
 	SentinelSID     string         `json:"sentinel_sid"`
 	SentinelVersion int            `json:"sentinel_successful_updates"`
+	SentinelSkipped int            `json:"sentinel_skipped"`
+	// Counters over the scheduled load slots. Skipped slots were not
+	// offered because the generator was already late for the next slot.
+	Slots          int `json:"slots"`
+	UpdatesOK      int `json:"updates_ok"`
+	UpdatesFailed  int `json:"updates_failed"`
+	UpdatesSkipped int `json:"updates_skipped"`
+	// API call bounds of the first and the last successful load update.
+	FirstUpdateStartNS int64 `json:"first_update_start_ns"`
+	LastUpdateStartNS  int64 `json:"last_update_start_ns"`
+	LastUpdateEndNS    int64 `json:"last_update_end_ns"`
+	// The rq1mapwatch expected set (VPNv4 only): every load prefix and the
+	// sentinel with the SID last accepted by the speaker. The reference is
+	// the start of the last successful update of either.
+	Match           string           `json:"match,omitempty"`
+	ReferenceUnixNS int64            `json:"reference_unix_ns,omitempty"`
+	Entries         *[]expectedEntry `json:"entries,omitempty"`
 }
 
 type recorder struct {
@@ -96,6 +157,26 @@ func prefixes(base string, count int) ([]sessionState, error) {
 	return result, nil
 }
 
+func vpnPrefixes(base string, count int) ([]prefixState, error) {
+	sessions, err := prefixes(base, count)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]prefixState, count)
+	for i, r := range sessions {
+		result[i] = prefixState{Prefix: r.Prefix, SID: sidA}
+	}
+	return result, nil
+}
+
+// vpnSID is the SID after a number of successful updates.
+func vpnSID(successfulUpdates int) string {
+	if successfulUpdates%2 == 0 {
+		return sidA
+	}
+	return sidB
+}
+
 func nextTEID(index, successfulUpdates int) uint32 {
 	if successfulUpdates%2 == 0 {
 		return uint32(1048576 + index)
@@ -114,14 +195,28 @@ func slot(start time.Time, index, rate int, duration time.Duration, now time.Tim
 	return planned, !now.Before(deadline)
 }
 
+// spinBelow is the remaining wait under which waitUntil stops sleeping and
+// polls the clock. Go timers overshoot by about a millisecond, which is
+// several slots at the higher rates.
+const spinBelow = 2 * time.Millisecond
+
 func waitUntil(ctx context.Context, at time.Time) error {
-	timer := time.NewTimer(time.Until(at))
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return ctx.Err()
-	case <-ctx.Done():
-		return ctx.Err()
+	for {
+		d := time.Until(at)
+		if d <= 0 || ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d <= spinBelow {
+			runtime.Gosched() // let the speaker's goroutines run on this CPU
+			continue
+		}
+		timer := time.NewTimer(d - spinBelow/2)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
 	}
 }
 
@@ -176,18 +271,42 @@ func st1Route(prefix string, teid uint32, version int, nextHop string) bgp.MUPRo
 		TEID: teid, TEIDLen: 32, QFI: 9, Endpoint: "172.16.0.1", NextHop: nextHop}
 }
 
+func vpnRoute(prefix, sid, nextHop string, behavior int) bgp.VPNRoute {
+	return bgp.VPNRoute{Family: bgp.FamilyVPNv4, Prefix: prefix, RD: vpnRD,
+		RTs: []string{vpnRD}, SRv6SID: sid, NextHop: nextHop, EndpointBehavior: uint16(behavior)}
+}
+
 func sentinelRoute(sid, nextHop string) bgp.VPNRoute {
-	return bgp.VPNRoute{Family: bgp.FamilyVPNv4, Prefix: "10.250.0.1/32", RD: "65100:100",
-		RTs: []string{"65100:100"}, SRv6SID: sid, NextHop: nextHop, EndpointBehavior: 32769}
+	return vpnRoute("10.250.0.1/32", sid, nextHop, 32769)
 }
 
 // loadSlots bounds the source workload before creating files or a BGP session.
 func loadSlots(c config) (int, error) {
-	if c.sessions != 64 && c.sessions != 512 {
-		return 0, fmt.Errorf("sessions must be 64 or 512")
+	switch c.family {
+	case familyMUP:
+		if c.sessions != 64 && c.sessions != 512 {
+			return 0, fmt.Errorf("sessions must be 64 or 512")
+		}
+	case familyVPNv4:
+		if c.prefixes < 1 || c.prefixes > maxPrefixes {
+			return 0, fmt.Errorf("prefixes must be 1..%d", maxPrefixes)
+		}
+		if c.behavior < 0 || c.behavior > 65535 {
+			return 0, fmt.Errorf("behavior must be 0..65535")
+		}
+		if c.sentinel {
+			if p, err := netip.ParsePrefix(c.sentinelPrefix); err != nil || !p.Addr().Is4() || p != p.Masked() {
+				return 0, fmt.Errorf("sentinel-prefix must be a masked IPv4 prefix")
+			}
+		}
+	default:
+		return 0, fmt.Errorf("family must be %s or %s", familyMUP, familyVPNv4)
 	}
-	if (c.rate != 10 && c.rate != 50 && c.rate != 200) && c.burst != 512 || c.rate != 0 && c.burst != 0 || c.burst != 0 && c.burst != 512 {
-		return 0, fmt.Errorf("select rate 10/50/200 or burst 512, exclusively")
+	if c.rate < 0 || c.rate > maxRate || c.burst < 0 || c.burst > maxBurst || c.rate != 0 && c.burst != 0 {
+		return 0, fmt.Errorf("select rate 1..%d or burst 1..%d, exclusively (both 0: sentinel only)", maxRate, maxBurst)
+	}
+	if !c.sentinel && c.rate == 0 && c.burst == 0 {
+		return 0, fmt.Errorf("a run without the sentinel needs a rate or a burst")
 	}
 	if c.duration < time.Second || c.duration > 5*time.Minute || c.hold <= 0 || c.readyTimeout <= 0 {
 		return 0, fmt.Errorf("duration must be 1s..300s; hold and ready-timeout must be positive")
@@ -196,18 +315,210 @@ func loadSlots(c config) (int, error) {
 	if c.rate > 0 {
 		slots = int((int64(c.duration)*int64(c.rate) + int64(time.Second) - 1) / int64(time.Second))
 	}
-	// 300 seconds at the highest admitted rate, including a final partial slot.
-	if slots > 60_000 {
-		return 0, fmt.Errorf("load exceeds 60000 scheduled update slots")
+	if slots > maxSlots {
+		return 0, fmt.Errorf("load exceeds %d scheduled update slots", maxSlots)
 	}
 	return slots, nil
 }
 
-func run(ctx context.Context, c config) (retErr error) {
-	slots, err := loadSlots(c)
+// generator holds the speaker and the state one run changes. Only the load
+// loop changes routes, vpn and the update counters; only the sentinel
+// goroutine changes the sentinel fields. Both finish before the state is
+// saved.
+type generator struct {
+	c       config
+	speaker *gobgp.Session
+	record  *recorder
+	state   expectedState
+	routes  []sessionState
+	vpn     []prefixState
+}
+
+func (g *generator) call(e event, fn func() error) error {
+	e.StartNS = time.Now().UnixNano()
+	err := fn()
+	e.EndNS = time.Now().UnixNano()
 	if err != nil {
+		e.Error = err.Error()
+	}
+	return errors.Join(err, g.record.write(e))
+}
+
+func (g *generator) st1(ctx context.Context, prefix string, teid uint32, version int) error {
+	return g.speaker.PushMUPT1ST(ctx, st1Route(prefix, teid, version, g.c.nextHop))
+}
+
+func (g *generator) sentinelRoute(sid string) bgp.VPNRoute {
+	if g.c.family == familyMUP {
+		return sentinelRoute(sid, g.c.nextHop)
+	}
+	return vpnRoute(g.c.sentinelPrefix, sid, g.c.nextHop, g.c.behavior)
+}
+
+// advertiseInitial offers the initial routes before the start barrier.
+func (g *generator) advertiseInitial(ctx context.Context) error {
+	now := func() int64 { return time.Now().UnixNano() }
+	if g.c.family == familyMUP {
+		for i, r := range g.routes {
+			if err := g.call(event{Kind: "initial", Initial: true, RouteType: "st1", Index: i, Prefix: r.Prefix, TEID: r.TEID, DecisionNS: now()}, func() error { return g.st1(ctx, r.Prefix, r.TEID, 0) }); err != nil {
+				return err
+			}
+		}
+		if err := g.call(event{Kind: "initial", Initial: true, RouteType: "isd", Index: -1, Prefix: "172.16.0.0/24", SID: "fd00:a:0:100::", DecisionNS: now()}, func() error {
+			return g.speaker.PushMUPISD(ctx, bgp.MUPRoute{Type: bgp.MUPRouteTypeISD, RD: "65000:7", RTs: []string{"65000:7"}, Prefix: "172.16.0.0/24",
+				SRv6SID: "fd00:a:0:100::", NextHop: g.c.nextHop, SIDStructure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 72}})
+		}); err != nil {
+			return err
+		}
+	} else {
+		for i, r := range g.vpn {
+			if err := g.call(event{Kind: "initial", Initial: true, RouteType: "vpn", Index: i, Prefix: r.Prefix, SID: r.SID, DecisionNS: now()}, func() error {
+				return g.speaker.Advertise(ctx, vpnRoute(r.Prefix, r.SID, g.c.nextHop, g.c.behavior))
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	if !g.c.sentinel {
+		return nil
+	}
+	route := g.sentinelRoute(sidA)
+	if err := g.call(event{Kind: "sentinel", Initial: true, RouteType: "vpn", Index: -1, Prefix: route.Prefix, SID: sidA, DecisionNS: now()}, func() error {
+		return g.speaker.Advertise(ctx, route)
+	}); err != nil {
 		return err
 	}
+	g.state.SentinelSID = sidA
+	return nil
+}
+
+// runSentinel moves the sentinel once per second for the active window.
+// Its schedule is independent of the load so that a blocked load update
+// cannot serialize sentinel emission in the instrument itself; both still
+// share one BGP peer.
+func (g *generator) runSentinel(ctx context.Context, start time.Time, active time.Duration) error {
+	var errs error
+	for i := 0; time.Duration(i)*time.Second < active; i++ {
+		planned, _ := slot(start, i, 1, active, start)
+		if err := waitUntil(ctx, planned); err != nil {
+			return errors.Join(errs, err)
+		}
+		now := time.Now()
+		_, late := slot(start, i, 1, active, now)
+		sid := vpnSID(g.state.SentinelVersion + 1)
+		route := g.sentinelRoute(sid)
+		e := event{Kind: "sentinel", RouteType: "vpn", Tag: i + 1, Index: -1, Version: g.state.SentinelVersion + 1, Prefix: route.Prefix, SID: sid, PlannedNS: planned.UnixNano(), DecisionNS: now.UnixNano()}
+		if late {
+			e.Kind = "skipped"
+			g.state.SentinelSkipped++
+			errs = errors.Join(errs, g.record.write(e))
+			continue
+		}
+		e.StartNS = time.Now().UnixNano()
+		err := g.speaker.Advertise(ctx, route)
+		e.EndNS = time.Now().UnixNano()
+		if err != nil {
+			e.Error = err.Error()
+			errs = errors.Join(errs, err)
+		} else {
+			g.state.SentinelSID, g.state.SentinelVersion = sid, g.state.SentinelVersion+1
+			g.state.ReferenceUnixNS = max(g.state.ReferenceUnixNS, e.StartNS)
+		}
+		errs = errors.Join(errs, g.record.write(e))
+	}
+	return errs
+}
+
+// loadUpdate builds the update for slot i and the call that offers it.
+func (g *generator) loadUpdate(ctx context.Context, i int, planned, now time.Time) (event, func() error, func()) {
+	if g.c.family == familyMUP {
+		index := i % len(g.routes)
+		r := &g.routes[index]
+		teid := nextTEID(index, r.Version)
+		e := event{Kind: "update", RouteType: "st1", Tag: i + 1, Index: index, Version: r.Version + 1, Prefix: r.Prefix, TEID: teid, PlannedNS: planned.UnixNano(), DecisionNS: now.UnixNano()}
+		return e, func() error { return g.st1(ctx, r.Prefix, teid, r.Version+1) }, func() { r.TEID, r.Version = teid, r.Version+1 }
+	}
+	index := i % len(g.vpn)
+	r := &g.vpn[index]
+	sid := vpnSID(r.Version + 1)
+	e := event{Kind: "update", RouteType: "vpn", Tag: i + 1, Index: index, Version: r.Version + 1, Prefix: r.Prefix, SID: sid, PlannedNS: planned.UnixNano(), DecisionNS: now.UnixNano()}
+	return e, func() error { return g.speaker.Advertise(ctx, vpnRoute(r.Prefix, sid, g.c.nextHop, g.c.behavior)) }, func() { r.SID, r.Version = sid, r.Version+1 }
+}
+
+// lateSlot reports a rate slot whose window has already passed. A burst has
+// no slots to miss.
+func (g *generator) lateSlot(start time.Time, i int, active time.Duration, now time.Time) bool {
+	if g.c.rate == 0 {
+		return false
+	}
+	_, late := slot(start, i, g.c.rate, active, now)
+	return late
+}
+
+// runLoad offers the scheduled updates. A late rate slot is skipped and
+// counted, never replayed as a catch-up burst; a burst offers every update
+// immediately.
+func (g *generator) runLoad(ctx context.Context, start time.Time, active time.Duration, slots int) error {
+	var loadErr error
+	for i := 0; i < slots; i++ {
+		planned := start
+		if g.c.rate > 0 {
+			planned, _ = slot(start, i, g.c.rate, active, start)
+		}
+		if err := waitUntil(ctx, planned); err != nil {
+			return errors.Join(loadErr, err)
+		}
+		now := time.Now()
+		e, offer, commit := g.loadUpdate(ctx, i, planned, now)
+		if g.lateSlot(start, i, active, now) {
+			g.state.UpdatesSkipped++
+			if g.c.logUpdates {
+				e.Kind = "skipped"
+				loadErr = errors.Join(loadErr, g.record.write(e))
+			}
+			continue
+		}
+		e.StartNS = time.Now().UnixNano()
+		err := offer()
+		e.EndNS = time.Now().UnixNano()
+		if err != nil {
+			e.Error = err.Error()
+			g.state.UpdatesFailed++
+			loadErr = errors.Join(loadErr, err)
+		} else {
+			commit()
+			g.state.UpdatesOK++
+			if g.state.FirstUpdateStartNS == 0 {
+				g.state.FirstUpdateStartNS = e.StartNS
+			}
+			g.state.LastUpdateStartNS, g.state.LastUpdateEndNS = e.StartNS, e.EndNS
+		}
+		if g.c.logUpdates || err != nil {
+			loadErr = errors.Join(loadErr, g.record.write(e))
+		}
+	}
+	return loadErr
+}
+
+// finalize records the final speaker-accepted state and, for VPNv4, the
+// expected set in the form rq1mapwatch reads.
+func (g *generator) finalize() {
+	g.state.Sessions, g.state.Prefixes = g.routes, g.vpn
+	if g.c.family != familyVPNv4 {
+		return
+	}
+	g.state.ReferenceUnixNS = max(g.state.ReferenceUnixNS, g.state.LastUpdateStartNS)
+	entries := make([]expectedEntry, 0, len(g.vpn)+1)
+	for _, r := range g.vpn {
+		entries = append(entries, expectedEntry{Table: "headend_v4", Prefix: r.Prefix, Segments: []string{r.SID}})
+	}
+	if g.c.sentinel {
+		entries = append(entries, expectedEntry{Table: "headend_v4", Prefix: g.c.sentinelPrefix, Segments: []string{g.state.SentinelSID}})
+	}
+	g.state.Match, g.state.Entries = "subset", &entries
+}
+
+func checkPaths(c config) error {
 	if c.neighbor == "" || c.nextHop == "" || c.startFile == "" || c.log == "" || c.expected == "" {
 		return fmt.Errorf("neighbor, next-hop, start-file, log and expected are required")
 	}
@@ -230,173 +541,137 @@ func run(ctx context.Context, c config) (retErr error) {
 			return fmt.Errorf("output/stop path must not exist: %s", path)
 		}
 	}
-	routes, err := prefixes(c.base, c.sessions)
+	return nil
+}
+
+func run(ctx context.Context, c config) (retErr error) {
+	slots, err := loadSlots(c)
 	if err != nil {
 		return err
+	}
+	if err := checkPaths(c); err != nil {
+		return err
+	}
+	g := &generator{c: c}
+	families := []bgp.Family{bgp.FamilyVPNv4}
+	if c.family == familyMUP {
+		families = []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyVPNv4}
+		g.routes, err = prefixes(c.base, c.sessions)
+	} else {
+		g.vpn, err = vpnPrefixes(c.base, c.prefixes)
+	}
+	if err != nil {
+		return err
+	}
+	if c.sentinel && c.family == familyVPNv4 {
+		for _, r := range g.vpn {
+			if p := netip.MustParsePrefix(r.Prefix); netip.MustParsePrefix(c.sentinelPrefix).Overlaps(p) {
+				return fmt.Errorf("sentinel-prefix %s overlaps load prefix %s", c.sentinelPrefix, r.Prefix)
+			}
+		}
 	}
 	file, err := os.OpenFile(c.log, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	record := &recorder{enc: json.NewEncoder(file)}
-	state := expectedState{Sessions: routes, Rate: c.rate, Burst: c.burst, DurationNS: int64(c.duration)}
+	g.record = &recorder{enc: json.NewEncoder(file)}
+	g.state = expectedState{Family: c.family, Rate: c.rate, Burst: c.burst, DurationNS: int64(c.duration), Slots: slots, Sentinel: c.sentinel}
+	if c.sentinel {
+		g.state.SentinelPrefix = g.sentinelRoute(sidA).Prefix
+	}
 	saved := false
 	defer func() {
 		if !saved {
-			state.Error = fmt.Sprint(retErr)
-			state.EndNS = time.Now().UnixNano()
-			retErr = errors.Join(retErr, saveExpected(c.expected, &state))
+			g.finalize()
+			g.state.Error = fmt.Sprint(retErr)
+			g.state.EndNS = time.Now().UnixNano()
+			retErr = errors.Join(retErr, saveExpected(c.expected, &g.state))
 		}
 		retErr = errors.Join(retErr, file.Sync())
 	}()
-	speaker := gobgp.NewSession(zap.NewNop())
-	if err := speaker.Start(ctx, bgp.GlobalConfig{LocalASN: 65100, RouterID: "10.255.0.2", ListenPort: -1}); err != nil {
+	g.speaker = gobgp.NewSession(zap.NewNop())
+	if err := g.speaker.Start(ctx, bgp.GlobalConfig{LocalASN: 65100, RouterID: "10.255.0.2", ListenPort: -1}); err != nil {
 		return err
 	}
-	defer speaker.Stop(context.Background())
-	if err := speaker.AddPeer(ctx, bgp.PeerConfig{Neighbor: c.neighbor, PeerASN: 65100,
-		Families: []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyVPNv4}, HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 2}); err != nil {
+	defer func() { _ = g.speaker.Stop(context.Background()) }()
+	if err := g.speaker.AddPeer(ctx, bgp.PeerConfig{Neighbor: c.neighbor, PeerASN: 65100,
+		Families: families, HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 2}); err != nil {
 		return err
 	}
-	st1 := func(prefix string, teid uint32, version int) error {
-		return speaker.PushMUPT1ST(ctx, st1Route(prefix, teid, version, c.nextHop))
-	}
-	vpn := func(sid string) error {
-		return speaker.Advertise(ctx, sentinelRoute(sid, c.nextHop))
-	}
-	call := func(e event, fn func() error) error {
-		e.StartNS = time.Now().UnixNano()
-		err := fn()
-		e.EndNS = time.Now().UnixNano()
-		if err != nil {
-			e.Error = err.Error()
-		}
-		return errors.Join(err, record.write(e))
-	}
-	for i, r := range routes {
-		if err := call(event{Kind: "initial", Initial: true, RouteType: "st1", Index: i, Prefix: r.Prefix, TEID: r.TEID, DecisionNS: time.Now().UnixNano()}, func() error { return st1(r.Prefix, r.TEID, 0) }); err != nil {
-			return err
-		}
-	}
-	if err := call(event{Kind: "initial", Initial: true, RouteType: "isd", Index: -1, Prefix: "172.16.0.0/24", SID: "fd00:a:0:100::", DecisionNS: time.Now().UnixNano()}, func() error {
-		return speaker.PushMUPISD(ctx, bgp.MUPRoute{Type: bgp.MUPRouteTypeISD, RD: "65000:7", RTs: []string{"65000:7"}, Prefix: "172.16.0.0/24",
-			SRv6SID: "fd00:a:0:100::", NextHop: c.nextHop, SIDStructure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 72}})
-	}); err != nil {
+	if err := g.advertiseInitial(ctx); err != nil {
 		return err
 	}
-	if err := call(event{Kind: "sentinel", Initial: true, RouteType: "vpn", Index: -1, Prefix: "10.250.0.1/32", SID: "fd00:a::100", DecisionNS: time.Now().UnixNano()}, func() error { return vpn("fd00:a::100") }); err != nil {
-		return err
-	}
-	state.SentinelSID = "fd00:a::100"
 	fmt.Fprintln(os.Stderr, "ready: initial advertisements submitted; driver must gate receiver maps")
 	start, err := awaitStart(ctx, c.startFile, c.readyTimeout)
 	if err != nil {
 		return err
 	}
-	state.StartNS = start.UnixNano()
+	g.state.StartNS = start.UnixNano()
 	active := c.duration
-	if c.burst != 0 {
-		active = 3 * time.Second
+	if c.family == familyMUP && c.burst != 0 {
+		active = 3 * time.Second // the MUP burst profile keeps its fixed window
 	}
-	state.DurationNS = int64(active)
-	// Independent schedules prevent a blocked MUP advertise from serializing
-	// sentinel emission in the instrument itself. Both still share one BGP peer.
+	g.state.DurationNS = int64(active)
 	sentinelDone := make(chan error, 1)
 	go func() {
-		var errs error
-		for i := 0; time.Duration(i)*time.Second < active; i++ {
-			planned, _ := slot(start, i, 1, active, start)
-			if err := waitUntil(ctx, planned); err != nil {
-				sentinelDone <- errors.Join(errs, err)
-				return
-			}
-			now := time.Now()
-			_, late := slot(start, i, 1, active, now)
-			sid := "fd00:b::100"
-			if state.SentinelVersion%2 == 1 {
-				sid = "fd00:a::100"
-			}
-			e := event{Kind: "sentinel", RouteType: "vpn", Tag: i + 1, Index: -1, Version: state.SentinelVersion + 1, Prefix: "10.250.0.1/32", SID: sid, PlannedNS: planned.UnixNano(), DecisionNS: now.UnixNano()}
-			if late {
-				e.Kind = "skipped"
-				errs = errors.Join(errs, record.write(e))
-				continue
-			}
-			if err := call(e, func() error { return vpn(sid) }); err != nil {
-				errs = errors.Join(errs, err)
-			} else {
-				state.SentinelSID, state.SentinelVersion = sid, state.SentinelVersion+1
-			}
+		if !c.sentinel {
+			sentinelDone <- nil
+			return
 		}
-		sentinelDone <- errs
+		sentinelDone <- g.runSentinel(ctx, start, active)
 	}()
-	var loadErr error
-	for i := 0; i < slots; i++ {
-		planned := start
-		if c.rate > 0 {
-			planned, _ = slot(start, i, c.rate, active, start)
-		}
-		if err := waitUntil(ctx, planned); err != nil {
-			loadErr = errors.Join(loadErr, err)
-			break
-		}
-		now := time.Now()
-		index := i % len(routes)
-		r := &routes[index]
-		teid := nextTEID(index, r.Version)
-		e := event{Kind: "update", RouteType: "st1", Tag: i + 1, Index: index, Version: r.Version + 1, Prefix: r.Prefix, TEID: teid, PlannedNS: planned.UnixNano(), DecisionNS: now.UnixNano()}
-		if c.rate > 0 {
-			if _, late := slot(start, i, c.rate, active, now); late {
-				e.Kind = "skipped"
-				loadErr = errors.Join(loadErr, record.write(e))
-				continue
-			}
-		}
-		if err := call(e, func() error { return st1(r.Prefix, teid, r.Version+1) }); err != nil {
-			loadErr = errors.Join(loadErr, err)
-		} else {
-			r.TEID, r.Version = teid, r.Version+1
-		}
-	}
+	loadErr := g.runLoad(ctx, start, active, slots)
 	loadErr = errors.Join(loadErr, <-sentinelDone, waitUntil(ctx, start.Add(active)))
-	state.EndNS, state.Complete = time.Now().UnixNano(), loadErr == nil
+	g.finalize()
+	g.state.EndNS, g.state.Complete = time.Now().UnixNano(), loadErr == nil
 	if loadErr != nil {
-		state.Error = loadErr.Error()
+		g.state.Error = loadErr.Error()
 	}
-	if err := saveExpected(c.expected, &state); err != nil {
+	if err := saveExpected(c.expected, &g.state); err != nil {
 		return errors.Join(loadErr, err)
 	}
 	saved = true
 	fmt.Fprintln(os.Stderr, "load_complete: expected state saved; BGP session held")
+	return errors.Join(loadErr, holdSession(ctx, c))
+}
+
+// holdSession keeps the session up until the driver creates the stop file.
+func holdSession(ctx context.Context, c config) error {
 	deadline := time.Now().Add(c.hold)
 	for time.Now().Before(deadline) {
 		if c.stopFile != "" {
 			if _, err := os.Stat(c.stopFile); err == nil {
-				return loadErr
+				return nil
 			} else if !os.IsNotExist(err) {
-				return errors.Join(loadErr, err)
+				return err
 			}
 		}
 		if err := waitUntil(ctx, time.Now().Add(20*time.Millisecond)); err != nil {
-			return errors.Join(loadErr, err)
+			return err
 		}
 	}
 	if c.stopFile != "" {
-		return errors.Join(loadErr, fmt.Errorf("stop-file hold deadline expired"))
+		return fmt.Errorf("stop-file hold deadline expired")
 	}
-	return loadErr
+	return nil
 }
 
 func main() {
 	var c config
 	flag.StringVar(&c.neighbor, "neighbor", "", "receiver BGP peer address (AS 65100)")
 	flag.StringVar(&c.nextHop, "next-hop", "", "speaker next-hop address")
-	flag.StringVar(&c.base, "base-address", "10.0.2.2", "first IPv4 session address; following /32s are consecutive")
-	flag.IntVar(&c.sessions, "sessions", 64, "64 or 512 initial ST1 sessions")
-	flag.IntVar(&c.rate, "rate", 0, "10, 50 or 200 ST1 updates/s; excludes burst")
-	flag.IntVar(&c.burst, "burst", 0, "512 immediate ST1 updates; excludes rate; sentinel remains active for 3s")
-	flag.DurationVar(&c.duration, "duration", 10*time.Second, "rate load duration, 1s..300s (at most 60000 update slots)")
+	flag.StringVar(&c.family, "family", familyMUP, "mup: ST1 sessions and one ISD; vpnv4: /32 prefixes moving between "+sidA+" and "+sidB)
+	flag.StringVar(&c.base, "base-address", "10.0.2.2", "first IPv4 session or prefix address; following /32s are consecutive")
+	flag.IntVar(&c.sessions, "sessions", 64, "mup: 64 or 512 initial ST1 sessions")
+	flag.IntVar(&c.prefixes, "prefixes", 512, fmt.Sprintf("vpnv4: 1..%d load prefixes", maxPrefixes))
+	flag.IntVar(&c.behavior, "behavior", 32769, "vpnv4: SRv6 endpoint behavior of the load prefixes and the sentinel; 0 uses the family default")
+	flag.BoolVar(&c.sentinel, "sentinel", true, "advertise the sentinel and move it once per second")
+	flag.StringVar(&c.sentinelPrefix, "sentinel-prefix", "10.250.0.1/32", "vpnv4: sentinel prefix (mup always uses 10.250.0.1/32)")
+	flag.IntVar(&c.rate, "rate", 0, fmt.Sprintf("1..%d updates/s, one prefix after another; excludes burst; 0 with no burst moves only the sentinel", maxRate))
+	flag.IntVar(&c.burst, "burst", 0, fmt.Sprintf("1..%d updates offered at once, one prefix after another; excludes rate", maxBurst))
+	flag.DurationVar(&c.duration, "duration", 10*time.Second, fmt.Sprintf("load window, 1s..300s (at most %d update slots); a mup burst uses 3s", maxSlots))
+	flag.BoolVar(&c.logUpdates, "log-updates", true, "log every load update and skipped slot; false logs only failures, initial routes and the sentinel")
 	flag.StringVar(&c.startFile, "start-file", "", "driver atomically publishes future Unix nanoseconds after readiness")
 	flag.DurationVar(&c.readyTimeout, "ready-timeout", 2*time.Minute, "maximum wait for start-file")
 	flag.StringVar(&c.stopFile, "stop-file", "", "driver creates this file after drain/state checks; must not already exist")

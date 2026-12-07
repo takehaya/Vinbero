@@ -7,43 +7,90 @@ import (
 	"fmt"
 	"time"
 
-	"connectrpc.com/connect"
-	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
-	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
+
+// batchOptions bound how many route events one write carries.
+type batchOptions struct {
+	// max is the largest number of events per write; 1 disables batching.
+	max int
+	// window, when positive, keeps collecting for this long after the first
+	// event of a batch unless max arrives first. Zero takes only what is
+	// already queued, so batching never adds waiting time.
+	window time.Duration
+}
 
 // Preserve callback order without blocking GoBGP's delivery goroutine. A
 // backlog overflow or failed write invalidates the measurement, rather than
 // silently dropping an update and reporting a shorter convergence time.
+// With block set, a full queue instead holds the callback, so the backlog
+// waits inside the speaker until the worker catches up.
 type relayWorker struct {
 	queue  chan bgp.RouteEvent
 	failed chan error
 	done   chan struct{}
+	ctx    context.Context
 	cancel context.CancelFunc
+	batch  batchOptions
+	block  bool
 }
 
-func newRelayWorker(ctx context.Context, depth int, apply func(context.Context, bgp.RouteEvent) error) *relayWorker {
+func newRelayWorker(ctx context.Context, depth int, batch batchOptions, block bool, apply func(context.Context, []bgp.RouteEvent) error) *relayWorker {
 	ctx, cancel := context.WithCancel(ctx)
-	w := &relayWorker{queue: make(chan bgp.RouteEvent, depth), failed: make(chan error, 1), done: make(chan struct{}), cancel: cancel}
+	if batch.max < 1 {
+		batch.max = 1
+	}
+	w := &relayWorker{queue: make(chan bgp.RouteEvent, depth), failed: make(chan error, 1), done: make(chan struct{}),
+		ctx: ctx, cancel: cancel, batch: batch, block: block}
 	go func() {
 		defer close(w.done)
 		for {
+			var first bgp.RouteEvent
 			select {
 			case <-ctx.Done():
 				return
-			case ev := <-w.queue:
-				callCtx, release := context.WithTimeout(ctx, 5*time.Second)
-				err := apply(callCtx, ev)
-				release()
-				if err != nil {
-					w.fail(err)
-					return
-				}
+			case first = <-w.queue:
+			}
+			events := w.collect(first)
+			callCtx, release := context.WithTimeout(ctx, 5*time.Second)
+			err := apply(callCtx, events)
+			release()
+			if err != nil {
+				w.fail(err)
+				return
 			}
 		}
 	}()
 	return w
+}
+
+// collect forms one batch, in arrival order, starting with first.
+func (w *relayWorker) collect(first bgp.RouteEvent) []bgp.RouteEvent {
+	events := []bgp.RouteEvent{first}
+	if w.batch.window <= 0 {
+		for len(events) < w.batch.max {
+			select {
+			case ev := <-w.queue:
+				events = append(events, ev)
+			default:
+				return events
+			}
+		}
+		return events
+	}
+	timer := time.NewTimer(w.batch.window)
+	defer timer.Stop()
+	for len(events) < w.batch.max {
+		select {
+		case ev := <-w.queue:
+			events = append(events, ev)
+		case <-timer.C:
+			return events
+		case <-w.ctx.Done():
+			return events
+		}
+	}
+	return events
 }
 
 func (w *relayWorker) submit(ev bgp.RouteEvent) {
@@ -54,6 +101,13 @@ func (w *relayWorker) submit(ev bgp.RouteEvent) {
 	// value so its pointer need not remain owned by the callback.
 	route := *ev.VPN
 	ev.VPN = &route
+	if w.block {
+		select {
+		case w.queue <- ev:
+		case <-w.ctx.Done():
+		}
+		return
+	}
 	select {
 	case w.queue <- ev:
 	default:
@@ -74,28 +128,25 @@ func (w *relayWorker) close() {
 	<-w.done
 }
 
-func applyRoute(ctx context.Context, client vinberov1connect.Headendv4ServiceClient, source string, ev bgp.RouteEvent) error {
-	r := ev.VPN
-	var operationErrors []*v1.OperationError
-	if ev.IsWithdraw {
-		resp, err := client.Headendv4Delete(ctx, connect.NewRequest(&v1.Headendv4DeleteRequest{TriggerPrefixes: []string{r.Prefix}}))
-		if err != nil {
-			return fmt.Errorf("withdraw %s: %w", r.Prefix, err)
+// coalesce reduces a batch to the last event of every prefix, in the order
+// the prefixes first appear. The writes for different prefixes are then
+// independent, so creates and deletes can each go out in one call.
+func coalesce(events []bgp.RouteEvent) (creates []*bgp.VPNRoute, deletes []string) {
+	last := make(map[string]int, len(events))
+	var order []string
+	for i, ev := range events {
+		if _, seen := last[ev.VPN.Prefix]; !seen {
+			order = append(order, ev.VPN.Prefix)
 		}
-		operationErrors = resp.Msg.Errors
-	} else {
-		resp, err := client.Headendv4Create(ctx, connect.NewRequest(&v1.Headendv4CreateRequest{Headendv4S: []*v1.Headendv4{{
-			TriggerPrefix: r.Prefix,
-			Mode:          v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS,
-			SrcAddr:       source, DstAddr: r.SRv6SID, Segments: []string{r.SRv6SID},
-		}}}))
-		if err != nil {
-			return fmt.Errorf("install %s: %w", r.Prefix, err)
+		last[ev.VPN.Prefix] = i
+	}
+	for _, prefix := range order {
+		ev := events[last[prefix]]
+		if ev.IsWithdraw {
+			deletes = append(deletes, prefix)
+		} else {
+			creates = append(creates, ev.VPN)
 		}
-		operationErrors = resp.Msg.Errors
 	}
-	if len(operationErrors) != 0 {
-		return fmt.Errorf("reflect %s: %v", r.Prefix, operationErrors)
-	}
-	return nil
+	return creates, deletes
 }
