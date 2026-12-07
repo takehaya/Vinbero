@@ -352,6 +352,15 @@ message CplanePluginStat {
   // no replay held, running or owed, and the plugin is not dead. This is a
   // point-in-time observation; it does not cover ticks or pending declarations.
   bool delivery_idle = 30;
+  // A WASM plugin's linear memory in 64 KiB pages: the running instance's
+  // size, the largest size any instance of this registration reached, and
+  // the limit it may grow to. Linear memory never shrinks, so memory_pages
+  // is also the running instance's high-water mark; memory_peak_pages keeps
+  // the figure of an instance lost to a restart, such as one that ran out of
+  // memory. All three are zero for a native plugin.
+  uint32 memory_pages = 31;
+  uint32 memory_peak_pages = 32;
+  uint32 memory_max_pages = 33;
 }
 
 // UnrestoredCplanePlugin is a plugin the store held that would not start.

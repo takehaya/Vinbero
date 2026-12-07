@@ -107,7 +107,11 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 		case BGPObserver:
 			i.controller, err = bgpobserver.New(wasm.InputFeatureBGPPath, h.log)
 		default:
-			return fmt.Errorf("native: no constructor for %q", cfg.Implementation)
+			ext, ok := extensions[cfg.Implementation]
+			if !ok {
+				return fmt.Errorf("native: no constructor for %q", cfg.Implementation)
+			}
+			i.controller, err = ext.build(cfg.ConfigBlob, grants, &cplane.Client{Host: h}, h.log)
 		}
 		return err
 	})

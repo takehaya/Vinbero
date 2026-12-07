@@ -9,6 +9,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/cplane"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/sdk/go/cplaneharness"
 )
 
@@ -429,5 +430,23 @@ func TestHarnessRefusesWhatTheDaemonWouldRefuse(t *testing.T) {
 	}}}
 	if err := cplane.ValidateChunk(v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, ok); err != nil {
 		t.Errorf("a valid declaration was refused: %v", err)
+	}
+}
+
+// A plugin author can check how much linear memory the plugin holds
+// against the limit it will run under.
+func TestHarnessReportsLinearMemory(t *testing.T) {
+	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
+		Limits: wasm.Limits{MaxMemoryPages: 512},
+	})
+	before := h.MemoryStats()
+	if before.MaxPages != 512 || before.Pages == 0 || before.Pages > before.MaxPages {
+		t.Fatalf("memory after instantiation = %+v, want a figure within 512 pages", before)
+	}
+	if _, err := h.Route(advertise("10.0.0.0/24", "fd00:2::100")); err != nil {
+		t.Fatalf("advertise: %v", err)
+	}
+	if after := h.MemoryStats(); after.Pages < before.Pages {
+		t.Fatalf("memory went from %d to %d pages; linear memory never shrinks", before.Pages, after.Pages)
 	}
 }

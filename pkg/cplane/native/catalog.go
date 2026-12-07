@@ -9,6 +9,7 @@ import (
 	buildidentity "github.com/takehaya/vinbero"
 
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	"github.com/takehaya/vinbero/sdk/go/cplane"
 )
 
 const (
@@ -37,10 +38,22 @@ func Lookup(id string) (Descriptor, bool) {
 		return Descriptor{ID: id, Version: ImplementationVersion, Identity: identity, Write: true}, true
 	case MUPCompositionObserver, BGPObserver:
 		return Descriptor{ID: id, Version: ImplementationVersion, Identity: identity}, true
-	default:
-		return Descriptor{}, false
 	}
+	if ext, ok := extensions[id]; ok {
+		return Descriptor{ID: id, Version: ImplementationVersion, Identity: identity, Write: ext.write}, true
+	}
+	return Descriptor{}, false
 }
+
+// extension is a controller linked in by a build tag. Ordinary builds have
+// none; a file guarded by a tag adds its controller from init, so the
+// catalog of a daemon built without that tag is unchanged.
+type extension struct {
+	write bool
+	build func(config []byte, grants cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (controller, error)
+}
+
+var extensions = map[string]extension{}
 
 // ValidateIdentity rejects unavailable implementations without executing them.
 func ValidateIdentity(id, version string) error {

@@ -143,7 +143,10 @@ work and finish any goroutines that access callback data before returning.
 `make cplane-example` builds the committed example with standard Go. The runtime
 limits remain 16 MiB of linear memory and 2 seconds per call by default. The
 harness tests 50,000 update/withdraw pairs within that memory limit; larger
-route views may require an explicit higher limit.
+route views may require a higher limit, which the daemon takes from
+`settings.cplane_plugins.limits.max_memory_pages`. `Harness.MemoryStats` reports
+the pages a plugin's instance holds, and `vinbero plugin cplane stats` shows the
+same figure for a running plugin as `MEM_PAGES`.
 
 TinyGo 0.43.0 remains an optional smaller build:
 
