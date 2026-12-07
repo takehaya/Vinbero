@@ -62,7 +62,7 @@ The Manager fixture verifies full FDB and peer values plus owner cleanup.
 The optional privileged test loads anonymous BPF maps and verifies the same representative lifecycle without attaching an XDP program or claiming packet interoperability:
 
 ```sh
-go test -exec 'sudo env VINBERO_CPLANE_PARITY=1 VINBERO_CPLANE_EVPN_BPF=1' \
+go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_PARITY=1 VINBERO_CPLANE_EVPN_BPF=1" \
   -race -timeout 35m \
   -run '^TestEVPNControllerOwnedBPFMaps$' ./pkg/cplane
 ```
@@ -73,7 +73,7 @@ From the repository root, run them with BPF and network-namespace privileges:
 
 ```sh
 make cplane-evpn-imet
-go test -exec "sudo env VINBERO_CPLANE_EVPN_PACKET=1 VINBERO_CPLANE_EVPN_WIRE=1 VINBERO_CPLANE_EVPN_WASM=$PWD/out/cplane-evpn-imet.wasm" \
+go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_EVPN_PACKET=1 VINBERO_CPLANE_EVPN_WIRE=1 VINBERO_CPLANE_EVPN_WASM=$PWD/out/cplane-evpn-imet.wasm" \
   -v -race -count 1 -timeout 35m \
   -run '^TestEVPNController(Packet|Wire)Lifecycle$' ./pkg/cplane
 ```

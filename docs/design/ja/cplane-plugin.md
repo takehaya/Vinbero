@@ -701,9 +701,23 @@ grants を誤読しても宣言が拒否されるだけで、書ける範囲は�
 guest は、`grants` を提供しない host では import の検査で起動前に拒否されます。
 
 MUP と EVPN の context input envelope には grants を入れていません。envelope が
-運ぶのは、host が経路を絞り込む context の割り当てと operator の payload です。
+運ぶのは、host が経路を絞り込む context の割り当て、host が一度に渡す path の
+上限 (input policy の `max_paths`。既定 4096、最大 65536) と operator の payload です。
 grants は context 登録の plugin も同じ関数で読めるので、envelope の形式は
 変えずに済みます。
+
+SDK の `routes.View` と `resolve.Engine` は、制限を指定しないと envelope の
+`max_paths` に合わせて保持する path の数、byte 数 (1 path あたり 2 KiB、最小 8 MiB)、
+評価の work (1 path あたり 256、最小 2^20) を決めます。MUP と EVPN の controller は
+この既定を使うので、policy の `max_paths` を上げると guest が保持できる経路も増えます。
+WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が持てる
+量の quota (`settings.cplane_plugins.quotas.max_headend_entries` など) は別の設定です。
+4096 を超える session を持つ MUP の controller には quota も上げます。1 回の宣言 (1 つの
+transaction) に入れられる entry の数は、その宣言が数えられる quota に合わせます。headend の
+宣言は headend の quota、広告と local SID はそれぞれの quota、composition は headend と広告の
+quota の合計です。下限は 4096、上限は 131072 で、無制限の quota でも 1 回の宣言はこの上限までです。
+memory 上限が path の数に足りないと、guest は入力の不足を報告する代わりに memory を使い切って
+trap し、再起動を繰り返した後に止まります。`max_paths` と memory 上限は合わせて決めます。
 
 ## claim と built-in state の関係
 
@@ -1191,6 +1205,16 @@ plugin には両方を与えます。`stats` は動いている plugin と、res
 claim だけ残っている plugin の両方を出し、scope は本体の表とは別の block に
 出します。後者は `vinbero plugin cplane forget --name <plugin>` で落とせます。
 
+`stats` の `MEM_PAGES` は WASM の plugin の linear memory を `現在/最大/上限` の
+64 KiB page 数で表示し、RPC では `memory_pages`、`memory_peak_pages`、`memory_max_pages` です。
+host が guest を呼ぶたびに、呼び出しが戻った時点 (trap や timeout で終わった呼び出しも含む) の
+大きさを記録します。linear memory は縮まないので、現在の値は動いている instance の最高水位です。
+最大は同じ登録のうち再起動で入れ替わった instance も含めた値で、memory を使い切って落ちた
+instance の値が残ります。同じ名前で登録し直すと 0 から数え直します。上限は host の
+`max_memory_pages` と module が宣言した上限の小さい方です。現在の値が上限に近づくと、上限を
+超えて memory を増やす割り当てが失敗し、標準 Go の guest は out of memory で trap します。
+native の plugin は上限を持たないので `-` です。
+
 `stats` の `FAMILIES` は登録した購読 family を表示し、省略時は `all` です。
 RPC の `families` はこの場合に空配列になります。`DELIVERY_IDLE` と RPC の
 `delivery_idle` は、受け付けた event と replay の完了 barrier の処理が終わり、
@@ -1274,10 +1298,17 @@ wazero が `_initialize` で Go runtime と package を初期化してから SDK
 実時計、SDK の `NowMonotonic` と tick は host が渡す plugin 用の時計です。guest は
 host から呼ばれている間だけ動き、定期処理には tick を使います。callback の data を
 使う goroutine は callback 内で完了させます。sleep 中も call timeout を守ります。
+ほかの goroutine は、呼び出しを処理している goroutine が block するか譲ったときにしか動きません。
+そこで adapter は `configure`、`handle_events`、`on_tick` が戻る前に 1 回 scheduler に譲ります。
+callback が block しない plugin でも、これで GC の background の mark worker と sweeper が
+回収を終えられます。譲らないと、呼び出しの途中で始まった GC が終わらず、heap が呼び出しのたびに
+memory 上限まで増えることがあります。
 
 既定の memory 上限は 16 MiB、call timeout は 2 秒です。harness はこの memory 上限で
 50,000 回の advertise / withdraw を実行し、GC による回収を確認します。保持する経路が
-増える plugin は必要な memory 上限を明示して登録します。
+増える plugin では、daemon の `settings.cplane_plugins.limits.max_memory_pages` で上限を
+上げてから登録します ([configuration.md](configuration.md#settingscplane_plugins))。
+必要な量は harness の `MemoryStats` と、稼働中の `stats` の `MEM_PAGES` で確かめられます。
 
 小さい artifact が必要な場合は `make cplane-example-tinygo` で TinyGo 0.43.0 版の
 `plugin.tinygo.wasm` を作れます。既定の Go artifact は置き換えません。

@@ -46,7 +46,7 @@ func newScaleFixture(t testing.TB, n, batch int, change, endpoints string) scale
 	if endpoints != "shared" && endpoints != "varied" {
 		t.Fatal("VINBERO_CPLANE_ENDPOINTS must be shared or varied")
 	}
-	if n < 1 || n > 1024 || batch < 1 || batch > n || (change != "st1" && change != "isd") || (change == "isd" && batch != 1) {
+	if n < 1 || n > 65536 || batch < 1 || batch > n || (change != "st1" && change != "isd") || (change == "isd" && batch != 1) {
 		t.Fatal("invalid scale fixture")
 	}
 	f := scaleFixture{sessions: n, batch: batch, change: change, endpoints: endpoints}
@@ -200,6 +200,7 @@ func BenchmarkCompositionScale(b *testing.B) {
 	sink := &scaleSink{}
 	ctx := context.Background()
 	var run func(int)
+	var guest *wasm.Instance
 	switch stage {
 	case "core", "encode":
 		controller := scaleController(b, sink)
@@ -234,6 +235,14 @@ func BenchmarkCompositionScale(b *testing.B) {
 		}
 	case "native", "wasm":
 		cfg := wasm.Config{Name: "scale-bench", ConfigBlob: configuration(false), Ops: ops, Capabilities: wasm.Capabilities{wasm.CapMUP: {}}}
+		if pages := os.Getenv("VINBERO_CPLANE_MEMORY_PAGES"); pages != "" {
+			// 65,536 pages is the 4 GiB WebAssembly maximum.
+			limit, err := strconv.ParseUint(pages, 10, 32)
+			if err != nil || limit == 0 || limit > 65536 {
+				b.Fatal("VINBERO_CPLANE_MEMORY_PAGES must be a page count from 1 to 65536")
+			}
+			cfg.Limits.MaxMemoryPages = uint32(limit)
+		}
 		var instance eventInstance
 		var err error
 		if stage == "native" {
@@ -246,7 +255,9 @@ func BenchmarkCompositionScale(b *testing.B) {
 				cfg.Module = parityModule(b, false)
 			}
 			if err == nil {
-				instance, err = wasm.Instantiate(ctx, cfg)
+				if guest, err = wasm.Instantiate(ctx, cfg); err == nil {
+					instance = guest
+				}
 			}
 		}
 		if err != nil {
@@ -322,6 +333,13 @@ func BenchmarkCompositionScale(b *testing.B) {
 	}
 	b.ReportMetric(float64(batch), "updates/batch")
 	b.ReportMetric(float64(n), "sessions")
+	if guest != nil {
+		// Linear memory never shrinks, so this is the instance's high-water
+		// mark over setup and every iteration.
+		memory := guest.MemoryStats()
+		b.ReportMetric(float64(memory.Pages), "pages")
+		b.ReportMetric(float64(memory.MaxPages), "max-pages")
+	}
 	if dir := os.Getenv("VINBERO_CPLANE_TRACE_DIR"); dir != "" && b.N > 1 {
 		if err := os.Mkdir(dir, 0700); err != nil {
 			b.Fatal(err)

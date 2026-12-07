@@ -136,6 +136,11 @@ type vpnGroupTable struct {
 	localASN uint32
 	nextID   uint32
 	freeIDs  []uint32
+	// retain keeps the earlier run's groups at reset, for graceful restart
+	// (WithGracefulRestart); retainedIDs are their ids, removed by
+	// Applier.SweepRetained.
+	retain      bool
+	retainedIDs []uint32
 }
 
 func newVPNGroupTable(ecmp ecmpOps, localASN uint32, logger *zap.Logger) *vpnGroupTable {
@@ -205,6 +210,11 @@ func (t *vpnGroupTable) groupOwner() bpf.OwnerTag {
 // fallback segments, so a group that has just been deleted resolves to
 // single-path forwarding rather than a drop, until BGP re-advertises and
 // the group is rebuilt.
+//
+// Under graceful restart (retain) the groups stay, so the earlier run's
+// triggers keep forwarding over every path, and their ids are recorded for
+// the sweep. New groups are allocated above them, so none of them is handed
+// to another prefix while a trigger may still name it.
 func (t *vpnGroupTable) reset() {
 	owners, err := t.ecmp.ListEcmpGroupOwners()
 	if err != nil {
@@ -216,6 +226,10 @@ func (t *vpnGroupTable) reset() {
 		if owner != mine {
 			continue
 		}
+		if t.retain {
+			t.retainedIDs = append(t.retainedIDs, id)
+			continue
+		}
 		if err := t.ecmp.DeleteEcmpGroup(id, mine); err != nil {
 			t.logger.Error("sweep stale ecmp group", zap.Uint32("group_id", id), zap.Error(err))
 			continue
@@ -223,6 +237,11 @@ func (t *vpnGroupTable) reset() {
 		t.logger.Info("swept ecmp group left by a previous run", zap.Uint32("group_id", id))
 	}
 
+	// The kept groups are known from the owner table even if the group
+	// table cannot be read below: allocate above them either way.
+	for _, id := range t.retainedIDs {
+		t.nextID = max(t.nextID, id)
+	}
 	groups, err := t.ecmp.ListEcmpGroups()
 	if err != nil {
 		t.logger.Error("list ecmp groups; id allocation may collide with surviving groups", zap.Error(err))

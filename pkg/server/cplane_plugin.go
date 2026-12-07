@@ -207,6 +207,9 @@ func (s *PluginServer) CplanePluginStats(
 			MaxLocalSids:        uint32(st.Quotas.MaxLocalSIDs),
 			Since:               timestamppb.New(st.Since),
 			PendingDeclarations: uint32(st.PendingDeclarations),
+			MemoryPages:         st.MemoryPages,
+			MemoryPeakPages:     st.MemoryPeakPages,
+			MemoryMaxPages:      st.MemoryMaxPages,
 			Scope: &v1.CplanePluginScope{
 				Locators:        st.Scope.Locators,
 				Vrfs:            st.Scope.VRFs,

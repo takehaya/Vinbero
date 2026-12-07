@@ -193,8 +193,8 @@ func parseInputPolicy(raw *v1.CplaneInputPolicy, families []bgp.Family) (*inputP
 	if limit == 0 {
 		limit = 4096
 	}
-	if limit > 65536 {
-		return nil, fmt.Errorf("input: max_paths exceeds 65536")
+	if limit > sdk.MaxInputPaths {
+		return nil, fmt.Errorf("input: max_paths exceeds %d", sdk.MaxInputPaths)
 	}
 	if spec.MaxBatchEvents > 16 {
 		return nil, fmt.Errorf("input: max_batch_events must be 0, 1, or 2..16")
@@ -219,7 +219,7 @@ func (p *inputPolicy) configure(payload []byte) ([]byte, error) {
 	if p == nil {
 		return payload, nil
 	}
-	cfg := &v1.PluginInputConfig{Version: 1, Payload: payload, Codec: bgp.BGPPathCodec}
+	cfg := &v1.PluginInputConfig{Version: 1, Payload: payload, Codec: bgp.BGPPathCodec, MaxPaths: uint32(p.maxPaths)}
 	for _, c := range p.contexts {
 		cfg.Contexts = append(cfg.Contexts, &v1.PluginInputContext{Name: c.spec.Name, Families: c.families})
 	}

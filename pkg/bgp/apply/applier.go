@@ -144,7 +144,13 @@ type Applier struct {
 	// before it unlocks.
 	vpnWriteFailed bool
 	mupWriteFailed bool
-	logger         *zap.Logger
+	// retained is the earlier run's forwarding state, kept under graceful
+	// restart until SweepRetained (guarded by vpnMu once routes arrive);
+	// nil otherwise. unicast tracks the unicast prefixes this run
+	// installed, under graceful restart only.
+	retained *retainedState
+	unicast  *unicastHeld
+	logger   *zap.Logger
 }
 
 // NewApplier wires an Applier. srcLocator names the locator whose prefix
@@ -187,6 +193,9 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 	a.resetMUPOwned()
 	a.resetEVPNGroups()
 	a.vpnGroups.reset()
+	if a.retained != nil {
+		a.retainEarlierRun(dp)
+	}
 	return a
 }
 
@@ -439,7 +448,9 @@ func (a *Applier) applyVPN(vr *bgp.VPNRoute, src bgp.PathSource, withdraw bool, 
 		// drops only this path: the prefix survives on whatever other PEs
 		// still advertise it. An entry a previous run wrote is not this
 		// process's to find: the boot removes them all
-		// (PurgeBuiltinHeadends) before the data plane is attached.
+		// (PurgeBuiltinHeadends) before the data plane is attached, or,
+		// under graceful restart, SweepRetained removes the ones no route
+		// wrote again.
 		a.removeVPNRoute(rk, nil)
 		return
 	}
@@ -544,11 +555,14 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, withdraw bool) {
 			zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
+	unlock := a.unicast.lock()
+	defer unlock()
 	if withdraw {
 		if err := a.fib.Delete(prefix); err != nil {
 			a.logger.Error("withdraw unicast route",
 				zap.String("prefix", ur.Prefix), zap.Error(err))
 		}
+		a.unicast.setLocked(prefix, false)
 		return
 	}
 	r := fib.Route{Prefix: prefix}
@@ -566,6 +580,7 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, withdraw bool) {
 			zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
+	a.unicast.setLocked(prefix, true)
 	a.logger.Info("unicast route installed", zap.String("prefix", ur.Prefix))
 }
 

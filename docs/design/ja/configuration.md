@@ -108,6 +108,26 @@ settings:
 
 pin 対象は `pkg/bpf/bpf.go` の `pinnedControlMaps` に並ぶ制御マップです。SID (`sid_function_map`、`sid_aux_map`)、headend (`headend_v4_map`、`headend_v6_map`、`headend_l2_map`)、FDB と bd_peer、MUP F-TEID、`dx2v_map`、`sr_policy_map`、ECMP group、`service_ingress_map` と、それぞれの owner map がこれにあたります。stats / slot_stats / PROG_ARRAY / `ecmp_live_map` などは pin しません。既存の pin を使える条件 (key サイズを含む) は [persistence.md](persistence.md#pin-の互換条件) を参照してください。
 
+### `settings.graceful_restart.*`
+
+vinberod を再起動しても (計画した停止でも crash でも)、BGP で学んだ経路の転送を続けるためのオプションです。デフォルト無効で、`settings.pin_maps.enabled` が必要です (無ければ設定の読み込みで失敗します)。仕組みと対象は [srv6_bgp.md の graceful restart](srv6_bgp.md#graceful-restart) を参照してください。
+
+| キー | 型 | デフォルト | 説明 |
+|---|---|---|---|
+| `enabled` | bool | `false` | graceful restart を有効にする |
+| `restart_time_sec` | uint | `120` | BGP の Graceful Restart Capability で相手に伝える Restart Time (1..4095 秒)。再起動した vinberod が、相手の End-of-RIB を待って前回の状態を保つ上限にも使います |
+
+```yaml
+settings:
+  pin_maps:
+    enabled: true
+  graceful_restart:
+    enabled: true
+    restart_time_sec: 120
+```
+
+相手の vinberod も有効にすると、互いの再起動の間、相手の経路を保ちます。
+
 ### `settings.state_path`
 
 ネットワークリソース (Bridge / VRF) の **管理状態を永続化する JSON ファイル**。詳しくは [persistence.md](persistence.md) を参照。
@@ -180,6 +200,34 @@ settings:
       capacity: 65536
     max_segments: 10
 ```
+
+### `settings.cplane_plugins.*`
+
+control-plane plugin ([cplane-plugin.md](cplane-plugin.md)) の保存先と、1 つの plugin が持てる量 (quota) と実行に使える量 (limits) を決めます。`0` または省略で既定値になります。
+
+| キー | デフォルト | 説明 |
+|---|---|---|
+| `enabled` | `true` | 登録を `path` に保存し、daemon の再起動後に戻す。`false` でも登録と実行はできる |
+| `native_enabled` | `true` | daemon に組み込んだ native controller の登録を許す |
+| `path` | `/var/lib/vinbero/cplane-plugins` | 登録の保存先 |
+| `quotas.max_headend_entries` | `4096` | 1 plugin が持てる headend の key (v4 と v6 の合計)。負の値で無制限。1 回の宣言は 131072 件まで |
+| `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限。1 回の宣言は 131072 件まで |
+| `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限。1 回の宣言は 131072 件まで |
+| `limits.max_module_bytes` | `16777216` (16 MiB) | 読み込む WASM module の大きさの上限 |
+| `limits.max_memory_pages` | `256` (16 MiB) | WASM の linear memory の上限。単位は 64 KiB の page |
+| `limits.call_timeout_ms` | `2000` | guest を 1 回呼ぶときの時間の上限。超えると instance を作り直す |
+| `limits.max_buffer_bytes` | `4194304` (4 MiB) | 1 回の event batch や返り値の大きさの上限 |
+
+```yaml
+settings:
+  cplane_plugins:
+    limits:
+      max_memory_pages: 1024   # 64 MiB
+```
+
+`limits` は登録の時点の値を登録と一緒に保存します。再起動後の restore は保存した値を使うので、設定を変えた値はその後に登録した plugin に効きます。登録済みの plugin に当てるには登録し直します。設定で指定しなかった項目は保存せず、その時点の設定か既定値を使います。native controller は `max_module_bytes` と `max_memory_pages` の対象外で、`call_timeout_ms` は host の関数を呼んだときと処理が戻ったときに確かめるだけです (実行中の処理は止めません)。
+
+WASM の plugin が使っている memory は `vinbero plugin cplane stats` の `MEM_PAGES` に `現在/最大/上限` の page 数で出ます ([cplane-plugin.md](cplane-plugin.md#運用))。
 
 ### `vrfs.*`
 

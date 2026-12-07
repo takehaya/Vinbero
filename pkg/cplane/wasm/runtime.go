@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tetratelabs/wazero"
@@ -141,6 +142,52 @@ type Instance struct {
 	// parameter. It is set only during initialization or under callMu.
 	activeCall context.Context
 	stderr     guestStderr
+
+	// memoryPages and memoryMaxPages are sampled on the calling goroutine
+	// after each call into the guest and read from any goroutine.
+	memoryPages    atomic.Uint32
+	memoryMaxPages atomic.Uint32
+}
+
+// MemoryStats describes an instance's linear memory, in 64 KiB pages.
+//
+// Linear memory never shrinks, so Pages is also the most this instance has
+// held. A guest whose Pages reaches MaxPages has no room left to grow: its
+// next allocation that needs more memory fails, which a Go guest reports as
+// an out-of-memory fatal error and the host sees as a trap.
+type MemoryStats struct {
+	// Pages is the size of linear memory when the last call into the guest
+	// returned, including a call that trapped or ran out of time.
+	Pages uint32
+	// MaxPages is the most the memory may grow to: the host's
+	// MaxMemoryPages, or the module's own declared maximum if lower.
+	MaxPages uint32
+}
+
+// MemoryStats reports the instance's linear memory as of the last call into
+// the guest. It is safe to call concurrently with calls into the guest.
+func (i *Instance) MemoryStats() MemoryStats {
+	return MemoryStats{Pages: i.memoryPages.Load(), MaxPages: i.memoryMaxPages.Load()}
+}
+
+// sampleMemory records the guest's linear-memory size. It runs on the
+// goroutine that made the call, so it never reads the memory while the
+// guest may be growing it.
+func (i *Instance) sampleMemory() {
+	if i.mod == nil {
+		return
+	}
+	mem := i.mod.Memory()
+	if mem == nil {
+		return
+	}
+	// Grow(0) reports the size in pages without changing it; Size() in
+	// bytes overflows to zero at the 4 GiB maximum.
+	pages, _ := mem.Grow(0)
+	i.memoryPages.Store(pages)
+	if limit, _ := mem.Definition().Max(); limit != 0 {
+		i.memoryMaxPages.Store(limit)
+	}
 }
 
 // Config describes one plugin to instantiate.
@@ -299,6 +346,7 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 		return nil, fmt.Errorf("wasm: instantiate %q: %w", cfg.Name, inst.classify(instCtx, err))
 	}
 	inst.mod = mod
+	inst.sampleMemory()
 
 	// Language runtimes that need to initialize do it here. Go, TinyGo and
 	// Rust emit a reactor initializer, and calling an exported
@@ -536,6 +584,7 @@ func (i *Instance) callContext(ctx context.Context) (context.Context, context.Ca
 	return callCtx, func() {
 		cancel()
 		i.activeCall = previous
+		i.sampleMemory()
 	}
 }
 

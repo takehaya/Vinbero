@@ -80,6 +80,11 @@ func TestInputCatalogAndFiltering(t *testing.T) {
 	if e != nil || string(catalog.Payload) != "payload" || len(catalog.Contexts) != 2 {
 		t.Fatalf("catalog %+v %v", catalog, e)
 	}
+	// The guest is told how many paths the host may deliver, so the view it
+	// keeps is not smaller than what the host sends.
+	if catalog.MaxPaths != 4096 {
+		t.Fatalf("envelope max_paths = %d, want the default 4096", catalog.MaxPaths)
+	}
 	d := &inputDelivery{policy: p}
 	r := inputRoute(t, "65000:8")
 	out, e := d.prepare(inputBatch(r))
@@ -374,5 +379,23 @@ func TestInputAuthorityRequiresNewManifestVersion(t *testing.T) {
 	}
 	if _, err = store.List(); err == nil {
 		t.Fatal("legacy version carrying context authority accepted")
+	}
+}
+
+// The envelope carries the policy's own max_paths.
+func TestInputConfigCarriesMaxPaths(t *testing.T) {
+	policy := compositionPolicy()
+	policy.MaxPaths = 20000
+	p, err := parseInputPolicy(policy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := p.configure(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := sdk.DecodeInputConfig(wire, sdk.FeatureBGPPath|sdk.FeatureInputContexts)
+	if err != nil || catalog.MaxPaths != 20000 {
+		t.Fatalf("catalog %+v %v, want max_paths 20000", catalog, err)
 	}
 }

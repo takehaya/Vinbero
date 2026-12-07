@@ -119,6 +119,21 @@ is included, and changing batch width does not measure an offered arrival rate.
 Keep resource limits fixed and report failed cases rather than reducing N or
 raising limits after seeing results.
 
+N may be up to 65,536, but the controller's route view holds at most 4,096
+paths, so 4,095 sessions and the ISD is the largest fixture it accepts; a
+larger N fails the replay as input incomplete.
+`VINBERO_CPLANE_MEMORY_PAGES` sets the WASM linear-memory limit in 64 KiB pages
+(default 256, 16 MiB), and the `wasm` stage reports `pages` and `max-pages`.
+Linear memory never shrinks, so `pages` is the instance's high-water mark over
+the replay, the checks and every timed iteration.
+A replay that runs out of memory fails the benchmark with the guest's report.
+
+## Fault injection
+
+[`plugins/faulty`](plugins/faulty/README.md) is a control-plane plugin that
+injects one selected fault, built as WASM and as a native controller from one
+source, for measuring how far the failure of one plugin reaches.
+
 ## Concurrent update source
 
 `make bench-rq1-build` also builds `out/bench/rq1mupload`, which holds one BGP

@@ -44,6 +44,9 @@ func TestPluginSurvivesSustainedChurn(t *testing.T) {
 	}
 
 	// It is still working at the end, not merely still alive.
+	if mem := h.MemoryStats(); mem.MaxPages != soakMemoryPages || mem.Pages > mem.MaxPages {
+		t.Fatalf("memory after the churn = %+v, want at most %d pages", mem, soakMemoryPages)
+	}
 	decl, ok := h.LastDeclaration()
 	if !ok {
 		t.Fatal("the plugin stopped declaring during the churn")

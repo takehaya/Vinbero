@@ -112,12 +112,21 @@ jobs:
           make -C sdk/examples/plugin-end BPF_CLANG=clang-18
           make -C sdk/examples/plugin-h-encaps BPF_CLANG=clang-18
 
+      # The tests below run under sudo, and some build Go code themselves
+      # (WASM guests) with the go on PATH. sudo resets PATH to its
+      # secure_path, which finds the runner's own Go instead of the one
+      # setup-go installed for go.mod, so each step passes PATH through.
+      - name: Check the Go toolchain seen under sudo
+        run: |
+          echo "setup-go: $(go env GOVERSION); sudo: $(sudo go env GOVERSION 2>/dev/null || echo none)"
+          test "$(sudo -E env PATH="$PATH" go env GOVERSION)" = "$(go env GOVERSION)"
+
       - name: Test EVPN controller with anonymous owned BPF maps
-        run: go test -exec "sudo env VINBERO_CPLANE_PARITY=1 VINBERO_CPLANE_EVPN_BPF=1" -race -timeout 35m -run '^TestEVPNControllerOwnedBPFMaps$' ./pkg/cplane
+        run: go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_PARITY=1 VINBERO_CPLANE_EVPN_BPF=1" -race -timeout 35m -run '^TestEVPNControllerOwnedBPFMaps$' ./pkg/cplane
 
       - name: Test EVPN controller packet and interface lifecycle
         run: |
-          go test -exec "sudo env VINBERO_CPLANE_EVPN_PACKET=1 VINBERO_CPLANE_EVPN_WIRE=1 VINBERO_CPLANE_EVPN_WASM=$PWD/out/cplane-evpn-imet.wasm" \
+          go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_EVPN_PACKET=1 VINBERO_CPLANE_EVPN_WIRE=1 VINBERO_CPLANE_EVPN_WASM=$PWD/out/cplane-evpn-imet.wasm" \
             -v -race -count 1 -timeout 35m \
             -run '^TestEVPNController(Packet|Wire)Lifecycle$' ./pkg/cplane
 
@@ -136,7 +145,12 @@ jobs:
           # test -n catches an empty list.
           pkgs=$(go list ./... | grep -v '/sdk/go/cplaneharness$')
           test -n "$pkgs"
-          VINBERO_CPLANE_PARITY=1 go test -exec "sudo -E" -race -covermode=atomic -coverprofile=coverage.out -v -timeout 35m $pkgs
+          VINBERO_CPLANE_PARITY=1 go test -exec "sudo -E env PATH=$PATH" -race -covermode=atomic -coverprofile=coverage.out -v -timeout 35m $pkgs
+
+      # The fault-injection controller is linked only by its build tag, so
+      # the run above does not see it.
+      - name: Test the fault-injection native controller
+        run: go test -race -count=1 -tags faultinject -run 'Faulty' ./pkg/cplane/native
 
   # The harness package alone takes about 18 minutes, so it runs beside the
   # rest of the unit tests instead of after them.
@@ -160,7 +174,7 @@ jobs:
         run: make cplane-example
 
       - name: Run the cplane harness tests
-        run: go test -exec "sudo -E" -race -covermode=atomic -coverprofile=coverage.out -v -timeout 35m ./sdk/go/cplaneharness
+        run: go test -exec "sudo -E env PATH=$PATH" -race -covermode=atomic -coverprofile=coverage.out -v -timeout 35m ./sdk/go/cplaneharness
 
   sdk-archive-verify:
     name: SDK Archive Verify
@@ -284,6 +298,7 @@ jobs:
           - custom-cdplane-behavior
           - device-attach
           - cni-l3
+          - cni-l2
         # settings.l2.bum_mode. Every example runs in the default tc mode; the
         # BUM examples also run in xdp mode, in generic XDP (on a runner
         # kernel whose generic broadcast copies share a buffer, that checks
@@ -350,7 +365,7 @@ jobs:
           make cplane-custom-cdplane-behavior
 
       - name: Install the CNI reference plugins (host-local IPAM)
-        if: matrix.example == 'cni-l3'
+        if: matrix.example == 'cni-l3' || matrix.example == 'cni-l2'
         run: sudo apt-get install -y --no-install-recommends containernetworking-plugins
 
       - name: Setup test environment

@@ -219,6 +219,8 @@ VRF BGP binding has no access circuits; imported L3 routes are installed in this
 
 BGP を有効にして起動すると、vinberod は data plane を attach する前に、前回の起動でこの node の BGP applier が書いた headend の entry (VPN の trigger と MUP の downlink) と MUP uplink の F-TEID entry を、すべての VRF から消します。EVPN の状態も同じく attach の前に消します。消すのは applier の owner (`OwnerBGPEVPN`) を持つ FDB entry と bridge domain の peer、Ethernet Segment の peer 番号範囲 (applier だけが使います) の peer とそこを指す FDB entry、segment の ECMP group です。FDB entry を先に、peer を後に消し、group は両方が消えてから消します。operator、plugin、別の ASN の entry は owner で見分けて残します。pin した map では entry が再起動を越えて残り、binding が停止中に変わった場合などに、経路がもう import されない VRF に残るためです。残ると、その VRF のパケットが別の tenant の PE へ encap されます。経路は BGP から受信し直して書き直します。そのため `pin_maps` を有効にした再起動でも、BGP 由来の転送は経路を受信し直すまで止まります。operator、plugin、MUP gate の entry は消しません (uplink の無い gate は何も転送しません)。消せない entry があれば起動を止めます。
 
+`settings.graceful_restart.enabled` のときは、VPN の trigger と ECMP group は消さずに残し、経路を受け直すまでそのまま転送します。受け直さなかった分は、全 neighbor の End-of-RIB の後 (か `restart_time_sec` の後) に消します。binding が停止中に変わった場合、そこまでは前の binding のまま転送します。MUP と EVPN の entry は上のとおり消します ([srv6_bgp.md](srv6_bgp.md#graceful-restart))。
+
 ## kernel device facet
 
 End.DT4/DT6/DT46 は decap 後に `bpf_fib_lookup(ifindex=VRF device)` で per-VRF FIB を引くため、Linux VRF device が必要です。この device の lifecycle を VRF オブジェクトが持ちます。

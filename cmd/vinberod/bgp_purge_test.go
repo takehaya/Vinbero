@@ -62,7 +62,7 @@ func TestPurgeBGPHeadendsRemovesAnEarlierRunsEntries(t *testing.T) {
 		}
 	}
 
-	if err := purgeBGPHeadends(m, asn, zap.NewNop()); err != nil {
+	if err := purgeBGPHeadends(m, asn, false, zap.NewNop()); err != nil {
 		t.Fatal(err)
 	}
 	v4, err := m.ListHeadendV4OwnerIDs()
@@ -120,7 +120,65 @@ func (failingPurge) DeleteMupUplinkV6Owned(uint32, string, uint32, uint8, bpf.Ow
 // A purge that cannot finish stops the boot: forwarding must not start over
 // entries that may belong to another VRF.
 func TestPurgeBGPHeadendsFailureIsFatal(t *testing.T) {
-	if err := purgeBGPHeadends(failingPurge{}, 65100, zap.NewNop()); err == nil {
+	if err := purgeBGPHeadends(failingPurge{}, 65100, false, zap.NewNop()); err == nil {
 		t.Fatal("a failed purge must fail the boot")
+	}
+}
+
+// Under graceful restart the boot keeps the VPN triggers an earlier run
+// wrote, in every VRF: they forward until BGP has delivered their routes
+// again. The MUP entries go as before. Needs root (it loads the BPF
+// collection).
+func TestPurgeBGPHeadendsKeepsVPNUnderGracefulRestart(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	m := bpf.NewMapOperations(objs)
+	t.Cleanup(func() { _, _ = m.ForceFlushHeadendV4(); _, _ = m.ForceFlushHeadendV6() })
+
+	const asn = 65100
+	segs, n, _ := bpf.ParseSegments([]string{"fd00:2::1"})
+	entry := func() *bpf.HeadendEntry {
+		return &bpf.HeadendEntry{Mode: uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS), NumSegments: n, Segments: segs}
+	}
+	vpn := bpf.OwnerBGPVPN(asn, "")
+	kept := []bpf.HeadendID{{VRF: 0, Prefix: "10.2.0.0/24"}, {VRF: 7, Prefix: "10.2.0.0/24"}}
+	for _, id := range kept {
+		if err := m.CreateHeadendV4In(id.VRF, id.Prefix, entry(), vpn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.CreateHeadendV6In(7, "2001:db8:2::/64", entry(), vpn); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateHeadendV4In(7, "10.4.0.1/32", entry(), bpf.OwnerBGPMUP(asn, "65100:1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateMupUplinkV4Owned(7, "192.0.2.1", 0x100, 32, entry(), bpf.OwnerBGPMUP(asn, "65100:1")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := purgeBGPHeadends(m, asn, true, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	v4, err := m.ListHeadendV4OwnerIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v4) != len(kept) {
+		t.Errorf("v4 owners left = %v, want the VPN triggers %v", v4, kept)
+	}
+	for _, id := range kept {
+		if v4[id] != vpn {
+			t.Errorf("VPN trigger %s removed", id)
+		}
+	}
+	if v6, err := m.ListHeadendV6OwnerIDs(); err != nil || len(v6) != 1 {
+		t.Errorf("v6 owners left = %v %v, want the VPN trigger", v6, err)
+	}
+	if uplinks, err := m.ListMupUplinkV4Owners(); err != nil || len(uplinks) != 0 {
+		t.Errorf("MUP uplinks left = %v %v", uplinks, err)
 	}
 }

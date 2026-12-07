@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -383,6 +384,41 @@ type SettingConfig struct {
 	Validate        ValidateConfig      `yaml:"validate,omitempty"`                        // Plugin validator policy knobs.
 	CplanePlugins   CplanePluginsConfig `yaml:"cplane_plugins,omitempty"`                  // Where registered control-plane plugins are kept across a restart.
 	L2              L2Config            `yaml:"l2,omitempty"`                              // L2VPN data-plane settings (BUM replication mode).
+	// GracefulRestart keeps forwarding across a vinberod restart.
+	GracefulRestart GracefulRestartConfig `yaml:"graceful_restart,omitempty"`
+}
+
+// MaxRestartTimeSec is the largest Restart Time the BGP Graceful Restart
+// Capability can carry: the field is 12 bits (RFC 4724 Section 3).
+const MaxRestartTimeSec = 4095
+
+// GracefulRestartConfig keeps forwarding across a vinberod restart, a
+// planned one or a crash. The data plane stays attached with the pinned
+// maps, the routes BGP delivered stay installed until the restarted daemon
+// has received them again, and the BGP sessions negotiate Graceful Restart
+// (RFC 4724) so the peers keep this node's routes in the meantime. It needs
+// pin_maps: without pinned maps there is no forwarding state to keep.
+type GracefulRestartConfig struct {
+	Enabled bool `yaml:"enabled,omitempty" default:"false"`
+	// RestartTimeSec is the Restart Time advertised to the peers: how long
+	// they keep this node's routes while its session is down. A restarted
+	// daemon also waits at most this long for the End-of-RIB markers of its
+	// peers before it removes the routes they did not deliver again.
+	RestartTimeSec uint32 `yaml:"restart_time_sec,omitempty" default:"120"`
+}
+
+// Validate checks the graceful restart settings against pin_maps.
+func (g GracefulRestartConfig) Validate(pin PinMapsConfig) error {
+	if !g.Enabled {
+		return nil
+	}
+	if !pin.Enabled {
+		return errors.New("settings.graceful_restart.enabled requires settings.pin_maps.enabled: the forwarding state a restart keeps lives in the pinned maps")
+	}
+	if g.RestartTimeSec == 0 || g.RestartTimeSec > MaxRestartTimeSec {
+		return fmt.Errorf("settings.graceful_restart.restart_time_sec %d out of range (1..%d)", g.RestartTimeSec, MaxRestartTimeSec)
+	}
+	return nil
 }
 
 // CplanePluginsConfig governs whether registered control-plane plugins
@@ -529,6 +565,9 @@ func Load(s string) (*Config, error) {
 		}
 	}
 	if err := cfg.Setting.L2.Validate(cfg.InternalConfig.BpfOptions.DeviceMode); err != nil {
+		return nil, err
+	}
+	if err := cfg.Setting.GracefulRestart.Validate(cfg.Setting.PinMaps); err != nil {
 		return nil, err
 	}
 	cfg.Original = s

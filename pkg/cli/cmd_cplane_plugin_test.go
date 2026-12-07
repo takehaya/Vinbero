@@ -136,3 +136,17 @@ func TestCplaneDefaultNativeAndExplicitWASM(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatMemoryPages(t *testing.T) {
+	for _, tc := range []struct {
+		stat *v1.CplanePluginStat
+		want string
+	}{
+		{&v1.CplanePluginStat{Backend: "native"}, "-"},
+		{&v1.CplanePluginStat{Backend: "wasm", MemoryPages: 40, MemoryPeakPages: 250, MemoryMaxPages: 256}, "40/250/256"},
+	} {
+		if got := formatMemoryPages(tc.stat); got != tc.want {
+			t.Errorf("formatMemoryPages(%v) = %q, want %q", tc.stat, got, tc.want)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/ownership"
 )
 
@@ -126,8 +127,26 @@ type PluginStats struct {
 	AdvertisedRoutes int
 	LocalSIDs        int
 	Quotas           Quotas
+	// MemoryPages, MemoryPeakPages and MemoryMaxPages describe a WASM
+	// plugin's linear memory in 64 KiB pages: the running instance's size,
+	// the largest size any instance of this registration reached, and the
+	// limit. Linear memory never shrinks, so MemoryPages is also the running
+	// instance's high-water mark; the peak keeps the figure of an instance
+	// that was lost to a restart, such as one that ran out of memory. All
+	// three are zero for a native plugin, whose memory is not bounded.
+	MemoryPages, MemoryPeakPages, MemoryMaxPages uint32
 	// Since is when the current instance started.
 	Since time.Time
+}
+
+// memoryReporter is implemented by backends whose guest memory is bounded.
+type memoryReporter interface{ MemoryStats() wasm.MemoryStats }
+
+func instanceMemory(inst pluginInstance) wasm.MemoryStats {
+	if r, ok := inst.(memoryReporter); ok {
+		return r.MemoryStats()
+	}
+	return wasm.MemoryStats{}
 }
 
 // counters is the mutable half of a plugin's statistics.
@@ -136,6 +155,9 @@ type counters struct {
 	quarantined uint64
 	snapshots   uint64
 	since       time.Time
+	// memoryPeak is the largest linear memory, in pages, of the instances
+	// this registration has replaced.
+	memoryPeak uint32
 }
 
 func newCounters() *counters {
@@ -166,10 +188,17 @@ func (c *counters) restarted() {
 	c.since = time.Now()
 }
 
-func (c *counters) snapshot() (quarantined, snapshots uint64, since time.Time) {
+// retired keeps the memory figure of an instance that is being replaced.
+func (c *counters) retired(memory wasm.MemoryStats) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.quarantined, c.snapshots, c.since
+	c.memoryPeak = max(c.memoryPeak, memory.Pages)
+}
+
+func (c *counters) snapshot() (quarantined, snapshots uint64, since time.Time, memoryPeak uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.quarantined, c.snapshots, c.since, c.memoryPeak
 }
 
 // Stats returns what is known about every running plugin, sorted by name
@@ -207,6 +236,7 @@ func (m *Manager) statsFor(p *plugin) PluginStats {
 	restarts := p.restarts
 	dead := p.dead
 	reg := p.reg
+	memory := instanceMemory(p.inst)
 	idle := !dead && !p.snapshotting && p.pendingSnapshots == 0 && !p.ops.inputRecoveryPending() && p.worker.idle()
 	m.mu.Unlock()
 	families := make([]string, 0, len(reg.Families))
@@ -215,7 +245,7 @@ func (m *Manager) statsFor(p *plugin) PluginStats {
 	}
 	sort.Strings(families)
 
-	quarantined, snapshots, since := p.counters.snapshot()
+	quarantined, snapshots, since, memoryPeak := p.counters.snapshot()
 	owner := p.ops.Owner()
 	ready, fault, cleanup := p.ops.InputState()
 	desired, applied, failure := p.ops.OutputState()
@@ -250,6 +280,9 @@ func (m *Manager) statsFor(p *plugin) PluginStats {
 		AdvertisedRoutes:    m.advertise.LiveCount(owner),
 		LocalSIDs:           m.localSIDs.LiveCount(owner),
 		Quotas:              m.quotas,
+		MemoryPages:         memory.Pages,
+		MemoryPeakPages:     max(memoryPeak, memory.Pages),
+		MemoryMaxPages:      memory.MaxPages,
 		Since:               since,
 	}
 }
