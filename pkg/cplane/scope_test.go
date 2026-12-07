@@ -1153,3 +1153,14 @@ func TestAdvertiseRefusesAnInLocatorSIDThePluginDidNotAllocate(t *testing.T) {
 		t.Fatal("the plugin's own SID did not advertise")
 	}
 }
+
+// isPluginHeadendSlot is the range bpf.ValidatePluginSlot accepts, checked
+// without building the error.
+func TestPluginHeadendSlotIsTheValidatedRange(t *testing.T) {
+	for mode := range 256 {
+		want := bpf.ValidatePluginSlot(bpf.MapTypeHeadendV4, uint32(mode)) == nil
+		if got := isPluginHeadendSlot(uint8(mode)); got != want {
+			t.Errorf("mode %d: plugin slot %t, want %t", mode, got, want)
+		}
+	}
+}

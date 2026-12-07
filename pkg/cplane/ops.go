@@ -820,6 +820,7 @@ func (p *PluginOps) applyTransaction(txn *applyTxn) error {
 		zap.Int("declared", len(txn.entries)),
 		zap.Int("created", res.Created),
 		zap.Int("updated", res.Updated),
+		zap.Int("unchanged", res.Unchanged),
 		zap.Int("pruned", res.Pruned))
 	p.markApplied(txn)
 	return nil
@@ -1154,9 +1155,15 @@ func (p *PluginOps) OpenTransactions() int {
 // instance is being built are held, so an instantiation that then fails
 // leaves the state its predecessor wrote untouched instead of pruning it
 // on the way out.
+//
+// The instance's first headend declaration is applied in full against the
+// maps rather than as a diff against what the reconciler recorded of the
+// last one, so starting an instance also repairs entries changed behind
+// the host's back.
 func (p *PluginOps) BeginInstance() {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	p.headend.ForgetApplied(p.owner)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.retired {
@@ -1222,6 +1229,10 @@ func (p *PluginOps) pruneOutOfScopeHeadendsLocked() (int, error) {
 		removed  int
 		firstErr error
 	)
+	// keep is read from the maps, so it is applied against the maps too: a
+	// diff against the reconciler's record would leave an out-of-scope entry
+	// the record does not know about.
+	p.headend.ForgetApplied(p.owner)
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		held, err := p.headend.OwnedEntries(p.owner, af)
 		if err != nil {

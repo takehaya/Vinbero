@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/ownership"
@@ -34,13 +35,27 @@ type Writer interface {
 // It does not select between competing intents: another owner's key is refused.
 // Operator RPCs may still write directly to MapOps, whose owner checks remain
 // authoritative; this lock is not a transaction with those external writers.
+//
+// It also records what each owner's last successful set apply left in each
+// family, and applies the owner's next declaration as a diff against that
+// record: added and changed entries are written, removed ones deleted, and
+// the rest left alone. A declaration is applied in full instead, reading
+// what the owner holds from the maps, when there is no record (the first
+// apply after the reconciler is created, or after ForgetApplied), when the
+// last full apply of that family is older than the full-apply interval,
+// and after an apply that failed once it had changed the maps.
 type Reconciler struct {
 	gateMu   sync.Mutex
 	gateRefs map[string]map[bpf.OwnerTag]int
-	mu       sync.Mutex
-	owners   map[bpf.OwnerTag]*ownerLock
-	maps     MapOps
-	leases   *ownership.Leases
+	// mu guards owners, applied, fullEvery and now. A record in applied
+	// is read and changed only under its owner's lock.
+	mu        sync.Mutex
+	owners    map[bpf.OwnerTag]*ownerLock
+	applied   map[bpf.OwnerTag]*ownerApplied
+	fullEvery time.Duration
+	now       func() time.Time
+	maps      MapOps
+	leases    *ownership.Leases
 }
 
 type ownerLock struct {
@@ -55,7 +70,13 @@ func NewReconciler(maps MapOps, leases *ownership.Leases) (*Reconciler, error) {
 	if leases == nil {
 		leases = ownership.NewLeases()
 	}
-	return &Reconciler{maps: maps, leases: leases, owners: make(map[bpf.OwnerTag]*ownerLock)}, nil
+	return &Reconciler{
+		maps: maps, leases: leases,
+		owners:    make(map[bpf.OwnerTag]*ownerLock),
+		applied:   make(map[bpf.OwnerTag]*ownerApplied),
+		fullEvery: DefaultFullApplyInterval,
+		now:       time.Now,
+	}, nil
 }
 
 // lockOwner excludes a same-owner incremental update from a full-set diff.
@@ -87,10 +108,13 @@ func (r *Reconciler) lockOwner(owner bpf.OwnerTag) func() {
 // per-owner accounting. Headend mutations must go through the reconciler.
 func (r *Reconciler) Leases() *ownership.Leases { return r.leases }
 
+// ApplySet makes the owner's entries in one family match desired, as
+// ApplySet does, applying it as a diff against the owner's record when it
+// has a fresh one.
 func (r *Reconciler) ApplySet(owner bpf.OwnerTag, af Family, desired []Desired, quota int) (Result, error) {
 	unlock := r.lockOwner(owner)
 	defer unlock()
-	return ApplySet(r.maps, r.leases, owner, af, desired, quota)
+	return r.applyRecorded(owner, []familySet{{af: af, desired: desired}}, quota)
 }
 
 // ApplySets replaces both families under one owner lock, reserving all desired
@@ -98,7 +122,7 @@ func (r *Reconciler) ApplySet(owner bpf.OwnerTag, af Family, desired []Desired, 
 func (r *Reconciler) ApplySets(owner bpf.OwnerTag, v4, v6 []Desired, quota int) (Result, error) {
 	unlock := r.lockOwner(owner)
 	defer unlock()
-	return applySets(r.maps, r.leases, owner, []familySet{{af: AFv4, desired: v4}, {af: AFv6, desired: v6}}, quota)
+	return r.applyRecorded(owner, []familySet{{af: AFv4, desired: v4}, {af: AFv6, desired: v6}}, quota)
 }
 
 // OwnedCount counts the owner's entries of every VRF, including persistent
@@ -119,6 +143,7 @@ func (r *Reconciler) OwnedCount(owner bpf.OwnerTag, af Family) (int, error) {
 func (r *Reconciler) PruneOwner(owner bpf.OwnerTag, af Family) (int, error) {
 	unlock := r.lockOwner(owner)
 	defer unlock()
+	r.forget(owner, af)
 	return PruneOwner(r.maps, r.leases, owner, af)
 }
 
@@ -162,6 +187,8 @@ func (r *Reconciler) put(af Family, id ID, entry *bpf.HeadendEntry, owner bpf.Ow
 	}
 	unlock := r.lockOwner(owner)
 	defer unlock()
+	// A write outside the owner's set: its record no longer says what it holds.
+	r.forget(owner, af)
 	currentOwner, found, err := getOwner(r.maps, af, key)
 	if err != nil {
 		return err
@@ -211,6 +238,7 @@ func (r *Reconciler) remove(af Family, id ID, owner bpf.OwnerTag) error {
 	key := ID{VRF: id.VRF, Prefix: prefix}
 	unlock := r.lockOwner(owner)
 	defer unlock()
+	r.forget(owner, af)
 	currentOwner, found, err := getOwner(r.maps, af, key)
 	if err != nil {
 		return err
