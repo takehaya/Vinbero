@@ -476,6 +476,18 @@ type CplanePluginLimits struct {
 	MaxBufferBytes int `yaml:"max_buffer_bytes,omitempty"`
 }
 
+// MaxMemoryPages is the WebAssembly maximum, 65,536 pages of 64 KiB (4 GiB).
+const MaxMemoryPages = 65536
+
+// Validate refuses limits no plugin can run under, at load rather than at
+// every registration that would inherit them.
+func (l CplanePluginLimits) Validate() error {
+	if l.MaxMemoryPages > MaxMemoryPages {
+		return fmt.Errorf("settings.cplane_plugins.limits.max_memory_pages %d exceeds the WebAssembly maximum of %d pages", l.MaxMemoryPages, MaxMemoryPages)
+	}
+	return nil
+}
+
 // ValidateConfig knobs the plugin validator enforces on the server side.
 // CLI `plugin validate` always runs in shift-left enforce regardless of
 // these values — they only adjust the behaviour of `PluginRegister`.
@@ -568,6 +580,9 @@ func Load(s string) (*Config, error) {
 		return nil, err
 	}
 	if err := cfg.Setting.GracefulRestart.Validate(cfg.Setting.PinMaps); err != nil {
+		return nil, err
+	}
+	if err := cfg.Setting.CplanePlugins.Limits.Validate(); err != nil {
 		return nil, err
 	}
 	cfg.Original = s

@@ -61,6 +61,13 @@ func TestMemoryStatsReportTheModulesOwnMaximum(t *testing.T) {
 	}
 }
 
+// The default is 1,024 pages (64 MiB), as the configuration docs state.
+func TestDefaultMemoryLimitIs64MiB(t *testing.T) {
+	if got := DefaultLimits().MaxMemoryPages; got != 1024 {
+		t.Fatalf("default memory limit = %d pages, want 1024 (64 MiB)", got)
+	}
+}
+
 // The default limit applies when the configuration leaves it unset.
 func TestMemoryStatsReportTheDefaultLimit(t *testing.T) {
 	inst := mustInstantiate(t, "grow", Config{})
