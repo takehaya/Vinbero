@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -326,9 +327,12 @@ func mupT1ST(rd, uePrefix, gnb string, teid uint32, qfi uint8, ownSID string) bg
 	}}
 }
 
-func mupISD(rd, prefix, sid string) bgp.RouteEvent {
+// mupISD builds an ISD advertisement whose SID carries the SID Structure st
+// (the zero value: none signalled) and no endpoint behavior.
+func mupISD(rd, prefix, sid string, st bgp.SIDStructure) bgp.RouteEvent {
 	return bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
-		Type: bgp.MUPRouteTypeISD, RD: rd, Prefix: prefix, RTs: []string{testRTInterwork}, SRv6SID: sid,
+		Type: bgp.MUPRouteTypeISD, RD: rd, Prefix: prefix, RTs: []string{testRTInterwork},
+		SRv6SID: sid, SIDStructure: st,
 	}}
 }
 
@@ -377,7 +381,7 @@ func TestApplyMUP_T1ST_ResolvesViaISD(t *testing.T) {
 	t.Run("ISD before T1ST", func(t *testing.T) {
 		fh := newFakeHeadend()
 		a := newMUPApplier(t, fh)
-		a.Apply(mupISD(rd, isdP, isid))
+		a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
 		a.Apply(mupT1ST(rd, ue, gnb, 256, 9, "")) // no own SID
 		assertT1STBase(t, fh, ue, isid)
 	})
@@ -389,16 +393,16 @@ func TestApplyMUP_T1ST_ResolvesViaISD(t *testing.T) {
 		if _, ok := fh.v4created[ue]; ok {
 			t.Fatal("downlink installed before its ISD arrived; should be deferred")
 		}
-		a.Apply(mupISD(rd, isdP, isid)) // ISD arrives -> reconcile installs it
+		a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{})) // ISD arrives -> reconcile installs it
 		assertT1STBase(t, fh, ue, isid)
 	})
 
 	t.Run("ISD withdraw tears down", func(t *testing.T) {
 		fh := newFakeHeadend()
 		a := newMUPApplier(t, fh)
-		a.Apply(mupISD(rd, isdP, isid))
+		a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
 		a.Apply(mupT1ST(rd, ue, gnb, 256, 9, ""))
-		wd := mupISD(rd, isdP, isid)
+		wd := mupISD(rd, isdP, isid, bgp.SIDStructure{})
 		wd.IsWithdraw = true
 		a.Apply(wd)
 		if len(fh.v4deleted) != 1 || fh.v4deleted[0] != ue {
@@ -514,10 +518,10 @@ func TestApplyMUP_SIDChangeReResolution(t *testing.T) {
 		)
 		fh := newFakeHeadend()
 		a := newMUPApplier(t, fh)
-		a.Apply(mupISD(rd, isdP, sidA))
+		a.Apply(mupISD(rd, isdP, sidA, bgp.SIDStructure{}))
 		a.Apply(mupT1ST(rd, ue, gnb, 256, 9, "")) // installs via sidA
 		assertT1STBase(t, fh, ue, sidA)
-		a.Apply(mupISD(rd, isdP, sidB)) // same ISD key, new SID -> re-resolution
+		a.Apply(mupISD(rd, isdP, sidB, bgp.SIDStructure{})) // same ISD key, new SID -> re-resolution
 		assertT1STBase(t, fh, ue, sidB)
 	})
 }
@@ -539,7 +543,7 @@ func TestApplyMUP_ResolutionIsRTScoped(t *testing.T) {
 	a := newMUPApplier(t, fh)
 
 	// ISD with a non-intersecting RT (and a different RD): must not resolve.
-	isdOtherVPN := mupISD("65100:999", isdP, isid)
+	isdOtherVPN := mupISD("65100:999", isdP, isid, bgp.SIDStructure{})
 	isdOtherVPN.MUP.RTs = []string{"100:9999"}
 	a.Apply(isdOtherVPN)
 	a.Apply(mupT1ST("65100:1", ue, gnb, 256, 9, "")) // RT testRTInterwork
@@ -549,7 +553,7 @@ func TestApplyMUP_ResolutionIsRTScoped(t *testing.T) {
 
 	// ISD under yet another RD but an intersecting RT (the interworking-gateway
 	// case): resolves despite the RD mismatch -- the cross-vendor interop path.
-	a.Apply(mupISD("65100:50002", isdP, isid)) // RT testRTInterwork, RD != T1ST RD
+	a.Apply(mupISD("65100:50002", isdP, isid, bgp.SIDStructure{})) // RT testRTInterwork, RD != T1ST RD
 	assertT1STBase(t, fh, ue, isid)
 }
 
@@ -590,7 +594,7 @@ func TestApplyMUP_T1ST_SupersededWithdrawIgnored(t *testing.T) {
 	)
 	fh := newFakeHeadend()
 	a := newMUPApplier(t, fh)
-	a.Apply(mupISD(rd, isdP, isid))
+	a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
 	a.Apply(mupT1ST(rd, ue, gnb, 0x100, 9, "")) // TEID 0x100
 	a.Apply(mupT1ST(rd, ue, gnb, 0x200, 9, "")) // TEID 0x200 supersedes (same UE prefix)
 
@@ -667,7 +671,7 @@ func TestApplyMUP_ImportRTFilterDefaultAllow(t *testing.T) {
 		t.Fatalf("Bind: %v", err)
 	}
 	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
-	a.Apply(mupISD("65000:200", "10.0.0.0/24", "fd00:2:2:b::"))
+	a.Apply(mupISD("65000:200", "10.0.0.0/24", "fd00:2:2:b::", bgp.SIDStructure{}))
 	if len(a.mupISD) != 1 {
 		t.Errorf("MUP must stay default-allow when no MUP-family binding exists, got %d ISD entries", len(a.mupISD))
 	}
@@ -1002,4 +1006,299 @@ func TestApplyMUP_T2ST_UplinkInstanceScoping(t *testing.T) {
 			t.Errorf("re-key deleted the endpoint gate; v4deleted=%v", fh.v4deleted)
 		}
 	}
+}
+
+// Downlink argument offset derived from the interwork SID's SID Structure.
+
+// sidSt is a SID Structure with the given block, node, function and
+// argument lengths.
+func sidSt(lbl, lnl, fl, al uint8) bgp.SIDStructure {
+	return bgp.SIDStructure{LocatorBlockLen: lbl, LocatorNodeLen: lnl, FunctionLen: fl, ArgumentLen: al}
+}
+
+// mupArgsSession is one downlink session for the args-offset tests: a GTP4
+// (IPv4 gNB) or GTP6 (IPv6 gNB) T1ST and the ISD prefix that covers its gNB.
+type mupArgsSession struct {
+	ue, gnb, isdPrefix string
+}
+
+var (
+	mupArgsGTP4 = mupArgsSession{ue: "10.1.0.1/32", gnb: "172.16.0.1", isdPrefix: "172.16.0.0/24"}
+	mupArgsGTP6 = mupArgsSession{ue: "2001:db8:a::1/128", gnb: "2001:db8:b::1", isdPrefix: "2001:db8:b::/64"}
+)
+
+const (
+	mupArgsRD   = "65100:1"
+	mupArgsBase = "fd00:a:0:100::" // 48-bit locator, function byte 01, zero argument
+	mupArgsTEID = uint32(0x100)
+	mupArgsQFI  = uint8(9)
+
+	behaviorGTP4E = 0x0048 // End.M.GTP4.E
+	behaviorGTP6E = 0x0047 // End.M.GTP6.E
+	behaviorDT4   = 0x0013 // End.DT4
+)
+
+func (s mupArgsSession) t1st(ownSID string) bgp.RouteEvent {
+	ev := mupT1ST(mupArgsRD, s.ue, s.gnb, mupArgsTEID, mupArgsQFI, ownSID)
+	if netip.MustParseAddr(s.gnb).Is6() {
+		ev.Family = bgp.FamilyMUPIPv6
+	}
+	return ev
+}
+
+func (s mupArgsSession) isd(st bgp.SIDStructure, behavior uint16) bgp.RouteEvent {
+	ev := mupISD(mupArgsRD, s.isdPrefix, mupArgsBase, st)
+	ev.MUP.EndpointBehavior = behavior
+	if netip.MustParsePrefix(s.isdPrefix).Addr().Is6() {
+		ev.Family = bgp.FamilyMUPIPv6
+	}
+	return ev
+}
+
+// downlink returns the headend installed for the session's UE prefix.
+func (s mupArgsSession) downlink(fh *fakeHeadend) (*bpf.HeadendEntry, bool) {
+	if netip.MustParsePrefix(s.ue).Addr().Is6() {
+		e, ok := fh.v6created[s.ue]
+		return e, ok
+	}
+	e, ok := fh.v4created[s.ue]
+	return e, ok
+}
+
+// assertArgsAt checks that the session's downlink carries its arguments at
+// byte off of the base SID: the gNB IPv4 (GTP4 only), the QFI byte and the
+// TEID, with the base bytes before off kept.
+func (s mupArgsSession) assertArgsAt(t *testing.T, fh *fakeHeadend, off int) {
+	t.Helper()
+	entry, ok := s.downlink(fh)
+	if !ok {
+		t.Fatalf("no downlink installed for %s, want arguments at byte %d", s.ue, off)
+	}
+	da := entry.DstAddr
+	sid := netip.AddrFrom16(da)
+	want := netip.MustParseAddr(mupArgsBase).As16()
+	for i := 0; i < off; i++ {
+		if da[i] != want[i] {
+			t.Fatalf("SID %s: byte %d = 0x%02x, want base 0x%02x (arguments not at byte %d)", sid, i, da[i], want[i], off)
+		}
+	}
+	i := off
+	if gnb := netip.MustParseAddr(s.gnb); gnb.Is4() {
+		if got := netip.AddrFrom4([4]byte(da[i : i+4])); got != gnb {
+			t.Fatalf("SID %s: gNB at byte %d = %s, want %s", sid, i, got, gnb)
+		}
+		i += 4
+	}
+	if got := da[i] >> 2; got != mupArgsQFI {
+		t.Errorf("SID %s: QFI at byte %d = %d, want %d", sid, i, got, mupArgsQFI)
+	}
+	if got := binary.BigEndian.Uint32(da[i+1 : i+5]); got != mupArgsTEID {
+		t.Errorf("SID %s: TEID at byte %d = 0x%x, want 0x%x", sid, i+1, got, mupArgsTEID)
+	}
+}
+
+func (s mupArgsSession) assertNoDownlink(t *testing.T, fh *fakeHeadend) {
+	t.Helper()
+	if e, ok := s.downlink(fh); ok {
+		t.Fatalf("downlink installed for %s with SID %s, want none", s.ue, netip.AddrFrom16(e.DstAddr))
+	}
+}
+
+// The downlink arguments go where the ISD's SID Structure puts them (the
+// end of block+node+function); an ISD without a structure keeps offset 7.
+// A structure that cannot carry the session's argument area, or an endpoint
+// behavior of the other family, installs nothing.
+func TestApplyMUP_T1ST_ArgsOffsetFromISDStructure(t *testing.T) {
+	cases := []struct {
+		name     string
+		s        mupArgsSession
+		st       bgp.SIDStructure
+		behavior uint16
+		want     int // byte offset of the arguments; -1: no downlink
+	}{
+		{"gtp4 32/16/8/72", mupArgsGTP4, sidSt(32, 16, 8, 72), behaviorGTP4E, 7},
+		{"gtp4 32/16/8/0 argument length not signalled", mupArgsGTP4, sidSt(32, 16, 8, 0), behaviorGTP4E, 7},
+		{"gtp4 no structure", mupArgsGTP4, bgp.SIDStructure{}, 0, 7},
+		{"gtp4 32/8/8/72", mupArgsGTP4, sidSt(32, 8, 8, 72), behaviorGTP4E, 6},
+		{"gtp4 behavior not signalled", mupArgsGTP4, sidSt(32, 16, 8, 72), 0, 7},
+		{"gtp4 behavior Opaque", mupArgsGTP4, sidSt(32, 16, 8, 72), 0xFFFF, 7},
+		{"gtp4 32/16/16/64 arguments past byte 7", mupArgsGTP4, sidSt(32, 16, 16, 64), behaviorGTP4E, -1},
+		{"gtp4 32/16/12/68 function not byte aligned", mupArgsGTP4, sidSt(32, 16, 12, 68), behaviorGTP4E, -1},
+		{"gtp4 32/16/8/64 argument shorter than 72 bits", mupArgsGTP4, sidSt(32, 16, 8, 64), behaviorGTP4E, -1},
+		{"gtp4 32/24/0/72 no function", mupArgsGTP4, sidSt(32, 24, 0, 72), behaviorGTP4E, -1},
+		{"gtp4 transposition", mupArgsGTP4, bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 72, TranspositionLen: 8, TranspositionOffset: 48}, behaviorGTP4E, -1},
+		{"gtp4 behavior End.M.GTP6.E", mupArgsGTP4, sidSt(32, 16, 8, 72), behaviorGTP6E, -1},
+		{"gtp4 behavior End.DT4", mupArgsGTP4, sidSt(32, 16, 8, 72), behaviorDT4, -1},
+		{"gtp6 32/16/16/64", mupArgsGTP6, sidSt(32, 16, 16, 64), behaviorGTP6E, 8},
+		{"gtp6 32/16/8/40", mupArgsGTP6, sidSt(32, 16, 8, 40), behaviorGTP6E, 7},
+		{"gtp6 no structure", mupArgsGTP6, bgp.SIDStructure{}, 0, 7},
+		{"gtp6 32/16/8/32 argument shorter than 40 bits", mupArgsGTP6, sidSt(32, 16, 8, 32), behaviorGTP6E, -1},
+		{"gtp6 32/64/8/24 arguments past byte 11", mupArgsGTP6, sidSt(32, 64, 8, 24), behaviorGTP6E, -1},
+		{"gtp6 behavior End.M.GTP4.E", mupArgsGTP6, sidSt(32, 16, 16, 64), behaviorGTP4E, -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := newMUPApplier(t, fh)
+			a.Apply(tc.s.isd(tc.st, tc.behavior))
+			a.Apply(tc.s.t1st(""))
+			if tc.want < 0 {
+				tc.s.assertNoDownlink(t, fh)
+				return
+			}
+			tc.s.assertArgsAt(t, fh, tc.want)
+		})
+	}
+}
+
+// A re-advertised ISD that changes only its SID Structure re-composes the
+// installed downlink at the new offset; one that changes to a structure or
+// behavior the session cannot use removes the downlink, and an ISD event
+// that does not change the outcome leaves the data plane alone.
+func TestApplyMUP_T1ST_ISDStructureChange(t *testing.T) {
+	s := mupArgsGTP4
+
+	t.Run("structure only re-composes", func(t *testing.T) {
+		fh := newFakeHeadend()
+		a := newMUPApplier(t, fh)
+		a.Apply(s.isd(sidSt(32, 8, 8, 72), behaviorGTP4E))
+		a.Apply(s.t1st(""))
+		s.assertArgsAt(t, fh, 6)
+		a.Apply(s.isd(sidSt(32, 16, 8, 72), behaviorGTP4E)) // same key, same SID
+		s.assertArgsAt(t, fh, 7)
+	})
+
+	t.Run("valid to invalid removes the downlink", func(t *testing.T) {
+		fh := newFakeHeadend()
+		a := newMUPApplier(t, fh)
+		a.Apply(s.isd(sidSt(32, 16, 8, 72), behaviorGTP4E))
+		a.Apply(s.t1st(""))
+		s.assertArgsAt(t, fh, 7)
+
+		a.Apply(s.isd(sidSt(32, 16, 16, 64), behaviorGTP4E)) // GTP4 arguments cannot start at byte 8
+		s.assertNoDownlink(t, fh)
+		if len(fh.v4deleted) != 1 || fh.v4deleted[0] != s.ue {
+			t.Fatalf("deleted = %v, want [%s]", fh.v4deleted, s.ue)
+		}
+
+		// An unrelated ISD re-reconciles the session: nothing more to delete.
+		a.Apply(mupISD("65100:2", "198.51.100.0/24", "fd00:b:0:100::", bgp.SIDStructure{}))
+		if len(fh.v4deleted) != 1 {
+			t.Errorf("deleted = %v after an unrelated ISD, want one delete", fh.v4deleted)
+		}
+
+		a.Apply(s.isd(sidSt(32, 16, 8, 72), behaviorGTP4E)) // valid again
+		s.assertArgsAt(t, fh, 7)
+	})
+
+	t.Run("behavior change to the other family removes the downlink", func(t *testing.T) {
+		fh := newFakeHeadend()
+		a := newMUPApplier(t, fh)
+		a.Apply(s.isd(sidSt(32, 16, 8, 72), behaviorGTP4E))
+		a.Apply(s.t1st(""))
+		s.assertArgsAt(t, fh, 7)
+		a.Apply(s.isd(sidSt(32, 16, 8, 72), behaviorGTP6E))
+		s.assertNoDownlink(t, fh)
+	})
+
+	t.Run("rejected longest match is not bypassed", func(t *testing.T) {
+		// A rejected /24 ISD does not let a covering /16 ISD or the
+		// session's own SID install a downlink in its place.
+		fh := newFakeHeadend()
+		a := newMUPApplier(t, fh)
+		a.Apply(mupISD(mupArgsRD, "172.16.0.0/16", mupArgsBase, sidSt(32, 16, 8, 72)))
+		a.Apply(s.isd(sidSt(32, 16, 16, 64), behaviorGTP4E))
+		a.Apply(s.t1st(mupArgsBase))
+		s.assertNoDownlink(t, fh)
+	})
+}
+
+// The ISD's derived offset and its source are logged once per ISD
+// advertisement, and a rejection once per advertisement too: the sweeps that
+// later ISD and T1ST events run do not repeat either.
+func TestApplyMUP_ISDArgsOffsetLog(t *testing.T) {
+	const (
+		offsetMsg = "MUP ISD downlink args offset"
+		rejectMsg = "MUP ISD SID cannot carry the downlink arguments; sessions it resolves are not installed"
+	)
+	s := mupArgsGTP4
+	core, logs := observer.New(zap.InfoLevel)
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core))
+
+	a.Apply(s.isd(sidSt(32, 16, 8, 72), behaviorGTP4E))
+	a.Apply(s.t1st(""))
+	a.Apply(mupT1ST(mupArgsRD, "10.1.0.2/32", s.gnb, 0x200, 9, ""))
+	offsets := logs.FilterMessage(offsetMsg).All()
+	if len(offsets) != 1 {
+		t.Fatalf("got %d offset log lines, want 1", len(offsets))
+	}
+	if f := offsets[0].ContextMap(); f["args_offset"] != uint8(7) || f["source"] != "SID structure 32/16/8/72" {
+		t.Errorf("offset log fields = %v, want args_offset 7 from SID structure 32/16/8/72", f)
+	}
+
+	a.Apply(mupISD("65100:2", "198.51.100.0/24", "fd00:b:0:100::", bgp.SIDStructure{}))
+	offsets = logs.FilterMessage(offsetMsg).All()
+	if len(offsets) != 2 || offsets[1].ContextMap()["source"] != "no SID structure, default 7" {
+		t.Errorf("offset log lines = %v, want a second one for the structureless ISD", offsets)
+	}
+
+	a.Apply(s.isd(sidSt(32, 16, 16, 64), behaviorGTP4E))
+	a.Apply(mupISD("65100:3", "198.51.101.0/24", "fd00:c:0:100::", bgp.SIDStructure{}))
+	a.Apply(mupT1ST(mupArgsRD, "10.1.0.3/32", s.gnb, 0x300, 9, ""))
+	a.Apply(s.t1st(""))
+	if n := logs.FilterMessage(rejectMsg).Len(); n != 1 {
+		t.Errorf("got %d rejection log lines, want 1 for the one rejected advertisement", n)
+	}
+}
+
+// Without an ISD, a T1ST that carries its own SID composes onto it at the
+// offset its own SID Structure gives; a covering ISD takes precedence, and an
+// own SID whose structure is rejected installs nothing (and removes a
+// downlink an earlier advertisement installed).
+func TestApplyMUP_T1ST_OwnSIDArgsOffset(t *testing.T) {
+	s := mupArgsGTP4
+	own := func(st bgp.SIDStructure, behavior uint16) bgp.RouteEvent {
+		ev := s.t1st(mupArgsBase)
+		ev.MUP.SIDStructure, ev.MUP.EndpointBehavior = st, behavior
+		return ev
+	}
+
+	t.Run("own structure", func(t *testing.T) {
+		fh := newFakeHeadend()
+		a := newMUPApplier(t, fh)
+		a.Apply(own(sidSt(32, 8, 8, 72), behaviorGTP4E))
+		s.assertArgsAt(t, fh, 6)
+	})
+
+	t.Run("own SID without structure", func(t *testing.T) {
+		fh := newFakeHeadend()
+		a := newMUPApplier(t, fh)
+		a.Apply(own(bgp.SIDStructure{}, 0))
+		s.assertArgsAt(t, fh, 7)
+	})
+
+	t.Run("ISD takes precedence", func(t *testing.T) {
+		fh := newFakeHeadend()
+		a := newMUPApplier(t, fh)
+		a.Apply(s.isd(bgp.SIDStructure{}, 0))
+		a.Apply(own(sidSt(32, 8, 8, 72), behaviorGTP4E))
+		s.assertArgsAt(t, fh, 7)
+	})
+
+	t.Run("rejected own structure removes the downlink", func(t *testing.T) {
+		fh := newFakeHeadend()
+		a := newMUPApplier(t, fh)
+		a.Apply(own(sidSt(32, 16, 8, 72), behaviorGTP4E))
+		s.assertArgsAt(t, fh, 7)
+		a.Apply(own(sidSt(32, 16, 16, 64), behaviorGTP4E))
+		s.assertNoDownlink(t, fh)
+	})
+
+	t.Run("own behavior of the other family", func(t *testing.T) {
+		fh := newFakeHeadend()
+		a := newMUPApplier(t, fh)
+		a.Apply(own(sidSt(32, 16, 8, 72), behaviorGTP6E))
+		s.assertNoDownlink(t, fh)
+	})
 }

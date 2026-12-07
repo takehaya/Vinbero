@@ -98,6 +98,37 @@ func TestEncodeDecodeMUP_RoundTrip(t *testing.T) {
 		}
 	})
 
+	t.Run("T1ST_behavior_follows_endpoint", func(t *testing.T) {
+		// The own SID's behavior is that of the gNB side (End.M.GTP4.E for
+		// an IPv4 endpoint, End.M.GTP6.E for IPv6), whatever the UE prefix
+		// family: an IPv4 UE behind an IPv6 gNB is a GTP6 session.
+		for _, tc := range []struct {
+			prefix, endpoint string
+			want             gobgppkt.SRBehavior
+		}{
+			{"10.0.0.1/32", "203.0.113.5", gobgppkt.ENDM_GTP4E},
+			{"10.0.0.1/32", "2001:db8:b::1", gobgppkt.ENDM_GTP6E},
+			{"2001:db8:a::1/128", "2001:db8:b::1", gobgppkt.ENDM_GTP6E},
+		} {
+			in := bgp.MUPRoute{
+				Type: bgp.MUPRouteTypeT1ST, RD: rd, Prefix: tc.prefix,
+				TEID: 1, TEIDLen: 32, QFI: 9, Endpoint: tc.endpoint,
+				SRv6SID: "fd00:2:2:b00::", NextHop: nh,
+			}
+			p, err := encodeMUPT1STPath(in)
+			if err != nil {
+				t.Fatalf("encode %s via %s: %v", tc.prefix, tc.endpoint, err)
+			}
+			got := decodeMUPRoute(p)
+			if got == nil || got.Endpoint != tc.endpoint {
+				t.Fatalf("decoded %s via %s = %+v", tc.prefix, tc.endpoint, got)
+			}
+			if got.EndpointBehavior != uint16(tc.want) {
+				t.Errorf("%s via %s: behavior = %d, want %d", tc.prefix, tc.endpoint, got.EndpointBehavior, tc.want)
+			}
+		}
+	})
+
 	t.Run("T2ST_IPv6_TEIDPrefix", func(t *testing.T) {
 		in := bgp.MUPRoute{
 			Type: bgp.MUPRouteTypeT2ST, RD: rd, Endpoint: "2001:db8::1",

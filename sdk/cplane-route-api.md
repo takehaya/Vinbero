@@ -96,6 +96,7 @@ Legacy registrations continue using version 2.
 
 The initial MUP builders support GTP4 ST1+ISD and ST2+DSD.
 The downlink requires an explicit IPv6 source and a compatible SID argument layout; the uplink leaves the DSD SID unchanged.
+The layout rule is `mup.ArgsOffset`, which the built-in MUP applier also uses to derive its downlink offset (7 when the ISD carries no SID Structure).
 ST2+ISD and GTP6 outputs are rejected by this profile.
 The EVPN helpers support single-homed RT2/RT3 with zero ESI, Ethernet tag zero, an IPv6 next hop, and a single DT2U/DT2M service SID.
 Controlled EVPN MAC entries are static, and plugin peers do not create dynamic remote MAC entries.

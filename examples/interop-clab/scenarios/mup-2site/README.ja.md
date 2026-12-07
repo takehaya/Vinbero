@@ -87,7 +87,8 @@ mup-gw には MUP の binding が無いので、セッションは default-allow
   interwork SID は 48 bit の locator `fd00:a::/48`、function の 1 byte (`01`)、
   ゼロの 72 bit の argument からなり、mup-gw の ISD はこの配置を SID Structure
   32/16/8/72 として広告する。locator の 32/16/16/64 ではなく `End.M.GTP4.E`
-  から導いた値。gNB はセッションの TEID と QFI を載せ、UPF N3
+  から導いた値。mup-pe は引数の offset を決め打ちせず、この構造から導く
+  (32+16+8 bit = byte 7)。gNB はセッションの TEID と QFI を載せ、UPF N3
   anchor (`172.16.0.254`) を送信元とする GTP-U (UDP/2152) を受信。outer IPv6
   source には mup-pe の per-VRF `mup_gtp4_source_prefix` (`fd00:d::/64`、
   RFC 9433 §6.6) の直後にその anchor (同一 RD の T2ST endpoint) を埋め込み
@@ -106,7 +107,8 @@ mup-pe へ送ってしまうためです。それでも道具が無いノード�
 この確認で失敗し、そのノードの `/tmp/apk.log` を表示します。
 
 次に、mup-gw が ISD を `End.M.GTP4.E` の SID Structure (32/16/8/72) で広告した
-こと (mup-gw のログ) を検証します。
+こと (mup-gw のログ) と、mup-pe がその構造から引数の offset 7 を導いたこと
+(mup-pe の `MUP ISD downlink args offset` のログ) を検証します。
 続いて、各 edge ノードが相手の discovery 経路を受信し、セッションを解決して
 install したこと (apply ログ + `headend_v4` map) を検証します。controller の経路
 が SID を持たないため、これは SID 解決が動いた証明になります。downlink headend

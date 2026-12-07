@@ -29,11 +29,11 @@ func TestApplyMUP_ISDUnusableSIDUpdateReplaces(t *testing.T) {
 		t.Run("sid="+badSID, func(t *testing.T) {
 			fh := newFakeHeadend()
 			a := newMUPApplier(t, fh)
-			a.Apply(mupISD(rd, isdP, isid))
+			a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
 			a.Apply(mupT1ST(rd, ue, "172.16.0.1", 256, 9, ""))
 			assertT1STBase(t, fh, ue, isid)
 
-			a.Apply(mupISD(rd, isdP, badSID)) // same key, SID became unusable
+			a.Apply(mupISD(rd, isdP, badSID, bgp.SIDStructure{})) // same key, SID became unusable
 			if len(fh.v4deleted) != 1 || fh.v4deleted[0] != ue {
 				t.Errorf("unusable-SID ISD update did not tear down the resolved T1ST; deleted=%v", fh.v4deleted)
 			}
@@ -50,9 +50,9 @@ func TestApplyMUP_ISDUnusableSIDUpdateReplaces(t *testing.T) {
 func TestApplyMUP_ISDUnusableSIDUntrackedNoop(t *testing.T) {
 	fh := newFakeHeadend()
 	a := newMUPApplier(t, fh)
-	a.Apply(mupISD("65100:1", "172.16.0.0/24", "fd00:a:0:1::"))
+	a.Apply(mupISD("65100:1", "172.16.0.0/24", "fd00:a:0:1::", bgp.SIDStructure{}))
 	a.Apply(mupT1ST("65100:1", "10.1.0.1/32", "172.16.0.1", 256, 9, ""))
-	a.Apply(mupISD("65100:1", "172.17.0.0/24", "")) // different, untracked key
+	a.Apply(mupISD("65100:1", "172.17.0.0/24", "", bgp.SIDStructure{})) // different, untracked key
 	if len(fh.v4deleted) != 0 {
 		t.Errorf("untracked unusable ISD tore down an unrelated session; deleted=%v", fh.v4deleted)
 	}
@@ -79,7 +79,7 @@ func TestApplyMUP_T1STRTMismatchUpdateReplaces(t *testing.T) {
 		t.Fatalf("Bind: %v", err)
 	}
 	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
-	a.Apply(mupISD(rd, isdP, isid))
+	a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
 	a.Apply(mupT1ST(rd, ue, "172.16.0.1", 256, 9, ""))
 	// The downlink is an entry of the session's VRF.
 	key := vrfKey(t, vm, "vrf-mup", ue)

@@ -33,6 +33,7 @@ Adjust the policy to your deployment before registration.
 The default offset of 7 expects the ISD service SID's locator and function to occupy 56 bits, leaving 72 bits for the arguments.
 The GTP4 downlink builder checks this against the ISD's SID Structure with `mup.ArgsOffset`: block, node and function must end at the configured byte, with a non-zero function length and no transposition, and the argument length must be at least 72 bits, or 0 when the gateway does not signal it.
 It then embeds the gNB IPv4 address, QFI, and TEID, and uses RQI 0.
+The daemon's built-in MUP applier applies the same rule without a configured offset: it composes at the byte `mup.ArgsOffset` returns, uses 7 when the ISD carries no SID Structure, and installs no downlink for a structure the rule rejects.
 The example does not derive its outer source from another session route.
 
 ## Enable forwarding

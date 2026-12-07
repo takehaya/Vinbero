@@ -255,11 +255,13 @@ func encodeMUPT1STPath(r bgp.MUPRoute) (*apiutil.Path, error) {
 	// T1ST is normally SID-less in this stack (the receiving PE resolves the
 	// interwork SID from an ISD). If the operator passes one anyway as a
 	// fallback the SID is an interwork-segment SID, so the endpoint behavior
-	// mirrors the ISD encoder: ENDM_GTP4E for an IPv4 UE prefix, ENDM_GTP6E
-	// for IPv6. Receivers that key off the behavior field would otherwise
-	// misclassify a DT*-flagged interwork SID.
+	// mirrors the ISD encoder, which keys on the gNB side: ENDM_GTP4E for an
+	// IPv4 gNB endpoint, ENDM_GTP6E for IPv6, whatever the UE prefix family.
+	// Receivers that key off the behavior field would otherwise misclassify
+	// a DT*-flagged interwork SID, and Vinbero's own receiver rejects a SID
+	// whose behavior does not match the endpoint family.
 	behavior := gobgppkt.ENDM_GTP4E
-	if prefix.Addr().Is6() {
+	if ep.Is6() {
 		behavior = gobgppkt.ENDM_GTP6E
 	}
 	return mupFinishPath(nlri, r, false, behavior)
