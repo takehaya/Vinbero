@@ -394,14 +394,14 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 - 既定 (`graceful_restart` 無効): link は pin しません。daemon の正常終了では `Close()` で外し (`pkg/vinbero/vinbero.go::Close`)、異常終了 (OOM kill / SIGKILL 等) では kernel が fd を閉じて外します。起動すると `internal.devices` と state の device に attach し直すので、停止から attach までの間、この node を通る転送は止まります
 - `settings.graceful_restart.enabled`: link を `<pin_maps.path>/links/` に pin します (`xdp_<ifindex>_<mode>`、`tcx_<ifindex>`)。daemon が止まっても (crash でも) link は attach したまま残り、program は前回の process が load した map (pin した map と、前回の process の pin しない map) で転送を続けます
-  - tail call の table (`PROG_ARRAY`) も、load ごとに `links/progs/<XDP の entry program の id>/` に pin します。kernel は `PROG_ARRAY` の最後の user reference が閉じると中身を空にするので、pin しないと、process が終わった時点で attach したままの program の tail call がすべて失敗します
+  - tail call の table (`PROG_ARRAY`) も、load ごとに `links/progs/<XDP の entry program の id>/` に pin します。kernel は `PROG_ARRAY` の最後の user reference が閉じると中身を空にするので、pin しないと、process が終わった時点で attach したままの program の tail call がすべて失敗します。xdp モードの BUM では、同じ場所に `bum_flood_map` も pin します (`pin_maps` だけでも pin します。[bum_mode.md](bum_mode.md#要件と制約))
   - 次の daemon は attach の段で、interface の ifindex と XDP の mode が同じ pin を引き継ぎます。program はまだ前回のものです。ifindex が違う pin (interface を作り直した) と mode の違う pin は外してから attach し直すので、その device だけ短く止まります
   - その device の pin が読めない (load できない) と、その device の attach は失敗します。新しい TCX の link を足すと前回の program と 2 つ並んで動き、XDP は前回の link の下に attach できないためです。引き継いだ XDP の link は前回のまま pin して残すので、前回の program が転送を続けます。pin を消すと attach し直せます
   - XDP と TCX の link は、2 つとも pin するか、どちらも pin しないかのどちらかです。片方の pin に失敗した device はもう片方の pin も外し、daemon の停止で 2 つとも外れます
   - 起動の最後 (BGP の runtime、plugin、exporter の起動の後、RPC server の起動の前) に、引き継いだ link の program を自分の program に差し替えます (`bpf_link_update`)。差し替えは atomic で、program の無い瞬間はありません。この時点で、自分の program が読む pin しない map (`ingress_vrf_map`、policy、ES など) は書き終わっています。prober の `ecmp_live_map` だけは、prober が起動したばかりで空なので、prober の判定がそろうまで (既定で interval × multiplier、300 ms) すべての path を生きているとみなします。差し替えに失敗した link は外して attach し直します
   - state の device を attach し直した後、どの device にも引き継がれなかった pin は外します。config から外した device、state から外れた device、attach し直せなかった device (一時的な失敗も含みます。前回の program に古い map のまま転送を続けさせないためです) の pin です。`DeviceDetach` と interface の消滅でも pin を外します
   - pin した tail call の table のうち、pin した XDP の link がどれも使っていない load の分 (pin した後で起動に失敗した load の分) は、次の起動が外します
-  - 差し替えの後、前の世代の tail call の table の pin を外します。`graceful_restart` を無効にした起動は、link とあわせて外します
+  - 差し替えの後、前の世代の pin を外します。`bum_flood_map` は外す前に空にして、flood devmap と egress program の参照の輪を切ります。`graceful_restart` を無効にした起動は、link とあわせて外します
   - 差し替えるまで、前回の program の stats と FDB 学習の event は前回の map に入り、捨てられます。登録した XDP plugin は前回の program の `PROG_ARRAY` にあり、差し替えると使われなくなります ([Plugin 登録](#plugin-登録))
   - daemon が戻らないと、program は前回の状態のまま動き続けます。外すには、`graceful_restart` を無効にして起動するか (起動の最初、他のどの段より前に `links/` の pin を外すので、その後で起動に失敗しても外れます。`pin_maps` を無効にしていても外します)、`links/` の pin を消します
   - `pin_maps.path` を変えて起動すると、前の path の link は引き継がず、外しもしません。その device の attach は失敗するので、変える前に `graceful_restart` を無効にして一度起動するか、前の path の `links/` を消します

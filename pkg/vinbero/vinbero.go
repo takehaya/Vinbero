@@ -43,7 +43,10 @@ type Vinbero struct {
 	// graceful restart detaches the links an earlier run left there.
 	pins       linkPins
 	linkPinDir string
-	logger     *zap.Logger
+	// gen names this load when it pinned objects of its own
+	// (pinGeneration); "" otherwise.
+	gen    string
+	logger *zap.Logger
 }
 
 func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
@@ -120,16 +123,18 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		logger:  logger,
 	}
 	v.linkPinDir = linkPinDir
-	if cfg.Setting.GracefulRestart.Enabled {
-		v.dropUnusedTailCalls()
-		// Links pinned without their tail-call tables would keep a program
-		// attached whose tail calls all fail once the process is gone:
-		// worse than detaching. Without the tables, nothing is pinned.
-		if v.pinTailCalls() {
-			v.pins = bpffsLinkPins{dir: v.linkPinDir, logger: logger}
-		} else {
-			logger.Warn("graceful restart: the data plane detaches when vinberod stops")
-		}
+	gr := cfg.Setting.GracefulRestart.Enabled
+	if gr {
+		v.dropUnusedGenerations()
+	}
+	// Links pinned without their tail-call tables would keep a program
+	// attached whose tail calls all fail once the process is gone: worse
+	// than detaching. Without the tables, nothing is pinned.
+	switch pinned := v.pinGeneration(gr, cfg.Setting.PinMaps.Enabled); {
+	case gr && pinned:
+		v.pins = bpffsLinkPins{dir: v.linkPinDir, logger: logger}
+	case gr:
+		logger.Warn("graceful restart: the data plane detaches when vinberod stops")
 	}
 	return v, nil
 }
@@ -446,6 +451,27 @@ func (v *Vinbero) GetMapOperations() *bpf.MapOperations {
 	return v.mapOps
 }
 
+// releaseGeneration breaks, when the daemon stops for good, the reference
+// cycle of the xdp BUM flood devmaps (bpf.BumDevmapSync.Release), and
+// removes what this load pinned of its own. Under graceful restart both
+// stay: the programs stay attached and still flood through the devmaps, and
+// the next process releases them once it has replaced the programs.
+func (v *Vinbero) releaseGeneration() error {
+	if v.pins != nil {
+		return nil
+	}
+	var errs []error
+	if v.bumSync != nil {
+		if err := v.bumSync.Release(); err != nil {
+			errs = append(errs, fmt.Errorf("release the xdp BUM flood devmaps: %w", err))
+		}
+	}
+	if v.gen != "" {
+		errs = append(errs, os.RemoveAll(filepath.Join(v.linkPinDir, progArrayDir, v.gen)))
+	}
+	return errors.Join(errs...)
+}
+
 // GetConfig returns the configuration
 func (v *Vinbero) GetConfig() *config.Config {
 	return v.cfg
@@ -465,6 +491,9 @@ func (v *Vinbero) Close() error {
 		stop()
 	}
 	if err := v.closeAllDevices(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := v.releaseGeneration(); err != nil {
 		errs = append(errs, err)
 	}
 	if err := v.obj.Close(); err != nil {

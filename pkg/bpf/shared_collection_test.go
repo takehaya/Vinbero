@@ -152,3 +152,15 @@ func deleteAllKeys(m *ebpf.Map, info *ebpf.MapInfo) error {
 	}
 	return nil
 }
+
+// releaseSharedCollections breaks the xdp BUM flood devmaps' reference cycle
+// in every shared collection and closes it, at the end of the run.
+func releaseSharedCollections() {
+	sharedCollMu.Lock()
+	defer sharedCollMu.Unlock()
+	for key, objs := range sharedColls {
+		_, _ = ReleaseBumFlood(objs.BumFloodMap)
+		_ = objs.Close()
+		delete(sharedColls, key)
+	}
+}

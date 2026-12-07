@@ -50,13 +50,23 @@ func TestMain(m *testing.M) {
 		// Not isolated: the caller lacks CAP_SYS_ADMIN, so no test that
 		// needs the kernel's BPF test-run can run either.
 		fmt.Fprintln(os.Stderr, "pkg/bpf tests: cannot create a network namespace (no BPF privileges); running in the caller's namespace")
-		os.Exit(m.Run())
+		os.Exit(runReleasing(m))
 	}
 	if err := prepareIsolatedNetns(); err != nil {
 		fmt.Fprintln(os.Stderr, "pkg/bpf tests: prepare the isolated network namespace:", err)
 		os.Exit(1)
 	}
-	os.Exit(m.Run())
+	os.Exit(runReleasing(m))
+}
+
+// runReleasing runs the tests, then releases the shared collections: a test
+// that built xdp BUM flood devmaps leaves their reference cycle in place,
+// and without the release every run would leave one set of maps and
+// programs allocated on the machine (ReleaseBumFlood).
+func runReleasing(m *testing.M) int {
+	code := m.Run()
+	releaseSharedCollections()
+	return code
 }
 
 // runInIsolatedNetns runs this binary again in a new network namespace and
