@@ -67,6 +67,7 @@ const (
 	maxDuration       = 24 * time.Hour
 	maxFloodLines     = 1 << 20
 	maxDeclaredPrefix = 1 << 20
+	maxStepBytes      = 1 << 30
 )
 
 // FaultConfig is the JSON "fault" object. Only kind is required. A parameter
@@ -183,13 +184,21 @@ func (f FaultConfig) resolve(headend []netip.Prefix) (Fault, error) {
 	if fault.Duration > maxDuration {
 		return Fault{}, fmt.Errorf("fault.duration_ms must not exceed %d", maxDuration.Milliseconds())
 	}
-	fault.Lines = int(withDefault(f.Lines, DefaultLines))
-	if fault.Lines > maxFloodLines {
+	// Bounds are checked before narrowing to int, which is 32 bits wide
+	// under TinyGo.
+	if f.Lines > maxFloodLines {
 		return Fault{}, fmt.Errorf("fault.lines must not exceed %d", maxFloodLines)
+	}
+	fault.Lines = int(withDefault(f.Lines, DefaultLines))
+	if f.StepBytes > maxStepBytes {
+		return Fault{}, fmt.Errorf("fault.step_bytes must not exceed %d", maxStepBytes)
 	}
 	fault.StepBytes = int(withDefault(f.StepBytes, DefaultStepBytes))
 	fault.LimitBytes = f.LimitBytes
 	if kind == Quota {
+		if f.Entries > maxDeclaredPrefix {
+			return Fault{}, fmt.Errorf("fault.entries must not exceed %d", maxDeclaredPrefix)
+		}
 		fault.Entries, err = quotaEntries(int(withDefault(f.Entries, DefaultEntries)), f.Segment, headend)
 		if err != nil {
 			return Fault{}, err
@@ -244,9 +253,6 @@ func withDefault(v, def uint32) uint32 {
 // headend prefix, so every entry is inside the scope and only the quota can
 // refuse the set.
 func quotaEntries(count int, segment string, headend []netip.Prefix) ([]cplane.HeadendEntry, error) {
-	if count > maxDeclaredPrefix {
-		return nil, fmt.Errorf("fault.entries must not exceed %d", maxDeclaredPrefix)
-	}
 	if segment == "" {
 		segment = DefaultSegment
 	}

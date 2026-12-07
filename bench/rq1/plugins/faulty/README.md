@@ -47,7 +47,8 @@ A parameter that does not apply to the kind is refused.
 The quota entries start at the first address of the first IPv4 headend prefix
 of the registration's scope, so only the quota can refuse them.
 If the quota is raised above `entries`, the declaration replaces the plugin's
-own headend set.
+own headend set until the plugin next declares the entries of its received
+routes, and the two sets keep replacing each other.
 
 ## Arming a fault
 

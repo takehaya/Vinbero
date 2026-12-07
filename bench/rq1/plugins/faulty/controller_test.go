@@ -240,6 +240,9 @@ func TestConfigErrors(t *testing.T) {
 		{`{"schema_version":1,"fault":{"kind":"quota","segment":"10.0.0.1"}}`, "invalid IPv6 SID"},
 		{`{"schema_version":1,"fault":{"kind":"spin","duration_ms":90000000}}`, "must not exceed"},
 		{`{"schema_version":1,"fault":{"kind":"trap","extra":1}}`, "extra"},
+		{`{"schema_version":1,"fault":{"kind":"logflood","lines":4294967295}}`, "fault.lines must not exceed"},
+		{`{"schema_version":1,"fault":{"kind":"oom","step_bytes":4294967295}}`, "fault.step_bytes must not exceed"},
+		{`{"schema_version":1,"fault":{"kind":"quota","entries":4294967295}}`, "fault.entries must not exceed"},
 	} {
 		_, err := New([]byte(tc.config), testGrants, &cplane.Client{Host: &recordingHost{t: t}}, nil)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
