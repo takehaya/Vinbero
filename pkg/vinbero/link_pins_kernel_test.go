@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -192,5 +193,88 @@ func TestGracefulRestart_KernelDeletedDeviceUnpins(t *testing.T) {
 	}
 	if links != 2 {
 		t.Errorf("link pins = %v, want kgr1's XDP and TCX", entries)
+	}
+}
+
+func pinnedGenerations(t *testing.T, pinDir string) []string {
+	t.Helper()
+	entries, _ := os.ReadDir(filepath.Join(pinDir, "links", progArrayDir))
+	var out []string
+	for _, e := range entries {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+// A start that pinned its tail-call tables and failed before it took the
+// links over leaves a set no program uses; the next start removes it and
+// keeps the set the attached programs run with. Needs root.
+func TestGracefulRestart_KernelFailedStartLeavesNoTailCalls(t *testing.T) {
+	withKernelNetns(t)
+	addVeth(t, "kgr3", "kgr3p")
+	pinDir, err := os.MkdirTemp("/sys/fs/bpf", "vinbero-gr-test-")
+	if err != nil {
+		t.Skipf("bpffs not writable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
+
+	v1 := newRestartVinbero(t, pinDir, true, "kgr3")
+	gen1, _ := v1.generation()
+	if err := v1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The second start stops before TakeOverPrograms.
+	v2 := newRestartVinbero(t, pinDir, true, "kgr3")
+	gen2, _ := v2.generation()
+	if err := v2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v3 := newRestartVinbero(t, pinDir, true, "kgr3")
+	defer func() { _ = v3.Close() }()
+	gen3, _ := v3.generation()
+	got := pinnedGenerations(t, pinDir)
+	if !slices.Contains(got, gen1) || slices.Contains(got, gen2) || !slices.Contains(got, gen3) {
+		t.Fatalf("generations after a failed start = %v, want %s (running) and %s (this one), not %s", got, gen1, gen3, gen2)
+	}
+	if !tailCallsIntact(t, filepath.Join(pinDir, "links", progArrayDir, gen1, "sid_endpoint_progs")) {
+		t.Fatal("the running program's tail-call table was emptied")
+	}
+}
+
+// A start with both graceful restart and pin_maps off still detaches the
+// links a graceful restart run left under the pin path: its own attach
+// would otherwise fail. Needs root.
+func TestGracefulRestart_KernelLeftoversDetachedWithoutPinMaps(t *testing.T) {
+	withKernelNetns(t)
+	addVeth(t, "kgr4", "kgr4p")
+	pinDir, err := os.MkdirTemp("/sys/fs/bpf", "vinbero-gr-test-")
+	if err != nil {
+		t.Skipf("bpffs not writable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
+	v1 := newRestartVinbero(t, pinDir, true, "kgr4")
+	xdp1, _ := programIDs(t, "kgr4")
+	if err := v1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	yaml := fmt.Sprintf("internal:\n  bpf:\n    device_mode: generic\n  devices:\n    - kgr4\nsettings:\n  state_path: %s\n  pin_maps:\n    enabled: false\n    path: %s\n",
+		filepath.Join(t.TempDir(), "state.json"), pinDir)
+	cfg, err := config.Load(yaml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := NewVinbero(cfg, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v2.Close() }()
+	if err := v2.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices with a link left pinned: %v", err)
+	}
+	if xdp, tc := programIDs(t, "kgr4"); xdp == 0 || xdp == xdp1 || len(tc) != 1 {
+		t.Fatalf("after the start: xdp=%d tcx=%v, want one fresh pair", xdp, tc)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(pinDir, "links")); len(entries) != 0 {
+		t.Errorf("pins left: %v", entries)
 	}
 }

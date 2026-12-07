@@ -195,22 +195,72 @@ func progArrays(maps any) map[string]*ebpf.Map {
 // attached keeps its tail calls once the process is gone: the kernel empties
 // a PROG_ARRAY when its last user reference closes, and every tail call then
 // fails. The pins are removed when a later process has put its own programs
-// in place (dropEarlierTailCalls).
-func (v *Vinbero) pinTailCalls() {
+// in place (dropEarlierTailCalls). It reports whether every table is pinned;
+// what it pinned is removed again when one is not.
+func (v *Vinbero) pinTailCalls() bool {
 	gen, err := v.generation()
 	if err != nil {
-		v.logger.Warn("graceful restart: tail-call tables not pinned; tail calls fail between a stop and the next start", zap.Error(err))
-		return
+		v.logger.Warn("graceful restart: tail-call tables not pinned", zap.Error(err))
+		return false
 	}
 	dir := filepath.Join(v.linkPinDir, progArrayDir, gen)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		v.logger.Warn("graceful restart: tail-call tables not pinned", zap.Error(err))
-		return
+		return false
 	}
 	for name, m := range progArrays(v.obj.BpfMaps) {
 		if err := m.Pin(filepath.Join(dir, name)); err != nil {
 			v.logger.Warn("graceful restart: tail-call table not pinned", zap.String("map", name), zap.Error(err))
+			_ = os.RemoveAll(dir)
+			return false
 		}
+	}
+	return true
+}
+
+// liveGenerations names the loads whose XDP program a pinned link runs. The
+// tail-call tables of the others serve no attached program: a start that
+// pinned its own and then failed before it took the links over left them.
+// (The TC program makes no tail call.)
+func liveGenerations(linkPinDir string) (map[string]bool, error) {
+	entries, err := os.ReadDir(linkPinDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]bool{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	live := map[string]bool{}
+	for _, e := range entries {
+		if kind, _, _, ok := parsePinName(e.Name()); !ok || kind != pinXDP {
+			continue
+		}
+		l, err := link.LoadPinnedLink(filepath.Join(linkPinDir, e.Name()), nil)
+		if err != nil {
+			return nil, fmt.Errorf("load pinned link %s: %w", e.Name(), err)
+		}
+		info, err := l.Info()
+		_ = l.Close()
+		if err != nil {
+			return nil, fmt.Errorf("read pinned link %s: %w", e.Name(), err)
+		}
+		live[strconv.FormatUint(uint64(info.Program), 10)] = true
+	}
+	return live, nil
+}
+
+// dropUnusedTailCalls removes, at a graceful restart, the tail-call tables
+// of earlier loads no pinned link runs. A load that cannot be read keeps
+// everything: removing the tables a running program uses breaks its
+// forwarding, keeping an unused set only costs memory until the next
+// take-over removes it.
+func (v *Vinbero) dropUnusedTailCalls() {
+	live, err := liveGenerations(v.linkPinDir)
+	if err == nil {
+		err = dropEarlierTailCalls(v.linkPinDir, live)
+	}
+	if err != nil {
+		v.logger.Warn("graceful restart: removing the tail-call tables no attached program uses", zap.Error(err))
 	}
 }
 
@@ -227,12 +277,11 @@ func (v *Vinbero) generation() (string, error) {
 	return strconv.FormatUint(uint64(id), 10), nil
 }
 
-// dropEarlierTailCalls removes the tail-call tables earlier processes
-// pinned, all of them when keep is "": no program of theirs is attached any
-// more.
-func dropEarlierTailCalls(linkPinDir, keep string) error {
+// dropEarlierTailCalls removes the tail-call tables loads pinned, but the
+// ones of the loads in keep, all of them when keep is empty.
+func dropEarlierTailCalls(linkPinDir string, keep map[string]bool) error {
 	dir := filepath.Join(linkPinDir, progArrayDir)
-	if keep == "" {
+	if len(keep) == 0 {
 		return os.RemoveAll(dir)
 	}
 	entries, err := os.ReadDir(dir)
@@ -244,7 +293,7 @@ func dropEarlierTailCalls(linkPinDir, keep string) error {
 	}
 	var errs []error
 	for _, e := range entries {
-		if e.Name() != keep {
+		if !keep[e.Name()] {
 			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}
