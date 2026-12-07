@@ -330,10 +330,18 @@ for s in $(seq 1 "$NUM_PES"); do
     # the sender's uplink in one go: more than a veth's XDP ring (256
     # frames) holds in native XDP, and the copies dropped there, or a ping
     # behind them, would cost the pair a ping (the drop counters below
-    # show it). One at a time, a request's 32 copies fit.
+    # show it). One at a time, a request's 32 copies fit. Three misses in
+    # a row end the warm-up of this host: the pings below then fail fast
+    # instead of waiting a second per host.
+    misses=0
     for d in $(seq 1 "$NUM_PES"); do
         [ "$s" = "$d" ] && continue
-        ip netns exec "ebs-ce$s" ping -c 1 -W 1 -q "10.100.0.$d" > /dev/null 2>&1 || true
+        if ip netns exec "ebs-ce$s" ping -c 1 -W 1 -q "10.100.0.$d" > /dev/null 2>&1; then
+            misses=0
+        else
+            misses=$((misses + 1))
+            [ "$misses" -ge 3 ] && break
+        fi
     done
     pings=()
     for d in $(seq 1 "$NUM_PES"); do
@@ -355,7 +363,7 @@ drop_snapshot "$TMP/drops.after"
 # grew meanwhile (warm-up included) say where frames went missing.
 lost=$(grep -l ' 50% packet loss' "$TMP"/ping.*.* 2> /dev/null | sed 's/.*ping\.//' | tr '\n' ' ')
 print_info "pairs that lost one of two pings: ${lost:-none}"
-print_info "drop counters that grew during the pings:"
+print_info "drop counters that grew during the pings ($(wc -l < "$TMP/drops.after") read):"
 drop_report "$TMP/drops.before" "$TMP/drops.after"
 expect_eq "host pairs without connectivity" "$fails" 0
 
