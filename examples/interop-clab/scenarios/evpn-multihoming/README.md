@@ -59,6 +59,9 @@ the outer header.
    (`pe1`) forwards while the non-DF (`pe2`) drops at `dt2m_non_df_drop`, and
    split-horizon prevents either PE re-flooding the other's BUM back to the
    shared CE. `ce-remote` therefore sees no duplicate (`DUP!`) replies.
+   Before the probes the test waits until every PE's flood list holds the
+   other two PEs' End.DT2M SIDs: DF election needs only the `pe1`–`pe2`
+   session, and until `pe3` has `pe1`'s RT3 it floods BUM to the non-DF alone.
 5. **RT1 aliasing.** `pe1` and `pe2` both advertise the two Ethernet A-D forms
    for ES-1 — per-ES (MAX-ET, ESI Label extended community with the
    Single-Active bit clear) and per-EVI (their own End.DT2U SID) — so `pe3`
@@ -122,6 +125,10 @@ received A-D pairs it synthesizes an ES-wide bd_peer (peer index ≥ 8, outside
 the flood range) backed by an EVPN ECMP group (group id ≥ 0x80000000) and
 repoints `ce-mh`'s FDB entry at it — that group is what `vbctl headend-group
 list` shows and the aliasing/mass-withdraw assertions read.
+
+For `diagnostics.sh`, every PE runs with `enable_stats: true` and its
+`start.sh` captures BGP and ICMPv6 on `eth1` for the first 60 seconds
+(`/var/log/bgp-start.pcap`), so a session that comes up late can be traced.
 
 The ESI uses **type 0 (arbitrary)**: the leading byte is the ESI type, so a
 leading `01` would be parsed as a LACP ESI whose last octet must be `0x00` and

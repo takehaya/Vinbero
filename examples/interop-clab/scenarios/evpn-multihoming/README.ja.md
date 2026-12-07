@@ -30,7 +30,7 @@ graph LR
 1. BGP EVPN による ES membership と DF election。`pe1` と `pe2` はそれぞれ ES-1 を ES-Import RT `00:00:00:00:00:01` と自分の encap source を next hop に持つ RT4 として広告する。各 PE は受信した RT4 と自分の local source から候補集合 {`fd00:100::`, `fd00:200::`} を集め、RFC 8584 の ordinal election (`ETag mod N`、ELAN は ETag 0 なので最小の source) を実行する。両 PE が独立に `fd00:100::` (pe1) を DF に選出し、election は決定的で PE 間で一致する。
 2. RT2 による MAC 交換。`pe3` は `ce-mh` の MAC を、`pe1` と `pe2` は `ce-remote` の MAC を RT2 で学習する (相手の End.DT2U SID へ向かう `fdb_map` の remote エントリ)。
 3. データプレーンの双方向通信。`ce-mh` と `ce-remote` が SRv6 コアをまたいで stretched L2 domain 越しに ping できる。
-4. BUM の単一配送。`pe3` から `pe1` と `pe2` の両 End.DT2M へ flood された BUM フレームが multi-home された `ce-mh` にちょうど 1 回だけ届く。DF (`pe1`) が転送し、non-DF (`pe2`) は `dt2m_non_df_drop` で drop する。さらに split-horizon が、一方の PE が他方の BUM を共有 CE へ再 flood するのを防ぐ。このため `ce-remote` は重複した (`DUP!`) 応答を受け取らない。
+4. BUM の単一配送。`pe3` から `pe1` と `pe2` の両 End.DT2M へ flood された BUM フレームが multi-home された `ce-mh` にちょうど 1 回だけ届く。DF (`pe1`) が転送し、non-DF (`pe2`) は `dt2m_non_df_drop` で drop する。さらに split-horizon が、一方の PE が他方の BUM を共有 CE へ再 flood するのを防ぐ。このため `ce-remote` は重複した (`DUP!`) 応答を受け取らない。DF election は `pe1`–`pe2` の session だけで決まるが、`pe3` は `pe1` の RT3 を受け取るまで BUM を non-DF にしか flood しない。そのため probe の前に、各 PE の flood 先に残り 2 台の End.DT2M SID が揃うまで待つ。
 5. RT1 aliasing。`pe1` と `pe2` は ES-1 の Ethernet A-D route を 2 形式とも広告する。per-ES 形式 (MAX-ET、Single-Active bit を落とした ESI Label extended community) と per-EVI 形式 (自分の End.DT2U SID) を受けて、`pe3` はこの segment を PE ごとに 1 member を持つ 1 つの EVPN ECMP group (group id は 0x80000000 以上の EVPN partition) に畳み込み、`ce-mh` の MAC を group に向ける。multi-home された CE への known-unicast は RT2 の広告元だけでなく両 PE に分散する (RFC 7432 8.4 節)。
 6. RT1 mass withdraw。`pe2` の per-ES route を withdraw するだけで、`pe3` の group は 1 回の BGP update で `pe1` のみに縮む (MAC ごとの withdraw は不要)。その間もユニキャストは流れ続け、再広告すると group は 2 member に戻る (RFC 7432 8.2 節)。
 
@@ -62,6 +62,8 @@ multi-home する PE (`pe1` / `pe2`、`pe*/start.sh` と `pe*/vinbero.yml` を�
 - RT1 を `advertise-evpn-ad` で 2 形式とも広告する。`--per-es` は segment が all-active であることを ESI Label extended community で伝える MAX-ET route (mass withdraw の handle) を、`--ethernet-tag 0 --sid <End.DT2U>` は alias された traffic の着地先 SID を運ぶ per-EVI route を出す。
 
 `pe3` は single-home で、`ce-remote` を ESI も RT4 もなく通常どおり収容し、`ce-mh` を RT2 で学習して `pe1` / `pe2` の両 End.DT2M へ flood する。受信した A-D のペアからは ES 全体を表す合成 bd_peer (peer index 8 以上、flood range の外) と EVPN ECMP group (group id 0x80000000 以上) を作り、`ce-mh` の FDB entry をそこへ付け替える。この group が `vbctl headend-group list` に現れ、aliasing と mass withdraw の assertion が読む対象になる。
+
+`diagnostics.sh` 用に、各 PE は `enable_stats: true` で動き、`start.sh` が起動後 60 秒間 `eth1` の BGP と ICMPv6 を capture する (`/var/log/bgp-start.pcap`)。session が遅れて上がったときに経緯を追える。
 
 ESI は type 0 (arbitrary) を使う。先頭バイトが ESI type なので、先頭が `01` だと最終オクテットが `0x00` でなければならない LACP ESI として parse されて reject される。type 0 にはそうした構造上の制約がない。
 

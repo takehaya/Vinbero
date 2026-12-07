@@ -14,7 +14,9 @@ internal:
     add_caller: false
 
 settings:
-  enable_stats: false
+  # Per-action counters (NON_DF_DROP, SPLIT_HORIZON_TX/RX) for diagnostics.sh;
+  # test.sh asserts none of them.
+  enable_stats: true
   fdb_aging_seconds: 300
   entries:
     sid_function:
