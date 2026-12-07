@@ -366,6 +366,8 @@ BGP は到着順を保証しないので、discovery 経路が後から届いた
 
 ISD/DSD を広報するとき、Prefix-SID には SID とともに endpoint behavior を載せます。ISD なら End.M.GTP4.E / End.M.GTP6.E、DSD なら End.DT4 / End.DT6 です。behavior を見て downlink の合成可否を決める受信実装があるためです。SID が登録済みの locator に属するときは、その locator の構成から SID Structure sub-sub-TLV (RFC 9252) を導いて合わせて載せます。SID の locator block で next hop tracking する受信実装が、構造の分からない SID を unreachable と扱うためです。複数の locator prefix が同じ SID を含むときは longest-match の locator から導き、locator に属さない SID では省略します。
 
+ISD では、function と argument の長さを locator ではなく、SID を実行する End.M.GTP4.E / End.M.GTP6.E から導きます。argument はその SID function の args_offset の位置から始まり、locator の function 長と一致するとは限らないためです。SID を longest-match で覆う SID function を引き、locator block と locator node の長さは locator から、function 長は args_offset×8 から locator の長さを引いた値、argument 長は End.M.GTP4.E なら 72 (IPv4 DA と Args.Mob.Session)、End.M.GTP6.E なら 40 (Args.Mob.Session) とします。たとえば locator が 32/16/16/64 で End.M.GTP4.E の args_offset が 7 なら、ISD は 32/16/8/72 を広告します。SID function が無いとき、その behavior が ISD の behavior (IPv4 prefix なら End.M.GTP4.E、IPv6 prefix なら End.M.GTP6.E) と違うとき、argument の開始位置が locator の中にあるとき、argument が SID の 128 bit からはみ出すときは、locator 由来の構造のまま広告し、SID を示した warning を log に出します。DSD、T1ST、T2ST は常に locator 由来の構造です。構造は広告のときに一度だけ導くので、後から SID function を変えたときは ISD を MupUpdate で広告し直します。
+
 T1ST の NLRI framing は draft-mpmz-bess-mup-safi の版で異なります。Vinbero は source 付きの -03 形式と source なしの -01 形式の両方を decode し、source なしの広報は -01 の形式 (末尾の SourceAddressLength を省略した 23 byte) で出します。-01 だけを話す peer との interop のためです。
 
 ### data plane の分担

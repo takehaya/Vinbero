@@ -13,6 +13,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
+	"go.uber.org/zap"
 )
 
 // mupLocalKey identifies one locally-originated MUP route. typ is first so an
@@ -72,6 +73,7 @@ type MupServer struct {
 	nextHop     string
 	vrfBindings *vrfbgp.Manager
 	locators    *locator.Manager
+	layout      mupSIDLayout
 	routes      map[mupLocalKey]bgp.MUPRoute
 }
 
@@ -91,11 +93,32 @@ func NewMupServer(advertiser bgp.MUPController, nextHop string, maxRoutes uint32
 // locator length to 0, registers BGP NHT under ::/0, and the path stays
 // NEXT_HOP_UNREACHABLE on every DSD. Operator-supplied non-zero structures win,
 // so an explicit override is still possible.
-func fillMUPSIDStructure(mr bgp.MUPRoute, locators *locator.Manager) bgp.SIDStructure {
+//
+// An ISD's Function and Argument come from the interwork function that
+// executes its SID (isdSIDStructure), not from the locator: the argument
+// starts at that function's args_offset, which the locator's function length
+// need not match. When that cannot be derived, the ISD keeps the locator
+// layout and a warning names the SID. DSD, T1ST and T2ST always use the
+// locator layout.
+func fillMUPSIDStructure(mr bgp.MUPRoute, locators *locator.Manager, layout mupSIDLayout) bgp.SIDStructure {
 	if !mr.SIDStructure.IsZero() {
 		return mr.SIDStructure
 	}
-	return sidStructureFromLocators(mr.SRv6SID, locators)
+	st := sidStructureFromLocators(mr.SRv6SID, locators)
+	if mr.Type != bgp.MUPRouteTypeISD || st.IsZero() || layout.sids == nil {
+		return st
+	}
+	isd, err := isdSIDStructure(mr, st, layout.sids)
+	if err != nil {
+		layout.logger.Warn("ISD SID Structure falls back to the locator layout",
+			zap.String("sid", mr.SRv6SID), zap.String("prefix", mr.Prefix),
+			zap.String("structure", formatSIDStructure(st)), zap.Error(err))
+		return st
+	}
+	layout.logger.Info("ISD SID Structure taken from the interwork SID function",
+		zap.String("sid", mr.SRv6SID), zap.String("prefix", mr.Prefix),
+		zap.String("structure", formatSIDStructure(isd)))
+	return isd
 }
 
 // sidStructureFromLocators derives the RFC 9252 SID Structure for an SRv6
@@ -182,7 +205,7 @@ func (s *MupServer) upsert(ctx context.Context, routes []*v1.BgpMupRoute) []*v1.
 			continue
 		}
 		mr.RTs = fillMUPExportRTs(mr, s.vrfBindings)
-		mr.SIDStructure = fillMUPSIDStructure(mr, s.locators)
+		mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
 
 		key := mupKeyFor(mr)
 		s.mu.Lock()

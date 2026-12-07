@@ -25,7 +25,10 @@ func TestEncodeDecodeMUP_RoundTrip(t *testing.T) {
 	)
 
 	t.Run("ISD", func(t *testing.T) {
-		in := bgp.MUPRoute{Type: bgp.MUPRouteTypeISD, RD: rd, Prefix: "192.0.2.0/24", SRv6SID: "fd00:2:2:b::", NextHop: nh}
+		// The interwork layout a gateway derives from its End.M.GTP4.E
+		// (args_offset 7 over a 32/16 locator), not the locator's 32/16/16/64.
+		st := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 72}
+		in := bgp.MUPRoute{Type: bgp.MUPRouteTypeISD, RD: rd, Prefix: "192.0.2.0/24", SRv6SID: "fd00:2:2:b00::", SIDStructure: st, NextHop: nh}
 		p, err := encodeMUPISDPath(in)
 		if err != nil {
 			t.Fatalf("encode: %v", err)
@@ -36,6 +39,9 @@ func TestEncodeDecodeMUP_RoundTrip(t *testing.T) {
 		}
 		if !sidEqual(t, got.SRv6SID, in.SRv6SID) {
 			t.Errorf("sid = %q, want %q", got.SRv6SID, in.SRv6SID)
+		}
+		if _, gotSt, ok := srv6ServiceSIDBytes(p.Attrs, 0, gobgppkt.TLVTypeSRv6L3Service); !ok || gotSt != st {
+			t.Errorf("SID Structure = %+v (ok=%v), want %+v", gotSt, ok, st)
 		}
 	})
 

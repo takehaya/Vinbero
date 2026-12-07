@@ -30,6 +30,7 @@ type BgpRouteServer struct {
 	mup         bgp.MUPController
 	vrfBindings *vrfbgp.Manager
 	locators    *locator.Manager
+	layout      mupSIDLayout
 }
 
 func NewBgpRouteServer(advertiser bgp.RouteAdvertiser, srPolicy bgp.SRPolicyController, evpn bgp.EVPNController, mup bgp.MUPController, vrfBindings *vrfbgp.Manager, locators *locator.Manager) *BgpRouteServer {

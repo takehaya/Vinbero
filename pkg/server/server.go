@@ -215,6 +215,11 @@ func (s *Server) Setup() {
 	// VRF binding registry lets BgpAdvertiseMup auto-fill an empty RTs
 	// list from the binding whose RD matches the route, mirroring MupCreate.
 	bgpRouteServer := NewBgpRouteServer(s.advertiser, s.srPolicyAdv, s.evpnAdv, s.mupAdv, s.vrfBgpMgr, s.locatorMgr)
+	// BgpAdvertiseMup (and MupCreate/Update below) derive an ISD's SID
+	// Structure from the interwork SID function in the maps.
+	if s.mapOps != nil {
+		bgpRouteServer.SetSidFunctionReader(s.mapOps, s.logger.Named("bgp_route"))
+	}
 	bgpRoutePath, bgpRouteHandler := vinberov1connect.NewBgpRouteServiceHandler(bgpRouteServer)
 	s.mux.Handle(bgpRoutePath, bgpRouteHandler)
 	s.logger.Info("Registered BgpRouteService", zap.String("path", bgpRoutePath))
@@ -233,6 +238,9 @@ func (s *Server) Setup() {
 	// lets MupCreate/Update auto-fill an empty RTs list from the binding
 	// whose RD matches.
 	mupServer := NewMupServer(s.mupAdv, s.cfg.BGP.Global.NextHop, s.cfg.BGP.Global.MupMaxRoutes, s.vrfBgpMgr, s.locatorMgr)
+	if s.mapOps != nil {
+		mupServer.SetSidFunctionReader(s.mapOps, s.logger.Named("mup"))
+	}
 	proberServer := NewProberServer(s.proberSrc, s.proberIntervalMs, s.proberMultiplier)
 	proberPath, proberHandler := vinberov1connect.NewProberServiceHandler(proberServer)
 	s.mux.Handle(proberPath, proberHandler)
