@@ -2,7 +2,7 @@
 # pe-tokyo: the PE whose plugin RECEIVES the custom behavior.
 #
 # The control-plane plugin here is granted only `headend`. It claims the
-# behavior codepoint 0xFE01, which means routes carrying it are withheld
+# behavior codepoint 0x8001, which means routes carrying it are withheld
 # from vinbero's own appliers: they would read an unrecognized codepoint
 # as an ordinary service SID and install an entry with the wrong meaning.
 # The plugin reads the route instead and declares the headend entry that
@@ -97,7 +97,7 @@ fi
 
 # --- the control-plane plugin ----------------------------------------------
 # No --config: the plugin reads its registration in Configure and takes the
-# behavior it steers from the claim (--behavior 0xFE01) and the prefixes it
+# behavior it steers from the claim (--behavior 0x8001) and the prefixes it
 # accepts from the headend scope (10.2.0.0/16). This end originates nothing,
 # so the plugin runs receive-only.
 #
@@ -122,7 +122,7 @@ esac
 /usr/local/bin/vbctl plugin cplane register \
     --name custom-behavior \
     "${backend_args[@]}" \
-    --behavior 0xFE01 \
+    --behavior 0x8001 \
     --family vpnv4 --tick-ms 1000 \
     --capability headend \
     --headend-prefix 10.2.0.0/16 || true

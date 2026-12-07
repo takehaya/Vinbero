@@ -16,7 +16,7 @@ graph LR
     CORE --- PEO
     PEO --- CEO
 
-    PEO -. "VPNv4 10.2.0.0/24<br/>SID from locator LOC2<br/>behavior 0xFE01" .-> PET
+    PEO -. "VPNv4 10.2.0.0/24<br/>SID from locator LOC2<br/>behavior 0x8001" .-> PET
 ```
 
 ## What it proves
@@ -28,8 +28,8 @@ run on two real nodes.
 
 pe-osaka's plugin asks the daemon for a SID out of locator `LOC2` pointing
 at its own eBPF slot, is handed an address, and originates `10.2.0.0/24`
-behind it with its own behavior codepoint `0xFE01` in the SID TLV. Nothing
-in vinbero or in BGP knows what `0xFE01` means, and nothing in the config
+behind it with its own behavior codepoint `0x8001` in the SID TLV. Nothing
+in vinbero or in BGP knows what `0x8001` means, and nothing in the config
 names the address: the daemon picked it.
 
 pe-tokyo's plugin claims that codepoint, which withholds the route from

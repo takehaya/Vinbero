@@ -6,8 +6,8 @@ much use without the other.
 
 Together they are one operator-defined SRv6 endpoint behavior, end to end:
 
-1. the control-plane plugin claims an endpoint behavior codepoint no
-   standard assigns (0xFE01), so routes carrying it are withheld from
+1. the control-plane plugin claims an endpoint behavior codepoint from
+   IANA Private Use (0x8001), so routes carrying it are withheld from
    vinbero's own appliers;
 2. it asks the daemon for a local SID from a locator, pointing at the
    eBPF slot this program occupies;

@@ -353,8 +353,9 @@ func parseBehaviorFlags(values []string) ([]uint32, error) {
 }
 
 // formatBehaviors renders claimed codepoints the way an operator writes
-// them, which is hex: they are SID TLV values, and the private range an
-// operator picks from is only recognizable in that base.
+// them, which is hex: they are SID TLV values, and the IANA Private Use
+// range an operator picks from (0x8000-0x87FF) is only recognizable in
+// that base.
 func formatBehaviors(behaviors []uint32) string {
 	if len(behaviors) == 0 {
 		return "-"

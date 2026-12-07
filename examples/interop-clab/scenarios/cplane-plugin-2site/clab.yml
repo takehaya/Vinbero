@@ -18,8 +18,8 @@
 # The direction under test is ce-tokyo -> ce-osaka:
 #
 #   * pe-osaka's plugin advertises 10.2.0.0/24 with the SID
-#     allocated from LOC2 and the behavior codepoint 0xFE01 in the SID TLV.
-#   * pe-tokyo's plugin claims 0xFE01, so vinbero's own applier never
+#     allocated from LOC2 and the behavior codepoint 0x8001 in the SID TLV.
+#   * pe-tokyo's plugin claims 0x8001, so vinbero's own applier never
 #     sees that route; the plugin declares the headend entry instead.
 #   * traffic from ce-tokyo is therefore steered by state that exists
 #     only because a plugin put it there.

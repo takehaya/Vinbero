@@ -1,8 +1,8 @@
 // plugin.c -- the data-plane half of the custom-behavior example.
 //
 // Its control-plane half is sdk/examples/cplane-custom-behavior: a
-// WebAssembly plugin that claims an endpoint behavior codepoint no
-// standard assigns (0xFE01), asks the daemon for a local SID pointing at
+// WebAssembly plugin that claims an endpoint behavior codepoint from
+// IANA Private Use (0x8001), asks the daemon for a local SID pointing at
 // this program's slot, and advertises that SID over BGP with the codepoint
 // in the SID TLV. This is what the SID resolves to when a packet steered
 // into it arrives.
