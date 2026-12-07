@@ -1,0 +1,110 @@
+internal:
+  # eth1 faces the core (SRv6 underlay): the XDP data plane here runs the
+  # End.DT4 *decap* of return traffic coming back from pe-osaka.
+  # eth2 faces ce-tokyo: the XDP data plane there runs the H.Encaps of
+  # plaintext customer traffic towards FRR's service SID.
+  devices:
+    - eth1
+    - eth2
+  bpf:
+    device_mode: "generic"
+  server:
+    bind: "0.0.0.0:8080"
+  logger:
+    level: info
+    format: text
+    no_color: true
+    add_caller: false
+
+settings:
+  enable_stats: false
+  fdb_aging_seconds: 300
+  entries:
+    sid_function:
+      capacity: 1024
+    headendv4:
+      capacity: 1024
+    headendv6:
+      capacity: 1024
+    headend_l2:
+      capacity: 1024
+    fdb:
+      capacity: 8192
+    bd_peer:
+      capacity: 1024
+  # Graceful restart: the maps and the XDP / TC links are pinned, so the data
+  # plane keeps forwarding while vinberod is down, and the BGP session
+  # negotiates Graceful Restart so FRR keeps this PE's routes meanwhile.
+  pin_maps:
+    enabled: true
+    path: /sys/fs/bpf/vinbero
+  graceful_restart:
+    enabled: true
+    restart_time_sec: 60
+
+# vrf-cust and its access circuit (eth2, the ce-tokyo port) are declared here
+# rather than over RPC, so they are in place at every start, before BGP.
+vrfs:
+  entries:
+    - name: vrf-cust
+      table_id: 100
+      acs:
+        - interface: eth2
+
+# In-process BGP speaker with VRF-export driven auto-advertise, as in
+# l3vpn-2site-auto.
+#
+# Unlike l3vpn-2site, this scenario advertises the customer prefix WITHOUT a
+# `vbctl bgp advertise-vpn` call: the locator, the VRF binding, and the
+# auto_advertise toggle are all declared here, so the exporter mints the
+# End.DT4/DT6 service SID and advertises 10.1.0.0/24 on its own once it sees
+# the route in the vrf-cust table. The locator is declared in config (not over
+# RPC) because the exporter resolves default_locator at startup, before any
+# RPC arrives.
+bgp:
+  global:
+    local_asn: 65100
+    router_id: "10.255.0.1"
+    listen_port: 179
+    # Source locator for the receive applier's encap source AND the
+    # auto-advertise next hop (the locator block is reachable through the core,
+    # FRR has a static route to fd00:100::/48).
+    source_locator: "LOC1"
+    # Turn on the VRF-export auto-advertise path.
+    auto_advertise: true
+    # BGP next hop for auto-advertised routes: our loopback (a normal node
+    # address), NOT the locator base -- FRR treats a locator's subnet-router
+    # anycast address as local and would not forward toward it.
+    next_hop: "2001:db8:ff::1"
+  locators:
+    - name: LOC1
+      prefix: fd00:100::/48
+      block_len: 32
+      node_len: 16
+      function_len: 16
+      argument_len: 64
+      behavior: classic
+  # The binding is in the config too: a restarted exporter takes back the
+  # SID of each VRF it enables at start, so the binding must be there then.
+  vrf_bindings:
+    - vrf_name: vrf-cust
+      rd: "65100:200"
+      default_locator: LOC1
+      redistribute: [static]
+      families:
+        vpnv4:
+          route_targets:
+            - rt: "65000:200"
+              direction: both
+        vpnv6:
+          route_targets:
+            - rt: "65000:200"
+              direction: both
+  peers:
+    - neighbor: "2001:db8:ff::2"
+      peer_asn: 65100
+      hold_time_sec: 30
+      keepalive_sec: 10
+      families:
+        - vpnv4
+        - vpnv6
