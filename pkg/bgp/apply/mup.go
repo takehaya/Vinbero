@@ -1008,41 +1008,11 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
 	gateOwner := bpf.OwnerBGPMUPGate(a.localASN)
 	sid := a.resolveDirectSID(r)
 	if sid == "" {
-		if (st.installedSID != "" || st.gateHeld) && !a.uninstallMUPT2ST(st) {
-			// The uplink entry or the gate is still in the data plane, and
-			// forwards towards the SID that no longer resolves. The state is
-			// kept, so the next reconcile retries the removal.
-			return a.mupFailed()
-		}
-		// Log the deferral only on the transition into it (see reconcileMUPT1ST).
-		if !st.deferLogged {
-			a.logger.Info("MUP T2ST uplink deferred (no direct SID yet)",
-				zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID))
-			st.deferLogged = true
-		}
-		return true
+		return a.deferMUPT2STNoSID(st)
 	}
 	st.deferLogged = false
-	// A move to another VRF that failed earlier is retried here, so the
-	// tracked pass converges on the VRF the bindings name. It runs only
-	// once the SID resolves: an unresolvable session is removed from where
-	// it is, above, whether or not it could move.
-	if id, accepted := a.mupVRFForRoute(st.fam, r); accepted && id != st.instance {
-		if st.installedSID != "" {
-			if !a.rekeyMUPT2ST(st, id) {
-				return false
-			}
-		} else {
-			st.instance = id
-		}
-	}
-	// A gate kept after a failed rollback may be in the VRF the session
-	// was in before: the session's gate is the one of its current VRF.
-	if st.installedSID == "" && st.gateHeld && st.gateVRF != a.mupHeadendVRF(st.instance) {
-		if !a.releaseMUPGate(st.gateVRF, dp.gatePrefix, gateOwner, dp.deleteGate) {
-			return a.mupFailed()
-		}
-		st.gateHeld = false
+	if !a.syncMUPT2STVRF(st, dp, gateOwner) {
+		return false
 	}
 
 	src, ok := a.mupEncapSource(st, "endpoint", r.Endpoint)
@@ -1065,34 +1035,8 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
 	}
 	entry.ArgsOffset = bpf.MupArgsOffsetNone
 
-	if st.installedSID == "" {
-		// New session. Install the gate first: without it the data plane never
-		// parses GTP-U for this endpoint, so the F-TEID entry would be dead. Roll
-		// the gate back if the F-TEID write fails so a failed install leaks no gate.
-		if !st.gateHeld {
-			gateVRF := a.mupHeadendVRF(st.instance)
-			if err := a.acquireMUPGate(gateVRF, dp.gatePrefix, dp.gateMode, gateOwner, dp.createGate); err != nil {
-				a.logger.Error("install MUP T2ST gate",
-					zap.Uint32("vrf_id", gateVRF), zap.String("endpoint", r.Endpoint), zap.Error(err))
-				return a.mupFailed()
-			}
-			st.gateHeld, st.gateVRF = true, gateVRF
-		}
-		if err := dp.uplinkCreate(st.instance, r.Endpoint, r.TEID, r.TEIDLen, entry, bpf.OwnerBGPMUP(a.localASN, r.RD)); err != nil {
-			a.logger.Error("install MUP T2ST uplink entry",
-				zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
-			if a.releaseMUPGate(st.gateVRF, dp.gatePrefix, gateOwner, dp.deleteGate) {
-				st.gateHeld = false
-			}
-			return a.mupFailed()
-		}
-	} else if err := dp.uplinkCreate(st.instance, r.Endpoint, r.TEID, r.TEIDLen, entry, bpf.OwnerBGPMUP(a.localASN, r.RD)); err != nil {
-		// SID changed (a different DSD now resolves) or the source did (the
-		// source locator moved): re-Put the F-TEID entry. The gate already
-		// exists and its ref-count is unchanged.
-		a.logger.Error("re-Put MUP T2ST uplink entry",
-			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
-		return a.mupFailed()
+	if !a.programMUPT2STUplink(st, dp, gateOwner, entry) {
+		return false
 	}
 	st.installedSID = sid
 	st.installedSrc = src
@@ -1101,6 +1045,83 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
 		zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID),
 		zap.Uint8("teid_len", r.TEIDLen), zap.String("sid", sid),
 		zap.Uint32("vrf_id", st.instance))
+	return true
+}
+
+func (a *Applier) deferMUPT2STNoSID(st *mupSessionState) bool {
+	if (st.installedSID != "" || st.gateHeld) && !a.uninstallMUPT2ST(st) {
+		// The uplink entry or the gate is still in the data plane, and
+		// forwards towards the SID that no longer resolves. The state is kept,
+		// so the next reconcile retries the removal.
+		return a.mupFailed()
+	}
+	// Log the deferral only on the transition into it (see reconcileMUPT1ST).
+	if !st.deferLogged {
+		a.logger.Info("MUP T2ST uplink deferred (no direct SID yet)",
+			zap.String("endpoint", st.route.Endpoint), zap.Uint32("teid", st.route.TEID))
+		st.deferLogged = true
+	}
+	return true
+}
+
+func (a *Applier) syncMUPT2STVRF(st *mupSessionState, dp mupT2STDataPlane, gateOwner bpf.OwnerTag) bool {
+	// A move to another VRF that failed earlier is retried here, so the
+	// tracked pass converges on the VRF the bindings name. It runs only once
+	// the SID resolves: an unresolvable session is removed from where it is,
+	// above, whether or not it could move.
+	if id, accepted := a.mupVRFForRoute(st.fam, &st.route); accepted && id != st.instance {
+		if st.installedSID != "" {
+			if !a.rekeyMUPT2ST(st, id) {
+				return false
+			}
+		} else {
+			st.instance = id
+		}
+	}
+	// A gate kept after a failed rollback may be in the VRF the session was in
+	// before: the session's gate is the one of its current VRF.
+	if st.installedSID == "" && st.gateHeld && st.gateVRF != a.mupHeadendVRF(st.instance) {
+		if !a.releaseMUPGate(st.gateVRF, dp.gatePrefix, gateOwner, dp.deleteGate) {
+			return a.mupFailed()
+		}
+		st.gateHeld = false
+	}
+	return true
+}
+
+func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane, gateOwner bpf.OwnerTag, entry *bpf.HeadendEntry) bool {
+	r := &st.route
+	if st.installedSID != "" {
+		// SID changed (a different DSD now resolves) or the source did (the
+		// source locator moved): re-Put the F-TEID entry. The gate already
+		// exists and its ref-count is unchanged.
+		if err := dp.uplinkCreate(st.instance, r.Endpoint, r.TEID, r.TEIDLen, entry, bpf.OwnerBGPMUP(a.localASN, r.RD)); err != nil {
+			a.logger.Error("re-Put MUP T2ST uplink entry",
+				zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
+			return a.mupFailed()
+		}
+		return true
+	}
+	// New session. Install the gate first: without it the data plane never
+	// parses GTP-U for this endpoint, so the F-TEID entry would be dead. Roll
+	// the gate back if the F-TEID write fails so a failed install leaks no gate.
+	if !st.gateHeld {
+		gateVRF := a.mupHeadendVRF(st.instance)
+		if err := a.acquireMUPGate(gateVRF, dp.gatePrefix, dp.gateMode, gateOwner, dp.createGate); err != nil {
+			a.logger.Error("install MUP T2ST gate",
+				zap.Uint32("vrf_id", gateVRF), zap.String("endpoint", r.Endpoint), zap.Error(err))
+			return a.mupFailed()
+		}
+		st.gateHeld, st.gateVRF = true, gateVRF
+	}
+	if err := dp.uplinkCreate(st.instance, r.Endpoint, r.TEID, r.TEIDLen, entry, bpf.OwnerBGPMUP(a.localASN, r.RD)); err != nil {
+		a.logger.Error("install MUP T2ST uplink entry",
+			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
+		if a.releaseMUPGate(st.gateVRF, dp.gatePrefix, gateOwner, dp.deleteGate) {
+			st.gateHeld = false
+		}
+		return a.mupFailed()
+	}
 	return true
 }
 

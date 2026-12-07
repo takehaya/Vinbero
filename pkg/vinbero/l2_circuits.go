@@ -379,6 +379,55 @@ func (c *L2Circuits) follow(link LinkID) {
 // are left as they are. A record that does not decode, a lookup or a map
 // write that fails stops the start; a failed write of the state file is a
 // warning, like the other boot-time saves.
+func (c *L2Circuits) dropReasonForRestore(r netresource.ManagedL2Circuit) (string, error) {
+	if r.Deleting {
+		return "its delete had not finished", nil
+	}
+	link, found, err := c.linkByIndex(r.Ifindex)
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("L2 circuit on %s VLAN %d: look up ifindex %d: %w", r.Interface, r.VLAN, r.Ifindex, err)
+	case !found:
+		return "its interface is gone", nil
+	case link.Name != r.Interface:
+		return fmt.Sprintf("ifindex %d is now %q", r.Ifindex, link.Name), nil
+	case r.MAC != "" && !sameMAC(link.MAC, r.MAC), r.MAC == "" && len(link.MAC) > 0:
+		return fmt.Sprintf("the interface's hardware address is now %s", link.MAC), nil
+	default:
+		return "", nil
+	}
+}
+
+func (c *L2Circuits) restoreOne(r netresource.ManagedL2Circuit) (bool, error) {
+	why, err := c.dropReasonForRestore(r)
+	if err != nil {
+		return false, err
+	}
+	if why != "" {
+		if err := c.maps.DeleteHeadendL2(r.Ifindex, r.VLAN); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, fmt.Errorf("L2 circuit on %s VLAN %d: remove its entry: %w", r.Interface, r.VLAN, err)
+		}
+		if r.Deleting {
+			c.logger.Info("L2 headend circuit removed: its delete had not finished",
+				zap.String("interface", r.Interface), zap.Uint16("vlan", r.VLAN))
+		} else {
+			c.logger.Warn("L2 headend circuit not restored and forgotten; create it again on the interface it belongs to",
+				zap.String("interface", r.Interface), zap.Uint32("ifindex", r.Ifindex), zap.Uint16("vlan", r.VLAN),
+				zap.String("reason", why))
+		}
+		return false, nil
+	}
+	entry, esi, _ := circuitEntry(r)
+	if err := evpn.ValidateESI(esi); err != nil {
+		c.logger.Warn("L2 headend circuit in the state file has an ESI that BGP peers would reject; it is restored but the ESI is not advertised (delete the circuit and create it again with a valid ESI)",
+			zap.String("interface", r.Interface), zap.Uint16("vlan", r.VLAN), zap.String("esi", r.ESI), zap.Error(err))
+	}
+	if err := c.maps.CreateHeadendL2(r.Ifindex, r.VLAN, entry, esi); err != nil {
+		return false, fmt.Errorf("restore the L2 circuit on %s VLAN %d: %w", r.Interface, r.VLAN, err)
+	}
+	return true, nil
+}
+
 func (c *L2Circuits) restore() error {
 	if c.store == nil {
 		return nil
@@ -399,45 +448,13 @@ func (c *L2Circuits) restore() error {
 	}
 	kept := make([]netresource.ManagedL2Circuit, 0, len(recs))
 	for _, r := range recs {
-		why := ""
-		if r.Deleting {
-			why = "its delete had not finished"
-		} else {
-			link, found, err := c.linkByIndex(r.Ifindex)
-			switch {
-			case err != nil:
-				return fmt.Errorf("L2 circuit on %s VLAN %d: look up ifindex %d: %w", r.Interface, r.VLAN, r.Ifindex, err)
-			case !found:
-				why = "its interface is gone"
-			case link.Name != r.Interface:
-				why = fmt.Sprintf("ifindex %d is now %q", r.Ifindex, link.Name)
-			case r.MAC != "" && !sameMAC(link.MAC, r.MAC), r.MAC == "" && len(link.MAC) > 0:
-				why = fmt.Sprintf("the interface's hardware address is now %s", link.MAC)
-			}
+		keep, err := c.restoreOne(r)
+		if err != nil {
+			return err
 		}
-		if why != "" {
-			if err := c.maps.DeleteHeadendL2(r.Ifindex, r.VLAN); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-				return fmt.Errorf("L2 circuit on %s VLAN %d: remove its entry: %w", r.Interface, r.VLAN, err)
-			}
-			if r.Deleting {
-				c.logger.Info("L2 headend circuit removed: its delete had not finished",
-					zap.String("interface", r.Interface), zap.Uint16("vlan", r.VLAN))
-			} else {
-				c.logger.Warn("L2 headend circuit not restored and forgotten; create it again on the interface it belongs to",
-					zap.String("interface", r.Interface), zap.Uint32("ifindex", r.Ifindex), zap.Uint16("vlan", r.VLAN),
-					zap.String("reason", why))
-			}
-			continue
+		if keep {
+			kept = append(kept, r)
 		}
-		entry, esi, _ := circuitEntry(r)
-		if err := evpn.ValidateESI(esi); err != nil {
-			c.logger.Warn("L2 headend circuit in the state file has an ESI that BGP peers would reject; it is restored but the ESI is not advertised (delete the circuit and create it again with a valid ESI)",
-				zap.String("interface", r.Interface), zap.Uint16("vlan", r.VLAN), zap.String("esi", r.ESI), zap.Error(err))
-		}
-		if err := c.maps.CreateHeadendL2(r.Ifindex, r.VLAN, entry, esi); err != nil {
-			return fmt.Errorf("restore the L2 circuit on %s VLAN %d: %w", r.Interface, r.VLAN, err)
-		}
-		kept = append(kept, r)
 	}
 	if len(kept) != len(recs) {
 		if err := c.store.DropL2Circuits(kept); err != nil {

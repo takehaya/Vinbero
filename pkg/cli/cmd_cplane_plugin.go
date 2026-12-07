@@ -209,103 +209,7 @@ func cplaneSubcommand() *cli.Command {
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "name", Usage: "Report one plugin instead of all of them"},
 				},
-				Action: func(c *cli.Context) error {
-					clients := clientsFromContext(c)
-					resp, err := clients.Plugin.CplanePluginStats(c.Context,
-						connect.NewRequest(&v1.CplanePluginStatsRequest{Name: c.String("name")}))
-					if err != nil {
-						return err
-					}
-					plugins := resp.Msg.GetPlugins()
-					unrestored := resp.Msg.GetUnrestored()
-					if len(plugins) == 0 && len(unrestored) == 0 {
-						fmt.Println("No control-plane plugins registered")
-						return nil
-					}
-					w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-					if len(plugins) > 0 {
-						if _, err := fmt.Fprintln(w,
-							"NAME\tBACKEND\tIMPLEMENTATION\tCAPABILITIES\tBEHAVIORS\tSTATE\tSINCE\tDROPPED\tRESTARTS\tQUARANTINED\tSNAPSHOTS\tPENDING\tHEADEND\tADVERTISED\tSIDS\tFAMILIES\tDELIVERY_IDLE"); err != nil {
-							return err
-						}
-					}
-					for _, p := range plugins {
-						state := "running"
-						if p.GetInput() != nil && !p.GetInputReady() {
-							state = "replaying"
-						}
-						if p.GetInputFault() != "" {
-							state = "input-incomplete"
-						}
-						if p.GetCleanupPending() {
-							state = "cleanup-pending"
-						}
-						if p.GetDead() {
-							// Its state is still installed; it is simply
-							// no longer being fed.
-							state = "stopped"
-						}
-						caps := strings.Join(p.GetCapabilities(), ",")
-						if caps == "" {
-							caps = "-"
-						}
-						families := strings.Join(p.GetFamilies(), ",")
-						if families == "" {
-							families = "all"
-						}
-						if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d/%d\t%d/%d\t%s\t%t\n",
-							p.GetName(), p.GetBackend(), nativeImplementationLabel(p), caps, formatBehaviors(p.GetEndpointBehaviors()), state,
-							formatSince(p.GetSince().AsTime(), p.GetSince() != nil),
-							p.GetDroppedEvents(), p.GetRestarts(), p.GetQuarantinedEvents(), p.GetSnapshots(),
-							p.GetPendingDeclarations(),
-							p.GetHeadendEntries(), p.GetMaxHeadendEntries(),
-							p.GetAdvertisedRoutes(), p.GetMaxAdvertisedRoutes(),
-							p.GetLocalSids(), p.GetMaxLocalSids(), families, p.GetDeliveryIdle()); err != nil {
-							return err
-						}
-					}
-					if err := w.Flush(); err != nil {
-						return err
-					}
-					// The scope is reported in its own block rather than as
-					// more columns. It is what a capability may be
-					// exercised on, so it is read when checking a grant
-					// rather than when watching a plugin run, and four more
-					// list-valued columns would push the table past a
-					// terminal.
-					if err := printCplaneScopes(plugins); err != nil {
-						return err
-					}
-					for _, p := range plugins {
-						if p.GetInput() != nil {
-							fmt.Printf("%s input_ready=%t revision=%d/%d cleanup_pending=%t\n", p.GetName(), p.GetInputReady(), p.GetAppliedRevision(), p.GetDesiredRevision(), p.GetCleanupPending())
-							if p.GetInputFault() != "" {
-								fmt.Printf("  input: %s\n", p.GetInputFault())
-							}
-							if p.GetOutputFailure() != "" {
-								fmt.Printf("  output: %s\n", p.GetOutputFailure())
-							}
-						}
-					}
-					if len(unrestored) == 0 {
-						return nil
-					}
-					fmt.Println()
-					fmt.Println("Plugins that could not be restored (state and claims still held):")
-					u := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-					if _, err := fmt.Fprintln(u, "NAME\tBEHAVIORS\tSINCE\tREASON"); err != nil {
-						return err
-					}
-					for _, p := range unrestored {
-						if _, err := fmt.Fprintf(u, "%s\t%s\t%s\t%s\n",
-							p.GetName(), formatBehaviors(p.GetEndpointBehaviors()),
-							formatSince(p.GetSince().AsTime(), p.GetSince() != nil),
-							p.GetReason()); err != nil {
-							return err
-						}
-					}
-					return u.Flush()
-				},
+				Action: cplanePluginStatsAction,
 			},
 			{
 				Name:      "forget",
@@ -483,4 +387,117 @@ func nativeImplementationLabel(p *v1.CplanePluginStat) string {
 		return "-"
 	}
 	return p.GetNativeId() + "@" + p.GetNativeVersion()
+}
+
+func cplanePluginStatsAction(c *cli.Context) error {
+	clients := clientsFromContext(c)
+	resp, err := clients.Plugin.CplanePluginStats(c.Context,
+		connect.NewRequest(&v1.CplanePluginStatsRequest{Name: c.String("name")}))
+	if err != nil {
+		return err
+	}
+	plugins := resp.Msg.GetPlugins()
+	unrestored := resp.Msg.GetUnrestored()
+	if len(plugins) == 0 && len(unrestored) == 0 {
+		fmt.Println("No control-plane plugins registered")
+		return nil
+	}
+	if err := printCplanePluginTable(plugins); err != nil {
+		return err
+	}
+	// The scope is reported in its own block rather than as more columns. It
+	// is what a capability may be exercised on, so it is read when checking a
+	// grant rather than when watching a plugin run, and four more list-valued
+	// columns would push the table past a terminal.
+	if err := printCplaneScopes(plugins); err != nil {
+		return err
+	}
+	printCplanePluginInputs(plugins)
+	if len(unrestored) == 0 {
+		return nil
+	}
+	return printUnrestoredCplanePlugins(unrestored)
+}
+
+func cplanePluginStateLabel(p *v1.CplanePluginStat) string {
+	state := "running"
+	if p.GetInput() != nil && !p.GetInputReady() {
+		state = "replaying"
+	}
+	if p.GetInputFault() != "" {
+		state = "input-incomplete"
+	}
+	if p.GetCleanupPending() {
+		state = "cleanup-pending"
+	}
+	if p.GetDead() {
+		// Its state is still installed; it is simply no longer being fed.
+		state = "stopped"
+	}
+	return state
+}
+
+func printCplanePluginTable(plugins []*v1.CplanePluginStat) error {
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	if len(plugins) > 0 {
+		if _, err := fmt.Fprintln(w,
+			"NAME\tBACKEND\tIMPLEMENTATION\tCAPABILITIES\tBEHAVIORS\tSTATE\tSINCE\tDROPPED\tRESTARTS\tQUARANTINED\tSNAPSHOTS\tPENDING\tHEADEND\tADVERTISED\tSIDS\tFAMILIES\tDELIVERY_IDLE"); err != nil {
+			return err
+		}
+	}
+	for _, p := range plugins {
+		caps := strings.Join(p.GetCapabilities(), ",")
+		if caps == "" {
+			caps = "-"
+		}
+		families := strings.Join(p.GetFamilies(), ",")
+		if families == "" {
+			families = "all"
+		}
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d/%d\t%d/%d\t%s\t%t\n",
+			p.GetName(), p.GetBackend(), nativeImplementationLabel(p), caps, formatBehaviors(p.GetEndpointBehaviors()), cplanePluginStateLabel(p),
+			formatSince(p.GetSince().AsTime(), p.GetSince() != nil),
+			p.GetDroppedEvents(), p.GetRestarts(), p.GetQuarantinedEvents(), p.GetSnapshots(),
+			p.GetPendingDeclarations(),
+			p.GetHeadendEntries(), p.GetMaxHeadendEntries(),
+			p.GetAdvertisedRoutes(), p.GetMaxAdvertisedRoutes(),
+			p.GetLocalSids(), p.GetMaxLocalSids(), families, p.GetDeliveryIdle()); err != nil {
+			return err
+		}
+	}
+	return w.Flush()
+}
+
+func printCplanePluginInputs(plugins []*v1.CplanePluginStat) {
+	for _, p := range plugins {
+		if p.GetInput() == nil {
+			continue
+		}
+		fmt.Printf("%s input_ready=%t revision=%d/%d cleanup_pending=%t\n",
+			p.GetName(), p.GetInputReady(), p.GetAppliedRevision(), p.GetDesiredRevision(), p.GetCleanupPending())
+		if p.GetInputFault() != "" {
+			fmt.Printf("  input: %s\n", p.GetInputFault())
+		}
+		if p.GetOutputFailure() != "" {
+			fmt.Printf("  output: %s\n", p.GetOutputFailure())
+		}
+	}
+}
+
+func printUnrestoredCplanePlugins(unrestored []*v1.UnrestoredCplanePlugin) error {
+	fmt.Println()
+	fmt.Println("Plugins that could not be restored (state and claims still held):")
+	u := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(u, "NAME\tBEHAVIORS\tSINCE\tREASON"); err != nil {
+		return err
+	}
+	for _, p := range unrestored {
+		if _, err := fmt.Fprintf(u, "%s\t%s\t%s\t%s\n",
+			p.GetName(), formatBehaviors(p.GetEndpointBehaviors()),
+			formatSince(p.GetSince().AsTime(), p.GetSince() != nil),
+			p.GetReason()); err != nil {
+			return err
+		}
+	}
+	return u.Flush()
 }
