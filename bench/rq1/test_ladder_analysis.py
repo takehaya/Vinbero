@@ -209,11 +209,17 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(suite.build_env(builds, after, Path('/s')), {'VINBEROD': '/s/builds/after/vinberod'})
             before = next(t for t in tasks if t.get('build') == 'before')
             self.assertEqual(suite.build_env(builds, before, Path('/s')), {})
-            for bad in (['--build', f'current={exe}'], ['--build', f'Bad={exe}'], ['--build', 'after=relative/vinberod'],
-                        ['--build', f'after={exe}', '--build', f'after={exe}'], ['--build', f'after={exe}', '--build-modes', 'relay'],
-                        ['--build-modes', 'builtin']):
-                with self.assertRaises(ValueError, msg=bad):
-                    suite.parse_builds(parse(['--smoke', '--modes', 'builtin', '--load-rates', '0'] + bad), ('builtin',), {})
+            ladder = {'levels': ['r0']}
+            self.assertIsNotNone(suite.parse_builds(parse(['--smoke', '--build', f'after={exe}']), ('builtin',), ladder))
+            for bad, message in ((['--build', f'current={exe}'], 'new NAME=PATH'), (['--build', f'Bad={exe}'], 'new NAME=PATH'),
+                                 (['--build', 'after=relative/vinberod'], 'absolute path'),
+                                 (['--build', f'after={exe}', '--build', f'after={exe}'], 'new NAME=PATH'),
+                                 (['--build', f'after={exe}', '--build-modes', 'relay'], 'distinct selected modes'),
+                                 (['--build', f'after={exe}', '--build-modes', ''], 'distinct selected modes'),
+                                 (['--build', f'after={exe}', '--build-name', 'Before'], 'lowercase letter'),
+                                 (['--build-modes', 'builtin'], 'need --build'), (['--build-name', 'before'], 'need --build')):
+                with self.assertRaisesRegex(ValueError, message, msg=bad):
+                    suite.parse_builds(parse(['--smoke'] + bad), ('builtin',), ladder)
             with self.assertRaises(ValueError):
                 suite.parse_builds(parse(['--smoke', '--build', f'after={exe}']), ('builtin',), None)
 

@@ -359,12 +359,12 @@ def parse_builds(args, modes, ladder):
     NAME=PATH. The modes in --build-modes (default all) run on every build,
     the others only on the checkout's build."""
     if not args.build:
-        if args.build_modes:
-            raise ValueError('--build-modes needs --build')
+        if args.build_modes is not None or args.build_name is not None:
+            raise ValueError('--build-modes and --build-name need --build')
         return None
     if not ladder:
         raise ValueError('daemon builds can be compared on the update ladder only')
-    base = args.build_name
+    base = args.build_name or 'current'
     if not BUILD_NAME.fullmatch(base):
         raise ValueError('a build name is a lowercase letter followed by up to 15 of [a-z0-9_]')
     extra = {}
@@ -376,7 +376,7 @@ def parse_builds(args, modes, ladder):
         if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f'--build {name}: {path} is not an absolute path to an executable')
         extra[name] = str(path)
-    build_modes = tuple(args.build_modes.split(',')) if args.build_modes else tuple(modes)
+    build_modes = tuple(args.build_modes.split(',')) if args.build_modes is not None else tuple(modes)
     if len(set(build_modes)) != len(build_modes) or not set(build_modes) <= set(modes):
         raise ValueError('--build-modes must name distinct selected modes')
     return {'base': base, 'extra': extra, 'modes': list(build_modes)}
@@ -460,8 +460,11 @@ def prepare(args):
     for command in ('bash', 'ip', 'ethtool', 'timeout', 'flock', 'ping6', 'git', 'cp', 'taskset'):
         if not shutil.which(command):
             raise ValueError(f'missing executable: {command}')
-    required = estimate_bytes(rate, ladder, tasks, modes) + sum(
-        Path(p).stat().st_size for p in (builds or {}).get('extra', {}).values()) * (len(tasks) + 1)
+    # A task copies one vinberod, which estimate_bytes counts at the
+    # checkout's size; an added build costs its snapshot and any extra size.
+    base_size = (ROOT / 'out/bin/vinberod').stat().st_size
+    extra = [Path(p).stat().st_size for p in (builds or {}).get('extra', {}).values()]
+    required = estimate_bytes(rate, ladder, tasks, modes) + sum(extra) + max([0] + [n - base_size for n in extra]) * len(tasks)
     parent = Path(args.work).absolute().parent if args.work else Path('/tmp')
     if shutil.disk_usage(parent).free < required:
         raise ValueError(f'need approximately {required / 2**30:.1f} GiB free for snapshots and raw records')
@@ -638,7 +641,7 @@ def build_parser():
     builds = parser.add_argument_group('daemon builds (update ladder)')
     builds.add_argument('--build', action='append', metavar='NAME=PATH',
                         help='also run on this vinberod build, interleaved in every block (repeatable)')
-    builds.add_argument('--build-name', default='current', help='name of the checkout\'s out/bin/vinberod (default current)')
+    builds.add_argument('--build-name', help='name of the checkout\'s out/bin/vinberod (default current)')
     builds.add_argument('--build-modes', help='comma-separated modes that run on every build (default all selected modes)')
     parser.add_argument('--plan', action='store_true', help='print the schedule without changing the network or filesystem')
     parser.add_argument('--smoke', action='store_true', help='two blocks at 10k pps, shared CPUs, no warm-up or speed gate')
