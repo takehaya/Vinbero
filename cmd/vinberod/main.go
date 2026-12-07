@@ -76,6 +76,11 @@ func newApp() *cli.App {
 	}
 }
 
+// bgpComponents holds the BGP control-plane objects constructed before the RPC
+// server starts. Interface fields (advertiser, srPolicyAdv, evpnAdv, mupAdv,
+// vrfExp, evpnES) stay nil unless their concrete backing is non-nil so no
+// typed nil leaks into an interface and server handlers' nil checks hold when
+// BGP or auto-advertise is disabled.
 type bgpComponents struct {
 	session      *gobgp.Session
 	advertiser   bgp.RouteAdvertiser
@@ -91,9 +96,12 @@ type bgpComponents struct {
 }
 
 func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *vrfbgp.Manager) error {
+	// Forget runtime attachments whose interface is deleted.
 	if err := vin.WatchDevices(); err != nil {
 		return fmt.Errorf("watch devices: %w", err)
 	}
+	// Every bridge facet is registered before the watcher starts, so its
+	// dump of the existing FDB reaches them.
 	if err := vin.StartFDBWatcher(ctx, func(w *netlinkwatch.FDBWatcher) error {
 		return watchBridgeFacets(vrfBgpMgr.VRF(), w)
 	}); err != nil {
@@ -105,12 +113,17 @@ func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *v
 	if err := vin.StartEncapNeighKeeper(ctx); err != nil {
 		return fmt.Errorf("start the encapsulation next-hop keeper: %w", err)
 	}
+	// internal.bpf.fib_lookup_global "auto": the global VRF's lookups take
+	// the direct lookup while the namespace allows it.
 	if err := vin.StartFibLookupMode(ctx); err != nil {
 		return fmt.Errorf("start the global FIB lookup mode: %w", err)
 	}
 	return nil
 }
 
+// openCplaneStore opens the control-plane plugin store and reserves durable SID
+// identities before config locators or exporters can allocate. This also
+// protects their addresses when BGP is disabled.
 func openCplaneStore(cfg *config.Config, locatorMgr *locator.Manager, bgpEnabled bool, lg *zap.Logger) (*cplane.Store, error) {
 	if !cfg.Setting.CplanePlugins.Enabled {
 		return nil, nil
@@ -140,6 +153,9 @@ func initBGPControlPlane(
 	lg *zap.Logger,
 ) (*bgpComponents, error) {
 	bc := &bgpComponents{}
+	// Register config-declared locators before VRF bindings: the
+	// auto-advertise exporter resolves each binding's default_locator at
+	// EnableVRF time, and EnableVRF runs at startup before any RPC arrives.
 	if bgpEnabled {
 		for _, lc := range cfg.BGP.Locators {
 			loc, err := configToLocator(lc)
@@ -151,12 +167,19 @@ func initBGPControlPlane(
 			}
 		}
 	}
+	// Then the ones registered over the API: after the SID reservations and
+	// the config's, before anything that resolves a locator runs (the
+	// exporters, the applier's encapsulation source, the plugins, the RPCs).
 	if err := restoreLocators(locatorMgr, restoredLocators, configLocators, vin.GetResourceManager(), lg); err != nil {
 		return nil, fmt.Errorf("locators: %w", err)
 	}
 	if !bgpEnabled {
 		return bc, nil
 	}
+	// Load config-time VRF <-> route-target bindings before the BGP session
+	// starts receiving. EVPN routes require a bridge-domain binding to be
+	// installed; applying bindings here (rather than via VrfBgpBind after
+	// boot) means a route that arrives early is not dropped for lack of one.
 	for _, b := range cfg.BGP.VrfBindings {
 		binding, err := configToBinding(b)
 		if err != nil {
@@ -166,13 +189,28 @@ func initBGPControlPlane(
 			return nil, fmt.Errorf("bgp.vrf_bindings %q: %w", b.VRFName, err)
 		}
 	}
+	// A binding imports routes into its VRF, but only packets that enter on
+	// one of the VRF's ACs are looked up there. No AC is made for it: which
+	// port belongs to a tenant is the operator's choice.
 	vrfBgpMgr.WarnBindingsWithoutAC(nil, lg)
 
+	// The BGP session is constructed (unstarted) before the RPC server so
+	// the server can hold it as a RouteAdvertiser for BgpRouteService.
+	// Interface fields on bc are assigned only inside this enabled branch so
+	// no typed nil leaks into an interface when BGP is disabled.
 	bc.session = gobgp.NewSession(lg)
+	// The operator's own advertisements, made over RPC, originate under a
+	// producer name of their own. The SR Policy, EVPN and MUP controllers
+	// stay on the bare session: each has a single writer today, so there is
+	// nothing for a name to separate them from.
 	bc.advertiser = bc.session.AsProducer(gobgp.ProducerOperator)
 	bc.srPolicyAdv = bc.session
 	bc.evpnAdv = bc.session
 	bc.mupAdv = bc.session
+	// applier holds the SR Policy table SrPolicyService also drives, so it is
+	// shared via NewServer below: BGP-received and operator-defined policies
+	// must share one table or collide on policy_id. nil when BGP is disabled
+	// -> SrPolicyService RPCs return FailedPrecondition.
 	bc.applier = apply.NewApplier(
 		vin.GetMapOperations(),
 		locatorMgr,
@@ -184,9 +222,20 @@ func initBGPControlPlane(
 		apply.WithHeadendWriter(headendReconciler),
 	)
 	bc.applier.SetMUPDefaultAllow(cfg.BGP.Global.MupDefaultAllow)
+	// The config vrf_bindings were registered before the applier existed,
+	// so program the uplink instance state (ifindex map) once here; later
+	// runtime mutations re-drive it through the VrfBgpService hook.
 	bc.applier.ReconcileMUPUplinkInstances()
 
+	// Auto-advertise (VRF export) is opt-in via bgp.global.auto_advertise.
+	// The exporter shares the locator manager, VRF bindings, and BGP
+	// advertiser with the rest of the daemon and owns its route watcher.
 	if cfg.BGP.Global.AutoAdvertise {
+		// Under its own producer name. The exporter follows the routing table
+		// and the operator's RPC is what an operator asked for; sharing one
+		// name makes them one producer, and gobgp keeps a single local path
+		// per NLRI, so whichever spoke last would silently replace the
+		// other's route and then withdraw it out from under them.
 		bc.exporter = export.New(
 			bc.session.AsProducer(gobgp.ProducerExport),
 			vin.GetMapOperations(),
@@ -200,8 +249,14 @@ func initBGPControlPlane(
 			},
 			lg,
 		)
+		// Assign server.VrfExporter only when exporter is non-nil so no typed
+		// nil leaks into the interface and VrfBgpServer's nil check holds.
 		bc.vrfExp = bc.exporter
 	}
+	// EVPN auto-advertise (RT2/RT3/RT4) is opt-in via
+	// bgp.global.evpn_auto_advertise. Both evpnCoord and evpnES stay nil
+	// unless EVPN auto-advertise is on, avoiding a typed nil in
+	// server.EvpnEsHook so handlers' nil checks hold.
 	if cfg.BGP.Global.EVPNAutoAdvertise {
 		bc.evpnExporter = export.NewEVPNExporter(
 			bc.session,
@@ -212,6 +267,8 @@ func initBGPControlPlane(
 		)
 		bc.evpnCoord = server.NewEvpnCoordinator(
 			bc.evpnExporter,
+			// The coordinator resolves a binding's bridge domain through the
+			// VRF object's bridge facet, by VRF name.
 			func(vrfName string) (vrf.Bridge, bool) {
 				v, ok := vrfBgpMgr.VRF().Get(vrfName)
 				if !ok || v.Bridge == nil {
@@ -227,7 +284,13 @@ func initBGPControlPlane(
 	return bc, nil
 }
 
+// startOptionalProber starts the SRv6 liveness prober when enabled. It probes
+// every ECMP group member over its actual segment list and masks dead paths in
+// ecmp_live_map ahead of BGP convergence.
 func startOptionalProber(cfg *config.Config, vin *vinbero.Vinbero, applier *apply.Applier, lg *zap.Logger) (*prober.Prober, uint32, uint32) {
+	// Effective values, normalized once so New, the log line, and the status
+	// RPC all report the same thing (New would otherwise correct a zero
+	// internally while the RPC echoed the raw config).
 	intervalMs := cfg.Prober.IntervalMs
 	if intervalMs == 0 {
 		intervalMs = 100
@@ -265,6 +328,15 @@ func startOptionalProber(cfg *config.Config, vin *vinbero.Vinbero, applier *appl
 	return p, intervalMs, multiplier
 }
 
+// buildDaemonCplaneManager constructs the control-plane plugin manager.
+// Plugins are only built where BGP is running: a plugin with no event source
+// could declare state but never react to anything, which is not a mode worth
+// supporting quietly.
+//
+// The encap source is resolved when a plugin actually declares an entry, not
+// here: locators are registered over RPC after the daemon starts, so an
+// address captured now is usually the one that did not exist yet, and an entry
+// written with a zero source blackholes without saying so.
 func buildDaemonCplaneManager(
 	cfg *config.Config,
 	vin *vinbero.Vinbero,
@@ -297,7 +369,9 @@ func buildDaemonCplaneManager(
 			return "", 0, false
 		},
 		ForwardingMaps: vin.GetMapOperations(),
-		VRFs:           vrfBgpMgr.VRF(),
+		// Headend declarations name VRFs; *vrf.Manager resolves them without
+		// creating one and holds them against deletion.
+		VRFs: vrfBgpMgr.VRF(),
 		ResolveMUPInstance: func(name string) (uint32, error) {
 			if name == "" {
 				return 0, nil
@@ -311,17 +385,37 @@ func buildDaemonCplaneManager(
 		Claims:            claimRegistry,
 		HeadendReconciler: headendReconciler,
 		Advertiser:        bc.session,
+		// Each plugin originates under its own name, so the session can tell
+		// their routes apart -- from each other and from vinbero's own. gobgp
+		// keeps one local path per NLRI, and without distinct names the
+		// withdraw of whichever producer declared it last would delete a route
+		// another one still wants, leaving that producer sure it is
+		// advertising.
 		AdvertiserFor: func(producer string) cplane.Advertiser {
 			return bc.session.AsProducer(producer)
 		},
 		Locators:      locatorMgr,
 		SIDFunctions:  vin.GetMapOperations(),
 		EndtVRFGrants: vin.GetMapOperations(),
+		// A plugin-dispatched End.DT4/DT6/DT46 decaps into the VRF's kernel
+		// device, so the grant records that device's ifindex. A VRF with only
+		// ingress ACs and no L3 device cannot be a decap target; resolving
+		// fails and the declaration is retried or refused, the same as a
+		// locator that is not registered yet.
 		ResolveVRF: func(vrfName string) (uint32, error) {
 			v, ok := vrfBgpMgr.VRF().Get(vrfName)
 			if !ok || v.Device == nil || v.Device.Ifindex == 0 {
 				return 0, fmt.Errorf("vrf %q has no L3 device ifindex", vrfName)
 			}
+			// The manager can be momentarily ahead of the kernel: a VrfDelete
+			// whose netlink teardown succeeded but whose state persist failed
+			// keeps the manager entry while the ifindex is already freed. This
+			// resolve runs under the decap-grant lease, after any such
+			// teardown completed, so reading the kernel here is what keeps a
+			// grant from being minted against that stale record: the name no
+			// longer resolves, or resolves to a different (recreated) ifindex,
+			// and either way the install is refused rather than granted a dead
+			// number.
 			kernelIdx, err := vrf.ResolveByName(vrfName)
 			if err != nil {
 				return 0, fmt.Errorf("vrf %q: kernel device lookup: %w", vrfName, err)
@@ -334,8 +428,15 @@ func buildDaemonCplaneManager(
 		},
 		EncapSource: bc.applier.EncapSourceAddr,
 		Store:       cplaneStore,
+		// What a plugin's scope is stated in terms of. Both are consulted when
+		// a declaration is applied rather than now, because an operator
+		// registers locators and VRF bindings over RPC after the daemon is up.
 		LocatorInfo: locatorMgr,
 		VRFBindings: vrfBgpMgr,
+		// What one plugin may hold and what it may cost to run, from the
+		// operator's config. Without these the daemon ran on the built-in
+		// defaults whatever the file said, and reported the configured value
+		// back as though it were in force.
 		Quotas: cplane.Quotas{
 			MaxHeadendEntries:   cfg.Setting.CplanePlugins.Quotas.MaxHeadendEntries,
 			MaxAdvertisedRoutes: cfg.Setting.CplanePlugins.Quotas.MaxAdvertisedRoutes,
@@ -388,10 +489,13 @@ func run(cliCtx *cli.Context) error {
 	for _, b := range cfg.BGP.VrfBindings {
 		bindingVRFs = append(bindingVRFs, b.VRFName)
 	}
+	// Decode persisted bindings before restoreVRFs keeps a VRF for each.
 	restoredBindings, err := savedBindings(vin.GetResourceManager())
 	if err != nil {
 		return fmt.Errorf("vrf bindings: %w (repair the state file, settings.state_path, and restart)", err)
 	}
+	// The locators registered over the API, decoded as early for the same
+	// reason; they are registered after the config's, further down.
 	restoredLocators, err := savedLocators(vin.GetResourceManager())
 	if err != nil {
 		return fmt.Errorf("locators: %w (repair the state file, settings.state_path, and restart)", err)
@@ -404,7 +508,11 @@ func run(cliCtx *cli.Context) error {
 	if err := bringUpDaemonDataPlane(cfg, bgpEnabled, vin, vrfBgpMgr, bindingVRFs, lg); err != nil {
 		return err
 	}
+	// The boot's creates and adopts are done: from here on a create that
+	// would close a table under an L2 headend circuit is refused.
 	vin.GetResourceManager().FinishBoot()
+	// Before BGP is set up below: the route applier, the exporters and the
+	// plugins see the restored bindings from their first route on.
 	if err := restoreBindings(vrfBgpMgr, restoredBindings, bindingVRFs, bindingStateStore{res: vin.GetResourceManager()}, lg); err != nil {
 		return fmt.Errorf("vrf bindings: %w", err)
 	}
@@ -413,11 +521,16 @@ func run(cliCtx *cli.Context) error {
 		return err
 	}
 
+	// The locator.Manager and vrfbgp.Manager are shared between the RPC
+	// server and the BGP route applier, so locators / VRF bindings created
+	// over RPC are visible to the BGP receive path.
 	locatorMgr := locator.NewManager()
 	cplaneStore, err := openCplaneStore(cfg, locatorMgr, bgpEnabled, lg)
 	if err != nil {
 		return err
 	}
+	// Construct once, before any BGP delivery. Built-in incremental writes and
+	// plugin desired sets must share owner serialization and leases.
 	headendReconciler, err := headend.NewReconciler(vin.GetMapOperations(), nil)
 	if err != nil {
 		return err
@@ -452,6 +565,11 @@ func run(cliCtx *cli.Context) error {
 		defer bgpCleanup()
 	}
 
+	// Start the RPC server only after the exporter is watching, so a
+	// VrfBgpBind that arrives drives an already-running auto-advertise path
+	// rather than registering a table the watcher has not started yet. The
+	// deferred shutdown runs first on teardown (LIFO), stopping new RPCs
+	// before the exporter withdraws and the BGP session drops.
 	if err := srv.StartAsync(); err != nil {
 		return fmt.Errorf("start server: %w", err)
 	}
@@ -463,6 +581,8 @@ func run(cliCtx *cli.Context) error {
 
 	lg.Info("Vinbero started successfully")
 
+	// Wait for shutdown signal; cleanup runs via the deferred shutdown
+	// (RPC server) and bgpCleanup above.
 	<-ctx.Done()
 	lg.Info("Received shutdown signal, cleaning up...")
 	return nil
@@ -488,12 +608,16 @@ func bringUpDaemonDataPlane(
 				return err
 			}
 		}
+		// After the EVPN sweep, which removes what the applier wrote under
+		// the earlier peer index layout: what is left there stops the start.
 		return vin.GetMapOperations().CheckBdPeerLayout()
 	}, func() error {
 		if err := vin.AttachConfigDevices(); err != nil {
 			return fmt.Errorf("attach devices: %w", err)
 		}
 		lg.Info("Vinbero XDP and TC programs attached to internal.devices")
+		// Re-attach the devices that were attached at runtime (DeviceAttach)
+		// before the restart, from the state the resource manager loaded.
 		if err := vin.ReconcileDevices(); err != nil {
 			return fmt.Errorf("reconcile devices: %w", err)
 		}
@@ -501,15 +625,31 @@ func bringUpDaemonDataPlane(
 	})
 }
 
+// makeBGPReplayHooks builds the EVPN and VPN loc-rib replay callbacks wired
+// into the RPC server. routeDemux is populated later in startBGPRuntime; both
+// closures read it through the pointer when invoked, by which time it is set.
 func makeBGPReplayHooks(bc *bgpComponents, routeDemux **demux.Demux, lg *zap.Logger) (func(), func([]bgp.Family) error) {
 	if bc.session == nil {
 		return nil, nil
 	}
+	// evpnReplay rescues EVPN routes that arrived before their import surface
+	// (binding + bridge facet) existed: VrfBridgeAttach / commitBinding fire
+	// it after the surface widens, and the applier re-applies the loc-rib
+	// snapshot idempotently. Independent of evpn_auto_advertise -- a
+	// receive-only PE imports without advertising. The snapshot goes through
+	// the registered built-in view, sharing path history and serialization
+	// with live delivery and claim handoffs.
 	evpnReplay := func() {
 		if err := (*routeDemux).ReplayBuiltin("applier", []bgp.Family{bgp.FamilyEVPN}); err != nil {
 			lg.Warn("EVPN loc-rib replay", zap.Error(err))
 		}
 	}
+	// Re-evaluates the loc-rib of families after a runtime binding change
+	// alters what the L3VPN import-RT filter accepts (a CNI ADD binding a VRF
+	// after the peer's routes were already in the loc-rib, an RT or binding
+	// removed), and EVPN after the source locator is registered. The scope
+	// runs the delivery under the view lock, so the applier counts only the
+	// replay's own failed writes.
 	vpnReplay := func(families []bgp.Family) error {
 		return bc.applier.ReplayAndReconcile(func(scope apply.ReplayScope) error {
 			return (*routeDemux).ReplayBuiltinScoped("applier", families, scope)
@@ -537,30 +677,61 @@ func startBGPRuntime(
 			cleanups[i]()
 		}
 	}
+	committed := false
+	// Armed immediately so an early error return or a panic anywhere later in
+	// startup (e.g. plugin restore or exporter start) unwinds whatever has
+	// already been registered (CleanupFIB, session.Stop, etc.) in LIFO order.
+	// Once startBGPRuntime returns nil, run()'s defer takes over.
+	defer func() {
+		if !committed {
+			runCleanups()
+		}
+	}()
+
+	// Registered before the Start attempt so a partial failure (global up,
+	// peers half-added) still gets torn down.
 	cleanups = append(cleanups, func() {
 		if err := bc.session.Stop(context.Background()); err != nil {
 			lg.Warn("BGP session stop failed", zap.Error(err))
 		}
 	})
 	if err := startBGPSession(ctx, bc.session, cfg.BGP); err != nil {
-		runCleanups()
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
+	// Drop BGP-learned kernel FIB routes on shutdown so they do not outlive
+	// the process. Runs after routeDemux.Stop (appended below, so executed
+	// earlier in LIFO order) has drained subscription callbacks, so they
+	// cannot re-install routes.
 	cleanups = append(cleanups, func() {
 		if err := bc.applier.CleanupFIB(); err != nil {
 			lg.Warn("BGP FIB cleanup failed", zap.Error(err))
 		}
 	})
 
+	// One subscription per daemon, fanned out by the demux. The applier is
+	// consumer zero; later consumers (plugins) register with the same demux
+	// rather than opening their own watch. The demux drops local-origin paths
+	// on both the replay and the live stream, so this node's own
+	// advertisements never reach the applier.
 	routeDemux := demux.New(bc.session, bc.session, lg)
 	*routeDemuxOut = routeDemux
+	// Behaviors a plugin claims are withheld from the built-in applier, which
+	// would otherwise read an unrecognized codepoint as an ordinary service
+	// SID. Vinbero's own behaviors are not claimable.
 	claimRegistry := demux.NewClaimRegistry(gobgp.BuiltinEndpointBehaviors())
 	routeDemux.SetClaimRegistry(claimRegistry)
+	// A claimed VPN path takes its prefix from the applier only in the VRFs
+	// that import it; another tenant's route for the same prefix is still the
+	// applier's.
 	routeDemux.SetVPNImportResolver(bc.applier.ImportVRFs)
 	if _, err := routeDemux.RegisterBuiltin("applier", nil, bc.applier.Apply); err != nil {
-		runCleanups()
 		return nil, fmt.Errorf("register BGP applier: %w", err)
 	}
+	// Plugins are kept across a restart unless the operator turned it off.
+	// Their behaviors are claimed before the first route moves: starting the
+	// demux replays everything already in the rib, so a route carrying a
+	// stored plugin's codepoint would otherwise reach the built-in appliers
+	// first and be installed as an ordinary service SID, under their owner.
 	if cplaneStore != nil {
 		if err := cplane.ReserveStoredClaims(cplaneStore, claimRegistry, lg.Named("cplane")); err != nil {
 			lg.Warn("reserving the behaviors of stored control-plane plugins", zap.Error(err))
@@ -568,25 +739,32 @@ func startBGPRuntime(
 	}
 	cplaneMgr, err := buildDaemonCplaneManager(cfg, vin, bc, routeDemux, claimRegistry, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, lg)
 	if err != nil {
-		runCleanups()
 		return nil, fmt.Errorf("build control-plane plugin manager: %w", err)
 	}
+	// Plugins are stopped, not flushed, on shutdown: the daemon going away is
+	// not the operator taking a plugin away, and its entries should still be
+	// there when it comes back. Appending routeDemux.Stop before
+	// cplaneMgr.Close preserves LIFO teardown order (Close -> Stop ->
+	// CleanupFIB -> session.Stop).
 	if err := routeDemux.Start(); err != nil {
-		runCleanups()
 		return nil, fmt.Errorf("subscribe BGP routes: %w", err)
 	}
 	cleanups = append(cleanups, routeDemux.Stop, func() { cplaneMgr.Close(context.Background()) })
 	srv.SetCplaneManager(cplaneMgr)
 
+	// Bring back what a previous run was running. A plugin that fails to
+	// restore is logged and skipped inside Restore: refusing to finish
+	// starting because one plugin is broken would turn a plugin problem into
+	// an outage.
 	if err := cplaneMgr.Restore(ctx); err != nil {
 		lg.Warn("restoring control-plane plugins", zap.Error(err))
 	}
 	expCleanups, err := startBGPExporters(ctx, vin, vrfBgpMgr, bc, lg)
 	if err != nil {
-		runCleanups()
 		return nil, err
 	}
 	cleanups = append(cleanups, expCleanups...)
+	committed = true
 	return runCleanups, nil
 }
 
@@ -598,24 +776,49 @@ func startBGPExporters(
 	lg *zap.Logger,
 ) ([]func(), error) {
 	var cleanups []func()
+	// Auto-advertise: the exporter enables each VRF binding with a
+	// redistribute set and starts watching. Starting after the demux means
+	// its replay of the existing routes advertises boot-time prefixes through
+	// an already-running advertiser; the appended Stop withdraws them before
+	// the session drops (LIFO).
 	if bc.exporter != nil {
 		if err := bc.exporter.Start(ctx); err != nil {
 			return nil, fmt.Errorf("start auto-advertise: %w", err)
 		}
 		cleanups = append(cleanups, bc.exporter.Stop)
 	}
+	// EVPN RT2 auto-advertise: feed the FDBWatcher's local MAC events to the
+	// EVPN exporter. The sink is set here, after the FDBWatcher has already
+	// started (StartFDBWatcher, above), so MACs present at that boot replay
+	// of the existing FDB are NOT captured; VrfBridgeAttach / VrfBgpBind and
+	// the boot loop below replay a bridge's existing FDB via the coordinator.
 	if bc.evpnExporter != nil {
 		vin.GetFDBWatcher().SetMACSink(bc.evpnExporter)
+		// Teardown ordering: detach the sink BEFORE Close so an in-flight FDB
+		// event cannot re-advertise a MAC after Close has withdrawn it. Close
+		// also empties the BD table, so any OnLocalMAC that still races in is
+		// a no-op (unknown BD); the detach makes that the common case rather
+		// than relying on it. Close (withdraw RT2s/RT3 + release SIDs) runs
+		// before the BGP session drops, like exporter.Stop above (LIFO).
 		cleanups = append(cleanups, func() {
 			vin.GetFDBWatcher().SetMACSink(nil)
 			bc.evpnExporter.Close()
 		})
+		// EVPN auto-advertise for boot-provisioned bridge domains: the runtime
+		// paths (VrfBridgeAttach / commitBinding) never ran for facets that
+		// came from the state file or the config, so enable them here. This
+		// must run after startBGPSession (the RT3 push needs a started session
+		// -- it is not retried on failure) and after SetMACSink above (the FDB
+		// replay reaches the exporter only once the sink is wired).
 		for _, b := range vrfBgpMgr.List() {
 			if len(b.ExportRTsForFamily(bgp.FamilyEVPN)) > 0 {
 				bc.evpnCoord.Enable(b)
 			}
 		}
 	}
+	// The Ethernet Segments restored from the state file were in esi_map
+	// before the session started, so a received RT4 elected their DF; this
+	// elects it once more, as EsCreate does, and advertises their RT4s.
 	var enableES func([bpf.ESILen]byte, string) error
 	if bc.evpnExporter != nil {
 		enableES = bc.evpnExporter.EnableES
@@ -897,11 +1100,6 @@ func watchBridgeFacets(mgr *vrf.Manager, fdb bridgeRegistrar) error {
 	return nil
 }
 
-// loadVRFs applies the config's vrfs: at boot: it sets the global policy and
-// creates (or adopts) each VRF's kernel device and bridge and registers its
-// access circuits. restoreVRFs programs the data-plane maps afterwards, where
-// a config-declared interface that does not resolve is fatal (surfaced at
-// startup, not silently dropped).
 func loadVRFEntry(v config.VRFConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf.BridgeOps, lg *zap.Logger) error {
 	if v.TableID != 0 {
 		if _, err := mgr.CreateDevice(v.Name, vrf.Device{
@@ -944,6 +1142,11 @@ func loadVRFEntry(v config.VRFConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vr
 	return nil
 }
 
+// loadVRFs applies the config's vrfs: at boot: it sets the global policy and
+// creates (or adopts) each VRF's kernel device and bridge and registers its
+// access circuits. restoreVRFs programs the data-plane maps afterwards, where
+// a config-declared interface that does not resolve is fatal (surfaced at
+// startup, not silently dropped).
 func loadVRFs(cfg config.VRFsConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf.BridgeOps, lg *zap.Logger) error {
 	var action uint8
 	switch cfg.DenyAction {

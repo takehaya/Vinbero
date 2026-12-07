@@ -195,12 +195,6 @@ func (l *LocalSIDSet) prepareDesired(desired []LocalSID, quota int) (map[string]
 	return byName, names, nil
 }
 
-// Apply makes owner's local SIDs match desired exactly, returning what
-// every declared SID resolved to.
-//
-// Releases run first: a name dropped from the set gives its address back
-// before any new one is taken, so a plugin cycling through names does not
-// hold two allocations for one purpose.
 func (l *LocalSIDSet) updateHeldSameLocator(
 	owner bpf.OwnerTag,
 	current map[string]AllocatedSID,
@@ -274,6 +268,12 @@ func (l *LocalSIDSet) allocateAndInstall(
 	return allocated, nil
 }
 
+// Apply makes owner's local SIDs match desired exactly, returning what
+// every declared SID resolved to.
+//
+// Releases run first: a name dropped from the set gives its address back
+// before any new one is taken, so a plugin cycling through names does not
+// hold two allocations for one purpose.
 func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) ([]AllocatedSID, ApplyResult, error) {
 	l.opMu.Lock()
 	defer l.opMu.Unlock()

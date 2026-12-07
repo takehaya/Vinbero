@@ -364,21 +364,6 @@ func (c *L2Circuits) follow(link LinkID) {
 	}
 }
 
-// restore brings the saved circuits back into headend_l2 at boot, before
-// the resource reconcile reads the map to decide which VRF tables stay open,
-// and before the data plane is attached:
-//
-//   - a circuit marked as being deleted loses its entry and its record;
-//   - a circuit is restored, entry and ESI, only on the interface that has
-//     the saved ifindex, name and hardware address. Otherwise the interface
-//     is gone, was made again under the same name, or another one took the
-//     ifindex: the record is dropped and the entry under the saved key (left
-//     in pinned maps) is removed, so no other interface inherits it.
-//
-// Entries without a record (pinned by a version that did not save circuits)
-// are left as they are. A record that does not decode, a lookup or a map
-// write that fails stops the start; a failed write of the state file is a
-// warning, like the other boot-time saves.
 func (c *L2Circuits) dropReasonForRestore(r netresource.ManagedL2Circuit) (string, error) {
 	if r.Deleting {
 		return "its delete had not finished", nil
@@ -428,6 +413,21 @@ func (c *L2Circuits) restoreOne(r netresource.ManagedL2Circuit) (bool, error) {
 	return true, nil
 }
 
+// restore brings the saved circuits back into headend_l2 at boot, before
+// the resource reconcile reads the map to decide which VRF tables stay open,
+// and before the data plane is attached:
+//
+//   - a circuit marked as being deleted loses its entry and its record;
+//   - a circuit is restored, entry and ESI, only on the interface that has
+//     the saved ifindex, name and hardware address. Otherwise the interface
+//     is gone, was made again under the same name, or another one took the
+//     ifindex: the record is dropped and the entry under the saved key (left
+//     in pinned maps) is removed, so no other interface inherits it.
+//
+// Entries without a record (pinned by a version that did not save circuits)
+// are left as they are. A record that does not decode, a lookup or a map
+// write that fails stops the start; a failed write of the state file is a
+// warning, like the other boot-time saves.
 func (c *L2Circuits) restore() error {
 	if c.store == nil {
 		return nil

@@ -48,14 +48,14 @@ Tips for keeping complexity under the threshold:
 
 ## Code Generation & Committed Artifacts
 
-Several generated artifacts are committed and checked for drift in CI:
+Several generated artifacts are committed to the repository. Only the WASM artifacts are drift-checked on pull requests (`.github/workflows/test.yaml` `Control-plane Plugin Artifacts`); BPF objects and Protobuf outputs have no PR-time drift check (PR CI runs against the committed files directly, and `bpf_generate.yaml` only runs on `push`). Always regenerate and commit them locally in the same PR when their inputs change:
 
-| When you modify | Run | Committed outputs |
-| --- | --- | --- |
-| `proto/**` | `make protobuf-gen` | `api/**` |
-| `src/**` | `make bpf-gen` | `pkg/bpf/bpf_bpfeb.{go,o}`, `pkg/bpf/bpf_bpfel.{go,o}` |
-| `sdk/go/cplane/**` or `sdk/examples/cplane-custom-behavior/**` | `make cplane-example` | `sdk/examples/cplane-custom-behavior/plugin.wasm` |
-| `pkg/cplane/**/testdata/*.wat` | `make cplane-wasm-testdata` | `pkg/cplane/**/testdata/*.wasm` |
+| When you modify | Run | Committed outputs | PR CI drift check |
+| --- | --- | --- | --- |
+| `sdk/go/cplane/**` or `sdk/examples/cplane-custom-behavior/**` | `make cplane-example` | `sdk/examples/cplane-custom-behavior/plugin.wasm` | Yes (`test.yaml`) |
+| `pkg/cplane/**/testdata/*.wat` | `make cplane-wasm-testdata` | `pkg/cplane/**/testdata/*.wasm` | Yes (`test.yaml`) |
+| `src/**` | `make bpf-gen` | `pkg/bpf/bpf_bpfeb.{go,o}`, `pkg/bpf/bpf_bpfel.{go,o}` | No (`bpf_generate.yaml` on `push` only) |
+| `proto/**` | `make protobuf-gen` | `api/**` | No |
 
 ## Building, Linting, and Testing
 
@@ -73,8 +73,10 @@ make sdk-test && make sdk-test-negative
 # Go unit tests (non-privileged packages)
 go test -race ./cmd/... ./pkg/server/... ./pkg/headend/... ./pkg/bgp/apply/... ./pkg/cli/...
 
-# Control-plane WASM parity tests (run without -race on the full suites, matching CI)
-VINBERO_CPLANE_PARITY=1 go test ./pkg/cplane/... ./sdk/go/cplaneharness/
+# Control-plane WASM parity tests (CI runs with -race and -timeout 35m;
+# wazero compilation under -race exceeds Go's default 10m timeout)
+VINBERO_CPLANE_PARITY=1 go test -race -timeout 35m ./pkg/cplane/...
+go test -race -timeout 35m ./sdk/go/cplaneharness
 
 # Privileged BPF and netns runtime tests
 go test -exec "sudo env PATH=$PATH" -race ./pkg/vinbero/... ./pkg/bgp/gobgp/...

@@ -331,32 +331,6 @@ static __always_inline void bum_plan_add_slot(struct bum_plan *plan, __u64 u, __
         plan->hairpin = 1;
 }
 
-// Plan the frame's remote copies and broadcast it through the BD's flood
-// devmap. Plan and broadcast use the one devmap this function looked up, so
-// a concurrent rebuild of the BD cannot give them different member lists.
-//
-// The slots probed are those bum_slots_map lists for the BD, under the slot
-// keys of that build. Every one of them must be in the devmap: a miss means
-// the devmap is another build's (a rebuild between the two lookups, or an
-// entry the kernel removed with its device), whose slot entries the plan may
-// not cover, so the frame takes the tc path instead. With no slots listed,
-// the frame goes out through the BD's local devmap, which holds no slot
-// entry of any build.
-//
-// A probed slot is planned when it passes the tc path's per-peer checks: a
-// bd_peer exists, is not flood_exclude, and is not on the source AC's
-// Ethernet Segment. Every uplink of a slot entry gets a plan item, planned
-// slots or not, so the egress program can tell a device's surplus copies
-// from the copy of a local AC on the same device (item.local).
-//
-// The broadcast excludes the ingress device, unless a planned slot uses it
-// as its uplink (an AC and an uplink on one port): then the ingress AC gets
-// a copy too, which the egress program drops (item.local is 0 for it).
-//
-// Returns the XDP action, BUM_BCAST_NO_DEVMAP when the BD has no devmap or
-// a slot key misses, or BUM_BCAST_NO_META.
-// A global function on purpose: the verifier checks it once, not once per
-// path of vinbero_main that reaches the flood.
 static __always_inline int bum_resolve_slot_uplink(
     struct bum_plan *plan,
     void *flood,
@@ -392,6 +366,32 @@ static __always_inline int bum_resolve_slot_uplink(
     return 0;
 }
 
+// Plan the frame's remote copies and broadcast it through the BD's flood
+// devmap. Plan and broadcast use the one devmap this function looked up, so
+// a concurrent rebuild of the BD cannot give them different member lists.
+//
+// The slots probed are those bum_slots_map lists for the BD, under the slot
+// keys of that build. Every one of them must be in the devmap: a miss means
+// the devmap is another build's (a rebuild between the two lookups, or an
+// entry the kernel removed with its device), whose slot entries the plan may
+// not cover, so the frame takes the tc path instead. With no slots listed,
+// the frame goes out through the BD's local devmap, which holds no slot
+// entry of any build.
+//
+// A probed slot is planned when it passes the tc path's per-peer checks: a
+// bd_peer exists, is not flood_exclude, and is not on the source AC's
+// Ethernet Segment. Every uplink of a slot entry gets a plan item, planned
+// slots or not, so the egress program can tell a device's surplus copies
+// from the copy of a local AC on the same device (item.local).
+//
+// The broadcast excludes the ingress device, unless a planned slot uses it
+// as its uplink (an AC and an uplink on one port): then the ingress AC gets
+// a copy too, which the egress program drops (item.local is 0 for it).
+//
+// Returns the XDP action, BUM_BCAST_NO_DEVMAP when the BD has no devmap or
+// a slot key misses, or BUM_BCAST_NO_META.
+// A global function on purpose: the verifier checks it once, not once per
+// path of vinbero_main that reaches the flood.
 __noinline int bum_xdp_broadcast(struct xdp_md *ctx, __u32 bd_id, __u32 vlan_id)
 {
     if (!ctx)

@@ -86,26 +86,6 @@ func DecodeConfig(data []byte, grants cplane.Grants) (Config, error) {
 	return input.Routing.Resolve(grants)
 }
 
-// Resolve validates the routing object and fills absent values from grants.
-//
-//   - behavior defaults to the registration's only claimed behavior, or to
-//     DefaultBehavior when it claims none;
-//   - headend_prefixes default to the IPv4 prefixes of the headend scope; a
-//     scope with only IPv6 prefixes sets ReceiveNone;
-//   - a local SID is allocated when locator, slot, decap_vrf or any
-//     advertisement key is present, and locator and slot default to the only
-//     granted locator and endpoint slot;
-//   - an advertisement is made when prefix, vrf or next_hop is present, and
-//     vrf defaults to the only granted VRF;
-//   - headend_vrf names the VRF of the headend entries; absent is the global
-//     VRF. It does not default to a granted VRF: the grant also serves
-//     advertisements and decapsulation, which say nothing about where the
-//     received routes' packets enter.
-//
-// A value the configuration gives must lie within the grant on its axis
-// whenever the registration grants anything there. The check is advisory:
-// it reports the conflict at Configure, and the host still enforces the
-// registration on every declaration.
 func (r Routing) resolveHeadendVRF(granted []string) (string, error) {
 	if r.HeadendVRF == nil {
 		return "", nil
@@ -176,6 +156,26 @@ func (r Routing) resolveAdvertiseFields(g cplane.Grants, c *Config) error {
 	return nil
 }
 
+// Resolve validates the routing object and fills absent values from grants.
+//
+//   - behavior defaults to the registration's only claimed behavior, or to
+//     DefaultBehavior when it claims none;
+//   - headend_prefixes default to the IPv4 prefixes of the headend scope; a
+//     scope with only IPv6 prefixes sets ReceiveNone;
+//   - a local SID is allocated when locator, slot, decap_vrf or any
+//     advertisement key is present, and locator and slot default to the only
+//     granted locator and endpoint slot;
+//   - an advertisement is made when prefix, vrf or next_hop is present, and
+//     vrf defaults to the only granted VRF;
+//   - headend_vrf names the VRF of the headend entries; absent is the global
+//     VRF. It does not default to a granted VRF: the grant also serves
+//     advertisements and decapsulation, which say nothing about where the
+//     received routes' packets enter.
+//
+// A value the configuration gives must lie within the grant on its axis
+// whenever the registration grants anything there. The check is advisory:
+// it reports the conflict at Configure, and the host still enforces the
+// registration on every declaration.
 func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 	var c Config
 	var err error

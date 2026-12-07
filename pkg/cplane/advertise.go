@@ -429,12 +429,6 @@ func (a *AdvertiseSet) originate(ctx context.Context, adv Advertiser, r Advertis
 	}
 }
 
-// normalizeAdvertised rejects a declaration the advertiser could not send,
-// and returns it in the canonical form the lease and the diff use.
-//
-// Everything the encoder will parse is parsed here instead, because the
-// encoder runs after the withdraw phase: a value that only fails there
-// turns one bad route into a partial apply.
 func normalizeAdvertisedVPN(r *AdvertisedRoute) error {
 	if r.VRF == "" {
 		return fmt.Errorf("advertise: %s %s names no VRF, and a VPN route takes its route distinguisher from one",
@@ -482,6 +476,12 @@ func normalizeAdvertisedIPv6Unicast(r AdvertisedRoute) error {
 	return nil
 }
 
+// normalizeAdvertised rejects a declaration the advertiser could not send,
+// and returns it in the canonical form the lease and the diff use.
+//
+// Everything the encoder will parse is parsed here instead, because the
+// encoder runs after the withdraw phase: a value that only fails there
+// turns one bad route into a partial apply.
 func normalizeAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	if !r.Family.Valid() {
 		return r, fmt.Errorf("advertise: unknown family %q", r.Family)

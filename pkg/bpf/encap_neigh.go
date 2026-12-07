@@ -769,10 +769,6 @@ func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink
 	return errors.Join(rerr, k.applyLocked(relink))
 }
 
-// applyLocked makes every next hop of the set managed and gives back the
-// owned ones no destination uses, reading each device's neighbours once. On
-// the devices in relink, whose carrier came back, it marks the unresolved
-// managed entries managed again (remarkAfterCarrier).
 func (k *EncapNeighKeeper) dumpDeviceNeighbours(byDev map[neighGroup][]NeighTarget) (map[neighGroup]map[string]netlink.Neigh, []error) {
 	dumps := map[neighGroup]map[string]netlink.Neigh{}
 	var errs []error
@@ -828,6 +824,10 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 	return errs
 }
 
+// applyLocked makes every next hop of the set managed and gives back the
+// owned ones no destination uses, reading each device's neighbours once. On
+// the devices in relink, whose carrier came back, it marks the unresolved
+// managed entries managed again (remarkAfterCarrier).
 func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
 	wanted := map[string]NeighTarget{}
 	for _, ts := range k.dests {
@@ -1091,12 +1091,6 @@ func (c carrierState) cameUp(u netlink.LinkUpdate) bool {
 	return up && (!seen || !was)
 }
 
-// watch follows the subscriptions until ctx ends. A subscription that ends
-// is subscribed again after a wait that grows with each failed attempt
-// (netlinksub), while the rest of the watch, the resweep included, goes on.
-// One that comes back resyncs what its events cover: the set is re-resolved
-// (routes), every kept entry is checked (neighbours), or every device up
-// with its carrier counts as having got it back (links).
 func (k *EncapNeighKeeper) handleNeighUpdate(u netlink.NeighUpdate, rearm map[int32]time.Time, pending func()) {
 	switch {
 	case u.Type == unix.RTM_DELNEIGH && k.keepsNeigh(u.LinkIndex, u.IP):
@@ -1176,6 +1170,12 @@ func (k *EncapNeighKeeper) retryLinkSub(rearm map[int32]time.Time, pending func(
 	return sub, carrier, nil
 }
 
+// watch follows the subscriptions until ctx ends. A subscription that ends
+// is subscribed again after a wait that grows with each failed attempt
+// (netlinksub), while the rest of the watch, the resweep included, goes on.
+// One that comes back resyncs what its events cover: the set is re-resolved
+// (routes), every kept entry is checked (neighbours), or every device up
+// with its carrier counts as having got it back (links).
 func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *neighSub, links *linkSub) {
 	defer func() {
 		if routes != nil {
