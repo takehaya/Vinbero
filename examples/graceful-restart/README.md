@@ -25,7 +25,8 @@ It prints one `RESULT` line per restart, with the pings sent and lost and
 the time from the daemon's start to its sweep. Last, both PEs start without
 graceful restart (which detaches the links left pinned) and PE2 is
 restarted once more with SIGTERM: the probe must lose pings then, which
-shows it can see an outage.
+shows it can see an outage. `GRST_TERM_RESTARTS` and `GRST_KILL_RESTARTS`
+change the number of graceful restarts (3 each by default).
 
 The test looks for `host-local` in `$CNI_PLUGIN_DIR`, `/opt/cni/bin` and
 `/usr/lib/cni` (Debian and Ubuntu: `apt install containernetworking-plugins`).
