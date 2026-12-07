@@ -36,7 +36,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/golangci-lint
-          key: golangci-lint-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('**/go.sum') }}
+          # The install script pins the golangci-lint version.
+          key: golangci-lint-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('**/go.sum', 'scripts/install_lint_tools.sh') }}
           restore-keys: |
             golangci-lint-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
             golangci-lint-${{ runner.os }}-
@@ -44,6 +45,8 @@ jobs:
       - name: Install lint tools
         run: |
           make install-lint-tools
+          command -v golangci-lint
+          golangci-lint version
 
       - name: Cache lefthook
         uses: actions/cache@v4
