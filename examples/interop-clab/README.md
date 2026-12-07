@@ -30,6 +30,7 @@ Each row links to the scenario's own README.
 |----------|------|----------------|
 | [`l3vpn-2site`](scenarios/l3vpn-2site/README.md) | FRR 10.2.1 | 2-site SRv6 L3VPN — VPNv4/VPNv6 Service TLV encode+decode (RFC 9252 §4 transposition) and a bidirectional SRv6 data-plane ping. |
 | [`l3vpn-2site-auto`](scenarios/l3vpn-2site-auto/README.md) | FRR 10.2.1 | The same L3VPN, but Vinbero originates its VRF route automatically from config (`auto_advertise` + `vrf_bindings`) via the `pkg/bgp/export` exporter — no `vbctl` advertise call. |
+| [`l3vpn-2site-gr`](scenarios/l3vpn-2site-gr/README.md) | FRR 10.2.1 | The auto-advertise L3VPN with `settings.graceful_restart`: vinberod is restarted with SIGTERM and SIGKILL while the CEs ping every 2 ms, FRR acts as the graceful restart helper, and no ping may be lost. |
 | [`usid-l3vpn-2site`](scenarios/usid-l3vpn-2site/README.md) | FRR 10.2.1 | The 2-site L3VPN over uSID (NEXT-C-SID F3216, RFC 9800): both PEs use uSID locators, routes carry the RFC 9252 SID Structure, and Vinbero installs H.Encaps.Red — no SRH on the wire. |
 | [`ecmp-2site`](scenarios/ecmp-2site/README.md) | FRR 10.2.1 ×2 | A dual-homed far site: two FRR PEs advertise one prefix, Vinbero aggregates them into an ECMP group, spreads flows over both, and the SRv6 prober masks a cut path in hundreds of milliseconds. |
 | [`sr-policy-2site`](scenarios/sr-policy-2site/README.md) | FRR 10.2.1 | Color-based SR Policy steering (RFC 9256 / RFC 9252 §8): FRR tags a route with a Color Extended Community and Vinbero steers it onto an operator-defined SR Policy carrying a two-segment service chain. |
@@ -59,6 +60,7 @@ examples/interop-clab/
     │   ├── frr/{frr.conf,start.sh}
     │   └── vinbero/{vinbero.yml,start.sh}
     ├── l3vpn-2site-auto/
+    ├── l3vpn-2site-gr/
     ├── sr-policy-2site/
     ├── sr-policy-bgp-2site/
     ├── evpn-2site/
