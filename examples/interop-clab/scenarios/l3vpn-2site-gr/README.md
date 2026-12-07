@@ -11,6 +11,8 @@ three times with SIGTERM and three times with SIGKILL while ce-tokyo pings
 ce-osaka every 2 ms (iputils ping, fetched with apk at boot). After each
 restart it checks that:
 
+- while vinberod is down, FRR keeps pe-tokyo's route and marks it stale (a
+  peer that is not a graceful restart helper removes it);
 - no ping was lost (the `RESULT` line also gives the longest gap between
   replies and the seconds from the new daemon's start to its sweep of the
   state the earlier run left);

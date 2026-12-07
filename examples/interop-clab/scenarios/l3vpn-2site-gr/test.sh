@@ -312,8 +312,18 @@ echo ""
 echo "[5] Graceful restart of the Vinbero PE (SIGTERM x3, SIGKILL x3)"
 
 # FRR's view of the restart capability Vinbero sent, for the log.
-dexec "$PE_OSAKA" vtysh -c "show bgp neighbors $VIN_LOOPBACK graceful-restart" 2>&1 \
-  | sed 's/^/      /' | head -40
+dexec "$PE_OSAKA" vtysh -c "show ip bgp neighbors $VIN_LOOPBACK" 2>&1 \
+  | grep -i -A 12 'graceful' | sed 's/^/      /' | head -40 || true
+
+# frr_route_stale: FRR holds Vinbero's route and marks it stale, as a
+# graceful restart helper does while the restarting peer is down. A peer
+# that is not a helper removes the route instead.
+frr_route_stale() {
+    dexec "$PE_OSAKA" vtysh -c "show bgp ipv4 vpn $TOKYO_PREFIX json" 2>/dev/null \
+      | python3 -c "import sys,json; d=json.load(sys.stdin); \
+p=[x for v in d.values() if isinstance(v,dict) for x in v.get('paths',[])]; \
+sys.exit(0 if p and all(x.get('stale') for x in p) else 1)"
+}
 
 # frr_route_fresh: FRR holds Vinbero's route, not marked stale.
 frr_route_fresh() {
@@ -324,9 +334,10 @@ sys.exit(0 if p and not any(x.get('stale') for x in p) else 1)"
 }
 
 # probe_result N: stop ce-tokyo's probe N and print "<sent> <lost> <longest
-# gap between replies in ms> <time of the last reply>". Sent and lost count
-# up to the last answered request: the one still in flight when the probe is
-# stopped is not a loss.
+# gap between replies in ms> <time of the last reply>". Lost counts the
+# requests without a reply but the last 25 (50 ms), which can still be in
+# flight when the probe is stopped. icmp_seq is 16 bits and wraps after
+# 131 s at this rate; the count follows it.
 probe_result() {
     local f=/tmp/ping-$1.txt _
     dexec "$CE_TOKYO" pkill -INT -x ping 2>/dev/null || true
@@ -337,14 +348,20 @@ probe_result() {
     dexec "$CE_TOKYO" awk -F'[][]' '
 / bytes from .*time=/ {
     if (match($0, /icmp_seq=[0-9]+/)) {
-        s = substr($0, RSTART + 9, RLENGTH - 9) + 0
-        if (!(s in seen)) { seen[s] = 1; n++ }
+        s = substr($0, RSTART + 9, RLENGTH - 9) + base
+        if (s + 32768 < last) { base += 65536; s += 65536 }
+        seen[s] = 1
         if (s > last) last = s
     }
     if (p) { g = $2 - p; if (g > m) m = g }
     p = $2
 }
-END { printf "%d %d %.0f %.3f\n", last, last - n, m * 1000, p }' "$f"
+/ packets transmitted/ { tx = $1 + 0 }
+END {
+    lost = 0
+    for (i = 1; i <= tx - 25; i++) if (!(i in seen)) lost++
+    printf "%d %d %.0f %.3f\n", tx, lost, m * 1000, p
+}' "$f"
 }
 
 # sweep_after FROM: wait for the restarted daemon's sweep, logged after line
@@ -378,7 +395,24 @@ for sig in TERM TERM TERM KILL KILL KILL; do
     dexec -d "$CE_TOKYO" sh -c "ping -D -O -i 0.002 -c 150000 $CE_OSAKA_ADDR > /tmp/ping-$n.txt 2>&1"
     sleep 1
     lines=$(dexec "$PE_TOKYO" sh -c 'wc -l < /var/log/vinberod.log') || lines=""
-    if [ -z "$lines" ] || ! dexec "$PE_TOKYO" bash /vinberod.sh restart "$sig"; then
+    if [ -z "$lines" ] || ! dexec "$PE_TOKYO" bash /vinberod.sh stop "$sig"; then
+        ng "restart $n ($sig): vinberod did not stop; no further restart"
+        probe_result "$n" >/dev/null
+        break
+    fi
+    # While vinberod is down, FRR (the helper) keeps the route, stale.
+    stale=no
+    for _ in $(seq 1 50); do
+        if frr_route_stale; then stale=yes; break; fi
+        sleep 0.1
+    done
+    if [ "$stale" = yes ]; then
+        ok "restart $n ($sig): FRR keeps $TOKYO_PREFIX, marked stale, while vinberod is down"
+    else
+        ng "restart $n ($sig): FRR did not keep $TOKYO_PREFIX as stale while vinberod was down"
+        dexec "$PE_OSAKA" vtysh -c "show bgp ipv4 vpn $TOKYO_PREFIX" 2>&1 | sed 's/^/      /' || true
+    fi
+    if ! dexec "$PE_TOKYO" bash /vinberod.sh start; then
         ng "restart $n ($sig): vinberod did not come back; no further restart"
         probe_result "$n" >/dev/null
         break

@@ -1,9 +1,10 @@
 #!/bin/bash
-# vinberod.sh start | restart <SIGNAL>
+# vinberod.sh start | stop <SIGNAL> | restart <SIGNAL>
 #
 # start runs vinberod in the background, appending to /var/log/vinberod.log,
-# and returns once its RPC server answers. restart sends SIGNAL (TERM or
-# KILL) to the running daemon, waits for it to exit and starts a new one.
+# and returns once its RPC server answers. stop sends SIGNAL (TERM or KILL)
+# to the running daemon and waits for it to exit; restart then starts a new
+# one.
 # /var/run/vinberod.started holds the start time of the current daemon.
 set -euo pipefail
 PID=/var/run/vinberod.pid
@@ -44,6 +45,7 @@ stop() {
 
 case ${1:-} in
 start) start ;;
+stop) stop "${2:-TERM}" ;;
 restart) stop "${2:-TERM}" && start ;;
-*) echo "usage: $0 start | restart <SIGNAL>" >&2; exit 2 ;;
+*) echo "usage: $0 start | stop <SIGNAL> | restart <SIGNAL>" >&2; exit 2 ;;
 esac
