@@ -3217,30 +3217,12 @@ func (m *MapOperations) DeleteBdPeer(bdID, index uint16) (bool, error) {
 	return m.DeleteBdPeerOwned(bdID, index, OwnerRPC)
 }
 
-func (m *MapOperations) deleteBdPeerLocked(bdID, index uint16) (existed bool, err error) {
-	// Occupancy is decided conservatively: only a definite ErrKeyNotExist
-	// counts as absent. Any other Lookup error keeps the caller's ledger --
-	// releasing a slot on a transient read failure is the collision this
-	// contract exists to prevent.
-	forwardPresent := func() bool {
-		var e HeadendEntry
-		lerr := m.objs.BdPeerMap.Lookup(&BdPeerKey{BdId: bdID, Index: index}, &e)
-		return !errors.Is(lerr, ebpf.ErrKeyNotExist)
-	}
-
-	// Drain every reverse entry pointing at this slot, remembering what was
-	// removed so a failed forward delete can put it back. iter.Err() is
-	// checked so a truncated scan -- which could leave a stale reverse
-	// entry that misattributes the RX split-horizon -- surfaces instead of
-	// being silently swallowed.
+func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() error, error) {
 	type drained struct {
 		key BdPeerReverseKey
 		val BdPeerReverseVal
 	}
 	var removed []drained
-	// A failed restore is reported, not swallowed: a forward peer left
-	// without its reverse entries has no RX split-horizon, and the caller
-	// (which keeps its ledger and retries) must know the slot is degraded.
 	restoreReverse := func() error {
 		var firstErr error
 		for _, d := range removed {
@@ -3255,63 +3237,68 @@ func (m *MapOperations) deleteBdPeerLocked(bdID, index uint16) (existed bool, er
 	var rVal BdPeerReverseVal
 	iter := m.objs.BdPeerReverseMap.Iterate()
 	for iter.Next(&rKey, &rVal) {
-		if rKey.BdId == bdID && rVal.Index == index {
-			k := rKey
-			if derr := m.objs.BdPeerReverseMap.Delete(&k); derr != nil && !errors.Is(derr, ebpf.ErrKeyNotExist) {
-				derr = fmt.Errorf("delete bd peer reverse entry for {bd %d, index %d}: %w", bdID, index, derr)
-				if rerr := restoreReverse(); rerr != nil {
-					derr = fmt.Errorf("%w (restoring drained reverse entries also failed: %v)", derr, rerr)
-				}
-				return forwardPresent(), derr
-			}
-			removed = append(removed, drained{key: rKey, val: rVal})
+		if rKey.BdId != bdID || rVal.Index != index {
+			continue
 		}
+		k := rKey
+		if derr := m.objs.BdPeerReverseMap.Delete(&k); derr != nil && !errors.Is(derr, ebpf.ErrKeyNotExist) {
+			derr = fmt.Errorf("delete bd peer reverse entry for {bd %d, index %d}: %w", bdID, index, derr)
+			if rerr := restoreReverse(); rerr != nil {
+				derr = fmt.Errorf("%w (restoring drained reverse entries also failed: %v)", derr, rerr)
+			}
+			return nil, derr
+		}
+		removed = append(removed, drained{key: rKey, val: rVal})
 	}
 	if serr := iter.Err(); serr != nil {
 		serr = fmt.Errorf("scan bd peer reverse map for {bd %d, index %d}: %w", bdID, index, serr)
 		if rerr := restoreReverse(); rerr != nil {
 			serr = fmt.Errorf("%w (restoring drained reverse entries also failed: %v)", serr, rerr)
 		}
-		return forwardPresent(), serr
+		return nil, serr
 	}
-	// The L2 ESI ext entry is saved before it is removed so a failed
-	// forward delete can put it back: a forward peer left without it
-	// loses TX split-horizon (tc_bum skips peers whose ext matches the
-	// source ESI).
+	return restoreReverse, nil
+}
+
+func (m *MapOperations) removeBdPeerExtLocked(bdID, index uint16) (BpfBdPeerL2ExtKey, BpfBdPeerL2ExtVal, bool, error) {
 	extKey := BpfBdPeerL2ExtKey{BdId: bdID, Index: index}
 	var extVal BpfBdPeerL2ExtVal
 	extLookupErr := m.objs.BdPeerL2ExtMap.Lookup(&extKey, &extVal)
 	if extLookupErr != nil && !errors.Is(extLookupErr, ebpf.ErrKeyNotExist) {
-		// Absent must be definite: freeing the forward entry while a live
-		// ext survives would judge TX split-horizon by the old ESI once
-		// the index is reused.
-		lerr := fmt.Errorf("read bd peer L2 ESI ext for {bd %d, index %d}: %w", bdID, index, extLookupErr)
-		if rerr := restoreReverse(); rerr != nil {
-			lerr = fmt.Errorf("%w (restoring drained reverse entries also failed: %v)", lerr, rerr)
-		}
-		return forwardPresent(), lerr
+		return extKey, extVal, false, fmt.Errorf("read bd peer L2 ESI ext for {bd %d, index %d}: %w", bdID, index, extLookupErr)
 	}
-	extPresent := extLookupErr == nil
-	if extPresent {
-		if derr := m.objs.BdPeerL2ExtMap.Delete(&extKey); derr != nil && !errors.Is(derr, ebpf.ErrKeyNotExist) {
-			derr = fmt.Errorf("delete bd peer L2 ESI ext for {bd %d, index %d}: %w", bdID, index, derr)
-			if rerr := restoreReverse(); rerr != nil {
-				derr = fmt.Errorf("%w (restoring drained reverse entries also failed: %v)", derr, rerr)
-			}
-			return forwardPresent(), derr
+	if extLookupErr != nil {
+		return extKey, extVal, false, nil
+	}
+	if derr := m.objs.BdPeerL2ExtMap.Delete(&extKey); derr != nil && !errors.Is(derr, ebpf.ErrKeyNotExist) {
+		return extKey, extVal, false, fmt.Errorf("delete bd peer L2 ESI ext for {bd %d, index %d}: %w", bdID, index, derr)
+	}
+	return extKey, extVal, true, nil
+}
+
+func (m *MapOperations) deleteBdPeerLocked(bdID, index uint16) (existed bool, err error) {
+	forwardPresent := func() bool {
+		var e HeadendEntry
+		lerr := m.objs.BdPeerMap.Lookup(&BdPeerKey{BdId: bdID, Index: index}, &e)
+		return !errors.Is(lerr, ebpf.ErrKeyNotExist)
+	}
+
+	restoreReverse, err := m.drainBdPeerReverseLocked(bdID, index)
+	if err != nil {
+		return forwardPresent(), err
+	}
+	extKey, extVal, extPresent, err := m.removeBdPeerExtLocked(bdID, index)
+	if err != nil {
+		if rerr := restoreReverse(); rerr != nil {
+			err = fmt.Errorf("%w (restoring drained reverse entries also failed: %v)", err, rerr)
 		}
+		return forwardPresent(), err
 	}
 	if derr := m.objs.BdPeerMap.Delete(&BdPeerKey{BdId: bdID, Index: index}); derr != nil {
 		if errors.Is(derr, ebpf.ErrKeyNotExist) {
-			// Already free. Any stale companions were still drained above,
-			// which is the only place that cleans them: the startup sweep
-			// enumerates via the forward map and cannot see them.
 			m.clearBdFloodSlotLocked(bdID, index)
 			return false, nil
 		}
-		// The peer is still forwarding: put its companion state back
-		// rather than leaving the entry live without split-horizon until
-		// a retry succeeds.
 		derr = fmt.Errorf("failed to delete bd peer entry: %w", derr)
 		if rerr := restoreReverse(); rerr != nil {
 			derr = fmt.Errorf("%w (restoring drained reverse entries also failed: %v)", derr, rerr)

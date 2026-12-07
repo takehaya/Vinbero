@@ -57,31 +57,81 @@ const (
 	probeFrameLen    = 60
 )
 
+func setupProbeVethPair() (int, int, error) {
+	veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "vbprobe0"}, PeerName: "vbprobe1"}
+	if err := netlink.LinkAdd(veth); err != nil {
+		return 0, 0, fmt.Errorf("create veth pair: %w", err)
+	}
+	rx, err := netlink.LinkByName("vbprobe0")
+	if err != nil {
+		return 0, 0, err
+	}
+	tx, err := netlink.LinkByName("vbprobe1")
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, l := range []netlink.Link{rx, tx} {
+		if err := netlink.LinkSetUp(l); err != nil {
+			return 0, 0, fmt.Errorf("set %s up: %w", l.Attrs().Name, err)
+		}
+	}
+	return rx.Attrs().Index, tx.Attrs().Index, nil
+}
+
+func sendAndReceiveProbeFrames(sendFD, recvFD, txIndex int, timeout time.Duration) (map[byte][]byte, error) {
+	bcast := net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	to := &unix.SockaddrLinklayer{Protocol: htons(probeEtherType), Ifindex: txIndex, Halen: 6}
+	copy(to.Addr[:], bcast)
+	for id := 0; id < probeFrames; id++ {
+		frame := make([]byte, probeFrameLen)
+		copy(frame[0:6], bcast)
+		copy(frame[6:12], []byte{0x02, 0, 0, 0, 0, 0x01})
+		frame[12], frame[13] = byte(probeEtherType>>8), byte(probeEtherType&0xff)
+		frame[probeIDOffset] = byte(id)
+		if err := unix.Sendto(sendFD, frame, 0, to); err != nil {
+			return nil, fmt.Errorf("send probe frame: %w", err)
+		}
+	}
+
+	stamps := make(map[byte][]byte, probeFrames)
+	got := 0
+	deadline := time.Now().Add(timeout)
+	buf := make([]byte, 256)
+	for got < 2*probeFrames {
+		left := time.Until(deadline)
+		if left <= 0 {
+			break
+		}
+		tv := unix.NsecToTimeval(left.Nanoseconds())
+		if err := unix.SetsockoptTimeval(recvFD, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+			return nil, err
+		}
+		n, _, err := unix.Recvfrom(recvFD, buf, 0)
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("receive: %w", err)
+		}
+		if n <= probeIDOffset || buf[probeIDOffset] >= probeFrames {
+			continue
+		}
+		id := buf[probeIDOffset]
+		stamps[id] = append(stamps[id], buf[probeStampOffset])
+		got++
+	}
+	return stamps, nil
+}
+
 func probeGenericBroadcastCopies(timeout time.Duration) (bool, error) {
 	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
 		return false, fmt.Errorf("create a network namespace: %w", err)
 	}
 
-	// A veth pair: probe frames enter on rx (generic XDP) and its two
-	// copies leave through rx again, arriving back on tx.
-	veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "vbprobe0"}, PeerName: "vbprobe1"}
-	if err := netlink.LinkAdd(veth); err != nil {
-		return false, fmt.Errorf("create veth pair: %w", err)
-	}
-	rx, err := netlink.LinkByName("vbprobe0")
+	rxIndex, txIndex, err := setupProbeVethPair()
 	if err != nil {
 		return false, err
 	}
-	tx, err := netlink.LinkByName("vbprobe1")
-	if err != nil {
-		return false, err
-	}
-	for _, l := range []netlink.Link{rx, tx} {
-		if err := netlink.LinkSetUp(l); err != nil {
-			return false, fmt.Errorf("set %s up: %w", l.Attrs().Name, err)
-		}
-	}
-	rxIndex, txIndex := rx.Attrs().Index, tx.Attrs().Index
 
 	devmap, err := ebpf.NewMap(&ebpf.MapSpec{
 		Name:       "vb_probe_dm",
@@ -125,53 +175,15 @@ func probeGenericBroadcastCopies(timeout time.Duration) (bool, error) {
 	if err := unix.Bind(recvFD, &unix.SockaddrLinklayer{Protocol: htons(probeEtherType), Ifindex: txIndex}); err != nil {
 		return false, fmt.Errorf("bind receive socket: %w", err)
 	}
-	// Protocol 0: a send-only socket that receives nothing.
 	sendFD, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return false, fmt.Errorf("open send socket: %w", err)
 	}
 	defer func() { _ = unix.Close(sendFD) }()
 
-	bcast := net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
-	to := &unix.SockaddrLinklayer{Protocol: htons(probeEtherType), Ifindex: txIndex, Halen: 6}
-	copy(to.Addr[:], bcast)
-	for id := 0; id < probeFrames; id++ {
-		frame := make([]byte, probeFrameLen)
-		copy(frame[0:6], bcast)
-		copy(frame[6:12], []byte{0x02, 0, 0, 0, 0, 0x01})
-		frame[12], frame[13] = byte(probeEtherType>>8), byte(probeEtherType&0xff)
-		frame[probeIDOffset] = byte(id)
-		if err := unix.Sendto(sendFD, frame, 0, to); err != nil {
-			return false, fmt.Errorf("send probe frame: %w", err)
-		}
-	}
-
-	stamps := make(map[byte][]byte, probeFrames)
-	got := 0
-	deadline := time.Now().Add(timeout)
-	buf := make([]byte, 256)
-	for got < 2*probeFrames {
-		left := time.Until(deadline)
-		if left <= 0 {
-			break
-		}
-		tv := unix.NsecToTimeval(left.Nanoseconds())
-		if err := unix.SetsockoptTimeval(recvFD, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
-			return false, err
-		}
-		n, _, err := unix.Recvfrom(recvFD, buf, 0)
-		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if err != nil {
-			return false, fmt.Errorf("receive: %w", err)
-		}
-		if n <= probeIDOffset || buf[probeIDOffset] >= probeFrames {
-			continue
-		}
-		id := buf[probeIDOffset]
-		stamps[id] = append(stamps[id], buf[probeStampOffset])
-		got++
+	stamps, err := sendAndReceiveProbeFrames(sendFD, recvFD, txIndex, timeout)
+	if err != nil {
+		return false, err
 	}
 	return probeVerdict(stamps)
 }

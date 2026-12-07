@@ -62,8 +62,77 @@ var pinnedControlMaps = []string{
 // setting at zero commits nothing: cilium/ebpf sizes the buffer itself.
 const maxVerifierLogSize = 64 * 1024 * 1024
 
+func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	entries := cfg.Setting.Entries
+	mapSizes := map[string]int{
+		"sid_function_map":     entries.SidFunction.Capacity,
+		"sid_aux_map":          entries.SidFunction.Capacity,
+		"aux_owner_map":        entries.SidFunction.Capacity,
+		"plugin_endt_vrf_map":  entries.SidFunction.Capacity,
+		"headend_v4_map":       entries.Headendv4.Capacity,
+		"headend_v4_owner_map": entries.Headendv4.Capacity,
+		"headend_v6_map":       entries.Headendv6.Capacity,
+		"headend_v6_owner_map": entries.Headendv6.Capacity,
+		"headend_l2_map":       entries.HeadendL2.Capacity,
+		"fdb_map":              entries.Fdb.Capacity,
+		"fdb_owner_map":        entries.Fdb.Capacity,
+		"bd_peer_owner_map":    entries.BdPeer.Capacity,
+		"bd_peer_map":          entries.BdPeer.Capacity,
+		"bd_peer_reverse_map":  entries.BdPeer.Capacity,
+		"dx2v_map":             entries.VlanTable.Capacity,
+		"sr_policy_map":        entries.SrPolicy.Capacity,
+		"ecmp_group_map":       entries.EcmpGroup.Capacity,
+		"ecmp_group_owner_map": entries.EcmpGroup.Capacity,
+		"ecmp_live_map":        entries.EcmpGroup.Capacity,
+		"ecmp_path_map":        entries.EcmpGroup.Capacity * EcmpMaxPaths,
+		"service_ingress_map":  entries.ServiceIngress.Capacity,
+		"ad_cache_map":         entries.ServiceIngress.Capacity,
+	}
+	for name, size := range mapSizes {
+		if ms, ok := spec.Maps[name]; ok && size > 0 {
+			ms.MaxEntries = uint32(size)
+		}
+	}
+}
+
+func buildCollectionOptions(spec *ebpf.CollectionSpec, cfg *config.Config) (*ebpf.CollectionOptions, string, error) {
+	collOpts := &ebpf.CollectionOptions{}
+	if cfg == nil {
+		return collOpts, "", nil
+	}
+	if cfg.InternalConfig.BpfOptions.VerifierLogLevel > 0 {
+		logSize := cfg.InternalConfig.BpfOptions.VerifierLogSize
+		if logSize > maxVerifierLogSize {
+			logSize = maxVerifierLogSize
+		}
+		collOpts.Programs = ebpf.ProgramOptions{
+			LogLevel:     ebpf.LogLevel(cfg.InternalConfig.BpfOptions.VerifierLogLevel),
+			LogSizeStart: logSize,
+		}
+	}
+	if !cfg.Setting.PinMaps.Enabled {
+		return collOpts, "", nil
+	}
+	pinPath := cfg.Setting.PinMaps.Path
+	if pinPath == "" {
+		pinPath = "/sys/fs/bpf/vinbero"
+	}
+	if err := os.MkdirAll(pinPath, 0o755); err != nil {
+		return nil, "", fmt.Errorf("failed to create pin directory %q: %w", pinPath, err)
+	}
+	for _, name := range pinnedControlMaps {
+		if ms, ok := spec.Maps[name]; ok {
+			ms.Pinning = ebpf.PinByName
+		}
+	}
+	collOpts.Maps.PinPath = pinPath
+	return collOpts, pinPath, nil
+}
+
 func ReadCollection(constants map[string]any, cfg *config.Config) (*BpfObjects, error) {
-	// Remove memory limit for BPF
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("failed to remove memory limit: %w", err)
 	}
@@ -84,74 +153,11 @@ func ReadCollection(constants map[string]any, cfg *config.Config) (*BpfObjects, 
 		}
 	}
 
-	// Override map capacities from config
-	if cfg != nil {
-		entries := cfg.Setting.Entries
-		mapSizes := map[string]int{
-			"sid_function_map":     entries.SidFunction.Capacity,
-			"sid_aux_map":          entries.SidFunction.Capacity,
-			"aux_owner_map":        entries.SidFunction.Capacity, // paired with sid_aux_map keyspace
-			"plugin_endt_vrf_map":  entries.SidFunction.Capacity, // keyed by aux index, so same keyspace
-			"headend_v4_map":       entries.Headendv4.Capacity,
-			"headend_v4_owner_map": entries.Headendv4.Capacity,
-			"headend_v6_map":       entries.Headendv6.Capacity,
-			"headend_v6_owner_map": entries.Headendv6.Capacity,
-			"headend_l2_map":       entries.HeadendL2.Capacity,
-			"fdb_map":              entries.Fdb.Capacity,
-			"fdb_owner_map":        entries.Fdb.Capacity,
-			"bd_peer_owner_map":    entries.BdPeer.Capacity,
-			"bd_peer_map":          entries.BdPeer.Capacity,
-			"bd_peer_reverse_map":  entries.BdPeer.Capacity,
-			"dx2v_map":             entries.VlanTable.Capacity,
-			"sr_policy_map":        entries.SrPolicy.Capacity,
-			"ecmp_group_map":       entries.EcmpGroup.Capacity,
-			"ecmp_group_owner_map": entries.EcmpGroup.Capacity,
-			"ecmp_live_map":        entries.EcmpGroup.Capacity,
-			"ecmp_path_map":        entries.EcmpGroup.Capacity * EcmpMaxPaths,
-			"service_ingress_map":  entries.ServiceIngress.Capacity,
-			"ad_cache_map":         entries.ServiceIngress.Capacity, // same keyspace (IFACE-IN circuits)
-		}
-		for name, size := range mapSizes {
-			if ms, ok := spec.Maps[name]; ok && size > 0 {
-				ms.MaxEntries = uint32(size)
-			}
-		}
-	}
+	overrideMapCapacities(spec, cfg)
 
-	// No verifier log is requested by default. cilium/ebpf asks the kernel
-	// for one on its own when a program fails to verify, so the only thing
-	// an unconditional log buys is the cost of producing it: the verifier
-	// writes a line per instruction for every program in the collection, on
-	// every load. internal.bpf.verifier_log_level turns it back on when a
-	// load needs to be debugged.
-	collOpts := &ebpf.CollectionOptions{}
-	if cfg != nil && cfg.InternalConfig.BpfOptions.VerifierLogLevel > 0 {
-		// Zero leaves LogSizeStart unset so cilium/ebpf picks its own
-		// starting size and grows from there.
-		logSize := cfg.InternalConfig.BpfOptions.VerifierLogSize
-		if logSize > maxVerifierLogSize {
-			logSize = maxVerifierLogSize
-		}
-		collOpts.Programs = ebpf.ProgramOptions{
-			LogLevel:     ebpf.LogLevel(cfg.InternalConfig.BpfOptions.VerifierLogLevel),
-			LogSizeStart: logSize,
-		}
-	}
-	pinPath := ""
-	if cfg != nil && cfg.Setting.PinMaps.Enabled {
-		pinPath = cfg.Setting.PinMaps.Path
-		if pinPath == "" {
-			pinPath = "/sys/fs/bpf/vinbero"
-		}
-		if err := os.MkdirAll(pinPath, 0o755); err != nil {
-			return nil, fmt.Errorf("failed to create pin directory %q: %w", pinPath, err)
-		}
-		for _, name := range pinnedControlMaps {
-			if ms, ok := spec.Maps[name]; ok {
-				ms.Pinning = ebpf.PinByName
-			}
-		}
-		collOpts.Maps.PinPath = pinPath
+	collOpts, pinPath, err := buildCollectionOptions(spec, cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	err = spec.LoadAndAssign(objs, collOpts)
@@ -166,7 +172,6 @@ func ReadCollection(constants map[string]any, cfg *config.Config) (*BpfObjects, 
 		return nil, fmt.Errorf("fail to load and assign bpf objects: %w", err)
 	}
 
-	// Populate PROG_ARRAY maps with tail call targets
 	if err := populateProgArrays(objs); err != nil {
 		_ = objs.Close()
 		return nil, fmt.Errorf("fail to populate prog arrays: %w", err)
