@@ -112,12 +112,21 @@ jobs:
           make -C sdk/examples/plugin-end BPF_CLANG=clang-18
           make -C sdk/examples/plugin-h-encaps BPF_CLANG=clang-18
 
+      # The tests below run under sudo, and some build Go code themselves
+      # (WASM guests) with the go on PATH. sudo resets PATH to its
+      # secure_path, which finds the runner's own Go instead of the one
+      # setup-go installed for go.mod, so each step passes PATH through.
+      - name: Check the Go toolchain seen under sudo
+        run: |
+          echo "setup-go: $(go env GOVERSION); sudo: $(sudo go env GOVERSION 2>/dev/null || echo none)"
+          test "$(sudo -E env PATH="$PATH" go env GOVERSION)" = "$(go env GOVERSION)"
+
       - name: Test EVPN controller with anonymous owned BPF maps
-        run: go test -exec "sudo env VINBERO_CPLANE_PARITY=1 VINBERO_CPLANE_EVPN_BPF=1" -race -timeout 35m -run '^TestEVPNControllerOwnedBPFMaps$' ./pkg/cplane
+        run: go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_PARITY=1 VINBERO_CPLANE_EVPN_BPF=1" -race -timeout 35m -run '^TestEVPNControllerOwnedBPFMaps$' ./pkg/cplane
 
       - name: Test EVPN controller packet and interface lifecycle
         run: |
-          go test -exec "sudo env VINBERO_CPLANE_EVPN_PACKET=1 VINBERO_CPLANE_EVPN_WIRE=1 VINBERO_CPLANE_EVPN_WASM=$PWD/out/cplane-evpn-imet.wasm" \
+          go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_EVPN_PACKET=1 VINBERO_CPLANE_EVPN_WIRE=1 VINBERO_CPLANE_EVPN_WASM=$PWD/out/cplane-evpn-imet.wasm" \
             -v -race -count 1 -timeout 35m \
             -run '^TestEVPNController(Packet|Wire)Lifecycle$' ./pkg/cplane
 
@@ -136,7 +145,7 @@ jobs:
           # test -n catches an empty list.
           pkgs=$(go list ./... | grep -v '/sdk/go/cplaneharness$')
           test -n "$pkgs"
-          VINBERO_CPLANE_PARITY=1 go test -exec "sudo -E" -race -covermode=atomic -coverprofile=coverage.out -v -timeout 35m $pkgs
+          VINBERO_CPLANE_PARITY=1 go test -exec "sudo -E env PATH=$PATH" -race -covermode=atomic -coverprofile=coverage.out -v -timeout 35m $pkgs
 
       # The fault-injection controller is linked only by its build tag, so
       # the run above does not see it.
@@ -165,7 +174,7 @@ jobs:
         run: make cplane-example
 
       - name: Run the cplane harness tests
-        run: go test -exec "sudo -E" -race -covermode=atomic -coverprofile=coverage.out -v -timeout 35m ./sdk/go/cplaneharness
+        run: go test -exec "sudo -E env PATH=$PATH" -race -covermode=atomic -coverprofile=coverage.out -v -timeout 35m ./sdk/go/cplaneharness
 
   sdk-archive-verify:
     name: SDK Archive Verify
