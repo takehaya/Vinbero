@@ -179,7 +179,7 @@ func slotRewindInstructions(n int, tmpl, progs *ebpf.Map) asm.Instructions {
 		asm.Mov.Reg(asm.R4, asm.R2),
 		asm.Add.Imm(asm.R4, int32(n)),
 		asm.JGT.Reg(asm.R4, asm.R3, "abort"),
-		asm.JNE.Reg(asm.R4, asm.R3, "abort"), // the tail moved too
+		asm.JLT.Reg(asm.R4, asm.R3, "abort"), // the tail moved too
 	}
 	off := 0
 	for _, size := range []asm.Size{asm.DWord, asm.Word, asm.Half, asm.Byte} {
@@ -302,6 +302,14 @@ func slotEncapsFrame(t *testing.T) []byte {
 	return pkt
 }
 
+// slotTagged puts an 802.1Q tag in front of the frame's EtherType; twice
+// for a QinQ frame. The L3 header moves to offset 18 or 22.
+func slotTagged(frame []byte, vid uint16) []byte {
+	out := append([]byte{}, frame[:12]...)
+	out = append(out, 0x81, 0x00, byte(vid>>8), byte(vid))
+	return append(out, frame[12:]...)
+}
+
 func newSlotEndScenario(t *testing.T, h *xdpTestHelper, plugin *ebpf.Program, frame []byte) *slotScenario {
 	t.Helper()
 	return &slotScenario{
@@ -419,6 +427,8 @@ func TestPluginSlotEquivalence(t *testing.T) {
 		}{
 			{"SL=1", slotEndFrame(t, two, 1), true},
 			{"SL=2", slotEndFrame(t, three, 2), true},
+			{"SL=1 VLAN", slotTagged(slotEndFrame(t, two, 1), 100), true},
+			{"SL=1 QinQ", slotTagged(slotTagged(slotEndFrame(t, two, 1), 100), 200), true},
 			{"SL=0", slotEndFrame(t, two, 0), false},
 			{"hop limit 1", hopLimit1, false},
 		} {
@@ -428,9 +438,19 @@ func TestPluginSlotEquivalence(t *testing.T) {
 		}
 	})
 	t.Run("H.Encaps", func(t *testing.T) {
-		for _, segments := range [][]string{{"fc00::200"}, {"fc00::200", "fc00::300", "fc00::400"}} {
-			t.Run(fmt.Sprintf("%d segments", len(segments)), func(t *testing.T) {
-				checkSlotArms(t, h, newSlotEncapsScenario(t, h, encapsPlugin, slotEncapsFrame(t), segments), true)
+		one, three := []string{"fc00::200"}, []string{"fc00::200", "fc00::300", "fc00::400"}
+		for _, tc := range []struct {
+			name     string
+			frame    []byte
+			segments []string
+		}{
+			{"1 segment", slotEncapsFrame(t), one},
+			{"3 segments", slotEncapsFrame(t), three},
+			{"1 segment VLAN", slotTagged(slotEncapsFrame(t), 100), one},
+			{"3 segments QinQ", slotTagged(slotTagged(slotEncapsFrame(t), 100), 200), three},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				checkSlotArms(t, h, newSlotEncapsScenario(t, h, encapsPlugin, tc.frame, tc.segments), true)
 			})
 		}
 	})
@@ -479,19 +499,88 @@ func slotBenchConfigFromEnv(t *testing.T, out string) slotBenchConfig {
 	}
 }
 
-// pinSlotBench keeps the measuring goroutine on one OS thread, and that
-// thread on cpu. BPF_PROG_TEST_RUN runs the program on the calling thread.
-func pinSlotBench(t *testing.T, cpu int) {
-	t.Helper()
+// pinThread locks the calling goroutine to its OS thread and that thread to
+// cpu. restore gives the thread its previous affinity back and unlocks it, so
+// the thread does not return to the runtime's pool pinned.
+func pinThread(cpu int) (restore func() error, err error) {
 	runtime.LockOSThread()
-	t.Cleanup(runtime.UnlockOSThread)
-	if cpu < 0 {
-		return
+	var prev, set unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &prev); err != nil {
+		runtime.UnlockOSThread()
+		return nil, fmt.Errorf("read the thread's CPU affinity: %w", err)
 	}
-	var set unix.CPUSet
 	set.Set(cpu)
 	if err := unix.SchedSetaffinity(0, &set); err != nil {
-		t.Fatalf("pin to CPU %d: %v", cpu, err)
+		runtime.UnlockOSThread()
+		return nil, fmt.Errorf("pin to CPU %d: %w", cpu, err)
+	}
+	return func() error {
+		if err := unix.SchedSetaffinity(0, &prev); err != nil {
+			// Stay locked: the runtime ends a locked thread when its
+			// goroutine exits, so the pinned thread runs nothing else.
+			return fmt.Errorf("restore the thread's CPU affinity: %w", err)
+		}
+		runtime.UnlockOSThread()
+		return nil
+	}, nil
+}
+
+// pinSlotBench pins the measuring goroutine for the rest of the test (cpu <
+// 0 only locks it to its thread). BPF_PROG_TEST_RUN runs the program on the
+// calling thread.
+func pinSlotBench(t *testing.T, cpu int) {
+	t.Helper()
+	if cpu < 0 {
+		runtime.LockOSThread()
+		t.Cleanup(runtime.UnlockOSThread)
+		return
+	}
+	restore, err := pinThread(cpu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := restore(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestPinThreadRestoresAffinity(t *testing.T) {
+	// The outer lock keeps this goroutine on one thread across restore's
+	// unlock, so the affinity read afterwards is the pinned thread's.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var before unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &before); err != nil {
+		t.Fatal(err)
+	}
+	if before.Count() < 2 {
+		t.Skip("needs two usable CPUs")
+	}
+	cpu := 0
+	for !before.IsSet(cpu) {
+		cpu++
+	}
+	restore, err := pinThread(cpu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pinned, after unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &pinned); err != nil {
+		t.Fatal(err)
+	}
+	if pinned.Count() != 1 || !pinned.IsSet(cpu) {
+		t.Errorf("pinned affinity has %d CPUs, want only %d", pinned.Count(), cpu)
+	}
+	if err := restore(); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.SchedGetaffinity(0, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Errorf("affinity after restore has %d CPUs, want the %d it had", after.Count(), before.Count())
 	}
 }
 
@@ -692,12 +781,16 @@ func TestPluginSlotBench(t *testing.T) {
 	if err := enc.Encode(slotBenchMetaFor(t, cfg, b.arms)); err != nil {
 		t.Fatal(err)
 	}
+	// The full output check runs before the warmup and after the last block,
+	// not between blocks: the run that follows it is measurably slower (by a
+	// roughly constant few milliseconds per call), and every measured run
+	// still checks its action.
 	b.verify()
 	b.block(enc, "warmup", 0)
 	for block := range cfg.runs {
-		b.verify()
 		b.block(enc, "measure", block)
 	}
+	b.verify()
 	if err := f.Sync(); err != nil {
 		t.Fatal(err)
 	}
