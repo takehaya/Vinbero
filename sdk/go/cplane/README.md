@@ -139,6 +139,11 @@ Use `guest.Log` for normal diagnostics.
 Timers and sleeps remain inside the call timeout.
 Guest work runs only while the host calls the module; use `Tick` for periodic
 work and finish any goroutines that access callback data before returning.
+Other goroutines get the CPU only while the goroutine serving a call blocks or
+yields, so the adapter yields once before each `configure`, `handle_events` and
+`on_tick` call returns. That is what lets the garbage collector's background
+mark worker and sweeper finish a collection when the callbacks never block;
+without it the heap can grow on every call until the memory limit.
 
 `make cplane-example` builds the committed example with standard Go. The runtime
 limits remain 16 MiB of linear memory and 2 seconds per call by default. The

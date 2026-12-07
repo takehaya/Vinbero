@@ -120,6 +120,46 @@ func testObserver(t *testing.T, module []byte) {
 	}
 }
 
+// No Go code runs between export calls, and other goroutines run during one
+// only when the goroutine serving it blocks or yields. The adapter yields once
+// per call, so a goroutine such as the garbage collector's background mark
+// worker makes progress even when the plugin's callbacks never block.
+// Without that a collection that starts during a call is never finished and
+// the heap grows on every call until the memory limit.
+func TestOtherGoroutinesRunDuringEveryCall(t *testing.T) {
+	module := buildGuest(t, "yield.go", false)
+	host := &logHost{}
+	inst, err := wasm.Instantiate(t.Context(), wasm.Config{Name: "yield", Module: module, Ops: host})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.Close(context.Background()) })
+	batch, err := proto.Marshal(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for call := 0; call < 5; call++ {
+		if _, err := inst.HandleEvents(t.Context(), batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(host.messages) != 5 {
+		t.Fatalf("logs: %v", host.messages)
+	}
+	previous := int64(0)
+	for call, message := range host.messages {
+		seen, err := strconv.ParseInt(message, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen <= previous {
+			t.Fatalf("call %d: the background goroutine had run %d times, %d before; it did not run between calls (%v)",
+				call, seen, previous, host.messages)
+		}
+		previous = seen
+	}
+}
+
 // This guest uses standard library services that require WASI. It also tries
 // resource access from inside the sandbox, where host environment and files
 // must remain unavailable even though their WASI functions can be imported.

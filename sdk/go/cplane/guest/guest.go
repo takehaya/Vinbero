@@ -58,8 +58,20 @@ func buffer(ptr, length uint32) []byte {
 	return buf[:length]
 }
 
+// yield lets the Go runtime's other goroutines run before an export call
+// returns to the host.
+//
+// They get the CPU only while the goroutine serving an export call blocks
+// or yields: between calls no Go code runs at all. The garbage collector's
+// background mark worker and sweeper are among them. A plugin that never
+// blocks would leave a collection that started during a call with nothing
+// to finish it, and the heap would then grow on every call until the
+// memory limit is reached. Yielding once per call bounds that.
+func yield() { runtime.Gosched() }
+
 //go:wasmexport configure
 func configure(ptr, length uint32) uint32 {
+	defer yield()
 	if handlers.Configure != nil {
 		if err := handlers.Configure(buffer(ptr, length)); err != nil {
 			Log(cplane.LogWarn, err.Error())
@@ -71,6 +83,7 @@ func configure(ptr, length uint32) uint32 {
 
 //go:wasmexport handle_events
 func handleEvents(ptr, length uint32) uint64 {
+	defer yield()
 	events, err := cplane.DecodeEvents(buffer(ptr, length))
 	if err != nil {
 		panic("cplane: malformed event batch")
@@ -89,6 +102,7 @@ func handleEvents(ptr, length uint32) uint64 {
 
 //go:wasmexport on_tick
 func onTick(now int64) {
+	defer yield()
 	if handlers.Tick != nil {
 		handlers.Tick(now)
 	}
