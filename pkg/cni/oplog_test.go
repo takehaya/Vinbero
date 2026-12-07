@@ -9,8 +9,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/containernetworking/cni/pkg/skel"
+	"golang.org/x/sys/unix"
 )
 
 func readOpLog(t *testing.T, path string) []OpEntry {
@@ -208,6 +210,42 @@ func TestOpLogWriteFailureKeepsResult(t *testing.T) {
 	}
 	if err := p.Del(args); err != nil {
 		t.Fatalf("Del with an unwritable opLog: %v", err)
+	}
+}
+
+// The log refuses anything but a regular file at its path: a symlink is not
+// followed (its target stays untouched) and a FIFO without a reader fails
+// at once instead of blocking the command.
+func TestAppendOpEntryRegularFileOnly(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.jsonl")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	e := OpEntry{Command: "ADD", ContainerID: "c1", IfName: "net1", Start: now(), End: now()}
+	if err := appendOpEntry(link, e); err == nil {
+		t.Error("appended through a symlink")
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep\n" {
+		t.Errorf("symlink target changed: %q", b)
+	}
+	fifo := filepath.Join(dir, "fifo.jsonl")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- appendOpEntry(fifo, e) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("appended to a FIFO")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("appendOpEntry blocked on a FIFO")
 	}
 }
 

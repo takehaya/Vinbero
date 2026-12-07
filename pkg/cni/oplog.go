@@ -118,7 +118,8 @@ func (r *opRecorder) finish(res *current.Result, err error) {
 
 // appendOpEntry writes the entry as one line with a single write on an
 // O_APPEND descriptor, so lines from concurrent plugin processes do not
-// interleave.
+// interleave. The path must name a regular file: a symlink in its place is
+// not followed, and a FIFO is refused instead of blocking the command.
 func appendOpEntry(path string, e OpEntry) error {
 	line, err := json.Marshal(e)
 	if err != nil {
@@ -128,8 +129,15 @@ func appendOpEntry(path string, e OpEntry) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
 	if err != nil {
+		return err
+	}
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		_ = f.Close()
+		if err == nil {
+			err = fmt.Errorf("%s is not a regular file", path)
+		}
 		return err
 	}
 	_, werr := f.Write(line)

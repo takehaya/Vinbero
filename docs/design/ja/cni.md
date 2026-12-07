@@ -107,12 +107,12 @@ CHECK は記録、IPAM CHECK (whereabouts のように CHECK を実装しない 
 | `address` | 成功した ADD が返した pod のアドレス |
 | `start` | plugin が command を受け取った時刻 |
 | `locked` | `dataDir` の lock を取った時刻。同じ `dataDir` を使う ADD / DEL / CHECK は、network が違ってもこの lock で 1 つずつ進むので、`start` との差が待ち時間です。lock を取る前に失敗した場合は省きます |
-| `end` | 結果を返す直前の時刻 |
+| `end` | plugin の処理を終えた時刻。ADD の結果を stdout に書き出すのはこの後です |
 | `error` | 失敗したときのエラー |
 
 時刻は wall clock (UTC) と `CLOCK_MONOTONIC` の ns (`monoNs`) の 2 つです。`monoNs` は wall clock を合わせ直しても戻ったり飛んだりせず、同じ kernel の上の process どうし (time namespace を分けていない container を含む) で引き算できます。
 
-network configuration が読めない (JSON の誤りや必須 field の欠落) command は、file の path が分からないので記録しません。file に書けなくても command の結果は変わらず、plugin は stderr に warning を出すだけです。plugin は追記するだけで file を回転しないので、大きくなったら運用側で切り詰めます。書き込みは `O_APPEND` で、1 行を 1 回の write で書きます。並行する command の行は混ざらず、切り詰めた後の行は file の先頭から続きます。
+network configuration が読めない (JSON の誤りや必須 field の欠落) command は、file の path が分からないので記録しません。file に書けなくても command の結果は変わらず、plugin は stderr に warning を出すだけです。path は通常の file でなければなりません。symlink は辿らず、FIFO などには書きません。plugin は追記するだけで file を回転しないので、大きくなったら運用側で切り詰めます。書き込みは `O_APPEND` で、1 行を 1 回の write で書きます。並行する command の行は混ざらず、切り詰めた後の行は file の先頭から続きます。
 
 ## vinberod 側に必要な設定
 
