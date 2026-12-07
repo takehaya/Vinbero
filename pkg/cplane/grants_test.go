@@ -25,7 +25,7 @@ func TestEncodeGrantsRoundTripsThroughSDK(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := EncodeGrants(caps, []bgp.Family{bgp.FamilyVPNv4}, []uint16{0xfe01}, scope)
+	raw, err := EncodeGrants(caps, []bgp.Family{bgp.FamilyVPNv4}, []uint16{0x8001}, scope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestEncodeGrantsRoundTripsThroughSDK(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := sdk.Grants{
-		Capabilities: []string{"headend", "local_sid"}, Families: []string{"vpnv4"}, Behaviors: []uint32{0xfe01},
+		Capabilities: []string{"headend", "local_sid"}, Families: []string{"vpnv4"}, Behaviors: []uint32{0x8001},
 		Locators: []string{"main"}, VRFs: []string{"vpn-a"},
 		HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16"), netip.MustParsePrefix("10.2.0.0/16")},
 		HeadendV4Slots:  []uint32{16}, EndpointSlots: []uint32{33},
@@ -44,19 +44,19 @@ func TestEncodeGrantsRoundTripsThroughSDK(t *testing.T) {
 	}
 	// Repeated families and claims reach the plugin once each, sorted, so a
 	// behavior given twice is still the registration's single claim.
-	repeated, err := EncodeGrants(nil, []bgp.Family{bgp.FamilyVPNv6, bgp.FamilyVPNv4, bgp.FamilyVPNv6}, []uint16{0xfe02, 0xfe01, 0xfe02}, Scope{})
+	repeated, err := EncodeGrants(nil, []bgp.Family{bgp.FamilyVPNv6, bgp.FamilyVPNv4, bgp.FamilyVPNv6}, []uint16{0x8002, 0x8001, 0x8002}, Scope{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, err := sdk.DecodeGrants(repeated); err != nil || !reflect.DeepEqual(got.Families, []string{"vpnv4", "vpnv6"}) ||
-		!reflect.DeepEqual(got.Behaviors, []uint32{0xfe01, 0xfe02}) {
+		!reflect.DeepEqual(got.Behaviors, []uint32{0x8001, 0x8002}) {
 		t.Fatalf("repeated registration values = %+v, %v", got, err)
 	}
-	single, err := EncodeGrants(nil, nil, []uint16{0xfe01, 0xfe01}, Scope{})
+	single, err := EncodeGrants(nil, nil, []uint16{0x8001, 0x8001}, Scope{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := sdk.DecodeGrants(single); err != nil || !reflect.DeepEqual(got.Behaviors, []uint32{0xfe01}) {
+	if got, err := sdk.DecodeGrants(single); err != nil || !reflect.DeepEqual(got.Behaviors, []uint32{0x8001}) {
 		t.Fatalf("repeated claim = %+v, %v", got, err)
 	}
 	empty, err := EncodeGrants(nil, nil, nil, Scope{})

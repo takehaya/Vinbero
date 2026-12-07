@@ -60,9 +60,9 @@ func TestCustomCDplaneReceiverEncodedParity(t *testing.T) {
 	sharedCompare(t, ops)
 	sharedDeliver(t, instances,
 		&v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE,
-			Route: &v1.PluginRoute{Family: "vpnv4", Prefix: "10.7.1.0/24", Srv6Sid: "fd00:100::1", EndpointBehavior: 0xfe01}},
+			Route: &v1.PluginRoute{Family: "vpnv4", Prefix: "10.7.1.0/24", Srv6Sid: "fd00:100::1", EndpointBehavior: 0x8001}},
 		&v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE,
-			Route: &v1.PluginRoute{Family: "vpnv4", Prefix: "10.8.1.0/24", Srv6Sid: "fd00:200::1", EndpointBehavior: 0xfe01}})
+			Route: &v1.PluginRoute{Family: "vpnv4", Prefix: "10.8.1.0/24", Srv6Sid: "fd00:200::1", EndpointBehavior: 0x8001}})
 	sharedCompare(t, ops)
 	var chunk v1.PluginApplyChunk
 	if err := proto.Unmarshal(ops[0].Calls[len(ops[0].Calls)-2].Data, &chunk); err != nil || len(chunk.HeadendEntries) != 1 || chunk.HeadendEntries[0].TriggerPrefix != "10.7.1.0/24" {

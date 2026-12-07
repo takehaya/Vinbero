@@ -213,7 +213,7 @@ func TestStandardGoRuntime(t *testing.T) {
 // never calls it must not import it, so it still runs on hosts without it.
 func TestGuestGrants(t *testing.T) {
 	grants := &v1.PluginGrants{Version: 1, Capabilities: []string{"headend", "local_sid"},
-		Families: []string{"vpnv4"}, Behaviors: []uint32{0xfe01}, Vrfs: []string{"vpn-a"},
+		Families: []string{"vpnv4"}, Behaviors: []uint32{0x8001}, Vrfs: []string{"vpn-a"},
 		HeadendPrefixes: []string{"10.2.0.0/16"}, HeadendV4Slots: []uint32{16}, EndpointSlots: []uint32{33, 34}}
 	for i := 0; i < 40; i++ {
 		grants.Locators = append(grants.Locators, "locator-"+strconv.Itoa(i))
@@ -222,7 +222,7 @@ func TestGuestGrants(t *testing.T) {
 	if err != nil || len(raw) <= 256 {
 		t.Fatalf("grants fixture must exceed the first buffer: %d %v", len(raw), err)
 	}
-	want := "caps=headend,local_sid families=vpnv4 behaviors=[65025] locators=40 vrfs=vpn-a prefixes=10.2.0.0/16 v4=[16] v6=[] endpoint=[33 34]"
+	want := "caps=headend,local_sid families=vpnv4 behaviors=[32769] locators=40 vrfs=vpn-a prefixes=10.2.0.0/16 v4=[16] v6=[] endpoint=[33 34]"
 	for _, tinygo := range []bool{false, true} {
 		name := "Go"
 		if tinygo {
@@ -231,8 +231,8 @@ func TestGuestGrants(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			module := buildGuest(t, "grants.go", tinygo)
 			for config, result := range map[string]string{
-				``: "behavior=0xfe01 locator= slot=0 prefixes=[10.2.0.0/16]",
-				`{"schema_version":1,"routing":{"locator":"locator-3","slot":33}}`: "behavior=0xfe01 locator=locator-3 slot=33 prefixes=[10.2.0.0/16]",
+				``: "behavior=0x8001 locator= slot=0 prefixes=[10.2.0.0/16]",
+				`{"schema_version":1,"routing":{"locator":"locator-3","slot":33}}`: "behavior=0x8001 locator=locator-3 slot=33 prefixes=[10.2.0.0/16]",
 				`{"schema_version":1,"routing":{"slot":33}}`:                       "error: routing.locator is required: the registration grants several locators",
 				`{"schema_version":1,"routing":{"locator":"main"}}`:                "error: routing.locator main is outside the registration's locators",
 				`{"schema_version":1,"routing":{"lcator":"main"}}`:                 `error: configuration: unknown key "routing.lcator"`,

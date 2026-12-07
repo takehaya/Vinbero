@@ -45,7 +45,7 @@ func advertise(prefix, sid string) *v1.PluginRoute {
 	return &v1.PluginRoute{
 		Family:           "vpnv4",
 		Peer:             "192.0.2.1",
-		EndpointBehavior: 0xFE01,
+		EndpointBehavior: 0x8001,
 		Rd:               "65000:1",
 		Prefix:           prefix,
 		Srv6Sid:          sid,
@@ -195,7 +195,7 @@ func exampleConfig(behavior uint64, locator, prefix, vrf string, slot uint64, ne
 // The config blob retunes the plugin without rebuilding it.
 func TestHarnessAppliesConfig(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
-		Config: exampleConfig(0xFE02, "", "", "", 0, ""),
+		Config: exampleConfig(0x8002, "", "", "", 0, ""),
 	})
 	before := len(h.Declarations())
 	if _, err := h.Route(advertise("10.0.0.0/24", "fd00:2::100")); err != nil {
@@ -206,7 +206,7 @@ func TestHarnessAppliesConfig(t *testing.T) {
 	}
 
 	route := advertise("10.0.1.0/24", "fd00:2::200")
-	route.EndpointBehavior = 0xFE02
+	route.EndpointBehavior = 0x8002
 	if _, err := h.Route(route); err != nil {
 		t.Fatalf("deliver: %v", err)
 	}
@@ -228,7 +228,7 @@ func TestHarnessTickIsCallable(t *testing.T) {
 // its own behavior codepoint.
 func TestHarnessDrivesTheOriginatingHalf(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
-		Config: exampleConfig(0xFE01, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Config: exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
 	})
 
 	var sidDecl, advDecl *cplaneharness.Declaration
@@ -259,7 +259,7 @@ func TestHarnessDrivesTheOriginatingHalf(t *testing.T) {
 	if route.GetPrefix() != "10.7.0.0/24" || route.GetVrf() != "vpn-a" {
 		t.Errorf("advertised %+v, want the configured prefix and VRF", route)
 	}
-	if route.GetEndpointBehavior() != 0xFE01 {
+	if route.GetEndpointBehavior() != 0x8001 {
 		t.Errorf("advertised behavior = %#x, want the plugin's own", route.GetEndpointBehavior())
 	}
 	if route.GetSrv6Sid() == "" {
@@ -272,7 +272,7 @@ func TestHarnessDrivesTheOriginatingHalf(t *testing.T) {
 // originating anything.
 func TestHarnessReceiveOnlyPluginOriginatesNothing(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
-		Config: exampleConfig(0xFE01, "", "", "", 0, ""),
+		Config: exampleConfig(0x8001, "", "", "", 0, ""),
 	})
 	for _, d := range h.Declarations() {
 		if d.Kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && len(d.Routes) > 0 {
@@ -287,7 +287,7 @@ func TestHarnessReceiveOnlyPluginOriginatesNothing(t *testing.T) {
 // never pruned and blackhole traffic until an unrelated route arrives.
 func TestPluginPrunesStaleEntriesAtEndOfReplay(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
-		Config: exampleConfig(0xFE01, "", "", "", 0, ""),
+		Config: exampleConfig(0x8001, "", "", "", 0, ""),
 	})
 	if _, err := h.Route(advertise("10.0.0.0/24", "fd00:2::100")); err != nil {
 		t.Fatalf("advertise: %v", err)
@@ -337,7 +337,7 @@ func TestHarnessRefusesADeclarationTheCapabilitiesDoNotCover(t *testing.T) {
 // exactly the failure this exists to catch.
 func TestHarnessTellsARestartedPluginItsLocalSIDsAgain(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
-		Config: exampleConfig(0xFE01, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Config: exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
 	})
 
 	// Being told the address is what lets it advertise, so the

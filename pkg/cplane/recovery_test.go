@@ -60,14 +60,14 @@ func TestUpgradeReleasingClaimDoesNotReinterpretPrivateRoutes(t *testing.T) {
 	defer d.Stop()
 	m, _ := newTestManager(t, d, claims)
 	reg := Registration{
-		Name: "declare", Module: declareModule(t), Behaviors: []uint16{0xFE01},
+		Name: "declare", Module: declareModule(t), Behaviors: []uint16{0x8001},
 		Capabilities: testCaps(), Scope: testScope(),
 	}
 	if err := m.Register(context.Background(), reg); err != nil {
 		t.Fatal(err)
 	}
 	sub.handler(bgp.RouteEvent{
-		Family: bgp.FamilyVPNv4, EndpointBehavior: 0xFE01,
+		Family: bgp.FamilyVPNv4, EndpointBehavior: 0x8001,
 		Source: bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")},
 		VPN:    &bgp.VPNRoute{RD: "65000:1", Prefix: "10.0.0.0/24"},
 	})
@@ -102,7 +102,7 @@ func TestFailedRegistrationRestoresBuiltinView(t *testing.T) {
 				}
 				defer d.Stop()
 				route := bgp.RouteEvent{
-					Family: bgp.FamilyVPNv4, EndpointBehavior: 0xFE01,
+					Family: bgp.FamilyVPNv4, EndpointBehavior: 0x8001,
 					Source: bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")},
 					VPN:    &bgp.VPNRoute{RD: "65000:1", Prefix: "10.0.0.0/24"},
 				}
@@ -111,7 +111,7 @@ func TestFailedRegistrationRestoresBuiltinView(t *testing.T) {
 					t.Fatal("initial route was not installed")
 				}
 				claims := &rollbackClaims{ClaimRegistry: registry, afterReplace: func() {
-					if registry.IsClaimed(0xFE01) {
+					if registry.IsClaimed(0x8001) {
 						sub.handler(route)
 						if installed {
 							t.Fatal("tentative claim did not retract the route")
@@ -132,13 +132,13 @@ func TestFailedRegistrationRestoresBuiltinView(t *testing.T) {
 				}
 				m, _ := newTestManager(t, source, claims)
 				if err := m.Register(context.Background(), Registration{
-					Name: "declare", Module: module, Behaviors: []uint16{0xFE01},
+					Name: "declare", Module: module, Behaviors: []uint16{0x8001},
 					Capabilities: testCaps(), Scope: testScope(),
 				}); err == nil {
 					t.Fatal("registration unexpectedly succeeded")
 				}
-				if registry.IsClaimed(0xFE01) || installed == withdrawn {
-					t.Fatalf("rollback left claimed=%v installed=%v withdrawn=%v", registry.IsClaimed(0xFE01), installed, withdrawn)
+				if registry.IsClaimed(0x8001) || installed == withdrawn {
+					t.Fatalf("rollback left claimed=%v installed=%v withdrawn=%v", registry.IsClaimed(0x8001), installed, withdrawn)
 				}
 			})
 		}

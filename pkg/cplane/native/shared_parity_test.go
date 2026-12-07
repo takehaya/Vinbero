@@ -164,7 +164,7 @@ func sharedTick(t *testing.T, instances []eventInstance, ops []*sharedOps) {
 func TestCustomBehaviorEncodedParity(t *testing.T) {
 	// No configuration: the behavior and the receive filter come from the
 	// registration's grants on both backends.
-	grants := sharedGrants(t, &v1.PluginGrants{Behaviors: []uint32{0xfe01}, HeadendPrefixes: []string{"10.0.0.0/8"}})
+	grants := sharedGrants(t, &v1.PluginGrants{Behaviors: []uint32{0x8001}, HeadendPrefixes: []string{"10.0.0.0/8"}})
 	instances, ops := sharedInstancesWithGrants(t, CustomBehavior, nil, grants)
 	sharedCompare(t, ops)
 	if len(ops[0].Calls) != 4 || ops[0].Calls[0].Value != uint64(cplane.Advertise) || ops[0].Calls[2].Value != uint64(cplane.LocalSIDs) {
@@ -175,7 +175,7 @@ func TestCustomBehaviorEncodedParity(t *testing.T) {
 	}
 	route := func(peer, sid string) *v1.PluginEvent {
 		return &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Route: &v1.PluginRoute{
-			Family: "vpnv4", Rd: "65000:7", Peer: peer, Prefix: "10.0.0.0/24", Srv6Sid: sid, EndpointBehavior: 0xfe01}}
+			Family: "vpnv4", Rd: "65000:7", Peer: peer, Prefix: "10.0.0.0/24", Srv6Sid: sid, EndpointBehavior: 0x8001}}
 	}
 	first := route("192.0.2.1", "fd00:1::1")
 	sharedDeliver(t, instances, marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY), first)
@@ -273,7 +273,7 @@ func TestCustomNativeInstancesHaveIndependentConfiguration(t *testing.T) {
 	ops := []*sharedOps{{}, {}}
 	instances := make([]eventInstance, 2)
 	for i := range instances {
-		payload := []byte(fmt.Sprintf(`{"schema_version":1,"routing":{"behavior":%d}}`, 0xfe01+i))
+		payload := []byte(fmt.Sprintf(`{"schema_version":1,"routing":{"behavior":%d}}`, 0x8001+i))
 		cfg := Config{Config: wasm.Config{Name: "independent", Ops: ops[i], ConfigBlob: payload,
 			Capabilities: wasm.Capabilities{wasm.CapHeadend: {}}}, Implementation: CustomBehavior, Version: ImplementationVersion}
 		instance, err := Instantiate(context.Background(), cfg)
@@ -284,12 +284,12 @@ func TestCustomNativeInstancesHaveIndependentConfiguration(t *testing.T) {
 		t.Cleanup(func() { _ = instance.Close(context.Background()) })
 	}
 	event := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Route: &v1.PluginRoute{
-		Family: "vpnv4", Rd: "65000:7", Peer: "192.0.2.1", Prefix: "10.0.0.0/24", Srv6Sid: "fd00:1::1", EndpointBehavior: 0xfe01}}
+		Family: "vpnv4", Rd: "65000:7", Peer: "192.0.2.1", Prefix: "10.0.0.0/24", Srv6Sid: "fd00:1::1", EndpointBehavior: 0x8001}}
 	sharedDeliver(t, instances, event)
 	if len(ops[0].Calls) != 7 || len(ops[1].Calls) != 4 {
 		t.Fatal("native instances shared route/config state")
 	}
-	event.Route.EndpointBehavior = 0xfe02
+	event.Route.EndpointBehavior = 0x8002
 	sharedDeliver(t, instances, event)
 	if len(ops[0].Calls) != 9 || len(ops[1].Calls) != 7 {
 		t.Fatal("other instance overwrote the first instance's config")
@@ -302,7 +302,7 @@ func TestCustomKindRefusalEncodedParity(t *testing.T) {
 		o.refuse = map[uint32]bool{uint32(cplane.HeadendV4): true}
 	}
 	sharedDeliver(t, instances, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE,
-		Route: &v1.PluginRoute{Family: "vpnv4", Rd: "65000:7", Prefix: "10.0.0.0/24", Srv6Sid: "fd00:1::1", EndpointBehavior: 0xfe01}})
+		Route: &v1.PluginRoute{Family: "vpnv4", Rd: "65000:7", Prefix: "10.0.0.0/24", Srv6Sid: "fd00:1::1", EndpointBehavior: 0x8001}})
 	sharedCompare(t, ops)
 	before := len(ops[0].Calls)
 	sharedTick(t, instances, ops)
@@ -314,9 +314,9 @@ func TestCustomKindRefusalEncodedParity(t *testing.T) {
 // A configuration that contradicts the grants fails Configure on both
 // backends before anything is declared.
 func TestCustomGrantConflictParity(t *testing.T) {
-	grants := sharedGrants(t, &v1.PluginGrants{Behaviors: []uint32{0xfe01}, HeadendPrefixes: []string{"10.2.0.0/16"}})
+	grants := sharedGrants(t, &v1.PluginGrants{Behaviors: []uint32{0x8001}, HeadendPrefixes: []string{"10.2.0.0/16"}})
 	for _, data := range []string{
-		`{"schema_version":1,"routing":{"behavior":65026}}`,
+		`{"schema_version":1,"routing":{"behavior":32770}}`,
 		`{"schema_version":1,"routing":{"headend_prefixes":["10.0.0.0/8"]}}`,
 	} {
 		for _, backend := range []string{"native", "wasm"} {

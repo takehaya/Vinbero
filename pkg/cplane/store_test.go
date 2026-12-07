@@ -31,7 +31,7 @@ func storedRegistration(t *testing.T) Registration {
 		Name:         "declare",
 		Module:       declareModule(t),
 		Families:     []bgp.Family{bgp.FamilyVPNv4},
-		Behaviors:    []uint16{0xFE01},
+		Behaviors:    []uint16{0x8001},
 		Capabilities: testCaps(), Scope: testScope(),
 		TickInterval: 250 * time.Millisecond,
 	}
@@ -61,7 +61,7 @@ func TestStoreRoundTrip(t *testing.T) {
 	if len(r.Families) != 1 || r.Families[0] != bgp.FamilyVPNv4 {
 		t.Errorf("families = %v", r.Families)
 	}
-	if len(r.Behaviors) != 1 || r.Behaviors[0] != 0xFE01 {
+	if len(r.Behaviors) != 1 || r.Behaviors[0] != 0x8001 {
 		t.Errorf("behaviors = %v", r.Behaviors)
 	}
 	if !r.Capabilities.Has(wasm.CapHeadend) {
@@ -98,7 +98,7 @@ func TestStoreSaveReplaces(t *testing.T) {
 	if err := s.Save(reg); err != nil {
 		t.Fatalf("first save: %v", err)
 	}
-	reg.Behaviors = []uint16{0xFE02}
+	reg.Behaviors = []uint16{0x8002}
 	if err := s.Save(reg); err != nil {
 		t.Fatalf("second save: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestStoreSaveReplaces(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	if len(got) != 1 || len(got[0].Behaviors) != 1 || got[0].Behaviors[0] != 0xFE02 {
+	if len(got) != 1 || len(got[0].Behaviors) != 1 || got[0].Behaviors[0] != 0x8002 {
 		t.Fatalf("stored %+v, want only the second save", got)
 	}
 }
@@ -448,7 +448,7 @@ func TestClaimsAreReservedEvenWhenTheModuleIsGone(t *testing.T) {
 		t.Fatalf("store: %v", err)
 	}
 	if err := s.Save(Registration{
-		Name: "broken", Module: []byte("module"), Behaviors: []uint16{0xFE01},
+		Name: "broken", Module: []byte("module"), Behaviors: []uint16{0x8001},
 	}); err != nil {
 		t.Fatalf("save: %v", err)
 	}
@@ -557,7 +557,7 @@ func TestManifestCannotNameAnotherPluginsModule(t *testing.T) {
 // back -- which is the one thing the store exists to prevent.
 func TestAModuleForADottedPluginNameRoundTrips(t *testing.T) {
 	s := newTestStore(t)
-	reg := Registration{Name: "acl.v2", Module: []byte("module"), Behaviors: []uint16{0xFE01}}
+	reg := Registration{Name: "acl.v2", Module: []byte("module"), Behaviors: []uint16{0x8001}}
 	if err := s.Save(reg); err != nil {
 		t.Fatalf("save: %v", err)
 	}
@@ -679,7 +679,7 @@ func TestRestoreRefusesAPreScopeManifest(t *testing.T) {
 	}
 	// The behaviors carry through so an operator can see which codepoints are
 	// held on behalf of a plugin that will not start.
-	if len(unrestored[0].Behaviors) != 1 || unrestored[0].Behaviors[0] != 0xFE01 {
+	if len(unrestored[0].Behaviors) != 1 || unrestored[0].Behaviors[0] != 0x8001 {
 		t.Errorf("unrestored behaviors = %v, want the reserved codepoint", unrestored[0].Behaviors)
 	}
 	// The reservation survives the refused restore: releasing it would let a
@@ -697,7 +697,7 @@ func writePreScopeManifest(t *testing.T, store *Store, name string, module []byt
 	if err := os.WriteFile(filepath.Join(store.Dir(), moduleFile), module, 0o600); err != nil {
 		t.Fatalf("write module: %v", err)
 	}
-	body := fmt.Sprintf(`{"version":1,"name":%q,"behaviors":[65025],"capabilities":["headend"],"module":%q,"saved_at":"2026-01-01T00:00:00Z"}`,
+	body := fmt.Sprintf(`{"version":1,"name":%q,"behaviors":[32769],"capabilities":["headend"],"module":%q,"saved_at":"2026-01-01T00:00:00Z"}`,
 		name, moduleFile)
 	if err := os.WriteFile(filepath.Join(store.Dir(), name+".json"), []byte(body), 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
@@ -718,7 +718,7 @@ func TestUnloadableManifestCarriesItsScope(t *testing.T) {
 	})
 	if err := store.Save(Registration{
 		Name: "declare", Module: declareModule(t),
-		Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: scope,
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: scope,
 	}); err != nil {
 		t.Fatalf("save: %v", err)
 	}

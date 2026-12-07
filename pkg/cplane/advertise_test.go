@@ -270,13 +270,13 @@ func TestAdvertiseSetCarriesTheBehaviorCodepoint(t *testing.T) {
 	adv := &fakeAdvertiser{}
 	set := NewAdvertiseSet(adv, NewLeases())
 	route := vpnRoute("10.0.1.0/24", "fd00:2::1")
-	route.EndpointBehavior = 0xFE01
+	route.EndpointBehavior = 0x8001
 	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{route}, unlimited); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	adv.mu.Lock()
 	defer adv.mu.Unlock()
-	if len(adv.advertise) != 1 || adv.advertise[0].EndpointBehavior != 0xFE01 {
+	if len(adv.advertise) != 1 || adv.advertise[0].EndpointBehavior != 0x8001 {
 		t.Fatalf("advertised %+v, want the plugin's codepoint", adv.advertise)
 	}
 }
@@ -287,7 +287,7 @@ func TestDecodeAdvertisedRoute(t *testing.T) {
 		Vrf:              testVRF,
 		Prefix:           "10.0.0.0/24",
 		Srv6Sid:          "fd00:2::100",
-		EndpointBehavior: 0xFE01,
+		EndpointBehavior: 0x8001,
 		NextHop:          "2001:db8::1",
 	})
 	if err != nil {
@@ -296,8 +296,8 @@ func TestDecodeAdvertisedRoute(t *testing.T) {
 	if got.Family != bgp.FamilyVPNv4 || got.VRF != testVRF || got.Prefix != "10.0.0.0/24" {
 		t.Fatalf("decoded %+v", got)
 	}
-	if got.EndpointBehavior != 0xFE01 {
-		t.Errorf("behavior = %#x, want 0xFE01", got.EndpointBehavior)
+	if got.EndpointBehavior != 0x8001 {
+		t.Errorf("behavior = %#x, want 0x8001", got.EndpointBehavior)
 	}
 	// The route distinguisher and the route targets are the host's to
 	// derive, so decoding leaves them empty rather than carrying anything
@@ -399,7 +399,7 @@ func TestPrefixIsNormalizedBeforeLeasing(t *testing.T) {
 // codepoint the plugin asked for.
 func TestBehaviorWithoutSIDIsRefused(t *testing.T) {
 	r := vpnRoute("10.0.1.0/24", "")
-	r.EndpointBehavior = 0xFE01
+	r.EndpointBehavior = 0x8001
 	_, err := normalizeAdvertised(r)
 	if err == nil {
 		t.Fatal("a behavior with no SID to carry it was accepted")

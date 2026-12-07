@@ -24,7 +24,7 @@ func TestUnregisterUnrestoredDoesNotReplayPrivateBehavior(t *testing.T) {
 			return
 		}
 		installed[event.VPN.Prefix] = true
-		if event.EndpointBehavior == 0xFE01 {
+		if event.EndpointBehavior == 0x8001 {
 			privateInstalls++
 		}
 	}); err != nil {
@@ -34,7 +34,7 @@ func TestUnregisterUnrestoredDoesNotReplayPrivateBehavior(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := newTestStore(t)
-	if err := store.Save(Registration{Name: "broken", Module: []byte("missing module"), Behaviors: []uint16{0xFE01}}); err != nil {
+	if err := store.Save(Registration{Name: "broken", Module: []byte("missing module"), Behaviors: []uint16{0x8001}}); err != nil {
 		t.Fatal(err)
 	}
 	m, err := NewManager(ManagerConfig{Source: source, Claims: claims, Store: store, Headend: newFakeHeadendOps()})
@@ -45,14 +45,14 @@ func TestUnregisterUnrestoredDoesNotReplayPrivateBehavior(t *testing.T) {
 	if err := m.Restore(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(m.Unrestored()) != 1 || !claims.IsClaimed(0xFE01) {
+	if len(m.Unrestored()) != 1 || !claims.IsClaimed(0x8001) {
 		t.Fatal("failed restore did not retain its behavior claim")
 	}
 	ordinary := bgp.RouteEvent{Family: bgp.FamilyVPNv4, Source: bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")},
 		VPN: &bgp.VPNRoute{RD: "65000:1", Prefix: "10.20.0.0/24"}, EndpointBehavior: 0x0013}
 	private := ordinary
 	private.VPN = &bgp.VPNRoute{RD: "65000:1", Prefix: "10.21.0.0/24"}
-	private.EndpointBehavior = 0xFE01
+	private.EndpointBehavior = 0x8001
 	feed.emit(ordinary)
 	feed.emit(private)
 	if !installed[ordinary.VPN.Prefix] || installed[private.VPN.Prefix] {
@@ -64,7 +64,7 @@ func TestUnregisterUnrestoredDoesNotReplayPrivateBehavior(t *testing.T) {
 	if privateInstalls != 0 || installed[private.VPN.Prefix] || !installed[ordinary.VPN.Prefix] {
 		t.Fatalf("unregister replayed a private behavior: installed=%v private_installs=%d", installed, privateInstalls)
 	}
-	if claims.IsClaimed(0xFE01) || len(m.Unrestored()) != 0 {
+	if claims.IsClaimed(0x8001) || len(m.Unrestored()) != 0 {
 		t.Fatal("unregister retained the removed registration")
 	}
 	regs, err := store.List()

@@ -43,7 +43,7 @@ func customBehaviorRoute(prefix, sid string) bgp.RouteEvent {
 	return bgp.RouteEvent{
 		Family:           bgp.FamilyVPNv4,
 		Source:           bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")},
-		EndpointBehavior: 0xFE01,
+		EndpointBehavior: 0x8001,
 		VPN:              &bgp.VPNRoute{RD: "65000:1", Prefix: prefix, SRv6SID: sid},
 	}
 }
@@ -75,7 +75,7 @@ func exampleManager(t *testing.T, receivePrefixes ...string) (*Manager, *fakeSou
 		Name:         "custom-behavior",
 		Module:       examplePlugin(t),
 		Config:       config,
-		Behaviors:    []uint16{0xFE01},
+		Behaviors:    []uint16{0x8001},
 		Capabilities: testCaps(), Scope: testScope(),
 	})); err != nil {
 		t.Fatalf("register: %v", err)
@@ -194,7 +194,7 @@ func TestExamplePluginConvergesAfterRestart(t *testing.T) {
 	if err := m.Register(context.Background(), exampleRegistration(Registration{
 		Name:         "custom-behavior",
 		Module:       examplePlugin(t),
-		Behaviors:    []uint16{0xFE01},
+		Behaviors:    []uint16{0x8001},
 		Capabilities: testCaps(), Scope: testScope(),
 	})); err != nil {
 		t.Fatalf("re-register: %v", err)
@@ -245,12 +245,12 @@ func TestExamplePluginHonoursConfiguredBehavior(t *testing.T) {
 
 	// The example's own config message, asking it to claim a different
 	// codepoint than the one it was built with.
-	config := exampleConfig(0xFE02, "", "", "", 0, "")
+	config := exampleConfig(0x8002, "", "", "", 0, "")
 	if err := m.Register(context.Background(), exampleRegistration(Registration{
 		Name:         "custom-behavior",
 		Module:       examplePlugin(t),
 		Config:       config,
-		Behaviors:    []uint16{0xFE02},
+		Behaviors:    []uint16{0x8002},
 		Capabilities: testCaps(), Scope: testScope(),
 	})); err != nil {
 		t.Fatalf("register: %v", err)
@@ -264,7 +264,7 @@ func TestExamplePluginHonoursConfiguredBehavior(t *testing.T) {
 	}
 
 	configured := customBehaviorRoute("10.0.1.0/24", "fd00:2::200")
-	configured.EndpointBehavior = 0xFE02
+	configured.EndpointBehavior = 0x8002
 	src.emit("custom-behavior", configured)
 	waitDelivered(t, m, "custom-behavior")
 	if ops.countV4() != 1 {
@@ -328,8 +328,8 @@ func TestExamplePluginCompletesTheLoop(t *testing.T) {
 	if err := m.Register(context.Background(), exampleRegistration(Registration{
 		Name:         "custom-behavior",
 		Module:       examplePlugin(t),
-		Config:       exampleConfig(0xFE01, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
-		Behaviors:    []uint16{0xFE01},
+		Config:       exampleConfig(0x8001, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
+		Behaviors:    []uint16{0x8001},
 		Capabilities: testCaps(), Scope: testScope(),
 	})); err != nil {
 		t.Fatalf("register: %v", err)
@@ -359,7 +359,7 @@ func TestExamplePluginCompletesTheLoop(t *testing.T) {
 	if got.Prefix != "10.7.0.0/24" || got.RD != testRD {
 		t.Errorf("advertised %+v, want the configured prefix and the VRF's RD", got)
 	}
-	if got.EndpointBehavior != 0xFE01 {
+	if got.EndpointBehavior != 0x8001 {
 		t.Errorf("advertised behavior = %#x, want the plugin's own", got.EndpointBehavior)
 	}
 	if got.SRv6SID == "" {
@@ -412,8 +412,8 @@ func TestExamplePluginUnregisterRetractsEverything(t *testing.T) {
 	if err := m.Register(context.Background(), exampleRegistration(Registration{
 		Name:         "custom-behavior",
 		Module:       examplePlugin(t),
-		Config:       exampleConfig(0xFE01, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
-		Behaviors:    []uint16{0xFE01},
+		Config:       exampleConfig(0x8001, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
+		Behaviors:    []uint16{0x8001},
 		Capabilities: testCaps(), Scope: testScope(),
 	})); err != nil {
 		t.Fatalf("register: %v", err)
@@ -507,7 +507,7 @@ func TestExamplePluginDisablingSendingRetractsPreviousOwnerState(t *testing.T) {
 		wantSIDs int
 	}{
 		{"receive only", nil, 0},
-		{"keep SID without advertising", exampleConfig(0xFE01, "main", "", "", 33, ""), 1},
+		{"keep SID without advertising", exampleConfig(0x8001, "main", "", "", 33, ""), 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			sids, adv := newFakeSIDOps(), &fakeAdvertiser{}
@@ -522,8 +522,8 @@ func TestExamplePluginDisablingSendingRetractsPreviousOwnerState(t *testing.T) {
 			defer m.Close(context.Background())
 			reg := exampleRegistration(Registration{
 				Name: "custom-behavior", Module: examplePlugin(t),
-				Config:    exampleConfig(0xFE01, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
-				Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: testScope(),
+				Config:    exampleConfig(0x8001, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
+				Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(),
 			})
 			if err := m.Register(context.Background(), reg); err != nil {
 				t.Fatal(err)
@@ -575,7 +575,7 @@ func TestExamplePluginRetriesDroppedSIDNotification(t *testing.T) {
 	}
 	inst, err := exampleInstantiate(context.Background(), wasm.Config{
 		Name: "custom-behavior", Module: examplePlugin(t), Ops: ops, Capabilities: testCaps(),
-		ConfigBlob: exampleConfig(0xFE01, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
+		ConfigBlob: exampleConfig(0x8001, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -645,8 +645,8 @@ func TestExamplePluginCapabilityReductionPrunesStateWithinUnchangedScope(t *test
 			defer m.Close(context.Background())
 			reg := exampleRegistration(Registration{
 				Name: "custom-behavior", Module: examplePlugin(t),
-				Config:    exampleConfig(0xFE01, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
-				Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: testScope(),
+				Config:    exampleConfig(0x8001, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
+				Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(),
 			})
 			if err := m.Register(context.Background(), reg); err != nil {
 				t.Fatal(err)

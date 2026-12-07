@@ -10,7 +10,7 @@ import (
 func TestRetractionClearsBuiltinStateWithoutDeliveryHistory(t *testing.T) {
 	for _, observed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "independent-replay", true: "reserved-before-start"}[observed], func(t *testing.T) {
-			route := vpnEvent("65000:1", "10.0.0.0/24", 0xFE01)
+			route := vpnEvent("65000:1", "10.0.0.0/24", 0x8001)
 			src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{bgp.FamilyVPNv4: {route}}}
 			d := claimedDemux(t, src)
 			// The applier inherited this entry from another process or replay.
@@ -57,7 +57,7 @@ func TestLedgerOnlyClaimedWithdrawDoesNotReachNewBuiltin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Stop()
-	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0xFE01))
+	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x8001))
 	var got collector
 	if _, err := d.RegisterBuiltin("late-applier", nil, got.handle); err != nil {
 		t.Fatal(err)
@@ -83,7 +83,7 @@ func TestClaimedUpdateRetractsBuiltinState(t *testing.T) {
 	if !installed {
 		t.Fatal("ordinary route was not delivered")
 	}
-	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0xFE01))
+	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x8001))
 	if installed {
 		t.Fatal("claimed UPDATE left built-in state installed")
 	}
@@ -117,7 +117,7 @@ func TestMixedPathsWithholdTheForwardingPrefix(t *testing.T) {
 			if len(installed) != 1 {
 				t.Fatal("ordinary path was not installed")
 			}
-			src.emit(vpnEventFrom("192.0.2.2", rd, "10.0.0.0/24", 0xFE01))
+			src.emit(vpnEventFrom("192.0.2.2", rd, "10.0.0.0/24", 0x8001))
 			if len(installed) != 0 {
 				t.Fatal("ordinary path was not retracted")
 			}
@@ -154,7 +154,7 @@ func TestClaimedUpdateRetractsUntrackedState(t *testing.T) {
 	if !installed {
 		t.Fatal("independent replay did not install the route")
 	}
-	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0xFE01))
+	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x8001))
 	if installed {
 		t.Fatal("claimed UPDATE left the independently replayed route installed")
 	}
@@ -185,7 +185,7 @@ func TestReplayBuiltinSharesSiblingPathsWithLiveDelivery(t *testing.T) {
 	if len(installed) != 1 {
 		t.Fatal("replay did not install the ordinary path")
 	}
-	src.emit(vpnEventFrom("192.0.2.2", "65000:2", "10.0.0.0/24", 0xFE01))
+	src.emit(vpnEventFrom("192.0.2.2", "65000:2", "10.0.0.0/24", 0x8001))
 	if len(installed) != 0 {
 		t.Fatal("claimed sibling left the replayed ordinary path installed")
 	}
@@ -243,7 +243,7 @@ type interleavedLister struct {
 }
 
 func TestRetractionScanKeepsUnchangedClaimedSibling(t *testing.T) {
-	claimed := vpnEvent("65000:1", "10.0.0.0/24", 0xFE01)
+	claimed := vpnEvent("65000:1", "10.0.0.0/24", 0x8001)
 	ordinary := vpnEventFrom("192.0.2.2", "65000:2", "10.0.0.0/24", 0x0013)
 	src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{bgp.FamilyVPNv4: {claimed}}}
 	d := claimedDemux(t, src)
@@ -285,7 +285,7 @@ func (s *interleavedLister) ListRoutes(family bgp.Family, handler bgp.RouteHandl
 func TestRetractionScanCannotOverwriteLiveChanges(t *testing.T) {
 	for _, withdraw := range []bool{false, true} {
 		t.Run(map[bool]string{false: "update", true: "withdraw"}[withdraw], func(t *testing.T) {
-			route := vpnEvent("65000:1", "10.0.0.0/24", 0xFE01)
+			route := vpnEvent("65000:1", "10.0.0.0/24", 0x8001)
 			src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{bgp.FamilyVPNv4: {route}}}
 			lister := &interleavedLister{fakeSource: src}
 			d := claimedDemux(t, src)

@@ -21,7 +21,7 @@ func TestEndpointEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(config.AuxRaw, want) || config.Prefix != "10.7.0.0/24" || config.Behavior != 0xfe01 {
+	if !bytes.Equal(config.AuxRaw, want) || config.Prefix != "10.7.0.0/24" || config.Behavior != 0x8001 {
 		t.Fatalf("incorrect normalization or encoding: %+v %x", config, config.AuxRaw)
 	}
 	for _, value := range []string{"::/0", "2001:db8::1/128"} {
@@ -91,11 +91,11 @@ func TestConfigurationRejectedBeforeDeclarations(t *testing.T) {
 }
 
 func TestReceiverConfiguration(t *testing.T) {
-	config, err := decodeConfig([]byte(`{"schema_version":1,"routing":{"behavior":65025,"headend_prefixes":["10.7.1.2/16"]}}`), cplane.Grants{})
+	config, err := decodeConfig([]byte(`{"schema_version":1,"routing":{"behavior":32769,"headend_prefixes":["10.7.1.2/16"]}}`), cplane.Grants{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.Behavior != 65025 || len(config.AuxRaw) != 0 || len(config.HeadendPrefixes) != 1 || config.HeadendPrefixes[0].String() != "10.7.0.0/16" {
+	if config.Behavior != 32769 || len(config.AuxRaw) != 0 || len(config.HeadendPrefixes) != 1 || config.HeadendPrefixes[0].String() != "10.7.0.0/16" {
 		t.Fatalf("receiver config changed: %+v", config)
 	}
 }
@@ -103,13 +103,13 @@ func TestReceiverConfiguration(t *testing.T) {
 // The routing object takes the same grant defaults as customcontroller; the
 // endpoint policy and decap VRF stay plugin choices.
 func TestSenderConfigurationFromGrants(t *testing.T) {
-	grants := cplane.Grants{Behaviors: []uint32{0xfe02}, Locators: []string{"main"}, VRFs: []string{"blue"},
+	grants := cplane.Grants{Behaviors: []uint32{0x8002}, Locators: []string{"main"}, VRFs: []string{"blue"},
 		EndpointSlots: []uint32{32}, HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
 	config, err := decodeConfig([]byte(`{"schema_version":1,"routing":{"decap_vrf":"blue","prefix":"10.7.0.0/24","next_hop":"2001:db8::1"},"endpoint":{"allowed_underlay_prefix":"2001:db8:ff::/64"}}`), grants)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.Behavior != 0xfe02 || config.Locator != "main" || config.Slot != 32 || config.VRF != "blue" || len(config.AuxRaw) != 32 ||
+	if config.Behavior != 0x8002 || config.Locator != "main" || config.Slot != 32 || config.VRF != "blue" || len(config.AuxRaw) != 32 ||
 		len(config.HeadendPrefixes) != 1 || config.HeadendPrefixes[0].String() != "10.0.0.0/8" {
 		t.Fatalf("grant defaults not applied: %+v", config)
 	}

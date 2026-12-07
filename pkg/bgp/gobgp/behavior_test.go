@@ -56,11 +56,21 @@ func TestBuiltinEndpointBehaviorsCoverWhatVinberoImplements(t *testing.T) {
 		t.Error("codepoint 0 is in the list; it means \"no behavior\" and is refused separately")
 	}
 
-	// The private range an operator picks from must stay claimable, or the
-	// mechanism this list guards has nothing left to offer.
+	// IANA Private Use (0x8000-0x87FF) is the range an operator picks from;
+	// it must stay claimable, or the mechanism this list guards has nothing
+	// left to offer.
+	for _, cp := range []uint16{0x8000, 0x8001, 0x87FF} {
+		if _, ok := got[cp]; ok {
+			t.Errorf("%#x is reserved as built-in, but it is in the Private Use range operators claim from", cp)
+		}
+	}
+	// IANA Reserved (0x8800-0xFFFE) and Opaque (0xFFFF) values are not
+	// private. They remain claimable only because the claim rule is a
+	// deny-list (0, built-ins, duplicates) and vinbero implements nothing
+	// there.
 	for _, cp := range []uint16{0xFE01, 0xFEFF, 0xFFFF} {
 		if _, ok := got[cp]; ok {
-			t.Errorf("%#x is reserved as built-in, but it is in the range operators claim from", cp)
+			t.Errorf("%#x is reserved as built-in, but vinbero implements no behavior there", cp)
 		}
 	}
 }
@@ -100,13 +110,13 @@ func TestBuiltinEndpointBehaviorsReserveStandardAssignments(t *testing.T) {
 			if r.IsClaimed(cp) {
 				t.Fatal("rejected standard behavior became claimed")
 			}
-			if err := r.Claim("custom", []uint16{0xFE01}); err != nil {
+			if err := r.Claim("custom", []uint16{0x8001}); err != nil {
 				t.Fatal(err)
 			}
 			if err := r.Replace("custom", []uint16{cp}); !errors.Is(err, demux.ErrUnclaimable) {
 				t.Fatalf("Replace(%#x) = %v; want ErrUnclaimable", cp, err)
 			}
-			if !r.IsClaimed(0xFE01) || r.IsClaimed(cp) {
+			if !r.IsClaimed(0x8001) || r.IsClaimed(cp) {
 				t.Fatal("rejected replacement changed claims")
 			}
 		})
@@ -116,6 +126,9 @@ func TestBuiltinEndpointBehaviorsReserveStandardAssignments(t *testing.T) {
 func TestBuiltinEndpointBehaviorsKeepCustomClaims(t *testing.T) {
 	// Preserve existing custom claims, including draft-only assignments and
 	// unassigned holes between RFC assignments. This is not an IANA policy gate.
+	// 0x8000 and 0x87FF bound IANA Private Use. 0xFE01 and 0xFEFF are IANA
+	// Reserved and 0xFFFF is Opaque: none of them is private, and they remain
+	// claimable only because the rule is a deny-list (0, built-ins, duplicates).
 	for _, cp := range []uint16{
 		0x000D, 0x001A, 0x002A, 0x0033, 0x003C, 0x0044, 0x0049, 0x004A,
 		0x004F, 0x0053, 0x0062, 0x0063, 0x0064, 0x0071, 0x007D, 0x007E,

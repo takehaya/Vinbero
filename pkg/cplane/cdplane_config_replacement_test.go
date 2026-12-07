@@ -22,7 +22,7 @@ func TestCDplaneMalformedConfigPreservesRunningInstance(t *testing.T) {
 		t.Run(backend, func(t *testing.T) {
 			ctx := context.Background()
 			reg := Registration{Name: "custom-cdplane-behavior", Backend: backend,
-				Behaviors: []uint16{0xFE01}, Capabilities: testCaps(), Scope: testScope()}
+				Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope()}
 			if backend == BackendNative {
 				reg.NativeID, reg.NativeVersion = native.CustomCDplaneBehavior, native.ImplementationVersion
 			} else {
@@ -123,7 +123,7 @@ func TestCDplaneMalformedConfigPreservesRunningInstance(t *testing.T) {
 				append(append([]byte(nil), reg.Config...), []byte(` {}`)...),
 			} {
 				bad := reg
-				bad.Config, bad.Behaviors = invalid, []uint16{0xFE02}
+				bad.Config, bad.Behaviors = invalid, []uint16{0x8002}
 				if err := m.Register(ctx, bad); err == nil {
 					t.Fatalf("accepted invalid JSON: %s", invalid)
 				}

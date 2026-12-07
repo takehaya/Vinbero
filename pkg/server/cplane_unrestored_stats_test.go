@@ -12,7 +12,7 @@ import (
 type unrestoredStatsManager struct{ fakeCplane }
 
 func (*unrestoredStatsManager) Unrestored() []cplane.UnrestoredPlugin {
-	return []cplane.UnrestoredPlugin{{Name: "broken", Reason: "module missing", Behaviors: []uint16{0xfe01}}}
+	return []cplane.UnrestoredPlugin{{Name: "broken", Reason: "module missing", Behaviors: []uint16{0x8001}}}
 }
 func TestNamedUnrestoredStats(t *testing.T) {
 	s := &PluginServer{cplane: &unrestoredStatsManager{}}

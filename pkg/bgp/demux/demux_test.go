@@ -277,7 +277,7 @@ func TestStartFailurePermitsRetry(t *testing.T) {
 func TestClaimingRetractsRoutesTheBuiltinsAlreadyTook(t *testing.T) {
 	src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{}}
 	claimed := peerEvent(bgp.FamilyVPNv4, "192.0.2.1")
-	claimed.EndpointBehavior = 0xFE01
+	claimed.EndpointBehavior = 0x8001
 	claimed.VPN = &bgp.VPNRoute{RD: "65000:1", Prefix: "10.2.0.0/24"}
 	ordinary := peerEvent(bgp.FamilyVPNv4, "192.0.2.1")
 	ordinary.EndpointBehavior = 0x0013 // End.DT4
@@ -307,7 +307,7 @@ func TestClaimingRetractsRoutesTheBuiltinsAlreadyTook(t *testing.T) {
 		t.Fatalf("the applier saw %d routes before any claim, want both", got)
 	}
 
-	if err := claims.Claim("custom", []uint16{0xFE01}); err != nil {
+	if err := claims.Claim("custom", []uint16{0x8001}); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
 	d.RetractClaimedFromBuiltins()
@@ -331,7 +331,7 @@ func TestClaimingRetractsRoutesTheBuiltinsAlreadyTook(t *testing.T) {
 func TestRetractingDoesNotRecordPathsInTheLedger(t *testing.T) {
 	src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{}}
 	claimed := peerEvent(bgp.FamilyVPNv4, "192.0.2.1")
-	claimed.EndpointBehavior = 0xFE01
+	claimed.EndpointBehavior = 0x8001
 	claimed.VPN = &bgp.VPNRoute{RD: "65000:1", Prefix: "10.2.0.0/24"}
 	src.rib[bgp.FamilyVPNv4] = []bgp.RouteEvent{claimed}
 
@@ -347,7 +347,7 @@ func TestRetractingDoesNotRecordPathsInTheLedger(t *testing.T) {
 	}
 	defer d.Stop()
 
-	if err := claims.Claim("custom", []uint16{0xFE01}); err != nil {
+	if err := claims.Claim("custom", []uint16{0x8001}); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
 	d.RetractClaimedFromBuiltins()

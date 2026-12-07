@@ -25,7 +25,7 @@ func TestPluginSurvivesSustainedChurn(t *testing.T) {
 		if _, err := h.Route(&v1.PluginRoute{
 			Family:           "vpnv4",
 			Peer:             "192.0.2.1",
-			EndpointBehavior: 0xFE01,
+			EndpointBehavior: 0x8001,
 			Rd:               "65000:1",
 			Prefix:           prefix,
 			Srv6Sid:          "fd00:2::100",

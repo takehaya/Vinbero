@@ -28,7 +28,7 @@ func claimedDemux(t *testing.T, src *fakeSource) *Demux {
 	t.Helper()
 	d := New(src, src, nil)
 	claims := NewClaimRegistry(reservedForTest)
-	if err := claims.Claim("acl-prefix", []uint16{0xFE01}); err != nil {
+	if err := claims.Claim("acl-prefix", []uint16{0x8001}); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
 	d.SetClaimRegistry(claims)
@@ -51,7 +51,7 @@ func TestWithdrawOfClaimedRouteWithheldFromBuiltin(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 
-	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0xFE01))
+	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x8001))
 	src.emit(vpnWithdraw("65000:1", "10.0.0.0/24"))
 
 	if builtin.len() != 1 || !builtin.got[0].IsWithdraw {
@@ -90,7 +90,7 @@ func TestLedgerReleasesOnWithdraw(t *testing.T) {
 	if err := d.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0xFE01))
+	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x8001))
 	if got := d.ledger.size(); got != 1 {
 		t.Fatalf("ledger holds %d entries after an advertise, want 1", got)
 	}
@@ -113,7 +113,7 @@ func TestReadvertiseUnderUnclaimedBehaviorClearsTheRecord(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 
-	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0xFE01)) // claimed
+	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x8001)) // claimed
 	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x0013)) // now End.DT4
 	src.emit(vpnWithdraw("65000:1", "10.0.0.0/24"))      // must follow the second
 	if builtin.len() != 3 || !builtin.got[0].IsWithdraw || builtin.got[1].IsWithdraw || !builtin.got[2].IsWithdraw {
@@ -137,7 +137,7 @@ func TestLedgerDistinguishesNLRIs(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 
-	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0xFE01)) // claimed
+	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x8001)) // claimed
 	src.emit(vpnEvent("65000:1", "10.0.1.0/24", 0x0013)) // ordinary
 	src.emit(vpnWithdraw("65000:1", "10.0.1.0/24"))      // ordinary, must be delivered
 	src.emit(vpnWithdraw("65000:1", "10.0.0.0/24"))      // claimed, must be withheld
@@ -154,7 +154,7 @@ func TestLedgerDistinguishesNLRIs(t *testing.T) {
 
 // The same RD and prefix under different families are different NLRIs.
 func TestNLRIKeyDistinguishesFamilies(t *testing.T) {
-	v4 := vpnEvent("65000:1", "10.0.0.0/24", 0xFE01)
+	v4 := vpnEvent("65000:1", "10.0.0.0/24", 0x8001)
 	v6 := v4
 	v6.Family = bgp.FamilyVPNv6
 	v6.VPN = &bgp.VPNRoute{Family: bgp.FamilyVPNv6, RD: "65000:1", Prefix: "10.0.0.0/24"}
@@ -176,7 +176,7 @@ func TestNLRIKeyEmptyForUndecodedEvent(t *testing.T) {
 // up exactly the routes dispatch withheld from it.
 func TestReplayBuiltinFiltersClaimed(t *testing.T) {
 	src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{bgp.FamilyVPNv4: {
-		vpnEvent("65000:1", "10.0.0.0/24", 0xFE01),
+		vpnEvent("65000:1", "10.0.0.0/24", 0x8001),
 		vpnEvent("65000:1", "10.0.1.0/24", 0x0013),
 		localEvent(bgp.FamilyVPNv4),
 	}}}
@@ -208,7 +208,7 @@ func TestReplayBuiltinNilSafe(t *testing.T) {
 // refuse a claim rather than panic on the nil receiver.
 func TestNilRegistryMutatorsAreSafe(t *testing.T) {
 	var r *ClaimRegistry
-	if err := r.Claim("acl-prefix", []uint16{0xFE01}); err == nil {
+	if err := r.Claim("acl-prefix", []uint16{0x8001}); err == nil {
 		t.Fatal("claiming against a nil registry should fail")
 	}
 	r.Release("acl-prefix") // must not panic
@@ -252,8 +252,8 @@ func TestLedgerTracksEachPathSeparately(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 
-	src.emit(vpnEventFrom("192.0.2.1", "65000:1", "10.0.0.0/24", 0xFE01))
-	src.emit(vpnEventFrom("192.0.2.2", "65000:1", "10.0.0.0/24", 0xFE01))
+	src.emit(vpnEventFrom("192.0.2.1", "65000:1", "10.0.0.0/24", 0x8001))
+	src.emit(vpnEventFrom("192.0.2.2", "65000:1", "10.0.0.0/24", 0x8001))
 	// One NLRI, so one ledger key, holding two paths.
 	if got := d.ledger.size(); got != 1 {
 		t.Fatalf("ledger holds %d NLRIs, want 1", got)
