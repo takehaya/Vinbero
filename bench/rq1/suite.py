@@ -364,7 +364,7 @@ def parse_builds(args, modes, ladder):
         return None
     if not ladder:
         raise ValueError('daemon builds can be compared on the update ladder only')
-    base = args.build_name or 'current'
+    base = 'current' if args.build_name is None else args.build_name
     if not BUILD_NAME.fullmatch(base):
         raise ValueError('a build name is a lowercase letter followed by up to 15 of [a-z0-9_]')
     extra = {}

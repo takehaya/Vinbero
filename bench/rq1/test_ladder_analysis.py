@@ -217,6 +217,7 @@ class BuildTests(unittest.TestCase):
                                  (['--build', f'after={exe}', '--build-modes', 'relay'], 'distinct selected modes'),
                                  (['--build', f'after={exe}', '--build-modes', ''], 'distinct selected modes'),
                                  (['--build', f'after={exe}', '--build-name', 'Before'], 'lowercase letter'),
+                                 (['--build', f'after={exe}', '--build-name', ''], 'lowercase letter'),
                                  (['--build-modes', 'builtin'], 'need --build'), (['--build-name', 'before'], 'need --build')):
                 with self.assertRaisesRegex(ValueError, message, msg=bad):
                     suite.parse_builds(parse(['--smoke'] + bad), ('builtin',), ladder)
