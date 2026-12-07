@@ -30,8 +30,9 @@ The host grants only routes carrying RT `65000:7` to the `mobile` context in thi
 Adjust the policy to your deployment before registration.
 
 `config.json` supplies an explicit IPv6 outer source and SID argument offset in bytes.
-The default offset of 7 expects the ISD service SID's locator and function to occupy 56 bits, leaving at least 72 argument bits.
-The GTP4 downlink builder checks that structure, embeds the gNB IPv4 address, QFI, and TEID, and uses RQI 0.
+The default offset of 7 expects the ISD service SID's locator and function to occupy 56 bits, leaving 72 bits for the arguments.
+The GTP4 downlink builder checks this against the ISD's SID Structure with `mup.ArgsOffset`: block, node and function must end at the configured byte, with a non-zero function length and no transposition, and the argument length must be at least 72 bits, or 0 when the gateway does not signal it.
+It then embeds the gNB IPv4 address, QFI, and TEID, and uses RQI 0.
 The example does not derive its outer source from another session route.
 
 ## Enable forwarding
