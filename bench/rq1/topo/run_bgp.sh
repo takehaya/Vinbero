@@ -335,6 +335,8 @@ not_ready() {
     ip netns exec "$ns_rt" python3 "$SCRIPT_DIR/check.py" not-ready --mode "$MODE" --readiness "$trial_dir/readiness.log" \
         --daemon-log "$trial_dir/daemon.log" --daemon-pid "$daemon_pid" ${relay_pid:+--relay-pid "$relay_pid"} \
         --load-rate "${LOAD_RATE:-0}" --load-burst "${LOAD_BURST:-0}" --prefixes "$LOAD_PREFIXES" --out "$trial_dir/not-ready.json"
+    # Still waiting at its start barrier: the generator was healthy throughout.
+    kill -0 "$load_pid" || { echo "the load generator exited while the arm was not ready" >&2; return 1; }
     cleanup_trial
     python3 "$SCRIPT_DIR/check.py" ladder --trial "$trial_dir" --out "$trial_dir/verdict.json" \
         --row 8 --trial-number "$trial" --mode "$MODE"
@@ -368,9 +370,14 @@ ladder_trial() {
         -log "$trial_dir/events.jsonl" -expected "$trial_dir/expected.json" -stop-file "$trial_dir/stop-load" \
         -ready-timeout 180s -hold 300s > "$trial_dir/loadgen.log" 2>&1 &
     load_pid=$!; pids+=("$load_pid")
-    if ! check "${wait_flags[@]}" --timeout 120 --out "$trial_dir/initial.json" 2> "$trial_dir/readiness.log"; then
+    local ready=0
+    check "${wait_flags[@]}" --timeout 120 --out "$trial_dir/initial.json" 2> "$trial_dir/readiness.log" || ready=$?
+    if (( ready == 3 )); then
         not_ready
         return
+    elif (( ready != 0 )); then
+        cat "$trial_dir/readiness.log" >&2
+        return "$ready"
     fi
     local targets=(daemon="$daemon_pid")
     [[ -z "$relay_pid" ]] || targets+=(relay="$relay_pid")

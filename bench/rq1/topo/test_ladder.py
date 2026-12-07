@@ -184,6 +184,18 @@ class VerdictTests(unittest.TestCase):
 
 
 class NotReadyTests(unittest.TestCase):
+    def test_readiness_timeout_has_its_own_status(self):
+        import subprocess, sys
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'initial.json'
+            result = subprocess.run([sys.executable, check.__file__, 'wait', '--rpc', '127.0.0.1:9', '--mode', 'builtin',
+                                     '--timeout', '0.3', '--out', str(out)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, check.NOT_READY_EXIT)
+            self.assertIn('readiness failed:', result.stderr)
+            bad = subprocess.run([sys.executable, check.__file__, 'wait', '--mode', 'nonsense', '--out', str(out)],
+                                 capture_output=True, text=True)
+            self.assertNotIn(bad.returncode, (0, check.NOT_READY_EXIT))
+
     def test_arm_that_never_got_ready_is_a_failing_cell(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

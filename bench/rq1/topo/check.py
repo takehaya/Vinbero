@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import statistics
 import subprocess
+import sys
 import time
 import urllib.request
 
@@ -21,6 +22,8 @@ except ImportError:  # imported as topo.check by analysis.py
 PREFIX = "10.0.2.0/24"
 PLUGIN = "rq1-receiver"
 IDLE_PREFIX = "10.0.254.0/24"
+# check.py wait exits with this status when the state never became ready.
+NOT_READY_EXIT = 3
 # Load prefixes of the update ladder; the sentinel keeps PREFIX.
 LOAD_SCOPE = "10.1.0.0/16"
 SID_A, SID_B = "fd00:a::100", "fd00:b::100"
@@ -645,7 +648,10 @@ def run_wait(args):
         except (AssertionError, OSError, ValueError, KeyError) as error:
             last_error = str(error)
             time.sleep(0.2)
-    raise SystemExit(f"readiness failed: {last_error}")
+    print(f"readiness failed: {last_error}", file=sys.stderr)
+    # A distinct status: the state was observed and never became ready, as
+    # opposed to this check failing for its own reasons.
+    raise SystemExit(NOT_READY_EXIT)
 
 
 def run_final(args):
