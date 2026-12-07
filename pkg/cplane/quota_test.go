@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -250,5 +251,130 @@ func TestTransactionMemoryIsCapped(t *testing.T) {
 	}
 	if got := accepted * len(chunk); got > 4096+len(chunk) {
 		t.Errorf("accepted %d bytes against a 4096 byte budget", got)
+	}
+}
+
+// A desired set is declared in one transaction, so a transaction carries as
+// many entries as the quota it is charged against; a composition carries
+// forwarding entries and advertisements together. The limit stays finite
+// for an unbounded quota, since a few wire bytes decode into a much larger
+// message and the byte limit alone does not bound memory.
+func TestTransactionEntryLimitFollowsTheQuotas(t *testing.T) {
+	headend := v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4
+	composition := v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
+	sids := v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID
+	defaults := Quotas{}.withDefaults()
+	for _, tc := range []struct {
+		q    Quotas
+		kind v1.PluginApplyKind
+		want int
+	}{
+		{defaults, headend, 4096},
+		{defaults, composition, 8192},
+		{defaults, sids, 4096},
+		{Quotas{MaxHeadendEntries: 16384}.withDefaults(), headend, 16384},
+		{Quotas{MaxHeadendEntries: 16384}.withDefaults(), composition, 16384 + 4096},
+		{Quotas{MaxHeadendEntries: 10, MaxAdvertisedRoutes: 10, MaxLocalSIDs: 10}, composition, 4096},
+		// An unbounded quota allows what the largest finite one does.
+		{Quotas{MaxLocalSIDs: -1}.withDefaults(), headend, 4096},
+		{Quotas{MaxHeadendEntries: -1}.withDefaults(), headend, 131072},
+		{Quotas{MaxHeadendEntries: -1, MaxAdvertisedRoutes: -1}, composition, 131072},
+		{Quotas{MaxHeadendEntries: math.MaxInt, MaxAdvertisedRoutes: math.MaxInt}, composition, 131072},
+	} {
+		if got := transactionEntryLimit(tc.q, tc.kind); got != tc.want {
+			t.Errorf("quotas %+v, kind %v: limit %d, want %d", tc.q, tc.kind, got, tc.want)
+		}
+	}
+}
+
+// A raised quota is not cut back by the transaction's own entry limit.
+func TestTransactionCarriesWhatTheQuotaAllows(t *testing.T) {
+	entries := make([]*v1.PluginHeadendEntry, 15000)
+	for i := range entries {
+		entries[i] = &v1.PluginHeadendEntry{TriggerPrefix: fmt.Sprintf("10.1.%d.%d/32", i/256, i%256), Segments: []string{"fd00:2::1"}}
+	}
+	chunk, err := proto.Marshal(&v1.PluginApplyChunk{HeadendEntries: entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		quota int
+		fits  bool
+	}{{0, false}, {16384, true}, {-1, true}, {1 << 30, true}} {
+		ops, err := NewPluginOps(PluginOpsConfig{
+			Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(),
+			Capabilities: testCaps(), Guard: testGuard(), EncapSource: testEncapSource,
+			Quotas: Quotas{MaxHeadendEntries: tc.quota},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ops.Publish(); err != nil {
+			t.Fatal(err)
+		}
+		gen, err := ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = ops.ApplyPut(gen, chunk)
+		if tc.fits && err != nil {
+			t.Fatalf("quota %d: a 15,000-entry set was refused: %v", tc.quota, err)
+		}
+		if !tc.fits && (err == nil || !strings.Contains(err.Error(), "limit 4096")) {
+			t.Fatalf("quota %d: put = %v, want the default 4,096-entry transaction limit", tc.quota, err)
+		}
+	}
+}
+
+// The per-kind limit is what the put path enforces, for every kind: a
+// composition counts forwarding entries and advertisements against the two
+// quotas added, and a local-SID set against the default floor.
+func TestPutEnforcesTheLimitOfItsKind(t *testing.T) {
+	p, _ := compositionOps(t)
+	uplinks := make([]*v1.PluginMupUplink, 8193)
+	for i := range uplinks {
+		uplinks[i] = &v1.PluginMupUplink{Context: "mobile"}
+	}
+	chunk, err := proto.Marshal(&v1.PluginApplyChunk{DesiredRevision: 1, MupUplinks: uplinks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := p.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ApplyPut(g, chunk); err == nil || !strings.Contains(err.Error(), "limit 8192") {
+		t.Fatalf("composition put of 8,193 entries = %v, want the 8,192-entry composition limit", err)
+	}
+	p.ApplyAbort(g)
+}
+
+// A positive MaxEntriesPerTransaction overrides the derived limit.
+func TestTransactionEntryOverrideRefuses(t *testing.T) {
+	ops, err := NewPluginOps(PluginOpsConfig{
+		Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(),
+		Capabilities: testCaps(), Guard: testGuard(), EncapSource: testEncapSource,
+		MaxEntriesPerTransaction: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	gen, err := ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk, err := proto.Marshal(&v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{
+		{TriggerPrefix: "10.1.0.1/32", Segments: []string{"fd00:2::1"}},
+		{TriggerPrefix: "10.1.0.2/32", Segments: []string{"fd00:2::1"}},
+		{TriggerPrefix: "10.1.0.3/32", Segments: []string{"fd00:2::1"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.ApplyPut(gen, chunk); err == nil || !strings.Contains(err.Error(), "limit 2") {
+		t.Fatalf("put of 3 entries with an override of 2 = %v, want refused", err)
 	}
 }

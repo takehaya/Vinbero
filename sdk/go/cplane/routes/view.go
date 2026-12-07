@@ -9,7 +9,19 @@ import (
 	"github.com/takehaya/vinbero/sdk/go/cplane/gobgppath"
 )
 
+// Limits bound what a View retains. Zero MaxPaths takes the host's input
+// max_paths from the configure envelope, or DefaultMaxPaths when the host
+// does not say. Zero MaxBytes takes BytesPerPath for each path allowed, and
+// never less than DefaultMaxBytes.
 type Limits struct{ MaxPaths, MaxBytes int }
+
+// Defaults for a View whose limits are not given.
+const (
+	DefaultMaxPaths = 4096
+	DefaultMaxBytes = 8 << 20
+	BytesPerPath    = DefaultMaxBytes / DefaultMaxPaths
+)
+
 type Status struct {
 	Ready, Replaying bool
 	Revision         uint64
@@ -43,10 +55,13 @@ func NewView(config cplane.InputConfig, limits Limits) (*View, error) {
 		return nil, fmt.Errorf("routes: context input API v1 required")
 	}
 	if limits.MaxPaths == 0 {
-		limits.MaxPaths = 4096
+		limits.MaxPaths = DefaultMaxPaths
+		if config.MaxPaths != 0 {
+			limits.MaxPaths = int(config.MaxPaths)
+		}
 	}
 	if limits.MaxBytes == 0 {
-		limits.MaxBytes = 8 << 20
+		limits.MaxBytes = max(DefaultMaxBytes, limits.MaxPaths*BytesPerPath)
 	}
 	if limits.MaxPaths < 1 || limits.MaxBytes < 1 {
 		return nil, fmt.Errorf("routes: positive limits required")
@@ -65,6 +80,7 @@ func NewView(config cplane.InputConfig, limits Limits) (*View, error) {
 	return v, nil
 }
 func (v *View) Status() Status                     { return v.status }
+func (v *View) Limits() Limits                     { return v.limits }
 func (v *View) Allows(context, family string) bool { return v.catalog[context][family] }
 func (v *View) Len() int                           { return len(v.paths) }
 func (v *View) Range(visit func(Entry)) {

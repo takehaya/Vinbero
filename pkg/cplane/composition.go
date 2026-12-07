@@ -316,7 +316,7 @@ func (p *PluginOps) normalizeComposition(m *v1.PluginApplyChunk) (compositionDes
 	if m == nil || m.DesiredRevision == 0 {
 		return out, fmt.Errorf("nonzero desired revision required")
 	}
-	if compositionCount(m) > p.maxEntries {
+	if compositionCount(m) > p.entryLimit(v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION) {
 		return out, fmt.Errorf("composition entry limit exceeded")
 	}
 	for _, h := range m.ForwardingHeadends {

@@ -701,9 +701,23 @@ grants を誤読しても宣言が拒否されるだけで、書ける範囲は�
 guest は、`grants` を提供しない host では import の検査で起動前に拒否されます。
 
 MUP と EVPN の context input envelope には grants を入れていません。envelope が
-運ぶのは、host が経路を絞り込む context の割り当てと operator の payload です。
+運ぶのは、host が経路を絞り込む context の割り当て、host が一度に渡す path の
+上限 (input policy の `max_paths`。既定 4096、最大 65536) と operator の payload です。
 grants は context 登録の plugin も同じ関数で読めるので、envelope の形式は
 変えずに済みます。
+
+SDK の `routes.View` と `resolve.Engine` は、制限を指定しないと envelope の
+`max_paths` に合わせて保持する path の数、byte 数 (1 path あたり 2 KiB、最小 8 MiB)、
+評価の work (1 path あたり 256、最小 2^20) を決めます。MUP と EVPN の controller は
+この既定を使うので、policy の `max_paths` を上げると guest が保持できる経路も増えます。
+WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が持てる
+量の quota (`settings.cplane_plugins.quotas.max_headend_entries` など) は別の設定です。
+4096 を超える session を持つ MUP の controller には quota も上げます。1 回の宣言 (1 つの
+transaction) に入れられる entry の数は、その宣言が数えられる quota に合わせます。headend の
+宣言は headend の quota、広告と local SID はそれぞれの quota、composition は headend と広告の
+quota の合計です。下限は 4096、上限は 131072 で、無制限の quota でも 1 回の宣言はこの上限までです。
+memory 上限が path の数に足りないと、guest は入力の不足を報告する代わりに memory を使い切って
+trap し、再起動を繰り返した後に止まります。`max_paths` と memory 上限は合わせて決めます。
 
 ## claim と built-in state の関係
 
