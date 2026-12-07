@@ -429,3 +429,48 @@ func TestRouteWatcherRemovesRoutesOfADeletedLink(t *testing.T) {
 		t.Error("removed a prefix whose route is still there")
 	}
 }
+
+// A listing after a link deletion that fails is retried, so the removal is
+// not lost until the next deletion.
+func TestRouteWatcherRetriesAFailedPrune(t *testing.T) {
+	shortResubscribe(t)
+	r := func(cidr string) netlink.Route { return newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, cidr)) }
+	var mu sync.Mutex
+	table := []netlink.Route{r("10.1.0.1/32"), r("10.1.0.2/32")}
+	failNext := false
+	lists := 0
+	sink := &lockedSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.subscribe = (&fakeRouteSubs{}).subscribe
+	links := &fakeLinkSubs{}
+	w.linkSubscribe = links.subscribe
+	w.routeList = func(uint32) ([]netlink.Route, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		lists++
+		if failNext {
+			failNext = false
+			return nil, errors.New("results may be incomplete or inconsistent")
+		}
+		return slices.Clone(table), nil
+	}
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	eventually(t, "the replay at Start", func() bool { return len(sink.get()) == 2 })
+	eventually(t, "a link subscription", func() bool { _, n := links.last(); return n == 1 })
+	// Start's resync and the look of the first link subscription.
+	eventually(t, "the first listings", func() bool { mu.Lock(); defer mu.Unlock(); return lists >= 2 })
+	mu.Lock()
+	table = []netlink.Route{r("10.1.0.1/32")}
+	failNext = true
+	mu.Unlock()
+	ch, _ := links.last()
+	ch <- netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_DELLINK}}
+	del := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.2/32"), added: false}
+	eventually(t, "the removal after the retry", func() bool { return slices.Contains(sink.get(), del) })
+}

@@ -327,8 +327,10 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 		case <-again:
 			again = listing.Result(w.resync())
 		case <-w.linkGone:
+			// A failed listing is retried as a resync, whose removals
+			// cover the prune.
 			if err := w.pruneGone(); err != nil {
-				w.logger.Warn("route watcher: list the tables after a link deletion; the next deletion or resync lists them again", zap.Error(err))
+				again = listing.Result(err)
 			}
 		case update, ok := <-updates:
 			if ok {
