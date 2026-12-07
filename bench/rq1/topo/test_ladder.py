@@ -101,6 +101,22 @@ class SentinelTests(unittest.TestCase):
             self.assertIsNone(got['sentinel_latency_max_us'])
             self.assertEqual(got['sentinel_undetected'], 1)
 
+    def test_a_move_that_never_converged_is_not_credited_with_later_traffic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            # PE B receives nothing between the moves, but a probe sent after
+            # the move back to PE A still reaches PE B (the old path of move 2).
+            lines = (root / 'peb.csv').read_text().splitlines()
+            kept = [l for l in lines if l.startswith('seq') or int(l.split(',')[3]) < 1_000_000]
+            kept.append('125,1,pe-b,2155000')
+            (root / 'peb.csv').write_text('\n'.join(kept) + '\n')
+            pea = (root / 'pea.csv').read_text().splitlines()
+            (root / 'pea.csv').write_text('\n'.join(l for l in pea if not l.startswith('125,')) + '\n')
+            got = check.sentinel_metrics(root, check.read_events(root / 'events.jsonl'))
+            self.assertIsNone(got['moves'][0]['latency_us'])
+            self.assertEqual(got['moves'][1]['old_after_first_new'], 1)
+
     def test_corrupt_capture_is_an_instrument_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -135,6 +151,16 @@ class VerdictTests(unittest.TestCase):
             self.assertFalse(v['drain_applicable'])
             self.assertIsNone(v['drain_us'], 'a burst has no drain')
             self.assertNotIn('sentinel_moves', v)
+
+    def test_a_match_before_the_reference_is_invalid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ladder_trial(directory, burst=8, sentinel=False)
+            drain = json.loads((Path(directory) / 'drain.json').read_text())
+            drain['observed']['end_unix_ns'] = 900_000
+            (Path(directory) / 'drain.json').write_text(json.dumps(drain))
+            v = check.ladder_verdict(directory)
+            self.assertLess(v['burst_us'], 0)
+            self.assertEqual(v['quality_flags'], 'matched_before_reference')
 
     def test_idle_rate_and_failures_are_recorded(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -356,10 +356,10 @@ class ProbeIndex:
         lo, hi = bisect.bisect_left(self.send_times, start), bisect.bisect_left(self.send_times, until)
         return [seq for _t, seq in self.by_send[lo:hi]]
 
-    def first_arrival(self, endpoint, at, sent_floor):
+    def first_arrival(self, endpoint, at, sent_floor, sent_ceiling):
         values = self.at_endpoint.get(endpoint, [])
         for recv, sent_at in values[bisect.bisect_left(values, (at, -1)):]:
-            if sent_at >= sent_floor:
+            if sent_floor <= sent_at < sent_ceiling:
                 return recv
         return None
 
@@ -371,8 +371,9 @@ def move_metrics(index, moves, index_, arrivals, end_ns):
     until = moves[index + 1][0] if index + 1 < len(moves) else end_ns
     # The first arrival on the new path after the move. Probes sent before
     # the move but still in flight count, as in the single-move trial; a
-    # probe from before the previous move cannot belong to this transition.
-    first_new = index_.first_arrival(new, at, moves[index - 1][0] if index else 0)
+    # probe sent before the previous move, or after the next one, belongs to
+    # another transition, so a move that never converged stays undetected.
+    first_new = index_.first_arrival(new, at, moves[index - 1][0] if index else 0, until)
     window = index_.sent_between(at, until)
     lost = misdelivered = old_after = other = 0
     for seq in window:
@@ -521,6 +522,10 @@ def ladder_verdict(trial):
     verdict["drain_applicable"] = updated and not expected["burst"]
     verdict["drain_us"] = (observed - expected["last_update_start_ns"]) / 1000 if observed and verdict["drain_applicable"] else None
     verdict["burst_us"] = (observed - expected["first_update_start_ns"]) / 1000 if observed and expected["burst"] else None
+    if any(v is not None and v < 0 for v in (verdict["drain_us"], verdict["burst_us"])):
+        # The tables matched before the update they should reflect, as a burst
+        # of two rounds over the same prefixes ends where it started.
+        flags.append("matched_before_reference")
     final = json.loads((trial / "final.json").read_text())
     verdict["final_ok"] = final["final_ok"]
     verdict["final_error"] = final["error"]

@@ -347,9 +347,11 @@ def summarize(work):
 # Update ladder
 # ---------------------------------------------------------------------------
 
+# The metrics a pass rule may limit. sentinel_misdelivered (deliveries
+# while the switch is pending) and the CPU cost are reported, never judged.
 NUMERIC_LIMITS = ('sentinel_latency_max_us', 'sentinel_lost', 'old_after_first_new', 'other_endpoint',
-                  'sentinel_misdelivered', 'drain_us', 'burst_us', 'cpu_per_1k_s')
-BOOLEAN_LIMITS = ('final_ok',)
+                  'drain_us', 'burst_us')
+BOOLEAN_LIMITS = ('final_ok', 'initial_ok')
 
 
 def validate_thresholds(thresholds):

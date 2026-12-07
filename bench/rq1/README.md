@@ -259,10 +259,15 @@ row from the raw records alone:
 - `cpu_s` and `cpu_per_1k_s`: CPU seconds of the daemon and the relay from the
   load start until the drain sweep (or the end of the load window), and the
   same per 1,000 successful updates.
-- `final_ok`: the RPC state equals the generator's final state and a plugin
-  shows no restart, drop, quarantine or pending declaration.
-- `quality_flags`: `generator_skipped_slots` and the probe flags of the
-  single-move trial. A flagged cell is invalid.
+- `final_ok`: the RPC state equals the generator's final state, and a plugin
+  is alive without pending declarations. Its dropped events, restarts,
+  quarantined events and resync snapshots during the measurement are recorded
+  beside it (`plugin_dropped`, `plugin_snapshots`): a plugin that falls behind
+  drops events and recovers from a fresh snapshot, which shows in the drain.
+- `quality_flags`: `generator_skipped_slots`, `matched_before_reference` (the
+  tables matched before the update they should reflect, as with a burst of two
+  rounds over the same prefixes) and the probe flags of the single-move trial.
+  A flagged cell is invalid.
 
 An arm that cannot keep up does not fail the trial; only instrument failures
 (setup, a load generator that exits or whose call fails, inconsistent
@@ -293,11 +298,15 @@ rule; `ladder-thresholds.example.json` shows the format with example values:
 
 - `cell`: limits a valid rate cell must meet: a number is a maximum, a boolean
   must match. A metric that is missing fails, except the drain of a cell
-  without load updates.
+  without load updates. The limits may name `sentinel_latency_max_us`,
+  `sentinel_lost`, `old_after_first_new`, `other_endpoint`, `drain_us`,
+  `burst_us`, `final_ok` and `initial_ok`; `sentinel_misdelivered` and the CPU
+  cost are reported only.
 - `r_star`: R* is the highest rate R above 0 such that R and every lower rate
-  each have at least `min_valid_blocks` valid blocks of which at least
-  `min_pass_fraction` pass. A rate with fewer valid blocks cannot be decided;
-  the result then says `limited_by: instrument`.
+  above 0 each have at least `min_valid_blocks` valid blocks of which at least
+  `min_pass_fraction` pass; the rate-0 cell (the sentinel alone) is reported
+  but does not bound R*. A rate with fewer valid blocks cannot be decided; the
+  result then says `limited_by: instrument`.
 - `burst.cell` and `burst.min_passing`: the burst cell passes in at least that
   many valid blocks.
 
