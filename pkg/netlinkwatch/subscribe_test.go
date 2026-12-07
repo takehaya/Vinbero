@@ -474,3 +474,55 @@ func TestRouteWatcherRetriesAFailedPrune(t *testing.T) {
 	del := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.2/32"), added: false}
 	eventually(t, "the removal after the retry", func() bool { return slices.Contains(sink.get(), del) })
 }
+
+// Listed closes only once a resync delivered every route the watched tables
+// held: not after a listing that failed, and with the routes already handed
+// to the sink when it does.
+func TestRouteWatcherListedAfterTheRoutesAreDelivered(t *testing.T) {
+	shortResubscribe(t)
+	r := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"))
+	sink := &lockedSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.subscribe = (&fakeRouteSubs{}).subscribe
+	fail := make(chan struct{})
+	var mu sync.Mutex
+	lists := 0
+	w.routeList = func(uint32) ([]netlink.Route, error) {
+		mu.Lock()
+		lists++
+		n := lists
+		mu.Unlock()
+		if n == 1 {
+			<-fail // the test checks Listed while the first listing is still in progress
+			return nil, errors.New("dump interrupted")
+		}
+		return []netlink.Route{r}, nil
+	}
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	select {
+	case <-w.Listed():
+		t.Fatal("Listed closed before any listing completed")
+	default:
+	}
+	close(fail)
+	select {
+	case <-w.Listed():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Listed did not close after the retried listing")
+	}
+	want := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.0/24"), added: true}
+	if !slices.Contains(sink.get(), want) {
+		t.Errorf("Listed closed before the route reached the sink: %v", sink.get())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if lists < 2 {
+		t.Errorf("Listed closed after %d listings; the first one failed", lists)
+	}
+}

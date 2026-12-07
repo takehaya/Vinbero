@@ -413,6 +413,7 @@ Vinbero は経路や SR Policy を受け取るだけでなく、広報もでき�
 - **Capability**: 各 neighbor に、Restart Time (`restart_time_sec`) と、family ごとの tuple を `vpnv4`、`vpnv6`、`ipv6_unicast` のうちその neighbor に設定したものについて送ります。EVPN、MUP、SR Policy は載せません。相手はこれらの family の経路を、session が閉じた時点でいつもどおり消します。
 - **停止 (この node が restarting speaker)**: auto-advertise は経路を withdraw せず、session は NOTIFICATION を送らずに閉じます。相手 (helper) は TCP が閉じたのを見て、この node の経路を stale として Restart Time の間保ち、転送にも使い続けます。crash でも TCP が閉じるので同じです。graceful restart を交換していない session には、今までどおり NOTIFICATION (Cease) を送ります。
 - **起動**: 前回の map が残っていれば、OPEN の Restart State bit と各 family の Forwarding State bit を立てます。GoBGP は、全 neighbor から End-of-RIB を受けるまで (または `restart_time_sec` まで) この node の経路の広告を待ち (selection deferral)、その後で経路と End-of-RIB を送ります。相手は、受け直さなかった stale の経路をそこで消します。
+  - このため neighbor は、auto-advertise が起動時の VRF の経路 (と underlay の経路) を BGP に入れ終えてから足します (最大 5 秒待ちます)。先に足すと、すぐに接続した neighbor に、それらの経路より先に End-of-RIB を送ることがあり、相手はその経路を消してから受け直します。その間、その経路あての転送が止まります。EVPN の広告は従来どおり neighbor を足した後です。
 - **受信した経路**: 前回の applier が書いた entry は、起動時に消さずに残します。新しい session で経路が届くと同じ entry を書き直し、全 neighbor の End-of-RIB が届くか `restart_time_sec` が過ぎると、届かなかった分を消します。End-of-RIB は経路と同じ購読で届き、その前の経路を applier が書いた後に数えます。このため neighbor は、demux が購読した後に足します (GoBGP は購読の時点で受けていた End-of-RIB を、その前の経路の再送より先に渡すためです)。
 - **helper として**: 相手が graceful restart を交換していれば、相手の再起動の間、相手の経路を stale として保ちます。この node の applier には withdraw が届かないので、entry もそのまま残ります。相手が戻って End-of-RIB を送ると、GoBGP が受け直さなかった経路を withdraw し、applier が entry を消します。FRR は既定で helper として動くので、FRR の側に設定は要りません。
 
