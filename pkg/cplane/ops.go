@@ -85,7 +85,8 @@ type PluginOps struct {
 	maxOpen int
 	// maxEntries, when set, caps how many entries any transaction may
 	// accumulate; zero derives the cap from the quotas per kind
-	// (entryLimit). maxBytes caps how large they may be between them.
+	// (entryLimit). maxBytes, when set, caps how large they may be between
+	// them; zero derives it from the entry limit (byteLimit).
 	maxEntries int
 	maxBytes   int
 	// staged holds commits made before the plugin is published.
@@ -231,14 +232,7 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 		maxOpen = 4
 	}
 	maxEntries := max(cfg.MaxEntriesPerTransaction, 0)
-	// A transaction's memory is capped as well as its entry count. The
-	// default is generous next to any real desired set -- a few thousand
-	// routes with their attributes -- and small next to what an unbounded
-	// one costs a daemon that must not be restarted to recover.
-	maxBytes := cfg.MaxBytesPerTransaction
-	if maxBytes <= 0 {
-		maxBytes = 16 << 20
-	}
+	maxBytes := max(cfg.MaxBytesPerTransaction, 0)
 	applyMu := cfg.ApplyMutex
 	if applyMu == nil {
 		applyMu = &sync.Mutex{}
@@ -383,6 +377,26 @@ const (
 	maxTransactionEntries = 1 << 17
 )
 
+// A transaction's memory is capped as well as its entry count. The byte
+// limit is generous next to any real desired set and small next to what an
+// unbounded one costs a daemon that must not be restarted to recover. It
+// grows with the entry limit, so a declaration the quota admits is not
+// refused for its size: 512 wire bytes per entry holds a headend with ten
+// full-length segments (about 506 bytes), against about 80 for a typical
+// headend or advertised route. At the entry ceiling that is 64 MiB.
+const (
+	minTransactionBytes   = 16 << 20
+	transactionEntryBytes = 512
+)
+
+// byteLimit is how many wire bytes a transaction of kind may carry.
+func (p *PluginOps) byteLimit(kind v1.PluginApplyKind) int {
+	if p.maxBytes > 0 {
+		return p.maxBytes
+	}
+	return max(minTransactionBytes, p.entryLimit(kind)*transactionEntryBytes)
+}
+
 // entryLimit is how many entries a transaction of kind may carry.
 func (p *PluginOps) entryLimit(kind v1.PluginApplyKind) int {
 	if p.maxEntries > 0 {
@@ -443,9 +457,9 @@ func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 			generation, len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared, limit)
 	}
 	size := chunkSize(&msg)
-	if txn.bytes+size > p.maxBytes {
+	if limit := p.byteLimit(txn.kind); txn.bytes+size > limit {
 		return fmt.Errorf("apply put: transaction %d would hold %d bytes, limit %d",
-			generation, txn.bytes+size, p.maxBytes)
+			generation, txn.bytes+size, limit)
 	}
 	if err := checkChunkKind(txn.kind, &msg); err != nil {
 		return fmt.Errorf("apply put: %w", err)
