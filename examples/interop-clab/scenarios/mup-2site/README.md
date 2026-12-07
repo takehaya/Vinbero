@@ -50,7 +50,7 @@ SRv6 locators:
 
 - **T1ST → ISD** (downlink): mup-pe resolves the T1ST's interwork SID from the
   ISD whose prefix (`172.16.0.0/24`) contains the T1ST's gNB endpoint
-  (`172.16.0.1`) → `fd00:a:0:1::`.
+  (`172.16.0.1`) → `fd00:a:0:100::`.
 - **T2ST → DSD** (uplink): mup-gw resolves the T2ST's direct SID from the DSD
   carrying the same MUP segment id (`1:2`) → `fd00:d:0:1::`.
 
@@ -84,9 +84,13 @@ direction it does not face stays deferred or dormant.
   `End.DT4` decaps into the DN VRF. DN receives the inner packet `10.1.0.1 →
   10.0.0.1`.
 - **Downlink** `DN → gNB`: DN sends to the UE `10.1.0.1`. mup-pe's H.Encaps
-  (UE prefix → interwork SID `fd00:a:0:1::` with `Args.Mob.Session(gNB, TEID,
-  QFI)` at offset 7) sends SRv6 toward mup-gw, whose `End.M.GTP4.E` reads the
-  args and emits GTP-U/IPv4 toward the gNB. gNB receives GTP-U (UDP/2152) with
+  (UE prefix → interwork SID `fd00:a:0:100::` with `Args.Mob.Session(gNB, TEID,
+  QFI)` at offset 7) sends SRv6 toward mup-gw, whose `End.M.GTP4.E`
+  (`fd00:a:0:100::/56`, args offset 7) reads the args and emits GTP-U/IPv4
+  toward the gNB. The interwork SID is the 48-bit locator `fd00:a::/48`, one
+  function byte (`01`) and a zero 72-bit argument, and mup-gw's ISD advertises
+  that layout as its SID Structure, 32/16/8/72, taken from the `End.M.GTP4.E`
+  rather than from the locator's 32/16/16/64. gNB receives GTP-U (UDP/2152) with
   the session TEID and QFI, sourced from the UPF N3 anchor (`172.16.0.254`).
   The outer IPv6 source embeds that anchor (the same-RD T2ST endpoint) right after
   mup-pe's per-VRF `mup_gtp4_source_prefix` (`fd00:d::/64`, RFC 9433 §6.6) →
@@ -105,7 +109,9 @@ ends its start script with an error, but containerlab goes on with the
 deploy, so the test fails at this check and prints the node's
 `/tmp/apk.log`.
 
-It then asserts each edge node received its peer's discovery route and then
+It then asserts that mup-gw advertised its ISD with the SID Structure of its
+`End.M.GTP4.E` (32/16/8/72, from mup-gw's log), that each edge node received
+its peer's discovery route and then
 resolved + installed the session (apply log + `headend_v4` map) — proving SID
 resolution, since the controller's routes carry no SID — that the downlink
 headend source embeds the UPF anchor (RFC 9433 §6.6), and both data directions

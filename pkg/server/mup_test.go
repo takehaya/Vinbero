@@ -2,13 +2,19 @@ package server
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
 	"net/netip"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
@@ -491,5 +497,307 @@ func TestMupServer_AutoFillUsesIPv6FamilyForV6Endpoint(t *testing.T) {
 	)
 	if len(adv.pushedT2ST) != 1 || len(adv.pushedT2ST[0].RTs) != 1 || adv.pushedT2ST[0].RTs[0] != "100:6666" {
 		t.Errorf("v6 endpoint must auto-fill from mup_ipv6 (100:6666); got %v", adv.pushedT2ST)
+	}
+}
+
+// mupGWLocator registers the gateway locator of the mup-2site scenario:
+// fd00:a::/48 laid out 32/16/16/64. Its function length does not say where
+// the End.M.GTP4.E argument starts.
+func mupGWLocator(t *testing.T) *locator.Manager {
+	t.Helper()
+	m := locator.NewManager()
+	if err := m.Add(&locator.Locator{
+		Name: "LOC1", Prefix: netip.MustParsePrefix("fd00:a::/48"),
+		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
+		Behavior: locator.BehaviorClassic,
+	}); err != nil {
+		t.Fatalf("Add locator: %v", err)
+	}
+	return m
+}
+
+var mupGWLocatorLayout = bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 64}
+
+// fakeSidFunctions is a SidFunctionReader over SID functions encoded by
+// SidFunctionServer.protoToEntry, so the aux bytes are laid out as the maps
+// hold them. GetSidFunction is a longest-prefix match, like the LPM map.
+type fakeSidFunctions struct {
+	entries map[netip.Prefix]bpf.SidFunctionEntry
+	aux     map[uint32]*bpf.SidAuxEntry
+}
+
+func newFakeSidFunctions(t *testing.T, sfs ...*v1.SidFunction) *fakeSidFunctions {
+	t.Helper()
+	f := &fakeSidFunctions{entries: map[netip.Prefix]bpf.SidFunctionEntry{}, aux: map[uint32]*bpf.SidAuxEntry{}}
+	for _, sf := range sfs {
+		entry, aux, err := newProtoToEntryServer().protoToEntry(sf)
+		if err != nil {
+			t.Fatalf("protoToEntry(%s): %v", sf.TriggerPrefix, err)
+		}
+		if aux != nil {
+			entry.AuxIndex = uint16(len(f.aux) + 1)
+			f.aux[uint32(entry.AuxIndex)] = aux
+		}
+		f.entries[netip.MustParsePrefix(sf.TriggerPrefix)] = *entry
+	}
+	return f
+}
+
+func (f *fakeSidFunctions) GetSidFunction(triggerPrefix string) (*bpf.SidFunctionEntry, error) {
+	addr, err := netip.ParseAddr(triggerPrefix)
+	if err != nil {
+		return nil, err
+	}
+	var best netip.Prefix
+	var hit *bpf.SidFunctionEntry
+	for p, e := range f.entries {
+		if p.Contains(addr) && (hit == nil || p.Bits() > best.Bits()) {
+			best, hit = p, &e
+		}
+	}
+	if hit == nil {
+		return nil, errors.New("key does not exist")
+	}
+	return hit, nil
+}
+
+func (f *fakeSidFunctions) GetSidAux(index uint32) (*bpf.SidAuxEntry, error) {
+	aux, ok := f.aux[index]
+	if !ok {
+		return nil, errors.New("key does not exist")
+	}
+	return aux, nil
+}
+
+// swappingSidFunctions answers every lookup after the first with a new aux
+// index, as when a SID function upsert lands between the reads.
+type swappingSidFunctions struct {
+	*fakeSidFunctions
+	lookups int
+}
+
+func (s *swappingSidFunctions) GetSidFunction(triggerPrefix string) (*bpf.SidFunctionEntry, error) {
+	e, err := s.fakeSidFunctions.GetSidFunction(triggerPrefix)
+	if s.lookups++; err != nil || s.lookups == 1 {
+		return e, err
+	}
+	swapped := *e
+	swapped.AuxIndex += uint16(s.lookups)
+	return &swapped, nil
+}
+
+func gtp4eSidFunction(prefix string, off uint32) *v1.SidFunction {
+	pos := uint32(64)
+	return &v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP4_E,
+		TriggerPrefix: prefix, ArgsOffset: off, GtpV4SrcPosition: &pos,
+	}
+}
+
+func gtp6eSidFunction(prefix string, off uint32) *v1.SidFunction {
+	return &v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E,
+		TriggerPrefix: prefix, ArgsOffset: off,
+		SrcAddr: "2001:db8:ff::a", DstAddr: "2001:db8:5::1",
+	}
+}
+
+// mupLayoutServer builds a MupServer over the gateway locator that reads
+// sids, with an observer for the fallback warning.
+func mupLayoutServer(t *testing.T, sids SidFunctionReader) (*MupServer, *fakeMUPController, *observer.ObservedLogs) {
+	t.Helper()
+	adv := &fakeMUPController{}
+	s := NewMupServer(adv, mupTestNH, 0, nil, mupGWLocator(t))
+	core, logs := observer.New(zap.WarnLevel)
+	s.SetSidFunctionReader(sids, zap.New(core))
+	return s, adv, logs
+}
+
+func mupISD(prefix, sid string) *v1.BgpMupRoute {
+	return &v1.BgpMupRoute{RouteType: "isd", Rd: "65100:11", Prefix: prefix, Srv6Sid: sid, RouteTargets: []string{"100:2000"}}
+}
+
+// An ISD's SID Structure follows the End.M.GTP4.E that executes its SID, not
+// the locator: args_offset 7 over a 32/16 locator puts the argument at bit
+// 56, so the ISD advertises 32/16/8/72 (IPv4 DA + Args.Mob.Session) where
+// the locator says 32/16/16/64.
+func TestMupServer_ISDStructureFromGTP4E(t *testing.T) {
+	s, adv, logs := mupLayoutServer(t, newFakeSidFunctions(t, gtp4eSidFunction("fd00:a:0:100::/56", 7)))
+	mupCreate(t, s, mupISD("172.16.0.0/24", "fd00:a:0:100::"))
+	if len(adv.pushedISD) != 1 {
+		t.Fatalf("expected 1 ISD push, got %d", len(adv.pushedISD))
+	}
+	want := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 72}
+	if got := adv.pushedISD[0].SIDStructure; got != want {
+		t.Errorf("SIDStructure = %+v, want %+v", got, want)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("unexpected warnings: %v", logs.All())
+	}
+}
+
+// End.M.GTP6.E reads the 5-byte Args.Mob.Session alone, so an IPv6 ISD
+// advertises a 40-bit argument.
+func TestMupServer_ISDStructureFromGTP6E(t *testing.T) {
+	s, adv, logs := mupLayoutServer(t, newFakeSidFunctions(t, gtp6eSidFunction("fd00:a:0:100::/56", 7)))
+	mupCreate(t, s, mupISD("2001:db8:5::/64", "fd00:a:0:100::"))
+	if len(adv.pushedISD) != 1 {
+		t.Fatalf("expected 1 ISD push, got %d", len(adv.pushedISD))
+	}
+	want := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 40}
+	if got := adv.pushedISD[0].SIDStructure; got != want {
+		t.Errorf("SIDStructure = %+v, want %+v", got, want)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("unexpected warnings: %v", logs.All())
+	}
+}
+
+// Without an interwork function whose layout fits, the ISD keeps the
+// locator layout and a warning names the SID.
+func TestMupServer_ISDStructureFallsBackToLocator(t *testing.T) {
+	gtp4eAux := func(aux map[uint32]*bpf.SidAuxEntry) *fakeSidFunctions {
+		// Built by hand: the API rejects these entries, a stale one may not.
+		return &fakeSidFunctions{
+			entries: map[netip.Prefix]bpf.SidFunctionEntry{
+				netip.MustParsePrefix("fd00:a:0:100::/56"): {Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP4_E), AuxIndex: 1},
+			},
+			aux: aux,
+		}
+	}
+	cases := []struct {
+		name   string
+		sids   SidFunctionReader
+		prefix string
+		why    string // in the warning's error
+	}{
+		{name: "no SID function", sids: newFakeSidFunctions(t), prefix: "172.16.0.0/24", why: "no SID function covers"},
+		{name: "End covers the SID", sids: newFakeSidFunctions(t, &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: "fd00:a:0:100::/56",
+		}), prefix: "172.16.0.0/24", why: "is SRV6_LOCAL_ACTION_END,"},
+		{name: "End.M.GTP6.E for an IPv4 ISD", sids: newFakeSidFunctions(t, gtp6eSidFunction("fd00:a:0:100::/56", 7)),
+			prefix: "172.16.0.0/24", why: "is SRV6_LOCAL_ACTION_END_M_GTP6_E,"},
+		{name: "End.M.GTP4.E for an IPv6 ISD", sids: newFakeSidFunctions(t, gtp4eSidFunction("fd00:a:0:100::/56", 7)),
+			prefix: "2001:db8:5::/64", why: "is SRV6_LOCAL_ACTION_END_M_GTP4_E,"},
+		{name: "argument starts inside the locator", sids: newFakeSidFunctions(t, gtp4eSidFunction("fd00:a::/40", 5)),
+			prefix: "172.16.0.0/24", why: "args_offset 5 leaves no function bits"},
+		// A zero function length: receivers that derive the offset from the
+		// structure reject it.
+		{name: "argument starts right after the locator", sids: newFakeSidFunctions(t, gtp4eSidFunction("fd00:a::/48", 6)),
+			prefix: "172.16.0.0/24", why: "args_offset 6 leaves no function bits"},
+		{name: "argument runs past the SID", sids: gtp4eAux(map[uint32]*bpf.SidAuxEntry{
+			1: bpf.NewSidAuxGtp4e(8, [bpf.IPv4AddrLen]uint8{}, true, 64),
+		}), prefix: "172.16.0.0/24", why: "args_offset 8 leaves no room"},
+		{name: "aux missing", sids: gtp4eAux(nil), prefix: "172.16.0.0/24", why: "aux entry 1"},
+		{name: "entry replaced between the reads", sids: &swappingSidFunctions{
+			fakeSidFunctions: newFakeSidFunctions(t, gtp4eSidFunction("fd00:a:0:100::/56", 7)),
+		}, prefix: "172.16.0.0/24", why: "changed while it was read"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, adv, logs := mupLayoutServer(t, tc.sids)
+			mupCreate(t, s, mupISD(tc.prefix, "fd00:a:0:100::"))
+			if len(adv.pushedISD) != 1 {
+				t.Fatalf("expected 1 ISD push, got %d", len(adv.pushedISD))
+			}
+			if got := adv.pushedISD[0].SIDStructure; got != mupGWLocatorLayout {
+				t.Errorf("SIDStructure = %+v, want the locator layout %+v", got, mupGWLocatorLayout)
+			}
+			warns := logs.FilterField(zap.String("sid", "fd00:a:0:100::")).All()
+			if len(warns) != 1 {
+				t.Fatalf("want one warning naming the SID, got %v", logs.All())
+			}
+			if msg, _ := warns[0].ContextMap()["error"].(string); !strings.Contains(msg, tc.why) {
+				t.Errorf("warning error = %q, want it to contain %q", msg, tc.why)
+			}
+		})
+	}
+}
+
+// A server without SID function maps (no BPF maps) keeps the locator layout
+// for an ISD.
+func TestMupServer_ISDStructureWithoutReaderUsesLocator(t *testing.T) {
+	adv := &fakeMUPController{}
+	s := NewMupServer(adv, mupTestNH, 0, nil, mupGWLocator(t))
+	mupCreate(t, s, mupISD("172.16.0.0/24", "fd00:a:0:100::"))
+	if len(adv.pushedISD) != 1 || adv.pushedISD[0].SIDStructure != mupGWLocatorLayout {
+		t.Fatalf("ISD pushes = %+v, want one with the locator layout", adv.pushedISD)
+	}
+}
+
+// Only the ISD follows the interwork function. DSD and T1ST keep the locator
+// layout even for a SID the End.M.GTP4.E covers.
+func TestMupServer_NonISDStructureStaysLocatorDerived(t *testing.T) {
+	s, adv, logs := mupLayoutServer(t, newFakeSidFunctions(t, gtp4eSidFunction("fd00:a:0:100::/56", 7)))
+	mupCreate(t, s,
+		&v1.BgpMupRoute{RouteType: "dsd", Rd: "65100:12", Address: "10.0.0.2", Srv6Sid: "fd00:a:0:100::"},
+		&v1.BgpMupRoute{RouteType: "t1st", Rd: "65100:1", Prefix: "10.1.0.1/32", Teid: 256, Qfi: 9, Endpoint: "172.16.0.1", Srv6Sid: "fd00:a:0:100::"},
+	)
+	if len(adv.pushedDSD) != 1 || len(adv.pushedT1ST) != 1 {
+		t.Fatalf("pushes: dsd=%d t1st=%d, want 1 each", len(adv.pushedDSD), len(adv.pushedT1ST))
+	}
+	if got := adv.pushedDSD[0].SIDStructure; got != mupGWLocatorLayout {
+		t.Errorf("DSD SIDStructure = %+v, want %+v", got, mupGWLocatorLayout)
+	}
+	if got := adv.pushedT1ST[0].SIDStructure; got != mupGWLocatorLayout {
+		t.Errorf("T1ST SIDStructure = %+v, want %+v", got, mupGWLocatorLayout)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("unexpected warnings: %v", logs.All())
+	}
+}
+
+// A structure the caller already set is kept for an ISD too.
+func TestFillMUPSIDStructure_ExplicitISDStructureWins(t *testing.T) {
+	explicit := bgp.SIDStructure{LocatorBlockLen: 40, LocatorNodeLen: 8, FunctionLen: 8, ArgumentLen: 72}
+	mr := bgp.MUPRoute{
+		Type: bgp.MUPRouteTypeISD, Prefix: "172.16.0.0/24", SRv6SID: "fd00:a:0:100::",
+		SIDStructure: explicit,
+	}
+	layout := mupSIDLayout{sids: newFakeSidFunctions(t, gtp4eSidFunction("fd00:a:0:100::/56", 7)), logger: zap.NewNop()}
+	if got := fillMUPSIDStructure(mr, mupGWLocator(t), layout); got != explicit {
+		t.Errorf("SIDStructure = %+v, want the explicit %+v", got, explicit)
+	}
+}
+
+// BgpAdvertiseMup derives an ISD's layout the same way as MupCreate.
+func TestBgpAdvertiseMup_ISDStructureFromGTP4E(t *testing.T) {
+	adv := &fakeMUPController{}
+	s := NewBgpRouteServer(nil, nil, nil, adv, nil, mupGWLocator(t))
+	s.SetSidFunctionReader(newFakeSidFunctions(t, gtp4eSidFunction("fd00:a:0:100::/56", 7)), zap.NewNop())
+	r := mupISD("172.16.0.0/24", "fd00:a:0:100::")
+	r.NextHop = mupTestNH
+	resp, err := s.BgpAdvertiseMup(context.Background(), connect.NewRequest(&v1.BgpAdvertiseMupRequest{Routes: []*v1.BgpMupRoute{r}}))
+	if err != nil {
+		t.Fatalf("BgpAdvertiseMup: %v", err)
+	}
+	if len(resp.Msg.Errors) != 0 {
+		t.Fatalf("BgpAdvertiseMup errors: %v", resp.Msg.Errors)
+	}
+	want := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 72}
+	if len(adv.pushedISD) != 1 || adv.pushedISD[0].SIDStructure != want {
+		t.Fatalf("ISD pushes = %+v, want one with %+v", adv.pushedISD, want)
+	}
+}
+
+// Against the real maps: SidFunctionCreate installs the End.M.GTP4.E, and the
+// ISD finds it by the LPM lookup of the bare SID address. Needs privileges.
+func TestMupServer_ISDStructureFromInstalledGTP4E(t *testing.T) {
+	m := headendRPCMapOps(t)
+	sf := NewSidFunctionServer(m, nil, nil, zap.NewNop())
+	const prefix = "fd00:a:0:100::/56"
+	if err := sf.createOneSidFunction(gtp4eSidFunction(prefix, 7)); err != nil {
+		t.Fatalf("create End.M.GTP4.E: %v", err)
+	}
+	t.Cleanup(func() { _ = sf.deleteOneSidFunction(prefix) })
+
+	s, adv, logs := mupLayoutServer(t, m)
+	mupCreate(t, s, mupISD("172.16.0.0/24", "fd00:a:0:100::"))
+	want := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 72}
+	if len(adv.pushedISD) != 1 || adv.pushedISD[0].SIDStructure != want {
+		t.Fatalf("ISD pushes = %+v, want one with %+v", adv.pushedISD, want)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("unexpected warnings: %v", logs.All())
 	}
 }

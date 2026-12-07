@@ -40,9 +40,12 @@ for _ in $(seq 1 30); do /usr/local/bin/vbctl locator list >/dev/null 2>&1 && br
 /usr/local/bin/vbctl locator create --name LOC1 --prefix fd00:a::/48 \
     --block-len 32 --node-len 16 --function-len 16 --argument-len 64 --behavior classic || true
 
-# Interwork segment: End.M.GTP4.E. SRv6 packets to fd00:a::/56 are decapped and
-# re-encapsulated as GTP-U toward the gNB, reading gNB/TEID/QFI from the SID's
-# Args.Mob.Session at offset 7. /56 because bytes 7-15 carry the per-session args.
+# Interwork segment: End.M.GTP4.E. SRv6 packets to fd00:a:0:100::/56 are decapped
+# and re-encapsulated as GTP-U toward the gNB, reading gNB/TEID/QFI from the SID's
+# Args.Mob.Session at offset 7. /56 because bytes 7-15 carry the per-session args:
+# the 48-bit locator, then one function byte (01, byte 6), then the 72-bit
+# argument. The ISD below advertises exactly this layout, 32/16/8/72, taken from
+# this SID function rather than from the locator's 32/16/16/64.
 # --gtp-v4-src-position 64 is the RFC 9433 §6.6 receiver side: the GTP-U outer
 # IPv4 source is extracted from the outer IPv6 source at bit 64, where mup-pe
 # embeds the session's UPF N3 anchor right after its per-VRF
@@ -50,13 +53,13 @@ for _ in $(seq 1 30); do /usr/local/bin/vbctl locator list >/dev/null 2>&1 && br
 # length). The static --gtp-v4-src-addr alternative remains for senders that
 # do not embed.
 /usr/local/bin/vbctl sid create \
-    --trigger-prefix fd00:a::/56 --action END_M_GTP4_E \
+    --trigger-prefix fd00:a:0:100::/56 --action END_M_GTP4_E \
     --gtp-v4-src-position 64 --args-offset 7 || true
 
 # Originate this gateway's Interwork Segment Discovery route via MupService
 # (a managed local table auto-advertised into SAFI 85): it hosts the
-# End.M.GTP4.E interwork segment (SID fd00:a:0:1::) reachable for the gNB N3
-# block. The controller's (SID-less) T1ST resolves its interwork SID from this
+# End.M.GTP4.E interwork segment (SID fd00:a:0:100::, its argument bytes zero)
+# reachable for the gNB N3 block. The controller's (SID-less) T1ST resolves its interwork SID from this
 # ISD by gNB endpoint, so the SID is carried here, not on the T1ST.
 # The RD is this gateway's own (per-advertiser, RFC 4364 §4.2), distinct from
 # the controller's session RD 65100:1; VPN membership is the route target
@@ -65,7 +68,7 @@ for _ in $(seq 1 30); do /usr/local/bin/vbctl locator list >/dev/null 2>&1 && br
 sleep 6
 /usr/local/bin/vbctl mup create --route-type isd \
     --rd 65100:11 --prefix 172.16.0.0/24 \
-    --route-targets 100:2000 --sid fd00:a:0:1:: --next-hop 2001:db8:ff::a || true
+    --route-targets 100:2000 --sid fd00:a:0:100:: --next-hop 2001:db8:ff::a || true
 echo "[start.sh] mup-gw originated ISD; local MUP table:"
 /usr/local/bin/vbctl mup list || true
 

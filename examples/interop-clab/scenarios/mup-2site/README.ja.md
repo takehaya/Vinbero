@@ -48,7 +48,7 @@ controller はセッション状態だけを advertise し SID は載せない�
 知らなくてよい。
 
 - T1ST → ISD (downlink): mup-pe は T1ST の gNB endpoint (`172.16.0.1`) を含む
-  ISD prefix (`172.16.0.0/24`) から interwork SID `fd00:a:0:1::` を解決。
+  ISD prefix (`172.16.0.0/24`) から interwork SID `fd00:a:0:100::` を解決。
 - T2ST → DSD (uplink): mup-gw は同じ MUP segment id (`1:2`) を持つ DSD から
   direct SID `fd00:d:0:1::` を解決。
 
@@ -81,9 +81,13 @@ mup-gw には MUP の binding が無いので、セッションは default-allow
   `fd00:d:0:1::`) が GTP を剥がし SRv6 で mup-pe へ。mup-pe の `End.DT4` が DN
   VRF へ decap し、DN が inner `10.1.0.1 → 10.0.0.1` を受信。
 - downlink `DN → gNB`: DN が UE `10.1.0.1` へ送る。mup-pe の H.Encaps (UE
-  prefix → interwork SID `fd00:a:0:1::`、offset 7 に `Args.Mob.Session(gNB,
-  TEID, QFI)`) が SRv6 で mup-gw へ。mup-gw の `End.M.GTP4.E` が args を
-  読み GTP-U/IPv4 を gNB へ。gNB はセッションの TEID と QFI を載せ、UPF N3
+  prefix → interwork SID `fd00:a:0:100::`、offset 7 に `Args.Mob.Session(gNB,
+  TEID, QFI)`) が SRv6 で mup-gw へ。mup-gw の `End.M.GTP4.E`
+  (`fd00:a:0:100::/56`、args offset 7) が args を読み GTP-U/IPv4 を gNB へ。
+  interwork SID は 48 bit の locator `fd00:a::/48`、function の 1 byte (`01`)、
+  ゼロの 72 bit の argument からなり、mup-gw の ISD はこの配置を SID Structure
+  32/16/8/72 として広告する。locator の 32/16/16/64 ではなく `End.M.GTP4.E`
+  から導いた値。gNB はセッションの TEID と QFI を載せ、UPF N3
   anchor (`172.16.0.254`) を送信元とする GTP-U (UDP/2152) を受信。outer IPv6
   source には mup-pe の per-VRF `mup_gtp4_source_prefix` (`fd00:d::/64`、
   RFC 9433 §6.6) の直後にその anchor (同一 RD の T2ST endpoint) を埋め込み
@@ -101,7 +105,9 @@ mup-pe へ送ってしまうためです。それでも道具が無いノード�
 エラーで終えますが、containerlab はそのまま deploy を続けるので、test が
 この確認で失敗し、そのノードの `/tmp/apk.log` を表示します。
 
-次に、各 edge ノードが相手の discovery 経路を受信し、セッションを解決して
+次に、mup-gw が ISD を `End.M.GTP4.E` の SID Structure (32/16/8/72) で広告した
+こと (mup-gw のログ) を検証します。
+続いて、各 edge ノードが相手の discovery 経路を受信し、セッションを解決して
 install したこと (apply ログ + `headend_v4` map) を検証します。controller の経路
 が SID を持たないため、これは SID 解決が動いた証明になります。downlink headend
 の source が UPF anchor を embed していること (RFC 9433 §6.6) も検証します。
