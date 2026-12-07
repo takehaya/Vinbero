@@ -26,11 +26,15 @@ type recorder struct {
 	fail string
 	// down makes every vinberod RPC fail as an unreachable vinberod does;
 	// upAfter, when set, ends that after so many more RPCs. hangFor makes
-	// EnsureVRF, DeviceDetach and VrfAcRemove hang that long (vinberod's RPC
-	// timeout), or until their context ends, and fail with DeadlineExceeded.
+	// EnsureVRF, EnsureBridgeDomain, DeviceDetach and VrfAcRemove hang that
+	// long (vinberod's RPC timeout), or until their context ends, and fail
+	// with DeadlineExceeded.
 	down    bool
 	upAfter int
 	hangFor time.Duration
+	// hangOnly, when set, limits hangFor to the RPCs it names
+	// ("vrf-create", "bd-verify", "device-detach", "ac-remove").
+	hangOnly map[string]bool
 	// links are the host veths the fake netlink has (CreateVeth adds,
 	// DeleteVeth removes).
 	links map[string]bool
@@ -175,7 +179,7 @@ type fakeDaemon struct {
 }
 
 func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) error {
-	if err := f.r.hang(ctx); err != nil {
+	if err := f.r.hang(ctx, "vrf-create"); err != nil {
 		return err
 	}
 	return f.r.do("rpc vrf-create %s %d", name, table)
@@ -190,14 +194,14 @@ func (f *fakeDaemon) AddAC(_ context.Context, vrf, ifname string) (bool, error) 
 	return !f.keepsAC, nil
 }
 func (f *fakeDaemon) RemoveAC(ctx context.Context, vrf, ifname string) error {
-	if err := f.r.hang(ctx); err != nil {
+	if err := f.r.hang(ctx, "ac-remove"); err != nil {
 		return err
 	}
 	return f.r.do("rpc ac-remove %s %s", vrf, ifname)
 }
 
-func (r *recorder) hang(ctx context.Context) error {
-	if r.hangFor == 0 {
+func (r *recorder) hang(ctx context.Context, rpc string) error {
+	if r.hangFor == 0 || (r.hangOnly != nil && !r.hangOnly[rpc]) {
 		return nil
 	}
 	select {
@@ -214,7 +218,7 @@ func (f *fakeDaemon) AttachDevice(_ context.Context, ifname, mode string) error 
 	return nil
 }
 func (f *fakeDaemon) DetachDevice(ctx context.Context, ifname string) error {
-	if err := f.r.hang(ctx); err != nil {
+	if err := f.r.hang(ctx, "device-detach"); err != nil {
 		return err
 	}
 	delete(f.attached, ifname)
@@ -223,7 +227,10 @@ func (f *fakeDaemon) DetachDevice(ctx context.Context, ifname string) error {
 func (f *fakeDaemon) DeviceAttached(_ context.Context, ifname string) (bool, error) {
 	return f.attached[ifname], f.r.do("rpc device-list")
 }
-func (f *fakeDaemon) EnsureBridgeDomain(_ context.Context, vrf, bridge string, bdID uint32) error {
+func (f *fakeDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) error {
+	if err := f.r.hang(ctx, "bd-verify"); err != nil {
+		return err
+	}
 	return f.r.do("rpc bd-verify %s %s %d", vrf, bridge, bdID)
 }
 func (f *fakeDaemon) AddBridgeMember(_ context.Context, vrf, ifname string) error {

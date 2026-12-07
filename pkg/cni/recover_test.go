@@ -659,9 +659,17 @@ func TestL2WithoutDaemonKeepsItsOrderAndIsSwept(t *testing.T) {
 		t.Fatal("record dropped")
 	}
 
+	// While vinberod is down the sweep keeps the L2 record too.
 	delete(r.links, host) // the pod's namespace went with its veth
-	r.down, r.ipamDels = false, nil
-	if _, err := p.Add(testArgs("c2", "tenant-a", 100, "")); err != nil {
+	if _, err := p.Add(testArgs("c2", "tenant-a", 100, "")); err == nil {
+		t.Fatal("ADD succeeded without vinberod")
+	}
+	if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); !ok {
+		t.Fatal("the sweep dropped the L2 record while vinberod is down")
+	}
+
+	r.calls, r.down, r.ipamDels = nil, false, nil
+	if _, err := p.Add(testArgs("c3", "tenant-a", 100, "")); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); ok {
@@ -670,7 +678,54 @@ func TestL2WithoutDaemonKeepsItsOrderAndIsSwept(t *testing.T) {
 	if !slices.ContainsFunc(r.ipamDels, func(o Owner) bool { return o.ContainerID == "c1" }) {
 		t.Errorf("IPAM DEL owners = %+v, want c1's lease released", r.ipamDels)
 	}
-	if callIndex(r.calls, "rpc bridge-member-remove tenant-l2 "+host) < 0 {
-		t.Errorf("calls %v, want the membership removed", r.calls)
+	// The L2 teardown, in its order: circuit and membership before the veth.
+	hl2 := callIndex(r.calls, "rpc hl2-delete "+host)
+	member := callIndex(r.calls, "rpc bridge-member-remove tenant-l2 "+host)
+	veth := callIndex(r.calls, "veth-del "+host)
+	if hl2 < 0 || member < 0 || veth < 0 || hl2 > veth || member > veth {
+		t.Errorf("sweep calls %v, want the circuit and the membership removed before the veth", r.calls)
+	}
+}
+
+// A DEL without a record of an L2 network undoes the L2 wiring: the circuit
+// and the membership, and without vinberod it keeps the L2 order.
+func TestDelL2WithoutRecord(t *testing.T) {
+	shortWait(t, 5*time.Second)
+	p, r, _ := newTestPlugin(t, "10.200.1.5/24")
+	args := testArgsL2("c1", "")
+	host, _ := vethNames("c1", "net1")
+	if err := p.Del(args); err != nil {
+		t.Fatal(err)
+	}
+	if callIndex(r.calls, "rpc hl2-delete "+host) < 0 || callIndex(r.calls, "rpc bridge-member-remove tenant-l2 "+host) < 0 {
+		t.Errorf("calls %v, want the L2 teardown", r.calls)
+	}
+	r.calls, r.down = nil, true
+	start := time.Now()
+	if err := p.Del(args); err == nil {
+		t.Error("an L2 DEL without vinberod took the L3 path and succeeded")
+	}
+	if took := time.Since(start); took > time.Second || callIndex(r.calls, "veth-del") >= 0 {
+		t.Errorf("L2 DEL without vinberod took %v, calls %v; want no wait and the veth kept", took, r.calls)
+	}
+}
+
+// An L2 ADD in an outage bounds its wiring as an L3 ADD does. (Its
+// teardown is not bounded, so only the wiring's RPC hangs here.)
+func TestAddL2InAnOutageIsBounded(t *testing.T) {
+	shortWait(t, 200*time.Millisecond)
+	old := outageProbe
+	outageProbe = 50 * time.Millisecond
+	t.Cleanup(func() { outageProbe = old })
+	p, r, dir := newTestPlugin(t, "10.200.1.5/24")
+	now := time.Now()
+	(&Store{Dir: dir}).writeOutage(now.Add(-time.Minute), now.Add(-100*time.Millisecond))
+	r.hangFor, r.hangOnly = 2*time.Second, map[string]bool{"bd-verify": true}
+	start := time.Now()
+	if _, err := p.Add(testArgsL2("c1", "")); err == nil {
+		t.Fatal("L2 ADD succeeded against a hung vinberod")
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("L2 ADD took %v, want its wiring cut at outageProbe", took)
 	}
 }
