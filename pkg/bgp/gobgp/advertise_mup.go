@@ -100,8 +100,8 @@ func teidToAddr(teid uint32) netip.Addr {
 // The behavior identifies the SRv6 endpoint function the receiver should
 // associate with the SID: ISD carries the GW's interwork-segment behavior
 // (`ENDM_GTP4E` for IPv4 underlay, `ENDM_GTP6E` for IPv6), DSD carries the
-// PE's decap behavior (`END_DT4` / `END_DT6`). Vinbero ignores the field on
-// receive (decodeSRv6SID just extracts the SID bytes), but other MUP-aware
+// PE's decap behavior (`END_DT4` / `END_DT6`). On receive Vinbero keeps the
+// field with the SID (MUPRoute.EndpointBehavior), and other MUP-aware
 // implementations key off it to choose an install path,
 // so reporting `END_DT4` for an ISD prevents the PE-side downlink H.Encaps
 // composition from firing.

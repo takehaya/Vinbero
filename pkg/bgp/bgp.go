@@ -677,11 +677,17 @@ type MUPRoute struct {
 	NextHop string
 
 	// SIDStructure carries the SRv6 SID layout (RFC 9252 §3.2.1.1) for SRv6SID.
-	// Zero means "unset", in which case the SRv6 SID Structure Sub-Sub-TLV is
-	// omitted on advertise. Receivers that need the locator-block length for
-	// next-hop tracking then fall back to /0 and the path stays
-	// NEXT_HOP_UNREACHABLE.
+	// On receive it is the structure the peer signalled with SRv6SID, zero when
+	// it signalled none. On advertise zero means "unset", in which case the SRv6
+	// SID Structure Sub-Sub-TLV is omitted. Receivers that need the
+	// locator-block length for next-hop tracking then fall back to /0 and the
+	// path stays NEXT_HOP_UNREACHABLE.
 	SIDStructure SIDStructure
+	// EndpointBehavior is the SRv6 Endpoint Behavior codepoint (RFC 8986 /
+	// RFC 9252 §3.2.1) the peer signalled with SRv6SID, or 0 when the path
+	// carries no SID. It is filled on receive only: advertise derives the
+	// behavior from the route type and address family.
+	EndpointBehavior uint16
 }
 
 // SIDStructure is the SRv6 SID layout signalled by the SRv6 SID Structure
