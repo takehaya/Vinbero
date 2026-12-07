@@ -129,6 +129,10 @@ type Exporter struct {
 	// Stop waits on this before withdrawing so a late dump cannot re-advertise
 	// after Close.
 	dumpWG sync.WaitGroup
+	// retained holds the service SIDs an earlier run installed, kept for a
+	// graceful restart (RetainEarlierRun) until a VRF takes one back or
+	// SweepRetainedSIDs removes it. Guarded by mu.
+	retained map[netip.Addr]retainedSID
 }
 
 // New wires an Exporter and its RouteWatcher. nextHop is the advertising PE's
@@ -239,6 +243,24 @@ func (e *Exporter) unwind(names []string) {
 // meant for graceful shutdown: the watcher stops first so no new advertisement
 // races the withdraw, then Close drains the advertised state.
 func (e *Exporter) Stop() {
+	e.halt()
+	e.Close()
+}
+
+// Detach halts the route watcher and leaves everything in place: the
+// advertised routes and the service SIDs they name. It is the shutdown of a
+// graceful restart. The BGP session then closes without a NOTIFICATION, so
+// the peers keep the routes as stale, and the restarted daemon takes the
+// SIDs back (RetainEarlierRun) and advertises its routes again from the
+// routing tables; the peers drop the ones it no longer advertises when they
+// receive its End-of-RIB.
+func (e *Exporter) Detach() {
+	e.halt()
+}
+
+// halt stops the route watcher and waits for the replay dumps in flight, so
+// nothing advertises after it returns.
+func (e *Exporter) halt() {
 	// Flip stopped under opMu first so no AddVRF can launch a new replay dump
 	// after this point: every dumpWG.Go runs while opMu is held, and AddVRF
 	// rechecks stopped under the same opMu, so dumpWG.Wait below cannot race a
@@ -250,7 +272,6 @@ func (e *Exporter) Stop() {
 	// Wait for any in-flight runtime replay dumps to finish before withdrawing,
 	// so a late DumpTable cannot re-advertise a prefix after Close drains it.
 	e.dumpWG.Wait()
-	e.Close()
 }
 
 // EnableVRF makes b's local prefixes eligible for auto advertise and
@@ -674,8 +695,13 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 // installEndpointSID mints a function from locatorName, builds the SID, and
 // installs it into sid_function_map as an l3vrf endpoint owned by Vinbero
 // (OwnerBuiltin). On any failure the function is returned to the pool so a
-// failed install leaks nothing. The caller holds e.mu.
+// failed install leaks nothing. Under a graceful restart the SID the earlier
+// run installed for the same VRF device and behavior is taken back instead
+// (RetainEarlierRun); it is in the map already. The caller holds e.mu.
 func (e *Exporter) installEndpointSID(locatorName string, ifindex uint32, action uint8) (netip.Addr, error) {
+	if sid, ok := e.adoptRetainedLocked(locatorName, ifindex, action); ok {
+		return sid, nil
+	}
 	sid, _, err := e.locators.AllocateSID(locatorName, nil)
 	if err != nil {
 		return netip.Addr{}, err

@@ -41,6 +41,13 @@ func (s *Session) Subscribe(filter bgp.Family, handler bgp.RouteHandler) (func()
 				handler(ev)
 			}
 		},
+		OnPathEor: func(p *apiutil.Path, _ time.Time) {
+			ev, ok := endOfRIBEvent(p)
+			if !ok || (filter != "" && ev.Family != filter) {
+				return
+			}
+			handler(ev)
+		},
 	}
 	// WatchPostUpdate: post-import-policy routes, which is what the data
 	// plane should mirror. current=true replays the existing RIB so a
@@ -58,11 +65,29 @@ func (s *Session) Subscribe(filter bgp.Family, handler bgp.RouteHandler) (func()
 	// dropped by the demux on both paths; do not rely on subscribe-before-
 	// advertise ordering for that. (ListRoutes, the on-demand rib snapshot,
 	// filters local-origin paths itself for the same reason.)
-	if err := srv.WatchEvent(ctx, cbs, gobgpsrv.WatchPostUpdate(true, "", "")); err != nil {
+	//
+	// End-of-RIB markers come through the same watch, so each one reaches the
+	// handler after the routes its peer sent before it: gobgp queues both in
+	// the order it processed them. Only the markers received from now on are
+	// delivered (WatchEor(false)). gobgp would queue the ones already
+	// received ahead of the replay of the routes they end, so a subscriber
+	// that needs every marker subscribes before the peers are added.
+	if err := srv.WatchEvent(ctx, cbs, gobgpsrv.WatchPostUpdate(true, "", ""), gobgpsrv.WatchEor(false)); err != nil {
 		cancel()
 		return nil, fmt.Errorf("watch event: %w", err)
 	}
 	return cancel, nil
+}
+
+// endOfRIBEvent converts the End-of-RIB marker a peer sent into a Vinbero
+// RouteEvent. A family Vinbero does not consume, or a marker without a
+// peer, returns ok=false.
+func endOfRIBEvent(p *apiutil.Path) (bgp.RouteEvent, bool) {
+	fam, ok := apiFamilyToVinbero(p.Family)
+	if !ok || !p.PeerAddress.IsValid() {
+		return bgp.RouteEvent{}, false
+	}
+	return bgp.RouteEvent{Family: fam, Source: bgp.PathSource{Peer: p.PeerAddress}, EndOfRIB: true}, true
 }
 
 // pathToRouteEvent converts a gobgp received Path into a Vinbero
