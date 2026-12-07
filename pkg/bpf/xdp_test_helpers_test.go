@@ -288,11 +288,11 @@ func newTestEthernet(etherType layers.EthernetType) *layers.Ethernet {
 
 func newTestICMPv6Echo() (*layers.ICMPv6, *layers.ICMPv6Echo) {
 	return &layers.ICMPv6{
-			TypeCode: layers.CreateICMPv6TypeCode(layers.ICMPv6TypeEchoRequest, 0),
-		}, &layers.ICMPv6Echo{
-			Identifier: 1234,
-			SeqNumber:  1,
-		}
+		TypeCode: layers.CreateICMPv6TypeCode(layers.ICMPv6TypeEchoRequest, 0),
+	}, &layers.ICMPv6Echo{
+		Identifier: 1234,
+		SeqNumber:  1,
+	}
 }
 
 func newTestPayload(size int) []byte {

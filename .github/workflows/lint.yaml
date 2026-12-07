@@ -36,7 +36,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/golangci-lint
-          key: golangci-lint-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('**/go.sum') }}
+          # The install script pins the golangci-lint version.
+          key: golangci-lint-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('**/go.sum', 'scripts/install_lint_tools.sh') }}
           restore-keys: |
             golangci-lint-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
             golangci-lint-${{ runner.os }}-
@@ -44,6 +45,8 @@ jobs:
       - name: Install lint tools
         run: |
           make install-lint-tools
+          command -v golangci-lint
+          golangci-lint version
 
       - name: Cache lefthook
         uses: actions/cache@v4
@@ -55,30 +58,44 @@ jobs:
 
       - name: Run lefthook (push)
         if: github.event_name == 'push'
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          # Get changed files and pass them as arguments
-          FILES=$(git diff --name-only "${{ github.event.before }}" HEAD | tr '\n' ' ')
-          if [[ -n "$FILES" ]]; then
-            lefthook run pre-commit --file $FILES
+          set -euo pipefail
+          # A new branch or tag has an all-zero "before", and after a force push
+          # the old tip is usually not in the checkout. Lint those against the
+          # default branch instead of the previous tip.
+          if [[ -z "$BEFORE" || "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+            BASE="origin/${DEFAULT_BRANCH}"
+          else
+            BASE="$BEFORE"
           fi
+          make lint-ci DIFF_FROM_BRANCH_NAME="$BASE"
 
       - name: Run lefthook (pull_request)
         if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
         run: |
-          export BASE_BRANCH=${{ github.base_ref }}
-          git fetch origin $BASE_BRANCH
-          if [[ -z "$BASE_BRANCH" ]]; then
-            BASE_BRANCH="master"
-          fi
-          make lint-ci DIFF_FROM_BRANCH_NAME=origin/$BASE_BRANCH
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
+          make lint-ci DIFF_FROM_BRANCH_NAME="origin/${BASE_BRANCH}"
 
+      # Fixers (trailing-whitespace, mixed-line-ending, golangci-lint --fix)
+      # exit 0 after rewriting a file, so a dirty tree is a lint failure.
       - name: Check modified files
-        if: failure()
+        if: ${{ !cancelled() }}
+        shell: bash
         run: |
           if [[ -n $(git status --porcelain) ]]; then
             echo "::error::Files were modified by lefthook. Please run 'lefthook run pre-commit' locally and commit the changes."
             git status --porcelain
             git diff
+            exit 1
           fi
 
   complexity:

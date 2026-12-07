@@ -125,7 +125,7 @@ func TestBumDevmapSync(t *testing.T) {
 	ifUp = dummyIfindex(t, "bumdm-up")
 	ac(1, 100, bumTestBD)
 	ac(ifA, 0, 999) // another BD
-	peer(1, true)         // RT2 unicast peer: not flooded
+	peer(1, true)   // RT2 unicast peer: not flooded
 	peer(EsPeerIndexBase, false)
 	peer(2, false)
 

@@ -89,7 +89,8 @@ pre-commit:
         [ -n "$ARGS" ] && buf lint "$BUF_ROOT" $ARGS
 
     golangci-lint:
-      glob: "**/*.go"
+      # Also run when the lint config or the module's dependencies change.
+      glob: "{*.go,**/*.go,.golangci.yml,go.mod,go.sum}"
       run: golangci-lint run --timeout 5m --fix
 
     cccc:

@@ -16,19 +16,19 @@ import (
 // listed. Maps absent from the plugin ELF are fine; plugins only replace what
 // they declare.
 var expectedMapValueTypes = map[string]string{
-	"sid_function_map":      "sid_function_entry",
-	"sid_aux_map":           "sid_aux_entry",
-	"headend_v4_map":        "headend_entry",
-	"headend_v6_map":        "headend_entry",
-	"headend_l2_map":        "headend_entry",
-	"fdb_map":               "fdb_entry",
-	"bd_peer_map":           "headend_entry",
-	"bd_peer_reverse_map":   "bd_peer_reverse_val",
-	"dx2v_map":              "dx2v_entry",
-	"scratch_map":           "scratch_buf",
-	"tailcall_ctx_map":      "tailcall_ctx",
-	"ecmp_group_map":        "ecmp_group_info",
-	"ecmp_path_map":         "headend_entry",
+	"sid_function_map":    "sid_function_entry",
+	"sid_aux_map":         "sid_aux_entry",
+	"headend_v4_map":      "headend_entry",
+	"headend_v6_map":      "headend_entry",
+	"headend_l2_map":      "headend_entry",
+	"fdb_map":             "fdb_entry",
+	"bd_peer_map":         "headend_entry",
+	"bd_peer_reverse_map": "bd_peer_reverse_val",
+	"dx2v_map":            "dx2v_entry",
+	"scratch_map":         "scratch_buf",
+	"tailcall_ctx_map":    "tailcall_ctx",
+	"ecmp_group_map":      "ecmp_group_info",
+	"ecmp_path_map":       "headend_entry",
 }
 
 // expectedMapKeyTypes pins BTF key-type names the same way, for the shared

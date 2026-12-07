@@ -665,7 +665,6 @@ func (s *SidFunctionServer) usidClaimOwner(addr netip.Addr) (netip.Prefix, bool,
 	return netip.Prefix{}, false, nil
 }
 
-
 // SidFunctionDelete deletes SID function entries
 func (s *SidFunctionServer) SidFunctionDelete(
 	ctx context.Context,

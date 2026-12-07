@@ -11,7 +11,7 @@ If you are using an AI coding assistant (Claude Code, Antigravity, Codex, Cursor
 - **clang / LLVM**: required for building C XDP plugin examples (`make sdk-test`)
 - **Linux with root / `CAP_BPF` privileges**: required for privileged BPF and netns tests
 
-Install all lint and complexity tools (including `golangci-lint`, `buf`, `yamllint`, `taplo`, and `cccc`) and enable git hooks:
+Install all lint and complexity tools (including `golangci-lint`, `buf`, `yamllint`, `taplo`, and `cccc`) and enable git hooks. `golangci-lint` is pinned to the v2 release set in `scripts/install_lint_tools.sh` and configured by `.golangci.yml` (linters plus a `gofmt` check); the script installs that release into `~/.local/bin` when the `golangci-lint` on `PATH` reports any other version:
 
 ```bash
 make install-lint-tools

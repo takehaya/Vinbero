@@ -177,11 +177,11 @@ type MapOperator interface {
 
 // MapOperations provides operations for BPF maps
 type MapOperations struct {
-	objs     *BpfObjects
+	objs *BpfObjects
 	// encapHook receives the outer destinations of every write that can
 	// add an encapsulation (SetEncapChangeHook); nil disables it.
 	encapHook atomic.Pointer[func([]netip.Addr)]
-	auxAlloc *indexAllocator
+	auxAlloc  *indexAllocator
 	// Per-entry owner tracking for the main LPM maps. Paired HASH maps
 	// (key matches the corresponding main map) record the OwnerTag that
 	// wrote each entry; Create/Delete/Flush consult them to detect cross-

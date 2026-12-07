@@ -91,11 +91,8 @@ lint: ## Run lefthook, fmt and lint for this project.
 	lefthook run pre-commit --all-files
 
 .PHONY: lint-ci
-lint-ci: ## Run lefthook for CI
-	FILES="$$(git diff --name-only $(DIFF_FROM_BRANCH_NAME) HEAD | tr '\n' ' ')"; \
-	if [ -n "$$FILES" ]; then \
-		lefthook run pre-commit --file $$FILES; \
-	fi
+lint-ci: ## Run lefthook on the files changed since DIFF_FROM_BRANCH_NAME (used by CI)
+	./scripts/lint_changed_files.sh "$(DIFF_FROM_BRANCH_NAME)"
 
 .PHONY: complexity
 complexity: ## Check cognitive and cyclomatic complexity with cccc

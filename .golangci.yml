@@ -1,0 +1,41 @@
+# golangci-lint v2 configuration. The version is pinned in
+# scripts/install_lint_tools.sh.
+#
+# The linters are golangci-lint's v1 default set: errcheck, gosimple, govet,
+# ineffassign, staticcheck and unused, with v1's default exclusions. gofmt
+# checks formatting on top of that.
+version: "2"
+
+linters:
+  # errcheck, govet, ineffassign, staticcheck, unused. In v2, staticcheck
+  # also contains the former gosimple linter.
+  default: standard
+  settings:
+    staticcheck:
+      # SA (staticcheck) and S (gosimple) checks. v2's staticcheck would also
+      # run the stylecheck (ST) and quickfix (QF) checks, which are not part
+      # of the v1 default set.
+      checks:
+        - "all"
+        - "-ST*"
+        - "-QF*"
+  exclusions:
+    # Skip files whose header says they are generated (protobuf, bpf2go),
+    # matched loosely as v1 did.
+    generated: lax
+    # v1's default exclusion rules: unchecked errors from Close, Flush,
+    # os.Remove, fmt.Print* and similar, and known false positives.
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+
+formatters:
+  # `golangci-lint run` reports unformatted files and `--fix` (as in
+  # lefthook) rewrites them. Formatting follows the go/printer that the
+  # golangci-lint binary was built with (Go 1.27 for v2.15.0).
+  enable:
+    - gofmt
+  exclusions:
+    generated: lax

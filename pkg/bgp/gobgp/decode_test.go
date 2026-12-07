@@ -12,7 +12,7 @@ func TestDecodeSRv6SID(t *testing.T) {
 	psid := &gobgppkt.PathAttributePrefixSID{
 		TLVs: []gobgppkt.PrefixSIDTLVInterface{
 			&gobgppkt.SRv6ServiceTLV{
-				TLV:     gobgppkt.TLV{Type: gobgppkt.TLVTypeSRv6L3Service},
+				TLV: gobgppkt.TLV{Type: gobgppkt.TLVTypeSRv6L3Service},
 				SubTLVs: []gobgppkt.PrefixSIDTLVInterface{
 					&gobgppkt.SRv6InformationSubTLV{SID: sid.AsSlice()},
 				},
@@ -43,7 +43,7 @@ func TestDecodeSRv6SID_Transposition(t *testing.T) {
 	psid := &gobgppkt.PathAttributePrefixSID{
 		TLVs: []gobgppkt.PrefixSIDTLVInterface{
 			&gobgppkt.SRv6ServiceTLV{
-				TLV:     gobgppkt.TLV{Type: gobgppkt.TLVTypeSRv6L3Service},
+				TLV: gobgppkt.TLV{Type: gobgppkt.TLVTypeSRv6L3Service},
 				SubTLVs: []gobgppkt.PrefixSIDTLVInterface{
 					&gobgppkt.SRv6InformationSubTLV{
 						SID: onWire.AsSlice(),
@@ -78,7 +78,7 @@ func TestDecodeSRv6SID_TranspositionMalformed(t *testing.T) {
 	psid := &gobgppkt.PathAttributePrefixSID{
 		TLVs: []gobgppkt.PrefixSIDTLVInterface{
 			&gobgppkt.SRv6ServiceTLV{
-				TLV:     gobgppkt.TLV{Type: gobgppkt.TLVTypeSRv6L3Service},
+				TLV: gobgppkt.TLV{Type: gobgppkt.TLVTypeSRv6L3Service},
 				SubTLVs: []gobgppkt.PrefixSIDTLVInterface{
 					&gobgppkt.SRv6InformationSubTLV{
 						SID: netip.MustParseAddr("fd00:200::").AsSlice(),
