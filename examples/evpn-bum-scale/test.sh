@@ -189,16 +189,23 @@ s.send(dst + s.getsockname()[4] + b"\x88\xb5" + sys.argv[3].encode().ljust(46, b
 
 # capture_all <tag> [filter...]: starts one capture per core port in each
 # direction and one per host, receive side; CAP_PIDS holds them.
+#
+# -s 256: on a veth, tcpdump sizes each slot of its 2 MiB capture ring for a
+# 64 KiB packet, so the ring holds 32 frames, and frames in both directions
+# take a slot (-Q drops the other direction only after reading it). The 32
+# copies of a flood reach the sender's core port at once, so one unread
+# BGP frame there would cost a copy. With 256-byte slots the ring holds
+# thousands; the tag lies within the first 256 bytes of every copy.
 capture_all() {
     local tag="$1" i
     shift
     CAP_PIDS=()
     for i in $(seq 1 "$NUM_PES"); do
-        capture_start ebs-core "ebs-c$i" "$TMP/$tag.core-out$i.pcap" -Q out "$@"
+        capture_start ebs-core "ebs-c$i" "$TMP/$tag.core-out$i.pcap" -s 256 -Q out "$@"
         CAP_PIDS+=("$CAPTURE_PID")
-        capture_start ebs-core "ebs-c$i" "$TMP/$tag.core-in$i.pcap" -Q in "$@"
+        capture_start ebs-core "ebs-c$i" "$TMP/$tag.core-in$i.pcap" -s 256 -Q in "$@"
         CAP_PIDS+=("$CAPTURE_PID")
-        capture_start "ebs-ce$i" "ebs-h$i" "$TMP/$tag.ce$i.pcap" -Q in "$@"
+        capture_start "ebs-ce$i" "ebs-h$i" "$TMP/$tag.ce$i.pcap" -s 256 -Q in "$@"
         CAP_PIDS+=("$CAPTURE_PID")
     done
 }
@@ -215,6 +222,8 @@ capture_stop_all() {
 # PE whose host must receive none (split horizon on an Ethernet Segment).
 check_flood() {
     local desc="$1" tag="$2" s="$3" skip="${4:-}" i want
+    # A capture that dropped frames cannot count copies.
+    expect_eq "[$desc] frames the captures dropped" "$(capture_drops "$TMP/$tag".*.pcap)" 0
     for i in $(seq 1 "$NUM_PES"); do
         if [ "$i" = "$s" ]; then
             expect_eq "[$desc] copies the sender PE $s put into the core" \

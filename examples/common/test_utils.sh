@@ -274,6 +274,16 @@ capture_count() {
     tcpdump -r "$1" 2> /dev/null | wc -l
 }
 
+# capture_drops <pcap>...: frames the kernel dropped because the capture
+# ring was full, summed over the stopped captures (capture_start) that wrote
+# <pcap>...; tcpdump reports them as it exits.
+capture_drops() {
+    local p
+    for p in "$@"; do
+        cat "$p.log" 2> /dev/null
+    done | awk '/dropped by kernel/ {n += $1} END {print n + 0}'
+}
+
 # resolve_neigh <ns> <addr> [vrf]: pings <addr> from <ns> (from inside <vrf>
 # when given) until the kernel holds a resolved neighbour entry for it;
 # returns 1 after 5 tries. bpf_fib_lookup redirects only toward a resolved
