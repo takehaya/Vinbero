@@ -740,8 +740,9 @@ func (s *VrfServer) VrfAcAdd(
 	}
 	// Roll back only what this call changed: if the AC was already present
 	// (added == false), a reconcile failure must not remove the pre-existing
-	// AC. A VRF this call created goes again; its id stays retired.
-	undo := func() error { return nil }
+	// AC, only put its mark back. A VRF this call created goes again; its id
+	// stays retired.
+	undo := s.remarkRuntimeAC(name, acVal, added, ac.GetRemoveWithInterface())
 	if added {
 		undo = func() error {
 			s.mgr.RemoveAC(name, acVal)
@@ -758,7 +759,9 @@ func (s *VrfServer) VrfAcAdd(
 		}
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	s.markRuntimeAC(name, acVal, added, ac.GetRemoveWithInterface())
+	if added {
+		s.mgr.MarkRuntimeAC(name, acVal, ac.GetRemoveWithInterface())
+	}
 	if err := s.mgr.Save(); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, notSaved("ac added", err))
 	}
@@ -767,12 +770,21 @@ func (s *VrfServer) VrfAcAdd(
 	return connect.NewResponse(&v1.VrfAcAddResponse{Vrf: vrfToProto(v)}), nil
 }
 
-// markRuntimeAC records an AC VrfAcAdd added, and whether it goes with its
-// interface. A repeated add of a runtime AC takes the request's
-// remove_with_interface; one of the config stays the config's.
-func (s *VrfServer) markRuntimeAC(name string, ac vrf.AC, added, removeWithInterface bool) {
-	if added || (s.mgr.IsRuntimeAC(name, ac) && s.mgr.RemovesWithInterface(name, ac) != removeWithInterface) {
-		s.mgr.MarkRuntimeAC(name, ac, removeWithInterface)
+// remarkRuntimeAC gives a runtime AC that a repeated VrfAcAdd names the
+// request's remove_with_interface before the reconcile, so the request
+// decides whether that reconcile removes it when its interface is gone, and
+// returns the undo that puts the old mark back. A new AC is marked after
+// its first reconcile (it must resolve first); one of the config stays the
+// config's.
+func (s *VrfServer) remarkRuntimeAC(name string, ac vrf.AC, added, removeWithInterface bool) func() error {
+	was := s.mgr.RemovesWithInterface(name, ac)
+	if added || !s.mgr.IsRuntimeAC(name, ac) || was == removeWithInterface {
+		return func() error { return nil }
+	}
+	s.mgr.MarkRuntimeAC(name, ac, removeWithInterface)
+	return func() error {
+		s.mgr.MarkRuntimeAC(name, ac, was)
+		return nil
 	}
 }
 

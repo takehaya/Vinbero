@@ -1164,20 +1164,6 @@ type Programmer interface {
 	SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8) error
 }
 
-// enabledLocked reports whether the data-plane front door should be active:
-// any VRF has an AC, or default-deny is on.
-func (m *Manager) enabledLocked() bool {
-	if m.policy.DefaultDeny {
-		return true
-	}
-	for _, v := range m.byName {
-		if len(v.ACs) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // Reconcile resolves every VRF's AC interface names to ifindexes and programs
 // ingress_vrf_map ({ifindex, vlan} -> vrf_id) plus the global policy. As the
 // single owner of ingress_vrf_map it does a full make-before-break replace
@@ -1185,23 +1171,39 @@ func (m *Manager) enabledLocked() bool {
 // a misconfigured AC surfaces rather than silently disappearing. The
 // exception is a runtime AC whose interface is gone: it is skipped with a
 // warning and kept until VrfAcRemove, or, if it goes with its interface
-// (MarkRuntimeAC), removed and the state saved.
+// (MarkRuntimeAC), removed and the state saved once the data plane no longer
+// has it, so a failed map write removes nothing.
 func (m *Manager) Reconcile(resolve func(string) (uint32, error), prog Programmer) error {
 	snaps, pol := m.reconcileSnapshot()
 	mapping, gone, err := m.resolveACs(snaps, resolve)
 	if err != nil {
 		return err
 	}
-	if len(gone) > 0 {
-		m.dropGoneACs(gone)
-	}
-	m.mu.RLock()
-	enabled := m.enabledLocked()
-	m.mu.RUnlock()
+	enabled := pol.DefaultDeny || keepsAnAC(snaps, gone)
 	if err := prog.SetIngressVrf(mapping); err != nil {
 		return err
 	}
-	return prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction)
+	if err := prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction); err != nil {
+		return err
+	}
+	if len(gone) > 0 {
+		m.dropGoneACs(gone)
+	}
+	return nil
+}
+
+// keepsAnAC reports whether a VRF of the snapshot has an AC that is not in
+// gone. The data-plane front door is active while any VRF has an AC, or
+// default-deny is on.
+func keepsAnAC(snaps []acSnapshot, gone []runtimeACKey) bool {
+	for _, s := range snaps {
+		for _, ac := range s.acs {
+			if !slices.Contains(gone, runtimeACKey{s.name, ac}) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // acSnapshot is one VRF's ACs as Reconcile resolves them.

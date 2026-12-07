@@ -14,9 +14,14 @@ type fakeProg struct {
 	enabled     bool
 	defaultDeny bool
 	denyAction  uint8
+	// err fails SetIngressVrf.
+	err error
 }
 
 func (f *fakeProg) SetIngressVrf(m map[bpf.IngressACKey]uint32) error {
+	if f.err != nil {
+		return f.err
+	}
 	f.mapping = m
 	return nil
 }

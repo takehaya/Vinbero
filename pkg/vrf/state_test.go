@@ -502,6 +502,37 @@ func TestState_ACRemovedWithItsInterface(t *testing.T) {
 	}
 }
 
+// The AC goes only once the data plane no longer has it: a failed map write
+// keeps it, in memory and in the state file, for the next Reconcile. The
+// front door goes off with the last AC.
+func TestState_ACWithInterfaceKeptOnMapWriteFailure(t *testing.T) {
+	store := &fakeStore{}
+	m := NewManager()
+	m.SetStore(store)
+	pod := AC{"vb0", 0}
+	addRuntimeAC(t, m, "tenant", pod)
+	m.MarkRuntimeAC("tenant", pod, true)
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	saves := len(store.saved)
+	fp := &fakeProg{err: errors.New("map update failed")}
+	if err := m.Reconcile(goneResolver(nil), fp); err == nil {
+		t.Fatal("Reconcile hid the map write failure")
+	}
+	if !m.RemovesWithInterface("tenant", pod) || len(store.saved) != saves {
+		t.Fatal("the AC went although the data plane still has it")
+	}
+	fp.err = nil
+	fp.enabled = true
+	if err := m.Reconcile(goneResolver(nil), fp); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := m.Get("tenant"); len(v.ACs) != 0 || fp.enabled {
+		t.Errorf("after the write ACs = %v, front door enabled %v; want none and off", v.ACs, fp.enabled)
+	}
+}
+
 // The AC goes only when the interface is reported gone: a lookup that fails
 // otherwise says nothing about it, and Reconcile fails as before.
 func TestState_ACWithInterfaceKeptOnLookupFailure(t *testing.T) {
