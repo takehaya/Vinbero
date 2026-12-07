@@ -6,7 +6,7 @@ Runs the `vinbero` CNI plugin the way a container runtime does, with
 `CNI_COMMAND` in the environment and the network configuration on stdin.
 Two PE namespaces run vinberod with an iBGP VPNv4 session between their
 loopbacks; empty namespaces stand in for pods: `pod1`, `pod1b`, `pod1x`
-and `pod3` to `pod6` on PE1, `pod2` and `pod2x` on PE2. IPAM is the
+and `pod3` to `pod12` on PE1, `pod2` and `pod2x` on PE2. IPAM is the
 reference `host-local` plugin.
 
 `pod1`, `pod1b` and `pod2` are in tenant-a (table 100, route target
@@ -51,6 +51,9 @@ The test checks that:
   neither /32 is advertised again
 - a DEL during a vinberod restart (`pod4`) waits for it and ends as a
   normal DEL
+- six pods (`pod7` to `pod12`) added at once and deleted at once, as
+  separate plugin processes, are each wired with their own address and
+  leave nothing behind, and one pod's racing ADD and DEL do too
 
 The test looks for `host-local` in `$CNI_PLUGIN_DIR`, `/opt/cni/bin` and
 `/usr/lib/cni` (Debian and Ubuntu: `apt install containernetworking-plugins`).

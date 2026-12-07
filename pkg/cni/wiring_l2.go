@@ -16,21 +16,7 @@ import (
 // tenant and on the data plane, so a pod frame is never classified as global
 // (vrf 0) or forwarded before the bridge domain owns it.
 func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf *NetConf, args *skel.CmdArgs, a *Attachment, tmpIf string) (*current.Result, error) {
-	// The bridge domain is declared in the node's vinberod config. Fail the
-	// ADD if the facet or binding is not there: the plugin never creates one.
-	if err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID); err != nil {
-		return nil, err
-	}
-	if conf.WantsBinding() {
-		if err := daemon.EnsureBinding(ctx, Binding{
-			VRF: conf.VRF, RD: conf.RD, RTs: conf.RTs, Locator: conf.Locator, MaxPrefixes: conf.MaxPrefixes,
-		}); err != nil {
-			return nil, err
-		}
-	}
-	// Close the bridge's path into the host stack before any pod port joins
-	// it (idempotent; the bridge may already carry other pods).
-	if err := p.Net.HardenBridge(conf.Bridge); err != nil {
+	if err := store.withNodeLock(func() error { return p.provisionBridgeDomain(ctx, daemon, conf) }); err != nil {
 		return nil, err
 	}
 
@@ -83,6 +69,27 @@ func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf 
 		}},
 		DNS: conf.DNS,
 	}, nil
+}
+
+// provisionBridgeDomain makes sure of the bridge domain, its binding and
+// the bridge's hardening, which every pod of the bridge domain shares: run
+// it under the node lock (see provisionVRF).
+func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, conf *NetConf) error {
+	// The bridge domain is declared in the node's vinberod config. Fail the
+	// ADD if the facet or binding is not there: the plugin never creates one.
+	if err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID); err != nil {
+		return err
+	}
+	if conf.WantsBinding() {
+		if err := daemon.EnsureBinding(ctx, Binding{
+			VRF: conf.VRF, RD: conf.RD, RTs: conf.RTs, Locator: conf.Locator, MaxPrefixes: conf.MaxPrefixes,
+		}); err != nil {
+			return err
+		}
+	}
+	// Close the bridge's path into the host stack before any pod port joins
+	// it (idempotent; the bridge may already carry other pods).
+	return p.Net.HardenBridge(conf.Bridge)
 }
 
 // teardownL2 undoes an L2 attachment in reverse. Forwarding is stopped before

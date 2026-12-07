@@ -179,7 +179,7 @@ func TestOpLogOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if e.Name() != ".lock" && e.Name() != sweptMarker {
+		if e.Name() != compatLockFile && e.Name() != nodeLockFile && e.Name() != sweptMarker && e.Name() != "locks" {
 			t.Errorf("unexpected file %s without opLog", e.Name())
 		}
 	}
