@@ -11,14 +11,21 @@ The policy defines named contexts and grants by family, route target, peer, and 
 Route-target families require explicit RT grants; unicast grants require both peer and prefix restrictions.
 Each grant combines its restrictions with AND; multiple grants combine with OR.
 A path may belong to several contexts, but the View stores it once.
-The configure envelope contains only context names and families, plus the operator's original payload and codec identifier.
+The configure envelope contains only context names and families, the most paths the host delivers at once, plus the operator's original payload and codec identifier.
 The guest cannot enlarge that catalog.
 
 ```go
 input, err := cplane.DecodeInputConfig(configBytes, guest.InputFeatures())
 if err != nil { return err }
-view, err := routes.NewView(input, routes.Limits{MaxPaths: 4096, MaxBytes: 8 << 20})
+view, err := routes.NewView(input, routes.Limits{})
 ```
+
+The host delivers at most the policy's `max_paths` paths (default 4,096, at most 65,536) and passes that number in the envelope as `InputConfig.MaxPaths`.
+Zero `routes.Limits` fields follow it: `MaxPaths` takes the host's number, and `MaxBytes` takes 2 KiB per path, never less than 8 MiB.
+`resolve.NewEngine` with a zero `MaxWork` likewise allows 256 units of work per path the View may hold, never less than 2^20.
+Raising `max_paths` in the policy therefore raises what the guest keeps; it does not raise the WASM memory limit, which is set separately (`settings.cplane_plugins.limits.max_memory_pages`).
+A host that does not send the number leaves the defaults of 4,096 paths, 8 MiB and 2^20 work.
+A plugin that states its own limits keeps them.
 
 `routes.View` starts unready and becomes readable after a complete BGP start/end replay.
 It keys paths by host-supplied identity, including peer and ADD-PATH ID, independently of attributes.

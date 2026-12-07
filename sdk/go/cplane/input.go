@@ -7,11 +7,14 @@ import (
 
 // InputConfig is the configure envelope explicitly selected by input API v1.
 // Payload is the unchanged operator configuration for the plugin itself.
+// MaxPaths is the most paths the host delivers at once (the registration's
+// input max_paths); zero means a host that does not say.
 type InputConfig struct {
 	Version  uint32
 	Payload  []byte
 	Codec    string
 	Contexts []InputContext
+	MaxPaths uint32
 }
 type InputContext struct {
 	Name     string
@@ -25,11 +28,15 @@ func DecodeInputConfig(data []byte, features uint64) (InputConfig, error) {
 	}
 	err := decodeMessage(data, func(d *wire.Decoder) bool {
 		switch d.Field {
-		case 1:
+		case 1, 5:
 			if d.Type != wire.Varint || d.Uint > 1<<32-1 {
 				return false
 			}
-			out.Version = uint32(d.Uint)
+			if d.Field == 1 {
+				out.Version = uint32(d.Uint)
+			} else {
+				out.MaxPaths = uint32(d.Uint)
+			}
 		case 2, 3, 4:
 			if d.Type != wire.Bytes {
 				return false

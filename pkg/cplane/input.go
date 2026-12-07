@@ -219,7 +219,7 @@ func (p *inputPolicy) configure(payload []byte) ([]byte, error) {
 	if p == nil {
 		return payload, nil
 	}
-	cfg := &v1.PluginInputConfig{Version: 1, Payload: payload, Codec: bgp.BGPPathCodec}
+	cfg := &v1.PluginInputConfig{Version: 1, Payload: payload, Codec: bgp.BGPPathCodec, MaxPaths: uint32(p.maxPaths)}
 	for _, c := range p.contexts {
 		cfg.Contexts = append(cfg.Contexts, &v1.PluginInputContext{Name: c.spec.Name, Families: c.families})
 	}

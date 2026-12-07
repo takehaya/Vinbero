@@ -701,9 +701,16 @@ grants を誤読しても宣言が拒否されるだけで、書ける範囲は�
 guest は、`grants` を提供しない host では import の検査で起動前に拒否されます。
 
 MUP と EVPN の context input envelope には grants を入れていません。envelope が
-運ぶのは、host が経路を絞り込む context の割り当てと operator の payload です。
+運ぶのは、host が経路を絞り込む context の割り当て、host が一度に渡す path の
+上限 (input policy の `max_paths`。既定 4096、最大 65536) と operator の payload です。
 grants は context 登録の plugin も同じ関数で読めるので、envelope の形式は
 変えずに済みます。
+
+SDK の `routes.View` と `resolve.Engine` は、制限を指定しないと envelope の
+`max_paths` に合わせて保持する path の数、byte 数 (1 path あたり 2 KiB、最小 8 MiB)、
+評価の work (1 path あたり 256、最小 2^20) を決めます。MUP と EVPN の controller は
+この既定を使うので、policy の `max_paths` を上げると guest が保持できる経路も増えます。
+WASM の memory 上限は別の設定 (`settings.cplane_plugins.limits.max_memory_pages`) です。
 
 ## claim と built-in state の関係
 

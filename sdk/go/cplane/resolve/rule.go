@@ -179,7 +179,18 @@ type Issue struct {
 	Rule, Code, Reason string
 	Key                cplane.BGPPathKey
 }
+
+// Limits bound an Engine. Zero MaxWork takes WorkPerPath for each path the
+// View may hold, and never less than DefaultMaxWork, so a larger View is not
+// refused for the work its own size implies.
 type Limits struct{ MaxRules, MaxWork, MaxIssues int }
+
+// Defaults for an Engine whose limits are not given.
+const (
+	DefaultMaxWork = 1 << 20
+	WorkPerPath    = DefaultMaxWork / routes.DefaultMaxPaths
+)
+
 type Status struct {
 	Ready    bool
 	Revision uint64
@@ -223,7 +234,7 @@ func NewEngine(v *routes.View, limits Limits) (*Engine, error) {
 		limits.MaxRules = 16
 	}
 	if limits.MaxWork == 0 {
-		limits.MaxWork = 1 << 20
+		limits.MaxWork = max(DefaultMaxWork, v.Limits().MaxPaths*WorkPerPath)
 	}
 	if limits.MaxIssues == 0 {
 		limits.MaxIssues = 128
