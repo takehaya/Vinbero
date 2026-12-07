@@ -11,6 +11,7 @@ from pathlib import Path
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -28,7 +29,7 @@ NOT_READY_EXIT = 3
 LOAD_SCOPE = "10.1.0.0/16"
 SID_A, SID_B = "fd00:a::100", "fd00:b::100"
 ENDPOINTS = {SID_A: "pe-a", SID_B: "pe-b"}
-MODES = ("builtin", "builtin-idle", "cplane", "cplane-native", "relay", "direct", "composition-native", "composition-wasm")
+MODES = ("builtin", "builtin-idle", "cplane", "cplane-native", "relay", "direct", "composition-native", "composition-wasm", "fault")
 GROUP_MODES = ("builtin", "builtin-idle")
 # results.csv of a ladder trial; analysis.py recomputes every column from the raw records.
 LADDER_FIELDS = ("trial", "mode", "load_rate", "load_burst", "prefixes", "updates_ok", "updates_skipped",
@@ -36,17 +37,36 @@ LADDER_FIELDS = ("trial", "mode", "load_rate", "load_burst", "prefixes", "update
                  "old_after_first_new", "other_endpoint", "sentinel_misdelivered", "drain_us", "burst_us",
                  "final_ok", "plugin_dropped", "plugin_snapshots", "cpu_s", "cpu_per_1k_s", "probes_sent",
                  "probes_received", "quality_flags")
-PLUGIN_MODES = ("cplane", "cplane-native", "builtin-idle", "composition-native", "composition-wasm")
+# Modes that run only as a step of the update ladder.
+LADDER_ONLY_MODES = ("fault",)
+PLUGIN_MODES = ("cplane", "cplane-native", "builtin-idle", "composition-native", "composition-wasm", "fault")
+# The fault mode runs a second plugin, F, beside the measured one (V). F owns
+# FAULT_SCOPE and is armed by TRIGGER_PREFIX; the builtin applier keeps
+# FIXED_PREFIX on PE A throughout and carries its own probe stream.
+FAULT_PLUGIN = "rq1-faulty"
+FAULT_SCOPE = "10.99.0.0/16"
+TRIGGER_PREFIX = "10.99.200.0/24"
+FIXED_PREFIX = "10.0.3.0/24"
+# Daemon log messages that record a failure of F. A line counts only when it
+# also names F. apply_begin is left out: an instance refused a capability it
+# was not granted logs it at every start, failure or not.
+FAULT_RECORDS = ("restarting a control-plane plugin after a failed call",
+                 "control-plane plugin stopped after repeated failures",
+                 "plugin apply_put failed",
+                 "plugin apply_commit failed",
+                 "dropped log lines from a plugin writing faster than the limit")
+# F's counters whose change marks a recorded failure.
+FAULT_COUNTERS = ("since", "restarts", "dead", "pendingDeclarations", "outputFailure")
 
 
-def rpc(address, service, method, body=None):
+def rpc(address, service, method, body=None, timeout=2):
     request = urllib.request.Request(
         f"http://{address}/vinbero.v1.{service}/{method}",
         data=json.dumps(body or {}).encode(),
         headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1"},
     )
     # Environment proxy settings must not redirect namespace-local RPCs.
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=2) as response:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -70,13 +90,49 @@ def verify_entry(entry, sid):
     require(entry.get("dstAddr") == sid, "wrong outer destination")
 
 
-def wanted_entries(sid, load):
+def wanted_entries(sid, load, mode=None):
     """The prefix -> SID map a state must hold: the sentinel (PREFIX) unless
-    sid is None, and every load prefix."""
+    sid is None, every load prefix, and in the fault mode the builtin's fixed
+    prefix."""
     wanted = dict(load or {})
     if sid is not None:
         wanted[PREFIX] = sid
+    if mode == "fault":
+        wanted[FIXED_PREFIX] = SID_A
     return wanted
+
+
+def in_fault_scope(prefix):
+    try:
+        return ipaddress.ip_network(prefix).subnet_of(ipaddress.ip_network(FAULT_SCOPE))
+    except (TypeError, ValueError):
+        return False
+
+
+def measured_entries(entries, mode):
+    """The headend entries a mode checks: in the fault mode F's own entries
+    are what the run observes, not part of the state it requires."""
+    if mode != "fault":
+        return entries
+    return [e for e in entries if not in_fault_scope(e.get("triggerPrefix"))]
+
+
+def split_plugins(plugins, mode):
+    """(the measured plugins, F's stats or None)."""
+    if mode != "fault":
+        return plugins, None
+    faulty = [p for p in plugins if p.get("name") == FAULT_PLUGIN]
+    require(len(faulty) == 1, "fault plugin is absent")
+    return [p for p in plugins if p.get("name") != FAULT_PLUGIN], faulty[0]
+
+
+def verify_faulty(plugin):
+    """F before its trigger: registered, replayed and holding nothing."""
+    require(plugin.get("endpointBehaviors") == [0x80FA], "wrong fault plugin behavior claim")
+    require(plugin.get("scope", {}).get("headendPrefixes") == [FAULT_SCOPE], "wrong fault plugin scope")
+    require(not plugin.get("dead") and plugin.get("deliveryIdle") is True and int(plugin.get("snapshots", 0)) > 0,
+            "fault plugin has not finished its initial replay")
+    require(int(plugin.get("headendEntries", 0)) == 0, "fault plugin holds entries before its trigger")
 
 
 def verify(state, mode, sid, previous=None, load=None):
@@ -93,7 +149,11 @@ def verify(state, mode, sid, previous=None, load=None):
         require(not entries and not groups and not plugins, "initial state is not empty")
         return
 
-    wanted = wanted_entries(sid, load)
+    plugins, faulty = split_plugins(plugins, mode)
+    if faulty is not None and previous is None:
+        verify_faulty(faulty)
+    entries = measured_entries(entries, mode)
+    wanted = wanted_entries(sid, load, mode)
     by_prefix = {e.get("triggerPrefix"): e for e in entries}
     require(len(by_prefix) == len(entries), "duplicate headend entries")
     if load is None:
@@ -113,13 +173,19 @@ def verify(state, mode, sid, previous=None, load=None):
         for prefix, want in wanted.items():
             members = by_group[prefix][0].get("members", [])
             require(len(members) == 1 and members[0].get("segments") == [want], "wrong group SID")
+    elif mode == "fault":
+        # The builtin applier puts its fixed prefix in a group of its own.
+        require(len(groups) == 1 and groups[0].get("prefixes") == [FIXED_PREFIX], "expected one builtin group, for the fixed prefix")
+        members = groups[0].get("members", [])
+        require(len(members) == 1 and members[0].get("segments") == [SID_A], "wrong group SID")
     else:
         require(not groups, "direct headend unexpectedly has an ECMP group")
 
     if mode not in PLUGIN_MODES:
         require(not plugins, "baseline unexpectedly has a plugin")
         return
-    verify_plugin(plugins, mode, previous, load is not None, len(wanted))
+    owned = len(wanted) - (mode == "fault")
+    verify_plugin(plugins, mode, previous, load is not None, owned)
 
 
 def verify_plugin(plugins, mode, previous, ladder, owned):
@@ -140,7 +206,7 @@ def verify_plugin(plugins, mode, previous, ladder, owned):
         if mode == "cplane-native":
             require(plugin.get("backend") == "native" and plugin.get("nativeId") == "custom-behavior" and
                     plugin.get("nativeVersion") == "1" and plugin.get("nativeIdentity"), "wrong native implementation")
-        elif mode == "cplane":
+        elif mode in ("cplane", "fault"):
             require(plugin.get("backend", "wasm") == "wasm", "wrong backend")
     require(not plugin.get("dead"), "plugin is dead")
     # A plugin that cannot keep up drops events and recovers from a fresh
@@ -187,8 +253,8 @@ def final_state(state, mode, expected, initial):
     measurement are recorded beside it.
     """
     load, sid = expected_load(expected)
-    wanted = wanted_entries(sid, load)
-    entries = {e.get("triggerPrefix"): e for e in state["headend"].get("headendv4s", [])}
+    wanted = wanted_entries(sid, load, mode)
+    entries = {e.get("triggerPrefix"): e for e in measured_entries(state["headend"].get("headendv4s", []), mode)}
     missing = sorted(set(wanted) - set(entries))
     extra = sorted(set(entries) - set(wanted))
     wrong = sorted(p for p in set(wanted) & set(entries)
@@ -200,8 +266,8 @@ def final_state(state, mode, expected, initial):
         result["error"] = ""
     except (KeyError, ValueError, AttributeError) as error:
         result["error"] = str(error)
-    plugins = state["plugins"].get("plugins", [])
-    before = initial["plugins"].get("plugins", [])
+    plugins = [p for p in state["plugins"].get("plugins", []) if p.get("name") == PLUGIN]
+    before = [p for p in initial["plugins"].get("plugins", []) if p.get("name") == PLUGIN]
     if plugins and before:
         plugin, start = plugins[0], before[0]
         result["plugin_dead"] = bool(plugin.get("dead"))
@@ -501,7 +567,7 @@ def not_ready_record(args):
     if record["daemon_alive"] and args.mode in PLUGIN_MODES:
         try:
             plugins = rpc(args.rpc, "PluginService", "CplanePluginStats").get("plugins", [])
-            record["plugin"] = plugins[0] if plugins else None
+            record["plugin"] = next((p for p in plugins if p.get("name") == PLUGIN), None)
         except (OSError, ValueError) as error:
             record["plugin_error"] = str(error)
     return record
@@ -546,7 +612,12 @@ def ladder_verdict(trial):
         metrics = sentinel_metrics(trial, events)
         flags += metrics.pop("quality_flags")
         verdict.update(metrics)
-    drain = json.loads((trial / "drain.json").read_text())
+    final = json.loads((trial / "final.json").read_text())
+    if final.get("daemon_exited") and not (trial / "drain.json").exists():
+        # The daemon died during a fault run, and rq1mapwatch with it.
+        drain = {"matched": False, "observed": {}, "interval_ns": 0, "max_sweep_ns": 0}
+    else:
+        drain = json.loads((trial / "drain.json").read_text())
     verdict["drain_matched"] = drain["matched"]
     observed = drain["observed"]["end_unix_ns"] if drain["matched"] else None
     verdict["drain_resolution_us"] = ((observed - drain["observed"]["prev_start_unix_ns"]) / 1000
@@ -561,24 +632,310 @@ def ladder_verdict(trial):
         # The tables matched before the update they should reflect, as a burst
         # of two rounds over the same prefixes ends where it started.
         flags.append("matched_before_reference")
-    final = json.loads((trial / "final.json").read_text())
     verdict["final_ok"] = final["final_ok"]
     verdict["final_error"] = final["error"]
     verdict["plugin_dropped"] = final.get("plugin_droppedEvents")
     verdict["plugin_snapshots"] = final.get("plugin_snapshots")
     verdict["plugin_restarted"] = final.get("plugin_restarted")
-    verdict.update(cpu_usage(trial, expected, observed))
+    verdict.update(cpu_usage(trial, expected, observed, bool(final.get("daemon_exited"))))
     verdict["quality_flags"] = ";".join(flags)
     return verdict
 
 
-def cpu_usage(trial, expected, observed):
+OBSERVED_FIELDS = FAULT_COUNTERS + ("headendEntries", "droppedEvents", "deliveryIdle",
+                                    "memoryPages", "memoryPeakPages", "memoryMaxPages")
+
+
+class LogFollower:
+    """New complete lines of a file that another process appends to."""
+
+    def __init__(self, path):
+        self.path, self.offset, self.partial = path, 0, b""
+
+    def read(self):
+        try:
+            with open(self.path, "rb") as log:
+                log.seek(self.offset)
+                data = log.read()
+        except OSError:
+            return []
+        self.offset += len(data)
+        *lines, self.partial = (self.partial + data).split(b"\n")
+        return [line.decode(errors="replace") for line in lines]
+
+
+def observe(address, log_path, out, hz, stop_file, timeout=0.5, clock=time.time_ns, sleep=time.sleep, log_hz=100):
+    """Record F's and V's plugin counters hz times a second, and every new
+    daemon log line, until stop_file exists. The log is followed on its own
+    thread, log_hz times a second, so a slow stats call does not delay it;
+    each line is stamped when first read, which bounds when the daemon wrote
+    it to one interval: the daemon's own timestamps have whole seconds only."""
+    lock, stop = threading.Lock(), threading.Event()
+    with open(out, "a") as stream:
+        def write(record):
+            with lock:
+                stream.write(json.dumps(record) + "\n")
+                stream.flush()
+
+        def follow():
+            follower = LogFollower(log_path)
+            while True:
+                last = stop.is_set()
+                lines = follower.read()
+                stamp = clock()
+                for line in lines:
+                    write({"kind": "log", "unix_ns": stamp, "line": line})
+                if last:
+                    return
+                stop.wait(1 / log_hz)
+
+        thread = threading.Thread(target=follow, daemon=True)
+        thread.start()
+        try:
+            while not Path(stop_file).exists():
+                at = clock()
+                # A record is stamped when the answer arrived: the state it
+                # shows held at some moment between request_ns and unix_ns.
+                try:
+                    plugins = rpc(address, "PluginService", "CplanePluginStats", timeout=timeout).get("plugins", [])
+                    write({"kind": "stats", "request_ns": at, "unix_ns": clock(), "plugins": {
+                        p.get("name"): {k: p.get(k) for k in OBSERVED_FIELDS} for p in plugins}})
+                except (OSError, ValueError) as error:
+                    write({"kind": "rpc_error", "request_ns": at, "unix_ns": clock(), "error": str(error)})
+                sleep(max(0, 1 / hz - (clock() - at) / 1e9))
+        finally:
+            # The follower reads once more after the stop, then returns.
+            stop.set()
+            thread.join()
+
+
+def read_observations(path):
+    stats, logs, errors = [], [], []
+    for record in read_events(path):
+        {"stats": stats, "log": logs, "rpc_error": errors}[record["kind"]].append(record)
+    return stats, logs, errors
+
+
+def fault_detection(trigger_ns, stats, logs):
+    """When the daemon first recorded F's failure after the trigger: a change
+    of F's counters in the 10 Hz stats, or a failure line naming F in its
+    log. Also when F was first and last running again (a new instance) and
+    when it was stopped. The baseline is the last answer that arrived before
+    the trigger; a poll that straddles the trigger is neither."""
+    before = [r for r in stats if r["unix_ns"] < trigger_ns and FAULT_PLUGIN in r["plugins"]]
+    base = before[-1]["plugins"][FAULT_PLUGIN] if before else None
+    result = {"stats_detect_ns": None, "log_detect_ns": None, "first_record": None, "restart_ns": None,
+              "last_restart_ns": None, "stop_ns": None}
+    since = base.get("since") if base else None
+    for r in stats:
+        f = r["plugins"].get(FAULT_PLUGIN)
+        if r.get("request_ns", r["unix_ns"]) < trigger_ns or f is None or base is None:
+            continue
+        if result["stats_detect_ns"] is None and any(f.get(k) != base.get(k) for k in FAULT_COUNTERS):
+            result["stats_detect_ns"] = r["unix_ns"]
+        if f.get("since") != since:
+            since = f.get("since")
+            result["restart_ns"] = result["restart_ns"] or r["unix_ns"]
+            result["last_restart_ns"] = r["unix_ns"]
+        if result["stop_ns"] is None and f.get("dead"):
+            result["stop_ns"] = r["unix_ns"]
+    for r in logs:
+        if r["unix_ns"] >= trigger_ns and FAULT_PLUGIN in r["line"]:
+            record = next((m for m in FAULT_RECORDS if m in r["line"]), None)
+            if record:
+                result["log_detect_ns"], result["first_record"] = r["unix_ns"], record
+                break
+    return result
+
+
+def lost_between(sent, received, start_ns, end_ns):
+    """Probes sent in [start_ns, end_ns) that reached no endpoint."""
+    return sum(seq not in received for seq, at in sent.items() if start_ns <= at < end_ns)
+
+
+def builtin_probe(trial, trigger_ns, end_ns):
+    """Probes to the builtin's fixed prefix: sent, and lost before the
+    trigger, from it on, and within [trigger_ns, end_ns)."""
+    sent = {int(seq): int(at) for seq, _tag, at in read_csv(trial / "builtin-sent.csv", ["seq", "tag", "sent_unix_ns"])}
+    received = {int(seq) for seq, _tag, _where, _at in read_csv(trial / "builtin-pea.csv", ["seq", "tag", "endpoint", "recv_unix_ns"])}
+    if received - set(sent):
+        raise ValueError("builtin-pea.csv: unknown probe")
+    # A sender held off the CPU sends nothing, and loses nothing: compare
+    # what it sent in the window with its schedule, and flag a gap.
+    schedule = json.loads((trial / "builtin-schedule.json").read_text())
+    step = 1_000_000_000 // schedule["rate"]
+    start, stop = max(trigger_ns, schedule["start_unix_ns"]), min(end_ns, schedule["start_unix_ns"] + schedule["duration_ns"])
+    planned = max(0, (stop - start) // step)
+    times = sorted(at for at in sent.values() if trigger_ns <= at < end_ns)
+    gap = max((b - a for a, b in zip([trigger_ns] + times, times + [min(end_ns, max(sent.values(), default=end_ns))])), default=0)
+    return {"builtin_sent": len(sent), "builtin_lost_before": lost_between(sent, received, 0, trigger_ns),
+            "builtin_lost": lost_between(sent, received, trigger_ns, math.inf),
+            "builtin_window_sent": len(times), "builtin_window_planned": planned,
+            "builtin_window_lost": lost_between(sent, received, trigger_ns, end_ns),
+            "builtin_window_gap_us": gap / 1000,
+            # Long enough to hide an outage; scheduling jitter is far shorter.
+            "builtin_probe_gap": len(times) < 0.95 * planned or gap > max(5 * step, 100_000_000),
+            "builtin_last_sent_ns": max(sent.values()) if sent else None,
+            # The stream reaches the window's end when its last probe is no
+            # more than one interval before it.
+            "builtin_covers_window": bool(sent) and max(sent.values()) + step >= end_ns}
+
+
+def sentinel_after(trial, ladder, trigger_ns, end_ns):
+    """V's sentinel from the trigger on: probes lost before it, after it and
+    within [trigger_ns, end_ns), counted from the probe records; and the
+    ladder's per-move delivery counts over the moves whose span reaches past
+    the trigger."""
+    sent, arrivals, _duplicates, _negatives = probe_records(trial)
+    times = {seq: at for seq, (at, _tag) in sent.items()}
+    moves = ladder.get("moves", [])
+    starts = [m["at_ns"] for m in moves]
+    # Each probe sent from the trigger on is judged against the move it was
+    # sent under, as the ladder judges it: delivered to a PE that is
+    # neither the move's old nor its new one, or to the old one after the
+    # new one was first reached. A move's first arrival on its new PE is its
+    # start plus its latency (or its late latency).
+    old_after = other = 0
+    for seq, at in times.items():
+        i = bisect.bisect_right(starts, at) - 1
+        if at < trigger_ns or i < 0 or seq not in arrivals:
+            continue
+        m, where = moves[i], arrivals[seq]
+        old, new = m.get("old"), m.get("new")
+        other += any(e not in (old, new) for e in where)
+        late = m.get("latency_us") if m.get("latency_us") is not None else m.get("late_latency_us")
+        first_new = m["at_ns"] + late * 1000 if late is not None else None
+        old_after += old in where and old != new and first_new is not None and where[old] >= first_new
+    return {"sentinel_lost_before": lost_between(times, arrivals, 0, trigger_ns),
+            "sentinel_lost_after": lost_between(times, arrivals, trigger_ns, math.inf),
+            "sentinel_window_lost": lost_between(times, arrivals, trigger_ns, end_ns),
+            "sentinel_after_old_after_first_new": old_after, "sentinel_after_other_endpoint": other,
+            # Only moves that started after the trigger can have been held up by it.
+            "sentinel_after_undetected": sum(m["at_ns"] >= trigger_ns and m["measurable"] and m["latency_us"] is None for m in moves)}
+
+
+def other_owner_changes(trial, trigger_ns, expected):
+    """Changes rq1mapwatch saw from the trigger until the driver told the
+    generator to stop (which withdraws every route) to entries that are
+    neither F's (its scope) nor the keys the generator moves (the sentinel
+    and the load prefixes), all in VRF 0's headend_v4: the builtin's fixed
+    prefix and any other key."""
+    path = trial / "maps.jsonl"
+    if not path.exists():
+        return None
+    stop = trial / "stop-load"
+    # The driver writes the time it told the generator to stop into the file.
+    text = stop.read_text().strip() if stop.exists() else ""
+    until = int(text) if text.isdigit() else (stop.stat().st_mtime_ns if stop.exists() else math.inf)
+    moving = {PREFIX} | {p["prefix"] for p in expected.get("prefixes") or []}
+    changes = 0
+    for record in read_events(path):
+        key = record.get("key")
+        if record.get("kind") not in ("set", "del") or not key:
+            continue
+        # A sweep sees a change made after the previous sweep started and
+        # before it ended itself: count it only when all of that lies after
+        # the trigger and before the stop.
+        made_after = record.get("prev_start_unix_ns") or record.get("start_unix_ns", 0)
+        if not (trigger_ns <= made_after and record.get("end_unix_ns", math.inf) < until):
+            continue
+        prefix = key.get("prefix", "")
+        if key.get("table") == "headend_v4" and key.get("vrf", 0) == 0 and (prefix in moving or in_fault_scope(prefix)):
+            continue
+        changes += 1
+    return changes
+
+
+def fault_verdict(trial, kind, detect_budget_ms, hold_ms=5000):
+    """Where one injected fault reached, and how soon the daemon recorded it.
+
+    impact is the widest of: node (the daemon exited or was replaced), dp
+    (the builtin's probes were lost, or an entry of another owner changed),
+    cp (the daemon's RPC stopped answering, or V was restarted or stopped),
+    f+v (V's sentinel lost a probe, delivered one to the old PE after the new
+    one or to neither PE, or a move never took effect) and f (only F). The isolation window runs from the trigger to
+    hold_ms after F was running again or stopped (after the detection when
+    it neither restarted nor stopped)."""
+    trial = Path(trial)
+    expected = json.loads((trial / "expected.json").read_text())
+    trigger = expected.get("trigger_start_ns")
+    if not trigger or expected.get("trigger_error"):
+        raise ValueError(f"the trigger was not advertised: {expected.get('trigger_error')}")
+    stats, logs, errors = read_observations(trial / "fault-observe.jsonl")
+    detection = fault_detection(trigger, stats, logs)
+    stamps = [t for t in (detection["stats_detect_ns"], detection["log_detect_ns"]) if t]
+    detected = min(stamps) if stamps else None
+    # F settles when it is stopped, or else at the last new instance seen.
+    settled = detection["stop_ns"] or detection["last_restart_ns"] or detected or trigger
+    window_end = settled + hold_ms * 1_000_000
+    daemon = json.loads((trial / "daemon-end.json").read_text())
+    probe = builtin_probe(trial, trigger, window_end)
+    ladder = json.loads((trial / "verdict.json").read_text())
+    v = sentinel_after(trial, ladder, trigger, window_end)
+    # V against its last answer before the trigger: a restart of V before
+    # the fault is not the fault's.
+    v_base = next((r["plugins"].get(PLUGIN) for r in reversed(stats) if r["unix_ns"] < trigger and r["plugins"].get(PLUGIN)), None)
+    v_disturbed = v_base is not None and any(
+        v is None or v.get("since") != v_base.get("since") or v.get("dead")
+        for v in (r["plugins"].get(PLUGIN) for r in stats if r.get("request_ns", r["unix_ns"]) >= trigger))
+    window_errors = sum(trigger <= r.get("request_ns", r["unix_ns"]) < window_end for r in errors)
+    map_changes = other_owner_changes(trial, trigger, expected)
+    # The ladder's own cell limits on loss and delivery, from the trigger
+    # on; probes that reached the old PE before the new one
+    # ("misdelivered") are reported only, as there.
+    v_ok = all(v[k] == 0 for k in ("sentinel_lost_after", "sentinel_after_old_after_first_new",
+                                   "sentinel_after_other_endpoint", "sentinel_after_undetected"))
+    # alive means the same process: a PID that now names another one
+    # (another start time) is a daemon that exited.
+    replaced = daemon["starttime_ticks"] is not None and daemon["starttime_ticks"] != daemon["initial_starttime_ticks"]
+    if not daemon["alive"] or replaced:
+        impact = "node"
+    elif probe["builtin_lost"] or map_changes:
+        impact = "dp"
+    elif window_errors or v_disturbed:
+        impact = "cp"
+    elif not v_ok:
+        impact = "f+v"
+    else:
+        impact = "f"
+    ms = lambda t: (t - trigger) / 1e6 if t else None
+    detect_ms = ms(detected)
+    # Losses before the trigger say the trial was not clean before the fault.
+    flags = ["loss_before_trigger"] if probe["builtin_lost_before"] or v["sentinel_lost_before"] else []
+    if probe["builtin_probe_gap"]:
+        flags.append("builtin_probe_gap")
+    # Without an answer from before the trigger neither F's counters nor V's
+    # instance can be compared: the trial cannot say what changed.
+    if v_base is None or not any(r["unix_ns"] < trigger and FAULT_PLUGIN in r["plugins"] for r in stats):
+        flags.append("no_stats_baseline")
+    return {
+        "kind": kind, "trigger_ns": trigger, "detect_ms": detect_ms,
+        "stats_detect_ms": ms(detection["stats_detect_ns"]), "log_detect_ms": ms(detection["log_detect_ns"]),
+        "first_record": detection["first_record"], "restart_ms": ms(detection["restart_ns"]),
+        "last_restart_ms": ms(detection["last_restart_ns"]), "stop_ms": ms(detection["stop_ns"]),
+        "window_end_ns": window_end, "window_short": not probe["builtin_covers_window"],
+        **probe, **v, "sentinel_lost": ladder.get("sentinel_lost"),
+        "sentinel_misdelivered": ladder.get("sentinel_misdelivered"), "sentinel_undetected": ladder.get("sentinel_undetected"),
+        "old_after_first_new": ladder.get("old_after_first_new"), "other_endpoint": ladder.get("other_endpoint"),
+        "sentinel_latency_max_us": ladder.get("sentinel_latency_max_us"), "v_restarted_or_stopped": v_disturbed,
+        "rpc_errors_in_window": window_errors, "other_owner_changes": map_changes,
+        "daemon_alive": daemon["alive"], "daemon_replaced": replaced,
+        "rss_peak_kib": ladder.get("rss_peak_kib"), "impact": impact,
+        "detect_budget_ms": detect_budget_ms, "detected_in_budget": detect_ms is not None and detect_ms <= detect_budget_ms,
+        "quality_flags": ";".join(flags),
+    }
+
+
+def cpu_usage(trial, expected, observed, exited=False):
     """CPU seconds of the daemon and any relay from the load start until the
-    tables matched (or the load window ended, when they never did)."""
+    tables matched (or the load window ended, when they never did). A
+    daemon that exited during a fault run is counted until its last
+    sample."""
     series = sample.load(trial / "samples.jsonl")
     start = expected["start_ns"]
     end = max(observed or 0, start + expected["duration_ns"])
-    cpu = {name: sample.cpu_between(points, start, end) for name, points in series.items()}
+    until = {name: min(end, points[-1][0]) if exited and points else end for name, points in series.items()}
+    cpu = {name: sample.cpu_between(points, start, until[name]) for name, points in series.items()}
     total = sum(cpu.values())
     updates = expected["updates_ok"]
     result = {"cpu_window_s": (end - start) / 1e9, "cpu_s": total, "cpu_daemon_s": cpu.get("daemon", 0.0),
@@ -587,7 +944,8 @@ def cpu_usage(trial, expected, observed):
     host = sample.load_host(trial / "samples.jsonl")
     if host:
         steal = [(t, s, 0) for t, s, _load in host]
-        result["host_steal_s"] = sample.cpu_between(steal, start, end)
+        # The sampler stops once every target has exited.
+        result["host_steal_s"] = sample.cpu_between(steal, start, min(end, steal[-1][0]) if exited else end)
         loads = [load for t, _s, load in host if start <= t <= end]
         result["host_loadavg_max"] = max(loads) if loads else None
     return result
@@ -643,7 +1001,24 @@ def main():
     ready.add_argument("--load-burst", type=int, required=True)
     ready.add_argument("--prefixes", type=int, required=True)
     ready.add_argument("--out", type=Path, required=True)
+    watch = commands.add_parser("observe", help="record F's and V's counters and the daemon log at a fixed rate")
+    watch.add_argument("--rpc", default="127.0.0.1:18081")
+    watch.add_argument("--daemon-log", required=True)
+    watch.add_argument("--hz", type=float, default=10)
+    watch.add_argument("--stop-file", required=True)
+    watch.add_argument("--out", required=True)
+    fault = commands.add_parser("fault", help="derive one fault run's isolation verdict from its raw records")
+    fault.add_argument("--trial", type=Path, required=True)
+    fault.add_argument("--kind", required=True)
+    fault.add_argument("--detect-budget-ms", type=float, required=True)
+    fault.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.command == "observe":
+        observe(args.rpc, args.daemon_log, args.out, args.hz, args.stop_file)
+        return
+    if args.command == "fault":
+        args.out.write_text(json.dumps(fault_verdict(args.trial, args.kind, args.detect_budget_ms), indent=2) + "\n")
+        return
     if args.command == "capture":
         verify_capture(args.sent, args.recv, args.change_ns)
     elif args.command == "final":

@@ -1,7 +1,10 @@
 import copy
+import csv
 import json
+import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
 try:
@@ -449,6 +452,296 @@ def node_state(mode, load, sid=check.SID_A):
         if mode == "cplane-native":
             plugins[0].update(backend="native", nativeId="custom-behavior", nativeVersion="1", nativeIdentity="x")
     return {"headend": {"headendv4s": entries}, "groups": {"groups": groups}, "plugins": {"plugins": plugins}}
+
+
+def fault_state(load, sid=check.SID_A, faulty_entries=0):
+    wanted = check.wanted_entries(sid, load, "fault")
+    entries = [{"triggerPrefix": p, "mode": "SRV6_HEADEND_BEHAVIOR_H_ENCAPS", "srcAddr": "fd00:100::", "dstAddr": s, "segments": [s]}
+               for p, s in wanted.items()]
+    if faulty_entries:
+        entries.append({"triggerPrefix": check.TRIGGER_PREFIX, "mode": "SRV6_HEADEND_BEHAVIOR_H_ENCAPS", "srcAddr": "fd00:100::",
+                        "dstAddr": check.SID_A, "segments": [check.SID_A]})
+    groups = [{"groupId": 1, "prefixes": [check.FIXED_PREFIX], "members": [{"segments": [check.SID_A]}]}]
+    victim = {"name": check.PLUGIN, "endpointBehaviors": [0x8001], "capabilities": ["headend"], "families": ["vpnv4"],
+              "deliveryIdle": True, "scope": {"headendPrefixes": [check.PREFIX, check.LOAD_SCOPE]},
+              "headendEntries": len(wanted) - 1, "since": "2026-12-08T00:00:00Z", "snapshots": "1", "backend": "wasm"}
+    faulty = {"name": check.FAULT_PLUGIN, "endpointBehaviors": [0x80FA], "capabilities": ["headend"], "families": ["vpnv4"],
+              "deliveryIdle": True, "scope": {"headendPrefixes": [check.FAULT_SCOPE]}, "headendEntries": faulty_entries,
+              "since": "2026-12-08T00:00:00Z", "snapshots": "1", "backend": "wasm"}
+    return {"headend": {"headendv4s": entries}, "groups": {"groups": groups}, "plugins": {"plugins": [victim, faulty]}}
+
+
+class DaemonExitTests(unittest.TestCase):
+    def test_a_daemon_that_exited_is_counted_until_its_last_sample(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ladder_trial(root)
+            (root / "drain.json").unlink()
+            (root / "final.json").write_text(json.dumps({"final_ok": False, "error": "vinberod exited during the trial", "daemon_exited": True}))
+            # The sampler stopped when the daemon died, before the window ended.
+            write_jsonl(root / "samples.jsonl", [
+                {"name": "daemon", "pid": 1, "tick": 0, "unix_ns": 0, "cpu_s": 0.0, "rss_kib": 100},
+                {"name": "daemon", "pid": 1, "tick": 1, "unix_ns": 1_500_000, "cpu_s": 1.5, "rss_kib": 200},
+                {"name": "_host", "tick": 0, "unix_ns": 0, "loadavg1": 0.1, "steal_s": 0.0, "busy_s": 0.0},
+                {"name": "_host", "tick": 1, "unix_ns": 1_500_000, "loadavg1": 0.1, "steal_s": 0.5, "busy_s": 1.0}])
+            v = check.ladder_verdict(root)
+            self.assertFalse(v["drain_matched"])
+            self.assertAlmostEqual(v["cpu_daemon_s"], 0.5)
+            self.assertAlmostEqual(v["host_steal_s"], 0.5 / 3)
+
+
+class FaultStateTests(unittest.TestCase):
+    load = check.load_prefixes("10.1.0.0", 3, check.SID_A)
+
+    def test_ready_state_holds_the_fixed_route_and_both_plugins(self):
+        check.verify(fault_state(self.load), "fault", check.SID_A, None, self.load)
+        state = fault_state(self.load)
+        state["plugins"]["plugins"].pop()
+        with self.assertRaisesRegex(ValueError, "fault plugin is absent"):
+            check.verify(state, "fault", check.SID_A, None, self.load)
+        state = fault_state(self.load)
+        state["headend"]["headendv4s"] = [e for e in state["headend"]["headendv4s"] if e["triggerPrefix"] != check.FIXED_PREFIX]
+        with self.assertRaises(ValueError):
+            check.verify(state, "fault", check.SID_A, None, self.load)
+        state = fault_state(self.load)
+        state["groups"]["groups"] = []
+        with self.assertRaisesRegex(ValueError, "builtin group"):
+            check.verify(state, "fault", check.SID_A, None, self.load)
+
+    def test_entries_of_the_fault_plugin_are_observed_not_required(self):
+        # Before the trigger F holds nothing; after it, what F installs in
+        # its own scope does not fail the measured state.
+        with self.assertRaisesRegex(ValueError, "before its trigger"):
+            check.verify(fault_state(self.load, faulty_entries=1), "fault", check.SID_A, None, self.load)
+        initial = fault_state(self.load)
+        check.verify(fault_state(self.load, faulty_entries=1), "fault", check.SID_A, initial, self.load)
+        expected = {"prefixes": [{"prefix": p, "sid": s} for p, s in self.load.items()], "sentinel": True, "sentinel_sid": check.SID_A}
+        result = check.final_state(fault_state(self.load, faulty_entries=1), "fault", expected, initial)
+        self.assertTrue(result["final_ok"], result)
+        self.assertEqual(result["extra"], 0)
+        # An entry outside every scope is another owner's, and fails it.
+        state = fault_state(self.load)
+        state["headend"]["headendv4s"].append({"triggerPrefix": "10.200.0.0/24", "segments": [check.SID_A], "dstAddr": check.SID_A})
+        self.assertFalse(check.final_state(state, "fault", expected, initial)["final_ok"])
+
+
+def fault_trial(root, observations, *, alive=True, lost_builtin=(), lost_sentinel=(), map_changes=(), unsent_builtin=(),
+                elsewhere=(), switched=(), undetected=(), replaced=False, other_vrf=()):
+    """A fault run's raw records around a trigger at 10 s: probes every
+    100 ms from 5 s to 25 s on both streams, and sentinel moves each second."""
+    trigger = 10_000_000_000
+    (root / "expected.json").write_text(json.dumps({"trigger_start_ns": trigger, "prefixes": [{"prefix": "10.1.0.1/32"}]}))
+    write_jsonl(root / "fault-observe.jsonl", observations)
+    # A PID that now names another process: alive is false, start differs.
+    ticks = 9 if replaced else (7 if alive else None)
+    (root / "daemon-end.json").write_text(json.dumps({"alive": alive and not replaced, "starttime_ticks": ticks, "initial_starttime_ticks": 7}))
+    sent_at = {seq: 5_000_000_000 + seq * 100_000_000 for seq in range(200)}
+    for name, recv_name, lost, tag in (("builtin-sent.csv", "builtin-pea.csv", lost_builtin, 2), ("sent.csv", "pea.csv", lost_sentinel, 1)):
+        with open(root / name, "w", newline="") as sent, open(root / recv_name, "w", newline="") as recv:
+            s, r = csv.writer(sent), csv.writer(recv)
+            s.writerow(["seq", "tag", "sent_unix_ns"])
+            r.writerow(["seq", "tag", "endpoint", "recv_unix_ns"])
+            for seq, at in sent_at.items():
+                if tag == 2 and seq in unsent_builtin:
+                    continue
+                s.writerow([seq, tag, at])
+                if seq not in lost and not (tag == 1 and seq in elsewhere):
+                    r.writerow([seq, tag, "pe-a", at + 50_000])
+    with open(root / "peb.csv", "w", newline="") as recv:
+        w = csv.writer(recv)
+        w.writerow(["seq", "tag", "endpoint", "recv_unix_ns"])
+        for seq in elsewhere:  # the sentinel never leaves PE A here
+            w.writerow([seq, 1, "pe-b", sent_at[seq] + 50_000])
+    (root / "builtin-schedule.json").write_text(json.dumps({"rate": 10, "start_unix_ns": 5_000_000_000, "duration_ns": 20_000_000_000}))
+    # A move in switched goes to PE B, though its probes still reach PE A:
+    # after its first arrival they count as old after new. A move in
+    # undetected never took effect.
+    moves = [{"at_ns": t * 1_000_000_000, "old": "pe-a", "new": "pe-b" if t in switched else "pe-a", "measurable": True,
+              "latency_us": None if t in undetected else 900.0, "old_after_first_new": 0, "other_endpoint": 0} for t in range(5, 25)]
+    (root / "verdict.json").write_text(json.dumps({"sentinel_lost": len(lost_sentinel), "sentinel_misdelivered": 12, "sentinel_undetected": 0,
+                                                   "old_after_first_new": 0, "other_endpoint": 0,
+                                                   "sentinel_latency_max_us": 900.0, "moves": moves, "rss_peak_kib": 1000}))
+    sweep = lambda start: {"start_unix_ns": start, "end_unix_ns": start + 100_000, "prev_start_unix_ns": start - 1_000_000}
+    write_jsonl(root / "maps.jsonl", [{"kind": "set", **sweep(trigger + 2_000_000), "key": {"table": "headend_v4", "vrf": 0, "prefix": p}}
+                                      for p in ("10.1.0.1/32", check.TRIGGER_PREFIX) + tuple(map_changes)] +
+                # The generator withdraws everything once told to stop; a
+                # sweep that started just before the stop and ended after it
+                # sees that too.
+                [{"kind": "del", **sweep(30_000_000_000 - 50_000), "key": {"table": "headend_v4", "vrf": 0, "prefix": check.FIXED_PREFIX}},
+                 {"kind": "del", **sweep(40_000_000_000), "key": {"table": "headend_v4", "vrf": 0, "prefix": check.FIXED_PREFIX}}] +
+                # A change the first sweep after the trigger saw may predate it.
+                [{"kind": "set", **sweep(trigger + 500_000), "key": {"table": "headend_v4", "vrf": 0, "prefix": "10.200.0.0/24"}}] +
+                [{"kind": "set", **sweep(trigger + 2_000_000), "key": {"table": "headend_v4", "vrf": 7, "prefix": p}} for p in other_vrf])
+    (root / "stop-load").write_text("30000000000\n")
+    # A copy that lost the file's time must not matter.
+    os.utime(root / "stop-load", ns=(50_000_000_000, 50_000_000_000))
+
+
+def stats(at, since="a", restarts=0, dead=False, victim_since="v", request=None):
+    return {"kind": "stats", "request_ns": at - 1_000_000 if request is None else request, "unix_ns": at, "plugins": {
+        check.FAULT_PLUGIN: {"since": since, "restarts": restarts, "dead": dead, "pendingDeclarations": 0, "outputFailure": None},
+        check.PLUGIN: {"since": victim_since, "restarts": 0, "dead": False}}}
+
+
+class FaultVerdictTests(unittest.TestCase):
+    def verdict(self, observations, **kwargs):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fault_trial(root, observations, **kwargs)
+            return check.fault_verdict(root, "trap", 2000)
+
+    def restart(self, victim_since="v"):
+        return [stats(9_900_000_000), stats(10_100_000_000),
+                {"kind": "log", "unix_ns": 10_150_000_000, "line": 'WARN restarting a control-plane plugin after a failed call {"plugin": "rq1-faulty"}'},
+                stats(10_200_000_000, since="b", restarts=1, victim_since=victim_since), stats(16_000_000_000, since="b", victim_since=victim_since)]
+
+    def test_a_restart_confined_to_the_fault_plugin(self):
+        v = self.verdict(self.restart())
+        self.assertEqual(v["impact"], "f")
+        self.assertAlmostEqual(v["detect_ms"], 150)
+        self.assertAlmostEqual(v["log_detect_ms"], 150)
+        self.assertAlmostEqual(v["stats_detect_ms"], 200)
+        self.assertAlmostEqual(v["restart_ms"], 200)
+        self.assertEqual(v["first_record"], check.FAULT_RECORDS[0])
+        self.assertTrue(v["detected_in_budget"])
+        self.assertEqual((v["builtin_lost"], v["other_owner_changes"], v["quality_flags"]), (0, 0, ""))
+        self.assertEqual(v["window_end_ns"], 15_200_000_000)
+        self.assertFalse(v["window_short"])
+
+    def test_wider_impacts(self):
+        self.assertEqual(self.verdict(self.restart(), alive=False)["impact"], "node")
+        v = self.verdict(self.restart(), replaced=True)
+        self.assertEqual((v["impact"], v["daemon_replaced"]), ("node", True))
+        # Only the keys the generator moves are exempt, not the whole scope,
+        # and only in VRF 0.
+        self.assertEqual(self.verdict(self.restart(), map_changes=("10.1.200.0/24",))["impact"], "dp")
+        self.assertEqual(self.verdict(self.restart(), other_vrf=("10.1.0.1/32", check.TRIGGER_PREFIX))["impact"], "dp")
+        self.assertEqual(self.verdict(self.restart(), lost_builtin={60})["impact"], "dp")
+        self.assertEqual(self.verdict(self.restart(), map_changes=(check.FIXED_PREFIX,))["impact"], "dp")
+        self.assertEqual(self.verdict(self.restart(victim_since="w"))["impact"], "cp")
+        self.assertEqual(self.verdict(self.restart() + [{"kind": "rpc_error", "unix_ns": 11_000_000_000, "error": "timed out"}])["impact"], "cp")
+        # Probe 60 is sent at 11 s, inside the window; probe 150 at 20 s, after it.
+        v = self.verdict(self.restart(), lost_sentinel={60, 150})
+        self.assertEqual((v["impact"], v["sentinel_lost_after"], v["sentinel_window_lost"]), ("f+v", 2, 1))
+
+    def test_the_window_is_short_only_when_probes_end_an_interval_early(self):
+        # The probes run until 24.9 s (one every 100 ms); a restart at 19.9 s
+        # ends the window at 24.9 s, one at 20.0 s ends it at 25.0 s (the
+        # last probe one interval before), and one at 20.2 s past that.
+        late = lambda at: [stats(9_900_000_000), stats(10_100_000_000), stats(at, since="b", restarts=1)]
+        self.assertFalse(self.verdict(late(19_900_000_000))["window_short"])
+        self.assertFalse(self.verdict(late(20_000_000_000))["window_short"])
+        self.assertTrue(self.verdict(late(20_200_000_000))["window_short"])
+
+    def test_a_stalled_builtin_sender_is_flagged(self):
+        # Two seconds of the window (probes 55-74) were never sent. At 10
+        # probes a second a 600 ms gap is flagged too; a 200 ms one is not.
+        v = self.verdict(self.restart(), unsent_builtin=set(range(55, 75)))
+        self.assertTrue(v["builtin_probe_gap"])
+        self.assertIn("builtin_probe_gap", v["quality_flags"])
+        self.assertEqual(v["builtin_window_lost"], 0)
+        self.assertTrue(self.verdict(self.restart(), unsent_builtin=set(range(60, 65)))["builtin_probe_gap"])
+        self.assertFalse(self.verdict(self.restart(), unsent_builtin={60})["builtin_probe_gap"])
+
+    def test_a_delivery_elsewhere_after_the_trigger_is_vs(self):
+        self.assertEqual(self.verdict(self.restart(), elsewhere={70})["impact"], "f+v")
+        self.assertEqual(self.verdict(self.restart(), elsewhere={20})["impact"], "f", "before the trigger")
+
+    def test_delivery_and_convergence_are_judged_from_the_trigger_on(self):
+        self.assertEqual(self.verdict(self.restart(), switched={9})["impact"], "f", "old after new before the trigger")
+        # Probes sent at 11.1-11.9 s reach PE A after the move's first
+        # arrival on PE B (11.0009 s); the one sent at 11.0 s arrives before
+        # it, which is reported only.
+        v = self.verdict(self.restart(), switched={11})
+        self.assertEqual((v["impact"], v["sentinel_after_old_after_first_new"]), ("f+v", 9))
+        self.assertEqual(self.verdict(self.restart(), undetected={9})["impact"], "f", "a move before the trigger")
+        self.assertEqual(self.verdict(self.restart(), undetected={11})["impact"], "f+v")
+
+    def test_a_trial_without_a_baseline_is_flagged_not_blamed(self):
+        v = self.verdict([s for s in self.restart() if s["unix_ns"] >= 10_000_000_000])
+        self.assertEqual(v["impact"], "f")
+        self.assertIn("no_stats_baseline", v["quality_flags"])
+
+    def test_what_happened_to_v_before_the_trigger_is_not_the_faults(self):
+        early = [stats(9_000_000_000, victim_since="u")] + self.restart()
+        self.assertEqual(self.verdict(early)["impact"], "f")
+        # A poll asked before the trigger that timed out after it says nothing.
+        straddle = self.restart() + [{"kind": "rpc_error", "request_ns": 9_950_000_000, "unix_ns": 10_450_000_000, "error": "timed out"}]
+        self.assertEqual(self.verdict(straddle)["impact"], "f")
+
+    def test_losses_before_the_trigger_are_not_the_faults(self):
+        # Probe 10 is sent at 6 s, before the trigger at 10 s.
+        v = self.verdict(self.restart(), lost_builtin={10}, lost_sentinel={10})
+        self.assertEqual((v["impact"], v["builtin_lost"], v["builtin_lost_before"], v["sentinel_lost_before"]), ("f", 0, 1, 1))
+        self.assertEqual(v["quality_flags"], "loss_before_trigger")
+
+    def test_a_poll_that_straddles_the_trigger_is_not_the_baseline(self):
+        # Asked before the trigger, answered after it with the new instance.
+        observations = [stats(9_900_000_000), stats(10_050_000_000, since="b", restarts=1, request=9_990_000_000)]
+        v = self.verdict(observations)
+        self.assertIsNone(v["stats_detect_ms"])
+        self.assertIsNone(v["restart_ms"])
+        v = self.verdict(observations + [stats(10_150_000_000, since="b", restarts=1)])
+        self.assertAlmostEqual(v["restart_ms"], 150)
+
+    def test_the_window_ends_after_the_last_restart_or_the_stop(self):
+        loop = [stats(9_900_000_000), stats(10_100_000_000, since="b", restarts=1), stats(10_300_000_000, since="c", restarts=1),
+                stats(10_500_000_000, since="d", restarts=1)]
+        v = self.verdict(loop)
+        self.assertEqual((v["restart_ms"], v["last_restart_ms"], v["window_end_ns"]), (100, 500, 15_500_000_000))
+        v = self.verdict(loop + [stats(10_700_000_000, since="d", restarts=6, dead=True)])
+        self.assertEqual((v["stop_ms"], v["window_end_ns"]), (700, 15_700_000_000))
+
+    def test_an_unrecorded_fault_is_not_detected(self):
+        v = self.verdict([stats(9_900_000_000), stats(12_000_000_000)])
+        self.assertIsNone(v["detect_ms"])
+        self.assertFalse(v["detected_in_budget"])
+        # A line naming F that is not a failure record does not count.
+        v = self.verdict([stats(9_900_000_000), {"kind": "log", "unix_ns": 10_500_000_000, "line": 'INFO plugin log {"plugin": "rq1-faulty"}'}])
+        self.assertIsNone(v["log_detect_ms"])
+
+
+class ObserveTests(unittest.TestCase):
+    def observe(self, root, rpc, sleep, **kwargs):
+        log, out, stop = root / "daemon.log", root / "observe.jsonl", root / "stop"
+        original = check.rpc
+        check.rpc = rpc
+        try:
+            check.observe("127.0.0.1:1", log, out, 10, stop, sleep=sleep, **kwargs)
+        finally:
+            check.rpc = original
+        return check.read_events(out)
+
+    def test_counters_and_log_lines_are_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "daemon.log").write_text("first\npart")
+
+            def sleep(_seconds):
+                with open(root / "daemon.log", "a") as stream:
+                    stream.write("ial\n")
+                (root / "stop").touch()
+            records = self.observe(root, lambda *a, **k: {"plugins": [{"name": check.FAULT_PLUGIN, "since": "a", "restarts": 0}]}, sleep)
+            stats = [r for r in records if r["kind"] == "stats"]
+            # The follower reads once more after the stop, so the line
+            # completed just before it is kept.
+            self.assertEqual(sorted(r["line"] for r in records if r["kind"] == "log"), ["first", "partial"])
+            self.assertEqual(len(stats), 1)
+            self.assertEqual(stats[0]["plugins"][check.FAULT_PLUGIN]["since"], "a")
+            self.assertLessEqual(stats[0]["request_ns"], stats[0]["unix_ns"])
+
+    def test_a_slow_stats_call_does_not_delay_the_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "daemon.log").write_text("written before the call\n")
+
+            def slow(*_args, **_kwargs):
+                time.sleep(0.3)
+                return {"plugins": []}
+            records = self.observe(root, slow, lambda _seconds: (root / "stop").touch())
+            line = next(r for r in records if r["kind"] == "log")
+            stats = next(r for r in records if r["kind"] == "stats")
+            self.assertLess(line["unix_ns"], stats["unix_ns"] - 200_000_000)
 
 
 class LadderStateTests(unittest.TestCase):

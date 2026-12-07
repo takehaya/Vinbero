@@ -79,6 +79,10 @@ vinbero plugin cplane register --name faulty-native --native faulty \
     --headend-prefix 10.99.0.0/16 --tick-ms 1000 --config fault.json
 ```
 
+[`run_bgp.sh`](../../README.md#fault-injection) `MODE=fault` registers it
+this way beside the measured plugin, arms it with its trigger route at a
+recorded time, and judges how far the fault reached.
+
 ## Observing a fault
 
 The daemon records each fault in its log and in `vinbero plugin cplane stats`:
