@@ -259,3 +259,53 @@ func TestRetainSIDsSweepSkipsAReallocatedOrphan(t *testing.T) {
 		t.Error("the sweep removed a SID allocated again since")
 	}
 }
+
+// A kept SID whose entry another VRF holds by the sweep (its locator was
+// force-deleted and added again, and the function allocated anew) is that
+// VRF's now: the sweep neither removes it nor frees its function.
+func TestRetainSIDsSweepSkipsAKeptSIDRewritten(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	loc, ok := e.locators.Get("LOC1")
+	if !ok {
+		t.Fatal("no LOC1")
+	}
+	if err := e.locators.Delete("LOC1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.locators.Add(&loc); err != nil {
+		t.Fatal(err)
+	}
+	fn := uint32(0x12)
+	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err != nil {
+		t.Fatalf("AllocateSID: %v", err)
+	}
+	inv.add("fd00:1:1:12::/128", endpointActionDT4, 20, bpf.OwnerBuiltin) // another VRF's now
+	r.Sweep()
+	if slices.Contains(inv.deleted, "fd00:1:1:12::/128") {
+		t.Error("the sweep removed a SID another VRF holds")
+	}
+	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err == nil {
+		t.Error("the sweep freed the function another VRF holds")
+	}
+	// The entries the earlier run left unchanged are removed as before.
+	if !slices.Contains(inv.deleted, "fd00:1:1:10::/128") {
+		t.Errorf("deleted %v, want the unchanged earlier SIDs among them", inv.deleted)
+	}
+}
+
+// A kept SID the sweep cannot read again is removed, as when the whole map
+// cannot be read: left in place it would decap into its old VRF for good.
+func TestRetainSIDsSweepRemovesWhatItCannotReadAgain(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	clear(inv.aux) // every aux read fails from now on
+	if n := r.Sweep(); n != 3 {
+		t.Errorf("Sweep removed %d, want the 3 kept SIDs", n)
+	}
+	if !slices.Contains(inv.deleted, "fd00:1:1:12::/128") {
+		t.Errorf("deleted %v, want the gone VRF's SID among them", inv.deleted)
+	}
+}

@@ -242,51 +242,82 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 // openLinks puts the XDP and TCX programs on a's interface as a pair: if the
 // TCX link fails, the XDP link is detached again so no half-attached device
 // is left. Under graceful restart (v.pins) a link an earlier process pinned
-// for the interface is taken over, and a new one is pinned.
+// for the interface is taken over, and a new one is pinned. Both links stay
+// attached across a stop, or neither does: when one could not be pinned,
+// the other is unpinned too, and the device detaches when the daemon stops.
 func (v *Vinbero) openLinks(a *deviceAttachment, flags link.XDPAttachFlags) error {
 	ops := v.linkOps()
 	var err error
-	a.xdp, a.xdpTaken, err = v.openLink(pinXDP, a.Ifindex, a.Mode, func() (link.Link, error) {
+	var xdpPinned, tcPinned bool
+	a.xdp, a.xdpTaken, xdpPinned, err = v.openLink(pinXDP, a.Ifindex, a.Mode, func() (link.Link, error) {
 		return ops.attachXDP(a.Ifindex, flags)
 	})
 	if err != nil {
 		return fmt.Errorf("attach XDP program to device %s: %w", a.Name, err)
 	}
-	a.tc, a.tcTaken, err = v.openLink(pinTCX, a.Ifindex, "", func() (link.Link, error) {
+	a.tc, a.tcTaken, tcPinned, err = v.openLink(pinTCX, a.Ifindex, "", func() (link.Link, error) {
 		return ops.attachTC(a.Ifindex)
 	})
 	if err != nil {
-		if cerr := v.closeLink(a.xdp, v.pins != nil); cerr != nil {
+		// A taken-over XDP link stays as the earlier run left it, pinned
+		// and forwarding; a new one is detached.
+		if cerr := v.closeLink(a.xdp, v.pins != nil && !a.xdpTaken); cerr != nil {
 			v.logger.Warn("rollback: close XDP link", zap.String("device", a.Name), zap.Error(cerr))
 		}
 		return fmt.Errorf("attach TC program to device %s: %w", a.Name, err)
 	}
+	v.unpinHalf(a, xdpPinned, tcPinned)
 	return nil
 }
 
+// unpinHalf unpins the one link of a that is pinned when the other is not,
+// so the pair detaches together when the daemon stops.
+func (v *Vinbero) unpinHalf(a *deviceAttachment, xdpPinned, tcPinned bool) {
+	if xdpPinned == tcPinned {
+		return
+	}
+	l := a.tc
+	if xdpPinned {
+		l = a.xdp
+	}
+	if err := l.Unpin(); err != nil {
+		v.logger.Warn("graceful restart: unpinning the other link of a device not fully pinned",
+			zap.String("device", a.Name), zap.Error(err))
+		return
+	}
+	v.logger.Warn("graceful restart: the device detaches when the daemon stops", zap.String("device", a.Name))
+}
+
 // openLink takes over the pinned link of kind for ifindex, or attaches one
-// and pins it. Without v.pins it only attaches. A link that cannot be pinned
-// stays attached unpinned, with a warning: it detaches when the daemon stops.
-func (v *Vinbero) openLink(kind string, ifindex int, mode string, attach func() (link.Link, error)) (link.Link, bool, error) {
+// and pins it, and reports whether it is taken over and whether it is
+// pinned. Without v.pins it only attaches. A pinned link that cannot be read
+// fails the attach: a new TCX link would run next to it, and a new XDP link
+// cannot be attached under it. A link that cannot be pinned stays attached
+// unpinned, with a warning.
+func (v *Vinbero) openLink(kind string, ifindex int, mode string, attach func() (link.Link, error)) (link.Link, bool, bool, error) {
 	if v.pins == nil {
 		l, err := attach()
-		return l, false, err
+		return l, false, false, err
 	}
 	l, ok, err := v.pins.take(kind, ifindex, mode)
 	if err != nil {
-		v.logger.Warn("graceful restart: reading the pinned links", zap.Int("ifindex", ifindex), zap.Error(err))
+		if ok {
+			_ = l.Close()
+		}
+		return nil, false, false, fmt.Errorf("graceful restart: a %s link pinned for ifindex %d cannot be taken over "+
+			"(remove its pin under %s to attach anew): %w", kind, ifindex, v.linkPinDir, err)
 	}
 	if ok {
-		return l, true, nil
+		return l, true, true, nil
 	}
 	if l, err = attach(); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if err := v.pins.pin(l, kind, ifindex, mode); err != nil {
-		v.logger.Warn("graceful restart: link not pinned; the device detaches when the daemon stops",
-			zap.String("link", kind), zap.Int("ifindex", ifindex), zap.Error(err))
+		v.logger.Warn("graceful restart: link not pinned", zap.String("link", kind), zap.Int("ifindex", ifindex), zap.Error(err))
+		return l, false, false, nil
 	}
-	return l, false, nil
+	return l, false, true, nil
 }
 
 // closeLink closes l. With unpin its pin goes first, so the link detaches;

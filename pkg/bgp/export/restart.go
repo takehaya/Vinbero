@@ -39,6 +39,7 @@ type retainedSID struct {
 type RetainedSIDs struct {
 	mu       sync.Mutex
 	sidOps   SidOps
+	inv      sidInventory // nil when sidOps cannot read the map
 	locators *locator.Manager
 	logger   *zap.Logger
 	// kept are reserved and wait for a VRF; adopted were handed to one in
@@ -68,6 +69,7 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, logger *zap.Logger) *R
 	if !ok {
 		return r
 	}
+	r.inv = inv
 	entries, err := inv.ListSidFunctions()
 	if err != nil {
 		logger.Error("graceful restart: list the service SIDs an earlier run installed; new ones are minted", zap.Error(err))
@@ -88,12 +90,10 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, logger *zap.Logger) *R
 // reserved, an orphan otherwise. A SID that is not the exporter's (another
 // owner, not a /128) is skipped.
 func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFunctionEntry) {
-	owner, found, err := inv.GetSidFunctionOwner(prefix)
-	p, perr := netip.ParsePrefix(prefix)
-	if err != nil || !found || owner != bpf.OwnerBuiltin || perr != nil || p.Bits() != 128 {
+	sid, ok := exporterSID(inv, prefix)
+	if !ok {
 		return
 	}
-	sid := p.Addr()
 	rs, err := r.reserve(inv, sid, entry)
 	if err != nil {
 		r.logger.Warn("graceful restart: service SID of an earlier run cannot be taken back; it is removed at the sweep",
@@ -102,6 +102,47 @@ func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFun
 		return
 	}
 	r.kept[sid] = rs
+}
+
+// exporterSID returns the SID of prefix when its entry is the exporter's: a
+// /128 owned by OwnerBuiltin.
+func exporterSID(inv sidInventory, prefix string) (netip.Addr, bool) {
+	owner, found, err := inv.GetSidFunctionOwner(prefix)
+	p, perr := netip.ParsePrefix(prefix)
+	if err != nil || !found || owner != bpf.OwnerBuiltin || perr != nil || p.Bits() != 128 {
+		return netip.Addr{}, false
+	}
+	return p.Addr(), true
+}
+
+// serviceSIDs reads the exporter's End.DT4 and End.DT6 entries now in the
+// map, by SID, with the action and VRF device each decaps into. Any read
+// that fails fails it: a SID it could not read is not one that changed.
+func (r *RetainedSIDs) serviceSIDs() (map[netip.Addr]retainedSID, error) {
+	entries, err := r.inv.ListSidFunctions()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[netip.Addr]retainedSID)
+	for prefix, entry := range entries {
+		if entry.Action != endpointActionDT4 && entry.Action != endpointActionDT6 {
+			continue
+		}
+		owner, found, err := r.inv.GetSidFunctionOwner(prefix)
+		if err != nil {
+			return nil, fmt.Errorf("owner of %s: %w", prefix, err)
+		}
+		p, perr := netip.ParsePrefix(prefix)
+		if !found || owner != bpf.OwnerBuiltin || perr != nil || p.Bits() != 128 {
+			continue
+		}
+		aux, err := r.inv.GetSidAux(uint32(entry.AuxIndex))
+		if err != nil {
+			return nil, fmt.Errorf("aux of %s: %w", prefix, err)
+		}
+		out[p.Addr()] = retainedSID{action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux)}
+	}
+	return out, nil
 }
 
 // reserve takes sid's function in the locator that contains it.
@@ -178,8 +219,12 @@ func (r *RetainedSIDs) Sweep() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.swept = true
+	current := r.currentServiceSIDs()
 	n := 0
-	for sid := range r.kept {
+	for sid, k := range r.kept {
+		if !r.stillEarlierRun(current, sid, k) {
+			continue
+		}
 		if r.delete(sid) {
 			r.locators.ReleaseSID(sid)
 			n++
@@ -199,6 +244,39 @@ func (r *RetainedSIDs) Sweep() int {
 	clear(r.kept)
 	clear(r.orphans)
 	return n
+}
+
+// currentServiceSIDs is serviceSIDs for the sweep, nil when the map cannot be
+// read: the sweep then removes the kept SIDs unchecked, as left in place
+// they would decap into their old VRF devices for good.
+func (r *RetainedSIDs) currentServiceSIDs() map[netip.Addr]retainedSID {
+	if r.inv == nil {
+		return nil
+	}
+	sids, err := r.serviceSIDs()
+	if err != nil {
+		r.logger.Warn("graceful restart: read the service SIDs before the sweep; removing the kept ones unchecked", zap.Error(err))
+		return nil
+	}
+	return sids
+}
+
+// stillEarlierRun reports whether the kept sid's entry is still the one the
+// earlier run left: the same action into the same VRF device. Another VRF can
+// hold it by now (its locator was force-deleted and added again, and the
+// function allocated anew), or an operator removed it; the sweep then leaves
+// both the entry and the function alone. With current nil it reports true.
+func (r *RetainedSIDs) stillEarlierRun(current map[netip.Addr]retainedSID, sid netip.Addr, k retainedSID) bool {
+	if current == nil {
+		return true
+	}
+	cur, ok := current[sid]
+	if ok && cur.action == k.action && cur.ifindex == k.ifindex {
+		return true
+	}
+	r.logger.Info("graceful restart: a kept service SID was changed since the boot; the sweep leaves it",
+		zap.String("sid", sid.String()), zap.Bool("present", ok))
+	return false
 }
 
 func (r *RetainedSIDs) delete(sid netip.Addr) bool {
