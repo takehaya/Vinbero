@@ -324,7 +324,9 @@ sys.exit(0 if p and not any(x.get('stale') for x in p) else 1)"
 }
 
 # probe_result N: stop ce-tokyo's probe N and print "<sent> <lost> <longest
-# gap between replies in ms> <time of the last reply>".
+# gap between replies in ms> <time of the last reply>". Sent and lost count
+# up to the last answered request: the one still in flight when the probe is
+# stopped is not a loss.
 probe_result() {
     local f=/tmp/ping-$1.txt _
     dexec "$CE_TOKYO" pkill -INT -x ping 2>/dev/null || true
@@ -332,11 +334,17 @@ probe_result() {
         dexec "$CE_TOKYO" sh -c 'pgrep -x ping >/dev/null' || break
         sleep 1
     done
-    dexec "$CE_TOKYO" sh -c "
-tx=\$(grep -oE '[0-9]+ packets transmitted' $f | cut -d' ' -f1)
-rx=\$(grep -oE '[0-9]+ received' $f | cut -d' ' -f1)
-gap=\$(awk -F'[][]' '/time=/ { if (p) { g = \$2 - p; if (g > m) m = g } p = \$2 } END { printf \"%.0f %.3f\", m * 1000, p }' $f)
-echo \"\${tx:-0} \$(( \${tx:-0} - \${rx:-0} )) \$gap\""
+    dexec "$CE_TOKYO" awk -F'[][]' '
+/ bytes from .*time=/ {
+    if (match($0, /icmp_seq=[0-9]+/)) {
+        s = substr($0, RSTART + 9, RLENGTH - 9) + 0
+        if (!(s in seen)) { seen[s] = 1; n++ }
+        if (s > last) last = s
+    }
+    if (p) { g = $2 - p; if (g > m) m = g }
+    p = $2
+}
+END { printf "%d %d %.0f %.3f\n", last, last - n, m * 1000, p }' "$f"
 }
 
 # sweep_after FROM: wait for the restarted daemon's sweep, logged after line

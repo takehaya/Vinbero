@@ -14,9 +14,11 @@ restart it checks that:
 - no ping was lost (the `RESULT` line also gives the longest gap between
   replies and the seconds from the new daemon's start to its sweep of the
   state the earlier run left);
-- the new vinberod swept that state, which it does once FRR's End-of-RIB
-  arrives or `restart_time_sec` (60) runs out;
-- FRR holds pe-tokyo's route again and no longer marks it stale.
+- the new vinberod swept that state on FRR's End-of-RIB (a sweep because
+  `restart_time_sec` (60) ran out fails the check);
+- FRR holds pe-tokyo's route again and no longer marks it stale;
+- the ping was still answered after the sweep: it runs until FRR's route is
+  fresh again, so it covers the whole restart.
 
 Graceful restart keeps both directions forwarding while vinberod is down.
 FRR is the helper: it keeps pe-tokyo's routes, stale, for the Restart Time

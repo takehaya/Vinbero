@@ -7,8 +7,9 @@
 `test.sh` は l3vpn-2site-auto の確認を流した後、ce-tokyo から ce-osaka へ 2 ms ごとに ping を送りながら (iputils の ping を起動時に apk で入れます)、pe-tokyo の vinberod を SIGTERM で 3 回、SIGKILL で 3 回再起動します。毎回次のことを確かめます。
 
 - ping が 1 つも失われない (`RESULT` の行には、返事の間の最長の間隔と、新しい daemon の起動から前回の状態の掃除までの秒数も出します)
-- 新しい vinberod がその状態を掃除した (FRR の End-of-RIB が届くか、`restart_time_sec` (60) が過ぎると掃除します)
+- 新しい vinberod が、FRR の End-of-RIB を受けてその状態を掃除した (`restart_time_sec` (60) が過ぎての掃除は失敗とします)
 - FRR が pe-tokyo の経路を持ち直し、stale の印が消えた
+- 掃除の後も ping に返事が来た (ping は FRR の経路が stale でなくなるまで続けるので、再起動の全体を覆います)
 
 vinberod が止まっている間、graceful restart で両方向の転送が続きます。FRR は helper として、pe-tokyo が伝えた Restart Time の間、pe-tokyo の経路を stale として保ちます。pe-tokyo は XDP と TC の program を map とともに attach したまま残し (pin した link)、FRR の経路を保ち、起動すると End.DT4 の SID を引き継ぎます。
 
