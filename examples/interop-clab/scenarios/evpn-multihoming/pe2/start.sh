@@ -50,9 +50,14 @@ timeout 60 tcpdump -i eth1 -p -nn -U -s 256 -c 2000 -Z root \
     -w /var/log/bgp-start.pcap 'tcp port 179 or icmp6' \
     </dev/null >/var/log/bgp-start.tcpdump.log 2>&1 &
 for _ in $(seq 1 20); do
-    [ -e /var/log/bgp-start.pcap ] && break
+    grep -q 'listening on' /var/log/bgp-start.tcpdump.log 2>/dev/null && break
     sleep 0.1
 done
+if grep -q 'listening on' /var/log/bgp-start.tcpdump.log 2>/dev/null; then
+    echo "[start.sh] startup capture on eth1 -> /var/log/bgp-start.pcap"
+else
+    echo "[start.sh] startup capture not running: $(cat /var/log/bgp-start.tcpdump.log 2>/dev/null)"
+fi
 
 /usr/local/bin/vinberod --bgp-enabled -c /etc/vinbero/vinbero.yaml \
     > /var/log/vinberod.log 2>&1 &
