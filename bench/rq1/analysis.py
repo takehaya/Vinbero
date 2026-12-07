@@ -13,7 +13,7 @@ import statistics
 import sys
 
 import affinity
-from suite import ALL_MODES, BINARIES, MODES, PLUGIN_WASM
+from suite import ALL_MODES, BINARIES, BUILD_NAME, MODES, PLUGIN_WASM, builds_of
 from topo import check
 
 COMPOSITION_SIDS = ('fd00:a:0:1ac:1000:124:0:100', 'fd00:b:0:1ac:1000:124:0:100')
@@ -159,6 +159,11 @@ def check_executables(directory, task, manifest, meta):
     sources = {Path(name).name: name for name in BINARIES if name in manifest['sha256'] and not name.endswith('.wasm')}
     if task['mode'] in PLUGIN_WASM:
         sources['plugin.wasm'] = PLUGIN_WASM[task['mode']]
+    builds = manifest.get('builds')
+    if builds and task.get('build') not in builds_of(builds, task['mode']):
+        raise ValueError(f"{task['id']}: unknown build {task.get('build')!r}")
+    if builds and task['build'] != builds['base']:
+        sources['vinberod'] = f"builds/{task['build']}/vinberod"
     for name, source in sources.items():
         if observed.get(name) != manifest['sha256'][source]:
             raise ValueError(f"{task['id']}: executable changed: {name}")
@@ -428,10 +433,16 @@ def level_value(level):
     return int(level[1:])
 
 
+def arm_label(mode, build):
+    """A mode, or mode@build when a suite compares daemon builds."""
+    return mode if build is None else f'{mode}@{build}'
+
+
 def validate_ladder_run(work, task, manifest):
     """Recompute one ladder trial from its raw records and cross-check what
     the driver reported."""
-    if not re.fullmatch(r'[0-9]{3,6}-(' + '|'.join(map(re.escape, ALL_MODES)) + r')-[rb][0-9]+', task['id']):
+    if not re.fullmatch(r'[0-9]{3,6}-(' + '|'.join(map(re.escape, ALL_MODES)) + r')(@' + BUILD_NAME.pattern + r')?-[rb][0-9]+',
+                        task['id']):
         raise ValueError('invalid trial artifact ID')
     directory = work / 'runs' / task['id']
     status = read_json(directory / 'status.json')
@@ -604,13 +615,16 @@ def summarize_ladder(work, manifest, repetitions=2000):
         if any(level.startswith('b') for level in manifest['ladder']['levels']) and 'burst' not in thresholds:
             raise ValueError('the thresholds have no burst rule for the burst cells')
     modes = suite_modes(manifest)
+    builds = manifest.get('builds')
+    arms = [(mode, build) for mode in modes for build in builds_of(builds, mode)]
     rows, seen = [], set()
     for order, task in enumerate(manifest['tasks'], 1):
-        if (task['id'] in seen or task['mode'] not in modes or task.get('level') not in manifest['ladder']['levels'] or
-                task['phase'] not in ('warmup', 'measure')):
+        if (task['id'] in seen or (task['mode'], task.get('build')) not in arms or
+                task.get('level') not in manifest['ladder']['levels'] or task['phase'] not in ('warmup', 'measure')):
             raise ValueError('invalid or duplicate scheduled trial')
         seen.add(task['id'])
         row = {'order': order, 'id': task['id'], 'phase': task['phase'], 'block': task['block'], 'mode': task['mode'],
+               'build': task.get('build') or '', 'arm': arm_label(task['mode'], task.get('build')),
                'level': task['level'], 'state': task['state'], 'exit_code': task.get('exit_code', ''),
                'error': task.get('error', ''), 'valid': False, 'passed': False, 'unmet': [], 'latencies': []}
         if task['state'] == 'complete':
@@ -631,17 +645,19 @@ def summarize_ladder(work, manifest, repetitions=2000):
                'bootstrap_repetitions': repetitions, 'bootstrap_seed': manifest['seed'],
                'percentile_method': 'nearest rank; p99 needs 100 events, otherwise the maximum is reported',
                'cells': {}, 'r_star': {}, 'burst': {}}
-    for mode in modes:
-        levels = {level: summarize_cell([r for r in rows if r['mode'] == mode and r['level'] == level], thresholds,
+    summary['builds'] = builds
+    for mode, build in arms:
+        arm = arm_label(mode, build)
+        levels = {level: summarize_cell([r for r in rows if r['arm'] == arm and r['level'] == level], thresholds,
                                         manifest['seed'], repetitions)
                   for level in manifest['ladder']['levels']}
-        summary['cells'][mode] = levels
+        summary['cells'][arm] = levels
         if thresholds:
-            summary['r_star'][mode] = r_star(levels, thresholds['r_star'])
+            summary['r_star'][arm] = r_star(levels, thresholds['r_star'])
             for level, cell in levels.items():
                 if level.startswith('b') and 'burst' in thresholds:
-                    summary['burst'][mode] = {'level': level, 'passed': cell['passed'], 'valid': cell['valid'],
-                                              'meets': cell['passed'] >= thresholds['burst']['min_passing']}
+                    summary['burst'][arm] = {'level': level, 'passed': cell['passed'], 'valid': cell['valid'],
+                                             'meets': cell['passed'] >= thresholds['burst']['min_passing']}
     complete = manifest['state'] == 'complete' and all(r['state'] == 'complete' for r in rows)
     summary['complete'] = complete
     summary['performance_usable'] = (complete and manifest['kind'] == 'performance' and bool(thresholds) and
