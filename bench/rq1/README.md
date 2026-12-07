@@ -275,7 +275,9 @@ row from the raw records alone:
   fails through the undetected move, which counts as infinitely late in the
   pooled statistics. A move also counts only arrivals of probes sent after the
   probe that showed the previous move in effect, since earlier ones may still
-  have taken the older path.
+  have taken the older path. A move first seen after the next move started did
+  not take effect within its window: it counts as undetected, and its late
+  latency is kept as `late_latency_us`.
 - `drain_us`: the first `rq1mapwatch` sweep that matched every expected entry,
   minus the start of the last successful load update. `burst_us` uses the
   start of the first update instead. The resolution is the sweep interval or
