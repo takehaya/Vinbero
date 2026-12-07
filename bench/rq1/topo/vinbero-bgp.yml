@@ -28,6 +28,9 @@ settings:
   state_path: '@STATE_PATH@'
   cplane_plugins:
     enabled: false
+    # Pinned so a change of the daemon's default does not change a run.
+    limits:
+      max_memory_pages: 1024
   pin_maps:
     enabled: false
   enable_stats: false

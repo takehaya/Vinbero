@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -49,6 +50,26 @@ func BenchmarkCompositionBehaviorUpdates(b *testing.B) {
 	benchmarkCompositionUpdates(b, os.Getenv("VINBERO_CPLANE_CASE"))
 }
 
+// benchmarkMemoryPagesDefault is the WASM memory limit the benchmarks use
+// unless VINBERO_CPLANE_MEMORY_PAGES says otherwise. It is fixed here rather
+// than taken from the runtime's default, so a change of default does not
+// silently change what a benchmark measures.
+const benchmarkMemoryPagesDefault = 1024
+
+func benchmarkMemoryPages(b *testing.B) uint32 {
+	b.Helper()
+	pages := os.Getenv("VINBERO_CPLANE_MEMORY_PAGES")
+	if pages == "" {
+		return benchmarkMemoryPagesDefault
+	}
+	// 65,536 pages is the 4 GiB WebAssembly maximum.
+	limit, err := strconv.ParseUint(pages, 10, 32)
+	if err != nil || limit == 0 || limit > 65536 {
+		b.Fatal("VINBERO_CPLANE_MEMORY_PAGES must be a page count from 1 to 65536")
+	}
+	return uint32(limit)
+}
+
 func benchmarkCompositionUpdates(b *testing.B, profile string) {
 	events, behavior, uplink, prefix := compositionBenchmarkRoutes(b, profile)
 	mode := os.Getenv("VINBERO_CPLANE_BACKEND")
@@ -56,7 +77,8 @@ func benchmarkCompositionUpdates(b *testing.B, profile string) {
 		b.Fatal("VINBERO_CPLANE_BACKEND must be native or wasm")
 	}
 	ops := &benchmarkOps{}
-	cfg := wasm.Config{Name: "composition-bench", Ops: ops, ConfigBlob: configuration(false), Capabilities: wasm.Capabilities{wasm.CapMUP: {}}}
+	cfg := wasm.Config{Name: "composition-bench", Ops: ops, ConfigBlob: configuration(false), Capabilities: wasm.Capabilities{wasm.CapMUP: {}},
+		Limits: wasm.Limits{MaxMemoryPages: benchmarkMemoryPages(b)}}
 	if mode == "wasm" {
 		if path := os.Getenv("VINBERO_CPLANE_WASM"); path != "" {
 			var readErr error
@@ -69,13 +91,14 @@ func benchmarkCompositionUpdates(b *testing.B, profile string) {
 		}
 	}
 	var instance eventInstance
+	var guest *wasm.Instance
 	ctx := context.Background()
 	started := time.Now()
 	var err error
 	if mode == "native" {
 		instance, err = Instantiate(ctx, Config{Config: cfg, Implementation: MUPComposition, Version: ImplementationVersion})
-	} else {
-		instance, err = wasm.Instantiate(ctx, cfg)
+	} else if guest, err = wasm.Instantiate(ctx, cfg); err == nil {
+		instance = guest
 	}
 	startup := time.Since(started)
 	if err != nil {
@@ -173,6 +196,11 @@ func benchmarkCompositionUpdates(b *testing.B, profile string) {
 		}
 	}
 	b.ReportMetric(float64(startup.Nanoseconds()), "init-ns")
+	if guest != nil {
+		memory := guest.MemoryStats()
+		b.ReportMetric(float64(memory.Pages), "pages")
+		b.ReportMetric(float64(memory.MaxPages), "max-pages")
+	}
 }
 
 func compositionBenchmarkRoutes(t testing.TB, profile string) ([]*v1.PluginEvent, gp.SRBehavior, bool, string) {

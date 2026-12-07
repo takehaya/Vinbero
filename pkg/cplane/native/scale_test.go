@@ -234,15 +234,8 @@ func BenchmarkCompositionScale(b *testing.B) {
 			}
 		}
 	case "native", "wasm":
-		cfg := wasm.Config{Name: "scale-bench", ConfigBlob: configuration(false), Ops: ops, Capabilities: wasm.Capabilities{wasm.CapMUP: {}}}
-		if pages := os.Getenv("VINBERO_CPLANE_MEMORY_PAGES"); pages != "" {
-			// 65,536 pages is the 4 GiB WebAssembly maximum.
-			limit, err := strconv.ParseUint(pages, 10, 32)
-			if err != nil || limit == 0 || limit > 65536 {
-				b.Fatal("VINBERO_CPLANE_MEMORY_PAGES must be a page count from 1 to 65536")
-			}
-			cfg.Limits.MaxMemoryPages = uint32(limit)
-		}
+		cfg := wasm.Config{Name: "scale-bench", ConfigBlob: configuration(false), Ops: ops, Capabilities: wasm.Capabilities{wasm.CapMUP: {}},
+			Limits: wasm.Limits{MaxMemoryPages: benchmarkMemoryPages(b)}}
 		var instance eventInstance
 		var err error
 		if stage == "native" {
