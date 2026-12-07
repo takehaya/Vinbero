@@ -347,6 +347,9 @@ def summarize(work):
 # Update ladder
 # ---------------------------------------------------------------------------
 
+# rq1mupload moves the sentinel once per second.
+SENTINEL_INTERVAL_US = 1_000_000
+
 # The metrics a pass rule may limit. sentinel_misdelivered (deliveries
 # while the switch is pending) and the CPU cost are reported, never judged.
 NUMERIC_LIMITS = ('sentinel_latency_max_us', 'sentinel_lost', 'old_after_first_new', 'other_endpoint',
@@ -373,6 +376,10 @@ def validate_thresholds(thresholds):
     if thresholds.get('version') != 1:
         raise ValueError('thresholds need version 1')
     limits(thresholds.get('cell'), 'cell')
+    # A move's latency is attributed to its own advertisement only while it
+    # takes effect within the one-second move interval.
+    if thresholds['cell'].get('sentinel_latency_max_us', 0) >= SENTINEL_INTERVAL_US:
+        raise ValueError(f'cell.sentinel_latency_max_us must be below the {SENTINEL_INTERVAL_US} µs sentinel move interval')
     rule = thresholds.get('r_star', {})
     if (type(rule.get('min_valid_blocks')) is not int or rule['min_valid_blocks'] < 1 or
             type(rule.get('min_pass_fraction')) not in (int, float) or not 0 < rule['min_pass_fraction'] <= 1):
