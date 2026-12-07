@@ -185,6 +185,17 @@ func (a Attachment) vethMayGoFirst() bool {
 	return len(a.Conf) > 0 && !a.DaemonKeepsAC
 }
 
+// releaseVethAndAddress deletes the veth and then releases the address. A
+// veth that could not be deleted keeps its address: the pod may still
+// use it, and a record kept for a retry is not swept while the veth is
+// there.
+func (p *Plugin) releaseVethAndAddress(ctx context.Context, a Attachment, u undo) error {
+	if err := p.Net.DeleteVeth(a.HostVeth); err != nil {
+		return err
+	}
+	return p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner)
+}
+
 // releaseDaemon takes the attachment off the data plane and out of the VRF
 // in vinberod.
 func releaseDaemon(ctx context.Context, daemon Daemon, a Attachment) (detachErr, acErr error) {
@@ -204,7 +215,7 @@ func releaseDaemon(ctx context.Context, daemon Daemon, a Attachment) (detachErr,
 // the steps before. It reports whether vinberod never answered.
 func (p *Plugin) teardownWithoutDaemon(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo, started time.Time, daemonErr error, errs []error) (bool, error) {
 	since := store.unreachableSince(started, time.Now())
-	errs = append(errs, p.Net.DeleteVeth(a.HostVeth), p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner))
+	errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
 	if err := errors.Join(errs...); err != nil {
 		// The outage goes on for the commands queued behind this one,
 		// however long the deletions took.

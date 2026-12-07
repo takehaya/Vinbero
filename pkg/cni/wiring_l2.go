@@ -105,10 +105,7 @@ func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, a 
 	memErr := daemon.RemoveBridgeMember(ctx, a.VRF, a.HostVeth)
 	errs = append(errs, memErr)
 	if acErr == nil && memErr == nil {
-		errs = append(errs,
-			p.Net.DeleteVeth(a.HostVeth),
-			p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner),
-		)
+		errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err

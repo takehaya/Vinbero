@@ -84,7 +84,7 @@ ADD は次の順に進みます。
 5. host veth を VRF に enslave し、`VrfAcAdd`、`DeviceAttach` を呼びます。AC には、veth が消えたら vinberod が外す印 (`remove_with_interface`) を付けます
 6. 最後に VRF table へ /32 と neighbour を入れます。veth が data plane に載ってから広告が出ます
 
-DEL は記録を読み、逆順に /32 と neighbour の削除 (withdraw)、`DeviceDetach`、`VrfAcRemove`、veth の削除、IPAM DEL を行います。どの手順も「既に無い」を成功として扱います。記録が無い場合 (ADD が途中で止まった、DEL の再実行) も、veth の名前は導出できるので data plane 側は片付きます。途中の手順が失敗すると記録を残してエラーを返します。`VrfAcRemove` が失敗した場合は veth の削除と IPAM DEL を行いません。vinberod に届かない場合は [vinberod に届かないとき](#vinberod-に届かないとき) のとおりです。
+DEL は記録を読み、逆順に /32 と neighbour の削除 (withdraw)、`DeviceDetach`、`VrfAcRemove`、veth の削除、IPAM DEL を行います。どの手順も「既に無い」を成功として扱います。記録が無い場合 (ADD が途中で止まった、DEL の再実行) も、veth の名前は導出できるので data plane 側は片付きます。途中の手順が失敗すると記録を残してエラーを返します。`VrfAcRemove` が失敗した場合は veth の削除と IPAM DEL を行いません。veth を消せなかった場合は IPAM DEL を行いません (pod がまだそのアドレスを使えるためです。L2 mode と、vinberod に届かないときも同じです)。vinberod に届かない場合は [vinberod に届かないとき](#vinberod-に届かないとき) のとおりです。
 
 vinberod がエラーを返した DEL が片付くかどうかは runtime によります。DEL を再実行する runtime なら、次の DEL で残りを片付けます。Multus の thick plugin は delegate の DEL の失敗を runtime に返さないので、再実行は来ません。この場合も、pod の netns が消えて veth が無くなった後の掃除 ([pod が DEL なしに消えたとき](#pod-が-del-なしに消えたとき)) が、記録、IPAM の lease、AC を片付けます。
 

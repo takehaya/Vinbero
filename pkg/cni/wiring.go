@@ -370,10 +370,7 @@ func (p *Plugin) teardown(ctx context.Context, daemon Daemon, store *Store, a At
 	// resolving, and the address stays leased with it. The retried DEL
 	// finishes both.
 	if acErr == nil {
-		errs = append(errs,
-			p.Net.DeleteVeth(a.HostVeth),
-			p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner),
-		)
+		errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
 	}
 	if err := errors.Join(errs...); err != nil {
 		return false, err

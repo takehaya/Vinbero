@@ -732,3 +732,45 @@ func TestAddL2InAnOutageIsBounded(t *testing.T) {
 		t.Errorf("L2 ADD took %v, want its wiring cut at outageProbe", took)
 	}
 }
+
+// A veth that could not be deleted keeps its address, with vinberod (L3
+// and L2) and without it: the pod may still use the address, and the
+// record stays for a retry.
+func TestFailedVethDeletionKeepsTheAddress(t *testing.T) {
+	shortWait(t, 100*time.Millisecond)
+	for _, tc := range []struct {
+		name string
+		args func(id string) *skel.CmdArgs
+		ip   string
+		down bool
+	}{
+		{"L3", func(id string) *skel.CmdArgs { return testArgs(id, "tenant-a", 100, "") }, "10.100.1.5/24", false},
+		{"L3 without vinberod", func(id string) *skel.CmdArgs { return testArgs(id, "tenant-a", 100, "") }, "10.100.1.5/24", true},
+		{"L2", func(id string) *skel.CmdArgs { return testArgsL2(id, "") }, "10.200.1.5/24", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, r, dir := newTestPlugin(t, tc.ip)
+			args := tc.args("c1")
+			if _, err := p.Add(args); err != nil {
+				t.Fatal(err)
+			}
+			r.calls, r.ipamDels, r.down, r.fail = nil, nil, tc.down, "veth-del"
+			if err := p.Del(args); err == nil {
+				t.Fatal("DEL hid the failed veth deletion")
+			}
+			if len(r.ipamDels) != 0 {
+				t.Errorf("address released although the veth is still there: %v", r.calls)
+			}
+			if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); !ok {
+				t.Error("record dropped")
+			}
+			r.fail, r.down = "", false
+			if err := p.Del(args); err != nil {
+				t.Fatalf("retried DEL: %v", err)
+			}
+			if len(r.ipamDels) != 1 {
+				t.Errorf("retried DEL released %d addresses, want 1", len(r.ipamDels))
+			}
+		})
+	}
+}
