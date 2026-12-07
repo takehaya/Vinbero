@@ -289,7 +289,9 @@ runtime. `Deliver`, `Route`, `Tick`, `Restart`, `Reconfigure` and `SetDenyCommit
 boundaries and recovery, with `Declarations` exposing successfully committed
 sets. Set explicit capabilities and scope when testing deployment constraints;
 zero-valued harness scope intentionally skips checks that a daemon registration
-would enforce. The harness options `Capabilities`, `Scope`, `Behaviors` and
+would enforce. With a scope, the harness also refuses an advertisement whose
+behavior is neither one of `Behaviors` nor the family default, as the daemon
+does. The harness options `Capabilities`, `Scope`, `Behaviors` and
 `Families` also make up the grants `guest.Grants` returns. Locator membership
 and VRF bindings still require daemon tests.
 

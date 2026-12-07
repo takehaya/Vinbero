@@ -243,7 +243,7 @@ func TestBGPObserverEncodedParity(t *testing.T) {
 func TestCustomSenderEncodedParity(t *testing.T) {
 	// The locator, VRF and endpoint slot come from the grants; the
 	// configuration names only what the registration cannot.
-	grants := sharedGrants(t, &v1.PluginGrants{Locators: []string{"main"}, Vrfs: []string{"vpn-a"}, EndpointSlots: []uint32{33}})
+	grants := sharedGrants(t, &v1.PluginGrants{Behaviors: []uint32{0x8001}, Locators: []string{"main"}, Vrfs: []string{"vpn-a"}, EndpointSlots: []uint32{33}})
 	config := []byte(`{"schema_version":1,"routing":{"prefix":"10.7.0.0/24","next_hop":"2001:db8::1"}}`)
 	instances, ops := sharedInstancesWithGrants(t, CustomBehavior, config, grants)
 	sharedCompare(t, ops)

@@ -1254,7 +1254,9 @@ type PluginAdvertisedRoute struct {
 	Srv6Sid string `protobuf:"bytes,4,opt,name=srv6_sid,json=srv6Sid,proto3" json:"srv6_sid,omitempty"`
 	// EndpointBehavior is the SRv6 endpoint behavior codepoint to put in the
 	// SID TLV. A plugin advertising its own behavior sets the codepoint it
-	// claimed; 0 leaves vinbero's default for the family.
+	// claimed; 0 leaves vinbero's default for the family (End.DT4 for vpnv4,
+	// End.DT6 for vpnv6). Any other codepoint refuses the set: a receiver
+	// decides by it who acts on the route.
 	//
 	// The codepoint travels in the SID TLV, so setting it without a
 	// srv6_sid is refused rather than quietly dropped.

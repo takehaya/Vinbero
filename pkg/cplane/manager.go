@@ -1050,6 +1050,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		ApplyMutex:        &m.applyMu,
 		Capabilities:      reg.Capabilities,
 		Guard:             NewGuard(reg.Scope, m.locatorInfo, m.vrfBindings),
+		Behaviors:         reg.Behaviors,
 		Quotas:            m.quotas,
 		Advertise:         m.advertise,
 		LocalSIDs:         m.localSIDs,

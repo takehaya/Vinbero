@@ -12,8 +12,14 @@ import (
 
 // DefaultBehavior is used when neither the configuration nor the
 // registration's behavior claim names one. It is in IANA Private Use
-// (0x8000-0x87FF).
+// (0x8000-0x87FF). A receiver may use it unclaimed; a configuration that
+// advertises it must claim it, because the host advertises only a claimed
+// behavior.
 const DefaultBehavior = 0x8001
+
+// endDT4 is End.DT4, the codepoint vinbero advertises for a VPNv4 route that
+// names none. The host accepts it without a claim.
+const endDT4 = 0x0013
 
 // Config describes routing and opaque endpoint data. Registration separately
 // grants capabilities and scope; AuxRaw has meaning only to the Dplane plugin.
@@ -192,10 +198,26 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 	if !advertises {
 		return c, nil
 	}
+	if err = advertisableBehavior(c.Behavior, g.Behaviors); err != nil {
+		return Config{}, err
+	}
 	if err = r.resolveAdvertiseFields(g, &c); err != nil {
 		return Config{}, err
 	}
 	return c, nil
+}
+
+// advertisableBehavior applies the host's rule for an advertised behavior:
+// one the registration claims, or End.DT4, the VPNv4 default. The host
+// refuses any other advertisement, so a sending configuration is refused
+// here, when it is registered, rather than starting and then failing every
+// declaration. This covers DefaultBehavior when nothing is claimed.
+func advertisableBehavior(b uint32, claimed []uint32) error {
+	if b == endDT4 || slices.Contains(claimed, b) {
+		return nil
+	}
+	return fmt.Errorf("routing.behavior 0x%04X is advertised but not claimed by the registration, "+
+		"and the host advertises only a claimed behavior: register with --behavior 0x%04X", b, b)
 }
 
 func (r Routing) behavior(claimed []uint32) (uint32, error) {
