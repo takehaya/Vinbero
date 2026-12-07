@@ -42,6 +42,18 @@ mount -t bpf bpf /sys/fs/bpf 2>/dev/null || true
 mkdir -p /etc/vinbero
 cp /vinbero.yml /etc/vinbero/vinbero.yaml
 
+# Startup capture for diagnostics.sh: BGP and ICMPv6 (ND) on the underlay for
+# the first 60 s, so a session that comes up late shows whether its SYNs left
+# one PE and reached the other. Bounded by time, packet count and snap length;
+# -p keeps eth1 out of promiscuous mode, -Z root lets it write under /var/log.
+timeout 60 tcpdump -i eth1 -p -nn -U -s 256 -c 2000 -Z root \
+    -w /var/log/bgp-start.pcap 'tcp port 179 or icmp6' \
+    </dev/null >/var/log/bgp-start.tcpdump.log 2>&1 &
+for _ in $(seq 1 20); do
+    [ -e /var/log/bgp-start.pcap ] && break
+    sleep 0.1
+done
+
 /usr/local/bin/vinberod --bgp-enabled -c /etc/vinbero/vinbero.yaml \
     > /var/log/vinberod.log 2>&1 &
 echo $! > /var/run/vinberod.pid

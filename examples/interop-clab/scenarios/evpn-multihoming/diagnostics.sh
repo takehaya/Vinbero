@@ -32,9 +32,18 @@ for site in pe1 pe2 pe3; do
     run docker exec "$node" ip address show
     run docker exec "$node" ip -6 route show table all
     run docker exec "$node" ip neigh show
-    run docker exec "$node" ip -6 neigh show
+    # -s adds probes and last-used times: an underlay neighbour that needed
+    # several solicitations shows here.
+    run docker exec "$node" ip -6 -s neigh show
     run docker exec "$node" bridge fdb show
     run docker exec "$node" ss -ntp
+    # Absolute kernel counters (TcpExtTCPSynRetrans, Ip6/Icmp6 drops), not
+    # deltas; -s leaves nstat's history file alone.
+    run docker exec "$node" nstat -asz
+    # start.sh captures BGP and ICMPv6 on the underlay for the first 60 s, so a
+    # session that came up late shows where its SYNs went.
+    run docker exec "$node" cat /var/log/bgp-start.tcpdump.log
+    run docker exec "$node" tcpdump -nn -tttt -r /var/log/bgp-start.pcap
 done
 
 for site in ce-mh ce-remote core; do
@@ -45,8 +54,13 @@ for site in ce-mh ce-remote core; do
     run docker exec "$node" ip route show
     run docker exec "$node" ip -6 route show
     run docker exec "$node" ip neigh show
+    # BusyBox ip has no -s, but its neigh output already carries probes/used.
     run docker exec "$node" ip -6 neigh show
     run docker exec "$node" bridge fdb show
+    if [ "$site" = core ]; then
+        # No nstat in Alpine: the raw IPv6 forwarding and ICMPv6 ND counters.
+        run docker exec "$node" cat /proc/net/snmp6
+    fi
     if [ "$site" = ce-mh ]; then
         # Alpine ships BusyBox brctl, without iproute2's bridge or ip -d.
         run docker exec "$node" brctl show
@@ -55,6 +69,6 @@ for site in ce-mh ce-remote core; do
     fi
 done
 
-# Disabled counters and CLI projections are not raw BPF map or BGP RIB dumps.
+# CLI projections are not raw BPF map or BGP RIB dumps.
 echo '[diagnostics] snapshot complete (command failures retained above)'
 exit 0

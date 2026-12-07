@@ -7,7 +7,8 @@
 #   2. pe1 and pe2 independently elect the same DF (pe1, the lower encap source)
 #      from each other's RT4 (RFC 8584);
 #   3. data plane both directions: ce-mh <-> ce-remote over SRv6 EVPN;
-#   4. BUM reaches ce-mh exactly once -- the DF forwards, the non-DF drops
+#   4. once every PE floods to the other two PEs' End.DT2M SIDs (RT3), BUM
+#      reaches ce-mh exactly once -- the DF forwards, the non-DF drops
 #      (dt2m_non_df_drop), and split-horizon stops a PE re-flooding the other's
 #      BUM back to the shared CE -- so ce-remote sees no duplicate replies;
 #   5. RT1 aliasing: both PEs advertise per-ES (all-active) + per-EVI A-D, so
@@ -58,6 +59,22 @@ retry_n() {
     return 1
 }
 
+# A MAC installed from a received RT2 is remote and route-owned, which the
+# daemon marks static. A MAC the data plane learned from traffic is local (an
+# oif) or remote without is_static, so flooded traffic alone cannot pass this.
+# ce-mh's bridge forwards between its two ES legs, so pe1 can learn ce-remote's
+# MAC from a frame pe2 delivered before the pe1-pe3 session is even up.
+rt2_mac_installed() {
+    local container=$1 mac=$2 entries
+    entries=$(docker exec "$container" vbctl --json fdb list 2>/dev/null) || return 1
+    python3 -c '
+import json, sys
+entries = json.load(sys.stdin) or []
+sys.exit(0 if any(e.get("bd_id") == 100 and e.get("mac", "").lower() == sys.argv[1]
+                  and e.get("is_remote") and e.get("is_static") for e in entries) else 1)
+' "$mac" <<<"$entries"
+}
+
 echo "=============================================="
 echo " evpn-multihoming interop (RT4 DF + split-horizon)"
 echo "=============================================="
@@ -65,17 +82,17 @@ echo "=============================================="
 # --- 1. RT2 exchange --------------------------------------------------------
 echo ""
 echo "[1] MAC exchange over BGP EVPN (RT2)"
-if retry bash -c "docker exec $PE3 vbctl fdb list 2>/dev/null | grep -qi $CE_MH_MAC"; then
+if retry rt2_mac_installed "$PE3" "$CE_MH_MAC"; then
     ok "pe3 learned ce-mh's MAC ($CE_MH_MAC) via RT2"
 else
-    ng "pe3 did not learn ce-mh's MAC"
-    dexec "$PE3" vbctl fdb list || true
+    ng "pe3 has no RT2-installed entry for ce-mh's MAC"
+    dexec "$PE3" vbctl --json fdb list || true
 fi
-if retry bash -c "docker exec $PE1 vbctl fdb list 2>/dev/null | grep -qi $CE_REMOTE_MAC"; then
+if retry rt2_mac_installed "$PE1" "$CE_REMOTE_MAC"; then
     ok "pe1 learned ce-remote's MAC ($CE_REMOTE_MAC) via RT2"
 else
-    ng "pe1 did not learn ce-remote's MAC"
-    dexec "$PE1" vbctl fdb list || true
+    ng "pe1 has no RT2-installed entry for ce-remote's MAC"
+    dexec "$PE1" vbctl --json fdb list || true
 fi
 
 # --- 2. DF election: pe1 and pe2 agree DF = pe1 (lowest encap source) -------
@@ -116,6 +133,39 @@ fi
 # --- 4. BUM single delivery (DF forwards, non-DF drops, no re-flood) --------
 echo ""
 echo "[4] BUM single delivery to the dual-homed CE"
+# DF election (step 2) needs only the pe1-pe2 session and the pings (step 3)
+# can all run through pe2, so neither shows that pe3 floods to the DF. Until
+# pe3 has pe1's RT3 it floods BUM to pe2 alone, the non-DF drops it, and a
+# probe gets no reply. Wait until every PE floods to the other two: their
+# End.DT2M SIDs enter the flood list only from RT3.
+bum_peers_include() {
+    local container=$1 entries; shift
+    entries=$(docker exec "$container" vbctl --json bd-peer list --bd-id 100 2>/dev/null) || return 1
+    python3 -c '
+import json, sys
+peers = json.load(sys.stdin) or []
+sids = {s for p in peers for s in p.get("segments", [])}
+sys.exit(0 if set(sys.argv[1:]).issubset(sids) else 1)
+' "$@" <<<"$entries"
+}
+bum_flood_mesh_ready() {
+    bum_peers_include "$PE1" fd00:200:0:3:: fd00:300:0:3:: \
+        && bum_peers_include "$PE2" fd00:100:0:3:: fd00:300:0:3:: \
+        && bum_peers_include "$PE3" fd00:100:0:3:: fd00:200:0:3::
+}
+mesh_wait_start=$(date +%s%N)
+if retry bum_flood_mesh_ready; then
+    mesh_wait_ms=$(( ($(date +%s%N) - mesh_wait_start) / 1000000 ))
+    ok "every PE floods BUM to the other two PEs' End.DT2M SIDs (ready after ${mesh_wait_ms} ms)"
+else
+    ng "BUM flood lists did not converge: a PE still lacks another PE's End.DT2M SID (RT3)"
+    for pe in "$PE1" "$PE2" "$PE3"; do
+        echo "      $pe flood list (bd 100) and BGP sockets:"
+        dexec "$pe" vbctl --json bd-peer list --bd-id 100 2>&1 | sed 's/^/        /'
+        dexec "$pe" ss -nt '( sport = :179 or dport = :179 )' 2>&1 | sed 's/^/        /'
+    done
+fi
+
 # Explicit broadcast ARP bypasses the neighbour cache, including a valid STALE
 # entry. One request per process gives duplicate replies a full receive window;
 # -b keeps the request broadcast and -f (quit on first reply) is deliberately absent.
@@ -272,22 +322,10 @@ ready = any(e.get("is_static") for e in matches) if sys.argv[2] == "1" else not 
 sys.exit(0 if ready else 1)
 ' "$CE_MH_MAC" "$1" <<<"$entries"
 }
-bum_peers_include() {
-    local container=$1 entries; shift
-    entries=$(docker exec "$container" vbctl --json bd-peer list --bd-id 100 2>/dev/null) || return 1
-    python3 -c '
-import json, sys
-peers = json.load(sys.stdin) or []
-sids = {s for p in peers for s in p.get("segments", [])}
-sys.exit(0 if set(sys.argv[1:]).issubset(sids) else 1)
-' "$@" <<<"$entries"
-}
 bum_topology_intact() {
     df_is "$PE1" "$DF_SRC" && df_is "$PE2" "$DF_SRC" \
         && es_group_member_count_is 2 \
-        && bum_peers_include "$PE1" fd00:200:0:3:: fd00:300:0:3:: \
-        && bum_peers_include "$PE2" fd00:100:0:3:: fd00:300:0:3:: \
-        && bum_peers_include "$PE3" fd00:100:0:3:: fd00:200:0:3::
+        && bum_flood_mesh_ready
 }
 rt2_withdraw_ok=1
 if ! docker exec "$PE1" vbctl bgp withdraw-evpn-mac --rd 65100:1 --mac "$CE_MH_MAC"; then
