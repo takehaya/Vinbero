@@ -138,12 +138,21 @@ func TestOtherGoroutinesRunDuringEveryCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for call := 0; call < 5; call++ {
-		if _, err := inst.HandleEvents(t.Context(), batch); err != nil {
+	// Each value is read before its own call yields, so it shows that the
+	// previous call -- configure, then alternately an event batch and a
+	// tick -- let the goroutine run.
+	for call := 0; call < 6; call++ {
+		var err error
+		if call%2 == 0 {
+			_, err = inst.HandleEvents(t.Context(), batch)
+		} else {
+			err = inst.Tick(t.Context(), int64(call))
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(host.messages) != 5 {
+	if len(host.messages) != 6 {
 		t.Fatalf("logs: %v", host.messages)
 	}
 	previous := int64(0)

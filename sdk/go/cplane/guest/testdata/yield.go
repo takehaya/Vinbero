@@ -25,11 +25,12 @@ func init() {
 			}()
 			return nil
 		},
-		// The handler itself never blocks, like a plugin doing pure computation.
+		// The handlers never block, like a plugin doing pure computation.
 		Events: func([]cplane.Event) []cplane.EventResult {
 			guest.Log(cplane.LogInfo, strconv.FormatInt(runs.Load(), 10))
 			return nil
 		},
+		Tick: func(int64) { guest.Log(cplane.LogInfo, strconv.FormatInt(runs.Load(), 10)) },
 	})
 }
 
