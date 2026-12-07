@@ -254,22 +254,35 @@ func TestTransactionMemoryIsCapped(t *testing.T) {
 	}
 }
 
-// A desired set is declared in one transaction, and a composition carries
-// forwarding entries and advertisements together, so a transaction carries
-// as many entries as the quotas let a plugin hold between them.
+// A desired set is declared in one transaction, so a transaction carries as
+// many entries as the quota it is charged against; a composition carries
+// forwarding entries and advertisements together. The limit stays finite
+// for an unbounded quota, since a few wire bytes decode into a much larger
+// message and the byte limit alone does not bound memory.
 func TestTransactionEntryLimitFollowsTheQuotas(t *testing.T) {
+	headend := v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4
+	composition := v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
+	sids := v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID
+	defaults := Quotas{}.withDefaults()
 	for _, tc := range []struct {
 		q    Quotas
+		kind v1.PluginApplyKind
 		want int
 	}{
-		{Quotas{}.withDefaults(), 4096 + 4096 + 256},
-		{Quotas{MaxHeadendEntries: 16384}.withDefaults(), 16384 + 4096 + 256},
-		{Quotas{MaxHeadendEntries: 10, MaxAdvertisedRoutes: 10, MaxLocalSIDs: 10}, 4096},
-		{Quotas{MaxHeadendEntries: -1}.withDefaults(), math.MaxInt32},
-		{Quotas{MaxHeadendEntries: math.MaxInt, MaxAdvertisedRoutes: math.MaxInt, MaxLocalSIDs: 1}, math.MaxInt32},
+		{defaults, headend, 4096},
+		{defaults, composition, 8192},
+		{defaults, sids, 4096},
+		{Quotas{MaxHeadendEntries: 16384}.withDefaults(), headend, 16384},
+		{Quotas{MaxHeadendEntries: 16384}.withDefaults(), composition, 16384 + 4096},
+		{Quotas{MaxHeadendEntries: 10, MaxAdvertisedRoutes: 10, MaxLocalSIDs: 10}, composition, 4096},
+		// Unbounded quotas count as the most paths a plugin can be given.
+		{Quotas{MaxLocalSIDs: -1}.withDefaults(), headend, 4096},
+		{Quotas{MaxHeadendEntries: -1}.withDefaults(), headend, 65536},
+		{Quotas{MaxHeadendEntries: -1, MaxAdvertisedRoutes: -1}, composition, 131072},
+		{Quotas{MaxHeadendEntries: math.MaxInt, MaxAdvertisedRoutes: math.MaxInt}, composition, 131072},
 	} {
-		if got := transactionEntryLimit(tc.q); got != tc.want {
-			t.Errorf("quotas %+v: limit %d, want %d", tc.q, got, tc.want)
+		if got := transactionEntryLimit(tc.q, tc.kind); got != tc.want {
+			t.Errorf("quotas %+v, kind %v: limit %d, want %d", tc.q, tc.kind, got, tc.want)
 		}
 	}
 }
@@ -287,7 +300,7 @@ func TestTransactionCarriesWhatTheQuotaAllows(t *testing.T) {
 	for _, tc := range []struct {
 		quota int
 		fits  bool
-	}{{0, false}, {16384, true}, {-1, true}} {
+	}{{0, false}, {16384, true}, {-1, true}, {1 << 30, true}} {
 		ops, err := NewPluginOps(PluginOpsConfig{
 			Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(),
 			Capabilities: testCaps(), Guard: testGuard(), EncapSource: testEncapSource,
@@ -307,8 +320,8 @@ func TestTransactionCarriesWhatTheQuotaAllows(t *testing.T) {
 		if tc.fits && err != nil {
 			t.Fatalf("quota %d: a 15,000-entry set was refused: %v", tc.quota, err)
 		}
-		if !tc.fits && (err == nil || !strings.Contains(err.Error(), "limit 8448")) {
-			t.Fatalf("quota %d: put = %v, want the default 8,448-entry transaction limit", tc.quota, err)
+		if !tc.fits && (err == nil || !strings.Contains(err.Error(), "limit 4096")) {
+			t.Fatalf("quota %d: put = %v, want the default 4,096-entry transaction limit", tc.quota, err)
 		}
 	}
 }

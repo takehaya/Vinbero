@@ -3,7 +3,6 @@ package cplane
 import (
 	"context"
 	"fmt"
-	"math"
 	"net/netip"
 	"slices"
 	"strings"
@@ -84,8 +83,9 @@ type PluginOps struct {
 	// maxOpen caps concurrent transactions so a plugin that begins without
 	// ever committing cannot grow the host's memory without bound.
 	maxOpen int
-	// maxEntries caps how many entries one transaction may accumulate, and
-	// maxBytes caps how large they may be between them.
+	// maxEntries, when set, caps how many entries any transaction may
+	// accumulate; zero derives the cap from the quotas per kind
+	// (entryLimit). maxBytes caps how large they may be between them.
 	maxEntries int
 	maxBytes   int
 	// staged holds commits made before the plugin is published.
@@ -230,10 +230,7 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 	if maxOpen <= 0 {
 		maxOpen = 4
 	}
-	maxEntries := cfg.MaxEntriesPerTransaction
-	if maxEntries <= 0 {
-		maxEntries = transactionEntryLimit(cfg.Quotas.withDefaults())
-	}
+	maxEntries := max(cfg.MaxEntriesPerTransaction, 0)
 	// A transaction's memory is capped as well as its entry count. The
 	// default is generous next to any real desired set -- a few thousand
 	// routes with their attributes -- and small next to what an unbounded
@@ -378,19 +375,49 @@ func (p *PluginOps) decodeChunkHeadends(kind v1.PluginApplyKind, raw []*v1.Plugi
 	return entries, nil
 }
 
-// transactionEntryLimit is how many entries one transaction may carry when
-// the configuration does not say. A desired set is declared whole, in one
-// transaction, and a composition carries forwarding entries and
-// advertisements together, so the limit is what the quotas let a plugin
-// hold between them. An unbounded quota leaves the entry count unbounded;
-// the transaction's byte limit still applies.
-func transactionEntryLimit(q Quotas) int {
-	if q.MaxHeadendEntries < 0 || q.MaxAdvertisedRoutes < 0 || q.MaxLocalSIDs < 0 {
-		return math.MaxInt32
+// Bounds on the entries one transaction may carry when the configuration
+// does not set them. The byte limit alone does not bound host memory: an
+// entry of a few wire bytes decodes into a much larger message.
+const (
+	minTransactionEntries = 4096
+	maxTransactionEntries = 1 << 17
+	// unboundedQuotaEntries stands in for an unbounded quota: the most
+	// paths a plugin can be given as input.
+	unboundedQuotaEntries = 65536
+)
+
+// entryLimit is how many entries a transaction of kind may carry.
+func (p *PluginOps) entryLimit(kind v1.PluginApplyKind) int {
+	if p.maxEntries > 0 {
+		return p.maxEntries
 	}
-	// Each quota is at most MaxInt32 here, so the sum cannot overflow.
-	sum := int64(min(q.MaxHeadendEntries, math.MaxInt32)) + int64(min(q.MaxAdvertisedRoutes, math.MaxInt32)) + int64(min(q.MaxLocalSIDs, math.MaxInt32))
-	return int(max(4096, min(sum, math.MaxInt32)))
+	return transactionEntryLimit(p.quotas, kind)
+}
+
+// transactionEntryLimit derives a transaction's entry limit from the quota
+// it is charged against. A desired set is declared whole, in one
+// transaction, and a composition carries forwarding entries and
+// advertisements together, so its limit is the two quotas added. The
+// result is never below 4,096 and never above 131,072.
+func transactionEntryLimit(q Quotas, kind v1.PluginApplyKind) int {
+	quota := func(n int) int {
+		if n < 0 {
+			return unboundedQuotaEntries
+		}
+		return min(n, maxTransactionEntries)
+	}
+	var n int
+	switch kind {
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6:
+		n = quota(q.MaxHeadendEntries)
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE:
+		n = quota(q.MaxAdvertisedRoutes)
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
+		n = quota(q.MaxLocalSIDs)
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
+		n = quota(q.MaxHeadendEntries) + quota(q.MaxAdvertisedRoutes)
+	}
+	return min(max(n, minTransactionEntries), maxTransactionEntries)
 }
 
 // ApplyPut accumulates a chunk into an open transaction. Nothing reaches
@@ -413,9 +440,9 @@ func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 	if txn.composition != nil {
 		held = compositionCount(txn.composition)
 	}
-	if len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared > p.maxEntries {
+	if limit := p.entryLimit(txn.kind); len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared > limit {
 		return fmt.Errorf("apply put: transaction %d would hold %d entries, limit %d",
-			generation, len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared, p.maxEntries)
+			generation, len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared, limit)
 	}
 	size := chunkSize(&msg)
 	if txn.bytes+size > p.maxBytes {

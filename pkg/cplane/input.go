@@ -193,8 +193,8 @@ func parseInputPolicy(raw *v1.CplaneInputPolicy, families []bgp.Family) (*inputP
 	if limit == 0 {
 		limit = 4096
 	}
-	if limit > 65536 {
-		return nil, fmt.Errorf("input: max_paths exceeds 65536")
+	if limit > sdk.MaxInputPaths {
+		return nil, fmt.Errorf("input: max_paths exceeds %d", sdk.MaxInputPaths)
 	}
 	if spec.MaxBatchEvents > 16 {
 		return nil, fmt.Errorf("input: max_batch_events must be 0, 1, or 2..16")

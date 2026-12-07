@@ -25,9 +25,10 @@ Zero `routes.Limits` fields follow it: `MaxPaths` takes the host's number, and `
 `resolve.NewEngine` with a zero `MaxWork` likewise allows 256 units of work per path the View may hold, never less than 2^20.
 Raising `max_paths` in the policy therefore raises what the guest keeps.
 It raises neither the WASM memory limit (`settings.cplane_plugins.limits.max_memory_pages`) nor the quota on what a plugin may hold: a MUP controller with more than 4,096 sessions also needs `settings.cplane_plugins.quotas.max_headend_entries` raised.
-One declaration (one transaction) may carry as many entries as the headend, advertisement and local-SID quotas allow together, and at least 4,096; with an unbounded quota only the transaction's 16 MiB byte limit applies.
+One declaration (one transaction) may carry as many entries as the quota it is charged against: the headend quota for headend sets, the advertisement or local-SID quota for those, and the headend and advertisement quotas added for a composition. The limit is at least 4,096 and at most 131,072; an unbounded quota counts as 65,536.
 A host that does not send the number leaves the defaults of 4,096 paths, 8 MiB and 2^20 work.
-A plugin that states its own limits keeps them.
+Fields a plugin states are kept; an unstated `MaxBytes` or `MaxWork` scales with the `MaxPaths` in effect, whether stated or taken from the host.
+If the memory limit is too small for that many paths, the guest runs out of memory and traps (and is restarted, then stopped after repeated failures) instead of reporting its input incomplete, so size the two together.
 
 `routes.View` starts unready and becomes readable after a complete BGP start/end replay.
 It keys paths by host-supplied identity, including peer and ADD-PATH ID, independently of attributes.

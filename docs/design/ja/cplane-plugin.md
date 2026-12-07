@@ -713,9 +713,11 @@ SDK の `routes.View` と `resolve.Engine` は、制限を指定しないと env
 WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が持てる
 量の quota (`settings.cplane_plugins.quotas.max_headend_entries` など) は別の設定です。
 4096 を超える session を持つ MUP の controller には quota も上げます。1 回の宣言 (1 つの
-transaction) に入れられる entry の数は headend、広告、local SID の quota の合計で、4096 を
-下回りません。quota のどれかが無制限なら、entry の数は制限せず transaction の 16 MiB の
-byte 上限だけが効きます。
+transaction) に入れられる entry の数は、その宣言が数えられる quota に合わせます。headend の
+宣言は headend の quota、広告と local SID はそれぞれの quota、composition は headend と広告の
+quota の合計です。下限は 4096、上限は 131072 で、無制限の quota は 65536 として数えます。
+memory 上限が path の数に足りないと、guest は入力の不足を報告する代わりに memory を使い切って
+trap し、再起動を繰り返した後に止まります。`max_paths` と memory 上限は合わせて決めます。
 
 ## claim と built-in state の関係
 
