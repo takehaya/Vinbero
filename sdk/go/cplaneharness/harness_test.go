@@ -228,7 +228,8 @@ func TestHarnessTickIsCallable(t *testing.T) {
 // its own behavior codepoint.
 func TestHarnessDrivesTheOriginatingHalf(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
-		Config: exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Config:    exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Behaviors: []uint16{0x8001},
 	})
 
 	var sidDecl, advDecl *cplaneharness.Declaration
@@ -337,7 +338,8 @@ func TestHarnessRefusesADeclarationTheCapabilitiesDoNotCover(t *testing.T) {
 // exactly the failure this exists to catch.
 func TestHarnessTellsARestartedPluginItsLocalSIDsAgain(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
-		Config: exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Config:    exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Behaviors: []uint16{0x8001},
 	})
 
 	// Being told the address is what lets it advertise, so the

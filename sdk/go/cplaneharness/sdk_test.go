@@ -53,33 +53,19 @@ func TestSDKPluginConfiguresFromGrants(t *testing.T) {
 }
 
 // Given a scope, the harness holds an advertisement to the registration's
-// claims as the daemon does. With no claim the example still configures --
-// it falls back to 0x8001 -- and the harness, like the daemon, refuses to
-// advertise it.
-func TestHarnessChecksTheAdvertisedBehaviorAgainstTheClaims(t *testing.T) {
-	for _, tt := range []struct {
-		name      string
-		behaviors []uint16
-		want      int
-	}{
-		{"claimed", []uint16{0x8001}, 1},
-		{"unclaimed", nil, 0},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
-				Capabilities: []string{"advertise", "local_sid"},
-				Behaviors:    tt.behaviors,
-				Scope:        cplane.ScopeSpec{Locators: []string{"main"}, VRFs: []string{"vpn-a"}, EndpointSlots: []uint32{33}},
-				Config:       []byte(`{"schema_version":1,"routing":{"prefix":"10.7.0.0/24","next_hop":"2001:db8::1"}}`),
-			})
-			routes := 0
-			for _, d := range h.Declarations() {
-				routes += len(d.Routes)
-			}
-			if routes != tt.want {
-				t.Fatalf("advertised %d routes, want %d: %+v", routes, tt.want, h.Declarations())
-			}
-		})
+// claims as the daemon does, and the example's claimed behavior passes. An
+// unclaimed one cannot come from the example -- it refuses such a sender at
+// configure -- so the refusal is tested on the recorder directly.
+func TestHarnessAcceptsTheClaimedAdvertisedBehavior(t *testing.T) {
+	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
+		Capabilities: []string{"advertise", "local_sid"},
+		Behaviors:    []uint16{0x8001},
+		Scope:        cplane.ScopeSpec{Locators: []string{"main"}, VRFs: []string{"vpn-a"}, EndpointSlots: []uint32{33}},
+		Config:       []byte(`{"schema_version":1,"routing":{"prefix":"10.7.0.0/24","next_hop":"2001:db8::1"}}`),
+	})
+	decl, ok := h.LastDeclaration()
+	if !ok || len(decl.Routes) != 1 || decl.Routes[0].GetEndpointBehavior() != 0x8001 {
+		t.Fatalf("expected the claimed behavior advertised: %+v", h.Declarations())
 	}
 }
 
@@ -203,6 +189,7 @@ func TestSDKPluginRetriesLatestHeadendWithoutNewRouteEvent(t *testing.T) {
 func TestSDKPluginRetriesLocalSIDBeforeAdvertising(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
 		Config:      exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Behaviors:   []uint16{0x8001},
 		DenyCommits: true,
 	})
 	if len(h.Declarations()) != 0 {
@@ -223,7 +210,8 @@ func TestSDKPluginRetriesLocalSIDBeforeAdvertising(t *testing.T) {
 
 func TestSDKPluginRetriesCleanupAfterSendingIsDisabled(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
-		Config: exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Config:    exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Behaviors: []uint16{0x8001},
 	})
 	before := len(h.Declarations())
 	h.SetDenyCommits(true)
@@ -251,7 +239,7 @@ func TestSDKPluginReallocatesWhenLocatorChanges(t *testing.T) {
 	config := func(locator string) []byte {
 		return exampleConfig(0x8001, locator, "10.7.0.0/24", "vpn-a", 33, "2001:db8::1")
 	}
-	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{Config: config("main")})
+	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{Config: config("main"), Behaviors: []uint16{0x8001}})
 	advertisedSID := func() string {
 		t.Helper()
 		decl, ok := h.LastDeclaration()
@@ -276,6 +264,7 @@ func TestSDKSenderDoesNotRetryAnUnavailableHeadendKind(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
 		Capabilities: []string{"advertise", "local_sid"},
 		Config:       exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+		Behaviors:    []uint16{0x8001},
 	})
 	if _, err := h.Deliver(replayMarker(v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY, "bgp")); err != nil {
 		t.Fatal(err)
@@ -313,6 +302,7 @@ func TestSDKSenderDoesNotRetryUnavailableSenderKinds(t *testing.T) {
 			h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
 				Capabilities: tt.caps,
 				Config:       exampleConfig(0x8001, "main", "10.7.0.0/24", "vpn-a", 33, "2001:db8::1"),
+				Behaviors:    []uint16{0x8001},
 			})
 			before := len(h.Logs())
 			for i := 1; i <= 3; i++ {

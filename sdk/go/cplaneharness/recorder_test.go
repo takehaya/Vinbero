@@ -1,0 +1,60 @@
+package cplaneharness
+
+import (
+	"strings"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/cplane"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+)
+
+// With a scope, the recorder refuses an advertised behavior the
+// registration does not claim, as the daemon does; the family default and
+// a claimed codepoint pass. Without a scope it skips the registration's
+// checks, this one included.
+func TestRecorderChecksTheAdvertisedBehaviorAgainstTheClaims(t *testing.T) {
+	caps, err := wasm.ParseCapabilities([]string{"advertise"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := cplane.ParseScope(cplane.ScopeSpec{Locators: []string{"main"}, VRFs: []string{"vpn-a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name     string
+		scope    cplane.Scope
+		behavior uint32
+		ok       bool
+	}{
+		{"claimed", scope, 0x8001, true},
+		{"family default", scope, 0x0013, true},
+		{"unclaimed", scope, 0x8002, false},
+		{"unclaimed without a scope", cplane.Scope{}, 0x8002, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &recorder{caps: caps, scope: tt.scope, behaviors: []uint16{0x8001}}
+			gen, err := r.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE))
+			if err != nil {
+				t.Fatal(err)
+			}
+			chunk, err := proto.Marshal(&v1.PluginApplyChunk{AdvertisedRoutes: []*v1.PluginAdvertisedRoute{{
+				Family: "vpnv4", Vrf: "vpn-a", Prefix: "10.7.0.0/24", Srv6Sid: "fd00:1::1",
+				EndpointBehavior: tt.behavior, NextHop: "2001:db8::1",
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = r.ApplyPut(gen, chunk)
+			if tt.ok && err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+			if !tt.ok && (err == nil || !strings.Contains(err.Error(), "does not claim")) {
+				t.Fatalf("err = %v, want the claim refusal", err)
+			}
+		})
+	}
+}

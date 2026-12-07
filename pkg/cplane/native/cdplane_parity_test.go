@@ -17,7 +17,8 @@ import (
 const cdplaneSenderConfig = `{"schema_version":1,"routing":{"locator":"main","prefix":"10.7.0.0/24","vrf":"blue","slot":32,"next_hop":"2001:db8::1","decap_vrf":"blue"},"endpoint":{"allowed_underlay_prefix":"2001:db8:ff::1/128"}}`
 
 func TestCustomCDplaneSenderEncodedParity(t *testing.T) {
-	instances, ops := sharedInstances(t, CustomCDplaneBehavior, []byte(cdplaneSenderConfig))
+	instances, ops := sharedInstancesWithGrants(t, CustomCDplaneBehavior, []byte(cdplaneSenderConfig),
+		sharedGrants(t, &v1.PluginGrants{Behaviors: []uint32{0x8001}}))
 	sharedCompare(t, ops)
 	if len(ops[0].Calls) != 3 || ops[0].Calls[0].Value != uint64(cplane.LocalSIDs) {
 		t.Fatal("sender did not declare its endpoint during configure")

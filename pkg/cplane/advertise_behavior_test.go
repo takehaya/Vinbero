@@ -273,9 +273,9 @@ func TestCompositionAdvertisementChecksTheClaim(t *testing.T) {
 // names only the prefix, the next hop and the decap VRF. Its advertisement
 // carries the claimed codepoint and must keep going out.
 //
-// Without the claim the controller still configures -- it falls back to
-// 0x8001 and has nothing to check it against -- and the host is what
-// refuses the advertisement.
+// Without the claim the controller would fall back to 0x8001, which the
+// host refuses to advertise, so it refuses the configuration and the
+// registration fails before anything is installed.
 func TestExamplePluginAdvertisesOnlyItsClaimedBehavior(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -309,23 +309,29 @@ func TestExamplePluginAdvertisesOnlyItsClaimedBehavior(t *testing.T) {
 				t.Fatal(err)
 			}
 			config := fmt.Sprintf(`{"schema_version":1,"routing":{"prefix":"10.2.0.0/24","next_hop":"2001:db8::1","decap_vrf":%q}}`, testVRF)
-			if err := m.Register(ctx, exampleRegistration(Registration{
+			err = m.Register(ctx, exampleRegistration(Registration{
 				Name: "custom-behavior", Module: examplePlugin(t), Config: []byte(config),
 				Behaviors: tt.behaviors, Capabilities: caps, Scope: scope,
-			})); err != nil {
+			}))
+			owner := bpf.OwnerPluginBundle("custom-behavior")
+			if tt.want == 0 {
+				if err == nil {
+					t.Fatal("a sender with no claim was registered")
+				}
+				if sids.count() != 0 || m.advertise.LiveCount(owner) != 0 {
+					t.Fatalf("a refused registration left state: %d SIDs, %d routes", sids.count(), m.advertise.LiveCount(owner))
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("register: %v", err)
 			}
 			waitDelivered(t, m, "custom-behavior")
-
-			owner := bpf.OwnerPluginBundle("custom-behavior")
 			if sids.count() != 1 {
 				t.Fatalf("%d dispatch entries, want the plugin's SID", sids.count())
 			}
 			if got := m.advertise.LiveCount(owner); got != tt.want {
 				t.Fatalf("live advertisements = %d, want %d", got, tt.want)
-			}
-			if tt.want == 0 {
-				return
 			}
 			adv.mu.Lock()
 			defer adv.mu.Unlock()
@@ -334,4 +340,15 @@ func TestExamplePluginAdvertisesOnlyItsClaimedBehavior(t *testing.T) {
 			}
 		})
 	}
+}
+
+// claimGrants is the grants a registration claiming behaviors gives the
+// plugin, for a test that instantiates the example without a manager.
+func claimGrants(t *testing.T, behaviors ...uint16) []byte {
+	t.Helper()
+	grants, err := EncodeGrants(testCaps(), nil, behaviors, Scope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return grants
 }

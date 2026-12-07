@@ -577,6 +577,7 @@ func TestExamplePluginRetriesDroppedSIDNotification(t *testing.T) {
 	inst, err := exampleInstantiate(context.Background(), wasm.Config{
 		Name: "custom-behavior", Module: examplePlugin(t), Ops: ops, Capabilities: testCaps(),
 		ConfigBlob: exampleConfig(0x8001, "main", "10.7.0.0/24", testVRF, 33, "2001:db8::1"),
+		Grants:     claimGrants(t, 0x8001),
 	})
 	if err != nil {
 		t.Fatal(err)

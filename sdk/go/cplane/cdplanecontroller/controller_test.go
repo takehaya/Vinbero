@@ -13,7 +13,7 @@ import (
 const senderConfig = `{"schema_version":1,"routing":{"locator":"main","prefix":"10.7.0.1/24","vrf":"blue","slot":32,"next_hop":"2001:db8::1","decap_vrf":"blue"},"endpoint":{"allowed_underlay_prefix":"2001:db8:ff::1234/64"}}`
 
 func TestEndpointEncoding(t *testing.T) {
-	config, err := decodeConfig([]byte(senderConfig), cplane.Grants{})
+	config, err := decodeConfig([]byte(senderConfig), cplane.Grants{Behaviors: []uint32{0x8001}})
 	if err != nil {
 		t.Fatal(err)
 	}

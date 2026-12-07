@@ -78,7 +78,7 @@ func TestExampleReplacementKeepsReferencedSIDsWhenPublicationFails(t *testing.T)
 			f.advertiser.failWithdraw = "10.7.0.0/24"
 			inst, err := exampleInstantiate(context.Background(), wasm.Config{
 				Name: "custom-behavior", Module: examplePlugin(t), ConfigBlob: tt.config,
-				Ops: f.ops, Capabilities: testCaps(),
+				Ops: f.ops, Capabilities: testCaps(), Grants: claimGrants(t, 0x8001),
 			})
 			if err != nil {
 				t.Fatal(err)

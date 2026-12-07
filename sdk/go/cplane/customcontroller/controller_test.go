@@ -36,7 +36,7 @@ func TestJSONConfigurationMatchesTypedDeclarations(t *testing.T) {
 		VRF: "blue", Slot: 33, NextHop: "2001:db8::1", DecapVRF: "blue",
 		HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
 	hosts := []*recordingHost{{}, {}}
-	decoded, err := New(data, cplane.Grants{}, &cplane.Client{Host: hosts[0]}, nil)
+	decoded, err := New(data, cplane.Grants{Behaviors: []uint32{0x8002}}, &cplane.Client{Host: hosts[0]}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +88,10 @@ func TestConfigurationDefaultsFromGrants(t *testing.T) {
 			Config{Behavior: 0x8001, HeadendVRF: "global", HeadendPrefixes: prefixes}},
 		{"unchecked axes without grants", `{"schema_version":1,"routing":{"behavior":32770,"locator":"other","slot":40,"headend_prefixes":["192.0.2.0/24"]}}`, cplane.Grants{},
 			Config{Behavior: 0x8002, Locator: "other", Slot: 40, HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}},
+		// End.DT4 is what the host advertises for VPNv4 by default, and it
+		// accepts that unclaimed.
+		{"sender of the VPNv4 default without a claim", `{"schema_version":1,"routing":{"behavior":19,"locator":"main","slot":33,"vrf":"vpn-a","prefix":"10.1.0.0/16","next_hop":"2001:db8::1"}}`, cplane.Grants{},
+			Config{Behavior: 0x0013, Locator: "main", Slot: 33, VRF: "vpn-a", Prefix: "10.1.0.0/16", NextHop: "2001:db8::1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := DecodeConfig([]byte(tc.data), tc.grants)
@@ -122,6 +126,12 @@ func TestConfigurationContradictingGrantsIsRejected(t *testing.T) {
 		{"unclaimed behavior", `{"schema_version":1,"routing":{"behavior":32770}}`, senderGrants,
 			"routing.behavior 0x8002 is not claimed by the registration (claims 0x8001)"},
 		{"ambiguous behavior", ``, several, "routing.behavior is required: the registration claims several behaviors (0x8001, 0x8002)"},
+		// The host refuses an unclaimed advertised behavior, so a sender
+		// that claims nothing fails here, the DefaultBehavior fallback included.
+		{"sender with no claim", `{"schema_version":1,"routing":{"locator":"main","slot":33,"vrf":"vpn-a","prefix":"10.1.0.0/16","next_hop":"2001:db8::1"}}`, cplane.Grants{},
+			"routing.behavior 0x8001 is advertised but not claimed by the registration, and the host advertises only a claimed behavior: register with --behavior 0x8001"},
+		{"sender of an explicit behavior with no claim", `{"schema_version":1,"routing":{"behavior":32770,"locator":"main","slot":33,"vrf":"vpn-a","prefix":"10.1.0.0/16","next_hop":"2001:db8::1"}}`, cplane.Grants{},
+			"register with --behavior 0x8002"},
 		{"behavior out of range", `{"schema_version":1,"routing":{"behavior":65536}}`, cplane.Grants{}, "between 1 and 65535"},
 		{"prefix outside scope", `{"schema_version":1,"routing":{"headend_prefixes":["10.0.0.0/8"]}}`, senderGrants,
 			"routing.headend_prefixes: 10.0.0.0/8 is outside the headend scope (10.2.0.0/16)"},

@@ -200,7 +200,7 @@ value, leave the key out and the plugin takes it from the registration:
 
 | key | meaning | when omitted |
 |---|---|---|
-| `behavior` | endpoint behavior codepoint to steer | the claimed behavior if exactly one is claimed; `0x8001` if none |
+| `behavior` | endpoint behavior codepoint to steer and to advertise | the claimed behavior if exactly one is claimed; `0x8001` if none, which only a configuration that does not advertise may use |
 | `headend_prefixes` | IPv4 receive prefixes (CIDR) | the IPv4 prefixes of the headend scope; none at all if the scope has only IPv6 prefixes |
 | `headend_vrf` | VRF the headend entries of received routes are declared in; packets are looked up in the VRF of the access circuit they enter on, so a receiver serving a tenant names the tenant's VRF (the registration must grant it with `--vrf`). The claim keeps Vinbero's own applier off a received route's prefix only in the VRFs that import the route's route targets, so name one of those | the global VRF; it is not taken from the scope's VRFs, which also serve advertisements and decapsulation |
 | `locator` | locator to take a local SID from | the scope's locator, if it lists exactly one |
@@ -221,13 +221,13 @@ locator, VRF or slot outside its scope fails registration with an error naming
 both values. When the registration lists several candidates and the
 configuration names none, registration fails and asks for one. An axis the
 registration grants nothing on is not checked; the host still refuses every
-declaration outside the scope. The host also holds every advertisement to the
-claim: it carries only a codepoint the registration claims, so a sending
-registration claims its behavior with `--behavior`. Without the claim the
-plugin still starts and falls back to `0x8001`, and the host refuses its
-advertisement. A headend scope with only IPv6 prefixes leaves this IPv4
-receiver nothing to install, so it accepts no routes and logs that once; a
-sending configuration still starts.
+declaration outside the scope. The behavior of a configuration that advertises
+is checked even when the registration claims nothing: the host advertises only
+a codepoint the registration claims (or End.DT4, the VPNv4 default), so a
+sending configuration with an unclaimed behavior, the `0x8001` fallback
+included, fails registration and asks for `--behavior`. A headend scope with only IPv6
+prefixes leaves this IPv4 receiver nothing to install, so it accepts no routes
+and logs that once; a sending configuration still starts.
 
 The configuration picks the mode:
 
