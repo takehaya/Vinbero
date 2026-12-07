@@ -871,7 +871,8 @@ func startBGPRuntime(
 // newRestartSync builds what removes the forwarding state the earlier run
 // left, under graceful restart: the applier's and the exporter's, once every
 // neighbor sent the End-of-RIB marker of each graceful restart family it is
-// configured with, or settings.graceful_restart.restart_time_sec after now.
+// configured with, or settings.graceful_restart.restart_time_sec after the
+// start is complete (Arm).
 // Nil without graceful restart.
 func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponents, lg *zap.Logger) *apply.RestartSync {
 	gr := cfg.Setting.GracefulRestart
