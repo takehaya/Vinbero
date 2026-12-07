@@ -569,6 +569,23 @@ func (f *fakeSidFunctions) GetSidAux(index uint32) (*bpf.SidAuxEntry, error) {
 	return aux, nil
 }
 
+// swappingSidFunctions answers every lookup after the first with a new aux
+// index, as when a SID function upsert lands between the reads.
+type swappingSidFunctions struct {
+	*fakeSidFunctions
+	lookups int
+}
+
+func (s *swappingSidFunctions) GetSidFunction(triggerPrefix string) (*bpf.SidFunctionEntry, error) {
+	e, err := s.fakeSidFunctions.GetSidFunction(triggerPrefix)
+	if s.lookups++; err != nil || s.lookups == 1 {
+		return e, err
+	}
+	swapped := *e
+	swapped.AuxIndex += uint16(s.lookups)
+	return &swapped, nil
+}
+
 func gtp4eSidFunction(prefix string, off uint32) *v1.SidFunction {
 	pos := uint32(64)
 	return &v1.SidFunction{
@@ -650,7 +667,7 @@ func TestMupServer_ISDStructureFallsBackToLocator(t *testing.T) {
 	}
 	cases := []struct {
 		name   string
-		sids   *fakeSidFunctions
+		sids   SidFunctionReader
 		prefix string
 		why    string // in the warning's error
 	}{
@@ -668,6 +685,9 @@ func TestMupServer_ISDStructureFallsBackToLocator(t *testing.T) {
 			1: bpf.NewSidAuxGtp4e(8, [bpf.IPv4AddrLen]uint8{}, true, 64),
 		}), prefix: "172.16.0.0/24", why: "args_offset 8 does not fit"},
 		{name: "aux missing", sids: gtp4eAux(nil), prefix: "172.16.0.0/24", why: "aux entry 1"},
+		{name: "entry replaced between the reads", sids: &swappingSidFunctions{
+			fakeSidFunctions: newFakeSidFunctions(t, gtp4eSidFunction("fd00:a:0:100::/56", 7)),
+		}, prefix: "172.16.0.0/24", why: "changed while it was read"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

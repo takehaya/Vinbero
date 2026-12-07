@@ -45,25 +45,9 @@ func isdSIDStructure(mr bgp.MUPRoute, loc bgp.SIDStructure, sids SidFunctionRead
 	if prefix.Addr().Is6() {
 		want, argLen = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E, gtp6eArgumentLen
 	}
-	entry, err := sids.GetSidFunction(mr.SRv6SID)
+	off, err := interworkArgsOffset(sids, mr.SRv6SID, want)
 	if err != nil {
-		return bgp.SIDStructure{}, fmt.Errorf("no SID function covers the SID: %w", err)
-	}
-	if got := v1.Srv6LocalAction(entry.Action); got != want {
-		return bgp.SIDStructure{}, fmt.Errorf("SID function covering the SID is %s, the ISD advertises %s", got, want)
-	}
-	if entry.AuxIndex == 0 {
-		return bgp.SIDStructure{}, errors.New("SID function has no aux entry")
-	}
-	aux, err := sids.GetSidAux(uint32(entry.AuxIndex))
-	if err != nil {
-		return bgp.SIDStructure{}, fmt.Errorf("read the SID function's aux entry %d: %w", entry.AuxIndex, err)
-	}
-	var off uint8
-	if want == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP4_E {
-		off, _, _, _ = bpf.SidAuxGtp4eData(aux)
-	} else {
-		off, _, _ = bpf.SidAuxGtp6eData(aux)
+		return bgp.SIDStructure{}, err
 	}
 	locLen := int(loc.LocatorBlockLen) + int(loc.LocatorNodeLen)
 	funcLen := int(off)*8 - locLen
@@ -76,6 +60,38 @@ func isdSIDStructure(mr bgp.MUPRoute, loc bgp.SIDStructure, sids SidFunctionRead
 		FunctionLen:     uint8(funcLen),
 		ArgumentLen:     uint8(argLen),
 	}, nil
+}
+
+// interworkArgsOffset returns the args_offset of the SID function covering
+// sid, which must have action want (End.M.GTP4.E or End.M.GTP6.E). The entry
+// and its aux are two map reads. A SID function upsert writes the new aux
+// to a fresh index before it replaces the entry and frees the old index
+// after, so the entry is read again: when it is unchanged, the aux read was
+// the one that entry points at.
+func interworkArgsOffset(sids SidFunctionReader, sid string, want v1.Srv6LocalAction) (uint8, error) {
+	entry, err := sids.GetSidFunction(sid)
+	if err != nil {
+		return 0, fmt.Errorf("no SID function covers the SID: %w", err)
+	}
+	if got := v1.Srv6LocalAction(entry.Action); got != want {
+		return 0, fmt.Errorf("SID function covering the SID is %s, the ISD advertises %s", got, want)
+	}
+	if entry.AuxIndex == 0 {
+		return 0, errors.New("SID function has no aux entry")
+	}
+	aux, err := sids.GetSidAux(uint32(entry.AuxIndex))
+	if err != nil {
+		return 0, fmt.Errorf("read the SID function's aux entry %d: %w", entry.AuxIndex, err)
+	}
+	if again, err := sids.GetSidFunction(sid); err != nil || *again != *entry {
+		return 0, errors.New("SID function changed while it was read")
+	}
+	if want == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP4_E {
+		off, _, _, _ := bpf.SidAuxGtp4eData(aux)
+		return off, nil
+	}
+	off, _, _ := bpf.SidAuxGtp6eData(aux)
+	return off, nil
 }
 
 // formatSIDStructure renders a structure as LBL/LNL/FL/AL for the log.
