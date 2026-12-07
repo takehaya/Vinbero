@@ -758,15 +758,22 @@ func (s *VrfServer) VrfAcAdd(
 		}
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	if added {
-		s.mgr.MarkRuntimeAC(name, acVal)
-	}
+	s.markRuntimeAC(name, acVal, added, ac.GetRemoveWithInterface())
 	if err := s.mgr.Save(); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, notSaved("ac added", err))
 	}
 	id, _ := s.mgr.IDForName(name)
 	v, _ := s.mgr.ByID(id)
 	return connect.NewResponse(&v1.VrfAcAddResponse{Vrf: vrfToProto(v)}), nil
+}
+
+// markRuntimeAC records an AC VrfAcAdd added, and whether it goes with its
+// interface. A repeated add of a runtime AC takes the request's
+// remove_with_interface; one of the config stays the config's.
+func (s *VrfServer) markRuntimeAC(name string, ac vrf.AC, added, removeWithInterface bool) {
+	if added || (s.mgr.IsRuntimeAC(name, ac) && s.mgr.RemovesWithInterface(name, ac) != removeWithInterface) {
+		s.mgr.MarkRuntimeAC(name, ac, removeWithInterface)
+	}
 }
 
 // dropCreatedVRF removes a VRF the failed call created, unless a headend
@@ -880,6 +887,7 @@ func (s *VrfServer) VrfAcRemove(
 	name := req.Msg.GetName()
 	acVal := vrf.AC{Interface: ac.GetInterfaceName(), VLAN: uint16(ac.GetVlan())}
 	wasRuntime := s.mgr.IsRuntimeAC(name, acVal)
+	withIf := s.mgr.RemovesWithInterface(name, acVal)
 	removed := s.mgr.RemoveAC(name, acVal)
 	// Roll back only what this call changed: if the AC was already absent
 	// (removed == false), a reconcile failure must not create it via the undo.
@@ -890,7 +898,7 @@ func (s *VrfServer) VrfAcRemove(
 				return err
 			}
 			if wasRuntime {
-				s.mgr.MarkRuntimeAC(name, acVal)
+				s.mgr.MarkRuntimeAC(name, acVal, withIf)
 			}
 			return nil
 		}
@@ -983,7 +991,10 @@ func (s *VrfServer) VrfShow(
 func vrfToProto(v vrf.VRF) *v1.Vrf {
 	acs := make([]*v1.VrfAc, 0, len(v.ACs))
 	for _, ac := range v.ACs {
-		acs = append(acs, &v1.VrfAc{InterfaceName: ac.Interface, Vlan: uint32(ac.VLAN)})
+		acs = append(acs, &v1.VrfAc{
+			InterfaceName: ac.Interface, Vlan: uint32(ac.VLAN),
+			RemoveWithInterface: slices.Contains(v.RemoveWithInterface, ac),
+		})
 	}
 	out := &v1.Vrf{Name: v.Name, VrfId: v.ID, Acs: acs}
 	if v.Device != nil {

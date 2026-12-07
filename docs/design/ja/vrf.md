@@ -46,7 +46,8 @@ vrf_id は単調増加で、削除された VRF の id も別の VRF には使�
 data plane は XDP 入口で ingress front door を 1 回だけ通します。`ingress_vrf_map` ({ifindex, vlan} → vrf_id) を引き、結果を `tailcall_ctx.vrf_id` に載せて下流のハンドラへ運びます。front door は AC が 1 つでも存在するか default-deny が有効なときだけ enable され、無効なら全パケットが vrf 0 になります。VRF を使わない構成は、すべて global VRF の表で転送されます。
 
 - `VrfAcAdd` で足した AC の interface が後から消えた場合、reconcile はその AC を飛ばします (pod の veth が AC の削除より先に消えても、他の AC の操作を止めないためです)。warning は消えた AC ごとに 1 度だけ出します。AC は `VrfAcRemove` (`vbctl vrf ac-remove`) まで残り、同じ名前の interface が戻れば再び効きます。記録を自動では消さないのは、消すとその interface 名が vrf 0 に分類されるようになるためです。config の `vrfs.entries[].acs` の AC は、interface が解決できなければ reconcile を失敗させます。
-- `VrfAcAdd` で足した AC は `state.json` に記録し、再起動後に元の VRF へ戻します。interface が消えていれば上と同じく warning を出して飛ばし、記録は残します。不要になった記録は `vbctl vrf ac-remove --vrf <name> --interface <ifname>` で消します。config が同じ AC を宣言すると config の AC として扱い、別の VRF に宣言されていれば config の VRF に移します。
+- `VrfAcAdd` の AC に `remove_with_interface` を付けると (`vbctl vrf ac-add --remove-with-interface`)、interface が消えた後の最初の reconcile がその AC を VRF から外し、`state.json` からも消して info log を出します。reconcile は起動時と、AC と policy の RPC のたびに走ります。interface を作るたびに AC も足し直す持ち主のためのもので、CNI plugin は pod の veth の AC をこの印付きで足します ([cni.md](cni.md#vinberod-に届かないとき))。veth の名前は pod ごとに決まり、同じ名前の veth を作るのは同じ pod の ADD だけで、その ADD は XDP を attach する前に AC を足すので、vrf 0 に分類される時間はありません。消えたかどうかは名前の lookup が「無い」と答えたときだけで判断し、netlink の失敗では外しません。印は `VrfShow` と `VrfAcAdd` の応答の AC に出ます。同じ AC をもう一度足すと、印はその要求の値になります。
+- `VrfAcAdd` で足した AC は `state.json` に記録し、再起動後に元の VRF へ戻します。interface が消えていれば上と同じく、印の無い AC は warning を出して飛ばして記録を残し、印の付いた AC は外します。不要になった記録は `vbctl vrf ac-remove --vrf <name> --interface <ifname>` で消します。config が同じ AC を宣言すると config の AC として扱い (印も外れます)、別の VRF に宣言されていれば config の VRF に移します。
 - AC はちょうど 1 つの VRF に属します。別 VRF が持つ AC の追加は拒否されます (map の衝突キーを作らせない)。
 - default-deny を有効にすると、どの VRF にも分類されない AC のパケットを drop (または pass) します。underlay/control interface を通すには `global` VRF に AC を足します。
 - front door は {ifindex, vlan} を完全一致で引きます。AC の無い {ifindex, vlan} は、default-deny が有効なら `deny_action` に従います。以下は default-deny が無効な場合です。
@@ -289,7 +290,7 @@ kernel device facet、vrf_id の割り当て、実行時に足した AC、`vbctl
 6. `seedVrfDevices` / `seedVrfBridges` が state を VRF オブジェクトに mirror します (restart 後も facet 付きの一級 VRF として見える)。facet 化以前の bridge record は owning VRF を持たないので、bridge 名を仮の VRF 名として seed します (state file の `vrf` フィールドを書いて再起動すれば本来の VRF に移せます。仮の VRF は何も持たなくなるので、次の項目の規則で戻りません)
 7. `loadVRFs` が config の `vrfs:` を適用します (device / bridge は adopt 冪等、AC、policy)。config が `vrfs.default_deny` も `vrfs.deny_action` も書いていなければ、続けて state に保存した ingress policy (`vbctl vrf policy` で決めたもの) を戻します。次の 9 で data plane に書く前なので、attach の後の最初のパケットから効きます ([persistence.md](persistence.md#vrf-の-ingress-policy))
 8. `Manager.FinishRestore` が、起動時の読み込みで作られた VRF (`config` 付き) のうち、config がもう宣言しておらず、AC も device も bridge も保存した binding も持たないものを外します。その id は再利用しません。API で作った VRF は `vbctl vrf delete` まで残ります。続けて、どの VRF も持たない vrf_id の headend entry と owner の記録を、owner に関係なく消し、id ごとに件数を log に出します。ここで外した VRF の entry と、state file が記録していなかった id の entry がこれにあたります。存在しない VRF は entry を持てないからで、起動時には拒否する相手がいないので、config に書かれた operator の意図に従います。BGP の applier と plugin の restore はこの後に動きます
-9. state を保存し、`ingress_vrf_map` と policy を書きます。`--bgp-enabled` のときは続けて、前回の BGP applier が書いた entry を消します ([起動時の BGP の entry の削除](#起動時の-bgp-の-entry-の削除))
+9. state を保存し、`ingress_vrf_map` と policy を書きます。この reconcile で、interface の消えた `remove_with_interface` の AC を外し、もう一度保存します。`--bgp-enabled` のときは続けて、前回の BGP applier が書いた entry を消します ([起動時の BGP の entry の削除](#起動時の-bgp-の-entry-の削除))
 10. `internal.devices` と、state に記録された実行時 attach の device に XDP / TC を attach します
 11. state に保存した binding を戻します。config が同じ VRF を bind していれば config を使います ([persistence.md](persistence.md#vrf-の-bgp-binding))。BGP の applier、exporter、plugin はこの後に作られ、session もこの後に起動します
 12. state の bridge とすべての bridge facet を FDB watcher に登録してから、watcher を起動します。起動時に 1 回だけ届く既存の FDB の dump を、登録済みの bridge で処理するためです。起動後に登録した bridge は、登録の時点で既存の FDB を `fdb_map` に入れます。VRF オブジェクトの復元前に登録しようとすると起動を失敗させるので、順序を入れ替えても bridge が黙って監視から漏れることはありません
@@ -313,7 +314,7 @@ RPC は `VrfService` に集約されています。
 | bridge attach (adopt 込み) | `VrfBridgeAttach` | `vbctl vrf bridge-attach --vrf X --name brN --bd-id N` |
 | bridge detach | `VrfBridgeDetach` | `vbctl vrf bridge-detach --vrf X` |
 | bridge member の追加 / 削除 | `VrfBridgeMemberAdd` / `VrfBridgeMemberRemove` | `vbctl vrf bridge-member-add\|bridge-member-remove --vrf X --interface I` |
-| AC 追加 (VRF の遅延作成込み) | `VrfAcAdd` | `vbctl vrf ac-add --vrf X --interface I [--vlan V]` |
+| AC 追加 (VRF の遅延作成込み) | `VrfAcAdd` | `vbctl vrf ac-add --vrf X --interface I [--vlan V] [--remove-with-interface]` |
 | AC 削除 | `VrfAcRemove` | `vbctl vrf ac-remove --vrf X --interface I [--vlan V]` |
 | default-deny policy | `VrfSetPolicy` | `vbctl vrf policy --default-deny [--deny-action drop\|pass]` |
 | 一覧 (全 facet) | `VrfShow` | `vbctl vrf show` |

@@ -112,11 +112,15 @@ var ErrConfigMember = errors.New("bridge member is declared in the config file")
 // either may be nil (e.g. a MUP gateway VRF that only classifies ingress, or
 // an L2-only EVI without an L3 table).
 type VRF struct {
-	Name   string
-	ID     uint32
-	ACs    []AC
-	Device *Device
-	Bridge *Bridge
+	Name string
+	ID   uint32
+	ACs  []AC
+	// RemoveWithInterface are the ACs (a subset of ACs, all added over the
+	// API) that Reconcile removes once their interface is gone, instead of
+	// skipping them until VrfAcRemove (MarkRuntimeAC).
+	RemoveWithInterface []AC
+	Device              *Device
+	Bridge              *Bridge
 }
 
 // Manager owns the VRF objects, the id allocator (monotonic; 0 reserved for the
@@ -235,6 +239,9 @@ func (m *Manager) allocatableLocked(name string) error {
 // state (or race a concurrent mutation that re-slices it).
 func (v *VRF) clone() VRF {
 	out := VRF{Name: v.Name, ID: v.ID, ACs: append([]AC(nil), v.ACs...)}
+	if len(v.RemoveWithInterface) > 0 {
+		out.RemoveWithInterface = slices.Clone(v.RemoveWithInterface)
+	}
 	if v.Device != nil {
 		d := *v.Device
 		d.Members = append([]string(nil), v.Device.Members...)
@@ -479,6 +486,7 @@ func (m *Manager) RemoveAC(name string, ac AC) (removed bool) {
 		}
 	}
 	v.ACs = out
+	v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == ac })
 	if _, ok := m.runtimeACs[runtimeACKey{name, ac}]; ok {
 		delete(m.runtimeACs, runtimeACKey{name, ac})
 		m.dirty = true
@@ -492,11 +500,31 @@ func (m *Manager) RemoveAC(name string, ac AC) (removed bool) {
 // MarkRuntimeAC records that an AC added over the API has resolved: a pod veth
 // behind such an AC can vanish before its owner removes the AC, and that must
 // not fail every other VRF's reconcile. Config-declared ACs are never marked.
-func (m *Manager) MarkRuntimeAC(name string, ac AC) {
+// removeWithInterface says whether Reconcile removes the AC once its
+// interface is gone (for an owner that adds the AC again whenever it creates
+// the interface) or skips it until it is removed; the last call decides.
+func (m *Manager) MarkRuntimeAC(name string, ac AC, removeWithInterface bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.runtimeACs[runtimeACKey{name, ac}] = struct{}{}
 	m.dirty = true
+	v, ok := m.byName[name]
+	if !ok {
+		return
+	}
+	v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == ac })
+	if removeWithInterface && slices.Contains(v.ACs, ac) {
+		v.RemoveWithInterface = append(v.RemoveWithInterface, ac)
+	}
+}
+
+// RemovesWithInterface reports whether MarkRuntimeAC recorded the AC as one
+// that goes with its interface.
+func (m *Manager) RemovesWithInterface(name string, ac AC) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	v, ok := m.byName[name]
+	return ok && slices.Contains(v.RemoveWithInterface, ac)
 }
 
 // IsRuntimeAC reports whether MarkRuntimeAC recorded the AC.
@@ -542,6 +570,9 @@ type PersistedVRF struct {
 	Name       string
 	ID         uint32
 	RuntimeACs []AC
+	// RemoveWithInterface are the RuntimeACs that go with their interface
+	// (MarkRuntimeAC).
+	RemoveWithInterface []AC
 	// Config: the boot-time load created the VRF, not the API (see
 	// FinishRestore).
 	Config bool
@@ -624,9 +655,13 @@ func (m *Manager) stateLocked() State {
 		for _, ac := range v.ACs {
 			if _, ok := m.runtimeACs[runtimeACKey{v.Name, ac}]; ok {
 				p.RuntimeACs = append(p.RuntimeACs, ac)
+				if slices.Contains(v.RemoveWithInterface, ac) {
+					p.RemoveWithInterface = append(p.RemoveWithInterface, ac)
+				}
 			}
 		}
 		sortACs(p.RuntimeACs)
+		sortACs(p.RemoveWithInterface)
 		s.VRFs = append(s.VRFs, p)
 	}
 	sort.Slice(s.VRFs, func(i, j int) bool { return s.VRFs[i].Name < s.VRFs[j].Name })
@@ -662,14 +697,8 @@ func (m *Manager) Restore(s State) error {
 			return fmt.Errorf("vrf %q: saved id %d is also held by vrf %q", p.Name, p.ID, other)
 		}
 		ids[p.ID] = p.Name
-		for _, ac := range p.RuntimeACs {
-			if ac.Interface == "" || ac.VLAN > 4095 {
-				return fmt.Errorf("vrf %q: saved ac {interface %q, vlan %d} is invalid", p.Name, ac.Interface, ac.VLAN)
-			}
-			if other, dup := owners[ac]; dup {
-				return fmt.Errorf("vrf %q: saved ac {interface %q, vlan %d} is also held by vrf %q", p.Name, ac.Interface, ac.VLAN, other)
-			}
-			owners[ac] = p.Name
+		if err := checkSavedACs(p, owners); err != nil {
+			return err
 		}
 	}
 	if s.NextID > MaxNextID {
@@ -682,7 +711,7 @@ func (m *Manager) Restore(s State) error {
 	}
 	m.restored = make(map[string]struct{}, len(s.VRFs))
 	for _, p := range s.VRFs {
-		m.byName[p.Name] = &VRF{Name: p.Name, ID: p.ID, ACs: slices.Clone(p.RuntimeACs)}
+		m.byName[p.Name] = &VRF{Name: p.Name, ID: p.ID, ACs: slices.Clone(p.RuntimeACs), RemoveWithInterface: slices.Clone(p.RemoveWithInterface)}
 		m.byID[p.ID] = p.Name
 		for _, ac := range p.RuntimeACs {
 			m.runtimeACs[runtimeACKey{p.Name, ac}] = struct{}{}
@@ -693,6 +722,27 @@ func (m *Manager) Restore(s State) error {
 		m.restored[p.Name] = struct{}{}
 	}
 	m.nextID = max(s.NextID, 1)
+	return nil
+}
+
+// checkSavedACs validates the saved runtime ACs of one VRF and records their
+// VRF in owners, so an AC two VRFs hold is refused. An AC saved as going with
+// its interface must be one of the VRF's runtime ACs.
+func checkSavedACs(p PersistedVRF, owners map[AC]string) error {
+	for _, ac := range p.RuntimeACs {
+		if ac.Interface == "" || ac.VLAN > 4095 {
+			return fmt.Errorf("vrf %q: saved ac {interface %q, vlan %d} is invalid", p.Name, ac.Interface, ac.VLAN)
+		}
+		if other, dup := owners[ac]; dup {
+			return fmt.Errorf("vrf %q: saved ac {interface %q, vlan %d} is also held by vrf %q", p.Name, ac.Interface, ac.VLAN, other)
+		}
+		owners[ac] = p.Name
+	}
+	for _, ac := range p.RemoveWithInterface {
+		if !slices.Contains(p.RuntimeACs, ac) {
+			return fmt.Errorf("vrf %q: saved ac {interface %q, vlan %d} is marked remove_with_interface but is not one of its runtime ACs", p.Name, ac.Interface, ac.VLAN)
+		}
+	}
 	return nil
 }
 
@@ -763,6 +813,7 @@ func (m *Manager) ReleaseRuntimeAC(ac AC) (string, bool) {
 		delete(m.runtimeACs, key)
 		v := m.byName[key.vrf]
 		v.ACs = slices.DeleteFunc(v.ACs, func(a AC) bool { return a == ac })
+		v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == ac })
 		m.dirty = true
 		return key.vrf, true
 	}
@@ -1131,74 +1182,133 @@ func (m *Manager) enabledLocked() bool {
 // ingress_vrf_map ({ifindex, vlan} -> vrf_id) plus the global policy. As the
 // single owner of ingress_vrf_map it does a full make-before-break replace
 // without colliding with other writers. An unresolvable interface is fatal so
-// a misconfigured AC surfaces rather than silently disappearing.
+// a misconfigured AC surfaces rather than silently disappearing. The
+// exception is a runtime AC whose interface is gone: it is skipped with a
+// warning and kept until VrfAcRemove, or, if it goes with its interface
+// (MarkRuntimeAC), removed and the state saved.
 func (m *Manager) Reconcile(resolve func(string) (uint32, error), prog Programmer) error {
-	// Snapshot the VRFs (in name order), their ACs, and the policy under the
-	// read lock, then release it before resolving interface names. resolve is
-	// net.InterfaceByName in production — a netlink/sysfs call that can block —
-	// and holding the lock across it would stall AddAC / RemoveAC / SetPolicy
-	// writers. Name order makes a duplicate-key error name the same pair every
-	// time (map iteration order is otherwise random).
-	type vrfSnapshot struct {
-		name string
-		id   uint32
-		acs  []AC
-		// runtime marks the ACs a vanished interface does not make fatal.
-		runtime map[AC]bool
+	snaps, pol := m.reconcileSnapshot()
+	mapping, gone, err := m.resolveACs(snaps, resolve)
+	if err != nil {
+		return err
+	}
+	if len(gone) > 0 {
+		m.dropGoneACs(gone)
 	}
 	m.mu.RLock()
+	enabled := m.enabledLocked()
+	m.mu.RUnlock()
+	if err := prog.SetIngressVrf(mapping); err != nil {
+		return err
+	}
+	return prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction)
+}
+
+// acSnapshot is one VRF's ACs as Reconcile resolves them.
+type acSnapshot struct {
+	name string
+	id   uint32
+	acs  []AC
+	// runtime marks the ACs a vanished interface does not make fatal, and
+	// withIf those of them that go with their interface.
+	runtime map[AC]bool
+	withIf  map[AC]bool
+}
+
+// reconcileSnapshot copies the VRFs (in name order), their ACs, and the
+// policy under the read lock, so Reconcile resolves interface names without
+// it. resolve is net.InterfaceByName in production — a netlink/sysfs call
+// that can block — and holding the lock across it would stall AddAC /
+// RemoveAC / SetPolicy writers. Name order makes a duplicate-key error name
+// the same pair every time (map iteration order is otherwise random).
+func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	names := make([]string, 0, len(m.byName))
 	for name := range m.byName {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	snaps := make([]vrfSnapshot, 0, len(names))
+	snaps := make([]acSnapshot, 0, len(names))
 	for _, name := range names {
 		v := m.byName[name]
-		runtime := make(map[AC]bool)
+		s := acSnapshot{name: v.Name, id: v.ID, acs: append([]AC(nil), v.ACs...), runtime: map[AC]bool{}, withIf: map[AC]bool{}}
 		for _, ac := range v.ACs {
 			if _, ok := m.runtimeACs[runtimeACKey{v.Name, ac}]; ok {
-				runtime[ac] = true
+				s.runtime[ac] = true
+				s.withIf[ac] = slices.Contains(v.RemoveWithInterface, ac)
 			}
 		}
-		snaps = append(snaps, vrfSnapshot{name: v.Name, id: v.ID, acs: append([]AC(nil), v.ACs...), runtime: runtime})
+		snaps = append(snaps, s)
 	}
-	pol := m.policy
-	enabled := m.enabledLocked()
-	m.mu.RUnlock()
+	return snaps, m.policy
+}
 
+// resolveACs maps every AC of the snapshot to its {ifindex, vlan} key. It
+// returns the runtime ACs whose interface is gone and that go with it apart;
+// the other runtime ACs whose interface is gone are skipped with a warning
+// the first time.
+func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error)) (map[bpf.IngressACKey]uint32, []runtimeACKey, error) {
 	mapping := make(map[bpf.IngressACKey]uint32)
+	var gone []runtimeACKey
 	for _, s := range snaps {
 		for _, ac := range s.acs {
+			key := runtimeACKey{s.name, ac}
 			idx, err := resolve(ac.Interface)
 			if errors.Is(err, ErrInterfaceGone) && s.runtime[ac] {
-				if m.noteGone(runtimeACKey{s.name, ac}, true) {
+				if s.withIf[ac] {
+					gone = append(gone, key)
+				} else if m.noteGone(key, true) {
 					m.logger.Warn("Skipping AC whose interface is gone until it is removed (vbctl vrf ac-remove)",
 						zap.String("vrf", s.name), zap.String("interface", ac.Interface), zap.Uint16("vlan", ac.VLAN))
 				}
 				continue
 			}
 			if err != nil {
-				return fmt.Errorf("vrf %q: resolve %q: %w", s.name, ac.Interface, err)
+				return nil, nil, fmt.Errorf("vrf %q: resolve %q: %w", s.name, ac.Interface, err)
 			}
-			m.noteGone(runtimeACKey{s.name, ac}, false)
+			m.noteGone(key, false)
 			// AddAC blocks the same {interface, vlan} across VRFs, but two
 			// distinct interface names can still resolve to one ifindex; surface
 			// that as a fatal config error rather than letting classification
 			// depend on iteration order.
-			key := bpf.IngressACKey{Ifindex: idx, VlanId: ac.VLAN}
-			if owner, dup := mapping[key]; dup && owner != s.id {
-				return fmt.Errorf("vrf %q: ingress {ifindex %d, vlan %d} already claimed by vrf_id %d (two interfaces resolve to the same ifindex)",
+			mk := bpf.IngressACKey{Ifindex: idx, VlanId: ac.VLAN}
+			if owner, dup := mapping[mk]; dup && owner != s.id {
+				return nil, nil, fmt.Errorf("vrf %q: ingress {ifindex %d, vlan %d} already claimed by vrf_id %d (two interfaces resolve to the same ifindex)",
 					s.name, idx, ac.VLAN, owner)
 			}
-			mapping[key] = s.id
+			mapping[mk] = s.id
 		}
 	}
+	return mapping, gone, nil
+}
 
-	if err := prog.SetIngressVrf(mapping); err != nil {
-		return err
+// dropGoneACs removes the ACs that went with their interface and saves the
+// state. An AC that changed since the snapshot (removed, or marked to stay)
+// is left alone.
+func (m *Manager) dropGoneACs(gone []runtimeACKey) {
+	m.mu.Lock()
+	var dropped bool
+	for _, key := range gone {
+		v, ok := m.byName[key.vrf]
+		if !ok || !slices.Contains(v.RemoveWithInterface, key.ac) {
+			continue
+		}
+		v.ACs = slices.DeleteFunc(v.ACs, func(a AC) bool { return a == key.ac })
+		v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == key.ac })
+		delete(m.runtimeACs, key)
+		m.goneMu.Lock()
+		delete(m.goneACs, key)
+		m.goneMu.Unlock()
+		m.dirty = true
+		dropped = true
+		m.logger.Info("Removed AC whose interface is gone",
+			zap.String("vrf", key.vrf), zap.String("interface", key.ac.Interface), zap.Uint16("vlan", key.ac.VLAN))
 	}
-	return prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction)
+	m.mu.Unlock()
+	if dropped {
+		m.TrySave()
+	}
 }
 
 // noteGone records whether a runtime AC's interface is gone and reports

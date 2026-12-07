@@ -1,6 +1,8 @@
 package main
 
 import (
+	"slices"
+
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrf"
 )
@@ -17,7 +19,10 @@ func (s vrfStateStore) SaveVRFState(st vrf.State) error {
 	for _, p := range st.VRFs {
 		e := netresource.ManagedVrfObject{Name: p.Name, VrfID: p.ID, Config: p.Config}
 		for _, ac := range p.RuntimeACs {
-			e.RuntimeACs = append(e.RuntimeACs, netresource.ManagedAC{Interface: ac.Interface, VLAN: ac.VLAN})
+			e.RuntimeACs = append(e.RuntimeACs, netresource.ManagedAC{
+				Interface: ac.Interface, VLAN: ac.VLAN,
+				RemoveWithInterface: slices.Contains(p.RemoveWithInterface, ac),
+			})
 		}
 		objs.Entries = append(objs.Entries, e)
 	}
@@ -35,7 +40,11 @@ func (s vrfStateStore) load() vrf.State {
 	for _, e := range objs.Entries {
 		p := vrf.PersistedVRF{Name: e.Name, ID: e.VrfID, Config: e.Config}
 		for _, ac := range e.RuntimeACs {
-			p.RuntimeACs = append(p.RuntimeACs, vrf.AC{Interface: ac.Interface, VLAN: ac.VLAN})
+			a := vrf.AC{Interface: ac.Interface, VLAN: ac.VLAN}
+			p.RuntimeACs = append(p.RuntimeACs, a)
+			if ac.RemoveWithInterface {
+				p.RemoveWithInterface = append(p.RemoveWithInterface, a)
+			}
 		}
 		st.VRFs = append(st.VRFs, p)
 	}

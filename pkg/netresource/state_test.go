@@ -159,7 +159,7 @@ func TestVrfObjects_RoundTrip(t *testing.T) {
 	}
 	want := ManagedVrfObjects{NextVrfID: 9, Entries: []ManagedVrfObject{
 		{Name: "global", VrfID: 0, RuntimeACs: []ManagedAC{{Interface: "eth0", VLAN: 0}}},
-		{Name: "tenant-a", VrfID: 3, RuntimeACs: []ManagedAC{{Interface: "vb1", VLAN: 0}, {Interface: "vb2", VLAN: 100}}},
+		{Name: "tenant-a", VrfID: 3, RuntimeACs: []ManagedAC{{Interface: "vb1", VLAN: 0, RemoveWithInterface: true}, {Interface: "vb2", VLAN: 100}}},
 		{Name: "tenant-b", VrfID: 8, Config: true},
 	}}
 	if err := m.SaveVrfObjects(want); err != nil {
