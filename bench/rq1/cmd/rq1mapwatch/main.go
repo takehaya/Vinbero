@@ -179,18 +179,20 @@ func runWatch(ctx context.Context, args []string, waitMode bool) (bool, error) {
 		w.log = bufio.NewWriterSize(f, 1<<16)
 		w.enc = json.NewEncoder(w.log)
 	}
-	r, err := openReader(c.pid)
-	if err != nil {
-		return false, err
-	}
-	defer r.Close()
-	w.reader = r
+	// The pidfd comes first: if that process exits while its maps are being
+	// found, even when the PID is reused at once, the first sweep stops.
 	exited, release, err := watchProcess(c.pid)
 	if err != nil {
 		return false, err
 	}
 	defer release()
 	w.exited = exited
+	r, err := openReader(c.pid)
+	if err != nil {
+		return false, err
+	}
+	defer r.Close()
+	w.reader = r
 	err = w.run(ctx)
 	w.writeStop(err)
 	return w.matched, errors.Join(err, w.flush())
