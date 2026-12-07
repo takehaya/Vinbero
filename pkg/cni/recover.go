@@ -41,7 +41,8 @@ const (
 	// when vinberod was last found unreachable, as two Unix times in
 	// nanoseconds. An L3 teardown that goes on without vinberod writes it
 	// (teardownWithoutDaemon); a successful ADD, and an L3 teardown or CHECK
-	// that reaches vinberod, removes it. L2 teardowns leave it alone.
+	// that gets an answer from vinberod, removes it. L2 teardowns and
+	// CHECKs leave it alone.
 	unreachableMarker = ".daemon-unreachable"
 	// sweptMarker's mtime is when the last sweep ran.
 	sweptMarker = ".swept"
@@ -218,6 +219,7 @@ func (p *Plugin) teardownWithoutDaemon(ctx context.Context, daemon Daemon, store
 	case err == nil:
 		store.reachable()
 	case !daemonUnreachable(err):
+		store.reachable() // vinberod answered: the outage is over
 		return false, err
 	default:
 		store.stillUnreachable(time.Now())

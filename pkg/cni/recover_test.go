@@ -434,6 +434,9 @@ func TestDelWithoutDaemonThenRefused(t *testing.T) {
 	if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); !ok {
 		t.Fatal("record dropped although vinberod refused")
 	}
+	if hasMarker(dir) {
+		t.Error("vinberod answered, but the outage marker stayed")
+	}
 	r.fail = ""
 	if err := p.Del(args); err != nil {
 		t.Fatalf("retried DEL: %v", err)
