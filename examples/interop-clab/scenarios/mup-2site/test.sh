@@ -6,9 +6,10 @@
 # It proves, end to end:
 #   0. readiness: the alpine nodes have the tools the checks run with
 #      (tcpdump on dn, python3 and tcpdump on gnb);
-#   1. control plane: mup-gw installs the T2ST uplink F-TEID gate, mup-pe
-#      installs the T1ST downlink H.Encaps (apply log + headend_v4 map), and
-#      the downlink outer IPv6 source embeds the UPF N3 anchor per
+#   1. control plane: mup-gw advertises its ISD with the SID Structure of its
+#      End.M.GTP4.E (32/16/8/72), mup-gw installs the T2ST uplink F-TEID gate,
+#      mup-pe installs the T1ST downlink H.Encaps (apply log + headend_v4 map),
+#      and the downlink outer IPv6 source embeds the UPF N3 anchor per
 #      RFC 9433 §6.6 (per-VRF mup_gtp4_source_prefix + same-RD T2ST endpoint);
 #   2. uplink data: gNB GTP-U -> mup-gw (F-TEID) -SRv6-> mup-pe (End.DT4) ->
 #      DN receives the decapped inner packet;
@@ -65,6 +66,15 @@ need_tool "$GNB" tcpdump gnb
 # installs below also prove the resolution is RT-scoped across RDs, and the
 # T1ST/T2ST pass mup-pe's mup_ipv4 import-RT filter.
 echo ""; echo "[1] control plane (SID resolution + apply from BGP MUP)"
+# mup-gw's ISD carries the layout of the End.M.GTP4.E that executes its SID
+# (args offset 7 after the 48-bit locator: 8 function bits, then the 72-bit
+# IPv4 DA + Args.Mob.Session), not the locator's 32/16/16/64.
+if retry bash -c "docker exec $PA grep -F 'ISD SID Structure taken from the interwork SID function' /var/log/vinberod.log | grep -qF '32/16/8/72'"; then
+    ok "mup-gw advertised its ISD with the End.M.GTP4.E layout 32/16/8/72"
+else
+    ng "mup-gw did not take its ISD SID Structure from the End.M.GTP4.E"
+    dexec "$PA" grep -F 'ISD SID Structure' /var/log/vinberod.log | sed 's/^/      /' || true
+fi
 if retry bash -c "docker exec $PD grep -q 'MUP ISD segment discovery' /var/log/vinberod.log"; then
     ok "mup-pe received mup-gw's ISD (interwork segment discovery)"
 else
