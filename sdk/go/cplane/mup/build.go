@@ -39,8 +39,8 @@ func serviceForBuild(v resolve.Value[gobgppath.ServiceSID]) (gobgppath.ServiceSI
 
 // BuildDownlink encodes RFC 9433's GTP4 Args.Mob.Session into the selected
 // ISD SID. A missing/invalid SID rejects this pair, never selects another ISD.
-// The ISD must carry a SID Structure with a non-zero function length that
-// ArgsOffset accepts for the GTP4 argument area at ctx.ArgsOffset.
+// The ISD must carry a SID Structure that ArgsOffset accepts for the GTP4
+// argument area at ctx.ArgsOffset.
 func BuildDownlink(pair resolve.Pair[ST1, ISD], ctx DownlinkContext) (cplane.ForwardingHeadend, error) {
 	var out cplane.ForwardingHeadend
 	s, d := pair.Left, pair.Right
@@ -65,12 +65,6 @@ func BuildDownlink(pair resolve.Pair[ST1, ISD], ctx DownlinkContext) (cplane.For
 	}
 	if !sid.HasStructure {
 		return out, fmt.Errorf("SID structure does not protect the GTP4 argument area: %w", ErrNoSIDStructure)
-	}
-	// ArgsOffset accepts an unsignalled (zero) argument length. A zero
-	// function length may be unsignalled the same way, and the arguments
-	// would then overwrite the real function bits.
-	if sid.Structure.Function == 0 {
-		return out, fmt.Errorf("SID structure does not protect the GTP4 argument area: function length is 0")
 	}
 	argsOffset, err := ArgsOffset(sid.Structure, GTP4ArgsLen, GTP4MaxArgsOffset)
 	if err != nil {

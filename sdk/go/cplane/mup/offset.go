@@ -34,6 +34,9 @@ var ErrNoSIDStructure = errors.New("no SID structure")
 //
 //   - it signals transposition;
 //   - its locator block and node lengths add up to zero;
+//   - its function length is zero. Because a zero argument length is
+//     accepted as unsignalled (below), a zero function length may be
+//     unsignalled too, and the arguments would then overwrite the function;
 //   - block+node+function is not a whole number of bytes, or ends past
 //     maxOffset bytes;
 //   - its argument length is non-zero and shorter than argsLen bytes. A zero
@@ -50,6 +53,9 @@ func ArgsOffset(st gobgppath.SIDStructure, argsLen, maxOffset uint8) (uint8, err
 	}
 	if st.LocatorBlock == 0 && st.LocatorNode == 0 {
 		return 0, fmt.Errorf("SID structure has no locator (block and node lengths are 0)")
+	}
+	if st.Function == 0 {
+		return 0, fmt.Errorf("SID structure has no function (function length is 0)")
 	}
 	end := int(st.LocatorBlock) + int(st.LocatorNode) + int(st.Function)
 	if end%8 != 0 {

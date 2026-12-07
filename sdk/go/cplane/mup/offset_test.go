@@ -40,6 +40,8 @@ func TestArgsOffset(t *testing.T) {
 		{"gtp6-short-argument", st(32, 16, 16, 32), []profile{gtp6(0, "shorter than 40 bits")}},
 		{"locator-node-only", st(0, 48, 8, 0), []profile{gtp4(7, "")}},
 		{"no-locator", st(0, 0, 56, 72), []profile{gtp4(0, "no locator"), gtp6(0, "no locator")}},
+		{"no-function", st(32, 24, 0, 72), []profile{gtp4(0, "no function"), gtp6(0, "no function")}},
+		{"no-function-argument-not-signalled", st(32, 24, 0, 0), []profile{gtp4(0, "no function"), gtp6(0, "no function")}},
 		{"transposition", gobgppath.SIDStructure{LocatorBlock: 32, LocatorNode: 16, Function: 8, Argument: 72, TranspositionLength: 8, TranspositionOffset: 48}, []profile{gtp4(0, "transposition"), gtp6(0, "transposition")}},
 		{"transposition-offset-only", gobgppath.SIDStructure{LocatorBlock: 32, LocatorNode: 16, Function: 8, TranspositionOffset: 48}, []profile{gtp4(0, "transposition")}},
 		{"none", gobgppath.SIDStructure{}, []profile{{name: "gtp4", argsLen: GTP4ArgsLen, max: GTP4MaxArgsOffset, noStructure: true}, {name: "gtp6", argsLen: GTP6ArgsLen, max: GTP6MaxArgsOffset, noStructure: true}}},
