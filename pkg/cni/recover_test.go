@@ -131,7 +131,7 @@ func TestDelWaitsForDaemon(t *testing.T) {
 
 // The DELs of one outage share its deadline: past daemonWait after the
 // outage began a DEL does not wait, and shortly before it waits only for
-// what is left. When no command found vinberod unreachable for daemonWait,
+// what is left. When no command found vinberod unreachable for outageGap,
 // the next DEL is in a new outage and waits again.
 func TestDelWaitSharesTheOutageDeadline(t *testing.T) {
 	shortWait(t, time.Second)
@@ -143,7 +143,7 @@ func TestDelWaitSharesTheOutageDeadline(t *testing.T) {
 	}{
 		{"past the deadline", 10 * time.Second, 100 * time.Millisecond, 0, 300 * time.Millisecond},
 		{"near the deadline", 800 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 700 * time.Millisecond},
-		{"a new outage", time.Minute, 30 * time.Second, 900 * time.Millisecond, 3 * time.Second},
+		{"a new outage", time.Minute, 3 * time.Second, 900 * time.Millisecond, 3 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r.down = false

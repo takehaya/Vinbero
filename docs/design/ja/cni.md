@@ -90,16 +90,20 @@ vinberod がエラーを返した DEL が片付くかどうかは runtime によ
 
 VRF と binding は最後の pod が消えても残します。
 
+CHECK は記録、IPAM CHECK (whereabouts のように CHECK を実装しない IPAM plugin の "not implemented" は無視します)、pod 側のアドレス、host 側の VRF 所属と /32、`DeviceList` の attach を確かめます。
+
 ### vinberod に届かないとき
 
 vinberod に接続できない、または時間内に応答が無い (停止中や再起動中) DEL は、次の順で片付けて成功を返します。Multus の thick plugin は DEL の失敗を runtime に返さず、runtime も DEL を再実行しないので、DEL を失敗させると残ったものを片付ける機会がありません。
 
 1. /32 と neighbour を消します (vinberod は要りません)
 2. `DeviceDetach` と `VrfAcRemove` が届かなければ、すぐに veth を消し (pod の interface もここで消えます)、IPAM DEL を行います
-3. vinberod の応答を待って `DeviceDetach` と `VrfAcRemove` をやり直します。待つのは、その停止で plugin が最初に vinberod に届かなかった時刻から 10 秒までです。同じ停止の間の DEL は同じ締切まで待つので、lock で並んだ DEL が 1 つずつ 10 秒待つことはなく、締切の後に来た DEL は待ちません。vinberod が戻れば、普通の DEL と同じく終わります。停止の始まりと、最後に届かなかった時刻は `dataDir` の `.daemon-unreachable` に書き、vinberod に届いた command がこの file を消します。10 秒の間どの command も届かない vinberod を見ていなければ、次に届かなかった時刻から新しい停止として数えます
+3. vinberod の応答を待って `DeviceDetach` と `VrfAcRemove` をやり直します。待つのは、その停止で plugin が最初に vinberod に届かなかった時刻から 10 秒までです。vinberod が戻れば、普通の DEL と同じく終わります
 4. 応答が無いまま締切を過ぎても、記録を消して成功を返します。stderr に warning を出し、op log の `daemonUnreachable` を立てます
 
-vinberod に残る AC と attach は vinberod が自分で消します。AC は `remove_with_interface` 付きなので、vinberod は veth の消えた AC を、起動時の reconcile か、次の AC の RPC (同じ node の次の ADD や DEL) の reconcile で外します ([vrf.md](vrf.md#ingress-facet))。veth を待つ前に消すのは、待つ間に vinberod が起動しても、起動時の reconcile が AC を外せるようにするためです。attach は、vinberod が link の削除を見て忘れ、再起動時にも interface の無い記録を捨てます ([device_attach.md](device_attach.md#消えた-interface-の後始末))。停止中に消した /32 は、vinberod が起動時に VRF table を読み直すので広告されません。
+同じ停止の間の DEL は同じ締切まで待つので、lock で並んだ DEL が 1 つずつ 10 秒待つことはなく、締切の後に来た DEL は待ちません。停止の始まりと最後に届かなかった時刻は `dataDir` の `.daemon-unreachable` に書き、vinberod に届いた command がこの file を消します。2 秒の間どの command も届かない vinberod を見ていなければ、次に届かなかった時刻から新しい停止として数えます。lock で並んだ DEL は数 ms の間隔で続くので同じ停止に入り、vinberod が一度戻ってまた止まった場合は、その間に command が来なくても別の停止になります。
+
+vinberod に残る AC と attach は vinberod が自分で消します。AC は `remove_with_interface` 付きなので、vinberod は veth の消えた AC を、起動時の reconcile か、次の AC の RPC (同じ node の次の ADD や DEL) の reconcile で外します ([vrf.md](vrf.md#ingress-facet))。veth を、待つ前に消すのは、待つ間に vinberod が起動しても、起動時の reconcile が AC を外せるようにするためです。attach は、vinberod が link の削除を見て忘れ、再起動時にも interface の無い記録を捨てます ([device_attach.md](device_attach.md#消えた-interface-の後始末))。停止中に消した /32 は、vinberod が起動時に VRF table を読み直すので広告されません。
 
 vinberod が `VrfAcAdd` の応答で印を返さなかった場合 (印を知らない vinberod) と、記録に network configuration が無い場合 (前の版の plugin の記録) は、vinberod は AC を消しません。このときは上の順を取らず、`VrfAcRemove` が届くまで veth と IPAM の lease と記録を残してエラーを返します。
 
@@ -109,13 +113,13 @@ ADD の途中で vinberod に届かなかった場合も、veth、IPAM の lease
 
 runtime の crash や node の再起動では、DEL が一度も来ないまま pod の netns が消えることがあります。veth の対は netns と一緒に消えるので、host veth の無い記録の pod はもう interface を持ちません。ADD と DEL は、前の掃除から 10 秒以上経っていれば、自分の処理の後に `dataDir` の記録を調べ、host veth が無いものを DEL と同じ手順で片付けます。IPAM DEL は、記録に残した ADD の network configuration と `CNI_ARGS` で、その pod の container ID と interface 名に対して実行します。vinberod には待たずに 1 回だけ頼み、届かなくても lease と記録は片付けます (AC は上と同じく vinberod が外します)。片付けた数は op log の `swept` に出ます。前の掃除の時刻は `dataDir` の `.swept` の mtime です。
 
+pod の netns と一緒に kernel が消した /32 は、vinberod が link の削除を見て VRF table を読み直し、広告を取り下げます ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。DEL が netns より後に来た場合も同じです。
+
 掃除は `dataDir` の lock を持って行うので、記録を書いてから veth を作るまでの途中の ADD を片付けることはありません。network configuration を持たない記録 (前の版の plugin の記録) は対象外です。
 
 掃除は同じ `dataDir` を使う ADD と DEL の中で走ります。DEL の来ない pod が消えた後、その node で CNI の command が 1 つも来なければ、記録と lease は次の command まで残ります (AC は vinberod の次の起動か次の AC の RPC で外れます)。
 
 CNI 1.1 の GC (`cni.dev/valid-attachments`) には対応しません。containerd の CRI は GC を呼ばず、Multus は GC を cluster network にだけ渡すので、secondary network の plugin には届かないためです。
-
-CHECK は記録、IPAM CHECK (whereabouts のように CHECK を実装しない IPAM plugin の "not implemented" は無視します)、pod 側のアドレス、host 側の VRF 所属と /32、`DeviceList` の attach を確かめます。
 
 ### 操作の記録
 

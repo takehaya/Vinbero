@@ -17,6 +17,13 @@ import (
 // directory lock do not wait one after the other. Tests shorten it.
 var daemonWait = 10 * time.Second
 
+// outageGap ends an outage: when no command found vinberod unreachable for
+// this long, the next command that does begins a new one. The DELs queued
+// on the directory lock follow each other within milliseconds, so they stay
+// in one outage; vinberod back in between and down again is a new one,
+// even when no command reached it meanwhile to end the first.
+const outageGap = 2 * time.Second
+
 // sweepInterval is how often ADD and DEL look for attachments whose pod is
 // gone without a DEL (sweepOrphans). Tests change it.
 var sweepInterval = 10 * time.Second
@@ -37,13 +44,11 @@ func warnf(format string, args ...any) {
 
 // unreachableSince records that vinberod was unreachable at t and returns
 // when the outage began. The outage goes on while commands keep finding
-// vinberod unreachable; when none did for daemonWait (or the times are
-// after t: the clock was set back), t begins a new one. Without that, a
-// DEL in a later outage would not wait, if no command reached vinberod in
-// between to end the earlier one.
+// vinberod unreachable; after outageGap without one (or with times after t:
+// the clock was set back), t begins a new one.
 func (s *Store) unreachableSince(t time.Time) time.Time {
 	start, last, ok := s.readOutage()
-	if !ok || last.After(t) || start.After(last) || t.Sub(last) > daemonWait {
+	if !ok || last.After(t) || start.After(last) || t.Sub(last) > outageGap {
 		start = t
 	}
 	s.writeOutage(start, t)
