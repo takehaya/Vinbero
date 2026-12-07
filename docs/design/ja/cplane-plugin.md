@@ -712,8 +712,10 @@ SDK の `routes.View` と `resolve.Engine` は、制限を指定しないと env
 この既定を使うので、policy の `max_paths` を上げると guest が保持できる経路も増えます。
 WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が持てる
 量の quota (`settings.cplane_plugins.quotas.max_headend_entries` など) は別の設定です。
-4096 を超える session を持つ MUP の controller には quota も上げます。1 回の宣言に入れられる
-entry の数は、quota のうち最大のものに合わせ、4096 を下回りません。
+4096 を超える session を持つ MUP の controller には quota も上げます。1 回の宣言 (1 つの
+transaction) に入れられる entry の数は headend、広告、local SID の quota の合計で、4096 を
+下回りません。quota のどれかが無制限なら、entry の数は制限せず transaction の 16 MiB の
+byte 上限だけが効きます。
 
 ## claim と built-in state の関係
 

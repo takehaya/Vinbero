@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -253,11 +254,28 @@ func TestTransactionMemoryIsCapped(t *testing.T) {
 	}
 }
 
-// A desired set is declared in one transaction, so a transaction carries as
-// many entries as the quota lets the plugin hold. A raised quota is not cut
-// back to the default by the transaction's own limit.
+// A desired set is declared in one transaction, and a composition carries
+// forwarding entries and advertisements together, so a transaction carries
+// as many entries as the quotas let a plugin hold between them.
+func TestTransactionEntryLimitFollowsTheQuotas(t *testing.T) {
+	for _, tc := range []struct {
+		q    Quotas
+		want int
+	}{
+		{Quotas{}.withDefaults(), 4096 + 4096 + 256},
+		{Quotas{MaxHeadendEntries: 16384}.withDefaults(), 16384 + 4096 + 256},
+		{Quotas{MaxHeadendEntries: 10, MaxAdvertisedRoutes: 10, MaxLocalSIDs: 10}, 4096},
+		{Quotas{MaxHeadendEntries: -1}.withDefaults(), math.MaxInt32},
+	} {
+		if got := transactionEntryLimit(tc.q); got != tc.want {
+			t.Errorf("quotas %+v: limit %d, want %d", tc.q, got, tc.want)
+		}
+	}
+}
+
+// A raised quota is not cut back by the transaction's own entry limit.
 func TestTransactionCarriesWhatTheQuotaAllows(t *testing.T) {
-	entries := make([]*v1.PluginHeadendEntry, 5000)
+	entries := make([]*v1.PluginHeadendEntry, 15000)
 	for i := range entries {
 		entries[i] = &v1.PluginHeadendEntry{TriggerPrefix: fmt.Sprintf("10.1.%d.%d/32", i/256, i%256), Segments: []string{"fd00:2::1"}}
 	}
@@ -268,7 +286,7 @@ func TestTransactionCarriesWhatTheQuotaAllows(t *testing.T) {
 	for _, tc := range []struct {
 		quota int
 		fits  bool
-	}{{0, false}, {8192, true}} {
+	}{{0, false}, {16384, true}, {-1, true}} {
 		ops, err := NewPluginOps(PluginOpsConfig{
 			Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(),
 			Capabilities: testCaps(), Guard: testGuard(), EncapSource: testEncapSource,
@@ -286,10 +304,10 @@ func TestTransactionCarriesWhatTheQuotaAllows(t *testing.T) {
 		}
 		err = ops.ApplyPut(gen, chunk)
 		if tc.fits && err != nil {
-			t.Fatalf("quota %d: a 5000-entry set was refused: %v", tc.quota, err)
+			t.Fatalf("quota %d: a 15,000-entry set was refused: %v", tc.quota, err)
 		}
-		if !tc.fits && (err == nil || !strings.Contains(err.Error(), "limit 4096")) {
-			t.Fatalf("quota %d: put = %v, want the default 4096-entry transaction limit", tc.quota, err)
+		if !tc.fits && (err == nil || !strings.Contains(err.Error(), "limit 8448")) {
+			t.Fatalf("quota %d: put = %v, want the default 8,448-entry transaction limit", tc.quota, err)
 		}
 	}
 }

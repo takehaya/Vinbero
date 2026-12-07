@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 	"strings"
@@ -231,11 +232,7 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 	}
 	maxEntries := cfg.MaxEntriesPerTransaction
 	if maxEntries <= 0 {
-		// A desired set is declared whole, in one transaction, so one has to
-		// carry as many entries as the quotas let a plugin hold. A smaller
-		// fixed cap would refuse a set the quota admits.
-		q := cfg.Quotas.withDefaults()
-		maxEntries = max(4096, q.MaxHeadendEntries, q.MaxAdvertisedRoutes, q.MaxLocalSIDs)
+		maxEntries = transactionEntryLimit(cfg.Quotas.withDefaults())
 	}
 	// A transaction's memory is capped as well as its entry count. The
 	// default is generous next to any real desired set -- a few thousand
@@ -379,6 +376,19 @@ func (p *PluginOps) decodeChunkHeadends(kind v1.PluginApplyKind, raw []*v1.Plugi
 		})
 	}
 	return entries, nil
+}
+
+// transactionEntryLimit is how many entries one transaction may carry when
+// the configuration does not say. A desired set is declared whole, in one
+// transaction, and a composition carries forwarding entries and
+// advertisements together, so the limit is what the quotas let a plugin
+// hold between them. An unbounded quota leaves the entry count unbounded;
+// the transaction's byte limit still applies.
+func transactionEntryLimit(q Quotas) int {
+	if q.MaxHeadendEntries < 0 || q.MaxAdvertisedRoutes < 0 || q.MaxLocalSIDs < 0 {
+		return math.MaxInt32
+	}
+	return max(4096, q.MaxHeadendEntries+q.MaxAdvertisedRoutes+q.MaxLocalSIDs)
 }
 
 // ApplyPut accumulates a chunk into an open transaction. Nothing reaches
