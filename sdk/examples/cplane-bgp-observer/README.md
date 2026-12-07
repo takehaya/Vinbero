@@ -35,7 +35,7 @@ The import reports input support and does not change the opaque `Configure` payl
 
 The guest module pins the same GoBGP MUP fork as the host because Go module dependency replacements are not inherited.
 See the [SDK documentation](../../go/cplane/README.md#reading-the-gobgp-packet-model) for the codec and identity contract.
-The standard Go build is exercised in the real WASM runtime with its default 16 MiB memory limit; this example does not retain a route view or measure large-RIB performance.
+The standard Go build is exercised in the real WASM runtime with its default memory limit; this example does not retain a route view or measure large-RIB performance.
 
 Native execution is enabled by default; set `settings.cplane_plugins.native_enabled: false` to allow only WASM plugins.
 Use `--native-version 1` to require an exact native implementation version.

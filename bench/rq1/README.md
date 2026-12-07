@@ -123,7 +123,7 @@ N may be up to 65,536, but the controller's route view holds at most 4,096
 paths, so 4,095 sessions and the ISD is the largest fixture it accepts; a
 larger N fails the replay as input incomplete.
 `VINBERO_CPLANE_MEMORY_PAGES` sets the WASM linear-memory limit in 64 KiB pages
-(default 256, 16 MiB), and the `wasm` stage reports `pages` and `max-pages`.
+(default 1024, 64 MiB), and the `wasm` stage reports `pages` and `max-pages`.
 Linear memory never shrinks, so `pages` is the instance's high-water mark over
 the replay, the checks and every timed iteration.
 A replay that runs out of memory fails the benchmark with the guest's report.

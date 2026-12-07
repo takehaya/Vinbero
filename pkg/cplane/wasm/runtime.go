@@ -40,15 +40,20 @@ type Limits struct {
 // DefaultLimits are deliberately modest: a control-plane plugin reacts to
 // route events, and one that needs more than this is doing something the
 // design did not anticipate, which is worth surfacing as an error rather
-// than absorbing silently.
+// than absorbing silently. The memory limit is what the MUP composition
+// controller uses for about 8,192 sessions; it is a ceiling, not a
+// reservation, since linear memory grows only as the guest uses it.
 func DefaultLimits() Limits {
 	return Limits{
 		MaxModuleBytes: 16 << 20, // 16 MiB
-		MaxMemoryPages: 256,      // 16 MiB of linear memory
+		MaxMemoryPages: 1024,     // 64 MiB of linear memory
 		CallTimeout:    2 * time.Second,
 		MaxBufferBytes: 4 << 20, // 4 MiB
 	}
 }
+
+// maxMemoryPages is the WebAssembly maximum of 4 GiB.
+const maxMemoryPages = 65536
 
 // withDefaults fills zero fields from DefaultLimits.
 func (l Limits) withDefaults() Limits {
@@ -267,6 +272,11 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 
 	if len(cfg.Module) == 0 {
 		return nil, fmt.Errorf("%w: empty module", ErrAdmission)
+	}
+	// WebAssembly memory is at most 65,536 pages (4 GiB); wazero panics on
+	// a larger limit, so a misconfigured one is refused here instead.
+	if limits.MaxMemoryPages > maxMemoryPages {
+		return nil, fmt.Errorf("%w: memory limit %d pages exceeds %d", ErrAdmission, limits.MaxMemoryPages, maxMemoryPages)
 	}
 	if len(cfg.Module) > limits.MaxModuleBytes {
 		return nil, fmt.Errorf("%w: module is %d bytes, limit %d",

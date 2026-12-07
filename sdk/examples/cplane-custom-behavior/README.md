@@ -77,7 +77,7 @@ information keep the committed artifact reproducible.
 
 The host grants clocks and randomness without host filesystem, environment or
 network access. Use `guest.Log` for diagnostics. The churn test runs 50,000
-update/withdraw pairs under the default 16 MiB memory limit with Go's collector.
+update/withdraw pairs under a 16 MiB memory limit with Go's collector.
 
 `make cplane-example-tinygo` optionally creates `plugin.tinygo.wasm` without
 replacing the default artifact. See the [SDK build instructions](../../go/cplane/README.md)
