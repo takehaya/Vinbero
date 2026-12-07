@@ -35,10 +35,11 @@ Run with `BUM_MODE=tc` (default), `xdp` or `xdp-native`:
 
 1. Every PE installs 16 peers in bd 100 (8 RT3, 8 RT2) and 8 remote MACs, and
    logs no peer index shortage.
-2. Known unicast: every host resolves every other host over ARP one at a
-   time, then pings them all at once; a unicast frame to one host reaches
-   that host's PE and host only. The step prints the pairs that lost one of
-   their two pings and the drop counters that grew meanwhile.
+2. Known unicast: every host pings every other host once, one at a time
+   (resolving it over ARP), then pings them all at once; a unicast frame to
+   one host reaches that host's PE and host only. The step prints the pairs
+   that lost one of their two pings and the drop counters that grew
+   meanwhile.
 3. Unknown unicast and broadcast from the first and the last host, and an ARP
    request from host 1: each remote PE receives exactly one copy from the
    core, each remote host exactly one, no PE sends a copy back into the core,

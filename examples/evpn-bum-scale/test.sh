@@ -242,7 +242,10 @@ drop_snapshot() {
     } > "$1"
 }
 
-# drop_report <before> <after>: prints the counters that grew.
+# drop_report <before> <after>: prints the counters that grew. A frame a
+# veth could not hand to its peer's XDP ring shows three times: as the
+# sender's tx_queue_<n>_xdp_xmit_errors and tx_dropped and as the peer's
+# rx_dropped.
 drop_report() {
     awk 'NR == FNR {v[$1 " " $2] = $3; next}
         ($3 - v[$1 " " $2]) > 0 {printf "  %s %s +%d\n", $1, $2, $3 - v[$1 " " $2]; n++}
