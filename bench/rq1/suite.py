@@ -389,6 +389,18 @@ def builds_of(builds, mode):
     return [builds['base']] + (list(builds['extra']) if mode in builds['modes'] else [])
 
 
+def build_bytes(builds, tasks):
+    """Disk an added build needs beyond estimate_bytes, which counts every
+    task's vinberod copy at the checkout's size: its snapshot, and for each
+    task scheduled on it the size by which it exceeds the checkout's."""
+    if not builds:
+        return 0
+    base = (ROOT / 'out/bin/vinberod').stat().st_size
+    sizes = {name: Path(path).stat().st_size for name, path in builds['extra'].items()}
+    on_build = sum(max(0, sizes[t['build']] - base) for t in tasks if t.get('build') in sizes)
+    return sum(sizes.values()) + on_build
+
+
 def build_env(builds, task, source):
     """VINBEROD for a task on an added build; the checkout's build needs none."""
     build = task.get('build')
@@ -460,11 +472,7 @@ def prepare(args):
     for command in ('bash', 'ip', 'ethtool', 'timeout', 'flock', 'ping6', 'git', 'cp', 'taskset'):
         if not shutil.which(command):
             raise ValueError(f'missing executable: {command}')
-    # A task copies one vinberod, which estimate_bytes counts at the
-    # checkout's size; an added build costs its snapshot and any extra size.
-    base_size = (ROOT / 'out/bin/vinberod').stat().st_size
-    extra = [Path(p).stat().st_size for p in (builds or {}).get('extra', {}).values()]
-    required = estimate_bytes(rate, ladder, tasks, modes) + sum(extra) + max([0] + [n - base_size for n in extra]) * len(tasks)
+    required = estimate_bytes(rate, ladder, tasks, modes) + build_bytes(builds, tasks)
     parent = Path(args.work).absolute().parent if args.work else Path('/tmp')
     if shutil.disk_usage(parent).free < required:
         raise ValueError(f'need approximately {required / 2**30:.1f} GiB free for snapshots and raw records')

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import analysis
 import suite
@@ -223,6 +224,19 @@ class BuildTests(unittest.TestCase):
                     suite.parse_builds(parse(['--smoke'] + bad), ('builtin',), ladder)
             with self.assertRaises(ValueError):
                 suite.parse_builds(parse(['--smoke', '--build', f'after={exe}']), ('builtin',), None)
+
+    def test_disk_estimate_charges_a_build_only_to_its_tasks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'out/bin').mkdir(parents=True)
+            (root / 'out/bin/vinberod').write_bytes(b'x' * 100)
+            big = root / 'big'
+            big.write_bytes(b'x' * 1000)
+            builds = {'base': 'current', 'extra': {'big': str(big)}, 'modes': ['cplane']}
+            tasks = [{'build': 'current'}] * 8 + [{'build': 'big'}] * 2 + [{}] * 5
+            with patch.object(suite, 'ROOT', root):
+                self.assertEqual(suite.build_bytes(builds, tasks), 1000 + 2 * 900)
+                self.assertEqual(suite.build_bytes(None, tasks), 0)
 
     def test_each_build_is_validated_and_reported(self):
         with tempfile.TemporaryDirectory() as directory:
