@@ -138,14 +138,22 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 	case gr:
 		logger.Warn("graceful restart: the data plane detaches when vinberod stops")
 	}
+	// The flood devmaps close the reference cycle, so they are built only
+	// once bum_flood_map is pinned with its generation: a crash in between
+	// would leave a set nothing names.
+	if v.bumSync != nil {
+		if err := v.bumSync.SyncAll(); err != nil {
+			logger.Warn("xdp BUM: initial devmap build incomplete", zap.Error(err))
+		}
+	}
 	return v, nil
 }
 
-// setupBumXDP writes the per-BD mode overrides and builds the xdp-mode
-// devmaps from whatever headend_l2 / bd_peer state the maps already hold
-// (pinned maps after a restart); every later mutation rebuilds its BD.
-// When xdp mode is unavailable only the overrides are written, and no BD
-// gets a devmap.
+// setupBumXDP writes the per-BD mode overrides and sets up the sync that
+// builds the xdp-mode devmaps from whatever headend_l2 / bd_peer state the
+// maps already hold (pinned maps after a restart); NewVinbero runs its
+// first build, and every later mutation rebuilds its BD. When xdp mode is
+// unavailable only the overrides are written, and no BD gets a devmap.
 func setupBumXDP(obj *bpf.BpfObjects, mapOps *bpf.MapOperations, l2 *config.L2Config, native bool, logger *zap.Logger) (*bpf.BumDevmapSync, error) {
 	for bd, mode := range l2.BumModeOverrides() {
 		if err := mapOps.SetBdBumMode(bd, mode); err != nil {
@@ -159,9 +167,6 @@ func setupBumXDP(obj *bpf.BpfObjects, mapOps *bpf.MapOperations, l2 *config.L2Co
 	bs.SetNeighKeeper(bpf.KeepNeighResolved)
 	bs.SetNativeXDP(native)
 	mapOps.SetBumDevmapSync(bs)
-	if err := bs.SyncAll(); err != nil {
-		logger.Warn("xdp BUM: initial devmap build incomplete", zap.Error(err))
-	}
 	logger.Info("BUM replication in XDP enabled",
 		zap.String("default_mode", l2.BumMode), zap.Int("bd_overrides", len(l2.BridgeDomains)),
 		zap.Bool("native_xdp", native))

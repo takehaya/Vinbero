@@ -82,6 +82,33 @@ func floodCycle(t *testing.T, v *Vinbero) (ebpf.ProgramID, ebpf.MapID) {
 
 // cycleAlive reports whether the program or the map still exists, after the
 // kernel's deferred frees had up to wait to run.
+// floodKept reports whether the generation gen pinned under pinDir still
+// floods: its bum_flood_map holds the BD's devmap and the egress program in
+// it is alive, after wait (the kernel frees a released set asynchronously).
+// Unlike cycleAlive it fails when the map was emptied but is still pinned.
+func floodKept(t *testing.T, pinDir, gen string, prog ebpf.ProgramID, wait time.Duration) bool {
+	t.Helper()
+	time.Sleep(wait)
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, "links", progArrayDir, gen, bumFloodPin), nil)
+	if err != nil {
+		t.Logf("load the pinned bum_flood_map of generation %s: %v", gen, err)
+		return false
+	}
+	defer func() { _ = m.Close() }()
+	var inner uint32
+	if err := m.Lookup(uint32(100), &inner); err != nil {
+		t.Logf("bum_flood_map of generation %s: no devmap for bd 100: %v", gen, err)
+		return false
+	}
+	p, err := ebpf.NewProgramFromID(prog)
+	if err != nil {
+		t.Logf("bum_remote_egress %d: %v", prog, err)
+		return false
+	}
+	_ = p.Close()
+	return true
+}
+
 func cycleAlive(t *testing.T, prog ebpf.ProgramID, m ebpf.MapID, wait time.Duration) bool {
 	t.Helper()
 	deadline := time.Now().Add(wait)
@@ -149,16 +176,17 @@ func TestBumFloodReleasedAfterTakeOver_Kernel(t *testing.T) {
 	addVeth(t, "kbum0", "kbum0p")
 	dir := bpffsDir(t)
 	v1 := newBumVinbero(t, dir, true, "kbum0")
+	gen1 := v1.gen
 	prog1, m1 := floodCycle(t, v1)
 	if err := v1.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if !cycleAlive(t, prog1, m1, 0) {
-		t.Fatal("graceful restart: the stopped daemon's flood devmaps were freed")
+	if !floodKept(t, dir, gen1, prog1, time.Second) {
+		t.Fatal("graceful restart: the stopped daemon's flood devmaps were released")
 	}
 	v2 := newBumVinbero(t, dir, true, "kbum0")
-	if !cycleAlive(t, prog1, m1, time.Second) {
-		t.Fatal("the next daemon freed the flood devmaps of the program still attached")
+	if !floodKept(t, dir, gen1, prog1, time.Second) {
+		t.Fatal("the next daemon released the flood devmaps of the program still attached")
 	}
 	if err := v2.TakeOverPrograms(); err != nil {
 		t.Fatalf("TakeOverPrograms: %v", err)
