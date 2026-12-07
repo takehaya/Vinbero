@@ -416,17 +416,20 @@ def load_thresholds(path):
 def raw_bytes(rate, ladder, task):
     """An upper bound on the raw records of one trial. A probe costs about
     60 bytes across the sender's and receivers' records, an update about
-    700 across the generator's log and mapwatch's, and an advertised prefix
-    about 2 KB across the initial advertisement and the state listings; the
-    bound allows for each to grow by a third or more. A burst offers its
+    700 across the generator's log and mapwatch's, an advertised prefix
+    about 2 KB across the initial advertisement and the state listings, and
+    a second of the trial about 7 KB of samples; the bound allows for each
+    to grow by a third or more. A burst sends no probes and offers its
     updates once."""
     if not ladder:
         return rate * 3 * 100
     level = task.get('level', 'r0')
     burst = level.startswith('b')
-    updates = int(level[1:]) * (1 if burst else ladder['seconds'])
+    seconds = ladder['burst_seconds'] if burst else ladder['seconds']
+    probes = 0 if burst else rate * (seconds + 2)
+    updates = int(level[1:]) * (1 if burst else seconds)
     prefixes = ladder['burst_prefixes'] if burst else ladder['prefixes']
-    return rate * (ladder['seconds'] + 2) * 100 + updates * 1000 + prefixes * 3000
+    return probes * 100 + updates * 1000 + prefixes * 3000 + (seconds + 2) * 10000
 
 
 def estimate_bytes(rate, ladder, tasks, modes):

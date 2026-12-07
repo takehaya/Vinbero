@@ -259,8 +259,8 @@ class BuildTests(unittest.TestCase):
                 levels = suite.estimate_bytes(10, ladder, tasks, ('builtin',))
             self.assertEqual(one, int(copies * 1.2))
             self.assertEqual(many, one, 'every trial hard-links the same snapshot')
-            probes = 10 * 32 * 100
-            raws = [probes + 512 * 3000, probes + 1000 * 30 * 1000 + 512 * 3000, probes + 4096 * 1000 + 4096 * 3000]
+            rated = 10 * 32 * 100 + 512 * 3000 + 32 * 10000
+            raws = [rated, rated + 1000 * 30 * 1000, 4096 * 1000 + 4096 * 3000 + 12 * 10000]
             self.assertEqual(levels, int((copies + sum(raws) + max(raws)) * 1.2),
                              'each trial is charged for its own level')
 

@@ -210,11 +210,14 @@ snapshot_executable() {
         cp --reflink=auto -- "$1" "$2"
         return
     fi
-    if [[ "$LINK_EXECUTABLES" != "$REPO_ROOT" || "$1" != "$REPO_ROOT"/* ]]; then
+    local tree file
+    tree=$(readlink -f -- "$REPO_ROOT")
+    file=$(readlink -f -- "$1")
+    if [[ "$LINK_EXECUTABLES" != "$REPO_ROOT" || "$file" != "$tree"/* ]]; then
         echo "LINK_EXECUTABLES must name the snapshot this script runs from ($REPO_ROOT), which must hold $1" >&2
         exit 2
     fi
-    ln -- "$1" "$2" || { echo "cannot hard-link $1 into the trial" >&2; exit 2; }
+    ln -- "$file" "$2" || { echo "cannot hard-link $1 into the trial" >&2; exit 2; }
 }
 snapshot_executable "$VINBEROD" "$WORK/bin/vinberod"
 snapshot_executable "$VBCTL" "$WORK/bin/vinbero"
