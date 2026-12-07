@@ -57,9 +57,9 @@ type InclusiveMulticast struct {
 
 // EthernetSegment is the RT4 payload: DF election input for ESI.
 type EthernetSegment struct {
-	ESI              [ESILen]byte
-	PESrcAddr        [IPv6Length]byte
-	IsDFCandidate    bool
+	ESI           [ESILen]byte
+	PESrcAddr     [IPv6Length]byte
+	IsDFCandidate bool
 }
 
 func (MACIPAdvertisement) isPayload() {}

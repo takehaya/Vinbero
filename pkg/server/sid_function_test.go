@@ -932,7 +932,7 @@ func TestProtoToEntry_Lbs(t *testing.T) {
 		{"longer target sharing the trigger's bytes rejected", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80",
 			UsidBlockLen: u32(48),
-			TargetBlock: str("fd00:aabb:ccdd:1111:2222:7700::/88")}, "loop on itself", 0},
+			TargetBlock:  str("fd00:aabb:ccdd:1111:2222:7700::/88")}, "loop on itself", 0},
 		{"oversized target for uN rejected", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS, TriggerPrefix: "fd00:aaaa:b002::/48",
 			TargetBlock: str("fd77:7777:7777:7777::/64")}, "no room", 0},
@@ -1028,7 +1028,7 @@ func TestProtoToEntry_Lbs(t *testing.T) {
 		mgr := usidLocator(t, "loc1", "fd00:aaaa:b002::/48")
 		srv := NewSidFunctionServer(nil, nil, mgr, nil)
 		sf := &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS,
+			Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS,
 			TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "fe80::1",
 			TargetBlock: str("fd77:7777:7777:7777::/64"),
 		}
@@ -1425,9 +1425,9 @@ func TestClaimUsidFunction_ReplaceActions(t *testing.T) {
 		t.Cleanup(func() { _ = s.deleteOneSidFunction("fd00:aaaa:b002:d004::/64") })
 
 		loc := &locator.Locator{
-			Name:              "loc1",
-			Prefix:            netip.MustParsePrefix("fd00:aaaa:b002::/48"),
-			BlockLen:          32, NodeLen: 16, FunctionLen: 16,
+			Name:     "loc1",
+			Prefix:   netip.MustParsePrefix("fd00:aaaa:b002::/48"),
+			BlockLen: 32, NodeLen: 16, FunctionLen: 16,
 			Behavior:          locator.BehaviorUSID,
 			FunctionAutoStart: 1, FunctionAutoEnd: 0xffff,
 		}

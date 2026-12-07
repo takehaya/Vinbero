@@ -40,10 +40,10 @@ func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 			// Register the peer (fd00:1:1::1) with the case's ESI
 			peerSrc, _ := ParseIPv6("fd00:1:1::1")
 			peerEntry := &HeadendEntry{
-		Mode:        uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
-		NumSegments: 1,
-		SrcAddr:     peerSrc,
-	}
+				Mode:        uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
+				NumSegments: 1,
+				SrcAddr:     peerSrc,
+			}
 			if err := h.mapOps.CreateBdPeer(bdID, 0, peerEntry, tc.peerEsi, peerEntry.SrcAddr, true); err != nil {
 				t.Fatalf("CreateBdPeer: %v", err)
 			}

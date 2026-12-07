@@ -100,8 +100,8 @@ type fakeSidTable struct {
 	l2           bool
 	action       uint8 // 0 = End.DT4 (or End.DT2 with l2)
 	auxErr       error
-	grantRefs    map[uint32]uint32 // aux index -> granted ifindex
-	grantRefHook func()            // when set, runs inside EndtVRFGrantReferences
+	grantRefs    map[uint32]uint32             // aux index -> granted ifindex
+	grantRefHook func()                        // when set, runs inside EndtVRFGrantReferences
 	headends     map[uint32]bpf.HeadendVRFRefs // vrf_id -> what it holds
 	headendHook  func()                        // when set, runs inside HeadendVRFInUse
 	purged       []uint32                      // vrf_ids PurgeHeadendVRFs removed
@@ -1519,7 +1519,9 @@ func TestVrfServer_ShowTableHeldOpen(t *testing.T) {
 			t.Fatalf("VrfCreate %s: %v %v", v.Name, err, resp.Msg.GetErrors())
 		}
 	}
-	s.mgr.SetTablesHeldOpen(func() map[uint32]string { return map[uint32]string{600: "L2 headend circuit {eth6, vlan 0} on a port of VRF vrf-a"} })
+	s.mgr.SetTablesHeldOpen(func() map[uint32]string {
+		return map[uint32]string{600: "L2 headend circuit {eth6, vlan 0} on a port of VRF vrf-a"}
+	})
 	resp, err := s.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{}))
 	if err != nil {
 		t.Fatal(err)

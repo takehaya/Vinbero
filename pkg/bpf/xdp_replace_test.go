@@ -66,7 +66,7 @@ func TestXDPProgEndReplace(t *testing.T) {
 		// idx=2: read SegList[SL=1][1], replace the C-SID, idx becomes 1.
 		// SL and the SRH stay untouched.
 		segs := []net.IP{
-			mkContainer32(0, 0, 0, 0),                                  // SegList[0], unused this hop
+			mkContainer32(0, 0, 0, 0),                                     // SegList[0], unused this hop
 			mkContainer32(0x510500aa, 0x510500bb, 0x510500cc, 0x510500dd), // SegList[1], current
 		}
 		pkt, err := buildSRv6Packet(src, replDA(0x11112222, 2), segs, 1)
