@@ -18,6 +18,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/urfave/cli/v2"
 
+	"github.com/takehaya/vinbero/bench/rq1/daemonmap"
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
@@ -29,53 +30,9 @@ const (
 )
 
 // daemonMaps opens the named BPF maps through the daemon's open file
-// descriptors. Matching by name alone via MapGetNextID would be ambiguous
-// when several vinberod instances (or other loaded collections) coexist on
-// the same kernel, so membership in the target process pins the instance.
-func daemonMaps(pid int, names ...string) (map[string]*ebpf.Map, error) {
-	wanted := make(map[string]bool, len(names))
-	for _, n := range names {
-		wanted[n] = true
-	}
-	found := make(map[string]*ebpf.Map, len(names))
-
-	fdinfoDir := fmt.Sprintf("/proc/%d/fdinfo", pid)
-	entries, err := os.ReadDir(fdinfoDir)
-	if err != nil {
-		return nil, fmt.Errorf("read %s (is %d the vinberod pid, and are we root?): %w", fdinfoDir, pid, err)
-	}
-	for _, e := range entries {
-		data, err := os.ReadFile(fdinfoDir + "/" + e.Name())
-		if err != nil {
-			continue // fd raced away
-		}
-		var mapID uint64
-		for line := range strings.SplitSeq(string(data), "\n") {
-			if v, ok := strings.CutPrefix(line, "map_id:"); ok {
-				mapID, _ = strconv.ParseUint(strings.TrimSpace(v), 10, 32)
-				break
-			}
-		}
-		if mapID == 0 {
-			continue
-		}
-		m, err := ebpf.NewMapFromID(ebpf.MapID(mapID))
-		if err != nil {
-			continue
-		}
-		info, err := m.Info()
-		if err != nil || !wanted[info.Name] || found[info.Name] != nil {
-			_ = m.Close()
-			continue
-		}
-		found[info.Name] = m
-	}
-	for _, n := range names {
-		if found[n] == nil {
-			return nil, fmt.Errorf("map %q not found among pid %d's file descriptors", n, pid)
-		}
-	}
-	return found, nil
+// descriptors, which pins the vinberod instance when several share a kernel.
+func daemonMaps(pid int, names ...string) (daemonmap.Maps, error) {
+	return daemonmap.Open(pid, names...)
 }
 
 // triggerKeyV4 builds the headend_v4_map key of a trigger prefix in the
