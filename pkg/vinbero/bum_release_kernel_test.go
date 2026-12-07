@@ -16,13 +16,20 @@ import (
 )
 
 // newBumVinbero starts a daemon data plane in xdp BUM mode (native, so no
-// generic-XDP probe), with no device. pinDir "" leaves pin_maps off.
-func newBumVinbero(t *testing.T, pinDir string, gr bool) *Vinbero {
+// generic-XDP probe) on devices. pinDir "" leaves pin_maps off (with a pin
+// path of the test's own, not the default one another daemon may use).
+func newBumVinbero(t *testing.T, pinDir string, gr bool, devices ...string) *Vinbero {
 	t.Helper()
-	yaml := "internal:\n  bpf:\n    device_mode: driver\nsettings:\n  l2:\n    bum_mode: xdp\n"
+	yaml := "internal:\n  bpf:\n    device_mode: driver\n  devices:\n"
+	for _, d := range devices {
+		yaml += fmt.Sprintf("    - %s\n", d)
+	}
+	yaml += "settings:\n  l2:\n    bum_mode: xdp\n"
 	yaml += fmt.Sprintf("  state_path: %s\n", filepath.Join(t.TempDir(), "state.json"))
 	if pinDir != "" {
 		yaml += fmt.Sprintf("  pin_maps:\n    enabled: true\n    path: %s\n  graceful_restart:\n    enabled: %v\n", pinDir, gr)
+	} else {
+		yaml += fmt.Sprintf("  pin_maps:\n    path: %s\n", filepath.Join(t.TempDir(), "pins"))
 	}
 	cfg, err := config.Load(yaml)
 	if err != nil {
@@ -133,13 +140,15 @@ func TestBumFloodReleasedOnClose_Kernel(t *testing.T) {
 	}
 }
 
-// Under graceful restart the set stays with the stopped daemon (its
-// programs would still flood through it), and the next daemon frees it
-// once it has taken over. Needs root.
+// Under graceful restart the set stays with the stopped daemon: its program
+// stays attached and would still flood through it. The next daemon keeps it
+// while it takes the device over, and frees it once its own programs run.
+// Needs root.
 func TestBumFloodReleasedAfterTakeOver_Kernel(t *testing.T) {
 	withKernelNetns(t)
+	addVeth(t, "kbum0", "kbum0p")
 	dir := bpffsDir(t)
-	v1 := newBumVinbero(t, dir, true)
+	v1 := newBumVinbero(t, dir, true, "kbum0")
 	prog1, m1 := floodCycle(t, v1)
 	if err := v1.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -147,7 +156,10 @@ func TestBumFloodReleasedAfterTakeOver_Kernel(t *testing.T) {
 	if !cycleAlive(t, prog1, m1, 0) {
 		t.Fatal("graceful restart: the stopped daemon's flood devmaps were freed")
 	}
-	v2 := newBumVinbero(t, dir, true)
+	v2 := newBumVinbero(t, dir, true, "kbum0")
+	if !cycleAlive(t, prog1, m1, time.Second) {
+		t.Fatal("the next daemon freed the flood devmaps of the program still attached")
+	}
 	if err := v2.TakeOverPrograms(); err != nil {
 		t.Fatalf("TakeOverPrograms: %v", err)
 	}
@@ -159,7 +171,7 @@ func TestBumFloodReleasedAfterTakeOver_Kernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A start without graceful restart releases what is left.
-	v3 := newBumVinbero(t, dir, false)
+	v3 := newBumVinbero(t, dir, false, "kbum0")
 	if cycleAlive(t, prog2, m2, 10*time.Second) {
 		t.Fatalf("a start without graceful restart left bum_remote_egress %d or bum_flood_map %d", prog2, m2)
 	}

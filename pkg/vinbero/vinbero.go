@@ -80,6 +80,18 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		return nil, err
 	}
 
+	// The devices are resolved before anything is loaded: an error return
+	// after setupBumXDP would leave its flood devmaps' reference cycle
+	// behind (bpf.ReleaseBumFlood).
+	var devices []net.Interface
+	for _, deviceName := range cfg.InternalConfig.Devices {
+		iface, err := net.InterfaceByName(deviceName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get interface %s: %w", deviceName, err)
+		}
+		devices = append(devices, *iface)
+	}
+
 	obj, err := bpf.ReadCollection(cfg.BpfConstants(), cfg)
 	if err != nil {
 		return nil, fmt.Errorf("fail to bpf load: %w", err)
@@ -102,16 +114,6 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 			_ = obj.Close()
 			return nil, err
 		}
-	}
-
-	// resolve device interfaces
-	var devices []net.Interface
-	for _, deviceName := range cfg.InternalConfig.Devices {
-		iface, err := net.InterfaceByName(deviceName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get interface %s: %w", deviceName, err)
-		}
-		devices = append(devices, *iface)
 	}
 
 	v := &Vinbero{
@@ -460,16 +462,16 @@ func (v *Vinbero) releaseGeneration() error {
 	if v.pins != nil {
 		return nil
 	}
-	var errs []error
 	if v.bumSync != nil {
 		if err := v.bumSync.Release(); err != nil {
-			errs = append(errs, fmt.Errorf("release the xdp BUM flood devmaps: %w", err))
+			// The pins stay: the next start empties the map and removes them.
+			return fmt.Errorf("release the xdp BUM flood devmaps: %w", err)
 		}
 	}
 	if v.gen != "" {
-		errs = append(errs, os.RemoveAll(filepath.Join(v.linkPinDir, progArrayDir, v.gen)))
+		return os.RemoveAll(filepath.Join(v.linkPinDir, progArrayDir, v.gen))
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
 // GetConfig returns the configuration

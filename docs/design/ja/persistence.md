@@ -403,7 +403,7 @@ XDP と TC (TCX) の program は bpf_link で attach します。
   - pin した tail call の table のうち、pin した XDP の link がどれも使っていない load の分 (pin した後で起動に失敗した load の分) は、次の起動が外します
   - 差し替えの後、前の世代の pin を外します。`bum_flood_map` は外す前に空にして、flood devmap と egress program の参照の輪を切ります。`graceful_restart` を無効にした起動は、link とあわせて外します
   - 差し替えるまで、前回の program の stats と FDB 学習の event は前回の map に入り、捨てられます。登録した XDP plugin は前回の program の `PROG_ARRAY` にあり、差し替えると使われなくなります ([Plugin 登録](#plugin-登録))
-  - daemon が戻らないと、program は前回の状態のまま動き続けます。外すには、`graceful_restart` を無効にして起動するか (起動の最初、他のどの段より前に `links/` の pin を外すので、その後で起動に失敗しても外れます。`pin_maps` を無効にしていても外します)、`links/` の pin を消します
+  - daemon が戻らないと、program は前回の状態のまま動き続けます。外すには、`graceful_restart` を無効にして一度起動します (起動の最初、他のどの段より前に `links/` の pin を外すので、その後で起動に失敗しても外れます。`pin_maps` を無効にしていても外します)。`links/` の pin を手で消しても外れますが、xdp モードの BUM では `links/progs/<id>/bum_flood_map` を空にしないまま消すことになり、その load の map と program が host の再起動まで残ります ([bum_mode.md](bum_mode.md#要件と制約))
   - `pin_maps.path` を変えて起動すると、前の path の link は引き継がず、外しもしません。その device の attach は失敗するので、変える前に `graceful_restart` を無効にして一度起動するか、前の path の `links/` を消します
 - 別のプロセスが XDP を attach していると、attach は失敗します。`ip link set dev <iface> xdp off` で外してから起動します
 

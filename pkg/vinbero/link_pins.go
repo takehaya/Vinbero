@@ -350,9 +350,17 @@ func dropEarlierGenerations(linkPinDir string, keep map[string]bool, logger *zap
 			continue
 		}
 		gen := filepath.Join(dir, e.Name())
-		errs = append(errs, releaseBumFloodPin(gen, logger), os.RemoveAll(gen))
+		if err := releaseBumFloodPin(gen, logger); err != nil {
+			// Removed now, its set would stay until reboot; kept, the next
+			// start tries again.
+			errs = append(errs, err)
+			continue
+		}
+		if err := os.RemoveAll(gen); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	if len(keep) == 0 {
+	if len(keep) == 0 && len(errs) == 0 {
 		errs = append(errs, os.RemoveAll(dir))
 	}
 	return errors.Join(errs...)
