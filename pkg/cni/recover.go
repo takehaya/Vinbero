@@ -38,9 +38,10 @@ var sweepInterval = 10 * time.Second
 
 const (
 	// unreachableMarker holds when the current vinberod outage began and
-	// when a command last found vinberod unreachable, as two Unix times in
-	// nanoseconds. The first command that finds vinberod unreachable writes
-	// it, the first that reaches vinberod again removes it.
+	// when vinberod was last found unreachable, as two Unix times in
+	// nanoseconds. An L3 teardown that goes on without vinberod writes it
+	// (teardownWithoutDaemon); a successful ADD, and an L3 teardown or CHECK
+	// that reaches vinberod, removes it. L2 teardowns leave it alone.
 	unreachableMarker = ".daemon-unreachable"
 	// sweptMarker's mtime is when the last sweep ran.
 	sweptMarker = ".swept"
