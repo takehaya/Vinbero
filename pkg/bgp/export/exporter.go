@@ -268,7 +268,7 @@ func (e *Exporter) Stop() {
 // advertised routes and the service SIDs they name. It is the shutdown of a
 // graceful restart. The BGP session then closes without a NOTIFICATION, so
 // the peers keep the routes as stale, and the restarted daemon takes the
-// SIDs back (RetainEarlierRun) and advertises its routes again from the
+// SIDs back (RetainedSIDs) and advertises its routes again from the
 // routing tables; the peers drop the ones it no longer advertises when they
 // receive its End-of-RIB.
 func (e *Exporter) Detach() {
@@ -340,11 +340,9 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	v6SID, err := e.installEndpointSID(b.DefaultLocator, ifindex, endpointActionDT6)
 	if err != nil {
 		// Roll the End.DT4 SID back so a half-enabled VRF leaves no orphan. One
-		// the earlier run installed goes back to the retained SIDs instead:
-		// its stale routes still need it.
-		if !e.retained.giveBack(v4SID) {
-			e.removeEndpointSID(v4SID)
-		}
+		// the earlier run installed goes back to the retained SIDs instead
+		// (removeEndpointSID): its stale routes still need it.
+		e.removeEndpointSID(v4SID)
 		return 0, fmt.Errorf("vrf %q: install End.DT6 SID: %w", b.VRFName, err)
 	}
 
@@ -729,7 +727,7 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 // (OwnerBuiltin). On any failure the function is returned to the pool so a
 // failed install leaks nothing. Under a graceful restart the SID the earlier
 // run installed for the same VRF device and behavior is taken back instead
-// (RetainEarlierRun); it is in the map already. The caller holds e.mu.
+// (RetainedSIDs); it is in the map already. The caller holds e.mu.
 func (e *Exporter) installEndpointSID(locatorName string, ifindex uint32, action uint8) (netip.Addr, error) {
 	if sid, ok := e.retained.adopt(locatorName, ifindex, action); ok {
 		return sid, nil
@@ -751,7 +749,16 @@ func (e *Exporter) installEndpointSID(locatorName string, ifindex uint32, action
 // its function to the locator pool. Best-effort: a delete failure is logged,
 // not propagated, so teardown of the rest of the VRF still proceeds. The
 // caller holds e.mu.
+//
+// Before the sweep of a graceful restart, a SID the earlier run installed
+// goes back to the retained SIDs instead (RetainedSIDs.giveBack): the peers
+// may still hold the earlier routes naming it, and the sweep removes it.
+// This covers every way a VRF that took one is disabled: an unbind, a failed
+// enable, a re-bind.
 func (e *Exporter) removeEndpointSID(sid netip.Addr) {
+	if e.retained.giveBack(sid) {
+		return
+	}
 	if err := e.sidOps.DeleteSidFunction(sid.String()+"/128", bpf.OwnerBuiltin); err != nil {
 		e.logger.Warn("delete Endpoint SID", zap.String("sid", sid.String()), zap.Error(err))
 	}

@@ -186,6 +186,12 @@ func (r *RetainedSIDs) Sweep() int {
 		}
 	}
 	for sid := range r.orphans {
+		// Its locator was registered again since, and the function
+		// allocated again: the entry is that SID's now, not the earlier
+		// run's.
+		if _, bound := r.locators.BindingOf(sid); bound {
+			continue
+		}
 		if r.delete(sid) {
 			n++
 		}

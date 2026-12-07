@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
 )
 
 // inventorySidOps is fakeSidOps with the sid_function_map an earlier run
@@ -206,5 +207,55 @@ func TestDetachKeepsRoutesAndSIDs(t *testing.T) {
 				t.Errorf("SIDs deleted %v, want deletion=%v", sid.deleted, tc.withdraw)
 			}
 		})
+	}
+}
+
+// Disabling a VRF that took an earlier SID before the sweep hands the SID
+// back: it is neither removed nor released, so another VRF cannot mint it,
+// and the sweep removes it.
+func TestDisableVRFBeforeSweepGivesSIDsBack(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	e.SetRetainedSIDs(r)
+	if _, err := e.EnableVRF(testBinding()); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+	e.DisableVRF("vrf1")
+	if len(inv.deleted) != 0 {
+		t.Fatalf("DisableVRF removed %v before the sweep", inv.deleted)
+	}
+	fn := uint32(0x10)
+	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err == nil {
+		t.Fatal("the given-back SID's function was released")
+	}
+	r.Sweep()
+	for _, sid := range []string{"fd00:1:1:10::/128", "fd00:1:1:11::/128"} {
+		if !slices.Contains(inv.deleted, sid) {
+			t.Errorf("the sweep did not remove %s (deleted %v)", sid, inv.deleted)
+		}
+	}
+}
+
+// An unreservable SID that was allocated again since (its locator came back)
+// belongs to its new holder: the sweep leaves it.
+func TestRetainSIDsSweepSkipsAReallocatedOrphan(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	inv.add("fd00:9:9:10::/128", endpointActionDT4, 10, bpf.OwnerBuiltin)
+	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	if err := e.locators.Add(&locator.Locator{
+		Name: "LOC9", Prefix: netip.MustParsePrefix("fd00:9:9::/48"), BlockLen: 32, NodeLen: 16,
+		FunctionLen: 16, ArgumentLen: 64, Behavior: locator.BehaviorClassic,
+		FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sid, _, err := e.locators.AllocateSID("LOC9", nil); err != nil || sid != netip.MustParseAddr("fd00:9:9:10::") {
+		t.Fatalf("AllocateSID = %v, %v", sid, err)
+	}
+	r.Sweep()
+	if slices.Contains(inv.deleted, "fd00:9:9:10::/128") {
+		t.Error("the sweep removed a SID allocated again since")
 	}
 }
