@@ -85,7 +85,7 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 		}
 		switch cfg.Implementation {
 		case MUPComposition, MUPCompositionObserver:
-			input, decodeErr := cplane.DecodeInputConfig(cfg.ConfigBlob, wasm.InputFeatureBGPPath|wasm.InputFeatureContexts)
+			input, decodeErr := cplane.DecodeInputConfig(cfg.ConfigBlob, inputFeatures())
 			if decodeErr != nil {
 				return decodeErr
 			}
@@ -95,13 +95,13 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 			}
 			i.controller, err = mupcontroller.New(input, client, h.log)
 		case EVPNIMET:
-			input, decodeErr := cplane.DecodeInputConfig(cfg.ConfigBlob, wasm.InputFeatureBGPPath|wasm.InputFeatureContexts)
+			input, decodeErr := cplane.DecodeInputConfig(cfg.ConfigBlob, inputFeatures())
 			if decodeErr != nil {
 				return decodeErr
 			}
 			i.controller, err = evpncontroller.New(input, &cplane.Client{Host: h}, h.log)
 		case CustomBehavior:
-			i.controller, err = customcontroller.New(cfg.ConfigBlob, grants, &cplane.Client{Host: h}, h.log)
+			i.controller, err = customcontroller.NewFromConfigure(cfg.ConfigBlob, inputFeatures, grants, &cplane.Client{Host: h}, h.log)
 		case CustomCDplaneBehavior:
 			i.controller, err = cdplanecontroller.New(cfg.ConfigBlob, grants, &cplane.Client{Host: h}, h.log)
 		case BGPObserver:
@@ -120,6 +120,9 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 	}
 	return i, nil
 }
+
+// inputFeatures is what the native host offers a controller decoding the envelope.
+func inputFeatures() uint64 { return wasm.InputFeatureBGPPath | wasm.InputFeatureContexts }
 
 // HandleEvents uses the same event decoder and status encoder as the guest ABI.
 func (i *Instance) HandleEvents(ctx context.Context, batch []byte) (out []byte, err error) {

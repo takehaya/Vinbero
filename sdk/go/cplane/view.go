@@ -36,11 +36,14 @@ func (r Route) Key() (PathKey, bool) {
 // The zero value is ready for live events. A BGP replay suspends Pending across
 // batches and ticks until its end marker; other sources do not reset this view.
 // Methods are for the guest's serialized callbacks, not concurrent goroutines.
+// A withdrawal that names a path only by its BGP identity, as an input policy
+// sends for a path that lost its last context, removes it too.
 type RouteView struct {
 	// Accept filters advertisements, never withdrawals. Rejected updates remove
 	// the previous version of that path, if any. Nil accepts all prefix routes.
 	Accept    func(Route) bool
 	paths     map[PathKey]Route
+	byBGPKey  map[BGPPathKey]PathKey
 	replaying bool
 	dirty     bool
 }
@@ -50,7 +53,7 @@ func (v *RouteView) Update(events []Event) {
 		switch ev.Kind {
 		case EventStartOfReplay:
 			if ev.ReplaySource == BGPSource {
-				v.paths = nil
+				v.paths, v.byBGPKey = nil, nil
 				v.replaying, v.dirty = true, true
 			}
 		case EventEndOfReplay:
@@ -58,25 +61,63 @@ func (v *RouteView) Update(events []Event) {
 				v.replaying, v.dirty = false, true
 			}
 		case EventRoute:
-			route := ev.Route
-			key, ok := route.Key()
-			if !ok {
-				continue
-			}
-			if route.Withdraw || (v.Accept != nil && !v.Accept(route)) {
-				if _, held := v.paths[key]; held {
-					delete(v.paths, key)
-					v.dirty = true
-				}
-				continue
-			}
-			if v.paths == nil {
-				v.paths = make(map[PathKey]Route)
-			}
-			route.Prefix = key.Prefix
-			v.paths[key] = route
-			v.dirty = true
+			v.route(ev.Route)
 		}
+	}
+}
+
+func (v *RouteView) route(route Route) {
+	key, ok := route.Key()
+	if !ok {
+		if route.Withdraw {
+			v.withdrawByBGPKey(route)
+		}
+		return
+	}
+	if route.Withdraw || (v.Accept != nil && !v.Accept(route)) {
+		v.remove(key)
+		return
+	}
+	if v.paths == nil {
+		v.paths = make(map[PathKey]Route)
+	}
+	route.Prefix = key.Prefix
+	if old, held := v.paths[key]; held {
+		v.unindex(key, old)
+	}
+	v.paths[key] = route
+	if bgpKey, ok := route.BGPKey(); ok {
+		if v.byBGPKey == nil {
+			v.byBGPKey = make(map[BGPPathKey]PathKey)
+		}
+		v.byBGPKey[bgpKey] = key
+	}
+	v.dirty = true
+}
+
+func (v *RouteView) withdrawByBGPKey(route Route) {
+	bgpKey, ok := route.BGPKey()
+	if !ok {
+		return
+	}
+	if key, held := v.byBGPKey[bgpKey]; held {
+		v.remove(key)
+	}
+}
+
+func (v *RouteView) remove(key PathKey) {
+	route, held := v.paths[key]
+	if !held {
+		return
+	}
+	delete(v.paths, key)
+	v.unindex(key, route)
+	v.dirty = true
+}
+
+func (v *RouteView) unindex(key PathKey, route Route) {
+	if bgpKey, ok := route.BGPKey(); ok && v.byBGPKey[bgpKey] == key {
+		delete(v.byBGPKey, bgpKey)
 	}
 }
 

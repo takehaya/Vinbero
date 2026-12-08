@@ -100,3 +100,70 @@ func TestRouteViewRemovesAnUpdatedPathRejectedByItsPolicy(t *testing.T) {
 		t.Fatal("rejected replacement left the old route")
 	}
 }
+
+func withBGPPath(route cplane.Route, key string) cplane.Route {
+	route.BGPPath = &cplane.BGPPath{Codec: cplane.BGPPathCodec, AFI: 1, SAFI: 128, RouteKey: []byte(key)}
+	return route
+}
+
+// Under an input policy the host withdraws a path that lost its last context
+// by its BGP identity alone, without prefix or RD. The view still removes it.
+func TestRouteViewRemovesAPathWithdrawnByItsBGPIdentity(t *testing.T) {
+	held := withBGPPath(cplane.Route{Family: "vpnv4", RD: "65000:1", Prefix: "10.0.0.0/24", Peer: "192.0.2.1", SRv6SID: "fc00::1"}, "a")
+	other := withBGPPath(cplane.Route{Family: "vpnv4", RD: "65000:1", Prefix: "10.0.1.0/24", Peer: "192.0.2.1", SRv6SID: "fc00::2"}, "b")
+	v := cplane.RouteView{}
+	v.Update([]cplane.Event{routeEvent(held), routeEvent(other)})
+	v.Applied()
+	keyOnly := withBGPPath(cplane.Route{Family: "vpnv4", Peer: "192.0.2.1", Withdraw: true}, "a")
+	v.Update([]cplane.Event{routeEvent(keyOnly)})
+	if viewCount(&v) != 1 || !v.Pending() {
+		t.Fatalf("view holds %d paths, pending %v; want only the other path and a pending declaration", viewCount(&v), v.Pending())
+	}
+	v.Range(func(_ cplane.PathKey, r cplane.Route) {
+		if r.Prefix != "10.0.1.0/24" {
+			t.Fatalf("the withdrawal removed %s", r.Prefix)
+		}
+	})
+	// Another peer's identity is another path.
+	v.Applied()
+	stranger := withBGPPath(cplane.Route{Family: "vpnv4", Peer: "192.0.2.9", Withdraw: true}, "b")
+	v.Update([]cplane.Event{routeEvent(stranger)})
+	if viewCount(&v) != 1 || v.Pending() {
+		t.Fatal("a withdrawal of a path the view does not hold changed it")
+	}
+}
+
+// A replay forgets the identities of the paths it drops and keeps those it
+// learns: after it, a withdrawal by an old identity changes nothing, and one by
+// an identity learned inside the replay removes that path.
+func TestRouteViewWithdrawsByIdentityAfterAReplay(t *testing.T) {
+	old := withBGPPath(cplane.Route{Family: "vpnv4", RD: "65000:1", Prefix: "10.0.0.0/24", Peer: "192.0.2.1", SRv6SID: "fc00::1"}, "a")
+	learned := withBGPPath(cplane.Route{Family: "vpnv4", RD: "65000:1", Prefix: "10.0.9.0/24", Peer: "192.0.2.1", SRv6SID: "fc00::9"}, "b")
+	v := cplane.RouteView{}
+	v.Update([]cplane.Event{routeEvent(old)})
+	v.Update([]cplane.Event{{Kind: cplane.EventStartOfReplay, ReplaySource: cplane.BGPSource}, routeEvent(learned), {Kind: cplane.EventEndOfReplay, ReplaySource: cplane.BGPSource}})
+	v.Applied()
+	v.Update([]cplane.Event{routeEvent(withBGPPath(cplane.Route{Family: "vpnv4", Peer: "192.0.2.1", Withdraw: true}, "a"))})
+	if viewCount(&v) != 1 || v.Pending() {
+		t.Fatal("a withdrawal by an identity the replay dropped changed the view")
+	}
+	v.Update([]cplane.Event{routeEvent(withBGPPath(cplane.Route{Family: "vpnv4", Peer: "192.0.2.1", Withdraw: true}, "b"))})
+	if viewCount(&v) != 0 {
+		t.Fatalf("view holds %d paths after the withdrawal, want none", viewCount(&v))
+	}
+}
+
+// A path whose BGP identity changes answers only to the new one.
+func TestRouteViewFollowsAChangedBGPIdentity(t *testing.T) {
+	route := withBGPPath(cplane.Route{Family: "vpnv4", RD: "65000:1", Prefix: "10.0.0.0/24", Peer: "192.0.2.1", SRv6SID: "fc00::1"}, "a")
+	v := cplane.RouteView{}
+	v.Update([]cplane.Event{routeEvent(route), routeEvent(withBGPPath(route, "b"))})
+	v.Update([]cplane.Event{routeEvent(withBGPPath(cplane.Route{Family: "vpnv4", Peer: "192.0.2.1", Withdraw: true}, "a"))})
+	if viewCount(&v) != 1 {
+		t.Fatal("a withdrawal by the path's previous identity removed it")
+	}
+	v.Update([]cplane.Event{routeEvent(withBGPPath(cplane.Route{Family: "vpnv4", Peer: "192.0.2.1", Withdraw: true}, "b"))})
+	if viewCount(&v) != 0 {
+		t.Fatal("a withdrawal by the path's identity left it")
+	}
+}

@@ -90,7 +90,7 @@ For the registration named `custom-behavior` below, omit `--wasm sdk/examples/cp
 Use `--native custom-behavior` for a different registration name, and optionally pin the implementation with `--native-version 1`; otherwise the daemon resolves and persists its catalog version.
 Set `settings.cplane_plugins.native_enabled: false` to allow only WASM plugins.
 Keep the same configuration, behavior claims, families, capabilities, scopes and tick interval.
-Both backends read the same JSON configuration and the same registration grants; neither uses the MUP context-input envelope.
+Both backends read the same JSON configuration and the same registration grants, with or without an input policy.
 Receive-only operation needs a headend grant; sending also needs the existing local-SID and advertisement grants and scopes.
 
 The controller is statically linked into the daemon, so adding or updating it requires rebuilding the daemon.
@@ -172,6 +172,31 @@ this instance, including after capability revocation. Failed puts/commits and
 missing SID notifications remain retryable. Periodic retries require `--tick-ms`;
 it defaults to disabled.
 
+### Under an input policy
+
+With `--input-policy`, the host delivers only the routes the policy grants,
+as the [route API](../../cplane-route-api.md) describes, and passes the
+configuration inside the input envelope; both backends read the envelope's
+payload as the configuration below. The host then takes forwarding only as a
+composition, so the plugin declares its headend set as one, with a revision
+that grows with each declaration of an instance, and each entry in the first
+input context of the path chosen for its prefix. The host does not lend its
+encap source to a composition, so `routing.headend_source` is required.
+Advertising under an input policy is not supported by this plugin: a
+configuration that advertises is refused at registration, and a sender
+registers without a policy. A local SID is still allocated; the host releases
+it while the input is incomplete, so the plugin declares it again with each
+replay. The context only
+names a granted context and does not change the entry, so a path that moves
+to another context changes only the next declaration; two registrations
+whose policies grant routes for the same prefix both declare it, and the
+host refuses the second, as it refuses another owner's declaration without a
+policy.
+While the input is incomplete, the host refuses to open a declaration; the
+plugin logs that once and declares again when the next replay ends, not on
+every event or tick. A composition the host rejects for another reason is
+logged and declared again on the next route change.
+
 ## Configuration
 
 The configuration is a JSON object that the daemon passes to the plugin
@@ -202,6 +227,7 @@ value, leave the key out and the plugin takes it from the registration:
 |---|---|---|
 | `behavior` | endpoint behavior codepoint to steer and to advertise | the claimed behavior if exactly one is claimed; `0x8001` if none, which only a configuration that does not advertise may use |
 | `headend_prefixes` | IPv4 receive prefixes (CIDR) | the IPv4 prefixes of the headend scope; none at all if the scope has only IPv6 prefixes |
+| `headend_source` | outer IPv6 source of the headend entries; required under an input policy | the daemon's encap source |
 | `headend_vrf` | VRF the headend entries of received routes are declared in; packets are looked up in the VRF of the access circuit they enter on, so a receiver serving a tenant names the tenant's VRF (the registration must grant it with `--vrf`). The claim keeps Vinbero's own applier off a received route's prefix only in the VRFs that import the route's route targets, so name one of those | the global VRF; it is not taken from the scope's VRFs, which also serve advertisements and decapsulation |
 | `locator` | locator to take a local SID from | the scope's locator, if it lists exactly one |
 | `slot` | eBPF endpoint slot the SID dispatches to, in [32,64) | the scope's endpoint slot, if it lists exactly one |

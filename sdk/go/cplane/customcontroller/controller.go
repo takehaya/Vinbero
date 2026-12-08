@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
@@ -22,6 +23,11 @@ type Controller struct {
 
 	localSIDPending, advertisePending                             bool
 	headendUnavailable, localSIDUnavailable, advertiseUnavailable bool
+
+	// Under an input policy headends are declared as a composition; inputWait
+	// holds them back after a refused declaration until the next replay ends.
+	composition, inputWait bool
+	revision               uint64
 }
 
 // New decodes the JSON configuration, completes it from the registration's
@@ -34,11 +40,49 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 	return NewWithConfig(config, client, log)
 }
 
+// NewFromConfigure starts the controller from the bytes the host passes to
+// configure: the JSON configuration without an input policy, and with one the
+// input envelope, whose payload is that configuration. Bytes that are not an
+// envelope decode, and fail, exactly as in New; features is read only for an
+// envelope. Under a policy the controller declares its headends as a
+// composition and does not advertise: such a configuration is refused.
+func NewFromConfigure(data []byte, features func() uint64, grants cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+	if !inputEnvelope(data) {
+		return New(data, grants, client, log)
+	}
+	input, err := cplane.DecodeInputConfig(data, features())
+	if err != nil {
+		return nil, err
+	}
+	config, err := DecodeConfig(input.Payload, grants)
+	if err != nil {
+		return nil, err
+	}
+	if config.advertises() {
+		return nil, fmt.Errorf("advertising under an input policy is not supported by this controller yet; register without an input policy to advertise")
+	}
+	if config.HeadendSource == "" {
+		return nil, fmt.Errorf("routing.headend_source is required under an input policy: the host lends its encap source only outside a policy")
+	}
+	return newController(config, client, log, true, !slices.Contains(grants.Capabilities, "headend"))
+}
+
+// inputEnvelope tells the input envelope from a JSON configuration. The host
+// encodes the envelope as a protobuf message whose first field is its version,
+// a varint (tag byte 0x08), which no JSON text starts with.
+func inputEnvelope(data []byte) bool { return len(data) > 0 && data[0] == 0x08 }
+
 // NewWithConfig owns a copy of the configuration, including endpoint bytes.
 // It takes the configuration as given: a SID is allocated when Locator and Slot
 // are set and advertised when Prefix, VRF and NextHop are set too. Adapters
 // validate their own configuration, usually through Routing.Resolve, first.
 func NewWithConfig(config Config, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+	return newController(config, client, log, false, false)
+}
+
+// newController checks and runs a configuration. composition selects the
+// output of an input policy; noHeadend means no headend grant under one.
+func newController(config Config, client *cplane.Client, log func(cplane.LogLevel, string), composition, noHeadend bool) (*Controller, error) {
 	if config.Behavior == 0 {
 		config.Behavior = DefaultBehavior
 	}
@@ -71,8 +115,11 @@ func NewWithConfig(config Config, client *cplane.Client, log func(cplane.LogLeve
 	if config.ReceiveNone {
 		log(cplane.LogInfo, "headend scope has no IPv4 prefix; accepting no IPv4 routes")
 	}
-	c := &Controller{client: client, config: config, log: log,
-		localSIDPending: true, advertisePending: !config.advertises()}
+	c := &Controller{client: client, config: config, log: log, composition: composition, headendUnavailable: noHeadend,
+		localSIDPending: true, advertisePending: !composition && !config.advertises()}
+	if noHeadend {
+		log(cplane.LogInfo, "headend unavailable; running without headend writes")
+	}
 	c.routes.Accept = c.acceptsRoute
 	c.reconcile()
 	return c, nil
@@ -87,6 +134,9 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 		if ev.Kind == cplane.EventRoute && !ev.Route.Withdraw && c.acceptsRoute(ev.Route) {
 			c.log(cplane.LogInfo, "steering "+ev.Route.Prefix)
 		}
+		if ev.Kind == cplane.EventEndOfReplay && ev.ReplaySource == cplane.BGPSource {
+			c.endOfReplay()
+		}
 		if c.config.allocates() && !c.localSIDUnavailable && ev.Kind == cplane.EventLocalSID && ev.LocalSID.Name == localSIDName && ev.LocalSID.SID != "" {
 			c.allocatedSID = ev.LocalSID.SID
 			c.localSIDPending = false
@@ -97,8 +147,36 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 	return nil
 }
 
+// endOfReplay ends a wait for the input. Under a policy an incomplete input
+// releases the plugin's local SIDs unseen and refuses to open declarations,
+// so each replay declares them again, also after a refusal.
+func (c *Controller) endOfReplay() {
+	c.inputWait = false
+	if !c.composition || !c.config.allocates() || c.localSIDPending {
+		return
+	}
+	err := c.client.ApplyLocalSIDs(c.localSIDs())
+	c.localSIDUnavailable = errors.Is(err, cplane.ErrBeginRefused)
+	if err != nil && !c.localSIDUnavailable {
+		c.log(cplane.LogWarn, err.Error())
+	}
+}
+
+func (c *Controller) localSIDs() []cplane.LocalSID {
+	if !c.config.allocates() {
+		return nil
+	}
+	return []cplane.LocalSID{{
+		Name: localSIDName, Locator: c.config.Locator, Slot: c.config.Slot,
+		DecapVRF: c.config.DecapVRF, AuxRaw: c.config.AuxRaw, ArgumentLen: c.config.ArgumentLen,
+	}}
+}
+
 func (c *Controller) acceptsRoute(r cplane.Route) bool {
 	if r.Family != "vpnv4" || r.EndpointBehavior != c.config.Behavior || r.SRv6SID == "" {
+		return false
+	}
+	if c.composition && len(r.Contexts) == 0 {
 		return false
 	}
 	prefix, err := netip.ParsePrefix(r.Prefix)
@@ -150,13 +228,7 @@ func (c *Controller) reconcile() {
 		c.advertisePending = !c.optionalCleanup(c.client.ApplyAdvertise(nil))
 	}
 	if c.localSIDPending && (c.config.allocates() || !c.advertisePending) {
-		var desired []cplane.LocalSID
-		if c.config.allocates() {
-			desired = []cplane.LocalSID{{
-				Name: localSIDName, Locator: c.config.Locator, Slot: c.config.Slot,
-				DecapVRF: c.config.DecapVRF, AuxRaw: c.config.AuxRaw, ArgumentLen: c.config.ArgumentLen,
-			}}
-		}
+		desired := c.localSIDs()
 		err := c.client.ApplyLocalSIDs(desired)
 		if len(desired) == 0 {
 			c.localSIDPending = !c.optionalCleanup(err)
@@ -185,25 +257,57 @@ func (c *Controller) reconcile() {
 			c.log(cplane.LogWarn, err.Error())
 		}
 	}
-	if c.routes.Pending() && !c.headendUnavailable {
-		if err := c.client.ApplyHeadendV4(c.headendEntries()); err != nil {
-			if errors.Is(err, cplane.ErrBeginRefused) {
-				c.headendUnavailable = true
-				c.log(cplane.LogInfo, "headend unavailable; running without headend writes")
-			} else {
-				c.log(cplane.LogWarn, err.Error())
-			}
-		} else {
-			c.routes.Applied()
-			c.log(cplane.LogInfo, "declared headend")
-		}
+	if c.routes.Pending() && !c.headendUnavailable && !c.inputWait {
+		c.declareHeadends()
 	}
+}
+
+// declareHeadends declares the whole headend set. Without a policy a refused
+// begin means no headend writes and other failures retry on events and ticks.
+// Under a policy the host refuses a begin only while the input is incomplete,
+// which a replay clears; other failures are reported and declared again on the
+// next route change, and the host retries a composition it could not apply.
+func (c *Controller) declareHeadends() {
+	var err error
+	if c.composition {
+		c.revision++
+		err = c.client.ApplyComposition(cplane.Composition{Revision: c.revision, Headends: c.forwarding()})
+	} else {
+		err = c.client.ApplyHeadendV4(c.headendEntries())
+	}
+	switch {
+	case err == nil:
+		c.routes.Applied()
+		c.log(cplane.LogInfo, "declared headend")
+	case errors.Is(err, cplane.ErrBeginRefused) && c.composition:
+		c.inputWait = true
+		c.log(cplane.LogInfo, "input not ready; declaring headends again after the next replay")
+	case errors.Is(err, cplane.ErrBeginRefused):
+		c.headendUnavailable = true
+		c.log(cplane.LogInfo, "headend unavailable; running without headend writes")
+	default:
+		if c.composition {
+			c.routes.Applied()
+		}
+		c.log(cplane.LogWarn, err.Error())
+	}
+}
+
+func (c *Controller) headendEntries() []cplane.HeadendEntry {
+	set := c.forwarding()
+	entries := make([]cplane.HeadendEntry, len(set))
+	for i, h := range set {
+		entries[i] = h.Entry
+	}
+	return entries
 }
 
 // One forwarding entry per prefix. Keep all input paths, then choose one
 // deterministically by RD, peer and ADD-PATH ID. This example does not implement
 // BGP best-path selection; another plugin can choose its own policy here.
-func (c *Controller) headendEntries() []cplane.HeadendEntry {
+// Under a policy the entry is declared in the first input context of the
+// chosen path, in the host's order; without one routes carry no context.
+func (c *Controller) forwarding() []cplane.ForwardingHeadend {
 	type candidate struct {
 		key   cplane.PathKey
 		route cplane.Route
@@ -220,15 +324,20 @@ func (c *Controller) headendEntries() []cplane.HeadendEntry {
 		prefixes = append(prefixes, prefix)
 	}
 	sort.Strings(prefixes)
-	entries := make([]cplane.HeadendEntry, 0, len(prefixes))
+	set := make([]cplane.ForwardingHeadend, 0, len(prefixes))
 	for _, prefix := range prefixes {
-		seg, ok := c.resolveSegment(prefix, chosen[prefix].route)
+		route := chosen[prefix].route
+		seg, ok := c.resolveSegment(prefix, route)
 		if !ok {
 			continue
 		}
-		entries = append(entries, cplane.HeadendEntry{TriggerPrefix: prefix, Segments: []string{seg}, VRF: c.config.HeadendVRF})
+		h := cplane.ForwardingHeadend{Entry: cplane.HeadendEntry{TriggerPrefix: prefix, Segments: []string{seg}, SrcAddr: c.config.HeadendSource, VRF: c.config.HeadendVRF}}
+		if len(route.Contexts) > 0 {
+			h.Context = route.Contexts[0]
+		}
+		set = append(set, h)
 	}
-	return entries
+	return set
 }
 
 func (c *Controller) resolveSegment(prefix string, route cplane.Route) (string, bool) {
