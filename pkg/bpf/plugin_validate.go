@@ -798,22 +798,9 @@ func checkROWrites(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
 	for iter.Next() {
 		i := iter.Index
 		in := *iter.Ins
-		if i > 0 {
-			if sym := in.Symbol(); sym != "" {
-				if _, ok := subprogs[sym]; ok {
-					regs = entries[sym]
-					mainBody = false
-				}
-			}
-		}
+		mainBody = roEnterSubprogram(i, in, subprogs, entries, &regs, mainBody)
 		if !mainBody {
-			if _, ok := targets[iter.Offset]; ok {
-				for r := range regs {
-					if regs[r].seeded {
-						regs[r] = roRegisterIdentity{}
-					}
-				}
-			}
+			roClearSeededAtTarget(iter.Offset, targets, &regs)
 		}
 		if v, bad := checkStoreInstruction(in, i, &regs, mainBody, roMaps); bad {
 			violations = append(violations, v)
@@ -827,6 +814,50 @@ func checkROWrites(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
 		return nil
 	}
 	return formatROViolations(spec.Name, violations)
+}
+
+// roEnterSubprogram applies a subprogram boundary to the scan state. The
+// first instruction is never a boundary, and only symbols that something
+// actually calls count (see knownSubprogNames), so a forged ELF symbol
+// mid-main cannot end the entry-body scan. Returns the updated mainBody.
+func roEnterSubprogram(
+	idx int,
+	in asm.Instruction,
+	subprogs map[string]struct{},
+	entries map[string][roRegisterCount]roRegisterIdentity,
+	regs *[roRegisterCount]roRegisterIdentity,
+	mainBody bool,
+) bool {
+	if idx == 0 {
+		return mainBody
+	}
+	sym := in.Symbol()
+	if sym == "" {
+		return mainBody
+	}
+	if _, ok := subprogs[sym]; !ok {
+		return mainBody
+	}
+	*regs = entries[sym]
+	return false
+}
+
+// roClearSeededAtTarget drops call-site-seeded identities once control
+// reaches a branch target inside a subprogram: a seed describes one
+// straight-line path into the subprogram, not the join of several paths.
+func roClearSeededAtTarget(
+	offset asm.RawInstructionOffset,
+	targets map[asm.RawInstructionOffset]struct{},
+	regs *[roRegisterCount]roRegisterIdentity,
+) {
+	if _, ok := targets[offset]; !ok {
+		return
+	}
+	for r := range regs {
+		if regs[r].seeded {
+			regs[r] = roRegisterIdentity{}
+		}
+	}
 }
 
 // checkExitProximity verifies every exit instruction in the main program
