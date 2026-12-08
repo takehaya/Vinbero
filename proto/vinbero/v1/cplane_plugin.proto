@@ -116,6 +116,26 @@ message PluginRoute {
   // SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) decoded from the
   // route's SRv6 service SID, absent when the route carries none.
   PluginSidStructure sid_structure = 19;
+  // Custom SRv6 Information Sub-Sub-TLVs (types 2-254) decoded from the
+  // route's SRv6 service SID (RFC 9252 Section 2).
+  repeated PluginPrefixSidSubSubTlv prefix_sid_sub_sub_tlvs = 20;
+  // BGP Large Communities (RFC 8092, attribute type 32) carried on the route.
+  repeated PluginLargeCommunity large_communities = 21;
+}
+
+// PluginPrefixSidSubSubTlv carries one custom SRv6 Information Sub-Sub-TLV
+// (type 2-254) inside an RFC 9252 Prefix-SID attribute.
+message PluginPrefixSidSubSubTlv {
+  uint32 type = 1;
+  bytes value = 2;
+}
+
+// PluginLargeCommunity carries one RFC 8092 BGP Large Community
+// (GlobalAdministrator:LocalDataPart1:LocalDataPart2).
+message PluginLargeCommunity {
+  uint32 global_admin = 1;
+  uint32 local_data1 = 2;
+  uint32 local_data2 = 3;
 }
 
 // PluginSidStructure describes the bit layout of an SRv6 SID (RFC 9252
@@ -328,6 +348,12 @@ message PluginAdvertisedRoute {
   // VRF's binding. An ipv6_unicast route belongs to no VRF, so naming one
   // there is refused.
   string vrf = 8;
+  // Custom SRv6 Information Sub-Sub-TLVs (types 2-254) to attach to the
+  // advertised service SID. Each type must be authorized by the plugin's scope.
+  repeated PluginPrefixSidSubSubTlv prefix_sid_sub_sub_tlvs = 9;
+  // BGP Large Communities (RFC 8092) to attach to the advertised route. Each
+  // global_admin must be authorized by the plugin's scope.
+  repeated PluginLargeCommunity large_communities = 10;
 }
 
 // PluginLocalSid is one local SID the plugin wants to exist.
@@ -430,6 +456,8 @@ message PluginGrants {
   repeated uint32 headend_v4_slots = 8;
   repeated uint32 headend_v6_slots = 9;
   repeated uint32 endpoint_slots = 10;
+  repeated uint32 prefix_sid_sub_sub_tlvs = 11;
+  repeated uint32 large_community_admins = 12;
 }
 
 message PluginForwardingHeadend {

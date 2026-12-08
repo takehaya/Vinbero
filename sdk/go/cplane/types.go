@@ -26,25 +26,47 @@ type Event struct {
 
 // Route owns its strings and bytes; they survive the host freeing its buffer.
 type Route struct {
-	Family            string
-	Withdraw          bool
-	Peer              string
-	PathID            uint32
-	EndpointBehavior  uint32
-	RD                string
-	Prefix            string
-	SRv6SID           string
-	NextHop           string
-	RouteTargets      []string
-	Color             uint32
-	MAC               string
-	IPAddr            string
-	EthernetTag       uint32
-	ESI               []byte
-	UnknownAttributes []UnknownAttribute
-	BGPPath           *BGPPath
-	Contexts          []string
-	SIDStructure      SIDStructure
+	Family              string
+	Withdraw            bool
+	Peer                string
+	PathID              uint32
+	EndpointBehavior    uint32
+	RD                  string
+	Prefix              string
+	SRv6SID             string
+	NextHop             string
+	RouteTargets        []string
+	Color               uint32
+	MAC                 string
+	IPAddr              string
+	EthernetTag         uint32
+	ESI                 []byte
+	UnknownAttributes   []UnknownAttribute
+	BGPPath             *BGPPath
+	Contexts            []string
+	SIDStructure        SIDStructure
+	PrefixSIDSubSubTLVs []PrefixSIDSubSubTLV
+	LargeCommunities    []LargeCommunity
+}
+
+// PrefixSIDSubSubTLV carries one custom SRv6 Information Sub-Sub-TLV
+// (type 2..254) inside an RFC 9252 BGP Prefix-SID attribute.
+type PrefixSIDSubSubTLV struct {
+	Type  uint8
+	Value []byte
+}
+
+// LargeCommunity carries one RFC 8092 BGP Large Community
+// (GlobalAdministrator:LocalDataPart1:LocalDataPart2).
+type LargeCommunity struct {
+	GlobalAdmin uint32
+	LocalData1  uint32
+	LocalData2  uint32
+}
+
+// String renders the canonical "GA:LD1:LD2" decimal form.
+func (c LargeCommunity) String() string {
+	return formatUint32(c.GlobalAdmin) + ":" + formatUint32(c.LocalData1) + ":" + formatUint32(c.LocalData2)
 }
 
 // SIDStructure describes the bit layout of an SRv6 SID (RFC 9252 §3.2.1.1).
@@ -78,6 +100,12 @@ const FeatureHeadendVRF uint64 = 4
 // LocalSIDAllocated and Route events. Client refuses to send a non-zero
 // LocalSID.ArgumentLen to a host without it.
 const FeatureLocalSIDArgument uint64 = 8
+
+// FeatureScopedBGPMetadata says the host honors scope-authorized custom
+// Prefix-SID Sub-Sub-TLVs (types 2..254) and BGP Large Communities (RFC 8092)
+// on AdvertisedRoute declarations and reports them on Route events. Client
+// refuses to send metadata fields to a host without it.
+const FeatureScopedBGPMetadata uint64 = 16
 
 // BGPPath owns its buffers. Attributes include their flags/type/length headers.
 // An encoding failure is explicit and may still leave a usable NLRI identity.
@@ -162,12 +190,14 @@ type HeadendEntry struct {
 // AdvertisedRoute names a VRF; the host derives RD and RT from its binding.
 // SRv6SID must be a SID allocated to this plugin by the host.
 type AdvertisedRoute struct {
-	Family           string
-	Prefix           string
-	SRv6SID          string
-	EndpointBehavior uint32
-	NextHop          string
-	VRF              string
+	Family              string
+	Prefix              string
+	SRv6SID             string
+	EndpointBehavior    uint32
+	NextHop             string
+	VRF                 string
+	PrefixSIDSubSubTLVs []PrefixSIDSubSubTLV
+	LargeCommunities    []LargeCommunity
 }
 
 // LocalSID names an allocation. Address stability holds within one daemon run;

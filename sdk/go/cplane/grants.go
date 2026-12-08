@@ -20,15 +20,17 @@ import (
 // An empty slice means nothing was granted on that axis, except Families,
 // where empty means every family.
 type Grants struct {
-	Capabilities    []string
-	Families        []string
-	Behaviors       []uint32
-	Locators        []string
-	VRFs            []string
-	HeadendPrefixes []netip.Prefix
-	HeadendV4Slots  []uint32
-	HeadendV6Slots  []uint32
-	EndpointSlots   []uint32
+	Capabilities         []string
+	Families             []string
+	Behaviors            []uint32
+	Locators             []string
+	VRFs                 []string
+	HeadendPrefixes      []netip.Prefix
+	HeadendV4Slots       []uint32
+	HeadendV6Slots       []uint32
+	EndpointSlots        []uint32
+	PrefixSIDSubSubTLVs  []uint32
+	LargeCommunityAdmins []uint32
 }
 
 // Capability names as the registration grants them.
@@ -78,7 +80,7 @@ func DecodeGrants(data []byte) (Grants, error) {
 			case 7:
 				prefixes = append(prefixes, value)
 			}
-		case 4, 8, 9, 10:
+		case 4, 8, 9, 10, 11, 12:
 			var target *[]uint32
 			switch d.Field {
 			case 4:
@@ -89,6 +91,10 @@ func DecodeGrants(data []byte) (Grants, error) {
 				target = &g.HeadendV6Slots
 			case 10:
 				target = &g.EndpointSlots
+			case 11:
+				target = &g.PrefixSIDSubSubTLVs
+			case 12:
+				target = &g.LargeCommunityAdmins
 			}
 			return appendUint32s(target, d)
 		}

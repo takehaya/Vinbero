@@ -69,9 +69,11 @@ type AdvertisedRoute struct {
 	SRv6SID string
 	// EndpointBehavior is the codepoint to advertise in the SID TLV. Zero
 	// leaves the family's default.
-	EndpointBehavior uint16
-	RouteTargets     []string
-	NextHop          string
+	EndpointBehavior    uint16
+	RouteTargets        []string
+	NextHop             string
+	PrefixSIDSubSubTLVs []bgp.PrefixSIDSubSubTLV
+	LargeCommunities    []bgp.LargeCommunity
 }
 
 // key identifies the route for leasing and for diffing one declaration
@@ -386,17 +388,23 @@ func (a *AdvertiseSet) canonicalize(r AdvertisedRoute) (AdvertisedRoute, error) 
 	switch r.Family {
 	case bgp.FamilyVPNv4, bgp.FamilyVPNv6:
 		err = v.ValidateVPNRoute(bgp.VPNRoute{
-			Family:           r.Family,
-			RD:               r.RD,
-			Prefix:           r.Prefix,
-			SRv6SID:          r.SRv6SID,
-			RTs:              r.RouteTargets,
-			NextHop:          r.NextHop,
-			EndpointBehavior: r.EndpointBehavior,
-			SIDStructure:     r.SIDStructure,
+			Family:              r.Family,
+			RD:                  r.RD,
+			Prefix:              r.Prefix,
+			SRv6SID:             r.SRv6SID,
+			RTs:                 r.RouteTargets,
+			NextHop:             r.NextHop,
+			EndpointBehavior:    r.EndpointBehavior,
+			SIDStructure:        r.SIDStructure,
+			PrefixSIDSubSubTLVs: r.PrefixSIDSubSubTLVs,
+			LargeCommunities:    r.LargeCommunities,
 		})
 	case bgp.FamilyIPv6Unicast:
-		err = v.ValidateUnicastRoute(bgp.UnicastRoute{Prefix: r.Prefix, NextHop: r.NextHop})
+		err = v.ValidateUnicastRoute(bgp.UnicastRoute{
+			Prefix:           r.Prefix,
+			NextHop:          r.NextHop,
+			LargeCommunities: r.LargeCommunities,
+		})
 	}
 	if err != nil {
 		return r, fmt.Errorf("advertise: %s %s cannot be originated: %w", r.Family, r.Prefix, err)
@@ -410,19 +418,22 @@ func (a *AdvertiseSet) originate(ctx context.Context, adv Advertiser, r Advertis
 	switch r.Family {
 	case bgp.FamilyVPNv4, bgp.FamilyVPNv6:
 		return adv.Advertise(ctx, bgp.VPNRoute{
-			Family:           r.Family,
-			RD:               r.RD,
-			Prefix:           r.Prefix,
-			SRv6SID:          r.SRv6SID,
-			RTs:              r.RouteTargets,
-			NextHop:          r.NextHop,
-			EndpointBehavior: r.EndpointBehavior,
-			SIDStructure:     r.SIDStructure,
+			Family:              r.Family,
+			RD:                  r.RD,
+			Prefix:              r.Prefix,
+			SRv6SID:             r.SRv6SID,
+			RTs:                 r.RouteTargets,
+			NextHop:             r.NextHop,
+			EndpointBehavior:    r.EndpointBehavior,
+			SIDStructure:        r.SIDStructure,
+			PrefixSIDSubSubTLVs: r.PrefixSIDSubSubTLVs,
+			LargeCommunities:    r.LargeCommunities,
 		})
 	case bgp.FamilyIPv6Unicast:
 		return adv.AdvertiseUnicast(ctx, bgp.UnicastRoute{
-			Prefix:  r.Prefix,
-			NextHop: r.NextHop,
+			Prefix:           r.Prefix,
+			NextHop:          r.NextHop,
+			LargeCommunities: r.LargeCommunities,
 		})
 	default:
 		return fmt.Errorf("family %s cannot be originated by a plugin", r.Family)
@@ -449,7 +460,11 @@ func normalizeAdvertisedVPN(r *AdvertisedRoute) error {
 		return fmt.Errorf("advertise: %s %s declares endpoint behavior %d but no SRv6 SID to carry it",
 			r.Family, r.Prefix, r.EndpointBehavior)
 	}
-	return nil
+	if len(r.PrefixSIDSubSubTLVs) > 0 && r.SRv6SID == "" {
+		return fmt.Errorf("advertise: %s %s declares Prefix-SID Sub-Sub-TLVs but no SRv6 SID to carry them",
+			r.Family, r.Prefix)
+	}
+	return validateAdvertisedMetadata(r)
 }
 
 func normalizeAdvertisedIPv6Unicast(r AdvertisedRoute) error {
@@ -460,6 +475,10 @@ func normalizeAdvertisedIPv6Unicast(r AdvertisedRoute) error {
 	if r.EndpointBehavior != 0 {
 		return fmt.Errorf("advertise: %s %s carries no SID TLV, so endpoint behavior %d cannot be advertised with it",
 			r.Family, r.Prefix, r.EndpointBehavior)
+	}
+	if len(r.PrefixSIDSubSubTLVs) > 0 {
+		return fmt.Errorf("advertise: %s %s carries no SID TLV, so Prefix-SID Sub-Sub-TLVs cannot be advertised with it",
+			r.Family, r.Prefix)
 	}
 	if r.RD != "" {
 		return fmt.Errorf("advertise: %s %s is not a VPN route, so it cannot carry route distinguisher %q",
@@ -472,6 +491,37 @@ func normalizeAdvertisedIPv6Unicast(r AdvertisedRoute) error {
 	if len(r.RouteTargets) > 0 {
 		return fmt.Errorf("advertise: %s %s is not a VPN route, so it cannot carry route targets",
 			r.Family, r.Prefix)
+	}
+	return validateAdvertisedMetadata(&r)
+}
+
+func validateAdvertisedMetadata(r *AdvertisedRoute) error {
+	if len(r.PrefixSIDSubSubTLVs) > bgp.MaxPrefixSIDSubSubTLVs {
+		return fmt.Errorf("advertise: %s %s declares %d Prefix-SID Sub-Sub-TLVs, limit %d",
+			r.Family, r.Prefix, len(r.PrefixSIDSubSubTLVs), bgp.MaxPrefixSIDSubSubTLVs)
+	}
+	seenSub := make(map[uint8]struct{}, len(r.PrefixSIDSubSubTLVs))
+	for _, sub := range r.PrefixSIDSubSubTLVs {
+		if err := bgp.ValidatePrefixSIDSubSubTLV(sub); err != nil {
+			return fmt.Errorf("advertise: %s %s: %w", r.Family, r.Prefix, err)
+		}
+		if _, dup := seenSub[sub.Type]; dup {
+			return fmt.Errorf("advertise: %s %s declares duplicate Prefix-SID Sub-Sub-TLV type %d",
+				r.Family, r.Prefix, sub.Type)
+		}
+		seenSub[sub.Type] = struct{}{}
+	}
+	if len(r.LargeCommunities) > bgp.MaxLargeCommunities {
+		return fmt.Errorf("advertise: %s %s declares %d large communities, limit %d",
+			r.Family, r.Prefix, len(r.LargeCommunities), bgp.MaxLargeCommunities)
+	}
+	seenLC := make(map[bgp.LargeCommunity]struct{}, len(r.LargeCommunities))
+	for _, lc := range r.LargeCommunities {
+		if _, dup := seenLC[lc]; dup {
+			return fmt.Errorf("advertise: %s %s declares duplicate large community %s",
+				r.Family, r.Prefix, lc)
+		}
+		seenLC[lc] = struct{}{}
 	}
 	return nil
 }
@@ -619,6 +669,22 @@ func DecodeAdvertisedRoute(in *v1.PluginAdvertisedRoute) (AdvertisedRoute, error
 		SRv6SID:          in.GetSrv6Sid(),
 		EndpointBehavior: uint16(in.GetEndpointBehavior()),
 		NextHop:          in.GetNextHop(),
+	}
+	for _, rawSub := range in.GetPrefixSidSubSubTlvs() {
+		if rawSub.GetType() > 0xFF {
+			return AdvertisedRoute{}, fmt.Errorf("advertise: Prefix-SID Sub-Sub-TLV type %d does not fit 8 bits", rawSub.GetType())
+		}
+		out.PrefixSIDSubSubTLVs = append(out.PrefixSIDSubSubTLVs, bgp.PrefixSIDSubSubTLV{
+			Type:  uint8(rawSub.GetType()),
+			Value: append([]byte(nil), rawSub.GetValue()...),
+		})
+	}
+	for _, rawLC := range in.GetLargeCommunities() {
+		out.LargeCommunities = append(out.LargeCommunities, bgp.LargeCommunity{
+			GlobalAdmin: rawLC.GetGlobalAdmin(),
+			LocalData1:  rawLC.GetLocalData1(),
+			LocalData2:  rawLC.GetLocalData2(),
+		})
 	}
 	return normalizeAdvertised(out)
 }

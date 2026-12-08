@@ -117,8 +117,9 @@ func pathToRouteEventWithMetadata(p *apiutil.Path, bestKnown bool) (bgp.RouteEve
 		ev.VPN = decodeVPNRoute(p, fam)
 	case bgp.FamilyIPv6Unicast:
 		ev.Unicast = &bgp.UnicastRoute{
-			Prefix:  nlriString(p.Nlri),
-			NextHop: decodeNextHop(p.Attrs),
+			Prefix:           nlriString(p.Nlri),
+			NextHop:          decodeNextHop(p.Attrs),
+			LargeCommunities: decodeLargeCommunities(p.Attrs),
 		}
 	case bgp.FamilySRPolicyIPv6:
 		ev.SRPolicy = decodeSRPolicy(p)
@@ -131,8 +132,11 @@ func pathToRouteEventWithMetadata(p *apiutil.Path, bestKnown bool) (bgp.RouteEve
 	if fam == bgp.FamilyEVPN {
 		tlvType = gobgppkt.TLVTypeSRv6L2Service
 	}
-	ev.EndpointBehavior = decodeEndpointBehavior(p.Attrs, vpnLabel(p), tlvType)
+	label := vpnLabel(p)
+	ev.EndpointBehavior = decodeEndpointBehavior(p.Attrs, label, tlvType)
 	ev.UnknownAttrs = decodeUnknownAttrs(p.Attrs)
+	ev.PrefixSIDSubSubTLVs = decodePrefixSIDSubSubTLVs(p.Attrs, label, tlvType)
+	ev.LargeCommunities = decodeLargeCommunities(p.Attrs)
 	return ev, true
 }
 

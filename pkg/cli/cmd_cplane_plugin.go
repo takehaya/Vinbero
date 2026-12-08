@@ -80,6 +80,14 @@ func cplaneSubcommand() *cli.Command {
 						Name:  "endpoint-slot",
 						Usage: "Endpoint PROG_ARRAY slot this plugin's data-plane half occupies (repeatable, 32-63)",
 					},
+					&cli.UintSliceFlag{
+						Name:  "prefix-sid-sub-sub-tlv",
+						Usage: "Custom SRv6 Prefix-SID Information Sub-Sub-TLV type this plugin may attach (repeatable, 2-254)",
+					},
+					&cli.UintSliceFlag{
+						Name:  "large-community-admin",
+						Usage: "RFC 8092 BGP Large Community 4-octet Global Administrator ASN this plugin may originate (repeatable)",
+					},
 					&cli.UintFlag{
 						Name: "tick-ms",
 						Usage: "Drive the plugin's periodic callback every N milliseconds; " +
@@ -120,15 +128,7 @@ func cplaneSubcommand() *cli.Command {
 					if err != nil {
 						return err
 					}
-					headendV4Slots, err := uintSliceToUint32("headend-v4-slot", c.UintSlice("headend-v4-slot"))
-					if err != nil {
-						return err
-					}
-					headendV6Slots, err := uintSliceToUint32("headend-v6-slot", c.UintSlice("headend-v6-slot"))
-					if err != nil {
-						return err
-					}
-					endpointSlots, err := uintSliceToUint32("endpoint-slot", c.UintSlice("endpoint-slot"))
+					scope, err := buildRegisterScope(c)
 					if err != nil {
 						return err
 					}
@@ -159,14 +159,7 @@ func cplaneSubcommand() *cli.Command {
 							EndpointBehaviors: behaviors,
 							Capabilities:      c.StringSlice("capability"),
 							TickIntervalMs:    tickMs,
-							Scope: &v1.CplanePluginScope{
-								Locators:        c.StringSlice("locator"),
-								Vrfs:            c.StringSlice("vrf"),
-								HeadendPrefixes: c.StringSlice("headend-prefix"),
-								HeadendV4Slots:  headendV4Slots,
-								HeadendV6Slots:  headendV6Slots,
-								EndpointSlots:   endpointSlots,
-							},
+							Scope:             scope,
 						}))
 					if err != nil {
 						return err
@@ -269,14 +262,51 @@ func cplaneSubcommand() *cli.Command {
 	}
 }
 
+func hasCplaneScope(s *v1.CplanePluginScope) bool {
+	return len(s.GetLocators()) > 0 || len(s.GetVrfs()) > 0 || len(s.GetHeadendPrefixes()) > 0 ||
+		len(s.GetHeadendV4Slots()) > 0 || len(s.GetHeadendV6Slots()) > 0 || len(s.GetEndpointSlots()) > 0 ||
+		len(s.GetPrefixSidSubSubTlvs()) > 0 || len(s.GetLargeCommunityAdmins()) > 0
+}
+
+func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
+	headendV4Slots, err := uintSliceToUint32("headend-v4-slot", c.UintSlice("headend-v4-slot"))
+	if err != nil {
+		return nil, err
+	}
+	headendV6Slots, err := uintSliceToUint32("headend-v6-slot", c.UintSlice("headend-v6-slot"))
+	if err != nil {
+		return nil, err
+	}
+	endpointSlots, err := uintSliceToUint32("endpoint-slot", c.UintSlice("endpoint-slot"))
+	if err != nil {
+		return nil, err
+	}
+	subSubTLVs, err := uintSliceToUint32("prefix-sid-sub-sub-tlv", c.UintSlice("prefix-sid-sub-sub-tlv"))
+	if err != nil {
+		return nil, err
+	}
+	lcAdmins, err := uintSliceToUint32("large-community-admin", c.UintSlice("large-community-admin"))
+	if err != nil {
+		return nil, err
+	}
+	return &v1.CplanePluginScope{
+		Locators:             c.StringSlice("locator"),
+		Vrfs:                 c.StringSlice("vrf"),
+		HeadendPrefixes:      c.StringSlice("headend-prefix"),
+		HeadendV4Slots:       headendV4Slots,
+		HeadendV6Slots:       headendV6Slots,
+		EndpointSlots:        endpointSlots,
+		PrefixSidSubSubTlvs:  subSubTLVs,
+		LargeCommunityAdmins: lcAdmins,
+	}, nil
+}
+
 // printCplaneScopes reports what each plugin may name, for the plugins
 // that may name anything.
 func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 	var scoped []*v1.CplanePluginStat
 	for _, p := range plugins {
-		s := p.GetScope()
-		if len(s.GetLocators()) > 0 || len(s.GetVrfs()) > 0 || len(s.GetHeadendPrefixes()) > 0 ||
-			len(s.GetHeadendV4Slots()) > 0 || len(s.GetHeadendV6Slots()) > 0 || len(s.GetEndpointSlots()) > 0 {
+		if hasCplaneScope(p.GetScope()) {
 			scoped = append(scoped, p)
 		}
 	}
@@ -286,19 +316,21 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 	fmt.Println()
 	fmt.Println("Scopes:")
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS"); err != nil {
+	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS"); err != nil {
 		return err
 	}
 	for _, p := range scoped {
 		s := p.GetScope()
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			p.GetName(),
 			joinOrDash(s.GetLocators()),
 			joinOrDash(s.GetVrfs()),
 			joinOrDash(s.GetHeadendPrefixes()),
 			joinOrDash(formatSlots(s.GetHeadendV4Slots())),
 			joinOrDash(formatSlots(s.GetHeadendV6Slots())),
-			joinOrDash(formatSlots(s.GetEndpointSlots()))); err != nil {
+			joinOrDash(formatSlots(s.GetEndpointSlots())),
+			joinOrDash(formatSlots(s.GetPrefixSidSubSubTlvs())),
+			joinOrDash(formatSlots(s.GetLargeCommunityAdmins()))); err != nil {
 			return err
 		}
 	}

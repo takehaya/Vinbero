@@ -110,4 +110,6 @@ func ownRegistrationAuthority(reg *Registration) {
 	reg.Scope.HeadendV4Slots = slices.Clone(reg.Scope.HeadendV4Slots)
 	reg.Scope.HeadendV6Slots = slices.Clone(reg.Scope.HeadendV6Slots)
 	reg.Scope.EndpointSlots = slices.Clone(reg.Scope.EndpointSlots)
+	reg.Scope.PrefixSIDSubSubTLVs = slices.Clone(reg.Scope.PrefixSIDSubSubTLVs)
+	reg.Scope.LargeCommunityAdmins = slices.Clone(reg.Scope.LargeCommunityAdmins)
 }
