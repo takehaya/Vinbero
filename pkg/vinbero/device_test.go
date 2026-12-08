@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/cilium/ebpf/link"
@@ -429,4 +430,60 @@ func (f *failingOps) attachXDP(ifindex int, flags link.XDPAttachFlags) (link.Lin
 		return nil, errors.New("EOPNOTSUPP")
 	}
 	return f.fakeLinkOps.attachXDP(ifindex, flags)
+}
+
+// Attaches and detaches made at once all reach the state file: each call
+// returns once its record is written, though they wait for the write after
+// letting go of devMu.
+func TestAttachDetachDevice_Concurrent(t *testing.T) {
+	const n = 16
+	names := make([]string, n)
+	for i := range names {
+		names[i] = fmt.Sprintf("veth%d", i)
+	}
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	v := newTestVinbero(t, newFakeLinkOps(names...), statePath)
+	saved := func() []string {
+		m, err := netresource.NewResourceManager(statePath, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, d := range m.ListDevices() {
+			got = append(got, d.Name)
+		}
+		slices.Sort(got)
+		return got
+	}
+	each := func(fn func(name string)) {
+		var wg sync.WaitGroup
+		for _, name := range names {
+			wg.Go(func() { fn(name) })
+		}
+		wg.Wait()
+	}
+	each(func(name string) {
+		if _, err := v.AttachDevice(name, ""); err != nil {
+			t.Error(err)
+			return
+		}
+		if !slices.Contains(saved(), name) {
+			t.Errorf("AttachDevice %s returned before the state file held it", name)
+		}
+	})
+	if got := saved(); len(got) != n {
+		t.Fatalf("state file holds %v, want all %d devices", got, n)
+	}
+	each(func(name string) {
+		if err := v.DetachDevice(name); err != nil {
+			t.Error(err)
+			return
+		}
+		if slices.Contains(saved(), name) {
+			t.Errorf("DetachDevice %s returned before the state file dropped it", name)
+		}
+	})
+	if got := saved(); len(got) != 0 {
+		t.Errorf("state file holds %v after every detach", got)
+	}
 }

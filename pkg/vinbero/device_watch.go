@@ -169,10 +169,12 @@ func (v *Vinbero) sweepLinks(h *netlink.Handle) {
 // stays.
 func (v *Vinbero) linkDeleted(name string, ifindex int) {
 	v.devMu.Lock()
-	defer v.devMu.Unlock()
+	saved := func() {}
 	if a, ok := v.attached[name]; ok && a.Ifindex == ifindex {
-		v.forgetLocked([]*deviceAttachment{a}, "interface was deleted")
+		saved = v.forgetLocked([]*deviceAttachment{a}, "interface was deleted")
 	}
+	v.devMu.Unlock()
+	saved()
 }
 
 // pruneHeadendL2 removes the headend_l2 entries of interfaces that are not
@@ -220,19 +222,22 @@ func (v *Vinbero) deleteHeadendL2(match func(ifindex uint32) bool) {
 // made after the dump.
 func (v *Vinbero) pruneDevices(present map[string]int) {
 	v.devMu.Lock()
-	defer v.devMu.Unlock()
 	var gone []*deviceAttachment
 	for _, a := range v.attached {
 		if idx, ok := present[a.Name]; (!ok || idx != a.Ifindex) && !v.alive(a) {
 			gone = append(gone, a)
 		}
 	}
-	v.forgetLocked(gone, "interface is gone")
+	saved := v.forgetLocked(gone, "interface is gone")
+	v.devMu.Unlock()
+	saved()
 }
 
 // forgetLocked drops stale attachments and removes the runtime ones from
-// the state file. Caller holds v.devMu.
-func (v *Vinbero) forgetLocked(as []*deviceAttachment, why string) {
+// the state file. Caller holds v.devMu and calls saved after letting go of
+// it, so the write is shared with the attaches and detaches made meanwhile
+// (a pod's veth that goes with its network namespace lands here).
+func (v *Vinbero) forgetLocked(as []*deviceAttachment, why string) (saved func()) {
 	var names []string
 	for _, a := range as {
 		if !a.Config {
@@ -240,8 +245,12 @@ func (v *Vinbero) forgetLocked(as []*deviceAttachment, why string) {
 		}
 		v.dropLocked(a, why)
 	}
-	if len(names) > 0 && v.resMgr != nil {
-		if err := v.resMgr.RemoveDevices(names...); err != nil {
+	if len(names) == 0 || v.resMgr == nil {
+		return func() {}
+	}
+	wait := v.resMgr.RemoveDevicesLater(names...)
+	return func() {
+		if err := wait(); err != nil {
 			v.logger.Warn("persist state after dropping vanished devices", zap.Error(err))
 		}
 	}

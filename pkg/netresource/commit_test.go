@@ -228,3 +228,25 @@ func TestGroupCommitDoesNotWriteARevertedRecord(t *testing.T) {
 		t.Error("the refused binding is on disk")
 	}
 }
+
+// A save that changes nothing still writes the changes made before it that
+// are not on disk yet (here one whose saver has not waited): it must not
+// report a state that is not durable.
+func TestUnchangedSaveWritesEarlierChanges(t *testing.T) {
+	for name, save := range map[string]func(*ResourceManager) error{
+		"reverting": func(m *ResourceManager) error { return m.SaveRuntimeVrfBindings(nil) },
+		"keeping":   func(m *ResourceManager) error { return m.DropRuntimeVrfPolicy() },
+		"devices":   func(m *ResourceManager) error { return m.RemoveDevicesLater("absent")() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newCommitManager(t)
+			_ = m.AddDeviceLater("vb0", "generic") // staged, not waited for
+			if err := save(m); err != nil {
+				t.Fatal(err)
+			}
+			if got := savedDevices(t, m); !slices.Contains(got, "vb0") {
+				t.Errorf("an unchanged save returned with an earlier change off disk (file holds %v)", got)
+			}
+		})
+	}
+}

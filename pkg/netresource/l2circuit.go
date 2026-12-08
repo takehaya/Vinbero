@@ -77,30 +77,11 @@ func (m *ResourceManager) L2Circuits() []ManagedL2Circuit {
 // write failed.
 func (m *ResourceManager) SaveL2Circuits(circuits []ManagedL2Circuit) error {
 	c := cloneL2Circuits(circuits)
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-	m.mu.Lock()
-	prev := m.state.RuntimeL2Circuits
-	if reflect.DeepEqual(prev, c) && !m.fileBehind.Load() {
-		m.mu.Unlock()
-		return nil
-	}
-	m.state.RuntimeL2Circuits = c
-	data, gen, err := m.marshalLocked()
-	m.mu.Unlock()
-	if err == nil {
-		err = writeStateFile(m.statePath, data)
-	}
-	if err != nil {
-		m.fileBehind.Store(true)
-		m.mu.Lock()
-		m.state.RuntimeL2Circuits = prev
-		m.mu.Unlock()
-		return fmt.Errorf("persist state after updating L2 circuits: %w", err)
-	}
-	m.fileBehind.Store(false)
-	m.noted(gen)
-	return nil
+	return m.saveSwapped(func(s *ManagedState) (func(), bool) {
+		prev := s.RuntimeL2Circuits
+		s.RuntimeL2Circuits = c
+		return func() { s.RuntimeL2Circuits = prev }, !reflect.DeepEqual(prev, c)
+	}, "L2 circuits")
 }
 
 // DropL2Circuits records the L2 headend circuits and writes the state file,

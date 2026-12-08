@@ -2,6 +2,7 @@ package netresource
 
 import (
 	"encoding/json"
+	"fmt"
 	"sync"
 )
 
@@ -71,7 +72,9 @@ func (m *ResourceManager) Synced() func() error {
 // waitDurable returns nil once a snapshot numbered g or above is durable. It
 // returns the error of a write that held change g and failed, if that write
 // began after the call: a caller that comes after a failure has a write of
-// its own tried. When nobody writes, the caller writes.
+// its own tried. When nobody writes, the caller writes. A waiter that wakes
+// only after a later write succeeded returns nil even though a write that
+// held its change failed: the change is on disk now.
 func (m *ResourceManager) waitDurable(g uint64) error {
 	c := &m.commit
 	c.mu.Lock()
@@ -143,4 +146,51 @@ func (c *committer) noteLocked(gen uint64, err error) {
 		c.durable = gen
 	}
 	c.cond.Broadcast()
+}
+
+// saveSwapped is the write of the savers that put the previous record back
+// when the write fails (bindings, L2 circuits, locators, Ethernet Segments,
+// the VRF policy). swap sets the record in the state, under mu, and returns
+// the undo and whether the record changed. writeMu is held from the swap to
+// the undo, so no other write puts a refused record on disk; a successful
+// write counts as a durable snapshot for the group commit. An unchanged
+// record is not written again unless an earlier write failed, but the call
+// still waits for the changes made so far (Synced), after letting go of
+// writeMu: the record may have been changed by a keeping save (a Drop)
+// whose write is still in flight.
+func (m *ResourceManager) saveSwapped(swap func(*ManagedState) (undo func(), changed bool), what string) error {
+	synced, err := m.writeSwapped(swap, what)
+	if synced != nil {
+		return synced()
+	}
+	return err
+}
+
+// writeSwapped is saveSwapped under writeMu. It returns the wait for the
+// changes made so far when it had nothing to write.
+func (m *ResourceManager) writeSwapped(swap func(*ManagedState) (undo func(), changed bool), what string) (func() error, error) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.mu.Lock()
+	undo, changed := swap(m.state)
+	if !changed && !m.fileBehind.Load() {
+		undo()
+		m.mu.Unlock()
+		return m.Synced(), nil
+	}
+	data, gen, err := m.marshalLocked()
+	m.mu.Unlock()
+	if err == nil {
+		err = writeStateFile(m.statePath, data)
+	}
+	if err != nil {
+		m.fileBehind.Store(true)
+		m.mu.Lock()
+		undo()
+		m.mu.Unlock()
+		return nil, fmt.Errorf("persist state after updating %s: %w", what, err)
+	}
+	m.fileBehind.Store(false)
+	m.noted(gen)
+	return nil, nil
 }

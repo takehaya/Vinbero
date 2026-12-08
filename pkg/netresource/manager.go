@@ -272,28 +272,10 @@ func (m *ResourceManager) SaveRuntimeVrfBindings(bindings []ManagedVrfBinding) e
 	if len(c) == 0 {
 		c = nil
 	}
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-	m.mu.Lock()
-	prev := m.state.RuntimeVrfBindings
-	if ((len(prev) == 0 && c == nil) || reflect.DeepEqual(prev, c)) && !m.fileBehind.Load() {
-		m.mu.Unlock()
-		return nil
-	}
-	m.state.RuntimeVrfBindings = c
-	data, gen, err := m.marshalLocked()
-	m.mu.Unlock()
-	if err == nil {
-		err = writeStateFile(m.statePath, data)
-	}
-	if err != nil {
-		m.fileBehind.Store(true)
-		m.mu.Lock()
-		m.state.RuntimeVrfBindings = prev
-		m.mu.Unlock()
-		return fmt.Errorf("persist state after updating VRF bindings: %w", err)
-	}
-	m.fileBehind.Store(false)
-	m.noted(gen)
-	return nil
+	return m.saveSwapped(func(s *ManagedState) (func(), bool) {
+		prev := s.RuntimeVrfBindings
+		s.RuntimeVrfBindings = c
+		changed := (len(prev) != 0 || c != nil) && !reflect.DeepEqual(prev, c)
+		return func() { s.RuntimeVrfBindings = prev }, changed
+	}, "VRF bindings")
 }
