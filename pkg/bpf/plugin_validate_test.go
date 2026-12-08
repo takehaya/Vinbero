@@ -1419,3 +1419,54 @@ func TestValidatePluginROWrites_MapLookupOnROMapIsAllowed(t *testing.T) {
 		t.Fatalf("reading a shared RO map was rejected: %v", err)
 	}
 }
+
+// An empty (or nil) roMaps set makes the asm-level RO check a no-op even
+// when the program plainly writes a map that is RO in production. This is
+// the documented back-compat path for callers that have no shared-map
+// context; ValidatePluginProgram guards it with a nil check, but callers
+// that hand checkROWrites a non-nil empty set rely on the same early
+// return.
+func TestCheckROWrites_EmptyROSetIsNoOp(t *testing.T) {
+	lead := asm.Instructions{
+		asm.LoadMapPtr(asm.R1, 0).WithReference("sid_function_map"),
+		asm.StoreImm(asm.R1, 0, 99, asm.Word),
+	}
+	prog := roSpec("empty_ro", lead)
+	for _, tc := range []struct {
+		name  string
+		roMap map[string]struct{}
+	}{
+		{"nil", nil},
+		{"empty", map[string]struct{}{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkROWrites(prog, tc.roMap); err != nil {
+				t.Fatalf("empty roMaps must skip the RO check, got: %v", err)
+			}
+		})
+	}
+}
+
+// A map identity seeded from a subprogram call site must not survive to a
+// branch target inside that subprogram. Without clearing the seed at the
+// join, a store through the still-seeded argument would be attributed to
+// the caller's map; the validator deliberately drops seed-derived
+// identities at branch targets, so the store stays unresolved and is
+// skipped inside a subprogram (only the entry body fails closed on an
+// unresolved store).
+func TestValidatePluginROWrites_BranchTargetClearsSeededSubprogramArg(t *testing.T) {
+	main := lookupAndCall("sid_function_map", "store_value", "branch_seed_lookup_done")
+	main = append(main, callToSymbol(SymTailcallEpilogue), asm.Return())
+	sub := asm.Instructions{
+		asm.StoreImm(asm.RFP, -4, 0, asm.Word).WithSymbol("store_value"),
+		asm.JEq.Imm(asm.R7, 0, "store_value_join"),
+		asm.Mov.Reg(asm.R1, asm.R1),
+		asm.StoreImm(asm.R1, 0, 1, asm.Word).WithSymbol("store_value_join"),
+		asm.Return(),
+	}
+	prog := buildSpec("branch_target_clears_seed", ebpf.XDP, append(main, sub...))
+
+	if err := ValidatePluginProgram(prog, roSet()); err != nil {
+		t.Fatalf("a call-site seed must be cleared at a branch target inside the subprogram, got: %v", err)
+	}
+}
