@@ -236,11 +236,13 @@ func pluginLoadError(err error) *connect.Error {
 }
 
 // isVerifierRefusal reports whether err is the kernel refusing a program or
-// its BTF as invalid. That is EINVAL, E2BIG (too large or too deep), or any
-// other errno with a log that says why, such as EACCES for a forbidden access
-// or EBUSY for a second arena. When the log shows a bad CO-RE relocation or an
-// unknown kfunc, cilium/ebpf puts its own error in place of the errno, which
-// counts too. Errnos about the loader's memory, log buffer, signals or
+// its BTF as invalid. That is E2BIG (too many instructions, too large or too
+// deep), or any other errno with a log that says why, such as EINVAL for an
+// unknown helper, EACCES for a forbidden access or EBUSY for a second arena.
+// An EINVAL without a reason is not enough: the kernel also returns it when
+// allocating the program fails. When the log shows a bad CO-RE relocation or
+// an unknown kfunc, cilium/ebpf puts its own error in place of the errno,
+// which counts too. Errnos about the loader's memory, log buffer, signals or
 // privileges never count: their log is a partial trace, not a reason.
 func isVerifierRefusal(err error) bool {
 	var ve *ebpf.VerifierError
@@ -252,7 +254,7 @@ func isVerifierRefusal(err error) bool {
 		return true
 	}
 	switch errno {
-	case unix.EINVAL, unix.E2BIG:
+	case unix.E2BIG:
 		return true
 	case unix.ENOMEM, unix.ENOSPC, unix.EAGAIN, unix.EINTR, unix.EPERM, unix.EFAULT:
 		return false

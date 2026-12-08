@@ -24,8 +24,8 @@ func TestPluginLoadErrorCode(t *testing.T) {
 		want connect.Code
 	}{
 		{"verifier refuses an access", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{"write into map forbidden"}}, connect.CodeInvalidArgument},
-		{"verifier refuses the program", &ebpf.VerifierError{Cause: unix.EINVAL}, connect.CodeInvalidArgument},
-		{"program too large", &ebpf.VerifierError{Cause: unix.E2BIG}, connect.CodeInvalidArgument},
+		{"verifier refuses the program", &ebpf.VerifierError{Cause: unix.EINVAL, Log: []string{"invalid func unknown#999"}}, connect.CodeInvalidArgument},
+		{"too many instructions", &ebpf.VerifierError{Cause: unix.E2BIG}, connect.CodeInvalidArgument},
 		{"wrapped refusal", fmt.Errorf("program plugin: %w", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{"R0 !read_ok"}}), connect.CodeInvalidArgument},
 		// cilium/ebpf's own causes, which replace the errno.
 		{"bad CO-RE relocation", &ebpf.VerifierError{Cause: errors.New("bad CO-RE relocation"), Log: []string{"invalid func unknown#195896080"}}, connect.CodeInvalidArgument},
@@ -33,6 +33,7 @@ func TestPluginLoadErrorCode(t *testing.T) {
 		{"unsupported feature", &ebpf.VerifierError{Cause: errENOTSUPP, Log: []string{"func bpf_get_func_ip#173 not supported for program type 6"}}, connect.CodeInvalidArgument},
 		// A program that passes verification leaves only the stats line.
 		{"security module denial before the verifier", &ebpf.VerifierError{Cause: unix.EACCES}, connect.CodeInternal},
+		{"program allocation failed", &ebpf.VerifierError{Cause: unix.EINVAL}, connect.CodeInternal},
 		{"security module denial of the fd", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{verifierStats}}, connect.CodeInternal},
 		{"JIT failure", &ebpf.VerifierError{Cause: errENOTSUPP, Log: []string{verifierStats}}, connect.CodeInternal},
 		{"denial after a global function passed", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{"Func#1 ('global_fn') is safe for any args that match its prototype", verifierStats}}, connect.CodeInternal},
