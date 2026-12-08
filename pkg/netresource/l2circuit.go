@@ -95,7 +95,8 @@ func (m *ResourceManager) DropL2Circuits(circuits []ManagedL2Circuit) error {
 	m.state.RuntimeL2Circuits = c
 	m.mu.Unlock()
 	if same {
-		return nil
+		// Nothing to write, but an earlier change may still be on its way.
+		return m.Synced()()
 	}
 	if err := m.persist(); err != nil {
 		return fmt.Errorf("persist state after updating L2 circuits: %w", err)

@@ -1191,22 +1191,39 @@ type Programmer interface {
 // (MarkRuntimeAC), removed and the state saved once the data plane no longer
 // has it, so a failed map write removes nothing.
 func (m *Manager) Reconcile(resolve func(string) (uint32, error), prog Programmer) error {
-	snaps, pol := m.reconcileSnapshot()
-	mapping, gone, err := m.resolveACs(snaps, resolve)
+	saved, err := m.ReconcileLater(resolve, prog)
 	if err != nil {
 		return err
 	}
-	enabled := pol.DefaultDeny || keepsAnAC(snaps, gone)
-	if err := prog.SetIngressVrf(mapping); err != nil {
-		return err
-	}
-	if err := prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction); err != nil {
-		return err
-	}
-	if len(gone) > 0 {
-		m.dropGoneACs(gone)
+	if err := saved(); err != nil {
+		m.logger.Warn("VRF state not saved; the next successful save writes it, a restart before that loses the change", zap.Error(err))
 	}
 	return nil
+}
+
+// ReconcileLater is Reconcile for a caller that holds a lock: the removal of
+// ACs gone with their interface is recorded with the store (SaveLater), and
+// the wait for its write is returned instead of done. A caller that saves
+// after it need not call the wait: its own save comes later, so its write
+// holds the removal too.
+func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Programmer) (saved func() error, err error) {
+	done := func() error { return nil }
+	snaps, pol := m.reconcileSnapshot()
+	mapping, gone, err := m.resolveACs(snaps, resolve)
+	if err != nil {
+		return done, err
+	}
+	enabled := pol.DefaultDeny || keepsAnAC(snaps, gone)
+	if err := prog.SetIngressVrf(mapping); err != nil {
+		return done, err
+	}
+	if err := prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction); err != nil {
+		return done, err
+	}
+	if len(gone) > 0 && m.dropGoneACs(gone) {
+		return m.SaveLater(), nil
+	}
+	return done, nil
 }
 
 // keepsAnAC reports whether a VRF of the snapshot has an AC that is not in
@@ -1302,12 +1319,11 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 	return mapping, gone, nil
 }
 
-// dropGoneACs removes the ACs that went with their interface and saves the
-// state. An AC that changed since the snapshot (removed, or marked to stay)
-// is left alone.
-func (m *Manager) dropGoneACs(gone []runtimeACKey) {
+// dropGoneACs removes the ACs that went with their interface and reports
+// whether it removed any; the caller saves. An AC that changed since the
+// snapshot (removed, or marked to stay) is left alone.
+func (m *Manager) dropGoneACs(gone []runtimeACKey) (dropped bool) {
 	m.mu.Lock()
-	var dropped bool
 	for _, key := range gone {
 		v, ok := m.byName[key.vrf]
 		if !ok || !slices.Contains(v.RemoveWithInterface, key.ac) {
@@ -1325,9 +1341,7 @@ func (m *Manager) dropGoneACs(gone []runtimeACKey) {
 			zap.String("vrf", key.vrf), zap.String("interface", key.ac.Interface), zap.Uint16("vlan", key.ac.VLAN))
 	}
 	m.mu.Unlock()
-	if dropped {
-		m.TrySave()
-	}
+	return dropped
 }
 
 // noteGone records whether a runtime AC's interface is gone and reports

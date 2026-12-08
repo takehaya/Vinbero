@@ -1710,3 +1710,60 @@ func TestVrfServer_AcChangesWaitForTheWriteOutsideTheLock(t *testing.T) {
 		}
 	}
 }
+
+// An AC add that finds an AC gone with its interface records the removal
+// but does not wait for its write under the VRF lock: a second add records
+// its change meanwhile, and both answer only after the write.
+func TestVrfServer_GoneACRemovalWaitsOutsideTheLock(t *testing.T) {
+	s, _ := newTestVrfServer()
+	s.mgr.SetStore(&fakeVrfStore{})
+	present := map[string]uint32{"vb-a": 21, "vb-b": 22, "vb-c": 23}
+	s.resolve = func(n string) (uint32, error) {
+		if i, ok := present[n]; ok {
+			return i, nil
+		}
+		return 0, fmt.Errorf("%w: %s", vrf.ErrInterfaceGone, n)
+	}
+	ctx := context.Background()
+	add := func(name string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+				Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: name, RemoveWithInterface: true},
+			}))
+			done <- err
+		}()
+		return done
+	}
+	if err := <-add("vb-a"); err != nil {
+		t.Fatal(err)
+	}
+	store := &gatedVrfStore{gate: make(chan struct{})}
+	s.mgr.SetStore(store)
+	delete(present, "vb-a")
+	first := add("vb-b") // drops vb-a, then adds vb-b
+	second := add("vb-c")
+	deadline := time.Now().Add(2 * time.Second)
+	for store.staged.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := store.staged.Load(); n < 3 {
+		t.Fatalf("%d states recorded; the removal's write held the VRF lock", n)
+	}
+	select {
+	case err := <-first:
+		t.Fatalf("VrfAcAdd answered before the write: %v", err)
+	case err := <-second:
+		t.Fatalf("VrfAcAdd answered before the write: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(store.gate)
+	for _, done := range []<-chan error{first, second} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := s.mgr.Get("tenant-a"); !ok || s.mgr.IsRuntimeAC("tenant-a", vrf.AC{Interface: "vb-a"}) {
+		t.Error("vb-a was not removed with its interface")
+	}
+}

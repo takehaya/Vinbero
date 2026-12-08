@@ -154,8 +154,14 @@ func (s *VrfServer) SetLogger(lg *zap.Logger) {
 	}
 }
 
+// reconcile runs under mu, so it only records the removal of ACs gone with
+// their interface (ReconcileLater). The RPC's own save comes after it and
+// its write holds the removal; an RPC that fails without saving leaves it to
+// the next save, as a failed save of it would, and the next start removes
+// such an AC again.
 func (s *VrfServer) reconcile() error {
-	return s.mgr.Reconcile(s.resolve, s.prog)
+	_, err := s.mgr.ReconcileLater(s.resolve, s.prog)
+	return err
 }
 
 // notSaved is the error of a change that is in effect, in memory and in the

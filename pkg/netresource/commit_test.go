@@ -236,6 +236,7 @@ func TestUnchangedSaveWritesEarlierChanges(t *testing.T) {
 	for name, save := range map[string]func(*ResourceManager) error{
 		"reverting": func(m *ResourceManager) error { return m.SaveRuntimeVrfBindings(nil) },
 		"keeping":   func(m *ResourceManager) error { return m.DropRuntimeVrfPolicy() },
+		"l2 drop":   func(m *ResourceManager) error { return m.DropL2Circuits(nil) },
 		"devices":   func(m *ResourceManager) error { return m.RemoveDevicesLater("absent")() },
 	} {
 		t.Run(name, func(t *testing.T) {
