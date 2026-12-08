@@ -83,7 +83,34 @@ func EncodeRouteEvent(ev bgp.RouteEvent) *v1.PluginRoute {
 			out.Prefix = ev.SRPolicy.Endpoint.String()
 		}
 	}
+	encodeRouteMetadata(out, ev)
 	return out
+}
+
+func encodeRouteMetadata(out *v1.PluginRoute, ev bgp.RouteEvent) {
+	subs := ev.PrefixSIDSubSubTLVs
+	if len(subs) == 0 && ev.VPN != nil {
+		subs = ev.VPN.PrefixSIDSubSubTLVs
+	}
+	for _, sub := range subs {
+		out.PrefixSidSubSubTlvs = append(out.PrefixSidSubSubTlvs, &v1.PluginPrefixSidSubSubTlv{
+			Type:  uint32(sub.Type),
+			Value: append([]byte(nil), sub.Value...),
+		})
+	}
+	lcs := ev.LargeCommunities
+	if len(lcs) == 0 && ev.VPN != nil {
+		lcs = ev.VPN.LargeCommunities
+	} else if len(lcs) == 0 && ev.Unicast != nil {
+		lcs = ev.Unicast.LargeCommunities
+	}
+	for _, lc := range lcs {
+		out.LargeCommunities = append(out.LargeCommunities, &v1.PluginLargeCommunity{
+			GlobalAdmin: lc.GlobalAdmin,
+			LocalData1:  lc.LocalData1,
+			LocalData2:  lc.LocalData2,
+		})
+	}
 }
 
 func encodeSIDStructure(st bgp.SIDStructure) *v1.PluginSidStructure {

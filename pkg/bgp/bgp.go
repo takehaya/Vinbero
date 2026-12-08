@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strconv"
+	"strings"
 )
 
 // ValidateIPv6NextHop validates a BGP next hop for an advertised SRv6 route and
@@ -217,6 +219,72 @@ type VPNRoute struct {
 	// this one field is all that stands between an operator's own
 	// behavior and having to extend BGP.
 	EndpointBehavior uint16
+	// PrefixSIDSubSubTLVs carries custom SRv6 Information Sub-Sub-TLVs
+	// (types 2..254, RFC 9252 §2) attached to SRv6SID.
+	PrefixSIDSubSubTLVs []PrefixSIDSubSubTLV
+	// LargeCommunities carries RFC 8092 BGP Large Communities (type 32).
+	LargeCommunities []LargeCommunity
+}
+
+// Prefix-SID custom Sub-Sub-TLV and Large Community bounds.
+const (
+	MinCustomPrefixSIDSubSubTLVType = 2
+	MaxCustomPrefixSIDSubSubTLVType = 254
+	MaxPrefixSIDSubSubTLVs          = 16
+	MaxPrefixSIDSubSubTLVValueBytes = 256
+	MaxLargeCommunities             = 32
+)
+
+// PrefixSIDSubSubTLV carries one custom SRv6 Information Sub-Sub-TLV
+// (type 2..254) inside an RFC 9252 BGP Prefix-SID attribute.
+type PrefixSIDSubSubTLV struct {
+	Type  uint8
+	Value []byte
+}
+
+// ValidatePrefixSIDSubSubTLV checks type and payload size bounds for a custom
+// SRv6 Information Sub-Sub-TLV. Type 0 and 255 are reserved, and type 1 is
+// RFC 9252 SID Structure (managed separately).
+func ValidatePrefixSIDSubSubTLV(t PrefixSIDSubSubTLV) error {
+	if t.Type < MinCustomPrefixSIDSubSubTLVType || t.Type > MaxCustomPrefixSIDSubSubTLVType {
+		return fmt.Errorf("Prefix-SID Sub-Sub-TLV type %d must be in [%d,%d]",
+			t.Type, MinCustomPrefixSIDSubSubTLVType, MaxCustomPrefixSIDSubSubTLVType)
+	}
+	if len(t.Value) > MaxPrefixSIDSubSubTLVValueBytes {
+		return fmt.Errorf("Prefix-SID Sub-Sub-TLV type %d value length %d exceeds limit %d",
+			t.Type, len(t.Value), MaxPrefixSIDSubSubTLVValueBytes)
+	}
+	return nil
+}
+
+// LargeCommunity is one RFC 8092 BGP Large Community
+// (GlobalAdministrator:LocalDataPart1:LocalDataPart2).
+type LargeCommunity struct {
+	GlobalAdmin uint32
+	LocalData1  uint32
+	LocalData2  uint32
+}
+
+// String renders the canonical "GA:LD1:LD2" decimal form.
+func (c LargeCommunity) String() string {
+	return fmt.Sprintf("%d:%d:%d", c.GlobalAdmin, c.LocalData1, c.LocalData2)
+}
+
+// ParseLargeCommunity parses a strict "GA:LD1:LD2" RFC 8092 Large Community.
+func ParseLargeCommunity(s string) (LargeCommunity, error) {
+	parts := strings.Split(s, ":")
+	if len(parts) != 3 {
+		return LargeCommunity{}, fmt.Errorf("large community %q: want GA:LD1:LD2", s)
+	}
+	var vals [3]uint32
+	for i, part := range parts {
+		v, err := strconv.ParseUint(part, 10, 32)
+		if err != nil {
+			return LargeCommunity{}, fmt.Errorf("large community %q part %d: %w", s, i+1, err)
+		}
+		vals[i] = uint32(v)
+	}
+	return LargeCommunity{GlobalAdmin: vals[0], LocalData1: vals[1], LocalData2: vals[2]}, nil
 }
 
 // Key returns the RouteKey that identifies this VPN route for withdrawal.
@@ -226,8 +294,9 @@ func (r VPNRoute) Key() RouteKey {
 
 // UnicastRoute is a plain IPv6 unicast route.
 type UnicastRoute struct {
-	Prefix  string
-	NextHop string
+	Prefix           string
+	NextHop          string
+	LargeCommunities []LargeCommunity
 }
 
 // RouteAdvertiser pushes Vinbero's local state out to BGP peers.
@@ -318,6 +387,11 @@ type RouteEvent struct {
 	// UnknownAttrs holds the path attributes Vinbero does not interpret.
 	// Empty for the common case.
 	UnknownAttrs []UnknownAttribute
+	// PrefixSIDSubSubTLVs holds custom SRv6 Information Sub-Sub-TLVs (types
+	// 2..254) decoded from the path's service SID.
+	PrefixSIDSubSubTLVs []PrefixSIDSubSubTLV
+	// LargeCommunities holds RFC 8092 Large Communities (attribute type 32).
+	LargeCommunities []LargeCommunity
 	// BGPPath retains the complete NLRI and attributes for plugin readers.
 	// It is immutable after delivery and independent of GoBGP's RIB objects.
 	BGPPath *EncodedBGPPath

@@ -61,12 +61,14 @@ const nativeManifestVersion = 4
 // manifestScope is the persisted form of a Scope: the five lists nested so
 // they travel as a unit.
 type manifestScope struct {
-	Locators        []string `json:"locators,omitempty"`
-	VRFs            []string `json:"vrfs,omitempty"`
-	HeadendPrefixes []string `json:"headend_prefixes,omitempty"`
-	HeadendV4Slots  []uint32 `json:"headend_v4_slots,omitempty"`
-	HeadendV6Slots  []uint32 `json:"headend_v6_slots,omitempty"`
-	EndpointSlots   []uint32 `json:"endpoint_slots,omitempty"`
+	Locators             []string `json:"locators,omitempty"`
+	VRFs                 []string `json:"vrfs,omitempty"`
+	HeadendPrefixes      []string `json:"headend_prefixes,omitempty"`
+	HeadendV4Slots       []uint32 `json:"headend_v4_slots,omitempty"`
+	HeadendV6Slots       []uint32 `json:"headend_v6_slots,omitempty"`
+	EndpointSlots        []uint32 `json:"endpoint_slots,omitempty"`
+	PrefixSIDSubSubTLVs  []uint32 `json:"prefix_sid_sub_sub_tlvs,omitempty"`
+	LargeCommunityAdmins []uint32 `json:"large_community_admins,omitempty"`
 }
 
 // manifest is what is written beside a plugin's module.
@@ -197,12 +199,14 @@ func (s *Store) Save(reg Registration) error {
 		Behaviors:    reg.Behaviors,
 		Capabilities: reg.Capabilities.Names(),
 		Scope: &manifestScope{
-			Locators:        reg.Scope.Locators,
-			VRFs:            reg.Scope.VRFs,
-			HeadendPrefixes: reg.Scope.HeadendPrefixStrings(),
-			HeadendV4Slots:  reg.Scope.HeadendV4Slots,
-			HeadendV6Slots:  reg.Scope.HeadendV6Slots,
-			EndpointSlots:   reg.Scope.EndpointSlots,
+			Locators:             reg.Scope.Locators,
+			VRFs:                 reg.Scope.VRFs,
+			HeadendPrefixes:      reg.Scope.HeadendPrefixStrings(),
+			HeadendV4Slots:       reg.Scope.HeadendV4Slots,
+			HeadendV6Slots:       reg.Scope.HeadendV6Slots,
+			EndpointSlots:        reg.Scope.EndpointSlots,
+			PrefixSIDSubSubTLVs:  reg.Scope.PrefixSIDSubSubTLVs,
+			LargeCommunityAdmins: reg.Scope.LargeCommunityAdmins,
 		},
 		TickMillis:     reg.TickInterval.Milliseconds(),
 		MaxModuleBytes: reg.Limits.MaxModuleBytes,
@@ -458,12 +462,14 @@ func (s *Store) Unloadable() []UnloadableManifest {
 				// whole listing -- the plugin is unrestored either way.
 				if (m.Version == storeManifestVersion || m.Version == contextManifestVersion || m.Version == nativeManifestVersion) && m.Scope != nil {
 					if sc, sErr := ParseScope(ScopeSpec{
-						Locators:        m.Scope.Locators,
-						VRFs:            m.Scope.VRFs,
-						HeadendPrefixes: m.Scope.HeadendPrefixes,
-						HeadendV4Slots:  m.Scope.HeadendV4Slots,
-						HeadendV6Slots:  m.Scope.HeadendV6Slots,
-						EndpointSlots:   m.Scope.EndpointSlots,
+						Locators:             m.Scope.Locators,
+						VRFs:                 m.Scope.VRFs,
+						HeadendPrefixes:      m.Scope.HeadendPrefixes,
+						HeadendV4Slots:       m.Scope.HeadendV4Slots,
+						HeadendV6Slots:       m.Scope.HeadendV6Slots,
+						EndpointSlots:        m.Scope.EndpointSlots,
+						PrefixSIDSubSubTLVs:  m.Scope.PrefixSIDSubSubTLVs,
+						LargeCommunityAdmins: m.Scope.LargeCommunityAdmins,
 					}); sErr == nil {
 						scope = sc
 					}
@@ -624,12 +630,14 @@ func (s *Store) load(name string) (Registration, error) {
 		sc = &manifestScope{}
 	}
 	scope, err := ParseScope(ScopeSpec{
-		Locators:        sc.Locators,
-		VRFs:            sc.VRFs,
-		HeadendPrefixes: sc.HeadendPrefixes,
-		HeadendV4Slots:  sc.HeadendV4Slots,
-		HeadendV6Slots:  sc.HeadendV6Slots,
-		EndpointSlots:   sc.EndpointSlots,
+		Locators:             sc.Locators,
+		VRFs:                 sc.VRFs,
+		HeadendPrefixes:      sc.HeadendPrefixes,
+		HeadendV4Slots:       sc.HeadendV4Slots,
+		HeadendV6Slots:       sc.HeadendV6Slots,
+		EndpointSlots:        sc.EndpointSlots,
+		PrefixSIDSubSubTLVs:  sc.PrefixSIDSubSubTLVs,
+		LargeCommunityAdmins: sc.LargeCommunityAdmins,
 	})
 	if err != nil {
 		return Registration{}, fmt.Errorf("cplane store: manifest for %q: %w", name, err)

@@ -306,6 +306,9 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 	if len(ecs) > 0 {
 		attrs = append(attrs, gobgppkt.NewPathAttributeExtendedCommunities(ecs))
 	}
+	if len(r.PrefixSIDSubSubTLVs) > 0 && r.SRv6SID == "" {
+		return nil, fmt.Errorf("Prefix-SID Sub-Sub-TLVs require an SRv6 SID")
+	}
 	if r.SRv6SID != "" {
 		sid, err := netip.ParseAddr(r.SRv6SID)
 		if err != nil {
@@ -325,9 +328,19 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 				st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen,
 				st.ArgumentLen, st.TranspositionLen, st.TranspositionOffset))
 		}
+		customSubs, err := buildCustomPrefixSIDSubSubTLVs(r.PrefixSIDSubSubTLVs)
+		if err != nil {
+			return nil, err
+		}
+		subSubs = append(subSubs, customSubs...)
 		infoSubTLV := gobgppkt.NewSRv6InformationSubTLV(sid, vpnEndpointBehavior(r), subSubs...)
 		svcTLV := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, infoSubTLV)
 		attrs = append(attrs, gobgppkt.NewPathAttributePrefixSID(svcTLV))
+	}
+	if lcAttr, err := buildLargeCommunitiesAttr(r.LargeCommunities); err != nil {
+		return nil, err
+	} else if lcAttr != nil {
+		attrs = append(attrs, lcAttr)
 	}
 	nh, err := netip.ParseAddr(r.NextHop)
 	if err != nil {
@@ -361,11 +374,65 @@ func encodeUnicastPath(r bgp.UnicastRoute) (*apiutil.Path, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build MP_REACH_NLRI: %w", err)
 	}
+	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0)}
+	if lcAttr, err := buildLargeCommunitiesAttr(r.LargeCommunities); err != nil {
+		return nil, err
+	} else if lcAttr != nil {
+		attrs = append(attrs, lcAttr)
+	}
+	attrs = append(attrs, mpReach)
 	return &apiutil.Path{
 		Family: gobgppkt.RF_IPv6_UC,
 		Nlri:   nlri,
-		Attrs:  []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0), mpReach},
+		Attrs:  attrs,
 	}, nil
+}
+
+func buildCustomPrefixSIDSubSubTLVs(in []bgp.PrefixSIDSubSubTLV) ([]gobgppkt.PrefixSIDTLVInterface, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) > bgp.MaxPrefixSIDSubSubTLVs {
+		return nil, fmt.Errorf("declare %d Prefix-SID Sub-Sub-TLVs, limit %d", len(in), bgp.MaxPrefixSIDSubSubTLVs)
+	}
+	seen := make(map[uint8]struct{}, len(in))
+	out := make([]gobgppkt.PrefixSIDTLVInterface, 0, len(in))
+	for _, sub := range in {
+		if err := bgp.ValidatePrefixSIDSubSubTLV(sub); err != nil {
+			return nil, err
+		}
+		if _, dup := seen[sub.Type]; dup {
+			return nil, fmt.Errorf("duplicate Prefix-SID Sub-Sub-TLV type %d", sub.Type)
+		}
+		seen[sub.Type] = struct{}{}
+		out = append(out, &gobgppkt.PrefixSIDUnknownTLV{
+			TLV: gobgppkt.TLV{
+				Type:   gobgppkt.TLVType(sub.Type),
+				Length: uint16(len(sub.Value)),
+			},
+			Value: append([]byte(nil), sub.Value...),
+		})
+	}
+	return out, nil
+}
+
+func buildLargeCommunitiesAttr(in []bgp.LargeCommunity) (*gobgppkt.PathAttributeLargeCommunities, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) > bgp.MaxLargeCommunities {
+		return nil, fmt.Errorf("declare %d large communities, limit %d", len(in), bgp.MaxLargeCommunities)
+	}
+	seen := make(map[bgp.LargeCommunity]struct{}, len(in))
+	vals := make([]*gobgppkt.LargeCommunity, 0, len(in))
+	for _, lc := range in {
+		if _, dup := seen[lc]; dup {
+			return nil, fmt.Errorf("duplicate large community %s", lc)
+		}
+		seen[lc] = struct{}{}
+		vals = append(vals, gobgppkt.NewLargeCommunity(lc.GlobalAdmin, lc.LocalData1, lc.LocalData2))
+	}
+	return gobgppkt.NewPathAttributeLargeCommunities(vals), nil
 }
 
 // The names vinbero's own originators advertise under.

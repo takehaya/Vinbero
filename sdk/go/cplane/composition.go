@@ -1,7 +1,9 @@
 package cplane
 
 import (
+	"encoding/binary"
 	"fmt"
+
 	"github.com/takehaya/vinbero/sdk/go/cplane/wire"
 )
 
@@ -13,6 +15,9 @@ func (c *Client) ApplyComposition(set Composition) error {
 		if r.Path == nil {
 			return fmt.Errorf("composition: missing advertised path")
 		}
+	}
+	if err := c.checkRawAdvertisementsMetadata(set.Advertisements); err != nil {
+		return err
 	}
 	entries := make([]HeadendEntry, 0, len(set.Headends))
 	for _, h := range set.Headends {
@@ -82,4 +87,105 @@ func (c *Client) ApplyComposition(set Composition) error {
 		chunk.Message(7, body)
 		return chunk
 	})
+}
+
+func (c *Client) checkRawAdvertisementsMetadata(advs []RawAdvertisement) error {
+	for _, r := range advs {
+		if r.Path == nil || !rawPathHasScopedMetadata(r.Path.Attributes) {
+			continue
+		}
+		if fh, ok := c.Host.(FeatureHost); ok && fh.Features()&FeatureScopedBGPMetadata != 0 {
+			return nil
+		}
+		return ErrNoScopedBGPMetadata
+	}
+	return nil
+}
+
+func rawPathHasScopedMetadata(attrs [][]byte) bool {
+	for _, raw := range attrs {
+		code, val, ok := parseRawBGPAttr(raw)
+		if !ok {
+			continue
+		}
+		if code == 32 { // RFC 8092 LARGE_COMMUNITIES
+			return true
+		}
+		if code == 40 && rawPrefixSIDHasCustomSubSubTLV(val) { // RFC 8669 / 9252 PREFIX_SID
+			return true
+		}
+	}
+	return false
+}
+
+func parseRawBGPAttr(raw []byte) (code uint8, val []byte, ok bool) {
+	if len(raw) < 3 {
+		return 0, nil, false
+	}
+	flags := raw[0]
+	code = raw[1]
+	hdrLen := 3
+	var attrLen int
+	if flags&0x10 != 0 {
+		if len(raw) < 4 {
+			return 0, nil, false
+		}
+		hdrLen = 4
+		attrLen = int(binary.BigEndian.Uint16(raw[2:4]))
+	} else {
+		attrLen = int(raw[2])
+	}
+	if hdrLen+attrLen > len(raw) {
+		return 0, nil, false
+	}
+	return code, raw[hdrLen : hdrLen+attrLen], true
+}
+
+func rawPrefixSIDHasCustomSubSubTLV(body []byte) bool {
+	for len(body) >= 3 {
+		tlvType := body[0]
+		tlvLen := int(binary.BigEndian.Uint16(body[1:3]))
+		if 3+tlvLen > len(body) {
+			return false
+		}
+		tlvVal := body[3 : 3+tlvLen]
+		body = body[3+tlvLen:]
+		// SRv6 L3 Service (5) or L2 Service (6): 1 reserved byte followed by Sub-TLVs.
+		if (tlvType == 5 || tlvType == 6) && len(tlvVal) > 1 && rawSRv6ServiceHasCustomSubSubTLV(tlvVal[1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func rawSRv6ServiceHasCustomSubSubTLV(subTLVs []byte) bool {
+	for len(subTLVs) >= 3 {
+		subType := subTLVs[0]
+		subLen := int(binary.BigEndian.Uint16(subTLVs[1:3]))
+		if 3+subLen > len(subTLVs) {
+			return false
+		}
+		subVal := subTLVs[3 : 3+subLen]
+		subTLVs = subTLVs[3+subLen:]
+		// SRv6 Information Sub-TLV (1): reserved(1)+SID(16)+flags(1)+behavior(2)+reserved(1) = 21 bytes.
+		if subType == 1 && len(subVal) > 21 && rawSubSubTLVsHaveCustom(subVal[21:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func rawSubSubTLVsHaveCustom(subSubs []byte) bool {
+	for len(subSubs) >= 3 {
+		ssType := subSubs[0]
+		ssLen := int(binary.BigEndian.Uint16(subSubs[1:3]))
+		if 3+ssLen > len(subSubs) {
+			return false
+		}
+		if ssType != 1 { // Type 1 is standard SID Structure; any other type is custom/scoped.
+			return true
+		}
+		subSubs = subSubs[3+ssLen:]
+	}
+	return false
 }

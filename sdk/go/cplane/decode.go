@@ -203,8 +203,62 @@ func decodeRouteExtendedField(d *wire.Decoder, out *Route) bool {
 			return false
 		}
 		out.SIDStructure = v
+	case 20:
+		if d.Type != wire.Bytes {
+			return false
+		}
+		v, err := decodePrefixSIDSubSubTLV(d.Bytes)
+		if err != nil {
+			return false
+		}
+		out.PrefixSIDSubSubTLVs = append(out.PrefixSIDSubSubTLVs, v)
+	case 21:
+		if d.Type != wire.Bytes {
+			return false
+		}
+		v, err := decodeLargeCommunity(d.Bytes)
+		if err != nil {
+			return false
+		}
+		out.LargeCommunities = append(out.LargeCommunities, v)
 	}
 	return true
+}
+
+func decodePrefixSIDSubSubTLV(data []byte) (PrefixSIDSubSubTLV, error) {
+	var out PrefixSIDSubSubTLV
+	err := decodeMessage(data, func(d *wire.Decoder) bool {
+		switch d.Field {
+		case 1:
+			if d.Type != wire.Varint || d.Uint > 0xFF {
+				return false
+			}
+			out.Type = uint8(d.Uint)
+		case 2:
+			if d.Type != wire.Bytes {
+				return false
+			}
+			out.Value = append([]byte(nil), d.Bytes...)
+		}
+		return true
+	})
+	return out, err
+}
+
+func decodeLargeCommunity(data []byte) (LargeCommunity, error) {
+	var out LargeCommunity
+	err := decodeMessage(data, func(d *wire.Decoder) bool {
+		switch d.Field {
+		case 1:
+			return decodeVarintUint32(d, &out.GlobalAdmin)
+		case 2:
+			return decodeVarintUint32(d, &out.LocalData1)
+		case 3:
+			return decodeVarintUint32(d, &out.LocalData2)
+		}
+		return true
+	})
+	return out, err
 }
 
 func decodeRoute(data []byte) (Route, error) {

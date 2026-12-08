@@ -108,9 +108,38 @@ func (c *Controller) acceptsRoute(r cplane.Route) bool {
 	if c.config.ReceiveNone {
 		return false
 	}
-	// No filter accepts every prefix. Resolve fills the filter from the
-	// headend scope, so only a registration without one reaches this.
-	return len(c.config.HeadendPrefixes) == 0 || within(c.config.HeadendPrefixes, prefix)
+	if len(c.config.HeadendPrefixes) > 0 && !within(c.config.HeadendPrefixes, prefix) {
+		return false
+	}
+	return c.matchesMetadata(r)
+}
+
+func (c *Controller) matchesMetadata(r cplane.Route) bool {
+	if c.config.MatchSubSubTLVType != nil {
+		found := false
+		for _, sub := range r.PrefixSIDSubSubTLVs {
+			if sub.Type == *c.config.MatchSubSubTLVType {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if c.config.MatchLargeCommunity != nil {
+		found := false
+		for _, lc := range r.LargeCommunities {
+			if lc == *c.config.MatchLargeCommunity {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 // Pending declarations survive a refusal and are retried on ticks, including
@@ -144,6 +173,8 @@ func (c *Controller) reconcile() {
 		err := c.client.ApplyAdvertise([]cplane.AdvertisedRoute{{
 			Family: "vpnv4", VRF: c.config.VRF, Prefix: c.config.Prefix,
 			SRv6SID: c.allocatedSID, EndpointBehavior: c.config.Behavior, NextHop: c.config.NextHop,
+			PrefixSIDSubSubTLVs: c.config.PrefixSIDSubSubTLVs,
+			LargeCommunities:    c.config.LargeCommunities,
 		}})
 		if err == nil {
 			c.advertisePending = false

@@ -50,6 +50,13 @@ type Scope struct {
 	HeadendV4Slots []uint32
 	HeadendV6Slots []uint32
 	EndpointSlots  []uint32
+	// PrefixSIDSubSubTLVs are the custom SRv6 Information Sub-Sub-TLV types
+	// (2..254, RFC 9252 §2) this plugin may attach to its advertised service
+	// SIDs. Type 1 (SID Structure) is managed by the host.
+	PrefixSIDSubSubTLVs []uint32
+	// LargeCommunityAdmins are the 4-octet Global Administrator ASNs (RFC 8092)
+	// whose BGP Large Communities (GA:LD1:LD2) this plugin may originate.
+	LargeCommunityAdmins []uint32
 }
 
 // LocatorSource resolves a locator name to what it covers.
@@ -121,23 +128,27 @@ func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
 // transposition of locators and VRFs would otherwise compile and scope a
 // plugin to a VRF named after a locator.
 type ScopeSpec struct {
-	Locators        []string
-	VRFs            []string
-	HeadendPrefixes []string
-	HeadendV4Slots  []uint32
-	HeadendV6Slots  []uint32
-	EndpointSlots   []uint32
+	Locators             []string
+	VRFs                 []string
+	HeadendPrefixes      []string
+	HeadendV4Slots       []uint32
+	HeadendV6Slots       []uint32
+	EndpointSlots        []uint32
+	PrefixSIDSubSubTLVs  []uint32
+	LargeCommunityAdmins []uint32
 }
 
 // ParseScope turns the operator-facing form into a Scope, in the canonical
 // shape the checks compare against.
 func ParseScope(spec ScopeSpec) (Scope, error) {
 	s := Scope{
-		Locators:       dedupeStrings(spec.Locators),
-		VRFs:           dedupeStrings(spec.VRFs),
-		HeadendV4Slots: dedupeUint32(spec.HeadendV4Slots),
-		HeadendV6Slots: dedupeUint32(spec.HeadendV6Slots),
-		EndpointSlots:  dedupeUint32(spec.EndpointSlots),
+		Locators:             dedupeStrings(spec.Locators),
+		VRFs:                 dedupeStrings(spec.VRFs),
+		HeadendV4Slots:       dedupeUint32(spec.HeadendV4Slots),
+		HeadendV6Slots:       dedupeUint32(spec.HeadendV6Slots),
+		EndpointSlots:        dedupeUint32(spec.EndpointSlots),
+		PrefixSIDSubSubTLVs:  dedupeUint32(spec.PrefixSIDSubSubTLVs),
+		LargeCommunityAdmins: dedupeUint32(spec.LargeCommunityAdmins),
 	}
 	for _, raw := range spec.HeadendPrefixes {
 		pfx, err := netip.ParsePrefix(raw)
@@ -173,7 +184,28 @@ func ParseScope(spec ScopeSpec) (Scope, error) {
 			return Scope{}, fmt.Errorf("cplane scope: endpoint slot: %w", err)
 		}
 	}
+	if err := validateMetadataScope(s); err != nil {
+		return Scope{}, err
+	}
 	return s, nil
+}
+
+func validateMetadataScope(s Scope) error {
+	for _, typ := range s.PrefixSIDSubSubTLVs {
+		if typ == 1 {
+			return fmt.Errorf("cplane scope: Prefix-SID Sub-Sub-TLV type 1 (SID Structure) is managed by the host and cannot be granted as an opaque TLV")
+		}
+		if typ < bgp.MinCustomPrefixSIDSubSubTLVType || typ > bgp.MaxCustomPrefixSIDSubSubTLVType {
+			return fmt.Errorf("cplane scope: Prefix-SID Sub-Sub-TLV type %d must be in [%d,%d]",
+				typ, bgp.MinCustomPrefixSIDSubSubTLVType, bgp.MaxCustomPrefixSIDSubSubTLVType)
+		}
+	}
+	for _, admin := range s.LargeCommunityAdmins {
+		if admin == 0 {
+			return fmt.Errorf("cplane scope: large community global administrator 0 is reserved")
+		}
+	}
+	return nil
 }
 
 // HeadendPrefixStrings renders the prefixes the way they were given, for
@@ -189,7 +221,8 @@ func (s Scope) HeadendPrefixStrings() []string {
 // Empty reports a scope that permits nothing.
 func (s Scope) Empty() bool {
 	return len(s.Locators) == 0 && len(s.VRFs) == 0 && len(s.HeadendPrefixes) == 0 &&
-		len(s.HeadendV4Slots) == 0 && len(s.HeadendV6Slots) == 0 && len(s.EndpointSlots) == 0
+		len(s.HeadendV4Slots) == 0 && len(s.HeadendV6Slots) == 0 && len(s.EndpointSlots) == 0 &&
+		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0
 }
 
 // allowsLocator reports whether the plugin may name this locator.
@@ -397,6 +430,22 @@ func (s Scope) CheckAdvertised(r AdvertisedRoute) error {
 		}
 	default:
 		return fmt.Errorf("advertise: family %s cannot be originated by a plugin", r.Family)
+	}
+	return s.checkAdvertisedMetadata(r)
+}
+
+func (s Scope) checkAdvertisedMetadata(r AdvertisedRoute) error {
+	for _, sub := range r.PrefixSIDSubSubTLVs {
+		if !containsUint32(s.PrefixSIDSubSubTLVs, uint32(sub.Type)) {
+			return fmt.Errorf("advertise: %s %s Prefix-SID Sub-Sub-TLV type %d is outside this plugin's scope (%s)",
+				r.Family, r.Prefix, sub.Type, describeUint32s(s.PrefixSIDSubSubTLVs, "no Prefix-SID Sub-Sub-TLVs"))
+		}
+	}
+	for _, lc := range r.LargeCommunities {
+		if !containsUint32(s.LargeCommunityAdmins, lc.GlobalAdmin) {
+			return fmt.Errorf("advertise: %s %s large community %s (admin %d) is outside this plugin's scope (%s)",
+				r.Family, r.Prefix, lc, lc.GlobalAdmin, describeUint32s(s.LargeCommunityAdmins, "no large community admins"))
+		}
 	}
 	return nil
 }
@@ -614,11 +663,18 @@ func describeSlots(slots []uint32) string {
 	if len(slots) == 0 {
 		return "it owns no slots"
 	}
-	parts := make([]string, 0, len(slots))
-	for _, s := range slots {
-		parts = append(parts, fmt.Sprint(s))
+	return "it owns " + describeUint32s(slots, "")
+}
+
+func describeUint32s(vals []uint32, empty string) string {
+	if len(vals) == 0 {
+		return empty
 	}
-	return "it owns " + strings.Join(parts, ", ")
+	parts := make([]string, 0, len(vals))
+	for _, v := range vals {
+		parts = append(parts, fmt.Sprint(v))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // describeMissing names the locators a check could not resolve.

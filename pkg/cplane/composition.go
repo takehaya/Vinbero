@@ -481,7 +481,7 @@ func decodeAdvertisementFamily(nlri gp.NLRI, prefix netip.Prefix, w *v1.PluginBG
 	}
 }
 
-func validatePrefixSIDAttribute(x *gp.PathAttributePrefixSID, family bgp.Family) error {
+func validatePrefixSIDAttribute(x *gp.PathAttributePrefixSID, family bgp.Family, r *AdvertisedRoute) error {
 	if byte(x.Flags)&^byte(0x10) != 0xc0 {
 		return fmt.Errorf("unsupported Prefix-SID flags")
 	}
@@ -493,13 +493,63 @@ func validatePrefixSIDAttribute(x *gp.PathAttributePrefixSID, family bgp.Family)
 		return fmt.Errorf("single L3 service required")
 	}
 	info, ok := svc.SubTLVs[0].(*gp.SRv6InformationSubTLV)
-	if !ok || len(info.SubSubTLVs) > 1 {
+	if !ok {
 		return fmt.Errorf("single SID information required")
 	}
-	if len(info.SubSubTLVs) == 1 {
-		if _, ok := info.SubSubTLVs[0].(*gp.SRv6SIDStructureSubSubTLV); !ok {
+	return extractPrefixSIDSubSubTLVs(info.SubSubTLVs, r)
+}
+
+func extractPrefixSIDSubSubTLVs(subSubs []gp.PrefixSIDTLVInterface, r *AdvertisedRoute) error {
+	seenCustom := make(map[uint8]struct{})
+	seenStructure := false
+	for i, ss := range subSubs {
+		switch sub := ss.(type) {
+		case *gp.SRv6SIDStructureSubSubTLV:
+			if seenStructure || i != 0 {
+				return fmt.Errorf("SID Structure Sub-Sub-TLV must appear at most once and precede custom Sub-Sub-TLVs")
+			}
+			seenStructure = true
+		case *gp.PrefixSIDUnknownTLV:
+			entry := bgp.PrefixSIDSubSubTLV{
+				Type:  uint8(sub.Type),
+				Value: append([]byte(nil), sub.Value...),
+			}
+			if err := bgp.ValidatePrefixSIDSubSubTLV(entry); err != nil {
+				return err
+			}
+			if _, dup := seenCustom[entry.Type]; dup {
+				return fmt.Errorf("duplicate Prefix-SID Sub-Sub-TLV type %d", entry.Type)
+			}
+			seenCustom[entry.Type] = struct{}{}
+			if len(seenCustom) > bgp.MaxPrefixSIDSubSubTLVs {
+				return fmt.Errorf("Prefix-SID Sub-Sub-TLV count exceeds limit %d", bgp.MaxPrefixSIDSubSubTLVs)
+			}
+			r.PrefixSIDSubSubTLVs = append(r.PrefixSIDSubSubTLVs, entry)
+		default:
 			return fmt.Errorf("unsupported SID sub-TLV")
 		}
+	}
+	return nil
+}
+
+func validateLargeCommunitiesAttribute(x *gp.PathAttributeLargeCommunities, r *AdvertisedRoute) error {
+	if byte(x.Flags)&^byte(0x10) != 0xc0 {
+		return fmt.Errorf("unsupported LARGE_COMMUNITIES flags")
+	}
+	if len(x.Values) == 0 || len(x.Values) > bgp.MaxLargeCommunities {
+		return fmt.Errorf("LARGE_COMMUNITIES count %d must be in [1,%d]", len(x.Values), bgp.MaxLargeCommunities)
+	}
+	seen := make(map[bgp.LargeCommunity]struct{}, len(x.Values))
+	for _, v := range x.Values {
+		if v == nil {
+			return fmt.Errorf("nil large community entry")
+		}
+		lc := bgp.LargeCommunity{GlobalAdmin: v.ASN, LocalData1: v.LocalData1, LocalData2: v.LocalData2}
+		if _, dup := seen[lc]; dup {
+			return fmt.Errorf("duplicate large community %s", lc)
+		}
+		seen[lc] = struct{}{}
+		r.LargeCommunities = append(r.LargeCommunities, lc)
 	}
 	return nil
 }
@@ -530,7 +580,9 @@ func validateAdvertisementAttribute(attr gp.PathAttributeInterface, raw []byte, 
 		}
 		r.NextHop = x.Nexthop.String()
 	case *gp.PathAttributePrefixSID:
-		return validatePrefixSIDAttribute(x, r.Family)
+		return validatePrefixSIDAttribute(x, r.Family, r)
+	case *gp.PathAttributeLargeCommunities:
+		return validateLargeCommunitiesAttribute(x, r)
 	default:
 		return fmt.Errorf("unsupported output attribute %d", attr.GetType())
 	}

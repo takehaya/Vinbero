@@ -40,9 +40,11 @@ func decodeVPNRoute(p *apiutil.Path, fam bgp.Family) *bgp.VPNRoute {
 			vr.SIDStructure = st
 		}
 	}
+	vr.PrefixSIDSubSubTLVs = decodePrefixSIDSubSubTLVs(p.Attrs, label, gobgppkt.TLVTypeSRv6L3Service)
 	vr.RTs = decodeRouteTargets(p.Attrs)
 	vr.NextHop = decodeNextHop(p.Attrs)
 	vr.Color = decodeColor(p.Attrs)
+	vr.LargeCommunities = decodeLargeCommunities(p.Attrs)
 	return vr
 }
 
