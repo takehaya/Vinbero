@@ -209,9 +209,24 @@ func slot(start time.Time, index, rate int, duration time.Duration, now time.Tim
 }
 
 // spinBelow is the remaining wait under which waitUntil stops sleeping and
-// polls the clock. Go timers overshoot by about a millisecond, which is
-// several slots at the higher rates.
-const spinBelow = 2 * time.Millisecond
+// polls the clock. A Go timer can wake more than a millisecond late (the
+// runtime sleeps in epoll with millisecond timeouts, then the thread has to
+// be woken and scheduled), so waitUntil sets its timer a full spinBelow
+// early: with half of it as the margin, a late wake at the start of the load
+// missed the first slots of a 3,000/s ladder step.
+const spinBelow = 3 * time.Millisecond
+
+// pause waits for d without spinning, for polling that needs no precision.
+func pause(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 func waitUntil(ctx context.Context, at time.Time) error {
 	for {
@@ -223,7 +238,7 @@ func waitUntil(ctx context.Context, at time.Time) error {
 			runtime.Gosched() // let the speaker's goroutines run on this CPU
 			continue
 		}
-		timer := time.NewTimer(d - spinBelow/2)
+		timer := time.NewTimer(d - spinBelow)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
@@ -248,7 +263,7 @@ func awaitStart(ctx context.Context, path string, timeout time.Duration) (time.T
 		if !os.IsNotExist(err) {
 			return time.Time{}, err
 		}
-		if err := waitUntil(ctx, time.Now().Add(10*time.Millisecond)); err != nil {
+		if err := pause(ctx, 10*time.Millisecond); err != nil {
 			return time.Time{}, err
 		}
 	}
@@ -772,7 +787,7 @@ func holdSession(ctx context.Context, c config) error {
 				return err
 			}
 		}
-		if err := waitUntil(ctx, time.Now().Add(20*time.Millisecond)); err != nil {
+		if err := pause(ctx, 20*time.Millisecond); err != nil {
 			return err
 		}
 	}
