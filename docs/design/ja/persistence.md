@@ -100,7 +100,7 @@ state.json フォーマットは内部実装扱いで、手編集は非推奨で
 ]
 ```
 
-保存するのはメモリ上の binding そのものです。`families` の RT は登録した順で、方向は `import` / `export` / `both` のいずれかです。`import_rts` / `export_rts` は `families` から導かれる一覧ですが、順序も含めて同じに戻すために保存します。RT を持たない family も残します。起動時はこれを正規化し直さずに戻すので、`vbctl vrf-bgp list` の結果は再起動の前後で同じです。`max_prefixes`、`mup_gtp4_source_prefix` も、設定していれば保存します。
+保存するのはメモリ上の binding そのものです。`families` の RT は登録した順で、方向は `import` / `export` / `both` のいずれかです。`import_rts` / `export_rts` は `families` から導かれる一覧ですが、順序も含めて同じに戻すために保存します。RT を持たない family も残します。起動時はこれを正規化し直さずに戻すので、`vbctl vrf-bgp list` の結果は再起動の前後で同じです。`max_prefixes`、`mup_gtp4_source_prefix`、`endpoint_behavior` も、設定していれば保存します。`endpoint_behavior` が 0 でも 0x8000 から 0xFFFE でもない記録は、ほかの壊れた記録と同じく起動を止めます。
 
 起動時の扱いは次のとおりです。
 
@@ -109,6 +109,7 @@ state.json フォーマットは内部実装扱いで、手編集は非推奨で
 - 復元は BGP の有無に関係なく行い、BGP session の起動、経路の受信、auto-advertise、plugin の復元より前に終えます。最初に受信した経路から、復元した binding で import 先を決めます
 - binding が名前を挙げる VRF は、config が宣言しなくなっても、その vrf_id のまま残ります
 - binding が `default_locator` に挙げる locator は、API で登録したものも binding より前に戻るので ([locator](#locator))、保存した binding はそのまま auto-advertise を始めます
+- `endpoint_behavior` に plugin の codepoint を持つ binding は、plugin が SID を宣言し直すまで経路を広報しません ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。plugin の復元は binding の復元より後です
 - 保存した binding の auto-advertise を有効にできない場合 (挙げる locator が無い: config に負けて捨てた、locator を保存しない版の state.json から起動した、など) は、warning を出して起動を続けます。binding は残り、auto-advertise だけが止まります。locator を登録してから、同じ内容で `vbctl vrf-bgp bind` を実行すると広告を始めます。config の binding では、これまでどおり起動を止めます
 
 binding の RPC は、state.json への書き込みが成功したときだけ成功を返します。書き込みに失敗した RPC は binding を変えません。メモリ、data plane、state.json は直前の状態のままで、エラーには state file を書けなかったことが出ます (`vrf-bgp bind` / `unbind` は VRF ごとの `errors`、それ以外は `internal`)。同じ RPC を繰り返せばやり直せます。bind では、state.json に書いてから経路の import と広告に使い始めます。unbind では、state.json から消してから外します。どちらも、成功を返していない変更が再起動で現れることはありません。bind が新しく作った VRF は、書き込みに失敗しても VRF として残ります。例外として、state.json の rename が済んだ後に directory の fsync だけが失敗した場合は、エラーを返しても file が新しい内容を持つことがあります。次に state.json を書いたときに、メモリの内容にそろいます。

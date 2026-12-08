@@ -190,3 +190,29 @@ func TestVrfBgpImportRemovalNote(t *testing.T) {
 		}
 	}
 }
+
+// --endpoint-behavior reads decimal and 0x-prefixed codepoints, and empty is
+// the built-in behavior. A codepoint outside the range a binding may name is
+// refused here, as the server would refuse it.
+func TestEndpointBehaviorFlag(t *testing.T) {
+	for in, want := range map[string]uint32{"": 0, " ": 0, "0": 0, "0x8000": 0x8000, "0x8001": 0x8001, "32769": 0x8001, "0XFFFE": 0xFFFE} {
+		got, err := endpointBehaviorFlag(in)
+		if err != nil || got != want {
+			t.Errorf("endpointBehaviorFlag(%q) = (%#x, %v), want %#x", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"plugin", "0x", "-1", "0x10000", "1", "19", "0x7FFF", "0xFFFF", "65535"} {
+		if got, err := endpointBehaviorFlag(in); err == nil {
+			t.Errorf("endpointBehaviorFlag(%q) = %#x, want an error", in, got)
+		}
+	}
+}
+
+func TestRenderEndpointBehavior(t *testing.T) {
+	if got := renderEndpointBehavior(0); got != "-" {
+		t.Errorf("built-in behavior renders %q, want -", got)
+	}
+	if got := renderEndpointBehavior(0x8001); got != "0x8001" {
+		t.Errorf("plugin behavior renders %q, want 0x8001", got)
+	}
+}

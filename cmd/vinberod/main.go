@@ -453,7 +453,14 @@ func buildDaemonCplaneManager(
 			return v.Device.Ifindex, nil
 		},
 		EncapSource: bc.applier.EncapSourceAddr,
-		Store:       cplaneStore,
+		// A VRF binding may name a plugin's endpoint behavior; auto-advertise
+		// then originates the VRF's prefixes with that plugin's SID, and has
+		// to hear when the SID or the claim changes.
+		OnClaimedSIDChange: claimedSIDChangeHook(bc),
+		// The error-returning form: a failed slot read must reach the exporter
+		// as a retryable error, not as "no program loaded".
+		EndpointSlotReadyChecked: vin.GetMapOperations().EndpointPluginReady,
+		Store:                    cplaneStore,
 		// What a plugin's scope is stated in terms of. Both are consulted when
 		// a declaration is applied rather than now, because an operator
 		// registers locators and VRF bindings over RPC after the daemon is up.
@@ -477,6 +484,69 @@ func buildDaemonCplaneManager(
 		},
 		Logger: lg.Named("cplane"),
 	})
+}
+
+// claimedSIDChangeHook is what the plugin manager calls when a plugin's local
+// SIDs or a behavior claim change: auto-advertise reconciles the VRFs bound
+// to a claimed endpoint behavior. Nil when auto-advertise is off.
+func claimedSIDChangeHook(bc *bgpComponents) func(vrfName string, behaviors []uint16) error {
+	if bc.exporter == nil {
+		return nil
+	}
+	return bc.exporter.ReconcileClaimedVRFsFor
+}
+
+// claimedExportMaps is the part of *bpf.MapOperations wireClaimedExport sets
+// its hooks on.
+type claimedExportMaps interface {
+	SetEndpointSlotHooks(onChange func(uint32), preUnregister func(uint32) error)
+}
+
+// claimedSIDSource is the part of *cplane.Manager that serves auto-advertise
+// for VRFs bound to a claimed endpoint behavior.
+type claimedSIDSource interface {
+	export.ClaimedSIDResolver
+	DecapVRFsForSlot(slot uint32) []string
+}
+
+// wireClaimedExport connects auto-advertise to the plugin SIDs it advertises
+// VRFs bound to a claimed endpoint behavior with, before the plugins are
+// restored or registered. The exporter asks the plugin manager for a VRF's
+// SID; the removal of an endpoint program first withdraws the routes naming a
+// SID that dispatches to it, and a program loaded into a slot (or kept after
+// an aborted removal) reconciles the VRFs whose SIDs dispatch to it. SID and
+// claim changes reach the exporter through OnClaimedSIDChange. Nothing is
+// wired when auto-advertise is off (exporter nil).
+func wireClaimedExport(maps claimedExportMaps, sids claimedSIDSource, exporter *export.Exporter) {
+	if exporter == nil {
+		return
+	}
+	exporter.SetClaimedSIDResolver(sids)
+	maps.SetEndpointSlotHooks(
+		func(slot uint32) {
+			vrfs := sids.DecapVRFsForSlot(slot)
+			if len(vrfs) == 0 {
+				exporter.RefreshClaimedVRFs()
+				return
+			}
+			for _, vrfName := range vrfs {
+				_ = exporter.ReconcileClaimedVRFsFor(vrfName, nil)
+			}
+		},
+		func(slot uint32) error {
+			for _, vrfName := range sids.DecapVRFsForSlot(slot) {
+				if err := exporter.ReconcileClaimedVRFsFor(vrfName, nil); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	)
+}
+
+// unwireClaimedExport removes what wireClaimedExport set.
+func unwireClaimedExport(maps claimedExportMaps) {
+	maps.SetEndpointSlotHooks(nil, nil)
 }
 
 func run(cliCtx *cli.Context) error {
@@ -782,6 +852,10 @@ func startBGPRuntime(
 	// advertisements never reach the applier.
 	routeDemux := demux.New(bc.session, bc.session, lg)
 	*routeDemuxOut = routeDemux
+	// Register routeDemux.Stop early so LIFO teardown ordering remains
+	// cplaneMgr.Close -> routeDemux.Stop -> CleanupFIB -> session.Stop even if
+	// a later startup step fails after cplaneMgr is created.
+	cleanups = append(cleanups, routeDemux.Stop)
 	// Behaviors a plugin claims are withheld from the built-in applier, which
 	// would otherwise read an unrecognized codepoint as an ordinary service
 	// SID. Vinbero's own behaviors are not claimable.
@@ -808,6 +882,9 @@ func startBGPRuntime(
 	if err != nil {
 		return nil, fmt.Errorf("build control-plane plugin manager: %w", err)
 	}
+	cleanups = append(cleanups, func() { cplaneMgr.Close(context.Background()) })
+	wireClaimedExport(vin.GetMapOperations(), cplaneMgr, bc.exporter)
+	cleanups = append(cleanups, func() { unwireClaimedExport(vin.GetMapOperations()) })
 	// Under graceful restart the End-of-RIB markers decide when the earlier
 	// run's forwarding state goes; the demux hands them over in stream order,
 	// after the routes they end. Nil otherwise.
@@ -823,7 +900,6 @@ func startBGPRuntime(
 	if err := routeDemux.Start(); err != nil {
 		return nil, fmt.Errorf("subscribe BGP routes: %w", err)
 	}
-	cleanups = append(cleanups, routeDemux.Stop, func() { cplaneMgr.Close(context.Background()) })
 	srv.SetCplaneManager(cplaneMgr)
 	// The neighbors are added only now that the demux is subscribed, so every
 	// route and End-of-RIB marker reaches it live, in the order gobgp
@@ -1534,6 +1610,10 @@ func configToBinding(b config.VrfBindingConfig) (vrfbgp.Binding, error) {
 	if err != nil {
 		return vrfbgp.Binding{}, err
 	}
+	behavior, err := vrfbgp.ParseEndpointBehavior(uint32(b.EndpointBehavior))
+	if err != nil {
+		return vrfbgp.Binding{}, err
+	}
 	return vrfbgp.Binding{
 		VRFName:             b.VRFName,
 		RD:                  b.RD,
@@ -1544,6 +1624,7 @@ func configToBinding(b config.VrfBindingConfig) (vrfbgp.Binding, error) {
 		DefaultLocator:      b.DefaultLocator,
 		Families:            fams,
 		MupGTP4SourcePrefix: mupSrc,
+		EndpointBehavior:    behavior,
 	}, nil
 }
 

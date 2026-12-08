@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -153,6 +154,7 @@ type Manager struct {
 	advertise              *AdvertiseSet
 	localSIDs              *LocalSIDSet
 	encapSource            func() (netip.Addr, error)
+	onClaimedSIDChange     func(vrfName string, behaviors []uint16) error
 	// locatorInfo and vrfBindings are what a scope is stated in terms of.
 	locatorInfo LocatorSource
 	vrfBindings VRFBindingSource
@@ -194,10 +196,11 @@ type Manager struct {
 	// stay comparable across a restart.
 	started time.Time
 
-	mu      sync.Mutex
-	plugins map[string]*plugin
-	closed  bool
-	seq     atomic.Uint64
+	mu              sync.Mutex
+	plugins         map[string]*plugin
+	tentativeClaims *tentativeClaimView
+	closed          bool
+	seq             atomic.Uint64
 }
 
 // plugin is one registered and running module.
@@ -318,7 +321,29 @@ type ManagerConfig struct {
 	// declares an entry that names none. Called at apply time, because a
 	// locator registered over RPC after startup is the common case.
 	EncapSource func() (netip.Addr, error)
-	Logger      *zap.Logger
+	// OnClaimedSIDChange is called whenever the manager changes the answer
+	// of ResolveClaimedVRFSID: it installed a plugin's local SID or is about
+	// to remove one, or a behavior claim moved. A dispatch entry deleted
+	// from the map outside the manager is not reported. The
+	// daemon points it at the VRF auto-advertise path, which then follows
+	// the plugin whatever order the two start in. A non-nil error returned
+	// before SID removal keeps the dispatch entry live until routes naming
+	// it have been withdrawn. It runs on the goroutine that made the change,
+	// inside its reconcile, so it must not call back into the manager except
+	// through ResolveClaimedVRFSID. Nil tells nobody.
+	OnClaimedSIDChange func(vrfName string, behaviors []uint16) error
+	// EndpointSlotReady reports whether a plugin XDP program is currently
+	// loaded in the given endpoint PROG_ARRAY slot. When non-nil,
+	// ResolveClaimedVRFSID withholds a DecapVRF SID until its slot is ready.
+	EndpointSlotReady func(slot uint32) bool
+	// EndpointSlotReadyChecked is EndpointSlotReady for a source that can fail
+	// to read the slot. A non-nil error makes ResolveClaimedVRFSIDChecked
+	// return that error instead of reporting the SID absent: the exporter
+	// still withdraws, and it retries the VRF until a read succeeds and the
+	// route can be advertised again. It takes precedence over
+	// EndpointSlotReady when both are set.
+	EndpointSlotReadyChecked func(slot uint32) (bool, error)
+	Logger                   *zap.Logger
 }
 
 // NewManager builds an empty manager.
@@ -370,6 +395,18 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		started:     time.Now(),
 		plugins:     make(map[string]*plugin),
 		unrestored:  make(map[string]UnrestoredPlugin),
+	}
+	if cfg.OnClaimedSIDChange != nil {
+		m.onClaimedSIDChange = cfg.OnClaimedSIDChange
+		m.localSIDs.SetChangeHook(cfg.OnClaimedSIDChange)
+		if m.claims != nil {
+			m.claims = notifyingClaims{BehaviorClaims: m.claims, changed: cfg.OnClaimedSIDChange}
+		}
+	}
+	if cfg.EndpointSlotReadyChecked != nil {
+		m.localSIDs.SetCheckedEndpointSlotChecker(cfg.EndpointSlotReadyChecked)
+	} else if cfg.EndpointSlotReady != nil {
+		m.localSIDs.SetEndpointSlotChecker(cfg.EndpointSlotReady)
 	}
 	// Share the grant lease with the local-SID tracker so install serializes
 	// against VrfDelete on the same lock the server also takes.
@@ -645,19 +682,28 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	return policy, nil
 }
 
-// acquirePluginClaims sets behavior claims before anything is instantiated so
-// a behavior another plugin holds stops the registration early. The previous
-// set is returned so a later failure can restore it: releasing the claims of a
-// plugin that is still running would hand its routes straight to the built-in
-// appliers, which is worse than the failed upgrade.
+// acquirePluginClaims reserves union(previousClaims, reg.Behaviors) before
+// building so a behavior another plugin holds stops registration early while
+// keeping any dropped behaviors withheld from built-ins across build and
+// dropped-claim export withdrawal. The raw claims switch to reg.Behaviors
+// immediately before subscribePlugin (as required by
+// TestFailedRegistrationRestoresBuiltinLiveClaims), and restoreClaims puts
+// previousClaims back on any failure.
 func (m *Manager) acquirePluginClaims(reg Registration) ([]uint16, error) {
-	if m.claims != nil {
-		previousClaims := m.claims.Claims(reg.Name)
-		// Replace rather than release-then-claim: an upgrade that drops a
-		// behavior must give it up, and doing that as two steps leaves a
-		// window where another plugin can take a codepoint this one still
-		// holds, which restoreClaims could then not put back.
-		if err := m.claims.Replace(reg.Name, reg.Behaviors); err != nil {
+	if raw := m.rawClaims(); raw != nil {
+		previousClaims := slices.Clone(raw.Claims(reg.Name))
+		// Pin the export view BEFORE mutating raw so a concurrent
+		// ResolveClaimedVRFSID cannot observe newly added claims (or revive a
+		// dead/absent plugin's kept claims) before build, subscribe, and prune
+		// succeed.
+		if m.isPluginLive(reg.Name) {
+			m.setTentativeClaims(reg.Name, previousClaims)
+		} else {
+			m.setTentativeClaims(reg.Name, nil)
+		}
+		union := unionCodepoints(previousClaims, reg.Behaviors)
+		if err := raw.Replace(reg.Name, union); err != nil {
+			m.clearTentativeClaims()
 			return nil, err
 		}
 		return previousClaims, nil
@@ -681,6 +727,44 @@ func (m *Manager) subscribePlugin(reg Registration) (func(), error) {
 	// overlap costs a duplicate event, which a consumer declaring desired sets
 	// absorbs.
 	return subscribe(reg.Name, reg.Families, m.handlerFor(reg.Name))
+}
+
+func (m *Manager) prepareClaimsForSubscribe(ctx context.Context, reg Registration, p *plugin, previousClaims []uint16) error {
+	if err := m.withdrawDroppedClaims(ctx, reg, p, previousClaims); err != nil {
+		return err
+	}
+	if raw := m.rawClaims(); raw != nil {
+		if err := raw.Replace(reg.Name, reg.Behaviors); err != nil {
+			m.teardown(ctx, p)
+			m.restoreClaims(reg.Name, previousClaims)
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) installPluginGeneration(
+	reg Registration,
+	p *plugin,
+	cancel func(),
+) (old *plugin, existed bool, wasInactive bool, preserveInput bool, inst pluginInstance) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	old, existed = m.plugins[reg.Name]
+	wasInactive = !existed || old.dead
+	if wasInactive && m.tentativeClaims != nil && m.tentativeClaims.plugin == reg.Name {
+		// Determine visibility at the generation swap itself: if old died
+		// asynchronously during build or subscribe, pin tentativeClaims to
+		// nil before installing the live replacement so kept claims remain
+		// hidden until PruneOutOfScope succeeds.
+		m.tentativeClaims = &tentativeClaimView{plugin: reg.Name, claims: nil}
+	}
+	preserveInput = sameInputAuthority(old, reg) && bytes.Equal(old.reg.Config, reg.Config)
+	// Reserve registration replay before the new generation becomes observable.
+	p.pendingSnapshots++
+	m.plugins[reg.Name] = p
+	p.cancel = cancel
+	return old, existed, wasInactive, preserveInput, p.inst
 }
 
 // Register starts a plugin.
@@ -734,6 +818,9 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		m.restoreClaims(reg.Name, previousClaims)
 		return err
 	}
+	if err := m.prepareClaimsForSubscribe(ctx, reg, p, previousClaims); err != nil {
+		return err
+	}
 
 	// Everything that can still fail happens before the running plugin is
 	// touched. Subscribing is the last of those, and on an upgrade it used to
@@ -749,20 +836,12 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		return fmt.Errorf("cplane: subscribe plugin %q: %w", reg.Name, err)
 	}
 
-	m.mu.Lock()
-	old, existed := m.plugins[reg.Name]
-	preserveInput := sameInputAuthority(old, reg) && bytes.Equal(old.reg.Config, reg.Config)
-	// Reserve registration replay before the new generation becomes observable.
-	p.pendingSnapshots++
+	old, existed, wasInactive, preserveInput, inst := m.installPluginGeneration(reg, p, cancel)
 	defer func() {
 		m.mu.Lock()
 		p.pendingSnapshots--
 		m.mu.Unlock()
 	}()
-	m.plugins[reg.Name] = p
-	p.cancel = cancel
-	inst := p.inst
-	m.mu.Unlock()
 
 	if ds, ok := m.source.(delegationSource); ok {
 		if policy != nil {
@@ -805,6 +884,7 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 				zap.String("plugin", reg.Name), zap.Int("removed", removed))
 		}
 	}
+	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
 
 	if (m.claims != nil && len(reg.Behaviors) > 0) || (policy != nil && policy.hasDelegation()) {
 		if r, ok := m.source.(BuiltinRetractor); ok {
@@ -864,7 +944,9 @@ func (m *Manager) failPrune(ctx context.Context, reg Registration, p *plugin, re
 	if cur, ok := m.plugins[reg.Name]; ok && cur == p {
 		delete(m.plugins, reg.Name)
 	}
+	m.tentativeClaims = nil
 	m.mu.Unlock()
+	_ = m.notifyClaimedSIDChange("", nil)
 
 	// Persist the narrowing so a restart retries the prune rather than
 	// bringing back the wider grants. A store failure here is logged, not
@@ -1224,10 +1306,14 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 // restoreClaims puts a plugin's previous behaviors back after a failed
 // registration.
 func (m *Manager) restoreClaims(name string, behaviors []uint16) {
-	if m.claims == nil {
+	raw := m.rawClaims()
+	if raw == nil {
+		m.clearTentativeClaims()
 		return
 	}
-	if err := m.claims.Replace(name, behaviors); err != nil {
+	err := raw.Replace(name, behaviors)
+	m.clearTentativeClaims()
+	if err != nil {
 		// Nothing else can hold them -- they were this plugin's a moment
 		// ago -- so this should not happen; say so loudly if it does,
 		// because the running instance is now unprotected.
@@ -1235,6 +1321,7 @@ func (m *Manager) restoreClaims(name string, behaviors []uint16) {
 			zap.String("plugin", name), zap.Error(err))
 		return
 	}
+	_ = m.notifyClaimedSIDChange("", nil)
 	if source, ok := m.source.(BuiltinClaimRefresher); ok {
 		source.RefreshBuiltinClaims()
 	}
@@ -1282,6 +1369,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 			m.plugins[name] = p
 		}
 		m.mu.Unlock()
+		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: flush plugin %q: %w", name, err)
 	}
 
@@ -1292,6 +1380,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		p.dead = true
 		m.plugins[name] = p
 		m.mu.Unlock()
+		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: remove plugin %q from store: %w", name, err)
 	}
 
@@ -1399,17 +1488,13 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	p.ops.DiscardTransactions()
 	if p.reg.Input != nil {
 		if err := p.ops.failInput(cause.Error()); err != nil {
-			m.mu.Lock()
-			p.dead = true
-			m.mu.Unlock()
+			m.markPluginDead(p)
 			return
 		}
 	}
 
 	if restarts > maxRestarts {
-		m.mu.Lock()
-		p.dead = true
-		m.mu.Unlock()
+		m.markPluginDead(p)
 		m.logger.Error("control-plane plugin stopped after repeated failures; "+
 			"its data-plane state is left in place for inspection",
 			zap.String("plugin", p.name),
@@ -1439,9 +1524,7 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	ctx := context.Background()
 	inst, err := m.instantiate(ctx, reg, p.config, p.ops, p.compilationCache)
 	if err != nil {
-		m.mu.Lock()
-		p.dead = true
-		m.mu.Unlock()
+		m.markPluginDead(p)
 		m.logger.Error("could not re-instantiate a control-plane plugin",
 			zap.String("plugin", p.name), zap.Error(err))
 		return

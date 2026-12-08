@@ -212,6 +212,41 @@ type Binding struct {
 	// operator input through ParseMUPGTP4SourcePrefix before storing. It is
 	// a comparable value so binding snapshots copy and compare it as-is.
 	MupGTP4SourcePrefix netip.Prefix
+	// EndpointBehavior selects the SRv6 endpoint behavior the auto-advertise
+	// path (pkg/bgp/export) signals for this VRF's local prefixes. Zero is
+	// the built-in pair: End.DT4 for VPNv4 and End.DT6 for VPNv6, on service
+	// SIDs the exporter mints from DefaultLocator. A non-zero value is a
+	// codepoint a control-plane plugin claims: the prefixes are advertised
+	// with that codepoint and the local SID the claiming plugin holds for
+	// decapsulation into this VRF, and only while it holds one. Parse
+	// operator input through ParseEndpointBehavior before storing.
+	EndpointBehavior uint16
+}
+
+// A binding's non-zero endpoint_behavior lies in
+// [MinClaimedEndpointBehavior, MaxClaimedEndpointBehavior]: the Private Use
+// block of the SRv6 Endpoint Behaviors registry (0x8000-0x87FF, RFC 8986
+// 10.2.1) and the reserved block above it. The assigned codepoints below
+// are the ones Vinbero implements itself or may come to, and 0xFFFF is
+// Opaque (RFC 8986 10.2.1), which names no behavior a receiver could act on.
+const (
+	MinClaimedEndpointBehavior = 0x8000
+	MaxClaimedEndpointBehavior = 0xFFFE
+)
+
+// ParseEndpointBehavior validates a binding's endpoint_behavior as it comes
+// from the config file, the API or the state file. Zero keeps the built-in
+// End.DT4 / End.DT6 advertisement. Shared by every boundary so the accepted
+// range cannot drift between them.
+func ParseEndpointBehavior(v uint32) (uint16, error) {
+	if v == 0 {
+		return 0, nil
+	}
+	if v < MinClaimedEndpointBehavior || v > MaxClaimedEndpointBehavior {
+		return 0, fmt.Errorf("endpoint_behavior %#x: must be 0 (built-in End.DT4/End.DT6) or a plugin's codepoint in %#x-%#x",
+			v, MinClaimedEndpointBehavior, MaxClaimedEndpointBehavior)
+	}
+	return uint16(v), nil
 }
 
 // Normalize returns a copy of b with Families and the legacy ImportRTs /
@@ -420,6 +455,9 @@ func (m *Manager) VRF() *vrf.Manager { return m.vrf }
 func (m *Manager) Bind(b Binding) error {
 	if b.VRFName == "" {
 		return ErrEmptyVRFName
+	}
+	if _, err := ParseEndpointBehavior(uint32(b.EndpointBehavior)); err != nil {
+		return err
 	}
 	// VRF identity is independent of the binding's lifetime.
 	if _, err := m.vrf.Ensure(b.VRFName); err != nil {

@@ -907,6 +907,44 @@ session 側で producer を記録し、withdraw は自分が出した経路に�
 すると経路自体が消えるのに、先に出した側は広告中のつもりで戻しません。
 先に出した方が保持し、拒否された側には理由を返します。
 
+### VRF の auto-advertise を plugin の SID で出す
+
+plugin が `advertise` で出す経路は、plugin が宣言した prefix です。VRF の kernel
+table に出入りする経路 (CNI が足す pod の /32 など) を plugin の behavior で出す
+ときは、plugin に経路を数えさせず、VRF binding の `endpoint_behavior` に plugin が
+claim する codepoint を書きます。auto-advertise の exporter が、VRF の table の経路を
+plugin の SID と codepoint で広報します ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。
+producer は exporter (`vinbero:export`) のままで、plugin に `advertise` の capability は
+要りません。経路は plugin の quota にも数えません。
+
+exporter が使う SID は、次をすべて満たすものです。
+
+- binding の codepoint を claim している plugin が確保した local SID である
+- `decap_vrf` が binding の VRF である
+- argument を持たない (`argument_len` が 0)。argument 付きの SID は、headend が
+  argument を埋めてから使う形なので、そのまま service SID にはしません
+- data plane への install が済んでいる。再起動の直後で plugin がまだ宣言し直して
+  いない SID ([local SID と daemon 再起動](#local-sid-と-daemon-再起動)) は使いません
+- SID の dispatch 先の endpoint slot に、plugin の XDP program が入っている
+
+該当する SID がちょうど 1 つのときだけ広報します。0 個でも 2 個以上でも広報せず、
+広報済みの経路は取り消します。条件の一部しか満たさない SID は数えないので、
+program をまだ入れていない slot の SID がもう 1 つあっても、条件を満たす 1 つで
+広報します。built-in の End.DT4 / End.DT6 に切り替えることは
+ありません。plugin の SID の install、撤去、claim の変更のたびに exporter が
+見直すので、binding と plugin の登録の順序は問いません。SID の撤去と endpoint slot の
+program の削除では、dispatch や program を消す前に経路を取り消し、取り消しに失敗
+すれば撤去を中止します。
+
+plugin の側は、local SID を `decap_vrf` 付きで確保し、同じ codepoint の経路を
+受け取って headend に書くだけです。`sdk/examples/cplane-custom-behavior` は、
+`capabilities` を `headend` と `local_sid`、config を
+`{"routing":{"decap_vrf":"tenant-a","headend_vrf":"tenant-a"}}` にするとこの形で
+動きます。受信した経路は 1 本ずつ追跡し、event の batch ごとに、その時点の経路の
+集合を headend の VRF に宣言し直します。host は前回の集合との差分だけを map に
+書くので ([headend の差分適用](#headend-の差分適用))、/32 が 1 本増減しても、ほかの
+entry は書き換わりません。
+
 ## 既知の限界
 
 headend の差分適用 (上記) は、owner の集合を map の全走査で求める処理を、

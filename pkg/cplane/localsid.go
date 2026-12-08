@@ -175,6 +175,14 @@ type LocalSIDSet struct {
 	// swept records the owners whose leftovers from a previous daemon run
 	// have already been cleared.
 	swept map[bpf.OwnerTag]bool
+	// onChange is told when what DecapSID answers may have changed
+	// (SetChangeHook). Nil tells nobody.
+	onChange func(vrfName string, behaviors []uint16) error
+	// slotReady reports whether an endpoint PROG_ARRAY slot holds a loaded
+	// XDP program (SetEndpointSlotChecker, SetCheckedEndpointSlotChecker). A
+	// non-nil error means the slot could not be read, which says nothing
+	// about whether a program is there. Nil disables slot gating.
+	slotReady func(uint32) (bool, error)
 }
 
 // NewLocalSIDSet builds the tracker. alloc and sids may be nil, in which
@@ -318,6 +326,7 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 	l.mu.Lock()
 	current[name] = updated
 	l.mu.Unlock()
+	_ = l.changed(updated.decapVRF, nil)
 	return updated, nil
 }
 
@@ -358,6 +367,7 @@ func (l *LocalSIDSet) allocateAndInstall(
 	l.mu.Lock()
 	current[name] = allocated
 	l.mu.Unlock()
+	_ = l.changed(allocated.decapVRF, nil)
 	return allocated, nil
 }
 
@@ -714,7 +724,9 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 // must reinstall it, and advertisement must wait for that install to succeed.
 // Only the map layer may delete the grant, using the exact owned entry's index.
 func (l *LocalSIDSet) removeEntry(owner bpf.OwnerTag, got AllocatedSID) error {
-	l.markSIDUnconfirmed(owner, got)
+	if err := l.prepareSIDRemoval(owner, got); err != nil {
+		return err
+	}
 	prefix := got.dispatchPrefix()
 	if err := l.sids.DeleteSidFunction(prefix, owner); err != nil {
 		return fmt.Errorf("local sid %q: remove %s: %w", got.Name, prefix, err)

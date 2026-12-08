@@ -247,6 +247,7 @@ func TestVrfBgpList_RoundTripsNewFields(t *testing.T) {
 				MaxPrefixes:         42,
 				DefaultLocator:      "LOC1",
 				MupGtp4SourcePrefix: "fd00:d::/64",
+				EndpointBehavior:    0x8001,
 			},
 		},
 	})); err != nil {
@@ -277,6 +278,79 @@ func TestVrfBgpList_RoundTripsNewFields(t *testing.T) {
 	}
 	if got := b.GetMupGtp4SourcePrefix(); got != "fd00:d::/64" {
 		t.Errorf("mup_gtp4_source_prefix = %q, want fd00:d::/64", got)
+	}
+	if got := b.GetEndpointBehavior(); got != 0x8001 {
+		t.Errorf("endpoint_behavior = %#x, want 0x8001", got)
+	}
+}
+
+// An endpoint behavior outside 0x8000-0xFFFE is a per-item error and nothing
+// is stored; 0 and the range are accepted.
+func TestVrfBgpBind_EndpointBehaviorValidation(t *testing.T) {
+	s := NewVrfBgpServer(vrfbgp.NewManager(), nil, nil, nil, nil, nil)
+	bad := []*v1.VrfBgpBinding{
+		{VrfName: "v1", Rd: "65001:1", EndpointBehavior: 0x0013},
+		{VrfName: "v2", Rd: "65001:2", EndpointBehavior: 0x7FFF},
+		{VrfName: "v3", Rd: "65001:3", EndpointBehavior: 0xFFFF},
+		{VrfName: "v4", Rd: "65001:4", EndpointBehavior: 0x18001},
+	}
+	resp, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{Bindings: bad}))
+	if err != nil {
+		t.Fatalf("VrfBgpBind: %v", err)
+	}
+	if len(resp.Msg.Errors) != len(bad) || len(resp.Msg.Bound) != 0 {
+		t.Errorf("every out-of-range behavior must be a per-item error; bound=%v errors=%v",
+			resp.Msg.Bound, resp.Msg.Errors)
+	}
+	if got := s.mgr.List(); len(got) != 0 {
+		t.Errorf("no invalid binding may be stored; got %+v", got)
+	}
+	good := []*v1.VrfBgpBinding{
+		{VrfName: "g1", Rd: "65001:1"},
+		{VrfName: "g2", Rd: "65001:2", EndpointBehavior: 0x8000},
+		{VrfName: "g3", Rd: "65001:3", EndpointBehavior: 0xFFFE},
+	}
+	resp, err = s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{Bindings: good}))
+	if err != nil {
+		t.Fatalf("VrfBgpBind: %v", err)
+	}
+	if len(resp.Msg.Errors) != 0 || len(resp.Msg.Bound) != len(good) {
+		t.Errorf("valid behaviors refused: bound=%v errors=%v", resp.Msg.Bound, resp.Msg.Errors)
+	}
+}
+
+// The endpoint behavior reaches the exporter with the binding, a route-target
+// edit keeps it, and an UpdateBinding that omits it returns the VRF to the
+// built-in behavior (a full replace, like every other field).
+func TestVrfBgpBind_EndpointBehaviorReachesExporter(t *testing.T) {
+	exp := &fakeVrfExporter{}
+	s := NewVrfBgpServer(vrfbgp.NewManager(), exp, nil, nil, nil, nil)
+	ctx := context.Background()
+	if _, err := s.VrfBgpBind(ctx, connect.NewRequest(&v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{{
+		VrfName: "tenant-a", Rd: "65000:100", Redistribute: []string{"static"}, EndpointBehavior: 0x8001,
+		Families: map[string]*v1.VrfBgpFamily{"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:100", Direction: "both"}}}},
+	}}})); err != nil {
+		t.Fatalf("VrfBgpBind: %v", err)
+	}
+	if got := exp.enabled["tenant-a"].EndpointBehavior; got != 0x8001 {
+		t.Fatalf("exporter got endpoint behavior %#x, want 0x8001", got)
+	}
+	if _, err := s.AddRouteTarget(ctx, connect.NewRequest(&v1.AddRouteTargetRequest{
+		VrfName: "tenant-a", Family: "vpnv4", RouteTarget: &v1.VrfBgpRouteTarget{Rt: "65000:101", Direction: "export"},
+	})); err != nil {
+		t.Fatalf("AddRouteTarget: %v", err)
+	}
+	if got := exp.enabled["tenant-a"]; got.EndpointBehavior != 0x8001 || len(got.ExportRTsForFamily(bgp.FamilyVPNv4)) != 2 {
+		t.Errorf("a route-target edit must keep the endpoint behavior: %+v", got)
+	}
+	if _, err := s.UpdateBinding(ctx, connect.NewRequest(&v1.UpdateBindingRequest{Binding: &v1.VrfBgpBinding{
+		VrfName: "tenant-a", Rd: "65000:100", Redistribute: []string{"static"}, DefaultLocator: "LOC1",
+		Families: map[string]*v1.VrfBgpFamily{"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:100", Direction: "both"}}}},
+	}})); err != nil {
+		t.Fatalf("UpdateBinding: %v", err)
+	}
+	if got := exp.enabled["tenant-a"].EndpointBehavior; got != 0 {
+		t.Errorf("a replace without an endpoint behavior kept %#x", got)
 	}
 }
 

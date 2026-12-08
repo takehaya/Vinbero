@@ -7,8 +7,10 @@
 // VPN route, resolves its route targets to a VRF, and installs a headend
 // encap entry, the export path takes a VRF-local prefix, composes the VRF's
 // export route targets and its End.DT4/DT6 service SID, and advertises a VPN
-// route. The exporter also auto-advertises main-table IPv6 prefixes as IPv6
-// unicast (underlay reachability). It owns its RouteWatcher: Start enables
+// route. A binding that names a plugin's endpoint behavior is advertised with
+// the SID that plugin holds for the VRF instead (claimed.go). The exporter
+// also auto-advertises main-table IPv6 prefixes as IPv6 unicast (underlay
+// reachability). It owns its RouteWatcher: Start enables
 // every VRF binding that lists a redistribute set and begins watching, so the
 // daemon wiring is a single Start / Stop pair (mirroring vinbero.StartFDBWatcher).
 package export
@@ -80,6 +82,10 @@ type vrfState struct {
 	// the cap-reached warning logs once per crossing instead of once per dropped
 	// prefix. A withdraw that frees headroom clears it.
 	atLimit bool
+	// claimed is set for a binding whose EndpointBehavior names a plugin's
+	// codepoint. Such a VRF has no v4SID / v6SID: its routes name the
+	// plugin's SID. Nil for the built-in End.DT4 / End.DT6.
+	claimed *claimedState
 }
 
 // underlayState tracks the IPv6 unicast underlay prefixes advertised from the
@@ -135,6 +141,28 @@ type Exporter struct {
 	// takes a VRF's earlier SIDs back, and a failed start leaves what it
 	// found in place.
 	retained *RetainedSIDs
+	// claimedSIDs resolves the SID of a VRF bound to a claimed endpoint
+	// behavior (SetClaimedSIDResolver); nil resolves none.
+	claimedSIDs ClaimedSIDResolver
+	// stopping is set, under mu, as soon as Stop or Detach begins: from then
+	// on no claimed-behavior route is originated, and ReconcileClaimedVRFsFor
+	// keeps refusing SID removal while such routes remain advertised.
+	// detached is set when Detach (graceful restart) began it: the routes
+	// stay advertised on purpose and are not withdrawn.
+	stopping bool
+	detached bool
+	// dirtyClaimed holds the claimed-behavior VRFs whose last reconcile had
+	// a failed advertise or withdraw, or could not check the plugin's SID.
+	// pendingWithdraw holds the routes of claimed-behavior VRFs whose
+	// withdrawal failed in DisableVRF or Close, keyed by wire identity. The
+	// retry timer works through both; retrying is set while it runs.
+	// Guarded by mu.
+	dirtyClaimed    map[string]struct{}
+	pendingWithdraw map[bgp.RouteKey]pendingClaimedWithdraw
+	retryTimer      *time.Timer
+	retryGen        uint64
+	retryBackoff    time.Duration
+	retrying        bool
 }
 
 // SetRetainedSIDs makes the exporter take back the service SIDs an earlier
@@ -162,6 +190,9 @@ func New(advertiser bgp.RouteAdvertiser, sidOps SidOps, locators *locator.Manage
 		logger:      logger.Named("bgp.export"),
 		vrfs:        make(map[string]*vrfState),
 		byTable:     make(map[uint32]*vrfState),
+		// For VRFs bound to a claimed endpoint behavior (claimed.go).
+		dirtyClaimed:    make(map[string]struct{}),
+		pendingWithdraw: make(map[bgp.RouteKey]pendingClaimedWithdraw),
 	}
 	// Nest the watcher's logger under bgp.export so its lines are attributable.
 	e.watcher = netlinkwatch.NewRouteWatcher(e, e.logger)
@@ -278,7 +309,7 @@ func (e *Exporter) unwind(names []string) {
 // meant for graceful shutdown: the watcher stops first so no new advertisement
 // races the withdraw, then Close drains the advertised state.
 func (e *Exporter) Stop() {
-	e.halt()
+	e.halt(false)
 	e.Close()
 }
 
@@ -290,12 +321,12 @@ func (e *Exporter) Stop() {
 // routing tables; the peers drop the ones it no longer advertises when they
 // receive its End-of-RIB.
 func (e *Exporter) Detach() {
-	e.halt()
+	e.halt(true)
 }
 
 // halt stops the route watcher and waits for the replay dumps in flight, so
-// nothing advertises after it returns.
-func (e *Exporter) halt() {
+// nothing advertises after it returns. detached is true for Detach.
+func (e *Exporter) halt(detached bool) {
 	// Flip stopped under opMu first so no AddVRF can launch a new replay dump
 	// after this point: every dumpWG.Go runs while opMu is held, and AddVRF
 	// rechecks stopped under the same opMu, so dumpWG.Wait below cannot race a
@@ -303,6 +334,14 @@ func (e *Exporter) halt() {
 	e.opMu.Lock()
 	e.stopped = true
 	e.opMu.Unlock()
+	// Claimed-behavior VRFs stop originating now, and their retries stop.
+	// Built-in VRFs and the underlay keep processing the route events still
+	// in flight until the watcher has stopped.
+	e.mu.Lock()
+	e.stopping = true
+	e.detached = detached
+	e.stopRetryTimerLocked()
+	e.mu.Unlock()
 	e.watcher.Stop()
 	// Wait for any in-flight runtime replay dumps to finish before withdrawing,
 	// so a late DumpTable cannot re-advertise a prefix after Close drains it.
@@ -316,6 +355,12 @@ func (e *Exporter) halt() {
 // without an RD or a default locator is rejected. EnableVRF does not itself
 // advertise anything; advertisements follow from OnRoute as prefixes appear.
 //
+// A binding that names a plugin's endpoint behavior mints no SID and needs
+// no default locator: its routes name the SID the claiming plugin holds for
+// the VRF, resolved when a prefix appears and on RefreshClaimedVRFs. Such a
+// binding needs an RD no other enabled VRF uses, and a built-in binding is
+// refused the RD of an enabled claimed-behavior VRF.
+//
 // Normalize runs first so a unit-test or any legacy caller that set only
 // the flat ExportRTs sees populated Families in buildVPNRoute.
 func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
@@ -323,7 +368,8 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	if b.RD == "" {
 		return 0, fmt.Errorf("vrf %q: rd is required for auto advertise", b.VRFName)
 	}
-	if b.DefaultLocator == "" {
+	claimed := b.EndpointBehavior != 0
+	if b.DefaultLocator == "" && !claimed {
 		return 0, fmt.Errorf("vrf %q: default_locator is required for auto advertise", b.VRFName)
 	}
 
@@ -350,6 +396,20 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		return 0, fmt.Errorf("vrf %q: routing table %d is already exported by vrf %q",
 			b.VRFName, table, existing.binding.VRFName)
 	}
+	if other, conflict := e.claimedRDConflictLocked(b); conflict {
+		return 0, claimedRDConflictError(b, other)
+	}
+
+	st := &vrfState{
+		binding:    b,
+		table:      table,
+		ifindex:    ifindex,
+		advertised: make(map[bgp.RouteKey]struct{}),
+	}
+	if claimed {
+		e.enableClaimedLocked(st)
+		return table, nil
+	}
 
 	v4SID, err := e.installEndpointSID(b.DefaultLocator, ifindex, endpointActionDT4)
 	if err != nil {
@@ -364,14 +424,7 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		return 0, fmt.Errorf("vrf %q: install End.DT6 SID: %w", b.VRFName, err)
 	}
 
-	st := &vrfState{
-		binding:    b,
-		table:      table,
-		ifindex:    ifindex,
-		v4SID:      v4SID,
-		v6SID:      v6SID,
-		advertised: make(map[bgp.RouteKey]struct{}),
-	}
+	st.v4SID, st.v6SID = v4SID, v6SID
 	e.vrfs[b.VRFName] = st
 	e.byTable[table] = st
 	e.logger.Info("VRF enabled for auto advertise",
@@ -381,9 +434,30 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	return table, nil
 }
 
+// enableClaimedLocked registers st, a VRF whose binding names a plugin's
+// endpoint behavior. Nothing is minted or installed: the SID is the
+// plugin's, and it is looked up now only so the log says whether the VRF can
+// advertise yet. The caller holds e.mu.
+func (e *Exporter) enableClaimedLocked(st *vrfState) {
+	st.claimed = newClaimedState()
+	e.vrfs[st.binding.VRFName] = st
+	e.byTable[st.table] = st
+	e.logger.Info("VRF enabled for auto advertise with a plugin's endpoint behavior",
+		zap.String("vrf", st.binding.VRFName), zap.String("rd", st.binding.RD),
+		zap.Uint32("table", st.table), zap.Uint16("endpoint_behavior", st.binding.EndpointBehavior))
+	_ = e.syncClaimedLocked(st)
+	if !st.claimed.current.sid.IsValid() {
+		e.logger.Info("no plugin SID serves the VRF's claimed endpoint behavior yet; its VRF-local prefixes are advertised once one does",
+			zap.String("vrf", st.binding.VRFName), zap.Uint16("endpoint_behavior", st.binding.EndpointBehavior))
+	}
+}
+
 // DisableVRF withdraws every prefix advertised for vrfName and releases its
 // Endpoint SIDs back to the locator pool. It returns the routing table the VRF
-// used (so a caller can unregister it) and ok=false for an unknown VRF.
+// used (so a caller can unregister it) and ok=false for an unknown VRF. A VRF
+// bound to a plugin's endpoint behavior has no SID of the exporter's to
+// release, and a withdrawal that fails for it is kept and retried
+// (pendingWithdraw): its route names a SID that may be about to go.
 func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -391,14 +465,22 @@ func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 	if !ok {
 		return 0, false
 	}
+	e.setClaimedDirtyLocked(vrfName, false)
 	for key := range st.advertised {
 		if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
 			e.logger.Warn("withdraw on disable",
 				zap.String("vrf", vrfName), zap.String("prefix", key.Prefix), zap.Error(err))
+			if st.claimed != nil {
+				e.addPendingWithdrawLocked(key, pendingClaimedWithdraw{vrf: vrfName, behavior: st.binding.EndpointBehavior})
+			}
+			continue
 		}
+		e.deletePendingWithdrawLocked(key)
 	}
-	e.removeEndpointSID(st.v4SID)
-	e.removeEndpointSID(st.v6SID)
+	if st.claimed == nil {
+		e.removeEndpointSID(st.v4SID)
+		e.removeEndpointSID(st.v6SID)
+	}
 	delete(e.byTable, st.table)
 	delete(e.vrfs, vrfName)
 	e.logger.Info("VRF disabled for auto advertise", zap.String("vrf", vrfName))
@@ -411,6 +493,7 @@ func (e *Exporter) forgetVRF(vrfName string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if st, ok := e.vrfs[vrfName]; ok {
+		e.setClaimedDirtyLocked(vrfName, false)
 		delete(e.byTable, st.table)
 		delete(e.vrfs, vrfName)
 	}
@@ -431,6 +514,7 @@ func (e *Exporter) Close() {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	_ = e.retryPendingWithdrawsLocked("", nil)
 	if e.underlay != nil {
 		for key := range e.underlay.advertised {
 			if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
@@ -465,6 +549,16 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 	if e.vrfAdvertiseUnchanged(b) {
 		return nil
 	}
+	// An RD EnableVRF would refuse is refused before the VRF is torn down,
+	// so a rejected re-bind leaves the current one advertising.
+	if len(b.Redistribute) > 0 {
+		e.mu.Lock()
+		other, conflict := e.claimedRDConflictLocked(b)
+		e.mu.Unlock()
+		if conflict {
+			return claimedRDConflictError(b, other)
+		}
+	}
 	// Replace any existing enablement so a re-bind updates cleanly instead of
 	// hitting EnableVRF's already-enabled check, which would leave the exporter
 	// advertising while the handler rolls the manager binding back (desync).
@@ -481,7 +575,8 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 // same VPNv4/VPNv6 advertisements and SIDs as the current state, so AddVRF
 // can skip a needless flap. It compares the binding fields that shape
 // origination first (RD, export RTs, default locator, MaxPrefixes,
-// redistribute set) and only resolves the device when those match -- the
+// redistribute set, endpoint behavior) and only resolves the device when
+// those match -- the
 // remaining trigger is a VRF netdev recreated under the same name with a
 // new ifindex/table. A transient resolve failure on an otherwise-unchanged
 // binding is treated as unchanged so a momentary netlink error does not
@@ -498,8 +593,9 @@ func (e *Exporter) vrfAdvertiseUnchanged(b vrfbgp.Binding) bool {
 		return false
 	}
 	if st.binding.RD != b.RD ||
-		st.binding.DefaultLocator != b.DefaultLocator ||
+		(b.EndpointBehavior == 0 && st.binding.DefaultLocator != b.DefaultLocator) ||
 		st.binding.MaxPrefixes != b.MaxPrefixes ||
+		st.binding.EndpointBehavior != b.EndpointBehavior ||
 		!sameStringSet(st.binding.ExportRTsForFamily(bgp.FamilyVPNv4), b.ExportRTsForFamily(bgp.FamilyVPNv4)) ||
 		!sameStringSet(st.binding.ExportRTsForFamily(bgp.FamilyVPNv6), b.ExportRTsForFamily(bgp.FamilyVPNv6)) ||
 		!sameStringSet(st.binding.Redistribute, b.Redistribute) {
@@ -583,6 +679,12 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 	if !ok {
 		return
 	}
+	if st.claimed != nil {
+		if !e.stopping {
+			e.onClaimedRoute(st, prefix, added)
+		}
+		return
+	}
 	vr := e.buildVPNRoute(st, prefix)
 	key := vr.Key()
 	if added && len(vr.RTs) == 0 {
@@ -622,6 +724,9 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 				zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix), zap.Error(err))
 			return
 		}
+		// A claimed-behavior binding this VRF had before may have left the
+		// same route's withdrawal pending; this advertisement supersedes it.
+		e.deletePendingWithdrawLocked(key)
 		st.advertised[key] = struct{}{}
 		e.logger.Info("auto-advertised VRF-local prefix",
 			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
@@ -723,6 +828,15 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 		RTs:     rts,
 		SRv6SID: sid.String(),
 		NextHop: e.nextHop,
+	}
+	if c := st.claimed; c != nil {
+		// The plugin's SID, its behavior codepoint and the structure the
+		// plugin's SID was installed with, for either family: what the
+		// behavior decapsulates is the plugin's to define.
+		r.SRv6SID = c.current.sid.String()
+		r.EndpointBehavior = st.binding.EndpointBehavior
+		r.SIDStructure = c.current.structure
+		return r
 	}
 	// The SID Structure Sub-Sub-TLV (RFC 9252 §3.2.1) takes its lengths
 	// from the owning locator, except ArgumentLen: RFC 9252 §3.2.1.1 defines

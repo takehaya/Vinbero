@@ -99,6 +99,15 @@ message VrfBgpBinding {
   // F-TEID entries install under.
   reserved 11;
   reserved "mup_uplink_interfaces";
+
+  // SRv6 endpoint behavior codepoint auto-advertise signals for this VRF's
+  // local prefixes. 0 is the built-in End.DT4 / End.DT6 on service SIDs
+  // minted from default_locator. A non-zero value (0x8000-0xFFFE) names a
+  // codepoint a control-plane plugin claims: the prefixes are advertised
+  // with it and the local SID that plugin holds with this VRF as its decap
+  // VRF, and nothing is advertised while no such SID exists.
+  // default_locator is not needed then.
+  uint32 endpoint_behavior = 12;
 }
 
 // VrfBgpFamily is one AF's policy under a binding. route_targets is

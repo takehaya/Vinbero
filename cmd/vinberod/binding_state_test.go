@@ -116,7 +116,7 @@ func boundNames(n *bindingNode) []string {
 // Bindings made and edited over the API come back after a restart exactly
 // as VrfBgpList showed them: legacy lists in their order, family-scoped
 // L3 and EVPN policies, a family without route targets, an emptied family
-// map, the MUP prefix and the advertise fields.
+// map, the MUP prefix, the advertise fields and a plugin's endpoint behavior.
 func TestBindingRestart_ComesBackAsItWas(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "state.json")
@@ -138,6 +138,10 @@ func TestBindingRestart_ComesBackAsItWas(t *testing.T) {
 		Families: map[string]*v1.VrfBgpFamily{"mup_ipv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:30", Direction: "import"}}}},
 	})
 	n.bind(t, &v1.VrfBgpBinding{VrfName: "emptied", Rd: "65000:40", Families: map[string]*v1.VrfBgpFamily{"vpnv4": {}}})
+	n.bind(t, &v1.VrfBgpBinding{
+		VrfName: "claimed", Rd: "65000:50", Redistribute: []string{"static"}, EndpointBehavior: 0x8001,
+		Families: map[string]*v1.VrfBgpFamily{"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:50", Direction: "both"}}}},
+	})
 	if _, err := n.srv.AddFamily(ctx, connect.NewRequest(&v1.AddFamilyRequest{VrfName: "l2", Family: "vpnv4"})); err != nil {
 		t.Fatal(err)
 	}
@@ -355,6 +359,7 @@ func TestSavedBindings_RefusesBadRecords(t *testing.T) {
 		"bad prefix":       `{"vrf_name":"a","rd":"65000:1","families":null,"mup_gtp4_source_prefix":"10.0.0.0/8"}`,
 		"twice":            `{"vrf_name":"a","families":null},{"vrf_name":"a","families":null}`,
 		"legacy disagrees": `{"vrf_name":"a","export_rts":["65000:9"],"families":{"vpnv4":{"route_targets":[{"rt":"65000:1","direction":"both"}]}}}`,
+		"bad behavior":     `{"vrf_name":"a","rd":"65000:1","families":null,"endpoint_behavior":19}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, path := resourceManagerAt(t, `{"vrfs":[],"bridges":[],"runtime_vrf_bindings":[`+record+`]}`)
@@ -362,5 +367,25 @@ func TestSavedBindings_RefusesBadRecords(t *testing.T) {
 				t.Fatal("boot accepted the record")
 			}
 		})
+	}
+}
+
+// A binding in vinbero.yml carries its endpoint behavior into the runtime
+// binding, and a codepoint outside the plugin range is refused there too.
+func TestConfigToBinding_EndpointBehavior(t *testing.T) {
+	got, err := configToBinding(config.VrfBindingConfig{VRFName: "tenant-a", RD: "65000:100", EndpointBehavior: 0x8001})
+	if err != nil {
+		t.Fatalf("configToBinding: %v", err)
+	}
+	if got.EndpointBehavior != 0x8001 {
+		t.Errorf("EndpointBehavior = %#x, want 0x8001", got.EndpointBehavior)
+	}
+	if got, err := configToBinding(config.VrfBindingConfig{VRFName: "tenant-a", RD: "65000:100"}); err != nil || got.EndpointBehavior != 0 {
+		t.Errorf("without endpoint_behavior: (%#x, %v), want the built-in behavior", got.EndpointBehavior, err)
+	}
+	for _, v := range []config.EndpointBehaviorCode{0x0013, 0xFFFF, 0x18001} {
+		if _, err := configToBinding(config.VrfBindingConfig{VRFName: "tenant-a", RD: "65000:100", EndpointBehavior: v}); err == nil {
+			t.Errorf("endpoint_behavior %#x was accepted", v)
+		}
 	}
 }

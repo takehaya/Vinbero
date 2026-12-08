@@ -46,6 +46,8 @@ func bindingToRecord(b vrfbgp.Binding) netresource.ManagedVrfBinding {
 		Redistribute:   slices.Clone(b.Redistribute),
 		MaxPrefixes:    b.MaxPrefixes,
 		DefaultLocator: b.DefaultLocator,
+		// A uint16 on both sides; Manager.Restore checks the range.
+		EndpointBehavior: b.EndpointBehavior,
 	}
 	if b.Families != nil {
 		r.Families = make(map[string]netresource.ManagedFamilyPolicy, len(b.Families))
@@ -80,6 +82,7 @@ func recordToBinding(r netresource.ManagedVrfBinding) (vrfbgp.Binding, error) {
 		MaxPrefixes:         r.MaxPrefixes,
 		DefaultLocator:      r.DefaultLocator,
 		MupGTP4SourcePrefix: mupSrc,
+		EndpointBehavior:    r.EndpointBehavior,
 	}
 	if r.Families != nil {
 		b.Families = make(map[bgp.Family]vrfbgp.FamilyPolicy, len(r.Families))

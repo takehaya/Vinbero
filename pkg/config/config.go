@@ -21,6 +21,14 @@ var (
 	recognizedDirections  = []string{"", "import", "export", "both"}
 )
 
+// The range of a binding's non-zero endpoint_behavior, mirroring
+// vrfbgp.MinClaimedEndpointBehavior / MaxClaimedEndpointBehavior for the same
+// reason: vrfbgp.ParseEndpointBehavior re-validates at the runtime boundary.
+const (
+	minClaimedEndpointBehavior = 0x8000
+	maxClaimedEndpointBehavior = 0xFFFE
+)
+
 // Validate rejects a typoed family or direction in vinbero.yml so it fails
 // fast at Load time rather than silently dropping route targets. It also
 // rejects mixing the legacy ImportRTs / ExportRTs lists with the new
@@ -48,6 +56,10 @@ func (b *VrfBindingConfig) ValidateWithOpaque(opaqueNames []string) error {
 	}
 	if len(b.Families) > 0 && (len(b.ImportRTs) > 0 || len(b.ExportRTs) > 0) {
 		return fmt.Errorf("vrf binding %q: families and import_rts/export_rts cannot both be set (the families map is the source of truth at runtime, so the legacy lists would be silently ignored)", b.VRFName)
+	}
+	if b.EndpointBehavior != 0 && (b.EndpointBehavior < minClaimedEndpointBehavior || b.EndpointBehavior > maxClaimedEndpointBehavior) {
+		return fmt.Errorf("vrf binding %q: endpoint_behavior %#x must be 0 (built-in End.DT4/End.DT6) or a plugin's codepoint in %#x-%#x",
+			b.VRFName, b.EndpointBehavior, minClaimedEndpointBehavior, maxClaimedEndpointBehavior)
 	}
 	for fam, fc := range b.Families {
 		if !slices.Contains(recognizedFamilyNames, fam) && !slices.Contains(opaqueNames, fam) {
@@ -249,6 +261,51 @@ type VrfBindingConfig struct {
 	// (and so this prefix) by RD. Validated at daemon startup via
 	// vrfbgp.ParseMUPGTP4SourcePrefix.
 	MupGTP4SourcePrefix string `yaml:"mup_gtp4_source_prefix,omitempty"`
+	// EndpointBehavior is the SRv6 endpoint behavior codepoint auto-advertise
+	// signals for this VRF's local prefixes. 0 (the default) is the built-in
+	// End.DT4 / End.DT6 on service SIDs minted from default_locator. A
+	// non-zero value (0x8000-0xFFFE) names a codepoint a control-plane plugin
+	// claims: the prefixes are advertised with it and the local SID that
+	// plugin holds with this VRF as its decap VRF, and nothing is advertised
+	// while no such SID exists. default_locator is not needed then. Load
+	// sets it from EndpointBehaviorYAML.
+	EndpointBehavior EndpointBehaviorCode `yaml:"-"`
+	// EndpointBehaviorYAML is endpoint_behavior as the file gives it; Load
+	// reads it into EndpointBehavior (decodeEndpointBehavior). The decoder
+	// fills a yaml.Node field whatever its tag, after resolving merges (an
+	// explicit key wins) and keeping aliases, so a key that is present
+	// cannot reach validation as absent.
+	EndpointBehaviorYAML yaml.Node `yaml:"endpoint_behavior,omitempty"`
+}
+
+// EndpointBehaviorCode is a binding's endpoint_behavior.
+type EndpointBehaviorCode uint32
+
+// decodeEndpointBehavior reads EndpointBehaviorYAML into EndpointBehavior.
+// A binding without the key gets 0, the built-in behavior. A present key
+// must hold an integer scalar (decimal, 0x-prefixed or another integer form
+// YAML resolves): decoded into a number, a fraction would be truncated into
+// another codepoint, and a key with no value (null, ~ or empty) would become
+// 0 and the built-in behavior.
+func (b *VrfBindingConfig) decodeEndpointBehavior() error {
+	n := &b.EndpointBehaviorYAML
+	for n.Kind == yaml.AliasNode && n.Alias != nil {
+		n = n.Alias
+	}
+	switch {
+	case n.Kind == 0:
+		return nil
+	case n.Kind == yaml.ScalarNode && n.ShortTag() == "!!null":
+		return fmt.Errorf("vrf binding %q: endpoint_behavior has no value; give an integer codepoint (decimal or 0x-prefixed), or leave the key out for the built-in behavior", b.VRFName)
+	case n.Kind != yaml.ScalarNode || n.ShortTag() != "!!int":
+		return fmt.Errorf("endpoint_behavior %q: want an integer codepoint (decimal or 0x-prefixed)", n.Value)
+	}
+	var v uint32
+	if err := n.Decode(&v); err != nil {
+		return fmt.Errorf("endpoint_behavior %q: %w", n.Value, err)
+	}
+	b.EndpointBehavior = EndpointBehaviorCode(v)
+	return nil
 }
 
 // FamilyConfig is one address family's policy under a VRF binding.
@@ -600,6 +657,9 @@ func Load(s string) (*Config, error) {
 		}
 	}
 	for i := range cfg.BGP.VrfBindings {
+		if err := cfg.BGP.VrfBindings[i].decodeEndpointBehavior(); err != nil {
+			return nil, err
+		}
 		if err := cfg.BGP.VrfBindings[i].ValidateWithOpaque(opaqueNames); err != nil {
 			return nil, err
 		}
