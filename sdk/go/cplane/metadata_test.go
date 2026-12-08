@@ -130,3 +130,122 @@ func TestScopedBGPMetadataFeatureGateAndCodec(t *testing.T) {
 		}
 	})
 }
+
+func buildRawPrefixSIDAttr(subSubTLVs ...[]byte) []byte {
+	var ss []byte
+	for _, s := range subSubTLVs {
+		ss = append(ss, s...)
+	}
+	// SRv6 Information Sub-TLV (type=1): 21-byte fixed body + subSubTLVs
+	infoLen := 21 + len(ss)
+	info := make([]byte, 3+infoLen)
+	info[0] = 1
+	info[1] = byte(infoLen >> 8)
+	info[2] = byte(infoLen)
+	copy(info[3+21:], ss)
+	// SRv6 L3 Service TLV (type=5): 1 reserved byte + info
+	svcLen := 1 + len(info)
+	svc := make([]byte, 3+svcLen)
+	svc[0] = 5
+	svc[1] = byte(svcLen >> 8)
+	svc[2] = byte(svcLen)
+	copy(svc[4:], info)
+	// Path Attribute PREFIX_SID (flags=0xc0, code=40, 1-byte len)
+	attr := make([]byte, 3+len(svc))
+	attr[0] = 0xc0
+	attr[1] = 40
+	attr[2] = byte(len(svc))
+	copy(attr[3:], svc)
+	return attr
+}
+
+func TestApplyCompositionScopedBGPMetadataFeatureGate(t *testing.T) {
+	// Standard SID Structure Sub-Sub-TLV (type=1, len=6)
+	sidStructSubSub := []byte{1, 0, 6, 32, 16, 16, 32, 0, 0}
+	// Custom Sub-Sub-TLV (type=252, len=2, val=0xde 0xad)
+	customSubSub := []byte{252, 0, 2, 0xde, 0xad}
+	// RFC 8092 LARGE_COMMUNITIES attribute (flags=0xc0, code=32, len=12)
+	largeCommAttr := []byte{0xc0, 32, 12, 0, 0, 0xfd, 0xe8, 0, 0, 0, 1, 0, 0, 0, 2}
+
+	t.Run("refuses raw Large Communities without FeatureScopedBGPMetadata", func(t *testing.T) {
+		rec := &recordingHost{}
+		client := &cplane.Client{Host: featureRecordingHost{
+			recordingHost: rec,
+			features:      cplane.FeatureBGPPath | cplane.FeatureInputContexts,
+		}}
+		err := client.ApplyComposition(cplane.Composition{
+			Revision: 1,
+			Advertisements: []cplane.RawAdvertisement{{
+				Context: "ctx", VRF: "vpn-a",
+				Path: &cplane.BGPPath{Codec: cplane.BGPPathCodec, AFI: 1, SAFI: 128, Attributes: [][]byte{largeCommAttr}},
+			}},
+		})
+		if !errors.Is(err, cplane.ErrNoScopedBGPMetadata) {
+			t.Fatalf("err = %v, want ErrNoScopedBGPMetadata", err)
+		}
+		if rec.begins != 0 {
+			t.Fatalf("Begin called %d times, want 0", rec.begins)
+		}
+	})
+
+	t.Run("refuses raw custom Prefix-SID Sub-Sub-TLV without FeatureScopedBGPMetadata", func(t *testing.T) {
+		rec := &recordingHost{}
+		client := &cplane.Client{Host: featureRecordingHost{
+			recordingHost: rec,
+			features:      cplane.FeatureBGPPath | cplane.FeatureInputContexts,
+		}}
+		err := client.ApplyComposition(cplane.Composition{
+			Revision: 1,
+			Advertisements: []cplane.RawAdvertisement{{
+				Context: "ctx", VRF: "vpn-a",
+				Path: &cplane.BGPPath{Codec: cplane.BGPPathCodec, AFI: 1, SAFI: 128, Attributes: [][]byte{buildRawPrefixSIDAttr(sidStructSubSub, customSubSub)}},
+			}},
+		})
+		if !errors.Is(err, cplane.ErrNoScopedBGPMetadata) {
+			t.Fatalf("err = %v, want ErrNoScopedBGPMetadata", err)
+		}
+		if rec.begins != 0 {
+			t.Fatalf("Begin called %d times, want 0", rec.begins)
+		}
+	})
+
+	t.Run("allows standard SID Structure only without FeatureScopedBGPMetadata", func(t *testing.T) {
+		rec := &recordingHost{}
+		client := &cplane.Client{Host: featureRecordingHost{
+			recordingHost: rec,
+			features:      cplane.FeatureBGPPath | cplane.FeatureInputContexts,
+		}}
+		if err := client.ApplyComposition(cplane.Composition{
+			Revision: 1,
+			Advertisements: []cplane.RawAdvertisement{{
+				Context: "ctx", VRF: "vpn-a",
+				Path: &cplane.BGPPath{Codec: cplane.BGPPathCodec, AFI: 1, SAFI: 128, Attributes: [][]byte{buildRawPrefixSIDAttr(sidStructSubSub)}},
+			}},
+		}); err != nil {
+			t.Fatalf("ApplyComposition with SID Structure only: %v", err)
+		}
+		if rec.begins != 1 {
+			t.Fatalf("Begin called %d times, want 1", rec.begins)
+		}
+	})
+
+	t.Run("allows raw metadata when FeatureScopedBGPMetadata is reported", func(t *testing.T) {
+		rec := &recordingHost{}
+		client := &cplane.Client{Host: featureRecordingHost{
+			recordingHost: rec,
+			features:      cplane.FeatureBGPPath | cplane.FeatureInputContexts | cplane.FeatureScopedBGPMetadata,
+		}}
+		if err := client.ApplyComposition(cplane.Composition{
+			Revision: 1,
+			Advertisements: []cplane.RawAdvertisement{{
+				Context: "ctx", VRF: "vpn-a",
+				Path: &cplane.BGPPath{Codec: cplane.BGPPathCodec, AFI: 1, SAFI: 128, Attributes: [][]byte{buildRawPrefixSIDAttr(customSubSub), largeCommAttr}},
+			}},
+		}); err != nil {
+			t.Fatalf("ApplyComposition with FeatureScopedBGPMetadata: %v", err)
+		}
+		if rec.begins != 1 {
+			t.Fatalf("Begin called %d times, want 1", rec.begins)
+		}
+	})
+}
