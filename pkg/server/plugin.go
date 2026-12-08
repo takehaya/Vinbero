@@ -265,16 +265,20 @@ func isVerifierRefusal(err error) bool {
 
 // verifierExplained reports whether a verifier log says why the program was
 // refused. At the level cilium/ebpf retries a failed load with, the kernel
-// rewinds the log of a program that passes verification, leaving only the
-// "processed N insns" line. An EACCES with no other line therefore comes from
-// a security module, before the verifier or when the program's fd is created,
-// and an ENOTSUPP with none from the JIT.
+// rewinds the log each time a program, or one of its global functions, passes
+// verification. A passing program leaves only the "processed N insns" line
+// and, on kernels that verify global functions after the main program, a
+// "Func#N ... is safe for any args that match its prototype" line. An EACCES
+// with nothing else comes from a security module, before the verifier or when
+// the program's fd is created, and an ENOTSUPP with nothing else from the JIT.
 func verifierExplained(log []string) bool {
 	for _, line := range log {
 		line = strings.TrimSpace(line)
-		if line != "" && !strings.HasPrefix(line, "processed ") {
-			return true
+		if line == "" || strings.HasPrefix(line, "processed ") ||
+			strings.HasPrefix(line, "Func#") && strings.HasSuffix(line, "is safe for any args that match its prototype") {
+			continue
 		}
+		return true
 	}
 	return false
 }

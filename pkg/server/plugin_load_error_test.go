@@ -10,6 +10,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 	"golang.org/x/sys/unix"
 )
 
@@ -34,6 +35,7 @@ func TestPluginLoadErrorCode(t *testing.T) {
 		{"security module denial before the verifier", &ebpf.VerifierError{Cause: unix.EACCES}, connect.CodeInternal},
 		{"security module denial of the fd", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{verifierStats}}, connect.CodeInternal},
 		{"JIT failure", &ebpf.VerifierError{Cause: errENOTSUPP, Log: []string{verifierStats}}, connect.CodeInternal},
+		{"denial after a global function passed", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{"Func#1 ('global_fn') is safe for any args that match its prototype", verifierStats}}, connect.CodeInternal},
 		{"log buffer too small", &ebpf.VerifierError{Cause: unix.ENOSPC, Log: []string{"0: (b7) r0 = 0"}}, connect.CodeInternal},
 		{"out of memory", &ebpf.VerifierError{Cause: unix.ENOMEM}, connect.CodeInternal},
 		{"no cause", &ebpf.VerifierError{}, connect.CodeInternal},
@@ -58,8 +60,9 @@ const verifierStats = "processed 10 insns (limit 1000000) max_states_per_insn 0 
 // The refusal a plugin meets in practice: a store into a shared map the
 // kernel marks BPF_F_RDONLY_PROG, which the validator lets through in warn
 // mode. The same program loads against a writable map, so the code reflects
-// the refusal and not a broken test program, and its log at the level
-// cilium/ebpf retries with holds no explanation, as verifierExplained assumes.
+// the refusal and not a broken test program. It calls a global function, and
+// its log at the level cilium/ebpf retries with holds no explanation, as
+// verifierExplained assumes.
 func TestPluginLoadErrorFromTheVerifier(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root to load BPF programs")
@@ -94,8 +97,9 @@ func TestPluginLoadErrorFromTheVerifier(t *testing.T) {
 		t.Fatalf("the program does not load against a writable map: %v", err)
 	}
 	if verifierExplained(strings.Split(passed, "\n")) {
-		t.Fatalf("the log of a program that passed has more than the stats line:\n%s", passed)
+		t.Fatalf("the log of a program that passed reads as an explanation:\n%s", passed)
 	}
+	t.Logf("log of the passing program:\n%s", passed)
 	_, err = load(unix.BPF_F_RDONLY_PROG)
 	if err == nil {
 		t.Fatal("the kernel loaded a store into a BPF_F_RDONLY_PROG map")
@@ -109,9 +113,14 @@ func TestPluginLoadErrorFromTheVerifier(t *testing.T) {
 	}
 }
 
-// storeIntoMapValue looks up key 0 of the named map and stores into the value.
+// storeIntoMapValue calls a global function, then looks up key 0 of the
+// named map and stores into the value.
 func storeIntoMapValue(mapName string) asm.Instructions {
+	intType := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
+	main := &btf.Func{Name: "plugin", Type: &btf.FuncProto{Return: intType}, Linkage: btf.GlobalFunc}
+	global := &btf.Func{Name: "global_fn", Type: &btf.FuncProto{Return: intType}, Linkage: btf.GlobalFunc}
 	return asm.Instructions{
+		btf.WithFuncMetadata(asm.Call.Label("global_fn"), main),
 		asm.Mov.Imm(asm.R0, 0),
 		asm.StoreMem(asm.RFP, -4, asm.R0, asm.Word),
 		asm.Mov.Reg(asm.R2, asm.RFP),
@@ -121,6 +130,8 @@ func storeIntoMapValue(mapName string) asm.Instructions {
 		asm.JEq.Imm(asm.R0, 0, "out"),
 		asm.StoreImm(asm.R0, 0, 1, asm.Word),
 		asm.Mov.Imm(asm.R0, 2).WithSymbol("out"),
+		asm.Return(),
+		btf.WithFuncMetadata(asm.Mov.Imm(asm.R0, 0).WithSymbol("global_fn"), global),
 		asm.Return(),
 	}
 }
