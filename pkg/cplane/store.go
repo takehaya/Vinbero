@@ -69,6 +69,7 @@ type manifestScope struct {
 	EndpointSlots        []uint32 `json:"endpoint_slots,omitempty"`
 	PrefixSIDSubSubTLVs  []uint32 `json:"prefix_sid_sub_sub_tlvs,omitempty"`
 	LargeCommunityAdmins []uint32 `json:"large_community_admins,omitempty"`
+	OpaqueFamilies       []string `json:"opaque_families,omitempty"`
 }
 
 // manifest is what is written beside a plugin's module.
@@ -207,6 +208,7 @@ func (s *Store) Save(reg Registration) error {
 			EndpointSlots:        reg.Scope.EndpointSlots,
 			PrefixSIDSubSubTLVs:  reg.Scope.PrefixSIDSubSubTLVs,
 			LargeCommunityAdmins: reg.Scope.LargeCommunityAdmins,
+			OpaqueFamilies:       reg.Scope.OpaqueFamilies,
 		},
 		TickMillis:     reg.TickInterval.Milliseconds(),
 		MaxModuleBytes: reg.Limits.MaxModuleBytes,
@@ -470,6 +472,7 @@ func (s *Store) Unloadable() []UnloadableManifest {
 						EndpointSlots:        m.Scope.EndpointSlots,
 						PrefixSIDSubSubTLVs:  m.Scope.PrefixSIDSubSubTLVs,
 						LargeCommunityAdmins: m.Scope.LargeCommunityAdmins,
+						OpaqueFamilies:       m.Scope.OpaqueFamilies,
 					}); sErr == nil {
 						scope = sc
 					}
@@ -638,6 +641,7 @@ func (s *Store) load(name string) (Registration, error) {
 		EndpointSlots:        sc.EndpointSlots,
 		PrefixSIDSubSubTLVs:  sc.PrefixSIDSubSubTLVs,
 		LargeCommunityAdmins: sc.LargeCommunityAdmins,
+		OpaqueFamilies:       sc.OpaqueFamilies,
 	})
 	if err != nil {
 		return Registration{}, fmt.Errorf("cplane store: manifest for %q: %w", name, err)

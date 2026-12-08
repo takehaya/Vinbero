@@ -82,6 +82,16 @@ func EncodeRouteEvent(ev bgp.RouteEvent) *v1.PluginRoute {
 		if ev.SRPolicy.Endpoint.IsValid() {
 			out.Prefix = ev.SRPolicy.Endpoint.String()
 		}
+	case ev.Opaque != nil:
+		o := ev.Opaque
+		out.Rd = o.RD
+		out.Srv6Sid = o.SRv6SID
+		out.NextHop = o.NextHop
+		out.RouteTargets = append(out.RouteTargets, o.RTs...)
+		out.Color = o.Color
+		out.SidStructure = encodeSIDStructure(o.SIDStructure)
+		out.OpaqueNlri = append([]byte(nil), o.NLRI...)
+		out.OpaqueRouteKey = append([]byte(nil), o.RouteKey...)
 	}
 	encodeRouteMetadata(out, ev)
 	return out
@@ -91,6 +101,8 @@ func encodeRouteMetadata(out *v1.PluginRoute, ev bgp.RouteEvent) {
 	subs := ev.PrefixSIDSubSubTLVs
 	if len(subs) == 0 && ev.VPN != nil {
 		subs = ev.VPN.PrefixSIDSubSubTLVs
+	} else if len(subs) == 0 && ev.Opaque != nil {
+		subs = ev.Opaque.PrefixSIDSubSubTLVs
 	}
 	for _, sub := range subs {
 		out.PrefixSidSubSubTlvs = append(out.PrefixSidSubSubTlvs, &v1.PluginPrefixSidSubSubTlv{
@@ -103,6 +115,8 @@ func encodeRouteMetadata(out *v1.PluginRoute, ev bgp.RouteEvent) {
 		lcs = ev.VPN.LargeCommunities
 	} else if len(lcs) == 0 && ev.Unicast != nil {
 		lcs = ev.Unicast.LargeCommunities
+	} else if len(lcs) == 0 && ev.Opaque != nil {
+		lcs = ev.Opaque.LargeCommunities
 	}
 	for _, lc := range lcs {
 		out.LargeCommunities = append(out.LargeCommunities, &v1.PluginLargeCommunity{

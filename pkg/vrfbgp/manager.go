@@ -125,7 +125,10 @@ func ValidateFamily(fam string) error {
 	if slices.Contains(rtBindableFamilies, bgp.Family(fam)) {
 		return nil
 	}
-	return fmt.Errorf("unknown family %q (want vpnv4/vpnv6/evpn/mup_ipv4/mup_ipv6)", fam)
+	if spec, ok := bgp.LookupOpaqueFamily(bgp.Family(fam)); ok && spec.HasRD {
+		return nil
+	}
+	return fmt.Errorf("unknown family %q (want vpnv4/vpnv6/evpn/mup_ipv4/mup_ipv6 or a registered RD-bearing opaque family)", fam)
 }
 
 // ParseMUPGTP4SourcePrefix parses and validates a binding's GTP4 downlink

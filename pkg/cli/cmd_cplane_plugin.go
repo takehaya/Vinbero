@@ -88,6 +88,10 @@ func cplaneSubcommand() *cli.Command {
 						Name:  "large-community-admin",
 						Usage: "RFC 8092 BGP Large Community 4-octet Global Administrator ASN this plugin may originate (repeatable)",
 					},
+					&cli.StringSliceFlag{
+						Name:  "opaque-family",
+						Usage: "Operator-defined opaque BGP family name this plugin may originate (repeatable)",
+					},
 					&cli.UintFlag{
 						Name: "tick-ms",
 						Usage: "Drive the plugin's periodic callback every N milliseconds; " +
@@ -265,7 +269,8 @@ func cplaneSubcommand() *cli.Command {
 func hasCplaneScope(s *v1.CplanePluginScope) bool {
 	return len(s.GetLocators()) > 0 || len(s.GetVrfs()) > 0 || len(s.GetHeadendPrefixes()) > 0 ||
 		len(s.GetHeadendV4Slots()) > 0 || len(s.GetHeadendV6Slots()) > 0 || len(s.GetEndpointSlots()) > 0 ||
-		len(s.GetPrefixSidSubSubTlvs()) > 0 || len(s.GetLargeCommunityAdmins()) > 0
+		len(s.GetPrefixSidSubSubTlvs()) > 0 || len(s.GetLargeCommunityAdmins()) > 0 ||
+		len(s.GetOpaqueFamilies()) > 0
 }
 
 func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
@@ -298,6 +303,7 @@ func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
 		EndpointSlots:        endpointSlots,
 		PrefixSidSubSubTlvs:  subSubTLVs,
 		LargeCommunityAdmins: lcAdmins,
+		OpaqueFamilies:       c.StringSlice("opaque-family"),
 	}, nil
 }
 
@@ -316,12 +322,12 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 	fmt.Println()
 	fmt.Println("Scopes:")
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS"); err != nil {
+	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS\tOPAQUE FAMILIES"); err != nil {
 		return err
 	}
 	for _, p := range scoped {
 		s := p.GetScope()
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			p.GetName(),
 			joinOrDash(s.GetLocators()),
 			joinOrDash(s.GetVrfs()),
@@ -330,7 +336,8 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 			joinOrDash(formatSlots(s.GetHeadendV6Slots())),
 			joinOrDash(formatSlots(s.GetEndpointSlots())),
 			joinOrDash(formatSlots(s.GetPrefixSidSubSubTlvs())),
-			joinOrDash(formatSlots(s.GetLargeCommunityAdmins()))); err != nil {
+			joinOrDash(formatSlots(s.GetLargeCommunityAdmins())),
+			joinOrDash(s.GetOpaqueFamilies())); err != nil {
 			return err
 		}
 	}

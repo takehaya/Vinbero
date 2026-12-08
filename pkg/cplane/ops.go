@@ -1483,7 +1483,7 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context) (int, error) 
 		// still has a binding, which is the same question the apply path
 		// asks. What comes back carries the binding's current RD and route
 		// targets.
-		resolved, err := p.guard.resolveAdvertised(r)
+		resolved, err := p.guard.reconcileAdvertised(r)
 		if err != nil {
 			continue
 		}

@@ -18,7 +18,8 @@ func TestNativeHostReportsHeadendVRF(t *testing.T) {
 	if fh.Features() != wasm.HostFeatures ||
 		fh.Features()&cplane.FeatureHeadendVRF == 0 ||
 		fh.Features()&cplane.FeatureLocalSIDArgument == 0 ||
-		fh.Features()&cplane.FeatureScopedBGPMetadata == 0 {
+		fh.Features()&cplane.FeatureScopedBGPMetadata == 0 ||
+		fh.Features()&cplane.FeatureOpaqueFamilies == 0 {
 		t.Errorf("features = %#x, want %#x with headend VRF, local SID argument, and scoped BGP metadata bits", fh.Features(), wasm.HostFeatures)
 	}
 }

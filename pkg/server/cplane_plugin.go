@@ -102,6 +102,7 @@ func (s *PluginServer) CplanePluginRegister(
 		EndpointSlots:        msg.GetScope().GetEndpointSlots(),
 		PrefixSIDSubSubTLVs:  msg.GetScope().GetPrefixSidSubSubTlvs(),
 		LargeCommunityAdmins: msg.GetScope().GetLargeCommunityAdmins(),
+		OpaqueFamilies:       msg.GetScope().GetOpaqueFamilies(),
 	})
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
@@ -221,6 +222,7 @@ func (s *PluginServer) CplanePluginStats(
 				EndpointSlots:        st.Scope.EndpointSlots,
 				PrefixSidSubSubTlvs:  st.Scope.PrefixSIDSubSubTLVs,
 				LargeCommunityAdmins: st.Scope.LargeCommunityAdmins,
+				OpaqueFamilies:       st.Scope.OpaqueFamilies,
 			},
 		})
 	}

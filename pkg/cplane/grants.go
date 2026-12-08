@@ -30,6 +30,7 @@ func EncodeGrants(caps wasm.Capabilities, families []bgp.Family, behaviors []uin
 		EndpointSlots:        append([]uint32(nil), scope.EndpointSlots...),
 		PrefixSidSubSubTlvs:  append([]uint32(nil), scope.PrefixSIDSubSubTLVs...),
 		LargeCommunityAdmins: append([]uint32(nil), scope.LargeCommunityAdmins...),
+		OpaqueFamilies:       append([]string(nil), scope.OpaqueFamilies...),
 	}
 	// A registration may repeat a family or behavior; the plugin sees each
 	// once, so a repeated claim still counts as a single claimed behavior.

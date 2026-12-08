@@ -337,3 +337,74 @@ bgp:
 		t.Errorf("error should point at the bridge facet, got: %v", err)
 	}
 }
+
+func TestLoad_VrfBindingOpaqueFamily(t *testing.T) {
+	const okYAML = `
+bgp:
+  global:
+    local_asn: 65100
+    opaque_families:
+      - name: slice_session_v4
+        afi: 1
+        safi: 220
+        header_before_len: 1
+        length_field_len: 1
+        key_bytes: 15
+        has_rd: true
+        rd_offset: 2
+  vrf_bindings:
+    - vrf_name: vrf-cust
+      rd: "65100:100"
+      families:
+        vpnv4:
+          route_targets:
+            - rt: "65000:200"
+              direction: both
+        slice_session_v4:
+          route_targets:
+            - rt: "65000:200"
+              direction: both
+`
+	if _, err := Load(okYAML); err != nil {
+		t.Fatalf("Load with declared opaque family in vrf_bindings failed: %v", err)
+	}
+
+	const badYAML = `
+bgp:
+  vrf_bindings:
+    - vrf_name: vrf-cust
+      rd: "65100:100"
+      families:
+        undeclared_opaque:
+          route_targets:
+            - rt: "65000:200"
+              direction: both
+`
+	if _, err := Load(badYAML); err == nil {
+		t.Fatal("Load must reject undeclared opaque family in vrf_bindings")
+	}
+
+	const nonRDYAML = `
+bgp:
+  global:
+    local_asn: 65100
+    opaque_families:
+      - name: nonrd_opaque
+        afi: 1
+        safi: 225
+        fixed_len: 8
+        key_bytes: 4
+        has_rd: false
+  vrf_bindings:
+    - vrf_name: vrf-cust
+      rd: "65100:100"
+      families:
+        nonrd_opaque:
+          route_targets:
+            - rt: "65000:200"
+              direction: both
+`
+	if _, err := Load(nonRDYAML); err == nil {
+		t.Fatal("Load must reject non-RD opaque family in vrf_bindings")
+	}
+}

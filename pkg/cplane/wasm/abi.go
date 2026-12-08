@@ -70,8 +70,13 @@ const FeatureLocalSIDArgument uint64 = 8
 // on advertisements and reports them on received PluginRoute events.
 const FeatureScopedBGPMetadata uint64 = 16
 
+// FeatureOpaqueFamilies says the host honors operator-defined opaque BGP
+// families (PluginAdvertisedRoute.opaque_nlri, PluginRoute.opaque_nlri /
+// opaque_route_key, and scope-authorized opaque_families grants).
+const FeatureOpaqueFamilies uint64 = 32
+
 // HostFeatures is the bitmap input_features reports.
-const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata
+const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata | FeatureOpaqueFamilies
 
 // HostModule is the import module name for Vinbero's capability functions.
 // WASI runtime services are linked separately as wasi_snapshot_preview1.

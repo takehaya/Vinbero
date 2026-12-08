@@ -1,12 +1,15 @@
 package cplane
 
 import (
+	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
 	"sort"
 	"strings"
 
+	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
@@ -57,6 +60,9 @@ type Scope struct {
 	// LargeCommunityAdmins are the 4-octet Global Administrator ASNs (RFC 8092)
 	// whose BGP Large Communities (GA:LD1:LD2) this plugin may originate.
 	LargeCommunityAdmins []uint32
+	// OpaqueFamilies are the operator-defined opaque BGP family names
+	// (configured under bgp.global.opaque_families) this plugin may originate.
+	OpaqueFamilies []string
 }
 
 // LocatorSource resolves a locator name to what it covers.
@@ -114,8 +120,8 @@ func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
 	// An advertising plugin needs one of the two: a VRF to originate VPN
 	// routes into, or a locator whose space it may advertise in IPv6
 	// unicast. Which of them it uses is the plugin's business.
-	if caps.Has(wasm.CapAdvertise) && len(scope.VRFs) == 0 && len(scope.Locators) == 0 {
-		return fmt.Errorf("%w: capability %q was granted but the scope names neither a VRF nor a locator, "+
+	if caps.Has(wasm.CapAdvertise) && len(scope.VRFs) == 0 && len(scope.Locators) == 0 && len(scope.OpaqueFamilies) == 0 {
+		return fmt.Errorf("%w: capability %q was granted but the scope names neither a VRF, a locator, nor an opaque family, "+
 			"so every advertisement would be refused", ErrScopeDoesNotCoverCapabilities, wasm.CapAdvertise)
 	}
 	return nil
@@ -136,6 +142,7 @@ type ScopeSpec struct {
 	EndpointSlots        []uint32
 	PrefixSIDSubSubTLVs  []uint32
 	LargeCommunityAdmins []uint32
+	OpaqueFamilies       []string
 }
 
 // ParseScope turns the operator-facing form into a Scope, in the canonical
@@ -149,6 +156,7 @@ func ParseScope(spec ScopeSpec) (Scope, error) {
 		EndpointSlots:        dedupeUint32(spec.EndpointSlots),
 		PrefixSIDSubSubTLVs:  dedupeUint32(spec.PrefixSIDSubSubTLVs),
 		LargeCommunityAdmins: dedupeUint32(spec.LargeCommunityAdmins),
+		OpaqueFamilies:       dedupeStrings(spec.OpaqueFamilies),
 	}
 	for _, raw := range spec.HeadendPrefixes {
 		pfx, err := netip.ParsePrefix(raw)
@@ -205,6 +213,11 @@ func validateMetadataScope(s Scope) error {
 			return fmt.Errorf("cplane scope: large community global administrator 0 is reserved")
 		}
 	}
+	for _, fam := range s.OpaqueFamilies {
+		if bgp.IsBuiltinFamily(bgp.Family(fam)) {
+			return fmt.Errorf("cplane scope: opaque family %q is a built-in family and cannot be granted via opaque_families", fam)
+		}
+	}
 	return nil
 }
 
@@ -222,7 +235,7 @@ func (s Scope) HeadendPrefixStrings() []string {
 func (s Scope) Empty() bool {
 	return len(s.Locators) == 0 && len(s.VRFs) == 0 && len(s.HeadendPrefixes) == 0 &&
 		len(s.HeadendV4Slots) == 0 && len(s.HeadendV6Slots) == 0 && len(s.EndpointSlots) == 0 &&
-		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0
+		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0
 }
 
 // allowsLocator reports whether the plugin may name this locator.
@@ -395,6 +408,20 @@ func (g *Guard) checkLocalSID(s LocalSID) error {
 // a route into a VPN it was never given -- checking them against the
 // binding would work, but deriving them removes the question along with
 // the canonicalization it would need.
+// reconcileAdvertised re-resolves an already-live route during binding or
+// authorization reconciliation. For RD-bearing opaque families the live route
+// carries host-stamped RD bytes in OpaqueNLRI, so this helper zeroes the RD
+// slot on a copy before delegating to resolveAdvertised, keeping plugin
+// declarations fail-closed against spoofed RDs.
+func (g *Guard) reconcileAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
+	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok && spec.HasRD && spec.RDOffset+8 <= len(r.OpaqueNLRI) {
+		reset := append([]byte(nil), r.OpaqueNLRI...)
+		clear(reset[spec.RDOffset : spec.RDOffset+8])
+		r.OpaqueNLRI = reset
+	}
+	return g.resolveAdvertised(r)
+}
+
 func (g *Guard) resolveAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	if g == nil {
 		return r, fmt.Errorf("advertise: this plugin has no scope, so it may not originate routes")
@@ -405,6 +432,9 @@ func (g *Guard) resolveAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	case bgp.FamilyIPv6Unicast:
 		return g.resolveUnicast(r)
 	default:
+		if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok {
+			return g.resolveOpaque(r, spec)
+		}
 		return r, fmt.Errorf("advertise: family %s cannot be originated by a plugin", r.Family)
 	}
 }
@@ -429,9 +459,91 @@ func (s Scope) CheckAdvertised(r AdvertisedRoute) error {
 				r.Family, r.Prefix)
 		}
 	default:
-		return fmt.Errorf("advertise: family %s cannot be originated by a plugin", r.Family)
+		spec, ok := bgp.LookupOpaqueFamily(r.Family)
+		if !ok {
+			return fmt.Errorf("advertise: family %s cannot be originated by a plugin", r.Family)
+		}
+		if err := s.checkAdvertisedOpaque(r, spec); err != nil {
+			return err
+		}
 	}
 	return s.checkAdvertisedMetadata(r)
+}
+
+func (s Scope) checkAdvertisedOpaque(r AdvertisedRoute, spec bgp.OpaqueFamilySpec) error {
+	if !containsString(s.OpaqueFamilies, string(r.Family)) {
+		return fmt.Errorf("advertise: opaque family %s is outside this plugin's scope (%s)",
+			r.Family, describe(s.OpaqueFamilies, "no opaque families"))
+	}
+	if spec.HasRD && !s.allowsVRF(r.VRF) {
+		return fmt.Errorf("advertise: %s names VRF %q, which is outside this plugin's scope (%s)",
+			r.Family, r.VRF, describe(s.VRFs, "no VRFs"))
+	}
+	if !spec.HasRD && r.VRF != "" {
+		return fmt.Errorf("advertise: %s does not carry an RD and cannot name VRF %q", r.Family, r.VRF)
+	}
+	return nil
+}
+
+func (g *Guard) resolveOpaque(r AdvertisedRoute, spec bgp.OpaqueFamilySpec) (AdvertisedRoute, error) {
+	if err := g.scope.CheckAdvertised(r); err != nil {
+		return r, err
+	}
+	if spec.HasRD {
+		var err error
+		if r, err = g.stampOpaqueVRFRD(r, spec); err != nil {
+			return r, err
+		}
+	}
+	if r.SRv6SID != "" {
+		if err := g.sidInScope(r); err != nil {
+			return r, err
+		}
+	}
+	return r, nil
+}
+
+func (g *Guard) stampOpaqueVRFRD(r AdvertisedRoute, spec bgp.OpaqueFamilySpec) (AdvertisedRoute, error) {
+	if g.bindings == nil {
+		return r, fmt.Errorf("advertise: %s names VRF %q, but this daemon has no VRF bindings", r.Family, r.VRF)
+	}
+	b, ok := g.bindings.Get(r.VRF)
+	if !ok {
+		return r, fmt.Errorf("advertise: %s names VRF %q, which has no BGP binding", r.Family, r.VRF)
+	}
+	if b.RD == "" {
+		return r, fmt.Errorf("advertise: %s names VRF %q, whose binding is receive-only and has no route distinguisher", r.Family, r.VRF)
+	}
+	rts := b.ExportRTsForFamily(r.Family)
+	if len(rts) == 0 {
+		return r, fmt.Errorf("advertise: %s names VRF %q, whose binding declares no export route targets for %s", r.Family, r.VRF, r.Family)
+	}
+	if spec.RDOffset+8 > len(r.OpaqueNLRI) {
+		return r, fmt.Errorf("advertise: %s opaque NLRI length %d too short for RD at offset %d", r.Family, len(r.OpaqueNLRI), spec.RDOffset)
+	}
+	if !bytes.Equal(r.OpaqueNLRI[spec.RDOffset:spec.RDOffset+8], make([]byte, 8)) {
+		return r, fmt.Errorf("advertise: %s opaque NLRI must leave RD bytes [%d:%d) zeroed; RD is derived from VRF %q",
+			r.Family, spec.RDOffset, spec.RDOffset+8, r.VRF)
+	}
+	rdObj, err := gp.ParseRouteDistinguisher(b.RD)
+	if err != nil {
+		return r, fmt.Errorf("advertise: %s parse VRF %q RD %q: %w", r.Family, r.VRF, b.RD, err)
+	}
+	rdBytes, err := rdObj.Serialize()
+	if err != nil {
+		return r, fmt.Errorf("advertise: %s serialize VRF %q RD %q: %w", r.Family, r.VRF, b.RD, err)
+	}
+	stamped := append([]byte(nil), r.OpaqueNLRI...)
+	copy(stamped[spec.RDOffset:spec.RDOffset+8], rdBytes)
+	key, err := bgp.FrameOpaqueBytes(spec, stamped)
+	if err != nil {
+		return r, fmt.Errorf("advertise: %s frame stamped NLRI: %w", r.Family, err)
+	}
+	r.OpaqueNLRI = stamped
+	r.OpaqueRouteKey = hex.EncodeToString(key)
+	r.RD = b.RD
+	r.RouteTargets = append([]string(nil), rts...)
+	return r, nil
 }
 
 func (s Scope) checkAdvertisedMetadata(r AdvertisedRoute) error {

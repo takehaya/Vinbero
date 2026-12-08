@@ -159,6 +159,14 @@ func decodeRouteField(d *wire.Decoder, out *Route) bool {
 	}
 }
 
+func decodeBytesCopy(d *wire.Decoder, dst *[]byte) bool {
+	if d.Type != wire.Bytes {
+		return false
+	}
+	*dst = append([]byte(nil), d.Bytes...)
+	return true
+}
+
 func decodeRouteExtendedField(d *wire.Decoder, out *Route) bool {
 	switch d.Field {
 	case 11:
@@ -221,6 +229,10 @@ func decodeRouteExtendedField(d *wire.Decoder, out *Route) bool {
 			return false
 		}
 		out.LargeCommunities = append(out.LargeCommunities, v)
+	case 22:
+		return decodeBytesCopy(d, &out.OpaqueNLRI)
+	case 23:
+		return decodeBytesCopy(d, &out.OpaqueRouteKey)
 	}
 	return true
 }

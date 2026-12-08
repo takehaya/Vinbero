@@ -121,6 +121,10 @@ message PluginRoute {
   repeated PluginPrefixSidSubSubTlv prefix_sid_sub_sub_tlvs = 20;
   // BGP Large Communities (RFC 8092, attribute type 32) carried on the route.
   repeated PluginLargeCommunity large_communities = 21;
+  // Raw NLRI bytes and host-derived destination primary key for an
+  // operator-defined opaque BGP family (empty for built-in families).
+  bytes opaque_nlri = 22;
+  bytes opaque_route_key = 23;
 }
 
 // PluginPrefixSidSubSubTlv carries one custom SRv6 Information Sub-Sub-TLV
@@ -354,6 +358,10 @@ message PluginAdvertisedRoute {
   // BGP Large Communities (RFC 8092) to attach to the advertised route. Each
   // global_admin must be authorized by the plugin's scope.
   repeated PluginLargeCommunity large_communities = 10;
+  // Raw NLRI bytes for an operator-defined opaque BGP family. When the family
+  // has has_rd=true, the 8 bytes at [rd_offset:rd_offset+8] must be zero and
+  // are stamped by the host from the named VRF's binding.
+  bytes opaque_nlri = 11;
 }
 
 // PluginLocalSid is one local SID the plugin wants to exist.
@@ -458,6 +466,7 @@ message PluginGrants {
   repeated uint32 endpoint_slots = 10;
   repeated uint32 prefix_sid_sub_sub_tlvs = 11;
   repeated uint32 large_community_admins = 12;
+  repeated string opaque_families = 13;
 }
 
 message PluginForwardingHeadend {
