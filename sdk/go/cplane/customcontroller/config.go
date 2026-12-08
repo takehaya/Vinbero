@@ -40,6 +40,10 @@ type Config struct {
 	// VRF of the access circuit they enter on, so a receiver serving a
 	// tenant names the tenant's VRF.
 	HeadendVRF string
+	// HeadendSource is the outer IPv6 source of the headend entries. Empty
+	// lends the daemon's encap source, which the host does only outside an
+	// input policy: under a policy it is required.
+	HeadendSource string
 	// HeadendArgumentLen, when non-zero, embeds HeadendArgument (width
 	// 1..64 bits) into each received route's SID using its advertised
 	// SIDStructure via cplane.WithSIDArgument (fail-closed on mismatch).
@@ -86,6 +90,7 @@ type Routing struct {
 	DecapVRF            *string          `json:"decap_vrf"`
 	ArgumentLen         *uint32          `json:"argument_len"`
 	HeadendVRF          *string          `json:"headend_vrf"`
+	HeadendSource       *string          `json:"headend_source"`
 	HeadendArgumentLen  *uint32          `json:"headend_argument_len"`
 	HeadendArgument     *uint64          `json:"headend_argument"`
 	HeadendPrefixes     *[]string        `json:"headend_prefixes"`
@@ -128,6 +133,17 @@ func (r Routing) resolveHeadendVRF(granted []string) (string, error) {
 		return "", fmt.Errorf("routing.headend_vrf %s is outside the registration's VRFs (%s)", *r.HeadendVRF, strings.Join(granted, ", "))
 	}
 	return *r.HeadendVRF, nil
+}
+
+func (r Routing) resolveHeadendSource() (string, error) {
+	if r.HeadendSource == nil {
+		return "", nil
+	}
+	source, err := netip.ParseAddr(*r.HeadendSource)
+	if err != nil || !source.Is6() || source.Is4In6() || source.Zone() != "" || !source.IsGlobalUnicast() {
+		return "", fmt.Errorf("routing.headend_source: expected a usable IPv6 address (got %q)", *r.HeadendSource)
+	}
+	return source.String(), nil
 }
 
 func (r Routing) resolveSIDFields(g cplane.Grants, c *Config) error {
@@ -299,6 +315,9 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 		return Config{}, err
 	}
 	if c.HeadendVRF, err = r.resolveHeadendVRF(g.VRFs); err != nil {
+		return Config{}, err
+	}
+	if c.HeadendSource, err = r.resolveHeadendSource(); err != nil {
 		return Config{}, err
 	}
 	if err = r.resolveHeadendArgumentFields(&c); err != nil {

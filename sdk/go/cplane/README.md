@@ -248,6 +248,9 @@ do not guarantee the name/address mapping.
 routes. `Accept` filters advertisements; a rejected update removes the prior
 version of that path. Withdrawals match recorded paths without needing behavior
 attributes. Identity includes family, RD, masked prefix, peer and ADD-PATH ID.
+Under an input policy the host withdraws a path that lost its last context by
+its BGP path identity alone, without prefix or RD; the view keeps each path's
+BGP identity so such a withdrawal still removes it.
 EVPN and MUP require different NLRI identities and are not tracked by this view;
 the typed event decoder still exposes their available route fields.
 

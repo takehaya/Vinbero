@@ -1345,6 +1345,21 @@ JSON で設定する専用例は `custom-cdplane-behavior`（version `1`）で�
 key があれば `"slot": 0` のような値もそのまま検証します。
 headend scope が IPv6 prefix だけなら IPv4 の経路を一切受け付けず、その旨を log に 1 行出して起動します。
 observer は設定を解釈せず BGPPath 機能を確認し、MUP と EVPN は context input envelope を decode します。
+独自 behavior は input policy なしで登録すると JSON の設定をそのまま受け取り、input policy 付きで登録すると envelope を decode して payload を同じ JSON の設定として読みます。
+input policy 付きのとき、host は転送の宣言を composition でしか受け付けません。
+そのため独自 behavior は headend の集合を composition で宣言し、各 entry を、その prefix に選んだ path が持つ input context のうち host が並べた順で最初のものに置きます。
+revision は instance の中で宣言ごとに増やし、replay を跨いでも戻しません。
+host は composition に encap source を貸さないので `routing.headend_source` が必須です。
+input policy 付きの広告には対応していないので、広告する設定は登録時に拒否します。
+広告する場合は input policy なしで登録します。
+local SID は確保します。
+入力が不完全になると host は local SID も解放するので、replay のたびに宣言し直します。
+context は許可された context を指すだけで entry の内容を変えないので、path の context が変わっても次の宣言の context が変わるだけです。
+同じ prefix の経路を両方の policy が許す 2 つの登録は、どちらもその prefix を宣言します。
+後から宣言した方は、input policy が無いときと同じく別 owner の宣言として拒否されます。
+入力が不完全な間、host は宣言を開かせません。
+独自 behavior はそれを 1 回だけ log に出し、event や tick のたびではなく、次の replay の完了時に宣言し直します。
+ほかの理由で拒否された composition は log に出し、次に経路が変わったときに宣言し直します。
 BGPPath は host が固定した GoBGP の packet codec（`gobgp-v4.11.0-mup-draft01/binary-v1`）で符号化します。
 SDK の `DecodeInputConfig` は codec が自分と異なる envelope を拒否するので、別の版の SDK で build した plugin は `Configure` で失敗します。
 その場合は host の Vinbero と同じ版の SDK と GoBGP の replace で plugin を build し直します。
@@ -1355,12 +1370,14 @@ JSON の厳密な decode は SDK の `jsonconfig` が共通に提供し、両 ba
 Go 向けの [cplane SDK](../../../sdk/go/cplane/README.md) は、WASM の入口と
 protobuf の受け渡し、型付きの headend / advertise / local SID 宣言を提供します。
 `RouteView` は BGP の prefix 経路を family / RD / masked prefix / peer / Path ID
-で保持し、replay 中は batch と tick を跨いで宣言を保留します。空の replay の
+で保持し、replay 中は batch と tick を跨いで宣言を保留します。input policy 付きの
+host は、最後の context を失った path を prefix も RD も無い BGP path の識別子だけで
+withdraw するので、`RouteView` は path ごとにその識別子も覚えて削除します。空の replay の
 完了も反映対象になり、適用に成功するまで未反映状態を保持します。経路の採用条件と
 SID 列の組み立ては plugin が決めます。EVPN / MUP の経路保持は対象外です。
 
 例は `sdk/examples/cplane-custom-behavior` にあります。SDK の `RouteView` から
-headend を組み立て、適用失敗後は tick で再試行します。SDK の codec は reflection を
+headend を組み立て、input policy が無いときは適用失敗後に tick で再試行します。SDK の codec は reflection を
 使わず、daemon が使う生成済み protobuf 型との互換性をテストします。
 登録内容は `guest.Grants()` で読み、設定は `jsonconfig` で JSON として decode します。
 `jsonconfig` は `schema_version` を必須とし、未知の key、大文字小文字が json 名と

@@ -16,7 +16,7 @@ func init() {
 			if err != nil {
 				return err
 			}
-			next, err := customcontroller.New(data, grants, client, guest.Log)
+			next, err := customcontroller.NewFromConfigure(data, guest.InputFeatures, grants, client, guest.Log)
 			if err == nil {
 				current = next
 			}
