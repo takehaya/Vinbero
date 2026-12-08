@@ -36,8 +36,13 @@ func TestPluginLoadErrorCode(t *testing.T) {
 		{"security module denial of the fd", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{verifierStats}}, connect.CodeInternal},
 		{"JIT failure", &ebpf.VerifierError{Cause: errENOTSUPP, Log: []string{verifierStats}}, connect.CodeInternal},
 		{"denial after a global function passed", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{"Func#1 ('global_fn') is safe for any args that match its prototype", verifierStats}}, connect.CodeInternal},
+		{"second arena", &ebpf.VerifierError{Cause: unix.EBUSY, Log: []string{"Only one arena per program"}}, connect.CodeInvalidArgument},
+		{"feature missing on this kernel", &ebpf.VerifierError{Cause: unix.EOPNOTSUPP, Log: []string{"bpf_timer cannot be used for PREEMPT_RT."}}, connect.CodeInvalidArgument},
+		// The loader's resources, signals and privileges, with a partial trace.
 		{"log buffer too small", &ebpf.VerifierError{Cause: unix.ENOSPC, Log: []string{"0: (b7) r0 = 0"}}, connect.CodeInternal},
-		{"out of memory", &ebpf.VerifierError{Cause: unix.ENOMEM}, connect.CodeInternal},
+		{"out of memory", &ebpf.VerifierError{Cause: unix.ENOMEM, Log: []string{"0: (b7) r0 = 0"}}, connect.CodeInternal},
+		{"interrupted by a signal", &ebpf.VerifierError{Cause: unix.EAGAIN, Log: []string{"0: (b7) r0 = 0"}}, connect.CodeInternal},
+		{"loader lacks a capability", &ebpf.VerifierError{Cause: unix.EPERM, Log: []string{"loading/calling other bpf or kernel functions are allowed for CAP_BPF and CAP_SYS_ADMIN"}}, connect.CodeInternal},
 		{"no cause", &ebpf.VerifierError{}, connect.CodeInternal},
 		{"no privilege", fmt.Errorf("load program: %w (MEMLOCK may be too low)", unix.EPERM), connect.CodeInternal},
 		{"EACCES outside the verifier", fmt.Errorf("map plugin_map: %w", unix.EACCES), connect.CodeInternal},
@@ -54,6 +59,9 @@ func TestPluginLoadErrorCode(t *testing.T) {
 		})
 	}
 }
+
+// errENOTSUPP is the kernel's internal ENOTSUPP.
+const errENOTSUPP = unix.Errno(524)
 
 const verifierStats = "processed 10 insns (limit 1000000) max_states_per_insn 0 total_states 1 peak_states 1 mark_read 0"
 

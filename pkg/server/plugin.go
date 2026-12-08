@@ -235,16 +235,13 @@ func pluginLoadError(err error) *connect.Error {
 	return connect.NewError(code, fmt.Errorf("failed to load BPF program: %w", err))
 }
 
-// errENOTSUPP is the kernel's internal ENOTSUPP, which the verifier returns
-// for a feature the program's type or attach point does not offer.
-const errENOTSUPP = unix.Errno(524)
-
 // isVerifierRefusal reports whether err is the kernel refusing a program or
-// its BTF as invalid. The verifier rejects with EINVAL, with E2BIG when the
-// program is too large or too deep, and with EACCES or ENOTSUPP and a log
-// saying why. When the log shows a bad CO-RE relocation or an unknown kfunc,
-// cilium/ebpf replaces the errno with its own error, so a cause that is not
-// an errno is a refusal too.
+// its BTF as invalid. That is EINVAL, E2BIG (too large or too deep), or any
+// other errno with a log that says why, such as EACCES for a forbidden access
+// or EBUSY for a second arena. When the log shows a bad CO-RE relocation or an
+// unknown kfunc, cilium/ebpf puts its own error in place of the errno, which
+// counts too. Errnos about the loader's memory, log buffer, signals or
+// privileges never count: their log is a partial trace, not a reason.
 func isVerifierRefusal(err error) bool {
 	var ve *ebpf.VerifierError
 	if !errors.As(err, &ve) || ve.Cause == nil {
@@ -257,10 +254,10 @@ func isVerifierRefusal(err error) bool {
 	switch errno {
 	case unix.EINVAL, unix.E2BIG:
 		return true
-	case unix.EACCES, errENOTSUPP:
-		return verifierExplained(ve.Log)
+	case unix.ENOMEM, unix.ENOSPC, unix.EAGAIN, unix.EINTR, unix.EPERM, unix.EFAULT:
+		return false
 	}
-	return false
+	return verifierExplained(ve.Log)
 }
 
 // verifierExplained reports whether a verifier log says why the program was
@@ -268,9 +265,9 @@ func isVerifierRefusal(err error) bool {
 // rewinds the log each time a program, or one of its global functions, passes
 // verification. A passing program leaves only the "processed N insns" line
 // and, on kernels that verify global functions after the main program, a
-// "Func#N ... is safe for any args that match its prototype" line. An EACCES
-// with nothing else comes from a security module, before the verifier or when
-// the program's fd is created, and an ENOTSUPP with nothing else from the JIT.
+// "Func#N ... is safe for any args that match its prototype" line. An error
+// with nothing else comes from outside the verifier: a security module before
+// it runs or when the program's fd is created (EACCES), or the JIT (ENOTSUPP).
 func verifierExplained(log []string) bool {
 	for _, line := range log {
 		line = strings.TrimSpace(line)
