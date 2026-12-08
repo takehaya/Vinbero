@@ -25,7 +25,9 @@ class ThresholdTests(unittest.TestCase):
                      lambda t: t['cell'].update(sentinel_misdelivered=0), lambda t: t['cell'].update(cpu_per_1k_s=1),
                      lambda t: t['cell'].update(drain_us=-1), lambda t: t['r_star'].update(min_pass_fraction=1.5),
                      lambda t: t['r_star'].pop('min_valid_blocks'), lambda t: t['burst'].update(min_passing=0),
-                     lambda t: t.update(version=2), lambda t: t.update(extra={}), lambda t: t.update(cell={})):
+                     lambda t: t.update(version=2), lambda t: t.update(extra={}), lambda t: t.update(cell={}),
+                     lambda t: t['cell'].pop('final_ok'), lambda t: t['cell'].update(final_ok=False),
+                     lambda t: t['burst']['cell'].pop('final_ok')):
             bad = copy.deepcopy(EXAMPLE)
             edit(bad)
             with self.assertRaises(ValueError):
@@ -303,6 +305,29 @@ class LadderSummaryTests(unittest.TestCase):
             cell = summary['cells']['builtin']['b8']
             self.assertEqual((cell['valid'], cell['passed'], cell['not_ready']), (2, 1, 1))
             self.assertEqual(rows[0]['plugin_restarts'], 5)
+
+    def test_moving_tables_invalidate_only_a_cell_that_reports_convergence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = ladder_session(root, levels=('b8',), blocks=2)
+            for task, converged in zip(manifest['tasks'], (True, False)):
+                directory = root / 'runs' / task['id']
+                trial = directory / 'trial-1'
+                suite.write_json(trial / 'mapcompare.json', {'equal': None, 'unstable': True, 'attempts': 5})
+                suite.write_json(trial / 'final.json', {'final_ok': converged, 'error': '' if converged else 'wrong headend SID'})
+                verdict = check.ladder_verdict(trial)
+                values = ['1', task['mode']] + ['' if verdict.get(k) is None else str(verdict[k]) for k in check.LADDER_FIELDS[2:]]
+                (directory / 'results.csv').write_text(','.join(check.LADDER_FIELDS) + '\n' + ','.join(values) + '\n')
+            rows, summary = analysis.summarize(root)
+            self.assertTrue(summary['complete'], [r['error'] for r in rows if r['error']])
+            by_id = {r['id']: r for r in rows}
+            converged, stuck = (by_id[t['id']] for t in manifest['tasks'])
+            self.assertFalse(converged['valid'], 'unverified tables cannot pass')
+            self.assertIn('mapcompare_unstable', converged['quality_flags'])
+            self.assertTrue(stuck['valid'], 'an arm that never converged fails, it is not an instrument fault')
+            self.assertFalse(stuck['passed'])
+            cell = summary['cells']['builtin']['b8']
+            self.assertEqual((cell['valid'], cell['passed']), (1, 0))
 
     def test_session_is_validated_and_judged(self):
         with tempfile.TemporaryDirectory() as directory:

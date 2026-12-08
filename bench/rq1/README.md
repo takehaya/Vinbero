@@ -312,9 +312,14 @@ with `-sink=map`. Every trial uses fresh namespaces and a fresh daemon:
    second, so a 20 s cell has 20 moves.
 4. `rq1mapwatch` waits for `expected.json` and records when the tables first
    matched it. The trial then records the final RPC state (`final.json`),
-   requires `rq1mapwatch snapshot` to equal both the RPC listing and
-   `vinbero --json headend-v4|v6 list --all-vrfs` (`mapcompare.json`), and
-   tears the topology down.
+   requires `rq1mapwatch snapshot` and
+   `vinbero --json headend-v4|v6 list --all-vrfs` (`cli-v4.json`,
+   `cli-v6.json`) to equal the RPC listing read before and after them
+   (`mapcompare.json`), and tears the topology down. Tables that keep moving
+   are recorded as unstable, not as a difference. The analysis then
+   invalidates the cell (`mapcompare_unstable`) only when the final state
+   was reached (`final_ok`); an arm that never converged explains the moving
+   tables and fails the cell on `final_ok`.
 
 `RELAY_BATCH` and `RELAY_BATCH_WINDOW` set the relay's batching;
 `MAPWATCH_INTERVAL` (default `1ms`) its sweep interval; `LOAD_LOG_UPDATES=0`
@@ -397,7 +402,9 @@ rule; `ladder-thresholds.example.json` shows the format with example values:
   without load updates. `sentinel_latency_max_us` is required, since it is what
   fails a cell whose sentinel move never took effect, and must stay below the
   1 s move interval, the range in which a move's latency belongs to its own
-  advertisement. The limits may name `sentinel_latency_max_us`,
+  advertisement. `final_ok: true` is required in `cell` and `burst.cell`,
+  since it is what fails a cell whose arm never converged. The limits may
+  name `sentinel_latency_max_us`,
   `sentinel_lost`, `old_after_first_new`, `other_endpoint`, `drain_us`,
   `burst_us`, `final_ok` and `initial_ok`; `sentinel_misdelivered` and the CPU
   cost are reported only.

@@ -317,23 +317,38 @@ def mapwatch_listing(document):
                    int(e["args_offset"])) for e in document["entries"])
 
 
-def compare_listings(read_rpc, read_maps, attempts=5):
-    """Compare the daemon's listing with rq1mapwatch's while the tables stand
-    still: the RPC is read before and after the map snapshot. A difference in
-    a stable state is an instrument failure; a state that keeps moving is
-    reported as unstable."""
+def compare_listings(read_rpc, read_maps, read_cli=None, attempts=5):
+    """Compare the daemon's listing with rq1mapwatch's, and with the CLI's
+    when read_cli is given, while the tables stand still: the RPC is read
+    before and after the map snapshot and the CLI listing. Equal RPC reads
+    can still bracket a change and its reversal, so a difference is an
+    instrument failure only when two consecutive windows see the same one,
+    from the same source over the same state; a state that keeps moving, as
+    when an arm has not converged, is reported as unstable."""
+    seen = {}
     for attempt in range(1, attempts + 1):
         before = read_rpc()
         maps = read_maps()
+        cli = read_cli() if read_cli else None
         after = read_rpc()
         if before != after:
+            seen = {}
             time.sleep(0.2)
             continue
-        if maps != before:
-            only_rpc = sorted(set(before) - set(maps))
-            only_map = sorted(set(maps) - set(before))
-            raise ValueError(f"rq1mapwatch differs from the RPC listing: rpc-only {only_rpc[:3]} map-only {only_map[:3]}")
-        return {"equal": True, "entries": len(before), "attempts": attempt}
+        diffs = {name: listing for name, listing in (("rq1mapwatch", maps), ("the vinbero CLI", cli))
+                 if listing is not None and listing != before}
+        if not diffs:
+            result = {"equal": True, "entries": len(before), "attempts": attempt}
+            if read_cli:
+                result["cli_equal"] = True
+            return result
+        for name, listing in diffs.items():
+            if seen.get(name) == (before, listing):
+                only_rpc = sorted(set(before) - set(listing))
+                only_other = sorted(set(listing) - set(before))
+                raise ValueError(f"{name} differs from the RPC listing: rpc-only {only_rpc[:3]} other-only {only_other[:3]}")
+        seen = {name: (before, listing) for name, listing in diffs.items()}
+        time.sleep(0.2)
     return {"equal": None, "unstable": True, "attempts": attempts}
 
 
@@ -980,8 +995,9 @@ def main():
     compare.add_argument("--rpc", default="127.0.0.1:18081")
     compare.add_argument("--mapwatch", required=True)
     compare.add_argument("--pid", type=int, required=True)
-    compare.add_argument("--cli", nargs=2, type=Path, metavar=("V4_JSON", "V6_JSON"),
-                         help="also compare `vinbero headend-v4|v6 list --all-vrfs --json` output")
+    compare.add_argument("--vbctl", help="also compare `vinbero --json headend-v4|v6 list --all-vrfs`, run with this binary")
+    compare.add_argument("--cli-out", nargs=2, type=Path, metavar=("V4_JSON", "V6_JSON"),
+                         help="where to keep the CLI listings of the compared state (required with --vbctl)")
     compare.add_argument("--out", type=Path, required=True)
     ladder = commands.add_parser("ladder", help="derive one ladder trial's metrics from its raw records")
     ladder.add_argument("--trial", type=Path, required=True)
@@ -1024,6 +1040,8 @@ def main():
     elif args.command == "final":
         run_final(args)
     elif args.command == "mapcompare":
+        if bool(args.vbctl) != bool(args.cli_out):
+            parser.error("--vbctl and --cli-out go together")
         run_mapcompare(args)
     elif args.command == "ladder":
         verdict = ladder_verdict(args.trial)
@@ -1087,12 +1105,18 @@ def run_mapcompare(args):
         out = subprocess.run([args.mapwatch, "snapshot", "-pid", str(args.pid)], check=True, capture_output=True, text=True, timeout=30)
         return mapwatch_listing(json.loads(out.stdout))
 
-    result = compare_listings(lambda: rpc_listing(args.rpc), read_maps)
-    if args.cli:
-        documents = [("headend_v4", json.loads(args.cli[0].read_text())), ("headend_v6", json.loads(args.cli[1].read_text()))]
-        if cli_listing(documents) != read_maps():
-            raise ValueError("rq1mapwatch differs from the vinbero CLI listing")
-        result["cli_equal"] = True
+    def read_cli():
+        # Read inside the stable window, so a table that is still moving makes
+        # the comparison unstable instead of a false difference.
+        documents = []
+        for table, command, path in (("headend_v4", "headend-v4", args.cli_out[0]), ("headend_v6", "headend-v6", args.cli_out[1])):
+            out = subprocess.run([args.vbctl, "-s", f"http://{args.rpc}", "--json", command, "list", "--all-vrfs"],
+                                 check=True, capture_output=True, text=True, timeout=5)
+            path.write_text(out.stdout)
+            documents.append((table, json.loads(out.stdout)))
+        return cli_listing(documents)
+
+    result = compare_listings(lambda: rpc_listing(args.rpc), read_maps, read_cli if args.vbctl else None)
     args.out.write_text(json.dumps(result, indent=2) + "\n")
 
 

@@ -429,10 +429,8 @@ state_checks() {
         { [[ -z "$relay_pid" ]] || kill -0 "$relay_pid"; } &&
         ip netns exec "$ns_rt" python3 "$SCRIPT_DIR/check.py" final --mode "$MODE" --expected "$trial_dir/expected.json" \
             --previous "$trial_dir/initial.json" --out "$trial_dir/final.json" &&
-        ctl --json headend-v4 list --all-vrfs > "$trial_dir/cli-v4.json" &&
-        ctl --json headend-v6 list --all-vrfs > "$trial_dir/cli-v6.json" &&
         ip netns exec "$ns_rt" python3 "$SCRIPT_DIR/check.py" mapcompare --mapwatch "$MAPWATCH" --pid "$daemon_pid" \
-            --cli "$trial_dir/cli-v4.json" "$trial_dir/cli-v6.json" --out "$trial_dir/mapcompare.json"
+            --vbctl "$VBCTL" --cli-out "$trial_dir/cli-v4.json" "$trial_dir/cli-v6.json" --out "$trial_dir/mapcompare.json"
 }
 # relay writes through the RPC; direct writes headend_v4_map itself. The
 # ladder holds a full queue in the speaker instead of failing the run.

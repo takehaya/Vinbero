@@ -388,6 +388,11 @@ def validate_thresholds(thresholds):
         raise ValueError('cell.sentinel_latency_max_us is required: it is what fails a cell whose sentinel move never took effect')
     if thresholds['cell']['sentinel_latency_max_us'] >= SENTINEL_INTERVAL_US:
         raise ValueError(f'cell.sentinel_latency_max_us must be below the {SENTINEL_INTERVAL_US} µs sentinel move interval')
+    # A cell whose arm never reached the final state stays valid even when
+    # its tables could not be compared (validate_ladder_run), so final_ok is
+    # what fails it.
+    if thresholds['cell'].get('final_ok') is not True:
+        raise ValueError('cell.final_ok must be true: it is what fails a cell whose arm never converged')
     rule = thresholds.get('r_star', {})
     if (type(rule.get('min_valid_blocks')) is not int or rule['min_valid_blocks'] < 1 or
             type(rule.get('min_pass_fraction')) not in (int, float) or not 0 < rule['min_pass_fraction'] <= 1):
@@ -395,6 +400,8 @@ def validate_thresholds(thresholds):
     burst = thresholds.get('burst')
     if burst is not None:
         limits(burst.get('cell'), 'burst.cell')
+        if burst['cell'].get('final_ok') is not True:
+            raise ValueError('burst.cell.final_ok must be true: it is what fails a burst whose arm never converged')
         if type(burst.get('min_passing')) is not int or burst['min_passing'] < 1:
             raise ValueError('burst.min_passing must be a positive integer')
     unknown = set(thresholds) - {'version', 'cell', 'r_star', 'burst', 'note'}
@@ -483,7 +490,11 @@ def validate_ladder_run(work, task, manifest):
         load = check.load_prefixes('10.1.0.0', int(wanted['LOAD_PREFIXES']), check.SID_A)
         check.verify(read_json(trial / 'initial.json'), task['mode'], None if burst else check.SID_A, None, load)
         compare = read_json(trial / 'mapcompare.json')
-        if compare.get('equal') is not True:
+        # Tables that keep moving after the trial cannot be checked against
+        # the daemon. An arm that never converged explains that, and fails
+        # the cell on final_ok; only a cell that reports convergence is
+        # invalidated, because its tables were not verified.
+        if compare.get('equal') is not True and verdict['final_ok'] is not False:
             verdict['quality_flags'] = ';'.join(filter(None, [verdict['quality_flags'], 'mapcompare_unstable']))
     rows = list(csv_rows(directory / 'results.csv', list(check.LADDER_FIELDS)))
     if len(rows) != 1 or rows[0][:2] != ['1', task['mode']]:

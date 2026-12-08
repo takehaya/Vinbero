@@ -813,6 +813,37 @@ class ListingTests(unittest.TestCase):
         got = check.compare_listings(lambda: next(moving), lambda: a, attempts=3)
         self.assertTrue(got["unstable"])
 
+    def test_cli_is_read_inside_the_stable_window(self):
+        a = [("headend_v4", 0, "10.0.2.0/24", "m", "s", "d", ("x",), 0)]
+        b = [("headend_v4", 0, "10.0.2.0/24", "m", "s", "d", ("y",), 0)]
+        calls = []
+
+        def reader(name, value):
+            return lambda: calls.append(name) or value
+
+        got = check.compare_listings(reader("rpc", a), reader("maps", a), reader("cli", a))
+        self.assertEqual(got, {"equal": True, "entries": 1, "attempts": 1, "cli_equal": True})
+        self.assertEqual(calls, ["rpc", "maps", "cli", "rpc"])
+        self.assertNotIn("cli_equal", check.compare_listings(lambda: a, lambda: a))
+        with self.assertRaisesRegex(ValueError, "CLI differs"):
+            check.compare_listings(lambda: a, lambda: a, lambda: b)
+        # A change and its reversal between equal RPC reads is retried, not
+        # reported as a difference.
+        cycle = iter([b, a])
+        got = check.compare_listings(lambda: a, lambda: next(cycle), lambda: a)
+        self.assertEqual((got["equal"], got["attempts"]), (True, 2))
+        # A source that keeps differing is caught even while another one
+        # flickers.
+        c = [("headend_v4", 0, "10.0.2.0/24", "m", "s", "d", ("z",), 0)]
+        flicker = iter([a, c] * 5)
+        with self.assertRaisesRegex(ValueError, "rq1mapwatch differs"):
+            check.compare_listings(lambda: a, lambda: b, lambda: next(flicker))
+        # An arm still applying moves the tables between the reads: unstable,
+        # not a difference, even when the CLI saw another state.
+        moving = iter([a, b] * 10)
+        got = check.compare_listings(lambda: next(moving), lambda: a, lambda: b, attempts=3)
+        self.assertEqual(got, {"equal": None, "unstable": True, "attempts": 3})
+
 
 if __name__ == '__main__':
     unittest.main()
