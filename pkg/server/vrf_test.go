@@ -1139,6 +1139,15 @@ func (f *fakeVrfStore) SaveVRFState(st vrf.State) error {
 	return nil
 }
 
+// StageVRFState and Synced make the fake a vrf.StateStore whose writes are
+// done (or fail) when they are recorded.
+func (f *fakeVrfStore) StageVRFState(s vrf.State) func() error {
+	err := f.SaveVRFState(s)
+	return func() error { return err }
+}
+
+func (f *fakeVrfStore) Synced() func() error { return func() error { return nil } }
+
 // A runtime AC reaches the state file with its VRF, and leaves it again.
 func TestVrfServer_RuntimeACsArePersisted(t *testing.T) {
 	s, _ := newTestVrfServer()
@@ -1634,5 +1643,208 @@ func TestVrfServer_RepeatedAcAddDecidesBeforeTheReconcile(t *testing.T) {
 	}
 	if v := add(true); len(v.GetAcs()) != 0 {
 		t.Errorf("ACs after the add with the mark = %v, want vb-a gone with its interface", v.GetAcs())
+	}
+}
+
+// gatedVrfStore holds every write until gate is closed, as a slow disk does,
+// and counts the states recorded.
+type gatedVrfStore struct {
+	gate   chan struct{}
+	staged atomic.Int32
+}
+
+func (g *gatedVrfStore) StageVRFState(vrf.State) func() error {
+	g.staged.Add(1)
+	return func() error { <-g.gate; return nil }
+}
+
+func (g *gatedVrfStore) Synced() func() error {
+	return func() error { <-g.gate; return nil }
+}
+
+// AC changes wait for the state file after letting go of the VRF lock: a
+// second VrfAcAdd records its change while the first one's write is still
+// pending, neither answers before the write is done, and an add that
+// changes nothing waits for it too.
+func TestVrfServer_AcChangesWaitForTheWriteOutsideTheLock(t *testing.T) {
+	s, _ := newTestVrfServer()
+	store := &gatedVrfStore{gate: make(chan struct{})}
+	s.mgr.SetStore(store)
+	ctx := context.Background()
+	add := func(ifname string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+				Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: ifname},
+			}))
+			done <- err
+		}()
+		return done
+	}
+	first := add("eth1")
+	deadline := time.Now().Add(2 * time.Second)
+	for store.staged.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	second := add("eth0")
+	for store.staged.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if store.staged.Load() != 2 {
+		t.Fatalf("the second VrfAcAdd did not record its change while the first waited for its write (%d recorded)", store.staged.Load())
+	}
+	again := add("eth1") // no change: the AC is there
+	select {
+	case err := <-first:
+		t.Fatalf("VrfAcAdd answered before its write was done: %v", err)
+	case err := <-second:
+		t.Fatalf("VrfAcAdd answered before its write was done: %v", err)
+	case err := <-again:
+		t.Fatalf("an add that changed nothing answered before the earlier write was done: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(store.gate)
+	for _, done := range []<-chan error{first, second, again} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// An AC add that finds an AC gone with its interface records the removal
+// but does not wait for its write under the VRF lock: a second add records
+// its change meanwhile, and both answer only after the write.
+func TestVrfServer_GoneACRemovalWaitsOutsideTheLock(t *testing.T) {
+	s, _ := newTestVrfServer()
+	s.mgr.SetStore(&fakeVrfStore{})
+	present := map[string]uint32{"vb-a": 21, "vb-b": 22, "vb-c": 23}
+	s.resolve = func(n string) (uint32, error) {
+		if i, ok := present[n]; ok {
+			return i, nil
+		}
+		return 0, fmt.Errorf("%w: %s", vrf.ErrInterfaceGone, n)
+	}
+	ctx := context.Background()
+	add := func(name string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+				Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: name, RemoveWithInterface: true},
+			}))
+			done <- err
+		}()
+		return done
+	}
+	if err := <-add("vb-a"); err != nil {
+		t.Fatal(err)
+	}
+	store := &gatedVrfStore{gate: make(chan struct{})}
+	s.mgr.SetStore(store)
+	delete(present, "vb-a")
+	first := add("vb-b") // drops vb-a, then adds vb-b
+	second := add("vb-c")
+	deadline := time.Now().Add(2 * time.Second)
+	for store.staged.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := store.staged.Load(); n < 3 {
+		t.Fatalf("%d states recorded; the removal's write held the VRF lock", n)
+	}
+	select {
+	case err := <-first:
+		t.Fatalf("VrfAcAdd answered before the write: %v", err)
+	case err := <-second:
+		t.Fatalf("VrfAcAdd answered before the write: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(store.gate)
+	for _, done := range []<-chan error{first, second} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := s.mgr.Get("tenant-a"); !ok || s.mgr.IsRuntimeAC("tenant-a", vrf.AC{Interface: "vb-a"}) {
+		t.Error("vb-a was not removed with its interface")
+	}
+}
+
+// lazyVrfStore writes a recorded state only when a wait asks for it, as the
+// state file's group commit does when no other caller writes.
+type lazyVrfStore struct {
+	pending *vrf.State
+	saved   []vrf.State
+}
+
+func (l *lazyVrfStore) StageVRFState(st vrf.State) func() error {
+	l.pending = &st
+	return l.flush
+}
+
+func (l *lazyVrfStore) Synced() func() error { return l.flush }
+
+func (l *lazyVrfStore) flush() error {
+	if l.pending != nil {
+		l.saved = append(l.saved, *l.pending)
+		l.pending = nil
+	}
+	return nil
+}
+
+// The removal of an AC gone with its interface that a reconcile records is
+// written by the RPCs that have no save of their own after it: the policy
+// RPC (its saver writes nothing for a policy the config owns) and an AC RPC
+// that rolls back.
+func TestVrfServer_GoneACRemovalWrittenWithoutASaveOfItsOwn(t *testing.T) {
+	ctx := context.Background()
+	for name, call := range map[string]func(s *VrfServer) error{
+		"policy": func(s *VrfServer) error {
+			_, err := s.VrfSetPolicy(ctx, connect.NewRequest(&v1.VrfSetPolicyRequest{Policy: &v1.VrfPolicy{}}))
+			return err
+		},
+		"rollback": func(s *VrfServer) error {
+			_, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{
+				Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: "vb-b"},
+			}))
+			if err == nil {
+				return errors.New("the remove did not fail")
+			}
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := newTestVrfServer()
+			store := &lazyVrfStore{}
+			s.mgr.SetStore(store)
+			present := map[string]uint32{"vb-a": 21, "vb-b": 22, "vb-c": 23}
+			flaky := 0
+			s.resolve = func(n string) (uint32, error) {
+				if n == "vb-c" && flaky > 0 {
+					flaky--
+					return 0, errors.New("netlink busy")
+				}
+				if i, ok := present[n]; ok {
+					return i, nil
+				}
+				return 0, fmt.Errorf("%w: %s", vrf.ErrInterfaceGone, n)
+			}
+			for _, ifname := range []string{"vb-a", "vb-b", "vb-c"} {
+				if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+					Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: ifname, RemoveWithInterface: true},
+				})); err != nil {
+					t.Fatal(err)
+				}
+			}
+			delete(present, "vb-a")
+			if name == "rollback" {
+				flaky = 1 // the first reconcile fails, the second drops vb-a
+			}
+			if err := call(s); err != nil {
+				t.Fatal(err)
+			}
+			last := store.saved[len(store.saved)-1].VRFs[0]
+			if slices.Contains(last.RuntimeACs, vrf.AC{Interface: "vb-a"}) {
+				t.Errorf("the removal of vb-a was not written: saved %v", last.RuntimeACs)
+			}
+		})
 	}
 }

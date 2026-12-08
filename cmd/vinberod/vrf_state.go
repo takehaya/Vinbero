@@ -14,7 +14,7 @@ type vrfStateStore struct {
 	res *netresource.ResourceManager
 }
 
-func (s vrfStateStore) SaveVRFState(st vrf.State) error {
+func (s vrfStateStore) StageVRFState(st vrf.State) func() error {
 	objs := netresource.ManagedVrfObjects{NextVrfID: st.NextID, Entries: make([]netresource.ManagedVrfObject, 0, len(st.VRFs))}
 	for _, p := range st.VRFs {
 		e := netresource.ManagedVrfObject{Name: p.Name, VrfID: p.ID, Config: p.Config}
@@ -26,8 +26,10 @@ func (s vrfStateStore) SaveVRFState(st vrf.State) error {
 		}
 		objs.Entries = append(objs.Entries, e)
 	}
-	return s.res.SaveVrfObjects(objs)
+	return s.res.SaveVrfObjectsLater(objs)
 }
+
+func (s vrfStateStore) Synced() func() error { return s.res.Synced() }
 
 // load returns the saved state, the zero State on a file written before the
 // VRF objects were recorded.

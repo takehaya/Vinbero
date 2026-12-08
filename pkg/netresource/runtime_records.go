@@ -167,30 +167,12 @@ func (m *ResourceManager) DropRuntimeVrfPolicy() error {
 // equal to the one in memory is not written again, unless an earlier write
 // failed.
 func saveReverting[T any](m *ResourceManager, field func(*ManagedState) *T, v T, what string) error {
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-	m.mu.Lock()
-	p := field(m.state)
-	prev := *p
-	if reflect.DeepEqual(prev, v) && !m.fileBehind.Load() {
-		m.mu.Unlock()
-		return nil
-	}
-	*p = v
-	data, err := json.MarshalIndent(m.state, "", "  ")
-	m.mu.Unlock()
-	if err == nil {
-		err = writeFileAtomic(m.statePath, data)
-	}
-	if err != nil {
-		m.fileBehind.Store(true)
-		m.mu.Lock()
-		*field(m.state) = prev
-		m.mu.Unlock()
-		return fmt.Errorf("persist state after updating %s: %w", what, err)
-	}
-	m.fileBehind.Store(false)
-	return nil
+	return m.saveSwapped(func(s *ManagedState) (func(), bool) {
+		p := field(s)
+		prev := *p
+		*p = v
+		return func() { *field(s) = prev }, !reflect.DeepEqual(prev, v)
+	}, what)
 }
 
 // saveKeeping sets the record field selects to v and writes the state file,
@@ -199,14 +181,14 @@ func saveReverting[T any](m *ResourceManager, field func(*ManagedState) *T, v T,
 func saveKeeping[T any](m *ResourceManager, field func(*ManagedState) *T, v T, what string) error {
 	m.mu.Lock()
 	p := field(m.state)
-	same := reflect.DeepEqual(*p, v)
+	if reflect.DeepEqual(*p, v) {
+		m.mu.Unlock()
+		// Nothing to write, but an earlier change of the record may still
+		// be on its way to disk.
+		return m.Synced()()
+	}
 	*p = v
+	g := m.stageLocked()
 	m.mu.Unlock()
-	if same {
-		return nil
-	}
-	if err := m.persist(); err != nil {
-		return fmt.Errorf("persist state after updating %s: %w", what, err)
-	}
-	return nil
+	return m.waitFor(g, "updating "+what)()
 }

@@ -33,8 +33,8 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 		if err != nil {
 			return 0, err
 		}
-		m.ensureVrfInState(name, tableID, members, enableL3mdevRule, noUnreachableDefault, added, ifindex)
-		if err := m.persist(); err != nil {
+		g := m.ensureVrfInState(name, tableID, members, enableL3mdevRule, noUnreachableDefault, added, ifindex)
+		if err := m.waitDurable(g); err != nil {
 			return ifindex, fmt.Errorf("persist state after adopting VRF %s: %w", name, err)
 		}
 		m.warnSharedOptOut(name)
@@ -48,9 +48,9 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 
 	// A fresh create cannot collide with an existing name (createVrfNetlink
 	// would have failed on LinkAdd), so the upsert takes its append branch.
-	m.ensureVrfInState(name, tableID, members, enableL3mdevRule, noUnreachableDefault, added, ifindex)
+	g := m.ensureVrfInState(name, tableID, members, enableL3mdevRule, noUnreachableDefault, added, ifindex)
 
-	if err := m.persist(); err != nil {
+	if err := m.waitDurable(g); err != nil {
 		return ifindex, fmt.Errorf("persist state after creating VRF %s: %w", name, err)
 	}
 
@@ -154,9 +154,10 @@ func (m *ResourceManager) DeleteVrf(name string) error {
 		}
 	}
 	m.state.VRFs = filtered
+	g := m.stageLocked()
 	m.mu.Unlock()
 
-	if err := m.persist(); err != nil {
+	if err := m.waitDurable(g); err != nil {
 		// The kernel device is gone and the record is removed in memory; the
 		// next successful persist flushes it from disk too. Surface the error
 		// so the operator knows disk state is momentarily behind.
@@ -190,9 +191,10 @@ func (m *ResourceManager) ListVrfs() []ManagedVrf {
 // delete + recreate, same as changing its table. The unreachable-default
 // setting is recorded as given (CreateVrf refuses one that differs from a
 // tracked VRF's), and added joins the families whose route Vinbero added.
-func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, members []string, enableL3mdevRule, noUnreachableDefault bool, added []string, ifindex uint32) {
+func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, members []string, enableL3mdevRule, noUnreachableDefault bool, added []string, ifindex uint32) (staged uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer func() { staged = m.stageLocked() }()
 	for i := range m.state.VRFs {
 		if m.state.VRFs[i].Name != name {
 			continue
@@ -219,6 +221,7 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, members 
 	v.addUnreachableFamilies(added)
 	m.state.VRFs = append(m.state.VRFs, v)
 	m.openHeldTablesLocked()
+	return
 }
 
 // createVrfNetlink creates a VRF and enslaves members via netlink. Like the

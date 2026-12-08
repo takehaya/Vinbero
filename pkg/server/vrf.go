@@ -154,8 +154,13 @@ func (s *VrfServer) SetLogger(lg *zap.Logger) {
 	}
 }
 
+// reconcile runs under mu, so it only records the removal of ACs gone with
+// their interface (ReconcileLater) and leaves its write to a save after it:
+// the AC RPCs' own save on success, whose write holds the removal, and
+// TrySave on the paths without one (a rollback, the policy RPC).
 func (s *VrfServer) reconcile() error {
-	return s.mgr.Reconcile(s.resolve, s.prog)
+	_, err := s.mgr.ReconcileLater(s.resolve, s.prog)
+	return err
 }
 
 // notSaved is the error of a change that is in effect, in memory and in the
@@ -189,7 +194,11 @@ func (s *VrfServer) reconcileOrRollback(undo func() error) error {
 		// data plane onto it. If that also fails the in-memory and data-plane
 		// state can still diverge, so surface it alongside the original error
 		// rather than swallowing it.
-		if rerr := s.reconcile(); rerr != nil {
+		rerr := s.reconcile()
+		// No save of the RPC follows a rollback: write a removal of ACs
+		// gone with their interface the re-reconcile made.
+		s.mgr.TrySave()
+		if rerr != nil {
 			return fmt.Errorf("%w; data plane could not be reverted after rollback (state may diverge): %v", err, rerr)
 		}
 		return err
@@ -717,15 +726,34 @@ func findBridgeReference(sids SidLister, ifindex uint32, exclude []string) (stri
 	return "", nil
 }
 
+// VrfAcAdd and VrfAcRemove make their change under mu, then wait for the
+// state file to hold it after letting go of mu (vrf.Manager.SaveLater): the
+// AC changes made meanwhile, one per pod under churn, share the next write
+// and its fsyncs instead of queueing on mu for one each. The answer still
+// comes only once the change is on disk. A failed write is reported with the
+// change kept in memory and in the data plane, as before.
 func (s *VrfServer) VrfAcAdd(
 	_ context.Context,
 	req *connect.Request[v1.VrfAcAddRequest],
 ) (*connect.Response[v1.VrfAcAddResponse], error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	resp, saved, err := s.acAddLocked(req)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := saved(); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, notSaved("ac added", err))
+	}
+	return resp, nil
+}
+
+// acAddLocked is VrfAcAdd's change. The caller holds mu, and waits for
+// saved after letting go of it.
+func (s *VrfServer) acAddLocked(req *connect.Request[v1.VrfAcAddRequest]) (*connect.Response[v1.VrfAcAddResponse], func() error, error) {
 	ac := req.Msg.GetAc()
 	if ac.GetVlan() > 4095 {
-		return nil, connect.NewError(connect.CodeInvalidArgument,
+		return nil, nil, connect.NewError(connect.CodeInvalidArgument,
 			fmt.Errorf("vlan %d out of range (0..4095)", ac.GetVlan()))
 	}
 	name := req.Msg.GetName()
@@ -733,10 +761,10 @@ func (s *VrfServer) VrfAcAdd(
 	_, existed := s.mgr.Get(name)
 	added, err := s.mgr.AddAC(name, acVal)
 	if errors.Is(err, vrf.ErrIDsExhausted) {
-		return nil, connect.NewError(connect.CodeResourceExhausted, err)
+		return nil, nil, connect.NewError(connect.CodeResourceExhausted, err)
 	}
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		return nil, nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	// Roll back only what this call changed: if the AC was already present
 	// (added == false), a reconcile failure must not remove the pre-existing
@@ -757,17 +785,15 @@ func (s *VrfServer) VrfAcAdd(
 		if serr := s.mgr.Save(); serr != nil {
 			err = fmt.Errorf("%w; the state file was not written either: %v", err, serr)
 		}
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, nil, connect.NewError(connect.CodeInternal, err)
 	}
 	if added {
 		s.mgr.MarkRuntimeAC(name, acVal, ac.GetRemoveWithInterface())
 	}
-	if err := s.mgr.Save(); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, notSaved("ac added", err))
-	}
+	saved := s.mgr.SaveLater()
 	id, _ := s.mgr.IDForName(name)
 	v, _ := s.mgr.ByID(id)
-	return connect.NewResponse(&v1.VrfAcAddResponse{Vrf: vrfToProto(v)}), nil
+	return connect.NewResponse(&v1.VrfAcAddResponse{Vrf: vrfToProto(v)}), saved, nil
 }
 
 // remarkRuntimeAC gives a runtime AC that a repeated VrfAcAdd names the
@@ -879,7 +905,20 @@ func (s *VrfServer) VrfAcRemove(
 	req *connect.Request[v1.VrfAcRemoveRequest],
 ) (*connect.Response[v1.VrfAcRemoveResponse], error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	saved, err := s.acRemoveLocked(req)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := saved(); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, notSaved("ac removed", err))
+	}
+	return connect.NewResponse(&v1.VrfAcRemoveResponse{}), nil
+}
+
+// acRemoveLocked is VrfAcRemove's change. The caller holds mu, and waits
+// for saved after letting go of it.
+func (s *VrfServer) acRemoveLocked(req *connect.Request[v1.VrfAcRemoveRequest]) (func() error, error) {
 	ac := req.Msg.GetAc()
 	// Required fields: RemoveAC is idempotent on a genuinely-absent AC, but an
 	// empty name or interface is an operator typo, not a legitimate remove, so
@@ -918,9 +957,7 @@ func (s *VrfServer) VrfAcRemove(
 	if err := s.reconcileOrRollback(undo); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	if err := s.mgr.Save(); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, notSaved("ac removed", err))
-	}
+	saved := s.mgr.SaveLater()
 	// The removal can leave a member port of the VRF without an AC, whose
 	// encapsulation the unreachable default then drops: name it.
 	if removed {
@@ -930,7 +967,7 @@ func (s *VrfServer) VrfAcRemove(
 			s.mgr.WarnMembersWithoutAC(links, name, s.logger)
 		}
 	}
-	return connect.NewResponse(&v1.VrfAcRemoveResponse{}), nil
+	return saved, nil
 }
 
 func (s *VrfServer) VrfSetPolicy(
@@ -939,6 +976,9 @@ func (s *VrfServer) VrfSetPolicy(
 ) (*connect.Response[v1.VrfSetPolicyResponse], error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The policy saver writes nothing for a policy the config owns: write a
+	// removal of ACs gone with their interface the reconcile made.
+	defer s.mgr.TrySave()
 	p := req.Msg.GetPolicy()
 	action, err := parseDenyAction(p.GetDenyAction())
 	if err != nil {

@@ -538,6 +538,15 @@ func (f *failingVRFStore) SaveVRFState(s vrf.State) error {
 	return nil
 }
 
+// StageVRFState and Synced make the fake a vrf.StateStore whose writes are
+// done (or fail) when they are recorded.
+func (f *failingVRFStore) StageVRFState(s vrf.State) func() error {
+	err := f.SaveVRFState(s)
+	return func() error { return err }
+}
+
+func (f *failingVRFStore) Synced() func() error { return func() error { return nil } }
+
 // Bindings are not saved, so an unwritable state file does not fail a bind.
 // The id it allocated is written by the next save that succeeds.
 func TestManager_BindDoesNotDependOnTheStateFile(t *testing.T) {

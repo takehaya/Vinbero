@@ -14,6 +14,7 @@ package vrf
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -145,8 +146,10 @@ type Manager struct {
 	saveMu sync.Mutex
 	// unsavedDeletes are the VRFs deleted since the last successful Save, so
 	// a retried delete can tell "already deleted, not yet saved" from an
-	// unknown name. Guarded by mu.
-	unsavedDeletes map[string]struct{}
+	// unknown name. Each is stamped from deleteSeq, so a save clears only
+	// the deletes its state held. Guarded by mu.
+	unsavedDeletes map[string]uint64
+	deleteSeq      uint64
 	// configOrigin are the VRFs the boot-time load created (the config, or a
 	// device or bridge record) rather than the API. FinishRestore drops one
 	// the config no longer declares once nothing holds it. Guarded by mu.
@@ -189,7 +192,7 @@ func NewManager() *Manager {
 		runtimeACs: make(map[runtimeACKey]struct{}),
 		logger:     zap.NewNop(),
 
-		unsavedDeletes: make(map[string]struct{}),
+		unsavedDeletes: make(map[string]uint64),
 		configOrigin:   make(map[string]struct{}),
 		goneACs:        make(map[runtimeACKey]struct{}),
 		deleting:       make(map[string]struct{}),
@@ -550,7 +553,8 @@ func (m *Manager) Delete(name string) {
 		delete(m.runtimeACs, runtimeACKey{name, ac})
 	}
 	delete(m.configOrigin, name)
-	m.unsavedDeletes[name] = struct{}{}
+	m.deleteSeq++
+	m.unsavedDeletes[name] = m.deleteSeq
 	m.dirty = true
 }
 
@@ -584,10 +588,15 @@ type State struct {
 	VRFs   []PersistedVRF
 }
 
-// StateStore keeps the Manager's State across restarts.
-// *netresource.ResourceManager satisfies it; tests use a fake.
+// StateStore keeps the Manager's State across restarts. The state file
+// behind it groups the writes of changes made at once (netresource's group
+// commit); tests use a fake.
 type StateStore interface {
-	SaveVRFState(State) error
+	// StageVRFState records the state and returns the wait for a durable
+	// write that holds it.
+	StageVRFState(State) func() error
+	// Synced returns the wait for every state recorded so far.
+	Synced() func() error
 }
 
 // SetStore sets where Save writes. Set it after the boot-time load, so a
@@ -598,10 +607,17 @@ func (m *Manager) SetStore(store StateStore) {
 	m.store = store
 }
 
-// Save writes the state if it changed since the last successful Save. Without
-// a store it does nothing. A failed Save leaves the state in memory and dirty,
-// so the next Save writes all of it.
-func (m *Manager) Save() error {
+// Save writes the state if it changed since the last successful Save, and
+// waits until it is on disk. Without a store it does nothing. A failed Save
+// leaves the state in memory and dirty, so the next Save writes all of it.
+func (m *Manager) Save() error { return m.SaveLater()() }
+
+// SaveLater is Save for a caller that lets go of its own locks before it
+// waits: it records the state with the store and returns the wait for the
+// write. With nothing changed it returns the wait for what earlier calls
+// recorded, so the caller never reports a state that is not on disk yet.
+// saveMu orders the records, so the store always holds the latest.
+func (m *Manager) SaveLater() func() error {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
 	m.mu.Lock()
@@ -609,31 +625,42 @@ func (m *Manager) Save() error {
 	if store == nil {
 		// No file, so no deletion is missing from one.
 		clear(m.unsavedDeletes)
+		m.mu.Unlock()
+		return func() error { return nil }
 	}
-	if store == nil || !m.dirty {
+	// Every delete so far is in the state recorded below, or, when nothing
+	// changed, in one recorded before.
+	deleted := maps.Clone(m.unsavedDeletes)
+	if !m.dirty {
+		m.mu.Unlock()
+		return m.afterSave(store.Synced(), deleted)
+	}
+	state := m.stateLocked()
+	m.dirty = false
+	m.mu.Unlock()
+	return m.afterSave(store.StageVRFState(state), deleted)
+}
+
+// afterSave wraps the wait for a recorded state: a failed write leaves the
+// state dirty, so the next save records it again, and a successful one
+// clears the deletes it held (a VRF deleted again since keeps its mark).
+func (m *Manager) afterSave(wait func() error, deleted map[string]uint64) func() error {
+	return func() error {
+		if err := wait(); err != nil {
+			m.mu.Lock()
+			m.dirty = true
+			m.mu.Unlock()
+			return fmt.Errorf("save vrf state: %w", err)
+		}
+		m.mu.Lock()
+		for name, seq := range deleted {
+			if m.unsavedDeletes[name] == seq {
+				delete(m.unsavedDeletes, name)
+			}
+		}
 		m.mu.Unlock()
 		return nil
 	}
-	state := m.stateLocked()
-	deleted := make([]string, 0, len(m.unsavedDeletes))
-	for name := range m.unsavedDeletes {
-		deleted = append(deleted, name)
-	}
-	m.dirty = false
-	m.mu.Unlock()
-
-	if err := store.SaveVRFState(state); err != nil {
-		m.mu.Lock()
-		m.dirty = true
-		m.mu.Unlock()
-		return fmt.Errorf("save vrf state: %w", err)
-	}
-	m.mu.Lock()
-	for _, name := range deleted {
-		delete(m.unsavedDeletes, name)
-	}
-	m.mu.Unlock()
-	return nil
 }
 
 // TrySave is Save for a caller whose own result does not depend on the state
@@ -1174,22 +1201,39 @@ type Programmer interface {
 // (MarkRuntimeAC), removed and the state saved once the data plane no longer
 // has it, so a failed map write removes nothing.
 func (m *Manager) Reconcile(resolve func(string) (uint32, error), prog Programmer) error {
-	snaps, pol := m.reconcileSnapshot()
-	mapping, gone, err := m.resolveACs(snaps, resolve)
+	saved, err := m.ReconcileLater(resolve, prog)
 	if err != nil {
 		return err
 	}
-	enabled := pol.DefaultDeny || keepsAnAC(snaps, gone)
-	if err := prog.SetIngressVrf(mapping); err != nil {
-		return err
-	}
-	if err := prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction); err != nil {
-		return err
-	}
-	if len(gone) > 0 {
-		m.dropGoneACs(gone)
+	if err := saved(); err != nil {
+		m.logger.Warn("VRF state not saved; the next successful save writes it, a restart before that loses the change", zap.Error(err))
 	}
 	return nil
+}
+
+// ReconcileLater is Reconcile for a caller that holds a lock: the removal of
+// ACs gone with their interface is recorded with the store (SaveLater), and
+// the wait for its write is returned instead of done. A caller that saves
+// after it need not call the wait: its own save comes later, so its write
+// holds the removal too.
+func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Programmer) (saved func() error, err error) {
+	done := func() error { return nil }
+	snaps, pol := m.reconcileSnapshot()
+	mapping, gone, err := m.resolveACs(snaps, resolve)
+	if err != nil {
+		return done, err
+	}
+	enabled := pol.DefaultDeny || keepsAnAC(snaps, gone)
+	if err := prog.SetIngressVrf(mapping); err != nil {
+		return done, err
+	}
+	if err := prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction); err != nil {
+		return done, err
+	}
+	if len(gone) > 0 && m.dropGoneACs(gone) {
+		return m.SaveLater(), nil
+	}
+	return done, nil
 }
 
 // keepsAnAC reports whether a VRF of the snapshot has an AC that is not in
@@ -1285,12 +1329,11 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 	return mapping, gone, nil
 }
 
-// dropGoneACs removes the ACs that went with their interface and saves the
-// state. An AC that changed since the snapshot (removed, or marked to stay)
-// is left alone.
-func (m *Manager) dropGoneACs(gone []runtimeACKey) {
+// dropGoneACs removes the ACs that went with their interface and reports
+// whether it removed any; the caller saves. An AC that changed since the
+// snapshot (removed, or marked to stay) is left alone.
+func (m *Manager) dropGoneACs(gone []runtimeACKey) (dropped bool) {
 	m.mu.Lock()
-	var dropped bool
 	for _, key := range gone {
 		v, ok := m.byName[key.vrf]
 		if !ok || !slices.Contains(v.RemoveWithInterface, key.ac) {
@@ -1308,9 +1351,7 @@ func (m *Manager) dropGoneACs(gone []runtimeACKey) {
 			zap.String("vrf", key.vrf), zap.String("interface", key.ac.Interface), zap.Uint16("vlan", key.ac.VLAN))
 	}
 	m.mu.Unlock()
-	if dropped {
-		m.TrySave()
-	}
+	return dropped
 }
 
 // noteGone records whether a runtime AC's interface is gone and reports

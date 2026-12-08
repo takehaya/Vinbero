@@ -26,6 +26,15 @@ func (f *fakeStore) SaveVRFState(s State) error {
 	return nil
 }
 
+// StageVRFState and Synced make the fake a vrf.StateStore whose writes are
+// done (or fail) when they are recorded.
+func (f *fakeStore) StageVRFState(s State) func() error {
+	err := f.SaveVRFState(s)
+	return func() error { return err }
+}
+
+func (f *fakeStore) Synced() func() error { return func() error { return nil } }
+
 func (f *fakeStore) last(t *testing.T) State {
 	t.Helper()
 	if len(f.saved) == 0 {
@@ -586,5 +595,34 @@ func TestState_RestoreRefusesMarkOutsideRuntimeACs(t *testing.T) {
 	}}})
 	if err == nil || !strings.Contains(err.Error(), "not one of its runtime ACs") {
 		t.Errorf("Restore = %v, want the mark outside the runtime ACs refused", err)
+	}
+}
+
+// A save clears only the deletes its state held: a VRF recreated and deleted
+// again while the write of the first delete was on its way stays unsaved, and
+// a save that changes nothing clears the deletes the state on disk holds.
+func TestState_UnsavedDeleteClearedOnlyByASaveThatHeldIt(t *testing.T) {
+	store := &fakeStore{}
+	m := NewManager()
+	m.SetStore(store)
+	mustEnsure(t, m, "a")
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	m.Delete("a")
+	first := m.SaveLater() // recorded, its wait not yet done
+	mustEnsure(t, m, "a")
+	m.Delete("a")
+	if err := first(); err != nil {
+		t.Fatal(err)
+	}
+	if !m.UnsavedDelete("a") {
+		t.Error("the second delete counts as saved, but no state that holds it was recorded")
+	}
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if m.UnsavedDelete("a") {
+		t.Error("still unsaved after a save that held it")
 	}
 }
