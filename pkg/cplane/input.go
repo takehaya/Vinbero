@@ -93,24 +93,40 @@ func familySubscribed(families []bgp.Family, parsed bgp.Family) bool {
 	return false
 }
 
+func validateInputGrantFamily(ctxName, f string, g *v1.CplaneInputGrant, families []bgp.Family) error {
+	parsed, e := bgp.ParseFamily(f)
+	if e != nil {
+		return e
+	}
+	if !familySubscribed(families, parsed) {
+		return fmt.Errorf("input %q: family %s outside subscription", ctxName, f)
+	}
+	if rtFamily(f) {
+		if len(g.RouteTargets) == 0 {
+			return fmt.Errorf("input %q: RT-based family %s needs route targets", ctxName, f)
+		}
+		return nil
+	}
+	if _, isOpaque := bgp.LookupOpaqueFamily(parsed); isOpaque {
+		if len(g.RouteTargets) > 0 || len(g.Prefixes) > 0 || len(g.Peers) == 0 {
+			return fmt.Errorf("input %q: non-RD opaque family %s needs explicit peers without RTs or prefixes", ctxName, f)
+		}
+		return nil
+	}
+	if len(g.RouteTargets) > 0 || len(g.Prefixes) == 0 || len(g.Peers) == 0 {
+		return fmt.Errorf("input %q: %s needs explicit prefixes and peers without RTs", ctxName, f)
+	}
+	return nil
+}
+
 func parseInputGrant(ctxName string, g *v1.CplaneInputGrant, families []bgp.Family, familySet map[string]bool) (inputGrant, error) {
 	if g == nil || len(g.Families) == 0 || len(g.Families) > 8 || len(g.RouteTargets) > 128 || len(g.Peers) > 128 || len(g.Prefixes) > 128 {
 		return inputGrant{}, fmt.Errorf("input %q: invalid grant bounds", ctxName)
 	}
 	grant := inputGrant{families: map[string]bool{}, rts: map[string]bool{}}
 	for _, f := range g.Families {
-		parsed, e := bgp.ParseFamily(f)
-		if e != nil {
+		if e := validateInputGrantFamily(ctxName, f, g, families); e != nil {
 			return inputGrant{}, e
-		}
-		if !familySubscribed(families, parsed) {
-			return inputGrant{}, fmt.Errorf("input %q: family %s outside subscription", ctxName, f)
-		}
-		if rtFamily(f) && len(g.RouteTargets) == 0 {
-			return inputGrant{}, fmt.Errorf("input %q: RT-based family %s needs route targets", ctxName, f)
-		}
-		if !rtFamily(f) && (len(g.RouteTargets) > 0 || len(g.Prefixes) == 0 || len(g.Peers) == 0) {
-			return inputGrant{}, fmt.Errorf("input %q: %s needs explicit prefixes and peers without RTs", ctxName, f)
 		}
 		grant.families[f] = true
 		familySet[f] = true
@@ -394,7 +410,7 @@ func (d *inputDelivery) prepare(batch *v1.PluginEventBatch) (*v1.PluginEventBatc
 			out.Events = append(out.Events, copied)
 		} else if previous {
 			delete(d.held, key)
-			out.Events = append(out.Events, &v1.PluginEvent{Kind: ev.Kind, Sequence: ev.Sequence, Route: &v1.PluginRoute{Family: r.Family, Peer: r.Peer, PathId: r.PathId, IsWithdraw: true, BgpPath: &v1.PluginBGPPath{Codec: r.BgpPath.Codec, Afi: r.BgpPath.Afi, Safi: r.BgpPath.Safi, RouteKey: append([]byte(nil), r.BgpPath.RouteKey...)}}})
+			out.Events = append(out.Events, &v1.PluginEvent{Kind: ev.Kind, Sequence: ev.Sequence, Route: &v1.PluginRoute{Family: r.Family, Peer: r.Peer, PathId: r.PathId, IsWithdraw: true, OpaqueNlri: append([]byte(nil), r.OpaqueNlri...), OpaqueRouteKey: append([]byte(nil), r.OpaqueRouteKey...), BgpPath: &v1.PluginBGPPath{Codec: r.BgpPath.Codec, Afi: r.BgpPath.Afi, Safi: r.BgpPath.Safi, RouteKey: append([]byte(nil), r.BgpPath.RouteKey...)}}})
 		}
 	}
 	return out, nil

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
@@ -190,5 +191,156 @@ func TestL4OpaqueFamilyGuardRDStampingAndAntiSpoofing(t *testing.T) {
 	}
 	if resolved.OpaqueRouteKey != hex.EncodeToString(wantKey) {
 		t.Fatalf("OpaqueRouteKey = %q, want %q", resolved.OpaqueRouteKey, hex.EncodeToString(wantKey))
+	}
+
+	// 4. Reconciling an already host-stamped live route preserves and re-derives its RD cleanly.
+	reconciled, err := guard.reconcileAdvertised(resolved)
+	if err != nil {
+		t.Fatalf("reconcileAdvertised on live stamped route: %v", err)
+	}
+	if !bytes.Equal(reconciled.OpaqueNLRI, resolved.OpaqueNLRI) || reconciled.OpaqueRouteKey != resolved.OpaqueRouteKey {
+		t.Fatalf("reconcileAdvertised drifted: got %x/%s want %x/%s",
+			reconciled.OpaqueNLRI, reconciled.OpaqueRouteKey, resolved.OpaqueNLRI, resolved.OpaqueRouteKey)
+	}
+
+	// Updating VRF binding RD re-stamps the new RD on reconcile without withdrawing.
+	if err := vrfMgr.Bind(vrfbgp.Binding{
+		VRFName: "vpn-a",
+		RD:      "65000:200",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			spec.Name: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:200", Direction: vrfbgp.DirectionBoth}}},
+		},
+	}); err != nil {
+		t.Fatalf("vrfbgp re-Bind: %v", err)
+	}
+	reconciledNew, err := guard.reconcileAdvertised(resolved)
+	if err != nil {
+		t.Fatalf("reconcileAdvertised after RD change: %v", err)
+	}
+	if reconciledNew.RD != "65000:200" || !reflect.DeepEqual(reconciledNew.RouteTargets, []string{"65000:200"}) {
+		t.Fatalf("reconciledNew RD=%q RTs=%v", reconciledNew.RD, reconciledNew.RouteTargets)
+	}
+}
+
+func TestL4OpaqueFamilyFramingValidation(t *testing.T) {
+	if err := bgp.ValidateOpaqueFamilySpec(bgp.OpaqueFamilySpec{
+		Name: "empty_key_tlv", AFI: 1, SAFI: 223,
+		HeaderBeforeLen: 0, LengthFieldLen: 1, KeyBytes: 1,
+	}); err == nil {
+		t.Fatal("expected empty-key TLV framing (HeaderBeforeLen=0, KeyBytes=LengthFieldLen) to fail")
+	}
+	if err := bgp.ValidateOpaqueFamilySpec(bgp.OpaqueFamilySpec{
+		Name: "huge_hdr", AFI: 1, SAFI: 224,
+		HeaderBeforeLen: bgp.MaxOpaqueNLRIBytes + 1, LengthFieldLen: 1,
+	}); err == nil {
+		t.Fatal("expected oversized HeaderBeforeLen to fail")
+	}
+}
+
+func TestL4OpaqueFilteredInputWithdrawAndNonRDGrant(t *testing.T) {
+	// Register a non-RD opaque family (fixed 8 bytes, 4-byte key).
+	nonRDSpec := bgp.OpaqueFamilySpec{
+		Name:     bgp.Family("nonrd_opaque_v4"),
+		AFI:      1,
+		SAFI:     225,
+		FixedLen: 8,
+		KeyBytes: 4,
+	}
+	if err := gobgp.RegisterOpaqueFamily(nonRDSpec); err != nil {
+		t.Fatalf("RegisterOpaqueFamily nonRD: %v", err)
+	}
+	t.Cleanup(func() {
+		bgp.UnregisterOpaqueFamily(nonRDSpec.Name)
+		gp.UnregisterOpaqueFamily(gp.NewFamily(nonRDSpec.AFI, nonRDSpec.SAFI))
+	})
+
+	// Non-RD opaque family input policy must accept peer-only grant (no RTs, no prefixes).
+	policy, err := parseInputPolicy(&v1.CplaneInputPolicy{
+		Version: 1,
+		Contexts: []*v1.CplaneInputContext{{
+			Name: "ctx-nonrd",
+			Grants: []*v1.CplaneInputGrant{{
+				Families: []string{string(nonRDSpec.Name)},
+				Peers:    []string{"192.0.2.1"},
+			}},
+		}},
+	}, []bgp.Family{nonRDSpec.Name})
+	if err != nil {
+		t.Fatalf("parseInputPolicy non-RD opaque family: %v", err)
+	}
+
+	rawNLRI := []byte{0x01, 0x02, 0x03, 0x04, 0xaa, 0xbb, 0xcc, 0xdd}
+	routeKey := []byte{0x01, 0x02, 0x03, 0x04}
+	fam := gp.NewFamily(nonRDSpec.AFI, nonRDSpec.SAFI)
+	nlriObj, err := gp.NewPluginOpaqueNLRI(fam, rawNLRI)
+	if err != nil {
+		t.Fatalf("NewPluginOpaqueNLRI: %v", err)
+	}
+	nlriBytes, err := nlriObj.Serialize()
+	if err != nil {
+		t.Fatalf("nlriObj.Serialize: %v", err)
+	}
+	originRaw, err := gp.NewPathAttributeOrigin(0).Serialize()
+	if err != nil {
+		t.Fatalf("origin.Serialize: %v", err)
+	}
+
+	deliv := &inputDelivery{policy: policy}
+	advBatch, err := deliv.prepare(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{
+		Kind:     v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE,
+		Sequence: 1,
+		Route: &v1.PluginRoute{
+			Family:         string(nonRDSpec.Name),
+			Peer:           "192.0.2.1",
+			OpaqueNlri:     rawNLRI,
+			OpaqueRouteKey: routeKey,
+			BgpPath: &v1.PluginBGPPath{
+				Codec:      bgp.BGPPathCodec,
+				Afi:        uint32(nonRDSpec.AFI),
+				Safi:       uint32(nonRDSpec.SAFI),
+				Nlri:       nlriBytes,
+				RouteKey:   routeKey,
+				Attributes: [][]byte{originRaw},
+			},
+		},
+	}}})
+	if err != nil || len(advBatch.Events) != 1 || advBatch.Events[0].Route.IsWithdraw {
+		t.Fatalf("prepare advertise: err=%v events=%+v", err, advBatch)
+	}
+
+	// Withdraw synthesized by inputDelivery must carry OpaqueRouteKey so OpaqueRouteView clears it.
+	wdBatch, err := deliv.prepare(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{
+		Kind:     v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE,
+		Sequence: 2,
+		Route: &v1.PluginRoute{
+			Family:         string(nonRDSpec.Name),
+			Peer:           "192.0.2.1",
+			IsWithdraw:     true,
+			OpaqueRouteKey: routeKey,
+			BgpPath: &v1.PluginBGPPath{
+				Codec:    bgp.BGPPathCodec,
+				Afi:      uint32(nonRDSpec.AFI),
+				Safi:     uint32(nonRDSpec.SAFI),
+				RouteKey: routeKey,
+			},
+		},
+	}}})
+	if err != nil || len(wdBatch.Events) != 1 || !wdBatch.Events[0].Route.IsWithdraw {
+		t.Fatalf("prepare withdraw: err=%v events=%+v", err, wdBatch)
+	}
+	if !bytes.Equal(wdBatch.Events[0].Route.OpaqueRouteKey, routeKey) {
+		t.Fatalf("synthesized withdraw OpaqueRouteKey = %x, want %x", wdBatch.Events[0].Route.OpaqueRouteKey, routeKey)
+	}
+
+	// Verify OpaqueRouteView actually removes the entry on synthesized withdrawal.
+	view := sdk.NewOpaqueRouteView()
+	view.Apply([]sdk.Event{{Kind: sdk.EventEndOfReplay, ReplaySource: sdk.BGPSource}})
+	view.Apply([]sdk.Event{{Kind: sdk.EventRoute, Route: inputSDKRoute(advBatch.Events[0].Route)}})
+	if len(view.Routes()) != 1 {
+		t.Fatalf("view routes after add = %d, want 1", len(view.Routes()))
+	}
+	view.Apply([]sdk.Event{{Kind: sdk.EventRoute, Route: inputSDKRoute(wdBatch.Events[0].Route)}})
+	if len(view.Routes()) != 0 {
+		t.Fatalf("view routes after synthesized withdraw = %d, want 0 (stale leak!)", len(view.Routes()))
 	}
 }

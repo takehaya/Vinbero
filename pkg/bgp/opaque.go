@@ -113,7 +113,7 @@ func validateOpaqueFraming(spec OpaqueFamilySpec) error {
 	if spec.FixedLen < 0 || spec.HeaderBeforeLen < 0 || spec.KeyBytes < 0 {
 		return errors.New("framing parameters must be non-negative")
 	}
-	if spec.FixedLen > MaxOpaqueNLRIBytes || spec.KeyBytes > MaxOpaqueNLRIBytes {
+	if spec.FixedLen > MaxOpaqueNLRIBytes || spec.HeaderBeforeLen > MaxOpaqueNLRIBytes || spec.KeyBytes > MaxOpaqueNLRIBytes {
 		return fmt.Errorf("framing length exceeds limit %d", MaxOpaqueNLRIBytes)
 	}
 	if spec.FixedLen > 0 {
@@ -129,8 +129,8 @@ func validateOpaqueFraming(spec OpaqueFamilySpec) error {
 		return fmt.Errorf("length_field_len must be 1 or 2 when fixed_len is 0 (got %d)", spec.LengthFieldLen)
 	}
 	hdrLen := spec.HeaderBeforeLen + spec.LengthFieldLen
-	if spec.KeyBytes != 0 && spec.KeyBytes < hdrLen {
-		return fmt.Errorf("key_bytes (%d) must be 0 or >= header+length (%d)", spec.KeyBytes, hdrLen)
+	if spec.KeyBytes != 0 && (spec.KeyBytes < hdrLen || spec.KeyBytes <= spec.LengthFieldLen) {
+		return fmt.Errorf("key_bytes (%d) must be 0 or >= header+length (%d) with non-empty key", spec.KeyBytes, hdrLen)
 	}
 	return nil
 }

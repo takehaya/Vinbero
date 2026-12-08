@@ -408,6 +408,20 @@ func (g *Guard) checkLocalSID(s LocalSID) error {
 // a route into a VPN it was never given -- checking them against the
 // binding would work, but deriving them removes the question along with
 // the canonicalization it would need.
+// reconcileAdvertised re-resolves an already-live route during binding or
+// authorization reconciliation. For RD-bearing opaque families the live route
+// carries host-stamped RD bytes in OpaqueNLRI, so this helper zeroes the RD
+// slot on a copy before delegating to resolveAdvertised, keeping plugin
+// declarations fail-closed against spoofed RDs.
+func (g *Guard) reconcileAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
+	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok && spec.HasRD && spec.RDOffset+8 <= len(r.OpaqueNLRI) {
+		reset := append([]byte(nil), r.OpaqueNLRI...)
+		clear(reset[spec.RDOffset : spec.RDOffset+8])
+		r.OpaqueNLRI = reset
+	}
+	return g.resolveAdvertised(r)
+}
+
 func (g *Guard) resolveAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	if g == nil {
 		return r, fmt.Errorf("advertise: this plugin has no scope, so it may not originate routes")
