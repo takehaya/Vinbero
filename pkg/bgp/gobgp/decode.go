@@ -107,38 +107,69 @@ func srv6ServiceSID(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvTy
 		if !ok {
 			continue
 		}
-		for _, tlv := range psid.TLVs {
-			svc, ok := tlv.(*gobgppkt.SRv6ServiceTLV)
-			if !ok || svc.Type != tlvType {
-				continue
-			}
-			for _, st := range svc.SubTLVs {
-				info, ok := st.(*gobgppkt.SRv6InformationSubTLV)
-				if !ok || len(info.SID) != 16 {
-					continue
-				}
-				structure, ok := sidStructureOf(info, tlvType == gobgppkt.TLVTypeSRv6L3Service)
-				if !ok {
-					continue
-				}
-				sid := info.SID
-				if structure.TranspositionLen != 0 {
-					folded := make([]byte, 16)
-					copy(folded, info.SID)
-					if !foldTransposedLabel(folded, label,
-						structure.TranspositionLen, structure.TranspositionOffset) {
-						// Transposition is signalled but the SID Structure
-						// Sub-Sub-TLV is malformed: the real SID cannot be
-						// rebuilt, so skip it rather than use a wrong target.
-						continue
-					}
-					sid = folded
-				}
-				return sid, structure, info.EndpointBehavior, true
-			}
+		if sid, structure, behavior, ok := srv6ServiceSIDInTLVs(psid.TLVs, label, tlvType); ok {
+			return sid, structure, behavior, true
 		}
 	}
 	return nil, bgp.SIDStructure{}, 0, false
+}
+
+// srv6ServiceSIDInTLVs returns the first usable service SID carried by the
+// Prefix-SID TLVs. Only Service TLVs of tlvType are considered -- RFC 9252
+// ties the TLV type to the route type -- and a Service TLV with no usable
+// Information Sub-TLV falls through to the next one.
+func srv6ServiceSIDInTLVs(tlvs []gobgppkt.PrefixSIDTLVInterface, label uint32, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
+	for _, tlv := range tlvs {
+		svc, ok := tlv.(*gobgppkt.SRv6ServiceTLV)
+		if !ok || svc.Type != tlvType {
+			continue
+		}
+		if sid, structure, behavior, ok := srv6ServiceSIDInSubTLVs(svc.SubTLVs, label, tlvType); ok {
+			return sid, structure, behavior, true
+		}
+	}
+	return nil, bgp.SIDStructure{}, 0, false
+}
+
+// srv6ServiceSIDInSubTLVs returns the SID of the first Information Sub-TLV
+// that resolves to a usable SID, skipping the ones that do not.
+func srv6ServiceSIDInSubTLVs(subTLVs []gobgppkt.PrefixSIDTLVInterface, label uint32, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
+	l3 := tlvType == gobgppkt.TLVTypeSRv6L3Service
+	for _, st := range subTLVs {
+		info, ok := st.(*gobgppkt.SRv6InformationSubTLV)
+		if !ok {
+			continue
+		}
+		if sid, structure, behavior, ok := srv6InformationSID(info, label, l3); ok {
+			return sid, structure, behavior, true
+		}
+	}
+	return nil, bgp.SIDStructure{}, 0, false
+}
+
+// srv6InformationSID resolves one Information Sub-TLV into a usable SID,
+// structure and behavior, folding transposed label bits back in when the SID
+// Structure signals transposition. ok is false when the Sub-TLV cannot
+// describe a valid SID -- wrong width, invalid structure, or a malformed
+// transposition whose real SID cannot be rebuilt -- so the caller can try the
+// next one rather than use a wrong target.
+func srv6InformationSID(info *gobgppkt.SRv6InformationSubTLV, label uint32, l3 bool) ([]byte, bgp.SIDStructure, uint16, bool) {
+	if len(info.SID) != 16 {
+		return nil, bgp.SIDStructure{}, 0, false
+	}
+	structure, ok := sidStructureOf(info, l3)
+	if !ok {
+		return nil, bgp.SIDStructure{}, 0, false
+	}
+	if structure.TranspositionLen == 0 {
+		return info.SID, structure, info.EndpointBehavior, true
+	}
+	folded := make([]byte, 16)
+	copy(folded, info.SID)
+	if !foldTransposedLabel(folded, label, structure.TranspositionLen, structure.TranspositionOffset) {
+		return nil, bgp.SIDStructure{}, 0, false
+	}
+	return folded, structure, info.EndpointBehavior, true
 }
 
 // sidStructureOf returns the SID Structure Sub-Sub-TLV of an Information
