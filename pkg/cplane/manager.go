@@ -477,21 +477,39 @@ var ErrGrantHeld = errors.New("scope grant is held by another plugin")
 // name again is an upgrade and does not conflict with itself. Called with
 // registerMu held.
 func (m *Manager) checkGrantsExclusive(name string, scope Scope) error {
-	type heldGrants struct {
-		owner    string
-		v4, v6   map[uint32]struct{}
-		ep       map[uint32]struct{}
-		locators map[string]struct{}
-	}
-	grantsOf := func(owner string, s Scope) heldGrants {
-		return heldGrants{
-			owner:    owner,
-			v4:       slotSet(s.HeadendV4Slots),
-			v6:       slotSet(s.HeadendV6Slots),
-			ep:       slotSet(s.EndpointSlots),
-			locators: stringSet(s.Locators),
+	for _, h := range m.heldGrantsExcept(name) {
+		if err := h.conflictsWith(scope); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// heldGrants is one owner's reserved regions, indexed for membership tests.
+type heldGrants struct {
+	owner    string
+	v4, v6   map[uint32]struct{}
+	ep       map[uint32]struct{}
+	locators map[string]struct{}
+}
+
+func grantsOf(owner string, s Scope) heldGrants {
+	return heldGrants{
+		owner:    owner,
+		v4:       slotSet(s.HeadendV4Slots),
+		v6:       slotSet(s.HeadendV6Slots),
+		ep:       slotSet(s.EndpointSlots),
+		locators: stringSet(s.Locators),
+	}
+}
+
+// heldGrantsExcept returns the grants every registered plugin other than name
+// holds, taken from the live registry, the unrestored records and the SID
+// inventory in that order. Map iteration order is left as the maps give it, so
+// among several held grants the one reported first is not stable across runs
+// when the collisions come from a map; that was already the case when this was
+// inlined.
+func (m *Manager) heldGrantsExcept(name string) []heldGrants {
 	m.mu.Lock()
 	held := make([]heldGrants, 0, len(m.plugins))
 	for other, p := range m.plugins {
@@ -519,34 +537,50 @@ func (m *Manager) checkGrantsExclusive(name string, scope Scope) error {
 	// Inventory can retain grants missing from an unreadable or narrowed
 	// manifest, including records left before first publication was saved.
 	for other, scope := range m.localSIDs.inventoryScopes() {
-		if other != name {
-			held = append(held, grantsOf(other+" (SID inventory)", scope))
+		if other == name {
+			continue
 		}
+		held = append(held, grantsOf(other+" (SID inventory)", scope))
 	}
+	return held
+}
 
-	for _, h := range held {
-		for _, s := range scope.HeadendV4Slots {
-			if _, ok := h.v4[s]; ok {
-				return fmt.Errorf("cplane: %w: headend v4 slot %d is held by plugin %q", ErrGrantHeld, s, h.owner)
-			}
-		}
-		for _, s := range scope.HeadendV6Slots {
-			if _, ok := h.v6[s]; ok {
-				return fmt.Errorf("cplane: %w: headend v6 slot %d is held by plugin %q", ErrGrantHeld, s, h.owner)
-			}
-		}
-		for _, s := range scope.EndpointSlots {
-			if _, ok := h.ep[s]; ok {
-				return fmt.Errorf("cplane: %w: endpoint slot %d is held by plugin %q", ErrGrantHeld, s, h.owner)
-			}
-		}
-		for _, loc := range scope.Locators {
-			if _, ok := h.locators[loc]; ok {
-				return fmt.Errorf("cplane: %w: locator %q is held by plugin %q", ErrGrantHeld, loc, h.owner)
-			}
-		}
+// conflictsWith returns the first grant in scope that h holds, checking v4
+// slots, then v6 slots, endpoint slots and locators in that order.
+func (h heldGrants) conflictsWith(scope Scope) error {
+	if s, ok := firstSlotIn(scope.HeadendV4Slots, h.v4); ok {
+		return fmt.Errorf("cplane: %w: headend v4 slot %d is held by plugin %q", ErrGrantHeld, s, h.owner)
+	}
+	if s, ok := firstSlotIn(scope.HeadendV6Slots, h.v6); ok {
+		return fmt.Errorf("cplane: %w: headend v6 slot %d is held by plugin %q", ErrGrantHeld, s, h.owner)
+	}
+	if s, ok := firstSlotIn(scope.EndpointSlots, h.ep); ok {
+		return fmt.Errorf("cplane: %w: endpoint slot %d is held by plugin %q", ErrGrantHeld, s, h.owner)
+	}
+	if loc, ok := firstStringIn(scope.Locators, h.locators); ok {
+		return fmt.Errorf("cplane: %w: locator %q is held by plugin %q", ErrGrantHeld, loc, h.owner)
 	}
 	return nil
+}
+
+// firstSlotIn returns the first slot in want that held contains.
+func firstSlotIn(want []uint32, held map[uint32]struct{}) (uint32, bool) {
+	for _, s := range want {
+		if _, ok := held[s]; ok {
+			return s, true
+		}
+	}
+	return 0, false
+}
+
+// firstStringIn returns the first string in want that held contains.
+func firstStringIn(want []string, held map[string]struct{}) (string, bool) {
+	for _, s := range want {
+		if _, ok := held[s]; ok {
+			return s, true
+		}
+	}
+	return "", false
 }
 
 // stringSet indexes a string list for membership tests.
