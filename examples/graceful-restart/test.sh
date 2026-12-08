@@ -6,11 +6,16 @@
 # SID PE1 encapsulates to must not change. The same SIGTERM restart without
 # graceful restart is run last, to show the probe does see an outage.
 # GRST_TERM_RESTARTS and GRST_KILL_RESTARTS change the number of restarts.
+# GRST_UPGRADE_FROM names an older vinberod: both PEs start on it and each
+# restart of PE2 starts this build, so the first restart is an upgrade; the
+# pinned maps the older build made are then migrated, which must lose no
+# ping either.
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 check_root
-for binary in "$VINBEROD_BIN" "$VINBERO_BIN" "$CNI_BIN"; do
+UPGRADE_FROM=${GRST_UPGRADE_FROM:-}
+for binary in "$VINBEROD_BIN" "$VINBERO_BIN" "$CNI_BIN" ${UPGRADE_FROM:+"$UPGRADE_FROM"}; do
     [[ -x "$binary" ]] || { print_error "Missing $binary; build first: make build"; exit 1; }
 done
 for dep in jq timeout ping; do command -v "$dep" >/dev/null; done
@@ -74,14 +79,16 @@ cleanup() {
 trap cleanup EXIT
 
 started=0
+# start_pe <node> <graceful_restart> [binary]: start a PE's vinberod, this
+# build's unless another binary is given.
 start_pe() {
-    local node=$1 gr=$2
+    local node=$1 gr=$2 binary=${3:-$VINBEROD_BIN}
     sed -e "s|__STATE_PATH__|$work/pe$node-state.json|" \
         -e "s|__PIN_PATH__|$pin_root/pe$node|" \
         -e "s|__GRACEFUL_RESTART__|$gr|" \
         "$EXAMPLE_DIR/vinbero_pe$node.yaml" > "$work/pe$node.yaml"
     started=$(date +%s.%N)
-    ip netns exec "grst-pe$node" "$VINBEROD_BIN" --bgp-enabled -c "$work/pe$node.yaml" >> "$work/pe$node.log" 2>&1 &
+    ip netns exec "grst-pe$node" "$binary" --bgp-enabled -c "$work/pe$node.yaml" >> "$work/pe$node.log" 2>&1 &
     pids[$node]=$!
     wait_for "grst-pe$node RPC ready" ctl "grst-pe$node" locator list
 }
@@ -222,6 +229,10 @@ restart_pe2() {
     check "$sig restart $n: PE2 took over its devices" \
         grep -q 'programs now run on the devices taken over.*"devices": 2' <(tail -n +"$from" "$work/pe2.log")
     check "$sig restart $n: PE1 still encapsulates to the same PE2 SID" test "$(sid_of 1 "$ip2")" = "$sid_before"
+    if [[ -n "$UPGRADE_FROM" && "$sig $n" == "TERM 1" ]]; then
+        check "upgrade: PE2 recreated the maps the older build pinned" \
+            grep -q 'recreated maps an earlier build pinned with BPF_F_RDONLY_PROG' <(tail -n +"$from" "$work/pe2.log")
+    fi
     eventually "$sig restart $n: PE2 has pod1's route again" headend_to 2 "$ip1"
 }
 
@@ -229,8 +240,8 @@ echo "=========================================="
 echo "vinberod graceful restart"
 echo "=========================================="
 
-start_pe 1 true
-start_pe 2 true
+start_pe 1 true "${UPGRADE_FROM:-$VINBEROD_BIN}"
+start_pe 2 true "${UPGRADE_FROM:-$VINBEROD_BIN}"
 check "ADD pod1 on PE1" cni_add 1 "$POD1"
 check "ADD pod2 on PE2" cni_add 2 "$POD2"
 ip1=$(pod_ip "$POD1")

@@ -573,7 +573,10 @@ func (v *Vinbero) sweepUnattachedPinsLocked() {
 // from an earlier process (graceful restart). Until then those links run the
 // earlier programs, with the maps the earlier process loaded: the pinned
 // control maps, which this process shares, and the others as the earlier
-// process left them. The replacement is atomic (bpf_link_update), so the
+// process left them. A pinned map an earlier build made without
+// BPF_F_RDONLY_PROG is not shared: bpf.MigrateReadOnlyPins gave this process
+// a copy, and the earlier programs read the original, which nothing writes
+// any more, until they are replaced here. The replacement is atomic (bpf_link_update), so the
 // device is never without a program. Call it once everything the programs
 // read from the maps this process created is written: the start is complete.
 // A link whose program cannot be replaced is detached and attached anew (the

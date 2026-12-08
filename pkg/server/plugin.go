@@ -166,6 +166,22 @@ func validatePluginRegisterRequest(msg *v1.PluginRegisterRequest) error {
 	return nil
 }
 
+// adoptLiveMapShape makes a plugin ELF's declaration of a shared map match
+// the live map it is replaced by: the capacity, which the daemon's
+// configuration sets, and the flags, so a plugin built against SDK headers
+// from before a map gained BPF_F_RDONLY_PROG still links to it (and the
+// kernel then refuses any store the plugin makes into it). Devmaps are left
+// as declared: the kernel adds BPF_F_RDONLY_PROG to every devmap, and the
+// loader already accepts that difference.
+func adoptLiveMapShape(ms *ebpf.MapSpec, m *ebpf.Map) {
+	if info, err := m.Info(); err == nil {
+		ms.MaxEntries = info.MaxEntries
+	}
+	if ms.Type != ebpf.DevMap && ms.Type != ebpf.DevMapHash {
+		ms.Flags = m.Flags()
+	}
+}
+
 func (s *PluginServer) buildPluginMapReplacements(
 	spec *ebpf.CollectionSpec,
 	msg *v1.PluginRegisterRequest,
@@ -176,17 +192,13 @@ func (s *PluginServer) buildPluginMapReplacements(
 	var usedRO, usedRW, ownedMaps []string
 	for name, ms := range spec.Maps {
 		if m, ok := sharedRO[name]; ok {
-			if info, err := m.Info(); err == nil {
-				ms.MaxEntries = info.MaxEntries
-			}
+			adoptLiveMapShape(ms, m)
 			replacements[name] = m
 			usedRO = append(usedRO, name)
 			continue
 		}
 		if m, ok := sharedRW[name]; ok {
-			if info, err := m.Info(); err == nil {
-				ms.MaxEntries = info.MaxEntries
-			}
+			adoptLiveMapShape(ms, m)
 			replacements[name] = m
 			usedRW = append(usedRW, name)
 			continue

@@ -315,7 +315,7 @@ pin されるのはマップだけで、control plane 側の採番状態は再�
 - `max_entries`
 - flags
 
-これらは BPF map の作成後に変えられないため、1 つでも違えば load は失敗し、daemon は起動しません。pin された map を自動で削除したり、entry を別の layout に変換したりはしません。エラーには合わない map の名前と pin dir、cilium/ebpf が報告する差分 (例: `KeySize: 8 changed to 12`) が出ます。
+これらは BPF map の作成後に変えられないため、1 つでも違えば load は失敗し、daemon は起動しません。pin された map を自動で削除したり、entry を別の layout に変換したりはしません。例外は flags のうち `BPF_F_RDONLY_PROG` の有無だけが違う場合で、次の節のとおり起動時に作り直します。エラーには合わない map の名前と pin dir、cilium/ebpf が報告する差分 (例: `KeySize: 8 changed to 12`) が出ます。
 
 ```
 pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): stop vinberod, remove the pin directory and apply the configuration again: ...
@@ -439,6 +439,14 @@ vinbero vt flush --yes --table-id 5  # 部分フラッシュ (table 単位)
 ```
 
 Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete` + aux 解放という流れ。`pin_maps: true` の場合、削除結果は kernel map に即反映されるので **次回起動時にも空のまま** です。rm -rf で pin dir を吹き飛ばすより、schema を保ったまま state だけクリアしたいときに使えます。
+
+### `BPF_F_RDONLY_PROG` への移行
+
+control plane だけが書く map は `BPF_F_RDONLY_PROG` 付きで作ります ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-マップ))。この flag が無かった build が pin した map は、flags が違うので本来は引き継げません。vinberod は load の前に、pin dir の制御 map のうち違いがこの flag だけのものを作り直します。flag 付きの新しい map を作り、古い map の entry を写し、新しい map を古い pin の名前に rename で置き換えます (途中で止まっても、古い pin か新しい pin のどちらかが残ります)。作り直した map の名前は log に 1 行出ます (`recreated maps an earlier build pinned with BPF_F_RDONLY_PROG`)。容量など他にも違いがある pin は作り直さず、上の不一致として扱います。
+
+`graceful_restart` での upgrade では、前回の program は古い map を持ったまま転送を続け、起動の最後に自分の program に差し替えた時点から新しい map を使います ([XDP program の attach](#xdp-program-の-attach))。古い map を書くものは残っていないので (前回の daemon は止まっており、flag の付く map を書く program はありません)、写した entry はそのまま新しい map にあります。この起動で差し替えまでに書いた変更は、差し替えた時点で転送に効きます。
+
+downgrade (flag の無い build に戻す) では、古い build がこの flag 付きの pin を不一致として拒否し、起動しません。pin dir を削除してから古い build を起動し、状態を入れ直してください (上の手順)。
 
 ## graceful restart
 

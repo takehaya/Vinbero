@@ -9,6 +9,15 @@
 #include "core/xdp_prog.h"
 #include "core/srv6.h"  // struct aux_owner (paired with sid_aux_map persistence)
 
+// Maps written only by the control plane carry BPF_F_RDONLY_PROG: the
+// verifier then refuses any program store into them, a plugin's included,
+// however the plugin derives the pointer. Syscall writes from the control
+// plane still succeed. Maps vinbero's own programs write (fdb_map learning,
+// headend_l2_ext_map in the TC BUM path, the per-CPU tailcall_ctx_map) cannot
+// carry it; the plugin validator alone keeps plugins from writing those.
+// TestReadOnlyMapsCarryRdonlyProg keeps this in step with the shared map
+// classification in pkg/bpf/maps.go.
+
 // SID Function map (IPv6 LPM Trie)
 // Key: IPv6 prefix (trigger_prefix)
 // Value: SID function configuration
@@ -17,7 +26,7 @@ struct {
     __type(key, struct lpm_key_v6);
     __type(value, struct sid_function_entry);
     __uint(max_entries, 1024);
-    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
 } sid_function_map SEC(".maps");
 
 // SID Auxiliary map (ARRAY)
@@ -28,6 +37,7 @@ struct {
     __type(key, __u32);
     __type(value, struct sid_aux_entry);
     __uint(max_entries, 512);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } sid_aux_map SEC(".maps");
 
 // plugin_endt_vrf: the decap VRF a plugin's SID is granted, for when a plugin
@@ -80,7 +90,7 @@ struct {
     __type(key, struct headend_v4_key);
     __type(value, struct headend_entry);
     __uint(max_entries, 1024);
-    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
 } headend_v4_map SEC(".maps");
 
 // Headend v6 map (IPv6 LPM Trie)
@@ -91,7 +101,7 @@ struct {
     __type(key, struct headend_v6_key);
     __type(value, struct headend_entry);
     __uint(max_entries, 1024);
-    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
 } headend_v6_map SEC(".maps");
 
 // MUP uplink F-TEID map (LPM Trie) for BGP MUP T2ST (draft-mpmz-bess-mup-safi).
@@ -108,7 +118,7 @@ struct {
     __type(key, struct mup_uplink_v4_key);
     __type(value, struct headend_entry);
     __uint(max_entries, 4096);
-    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
 } mup_uplink_v4_map SEC(".maps");
 
 // MUP uplink F-TEID map (LPM Trie) for BGP MUP T2ST over GTP6. IPv6 counterpart
@@ -120,7 +130,7 @@ struct {
     __type(key, struct mup_uplink_v6_key);
     __type(value, struct headend_entry);
     __uint(max_entries, 4096);
-    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
 } mup_uplink_v6_map SEC(".maps");
 
 // ========== Ingress VRF front door ==========
@@ -136,6 +146,7 @@ struct {
     __type(key, struct ingress_ac_key);
     __type(value, __u32); // vrf_id
     __uint(max_entries, 4096);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } ingress_vrf_map SEC(".maps");
 
 // Global ingress policy (single entry, key 0). Written by the control plane.
@@ -144,6 +155,7 @@ struct {
     __type(key, __u32);
     __type(value, struct ingress_policy);
     __uint(max_entries, 1);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } ingress_policy_map SEC(".maps");
 
 // resolve_ingress_vrf returns INGRESS_VRF_CONTINUE (and sets *vrf_id_out) to let
@@ -220,6 +232,7 @@ struct {
     __type(key, __u32);
     __type(value, struct ecmp_group_info);
     __uint(max_entries, 4096);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } ecmp_group_map SEC(".maps");
 
 // {group_id, path_index} -> one full path. Per-path values so the control
@@ -230,6 +243,7 @@ struct {
     __type(key, struct ecmp_path_key);
     __type(value, struct headend_entry);
     __uint(max_entries, 32768);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } ecmp_path_map SEC(".maps");
 
 // group_id -> liveness bitmap (bit i = path i up). Written only by the
@@ -242,6 +256,7 @@ struct {
     __type(key, __u32);
     __type(value, __u64);
     __uint(max_entries, 4096);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } ecmp_live_map SEC(".maps");
 
 // Per-entry owner-tag tables, paired with sid_function_map / headend_v4_map /
@@ -321,6 +336,7 @@ struct {
     __type(key, struct headend_l2_key);
     __type(value, struct headend_entry);
     __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } headend_l2_map SEC(".maps");
 
 // FDB map (Hash) for End.DT2 L2VPN forwarding database
@@ -341,6 +357,7 @@ struct {
     __type(key, struct dx2v_key);
     __type(value, struct dx2v_entry);
     __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } dx2v_map SEC(".maps");
 
 // BD Peer map (Hash) for P2MP BUM flooding
@@ -351,6 +368,7 @@ struct {
     __type(key, struct bd_peer_key);
     __type(value, struct headend_entry);
     __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } bd_peer_map SEC(".maps");
 
 // BD Peer reverse map: {bd_id, src_addr} → peer_index
@@ -361,6 +379,7 @@ struct {
     __type(key, struct bd_peer_reverse_key);
     __type(value, struct bd_peer_reverse_val);
     __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } bd_peer_reverse_map SEC(".maps");
 
 // RFC 7432 Ethernet Segment master table.
@@ -370,6 +389,7 @@ struct {
     __type(key, struct esi_key);
     __type(value, struct esi_entry);
     __uint(max_entries, 256);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } esi_map SEC(".maps");
 
 // Host-managed RT4 ES membership: {ESI, exact outer IPv6 source} -> present.
@@ -388,6 +408,7 @@ struct {
     __type(key, struct bd_peer_l2_ext_key);
     __type(value, struct bd_peer_l2_ext_val);
     __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } bd_peer_l2_ext_map SEC(".maps");
 
 // Local AC source ESI side table: (ifindex, vlan_id) → ESI. Paired with headend_l2_map.
@@ -407,6 +428,7 @@ struct {
     __type(key, __u32 /* bd_id */);
     __type(value, struct bd_local_esi_val);
     __uint(max_entries, 512);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } bd_local_esi_map SEC(".maps");
 
 // ========== Service programming (proxy return path) ==========
@@ -420,6 +442,7 @@ struct {
     __type(key, struct service_ingress_key);
     __type(value, struct service_ingress_entry);
     __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } service_ingress_map SEC(".maps");
 
 // End.AD dynamic cache, keyed by the same IFACE-IN circuit. Written by the
