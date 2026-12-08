@@ -722,10 +722,11 @@ grant は残り、再起動後に VRF device が作り直されて ifindex が�
 drop) に留まります。起動時に grant map を kernel と突き合わせて刈る reconcile は今後の課題です。
 
 この判別は `tailcall_ctx_map` の `sid_entry.action` を読むので、plugin がその map を
-書けると action を偽造して判別を欺けます。共有 map は MapReplacements で plugin に
-渡す都合上 kernel から見れば RW で、`tailcall_ctx_map` は vinbero 自身が packet ごと
-書くため `BPF_F_RDONLY_PROG` にもできません。よって plugin の書き込みを止めるのは
-ELF の静的検査 (`checkROWrites`) です。判別と scope が信頼する map (`tailcall_ctx_map`
+書けると action を偽造して判別を欺けます。`sid_function_map` と `sid_aux_map` は
+`BPF_F_RDONLY_PROG` 付きなので kernel が plugin の書き込みを拒否しますが
+([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-マップ))、`tailcall_ctx_map` は vinbero
+自身が packet ごと書くため `BPF_F_RDONLY_PROG` にできません。よってこの map への plugin の
+書き込みを止めるのは ELF の静的検査 (`checkROWrites`) だけです。判別と scope が信頼する map (`tailcall_ctx_map`
 `sid_aux_map` `sid_function_map` と dispatch PROG_ARRAY) への書き込みは、migration 対象の
 RO map と違って `ro_enforce=warn` でも downgrade せず常に fatal にします。検査は entry
 body だけでなく到達する subprogram も走査し、map pointer への定数・register 加算でも

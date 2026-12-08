@@ -92,6 +92,18 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		devices = append(devices, *iface)
 	}
 
+	// When an earlier build left its pins without BPF_F_RDONLY_PROG, every
+	// pinned control map is recreated with this build's flags, entries and
+	// all, so the load below can adopt them.
+	migrated, err := bpf.MigrateReadOnlyPins(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("fail to migrate pinned maps: %w", err)
+	}
+	if len(migrated) > 0 {
+		logger.Info("recreated maps an earlier build pinned with BPF_F_RDONLY_PROG, keeping their entries",
+			zap.Strings("maps", migrated))
+	}
+
 	obj, err := bpf.ReadCollection(cfg.BpfConstants(), cfg)
 	if err != nil {
 		return nil, fmt.Errorf("fail to bpf load: %w", err)

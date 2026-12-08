@@ -22,7 +22,7 @@ The FDB map layout remains 32 bytes, so existing pinned maps do not need migrati
 
 `headend_v4_map` and `headend_v6_map` are keyed by `struct headend_v4_key` and `struct headend_v6_key`: `{prefixlen, instance, addr}`, where `instance` is the vrf_id in big-endian and `prefixlen` counts its 32 bits ahead of the address prefix.
 The data plane looks a packet up in its ingress VRF (`tailcall_ctx.vrf_id`, 0 for a port with no access circuit) and never again in another VRF, so a lookup on a packet's destination uses `prefixlen` 64 (IPv4) or 160 (IPv6) with `instance` set to that vrf_id.
-`<vinbero/maps.h>` declares every shared map, so build data-plane plugins against these headers (`VINBERO_SDK_VERSION` 5): registration refuses an ELF whose headend map key has another type or size.
+`<vinbero/maps.h>` declares every shared map, so build data-plane plugins against these headers (`VINBERO_SDK_VERSION` 6): registration refuses an ELF whose headend map key has another type or size, and the kernel refuses any store into the read-only shared maps except `fdb_map`, `headend_l2_ext_map` and `tailcall_ctx_map` (see the plugin SDK design notes).
 See [plugin-sdk.md](../docs/design/ja/plugin-sdk.md#headend-map-の-key) for a lookup example and the raw key layout.
 
 ## Slot ranges

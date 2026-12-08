@@ -11,7 +11,7 @@ pod1 (PE1) から pod2 (PE2) へ 2 ms ごとに ping を送りながら、PE2 �
 - PE1 の End-of-RIB を受けて、保っていた転送の状態の掃除を起動から 10 s 以内に終えた
 - PE1 の encap 先が、新しい exporter が引き継いだ PE2 の同じ End.DT4 の SID のまま
 
-再起動ごとに、送った ping と失われた ping、daemon の起動から掃除までの時間を `RESULT` の行に出します。最後に両 PE を graceful restart なしで起動し直し (pin に残った link を外します)、PE2 を SIGTERM でもう 1 回再起動します。このときは ping が失われることを確かめ、probe が停止を検出できることを示します。`GRST_TERM_RESTARTS` と `GRST_KILL_RESTARTS` で graceful restart の回数を変えられます (既定はどちらも 3 回)。
+再起動ごとに、送った ping と失われた ping、daemon の起動から掃除までの時間を `RESULT` の行に出します。最後に両 PE を graceful restart なしで起動し直し (pin に残った link を外します)、PE2 を SIGTERM でもう 1 回再起動します。このときは ping が失われることを確かめ、probe が停止を検出できることを示します。`GRST_TERM_RESTARTS` と `GRST_KILL_RESTARTS` で graceful restart の回数を変えられます (既定はどちらも 3 回)。`GRST_UPGRADE_FROM=/path/to/older/vinberod` を付けると upgrade として回します。両 PE を古い build で起動し、PE2 の再起動はすべてこの build で起動します。古い build が `BPF_F_RDONLY_PROG` なしで pin した map は最初の再起動で作り直され、そこでも ping を 1 つも失わず、log に `recreated maps an earlier build pinned with BPF_F_RDONLY_PROG` が出ることを確かめます。
 
 `host-local` は `$CNI_PLUGIN_DIR`、`/opt/cni/bin`、`/usr/lib/cni` の順に探します (Debian と Ubuntu では `apt install containernetworking-plugins`)。
 

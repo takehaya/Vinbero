@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 )
 
 // TestHeadendKeyLayout pins the physical layout of the headend keys: Go
@@ -77,8 +78,9 @@ func TestHeadendKeyLayout(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"headend_v4_map", "headend_v6_map"} {
-		if spec.Maps[name].Flags != 1 { // BPF_F_NO_PREALLOC
-			t.Errorf("%s flags = %d, want BPF_F_NO_PREALLOC", name, spec.Maps[name].Flags)
+		// Only the control plane writes them: plugins and programs read.
+		if spec.Maps[name].Flags != unix.BPF_F_NO_PREALLOC|unix.BPF_F_RDONLY_PROG {
+			t.Errorf("%s flags = %d, want BPF_F_NO_PREALLOC | BPF_F_RDONLY_PROG", name, spec.Maps[name].Flags)
 		}
 	}
 }

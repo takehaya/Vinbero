@@ -27,6 +27,11 @@ graceful restart (which detaches the links left pinned) and PE2 is
 restarted once more with SIGTERM: the probe must lose pings then, which
 shows it can see an outage. `GRST_TERM_RESTARTS` and `GRST_KILL_RESTARTS`
 change the number of graceful restarts (3 each by default).
+`GRST_UPGRADE_FROM=/path/to/older/vinberod` runs the same test as an upgrade:
+both PEs start on the older build and every restart of PE2 starts this one.
+Maps the older build pinned without `BPF_F_RDONLY_PROG` are recreated with it
+at the first restart, which must lose no ping and log
+`recreated maps an earlier build pinned with BPF_F_RDONLY_PROG`.
 
 The test looks for `host-local` in `$CNI_PLUGIN_DIR`, `/opt/cni/bin` and
 `/usr/lib/cni` (Debian and Ubuntu: `apt install containernetworking-plugins`).
