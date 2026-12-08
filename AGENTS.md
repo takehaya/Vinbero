@@ -39,8 +39,8 @@ Regenerate and commit generated outputs locally whenever their inputs change:
 
 - **WASM control-plane artifacts** (PR drift-checked by `.github/workflows/test.yaml` `Control-plane Plugin Artifacts`):
   - Editing `sdk/go/cplane/**` or `sdk/examples/cplane-custom-behavior/**`: run `make cplane-example` (updates committed `sdk/examples/cplane-custom-behavior/plugin.wasm`). If `.wat` fixtures change, also run `make cplane-wasm-testdata`.
-- **BPF objects** (**not** drift-checked on PRs — PR CI loads the committed `.o` directly; `.github/workflows/bpf_generate.yaml` runs on `push` only):
-  - Editing `src/**`: run `make bpf-gen` locally (updates `pkg/bpf/bpf_bpf{eb,el}.{go,o}`) and commit the updated objects in the same PR so PR tests actually exercise the edited C, then verify kernel loading with `sudo env PATH="$PATH" go test ./pkg/bpf -run '^TestBpfLoad$'`.
+- **BPF objects** (drift-checked on push by `.github/workflows/bpf_generate.yaml`, which fails when the committed objects differ from what `make bpf-gen` builds and uploads the expected ones as the `bpf-objects` artifact; it never pushes. PR CI loads the committed `.o` directly):
+  - Editing `src/**`: run `make bpf-gen` locally (updates `pkg/bpf/bpf_bpf{eb,el}.{go,o}`) and commit the updated objects in the same PR so PR tests actually exercise the edited C, then verify kernel loading with `sudo env PATH="$PATH" go test ./pkg/bpf -run '^TestBpfLoad$'`. Without Docker, push the C change, then commit the `bpf-objects` artifact of the failing `bpf generate` run (`gh run download <run> -n bpf-objects -D pkg/bpf`); a local clang can differ from the container's by a few bytes of BTF.
 - **Protobuf bindings** (**not** drift-checked by CI):
   - Editing `proto/**`: run `make protobuf-gen` locally (updates `api/**`) and commit the updated bindings in the same PR.
 

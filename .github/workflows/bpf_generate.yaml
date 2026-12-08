@@ -7,6 +7,9 @@ on:
       - 'src/**.c'
       - '.github/workflows/bpf_generate.yaml'
       - '**/go.mod'
+      # A push that only commits regenerated objects is checked again.
+      - 'pkg/bpf/bpf_bpfe*'
+      - 'Dockerfile.bpf'
   workflow_dispatch:
 env:
   GOPRIVATE: ${{ vars.GOPRIVATE }}
@@ -31,17 +34,47 @@ jobs:
           go-version-file: ./go.mod
           cache-dependency-path: |
              go.sum
-      - name: Generate an eBPF binary for production
+      # The committed objects must be what this container builds from src/:
+      # PR tests load them as committed. A difference fails the job, and the
+      # objects the container built are uploaded, so they can be committed
+      # without running Docker locally. Nothing is pushed: the workflow token
+      # cannot write to the repository, and a commit pushed by CI would leave
+      # the first test run of a branch on the stale objects.
+      - name: Generate the eBPF objects
         id: generate
         run: |
           make bpf-gen
-          echo "prod_count=$(git diff --name-only | wc -l)" >> $GITHUB_OUTPUT
-      - name: git commit and push
-        id: commit
-        if: steps.generate.outputs.prod_count > 0
+          {
+            echo "drift<<EOF"
+            git diff --name-only -- pkg/bpf
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload the objects this container built
+        if: steps.generate.outputs.drift != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpf-objects
+          path: pkg/bpf/bpf_bpfe*
+      - name: Fail when the committed objects differ
+        if: steps.generate.outputs.drift != ''
+        env:
+          DRIFT: ${{ steps.generate.outputs.drift }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          git config --local user.email "hayatake396@gmail.net"
-          git config --local user.name "takehaya(bot)"
-          git add .
-          git commit -m "chore: go generate"
-          git push
+          {
+            echo "## The committed BPF objects differ from what src/ builds"
+            echo
+            echo "These files differ from the output of \`make bpf-gen\` (\`Dockerfile.bpf\`):"
+            echo
+            echo '```'
+            echo "$DRIFT"
+            echo '```'
+            echo
+            echo "Either run \`make bpf-gen\` and commit \`pkg/bpf/bpf_bpfe*\`, or download the \`bpf-objects\` artifact of"
+            echo "[this run]($RUN_URL) (\`gh run download ${{ github.run_id }} -n bpf-objects -D pkg/bpf\`) and commit those files."
+            echo "A local clang can differ from the container's by a few bytes of BTF, so the artifact is the exact match."
+          } >> "$GITHUB_STEP_SUMMARY"
+          while read -r f; do
+            echo "::error file=$f::$f differs from what make bpf-gen builds from src/; commit the bpf-objects artifact of this run or run make bpf-gen"
+          done <<< "$DRIFT"
+          exit 1

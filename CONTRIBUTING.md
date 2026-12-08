@@ -48,13 +48,13 @@ Tips for keeping complexity under the threshold:
 
 ## Code Generation & Committed Artifacts
 
-Several generated artifacts are committed to the repository. Only the WASM artifacts are drift-checked on pull requests (`.github/workflows/test.yaml` `Control-plane Plugin Artifacts`); BPF objects and Protobuf outputs have no PR-time drift check (PR CI runs against the committed files directly, and `bpf_generate.yaml` only runs on `push`). Always regenerate and commit them locally in the same PR when their inputs change:
+Several generated artifacts are committed to the repository. The WASM artifacts are drift-checked on pull requests (`.github/workflows/test.yaml` `Control-plane Plugin Artifacts`). BPF objects are checked on every push that changes `src/`, `go.mod`, `Dockerfile.bpf` or the objects (`bpf_generate.yaml`): the job fails when the committed objects differ from what `make bpf-gen` builds, and uploads the objects it built as the `bpf-objects` artifact, which you can commit as they are (`gh run download <run> -n bpf-objects -D pkg/bpf`). Protobuf outputs are not checked. PR tests run against the committed files directly, so always regenerate and commit them in the same PR when their inputs change:
 
 | When you modify | Run | Committed outputs | PR CI drift check |
 | --- | --- | --- | --- |
 | `sdk/go/cplane/**` or `sdk/examples/cplane-custom-behavior/**` | `make cplane-example` | `sdk/examples/cplane-custom-behavior/plugin.wasm` | Yes (`test.yaml`) |
 | `pkg/cplane/**/testdata/*.wat` | `make cplane-wasm-testdata` | `pkg/cplane/**/testdata/*.wasm` | Yes (`test.yaml`) |
-| `src/**` | `make bpf-gen` | `pkg/bpf/bpf_bpfeb.{go,o}`, `pkg/bpf/bpf_bpfel.{go,o}` | No (`bpf_generate.yaml` on `push` only) |
+| `src/**` | `make bpf-gen` | `pkg/bpf/bpf_bpfeb.{go,o}`, `pkg/bpf/bpf_bpfel.{go,o}` | Yes (`bpf_generate.yaml` on `push`; uploads the expected objects) |
 | `proto/**` | `make protobuf-gen` | `api/**` | No |
 
 ## Building, Linting, and Testing
