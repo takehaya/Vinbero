@@ -25,8 +25,14 @@ func TestPluginLoadErrorCode(t *testing.T) {
 		{"verifier refuses an access", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{"write into map forbidden"}}, connect.CodeInvalidArgument},
 		{"verifier refuses the program", &ebpf.VerifierError{Cause: unix.EINVAL}, connect.CodeInvalidArgument},
 		{"program too large", &ebpf.VerifierError{Cause: unix.E2BIG}, connect.CodeInvalidArgument},
-		{"wrapped refusal", fmt.Errorf("program plugin: %w", &ebpf.VerifierError{Cause: unix.EACCES}), connect.CodeInvalidArgument},
+		{"wrapped refusal", fmt.Errorf("program plugin: %w", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{"R0 !read_ok"}}), connect.CodeInvalidArgument},
+		// cilium/ebpf's own causes, which replace the errno.
+		{"bad CO-RE relocation", &ebpf.VerifierError{Cause: errors.New("bad CO-RE relocation"), Log: []string{"invalid func unknown#195896080"}}, connect.CodeInvalidArgument},
+		{"unknown kfunc", &ebpf.VerifierError{Cause: errors.New("unknown kfunc"), Log: []string{"invalid func unknown#2002000000"}}, connect.CodeInvalidArgument},
+		{"security module denial", &ebpf.VerifierError{Cause: unix.EACCES}, connect.CodeInternal},
+		{"log buffer too small", &ebpf.VerifierError{Cause: unix.ENOSPC, Log: []string{"0: (b7) r0 = 0"}}, connect.CodeInternal},
 		{"out of memory", &ebpf.VerifierError{Cause: unix.ENOMEM}, connect.CodeInternal},
+		{"no cause", &ebpf.VerifierError{}, connect.CodeInternal},
 		{"no privilege", fmt.Errorf("load program: %w (MEMLOCK may be too low)", unix.EPERM), connect.CodeInternal},
 		{"EACCES outside the verifier", fmt.Errorf("map plugin_map: %w", unix.EACCES), connect.CodeInternal},
 	}

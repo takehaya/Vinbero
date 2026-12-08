@@ -235,15 +235,27 @@ func pluginLoadError(err error) *connect.Error {
 }
 
 // isVerifierRefusal reports whether err is the kernel refusing a program or
-// its BTF as invalid: the verifier rejects with EACCES or EINVAL, and with
-// E2BIG when the program is too large or too deep.
+// its BTF as invalid. The verifier rejects with EINVAL, with E2BIG when the
+// program is too large or too deep, and with EACCES and a log saying why; an
+// EACCES without a log is a security module denying the load. When the log
+// shows a bad CO-RE relocation or an unknown kfunc, cilium/ebpf replaces the
+// errno with its own error, so a cause that is not an errno is a refusal too.
 func isVerifierRefusal(err error) bool {
 	var ve *ebpf.VerifierError
-	if !errors.As(err, &ve) {
+	if !errors.As(err, &ve) || ve.Cause == nil {
 		return false
 	}
-	return errors.Is(ve.Cause, unix.EACCES) || errors.Is(ve.Cause, unix.EINVAL) ||
-		errors.Is(ve.Cause, unix.E2BIG)
+	var errno unix.Errno
+	if !errors.As(ve.Cause, &errno) {
+		return true
+	}
+	switch errno {
+	case unix.EINVAL, unix.E2BIG:
+		return true
+	case unix.EACCES:
+		return len(ve.Log) > 0
+	}
+	return false
 }
 
 func (s *PluginServer) PluginRegister(
