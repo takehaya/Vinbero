@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -219,6 +221,69 @@ func (s *PluginServer) buildPluginMapReplacements(
 	return replacements, usedRO, usedRW, ownedMaps
 }
 
+// pluginLoadError reports a failure to load a plugin's collection. When the
+// kernel refuses the plugin's program, the fault is in the submitted ELF, as
+// with a refusal by ValidatePluginCollection, so the code is invalid_argument.
+// In warn mode this is how a write to a read-only map, which the validator
+// let through, comes back. Other failures, such as missing privileges or
+// memory, stay internal.
+func pluginLoadError(err error) *connect.Error {
+	code := connect.CodeInternal
+	if isVerifierRefusal(err) {
+		code = connect.CodeInvalidArgument
+	}
+	return connect.NewError(code, fmt.Errorf("failed to load BPF program: %w", err))
+}
+
+// isVerifierRefusal reports whether err is the kernel refusing a program or
+// its BTF as invalid. That is E2BIG (too many instructions, too large or too
+// deep), or any other errno with a log that says why, such as EINVAL for an
+// unknown helper, EACCES for a forbidden access or EBUSY for a second arena.
+// An EINVAL without a reason is not enough: the kernel also returns it when
+// allocating the program fails. When the log shows a bad CO-RE relocation or
+// an unknown kfunc, cilium/ebpf puts its own error in place of the errno,
+// which counts too. Errnos about the loader's memory, fds, log buffer,
+// signals or privileges never count: their log is a partial trace, or the
+// type dump of BTF that loaded, not a reason.
+func isVerifierRefusal(err error) bool {
+	var ve *ebpf.VerifierError
+	if !errors.As(err, &ve) || ve.Cause == nil {
+		return false
+	}
+	var errno unix.Errno
+	if !errors.As(ve.Cause, &errno) {
+		return true
+	}
+	switch errno {
+	case unix.E2BIG:
+		return true
+	case unix.ENOMEM, unix.EMFILE, unix.ENFILE, unix.EBADF, unix.ENOSPC,
+		unix.EAGAIN, unix.EINTR, unix.EPERM, unix.EFAULT:
+		return false
+	}
+	return verifierExplained(ve.Log)
+}
+
+// verifierExplained reports whether a verifier log says why the program was
+// refused. At the level cilium/ebpf retries a failed load with, the kernel
+// rewinds the log each time a program, or one of its global functions, passes
+// verification. A passing program leaves only the "processed N insns" line
+// and, on kernels that verify global functions after the main program, a
+// "Func#N ... is safe for any args that match its prototype" line. An error
+// with nothing else comes from outside the verifier: a security module before
+// it runs or when the program's fd is created (EACCES), or the JIT (ENOTSUPP).
+func verifierExplained(log []string) bool {
+	for _, line := range log {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "processed ") ||
+			strings.HasPrefix(line, "Func#") && strings.HasSuffix(line, "is safe for any args that match its prototype") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (s *PluginServer) PluginRegister(
 	ctx context.Context,
 	req *connect.Request[v1.PluginRegisterRequest],
@@ -269,7 +334,7 @@ func (s *PluginServer) PluginRegister(
 		MapReplacements: replacements,
 	})
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to load BPF program: %w", err))
+		return nil, pluginLoadError(err)
 	}
 	// Close the collection when done. The PROG_ARRAY map holds a kernel
 	// reference to the program, so closing the userspace FD is safe.
