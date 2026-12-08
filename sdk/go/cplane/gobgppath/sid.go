@@ -32,50 +32,72 @@ type ServiceSID struct {
 // This profile has no MPLS-label input: transposition is explicitly unsupported.
 // Unknown TLVs are retained by Path, but are not interpreted by this helper.
 func ReadServiceSID(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType) (ServiceSID, error) {
-	var result ServiceSID
-	var firstErr error
-	count := 0
+	var scan serviceSIDScan
 	for _, a := range attrs {
 		ps, ok := a.(*bgp.PathAttributePrefixSID)
 		if !ok {
 			continue
 		}
 		if ps == nil {
-			return result, ErrInvalidSID
+			return scan.result, ErrInvalidSID
 		}
-		for _, t := range ps.TLVs {
-			svc, ok := t.(*bgp.SRv6ServiceTLV)
-			if !ok {
-				continue
-			}
-			if svc == nil {
-				return result, ErrInvalidSID
-			}
-			if svc.Type != serviceType {
-				continue
-			}
-			for _, sub := range svc.SubTLVs {
-				info, ok := sub.(*bgp.SRv6InformationSubTLV)
-				if !ok {
-					continue
-				}
-				count++
-				sid, err := readSIDInformation(info)
-				if count == 1 {
-					result = sid
-					firstErr = err
-				}
-			}
+		if err := scan.readServiceSIDInTLVs(ps.TLVs, serviceType); err != nil {
+			return scan.result, err
 		}
 	}
-	if count == 0 {
+	if scan.count == 0 {
 		return ServiceSID{}, ErrMissingSID
 	}
-	if count != 1 {
+	if scan.count != 1 {
 		return ServiceSID{}, ErrAmbiguousSID
 	}
-	return result, firstErr
+	return scan.result, scan.firstErr
 }
+
+// serviceSIDScan keeps the first Information Sub-TLV result while counting
+// every Information Sub-TLV of the requested service type seen on the path.
+type serviceSIDScan struct {
+	result   ServiceSID
+	firstErr error
+	count    int
+}
+
+// readServiceSIDInTLVs walks the Prefix-SID TLVs, considering only Service
+// TLVs of serviceType.
+func (s *serviceSIDScan) readServiceSIDInTLVs(tlvs []bgp.PrefixSIDTLVInterface, serviceType bgp.TLVType) error {
+	for _, t := range tlvs {
+		svc, ok := t.(*bgp.SRv6ServiceTLV)
+		if !ok {
+			continue
+		}
+		if svc == nil {
+			return ErrInvalidSID
+		}
+		if svc.Type != serviceType {
+			continue
+		}
+		s.readServiceSIDInSubTLVs(svc.SubTLVs)
+	}
+	return nil
+}
+
+// readServiceSIDInSubTLVs records the Information Sub-TLVs of one Service
+// TLV, keeping the first result and error.
+func (s *serviceSIDScan) readServiceSIDInSubTLVs(subTLVs []bgp.PrefixSIDTLVInterface) {
+	for _, sub := range subTLVs {
+		info, ok := sub.(*bgp.SRv6InformationSubTLV)
+		if !ok {
+			continue
+		}
+		s.count++
+		sid, err := readSIDInformation(info)
+		if s.count == 1 {
+			s.result = sid
+			s.firstErr = err
+		}
+	}
+}
+
 func readSIDInformation(info *bgp.SRv6InformationSubTLV) (ServiceSID, error) {
 	var out ServiceSID
 	if info == nil || len(info.SID) != 16 {
@@ -89,31 +111,54 @@ func readSIDInformation(info *bgp.SRv6InformationSubTLV) (ServiceSID, error) {
 	if info.Flags != 0 {
 		return out, fmt.Errorf("%w: flags", ErrUnsupportedSID)
 	}
-	for _, sub := range info.SubSubTLVs {
+	structure, hasStructure, err := readSIDStructure(info.SubSubTLVs)
+	if hasStructure {
+		out.Structure = structure
+	}
+	out.HasStructure = hasStructure
+	return out, err
+}
+
+// readSIDStructure returns the SID Structure Sub-Sub-TLV of an Information
+// Sub-TLV. hasStructure reports whether one was present so the caller can
+// tell an absent structure from a zero-valued one.
+func readSIDStructure(subSubTLVs []bgp.PrefixSIDTLVInterface) (SIDStructure, bool, error) {
+	var structure SIDStructure
+	found := false
+	for _, sub := range subSubTLVs {
 		st, ok := sub.(*bgp.SRv6SIDStructureSubSubTLV)
 		if !ok {
 			continue
 		}
 		if st == nil {
-			return out, ErrInvalidSID
+			return structure, found, ErrInvalidSID
 		}
-		if out.HasStructure {
-			return out, fmt.Errorf("%w: duplicate SID Structure", ErrAmbiguousSID)
+		if found {
+			return structure, found, fmt.Errorf("%w: duplicate SID Structure", ErrAmbiguousSID)
 		}
-		out.HasStructure = true
-		out.Structure = SIDStructure{st.LocatorBlockLength, st.LocatorNodeLength, st.FunctionLength, st.ArgumentLength, st.TranspositionLength, st.TranspositionOffset}
-		if int(st.LocatorBlockLength)+int(st.LocatorNodeLength)+int(st.FunctionLength)+int(st.ArgumentLength) > 128 {
-			return out, fmt.Errorf("%w: structure exceeds 128 bits", ErrInvalidSID)
-		}
-		if st.TranspositionLength == 0 && st.TranspositionOffset != 0 {
-			return out, fmt.Errorf("%w: offset without transposition", ErrInvalidSID)
-		}
-		if int(st.TranspositionLength)+int(st.TranspositionOffset) > 128 {
-			return out, fmt.Errorf("%w: transposition exceeds 128 bits", ErrInvalidSID)
-		}
-		if st.TranspositionLength != 0 {
-			return out, fmt.Errorf("%w: transposition requires label-aware decoding", ErrUnsupportedSID)
+		found = true
+		structure = SIDStructure{st.LocatorBlockLength, st.LocatorNodeLength, st.FunctionLength, st.ArgumentLength, st.TranspositionLength, st.TranspositionOffset}
+		if err := validateSIDStructure(st); err != nil {
+			return structure, found, err
 		}
 	}
-	return out, nil
+	return structure, found, nil
+}
+
+// validateSIDStructure rejects a SID Structure Sub-Sub-TLV that this strict
+// profile cannot decode; every field is attacker-controlled.
+func validateSIDStructure(st *bgp.SRv6SIDStructureSubSubTLV) error {
+	if int(st.LocatorBlockLength)+int(st.LocatorNodeLength)+int(st.FunctionLength)+int(st.ArgumentLength) > 128 {
+		return fmt.Errorf("%w: structure exceeds 128 bits", ErrInvalidSID)
+	}
+	if st.TranspositionLength == 0 && st.TranspositionOffset != 0 {
+		return fmt.Errorf("%w: offset without transposition", ErrInvalidSID)
+	}
+	if int(st.TranspositionLength)+int(st.TranspositionOffset) > 128 {
+		return fmt.Errorf("%w: transposition exceeds 128 bits", ErrInvalidSID)
+	}
+	if st.TranspositionLength != 0 {
+		return fmt.Errorf("%w: transposition requires label-aware decoding", ErrUnsupportedSID)
+	}
+	return nil
 }
