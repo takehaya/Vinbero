@@ -272,6 +272,9 @@ message CplanePluginScope {
   // LargeCommunityAdmins are the 4-octet Global Administrator ASNs (RFC 8092)
   // whose BGP Large Communities (GA:LD1:LD2) this plugin may originate.
   repeated uint32 large_community_admins = 8;
+  // OpaqueFamilies are the operator-defined opaque BGP family names
+  // (configured under bgp.global.opaque_families) this plugin may originate.
+  repeated string opaque_families = 9;
 }
 
 message CplanePluginRegisterResponse {

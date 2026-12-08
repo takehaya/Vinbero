@@ -90,6 +90,20 @@ func (s *Session) canonicalRouteKey(key bgp.RouteKey) (bgp.RouteKey, error) {
 	case bgp.FamilyIPv6Unicast:
 		key.RD = ""
 	default:
+		if _, ok := bgp.LookupOpaqueFamily(key.Family); ok {
+			if key.OpaqueKey == "" {
+				return key, fmt.Errorf("opaque route key for %s is empty", key.Family)
+			}
+			key.Prefix = ""
+			if key.RD != "" {
+				rd, err := s.CanonicalRD(key.RD)
+				if err != nil {
+					return key, fmt.Errorf("parse RD %q: %w", key.RD, err)
+				}
+				key.RD = rd
+			}
+			return key, nil
+		}
 		return key, nil
 	}
 	prefix, err := netip.ParsePrefix(key.Prefix)
@@ -238,6 +252,9 @@ func vinberoFamilyToAPI(f bgp.Family) (gobgppkt.Family, error) {
 	case bgp.FamilyMUPIPv6:
 		return gobgppkt.RF_MUP_IPv6, nil
 	default:
+		if spec, ok := bgp.LookupOpaqueFamily(f); ok {
+			return gobgppkt.NewFamily(spec.AFI, spec.SAFI), nil
+		}
 		return 0, fmt.Errorf("unsupported BGP family %q", f)
 	}
 }

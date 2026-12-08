@@ -78,14 +78,14 @@ const (
 // String renders the family for logs and error messages.
 func (f Family) String() string { return string(f) }
 
-// Valid reports whether f is one of the recognized families.
+// Valid reports whether f is one of the recognized families (built-in or
+// registered opaque family).
 func (f Family) Valid() bool {
-	switch f {
-	case FamilyVPNv4, FamilyVPNv6, FamilyIPv4Unicast, FamilyIPv6Unicast, FamilySRPolicyIPv6, FamilyEVPN, FamilyMUPIPv4, FamilyMUPIPv6:
+	if IsBuiltinFamily(f) {
 		return true
-	default:
-		return false
 	}
+	_, ok := LookupOpaqueFamily(f)
+	return ok
 }
 
 // ParseFamily validates an operator-supplied family string (as written
@@ -106,6 +106,10 @@ type GlobalConfig struct {
 	// listener entirely (in-process / passive-only operation), which is
 	// the default for Vinbero so it can coexist with a host BGP daemon.
 	ListenPort int32
+	// OpaqueFamilies lists operator-configured plugin-defined (AFI, SAFI)
+	// families to register in the BGP codec and RIB before starting the
+	// speaker.
+	OpaqueFamilies []OpaqueFamilySpec
 }
 
 // PeerConfig describes a single BGP neighbor.
@@ -185,9 +189,10 @@ type Session interface {
 
 // RouteKey identifies a previously-advertised route for withdrawal.
 type RouteKey struct {
-	Family Family
-	Prefix string
-	RD     string // route distinguisher; empty for non-VPN families
+	Family    Family
+	Prefix    string
+	RD        string // route distinguisher; empty for non-VPN families
+	OpaqueKey string // hex-encoded RouteKey for operator-defined opaque families
 }
 
 // VPNRoute is an L3VPN (VPNv4 / VPNv6) route carrying an SRv6 service
@@ -374,6 +379,7 @@ type RouteEvent struct {
 	SRPolicy   *SRPolicy
 	EVPN       *EVPNRoute
 	MUP        *MUPRoute
+	Opaque     *OpaqueRoute
 	IsWithdraw bool
 	// EndpointBehavior is the SRv6 Endpoint Behavior codepoint (RFC 8986 /
 	// RFC 9252 §3.2.1) of the path's service SID, or 0 when the path

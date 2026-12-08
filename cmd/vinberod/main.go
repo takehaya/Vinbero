@@ -734,6 +734,9 @@ func startBGPRuntime(
 		}
 	}()
 
+	if err := registerConfigOpaqueFamilies(cfg.BGP.Global.OpaqueFamilies); err != nil {
+		return nil, fmt.Errorf("start BGP: %w", err)
+	}
 	// The neighbors are read before anything starts, so a config error fails
 	// the start here; they are added further down, once the demux has
 	// subscribed.
@@ -1034,10 +1037,41 @@ func exporterShutdown(e exporterStopper, gracefulRestart bool) func() {
 // (addBGPPeers).
 func startBGPSpeaker(ctx context.Context, session bgp.Session, cfg config.BGPConfig) error {
 	return session.Start(ctx, bgp.GlobalConfig{
-		LocalASN:   cfg.Global.LocalASN,
-		RouterID:   cfg.Global.RouterID,
-		ListenPort: cfg.Global.ListenPort,
+		LocalASN:       cfg.Global.LocalASN,
+		RouterID:       cfg.Global.RouterID,
+		ListenPort:     cfg.Global.ListenPort,
+		OpaqueFamilies: opaqueFamilySpecs(cfg.Global.OpaqueFamilies),
 	})
+}
+
+func opaqueFamilySpecs(in []config.BGPOpaqueFamilyConfig) []bgp.OpaqueFamilySpec {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]bgp.OpaqueFamilySpec, 0, len(in))
+	for _, f := range in {
+		out = append(out, bgp.OpaqueFamilySpec{
+			Name:            bgp.Family(f.Name),
+			AFI:             f.AFI,
+			SAFI:            f.SAFI,
+			FixedLen:        f.FixedLen,
+			HeaderBeforeLen: f.HeaderBeforeLen,
+			LengthFieldLen:  f.LengthFieldLen,
+			KeyBytes:        f.KeyBytes,
+			HasRD:           f.HasRD,
+			RDOffset:        f.RDOffset,
+		})
+	}
+	return out
+}
+
+func registerConfigOpaqueFamilies(in []config.BGPOpaqueFamilyConfig) error {
+	for _, spec := range opaqueFamilySpecs(in) {
+		if err := bgp.RegisterOpaqueFamily(spec); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // bgpPeerConfigs reads the neighbors of the config. Under graceful restart

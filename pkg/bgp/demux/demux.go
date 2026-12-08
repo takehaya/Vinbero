@@ -597,7 +597,7 @@ func (d *Demux) replay(c *consumer, families []bgp.Family) {
 // allFamilies lists the families a snapshot replay covers when a consumer
 // did not narrow its subscription.
 func allFamilies() []bgp.Family {
-	return []bgp.Family{
+	out := []bgp.Family{
 		bgp.FamilyVPNv4,
 		bgp.FamilyVPNv6,
 		bgp.FamilyIPv6Unicast,
@@ -606,6 +606,10 @@ func allFamilies() []bgp.Family {
 		bgp.FamilyMUPIPv4,
 		bgp.FamilyMUPIPv6,
 	}
+	for _, spec := range bgp.RegisteredOpaqueFamilies() {
+		out = append(out, spec.Name)
+	}
+	return out
 }
 
 // familyNames renders families for a log field, reporting the empty list

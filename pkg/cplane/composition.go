@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -454,6 +455,35 @@ func (p *PluginOps) applyComposition(txn *applyTxn) error {
 	return nil
 }
 
+func decodeAdvertisementNLRI(nlri gp.NLRI, w *v1.PluginBGPPath, r *AdvertisedRoute) error {
+	if op, ok := nlri.(*gp.PluginOpaqueNLRI); ok {
+		spec, found := bgp.LookupOpaqueFamilyCode(uint16(w.Afi), uint8(w.Safi))
+		if !found {
+			return fmt.Errorf("unregistered opaque advertisement family %d/%d", w.Afi, w.Safi)
+		}
+		if spec.HasRD {
+			if spec.RDOffset+8 > len(w.Nlri) || !bytes.Equal(w.Nlri[spec.RDOffset:spec.RDOffset+8], make([]byte, 8)) {
+				return fmt.Errorf("opaque output requires zero RD placeholder")
+			}
+		}
+		r.Family = spec.Name
+		r.OpaqueNLRI = append([]byte(nil), w.Nlri...)
+		r.OpaqueRouteKey = hex.EncodeToString(op.RouteKey())
+		return nil
+	}
+	prefix, ok := nativePrefix(nlri)
+	if !ok {
+		return fmt.Errorf("unsupported advertisement NLRI")
+	}
+	r.Prefix = prefix.Masked().String()
+	fam, err := decodeAdvertisementFamily(nlri, prefix, w)
+	if err != nil {
+		return err
+	}
+	r.Family = fam
+	return nil
+}
+
 func decodeAdvertisementFamily(nlri gp.NLRI, prefix netip.Prefix, w *v1.PluginBGPPath) (bgp.Family, error) {
 	switch n := nlri.(type) {
 	case *gp.LabeledVPNIPAddrPrefix:
@@ -603,12 +633,7 @@ func decodeRawAdvertisement(a *v1.PluginBgpAdvertisement) (AdvertisedRoute, erro
 	if err != nil {
 		return r, err
 	}
-	prefix, ok := nativePrefix(path.NLRI)
-	if !ok {
-		return r, fmt.Errorf("unsupported advertisement NLRI")
-	}
-	r.Prefix = prefix.Masked().String()
-	if r.Family, err = decodeAdvertisementFamily(path.NLRI, prefix, w); err != nil {
+	if err := decodeAdvertisementNLRI(path.NLRI, w, &r); err != nil {
 		return r, err
 	}
 	seen := map[gp.BGPAttrType]bool{}

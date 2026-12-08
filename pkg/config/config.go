@@ -314,6 +314,22 @@ type BGPGlobalConfig struct {
 	// true keeps the legacy behavior while operators migrate every binding.
 	// Defaults to false (per-binding mup filter when any binding opts in).
 	MupDefaultAllow bool `yaml:"mup_default_allow,omitempty" default:"false"`
+	// OpaqueFamilies declares plugin-defined MP-BGP (AFI, SAFI) families
+	// registered with GoBGP before the speaker starts.
+	OpaqueFamilies []BGPOpaqueFamilyConfig `yaml:"opaque_families,omitempty"`
+}
+
+// BGPOpaqueFamilyConfig declares one plugin-defined (AFI, SAFI) family in YAML.
+type BGPOpaqueFamilyConfig struct {
+	Name            string `yaml:"name,omitempty"`
+	AFI             uint16 `yaml:"afi,omitempty"`
+	SAFI            uint8  `yaml:"safi,omitempty"`
+	FixedLen        int    `yaml:"fixed_len,omitempty"`
+	HeaderBeforeLen int    `yaml:"header_before_len,omitempty"`
+	LengthFieldLen  int    `yaml:"length_field_len,omitempty"`
+	KeyBytes        int    `yaml:"key_bytes,omitempty"`
+	HasRD           bool   `yaml:"has_rd,omitempty"`
+	RDOffset        int    `yaml:"rd_offset,omitempty"`
 }
 
 // BGPPeerConfig describes one BGP neighbor.

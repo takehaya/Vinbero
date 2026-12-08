@@ -5,6 +5,7 @@ import (
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/sdk/go/cplaneharness"
 )
@@ -430,5 +431,53 @@ func TestSDKPluginScopedBGPMetadataAndMatchFilters(t *testing.T) {
 	decl, ok := receiver.LastDeclaration()
 	if !ok || len(decl.Entries) != 1 || decl.Entries[0].TriggerPrefix != "10.88.0.0/24" {
 		t.Fatalf("receiver headend declaration = %+v, want 10.88.0.0/24", decl)
+	}
+}
+
+func TestSDKPluginOpaqueFamilyScopeEnforcement(t *testing.T) {
+	spec := bgp.OpaqueFamilySpec{
+		Name:            bgp.Family("slice_session_v4"),
+		AFI:             1,
+		SAFI:            220,
+		HeaderBeforeLen: 1,
+		LengthFieldLen:  1,
+		KeyBytes:        15,
+		HasRD:           true,
+		RDOffset:        2,
+	}
+	if err := bgp.RegisterOpaqueFamily(spec); err != nil {
+		t.Fatalf("RegisterOpaqueFamily: %v", err)
+	}
+	t.Cleanup(func() { bgp.UnregisterOpaqueFamily(spec.Name) })
+
+	sc, err := cplane.ParseScope(cplane.ScopeSpec{
+		VRFs:           []string{"vpn-a"},
+		OpaqueFamilies: []string{"slice_session_v4"},
+	})
+	if err != nil {
+		t.Fatalf("ParseScope: %v", err)
+	}
+	nlri := make([]byte, 20)
+	nlri[0] = 1
+	nlri[1] = 18
+	nlri[10] = 24
+	nlri[11], nlri[12], nlri[13] = 10, 200, 1
+	chunk := &v1.PluginApplyChunk{
+		AdvertisedRoutes: []*v1.PluginAdvertisedRoute{{
+			Family:     "slice_session_v4",
+			Vrf:        "vpn-a",
+			NextHop:    "fd00:1::1",
+			OpaqueNlri: nlri,
+		}},
+	}
+	if err := cplane.ValidateChunkInScope(v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE, chunk, sc); err != nil {
+		t.Fatalf("ValidateChunkInScope authorized opaque route: %v", err)
+	}
+	ungranted, err := cplane.ParseScope(cplane.ScopeSpec{VRFs: []string{"vpn-a"}})
+	if err != nil {
+		t.Fatalf("ParseScope ungranted: %v", err)
+	}
+	if err := cplane.ValidateChunkInScope(v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE, chunk, ungranted); err == nil {
+		t.Fatal("expected ValidateChunkInScope to reject ungranted opaque family")
 	}
 }

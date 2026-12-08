@@ -47,6 +47,8 @@ type Route struct {
 	SIDStructure        SIDStructure
 	PrefixSIDSubSubTLVs []PrefixSIDSubSubTLV
 	LargeCommunities    []LargeCommunity
+	OpaqueNLRI          []byte
+	OpaqueRouteKey      []byte
 }
 
 // PrefixSIDSubSubTLV carries one custom SRv6 Information Sub-Sub-TLV
@@ -106,6 +108,12 @@ const FeatureLocalSIDArgument uint64 = 8
 // on AdvertisedRoute declarations and reports them on Route events. Client
 // refuses to send metadata fields to a host without it.
 const FeatureScopedBGPMetadata uint64 = 16
+
+// FeatureOpaqueFamilies says the host honors operator-defined opaque BGP
+// families (AdvertisedRoute.OpaqueNLRI, Route.OpaqueNLRI / Route.OpaqueRouteKey,
+// and Grants.OpaqueFamilies). Client refuses to send OpaqueNLRI to a host
+// without it.
+const FeatureOpaqueFamilies uint64 = 32
 
 // BGPPath owns its buffers. Attributes include their flags/type/length headers.
 // An encoding failure is explicit and may still leave a usable NLRI identity.
@@ -198,6 +206,7 @@ type AdvertisedRoute struct {
 	VRF                 string
 	PrefixSIDSubSubTLVs []PrefixSIDSubSubTLV
 	LargeCommunities    []LargeCommunity
+	OpaqueNLRI          []byte
 }
 
 // LocalSID names an allocation. Address stability holds within one daemon run;

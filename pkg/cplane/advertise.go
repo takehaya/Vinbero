@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -15,6 +16,19 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
+
+// OpaqueAdvertiser is an optional extension of Advertiser for speakers that
+// originate operator-defined opaque BGP families. *gobgp.Session and
+// *gobgp.ProducerSession satisfy it.
+type OpaqueAdvertiser interface {
+	AdvertiseOpaque(ctx context.Context, r bgp.OpaqueRoute) error
+}
+
+// OpaqueRouteValidator is an optional extension of RouteValidator for opaque
+// BGP families.
+type OpaqueRouteValidator interface {
+	ValidateOpaqueRoute(r bgp.OpaqueRoute) error
+}
 
 // Advertiser is the send side a plugin is granted. *gobgp.Session
 // satisfies it; narrowing it keeps the plugin path testable without a BGP
@@ -74,17 +88,25 @@ type AdvertisedRoute struct {
 	NextHop             string
 	PrefixSIDSubSubTLVs []bgp.PrefixSIDSubSubTLV
 	LargeCommunities    []bgp.LargeCommunity
+	OpaqueNLRI          []byte
+	OpaqueRouteKey      string
 }
 
 // key identifies the route for leasing and for diffing one declaration
 // against the last. It is the NLRI, not the attributes: two declarations
 // of the same NLRI with different SIDs are an update, not two routes.
 func (r AdvertisedRoute) key() string {
+	if r.OpaqueRouteKey != "" {
+		return strings.Join([]string{string(r.Family), r.RD, "opaque:" + r.OpaqueRouteKey}, "\x1f")
+	}
 	return strings.Join([]string{string(r.Family), r.RD, r.Prefix}, "\x1f")
 }
 
 // routeKey renders the withdrawal key for this route.
 func (r AdvertisedRoute) routeKey() bgp.RouteKey {
+	if r.OpaqueRouteKey != "" {
+		return bgp.RouteKey{Family: r.Family, RD: r.RD, OpaqueKey: r.OpaqueRouteKey}
+	}
 	return bgp.RouteKey{Family: r.Family, Prefix: r.Prefix, RD: r.RD}
 }
 
@@ -405,6 +427,10 @@ func (a *AdvertiseSet) canonicalize(r AdvertisedRoute) (AdvertisedRoute, error) 
 			NextHop:          r.NextHop,
 			LargeCommunities: r.LargeCommunities,
 		})
+	default:
+		if ov, ok := a.adv.(OpaqueRouteValidator); ok && len(r.OpaqueNLRI) > 0 {
+			err = ov.ValidateOpaqueRoute(toOpaqueRoute(r))
+		}
 	}
 	if err != nil {
 		return r, fmt.Errorf("advertise: %s %s cannot be originated: %w", r.Family, r.Prefix, err)
@@ -436,7 +462,27 @@ func (a *AdvertiseSet) originate(ctx context.Context, adv Advertiser, r Advertis
 			LargeCommunities: r.LargeCommunities,
 		})
 	default:
+		if oa, ok := adv.(OpaqueAdvertiser); ok && len(r.OpaqueNLRI) > 0 {
+			return oa.AdvertiseOpaque(ctx, toOpaqueRoute(r))
+		}
 		return fmt.Errorf("family %s cannot be originated by a plugin", r.Family)
+	}
+}
+
+func toOpaqueRoute(r AdvertisedRoute) bgp.OpaqueRoute {
+	key, _ := hex.DecodeString(r.OpaqueRouteKey)
+	return bgp.OpaqueRoute{
+		Family:              r.Family,
+		NLRI:                append([]byte(nil), r.OpaqueNLRI...),
+		RouteKey:            key,
+		RD:                  r.RD,
+		RTs:                 r.RouteTargets,
+		SRv6SID:             r.SRv6SID,
+		NextHop:             r.NextHop,
+		SIDStructure:        r.SIDStructure,
+		EndpointBehavior:    r.EndpointBehavior,
+		PrefixSIDSubSubTLVs: r.PrefixSIDSubSubTLVs,
+		LargeCommunities:    r.LargeCommunities,
 	}
 }
 
@@ -532,9 +578,70 @@ func validateAdvertisedMetadata(r *AdvertisedRoute) error {
 // Everything the encoder will parse is parsed here instead, because the
 // encoder runs after the withdraw phase: a value that only fails there
 // turns one bad route into a partial apply.
+func normalizeAdvertisedOpaque(r AdvertisedRoute, spec bgp.OpaqueFamilySpec) (AdvertisedRoute, error) {
+	if r.Prefix != "" {
+		return r, fmt.Errorf("advertise: opaque family %s cannot set prefix %q; use opaque_nlri", r.Family, r.Prefix)
+	}
+	if len(r.OpaqueNLRI) == 0 {
+		return r, fmt.Errorf("advertise: opaque family %s requires non-empty opaque_nlri", r.Family)
+	}
+	key, err := bgp.FrameOpaqueBytes(spec, r.OpaqueNLRI)
+	if err != nil {
+		return r, fmt.Errorf("advertise: %s: %w", r.Family, err)
+	}
+	r.OpaqueRouteKey = hex.EncodeToString(key)
+	if spec.HasRD && r.VRF == "" {
+		return r, fmt.Errorf("advertise: %s names no VRF, and an RD-bearing opaque family takes its RD from one", r.Family)
+	}
+	if !spec.HasRD && r.VRF != "" {
+		return r, fmt.Errorf("advertise: %s does not carry an RD and cannot name VRF %q", r.Family, r.VRF)
+	}
+	if len(r.RouteTargets) > maxRouteTargets {
+		return r, fmt.Errorf("advertise: %s declares %d route targets, limit %d", r.Family, len(r.RouteTargets), maxRouteTargets)
+	}
+	if err := normalizeAdvertisedOpaqueSID(&r); err != nil {
+		return r, err
+	}
+	if err := validateAdvertisedMetadata(&r); err != nil {
+		return r, err
+	}
+	if r.NextHop == "" {
+		return r, fmt.Errorf("advertise: %s has no next hop", r.Family)
+	}
+	nh, err := netip.ParseAddr(r.NextHop)
+	if err != nil {
+		return r, fmt.Errorf("advertise: %s next hop %q: %w", r.Family, r.NextHop, err)
+	}
+	r.NextHop = nh.String()
+	return r, nil
+}
+
+func normalizeAdvertisedOpaqueSID(r *AdvertisedRoute) error {
+	if r.SRv6SID != "" {
+		sid, err := netip.ParseAddr(r.SRv6SID)
+		if err != nil || !sid.Is6() {
+			return fmt.Errorf("advertise: %s SRv6 SID %q is not an IPv6 address", r.Family, r.SRv6SID)
+		}
+		r.SRv6SID = sid.String()
+	}
+	if r.EndpointBehavior != 0 && r.SRv6SID == "" {
+		return fmt.Errorf("advertise: %s declares endpoint behavior %d but no SRv6 SID to carry it", r.Family, r.EndpointBehavior)
+	}
+	if len(r.PrefixSIDSubSubTLVs) > 0 && r.SRv6SID == "" {
+		return fmt.Errorf("advertise: %s declares Prefix-SID Sub-Sub-TLVs but no SRv6 SID to carry them", r.Family)
+	}
+	return nil
+}
+
 func normalizeAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	if !r.Family.Valid() {
 		return r, fmt.Errorf("advertise: unknown family %q", r.Family)
+	}
+	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok {
+		return normalizeAdvertisedOpaque(r, spec)
+	}
+	if len(r.OpaqueNLRI) > 0 {
+		return r, fmt.Errorf("advertise: built-in family %s cannot carry opaque_nlri", r.Family)
 	}
 	if r.Prefix == "" {
 		return r, fmt.Errorf("advertise: %s route has no prefix", r.Family)
@@ -669,6 +776,7 @@ func DecodeAdvertisedRoute(in *v1.PluginAdvertisedRoute) (AdvertisedRoute, error
 		SRv6SID:          in.GetSrv6Sid(),
 		EndpointBehavior: uint16(in.GetEndpointBehavior()),
 		NextHop:          in.GetNextHop(),
+		OpaqueNLRI:       append([]byte(nil), in.GetOpaqueNlri()...),
 	}
 	for _, rawSub := range in.GetPrefixSidSubSubTlvs() {
 		if rawSub.GetType() > 0xFF {

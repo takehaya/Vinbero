@@ -100,6 +100,9 @@ func (s *Session) Start(ctx context.Context, cfg bgp.GlobalConfig) error {
 	if s.server != nil {
 		return bgp.ErrSessionAlreadyStarted
 	}
+	if err := registerOpaqueFamilies(cfg.OpaqueFamilies); err != nil {
+		return err
+	}
 	// gobgp discards all of its own logs unless given a logger. Wire one at
 	// info level so peer up/down and notifications surface in the daemon log
 	// (FSM and per-update lines stay at debug and are suppressed).
@@ -307,6 +310,12 @@ func familyToAPI(f bgp.Family) (*gobgpapi.Family, error) {
 	case bgp.FamilyMUPIPv6:
 		return &gobgpapi.Family{Afi: gobgpapi.Family_AFI_IP6, Safi: gobgpapi.Family_SAFI_MUP}, nil
 	default:
+		if spec, ok := bgp.LookupOpaqueFamily(f); ok {
+			return &gobgpapi.Family{
+				Afi:  gobgpapi.Family_Afi(spec.AFI),
+				Safi: gobgpapi.Family_Safi(spec.SAFI),
+			}, nil
+		}
 		return nil, fmt.Errorf("unknown BGP family %q", f)
 	}
 }

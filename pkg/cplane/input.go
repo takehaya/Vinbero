@@ -75,7 +75,11 @@ func parseTEIDScope(raw string) (teidScope, error) {
 	return teidScope{uint32(value) & mask, uint8(bits)}, nil
 }
 func rtFamily(f string) bool {
-	return f == "vpnv4" || f == "vpnv6" || f == "evpn" || f == "mup_ipv4" || f == "mup_ipv6"
+	if f == "vpnv4" || f == "vpnv6" || f == "evpn" || f == "mup_ipv4" || f == "mup_ipv6" {
+		return true
+	}
+	spec, ok := bgp.LookupOpaqueFamily(bgp.Family(f))
+	return ok && spec.HasRD
 }
 func familySubscribed(families []bgp.Family, parsed bgp.Family) bool {
 	if len(families) == 0 {
@@ -226,7 +230,15 @@ func (p *inputPolicy) configure(payload []byte) ([]byte, error) {
 	return proto.Marshal(cfg)
 }
 func inputSDKRoute(r *v1.PluginRoute) sdk.Route {
-	out := sdk.Route{Family: r.Family, Withdraw: r.IsWithdraw, Peer: r.Peer, PathID: r.PathId, Contexts: r.Contexts}
+	out := sdk.Route{
+		Family:         r.Family,
+		Withdraw:       r.IsWithdraw,
+		Peer:           r.Peer,
+		PathID:         r.PathId,
+		Contexts:       r.Contexts,
+		OpaqueNLRI:     r.OpaqueNlri,
+		OpaqueRouteKey: r.OpaqueRouteKey,
+	}
 	if p := r.BgpPath; p != nil {
 		out.BGPPath = &sdk.BGPPath{Codec: p.Codec, AFI: uint16(p.Afi), SAFI: uint8(p.Safi), NLRI: p.Nlri, RouteKey: p.RouteKey, Attributes: p.Attributes, EncodingError: p.EncodingError}
 	}

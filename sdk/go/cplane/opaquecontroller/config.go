@@ -1,0 +1,195 @@
+// Package opaquecontroller implements an example control-plane plugin for a
+// custom MUP-class operator-defined opaque BGP family ("slice_session_v4",
+// AFI=1 / SAFI=220).
+//
+// Wire NLRI layout (20 bytes, TLV-framed with HeaderBeforeLen=1,
+// LengthFieldLen=1, KeyBytes=15, HasRD=true, RDOffset=2):
+//
+//	[0]     RouteType (1 = SliceSessionV4)
+//	[1]     PayloadLength (18; more bytes allowed for optional extensions)
+//	[2..9]  RD (8 bytes; left zero by sender, stamped by host from VRF binding)
+//	[10]    PrefixLen (0..32)
+//	[11..14] IPv4 prefix network bytes (big-endian)
+//	[15]    QFI (QoS Flow Identifier)
+//	[16..19] SessionArg (32-bit SRv6 SID argument embedded via WithSIDArgument)
+package opaquecontroller
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"slices"
+
+	"github.com/takehaya/vinbero/sdk/go/cplane"
+)
+
+const (
+	// RouteTypeSliceSessionV4 identifies the custom Slice Session v4 NLRI.
+	RouteTypeSliceSessionV4 uint8 = 1
+	// MinSliceSessionNLRILen is the fixed prefix+session length in bytes.
+	MinSliceSessionNLRILen = 20
+)
+
+// SliceSessionNLRI is the decoded form of one Slice Session v4 opaque NLRI.
+type SliceSessionNLRI struct {
+	Prefix     netip.Prefix
+	QFI        uint8
+	SessionArg uint32
+}
+
+// EncodeSliceSessionNLRI encodes s into the 20-byte wire NLRI with an
+// all-zero 8-byte RD placeholder at [2:10) for the host to stamp from the VRF.
+func EncodeSliceSessionNLRI(s SliceSessionNLRI) ([]byte, error) {
+	if !s.Prefix.IsValid() || !s.Prefix.Addr().Is4() {
+		return nil, fmt.Errorf("opaquecontroller: invalid IPv4 prefix %v", s.Prefix)
+	}
+	masked := s.Prefix.Masked()
+	buf := make([]byte, MinSliceSessionNLRILen)
+	buf[0] = RouteTypeSliceSessionV4
+	buf[1] = MinSliceSessionNLRILen - 2 // payload length = 18
+	// buf[2:10] intentionally left zero for host VRF RD stamping.
+	buf[10] = uint8(masked.Bits())
+	ip4 := masked.Addr().As4()
+	copy(buf[11:15], ip4[:])
+	buf[15] = s.QFI
+	binary.BigEndian.PutUint32(buf[16:20], s.SessionArg)
+	return buf, nil
+}
+
+// DecodeSliceSessionNLRI parses raw bytes of a received Slice Session v4 NLRI.
+func DecodeSliceSessionNLRI(raw []byte) (SliceSessionNLRI, error) {
+	if len(raw) < MinSliceSessionNLRILen {
+		return SliceSessionNLRI{}, fmt.Errorf("opaquecontroller: NLRI too short (%d < %d)", len(raw), MinSliceSessionNLRILen)
+	}
+	if raw[0] != RouteTypeSliceSessionV4 {
+		return SliceSessionNLRI{}, fmt.Errorf("opaquecontroller: unexpected route type %d", raw[0])
+	}
+	if int(raw[1])+2 != len(raw) {
+		return SliceSessionNLRI{}, fmt.Errorf("opaquecontroller: NLRI length field mismatch (%d+2 != %d)", raw[1], len(raw))
+	}
+	pfxLen := int(raw[10])
+	if pfxLen > 32 {
+		return SliceSessionNLRI{}, fmt.Errorf("opaquecontroller: invalid IPv4 prefix length %d", pfxLen)
+	}
+	var ip4 [4]byte
+	copy(ip4[:], raw[11:15])
+	pfx := netip.PrefixFrom(netip.AddrFrom4(ip4), pfxLen).Masked()
+	return SliceSessionNLRI{
+		Prefix:     pfx,
+		QFI:        raw[15],
+		SessionArg: binary.BigEndian.Uint32(raw[16:20]),
+	}, nil
+}
+
+// SessionDeclaration configures one local Slice Session route to originate.
+type SessionDeclaration struct {
+	Prefix     string `json:"prefix"`
+	QFI        uint8  `json:"qfi"`
+	SessionArg uint32 `json:"session_arg"`
+	prefix     netip.Prefix
+}
+
+// Config is the JSON operator configuration for opaquecontroller.
+type Config struct {
+	Family          string               `json:"family,omitempty"`
+	Behavior        uint32               `json:"behavior,omitempty"`
+	Locator         string               `json:"locator,omitempty"`
+	VRF             string               `json:"vrf,omitempty"`
+	EndpointSlot    uint32               `json:"endpoint_slot,omitempty"`
+	ArgumentLen     uint32               `json:"argument_len,omitempty"`
+	NextHop         string               `json:"next_hop,omitempty"`
+	LocalSIDName    string               `json:"local_sid_name,omitempty"`
+	ReceivePrefixes []string             `json:"receive_prefixes,omitempty"`
+	ReceiveVRF      string               `json:"receive_vrf,omitempty"`
+	HeadendSrcAddr  string               `json:"headend_src_addr,omitempty"`
+	Sessions        []SessionDeclaration `json:"sessions,omitempty"`
+
+	receive []netip.Prefix
+}
+
+func parseConfig(data []byte, g cplane.Grants) (Config, error) {
+	var cfg Config
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return cfg, fmt.Errorf("opaquecontroller: parse config: %w", err)
+		}
+	}
+	if err := applyConfigDefaults(&cfg, g); err != nil {
+		return cfg, err
+	}
+	if err := parseConfigPrefixes(&cfg, g); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+func applyConfigDefaults(cfg *Config, g cplane.Grants) error {
+	if cfg.Family == "" && len(g.OpaqueFamilies) == 1 {
+		cfg.Family = g.OpaqueFamilies[0]
+	}
+	if cfg.Family == "" && len(g.Families) == 1 {
+		cfg.Family = g.Families[0]
+	}
+	if cfg.Family == "" {
+		return fmt.Errorf("opaquecontroller: family is required")
+	}
+	if cfg.Behavior == 0 && len(g.Behaviors) == 1 {
+		cfg.Behavior = g.Behaviors[0]
+	}
+	if cfg.Locator == "" && len(g.Locators) == 1 {
+		cfg.Locator = g.Locators[0]
+	}
+	if cfg.VRF == "" && len(g.VRFs) == 1 {
+		cfg.VRF = g.VRFs[0]
+	}
+	if cfg.EndpointSlot == 0 && len(g.EndpointSlots) == 1 {
+		cfg.EndpointSlot = g.EndpointSlots[0]
+	}
+	if cfg.LocalSIDName == "" {
+		cfg.LocalSIDName = "slice-session"
+	}
+	return nil
+}
+
+func parseConfigPrefixes(cfg *Config, g cplane.Grants) error {
+	for i := range cfg.Sessions {
+		p, err := netip.ParsePrefix(cfg.Sessions[i].Prefix)
+		if err != nil || !p.Addr().Is4() {
+			return fmt.Errorf("opaquecontroller: session prefix %q: invalid IPv4 CIDR", cfg.Sessions[i].Prefix)
+		}
+		cfg.Sessions[i].prefix = p.Masked()
+	}
+	if len(cfg.ReceivePrefixes) == 0 {
+		for _, p := range g.HeadendPrefixes {
+			if p.Addr().Is4() {
+				cfg.receive = append(cfg.receive, p.Masked())
+			}
+		}
+		return nil
+	}
+	for _, raw := range cfg.ReceivePrefixes {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil || !p.Addr().Is4() {
+			return fmt.Errorf("opaquecontroller: receive prefix %q: invalid IPv4 CIDR", raw)
+		}
+		cfg.receive = append(cfg.receive, p.Masked())
+	}
+	return nil
+}
+
+func (c Config) allowsReceive(p netip.Prefix) bool {
+	if len(c.receive) == 0 {
+		return true
+	}
+	for _, allowed := range c.receive {
+		if allowed.Addr().Is4() && p.Bits() >= allowed.Bits() && allowed.Contains(p.Addr()) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCap(g cplane.Grants, want string) bool {
+	return len(g.Capabilities) == 0 || slices.Contains(g.Capabilities, want)
+}

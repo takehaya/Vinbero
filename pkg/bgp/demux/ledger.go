@@ -129,6 +129,8 @@ func nlriKey(ev bgp.RouteEvent) string {
 			return ""
 		}
 		return join("srpolicy", string(ev.Family), fmt.Sprint(p.Candidates[0].Distinguisher), fmt.Sprint(p.Color), p.Endpoint.String())
+	case ev.Opaque != nil:
+		return join("opaque", string(ev.Family), fmt.Sprintf("%x", ev.Opaque.RouteKey))
 	default:
 		return ""
 	}

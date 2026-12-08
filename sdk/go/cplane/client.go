@@ -42,6 +42,9 @@ var (
 	// Prefix-SID Sub-Sub-TLVs or Large Communities for a host that does not
 	// report FeatureScopedBGPMetadata.
 	ErrNoScopedBGPMetadata = errors.New("cplane: this host does not support scoped BGP metadata (no scoped BGP metadata feature); omit metadata or use a daemon that has the feature")
+	// ErrNoOpaqueFamilies refuses an advertised route carrying OpaqueNLRI for
+	// a host that does not report FeatureOpaqueFamilies.
+	ErrNoOpaqueFamilies = errors.New("cplane: this host does not support opaque BGP families (no opaque families feature); use a daemon that has the feature")
 )
 
 type ApplyError struct {
@@ -103,7 +106,23 @@ func (c *Client) ApplyAdvertise(routes []AdvertisedRoute) error {
 	if err := c.checkAdvertisedMetadata(routes); err != nil {
 		return err
 	}
+	if err := c.checkAdvertisedOpaque(routes); err != nil {
+		return err
+	}
 	return c.apply(Advertise, len(routes), func(i int) []byte { return encodeAdvertised(routes[i]) })
+}
+
+func (c *Client) checkAdvertisedOpaque(routes []AdvertisedRoute) error {
+	for _, r := range routes {
+		if len(r.OpaqueNLRI) == 0 {
+			continue
+		}
+		if fh, ok := c.Host.(FeatureHost); ok && fh.Features()&FeatureOpaqueFamilies != 0 {
+			return nil
+		}
+		return ErrNoOpaqueFamilies
+	}
+	return nil
 }
 
 func (c *Client) checkAdvertisedMetadata(routes []AdvertisedRoute) error {
@@ -227,6 +246,7 @@ func encodeAdvertised(route AdvertisedRoute) []byte {
 		lb.Uint(3, uint64(lc.LocalData2))
 		body.Message(10, lb)
 	}
+	body.Bytes(11, route.OpaqueNLRI)
 	chunk.Message(2, body)
 	return chunk
 }

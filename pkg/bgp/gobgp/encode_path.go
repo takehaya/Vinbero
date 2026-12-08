@@ -132,6 +132,8 @@ func packetRouteKey(nlri gobgppkt.NLRI) ([]byte, error) {
 		}
 		key := append(rd, n.Prefix.Addr().AsSlice()...)
 		return append(key, byte(n.Prefix.Bits())), nil
+	case *gobgppkt.PluginOpaqueNLRI:
+		return n.RouteKey(), nil
 	default:
 		return []byte(nlri.String()), nil
 	}

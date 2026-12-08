@@ -127,6 +127,10 @@ func pathToRouteEventWithMetadata(p *apiutil.Path, bestKnown bool) (bgp.RouteEve
 		ev.EVPN = decodeEVPNRoute(p)
 	case bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6:
 		ev.MUP = decodeMUPRoute(p)
+	default:
+		if _, ok := bgp.LookupOpaqueFamily(fam); ok {
+			ev.Opaque = decodeOpaqueRoute(p, fam)
+		}
 	}
 	tlvType := gobgppkt.TLVTypeSRv6L3Service
 	if fam == bgp.FamilyEVPN {
@@ -219,6 +223,9 @@ func apiFamilyToVinbero(f gobgppkt.Family) (bgp.Family, bool) {
 	case gobgppkt.RF_MUP_IPv6:
 		return bgp.FamilyMUPIPv6, true
 	default:
+		if spec, ok := bgp.LookupOpaqueFamilyCode(f.Afi(), f.Safi()); ok {
+			return spec.Name, true
+		}
 		return "", false
 	}
 }

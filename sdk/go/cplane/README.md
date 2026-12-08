@@ -60,7 +60,7 @@ Call `guest.Grants()` from `Configure` to read them as a `cplane.Grants`, and ke
 For example, the [custom-behavior example](../../examples/cplane-custom-behavior/README.md) takes its behavior from the claim and its receive prefixes from the headend scope, so a receiver is registered with no configuration at all.
 A native adapter decodes the same bytes with `cplane.DecodeGrants` and passes the result to the shared controller.
 
-The host enforces `FeatureLocalSIDArgument` (parameterized local SIDs and SID Structure co-binding) and `FeatureScopedBGPMetadata` (scope-authorized Prefix-SID Sub-Sub-TLVs 2..254 and RFC 8092 BGP Large Communities) fail-closed before opening a transaction on older hosts.
+The host enforces `FeatureLocalSIDArgument` (parameterized local SIDs and SID Structure co-binding), `FeatureScopedBGPMetadata` (scope-authorized Prefix-SID Sub-Sub-TLVs 2..254 and RFC 8092 BGP Large Communities), and `FeatureOpaqueFamilies` (operator-defined opaque BGP families and composite route keys) fail-closed before opening a transaction on older hosts.
 
 Grants are information, not authority.
 The host checks every declaration against the registration whatever the plugin does with them, so a plugin that misreads its grants loses declarations but gains nothing.
