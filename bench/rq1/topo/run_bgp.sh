@@ -478,15 +478,20 @@ ladder_trial() {
     fi
     local log_updates=true
     [[ "$LOAD_LOG_UPDATES" == 1 ]] || log_updates=false
-    # The generator runs without GC: a collection stalled its one CPU for
-    # over 0.3 ms, past a 3,000/s slot. It grows to about 700 MB in 30 s at
-    # 3,000/s; past 4 GiB (a much longer or faster step) it collects again.
-    GOGC=off GOMEMLIMIT=4GiB \
+    # A garbage collection stalled the generator's one CPU for over 0.3 ms,
+    # past a 3,000/s slot, so a step of at most 400,000 updates runs without
+    # GC: it holds about 8 KB per update (700 MB for 30 s at 3,000/s, 2.4 GB
+    # at 10,000/s) and exits after the step. A larger step keeps the GC and
+    # may skip slots.
+    local offered=$(( LOAD_BURST ? LOAD_BURST : LOAD_RATE * LOAD_SECONDS ))
+    (
+        if (( offered <= 400000 )); then export GOGC=off GOMEMLIMIT=4GiB; fi
         launch bgp bgp "$ns_pea" "$LOADGEN" -family vpnv4 -neighbor fd00:12::1 -next-hop fd00:12::2 \
             -prefixes "$LOAD_PREFIXES" -base-address 10.1.0.0 -behavior "$behavior" "${load_flags[@]}" \
             -duration "${LOAD_SECONDS}s" -log-updates="$log_updates" -start-file "$trial_dir/start-at" \
             -log "$trial_dir/events.jsonl" -expected "$trial_dir/expected.json" -stop-file "$trial_dir/stop-load" \
-            -ready-timeout 180s -hold 300s > "$trial_dir/loadgen.log" 2>&1 &
+            -ready-timeout 180s -hold 300s
+    ) > "$trial_dir/loadgen.log" 2>&1 &
     load_pid=$!; pids+=("$load_pid")
     local ready=0
     check "${wait_flags[@]}" --timeout 120 --out "$trial_dir/initial.json" 2> "$trial_dir/readiness.log" || ready=$?

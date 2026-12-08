@@ -216,6 +216,18 @@ func slot(start time.Time, index, rate int, duration time.Duration, now time.Tim
 // missed the first slots of a 3,000/s ladder step.
 const spinBelow = 3 * time.Millisecond
 
+// pause waits for d without spinning, for polling that needs no precision.
+func pause(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func waitUntil(ctx context.Context, at time.Time) error {
 	for {
 		d := time.Until(at)
@@ -251,7 +263,7 @@ func awaitStart(ctx context.Context, path string, timeout time.Duration) (time.T
 		if !os.IsNotExist(err) {
 			return time.Time{}, err
 		}
-		if err := waitUntil(ctx, time.Now().Add(10*time.Millisecond)); err != nil {
+		if err := pause(ctx, 10*time.Millisecond); err != nil {
 			return time.Time{}, err
 		}
 	}
@@ -775,7 +787,7 @@ func holdSession(ctx context.Context, c config) error {
 				return err
 			}
 		}
-		if err := waitUntil(ctx, time.Now().Add(20*time.Millisecond)); err != nil {
+		if err := pause(ctx, 20*time.Millisecond); err != nil {
 			return err
 		}
 	}

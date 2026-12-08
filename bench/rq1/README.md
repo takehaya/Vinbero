@@ -233,10 +233,11 @@ moves only the sentinel. `-burst N` offers N updates at once instead; the MUP
 burst profile keeps the sentinel active for three seconds, the VPNv4 one for
 `-duration`. Waits shorter than 3 ms spin on the clock and longer ones wake
 3 ms early, because a Go timer can wake more than a millisecond late, which
-would skip slots at the higher rates; give the generator its own CPU. The
-ladder runs it with `GOGC=off GOMEMLIMIT=4GiB`, because a collection stalled
-its CPU past a slot (it grows to about 700 MB in 30 s at 3,000/s and 2.4 GB
-at 10,000/s). A slot that is already past when the generator
+would skip slots at the higher rates; give the generator its own CPU. A ladder step of at most 400,000 updates
+runs it with `GOGC=off GOMEMLIMIT=4GiB`, because a collection stalled its CPU
+past a slot; it holds about 8 KB per update (700 MB for 30 s at 3,000/s,
+2.4 GB at 10,000/s) until the trial ends. A larger step keeps the GC and may
+skip slots. A slot that is already past when the generator
 reaches it is recorded as skipped and is not replayed as a catch-up burst:
 skipped slots mean the generator could not keep up, and `expected.json`
 counts them.
