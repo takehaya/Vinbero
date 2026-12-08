@@ -103,8 +103,9 @@ func TestMigrateReadOnlyPins(t *testing.T) {
 	}
 	oldSID, sidKey, sidValue := pinOldBuildMap(t, spec, dir, "sid_function_map", nil)
 	_, auxKey, auxValue := pinOldBuildMap(t, spec, dir, "sid_aux_map", nil)
-	// Differs in more than the flag: left for ReadCollection to report.
-	pinOldBuildMap(t, spec, dir, "headend_v4_map", func(ms *ebpf.MapSpec) { ms.MaxEntries++ })
+	// The owner map never carried the flag, but programs read it together
+	// with the peer maps, so it is recreated with them.
+	oldOwner, ownerKey, ownerValue := pinOldBuildMap(t, spec, dir, "bd_peer_owner_map", nil)
 	// A pin a crashed migration left beside the real one.
 	stray, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1})
 	if err != nil {
@@ -115,23 +116,20 @@ func TestMigrateReadOnlyPins(t *testing.T) {
 	}
 	_ = stray.Close()
 
-	migrated, err := migrateReadOnlyPins(spec, dir)
+	recreated, err := migrateReadOnlyPins(spec, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(migrated, []string{"sid_function_map", "sid_aux_map"}) {
-		t.Fatalf("migrated %v, want sid_function_map and sid_aux_map", migrated)
+	if !slices.Equal(recreated, []string{"sid_function_map", "sid_aux_map", "bd_peer_owner_map"}) {
+		t.Fatalf("recreated %v, want every pinned map", recreated)
 	}
 	for _, c := range []struct {
 		name       string
 		key, value []byte
-	}{{"sid_function_map", sidKey, sidValue}, {"sid_aux_map", auxKey, auxValue}} {
+	}{{"sid_function_map", sidKey, sidValue}, {"sid_aux_map", auxKey, auxValue}, {"bd_peer_owner_map", ownerKey, ownerValue}} {
 		m, err := ebpf.LoadPinnedMap(filepath.Join(dir, c.name), nil)
 		if err != nil {
 			t.Fatal(err)
-		}
-		if m.Flags()&unix.BPF_F_RDONLY_PROG == 0 {
-			t.Errorf("%s: the new pin has no BPF_F_RDONLY_PROG", c.name)
 		}
 		if err := spec.Maps[c.name].Compatible(m); err != nil {
 			t.Errorf("%s: this build cannot adopt the new pin: %v", c.name, err)
@@ -145,23 +143,51 @@ func TestMigrateReadOnlyPins(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "sid_function_map"+migratingPinSuffix)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the stray pin beside sid_function_map is still there: %v", err)
 	}
-	// What the earlier programs hold is untouched: they keep forwarding
-	// with it until they are replaced.
+	// What the earlier programs hold is untouched and apart from the new
+	// maps: they keep forwarding with one consistent set until replaced.
+	for _, old := range []*ebpf.Map{oldSID, oldOwner} {
+		info, _ := old.Info()
+		if pinned, err := ebpf.LoadPinnedMap(filepath.Join(dir, info.Name), nil); err == nil {
+			pinnedInfo, _ := pinned.Info()
+			oldID, _ := info.ID()
+			newID, _ := pinnedInfo.ID()
+			if oldID == newID {
+				t.Errorf("%s: the pin still names the earlier map", info.Name)
+			}
+			_ = pinned.Close()
+		}
+	}
 	got := make([]byte, len(sidValue))
 	if err := oldSID.Lookup(sidKey, &got); err != nil || !bytes.Equal(got, sidValue) || oldSID.Flags()&unix.BPF_F_RDONLY_PROG != 0 {
 		t.Errorf("the old map changed: %x %v flags=%#x", got, err, oldSID.Flags())
 	}
-	headend, err := ebpf.LoadPinnedMap(filepath.Join(dir, "headend_v4_map"), nil)
+
+	if again, err := migrateReadOnlyPins(spec, dir); err != nil || len(again) != 0 {
+		t.Fatalf("a second migration recreated %v (%v)", again, err)
+	}
+}
+
+// A pin that differs in more than the flag stops the migration as a whole:
+// nothing is recreated, and the load reports that pin.
+func TestMigrateReadOnlyPinsLeavesAnIncompatibleSet(t *testing.T) {
+	dir := requireBpffs(t)
+	spec, err := LoadBpf()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if headend.Flags()&unix.BPF_F_RDONLY_PROG != 0 {
-		t.Error("a pin that differs in more than the flag was migrated")
+	pinOldBuildMap(t, spec, dir, "sid_function_map", nil)
+	pinOldBuildMap(t, spec, dir, "headend_v4_map", func(ms *ebpf.MapSpec) { ms.MaxEntries++ })
+	recreated, err := migrateReadOnlyPins(spec, dir)
+	if err != nil || len(recreated) != 0 {
+		t.Fatalf("recreated %v (%v), want nothing", recreated, err)
 	}
-	_ = headend.Close()
-
-	if again, err := migrateReadOnlyPins(spec, dir); err != nil || len(again) != 0 {
-		t.Fatalf("a second migration migrated %v (%v)", again, err)
+	m, err := ebpf.LoadPinnedMap(filepath.Join(dir, "sid_function_map"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+	if m.Flags()&unix.BPF_F_RDONLY_PROG != 0 {
+		t.Error("a map was recreated although another pin cannot be adopted")
 	}
 }
 
@@ -182,8 +208,10 @@ func TestReadCollectionAdoptsMigratedPins(t *testing.T) {
 	} else if !errors.Is(err, ebpf.ErrMapIncompatible) {
 		t.Fatalf("unexpected error before the migration: %v", err)
 	}
+	// The refused load pinned some maps of its own before it failed; the
+	// migration recreates them too.
 	migrated, err := MigrateReadOnlyPins(cfg)
-	if err != nil || !slices.Equal(migrated, []string{"sid_function_map"}) {
+	if err != nil || !slices.Contains(migrated, "sid_function_map") {
 		t.Fatalf("migrated %v (%v)", migrated, err)
 	}
 	objs, err := ReadCollection(nil, cfg)

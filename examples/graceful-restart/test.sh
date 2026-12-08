@@ -79,6 +79,7 @@ cleanup() {
 trap cleanup EXIT
 
 started=0
+upgraded=0
 # start_pe <node> <graceful_restart> [binary]: start a PE's vinberod, this
 # build's unless another binary is given.
 start_pe() {
@@ -229,9 +230,10 @@ restart_pe2() {
     check "$sig restart $n: PE2 took over its devices" \
         grep -q 'programs now run on the devices taken over.*"devices": 2' <(tail -n +"$from" "$work/pe2.log")
     check "$sig restart $n: PE1 still encapsulates to the same PE2 SID" test "$(sid_of 1 "$ip2")" = "$sid_before"
-    if [[ -n "$UPGRADE_FROM" && "$sig $n" == "TERM 1" ]]; then
+    if [[ -n "$UPGRADE_FROM" ]] && ((!upgraded)); then
         check "upgrade: PE2 recreated the maps the older build pinned" \
             grep -q 'recreated maps an earlier build pinned with BPF_F_RDONLY_PROG' <(tail -n +"$from" "$work/pe2.log")
+        upgraded=1
     fi
     eventually "$sig restart $n: PE2 has pod1's route again" headend_to 2 "$ip1"
 }

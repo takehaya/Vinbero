@@ -442,9 +442,9 @@ Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete`
 
 ### `BPF_F_RDONLY_PROG` への移行
 
-control plane だけが書く map は `BPF_F_RDONLY_PROG` 付きで作ります ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-マップ))。この flag が無かった build が pin した map は、flags が違うので本来は引き継げません。vinberod は load の前に、pin dir の制御 map のうち違いがこの flag だけのものを作り直します。flag 付きの新しい map を作り、古い map の entry を写し、新しい map を古い pin の名前に rename で置き換えます (途中で止まっても、古い pin か新しい pin のどちらかが残ります)。作り直した map の名前は log に 1 行出ます (`recreated maps an earlier build pinned with BPF_F_RDONLY_PROG`)。容量など他にも違いがある pin は作り直さず、上の不一致として扱います。
+control plane だけが書く map は `BPF_F_RDONLY_PROG` 付きで作ります ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-マップ))。この flag が無かった build が pin した map は、flags が違うので本来は引き継げません。vinberod は load の前に、pin dir の制御 map のうち 1 つでも違いがこの flag だけのものがあれば、pin されている制御 map をすべて作り直します。この build の flag で新しい map を作り、古い map の entry を写し、新しい map を古い pin の名前に rename で置き換えます (途中で止まっても、map ごとに古い pin か新しい pin のどちらかが残り、次の起動がもう一度すべてを作り直します)。作り直した map の名前は log に 1 行出ます (`recreated maps an earlier build pinned with BPF_F_RDONLY_PROG`)。容量など、flag 以外にも違いがある pin が 1 つでもあれば何も作り直さず、上の不一致として扱います。
 
-`graceful_restart` での upgrade では、前回の program は古い map を持ったまま転送を続け、起動の最後に自分の program に差し替えた時点から新しい map を使います ([XDP program の attach](#xdp-program-の-attach))。古い map を書くものは残っていないので (前回の daemon は止まっており、flag の付く map を書く program はありません)、写した entry はそのまま新しい map にあります。この起動で差し替えまでに書いた変更は、差し替えた時点で転送に効きます。
+flag の違う map だけでなくすべてを作り直すのは、`graceful_restart` での upgrade のためです。前回の program は持っている map で転送を続け、起動の最後に自分の program に差し替えた時点から新しい map を使います ([XDP program の attach](#xdp-program-の-attach))。前回の program は peer と owner (`bd_peer_map` と `bd_peer_owner_map`)、学習した FDB entry とそれが指す peer のように、いくつかの map を組で読みます。一部の map だけを作り直すと、この起動が書き換える map と前回のままの map が組になり、前回の program が食い違った状態で転送します。すべてを作り直せば、前回の program は前回の一揃いを、この起動は新しい一揃いを使います。前回の map を書くのは前回の program の FDB の学習だけで、差し替えまでに学習した MAC は差し替えた後にもう一度学習します (それまでは unknown unicast として flood します)。この起動で差し替えまでに書いた変更は、差し替えた時点で転送に効きます。
 
 downgrade (flag の無い build に戻す) では、古い build がこの flag 付きの pin を不一致として拒否し、起動しません。pin dir を削除してから古い build を起動し、状態を入れ直してください (上の手順)。
 
