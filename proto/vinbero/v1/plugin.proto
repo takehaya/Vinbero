@@ -306,7 +306,8 @@ message CplanePluginStat {
   // declarations simply stop reflecting routes it never saw.
   uint64 dropped_events = 4;
   // Restarts counts instances lost to a trap or an overrun budget since
-  // the last successful delivery.
+  // the last successful delivery or tick to an instance that had finished
+  // its replay.
   uint32 restarts = 5;
   // Quarantined counts events the plugin asked the host to stop
   // redelivering.

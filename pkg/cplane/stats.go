@@ -107,7 +107,8 @@ type PluginStats struct {
 	// could not keep up.
 	DroppedEvents uint64
 	// Restarts counts instances lost to a trap or an overrun budget since
-	// the last successful delivery.
+	// the last successful delivery or tick to an instance that had finished
+	// its replay.
 	Restarts int
 	// Quarantined counts events the plugin asked the host to stop
 	// redelivering.
