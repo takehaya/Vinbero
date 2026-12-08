@@ -507,8 +507,7 @@ func grantsOf(owner string, s Scope) heldGrants {
 // holds, taken from the live registry, the unrestored records and the SID
 // inventory in that order. Map iteration order is left as the maps give it, so
 // among several held grants the one reported first is not stable across runs
-// when the collisions come from a map; that was already the case when this was
-// inlined.
+// when the collisions come from a map. Called with registerMu held.
 func (m *Manager) heldGrantsExcept(name string) []heldGrants {
 	m.mu.Lock()
 	held := make([]heldGrants, 0, len(m.plugins))
