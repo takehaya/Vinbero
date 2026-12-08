@@ -29,7 +29,11 @@ func TestPluginLoadErrorCode(t *testing.T) {
 		// cilium/ebpf's own causes, which replace the errno.
 		{"bad CO-RE relocation", &ebpf.VerifierError{Cause: errors.New("bad CO-RE relocation"), Log: []string{"invalid func unknown#195896080"}}, connect.CodeInvalidArgument},
 		{"unknown kfunc", &ebpf.VerifierError{Cause: errors.New("unknown kfunc"), Log: []string{"invalid func unknown#2002000000"}}, connect.CodeInvalidArgument},
-		{"security module denial", &ebpf.VerifierError{Cause: unix.EACCES}, connect.CodeInternal},
+		{"unsupported feature", &ebpf.VerifierError{Cause: errENOTSUPP, Log: []string{"func bpf_get_func_ip#173 not supported for program type 6"}}, connect.CodeInvalidArgument},
+		// A program that passes verification leaves only the stats line.
+		{"security module denial before the verifier", &ebpf.VerifierError{Cause: unix.EACCES}, connect.CodeInternal},
+		{"security module denial of the fd", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{verifierStats}}, connect.CodeInternal},
+		{"JIT failure", &ebpf.VerifierError{Cause: errENOTSUPP, Log: []string{verifierStats}}, connect.CodeInternal},
 		{"log buffer too small", &ebpf.VerifierError{Cause: unix.ENOSPC, Log: []string{"0: (b7) r0 = 0"}}, connect.CodeInternal},
 		{"out of memory", &ebpf.VerifierError{Cause: unix.ENOMEM}, connect.CodeInternal},
 		{"no cause", &ebpf.VerifierError{}, connect.CodeInternal},
@@ -49,15 +53,18 @@ func TestPluginLoadErrorCode(t *testing.T) {
 	}
 }
 
+const verifierStats = "processed 10 insns (limit 1000000) max_states_per_insn 0 total_states 1 peak_states 1 mark_read 0"
+
 // The refusal a plugin meets in practice: a store into a shared map the
 // kernel marks BPF_F_RDONLY_PROG, which the validator lets through in warn
 // mode. The same program loads against a writable map, so the code reflects
-// the refusal and not a broken test program.
+// the refusal and not a broken test program, and its log at the level
+// cilium/ebpf retries with holds no explanation, as verifierExplained assumes.
 func TestPluginLoadErrorFromTheVerifier(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root to load BPF programs")
 	}
-	load := func(flags uint32) error {
+	load := func(flags uint32) (string, error) {
 		live, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: 8, MaxEntries: 1, Flags: flags})
 		if err != nil {
 			t.Fatal(err)
@@ -73,17 +80,23 @@ func TestPluginLoadErrorFromTheVerifier(t *testing.T) {
 		}
 		coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
 			MapReplacements: map[string]*ebpf.Map{"shared_map": live},
+			Programs:        ebpf.ProgramOptions{LogLevel: ebpf.LogLevelBranch},
 		})
-		if err == nil {
-			coll.Close()
+		if err != nil {
+			return "", err
 		}
-		return err
+		defer coll.Close()
+		return coll.Programs["plugin"].VerifierLog, nil
 	}
 
-	if err := load(0); err != nil {
+	passed, err := load(0)
+	if err != nil {
 		t.Fatalf("the program does not load against a writable map: %v", err)
 	}
-	err := load(unix.BPF_F_RDONLY_PROG)
+	if verifierExplained(strings.Split(passed, "\n")) {
+		t.Fatalf("the log of a program that passed has more than the stats line:\n%s", passed)
+	}
+	_, err = load(unix.BPF_F_RDONLY_PROG)
 	if err == nil {
 		t.Fatal("the kernel loaded a store into a BPF_F_RDONLY_PROG map")
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -234,12 +235,16 @@ func pluginLoadError(err error) *connect.Error {
 	return connect.NewError(code, fmt.Errorf("failed to load BPF program: %w", err))
 }
 
+// errENOTSUPP is the kernel's internal ENOTSUPP, which the verifier returns
+// for a feature the program's type or attach point does not offer.
+const errENOTSUPP = unix.Errno(524)
+
 // isVerifierRefusal reports whether err is the kernel refusing a program or
 // its BTF as invalid. The verifier rejects with EINVAL, with E2BIG when the
-// program is too large or too deep, and with EACCES and a log saying why; an
-// EACCES without a log is a security module denying the load. When the log
-// shows a bad CO-RE relocation or an unknown kfunc, cilium/ebpf replaces the
-// errno with its own error, so a cause that is not an errno is a refusal too.
+// program is too large or too deep, and with EACCES or ENOTSUPP and a log
+// saying why. When the log shows a bad CO-RE relocation or an unknown kfunc,
+// cilium/ebpf replaces the errno with its own error, so a cause that is not
+// an errno is a refusal too.
 func isVerifierRefusal(err error) bool {
 	var ve *ebpf.VerifierError
 	if !errors.As(err, &ve) || ve.Cause == nil {
@@ -252,8 +257,24 @@ func isVerifierRefusal(err error) bool {
 	switch errno {
 	case unix.EINVAL, unix.E2BIG:
 		return true
-	case unix.EACCES:
-		return len(ve.Log) > 0
+	case unix.EACCES, errENOTSUPP:
+		return verifierExplained(ve.Log)
+	}
+	return false
+}
+
+// verifierExplained reports whether a verifier log says why the program was
+// refused. At the level cilium/ebpf retries a failed load with, the kernel
+// rewinds the log of a program that passes verification, leaving only the
+// "processed N insns" line. An EACCES with no other line therefore comes from
+// a security module, before the verifier or when the program's fd is created,
+// and an ENOTSUPP with none from the JIT.
+func verifierExplained(log []string) bool {
+	for _, line := range log {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "processed ") {
+			return true
+		}
 	}
 	return false
 }
