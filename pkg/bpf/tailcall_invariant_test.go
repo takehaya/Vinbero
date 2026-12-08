@@ -82,6 +82,16 @@ func TestTailCallSites(t *testing.T) {
 			src:  "bpf_tail_call(ctx, &sid_endpoint_progs, action);\n",
 			want: nil,
 		},
+		{
+			name: "unterminated quote stops at newline",
+			src:  "#if 0\n#error don't\n#endif\nbpf_tail_call(ctx, &headend_l2_progs, mode);\n",
+			want: []int{4},
+		},
+		{
+			name: "two sites in one prog array",
+			src:  "bpf_tail_call(ctx, &headend_l2_progs, a);\nint x;\nbpf_tail_call((struct xdp_md *)ctx, &headend_l2_progs, b);\n",
+			want: []int{1, 3},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -204,7 +214,10 @@ func isIdentByte(c byte) bool {
 }
 
 // stripComments blanks // and /* */ comments and string/char literal bodies,
-// keeping newlines so offsets still map to the original line numbers.
+// keeping newlines so offsets still map to the original line numbers. Literal
+// blanking stops at the end of the line: a raw newline cannot appear inside a
+// literal, and an unterminated quote (for example the apostrophe in an #error
+// line) must not swallow the rest of the file and hide later tail calls.
 func stripComments(src string) string {
 	var b strings.Builder
 	b.Grow(len(src))
@@ -232,18 +245,23 @@ func stripComments(src string) string {
 			b.WriteByte(' ')
 			i++
 			for i < len(src) {
-				if src[i] == '\\' && i+1 < len(src) {
+				c := src[i]
+				if c == '\n' || c == '\r' {
+					b.WriteByte(c)
+					i++
+					break // unterminated literal: never consume the next line
+				}
+				if c == '\\' && i+1 < len(src) && src[i+1] != '\n' && src[i+1] != '\r' {
 					b.WriteString("  ")
 					i += 2
 					continue
 				}
-				c := src[i]
 				i++
 				if c == quote {
 					b.WriteByte(' ')
 					break
 				}
-				b.WriteByte(blankByte(c))
+				b.WriteByte(' ')
 			}
 		default:
 			b.WriteByte(src[i])
