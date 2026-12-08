@@ -1359,6 +1359,7 @@ context は許可された context を指すだけで entry の内容を変え�
 後から宣言した方は、input policy が無いときと同じく別 owner の宣言として拒否されます。
 入力が不完全な間、host は宣言を開かせません。
 独自 behavior はそれを 1 回だけ log に出し、event や tick のたびではなく、次の replay の完了時に宣言し直します。
+ほかの理由で拒否された composition は log に出し、次に経路が変わったときに宣言し直します。
 BGPPath は host が固定した GoBGP の packet codec（`gobgp-v4.11.0-mup-draft01/binary-v1`）で符号化します。
 SDK の `DecodeInputConfig` は codec が自分と異なる envelope を拒否するので、別の版の SDK で build した plugin は `Configure` で失敗します。
 その場合は host の Vinbero と同じ版の SDK と GoBGP の replace で plugin を build し直します。

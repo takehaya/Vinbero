@@ -221,8 +221,9 @@ func (c *Controller) matchesMetadata(r cplane.Route) bool {
 }
 
 // Pending declarations survive a refusal and are retried on ticks, including
-// when no new BGP update arrives. A BGP replay suspends headend declarations
-// across event batches and ticks until its end marker.
+// when no new BGP update arrives; declareHeadends says how a policy differs.
+// A BGP replay suspends headend declarations across event batches and ticks
+// until its end marker.
 func (c *Controller) reconcile() {
 	if c.advertisePending && !c.config.advertises() {
 		c.advertisePending = !c.optionalCleanup(c.client.ApplyAdvertise(nil))

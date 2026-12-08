@@ -47,15 +47,18 @@ difference, which is what makes a restart uneventful: a fresh instance
 comes back with no memory, the daemon replays the routes, and the same
 declaration converges on the same state.
 
-A withdrawal is matched by family, RD, masked prefix, peer and ADD-PATH ID.
-BGP withdrawals carry no behavior attributes. Several paths for one prefix
+A withdrawal is matched by family, RD, masked prefix, peer and ADD-PATH ID,
+or, when an input policy withdraws a path without prefix or RD, by its BGP
+path identity. BGP withdrawals carry no behavior attributes. Several paths for one prefix
 remain distinct until selection: this example chooses the lowest RD, then
 peer, then numeric path ID.
 
 The SDK suspends headend declarations from BGP replay start through its end,
 across batches and ticks. Empty completed snapshots still declare an empty set
-to prune stale entries. Failed declarations remain pending and retry on ticks;
-they do not need another route update to make progress.
+to prune stale entries. Without an input policy, failed declarations remain
+pending and retry on ticks; they do not need another route update to make
+progress. Under a policy they wait for the next replay or route change, as
+[Under an input policy](#under-an-input-policy) describes.
 
 ## Build
 
@@ -167,10 +170,11 @@ instance wrote stay, and the new module reconciles over them. Unregistering
 is the deliberate removal and takes the plugin's entries with it. Disabling
 allocation or advertising in the configuration declares empty sets for those
 kinds, retracting state retained from the previous instance. Failed cleanup
-commits retry on ticks. A kind whose declaration cannot begin is skipped for
-this instance, including after capability revocation. Failed puts/commits and
-missing SID notifications remain retryable. Periodic retries require `--tick-ms`;
-it defaults to disabled.
+commits retry on ticks. Without an input policy, a kind whose declaration
+cannot begin is skipped for this instance, including after capability
+revocation, and failed puts/commits and missing SID notifications remain
+retryable; the next subsection says how a policy changes this. Periodic
+retries require `--tick-ms`; it defaults to disabled.
 
 ### Under an input policy
 
@@ -295,7 +299,7 @@ own without a built-in handoff; the built-in decap drops with no grant.
 ## Notes on the code
 
 `main.go` connects the shared controller to `guest.Register`, which supplies the WASM entry points.
-Its `Configure` reads the registration with `guest.Grants()` and passes it to `customcontroller.New` with the configuration bytes.
+Its `Configure` reads the registration with `guest.Grants()` and passes it to `customcontroller.NewFromConfigure` with the configuration bytes, which are the JSON configuration or, under an input policy, the input envelope.
 In [`customcontroller`](../../go/cplane/customcontroller), `RouteView` tracks input paths and replay, and `Client` sends typed desired sets through the injected host transport.
 That package decodes the configuration with [`jsonconfig`](../../go/cplane/jsonconfig) and fills unset values from the grants in `Routing.Resolve`.
 
@@ -303,6 +307,6 @@ That package decodes the configuration with [`jsonconfig`](../../go/cplane/jsonc
 an ABI it no longer implements, rather than letting it trap on the first
 call into a function whose signature moved.
 
-The periodic callback retries failed declarations.
+Without an input policy, the periodic callback retries failed declarations.
 The WASM instance uses host logging and has no filesystem or network access.
 The host supplies BGP events and performs the declared writes.
