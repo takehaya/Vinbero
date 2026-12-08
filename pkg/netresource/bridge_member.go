@@ -65,10 +65,11 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 			e.RuntimeMembers = append(e.RuntimeMembers, member)
 		}
 	}
-	m.mu.Unlock()
 	// Persist even when nothing changed, so a retry after a failed write
 	// does not report success with the member still missing on disk.
-	if err := m.persist(); err != nil {
+	g := m.stageLocked()
+	m.mu.Unlock()
+	if err := m.waitDurable(g); err != nil {
 		return fmt.Errorf("%w after adding member %s to bridge %s: %v", ErrPersist, member, bridge, err)
 	}
 	m.logger.Info("Added bridge member", zap.String("bridge", bridge), zap.String("member", member))
@@ -108,8 +109,9 @@ func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
 			e.RuntimeMembers = slices.DeleteFunc(e.RuntimeMembers, isMember)
 		}
 	}
+	g := m.stageLocked()
 	m.mu.Unlock()
-	if err := m.persist(); err != nil {
+	if err := m.waitDurable(g); err != nil {
 		return fmt.Errorf("%w after removing member %s from bridge %s: %v", ErrPersist, member, bridge, err)
 	}
 	m.logger.Info("Removed bridge member", zap.String("bridge", bridge), zap.String("member", member))

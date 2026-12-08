@@ -31,8 +31,8 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 		if err != nil {
 			return 0, err
 		}
-		m.ensureBridgeInState(name, bdID, members, ifindex, ownerVRF)
-		if err := m.persist(); err != nil {
+		g := m.ensureBridgeInState(name, bdID, members, ifindex, ownerVRF)
+		if err := m.waitDurable(g); err != nil {
 			return 0, fmt.Errorf("persist state after adopting bridge %s: %w", name, err)
 		}
 		return ifindex, nil
@@ -45,9 +45,9 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 
 	// A fresh create cannot collide with an existing name (createBridgeNetlink
 	// would have failed on LinkAdd), so the upsert takes its append branch.
-	m.ensureBridgeInState(name, bdID, members, ifindex, ownerVRF)
+	g := m.ensureBridgeInState(name, bdID, members, ifindex, ownerVRF)
 
-	if err := m.persist(); err != nil {
+	if err := m.waitDurable(g); err != nil {
 		return 0, fmt.Errorf("persist state after creating bridge %s: %w", name, err)
 	}
 
@@ -115,9 +115,10 @@ func (m *ResourceManager) DeleteBridge(name string) error {
 		}
 	}
 	m.state.Bridges = filtered
+	g := m.stageLocked()
 	m.mu.Unlock()
 
-	if err := m.persist(); err != nil {
+	if err := m.waitDurable(g); err != nil {
 		// The kernel device is gone and the record is removed in memory; the
 		// next successful persist flushes it from disk too. Surface the error
 		// so the operator knows disk state is momentarily behind.
@@ -149,9 +150,10 @@ func (m *ResourceManager) ListBridges() []ManagedBridge {
 // members would silently weaken what Reconcile recreates after a reboot.
 // Shrinking a bridge is a detach + re-attach. The caller has already verified
 // bd_id / owner identity against the tracked entry.
-func (m *ResourceManager) ensureBridgeInState(name string, bdID uint16, members []string, ifindex uint32, ownerVRF string) {
+func (m *ResourceManager) ensureBridgeInState(name string, bdID uint16, members []string, ifindex uint32, ownerVRF string) (staged uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer func() { staged = m.stageLocked() }()
 	for i := range m.state.Bridges {
 		if m.state.Bridges[i].Name != name {
 			continue
@@ -177,6 +179,7 @@ func (m *ResourceManager) ensureBridgeInState(name string, bdID uint16, members 
 		Name: name, BdID: bdID, Members: slices.Clone(members),
 		Ifindex: ifindex, VRF: ownerVRF,
 	})
+	return
 }
 
 // createBridgeNetlink creates a bridge and enslaves members via netlink.

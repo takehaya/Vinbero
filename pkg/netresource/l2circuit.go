@@ -91,15 +91,13 @@ func (m *ResourceManager) SaveL2Circuits(circuits []ManagedL2Circuit) error {
 func (m *ResourceManager) DropL2Circuits(circuits []ManagedL2Circuit) error {
 	c := cloneL2Circuits(circuits)
 	m.mu.Lock()
-	same := reflect.DeepEqual(m.state.RuntimeL2Circuits, c)
-	m.state.RuntimeL2Circuits = c
-	m.mu.Unlock()
-	if same {
+	if reflect.DeepEqual(m.state.RuntimeL2Circuits, c) {
+		m.mu.Unlock()
 		// Nothing to write, but an earlier change may still be on its way.
 		return m.Synced()()
 	}
-	if err := m.persist(); err != nil {
-		return fmt.Errorf("persist state after updating L2 circuits: %w", err)
-	}
-	return nil
+	m.state.RuntimeL2Circuits = c
+	g := m.stageLocked()
+	m.mu.Unlock()
+	return m.waitFor(g, "updating L2 circuits")()
 }

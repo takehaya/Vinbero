@@ -155,10 +155,9 @@ func (s *VrfServer) SetLogger(lg *zap.Logger) {
 }
 
 // reconcile runs under mu, so it only records the removal of ACs gone with
-// their interface (ReconcileLater). The RPC's own save comes after it and
-// its write holds the removal; an RPC that fails without saving leaves it to
-// the next save, as a failed save of it would, and the next start removes
-// such an AC again.
+// their interface (ReconcileLater) and leaves its write to a save after it:
+// the AC RPCs' own save on success, whose write holds the removal, and
+// TrySave on the paths without one (a rollback, the policy RPC).
 func (s *VrfServer) reconcile() error {
 	_, err := s.mgr.ReconcileLater(s.resolve, s.prog)
 	return err
@@ -195,7 +194,11 @@ func (s *VrfServer) reconcileOrRollback(undo func() error) error {
 		// data plane onto it. If that also fails the in-memory and data-plane
 		// state can still diverge, so surface it alongside the original error
 		// rather than swallowing it.
-		if rerr := s.reconcile(); rerr != nil {
+		rerr := s.reconcile()
+		// No save of the RPC follows a rollback: write a removal of ACs
+		// gone with their interface the re-reconcile made.
+		s.mgr.TrySave()
+		if rerr != nil {
 			return fmt.Errorf("%w; data plane could not be reverted after rollback (state may diverge): %v", err, rerr)
 		}
 		return err
@@ -973,6 +976,9 @@ func (s *VrfServer) VrfSetPolicy(
 ) (*connect.Response[v1.VrfSetPolicyResponse], error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The policy saver writes nothing for a policy the config owns: write a
+	// removal of ACs gone with their interface the reconcile made.
+	defer s.mgr.TrySave()
 	p := req.Msg.GetPolicy()
 	action, err := parseDenyAction(p.GetDenyAction())
 	if err != nil {

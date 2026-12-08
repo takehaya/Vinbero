@@ -181,16 +181,14 @@ func saveReverting[T any](m *ResourceManager, field func(*ManagedState) *T, v T,
 func saveKeeping[T any](m *ResourceManager, field func(*ManagedState) *T, v T, what string) error {
 	m.mu.Lock()
 	p := field(m.state)
-	same := reflect.DeepEqual(*p, v)
-	*p = v
-	m.mu.Unlock()
-	if same {
+	if reflect.DeepEqual(*p, v) {
+		m.mu.Unlock()
 		// Nothing to write, but an earlier change of the record may still
 		// be on its way to disk.
 		return m.Synced()()
 	}
-	if err := m.persist(); err != nil {
-		return fmt.Errorf("persist state after updating %s: %w", what, err)
-	}
-	return nil
+	*p = v
+	g := m.stageLocked()
+	m.mu.Unlock()
+	return m.waitFor(g, "updating "+what)()
 }

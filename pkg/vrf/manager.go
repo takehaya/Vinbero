@@ -14,6 +14,7 @@ package vrf
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -145,8 +146,10 @@ type Manager struct {
 	saveMu sync.Mutex
 	// unsavedDeletes are the VRFs deleted since the last successful Save, so
 	// a retried delete can tell "already deleted, not yet saved" from an
-	// unknown name. Guarded by mu.
-	unsavedDeletes map[string]struct{}
+	// unknown name. Each is stamped from deleteSeq, so a save clears only
+	// the deletes its state held. Guarded by mu.
+	unsavedDeletes map[string]uint64
+	deleteSeq      uint64
 	// configOrigin are the VRFs the boot-time load created (the config, or a
 	// device or bridge record) rather than the API. FinishRestore drops one
 	// the config no longer declares once nothing holds it. Guarded by mu.
@@ -189,7 +192,7 @@ func NewManager() *Manager {
 		runtimeACs: make(map[runtimeACKey]struct{}),
 		logger:     zap.NewNop(),
 
-		unsavedDeletes: make(map[string]struct{}),
+		unsavedDeletes: make(map[string]uint64),
 		configOrigin:   make(map[string]struct{}),
 		goneACs:        make(map[runtimeACKey]struct{}),
 		deleting:       make(map[string]struct{}),
@@ -550,7 +553,8 @@ func (m *Manager) Delete(name string) {
 		delete(m.runtimeACs, runtimeACKey{name, ac})
 	}
 	delete(m.configOrigin, name)
-	m.unsavedDeletes[name] = struct{}{}
+	m.deleteSeq++
+	m.unsavedDeletes[name] = m.deleteSeq
 	m.dirty = true
 }
 
@@ -624,19 +628,23 @@ func (m *Manager) SaveLater() func() error {
 		m.mu.Unlock()
 		return func() error { return nil }
 	}
+	// Every delete so far is in the state recorded below, or, when nothing
+	// changed, in one recorded before.
+	deleted := maps.Clone(m.unsavedDeletes)
 	if !m.dirty {
 		m.mu.Unlock()
-		return store.Synced()
+		return m.afterSave(store.Synced(), deleted)
 	}
 	state := m.stateLocked()
-	deleted := make([]string, 0, len(m.unsavedDeletes))
-	for name := range m.unsavedDeletes {
-		deleted = append(deleted, name)
-	}
 	m.dirty = false
 	m.mu.Unlock()
+	return m.afterSave(store.StageVRFState(state), deleted)
+}
 
-	wait := store.StageVRFState(state)
+// afterSave wraps the wait for a recorded state: a failed write leaves the
+// state dirty, so the next save records it again, and a successful one
+// clears the deletes it held (a VRF deleted again since keeps its mark).
+func (m *Manager) afterSave(wait func() error, deleted map[string]uint64) func() error {
 	return func() error {
 		if err := wait(); err != nil {
 			m.mu.Lock()
@@ -645,8 +653,10 @@ func (m *Manager) SaveLater() func() error {
 			return fmt.Errorf("save vrf state: %w", err)
 		}
 		m.mu.Lock()
-		for _, name := range deleted {
-			delete(m.unsavedDeletes, name)
+		for name, seq := range deleted {
+			if m.unsavedDeletes[name] == seq {
+				delete(m.unsavedDeletes, name)
+			}
 		}
 		m.mu.Unlock()
 		return nil

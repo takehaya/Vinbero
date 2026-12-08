@@ -1767,3 +1767,84 @@ func TestVrfServer_GoneACRemovalWaitsOutsideTheLock(t *testing.T) {
 		t.Error("vb-a was not removed with its interface")
 	}
 }
+
+// lazyVrfStore writes a recorded state only when a wait asks for it, as the
+// state file's group commit does when no other caller writes.
+type lazyVrfStore struct {
+	pending *vrf.State
+	saved   []vrf.State
+}
+
+func (l *lazyVrfStore) StageVRFState(st vrf.State) func() error {
+	l.pending = &st
+	return l.flush
+}
+
+func (l *lazyVrfStore) Synced() func() error { return l.flush }
+
+func (l *lazyVrfStore) flush() error {
+	if l.pending != nil {
+		l.saved = append(l.saved, *l.pending)
+		l.pending = nil
+	}
+	return nil
+}
+
+// The removal of an AC gone with its interface that a reconcile records is
+// written by the RPCs that have no save of their own after it: the policy
+// RPC (its saver writes nothing for a policy the config owns) and an AC RPC
+// that rolls back.
+func TestVrfServer_GoneACRemovalWrittenWithoutASaveOfItsOwn(t *testing.T) {
+	ctx := context.Background()
+	for name, call := range map[string]func(s *VrfServer) error{
+		"policy": func(s *VrfServer) error {
+			_, err := s.VrfSetPolicy(ctx, connect.NewRequest(&v1.VrfSetPolicyRequest{Policy: &v1.VrfPolicy{}}))
+			return err
+		},
+		"rollback": func(s *VrfServer) error {
+			_, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{
+				Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: "vb-b"},
+			}))
+			if err == nil {
+				return errors.New("the remove did not fail")
+			}
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := newTestVrfServer()
+			store := &lazyVrfStore{}
+			s.mgr.SetStore(store)
+			present := map[string]uint32{"vb-a": 21, "vb-b": 22, "vb-c": 23}
+			flaky := 0
+			s.resolve = func(n string) (uint32, error) {
+				if n == "vb-c" && flaky > 0 {
+					flaky--
+					return 0, errors.New("netlink busy")
+				}
+				if i, ok := present[n]; ok {
+					return i, nil
+				}
+				return 0, fmt.Errorf("%w: %s", vrf.ErrInterfaceGone, n)
+			}
+			for _, ifname := range []string{"vb-a", "vb-b", "vb-c"} {
+				if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+					Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: ifname, RemoveWithInterface: true},
+				})); err != nil {
+					t.Fatal(err)
+				}
+			}
+			delete(present, "vb-a")
+			if name == "rollback" {
+				flaky = 1 // the first reconcile fails, the second drops vb-a
+			}
+			if err := call(s); err != nil {
+				t.Fatal(err)
+			}
+			last := store.saved[len(store.saved)-1].VRFs[0]
+			if slices.Contains(last.RuntimeACs, vrf.AC{Interface: "vb-a"}) {
+				t.Errorf("the removal of vb-a was not written: saved %v", last.RuntimeACs)
+			}
+		})
+	}
+}

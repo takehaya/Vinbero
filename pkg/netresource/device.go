@@ -21,24 +21,20 @@ func (m *ResourceManager) AddDeviceLater(name, mode string) func() error {
 	} else {
 		m.state.Devices = append(m.state.Devices, ManagedDevice{Name: name, Mode: mode})
 	}
+	g := m.stageLocked()
 	m.mu.Unlock()
-	wait := m.persistLater()
-	return func() error {
-		if err := wait(); err != nil {
-			return fmt.Errorf("persist state after recording device %s: %w", name, err)
-		}
-		return nil
-	}
+	return m.waitFor(g, "recording device "+name)
 }
 
 // RemoveDevices drops the named devices from the state and persists it once.
 // Names that are not recorded are ignored, and nothing is written when none
 // was.
 func (m *ResourceManager) RemoveDevices(names ...string) error {
-	if !m.dropDevices(names) {
+	g, dropped := m.dropDevices(names)
+	if !dropped {
 		return nil
 	}
-	return m.removedDevicesWait(names, m.persistLater())()
+	return m.waitFor(g, fmt.Sprintf("removing devices %v", names))()
 }
 
 // RemoveDevicesLater is RemoveDevices for a caller that lets go of its own
@@ -46,31 +42,26 @@ func (m *ResourceManager) RemoveDevices(names ...string) error {
 // wait for the changes made so far (Synced): the caller still reports a
 // state that is on disk.
 func (m *ResourceManager) RemoveDevicesLater(names ...string) func() error {
-	if !m.dropDevices(names) {
+	g, dropped := m.dropDevices(names)
+	if !dropped {
 		return m.Synced()
 	}
-	return m.removedDevicesWait(names, m.persistLater())
+	return m.waitFor(g, fmt.Sprintf("removing devices %v", names))
 }
 
 // dropDevices drops the named devices from the state and reports whether
-// any was recorded.
-func (m *ResourceManager) dropDevices(names []string) bool {
+// any was recorded, with the change's number.
+func (m *ResourceManager) dropDevices(names []string) (g uint64, dropped bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	before := len(m.state.Devices)
 	m.state.Devices = slices.DeleteFunc(m.state.Devices, func(d ManagedDevice) bool {
 		return slices.Contains(names, d.Name)
 	})
-	return len(m.state.Devices) != before
-}
-
-func (m *ResourceManager) removedDevicesWait(names []string, wait func() error) func() error {
-	return func() error {
-		if err := wait(); err != nil {
-			return fmt.Errorf("persist state after removing devices %v: %w", names, err)
-		}
-		return nil
+	if len(m.state.Devices) == before {
+		return 0, false
 	}
+	return m.stageLocked(), true
 }
 
 // ListDevices returns a copy of the recorded runtime devices.

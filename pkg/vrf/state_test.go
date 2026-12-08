@@ -597,3 +597,32 @@ func TestState_RestoreRefusesMarkOutsideRuntimeACs(t *testing.T) {
 		t.Errorf("Restore = %v, want the mark outside the runtime ACs refused", err)
 	}
 }
+
+// A save clears only the deletes its state held: a VRF recreated and deleted
+// again while the write of the first delete was on its way stays unsaved, and
+// a save that changes nothing clears the deletes the state on disk holds.
+func TestState_UnsavedDeleteClearedOnlyByASaveThatHeldIt(t *testing.T) {
+	store := &fakeStore{}
+	m := NewManager()
+	m.SetStore(store)
+	mustEnsure(t, m, "a")
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	m.Delete("a")
+	first := m.SaveLater() // recorded, its wait not yet done
+	mustEnsure(t, m, "a")
+	m.Delete("a")
+	if err := first(); err != nil {
+		t.Fatal(err)
+	}
+	if !m.UnsavedDelete("a") {
+		t.Error("the second delete counts as saved, but no state that holds it was recorded")
+	}
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if m.UnsavedDelete("a") {
+		t.Error("still unsaved after a save that held it")
+	}
+}

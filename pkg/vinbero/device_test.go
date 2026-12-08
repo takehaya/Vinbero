@@ -487,3 +487,35 @@ func TestAttachDetachDevice_Concurrent(t *testing.T) {
 		t.Errorf("state file holds %v after every detach", got)
 	}
 }
+
+// A detach of a device another detach took off answers once that detach's
+// write is on disk: the two may come at once (a retried CNI DEL), and the
+// second must not report the device gone while the file still has it.
+func TestDetachDevice_RepeatWaitsForTheFirstWrite(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("veth1")
+	v := newTestVinbero(t, ops, statePath)
+	if _, err := v.AttachDevice("veth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	v.devMu.Lock()
+	_, firstSaved, err := v.detachLocked("veth1") // the first detach, not yet waiting
+	v.devMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(ops.ifindexes, "veth1") // the pod's veth is gone too
+	if err := v.DetachDevice("veth1"); err != nil {
+		t.Fatalf("repeated detach: %v", err)
+	}
+	reloaded, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.ListDevices(); len(got) != 0 {
+		t.Errorf("the repeated detach answered with %v still on disk", got)
+	}
+	if err := firstSaved(); err != nil {
+		t.Fatal(err)
+	}
+}

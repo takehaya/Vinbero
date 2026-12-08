@@ -225,14 +225,9 @@ func (m *ResourceManager) SaveVrfObjectsLater(objs ManagedVrfObjects) func() err
 	c := objs.clone()
 	m.mu.Lock()
 	m.state.VrfObjects = c
+	g := m.stageLocked()
 	m.mu.Unlock()
-	wait := m.persistLater()
-	return func() error {
-		if err := wait(); err != nil {
-			return fmt.Errorf("persist state after updating VRF objects: %w", err)
-		}
-		return nil
-	}
+	return m.waitFor(g, "updating VRF objects")
 }
 
 // DropRuntimeVrfBindings records the VRF bindings with some dropped and
@@ -247,11 +242,9 @@ func (m *ResourceManager) DropRuntimeVrfBindings(bindings []ManagedVrfBinding) e
 	}
 	m.mu.Lock()
 	m.state.RuntimeVrfBindings = c
+	g := m.stageLocked()
 	m.mu.Unlock()
-	if err := m.persist(); err != nil {
-		return fmt.Errorf("persist state after dropping VRF bindings: %w", err)
-	}
-	return nil
+	return m.waitFor(g, "dropping VRF bindings")()
 }
 
 // RuntimeVrfBindings returns a copy of the saved VRF bindings.

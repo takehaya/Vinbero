@@ -8,17 +8,17 @@ import (
 
 // Group commit. A change to the state that keeps its record when the write
 // fails (VRF objects, devices, bridges, VRF devices, members, the Drop
-// records) is made in memory under mu and then numbered (staged). Its saver
+// records) is made in memory and numbered under mu (stageLocked). Its saver
 // waits until a write of a snapshot numbered at or above its change is
 // durable (waitDurable). One saver at a time writes, the latest snapshot of
 // the whole state, so the changes made while a write was in flight share the
 // next write and its fsyncs instead of taking one each.
 //
-// A snapshot holds every change numbered before it: the number is taken
-// after the change, outside mu, and the writer reads it under mu while it
-// marshals the state, so a snapshot numbered n holds the changes numbered up
-// to n, and the changes a later one depends on (they were made before it)
-// with them. Snapshots are written one at a time, under writeMu, in the order
+// A snapshot holds every change numbered before it: the number is taken in
+// the critical section that makes the change, and the writer reads it under
+// mu while it marshals the state, so a snapshot numbered n holds the changes
+// numbered up to n, and the changes a later one depends on (they were made
+// before it) with them. Snapshots are written one at a time, under writeMu, in the order
 // they were taken, so an older one never replaces a newer one on disk.
 //
 // The savers that put their previous record back when the write fails (VRF
@@ -48,19 +48,26 @@ type committer struct {
 	}
 }
 
-// staged numbers a change just made to the state.
-func (m *ResourceManager) stage() uint64 { return m.staged.Add(1) }
+// stageLocked numbers a change just made to the state. The caller holds mu
+// for writing, so whoever sees the change under mu sees its number too, and
+// Synced waits for it.
+func (m *ResourceManager) stageLocked() uint64 { return m.staged.Add(1) }
 
-// persist waits until a snapshot holding every change made so far is on
-// disk.
-func (m *ResourceManager) persist() error { return m.waitDurable(m.stage()) }
-
-// persistLater numbers the change just made and returns the wait for it, for
-// a caller that lets go of its own locks before waiting.
-func (m *ResourceManager) persistLater() func() error {
-	g := m.stage()
-	return func() error { return m.waitDurable(g) }
+// waitFor returns the wait for change g; its error names what the change
+// was.
+func (m *ResourceManager) waitFor(g uint64, what string) func() error {
+	return func() error {
+		if err := m.waitDurable(g); err != nil {
+			return fmt.Errorf("persist state after %s: %w", what, err)
+		}
+		return nil
+	}
 }
+
+// persist numbers the state as memory holds it and waits until it is on
+// disk, for a caller with no change of its own to number (Save, the boot's
+// Reconcile).
+func (m *ResourceManager) persist() error { return m.waitDurable(m.staged.Add(1)) }
 
 // Synced returns the wait for every change made so far, for a caller that
 // changed nothing but must not report a state that is not on disk yet.

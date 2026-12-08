@@ -367,13 +367,21 @@ func (v *Vinbero) DetachDevice(name string) error {
 // detachLocked takes the device off the data plane and drops its record in
 // memory. It returns the error of closing its links and the wait for the
 // state file; err ends the detach at once. A device that is not attached is
-// handled by detachRecordLocked, which writes under devMu (a rare retry).
+// handled by detachRecordLocked, which writes under devMu (a rare retry);
+// its wait is for the changes made so far, since the attachment may have
+// gone with a detach or the link watcher whose write is still on its way.
 // The caller holds devMu.
 func (v *Vinbero) detachLocked(name string) (closeErr error, saved func() error, err error) {
 	done := func() error { return nil }
 	a, ok := v.attached[name]
 	if !ok {
-		return nil, done, v.detachRecordLocked(name)
+		if err := v.detachRecordLocked(name); err != nil {
+			return nil, done, err
+		}
+		if v.resMgr != nil {
+			done = v.resMgr.Synced()
+		}
+		return nil, done, nil
 	}
 	if a.Config {
 		return nil, done, fmt.Errorf("%w: %s (remove it from the config file and restart)", ErrConfigDevice, name)
