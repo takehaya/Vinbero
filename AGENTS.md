@@ -48,6 +48,7 @@ Regenerate and commit generated outputs locally whenever their inputs change:
 
 - **BPF static invariants** (`pkg/bpf/tailcall_invariant_test.go`):
   - `bpf_tail_call(..., &headend_l2_progs, ...)` must appear at only one lexical site (`src/dispatch/l2_headend.c`).
+  - `bpf_tail_call(..., &service_return_progs, ...)` must appear at only one lexical site (`src/dispatch/service_return.c`).
   - Bare `bpf_redirect(...)` in XDP paths must go through the redirect helper (`tc_do_single_pe_encap_impl` in `src/l2vpn/tc_bum.h` is the sole TC exception).
 - **WASM parity tests (`-race`)**: CI (`.github/workflows/test.yaml`) runs `VINBERO_CPLANE_PARITY=1` **with `-race`** and `-timeout 35m` across `./pkg/cplane/...` (`Unit Test` job), and runs `./sdk/go/cplaneharness` under `-race -timeout 35m` in its own parallel job (`Unit Test (cplane harness)`) because `wazero`'s compiler under `-race` exceeds Go's default 10m timeout. Keep `-race` enabled when verifying `pkg/cplane` or `sdk/go/cplaneharness`:
   - Fast iteration: `VINBERO_CPLANE_PARITY=1 go test -race -run '<TestPattern>' ./pkg/cplane/...`
