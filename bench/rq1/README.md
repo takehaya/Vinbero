@@ -231,9 +231,12 @@ before atomically publishing a future Unix nanosecond timestamp in `start-at`.
 `-duration` (at most 300 s and 3,000,000 slots); `-rate 0` without a burst
 moves only the sentinel. `-burst N` offers N updates at once instead; the MUP
 burst profile keeps the sentinel active for three seconds, the VPNv4 one for
-`-duration`. Waits shorter than 2 ms spin on the clock, because Go timers
-overshoot by about a millisecond, which would skip slots at the higher rates;
-give the generator its own CPU. A slot that is already past when the generator
+`-duration`. Waits shorter than 3 ms spin on the clock and longer ones wake
+3 ms early, because a Go timer can wake more than a millisecond late, which
+would skip slots at the higher rates; give the generator its own CPU. The
+ladder runs it with `GOGC=off GOMEMLIMIT=4GiB`, because a collection stalled
+its CPU past a slot (it grows to about 700 MB in 30 s at 3,000/s and 2.4 GB
+at 10,000/s). A slot that is already past when the generator
 reaches it is recorded as skipped and is not replayed as a catch-up burst:
 skipped slots mean the generator could not keep up, and `expected.json`
 counts them.

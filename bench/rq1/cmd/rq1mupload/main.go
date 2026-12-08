@@ -209,9 +209,12 @@ func slot(start time.Time, index, rate int, duration time.Duration, now time.Tim
 }
 
 // spinBelow is the remaining wait under which waitUntil stops sleeping and
-// polls the clock. Go timers overshoot by about a millisecond, which is
-// several slots at the higher rates.
-const spinBelow = 2 * time.Millisecond
+// polls the clock. A Go timer can wake more than a millisecond late (the
+// runtime sleeps in epoll with millisecond timeouts, then the thread has to
+// be woken and scheduled), so waitUntil sets its timer a full spinBelow
+// early: with half of it as the margin, a late wake at the start of the load
+// missed the first slots of a 3,000/s ladder step.
+const spinBelow = 3 * time.Millisecond
 
 func waitUntil(ctx context.Context, at time.Time) error {
 	for {
@@ -223,7 +226,7 @@ func waitUntil(ctx context.Context, at time.Time) error {
 			runtime.Gosched() // let the speaker's goroutines run on this CPU
 			continue
 		}
-		timer := time.NewTimer(d - spinBelow/2)
+		timer := time.NewTimer(d - spinBelow)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
