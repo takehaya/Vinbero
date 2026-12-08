@@ -199,7 +199,7 @@ func TestMalformedStatusStillCompletesReplay(t *testing.T) {
 
 func TestEmptySuccessfulStatusResetsFailures(t *testing.T) {
 	m := &Manager{logger: zap.NewNop()}
-	p := &plugin{counters: newCounters()}
+	p := &plugin{counters: newCounters(), replayed: true}
 	w := &worker{
 		logger:   zap.NewNop(),
 		handler:  func(context.Context, []byte) ([]byte, error) { return nil, nil },
@@ -212,6 +212,36 @@ func TestEmptySuccessfulStatusResetsFailures(t *testing.T) {
 		if p.restarts != 0 {
 			t.Fatalf("successful empty status left restart counter=%d", p.restarts)
 		}
+	}
+}
+
+// Until its replay has been published, a batch the instance handles is
+// part of that replay and does not show the plugin has recovered.
+func TestDeliveryDuringTheReplayKeepsFailures(t *testing.T) {
+	m := &Manager{logger: zap.NewNop()}
+	p := &plugin{counters: newCounters(), restarts: 3}
+	m.delivered(p, &v1.PluginEventStatus{})
+	if p.restarts != 3 {
+		t.Fatalf("a delivery during the replay reset the restart counter to %d", p.restarts)
+	}
+	p.replayed = true
+	m.delivered(p, &v1.PluginEventStatus{})
+	if p.restarts != 0 {
+		t.Fatalf("a delivery after the replay left the restart counter at %d", p.restarts)
+	}
+}
+
+// A plugin that only ticks never gets a delivery; its successful ticks
+// after the replay show it working, so its rare failures do not add up.
+func TestSuccessfulTickAfterTheReplayResetsFailures(t *testing.T) {
+	m := &Manager{logger: zap.NewNop()}
+	p := &plugin{counters: newCounters(), inst: fakeInstance{}, restarts: 3}
+	if err := m.tick(p); err != nil || p.restarts != 3 {
+		t.Fatalf("a tick during the replay: err=%v restarts=%d, want 3", err, p.restarts)
+	}
+	p.replayed = true
+	if err := m.tick(p); err != nil || p.restarts != 0 {
+		t.Fatalf("a tick after the replay: err=%v restarts=%d, want 0", err, p.restarts)
 	}
 }
 

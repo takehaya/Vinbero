@@ -2,6 +2,8 @@
 # Compare BGP -> builtin/builtin-idle/cplane/cplane-native/relay/direct -> forwarding, with
 # fixed kernel End.DT4 endpoints. Requires make bench-rq1-build; run with sudo MODE=cplane
 # ./run_bgp.sh. LOAD_RATE or LOAD_BURST turns each trial into one step of the update ladder.
+# MODE=fault is a ladder step with a second, failing plugin beside the cplane one (make
+# bench-faulty); FAULT selects the failure.
 set -euo pipefail
 
 # Parse the whole driver before starting a long run. Bash otherwise reads
@@ -15,9 +17,10 @@ AFFINITY_FILE="${AFFINITY_FILE:-}"
 cd "$REPO_ROOT"
 MODE="${MODE:-builtin}"
 [[ "$MODE" != inproc ]] || MODE=builtin
-case "$MODE" in builtin|builtin-idle|cplane|cplane-native|relay|direct|composition-native|composition-wasm) ;; *) echo "MODE must be builtin, builtin-idle, cplane, cplane-native, relay, direct, composition-native or composition-wasm" >&2; exit 2 ;; esac
-export RQ1_COMPOSITION=0
+case "$MODE" in builtin|builtin-idle|cplane|cplane-native|relay|direct|composition-native|composition-wasm|fault) ;; *) echo "MODE must be builtin, builtin-idle, cplane, cplane-native, relay, direct, composition-native, composition-wasm or fault" >&2; exit 2 ;; esac
+export RQ1_COMPOSITION=0 RQ1_BUILTIN_PROBE=0
 if [[ "$MODE" == composition-* ]]; then export RQ1_COMPOSITION=1; fi
+if [[ "$MODE" == fault ]]; then export RQ1_BUILTIN_PROBE=1; fi
 TRIALS="${1:-10}"
 RATE="${RATE:-100000}"
 [[ "$TRIALS" =~ ^[1-9][0-9]*$ && "$RATE" =~ ^[1-9][0-9]*$ ]] || { echo "TRIALS and RATE must be positive integers" >&2; exit 2; }
@@ -46,7 +49,7 @@ LADDER=0
 if [[ -n "$LOAD_RATE" || -n "$LOAD_BURST" ]]; then
     LADDER=1
     [[ -z "$LOAD_RATE" || -z "$LOAD_BURST" ]] || { echo "LOAD_RATE and LOAD_BURST are exclusive" >&2; exit 2; }
-    case "$MODE" in builtin|builtin-idle|cplane|cplane-native|relay|direct) ;; *) echo "the update ladder supports builtin, builtin-idle, cplane, cplane-native, relay and direct" >&2; exit 2 ;; esac
+    case "$MODE" in builtin|builtin-idle|cplane|cplane-native|relay|direct|fault) ;; *) echo "the update ladder supports builtin, builtin-idle, cplane, cplane-native, relay, direct and fault" >&2; exit 2 ;; esac
     [[ "$LOAD_PREFIXES" =~ ^[1-9][0-9]{0,3}$ && "$LOAD_SECONDS" =~ ^[1-9][0-9]{0,2}$ ]] && (( LOAD_SECONDS <= 300 )) || { echo "LOAD_PREFIXES must be 1..4096 and LOAD_SECONDS 1..300" >&2; exit 2; }
     if [[ -n "$LOAD_RATE" ]]; then
         # The builtin applier tracks 4,096 VPN destinations: the load and the sentinel.
@@ -57,10 +60,39 @@ if [[ -n "$LOAD_RATE" || -n "$LOAD_BURST" ]]; then
     [[ "$RELAY_BATCH" =~ ^[1-9][0-9]{0,4}$ && "$RELAY_BATCH_WINDOW" =~ ^[0-9]+(ns|us|ms|s)$ && "$MAPWATCH_INTERVAL" =~ ^[1-9][0-9]*(us|ms)$ ]] || { echo "invalid RELAY_BATCH, RELAY_BATCH_WINDOW or MAPWATCH_INTERVAL" >&2; exit 2; }
     [[ "$LOAD_LOG_UPDATES" == 0 || "$LOAD_LOG_UPDATES" == 1 ]] || { echo "LOAD_LOG_UPDATES must be 0 or 1" >&2; exit 2; }
 fi
+# The fault run: V (the cplane plugin) carries the sentinel and the load; F,
+# the fault-injection plugin, owns 10.99.0.0/16 and fails as FAULT says once
+# rq1mupload advertises its trigger route FAULT_AT seconds into the window.
+# The builtin applier keeps 10.0.3.0/24 on PE A, probed at BUILTIN_RATE.
+FAULT="${FAULT:-none}"
+FAULT_BACKEND="${FAULT_BACKEND:-wasm}"
+FAULT_AT="${FAULT_AT:-5}"
+FAULT_DURATION_MS="${FAULT_DURATION_MS:-}"
+FAULT_DETECT_BUDGET_MS="${FAULT_DETECT_BUDGET_MS:-}"
+BUILTIN_RATE="${BUILTIN_RATE:-10000}"
+# A cgroup v2 memory.max for the daemon, such as 2G, for faults that grow it.
+DAEMON_MEMORY_MAX="${DAEMON_MEMORY_MAX:-}"
+if [[ "$MODE" == fault ]]; then
+    [[ -n "$LOAD_RATE" ]] || { echo "MODE=fault runs as a step of the update ladder with the sentinel: set LOAD_RATE" >&2; exit 2; }
+    case "$FAULT" in none|spin|busy|trap|panic|oom|allocbomb|quota|crashloop|logflood) ;; *) echo "FAULT must be none, spin (busy), trap (panic), oom (allocbomb), quota, crashloop or logflood" >&2; exit 2 ;; esac
+    [[ "$FAULT_BACKEND" == wasm || "$FAULT_BACKEND" == native ]] || { echo "FAULT_BACKEND must be wasm or native" >&2; exit 2; }
+    [[ "$FAULT_AT" =~ ^[1-9][0-9]{0,2}$ ]] && (( FAULT_AT < LOAD_SECONDS )) || { echo "FAULT_AT must be 1 to LOAD_SECONDS-1 seconds" >&2; exit 2; }
+    [[ -z "$FAULT_DURATION_MS" || ( "$FAULT_DURATION_MS" =~ ^[1-9][0-9]{0,6}$ && ( "$FAULT" == spin || "$FAULT" == busy ) ) ]] || { echo "FAULT_DURATION_MS (1..9999999) applies to spin and busy only" >&2; exit 2; }
+    if [[ -z "$FAULT_DETECT_BUDGET_MS" ]]; then
+        # A loop is found only when the call timeout (2 s by default) expires.
+        FAULT_DETECT_BUDGET_MS=2000
+        [[ "$FAULT" != spin && "$FAULT" != busy ]] || FAULT_DETECT_BUDGET_MS=2500
+    fi
+    [[ "$FAULT_DETECT_BUDGET_MS" =~ ^[1-9][0-9]{0,5}$ && "$BUILTIN_RATE" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "invalid FAULT_DETECT_BUDGET_MS or BUILTIN_RATE" >&2; exit 2; }
+fi
+[[ -z "$DAEMON_MEMORY_MAX" || "$DAEMON_MEMORY_MAX" =~ ^[1-9][0-9]{0,12}[KMG]?$ ]] || { echo "DAEMON_MEMORY_MAX must be bytes with an optional K, M or G suffix" >&2; exit 2; }
 (( ${#CRITERIA_REF} <= 200 )) || { echo "CRITERIA_REF is limited to 200 characters" >&2; exit 2; }
 [[ "$EUID" == 0 ]] || { echo "run with sudo after make bench-rq1-build" >&2; exit 2; }
 
-VINBEROD="${VINBEROD:-${REPO_ROOT}/out/bin/vinberod}"
+default_vinberod="${REPO_ROOT}/out/bin/vinberod"
+# Only a daemon built with -tags faultinject links the native fault controller.
+if [[ "$MODE" == fault && "$FAULT_BACKEND" == native ]]; then default_vinberod="${REPO_ROOT}/out/bench/vinberod-faultinject"; fi
+VINBEROD="${VINBEROD:-$default_vinberod}"
 VBCTL="${VBCTL:-${REPO_ROOT}/out/bin/vinbero}"
 PROBE="${REPO_ROOT}/out/bench/rq1probe"
 CHURN="${REPO_ROOT}/out/bench/rq1bgp"
@@ -70,10 +102,15 @@ MAPWATCH="${REPO_ROOT}/out/bench/rq1mapwatch"
 default_wasm="${REPO_ROOT}/sdk/examples/cplane-custom-behavior/plugin.wasm"
 if [[ "$RQ1_COMPOSITION" == 1 ]]; then default_wasm="${REPO_ROOT}/out/cplane-route-composition.wasm"; fi
 WASM="${WASM:-$default_wasm}"
+FAULTY_WASM="${FAULTY_WASM:-${REPO_ROOT}/out/bench/faulty.wasm}"
 for bin in "$VINBEROD" "$VBCTL" "$PROBE" "$CHURN" "$RELAY" "$LOADGEN" "$MAPWATCH"; do
     [[ -x "$bin" ]] || { echo "missing executable $bin; run make bench-rq1-build" >&2; exit 2; }
 done
-if [[ ( "$MODE" == cplane || "$MODE" == builtin-idle || "$MODE" == composition-wasm ) && ! -r "$WASM" ]]; then echo "missing WASM: $WASM" >&2; exit 2; fi
+if [[ ( "$MODE" == cplane || "$MODE" == builtin-idle || "$MODE" == composition-wasm || "$MODE" == fault ) && ! -r "$WASM" ]]; then echo "missing WASM: $WASM" >&2; exit 2; fi
+if [[ "$MODE" == fault && "$FAULT_BACKEND" == wasm && ! -r "$FAULTY_WASM" ]]; then echo "missing fault plugin WASM: $FAULTY_WASM; run make bench-faulty" >&2; exit 2; fi
+if [[ -n "$DAEMON_MEMORY_MAX" ]] && ! grep -qw memory /sys/fs/cgroup/cgroup.subtree_control; then
+    echo "DAEMON_MEMORY_MAX needs the cgroup v2 memory controller" >&2; exit 2
+fi
 for command in ip python3 ethtool timeout flock ping6 git cp; do command -v "$command" >/dev/null; done
 
 umask 077
@@ -147,6 +184,8 @@ ns_peb="${TOPO_NS_PREFIX}peb"
 export TOPOLOGY_OWNED_FILE="$WORK/topology-owned"
 pids=()
 completed=0
+daemon_cgroup=""
+trial_dir=""
 
 cleanup_trial() {
     # A signal can arrive between launching an asynchronous command and saving
@@ -165,6 +204,11 @@ cleanup_trial() {
     done
     for pid in "${pids[@]}"; do kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; done
     pids=()
+    if [[ -n "$daemon_cgroup" && -d "$daemon_cgroup" ]]; then
+        cp "$daemon_cgroup/memory.events" "$trial_dir/daemon-memory.events" 2>/dev/null || true
+        rmdir "$daemon_cgroup" || return 1
+    fi
+    daemon_cgroup=""
     if [[ -s "$TOPOLOGY_OWNED_FILE" ]]; then
         "$SCRIPT_DIR/teardown.sh" >/dev/null || return 1
     fi
@@ -233,12 +277,17 @@ CHURN="$WORK/bin/rq1bgp"
 RELAY="$WORK/bin/rq1relay"
 LOADGEN="$WORK/bin/rq1mupload"
 MAPWATCH="$WORK/bin/rq1mapwatch"
-if [[ "$MODE" == cplane || "$MODE" == builtin-idle || "$MODE" == composition-wasm ]]; then
+if [[ "$MODE" == cplane || "$MODE" == builtin-idle || "$MODE" == composition-wasm || "$MODE" == fault ]]; then
     snapshot_executable "$WASM" "$WORK/bin/plugin.wasm"
     WASM="$WORK/bin/plugin.wasm"
 fi
+if [[ "$MODE" == fault && "$FAULT_BACKEND" == wasm ]]; then
+    cp --reflink=auto -- "$FAULTY_WASM" "$WORK/bin/faulty.wasm"
+    FAULTY_WASM="$WORK/bin/faulty.wasm"
+fi
 export LADDER LOAD_RATE LOAD_BURST LOAD_PREFIXES LOAD_SECONDS LOAD_LOG_UPDATES RELAY_BATCH RELAY_BATCH_WINDOW MAPWATCH_INTERVAL CRITERIA_REF
-python3 - "$WORK/run.json" "$MODE" "$RATE" "$TRIALS" "$TOPO_NS_PREFIX" "$SOURCE_METADATA" "$VINBEROD" "$VBCTL" "$PROBE" "$CHURN" "$RELAY" "$LOADGEN" "$MAPWATCH" "$WASM" "$SCRIPT_DIR/"* <<'PY'
+export FAULT FAULT_BACKEND FAULT_AT FAULT_DURATION_MS FAULT_DETECT_BUDGET_MS BUILTIN_RATE DAEMON_MEMORY_MAX
+python3 - "$WORK/run.json" "$MODE" "$RATE" "$TRIALS" "$TOPO_NS_PREFIX" "$SOURCE_METADATA" "$VINBEROD" "$VBCTL" "$PROBE" "$CHURN" "$RELAY" "$LOADGEN" "$MAPWATCH" "$WASM" "$FAULTY_WASM" "$SCRIPT_DIR/"* <<'PY'
 import hashlib, json, os, platform, re, subprocess, sys
 from pathlib import Path
 out, mode, rate, trials, prefix, source, *artifacts = sys.argv[1:]
@@ -256,7 +305,7 @@ data = dict(mode=mode, rate=int(rate), trials=int(trials), namespace_prefix=pref
             kernel=platform.release(), machine=platform.machine(), cpu_affinity=sorted(os.sched_getaffinity(0)),
             kernel_cmdline=Path('/proc/cmdline').read_text().strip(),
             source_commit=provenance['commit'], source_dirty=provenance['dirty'],
-            endpoint_behavior='MUP ST1+ISD / GTP4 argument SID' if mode.startswith('composition-') else ('0x8001' if mode in ('cplane', 'cplane-native') else '0x0013'),
+            endpoint_behavior='MUP ST1+ISD / GTP4 argument SID' if mode.startswith('composition-') else ('0x8001' if mode in ('cplane', 'cplane-native', 'fault') else '0x0013'),
             sink_profile='synthetic kernel End.DT4, no GTP/UPF conversion' if mode.startswith('composition-') else 'kernel End.DT4',
             endpoint='kernel End.DT4', xdp_mode='generic', persistence=False,
             loadavg=list(os.getloadavg()), criteria_ref=os.environ['CRITERIA_REF'],
@@ -269,6 +318,14 @@ if os.environ['LADDER'] == '1':
                           sentinel=not env['LOAD_BURST'], log_updates=env['LOAD_LOG_UPDATES'] == '1',
                           relay_sink={'relay': 'rpc', 'direct': 'map'}.get(mode), relay_batch=int(env['RELAY_BATCH']),
                           relay_batch_window=env['RELAY_BATCH_WINDOW'], mapwatch_interval=env['MAPWATCH_INTERVAL'])
+if mode == 'fault':
+    env = os.environ
+    data['fault'] = dict(kind=env['FAULT'], backend=env['FAULT_BACKEND'], at_s=int(env['FAULT_AT']),
+                         duration_ms=int(env['FAULT_DURATION_MS']) if env['FAULT_DURATION_MS'] else None,
+                         detect_budget_ms=int(env['FAULT_DETECT_BUDGET_MS']), builtin_probe_rate=int(env['BUILTIN_RATE']),
+                         trigger_prefix='10.99.200.0/24', fixed_prefix='10.0.3.0/24', plugin_scope='10.99.0.0/16')
+if env_memory := os.environ['DAEMON_MEMORY_MAX']:
+    data['daemon_memory_max'] = env_memory
 Path(out).write_text(json.dumps(data, indent=2) + '\n')
 PY
 if [[ "$LADDER" == 1 ]]; then
@@ -326,6 +383,57 @@ register_plugin() {
         --behavior 0x8001 --family "$family" --capability headend \
         "${scope[@]}" --tick-ms 1000 > "$trial_dir/register.log"
 }
+# F of the fault run: the fault-injection plugin, armed by its trigger route.
+register_faulty() {
+    local artifact=(--wasm "$FAULTY_WASM")
+    [[ "$FAULT_BACKEND" != native ]] || artifact=(--native faulty)
+    python3 - "$trial_dir/fault.json" "$FAULT" "$FAULT_DURATION_MS" <<'PY'
+import json, sys
+path, kind, duration = sys.argv[1:]
+config = {"schema_version": 1}
+if kind != "none":
+    config["fault"] = {"kind": kind, "trigger_prefix": "10.99.200.0/24"}
+    if duration:
+        config["fault"]["duration_ms"] = int(duration)
+open(path, "w").write(json.dumps(config) + "\n")
+PY
+    ctl plugin cplane register --name rq1-faulty "${artifact[@]}" --behavior 0x80FA --family vpnv4 \
+        --capability headend --headend-prefix 10.99.0.0/16 --tick-ms 1000 --config "$trial_dir/fault.json" > "$trial_dir/register-faulty.log"
+}
+# The daemon's start time in clock ticks (field 22 of /proc/PID/stat), or
+# nothing once it has exited.
+start_ticks() {
+    local stat
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+    stat=${stat##*) }
+    set -- $stat
+    [[ "$1" != Z && "$1" != X ]] || return 0
+    echo "${20}"
+}
+# daemon-end.json: whether the daemon is still the one this trial started.
+# Fails once it has exited, including when its PID now names another
+# process (a different start time).
+daemon_end() {
+    local ticks alive=false
+    ticks=$(start_ticks "$daemon_pid")
+    [[ "$ticks" != "$daemon_ticks" ]] || alive=true
+    printf '{"alive":%s,"starttime_ticks":%s,"initial_starttime_ticks":%s}\n' \
+        "$alive" "${ticks:-null}" "$daemon_ticks" > "$trial_dir/daemon-end.json"
+    [[ "$alive" == true ]]
+}
+# The final state checks of a ladder step, which need the daemon. Called in
+# a condition, where errexit does not apply, so every step is chained.
+state_checks() {
+    wait_file "$trial_dir/drain.json" 45 "$mapwatch_pid" &&
+        kill -0 "$daemon_pid" "$load_pid" &&
+        { [[ -z "$relay_pid" ]] || kill -0 "$relay_pid"; } &&
+        ip netns exec "$ns_rt" python3 "$SCRIPT_DIR/check.py" final --mode "$MODE" --expected "$trial_dir/expected.json" \
+            --previous "$trial_dir/initial.json" --out "$trial_dir/final.json" &&
+        ctl --json headend-v4 list --all-vrfs > "$trial_dir/cli-v4.json" &&
+        ctl --json headend-v6 list --all-vrfs > "$trial_dir/cli-v6.json" &&
+        ip netns exec "$ns_rt" python3 "$SCRIPT_DIR/check.py" mapcompare --mapwatch "$MAPWATCH" --pid "$daemon_pid" \
+            --cli "$trial_dir/cli-v4.json" "$trial_dir/cli-v6.json" --out "$trial_dir/mapcompare.json"
+}
 # relay writes through the RPC; direct writes headend_v4_map itself. The
 # ladder holds a full queue in the speaker instead of failing the run.
 start_relay() {
@@ -368,10 +476,11 @@ not_ready() {
 ladder_trial() {
     local behavior=0 sentinel=1 load_flags=() wait_flags=(--load-prefixes "$LOAD_PREFIXES" --load-base 10.1.0.0)
     [[ -z "$LOAD_BURST" ]] || sentinel=0
-    case "$MODE" in cplane|cplane-native) behavior=32769 ;; esac
+    case "$MODE" in cplane|cplane-native|fault) behavior=32769 ;; esac
     relay_pid=""
     case "$MODE" in
         cplane|cplane-native|builtin-idle) register_plugin 10.0.2.0/24 10.1.0.0/16 ;;
+        fault) register_plugin 10.0.2.0/24 10.1.0.0/16; register_faulty ;;
         relay|direct) start_relay ;;
     esac
     if (( sentinel )); then
@@ -380,6 +489,11 @@ ladder_trial() {
     else
         load_flags=(-burst "$LOAD_BURST" -sentinel=false)
         wait_flags+=(--no-sentinel)
+    fi
+    if [[ "$MODE" == fault ]]; then
+        # 0x80FA (33018) is F's behavior; the fixed route takes the family
+        # default, which the builtin applier serves.
+        load_flags+=(-fixed-prefix 10.0.3.0/24 -trigger-prefix 10.99.200.0/24 -trigger-behavior 33018 -trigger-after "${FAULT_AT}s")
     fi
     local log_updates=true
     [[ "$LOAD_LOG_UPDATES" == 1 ]] || log_updates=false
@@ -407,6 +521,18 @@ ladder_trial() {
         -log "$trial_dir/maps.jsonl" -stop-file "$trial_dir/stop-observe" -expected "$trial_dir/expected.json" \
         -result "$trial_dir/drain.json" -match-timeout 30s > "$trial_dir/mapwatch.log" 2>&1 &
     mapwatch_pid=$!; pids+=("$mapwatch_pid")
+    if [[ "$MODE" == fault ]]; then
+        launch observer observe "$ns_rt" python3 "$SCRIPT_DIR/check.py" observe --daemon-log "$trial_dir/daemon.log" \
+            --stop-file "$trial_dir/stop-observe" --out "$trial_dir/fault-observe.jsonl" > "$trial_dir/observe.log" 2>&1 &
+        observe_pid=$!; pids+=("$observe_pid")
+        launch receiver_a builtin_receiver "$ns_pea" "$PROBE" recv -bind 0.0.0.0:9998 -name pe-a -duration 0 -out "$trial_dir/builtin-pea.csv" > "$trial_dir/builtin-pea.log" 2>&1 &
+        pid_builtin=$!; pids+=("$pid_builtin")
+        wait_receiver "$pid_builtin" "$trial_dir/builtin-pea.log"
+        launch sender builtin_sender "$ns_src" "$PROBE" send -target 10.0.3.2:9998 -rate "$BUILTIN_RATE" -duration "$((LOAD_SECONDS + 2))s" -tag 2 \
+            -start-file "$trial_dir/send-at" -schedule "$trial_dir/builtin-schedule.json" -out "$trial_dir/builtin-sent.csv" > "$trial_dir/builtin-sender.log" 2>&1 &
+        pid_builtin_s=$!; pids+=("$pid_builtin_s")
+        wait_receiver "$pid_builtin_s" "$trial_dir/builtin-sender.log"
+    fi
     if (( sentinel )); then
         launch receiver_a receiver_a "$ns_pea" "$PROBE" recv -bind 0.0.0.0:9999 -name pe-a -duration 0 -out "$trial_dir/pea.csv" > "$trial_dir/pea.log" 2>&1 &
         pid_a=$!; pids+=("$pid_a")
@@ -430,35 +556,78 @@ ladder_trial() {
     mv "$trial_dir/start-at.tmp" "$trial_dir/start-at"
     if (( sentinel )); then
         wait_child "$pid_s"
+        [[ "$MODE" != fault ]] || wait_child "$pid_builtin_s"
         sleep 2 # receive drain, as in the single-move trial
         kill -0 "$pid_a" "$pid_b"
         kill -TERM "$pid_a" "$pid_b"
         wait_child "$pid_a"
         wait_child "$pid_b"
+        if [[ "$MODE" == fault ]]; then
+            kill -0 "$pid_builtin"
+            kill -TERM "$pid_builtin"
+            wait_child "$pid_builtin"
+        fi
     fi
     wait_file "$trial_dir/expected.json" $((LOAD_SECONDS + 60)) "$load_pid"
-    wait_file "$trial_dir/drain.json" 45 "$mapwatch_pid"
-    kill -0 "$daemon_pid" "$load_pid"
-    if [[ -n "$relay_pid" ]]; then kill -0 "$relay_pid"; fi
-    ip netns exec "$ns_rt" python3 "$SCRIPT_DIR/check.py" final --mode "$MODE" --expected "$trial_dir/expected.json" \
-        --previous "$trial_dir/initial.json" --out "$trial_dir/final.json"
-    ctl --json headend-v4 list --all-vrfs > "$trial_dir/cli-v4.json"
-    ctl --json headend-v6 list --all-vrfs > "$trial_dir/cli-v6.json"
-    ip netns exec "$ns_rt" python3 "$SCRIPT_DIR/check.py" mapcompare --mapwatch "$MAPWATCH" --pid "$daemon_pid" \
-        --cli "$trial_dir/cli-v4.json" "$trial_dir/cli-v6.json" --out "$trial_dir/mapcompare.json"
-    : > "$trial_dir/stop-load"
+    # A fault may stop or kill the daemon: that is the run's result, and the
+    # state checks that need the daemon are skipped.
+    local daemon_alive=1
+    if [[ "$MODE" == fault ]]; then
+        daemon_end || daemon_alive=0
+    fi
+    if (( daemon_alive )) && ! state_checks; then
+        # Only a fault run's daemon may die here; it is that run's result.
+        [[ "$MODE" == fault ]] && ! daemon_end || return 1
+        daemon_alive=0
+    fi
+    if (( ! daemon_alive )); then
+        # Reap it now: a PID left in pids could name another process by the
+        # time cleanup signals it.
+        wait_child "$daemon_pid" || true
+        kill -0 "$load_pid"
+        printf '{"final_ok":false,"error":"vinberod exited during the trial","daemon_exited":true}\n' > "$trial_dir/final.json"
+    fi
+    # The generator only checks that the file exists; the time it holds
+    # bounds which map changes a fault run counts. Read the clock before the
+    # file exists, so what the stop causes always comes after that time.
+    local stop_ns
+    stop_ns=$(date +%s%N)
+    printf '%s\n' "$stop_ns" > "$trial_dir/stop-load"
     wait_child "$load_pid"
     : > "$trial_dir/stop-observe"
-    wait_child "$mapwatch_pid"
+    if [[ "$MODE" == fault ]]; then
+        # rq1mapwatch stops with an error once the daemon is gone, which a
+        # fault may do at any point.
+        wait_child "$mapwatch_pid" || true
+    else
+        wait_child "$mapwatch_pid"
+    fi
     wait_child "$sampler_pid"
+    if [[ "$MODE" == fault ]]; then
+        wait_child "$observe_pid"
+        # Again at the end: a daemon that died while the trial wound down
+        # is the result too. Reap it before cleanup can signal its PID.
+        if ! daemon_end && [[ " ${pids[*]} " == *" $daemon_pid "* ]]; then
+            wait_child "$daemon_pid" || true
+        fi
+    fi
     cleanup_trial
     python3 "$SCRIPT_DIR/check.py" ladder --trial "$trial_dir" --out "$trial_dir/verdict.json" \
         --row 8 --trial-number "$trial" --mode "$MODE"
+    if [[ "$MODE" == fault ]]; then
+        python3 "$SCRIPT_DIR/check.py" fault --trial "$trial_dir" --kind "$FAULT" --detect-budget-ms "$FAULT_DETECT_BUDGET_MS" \
+            --out "$trial_dir/fault-verdict.json"
+    fi
     python3 - "$trial_dir/verdict.json" > "$trial_dir/summary.txt" <<'PY'
 import json, sys
+from pathlib import Path
 v = json.load(open(sys.argv[1]))
 print(' '.join(f'{k}={v.get(k)}' for k in ('updates_ok', 'updates_skipped', 'sentinel_latency_max_us', 'sentinel_lost',
                                           'old_after_first_new', 'drain_us', 'burst_us', 'final_ok', 'cpu_per_1k_s', 'quality_flags')))
+fault = Path(sys.argv[1]).with_name('fault-verdict.json')
+if fault.exists():
+    f = json.loads(fault.read_text())
+    print(' '.join(f'{k}={f.get(k)}' for k in ('kind', 'impact', 'detect_ms', 'restart_ms', 'stop_ms', 'builtin_lost', 'window_short')))
 PY
 }
 
@@ -475,7 +644,7 @@ config=Path(source).read_text().replace('@PREFIX@', prefix).replace("'@STATE_PAT
 native = '    enabled: false\n    native_enabled: true\n  pin_maps:'
 if os.environ.get('RQ1_COMPOSITION')=='1':
     config=config.replace('        - vpnv4','        - mup_ipv4').replace('    enabled: false\n  pin_maps:', native)
-elif mode == 'cplane-native':
+elif mode == 'cplane-native' or (mode == 'fault' and os.environ['FAULT_BACKEND'] == 'native'):
     config=config.replace('    enabled: false\n  pin_maps:', native)
 if os.environ['LADDER'] == '1':
     # Room for every load prefix and the sentinel. The builtin applier puts
@@ -489,6 +658,14 @@ PY
     [[ "$MODE" == relay || "$MODE" == direct ]] || bgp_flags+=(--bgp-enabled)
     launch daemon daemon "$ns_rt" "$VINBEROD" --config "$trial_dir/vinbero.yml" "${bgp_flags[@]}" > "$trial_dir/daemon.log" 2>&1 &
     daemon_pid=$!; pids+=("$daemon_pid")
+    if [[ -n "$DAEMON_MEMORY_MAX" ]]; then
+        daemon_cgroup="/sys/fs/cgroup/vinbero-rq1-${TOPO_NS_PREFIX}daemon"
+        mkdir "$daemon_cgroup"
+        echo "$DAEMON_MEMORY_MAX" > "$daemon_cgroup/memory.max"
+        if [[ -e "$daemon_cgroup/memory.swap.max" ]]; then echo 0 > "$daemon_cgroup/memory.swap.max"; fi
+        echo "$daemon_pid" > "$daemon_cgroup/cgroup.procs"
+    fi
+    daemon_ticks=$(start_ticks "$daemon_pid")
     check --out "$trial_dir/empty.json"
     ctl locator create --name LOC1 --prefix fd00:100::/48 --block-len 32 --node-len 16 --function-len 16 --argument-len 64 --behavior classic > "$trial_dir/locator.log"
     if [[ "$LADDER" == 1 ]]; then

@@ -79,6 +79,10 @@ vinbero plugin cplane register --name faulty-native --native faulty \
     --headend-prefix 10.99.0.0/16 --tick-ms 1000 --config fault.json
 ```
 
+[`run_bgp.sh`](../../README.md#fault-injection) `MODE=fault` registers it
+this way beside the measured plugin, arms it with its trigger route at a
+recorded time, and judges how far the fault reached.
+
 ## Observing a fault
 
 The daemon records each fault in its log and in `vinbero plugin cplane stats`:
@@ -91,6 +95,7 @@ The daemon records each fault in its log and in `vinbero plugin cplane stats`:
 | logflood | `dropped log lines from a plugin writing faster than the limit`, once a second | none |
 
 `RESTARTS` counts consecutive failures and goes back to 0 after the next
-successful delivery, so a poller should watch `SINCE` for a restart.
+successful delivery to, or tick of, an instance that has finished its
+replay, so a poller should watch `SINCE` for a restart.
 An unbounded native busy loop and an allocation bomb leave no record before
 the daemon stops responding or is killed; watch the daemon's process instead.

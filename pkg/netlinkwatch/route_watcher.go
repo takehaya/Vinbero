@@ -71,8 +71,12 @@ type RouteWatcher struct {
 	linkSubscribe func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, options netlink.LinkSubscribeOptions) error
 	linkSt        *netlinksub.State
 	linkGone      chan struct{}
-	done          chan struct{}
-	wg            sync.WaitGroup
+	// listed is closed the first time a resync delivered every route of the
+	// watched tables (Listed).
+	listed     chan struct{}
+	listedOnce sync.Once
+	done       chan struct{}
+	wg         sync.WaitGroup
 }
 
 // routeSinkEntry is one registered sink and the id its removal is keyed by.
@@ -95,6 +99,7 @@ func NewRouteWatcher(sink RouteSink, logger *zap.Logger) *RouteWatcher {
 
 		linkSubscribe: netlink.LinkSubscribeWithOptions,
 		linkGone:      make(chan struct{}, 1),
+		listed:        make(chan struct{}),
 	}
 	w.subSt = netlinksub.New(w.logger, "routes")
 	w.linkSt = netlinksub.New(w.logger, "route watch: links")
@@ -317,7 +322,7 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 		close(quit)
 	}()
 	listing := netlinksub.NewListing(w.logger, "routes")
-	again := listing.Result(w.resync())
+	again := w.resyncOnce(listing)
 	for {
 		select {
 		case <-quit:
@@ -325,7 +330,7 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 			go drain(updates)
 			return
 		case <-again:
-			again = listing.Result(w.resync())
+			again = w.resyncOnce(listing)
 		case <-w.linkGone:
 			// A failed listing is retried as a resync, whose removals
 			// cover the prune.
@@ -345,9 +350,25 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 			}) {
 				return
 			}
-			again = listing.Result(w.resync())
+			again = w.resyncOnce(listing)
 		}
 	}
+}
+
+// Listed is closed once a resync, the one Start runs or a retry of it, has
+// delivered every redistributed route of the watched tables to the sinks:
+// what the tables held at Start has reached them. A sink that acts on a
+// route synchronously (the exporter advertises it) is done with them then.
+func (w *RouteWatcher) Listed() <-chan struct{} { return w.listed }
+
+// resyncOnce resyncs, closes listed after the first resync that completes,
+// and returns the retry channel of listing (nil when it completed).
+func (w *RouteWatcher) resyncOnce(listing *netlinksub.Listing) <-chan time.Time {
+	err := w.resync()
+	if err == nil {
+		w.listedOnce.Do(func() { close(w.listed) })
+	}
+	return listing.Result(err)
 }
 
 // resync delivers as removed each prefix of a watched table delivered as

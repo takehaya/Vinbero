@@ -34,6 +34,8 @@ def state(mode="cplane", sid="fd00:a::100"):
 class CheckTests(unittest.TestCase):
     def test_valid_modes_and_update(self):
         for mode in check.MODES:
+            if mode in check.LADDER_ONLY_MODES:
+                continue
             with self.subTest(mode=mode):
                 initial = state(mode)
                 check.verify(initial, mode, "fd00:a::100")

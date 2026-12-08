@@ -136,6 +136,72 @@ A replay that runs out of memory fails the benchmark with the guest's report.
 injects one selected fault, built as WASM and as a native controller from one
 source, for measuring how far the failure of one plugin reaches.
 
+`MODE=fault` runs it as one step of the [update ladder](#the-update-ladder)
+(so `LOAD_RATE` is required) with three parties on one daemon:
+
+- V, the `cplane` plugin, carries the sentinel and the load as in a `cplane`
+  ladder step.
+- F, `rq1-faulty`, claims `0x80FA` with the scope `10.99.0.0/16` and the fault
+  `FAULT`: `none`, `spin` (`busy`), `trap` (`panic`), `oom` (`allocbomb`),
+  `quota`, `crashloop` or `logflood`. `FAULT_BACKEND=native` registers the
+  native controller and defaults `VINBEROD` to `out/bench/vinberod-faultinject`;
+  `FAULT_DURATION_MS` bounds `spin` and `busy` (a bound below the call
+  timeout, 2 s by default, makes a slow call that returns, not a failure).
+- The builtin applier keeps `10.0.3.0/24` on PE A for the whole trial;
+  `rq1mupload -fixed-prefix` advertises it with the initial routes, and a
+  second probe stream (`BUILTIN_RATE`, default 10,000 packets/s, to
+  `10.0.3.2:9998`) checks that its forwarding never stops.
+
+`rq1mupload -trigger-prefix 10.99.200.0/24` advertises F's trigger route
+`FAULT_AT` seconds (default 5) into the load window and records the start of
+the advertise call in `expected.json`. From the start barrier on, `check.py
+observe` reads the plugin counters ten times a second and follows the daemon
+log on its own thread a hundred times a second (`fault-observe.jsonl`); each
+log line is stamped when it is first read, because the daemon's own
+timestamps have whole seconds only.
+`DAEMON_MEMORY_MAX` (for example `2G`) puts the daemon in a cgroup with that
+`memory.max` for faults that grow the daemon's own memory; the cgroup's
+`memory.events` is kept as `daemon-memory.events`. A daemon that exits during
+the trial is the trial's result: the state checks that need it are skipped
+and `final.json` records `daemon_exited`.
+
+`check.py fault` writes `fault-verdict.json`:
+
+- `detect_ms`: from the trigger's advertise call to the first record of F's
+  failure, whichever comes first of a change in F's `since`, `restarts`,
+  `dead`, `pendingDeclarations` or `outputFailure` (`stats_detect_ms`) and a
+  daemon log line naming F with a failure message (`log_detect_ms`,
+  `first_record`). A stats record is stamped when its answer arrived, and
+  the baseline is the last one that arrived before the trigger.
+  `restart_ms`, `last_restart_ms` and `stop_ms` are when F was first and last
+  running again and when it was stopped. `detected_in_budget` compares `detect_ms` with
+  `FAULT_DETECT_BUDGET_MS` (default 2,000; 2,500 for `spin` and `busy`, which
+  only the 2 s call timeout ends).
+- The isolation window runs from the trigger to 5 s after F was stopped, or
+  else after its last new instance (after the detection when it did
+  neither); `builtin_window_lost` and `sentinel_window_lost` count the probes
+  sent in it that were lost, and `window_short` says the builtin probes
+  ended more than one probe interval before it did. `builtin_lost` and `sentinel_lost_after` count the losses from the
+  trigger on; losses before it (`*_lost_before`) set the quality flag
+  `loss_before_trigger`, as the trial was not clean before the fault.
+- `impact`, the widest of: `node` (the daemon exited or was replaced),
+  `dp` (a builtin probe sent after the trigger was lost, or `rq1mapwatch`
+  saw an entry change that belongs neither to F nor to the moving sentinel
+  and load), `cp` (the RPC stopped answering in the window, or V was
+  restarted or stopped), `f+v` (from the trigger on, V's sentinel lost a
+  probe, delivered one to the old PE after the new one or to neither PE, or
+  a move never took effect; `misdelivered` is reported only, as in the
+  ladder) and `f`. Map changes count from the trigger until
+  the driver stops the generator, which withdraws every route; a change counts
+  only when the sweep that saw it and the one before it both fall within
+  that span, so one made right at either end can be left out.
+
+```sh
+make bench-rq1-build bench-faulty
+sudo MODE=fault FAULT=trap RATE=10000 LOAD_RATE=0 LOAD_PREFIXES=64 LOAD_SECONDS=15 \
+  WORK=/tmp/rq1-fault-trap ./bench/rq1/topo/run_bgp.sh 5
+```
+
 ## Concurrent update source
 
 `make bench-rq1-build` also builds `out/bench/rq1mupload`, which holds one BGP
@@ -225,7 +291,8 @@ calls it made and whether batch map updates were used.
 
 `run_bgp.sh` turns each trial into one step of an update ladder when
 `LOAD_RATE` (0 to 100,000 updates/s) or `LOAD_BURST` is set. It supports
-`builtin`, `builtin-idle`, `cplane`, `cplane-native`, `relay` and `direct`.
+`builtin`, `builtin-idle`, `cplane`, `cplane-native`, `relay`, `direct` and
+[`fault`](#fault-injection).
 `cplane-native` registers the native catalog build of the same
 custom-behavior controller that `cplane` runs as WASM; `direct` is `relay`
 with `-sink=map`. Every trial uses fresh namespaces and a fresh daemon:

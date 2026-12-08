@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	gobgpapi "github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
@@ -378,6 +379,71 @@ func TestWaitUntilDoesNotOvershootShortSlots(t *testing.T) {
 // A real TCP peer receives the VPNv4 workload: every load prefix and the
 // sentinel end on the SID the expected set names, and the counters account
 // for every slot.
+func TestFixedAndTriggerRouteBounds(t *testing.T) {
+	base := config{family: familyVPNv4, sentinel: true, sentinelPrefix: "10.0.2.0/24", prefixes: 512, rate: 100,
+		duration: 20 * time.Second, hold: time.Minute, readyTimeout: time.Minute,
+		fixedPrefix: "10.0.3.0/24", triggerPrefix: "10.99.200.0/24", triggerBehavior: 0x80FA, triggerAfter: 5 * time.Second}
+	if _, err := loadSlots(base); err != nil {
+		t.Fatalf("valid fixed and trigger routes refused: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*config)
+	}{
+		{"trigger at the start", func(c *config) { c.triggerAfter = 0 }},
+		{"trigger after the window", func(c *config) { c.triggerAfter = c.duration }},
+		{"trigger-after without a trigger", func(c *config) { c.triggerPrefix, c.triggerBehavior = "", 0 }},
+		{"trigger behavior without a trigger", func(c *config) { c.triggerPrefix, c.triggerAfter = "", 0 }},
+		{"fixed behavior without a fixed route", func(c *config) { c.fixedPrefix, c.fixedBehavior = "", 19 }},
+		{"unmasked fixed route", func(c *config) { c.fixedPrefix = "10.0.3.2/24" }},
+		{"IPv6 trigger", func(c *config) { c.triggerPrefix = "2001:db8::/64" }},
+		{"fixed behavior out of range", func(c *config) { c.fixedBehavior = 65536 }},
+		{"overlapping fixed and trigger", func(c *config) { c.triggerPrefix = "10.0.3.128/25" }},
+		{"MUP with a fixed route", func(c *config) { c.family, c.sessions = familyMUP, 64 }},
+		{"MUP with only a trigger behavior", func(c *config) {
+			c.family, c.sessions, c.fixedPrefix, c.triggerPrefix, c.triggerAfter = familyMUP, 64, "", "", 0
+		}},
+		{"MUP with only a fixed prefix", func(c *config) {
+			c.family, c.sessions, c.triggerPrefix, c.triggerBehavior, c.triggerAfter = familyMUP, 64, "", 0, 0
+		}},
+		{"MUP with only a trigger prefix", func(c *config) {
+			c.family, c.sessions, c.fixedPrefix, c.triggerBehavior, c.triggerAfter = familyMUP, 64, "", 0, 0
+		}},
+		{"MUP with only a fixed behavior", func(c *config) {
+			c.family, c.sessions, c.fixedPrefix, c.triggerPrefix, c.triggerBehavior, c.triggerAfter, c.fixedBehavior = familyMUP, 64, "", "", 0, 0, 19
+		}},
+		{"MUP with only trigger-after", func(c *config) {
+			c.family, c.sessions, c.fixedPrefix, c.triggerPrefix, c.triggerBehavior = familyMUP, 64, "", "", 0
+		}},
+	} {
+		c := base
+		tc.edit(&c)
+		if _, err := loadSlots(c); err == nil {
+			t.Errorf("%s: accepted %+v", tc.name, c)
+		}
+	}
+	load, err := vpnPrefixes("10.1.0.0", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkOverlaps(base, load); err != nil {
+		t.Fatalf("disjoint routes refused: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*config)
+	}{
+		{"fixed over the sentinel", func(c *config) { c.fixedPrefix = "10.0.0.0/16" }},
+		{"trigger over a load prefix", func(c *config) { c.triggerPrefix = "10.1.0.2/32" }},
+	} {
+		c := base
+		tc.edit(&c)
+		if err := checkOverlaps(c, load); err == nil {
+			t.Errorf("%s: accepted", tc.name)
+		}
+	}
+}
+
 func TestVPNv4LoadOverRealSession(t *testing.T) {
 	ctx := context.Background()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -421,7 +487,9 @@ func TestVPNv4LoadOverRealSession(t *testing.T) {
 	}
 	defer logFile.Close()
 	g := &generator{c: config{family: familyVPNv4, nextHop: "127.0.0.1", rate: 200, prefixes: 8, behavior: 0,
-		sentinel: true, sentinelPrefix: "10.0.2.0/24", logUpdates: false}, speaker: source, record: &recorder{enc: json.NewEncoder(logFile)}}
+		sentinel: true, sentinelPrefix: "10.0.2.0/24", logUpdates: false,
+		fixedPrefix: "10.0.3.0/24", triggerPrefix: "10.99.200.0/24", triggerBehavior: 0x80FA, triggerAfter: 500 * time.Millisecond},
+		speaker: source, record: &recorder{enc: json.NewEncoder(logFile)}}
 	if g.vpn, err = vpnPrefixes("10.1.0.0", 8); err != nil {
 		t.Fatal(err)
 	}
@@ -429,12 +497,13 @@ func TestVPNv4LoadOverRealSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	start, active := time.Now().Add(50*time.Millisecond), 1500*time.Millisecond
-	done := make(chan error, 1)
+	done, triggered := make(chan error, 1), make(chan error, 1)
 	go func() { done <- g.runSentinel(ctx, start, active) }()
+	go func() { triggered <- g.runTrigger(ctx, start) }()
 	if err := g.runLoad(ctx, start, active, 300); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != nil {
+	if err := errors.Join(<-done, <-triggered); err != nil {
 		t.Fatal(err)
 	}
 	g.finalize()
@@ -448,9 +517,14 @@ func TestVPNv4LoadOverRealSession(t *testing.T) {
 	for _, e := range *st.Entries {
 		want[e.Prefix] = e.Segments[0]
 	}
-	if len(want) != 9 || want["10.0.2.0/24"] != st.SentinelSID {
+	// The fixed route is expected; the trigger route is not.
+	if len(want) != 10 || want["10.0.2.0/24"] != st.SentinelSID || want["10.0.3.0/24"] != sidA {
 		t.Fatalf("expected set: %v", want)
 	}
+	if st.TriggerStartNS < start.Add(500*time.Millisecond).UnixNano() || st.TriggerEndNS < st.TriggerStartNS || st.TriggerError != "" {
+		t.Fatalf("trigger: %+v", st)
+	}
+	want["10.99.200.0/24"] = sidA
 	for {
 		got := make(map[string]string)
 		if err := sink.ListPath(apiutil.ListPathRequest{TableType: gobgpapi.TableType_TABLE_TYPE_GLOBAL, Family: gobgppkt.RF_IPv4_VPN}, func(n gobgppkt.NLRI, paths []*apiutil.Path) {
@@ -475,6 +549,9 @@ func TestVPNv4LoadOverRealSession(t *testing.T) {
 	}
 	if strings.Contains(string(raw), `"kind":"update"`) || !strings.Contains(string(raw), `"kind":"sentinel"`) {
 		t.Fatal("-log-updates=false must log the sentinel but not the load updates")
+	}
+	if !strings.Contains(string(raw), `"kind":"fixed"`) || strings.Count(string(raw), `"kind":"trigger"`) != 1 {
+		t.Fatal("the fixed route and the one trigger advertisement must be logged")
 	}
 }
 

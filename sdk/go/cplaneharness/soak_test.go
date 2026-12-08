@@ -15,8 +15,8 @@ import (
 const soakRounds = 50000
 const soakMemoryPages = 256
 
-// The standard Go artifact must keep processing and declaring state under
-// the host's default memory limit after repeated allocation and collection.
+// The standard Go artifact must keep processing and declaring state under a
+// 16 MiB memory limit after repeated allocation and collection.
 func TestPluginSurvivesSustainedChurn(t *testing.T) {
 	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
 		Limits: wasm.Limits{MaxMemoryPages: soakMemoryPages},

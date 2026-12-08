@@ -824,9 +824,24 @@ func startBGPRuntime(
 	// received ahead of that replay: a restarted daemon would then remove the
 	// earlier run's state before the routes that keep it were applied. With
 	// no neighbor yet the rib is empty, so the subscription replays nothing
-	// and each route reaches the applier once, live.
-	if err := addBGPPeers(ctx, bc.session, peers); err != nil {
-		return nil, fmt.Errorf("start BGP: %w", err)
+	// and each route reaches the applier once, live. (The demux drops the
+	// local paths auto-advertise adds first.)
+	//
+	// Auto-advertise starts before them, and they are added once it has
+	// advertised the VRF-local routes there are now: see
+	// startAutoAdvertiseThenPeers. Its Stop (or Detach) is appended here, so
+	// on shutdown it still runs before cplaneMgr.Close and the session stop.
+	var autoAdvertise autoAdvertiser
+	if bc.exporter != nil {
+		autoAdvertise = bc.exporter
+	}
+	stopAutoAdvertise, err := startAutoAdvertiseThenPeers(ctx, autoAdvertise, cfg.Setting.GracefulRestart.Enabled,
+		autoAdvertiseReplayBound, func() error { return addBGPPeers(ctx, bc.session, peers) }, lg)
+	if stopAutoAdvertise != nil {
+		cleanups = append(cleanups, stopAutoAdvertise)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	// Bring back what a previous run was running. A plugin that fails to
@@ -856,7 +871,8 @@ func startBGPRuntime(
 // newRestartSync builds what removes the forwarding state the earlier run
 // left, under graceful restart: the applier's and the exporter's, once every
 // neighbor sent the End-of-RIB marker of each graceful restart family it is
-// configured with, or settings.graceful_restart.restart_time_sec after now.
+// configured with, or settings.graceful_restart.restart_time_sec after the
+// start is complete (Arm).
 // Nil without graceful restart.
 func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponents, lg *zap.Logger) *apply.RestartSync {
 	gr := cfg.Setting.GracefulRestart
@@ -911,18 +927,8 @@ func startBGPExporters(
 	lg *zap.Logger,
 ) ([]func(), error) {
 	var cleanups []func()
-	// Auto-advertise: the exporter enables each VRF binding with a
-	// redistribute set and starts watching. Starting after the demux means
-	// its replay of the existing routes advertises boot-time prefixes through
-	// an already-running advertiser; the appended Stop withdraws them before
-	// the session drops (LIFO). Under graceful restart Detach leaves them,
-	// and their SIDs, to the restarted daemon.
-	if bc.exporter != nil {
-		if err := bc.exporter.Start(ctx); err != nil {
-			return nil, fmt.Errorf("start auto-advertise: %w", err)
-		}
-		cleanups = append(cleanups, exporterShutdown(bc.exporter, cfg.Setting.GracefulRestart.Enabled))
-	}
+	// Auto-advertise (VPN and underlay) started before the neighbors were
+	// added (startAutoAdvertiseThenPeers).
 	// EVPN RT2 auto-advertise: feed the FDBWatcher's local MAC events to the
 	// EVPN exporter. The sink is set here, after the FDBWatcher has already
 	// started (StartFDBWatcher, above), so MACs present at that boot replay
@@ -967,6 +973,51 @@ func startBGPExporters(
 type exporterStopper interface {
 	Stop()
 	Detach()
+}
+
+// autoAdvertiser is the auto-advertise exporter as startAutoAdvertiseThenPeers
+// uses it. *export.Exporter satisfies it.
+type autoAdvertiser interface {
+	Start(ctx context.Context) error
+	WaitInitialReplay(ctx context.Context, bound time.Duration) bool
+	exporterStopper
+}
+
+// autoAdvertiseReplayBound bounds the wait for auto-advertise's first
+// advertisement of the VRF-local routes before the neighbors are added. It
+// normally takes milliseconds: a listing of the VRF tables and one AddPath
+// per route.
+const autoAdvertiseReplayBound = 5 * time.Second
+
+// startAutoAdvertiseThenPeers starts auto-advertise (e, nil when it is off),
+// waits until it has advertised the VRF-local and underlay routes there are
+// now, at most bound, and only then adds the neighbors (addPeers). A
+// neighbor that connected first could get this speaker's initial update
+// without them, and under graceful restart its End-of-RIB right after: a
+// helper then removes the routes it held stale for this node until they
+// arrive, and traffic to them is lost meanwhile (RFC 4724 §4.1: the
+// restarting speaker sends End-of-RIB once its initial update is done). The
+// local paths go into the rib with no neighbor yet, and the demux, already
+// subscribed, drops them as local. The returned cleanup stops e (Detach
+// under graceful restart, which leaves its routes and SIDs to the next run);
+// it is returned with an addPeers error too, for the caller to unwind.
+func startAutoAdvertiseThenPeers(ctx context.Context, e autoAdvertiser, gracefulRestart bool, bound time.Duration,
+	addPeers func() error, lg *zap.Logger) (func(), error) {
+	var cleanup func()
+	if e != nil {
+		if err := e.Start(ctx); err != nil {
+			return nil, fmt.Errorf("start auto-advertise: %w", err)
+		}
+		cleanup = exporterShutdown(e, gracefulRestart)
+		if !e.WaitInitialReplay(ctx, bound) {
+			lg.Warn("auto-advertise has not advertised the VRF-local routes yet; adding the BGP neighbors anyway",
+				zap.Duration("waited", bound))
+		}
+	}
+	if err := addPeers(); err != nil {
+		return cleanup, fmt.Errorf("start BGP: %w", err)
+	}
+	return cleanup, nil
 }
 
 // exporterShutdown is the exporter's step of the BGP teardown: Stop

@@ -24,8 +24,8 @@ type restartWait struct {
 
 // RestartSync decides when the forwarding state an earlier run left is
 // removed (RFC 4724 Section 4.1): once every peer has sent the End-of-RIB
-// marker of every family it waits for, or once the restart time runs out,
-// whichever comes first. A peer that never comes up, or never sends the
+// marker of every family it waits for, or once the restart time runs out
+// after Arm, whichever comes first. A peer that never comes up, or never sends the
 // marker (one without the Graceful Restart Capability, which gobgp sends the
 // marker to only when the capability was negotiated), is waited for until
 // the restart time runs out.
@@ -42,7 +42,9 @@ type RestartSync struct {
 	reason string
 	armed  bool
 	done   bool
-	timer  *time.Timer
+	// timer ends the wait timeout after Arm; nil before.
+	timer   *time.Timer
+	timeout time.Duration
 	// sweeping counts a sweep that started; Stop waits for it.
 	sweeping sync.WaitGroup
 	start    time.Time
@@ -50,14 +52,17 @@ type RestartSync struct {
 	logger   *zap.Logger
 }
 
-// NewRestartSync starts waiting for peers, and the timer that ends the wait
-// after timeout. sweep runs once, with why it ran and how long after
-// NewRestartSync, on the goroutine that delivered the last marker, the
-// timer's, or Arm's. It must not call back into the RestartSync.
+// NewRestartSync starts waiting for peers; the timer that ends the wait
+// timeout after starts at Arm, so the time the daemon takes to start (and
+// to add the peers) does not count against them. sweep runs once, with why
+// it ran and how long after NewRestartSync, on the goroutine that delivered
+// the last marker, the timer's, or Arm's. It must not call back into the
+// RestartSync.
 func NewRestartSync(peers []RestartPeer, timeout time.Duration, sweep func(reason string, elapsed time.Duration), logger *zap.Logger) *RestartSync {
 	r := &RestartSync{
 		pending: make(map[restartWait]struct{}),
 		start:   time.Now(),
+		timeout: timeout,
 		sweep:   sweep,
 		logger:  logger,
 	}
@@ -69,7 +74,6 @@ func NewRestartSync(peers []RestartPeer, timeout time.Duration, sweep func(reaso
 	if len(r.pending) == 0 {
 		r.reason = "no peer to wait for"
 	}
-	r.timer = time.AfterFunc(timeout, func() { r.due("restart time expired") })
 	return r
 }
 
@@ -98,6 +102,9 @@ func (r *RestartSync) EndOfRIB(peer netip.Addr, family bgp.Family) {
 func (r *RestartSync) Arm() {
 	r.mu.Lock()
 	r.armed = true
+	if r.timer == nil && !r.done {
+		r.timer = time.AfterFunc(r.timeout, func() { r.due("restart time expired") })
+	}
 	r.mu.Unlock()
 	r.run()
 }
@@ -109,8 +116,11 @@ func (r *RestartSync) Arm() {
 func (r *RestartSync) Stop() {
 	r.mu.Lock()
 	r.done = true
+	t := r.timer
 	r.mu.Unlock()
-	r.timer.Stop()
+	if t != nil {
+		t.Stop()
+	}
 	r.sweeping.Wait()
 }
 
@@ -134,9 +144,12 @@ func (r *RestartSync) run() {
 	}
 	r.done = true
 	reason := r.reason
+	t := r.timer
 	r.sweeping.Add(1)
 	r.mu.Unlock()
 	defer r.sweeping.Done()
-	r.timer.Stop()
+	if t != nil {
+		t.Stop()
+	}
 	r.sweep(reason, time.Since(r.start))
 }

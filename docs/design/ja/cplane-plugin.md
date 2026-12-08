@@ -793,6 +793,9 @@ WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と�
 transaction) に入れられる entry の数は、その宣言が数えられる quota に合わせます。headend の
 宣言は headend の quota、広告と local SID はそれぞれの quota、composition は headend と広告の
 quota の合計です。下限は 4096、上限は 131072 で、無制限の quota でも 1 回の宣言はこの上限までです。
+宣言の大きさは許される entry 1 件あたり 512 byte (wire の大きさ) までで、16 MiB を下回りません。
+envelope の `max_paths` を送らない古い host と、その field を知らない古い SDK で作った guest では
+既定の 4096 path のままなので、それを超える経路を持つには host と guest の両方をこの版にします。
 memory 上限が path の数に足りないと、guest は入力の不足を報告する代わりに memory を使い切って
 trap し、再起動を繰り返した後に止まります。`max_paths` と memory 上限は合わせて決めます。
 
@@ -1034,7 +1037,9 @@ capability が何であれ観測と log だけをする plugin として起動�
   snapshot を配ってから収束させます。新しい instance は何も覚えていない
   ので、replay しないと最初の宣言が restart 後に届いた event だけの集合に
   なり、それ以外の entry を全部 prune します。連続失敗が上限を超えたら
-  状態を残して止めます。上限は連続失敗の数で、成功配送でリセットします。
+  状態を残して止めます。上限は連続失敗の数で、replay を終えた instance への成功配送か
+  成功した tick でリセットします。replay の途中の配送 (開始の印など) は数えないので、replay される
+  経路で毎回失敗する plugin も上限で止まります。
   止めた後の広告と headend は fail-static で、以後の network の変化を映し
   ません。短時間の障害では撤去より安全ですが、長く放置すると古い経路を
   広告し続けることになります。この判断は daemon が下せないので operator に
@@ -1390,7 +1395,7 @@ memory 上限まで増えることがあります。
 既定の memory 上限は 64 MiB、call timeout は 2 秒です。harness は 16 MiB の上限で
 50,000 回の advertise / withdraw を実行し、GC による回収を確認します。既定の上限は
 MUP の合成 controller の 8,192 session 分の memory に当たります (その数を持つには input policy の
-`max_paths` と headend の quota も上げます)。それより多くの経路を保持する plugin では、
+`max_paths` と headend の quota も上げます。目安は [configuration.md](configuration.md#settingscplane_plugins))。それより多くの経路を保持する plugin では、
 daemon の `settings.cplane_plugins.limits.max_memory_pages` で上限を上げてから登録します
 ([configuration.md](configuration.md#settingscplane_plugins) に目安があります)。
 必要な量は harness の `MemoryStats` と、稼働中の `stats` の `MEM_PAGES` で確かめられます。

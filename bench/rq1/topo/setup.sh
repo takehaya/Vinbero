@@ -152,6 +152,15 @@ for ns in "$ns_pea" "$ns_peb"; do
     ip netns exec "$ns" ip addr add 10.0.2.2/32 dev tenant
 done
 
+# The fault-isolation run also probes 10.0.3.2, a route the builtin applier
+# keeps on PE A throughout, beside the sentinel that moves.
+if [[ "${RQ1_BUILTIN_PROBE:-0}" == 1 ]]; then
+    ip netns exec "$ns_src" ip route add 10.0.3.0/24 via 10.0.1.1
+    for ns in "$ns_pea" "$ns_peb"; do
+        ip netns exec "$ns" ip addr add 10.0.3.2/32 dev tenant
+    done
+fi
+
 # End.DT4: decapsulate and look the inner IPv4 destination up in the tenant VRF.
 ip netns exec "$ns_pea" ip -6 route add local fd00:a::100/128 \
     encap seg6local action End.DT4 vrftable 100 dev lo

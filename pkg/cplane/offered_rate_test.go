@@ -575,7 +575,7 @@ func (r *offeredReport) write(dir string) error {
 		"Observed replay tags are duplicates or recovery observations, not separate successful live updates; no emit-based latency is assigned to them.",
 		"Handler service spans only HandleEvents. Instrumentation and 100ms full-stat sampling still consume resources outside this span and affect offered-load behavior.",
 		"Stats snapshots are not atomic across subsystems. DroppedEvents counts batches, can overlap replay, and cannot be assigned exactly to individual update tags.",
-		"Stats.Restarts is consecutive failures since the last successful call, not a cumulative count. Runtime failure callbacks and observed instance changes are recorded separately.",
+		"Stats.Restarts is consecutive failures since the last successful delivery or tick after a replay, not a cumulative count. Runtime failure callbacks and observed instance changes are recorded separately.",
 		"Passed means initial readiness, final drain and final full-replay map equivalence; it does not assert that every emitted update was delivered or that transient failures did not occur.",
 		"Final non-headend maps are expected empty and remain immutable in this downlink-only fixture; the forwarding sink is in-memory, not BPF. Optional controller ticks are disabled and all production limits retain their defaults, apart from the explicit live-batch policy being compared. Handler service and failure are per group, not per update.",
 	}

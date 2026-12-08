@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -197,6 +198,23 @@ func (e *Exporter) Start(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// WaitInitialReplay waits, at most bound, until the watcher has delivered the
+// routes the watched VRF tables (and the underlay's main table) held at
+// Start, and so the exporter has advertised them: OnRoute advertises each one
+// before it returns. It reports whether they were. Call it after Start.
+func (e *Exporter) WaitInitialReplay(ctx context.Context, bound time.Duration) bool {
+	t := time.NewTimer(bound)
+	defer t.Stop()
+	select {
+	case <-e.watcher.Listed():
+		return true
+	case <-t.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // enableBindings enables every binding with a redistribute set, for Start.
