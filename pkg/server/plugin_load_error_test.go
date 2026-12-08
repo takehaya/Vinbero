@@ -1,0 +1,107 @@
+package server
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"connectrpc.com/connect"
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"golang.org/x/sys/unix"
+)
+
+// A program the kernel verifier refuses is a fault in the submitted plugin,
+// as with a validator refusal, so PluginRegister answers invalid_argument.
+// Other load failures stay internal.
+func TestPluginLoadErrorCode(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want connect.Code
+	}{
+		{"verifier refuses an access", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{"write into map forbidden"}}, connect.CodeInvalidArgument},
+		{"verifier refuses the program", &ebpf.VerifierError{Cause: unix.EINVAL}, connect.CodeInvalidArgument},
+		{"program too large", &ebpf.VerifierError{Cause: unix.E2BIG}, connect.CodeInvalidArgument},
+		{"wrapped refusal", fmt.Errorf("program plugin: %w", &ebpf.VerifierError{Cause: unix.EACCES}), connect.CodeInvalidArgument},
+		{"out of memory", &ebpf.VerifierError{Cause: unix.ENOMEM}, connect.CodeInternal},
+		{"no privilege", fmt.Errorf("load program: %w (MEMLOCK may be too low)", unix.EPERM), connect.CodeInternal},
+		{"EACCES outside the verifier", fmt.Errorf("map plugin_map: %w", unix.EACCES), connect.CodeInternal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := pluginLoadError(tc.err)
+			if got.Code() != tc.want {
+				t.Fatalf("code = %v, want %v (err: %v)", got.Code(), tc.want, tc.err)
+			}
+			if !errors.Is(got, tc.err) {
+				t.Fatalf("the connect error does not wrap the load error: %v", got)
+			}
+		})
+	}
+}
+
+// The refusal a plugin meets in practice: a store into a shared map the
+// kernel marks BPF_F_RDONLY_PROG, which the validator lets through in warn
+// mode. The same program loads against a writable map, so the code reflects
+// the refusal and not a broken test program.
+func TestPluginLoadErrorFromTheVerifier(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load BPF programs")
+	}
+	load := func(flags uint32) error {
+		live, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: 8, MaxEntries: 1, Flags: flags})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = live.Close() }()
+		spec := &ebpf.CollectionSpec{
+			Maps: map[string]*ebpf.MapSpec{
+				"shared_map": {Type: ebpf.Array, KeySize: 4, ValueSize: 8, MaxEntries: 1, Flags: flags},
+			},
+			Programs: map[string]*ebpf.ProgramSpec{
+				"plugin": {Type: ebpf.XDP, License: "GPL", Instructions: storeIntoMapValue("shared_map")},
+			},
+		}
+		coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
+			MapReplacements: map[string]*ebpf.Map{"shared_map": live},
+		})
+		if err == nil {
+			coll.Close()
+		}
+		return err
+	}
+
+	if err := load(0); err != nil {
+		t.Fatalf("the program does not load against a writable map: %v", err)
+	}
+	err := load(unix.BPF_F_RDONLY_PROG)
+	if err == nil {
+		t.Fatal("the kernel loaded a store into a BPF_F_RDONLY_PROG map")
+	}
+	got := pluginLoadError(err)
+	if got.Code() != connect.CodeInvalidArgument {
+		t.Fatalf("code = %v, want invalid_argument (err: %v)", got.Code(), err)
+	}
+	if !strings.Contains(got.Error(), "write into map forbidden") {
+		t.Fatalf("the error does not carry the verifier's reason: %v", got)
+	}
+}
+
+// storeIntoMapValue looks up key 0 of the named map and stores into the value.
+func storeIntoMapValue(mapName string) asm.Instructions {
+	return asm.Instructions{
+		asm.Mov.Imm(asm.R0, 0),
+		asm.StoreMem(asm.RFP, -4, asm.R0, asm.Word),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -4),
+		asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
+		asm.FnMapLookupElem.Call(),
+		asm.JEq.Imm(asm.R0, 0, "out"),
+		asm.StoreImm(asm.R0, 0, 1, asm.Word),
+		asm.Mov.Imm(asm.R0, 2).WithSymbol("out"),
+		asm.Return(),
+	}
+}

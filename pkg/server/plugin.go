@@ -16,6 +16,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -219,6 +220,32 @@ func (s *PluginServer) buildPluginMapReplacements(
 	return replacements, usedRO, usedRW, ownedMaps
 }
 
+// pluginLoadError reports a failure to load a plugin's collection. When the
+// kernel refuses the plugin's program, the fault is in the submitted ELF, as
+// with a refusal by ValidatePluginCollection, so the code is invalid_argument.
+// In warn mode this is how a write to a read-only map, which the validator
+// let through, comes back. Other failures, such as missing privileges or
+// memory, stay internal.
+func pluginLoadError(err error) *connect.Error {
+	code := connect.CodeInternal
+	if isVerifierRefusal(err) {
+		code = connect.CodeInvalidArgument
+	}
+	return connect.NewError(code, fmt.Errorf("failed to load BPF program: %w", err))
+}
+
+// isVerifierRefusal reports whether err is the kernel refusing a program or
+// its BTF as invalid: the verifier rejects with EACCES or EINVAL, and with
+// E2BIG when the program is too large or too deep.
+func isVerifierRefusal(err error) bool {
+	var ve *ebpf.VerifierError
+	if !errors.As(err, &ve) {
+		return false
+	}
+	return errors.Is(ve.Cause, unix.EACCES) || errors.Is(ve.Cause, unix.EINVAL) ||
+		errors.Is(ve.Cause, unix.E2BIG)
+}
+
 func (s *PluginServer) PluginRegister(
 	ctx context.Context,
 	req *connect.Request[v1.PluginRegisterRequest],
@@ -269,7 +296,7 @@ func (s *PluginServer) PluginRegister(
 		MapReplacements: replacements,
 	})
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to load BPF program: %w", err))
+		return nil, pluginLoadError(err)
 	}
 	// Close the collection when done. The PROG_ARRAY map holds a kernel
 	// reference to the program, so closing the userspace FD is safe.
