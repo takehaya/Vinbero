@@ -42,6 +42,7 @@ func TestPluginLoadErrorCode(t *testing.T) {
 		// The loader's resources, signals and privileges, with a partial trace.
 		{"log buffer too small", &ebpf.VerifierError{Cause: unix.ENOSPC, Log: []string{"0: (b7) r0 = 0"}}, connect.CodeInternal},
 		{"out of memory", &ebpf.VerifierError{Cause: unix.ENOMEM, Log: []string{"0: (b7) r0 = 0"}}, connect.CodeInternal},
+		{"out of fds after the BTF loaded", &ebpf.VerifierError{Cause: unix.EMFILE, Log: []string{"magic: 0xeb9f", "[1] INT int size=4 bits_offset=0 nr_bits=32 encoding=SIGNED"}}, connect.CodeInternal},
 		{"interrupted by a signal", &ebpf.VerifierError{Cause: unix.EAGAIN, Log: []string{"0: (b7) r0 = 0"}}, connect.CodeInternal},
 		{"loader lacks a capability", &ebpf.VerifierError{Cause: unix.EPERM, Log: []string{"loading/calling other bpf or kernel functions are allowed for CAP_BPF and CAP_SYS_ADMIN"}}, connect.CodeInternal},
 		{"no cause", &ebpf.VerifierError{}, connect.CodeInternal},

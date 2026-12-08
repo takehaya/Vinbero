@@ -242,8 +242,9 @@ func pluginLoadError(err error) *connect.Error {
 // An EINVAL without a reason is not enough: the kernel also returns it when
 // allocating the program fails. When the log shows a bad CO-RE relocation or
 // an unknown kfunc, cilium/ebpf puts its own error in place of the errno,
-// which counts too. Errnos about the loader's memory, log buffer, signals or
-// privileges never count: their log is a partial trace, not a reason.
+// which counts too. Errnos about the loader's memory, fds, log buffer,
+// signals or privileges never count: their log is a partial trace, or the
+// type dump of BTF that loaded, not a reason.
 func isVerifierRefusal(err error) bool {
 	var ve *ebpf.VerifierError
 	if !errors.As(err, &ve) || ve.Cause == nil {
@@ -256,7 +257,8 @@ func isVerifierRefusal(err error) bool {
 	switch errno {
 	case unix.E2BIG:
 		return true
-	case unix.ENOMEM, unix.ENOSPC, unix.EAGAIN, unix.EINTR, unix.EPERM, unix.EFAULT:
+	case unix.ENOMEM, unix.EMFILE, unix.ENFILE, unix.EBADF, unix.ENOSPC,
+		unix.EAGAIN, unix.EINTR, unix.EPERM, unix.EFAULT:
 		return false
 	}
 	return verifierExplained(ve.Log)
