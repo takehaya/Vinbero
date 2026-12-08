@@ -1139,6 +1139,15 @@ func (f *fakeVrfStore) SaveVRFState(st vrf.State) error {
 	return nil
 }
 
+// StageVRFState and Synced make the fake a vrf.StateStore whose writes are
+// done (or fail) when they are recorded.
+func (f *fakeVrfStore) StageVRFState(s vrf.State) func() error {
+	err := f.SaveVRFState(s)
+	return func() error { return err }
+}
+
+func (f *fakeVrfStore) Synced() func() error { return func() error { return nil } }
+
 // A runtime AC reaches the state file with its VRF, and leaves it again.
 func TestVrfServer_RuntimeACsArePersisted(t *testing.T) {
 	s, _ := newTestVrfServer()
@@ -1634,5 +1643,70 @@ func TestVrfServer_RepeatedAcAddDecidesBeforeTheReconcile(t *testing.T) {
 	}
 	if v := add(true); len(v.GetAcs()) != 0 {
 		t.Errorf("ACs after the add with the mark = %v, want vb-a gone with its interface", v.GetAcs())
+	}
+}
+
+// gatedVrfStore holds every write until gate is closed, as a slow disk does,
+// and counts the states recorded.
+type gatedVrfStore struct {
+	gate   chan struct{}
+	staged atomic.Int32
+}
+
+func (g *gatedVrfStore) StageVRFState(vrf.State) func() error {
+	g.staged.Add(1)
+	return func() error { <-g.gate; return nil }
+}
+
+func (g *gatedVrfStore) Synced() func() error {
+	return func() error { <-g.gate; return nil }
+}
+
+// AC changes wait for the state file after letting go of the VRF lock: a
+// second VrfAcAdd records its change while the first one's write is still
+// pending, neither answers before the write is done, and an add that
+// changes nothing waits for it too.
+func TestVrfServer_AcChangesWaitForTheWriteOutsideTheLock(t *testing.T) {
+	s, _ := newTestVrfServer()
+	store := &gatedVrfStore{gate: make(chan struct{})}
+	s.mgr.SetStore(store)
+	ctx := context.Background()
+	add := func(ifname string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+				Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: ifname},
+			}))
+			done <- err
+		}()
+		return done
+	}
+	first := add("eth1")
+	deadline := time.Now().Add(2 * time.Second)
+	for store.staged.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	second := add("eth0")
+	for store.staged.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if store.staged.Load() != 2 {
+		t.Fatalf("the second VrfAcAdd did not record its change while the first waited for its write (%d recorded)", store.staged.Load())
+	}
+	again := add("eth1") // no change: the AC is there
+	select {
+	case err := <-first:
+		t.Fatalf("VrfAcAdd answered before its write was done: %v", err)
+	case err := <-second:
+		t.Fatalf("VrfAcAdd answered before its write was done: %v", err)
+	case err := <-again:
+		t.Fatalf("an add that changed nothing answered before the earlier write was done: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(store.gate)
+	for _, done := range []<-chan error{first, second, again} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	}
 }

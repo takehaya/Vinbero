@@ -584,10 +584,15 @@ type State struct {
 	VRFs   []PersistedVRF
 }
 
-// StateStore keeps the Manager's State across restarts.
-// *netresource.ResourceManager satisfies it; tests use a fake.
+// StateStore keeps the Manager's State across restarts. The state file
+// behind it groups the writes of changes made at once (netresource's group
+// commit); tests use a fake.
 type StateStore interface {
-	SaveVRFState(State) error
+	// StageVRFState records the state and returns the wait for a durable
+	// write that holds it.
+	StageVRFState(State) func() error
+	// Synced returns the wait for every state recorded so far.
+	Synced() func() error
 }
 
 // SetStore sets where Save writes. Set it after the boot-time load, so a
@@ -598,10 +603,17 @@ func (m *Manager) SetStore(store StateStore) {
 	m.store = store
 }
 
-// Save writes the state if it changed since the last successful Save. Without
-// a store it does nothing. A failed Save leaves the state in memory and dirty,
-// so the next Save writes all of it.
-func (m *Manager) Save() error {
+// Save writes the state if it changed since the last successful Save, and
+// waits until it is on disk. Without a store it does nothing. A failed Save
+// leaves the state in memory and dirty, so the next Save writes all of it.
+func (m *Manager) Save() error { return m.SaveLater()() }
+
+// SaveLater is Save for a caller that lets go of its own locks before it
+// waits: it records the state with the store and returns the wait for the
+// write. With nothing changed it returns the wait for what earlier calls
+// recorded, so the caller never reports a state that is not on disk yet.
+// saveMu orders the records, so the store always holds the latest.
+func (m *Manager) SaveLater() func() error {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
 	m.mu.Lock()
@@ -609,10 +621,12 @@ func (m *Manager) Save() error {
 	if store == nil {
 		// No file, so no deletion is missing from one.
 		clear(m.unsavedDeletes)
-	}
-	if store == nil || !m.dirty {
 		m.mu.Unlock()
-		return nil
+		return func() error { return nil }
+	}
+	if !m.dirty {
+		m.mu.Unlock()
+		return store.Synced()
 	}
 	state := m.stateLocked()
 	deleted := make([]string, 0, len(m.unsavedDeletes))
@@ -622,18 +636,21 @@ func (m *Manager) Save() error {
 	m.dirty = false
 	m.mu.Unlock()
 
-	if err := store.SaveVRFState(state); err != nil {
+	wait := store.StageVRFState(state)
+	return func() error {
+		if err := wait(); err != nil {
+			m.mu.Lock()
+			m.dirty = true
+			m.mu.Unlock()
+			return fmt.Errorf("save vrf state: %w", err)
+		}
 		m.mu.Lock()
-		m.dirty = true
+		for _, name := range deleted {
+			delete(m.unsavedDeletes, name)
+		}
 		m.mu.Unlock()
-		return fmt.Errorf("save vrf state: %w", err)
+		return nil
 	}
-	m.mu.Lock()
-	for _, name := range deleted {
-		delete(m.unsavedDeletes, name)
-	}
-	m.mu.Unlock()
-	return nil
 }
 
 // TrySave is Save for a caller whose own result does not depend on the state

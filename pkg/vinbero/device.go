@@ -172,19 +172,24 @@ func (v *Vinbero) AttachConfigDevices() error {
 //
 // A failure to write the state file is returned, but the attach is kept:
 // a retry is idempotent and writes the state again.
+//
+// The state file is waited for after devMu is let go, so the attaches and
+// detaches made meanwhile share its next write (netresource's group commit);
+// the call still returns once the record is on disk.
 func (v *Vinbero) AttachDevice(name, mode string) (Device, error) {
 	v.devMu.Lock()
-	defer v.devMu.Unlock()
 	a, err := v.attachLocked(name, mode)
 	if err != nil {
+		v.devMu.Unlock()
 		return Device{}, err
 	}
+	d := a.Device
+	saved := func() error { return nil }
 	if !a.Config && v.resMgr != nil {
-		if err := v.resMgr.AddDevice(a.Name, a.Mode); err != nil {
-			return a.Device, err
-		}
+		saved = v.resMgr.AddDeviceLater(a.Name, a.Mode)
 	}
-	return a.Device, nil
+	v.devMu.Unlock()
+	return d, saved()
 }
 
 // attachLocked attaches XDP and TCX to name as a pair: if the TCX attach
@@ -337,28 +342,52 @@ func (v *Vinbero) closeLink(l link.Link, unpin bool) error {
 // A device that is not attached but still recorded in the state file (an
 // earlier detach whose state write failed, or an entry the restart could
 // not attach) loses its record, so a retried detach converges.
+//
+// Like AttachDevice, it waits for the state file after letting go of devMu.
 func (v *Vinbero) DetachDevice(name string) error {
 	v.devMu.Lock()
-	defer v.devMu.Unlock()
+	closeErr, saved, err := v.detachLocked(name)
+	v.devMu.Unlock()
+	if err != nil {
+		return err
+	}
+	persistErr := saved()
+	if persistErr != nil {
+		v.devMu.Lock()
+		// An attach of the name since has a record of its own: only a
+		// name still detached has a detach to save again.
+		if _, again := v.attached[name]; !again {
+			v.markUnsaved(name)
+		}
+		v.devMu.Unlock()
+	}
+	return errors.Join(closeErr, persistErr)
+}
+
+// detachLocked takes the device off the data plane and drops its record in
+// memory. It returns the error of closing its links and the wait for the
+// state file; err ends the detach at once. A device that is not attached is
+// handled by detachRecordLocked, which writes under devMu (a rare retry).
+// The caller holds devMu.
+func (v *Vinbero) detachLocked(name string) (closeErr error, saved func() error, err error) {
+	done := func() error { return nil }
 	a, ok := v.attached[name]
 	if !ok {
-		return v.detachRecordLocked(name)
+		return nil, done, v.detachRecordLocked(name)
 	}
 	if a.Config {
-		return fmt.Errorf("%w: %s (remove it from the config file and restart)", ErrConfigDevice, name)
+		return nil, done, fmt.Errorf("%w: %s (remove it from the config file and restart)", ErrConfigDevice, name)
 	}
 	// The links are closed even when Close reports an error, so the record
 	// goes either way: keeping it would only make the next detach fail.
-	closeErr := v.closeLinks(a)
+	closeErr = v.closeLinks(a)
 	delete(v.attached, name)
 	v.logger.Info("Detached device", zap.String("device", name))
-	var persistErr error
+	saved = done
 	if v.resMgr != nil {
-		if persistErr = v.resMgr.RemoveDevices(name); persistErr != nil {
-			v.markUnsaved(name)
-		}
+		saved = v.resMgr.RemoveDevicesLater(name)
 	}
-	return errors.Join(closeErr, persistErr)
+	return closeErr, saved, nil
 }
 
 func (v *Vinbero) markUnsaved(name string) {

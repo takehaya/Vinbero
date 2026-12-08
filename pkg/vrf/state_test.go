@@ -26,6 +26,15 @@ func (f *fakeStore) SaveVRFState(s State) error {
 	return nil
 }
 
+// StageVRFState and Synced make the fake a vrf.StateStore whose writes are
+// done (or fail) when they are recorded.
+func (f *fakeStore) StageVRFState(s State) func() error {
+	err := f.SaveVRFState(s)
+	return func() error { return err }
+}
+
+func (f *fakeStore) Synced() func() error { return func() error { return nil } }
+
 func (f *fakeStore) last(t *testing.T) State {
 	t.Helper()
 	if len(f.saved) == 0 {

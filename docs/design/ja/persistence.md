@@ -55,7 +55,8 @@ entry を再作成します。aux index と VRF ifindex はその時点で求め
 
 堅牢性は次の 3 点で担保します。
 
-- 書き込みは atomic です。同一ディレクトリの temp file に書いて fsync してから rename するので、書き込み途中の crash や ENOSPC でも直前の state.json が無傷で残ります。
+- 書き込みは atomic です。同一ディレクトリの temp file に書いて fsync してから rename し、directory も fsync するので、書き込み途中の crash や ENOSPC でも直前の state.json が無傷で残ります。
+- 同時に来た変更は、まとめて 1 回の書き込みで保存します (group commit)。書き込み中に来た変更は、次の 1 回の書き込みに相乗りします。書くのは常に state 全体なので、ある変更を含む書き込みは、それより前の変更をすべて含みます。RPC が成功を返すのは、その変更を含む書き込みが fsync を終えた後です。何も変えない RPC (同じ AC の足し直しなど) も、それまでの変更の書き込みが終わるまで待ちます。AC の追加と削除 (`VrfAcAdd` / `VrfAcRemove`) と device の attach と detach は、変更を済ませて VRF や device の lock を離してから書き込みを待つので、pod の作成と削除が続く間も、これらの RPC が 1 回ずつ fsync を待って並ぶことはありません。
 - 保存の失敗は RPC エラーとして返ります。device、bridge、VRF の RPC は kernel device とメモリ上の記録を巻き戻さず、次に成功した保存が全量を書き直して収束します。VRF の BGP binding、L2 headend の回線、locator、Ethernet Segment、VRF の ingress policy の RPC は何も変えずに失敗します (後述)。
 - boot の reconcile は fail-closed です。state の entry が実体化できない場合 (member NIC の消失、名前を別種の link に取られた等) は、entry 名と修復手順 (デバイスの復旧か entry の削除) を示すエラーで起動を拒否します。stale な ifindex のまま続行すると FDB watcher / EVPN / SID 参照ガードが誤った index で動くためです。parse できない state.json も同様に起動を拒否します (空 state で始めると管理下のデバイスを黙って放棄することになるため)。
 
