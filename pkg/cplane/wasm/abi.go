@@ -59,8 +59,14 @@ const InputFeatureContexts uint64 = 2
 // features (input_features); it is not a write grant.
 const FeatureHeadendVRF uint64 = 4
 
+// FeatureLocalSIDArgument says the host honors PluginLocalSid.argument_len,
+// installs parameterized local SIDs at /(block_len + node_len + function_len)
+// in sid_function_map, stamps matching SID Structure on advertisements, and
+// reports sid_structure on PluginLocalSidAllocated and PluginRoute.
+const FeatureLocalSIDArgument uint64 = 8
+
 // HostFeatures is the bitmap input_features reports.
-const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF
+const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument
 
 // HostModule is the import module name for Vinbero's capability functions.
 // WASI runtime services are linked separately as wasi_snapshot_preview1.

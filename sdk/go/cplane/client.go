@@ -34,6 +34,10 @@ var (
 	// does not report FeatureHeadendVRF: it would write the entry into the
 	// global VRF. Nothing is sent.
 	ErrNoHeadendVRF = errors.New("cplane: this host does not place headend entries in a named VRF (no headend VRF feature); declare the entry without a VRF or use a daemon that has the feature")
+	// ErrNoLocalSIDArgument refuses a local SID declaring a non-zero
+	// ArgumentLen for a host that does not report FeatureLocalSIDArgument:
+	// an older host would ignore the field and install a /128 dispatch entry.
+	ErrNoLocalSIDArgument = errors.New("cplane: this host does not support parameterized local SIDs (no local SID argument feature); declare argument_len=0 or use a daemon that has the feature")
 )
 
 type ApplyError struct {
@@ -95,7 +99,23 @@ func (c *Client) ApplyAdvertise(routes []AdvertisedRoute) error {
 	return c.apply(Advertise, len(routes), func(i int) []byte { return encodeAdvertised(routes[i]) })
 }
 func (c *Client) ApplyLocalSIDs(sids []LocalSID) error {
+	if err := c.checkLocalSIDArguments(sids); err != nil {
+		return err
+	}
 	return c.apply(LocalSIDs, len(sids), func(i int) []byte { return encodeLocalSID(sids[i]) })
+}
+
+func (c *Client) checkLocalSIDArguments(sids []LocalSID) error {
+	for _, s := range sids {
+		if s.ArgumentLen == 0 {
+			continue
+		}
+		if fh, ok := c.Host.(FeatureHost); ok && fh.Features()&FeatureLocalSIDArgument != 0 {
+			return nil
+		}
+		return ErrNoLocalSIDArgument
+	}
+	return nil
 }
 
 func (c *Client) apply(kind Kind, count int, encode func(int) []byte) error {
@@ -184,6 +204,7 @@ func encodeLocalSID(sid LocalSID) []byte {
 	body.Uint(3, uint64(sid.Slot))
 	body.Bytes(4, sid.AuxRaw)
 	body.String(5, sid.DecapVRF)
+	body.Uint(6, uint64(sid.ArgumentLen))
 	chunk.Message(3, body)
 	return chunk
 }

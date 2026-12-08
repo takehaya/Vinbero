@@ -44,7 +44,21 @@ type Route struct {
 	UnknownAttributes []UnknownAttribute
 	BGPPath           *BGPPath
 	Contexts          []string
+	SIDStructure      SIDStructure
 }
+
+// SIDStructure describes the bit layout of an SRv6 SID (RFC 9252 §3.2.1.1).
+type SIDStructure struct {
+	LocatorBlockLen     uint8
+	LocatorNodeLen      uint8
+	FunctionLen         uint8
+	ArgumentLen         uint8
+	TranspositionLen    uint8
+	TranspositionOffset uint8
+}
+
+// IsZero reports whether no SID Structure fields are set.
+func (s SIDStructure) IsZero() bool { return s == (SIDStructure{}) }
 
 // BGPPathCodec names the pinned GoBGP packet format, including its MUP fork.
 const BGPPathCodec = "gobgp-v4.11.0-mup-draft01/binary-v1"
@@ -57,6 +71,13 @@ const FeatureInputContexts uint64 = 2
 // names. Client refuses to send a HeadendEntry.VRF to a host without it,
 // which would ignore the field and write the entry into the global VRF.
 const FeatureHeadendVRF uint64 = 4
+
+// FeatureLocalSIDArgument says the host honors LocalSID.ArgumentLen, installs
+// parameterized local SIDs at /(LBL+LNL+FL) in sid_function_map, stamps
+// matching SID Structure on advertisements, and reports SIDStructure on
+// LocalSIDAllocated and Route events. Client refuses to send a non-zero
+// LocalSID.ArgumentLen to a host without it.
+const FeatureLocalSIDArgument uint64 = 8
 
 // BGPPath owns its buffers. Attributes include their flags/type/length headers.
 // An encoding failure is explicit and may still leave a usable NLRI identity.
@@ -95,7 +116,12 @@ type MACEvent struct {
 	Added bool
 }
 
-type LocalSIDAllocated struct{ Name, SID, Locator string }
+type LocalSIDAllocated struct {
+	Name         string
+	SID          string
+	Locator      string
+	SIDStructure SIDStructure
+}
 
 type Disposition uint32
 
@@ -147,11 +173,12 @@ type AdvertisedRoute struct {
 // LocalSID names an allocation. Address stability holds within one daemon run;
 // it does not extend across daemon restarts.
 type LocalSID struct {
-	Name     string
-	Locator  string
-	Slot     uint32
-	AuxRaw   []byte
-	DecapVRF string
+	Name        string
+	Locator     string
+	Slot        uint32
+	AuxRaw      []byte
+	DecapVRF    string
+	ArgumentLen uint32
 }
 
 type LogLevel int32

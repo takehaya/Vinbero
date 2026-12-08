@@ -512,8 +512,8 @@ func TestInputFeaturesReportHeadendVRF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res[0] != HostFeatures || res[0]&FeatureHeadendVRF == 0 {
-		t.Errorf("input_features = %#x, want %#x with the headend VRF bit", res[0], HostFeatures)
+	if res[0] != HostFeatures || res[0]&FeatureHeadendVRF == 0 || res[0]&FeatureLocalSIDArgument == 0 {
+		t.Errorf("input_features = %#x, want %#x with headend VRF and local SID argument bits", res[0], HostFeatures)
 	}
 }
 

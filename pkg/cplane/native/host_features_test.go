@@ -15,7 +15,9 @@ func TestNativeHostReportsHeadendVRF(t *testing.T) {
 	if !ok {
 		t.Fatal("the native host reports no features")
 	}
-	if fh.Features() != wasm.HostFeatures || fh.Features()&cplane.FeatureHeadendVRF == 0 {
-		t.Errorf("features = %#x, want %#x with the headend VRF bit", fh.Features(), wasm.HostFeatures)
+	if fh.Features() != wasm.HostFeatures ||
+		fh.Features()&cplane.FeatureHeadendVRF == 0 ||
+		fh.Features()&cplane.FeatureLocalSIDArgument == 0 {
+		t.Errorf("features = %#x, want %#x with headend VRF and local SID argument bits", fh.Features(), wasm.HostFeatures)
 	}
 }

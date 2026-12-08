@@ -517,6 +517,11 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 	if r.denyCommits {
 		return deniedError{}
 	}
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
+		if err := validateHarnessLocalSIDs(acc.GetLocalSids()); err != nil {
+			return err
+		}
+	}
 	decl := Declaration{
 		Kind:      kind,
 		Entries:   acc.GetHeadendEntries(),
@@ -530,57 +535,90 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 	// that is never told cannot advertise it. Without this the harness
 	// could not exercise the half of a plugin that originates anything.
 	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
-		if r.sidByName == nil {
-			r.sidByName = map[string]string{}
-		}
-		if r.sidDeclarations == nil {
-			r.sidDeclarations = map[string]*v1.PluginLocalSid{}
-		}
-		// A declaration is the whole set, so a name it stopped naming has
-		// been given up and its address goes back -- exactly as the daemon
-		// releases a SID the owner no longer declares.
-		declared := make(map[string]struct{}, len(acc.GetLocalSids()))
-		for _, sid := range acc.GetLocalSids() {
-			declared[sid.GetName()] = struct{}{}
-		}
-		for name := range r.sidByName {
-			if _, still := declared[name]; !still {
-				delete(r.sidByName, name)
-				delete(r.sidDeclarations, name)
-				delete(r.notifiedSIDs, name)
-			}
-		}
-		// Only what this instance has not been told produces an event, as
-		// the daemon does. A plugin that redeclares its set in response to
-		// a local-SID event -- which the desired-set model invites --
-		// would otherwise be answered with another event, redeclare again,
-		// and never stop. A replacement instance has been told nothing, so
-		// it hears every address it holds.
-		if r.notifiedSIDs == nil {
-			r.notifiedSIDs = map[string]struct{}{}
-		}
-		for _, sid := range acc.GetLocalSids() {
-			name := sid.GetName()
-			addr, held := r.sidByName[name]
-			if !held || r.sidDeclarations[name].GetLocator() != sid.GetLocator() {
-				r.nextSID++
-				addr = fmt.Sprintf("fd00:%d::%d", 0xbb, r.nextSID)
-				r.sidByName[name] = addr
-				delete(r.notifiedSIDs, name)
-			}
-			r.sidDeclarations[name] = proto.Clone(sid).(*v1.PluginLocalSid)
-			if _, told := r.notifiedSIDs[name]; told {
-				continue
-			}
-			r.notifiedSIDs[name] = struct{}{}
-			r.allocated = append(r.allocated, &v1.PluginLocalSidAllocated{
-				Name:    name,
-				Sid:     addr,
-				Locator: sid.GetLocator(),
-			})
+		r.recordLocalSIDCommit(acc.GetLocalSids())
+	}
+	return nil
+}
+
+// validateHarnessLocalSIDs enforces the harness's simulated 32/16/16/64
+// locator layout before any committed state is mutated.
+func validateHarnessLocalSIDs(sids []*v1.PluginLocalSid) error {
+	for _, sid := range sids {
+		if sid.GetArgumentLen() > 64 {
+			return fmt.Errorf("local sid %q: argument_len %d exceeds harness locator argument_len 64",
+				sid.GetName(), sid.GetArgumentLen())
 		}
 	}
 	return nil
+}
+
+func (r *recorder) recordLocalSIDCommit(sids []*v1.PluginLocalSid) {
+	if r.sidByName == nil {
+		r.sidByName = map[string]string{}
+	}
+	if r.sidDeclarations == nil {
+		r.sidDeclarations = map[string]*v1.PluginLocalSid{}
+	}
+	if r.notifiedSIDs == nil {
+		r.notifiedSIDs = map[string]struct{}{}
+	}
+	r.pruneUndeclaredSIDs(sids)
+	for _, sid := range sids {
+		r.allocateAndNotifySID(sid)
+	}
+}
+
+// pruneUndeclaredSIDs releases any local SID the plugin stopped declaring,
+// matching the daemon's desired-set semantics.
+func (r *recorder) pruneUndeclaredSIDs(sids []*v1.PluginLocalSid) {
+	declared := make(map[string]struct{}, len(sids))
+	for _, sid := range sids {
+		declared[sid.GetName()] = struct{}{}
+	}
+	for name := range r.sidByName {
+		if _, still := declared[name]; !still {
+			delete(r.sidByName, name)
+			delete(r.sidDeclarations, name)
+			delete(r.notifiedSIDs, name)
+		}
+	}
+}
+
+// allocateAndNotifySID mints or keeps the harness address for sid and queues a
+// local-SID notification only when the address or argument layout changed.
+func (r *recorder) allocateAndNotifySID(sid *v1.PluginLocalSid) {
+	name := sid.GetName()
+	addr, held := r.sidByName[name]
+	if !held || r.sidDeclarations[name].GetLocator() != sid.GetLocator() {
+		r.nextSID++
+		// Mint a 32/16/16/64 SID (function in bits 48..63, argument tail zero)
+		// when argument_len > 0 so guests can embed arguments cleanly.
+		if sid.GetArgumentLen() > 0 {
+			addr = fmt.Sprintf("fd00:bb:0:%x::", r.nextSID)
+		} else {
+			addr = fmt.Sprintf("fd00:%d::%d", 0xbb, r.nextSID)
+		}
+		r.sidByName[name] = addr
+		delete(r.notifiedSIDs, name)
+	} else if r.sidDeclarations[name].GetArgumentLen() != sid.GetArgumentLen() {
+		delete(r.notifiedSIDs, name)
+	}
+	r.sidDeclarations[name] = proto.Clone(sid).(*v1.PluginLocalSid)
+	if _, told := r.notifiedSIDs[name]; told {
+		return
+	}
+	r.notifiedSIDs[name] = struct{}{}
+	r.allocated = append(r.allocated, &v1.PluginLocalSidAllocated{
+		Name:    name,
+		Sid:     addr,
+		Locator: sid.GetLocator(),
+		SidStructure: &v1.PluginSidStructure{
+			LocatorBlockLen: 32,
+			LocatorNodeLen:  16,
+			FunctionLen:     16,
+			ArgumentLen:     sid.GetArgumentLen(),
+		},
+	})
 }
 
 // takeAllocated returns the local-SID answers owed to the plugin.

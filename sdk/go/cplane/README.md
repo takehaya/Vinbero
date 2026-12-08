@@ -213,7 +213,23 @@ host.
 For local SIDs, declare a name, locator and endpoint slot. While its address is
 unknown, retry until the matching allocated SID event arrives: a successful
 commit does not guarantee notification delivery when the host queue is full.
-An unchanged address already delivered to this instance need not be notified again.
+An unchanged address and SID structure already delivered to this instance need
+not be notified again.
+
+To allocate a parameterized SRv6 behavior (`LOC:FUNC:ARG::`, RFC 8986 §3.1),
+set `LocalSID.ArgumentLen` to the bit width of the argument accepted immediately
+after `LOC:FUNC` (`0 < ArgumentLen <= locator.ArgumentLen`). Setting a non-zero
+`ArgumentLen` requires a host that reports `FeatureLocalSIDArgument` (bit 8 in
+`input_features`); otherwise `ApplyLocalSIDs` refuses with
+`ErrNoLocalSIDArgument` before sending anything. When `ArgumentLen > 0`, the
+host installs the BPF `sid_function_map` LPM entry at
+`/(block_len + node_len + function_len)` instead of `/128`, reports the
+effective layout in `LocalSIDAllocated.SIDStructure`, and stamps the matching
+`SID Structure (LBL/LNL/FL/ArgumentLen)` on advertisements of that SID. On the
+receiving side, `Route.SIDStructure` carries the decoded `SID Structure`
+Sub-Sub-TLV, and `WithSIDArgument` / `ExtractSIDArgument` embed and read
+argument bits fail-closed (refusing missing structures, transposed layouts, or
+`ArgumentLen < required`, including `AL=0`).
 
 Before changing or removing a SID entry, the host withdraws advertisements
 referencing it. A failed withdrawal refuses the SID change, including during
