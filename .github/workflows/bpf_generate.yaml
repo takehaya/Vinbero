@@ -7,9 +7,11 @@ on:
       - 'src/**.c'
       - '.github/workflows/bpf_generate.yaml'
       - '**/go.mod'
-      # A push that only commits regenerated objects is checked again.
+      # The recipe, and a push that only commits regenerated objects.
+      - 'pkg/bpf/bpf.go'
       - 'pkg/bpf/bpf_bpfe*'
       - 'Dockerfile.bpf'
+      - 'Makefile'
   workflow_dispatch:
 env:
   GOPRIVATE: ${{ vars.GOPRIVATE }}
@@ -36,25 +38,27 @@ jobs:
              go.sum
       # The committed objects must be what this container builds from src/:
       # PR tests load them as committed. A difference fails the job, and the
-      # objects the container built are uploaded, so they can be committed
-      # without running Docker locally. Nothing is pushed: the workflow token
+      # files that differ, as the container built them, are uploaded, so they
+      # can be committed without running Docker locally. Nothing is pushed: the workflow token
       # cannot write to the repository, and a commit pushed by CI would leave
       # the first test run of a branch on the stale objects.
       - name: Generate the eBPF objects
         id: generate
         run: |
           make bpf-gen
+          # Staging also catches an output that is missing from the commit.
+          git add -A -- pkg/bpf
           {
             echo "drift<<EOF"
-            git diff --name-only -- pkg/bpf
+            git diff --cached --name-only -- pkg/bpf
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
-      - name: Upload the objects this container built
+      - name: Upload the files that differ, as this container built them
         if: steps.generate.outputs.drift != ''
         uses: actions/upload-artifact@v4
         with:
           name: bpf-objects
-          path: pkg/bpf/bpf_bpfe*
+          path: ${{ steps.generate.outputs.drift }}
       - name: Fail when the committed objects differ
         if: steps.generate.outputs.drift != ''
         env:
@@ -70,7 +74,7 @@ jobs:
             echo "$DRIFT"
             echo '```'
             echo
-            echo "Either run \`make bpf-gen\` and commit \`pkg/bpf/bpf_bpfe*\`, or download the \`bpf-objects\` artifact of"
+            echo "Either run \`make bpf-gen\` and commit the result, or download the \`bpf-objects\` artifact of"
             echo "[this run]($RUN_URL) (\`gh run download ${{ github.run_id }} -n bpf-objects -D pkg/bpf\`) and commit those files."
             echo "A local clang can differ from the container's by a few bytes of BTF, so the artifact is the exact match."
           } >> "$GITHUB_STEP_SUMMARY"
