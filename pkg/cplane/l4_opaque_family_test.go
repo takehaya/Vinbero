@@ -2,8 +2,10 @@ package cplane
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -193,17 +195,40 @@ func TestL4OpaqueFamilyGuardRDStampingAndAntiSpoofing(t *testing.T) {
 		t.Fatalf("OpaqueRouteKey = %q, want %q", resolved.OpaqueRouteKey, hex.EncodeToString(wantKey))
 	}
 
-	// 4. Reconciling an already host-stamped live route preserves and re-derives its RD cleanly.
-	reconciled, err := guard.reconcileAdvertised(resolved)
+	// 4. Exercise PluginOps.ReconcileAdvertised end-to-end: same-RD retention AND RD migration
+	// (old RD withdrawn, new RD advertised) on an already host-stamped live opaque route.
+	fakeAdv := &fakeOpaqueAdvertiser{fakeAdvertiser: &fakeAdvertiser{failWithdraw: "never"}}
+	advSet := NewAdvertiseSet(fakeAdv, NewLeases())
+	caps, err := wasm.ParseCapabilities([]string{"advertise"})
 	if err != nil {
-		t.Fatalf("reconcileAdvertised on live stamped route: %v", err)
+		t.Fatalf("ParseCapabilities: %v", err)
 	}
-	if !bytes.Equal(reconciled.OpaqueNLRI, resolved.OpaqueNLRI) || reconciled.OpaqueRouteKey != resolved.OpaqueRouteKey {
-		t.Fatalf("reconcileAdvertised drifted: got %x/%s want %x/%s",
-			reconciled.OpaqueNLRI, reconciled.OpaqueRouteKey, resolved.OpaqueNLRI, resolved.OpaqueRouteKey)
+	ops, err := NewPluginOps(PluginOpsConfig{
+		Owner:        ownerA,
+		Headend:      newFakeHeadendOps(),
+		Leases:       NewLeases(),
+		Advertise:    advSet,
+		Capabilities: caps,
+		Guard:        guard,
+	})
+	if err != nil {
+		t.Fatalf("NewPluginOps: %v", err)
+	}
+	resolvedForOps := resolved
+	resolvedForOps.SRv6SID = ""
+	if _, err := advSet.Apply(context.Background(), ownerA, []AdvertisedRoute{resolvedForOps}, unlimited); err != nil {
+		t.Fatalf("seed live opaque route: %v", err)
+	}
+	// Same-RD reconcile must retain the live route (0 withdrawn).
+	withdrawn, err := ops.ReconcileAdvertised(context.Background())
+	if err != nil {
+		t.Fatalf("ReconcileAdvertised same RD: %v", err)
+	}
+	if withdrawn != 0 || len(advSet.LiveRoutes(ownerA)) != 1 {
+		t.Fatalf("same-RD reconcile: withdrawn=%d live=%d, want 0 and 1", withdrawn, len(advSet.LiveRoutes(ownerA)))
 	}
 
-	// Updating VRF binding RD re-stamps the new RD on reconcile without withdrawing.
+	// Updating VRF binding RD must withdraw the old RD key and advertise the new RD cleanly.
 	if err := vrfMgr.Bind(vrfbgp.Binding{
 		VRFName: "vpn-a",
 		RD:      "65000:200",
@@ -213,13 +238,36 @@ func TestL4OpaqueFamilyGuardRDStampingAndAntiSpoofing(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("vrfbgp re-Bind: %v", err)
 	}
-	reconciledNew, err := guard.reconcileAdvertised(resolved)
-	if err != nil {
-		t.Fatalf("reconcileAdvertised after RD change: %v", err)
+	if _, err := ops.ReconcileAdvertised(context.Background()); err != nil {
+		t.Fatalf("ReconcileAdvertised after RD change: %v", err)
 	}
-	if reconciledNew.RD != "65000:200" || !reflect.DeepEqual(reconciledNew.RouteTargets, []string{"65000:200"}) {
-		t.Fatalf("reconciledNew RD=%q RTs=%v", reconciledNew.RD, reconciledNew.RouteTargets)
+	liveAfter := advSet.LiveRoutes(ownerA)
+	if len(liveAfter) != 1 || liveAfter[0].RD != "65000:200" || !reflect.DeepEqual(liveAfter[0].RouteTargets, []string{"65000:200"}) {
+		t.Fatalf("liveAfter = %+v, want 1 route with RD=65000:200", liveAfter)
 	}
+	if liveAfter[0].OpaqueRouteKey == resolved.OpaqueRouteKey {
+		t.Fatalf("expected OpaqueRouteKey to change on RD migration, still %q", liveAfter[0].OpaqueRouteKey)
+	}
+	fakeAdv.mu.Lock()
+	withdrawCount := len(fakeAdv.withdrawn)
+	opaqueAdvCount := len(fakeAdv.opaqueAdv)
+	fakeAdv.mu.Unlock()
+	if withdrawCount != 1 || opaqueAdvCount < 2 {
+		t.Fatalf("expected old RD withdrawn (1) and new RD advertised (>=2), got withdraw=%d opaqueAdv=%d",
+			withdrawCount, opaqueAdvCount)
+	}
+}
+
+type fakeOpaqueAdvertiser struct {
+	*fakeAdvertiser
+	opaqueAdv []bgp.OpaqueRoute
+}
+
+func (f *fakeOpaqueAdvertiser) AdvertiseOpaque(_ context.Context, r bgp.OpaqueRoute) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.opaqueAdv = append(f.opaqueAdv, r)
+	return nil
 }
 
 func TestL4OpaqueFamilyFramingValidation(t *testing.T) {
@@ -234,6 +282,12 @@ func TestL4OpaqueFamilyFramingValidation(t *testing.T) {
 		HeaderBeforeLen: bgp.MaxOpaqueNLRIBytes + 1, LengthFieldLen: 1,
 	}); err == nil {
 		t.Fatal("expected oversized HeaderBeforeLen to fail")
+	}
+	if err := bgp.ValidateOpaqueFamilySpec(bgp.OpaqueFamilySpec{
+		Name: "overflow_rd", AFI: 1, SAFI: 227,
+		FixedLen: 16, HasRD: true, RDOffset: math.MaxInt,
+	}); err == nil {
+		t.Fatal("expected math.MaxInt RDOffset to fail without integer overflow")
 	}
 }
 
@@ -308,14 +362,38 @@ func TestL4OpaqueFilteredInputWithdrawAndNonRDGrant(t *testing.T) {
 		t.Fatalf("prepare advertise: err=%v events=%+v", err, advBatch)
 	}
 
-	// Withdraw synthesized by inputDelivery must carry OpaqueRouteKey so OpaqueRouteView clears it.
-	wdBatch, err := deliv.prepare(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{
+	// Denied peer must not match the non-RD opaque family peer grant.
+	deniedBatch, err := deliv.prepare(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{
 		Kind:     v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE,
 		Sequence: 2,
 		Route: &v1.PluginRoute{
 			Family:         string(nonRDSpec.Name),
+			Peer:           "192.0.2.99",
+			OpaqueNlri:     rawNLRI,
+			OpaqueRouteKey: routeKey,
+			BgpPath: &v1.PluginBGPPath{
+				Codec:      bgp.BGPPathCodec,
+				Afi:        uint32(nonRDSpec.AFI),
+				Safi:       uint32(nonRDSpec.SAFI),
+				Nlri:       nlriBytes,
+				RouteKey:   routeKey,
+				Attributes: [][]byte{originRaw},
+			},
+		},
+	}}})
+	if err != nil || len(deniedBatch.Events) != 0 {
+		t.Fatalf("denied peer should yield 0 events: err=%v events=%+v", err, deniedBatch)
+	}
+
+	// Withdraw synthesized by inputDelivery must carry OpaqueRouteKey and OpaqueNlri so OpaqueRouteView clears it.
+	wdBatch, err := deliv.prepare(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{
+		Kind:     v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE,
+		Sequence: 3,
+		Route: &v1.PluginRoute{
+			Family:         string(nonRDSpec.Name),
 			Peer:           "192.0.2.1",
 			IsWithdraw:     true,
+			OpaqueNlri:     rawNLRI,
 			OpaqueRouteKey: routeKey,
 			BgpPath: &v1.PluginBGPPath{
 				Codec:    bgp.BGPPathCodec,
@@ -330,6 +408,9 @@ func TestL4OpaqueFilteredInputWithdrawAndNonRDGrant(t *testing.T) {
 	}
 	if !bytes.Equal(wdBatch.Events[0].Route.OpaqueRouteKey, routeKey) {
 		t.Fatalf("synthesized withdraw OpaqueRouteKey = %x, want %x", wdBatch.Events[0].Route.OpaqueRouteKey, routeKey)
+	}
+	if !bytes.Equal(wdBatch.Events[0].Route.OpaqueNlri, rawNLRI) {
+		t.Fatalf("synthesized withdraw OpaqueNlri = %x, want %x", wdBatch.Events[0].Route.OpaqueNlri, rawNLRI)
 	}
 
 	// Verify OpaqueRouteView actually removes the entry on synthesized withdrawal.

@@ -29,6 +29,12 @@ var (
 // ignore the legacy side. Forcing one or the other at Load surfaces the
 // operator mistake instead of leaking through to a routing oddity.
 func (b *VrfBindingConfig) Validate() error {
+	return b.ValidateWithOpaque(nil)
+}
+
+// ValidateWithOpaque validates b against the built-in families plus any
+// operator-declared opaque family names from bgp.global.opaque_families.
+func (b *VrfBindingConfig) ValidateWithOpaque(opaqueNames []string) error {
 	// bd_id tombstone: the binding no longer carries a bridge domain (it
 	// derives from the VRF's bridge facet). yaml decoding is lenient, so
 	// without this an old config's bd_id would be dropped silently and its
@@ -44,7 +50,7 @@ func (b *VrfBindingConfig) Validate() error {
 		return fmt.Errorf("vrf binding %q: families and import_rts/export_rts cannot both be set (the families map is the source of truth at runtime, so the legacy lists would be silently ignored)", b.VRFName)
 	}
 	for fam, fc := range b.Families {
-		if !slices.Contains(recognizedFamilyNames, fam) {
+		if !slices.Contains(recognizedFamilyNames, fam) && !slices.Contains(opaqueNames, fam) {
 			return fmt.Errorf("vrf binding %q: unknown family %q (want one of: %s)", b.VRFName, fam, strings.Join(recognizedFamilyNames, ", "))
 		}
 		for _, rt := range fc.RouteTargets {
@@ -587,8 +593,14 @@ func Load(s string) (*Config, error) {
 	for i := range cfg.BGP.Locators {
 		defaults.SetDefaults(&cfg.BGP.Locators[i])
 	}
+	opaqueNames := make([]string, 0, len(cfg.BGP.Global.OpaqueFamilies))
+	for _, f := range cfg.BGP.Global.OpaqueFamilies {
+		if f.Name != "" && f.HasRD {
+			opaqueNames = append(opaqueNames, f.Name)
+		}
+	}
 	for i := range cfg.BGP.VrfBindings {
-		if err := cfg.BGP.VrfBindings[i].Validate(); err != nil {
+		if err := cfg.BGP.VrfBindings[i].ValidateWithOpaque(opaqueNames); err != nil {
 			return nil, err
 		}
 	}

@@ -136,8 +136,8 @@ func validateOpaqueFraming(spec OpaqueFamilySpec) error {
 }
 
 func validateOpaqueRDOffset(spec OpaqueFamilySpec) error {
-	if spec.RDOffset < 0 {
-		return errors.New("rd_offset must be non-negative")
+	if spec.RDOffset < 0 || spec.RDOffset > MaxOpaqueNLRIBytes-8 {
+		return fmt.Errorf("rd_offset %d must be in [0,%d]", spec.RDOffset, MaxOpaqueNLRIBytes-8)
 	}
 	rdEnd := spec.RDOffset + 8
 	if spec.FixedLen > 0 {

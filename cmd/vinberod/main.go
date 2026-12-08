@@ -514,6 +514,11 @@ func run(cliCtx *cli.Context) error {
 	if err := vin.InitResourceManager(); err != nil {
 		return fmt.Errorf("init resource manager: %w", err)
 	}
+	// Register configured opaque families before loading saved or config VRF
+	// bindings so vrfbgp.ValidateFamily recognizes RD-bearing opaque families.
+	if err := registerConfigOpaqueFamilies(cfg.BGP.Global.OpaqueFamilies); err != nil {
+		return fmt.Errorf("bgp.global.opaque_families: %w", err)
+	}
 	vrfBgpMgr := vrfbgp.NewManager()
 	vrfBgpMgr.VRF().SetLogger(lg)
 	vrfBgpMgr.VRF().SetTablesClosed(vin.FibLookupTBID())
