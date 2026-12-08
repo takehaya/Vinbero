@@ -8,6 +8,12 @@ import (
 // AddDevice records a runtime-attached device, or updates the mode of a
 // recorded one, and persists the state. The attach itself is the caller's.
 func (m *ResourceManager) AddDevice(name, mode string) error {
+	return m.AddDeviceLater(name, mode)()
+}
+
+// AddDeviceLater is AddDevice for a caller that lets go of its own locks
+// before it waits: it records the device and returns the wait for the write.
+func (m *ResourceManager) AddDeviceLater(name, mode string) func() error {
 	m.mu.Lock()
 	i := slices.IndexFunc(m.state.Devices, func(d ManagedDevice) bool { return d.Name == name })
 	if i >= 0 {
@@ -16,30 +22,55 @@ func (m *ResourceManager) AddDevice(name, mode string) error {
 		m.state.Devices = append(m.state.Devices, ManagedDevice{Name: name, Mode: mode})
 	}
 	m.mu.Unlock()
-	if err := m.persist(); err != nil {
-		return fmt.Errorf("persist state after recording device %s: %w", name, err)
+	wait := m.persistLater()
+	return func() error {
+		if err := wait(); err != nil {
+			return fmt.Errorf("persist state after recording device %s: %w", name, err)
+		}
+		return nil
 	}
-	return nil
 }
 
 // RemoveDevices drops the named devices from the state and persists it once.
 // Names that are not recorded are ignored, and nothing is written when none
 // was.
 func (m *ResourceManager) RemoveDevices(names ...string) error {
+	if !m.dropDevices(names) {
+		return nil
+	}
+	return m.removedDevicesWait(names, m.persistLater())()
+}
+
+// RemoveDevicesLater is RemoveDevices for a caller that lets go of its own
+// locks before it waits. When none of the names was recorded it returns the
+// wait for the changes made so far (Synced): the caller still reports a
+// state that is on disk.
+func (m *ResourceManager) RemoveDevicesLater(names ...string) func() error {
+	if !m.dropDevices(names) {
+		return m.Synced()
+	}
+	return m.removedDevicesWait(names, m.persistLater())
+}
+
+// dropDevices drops the named devices from the state and reports whether
+// any was recorded.
+func (m *ResourceManager) dropDevices(names []string) bool {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	before := len(m.state.Devices)
 	m.state.Devices = slices.DeleteFunc(m.state.Devices, func(d ManagedDevice) bool {
 		return slices.Contains(names, d.Name)
 	})
-	changed := len(m.state.Devices) != before
-	m.mu.Unlock()
-	if !changed {
+	return len(m.state.Devices) != before
+}
+
+func (m *ResourceManager) removedDevicesWait(names []string, wait func() error) func() error {
+	return func() error {
+		if err := wait(); err != nil {
+			return fmt.Errorf("persist state after removing devices %v: %w", names, err)
+		}
 		return nil
 	}
-	if err := m.persist(); err != nil {
-		return fmt.Errorf("persist state after removing devices %v: %w", names, err)
-	}
-	return nil
 }
 
 // ListDevices returns a copy of the recorded runtime devices.

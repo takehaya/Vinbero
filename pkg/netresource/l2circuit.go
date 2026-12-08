@@ -86,10 +86,10 @@ func (m *ResourceManager) SaveL2Circuits(circuits []ManagedL2Circuit) error {
 		return nil
 	}
 	m.state.RuntimeL2Circuits = c
-	data, err := json.MarshalIndent(m.state, "", "  ")
+	data, gen, err := m.marshalLocked()
 	m.mu.Unlock()
 	if err == nil {
-		err = writeFileAtomic(m.statePath, data)
+		err = writeStateFile(m.statePath, data)
 	}
 	if err != nil {
 		m.fileBehind.Store(true)
@@ -99,6 +99,7 @@ func (m *ResourceManager) SaveL2Circuits(circuits []ManagedL2Circuit) error {
 		return fmt.Errorf("persist state after updating L2 circuits: %w", err)
 	}
 	m.fileBehind.Store(false)
+	m.noted(gen)
 	return nil
 }
 

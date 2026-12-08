@@ -177,10 +177,10 @@ func saveReverting[T any](m *ResourceManager, field func(*ManagedState) *T, v T,
 		return nil
 	}
 	*p = v
-	data, err := json.MarshalIndent(m.state, "", "  ")
+	data, gen, err := m.marshalLocked()
 	m.mu.Unlock()
 	if err == nil {
-		err = writeFileAtomic(m.statePath, data)
+		err = writeStateFile(m.statePath, data)
 	}
 	if err != nil {
 		m.fileBehind.Store(true)
@@ -190,6 +190,7 @@ func saveReverting[T any](m *ResourceManager, field func(*ManagedState) *T, v T,
 		return fmt.Errorf("persist state after updating %s: %w", what, err)
 	}
 	m.fileBehind.Store(false)
+	m.noted(gen)
 	return nil
 }
 

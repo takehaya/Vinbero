@@ -250,25 +250,6 @@ func loadState(path string) (*ManagedState, error) {
 	return &state, nil
 }
 
-// persist snapshots the state under the read lock and writes it to the state
-// file atomically. Callers must NOT hold m.mu (RWMutex is not reentrant); the
-// file I/O happens outside the lock so a slow disk does not stall readers.
-// writeMu spans the snapshot and the rename: the VRF service and the device
-// service persist independently, and an older snapshot must not be renamed
-// in after a newer one.
-func (m *ResourceManager) persist() error {
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-	m.mu.RLock()
-	data, err := json.MarshalIndent(m.state, "", "  ")
-	m.mu.RUnlock()
-	if err == nil {
-		err = writeFileAtomic(m.statePath, data)
-	}
-	m.fileBehind.Store(err != nil)
-	return err
-}
-
 // writeFileAtomic writes data to path through a same-directory temp file and
 // a rename, fsyncing both the file and the directory. A crash or an ENOSPC
 // mid-write leaves the previous file intact instead of a truncated one --

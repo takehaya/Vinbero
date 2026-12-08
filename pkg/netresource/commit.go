@@ -1,0 +1,146 @@
+package netresource
+
+import (
+	"encoding/json"
+	"sync"
+)
+
+// Group commit. A change to the state that keeps its record when the write
+// fails (VRF objects, devices, bridges, VRF devices, members, the Drop
+// records) is made in memory under mu and then numbered (staged). Its saver
+// waits until a write of a snapshot numbered at or above its change is
+// durable (waitDurable). One saver at a time writes, the latest snapshot of
+// the whole state, so the changes made while a write was in flight share the
+// next write and its fsyncs instead of taking one each.
+//
+// A snapshot holds every change numbered before it: the number is taken
+// after the change, outside mu, and the writer reads it under mu while it
+// marshals the state, so a snapshot numbered n holds the changes numbered up
+// to n, and the changes a later one depends on (they were made before it)
+// with them. Snapshots are written one at a time, under writeMu, in the order
+// they were taken, so an older one never replaces a newer one on disk.
+//
+// The savers that put their previous record back when the write fails (VRF
+// bindings, L2 circuits, locators, Ethernet Segments, the VRF policy) write
+// under writeMu themselves, from the swap to the revert, as before; the group
+// writer takes writeMu too, so it never puts a record on disk that such a
+// saver is about to take back. Their successful writes count as durable
+// snapshots.
+
+// writeStateFile writes the state file; tests replace it.
+var writeStateFile = writeFileAtomic
+
+// committer is the group commit's bookkeeping, guarded by mu.
+type committer struct {
+	mu   sync.Mutex
+	cond *sync.Cond
+	// durable is the number of the latest snapshot written and synced.
+	durable uint64
+	// writing is set while a saver writes for the waiters.
+	writing bool
+	// last is the latest write: its sequence number, the number of its
+	// snapshot and its error.
+	last struct {
+		seq uint64
+		gen uint64
+		err error
+	}
+}
+
+// staged numbers a change just made to the state.
+func (m *ResourceManager) stage() uint64 { return m.staged.Add(1) }
+
+// persist waits until a snapshot holding every change made so far is on
+// disk.
+func (m *ResourceManager) persist() error { return m.waitDurable(m.stage()) }
+
+// persistLater numbers the change just made and returns the wait for it, for
+// a caller that lets go of its own locks before waiting.
+func (m *ResourceManager) persistLater() func() error {
+	g := m.stage()
+	return func() error { return m.waitDurable(g) }
+}
+
+// Synced returns the wait for every change made so far, for a caller that
+// changed nothing but must not report a state that is not on disk yet.
+func (m *ResourceManager) Synced() func() error {
+	g := m.staged.Load()
+	return func() error { return m.waitDurable(g) }
+}
+
+// waitDurable returns nil once a snapshot numbered g or above is durable. It
+// returns the error of a write that held change g and failed, if that write
+// began after the call: a caller that comes after a failure has a write of
+// its own tried. When nobody writes, the caller writes.
+func (m *ResourceManager) waitDurable(g uint64) error {
+	c := &m.commit
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cond == nil {
+		c.cond = sync.NewCond(&c.mu)
+	}
+	seen := c.last.seq
+	for {
+		if c.durable >= g {
+			return nil
+		}
+		if c.last.seq > seen && c.last.gen >= g && c.last.err != nil {
+			return c.last.err
+		}
+		if c.writing {
+			c.cond.Wait()
+			continue
+		}
+		c.writing = true
+		c.mu.Unlock()
+		gen, err := m.writeSnapshot()
+		c.mu.Lock()
+		c.writing = false
+		c.noteLocked(gen, err)
+	}
+}
+
+// writeSnapshot writes the current state and returns its number.
+func (m *ResourceManager) writeSnapshot() (uint64, error) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.mu.RLock()
+	data, gen, err := m.marshalLocked()
+	m.mu.RUnlock()
+	if err == nil {
+		err = writeStateFile(m.statePath, data)
+	}
+	m.fileBehind.Store(err != nil)
+	return gen, err
+}
+
+// marshalLocked encodes the state and returns the number of its snapshot.
+// The caller holds mu.
+func (m *ResourceManager) marshalLocked() ([]byte, uint64, error) {
+	gen := m.staged.Load()
+	data, err := json.MarshalIndent(m.state, "", "  ")
+	return data, gen, err
+}
+
+// noted records a durable snapshot written outside the group commit (a
+// reverting saver's), so the changes it held are not written again.
+func (m *ResourceManager) noted(gen uint64) {
+	c := &m.commit
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cond == nil {
+		c.cond = sync.NewCond(&c.mu)
+	}
+	c.noteLocked(gen, nil)
+}
+
+// noteLocked records a finished write and wakes the waiters. The caller
+// holds mu.
+func (c *committer) noteLocked(gen uint64, err error) {
+	c.last.seq++
+	c.last.gen, c.last.err = gen, err
+	if err == nil && gen > c.durable {
+		c.durable = gen
+	}
+	c.cond.Broadcast()
+}

@@ -1,7 +1,6 @@
 package netresource
 
 import (
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -17,7 +16,14 @@ type ResourceManager struct {
 	statePath string
 	state     *ManagedState
 	mu        sync.RWMutex
-	writeMu   sync.Mutex // serializes persist (see there)
+	// writeMu serializes the writes of the state file: the group commit's
+	// (commit.go) and the reverting savers', each from its snapshot to its
+	// rename, so an older snapshot is never renamed in after a newer one.
+	writeMu sync.Mutex
+	// staged numbers the changes made to state; commit groups their
+	// writes (commit.go).
+	staged atomic.Uint64
+	commit committer
 	// fileBehind is set when a write of the state file failed, so the file
 	// may lack what memory holds; the next save then writes even a record
 	// equal to the one in memory. Changed under writeMu.
@@ -209,14 +215,24 @@ func (m *ResourceManager) VrfObjects() *ManagedVrfObjects {
 // SaveVrfObjects records the VRF objects and writes the state file. On a
 // persist failure the record stays in memory and the next persist writes it.
 func (m *ResourceManager) SaveVrfObjects(objs ManagedVrfObjects) error {
+	return m.SaveVrfObjectsLater(objs)()
+}
+
+// SaveVrfObjectsLater is SaveVrfObjects for a caller that lets go of its own
+// locks before it waits: it records the VRF objects and returns the wait for
+// the write.
+func (m *ResourceManager) SaveVrfObjectsLater(objs ManagedVrfObjects) func() error {
 	c := objs.clone()
 	m.mu.Lock()
 	m.state.VrfObjects = c
 	m.mu.Unlock()
-	if err := m.persist(); err != nil {
-		return fmt.Errorf("persist state after updating VRF objects: %w", err)
+	wait := m.persistLater()
+	return func() error {
+		if err := wait(); err != nil {
+			return fmt.Errorf("persist state after updating VRF objects: %w", err)
+		}
+		return nil
 	}
-	return nil
 }
 
 // DropRuntimeVrfBindings records the VRF bindings with some dropped and
@@ -265,10 +281,10 @@ func (m *ResourceManager) SaveRuntimeVrfBindings(bindings []ManagedVrfBinding) e
 		return nil
 	}
 	m.state.RuntimeVrfBindings = c
-	data, err := json.MarshalIndent(m.state, "", "  ")
+	data, gen, err := m.marshalLocked()
 	m.mu.Unlock()
 	if err == nil {
-		err = writeFileAtomic(m.statePath, data)
+		err = writeStateFile(m.statePath, data)
 	}
 	if err != nil {
 		m.fileBehind.Store(true)
@@ -278,5 +294,6 @@ func (m *ResourceManager) SaveRuntimeVrfBindings(bindings []ManagedVrfBinding) e
 		return fmt.Errorf("persist state after updating VRF bindings: %w", err)
 	}
 	m.fileBehind.Store(false)
+	m.noted(gen)
 	return nil
 }
