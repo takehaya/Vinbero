@@ -378,3 +378,57 @@ func TestSDKPluginParameterizedLocalSIDAndHeadendArgument(t *testing.T) {
 		t.Fatalf("receiver headend declaration = %+v, want segment fd00:bb:0:1:1234:5678::", decl)
 	}
 }
+
+func TestSDKPluginScopedBGPMetadataAndMatchFilters(t *testing.T) {
+	sender := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
+		Capabilities: []string{"advertise", "local_sid"},
+		Behaviors:    []uint16{0x8001},
+		Scope: cplane.ScopeSpec{
+			Locators:             []string{"main"},
+			VRFs:                 []string{"vpn-a"},
+			EndpointSlots:        []uint32{33},
+			PrefixSIDSubSubTLVs:  []uint32{252},
+			LargeCommunityAdmins: []uint32{65000},
+		},
+		Config: []byte(`{"schema_version":1,"routing":{"prefix":"10.88.0.0/24","next_hop":"2001:db8::1","prefix_sid_sub_sub_tlvs":[{"type":252,"value_hex":"deadbeef"}],"large_communities":["65000:100:200"]}}`),
+	})
+	last, ok := sender.LastDeclaration()
+	if !ok || len(last.Routes) != 1 {
+		t.Fatalf("sender last declaration = %+v, want 1 advertised route", last)
+	}
+	r := last.Routes[0]
+	if len(r.GetPrefixSidSubSubTlvs()) != 1 || r.GetPrefixSidSubSubTlvs()[0].GetType() != 252 {
+		t.Fatalf("sender Sub-Sub-TLVs = %+v, want type 252", r.GetPrefixSidSubSubTlvs())
+	}
+	if len(r.GetLargeCommunities()) != 1 || r.GetLargeCommunities()[0].GetGlobalAdmin() != 65000 {
+		t.Fatalf("sender LargeCommunities = %+v, want admin 65000", r.GetLargeCommunities())
+	}
+
+	receiver := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
+		Capabilities: []string{"headend"},
+		Behaviors:    []uint16{0x8001},
+		Scope:        cplane.ScopeSpec{HeadendPrefixes: []string{"10.0.0.0/8"}},
+		Config:       []byte(`{"schema_version":1,"routing":{"match_sub_sub_tlv_type":252,"match_large_community":"65000:100:200"}}`),
+	})
+	nonMatching := advertise("10.88.1.0/24", "fd00:bb::1")
+	nonMatching.EndpointBehavior = 0x8001
+	nonMatching.LargeCommunities = []*v1.PluginLargeCommunity{{GlobalAdmin: 65000, LocalData1: 100, LocalData2: 999}}
+	if _, err := receiver.Route(nonMatching); err != nil {
+		t.Fatalf("receiver non-matching route: %v", err)
+	}
+	if decl, ok := receiver.LastDeclaration(); ok && len(decl.Entries) > 0 {
+		t.Fatalf("receiver steered non-matching route: %+v", decl)
+	}
+
+	matching := advertise("10.88.0.0/24", "fd00:bb::1")
+	matching.EndpointBehavior = 0x8001
+	matching.PrefixSidSubSubTlvs = []*v1.PluginPrefixSidSubSubTlv{{Type: 252, Value: []byte{0xde, 0xad, 0xbe, 0xef}}}
+	matching.LargeCommunities = []*v1.PluginLargeCommunity{{GlobalAdmin: 65000, LocalData1: 100, LocalData2: 200}}
+	if _, err := receiver.Route(matching); err != nil {
+		t.Fatalf("receiver matching route: %v", err)
+	}
+	decl, ok := receiver.LastDeclaration()
+	if !ok || len(decl.Entries) != 1 || decl.Entries[0].TriggerPrefix != "10.88.0.0/24" {
+		t.Fatalf("receiver headend declaration = %+v, want 10.88.0.0/24", decl)
+	}
+}

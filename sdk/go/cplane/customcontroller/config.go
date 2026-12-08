@@ -1,6 +1,7 @@
 package customcontroller
 
 import (
+	"encoding/hex"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -45,11 +46,26 @@ type Config struct {
 	HeadendArgumentLen uint32
 	HeadendArgument    uint64
 	HeadendPrefixes    []netip.Prefix
+	// PrefixSIDSubSubTLVs and LargeCommunities are optional scope-authorized
+	// metadata attached to advertised VPNv4 routes.
+	PrefixSIDSubSubTLVs []cplane.PrefixSIDSubSubTLV
+	LargeCommunities    []cplane.LargeCommunity
+	// MatchSubSubTLVType and MatchLargeCommunity optionally restrict which
+	// received routes this controller steers on the headend side.
+	MatchSubSubTLVType  *uint8
+	MatchLargeCommunity *cplane.LargeCommunity
 	// ReceiveNone accepts no routes. Resolve sets it when the headend scope
 	// has no IPv4 prefix, where the host would refuse every IPv4 entry.
 	// Otherwise an empty HeadendPrefixes accepts every IPv4 prefix.
 	ReceiveNone bool
 	AuxRaw      []byte
+}
+
+// SubSubTLVSpec is one JSON-configured custom Prefix-SID Information
+// Sub-Sub-TLV (type 2..254) with a hex-encoded payload.
+type SubSubTLVSpec struct {
+	Type     uint8  `json:"type"`
+	ValueHex string `json:"value_hex"`
 }
 
 func (c Config) allocates() bool { return c.Locator != "" && c.Slot != 0 }
@@ -61,18 +77,22 @@ func (c Config) advertises() bool {
 // takes the value the registration already determines. A key that is present
 // is validated as given, including an empty string or zero.
 type Routing struct {
-	Behavior           *uint32   `json:"behavior"`
-	Locator            *string   `json:"locator"`
-	Prefix             *string   `json:"prefix"`
-	VRF                *string   `json:"vrf"`
-	Slot               *uint32   `json:"slot"`
-	NextHop            *string   `json:"next_hop"`
-	DecapVRF           *string   `json:"decap_vrf"`
-	ArgumentLen        *uint32   `json:"argument_len"`
-	HeadendVRF         *string   `json:"headend_vrf"`
-	HeadendArgumentLen *uint32   `json:"headend_argument_len"`
-	HeadendArgument    *uint64   `json:"headend_argument"`
-	HeadendPrefixes    *[]string `json:"headend_prefixes"`
+	Behavior            *uint32          `json:"behavior"`
+	Locator             *string          `json:"locator"`
+	Prefix              *string          `json:"prefix"`
+	VRF                 *string          `json:"vrf"`
+	Slot                *uint32          `json:"slot"`
+	NextHop             *string          `json:"next_hop"`
+	DecapVRF            *string          `json:"decap_vrf"`
+	ArgumentLen         *uint32          `json:"argument_len"`
+	HeadendVRF          *string          `json:"headend_vrf"`
+	HeadendArgumentLen  *uint32          `json:"headend_argument_len"`
+	HeadendArgument     *uint64          `json:"headend_argument"`
+	HeadendPrefixes     *[]string        `json:"headend_prefixes"`
+	PrefixSIDSubSubTLVs *[]SubSubTLVSpec `json:"prefix_sid_sub_sub_tlvs"`
+	LargeCommunities    *[]string        `json:"large_communities"`
+	MatchSubSubTLVType  *uint8           `json:"match_sub_sub_tlv_type"`
+	MatchLargeCommunity *string          `json:"match_large_community"`
 }
 
 type configuration struct {
@@ -197,6 +217,55 @@ func (r Routing) resolveAdvertiseFields(g cplane.Grants, c *Config) error {
 		return fmt.Errorf("routing.next_hop: expected a usable IPv6 address (got %q)", *r.NextHop)
 	}
 	c.NextHop = nextHop.String()
+	return r.resolveAdvertiseMetadata(g, c)
+}
+
+func (r Routing) resolveAdvertiseMetadata(g cplane.Grants, c *Config) error {
+	if r.PrefixSIDSubSubTLVs != nil {
+		for _, spec := range *r.PrefixSIDSubSubTLVs {
+			if spec.Type < 2 || spec.Type > 254 {
+				return fmt.Errorf("routing.prefix_sid_sub_sub_tlvs: type %d must be in [2,254]", spec.Type)
+			}
+			if len(g.PrefixSIDSubSubTLVs) > 0 && !slices.Contains(g.PrefixSIDSubSubTLVs, uint32(spec.Type)) {
+				return fmt.Errorf("routing.prefix_sid_sub_sub_tlvs: type %d is outside registration grants", spec.Type)
+			}
+			val, err := hex.DecodeString(spec.ValueHex)
+			if err != nil {
+				return fmt.Errorf("routing.prefix_sid_sub_sub_tlvs type %d: invalid hex %q: %w", spec.Type, spec.ValueHex, err)
+			}
+			c.PrefixSIDSubSubTLVs = append(c.PrefixSIDSubSubTLVs, cplane.PrefixSIDSubSubTLV{Type: spec.Type, Value: val})
+		}
+	}
+	if r.LargeCommunities != nil {
+		for _, raw := range *r.LargeCommunities {
+			lc, err := cplane.ParseLargeCommunity(raw)
+			if err != nil {
+				return fmt.Errorf("routing.large_communities: %w", err)
+			}
+			if len(g.LargeCommunityAdmins) > 0 && !slices.Contains(g.LargeCommunityAdmins, lc.GlobalAdmin) {
+				return fmt.Errorf("routing.large_communities: %s admin %d is outside registration grants", lc, lc.GlobalAdmin)
+			}
+			c.LargeCommunities = append(c.LargeCommunities, lc)
+		}
+	}
+	return nil
+}
+
+func (r Routing) resolveReceiveMetadataFilters(c *Config) error {
+	if r.MatchSubSubTLVType != nil {
+		t := *r.MatchSubSubTLVType
+		if t < 2 || t > 254 {
+			return fmt.Errorf("routing.match_sub_sub_tlv_type must be in [2,254] (got %d)", t)
+		}
+		c.MatchSubSubTLVType = &t
+	}
+	if r.MatchLargeCommunity != nil {
+		lc, err := cplane.ParseLargeCommunity(*r.MatchLargeCommunity)
+		if err != nil {
+			return fmt.Errorf("routing.match_large_community: %w", err)
+		}
+		c.MatchLargeCommunity = &lc
+	}
 	return nil
 }
 
@@ -233,6 +302,9 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 		return Config{}, err
 	}
 	if err = r.resolveHeadendArgumentFields(&c); err != nil {
+		return Config{}, err
+	}
+	if err = r.resolveReceiveMetadataFilters(&c); err != nil {
 		return Config{}, err
 	}
 	advertises := r.Prefix != nil || r.VRF != nil || r.NextHop != nil

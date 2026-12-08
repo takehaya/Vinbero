@@ -65,8 +65,13 @@ const FeatureHeadendVRF uint64 = 4
 // reports sid_structure on PluginLocalSidAllocated and PluginRoute.
 const FeatureLocalSIDArgument uint64 = 8
 
+// FeatureScopedBGPMetadata says the host honors scope-authorized custom
+// Prefix-SID Sub-Sub-TLVs (types 2..254) and BGP Large Communities (RFC 8092)
+// on advertisements and reports them on received PluginRoute events.
+const FeatureScopedBGPMetadata uint64 = 16
+
 // HostFeatures is the bitmap input_features reports.
-const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument
+const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata
 
 // HostModule is the import module name for Vinbero's capability functions.
 // WASI runtime services are linked separately as wasi_snapshot_preview1.

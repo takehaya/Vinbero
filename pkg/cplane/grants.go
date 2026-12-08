@@ -20,14 +20,16 @@ import (
 // grants can only have declarations refused.
 func EncodeGrants(caps wasm.Capabilities, families []bgp.Family, behaviors []uint16, scope Scope) ([]byte, error) {
 	msg := &v1.PluginGrants{
-		Version:         1,
-		Capabilities:    caps.Names(),
-		Locators:        append([]string(nil), scope.Locators...),
-		Vrfs:            append([]string(nil), scope.VRFs...),
-		HeadendPrefixes: scope.HeadendPrefixStrings(),
-		HeadendV4Slots:  append([]uint32(nil), scope.HeadendV4Slots...),
-		HeadendV6Slots:  append([]uint32(nil), scope.HeadendV6Slots...),
-		EndpointSlots:   append([]uint32(nil), scope.EndpointSlots...),
+		Version:              1,
+		Capabilities:         caps.Names(),
+		Locators:             append([]string(nil), scope.Locators...),
+		Vrfs:                 append([]string(nil), scope.VRFs...),
+		HeadendPrefixes:      scope.HeadendPrefixStrings(),
+		HeadendV4Slots:       append([]uint32(nil), scope.HeadendV4Slots...),
+		HeadendV6Slots:       append([]uint32(nil), scope.HeadendV6Slots...),
+		EndpointSlots:        append([]uint32(nil), scope.EndpointSlots...),
+		PrefixSidSubSubTlvs:  append([]uint32(nil), scope.PrefixSIDSubSubTLVs...),
+		LargeCommunityAdmins: append([]uint32(nil), scope.LargeCommunityAdmins...),
 	}
 	// A registration may repeat a family or behavior; the plugin sees each
 	// once, so a repeated claim still counts as a single claimed behavior.

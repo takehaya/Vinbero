@@ -38,6 +38,10 @@ var (
 	// ArgumentLen for a host that does not report FeatureLocalSIDArgument:
 	// an older host would ignore the field and install a /128 dispatch entry.
 	ErrNoLocalSIDArgument = errors.New("cplane: this host does not support parameterized local SIDs (no local SID argument feature); declare argument_len=0 or use a daemon that has the feature")
+	// ErrNoScopedBGPMetadata refuses an advertised route carrying custom
+	// Prefix-SID Sub-Sub-TLVs or Large Communities for a host that does not
+	// report FeatureScopedBGPMetadata.
+	ErrNoScopedBGPMetadata = errors.New("cplane: this host does not support scoped BGP metadata (no scoped BGP metadata feature); omit metadata or use a daemon that has the feature")
 )
 
 type ApplyError struct {
@@ -96,7 +100,23 @@ func (c *Client) checkHeadendVRFs(entries []HeadendEntry) error {
 	return nil
 }
 func (c *Client) ApplyAdvertise(routes []AdvertisedRoute) error {
+	if err := c.checkAdvertisedMetadata(routes); err != nil {
+		return err
+	}
 	return c.apply(Advertise, len(routes), func(i int) []byte { return encodeAdvertised(routes[i]) })
+}
+
+func (c *Client) checkAdvertisedMetadata(routes []AdvertisedRoute) error {
+	for _, r := range routes {
+		if len(r.PrefixSIDSubSubTLVs) == 0 && len(r.LargeCommunities) == 0 {
+			continue
+		}
+		if fh, ok := c.Host.(FeatureHost); ok && fh.Features()&FeatureScopedBGPMetadata != 0 {
+			return nil
+		}
+		return ErrNoScopedBGPMetadata
+	}
+	return nil
 }
 func (c *Client) ApplyLocalSIDs(sids []LocalSID) error {
 	if err := c.checkLocalSIDArguments(sids); err != nil {
@@ -194,6 +214,19 @@ func encodeAdvertised(route AdvertisedRoute) []byte {
 	body.Uint(5, uint64(route.EndpointBehavior))
 	body.String(7, route.NextHop)
 	body.String(8, route.VRF)
+	for _, sub := range route.PrefixSIDSubSubTLVs {
+		var sb wire.Encoder
+		sb.Uint(1, uint64(sub.Type))
+		sb.Bytes(2, sub.Value)
+		body.Message(9, sb)
+	}
+	for _, lc := range route.LargeCommunities {
+		var lb wire.Encoder
+		lb.Uint(1, uint64(lc.GlobalAdmin))
+		lb.Uint(2, uint64(lc.LocalData1))
+		lb.Uint(3, uint64(lc.LocalData2))
+		body.Message(10, lb)
+	}
 	chunk.Message(2, body)
 	return chunk
 }

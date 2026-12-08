@@ -94,12 +94,14 @@ func (s *PluginServer) CplanePluginRegister(
 	// domain rule checked inside Manager.Register, so it holds on the
 	// restore path too and not only for an operator's RPC.
 	scope, err := cplane.ParseScope(cplane.ScopeSpec{
-		Locators:        msg.GetScope().GetLocators(),
-		VRFs:            msg.GetScope().GetVrfs(),
-		HeadendPrefixes: msg.GetScope().GetHeadendPrefixes(),
-		HeadendV4Slots:  msg.GetScope().GetHeadendV4Slots(),
-		HeadendV6Slots:  msg.GetScope().GetHeadendV6Slots(),
-		EndpointSlots:   msg.GetScope().GetEndpointSlots(),
+		Locators:             msg.GetScope().GetLocators(),
+		VRFs:                 msg.GetScope().GetVrfs(),
+		HeadendPrefixes:      msg.GetScope().GetHeadendPrefixes(),
+		HeadendV4Slots:       msg.GetScope().GetHeadendV4Slots(),
+		HeadendV6Slots:       msg.GetScope().GetHeadendV6Slots(),
+		EndpointSlots:        msg.GetScope().GetEndpointSlots(),
+		PrefixSIDSubSubTLVs:  msg.GetScope().GetPrefixSidSubSubTlvs(),
+		LargeCommunityAdmins: msg.GetScope().GetLargeCommunityAdmins(),
 	})
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
@@ -211,12 +213,14 @@ func (s *PluginServer) CplanePluginStats(
 			MemoryPeakPages:     st.MemoryPeakPages,
 			MemoryMaxPages:      st.MemoryMaxPages,
 			Scope: &v1.CplanePluginScope{
-				Locators:        st.Scope.Locators,
-				Vrfs:            st.Scope.VRFs,
-				HeadendPrefixes: st.Scope.HeadendPrefixStrings(),
-				HeadendV4Slots:  st.Scope.HeadendV4Slots,
-				HeadendV6Slots:  st.Scope.HeadendV6Slots,
-				EndpointSlots:   st.Scope.EndpointSlots,
+				Locators:             st.Scope.Locators,
+				Vrfs:                 st.Scope.VRFs,
+				HeadendPrefixes:      st.Scope.HeadendPrefixStrings(),
+				HeadendV4Slots:       st.Scope.HeadendV4Slots,
+				HeadendV6Slots:       st.Scope.HeadendV6Slots,
+				EndpointSlots:        st.Scope.EndpointSlots,
+				PrefixSidSubSubTlvs:  st.Scope.PrefixSIDSubSubTLVs,
+				LargeCommunityAdmins: st.Scope.LargeCommunityAdmins,
 			},
 		})
 	}
