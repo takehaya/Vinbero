@@ -9,6 +9,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // fakeAdvertiser records what was originated and withdrawn.
@@ -455,5 +456,118 @@ func TestFailedWithdrawKeepsTheRouteAndItsLease(t *testing.T) {
 		vpnRoute("10.0.1.0/24", "fd00:2::1").key(),
 	}, ownerB); err == nil {
 		t.Error("another owner took the lease on a route that is still advertised")
+	}
+}
+
+// An owner the tracker cannot attribute routes to is refused before
+// anything is looked up or sent.
+func TestAdvertiseSetApplyRefusesAnEmptyOwner(t *testing.T) {
+	set := NewAdvertiseSet(&fakeAdvertiser{}, NewLeases())
+	_, err := set.Apply(context.Background(), "", []AdvertisedRoute{
+		vpnRoute("10.0.1.0/24", "fd00:2::1"),
+	}, unlimited)
+	if !errors.Is(err, bpf.ErrEmptyOwner) {
+		t.Fatalf("empty owner = %v, want ErrEmptyOwner", err)
+	}
+}
+
+// A route the encoder cannot canonicalize is refused during validation,
+// before the withdraw phase can take the live set down with it.
+func TestAdvertiseSetCanonicalizeFailureLeavesTheLiveSetAlone(t *testing.T) {
+	ctx := context.Background()
+	adv := &fakeAdvertiser{}
+	set := NewAdvertiseSet(adv, NewLeases())
+
+	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
+		vpnRoute("10.0.1.0/24", "fd00:2::1"),
+	}, unlimited); err != nil {
+		t.Fatalf("first apply: %v", err)
+	}
+	bad := vpnRoute("10.0.2.0/24", "fd00:2::2")
+	bad.RD = "notanrd"
+	_, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
+		vpnRoute("10.0.1.0/24", "fd00:2::1"),
+		bad,
+	}, unlimited)
+	if err == nil {
+		t.Fatal("a route the encoder cannot canonicalize was accepted")
+	}
+	if !strings.Contains(err.Error(), "notanrd") {
+		t.Errorf("error does not name the refused route distinguisher: %v", err)
+	}
+	if _, withdrawn := adv.counts(); withdrawn != 0 {
+		t.Errorf("the failed declaration withdrew %d routes", withdrawn)
+	}
+	if got := set.LiveCount(ownerA); got != 1 {
+		t.Errorf("live set holds %d routes, want the one already advertised", got)
+	}
+}
+
+// A failed advertisement leaves the routes already sent in place and frees
+// the leases of the declared routes that never went out: the failed one and
+// every one after it. Holding those leases would deny another plugin a
+// route this owner does not advertise.
+func TestAdvertiseSetFailedAdvertisementReleasesOnlyUnoriginatedLeases(t *testing.T) {
+	ctx := context.Background()
+	leases := NewLeases()
+	adv := &fakeAdvertiser{failOn: "10.0.2.0/24"}
+	set := NewAdvertiseSet(adv, leases)
+	desired := []AdvertisedRoute{
+		vpnRoute("10.0.1.0/24", "fd00:2::1"),
+		vpnRoute("10.0.2.0/24", "fd00:2::2"),
+		vpnRoute("10.0.3.0/24", "fd00:2::3"),
+	}
+	res, err := set.Apply(ctx, ownerA, desired, unlimited)
+	if err == nil {
+		t.Fatal("a failed advertisement was reported as success")
+	}
+	if !strings.Contains(err.Error(), "10.0.2.0/24") {
+		t.Errorf("error does not name the failed route: %v", err)
+	}
+	if res.Created != 1 {
+		t.Errorf("result = %+v, want the one route advertised before the failure", res)
+	}
+	if got := set.LiveCount(ownerA); got != 1 {
+		t.Errorf("live set holds %d routes, want the one advertised", got)
+	}
+	if _, held := leases.HolderOf(LeaseAdvertise, desired[0].key()); !held {
+		t.Error("the originated route lost its lease")
+	}
+	for _, r := range desired[1:] {
+		if holder, held := leases.HolderOf(LeaseAdvertise, r.key()); held {
+			t.Errorf("%s is still leased to %q after never being advertised", r.Prefix, holder)
+		}
+	}
+}
+
+// The tracker is usable without a lease table: both phases run, and a
+// failure still reports rather than tripping over a nil lease set.
+func TestAdvertiseSetWithoutLeases(t *testing.T) {
+	ctx := context.Background()
+	adv := &fakeAdvertiser{}
+	set := NewAdvertiseSet(adv, nil)
+
+	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
+		vpnRoute("10.0.1.0/24", "fd00:2::1"),
+		vpnRoute("10.0.2.0/24", "fd00:2::2"),
+	}, unlimited); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	res, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
+		vpnRoute("10.0.1.0/24", "fd00:2::1"),
+	}, unlimited)
+	if err != nil {
+		t.Fatalf("narrowing apply: %v", err)
+	}
+	if res.Pruned != 1 || set.LiveCount(ownerA) != 1 {
+		t.Fatalf("result = %+v, live = %d, want one pruned and one live",
+			res, set.LiveCount(ownerA))
+	}
+	adv.failOn = "10.0.2.0/24"
+	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
+		vpnRoute("10.0.1.0/24", "fd00:2::1"),
+		vpnRoute("10.0.2.0/24", "fd00:2::2"),
+	}, unlimited); err == nil {
+		t.Fatal("a failed advertisement with no leases was reported as success")
 	}
 }
