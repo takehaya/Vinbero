@@ -145,17 +145,19 @@ func TestMigrateReadOnlyPins(t *testing.T) {
 	}
 	// What the earlier programs hold is untouched and apart from the new
 	// maps: they keep forwarding with one consistent set until replaced.
-	for _, old := range []*ebpf.Map{oldSID, oldOwner} {
-		info, _ := old.Info()
-		if pinned, err := ebpf.LoadPinnedMap(filepath.Join(dir, info.Name), nil); err == nil {
-			pinnedInfo, _ := pinned.Info()
-			oldID, _ := info.ID()
-			newID, _ := pinnedInfo.ID()
-			if oldID == newID {
-				t.Errorf("%s: the pin still names the earlier map", info.Name)
-			}
-			_ = pinned.Close()
+	for name, old := range map[string]*ebpf.Map{"sid_function_map": oldSID, "bd_peer_owner_map": oldOwner} {
+		pinned, err := ebpf.LoadPinnedMap(filepath.Join(dir, name), nil)
+		if err != nil {
+			t.Fatal(err)
 		}
+		oldInfo, _ := old.Info()
+		pinnedInfo, _ := pinned.Info()
+		oldID, okOld := oldInfo.ID()
+		newID, okNew := pinnedInfo.ID()
+		if !okOld || !okNew || oldID == newID {
+			t.Errorf("%s: the pin still names the earlier map (ids %d and %d)", name, oldID, newID)
+		}
+		_ = pinned.Close()
 	}
 	got := make([]byte, len(sidValue))
 	if err := oldSID.Lookup(sidKey, &got); err != nil || !bytes.Equal(got, sidValue) || oldSID.Flags()&unix.BPF_F_RDONLY_PROG != 0 {

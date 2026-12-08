@@ -127,6 +127,12 @@ const migratingPinSuffix = "_migrating"
 // recreatePin replaces the map pinned at path with a new one from ms that
 // holds the old map's entries.
 func recreatePin(ms *ebpf.MapSpec, path string) error {
+	// A pin a crashed run left beside this one goes first, before another
+	// copy of the map is made.
+	tmp := path + migratingPinSuffix
+	if err := unix.Unlink(tmp); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("removing a stale pin: %w", err)
+	}
 	old, err := ebpf.LoadPinnedMap(path, nil)
 	if err != nil {
 		return err
@@ -144,10 +150,6 @@ func recreatePin(ms *ebpf.MapSpec, path string) error {
 	}
 	// Pinned beside the old pin first, so the replacement is one rename
 	// and a crash leaves either the old pin or the new one, never neither.
-	tmp := path + migratingPinSuffix
-	if err := unix.Unlink(tmp); err != nil && !errors.Is(err, unix.ENOENT) {
-		return fmt.Errorf("removing a stale pin: %w", err)
-	}
 	if err := m.Pin(tmp); err != nil {
 		return fmt.Errorf("pinning the new map: %w", err)
 	}
