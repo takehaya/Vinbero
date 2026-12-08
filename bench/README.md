@@ -114,7 +114,8 @@ binary、WASM を保存し、その snapshot だけで最後まで実行しま�
 tracked diff、使用ファイルの SHA-256、kernel、CPU topology、governor、実行順と時刻を
 `suite.json` と関連ファイルに残します。dirty な checkout の commit だけでは実行内容を
 復元できないので、snapshot と `source.diff` も保管してください。
-各試行も binary と raw CSV を保持するため、99試行では十数 GiB の空き容量が必要です。
+各試行は snapshot の binary を hard link で参照し、raw CSV だけを個別に保持します。
+binary は1回分だけ容量を使うので、必要な空き容量は主に試行数と rate で決まります。
 実際の binary size と rate から開始前に容量を見積もります。
 
 失敗や SIGINT / SIGTERM が起きたら次の試行を始めず、子の後始末を待ちます。

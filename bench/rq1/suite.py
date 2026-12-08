@@ -389,16 +389,12 @@ def builds_of(builds, mode):
     return [builds['base']] + (list(builds['extra']) if mode in builds['modes'] else [])
 
 
-def build_bytes(builds, tasks):
-    """Disk an added build needs beyond estimate_bytes, which counts every
-    task's vinberod copy at the checkout's size: its snapshot, and for each
-    task scheduled on it the size by which it exceeds the checkout's."""
+def build_bytes(builds):
+    """Disk the added builds need beyond estimate_bytes: one snapshot each,
+    which the trials scheduled on them hard-link."""
     if not builds:
         return 0
-    base = (ROOT / 'out/bin/vinberod').stat().st_size
-    sizes = {name: Path(path).stat().st_size for name, path in builds['extra'].items()}
-    on_build = sum(max(0, sizes[t['build']] - base) for t in tasks if t.get('build') in sizes)
-    return sum(sizes.values()) + on_build
+    return sum(Path(path).stat().st_size for path in builds['extra'].values())
 
 
 def build_env(builds, task, source):
@@ -417,15 +413,32 @@ def load_thresholds(path):
     return thresholds
 
 
+def raw_bytes(rate, ladder, task):
+    """An upper bound on the raw records of one trial. A probe costs about
+    60 bytes across the sender's and receivers' records, an update about
+    700 across the generator's log and mapwatch's, an advertised prefix
+    about 2 KB across the initial advertisement and the state listings, and
+    a second of the trial about 7 KB of samples; the bound allows for each
+    to grow by a third or more. A burst sends no probes and offers its
+    updates once."""
+    if not ladder:
+        return rate * 3 * 100
+    level = task.get('level', 'r0')
+    burst = level.startswith('b')
+    seconds = ladder['burst_seconds'] if burst else ladder['seconds']
+    probes = 0 if burst else rate * (seconds + 2)
+    updates = int(level[1:]) * (1 if burst else seconds)
+    prefixes = ladder['burst_prefixes'] if burst else ladder['prefixes']
+    return probes * 100 + updates * 1000 + prefixes * 3000 + (seconds + 2) * 10000
+
+
 def estimate_bytes(rate, ladder, tasks, modes):
-    # Every trial keeps its own executable snapshots, even on filesystems
-    # without reflinks, plus its raw records.
+    # The session keeps one snapshot of every executable, which each trial
+    # hard-links (LINK_EXECUTABLES), and every trial its raw records; the
+    # calibration counts as one more trial of the largest kind.
     copies = sum((ROOT / name).stat().st_size for name in binaries(modes))
-    raw = rate * 3 * 100
-    if ladder:
-        top = max([int(level[1:]) for level in ladder['levels']] + [0])
-        raw = rate * (ladder['seconds'] + 2) * 150 + top * max(ladder['seconds'], ladder['burst_seconds']) * 600
-    return int((copies + raw) * (len(tasks) + 1) * 1.2)
+    raws = [raw_bytes(rate, ladder, task) for task in tasks] or [0]
+    return int((copies + sum(raws) + max(raws)) * 1.2)
 
 
 def prepare(args):
@@ -472,7 +485,7 @@ def prepare(args):
     for command in ('bash', 'ip', 'ethtool', 'timeout', 'flock', 'ping6', 'git', 'cp', 'taskset'):
         if not shutil.which(command):
             raise ValueError(f'missing executable: {command}')
-    required = estimate_bytes(rate, ladder, tasks, modes) + build_bytes(builds, tasks)
+    required = estimate_bytes(rate, ladder, tasks, modes) + build_bytes(builds)
     parent = Path(args.work).absolute().parent if args.work else Path('/tmp')
     if shutil.disk_usage(parent).free < required:
         raise ValueError(f'need approximately {required / 2**30:.1f} GiB free for snapshots and raw records')
@@ -529,7 +542,8 @@ def execute(work):
     env = dict(os.environ)
     # A caller's single-run overrides must not redirect any suite child.
     for key in ('OUT', 'WORK', 'MODE', 'RATE', 'TOPO_NS_PREFIX', 'TOPOLOGY_OWNED_FILE',
-                'VINBEROD', 'VBCTL', 'WASM', 'AFFINITY_FILE', 'SOURCE_METADATA', 'GOMAXPROCS') + LADDER_ENV:
+                'VINBEROD', 'VBCTL', 'WASM', 'AFFINITY_FILE', 'SOURCE_METADATA', 'GOMAXPROCS',
+                'LINK_EXECUTABLES') + LADDER_ENV:
         env.pop(key, None)
     manifest.update(state='calibrating', started_at=now())
     write_json(work / 'suite.json', manifest)
@@ -567,6 +581,7 @@ def execute(work):
             write_json(work / 'suite.json', manifest)
             child_env = dict(env, MODE=task['mode'], RATE=str(manifest['rate']), WORK=str(active),
                              AFFINITY_FILE=str(work / 'affinity.json'), SOURCE_METADATA=str(work / 'source.json'),
+                             LINK_EXECUTABLES=str(source),
                              CRITERIA_REF=manifest.get('criteria_ref') or '', **ladder_env(manifest.get('ladder'), task),
                              **build_env(manifest.get('builds'), task, source))
             print(f"{task['id']} {task['phase']} block={task['block']}", flush=True)

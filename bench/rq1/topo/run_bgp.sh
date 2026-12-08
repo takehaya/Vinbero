@@ -243,14 +243,33 @@ if [[ -n "$SOURCE_METADATA" ]]; then
     SOURCE_METADATA="$SCRIPT_DIR/source.json"
 fi
 mkdir "$WORK/bin"
-# A later build must not change subsequent trials or invalidate the hashes.
-cp --reflink=auto -- "$VINBEROD" "$WORK/bin/vinberod"
-cp --reflink=auto -- "$VBCTL" "$WORK/bin/vinbero"
-cp --reflink=auto -- "$PROBE" "$WORK/bin/rq1probe"
-cp --reflink=auto -- "$CHURN" "$WORK/bin/rq1bgp"
-cp --reflink=auto -- "$RELAY" "$WORK/bin/rq1relay"
-cp --reflink=auto -- "$LOADGEN" "$WORK/bin/rq1mupload"
-cp --reflink=auto -- "$MAPWATCH" "$WORK/bin/rq1mapwatch"
+# A later build must not change subsequent trials or invalidate the hashes,
+# so a standalone run copies: its checkout may be rebuilt while it runs.
+# suite.py runs every trial from the session's frozen, root-owned snapshot
+# and sets LINK_EXECUTABLES to that snapshot, which must be the tree this
+# script runs from; a trial then hard-links the snapshot's files. A link
+# that fails is an error, because the suite's disk check counts one copy.
+snapshot_executable() {
+    if [[ -z "${LINK_EXECUTABLES:-}" ]]; then
+        cp --reflink=auto -- "$1" "$2"
+        return
+    fi
+    local tree file
+    tree=$(readlink -f -- "$REPO_ROOT")
+    file=$(readlink -f -- "$1")
+    if [[ "$LINK_EXECUTABLES" != "$REPO_ROOT" || "$file" != "$tree"/* ]]; then
+        echo "LINK_EXECUTABLES must name the snapshot this script runs from ($REPO_ROOT), which must hold $1" >&2
+        exit 2
+    fi
+    ln -- "$file" "$2" || { echo "cannot hard-link $1 into the trial" >&2; exit 2; }
+}
+snapshot_executable "$VINBEROD" "$WORK/bin/vinberod"
+snapshot_executable "$VBCTL" "$WORK/bin/vinbero"
+snapshot_executable "$PROBE" "$WORK/bin/rq1probe"
+snapshot_executable "$CHURN" "$WORK/bin/rq1bgp"
+snapshot_executable "$RELAY" "$WORK/bin/rq1relay"
+snapshot_executable "$LOADGEN" "$WORK/bin/rq1mupload"
+snapshot_executable "$MAPWATCH" "$WORK/bin/rq1mapwatch"
 VINBEROD="$WORK/bin/vinberod"
 VBCTL="$WORK/bin/vinbero"
 PROBE="$WORK/bin/rq1probe"
@@ -259,7 +278,7 @@ RELAY="$WORK/bin/rq1relay"
 LOADGEN="$WORK/bin/rq1mupload"
 MAPWATCH="$WORK/bin/rq1mapwatch"
 if [[ "$MODE" == cplane || "$MODE" == builtin-idle || "$MODE" == composition-wasm || "$MODE" == fault ]]; then
-    cp --reflink=auto -- "$WASM" "$WORK/bin/plugin.wasm"
+    snapshot_executable "$WASM" "$WORK/bin/plugin.wasm"
     WASM="$WORK/bin/plugin.wasm"
 fi
 if [[ "$MODE" == fault && "$FAULT_BACKEND" == wasm ]]; then
