@@ -116,15 +116,16 @@ func TestRestore_KeepsBindingsAsSaved(t *testing.T) {
 	}.Normalize()
 	empty := Binding{VRFName: "empty", Families: map[bgp.Family]FamilyPolicy{}}.Normalize()
 	bare := Binding{VRFName: "bare", RD: "65000:5"}.Normalize()
+	claimed := Binding{VRFName: "claimed", RD: "65000:6", ExportRTs: []string{"65000:6"}, Redistribute: []string{"static"}, EndpointBehavior: 0x8001}.Normalize()
 	if !reflect.DeepEqual(legacy.ExportRTs, []string{"65000:2", "65000:1"}) {
 		t.Fatalf("fixture: %v", legacy.ExportRTs)
 	}
 
 	m := NewManager()
-	if err := m.Restore([]Binding{legacy, fams, empty, bare}); err != nil {
+	if err := m.Restore([]Binding{legacy, fams, empty, bare, claimed}); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []Binding{legacy, fams, empty, bare} {
+	for _, want := range []Binding{legacy, fams, empty, bare, claimed} {
 		got, ok := m.Get(want.VRFName)
 		if !ok || !reflect.DeepEqual(got, want) {
 			t.Errorf("%s restored as %+v, want %+v", want.VRFName, got, want)
@@ -160,6 +161,8 @@ func TestRestore_RefusesWhatCouldNotHaveBeenSaved(t *testing.T) {
 			b.ExportRTs = []string{"65000:9"}
 			return b
 		}()},
+		"assigned endpoint behavior": {{VRFName: "a", EndpointBehavior: 0x0013}},
+		"opaque endpoint behavior":   {{VRFName: "a", EndpointBehavior: 0xFFFF}},
 	}
 	for name, in := range cases {
 		t.Run(name, func(t *testing.T) {

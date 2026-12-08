@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -915,5 +916,159 @@ func TestDeleteSidFunctionPreservesPluginAux(t *testing.T) {
 	}
 	if got := h.mapOps.auxAlloc.OwnerOf(idx); got != "" {
 		t.Errorf("aux owner after FreePluginAux: got %q, want \"\"", got)
+	}
+}
+
+// A handle reads endpoint readiness from the PROG_ARRAY itself, so a program
+// loaded before the handle existed (a daemon restart onto pinned maps) is
+// ready at once. While UnregisterPlugin runs its pre-unregister hook the slot
+// answers not ready, and an aborted unregister leaves it ready.
+func TestHasEndpointPluginDetectsPrePopulatedSlot(t *testing.T) {
+	h := newXDPTestHelper(t)
+	const slot = uint32(EndpointPluginBase)
+	if err := h.objs.SidEndpointProgs.Update(slot, h.objs.TailcallEndpointEnd, ebpf.UpdateAny); err != nil {
+		t.Fatalf("populate sid_endpoint_progs: %v", err)
+	}
+	t.Cleanup(func() { _ = h.objs.SidEndpointProgs.Delete(slot) })
+
+	fresh := NewMapOperations(h.objs)
+	if !fresh.HasEndpointPlugin(slot) {
+		t.Fatal("fresh MapOperations did not detect pre-populated endpoint slot")
+	}
+
+	var readyInsideHook bool
+	fresh.SetEndpointSlotHooks(nil, func(s uint32) error {
+		readyInsideHook = fresh.HasEndpointPlugin(s)
+		return errors.New("abort unregister")
+	})
+	if err := fresh.UnregisterPlugin(MapTypeEndpoint, slot); err == nil {
+		t.Fatal("UnregisterPlugin succeeded despite pre-unregister hook error")
+	}
+	if readyInsideHook {
+		t.Fatal("HasEndpointPlugin returned true inside pre-unregister hook")
+	}
+	if !fresh.HasEndpointPlugin(slot) {
+		t.Fatal("HasEndpointPlugin did not report the slot ready after an aborted unregister")
+	}
+
+	fresh.SetEndpointSlotHooks(nil, nil)
+	if err := fresh.UnregisterPlugin(MapTypeEndpoint, slot); err != nil {
+		t.Fatalf("UnregisterPlugin: %v", err)
+	}
+	if fresh.HasEndpointPlugin(slot) {
+		t.Fatal("HasEndpointPlugin reported a deleted slot as ready")
+	}
+}
+
+// EndpointPluginReady tells an empty slot (false, nil) from one it could not
+// read (false, error): only the first is evidence that no program is loaded.
+func TestEndpointPluginReadyReportsReadError(t *testing.T) {
+	h := newXDPTestHelper(t)
+	const slot = uint32(EndpointPluginBase)
+	t.Cleanup(func() { _ = h.objs.SidEndpointProgs.Delete(slot) })
+
+	if ready, err := h.mapOps.EndpointPluginReady(slot); err != nil || ready {
+		t.Fatalf("empty slot = (%v, %v), want (false, nil)", ready, err)
+	}
+	if err := h.mapOps.RegisterPlugin(MapTypeEndpoint, slot, h.objs.TailcallEndpointEnd.FD()); err != nil {
+		t.Fatalf("RegisterPlugin: %v", err)
+	}
+	if ready, err := h.mapOps.EndpointPluginReady(slot); err != nil || !ready {
+		t.Fatalf("loaded slot = (%v, %v), want (true, nil)", ready, err)
+	}
+
+	unreadable := &MapOperations{objs: closedEndpointProgs(t, h.objs)}
+	ready, err := unreadable.EndpointPluginReady(slot)
+	if err == nil {
+		t.Fatalf("unreadable slot reported ready=%v without an error", ready)
+	}
+	if ready || unreadable.HasEndpointPlugin(slot) {
+		t.Fatal("unreadable slot reported as ready")
+	}
+}
+
+// closedEndpointProgs returns a copy of objs whose sid_endpoint_progs handle
+// is closed, so every lookup, update and delete through it fails.
+func closedEndpointProgs(t *testing.T, objs *BpfObjects) *BpfObjects {
+	t.Helper()
+	closed, err := objs.SidEndpointProgs.Clone()
+	if err != nil {
+		t.Fatalf("clone sid_endpoint_progs: %v", err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	broken := *objs
+	broken.SidEndpointProgs = closed
+	return &broken
+}
+
+// An UnregisterPlugin that does not complete tells the change hook about the
+// slot, whether the pre-unregister hook refused or the delete itself failed:
+// the pre-unregister hook may already have withdrawn the routes naming the
+// slot, and nothing else would bring them back while the program stays.
+func TestAbortedEndpointUnregisterNotifiesSlotChange(t *testing.T) {
+	h := newXDPTestHelper(t)
+	const slot = uint32(EndpointPluginBase)
+	if err := h.mapOps.RegisterPlugin(MapTypeEndpoint, slot, h.objs.TailcallEndpointEnd.FD()); err != nil {
+		t.Fatalf("RegisterPlugin: %v", err)
+	}
+	t.Cleanup(func() { _ = h.objs.SidEndpointProgs.Delete(slot) })
+
+	var mu sync.Mutex
+	var changes []uint32
+	onChange := func(s uint32) {
+		mu.Lock()
+		changes = append(changes, s)
+		mu.Unlock()
+	}
+	takeChanges := func() []uint32 {
+		mu.Lock()
+		defer mu.Unlock()
+		out := changes
+		changes = nil
+		return out
+	}
+
+	h.mapOps.SetEndpointSlotHooks(onChange, func(uint32) error { return errors.New("withdraw failed") })
+	if err := h.mapOps.UnregisterPlugin(MapTypeEndpoint, slot); err == nil {
+		t.Fatal("UnregisterPlugin succeeded despite pre-unregister hook error")
+	}
+	if got := takeChanges(); len(got) != 1 || got[0] != slot {
+		t.Fatalf("change notifications after a refused unregister = %v, want [%d]", got, slot)
+	}
+
+	// The pre-unregister hook succeeds (routes withdrawn), then the delete
+	// fails: the program the caller did not manage to remove stays loaded.
+	broken := &MapOperations{objs: closedEndpointProgs(t, h.objs)}
+	var hookRan bool
+	broken.SetEndpointSlotHooks(onChange, func(uint32) error { hookRan = true; return nil })
+	if err := broken.UnregisterPlugin(MapTypeEndpoint, slot); err == nil {
+		t.Fatal("UnregisterPlugin through a closed PROG_ARRAY handle succeeded")
+	}
+	if !hookRan {
+		t.Fatal("pre-unregister hook did not run before the delete")
+	}
+	if got := takeChanges(); len(got) != 1 || got[0] != slot {
+		t.Fatalf("change notifications after a failed delete = %v, want [%d]", got, slot)
+	}
+	if !h.mapOps.HasEndpointPlugin(slot) {
+		t.Fatal("program left the slot although its delete failed")
+	}
+
+	// A completed unregister needs no notification: the pre-unregister hook
+	// already saw the slot go.
+	h.mapOps.SetEndpointSlotHooks(onChange, func(uint32) error { return nil })
+	if err := h.mapOps.UnregisterPlugin(MapTypeEndpoint, slot); err != nil {
+		t.Fatalf("UnregisterPlugin: %v", err)
+	}
+	if got := takeChanges(); len(got) != 0 {
+		t.Fatalf("change notifications after a completed unregister = %v, want none", got)
+	}
+	if err := h.mapOps.RegisterPlugin(MapTypeEndpoint, slot, h.objs.TailcallEndpointEnd.FD()); err != nil {
+		t.Fatalf("RegisterPlugin: %v", err)
+	}
+	if got := takeChanges(); len(got) != 1 || got[0] != slot {
+		t.Fatalf("change notifications after RegisterPlugin = %v, want [%d]", got, slot)
 	}
 }

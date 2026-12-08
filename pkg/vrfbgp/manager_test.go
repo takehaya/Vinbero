@@ -630,3 +630,39 @@ func TestImportTargetsForFamily(t *testing.T) {
 		t.Errorf("vpnv6: targets %v allow %v, want [other-family]", names(ts), allow)
 	}
 }
+
+// endpoint_behavior is 0 for the built-in End.DT4 / End.DT6 or a codepoint
+// from 0x8000 to 0xFFFE: the assigned range below belongs to the behaviors
+// Vinbero implements itself, and 0xFFFF is Opaque.
+func TestParseEndpointBehavior(t *testing.T) {
+	for _, v := range []uint32{0, 0x8000, 0x8001, 0x87FF, 0x8800, 0xFFFE} {
+		got, err := ParseEndpointBehavior(v)
+		if err != nil || uint32(got) != v {
+			t.Errorf("ParseEndpointBehavior(%#x) = (%#x, %v), want accept", v, got, err)
+		}
+	}
+	for _, v := range []uint32{1, 0x0012, 0x0013, 0x7FFF, 0xFFFF, 0x10000, 0x18001} {
+		if got, err := ParseEndpointBehavior(v); err == nil {
+			t.Errorf("ParseEndpointBehavior(%#x) = %#x, want reject", v, got)
+		}
+	}
+}
+
+// The endpoint behavior is part of the binding: Bind keeps it and Normalize
+// does not drop it.
+func TestBind_KeepsEndpointBehavior(t *testing.T) {
+	m := NewManager()
+	if err := m.Bind(Binding{VRFName: "tenant-a", RD: "65000:100", ExportRTs: []string{"65000:100"}, EndpointBehavior: 0x8001}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	got, ok := m.Get("tenant-a")
+	if !ok || got.EndpointBehavior != 0x8001 {
+		t.Fatalf("stored endpoint behavior = %#x (found %v), want 0x8001", got.EndpointBehavior, ok)
+	}
+	if err := m.Bind(Binding{VRFName: "tenant-bad", RD: "65000:101", ExportRTs: []string{"65000:101"}, EndpointBehavior: 19}); err == nil {
+		t.Fatal("Bind accepted built-in endpoint behavior 19")
+	}
+	if err := m.Bind(Binding{VRFName: "tenant-bad", RD: "65000:101", ExportRTs: []string{"65000:101"}, EndpointBehavior: 0xFFFF}); err == nil {
+		t.Fatal("Bind accepted opaque endpoint behavior 0xFFFF")
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"sync"
 	"testing"
 
 	"go.uber.org/zap"
@@ -21,13 +22,34 @@ import (
 // fakeAdvertiser records advertise / withdraw calls so a test can assert what
 // the exporter pushed without a live BGP session.
 type fakeAdvertiser struct {
+	mu         sync.Mutex
 	advertised []bgp.VPNRoute
 	unicast    []bgp.UnicastRoute
 	withdrawn  []bgp.RouteKey
 	advErr     error
 }
 
+func (f *fakeAdvertiser) setAdvErr(err error) {
+	f.mu.Lock()
+	f.advErr = err
+	f.mu.Unlock()
+}
+
+func (f *fakeAdvertiser) advertisedRoutes() []bgp.VPNRoute {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.advertised)
+}
+
+func (f *fakeAdvertiser) withdrawnKeys() []bgp.RouteKey {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.withdrawn)
+}
+
 func (f *fakeAdvertiser) Advertise(_ context.Context, r bgp.VPNRoute) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.advErr != nil {
 		return f.advErr
 	}
@@ -36,11 +58,15 @@ func (f *fakeAdvertiser) Advertise(_ context.Context, r bgp.VPNRoute) error {
 }
 
 func (f *fakeAdvertiser) AdvertiseUnicast(_ context.Context, r bgp.UnicastRoute) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.unicast = append(f.unicast, r)
 	return nil
 }
 
 func (f *fakeAdvertiser) Withdraw(_ context.Context, key bgp.RouteKey) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.withdrawn = append(f.withdrawn, key)
 	return nil
 }

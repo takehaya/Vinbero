@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"github.com/urfave/cli/v2"
 	"gopkg.in/yaml.v3"
 )
@@ -42,6 +43,7 @@ func vrfBgpBindFlags(requireVRF bool) []cli.Flag {
 		&cli.StringFlag{Name: "redistribute", Usage: "Auto-advertise protocols (comma-separated: connected,static)"},
 		&cli.UintFlag{Name: "max-prefixes", Usage: "Cap on auto-advertised prefixes for this VRF (0 = unlimited)"},
 		&cli.StringFlag{Name: "mup-gtp4-source-prefix", Usage: "RFC 9433 6.6 GTP4 downlink source-embed prefix for this VRF's RD (IPv6, /96 or shorter; empty = off, requires --rd)"},
+		&cli.StringFlag{Name: "endpoint-behavior", Usage: "SRv6 endpoint behavior auto-advertise signals for this VRF, decimal or 0x-prefixed: 0 = built-in End.DT4/End.DT6, 0x8000-0xFFFE = a codepoint a control-plane plugin claims (advertised with that plugin's decap SID for this VRF)"},
 	}
 }
 
@@ -58,6 +60,10 @@ func buildBindingFromFlags(c *cli.Context) (*v1.VrfBgpBinding, error) {
 	if err != nil {
 		return nil, err
 	}
+	behavior, err := endpointBehaviorFlag(c.String("endpoint-behavior"))
+	if err != nil {
+		return nil, err
+	}
 	return &v1.VrfBgpBinding{
 		VrfName:             c.String("vrf"),
 		ImportRts:           csvFlag(c.String("import-rts")),
@@ -68,7 +74,27 @@ func buildBindingFromFlags(c *cli.Context) (*v1.VrfBgpBinding, error) {
 		MaxPrefixes:         maxPfx,
 		Families:            families,
 		MupGtp4SourcePrefix: c.String("mup-gtp4-source-prefix"),
+		EndpointBehavior:    behavior,
 	}, nil
+}
+
+// endpointBehaviorFlag parses --endpoint-behavior the way the plugin
+// commands parse a claimed behavior: decimal or 0x-prefixed. Empty is 0, the
+// built-in behavior. The range is checked here with the server's parser, so
+// a codepoint the server would refuse never reaches it.
+func endpointBehaviorFlag(value string) (uint32, error) {
+	if strings.TrimSpace(value) == "" {
+		return 0, nil
+	}
+	parsed, err := parseBehaviorFlags([]string{value})
+	if err != nil {
+		return 0, fmt.Errorf("--endpoint-behavior: %w", err)
+	}
+	behavior, err := vrfbgp.ParseEndpointBehavior(parsed[0])
+	if err != nil {
+		return 0, fmt.Errorf("--endpoint-behavior: %w", err)
+	}
+	return uint32(behavior), nil
 }
 
 func vrfBgpBindCommand() *cli.Command {
@@ -141,7 +167,7 @@ func vrfBgpListCommand() *cli.Command {
 			if useJSON(c) {
 				return printJSON(resp.Msg.Bindings)
 			}
-			headers := []string{"VRF", "RD", "FAMILIES", "REDISTRIBUTE", "MAX_PFX", "DEFAULT_LOCATOR"}
+			headers := []string{"VRF", "RD", "FAMILIES", "REDISTRIBUTE", "MAX_PFX", "DEFAULT_LOCATOR", "ENDPOINT_BEHAVIOR"}
 			var rows [][]string
 			for _, b := range resp.Msg.Bindings {
 				rows = append(rows, []string{
@@ -151,6 +177,7 @@ func vrfBgpListCommand() *cli.Command {
 					strings.Join(b.Redistribute, ","),
 					fmt.Sprintf("%d", b.MaxPrefixes),
 					b.DefaultLocator,
+					renderEndpointBehavior(b.GetEndpointBehavior()),
 				})
 			}
 			printTable(headers, rows)
@@ -233,6 +260,11 @@ func preservePriorBindingFields(c *cli.Context, b *v1.VrfBgpBinding, clients *Cl
 	if !c.IsSet("mup-gtp4-source-prefix") {
 		// Explicit clear stays possible: --mup-gtp4-source-prefix "" is IsSet.
 		b.MupGtp4SourcePrefix = prev.GetMupGtp4SourcePrefix()
+	}
+	if !c.IsSet("endpoint-behavior") {
+		// Explicit return to the built-in behavior stays possible:
+		// --endpoint-behavior 0 is IsSet.
+		b.EndpointBehavior = prev.GetEndpointBehavior()
 	}
 	if !c.IsSet("rt") && !c.IsSet("import-rts") && !c.IsSet("export-rts") {
 		b.Families = prev.GetFamilies()
@@ -512,6 +544,16 @@ func renderFamilies(in map[string]*v1.VrfBgpFamily) string {
 		parts = append(parts, fmt.Sprintf("%s=[%s]", fam, strings.Join(entries, ",")))
 	}
 	return strings.Join(parts, "; ")
+}
+
+// renderEndpointBehavior shows a binding's endpoint behavior for
+// `vrf-bgp list`: "-" for the built-in End.DT4 / End.DT6, hex otherwise,
+// as the plugin commands show a claimed behavior.
+func renderEndpointBehavior(b uint32) string {
+	if b == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("0x%04X", b)
 }
 
 // batchOpsFile is the YAML/JSON shape for `vbctl vrf-bgp rt batch --from-file`.

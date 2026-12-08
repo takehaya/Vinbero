@@ -110,7 +110,9 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 				return AllocatedSID{}, false, err
 			}
 		}
-		l.markSIDUnconfirmed(owner, got)
+		if err := l.prepareSIDRemoval(owner, got); err != nil {
+			return AllocatedSID{}, false, err
+		}
 		if err := l.removePersistentEntry(owner, got); err != nil {
 			return AllocatedSID{}, false, err
 		}
@@ -140,6 +142,7 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	l.mu.Lock()
 	l.live[owner][name] = installed
 	l.mu.Unlock()
+	_ = l.changed(installed.decapVRF, nil)
 	return installed, held, nil
 }
 
@@ -253,7 +256,9 @@ func (l *LocalSIDSet) removePersistentEntry(owner bpf.OwnerTag, got AllocatedSID
 }
 
 func (l *LocalSIDSet) removePersistent(owner bpf.OwnerTag, got AllocatedSID) error {
-	l.markSIDUnconfirmed(owner, got)
+	if err := l.prepareSIDRemoval(owner, got); err != nil {
+		return err
+	}
 	if err := l.removePersistentEntry(owner, got); err != nil {
 		return err
 	}
@@ -267,11 +272,31 @@ func (l *LocalSIDSet) removePersistent(owner bpf.OwnerTag, got AllocatedSID) err
 	return nil
 }
 
-func (l *LocalSIDSet) markSIDUnconfirmed(owner bpf.OwnerTag, got AllocatedSID) {
-	got.stranded, got.auxIndex = true, 0
+// prepareSIDRemoval marks got unconfirmed, so DecapSID stops answering with
+// it, and runs the change hook while its dispatch entry is still in place:
+// routes naming the SID are withdrawn while it still forwards. If the hook
+// fails (a withdrawal did not go through), got is put back as it was and the
+// hook runs again so whatever it did withdraw is advertised again; the caller
+// then leaves the dispatch entry alone and returns the error, and the next
+// reconcile tries again.
+func (l *LocalSIDSet) prepareSIDRemoval(owner bpf.OwnerTag, got AllocatedSID) error {
+	unconfirmed := got
+	unconfirmed.stranded = true
 	l.mu.Lock()
-	l.live[owner][got.Name] = got
+	l.live[owner][got.Name] = unconfirmed
 	l.mu.Unlock()
+	if err := l.changed(got.decapVRF, nil); err != nil && got.decapVRF != "" {
+		l.mu.Lock()
+		l.live[owner][got.Name] = got
+		l.mu.Unlock()
+		_ = l.changed(got.decapVRF, nil)
+		return fmt.Errorf("local sid %q: withdraw routes before removal: %w", got.Name, err)
+	}
+	unconfirmed.auxIndex = 0
+	l.mu.Lock()
+	l.live[owner][got.Name] = unconfirmed
+	l.mu.Unlock()
+	return nil
 }
 
 func (l *LocalSIDSet) inventoryScopes() map[string]Scope {

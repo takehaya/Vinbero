@@ -55,6 +55,7 @@ type ManagedVrfBinding struct {
 	MaxPrefixes         uint32                         `json:"max_prefixes,omitempty"`
 	DefaultLocator      string                         `json:"default_locator,omitempty"`
 	MupGTP4SourcePrefix string                         `json:"mup_gtp4_source_prefix,omitempty"`
+	EndpointBehavior    uint16                         `json:"endpoint_behavior,omitempty"`
 }
 
 // ManagedFamilyPolicy is one family's route targets, in registration order.

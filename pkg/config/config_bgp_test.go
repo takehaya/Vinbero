@@ -408,3 +408,111 @@ bgp:
 		t.Fatal("Load must reject non-RD opaque family in vrf_bindings")
 	}
 }
+
+// endpoint_behavior is taken only from an integer the file states, however
+// the YAML gets it there. A binding without the key is the built-in
+// behavior (0), and anything else that is present but is not an integer in
+// range is refused rather than read as 0 or as another codepoint.
+func TestLoad_VrfBindingEndpointBehaviorForms(t *testing.T) {
+	const (
+		noValue    = "endpoint_behavior has no value"
+		notInteger = "want an integer codepoint"
+		outOfRange = "must be 0 (built-in End.DT4/End.DT6) or a plugin's codepoint"
+	)
+	// Anchors the cases refer to.
+	const anchors = "x-anchors:\n" +
+		"  none: &none null\n" +
+		"  code: &code 0x8001\n" +
+		"  claimed: &claimed {endpoint_behavior: 0x8001}\n" +
+		"  builtin: &builtin {endpoint_behavior: 0}\n" +
+		"  nullbinding: &nullbinding {vrf_name: tenant-a, rd: \"65000:100\", endpoint_behavior: null}\n" +
+		"  nulllist: &nulllist [{vrf_name: tenant-a, rd: \"65000:100\", endpoint_behavior: ~}]\n"
+	// binding is one binding with extra lines (indented six spaces).
+	binding := func(lines string) string {
+		return anchors + "bgp:\n  vrf_bindings:\n    - vrf_name: tenant-a\n      rd: \"65000:100\"\n" + lines
+	}
+	value := func(v string) string { return binding("      endpoint_behavior: " + v + "\n") }
+	cases := []struct {
+		name    string
+		doc     string
+		want    EndpointBehaviorCode
+		wantErr string // substring; empty means it loads with want
+	}{
+		{name: "omitted", doc: binding("")},
+		{name: "zero", doc: value("0")},
+		{name: "minus zero", doc: value("-0")},
+		{name: "decimal", doc: value("32770"), want: 0x8002},
+		{name: "hex", doc: value("0x8001"), want: 0x8001},
+		{name: "hex upper bound", doc: value("0xFFFE"), want: 0xFFFE},
+		{name: "hex lower bound", doc: value("0x8000"), want: 0x8000},
+		{name: "octal 0o", doc: value("0o100001"), want: 0x8001},
+		{name: "octal leading zero", doc: value("0100001"), want: 0x8001},
+		{name: "binary", doc: value("0b1000000000000001"), want: 0x8001},
+		{name: "underscore", doc: value("0x8_001"), want: 0x8001},
+		{name: "plus", doc: value("+32769"), want: 0x8001},
+		{name: "int tag on a quoted hex", doc: value(`!!int "0x8001"`), want: 0x8001},
+		{name: "integer alias", doc: value("*code"), want: 0x8001},
+		{name: "merged", doc: binding("      <<: *claimed\n"), want: 0x8001},
+		{name: "merge list, first map wins", doc: binding("      <<: [*builtin, *claimed]\n")},
+		{name: "explicit zero over a merge", doc: binding("      <<: *claimed\n      endpoint_behavior: 0\n")},
+		{name: "explicit code over a merge", doc: binding("      <<: *builtin\n      endpoint_behavior: 0x8002\n"), want: 0x8002},
+		{name: "flow mapping", doc: anchors + "bgp:\n  vrf_bindings: [{vrf_name: tenant-a, rd: \"65000:100\", endpoint_behavior: 0x8001}]\n", want: 0x8001},
+		{name: "null-tagged binding with a code", doc: anchors + "bgp:\n  vrf_bindings:\n    - !!null {vrf_name: tenant-a, rd: \"65000:100\", endpoint_behavior: 0x8001}\n", want: 0x8001},
+		{name: "null-tagged binding without the key", doc: anchors + "bgp:\n  vrf_bindings:\n    - !!null {vrf_name: tenant-a, rd: \"65000:100\"}\n"},
+		{name: "unknown key with a sequence as a map key", doc: binding("      x-costs: { [edge, core]: 10 }\n")},
+
+		{name: "null", doc: value("null"), wantErr: noValue},
+		{name: "tilde", doc: value("~"), wantErr: noValue},
+		{name: "empty", doc: binding("      endpoint_behavior:\n"), wantErr: noValue},
+		{name: "null tag", doc: value("!!null"), wantErr: noValue},
+		{name: "alias to null", doc: value("*none"), wantErr: noValue},
+		{name: "null over a merge", doc: binding("      <<: *claimed\n      endpoint_behavior: null\n"), wantErr: noValue},
+		{name: "null over a merge list", doc: binding("      <<: [*claimed]\n      endpoint_behavior: ~\n"), wantErr: noValue},
+		{name: "null merged through an alias", doc: binding("      <<: {endpoint_behavior: *none}\n"), wantErr: noValue},
+		{name: "binding is an alias", doc: anchors + "bgp:\n  vrf_bindings:\n    - *nullbinding\n", wantErr: noValue},
+		{name: "binding list is an alias", doc: anchors + "bgp:\n  vrf_bindings: *nulllist\n", wantErr: noValue},
+		{name: "null-tagged binding with a null", doc: anchors + "bgp:\n  vrf_bindings:\n    - !!null {vrf_name: tenant-a, rd: \"65000:100\", endpoint_behavior: null}\n", wantErr: noValue},
+
+		{name: "quoted hex", doc: value(`"0x8001"`), wantErr: notInteger},
+		{name: "empty string", doc: value(`""`), wantErr: notInteger},
+		{name: "str tag", doc: value("!!str 32769"), wantErr: notInteger},
+		{name: "float tag", doc: value("!!float 32769"), wantErr: notInteger},
+		{name: "custom tag", doc: value("!foo 0x8001"), wantErr: notInteger},
+		{name: "fraction", doc: value("0.5"), wantErr: notInteger},
+		{name: "fraction in range", doc: value("32768.5"), wantErr: notInteger},
+		{name: "exponent", doc: value("3.2768e4"), wantErr: notInteger},
+		{name: "bool", doc: value("true"), wantErr: notInteger},
+		{name: "sequence", doc: value("[1]"), wantErr: notInteger},
+		{name: "mapping", doc: value("{a: 1}"), wantErr: notInteger},
+		{name: "negative", doc: value("-1"), wantErr: "endpoint_behavior"},
+		{name: "too large for 32 bits", doc: value("0x100000000"), wantErr: "endpoint_behavior"},
+
+		{name: "assigned codepoint", doc: value("1"), wantErr: outOfRange},
+		{name: "End.DT4", doc: value("0x0013"), wantErr: outOfRange},
+		{name: "below the range", doc: value("0x7FFF"), wantErr: outOfRange},
+		{name: "opaque", doc: value("0xFFFF"), wantErr: outOfRange},
+		{name: "above 16 bits", doc: value("0x10000"), wantErr: outOfRange},
+
+		{name: "duplicate key", doc: binding("      endpoint_behavior: null\n      endpoint_behavior: 0x8001\n"), wantErr: "already defined"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load(tc.doc)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load = %v, want an error containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if len(cfg.BGP.VrfBindings) != 1 {
+				t.Fatalf("%d bindings, want 1", len(cfg.BGP.VrfBindings))
+			}
+			if got := cfg.BGP.VrfBindings[0].EndpointBehavior; got != tc.want {
+				t.Fatalf("EndpointBehavior = %#x, want %#x", got, tc.want)
+			}
+		})
+	}
+}

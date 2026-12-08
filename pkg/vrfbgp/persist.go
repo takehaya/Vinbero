@@ -57,7 +57,8 @@ func (m *Manager) Restored(vrfName string) bool {
 // normalized again, so the legacy route-target lists keep their order. It
 // runs at boot, before the bindings are shared. A record that could not have
 // been saved (no name, a name twice or already bound, an unknown family or
-// direction, legacy lists that disagree with the families) is refused rather
+// direction, legacy lists that disagree with the families, an endpoint
+// behavior outside the range a binding may name) is refused rather
 // than repaired, like the rest of the state file. Route-target strings are
 // not checked: the API stores some unchecked, and refusing them would stop
 // a start the previous run accepted. Each binding's VRF is Ensured, as Bind
@@ -104,6 +105,9 @@ func (m *Manager) Restore(bindings []Binding) error {
 // restorable checks one saved binding and returns it as Bind would have
 // stored it.
 func restorable(b Binding) (Binding, error) {
+	if _, err := ParseEndpointBehavior(uint32(b.EndpointBehavior)); err != nil {
+		return Binding{}, err
+	}
 	for fam, fp := range b.Families {
 		if err := ValidateFamily(string(fam)); err != nil {
 			return Binding{}, err

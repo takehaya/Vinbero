@@ -97,6 +97,10 @@ func protoToBinding(b *v1.VrfBgpBinding) (vrfbgp.Binding, error) {
 	if err != nil {
 		return vrfbgp.Binding{}, err
 	}
+	behavior, err := vrfbgp.ParseEndpointBehavior(b.GetEndpointBehavior())
+	if err != nil {
+		return vrfbgp.Binding{}, err
+	}
 	return vrfbgp.Binding{
 		VRFName:             b.GetVrfName(),
 		RD:                  b.GetRd(),
@@ -107,6 +111,7 @@ func protoToBinding(b *v1.VrfBgpBinding) (vrfbgp.Binding, error) {
 		DefaultLocator:      b.GetDefaultLocator(),
 		Families:            families,
 		MupGTP4SourcePrefix: mupSrc,
+		EndpointBehavior:    behavior,
 	}, nil
 }
 
@@ -114,14 +119,15 @@ func protoToBinding(b *v1.VrfBgpBinding) (vrfbgp.Binding, error) {
 // mutation RPCs' "updated binding" response.
 func bindingToProto(b vrfbgp.Binding) *v1.VrfBgpBinding {
 	out := &v1.VrfBgpBinding{
-		VrfName:        b.VRFName,
-		Rd:             b.RD,
-		ImportRts:      b.ImportRTs,
-		ExportRts:      b.ExportRTs,
-		Redistribute:   b.Redistribute,
-		MaxPrefixes:    b.MaxPrefixes,
-		DefaultLocator: b.DefaultLocator,
-		Families:       bindingFamiliesToProto(b.Families),
+		VrfName:          b.VRFName,
+		Rd:               b.RD,
+		ImportRts:        b.ImportRTs,
+		ExportRts:        b.ExportRTs,
+		Redistribute:     b.Redistribute,
+		MaxPrefixes:      b.MaxPrefixes,
+		DefaultLocator:   b.DefaultLocator,
+		Families:         bindingFamiliesToProto(b.Families),
+		EndpointBehavior: uint32(b.EndpointBehavior),
 	}
 	// The zero Prefix renders as "invalid Prefix", so only a set prefix is
 	// put on the wire.

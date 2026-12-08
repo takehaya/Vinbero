@@ -241,6 +241,21 @@ type MapOperations struct {
 	// writers call it after releasing bdPeerLifecycle.
 	bumMu sync.Mutex
 	bum   *BumDevmapSync
+
+	// endpointOpMu serializes the PROG_ARRAY writes of RegisterPlugin and
+	// UnregisterPlugin on the endpoint PROG_ARRAY; the pre-unregister hook
+	// runs under it. The change hook runs after it is released, so another
+	// transition may come first: it must read the slot's current readiness
+	// rather than assume the transition it was called for.
+	// endpointUnregistering holds the slots an UnregisterPlugin is removing;
+	// EndpointPluginReady reports them as not ready while the pre-unregister
+	// hook runs. It is guarded by endpointSlotsMu, which EndpointPluginReady
+	// takes without endpointOpMu so a hook may call it.
+	endpointOpMu          sync.Mutex
+	endpointSlotsMu       sync.RWMutex
+	endpointUnregistering map[uint32]bool
+	endpointChangeHook    atomic.Pointer[func(uint32)]
+	endpointPreUnregHook  atomic.Pointer[func(uint32) error]
 }
 
 // NewMapOperations creates a new MapOperations instance.
@@ -4051,6 +4066,82 @@ func ValidatePluginSlot(mapType string, slot uint32) error {
 	return nil
 }
 
+// HasEndpointPlugin reports whether a plugin XDP program is loaded in the
+// given endpoint PROG_ARRAY slot. A failed read is reported as no; callers
+// that act on "no" should use EndpointPluginReady.
+func (m *MapOperations) HasEndpointPlugin(slot uint32) bool {
+	ready, _ := m.EndpointPluginReady(slot)
+	return ready
+}
+
+// EndpointPluginReady reports whether a plugin XDP program is loaded in the
+// given endpoint PROG_ARRAY slot. It reads the PROG_ARRAY, so a program
+// loaded or removed through any path is seen at once, and it answers no for
+// a slot an UnregisterPlugin is removing, from before its pre-unregister
+// hook runs. A lookup that fails for a reason other than an empty slot
+// returns the error: the slot may well hold a program.
+func (m *MapOperations) EndpointPluginReady(slot uint32) (bool, error) {
+	if slot < EndpointPluginBase || slot >= EndpointProgMax {
+		return false, nil
+	}
+	m.endpointSlotsMu.RLock()
+	unregistering := m.endpointUnregistering[slot]
+	m.endpointSlotsMu.RUnlock()
+	if unregistering || m.objs == nil || m.objs.SidEndpointProgs == nil {
+		return false, nil
+	}
+	var progID uint32
+	if err := m.objs.SidEndpointProgs.Lookup(slot, &progID); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lookup endpoint slot %d: %w", slot, err)
+	}
+	return progID != 0, nil
+}
+
+// SetEndpointSlotHooks wires callbacks around endpoint PROG_ARRAY slot
+// changes. preUnregister runs before UnregisterPlugin deletes a program from
+// sid_endpoint_progs, with EndpointPluginReady already answering no for the
+// slot, so routes naming a SID that dispatches to it can be withdrawn while
+// it still forwards; a non-nil error aborts the unregister. onChange runs
+// after RegisterPlugin loads a program into a slot and after an
+// UnregisterPlugin is aborted, so what preUnregister withdrew can be
+// advertised again. Both run on the caller's goroutine, outside the map
+// lock, and must not register or unregister endpoint programs. Nil removes
+// a hook.
+func (m *MapOperations) SetEndpointSlotHooks(onChange func(uint32), preUnregister func(uint32) error) {
+	if onChange == nil {
+		m.endpointChangeHook.Store(nil)
+	} else {
+		m.endpointChangeHook.Store(&onChange)
+	}
+	if preUnregister == nil {
+		m.endpointPreUnregHook.Store(nil)
+	} else {
+		m.endpointPreUnregHook.Store(&preUnregister)
+	}
+}
+
+func (m *MapOperations) notifyEndpointSlotChange(slot uint32) {
+	if hook := m.endpointChangeHook.Load(); hook != nil {
+		(*hook)(slot)
+	}
+}
+
+func (m *MapOperations) setEndpointSlotUnregistering(slot uint32, unregistering bool) {
+	m.endpointSlotsMu.Lock()
+	defer m.endpointSlotsMu.Unlock()
+	if !unregistering {
+		delete(m.endpointUnregistering, slot)
+		return
+	}
+	if m.endpointUnregistering == nil {
+		m.endpointUnregistering = make(map[uint32]bool)
+	}
+	m.endpointUnregistering[slot] = true
+}
+
 // RegisterPlugin registers an external BPF program into a PROG_ARRAY slot.
 // Only plugin-range indices are allowed (built-in slots are protected).
 func (m *MapOperations) RegisterPlugin(mapType string, index uint32, progFD int) error {
@@ -4061,10 +4152,22 @@ func (m *MapOperations) RegisterPlugin(mapType string, index uint32, progFD int)
 	if err != nil {
 		return err
 	}
-	return targetMap.Update(index, uint32(progFD), ebpf.UpdateAny)
+	if mapType != MapTypeEndpoint {
+		return targetMap.Update(index, uint32(progFD), ebpf.UpdateAny)
+	}
+	m.endpointOpMu.Lock()
+	err = targetMap.Update(index, uint32(progFD), ebpf.UpdateAny)
+	m.endpointOpMu.Unlock()
+	if err != nil {
+		return err
+	}
+	m.notifyEndpointSlotChange(index)
+	return nil
 }
 
-// UnregisterPlugin removes a plugin from a PROG_ARRAY slot.
+// UnregisterPlugin removes a plugin from a PROG_ARRAY slot. For the
+// endpoint PROG_ARRAY it runs the pre-unregister hook first
+// (SetEndpointSlotHooks) and keeps the program when the hook fails.
 func (m *MapOperations) UnregisterPlugin(mapType string, index uint32) error {
 	if err := ValidatePluginSlot(mapType, index); err != nil {
 		return err
@@ -4073,7 +4176,26 @@ func (m *MapOperations) UnregisterPlugin(mapType string, index uint32) error {
 	if err != nil {
 		return err
 	}
-	return targetMap.Delete(index)
+	if mapType != MapTypeEndpoint {
+		return targetMap.Delete(index)
+	}
+	m.endpointOpMu.Lock()
+	m.setEndpointSlotUnregistering(index, true)
+	if hook := m.endpointPreUnregHook.Load(); hook != nil {
+		err = (*hook)(index)
+	}
+	if err == nil {
+		err = targetMap.Delete(index)
+	}
+	m.setEndpointSlotUnregistering(index, false)
+	m.endpointOpMu.Unlock()
+	if err != nil {
+		// The hook may have withdrawn routes before the abort; whatever is in
+		// the slot now is told to the hook owner, which advertises again if
+		// the program is still there.
+		m.notifyEndpointSlotChange(index)
+	}
+	return err
 }
 
 func (m *MapOperations) resolvePluginMap(mapType string) (*ebpf.Map, uint32, uint32, error) {
