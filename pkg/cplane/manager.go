@@ -1980,10 +1980,11 @@ func (m *Manager) WaitIdle(name string, timeout time.Duration) bool {
 }
 
 // WaitRestored blocks until every running plugin has handled everything it
-// was given so far, at most bound in total, or until ctx ends. For a plugin
-// just restored that includes the replay Register queued and the first
-// declaration published after it, so its local SIDs are installed (or
-// kept) by then. It reports whether all of them caught up.
+// was given so far and holds no declaration for retry, at most bound in
+// total, or until ctx ends. For a plugin just restored that covers the
+// replay Register queued and the first declaration published after it, so
+// its local SIDs are installed (or kept) by then. It reports whether all of
+// them got there.
 //
 // The daemon calls it after Restore and before it adds the BGP neighbors:
 // the VRF routes that name a plugin's SID then reach the rib before this
@@ -1999,14 +2000,39 @@ func (m *Manager) WaitRestored(ctx context.Context, bound time.Duration) bool {
 	m.mu.Unlock()
 	deadline := time.Now().Add(bound)
 	for _, p := range running {
-		for !p.worker.caughtUp() {
-			if time.Now().After(deadline) || ctx.Err() != nil {
-				return false
-			}
-			time.Sleep(time.Millisecond)
+		if !waitApplied(ctx, p, deadline) {
+			return false
 		}
 	}
 	return true
+}
+
+// restoreRetryInterval is how often WaitRestored has a caught-up plugin
+// retry a declaration it could not apply.
+const restoreRetryInterval = 200 * time.Millisecond
+
+// waitApplied waits until p's worker has caught up and p holds no
+// declaration for retry, or until deadline or ctx ends. A held declaration
+// is retried on the worker every restoreRetryInterval, not only at the
+// worker's own slow retry, so a transient failure (a map read, a grant
+// write) does not outlast the wait.
+func waitApplied(ctx context.Context, p *plugin, deadline time.Time) bool {
+	var nextRetry time.Time
+	for {
+		if p.worker.caughtUp() {
+			if p.ops.PendingDeclarations() == 0 {
+				return true
+			}
+			if now := time.Now(); now.After(nextRetry) && p.worker.beforeBatch != nil {
+				p.worker.submitBarrier(p.worker.beforeBatch)
+				nextRetry = now.Add(restoreRetryInterval)
+			}
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // DroppedEvents is how many event batches were discarded because the named

@@ -436,8 +436,27 @@ func TestRestartWithoutAuxReaderReinstalls(t *testing.T) {
 // over the earlier run's pinned maps, and once WaitRestored returns its
 // claimed-behavior SID already resolves -- adopted, with no dispatch write,
 // and granted in this run's grant map -- so the VRF it serves can be
-// advertised before the neighbors are added.
+// advertised before the neighbors are added. A grant write that fails at
+// first is retried within the wait; one that keeps failing ends the wait
+// at its bound with the pinned entry untouched.
 func TestRestoredPluginAdoptsItsSIDBeforeWaitRestoredReturns(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failFor   time.Duration // grant writes fail for this long after the restore; <0: always
+		bound     time.Duration
+		wantReady bool
+	}{
+		{"identical", 0, 5 * time.Second, true},
+		{"transient grant failure", 300 * time.Millisecond, 5 * time.Second, true},
+		{"grant keeps failing", -1, 600 * time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRestoredPluginAdoption(t, tc.failFor, tc.bound, tc.wantReady)
+		})
+	}
+}
+
+func testRestoredPluginAdoption(t *testing.T, failFor, bound time.Duration, wantReady bool) {
 	ctx := context.Background()
 	store := newTestStore(t)
 	maps := newPinnedFakeSIDOps()
@@ -495,20 +514,41 @@ func TestRestoredPluginAdoptsItsSIDBeforeWaitRestoredReturns(t *testing.T) {
 
 	maps.resetLog()
 	grants := newFakeGrantOps()
+	if failFor != 0 {
+		grants.putErr = errors.New("grant map busy")
+	}
+	if failFor > 0 {
+		timer := time.AfterFunc(failFor, func() {
+			grants.mu.Lock()
+			grants.putErr = nil
+			grants.mu.Unlock()
+		})
+		defer timer.Stop()
+	}
 	restarted := run(reopenInventory(t, store), grants)
 	defer restarted.Close(ctx)
 	if err := restarted.Restore(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !restarted.WaitRestored(ctx, 5*time.Second) {
-		t.Fatal("the restored plugin did not declare within the bound")
+	started := time.Now()
+	if got := restarted.WaitRestored(ctx, bound); got != wantReady {
+		t.Fatalf("WaitRestored = %v, want %v", got, wantReady)
 	}
-	got, _, ok := restarted.ResolveClaimedVRFSID(testVRF, 0x8001)
-	if !ok || got != sid {
-		t.Fatalf("after WaitRestored the SID resolves as (%s, %v), want %s", got, ok, sid)
+	if waited := time.Since(started); waited > bound+time.Second {
+		t.Fatalf("waited %s, bound %s", waited, bound)
 	}
 	if ops := maps.log(); len(ops) != 0 {
 		t.Fatalf("the restore rewrote the dispatch map: %v", ops)
+	}
+	got, _, ok := restarted.ResolveClaimedVRFSID(testVRF, 0x8001)
+	if !wantReady {
+		if ok {
+			t.Fatal("a SID whose grant could not be written resolved")
+		}
+		return
+	}
+	if !ok || got != sid {
+		t.Fatalf("after WaitRestored the SID resolves as (%s, %v), want %s", got, ok, sid)
 	}
 	if grants.count() != 1 {
 		t.Fatalf("grants in the restarted run: %v", grants.grants)
