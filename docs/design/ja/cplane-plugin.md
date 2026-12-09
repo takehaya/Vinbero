@@ -457,13 +457,20 @@ host は、まだ適用していない group の宣言を key ごとに 1 つ持
 の新しい宣言は古いものを置き換えます。plugin が公開されていれば commit の
 ときに適用し、公開前と replay の間は公開のときに適用します。検査で拒否した
 group と reconciler が拒否した group (他 owner の key、quota など) は残して
-次の event の前に再試行し、同じ宣言のほかの group は適用します。
+次の event の前に再試行し、同じ宣言のほかの group は適用します。entry を互いに
+渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。まだ適用して
+いない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
+です。key は 512 byte まで、source は group あたり 1,024 個までです。
 
 replay は plugin の状態を全部言い直すものなので、replay の後の最初の適用で、
 replay の間に宣言されなかった group を消します。最初の replay、入力を失った
-後の replay、instance の開始の後の replay のどれも同じです。入力を失うと、
-composition と同じく host が owner の headend を全部消し、group の記録も
-捨てます。
+後の replay、instance の開始の後の replay のどれも同じです。この削除が失敗
+したときは、replay で宣言された group を残したまま削除だけを再試行します。
+登録の更新で前の instance の出力をそのまま引き継ぐときは group の記録も引き
+継ぐので、新しい instance の replay で宣言されなかった group が消えます。
+入力を失うと、composition と同じく host が owner の headend を全部消し、
+group の記録も捨てます。owner の出力を消す flush (登録の解除、scope の縮小)
+は、まだ適用していない宣言も捨てます。
 
 ## ABI
 

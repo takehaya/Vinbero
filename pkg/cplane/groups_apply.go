@@ -7,78 +7,142 @@ import (
 	"slices"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/headend"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 )
 
-// maxGroupKeyBytes bounds one group key.
-const maxGroupKeyBytes = 512
+// Bounds on one group declaration.
+const (
+	maxGroupKeyBytes = 512
+	maxGroupSources  = 1024
+)
 
 // A GROUPS transaction names only the groups it changes. What the plugin
 // declared and the host has not applied yet is kept by key, the latest
 // declaration of a key replacing the earlier one, and applied once the
 // plugin is live: at once for a live plugin, at publication for one still
-// being configured or replayed.
+// being configured or replayed. What is pending is bounded like one
+// transaction: by the entry and byte limits of the GROUPS kind.
 //
 // A replay (the first one, one after lost input, a new instance) restates
-// the plugin's whole state. The first apply after it is therefore an epoch:
-// every keyed group the replay did not declare is removed with it.
+// the plugin's whole state. It is an epoch: every keyed group the replay did
+// not declare is removed at the first apply after it, and until that
+// removal succeeds the epoch remembers which keys the replay declared.
 
-// groupDeclared is one group after normalization, before its VRFs are held.
+// pendingGroup is one group declared and not applied yet, with what it
+// counts against the pending limits.
+type pendingGroup struct {
+	g              *v1.PluginGroupReplace
+	entries, bytes int
+}
+
+// groupDeclared is one group after normalization, before its VRFs are
+// held. A removal is a keyed group an epoch removes.
 type groupDeclared struct {
 	key, context string
 	sources      []uint64
 	v4, v6       []declaredHeadend
+	removal      bool
 }
 
-// mergeGroupsLocked adds a committed GROUPS transaction to what is pending.
-// A transaction from before the current input epoch describes outputs of
-// an input the plugin no longer has and is dropped. The caller holds p.mu.
+// mergeGroupsLocked adds a committed GROUPS transaction to what is pending,
+// or refuses it whole. A transaction from before the current input epoch
+// describes outputs of an input the plugin no longer has and is dropped.
+// The caller holds p.mu.
 func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 	if p.strictInputs && txn.inputEpoch != p.inputEpoch {
 		return nil
 	}
 	seen := make(map[string]bool, len(txn.groups))
-	added := 0
+	entries, bytes := p.groupEntries, p.groupBytes
 	for _, g := range txn.groups {
-		if err := checkGroupKey(g.Key); err != nil {
+		if err := checkGroup(g); err != nil {
 			return err
 		}
 		if seen[g.Key] {
 			return fmt.Errorf("group %q declared twice", g.Key)
 		}
 		seen[g.Key] = true
-		if _, ok := p.groupDecl[g.Key]; !ok {
-			added++
+		if old := p.groupDecl[g.Key]; old != nil {
+			entries -= old.entries
+			bytes -= old.bytes
 		}
+		entries += groupsCount([]*v1.PluginGroupReplace{g})
+		bytes += proto.Size(g)
 	}
-	if limit := p.entryLimit(v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS); len(p.groupDecl)+added > limit {
-		return fmt.Errorf("apply commit: %d groups would be pending, limit %d", len(p.groupDecl)+added, limit)
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS
+	if limit := p.entryLimit(kind); entries > limit {
+		return fmt.Errorf("pending groups would hold %d entries, limit %d", entries, limit)
+	}
+	if limit := p.byteLimit(kind); bytes > limit {
+		return fmt.Errorf("pending groups would hold %d bytes, limit %d", bytes, limit)
 	}
 	if p.groupDecl == nil {
-		p.groupDecl = make(map[string]*v1.PluginGroupReplace, len(txn.groups))
+		p.groupDecl = make(map[string]*pendingGroup, len(txn.groups))
 	}
 	for _, g := range txn.groups {
-		p.groupDecl[g.Key] = g
+		p.groupDecl[g.Key] = &pendingGroup{g: g, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: proto.Size(g)}
+		if p.groupEpoch {
+			if p.groupEpochKeys == nil {
+				p.groupEpochKeys = map[string]bool{}
+			}
+			p.groupEpochKeys[g.Key] = true
+		}
+	}
+	p.groupEntries, p.groupBytes = entries, bytes
+	return nil
+}
+
+func checkGroup(g *v1.PluginGroupReplace) error {
+	if g.Key == "" {
+		return errors.New("group key required: the empty key is the composition's")
+	}
+	if len(g.Key) > maxGroupKeyBytes {
+		return fmt.Errorf("group key of %d bytes, limit %d", len(g.Key), maxGroupKeyBytes)
+	}
+	if len(g.Sources) > maxGroupSources {
+		return fmt.Errorf("group %q names %d sources, limit %d", g.Key, len(g.Sources), maxGroupSources)
 	}
 	return nil
 }
 
-func checkGroupKey(key string) error {
-	if key == "" {
-		return errors.New("group key required: the empty key is the composition's")
+// dropPendingGroupLocked forgets one pending group. The caller holds p.mu.
+func (p *PluginOps) dropPendingGroupLocked(key string) {
+	if old := p.groupDecl[key]; old != nil {
+		p.groupEntries -= old.entries
+		p.groupBytes -= old.bytes
+		delete(p.groupDecl, key)
 	}
-	if len(key) > maxGroupKeyBytes {
-		return fmt.Errorf("group key of %d bytes, limit %d", len(key), maxGroupKeyBytes)
-	}
-	return nil
+}
+
+// clearGroupsLocked forgets everything pending, for a plugin whose outputs
+// are being removed. The caller holds p.mu.
+func (p *PluginOps) clearGroupsLocked() {
+	p.groupDecl = nil
+	p.groupEntries, p.groupBytes = 0, 0
+	p.groupEpoch = false
+	p.groupEpochKeys = nil
+	p.groupFailure = ""
 }
 
 // startGroupEpochLocked drops what is pending and makes the next apply an
 // epoch. The caller holds p.mu.
 func (p *PluginOps) startGroupEpochLocked() {
-	p.groupDecl = nil
+	p.clearGroupsLocked()
 	p.groupEpoch = true
-	p.groupFailure = ""
+	p.groupEpochKeys = map[string]bool{}
+}
+
+// inheritGroups takes over the groups of the instance a preserved
+// generation replaces, whose outputs stay installed, so the replacement's
+// first epoch removes the keyed groups it does not declare again.
+func (p *PluginOps) inheritGroups(old *PluginOps) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.groups = old.groups
+	p.groups.stamp = 0
+	old.groups = groupStore{}
 }
 
 // applyPendingGroups applies the pending groups if the plugin is live. A
@@ -88,33 +152,44 @@ func (p *PluginOps) applyPendingGroups() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	live := !p.retired && p.published && (!p.strictInputs || p.inputReady)
-	if !live || (len(p.groupDecl) == 0 && !p.groupEpoch) {
+	if !p.groupsLiveLocked() || (len(p.groupDecl) == 0 && !p.groupEpoch) {
 		p.mu.Unlock()
 		return nil
 	}
-	decl := maps.Clone(p.groupDecl)
+	pending := maps.Clone(p.groupDecl)
+	decl := make(map[string]*v1.PluginGroupReplace, len(pending))
+	for key, pg := range pending {
+		decl[key] = pg.g
+	}
 	sweep, epoch := p.groupEpoch, p.inputEpoch
+	declared := maps.Clone(p.groupEpochKeys)
 	p.mu.Unlock()
 
-	failed, sweepErr := p.applyGroupsLocked(decl, sweep)
+	failed, sweepErr := p.applyGroupsLocked(decl, sweep, declared)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for key, g := range decl {
-		if _, bad := failed[key]; !bad && p.groupDecl[key] == g {
-			delete(p.groupDecl, key)
+	for key, pg := range pending {
+		if _, bad := failed[key]; !bad && p.groupDecl[key] == pg {
+			p.dropPendingGroupLocked(key)
 		}
 	}
 	if sweep && sweepErr == nil && p.inputEpoch == epoch {
 		p.groupEpoch = false
+		p.groupEpochKeys = nil
+	}
+	// A declared key matters to the epoch's removal only while its group
+	// exists or is pending.
+	for key := range p.groupEpochKeys {
+		if _, held := p.groups.groups[key]; !held && p.groupDecl[key] == nil {
+			delete(p.groupEpochKeys, key)
+		}
 	}
 	errs := make([]error, 0, len(failed)+1)
 	for _, key := range slices.Sorted(maps.Keys(failed)) {
 		errs = append(errs, failed[key])
 	}
-	errs = append(errs, sweepErr)
-	err := errors.Join(errs...)
+	err := errors.Join(append(errs, sweepErr)...)
 	p.groupFailure = ""
 	if err != nil {
 		p.groupFailure = err.Error()
@@ -122,51 +197,122 @@ func (p *PluginOps) applyPendingGroups() error {
 	return err
 }
 
+// groupsLiveLocked reports whether declarations reach the maps now. The
+// caller holds p.mu.
+func (p *PluginOps) groupsLiveLocked() bool {
+	return !p.retired && p.published && (!p.strictInputs || p.inputReady)
+}
+
 // applyGroupsLocked applies decl and, for an epoch, removes the keyed
-// groups decl does not name. It returns the groups that could not be
-// applied and the failure of the removal. The caller holds applyMu.
+// groups neither decl nor the epoch's earlier applies declared. It returns
+// the groups that could not be applied and the failure of the removal. The
+// caller holds applyMu.
 //
 // A group that fails normalization (its context, scope or encoding) is
-// left out. The rest are applied together; if the reconciler refuses that,
-// they are applied one at a time, so one refused group (another owner's
-// key, the quota) does not hold back the others.
-func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sweep bool) (map[string]error, error) {
+// left out. The rest are applied together. If the reconciler refuses that,
+// they are applied again in components -- groups that hand entries to each
+// other stay together -- so one refused group (another owner's key, the
+// quota) does not hold back the others.
+func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sweep bool, declared map[string]bool) (map[string]error, error) {
 	failed := map[string]error{}
-	units := make([]groupDeclared, 0, len(decl))
+	items := make([]groupDeclared, 0, len(decl))
 	for _, key := range slices.Sorted(maps.Keys(decl)) {
 		g, err := p.normalizeGroup(decl[key])
 		if err != nil {
 			failed[key] = err
 			continue
 		}
-		units = append(units, g)
+		items = append(items, g)
 	}
-	var removals []groupDeclared
 	if sweep {
 		for _, key := range p.groups.keyed() {
-			if _, named := decl[key]; !named {
-				removals = append(removals, groupDeclared{key: key})
+			if _, named := decl[key]; !named && !declared[key] {
+				items = append(items, groupDeclared{key: key, removal: true})
 			}
 		}
 	}
-	if len(units)+len(removals) == 0 {
+	if len(items) == 0 || p.applyHeadendGroups(items) == nil {
 		return failed, nil
 	}
-	if err := p.applyHeadendGroups(append(slices.Clone(units), removals...)); err == nil {
-		return failed, nil
-	}
-	for _, g := range units {
-		if err := p.applyHeadendGroups([]groupDeclared{g}); err != nil {
+	var sweepErrs []error
+	for _, component := range p.groupComponents(items) {
+		err := p.applyHeadendGroups(component)
+		if err == nil {
+			continue
+		}
+		for _, g := range component {
+			if g.removal {
+				sweepErrs = append(sweepErrs, fmt.Errorf("remove group %q the replay did not declare: %w", g.key, err))
+				continue
+			}
 			failed[g.key] = fmt.Errorf("group %q: %w", g.key, err)
 		}
 	}
-	if len(removals) == 0 {
-		return failed, nil
+	return failed, errors.Join(sweepErrs...)
+}
+
+// groupComponents splits items into the sets that must be applied
+// together: a group naming an entry another of the items holds now goes
+// with it, so a swap between two groups is not split into two halves that
+// each find the other's entry taken.
+func (p *PluginOps) groupComponents(items []groupDeclared) [][]groupDeclared {
+	index := make(map[string]int, len(items))
+	for i, g := range items {
+		index[g.key] = i
 	}
-	if err := p.applyHeadendGroups(removals); err != nil {
-		return failed, fmt.Errorf("remove groups the replay did not declare: %w", err)
+	parent := make([]int, len(items))
+	for i := range parent {
+		parent[i] = i
 	}
-	return failed, nil
+	find := func(i int) int {
+		for parent[i] != i {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
+		}
+		return i
+	}
+	for i, g := range items {
+		for _, j := range p.groupHolders(g, index) {
+			parent[find(i)] = find(j)
+		}
+	}
+	byRoot := map[int][]groupDeclared{}
+	var roots []int
+	for i, g := range items {
+		r := find(i)
+		if _, seen := byRoot[r]; !seen {
+			roots = append(roots, r)
+		}
+		byRoot[r] = append(byRoot[r], g)
+	}
+	out := make([][]groupDeclared, 0, len(roots))
+	for _, r := range roots {
+		out = append(out, byRoot[r])
+	}
+	return out
+}
+
+// groupHolders is the indexes of the items that hold, now, an entry g
+// names.
+func (p *PluginOps) groupHolders(g groupDeclared, index map[string]int) []int {
+	var out []int
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		set := g.v4
+		if af == AFv6 {
+			set = g.v6
+		}
+		for _, h := range set {
+			id, err := headend.Key(af, h.HeadendDesired)
+			if err != nil {
+				continue
+			}
+			holder, held := p.groups.byOutput[headendOutput{af: af, id: id}]
+			if j, in := index[holder]; held && in && holder != g.key {
+				out = append(out, j)
+			}
+		}
+	}
+	return out
 }
 
 // normalizeGroup checks one group's headends as the composition checks its
@@ -223,8 +369,8 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 	return nil
 }
 
-// groupsCount is what a chunk's group replaces count against the entry
-// limit: each group's headends, and one for a group with none.
+// groupsCount is what group replaces count against the entry limits: each
+// group's headends, and one for a group with none.
 func groupsCount(groups []*v1.PluginGroupReplace) int {
 	n := 0
 	for _, g := range groups {

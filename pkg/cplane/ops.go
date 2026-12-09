@@ -57,12 +57,15 @@ type PluginOps struct {
 	// applied. It is read and changed under applyMu.
 	groups groupStore
 	// groupDecl is the GROUPS declarations not applied yet, by key, and
-	// groupEpoch whether the next apply removes the keyed groups they do not
-	// name (see groups_apply.go). groupFailure is why the last apply left
-	// some pending. Guarded by mu.
-	groupDecl    map[string]*v1.PluginGroupReplace
-	groupEpoch   bool
-	groupFailure string
+	// groupEntries and groupBytes what they hold. groupEpoch is whether the
+	// next apply removes the keyed groups the current replay did not
+	// declare, and groupEpochKeys the keys it declared. groupFailure is why
+	// the last apply left some pending. See groups_apply.go. Guarded by mu.
+	groupDecl                map[string]*pendingGroup
+	groupEntries, groupBytes int
+	groupEpoch               bool
+	groupEpochKeys           map[string]bool
+	groupFailure             string
 	// guard bounds which keys this plugin may name, and derives the parts
 	// of an advertisement that are not the plugin's to spell. A nil guard
 	// permits nothing: a plugin whose operator said nothing about where it
@@ -679,7 +682,14 @@ func (p *PluginOps) notePendingFailure(kind v1.PluginApplyKind) bool {
 func (p *PluginOps) PendingDeclarations() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.pending)
+	n := len(p.pending)
+	if p.groupsLiveLocked() {
+		n += len(p.groupDecl)
+		if p.groupEpoch {
+			n++
+		}
+	}
+	return n
 }
 
 // ApplyCommit reconciles what the transaction accumulated. This is the
@@ -1326,7 +1336,7 @@ func (p *PluginOps) retire() {
 	p.published = false
 	p.compositionValid = false
 	p.latestComposition = nil
-	p.groupDecl = nil
+	p.clearGroupsLocked()
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	p.pending = nil
@@ -1614,6 +1624,10 @@ func (p *PluginOps) Flush() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.compositionValid = false
+	// Nothing declared before the flush may come back after it.
+	p.mu.Lock()
+	p.clearGroupsLocked()
+	p.mu.Unlock()
 	var firstErr error
 	if p.advertise != nil {
 		// Withdraw before removing the data plane behind it: a route left

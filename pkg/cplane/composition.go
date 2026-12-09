@@ -651,7 +651,14 @@ func decodeRawAdvertisement(a *v1.PluginBgpAdvertisement) (AdvertisedRoute, erro
 func (p *PluginOps) OutputState() (uint64, uint64, string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.desiredRevision, p.appliedRevision, p.outputFailure
+	failure := p.outputFailure
+	if p.groupFailure != "" {
+		if failure != "" {
+			failure += "; "
+		}
+		failure += "groups: " + p.groupFailure
+	}
+	return p.desiredRevision, p.appliedRevision, failure
 }
 
 // A binding edit can change host-derived IDs and attributes without a guest

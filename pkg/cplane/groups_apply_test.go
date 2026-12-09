@@ -309,3 +309,173 @@ func TestSourceHandleNamesThePath(t *testing.T) {
 		t.Error("two paths share a handle")
 	}
 }
+
+func failDelete(f *serviceFake, prefix string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failDel = prefix
+}
+
+func failCreate(f *serviceFake, prefix string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failOn = prefix
+}
+
+// An epoch whose removal fails keeps the groups its replay declared: the
+// retry removes only the undeclared one.
+func TestGroupsEpochRemovalFailureKeepsDeclaredGroups(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := putGroups(p, grp("x", [2]byte{9, 9})); err != nil {
+		t.Fatal(err)
+	}
+	p.beginInputReplay()
+	if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	failDelete(f, "10.0.0.9/32")
+	if err := p.Publish(); err == nil {
+		t.Fatal("the failed removal was not reported")
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.9/32/9")
+	if !p.groupEpoch || p.PendingDeclarations() != 1 {
+		t.Fatalf("epoch pending %t, pending declarations %d", p.groupEpoch, p.PendingDeclarations())
+	}
+	failDelete(f, "")
+	p.RetryPending()
+	wantOwned(t, p, f, "10.0.0.1/32/1")
+	if p.groupEpoch || p.PendingDeclarations() != 0 {
+		t.Errorf("after the retry: epoch pending %t, pending %d", p.groupEpoch, p.PendingDeclarations())
+	}
+}
+
+// Two groups that swap entries are applied together even when another
+// group of the same declaration is refused.
+func TestGroupsSwapSurvivesAnUnrelatedRefusal(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := putGroups(p, grp("a", [2]byte{1, 1}), grp("b", [2]byte{2, 2})); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.CreateHeadendV4("10.0.0.5/32", groupEntry(5), bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	err := putGroups(p, grp("a", [2]byte{2, 2}), grp("b", [2]byte{1, 1}), grp("c", [2]byte{5, 5}))
+	if err == nil || !strings.Contains(err.Error(), `group "c"`) {
+		t.Fatalf("err = %v, want group c refused", err)
+	}
+	if holder := p.groups.byOutput[headendOutput{af: AFv4, id: bpf.HeadendID{Prefix: "10.0.0.1/32"}}]; holder != "b" {
+		t.Errorf("10.0.0.1 held by %q after the swap", holder)
+	}
+	if keys := slices.Sorted(mapsKeys(p.groupDecl)); !slices.Equal(keys, []string{"c"}) || p.PendingDeclarations() != 1 {
+		t.Errorf("pending = %v (%d)", keys, p.PendingDeclarations())
+	}
+	if _, _, failure := p.OutputState(); !strings.Contains(failure, `group "c"`) {
+		t.Errorf("output state failure = %q", failure)
+	}
+}
+
+// A write that fails partway leaves the group pending; the retry applies
+// the full set and converges.
+func TestGroupsPartialWriteFailureConverges(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := putGroups(p, grp("a", [2]byte{1, 1}), grp("b", [2]byte{2, 2})); err != nil {
+		t.Fatal(err)
+	}
+	failCreate(f, "10.0.0.4/32")
+	if err := putGroups(p, grp("a", [2]byte{1, 7}, [2]byte{3, 3}, [2]byte{4, 4})); err == nil {
+		t.Fatal("the injected failure was not reported")
+	}
+	failCreate(f, "")
+	p.RetryPending()
+	wantOwned(t, p, f, "10.0.0.1/32/7", "10.0.0.2/32/2", "10.0.0.3/32/3", "10.0.0.4/32/4")
+	if p.PendingDeclarations() != 0 {
+		t.Errorf("pending after the retry: %d", p.PendingDeclarations())
+	}
+}
+
+// A flush forgets what is pending: a group refused before it does not come
+// back afterwards when its key becomes free.
+func TestGroupsFlushDropsPendingGroups(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := f.CreateHeadendV4("10.0.0.5/32", groupEntry(5), bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if err := putGroups(p, grp("a", [2]byte{1, 1}), grp("b", [2]byte{5, 5})); err == nil {
+		t.Fatal("group b was applied over another owner's entry")
+	}
+	if err := p.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.DeleteHeadendV4("10.0.0.5/32", bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	p.RetryPending()
+	wantOwned(t, p, f)
+	if len(p.groupDecl) != 0 || len(p.groups.groups) != 0 {
+		t.Errorf("after the flush: pending %v, groups %v", p.groupDecl, p.groups.groups)
+	}
+}
+
+// What is pending is bounded by the GROUPS kind's entry and byte limits
+// across transactions, a replaced key counting once; a refused transaction
+// adds nothing.
+func TestGroupsPendingLimits(t *testing.T) {
+	p, _ := compositionOps(t)
+	p.beginInputReplay()
+	p.maxEntries = 3
+	if err := putGroups(p, grp("a", [2]byte{1, 1}, [2]byte{2, 2})); err != nil {
+		t.Fatal(err)
+	}
+	if err := putGroups(p, grp("a", [2]byte{1, 1}, [2]byte{2, 2}, [2]byte{3, 3})); err != nil {
+		t.Fatalf("replacing a pending key within the limit: %v", err)
+	}
+	if err := putGroups(p, grp("b", [2]byte{4, 4})); err == nil {
+		t.Fatal("a fourth pending entry under a limit of 3 was accepted")
+	}
+	if len(p.groupDecl) != 1 || p.groupEntries != 3 {
+		t.Errorf("pending %d groups, %d entries", len(p.groupDecl), p.groupEntries)
+	}
+	p.maxEntries = 0
+	p.maxBytes = p.groupBytes + 10
+	if err := putGroups(p, grp("b", [2]byte{4, 4})); err == nil {
+		t.Fatal("pending bytes over the limit were accepted")
+	}
+	many := grp("c", [2]byte{5, 5})
+	many.Sources = make([]uint64, maxGroupSources+1)
+	p.maxBytes = 0
+	if err := putGroups(p, many); err == nil {
+		t.Fatal("a group with too many sources was accepted")
+	}
+}
+
+// A preserved generation takes over the groups of the instance it
+// replaces, so its first epoch removes the ones it does not declare again.
+func TestGroupsPreservedHandoffRemovesUndeclaredGroups(t *testing.T) {
+	old, f := compositionOps(t)
+	if err := putGroups(old, grp("a", [2]byte{1, 1}), grp("b", [2]byte{2, 2})); err != nil {
+		t.Fatal(err)
+	}
+	next, err := NewPluginOps(PluginOpsConfig{Owner: old.owner, HeadendReconciler: old.headend, Services: old.services, Policy: old.policy, StrictInputs: true, Capabilities: old.caps, Guard: old.guard, ApplyMutex: old.applyMu, ResolveMUPInstance: func(string) (uint32, error) { return 7, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.retire()
+	next.inheritGroups(old)
+	next.beginInputReplay()
+	if err := putGroups(next, grp("a", [2]byte{1, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	wantOwned(t, next, f, "10.0.0.1/32/1")
+	if len(old.groups.groups) != 0 {
+		t.Error("the old instance kept its groups")
+	}
+}
