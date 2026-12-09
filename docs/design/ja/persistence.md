@@ -196,7 +196,7 @@ binding と同じく、state.json の rename が済んだ後に directory の fs
 - 前回の auto-advertise や EVPN の exporter が作った SID で、この起動が引き継がなかったもの (graceful restart では EVPN の End.DT2U / DT2M、graceful restart を使わないときは End.DT4 / DT6 も) は、graceful restart の掃除で消します。graceful restart を使わないときは起動時に消します。entry を消せなかった SID の function は使用中のまま残します
 - locator の自動の割り当ては、空いている function を位置の順に渡します。解放した function は、位置がまだ届いていなければ位置をその先へ進め、届いていれば位置を戻さないので、自動の割り当てが auto の範囲を一周するまで渡しません。function を明示した割り当ては、解放した function もすぐに取れます。位置は保存しないので、daemon の再起動の後は範囲の先頭から始まります
 - auto-advertise の SID を消せなかったときは、その function を解放せずに使用中のまま残します (EVPN の SID と同じです)
-- pin した uA の CSID も、上の起動時の印で使用中になります (uSID locator の作成で行う取り込みは、起動時の復元では行いませんが、同じ結果になります)。entry の address が、入れ子になった複数の locator に含まれるときは、そのすべてで使用中にします
+- pin した uA の CSID も、上の起動時の印で使用中になります (uSID locator の作成で行う取り込みは、起動時の復元では行いませんが、同じ結果になります)。uA を別の action で上書きすると、これまでどおりその時点で CSID を解放します。entry の address が、入れ子になった複数の locator に含まれるときは、そのすべてで使用中にします
 
 RPC は、state.json への書き込みが成功したときだけ成功を返します。作成は、locator を登録して uA の CSID を取り込んだ後に保存し、保存に失敗したら登録と取り込みを戻してエラーを返します。source locator の登録で走る経路の書き直しは、保存の成功後にだけ行います。削除は、使用中かどうかの確認の後、locator を消す前に保存します。保存に失敗したら何も消しません。どちらも、同じ RPC を繰り返せばやり直せます。
 
