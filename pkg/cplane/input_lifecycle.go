@@ -34,6 +34,7 @@ func (p *PluginOps) beginInputReplay() {
 	p.staged = nil
 	p.pending = nil
 	p.latestComposition = nil
+	p.startGroupEpochLocked()
 }
 func (p *PluginOps) finishInputReplay() error {
 	p.mu.Lock()
@@ -62,6 +63,7 @@ func (p *PluginOps) noteInputLoss() {
 		p.latestComposition = nil
 		p.staged = nil
 		p.open = map[uint64]*applyTxn{}
+		p.startGroupEpochLocked()
 	}
 }
 func (p *PluginOps) failInput(reason string) error {
@@ -80,6 +82,7 @@ func (p *PluginOps) failInput(reason string) error {
 	p.open = map[uint64]*applyTxn{}
 	p.pending = nil
 	p.staged = nil
+	p.startGroupEpochLocked()
 	p.mu.Unlock()
 	p.applyMu.Unlock()
 	return p.cleanupInput()
@@ -112,6 +115,9 @@ func (p *PluginOps) cleanupInput() error {
 			errs = append(errs, err)
 		}
 	}
+	// The groups described entries the prune removed; a retried prune and
+	// the replay's declarations start from nothing.
+	p.groups.reset()
 	if len(errs) == 0 && p.localSIDs != nil {
 		if err := p.localSIDs.ReleaseOwner(p.owner); err != nil {
 			errs = append(errs, err)

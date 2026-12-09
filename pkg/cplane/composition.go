@@ -387,36 +387,10 @@ func compositionDigest(m *v1.PluginApplyChunk, d compositionDesired) (hash [32]b
 	return hash, nil
 }
 
-// applyComposedHeadends writes the composition's headend sets. The VRFs
-// they name are held against the start of their deletion only from the
-// name lookup to this write, not across the BGP and service work around
-// it. A name that resolves to another id than it did when the composition
-// was normalized (its VRF was deleted and created again in between) fails
-// the apply, and the retry normalizes again.
+// applyComposedHeadends writes the composition's headend sets, as the
+// plugin's group "".
 func (p *PluginOps) applyComposedHeadends(d compositionDesired) error {
-	sets, release, err := holdDeclared(p.vrfs, d.v4, d.v6)
-	if err != nil {
-		return err
-	}
-	defer release()
-	for i, set := range [][]declaredHeadend{d.v4, d.v6} {
-		for j, h := range set {
-			if sets[i][j].VRF != h.VRF {
-				return fmt.Errorf("headend entry for %q: VRF %q changed while the composition was applied", h.TriggerPrefix, h.VRFName)
-			}
-		}
-	}
-	txn, err := p.groups.begin([]groupReplace{{v4: sets[0], v6: sets[1]}})
-	if err != nil {
-		return err
-	}
-	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, p.quotas.MaxHeadendEntries, txn.full)
-	if err != nil {
-		p.groups.stamp = 0
-		return err
-	}
-	txn.commit(stamp)
-	return nil
+	return p.applyHeadendGroups([]groupDeclared{{v4: d.v4, v6: d.v6}})
 }
 
 // applyComposition orders dependents before their forwarding changes. Failure
