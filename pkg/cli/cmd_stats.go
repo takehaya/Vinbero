@@ -159,7 +159,7 @@ func filterPluginSlots(in []*v1.SlotStatsEntry) []*v1.SlotStatsEntry {
 			if e.Slot >= bpf.EndpointPluginBase {
 				out = append(out, e)
 			}
-		case bpf.MapTypeHeadendV4, bpf.MapTypeHeadendV6:
+		case bpf.MapTypeHeadendV4, bpf.MapTypeHeadendV6, bpf.MapTypeHeadendL2:
 			if e.Slot >= bpf.HeadendPluginBase {
 				out = append(out, e)
 			}

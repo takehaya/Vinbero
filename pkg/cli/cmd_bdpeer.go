@@ -76,7 +76,7 @@ func bdPeerCommand() *cli.Command {
 					for _, id := range resp.Msg.DeletedBdIds {
 						fmt.Printf("Deleted peers for BD %d\n", id)
 					}
-					return nil
+					return reportItemErrors(resp.Msg.Errors)
 				},
 			},
 			{

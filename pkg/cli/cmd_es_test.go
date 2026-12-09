@@ -50,6 +50,16 @@ func TestEthernetSegmentCommands(t *testing.T) {
 		{[]string{"es", "df-set", "--esi", esi, "--pe", "fc00:2::1"}, "DF set: esi=" + esi + " df_pe=fc00:2::1\n"},
 		{[]string{"es", "df-clear", "--esi", esi}, "DF cleared: esi=" + esi + "\n"},
 	})
+
+	// A per-ESI error is printed and fails the command instead of exiting 0.
+	del.resp = &v1.EsDeleteResponse{Errors: []*v1.OperationError{{TriggerPrefix: esi, Reason: "refused"}}}
+	refusedOut, errOut, refusedErr := run("es", "delete", "--esi", esi)
+	if refusedErr == nil {
+		t.Errorf("refused delete exited 0: stdout=%q stderr=%q", refusedOut, errOut)
+	}
+	if refusedOut != "" || errOut != "Error ["+esi+"]: refused\n" {
+		t.Errorf("refused delete: stdout=%q stderr=%q", refusedOut, errOut)
+	}
 	out, _, err := run("es", "list")
 	if err != nil {
 		t.Fatal(err)
