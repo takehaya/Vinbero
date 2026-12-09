@@ -5,12 +5,14 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/urfave/cli/v2"
 )
 
@@ -149,4 +151,118 @@ func TestFormatMemoryPages(t *testing.T) {
 			t.Errorf("formatMemoryPages(%v) = %q, want %q", tc.stat, got, tc.want)
 		}
 	}
+}
+
+// The register help is the only place an operator learns which capability
+// names the daemon accepts, so it must list every one of them and nothing
+// the daemon would refuse.
+func TestCplaneRegisterHelpListsEveryCapability(t *testing.T) {
+	usage := cplaneRegisterCapabilityUsage(t)
+	names := capabilityNamesFromHelp(t, usage)
+
+	for _, tc := range []struct {
+		desc string
+		cap  wasm.Capability
+	}{
+		{desc: "headend", cap: wasm.CapHeadend},
+		{desc: "advertise", cap: wasm.CapAdvertise},
+		{desc: "local SID", cap: wasm.CapLocalSID},
+		{desc: "MUP", cap: wasm.CapMUP},
+		{desc: "EVPN", cap: wasm.CapEVPN},
+	} {
+		t.Run("lists "+tc.desc, func(t *testing.T) {
+			if !slices.Contains(names, string(tc.cap)) {
+				t.Fatalf("--capability help does not list %q: %q", tc.cap, usage)
+			}
+		})
+	}
+	for _, name := range names {
+		t.Run("daemon accepts "+name, func(t *testing.T) {
+			if _, err := wasm.ParseCapabilities([]string{name}); err != nil {
+				t.Fatalf("--capability help lists %q, which the daemon refuses: %v", name, err)
+			}
+		})
+	}
+}
+
+// Capability names are validated by the daemon, not the CLI: a name the
+// help now lists must reach the request untouched.
+func TestCplaneRegisterPassesCapabilitiesThrough(t *testing.T) {
+	capture := &cplaneRegisterCapture{}
+	app := cli.NewApp()
+	app.Commands = []*cli.Command{cplaneSubcommand()}
+	app.Metadata = map[string]interface{}{clientsKey: &Clients{Plugin: capture}}
+	err := app.Run([]string{"test", "cplane", "register", "--name", "mup-plugin",
+		"--capability", "mup", "--capability", "evpn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := capture.request.GetCapabilities(); !slices.Equal(got, []string{"mup", "evpn"}) {
+		t.Fatalf("capabilities = %v, want them passed through", got)
+	}
+}
+
+func cplaneRegisterCapabilityUsage(t *testing.T) string {
+	t.Helper()
+	for _, sub := range cplaneSubcommand().Subcommands {
+		if sub.Name != "register" {
+			continue
+		}
+		for _, f := range sub.Flags {
+			if f.Names()[0] != "capability" {
+				continue
+			}
+			flag, ok := f.(*cli.StringSliceFlag)
+			if !ok {
+				t.Fatalf("--capability is %T, want *cli.StringSliceFlag", f)
+			}
+			return flag.Usage
+		}
+	}
+	t.Fatal("cplane register has no --capability flag")
+	return ""
+}
+
+// capabilityNamesFromHelp reads the list the usage adds after
+// "(repeatable): " and before the closing sentence, dropping the
+// parenthesized explanation each name may carry.
+func capabilityNamesFromHelp(t *testing.T, usage string) []string {
+	t.Helper()
+	const start, end = "(repeatable): ", ". Omit"
+	i := strings.Index(usage, start)
+	if i < 0 {
+		t.Fatalf("--capability help is missing %q: %q", start, usage)
+	}
+	list := usage[i+len(start):]
+	j := strings.Index(list, end)
+	if j < 0 {
+		t.Fatalf("--capability help is missing %q: %q", end, usage)
+	}
+	list = list[:j]
+
+	var names []string
+	depth, begin := 0, 0
+	for idx, r := range list {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				names = append(names, capabilityName(list[begin:idx]))
+				begin = idx + 1
+			}
+		}
+	}
+	names = append(names, capabilityName(list[begin:]))
+	return names
+}
+
+func capabilityName(entry string) string {
+	entry = strings.TrimSpace(entry)
+	if i := strings.Index(entry, " ("); i >= 0 {
+		entry = entry[:i]
+	}
+	return strings.TrimSpace(entry)
 }

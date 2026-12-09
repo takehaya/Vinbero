@@ -47,7 +47,9 @@ func cplaneSubcommand() *cli.Command {
 					&cli.StringSliceFlag{Name: "family", Usage: "BGP family to deliver (repeatable); omit for every family"},
 					&cli.StringSliceFlag{
 						Name: "capability",
-						Usage: "What the plugin may do (repeatable): headend, advertise, local_sid. " +
+						Usage: "What the plugin may do (repeatable): headend (declare headend encap entries), " +
+							"advertise (originate BGP routes), local_sid (allocate SIDs from a locator), " +
+							"mup (declare MUP uplinks, also needs headend), evpn (declare EVPN bridge-domain forwards). " +
 							"Omit to run it able only to observe and to log",
 					},
 					&cli.StringSliceFlag{
