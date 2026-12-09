@@ -64,7 +64,10 @@ func headendGroupCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
-					g := resp.Msg.Group
+					g := resp.Msg.GetGroup()
+					if g == nil {
+						return fmt.Errorf("server returned no group")
+					}
 					if useJSON(c) {
 						return printJSON(g)
 					}

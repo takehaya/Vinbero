@@ -161,10 +161,13 @@ func locatorCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
-					if useJSON(c) {
-						return printJSON(resp.Msg.Locator)
+					l := resp.Msg.GetLocator()
+					if l == nil {
+						return fmt.Errorf("server returned no locator")
 					}
-					l := resp.Msg.Locator
+					if useJSON(c) {
+						return printJSON(l)
+					}
 					fmt.Printf("Name:           %s\n", l.Name)
 					fmt.Printf("Prefix:         %s\n", l.Prefix)
 					fmt.Printf("Behavior:       %s\n", formatLocatorBehavior(l.Behavior))

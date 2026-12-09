@@ -93,3 +93,31 @@ func TestLocatorListAndGet(t *testing.T) {
 		t.Errorf("missing locator: out=%q err=%v", out, err)
 	}
 }
+
+// The server reports a missing locator as NotFound, so a reply that carries
+// no locator is a protocol violation. Both output modes must fail the command
+// instead of panicking on the nil entry or printing null.
+func TestLocatorGetFailsOnMissingEntry(t *testing.T) {
+	get := &rpc[v1.LocatorGetRequest, v1.LocatorGetResponse]{
+		procedure: vinberov1connect.LocatorServiceLocatorGetProcedure,
+		resp:      &v1.LocatorGetResponse{},
+	}
+	run := vinberoCLI(t, get)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "text", args: []string{"locator", "get", "--name", "LOC1"}},
+		{name: "json", args: []string{"--json", "locator", "get", "--name", "LOC1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, _, err := run(tc.args...)
+			if err == nil || !strings.Contains(err.Error(), "server returned no locator") {
+				t.Fatalf("%v: err = %v, want one containing %q", tc.args, err, "server returned no locator")
+			}
+			if out != "" {
+				t.Errorf("%v printed %q, want nothing", tc.args, out)
+			}
+		})
+	}
+}
