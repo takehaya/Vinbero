@@ -93,63 +93,85 @@ func (a *Applier) reprobeSRPolicy(key policyKey) {
 			continue
 		}
 		ms := d.members()
-		steered := false
-		for _, m := range ms {
-			if m.steer != nil && *m.steer == key {
-				steered = true
-				break
-			}
-		}
-		if !steered {
+		if !steersOnto(ms, key) {
 			continue
 		}
-		src, err := a.encapSource()
-		if err != nil {
-			// The source locator is gone, so the journey cannot be rebuilt.
-			// Fail open, as for a registration that cannot be refreshed.
-			a.prober.Unregister(d.groupID)
-			d.probed = false
-			continue
-		}
-		if !slices.Equal(groupFingerprint(ms, src), d.installed) {
-			// The desired members have drifted from what the data plane
-			// holds (a reconcile retry is owed, e.g. an earlier reconcile
-			// bailed before writing). The standing registration matches the
-			// installed layout but its journey now embeds a dead transport,
-			// and the installed member set can no longer be rebuilt from
-			// state -- fail open rather than probe either wrong shape.
-			a.prober.Unregister(d.groupID)
-			d.probed = false
-			continue
-		}
-		paths := make([]bpf.EcmpPath, 0, len(ms))
-		rebuilt := true
-		for _, m := range ms {
-			entry, err := buildHeadendEntryFrom(src, m.sid, m.reduced)
-			if err != nil {
-				a.logger.Error("rebuild probe targets after SR Policy transport change",
-					zap.String("prefix", dk.prefix), zap.String("sid", m.sid), zap.Error(err))
-				rebuilt = false
-				break
-			}
-			if m.steer != nil {
-				entry.PolicyId = a.srPolicy.idOf(m.steer.color, m.steer.endpoint)
-			}
-			paths = append(paths, bpf.EcmpPath{Entry: entry, Weight: 1})
-		}
-		if !rebuilt {
-			// A registration that cannot be refreshed describes the old
-			// journey; failing open beats failing a healthy member on it.
-			a.prober.Unregister(d.groupID)
-			d.probed = false
-			continue
-		}
-		dsts := make([]string, len(ms))
-		for i, m := range ms {
-			dsts[i] = m.nh
-		}
-		a.prober.Register(d.groupID, a.probeTargets(paths, dsts))
+		a.reprobeVPNGroupLocked(dk, d, ms)
 	}
+}
+
+// steersOnto reports whether any of the members ms is steered onto key.
+func steersOnto(ms []*vpnPath, key policyKey) bool {
+	for _, m := range ms {
+		if m.steer != nil && *m.steer == key {
+			return true
+		}
+	}
+	return false
+}
+
+// reprobeVPNGroupLocked registers again the probe targets of the probed
+// group d, whose members ms include one steered onto the changed policy. When
+// the targets cannot be rebuilt it unregisters the group instead and marks it
+// unprobed. The caller holds a.vpnMu.
+func (a *Applier) reprobeVPNGroupLocked(dk vpnDestKey, d *vpnDest, ms []*vpnPath) {
+	src, err := a.encapSource()
+	if err != nil {
+		// The source locator is gone, so the journey cannot be rebuilt.
+		// Fail open, as for a registration that cannot be refreshed.
+		a.unprobeVPNGroupLocked(d)
+		return
+	}
+	if !slices.Equal(groupFingerprint(ms, src), d.installed) {
+		// The desired members have drifted from what the data plane
+		// holds (a reconcile retry is owed, e.g. an earlier reconcile
+		// bailed before writing). The standing registration matches the
+		// installed layout but its journey now embeds a dead transport,
+		// and the installed member set can no longer be rebuilt from
+		// state -- fail open rather than probe either wrong shape.
+		a.unprobeVPNGroupLocked(d)
+		return
+	}
+	paths, ok := a.probePathsLocked(dk, ms, src)
+	if !ok {
+		// A registration that cannot be refreshed describes the old
+		// journey; failing open beats failing a healthy member on it.
+		a.unprobeVPNGroupLocked(d)
+		return
+	}
+	dsts := make([]string, len(ms))
+	for i, m := range ms {
+		dsts[i] = m.nh
+	}
+	a.prober.Register(d.groupID, a.probeTargets(paths, dsts))
+}
+
+// probePathsLocked builds the ECMP path of each member of ms with source
+// src, stamping a steered member with its policy's id. If a member's entry
+// cannot be built it logs that member, builds no further paths and reports
+// false. The caller holds a.vpnMu.
+func (a *Applier) probePathsLocked(dk vpnDestKey, ms []*vpnPath, src [16]byte) ([]bpf.EcmpPath, bool) {
+	paths := make([]bpf.EcmpPath, 0, len(ms))
+	for _, m := range ms {
+		entry, err := buildHeadendEntryFrom(src, m.sid, m.reduced)
+		if err != nil {
+			a.logger.Error("rebuild probe targets after SR Policy transport change",
+				zap.String("prefix", dk.prefix), zap.String("sid", m.sid), zap.Error(err))
+			return nil, false
+		}
+		if m.steer != nil {
+			entry.PolicyId = a.srPolicy.idOf(m.steer.color, m.steer.endpoint)
+		}
+		paths = append(paths, bpf.EcmpPath{Entry: entry, Weight: 1})
+	}
+	return paths, true
+}
+
+// unprobeVPNGroupLocked drops d's probe registration and marks d unprobed,
+// which leaves the group fail-open. The caller holds a.vpnMu.
+func (a *Applier) unprobeVPNGroupLocked(d *vpnDest) {
+	a.prober.Unregister(d.groupID)
+	d.probed = false
 }
 
 // EncapSourceAddr resolves the SRv6 encapsulation source as an address, for
