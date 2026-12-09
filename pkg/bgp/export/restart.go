@@ -2,6 +2,7 @@ package export
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
 	"sync"
 
@@ -62,6 +63,12 @@ type RetainedSIDs struct {
 	adopted map[netip.Addr]retainedSID
 	orphans map[netip.Addr]struct{}
 	swept   bool
+	// pending and pendingOrphans are the kept SIDs and orphans whose
+	// delete failed at the sweep: still installed, decapsulating into
+	// their earlier device, with their functions in use. Each later Sweep
+	// tries them again.
+	pending        map[netip.Addr]retainedSID
+	pendingOrphans map[netip.Addr]struct{}
 }
 
 // RetainSIDs finds and reserves the service SIDs an earlier run's exporter
@@ -81,6 +88,9 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 		kept:     make(map[netip.Addr]retainedSID),
 		adopted:  make(map[netip.Addr]retainedSID),
 		orphans:  make(map[netip.Addr]struct{}),
+
+		pending:        make(map[netip.Addr]retainedSID),
+		pendingOrphans: make(map[netip.Addr]struct{}),
 	}
 	defer func() { records.keepOnly(r.kept) }()
 	inv, ok := sidOps.(sidInventory)
@@ -277,15 +287,40 @@ func (r *RetainedSIDs) giveBack(sid netip.Addr) bool {
 // Sweep removes the earlier-run SIDs no VRF took back, and returns how many
 // it removed: their VRF is gone or no longer advertised, so nothing this run
 // advertises names them. Call it once the routes the peers held from the
-// earlier run have been replaced, with the applier's sweep. Later calls
-// remove nothing.
+// earlier run have been replaced, with the applier's sweep. From then on no
+// VRF takes an earlier SID back. A SID whose delete fails stays pending
+// (Pending), and each later call tries it again, until it is removed or its
+// entry is no longer the earlier run's.
 func (r *RetainedSIDs) Sweep() int {
 	if r == nil {
 		return 0
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.swept = true
+	if !r.swept {
+		r.swept = true
+		maps.Copy(r.pending, r.kept)
+		maps.Copy(r.pendingOrphans, r.orphans)
+		clear(r.kept)
+		clear(r.orphans)
+	}
+	if len(r.pending) == 0 && len(r.pendingOrphans) == 0 {
+		return 0
+	}
+	return r.sweepKeptLocked() + r.sweepOrphansLocked()
+}
+
+// Pending reports how many earlier-run SIDs the sweep could not remove yet.
+func (r *RetainedSIDs) Pending() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.pending) + len(r.pendingOrphans)
+}
+
+func (r *RetainedSIDs) sweepKeptLocked() int {
 	current := r.currentServiceSIDs()
 	var sharing map[netip.Addr][]string
 	if r.inv != nil {
@@ -293,13 +328,15 @@ func (r *RetainedSIDs) Sweep() int {
 		sharing, _ = entriesByAddress(r.inv)
 	}
 	n := 0
-	for sid, k := range r.kept {
+	for sid, k := range r.pending {
 		if !r.stillEarlierRun(current, sid, k) {
+			delete(r.pending, sid)
 			continue
 		}
 		if !r.delete(sid) {
 			continue
 		}
+		delete(r.pending, sid)
 		r.records.drop(sid)
 		n++
 		// Another entry at the address (a shorter prefix) still uses the
@@ -308,19 +345,24 @@ func (r *RetainedSIDs) Sweep() int {
 			r.locators.ReleaseSID(sid)
 		}
 	}
-	for sid := range r.orphans {
+	return n
+}
+
+func (r *RetainedSIDs) sweepOrphansLocked() int {
+	n := 0
+	for sid := range r.pendingOrphans {
 		// Its locator was registered again since, and the function
 		// allocated again: the entry is that SID's now, not the earlier
 		// run's.
 		if _, bound := r.locators.BindingOf(sid); bound {
+			delete(r.pendingOrphans, sid)
 			continue
 		}
 		if r.delete(sid) {
+			delete(r.pendingOrphans, sid)
 			n++
 		}
 	}
-	clear(r.kept)
-	clear(r.orphans)
 	return n
 }
 
@@ -359,7 +401,8 @@ func (r *RetainedSIDs) stillEarlierRun(current map[netip.Addr]retainedSID, sid n
 
 func (r *RetainedSIDs) delete(sid netip.Addr) bool {
 	if err := r.sidOps.DeleteSidFunction(sid.String()+"/128", bpf.OwnerBuiltin); err != nil {
-		r.logger.Warn("graceful restart: remove a service SID of the earlier run", zap.String("sid", sid.String()), zap.Error(err))
+		r.logger.Warn("graceful restart: remove a service SID of the earlier run; it still decaps into its earlier VRF device and is tried again",
+			zap.String("sid", sid.String()), zap.Error(err))
 		return false
 	}
 	return true

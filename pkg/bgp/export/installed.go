@@ -221,6 +221,17 @@ func (s *InstalledSIDs) SweepStale() int {
 	return n
 }
 
+// Pending reports how many earlier-run exporter SIDs SweepStale has not
+// removed yet.
+func (s *InstalledSIDs) Pending() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.stale)
+}
+
 // entriesByAddress lists the installed entries' prefixes by masked address.
 func entriesByAddress(sidOps interface {
 	ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error)

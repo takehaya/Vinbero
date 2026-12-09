@@ -98,6 +98,9 @@ type bgpComponents struct {
 	// installed, under graceful restart; nil otherwise. Built whether or
 	// not this run advertises, so they are reserved and swept either way.
 	retainedSIDs *export.RetainedSIDs
+	// sweepRetry tries the earlier run's SIDs the restart sweep could not
+	// remove again; nil without graceful restart.
+	sweepRetry *export.SweepRetrier
 	// serviceSIDRecords names, in the state file, the VRF each
 	// auto-advertise End.DT4 / DT6 SID was minted for; nil with BGP off.
 	serviceSIDRecords *export.ServiceSIDRecords
@@ -983,7 +986,7 @@ func startBGPRuntime(
 		// tears down: what is left is the next run's to sweep. Armed only
 		// now that the exporter has taken back the SIDs it keeps, since the
 		// sweep removes the others.
-		cleanups = append(cleanups, restartSync.Stop)
+		cleanups = append(cleanups, restartSync.Stop, bc.sweepRetry.Stop)
 		restartSync.Arm()
 	}
 	committed = true
@@ -1014,18 +1017,28 @@ func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponent
 	if !gr.Enabled {
 		return nil
 	}
+	bc.sweepRetry = export.NewSweepRetrier(func() (int, int) { return sweepEarlierSIDs(bc) }, lg)
 	sweep := func(reason string, elapsed time.Duration) {
 		res, err := bc.applier.SweepRetained()
-		sids := bc.retainedSIDs.Sweep() + bc.installedSIDs.SweepStale()
+		sids, pending := sweepEarlierSIDs(bc)
 		lg.Info("graceful restart: removed the forwarding state of the earlier run that BGP did not deliver again",
 			zap.String("reason", reason), zap.Duration("after", elapsed),
 			zap.Int("vpn_triggers", res.Triggers), zap.Int("vpn_groups", res.Groups),
-			zap.Int("unicast_routes", res.Unicast), zap.Int("service_sids", sids), zap.Int("failed", res.Failed))
+			zap.Int("unicast_routes", res.Unicast), zap.Int("service_sids", sids),
+			zap.Int("service_sids_pending", pending), zap.Int("failed", res.Failed))
+		bc.sweepRetry.Pending(pending)
 		if err != nil {
 			lg.Warn("graceful restart: some of the earlier run's forwarding state could not be removed", zap.Error(err))
 		}
 	}
 	return apply.NewRestartSync(restartWaits(peers, lg), time.Duration(gr.RestartTimeSec)*time.Second, sweep, lg)
+}
+
+// sweepEarlierSIDs removes the earlier run's service SIDs nothing took back,
+// and reports how many it removed and how many are left to try again.
+func sweepEarlierSIDs(bc *bgpComponents) (removed, pending int) {
+	removed = bc.retainedSIDs.Sweep() + bc.installedSIDs.SweepStale()
+	return removed, bc.retainedSIDs.Pending() + bc.installedSIDs.Pending()
 }
 
 // restartWaits is, for each neighbor, the graceful restart families it is
