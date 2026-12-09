@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -140,5 +141,21 @@ func TestInvalidSIDSetDoesNotWithdrawExistingAdvertisements(t *testing.T) {
 		if f.advertisements.LiveCount(ownerA) != 1 || !f.sids.OwnsSID(ownerA, f.oldSID) {
 			t.Fatal("refused SID declaration changed existing forwarding state")
 		}
+	}
+}
+
+// A declaration refused because it changes a SID's decap VRF is refused
+// before the plugin's own advertisements naming that SID are withdrawn.
+func TestDecapVRFChangeDoesNotWithdrawExistingAdvertisements(t *testing.T) {
+	f := newSIDDependencyFixture(t)
+	if err := f.ops.applyTransaction(&applyTxn{
+		kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID,
+		sids: []LocalSID{{Name: "self", Locator: "main", Slot: 33, DecapVRF: testVRF}}, seq: 1,
+	}); !errors.Is(err, ErrDecapVRFChanged) {
+		t.Fatalf("err %v, want ErrDecapVRFChanged", err)
+	}
+	f.assertReferencesOwned(t)
+	if f.advertisements.LiveCount(ownerA) != 1 || !f.sids.OwnsSID(ownerA, f.oldSID) {
+		t.Fatal("a refused decap VRF change withdrew the advertisement or released the SID")
 	}
 }

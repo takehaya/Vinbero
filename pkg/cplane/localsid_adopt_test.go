@@ -217,7 +217,6 @@ func TestRestartReinstallsChangedDeclaration(t *testing.T) {
 	}{
 		{"aux", func(s *LocalSID) { s.AuxRaw = []byte{9} }},
 		{"slot", func(s *LocalSID) { s.Slot = 40 }},
-		{"decap VRF", func(s *LocalSID) { s.DecapVRF = "tenant-b" }},
 		{"argument length", func(s *LocalSID) { s.ArgumentLen = 8 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

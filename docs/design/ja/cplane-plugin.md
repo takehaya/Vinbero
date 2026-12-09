@@ -699,6 +699,24 @@ domain へ転送しうる曖昧な挙動なので、fail-closed にします。p
 強く grant を偽造できません。decap_vrf は plugin の scope の VRF 集合に含まれること
 (advertise と同じ集合) を host が確かめます。
 
+すでにある SID の decap VRF を変える再宣言 (別の VRF に変える、外す、新しく付ける) は、
+宣言の全体を拒否し、その SID はそのまま残します。同じ名前の SID は address が変わらない
+ので、古い VRF の経路の withdraw を相手がまだ処理していない間に届く、古い VRF 宛ての
+packet を、新しい VRF へ decap してしまうからです。別の VRF へ移すときは、新しい名前で
+SID を宣言し (新しい address になります)、経路が移ってから古い名前を外します。拒否した
+宣言は、plugin の経路の withdraw よりも前に断るので、plugin が広告している経路もそのまま
+です。
+
+この拒否は、同じ名前で持っている SID だけが対象です。SID を外すと (scope の縮小、
+unregister、宣言から名前を外す)、その address は locator に返り、すぐに次の割り当ての候補に
+戻ります。そのため、外した直後に別の VRF で宣言し直すと、同じ address が別の VRF の SID に
+なり、withdraw をまだ処理していない相手の packet がそこへ decap されることがあります。
+これは既知の制約です。input policy を持たず、SID に別の名前を付けられる
+plugin なら避けられます。scope に新しい VRF を加えてから新しい名前で宣言し、経路が移って
+から古い名前と古い VRF を外します。input policy を持つ plugin は scope を変えると状態を
+いったん全部消すので、この順序を取れません。例の plugin (`cplane-custom-behavior`) も、
+SID の名前が `self` 1 つに決まっているので取れません。
+
 grant の書き込みと VRF 削除は 1 本の leaf lock を共有します。plugin の local SID
 install は VRF 名を ifindex へ解決してから grant を書くまでこの lock を持ち、VrfDelete
 は grant 参照チェックから kernel device teardown までを同じ lock で囲みます。これで grant
@@ -1490,6 +1508,12 @@ map は pin しないので、再起動の後は空だからです。一致し�
 失敗したときは、何も消さずに宣言を失敗させ、次の再試行で引き継ぎます。この判定は
 `pin_maps` や `graceful_restart` の設定に関係なく同じです。aux index と VRF ifindex は
 保存せず、現在の entry と VRF から求め直します。
+
+この引き継ぎが効くのは、input policy を持たない plugin だけです。input policy を持つ
+plugin は、restore が登録まで進むと、前の generation が無いので scope の prune が flush に
+なり、local SID を含む状態をいったん全部消してから、replay の後の宣言で作り直します。その間、
+その plugin の SID は止まり、SID を使う経路も広報しません。restore が登録の前に失敗した
+plugin は、状態を消さずに持ったまま、経路を広報しません。
 
 daemon は plugin を BGP の neighbor を足す前に restore し、各 plugin が最初の宣言を
 反映するまで最大 5 秒待ちます。plugin の SID で広報する VRF の経路を、この node の
