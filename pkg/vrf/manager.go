@@ -827,9 +827,11 @@ func (m *Manager) RestoreDone() bool {
 }
 
 // ReleaseRuntimeAC drops the runtime record of ac under whichever VRF holds
-// it, and reports that VRF. The config uses it to take an AC over: from then
-// on the AC is config-declared, so an interface that does not resolve is an
-// error again, and it can move to the VRF the config names.
+// it, and reports that VRF. A record that names a VRF the manager no longer
+// has is dropped too, and reports nothing released: no VRF holds the AC.
+// The config uses it to take an AC over: from then on the AC is
+// config-declared, so an interface that does not resolve is an error again,
+// and it can move to the VRF the config names.
 func (m *Manager) ReleaseRuntimeAC(ac AC) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -838,7 +840,13 @@ func (m *Manager) ReleaseRuntimeAC(ac AC) (string, bool) {
 			continue
 		}
 		delete(m.runtimeACs, key)
-		v := m.byName[key.vrf]
+		v, ok := m.byName[key.vrf]
+		if !ok {
+			// The record outlived its VRF: drop it so the next release does
+			// not meet it again. It is not part of the saved state, which only
+			// holds the records of the ACs a VRF has.
+			return "", false
+		}
 		v.ACs = slices.DeleteFunc(v.ACs, func(a AC) bool { return a == ac })
 		v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == ac })
 		m.dirty = true

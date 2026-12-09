@@ -165,6 +165,66 @@ func TestState_ConfigTakesOverRuntimeAC(t *testing.T) {
 	}
 }
 
+// A runtime record can name a VRF the manager no longer has: MarkRuntimeAC
+// records the AC before it looks the VRF up, and Delete drops only the records
+// of the ACs the VRF holds. Releasing such a record drops it without touching
+// any VRF and reports no owner, because no VRF holds the AC; the other VRFs'
+// ACs and records stay as they were.
+func TestState_ReleaseRuntimeACWhoseVRFIsGone(t *testing.T) {
+	pod := AC{"vb0", 0}
+	other := AC{"vb1", 0}
+	for name, tc := range map[string]struct {
+		setup        func(m *Manager)
+		wantOwner    string
+		wantReleased bool
+	}{
+		"record names a VRF that is gone": {
+			setup: func(m *Manager) {
+				addRuntimeAC(t, m, "tenant", other)
+				m.MarkRuntimeAC("ghost", pod, true)
+			},
+			wantOwner:    "",
+			wantReleased: false,
+		},
+		"record names a live VRF holding the AC": {
+			setup: func(m *Manager) {
+				addRuntimeAC(t, m, "tenant", other)
+				addRuntimeAC(t, m, "tenant", pod)
+				m.MarkRuntimeAC("tenant", pod, true)
+			},
+			wantOwner:    "tenant",
+			wantReleased: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := NewManager()
+			tc.setup(m)
+			owner, released := m.ReleaseRuntimeAC(pod)
+			if owner != tc.wantOwner || released != tc.wantReleased {
+				t.Fatalf("ReleaseRuntimeAC = %q, %v; want %q, %v", owner, released, tc.wantOwner, tc.wantReleased)
+			}
+			if m.IsRuntimeAC("ghost", pod) || m.IsRuntimeAC("tenant", pod) {
+				t.Error("the released AC kept its runtime record")
+			}
+			if m.RemovesWithInterface("ghost", pod) || m.RemovesWithInterface("tenant", pod) {
+				t.Error("the released AC kept its remove-with-interface record")
+			}
+			// The release must not touch another AC of the same VRF.
+			v, ok := m.Get("tenant")
+			if !ok || !reflect.DeepEqual(v.ACs, []AC{other}) {
+				t.Errorf("tenant ACs = %v (exists %v), want %v", v.ACs, ok, []AC{other})
+			}
+			if !m.IsRuntimeAC("tenant", other) {
+				t.Error("the release dropped another AC's runtime record")
+			}
+			// The record is gone, so a second release does not meet it again.
+			if _, released := m.ReleaseRuntimeAC(pod); released {
+				t.Error("a second release reported the AC again")
+			}
+		})
+	}
+}
+
 func TestState_RestoreRefusesContradictions(t *testing.T) {
 	for name, tc := range map[string]struct {
 		st   State
