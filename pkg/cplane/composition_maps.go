@@ -251,36 +251,18 @@ func (s *compositionMaps) evpnSegmentUpdates(owner bpf.OwnerTag, current map[str
 	if len(current) == 0 || len(want) == 0 {
 		return nil, nil
 	}
-	changed := false
-	for key := range want {
-		if _, held := current[key]; !held {
-			changed = true
-			break
-		}
-	}
-	if !changed {
+	if !hasUnheldDesired(current, want) {
 		return nil, nil
 	}
+	counts := countBdPeers(current, want, owners, owner)
 	updates := map[string]string{}
-	known := map[uint16][]string{}
-	ownedCount, desiredCount := map[uint16]int{}, map[uint16]int{}
-	for key, slot := range current {
-		known[slot.BdId] = append(known[slot.BdId], key)
-	}
-	for slot, tag := range owners {
-		if tag == owner {
-			ownedCount[slot.BdId]++
-		}
-	}
-	for _, p := range want {
-		desiredCount[p.bd]++
-	}
 	var entries map[bpf.BdPeerKey]*bpf.HeadendEntry
 	for key, p := range want {
-		if _, held := current[key]; len(p.macs) == 0 || held || len(known[p.bd]) != 1 || ownedCount[p.bd] != 1 || desiredCount[p.bd] != 1 {
+		_, held := current[key]
+		if !segmentSlotReusable(p, held, counts.known[p.bd], counts.owned[p.bd], counts.desired[p.bd]) {
 			continue
 		}
-		oldKey := known[p.bd][0]
+		oldKey := counts.known[p.bd][0]
 		slot := current[oldKey]
 		if owners[slot] != owner {
 			continue
@@ -292,22 +274,69 @@ func (s *compositionMaps) evpnSegmentUpdates(owner bpf.OwnerTag, current map[str
 				return nil, err
 			}
 		}
-		old := entries[slot]
-		if old == nil {
-			continue
-		}
-		previous := p
-		previous.entry = *old
-		if previous.key() != oldKey {
-			continue
-		}
-		updated := *old
-		updated.NumSegments, updated.Segments, updated.DstAddr = p.entry.NumSegments, p.entry.Segments, p.entry.DstAddr
-		if updated == p.entry {
+		if segmentOnlyUpdate(p, oldKey, entries[slot]) {
 			updates[key] = oldKey
 		}
 	}
 	return updates, nil
+}
+
+// hasUnheldDesired reports whether any desired key is absent from the live
+// identity map.
+func hasUnheldDesired(current map[string]bpf.BdPeerKey, want map[string]peerDesired) bool {
+	for key := range want {
+		if _, held := current[key]; !held {
+			return true
+		}
+	}
+	return false
+}
+
+type bdPeerCounts struct {
+	known   map[uint16][]string
+	owned   map[uint16]int
+	desired map[uint16]int
+}
+
+// countBdPeers tallies, per BD, the live identity keys, the slots this owner
+// holds, and the desired peers.
+func countBdPeers(current map[string]bpf.BdPeerKey, want map[string]peerDesired, owners map[bpf.BdPeerKey]bpf.OwnerTag, owner bpf.OwnerTag) bdPeerCounts {
+	counts := bdPeerCounts{known: map[uint16][]string{}, owned: map[uint16]int{}, desired: map[uint16]int{}}
+	for key, slot := range current {
+		counts.known[slot.BdId] = append(counts.known[slot.BdId], key)
+	}
+	for slot, tag := range owners {
+		if tag == owner {
+			counts.owned[slot.BdId]++
+		}
+	}
+	for _, p := range want {
+		counts.desired[p.bd]++
+	}
+	return counts
+}
+
+// segmentSlotReusable reports whether the desired peer carries MACs, has no
+// live identity yet, and is the only peer of its BD for both the owner and the
+// desired set.
+func segmentSlotReusable(p peerDesired, held bool, known []string, owned, desired int) bool {
+	return len(p.macs) > 0 && !held && len(known) == 1 && owned == 1 && desired == 1
+}
+
+// segmentOnlyUpdate reports whether old is the live entry behind oldKey and the
+// desired peer differs from it only in its segment list.
+func segmentOnlyUpdate(p peerDesired, oldKey string, old *bpf.HeadendEntry) bool {
+	if old == nil {
+		return false
+	}
+	previous := p
+	previous.entry = *old
+	if previous.key() != oldKey {
+		return false
+	}
+	updated := *old
+	updated.NumSegments, updated.Segments, updated.DstAddr = p.entry.NumSegments, p.entry.Segments, p.entry.DstAddr
+	return updated == p.entry
 }
 
 func collectDesiredEVPN(desired []peerDesired) (map[string]peerDesired, map[bpf.FdbKey]string, error) {
