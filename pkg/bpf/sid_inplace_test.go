@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -111,12 +112,15 @@ func TestChangeInPlaceFailureTable(t *testing.T) {
 	}
 }
 
-// TestUpdateSidFunctionInPlaceKeepsEveryBinding changes a decap SID's aux
-// in place over and over while a reader does what a packet does -- look up
-// the entry without any lock, then read the aux and the grant through the
-// index it found -- and checks that the reader never finds the entry
-// missing, an aux that is neither the old nor the new one, or no grant.
-// Superseded indices are freed after the grace period.
+// TestUpdateSidFunctionInPlaceKeepsEveryBinding switches a decap SID between
+// two bindings (slot 33, aux A, grant 7) and (slot 34, aux B, grant 8) over
+// and over, while a reader does what a packet does: look up the entry
+// without any lock, hold the copied entry for a while (shorter than the
+// grace period), then read the aux and the grant through the copied index.
+// The reader must always find the entry, and the slot, aux and grant it
+// reads must belong to one binding: an index freed and reused within the
+// grace period, or switched to before its aux or grant was written, shows
+// up as a mixed triple.
 func TestUpdateSidFunctionInPlaceKeepsEveryBinding(t *testing.T) {
 	m := auxTestOps(t)
 	grace := AuxReleaseGrace
@@ -124,9 +128,14 @@ func TestUpdateSidFunctionInPlaceKeepsEveryBinding(t *testing.T) {
 	t.Cleanup(func() { AuxReleaseGrace = grace })
 	const prefix = "fd00:1:1:1::/128"
 	owner := OwnerPluginBundle("inplace")
-	auxA, auxB := []byte{0xa, 1, 2, 3}, []byte{0xb, 4, 5}
+	type binding struct {
+		slot    uint8
+		aux     []byte
+		ifindex uint32
+	}
+	bindings := []binding{{33, []byte{0xa, 1, 2, 3}, 7}, {34, []byte{0xb, 4, 5}, 8}}
 	entry := &SidFunctionEntry{Action: 33}
-	if err := m.CreateSidFunction(prefix, entry, NewSidAuxPluginRaw(auxA), owner); err != nil {
+	if err := m.CreateSidFunction(prefix, entry, NewSidAuxPluginRaw(bindings[0].aux), owner); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.PutEndtVRFGrant(uint32(entry.AuxIndex), 7); err != nil {
@@ -153,25 +162,30 @@ func TestUpdateSidFunctionInPlaceKeepsEveryBinding(t *testing.T) {
 				bad = append(bad, "entry missing: "+err.Error())
 				continue
 			}
-			var aux SidAuxEntry
-			if err := m.objs.SidAuxMap.Lookup(uint32(e.AuxIndex), &aux); err != nil ||
-				!(SidAuxPluginRawEqual(&aux, auxA) || SidAuxPluginRawEqual(&aux, auxB)) || e.Action != 33 {
-				bad = append(bad, "aux neither old nor new")
+			if reads%2 == 0 {
+				time.Sleep(AuxReleaseGrace / 10)
 			}
+			var aux SidAuxEntry
 			var g BpfPluginEndtVrf
-			if err := m.objs.PluginEndtVrfMap.Lookup(uint32(e.AuxIndex), &g); err != nil || g.VrfIfindex != 7 {
-				bad = append(bad, "no grant for the entry's aux index")
+			auxErr := m.objs.SidAuxMap.Lookup(uint32(e.AuxIndex), &aux)
+			grantErr := m.objs.PluginEndtVrfMap.Lookup(uint32(e.AuxIndex), &g)
+			ok := false
+			for _, b := range bindings {
+				ok = ok || (e.Action == b.slot && auxErr == nil && SidAuxPluginRawEqual(&aux, b.aux) &&
+					grantErr == nil && g.VrfIfindex == b.ifindex)
+			}
+			if !ok {
+				bad = append(bad, fmt.Sprintf("slot %d, aux A %v, aux B %v, grant %d (%v)", e.Action,
+					SidAuxPluginRawEqual(&aux, bindings[0].aux), SidAuxPluginRawEqual(&aux, bindings[1].aux), g.VrfIfindex, grantErr))
 			}
 		}
 	}()
-	for i := 0; i < 200; i++ {
-		raw := auxA
-		if i%2 == 0 {
-			raw = auxB
-		}
-		if _, err := m.UpdateSidFunctionInPlace(prefix, owner, 33, NewSidAuxPluginRaw(raw), 7); err != nil {
+	for i := 1; i <= 200; i++ {
+		b := bindings[i%2]
+		if _, err := m.UpdateSidFunctionInPlace(prefix, owner, b.slot, NewSidAuxPluginRaw(b.aux), b.ifindex); err != nil {
 			t.Fatalf("update %d: %v", i, err)
 		}
+		time.Sleep(AuxReleaseGrace / 20)
 	}
 	close(stop)
 	if bad := <-done; len(bad) > 0 {
@@ -183,6 +197,54 @@ func TestUpdateSidFunctionInPlaceKeepsEveryBinding(t *testing.T) {
 			t.Fatalf("%d builtin aux indices still allocated, want only the current one", m.CountAuxByOwner(AuxOwnerBuiltin))
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The superseded index keeps its aux and its grant for the grace period
+// and is released after it, grant first.
+func TestUpdateSidFunctionInPlaceReleasesAfterGrace(t *testing.T) {
+	m := auxTestOps(t)
+	grace := AuxReleaseGrace
+	AuxReleaseGrace = 300 * time.Millisecond
+	t.Cleanup(func() { AuxReleaseGrace = grace })
+	const prefix = "fd00:1:1:6::/128"
+	owner := OwnerPluginBundle("inplace")
+	entry := &SidFunctionEntry{Action: 33}
+	if err := m.CreateSidFunction(prefix, entry, NewSidAuxPluginRaw([]byte{1}), owner); err != nil {
+		t.Fatal(err)
+	}
+	oldIdx := uint32(entry.AuxIndex)
+	if err := m.PutEndtVRFGrant(oldIdx, 7); err != nil {
+		t.Fatal(err)
+	}
+	switched := time.Now()
+	newIdx, err := m.UpdateSidFunctionInPlace(prefix, owner, 33, NewSidAuxPluginRaw([]byte{2}), 7)
+	if err != nil || newIdx == oldIdx || newIdx == 0 {
+		t.Fatalf("update = %d, %v (old index %d)", newIdx, err, oldIdx)
+	}
+	intact := func() bool {
+		var aux SidAuxEntry
+		var g BpfPluginEndtVrf
+		return m.AuxIndexOwner(oldIdx) == AuxOwnerBuiltin &&
+			m.objs.SidAuxMap.Lookup(oldIdx, &aux) == nil && SidAuxPluginRawEqual(&aux, []byte{1}) &&
+			m.objs.PluginEndtVrfMap.Lookup(oldIdx, &g) == nil && g.VrfIfindex == 7
+	}
+	for time.Since(switched) < AuxReleaseGrace*2/3 {
+		if !intact() {
+			t.Fatalf("the old index changed %v after the switch, within the grace period", time.Since(switched))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for m.AuxIndexOwner(oldIdx) != "" {
+		if time.Now().After(deadline) {
+			t.Fatal("the old index was not released after the grace period")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var g BpfPluginEndtVrf
+	if m.objs.PluginEndtVrfMap.Lookup(oldIdx, &g) == nil {
+		t.Fatal("the old index was released with its grant still in place")
 	}
 }
 
