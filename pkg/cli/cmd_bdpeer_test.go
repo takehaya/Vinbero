@@ -49,6 +49,16 @@ func TestBdPeerCommands(t *testing.T) {
 		{[]string{"peer", "delete", "--bd-id", "100"}, "Deleted peers for BD 100\n"},
 		{[]string{"peer", "flush", "--yes"}, "Flushed 2 BD peers\n"},
 	})
+
+	// A per-BD error is printed and fails the command instead of exiting 0.
+	del.resp = &v1.BdPeerDeleteResponse{Errors: []*v1.OperationError{{TriggerPrefix: "BD 100", Reason: "refused"}}}
+	refusedOut, errOut, refusedErr := run("peer", "delete", "--bd-id", "100")
+	if refusedErr == nil {
+		t.Errorf("refused delete exited 0: stdout=%q stderr=%q", refusedOut, errOut)
+	}
+	if refusedOut != "" || errOut != "Error [BD 100]: refused\n" {
+		t.Errorf("refused delete: stdout=%q stderr=%q", refusedOut, errOut)
+	}
 	out, _, err := run("peer", "list")
 	if err != nil {
 		t.Fatal(err)

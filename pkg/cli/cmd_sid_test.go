@@ -198,6 +198,16 @@ func TestSidDeleteAndFlush(t *testing.T) {
 		t.Errorf("delete sent %v, want %v", del.got, want)
 	}
 
+	// A per-prefix error is printed and fails the command instead of exiting 0.
+	del.resp = &v1.SidFunctionDeleteResponse{Errors: []*v1.OperationError{{TriggerPrefix: "fc00::1/128", Reason: "refused"}}}
+	refusedOut, errOut, refusedErr := run("sid", "delete", "--trigger-prefix", "fc00::1/128")
+	if refusedErr == nil || !strings.Contains(refusedErr.Error(), "1 error(s)") {
+		t.Errorf("refused delete: err = %v, want a failure", refusedErr)
+	}
+	if refusedOut != "" || errOut != "Error [fc00::1/128]: refused\n" {
+		t.Errorf("refused delete: stdout=%q stderr=%q", refusedOut, errOut)
+	}
+
 	out, _, err := run("sid", "flush", "--yes")
 	if err != nil {
 		t.Fatal(err)

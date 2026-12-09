@@ -74,7 +74,7 @@ func vlanTableCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
-					return printOperationResult(resp.Msg.Deleted, resp.Msg.Errors, "VLAN table entry")
+					return printOperationResult(resp.Msg.Deleted, resp.Msg.Errors, "VLAN table entry", "deleted")
 				},
 			},
 			{

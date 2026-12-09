@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"strings"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -31,6 +32,7 @@ func TestVlanTableCommands(t *testing.T) {
 	checkRejected(t, flush, []rejectCase{{name: "flush needs --yes", args: []string{"vt", "flush"}, wantErr: `"yes"`}})
 
 	create.resp = &v1.VlanTableCreateResponse{Created: []*v1.VlanTableEntry{{TableId: 5, VlanId: 100}}}
+	del.resp = &v1.VlanTableDeleteResponse{Deleted: []*v1.VlanTableEntry{{TableId: 5, VlanId: 100}}}
 	flush.resp = &v1.VlanTableFlushResponse{DeletedCount: 3}
 	list.resp = &v1.VlanTableListResponse{Entries: []*v1.VlanTableEntry{
 		{TableId: 5, VlanId: 100, InterfaceName: "eth1"},
@@ -39,8 +41,19 @@ func TestVlanTableCommands(t *testing.T) {
 	run := vinberoCLI(t, rpcs...)
 	checkOutputs(t, run, []outputCase{
 		{[]string{"vt", "create", "--table-id", "5", "--vlan-id", "100", "--interface", "eth1"}, "VLAN table entry created: 1\n"},
+		{[]string{"vt", "delete", "--table-id", "5", "--vlan-id", "100"}, "VLAN table entry deleted: 1\n"},
 		{[]string{"vt", "flush", "--yes"}, "Flushed 3 VLAN cross-connect entries\n"},
 	})
+
+	// A per-entry error is reported and fails the command.
+	del.resp = &v1.VlanTableDeleteResponse{Errors: []*v1.OperationError{{TriggerPrefix: "5/100", Reason: "refused"}}}
+	refusedOut, errOut, refusedErr := run("vt", "delete", "--table-id", "5", "--vlan-id", "100")
+	if refusedErr == nil || !strings.Contains(refusedErr.Error(), "1 error(s)") {
+		t.Errorf("refused delete: err = %v, want a failure", refusedErr)
+	}
+	if refusedOut != "" || errOut != "Error [5/100]: refused\n" {
+		t.Errorf("refused delete: stdout=%q stderr=%q", refusedOut, errOut)
+	}
 	out, _, err := run("vt", "list")
 	if err != nil {
 		t.Fatal(err)

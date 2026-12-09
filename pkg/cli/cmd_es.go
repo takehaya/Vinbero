@@ -73,7 +73,7 @@ func esCommand() *cli.Command {
 					for _, esi := range resp.Msg.Deleted {
 						fmt.Printf("Deleted ES %s\n", esi)
 					}
-					return nil
+					return reportItemErrors(resp.Msg.Errors)
 				},
 			},
 			{

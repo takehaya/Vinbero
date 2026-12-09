@@ -116,7 +116,7 @@ vinbero peer create --bd-id 100 --src-addr fc00::1 --segments fc00::100,fc00::20
 vinbero fdb list
 
 # VLAN cross-connect (End.DX2V)
-vinbero vt create --table-id 5 --vlan-id 100 --oif <ifindex>
+vinbero vt create --table-id 5 --vlan-id 100 --interface eth1
 
 # Stats: global + per-tail-call-slot
 vinbero stats show

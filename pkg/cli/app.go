@@ -96,6 +96,19 @@ func printOperationResult[T any](created []T, errors []*v1.OperationError, resou
 	return nil
 }
 
+// reportItemErrors prints the per-item errors of a batch delete and returns an
+// error when the server refused any item, so the command exits non-zero. The
+// caller keeps its own success line.
+func reportItemErrors(errors []*v1.OperationError) error {
+	for _, e := range errors {
+		fmt.Fprintf(os.Stderr, "Error [%s]: %s\n", e.TriggerPrefix, e.Reason)
+	}
+	if len(errors) > 0 {
+		return fmt.Errorf("%d error(s) occurred", len(errors))
+	}
+	return nil
+}
+
 // reportSingle prints the result of a single-item create/update/delete: success
 // iff no per-item error came back. Each such CLI mutation submits exactly one
 // item, so a 0- or 1-element ok slice drives printOperationResult's count.

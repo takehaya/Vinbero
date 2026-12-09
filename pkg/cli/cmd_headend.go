@@ -64,8 +64,10 @@ func headendV4Command() *cli.Command {
 					if err != nil {
 						return err
 					}
-					fmt.Printf("Deleted: %s\n", strings.Join(resp.Msg.DeletedTriggerPrefixes, ", "))
-					return nil
+					if len(resp.Msg.DeletedTriggerPrefixes) > 0 {
+						fmt.Printf("Deleted: %s\n", strings.Join(resp.Msg.DeletedTriggerPrefixes, ", "))
+					}
+					return reportItemErrors(resp.Msg.Errors)
 				},
 			},
 			{
@@ -173,8 +175,10 @@ func headendV6Command() *cli.Command {
 					if err != nil {
 						return err
 					}
-					fmt.Printf("Deleted: %s\n", strings.Join(resp.Msg.DeletedTriggerPrefixes, ", "))
-					return nil
+					if len(resp.Msg.DeletedTriggerPrefixes) > 0 {
+						fmt.Printf("Deleted: %s\n", strings.Join(resp.Msg.DeletedTriggerPrefixes, ", "))
+					}
+					return reportItemErrors(resp.Msg.Errors)
 				},
 			},
 			{

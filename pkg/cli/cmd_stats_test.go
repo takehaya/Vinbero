@@ -65,9 +65,10 @@ func TestStatsSlotShowFilters(t *testing.T) {
 			entries: []*v1.SlotStatsEntry{
 				entry("endpoint", 31, "last builtin", 1), entry("endpoint", 32, "plugin:a", 1),
 				entry("headend_v4", 15, "v4 builtin", 1), entry("headend_v4", 16, "plugin:b", 1),
-				entry("headend_v6", 16, "plugin:c", 1), entry("service_return", 1, "End.AS", 1)},
+				entry("headend_v6", 16, "plugin:c", 1), entry("headend_l2", 15, "l2 builtin", 1),
+				entry("headend_l2", 16, "plugin:d", 1), entry("service_return", 1, "End.AS", 1)},
 			args: []string{"--plugin-only"},
-			want: []string{"plugin:a", "plugin:b", "plugin:c"}},
+			want: []string{"plugin:a", "plugin:b", "plugin:c", "plugin:d"}},
 		{name: "top two by packets",
 			entries: []*v1.SlotStatsEntry{entry("endpoint", 8, "five", 5), entry("endpoint", 32, "fifty", 50), entry("headend_v4", 2, "twenty", 20), entry("endpoint", 9, "seven", 7)},
 			args:    []string{"--top", "2"},

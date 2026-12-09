@@ -43,3 +43,49 @@ func TestHeadendL2DeleteReportsErrors(t *testing.T) {
 		t.Errorf("delete failed without an error: %v", err)
 	}
 }
+
+// A per-prefix error from headend-v4 / headend-v6 delete fails the command,
+// while a successful delete keeps its "Deleted: <prefixes>" line.
+func TestHeadendDeleteReportsErrors(t *testing.T) {
+	hv4 := &rpc[v1.Headendv4DeleteRequest, v1.Headendv4DeleteResponse]{procedure: vinberov1connect.Headendv4ServiceHeadendv4DeleteProcedure}
+	hv6 := &rpc[v1.Headendv6DeleteRequest, v1.Headendv6DeleteResponse]{procedure: vinberov1connect.Headendv6ServiceHeadendv6DeleteProcedure}
+	run := vinberoCLI(t, hv4, hv6)
+	for _, tc := range []struct {
+		name string
+		args []string
+		set  func(deleted bool)
+	}{
+		{name: "headend-v4", args: []string{"headend-v4", "delete", "--trigger-prefix", "fc00::1/128"},
+			set: func(deleted bool) {
+				if deleted {
+					hv4.resp = &v1.Headendv4DeleteResponse{DeletedTriggerPrefixes: []string{"fc00::1/128"}}
+					return
+				}
+				hv4.resp = &v1.Headendv4DeleteResponse{Errors: []*v1.OperationError{{TriggerPrefix: "fc00::1/128", Reason: "refused"}}}
+			}},
+		{name: "headend-v6", args: []string{"headend-v6", "delete", "--trigger-prefix", "fc00::1/128"},
+			set: func(deleted bool) {
+				if deleted {
+					hv6.resp = &v1.Headendv6DeleteResponse{DeletedTriggerPrefixes: []string{"fc00::1/128"}}
+					return
+				}
+				hv6.resp = &v1.Headendv6DeleteResponse{Errors: []*v1.OperationError{{TriggerPrefix: "fc00::1/128", Reason: "refused"}}}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.set(true)
+			out, _, err := run(tc.args...)
+			if err != nil || out != "Deleted: fc00::1/128\n" {
+				t.Errorf("success: out=%q err=%v", out, err)
+			}
+			tc.set(false)
+			out, errOut, err := run(tc.args...)
+			if err == nil {
+				t.Errorf("refused delete exited 0: stdout=%q stderr=%q", out, errOut)
+			}
+			if out != "" || errOut != "Error [fc00::1/128]: refused\n" {
+				t.Errorf("refused delete: stdout=%q stderr=%q", out, errOut)
+			}
+		})
+	}
+}
