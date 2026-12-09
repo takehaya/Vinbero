@@ -56,6 +56,48 @@ type pluginRecords struct {
 	// write replaces a record file atomically; nil is
 	// netresource.WriteFileAtomic. Tests make it fail.
 	write func(path string, body []byte) error
+	// sync flushes a directory; nil is syncDir. Tests make it fail.
+	sync func(dir string) error
+}
+
+func (s *pluginRecords) syncDir(dir string) error {
+	if s.sync != nil {
+		return s.sync(dir)
+	}
+	return syncDir(dir)
+}
+
+// ensureDir makes the record directory durable before a record is written
+// into it. Every call syncs the parent of the record directory, whether or
+// not this call created it, so a retry after a failed sync syncs it again.
+// The state file's directory need not exist yet (it is created on the
+// first state write), so the directories above the record directory that
+// this call creates have their parents synced as well.
+func (s *pluginRecords) ensureDir() error {
+	var created []string
+	for d := s.dir; ; d = filepath.Dir(d) {
+		_, err := os.Stat(d)
+		if err == nil || filepath.Dir(d) == d {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		created = append(created, d)
+	}
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return err
+	}
+	parents := []string{filepath.Dir(s.dir)}
+	for i := 1; i < len(created); i++ {
+		parents = append(parents, filepath.Dir(created[i]))
+	}
+	for _, p := range parents {
+		if err := s.syncDir(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *pluginRecords) writeFile(path string, body []byte) error {
@@ -76,6 +118,9 @@ func (s *pluginRecords) save(msg *v1.PluginRegisterRequest, complete bool) error
 	}
 	body, err := json.Marshal(newPluginRecord(msg, complete))
 	if err != nil {
+		return err
+	}
+	if err := s.ensureDir(); err != nil {
 		return err
 	}
 	return s.writeFile(s.path(msg.MapType, msg.Index), body)
@@ -120,7 +165,7 @@ func (s *pluginRecords) take(mapType string, slot uint32) ([]byte, error) {
 	if err := os.Remove(path); err != nil {
 		return nil, err
 	}
-	if err := syncDir(s.dir); err != nil {
+	if err := s.syncDir(s.dir); err != nil {
 		// The removal may not survive a crash: put the record back and
 		// fail, so the caller leaves the slot as it is.
 		if perr := s.put(mapType, slot, body); perr != nil {
