@@ -119,7 +119,11 @@ func esCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
-					fmt.Printf("DF set: esi=%s df_pe=%s\n", resp.Msg.Updated.Esi, resp.Msg.Updated.DfPeSrcAddr)
+					updated := resp.Msg.GetUpdated()
+					if updated == nil {
+						return fmt.Errorf("server returned no updated entry")
+					}
+					fmt.Printf("DF set: esi=%s df_pe=%s\n", updated.GetEsi(), updated.GetDfPeSrcAddr())
 					return nil
 				},
 			},
@@ -136,7 +140,11 @@ func esCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
-					fmt.Printf("DF cleared: esi=%s\n", resp.Msg.Updated.Esi)
+					updated := resp.Msg.GetUpdated()
+					if updated == nil {
+						return fmt.Errorf("server returned no updated entry")
+					}
+					fmt.Printf("DF cleared: esi=%s\n", updated.GetEsi())
 					return nil
 				},
 			},

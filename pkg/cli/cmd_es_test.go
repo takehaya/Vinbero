@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"strings"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -69,4 +70,31 @@ func TestEthernetSegmentCommands(t *testing.T) {
 		{"ESI": "00:11:22:33:44:55:66:77:88:99", "LOCAL_ATTACHED": "false", "LOCAL_PE": "", "DF_PE": "", "MODE": "SINGLE_HOMING", "RD": ""},
 	})
 	checkJSON(t, run, entries, "es", "list")
+}
+
+func TestEsDfCommandsFailOnMissingUpdatedEntry(t *testing.T) {
+	const esi = "01:aa:bb:cc:00:00:01:00:05:00"
+	setDf := &rpc[v1.EsSetDfRequest, v1.EsSetDfResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsSetDfProcedure}
+	clearDf := &rpc[v1.EsClearDfRequest, v1.EsClearDfResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsClearDfProcedure}
+	// A reply without the updated entry must fail the command, not panic.
+	setDf.resp = &v1.EsSetDfResponse{}
+	clearDf.resp = &v1.EsClearDfResponse{}
+	run := vinberoCLI(t, setDf, clearDf)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "df-set", args: []string{"es", "df-set", "--esi", esi, "--pe", "fc00:2::1"}},
+		{name: "df-clear", args: []string{"es", "df-clear", "--esi", esi}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, _, err := run(tc.args...)
+			if err == nil || !strings.Contains(err.Error(), "server returned no updated entry") {
+				t.Fatalf("%v: err = %v, want one containing %q", tc.args, err, "server returned no updated entry")
+			}
+			if out != "" {
+				t.Errorf("%v printed %q, want nothing", tc.args, out)
+			}
+		})
+	}
 }
