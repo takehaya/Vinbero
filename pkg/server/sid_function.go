@@ -294,18 +294,8 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 	name := sidFunc.GetLocatorRef().GetName()
 	if action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA &&
 		action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS {
-		// An F3216 locator can only mint a 32-bit C-SID (node +
-		// function = bits [32..64)); a 16-bit C-SID at block 32 is the
-		// node field, which the locator prefix already fixes.
-		if sidFunc.CsidLen != nil && *sidFunc.CsidLen != 32 {
-			return noop, fmt.Errorf("locator_ref REPLACE-CSID mints csid_len 32 only (got %d)", *sidFunc.CsidLen)
-		}
-		if sidFunc.UsidBlockLen != nil && *sidFunc.UsidBlockLen != uint32(loc.BlockLen) {
-			return noop, fmt.Errorf("usid_block_len %d contradicts locator %q (block %d)", *sidFunc.UsidBlockLen, name, loc.BlockLen)
-		}
-		if sidFunc.UsidBlockLen == nil {
-			bl := uint32(loc.BlockLen)
-			sidFunc.UsidBlockLen = &bl
+		if err := applyReplaceCsidShape(sidFunc, loc, name); err != nil {
+			return noop, err
 		}
 	}
 	prefixBits := int(loc.BlockLen) + int(loc.NodeLen) + int(loc.FunctionLen)
@@ -315,23 +305,59 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 		// is already held by this very entry re-resolves to the same
 		// prefix without allocating (and without a rollback that would
 		// release the live entry's claim).
-		if requested != nil && errors.Is(err, locator.ErrFunctionInUse) {
-			if reSid, berr := loc.BuildSID(*requested); berr == nil {
-				prefix := netip.PrefixFrom(reSid, prefixBits).String()
-				ours, oerr := s.usidClaimIsOurs(prefix)
-				if oerr != nil {
-					return noop, oerr
-				}
-				if ours {
-					sidFunc.TriggerPrefix = prefix
-					return noop, nil
-				}
-			}
+		prefix, ours, oerr := s.pinnedFunctionIsOurs(loc, prefixBits, requested, err)
+		if oerr != nil {
+			return noop, oerr
+		}
+		if ours {
+			sidFunc.TriggerPrefix = prefix
+			return noop, nil
 		}
 		return noop, fmt.Errorf("locator %q: %w", name, err)
 	}
 	sidFunc.TriggerPrefix = netip.PrefixFrom(sid, prefixBits).String()
 	return func() { s.locatorMgr.ReleaseSID(sid) }, nil
+}
+
+// applyReplaceCsidShape checks the C-SID shape of a REPLACE-CSID entry
+// minted from the uSID locator loc (named name) and defaults its
+// usid_block_len to the locator's block length.
+func applyReplaceCsidShape(sidFunc *v1.SidFunction, loc locator.Locator, name string) error {
+	// An F3216 locator can only mint a 32-bit C-SID (node +
+	// function = bits [32..64)); a 16-bit C-SID at block 32 is the
+	// node field, which the locator prefix already fixes.
+	if sidFunc.CsidLen != nil && *sidFunc.CsidLen != 32 {
+		return fmt.Errorf("locator_ref REPLACE-CSID mints csid_len 32 only (got %d)", *sidFunc.CsidLen)
+	}
+	if sidFunc.UsidBlockLen != nil && *sidFunc.UsidBlockLen != uint32(loc.BlockLen) {
+		return fmt.Errorf("usid_block_len %d contradicts locator %q (block %d)", *sidFunc.UsidBlockLen, name, loc.BlockLen)
+	}
+	if sidFunc.UsidBlockLen == nil {
+		bl := uint32(loc.BlockLen)
+		sidFunc.UsidBlockLen = &bl
+	}
+	return nil
+}
+
+// pinnedFunctionIsOurs reports, for an allocation of the pinned function
+// requested that failed with allocErr, whether the function is in use by
+// the uA entry at its own prefix (prefixBits long), and returns that
+// prefix. Any other failure, or a function whose prefix cannot be built,
+// is not ours. The error is that of the claim lookup.
+func (s *SidFunctionServer) pinnedFunctionIsOurs(loc locator.Locator, prefixBits int, requested *uint32, allocErr error) (string, bool, error) {
+	if requested == nil || !errors.Is(allocErr, locator.ErrFunctionInUse) {
+		return "", false, nil
+	}
+	reSid, berr := loc.BuildSID(*requested)
+	if berr != nil {
+		return "", false, nil
+	}
+	prefix := netip.PrefixFrom(reSid, prefixBits).String()
+	ours, oerr := s.usidClaimIsOurs(prefix)
+	if oerr != nil {
+		return "", false, oerr
+	}
+	return prefix, ours, nil
 }
 
 // resolveLocatorRef materializes a SID prefix from sidFunc.LocatorRef and
