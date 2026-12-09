@@ -242,48 +242,87 @@ func scanHeld(ops MapOps, owner bpf.OwnerTag) heldCount {
 	}
 }
 
+// prepareFamilySets validates the declared sets, fills byID and keys for
+// each, and refuses a total above quota. A set's keys are appended to
+// whatever the set already carries, so every key of every set is counted.
+// Families no set declares are counted through held.
 func prepareFamilySets(ops MapOps, sets []familySet, quota int, held heldCount) error {
 	var present [2]bool
 	total := 0
 	for i := range sets {
-		x := &sets[i]
-		if x.af != AFv4 && x.af != AFv6 {
-			return fmt.Errorf("invalid headend family %d", x.af)
+		if err := prepareFamilySet(ops, &sets[i], &present); err != nil {
+			return err
 		}
-		present[x.af] = true
-		x.byID = make(map[ID]*bpf.HeadendEntry, len(x.desired))
-		for _, d := range x.desired {
-			prefix, err := canonicalPrefix(x.af, d.TriggerPrefix)
-			if err != nil {
-				return err
-			}
-			if d.Entry == nil {
-				return fmt.Errorf("apply %s set: nil entry for %q", x.af, d.TriggerPrefix)
-			}
-			key := ID{VRF: d.VRF, Prefix: prefix}
-			if key.VRF != vrf.GlobalVRFID && !holdsVRFs(ops) {
-				return fmt.Errorf("apply %s set: %s: %w", x.af, key, ErrGlobalVRFOnly)
-			}
-			if _, dup := x.byID[key]; dup {
-				return fmt.Errorf("apply %s set: %q declared twice", x.af, key)
-			}
-			x.byID[key] = d.Entry
-			x.keys = append(x.keys, key)
-		}
-		total += len(x.keys)
+		total += len(sets[i].keys)
 	}
 	if quota < 0 {
 		return nil
 	}
-	for _, af := range []Family{AFv4, AFv6} {
-		if !present[af] {
-			n, err := held(af)
-			if err != nil {
-				return err
-			}
-			total += n
+	undeclared, err := countUndeclaredHeld(held, present)
+	if err != nil {
+		return err
+	}
+	return enforceEntryQuota(total+undeclared, quota)
+}
+
+// prepareFamilySet fills one set's byID and keys from its desired entries
+// and marks its family present. What it filled stays in place when an
+// entry is refused.
+func prepareFamilySet(ops MapOps, x *familySet, present *[2]bool) error {
+	if x.af != AFv4 && x.af != AFv6 {
+		return fmt.Errorf("invalid headend family %d", x.af)
+	}
+	present[x.af] = true
+	x.byID = make(map[ID]*bpf.HeadendEntry, len(x.desired))
+	for _, d := range x.desired {
+		if err := addDesiredEntry(ops, x, d); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// addDesiredEntry validates one desired entry and records it in the set's
+// byID and keys.
+func addDesiredEntry(ops MapOps, x *familySet, d Desired) error {
+	prefix, err := canonicalPrefix(x.af, d.TriggerPrefix)
+	if err != nil {
+		return err
+	}
+	if d.Entry == nil {
+		return fmt.Errorf("apply %s set: nil entry for %q", x.af, d.TriggerPrefix)
+	}
+	key := ID{VRF: d.VRF, Prefix: prefix}
+	if key.VRF != vrf.GlobalVRFID && !holdsVRFs(ops) {
+		return fmt.Errorf("apply %s set: %s: %w", x.af, key, ErrGlobalVRFOnly)
+	}
+	if _, dup := x.byID[key]; dup {
+		return fmt.Errorf("apply %s set: %q declared twice", x.af, key)
+	}
+	x.byID[key] = d.Entry
+	x.keys = append(x.keys, key)
+	return nil
+}
+
+// countUndeclaredHeld counts what the owner holds in the families no set
+// declares, in family order.
+func countUndeclaredHeld(held heldCount, present [2]bool) (int, error) {
+	total := 0
+	for _, af := range []Family{AFv4, AFv6} {
+		if present[af] {
+			continue
+		}
+		n, err := held(af)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
+// enforceEntryQuota refuses a total above quota.
+func enforceEntryQuota(total, quota int) error {
 	if total > quota {
 		return &ownership.QuotaError{What: "headend entries", Declared: total, Quota: quota}
 	}
