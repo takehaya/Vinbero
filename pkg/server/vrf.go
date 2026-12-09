@@ -382,14 +382,8 @@ func (s *VrfServer) deleteOne(name string) (deleted bool, opErr *v1.OperationErr
 		}
 		return fail("unknown VRF (a raw kernel device is not managed here; adopt it via VrfCreate first)")
 	}
-	if len(v.ACs) > 0 {
-		return fail(fmt.Sprintf("%d ingress AC(s) remain; remove them first (vrf ac-remove)", len(v.ACs)))
-	}
-	if _, bound := s.bindings.Get(name); bound {
-		return fail("a vrf-bgp binding references this VRF; unbind it first (vrf-bgp unbind)")
-	}
-	if v.Bridge != nil {
-		return fail(fmt.Sprintf("bridge %q is attached; detach it first (vrf bridge-detach)", v.Bridge.Name))
+	if reason := s.deleteRefusalLocked(name, v); reason != "" {
+		return fail(reason)
 	}
 	// A headend entry is keyed by the VRF's id, which is never given out
 	// again: left behind it would have no name to be removed by. StartDelete
@@ -407,15 +401,7 @@ func (s *VrfServer) deleteOne(name string) (deleted bool, opErr *v1.OperationErr
 			abort()
 		}
 	}()
-	// SID reference check on the device ifindex. A deviceless VRF can still
-	// shadow a same-named raw kernel device that SIDs reference, so fall back
-	// to a best-effort name resolve.
-	var ifindex uint32
-	if v.Device != nil {
-		ifindex = v.Device.Ifindex
-	} else if resolved, err := s.resolve(name); err == nil {
-		ifindex = resolved
-	}
+	ifindex := s.deleteIfindexLocked(name, v)
 	// Hold the grant lease across the grant-reference check and the device
 	// teardown below. A plugin's decap-grant install takes the same lock across
 	// its VRF resolve and grant write, so a grant cannot appear for this
@@ -429,43 +415,95 @@ func (s *VrfServer) deleteOne(name string) (deleted bool, opErr *v1.OperationErr
 		s.grantLease.Lock()
 		defer s.grantLease.Unlock()
 	}
-	if ifindex != 0 {
-		ref, err := findVrfReference(s.sids, ifindex)
-		if err != nil {
-			return fail(fmt.Sprintf("failed to check SID references: %v", err))
-		}
-		if ref != "" {
-			return fail(fmt.Sprintf("VRF is referenced by SID %s", ref))
-		}
-		// A plugin-dispatched End.DT* keeps its decap VRF in a host-owned grant
-		// map, not in l3vrf aux, so the scan above cannot see it. Refuse the
-		// delete while a grant still points at this device: dropping it would
-		// dangle the grant, and a reused ifindex would send that plugin's decap
-		// into another routing domain.
-		auxIdx, granted, err := s.sids.EndtVRFGrantReferences(ifindex)
-		if err != nil {
-			return fail(fmt.Sprintf("failed to check plugin decap-VRF grants: %v", err))
-		}
-		if granted {
-			return fail(fmt.Sprintf("VRF is referenced by a plugin decap-VRF grant (aux index %d)", auxIdx))
-		}
+	if reason := s.sidReferenceRefusalLocked(ifindex); reason != "" {
+		return fail(reason)
 	}
+	if reason := s.tearDownVrfLocked(name, v); reason != "" {
+		return fail(reason)
+	}
+	finished = true
+	s.mgr.Delete(name)
+	return saved()
+}
+
+// deleteRefusalLocked returns why the VRF v cannot be deleted while its
+// ingress ACs, a vrf-bgp binding or a bridge still reference it, or "".
+// Caller holds s.mu.
+func (s *VrfServer) deleteRefusalLocked(name string, v vrf.VRF) string {
+	if len(v.ACs) > 0 {
+		return fmt.Sprintf("%d ingress AC(s) remain; remove them first (vrf ac-remove)", len(v.ACs))
+	}
+	if _, bound := s.bindings.Get(name); bound {
+		return "a vrf-bgp binding references this VRF; unbind it first (vrf-bgp unbind)"
+	}
+	if v.Bridge != nil {
+		return fmt.Sprintf("bridge %q is attached; detach it first (vrf bridge-detach)", v.Bridge.Name)
+	}
+	return ""
+}
+
+// deleteIfindexLocked returns the ifindex the SID reference check of a
+// delete runs on (0: none). A deviceless VRF can still shadow a same-named
+// raw kernel device that SIDs reference, so fall back to a best-effort name
+// resolve. Caller holds s.mu.
+func (s *VrfServer) deleteIfindexLocked(name string, v vrf.VRF) uint32 {
+	var ifindex uint32
+	if v.Device != nil {
+		ifindex = v.Device.Ifindex
+	} else if resolved, err := s.resolve(name); err == nil {
+		ifindex = resolved
+	}
+	return ifindex
+}
+
+// sidReferenceRefusalLocked returns why a VRF device at ifindex cannot be
+// deleted while a SID or a plugin decap-VRF grant references it, or "". It
+// checks nothing for ifindex 0. Caller holds s.mu and, when there is one,
+// the grant lease.
+func (s *VrfServer) sidReferenceRefusalLocked(ifindex uint32) string {
+	if ifindex == 0 {
+		return ""
+	}
+	ref, err := findVrfReference(s.sids, ifindex)
+	if err != nil {
+		return fmt.Sprintf("failed to check SID references: %v", err)
+	}
+	if ref != "" {
+		return fmt.Sprintf("VRF is referenced by SID %s", ref)
+	}
+	// A plugin-dispatched End.DT* keeps its decap VRF in a host-owned grant
+	// map, not in l3vrf aux, so the scan above cannot see it. Refuse the
+	// delete while a grant still points at this device: dropping it would
+	// dangle the grant, and a reused ifindex would send that plugin's decap
+	// into another routing domain.
+	auxIdx, granted, err := s.sids.EndtVRFGrantReferences(ifindex)
+	if err != nil {
+		return fmt.Sprintf("failed to check plugin decap-VRF grants: %v", err)
+	}
+	if granted {
+		return fmt.Sprintf("VRF is referenced by a plugin decap-VRF grant (aux index %d)", auxIdx)
+	}
+	return ""
+}
+
+// tearDownVrfLocked deletes the VRF's kernel device, if it has one, and
+// then the headend owner records left in its id. It returns why it stopped,
+// or "". Caller holds s.mu and, when there is one, the grant lease.
+func (s *VrfServer) tearDownVrfLocked(name string, v vrf.VRF) string {
 	// Device teardown before identity removal: a failed netlink delete leaves
 	// the manager untouched, so the two states stay consistent and the delete
 	// can simply be retried.
 	if v.Device != nil {
 		if err := s.dev.DeleteVrf(name); err != nil {
-			return fail(fmt.Sprintf("delete kernel device: %v", err))
+			return fmt.Sprintf("delete kernel device: %v", err)
 		}
 	}
 	// What the check let through: owner records, left without an entry, of
 	// owners no API removes them for. They go with the VRF.
 	if _, err := s.sids.PurgeHeadendVRFs(func(id uint32) bool { return id != v.ID }); err != nil {
-		return fail(fmt.Sprintf("remove the headend records left in this VRF: %v", err))
+		return fmt.Sprintf("remove the headend records left in this VRF: %v", err)
 	}
-	finished = true
-	s.mgr.Delete(name)
-	return saved()
+	return ""
 }
 
 // findVrfReference returns the prefix of an End.T/DT4/DT6/DT46/uT SID whose
