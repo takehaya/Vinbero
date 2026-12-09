@@ -1,0 +1,495 @@
+package plugin_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+
+	"connectrpc.com/connect"
+	"github.com/cilium/ebpf/btf"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/server"
+	"github.com/takehaya/vinbero/sdk/go/plugin"
+)
+
+// demoAux mirrors this C aux struct, following the rules in the package doc
+// (fixed size, C field order, JSON tags equal to the BTF member names):
+//
+//	struct demo_aux {
+//	    __u32 limit;   // 0
+//	    __u16 port;    // 4
+//	    __u8  proto;   // 6
+//	    __u8  _pad0;   // 7
+//	    __s32 delta;   // 8
+//	    __u8  tag[4];  // 12
+//	    __u64 bytes;   // 16
+//	};                 // 24 bytes
+type demoAux struct {
+	Limit uint32  `json:"limit"`
+	Port  uint16  `json:"port"`
+	Proto uint8   `json:"proto"`
+	_     uint8   // C padding byte
+	Delta int32   `json:"delta"`
+	Tag   [4]byte `json:"tag"`
+	Bytes uint64  `json:"bytes"`
+}
+
+// demoAuxBTF is the BTF the daemon would load for struct demo_aux.
+func demoAuxBTF() *btf.Struct {
+	u8 := &btf.Int{Name: "__u8", Size: 1, Encoding: btf.Unsigned}
+	return &btf.Struct{
+		Name: "demo_aux",
+		Size: 24,
+		Members: []btf.Member{
+			{Name: "limit", Type: &btf.Int{Name: "__u32", Size: 4, Encoding: btf.Unsigned}, Offset: 0},
+			{Name: "port", Type: &btf.Int{Name: "__u16", Size: 2, Encoding: btf.Unsigned}, Offset: 32},
+			{Name: "proto", Type: u8, Offset: 48},
+			{Name: "_pad0", Type: u8, Offset: 56},
+			{Name: "delta", Type: &btf.Int{Name: "__s32", Size: 4, Encoding: btf.Signed}, Offset: 64},
+			{Name: "tag", Type: &btf.Array{Type: u8, Nelems: 4}, Offset: 96},
+			{Name: "bytes", Type: &btf.Int{Name: "__u64", Size: 8, Encoding: btf.Unsigned}, Offset: 128},
+		},
+	}
+}
+
+// fakeAuxServer stands in for the daemon's PluginService without a network.
+// Like pkg/server it turns a JSON payload into bytes with EncodePluginAux and
+// the aux type's BTF, stores a raw payload as given, answers Get with the
+// whole SidAuxPluginRawMax-byte slot (as MapOperations.GetPluginAux does), and
+// reports the owner tag derived from the request's (map_type, slot).
+type fakeAuxServer struct {
+	vinberov1connect.PluginServiceClient // methods the SDK must not call panic
+
+	auxType  *btf.Struct
+	err      error  // returned by every call when set
+	owner    string // reported owner when ownerSet
+	ownerSet bool
+
+	next    uint32
+	entries map[uint32][]byte
+
+	allocs  []*v1.PluginAuxAllocRequest
+	updates []*v1.PluginAuxUpdateRequest
+	gets    []*v1.PluginAuxGetRequest
+	frees   []*v1.PluginAuxFreeRequest
+}
+
+func newFakeAuxServer() *fakeAuxServer {
+	return &fakeAuxServer{auxType: demoAuxBTF(), entries: map[uint32][]byte{}}
+}
+
+func (f *fakeAuxServer) encode(raw []byte, js string) ([]byte, error) {
+	if len(raw) > 0 {
+		return raw, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(js))
+	dec.UseNumber()
+	var payload map[string]any
+	if err := dec.Decode(&payload); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	b, err := server.EncodePluginAux(f.auxType, payload)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	return b, nil
+}
+
+func (f *fakeAuxServer) PluginAuxAlloc(_ context.Context, req *connect.Request[v1.PluginAuxAllocRequest]) (*connect.Response[v1.PluginAuxAllocResponse], error) {
+	f.allocs = append(f.allocs, req.Msg)
+	if f.err != nil {
+		return nil, f.err
+	}
+	b, err := f.encode(req.Msg.GetRaw(), req.Msg.GetJson())
+	if err != nil {
+		return nil, err
+	}
+	f.next++
+	f.entries[f.next] = b
+	return connect.NewResponse(&v1.PluginAuxAllocResponse{Index: f.next}), nil
+}
+
+func (f *fakeAuxServer) PluginAuxUpdate(_ context.Context, req *connect.Request[v1.PluginAuxUpdateRequest]) (*connect.Response[v1.PluginAuxUpdateResponse], error) {
+	f.updates = append(f.updates, req.Msg)
+	if f.err != nil {
+		return nil, f.err
+	}
+	if _, ok := f.entries[req.Msg.Index]; !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("index %d not allocated", req.Msg.Index))
+	}
+	b, err := f.encode(req.Msg.GetRaw(), req.Msg.GetJson())
+	if err != nil {
+		return nil, err
+	}
+	f.entries[req.Msg.Index] = b
+	return connect.NewResponse(&v1.PluginAuxUpdateResponse{}), nil
+}
+
+func (f *fakeAuxServer) PluginAuxGet(_ context.Context, req *connect.Request[v1.PluginAuxGetRequest]) (*connect.Response[v1.PluginAuxGetResponse], error) {
+	f.gets = append(f.gets, req.Msg)
+	if f.err != nil {
+		return nil, f.err
+	}
+	b, ok := f.entries[req.Msg.Index]
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("index %d not allocated", req.Msg.Index))
+	}
+	slot := make([]byte, bpf.SidAuxPluginRawMax)
+	copy(slot, b)
+	owner := bpf.AuxOwnerPluginTag(req.Msg.MapType, req.Msg.Slot)
+	if f.ownerSet {
+		owner = f.owner
+	}
+	return connect.NewResponse(&v1.PluginAuxGetResponse{Raw: slot, Owner: owner}), nil
+}
+
+func (f *fakeAuxServer) PluginAuxFree(_ context.Context, req *connect.Request[v1.PluginAuxFreeRequest]) (*connect.Response[v1.PluginAuxFreeResponse], error) {
+	f.frees = append(f.frees, req.Msg)
+	if f.err != nil {
+		return nil, f.err
+	}
+	if _, ok := f.entries[req.Msg.Index]; !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("index %d not allocated", req.Msg.Index))
+	}
+	delete(f.entries, req.Msg.Index)
+	return connect.NewResponse(&v1.PluginAuxFreeResponse{}), nil
+}
+
+// A value written with Alloc / Update comes back unchanged from Get after the
+// daemon's BTF encoder has laid it out: the JSON tags reach the right BTF
+// members and Get decodes the C layout in the encoder's byte order.
+func TestPluginAuxRoundTripThroughServerEncoder(t *testing.T) {
+	values := []demoAux{
+		{},
+		{Limit: 100, Port: 8080, Proto: 17, Delta: -5, Tag: [4]byte{0xde, 0xad, 0xbe, 0xef}, Bytes: 1 << 40},
+		{Limit: math.MaxUint32, Port: math.MaxUint16, Proto: math.MaxUint8, Delta: math.MinInt32, Tag: [4]byte{1, 2, 3, 4}, Bytes: math.MaxInt64},
+		{Delta: math.MaxInt32, Bytes: 1},
+	}
+	ctx := context.Background()
+	for i, want := range values {
+		t.Run(fmt.Sprintf("value %d", i), func(t *testing.T) {
+			srv := newFakeAuxServer()
+			aux := plugin.NewPluginAux[demoAux](srv, "endpoint", 32)
+
+			idx, err := aux.Alloc(ctx, want)
+			if err != nil {
+				t.Fatalf("Alloc: %v", err)
+			}
+			if idx != srv.next {
+				t.Fatalf("Alloc returned index %d, server allocated %d", idx, srv.next)
+			}
+			got, err := aux.Get(ctx, idx)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if got != want {
+				t.Errorf("Get after Alloc = %+v, want %+v", got, want)
+			}
+
+			next := want
+			next.Limit ^= 0x5a5a5a5a
+			next.Tag[3] ^= 0xff
+			next.Delta = -next.Delta / 2
+			if err := aux.Update(ctx, idx, next); err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			if got, err = aux.Get(ctx, idx); err != nil || got != next {
+				t.Errorf("Get after Update = (%+v, %v), want %+v", got, err, next)
+			}
+
+			if err := aux.Free(ctx, idx); err != nil {
+				t.Fatalf("Free: %v", err)
+			}
+			if _, ok := srv.entries[idx]; ok {
+				t.Errorf("Free(%d) did not release the entry", idx)
+			}
+		})
+	}
+}
+
+// Every call names the (map_type, slot) the helper was bound to, plus the
+// index where one applies; the server derives the owner tag from that pair.
+// Payloads go as JSON so the server can lay them out with the aux BTF.
+func TestPluginAuxRequestsCarryBinding(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeAuxServer()
+	a := plugin.NewPluginAux[demoAux](srv, "endpoint", 32)
+	b := plugin.NewPluginAux[demoAux](srv, "headend_v4", 17)
+
+	ia, err := a.Alloc(ctx, demoAux{Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ib, err := b.Alloc(ctx, demoAux{Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Update(ctx, ia, demoAux{Limit: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Get(ctx, ib); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Free(ctx, ia); err != nil {
+		t.Fatal(err)
+	}
+
+	type call struct {
+		rpc     string
+		mapType string
+		slot    uint32
+		index   uint32
+		json    string
+		raw     []byte
+	}
+	var got []call
+	for _, r := range srv.allocs {
+		got = append(got, call{"alloc", r.MapType, r.Slot, 0, r.GetJson(), r.GetRaw()})
+	}
+	for _, r := range srv.updates {
+		got = append(got, call{"update", r.MapType, r.Slot, r.Index, r.GetJson(), r.GetRaw()})
+	}
+	for _, r := range srv.gets {
+		got = append(got, call{"get", r.MapType, r.Slot, r.Index, "", nil})
+	}
+	for _, r := range srv.frees {
+		got = append(got, call{"free", r.MapType, r.Slot, r.Index, "", nil})
+	}
+	want := []call{
+		{"alloc", "endpoint", 32, 0, `{"limit":1,"port":0,"proto":0,"delta":0,"tag":[0,0,0,0],"bytes":0}`, nil},
+		{"alloc", "headend_v4", 17, 0, `{"limit":2,"port":0,"proto":0,"delta":0,"tag":[0,0,0,0],"bytes":0}`, nil},
+		{"update", "endpoint", 32, ia, `{"limit":3,"port":0,"proto":0,"delta":0,"tag":[0,0,0,0],"bytes":0}`, nil},
+		{"get", "headend_v4", 17, ib, "", nil},
+		{"free", "endpoint", 32, ia, "", nil},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("server saw %d calls, want %d: %+v", len(got), len(want), got)
+	}
+	for i := range want {
+		g, w := got[i], want[i]
+		if g.rpc != w.rpc || g.mapType != w.mapType || g.slot != w.slot || g.index != w.index || g.json != w.json || g.raw != nil {
+			t.Errorf("call %d = %+v, want %+v", i, g, w)
+		}
+	}
+}
+
+// Get refuses bytes whose owner tag names another slot, but accepts the
+// legacy unversioned tag an entry allocated by an older daemon still carries.
+func TestPluginAuxGetChecksOwner(t *testing.T) {
+	const want = `"plugin:v1:endpoint:32"`
+	tests := []struct {
+		name    string
+		owner   string
+		wantErr bool
+	}{
+		{"versioned tag of this slot", bpf.AuxOwnerPluginTag("endpoint", 32), false},
+		{"legacy unversioned tag of this slot", "plugin:endpoint:32", false},
+		{"another slot", bpf.AuxOwnerPluginTag("endpoint", 33), true},
+		{"same slot number, another map", bpf.AuxOwnerPluginTag("headend_v6", 32), true},
+		{"slot sharing a decimal prefix", "plugin:v1:endpoint:320", true},
+		{"legacy tag of another slot", "plugin:endpoint:3", true},
+		{"built-in owner", bpf.AuxOwnerBuiltin, true},
+		{"unknown version", "plugin:v2:endpoint:32", true},
+		{"no owner", "", true},
+	}
+	ctx := context.Background()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newFakeAuxServer()
+			aux := plugin.NewPluginAux[demoAux](srv, "endpoint", 32)
+			stored := demoAux{Limit: 7, Bytes: 9}
+			idx, err := aux.Alloc(ctx, stored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv.owner, srv.ownerSet = tc.owner, true
+			got, err := aux.Get(ctx, idx)
+			if !tc.wantErr {
+				if err != nil || got != stored {
+					t.Fatalf("Get = (%+v, %v), want (%+v, nil)", got, err, stored)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Get accepted owner %q: %+v", tc.owner, got)
+			}
+			wantMsg := fmt.Sprintf("aux at idx %d is owned by %q, expected %s", idx, tc.owner, want)
+			if err.Error() != wantMsg {
+				t.Errorf("error = %q, want %q", err, wantMsg)
+			}
+			if got != (demoAux{}) {
+				t.Errorf("Get returned %+v with the owner error, want the zero value", got)
+			}
+		})
+	}
+}
+
+// Get decodes the leading bytes of the slot into T and fails when the server
+// returns fewer bytes than T needs.
+func TestPluginAuxGetDecode(t *testing.T) {
+	ctx := context.Background()
+	full, err := server.EncodePluginAux(demoAuxBTF(), map[string]any{
+		"limit": json.Number("4000000000"), "port": json.Number("443"), "proto": json.Number("6"),
+		"delta": json.Number("-1"), "tag": "0a0b0c0d", "bytes": json.Number("1099511627776"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := demoAux{Limit: 4000000000, Port: 443, Proto: 6, Delta: -1, Tag: [4]byte{0x0a, 0x0b, 0x0c, 0x0d}, Bytes: 1 << 40}
+	trailing := append(bytes.Clone(full), bytes.Repeat([]byte{0xff}, 8)...)
+
+	tests := []struct {
+		name    string
+		raw     []byte
+		want    demoAux
+		wantErr string
+	}{
+		{"exactly sizeof(T)", full, want, ""},
+		{"bytes after T in the slot are ignored", trailing, want, ""},
+		{"one byte short", full[:23], demoAux{}, "decode raw: unexpected EOF"},
+		{"empty", []byte{}, demoAux{}, "decode raw: EOF"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &rawGetServer{fakeAuxServer: newFakeAuxServer(), raw: tc.raw}
+			aux := plugin.NewPluginAux[demoAux](fake, "endpoint", 40)
+			got, err := aux.Get(ctx, 5)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("Get = (%+v, %v), want error %q", got, err, tc.wantErr)
+				}
+				if got != (demoAux{}) {
+					t.Errorf("Get returned %+v with the decode error, want the zero value", got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Errorf("Get = (%+v, %v), want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// rawGetServer answers Get with a fixed byte slice instead of a padded slot.
+type rawGetServer struct {
+	*fakeAuxServer
+	raw []byte
+}
+
+func (r *rawGetServer) PluginAuxGet(_ context.Context, req *connect.Request[v1.PluginAuxGetRequest]) (*connect.Response[v1.PluginAuxGetResponse], error) {
+	return connect.NewResponse(&v1.PluginAuxGetResponse{
+		Raw:   r.raw,
+		Owner: bpf.AuxOwnerPluginTag(req.Msg.MapType, req.Msg.Slot),
+	}), nil
+}
+
+// RPC errors reach the caller unchanged, so connect codes such as
+// PermissionDenied (cross-tenant access) stay inspectable.
+func TestPluginAuxPropagatesRPCErrors(t *testing.T) {
+	ctx := context.Background()
+	injected := connect.NewError(connect.CodePermissionDenied, errors.New("owned by plugin:v1:endpoint:33"))
+	srv := newFakeAuxServer()
+	srv.err = injected
+	aux := plugin.NewPluginAux[demoAux](srv, "endpoint", 32)
+
+	idx, err := aux.Alloc(ctx, demoAux{Limit: 1})
+	checkRPCErr(t, "Alloc", err, injected)
+	if idx != 0 {
+		t.Errorf("Alloc returned index %d with an error, want 0", idx)
+	}
+	checkRPCErr(t, "Update", aux.Update(ctx, 3, demoAux{}), injected)
+	got, err := aux.Get(ctx, 3)
+	checkRPCErr(t, "Get", err, injected)
+	if got != (demoAux{}) {
+		t.Errorf("Get returned %+v with an error, want the zero value", got)
+	}
+	checkRPCErr(t, "Free", aux.Free(ctx, 3), injected)
+}
+
+func checkRPCErr(t *testing.T, op string, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Errorf("%s error = %v, want the RPC error %v", op, err, want)
+	}
+	if connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Errorf("%s error code = %v, want %v", op, connect.CodeOf(err), connect.CodePermissionDenied)
+	}
+}
+
+// A value encoding/json cannot represent fails locally, before any request
+// is sent.
+func TestPluginAuxMarshalErrorSendsNothing(t *testing.T) {
+	type floatAux struct {
+		X float64 `json:"x"`
+	}
+	ctx := context.Background()
+	srv := newFakeAuxServer()
+	aux := plugin.NewPluginAux[floatAux](srv, "endpoint", 32)
+
+	idx, err := aux.Alloc(ctx, floatAux{X: math.NaN()})
+	if err == nil || !strings.HasPrefix(err.Error(), "marshal payload: ") || idx != 0 {
+		t.Errorf("Alloc(NaN) = (%d, %v), want 0 and a marshal payload error", idx, err)
+	}
+	if err := aux.Update(ctx, 1, floatAux{X: math.Inf(1)}); err == nil || !strings.HasPrefix(err.Error(), "marshal payload: ") {
+		t.Errorf("Update(+Inf) = %v, want a marshal payload error", err)
+	}
+	if len(srv.allocs) != 0 || len(srv.updates) != 0 {
+		t.Errorf("requests were sent for an unencodable value: %d allocs, %d updates", len(srv.allocs), len(srv.updates))
+	}
+}
+
+// The size limit applies to the Go type's in-memory size, padding included,
+// since that is what the C struct occupies.
+func TestNewPluginAuxSizeLimit(t *testing.T) {
+	type paddedFits struct {
+		A uint8
+		B uint64
+		C [240]byte
+	} // 1 + 7 padding + 8 + 240 = 256
+	type paddedOver struct {
+		A uint8
+		B uint64
+		C [241]byte
+	} // 257 rounded up to 264; only 250 bytes are data
+
+	tests := []struct {
+		name      string
+		construct func()
+		wantPanic string
+	}{
+		{"256 bytes", func() { plugin.NewPluginAux[[256]byte](newFakeAuxServer(), "endpoint", 32) }, ""},
+		{"256 bytes including padding", func() { plugin.NewPluginAux[paddedFits](newFakeAuxServer(), "endpoint", 32) }, ""},
+		{"empty struct", func() { plugin.NewPluginAux[struct{}](newFakeAuxServer(), "endpoint", 32) }, ""},
+		{"257 bytes", func() { plugin.NewPluginAux[[257]byte](newFakeAuxServer(), "endpoint", 32) },
+			"PluginAux[T] size 257 exceeds SidAuxPluginRawMax (256)"},
+		{"over the limit only through padding", func() { plugin.NewPluginAux[paddedOver](newFakeAuxServer(), "endpoint", 32) },
+			"PluginAux[T] size 264 exceeds SidAuxPluginRawMax (256)"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				tc.construct()
+			}()
+			if tc.wantPanic == "" {
+				if recovered != nil {
+					t.Fatalf("NewPluginAux panicked: %v", recovered)
+				}
+				return
+			}
+			msg, _ := recovered.(string)
+			if !strings.HasPrefix(msg, tc.wantPanic) {
+				t.Fatalf("NewPluginAux panic = %v, want a message starting %q", recovered, tc.wantPanic)
+			}
+		})
+	}
+}
