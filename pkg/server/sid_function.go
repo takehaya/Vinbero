@@ -938,21 +938,50 @@ func buildUsidAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex
 
 func buildReplaceAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex uint32) (*bpf.SidAuxEntry, uint8, error) {
 	isTReplace := action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE
+	if err := validateReplaceVrfScope(action, sidFunc); err != nil {
+		return nil, 0, err
+	}
+	blockLen, csidLen, err := resolveReplaceGeometry(sidFunc)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := validateReplaceTriggerPrefix(sidFunc.TriggerPrefix, blockLen, csidLen); err != nil {
+		return nil, 0, err
+	}
+	nexthop, err := resolveReplaceNexthop(action, sidFunc.Nexthop)
+	if err != nil {
+		return nil, 0, err
+	}
 	if isTReplace {
+		return bpf.NewSidAuxReplaceVrf(vrfIfindex, uint8(blockLen/8), uint8(csidLen/8)),
+			uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE), nil
+	}
+	return bpf.NewSidAuxReplace(nexthop, uint8(blockLen/8), uint8(csidLen/8)), uint8(action), nil
+}
+
+// validateReplaceVrfScope checks which REPLACE behaviors may name a VRF and,
+// for END_T_REPLACE, that the named device is a VRF.
+func validateReplaceVrfScope(action v1.Srv6LocalAction, sidFunc *v1.SidFunction) error {
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE {
 		if sidFunc.Nexthop != "" {
-			return nil, 0, fmt.Errorf("END_REPLACE / END_T_REPLACE do not take a nexthop (use END_X_REPLACE)")
+			return fmt.Errorf("END_REPLACE / END_T_REPLACE do not take a nexthop (use END_X_REPLACE)")
 		}
 		if sidFunc.VrfName == "" {
-			return nil, 0, fmt.Errorf("END_T_REPLACE requires a vrf_name")
+			return fmt.Errorf("END_T_REPLACE requires a vrf_name")
 		}
-		if err := requireVrfDevice(sidFunc.VrfName); err != nil {
-			return nil, 0, err
-		}
-	} else if sidFunc.VrfName != "" {
-		return nil, 0, fmt.Errorf("END_REPLACE / END_X_REPLACE do not take a vrf_name (use END_T_REPLACE)")
+		return requireVrfDevice(sidFunc.VrfName)
 	}
+	if sidFunc.VrfName != "" {
+		return fmt.Errorf("END_REPLACE / END_X_REPLACE do not take a vrf_name (use END_T_REPLACE)")
+	}
+	return nil
+}
+
+// resolveReplaceGeometry reads the locator block and C-SID lengths in bits,
+// defaulting csid_len to 32 and rejecting unsupported values.
+func resolveReplaceGeometry(sidFunc *v1.SidFunction) (uint32, uint32, error) {
 	if sidFunc.UsidBlockLen == nil {
-		return nil, 0, fmt.Errorf("REPLACE-CSID requires usid_block_len (the locator block length in bits)")
+		return 0, 0, fmt.Errorf("REPLACE-CSID requires usid_block_len (the locator block length in bits)")
 	}
 	blockLen := *sidFunc.UsidBlockLen
 	csidLen := uint32(32)
@@ -960,41 +989,43 @@ func buildReplaceAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfin
 		csidLen = *sidFunc.CsidLen
 	}
 	if csidLen != 32 && csidLen != 16 {
-		return nil, 0, fmt.Errorf("csid_len %d is not supported (RFC 9800: 32 or 16)", csidLen)
+		return 0, 0, fmt.Errorf("csid_len %d is not supported (RFC 9800: 32 or 16)", csidLen)
 	}
 	if blockLen == 0 || blockLen%8 != 0 || blockLen+csidLen > 120 {
-		return nil, 0, fmt.Errorf("usid_block_len %d is invalid for REPLACE-CSID (byte-aligned, block + csid_len <= 120)", blockLen)
+		return 0, 0, fmt.Errorf("usid_block_len %d is invalid for REPLACE-CSID (byte-aligned, block + csid_len <= 120)", blockLen)
 	}
-	p, err := netip.ParsePrefix(sidFunc.TriggerPrefix)
+	return blockLen, csidLen, nil
+}
+
+// validateReplaceTriggerPrefix parses trigger_prefix, checks that its width is
+// block + csid_len, and rejects an all-zero C-SID.
+func validateReplaceTriggerPrefix(triggerPrefix string, blockLen, csidLen uint32) error {
+	p, err := netip.ParsePrefix(triggerPrefix)
 	if err != nil {
-		return nil, 0, fmt.Errorf("trigger_prefix: %w", err)
+		return fmt.Errorf("trigger_prefix: %w", err)
 	}
 	if p.Bits() != int(blockLen+csidLen) {
-		return nil, 0, fmt.Errorf("REPLACE-CSID trigger_prefix must be /%d (block + csid), got /%d", blockLen+csidLen, p.Bits())
+		return fmt.Errorf("REPLACE-CSID trigger_prefix must be /%d (block + csid), got /%d", blockLen+csidLen, p.Bits())
 	}
 	p16 := p.Masked().Addr().As16()
-	csidZero := true
 	for i := blockLen / 8; i < (blockLen+csidLen)/8; i++ {
 		if p16[i] != 0 {
-			csidZero = false
+			return nil
 		}
 	}
-	if csidZero {
-		return nil, 0, fmt.Errorf("REPLACE-CSID C-SID must be non-zero (0 is the container terminator)")
-	}
-	var nexthop [16]uint8
+	return fmt.Errorf("REPLACE-CSID C-SID must be non-zero (0 is the container terminator)")
+}
+
+// resolveReplaceNexthop parses the nexthop for END_X_REPLACE and rejects one on
+// the other REPLACE behaviors.
+func resolveReplaceNexthop(action v1.Srv6LocalAction, raw string) ([16]uint8, error) {
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE {
-		if nexthop, err = parseIPv6Nexthop("END_X_REPLACE", sidFunc.Nexthop); err != nil {
-			return nil, 0, err
-		}
-	} else if sidFunc.Nexthop != "" {
-		return nil, 0, fmt.Errorf("END_REPLACE / END_T_REPLACE do not take a nexthop (use END_X_REPLACE)")
+		return parseIPv6Nexthop("END_X_REPLACE", raw)
 	}
-	if isTReplace {
-		return bpf.NewSidAuxReplaceVrf(vrfIfindex, uint8(blockLen/8), uint8(csidLen/8)),
-			uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE), nil
+	if raw != "" {
+		return [16]uint8{}, fmt.Errorf("END_REPLACE / END_T_REPLACE do not take a nexthop (use END_X_REPLACE)")
 	}
-	return bpf.NewSidAuxReplace(nexthop, uint8(blockLen/8), uint8(csidLen/8)), uint8(action), nil
+	return [16]uint8{}, nil
 }
 
 func buildGtp4eAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {

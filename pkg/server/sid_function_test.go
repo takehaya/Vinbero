@@ -882,6 +882,103 @@ func TestProtoToEntry_Replace(t *testing.T) {
 	}
 }
 
+// TestBuildReplaceAux_ErrorPrecedence pins which error buildReplaceAux
+// returns when a request breaks several rules at once: the checks run in a
+// fixed order and the first failing check wins.
+func TestBuildReplaceAux_ErrorPrecedence(t *testing.T) {
+	u32 := func(v uint32) *uint32 { return &v }
+	const (
+		endReplace  = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE
+		endXReplace = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE
+		endTReplace = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE
+	)
+	const (
+		valid80 = "fd00:aabb:ccdd:1111:2222::/80"
+		zero80  = "fd00:aabb:ccdd::/80"
+	)
+	tests := []struct {
+		name    string
+		action  v1.Srv6LocalAction
+		sf      *v1.SidFunction
+		wantErr string
+	}{
+		{
+			name:    "T_REPLACE rejects nexthop before requiring vrf_name",
+			action:  endTReplace,
+			sf:      &v1.SidFunction{TriggerPrefix: valid80, UsidBlockLen: u32(48), Nexthop: "fe80::1"},
+			wantErr: "do not take a nexthop",
+		},
+		{
+			name:    "END_REPLACE rejects vrf_name before nexthop and block len",
+			action:  endReplace,
+			sf:      &v1.SidFunction{TriggerPrefix: valid80, VrfName: "lo", Nexthop: "fe80::1"},
+			wantErr: "do not take a vrf_name",
+		},
+		{
+			name:    "missing usid_block_len precedes a bad trigger_prefix",
+			action:  endReplace,
+			sf:      &v1.SidFunction{TriggerPrefix: "not-a-prefix"},
+			wantErr: "requires usid_block_len",
+		},
+		{
+			name:    "unsupported csid_len precedes bad block geometry",
+			action:  endReplace,
+			sf:      &v1.SidFunction{TriggerPrefix: valid80, UsidBlockLen: u32(44), CsidLen: u32(24)},
+			wantErr: "not supported",
+		},
+		{
+			name:    "block geometry precedes a bad trigger_prefix",
+			action:  endReplace,
+			sf:      &v1.SidFunction{TriggerPrefix: "not-a-prefix", UsidBlockLen: u32(44)},
+			wantErr: "byte-aligned",
+		},
+		{
+			name:    "unparsable trigger_prefix is reported",
+			action:  endReplace,
+			sf:      &v1.SidFunction{TriggerPrefix: "not-a-prefix", UsidBlockLen: u32(48)},
+			wantErr: "trigger_prefix:",
+		},
+		{
+			name:    "wrong prefix width precedes zero C-SID",
+			action:  endReplace,
+			sf:      &v1.SidFunction{TriggerPrefix: "fd00:aabb:ccdd::/64", UsidBlockLen: u32(48)},
+			wantErr: "must be /80",
+		},
+		{
+			name:    "zero C-SID precedes a forbidden nexthop",
+			action:  endReplace,
+			sf:      &v1.SidFunction{TriggerPrefix: zero80, UsidBlockLen: u32(48), Nexthop: "fe80::1"},
+			wantErr: "must be non-zero",
+		},
+		{
+			name:    "zero C-SID precedes nexthop parsing",
+			action:  endXReplace,
+			sf:      &v1.SidFunction{TriggerPrefix: zero80, UsidBlockLen: u32(48), Nexthop: "not-an-ip"},
+			wantErr: "must be non-zero",
+		},
+		{
+			name:    "X_REPLACE parses a bad nexthop after the C-SID check",
+			action:  endXReplace,
+			sf:      &v1.SidFunction{TriggerPrefix: valid80, UsidBlockLen: u32(48), Nexthop: "not-an-ip"},
+			wantErr: "requires an IPv6 nexthop",
+		},
+		{
+			name:    "END_REPLACE rejects a nexthop after the C-SID check",
+			action:  endReplace,
+			sf:      &v1.SidFunction{TriggerPrefix: valid80, UsidBlockLen: u32(48), Nexthop: "fe80::1"},
+			wantErr: "do not take a nexthop",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := buildReplaceAux(tt.action, tt.sf, 0)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 // TestProtoToEntry_Lbs verifies the End.LBS/End.XLBS mapping: the API
 // action maps onto the base behavior with the target block in the aux,
 // and the target geometry is validated against the base shape.
