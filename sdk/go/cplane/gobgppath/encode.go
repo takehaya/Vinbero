@@ -46,8 +46,10 @@ func nilPacket(value any) bool {
 	return value == nil || (reflect.ValueOf(value).Kind() == reflect.Pointer && reflect.ValueOf(value).IsNil())
 }
 
-// Pinned packet models are acyclic and expose mutable children as exported
-// fields. Opaque value fields such as netip.Addr have immutable internals.
+// Pinned packet models are acyclic. Children reached only through unexported
+// fields stay shared with v: the FlowSpec prefix and MAC components and the
+// FlowSpec and VPLS RDs, which their serializers only read. Opaque value
+// fields such as netip.Addr have immutable internals.
 // This helper is not a general-purpose graph copier for custom packet types.
 func copyPacketValue(v reflect.Value) reflect.Value {
 	if isNilReference(v) {
