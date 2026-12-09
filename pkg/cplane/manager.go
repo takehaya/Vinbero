@@ -411,6 +411,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	// Share the grant lease with the local-SID tracker so install serializes
 	// against VrfDelete on the same lock the server also takes.
 	m.localSIDs.grantLease = &m.endtVRFGrantLease
+	m.localSIDs.logger = logger.Named("localsid")
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}
@@ -1976,6 +1977,69 @@ func (m *Manager) WaitIdle(name string, timeout time.Duration) bool {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// WaitRestored blocks until every running plugin has handled everything it
+// was given so far and holds no declaration for retry, at most bound in
+// total, or until ctx ends. For a plugin just restored that covers the
+// replay Register queued and the first declaration published after it, so
+// its local SIDs are installed (or kept) by then. It reports whether all of
+// them got there.
+//
+// The daemon calls it after Restore and before it adds the BGP neighbors:
+// the VRF routes that name a plugin's SID then reach the rib before this
+// node's End-of-RIB can be sent.
+func (m *Manager) WaitRestored(ctx context.Context, bound time.Duration) bool {
+	m.mu.Lock()
+	running := make([]*plugin, 0, len(m.plugins))
+	for _, p := range m.plugins {
+		if !p.dead {
+			running = append(running, p)
+		}
+	}
+	m.mu.Unlock()
+	deadline := time.Now().Add(bound)
+	nextRetry := make([]time.Time, len(running))
+	for {
+		applied := true
+		for i, p := range running {
+			if !restoredApplied(p, &nextRetry[i]) {
+				applied = false
+			}
+		}
+		if applied {
+			return true
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// restoreRetryInterval is how often WaitRestored has a caught-up plugin
+// retry a declaration it could not apply.
+const restoreRetryInterval = 200 * time.Millisecond
+
+// restoredApplied reports whether p's worker has caught up and p holds no
+// declaration for retry. A caught-up plugin that holds one has its worker
+// retry it, at most every restoreRetryInterval (tracked in nextRetry), not
+// only at the worker's own slow retry, so a transient failure (a map read,
+// a grant write) does not outlast the wait. Every plugin is checked on each
+// pass, so one that never gets there does not keep the others from
+// retrying.
+func restoredApplied(p *plugin, nextRetry *time.Time) bool {
+	if !p.worker.caughtUp() {
+		return false
+	}
+	if p.ops.PendingDeclarations() == 0 {
+		return true
+	}
+	if now := time.Now(); now.After(*nextRetry) && p.worker.beforeBatch != nil {
+		p.worker.submitBarrier(p.worker.beforeBatch)
+		*nextRetry = now.Add(restoreRetryInterval)
+	}
+	return false
 }
 
 // DroppedEvents is how many event batches were discarded because the named

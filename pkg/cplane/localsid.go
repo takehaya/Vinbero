@@ -12,6 +12,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"go.uber.org/zap"
 )
 
 // errInstallEntryStranded reports that install wrote a dispatch entry it then
@@ -108,6 +109,12 @@ type AllocatedSID struct {
 	stranded         bool
 	reservation      locator.SIDReservation
 	recoverOwnerless bool
+	// fromInventory marks a record loaded from the inventory at start and
+	// not installed or removed since. Its dispatch entry, if any, was written
+	// by an earlier run; a redeclaration may keep that entry in place once
+	// the pinned maps are shown to hold exactly what installing it would
+	// write (adoptPinned).
+	fromInventory bool
 }
 
 // dispatchPrefix returns the LPM trigger prefix installed in sid_function_map.
@@ -137,8 +144,10 @@ func (a AllocatedSID) matches(want LocalSID) bool {
 // declarative -- an address has to come from somewhere and be remembered.
 // Naming each SID makes redeclaration idempotent. With a cplane store, the
 // inventory persists these identities and restores their reservations before
-// ordinary allocation. Dispatch and VRF grants are rebuilt on redeclaration;
-// recorded addresses are not proof that forwarding has been installed.
+// ordinary allocation. Recorded addresses are not proof that forwarding has
+// been installed: a redeclaration keeps a pinned dispatch entry only when it
+// holds exactly what the declaration asks for (adoptPinned), and rebuilds it
+// otherwise; the VRF grant is written again either way.
 // Without a store, names live only for this daemon run. Unknown entries whose
 // owner can be verified are swept once; ownerless legacy entries are left alone.
 type LocalSIDSet struct {
@@ -183,6 +192,9 @@ type LocalSIDSet struct {
 	// non-nil error means the slot could not be read, which says nothing
 	// about whether a program is there. Nil disables slot gating.
 	slotReady func(uint32) (bool, error)
+	// logger reports what a reconcile did that an operator may need to see,
+	// such as a SID kept from an earlier run. Never nil.
+	logger *zap.Logger
 }
 
 // NewLocalSIDSet builds the tracker. alloc and sids may be nil, in which
@@ -197,6 +209,7 @@ func NewLocalSIDSet(alloc SIDAllocator, sids SIDFunctionOps, grants EndtVRFGrant
 		resolveVRF: resolveVRF,
 		live:       make(map[bpf.OwnerTag]map[string]AllocatedSID),
 		swept:      make(map[bpf.OwnerTag]bool),
+		logger:     zap.NewNop(),
 	}
 }
 
@@ -659,10 +672,6 @@ func (l *LocalSIDSet) SIDStructure(owner bpf.OwnerTag, sid netip.Addr) (bgp.SIDS
 func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint8, want LocalSID) (uint32, error) {
 	var vrfIfindex uint32
 	if want.DecapVRF != "" {
-		if l.grants == nil || l.resolveVRF == nil {
-			return 0, fmt.Errorf("local sid %q: declares decap VRF %q, but this daemon cannot grant one",
-				want.Name, want.DecapVRF)
-		}
 		// Hold the grant lease across the resolve and the PutEndtVRFGrant below
 		// (and the CreateSidFunction between them). VrfDelete takes the same
 		// lease across its grant-reference check and device teardown, so the
@@ -673,12 +682,9 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 			l.grantLease.Lock()
 			defer l.grantLease.Unlock()
 		}
-		idx, err := l.resolveVRF(want.DecapVRF)
+		idx, err := l.decapIfindex(want)
 		if err != nil {
-			return 0, fmt.Errorf("local sid %q: resolve decap VRF %q: %w", want.Name, want.DecapVRF, err)
-		}
-		if idx == 0 {
-			return 0, fmt.Errorf("local sid %q: decap VRF %q resolved to ifindex 0", want.Name, want.DecapVRF)
+			return 0, err
 		}
 		vrfIfindex = idx
 	}
@@ -712,6 +718,24 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 		}
 	}
 	return uint32(entry.AuxIndex), nil
+}
+
+// decapIfindex resolves the VRF a DecapVRF declaration names to the kernel
+// ifindex its grant records. The caller holds the grant lease across this
+// and the grant write.
+func (l *LocalSIDSet) decapIfindex(want LocalSID) (uint32, error) {
+	if l.grants == nil || l.resolveVRF == nil {
+		return 0, fmt.Errorf("local sid %q: declares decap VRF %q, but this daemon cannot grant one",
+			want.Name, want.DecapVRF)
+	}
+	idx, err := l.resolveVRF(want.DecapVRF)
+	if err != nil {
+		return 0, fmt.Errorf("local sid %q: resolve decap VRF %q: %w", want.Name, want.DecapVRF, err)
+	}
+	if idx == 0 {
+		return 0, fmt.Errorf("local sid %q: decap VRF %q resolved to ifindex 0", want.Name, want.DecapVRF)
+	}
+	return idx, nil
 }
 
 // removeEntry deletes the dispatch entry and keeps the address.

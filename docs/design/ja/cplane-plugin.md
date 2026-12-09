@@ -995,7 +995,7 @@ grant が無く built-in の decap に渡せない SID に付けられます。S
 
 cplane store が有効な場合、local SID の inventory は guest の起動前に復元され、
 restore-time の scope prune からも見えます。prune は権限を失った SID だけを削除し、
-残す SID の再作成は plugin の再宣言まで待ちます。広告の集合は session とともに
+残す SID の引き継ぎか再作成は plugin の再宣言まで待ちます。広告の集合は session とともに
 失われるため、plugin の宣言で作り直します。store が無効な場合や inventory 導入前の
 SID は名前を復元できず、記録された owner から判定できる entry だけが sweep の対象です。
 
@@ -1151,7 +1151,7 @@ section は spec 上 instantiate 中に実行されるので、これも guest �
 | 遷移 | behavior claim | store | running registry | map の状態と広告 |
 |---|---|---|---|---|
 | register (新規) | 取得。instantiate 前の失敗では巻き戻す | 成立後に persist | 追加 | 宣言に従って作る |
-| restore 成功 | 起動時の予約のまま | 保持 | 追加 | local SID は inventory から予約し、再宣言で同じ address に再作成。広告も宣言で作り直す |
+| restore 成功 | 起動時の予約のまま | 保持 | 追加 | local SID は inventory から予約し、再宣言で同じ address の entry を引き継ぐか作り直す。広告も宣言で作り直す |
 | restore 失敗 | 保持 (withhold 継続) | 保持 | publish 前の失敗は載せず unrestored に記録。publish 後の persist 失敗は動いたまま unrestored にも載る (下記) | prune 前の失敗は触らない。prune まで進んだ失敗は削除できた分だけ減る。slot と locator の予約は manifest の scope と SID inventory から残る |
 | upgrade (同名再登録) | 新しい集合に置換。外した codepoint は旧 state の reconcile より先に返る | 更新 | instance を入れ替え (owner tag は同一) | input API の健全な状態は同じ入力権限・制限と byte 単位で同じ設定の場合だけ保持し、新 module の宣言が差分を吸収。設定変更は replay 前に旧状態を撤去 |
 | unregister | flush 成功後に解放 | flush 成功後に削除を試みる。running plugin の削除失敗は warning。unrestored plugin の削除失敗は error として再試行できる | 削除。flush 失敗時は dead または unrestored として残す | guest が起動しなくても owner の状態を削除し広告を withdraw |
@@ -1481,9 +1481,20 @@ function を先に確保します。通常の SID 解放ではこの予約を返
 BGP 無効時にも予約を保護しますが、その run では plugin の起動と SID の再作成は行いません。
 
 inventory は割り当ての記録であり、map への適用成功の記録ではありません。再起動直後の
-SID は未確認として扱い、plugin が再宣言した際に dispatch を撤去して再作成します。
-この間に短い転送断があります。aux index と VRF ifindex は保存せず、現在の entry と
-VRF から求め直します。locator や VRF が未登録なら宣言をエラーにし、予約を保持します。
+SID は未確認として扱い、plugin が再宣言するまで経路の広報に使いません。再宣言が
+inventory の記録と同じで、pin した map にもその宣言どおりの entry (同じ owner と prefix、
+同じ slot で flavor 無し、この host が割り当てた aux とその中身、aux が要らない宣言なら
+aux 無し) があれば、entry を消さずに引き継ぎ、decap の grant だけを書きます。grant の
+map は pin しないので、再起動の後は空だからです。一致しなければ dispatch を撤去して
+再作成し、この間に短い転送断があります。map の読み取りや VRF の解決、grant の書き込みに
+失敗したときは、何も消さずに宣言を失敗させ、次の再試行で引き継ぎます。この判定は
+`pin_maps` や `graceful_restart` の設定に関係なく同じです。aux index と VRF ifindex は
+保存せず、現在の entry と VRF から求め直します。
+
+daemon は plugin を BGP の neighbor を足す前に restore し、各 plugin が最初の宣言を
+反映するまで最大 5 秒待ちます。plugin の SID で広報する VRF の経路を、この node の
+End-of-RIB より先に BGP に入れるためです。restore に失敗した plugin は log に出して
+飛ばし、待ちきれなかった場合も起動を続けます。locator や VRF が未登録なら宣言をエラーにし、予約を保持します。
 依存を登録した後は plugin の tick または次の宣言で再試行します。
 
 pin 有効時は `sid_function_owner_map` も dispatch とともに保存します。owner 記録が

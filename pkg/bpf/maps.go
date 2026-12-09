@@ -850,6 +850,13 @@ func (m *MapOperations) ListAuxByOwner(mapTypeFilter string, slotFilter uint32, 
 	return m.auxAlloc.listByOwner(mapTypeFilter, slotFilter, matchSlot)
 }
 
+// AuxIndexOwner returns the owner tag the aux allocator records for idx, or
+// "" when idx is free. Like ListAuxByOwner it is a snapshot: a caller that
+// must act atomically with the owner uses the WithOwnerLocked paths.
+func (m *MapOperations) AuxIndexOwner(idx uint32) string {
+	return m.auxAlloc.OwnerOf(idx)
+}
+
 func (a *indexAllocator) listByOwner(mapTypeFilter string, slotFilter uint32, matchSlot bool) []AuxIndexInfo {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1051,6 +1058,19 @@ func NewSidAuxPluginRaw(raw []byte) *SidAuxEntry {
 	dst := (*[SidAuxPluginRawMax]byte)(unsafe.Pointer(entry))[:]
 	copy(dst, raw)
 	return entry
+}
+
+// SidAuxPluginRawEqual reports whether entry holds exactly what
+// NewSidAuxPluginRaw(raw) writes: raw, then zeros to the end of the union.
+// The struct's == skips its blank padding, which is where most of a plugin
+// payload lives, so the bytes are compared directly.
+func SidAuxPluginRawEqual(entry *SidAuxEntry, raw []byte) bool {
+	if entry == nil || len(raw) > SidAuxPluginRawMax {
+		return false
+	}
+	got := (*[SidAuxPluginRawMax]byte)(unsafe.Pointer(entry))
+	want := (*[SidAuxPluginRawMax]byte)(unsafe.Pointer(NewSidAuxPluginRaw(raw)))
+	return *got == *want
 }
 
 // NewSidAuxB6Policy creates an aux entry for End.B6/End.B6.Encaps
