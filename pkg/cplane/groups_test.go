@@ -264,3 +264,37 @@ func TestCompositionRefusedHeadendApplyKeepsTheStore(t *testing.T) {
 		t.Errorf("owners after the retry: %v", f.owner4)
 	}
 }
+
+// A composition whose headend apply fails after it began to write leaves
+// the store at the last applied declaration with no stamp, so the next
+// composition is applied in full and converges.
+func TestCompositionPartialHeadendFailureRetriesInFull(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := putComposition(p, forwardingComposition(1, [2]byte{1, 1}, [2]byte{2, 2})); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.failOn = "10.0.0.3/32"
+	f.mu.Unlock()
+	if err := putComposition(p, forwardingComposition(2, [2]byte{1, 1}, [2]byte{2, 9}, [2]byte{3, 3})); err == nil {
+		t.Fatal("the injected write failure was not reported")
+	}
+	if g := p.groups.groups[""]; g == nil || len(g.headends) != 2 || p.groups.stamp != 0 {
+		t.Fatalf("store after the failure: %+v stamp %d", g, p.groups.stamp)
+	}
+	f.mu.Lock()
+	f.failOn = ""
+	f.mu.Unlock()
+	f.takeWrites()
+	if err := putComposition(p, forwardingComposition(3, [2]byte{1, 1}, [2]byte{2, 9}, [2]byte{3, 3})); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.takeWrites(); len(got) != 3 {
+		t.Errorf("retry writes = %v, want the full set rewritten", got)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.v4["10.0.0.2/32"]; e == nil || f.owner4["10.0.0.3/32"] != p.owner {
+		t.Errorf("after the retry: 10.0.0.2 = %v, owners %v", e, f.owner4)
+	}
+}

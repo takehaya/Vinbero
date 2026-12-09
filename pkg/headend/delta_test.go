@@ -311,3 +311,77 @@ func TestApplyDeltaStampsArePerOwner(t *testing.T) {
 		t.Errorf("owner B with A's stamp: full %d err %v", calls, err)
 	}
 }
+
+// lookupFailMaps fails every v4 owner lookup while fail is set, and runs
+// onV6Lookup at each v6 owner lookup: what another owner does between the
+// ownership check and the lease acquisition.
+type lookupFailMaps struct {
+	*countedMaps
+	fail       bool
+	onV6Lookup func()
+}
+
+func (m *lookupFailMaps) GetHeadendV4OwnerIn(v uint32, p string) (bpf.OwnerTag, bool, error) {
+	if m.fail {
+		return "", false, errors.New("simulated owner lookup failure")
+	}
+	return m.countedMaps.GetHeadendV4OwnerIn(v, p)
+}
+
+func (m *lookupFailMaps) GetHeadendV6OwnerIn(v uint32, p string) (bpf.OwnerTag, bool, error) {
+	if m.onV6Lookup != nil {
+		m.onV6Lookup()
+	}
+	return m.countedMaps.GetHeadendV6OwnerIn(v, p)
+}
+
+// A refusal found late in the checks -- an owner lookup that fails, or a
+// lease another owner holds in the second family after the first family's
+// leases were taken -- still writes nothing, releases every lease the
+// delta took, and keeps the records.
+func TestApplyDeltaLateRefusalReleasesItsLeases(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(*Reconciler, *lookupFailMaps)
+		want    error
+	}{
+		{"owner lookup", func(_ *Reconciler, m *lookupFailMaps) { m.fail = true }, nil},
+		{"second family lease", func(r *Reconciler, m *lookupFailMaps) {
+			// Another owner takes the v6 key after it was checked, so the
+			// v6 lease fails once the v4 ones are taken.
+			m.onV6Lookup = func() { _ = r.leases.Acquire(ownership.LeaseHeadendV6, "fd00::5/128", ownerB) }
+		}, ownership.ErrLeaseHeld},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			maps := &lookupFailMaps{countedMaps: newCountedMaps()}
+			r, _ := newRecordingReconciler(t, maps)
+			stamp := deltaStart(t, r, ownerA, declare(1, 2))
+			tc.prepare(r, maps)
+			maps.takeWrites()
+
+			var calls int
+			changes := []Change{put4("10.0.0.5/32", 5), {Family: AFv6, Desired: Desired{TriggerPrefix: "fd00::5/128", Entry: entry(5)}}}
+			_, next, err := r.ApplyDelta(ownerA, stamp, changes, -1, fullOf(nil, &calls))
+			if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			if next != 0 || calls != 0 {
+				t.Errorf("stamp %d, full %d after a refusal", next, calls)
+			}
+			wantWrites(t, maps.countedMaps)
+			if holder, held := r.leases.HolderOf(ownership.LeaseHeadendV4, "10.0.0.5/32"); held {
+				t.Errorf("10.0.0.5/32 kept a lease for %q", holder)
+			}
+			if holder, held := r.leases.HolderOf(ownership.LeaseHeadendV6, "fd00::5/128"); held && holder == ownerA {
+				t.Error("fd00::5/128 kept a lease for the refused owner")
+			}
+			if holder, held := r.leases.HolderOf(ownership.LeaseHeadendV4, "10.0.0.1/32"); !held || holder != ownerA {
+				t.Error("a refusal released the lease of an installed entry")
+			}
+			maps.fail, maps.onV6Lookup = false, nil
+			if res := mustApply(t, r, ownerA, declare(1, 2), -1); res != (Result{Unchanged: 2}) {
+				t.Errorf("records after the refusal = %+v", res)
+			}
+		})
+	}
+}
