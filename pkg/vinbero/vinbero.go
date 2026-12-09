@@ -114,6 +114,13 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 	if err := mapOps.RecoverAuxIndices(); err != nil {
 		logger.Warn("failed to recover aux indices, starting fresh", zap.Error(err))
 	}
+	// A stop or a failure between allocating a SID's aux index and switching
+	// to it (or releasing the one it replaced) leaves an index nothing uses.
+	if n, err := mapOps.CollectUnreferencedBuiltinAux(); err != nil {
+		logger.Warn("collecting unreferenced SID aux indices", zap.Error(err))
+	} else if n > 0 {
+		logger.Info("freed SID aux indices no entry refers to", zap.Int("aux_indices", n))
+	}
 	if err := mapOps.RecoverBdFloodSlots(); err != nil {
 		_ = obj.Close()
 		return nil, fmt.Errorf("recover the flood slots of the bridge domains: %w", err)

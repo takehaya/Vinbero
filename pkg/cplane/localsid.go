@@ -330,6 +330,12 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 	if err != nil {
 		return AllocatedSID{}, err
 	}
+	if prefixLen == got.prefixLen {
+		// Only the slot or the aux bytes changed: keep the entry (updateInPlace).
+		if updated, ok, err := l.updateInPlace(owner, got, want); err != nil || ok {
+			return updated, err
+		}
+	}
 	if targetPrefix := formatSIDPrefix(got.SID, prefixLen); targetPrefix != got.dispatchPrefix() {
 		if err := l.checkSIDAvailable(targetPrefix); err != nil {
 			return AllocatedSID{}, err
@@ -650,8 +656,10 @@ func (l *LocalSIDSet) unchangedAddresses(owner bpf.OwnerTag, desired []LocalSID)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	addresses := make(map[netip.Addr]struct{}, len(desired))
+	_, inPlace := l.sids.(inPlaceSIDFunctionOps)
 	for _, want := range desired {
-		if got, ok := l.live[owner][want.Name]; ok && got.matches(want) {
+		got, ok := l.live[owner][want.Name]
+		if ok && (got.matches(want) || inPlace && got.changesInPlace(want)) {
 			addresses[got.SID] = struct{}{}
 		}
 	}
