@@ -84,54 +84,92 @@ const maxFunctionLenBits = 24
 // It does not check uniqueness or runtime conflicts -- the manager handles
 // those.
 func (l *Locator) Validate() error {
-	if l.Name == "" {
-		return fmt.Errorf("%w: name must be non-empty", ErrInvalidLocator)
-	}
-	if !l.Prefix.IsValid() || !l.Prefix.Addr().Is6() {
-		return fmt.Errorf("%w: prefix must be a valid IPv6 prefix", ErrInvalidLocator)
+	if err := l.validateNameAndPrefix(); err != nil {
+		return err
 	}
 	prefixLen := uint16(l.BlockLen) + uint16(l.NodeLen)
 	if prefixLen != uint16(l.Prefix.Bits()) {
 		return fmt.Errorf("%w: block_len + node_len (%d) must equal prefix bits (%d)",
 			ErrInvalidLocator, l.BlockLen+l.NodeLen, l.Prefix.Bits())
 	}
+	if err := l.validateBehavior(prefixLen); err != nil {
+		return err
+	}
+	return l.validateFunctionAutoRange()
+}
+
+// validateNameAndPrefix rejects a locator without a name or without a
+// valid IPv6 prefix.
+func (l *Locator) validateNameAndPrefix() error {
+	if l.Name == "" {
+		return fmt.Errorf("%w: name must be non-empty", ErrInvalidLocator)
+	}
+	if !l.Prefix.IsValid() || !l.Prefix.Addr().Is6() {
+		return fmt.Errorf("%w: prefix must be a valid IPv6 prefix", ErrInvalidLocator)
+	}
+	return nil
+}
+
+// validateBehavior checks the bit layout that the selected SID behavior
+// requires. prefixLen is block_len + node_len, already known to equal the
+// prefix bits.
+func (l *Locator) validateBehavior(prefixLen uint16) error {
 	switch l.Behavior {
 	case BehaviorClassic:
-		total := prefixLen + uint16(l.FunctionLen) + uint16(l.ArgumentLen)
-		if total != 128 {
-			return fmt.Errorf("%w: bit lengths must sum to 128 (got %d)", ErrInvalidLocator, total)
-		}
-		if l.FunctionLen == 0 {
-			return fmt.Errorf("%w: function_len must be > 0", ErrInvalidLocator)
-		}
+		return l.validateClassicLayout(prefixLen)
 	case BehaviorUSID:
-		// F3216 is the only supported uSID structure: 32-bit locator
-		// block, 16-bit uSIDs. The data plane's shift offsets assume it.
-		if l.BlockLen != 32 {
-			return fmt.Errorf("%w: uSID block_len must be 32 (F3216)", ErrInvalidLocator)
-		}
-		if l.NodeLen != 16 {
-			return fmt.Errorf("%w: uSID node_len must be 16 (F3216)", ErrInvalidLocator)
-		}
-		if l.FunctionLen != 16 {
-			return fmt.Errorf("%w: uSID function_len must be 16", ErrInvalidLocator)
-		}
-		if l.ArgumentLen != 0 {
-			return fmt.Errorf("%w: uSID argument_len must be 0", ErrInvalidLocator)
-		}
-		// The 16 bits after the block are this node's own CSID; 0 is the
-		// container terminator (RFC 9800 Section 5), so a locator whose
-		// node field is zero would mint SIDs that start with the reserved
-		// end-of-container marker.
-		if l.Prefix.IsValid() && l.Prefix.Addr().Is6() {
-			p16 := l.Prefix.Masked().Addr().As16()
-			if readBits(p16[:], 32, 16) == 0 {
-				return fmt.Errorf("%w: uSID locator node CSID must be non-zero", ErrInvalidLocator)
-			}
-		}
+		return l.validateUSIDLayout()
 	default:
 		return fmt.Errorf("%w: unsupported behavior %v", ErrInvalidLocator, l.Behavior)
 	}
+}
+
+// validateClassicLayout checks the RFC 8986 Classic field lengths.
+func (l *Locator) validateClassicLayout(prefixLen uint16) error {
+	total := prefixLen + uint16(l.FunctionLen) + uint16(l.ArgumentLen)
+	if total != 128 {
+		return fmt.Errorf("%w: bit lengths must sum to 128 (got %d)", ErrInvalidLocator, total)
+	}
+	if l.FunctionLen == 0 {
+		return fmt.Errorf("%w: function_len must be > 0", ErrInvalidLocator)
+	}
+	return nil
+}
+
+// validateUSIDLayout checks the fixed F3216 field lengths and the node
+// CSID.
+func (l *Locator) validateUSIDLayout() error {
+	// F3216 is the only supported uSID structure: 32-bit locator
+	// block, 16-bit uSIDs. The data plane's shift offsets assume it.
+	if l.BlockLen != 32 {
+		return fmt.Errorf("%w: uSID block_len must be 32 (F3216)", ErrInvalidLocator)
+	}
+	if l.NodeLen != 16 {
+		return fmt.Errorf("%w: uSID node_len must be 16 (F3216)", ErrInvalidLocator)
+	}
+	if l.FunctionLen != 16 {
+		return fmt.Errorf("%w: uSID function_len must be 16", ErrInvalidLocator)
+	}
+	if l.ArgumentLen != 0 {
+		return fmt.Errorf("%w: uSID argument_len must be 0", ErrInvalidLocator)
+	}
+	// The 16 bits after the block are this node's own CSID; 0 is the
+	// container terminator (RFC 9800 Section 5), so a locator whose
+	// node field is zero would mint SIDs that start with the reserved
+	// end-of-container marker.
+	if l.Prefix.IsValid() && l.Prefix.Addr().Is6() {
+		p16 := l.Prefix.Masked().Addr().As16()
+		if readBits(p16[:], 32, 16) == 0 {
+			return fmt.Errorf("%w: uSID locator node CSID must be non-zero", ErrInvalidLocator)
+		}
+	}
+	return nil
+}
+
+// validateFunctionAutoRange rejects a locator whose function_len exceeds
+// maxFunctionLenBits, then checks that the auto-allocation bounds fit in
+// FunctionLen bits and are ordered.
+func (l *Locator) validateFunctionAutoRange() error {
 	if l.FunctionLen > maxFunctionLenBits {
 		return fmt.Errorf("%w: function_len > %d is not supported (bitmap memory cost)",
 			ErrInvalidLocator, maxFunctionLenBits)
