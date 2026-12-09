@@ -164,36 +164,94 @@ func (s *Store) Save(reg Registration) error {
 	}
 	// The previous module is read before anything is written, so it can be
 	// removed once the manifest no longer refers to it.
-	var previous string
-	if old, err := s.readManifest(reg.Name); err == nil && old.Module != "" {
-		// Resolved through the same check as any other read: a manifest
-		// naming a path rather than a name must not send this remove
-		// outside the store.
-		if path, err := s.modulePathFor(reg.Name, old); err == nil {
-			previous = path
-		}
+	previous := s.previousModulePath(reg.Name)
+	if err := validateSaveRegistration(reg); err != nil {
+		return err
 	}
-	moduleFile := ""
-	if reg.Backend == BackendNative {
+	moduleFile, err := s.writeRegistrationModule(reg)
+	if err != nil {
+		return err
+	}
+	body, err := json.MarshalIndent(manifestForSave(reg, moduleFile), "", "  ")
+	if err != nil {
+		return fmt.Errorf("cplane store: encode manifest for %q: %w", reg.Name, err)
+	}
+	if err := writeFileAtomic(s.manifestPath(reg.Name), body); err != nil {
+		return fmt.Errorf("cplane store: write manifest for %q: %w", reg.Name, err)
+	}
+	// Nothing refers to the old module now. Failing to remove it costs
+	// disk, not correctness, so it is not worth failing the save over.
+	if previous != "" && previous != filepath.Join(s.dir, moduleFile) {
+		_ = os.Remove(previous)
+	}
+	return nil
+}
+
+// validateSaveRegistration refuses a registration whose backend fields do
+// not describe a backend this store can write, before anything lands on
+// disk.
+func validateSaveRegistration(reg Registration) error {
+	switch reg.Backend {
+	case BackendNative:
 		if len(reg.Module) != 0 || reg.NativeID == "" || reg.NativeVersion == "" || reg.NativeIdentity == "" {
 			return fmt.Errorf("cplane store: invalid native identity")
 		}
-	} else {
-		if reg.Backend != "" && reg.Backend != BackendWASM {
-			return fmt.Errorf("cplane store: unknown backend %q", reg.Backend)
-		}
+	case "", BackendWASM:
 		if reg.NativeID != "" || reg.NativeVersion != "" || reg.NativeIdentity != "" {
 			return fmt.Errorf("cplane store: WASM registration has native identity")
 		}
-		moduleFile = moduleFileName(reg.Name, reg.Module)
-		if err := writeFileAtomic(filepath.Join(s.dir, moduleFile), reg.Module); err != nil {
-			return fmt.Errorf("cplane store: write module for %q: %w", reg.Name, err)
-		}
+	default:
+		return fmt.Errorf("cplane store: unknown backend %q", reg.Backend)
 	}
+	return nil
+}
 
+// previousModulePath resolves the module named by the manifest already on
+// disk, or "" when there is none to replace.
+func (s *Store) previousModulePath(name string) string {
+	old, err := s.readManifest(name)
+	if err != nil || old.Module == "" {
+		return ""
+	}
+	// Resolved through the same check as any other read: a manifest
+	// naming a path rather than a name must not send this remove
+	// outside the store.
+	path, err := s.modulePathFor(name, old)
+	if err != nil {
+		return ""
+	}
+	return path
+}
+
+// writeRegistrationModule writes a WASM registration's module beside the
+// manifest and returns the file name the manifest should name. A native
+// registration has no module file.
+func (s *Store) writeRegistrationModule(reg Registration) (string, error) {
+	if reg.Backend == BackendNative {
+		return "", nil
+	}
+	moduleFile := moduleFileName(reg.Name, reg.Module)
+	if err := writeFileAtomic(filepath.Join(s.dir, moduleFile), reg.Module); err != nil {
+		return "", fmt.Errorf("cplane store: write module for %q: %w", reg.Name, err)
+	}
+	return moduleFile, nil
+}
+
+// manifestForSave builds the manifest a save writes. The default version
+// is replaced by the context version when the registration carries an
+// input policy, and by the native version for a native backend; the later
+// check wins.
+func manifestForSave(reg Registration, moduleFile string) manifest {
+	version := storeManifestVersion
+	if reg.Input != nil {
+		version = contextManifestVersion
+	}
+	if reg.Backend == BackendNative {
+		version = nativeManifestVersion
+	}
 	m := manifest{
 		Backend: reg.Backend, NativeID: reg.NativeID, NativeVersion: reg.NativeVersion, NativeIdentity: reg.NativeIdentity,
-		Version:      storeManifestVersion,
+		Version:      version,
 		Input:        reg.Input,
 		Name:         reg.Name,
 		Config:       reg.Config,
@@ -218,29 +276,10 @@ func (s *Store) Save(reg Registration) error {
 		Module:         moduleFile,
 		SavedAt:        time.Now().UTC().Format(time.RFC3339),
 	}
-	if reg.Input != nil {
-		m.Version = contextManifestVersion
-	}
-	if reg.Backend == BackendNative {
-		m.Version = nativeManifestVersion
-	}
-
 	for _, f := range reg.Families {
 		m.Families = append(m.Families, string(f))
 	}
-	body, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return fmt.Errorf("cplane store: encode manifest for %q: %w", reg.Name, err)
-	}
-	if err := writeFileAtomic(s.manifestPath(reg.Name), body); err != nil {
-		return fmt.Errorf("cplane store: write manifest for %q: %w", reg.Name, err)
-	}
-	// Nothing refers to the old module now. Failing to remove it costs
-	// disk, not correctness, so it is not worth failing the save over.
-	if previous != "" && previous != filepath.Join(s.dir, moduleFile) {
-		_ = os.Remove(previous)
-	}
-	return nil
+	return m
 }
 
 // writeFileAtomic writes a file so a reader sees either the whole new
