@@ -3063,6 +3063,28 @@ func (m *MapOperations) LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs
 func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) ([]AgedFdbEntry, error) {
 	m.controlLifecycle.Lock()
 	defer m.controlLifecycle.Unlock()
+	now, toDelete, err := m.agedFdbKeysLocked(maxAgeNs, scope)
+	if err != nil {
+		return nil, err
+	}
+
+	deleted := make([]AgedFdbEntry, 0, len(toDelete))
+	for _, k := range toDelete {
+		aged, ok, err := m.deleteAgedFdbEntryLocked(k, now, maxAgeNs)
+		if err != nil {
+			return deleted, err
+		}
+		if ok {
+			deleted = append(deleted, aged)
+		}
+	}
+	return deleted, nil
+}
+
+// agedFdbKeysLocked scans the FDB for the dynamic entries older than
+// maxAgeNs that scope (nil: every entry) accepts, and returns them with the
+// time it measured their age against. The caller holds controlLifecycle.
+func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) (uint64, []FdbKey, error) {
 	var key FdbKey
 	var entry FdbEntry
 	iter := m.objs.FdbMap.Iterate()
@@ -3081,37 +3103,41 @@ func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEnt
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("failed to iterate fdb map: %w", err)
+		return now, nil, fmt.Errorf("failed to iterate fdb map: %w", err)
 	}
+	return now, toDelete, nil
+}
 
-	deleted := make([]AgedFdbEntry, 0, len(toDelete))
-	for _, k := range toDelete {
-		tag, owned, oerr := m.fdbOwners.Lookup(&k)
-		if oerr != nil {
-			return deleted, oerr
-		}
-		if owned && tag != OwnerRPC {
-			continue
-		}
-		var current FdbEntry
-		if err := m.objs.FdbMap.Lookup(&k, &current); err != nil {
-			continue
-		}
-		if current.IsStatic != 0 || current.LastSeen == 0 || current.LastSeen > now || now-current.LastSeen <= maxAgeNs {
-			continue
-		}
-		if err := m.objs.FdbMap.Delete(&k); err == nil {
-			if err := m.fdbOwners.Delete(&k); err != nil {
-				return deleted, err
-			}
-			deleted = append(deleted, AgedFdbEntry{
-				BDID:     k.BdId,
-				MAC:      net.HardwareAddr(append([]byte(nil), k.Mac[:]...)),
-				IsRemote: current.IsRemote != 0,
-			})
-		}
+// deleteAgedFdbEntryLocked deletes the FDB entry k and its owner record if
+// no owner other than the RPC holds it and it is still a dynamic entry
+// older than maxAgeNs at now. It reports whether it deleted the entry; the
+// error is that of the owner record. The caller holds controlLifecycle.
+func (m *MapOperations) deleteAgedFdbEntryLocked(k FdbKey, now, maxAgeNs uint64) (AgedFdbEntry, bool, error) {
+	tag, owned, oerr := m.fdbOwners.Lookup(&k)
+	if oerr != nil {
+		return AgedFdbEntry{}, false, oerr
 	}
-	return deleted, nil
+	if owned && tag != OwnerRPC {
+		return AgedFdbEntry{}, false, nil
+	}
+	var current FdbEntry
+	if err := m.objs.FdbMap.Lookup(&k, &current); err != nil {
+		return AgedFdbEntry{}, false, nil
+	}
+	if current.IsStatic != 0 || current.LastSeen == 0 || current.LastSeen > now || now-current.LastSeen <= maxAgeNs {
+		return AgedFdbEntry{}, false, nil
+	}
+	if err := m.objs.FdbMap.Delete(&k); err != nil {
+		return AgedFdbEntry{}, false, nil
+	}
+	if err := m.fdbOwners.Delete(&k); err != nil {
+		return AgedFdbEntry{}, false, err
+	}
+	return AgedFdbEntry{
+		BDID:     k.BdId,
+		MAC:      net.HardwareAddr(append([]byte(nil), k.Mac[:]...)),
+		IsRemote: current.IsRemote != 0,
+	}, true, nil
 }
 
 // currentKtimeNs reads CLOCK_MONOTONIC to match bpf_ktime_get_ns()
