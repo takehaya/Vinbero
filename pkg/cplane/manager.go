@@ -884,6 +884,10 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 			m.logger.Info("removed the state outside a plugin's new capabilities or scope",
 				zap.String("plugin", reg.Name), zap.Int("removed", removed))
 		}
+	} else {
+		// The old instance's groups stay installed, so the new one takes
+		// them over: its first epoch removes those it does not declare.
+		p.ops.inheritGroups(old.ops)
 	}
 	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
 

@@ -1,6 +1,8 @@
 package cplane
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"net/netip"
 	"sort"
@@ -447,6 +449,7 @@ func (d *inputDelivery) holdRoute(ev *v1.PluginEvent, key sdk.BGPPathKey, contex
 	d.held[key] = true
 	copied := proto.Clone(ev).(*v1.PluginEvent)
 	copied.Route.Contexts = contexts
+	copied.Route.SourceHandle = sourceHandle(key)
 	return copied, nil
 }
 
@@ -455,7 +458,24 @@ func (d *inputDelivery) holdRoute(ev *v1.PluginEvent, key sdk.BGPPathKey, contex
 func (d *inputDelivery) releaseRoute(ev *v1.PluginEvent, key sdk.BGPPathKey) *v1.PluginEvent {
 	delete(d.held, key)
 	r := ev.Route
-	return &v1.PluginEvent{Kind: ev.Kind, Sequence: ev.Sequence, Route: &v1.PluginRoute{Family: r.Family, Peer: r.Peer, PathId: r.PathId, IsWithdraw: true, OpaqueNlri: append([]byte(nil), r.OpaqueNlri...), OpaqueRouteKey: append([]byte(nil), r.OpaqueRouteKey...), BgpPath: &v1.PluginBGPPath{Codec: r.BgpPath.Codec, Afi: r.BgpPath.Afi, Safi: r.BgpPath.Safi, RouteKey: append([]byte(nil), r.BgpPath.RouteKey...)}}}
+	return &v1.PluginEvent{Kind: ev.Kind, Sequence: ev.Sequence, Route: &v1.PluginRoute{Family: r.Family, Peer: r.Peer, PathId: r.PathId, IsWithdraw: true, OpaqueNlri: append([]byte(nil), r.OpaqueNlri...), OpaqueRouteKey: append([]byte(nil), r.OpaqueRouteKey...), BgpPath: &v1.PluginBGPPath{Codec: r.BgpPath.Codec, Afi: r.BgpPath.Afi, Safi: r.BgpPath.Safi, RouteKey: append([]byte(nil), r.BgpPath.RouteKey...)}, SourceHandle: sourceHandle(key)}}
+}
+
+// sourceHandle is the handle a plugin uses to name a path as a group's
+// source. It is derived from the path's identity alone, so it is the same
+// in every event, replay and instance without a table to keep, and never
+// zero, which names no source.
+func sourceHandle(key sdk.BGPPathKey) uint64 {
+	h := sha256.New()
+	for _, field := range []string{key.Codec, key.Destination, key.Peer} {
+		_ = binary.Write(h, binary.BigEndian, uint32(len(field)))
+		_, _ = h.Write([]byte(field))
+	}
+	_ = binary.Write(h, binary.BigEndian, [3]uint32{uint32(key.AFI), uint32(key.SAFI), key.PathID})
+	if v := binary.BigEndian.Uint64(h.Sum(nil)); v != 0 {
+		return v
+	}
+	return 1
 }
 
 type delegationSource interface {

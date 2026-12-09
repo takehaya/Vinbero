@@ -429,6 +429,49 @@ lease は早期に、相手の名前を添えて落とすための前線です�
 owner と lease が扱うのは同じ key の奪い合いだけです。他人の key に触れずに
 それより強い key を作る形は別の問題で、scope の章で扱います。
 
+### group 単位の宣言
+
+input policy を持つ plugin は、headend を group 単位でも宣言できます
+(`PLUGIN_APPLY_KIND_GROUPS`)。group は plugin が key を付けた headend の集合で、
+key は経路の key や prefix など plugin が選びます。1 つの transaction で名前を
+挙げるのは変わった group だけで、各 group について中身の全体
+(`PluginGroupReplace`) を書きます。host はその group が前に持っていた entry
+との差分だけを reconciler に渡し、名前の無い group には触りません。headend が
+空の group は消えます。空の key は composition の headend の group なので使え
+ません。1 つの transaction で同じ key を 2 回書くと拒否します。
+
+group には input context と source を書きます。entry は composition の entry と
+同じく、その context について capability、scope、encode、VRF を検査します。
+source は group を作るのに使った path の source handle です。source handle は
+host が path の identity (family、destination、peer、path id) から導く値で、
+input policy を持つ plugin への経路の event に載ります。同じ path なら更新、
+取り下げ、replay、instance をまたいで同じ値です。host は source を group の
+記録に残します。path の取り下げで group を消すのは plugin の宣言です。
+
+entry は plugin ごとに 1 つの group にしか属しません。composition の headend の
+group も含めて、宣言の後の状態で検査します。1 つの宣言で 2 つの group を
+置き換えるときは、entry を一方から他方へ移せます。ほかの group が持つ entry
+を名指しした group は拒否します。
+
+host は、まだ適用していない group の宣言を key ごとに 1 つ持ちます。同じ key
+の新しい宣言は古いものを置き換えます。plugin が公開されていれば commit の
+ときに適用し、公開前と replay の間は公開のときに適用します。検査で拒否した
+group と reconciler が拒否した group (他 owner の key、quota など) は残して
+次の event の前に再試行し、同じ宣言のほかの group は適用します。entry を互いに
+渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。まだ適用して
+いない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
+です。key は 512 byte まで、source は group あたり 1,024 個までです。
+
+replay は plugin の状態を全部言い直すものなので、replay の後の最初の適用で、
+replay の間に宣言されなかった group を消します。最初の replay、入力を失った
+後の replay、instance の開始の後の replay のどれも同じです。この削除が失敗
+したときは、replay で宣言された group を残したまま削除だけを再試行します。
+登録の更新で前の instance の出力をそのまま引き継ぐときは group の記録も引き
+継ぐので、新しい instance の replay で宣言されなかった group が消えます。
+入力を失うと、composition と同じく host が owner の headend を全部消し、
+group の記録も捨てます。owner の出力を消す flush (登録の解除、scope の縮小)
+は、まだ適用していない宣言も捨てます。
+
 ## ABI
 
 境界を渡るのは linear memory 上の byte buffer で、構造は protobuf が持ち
@@ -1445,7 +1488,7 @@ key があれば `"slot": 0` のような値もそのまま検証します。
 headend scope が IPv6 prefix だけなら IPv4 の経路を一切受け付けず、その旨を log に 1 行出して起動します。
 observer は設定を解釈せず BGPPath 機能を確認し、MUP と EVPN は context input envelope を decode します。
 独自 behavior は input policy なしで登録すると JSON の設定をそのまま受け取り、input policy 付きで登録すると envelope を decode して payload を同じ JSON の設定として読みます。
-input policy 付きのとき、host は転送の宣言を composition でしか受け付けません。
+input policy 付きのとき、host は転送の宣言を composition と group 単位の宣言でしか受け付けません。
 そのため独自 behavior は headend の集合を composition で宣言し、各 entry を、その prefix に選んだ path が持つ input context のうち host が並べた順で最初のものに置きます。
 revision は instance の中で宣言ごとに増やし、replay を跨いでも戻しません。
 host は composition に encap source を貸さないので `routing.headend_source` が必須です。

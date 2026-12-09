@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
@@ -17,8 +18,9 @@ import (
 // from one group to another; a group claiming an output another group
 // keeps is refused before anything is written.
 //
-// A declaration through the per-family and composition calls replaces the
-// plugin's one group, keyed "", with the whole set it names.
+// The composition's headends are the group keyed "". A GROUPS declaration
+// names the other groups, each with the input context its outputs are
+// checked against and the sources (paths) it was built from.
 
 // headendOutput is a headend entry as a group output.
 type headendOutput struct {
@@ -27,6 +29,8 @@ type headendOutput struct {
 }
 
 type outputGroup struct {
+	context  string
+	sources  []uint64
 	headends map[headendOutput]bpf.HeadendEntry
 }
 
@@ -45,8 +49,10 @@ type groupStore struct {
 // groupReplace is one group's outputs after a declaration. A group with no
 // outputs is deleted.
 type groupReplace struct {
-	key    string
-	v4, v6 []HeadendDesired
+	key     string
+	context string
+	sources []uint64
+	v4, v6  []HeadendDesired
 }
 
 // groupTxn is a declaration checked against the store and not yet applied.
@@ -84,7 +90,7 @@ func (s *groupStore) begin(replaces []groupReplace) (*groupTxn, error) {
 // named by another replaced group, nor held by a group the declaration
 // keeps.
 func (t *groupTxn) build(g groupReplace) (*outputGroup, error) {
-	out := &outputGroup{headends: make(map[headendOutput]bpf.HeadendEntry, len(g.v4)+len(g.v6))}
+	out := &outputGroup{context: g.context, sources: g.sources, headends: make(map[headendOutput]bpf.HeadendEntry, len(g.v4)+len(g.v6))}
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		set := g.v4
 		if af == AFv6 {
@@ -204,6 +210,24 @@ func (t *groupTxn) commit(stamp headend.Stamp) {
 		}
 	}
 	s.stamp = stamp
+}
+
+// reset forgets every group, after the plugin's outputs were removed
+// outside the store. The next declaration is applied in full.
+func (s *groupStore) reset() {
+	s.groups, s.byOutput, s.stamp = nil, nil, 0
+}
+
+// keyed is the keys of the groups a GROUPS declaration made, sorted.
+func (s *groupStore) keyed() []string {
+	keys := make([]string, 0, len(s.groups))
+	for key := range s.groups {
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // value is the entry the store holds for an output.

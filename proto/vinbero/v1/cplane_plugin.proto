@@ -125,6 +125,13 @@ message PluginRoute {
   // operator-defined opaque BGP family (empty for built-in families).
   bytes opaque_nlri = 22;
   bytes opaque_route_key = 23;
+  // SourceHandle names this path for a group built from it (see
+  // PluginGroupReplace). It is derived from the path's identity -- family,
+  // destination, peer and path id -- so the same path has the same handle
+  // in every event, replay and instance, and a withdrawal carries the
+  // handle of the path it removes. Set only for a plugin with an input
+  // policy; 0 otherwise.
+  uint64 source_handle = 24;
 }
 
 // PluginPrefixSidSubSubTlv carries one custom SRv6 Information Sub-Sub-TLV
@@ -284,6 +291,29 @@ enum PluginApplyKind {
   // remember which routes it previously advertised in order to retract
   // them is a plugin that gets it wrong after a restart.
   PLUGIN_APPLY_KIND_ADVERTISE = 3;
+  // Groups of headend entries, each replaced on its own.
+  //
+  // Unlike the other kinds, a transaction names only the groups it
+  // changes: each PluginGroupReplace states one group's whole content, and
+  // the host applies the difference to what that group held. Groups it does
+  // not name stay as they are. Requires an input policy, like the
+  // composition.
+  PLUGIN_APPLY_KIND_GROUPS = 6;
+}
+
+// PluginGroupReplace is one group's whole content after a declaration.
+message PluginGroupReplace {
+  // Key names the group within the plugin: the plugin's choice, such as a
+  // route key or a prefix. The empty key is the composition's.
+  string key = 1;
+  // Context is the input context the group's outputs are checked against,
+  // as an output of the composition is.
+  string context = 2;
+  // Sources are the source handles of the paths the group was built from.
+  repeated uint64 sources = 3;
+  // Headends are the group's headend entries. A group with none is
+  // deleted.
+  repeated PluginHeadendEntry headends = 4;
 }
 
 // PluginHeadendEntry is one declared headend encap entry.
@@ -413,6 +443,7 @@ message PluginApplyChunk {
   repeated PluginEvpnForward evpn_forwards = 6;
   repeated PluginBgpAdvertisement bgp_advertisements = 7;
   uint64 desired_revision = 8;
+  repeated PluginGroupReplace group_replaces = 9;
 }
 
 // PluginConfig is the operator's configuration for a plugin instance,

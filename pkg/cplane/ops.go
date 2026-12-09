@@ -53,9 +53,19 @@ type PluginOps struct {
 	// behaviors are the endpoint behavior codepoints the registration
 	// claimed, which bound what an advertisement may carry.
 	behaviors []uint16
-	// groups is what the plugin's composition declarations applied. It is
-	// read and changed under applyMu.
+	// groups is what the plugin's composition and GROUPS declarations
+	// applied. It is read and changed under applyMu.
 	groups groupStore
+	// groupDecl is the GROUPS declarations not applied yet, by key, and
+	// groupEntries and groupBytes what they hold. groupEpoch is whether the
+	// next apply removes the keyed groups the current replay did not
+	// declare, and groupEpochKeys the keys it declared. groupFailure is why
+	// the last apply left some pending. See groups_apply.go. Guarded by mu.
+	groupDecl                map[string]*pendingGroup
+	groupEntries, groupBytes int
+	groupEpoch               bool
+	groupEpochKeys           map[string]bool
+	groupFailure             string
 	// guard bounds which keys this plugin may name, and derives the parts
 	// of an advertisement that are not the plugin's to spell. A nil guard
 	// permits nothing: a plugin whose operator said nothing about where it
@@ -147,6 +157,7 @@ type applyTxn struct {
 	entries []declaredHeadend
 	routes  []AdvertisedRoute
 	sids    []LocalSID
+	groups  []*v1.PluginGroupReplace
 }
 
 // PluginOpsConfig builds a PluginOps.
@@ -298,7 +309,7 @@ func (p *PluginOps) ApplyBegin(kind uint32) (uint64, error) {
 	// The kind is checked against the granted capabilities here because
 	// one apply_begin serves them all: a plugin granted only advertise
 	// would otherwise open a headend transaction through the same door.
-	if p.strictInputs && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
+	if p.strictInputs && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
 		return 0, fmt.Errorf("context input requires composition output")
 	}
 	switch applyKind {
@@ -308,6 +319,13 @@ func (p *PluginOps) ApplyBegin(kind uint32) (uint64, error) {
 		}
 		if !p.caps.Has(wasm.CapHeadend) && !p.caps.Has(wasm.CapMUP) && !p.caps.Has(wasm.CapEVPN) && !p.caps.Has(wasm.CapAdvertise) {
 			return 0, fmt.Errorf("composition requires write capability")
+		}
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS:
+		if !p.strictInputs || p.policy == nil {
+			return 0, fmt.Errorf("groups require explicit input policy")
+		}
+		if !p.caps.Has(wasm.CapHeadend) {
+			return 0, fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapHeadend)
 		}
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4,
 		v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6:
@@ -430,7 +448,8 @@ func transactionEntryLimit(q Quotas, kind v1.PluginApplyKind) int {
 	}
 	var n int
 	switch kind {
-	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6:
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6,
+		v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS:
 		n = quota(q.MaxHeadendEntries)
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE:
 		n = quota(q.MaxAdvertisedRoutes)
@@ -457,10 +476,10 @@ func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 	if !ok {
 		return fmt.Errorf("apply put: no open transaction %d", generation)
 	}
-	declared := len(msg.GetHeadendEntries()) + len(msg.GetAdvertisedRoutes()) + len(msg.GetLocalSids()) + compositionCount(&msg)
-	held := 0
+	declared := len(msg.GetHeadendEntries()) + len(msg.GetAdvertisedRoutes()) + len(msg.GetLocalSids()) + compositionCount(&msg) + groupsCount(msg.GetGroupReplaces())
+	held := groupsCount(txn.groups)
 	if txn.composition != nil {
-		held = compositionCount(txn.composition)
+		held += compositionCount(txn.composition)
 	}
 	if limit := p.entryLimit(txn.kind); len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared > limit {
 		return fmt.Errorf("apply put: transaction %d would hold %d entries, limit %d",
@@ -475,6 +494,11 @@ func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 		return fmt.Errorf("apply put: %w", err)
 	}
 
+	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+		txn.groups = append(txn.groups, msg.GroupReplaces...)
+		txn.bytes += size
+		return nil
+	}
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
 		if txn.composition != nil && msg.DesiredRevision != 0 && msg.DesiredRevision != txn.composition.DesiredRevision {
 			return fmt.Errorf("composition revision changed within transaction")
@@ -525,7 +549,7 @@ func (p *PluginOps) Publish() error {
 		p.mu.Unlock()
 		return fmt.Errorf("plugin registration retired")
 	}
-	if p.published && len(p.staged) == 0 {
+	if p.published && len(p.staged) == 0 && len(p.groupDecl) == 0 && !p.groupEpoch {
 		p.mu.Unlock()
 		return nil
 	}
@@ -553,6 +577,9 @@ func (p *PluginOps) Publish() error {
 			continue
 		}
 		p.dropPending(txn.kind)
+	}
+	if err := p.applyPendingGroups(); err != nil && firstErr == nil {
+		firstErr = err
 	}
 	return firstErr
 }
@@ -628,6 +655,7 @@ func (p *PluginOps) RetryPending() {
 		p.logger.Info("applied a declaration that was held from before the plugin was live",
 			zap.String("kind", kindName(txn.kind)))
 	}
+	p.retryPendingGroups()
 }
 
 // notePendingFailure reports whether this is the first failure of its kind
@@ -654,7 +682,14 @@ func (p *PluginOps) notePendingFailure(kind v1.PluginApplyKind) bool {
 func (p *PluginOps) PendingDeclarations() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.pending)
+	n := len(p.pending)
+	if p.groupsLiveLocked() {
+		n += len(p.groupDecl)
+		if p.groupEpoch {
+			n++
+		}
+	}
+	return n
 }
 
 // ApplyCommit reconciles what the transaction accumulated. This is the
@@ -666,6 +701,15 @@ func (p *PluginOps) PendingDeclarations() int {
 func (p *PluginOps) ApplyCommit(generation uint64) error {
 	p.mu.Lock()
 	txn, ok := p.open[generation]
+	if ok && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+		delete(p.open, generation)
+		err := p.mergeGroupsLocked(txn)
+		p.mu.Unlock()
+		if err != nil {
+			return fmt.Errorf("apply commit: %w", err)
+		}
+		return p.applyPendingGroups()
+	}
 	if ok && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION && (txn.composition == nil || txn.composition.DesiredRevision == 0 || txn.composition.DesiredRevision < p.desiredRevision) {
 		delete(p.open, generation)
 		p.mu.Unlock()
@@ -1094,6 +1138,9 @@ func checkChunkKind(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	if len(msg.GetLocalSids()) > 0 && kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
 		unexpected = append(unexpected, "local SIDs")
 	}
+	if len(msg.GetGroupReplaces()) > 0 && kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+		unexpected = append(unexpected, "group replaces")
+	}
 	if len(unexpected) > 0 {
 		return fmt.Errorf("a %s transaction cannot carry %s", kindName(kind), strings.Join(unexpected, " or "))
 	}
@@ -1111,6 +1158,8 @@ func kindName(kind v1.PluginApplyKind) string {
 		return "advertise"
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
 		return "local_sid"
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS:
+		return "groups"
 	default:
 		return kind.String()
 	}
@@ -1251,6 +1300,7 @@ func (p *PluginOps) BeginInstance() {
 		p.inputReady = false
 		p.inputReplaying = true
 		p.inputFault = ""
+		p.startGroupEpochLocked()
 	}
 }
 
@@ -1269,7 +1319,8 @@ func (p *PluginOps) inputHandoffClean() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.strictInputs && p.inputFault == "" && !p.inputCleanupPending &&
-		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0
+		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0 &&
+		len(p.groupDecl) == 0 && !p.groupEpoch && p.groupFailure == ""
 }
 
 // retire fences saved callbacks and transactions before the owner is handed off.
@@ -1288,6 +1339,8 @@ func (p *PluginOps) retire() {
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	p.pending = nil
+	// The group declarations stay: whether they were all applied decides
+	// whether a successor may keep the outputs (inputHandoffClean).
 }
 
 func (p *PluginOps) pruneOutOfScopeHeadendsLocked() (int, error) {
@@ -1572,6 +1625,10 @@ func (p *PluginOps) Flush() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.compositionValid = false
+	// Nothing declared before the flush may come back after it.
+	p.mu.Lock()
+	p.clearGroupsLocked()
+	p.mu.Unlock()
 	var firstErr error
 	if p.advertise != nil {
 		// Withdraw before removing the data plane behind it: a route left
@@ -1597,6 +1654,7 @@ func (p *PluginOps) Flush() error {
 			firstErr = err
 		}
 	}
+	p.groups.reset()
 	if p.leases != nil {
 		if firstErr != nil {
 			// Something is still installed. The steps above each keep the
