@@ -1,0 +1,606 @@
+package opaquecontroller_test
+
+import (
+	"errors"
+	"net/netip"
+	"strings"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/sdk/go/cplane"
+	"github.com/takehaya/vinbero/sdk/go/cplane/opaquecontroller"
+)
+
+// recordingHost stands in for the daemon: it accepts every declaration and
+// keeps what was sent, per Begin, in the order the client sent it.
+type recordingHost struct {
+	features uint64
+	decls    []declaration
+}
+
+type declaration struct {
+	kind cplane.Kind
+	data []byte
+}
+
+func (h *recordingHost) Begin(kind cplane.Kind) uint64 {
+	h.decls = append(h.decls, declaration{kind: kind})
+	return uint64(len(h.decls))
+}
+
+func (h *recordingHost) Put(id uint64, data []byte) cplane.Status {
+	h.decls[id-1].data = append(h.decls[id-1].data, data...)
+	return cplane.StatusOK
+}
+func (*recordingHost) Commit(uint64) cplane.Status { return cplane.StatusOK }
+func (*recordingHost) Abort(uint64)                {}
+func (h *recordingHost) Features() uint64          { return h.features }
+
+// declared decodes every declaration of kind, in order, as the daemon would.
+func (h *recordingHost) declared(t *testing.T, kind cplane.Kind) []*v1.PluginApplyChunk {
+	t.Helper()
+	var out []*v1.PluginApplyChunk
+	for _, d := range h.decls {
+		if d.kind != kind {
+			continue
+		}
+		var chunk v1.PluginApplyChunk
+		if err := proto.Unmarshal(d.data, &chunk); err != nil {
+			t.Fatalf("declaration of kind %d is not a PluginApplyChunk: %v", kind, err)
+		}
+		out = append(out, &chunk)
+	}
+	return out
+}
+
+type logLine struct {
+	level cplane.LogLevel
+	msg   string
+}
+
+type logRecorder struct{ lines []logLine }
+
+func (l *logRecorder) log(level cplane.LogLevel, msg string) {
+	l.lines = append(l.lines, logLine{level, msg})
+}
+
+func (l *logRecorder) has(level cplane.LogLevel, prefix string) bool {
+	for _, line := range l.lines {
+		if line.level == level && strings.HasPrefix(line.msg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+const allFeatures = cplane.FeatureHeadendVRF | cplane.FeatureLocalSIDArgument | cplane.FeatureOpaqueFamilies
+
+var senderGrants = cplane.Grants{
+	Capabilities:   []string{cplane.CapabilityLocalSID, cplane.CapabilityAdvertise},
+	OpaqueFamilies: []string{"slice_session_v4"},
+}
+
+const senderConfig = `{"behavior":65360,"locator":"main","vrf":"vpn-a","endpoint_slot":40,"argument_len":32,
+	"next_hop":"2001:db8::1","sessions":[
+	{"prefix":"10.200.1.0/24","qfi":5,"session_arg":286335522},
+	{"prefix":"10.200.2.9/24","qfi":9,"session_arg":1}]}`
+
+func newController(t *testing.T, config string, grants cplane.Grants, host *recordingHost) (*opaquecontroller.Controller, *logRecorder) {
+	t.Helper()
+	logs := &logRecorder{}
+	c, err := opaquecontroller.New([]byte(config), grants, &cplane.Client{Host: host}, logs.log)
+	if err != nil {
+		t.Fatalf("New(%s): %v", config, err)
+	}
+	return c, logs
+}
+
+func localSIDEvent(name, sid string) cplane.Event {
+	return cplane.Event{Kind: cplane.EventLocalSID, LocalSID: cplane.LocalSIDAllocated{Name: name, SID: sid, Locator: "main"}}
+}
+
+func TestNewDeclaresParameterizedLocalSID(t *testing.T) {
+	tests := []struct {
+		name   string
+		config string
+		grants cplane.Grants
+		want   []*v1.PluginLocalSid
+	}{
+		{"sender", senderConfig, senderGrants,
+			[]*v1.PluginLocalSid{{Name: "slice-session", Locator: "main", Slot: 40, ArgumentLen: 32}}},
+		{"named SID", `{"locator":"main","endpoint_slot":40,"local_sid_name":"gold","sessions":[{"prefix":"10.0.0.0/8"}]}`, senderGrants,
+			[]*v1.PluginLocalSid{{Name: "gold", Locator: "main", Slot: 40}}},
+		{"locator and slot from single grants", `{"sessions":[{"prefix":"10.0.0.0/8"}]}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Locators = []string{"main"}; g.EndpointSlots = []uint32{41} }),
+			[]*v1.PluginLocalSid{{Name: "slice-session", Locator: "main", Slot: 41}}},
+		{"no sessions to originate", `{"locator":"main","endpoint_slot":40}`, senderGrants, nil},
+		{"no locator and several granted", `{"endpoint_slot":40,"sessions":[{"prefix":"10.0.0.0/8"}]}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Locators = []string{"main", "backup"} }), nil},
+		{"no endpoint slot and several granted", `{"locator":"main","sessions":[{"prefix":"10.0.0.0/8"}]}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.EndpointSlots = []uint32{40, 41} }), nil},
+		{"local_sid not granted", senderConfig,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityAdvertise} }), nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &recordingHost{features: allFeatures}
+			newController(t, tc.config, tc.grants, host)
+			decls := host.declared(t, cplane.LocalSIDs)
+			if tc.want == nil {
+				if len(host.decls) != 0 {
+					t.Fatalf("New declared %d sets, want none", len(host.decls))
+				}
+				return
+			}
+			if len(host.decls) != 1 || len(decls) != 1 {
+				t.Fatalf("New made %d declarations (%d local SID sets), want one local SID set", len(host.decls), len(decls))
+			}
+			if !protoSliceEqual(decls[0].LocalSids, tc.want) {
+				t.Errorf("declared local SIDs %v, want %v", decls[0].LocalSids, tc.want)
+			}
+		})
+	}
+}
+
+func withGrants(g cplane.Grants, f func(*cplane.Grants)) cplane.Grants {
+	f(&g)
+	return g
+}
+
+func protoSliceEqual[M proto.Message](got, want []M) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if !proto.Equal(got[i], want[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestNewRejects(t *testing.T) {
+	tests := []struct {
+		name     string
+		config   string
+		grants   cplane.Grants
+		features uint64
+		wantErr  string
+		wantIs   error
+	}{
+		{"malformed JSON", `{"family":`, senderGrants, allFeatures, "opaquecontroller: parse config: ", nil},
+		{"wrong JSON type", `{"endpoint_slot":"forty"}`, senderGrants, allFeatures, "opaquecontroller: parse config: ", nil},
+		{"no family configured or granted", `{}`, cplane.Grants{}, allFeatures, "opaquecontroller: family is required", nil},
+		{"several opaque families granted", `{}`, cplane.Grants{OpaqueFamilies: []string{"a_safi", "b_safi"}}, allFeatures,
+			"opaquecontroller: family is required", nil},
+		{"IPv6 session prefix", `{"sessions":[{"prefix":"2001:db8::/64"}]}`, senderGrants, allFeatures,
+			`opaquecontroller: session prefix "2001:db8::/64": invalid IPv4 CIDR`, nil},
+		{"session prefix without length", `{"sessions":[{"prefix":"10.0.0.1"}]}`, senderGrants, allFeatures,
+			`opaquecontroller: session prefix "10.0.0.1": invalid IPv4 CIDR`, nil},
+		{"IPv6 receive prefix", `{"receive_prefixes":["10.0.0.0/8","2001:db8::/32"]}`, senderGrants, allFeatures,
+			`opaquecontroller: receive prefix "2001:db8::/32": invalid IPv4 CIDR`, nil},
+		{"host without parameterized local SIDs", senderConfig, senderGrants, cplane.FeatureOpaqueFamilies,
+			"opaquecontroller: declare local sid: ", cplane.ErrNoLocalSIDArgument},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &recordingHost{features: tc.features}
+			c, err := opaquecontroller.New([]byte(tc.config), tc.grants, &cplane.Client{Host: host}, nil)
+			if err == nil || !strings.HasPrefix(err.Error(), tc.wantErr) {
+				t.Fatalf("New(%s) = (%v, %v), want error starting %q", tc.config, c, err, tc.wantErr)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Errorf("error %v does not wrap %v", err, tc.wantIs)
+			}
+			if c != nil {
+				t.Error("New returned a controller alongside the error")
+			}
+			if len(host.decls) != 0 {
+				t.Errorf("a rejected configuration declared %d sets", len(host.decls))
+			}
+		})
+	}
+}
+
+// The plugin advertises one opaque route per configured session once the host
+// has allocated its SID, and again only when that SID changes.
+func TestAdvertiseFollowsLocalSID(t *testing.T) {
+	host := &recordingHost{features: allFeatures}
+	c, logs := newController(t, senderConfig, senderGrants, host)
+
+	c.Update([]cplane.Event{localSIDEvent("another-plugin-sid", "fd00:1:1:99::")})
+	if got := host.declared(t, cplane.Advertise); len(got) != 0 {
+		t.Fatalf("advertised on another SID's allocation: %v", got)
+	}
+
+	c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:40::")})
+	want := func(sid string) []*v1.PluginAdvertisedRoute {
+		return []*v1.PluginAdvertisedRoute{
+			{Family: "slice_session_v4", Vrf: "vpn-a", Srv6Sid: sid, EndpointBehavior: 0xff50, NextHop: "2001:db8::1",
+				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 24, 10, 200, 1, 0, 5, 0x11, 0x11, 0x22, 0x22}},
+			{Family: "slice_session_v4", Vrf: "vpn-a", Srv6Sid: sid, EndpointBehavior: 0xff50, NextHop: "2001:db8::1",
+				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 24, 10, 200, 2, 0, 9, 0, 0, 0, 1}},
+		}
+	}
+	adv := host.declared(t, cplane.Advertise)
+	if len(adv) != 1 || !protoSliceEqual(adv[0].AdvertisedRoutes, want("fd00:1:1:40::")) {
+		t.Fatalf("advertised %v, want %v", adv, want("fd00:1:1:40::"))
+	}
+
+	c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:40::")})
+	c.Tick(1)
+	if got := host.declared(t, cplane.Advertise); len(got) != 1 {
+		t.Fatalf("re-advertised %d times for an unchanged SID", len(got)-1)
+	}
+
+	c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:41::")})
+	adv = host.declared(t, cplane.Advertise)
+	if len(adv) != 2 || !protoSliceEqual(adv[1].AdvertisedRoutes, want("fd00:1:1:41::")) {
+		t.Fatalf("after the SID moved, advertised %v, want %v", adv, want("fd00:1:1:41::"))
+	}
+	if len(logs.lines) != 0 {
+		t.Errorf("unexpected logs: %v", logs.lines)
+	}
+}
+
+func TestAdvertiseDefaultsAndGating(t *testing.T) {
+	sessions := `"sessions":[{"prefix":"10.9.0.0/16","qfi":1,"session_arg":2}]`
+	tests := []struct {
+		name       string
+		config     string
+		grants     cplane.Grants
+		features   uint64
+		wantRoutes []*v1.PluginAdvertisedRoute
+		wantLog    string
+	}{
+		{"family, behavior and VRF from single grants", `{` + sessions + `}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Behaviors = []uint32{0xff51}; g.VRFs = []string{"vpn-z"} }), allFeatures,
+			[]*v1.PluginAdvertisedRoute{{Family: "slice_session_v4", Vrf: "vpn-z", Srv6Sid: "fd00::40", EndpointBehavior: 0xff51,
+				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
+		{"family from the delivered families when no opaque family is granted", `{` + sessions + `}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.OpaqueFamilies = nil; g.Families = []string{"other_safi"} }), allFeatures,
+			[]*v1.PluginAdvertisedRoute{{Family: "other_safi", Srv6Sid: "fd00::40",
+				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
+		{"opaque family grant wins over the delivered families", `{` + sessions + `}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Families = []string{"other_safi"} }), allFeatures,
+			[]*v1.PluginAdvertisedRoute{{Family: "slice_session_v4", Srv6Sid: "fd00::40",
+				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
+		{"configured values win over grants", `{"family":"mine","behavior":7,"vrf":"vpn-c",` + sessions + `}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Behaviors = []uint32{0xff51}; g.VRFs = []string{"vpn-z"} }), allFeatures,
+			[]*v1.PluginAdvertisedRoute{{Family: "mine", Vrf: "vpn-c", Srv6Sid: "fd00::40", EndpointBehavior: 7,
+				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
+		{"advertise not granted", `{` + sessions + `}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityHeadend} }), allFeatures, nil, ""},
+		{"host without opaque families", `{` + sessions + `}`, senderGrants, 0, nil,
+			"opaquecontroller advertise: " + cplane.ErrNoOpaqueFamilies.Error()},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &recordingHost{features: tc.features}
+			c, logs := newController(t, tc.config, tc.grants, host)
+			c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00::40")})
+			adv := host.declared(t, cplane.Advertise)
+			if tc.wantRoutes == nil {
+				if len(adv) != 0 {
+					t.Fatalf("advertised %v, want nothing", adv)
+				}
+			} else if len(adv) != 1 || !protoSliceEqual(adv[0].AdvertisedRoutes, tc.wantRoutes) {
+				t.Fatalf("advertised %v, want %v", adv, tc.wantRoutes)
+			}
+			if tc.wantLog != "" && !logs.has(cplane.LogWarn, tc.wantLog) {
+				t.Errorf("logs %v, want a warning %q", logs.lines, tc.wantLog)
+			}
+		})
+	}
+}
+
+var receiverGrants = cplane.Grants{
+	Capabilities:   []string{cplane.CapabilityHeadend},
+	OpaqueFamilies: []string{"slice_session_v4"},
+}
+
+const receiverConfig = `{"behavior":65360,"receive_prefixes":["10.200.0.0/16"],"receive_vrf":"vpn-b","headend_src_addr":"2001:db8::10"}`
+
+// uSIDArg is a 32/16/16 locator and function with a 32-bit argument field.
+var uSIDArg = cplane.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 32}
+
+// sessionRoute is a received slice_session_v4 path as the host delivers it:
+// the peer's RD stamped into the NLRI and the RouteKey framed by the daemon.
+func sessionRoute(t *testing.T, prefix string, arg uint32, peer, sid string, st cplane.SIDStructure) cplane.Route {
+	t.Helper()
+	nlri, err := opaquecontroller.EncodeSliceSessionNLRI(opaquecontroller.SliceSessionNLRI{
+		Prefix: netip.MustParsePrefix(prefix), QFI: 5, SessionArg: arg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(nlri[2:10], []byte{0, 0, 0xfd, 0xe8, 0, 0, 0, 1})
+	key, err := bgp.FrameOpaqueBytes(sliceSessionSpec, nlri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cplane.Route{
+		Family: "slice_session_v4", Peer: peer, EndpointBehavior: 0xff50,
+		SRv6SID: sid, SIDStructure: st, OpaqueNLRI: nlri, OpaqueRouteKey: key,
+	}
+}
+
+func routeEvent(r cplane.Route) cplane.Event { return cplane.Event{Kind: cplane.EventRoute, Route: r} }
+
+func replayEvent(kind cplane.EventKind) cplane.Event {
+	return cplane.Event{Kind: kind, ReplaySource: cplane.BGPSource}
+}
+
+func headendSets(t *testing.T, host *recordingHost) [][]*v1.PluginHeadendEntry {
+	t.Helper()
+	var out [][]*v1.PluginHeadendEntry
+	for _, chunk := range host.declared(t, cplane.HeadendV4) {
+		out = append(out, chunk.HeadendEntries)
+	}
+	return out
+}
+
+func entry(prefix, segment string) *v1.PluginHeadendEntry {
+	return &v1.PluginHeadendEntry{TriggerPrefix: prefix, Segments: []string{segment}, SrcAddr: "2001:db8::10", Vrf: "vpn-b"}
+}
+
+// Received sessions become headend_v4 entries steering the session prefix
+// onto the advertised SID with the session argument written after LOC:FUNC
+// (RFC 8986 §3.1), but only once the BGP replay has finished.
+func TestHeadendFromReceivedSessions(t *testing.T) {
+	host := &recordingHost{features: allFeatures}
+	c, logs := newController(t, receiverConfig, receiverGrants, host)
+	if len(host.decls) != 0 {
+		t.Fatalf("a receiver declared %d sets at start", len(host.decls))
+	}
+
+	c.Update([]cplane.Event{
+		replayEvent(cplane.EventStartOfReplay),
+		routeEvent(sessionRoute(t, "10.200.2.0/24", 0xaaaabbbb, "fd00::2", "fd00:2:2:2::", uSIDArg)),
+		routeEvent(sessionRoute(t, "10.200.1.0/24", 0x11112222, "fd00::1", "fd00:1:1:1::", uSIDArg)),
+	})
+	if got := headendSets(t, host); len(got) != 0 {
+		t.Fatalf("declared headends before the replay finished: %v", got)
+	}
+
+	c.Update([]cplane.Event{replayEvent(cplane.EventEndOfReplay)})
+	want := []*v1.PluginHeadendEntry{
+		entry("10.200.1.0/24", "fd00:1:1:1:1111:2222::"),
+		entry("10.200.2.0/24", "fd00:2:2:2:aaaa:bbbb::"),
+	}
+	sets := headendSets(t, host)
+	if len(sets) != 1 || !protoSliceEqual(sets[0], want) {
+		t.Fatalf("headend sets %v, want one set %v", sets, want)
+	}
+
+	// A new session argument for the same session key replaces the entry.
+	c.Update([]cplane.Event{routeEvent(sessionRoute(t, "10.200.1.0/24", 0x0000cafe, "fd00::1", "fd00:1:1:1::", uSIDArg))})
+	want[0] = entry("10.200.1.0/24", "fd00:1:1:1:0:cafe::")
+	if sets = headendSets(t, host); len(sets) != 2 || !protoSliceEqual(sets[1], want) {
+		t.Fatalf("after the argument changed, last set %v, want %v", sets[len(sets)-1], want)
+	}
+
+	// A withdrawal removes the entry; withdrawing an unknown path changes nothing.
+	gone := sessionRoute(t, "10.200.2.0/24", 0, "fd00::2", "", cplane.SIDStructure{})
+	gone.Withdraw = true
+	c.Update([]cplane.Event{routeEvent(gone)})
+	if sets = headendSets(t, host); len(sets) != 3 || !protoSliceEqual(sets[2], want[:1]) {
+		t.Fatalf("after the withdrawal, last set %v, want %v", sets[len(sets)-1], want[:1])
+	}
+	c.Update([]cplane.Event{routeEvent(gone)})
+	if sets = headendSets(t, host); len(sets) != 3 {
+		t.Fatalf("withdrawing an unknown path re-declared the headends (%d sets)", len(sets))
+	}
+
+	// A new replay starts from nothing and declares only when it ends.
+	c.Update([]cplane.Event{
+		replayEvent(cplane.EventStartOfReplay),
+		routeEvent(sessionRoute(t, "10.200.3.0/24", 1, "fd00::3", "fd00:3:3:3::", uSIDArg)),
+	})
+	if sets = headendSets(t, host); len(sets) != 3 {
+		t.Fatalf("declared during a replay (%d sets)", len(sets))
+	}
+	c.Update([]cplane.Event{replayEvent(cplane.EventEndOfReplay)})
+	want = []*v1.PluginHeadendEntry{entry("10.200.3.0/24", "fd00:3:3:3:0:1::")}
+	if sets = headendSets(t, host); len(sets) != 4 || !protoSliceEqual(sets[3], want) {
+		t.Fatalf("after the second replay, sets %v, want last %v", sets, want)
+	}
+	if len(logs.lines) != 0 {
+		t.Errorf("unexpected logs: %v", logs.lines)
+	}
+}
+
+func TestHeadendSelection(t *testing.T) {
+	tests := []struct {
+		name    string
+		config  string
+		grants  cplane.Grants
+		route   func(*testing.T) cplane.Route
+		want    []*v1.PluginHeadendEntry
+		wantLog string
+	}{
+		{"argument written into a 48-bit argument field", receiverConfig, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				return sessionRoute(t, "10.200.1.0/24", 0xaaaabbbb, "fd00::1", "fc00:0:0:1:2::",
+					cplane.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 48})
+			}, []*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fc00::1:2:aaaa:bbbb:0")}, ""},
+		{"SID without an argument field is used as is", receiverConfig, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				return sessionRoute(t, "10.200.1.0/24", 0xaaaabbbb, "fd00::1", "fd00:1:1:1::",
+					cplane.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16})
+			}, []*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1::")}, ""},
+		{"argument field too narrow for the session argument", receiverConfig, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				return sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::",
+					cplane.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 16})
+			}, nil, "opaquecontroller WithSIDArgument: "},
+		{"another opaque family", receiverConfig, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				r := sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)
+				r.Family = "other_safi"
+				return r
+			}, nil, ""},
+		{"another endpoint behavior", receiverConfig, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				r := sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)
+				r.EndpointBehavior = 0xff51
+				return r
+			}, nil, ""},
+		{"any behavior when none is configured or granted",
+			`{"receive_prefixes":["10.200.0.0/16"],"receive_vrf":"vpn-b","headend_src_addr":"2001:db8::10"}`, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				r := sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)
+				r.EndpointBehavior = 0xff51
+				return r
+			}, []*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")}, ""},
+		{"session outside the receive prefixes", receiverConfig, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				return sessionRoute(t, "10.201.0.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)
+			}, nil, ""},
+		{"session wider than the receive prefix", receiverConfig, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				return sessionRoute(t, "10.200.0.0/15", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)
+			}, nil, ""},
+		{"session equal to the receive prefix", receiverConfig, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				return sessionRoute(t, "10.200.0.0/16", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)
+			}, []*v1.PluginHeadendEntry{entry("10.200.0.0/16", "fd00:1:1:1:0:1::")}, ""},
+		{"receive prefixes default to the granted IPv4 headend prefixes",
+			`{"behavior":65360,"receive_vrf":"vpn-b","headend_src_addr":"2001:db8::10"}`,
+			withGrants(receiverGrants, func(g *cplane.Grants) {
+				g.HeadendPrefixes = []netip.Prefix{netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("10.200.1.0/24")}
+			}),
+			func(t *testing.T) cplane.Route {
+				return sessionRoute(t, "10.200.1.128/25", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)
+			}, []*v1.PluginHeadendEntry{entry("10.200.1.128/25", "fd00:1:1:1:0:1::")}, ""},
+		{"malformed NLRI", receiverConfig, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				r := sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)
+				r.OpaqueNLRI = r.OpaqueNLRI[:19]
+				return r
+			}, nil, ""},
+		{"SID that is not IPv6", receiverConfig, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				return sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "192.0.2.1",
+					cplane.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16})
+			}, nil, ""},
+		{"SID that does not parse", receiverConfig, receiverGrants,
+			func(t *testing.T) cplane.Route {
+				return sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00::1::2", uSIDArg)
+			}, nil, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &recordingHost{features: allFeatures}
+			c, logs := newController(t, tc.config, tc.grants, host)
+			c.Update([]cplane.Event{routeEvent(tc.route(t)), replayEvent(cplane.EventEndOfReplay)})
+			sets := headendSets(t, host)
+			if len(sets) != 1 {
+				t.Fatalf("declared %d headend sets, want 1", len(sets))
+			}
+			if !protoSliceEqual(sets[0], tc.want) {
+				t.Errorf("headends %v, want %v", sets[0], tc.want)
+			}
+			if tc.wantLog != "" && !logs.has(cplane.LogWarn, tc.wantLog) {
+				t.Errorf("logs %v, want a warning %q", logs.lines, tc.wantLog)
+			}
+		})
+	}
+}
+
+// Two peers announcing the same session yield one entry per trigger prefix.
+func TestHeadendOneEntryPerTriggerPrefix(t *testing.T) {
+	host := &recordingHost{features: allFeatures}
+	c, _ := newController(t, receiverConfig, receiverGrants, host)
+	c.Update([]cplane.Event{
+		routeEvent(sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)),
+		routeEvent(sessionRoute(t, "10.200.1.0/24", 1, "fd00::2", "fd00:2:2:2::", uSIDArg)),
+		replayEvent(cplane.EventEndOfReplay),
+	})
+	sets := headendSets(t, host)
+	if len(sets) != 1 || len(sets[0]) != 1 || sets[0][0].TriggerPrefix != "10.200.1.0/24" {
+		t.Fatalf("headend sets %v, want one entry for 10.200.1.0/24", sets)
+	}
+	if seg := sets[0][0].Segments; len(seg) != 1 || (seg[0] != "fd00:1:1:1:0:1::" && seg[0] != "fd00:2:2:2:0:1::") {
+		t.Errorf("segments %v, want one peer's SID with the argument", seg)
+	}
+}
+
+func TestHeadendGating(t *testing.T) {
+	route := func(t *testing.T) cplane.Event {
+		return routeEvent(sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg))
+	}
+	t.Run("headend not granted", func(t *testing.T) {
+		host := &recordingHost{features: allFeatures}
+		c, _ := newController(t, receiverConfig,
+			withGrants(receiverGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityAdvertise} }), host)
+		c.Update([]cplane.Event{route(t), replayEvent(cplane.EventEndOfReplay)})
+		if len(host.decls) != 0 {
+			t.Fatalf("declared %d sets without the headend capability", len(host.decls))
+		}
+	})
+	t.Run("no IPv4 receive scope", func(t *testing.T) {
+		host := &recordingHost{features: allFeatures}
+		c, _ := newController(t, `{"behavior":65360}`,
+			withGrants(receiverGrants, func(g *cplane.Grants) { g.HeadendPrefixes = []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")} }), host)
+		c.Update([]cplane.Event{route(t), replayEvent(cplane.EventEndOfReplay)})
+		if len(host.decls) != 0 {
+			t.Fatalf("declared %d sets with no IPv4 prefix to receive", len(host.decls))
+		}
+	})
+	t.Run("end of a non-BGP replay", func(t *testing.T) {
+		host := &recordingHost{features: allFeatures}
+		c, _ := newController(t, receiverConfig, receiverGrants, host)
+		c.Update([]cplane.Event{route(t), {Kind: cplane.EventEndOfReplay, ReplaySource: "fdb"}})
+		if len(host.decls) != 0 {
+			t.Fatalf("declared %d sets before the BGP replay finished", len(host.decls))
+		}
+	})
+	t.Run("host without headend VRFs", func(t *testing.T) {
+		host := &recordingHost{features: cplane.FeatureOpaqueFamilies}
+		c, logs := newController(t, receiverConfig, receiverGrants, host)
+		c.Update([]cplane.Event{route(t), replayEvent(cplane.EventEndOfReplay)})
+		if len(host.decls) != 0 {
+			t.Fatalf("declared %d sets into the global VRF", len(host.decls))
+		}
+		if !logs.has(cplane.LogWarn, "opaquecontroller headend_v4: "+cplane.ErrNoHeadendVRF.Error()) {
+			t.Errorf("logs %v, want the headend VRF warning", logs.lines)
+		}
+	})
+}
+
+// AdvertisedRoute requires a SID the host allocated, so an allocation event
+// that clears the SID must not produce an advertisement without one.
+func TestAdvertiseNeverWithoutSID(t *testing.T) {
+	host := &recordingHost{features: allFeatures}
+	c, _ := newController(t, senderConfig, senderGrants, host)
+	c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:40::")})
+	c.Update([]cplane.Event{localSIDEvent("slice-session", "")})
+	adv := host.declared(t, cplane.Advertise)
+	if len(adv) != 1 {
+		t.Fatalf("declared %d advertisement sets, want only the one for the allocated SID", len(adv))
+	}
+	for _, r := range adv[0].AdvertisedRoutes {
+		if r.Srv6Sid == "" {
+			t.Errorf("advertised %v without a SID", r)
+		}
+	}
+}
+
+// A nil log function is allowed: warnings are then dropped.
+func TestNilLogFunction(t *testing.T) {
+	host := &recordingHost{features: cplane.FeatureOpaqueFamilies}
+	c, err := opaquecontroller.New([]byte(receiverConfig), receiverGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Update([]cplane.Event{
+		routeEvent(sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)),
+		replayEvent(cplane.EventEndOfReplay),
+	})
+	if len(host.decls) != 0 {
+		t.Fatalf("declared %d sets into the global VRF", len(host.decls))
+	}
+}
