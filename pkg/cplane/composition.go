@@ -406,8 +406,17 @@ func (p *PluginOps) applyComposedHeadends(d compositionDesired) error {
 			}
 		}
 	}
-	_, err = p.headend.ApplySets(p.owner, sets[0], sets[1], p.quotas.MaxHeadendEntries)
-	return err
+	txn, err := p.groups.begin([]groupReplace{{v4: sets[0], v6: sets[1]}})
+	if err != nil {
+		return err
+	}
+	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, p.quotas.MaxHeadendEntries, txn.full)
+	if err != nil {
+		p.groups.stamp = 0
+		return err
+	}
+	txn.commit(stamp)
+	return nil
 }
 
 // applyComposition orders dependents before their forwarding changes. Failure

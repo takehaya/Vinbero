@@ -53,6 +53,9 @@ type PluginOps struct {
 	// behaviors are the endpoint behavior codepoints the registration
 	// claimed, which bound what an advertisement may carry.
 	behaviors []uint16
+	// groups is what the plugin's composition declarations applied. It is
+	// read and changed under applyMu.
+	groups groupStore
 	// guard bounds which keys this plugin may name, and derives the parts
 	// of an advertisement that are not the plugin's to spell. A nil guard
 	// permits nothing: a plugin whose operator said nothing about where it
