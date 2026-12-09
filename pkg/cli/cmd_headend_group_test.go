@@ -61,3 +61,31 @@ func TestHeadendGroupGet(t *testing.T) {
 		{name: "past 32 bits", args: []string{"headend-group", "get", "4294967296"}, wantErr: `group id "4294967296"`},
 	})
 }
+
+// The server reports a missing group as NotFound, so a reply that carries no
+// group is a protocol violation. Both output modes must fail the command
+// instead of panicking on the nil entry or printing null.
+func TestHeadendGroupGetFailsOnMissingGroup(t *testing.T) {
+	get := &rpc[v1.HeadendGroupGetRequest, v1.HeadendGroupGetResponse]{
+		procedure: vinberov1connect.HeadendGroupServiceHeadendGroupGetProcedure,
+		resp:      &v1.HeadendGroupGetResponse{},
+	}
+	run := vinberoCLI(t, get)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "text", args: []string{"headend-group", "get", "7"}},
+		{name: "json", args: []string{"--json", "headend-group", "get", "7"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, _, err := run(tc.args...)
+			if err == nil || !strings.Contains(err.Error(), "server returned no group") {
+				t.Fatalf("%v: err = %v, want one containing %q", tc.args, err, "server returned no group")
+			}
+			if out != "" {
+				t.Errorf("%v printed %q, want nothing", tc.args, out)
+			}
+		})
+	}
+}
