@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 
@@ -746,6 +747,37 @@ func TestLocalSIDSweepsLeftoversFromAPreviousRun(t *testing.T) {
 	}
 	if _, ok := sids.entryFor(got[0].SID.String() + "/128"); !ok {
 		t.Error("the newly declared SID was not installed")
+	}
+}
+
+// The daemon keeps the function of every installed SID from new
+// allocations at start, so the sweep that deletes a previous run's leftover
+// gives the function back -- but only after the delete succeeded, and never
+// for an address a live SID still holds at another prefix length.
+func TestLocalSIDSweepReleasesLeftoverFunctions(t *testing.T) {
+	alloc := &fakeAllocator{}
+	sids := newFakeSIDOps()
+	set := NewLocalSIDSet(alloc, sids, nil, nil)
+	for _, p := range []string{"fd00:9::1/128", "fd00:9::3/128"} {
+		if err := sids.CreateSidFunction(p, &bpf.SidFunctionEntry{Action: 33}, nil, ownerA); err != nil {
+			t.Fatalf("seed %s: %v", p, err)
+		}
+	}
+	sids.delFailOn = "fd00:9::3/128"
+	if _, _, err := set.Apply(ownerA, []LocalSID{{Name: "svc-a", Locator: "main", Slot: 33}}, unlimited); err == nil {
+		t.Fatal("the sweep's failed delete was not reported")
+	}
+	if !slices.Equal(alloc.released, []netip.Addr{netip.MustParseAddr("fd00:9::1")}) {
+		t.Fatalf("released %v, want only fd00:9::1 (fd00:9::3 was not deleted)", alloc.released)
+	}
+
+	// An address a live SID holds is never released, whatever prefix the
+	// swept entry had.
+	alloc.released = nil
+	set.releaseSweptAddress("fd00:1::1/128", map[netip.Addr]struct{}{netip.MustParseAddr("fd00:1::1"): {}})
+	set.releaseSweptAddress("fd00:9::5/128", map[netip.Addr]struct{}{netip.MustParseAddr("fd00:1::1"): {}})
+	if !slices.Equal(alloc.released, []netip.Addr{netip.MustParseAddr("fd00:9::5")}) {
+		t.Fatalf("released %v, want only fd00:9::5", alloc.released)
 	}
 }
 

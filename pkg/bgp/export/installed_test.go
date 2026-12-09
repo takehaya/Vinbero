@@ -1,0 +1,214 @@
+package export
+
+import (
+	"errors"
+	"net/netip"
+	"slices"
+	"testing"
+
+	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
+)
+
+// installedFake is the pinned sid_function_map an earlier run left, with
+// owners, and the failures the start-time marking has to survive.
+type installedFake struct {
+	owners    map[string]bpf.OwnerTag
+	listErr   error
+	ownerErr  map[string]error
+	deleteErr map[string]error
+	deleted   []string
+}
+
+func newInstalledFake() *installedFake {
+	return &installedFake{owners: map[string]bpf.OwnerTag{}, ownerErr: map[string]error{}, deleteErr: map[string]error{}}
+}
+
+func (f *installedFake) ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	out := make(map[string]*bpf.SidFunctionEntry, len(f.owners))
+	for p := range f.owners {
+		out[p] = &bpf.SidFunctionEntry{Action: endpointActionDT4}
+	}
+	return out, nil
+}
+
+func (f *installedFake) GetSidFunctionOwner(p string) (bpf.OwnerTag, bool, error) {
+	if err := f.ownerErr[p]; err != nil {
+		return "", false, err
+	}
+	o, ok := f.owners[p]
+	return o, ok, nil
+}
+
+func (f *installedFake) DeleteSidFunction(p string, _ bpf.OwnerTag) error {
+	if err := f.deleteErr[p]; err != nil {
+		return err
+	}
+	f.deleted = append(f.deleted, p)
+	delete(f.owners, p)
+	return nil
+}
+
+// installedLocators is LOC1 (fd00:1:1::/48, auto functions from 0x10).
+func installedLocators(t *testing.T) *locator.Manager {
+	t.Helper()
+	m := locator.NewManager()
+	if err := m.Add(&locator.Locator{
+		Name: "LOC1", Prefix: netip.MustParsePrefix("fd00:1:1::/48"),
+		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func free(t *testing.T, m *locator.Manager, fn uint32) bool {
+	t.Helper()
+	sid, _, err := m.AllocateSID("LOC1", &fn)
+	if err != nil {
+		return false
+	}
+	m.ReleaseSID(sid)
+	return true
+}
+
+// Rows 3-7 and 11 of the failure table: what gets marked, what is skipped,
+// what a failure leaves, and that an owner's delete path can release a
+// marked function.
+func TestMarkInstalledSIDs(t *testing.T) {
+	f := newInstalledFake()
+	f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin                // stale exporter SID
+	f.owners["fd00:1:1:11::/128"] = bpf.OwnerRPC                    // operator SID
+	f.owners["fd00:1:1:12::/128"] = bpf.OwnerPluginBundle("plugin") // plugin leftover
+	f.owners["fd00:1:1:13::/128"] = bpf.OwnerBuiltin                // owner unreadable
+	f.owners["fd00:1:1:14::/128"] = bpf.OwnerBuiltin                // already reserved
+	f.owners["fd00:9::1/128"] = bpf.OwnerRPC                        // outside every locator
+	f.owners["fd00:1:1:15::/64"] = bpf.OwnerPluginBundle("plugin")  // a /64 SID
+	f.ownerErr["fd00:1:1:13::/128"] = errors.New("owner map unreadable")
+	m := installedLocators(t)
+	held := uint32(0x14)
+	if _, _, err := m.AllocateSID("LOC1", &held); err != nil {
+		t.Fatal(err)
+	}
+
+	s := MarkInstalledSIDs(f, m, zap.NewNop())
+	for _, fn := range []uint32{0x10, 0x11, 0x12, 0x13, 0x15} {
+		if free(t, m, fn) {
+			t.Errorf("function %#x of an installed SID is free", fn)
+		}
+	}
+	got, _, err := m.AllocateSID("LOC1", nil)
+	if err != nil || got != netip.MustParseAddr("fd00:1:1:16::") {
+		t.Fatalf("auto allocation = %s, %v; want the first function no installed SID uses (0x16)", got, err)
+	}
+	if !slices.Equal(stale(s), []string{"fd00:1:1:10::"}) {
+		t.Fatalf("stale exporter SIDs %v, want only fd00:1:1:10:: (the unreadable one stays in use, the reserved one is its holder's)", stale(s))
+	}
+	// An operator's sid delete releases through the binding marking recorded.
+	m.ReleaseSID(netip.MustParseAddr("fd00:1:1:11::"))
+	if !free(t, m, 0x11) {
+		t.Error("the operator SID's function was not released by its delete path")
+	}
+	// The holder of a function reserved before marking keeps it.
+	m.ReleaseSID(netip.MustParseAddr("fd00:1:1:14::"))
+	if !free(t, m, 0x14) {
+		t.Error("marking took over a function another holder had reserved")
+	}
+}
+
+func stale(s *InstalledSIDs) []string {
+	var out []string
+	for sid := range s.stale {
+		out = append(out, sid.String())
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Row 3: a map that cannot be listed marks nothing; allocation goes on as
+// before.
+func TestMarkInstalledSIDsListFailure(t *testing.T) {
+	f := newInstalledFake()
+	f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin
+	f.listErr = errors.New("map unreadable")
+	m := installedLocators(t)
+	s := MarkInstalledSIDs(f, m, zap.NewNop())
+	if !free(t, m, 0x10) || len(s.stale) != 0 || s.SweepStale() != 0 {
+		t.Fatal("a failed listing marked or swept something")
+	}
+}
+
+// Rows 8-12: the stale exporter SIDs are deleted and released, entry first;
+// a failed delete keeps the function in use and is tried again; a stop
+// before the sweep marks them again at the next start.
+func TestSweepStaleExporterSIDs(t *testing.T) {
+	f := newInstalledFake()
+	f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin
+	f.owners["fd00:1:1:11::/128"] = bpf.OwnerBuiltin
+	f.deleteErr["fd00:1:1:11::/128"] = errors.New("map busy")
+	m := installedLocators(t)
+	s := MarkInstalledSIDs(f, m, zap.NewNop())
+
+	// Row 12: before the sweep a new start marks the same SIDs again.
+	if again := MarkInstalledSIDs(f, installedLocators(t), zap.NewNop()); len(again.stale) != 2 {
+		t.Fatalf("a second start marked %d stale SIDs, want 2", len(again.stale))
+	}
+
+	if n := s.SweepStale(); n != 1 {
+		t.Fatalf("SweepStale removed %d, want 1", n)
+	}
+	if !free(t, m, 0x10) {
+		t.Error("a swept SID's function was not released")
+	}
+	if free(t, m, 0x11) {
+		t.Error("the function of a SID whose delete failed was released")
+	}
+	delete(f.deleteErr, "fd00:1:1:11::/128")
+	// Row 11: the entry may be gone by now; the delete is idempotent.
+	delete(f.owners, "fd00:1:1:11::/128")
+	if n := s.SweepStale(); n != 1 || !free(t, m, 0x11) {
+		t.Fatalf("retry removed %d; function freed: %v", n, free(t, m, 0x11))
+	}
+	if !slices.Equal(f.deleted, []string{"fd00:1:1:10::/128", "fd00:1:1:11::/128"}) {
+		t.Fatalf("deleted %v", f.deleted)
+	}
+	if s.SweepStale() != 0 {
+		t.Fatal("a third sweep removed something")
+	}
+}
+
+// Row 14 (row 9 under graceful restart): after a crash, bridge domain X's
+// End.DT2U and End.DT2M are still installed at 0x10 and 0x11. The new run
+// enables bridge domain Y first. Before this change Y got 0x10 and 0x11 and
+// CreateSidFunction replaced X's entries (no traffic hazard only because
+// EVPN is not kept across a restart, so no peer route names them); now Y
+// gets other SIDs and X's entries are left alone until the sweep removes
+// them.
+func TestEVPNCrashLeftoversAreNotReused(t *testing.T) {
+	e, _, sids := newTestEVPNExporter(t)
+	f := newInstalledFake()
+	f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin
+	f.owners["fd00:1:1:11::/128"] = bpf.OwnerBuiltin
+	s := MarkInstalledSIDs(f, e.locators, zap.NewNop())
+
+	if err := e.EnableBD(evpnTestBinding(), 200, 20); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	for _, c := range sids.created {
+		if c.prefix == "fd00:1:1:10::/128" || c.prefix == "fd00:1:1:11::/128" {
+			t.Fatalf("bridge domain Y was given a crashed run's SID %s", c.prefix)
+		}
+	}
+	if len(f.deleted) != 0 {
+		t.Fatalf("the leftovers were deleted before the sweep: %v", f.deleted)
+	}
+	if n := s.SweepStale(); n != 2 {
+		t.Fatalf("SweepStale removed %d, want 2", n)
+	}
+}

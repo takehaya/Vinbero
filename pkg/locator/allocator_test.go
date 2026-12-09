@@ -179,3 +179,39 @@ func TestAllocator_WordBoundaryWalk(t *testing.T) {
 		t.Errorf("auto after word fill: got %d, want 64", got)
 	}
 }
+
+// A release does not move the cursor back: the next auto allocation is the
+// next free function above the cursor, not the one just freed. Routes peers
+// have not withdrawn yet may still name the freed SID.
+func TestAllocator_ReleaseDoesNotRewind(t *testing.T) {
+	loc := makeClassic48(t)
+	a := NewBitmapAllocator(&loc)
+	first, _ := a.Allocate(nil)
+	second, _ := a.Allocate(nil)
+	a.Release(first)
+	got, err := a.Allocate(nil)
+	if err != nil || got == first || got != second+1 {
+		t.Fatalf("after releasing %#x: got %#x err=%v, want %#x", first, got, err, second+1)
+	}
+}
+
+// Past the end of the auto range the cursor wraps, and a function released
+// earlier is handed out again once every other free function has been.
+func TestAllocator_ReleasedComesBackAfterWrap(t *testing.T) {
+	loc := makeClassic48(t)
+	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x13
+	a := NewBitmapAllocator(&loc)
+	for i := 0; i < 4; i++ {
+		if _, err := a.Allocate(nil); err != nil {
+			t.Fatalf("fill %d: %v", i, err)
+		}
+	}
+	a.Release(0x11)
+	a.Release(0x12)
+	if got, err := a.Allocate(nil); err != nil || got != 0x11 {
+		t.Fatalf("after the wrap: got %#x err=%v, want 0x11", got, err)
+	}
+	if got, err := a.Allocate(nil); err != nil || got != 0x12 {
+		t.Fatalf("next: got %#x err=%v, want 0x12", got, err)
+	}
+}

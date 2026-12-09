@@ -722,10 +722,11 @@ SID を宣言し (新しい address になります)、経路が移ってから�
 です。
 
 この拒否は、同じ名前で持っている SID だけが対象です。SID を外すと (scope の縮小、
-unregister、宣言から名前を外す)、その address は locator に返り、すぐに次の割り当ての候補に
-戻ります。そのため、外した直後に別の VRF で宣言し直すと、同じ address が別の VRF の SID に
-なり、withdraw をまだ処理していない相手の packet がそこへ decap されることがあります。
-これは既知の制約です。input policy を持たず、SID に別の名前を付けられる
+unregister、宣言から名前を外す)、その address は locator に返ります。locator の割り当ての
+位置は戻らないので、次の割り当てがすぐにその address を取ることはありません。ただし、割り当てが
+auto の範囲を一周したときと、daemon の再起動の後 (位置は範囲の先頭から始まります) には、
+外した address が別の VRF の SID になり、withdraw をまだ処理していない相手の packet がそこへ
+decap されることがあります。これは既知の制約です。input policy を持たず、SID に別の名前を付けられる
 plugin なら避けられます。scope に新しい VRF を加えてから新しい名前で宣言し、経路が移って
 から古い名前と古い VRF を外します。input policy を持つ plugin は scope を変えると状態を
 いったん全部消すので、この順序を取れません。例の plugin (`cplane-custom-behavior`) も、

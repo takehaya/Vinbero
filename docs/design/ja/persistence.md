@@ -192,7 +192,9 @@ binding と同じく、state.json の rename が済んだ後に directory の fs
 - config が同じ名前の locator を `bgp.locators` で宣言している、または config の locator が同じ prefix を持つ場合は config を使い、保存した locator は捨てて state.json から消します。warning を 1 行出します。後で config から消しても、保存していた locator は戻りません
 - config が宣言する名前の locator を API で作る (BGP を無効にして起動したときなど)、または消す変更は、メモリには反映しますが保存しません。名前は BGP の有無に関係なく config のものです
 - 戻した locator からの割り当ては、起動の後に改めて行います。binding の auto-advertise が作る End.DT4 / DT6 / DT46 と EVPN の End.DT2U / DT2M は、exporter が起動時に割り当て直します。値は割り当ての順で決まるので、再起動の前と同じとは限りません。config の locator も同じです
-- `sid create --locator-ref` で割り当てた SID の entry は `pin_maps` でだけ残り、locator 側の使用中の印は戻りません (config の locator も同じです)。pin した map にそうした SID が残る構成では、再起動の後に自動の割り当て (auto-advertise の SID など) が同じ値を取ることがあります。pin で持ち越す SID は、`function_auto_start` から `function_auto_end` の外の `function` を明示して割り当てると、自動の割り当てと重なりません
+- 起動時に、locator を登録して前回の予約 (plugin の inventory、graceful restart で引き継ぐ auto-advertise の SID) を取った後、pin した map に残る entry のうち登録した locator の SID の function を、すべて使用中にします。`sid create --locator-ref` で割り当てた SID の entry も `pin_maps` で残るので、再起動の後の自動の割り当て (auto-advertise の SID、別の `sid create --locator-ref` など) が同じ値を取って entry を上書きすることはありません。使用中の印は、その entry を消すとき (/128 の SID か uA の `sid delete`、plugin の残った entry の掃除、下の auto-advertise の SID の掃除) に外します。/128 より短い prefix の SID (uA を除く) は、消しても次の再起動まで使用中のままです。起動の後に API で登録した locator の entry は対象外です
+- 前回の auto-advertise や EVPN の exporter が作った SID で、この起動が引き継がなかったもの (graceful restart では EVPN の End.DT2U / DT2M、graceful restart を使わないときは End.DT4 / DT6 も) は、graceful restart の掃除で消します。graceful restart を使わないときは起動時に消します。entry を消せなかった SID の function は使用中のまま残します
+- locator の割り当ては、空いている function を位置の順に渡し、解放しても位置を戻しません。解放した function は、割り当てが auto の範囲を一周するまで渡しません。位置は保存しないので、daemon の再起動の後は範囲の先頭から始まります
 - uSID locator の作成で行う uA の CSID の取り込みは、起動時の復元では行いません (config の locator と同じです)。pin した uA の CSID も、同じく自動の割り当ての範囲の外に置いてください
 
 RPC は、state.json への書き込みが成功したときだけ成功を返します。作成は、locator を登録して uA の CSID を取り込んだ後に保存し、保存に失敗したら登録と取り込みを戻してエラーを返します。source locator の登録で走る経路の書き直しは、保存の成功後にだけ行います。削除は、使用中かどうかの確認の後、locator を消す前に保存します。保存に失敗したら何も消しません。どちらも、同じ RPC を繰り返せばやり直せます。

@@ -158,11 +158,11 @@ func (a *bitmapAllocator) Release(function uint32) {
 		return
 	}
 	a.clearLocked(function)
-	// Drop the auto-hint back to the freshly-freed slot so a subsequent
-	// Allocate reuses it rather than walking the bitmap from autoNext.
-	if function >= a.autoStart && function <= a.autoEnd && function < a.autoNext {
-		a.autoNext = function
-	}
+	// The cursor does not move back to the freed function. A released SID
+	// can still be named by routes peers have not withdrawn yet; handing it
+	// to the next allocation would deliver that traffic to whatever SID gets
+	// it. It comes back only after the cursor has passed every other free
+	// function of the auto range.
 }
 
 func (a *bitmapAllocator) InUse(function uint32) bool {

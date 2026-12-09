@@ -533,6 +533,12 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 	for _, got := range l.live[owner] {
 		held[got.dispatchPrefix()] = struct{}{}
 	}
+	heldAddrs := make(map[netip.Addr]struct{})
+	for _, byName := range l.live {
+		for _, got := range byName {
+			heldAddrs[got.SID] = struct{}{}
+		}
+	}
 	l.mu.Unlock()
 
 	entries, err := l.sids.ListSidFunctions()
@@ -559,6 +565,7 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 		if err := l.sids.DeleteSidFunction(prefix, owner); err != nil {
 			return fmt.Errorf("local sid: sweep %s: %w", prefix, err)
 		}
+		l.releaseSweptAddress(prefix, heldAddrs)
 	}
 
 	// Marked done only now. Setting it up front would turn one transient
@@ -569,6 +576,22 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 	l.swept[owner] = true
 	l.mu.Unlock()
 	return nil
+}
+
+// releaseSweptAddress gives back the function of a swept leftover entry,
+// which the daemon kept from new allocations at start because the entry was
+// installed (export.MarkInstalledSIDs). An address a live SID still holds,
+// at another prefix length, is not released; the allocator ignores one it
+// has no binding for or that is reserved.
+func (l *LocalSIDSet) releaseSweptAddress(prefix string, heldAddrs map[netip.Addr]struct{}) {
+	p, err := netip.ParsePrefix(prefix)
+	if err != nil || l.alloc == nil {
+		return
+	}
+	if _, held := heldAddrs[p.Masked().Addr()]; held {
+		return
+	}
+	l.alloc.ReleaseSID(p.Masked().Addr())
 }
 
 // ReleaseOwner removes every local SID an owner holds. It is what
