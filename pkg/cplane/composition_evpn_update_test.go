@@ -289,3 +289,64 @@ func TestCompositionEVPNSegmentUpdateLastMACWithdrawal(t *testing.T) {
 		t.Fatal("last MAC withdrawal must remove old peer dependencies before recreating the flood peer")
 	}
 }
+
+// countingBdPeerList records how often the segment-update scan reads the peer
+// inventory.
+type countingBdPeerList struct {
+	*evpnUpdateMaps
+	calls int
+}
+
+func (f *countingBdPeerList) ListBdPeers() (map[bpf.BdPeerKey]*bpf.HeadendEntry, error) {
+	f.calls++
+	return f.evpnUpdateMaps.ListBdPeers()
+}
+
+func segmentUpdateWant(bd uint16) map[string]peerDesired {
+	return map[string]peerDesired{
+		"desired": {
+			bd:    bd,
+			entry: bpf.HeadendEntry{NumSegments: 2, Segments: [10][16]byte{{0xfd, 0, 0, 0xc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9}}},
+			macs:  []net.HardwareAddr{{0x02, 0, 0, 0, 0, 0x01}},
+		},
+	}
+}
+
+func TestCompositionEVPNSegmentUpdateSkipsForeignSlot(t *testing.T) {
+	p, maps := evpnUpdateFixture(t)
+	counting := &countingBdPeerList{evpnUpdateMaps: maps}
+	p.services.maps = counting
+	owned := bpf.BdPeerKey{BdId: 7, Index: 1}
+	foreign := bpf.BdPeerKey{BdId: 7, Index: 2}
+	current := map[string]bpf.BdPeerKey{"old": foreign}
+	owners := map[bpf.BdPeerKey]bpf.OwnerTag{owned: p.owner, foreign: "plugin:other"}
+	updates, err := p.services.evpnSegmentUpdates(p.owner, current, segmentUpdateWant(7), owners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updates == nil || len(updates) != 0 {
+		t.Fatalf("updates = %v, want a non-nil empty map", updates)
+	}
+	if counting.calls != 0 {
+		t.Fatalf("peer inventory read %d times, want 0 for an unowned slot", counting.calls)
+	}
+}
+
+func TestCompositionEVPNSegmentUpdateSkipsMissingInventoryEntry(t *testing.T) {
+	p, maps := evpnUpdateFixture(t)
+	counting := &countingBdPeerList{evpnUpdateMaps: maps}
+	p.services.maps = counting
+	slot := bpf.BdPeerKey{BdId: 7, Index: 1}
+	current := map[string]bpf.BdPeerKey{"old": slot}
+	owners := map[bpf.BdPeerKey]bpf.OwnerTag{slot: p.owner}
+	updates, err := p.services.evpnSegmentUpdates(p.owner, current, segmentUpdateWant(7), owners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updates == nil || len(updates) != 0 {
+		t.Fatalf("updates = %v, want a non-nil empty map", updates)
+	}
+	if counting.calls != 1 {
+		t.Fatalf("peer inventory read %d times, want 1", counting.calls)
+	}
+}
