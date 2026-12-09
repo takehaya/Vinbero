@@ -147,18 +147,18 @@ they are mutually exclusive per SID:
 
 ```
 # A) inline JSON — server encodes via plugin BTF, aux lives with the SID
-vinbero sid create --action 32 \
+vinbero sid create --trigger-prefix fc00::100/128 --action 32 \
   --plugin-aux-json '{"limit": 100,
                       "match_mac": "aa:bb:cc:dd:ee:ff",
                       "source": "fc00:1::/64"}'
 
 # B) hex bytes — bypass BTF, caller pre-encodes
-vinbero sid create --action 32 --plugin-aux-hex <hex>
+vinbero sid create --trigger-prefix fc00::101/128 --action 32 --plugin-aux-hex <hex>
 
 # C) reference a standalone aux allocated separately
 IDX=$(vinbero plugin aux alloc --map-type endpoint --slot 32 \
-        --json '{"limit":200}' | jq -r .index)
-vinbero sid create --action 32 --plugin-aux-index "$IDX"
+        --json '{"limit":200}' | cut -d= -f2)
+vinbero sid create --trigger-prefix fc00::200/128 --action 32 --plugin-aux-index "$IDX"
 ```
 
 Well-known SDK typedefs (`vinbero_mac_t`, `vinbero_ipv4_t`,
@@ -179,7 +179,8 @@ vinbero plugin aux get    --map-type endpoint --slot 32 --index 1
 vinbero plugin aux free   --map-type endpoint --slot 32 --index 1
 ```
 
-Standalone aux entries are **not persisted across daemon restarts** —
+Standalone aux entries are **not persisted across daemon restarts**
+unless `settings.pin_maps.enabled` is true —
 see [`docs/design/ja/persistence.md`](../docs/design/ja/persistence.md)
 for details.
 
@@ -222,7 +223,7 @@ layout (it is decoded from the on-wire raw bytes via
 
 - Registered plugins (program name, aux type, map classification):
   ```
-  vinbero plugin list                  # MAP_TYPE / SLOT / PROGRAM / AUX / REGISTERED
+  vinbero plugin list                  # MAP_TYPE / SLOT / PROGRAM / AUX_TYPE / REGISTERED
   vinbero plugin list --type endpoint  # filter by PROG_ARRAY
   vinbero plugin list -v               # expand owned / shared RO / shared RW maps
   ```

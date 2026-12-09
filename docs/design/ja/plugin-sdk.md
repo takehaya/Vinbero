@@ -214,17 +214,17 @@ CLI からは aux の払い出し経路が 3 つあり、SID 1 件あたりで *
 
 ```bash
 # パターン A: SID 内包 (旧来)
-vinbero sid create --prefix fc00::100/128 --action 32 \
+vinbero sid create --trigger-prefix fc00::100/128 --action 32 \
   --plugin-aux-json '{"limit": 100,
                       "match_mac": "aa:bb:cc:dd:ee:ff",
                       "source": "fc00:1::/64"}'
 
 # パターン B: 独立アロケート (Phase 1d, 新規)
 IDX=$(vinbero plugin aux alloc --map-type endpoint --slot 32 \
-        --json '{"limit": 200}' | jq -r .index)
-vinbero sid create --prefix fc00::200/128 --action 32 \
+        --json '{"limit": 200}' | cut -d= -f2)
+vinbero sid create --trigger-prefix fc00::200/128 --action 32 \
   --plugin-aux-index "$IDX"
-vinbero sid create --prefix fc00::201/128 --action 32 \
+vinbero sid create --trigger-prefix fc00::201/128 --action 32 \
   --plugin-aux-index "$IDX"   # 同 aux を別 SID からも参照
 ```
 
@@ -254,7 +254,7 @@ Cplane プラグインの設定を変更し、同名で再登録して反映し�
 ```bash
 # alloc: スロット 32 の owner タグで aux を 1 件払い出し
 IDX=$(vinbero plugin aux alloc --map-type endpoint --slot 32 \
-        --json '{"limit":100}' | jq -r .index)
+        --json '{"limit":100}' | cut -d= -f2)
 
 # update: payload 差し替え (owner は alloc 時と一致している必要)
 vinbero plugin aux update --map-type endpoint --slot 32 --index "$IDX" \
@@ -342,7 +342,7 @@ vinbero -s http://127.0.0.1:8080 \
 ### 登録済みプラグインの一覧 (`plugin list`)
 
 ```bash
-vinbero plugin list                       # MAP_TYPE / SLOT / PROGRAM / AUX / REGISTERED
+vinbero plugin list                       # MAP_TYPE / SLOT / PROGRAM / AUX_TYPE / REGISTERED
 vinbero plugin list --type endpoint       # endpoint PROG_ARRAY のみ
 vinbero plugin list -v                    # owned / shared RO / shared RW マップを展開表示
 ```
@@ -350,11 +350,12 @@ vinbero plugin list -v                    # owned / shared RO / shared RW マッ
 verbose 出力例:
 
 ```
-MAP_TYPE    SLOT  PROGRAM           AUX                 REGISTERED
-endpoint    32    plugin_counter    plugin_counter_aux  2026-04-23T10:15:00Z
-  shared_ro: [sid_aux_map, tailcall_ctx_map]
-  shared_rw: [stats_map, slot_stats_endpoint, scratch_map]
-  owned:     [plugin_counter_map]
+MAP_TYPE  SLOT  PROGRAM         AUX_TYPE            REGISTERED
+endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
+  endpoint/32:
+    shared_ro: [sid_aux_map, tailcall_ctx_map]
+    shared_rw: [stats_map, slot_stats_endpoint, scratch_map]
+    owned:     [plugin_counter_map]
 ```
 
 `shared_ro` / `shared_rw` / `owned` はプラグイン ELF が参照したマップの分類で、「プラグイン固有マップ」節の通り `owned` 側は登録時に新規作成された vinbero の管理外マップです。

@@ -226,7 +226,7 @@ vinbero hv4 delete --trigger-prefix 10.0.0.0/24 --vrf tenant-a
 JSON で取りたいときは `--json` を足します (スクリプト向き):
 
 ```bash
-vinbero --json sid list | jq '.sid_functions[] | {prefix: .trigger_prefix, action}'
+vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 ```
 
 ## 一括削除 (flush)

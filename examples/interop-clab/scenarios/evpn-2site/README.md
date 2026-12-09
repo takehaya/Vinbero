@@ -98,10 +98,10 @@ Each PE (see `pe-*/start.sh` and `pe-*/vinbero.yml`):
   (headend-L2) entry, and registers an `END_DT2` SID (unicast decap) and an
   `END_DT2M` SID (BUM flood decap) that both deliver a core-bound frame into
   `br100`;
-- binds bd 100 to the EVPN import route target `65000:100` at boot through
-  `bgp.vrf_bindings` in `vinbero.yml`. Binding in config (rather than via
-  `vbctl bgp vrf-bind` after boot) means a peer's RT2/RT3 that arrives early is
-  not dropped for lack of a bridge-domain binding;
+- binds bd 100 (the bridge facet of VRF `evi-100`) to the EVPN import route
+  target `65000:100` with `vbctl vrf-bgp bind` in `start.sh`, after attaching
+  `br100` and before the SID/headend setup, so a peer's RT2/RT3 that arrives
+  early is not dropped for lack of a bridge-domain binding;
 - advertises its customer MAC with `vbctl bgp advertise-evpn-mac` (End.DT2U SID)
   and its flood endpoint with `vbctl bgp advertise-evpn-imet` (End.DT2M SID).
 

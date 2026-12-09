@@ -160,7 +160,6 @@ eval "$(vinbero completion zsh)"
 | `headend-v6` | `hv6` | SRv6 Headend for IPv6 (H.Encaps) |
 | `headend-l2` | `hl2` | SRv6 Headend for L2 frames (H.Encaps.L2) |
 | `bd-peer` | `peer` | Bridge Domain remote PE management |
-| `bridge` | `br` | Linux bridge device management |
 | `vrf` | | Linux VRF device management |
 | `fdb` | | FDB (MAC address table) entries |
 | `vlan-table` | `vt` | VLAN cross-connect table for End.DX2V |
