@@ -115,39 +115,46 @@ func (v *Vinbero) watchOnce(h *netlink.Handle, updates <-chan netlink.LinkUpdate
 			if !ok {
 				return true // the subscription ended; subscribe again
 			}
-			if u.Family == unix.AF_BRIDGE {
-				// A port leaving a bridge also sends RTM_DELLINK (family
-				// AF_BRIDGE) while the interface lives on.
-				continue
-			}
-			if u.Header.Type == unix.RTM_NEWLINK {
-				// A rename or a new hardware address of an interface
-				// with L2 headend circuits.
-				if v.l2 != nil {
-					a := u.Attrs()
-					v.l2.follow(LinkID{Name: a.Name, Ifindex: uint32(a.Index), MAC: a.HardwareAddr})
-				}
-				continue
-			}
-			// The deletion is confirmed with a lookup before the
-			// attachment goes.
-			if u.Header.Type != unix.RTM_DELLINK {
-				continue
-			}
-			name, ifindex := u.Attrs().Name, u.Attrs().Index
-			if l, err := h.LinkByName(name); err == nil && l.Attrs().Index == ifindex {
-				continue
-			} else if err != nil && !errors.As(err, &netlink.LinkNotFoundError{}) {
-				v.logger.Warn("device watch: confirm deletion", zap.String("device", name), zap.Error(err))
-				continue
-			}
-			v.linkDeleted(name, ifindex)
-			// The name is confirmed gone, but a new interface can already
-			// hold the ifindex; check it before touching its entries.
-			if _, err := h.LinkByIndex(ifindex); errors.As(err, &netlink.LinkNotFoundError{}) {
-				v.deleteHeadendL2(func(i uint32) bool { return i == uint32(ifindex) })
-			}
+			v.handleLinkUpdate(h, u)
 		}
+	}
+}
+
+// handleLinkUpdate acts on one link update of the subscription: it follows
+// a rename or a new hardware address, and forgets the attachment and the
+// headend_l2 entries of an interface whose deletion it confirms.
+func (v *Vinbero) handleLinkUpdate(h *netlink.Handle, u netlink.LinkUpdate) {
+	if u.Family == unix.AF_BRIDGE {
+		// A port leaving a bridge also sends RTM_DELLINK (family
+		// AF_BRIDGE) while the interface lives on.
+		return
+	}
+	if u.Header.Type == unix.RTM_NEWLINK {
+		// A rename or a new hardware address of an interface
+		// with L2 headend circuits.
+		if v.l2 != nil {
+			a := u.Attrs()
+			v.l2.follow(LinkID{Name: a.Name, Ifindex: uint32(a.Index), MAC: a.HardwareAddr})
+		}
+		return
+	}
+	// The deletion is confirmed with a lookup before the
+	// attachment goes.
+	if u.Header.Type != unix.RTM_DELLINK {
+		return
+	}
+	name, ifindex := u.Attrs().Name, u.Attrs().Index
+	if l, err := h.LinkByName(name); err == nil && l.Attrs().Index == ifindex {
+		return
+	} else if err != nil && !errors.As(err, &netlink.LinkNotFoundError{}) {
+		v.logger.Warn("device watch: confirm deletion", zap.String("device", name), zap.Error(err))
+		return
+	}
+	v.linkDeleted(name, ifindex)
+	// The name is confirmed gone, but a new interface can already
+	// hold the ifindex; check it before touching its entries.
+	if _, err := h.LinkByIndex(ifindex); errors.As(err, &netlink.LinkNotFoundError{}) {
+		v.deleteHeadendL2(func(i uint32) bool { return i == uint32(ifindex) })
 	}
 }
 
