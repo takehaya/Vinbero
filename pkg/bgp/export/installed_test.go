@@ -247,7 +247,9 @@ func TestSweepStaleKeepsASharedAddress(t *testing.T) {
 	for _, gone := range []bool{false, true} {
 		f := newInstalledFake()
 		f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin
-		f.owners["fd00:1:1:10::/64"] = bpf.OwnerRPC
+		// "/112" sorts before "/128" as a string: the stale /128 must still
+		// take the binding (review round 3).
+		f.owners["fd00:1:1:10::/112"] = bpf.OwnerRPC
 		m := installedLocators(t)
 		s := MarkInstalledSIDs(f, m, zap.NewNop())
 		if gone {
@@ -257,7 +259,7 @@ func TestSweepStaleKeepsASharedAddress(t *testing.T) {
 			t.Fatalf("gone=%v: SweepStale removed %d, want %d", gone, n, want)
 		}
 		if free(t, m, 0x10) {
-			t.Errorf("gone=%v: the function was released while fd00:1:1:10::/64 is still installed", gone)
+			t.Errorf("gone=%v: the function was released while fd00:1:1:10::/112 is still installed", gone)
 		}
 	}
 }

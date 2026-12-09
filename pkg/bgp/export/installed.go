@@ -66,11 +66,23 @@ func MarkInstalledSIDs(sidOps InstalledSIDOps, locators *locator.Manager, logger
 		logger.Error("list the installed SIDs; their functions are not kept from new allocations", zap.Error(err))
 		return s
 	}
+	// Longest prefix first: of the entries at one address, a /128 (the shape
+	// of every SID the exporters mint) takes the binding, so a stale exporter
+	// SID is still found when a shorter entry shares its address.
 	prefixes := make([]string, 0, len(entries))
+	bits := make(map[string]int, len(entries))
 	for prefix := range entries {
 		prefixes = append(prefixes, prefix)
+		if p, err := netip.ParsePrefix(prefix); err == nil {
+			bits[prefix] = p.Bits()
+		}
 	}
-	sort.Strings(prefixes)
+	sort.Slice(prefixes, func(i, j int) bool {
+		if bits[prefixes[i]] != bits[prefixes[j]] {
+			return bits[prefixes[i]] > bits[prefixes[j]]
+		}
+		return prefixes[i] < prefixes[j]
+	})
 	marked := 0
 	for _, prefix := range prefixes {
 		if s.mark(prefix, entries[prefix]) {
