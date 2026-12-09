@@ -489,23 +489,42 @@ func (p *inputPolicy) delegates(ev bgp.RouteEvent, target func(bgp.RouteEvent) (
 		if !c.matches(r.Family, ev.Source.Peer, path) {
 			continue
 		}
-		if ev.EVPN != nil && c.spec.DelegateEvpn {
-			name, bd, ok := target(ev)
-			_ = name
-			if ok && uint32(bd) == c.spec.BridgeDomain {
-				return true
-			}
+		if c.delegatesEVPN(ev, target) || c.delegatesMUP(ev, target) {
+			return true
 		}
-		if ev.MUP != nil {
-			name, _, ok := target(ev)
-			if !ok || name != c.spec.MupVrf {
-				continue
-			}
-			for _, t := range c.spec.DelegateMupTypes {
-				if t == uint32(ev.MUP.Type) {
-					return true
-				}
-			}
+	}
+	return false
+}
+
+// delegatesEVPN reports whether the context delegates this EVPN route. The
+// target resolves the route's bridge domain, and is asked only when the event
+// carries EVPN data and the context delegates EVPN.
+func (c *inputContext) delegatesEVPN(ev bgp.RouteEvent, target func(bgp.RouteEvent) (string, uint16, bool)) bool {
+	if ev.EVPN == nil || !c.spec.DelegateEvpn {
+		return false
+	}
+	_, bd, ok := target(ev)
+	return ok && uint32(bd) == c.spec.BridgeDomain
+}
+
+// delegatesMUP reports whether the context delegates this MUP route. The target
+// resolves the route's VRF, and is asked only when the event carries MUP data.
+func (c *inputContext) delegatesMUP(ev bgp.RouteEvent, target func(bgp.RouteEvent) (string, uint16, bool)) bool {
+	if ev.MUP == nil {
+		return false
+	}
+	name, _, ok := target(ev)
+	if !ok || name != c.spec.MupVrf {
+		return false
+	}
+	return c.delegatesMUPType(uint32(ev.MUP.Type))
+}
+
+// delegatesMUPType reports whether typ is one of the context's delegated MUP types.
+func (c *inputContext) delegatesMUPType(typ uint32) bool {
+	for _, t := range c.spec.DelegateMupTypes {
+		if t == typ {
+			return true
 		}
 	}
 	return false
