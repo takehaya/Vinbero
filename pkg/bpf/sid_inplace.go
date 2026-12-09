@@ -14,8 +14,9 @@ import (
 var AuxReleaseGrace = time.Second
 
 // ErrNotInPlace reports that UpdateSidFunctionInPlace found no entry it may
-// change in place: the prefix has no exact entry, or its owner row does not
-// name the caller. Nothing was changed.
+// change in place: the prefix has no exact entry, or the entry has no owner
+// row. Nothing was changed. An owner row naming someone else is
+// ErrEntryOwnerMismatch.
 var ErrNotInPlace = errors.New("sid function: no entry to change in place")
 
 // inPlaceSteps are the map writes of an in-place change. MapOperations

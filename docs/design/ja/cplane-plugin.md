@@ -733,9 +733,11 @@ install 側の resolve は manager の記録に加えて kernel の device 実�
 netlink まで済んで state の persist だけ失敗した VrfDelete は error を返して manager に旧記録を
 残すので、manager だけを信じると解放済み ifindex へ grant を書けてしまうためです。
 
-この lock が閉じるのは 1 つの daemon run の中の窓です。grant の map は pin しないので、daemon を
-再起動すると空になります。古い ifindex を指す grant は残りませんが、plugin が SID を宣言し直して
-grant を書くまで、inventory から戻した SID の decap は grant が無いので drop します。この間は
+この lock が閉じるのは 1 つの daemon run の中の窓です。grant の map は pin しないので、新しい run
+が読み込む grant の map は空で、古い ifindex を指す grant は引き継ぎません。graceful restart では、
+切り替えまで前の program が前の run の grant の map を使い続けます。新しく読み込んだ program に
+切り替わった後は、plugin が SID を宣言し直して grant を書くまで、inventory から戻した SID の
+decap は grant が無いので drop します。plugin が宣言し直して grant を書くまでは、
 VrfDelete の grant の確認がその SID を見ないので、SID の decap 先の VRF も削除できます。削除
 すると、plugin の宣言し直しは VRF の解決で失敗し、SID は drop したままです。
 
@@ -788,7 +790,8 @@ index を戻し、記録を古い宣言に書き戻して、古い組のまま�
 空きの半分を超える数の SID を一度に変えると、足りない分の宣言は失敗し、古い組のまま
 残ります。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID と、
 locator か argument の長さを変える宣言は、これまでどおり entry を消して作り直します。
-再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、
+entry が見つからないか、entry に owner の記録が無いときも作り直します。このときは、参照広告を
+withdraw しないまま作り直します。再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、
 scope の外の SID として外すからです。slot を移すときは、古い slot と新しい slot の両方を
 scope に入れて再登録します。
 
@@ -1554,9 +1557,12 @@ pin 有効時は `sid_function_owner_map` も dispatch とともに保存しま�
 
 割り当ては inventory の atomic write と file / directory の fsync が成功してから
 map に入れ、map と grant の作成に成功してから guest に address を返します。保存または
-install が失敗した場合は成功通知せず、予約を保持して再試行します。内容変更時は参照広告を
-withdraw し、古い dispatch を撤去してから新しい宣言を保存・適用します。同じ locator 内の
-更新は address を維持します。変更途中の失敗でも割り当ては返しません。
+install が失敗した場合は成功通知せず、予約を保持して再試行します。この run で適用を確かめた
+SID の aux か slot だけが変わった宣言は、参照広告を withdraw せず、記録を保存してから、同じ owner の
+entry が残っていればその場で書き換えます。entry か owner の記録が無ければ、撤去と再作成に戻り
+ます ([動いている SID の aux と slot の変更](#動いている-sid-の-aux-と-slot-の変更))。
+それ以外の内容変更時は参照広告を withdraw し、古い dispatch を撤去してから新しい宣言を
+保存・適用します。同じ locator 内の更新は address を維持します。変更途中の失敗でも割り当ては返しません。
 
 削除は参照広告の withdraw、dispatch と grant の撤去、inventory からの削除を保存・同期、
 allocator の予約解放の順です。途中失敗では追跡を保持します。rename 後の fsync 失敗では
