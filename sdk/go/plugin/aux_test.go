@@ -493,3 +493,30 @@ func TestNewPluginAuxSizeLimit(t *testing.T) {
 		})
 	}
 }
+
+// A uint64 member above the int64 range survives Alloc / Update / Get: the SDK
+// sends it as a plain JSON number and the daemon's encoder must take the full
+// __u64 range from that form.
+func TestPluginAuxUint64AboveInt64RoundTrip(t *testing.T) {
+	ctx := context.Background()
+	for _, v := range []uint64{1 << 63, 1<<63 + 1, 1<<64 - 1} {
+		t.Run(fmt.Sprint(v), func(t *testing.T) {
+			srv := newFakeAuxServer()
+			aux := plugin.NewPluginAux[demoAux](srv, "endpoint", 32)
+
+			idx, err := aux.Alloc(ctx, demoAux{Bytes: v})
+			if err != nil {
+				t.Fatalf("Alloc: %v", err)
+			}
+			if got, err := aux.Get(ctx, idx); err != nil || got.Bytes != v {
+				t.Fatalf("Get after Alloc = (%d, %v), want %d", got.Bytes, err, v)
+			}
+			if err := aux.Update(ctx, idx, demoAux{Bytes: v - 1}); err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			if got, err := aux.Get(ctx, idx); err != nil || got.Bytes != v-1 {
+				t.Fatalf("Get after Update = (%d, %v), want %d", got.Bytes, err, v-1)
+			}
+		})
+	}
+}
