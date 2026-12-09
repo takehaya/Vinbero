@@ -69,7 +69,7 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 			bytes -= old.bytes
 		}
 		entries += groupsCount([]*v1.PluginGroupReplace{g})
-		bytes += proto.Size(g)
+		bytes += groupBytes(g)
 	}
 	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS
 	if limit := p.entryLimit(kind); entries > limit {
@@ -82,7 +82,7 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 		p.groupDecl = make(map[string]*pendingGroup, len(txn.groups))
 	}
 	for _, g := range txn.groups {
-		p.groupDecl[g.Key] = &pendingGroup{g: g, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: proto.Size(g)}
+		p.groupDecl[g.Key] = &pendingGroup{g: g, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: groupBytes(g)}
 		if p.groupEpoch {
 			if p.groupEpochKeys == nil {
 				p.groupEpochKeys = map[string]bool{}
@@ -92,6 +92,12 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 	}
 	p.groupEntries, p.groupBytes = entries, bytes
 	return nil
+}
+
+// groupBytes is what one group counts against the byte limit: its size in
+// a chunk, field framing included, as a transaction counts it.
+func groupBytes(g *v1.PluginGroupReplace) int {
+	return proto.Size(&v1.PluginApplyChunk{GroupReplaces: []*v1.PluginGroupReplace{g}})
 }
 
 func checkGroup(g *v1.PluginGroupReplace) error {
@@ -252,13 +258,17 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 }
 
 // groupComponents splits items into the sets that must be applied
-// together: a group naming an entry another of the items holds now goes
-// with it, so a swap between two groups is not split into two halves that
-// each find the other's entry taken.
+// together: a group naming an entry that another of the items holds now
+// and gives up goes with it, so a swap between two groups is not split into
+// two halves that each find the other's entry taken. A group naming an
+// entry its holder keeps is not joined to it: the holder applies, and the
+// claim fails on its own.
 func (p *PluginOps) groupComponents(items []groupDeclared) [][]groupDeclared {
 	index := make(map[string]int, len(items))
+	names := make([]map[headendOutput]bool, len(items))
 	for i, g := range items {
 		index[g.key] = i
+		names[i] = groupOutputs(g)
 	}
 	parent := make([]int, len(items))
 	for i := range parent {
@@ -271,9 +281,12 @@ func (p *PluginOps) groupComponents(items []groupDeclared) [][]groupDeclared {
 		}
 		return i
 	}
-	for i, g := range items {
-		for _, j := range p.groupHolders(g, index) {
-			parent[find(i)] = find(j)
+	for i := range items {
+		for o := range names[i] {
+			holder, held := p.groups.byOutput[o]
+			if j, in := index[holder]; held && in && j != i && !names[j][o] {
+				parent[find(i)] = find(j)
+			}
 		}
 	}
 	byRoot := map[int][]groupDeclared{}
@@ -292,23 +305,18 @@ func (p *PluginOps) groupComponents(items []groupDeclared) [][]groupDeclared {
 	return out
 }
 
-// groupHolders is the indexes of the items that hold, now, an entry g
-// names.
-func (p *PluginOps) groupHolders(g groupDeclared, index map[string]int) []int {
-	var out []int
+// groupOutputs is the entries g names, by their stored key. An entry whose
+// prefix does not parse is left out: the apply refuses it anyway.
+func groupOutputs(g groupDeclared) map[headendOutput]bool {
+	out := make(map[headendOutput]bool, len(g.v4)+len(g.v6))
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		set := g.v4
 		if af == AFv6 {
 			set = g.v6
 		}
 		for _, h := range set {
-			id, err := headend.Key(af, h.HeadendDesired)
-			if err != nil {
-				continue
-			}
-			holder, held := p.groups.byOutput[headendOutput{af: af, id: id}]
-			if j, in := index[holder]; held && in && holder != g.key {
-				out = append(out, j)
+			if id, err := headend.Key(af, h.HeadendDesired); err == nil {
+				out[headendOutput{af: af, id: id}] = true
 			}
 		}
 	}

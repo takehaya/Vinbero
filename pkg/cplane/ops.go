@@ -1336,10 +1336,11 @@ func (p *PluginOps) retire() {
 	p.published = false
 	p.compositionValid = false
 	p.latestComposition = nil
-	p.clearGroupsLocked()
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	p.pending = nil
+	// The group declarations stay: whether they were all applied decides
+	// whether a successor may keep the outputs (inputHandoffClean).
 }
 
 func (p *PluginOps) pruneOutOfScopeHeadendsLocked() (int, error) {

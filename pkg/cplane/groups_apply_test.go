@@ -479,3 +479,59 @@ func TestGroupsPreservedHandoffRemovesUndeclaredGroups(t *testing.T) {
 		t.Error("the old instance kept its groups")
 	}
 }
+
+// A group claiming an entry its holder keeps in the same declaration is
+// refused on its own; the holder's change is applied.
+func TestGroupsClaimOnAKeptEntryDoesNotBlockItsHolder(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
+		t.Fatal(err)
+	}
+	err := putGroups(p, grp("a", [2]byte{1, 5}), grp("b", [2]byte{1, 1}))
+	if err == nil || !strings.HasPrefix(err.Error(), `group "b"`) || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("err = %v, want only group b refused", err)
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/5")
+	if keys := slices.Sorted(mapsKeys(p.groupDecl)); !slices.Equal(keys, []string{"b"}) {
+		t.Errorf("pending = %v", keys)
+	}
+}
+
+// Retiring an instance keeps its group state, so a failed or pending group
+// still makes the handoff unclean and the successor flushes.
+func TestGroupsRetireKeepsTheHandoffUnclean(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := f.CreateHeadendV4("10.0.0.5/32", groupEntry(5), bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if !p.inputHandoffClean() {
+		t.Fatal("clean plugin reported unclean")
+	}
+	if err := putGroups(p, grp("a", [2]byte{5, 5})); err == nil {
+		t.Fatal("group a was applied over another owner's entry")
+	}
+	p.retire()
+	if p.inputHandoffClean() {
+		t.Error("a retired instance with a pending group reported a clean handoff")
+	}
+}
+
+// Pending bytes count each group as a transaction does, field framing
+// included.
+func TestGroupsPendingBytesCountFraming(t *testing.T) {
+	p, _ := compositionOps(t)
+	p.beginInputReplay()
+	// What one chunk carrying one such group holds on the wire.
+	p.maxBytes = 2 * proto.Size(&v1.PluginApplyChunk{GroupReplaces: []*v1.PluginGroupReplace{{Key: "x"}}})
+	for _, key := range []string{"x", "y"} {
+		if err := putGroups(p, &v1.PluginGroupReplace{Key: key}); err != nil {
+			t.Fatalf("%s within the limit: %v", key, err)
+		}
+	}
+	if err := putGroups(p, &v1.PluginGroupReplace{Key: "z"}); err == nil || !strings.Contains(err.Error(), "pending groups would hold") {
+		t.Fatalf("a third group over %d pending bytes: %v", p.maxBytes, err)
+	}
+}
