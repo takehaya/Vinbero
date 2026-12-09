@@ -31,13 +31,17 @@ type pluginRecord struct {
 	Program string `json:"program"`
 	SHA256  string `json:"sha256"`
 	ELF     []byte `json:"elf"`
+	// Complete is written false before the program goes into the slot and
+	// true once the slot holds it. A start loads only complete records.
+	Complete bool `json:"complete"`
 }
 
-func newPluginRecord(msg *v1.PluginRegisterRequest) pluginRecord {
+func newPluginRecord(msg *v1.PluginRegisterRequest, complete bool) pluginRecord {
 	sum := sha256.Sum256(msg.BpfElf)
 	return pluginRecord{
 		Version: pluginRecordVersion, MapType: msg.MapType, Slot: msg.Index,
 		Program: msg.Program, SHA256: hex.EncodeToString(sum[:]), ELF: msg.BpfElf,
+		Complete: complete,
 	}
 }
 
@@ -65,12 +69,12 @@ func (s *pluginRecords) path(mapType string, slot uint32) string {
 	return filepath.Join(s.dir, fmt.Sprintf("%s-%d.json", mapType, slot))
 }
 
-// save records msg, replacing what the slot had.
-func (s *pluginRecords) save(msg *v1.PluginRegisterRequest) error {
+// save records msg, complete or not, replacing what the slot had.
+func (s *pluginRecords) save(msg *v1.PluginRegisterRequest, complete bool) error {
 	if s == nil {
 		return nil
 	}
-	body, err := json.Marshal(newPluginRecord(msg))
+	body, err := json.Marshal(newPluginRecord(msg, complete))
 	if err != nil {
 		return err
 	}

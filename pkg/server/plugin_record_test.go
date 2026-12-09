@@ -11,10 +11,12 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/netresource"
 )
 
 func recordedRequest(mapType string, slot uint32, elf string) *v1.PluginRegisterRequest {
@@ -34,7 +36,7 @@ func TestPluginRecordsRoundTrip(t *testing.T) {
 		recordedRequest(bpf.MapTypeEndpoint, 33, "elf33"),
 		recordedRequest(bpf.MapTypeHeadendV4, 17, "elf17"),
 	} {
-		if err := s.save(req); err != nil {
+		if err := s.save(req, true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -69,7 +71,7 @@ func TestPluginRecordsRoundTrip(t *testing.T) {
 	}
 
 	var none *pluginRecords
-	if err := none.save(recordedRequest(bpf.MapTypeEndpoint, 33, "x")); err != nil {
+	if err := none.save(recordedRequest(bpf.MapTypeEndpoint, 33, "x"), true); err != nil {
 		t.Fatal(err)
 	}
 	if body, err := none.take(bpf.MapTypeEndpoint, 33); body != nil || err != nil {
@@ -81,10 +83,10 @@ func TestPluginRecordsRoundTrip(t *testing.T) {
 // others are still read.
 func TestPluginRecordsSkipBadRecords(t *testing.T) {
 	s := &pluginRecords{dir: t.TempDir()}
-	if err := s.save(recordedRequest(bpf.MapTypeEndpoint, 33, "good")); err != nil {
+	if err := s.save(recordedRequest(bpf.MapTypeEndpoint, 33, "good"), true); err != nil {
 		t.Fatal(err)
 	}
-	valid := newPluginRecord(recordedRequest(bpf.MapTypeEndpoint, 34, "elf"))
+	valid := newPluginRecord(recordedRequest(bpf.MapTypeEndpoint, 34, "elf"), true)
 	write := func(name string, v any) {
 		t.Helper()
 		body, err := json.Marshal(v)
@@ -102,7 +104,7 @@ func TestPluginRecordsSkipBadRecords(t *testing.T) {
 	old := valid
 	old.Version = 2
 	write("endpoint-36.json", old)
-	reserved := newPluginRecord(recordedRequest(bpf.MapTypeEndpoint, 5, "elf"))
+	reserved := newPluginRecord(recordedRequest(bpf.MapTypeEndpoint, 5, "elf"), true)
 	write("endpoint-5.json", reserved)
 	write("endpoint-37.json", map[string]any{"version": 1, "extra": true})
 	if err := os.WriteFile(filepath.Join(s.dir, "endpoint-38.json"), []byte("{"), 0o600); err != nil {
@@ -141,32 +143,146 @@ func TestPluginUnregisterRefusesInvalidSlotBeforeTouchingRecords(t *testing.T) {
 	}
 }
 
-// A registration whose program cannot be loaded leaves the slot's record as
-// it was: the earlier record when there was one, none otherwise.
-func TestPluginRegisterFailurePutsTheRecordBack(t *testing.T) {
+// A malformed ELF, or a slot that is not one, is refused as an invalid
+// argument before any record is read or written: the slot's record stays
+// as it was even when the record directory cannot be written.
+func TestPluginRegisterRefusesBeforeRecording(t *testing.T) {
 	s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
 	s.SetRecordDir(t.TempDir())
-	bad := connect.NewRequest(recordedRequest(bpf.MapTypeEndpoint, 33, "not an ELF"))
-	if _, err := s.PluginRegister(context.Background(), bad); err == nil {
-		t.Fatal("an invalid ELF registered")
-	}
-	if recs, errs := s.records.list(); len(recs) != 0 || len(errs) != 0 {
-		t.Fatalf("a failed first registration left %v, %v", recs, errs)
-	}
-	if err := s.records.save(recordedRequest(bpf.MapTypeEndpoint, 33, "earlier")); err != nil {
+	if err := s.records.save(recordedRequest(bpf.MapTypeEndpoint, 33, "earlier"), true); err != nil {
 		t.Fatal(err)
 	}
 	earlier, _ := s.records.peek(bpf.MapTypeEndpoint, 33)
-	if _, err := s.PluginRegister(context.Background(), bad); err == nil {
-		t.Fatal("an invalid ELF registered")
+	s.records.write = func(string, []byte) error { return errors.New("read-only file system") }
+	for _, req := range []*v1.PluginRegisterRequest{
+		recordedRequest(bpf.MapTypeEndpoint, 33, "not an ELF"),
+		recordedRequest(bpf.MapTypeEndpoint, 5, "x"),
+	} {
+		_, err := s.PluginRegister(context.Background(), connect.NewRequest(req))
+		if connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("register %s %d: %v", req.MapType, req.Index, err)
+		}
 	}
 	if now, _ := s.records.peek(bpf.MapTypeEndpoint, 33); string(now) != string(earlier) {
-		t.Fatal("a failed registration changed the slot's record")
+		t.Fatal("a refused registration changed the slot's record")
 	}
-	// A slot that is not one is refused before a record path is built.
-	if _, err := s.PluginRegister(context.Background(),
-		connect.NewRequest(recordedRequest(bpf.MapTypeEndpoint, 5, "x"))); connect.CodeOf(err) != connect.CodeInvalidArgument {
-		t.Fatalf("reserved slot: %v", err)
+}
+
+// scriptedWrites makes the record writes behave as listed, one entry per
+// write: "ok" writes, "fail" fails before anything is written, "after"
+// writes (the rename is done) and then fails, as a directory fsync would.
+func scriptedWrites(t *testing.T, script ...string) func(string, []byte) error {
+	t.Helper()
+	n := 0
+	return func(path string, body []byte) error {
+		step := "ok"
+		if n < len(script) {
+			step = script[n]
+		}
+		n++
+		switch step {
+		case "fail":
+			return errors.New("write failed")
+		case "after":
+			if err := netresource.WriteFileAtomic(path, body); err != nil {
+				return err
+			}
+			return errors.New("sync failed after the rename")
+		}
+		return netresource.WriteFileAtomic(path, body)
+	}
+}
+
+// Every failure point of a registration that replaces program A with B,
+// against the invariant: after the call returns, the next start loads into
+// the slot exactly the program the slot holds, or loads nothing (an
+// incomplete record, logged); it never loads a program the slot does not
+// hold. The kernel slot is a map here, so this runs without root; the
+// fixture is a real plugin ELF because the checks before any record is
+// written parse and validate it.
+func TestPluginRegisterFailurePointsKeepTheInvariant(t *testing.T) {
+	elf, err := os.ReadFile(recordFixture)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the plugin fixture: make -C sdk/examples/plugin-end")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	const slot = 33
+	progA := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end", BpfElf: elf}
+	progB := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end",
+		BpfElf: append(append([]byte(nil), elf...), 0)} // the same program, other bytes: another sha256
+	sum := func(r *v1.PluginRegisterRequest) string {
+		h := sha256.Sum256(r.BpfElf)
+		return hex.EncodeToString(h[:])
+	}
+
+	for _, tc := range []struct {
+		name     string
+		writes   []string // the record writes after A is registered
+		loadFail bool
+		wantErr  bool
+		wantSlot *v1.PluginRegisterRequest // the slot after the call
+		wantNext *v1.PluginRegisterRequest // what the next start loads; nil: nothing
+	}{
+		{"success", nil, false, false, progB, progB},
+		{"incomplete write fails", []string{"fail"}, false, true, progA, progA},
+		{"incomplete write renamed, sync fails", []string{"after"}, false, true, progA, progA},
+		{"incomplete write renamed, sync fails, write-back fails", []string{"after", "fail"}, false, true, progA, nil},
+		{"load fails", nil, true, true, progA, progA},
+		{"load fails, write-back fails", []string{"ok", "fail"}, true, true, progA, nil},
+		{"complete write fails", []string{"ok", "fail"}, false, true, progB, nil},
+		{"complete write renamed, sync fails", []string{"ok", "after"}, false, true, progB, progB},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			kernel := map[uint32]string{}
+			loadFail := false
+			s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+			s.SetRecordDir(dir)
+			s.loadFn = func(msg *v1.PluginRegisterRequest, _ *ebpf.CollectionSpec) error {
+				if loadFail {
+					return connect.NewError(connect.CodeInvalidArgument, errors.New("verifier refused"))
+				}
+				kernel[msg.Index] = sum(msg)
+				return nil
+			}
+			if _, err := s.PluginRegister(context.Background(), connect.NewRequest(progA)); err != nil {
+				t.Fatalf("register A: %v", err)
+			}
+			s.records.write = scriptedWrites(t, tc.writes...)
+			loadFail = tc.loadFail
+			_, err := s.PluginRegister(context.Background(), connect.NewRequest(progB))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("register B: %v, want error %v", err, tc.wantErr)
+			}
+			if kernel[slot] != sum(tc.wantSlot) {
+				t.Fatalf("the slot holds %s, want %s", kernel[slot], sum(tc.wantSlot))
+			}
+
+			// The next start, over the same records.
+			restarted := map[uint32]string{}
+			next := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+			next.SetRecordDir(dir)
+			next.loadFn = func(msg *v1.PluginRegisterRequest, _ *ebpf.CollectionSpec) error {
+				restarted[msg.Index] = sum(msg)
+				return nil
+			}
+			next.RestoreRecorded()
+			loaded, ok := restarted[slot]
+			if ok && loaded != kernel[slot] {
+				t.Fatalf("the next start loads %s, but the slot held %s", loaded, kernel[slot])
+			}
+			if tc.wantNext == nil {
+				if ok {
+					t.Fatalf("the next start loads %s, want nothing", loaded)
+				}
+				return
+			}
+			if loaded != sum(tc.wantNext) {
+				t.Fatalf("the next start loads %q, want %s", loaded, sum(tc.wantNext))
+			}
+		})
 	}
 }
 
@@ -175,7 +291,7 @@ func TestPluginRegisterFailurePutsTheRecordBack(t *testing.T) {
 func TestRestoreRecordedSkipsUnloadable(t *testing.T) {
 	s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
 	s.SetRecordDir(t.TempDir())
-	if err := s.records.save(recordedRequest(bpf.MapTypeEndpoint, 33, "not an ELF")); err != nil {
+	if err := s.records.save(recordedRequest(bpf.MapTypeEndpoint, 33, "not an ELF"), true); err != nil {
 		t.Fatal(err)
 	}
 	if n := s.RestoreRecorded(); n != 0 {
@@ -289,7 +405,7 @@ func TestRestoreRecordedLoadsTheRegisteredProgramBPF(t *testing.T) {
 
 	// A record whose program is not in its slot (a start could not load
 	// it): unregister fails on the empty slot but drops the record.
-	if err := next.records.save(req); err != nil {
+	if err := next.records.save(req, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := next.PluginUnregister(ctx, unregister); err == nil {
