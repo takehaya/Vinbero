@@ -733,11 +733,11 @@ install 側の resolve は manager の記録に加えて kernel の device 実�
 netlink まで済んで state の persist だけ失敗した VrfDelete は error を返して manager に旧記録を
 残すので、manager だけを信じると解放済み ifindex へ grant を書けてしまうためです。
 
-この lock が閉じるのは 1 つの daemon run の中の窓です。daemon 再起動をまたぐと pinned map の
-grant は残り、再起動後に VRF device が作り直されて ifindex が変わっていれば古い grant は stale な
-番号を指します。これは owner plugin の最初の Apply の sweep で dispatch entry ごと回収されるまで
-続き、その間は ifindex-keyed な参照が持つ従来どおりの残余 (dead ifindex への fib-lookup miss で
-drop) に留まります。起動時に grant map を kernel と突き合わせて刈る reconcile は今後の課題です。
+この lock が閉じるのは 1 つの daemon run の中の窓です。grant の map は pin しないので、daemon を
+再起動すると空になります。古い ifindex を指す grant は残りませんが、plugin が SID を宣言し直して
+grant を書くまで、inventory から戻した SID の decap は grant が無いので drop します。この間は
+VrfDelete の grant の確認がその SID を見ないので、SID の decap 先の VRF も削除できます。削除
+すると、plugin の宣言し直しは VRF の解決で失敗し、SID は drop したままです。
 
 この判別は `tailcall_ctx_map` の `sid_entry.action` を読むので、plugin がその map を
 書けると action を偽造して判別を欺けます。`sid_function_map` と `sid_aux_map` は
