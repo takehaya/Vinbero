@@ -2,6 +2,7 @@ package packet
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net/netip"
@@ -268,6 +269,113 @@ func TestSrv6LayerDecodeErrors(t *testing.T) {
 			layer := &Srv6Layer{}
 			if err := layer.DecodeFromBytes(mustDecodeHex(t, tt.wire), gopacket.NilDecodeFeedback); err == nil {
 				t.Fatalf("DecodeFromBytes(%s) returned nil error", tt.wire)
+			}
+		})
+	}
+}
+
+// recordingDecodeFeedback records whether the decoder reported truncation.
+type recordingDecodeFeedback struct {
+	truncated bool
+}
+
+func (f *recordingDecodeFeedback) SetTruncated() { f.truncated = true }
+
+// decodeSrv6WithoutPanic runs DecodeFromBytes and turns a panic into a test
+// failure so a bounds bug is reported instead of aborting the test binary.
+func decodeSrv6WithoutPanic(t *testing.T, data []byte, df gopacket.DecodeFeedback) (layer *Srv6Layer, err error) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("DecodeFromBytes panicked on %x: %v", data, r)
+		}
+	}()
+	layer = &Srv6Layer{}
+	err = layer.DecodeFromBytes(data, df)
+	return layer, err
+}
+
+// TestSrv6LayerDecodeSegmentListBounds checks that the decoder rejects an SRH
+// whose data ends before the segment list named by Last Entry, and that it
+// decodes exactly Last Entry+1 segments when the data is long enough.
+func TestSrv6LayerDecodeSegmentListBounds(t *testing.T) {
+	// srh builds an 8-octet fixed part followed by count 16-octet segments.
+	srh := func(lastEntry uint8, count int) []byte {
+		out := make([]byte, 8, 8+16*count)
+		out[0] = 0x3a             // Next Header
+		out[1] = uint8(count * 2) // Hdr Ext Len in 8-octet units minus the fixed part
+		out[2] = 4                // Routing Type
+		out[4] = lastEntry
+		for j := 0; j < count; j++ {
+			seg := make([]byte, 16)
+			seg[0], seg[1], seg[2], seg[3] = 0x20, 0x01, 0x0d, 0xb8
+			binary.BigEndian.PutUint32(seg[12:], uint32(j+1))
+			out = append(out, seg...)
+		}
+		return out
+	}
+
+	tests := []struct {
+		name         string
+		wire         []byte
+		wantErr      bool
+		wantSegments int
+	}{
+		{
+			name:    "fixed part only, last entry zero",
+			wire:    mustDecodeHex(t, "3a00040000000000"),
+			wantErr: true,
+		},
+		{
+			name:    "fixed part only with hdr ext len, last entry zero",
+			wire:    mustDecodeHex(t, "3a02040100000000"),
+			wantErr: true,
+		},
+		{
+			name:         "last entry 0 with one segment",
+			wire:         srh(0, 1),
+			wantSegments: 1,
+		},
+		{
+			name:    "last entry 1 with one segment",
+			wire:    srh(1, 1),
+			wantErr: true,
+		},
+		{
+			name:         "last entry 1 with two segments",
+			wire:         srh(1, 2),
+			wantSegments: 2,
+		},
+		{
+			name:    "last entry 255 with 255 segments",
+			wire:    srh(255, 255),
+			wantErr: true,
+		},
+		{
+			name:         "last entry 255 with 256 segments",
+			wire:         srh(255, 256),
+			wantSegments: 256,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			df := &recordingDecodeFeedback{}
+			layer, err := decodeSrv6WithoutPanic(t, tt.wire, df)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("DecodeFromBytes returned nil error")
+				}
+				if !df.truncated {
+					t.Errorf("decoder did not call SetTruncated")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DecodeFromBytes: %v", err)
+			}
+			if got := len(layer.Segments); got != tt.wantSegments {
+				t.Errorf("len(Segments) = %d, want %d", got, tt.wantSegments)
 			}
 		})
 	}

@@ -46,7 +46,13 @@ func (i *Srv6Layer) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) err
 	i.Flags = data[5]
 	i.Tag = binary.BigEndian.Uint16(data[6:8])
 
-	for j := 0; j < int(i.LastEntry+1); j++ {
+	segments := int(i.LastEntry) + 1
+	if len(data) < 8+16*segments {
+		df.SetTruncated()
+		return fmt.Errorf("SRV6 layer too short for %d segments", segments)
+	}
+
+	for j := 0; j < segments; j++ {
 		startBit := 8 + 16*j
 		endBit := 24 + 16*j
 		var addr []byte
