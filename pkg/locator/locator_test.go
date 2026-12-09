@@ -88,6 +88,95 @@ func TestValidate_USID(t *testing.T) {
 	}
 }
 
+// TestValidate_EdgeCaseErrors covers validator checks that the existing
+// table neither reaches nor distinguishes by message.
+func TestValidate_EdgeCaseErrors(t *testing.T) {
+	cases := []struct {
+		name   string
+		base   func(*testing.T) Locator
+		mutate func(*Locator)
+		want   string
+	}{
+		{"invalid-prefix", makeClassic48, func(l *Locator) {
+			l.Prefix = netip.Prefix{}
+		}, "locator: invalid definition: prefix must be a valid IPv6 prefix"},
+		{"ipv4-prefix", makeClassic48, func(l *Locator) {
+			l.Prefix = netip.MustParsePrefix("10.0.0.0/8")
+		}, "locator: invalid definition: prefix must be a valid IPv6 prefix"},
+		{"classic-zero-function-len", makeClassic48, func(l *Locator) {
+			l.FunctionLen = 0
+			l.ArgumentLen = 80
+		}, "locator: invalid definition: function_len must be > 0"},
+		{"usid-node-len", makeUSID48, func(l *Locator) {
+			l.NodeLen = 8
+			l.Prefix = netip.MustParsePrefix("fd00:0:b001::/40")
+		}, "locator: invalid definition: uSID node_len must be 16 (F3216)"},
+		{"auto-end-exceeds-max", makeClassic48, func(l *Locator) {
+			l.FunctionAutoStart = 0
+			l.FunctionAutoEnd = 0x10000
+		}, "locator: invalid definition: function_auto_end (65536) exceeds function_len max (65535)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			loc := tc.base(t)
+			tc.mutate(&loc)
+			err := loc.Validate()
+			if !errors.Is(err, ErrInvalidLocator) {
+				t.Fatalf("Validate: got %v, want ErrInvalidLocator", err)
+			}
+			if err.Error() != tc.want {
+				t.Errorf("Validate message = %q, want %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+// TestValidate_ErrorPrecedence pins which single violation Validate
+// reports when a locator breaks several rules: the first check in the
+// validator's order wins.
+func TestValidate_ErrorPrecedence(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Locator)
+		want   string
+	}{
+		{"name-before-prefix", func(l *Locator) {
+			l.Name = ""
+			l.Prefix = netip.Prefix{}
+		}, "locator: invalid definition: name must be non-empty"},
+		{"prefix-before-lengths", func(l *Locator) {
+			l.Prefix = netip.MustParsePrefix("10.0.0.0/8")
+			l.BlockLen = 24
+		}, "locator: invalid definition: prefix must be a valid IPv6 prefix"},
+		{"classic-sum-before-function-len", func(l *Locator) {
+			l.FunctionLen = 0
+			l.ArgumentLen = 64
+		}, "locator: invalid definition: bit lengths must sum to 128 (got 112)"},
+		{"behavior-before-function-cap", func(l *Locator) {
+			l.FunctionLen = 40
+			l.ArgumentLen = 40
+			l.FunctionAutoEnd = 1 << 20
+		}, "locator: invalid definition: function_len > 24 is not supported (bitmap memory cost)"},
+		{"auto-start-before-auto-end-max", func(l *Locator) {
+			l.FunctionAutoStart = 0x10000
+			l.FunctionAutoEnd = 0x20000
+		}, "locator: invalid definition: function_auto_start (65536) exceeds function_len max (65535)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			loc := makeClassic48(t)
+			tc.mutate(&loc)
+			err := loc.Validate()
+			if !errors.Is(err, ErrInvalidLocator) {
+				t.Fatalf("Validate: got %v, want ErrInvalidLocator", err)
+			}
+			if err.Error() != tc.want {
+				t.Errorf("Validate message = %q, want %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
 func TestBuildSID_RoundTrip(t *testing.T) {
 	loc := makeClassic48(t)
 	for _, fn := range []uint32{0, 0x1, 0x10, 0xABCD, 0xFFFF} {
