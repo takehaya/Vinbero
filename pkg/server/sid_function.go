@@ -202,46 +202,19 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 	// (CreateServiceIngress uses a no-exist update). The defer unbinds it
 	// again when any later step fails.
 	if isProxyAction(v1.Srv6LocalAction(entry.Action)) {
-		ingress, err := s.buildServiceIngress(sidFunc)
-		if err != nil {
-			return err
-		}
-		ifaceIn := sidFunc.GetIfaceIn()
-		vlanIn := uint16(sidFunc.GetVlanIn())
-		prev, err := s.mapOps.CreateServiceIngress(ifaceIn, vlanIn, ingress)
+		unbind, err := s.bindProxyCircuit(sidFunc)
 		if err != nil {
 			return err
 		}
 		defer func() {
-			if committed {
-				return
-			}
-			// Fresh bind: unbind. Same-SID re-bind: restore the previous
-			// binding instead of leaving the circuit half-updated.
-			if prev == nil {
-				_ = s.mapOps.DeleteServiceIngress(ifaceIn, vlanIn)
-			} else {
-				_ = s.mapOps.RestoreServiceIngress(ifaceIn, vlanIn, prev)
+			if !committed {
+				unbind()
 			}
 		}()
 	}
 
-	// plugin_aux_index path: aux already owned by the PluginAux RPC
-	// lifecycle. CreateSidFunctionWithAuxIndex verifies the owner tag
-	// atomically with the bind so a racing Free cannot reassign the idx.
-	// SID functions live in the endpoint LPM map, so the owner tag is
-	// always derived against MapTypeEndpoint. Headend plugins (if they
-	// gain a separate plugin_aux_index path in the future) will need
-	// their own bind helper with a different map_type.
-	if sidFunc.PluginAuxIndex != 0 {
-		owner := bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, uint32(sidFunc.Action))
-		if err := s.mapOps.CreateSidFunctionWithAuxIndex(sidFunc.TriggerPrefix, entry, owner, bpf.OwnerRPC); err != nil {
-			return err
-		}
-	} else {
-		if err := s.mapOps.CreateSidFunction(sidFunc.TriggerPrefix, entry, aux, bpf.OwnerRPC); err != nil {
-			return err
-		}
+	if err := s.writeSidFunction(sidFunc, entry, aux); err != nil {
+		return err
 	}
 	committed = true
 
@@ -258,19 +231,68 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 	// stale binding now. Skip when the circuit is unchanged: the bind
 	// above already replaced it (same-SID re-bind).
 	if hadOldCircuit {
-		newProxy := isProxyAction(v1.Srv6LocalAction(entry.Action))
-		newIf := sidFunc.GetIfaceIn()
-		newVlan := uint16(sidFunc.GetVlanIn())
-		if !newProxy || oldIf != newIf || oldVlan != newVlan {
-			if err := s.mapOps.DeleteServiceIngress(oldIf, oldVlan); err != nil {
-				s.logger.Warn("failed to unbind the superseded proxy return circuit",
-					zap.String("trigger_prefix", sidFunc.TriggerPrefix),
-					zap.Uint32("iface_in", oldIf), zap.Uint32("vlan_in", uint32(oldVlan)),
-					zap.Error(err))
-			}
-		}
+		s.unbindSupersededCircuit(sidFunc, entry, oldIf, oldVlan)
 	}
 	return nil
+}
+
+// bindProxyCircuit binds the return circuit of the proxy SID sidFunc and
+// returns how to undo the bind: a fresh bind is unbound, a same-SID re-bind
+// restores the previous binding instead of leaving the circuit
+// half-updated.
+func (s *SidFunctionServer) bindProxyCircuit(sidFunc *v1.SidFunction) (func(), error) {
+	ingress, err := s.buildServiceIngress(sidFunc)
+	if err != nil {
+		return nil, err
+	}
+	ifaceIn := sidFunc.GetIfaceIn()
+	vlanIn := uint16(sidFunc.GetVlanIn())
+	prev, err := s.mapOps.CreateServiceIngress(ifaceIn, vlanIn, ingress)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		if prev == nil {
+			_ = s.mapOps.DeleteServiceIngress(ifaceIn, vlanIn)
+		} else {
+			_ = s.mapOps.RestoreServiceIngress(ifaceIn, vlanIn, prev)
+		}
+	}, nil
+}
+
+// writeSidFunction writes the SID entry of sidFunc owned by the RPC.
+//
+// plugin_aux_index path: aux already owned by the PluginAux RPC
+// lifecycle. CreateSidFunctionWithAuxIndex verifies the owner tag
+// atomically with the bind so a racing Free cannot reassign the idx.
+// SID functions live in the endpoint LPM map, so the owner tag is
+// always derived against MapTypeEndpoint. Headend plugins (if they
+// gain a separate plugin_aux_index path in the future) will need
+// their own bind helper with a different map_type.
+func (s *SidFunctionServer) writeSidFunction(sidFunc *v1.SidFunction, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry) error {
+	if sidFunc.PluginAuxIndex != 0 {
+		owner := bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, uint32(sidFunc.Action))
+		return s.mapOps.CreateSidFunctionWithAuxIndex(sidFunc.TriggerPrefix, entry, owner, bpf.OwnerRPC)
+	}
+	return s.mapOps.CreateSidFunction(sidFunc.TriggerPrefix, entry, aux, bpf.OwnerRPC)
+}
+
+// unbindSupersededCircuit drops the binding of the circuit oldIf/oldVlan
+// that the SID sidFunc owned before this create, unless the new entry is a
+// proxy on that same circuit. A failed unbind is logged.
+func (s *SidFunctionServer) unbindSupersededCircuit(sidFunc *v1.SidFunction, entry *bpf.SidFunctionEntry, oldIf uint32, oldVlan uint16) {
+	newProxy := isProxyAction(v1.Srv6LocalAction(entry.Action))
+	newIf := sidFunc.GetIfaceIn()
+	newVlan := uint16(sidFunc.GetVlanIn())
+	if newProxy && oldIf == newIf && oldVlan == newVlan {
+		return
+	}
+	if err := s.mapOps.DeleteServiceIngress(oldIf, oldVlan); err != nil {
+		s.logger.Warn("failed to unbind the superseded proxy return circuit",
+			zap.String("trigger_prefix", sidFunc.TriggerPrefix),
+			zap.Uint32("iface_in", oldIf), zap.Uint32("vlan_in", uint32(oldVlan)),
+			zap.Error(err))
+	}
 }
 
 func (s *SidFunctionServer) getUsidLocator(name string, action v1.Srv6LocalAction) (locator.Locator, error) {
