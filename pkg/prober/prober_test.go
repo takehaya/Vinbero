@@ -47,6 +47,7 @@ type fakeLive struct {
 	mu       sync.Mutex
 	bitmaps  map[uint32]uint64
 	deleted  []uint32
+	sets     int
 	setFails int
 	delFails int
 }
@@ -76,9 +77,17 @@ func (f *fakeLive) bitmap(groupID uint32) (uint64, bool) {
 	return bm, ok
 }
 
+// setCount reports how many bitmap writes were attempted.
+func (f *fakeLive) setCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sets
+}
+
 func (f *fakeLive) SetEcmpLive(groupID uint32, bitmap uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.sets++
 	if f.setFails > 0 {
 		f.setFails--
 		return errors.New("injected bitmap write failure")

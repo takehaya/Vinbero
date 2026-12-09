@@ -239,6 +239,122 @@ func TestProber_ReRegisterAdoptsPathIndex(t *testing.T) {
 	}
 }
 
+// Recovery from down needs Multiplier consecutive judged replies: the
+// first Multiplier-1 replies leave the bitmap down and the Multiplier-th
+// flips it. A judged miss in the middle restarts the count.
+func TestProber_RecoveryRequiresConsecutiveReplies(t *testing.T) {
+	const group = 40
+
+	// driveDown runs four silent rounds: the first sends, the next three
+	// are judged misses, which takes the path down at Multiplier 3.
+	driveDown := func(t *testing.T) (*Prober, *fakeWire, *fakeLive, *time.Time, *int) {
+		t.Helper()
+		p, fw, fl := testProber(t)
+		p.Register(group, []Target{target(0, "fd00::2")})
+		now := time.Unix(0, 0)
+		for i := 0; i < 4; i++ {
+			p.tick(now)
+			now = now.Add(100 * time.Millisecond)
+		}
+		if got, _ := fl.bitmap(group); got != 0 {
+			t.Fatalf("setup: bitmap = %b, want the path down", got)
+		}
+		seen := len(fw.sent)
+		return p, fw, fl, &now, &seen
+	}
+
+	// round runs one tick and optionally answers the probe it sent. The
+	// answer is judged by the next tick, so a judged reply appears one
+	// round after it was sent.
+	round := func(p *Prober, fw *fakeWire, now *time.Time, seen *int, answer bool) {
+		p.tick(*now)
+		*now = now.Add(100 * time.Millisecond)
+		if answer {
+			for _, s := range fw.sent[*seen:] {
+				reply(p, s, *now)
+			}
+		}
+		*seen = len(fw.sent)
+	}
+
+	t.Run("third consecutive judged reply brings it up", func(t *testing.T) {
+		p, fw, fl, now, seen := driveDown(t)
+		round(p, fw, now, seen, true) // judges the silent round's miss; reply 1
+		round(p, fw, now, seen, true) // judges reply 1
+		if got, _ := fl.bitmap(group); got != 0 {
+			t.Fatalf("bitmap = %b after 1 judged reply, want still down", got)
+		}
+		round(p, fw, now, seen, true) // judges reply 2
+		if got, _ := fl.bitmap(group); got != 0 {
+			t.Fatalf("bitmap = %b after 2 judged replies, want still down", got)
+		}
+		round(p, fw, now, seen, true) // judges reply 3
+		if got, _ := fl.bitmap(group); got != 1 {
+			t.Fatalf("bitmap = %b after 3 judged replies, want up", got)
+		}
+	})
+
+	t.Run("a judged miss restarts the count", func(t *testing.T) {
+		p, fw, fl, now, seen := driveDown(t)
+		round(p, fw, now, seen, true)  // judges the down round's miss; reply 1
+		round(p, fw, now, seen, true)  // judges reply 1
+		round(p, fw, now, seen, false) // judges reply 2 (streak 2); no reply
+		if got, _ := fl.bitmap(group); got != 0 {
+			t.Fatalf("bitmap = %b after 2 judged replies, want still down", got)
+		}
+		round(p, fw, now, seen, true) // judges the missed round; streak resets
+		round(p, fw, now, seen, true) // judges reply 1
+		round(p, fw, now, seen, true) // judges reply 2
+		if got, _ := fl.bitmap(group); got != 0 {
+			t.Fatalf("bitmap = %b after the streak was restarted and 2 replies, want still down", got)
+		}
+		round(p, fw, now, seen, true) // judges reply 3
+		if got, _ := fl.bitmap(group); got != 1 {
+			t.Fatalf("bitmap = %b after 3 replies since the miss, want up", got)
+		}
+	})
+}
+
+// A tick that changes no path state must not rewrite the bitmap; the write
+// is the expensive data-plane operation and a stable group should not
+// cause one per interval.
+func TestProber_StableStateDoesNotRewriteBitmap(t *testing.T) {
+	p, fw, fl := testProber(t)
+	p.Register(41, []Target{target(0, "fd00::2"), target(1, "fd00::3")})
+	if got := fl.setCount(); got != 1 {
+		t.Fatalf("initial writes = %d, want 1", got)
+	}
+
+	now := time.Unix(0, 0)
+	seen := 0
+	// Path 0 answers every round; path 1 stays silent and goes down on its
+	// third judged miss. Only that transition may write.
+	steps := []struct {
+		wantWrites int
+		note       string
+	}{
+		{1, "first round only sends"},
+		{1, "one judged miss"},
+		{1, "two judged misses"},
+		{2, "third judged miss takes the path down"},
+		{2, "stable after the transition"},
+		{2, "still stable"},
+	}
+	for _, st := range steps {
+		p.tick(now)
+		now = now.Add(100 * time.Millisecond)
+		for _, s := range fw.sent[seen:] {
+			if s.target.PathIndex == 0 {
+				reply(p, s, now)
+			}
+		}
+		seen = len(fw.sent)
+		if got := fl.setCount(); got != st.wantWrites {
+			t.Fatalf("%s: bitmap writes = %d, want %d", st.note, got, st.wantWrites)
+		}
+	}
+}
+
 // The Prober is shared by the BGP route goroutines (Register/Unregister),
 // the ProberService (Status), the reply reader and the ticker. The race
 // detector is the assertion here; the final registration makes sure the
