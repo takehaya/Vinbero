@@ -268,7 +268,7 @@ facet ごとに入口が違っても、name が同じなら同じ VRF に集ま�
 4. その vrf_id の headend entry がある → 拒否。vrf_id は二度と使わないので、残すと名前で消せない entry になるためです。拒否の理由は owner ごとの件数と、それを消す操作を示します。BGP の entry は binding を外すと非同期に消える (loc-rib を評価し直して取り消す) ので、unbind の直後は拒否されることがあります。消えてから削除をやり直します
    - operator の entry: `vbctl headend-v4 delete --vrf X` か `headend-v4 flush --yes --vrf X` (v6 も同じ)
    - owner の無い entry: `headend-v4 flush --yes --vrf X`
-   - control plane plugin の entry: plugin が宣言から外すか、`vbctl cplane unregister --name P` で登録を外す
+   - control plane plugin の entry: plugin が宣言から外すか、`vbctl plugin cplane unregister --name P` で登録を外す
    - BGP の entry: その経路を取り込む vrf-bgp binding を外す
    - entry が消えて owner の記録だけ残ったものは、operator と plugin の分を数えます (上の flush と plugin の宣言で消えます)。それ以外の owner の記録は、どの API も表示も削除もしないので数えず、VRF と一緒に消します
 

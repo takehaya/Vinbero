@@ -9,10 +9,10 @@ originates its customer route.
 In `l3vpn-2site`, Vinbero advertises `10.1.0.0/24` with explicit
 `vbctl sid create` + `vbctl bgp advertise-vpn` calls. Here, Vinbero advertises
 it **automatically from config**: `bgp.global.auto_advertise: true` plus a
-`vrf_bindings` entry with `redistribute: [static]`. The exporter
-(`pkg/bgp/export`) mints the End.DT4/DT6 service SID from `LOC1` and advertises
-the VRF-local prefix on its own — no `vbctl` call, the receive-direction mirror
-of `pkg/bgp/apply`.
+VRF binding with `redistribute: [static]` (`vbctl vrf-bgp bind` in
+`start.sh`). The exporter (`pkg/bgp/export`) mints the End.DT4/DT6 service SID
+from `LOC1` and advertises the VRF-local prefix on its own — no `vbctl`
+advertise call, the receive-direction mirror of `pkg/bgp/apply`.
 
 ## What differs from l3vpn-2site
 
@@ -21,12 +21,12 @@ of `pkg/bgp/apply`.
   `bgp.global.auto_advertise: true`; `bgp.global.next_hop` is the PE loopback
   (the BGP next hop must be a normal node address — a locator base is a
   subnet-router anycast address that a receiving PE treats as local, breaking
-  forwarding); `vrf_bindings` carries `rd` / `import_rts` / `export_rts` /
-  `default_locator` / `redistribute`.
-- **vinbero/start.sh**: no `vbctl sid create` / `bgp advertise-vpn`. The
-  customer route is added with `proto static` so the `redistribute: [static]`
-  allowlist forwards it (a bare `ip route` is `RTPROT_BOOT`, excluded to avoid
-  leaking casual routes into the VPN).
+  forwarding).
+- **vinbero/start.sh**: no `vbctl sid create` / `bgp advertise-vpn`. It binds
+  `vrf-cust` with `vbctl vrf-bgp bind` (`--rd`, `--rt`, `--default-locator`,
+  `--redistribute static`). The customer route is added with `proto static` so
+  the `redistribute: [static]` allowlist forwards it (a bare `ip route` is
+  `RTPROT_BOOT`, excluded to avoid leaking casual routes into the VPN).
 - **vinbero/start.sh** also makes `eth2` (the ce-tokyo port) an access circuit
   of `vrf-cust` (`vbctl vrf ac-add`). A received VPN route is installed in the
   VRF that imports it, and a packet is looked up in the VRF of the AC it

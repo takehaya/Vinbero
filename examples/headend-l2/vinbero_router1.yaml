@@ -24,5 +24,5 @@ settings:
       capacity: 1024
     headendv6:
       capacity: 1024
-    headendl2:
+    headend_l2:
       capacity: 1024

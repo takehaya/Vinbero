@@ -36,8 +36,8 @@ settings:
 # In-process BGP speaker with VRF-export driven auto-advertise.
 #
 # Unlike l3vpn-2site, this scenario advertises the customer prefix WITHOUT a
-# `vbctl bgp advertise-vpn` call: the locator, the VRF binding, and the
-# auto_advertise toggle are all declared here, so the exporter mints the
+# `vbctl bgp advertise-vpn` call: the locator and the auto_advertise toggle
+# are declared here and start.sh binds the VRF, so the exporter mints the
 # End.DT4/DT6 service SID and advertises 10.1.0.0/24 on its own once it sees
 # the route in the vrf-cust table. The locator is declared in config (not over
 # RPC) because the exporter resolves default_locator at startup, before any

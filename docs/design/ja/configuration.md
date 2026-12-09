@@ -4,12 +4,18 @@ Vinbero の daemon (`vinberod`) は YAML ファイル 1 本で設定します (`
 
 ## ファイル構造
 
-トップレベルは 2 セクション:
+トップレベルは 5 セクション:
 
 ```yaml
 internal:    # daemon 内部 (デバイス, BPF, server bind, logger)
   ...
 settings:    # 挙動フラグと map capacity
+  ...
+bgp:         # in-process BGP (--bgp-enabled で起動したときだけ読む)
+  ...
+vrfs:        # boot 時に宣言する VRF
+  ...
+prober:      # ECMP path group の liveness prober
   ...
 ```
 

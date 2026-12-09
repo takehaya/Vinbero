@@ -56,7 +56,7 @@ Docker、containerlab、sudo が必要。`vrf` カーネルモジュールは不
 各 PE (`pe-*/start.sh` と `pe-*/vinbero.yml` を参照):
 
 - customer 側ポート (`eth2`) を `br100` 経由で bd 100 に bridge し、`hl2` (headend-L2) エントリを登録する。あわせて、core からのフレームを `br100` に decap する `END_DT2` SID (ユニキャスト) と `END_DT2M` SID (BUM flood) を登録する。
-- bd 100 を EVPN import route target `65000:100` に、起動時に `vinbero.yml` の `bgp.vrf_bindings` で bind する。起動後に `vbctl bgp vrf-bind` で bind するのではなく config で bind することで、早く到着した相手の RT2/RT3 が bridge domain binding 不在で drop されるのを防ぐ。
+- bd 100 (VRF `evi-100` の bridge facet) を EVPN import route target `65000:100` に、`start.sh` の `vbctl vrf-bgp bind` で bind する。`br100` を attach した後、SID / headend の設定より前に bind することで、早く到着した相手の RT2/RT3 が bridge domain binding 不在で drop されるのを防ぐ。
 - `vbctl bgp advertise-evpn-mac` で自分の customer MAC を自分の End.DT2U SID 付きで、`vbctl bgp advertise-evpn-imet` で flood 宛先を自分の End.DT2M SID 付きで広告する。
 
 受信した RT2 は `fdb_map[bd, peer-MAC] → bd_peer(End.DT2U SID)` をインストールし、XDP headend がユニキャストフレームをその SID へ H.Encaps.L2 する。受信した RT3 は flood 用の `bd_peer(End.DT2M SID)` をインストールし、TC の clone-to-self BUM 経路がそこへ複製する。
