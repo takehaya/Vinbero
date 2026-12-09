@@ -766,6 +766,31 @@ callback の引数、helper の memory 引数を通じて渡す pointer は追�
 semi-trusted 前提の best-effort です。第三者や tenant 提供の ELF を許す運用に広げる場合は、
 integrity map を plugin から参照させない host-owned な grant map など構造的な隔離が要ります。
 
+### 動いている SID の aux と slot の変更
+
+plugin が持っている SID を、名前、locator、argument の長さ、decap VRF を変えずに、aux の
+bytes か slot だけを変えて宣言し直すと、host は dispatch entry を消さずに置き換えます。
+新しい aux を別の aux index に書き、decap SID ならその index の grant を書いてから、同じ
+key の entry を新しい slot と aux index に書き換えます。LPM trie の 1 key の書き換えは
+読む側から見て一度に起きるので、packet は古い組か新しい組のどちらかで処理され、SID が
+見つからない瞬間はありません。address も変わらないので、その SID を使う経路は withdraw
+しません。古い aux index は、entry を読み終えた packet がまだ使っているかもしれないので
+1 秒待ち、grant を消してから解放します。
+
+inventory の記録は entry より先に新しい宣言で書きます。途中で失敗したら、書いた新しい
+index を戻し、記録を古い宣言に書き戻して、古い組のまま宣言を失敗させます。書き戻しにも
+失敗すると記録だけが新しくなりますが、次の起動で記録と entry が一致しないので、entry を
+作り直します。停止や戻せなかった失敗で、どの entry も指さない built-in の aux index が
+残ったら、次の起動で grant と一緒に解放します。
+
+置き換えの間は、1 つの SID が aux index を 2 つ (decap SID なら grant も 2 つ) 使います。
+空きの半分を超える数の SID を一度に変えると、足りない分の宣言は失敗し、古い組のまま
+残ります。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID と、
+locator か argument の長さを変える宣言は、これまでどおり entry を消して作り直します。
+再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、
+scope の外の SID として外すからです。slot を移すときは、古い slot と新しい slot の両方を
+scope に入れて再登録します。
+
 ## plugin から見た登録内容
 
 claim、family、capability と scope は登録で operator が一度だけ書きます。

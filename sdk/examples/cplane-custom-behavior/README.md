@@ -269,6 +269,13 @@ The configuration picks the mode:
   slot is where its eBPF half lives; [`../plugin-custom-behavior`](../plugin-custom-behavior)
   is that half, and the two are exercised together by the
   `cplane-plugin-2site` interop scenario.
+  Registering again with only a different `slot` keeps the SID, as long as
+  the registration has no input policy and its scope still covers the old
+  slot as well as the new one: the daemon points the SID's dispatch entry at
+  the new slot in one map update, so the SID keeps its address, its traffic
+  is not dropped and its advertisement is not withdrawn. A scope that no
+  longer covers the old slot removes the SID before the plugin can declare
+  it again, and a different `locator` removes it and allocates another.
 - **Advertising.** Any of `prefix`, `next_hop` or `vrf`, which also
   allocates. `prefix` and `next_hop` are both required: the daemon refuses
   an advertisement with no next hop rather than guessing one.
