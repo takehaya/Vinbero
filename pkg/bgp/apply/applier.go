@@ -146,8 +146,8 @@ type Applier struct {
 	mupWriteFailed bool
 	// retained is the earlier run's forwarding state, kept under graceful
 	// restart until SweepRetained (guarded by vpnMu once routes arrive);
-	// nil otherwise. unicast tracks the unicast prefixes this run
-	// installed, under graceful restart only.
+	// nil otherwise. unicast tracks the unicast prefixes whose removal
+	// failed and, under graceful restart, those this run installed.
 	retained *retainedState
 	unicast  *unicastHeld
 	logger   *zap.Logger
@@ -179,6 +179,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		mupGateRefs:  make(map[mupGateKey]int),
 		mupGateDebt:  make(map[mupGateKey]int),
 		mupT1STStale: make(map[mupT1STEntry]struct{}),
+		unicast:      newUnicastHeld(),
 		logger:       logger.Named("bgp.apply"),
 	}
 	for _, option := range options {
@@ -555,14 +556,15 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, withdraw bool) {
 			zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
-	unlock := a.unicast.lock()
-	defer unlock()
+	a.unicast.mu.Lock()
+	defer a.unicast.mu.Unlock()
+	defer a.flushTrackedFailure(&a.unicast.removeFailed)
 	if withdraw {
-		if err := a.fib.Delete(prefix); err != nil {
+		// A failed removal stays pending for the tracked pass.
+		if err := a.removeUnicastLocked(prefix); err != nil {
 			a.logger.Error("withdraw unicast route",
 				zap.String("prefix", ur.Prefix), zap.Error(err))
 		}
-		a.unicast.setLocked(prefix, false)
 		return
 	}
 	r := fib.Route{Prefix: prefix}
@@ -576,11 +578,14 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, withdraw bool) {
 		r.NextHops = []fib.NextHop{{Gw: nh}}
 	}
 	if err := a.fib.Add(r); err != nil {
+		// A pending removal of the prefix stays: what the kernel holds for
+		// it, if anything, is the withdrawn route, not one this announce
+		// installed.
 		a.logger.Error("install unicast route",
 			zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
-	a.unicast.setLocked(prefix, true)
+	a.unicast.installedLocked(prefix)
 	a.logger.Info("unicast route installed", zap.String("prefix", ur.Prefix))
 }
 

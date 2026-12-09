@@ -12,12 +12,12 @@ import (
 // must appear under its own label; swapping the fields would miscount the
 // retry without failing anything else.
 func TestTrackedWriteError_Error(t *testing.T) {
-	e := &TrackedWriteError{VPN: 3, MUP: 5, EVPN: 7}
-	if got, want := e.Failed(), 15; got != want {
+	e := &TrackedWriteError{VPN: 3, MUP: 5, EVPN: 7, Unicast: 11}
+	if got, want := e.Failed(), 26; got != want {
 		t.Errorf("Failed() = %d, want %d", got, want)
 	}
 	msg := e.Error()
-	for _, want := range []string{"3 VPN", "5 MUP", "7 EVPN"} {
+	for _, want := range []string{"3 VPN", "5 MUP", "7 EVPN", "11 unicast"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("Error() = %q, want it to contain %q", msg, want)
 		}
