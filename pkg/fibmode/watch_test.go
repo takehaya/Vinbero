@@ -23,12 +23,18 @@ type fakeMaps struct {
 	local4   []netip.Addr
 	ops      []string
 	failMode bool
+	// failAll refuses every mode write, including the full lookup; failLocal
+	// refuses the local-address map; onSync runs before the local-address
+	// write without the lock held.
+	failAll   bool
+	failLocal bool
+	onSync    func()
 }
 
 func (m *fakeMaps) SetFibGlobalMode(v4, v6 bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.failMode && (v4 || v6) {
+	if m.failAll || m.failMode && (v4 || v6) {
 		return errors.New("map write refused")
 	}
 	m.v4, m.v6 = v4, v6
@@ -37,8 +43,14 @@ func (m *fakeMaps) SetFibGlobalMode(v4, v6 bool) error {
 }
 
 func (m *fakeMaps) SyncFibLocal(v4, v6 []netip.Addr) error {
+	if m.onSync != nil {
+		m.onSync()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failLocal {
+		return errors.New("local map write refused")
+	}
 	m.local4 = slices.Clone(v4)
 	m.ops = append(m.ops, fmt.Sprintf("local %d %d", len(v4), len(v6)))
 	return nil
@@ -281,7 +293,7 @@ func TestWatcherLocalChangeLeavesDirectFirst(t *testing.T) {
 		n := len(m.local4)
 		ops := slices.Clone(m.ops)
 		m.mu.Unlock()
-		if n == 4 {
+		if n == 4 && len(ops) == 4 {
 			// The IPv4 map changed only while IPv4 was off.
 			want := []string{"mode true false", "mode false false", "local 4 2", "mode true true"}
 			if !slices.Equal(ops, want) {
@@ -290,7 +302,7 @@ func TestWatcherLocalChangeLeavesDirectFirst(t *testing.T) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the new local address never reached the map; writes %v", ops)
+			t.Fatalf("the new local address or the mode write never reached the maps; writes %v", ops)
 		}
 		time.Sleep(time.Millisecond)
 	}
