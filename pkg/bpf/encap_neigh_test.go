@@ -584,6 +584,7 @@ func TestEncapMapWritersNotify(t *testing.T) {
 		"deleteSidFunctionInternal":   "zeroes the aux of a deleted SID",
 		"PutPluginAux":                "plugin-defined aux; End.B6 policies are built-in aux",
 		"FreePluginAux":               "zeroes a freed aux slot",
+		"freeBuiltinAux":              "zeroes a freed aux slot",
 	}
 	fset := token.NewFileSet()
 	files, err := filepath.Glob("*.go")
