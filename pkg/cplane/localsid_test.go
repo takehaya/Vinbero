@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 
@@ -746,6 +747,62 @@ func TestLocalSIDSweepsLeftoversFromAPreviousRun(t *testing.T) {
 	}
 	if _, ok := sids.entryFor(got[0].SID.String() + "/128"); !ok {
 		t.Error("the newly declared SID was not installed")
+	}
+}
+
+// The daemon keeps the function of every installed SID from new
+// allocations at start, so the sweep that deletes a previous run's leftover
+// gives the function back -- but only after the delete succeeded, and never
+// for an address a live SID still holds at another prefix length.
+func TestLocalSIDSweepReleasesLeftoverFunctions(t *testing.T) {
+	alloc := &fakeAllocator{}
+	sids := newFakeSIDOps()
+	set := NewLocalSIDSet(alloc, sids, nil, nil)
+	for _, p := range []string{"fd00:9::1/128", "fd00:9::3/128"} {
+		if err := sids.CreateSidFunction(p, &bpf.SidFunctionEntry{Action: 33}, nil, ownerA); err != nil {
+			t.Fatalf("seed %s: %v", p, err)
+		}
+	}
+	sids.delFailOn = "fd00:9::3/128"
+	if _, _, err := set.Apply(ownerA, []LocalSID{{Name: "svc-a", Locator: "main", Slot: 33}}, unlimited); err == nil {
+		t.Fatal("the sweep's failed delete was not reported")
+	}
+	if !slices.Equal(alloc.released, []netip.Addr{netip.MustParseAddr("fd00:9::1")}) {
+		t.Fatalf("released %v, want only fd00:9::1 (fd00:9::3 was not deleted)", alloc.released)
+	}
+
+	// An address a live SID holds is never released, whatever prefix the
+	// swept entry had.
+	alloc.released = nil
+	held := map[netip.Addr]struct{}{netip.MustParseAddr("fd00:1::1"): {}}
+	set.releaseSweptAddress("fd00:1::1/128", held, map[netip.Addr]int{netip.MustParseAddr("fd00:1::1"): 1})
+	set.releaseSweptAddress("fd00:9::5/128", held, map[netip.Addr]int{netip.MustParseAddr("fd00:9::5"): 1})
+	if !slices.Equal(alloc.released, []netip.Addr{netip.MustParseAddr("fd00:9::5")}) {
+		t.Fatalf("released %v, want only fd00:9::5", alloc.released)
+	}
+}
+
+// A swept leftover that shares its address with another installed entry
+// (another owner's, at a different prefix length) does not release the
+// function the other entry still uses.
+func TestLocalSIDSweepKeepsASharedAddress(t *testing.T) {
+	alloc := &fakeAllocator{}
+	sids := newFakeSIDOps()
+	if err := sids.CreateSidFunction("fd00:9::/64", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA); err != nil {
+		t.Fatal(err)
+	}
+	if err := sids.CreateSidFunction("fd00:9::/128", &bpf.SidFunctionEntry{Action: 34}, nil, ownerB); err != nil {
+		t.Fatal(err)
+	}
+	set := NewLocalSIDSet(alloc, sids, nil, nil)
+	if _, _, err := set.Apply(ownerA, []LocalSID{{Name: "svc-a", Locator: "main", Slot: 33}}, unlimited); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := sids.entryFor("fd00:9::/64"); ok {
+		t.Fatal("the leftover was not swept")
+	}
+	if len(alloc.released) != 0 {
+		t.Fatalf("released %v while ownerB's fd00:9::/128 is still installed", alloc.released)
 	}
 }
 

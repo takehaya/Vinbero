@@ -98,6 +98,11 @@ type bgpComponents struct {
 	// installed, under graceful restart; nil otherwise. Built whether or
 	// not this run advertises, so they are reserved and swept either way.
 	retainedSIDs *export.RetainedSIDs
+	// installedSIDs keeps the functions of the SIDs installed in the pinned
+	// map at start from new allocations (MarkInstalledSIDs); its stale
+	// exporter SIDs are swept with the retained ones, or at start without
+	// graceful restart.
+	installedSIDs *export.InstalledSIDs
 }
 
 func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *vrfbgp.Manager) error {
@@ -178,14 +183,20 @@ func initBGPControlPlane(
 	if err := restoreLocators(locatorMgr, restoredLocators, configLocators, vin.GetResourceManager(), lg); err != nil {
 		return nil, fmt.Errorf("locators: %w", err)
 	}
-	if !bgpEnabled {
-		return bc, nil
-	}
 	// Under graceful restart the service SIDs the earlier run advertised are
 	// reserved now: the locators are registered, and nothing has allocated
 	// from them yet (the exporters and the plugins come later).
-	if cfg.Setting.GracefulRestart.Enabled {
+	gracefulRestart := bgpEnabled && cfg.Setting.GracefulRestart.Enabled
+	if gracefulRestart {
 		bc.retainedSIDs = export.RetainSIDs(vin.GetMapOperations(), locatorMgr, lg.Named("bgp.export"))
+	}
+	// Then every other installed SID's function, so no allocation hands out
+	// the address of an entry that is still installed.
+	if ops := vin.GetMapOperations(); ops != nil {
+		bc.installedSIDs = markInstalledSIDs(ops, locatorMgr, gracefulRestart, lg.Named("bgp.export"))
+	}
+	if !bgpEnabled {
+		return bc, nil
 	}
 	// Load config-time VRF <-> route-target bindings before the BGP session
 	// starts receiving. EVPN routes require a bridge-domain binding to be
@@ -965,6 +976,19 @@ func startBGPRuntime(
 	return runCleanups, nil
 }
 
+// markInstalledSIDs keeps the installed SIDs' functions from new
+// allocations. The earlier run's exporter SIDs nothing took back are removed
+// at once without graceful restart (the peers dropped their routes with the
+// sessions), and at the restart sweep with it (newRestartSync), so they go
+// on serving the peers' stale routes until then.
+func markInstalledSIDs(ops export.InstalledSIDOps, locs *locator.Manager, gracefulRestart bool, lg *zap.Logger) *export.InstalledSIDs {
+	installed := export.MarkInstalledSIDs(ops, locs, lg)
+	if !gracefulRestart {
+		installed.SweepStale()
+	}
+	return installed
+}
+
 // newRestartSync builds what removes the forwarding state the earlier run
 // left, under graceful restart: the applier's and the exporter's, once every
 // neighbor sent the End-of-RIB marker of each graceful restart family it is
@@ -978,7 +1002,7 @@ func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponent
 	}
 	sweep := func(reason string, elapsed time.Duration) {
 		res, err := bc.applier.SweepRetained()
-		sids := bc.retainedSIDs.Sweep()
+		sids := bc.retainedSIDs.Sweep() + bc.installedSIDs.SweepStale()
 		lg.Info("graceful restart: removed the forwarding state of the earlier run that BGP did not deliver again",
 			zap.String("reason", reason), zap.Duration("after", elapsed),
 			zap.Int("vpn_triggers", res.Triggers), zap.Int("vpn_groups", res.Groups),

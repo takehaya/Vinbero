@@ -179,3 +179,55 @@ func TestAllocator_WordBoundaryWalk(t *testing.T) {
 		t.Errorf("auto after word fill: got %d, want 64", got)
 	}
 }
+
+// A release does not move the cursor back: the next auto allocation is the
+// next free function above the cursor, not the one just freed. Routes peers
+// have not withdrawn yet may still name the freed SID.
+func TestAllocator_ReleaseDoesNotRewind(t *testing.T) {
+	loc := makeClassic48(t)
+	a := NewBitmapAllocator(&loc)
+	first, _ := a.Allocate(nil)
+	second, _ := a.Allocate(nil)
+	a.Release(first)
+	got, err := a.Allocate(nil)
+	if err != nil || got == first || got != second+1 {
+		t.Fatalf("after releasing %#x: got %#x err=%v, want %#x", first, got, err, second+1)
+	}
+}
+
+// Past the end of the auto range the cursor wraps, and a function released
+// earlier is handed out again only once every other free function has been.
+// The release happens with the cursor above it, so a rewinding allocator
+// would hand it out next.
+func TestAllocator_ReleasedComesBackAfterWrap(t *testing.T) {
+	loc := makeClassic48(t)
+	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x13
+	a := NewBitmapAllocator(&loc)
+	for i := 0; i < 3; i++ { // 0x10-0x12; the cursor is at 0x13
+		if _, err := a.Allocate(nil); err != nil {
+			t.Fatalf("fill %d: %v", i, err)
+		}
+	}
+	a.Release(0x11)
+	for _, want := range []uint32{0x13, 0x11} {
+		if got, err := a.Allocate(nil); err != nil || got != want {
+			t.Fatalf("got %#x err=%v, want %#x", got, err, want)
+		}
+	}
+}
+
+// A function taken explicitly (as the start-time marking of installed SIDs
+// does) is not passed by the cursor; when it is released, the cursor moves
+// past it, so it is not the next auto allocation either.
+func TestAllocator_ReleasedAheadOfTheCursorIsPassed(t *testing.T) {
+	loc := makeClassic48(t)
+	a := NewBitmapAllocator(&loc)
+	fn := loc.FunctionAutoStart
+	if _, err := a.Allocate(&fn); err != nil {
+		t.Fatal(err)
+	}
+	a.Release(fn)
+	if got, err := a.Allocate(nil); err != nil || got == fn {
+		t.Fatalf("after releasing %#x taken explicitly: got %#x err=%v", fn, got, err)
+	}
+}

@@ -533,6 +533,12 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 	for _, got := range l.live[owner] {
 		held[got.dispatchPrefix()] = struct{}{}
 	}
+	heldAddrs := make(map[netip.Addr]struct{})
+	for _, byName := range l.live {
+		for _, got := range byName {
+			heldAddrs[got.SID] = struct{}{}
+		}
+	}
 	l.mu.Unlock()
 
 	entries, err := l.sids.ListSidFunctions()
@@ -540,8 +546,12 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 		return fmt.Errorf("local sid: list existing entries: %w", err)
 	}
 	prefixes := make([]string, 0, len(entries))
+	remaining := make(map[netip.Addr]int, len(entries))
 	for prefix := range entries {
 		prefixes = append(prefixes, prefix)
+		if p, err := netip.ParsePrefix(prefix); err == nil {
+			remaining[p.Masked().Addr()]++
+		}
 	}
 	sort.Strings(prefixes)
 
@@ -559,6 +569,7 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 		if err := l.sids.DeleteSidFunction(prefix, owner); err != nil {
 			return fmt.Errorf("local sid: sweep %s: %w", prefix, err)
 		}
+		l.releaseSweptAddress(prefix, heldAddrs, remaining)
 	}
 
 	// Marked done only now. Setting it up front would turn one transient
@@ -569,6 +580,26 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 	l.swept[owner] = true
 	l.mu.Unlock()
 	return nil
+}
+
+// releaseSweptAddress gives back the function of a swept leftover entry,
+// which the daemon kept from new allocations at start because the entry was
+// installed (export.MarkInstalledSIDs). The function stays in use while a
+// live SID holds the address or another installed entry is still at it (a
+// different prefix length); remaining counts the entries left at each
+// address. The allocator ignores an address it has no binding for or that
+// is reserved.
+func (l *LocalSIDSet) releaseSweptAddress(prefix string, heldAddrs map[netip.Addr]struct{}, remaining map[netip.Addr]int) {
+	p, err := netip.ParsePrefix(prefix)
+	if err != nil || l.alloc == nil {
+		return
+	}
+	addr := p.Masked().Addr()
+	remaining[addr]--
+	if _, held := heldAddrs[addr]; held || remaining[addr] > 0 {
+		return
+	}
+	l.alloc.ReleaseSID(addr)
 }
 
 // ReleaseOwner removes every local SID an owner holds. It is what

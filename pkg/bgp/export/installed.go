@@ -1,0 +1,254 @@
+package export
+
+import (
+	"errors"
+	"net/netip"
+	"sort"
+	"sync"
+
+	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
+)
+
+// InstalledSIDOps is what MarkInstalledSIDs needs: the pinned
+// sid_function_map with its owners, and the delete for the sweep.
+// *bpf.MapOperations satisfies it.
+type InstalledSIDOps interface {
+	ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error)
+	GetSidFunctionOwner(triggerPrefix string) (bpf.OwnerTag, bool, error)
+	DeleteSidFunction(triggerPrefix string, requester bpf.OwnerTag) error
+}
+
+// InstalledSIDs keeps the functions of the SIDs installed in the pinned
+// sid_function_map at start away from every allocation until their entries
+// are deleted. The locator allocator starts empty on every run, so without
+// it a new allocation could hand out the address of an entry that is still
+// installed, and CreateSidFunction (an upsert for the same owner) would
+// replace that entry while peers may still send it traffic.
+//
+// Built-in entries that reach it are the earlier run's exporter SIDs that
+// nothing took back: the EVPN End.DT2U/DT2M after a crash (a clean stop
+// deletes them, EVPNExporter.Close), and the End.DT4/DT6 when graceful
+// restart is off (RetainSIDs reserves them first when it is on). SweepStale
+// deletes those and releases their functions. Every other marked function
+// is released by its owner's delete path (an operator's sid delete, the
+// plugin leftovers sweep), which finds the binding marking recorded.
+type InstalledSIDs struct {
+	mu       sync.Mutex
+	sidOps   InstalledSIDOps
+	locators *locator.Manager
+	logger   *zap.Logger
+	stale    map[netip.Addr]staleEntry
+}
+
+// staleEntry is what a stale exporter SID's entry held when it was marked;
+// the sweep removes it only while it still holds that (an entry replaced in
+// between is someone else's now).
+type staleEntry struct {
+	action   uint8
+	auxIndex uint16
+}
+
+// MarkInstalledSIDs marks the function of every installed SID of a
+// registered locator as in use. Call it once the locators are registered
+// and the earlier run's reservations are taken (plugin inventory,
+// RetainSIDs), before anything else allocates. A function already in use
+// stays with its holder. If the map cannot be listed nothing is marked.
+func MarkInstalledSIDs(sidOps InstalledSIDOps, locators *locator.Manager, logger *zap.Logger) *InstalledSIDs {
+	s := &InstalledSIDs{sidOps: sidOps, locators: locators, logger: logger, stale: make(map[netip.Addr]staleEntry)}
+	if sidOps == nil || locators == nil {
+		return s
+	}
+	entries, err := sidOps.ListSidFunctions()
+	if err != nil {
+		logger.Error("list the installed SIDs; their functions are not kept from new allocations", zap.Error(err))
+		return s
+	}
+	// Longest prefix first: of the entries at one address, a /128 (the shape
+	// of every SID the exporters mint) takes the binding, so a stale exporter
+	// SID is still found when a shorter entry shares its address.
+	prefixes := make([]string, 0, len(entries))
+	bits := make(map[string]int, len(entries))
+	for prefix := range entries {
+		prefixes = append(prefixes, prefix)
+		if p, err := netip.ParsePrefix(prefix); err == nil {
+			bits[prefix] = p.Bits()
+		}
+	}
+	sort.Slice(prefixes, func(i, j int) bool {
+		if bits[prefixes[i]] != bits[prefixes[j]] {
+			return bits[prefixes[i]] > bits[prefixes[j]]
+		}
+		return prefixes[i] < prefixes[j]
+	})
+	marked := 0
+	for _, prefix := range prefixes {
+		if s.mark(prefix, entries[prefix]) {
+			marked++
+		}
+	}
+	if marked > 0 {
+		logger.Info("kept the functions of installed SIDs from new allocations",
+			zap.Int("sids", marked), zap.Int("stale_exporter_sids", len(s.stale)))
+	}
+	return s
+}
+
+// mark reserves the function of one installed SID and reports whether it
+// recorded the binding (so a delete releases it). The most specific
+// registered locator of which the address is a canonical SID gets the
+// binding; every other locator that contains it has the function occupied,
+// so an entry inside nested locators is kept from all of them. A built-in
+// owned entry it bound is remembered for SweepStale.
+func (s *InstalledSIDs) mark(prefix string, entry *bpf.SidFunctionEntry) bool {
+	p, err := netip.ParsePrefix(prefix)
+	if err != nil {
+		return false
+	}
+	sid := p.Masked().Addr()
+	locs := s.locators.List()
+	sort.Slice(locs, func(i, j int) bool { return locs[i].Prefix.Bits() > locs[j].Prefix.Bits() })
+	bound, claimed := false, false
+	for i := range locs {
+		fn, ok := canonicalFunction(&locs[i], sid)
+		if !ok {
+			continue
+		}
+		if claimed {
+			_ = s.locators.Occupy(locs[i].Name, fn)
+			continue
+		}
+		claimed = true
+		bound = s.bind(prefix, locs[i].Name, fn)
+	}
+	if !bound {
+		return false
+	}
+	owner, known, err := s.sidOps.GetSidFunctionOwner(prefix)
+	if err != nil {
+		s.logger.Warn("read an installed SID's owner; its function stays in use",
+			zap.String("sid", prefix), zap.Error(err))
+		return true
+	}
+	if known && owner == bpf.OwnerBuiltin && p.Bits() == 128 && entry != nil {
+		s.stale[sid] = staleEntry{action: entry.Action, auxIndex: entry.AuxIndex}
+	}
+	return true
+}
+
+// bind records the binding of fn in the locator name; false when the
+// function is already in use (its holder keeps it) or cannot be taken.
+func (s *InstalledSIDs) bind(prefix, name string, fn uint32) bool {
+	if _, _, err := s.locators.AllocateSID(name, &fn); err != nil {
+		if !errors.Is(err, locator.ErrFunctionInUse) {
+			s.logger.Warn("keep an installed SID's function from new allocations",
+				zap.String("sid", prefix), zap.Error(err))
+		}
+		return false
+	}
+	return true
+}
+
+// canonicalFunction returns the function of sid in loc when sid is exactly
+// the SID loc builds for it: a direct SID with other bits set (an argument,
+// say) is not an allocation of loc and is left alone.
+func canonicalFunction(loc *locator.Locator, sid netip.Addr) (uint32, bool) {
+	fn, ok, err := loc.ParseSID(sid)
+	if err != nil || !ok {
+		return 0, false
+	}
+	built, err := loc.BuildSID(fn)
+	if err != nil || built != sid {
+		return 0, false
+	}
+	return fn, true
+}
+
+// SweepStale deletes the earlier run's exporter SIDs nothing took back and
+// releases their functions, and returns how many it removed. A function is
+// released only after its entry was deleted; one whose delete failed stays
+// in use and is tried again by the next call. Call it at the graceful
+// restart sweep, or right after MarkInstalledSIDs without graceful restart.
+func (s *InstalledSIDs) SweepStale() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.stale) == 0 {
+		return 0
+	}
+	entries, err := s.sidOps.ListSidFunctions()
+	if err != nil {
+		s.logger.Warn("list the installed SIDs before removing stale exporter SIDs; kept for the next start", zap.Error(err))
+		return 0
+	}
+	// Another entry at the same address (a shorter prefix, say) still needs
+	// the function after the stale one is gone.
+	sharing := byAddress(entries)
+	sids := make([]netip.Addr, 0, len(s.stale))
+	for sid := range s.stale {
+		sids = append(sids, sid)
+	}
+	sort.Slice(sids, func(i, j int) bool { return sids[i].Less(sids[j]) })
+	n := 0
+	for _, sid := range sids {
+		prefix := sid.String() + "/128"
+		if cur, ok := entries[prefix]; !ok || cur.Action != s.stale[sid].action || cur.AuxIndex != s.stale[sid].auxIndex {
+			// Removed or replaced since start: not this run's leftover any
+			// more, and its function may be someone else's now. It stays in
+			// use until the next start.
+			delete(s.stale, sid)
+			continue
+		}
+		if err := s.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
+			s.logger.Warn("remove an earlier run's exporter SID; its function stays in use",
+				zap.String("sid", sid.String()), zap.Error(err))
+			continue
+		}
+		delete(s.stale, sid)
+		n++
+		if othersAt(sharing[sid], prefix) {
+			continue
+		}
+		s.locators.ReleaseSID(sid)
+	}
+	if n > 0 {
+		s.logger.Info("removed the earlier run's exporter SIDs nothing took back", zap.Int("sids", n))
+	}
+	return n
+}
+
+// entriesByAddress lists the installed entries' prefixes by masked address.
+func entriesByAddress(sidOps interface {
+	ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error)
+}) (map[netip.Addr][]string, error) {
+	entries, err := sidOps.ListSidFunctions()
+	if err != nil {
+		return nil, err
+	}
+	return byAddress(entries), nil
+}
+
+func byAddress(entries map[string]*bpf.SidFunctionEntry) map[netip.Addr][]string {
+	out := make(map[netip.Addr][]string, len(entries))
+	for prefix := range entries {
+		if p, err := netip.ParsePrefix(prefix); err == nil {
+			out[p.Masked().Addr()] = append(out[p.Masked().Addr()], prefix)
+		}
+	}
+	return out
+}
+
+// othersAt reports whether any prefix other than self is installed at an
+// address.
+func othersAt(prefixes []string, self string) bool {
+	for _, p := range prefixes {
+		if p != self {
+			return true
+		}
+	}
+	return false
+}

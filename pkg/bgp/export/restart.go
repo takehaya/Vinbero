@@ -220,14 +220,24 @@ func (r *RetainedSIDs) Sweep() int {
 	defer r.mu.Unlock()
 	r.swept = true
 	current := r.currentServiceSIDs()
+	var sharing map[netip.Addr][]string
+	if r.inv != nil {
+		// Read failure leaves sharing nil: every function stays in use.
+		sharing, _ = entriesByAddress(r.inv)
+	}
 	n := 0
 	for sid, k := range r.kept {
 		if !r.stillEarlierRun(current, sid, k) {
 			continue
 		}
-		if r.delete(sid) {
+		if !r.delete(sid) {
+			continue
+		}
+		n++
+		// Another entry at the address (a shorter prefix) still uses the
+		// function.
+		if sharing != nil && !othersAt(sharing[sid], sid.String()+"/128") {
 			r.locators.ReleaseSID(sid)
-			n++
 		}
 	}
 	for sid := range r.orphans {

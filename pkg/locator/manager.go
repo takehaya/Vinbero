@@ -179,6 +179,21 @@ func (m *Manager) FindByContaining(addr netip.Addr) (Locator, bool) {
 	return *best, true
 }
 
+// Occupy marks function in use in the locator named name without recording a
+// binding, so nothing but a restart releases it. It is for a function that
+// an installed SID uses through a nested locator (export.MarkInstalledSIDs):
+// the binding goes to one locator, the others only keep it from allocation.
+func (m *Manager) Occupy(name string, function uint32) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[name]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrLocatorNotFound, name)
+	}
+	_, err := e.alloc.Allocate(&function)
+	return err
+}
+
 // List returns a snapshot of every registered locator.
 func (m *Manager) List() []Locator {
 	m.mu.RLock()

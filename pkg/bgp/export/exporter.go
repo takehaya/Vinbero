@@ -879,8 +879,9 @@ func (e *Exporter) installEndpointSID(locatorName string, ifindex uint32, action
 
 // removeEndpointSID deletes the Endpoint SID from sid_function_map and returns
 // its function to the locator pool. Best-effort: a delete failure is logged,
-// not propagated, so teardown of the rest of the VRF still proceeds. The
-// caller holds e.mu.
+// not propagated, so teardown of the rest of the VRF still proceeds; the
+// function is then kept, since the entry may still be installed. The caller
+// holds e.mu.
 //
 // Before the sweep of a graceful restart, a SID the earlier run installed
 // goes back to the retained SIDs instead (RetainedSIDs.giveBack): the peers
@@ -892,7 +893,10 @@ func (e *Exporter) removeEndpointSID(sid netip.Addr) {
 		return
 	}
 	if err := e.sidOps.DeleteSidFunction(sid.String()+"/128", bpf.OwnerBuiltin); err != nil {
-		e.logger.Warn("delete Endpoint SID", zap.String("sid", sid.String()), zap.Error(err))
+		// The entry may still be installed: keep its function from the next
+		// allocation, as removeL2SID does. It stays in use until a restart.
+		e.logger.Warn("delete Endpoint SID; keeping its function allocated", zap.String("sid", sid.String()), zap.Error(err))
+		return
 	}
 	e.locators.ReleaseSID(sid)
 }
