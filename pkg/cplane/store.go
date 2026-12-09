@@ -600,44 +600,15 @@ func (s *Store) load(name string) (Registration, error) {
 	if err := json.Unmarshal(body, &m); err != nil {
 		return Registration{}, fmt.Errorf("cplane store: decode manifest for %q: %w", name, err)
 	}
-	if (m.Version != storeManifestVersion && m.Version != contextManifestVersion && m.Version != nativeManifestVersion) || (m.Input != nil && m.Version == storeManifestVersion) {
-		// A version this daemon does not write is refused rather than
-		// coerced. For a version-1 manifest (pre-scope) that is deliberate:
-		// it has no scope, and restoring it under an empty one would prune
-		// the forwarding state it wrote. Refusing keeps that state pinned
-		// and lands the plugin in Unrestored with this reason, so an
-		// operator re-registers it with a scope rather than finding it
-		// silently emptied. This mechanism is unreleased, so no migration
-		// is provided -- a clean plugin store is the supported upgrade.
-		return Registration{}, fmt.Errorf("cplane store: manifest for %q is version %d and this daemon writes version %d; "+
-			"re-register the plugin (with a scope) to store it in the current format",
-			name, m.Version, storeManifestVersion)
+	if err := validateManifestVersion(name, m); err != nil {
+		return Registration{}, err
 	}
 	if m.Version == nativeManifestVersion && m.Backend != BackendNative {
 		return Registration{}, fmt.Errorf("cplane store: version 4 requires a native backend")
 	}
-	var module []byte
-	switch m.Backend {
-	case "", BackendWASM:
-		// Legacy manifests must retain WASM semantics, even for an empty module.
-		m.Backend = BackendWASM
-		if m.NativeID != "" || m.NativeVersion != "" || m.NativeIdentity != "" {
-			return Registration{}, fmt.Errorf("cplane store: WASM manifest has native identity")
-		}
-		modulePath, err := s.modulePathFor(name, m)
-		if err != nil {
-			return Registration{}, err
-		}
-		module, err = os.ReadFile(modulePath)
-		if err != nil {
-			return Registration{}, fmt.Errorf("cplane store: read module for %q: %w", name, err)
-		}
-	case BackendNative:
-		if m.Version != nativeManifestVersion || m.Module != "" || m.NativeID == "" || m.NativeVersion == "" || m.NativeIdentity == "" {
-			return Registration{}, fmt.Errorf("cplane store: invalid native manifest")
-		}
-	default:
-		return Registration{}, fmt.Errorf("cplane store: unknown backend %q", m.Backend)
+	module, err := s.resolveBackendModule(name, &m)
+	if err != nil {
+		return Registration{}, err
 	}
 
 	reg := Registration{
@@ -655,18 +626,98 @@ func (s *Store) load(name string) (Registration, error) {
 			MaxBufferBytes: m.MaxBufferBytes,
 		},
 	}
+	families, err := parseManifestFamilies(name, m)
+	if err != nil {
+		return Registration{}, err
+	}
+	reg.Families = families
+	caps, err := parseManifestCapabilities(name, m)
+	if err != nil {
+		return Registration{}, err
+	}
+	reg.Capabilities = caps
+	scope, err := resolveManifestScope(name, m)
+	if err != nil {
+		return Registration{}, err
+	}
+	reg.Scope = scope
+	return reg, nil
+}
+
+// validateManifestVersion refuses a version this daemon does not write, and a
+// store-version manifest carrying an input policy, before the rest of the
+// manifest is trusted.
+func validateManifestVersion(name string, m manifest) error {
+	if (m.Version != storeManifestVersion && m.Version != contextManifestVersion && m.Version != nativeManifestVersion) || (m.Input != nil && m.Version == storeManifestVersion) {
+		// A version this daemon does not write is refused rather than
+		// coerced. For a version-1 manifest (pre-scope) that is deliberate:
+		// it has no scope, and restoring it under an empty one would prune
+		// the forwarding state it wrote. Refusing keeps that state pinned
+		// and lands the plugin in Unrestored with this reason, so an
+		// operator re-registers it with a scope rather than finding it
+		// silently emptied. This mechanism is unreleased, so no migration
+		// is provided -- a clean plugin store is the supported upgrade.
+		return fmt.Errorf("cplane store: manifest for %q is version %d and this daemon writes version %d; "+
+			"re-register the plugin (with a scope) to store it in the current format",
+			name, m.Version, storeManifestVersion)
+	}
+	return nil
+}
+
+// resolveBackendModule validates the backend-specific fields and returns the
+// module bytes. Only WASM reads a module file; a native registration has none.
+func (s *Store) resolveBackendModule(name string, m *manifest) ([]byte, error) {
+	switch m.Backend {
+	case "", BackendWASM:
+		// Legacy manifests must retain WASM semantics, even for an empty module.
+		m.Backend = BackendWASM
+		if m.NativeID != "" || m.NativeVersion != "" || m.NativeIdentity != "" {
+			return nil, fmt.Errorf("cplane store: WASM manifest has native identity")
+		}
+		modulePath, err := s.modulePathFor(name, *m)
+		if err != nil {
+			return nil, err
+		}
+		module, err := os.ReadFile(modulePath)
+		if err != nil {
+			return nil, fmt.Errorf("cplane store: read module for %q: %w", name, err)
+		}
+		return module, nil
+	case BackendNative:
+		if m.Version != nativeManifestVersion || m.Module != "" || m.NativeID == "" || m.NativeVersion == "" || m.NativeIdentity == "" {
+			return nil, fmt.Errorf("cplane store: invalid native manifest")
+		}
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("cplane store: unknown backend %q", m.Backend)
+	}
+}
+
+// parseManifestFamilies converts the persisted family names.
+func parseManifestFamilies(name string, m manifest) ([]bgp.Family, error) {
+	var families []bgp.Family
 	for _, f := range m.Families {
 		fam, err := bgp.ParseFamily(f)
 		if err != nil {
-			return Registration{}, fmt.Errorf("cplane store: manifest for %q: %w", name, err)
+			return nil, fmt.Errorf("cplane store: manifest for %q: %w", name, err)
 		}
-		reg.Families = append(reg.Families, fam)
+		families = append(families, fam)
 	}
+	return families, nil
+}
+
+// parseManifestCapabilities converts the persisted capability names.
+func parseManifestCapabilities(name string, m manifest) (wasm.Capabilities, error) {
 	caps, err := wasm.ParseCapabilities(m.Capabilities)
 	if err != nil {
-		return Registration{}, fmt.Errorf("cplane store: manifest for %q: %w", name, err)
+		return nil, fmt.Errorf("cplane store: manifest for %q: %w", name, err)
 	}
-	reg.Capabilities = caps
+	return caps, nil
+}
+
+// resolveManifestScope restores the persisted scope. A manifest without a
+// scope block restores as the empty scope, which permits nothing.
+func resolveManifestScope(name string, m manifest) (Scope, error) {
 	sc := m.Scope
 	if sc == nil {
 		sc = &manifestScope{}
@@ -683,10 +734,9 @@ func (s *Store) load(name string) (Registration, error) {
 		OpaqueFamilies:       sc.OpaqueFamilies,
 	})
 	if err != nil {
-		return Registration{}, fmt.Errorf("cplane store: manifest for %q: %w", name, err)
+		return Scope{}, fmt.Errorf("cplane store: manifest for %q: %w", name, err)
 	}
-	reg.Scope = scope
-	return reg, nil
+	return scope, nil
 }
 
 func (s *Store) manifestPath(name string) string {
