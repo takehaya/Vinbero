@@ -522,3 +522,197 @@ func TestWarnL2CircuitsOnClosedVRFs(t *testing.T) {
 		t.Errorf("warnings = %v, want only eth2 in vrf-a", logs.All())
 	}
 }
+
+// The saved snapshot orders VRFs by name and each VRF's runtime ACs by
+// {interface, VLAN}, whatever order they were created and added in, so equal
+// states encode the same way.
+func TestSave_SnapshotOrdersVRFsAndACs(t *testing.T) {
+	store := &fakeStore{}
+	m := NewManager()
+	m.SetStore(store)
+	for _, name := range []string{"c", "a", "d", "b"} {
+		mustEnsure(t, m, name)
+	}
+	created := map[string]uint32{}
+	for _, name := range []string{"c", "a", "d", "b"} {
+		id, _ := m.IDForName(name)
+		created[name] = id
+	}
+	for _, ac := range []AC{{"eth1", 200}, {"eth0", 5}, {"eth1", 100}} {
+		if _, err := m.AddAC("c", ac); err != nil {
+			t.Fatalf("AddAC: %v", err)
+		}
+		m.MarkRuntimeAC("c", ac, ac.VLAN != 100)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	st := store.last(t)
+	var names []string
+	for _, p := range st.VRFs {
+		names = append(names, p.Name)
+		if p.ID != created[p.Name] {
+			t.Errorf("%s saved with id %d, want %d", p.Name, p.ID, created[p.Name])
+		}
+		if p.Name != "c" && len(p.RuntimeACs) != 0 {
+			t.Errorf("%s saved runtime ACs %v, want none", p.Name, p.RuntimeACs)
+		}
+	}
+	if want := []string{"a", "b", "c", "d"}; !slices.Equal(names, want) {
+		t.Errorf("saved VRF order = %v, want %v", names, want)
+	}
+	for _, p := range st.VRFs {
+		if p.Name != "c" {
+			continue
+		}
+		if want := []AC{{"eth0", 5}, {"eth1", 100}, {"eth1", 200}}; !slices.Equal(p.RuntimeACs, want) {
+			t.Errorf("saved runtime ACs = %v, want %v", p.RuntimeACs, want)
+		}
+		if want := []AC{{"eth0", 5}, {"eth1", 200}}; !slices.Equal(p.RemoveWithInterface, want) {
+			t.Errorf("saved remove-with-interface ACs = %v, want %v", p.RemoveWithInterface, want)
+		}
+	}
+}
+
+// FinishRestore records which VRFs the config created, a change only the
+// outcome of the next save shows: the state is dirty again after it, and
+// clean once saved.
+func TestSave_FinishRestoreMarksTheStateDirty(t *testing.T) {
+	store := &fakeStore{}
+	m := NewManager()
+	m.SetStore(store)
+	mustEnsure(t, m, "cfg")
+	if err := m.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if len(store.saved) != 1 {
+		t.Fatalf("saves = %d, want 1", len(store.saved))
+	}
+	if dropped := m.FinishRestore([]string{"cfg"}, nil); len(dropped) != 0 {
+		t.Fatalf("FinishRestore dropped %v", dropped)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatalf("Save after FinishRestore: %v", err)
+	}
+	if len(store.saved) != 2 {
+		t.Fatalf("saves after FinishRestore = %d, want 2 (the new config origin must reach the file)", len(store.saved))
+	}
+	if st := store.last(t); len(st.VRFs) != 1 || !st.VRFs[0].Config {
+		t.Errorf("saved after FinishRestore = %+v, want cfg with Config", st)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if len(store.saved) != 2 {
+		t.Errorf("a save without a change wrote again (saves = %d)", len(store.saved))
+	}
+}
+
+// ReleaseRuntimeAC takes an AC away from the saved state, so the state is
+// dirty afterward and the next save drops it from the file.
+func TestSave_ReleaseRuntimeACMarksTheStateDirty(t *testing.T) {
+	store := &fakeStore{}
+	m := NewManager()
+	m.SetStore(store)
+	ac := AC{"veth1", 0}
+	if _, err := m.AddAC("tenant", ac); err != nil {
+		t.Fatalf("AddAC: %v", err)
+	}
+	m.MarkRuntimeAC("tenant", ac, false)
+	if err := m.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if len(store.saved) != 1 {
+		t.Fatalf("saves = %d, want 1", len(store.saved))
+	}
+	if owner, ok := m.ReleaseRuntimeAC(ac); !ok || owner != "tenant" {
+		t.Fatalf("ReleaseRuntimeAC = %q, %v", owner, ok)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatalf("Save after ReleaseRuntimeAC: %v", err)
+	}
+	if len(store.saved) != 2 {
+		t.Fatalf("saves after ReleaseRuntimeAC = %d, want 2 (the released AC must leave the file)", len(store.saved))
+	}
+	if st := store.last(t); len(st.VRFs) != 1 || len(st.VRFs[0].RuntimeACs) != 0 {
+		t.Errorf("saved after ReleaseRuntimeAC = %+v, want tenant with no runtime ACs", st.VRFs)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if len(store.saved) != 2 {
+		t.Errorf("a save without a change wrote again (saves = %d)", len(store.saved))
+	}
+}
+
+// Every attached bridge's name and bd_id is taken: an attach that reuses one
+// is refused although the map also holds VRFs with no bridge. The attempt is
+// repeated so the result cannot depend on the map's iteration order.
+func TestManager_BridgeConflictForEveryAttachedPair(t *testing.T) {
+	m := NewManager()
+	plain := []string{"plain-1", "plain-2", "plain-3", "plain-4", "plain-5"}
+	for _, name := range plain {
+		mustEnsure(t, m, name)
+	}
+	bridges := []Bridge{
+		{Name: "br-a", BdID: 100},
+		{Name: "br-b", BdID: 200},
+		{Name: "br-c", BdID: 300},
+	}
+	for i, b := range bridges {
+		if _, err := m.SetBridge(fmt.Sprintf("evi-%d", i), b); err != nil {
+			t.Fatalf("SetBridge(evi-%d): %v", i, err)
+		}
+	}
+	for round := 0; round < 20; round++ {
+		for i, b := range bridges {
+			if _, err := m.SetBridge(fmt.Sprintf("cand-name-%d", i), Bridge{Name: b.Name, BdID: uint16(1000 + i)}); err == nil {
+				t.Fatalf("round %d: bridge name %q was attached a second time", round, b.Name)
+			}
+			if _, err := m.SetBridge(fmt.Sprintf("cand-bd-%d", i), Bridge{Name: fmt.Sprintf("cand-br-%d", i), BdID: b.BdID}); err == nil {
+				t.Fatalf("round %d: bd_id %d was attached a second time", round, b.BdID)
+			}
+		}
+	}
+	if got, want := len(m.List()), len(plain)+len(bridges); got != want {
+		t.Errorf("List has %d VRFs, want %d: a refused attach created one", got, want)
+	}
+	// Re-attaching a facet with its own name and bd stays legal.
+	for i, b := range bridges {
+		if _, err := m.SetBridge(fmt.Sprintf("evi-%d", i), b); err != nil {
+			t.Errorf("re-attach of evi-%d: %v", i, err)
+		}
+	}
+}
+
+// Removing one AC clears only that AC's remove-with-interface mark; the
+// other marked ACs keep theirs, and an AC added again starts unmarked.
+func TestManager_RemoveACClearsOnlyItsOwnMark(t *testing.T) {
+	m := NewManager()
+	gone, kept := AC{"vb0", 0}, AC{"vb1", 0}
+	for _, ac := range []AC{gone, kept} {
+		if _, err := m.AddAC("tenant", ac); err != nil {
+			t.Fatalf("AddAC: %v", err)
+		}
+		m.MarkRuntimeAC("tenant", ac, true)
+	}
+	if removed := m.RemoveAC("tenant", gone); !removed {
+		t.Fatal("RemoveAC removed nothing")
+	}
+	if m.RemovesWithInterface("tenant", gone) {
+		t.Error("the removed AC kept its remove-with-interface mark")
+	}
+	if !m.RemovesWithInterface("tenant", kept) {
+		t.Error("removing one AC cleared another AC's mark")
+	}
+	if v, _ := m.Get("tenant"); !slices.Equal(v.ACs, []AC{kept}) || !slices.Equal(v.RemoveWithInterface, []AC{kept}) {
+		t.Errorf("after the removal ACs = %v, with interface %v; want only %v", v.ACs, v.RemoveWithInterface, kept)
+	}
+	if added, err := m.AddAC("tenant", gone); err != nil || !added {
+		t.Fatalf("AddAC again = %v, %v", added, err)
+	}
+	if m.RemovesWithInterface("tenant", gone) {
+		t.Error("an AC added again inherited the old mark")
+	}
+}
