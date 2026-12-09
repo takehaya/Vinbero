@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/zap"
-
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
@@ -105,7 +103,7 @@ func keysOf(keys []bgp.RouteKey) []string {
 func TestEnableVRFClaimedMintsNoSID(t *testing.T) {
 	e, adv, base, _ := newClaimedExporter(t)
 	inv := earlierRunSIDs(e, base)
-	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	r := retainEarlierRun(e, inv)
 	e.SetRetainedSIDs(r)
 	kept := len(r.kept)
 

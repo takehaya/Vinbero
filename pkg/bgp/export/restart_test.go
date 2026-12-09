@@ -6,8 +6,6 @@ import (
 	"slices"
 	"testing"
 
-	"go.uber.org/zap"
-
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 )
@@ -68,7 +66,7 @@ func earlierRunSIDs(e *Exporter, base *fakeSidOps) *inventorySidOps {
 func TestRetainSIDsAdoptsServiceSIDs(t *testing.T) {
 	e, adv, base := newTestExporter(t)
 	inv := earlierRunSIDs(e, base)
-	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	r := retainEarlierRun(e, inv)
 	if len(r.kept) != 3 {
 		t.Fatalf("RetainSIDs kept %d SIDs, want 3", len(r.kept))
 	}
@@ -121,7 +119,7 @@ func TestRetainSIDsSweepsUnreservable(t *testing.T) {
 	e, _, base := newTestExporter(t)
 	inv := earlierRunSIDs(e, base)
 	inv.add("fd00:9:9:10::/128", endpointActionDT4, 10, bpf.OwnerBuiltin) // no locator
-	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	r := retainEarlierRun(e, inv)
 	if len(r.orphans) != 1 {
 		t.Fatalf("orphans = %v, want the SID outside every locator", r.orphans)
 	}
@@ -137,7 +135,7 @@ func TestRetainSIDsRollbackGivesBack(t *testing.T) {
 	e, _, base := newTestExporter(t)
 	inv := earlierRunSIDs(e, base)
 	delete(inv.entries, "fd00:1:1:11::/128") // no earlier End.DT6: EnableVRF mints one
-	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	r := retainEarlierRun(e, inv)
 	e.SetRetainedSIDs(r)
 	base.failOnCall = 1 // the End.DT6 install fails
 	if _, err := e.EnableVRF(testBinding()); err == nil {
@@ -156,7 +154,7 @@ func TestRetainSIDsRollbackGivesBack(t *testing.T) {
 func TestUnwindUnderGracefulRestartKeepsRoutes(t *testing.T) {
 	e, adv, base := newTestExporter(t)
 	inv := earlierRunSIDs(e, base)
-	e.SetRetainedSIDs(RetainSIDs(inv, e.locators, zap.NewNop()))
+	e.SetRetainedSIDs(retainEarlierRun(e, inv))
 	if _, err := e.EnableVRF(testBinding()); err != nil {
 		t.Fatalf("EnableVRF: %v", err)
 	}
@@ -216,7 +214,7 @@ func TestDetachKeepsRoutesAndSIDs(t *testing.T) {
 func TestDisableVRFBeforeSweepGivesSIDsBack(t *testing.T) {
 	e, _, base := newTestExporter(t)
 	inv := earlierRunSIDs(e, base)
-	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	r := retainEarlierRun(e, inv)
 	e.SetRetainedSIDs(r)
 	if _, err := e.EnableVRF(testBinding()); err != nil {
 		t.Fatalf("EnableVRF: %v", err)
@@ -243,7 +241,7 @@ func TestRetainSIDsSweepSkipsAReallocatedOrphan(t *testing.T) {
 	e, _, base := newTestExporter(t)
 	inv := earlierRunSIDs(e, base)
 	inv.add("fd00:9:9:10::/128", endpointActionDT4, 10, bpf.OwnerBuiltin)
-	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	r := retainEarlierRun(e, inv)
 	if err := e.locators.Add(&locator.Locator{
 		Name: "LOC9", Prefix: netip.MustParsePrefix("fd00:9:9::/48"), BlockLen: 32, NodeLen: 16,
 		FunctionLen: 16, ArgumentLen: 64, Behavior: locator.BehaviorClassic,
@@ -266,7 +264,7 @@ func TestRetainSIDsSweepSkipsAReallocatedOrphan(t *testing.T) {
 func TestRetainSIDsSweepSkipsAKeptSIDRewritten(t *testing.T) {
 	e, _, base := newTestExporter(t)
 	inv := earlierRunSIDs(e, base)
-	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	r := retainEarlierRun(e, inv)
 	loc, ok := e.locators.Get("LOC1")
 	if !ok {
 		t.Fatal("no LOC1")
@@ -300,7 +298,7 @@ func TestRetainSIDsSweepSkipsAKeptSIDRewritten(t *testing.T) {
 func TestRetainSIDsSweepRemovesWhatItCannotReadAgain(t *testing.T) {
 	e, _, base := newTestExporter(t)
 	inv := earlierRunSIDs(e, base)
-	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	r := retainEarlierRun(e, inv)
 	clear(inv.aux) // every aux read fails from now on
 	if n := r.Sweep(); n != 3 {
 		t.Errorf("Sweep removed %d, want the 3 kept SIDs", n)
@@ -318,7 +316,7 @@ func TestRetainedSweepKeepsASharedFunction(t *testing.T) {
 	inv := earlierRunSIDs(e, base)
 	inv.entries["fd00:1:1:12::/64"] = &bpf.SidFunctionEntry{Action: endpointActionDT4}
 	inv.owners["fd00:1:1:12::/64"] = bpf.OwnerRPC
-	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	r := retainEarlierRun(e, inv)
 	if n := r.Sweep(); n != 3 {
 		t.Fatalf("Sweep removed %d, want the 3 earlier SIDs no VRF took back", n)
 	}

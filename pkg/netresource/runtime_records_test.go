@@ -89,7 +89,7 @@ func TestRuntimeRecords_OlderFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := reload(t, path)
-	if len(m.RuntimeLocators()) != 0 || len(m.EthernetSegments()) != 0 || m.RuntimeVrfPolicy() != nil {
+	if len(m.RuntimeLocators()) != 0 || len(m.EthernetSegments()) != 0 || m.RuntimeVrfPolicy() != nil || len(m.ServiceSIDs()) != 0 {
 		t.Errorf("older file: locators %+v segments %+v policy %+v", m.RuntimeLocators(), m.EthernetSegments(), m.RuntimeVrfPolicy())
 	}
 	if len(m.RuntimeVrfBindings()) != 1 {
@@ -103,6 +103,7 @@ func TestRuntimeRecords_UnknownFieldIsRefused(t *testing.T) {
 		`{"runtime_locators":[{"name":"L","prefix":"fd00::/48","block_len":32,"node_len":16,"function_len":16,"argument_len":64,"behavior":"classic","function_auto_start":0,"function_auto_end":0,"flavor":"psp"}]}`,
 		`{"runtime_ethernet_segments":[{"esi":"01:00:00:00:00:00:00:00:00:01","redundancy_mode":"ESI_REDUNDANCY_MODE_ALL_ACTIVE","df_election":"preference"}]}`,
 		`{"runtime_vrf_policy":{"default_deny":true,"deny_action":"drop","log":true}}`,
+		`{"service_sids":[{"sid":"fd00:1:1:10::","vrf":"a","behavior":"End.DT4","vrf_id":3}]}`,
 	} {
 		path := filepath.Join(t.TempDir(), "state.json")
 		if err := os.WriteFile(path, []byte(data), 0644); err != nil {
@@ -205,5 +206,33 @@ func TestRuntimeRecords_FailedDropIsWrittenLater(t *testing.T) {
 	m2 := reload(t, path)
 	if got := m2.RuntimeLocators(); !reflect.DeepEqual(got, sampleLocators()[1:]) || m2.RuntimeVrfPolicy() != nil {
 		t.Errorf("after the next write: locators %+v policy %+v", got, m2.RuntimeVrfPolicy())
+	}
+}
+
+// The service SID records come back as they were saved, and saving none
+// removes the field.
+func TestServiceSIDs_RoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	m := reload(t, path)
+	recs := []ManagedServiceSID{
+		{SID: "fd00:1:1:10::", VRF: "vrf-a", Behavior: "End.DT4"},
+		{SID: "fd00:1:1:11::", VRF: "vrf-a", Behavior: "End.DT6"},
+	}
+	if err := m.SaveServiceSIDs(recs); err != nil {
+		t.Fatal(err)
+	}
+	m2 := reload(t, path)
+	if got := m2.ServiceSIDs(); !reflect.DeepEqual(got, recs) {
+		t.Errorf("service SIDs = %+v", got)
+	}
+	if err := m2.SaveServiceSIDs(nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "service_sids") {
+		t.Errorf("service_sids is still written: %s", data)
 	}
 }

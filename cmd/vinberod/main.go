@@ -98,6 +98,9 @@ type bgpComponents struct {
 	// installed, under graceful restart; nil otherwise. Built whether or
 	// not this run advertises, so they are reserved and swept either way.
 	retainedSIDs *export.RetainedSIDs
+	// serviceSIDRecords names, in the state file, the VRF each
+	// auto-advertise End.DT4 / DT6 SID was minted for; nil with BGP off.
+	serviceSIDRecords *export.ServiceSIDRecords
 	// installedSIDs keeps the functions of the SIDs installed in the pinned
 	// map at start from new allocations (MarkInstalledSIDs); its stale
 	// exporter SIDs are swept with the retained ones, or at start without
@@ -186,9 +189,19 @@ func initBGPControlPlane(
 	// Under graceful restart the service SIDs the earlier run advertised are
 	// reserved now: the locators are registered, and nothing has allocated
 	// from them yet (the exporters and the plugins come later).
+	// A SID is taken back only by the VRF its record names, and only while
+	// that VRF still has the device the SID decaps into. Without graceful
+	// restart the earlier SIDs are removed below, and their records with them.
 	gracefulRestart := bgpEnabled && cfg.Setting.GracefulRestart.Enabled
+	if bgpEnabled {
+		bc.serviceSIDRecords = export.NewServiceSIDRecords(
+			serviceSIDStateStore{res: vin.GetResourceManager(), logger: lg}, lg.Named("bgp.export"))
+	}
 	if gracefulRestart {
-		bc.retainedSIDs = export.RetainSIDs(vin.GetMapOperations(), locatorMgr, lg.Named("bgp.export"))
+		bc.retainedSIDs = export.RetainSIDs(vin.GetMapOperations(), locatorMgr, bc.serviceSIDRecords,
+			export.NetlinkVRFResolver{}, lg.Named("bgp.export"))
+	} else {
+		bc.serviceSIDRecords.ForgetEarlierRun()
 	}
 	// Then every other installed SID's function, so no allocation hands out
 	// the address of an entry that is still installed.
@@ -276,6 +289,7 @@ func initBGPControlPlane(
 		if bc.retainedSIDs != nil {
 			bc.exporter.SetRetainedSIDs(bc.retainedSIDs)
 		}
+		bc.exporter.SetServiceSIDRecords(bc.serviceSIDRecords)
 		// Assign server.VrfExporter only when exporter is non-nil so no typed
 		// nil leaks into the interface and VrfBgpServer's nil check holds.
 		bc.vrfExp = bc.exporter
