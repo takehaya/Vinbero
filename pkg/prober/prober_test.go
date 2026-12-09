@@ -2,9 +2,11 @@ package prober
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"os"
 	"os/exec"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,11 +21,15 @@ type sentProbe struct {
 }
 
 type fakeWire struct {
-	sent []sentProbe
+	sent     []sentProbe
+	sendFail bool
 }
 
 func (f *fakeWire) send(t Target, token, seq uint16, cookie uint64) error {
 	f.sent = append(f.sent, sentProbe{t, token, seq, cookie})
+	if f.sendFail {
+		return errors.New("injected send failure")
+	}
 	return nil
 }
 func (f *fakeWire) recv() (uint16, uint16, uint64, netip.Addr, bool) {
@@ -38,19 +44,57 @@ func reply(p *Prober, s sentProbe, now time.Time) {
 }
 
 type fakeLive struct {
-	bitmaps map[uint32]uint64
-	deleted []uint32
+	mu       sync.Mutex
+	bitmaps  map[uint32]uint64
+	deleted  []uint32
+	setFails int
+	delFails int
 }
 
 func newFakeLive() *fakeLive { return &fakeLive{bitmaps: map[uint32]uint64{}} }
 
+// failSet makes the next n bitmap writes fail, so the retry paths can be
+// driven without a real BPF map.
+func (f *fakeLive) failSet(n int) {
+	f.mu.Lock()
+	f.setFails = n
+	f.mu.Unlock()
+}
+
+// failDelete makes the next n bitmap deletes fail.
+func (f *fakeLive) failDelete(n int) {
+	f.mu.Lock()
+	f.delFails = n
+	f.mu.Unlock()
+}
+
+// bitmap reports the last successfully written bitmap for groupID.
+func (f *fakeLive) bitmap(groupID uint32) (uint64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	bm, ok := f.bitmaps[groupID]
+	return bm, ok
+}
+
 func (f *fakeLive) SetEcmpLive(groupID uint32, bitmap uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.setFails > 0 {
+		f.setFails--
+		return errors.New("injected bitmap write failure")
+	}
 	f.bitmaps[groupID] = bitmap
 	return nil
 }
 func (f *fakeLive) DeleteEcmpLive(groupID uint32) error {
-	delete(f.bitmaps, groupID)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, groupID)
+	if f.delFails > 0 {
+		f.delFails--
+		return errors.New("injected bitmap delete failure")
+	}
+	delete(f.bitmaps, groupID)
 	return nil
 }
 
