@@ -24,6 +24,26 @@ func parseRule(m []byte) (Rule, error) {
 	r := Rule{Family: int(m[0]), Table: uint32(m[4])}
 	dstLen, srcLen, tos, action := m[1], m[2], m[3], m[7]
 	flags := binary.NativeEndian.Uint32(m[8:12])
+	not := ruleHeaderReasons(dstLen, srcLen, tos, action, flags)
+	attrs, err := nl.ParseRouteAttr(m[fibRuleHdrLen:])
+	if err != nil {
+		return Rule{}, fmt.Errorf("rule attributes: %w", err)
+	}
+	for _, a := range attrs {
+		if reason := ruleAttributeReason(&r, a.Attr.Type, a.Value); reason != "" {
+			not = append(not, reason)
+		}
+	}
+	if len(not) > 0 {
+		r.NotPlain = not[0]
+	}
+	return r, nil
+}
+
+// ruleHeaderReasons returns, in the order they are reported, the reasons
+// the fixed part of a rule message gives for the rule not matching every
+// packet.
+func ruleHeaderReasons(dstLen, srcLen, tos, action uint8, flags uint32) []string {
 	var not []string
 	if dstLen != 0 || srcLen != 0 {
 		not = append(not, "has a source or destination prefix")
@@ -37,38 +57,36 @@ func parseRule(m []byte) (Rule, error) {
 	if flags != 0 {
 		not = append(not, fmt.Sprintf("flags %#x", flags))
 	}
-	attrs, err := nl.ParseRouteAttr(m[fibRuleHdrLen:])
-	if err != nil {
-		return Rule{}, fmt.Errorf("rule attributes: %w", err)
-	}
-	for _, a := range attrs {
-		switch a.Attr.Type {
-		case unix.FRA_PRIORITY:
-			if len(a.Value) >= 4 {
-				r.Priority = binary.NativeEndian.Uint32(a.Value)
-			}
-		case unix.FRA_TABLE:
-			if len(a.Value) >= 4 {
-				r.Table = binary.NativeEndian.Uint32(a.Value)
-			}
-		case unix.FRA_PROTOCOL, unix.FRA_PAD:
-			// Who added the rule; padding.
-		case unix.FRA_SUPPRESS_PREFIXLEN:
-			if len(a.Value) < 4 || binary.NativeEndian.Uint32(a.Value) != 0xffffffff {
-				not = append(not, "suppresses results by prefix length")
-			}
-		case unix.FRA_L3MDEV:
-			if len(a.Value) >= 1 && a.Value[0] != 0 {
-				r.L3mdev = true
-			}
-		default:
-			not = append(not, fmt.Sprintf("has selector or attribute %d", a.Attr.Type))
+	return not
+}
+
+// ruleAttributeReason applies one rule attribute to r and returns the reason
+// the attribute gives for the rule not matching every packet. It returns ""
+// when the attribute leaves the rule matching every packet.
+func ruleAttributeReason(r *Rule, typ uint16, value []byte) string {
+	switch typ {
+	case unix.FRA_PRIORITY:
+		if len(value) >= 4 {
+			r.Priority = binary.NativeEndian.Uint32(value)
 		}
+	case unix.FRA_TABLE:
+		if len(value) >= 4 {
+			r.Table = binary.NativeEndian.Uint32(value)
+		}
+	case unix.FRA_PROTOCOL, unix.FRA_PAD:
+		// Who added the rule; padding.
+	case unix.FRA_SUPPRESS_PREFIXLEN:
+		if len(value) < 4 || binary.NativeEndian.Uint32(value) != 0xffffffff {
+			return "suppresses results by prefix length"
+		}
+	case unix.FRA_L3MDEV:
+		if len(value) >= 1 && value[0] != 0 {
+			r.L3mdev = true
+		}
+	default:
+		return fmt.Sprintf("has selector or attribute %d", typ)
 	}
-	if len(not) > 0 {
-		r.NotPlain = not[0]
-	}
-	return r, nil
+	return ""
 }
 
 // rtaNHID is RTA_NH_ID (include/uapi/linux/rtnetlink.h), the attribute of a
