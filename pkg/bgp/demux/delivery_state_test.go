@@ -59,6 +59,24 @@ func TestBuiltinDeliveryStateRetractOfUnclaimedIsDropped(t *testing.T) {
 	}
 }
 
+// retract must run the update as a retraction. Were it a plain update, an
+// unclaimed path the walk happened to see would be installed, and retained
+// for later events, instead of being left alone.
+func TestBuiltinDeliveryStateRetractOfUnclaimedKeyedPath(t *testing.T) {
+	state := newBuiltinDeliveryState(forwardingKey)
+	scan := state.beginScan()
+	defer state.endScan(scan)
+
+	route := vpnEvent("65000:1", "10.0.0.0/24", 0x0013)
+	unclaimed := func(bgp.RouteEvent) bool { return false }
+	if got := state.retract(scan, route, unclaimed); got != nil {
+		t.Fatalf("retraction of an unclaimed path produced %+v, want none", got)
+	}
+	if len(state.groups) != 0 {
+		t.Fatal("retraction retained the unclaimed path")
+	}
+}
+
 // A claimed path whose VRFs are known withholds its prefix only where the
 // applier would place it. An unclaimed sibling whose placement is unknown
 // cannot be told apart from one that would land there, so it is withheld too.

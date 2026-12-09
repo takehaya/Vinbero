@@ -72,16 +72,17 @@ func TestRetractClaimedFromBuiltinsNoOpCases(t *testing.T) {
 }
 
 // A built-in consumer that declared other families never accepted the
-// claimed path, so it is not told to retract it.
+// claimed path, so it is not told to retract it. The excluded consumer is
+// registered first: the walk must skip it and still reach the next one.
 func TestRetractClaimedRespectsDeclaredFamilies(t *testing.T) {
 	claimed := vpnEvent("65000:1", "10.0.0.0/24", 0x8001)
 	src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{bgp.FamilyVPNv4: {claimed}}}
 	d := claimedDemux(t, src)
 	var vpnBuiltin, evpnBuiltin collector
-	if _, err := d.RegisterBuiltin("vpn", []bgp.Family{bgp.FamilyVPNv4}, vpnBuiltin.handle); err != nil {
+	if _, err := d.RegisterBuiltin("evpn", []bgp.Family{bgp.FamilyEVPN}, evpnBuiltin.handle); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.RegisterBuiltin("evpn", []bgp.Family{bgp.FamilyEVPN}, evpnBuiltin.handle); err != nil {
+	if _, err := d.RegisterBuiltin("vpn", []bgp.Family{bgp.FamilyVPNv4}, vpnBuiltin.handle); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Start(); err != nil {
