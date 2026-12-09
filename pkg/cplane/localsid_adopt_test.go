@@ -10,9 +10,13 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
@@ -578,5 +582,47 @@ func TestWaitRestoredIsBounded(t *testing.T) {
 	m.plugins["slow"].dead = true
 	if !m.WaitRestored(context.Background(), time.Millisecond) {
 		t.Fatal("a dead plugin held the wait")
+	}
+}
+
+// One plugin whose declaration never applies does not keep the wait from
+// retrying another's: every restored plugin is retried on each pass, so the
+// one with a transient failure is applied within the bound whichever the
+// manager looks at first.
+func TestWaitRestoredRetriesEveryPlugin(t *testing.T) {
+	held := func(t *testing.T, retry func(*PluginOps)) *plugin {
+		t.Helper()
+		ops, err := NewPluginOps(PluginOpsConfig{
+			Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(),
+			Capabilities: testCaps(), Guard: testGuard(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ops.pending = map[v1.PluginApplyKind]*applyTxn{v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID: {}}
+		w := newWorker("held", zap.NewNop(), nil, func(error) {}, func(*v1.PluginEventStatus) {}, nil, 0,
+			func() { retry(ops) })
+		t.Cleanup(w.close)
+		return &plugin{worker: w, ops: ops}
+	}
+	for attempt := 0; attempt < 6; attempt++ {
+		var retries atomic.Int32
+		recovers := held(t, func(ops *PluginOps) {
+			if retries.Add(1) >= 2 {
+				ops.mu.Lock()
+				ops.pending = nil
+				ops.mu.Unlock()
+			}
+		})
+		m := &Manager{plugins: map[string]*plugin{
+			"stuck":    held(t, func(*PluginOps) {}),
+			"recovers": recovers,
+		}}
+		if m.WaitRestored(context.Background(), 700*time.Millisecond) {
+			t.Fatal("a plugin whose declaration never applied was reported restored")
+		}
+		if n := recovers.ops.PendingDeclarations(); n != 0 {
+			t.Fatalf("attempt %d: the recovering plugin still holds %d declarations after %d retries", attempt, n, retries.Load())
+		}
 	}
 }

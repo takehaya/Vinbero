@@ -1999,40 +1999,47 @@ func (m *Manager) WaitRestored(ctx context.Context, bound time.Duration) bool {
 	}
 	m.mu.Unlock()
 	deadline := time.Now().Add(bound)
-	for _, p := range running {
-		if !waitApplied(ctx, p, deadline) {
-			return false
-		}
-	}
-	return true
-}
-
-// restoreRetryInterval is how often WaitRestored has a caught-up plugin
-// retry a declaration it could not apply.
-const restoreRetryInterval = 200 * time.Millisecond
-
-// waitApplied waits until p's worker has caught up and p holds no
-// declaration for retry, or until deadline or ctx ends. A held declaration
-// is retried on the worker every restoreRetryInterval, not only at the
-// worker's own slow retry, so a transient failure (a map read, a grant
-// write) does not outlast the wait.
-func waitApplied(ctx context.Context, p *plugin, deadline time.Time) bool {
-	var nextRetry time.Time
+	nextRetry := make([]time.Time, len(running))
 	for {
-		if p.worker.caughtUp() {
-			if p.ops.PendingDeclarations() == 0 {
-				return true
+		applied := true
+		for i, p := range running {
+			if !restoredApplied(p, &nextRetry[i]) {
+				applied = false
 			}
-			if now := time.Now(); now.After(nextRetry) && p.worker.beforeBatch != nil {
-				p.worker.submitBarrier(p.worker.beforeBatch)
-				nextRetry = now.Add(restoreRetryInterval)
-			}
+		}
+		if applied {
+			return true
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			return false
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// restoreRetryInterval is how often WaitRestored has a caught-up plugin
+// retry a declaration it could not apply.
+const restoreRetryInterval = 200 * time.Millisecond
+
+// restoredApplied reports whether p's worker has caught up and p holds no
+// declaration for retry. A caught-up plugin that holds one has its worker
+// retry it, at most every restoreRetryInterval (tracked in nextRetry), not
+// only at the worker's own slow retry, so a transient failure (a map read,
+// a grant write) does not outlast the wait. Every plugin is checked on each
+// pass, so one that never gets there does not keep the others from
+// retrying.
+func restoredApplied(p *plugin, nextRetry *time.Time) bool {
+	if !p.worker.caughtUp() {
+		return false
+	}
+	if p.ops.PendingDeclarations() == 0 {
+		return true
+	}
+	if now := time.Now(); now.After(*nextRetry) && p.worker.beforeBatch != nil {
+		p.worker.submitBarrier(p.worker.beforeBatch)
+		*nextRetry = now.Add(restoreRetryInterval)
+	}
+	return false
 }
 
 // DroppedEvents is how many event batches were discarded because the named
