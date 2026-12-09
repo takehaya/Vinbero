@@ -159,38 +159,44 @@ func encodeInt(buf []byte, off uint32, t *btf.Int, val any) error {
 		return err
 	}
 	dst := buf[off : off+t.Size]
+	signed := t.Encoding == btf.Signed
 	switch t.Size {
 	case 1:
-		if t.Encoding == btf.Signed {
-			if u < -(1<<7) || u > (1<<7)-1 {
-				return fmt.Errorf("value %d does not fit in int8", u)
-			}
-		} else if u < 0 || u > (1<<8)-1 {
-			return fmt.Errorf("value %d does not fit in uint8", u)
+		if err := checkIntRange(u, 8, signed); err != nil {
+			return err
 		}
 		dst[0] = byte(u)
 	case 2:
-		if t.Encoding == btf.Signed {
-			if u < -(1<<15) || u > (1<<15)-1 {
-				return fmt.Errorf("value %d does not fit in int16", u)
-			}
-		} else if u < 0 || u > (1<<16)-1 {
-			return fmt.Errorf("value %d does not fit in uint16", u)
+		if err := checkIntRange(u, 16, signed); err != nil {
+			return err
 		}
 		binary.NativeEndian.PutUint16(dst, uint16(u))
 	case 4:
-		if t.Encoding == btf.Signed {
-			if u < -(1<<31) || u > (1<<31)-1 {
-				return fmt.Errorf("value %d does not fit in int32", u)
-			}
-		} else if u < 0 || u > (1<<32)-1 {
-			return fmt.Errorf("value %d does not fit in uint32", u)
+		if err := checkIntRange(u, 32, signed); err != nil {
+			return err
 		}
 		binary.NativeEndian.PutUint32(dst, uint32(u))
 	case 8:
 		binary.NativeEndian.PutUint64(dst, uint64(u))
 	default:
 		return fmt.Errorf("unsupported int size %d", t.Size)
+	}
+	return nil
+}
+
+// checkIntRange returns an error when u is outside the range of a bits-wide
+// integer, signed or unsigned. bits is 8, 16 or 32; a 64-bit field takes any
+// int64 and is not checked.
+func checkIntRange(u int64, bits uint, signed bool) error {
+	if signed {
+		lo, hi := -(int64(1) << (bits - 1)), int64(1)<<(bits-1)-1
+		if u < lo || u > hi {
+			return fmt.Errorf("value %d does not fit in int%d", u, bits)
+		}
+		return nil
+	}
+	if u < 0 || u > int64(1)<<bits-1 {
+		return fmt.Errorf("value %d does not fit in uint%d", u, bits)
 	}
 	return nil
 }
