@@ -36,8 +36,12 @@ func (s *appliedSet) fresh(now time.Time, every time.Duration) bool {
 	return s != nil && every > 0 && now.Sub(s.readAt) < every
 }
 
-// ownerApplied is one owner's records, by family.
-type ownerApplied [2]*appliedSet
+// ownerApplied is one owner's records, by family, and the stamp of their
+// current state.
+type ownerApplied struct {
+	sets  [2]*appliedSet
+	stamp Stamp
+}
 
 // SetFullApplyInterval sets how long an owner's declarations are applied as
 // diffs before one is applied in full again. Zero or less applies every
@@ -73,7 +77,7 @@ func (r *Reconciler) record(owner bpf.OwnerTag, af Family) *appliedSet {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if recs := r.applied[owner]; recs != nil {
-		return recs[af]
+		return recs.sets[af]
 	}
 	return nil
 }
@@ -86,7 +90,38 @@ func (r *Reconciler) setRecord(owner bpf.OwnerTag, af Family, rec *appliedSet) {
 		recs = &ownerApplied{}
 		r.applied[owner] = recs
 	}
-	recs[af] = rec
+	recs.sets[af] = rec
+	recs.stamp = r.nextStampLocked()
+}
+
+// nextStampLocked returns a stamp no state of any owner's records has had.
+// The caller holds r.mu.
+func (r *Reconciler) nextStampLocked() Stamp {
+	r.stamps++
+	return r.stamps
+}
+
+// stamp returns the stamp of owner's records, zero when it has none.
+func (r *Reconciler) stamp(owner bpf.OwnerTag) Stamp {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if recs := r.applied[owner]; recs != nil {
+		return recs.stamp
+	}
+	return 0
+}
+
+// touch gives owner's records a new stamp after they were changed in
+// place, and returns it. The caller holds the owner's lock.
+func (r *Reconciler) touch(owner bpf.OwnerTag) Stamp {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	recs := r.applied[owner]
+	if recs == nil {
+		return 0
+	}
+	recs.stamp = r.nextStampLocked()
+	return recs.stamp
 }
 
 // forget drops owner's records of the given families. Every change to what
@@ -101,10 +136,11 @@ func (r *Reconciler) forget(owner bpf.OwnerTag, afs ...Family) {
 	}
 	for _, af := range afs {
 		if af == AFv4 || af == AFv6 {
-			recs[af] = nil
+			recs.sets[af] = nil
 		}
 	}
-	if recs[AFv4] == nil && recs[AFv6] == nil {
+	recs.stamp = r.nextStampLocked()
+	if recs.sets[AFv4] == nil && recs.sets[AFv6] == nil {
 		delete(r.applied, owner)
 	}
 }

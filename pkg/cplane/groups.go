@@ -1,0 +1,221 @@
+package cplane
+
+import (
+	"fmt"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/headend"
+)
+
+// A group is a set of outputs one plugin declares under a key it chooses.
+// The host keeps every group a plugin has applied, so a declaration that
+// replaces some of them is applied as the difference to what those groups
+// held, and the rest are not looked at.
+//
+// Every output belongs to exactly one group of its plugin. That is checked
+// on the state a declaration leaves, so one declaration may move an output
+// from one group to another; a group claiming an output another group
+// keeps is refused before anything is written.
+//
+// A declaration through the per-family and composition calls replaces the
+// plugin's one group, keyed "", with the whole set it names.
+
+// headendOutput is a headend entry as a group output.
+type headendOutput struct {
+	af AddressFamily
+	id headend.ID
+}
+
+type outputGroup struct {
+	headends map[headendOutput]bpf.HeadendEntry
+}
+
+// groupStore is one plugin's applied groups. It is read and changed only
+// under the plugin's applyMu.
+type groupStore struct {
+	groups   map[string]*outputGroup
+	byOutput map[headendOutput]string
+	// stamp is the headend reconciler's stamp after the store's last
+	// successful apply. While the reconciler's records still carry it, a
+	// declaration is applied as the store's difference; zero applies the
+	// next declaration in full.
+	stamp headend.Stamp
+}
+
+// groupReplace is one group's outputs after a declaration. A group with no
+// outputs is deleted.
+type groupReplace struct {
+	key    string
+	v4, v6 []HeadendDesired
+}
+
+// groupTxn is a declaration checked against the store and not yet applied.
+type groupTxn struct {
+	store *groupStore
+	// next is each replaced group's new state, nil when it is deleted.
+	next map[string]*outputGroup
+	// claimed is every output a replaced group names, by group.
+	claimed map[headendOutput]string
+	changes []headend.Change
+}
+
+// begin checks a declaration replacing the given groups and works out the
+// headend changes it makes. The store is unchanged until commit.
+func (s *groupStore) begin(replaces []groupReplace) (*groupTxn, error) {
+	t := &groupTxn{store: s, next: make(map[string]*outputGroup, len(replaces)), claimed: map[headendOutput]string{}}
+	for _, g := range replaces {
+		if _, dup := t.next[g.key]; dup {
+			return nil, fmt.Errorf("group %q declared twice", g.key)
+		}
+		t.next[g.key] = nil
+	}
+	for _, g := range replaces {
+		next, err := t.build(g)
+		if err != nil {
+			return nil, err
+		}
+		t.next[g.key] = next
+	}
+	t.changes = t.diff()
+	return t, nil
+}
+
+// build is one replaced group's new state. An output it names must not be
+// named by another replaced group, nor held by a group the declaration
+// keeps.
+func (t *groupTxn) build(g groupReplace) (*outputGroup, error) {
+	out := &outputGroup{headends: make(map[headendOutput]bpf.HeadendEntry, len(g.v4)+len(g.v6))}
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		set := g.v4
+		if af == AFv6 {
+			set = g.v6
+		}
+		for _, d := range set {
+			if err := t.add(out, g.key, af, d); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(out.headends) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func (t *groupTxn) add(out *outputGroup, key string, af AddressFamily, d HeadendDesired) error {
+	if d.Entry == nil {
+		return fmt.Errorf("apply %s set: nil entry for %q", af, d.TriggerPrefix)
+	}
+	id, err := headend.Key(af, d)
+	if err != nil {
+		return err
+	}
+	o := headendOutput{af: af, id: id}
+	if _, dup := out.headends[o]; dup {
+		return fmt.Errorf("apply %s set: %q declared twice", af, id)
+	}
+	if other, ok := t.claimed[o]; ok {
+		return fmt.Errorf("headend %s %s declared by groups %q and %q", af, id, other, key)
+	}
+	if holder, ok := t.store.byOutput[o]; ok && holder != key {
+		if _, replaced := t.next[holder]; !replaced {
+			return fmt.Errorf("headend %s %s is held by group %q", af, id, holder)
+		}
+	}
+	t.claimed[o] = key
+	out.headends[o] = *d.Entry
+	return nil
+}
+
+// diff lists the outputs the replaced groups held and no group names any
+// more, and the outputs whose value is new.
+func (t *groupTxn) diff() []headend.Change {
+	var out []headend.Change
+	for key, next := range t.next {
+		if old := t.store.groups[key]; old != nil {
+			for o := range old.headends {
+				if _, kept := t.claimed[o]; !kept {
+					out = append(out, headend.Change{Family: o.af, Desired: o.desired(nil), Remove: true})
+				}
+			}
+		}
+		if next == nil {
+			continue
+		}
+		for o, e := range next.headends {
+			if prev, ok := t.store.value(o); ok && prev == e {
+				continue
+			}
+			out = append(out, headend.Change{Family: o.af, Desired: o.desired(&e)})
+		}
+	}
+	return out
+}
+
+// full is every output of every group after the declaration, by family.
+func (t *groupTxn) full() (v4, v6 []HeadendDesired) {
+	add := func(g *outputGroup) {
+		for o, e := range g.headends {
+			if o.af == AFv6 {
+				v6 = append(v6, o.desired(&e))
+			} else {
+				v4 = append(v4, o.desired(&e))
+			}
+		}
+	}
+	for key, g := range t.store.groups {
+		if _, replaced := t.next[key]; !replaced {
+			add(g)
+		}
+	}
+	for _, g := range t.next {
+		if g != nil {
+			add(g)
+		}
+	}
+	return v4, v6
+}
+
+// commit installs the declaration after its apply succeeded, with the
+// reconciler's stamp that apply returned.
+func (t *groupTxn) commit(stamp headend.Stamp) {
+	s := t.store
+	if s.groups == nil {
+		s.groups = map[string]*outputGroup{}
+		s.byOutput = map[headendOutput]string{}
+	}
+	for key := range t.next {
+		if old := s.groups[key]; old != nil {
+			for o := range old.headends {
+				if s.byOutput[o] == key {
+					delete(s.byOutput, o)
+				}
+			}
+		}
+	}
+	for key, next := range t.next {
+		if next == nil {
+			delete(s.groups, key)
+			continue
+		}
+		s.groups[key] = next
+		for o := range next.headends {
+			s.byOutput[o] = key
+		}
+	}
+	s.stamp = stamp
+}
+
+// value is the entry the store holds for an output.
+func (s *groupStore) value(o headendOutput) (bpf.HeadendEntry, bool) {
+	holder, ok := s.byOutput[o]
+	if !ok {
+		return bpf.HeadendEntry{}, false
+	}
+	e, ok := s.groups[holder].headends[o]
+	return e, ok
+}
+
+func (o headendOutput) desired(e *bpf.HeadendEntry) HeadendDesired {
+	return HeadendDesired{VRF: o.id.VRF, TriggerPrefix: o.id.Prefix, Entry: e}
+}

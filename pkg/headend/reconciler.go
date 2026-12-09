@@ -47,11 +47,13 @@ type Writer interface {
 type Reconciler struct {
 	gateMu   sync.Mutex
 	gateRefs map[string]map[bpf.OwnerTag]int
-	// mu guards owners, applied, fullEvery and now. A record in applied
-	// is read and changed only under its owner's lock.
-	mu        sync.Mutex
-	owners    map[bpf.OwnerTag]*ownerLock
-	applied   map[bpf.OwnerTag]*ownerApplied
+	// mu guards owners, applied, stamps, fullEvery and now. A record in
+	// applied is read and changed only under its owner's lock.
+	mu      sync.Mutex
+	owners  map[bpf.OwnerTag]*ownerLock
+	applied map[bpf.OwnerTag]*ownerApplied
+	// stamps is the last Stamp handed out, to any owner.
+	stamps    Stamp
 	fullEvery time.Duration
 	now       func() time.Time
 	maps      MapOps

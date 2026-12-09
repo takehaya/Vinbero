@@ -366,6 +366,20 @@ map でも owner を確かめ、1 つでも他 owner なら何も書かずに拒
 込みと削除そのものも BPF 側で owner を検査します。同じ entry について省く
 のは、owner の lookup と書き直しだけです。
 
+composition の headend は、host が plugin ごとに持つ group の記録 (前回
+apply に成功した composition の headend) との差分を先に求め、増えた entry、
+値が変わった entry、無くなった entry だけを reconciler に渡します。reconciler
+はこれを自分の記録への変更として適用します。使うのは、reconciler の記録が
+その plugin の前回の composition の apply の後に変わっていないときだけです。
+ほかの経路の apply、記録の破棄、記録の外の書き込みや削除、prune のどれかが
+あれば、宣言した集合の全体を上と同じ規則で apply します。30 秒を過ぎた
+ときなど全量 apply になる条件も上と同じで、そのときも集合の全体を渡します。
+この差分では、scope、prefix の正規化と重複、VRF は composition の全 entry に
+ついて検査し、quota は記録と変更を合わせた件数で検査します。lease を取り、
+BPF の owner map で owner を確かめるのは書く key だけです。書かない key は
+記録にある entry で、その lease は書いたときから owner が持っています。全 key
+の lease は次の全量 apply で取り直します。
+
 途中で失敗したときの記録は次のとおりです。
 
 - 検査、quota、所有権、lease での拒否は map に触る前なので、記録を残します。

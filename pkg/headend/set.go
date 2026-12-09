@@ -115,6 +115,16 @@ type Desired struct {
 // ID is the entry the declaration names.
 func (d Desired) ID() ID { return ID{VRF: d.VRF, Prefix: d.TriggerPrefix} }
 
+// Key is the key d is stored under in af: its VRF and its trigger prefix
+// in the canonical form every apply writes.
+func Key(af Family, d Desired) (ID, error) {
+	prefix, err := canonicalPrefix(af, d.TriggerPrefix)
+	if err != nil {
+		return ID{}, err
+	}
+	return ID{VRF: d.VRF, Prefix: prefix}, nil
+}
+
 // Result reports what a reconcile did. It is returned even when the
 // apply fails partway, so a caller can log how far it got.
 type Result struct {
