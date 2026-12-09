@@ -215,6 +215,23 @@ func TestRestoreRecordedLoadsTheRegisteredProgramBPF(t *testing.T) {
 		t.Fatalf("registry after restore: %v", next.SnapshotNames(bpf.MapTypeEndpoint))
 	}
 
+	// A replacement whose record cannot be written leaves no record: the
+	// program it replaced must not come back at the next start.
+	next.records.write = func(string, []byte) error { return errors.New("disk full") }
+	if _, err := next.PluginRegister(ctx, connect.NewRequest(req)); err == nil {
+		t.Fatal("a registration whose record could not be written succeeded")
+	}
+	next.records.write = nil
+	if recs, _ := next.records.list(); len(recs) != 0 {
+		t.Fatal("the record of the replaced program was kept")
+	}
+	if ready, _ := mapOps.EndpointPluginReady(slot); !ready {
+		t.Fatal("the replacing program is not in its slot")
+	}
+	if _, err := next.PluginRegister(ctx, connect.NewRequest(req)); err != nil {
+		t.Fatalf("register again: %v", err)
+	}
+
 	unregister := connect.NewRequest(&v1.PluginUnregisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot})
 	mapOps.SetEndpointSlotHooks(nil, func(uint32) error { return errors.New("withdrawal failed") })
 	if _, err := next.PluginUnregister(ctx, unregister); err == nil {

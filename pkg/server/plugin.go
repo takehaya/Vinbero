@@ -78,6 +78,10 @@ type PluginServer struct {
 	// records keeps each registration so the daemon loads it again after a
 	// restart (RestoreRecorded). Nil keeps nothing.
 	records *pluginRecords
+	// slotMu serializes what changes a slot's program together with its
+	// record (register, unregister, the start's reload), so two RPCs on one
+	// slot cannot leave a record that disagrees with the slot.
+	slotMu sync.Mutex
 
 	// cplane runs the control-plane (WebAssembly) plugins. Nil when the
 	// daemon was built without them, in which case those RPCs answer
@@ -113,6 +117,8 @@ func (s *PluginServer) SetRecordDir(dir string) {
 // be loaded, is logged and its slot stays empty; the record is kept, so a
 // later start tries again, and an unregister of the slot removes it.
 func (s *PluginServer) RestoreRecorded() int {
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
 	records, errs := s.records.list()
 	for _, err := range errs {
 		s.logger.Warn("an XDP plugin record could not be read; its slot stays empty", zap.Error(err))
@@ -327,12 +333,20 @@ func (s *PluginServer) PluginRegister(
 	ctx context.Context,
 	req *connect.Request[v1.PluginRegisterRequest],
 ) (*connect.Response[v1.PluginRegisterResponse], error) {
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
 	if err := s.register(req.Msg); err != nil {
 		return nil, err
 	}
 	// Recorded only once the program is in its slot, so the daemon loads it
 	// again after a restart (RestoreRecorded).
 	if err := s.records.save(req.Msg); err != nil {
+		// The record of a program this one replaced must not bring that
+		// program back at the next start.
+		if _, terr := s.records.take(req.Msg.MapType, req.Msg.Index); terr != nil {
+			s.logger.Error("could not remove the record of the program a registration replaced; the next start loads that program",
+				zap.String("map_type", req.Msg.MapType), zap.Uint32("slot", req.Msg.Index), zap.Error(terr))
+		}
 		s.logger.Error("a plugin is registered but its record could not be saved; it will not be loaded again after a restart",
 			zap.String("map_type", req.Msg.MapType), zap.Uint32("slot", req.Msg.Index), zap.Error(err))
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf(
@@ -448,6 +462,8 @@ func (s *PluginServer) PluginUnregister(
 	if err := bpf.ValidatePluginSlot(msg.MapType, msg.Index); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to unregister plugin: %w", err))
 	}
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
 	record, err := s.records.take(msg.MapType, msg.Index)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("remove the plugin's record: %w", err))

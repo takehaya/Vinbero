@@ -613,6 +613,17 @@ func run(cliCtx *cli.Context) error {
 	for _, lc := range cfg.BGP.Locators {
 		configLocators = append(configLocators, lc.Name)
 	}
+	// The XDP plugins registered before this start go back into their slots
+	// first: the slots of a new load are empty, and a pinned SID or headend
+	// entry that dispatches to one drops its packets while it is. This is
+	// before the devices are attached, before the control-plane plugins
+	// (whose SIDs dispatch to these slots) are restored, and before a
+	// graceful restart takes the links over.
+	xdpPlugins := server.NewPluginServerFromConfig(cfg, vin.GetMapOperations(), lg)
+	xdpPlugins.SetRecordDir(xdpPluginRecordDir(vin.GetResourceManager().StatePath()))
+	if n := xdpPlugins.RestoreRecorded(); n > 0 {
+		lg.Info("loaded the XDP plugins registered before this start", zap.Int("plugins", n))
+	}
 	bgpEnabled := cliCtx.Bool("bgp-enabled")
 	if err := bringUpDaemonDataPlane(cfg, bgpEnabled, vin, vrfBgpMgr, bindingVRFs, lg); err != nil {
 		return err
@@ -665,13 +676,7 @@ func run(cliCtx *cli.Context) error {
 	if liveProber != nil {
 		srv.SetProber(liveProber, proberIntervalMs, proberMultiplier)
 	}
-	// The XDP plugins registered before this start go back into their
-	// slots first: the slots of a new load are empty, the control-plane
-	// plugins restored below declare SIDs that dispatch to them, and under
-	// graceful restart the links are taken over further down.
-	if n := srv.RestoreXDPPlugins(xdpPluginRecordDir(vin.GetResourceManager().StatePath())); n > 0 {
-		lg.Info("loaded the XDP plugins registered before this start", zap.Int("plugins", n))
-	}
+	srv.SetPluginServer(xdpPlugins)
 
 	if bc.session != nil {
 		bgpCleanup, err := startBGPRuntime(ctx, cfg, restarted, vin, bc, srv, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, &routeDemux, lg)

@@ -28,7 +28,7 @@ type Server struct {
 	// cplaneMgr runs the control-plane (WebAssembly) plugins. Nil when
 	// they are not enabled, in which case those RPCs report Unimplemented.
 	cplaneMgr CplaneManager
-	// plugins is the plugin service, built once (pluginService).
+	// plugins is the plugin service (pluginService, SetPluginServer).
 	plugins      *PluginServer
 	resMgr       *netresource.ResourceManager
 	fdbWatcher   *netlinkwatch.FDBWatcher
@@ -153,39 +153,42 @@ func (s *Server) SetCplaneManager(m CplaneManager) {
 	s.cplaneMgr = m
 }
 
-// pluginService builds the plugin server once.
+// pluginService returns the plugin server: the one the start built and set
+// (SetPluginServer), or one built now from the config.
+func (s *Server) pluginService() *PluginServer {
+	if s.plugins == nil {
+		s.plugins = NewPluginServerFromConfig(s.cfg, s.mapOps, s.logger)
+	}
+	return s.plugins
+}
+
+// SetPluginServer makes the server serve p, which the start built early to
+// load the recorded XDP plugins before the devices are attached. Call it
+// before the server is set up.
+func (s *Server) SetPluginServer(p *PluginServer) {
+	s.plugins = p
+}
+
+// NewPluginServerFromConfig builds the plugin server with the constants and
+// the RO-write enforcement mode the config sets.
 //
 // roEnforce gates the asm-level RO-write check. An invalid config string
 // falls back to warn-only so a typo in vinbero.yaml can't accidentally lock
 // out previously-working plugins; the parse failure is surfaced via the
 // audit log instead.
-func (s *Server) pluginService() *PluginServer {
-	if s.plugins != nil {
-		return s.plugins
-	}
-	roEnforce, err := bpf.ParseROEnforceMode(s.cfg.Setting.Validate.RoEnforce)
+func NewPluginServerFromConfig(cfg *config.Config, mapOps *bpf.MapOperations, logger *zap.Logger) *PluginServer {
+	roEnforce, err := bpf.ParseROEnforceMode(cfg.Setting.Validate.RoEnforce)
 	if err != nil {
-		s.logger.Warn("invalid settings.validate.ro_enforce; defaulting to warn",
-			zap.String("value", s.cfg.Setting.Validate.RoEnforce),
+		logger.Warn("invalid settings.validate.ro_enforce; defaulting to warn",
+			zap.String("value", cfg.Setting.Validate.RoEnforce),
 			zap.Error(err),
 		)
 		roEnforce = bpf.ROEnforceWarn
 	}
-	s.logger.Info("plugin RO-write enforcement",
+	logger.Info("plugin RO-write enforcement",
 		zap.String("mode", roEnforce.String()),
 	)
-	s.plugins = NewPluginServer(s.mapOps, s.cfg.BpfConstants(), roEnforce, s.logger)
-	return s.plugins
-}
-
-// RestoreXDPPlugins makes the plugin service record registrations in dir
-// and loads the ones recorded there by an earlier run into their slots
-// again (PluginServer.RestoreRecorded). Call it before the control-plane
-// plugins are restored and before the links are taken over.
-func (s *Server) RestoreXDPPlugins(dir string) int {
-	p := s.pluginService()
-	p.SetRecordDir(dir)
-	return p.RestoreRecorded()
+	return NewPluginServer(mapOps, cfg.BpfConstants(), roEnforce, logger)
 }
 
 // Setup registers all service handlers
@@ -193,7 +196,8 @@ func (s *Server) Setup() {
 	// Plugin service is constructed first so SidFunctionServer can resolve
 	// per-slot aux BTF types when callers use plugin_aux_json. The actual
 	// handler registration happens further down with the other services.
-	// The start may have built it already, to load the recorded plugins.
+	// The start may have built it already, to load the recorded plugins
+	// (SetPluginServer).
 	pluginServer := s.pluginService()
 	// Installed before the handler is mounted so the RPCs never see a
 	// half-built server.

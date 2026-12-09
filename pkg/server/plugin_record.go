@@ -49,6 +49,16 @@ func (r pluginRecord) request() *v1.PluginRegisterRequest {
 // state file. A nil *pluginRecords keeps nothing.
 type pluginRecords struct {
 	dir string
+	// write replaces a record file atomically; nil is
+	// netresource.WriteFileAtomic. Tests make it fail.
+	write func(path string, body []byte) error
+}
+
+func (s *pluginRecords) writeFile(path string, body []byte) error {
+	if s.write != nil {
+		return s.write(path, body)
+	}
+	return netresource.WriteFileAtomic(path, body)
 }
 
 func (s *pluginRecords) path(mapType string, slot uint32) string {
@@ -64,7 +74,7 @@ func (s *pluginRecords) save(msg *v1.PluginRegisterRequest) error {
 	if err != nil {
 		return err
 	}
-	return netresource.WriteFileAtomic(s.path(msg.MapType, msg.Index), body)
+	return s.writeFile(s.path(msg.MapType, msg.Index), body)
 }
 
 // take removes the slot's record and returns its bytes, nil when it had
@@ -84,7 +94,15 @@ func (s *pluginRecords) take(mapType string, slot uint32) ([]byte, error) {
 	if err := os.Remove(path); err != nil {
 		return nil, err
 	}
-	return body, syncDir(s.dir)
+	if err := syncDir(s.dir); err != nil {
+		// The removal may not survive a crash: put the record back and
+		// fail, so the caller leaves the slot as it is.
+		if perr := s.put(mapType, slot, body); perr != nil {
+			return nil, errors.Join(err, perr)
+		}
+		return nil, err
+	}
+	return body, nil
 }
 
 // put writes back what take removed.
@@ -92,7 +110,7 @@ func (s *pluginRecords) put(mapType string, slot uint32, body []byte) error {
 	if s == nil || body == nil {
 		return nil
 	}
-	return netresource.WriteFileAtomic(s.path(mapType, slot), body)
+	return s.writeFile(s.path(mapType, slot), body)
 }
 
 // list reads every record. A record that cannot be read or does not hold
