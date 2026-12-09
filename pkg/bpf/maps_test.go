@@ -1072,3 +1072,25 @@ func TestAbortedEndpointUnregisterNotifiesSlotChange(t *testing.T) {
 		t.Fatalf("change notifications after RegisterPlugin = %v, want [%d]", got, slot)
 	}
 }
+
+// SidAuxPluginRawEqual compares the whole plugin_raw union, padding
+// included: a payload that differs only in its tail is not equal.
+func TestSidAuxPluginRawEqual(t *testing.T) {
+	entry := NewSidAuxPluginRaw([]byte{1, 2, 3})
+	if !SidAuxPluginRawEqual(entry, []byte{1, 2, 3}) {
+		t.Fatal("identical payload not equal")
+	}
+	if !SidAuxPluginRawEqual(NewSidAuxPluginRaw(nil), nil) {
+		t.Fatal("empty payload not equal")
+	}
+	tail := make([]byte, SidAuxPluginRawMax)
+	copy(tail, []byte{1, 2, 3})
+	tail[SidAuxPluginRawMax-1] = 9
+	if SidAuxPluginRawEqual(NewSidAuxPluginRaw(tail), []byte{1, 2, 3}) {
+		t.Fatal("payloads differing in the tail compared equal")
+	}
+	if SidAuxPluginRawEqual(entry, []byte{1, 2}) || SidAuxPluginRawEqual(nil, nil) ||
+		SidAuxPluginRawEqual(entry, make([]byte, SidAuxPluginRawMax+1)) {
+		t.Fatal("different payloads compared equal")
+	}
+}

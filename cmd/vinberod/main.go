@@ -911,29 +911,23 @@ func startBGPRuntime(
 	// and each route reaches the applier once, live. (The demux drops the
 	// local paths auto-advertise adds first.)
 	//
-	// Auto-advertise starts before them, and they are added once it has
-	// advertised the VRF-local routes there are now: see
-	// startAutoAdvertiseThenPeers. Its Stop (or Detach) is appended here, so
-	// on shutdown it still runs before cplaneMgr.Close and the session stop.
+	// The stored plugins are restored first and auto-advertise starts after
+	// them, and the neighbors are added once both have put their routes in
+	// the rib: see startPluginsAutoAdvertiseThenPeers. Its Stop (or Detach)
+	// is appended here, so on shutdown it still runs before cplaneMgr.Close
+	// and the session stop.
 	var autoAdvertise autoAdvertiser
 	if bc.exporter != nil {
 		autoAdvertise = bc.exporter
 	}
-	stopAutoAdvertise, err := startAutoAdvertiseThenPeers(ctx, autoAdvertise, cfg.Setting.GracefulRestart.Enabled,
-		autoAdvertiseReplayBound, func() error { return addBGPPeers(ctx, bc.session, peers) }, lg)
+	stopAutoAdvertise, err := startPluginsAutoAdvertiseThenPeers(ctx, cplaneMgr, autoAdvertise,
+		cfg.Setting.GracefulRestart.Enabled, autoAdvertiseReplayBound,
+		func() error { return addBGPPeers(ctx, bc.session, peers) }, lg)
 	if stopAutoAdvertise != nil {
 		cleanups = append(cleanups, stopAutoAdvertise)
 	}
 	if err != nil {
 		return nil, err
-	}
-
-	// Bring back what a previous run was running. A plugin that fails to
-	// restore is logged and skipped inside Restore: refusing to finish
-	// starting because one plugin is broken would turn a plugin problem into
-	// an outage.
-	if err := cplaneMgr.Restore(ctx); err != nil {
-		lg.Warn("restoring control-plane plugins", zap.Error(err))
 	}
 	expCleanups, err := startBGPExporters(ctx, cfg, vin, vrfBgpMgr, bc, lg)
 	if err != nil {
@@ -1072,6 +1066,36 @@ type autoAdvertiser interface {
 // normally takes milliseconds: a listing of the VRF tables and one AddPath
 // per route.
 const autoAdvertiseReplayBound = 5 * time.Second
+
+// pluginRestorer is the part of *cplane.Manager the start restores the
+// stored control-plane plugins through.
+type pluginRestorer interface {
+	Restore(ctx context.Context) error
+	WaitRestored(ctx context.Context, bound time.Duration) bool
+}
+
+// startPluginsAutoAdvertiseThenPeers brings back the control-plane plugins
+// an earlier run was running, waits at most bound until each has applied
+// its first declaration, and only then starts auto-advertise and adds the
+// neighbors (startAutoAdvertiseThenPeers). A VRF bound to a plugin's
+// endpoint behavior is advertised only once the plugin serves its SID, so
+// with the plugins restored after the neighbors, a neighbor could get this
+// node's End-of-RIB before that route and drop it until it came back. A
+// plugin that fails to restore is logged and skipped inside Restore:
+// refusing to finish starting because one plugin is broken would turn a
+// plugin problem into an outage. A plugin slower than bound is logged and
+// the start goes on; its routes then follow the End-of-RIB.
+func startPluginsAutoAdvertiseThenPeers(ctx context.Context, r pluginRestorer, e autoAdvertiser, gracefulRestart bool,
+	bound time.Duration, addPeers func() error, lg *zap.Logger) (func(), error) {
+	if err := r.Restore(ctx); err != nil {
+		lg.Warn("restoring control-plane plugins", zap.Error(err))
+	}
+	if !r.WaitRestored(ctx, bound) {
+		lg.Warn("restored control-plane plugins have not applied their declarations yet; going on with the start",
+			zap.Duration("waited", bound))
+	}
+	return startAutoAdvertiseThenPeers(ctx, e, gracefulRestart, bound, addPeers, lg)
+}
 
 // startAutoAdvertiseThenPeers starts auto-advertise (e, nil when it is off),
 // waits until it has advertised the VRF-local and underlay routes there are

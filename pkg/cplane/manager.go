@@ -411,6 +411,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	// Share the grant lease with the local-SID tracker so install serializes
 	// against VrfDelete on the same lock the server also takes.
 	m.localSIDs.grantLease = &m.endtVRFGrantLease
+	m.localSIDs.logger = logger.Named("localsid")
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}
@@ -1976,6 +1977,36 @@ func (m *Manager) WaitIdle(name string, timeout time.Duration) bool {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// WaitRestored blocks until every running plugin has handled everything it
+// was given so far, at most bound in total, or until ctx ends. For a plugin
+// just restored that includes the replay Register queued and the first
+// declaration published after it, so its local SIDs are installed (or
+// kept) by then. It reports whether all of them caught up.
+//
+// The daemon calls it after Restore and before it adds the BGP neighbors:
+// the VRF routes that name a plugin's SID then reach the rib before this
+// node's End-of-RIB can be sent.
+func (m *Manager) WaitRestored(ctx context.Context, bound time.Duration) bool {
+	m.mu.Lock()
+	running := make([]*plugin, 0, len(m.plugins))
+	for _, p := range m.plugins {
+		if !p.dead {
+			running = append(running, p)
+		}
+	}
+	m.mu.Unlock()
+	deadline := time.Now().Add(bound)
+	for _, p := range running {
+		for !p.worker.caughtUp() {
+			if time.Now().After(deadline) || ctx.Err() != nil {
+				return false
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return true
 }
 
 // DroppedEvents is how many event batches were discarded because the named

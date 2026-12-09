@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -100,5 +103,94 @@ func TestRestartWaits(t *testing.T) {
 	if len(waits) != 1 || waits[0].Peer != netip.MustParseAddr("2001:db8::1") ||
 		!slices.Equal(waits[0].Families, []bgp.Family{bgp.FamilyVPNv4}) {
 		t.Fatalf("waits = %+v, want 2001:db8::1 for vpnv4 only", waits)
+	}
+}
+
+// recordingRestorer is a plugin restorer that writes into the exporter's
+// log, so the order of the whole start is one list.
+type recordingRestorer struct {
+	e          *replayingExporter
+	restoreErr error
+	declared   chan struct{} // closed when the restored plugins have declared
+}
+
+func (r *recordingRestorer) Restore(context.Context) error {
+	r.e.record("restored the plugins")
+	return r.restoreErr
+}
+
+func (r *recordingRestorer) WaitRestored(ctx context.Context, bound time.Duration) bool {
+	select {
+	case <-r.declared:
+		r.e.record("the plugins declared")
+		return true
+	case <-time.After(bound):
+		r.e.record("waited for the plugins")
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// The stored plugins are restored, and have declared, before auto-advertise
+// starts and before the neighbors are added: a VRF bound to a plugin's
+// endpoint behavior is advertised only once the plugin serves its SID, and
+// a neighbor that got this node's End-of-RIB first would drop the route.
+func TestPluginsRestoredBeforeAutoAdvertiseAndNeighbors(t *testing.T) {
+	e := newReplayingExporter()
+	close(e.release)
+	r := &recordingRestorer{e: e, declared: make(chan struct{})}
+	close(r.declared)
+	if _, err := startPluginsAutoAdvertiseThenPeers(context.Background(), r, e, true, time.Minute, func() error {
+		e.record("added the neighbors")
+		return nil
+	}, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"restored the plugins", "the plugins declared", "start", "advertised the VRF-local routes", "added the neighbors"}
+	if got := e.calls(); !slices.Equal(got, want) {
+		t.Fatalf("order %v, want %v", got, want)
+	}
+}
+
+// A restore that fails, or a plugin that does not declare within the bound,
+// does not keep auto-advertise or the neighbors out.
+func TestPluginRestoreFailureOrSlownessDoesNotBlockNeighbors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		r    func(e *replayingExporter) *recordingRestorer
+		want []string
+	}{
+		{"restore fails", func(e *replayingExporter) *recordingRestorer {
+			r := &recordingRestorer{e: e, restoreErr: errors.New("manifest unreadable"), declared: make(chan struct{})}
+			close(r.declared)
+			return r
+		}, []string{"restored the plugins", "the plugins declared", "start", "advertised the VRF-local routes", "added the neighbors"}},
+		{"never declares", func(e *replayingExporter) *recordingRestorer {
+			return &recordingRestorer{e: e, declared: make(chan struct{})}
+		}, []string{"restored the plugins", "waited for the plugins", "start", "advertised the VRF-local routes", "added the neighbors"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newReplayingExporter()
+			close(e.release)
+			added := false
+			start := time.Now()
+			if _, err := startPluginsAutoAdvertiseThenPeers(context.Background(), tc.r(e), e, false, 20*time.Millisecond, func() error {
+				added = true
+				e.record("added the neighbors")
+				return nil
+			}, zap.NewNop()); err != nil {
+				t.Fatal(err)
+			}
+			if !added {
+				t.Fatal("the neighbors were not added")
+			}
+			if got := e.calls(); !slices.Equal(got, tc.want) {
+				t.Fatalf("order %v, want %v", got, tc.want)
+			}
+			if time.Since(start) > 10*time.Second {
+				t.Fatal("the wait was not bounded")
+			}
+		})
 	}
 }

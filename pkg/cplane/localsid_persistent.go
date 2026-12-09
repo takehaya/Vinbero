@@ -33,6 +33,7 @@ func (l *LocalSIDSet) enablePersistence(store *Store) error {
 			auxRaw: append([]byte(nil), r.AuxRaw...), decapVRF: r.DecapVRF,
 			argumentLen: r.ArgumentLen, prefixLen: prefixLen,
 			reservation: r.reservation(), stranded: true, recoverOwnerless: true,
+			fromInventory: true,
 		}
 	}
 	return nil
@@ -99,23 +100,16 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	if held && got.matches(want) {
 		return got, true, nil
 	}
-	if !held {
-		if err := l.checkSIDAvailable(formatSIDPrefix(sid, prefixLen)); err != nil {
-			l.persistentAlloc.ReleaseReservedSID(reservation.Key)
-			return AllocatedSID{}, false, err
+	if held && got.fromInventory {
+		// After a restart: keep what the earlier run installed when it is
+		// exactly what this declaration asks for (adoptPinned).
+		adopted, ok, err := l.adoptPinned(owner, got, want, sid, prefixLen, st)
+		if err != nil || ok {
+			return adopted, ok, err
 		}
-	} else {
-		if targetPrefix := formatSIDPrefix(sid, prefixLen); targetPrefix != got.dispatchPrefix() {
-			if err := l.checkSIDAvailable(targetPrefix); err != nil {
-				return AllocatedSID{}, false, err
-			}
-		}
-		if err := l.prepareSIDRemoval(owner, got); err != nil {
-			return AllocatedSID{}, false, err
-		}
-		if err := l.removePersistentEntry(owner, got); err != nil {
-			return AllocatedSID{}, false, err
-		}
+	}
+	if err := l.clearForInstall(owner, got, held, formatSIDPrefix(sid, prefixLen), reservation.Key); err != nil {
+		return AllocatedSID{}, false, err
 	}
 	pending := AllocatedSID{
 		Name: name, SID: sid, Locator: want.Locator, Structure: st,
@@ -144,6 +138,29 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	l.mu.Unlock()
 	_ = l.changed(installed.decapVRF, nil)
 	return installed, held, nil
+}
+
+// clearForInstall makes room to install a SID at target. For a name not
+// held yet it checks that target is free, giving the reservation back when
+// it is not. For a held one it checks that a moved prefix is free, then
+// removes the current entry, withdrawing the routes that name it first.
+func (l *LocalSIDSet) clearForInstall(owner bpf.OwnerTag, got AllocatedSID, held bool, target, reservationKey string) error {
+	if !held {
+		if err := l.checkSIDAvailable(target); err != nil {
+			l.persistentAlloc.ReleaseReservedSID(reservationKey)
+			return err
+		}
+		return nil
+	}
+	if target != got.dispatchPrefix() {
+		if err := l.checkSIDAvailable(target); err != nil {
+			return err
+		}
+	}
+	if err := l.prepareSIDRemoval(owner, got); err != nil {
+		return err
+	}
+	return l.removePersistentEntry(owner, got)
 }
 
 func (l *LocalSIDSet) applyPersistent(owner bpf.OwnerTag, byName map[string]LocalSID, names []string) ([]AllocatedSID, ApplyResult, error) {

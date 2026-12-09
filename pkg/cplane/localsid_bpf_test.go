@@ -133,3 +133,94 @@ func TestLocalSIDArgumentBPF(t *testing.T) {
 		t.Fatalf("AL=0 baseSID return=%d delta=%d, want return=2 delta=1", ret, delta)
 	}
 }
+
+// recordingMapOps records the dispatch writes a tracker makes through real
+// maps.
+type recordingMapOps struct {
+	*bpf.MapOperations
+	ops []string
+}
+
+func (r *recordingMapOps) CreateSidFunction(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error {
+	r.ops = append(r.ops, "create "+prefix)
+	return r.MapOperations.CreateSidFunction(prefix, e, aux, owner)
+}
+
+func (r *recordingMapOps) DeleteSidFunction(prefix string, owner bpf.OwnerTag) error {
+	r.ops = append(r.ops, "delete "+prefix)
+	return r.MapOperations.DeleteSidFunction(prefix, owner)
+}
+
+// TestRestartAdoptsPinnedSIDBPF runs a restart over real maps: a second
+// MapOperations recovers the aux allocator from the same maps, as a
+// restarted daemon does from the pinned ones, and starts with no decap
+// grant, as the grant map is not pinned. The redeclaration keeps the entry
+// (no delete, no create, the same aux index), writes the grant, and the
+// SID still dispatches to its slot.
+func TestRestartAdoptsPinnedSIDBPF(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root for BPF_PROG_LOAD / BPF_PROG_TEST_RUN")
+	}
+	objs, err := bpf.ReadCollection(map[string]any{"enable_stats": uint8(1)}, nil)
+	if err != nil {
+		t.Fatalf("ReadCollection: %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	const pluginSlot uint32 = 33
+	if err := objs.SidEndpointProgs.Update(pluginSlot, objs.TailcallEndpointEnd, ebpf.UpdateAny); err != nil {
+		t.Fatalf("register plugin slot %d: %v", pluginSlot, err)
+	}
+	resolve := func(string) (uint32, error) { return 7, nil }
+	want := []LocalSID{{Name: "decap", Locator: "main", Slot: pluginSlot, AuxRaw: []byte{1, 2, 3}, DecapVRF: "tenant-a"}}
+
+	store := newTestStore(t)
+	firstOps := bpf.NewMapOperations(objs)
+	first := persistentSet(t, store, inventoryAllocator(t), firstOps, firstOps, resolve)
+	out, _, err := first.Apply(ownerA, want, unlimited)
+	if err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	prefix := out[0].dispatchPrefix()
+	if err := firstOps.DeleteEndtVRFGrant(out[0].auxIndex); err != nil {
+		t.Fatal(err)
+	}
+
+	nextOps := bpf.NewMapOperations(objs)
+	if err := nextOps.RecoverAuxIndices(); err != nil {
+		t.Fatalf("recover aux: %v", err)
+	}
+	rec := &recordingMapOps{MapOperations: nextOps}
+	next := persistentSet(t, reopenInventory(t, store), inventoryAllocator(t), rec, rec, resolve)
+	got, _, err := next.Apply(ownerA, want, unlimited)
+	if err != nil {
+		t.Fatalf("redeclaration: %v", err)
+	}
+	if len(rec.ops) != 0 {
+		t.Fatalf("the redeclaration wrote the dispatch map: %v", rec.ops)
+	}
+	entry, ok, err := nextOps.GetSidFunctionExact(prefix)
+	if err != nil || !ok || uint32(entry.Action) != pluginSlot || uint32(entry.AuxIndex) != out[0].auxIndex || got[0].auxIndex != out[0].auxIndex {
+		t.Fatalf("entry after adoption = %+v (%v, %v), earlier aux %d, adopted %+v", entry, ok, err, out[0].auxIndex, got[0])
+	}
+	var grant bpf.BpfPluginEndtVrf
+	if err := objs.PluginEndtVrfMap.Lookup(got[0].auxIndex, &grant); err != nil || grant.VrfIfindex != 7 {
+		t.Fatalf("grant after adoption = %+v, %v", grant, err)
+	}
+
+	before, err := nextOps.ReadSlotStats(bpf.MapTypeEndpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := got[0].SID
+	pkt := buildTestSRv6Packet(t, netip.MustParseAddr("2001:db8::1"), sid, []netip.Addr{netip.MustParseAddr("fd00:1::99"), sid})
+	if _, err := objs.VinberoMain.Run(&ebpf.RunOptions{Data: pkt, DataOut: make([]byte, 1500), Repeat: 1}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := nextOps.ReadSlotStats(bpf.MapTypeEndpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after[pluginSlot].Packets-before[pluginSlot].Packets != 1 {
+		t.Fatalf("the adopted SID did not dispatch to slot %d", pluginSlot)
+	}
+}
