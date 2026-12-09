@@ -399,3 +399,47 @@ func TestInputConfigCarriesMaxPaths(t *testing.T) {
 		t.Fatalf("catalog %+v %v, want max_paths 20000", catalog, err)
 	}
 }
+
+// A delivery without a policy passes the batch through unchanged: the same
+// batch, not a copy, so ordering markers keep their identity.
+func TestInputPrepareWithoutPolicyReturnsBatch(t *testing.T) {
+	batch := inputBatch(inputRoute(t, "65000:7"))
+	for _, d := range []*inputDelivery{nil, {}} {
+		out, err := d.prepare(batch)
+		if err != nil {
+			t.Fatalf("delivery %+v: %v", d, err)
+		}
+		if out != batch {
+			t.Fatalf("delivery %+v returned a different batch", d)
+		}
+	}
+}
+
+// A route event without a payload fails the batch: the output is discarded,
+// but what earlier events added to the held set stays.
+func TestInputPrepareRejectsRouteWithoutPayload(t *testing.T) {
+	p, err := parseInputPolicy(compositionPolicy(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &inputDelivery{policy: p}
+	good := inputRoute(t, "65000:7")
+	key, ok := inputSDKRoute(good).BGPKey()
+	if !ok {
+		t.Fatal("fixture has no canonical path identity")
+	}
+	batch := &v1.PluginEventBatch{Events: []*v1.PluginEvent{
+		{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Sequence: 1, Route: good},
+		{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Sequence: 2},
+	}}
+	out, err := d.prepare(batch)
+	if err == nil || err.Error() != "input: missing route" {
+		t.Fatalf("prepare error = %v, want %q", err, "input: missing route")
+	}
+	if out != nil {
+		t.Fatalf("prepare returned %v with an error", out)
+	}
+	if !d.held[key] {
+		t.Fatal("held state from an event before the error was dropped")
+	}
+}

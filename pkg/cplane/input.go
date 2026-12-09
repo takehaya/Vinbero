@@ -373,47 +373,89 @@ func (d *inputDelivery) prepare(batch *v1.PluginEventBatch) (*v1.PluginEventBatc
 	}
 	out := &v1.PluginEventBatch{}
 	for _, ev := range batch.Events {
-		if ev.Kind == v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY && ev.ReplaySource == ReplaySourceBGP {
-			d.held = map[sdk.BGPPathKey]bool{}
+		prepared, err := d.prepareEvent(ev)
+		if err != nil {
+			return nil, err
 		}
-		if ev.Kind != v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE {
-			out.Events = append(out.Events, ev)
-			continue
-		}
-		r := ev.Route
-		if r == nil {
-			return nil, fmt.Errorf("input: missing route")
-		}
-		key, ok := inputSDKRoute(r).BGPKey()
-		if !ok {
-			return nil, fmt.Errorf("input: missing canonical path identity")
-		}
-		previous := d.held[key]
-		var contexts []string
-		if !r.IsWithdraw {
-			var err error
-			contexts, err = d.policy.memberships(r)
-			if err != nil && r.BgpPath.EncodingError == "" {
-				return nil, err
-			}
-		}
-		if len(contexts) > 0 {
-			if !previous && len(d.held) >= d.policy.maxPaths {
-				return nil, fmt.Errorf("input: max_paths exceeded")
-			}
-			if d.held == nil {
-				d.held = map[sdk.BGPPathKey]bool{}
-			}
-			d.held[key] = true
-			copied := proto.Clone(ev).(*v1.PluginEvent)
-			copied.Route.Contexts = contexts
-			out.Events = append(out.Events, copied)
-		} else if previous {
-			delete(d.held, key)
-			out.Events = append(out.Events, &v1.PluginEvent{Kind: ev.Kind, Sequence: ev.Sequence, Route: &v1.PluginRoute{Family: r.Family, Peer: r.Peer, PathId: r.PathId, IsWithdraw: true, OpaqueNlri: append([]byte(nil), r.OpaqueNlri...), OpaqueRouteKey: append([]byte(nil), r.OpaqueRouteKey...), BgpPath: &v1.PluginBGPPath{Codec: r.BgpPath.Codec, Afi: r.BgpPath.Afi, Safi: r.BgpPath.Safi, RouteKey: append([]byte(nil), r.BgpPath.RouteKey...)}}})
+		if prepared != nil {
+			out.Events = append(out.Events, prepared)
 		}
 	}
 	return out, nil
+}
+
+// prepareEvent returns the event to deliver, or nil when the policy withholds
+// it. A BGP replay start clears the paths the plugin was shown before it.
+func (d *inputDelivery) prepareEvent(ev *v1.PluginEvent) (*v1.PluginEvent, error) {
+	if ev.Kind == v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY && ev.ReplaySource == ReplaySourceBGP {
+		d.held = map[sdk.BGPPathKey]bool{}
+	}
+	if ev.Kind != v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE {
+		return ev, nil
+	}
+	return d.prepareRoute(ev)
+}
+
+// prepareRoute applies the input policy to one route event.
+func (d *inputDelivery) prepareRoute(ev *v1.PluginEvent) (*v1.PluginEvent, error) {
+	r := ev.Route
+	if r == nil {
+		return nil, fmt.Errorf("input: missing route")
+	}
+	key, ok := inputSDKRoute(r).BGPKey()
+	if !ok {
+		return nil, fmt.Errorf("input: missing canonical path identity")
+	}
+	previous := d.held[key]
+	contexts, err := d.routeContexts(r)
+	if err != nil {
+		return nil, err
+	}
+	if len(contexts) > 0 {
+		return d.holdRoute(ev, key, contexts, previous)
+	}
+	if previous {
+		return d.releaseRoute(ev, key), nil
+	}
+	return nil, nil
+}
+
+// routeContexts returns the contexts that expose the route to the plugin. A
+// withdraw belongs to no context. When the path carries BgpPath.EncodingError,
+// a memberships error is not reported and the path matches no context; a path
+// shown before is then withdrawn.
+func (d *inputDelivery) routeContexts(r *v1.PluginRoute) ([]string, error) {
+	if r.IsWithdraw {
+		return nil, nil
+	}
+	contexts, err := d.policy.memberships(r)
+	if err != nil && r.BgpPath.EncodingError == "" {
+		return nil, err
+	}
+	return contexts, nil
+}
+
+// holdRoute records the path as shown to the plugin and emits a copy of its
+// event carrying the contexts that matched.
+func (d *inputDelivery) holdRoute(ev *v1.PluginEvent, key sdk.BGPPathKey, contexts []string, previous bool) (*v1.PluginEvent, error) {
+	if !previous && len(d.held) >= d.policy.maxPaths {
+		return nil, fmt.Errorf("input: max_paths exceeded")
+	}
+	if d.held == nil {
+		d.held = map[sdk.BGPPathKey]bool{}
+	}
+	d.held[key] = true
+	copied := proto.Clone(ev).(*v1.PluginEvent)
+	copied.Route.Contexts = contexts
+	return copied, nil
+}
+
+// releaseRoute forgets the path and emits a withdraw that carries only its
+// identity, so the plugin cannot keep the payload it no longer receives.
+func (d *inputDelivery) releaseRoute(ev *v1.PluginEvent, key sdk.BGPPathKey) *v1.PluginEvent {
+	delete(d.held, key)
+	r := ev.Route
+	return &v1.PluginEvent{Kind: ev.Kind, Sequence: ev.Sequence, Route: &v1.PluginRoute{Family: r.Family, Peer: r.Peer, PathId: r.PathId, IsWithdraw: true, OpaqueNlri: append([]byte(nil), r.OpaqueNlri...), OpaqueRouteKey: append([]byte(nil), r.OpaqueRouteKey...), BgpPath: &v1.PluginBGPPath{Codec: r.BgpPath.Codec, Afi: r.BgpPath.Afi, Safi: r.BgpPath.Safi, RouteKey: append([]byte(nil), r.BgpPath.RouteKey...)}}}
 }
 
 type delegationSource interface {
