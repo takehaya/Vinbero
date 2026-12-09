@@ -704,6 +704,140 @@ func writePreScopeManifest(t *testing.T, store *Store, name string, module []byt
 	}
 }
 
+// A registration is validated before anything is written, so a refused one
+// leaves the store exactly as it found it.
+func TestStoreRefusesInvalidRegistrationsBeforeWriting(t *testing.T) {
+	cases := []struct {
+		name    string
+		reg     Registration
+		wantErr string
+	}{
+		{
+			name:    "native without identity",
+			reg:     Registration{Name: "p", Backend: BackendNative},
+			wantErr: "cplane store: invalid native identity",
+		},
+		{
+			name: "native with a module",
+			reg: Registration{Name: "p", Backend: BackendNative, Module: []byte("m"),
+				NativeID: "id", NativeVersion: "v", NativeIdentity: "i"},
+			wantErr: "cplane store: invalid native identity",
+		},
+		{
+			name:    "unknown backend",
+			reg:     Registration{Name: "p", Backend: "elf"},
+			wantErr: `cplane store: unknown backend "elf"`,
+		},
+		{
+			name:    "wasm with native identity",
+			reg:     Registration{Name: "p", Module: []byte("m"), NativeID: "id"},
+			wantErr: "cplane store: WASM registration has native identity",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStore(t)
+			err := s.Save(tc.reg)
+			if err == nil {
+				t.Fatalf("save accepted %+v", tc.reg)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want %q", err, tc.wantErr)
+			}
+			entries, err := os.ReadDir(s.Dir())
+			if err != nil {
+				t.Fatalf("read store: %v", err)
+			}
+			for _, e := range entries {
+				// The store's own bookkeeping exists before any save.
+				if e.Name() == "local-sids" || e.Name() == "local-sids.version" {
+					continue
+				}
+				t.Errorf("a refused registration wrote %q", e.Name())
+			}
+		})
+	}
+}
+
+// Replacing a module leaves no trace of the superseded one, so an upgrade
+// does not accumulate a file per version.
+func TestStoreSaveRemovesTheSupersededModule(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.Save(Registration{Name: "p", Module: []byte("module-v1")}); err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	superseded := filepath.Join(s.Dir(), moduleFileName("p", []byte("module-v1")))
+	if err := s.Save(Registration{Name: "p", Module: []byte("module-v2")}); err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+	if _, err := os.Stat(superseded); !os.IsNotExist(err) {
+		t.Errorf("the superseded module is still on disk: %v", err)
+	}
+}
+
+// Saving the same bytes again names the same module, which is already the
+// one the manifest refers to: it must not be deleted.
+func TestStoreSaveKeepsTheModuleTheManifestStillNames(t *testing.T) {
+	s := newTestStore(t)
+	reg := Registration{Name: "p", Module: []byte("module-v1")}
+	if err := s.Save(reg); err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	if err := s.Save(reg); err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+	kept := filepath.Join(s.Dir(), moduleFileName("p", []byte("module-v1")))
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("the module the manifest names was removed: %v", err)
+	}
+	if _, err := s.load("p"); err != nil {
+		t.Fatalf("load after re-save: %v", err)
+	}
+}
+
+// A module that cannot be written fails the save before the manifest is
+// touched, so a restart sees no registration at all.
+func TestStoreSaveReportsAModuleWriteFailure(t *testing.T) {
+	s := newTestStore(t)
+	// A directory where the module file has to go makes the final rename
+	// fail, whatever the process's privileges.
+	target := filepath.Join(s.Dir(), moduleFileName("p", []byte("module")))
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatalf("block the module path: %v", err)
+	}
+	err := s.Save(Registration{Name: "p", Module: []byte("module")})
+	if err == nil {
+		t.Fatal("save reported success despite failing to write the module")
+	}
+	if !strings.Contains(err.Error(), `cplane store: write module for "p"`) {
+		t.Fatalf("error = %q, want a module write failure", err)
+	}
+	if _, statErr := os.Stat(s.manifestPath("p")); !os.IsNotExist(statErr) {
+		t.Errorf("a failed module write left a manifest behind: %v", statErr)
+	}
+}
+
+// A manifest that cannot be written fails the save after the module landed.
+// The module is left behind: it is what the next successful save reuses,
+// and nothing refers to it.
+func TestStoreSaveReportsAManifestWriteFailureAndKeepsTheModule(t *testing.T) {
+	s := newTestStore(t)
+	if err := os.Mkdir(s.manifestPath("p"), 0o700); err != nil {
+		t.Fatalf("block the manifest path: %v", err)
+	}
+	err := s.Save(Registration{Name: "p", Module: []byte("module")})
+	if err == nil {
+		t.Fatal("save reported success despite failing to write the manifest")
+	}
+	if !strings.Contains(err.Error(), `cplane store: write manifest for "p"`) {
+		t.Fatalf("error = %q, want a manifest write failure", err)
+	}
+	module := filepath.Join(s.Dir(), moduleFileName("p", []byte("module")))
+	if _, statErr := os.Stat(module); statErr != nil {
+		t.Errorf("the module written before the manifest was removed: %v", statErr)
+	}
+}
+
 // A current-version manifest that parses but whose module will not load must
 // still surface its scope, so the grant it holds stays reserved against
 // another plugin while its state is pinned. Deleting the module file after a
