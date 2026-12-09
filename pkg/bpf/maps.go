@@ -2354,25 +2354,10 @@ type EcmpPath struct {
 // the prober's next write. The prober re-registers after a group change.
 func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner OwnerTag) error {
 	defer m.encapWrote(ecmpPathDsts(paths)...)
-	if groupID == EcmpGroupNone {
-		return fmt.Errorf("ecmp group id 0 is the no-group sentinel")
+	if err := validateEcmpGroup(groupID, paths); err != nil {
+		return err
 	}
 	n := len(paths)
-	if n < 1 || n > EcmpMaxPaths {
-		return fmt.Errorf("ecmp group %d: %d paths out of range 1..%d", groupID, n, EcmpMaxPaths)
-	}
-	for i, p := range paths {
-		if p.Entry == nil {
-			return fmt.Errorf("ecmp group %d: path %d is nil", groupID, i)
-		}
-		if p.Entry.NumSegments < 1 || p.Entry.NumSegments > MaxSegments {
-			return fmt.Errorf("ecmp group %d: path %d has %d segments, want 1..%d",
-				groupID, i, p.Entry.NumSegments, MaxSegments)
-		}
-		if p.Weight == 0 {
-			return fmt.Errorf("ecmp group %d: path %d has zero weight (marks an unused slot)", groupID, i)
-		}
-	}
 	alreadyOwned, err := checkEntryOwner(m.ecmpGroupOwners, groupID, owner)
 	if err != nil {
 		return err
@@ -2385,11 +2370,7 @@ func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner Own
 	// that the next PutEcmpGroup or DeleteEcmpGroup converges.
 	var cleanup func()
 	if !alreadyOwned {
-		cleanup = func() {
-			for i := range n {
-				_ = deleteMapKey(m.objs.EcmpPathMap, EcmpPathKey{GroupId: groupID, PathIndex: uint32(i)})
-			}
-		}
+		cleanup = m.deleteEcmpPathSlots(groupID, n)
 	}
 	var info EcmpGroupInfo
 	info.NumPaths = uint8(n)
@@ -2410,17 +2391,59 @@ func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner Own
 		return err
 	}
 	if alreadyOwned {
-		// Replace: drop tail slots the new definition no longer covers and
-		// reset the liveness bitmap (its bits indexed the old path set).
-		for i := n; i < EcmpMaxPaths; i++ {
-			pk := EcmpPathKey{GroupId: groupID, PathIndex: uint32(i)}
-			if err := deleteMapKey(m.objs.EcmpPathMap, pk); err != nil {
-				return fmt.Errorf("delete stale ecmp_path_map[%d,%d]: %w", groupID, i, err)
-			}
+		return m.trimReplacedEcmpGroup(groupID, n)
+	}
+	return nil
+}
+
+// validateEcmpGroup checks a PutEcmpGroup request: a real group id, 1 to
+// EcmpMaxPaths paths, and each path non-nil, with 1 to MaxSegments
+// segments and a non-zero weight.
+func validateEcmpGroup(groupID uint32, paths []EcmpPath) error {
+	if groupID == EcmpGroupNone {
+		return fmt.Errorf("ecmp group id 0 is the no-group sentinel")
+	}
+	n := len(paths)
+	if n < 1 || n > EcmpMaxPaths {
+		return fmt.Errorf("ecmp group %d: %d paths out of range 1..%d", groupID, n, EcmpMaxPaths)
+	}
+	for i, p := range paths {
+		if p.Entry == nil {
+			return fmt.Errorf("ecmp group %d: path %d is nil", groupID, i)
 		}
-		if err := deleteMapKey(m.objs.EcmpLiveMap, groupID); err != nil {
-			return fmt.Errorf("reset ecmp_live_map[%d]: %w", groupID, err)
+		if p.Entry.NumSegments < 1 || p.Entry.NumSegments > MaxSegments {
+			return fmt.Errorf("ecmp group %d: path %d has %d segments, want 1..%d",
+				groupID, i, p.Entry.NumSegments, MaxSegments)
 		}
+		if p.Weight == 0 {
+			return fmt.Errorf("ecmp group %d: path %d has zero weight (marks an unused slot)", groupID, i)
+		}
+	}
+	return nil
+}
+
+// deleteEcmpPathSlots returns the rollback of a fresh PutEcmpGroup: it
+// deletes path slots 0..n-1 of the group, ignoring failures.
+func (m *MapOperations) deleteEcmpPathSlots(groupID uint32, n int) func() {
+	return func() {
+		for i := range n {
+			_ = deleteMapKey(m.objs.EcmpPathMap, EcmpPathKey{GroupId: groupID, PathIndex: uint32(i)})
+		}
+	}
+}
+
+// trimReplacedEcmpGroup finishes a replace that installed n paths: it
+// drops tail slots the new definition no longer covers and resets the
+// liveness bitmap (its bits indexed the old path set).
+func (m *MapOperations) trimReplacedEcmpGroup(groupID uint32, n int) error {
+	for i := n; i < EcmpMaxPaths; i++ {
+		pk := EcmpPathKey{GroupId: groupID, PathIndex: uint32(i)}
+		if err := deleteMapKey(m.objs.EcmpPathMap, pk); err != nil {
+			return fmt.Errorf("delete stale ecmp_path_map[%d,%d]: %w", groupID, i, err)
+		}
+	}
+	if err := deleteMapKey(m.objs.EcmpLiveMap, groupID); err != nil {
+		return fmt.Errorf("reset ecmp_live_map[%d]: %w", groupID, err)
 	}
 	return nil
 }
