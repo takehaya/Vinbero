@@ -171,6 +171,102 @@ func TestInputDelegationTarget(t *testing.T) {
 	}
 }
 
+// TestInputDelegationTargetCalls fixes how often a route asks the target for a
+// resolution, because the caller observes every call and its order.
+func TestInputDelegationTargetCalls(t *testing.T) {
+	policy, err := parseInputPolicy(compositionPolicy(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := inputRoute(t, "65000:7")
+	mupEvent := func(typ bgp.MUPRouteType) bgp.RouteEvent {
+		return bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, Source: bgp.PathSource{Peer: netip.MustParseAddr(r.Peer)}, MUP: &bgp.MUPRoute{Type: typ}, BGPPath: &bgp.EncodedBGPPath{Codec: r.BgpPath.Codec, AFI: uint16(r.BgpPath.Afi), SAFI: uint8(r.BgpPath.Safi), NLRI: r.BgpPath.Nlri, RouteKey: r.BgpPath.RouteKey, Attributes: r.BgpPath.Attributes}}
+	}
+	withdrawn := mupEvent(4)
+	withdrawn.IsWithdraw = true
+	undecodable := bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, Source: bgp.PathSource{Peer: netip.MustParseAddr(r.Peer)}, MUP: &bgp.MUPRoute{Type: 4}}
+	evpnHit := evpnPolicyFixture(t, false, "65000:7")
+	evpnHit.MUP = &bgp.MUPRoute{Type: 4}
+	evpnMiss := evpnPolicyFixture(t, false, "65000:7")
+	evpnMiss.MUP = &bgp.MUPRoute{Type: 1}
+
+	tests := []struct {
+		name      string
+		policy    *inputPolicy
+		event     bgp.RouteEvent
+		vrf       string
+		bd        uint16
+		resolved  bool
+		want      bool
+		wantCalls int
+	}{
+		{"nil policy", nil, mupEvent(4), "", 0, true, false, 0},
+		{"withdraw", policy, withdrawn, "", 0, true, false, 0},
+		{"undecodable", policy, undecodable, "", 0, true, false, 0},
+		{"unmatched route target", policy, evpnPolicyFixture(t, false, "65000:8"), "", 100, true, false, 0},
+		{"evpn bridge domain", policy, evpnPolicyFixture(t, false, "65000:7"), "", 100, true, true, 1},
+		{"evpn other bridge domain", policy, evpnPolicyFixture(t, false, "65000:7"), "", 101, true, false, 1},
+		{"evpn unresolved", policy, evpnPolicyFixture(t, false, "65000:7"), "", 100, false, false, 1},
+		{"mup delegated type", policy, mupEvent(4), "", 0, true, true, 1},
+		{"mup other vrf", policy, mupEvent(4), "red", 0, true, false, 1},
+		{"mup unresolved", policy, mupEvent(4), "", 0, false, false, 1},
+		{"mup undelegated type", policy, mupEvent(1), "", 0, true, false, 1},
+		{"evpn short-circuits mup", policy, evpnHit, "", 100, true, true, 1},
+		{"evpn miss then mup hit", policy, evpnHit, "", 200, true, true, 2},
+		{"evpn and mup miss", policy, evpnMiss, "", 200, true, false, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			got := tt.policy.delegates(tt.event, func(bgp.RouteEvent) (string, uint16, bool) {
+				calls++
+				return tt.vrf, tt.bd, tt.resolved
+			})
+			if got != tt.want || calls != tt.wantCalls {
+				t.Fatalf("delegates = %v, target calls = %d; want %v, %d", got, calls, tt.want, tt.wantCalls)
+			}
+		})
+	}
+}
+
+// TestInputDelegationTargetContextOrder fixes that contexts are asked in policy
+// order and that the first match ends the search.
+func TestInputDelegationTargetContextOrder(t *testing.T) {
+	spec := compositionPolicy()
+	first := proto.Clone(spec.Contexts[0]).(*v1.CplaneInputContext)
+	second := proto.Clone(spec.Contexts[0]).(*v1.CplaneInputContext)
+	first.Name, second.Name = "first", "second"
+	spec.Contexts = []*v1.CplaneInputContext{first, second}
+	policy, err := parseInputPolicy(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := evpnPolicyFixture(t, false, "65000:7")
+	for _, tc := range []struct {
+		name      string
+		bridges   [2]uint32
+		targetBD  uint16
+		want      bool
+		wantCalls int
+	}{
+		{"first context wins", [2]uint32{100, 200}, 100, true, 1},
+		{"second context consulted", [2]uint32{100, 200}, 200, true, 2},
+		{"no context matches", [2]uint32{100, 200}, 300, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy.contexts[0].spec.BridgeDomain, policy.contexts[1].spec.BridgeDomain = tc.bridges[0], tc.bridges[1]
+			calls := 0
+			got := policy.delegates(event, func(bgp.RouteEvent) (string, uint16, bool) {
+				calls++
+				return "", tc.targetBD, true
+			})
+			if got != tc.want || calls != tc.wantCalls {
+				t.Fatalf("delegates = %v, target calls = %d; want %v, %d", got, calls, tc.want, tc.wantCalls)
+			}
+		})
+	}
+}
+
 type compositionSource struct{ *fakeSource }
 
 func (*compositionSource) SetDelegation(string, func(bgp.RouteEvent) bool) {}
