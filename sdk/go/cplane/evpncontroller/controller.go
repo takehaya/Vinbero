@@ -107,6 +107,21 @@ func (c *Controller) reconcile() {
 		c.log(cplane.LogWarn, fmt.Sprintf("%s: %s: %s", issue.Rule, issue.Code, issue.Reason))
 	}
 	set := cplane.Composition{Revision: status.Revision}
+	c.collect(&set)
+	c.dropAmbiguousMACs(&set)
+	c.dropAmbiguousRemotes(&set)
+	if !c.observeOnly {
+		if err := c.client.ApplyComposition(set); err != nil {
+			c.log(cplane.LogWarn, fmt.Sprintf("revision %d apply failed: %v", set.Revision, err))
+			return
+		}
+	}
+	c.handledRevision = status.Revision
+	c.log(cplane.LogInfo, fmt.Sprintf("revision %d observe_only=%t static_macs=%d", set.Revision, c.observeOnly, len(set.EVPN)))
+}
+
+// collect appends one static MAC per matched pair in plan order.
+func (c *Controller) collect(set *cplane.Composition) {
 	c.plan.Range(func(pair resolve.Pair[evpn.RT2, evpn.RT3]) {
 		// Validate the IMET service profile without installing a BUM flood peer.
 		if _, err := evpn.BuildFlood(pair.Right, pair.Context, c.source); err != nil {
@@ -120,17 +135,23 @@ func (c *Controller) reconcile() {
 		}
 		set.EVPN = append(set.EVPN, entry)
 	})
+}
+
+// dropAmbiguousMACs keeps the first of identical duplicates and removes every
+// claimant of a MAC whose copies differ.
+func (c *Controller) dropAmbiguousMACs(set *cplane.Composition) {
 	// Different RT2 NLRIs can claim one MAC. Keep conflicts sticky across every
 	// claimant, coalesce identical outputs, and never pick a conflicting first row.
 	first := map[string]int{}
 	conflicts := map[string]bool{}
 	for i, entry := range set.EVPN {
-		if at, exists := first[entry.MAC]; exists {
-			if !reflect.DeepEqual(set.EVPN[at], entry) {
-				conflicts[entry.MAC] = true
-			}
-		} else {
+		at, exists := first[entry.MAC]
+		if !exists {
 			first[entry.MAC] = i
+			continue
+		}
+		if !reflect.DeepEqual(set.EVPN[at], entry) {
+			conflicts[entry.MAC] = true
 		}
 	}
 	out := set.EVPN[:0]
@@ -145,35 +166,33 @@ func (c *Controller) reconcile() {
 		out = append(out, entry)
 	}
 	set.EVPN = out
+}
+
+// dropAmbiguousRemotes removes every entry of a remote source seen with
+// differing segments.
+func (c *Controller) dropAmbiguousRemotes(set *cplane.Composition) {
 	// One authorized context maps a remote source to one unicast reverse peer.
 	// Remove every conflicting peer after MAC filtering so its invalid set
 	// cannot prevent independent MAC withdrawals from reaching the host.
-	remoteFirst := map[string]int{}
-	remoteConflicts := map[string]bool{}
+	first := map[string]int{}
+	conflicts := map[string]bool{}
 	for i, entry := range set.EVPN {
-		if at, exists := remoteFirst[entry.RemoteSrc]; exists {
-			if !reflect.DeepEqual(set.EVPN[at].Segments, entry.Segments) {
-				remoteConflicts[entry.RemoteSrc] = true
-			}
-		} else {
-			remoteFirst[entry.RemoteSrc] = i
+		at, exists := first[entry.RemoteSrc]
+		if !exists {
+			first[entry.RemoteSrc] = i
+			continue
+		}
+		if !reflect.DeepEqual(set.EVPN[at].Segments, entry.Segments) {
+			conflicts[entry.RemoteSrc] = true
 		}
 	}
-	out = set.EVPN[:0]
+	out := set.EVPN[:0]
 	for _, entry := range set.EVPN {
-		if remoteConflicts[entry.RemoteSrc] {
+		if conflicts[entry.RemoteSrc] {
 			c.log(cplane.LogWarn, "ambiguous remote peer: "+entry.RemoteSrc)
 			continue
 		}
 		out = append(out, entry)
 	}
 	set.EVPN = out
-	if !c.observeOnly {
-		if err := c.client.ApplyComposition(set); err != nil {
-			c.log(cplane.LogWarn, fmt.Sprintf("revision %d apply failed: %v", set.Revision, err))
-			return
-		}
-	}
-	c.handledRevision = status.Revision
-	c.log(cplane.LogInfo, fmt.Sprintf("revision %d observe_only=%t static_macs=%d", set.Revision, c.observeOnly, len(set.EVPN)))
 }
