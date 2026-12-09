@@ -393,10 +393,16 @@ func (s *PluginServer) registerRecorded(msg *v1.PluginRegisterRequest, spec *ebp
 		return err
 	}
 	if err := s.records.save(msg, true); err != nil {
-		s.logger.Error("a plugin is registered but its record could not be completed; the next start leaves its slot empty",
+		// The completed record may or may not be on disk (the rename can
+		// succeed and its directory sync fail): the next start loads this
+		// program when it is, and otherwise leaves the slot empty with an
+		// error naming it.
+		s.logger.Error("a plugin is registered but its record could not be completed and synced; "+
+			"the next start loads it if the record survived, and otherwise leaves its slot empty",
 			zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index), zap.Error(err))
 		return connect.NewError(connect.CodeInternal, fmt.Errorf(
-			"plugin registered, but its record could not be completed, so its slot is empty after a restart: %w", err))
+			"plugin registered, but its record could not be completed and synced: after a restart the slot "+
+				"holds this program if the record survived, and is empty otherwise: %w", err))
 	}
 	return nil
 }
@@ -528,6 +534,12 @@ func (s *PluginServer) PluginUnregister(
 	defer s.slotMu.Unlock()
 	record, err := s.records.take(msg.MapType, msg.Index)
 	if err != nil {
+		// The slot keeps its program. The record may be gone too (its
+		// removal was not synced and could not be put back): then the next
+		// start leaves the slot empty, which only this line reports.
+		s.logger.Error("could not remove the record of an XDP plugin; the slot keeps its program, "+
+			"and if the record is gone the next start leaves the slot empty",
+			zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index), zap.Error(err))
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("remove the plugin's record: %w", err))
 	}
 	if err := s.mapOps.UnregisterPlugin(msg.MapType, msg.Index); err != nil {

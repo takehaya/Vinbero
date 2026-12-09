@@ -8,11 +8,15 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
 	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -259,6 +263,12 @@ func TestPluginRegisterFailurePointsKeepTheInvariant(t *testing.T) {
 			if kernel[slot] != sum(tc.wantSlot) {
 				t.Fatalf("the slot holds %s, want %s", kernel[slot], sum(tc.wantSlot))
 			}
+			// When the slot holds B but its record could not be completed and
+			// synced, the error must not promise an empty slot: a complete
+			// record whose sync failed is normally loaded again.
+			if err != nil && tc.wantSlot == progB && !strings.Contains(err.Error(), "if the record survived") {
+				t.Fatalf("the error misstates what the next start does: %v", err)
+			}
 
 			// The next start, over the same records.
 			restarted := map[uint32]string{}
@@ -413,5 +423,103 @@ func TestRestoreRecordedLoadsTheRegisteredProgramBPF(t *testing.T) {
 	}
 	if recs, _ := next.records.list(); len(recs) != 0 {
 		t.Fatal("unregister of an empty slot kept the stale record")
+	}
+}
+
+// Every record write syncs the parent of the record directory, so the
+// directory survives a crash with the record in it; a retry after a failed
+// sync syncs it again rather than taking the existing directory as durable.
+// Directories created above it (the state file's directory need not exist
+// yet) have their parents synced too.
+func TestPluginRecordsSyncTheRecordDirectoryParent(t *testing.T) {
+	parent := t.TempDir()
+	var synced []string
+	failNext := true
+	s := &pluginRecords{dir: filepath.Join(parent, "xdp-plugins"), sync: func(dir string) error {
+		synced = append(synced, dir)
+		if failNext {
+			failNext = false
+			return errors.New("sync failed")
+		}
+		return nil
+	}}
+	if err := s.save(recordedRequest(bpf.MapTypeEndpoint, 33, "a"), true); err == nil {
+		t.Fatal("a save whose directory sync failed succeeded")
+	}
+	if err := s.save(recordedRequest(bpf.MapTypeEndpoint, 33, "a"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.save(recordedRequest(bpf.MapTypeEndpoint, 34, "b"), true); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{parent, parent, parent}; !slices.Equal(synced, want) {
+		t.Fatalf("synced %v, want the parent on every write %v", synced, want)
+	}
+
+	synced = nil
+	deep := &pluginRecords{dir: filepath.Join(parent, "a", "b", "xdp-plugins"),
+		sync: func(dir string) error { synced = append(synced, dir); return nil }}
+	if err := deep.save(recordedRequest(bpf.MapTypeEndpoint, 33, "a"), true); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(parent, "a", "b"), filepath.Join(parent, "a"), parent}
+	if !slices.Equal(synced, want) {
+		t.Fatalf("synced %v, want each created level's parent %v", synced, want)
+	}
+}
+
+// A registration whose new record directory cannot be synced is refused
+// before the slot changes, and leaves no record.
+func TestPluginRegisterRefusedWhenTheRecordDirectoryCannotBeSynced(t *testing.T) {
+	elf, err := os.ReadFile(recordFixture)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the plugin fixture: make -C sdk/examples/plugin-end")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+	srv.SetRecordDir(filepath.Join(t.TempDir(), "xdp-plugins"))
+	srv.records.sync = func(string) error { return errors.New("sync failed") }
+	loaded := false
+	srv.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { loaded = true; return nil }
+	req := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: 33, Program: "plugin_end", BpfElf: elf}
+	if _, err := srv.PluginRegister(context.Background(), connect.NewRequest(req)); err == nil || loaded {
+		t.Fatalf("a registration whose record directory could not be synced: %v, loaded %v", err, loaded)
+	}
+	if recs, errs := srv.records.list(); len(recs) != 0 || len(errs) != 0 {
+		t.Fatalf("records after the refused registration: %v, %v", recs, errs)
+	}
+	// The retry syncs the directory, which now exists, again and succeeds.
+	var synced []string
+	srv.records.sync = func(dir string) error { synced = append(synced, dir); return nil }
+	if _, err := srv.PluginRegister(context.Background(), connect.NewRequest(req)); err != nil || !loaded {
+		t.Fatalf("retry: %v, loaded %v", err, loaded)
+	}
+	if len(synced) == 0 || synced[0] != filepath.Dir(srv.records.dir) {
+		t.Fatalf("the retry synced %v, want the record directory's parent first", synced)
+	}
+}
+
+// An unregister whose record removal cannot be synced and whose record
+// cannot be put back may have lost the record: the next start then leaves
+// the slot empty without a word, so the unregister logs it as an error.
+func TestPluginUnregisterLogsALostRecord(t *testing.T) {
+	core, logs := observer.New(zapcore.ErrorLevel)
+	s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.New(core))
+	s.SetRecordDir(t.TempDir())
+	if err := s.records.save(recordedRequest(bpf.MapTypeEndpoint, 33, "a"), true); err != nil {
+		t.Fatal(err)
+	}
+	s.records.sync = func(string) error { return errors.New("sync failed") }
+	s.records.write = func(string, []byte) error { return errors.New("read-only file system") }
+	_, err := s.PluginUnregister(context.Background(),
+		connect.NewRequest(&v1.PluginUnregisterRequest{MapType: bpf.MapTypeEndpoint, Index: 33}))
+	if connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("unregister: %v", err)
+	}
+	entries := logs.FilterField(zap.Uint32("slot", 33)).All()
+	if len(entries) != 1 || entries[0].Level != zapcore.ErrorLevel {
+		t.Fatalf("error logs naming the slot: %v", entries)
 	}
 }
