@@ -219,6 +219,147 @@ func TestStartFailsWhenTheInitialWriteIsRefused(t *testing.T) {
 	}
 }
 
+// When a direct-mode write is refused and the full lookup is written
+// instead, the watcher must remember what the map now holds: asking for the
+// full lookup again writes nothing.
+func TestSetModeRemembersTheSuccessfulFallback(t *testing.T) {
+	m := &fakeMaps{}
+	w := New(m, zap.NewNop())
+	if err := w.setMode(true, true); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.failMode = true
+	m.ops = nil
+	m.mu.Unlock()
+	if err := w.setMode(false, true); err == nil {
+		t.Fatal("setMode succeeded although the map refused the write")
+	}
+	if a, b := m.mode(); a || b {
+		t.Fatalf("after the refused write: IPv4=%v IPv6=%v, want the full lookup", a, b)
+	}
+	m.mu.Lock()
+	m.ops = nil
+	m.mu.Unlock()
+	if err := w.setMode(false, false); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	ops := slices.Clone(m.ops)
+	m.mu.Unlock()
+	if len(ops) != 0 {
+		t.Errorf("the full lookup was written again after the fallback: writes %v", ops)
+	}
+}
+
+// When even the fallback write is refused, nothing in the map changed and
+// the watcher keeps the mode it had, so a later write of that same mode is
+// still skipped.
+func TestSetModeKeepsItsMemoryWhenTheFallbackAlsoFails(t *testing.T) {
+	m := &fakeMaps{}
+	w := New(m, zap.NewNop())
+	if err := w.setMode(true, true); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.failAll = true
+	m.mu.Unlock()
+	if err := w.setMode(false, true); err == nil {
+		t.Fatal("setMode succeeded although every map write was refused")
+	}
+	m.mu.Lock()
+	m.failAll = false
+	m.ops = nil
+	m.mu.Unlock()
+	if err := w.setMode(true, true); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	ops := slices.Clone(m.ops)
+	m.mu.Unlock()
+	if len(ops) != 0 {
+		t.Errorf("the mode was written again after a refused fallback: writes %v", ops)
+	}
+}
+
+// resync reports whether it could apply a decision: a failed subscription
+// is not the caller's error (it resubscribes and reads again), a failed map
+// write is returned for a retry.
+func TestResyncReturnValues(t *testing.T) {
+	newResync := func(t *testing.T, f *fakeNS, m *fakeMaps) *Watcher {
+		t.Helper()
+		w := New(m, zap.NewNop())
+		w.read = f.read
+		sub, err := f.subscribe(w.st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.sub = sub
+		return w
+	}
+	t.Run("subscription down before the decision returns nil", func(t *testing.T) {
+		f := &fakeNS{snap: eligible()}
+		w := newResync(t, f, &fakeMaps{})
+		f.mu.Lock()
+		f.down = true
+		f.mu.Unlock()
+		if err := w.resync(); err != nil {
+			t.Errorf("resync with a failed subscription returned %v, want nil", err)
+		}
+	})
+	t.Run("subscription down after the maps are written returns nil", func(t *testing.T) {
+		f := &fakeNS{snap: eligible()}
+		m := &fakeMaps{}
+		m.onSync = func() {
+			f.mu.Lock()
+			f.down = true
+			f.mu.Unlock()
+		}
+		w := newResync(t, f, m)
+		if err := w.resync(); err != nil {
+			t.Errorf("resync whose subscription failed during the write returned %v, want nil", err)
+		}
+		if a, b := m.mode(); a || b {
+			t.Errorf("after the failed subscription: IPv4=%v IPv6=%v, want the full lookup", a, b)
+		}
+	})
+	t.Run("refused local map returns an error", func(t *testing.T) {
+		f := &fakeNS{snap: eligible()}
+		w := newResync(t, f, &fakeMaps{failLocal: true})
+		if err := w.resync(); err == nil {
+			t.Error("resync returned nil although the local map refused the write")
+		}
+	})
+	t.Run("refused mode map returns an error", func(t *testing.T) {
+		f := &fakeNS{snap: eligible()}
+		w := newResync(t, f, &fakeMaps{failMode: true})
+		if err := w.resync(); err == nil {
+			t.Error("resync returned nil although the mode map refused the write")
+		}
+	})
+}
+
+// log writes a family's decision only when it changed, so a steady
+// namespace is not logged on every read.
+func TestLogWritesOnlyChanges(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	w := New(&fakeMaps{}, zap.New(core))
+	d := Decide(eligible())
+	w.log(d)
+	if n := logs.Len(); n != 2 {
+		t.Fatalf("%d log lines for the first decision of two families, want 2", n)
+	}
+	w.log(d)
+	if n := logs.Len(); n != 2 {
+		t.Errorf("an unchanged decision added %d log lines", n-2)
+	}
+	d.V4 = Family{Why: "a new reason"}
+	w.log(d)
+	if n := logs.Len(); n != 3 {
+		t.Errorf("%d log lines after one family changed, want 3", n)
+	}
+}
+
 // apply remembers each family's local addresses separately: an unchanged
 // decision after a successful apply leaves the mode alone.
 func TestApplyKeepsTheModeForAnUnchangedDecision(t *testing.T) {
