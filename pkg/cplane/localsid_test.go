@@ -385,15 +385,16 @@ func TestLocalSIDRebindStrandDoesNotDeleteReusedGrant(t *testing.T) {
 		t.Fatalf("first apply: %v", err)
 	}
 
-	// 2. Redeclare "a" with a different decap VRF (a rebind: same locator,
-	// changed contents). The rebind removes the old entry (freeing index 1),
-	// then the reinstall strands -- grant write and its rollback both fail.
+	// 2. Redeclare "a" with different aux bytes (a rebind: same locator, same
+	// decap VRF, changed contents). The rebind removes the old entry (freeing
+	// index 1), then the reinstall strands -- grant write and its rollback
+	// both fail.
 	grants.putErr = errors.New("grant map full")
 	// The rebind deletes the old entry (1st delete of this prefix, succeeds)
 	// then the reinstall's rollback deletes it again (2nd, fails) -> stranded.
 	sids.delFailOn = "fd00:1::1/128"
 	sids.delSkip = 1
-	_, _, err := set.Apply(owner, []LocalSID{{Name: "a", Locator: "main", Slot: 32, DecapVRF: "vrf-b"}}, -1)
+	_, _, err := set.Apply(owner, []LocalSID{{Name: "a", Locator: "main", Slot: 32, AuxRaw: []byte{1}, DecapVRF: "vrf-a"}}, -1)
 	if !errors.Is(err, errInstallEntryStranded) {
 		t.Fatalf("want errInstallEntryStranded from the rebind, got %v", err)
 	}
@@ -828,5 +829,66 @@ func TestLocalSIDChangedAuxRemovesBeforeInstalling(t *testing.T) {
 	// The address stayed, so nothing was released back to the pool.
 	if alloc.releasedCount() != 0 {
 		t.Errorf("released %d addresses for an in-place change", alloc.releasedCount())
+	}
+}
+
+// A redeclaration that keeps a SID's name but changes its decap VRF (to
+// another VRF, to none, or from none) is refused whole: the SID would keep
+// its address and start decapsulating traffic that peers still send for the
+// old binding into the new VRF. Nothing is removed or written, the other
+// names of the same declaration are not applied, and the SID keeps serving
+// its VRF. Declaring the new binding under a new name works.
+func TestRedeclarationRefusesDecapVRFChange(t *testing.T) {
+	for _, tc := range []struct{ from, to string }{
+		{"tenant-a", "tenant-b"},
+		{"tenant-a", ""},
+		{"", "tenant-a"},
+	} {
+		t.Run(tc.from+"->"+tc.to, func(t *testing.T) {
+			for _, persistent := range []bool{false, true} {
+				var set *LocalSIDSet
+				sids, grants := newFakeSIDOps(), newFakeGrantOps()
+				if persistent {
+					set = persistentSet(t, newTestStore(t), inventoryAllocator(t), sids, grants, decapResolver)
+				} else {
+					sids.grants = grants
+					set = NewLocalSIDSet(&fakeAllocator{}, sids, grants, decapResolver)
+				}
+				first, _, err := set.Apply(ownerA, []LocalSID{{Name: "self", Locator: "main", Slot: 32, DecapVRF: tc.from}}, unlimited)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sids.resetLog()
+				_, _, err = set.Apply(ownerA, []LocalSID{
+					{Name: "self", Locator: "main", Slot: 32, DecapVRF: tc.to},
+					{Name: "other", Locator: "main", Slot: 33},
+				}, unlimited)
+				if !errors.Is(err, ErrDecapVRFChanged) {
+					t.Fatalf("persistent=%v: err %v, want ErrDecapVRFChanged", persistent, err)
+				}
+				if ops := sids.log(); len(ops) != 0 {
+					t.Fatalf("persistent=%v: a refused declaration wrote the map: %v", persistent, ops)
+				}
+				live := set.LiveSIDs(ownerA)
+				if len(live) != 1 || live[0].DecapVRF != tc.from {
+					t.Fatalf("persistent=%v: live after the refusal: %+v", persistent, live)
+				}
+				if tc.from != "" {
+					if sid, _, ok := set.DecapSID(ownerA, tc.from); !ok || sid != first[0].SID {
+						t.Fatalf("persistent=%v: the SID stopped serving %s", persistent, tc.from)
+					}
+				}
+				// Make-before-break under a new name, then drop the old one.
+				if _, _, err := set.Apply(ownerA, []LocalSID{
+					{Name: "self", Locator: "main", Slot: 32, DecapVRF: tc.from},
+					{Name: "self-2", Locator: "main", Slot: 32, DecapVRF: tc.to},
+				}, unlimited); err != nil {
+					t.Fatalf("persistent=%v: new name: %v", persistent, err)
+				}
+				if _, _, err := set.Apply(ownerA, []LocalSID{{Name: "self-2", Locator: "main", Slot: 32, DecapVRF: tc.to}}, unlimited); err != nil {
+					t.Fatalf("persistent=%v: drop the old name: %v", persistent, err)
+				}
+			}
+		})
 	}
 }

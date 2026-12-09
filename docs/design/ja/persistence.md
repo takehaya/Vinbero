@@ -489,7 +489,8 @@ downgrade (flag の無い build に戻す) では、古い build がこの flag 
 
 plugin の local SID と、それを使う VRF の経路には、次の限界があります。
 
-- 再起動の前と違う宣言 (aux、slot、decap VRF、argument の長さ、locator) の SID は、entry を消してから作り直すので、その間その SID は止まります。
+- 再起動の前と違う宣言 (aux、slot、argument の長さ、locator) の SID は、entry を消してから作り直すので、その間その SID は止まります。decap VRF を変える宣言は拒否します ([cplane-plugin.md](cplane-plugin.md))。
+- input policy を持つ plugin は、restore で状態をいったん全部消してから宣言し直すので、前回の entry を引き継がず、その SID は宣言し直すまで止まります ([cplane-plugin.md](cplane-plugin.md#local-sid-と-daemon-再起動))。
 - plugin の最初の宣言が 5 秒の待ちに間に合わないと、その SID を使う VRF の経路は、この node の End-of-RIB の後に BGP に入ります。相手はその間、その経路を消します。
 - 記録した XDP plugin を load し直せなかった slot は空のままです。登録し直すまで、その slot に dispatch する SID あての packet は落ち、その SID を使う VRF の経路も広報しません。登録し直せるのは RPC server の起動の後、つまり差し替えの後です。
 - XDP plugin が自分で持つ map (counter など) は、再起動で空から始まります。

@@ -1403,7 +1403,7 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 // entry changes. It applies to live commits, publication retries and authorization
 // pruning. A failed withdrawal leaves every SID intact. Called with applyMu held.
 func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID) (int, error) {
-	if _, _, err := p.localSIDs.prepareDesired(desired, p.quotas.MaxLocalSIDs); err != nil {
+	if _, _, err := p.localSIDs.prepareDesired(p.owner, desired, p.quotas.MaxLocalSIDs); err != nil {
 		return 0, err
 	}
 	if p.advertise == nil {

@@ -213,8 +213,12 @@ func NewLocalSIDSet(alloc SIDAllocator, sids SIDFunctionOps, grants EndtVRFGrant
 	}
 }
 
+// ErrDecapVRFChanged refuses a redeclaration that moves an existing local SID
+// to another decap VRF (checkDecapVRFKept).
+var ErrDecapVRFChanged = errors.New("local sid: the decap VRF of an existing SID cannot change")
+
 // prepareDesired validates the complete set before any dependent state changes.
-func (l *LocalSIDSet) prepareDesired(desired []LocalSID, quota int) (map[string]LocalSID, []string, error) {
+func (l *LocalSIDSet) prepareDesired(owner bpf.OwnerTag, desired []LocalSID, quota int) (map[string]LocalSID, []string, error) {
 	if len(desired) > 0 && (l.alloc == nil || l.sids == nil) {
 		return nil, nil, errors.New("local sid: this daemon cannot allocate SIDs")
 	}
@@ -235,7 +239,30 @@ func (l *LocalSIDSet) prepareDesired(desired []LocalSID, quota int) (map[string]
 	if cap, bounded := limitOf(quota); bounded && len(names) > cap {
 		return nil, nil, &QuotaError{What: "local SIDs", Declared: len(names), Quota: cap}
 	}
+	if err := l.checkDecapVRFKept(owner, desired); err != nil {
+		return nil, nil, err
+	}
 	return byName, names, nil
+}
+
+// checkDecapVRFKept refuses a declaration that keeps a SID's name but changes
+// the VRF it decapsulates into, adds one or drops it. The SID keeps its
+// address across such a redeclaration, and peers that have not yet processed
+// the withdrawal of the old VRF's routes still send that VRF's traffic to it,
+// which would then be decapsulated into the new VRF. The whole declaration is
+// refused and the existing SID stays as it is; the plugin declares the new
+// binding under a new name (a new address) and drops the old name once its
+// routes have moved.
+func (l *LocalSIDSet) checkDecapVRFKept(owner bpf.OwnerTag, desired []LocalSID) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, want := range desired {
+		if got, held := l.live[owner][want.Name]; held && got.decapVRF != want.DecapVRF {
+			return fmt.Errorf("%w: %q decapsulates into %q, not %q; declare it under a new name",
+				ErrDecapVRFChanged, want.Name, got.decapVRF, want.DecapVRF)
+		}
+	}
+	return nil
 }
 
 func formatSIDPrefix(sid netip.Addr, prefixLen uint8) string {
@@ -397,7 +424,7 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 	if owner == "" {
 		return nil, res, bpf.ErrEmptyOwner
 	}
-	byName, names, err := l.prepareDesired(desired, quota)
+	byName, names, err := l.prepareDesired(owner, desired, quota)
 	if err != nil {
 		return nil, res, err
 	}

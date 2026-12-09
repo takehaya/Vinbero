@@ -235,7 +235,7 @@ value, leave the key out and the plugin takes it from the registration:
 | `headend_vrf` | VRF the headend entries of received routes are declared in; packets are looked up in the VRF of the access circuit they enter on, so a receiver serving a tenant names the tenant's VRF (the registration must grant it with `--vrf`). The claim keeps Vinbero's own applier off a received route's prefix only in the VRFs that import the route's route targets, so name one of those | the global VRF; it is not taken from the scope's VRFs, which also serve advertisements and decapsulation |
 | `locator` | locator to take a local SID from | the scope's locator, if it lists exactly one |
 | `slot` | eBPF endpoint slot the SID dispatches to, in [32,64) | the scope's endpoint slot, if it lists exactly one |
-| `decap_vrf` | VRF a plugin-dispatched End.DT4 decapsulates into | no decap grant |
+| `decap_vrf` | VRF a plugin-dispatched End.DT4 decapsulates into. The daemon refuses to change the decap VRF of a SID the plugin already holds (the SID would keep its address), so changing this key on a running registration leaves the SID as it was and its declaration refused; unregister and register again to move it | no decap grant |
 | `vrf` | VRF to advertise into | the scope's VRF, if it lists exactly one |
 | `prefix` | IPv4 prefix to advertise behind the SID | no advertisement |
 | `next_hop` | IPv6 next hop to advertise with | no advertisement |
