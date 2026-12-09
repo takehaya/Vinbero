@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"strconv"
 	"testing"
 
 	"github.com/cilium/ebpf/btf"
@@ -95,5 +96,87 @@ func TestEncodeIntRejectsBeforeConverting(t *testing.T) {
 	}
 	if err := encodeInt(buf, 0, &btf.Int{Size: 3}, "not a number"); err == nil || err.Error() != `invalid integer "not a number"` {
 		t.Fatalf("conversion error before size check: %v", err)
+	}
+}
+
+// TestEncodeInt64BeyondInt64 pins how a 64-bit field takes a JSON number that
+// json.Number.Int64 cannot parse: an unsigned field takes plain digits up to
+// 2^64-1, and values outside the field's range are rejected with an error that
+// names the range rather than calling the number fractional.
+func TestEncodeInt64BeyondInt64(t *testing.T) {
+	const exactMsg = " is too large to convert exactly from a fraction or exponent; write it as plain decimal digits"
+	signed, unsigned := btf.Signed, btf.Unsigned
+	cases := []struct {
+		name    string
+		enc     btf.IntEncoding
+		val     json.Number
+		want    uint64
+		wantErr string
+	}{
+		{"u64 2^63", unsigned, "9223372036854775808", 1 << 63, ""},
+		{"u64 max", unsigned, "18446744073709551615", 1<<64 - 1, ""},
+		{"u64 2^64", unsigned, "18446744073709551616", 0, "value 18446744073709551616 does not fit in uint64"},
+		{"u64 below int64", unsigned, "-9223372036854775809000", 0, "value -9223372036854775809000 does not fit in uint64"},
+		{"u64 exponent above int64", unsigned, "1e19", 0, "value 1e19" + exactMsg},
+		{"u64 exponent above uint64", unsigned, "1e20", 0, "value 1e20 does not fit in uint64"},
+		{"u64 exponent in int64 range", unsigned, "1e3", 1000, ""},
+		{"u64 fraction", unsigned, "1.5", 0, "expected integer, got fractional 1.5"},
+		{"s64 2^63", signed, "9223372036854775808", 0, "value 9223372036854775808 does not fit in int64"},
+		{"s64 2^64-1", signed, "18446744073709551615", 0, "value 18446744073709551615 does not fit in int64"},
+		{"s64 fraction at int64 max", signed, "9223372036854775807.0", 0, "value 9223372036854775807.0" + exactMsg},
+		{"s64 exponent below int64", signed, "-9.3e18", 0, "value -9.3e18 does not fit in int64"},
+		{"s64 max", signed, "9223372036854775807", 1<<63 - 1, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := bytes.Repeat([]byte{0xee}, 10)
+			err := encodeInt(buf, 1, &btf.Int{Size: 8, Encoding: c.enc}, c.val)
+			if c.wantErr != "" {
+				if err == nil || err.Error() != c.wantErr {
+					t.Fatalf("error = %v, want %q", err, c.wantErr)
+				}
+				if !bytes.Equal(buf, bytes.Repeat([]byte{0xee}, 10)) {
+					t.Fatalf("rejected value wrote %x", buf)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("encode: %v", err)
+			}
+			if got := binary.NativeEndian.Uint64(buf[1:9]); got != c.want {
+				t.Fatalf("read back %d, want %d", got, c.want)
+			}
+			if buf[0] != 0xee || buf[9] != 0xee {
+				t.Fatalf("write outside the field: %x", buf)
+			}
+		})
+	}
+}
+
+// TestEncodePluginAuxUint64FromJSON decodes a payload the way the PluginAux
+// RPCs do (json.Decoder with UseNumber) and checks that a __u64 member
+// receives the full uint64 range.
+func TestEncodePluginAuxUint64FromJSON(t *testing.T) {
+	st := &btf.Struct{
+		Name: "u64_aux",
+		Size: 8,
+		Members: []btf.Member{
+			{Name: "v", Type: &btf.Int{Name: "__u64", Size: 8, Encoding: btf.Unsigned}},
+		},
+	}
+	for _, want := range []uint64{0, 1<<63 - 1, 1 << 63, 1<<64 - 1} {
+		dec := json.NewDecoder(bytes.NewReader([]byte(`{"v":` + strconv.FormatUint(want, 10) + `}`)))
+		dec.UseNumber()
+		var payload map[string]any
+		if err := dec.Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		buf, err := EncodePluginAux(st, payload)
+		if err != nil {
+			t.Fatalf("v=%d: %v", want, err)
+		}
+		if got := binary.NativeEndian.Uint64(buf); got != want {
+			t.Fatalf("read back %d, want %d", got, want)
+		}
 	}
 }

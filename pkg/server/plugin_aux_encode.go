@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"strconv"
@@ -154,6 +155,14 @@ func encodeInt(buf []byte, off uint32, t *btf.Int, val any) error {
 	if off+t.Size > uint32(len(buf)) {
 		return fmt.Errorf("int write past buffer end")
 	}
+	if t.Size == 8 {
+		bits, err := int64FieldBits(val, t.Encoding == btf.Signed)
+		if err != nil {
+			return err
+		}
+		binary.NativeEndian.PutUint64(buf[off:off+8], bits)
+		return nil
+	}
 	u, _, err := toInt64(val)
 	if err != nil {
 		return err
@@ -176,8 +185,6 @@ func encodeInt(buf []byte, off uint32, t *btf.Int, val any) error {
 			return err
 		}
 		binary.NativeEndian.PutUint32(dst, uint32(u))
-	case 8:
-		binary.NativeEndian.PutUint64(dst, uint64(u))
 	default:
 		return fmt.Errorf("unsupported int size %d", t.Size)
 	}
@@ -199,6 +206,59 @@ func checkIntRange(u int64, bits uint, signed bool) error {
 		return fmt.Errorf("value %d does not fit in uint%d", u, bits)
 	}
 	return nil
+}
+
+// int64FieldBits converts val for a 64-bit field. A JSON number that
+// json.Number.Int64 cannot parse is handled by wideJSONNumberBits; every
+// other value goes through toInt64, and its bits are written as they are
+// (a negative value in an unsigned field keeps its two's complement form).
+func int64FieldBits(val any, signed bool) (uint64, error) {
+	if n, ok := val.(json.Number); ok {
+		if _, err := n.Int64(); err != nil {
+			return wideJSONNumberBits(n, signed)
+		}
+	}
+	u, _, err := toInt64(val)
+	return uint64(u), err
+}
+
+// wideJSONNumberBits converts a JSON number that json.Number.Int64 cannot
+// parse (outside the int64 range, or written with a fraction or an
+// exponent) for a 64-bit field. An unsigned field takes plain decimal digits
+// up to 2^64-1 exactly. Whole numbers that fit an int64 keep the float64
+// conversion toInt64 applies, and fractional or unparsable numbers keep
+// toInt64's errors. A plain integer outside the field's range is rejected
+// as not fitting. A fraction or exponent form whose float64 value lies in
+// [2^63, 2^64] is rejected without claiming it does not fit: float64 cannot
+// tell those values apart exactly, so the caller is asked for plain digits.
+func wideJSONNumberBits(n json.Number, signed bool) (uint64, error) {
+	if !signed {
+		if u, err := strconv.ParseUint(string(n), 10, 64); err == nil {
+			return u, nil
+		}
+	}
+	f, err := n.Float64()
+	if err != nil || math.IsInf(f, 0) || f != math.Trunc(f) {
+		u, _, err := toInt64(n)
+		return uint64(u), err
+	}
+	if f >= math.MinInt64 && f < -math.MinInt64 {
+		return uint64(int64(f)), nil
+	}
+	if !isPlainInteger(n) && f > 0 && f <= 1<<64 {
+		return 0, fmt.Errorf("value %s is too large to convert exactly from a fraction or exponent; write it as plain decimal digits", n)
+	}
+	if signed {
+		return 0, fmt.Errorf("value %s does not fit in int64", n)
+	}
+	return 0, fmt.Errorf("value %s does not fit in uint64", n)
+}
+
+// isPlainInteger reports whether n is written as decimal digits with an
+// optional leading minus sign.
+func isPlainInteger(n json.Number) bool {
+	digits := strings.TrimPrefix(string(n), "-")
+	return digits != "" && strings.Trim(digits, "0123456789") == ""
 }
 
 func encodeArray(buf []byte, off uint32, a *btf.Array, val any) error {
