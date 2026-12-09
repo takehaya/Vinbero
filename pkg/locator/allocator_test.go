@@ -196,22 +196,22 @@ func TestAllocator_ReleaseDoesNotRewind(t *testing.T) {
 }
 
 // Past the end of the auto range the cursor wraps, and a function released
-// earlier is handed out again once every other free function has been.
+// earlier is handed out again only once every other free function has been.
+// The release happens with the cursor above it, so a rewinding allocator
+// would hand it out next.
 func TestAllocator_ReleasedComesBackAfterWrap(t *testing.T) {
 	loc := makeClassic48(t)
 	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x13
 	a := NewBitmapAllocator(&loc)
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 3; i++ { // 0x10-0x12; the cursor is at 0x13
 		if _, err := a.Allocate(nil); err != nil {
 			t.Fatalf("fill %d: %v", i, err)
 		}
 	}
 	a.Release(0x11)
-	a.Release(0x12)
-	if got, err := a.Allocate(nil); err != nil || got != 0x11 {
-		t.Fatalf("after the wrap: got %#x err=%v, want 0x11", got, err)
-	}
-	if got, err := a.Allocate(nil); err != nil || got != 0x12 {
-		t.Fatalf("next: got %#x err=%v, want 0x12", got, err)
+	for _, want := range []uint32{0x13, 0x11} {
+		if got, err := a.Allocate(nil); err != nil || got != want {
+			t.Fatalf("got %#x err=%v, want %#x", got, err, want)
+		}
 	}
 }

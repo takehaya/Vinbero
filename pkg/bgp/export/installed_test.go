@@ -212,3 +212,53 @@ func TestEVPNCrashLeftoversAreNotReused(t *testing.T) {
 		t.Fatalf("SweepStale removed %d, want 2", n)
 	}
 }
+
+// Review round 1: a direct SID whose address is not the canonical SID of a
+// function (argument bits set) is not an allocation of the locator and is
+// not marked; a SID inside nested locators is kept from all of them.
+func TestMarkInstalledSIDsCanonicalAndNested(t *testing.T) {
+	f := newInstalledFake()
+	f.owners["fd00:1:1:10::1/128"] = bpf.OwnerRPC    // argument bits set
+	f.owners["fd00:0:b001:e001::/64"] = bpf.OwnerRPC // uA inside a uSID /48 and a classic /64
+	m := installedLocators(t)
+	for _, loc := range []*locator.Locator{
+		{Name: "USID1", Prefix: netip.MustParsePrefix("fd00:0:b001::/48"), BlockLen: 32, NodeLen: 16,
+			FunctionLen: 16, Behavior: locator.BehaviorUSID, FunctionAutoStart: 0xe000, FunctionAutoEnd: 0xefff},
+		{Name: "NESTED", Prefix: netip.MustParsePrefix("fd00:0:b001:e001::/64"), BlockLen: 48, NodeLen: 16,
+			FunctionLen: 16, ArgumentLen: 48, Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe},
+	} {
+		if err := m.Add(loc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	MarkInstalledSIDs(f, m, zap.NewNop())
+	if !free(t, m, 0x10) {
+		t.Error("a non-canonical direct SID's function was marked")
+	}
+	csid := uint32(0xe001)
+	if _, _, err := m.AllocateSID("USID1", &csid); err == nil {
+		t.Error("the uA's CSID in the enclosing uSID locator is free")
+	}
+}
+
+// Review round 1: another entry at the same address (a shorter prefix)
+// keeps the function after the stale exporter SID is swept, also when the
+// stale entry was already gone.
+func TestSweepStaleKeepsASharedAddress(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		f := newInstalledFake()
+		f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin
+		f.owners["fd00:1:1:10::/64"] = bpf.OwnerRPC
+		m := installedLocators(t)
+		s := MarkInstalledSIDs(f, m, zap.NewNop())
+		if gone {
+			delete(f.owners, "fd00:1:1:10::/128")
+		}
+		if n := s.SweepStale(); n != 1 {
+			t.Fatalf("gone=%v: SweepStale removed %d", gone, n)
+		}
+		if free(t, m, 0x10) {
+			t.Errorf("gone=%v: the function was released while fd00:1:1:10::/64 is still installed", gone)
+		}
+	}
+}
