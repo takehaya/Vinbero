@@ -2,6 +2,7 @@ package fibmode
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"strings"
 	"testing"
@@ -87,6 +88,110 @@ func TestParseRule(t *testing.T) {
 	}
 	if _, err := parseRule([]byte{2, 0}); err == nil {
 		t.Error("a short message parsed")
+	}
+}
+
+// TestParseRuleNotPlainOrder pins which reason becomes NotPlain when the
+// message has more than one: the header fields are checked in a fixed order
+// before any attribute, and among attributes the first one in the message
+// order wins.
+func TestParseRuleNotPlainOrder(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  []byte
+		want string
+	}{
+		{"prefix before TOS, action and flags",
+			ruleMsg(unix.AF_INET, 24, 0x10, unix.FR_ACT_UNREACHABLE, unix.FIB_RULE_INVERT,
+				u32(unix.FRA_TABLE, 254), u32(unix.FRA_FWMARK, 1)),
+			"has a source or destination prefix"},
+		{"TOS before action and flags",
+			ruleMsg(unix.AF_INET, 0, 0x10, unix.FR_ACT_UNREACHABLE, unix.FIB_RULE_INVERT,
+				u32(unix.FRA_TABLE, 254)),
+			"has a TOS selector"},
+		{"action before flags",
+			ruleMsg(unix.AF_INET, 0, 0, unix.FR_ACT_UNREACHABLE, unix.FIB_RULE_INVERT,
+				u32(unix.FRA_TABLE, 254)),
+			"action 7 is not a table lookup"},
+		{"flags before attributes",
+			ruleMsg(unix.AF_INET, 0, 0, unix.FR_ACT_TO_TBL, unix.FIB_RULE_INVERT,
+				u32(unix.FRA_TABLE, 254), u32(unix.FRA_FWMARK, 1)),
+			"flags 0x2"},
+		{"earlier attribute before later one",
+			ruleMsg(unix.AF_INET, 0, 0, unix.FR_ACT_TO_TBL, 0, u32(unix.FRA_TABLE, 254),
+				u32(unix.FRA_FWMARK, 1), u32(unix.FRA_SUPPRESS_PREFIXLEN, 0)),
+			"has selector or attribute 10"},
+		{"later attribute after suppress prefixlen",
+			ruleMsg(unix.AF_INET, 0, 0, unix.FR_ACT_TO_TBL, 0, u32(unix.FRA_TABLE, 254),
+				u32(unix.FRA_SUPPRESS_PREFIXLEN, 0), u32(unix.FRA_FWMARK, 1)),
+			"suppresses results by prefix length"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r, err := parseRule(c.msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.NotPlain != c.want {
+				t.Errorf("NotPlain %q, want %q", r.NotPlain, c.want)
+			}
+		})
+	}
+}
+
+// TestParseRuleShortAttributeValues pins how the values of the attributes
+// that are read are treated when they are shorter than their kernel type.
+func TestParseRuleShortAttributeValues(t *testing.T) {
+	msg := ruleMsg(unix.AF_INET, 0, 0, unix.FR_ACT_TO_TBL, 0,
+		u32(unix.FRA_TABLE, 100),
+		nl.NewRtAttr(unix.FRA_PRIORITY, []byte{1, 0, 0}),
+		nl.NewRtAttr(unix.FRA_TABLE, []byte{1, 0, 0}),
+		nl.NewRtAttr(unix.FRA_L3MDEV, []byte{0}))
+	r, err := parseRule(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Rule{Family: unix.AF_INET, Table: 100}); r != want {
+		t.Errorf("parsed %+v, want %+v", r, want)
+	}
+
+	msg = ruleMsg(unix.AF_INET, 0, 0, unix.FR_ACT_TO_TBL, 0, u32(unix.FRA_TABLE, 100),
+		nl.NewRtAttr(unix.FRA_SUPPRESS_PREFIXLEN, []byte{0xff, 0xff, 0xff}))
+	if r, err = parseRule(msg); err != nil {
+		t.Fatal(err)
+	}
+	if r.NotPlain != "suppresses results by prefix length" {
+		t.Errorf("NotPlain %q for a short suppress prefix length", r.NotPlain)
+	}
+}
+
+// TestParseRuleTableAttributeLastWins pins that a later FRA_TABLE replaces
+// an earlier one, including the table byte of the header.
+func TestParseRuleTableAttributeLastWins(t *testing.T) {
+	msg := ruleMsg(unix.AF_INET, 0, 0, unix.FR_ACT_TO_TBL, 0,
+		u32(unix.FRA_TABLE, 100), u32(unix.FRA_TABLE, 200))
+	r, err := parseRule(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Rule{Family: unix.AF_INET, Table: 200}); r != want {
+		t.Errorf("parsed %+v, want %+v", r, want)
+	}
+}
+
+// TestParseRuleAttributeError pins that a malformed attribute run is
+// reported as an attribute error and yields an empty rule.
+func TestParseRuleAttributeError(t *testing.T) {
+	msg := make([]byte, fibRuleHdrLen+unix.SizeofRtAttr) // an RtAttr with length 0
+	r, err := parseRule(msg)
+	if err == nil {
+		t.Fatal("a malformed attribute run parsed")
+	}
+	if !strings.Contains(err.Error(), "rule attributes:") || !errors.Is(err, unix.EINVAL) {
+		t.Errorf("error %q does not wrap the attribute error", err)
+	}
+	if r != (Rule{}) {
+		t.Errorf("a failed parse returned %+v", r)
 	}
 }
 
