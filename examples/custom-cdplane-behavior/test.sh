@@ -197,7 +197,12 @@ for shift in 0 8 16 24; do
     aux_key+=("$byte")
 done
 "$BPFTOOL_BIN" -j map lookup id "$aux_map" key hex "${aux_key[@]}" | jq -e '.value[0] == "0x01"' >/dev/null
-"$BPFTOOL_BIN" -j map dump id "$grant_map" | jq -e 'length == 1' >/dev/null
+# Changing the allowed prefix rewrites the SID's aux in place: the grant of
+# the aux index it replaced stays for a one-second grace period, then goes.
+one_grant() {
+    "$BPFTOOL_BIN" -j map dump id "$grant_map" | jq -e 'length == 1' >/dev/null
+}
+wait_for "the replaced aux index's decap grant was released" one_grant
 printf '%s\n' '{"version":1,"allowed_underlay_prefix":"fd00:100::/128"}' > "$work/endpoint.json"
 if ctl "$PE2" plugin aux update --map-type endpoint --slot 32 --index "$aux_index" \
     --json-file "$work/endpoint.json" > "$work/owner-rejection.log" 2>&1; then

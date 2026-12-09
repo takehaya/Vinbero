@@ -48,14 +48,18 @@ func (l *LocalSIDSet) inventoryRecords(skipOwner bpf.OwnerTag, skipName string) 
 			if owner == skipOwner && name == skipName {
 				continue
 			}
-			records = append(records, sidRecord{
-				Owner: owner, Name: name, SID: got.SID, Locator: got.reservation.Locator,
-				Function: got.reservation.Function, Slot: got.slot,
-				AuxRaw: got.auxRaw, DecapVRF: got.decapVRF, ArgumentLen: got.argumentLen,
-			})
+			records = append(records, recordOf(owner, got))
 		}
 	}
 	return records
+}
+
+func recordOf(owner bpf.OwnerTag, got AllocatedSID) sidRecord {
+	return sidRecord{
+		Owner: owner, Name: got.Name, SID: got.SID, Locator: got.reservation.Locator,
+		Function: got.reservation.Function, Slot: got.slot,
+		AuxRaw: got.auxRaw, DecapVRF: got.decapVRF, ArgumentLen: got.argumentLen,
+	}
 }
 
 // Keep the candidate in memory even if saving fails: rename may already have
@@ -106,6 +110,12 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 		adopted, ok, err := l.adoptPinned(owner, got, want, sid, prefixLen, st)
 		if err != nil || ok {
 			return adopted, ok, err
+		}
+	}
+	if held && got.SID == sid && got.prefixLen == prefixLen {
+		// Only the slot or the aux bytes changed: keep the entry (updateInPlace).
+		if updated, ok, err := l.updateInPlace(owner, got, want); err != nil || ok {
+			return updated, ok, err
 		}
 	}
 	if err := l.clearForInstall(owner, got, held, formatSIDPrefix(sid, prefixLen), reservation.Key); err != nil {
