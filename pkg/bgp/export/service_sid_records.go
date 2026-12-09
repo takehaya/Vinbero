@@ -26,10 +26,12 @@ type ServiceSIDStore interface {
 
 // ServiceSIDRecords holds a record for each auto-advertise service SID
 // installed, and writes the whole set to its store on each change. A write
-// that fails is logged and the record stays in memory, so the next write
-// carries it; until then the file lacks it, and a SID without a record is
-// never taken back by a graceful restart. A nil *ServiceSIDRecords records
-// nothing.
+// that fails is logged and the change stays in memory, so the next write
+// carries it. Until then the file lacks a new record, and a SID without one
+// is never taken back by a graceful restart; or it still has a dropped one,
+// which can name the VRF the SID was earlier minted for, and is taken for
+// that VRF only while that VRF's device is the one the entry decaps into.
+// A nil *ServiceSIDRecords records nothing.
 type ServiceSIDRecords struct {
 	mu     sync.Mutex
 	store  ServiceSIDStore

@@ -276,7 +276,7 @@ VRF が前回の SID を引き継ぐのは、同じ VRF のときだけです。
 
 - 起動時に、記録の VRF が無いか、その VRF の device が entry と別の ifindex になっていれば、その SID をすぐに消します。その ifindex の device は、別の VRF のものか、どの VRF のものでもないためです。相手の stale の経路がその SID に送る packet は、別の VRF に decap されずに落ちます。log に `graceful restart: the VRF a service SID of the earlier run was minted for no longer has the device it decaps into; removing the SID now` を SID ごとに 1 行出します。消せなかった SID は掃除まで残しますが、どの VRF も引き継ぎません
 - `service_sids` を持たない state.json から起動したときや、記録を書けないまま daemon が止まったときは、SID に記録がありません。記録の無い SID は、どの VRF も引き継ぎません。VRF は新しい SID を作って広告し、前回の SID は掃除まで前回の device に decap し続けて、掃除で消えます。相手は新しい SID の経路で前回の経路を置き換えるので、転送は続きます。log に `graceful restart: no record names the VRF of a service SID of the earlier run` を SID ごとに 1 行出します
-- 記録の書き込みに失敗しても、SID の作成と削除はそのまま進みます。warning を出し、記録はメモリに残して、次に state.json を書くときに書きます
+- 記録の書き込みに失敗しても、SID の作成と削除はそのまま進みます。warning を出し、記録の変更はメモリに残して、次に state.json を書くときに書きます。その前に daemon が止まると、作った SID の記録は無く、消した SID の記録は残ります。残った記録の SID を別の VRF 用に作り直していても、記録の VRF が引き継ぐのは、その VRF の device が entry の ifindex のときだけです
 - `graceful_restart` を使わない起動では、前回の SID を起動時に消すので、記録もすべて消します
 - この版が知らない field を持つ記録は起動を拒否します。SID、VRF、behavior を解釈できない記録は warning を出して読み飛ばし、その SID はどの VRF も引き継ぎません
 - この field を知らない版の vinberod は、field を読まずに起動し、次に state.json を書くときに消します
