@@ -337,6 +337,8 @@ vinbero -s http://127.0.0.1:8080 \
     plugin unregister --type endpoint --index 32
 ```
 
+登録は state file と同じ directory の `xdp-plugins/` に記録し、daemon は起動のたびに同じ ELF を同じ slot に load し直します。解除すると記録も消えます ([persistence.md](persistence.md#plugin-登録))。
+
 ### 登録済みプラグインの一覧 (`plugin list`)
 
 ```bash

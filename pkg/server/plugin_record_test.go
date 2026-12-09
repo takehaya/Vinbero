@@ -1,0 +1,245 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"connectrpc.com/connect"
+	"go.uber.org/zap"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
+)
+
+func recordedRequest(mapType string, slot uint32, elf string) *v1.PluginRegisterRequest {
+	return &v1.PluginRegisterRequest{MapType: mapType, Index: slot, Program: "prog", BpfElf: []byte(elf)}
+}
+
+// A registration is recorded per slot and read back whole, a later one
+// for the same slot replaces it, and take removes it and returns what put
+// writes back.
+func TestPluginRecordsRoundTrip(t *testing.T) {
+	s := &pluginRecords{dir: filepath.Join(t.TempDir(), "xdp-plugins")}
+	if recs, errs := s.list(); len(recs) != 0 || len(errs) != 0 {
+		t.Fatalf("a missing directory lists %v, %v", recs, errs)
+	}
+	for _, req := range []*v1.PluginRegisterRequest{
+		recordedRequest(bpf.MapTypeHeadendV4, 17, "older"),
+		recordedRequest(bpf.MapTypeEndpoint, 33, "elf33"),
+		recordedRequest(bpf.MapTypeHeadendV4, 17, "elf17"),
+	} {
+		if err := s.save(req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recs, errs := s.list()
+	if len(errs) != 0 || len(recs) != 2 {
+		t.Fatalf("list = %+v, %v", recs, errs)
+	}
+	if recs[0].MapType != bpf.MapTypeEndpoint || string(recs[0].ELF) != "elf33" ||
+		recs[1].MapType != bpf.MapTypeHeadendV4 || string(recs[1].ELF) != "elf17" {
+		t.Fatalf("records %+v", recs)
+	}
+	sum := sha256.Sum256([]byte("elf33"))
+	if recs[0].SHA256 != hex.EncodeToString(sum[:]) || recs[0].Program != "prog" || recs[0].Slot != 33 {
+		t.Fatalf("record %+v", recs[0])
+	}
+
+	body, err := s.take(bpf.MapTypeEndpoint, 33)
+	if err != nil || body == nil {
+		t.Fatalf("take = %q, %v", body, err)
+	}
+	if recs, _ := s.list(); len(recs) != 1 {
+		t.Fatalf("after take: %+v", recs)
+	}
+	if again, err := s.take(bpf.MapTypeEndpoint, 33); err != nil || again != nil {
+		t.Fatalf("second take = %q, %v", again, err)
+	}
+	if err := s.put(bpf.MapTypeEndpoint, 33, body); err != nil {
+		t.Fatal(err)
+	}
+	if recs, _ := s.list(); len(recs) != 2 {
+		t.Fatalf("after put: %+v", recs)
+	}
+
+	var none *pluginRecords
+	if err := none.save(recordedRequest(bpf.MapTypeEndpoint, 33, "x")); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := none.take(bpf.MapTypeEndpoint, 33); body != nil || err != nil {
+		t.Fatal("a nil record store kept something")
+	}
+}
+
+// A record that does not hold together is reported and skipped; the
+// others are still read.
+func TestPluginRecordsSkipBadRecords(t *testing.T) {
+	s := &pluginRecords{dir: t.TempDir()}
+	if err := s.save(recordedRequest(bpf.MapTypeEndpoint, 33, "good")); err != nil {
+		t.Fatal(err)
+	}
+	valid := newPluginRecord(recordedRequest(bpf.MapTypeEndpoint, 34, "elf"))
+	write := func(name string, v any) {
+		t.Helper()
+		body, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(s.dir, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tampered := valid
+	tampered.ELF = []byte("other")
+	write("endpoint-34.json", tampered)
+	write("endpoint-35.json", valid)
+	old := valid
+	old.Version = 2
+	write("endpoint-36.json", old)
+	reserved := newPluginRecord(recordedRequest(bpf.MapTypeEndpoint, 5, "elf"))
+	write("endpoint-5.json", reserved)
+	write("endpoint-37.json", map[string]any{"version": 1, "extra": true})
+	if err := os.WriteFile(filepath.Join(s.dir, "endpoint-38.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.dir, "notes.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recs, errs := s.list()
+	if len(recs) != 1 || recs[0].Slot != 33 || len(errs) != 6 {
+		t.Fatalf("list = %+v, errors %v", recs, errs)
+	}
+}
+
+// An unregister names its slot before anything is read or removed: a map
+// type that is not one cannot reach a file outside the record directory.
+func TestPluginUnregisterRefusesInvalidSlotBeforeTouchingRecords(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(dir, "outside-33.json")
+	if err := os.WriteFile(outside, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+	s.SetRecordDir(filepath.Join(dir, "xdp-plugins"))
+	for _, req := range []*v1.PluginUnregisterRequest{
+		{MapType: "../outside", Index: 33},
+		{MapType: bpf.MapTypeEndpoint, Index: 5},
+	} {
+		_, err := s.PluginUnregister(context.Background(), connect.NewRequest(req))
+		if connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("unregister %+v: %v", req, err)
+		}
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("a file outside the record directory was touched: %v", err)
+	}
+}
+
+// A recorded program that cannot be loaded leaves its slot empty and its
+// record in place, so a later start tries again; the others load.
+func TestRestoreRecordedSkipsUnloadable(t *testing.T) {
+	s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+	s.SetRecordDir(t.TempDir())
+	if err := s.records.save(recordedRequest(bpf.MapTypeEndpoint, 33, "not an ELF")); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.RestoreRecorded(); n != 0 {
+		t.Fatalf("loaded %d", n)
+	}
+	if recs, _ := s.records.list(); len(recs) != 1 {
+		t.Fatal("the record of an unloadable program was dropped")
+	}
+	if len(s.SnapshotNames(bpf.MapTypeEndpoint)) != 0 {
+		t.Fatal("an unloadable program was registered")
+	}
+}
+
+const recordFixture = "../../sdk/examples/plugin-end/plugin.o"
+
+// TestRestoreRecordedLoadsTheRegisteredProgramBPF registers a plugin over the
+// RPC, then starts a second plugin service over a new collection, whose
+// PROG_ARRAY slots are empty as after a restart, and has it load the record:
+// the same program is in the same slot again. Unregistering removes the
+// record; an unregister whose removal fails puts it back, and one of an
+// already empty slot drops a stale record.
+func TestRestoreRecordedLoadsTheRegisteredProgramBPF(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root for BPF_PROG_LOAD")
+	}
+	elf, err := os.ReadFile(recordFixture)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the plugin fixture: make -C sdk/examples/plugin-end")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	start := func() (*PluginServer, *bpf.MapOperations) {
+		t.Helper()
+		objs, err := bpf.ReadCollection(nil, nil)
+		if err != nil {
+			t.Fatalf("ReadCollection: %v", err)
+		}
+		t.Cleanup(func() { _ = objs.Close() })
+		mapOps := bpf.NewMapOperations(objs)
+		s := NewPluginServer(mapOps, nil, bpf.ROEnforceEnforce, zap.NewNop())
+		s.SetRecordDir(dir)
+		return s, mapOps
+	}
+	const slot = 33
+	req := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end", BpfElf: elf}
+	ctx := context.Background()
+
+	first, _ := start()
+	if _, err := first.PluginRegister(ctx, connect.NewRequest(req)); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	next, mapOps := start()
+	if ready, _ := mapOps.EndpointPluginReady(slot); ready {
+		t.Fatal("a new collection started with the slot filled")
+	}
+	if n := next.RestoreRecorded(); n != 1 {
+		t.Fatalf("loaded %d records", n)
+	}
+	if ready, err := mapOps.EndpointPluginReady(slot); !ready || err != nil {
+		t.Fatalf("slot after restore: %v, %v", ready, err)
+	}
+	if next.SnapshotNames(bpf.MapTypeEndpoint)[slot] != "plugin_end" {
+		t.Fatalf("registry after restore: %v", next.SnapshotNames(bpf.MapTypeEndpoint))
+	}
+
+	unregister := connect.NewRequest(&v1.PluginUnregisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot})
+	mapOps.SetEndpointSlotHooks(nil, func(uint32) error { return errors.New("withdrawal failed") })
+	if _, err := next.PluginUnregister(ctx, unregister); err == nil {
+		t.Fatal("unregister succeeded although its hook failed")
+	}
+	if recs, _ := next.records.list(); len(recs) != 1 {
+		t.Fatal("a failed unregister lost the record")
+	}
+	mapOps.SetEndpointSlotHooks(nil, nil)
+	if _, err := next.PluginUnregister(ctx, unregister); err != nil {
+		t.Fatalf("unregister: %v", err)
+	}
+	if recs, _ := next.records.list(); len(recs) != 0 {
+		t.Fatal("unregister left the record")
+	}
+
+	// A record whose program is not in its slot (a start could not load
+	// it): unregister fails on the empty slot but drops the record.
+	if err := next.records.save(req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := next.PluginUnregister(ctx, unregister); err == nil {
+		t.Fatal("unregister of an empty slot succeeded")
+	}
+	if recs, _ := next.records.list(); len(recs) != 0 {
+		t.Fatal("unregister of an empty slot kept the stale record")
+	}
+}

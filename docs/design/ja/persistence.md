@@ -24,7 +24,7 @@
 | BD peer / VLAN table / 静的 FDB (`peer`、`vt`、`fdb create`) | `pin_maps` | FDB は学習でも埋まる。BGP を有効にした起動では、BGP の applier が書いた EVPN の FDB と peer を消す。peer の index の範囲に合わない entry が残っていれば起動を拒否する ([BD peer の index](#bd-peer-の-index)) |
 | BGP で受信した経路 (headend、EVPN の FDB と peer、ES の member と DF 選出、SR Policy) | BGP | session が上がって経路を受け直すと書き直す。`graceful_restart` では VPNv4 / VPNv6 / IPv6 unicast の転送を受け直すまで続ける |
 | operator の BGP 広告 (`bgp advertise-*`)、MUP route (`mup create`)、local SR Policy (`sr-policy`) | 戻らない | `pin_maps` の有無にかかわらず、再起動の後に API から入れ直す |
-| 登録済み plugin (`PROG_ARRAY`) | 戻らない (pin しない) | register RPC を再実行 |
+| 登録済み XDP plugin (`PROG_ARRAY`) | 登録の記録 (state file と同じ directory の `xdp-plugins/`) | 起動の初めに、記録した ELF を同じ slot に load し直す ([Plugin 登録](#plugin-登録)) |
 | XDP プログラムの attach | 戻らない (fd とともに消える)。`graceful_restart` では pin した link が残る | 起動時に `internal.devices` と `state.json` の device に attach し直す。`graceful_restart` では残った link を引き継ぐ ([XDP program の attach](#xdp-program-の-attach)) |
 | Global stats / per-slot stats | 戻らない (pin しない) | 自然増加で埋まる |
 
@@ -406,7 +406,7 @@ XDP と TC (TCX) の program は bpf_link で attach します。
   - state の device を attach し直した後、どの device にも引き継がれなかった pin は外します。config から外した device、state から外れた device、attach し直せなかった device (一時的な失敗も含みます。前回の program に古い map のまま転送を続けさせないためです) の pin です。`DeviceDetach` と interface の消滅でも pin を外します
   - pin した tail call の table のうち、pin した XDP の link がどれも使っていない load の分 (pin した後で起動に失敗した load の分) は、次の起動が外します
   - 差し替えの後、前の世代の pin を外します。`bum_flood_map` は外す前に空にして、flood devmap と egress program の参照の輪を切ります。`graceful_restart` を無効にした起動は、link とあわせて外します
-  - 差し替えるまで、前回の program の stats と FDB 学習の event は前回の map に入り、捨てられます。登録した XDP plugin は前回の program の `PROG_ARRAY` にあり、差し替えると使われなくなります ([Plugin 登録](#plugin-登録))
+  - 差し替えるまで、前回の program の stats と FDB 学習の event は前回の map に入り、捨てられます。登録した XDP plugin は、起動の初めに今回の program の `PROG_ARRAY` にも load し直すので、差し替えの前後で plugin の slot は空になりません ([Plugin 登録](#plugin-登録))
   - daemon が戻らないと、program は前回の状態のまま動き続けます。外すには、`graceful_restart` を無効にして一度起動します (起動の最初、他のどの段より前に `links/` の pin を外すので、その後で起動に失敗しても外れます。`pin_maps` を無効にしていても外します)。`links/` の pin を手で消しても外れますが、xdp モードの BUM では `links/progs/<id>/bum_flood_map` を空にしないまま消すことになり、その load の map と program が host の再起動まで残ります ([bum_mode.md](bum_mode.md#要件と制約))
   - `pin_maps.path` を変えて起動すると、前の path の link は引き継がず、外しもしません。その device の attach は失敗するので、変える前に `graceful_restart` を無効にして一度起動するか、前の path の `links/` を消します
 - 別のプロセスが XDP を attach していると、attach は失敗します。`ip link set dev <iface> xdp off` で外してから起動します
@@ -415,13 +415,15 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 ## Plugin 登録
 
-`vinbero plugin register` で登録したカスタム BPF プラグインも **PROG_ARRAY (`sid_endpoint_progs` / `headend_v{4,6}_progs`) 経由の in-memory 登録**です:
+`vinbero plugin register` で登録したカスタム BPF プラグインは、PROG_ARRAY (`sid_endpoint_progs`、`headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs`) の slot に入ります。PROG_ARRAY は load ごとに作り直すので (pin しません)、新しい daemon の slot は空から始まります。
 
-- daemon が持つ `ebpf.Collection` がプログラムと map を所有 (`pkg/server/plugin.go`)
-- daemon 終了 → Collection Close → PROG_ARRAY slot が空 → tail call fail (パケット DROP)
-- 再起動後、**同じ ELF で `plugin register` を再実行**する必要あり
-
-プラグイン登録を自動化するなら、daemon の systemd unit に `ExecStartPost=` で CLI 呼び出しを並べるか、外部オーケストレータ (Ansible 等) で管理します。
+- 登録が成功すると、daemon は登録の内容 (map の種類、slot、プログラム名、ELF とその sha256) を state file と同じ directory の `xdp-plugins/<map の種類>-<slot>.json` に記録します (`pkg/server/plugin_record.go`)。同じ slot に登録し直すと記録も置き換わり、`plugin unregister` で消えます
+- 起動のたびに、記録した ELF を同じ slot に、RPC の登録と同じ経路 (検証、定数、共有 map との結び付け) で load し直します。cplane plugin の restore と、`graceful_restart` での program の差し替えより前です。`graceful_restart` を有効にしていない起動でも同じです
+- 再起動の前と同じ program かどうかは、slot の番号と記録した sha256 で決まります。kernel が付ける program の id は変わります
+- 記録が読めない、sha256 が合わない、load に失敗した (kernel の更新で verifier が拒否した、など) 場合は、log に warning を出し、その slot は空のままにします。記録は残すので次の起動でもう一度試します。要らなくなった記録は `plugin unregister` で消せます (slot が空なのでエラーを返しますが、記録は消えます)
+- 登録の記録に失敗すると、program は slot に入ったまま RPC はエラーを返します。その登録は再起動の後に戻りません
+- cplane plugin が戻らなくても、記録した XDP plugin は load し直します。cplane plugin が宣言し直さない SID は未確認のままなので、その SID を使う VRF の経路は広報しません。decap の grant も書かないので、DecapVRF の SID では plugin から End.DT への受け渡しが落ちます
+- plugin が自分で持つ map (counter など) は、load し直すと空から始まります。独立 aux の扱いは [plugin-sdk.md](plugin-sdk.md) を参照してください
 
 ## Stats 値
 
@@ -474,13 +476,12 @@ downgrade (flag の無い build に戻す) では、古い build がこの flag 
 | operator の RPC の entry (`sid`、`hv4` / `hv6`、`peer`、`fdb` など) | pin した map の entry (`pin_maps` で残り、`graceful_restart` には関係しない) | そのまま |
 | operator の BGP 広告 (`bgp advertise-*`) | 相手の経路 (stale) だけ | 広告し直さない。この node の End-of-RIB で相手が消すので、再起動の後に入れ直す |
 | cplane plugin | 登録 (cplane store。`settings.cplane_plugins.enabled` で `--bgp-enabled` のとき)、pin した map の entry | neighbor を足す前に restore し、最初の宣言を最大 5 秒待つ。local SID は、宣言が pin した entry と同じなら entry を残し、違えば作り直す。宣言しなかった entry は消す。headend などは、経路が届く前に宣言すると、その間 entry が消える |
-| XDP plugin | 残らない | 登録し直す |
+| XDP plugin | 登録の記録 | 起動の初め (cplane plugin の restore と差し替えより前) に、記録した ELF を同じ slot に load し直す。plugin が自分で持つ map は空から始まる |
 
 対象外のもの:
 
 - EVPN、MUP、SR Policy の経路は今までどおりです。起動時に消して受け直し、Capability にもこの family を載せないので、相手も session が閉じた時点で消します。
 - cplane plugin が書いた headend などの状態は今までどおりです。restore した plugin は、経路が届く前に宣言し直して前回の entry を消します ([cplane-plugin.md](cplane-plugin.md))。local SID は上の表のとおりです。
-- 登録した XDP plugin は、今までどおり登録し直しが要ります ([Plugin 登録](#plugin-登録))。
 - 停止中に binding を変えた場合、前回の entry は掃除まで前の binding のまま転送します (最大 `restart_time_sec`)。
 - 掃除までは、前回と今回の ECMP group が `ecmp_group_map` に同時に載ります。`settings.entries.ecmp_group.capacity` に両方の余裕が要ります。
 
@@ -488,7 +489,8 @@ plugin の local SID と、それを使う VRF の経路には、次の限界が
 
 - 再起動の前と違う宣言 (aux、slot、decap VRF、argument の長さ、locator) の SID は、entry を消してから作り直すので、その間その SID は止まります。
 - plugin の最初の宣言が 5 秒の待ちに間に合わないと、その SID を使う VRF の経路は、この node の End-of-RIB の後に BGP に入ります。相手はその間、その経路を消します。
-- XDP plugin は登録し直しが要ります。新しい program に差し替えた時点で endpoint slot は空なので、登録し直すまで、その slot に dispatch する SID あての packet は落ち、その SID を使う VRF の経路も広報しません。登録し直せるのは RPC server の起動の後、つまり差し替えの後です。
+- 記録した XDP plugin を load し直せなかった slot は空のままです。登録し直すまで、その slot に dispatch する SID あての packet は落ち、その SID を使う VRF の経路も広報しません。登録し直せるのは RPC server の起動の後、つまり差し替えの後です。
+- XDP plugin が自分で持つ map (counter など) は、再起動で空から始まります。
 
 完全に止めたいとき (相手にも経路を消させたいとき) は、`graceful_restart.enabled` を false にして再起動してから止めます。
 
@@ -504,7 +506,7 @@ plugin の local SID と、それを使う VRF の経路には、次の限界が
    - `pin_maps: false`: **外部コントローラから全部再投入**
    - `pin_maps: true`: RPC で入れたエントリは bpffs から復元されるので再投入不要。BGP を有効にした起動では、BGP の applier が書いたエントリは起動時に消え、経路を受信し直すと戻ります。`graceful_restart` を有効にすると、VPNv4 / VPNv6 / IPv6 unicast のエントリは消えず、受け直すまでそのまま転送します ([graceful restart](#graceful-restart))
    - L2 headend の回線、locator、Ethernet Segment はどちらの場合も `state.json` から戻るので、再投入は不要です
-6. **Plugin は常に再登録**が必要 (`vinbero plugin register ...`)
+6. XDP plugin は登録の記録から load し直すので、登録し直す必要はありません。ELF を変えるときだけ `vinbero plugin register` で登録し直します
 7. トラフィック監視 (`vinbero stats show`, `stats slot show`) で正常性確認
 
 schema を変更したときは手順 3 の後に `rm -rf /sys/fs/bpf/vinbero/` を挟んでから再起動。
@@ -512,7 +514,6 @@ schema を変更したときは手順 3 の後に `rm -rf /sys/fs/bpf/vinbero/` 
 ## 将来拡張候補
 
 - EVPN、MUP、cplane plugin の状態の graceful restart (EVPN は BD peer の index の引き継ぎ、plugin は End-of-RIB の通知と restore 時に消さないことが要ります)
-- Plugin の auto re-register (`plugins:` セクションを vinbero.yml に追加し、起動時に自動ロード)
 - schema migration ツール (`vinbero admin pin-migrate` 等で capacity 変更を無停止適用)
 
-これらは未実装です。現状は `pin_maps: true` でデータは残せますが、plugin の再登録と、capacity/schema 変更時のリロードが要ります。XDP の attach は、`graceful_restart` が無効なら起動ごとに attach し直します。
+これらは未実装です。現状は `pin_maps: true` でデータは残せますが、capacity/schema 変更時のリロードが要ります。XDP の attach は、`graceful_restart` が無効なら起動ごとに attach し直します。

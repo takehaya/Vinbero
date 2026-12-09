@@ -108,6 +108,9 @@ Use this checkout for the documentation, examples, and Go packages.
    vinbero -s http://localhost:8080 plugin register \
        --type endpoint --index 32 --prog plugin.o --program my_plugin
    ```
+   The daemon records the registration next to its state file and loads the
+   same ELF into the same slot again each time it starts, until the plugin is
+   unregistered. Maps the plugin owns itself start empty after a restart.
 
 ## Plugin aux: passing config per SID
 

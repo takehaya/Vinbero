@@ -251,6 +251,12 @@ func loadState(path string) (*ManagedState, error) {
 	return &state, nil
 }
 
+// WriteFileAtomic is writeFileAtomic for the daemon's other files kept next
+// to the state file.
+func WriteFileAtomic(path string, data []byte) error {
+	return writeFileAtomic(path, data)
+}
+
 // writeFileAtomic writes data to path through a same-directory temp file and
 // a rename, fsyncing both the file and the directory. A crash or an ENOSPC
 // mid-write leaves the previous file intact instead of a truncated one --

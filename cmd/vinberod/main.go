@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"syscall"
 	"time"
@@ -664,6 +665,13 @@ func run(cliCtx *cli.Context) error {
 	if liveProber != nil {
 		srv.SetProber(liveProber, proberIntervalMs, proberMultiplier)
 	}
+	// The XDP plugins registered before this start go back into their
+	// slots first: the slots of a new load are empty, the control-plane
+	// plugins restored below declare SIDs that dispatch to them, and under
+	// graceful restart the links are taken over further down.
+	if n := srv.RestoreXDPPlugins(xdpPluginRecordDir(vin.GetResourceManager().StatePath())); n > 0 {
+		lg.Info("loaded the XDP plugins registered before this start", zap.Int("plugins", n))
+	}
 
 	if bc.session != nil {
 		bgpCleanup, err := startBGPRuntime(ctx, cfg, restarted, vin, bc, srv, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, &routeDemux, lg)
@@ -706,6 +714,12 @@ func run(cliCtx *cli.Context) error {
 	<-ctx.Done()
 	lg.Info("Received shutdown signal, cleaning up...")
 	return nil
+}
+
+// xdpPluginRecordDir is where the plugin service records each XDP plugin
+// registration so the next start loads it again: next to the state file.
+func xdpPluginRecordDir(statePath string) string {
+	return filepath.Join(filepath.Dir(statePath), "xdp-plugins")
 }
 
 func bringUpDaemonDataPlane(

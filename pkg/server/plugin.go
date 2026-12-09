@@ -75,6 +75,10 @@ type PluginServer struct {
 	mu       sync.RWMutex
 	registry map[pluginSlotKey]*pluginEntry
 
+	// records keeps each registration so the daemon loads it again after a
+	// restart (RestoreRecorded). Nil keeps nothing.
+	records *pluginRecords
+
 	// cplane runs the control-plane (WebAssembly) plugins. Nil when the
 	// daemon was built without them, in which case those RPCs answer
 	// Unimplemented rather than pretending to work.
@@ -93,6 +97,41 @@ func NewPluginServer(mapOps *bpf.MapOperations, bpfConstants map[string]any, roE
 
 // SnapshotNames returns slot -> program name for plugins currently
 // registered under the given map type. Used by StatsServer for labeling.
+// SetRecordDir makes PluginRegister record each registration in dir, one
+// file per slot, and PluginUnregister remove it. Call it before the
+// handlers are served.
+func (s *PluginServer) SetRecordDir(dir string) {
+	s.records = &pluginRecords{dir: dir}
+}
+
+// RestoreRecorded loads every recorded registration into its slot again,
+// through the same path as PluginRegister, and returns how many it loaded.
+// The daemon runs it at start, before the control-plane plugins are
+// restored and before a graceful restart takes the links over: the PROG_ARRAY
+// slots of a new load start empty, and a SID dispatching to an empty slot
+// drops its packets. A record that cannot be read, or whose program cannot
+// be loaded, is logged and its slot stays empty; the record is kept, so a
+// later start tries again, and an unregister of the slot removes it.
+func (s *PluginServer) RestoreRecorded() int {
+	records, errs := s.records.list()
+	for _, err := range errs {
+		s.logger.Warn("an XDP plugin record could not be read; its slot stays empty", zap.Error(err))
+	}
+	loaded := 0
+	for _, rec := range records {
+		fields := []zap.Field{zap.String("map_type", rec.MapType), zap.Uint32("slot", rec.Slot),
+			zap.String("program", rec.Program), zap.String("sha256", rec.SHA256)}
+		if err := s.register(rec.request()); err != nil {
+			s.logger.Warn("could not load a recorded XDP plugin again; its slot stays empty",
+				append(fields, zap.Error(err))...)
+			continue
+		}
+		s.logger.Info("loaded a recorded XDP plugin again", fields...)
+		loaded++
+	}
+	return loaded
+}
+
 func (s *PluginServer) SnapshotNames(mapType string) map[uint32]string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -288,15 +327,33 @@ func (s *PluginServer) PluginRegister(
 	ctx context.Context,
 	req *connect.Request[v1.PluginRegisterRequest],
 ) (*connect.Response[v1.PluginRegisterResponse], error) {
-	msg := req.Msg
+	if err := s.register(req.Msg); err != nil {
+		return nil, err
+	}
+	// Recorded only once the program is in its slot, so the daemon loads it
+	// again after a restart (RestoreRecorded).
+	if err := s.records.save(req.Msg); err != nil {
+		s.logger.Error("a plugin is registered but its record could not be saved; it will not be loaded again after a restart",
+			zap.String("map_type", req.Msg.MapType), zap.Uint32("slot", req.Msg.Index), zap.Error(err))
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf(
+			"plugin registered, but its record could not be saved, so it will not be loaded again after a restart: %w", err))
+	}
+	return connect.NewResponse(&v1.PluginRegisterResponse{}), nil
+}
+
+// register loads msg's program and puts it into its PROG_ARRAY slot. It is
+// the path both PluginRegister and RestoreRecorded take, so a recorded
+// plugin is validated, linked to the shared maps and given the daemon's
+// constants exactly as a registration over RPC is.
+func (s *PluginServer) register(msg *v1.PluginRegisterRequest) error {
 
 	if err := validatePluginRegisterRequest(msg); err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		return connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(msg.BpfElf))
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to parse BPF ELF: %w", err))
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to parse BPF ELF: %w", err))
 	}
 
 	roSet := bpf.SharedReadOnlyMapNamesSet()
@@ -310,7 +367,7 @@ func (s *PluginServer) PluginRegister(
 				zap.Error(err),
 			)
 		} else {
-			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+			return connect.NewError(connect.CodeInvalidArgument, err)
 		}
 	}
 
@@ -320,7 +377,7 @@ func (s *PluginServer) PluginRegister(
 			continue
 		}
 		if err := varSpec.Set(value); err != nil {
-			return nil, connect.NewError(connect.CodeInternal,
+			return connect.NewError(connect.CodeInternal,
 				fmt.Errorf("failed to rewrite BPF constant %s: %w", name, err))
 		}
 	}
@@ -334,7 +391,7 @@ func (s *PluginServer) PluginRegister(
 		MapReplacements: replacements,
 	})
 	if err != nil {
-		return nil, pluginLoadError(err)
+		return pluginLoadError(err)
 	}
 	// Close the collection when done. The PROG_ARRAY map holds a kernel
 	// reference to the program, so closing the userspace FD is safe.
@@ -342,11 +399,11 @@ func (s *PluginServer) PluginRegister(
 
 	prog, ok := coll.Programs[msg.Program]
 	if !ok {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("program %q disappeared after load", msg.Program))
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("program %q disappeared after load", msg.Program))
 	}
 
 	if err := s.mapOps.RegisterPlugin(msg.MapType, msg.Index, prog.FD()); err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to register plugin: %w", err))
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to register plugin: %w", err))
 	}
 
 	// Capture the plugin's aux struct type, if it declared one via
@@ -373,7 +430,7 @@ func (s *PluginServer) PluginRegister(
 	}
 	s.mu.Unlock()
 
-	return connect.NewResponse(&v1.PluginRegisterResponse{}), nil
+	return nil
 }
 
 func (s *PluginServer) PluginUnregister(
@@ -382,7 +439,26 @@ func (s *PluginServer) PluginUnregister(
 ) (*connect.Response[v1.PluginUnregisterResponse], error) {
 	msg := req.Msg
 
+	// The record goes first: a record left behind by a failed removal would
+	// bring the program back at the next start. If the program then cannot
+	// be removed, the record is put back -- unless the slot was already
+	// empty (a recorded program the start could not load), so that an
+	// unregister is how such a record is dropped.
+	// The slot is checked before the record path is built from it.
+	if err := bpf.ValidatePluginSlot(msg.MapType, msg.Index); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to unregister plugin: %w", err))
+	}
+	record, err := s.records.take(msg.MapType, msg.Index)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("remove the plugin's record: %w", err))
+	}
 	if err := s.mapOps.UnregisterPlugin(msg.MapType, msg.Index); err != nil {
+		if !errors.Is(err, ebpf.ErrKeyNotExist) {
+			if perr := s.records.put(msg.MapType, msg.Index, record); perr != nil {
+				s.logger.Error("could not put back the record of a plugin whose removal failed",
+					zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index), zap.Error(perr))
+			}
+		}
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to unregister plugin: %w", err))
 	}
 
