@@ -527,6 +527,8 @@ plugin は登録時に何をしてよいかを宣言し、host はそれが覆�
 | `headend` | headend の encap entry を宣言する |
 | `advertise` | BGP 経路を originate する |
 | `local_sid` | locator から SID を確保し自分の slot に向ける |
+| `mup` | MUP の uplink を宣言する (headend も要る) |
+| `evpn` | EVPN の bridge-domain の転送を宣言する |
 
 `log` と `now_monotonic` は常に link します。どちらも状態を変えず、無いと
 plugin 作者が何も調べられなくなるためです。`input_features` と `grants` も
