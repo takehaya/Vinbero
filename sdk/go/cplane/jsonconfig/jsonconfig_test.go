@@ -62,6 +62,8 @@ func TestDecodeRejects(t *testing.T) {
 		{"duplicate nested object", `{"schema_version":1,"nested":{"on":true},"nested":{}}`, `duplicate key "nested"`},
 		{"duplicate nested key", `{"schema_version":1,"nested":{"on":true,"on":false}}`, `duplicate key "nested.on"`},
 		{"duplicate key in array", `{"schema_version":1,"items":[{"id":1,"id":2}]}`, `duplicate key "items[].id"`},
+		{"duplicate key in map", `{"schema_version":1,"free":{"Any":1,"Any":2}}`, `duplicate key "free.Any"`},
+		{"duplicate key in object in nested array", `{"schema_version":1,"free":[[{"k":1,"k":2}]]}`, `duplicate key "free[][].k"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var c config
