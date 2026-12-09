@@ -83,6 +83,45 @@ func (p *ManagedVrfPolicy) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ManagedServiceSID is one auto-advertise service SID and the VRF it was
+// minted for. Behavior is "End.DT4" or "End.DT6".
+type ManagedServiceSID struct {
+	SID      string `json:"sid"`
+	VRF      string `json:"vrf"`
+	Behavior string `json:"behavior"`
+}
+
+// UnmarshalJSON refuses a field this version does not know: a newer version
+// may record more of the SID's identity, and this one would then hand the
+// SID to a VRF that one would refuse.
+func (s *ManagedServiceSID) UnmarshalJSON(data []byte) error {
+	type plain ManagedServiceSID
+	var p plain
+	if err := decodeStrict(data, &p); err != nil {
+		return fmt.Errorf("service_sids: %w (a newer vinberod may have written it)", err)
+	}
+	*s = ManagedServiceSID(p)
+	return nil
+}
+
+// ServiceSIDs returns a copy of the saved service SID records.
+func (m *ResourceManager) ServiceSIDs() []ManagedServiceSID {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return slices.Clone(m.state.ServiceSIDs)
+}
+
+// SaveServiceSIDs records the service SIDs, in SID order as given, and
+// writes the state file. A failed write keeps the record in memory, and the
+// next successful write of any record carries it.
+func (m *ResourceManager) SaveServiceSIDs(recs []ManagedServiceSID) error {
+	c := slices.Clone(recs)
+	if len(c) == 0 {
+		c = nil
+	}
+	return saveKeeping(m, func(s *ManagedState) *[]ManagedServiceSID { return &s.ServiceSIDs }, c, "service SIDs")
+}
+
 func decodeStrict(data []byte, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()

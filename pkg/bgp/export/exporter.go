@@ -141,6 +141,10 @@ type Exporter struct {
 	// takes a VRF's earlier SIDs back, and a failed start leaves what it
 	// found in place.
 	retained *RetainedSIDs
+	// records names the VRF of each End.DT4 / DT6 SID installed, in the
+	// state file, for the next graceful restart (SetServiceSIDRecords); nil
+	// records nothing.
+	records *ServiceSIDRecords
 	// claimedSIDs resolves the SID of a VRF bound to a claimed endpoint
 	// behavior (SetClaimedSIDResolver); nil resolves none.
 	claimedSIDs ClaimedSIDResolver
@@ -171,6 +175,15 @@ func (e *Exporter) SetRetainedSIDs(r *RetainedSIDs) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.retained = r
+}
+
+// SetServiceSIDRecords makes the exporter record the VRF of each End.DT4 and
+// End.DT6 SID it installs, and forget it when it removes the SID. Call it
+// before Start.
+func (e *Exporter) SetServiceSIDRecords(r *ServiceSIDRecords) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.records = r
 }
 
 // New wires an Exporter and its RouteWatcher. nextHop is the advertising PE's
@@ -411,11 +424,11 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		return table, nil
 	}
 
-	v4SID, err := e.installEndpointSID(b.DefaultLocator, ifindex, endpointActionDT4)
+	v4SID, err := e.installEndpointSID(b.VRFName, b.DefaultLocator, ifindex, endpointActionDT4)
 	if err != nil {
 		return 0, fmt.Errorf("vrf %q: install End.DT4 SID: %w", b.VRFName, err)
 	}
-	v6SID, err := e.installEndpointSID(b.DefaultLocator, ifindex, endpointActionDT6)
+	v6SID, err := e.installEndpointSID(b.VRFName, b.DefaultLocator, ifindex, endpointActionDT6)
 	if err != nil {
 		// Roll the End.DT4 SID back so a half-enabled VRF leaves no orphan. One
 		// the earlier run installed goes back to the retained SIDs instead
@@ -858,10 +871,11 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 // installs it into sid_function_map as an l3vrf endpoint owned by Vinbero
 // (OwnerBuiltin). On any failure the function is returned to the pool so a
 // failed install leaks nothing. Under a graceful restart the SID the earlier
-// run installed for the same VRF device and behavior is taken back instead
-// (RetainedSIDs); it is in the map already. The caller holds e.mu.
-func (e *Exporter) installEndpointSID(locatorName string, ifindex uint32, action uint8) (netip.Addr, error) {
-	if sid, ok := e.retained.adopt(locatorName, ifindex, action); ok {
+// run installed for the same VRF, device and behavior is taken back instead
+// (RetainedSIDs); it is in the map already. A minted SID is recorded with
+// vrf (ServiceSIDRecords). The caller holds e.mu.
+func (e *Exporter) installEndpointSID(vrf, locatorName string, ifindex uint32, action uint8) (netip.Addr, error) {
+	if sid, ok := e.retained.adopt(vrf, locatorName, ifindex, action); ok {
 		return sid, nil
 	}
 	sid, _, err := e.locators.AllocateSID(locatorName, nil)
@@ -874,6 +888,7 @@ func (e *Exporter) installEndpointSID(locatorName string, ifindex uint32, action
 		e.locators.ReleaseSID(sid)
 		return netip.Addr{}, err
 	}
+	e.records.put(sid, vrf, action)
 	return sid, nil
 }
 
@@ -898,5 +913,6 @@ func (e *Exporter) removeEndpointSID(sid netip.Addr) {
 		e.logger.Warn("delete Endpoint SID; keeping its function allocated", zap.String("sid", sid.String()), zap.Error(err))
 		return
 	}
+	e.records.drop(sid)
 	e.locators.ReleaseSID(sid)
 }

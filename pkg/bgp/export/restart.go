@@ -20,27 +20,39 @@ type sidInventory interface {
 }
 
 // retainedSID is a service SID an earlier run's exporter installed: an
-// End.DT4 or End.DT6 of the VRF device ifindex, minted from locator.
+// End.DT4 or End.DT6 of the VRF device ifindex, minted from locator for the
+// VRF named vrf. vrf is empty when no record names it (a state file written
+// before the records were kept): such a SID is never taken back.
 type retainedSID struct {
 	locator string
 	action  uint8
 	ifindex uint32
+	vrf     string
 }
 
 // RetainedSIDs keeps the End.DT4 and End.DT6 service SIDs an earlier run's
 // auto-advertise exporter left in the pinned sid_function_map, for a
 // graceful restart. The peers may still hold that run's routes, and those
 // name these SIDs. Each is reserved in its locator at once, before anything
-// else allocates from it, and the exporter hands it back to the VRF whose
-// device it decaps into instead of minting a new one: a new SID could be the
-// old one of another VRF, and that VRF's stale routes would then be
-// decapsulated into this one. Sweep removes the ones no VRF took back, also
-// when this run has no exporter at all.
+// else allocates from it, and the exporter hands it back to the VRF it was
+// minted for instead of minting a new one: a new SID could be the old one of
+// another VRF, and that VRF's stale routes would then be decapsulated into
+// this one. Sweep removes the ones no VRF took back, also when this run has
+// no exporter at all.
+//
+// A VRF takes back an earlier run's SID only if it is the same VRF: the
+// record of the SID (ServiceSIDRecords) names it, and the VRF's device is
+// still the one the pinned entry decaps into. A SID whose recorded VRF no
+// longer holds that device is removed at once, since the device now belongs
+// to another VRF or to none. A SID without a record is kept until the sweep
+// but taken back by no VRF.
 type RetainedSIDs struct {
 	mu       sync.Mutex
 	sidOps   SidOps
 	inv      sidInventory // nil when sidOps cannot read the map
 	locators *locator.Manager
+	records  *ServiceSIDRecords
+	resolver VRFResolver
 	logger   *zap.Logger
 	// kept are reserved and wait for a VRF; adopted were handed to one in
 	// this run. orphans could not be reserved (their locator is gone, or
@@ -53,18 +65,24 @@ type RetainedSIDs struct {
 }
 
 // RetainSIDs finds and reserves the service SIDs an earlier run's exporter
-// installed. Call it once the locators are registered and before anything
-// allocates from them. sidOps must also read the map (sidInventory, as
-// *bpf.MapOperations does); otherwise nothing is retained.
-func RetainSIDs(sidOps SidOps, locators *locator.Manager, logger *zap.Logger) *RetainedSIDs {
+// installed. Call it once the locators are registered and the VRF devices
+// reconciled, and before anything allocates from the locators. sidOps must
+// also read the map (sidInventory, as *bpf.MapOperations does); otherwise
+// nothing is retained. records names the VRF each SID was minted for, and
+// resolver finds the device that VRF has now; RetainSIDs forgets the records
+// of the SIDs it does not keep.
+func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRecords, resolver VRFResolver, logger *zap.Logger) *RetainedSIDs {
 	r := &RetainedSIDs{
 		sidOps:   sidOps,
 		locators: locators,
+		records:  records,
+		resolver: resolver,
 		logger:   logger,
 		kept:     make(map[netip.Addr]retainedSID),
 		adopted:  make(map[netip.Addr]retainedSID),
 		orphans:  make(map[netip.Addr]struct{}),
 	}
+	defer func() { records.keepOnly(r.kept) }()
 	inv, ok := sidOps.(sidInventory)
 	if !ok {
 		return r
@@ -101,7 +119,54 @@ func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFun
 		r.orphans[sid] = struct{}{}
 		return
 	}
+	rs.vrf = r.recordedVRF(sid, rs.action)
+	if rs.vrf != "" && !r.vrfHoldsDevice(sid, rs) {
+		if r.removeNow(sid) {
+			return
+		}
+		rs.vrf = "" // still installed: kept for the sweep, taken back by none
+	}
 	r.kept[sid] = rs
+}
+
+// recordedVRF returns the VRF the record of sid names, or "" when there is
+// no record for it with action.
+func (r *RetainedSIDs) recordedVRF(sid netip.Addr, action uint8) string {
+	rec, ok := r.records.lookup(sid)
+	if !ok || rec.Action != action || rec.VRF == "" {
+		r.logger.Info("graceful restart: no record names the VRF of a service SID of the earlier run; no VRF takes it back, and it is removed at the sweep",
+			zap.String("sid", sid.String()))
+		return ""
+	}
+	return rec.VRF
+}
+
+// vrfHoldsDevice reports whether rs's recorded VRF still has the device its
+// entry decaps into. A VRF that cannot be resolved does not.
+func (r *RetainedSIDs) vrfHoldsDevice(sid netip.Addr, rs retainedSID) bool {
+	if r.resolver == nil {
+		return false
+	}
+	ifindex, _, err := r.resolver.Resolve(rs.vrf)
+	if err == nil && ifindex == rs.ifindex {
+		return true
+	}
+	r.logger.Warn("graceful restart: the VRF a service SID of the earlier run was minted for no longer has the device it decaps into; removing the SID now",
+		zap.String("sid", sid.String()), zap.String("vrf", rs.vrf),
+		zap.Uint32("entry_ifindex", rs.ifindex), zap.Uint32("vrf_ifindex", ifindex), zap.Error(err))
+	return false
+}
+
+// removeNow deletes sid's entry and releases its function unless another
+// entry at the address still uses it. It reports whether the entry is gone.
+func (r *RetainedSIDs) removeNow(sid netip.Addr) bool {
+	if !r.delete(sid) {
+		return false
+	}
+	if sharing, err := entriesByAddress(r.inv); err == nil && !othersAt(sharing[sid], sid.String()+"/128") {
+		r.locators.ReleaseSID(sid)
+	}
+	return true
 }
 
 // exporterSID returns the SID of prefix when its entry is the exporter's: a
@@ -168,20 +233,22 @@ func (r *RetainedSIDs) reserve(inv sidInventory, sid netip.Addr, entry *bpf.SidF
 	return retainedSID{locator: loc.Name, action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux)}, nil
 }
 
-// adopt hands a kept SID that decaps into ifindex with action, from
-// locatorName, to the caller, which owns it from now on like one it minted.
-func (r *RetainedSIDs) adopt(locatorName string, ifindex uint32, action uint8) (netip.Addr, bool) {
-	if r == nil {
+// adopt hands a kept SID minted for vrf, that decaps into ifindex with
+// action, from locatorName, to the caller, which owns it from now on like
+// one it minted.
+func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uint8) (netip.Addr, bool) {
+	if r == nil || vrf == "" {
 		return netip.Addr{}, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for sid, k := range r.kept {
-		if k.locator == locatorName && k.ifindex == ifindex && k.action == action {
+		if k.vrf == vrf && k.locator == locatorName && k.ifindex == ifindex && k.action == action {
 			delete(r.kept, sid)
 			r.adopted[sid] = k
 			r.logger.Info("graceful restart: service SID of the earlier run kept",
-				zap.String("sid", sid.String()), zap.Uint32("vrf_ifindex", ifindex), zap.Uint8("action", action))
+				zap.String("sid", sid.String()), zap.String("vrf", vrf),
+				zap.Uint32("vrf_ifindex", ifindex), zap.Uint8("action", action))
 			return sid, true
 		}
 	}
@@ -233,6 +300,7 @@ func (r *RetainedSIDs) Sweep() int {
 		if !r.delete(sid) {
 			continue
 		}
+		r.records.drop(sid)
 		n++
 		// Another entry at the address (a shorter prefix) still uses the
 		// function.

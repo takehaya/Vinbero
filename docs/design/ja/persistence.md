@@ -18,7 +18,7 @@
 | L2 headend の回線 (`hl2 create`) と ESI | `state.json` | VRF table を閉じるかの判断と XDP attach より前に復元 ([L2 headend の回線](#l2-headend-の回線)) |
 | Ethernet Segment (`es create`、`es df-set` / `df-clear`) | `state.json` | 回線より前、XDP attach より前に復元 ([Ethernet Segment](#ethernet-segment)) |
 | cplane plugin の module、SID 名と割り当て | cplane store (有効時) | locator 登録より前に予約を復元。再宣言が pin した entry と同じなら entry を残して grant だけ書き、違えば作り直す |
-| auto-advertise の service SID (End.DT4 / DT6 / DT46、End.DT2U / DT2M) と広告 | binding と locator から作り直す | 起動時に exporter が割り当て直す。値は再起動の前と同じとは限らない ([locator](#locator))。`graceful_restart` では、End.DT4 / DT6 は前回の SID を VRF ごとに引き継ぐ ([graceful restart](#graceful-restart)) |
+| auto-advertise の service SID (End.DT4 / DT6 / DT46、End.DT2U / DT2M) と広告 | binding と locator から作り直す | 起動時に exporter が割り当て直す。値は再起動の前と同じとは限らない ([locator](#locator))。`graceful_restart` では、End.DT4 / DT6 は前回の SID を、同じ VRF にだけ引き継ぐ ([auto-advertise の service SID](#auto-advertise-の-service-sid)) |
 | SID function / aux (`sid create`)、SID owner | `pin_maps` | `locator_ref` で割り当てた SID は、locator の割り当て状態 (使用中の function) が戻らない ([locator](#locator)) |
 | Headend v4 / v6 (`hv4` / `hv6 create`) | `pin_maps` | BGP を有効にした起動では、BGP の applier が書いた entry を全 VRF から消す ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。`graceful_restart` では VPN の entry を残し、経路を受け直さなかった分だけを後で消す ([graceful restart](#graceful-restart)) |
 | BD peer / VLAN table / 静的 FDB (`peer`、`vt`、`fdb create`) | `pin_maps` | FDB は学習でも埋まる。BGP を有効にした起動では、BGP の applier が書いた EVPN の FDB と peer を消す。peer の index の範囲に合わない entry が残っていれば起動を拒否する ([BD peer の index](#bd-peer-の-index)) |
@@ -34,7 +34,7 @@ API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、lo
 
 ## 永続化層: `state.json`
 
-`state.json` に永続化するのは **Network Resource (Bridge / VRF)、実行時に attach した device、VRF オブジェクトの vrf_id と実行時に足した AC、API で作った VRF の BGP binding、L2 headend の回線、locator、Ethernet Segment、VRF の ingress policy** です。保存先は `settings.state_path` (デフォルト `/var/lib/vinbero/state.json`)。
+`state.json` に永続化するのは **Network Resource (Bridge / VRF)、実行時に attach した device、VRF オブジェクトの vrf_id と実行時に足した AC、API で作った VRF の BGP binding、L2 headend の回線、locator、Ethernet Segment、VRF の ingress policy、auto-advertise の service SID を作った VRF の名前** です。保存先は `settings.state_path` (デフォルト `/var/lib/vinbero/state.json`)。
 
 control-plane plugin の module と登録内容は別の [cplane store](cplane-plugin.md)
 に保存されます。store 有効時は `local-sids/state.json` に local SID の名前と address、
@@ -261,6 +261,28 @@ RPC は、data plane と state.json の両方を書けたときだけ成功を�
 
 locator、Ethernet Segment、policy の保存も、binding と同じく、state.json の rename が済んだ後に directory の fsync だけが失敗した場合は、エラーを返しても file が新しい内容を持つことがあります。次に state.json を書いたときに、メモリの内容にそろいます。
 
+### auto-advertise の service SID
+
+auto-advertise の exporter が作った End.DT4 / End.DT6 の SID は、その SID を作った VRF の名前とともに `service_sids` に SID の順で保存します。SID を作ると記録を足し、SID を消すと記録も消します。graceful restart で、この SID を引き継ぐ VRF を決めるための記録です。pin した entry が持つのは VRF の device の ifindex だけで、再起動の間に VRF を消して別の VRF を作ると、別の VRF の device が同じ ifindex になることがあるためです。
+
+```json
+"service_sids": [
+  {"sid": "fd00:1:1:10::", "vrf": "vrf-a", "behavior": "End.DT4"},
+  {"sid": "fd00:1:1:11::", "vrf": "vrf-a", "behavior": "End.DT6"}
+]
+```
+
+VRF が前回の SID を引き継ぐのは、同じ VRF のときだけです。記録の VRF の名前と behavior が一致し、その VRF の device の ifindex が entry の ifindex と一致することが条件です。
+
+- 起動時に、記録の VRF が無いか、その VRF の device が entry と別の ifindex になっていれば、その SID をすぐに消します。その ifindex の device は、別の VRF のものか、どの VRF のものでもないためです。相手の stale の経路がその SID に送る packet は、別の VRF に decap されずに落ちます。log に `graceful restart: the VRF a service SID of the earlier run was minted for no longer has the device it decaps into; removing the SID now` を SID ごとに 1 行出します。消せなかった SID は掃除まで残しますが、どの VRF も引き継ぎません
+- `service_sids` を持たない state.json から起動したときや、記録を書けないまま daemon が止まったときは、SID に記録がありません。記録の無い SID は、どの VRF も引き継ぎません。VRF は新しい SID を作って広告し、前回の SID は掃除まで前回の device に decap し続けて、掃除で消えます。相手は新しい SID の経路で前回の経路を置き換えるので、転送は続きます。log に `graceful restart: no record names the VRF of a service SID of the earlier run` を SID ごとに 1 行出します
+- 記録の書き込みに失敗しても、SID の作成と削除はそのまま進みます。warning を出し、記録の変更はメモリに残して、次に state.json を書くときに書きます。その前に daemon が止まると、作った SID の記録は無く、消した SID の記録は残ります。残った記録の SID を別の VRF 用に作り直していても、記録の VRF が引き継ぐのは、その VRF の device が entry の ifindex のときだけです
+- `graceful_restart` を使わない起動では、前回の SID を起動時に消すので、記録もすべて消します
+- この版が知らない field を持つ記録は起動を拒否します。SID、VRF、behavior を解釈できない記録は warning を出して読み飛ばし、その SID はどの VRF も引き継ぎません
+- この field を知らない版の vinberod は、field を読まずに起動し、次に state.json を書くときに消します
+
+daemon が止まっている間は、前回の program が前回の entry で転送を続けます。その間に別の VRF が同じ ifindex で作られると、起動して SID を消すまでは、その SID あての packet はその VRF に decap されます。
+
 ### 1 つの host で複数の vinberod
 
 1 つの host で複数の vinberod を動かすときは、`settings.state_path` をそれぞれ別にします。`settings.pin_maps.path` も別にします。`pin_maps` を無効にしていても、起動時にこの path の下の `links/` に残った link を外すためです (`graceful_restart` が無効のとき)。同じ file を共有すると、ほかの daemon の回線を自分の interface と照合して消し、ほかの daemon の locator、Ethernet Segment、policy を自分のものとして戻します (examples は daemon ごとに別の file を使います)。
@@ -465,7 +487,7 @@ downgrade (flag の無い build に戻す) では、古い build がこの flag 
 
 - **data plane**: XDP / TC の link を pin するので、停止 (crash を含む) の後も program は attach したまま、前回の map で転送を続けます。次の daemon が link を引き継ぎ、起動を終えてから自分の program に差し替えます ([XDP program の attach](#xdp-program-の-attach))。
 - **停止**: auto-advertise の経路を withdraw せず、End.DT4 / DT6 の SID も消しません。BGP の kernel の経路 (`ipv6_unicast`) も消しません。session は NOTIFICATION を送らずに閉じるので、相手は経路を stale として保ちます。crash (SIGKILL) でも TCP が閉じるだけなので、相手は同じように保ちます。
-- **起動**: 前回の BGP applier が書いた VPN の trigger と ECMP group、BGP の kernel の経路を消さずに残し、「前回の状態」として覚えます。auto-advertise は、前回の End.DT4 / DT6 の SID のうち、VRF の device と behavior が同じものを引き継ぎます。新しく割り当てると、相手の stale の経路が指す SID が別の VRF に decap されうるためです。前回の SID の function は、locator の登録の直後に予約するので、plugin などに割り当てられることはありません。locator が無くなった SID は予約できず、引き継ぎもしませんが、掃除で消します。起動が途中で失敗したときは、withdraw も SID の削除もしません (次の起動が引き継ぐか消します)。
+- **起動**: 前回の BGP applier が書いた VPN の trigger と ECMP group、BGP の kernel の経路を消さずに残し、「前回の状態」として覚えます。auto-advertise は、前回の End.DT4 / DT6 の SID のうち、記録の VRF の名前、device、behavior が同じものを引き継ぎます ([auto-advertise の service SID](#auto-advertise-の-service-sid))。新しく割り当てると、相手の stale の経路が指す SID が別の VRF に decap されうるためです。前回の SID の function は、locator の登録の直後に予約するので、plugin などに割り当てられることはありません。locator が無くなった SID は予約できず、引き継ぎもしませんが、掃除で消します。起動が途中で失敗したときは、withdraw も SID の削除もしません (次の起動が引き継ぐか消します)。
 - **前回の状態の掃除**: config の全 neighbor から、`vpnv4` / `vpnv6` / `ipv6_unicast` のうちその neighbor に設定した family の End-of-RIB が届くか、起動が終わってから (neighbor を足し、auto-advertise が SID を引き継いだ後から) `restart_time_sec` が過ぎると、前回の状態のうち、この起動で経路を受け直さなかったものを消します。trigger を先に、ECMP group を後に消し、どの VRF も引き継がなかった SID も消します (`auto_advertise` を無効にして再起動した場合も同じです)。log に `graceful restart: removed the forwarding state of the earlier run` を 1 行出し、`after` が起動 (BGP の起動) からの時間です。
 - **前回の状態があったか**: pin dir に前回の map が残っていたときだけ、相手に「転送の状態を保った」と伝えます (Capability の Restart State bit と Forwarding State bit)。host の再起動の後など、pin dir が空のときは伝えません。
 
