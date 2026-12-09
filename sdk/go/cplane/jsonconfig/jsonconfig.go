@@ -98,50 +98,69 @@ func checkKeys(data []byte, target reflect.Type) error {
 		if err != nil {
 			return fmt.Errorf("configuration: %w", err)
 		}
-		top := &stack[len(stack)-1]
-		if top.object && top.wantKey {
-			if token == json.Delim('}') {
-				stack = valueDone(stack[:len(stack)-1])
-				continue
-			}
-			key, _ := token.(string)
-			path := join(top.path, key)
-			if top.keys[key] {
-				return fmt.Errorf("configuration: duplicate key %q", path)
-			}
-			top.keys[key] = true
-			top.key, top.value = key, nil
-			if top.typ != nil {
-				field, ok := fieldType(top.typ, key)
-				if !ok {
-					return fmt.Errorf("configuration: unknown key %q", path)
-				}
-				top.value = field
-			}
-			top.wantKey = false
-			continue
+		if top := &stack[len(stack)-1]; top.object && top.wantKey {
+			stack, err = scanKey(stack, token)
+		} else {
+			stack, err = scanValue(stack, token)
 		}
-		valueType, path := top.typ, top.path+"[]"
-		if top.object {
-			valueType, path = top.value, join(top.path, top.key)
-		}
-		switch token {
-		case nil:
-			return errors.New("configuration: null values are not supported")
-		case json.Delim('{'):
-			stack = append(stack, frame{object: true, wantKey: true, keys: map[string]bool{}, typ: structType(valueType), path: path})
-		case json.Delim('['):
-			stack = append(stack, frame{typ: elemType(valueType), path: path})
-		case json.Delim(']'):
-			stack = valueDone(stack[:len(stack)-1])
-		default:
-			stack = valueDone(stack)
+		if err != nil {
+			return err
 		}
 	}
 	if _, err := tokens.Token(); err != io.EOF {
 		return errors.New("configuration: expected one JSON object")
 	}
 	return nil
+}
+
+// scanKey consumes token in key position. A closing brace ends the object;
+// otherwise token is the key, which must be new and, when top.typ is not nil,
+// name a field of top.typ. It returns the stack with the closed frame removed.
+func scanKey(stack []frame, token json.Token) ([]frame, error) {
+	top := &stack[len(stack)-1]
+	if token == json.Delim('}') {
+		return valueDone(stack[:len(stack)-1]), nil
+	}
+	key, _ := token.(string)
+	path := join(top.path, key)
+	if top.keys[key] {
+		return nil, fmt.Errorf("configuration: duplicate key %q", path)
+	}
+	top.keys[key] = true
+	top.key, top.value = key, nil
+	if top.typ != nil {
+		field, ok := fieldType(top.typ, key)
+		if !ok {
+			return nil, fmt.Errorf("configuration: unknown key %q", path)
+		}
+		top.value = field
+	}
+	top.wantKey = false
+	return stack, nil
+}
+
+// scanValue consumes token in value position, after the key (in an object) or
+// element (in an array) that owns it. It returns the stack with the frame for
+// a nested object or array pushed, or the owning frame marked value-done for a
+// scalar or closing bracket.
+func scanValue(stack []frame, token json.Token) ([]frame, error) {
+	top := &stack[len(stack)-1]
+	valueType, path := top.typ, top.path+"[]"
+	if top.object {
+		valueType, path = top.value, join(top.path, top.key)
+	}
+	switch token {
+	case nil:
+		return nil, errors.New("configuration: null values are not supported")
+	case json.Delim('{'):
+		return append(stack, frame{object: true, wantKey: true, keys: map[string]bool{}, typ: structType(valueType), path: path}), nil
+	case json.Delim('['):
+		return append(stack, frame{typ: elemType(valueType), path: path}), nil
+	case json.Delim(']'):
+		return valueDone(stack[:len(stack)-1]), nil
+	default:
+		return valueDone(stack), nil
+	}
 }
 
 // valueDone records that the innermost object's pending value is complete.
