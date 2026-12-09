@@ -54,6 +54,11 @@ type ResourceManager struct {
 	openFailed map[uint32]bool
 }
 
+// StatePath is the state file this manager reads and writes.
+func (m *ResourceManager) StatePath() string {
+	return m.statePath
+}
+
 func NewResourceManager(statePath string, logger *zap.Logger) (*ResourceManager, error) {
 	state, err := loadState(statePath)
 	if err != nil {

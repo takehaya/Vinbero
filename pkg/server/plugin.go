@@ -75,6 +75,16 @@ type PluginServer struct {
 	mu       sync.RWMutex
 	registry map[pluginSlotKey]*pluginEntry
 
+	// records keeps each registration so the daemon loads it again after a
+	// restart (RestoreRecorded). Nil keeps nothing.
+	records *pluginRecords
+	// slotMu serializes what changes a slot's program together with its
+	// record (register, unregister, the start's reload), so two RPCs on one
+	// slot cannot leave a record that disagrees with the slot.
+	slotMu sync.Mutex
+	// loadFn is load; tests replace it to fail or to stand in for the kernel.
+	loadFn func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error
+
 	// cplane runs the control-plane (WebAssembly) plugins. Nil when the
 	// daemon was built without them, in which case those RPCs answer
 	// Unimplemented rather than pretending to work.
@@ -82,17 +92,65 @@ type PluginServer struct {
 }
 
 func NewPluginServer(mapOps *bpf.MapOperations, bpfConstants map[string]any, roEnforce bpf.ROEnforceMode, logger *zap.Logger) *PluginServer {
-	return &PluginServer{
+	s := &PluginServer{
 		mapOps:       mapOps,
 		bpfConstants: bpfConstants,
 		roEnforce:    roEnforce,
 		logger:       logger,
 		registry:     make(map[pluginSlotKey]*pluginEntry),
 	}
+	s.loadFn = s.load
+	return s
 }
 
 // SnapshotNames returns slot -> program name for plugins currently
 // registered under the given map type. Used by StatsServer for labeling.
+// SetRecordDir makes PluginRegister record each registration in dir, one
+// file per slot, and PluginUnregister remove it. Call it before the
+// handlers are served.
+func (s *PluginServer) SetRecordDir(dir string) {
+	s.records = &pluginRecords{dir: dir}
+}
+
+// RestoreRecorded loads every recorded registration into its slot again,
+// through the same path as PluginRegister, and returns how many it loaded.
+// The daemon runs it at start, before the control-plane plugins are
+// restored and before a graceful restart takes the links over: the PROG_ARRAY
+// slots of a new load start empty, and a SID dispatching to an empty slot
+// drops its packets. A record that cannot be read, or whose program cannot
+// be loaded, is logged and its slot stays empty; the record is kept, so a
+// later start tries again, and an unregister of the slot removes it.
+func (s *PluginServer) RestoreRecorded() int {
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
+	records, errs := s.records.list()
+	for _, err := range errs {
+		s.logger.Warn("an XDP plugin record could not be read; its slot stays empty", zap.Error(err))
+	}
+	loaded := 0
+	for _, rec := range records {
+		fields := []zap.Field{zap.String("map_type", rec.MapType), zap.Uint32("slot", rec.Slot),
+			zap.String("program", rec.Program), zap.String("sha256", rec.SHA256)}
+		if !rec.Complete {
+			// The registration did not finish (an error or a stop
+			// part-way): the slot may never have held this program, so it
+			// is not loaded. The record stays until an unregister removes
+			// it or a registration replaces it.
+			s.logger.Error("an XDP plugin registration did not complete before the daemon stopped; its slot stays empty until it is registered again",
+				fields...)
+			continue
+		}
+		if err := s.register(rec.request()); err != nil {
+			s.logger.Warn("could not load a recorded XDP plugin again; its slot stays empty",
+				append(fields, zap.Error(err))...)
+			continue
+		}
+		s.logger.Info("loaded a recorded XDP plugin again", fields...)
+		loaded++
+	}
+	return loaded
+}
+
 func (s *PluginServer) SnapshotNames(mapType string) map[uint32]string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -289,6 +347,75 @@ func (s *PluginServer) PluginRegister(
 	req *connect.Request[v1.PluginRegisterRequest],
 ) (*connect.Response[v1.PluginRegisterResponse], error) {
 	msg := req.Msg
+	// Everything that needs no kernel is checked before a record is
+	// written: a request refused here leaves the slot and its record as
+	// they were. The slot is checked before the record path is built from it.
+	if err := bpf.ValidatePluginSlot(msg.MapType, msg.Index); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to register plugin: %w", err))
+	}
+	spec, err := s.prepare(msg)
+	if err != nil {
+		return nil, err
+	}
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
+	if err := s.registerRecorded(msg, spec); err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&v1.PluginRegisterResponse{}), nil
+}
+
+// registerRecorded puts msg's program into its slot with the record kept in
+// step, so that the next start loads exactly what the slot holds when this
+// returns, or loads nothing into the slot and says so (RestoreRecorded
+// skips an incomplete record). The record is written incomplete before the
+// slot changes and completed after; a failure in between writes the slot's
+// previous record back. The caller holds slotMu.
+func (s *PluginServer) registerRecorded(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
+	previous, err := s.records.peek(msg.MapType, msg.Index)
+	if err != nil {
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("read the slot's record: %w", err))
+	}
+	rollback := func() {
+		if rerr := s.records.restore(msg.MapType, msg.Index, previous); rerr != nil {
+			s.logger.Error("could not put back the record of a slot whose registration failed; "+
+				"the next start leaves the slot empty",
+				zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index), zap.Error(rerr))
+		}
+	}
+	if err := s.records.save(msg, false); err != nil {
+		rollback()
+		return connect.NewError(connect.CodeInternal, fmt.Errorf(
+			"record the plugin, so that a restart loads it again: %w", err))
+	}
+	if err := s.loadFn(msg, spec); err != nil {
+		rollback()
+		return err
+	}
+	if err := s.records.save(msg, true); err != nil {
+		s.logger.Error("a plugin is registered but its record could not be completed; the next start leaves its slot empty",
+			zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index), zap.Error(err))
+		return connect.NewError(connect.CodeInternal, fmt.Errorf(
+			"plugin registered, but its record could not be completed, so its slot is empty after a restart: %w", err))
+	}
+	return nil
+}
+
+// register loads msg's program and puts it into its PROG_ARRAY slot. It is
+// the path both PluginRegister and RestoreRecorded take, so a recorded
+// plugin is validated, linked to the shared maps and given the daemon's
+// constants exactly as a registration over RPC is.
+func (s *PluginServer) register(msg *v1.PluginRegisterRequest) error {
+	spec, err := s.prepare(msg)
+	if err != nil {
+		return err
+	}
+	return s.loadFn(msg, spec)
+}
+
+// prepare checks msg and builds its collection spec without the kernel:
+// request fields, ELF parse, plugin validation and the daemon's constants.
+func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionSpec, error) {
 
 	if err := validatePluginRegisterRequest(msg); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
@@ -325,6 +452,12 @@ func (s *PluginServer) PluginRegister(
 		}
 	}
 
+	return spec, nil
+}
+
+// load links spec to the shared maps, loads it and puts the program into
+// its slot. It is the only step that changes the slot.
+func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
 	replacements, usedRO, usedRW, ownedMaps := s.buildPluginMapReplacements(spec, msg)
 
 	// Load the collection with shared map references from vinbero.
@@ -334,7 +467,7 @@ func (s *PluginServer) PluginRegister(
 		MapReplacements: replacements,
 	})
 	if err != nil {
-		return nil, pluginLoadError(err)
+		return pluginLoadError(err)
 	}
 	// Close the collection when done. The PROG_ARRAY map holds a kernel
 	// reference to the program, so closing the userspace FD is safe.
@@ -342,11 +475,11 @@ func (s *PluginServer) PluginRegister(
 
 	prog, ok := coll.Programs[msg.Program]
 	if !ok {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("program %q disappeared after load", msg.Program))
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("program %q disappeared after load", msg.Program))
 	}
 
 	if err := s.mapOps.RegisterPlugin(msg.MapType, msg.Index, prog.FD()); err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to register plugin: %w", err))
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to register plugin: %w", err))
 	}
 
 	// Capture the plugin's aux struct type, if it declared one via
@@ -373,7 +506,7 @@ func (s *PluginServer) PluginRegister(
 	}
 	s.mu.Unlock()
 
-	return connect.NewResponse(&v1.PluginRegisterResponse{}), nil
+	return nil
 }
 
 func (s *PluginServer) PluginUnregister(
@@ -382,7 +515,28 @@ func (s *PluginServer) PluginUnregister(
 ) (*connect.Response[v1.PluginUnregisterResponse], error) {
 	msg := req.Msg
 
+	// The record goes first: a record left behind by a failed removal would
+	// bring the program back at the next start. If the program then cannot
+	// be removed, the record is put back -- unless the slot was already
+	// empty (a recorded program the start could not load), so that an
+	// unregister is how such a record is dropped.
+	// The slot is checked before the record path is built from it.
+	if err := bpf.ValidatePluginSlot(msg.MapType, msg.Index); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to unregister plugin: %w", err))
+	}
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
+	record, err := s.records.take(msg.MapType, msg.Index)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("remove the plugin's record: %w", err))
+	}
 	if err := s.mapOps.UnregisterPlugin(msg.MapType, msg.Index); err != nil {
+		if !errors.Is(err, ebpf.ErrKeyNotExist) {
+			if perr := s.records.put(msg.MapType, msg.Index, record); perr != nil {
+				s.logger.Error("could not put back the record of a plugin whose removal failed",
+					zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index), zap.Error(perr))
+			}
+		}
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to unregister plugin: %w", err))
 	}
 
