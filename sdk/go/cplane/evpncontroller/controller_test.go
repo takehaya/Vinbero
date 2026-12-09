@@ -2,6 +2,7 @@ package evpncontroller
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -304,5 +305,120 @@ func TestRemoteConflictUsesOnlyUnambiguousMACs(t *testing.T) {
 	got := latest(t, r, 1).EVPN[0]
 	if got.MAC != "02:00:00:00:00:02" || !reflect.DeepEqual(got.Segments, []string{"fd00:2::2"}) {
 		t.Fatalf("a removed MAC conflict affected a valid peer: %+v", got)
+	}
+}
+
+type logRecorder struct{ entries []string }
+
+func (l *logRecorder) log(_ cplane.LogLevel, message string) { l.entries = append(l.entries, message) }
+
+func newLoggedController(t *testing.T, r *recorder, logs *logRecorder) *Controller {
+	t.Helper()
+	c, err := New(config(), r, logs.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestReconcileWarnsAmbiguousMACOnceAndKeepsCoalescedMAC(t *testing.T) {
+	r := &recorder{}
+	logs := &logRecorder{}
+	c := newLoggedController(t, r, logs)
+	c.Update(replay(
+		fixture(t, true, 8, "2001:db8::1", "fd00:3::1", 0),
+		fixture(t, true, 20, "2001:db8::2", "fd00:3::2", 0),
+		fixture(t, true, 21, "2001:db8::3", "fd00:3::3", 0),
+		fixtureMAC(t, false, 7, "2001:db8::1", "fd00:2::1", 0, "02:00:00:00:00:01"),
+		fixtureMAC(t, false, 9, "2001:db8::1", "fd00:2::2", 0, "02:00:00:00:00:01"),
+		fixtureMAC(t, false, 10, "2001:db8::2", "fd00:2::3", 0, "02:00:00:00:00:02"),
+		fixtureMAC(t, false, 11, "2001:db8::2", "fd00:2::3", 0, "02:00:00:00:00:02"),
+		fixtureMAC(t, false, 12, "2001:db8::2", "fd00:2::4", 0, "02:00:00:00:00:03"),
+		fixtureMAC(t, false, 13, "2001:db8::3", "fd00:2::5", 0, "02:00:00:00:00:04"),
+	))
+	set := latest(t, r, 1)
+	if set.EVPN[0].MAC != "02:00:00:00:00:04" || set.EVPN[0].RemoteSrc != "2001:db8::3" {
+		t.Fatalf("wrong survivor: %+v", set.EVPN)
+	}
+	want := []string{
+		"ambiguous MAC: 02:00:00:00:00:01",
+		"ambiguous remote peer: 2001:db8::2",
+		"ambiguous remote peer: 2001:db8::2",
+		fmt.Sprintf("revision %d observe_only=false static_macs=1", set.Revision),
+	}
+	if !reflect.DeepEqual(logs.entries, want) {
+		t.Fatalf("logs %q want %q", logs.entries, want)
+	}
+}
+
+func TestReconcileWarnsInvalidStaticMAC(t *testing.T) {
+	r := &recorder{}
+	logs := &logRecorder{}
+	c := newLoggedController(t, r, logs)
+	c.Update(replay(
+		fixture(t, true, 8, "2001:db8::1", "fd00:3::1", 0),
+		fixtureMAC(t, false, 7, "2001:db8::1", "fd00:2::1", 0, "01:00:00:00:00:01"),
+	))
+	set := latest(t, r, 0)
+	if set.EVPN != nil {
+		t.Fatalf("invalid MAC produced a composition: %+v", set.EVPN)
+	}
+	want := []string{
+		"MAC: unicast MAC, zero ESI and zero Ethernet tag required",
+		fmt.Sprintf("revision %d observe_only=false static_macs=0", set.Revision),
+	}
+	if !reflect.DeepEqual(logs.entries, want) {
+		t.Fatalf("logs %q want %q", logs.entries, want)
+	}
+}
+
+func TestReconcileEmptyShape(t *testing.T) {
+	noPairs := &recorder{}
+	newLoggedController(t, noPairs, &logRecorder{}).Update(replay(fixture(t, false, 7, "2001:db8::1", "fd00:2::1", 0)))
+	if noPairs.sets[0].EVPN != nil {
+		t.Fatalf("no pairs produced a non-nil slice: %#v", noPairs.sets[0].EVPN)
+	}
+	filtered := &recorder{}
+	newLoggedController(t, filtered, &logRecorder{}).Update(replay(
+		fixture(t, true, 8, "2001:db8::1", "fd00:3::1", 0),
+		fixtureMAC(t, false, 7, "2001:db8::1", "fd00:2::1", 0, "02:00:00:00:00:01"),
+		fixtureMAC(t, false, 9, "2001:db8::1", "fd00:2::2", 0, "02:00:00:00:00:01"),
+	))
+	if filtered.sets[0].EVPN == nil || len(filtered.sets[0].EVPN) != 0 {
+		t.Fatalf("filtered set is %#v", filtered.sets[0].EVPN)
+	}
+}
+
+func TestReconcileApplyFailureRetriesWithLogs(t *testing.T) {
+	r := &recorder{fail: true}
+	logs := &logRecorder{}
+	c := newLoggedController(t, r, logs)
+	c.Update(replay(fixtures(t)...))
+	if len(r.sets) != 1 {
+		t.Fatalf("apply attempts %d", len(r.sets))
+	}
+	first := r.sets[0]
+	wantFail := fmt.Sprintf("revision %d apply failed: injected failure", first.Revision)
+	if !reflect.DeepEqual(logs.entries, []string{wantFail}) {
+		t.Fatalf("logs %q", logs.entries)
+	}
+	c.Tick(1)
+	if len(r.sets) != 2 {
+		t.Fatalf("failed revision was not retried: %d", len(r.sets))
+	}
+	r.fail = false
+	c.Tick(2)
+	last := latest(t, r, 1)
+	if last.Revision != first.Revision {
+		t.Fatalf("revision advanced on failure: %d", last.Revision)
+	}
+	want := []string{wantFail, wantFail, fmt.Sprintf("revision %d observe_only=false static_macs=1", last.Revision)}
+	if !reflect.DeepEqual(logs.entries, want) {
+		t.Fatalf("logs %q want %q", logs.entries, want)
+	}
+	count := len(r.sets)
+	c.Tick(3)
+	if len(r.sets) != count {
+		t.Fatal("retried a handled revision")
 	}
 }
