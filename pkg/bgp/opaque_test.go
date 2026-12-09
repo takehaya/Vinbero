@@ -456,31 +456,73 @@ func TestOpaqueFamilyRegistry(t *testing.T) {
 	}
 }
 
+// RegisteredOpaqueFamilies promises the families "sorted by name", and only
+// that: names are unique, so no other field is a sort key.
+//
+// The registry is a map, and Go starts every iteration over it at a random
+// slot, so the order the function collects entries in changes from call to
+// call and can happen to be sorted already. A missing or broken sort then
+// passes one read by chance (with three entries in one 8-slot map group,
+// one read in eight). Hence sixteen entries, which takes the map past one
+// group and the sort past its insertion-sort cutoff, inserted in an order
+// that is neither sorted nor reverse-sorted, with AFI/SAFI ascending in
+// reverse name order and fixed_len scrambled, read 32 times.
 func TestRegisteredOpaqueFamiliesSortedByName(t *testing.T) {
-	names := []bgp.Family{"test_sorted_c", "test_sorted_a", "test_sorted_b"}
-	want := map[bgp.Family]bgp.OpaqueFamilySpec{}
-	for i, n := range names {
-		spec := bgp.OpaqueFamilySpec{Name: n, AFI: 65003, SAFI: uint8(i + 1), FixedLen: 4 + i}
-		registerForTest(t, spec)
-		want[n] = spec
+	// Byte-wise order, which is what ordering Go strings by name gives:
+	// digits, then upper case, then '_', then lower case; a prefix sorts
+	// before its extensions.
+	byName := []bgp.Family{
+		"test_order_0", "test_order_9", "test_order_A", "test_order_Z",
+		"test_order__", "test_order_a", "test_order_a0", "test_order_a_",
+		"test_order_aa", "test_order_ab", "test_order_b", "test_order_ba",
+		"test_order_m", "test_order_y", "test_order_z", "test_order_zz",
 	}
-	all := bgp.RegisteredOpaqueFamilies()
-	if !slices.IsSortedFunc(all, func(a, b bgp.OpaqueFamilySpec) int { return strings.Compare(string(a.Name), string(b.Name)) }) {
-		t.Errorf("RegisteredOpaqueFamilies not sorted by name: %+v", all)
+	if !slices.IsSorted(byName) {
+		t.Fatal("expected order is not byte-wise sorted")
 	}
-	var got []bgp.Family
-	for _, s := range all {
-		if !strings.HasPrefix(string(s.Name), "test_sorted_") {
-			continue
+	insertion := []int{9, 2, 14, 0, 11, 5, 15, 7, 3, 12, 1, 8, 13, 6, 10, 4}
+	if slices.IsSorted(insertion) || slices.IsSortedFunc(insertion, func(a, b int) int { return b - a }) {
+		t.Fatal("insertion order must be neither sorted nor reverse-sorted")
+	}
+
+	want := make([]bgp.OpaqueFamilySpec, len(byName))
+	for rank, name := range byName {
+		rev := len(byName) - 1 - rank
+		want[rank] = bgp.OpaqueFamilySpec{
+			Name:     name,
+			AFI:      uint16(65010 + rev/4),
+			SAFI:     uint8(1 + rev),
+			FixedLen: 4 + (rank*5)%len(byName),
 		}
-		got = append(got, s.Name)
-		if s != want[s.Name] {
-			t.Errorf("listed spec %+v, registered %+v", s, want[s.Name])
+	}
+	for _, rank := range insertion {
+		registerForTest(t, want[rank])
+	}
+
+	byNameCmp := func(a, b bgp.OpaqueFamilySpec) int { return strings.Compare(string(a.Name), string(b.Name)) }
+	for read := range 32 {
+		all := bgp.RegisteredOpaqueFamilies()
+		if !slices.IsSortedFunc(all, byNameCmp) {
+			t.Fatalf("read %d: RegisteredOpaqueFamilies not sorted by name: %v", read, familyNames(all))
+		}
+		var got []bgp.OpaqueFamilySpec
+		for _, s := range all {
+			if strings.HasPrefix(string(s.Name), "test_order_") {
+				got = append(got, s)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("read %d: listed %v, want %v", read, familyNames(got), familyNames(want))
 		}
 	}
-	if !slices.Equal(got, []bgp.Family{"test_sorted_a", "test_sorted_b", "test_sorted_c"}) {
-		t.Errorf("listed %v, want a, b, c in order", got)
+}
+
+func familyNames(specs []bgp.OpaqueFamilySpec) []bgp.Family {
+	names := make([]bgp.Family, len(specs))
+	for i, s := range specs {
+		names[i] = s.Name
 	}
+	return names
 }
 
 // The registry is process-wide and written while plugins load. When several
