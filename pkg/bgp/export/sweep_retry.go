@@ -19,14 +19,16 @@ const (
 // none pending or Stop is called. A SID still pending at Stop is the next
 // run's: it is still in the pinned map, and that run's start finds it.
 type SweepRetrier struct {
-	mu      sync.Mutex
-	sweep   func() (removed, pending int)
-	logger  *zap.Logger
-	first   time.Duration
-	max     time.Duration
-	delay   time.Duration
-	timer   *time.Timer
-	stopped bool
+	// inflight counts the retry running now; Stop waits for it.
+	inflight sync.WaitGroup
+	mu       sync.Mutex
+	sweep    func() (removed, pending int)
+	logger   *zap.Logger
+	first    time.Duration
+	max      time.Duration
+	delay    time.Duration
+	timer    *time.Timer
+	stopped  bool
 }
 
 // NewSweepRetrier returns a retrier of sweep, which removes what it can and
@@ -62,6 +64,10 @@ func (s *SweepRetrier) retry() {
 		s.mu.Unlock()
 		return
 	}
+	// Added under s.mu while not stopped, so never after Stop began
+	// waiting.
+	s.inflight.Add(1)
+	defer s.inflight.Done()
 	s.mu.Unlock()
 	// The sweep runs without s.mu, so Stop never waits on a delete.
 	removed, pending := s.sweep()
@@ -79,16 +85,18 @@ func (s *SweepRetrier) retry() {
 	s.scheduleLocked(pending)
 }
 
-// Stop cancels the retries, for the daemon's shutdown.
+// Stop cancels the retries, for the daemon's shutdown, and returns once a
+// retry already running has finished: after it, no sweep touches the maps.
 func (s *SweepRetrier) Stop() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.stopped = true
 	if s.timer != nil {
 		s.timer.Stop()
 		s.timer = nil
 	}
+	s.mu.Unlock()
+	s.inflight.Wait()
 }

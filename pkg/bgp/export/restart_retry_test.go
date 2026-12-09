@@ -2,6 +2,7 @@ package export
 
 import (
 	"errors"
+	"net/netip"
 	"slices"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
 )
 
 // failingDeletes is inventorySidOps whose DeleteSidFunction fails for the
@@ -106,17 +108,49 @@ func TestSweepRetrierStop(t *testing.T) {
 	s.Stop()
 	n := calls()
 	time.Sleep(20 * time.Millisecond)
-	if calls() > n+1 { // a retry already running when Stop came may finish
-		t.Errorf("swept %d times after Stop (%d before)", calls(), n)
+	if calls() != n {
+		t.Errorf("swept %d times after Stop returned (%d before)", calls(), n)
 	}
 	s.Pending(1)
 	time.Sleep(20 * time.Millisecond)
-	if calls() > n+1 {
+	if calls() != n {
 		t.Errorf("Pending after Stop scheduled a sweep")
 	}
 	var nilRetrier *SweepRetrier
 	nilRetrier.Pending(1)
 	nilRetrier.Stop()
+}
+
+// Stop returns only once a retry already running has finished.
+func TestSweepRetrierStopWaitsForARunningRetry(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	s := NewSweepRetrier(func() (int, int) {
+		once.Do(func() { close(started) })
+		<-release
+		return 0, 1
+	}, zap.NewNop())
+	s.first = time.Millisecond
+	s.Pending(1)
+	<-started
+	stopped := make(chan struct{})
+	go func() { s.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while a retry was running")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after the retry finished")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.timer != nil {
+		t.Error("a retry was scheduled after Stop")
+	}
 }
 
 // Nothing pending schedules nothing.
@@ -164,5 +198,56 @@ func TestRetainedSweepPendingRewrittenIsDropped(t *testing.T) {
 	}
 	if slices.Contains(inv.deleted, "fd00:1:1:12::/128") {
 		t.Error("removed the SID another VRF holds")
+	}
+}
+
+// A pending SID that this run wrote again at its address (same action and
+// device, another aux index: its locator was force-deleted and added again,
+// and the function minted anew) is this run's now: the retry leaves it.
+func TestRetainedSweepPendingWrittenAgainIsLeft(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	ops := &failingDeletes{inventorySidOps: inv, fail: map[string]bool{"fd00:1:1:12::/128": true}}
+	r := RetainSIDs(ops, e.locators, nil, mapResolver{"vrf1": 10}, zap.NewNop())
+	r.Sweep()
+	before := inv.entries["fd00:1:1:12::/128"]
+	inv.add("fd00:1:1:12::/128", before.Action, 99, bpf.OwnerBuiltin) // same device, new aux index
+	ops.fail = nil
+	if n := r.Sweep(); n != 0 || r.Pending() != 0 {
+		t.Errorf("removed %d, pending %d; want the entry written again left alone", n, r.Pending())
+	}
+	if slices.Contains(inv.deleted, "fd00:1:1:12::/128") {
+		t.Error("removed the entry this run wrote again")
+	}
+}
+
+// A pending orphan whose function this run allocated stays pending while
+// the holder has not written the address; if the holder gives the function
+// back (its install failed), a later pass removes the earlier entry.
+func TestRetainedSweepPendingOrphanOutlivesAFailedInstall(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	inv.add("fd00:9:9:10::/128", endpointActionDT4, 10, bpf.OwnerBuiltin) // no locator: an orphan
+	ops := &failingDeletes{inventorySidOps: inv, fail: map[string]bool{"fd00:9:9:10::/128": true}}
+	r := RetainSIDs(ops, e.locators, nil, mapResolver{"vrf1": 10}, zap.NewNop())
+	r.Sweep()
+	if err := e.locators.Add(&locator.Locator{
+		Name: "LOC9", Prefix: netip.MustParsePrefix("fd00:9:9::/48"), BlockLen: 32, NodeLen: 16,
+		FunctionLen: 16, ArgumentLen: 64, Behavior: locator.BehaviorClassic,
+		FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sid, _, err := e.locators.AllocateSID("LOC9", nil)
+	if err != nil || sid != netip.MustParseAddr("fd00:9:9:10::") {
+		t.Fatalf("AllocateSID = %v, %v", sid, err)
+	}
+	ops.fail = nil
+	if n := r.Sweep(); n != 0 || r.Pending() != 1 {
+		t.Fatalf("removed %d, pending %d; want it kept pending while allocated", n, r.Pending())
+	}
+	e.locators.ReleaseSID(sid) // the holder's install failed
+	if n := r.Sweep(); n != 1 || r.Pending() != 0 {
+		t.Errorf("removed %d, pending %d; want the earlier entry removed", n, r.Pending())
 	}
 }

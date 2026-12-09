@@ -29,6 +29,10 @@ type retainedSID struct {
 	action  uint8
 	ifindex uint32
 	vrf     string
+	// auxIndex is the entry's aux index: a later write at the address,
+	// by this run, gets another one, so it tells the earlier run's entry
+	// from one written since.
+	auxIndex uint16
 }
 
 // RetainedSIDs keeps the End.DT4 and End.DT6 service SIDs an earlier run's
@@ -61,14 +65,16 @@ type RetainedSIDs struct {
 	// removes them without releasing a function.
 	kept    map[netip.Addr]retainedSID
 	adopted map[netip.Addr]retainedSID
-	orphans map[netip.Addr]struct{}
+	orphans map[netip.Addr]retainedSID
 	swept   bool
-	// pending and pendingOrphans are the kept SIDs and orphans whose
-	// delete failed at the sweep: still installed, decapsulating into
-	// their earlier device, with their functions in use. Each later Sweep
-	// tries them again.
+	// pending and pendingOrphans are the kept SIDs and orphans pending
+	// removal: the sweep has not removed them yet, they are still
+	// installed and decapsulate into their earlier device, and a kept
+	// one's function stays in use. Each Sweep tries them again; one ends
+	// when it is removed, or when its entry is gone or is no longer the
+	// earlier run's (written again since), which is then left alone.
 	pending        map[netip.Addr]retainedSID
-	pendingOrphans map[netip.Addr]struct{}
+	pendingOrphans map[netip.Addr]retainedSID
 }
 
 // RetainSIDs finds and reserves the service SIDs an earlier run's exporter
@@ -87,10 +93,10 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 		logger:   logger,
 		kept:     make(map[netip.Addr]retainedSID),
 		adopted:  make(map[netip.Addr]retainedSID),
-		orphans:  make(map[netip.Addr]struct{}),
+		orphans:  make(map[netip.Addr]retainedSID),
 
 		pending:        make(map[netip.Addr]retainedSID),
-		pendingOrphans: make(map[netip.Addr]struct{}),
+		pendingOrphans: make(map[netip.Addr]retainedSID),
 	}
 	defer func() { records.keepOnly(r.kept) }()
 	inv, ok := sidOps.(sidInventory)
@@ -126,7 +132,7 @@ func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFun
 	if err != nil {
 		r.logger.Warn("graceful restart: service SID of an earlier run cannot be taken back; it is removed at the sweep",
 			zap.String("sid", prefix), zap.Error(err))
-		r.orphans[sid] = struct{}{}
+		r.orphans[sid] = retainedSID{action: entry.Action, auxIndex: entry.AuxIndex}
 		return
 	}
 	rs.vrf = r.recordedVRF(sid, rs.action)
@@ -215,7 +221,7 @@ func (r *RetainedSIDs) serviceSIDs() (map[netip.Addr]retainedSID, error) {
 		if err != nil {
 			return nil, fmt.Errorf("aux of %s: %w", prefix, err)
 		}
-		out[p.Addr()] = retainedSID{action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux)}
+		out[p.Addr()] = retainedSID{action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux), auxIndex: entry.AuxIndex}
 	}
 	return out, nil
 }
@@ -240,7 +246,7 @@ func (r *RetainedSIDs) reserve(inv sidInventory, sid netip.Addr, entry *bpf.SidF
 	if _, _, err := r.locators.AllocateSID(loc.Name, &fn); err != nil {
 		return retainedSID{}, fmt.Errorf("reserve function %d of locator %q: %w", fn, loc.Name, err)
 	}
-	return retainedSID{locator: loc.Name, action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux)}, nil
+	return retainedSID{locator: loc.Name, action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux), auxIndex: entry.AuxIndex}, nil
 }
 
 // adopt hands a kept SID minted for vrf, that decaps into ifindex with
@@ -349,13 +355,18 @@ func (r *RetainedSIDs) sweepKeptLocked() int {
 }
 
 func (r *RetainedSIDs) sweepOrphansLocked() int {
+	current := r.currentServiceSIDs()
 	n := 0
-	for sid := range r.pendingOrphans {
-		// Its locator was registered again since, and the function
-		// allocated again: the entry is that SID's now, not the earlier
-		// run's.
-		if _, bound := r.locators.BindingOf(sid); bound {
+	for sid, o := range r.pendingOrphans {
+		if !r.stillEarlierRun(current, sid, o) {
 			delete(r.pendingOrphans, sid)
+			continue
+		}
+		// Its locator was registered again since and the function
+		// allocated: the new holder writes the address next, which ends
+		// this removal; if it gives the function back instead, a later
+		// pass removes the entry.
+		if _, bound := r.locators.BindingOf(sid); bound {
 			continue
 		}
 		if r.delete(sid) {
@@ -381,17 +392,19 @@ func (r *RetainedSIDs) currentServiceSIDs() map[netip.Addr]retainedSID {
 	return sids
 }
 
-// stillEarlierRun reports whether the kept sid's entry is still the one the
-// earlier run left: the same action into the same VRF device. Another VRF can
-// hold it by now (its locator was force-deleted and added again, and the
-// function allocated anew), or an operator removed it; the sweep then leaves
-// both the entry and the function alone. With current nil it reports true.
+// stillEarlierRun reports whether sid's entry is still the one the earlier
+// run left: the same action and aux index, and for a kept SID the same VRF
+// device (an orphan's device is not known; it is 0). Another VRF can hold it
+// by now (its locator was force-deleted and added again, and the function
+// allocated anew), or an operator removed it; the sweep then leaves both the
+// entry and the function alone, and the removal ends. With current nil it
+// reports true.
 func (r *RetainedSIDs) stillEarlierRun(current map[netip.Addr]retainedSID, sid netip.Addr, k retainedSID) bool {
 	if current == nil {
 		return true
 	}
 	cur, ok := current[sid]
-	if ok && cur.action == k.action && cur.ifindex == k.ifindex {
+	if ok && cur.action == k.action && cur.auxIndex == k.auxIndex && (k.ifindex == 0 || cur.ifindex == k.ifindex) {
 		return true
 	}
 	r.logger.Info("graceful restart: a kept service SID was changed since the boot; the sweep leaves it",
