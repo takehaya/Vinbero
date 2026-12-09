@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -264,4 +265,132 @@ func TestCreateVrfUnsavedReturnsIfindex(t *testing.T) {
 		t.Errorf("CreateVrf with the persist failing = 0, %v; want the device's ifindex", err)
 	}
 	wantUnreachable(t, 640, 1)
+}
+
+// openHeldTablesLocked removes, per table the boot wants open, every family
+// each record on the table added, and keeps in the record the families whose
+// removal failed. A table already held open is not touched again. The error
+// for a table that cannot be opened is logged on the first failure only;
+// the warning is logged when the table ends open. Unprivileged.
+func TestOpenHeldTablesLocked(t *testing.T) {
+	type del struct {
+		table  uint32
+		family string
+	}
+	var dels []del
+	failV6On600 := true
+	origDel, origList := routeDel, listTableRoutes
+	t.Cleanup(func() { routeDel, listTableRoutes = origDel, origList })
+	routeDel = func(r *netlink.Route) error {
+		family := familyIPv4
+		if r.Dst.IP.To4() == nil {
+			family = familyIPv6
+		}
+		dels = append(dels, del{uint32(r.Table), family})
+		if failV6On600 && r.Table == 600 && family == familyIPv6 {
+			return unix.EPERM
+		}
+		return nil
+	}
+	left := map[uint32]bool{}
+	listTableRoutes = func(table uint32, family int) ([]netlink.Route, error) {
+		if left[table] && family == netlink.FAMILY_V4 {
+			return []netlink.Route{*unreachableDefault(table, familyIPv4)}, nil
+		}
+		return nil, nil
+	}
+
+	core, logs := observer.New(zap.WarnLevel)
+	m, err := NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.New(core))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.state.VRFs = []ManagedVrf{
+		{Name: "vrf-a", TableID: 600, UnreachableDefaultAdded: []string{familyIPv4, familyIPv6}},
+		{Name: "vrf-b", TableID: 700, UnreachableDefaultAdded: []string{familyIPv4}},
+		{Name: "vrf-c", TableID: 600},
+		{Name: "vrf-d", TableID: 600, UnreachableDefaultAdded: []string{familyIPv6, familyIPv4}},
+	}
+	m.wantOpen = map[uint32]L2CircuitOnTable{
+		600: {Port: "eth6", VRF: "vrf-a"},
+		700: {Port: "eth7", VLAN: 7, VRF: "vrf-b"},
+	}
+	count := func(snippet string) int { return len(logs.FilterMessageSnippet(snippet).All()) }
+	dels600 := func() []del {
+		var out []del
+		for _, d := range dels {
+			if d.table == 600 {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+	wantDels := func(step string, got, want []del) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: route deletes %v, want %v", step, got, want)
+		}
+	}
+
+	// 600 fails on IPv6 (both records keep it); 700 is opened.
+	m.openHeldTablesLocked()
+	wantDels("first call", dels600(), []del{{600, familyIPv4}, {600, familyIPv6}, {600, familyIPv6}, {600, familyIPv4}})
+	if got := m.state.VRFs[0].UnreachableDefaultAdded; !slices.Equal(got, []string{familyIPv6}) {
+		t.Errorf("vrf-a records %v, want [ipv6]", got)
+	}
+	if got := m.state.VRFs[3].UnreachableDefaultAdded; !slices.Equal(got, []string{familyIPv6}) {
+		t.Errorf("vrf-d records %v, want [ipv6]", got)
+	}
+	if got := m.state.VRFs[1].UnreachableDefaultAdded; got != nil {
+		t.Errorf("vrf-b records %v, want nil", got)
+	}
+	errs := logs.FilterMessageSnippet("cannot leave a VRF table open").All()
+	if len(errs) != 1 || errs[0].Level != zap.ErrorLevel || errs[0].ContextMap()["table_id"] != uint32(600) ||
+		!strings.Contains(errs[0].ContextMap()["error"].(string), "operation not permitted") {
+		t.Fatalf("first call: errors %v, want one for table 600 with the removal error", errs)
+	}
+	warns := logs.FilterMessageSnippet("VRF table left open").All()
+	if len(warns) != 1 || warns[0].ContextMap()["table_id"] != uint32(700) || warns[0].ContextMap()["vlan"] != uint16(7) ||
+		warns[0].ContextMap()["circuit"] != "L2 headend circuit {eth7, vlan 7} on a port of VRF vrf-b" {
+		t.Fatalf("first call: warnings %v, want one for table 700", warns)
+	}
+	if held := m.TablesHeldOpen(); len(held) != 1 || held[700] == "" {
+		t.Errorf("first call: held %v, want only 700", held)
+	}
+
+	// Fails again: no second error; 700, held, is not touched.
+	dels = nil
+	m.openHeldTablesLocked()
+	wantDels("second call", dels, []del{{600, familyIPv6}, {600, familyIPv6}})
+	if count("cannot leave a VRF table open") != 1 || count("VRF table left open") != 1 {
+		t.Errorf("second call logged again: %v", logs.All())
+	}
+
+	// The removals succeed but another unreachable default is in the
+	// table: still closed, and still no second error.
+	failV6On600 = false
+	left[600] = true
+	dels = nil
+	m.openHeldTablesLocked()
+	wantDels("third call", dels, []del{{600, familyIPv6}, {600, familyIPv6}})
+	if m.state.VRFs[0].UnreachableDefaultAdded != nil || m.state.VRFs[3].UnreachableDefaultAdded != nil {
+		t.Errorf("third call: records keep %v / %v, want none", m.state.VRFs[0].UnreachableDefaultAdded, m.state.VRFs[3].UnreachableDefaultAdded)
+	}
+	if _, held := m.TablesHeldOpen()[600]; held || count("cannot leave a VRF table open") != 1 {
+		t.Errorf("third call: table 600 held or logged again: %v", logs.All())
+	}
+
+	// Nothing left: 600 is held open with one warning; a further call
+	// does nothing.
+	left[600] = false
+	dels = nil
+	m.openHeldTablesLocked()
+	m.openHeldTablesLocked()
+	wantDels("fourth call", dels, nil)
+	if c := m.TablesHeldOpen()[600]; c != "L2 headend circuit {eth6, vlan 0} on a port of VRF vrf-a" {
+		t.Errorf("fourth call: held[600] = %q", c)
+	}
+	if count("VRF table left open") != 2 || count("cannot leave a VRF table open") != 1 {
+		t.Errorf("fourth call: logs %v", logs.All())
+	}
 }

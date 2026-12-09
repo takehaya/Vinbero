@@ -350,49 +350,14 @@ func (m *ResourceManager) checkTable(records []ManagedVrf, name string, table ui
 // routes they own, and the next call (the next create or adopt, or the next
 // start) tries again. Callers hold m.mu.
 func (m *ResourceManager) openHeldTablesLocked() {
-	m.heldMu.Lock()
-	want := map[uint32]L2CircuitOnTable{}
-	for t, c := range m.wantOpen {
-		if _, done := m.heldOpen[t]; !done {
-			want[t] = c
-		}
-	}
-	m.heldMu.Unlock()
-	for table, c := range want {
-		var failed error
-		for i := range m.state.VRFs {
-			v := &m.state.VRFs[i]
-			if v.TableID != table || len(v.UnreachableDefaultAdded) == 0 {
-				continue
-			}
-			var kept []string // the families whose removal failed
-			for _, family := range v.UnreachableDefaultAdded {
-				if err := m.removeUnreachableFamilies(table, []string{family}); err != nil {
-					failed = err
-					kept = append(kept, family)
-				}
-			}
-			v.UnreachableDefaultAdded = kept
-		}
+	for table, c := range m.tablesToOpen() {
+		failed := m.removeAddedUnreachableLocked(table)
 		if failed == nil {
 			failed = unreachableDefaultLeft(table)
 		}
 		fields := []zap.Field{zap.Uint32("table_id", table), zap.String("port", c.Port), zap.Uint16("vlan", c.VLAN),
 			zap.String("vrf", c.VRF), zap.String("circuit", c.String())}
-		m.heldMu.Lock()
-		first := !m.openFailed[table]
-		if failed == nil {
-			if m.heldOpen == nil {
-				m.heldOpen = map[uint32]L2CircuitOnTable{}
-			}
-			m.heldOpen[table] = c
-		} else {
-			if m.openFailed == nil {
-				m.openFailed = map[uint32]bool{}
-			}
-			m.openFailed[table] = true
-		}
-		m.heldMu.Unlock()
+		first := m.recordTableOpened(table, c, failed)
 		switch {
 		case failed == nil:
 			m.logger.Warn("VRF table left open, without the unreachable default: an L2 headend circuit is on one of its ports, "+
@@ -404,6 +369,64 @@ func (m *ResourceManager) openHeldTablesLocked() {
 				append(fields, zap.Error(failed))...)
 		}
 	}
+}
+
+// tablesToOpen returns the tables the boot wants open that are not held
+// open yet, each with its circuit. It takes heldMu.
+func (m *ResourceManager) tablesToOpen() map[uint32]L2CircuitOnTable {
+	m.heldMu.Lock()
+	defer m.heldMu.Unlock()
+	want := map[uint32]L2CircuitOnTable{}
+	for t, c := range m.wantOpen {
+		if _, done := m.heldOpen[t]; !done {
+			want[t] = c
+		}
+	}
+	return want
+}
+
+// removeAddedUnreachableLocked removes, one family at a time, the
+// unreachable defaults each record on table added. A record keeps the
+// families whose removal failed; the last such failure is returned.
+// Callers hold m.mu.
+func (m *ResourceManager) removeAddedUnreachableLocked(table uint32) error {
+	var failed error
+	for i := range m.state.VRFs {
+		v := &m.state.VRFs[i]
+		if v.TableID != table || len(v.UnreachableDefaultAdded) == 0 {
+			continue
+		}
+		var kept []string // the families whose removal failed
+		for _, family := range v.UnreachableDefaultAdded {
+			if err := m.removeUnreachableFamilies(table, []string{family}); err != nil {
+				failed = err
+				kept = append(kept, family)
+			}
+		}
+		v.UnreachableDefaultAdded = kept
+	}
+	return failed
+}
+
+// recordTableOpened records table as held open with circuit c when failed
+// is nil, else as failed to open. It reports whether the table had not
+// failed to open before. It takes heldMu.
+func (m *ResourceManager) recordTableOpened(table uint32, c L2CircuitOnTable, failed error) bool {
+	m.heldMu.Lock()
+	defer m.heldMu.Unlock()
+	first := !m.openFailed[table]
+	if failed == nil {
+		if m.heldOpen == nil {
+			m.heldOpen = map[uint32]L2CircuitOnTable{}
+		}
+		m.heldOpen[table] = c
+		return first
+	}
+	if m.openFailed == nil {
+		m.openFailed = map[uint32]bool{}
+	}
+	m.openFailed[table] = true
+	return first
 }
 
 // listTableRoutes lists a table's routes of one family; tests replace it.
