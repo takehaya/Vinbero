@@ -1,0 +1,62 @@
+package cli
+
+import (
+	"testing"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+)
+
+func TestEthernetSegmentCommands(t *testing.T) {
+	const esi = "01:aa:bb:cc:00:00:01:00:05:00"
+	create := &rpc[v1.EsCreateRequest, v1.EsCreateResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsCreateProcedure}
+	del := &rpc[v1.EsDeleteRequest, v1.EsDeleteResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsDeleteProcedure}
+	list := &rpc[v1.EsListRequest, v1.EsListResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsListProcedure}
+	setDf := &rpc[v1.EsSetDfRequest, v1.EsSetDfResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsSetDfProcedure}
+	clearDf := &rpc[v1.EsClearDfRequest, v1.EsClearDfResponse]{procedure: vinberov1connect.EthernetSegmentServiceEsClearDfProcedure}
+	rpcs := []fakeRPC{create, del, list, setDf, clearDf}
+	// df-set and df-clear print the entry the server returns.
+	setDf.resp = &v1.EsSetDfResponse{Updated: &v1.EthernetSegment{}}
+	clearDf.resp = &v1.EsClearDfResponse{Updated: &v1.EthernetSegment{}}
+	checkRequests(t, rpcs, []requestCase{
+		// --mode defaults to ALL_ACTIVE.
+		{name: "create remote ES", rpc: create, args: []string{"es", "create", "--esi", esi},
+			want: &v1.EsCreateRequest{Entries: []*v1.EthernetSegment{{Esi: esi, RedundancyMode: v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE}}}},
+		{name: "create attached single-active ES", rpc: create,
+			args: []string{"ethernet-segment", "create", "--esi", esi, "--local-attached", "--local-pe", "fc00:1::1", "--df-pe", "fc00:2::1", "--mode", "SINGLE_ACTIVE", "--rd", "65000:1"},
+			want: &v1.EsCreateRequest{Entries: []*v1.EthernetSegment{{Esi: esi, LocalAttached: true, LocalPeSrcAddr: "fc00:1::1", DfPeSrcAddr: "fc00:2::1", RedundancyMode: v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE, Rd: "65000:1"}}}},
+		{name: "delete", rpc: del, args: []string{"es", "delete", "--esi", esi}, want: &v1.EsDeleteRequest{Esis: []string{esi}}},
+		{name: "df-set", rpc: setDf, args: []string{"es", "df-set", "--esi", esi, "--pe", "fc00:2::1"}, want: &v1.EsSetDfRequest{Esi: esi, DfPeSrcAddr: "fc00:2::1"}},
+		{name: "df-clear", rpc: clearDf, args: []string{"es", "df-clear", "--esi", esi}, want: &v1.EsClearDfRequest{Esi: esi}},
+	})
+	checkRejected(t, create, []rejectCase{
+		{name: "unknown mode", args: []string{"es", "create", "--esi", esi, "--mode", "ACTIVE_STANDBY"}, wantErr: "unknown value: ACTIVE_STANDBY"},
+		{name: "ESI is required", args: []string{"es", "create"}, wantErr: `"esi"`},
+	})
+
+	entries := []*v1.EthernetSegment{
+		{Esi: esi, LocalAttached: true, LocalPeSrcAddr: "fc00:1::1", DfPeSrcAddr: "fc00:2::1", RedundancyMode: v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE, Rd: "65000:1"},
+		{Esi: "00:11:22:33:44:55:66:77:88:99", RedundancyMode: v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_HOMING},
+	}
+	create.resp = &v1.EsCreateResponse{Created: entries[:1]}
+	del.resp = &v1.EsDeleteResponse{Deleted: []string{esi}}
+	list.resp = &v1.EsListResponse{Entries: entries}
+	setDf.resp = &v1.EsSetDfResponse{Updated: entries[0]}
+	clearDf.resp = &v1.EsClearDfResponse{Updated: &v1.EthernetSegment{Esi: esi}}
+	run := vinberoCLI(t, rpcs...)
+	checkOutputs(t, run, []outputCase{
+		{[]string{"es", "create", "--esi", esi}, "Ethernet Segment created: 1\n"},
+		{[]string{"es", "delete", "--esi", esi}, "Deleted ES " + esi + "\n"},
+		{[]string{"es", "df-set", "--esi", esi, "--pe", "fc00:2::1"}, "DF set: esi=" + esi + " df_pe=fc00:2::1\n"},
+		{[]string{"es", "df-clear", "--esi", esi}, "DF cleared: esi=" + esi + "\n"},
+	})
+	out, _, err := run("es", "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRows(t, out, []map[string]string{
+		{"ESI": esi, "LOCAL_ATTACHED": "true", "LOCAL_PE": "fc00:1::1", "DF_PE": "fc00:2::1", "MODE": "SINGLE_ACTIVE", "RD": "65000:1"},
+		{"ESI": "00:11:22:33:44:55:66:77:88:99", "LOCAL_ATTACHED": "false", "LOCAL_PE": "", "DF_PE": "", "MODE": "SINGLE_HOMING", "RD": ""},
+	})
+	checkJSON(t, run, entries, "es", "list")
+}
