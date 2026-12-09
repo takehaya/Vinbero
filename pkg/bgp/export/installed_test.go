@@ -16,6 +16,7 @@ import (
 // owners, and the failures the start-time marking has to survive.
 type installedFake struct {
 	owners    map[string]bpf.OwnerTag
+	aux       map[string]uint16
 	listErr   error
 	ownerErr  map[string]error
 	deleteErr map[string]error
@@ -23,7 +24,7 @@ type installedFake struct {
 }
 
 func newInstalledFake() *installedFake {
-	return &installedFake{owners: map[string]bpf.OwnerTag{}, ownerErr: map[string]error{}, deleteErr: map[string]error{}}
+	return &installedFake{owners: map[string]bpf.OwnerTag{}, aux: map[string]uint16{}, ownerErr: map[string]error{}, deleteErr: map[string]error{}}
 }
 
 func (f *installedFake) ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error) {
@@ -32,7 +33,7 @@ func (f *installedFake) ListSidFunctions() (map[string]*bpf.SidFunctionEntry, er
 	}
 	out := make(map[string]*bpf.SidFunctionEntry, len(f.owners))
 	for p := range f.owners {
-		out[p] = &bpf.SidFunctionEntry{Action: endpointActionDT4}
+		out[p] = &bpf.SidFunctionEntry{Action: endpointActionDT4, AuxIndex: f.aux[p]}
 	}
 	return out, nil
 }
@@ -170,8 +171,6 @@ func TestSweepStaleExporterSIDs(t *testing.T) {
 		t.Error("the function of a SID whose delete failed was released")
 	}
 	delete(f.deleteErr, "fd00:1:1:11::/128")
-	// Row 11: the entry may be gone by now; the delete is idempotent.
-	delete(f.owners, "fd00:1:1:11::/128")
 	if n := s.SweepStale(); n != 1 || !free(t, m, 0x11) {
 		t.Fatalf("retry removed %d; function freed: %v", n, free(t, m, 0x11))
 	}
@@ -254,11 +253,34 @@ func TestSweepStaleKeepsASharedAddress(t *testing.T) {
 		if gone {
 			delete(f.owners, "fd00:1:1:10::/128")
 		}
-		if n := s.SweepStale(); n != 1 {
-			t.Fatalf("gone=%v: SweepStale removed %d", gone, n)
+		if n, want := s.SweepStale(), map[bool]int{false: 1, true: 0}[gone]; n != want {
+			t.Fatalf("gone=%v: SweepStale removed %d, want %d", gone, n, want)
 		}
 		if free(t, m, 0x10) {
 			t.Errorf("gone=%v: the function was released while fd00:1:1:10::/64 is still installed", gone)
 		}
+	}
+}
+
+// Rows 11 and 11c (review round 2): a stale exporter SID that was removed or
+// replaced after start (a forced locator re-create can hand its address to a
+// new SID, which CreateSidFunction then upserts) is neither deleted nor
+// released by the sweep: it is not this run's leftover any more, and the
+// address may be another SID's now. Its function stays in use until the
+// next start.
+func TestSweepStaleLeavesARemovedOrReplacedEntry(t *testing.T) {
+	f := newInstalledFake()
+	f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin
+	f.owners["fd00:1:1:11::/128"] = bpf.OwnerBuiltin
+	f.aux["fd00:1:1:11::/128"] = 3
+	m := installedLocators(t)
+	s := MarkInstalledSIDs(f, m, zap.NewNop())
+	delete(f.owners, "fd00:1:1:10::/128") // removed by someone else
+	f.aux["fd00:1:1:11::/128"] = 7        // replaced: a new aux index
+	if n := s.SweepStale(); n != 0 || len(f.deleted) != 0 {
+		t.Fatalf("SweepStale removed %d (%v), want nothing", n, f.deleted)
+	}
+	if free(t, m, 0x10) || free(t, m, 0x11) {
+		t.Fatal("a removed or replaced entry's function was released")
 	}
 }

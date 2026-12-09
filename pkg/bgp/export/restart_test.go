@@ -309,3 +309,21 @@ func TestRetainSIDsSweepRemovesWhatItCannotReadAgain(t *testing.T) {
 		t.Errorf("deleted %v, want the gone VRF's SID among them", inv.deleted)
 	}
 }
+
+// The restart sweep removes a retained SID no VRF took back, but keeps its
+// function in use while another entry (a shorter prefix at the same
+// address) is still installed there.
+func TestRetainedSweepKeepsASharedFunction(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	inv.entries["fd00:1:1:12::/64"] = &bpf.SidFunctionEntry{Action: endpointActionDT4}
+	inv.owners["fd00:1:1:12::/64"] = bpf.OwnerRPC
+	r := RetainSIDs(inv, e.locators, zap.NewNop())
+	if n := r.Sweep(); n != 3 {
+		t.Fatalf("Sweep removed %d, want the 3 earlier SIDs no VRF took back", n)
+	}
+	fn := uint32(0x12)
+	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err == nil {
+		t.Fatal("the swept SID's function was released while fd00:1:1:12::/64 is still installed")
+	}
+}

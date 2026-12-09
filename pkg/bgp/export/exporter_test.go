@@ -676,3 +676,20 @@ func TestRemoveVRFWithdrawsAndUnregisters(t *testing.T) {
 		t.Error("RemoveVRF must unregister the table from the watcher")
 	}
 }
+
+// A failed delete leaves the SID's entry installed, so its function is not
+// returned to the pool: the next allocation would be given the address of
+// an entry that still decapsulates into the disabled VRF.
+func TestDisableVRFKeepsTheFunctionOfAFailedDelete(t *testing.T) {
+	e, _, sids := newTestExporter(t)
+	if _, err := e.EnableVRF(testBinding()); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+	sids.deleteErr = errors.New("map busy")
+	e.DisableVRF("vrf1")
+	for _, fn := range []uint32{0x10, 0x11} {
+		if _, _, err := e.locators.AllocateSID("LOC1", &fn); err == nil {
+			t.Errorf("function %#x of an entry whose delete failed was released", fn)
+		}
+	}
+}

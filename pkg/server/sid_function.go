@@ -740,6 +740,22 @@ func (s *SidFunctionServer) SidFunctionDelete(
 	return connect.NewResponse(resp), nil
 }
 
+// entryRemainsAt reports whether an installed SID entry (another prefix
+// length) is still at addr after a delete, so the function it uses must not
+// go back to the pool. An unreadable map counts as yes.
+func (s *SidFunctionServer) entryRemainsAt(addr netip.Addr) bool {
+	entries, err := s.mapOps.ListSidFunctions()
+	if err != nil {
+		return true
+	}
+	for prefix := range entries {
+		if p, err := netip.ParsePrefix(prefix); err == nil && p.Masked().Addr() == addr {
+			return true
+		}
+	}
+	return false
+}
+
 // deleteOneSidFunction removes one SID and unbinds its proxy return
 // circuit. The circuit is captured before the delete (the aux that holds
 // iface_in/vlan_in is gone afterwards) and unbound only after the delete
@@ -775,7 +791,7 @@ func (s *SidFunctionServer) deleteOneSidFunction(prefix string) error {
 	// address, which a /128 on the uA's base address shares. Ask who owns it.
 	if s.locatorMgr != nil {
 		if p, perr := netip.ParsePrefix(prefix); perr == nil && !claimedByOtherUA {
-			if releasesUsidClaim || p.Bits() == 128 {
+			if (releasesUsidClaim || p.Bits() == 128) && !s.entryRemainsAt(p.Masked().Addr()) {
 				s.locatorMgr.ReleaseSID(p.Masked().Addr())
 			}
 		}

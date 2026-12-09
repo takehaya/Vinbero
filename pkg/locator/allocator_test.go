@@ -215,3 +215,19 @@ func TestAllocator_ReleasedComesBackAfterWrap(t *testing.T) {
 		}
 	}
 }
+
+// A function taken explicitly (as the start-time marking of installed SIDs
+// does) is not passed by the cursor; when it is released, the cursor moves
+// past it, so it is not the next auto allocation either.
+func TestAllocator_ReleasedAheadOfTheCursorIsPassed(t *testing.T) {
+	loc := makeClassic48(t)
+	a := NewBitmapAllocator(&loc)
+	fn := loc.FunctionAutoStart
+	if _, err := a.Allocate(&fn); err != nil {
+		t.Fatal(err)
+	}
+	a.Release(fn)
+	if got, err := a.Allocate(nil); err != nil || got == fn {
+		t.Fatalf("after releasing %#x taken explicitly: got %#x err=%v", fn, got, err)
+	}
+}

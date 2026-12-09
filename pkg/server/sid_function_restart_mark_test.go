@@ -34,7 +34,7 @@ func classicLocatorManager(t *testing.T) *locator.Manager {
 func TestOperatorSIDAcrossARestartKeepsItsFunction(t *testing.T) {
 	objs, err := bpf.ReadCollection(nil, nil)
 	if err != nil {
-		t.Fatalf("load BPF objects: %v", err)
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
 	}
 	t.Cleanup(func() { _ = objs.Close() })
 	ops := bpf.NewMapOperations(objs)
@@ -71,5 +71,34 @@ func TestOperatorSIDAcrossARestartKeepsItsFunction(t *testing.T) {
 			t.Fatal("sid delete did not release the function marked at start")
 		}
 		t.Fatal(err)
+	}
+}
+
+// Deleting an operator /128 releases its function only when no other entry
+// (a shorter prefix at the same address) is still installed there.
+func TestOperatorDeleteKeepsASharedFunction(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	ops := bpf.NewMapOperations(objs)
+	mgr := classicLocatorManager(t)
+	s := NewSidFunctionServer(ops, nil, mgr, zap.NewNop())
+	sf := &v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, LocatorRef: &v1.LocatorRef{Name: "loc1"}}
+	if err := s.createOneSidFunction(sf); err != nil {
+		t.Fatal(err)
+	}
+	shorter := netip.MustParsePrefix(sf.TriggerPrefix).Addr().String() + "/64"
+	if err := ops.CreateSidFunction(shorter, &bpf.SidFunctionEntry{Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END)}, nil, bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ops.DeleteSidFunction(shorter, bpf.OwnerRPC) })
+	if err := s.deleteOneSidFunction(sf.TriggerPrefix); err != nil {
+		t.Fatal(err)
+	}
+	fn := uint32(0x10)
+	if _, _, err := mgr.AllocateSID("loc1", &fn); err == nil {
+		t.Fatalf("the function was released while %s is still installed", shorter)
 	}
 }
