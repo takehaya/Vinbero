@@ -205,3 +205,19 @@ func TestCreateBdPeerLockedSteps(t *testing.T) {
 		})
 	}
 }
+
+// A restore that fails is reported in the error, which then carries
+// ErrBdPeerForwardLeaked; a restore that succeeds leaves the error as it
+// is. Real maps cannot fail the restore, so a stand-in does. Unprivileged.
+func TestWithBdPeerForwardRestore(t *testing.T) {
+	base := errors.New("failed to put bd peer reverse entry: boom")
+	restored := false
+	if err := withBdPeerForwardRestore(base, func() error { restored = true; return nil }); err != base || !restored {
+		t.Errorf("successful restore: err = %v (restored %v), want the error unchanged", err, restored)
+	}
+	err := withBdPeerForwardRestore(base, func() error { return errors.New("put failed") })
+	want := "failed to put bd peer reverse entry: boom (restoring the previous forward entry also failed: put failed): " + ErrBdPeerForwardLeaked.Error()
+	if err == nil || err.Error() != want || !errors.Is(err, ErrBdPeerForwardLeaked) || !errors.Is(err, base) {
+		t.Errorf("failed restore: err = %v, want %q wrapping both", err, want)
+	}
+}

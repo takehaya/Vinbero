@@ -3193,34 +3193,50 @@ func (m *MapOperations) createBdPeerLocked(bdID, index uint16, entry *HeadendEnt
 		return fmt.Errorf("failed to put bd peer entry: %w", err)
 	}
 
-	var rKey *BdPeerReverseKey
-	var prevRev BdPeerReverseVal
-	hadRev := false
+	restoreRev := func() error { return nil }
 	if writeReverse {
-		rKey = &BdPeerReverseKey{BdId: bdID}
-		copy(rKey.SrcAddr[:], remoteSrc[:])
-		revErr := m.objs.BdPeerReverseMap.Lookup(rKey, &prevRev)
-		if revErr != nil && !errors.Is(revErr, ebpf.ErrKeyNotExist) {
-			err := fmt.Errorf("read existing bd peer reverse entry {bd %d}: %w", bdID, revErr)
-			if rerr := restoreFwd(); rerr != nil {
-				err = fmt.Errorf("%w (restoring the previous forward entry also failed: %v): %w", err, rerr, ErrBdPeerForwardLeaked)
-			}
-			return err
-		}
-		hadRev = revErr == nil
-		rVal := &BdPeerReverseVal{Index: index, Esi: esi}
-		if err := m.objs.BdPeerReverseMap.Put(rKey, rVal); err != nil {
-			err = fmt.Errorf("failed to put bd peer reverse entry: %w", err)
-			if rerr := restoreFwd(); rerr != nil {
-				err = fmt.Errorf("%w (restoring the previous forward entry also failed: %v): %w", err, rerr, ErrBdPeerForwardLeaked)
-			}
-			return err
+		var err error
+		if restoreRev, err = m.putBdPeerReverseLocked(bdID, index, esi, remoteSrc); err != nil {
+			return withBdPeerForwardRestore(err, restoreFwd)
 		}
 	}
-	restoreRev := func() error {
-		if rKey == nil {
-			return nil
+	if err := m.putBdPeerL2ExtLocked(bdID, index, esi); err != nil {
+		err = withBdPeerForwardRestore(err, restoreFwd)
+		if rerr := restoreRev(); rerr != nil {
+			err = fmt.Errorf("%w (restoring the previous reverse entry also failed: %v)", err, rerr)
 		}
+		return err
+	}
+	return nil
+}
+
+// withBdPeerForwardRestore puts the previous forward entry of a failed
+// create back with restoreFwd and returns err. A failed restore is
+// reported, not swallowed: err then also carries ErrBdPeerForwardLeaked.
+func withBdPeerForwardRestore(err error, restoreFwd func() error) error {
+	if rerr := restoreFwd(); rerr != nil {
+		err = fmt.Errorf("%w (restoring the previous forward entry also failed: %v): %w", err, rerr, ErrBdPeerForwardLeaked)
+	}
+	return err
+}
+
+// putBdPeerReverseLocked points the reverse entry of the remote PE source
+// remoteSrc in bdID at index, and returns how to put back what the entry
+// held before. The caller holds bdPeerLifecycle.
+func (m *MapOperations) putBdPeerReverseLocked(bdID, index uint16, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte) (func() error, error) {
+	rKey := &BdPeerReverseKey{BdId: bdID}
+	copy(rKey.SrcAddr[:], remoteSrc[:])
+	var prevRev BdPeerReverseVal
+	revErr := m.objs.BdPeerReverseMap.Lookup(rKey, &prevRev)
+	if revErr != nil && !errors.Is(revErr, ebpf.ErrKeyNotExist) {
+		return nil, fmt.Errorf("read existing bd peer reverse entry {bd %d}: %w", bdID, revErr)
+	}
+	hadRev := revErr == nil
+	rVal := &BdPeerReverseVal{Index: index, Esi: esi}
+	if err := m.objs.BdPeerReverseMap.Put(rKey, rVal); err != nil {
+		return nil, fmt.Errorf("failed to put bd peer reverse entry: %w", err)
+	}
+	return func() error {
 		if hadRev {
 			return m.objs.BdPeerReverseMap.Put(rKey, &prevRev)
 		}
@@ -3228,26 +3244,23 @@ func (m *MapOperations) createBdPeerLocked(bdID, index uint16, entry *HeadendEnt
 			return derr
 		}
 		return nil
-	}
+	}, nil
+}
 
+// putBdPeerL2ExtLocked writes the ESI ext entry of the peer at index in
+// bdID, or deletes a stale one when esi is all-zero (single-homing). The
+// caller holds bdPeerLifecycle.
+func (m *MapOperations) putBdPeerL2ExtLocked(bdID, index uint16, esi [ESILen]byte) error {
 	var zero [ESILen]byte
 	extKey := &BpfBdPeerL2ExtKey{BdId: bdID, Index: index}
-	if esi != zero {
-		ext := &BpfBdPeerL2ExtVal{Esi: esi}
-		if err := m.objs.BdPeerL2ExtMap.Put(extKey, ext); err != nil {
-			err = fmt.Errorf("failed to put bd peer L2 ESI ext: %w", err)
-			if rerr := restoreFwd(); rerr != nil {
-				err = fmt.Errorf("%w (restoring the previous forward entry also failed: %v): %w", err, rerr, ErrBdPeerForwardLeaked)
-			}
-			if rerr := restoreRev(); rerr != nil {
-				err = fmt.Errorf("%w (restoring the previous reverse entry also failed: %v)", err, rerr)
-			}
-			return err
-		}
-	} else {
+	if esi == zero {
 		_ = m.objs.BdPeerL2ExtMap.Delete(extKey)
+		return nil
 	}
-
+	ext := &BpfBdPeerL2ExtVal{Esi: esi}
+	if err := m.objs.BdPeerL2ExtMap.Put(extKey, ext); err != nil {
+		return fmt.Errorf("failed to put bd peer L2 ESI ext: %w", err)
+	}
 	return nil
 }
 
