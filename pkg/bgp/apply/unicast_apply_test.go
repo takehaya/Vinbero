@@ -122,7 +122,8 @@ func TestApplyUnicast_Translation(t *testing.T) {
 }
 
 // A withdraw asks the kernel to remove the prefix exactly once, whether or not
-// the removal succeeds: the applier has no other queued attempt at this layer.
+// the removal succeeds: a failed removal is retried by the tracked pass, not
+// by the withdraw.
 func TestApplyUnicast_Withdraw(t *testing.T) {
 	const prefix = "2001:db8:9::/64"
 	cases := []struct {
