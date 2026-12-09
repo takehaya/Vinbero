@@ -421,7 +421,7 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 - 起動のたびに、記録した ELF を同じ slot に、RPC の登録と同じ経路 (検証、定数、共有 map との結び付け) で load し直します。device の attach、cplane plugin の restore、`graceful_restart` での program の差し替えのどれよりも前です。`graceful_restart` を有効にしていない起動でも同じです
 - 再起動の前と同じ program かどうかは、slot の番号と記録した sha256 で決まります。kernel が付ける program の id は変わります
 - 記録が読めない、sha256 が合わない、load に失敗した (kernel の更新で verifier が拒否した、など) 場合は、log に warning を出し、その slot は空のままにします。記録は残すので次の起動でもう一度試します。要らなくなった記録は `plugin unregister` で消せます (slot が空なのでエラーを返しますが、記録は消えます)
-- 登録の記録に失敗すると、program は slot に入ったまま RPC はエラーを返します。その登録は再起動の後に戻りません。同じ slot の前の記録も消すので、置き換えられた program が戻ることもありません
+- 記録は program を slot に入れる前に書きます。記録を書けない登録はエラーにして、slot は前の program と前の記録のままにします。記録を書いた後で program の load に失敗した場合は、slot の記録を元に戻します。こうして、次の起動が load し直すものと slot にあるものをそろえます
 - cplane plugin が戻らなくても、記録した XDP plugin は load し直します。cplane plugin が宣言し直さない SID は未確認のままなので、その SID を使う VRF の経路は広報しません。decap の grant も書かないので、DecapVRF の SID では plugin から End.DT への受け渡しが落ちます
 - plugin が自分で持つ map (counter など) は、load し直すと空から始まります。独立 aux の扱いは [plugin-sdk.md](plugin-sdk.md) を参照してください
 

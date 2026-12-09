@@ -333,24 +333,35 @@ func (s *PluginServer) PluginRegister(
 	ctx context.Context,
 	req *connect.Request[v1.PluginRegisterRequest],
 ) (*connect.Response[v1.PluginRegisterResponse], error) {
+	msg := req.Msg
+	// The slot is checked before the record path is built from it.
+	if err := validatePluginRegisterRequest(msg); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if err := bpf.ValidatePluginSlot(msg.MapType, msg.Index); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to register plugin: %w", err))
+	}
 	s.slotMu.Lock()
 	defer s.slotMu.Unlock()
-	if err := s.register(req.Msg); err != nil {
-		return nil, err
+	// The record is written before the program goes into its slot, so the
+	// daemon loads what the slot holds again after a restart
+	// (RestoreRecorded): a registration whose record cannot be written is
+	// refused and the slot keeps its program and its record; one that then
+	// fails to load puts the slot's record back as it was.
+	previous, err := s.records.peek(msg.MapType, msg.Index)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("read the slot's record: %w", err))
 	}
-	// Recorded only once the program is in its slot, so the daemon loads it
-	// again after a restart (RestoreRecorded).
-	if err := s.records.save(req.Msg); err != nil {
-		// The record of a program this one replaced must not bring that
-		// program back at the next start.
-		if _, terr := s.records.take(req.Msg.MapType, req.Msg.Index); terr != nil {
-			s.logger.Error("could not remove the record of the program a registration replaced; the next start loads that program",
-				zap.String("map_type", req.Msg.MapType), zap.Uint32("slot", req.Msg.Index), zap.Error(terr))
-		}
-		s.logger.Error("a plugin is registered but its record could not be saved; it will not be loaded again after a restart",
-			zap.String("map_type", req.Msg.MapType), zap.Uint32("slot", req.Msg.Index), zap.Error(err))
+	if err := s.records.save(msg); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf(
-			"plugin registered, but its record could not be saved, so it will not be loaded again after a restart: %w", err))
+			"record the plugin, so that a restart loads it again: %w", err))
+	}
+	if err := s.register(msg); err != nil {
+		if rerr := s.records.restore(msg.MapType, msg.Index, previous); rerr != nil {
+			s.logger.Error("could not put back the record of a slot whose registration failed; the next start loads what the record names",
+				zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index), zap.Error(rerr))
+		}
+		return nil, err
 	}
 	return connect.NewResponse(&v1.PluginRegisterResponse{}), nil
 }

@@ -141,6 +141,35 @@ func TestPluginUnregisterRefusesInvalidSlotBeforeTouchingRecords(t *testing.T) {
 	}
 }
 
+// A registration whose program cannot be loaded leaves the slot's record as
+// it was: the earlier record when there was one, none otherwise.
+func TestPluginRegisterFailurePutsTheRecordBack(t *testing.T) {
+	s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+	s.SetRecordDir(t.TempDir())
+	bad := connect.NewRequest(recordedRequest(bpf.MapTypeEndpoint, 33, "not an ELF"))
+	if _, err := s.PluginRegister(context.Background(), bad); err == nil {
+		t.Fatal("an invalid ELF registered")
+	}
+	if recs, errs := s.records.list(); len(recs) != 0 || len(errs) != 0 {
+		t.Fatalf("a failed first registration left %v, %v", recs, errs)
+	}
+	if err := s.records.save(recordedRequest(bpf.MapTypeEndpoint, 33, "earlier")); err != nil {
+		t.Fatal(err)
+	}
+	earlier, _ := s.records.peek(bpf.MapTypeEndpoint, 33)
+	if _, err := s.PluginRegister(context.Background(), bad); err == nil {
+		t.Fatal("an invalid ELF registered")
+	}
+	if now, _ := s.records.peek(bpf.MapTypeEndpoint, 33); string(now) != string(earlier) {
+		t.Fatal("a failed registration changed the slot's record")
+	}
+	// A slot that is not one is refused before a record path is built.
+	if _, err := s.PluginRegister(context.Background(),
+		connect.NewRequest(recordedRequest(bpf.MapTypeEndpoint, 5, "x"))); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("reserved slot: %v", err)
+	}
+}
+
 // A recorded program that cannot be loaded leaves its slot empty and its
 // record in place, so a later start tries again; the others load.
 func TestRestoreRecordedSkipsUnloadable(t *testing.T) {
@@ -162,6 +191,13 @@ func TestRestoreRecordedSkipsUnloadable(t *testing.T) {
 
 const recordFixture = "../../sdk/examples/plugin-end/plugin.o"
 
+// slotProgram returns the id of the program in an endpoint slot.
+func slotProgram(objs *bpf.BpfObjects, slot uint32) (uint32, error) {
+	var id uint32
+	err := objs.SidEndpointProgs.Lookup(slot, &id)
+	return id, err
+}
+
 // TestRestoreRecordedLoadsTheRegisteredProgramBPF registers a plugin over the
 // RPC, then starts a second plugin service over a new collection, whose
 // PROG_ARRAY slots are empty as after a restart, and has it load the record:
@@ -180,7 +216,7 @@ func TestRestoreRecordedLoadsTheRegisteredProgramBPF(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	start := func() (*PluginServer, *bpf.MapOperations) {
+	start := func() (*PluginServer, *bpf.MapOperations, *bpf.BpfObjects) {
 		t.Helper()
 		objs, err := bpf.ReadCollection(nil, nil)
 		if err != nil {
@@ -190,18 +226,18 @@ func TestRestoreRecordedLoadsTheRegisteredProgramBPF(t *testing.T) {
 		mapOps := bpf.NewMapOperations(objs)
 		s := NewPluginServer(mapOps, nil, bpf.ROEnforceEnforce, zap.NewNop())
 		s.SetRecordDir(dir)
-		return s, mapOps
+		return s, mapOps, objs
 	}
 	const slot = 33
 	req := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end", BpfElf: elf}
 	ctx := context.Background()
 
-	first, _ := start()
+	first, _, _ := start()
 	if _, err := first.PluginRegister(ctx, connect.NewRequest(req)); err != nil {
 		t.Fatalf("register: %v", err)
 	}
 
-	next, mapOps := start()
+	next, mapOps, objs := start()
 	if ready, _ := mapOps.EndpointPluginReady(slot); ready {
 		t.Fatal("a new collection started with the slot filled")
 	}
@@ -215,21 +251,24 @@ func TestRestoreRecordedLoadsTheRegisteredProgramBPF(t *testing.T) {
 		t.Fatalf("registry after restore: %v", next.SnapshotNames(bpf.MapTypeEndpoint))
 	}
 
-	// A replacement whose record cannot be written leaves no record: the
-	// program it replaced must not come back at the next start.
-	next.records.write = func(string, []byte) error { return errors.New("disk full") }
+	// A registration whose record cannot be written is refused: the slot
+	// keeps its program and its record, so the next start loads what the
+	// slot holds.
+	before, err := slotProgram(objs, slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorded, _ := next.records.peek(bpf.MapTypeEndpoint, slot)
+	next.records.write = func(string, []byte) error { return errors.New("read-only file system") }
 	if _, err := next.PluginRegister(ctx, connect.NewRequest(req)); err == nil {
 		t.Fatal("a registration whose record could not be written succeeded")
 	}
 	next.records.write = nil
-	if recs, _ := next.records.list(); len(recs) != 0 {
-		t.Fatal("the record of the replaced program was kept")
+	if after, err := slotProgram(objs, slot); err != nil || after != before {
+		t.Fatalf("the slot changed from program %d to %d (%v)", before, after, err)
 	}
-	if ready, _ := mapOps.EndpointPluginReady(slot); !ready {
-		t.Fatal("the replacing program is not in its slot")
-	}
-	if _, err := next.PluginRegister(ctx, connect.NewRequest(req)); err != nil {
-		t.Fatalf("register again: %v", err)
+	if now, _ := next.records.peek(bpf.MapTypeEndpoint, slot); string(now) != string(recorded) {
+		t.Fatal("the slot's record changed")
 	}
 
 	unregister := connect.NewRequest(&v1.PluginUnregisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot})

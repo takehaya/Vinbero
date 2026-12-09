@@ -77,6 +77,28 @@ func (s *pluginRecords) save(msg *v1.PluginRegisterRequest) error {
 	return s.writeFile(s.path(msg.MapType, msg.Index), body)
 }
 
+// peek returns the bytes of the slot's record, nil when it has none.
+func (s *pluginRecords) peek(mapType string, slot uint32) ([]byte, error) {
+	if s == nil {
+		return nil, nil
+	}
+	body, err := os.ReadFile(s.path(mapType, slot))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return body, err
+}
+
+// restore makes the slot's record what peek returned: those bytes, or no
+// record when it had none.
+func (s *pluginRecords) restore(mapType string, slot uint32, body []byte) error {
+	if body != nil {
+		return s.put(mapType, slot, body)
+	}
+	_, err := s.take(mapType, slot)
+	return err
+}
+
 // take removes the slot's record and returns its bytes, nil when it had
 // none, so a failed unregister can put it back.
 func (s *pluginRecords) take(mapType string, slot uint32) ([]byte, error) {
