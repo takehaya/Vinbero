@@ -69,6 +69,18 @@ func TestGTPULayerSerialize(t *testing.T) {
 			layer: GTPULayer{TEID: 0x01020304, QFI: 9, RQI: 1},
 			want:  "34ff0008010203040000008501004900",
 		},
+		{
+			// RQI alone selects the PDU Session Container even when QFI is 0.
+			name:  "PDU session container with RQI and QFI zero",
+			layer: GTPULayer{TEID: 0x01020304, QFI: 0, RQI: 1},
+			want:  "34ff0008010203040000008501004000",
+		},
+		{
+			// QFI is a 6-bit field; 63 must be written as 0x3f without truncation.
+			name:  "PDU session container with QFI 63",
+			layer: GTPULayer{TEID: 0x01020304, QFI: 63},
+			want:  "34ff0008010203040000008501003f00",
+		},
 	}
 
 	for _, tt := range tests {
@@ -230,6 +242,24 @@ func TestGTPULayerDecodeErrors(t *testing.T) {
 		{
 			name: "optional header truncated",
 			wire: "34ff000401020304",
+		},
+		{
+			// An 8- to 11-octet input with any of E, S or PN set cannot hold
+			// the 4-octet optional header and must be rejected without panicking.
+			name: "optional header truncated at 8 bytes with E flag",
+			wire: "34ff000001020304",
+		},
+		{
+			name: "optional header truncated at 9 bytes with S flag",
+			wire: "32ff00000102030400",
+		},
+		{
+			name: "optional header truncated at 10 bytes with PN flag",
+			wire: "31ff0000010203040000",
+		},
+		{
+			name: "optional header truncated at 11 bytes with E, S and PN flags",
+			wire: "37ff000001020304000000",
 		},
 		{
 			name: "extension header length zero",

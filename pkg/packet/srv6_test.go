@@ -120,6 +120,19 @@ func TestSrv6LayerDecode(t *testing.T) {
 			},
 		},
 		{
+			// Flags is non-zero and differs from Last Entry, so a decoder that
+			// reads Flags from the wrong octet cannot match both fields.
+			name:             "single segment with Flags set",
+			wire:             "3a02040100011234" + "20010db8aaaabbbbccccddddeeeeffff",
+			wantNextHeader:   58,
+			wantHdrExtLen:    2,
+			wantSegmentsLeft: 1,
+			wantLastEntry:    0,
+			wantFlags:        0x01,
+			wantTag:          0x1234,
+			wantSegments:     []netip.Addr{netip.MustParseAddr("2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff")},
+		},
+		{
 			// Last Entry, not Hdr Ext Len, determines the number of segments;
 			// the remaining octets are TLV space and must not be decoded as
 			// segments.
