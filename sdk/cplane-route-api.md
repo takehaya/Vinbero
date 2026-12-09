@@ -123,6 +123,7 @@ The host withdraws advertisements before changing their forwarding dependencies 
 Apply is ordered convergence, not an atomic multi-map transaction; a failure can leave partial forwarding state with ownership reserved for retry.
 Input loss invalidates pending work and initiates owner-scoped cleanup.
 Persistent owner inventories preserve failed deletes across daemon restart, including peer companions and shared MUP gate dependencies.
+A plugin registered with an input policy does not carry its local SIDs and routes across a daemon restart: once its restore reaches registration, the restore flushes its state, and the SIDs stop dispatching, and the routes that use them stay unadvertised, until the plugin declares them again after its replay. A restore that fails before registration leaves the state in place and the routes unadvertised.
 Stats expose input readiness/fault, cleanup pending, and desired/applied revisions with the last output failure.
 The forwarding quota and its usage count owned IPv4/IPv6 headend keys, MUP uplink keys, EVPN peer slots, and EVPN MAC keys.
 For example, one EVPN peer with two MACs uses three units; repeated equivalent service declarations use the same keys once.
