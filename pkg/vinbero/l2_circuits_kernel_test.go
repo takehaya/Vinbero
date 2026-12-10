@@ -143,10 +143,10 @@ func TestL2CircuitsHoldTableOpenAfterRestart_Kernel(t *testing.T) {
 	if err := v.L2Circuits().Create(circuitOn(linkID(t, "kho0"), 0, 100, [bpf.ESILen]byte{})); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.GetResourceManager().CreateVrf("vrf-h", 610, []string{"kho0"}, false, false); err != nil {
+	if _, err := v.GetResourceManager().CreateVrf("vrf-h", 610, []string{"kho0"}, nil, false); err != nil {
 		t.Skipf("kernel lacks the vrf module: %v", err)
 	}
-	if _, err := v.GetResourceManager().CreateVrf("vrf-l", 620, []string{"kho1"}, false, false); err != nil {
+	if _, err := v.GetResourceManager().CreateVrf("vrf-l", 620, []string{"kho1"}, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	_ = v.Close()

@@ -1459,6 +1459,11 @@ func restoreVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, m
 	if err := mgr.Save(); err != nil {
 		lg.Warn("VRF state not saved; vrf_ids and runtime ACs will not survive a restart until a save succeeds", zap.Error(err))
 	}
+	if resMgr != nil {
+		// Every reconcile from here on, this first one included, keeps the
+		// l3mdev ip rule for the VRFs with ACs.
+		mgr.SetL3mdevRuleKeeper(resMgr)
+	}
 	if err := mgr.Reconcile(vrf.ResolveByName, prog); err != nil {
 		return fmt.Errorf("vrf: %w", err)
 	}
@@ -1601,12 +1606,13 @@ func loadVRFEntry(v config.VRFConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vr
 		if _, err := mgr.CreateDevice(v.Name, vrf.Device{
 			TableID:              v.TableID,
 			Members:              v.Members,
-			EnableL3mdevRule:     v.EnableL3mdevRule,
+			EnableL3mdevRule:     v.EnableL3mdevRule != nil && *v.EnableL3mdevRule,
+			L3mdevRuleOptOut:     v.EnableL3mdevRule != nil && !*v.EnableL3mdevRule,
 			NoUnreachableDefault: v.NoUnreachableDefault,
 		}, dev); err != nil {
 			return err
 		}
-	} else if len(v.Members) > 0 || v.EnableL3mdevRule || v.NoUnreachableDefault {
+	} else if len(v.Members) > 0 || v.EnableL3mdevRule != nil || v.NoUnreachableDefault {
 		return fmt.Errorf("vrf %q: members / enable_l3mdev_rule / no_unreachable_default require table_id (they configure the kernel device)", v.Name)
 	}
 	if v.Bridge != nil {
@@ -1677,6 +1683,7 @@ func seedVrfDevices(resMgr *netresource.ResourceManager, mgr *vrf.Manager) error
 			TableID:              mv.TableID,
 			Members:              mv.Members,
 			EnableL3mdevRule:     mv.EnableL3mdevRule,
+			L3mdevRuleOptOut:     mv.L3mdevRuleOptOut,
 			NoUnreachableDefault: mv.OptedOut(),
 			Ifindex:              mv.Ifindex,
 		}); err != nil {

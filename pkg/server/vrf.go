@@ -213,7 +213,8 @@ func (s *VrfServer) reconcileOrRollback(undo func() error) error {
 // and allocates its vrf_id, so a device-created VRF is a full first-class
 // object from the start. The request is the kernel facet only: acs and vrf_id
 // are server-owned and must be unset. No ingress reconcile is needed (no AC
-// changed).
+// changed), but a VRF that had ACs before its device may now need the
+// l3mdev rule, so the keeper is told.
 func (s *VrfServer) VrfCreate(
 	_ context.Context,
 	req *connect.Request[v1.VrfCreateRequest],
@@ -232,6 +233,10 @@ func (s *VrfServer) VrfCreate(
 		if opErr != nil {
 			resp.Errors = append(resp.Errors, opErr)
 		}
+	}
+	// Also after an error: a device can be in place with its record unsaved.
+	if len(req.Msg.Vrfs) > 0 {
+		s.mgr.KeepL3mdevRule()
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -261,7 +266,8 @@ func (s *VrfServer) createOne(in *v1.Vrf) (*vrf.VRF, *v1.OperationError) {
 	created, err := s.mgr.CreateDevice(in.GetName(), vrf.Device{
 		TableID:              in.GetTableId(),
 		Members:              in.GetMembers(),
-		EnableL3mdevRule:     in.GetEnableL3MdevRule(),
+		EnableL3mdevRule:     in.EnableL3MdevRule != nil && *in.EnableL3MdevRule,
+		L3mdevRuleOptOut:     in.EnableL3MdevRule != nil && !*in.EnableL3MdevRule,
 		NoUnreachableDefault: in.GetNoUnreachableDefault(),
 	}, s.dev)
 	if err != nil {
@@ -1116,7 +1122,7 @@ func vrfToProto(v vrf.VRF) *v1.Vrf {
 	if v.Device != nil {
 		out.TableId = v.Device.TableID
 		out.Members = v.Device.Members
-		out.EnableL3MdevRule = v.Device.EnableL3mdevRule
+		out.EnableL3MdevRule = v.Device.L3mdevRule()
 		out.NoUnreachableDefault = v.Device.NoUnreachableDefault
 		out.Ifindex = v.Device.Ifindex
 	}
