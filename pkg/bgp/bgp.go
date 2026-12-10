@@ -106,6 +106,11 @@ type GlobalConfig struct {
 	// listener entirely (in-process / passive-only operation), which is
 	// the default for Vinbero so it can coexist with a host BGP daemon.
 	ListenPort int32
+	// DeferListen keeps ListenPort closed after Start until the session's
+	// StartListening, so a connection that arrives before the neighbors
+	// are added is refused by the kernel rather than accepted and closed
+	// as one from an unknown neighbor.
+	DeferListen bool
 	// OpaqueFamilies lists operator-configured plugin-defined (AFI, SAFI)
 	// families to register in the BGP codec and RIB before starting the
 	// speaker.
