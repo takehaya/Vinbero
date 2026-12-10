@@ -285,6 +285,16 @@ func (s *Server) Setup() {
 	if s.locatorStore != nil {
 		sidFunctionServer.SetLocatorStore(s.locatorStore)
 	}
+	if s.vrfBgpMgr != nil {
+		vrfMgr := s.vrfBgpMgr.VRF()
+		sidFunctionServer.SetVRFPortCheck(func() ([]vrf.SIDPort, error) {
+			links, err := vrf.SnapshotLinks()
+			if err != nil {
+				return nil, err
+			}
+			return vrfMgr.SIDPortsWithoutAC(links), nil
+		})
+	}
 
 	addLocator, delLocator := s.sourceLocatorHooks(sidFunctionServer.AddLocatorAndClaim, sidFunctionServer.DeleteLocatorGuarded, requestReplay)
 	locatorServer := NewLocatorServer(s.locatorMgr, addLocator, delLocator)

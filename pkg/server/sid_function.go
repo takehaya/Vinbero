@@ -21,6 +21,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/sidhold"
+	"github.com/takehaya/vinbero/pkg/vrf"
 )
 
 // sidFunctionErrorIdentifier picks a stable string for the OperationError
@@ -79,6 +80,16 @@ type SidFunctionServer struct {
 	// afterCircuitRead runs between the proxy circuit read and the delete
 	// in removeOneSidFunction; nil outside tests.
 	afterCircuitRead func(prefix string)
+	// vrfPorts lists the VRF member ports whose packets local SIDs take
+	// (vrf.Manager.SIDPortsWithoutAC); nil checks nothing.
+	vrfPorts func() ([]vrf.SIDPort, error)
+}
+
+// SetVRFPortCheck installs the lister SidFunctionCreate uses to name the
+// VRF member ports a new local SID without a VRF takes packets from. Call
+// before serving.
+func (s *SidFunctionServer) SetVRFPortCheck(fn func() ([]vrf.SIDPort, error)) {
+	s.vrfPorts = fn
 }
 
 // LocatorStore keeps the locators registered over the API across a restart.
@@ -112,6 +123,16 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	ctx context.Context,
 	req *connect.Request[v1.SidFunctionCreateRequest],
 ) (*connect.Response[v1.SidFunctionCreateResponse], error) {
+	resp, err := s.createSidFunctions(req.Msg.SidFunctions)
+	if err != nil {
+		return nil, err
+	}
+	s.warnSIDPorts(resp.Created)
+	return connect.NewResponse(resp), nil
+}
+
+// createSidFunctions is SidFunctionCreate's change, under mu.
+func (s *SidFunctionServer) createSidFunctions(sidFuncs []*v1.SidFunction) (*v1.SidFunctionCreateResponse, error) {
 	resp := &v1.SidFunctionCreateResponse{
 		Created: make([]*v1.SidFunction, 0),
 		Errors:  make([]*v1.OperationError, 0),
@@ -120,7 +141,7 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for _, sidFunc := range req.Msg.SidFunctions {
+	for _, sidFunc := range sidFuncs {
 		if err := s.createOneSidFunction(sidFunc); err != nil {
 			// A connect.Error means the request itself is malformed at
 			// the server-config level (e.g. locator_ref given but
@@ -140,7 +161,61 @@ func (s *SidFunctionServer) SidFunctionCreate(
 		resp.Created = append(resp.Created, sidFunc)
 	}
 
-	return connect.NewResponse(resp), nil
+	return resp, nil
+}
+
+// warnSIDPorts names the VRF member ports that the created local SIDs
+// without a VRF take packets from: their lookups for those packets follow
+// the host's rules, into the VRF's table with the l3mdev rule and into main
+// without it. The links are read only when such a SID was created, and
+// outside mu.
+func (s *SidFunctionServer) warnSIDPorts(created []*v1.SidFunction) {
+	if s.vrfPorts == nil {
+		return
+	}
+	var sids []string
+	for _, f := range created {
+		if takesVRFPortPackets(f) {
+			sids = append(sids, sidFunctionErrorIdentifier(f))
+		}
+	}
+	if len(sids) == 0 {
+		return
+	}
+	ports, err := s.vrfPorts()
+	if err != nil {
+		s.logger.Warn("cannot check the VRF member ports for the new local SIDs", zap.Error(err))
+		return
+	}
+	if len(ports) == 0 {
+		return
+	}
+	names := make([]string, 0, len(ports))
+	for _, p := range ports {
+		names = append(names, p.VRF+"/"+p.Interface)
+	}
+	s.logger.Warn("local SIDs without a VRF take packets from VRF member ports that are not access circuits: "+
+		"their lookups for those packets follow the host's rules, into the VRF's table with the l3mdev rule "+
+		"and into main without it; make each port an AC of its VRF (vbctl vrf ac-add / vrfs.entries[].acs) "+
+		"or take it out of the VRF device",
+		zap.Strings("sids", sids), zap.Strings("ports", names))
+}
+
+// takesVRFPortPackets reports a local SID that looks a packet up on the
+// port it came in on: any SID without a VRF, except the L2 behaviours, which
+// forward without a FIB lookup.
+func takesVRFPortPackets(f *v1.SidFunction) bool {
+	if f.GetVrfName() != "" {
+		return false
+	}
+	switch f.GetAction() {
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2V,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M:
+		return false
+	}
+	return true
 }
 
 // createOneSidFunction owns the per-entry lifecycle of a SidFunctionCreate
