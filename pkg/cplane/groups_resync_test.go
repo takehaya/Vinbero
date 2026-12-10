@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -501,6 +502,34 @@ func TestScheduledGroupRepairIsDropped(t *testing.T) {
 		if !st.DeliveryIdle || st.OutputFailure != "" {
 			t.Fatalf("the replacement: idle %t, output %q", st.DeliveryIdle, st.OutputFailure)
 		}
+	})
+	t.Run("marked dead", func(t *testing.T) {
+		m, src, p, before := refused(t)
+		m.markPluginDead(p)
+		time.Sleep(2 * delay)
+		m.mu.Lock()
+		pending, scheduled := p.pendingSnapshots, p.resyncTimer != nil
+		m.mu.Unlock()
+		if n := src.snapshotCount() - before; n != 0 || pending != 0 || scheduled {
+			t.Fatalf("%d replays of a dead plugin, %d pending, scheduled %t", n, pending, scheduled)
+		}
+	})
+	t.Run("instance restarted", func(t *testing.T) {
+		m, src, p, before := refused(t)
+		setGroupLimit(p, 0)
+		m.instanceFailed(p, errors.New("trap"))
+		waitDelivered(t, m, "custom-behavior")
+		time.Sleep(2 * delay)
+		// The restart's own replay restates and is taken whole; the repair
+		// scheduled for the refusal before it starts nothing, and the run
+		// of refusals is not forgotten by the restart.
+		if n := src.snapshotCount() - before; n != 1 {
+			t.Fatalf("%d replays after the restart, want its own only", n)
+		}
+		if n, scheduled, _ := resyncState(m, p); n != 1 || scheduled {
+			t.Fatalf("after the restart: resyncs %d, scheduled %t", n, scheduled)
+		}
+		waitFor(t, "idle", func() bool { st, _ := m.StatsFor("custom-behavior"); return st.DeliveryIdle })
 	})
 	t.Run("another replay began", func(t *testing.T) {
 		m, src, p, before := refused(t)
