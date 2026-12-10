@@ -473,7 +473,7 @@ func (e *EVPNExporter) installL2SID(locatorName string, bdID uint16, bridgeIfind
 func (e *EVPNExporter) removeL2SID(sid netip.Addr) error {
 	prefix := sid.String() + "/128"
 	if err := e.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
-		if !removedDespiteError(e.sidOps, prefix) {
+		if !removedDespiteError(e.sidOps, sid) {
 			e.logger.Warn("delete L2 endpoint SID; keeping it allocated to avoid reuse",
 				zap.String("sid", sid.String()), zap.Error(err))
 			return err

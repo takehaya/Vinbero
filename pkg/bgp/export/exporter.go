@@ -909,7 +909,7 @@ func (e *Exporter) removeEndpointSID(sid netip.Addr) {
 	}
 	prefix := sid.String() + "/128"
 	if err := e.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
-		if !removedDespiteError(e.sidOps, prefix) {
+		if !removedDespiteError(e.sidOps, sid) {
 			// The entry may still be installed: keep its function from the
 			// next allocation, as removeL2SID does. It stays in use until a
 			// restart.

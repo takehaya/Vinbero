@@ -73,6 +73,24 @@ func TestDisableVRFReleasesTheFunctionOfAPartialDelete(t *testing.T) {
 	}
 }
 
+// A partial delete with another prefix still installed at the address
+// keeps the function: that entry still decaps there.
+func TestDisableVRFPartialDeleteKeepsTheFunctionOfASharedAddress(t *testing.T) {
+	e, _, _ := newTestExporter(t)
+	ops := newListingSidOps()
+	e.sidOps = ops
+	if _, err := e.EnableVRF(testBinding()); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+	ops.entries["fd00:1:1:10::/64"] = true
+	ops.partial["fd00:1:1:10::/128"] = true
+	e.DisableVRF("vrf1")
+	fn := uint32(0x10)
+	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err == nil {
+		t.Error("function 0x10 released while another entry is installed at its address")
+	}
+}
+
 // The same for a bridge domain's End.DT2U / End.DT2M SIDs.
 func TestDisableBDReleasesTheFunctionOfAPartialDelete(t *testing.T) {
 	e, _, _ := newTestEVPNExporter(t)
