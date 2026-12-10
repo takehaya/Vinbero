@@ -203,7 +203,7 @@ func (s *InstalledSIDs) SweepStale() int {
 			delete(s.stale, sid)
 			continue
 		}
-		if err := s.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
+		if err := s.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil && !entryGone(s.sidOps, prefix) {
 			s.logger.Warn("remove an earlier run's exporter SID; its function stays in use",
 				zap.String("sid", sid.String()), zap.Error(err))
 			continue
@@ -219,6 +219,33 @@ func (s *InstalledSIDs) SweepStale() int {
 		s.logger.Info("removed the earlier run's exporter SIDs nothing took back", zap.Int("sids", n))
 	}
 	return n
+}
+
+// Pending reports how many earlier-run exporter SIDs SweepStale has not
+// removed yet.
+func (s *InstalledSIDs) Pending() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.stale)
+}
+
+// entryGone reports whether prefix has no entry, for a delete that returned
+// an error: one that failed after removing the entry (on its owner row) has
+// done its part, and the freed aux index may be reused by the next write at
+// the address, so the entry check of a later try could no longer tell that
+// write from the removed entry. A map that cannot be read reports false.
+func entryGone(sidOps interface {
+	ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error)
+}, prefix string) bool {
+	entries, err := sidOps.ListSidFunctions()
+	if err != nil {
+		return false
+	}
+	_, ok := entries[prefix]
+	return !ok
 }
 
 // entriesByAddress lists the installed entries' prefixes by masked address.
