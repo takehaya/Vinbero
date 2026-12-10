@@ -40,6 +40,35 @@ func SnapshotLinks() (Links, error) {
 	return out, nil
 }
 
+// SnapshotLink reads one interface by name into a single-entry Links map, for
+// checking an untagged AC port without dumping every port of the VRF. A
+// missing interface returns an empty map and no error.
+func SnapshotLink(name string) (Links, error) {
+	l, err := netlink.LinkByName(name)
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return Links{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read link %q: %w", name, err)
+	}
+	return Links{uint32(l.Attrs().Index): linkInfoOf(l)}, nil
+}
+
+// SnapshotLinkByIndex reads one interface by ifindex into a single-entry Links
+// map, for checking an untagged AC port (including one renamed since it was
+// attached) without dumping every port of the VRF. A missing interface returns
+// an empty map and no error.
+func SnapshotLinkByIndex(ifindex uint32) (Links, error) {
+	l, err := netlink.LinkByIndex(int(ifindex))
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return Links{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read link ifindex %d: %w", ifindex, err)
+	}
+	return Links{uint32(l.Attrs().Index): linkInfoOf(l)}, nil
+}
+
 // SnapshotMembers reads what MembersWithoutAC needs to check the one VRF
 // whose device is vrfIfindex: the ports of that device, and the parents of
 // the VLAN subinterfaces among them. The kernel is asked for the device's
@@ -309,12 +338,36 @@ func (m *Manager) MembersWithoutAC(links Links, only string) []MemberWithoutAC {
 // MembersWithoutAC.
 func (m *Manager) WarnMembersWithoutAC(links Links, only string, lg *zap.Logger) {
 	for _, f := range m.MembersWithoutAC(links, only) {
-		lg.Warn("VRF member port is not an access circuit of its VRF: packets from it are in the global VRF, "+
-			"and their encapsulation is dropped at the VRF table's unreachable default; "+
-			"make the port an AC of the VRF (vbctl vrf ac-add / vrfs.entries[].acs) or opt the VRF out (no_unreachable_default)",
-			zap.String("vrf", f.VRF), zap.String("interface", f.Interface),
-			zap.String("ac_interface", f.AC.Interface), zap.Uint16("ac_vlan", f.AC.VLAN))
+		logMemberWithoutAC(lg, f)
 	}
+}
+
+// WarnMembersWithoutACFor logs one warning per member reported by
+// MembersWithoutAC whose missing access circuit matches ac, or (when ifindex
+// is non-zero and present in links) whose interface name is links[ifindex].Name
+// with the same VLAN (handling an interface renamed since it was attached).
+func (m *Manager) WarnMembersWithoutACFor(links Links, only string, ac AC, ifindex uint32, lg *zap.Logger) {
+	var renamed AC
+	hasRenamed := false
+	if ifindex != 0 {
+		if l, ok := links[ifindex]; ok {
+			renamed = AC{Interface: l.Name, VLAN: ac.VLAN}
+			hasRenamed = true
+		}
+	}
+	for _, f := range m.MembersWithoutAC(links, only) {
+		if f.AC == ac || (hasRenamed && f.AC == renamed) {
+			logMemberWithoutAC(lg, f)
+		}
+	}
+}
+
+func logMemberWithoutAC(lg *zap.Logger, f MemberWithoutAC) {
+	lg.Warn("VRF member port is not an access circuit of its VRF: packets from it are in the global VRF, "+
+		"and their encapsulation is dropped at the VRF table's unreachable default; "+
+		"make the port an AC of the VRF (vbctl vrf ac-add / vrfs.entries[].acs) or opt the VRF out (no_unreachable_default)",
+		zap.String("vrf", f.VRF), zap.String("interface", f.Interface),
+		zap.String("ac_interface", f.AC.Interface), zap.Uint16("ac_vlan", f.AC.VLAN))
 }
 
 // L2CircuitOnClosedVRF is an L2 headend circuit on a port of a VRF whose

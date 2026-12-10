@@ -89,10 +89,21 @@ type VrfServer struct {
 	// SetL2CircuitPorts).
 	links func() (vrf.Links, error)
 	// members reads the ports of one VRF device and their VLAN parents
-	// (vrf.SnapshotMembers), for the member check after an AC removal.
+	// (vrf.SnapshotMembers), for the member check after a VLAN AC removal.
 	members func(vrfIfindex uint32) (vrf.Links, error)
-	l2Ports func() ([]uint32, error)
-	logger  *zap.Logger
+	// linkByName reads one interface by name (vrf.SnapshotLink), used when
+	// checking an untagged AC without an attachment tracker.
+	linkByName func(name string) (vrf.Links, error)
+	// linkByIndex reads one interface by ifindex (vrf.SnapshotLinkByIndex),
+	// for checking an untagged AC port (including a renamed one) without
+	// dumping every port of the VRF.
+	linkByIndex func(ifindex uint32) (vrf.Links, error)
+	// attached reports whether name may have Vinbero's XDP data plane attached,
+	// along with its tracked ifindex (0 if unknown, e.g. after a reconcile
+	// failure). Nil skips the pre-check.
+	attached func(name string) (uint32, bool)
+	l2Ports  func() ([]uint32, error)
+	logger   *zap.Logger
 	// mu serializes the mutation handlers' mutate+reconcile(+rollback)
 	// sequence and the device / bridge create+delete flows. SetIngressVrf /
 	// SetIngressPolicy replace the maps with a snapshot-then-rollback strategy
@@ -141,7 +152,15 @@ func NewVrfServer(mgr *vrf.Manager, prog vrf.Programmer, dev vrf.DeviceOps, sids
 		mu = &sync.Mutex{}
 	}
 	return &VrfServer{mgr: mgr, prog: prog, resolve: vrf.ResolveByName, dev: dev, sids: sids, bindings: bindings, bridges: bridges, fdb: fdb, evpn: evpn, evpnReplay: evpnReplay, mu: mu, grantLease: grantLease,
-		links: vrf.SnapshotLinks, members: vrf.SnapshotMembers, logger: zap.NewNop()}
+		links: vrf.SnapshotLinks, members: vrf.SnapshotMembers, linkByName: vrf.SnapshotLink, linkByIndex: vrf.SnapshotLinkByIndex, logger: zap.NewNop()}
+}
+
+// SetDeviceAttached installs the in-memory data-plane attachment check
+// (Vinbero.AttachedIfindex) so VrfAcRemove can skip netlink queries for
+// confirmed-detached interfaces and look up attached (including renamed)
+// interfaces by ifindex.
+func (s *VrfServer) SetDeviceAttached(fn func(name string) (uint32, bool)) {
+	s.attached = fn
 }
 
 // SetL2CircuitPorts installs the lister of the ports that carry an L2
@@ -952,10 +971,15 @@ func (s *VrfServer) VrfAcRemove(
 	req *connect.Request[v1.VrfAcRemoveRequest],
 ) (*connect.Response[v1.VrfAcRemoveResponse], error) {
 	s.mu.Lock()
-	saved, err := s.acRemoveLocked(req)
+	saved, removed, acVal, err := s.acRemoveLocked(req)
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	// The removal is already live in memory and the data plane, even if the
+	// state write below fails: check outside mu before waiting/returning.
+	if removed {
+		s.warnMembersWithoutAC(req.Msg.GetName(), acVal)
 	}
 	if err := saved(); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, notSaved("ac removed", err))
@@ -965,21 +989,21 @@ func (s *VrfServer) VrfAcRemove(
 
 // acRemoveLocked is VrfAcRemove's change. The caller holds mu, and waits
 // for saved after letting go of it.
-func (s *VrfServer) acRemoveLocked(req *connect.Request[v1.VrfAcRemoveRequest]) (func() error, error) {
+func (s *VrfServer) acRemoveLocked(req *connect.Request[v1.VrfAcRemoveRequest]) (func() error, bool, vrf.AC, error) {
 	ac := req.Msg.GetAc()
 	// Required fields: RemoveAC is idempotent on a genuinely-absent AC, but an
 	// empty name or interface is an operator typo, not a legitimate remove, so
 	// reject it instead of silently no-op'ing.
 	if req.Msg.GetName() == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("vrf name is required"))
+		return nil, false, vrf.AC{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("vrf name is required"))
 	}
 	if ac.GetInterfaceName() == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("ac interface_name is required"))
+		return nil, false, vrf.AC{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("ac interface_name is required"))
 	}
 	// Range-check before the uint16 cast: a vlan past 4095 would wrap (e.g.
 	// 4096 -> 0) and delete a different AC than the operator named.
 	if ac.GetVlan() > 4095 {
-		return nil, connect.NewError(connect.CodeInvalidArgument,
+		return nil, false, vrf.AC{}, connect.NewError(connect.CodeInvalidArgument,
 			fmt.Errorf("vlan %d out of range (0..4095)", ac.GetVlan()))
 	}
 	name := req.Msg.GetName()
@@ -1002,32 +1026,64 @@ func (s *VrfServer) acRemoveLocked(req *connect.Request[v1.VrfAcRemoveRequest]) 
 		}
 	}
 	if err := s.reconcileOrRollback(undo); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, false, vrf.AC{}, connect.NewError(connect.CodeInternal, err)
 	}
 	saved := s.mgr.SaveLater()
-	// The removal can leave a member port of the VRF without an AC, whose
-	// encapsulation the unreachable default then drops: name it.
-	if removed {
-		s.warnMembersWithoutAC(name)
-	}
-	return saved, nil
+	return saved, removed, acVal, nil
 }
 
-// warnMembersWithoutAC warns about the member ports of the VRF name that no
-// AC covers. It reads only that VRF's ports (members), not every link: an AC
-// removal runs on every Pod deletion, and only a VRF whose table ends in the
-// unreachable default can have such a port.
-func (s *VrfServer) warnMembersWithoutAC(name string) {
+// warnMembersWithoutAC warns if removing ac from the VRF name left the port(s)
+// covered by ac without an AC. It skips netlink when the VRF table is open or
+// when Vinbero has confirmed that ac.Interface is not attached to its XDP data
+// plane (including every clean Pod deletion, where DetachDevice runs before
+// VrfAcRemove). For an untagged AC on an attached (or uncertain-detach)
+// interface with a known ifindex it reads only that interface by ifindex
+// (handling renames too); for a VLAN AC it reads the VRF's ports and filters
+// warnings to ac (matching by name or tracked ifindex). When attachment state
+// is uncertain and its ifindex is unknown, it falls back to checking all ports
+// of the VRF.
+func (s *VrfServer) warnMembersWithoutAC(name string, ac vrf.AC) {
 	ifindex, closed := s.mgr.ClosedDevice(name)
 	if !closed {
 		return
 	}
-	links, err := s.members(ifindex)
+	var (
+		attachedIfindex uint32
+		unknownIfindex  bool
+	)
+	if s.attached != nil {
+		idx, ok := s.attached(ac.Interface)
+		if !ok {
+			return
+		}
+		attachedIfindex = idx
+		unknownIfindex = idx == 0
+	}
+	var (
+		links vrf.Links
+		err   error
+	)
+	switch {
+	case unknownIfindex:
+		links, err = s.members(ifindex)
+		if err != nil {
+			s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
+			return
+		}
+		s.mgr.WarnMembersWithoutAC(links, name, s.logger)
+		return
+	case ac.VLAN == 0 && attachedIfindex != 0:
+		links, err = s.linkByIndex(attachedIfindex)
+	case ac.VLAN == 0:
+		links, err = s.linkByName(ac.Interface)
+	default:
+		links, err = s.members(ifindex)
+	}
 	if err != nil {
 		s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
 		return
 	}
-	s.mgr.WarnMembersWithoutAC(links, name, s.logger)
+	s.mgr.WarnMembersWithoutACFor(links, name, ac, attachedIfindex, s.logger)
 }
 
 func (s *VrfServer) VrfSetPolicy(

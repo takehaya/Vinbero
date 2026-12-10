@@ -562,3 +562,192 @@ func TestDetachDevice_RepeatWaitsForTheFirstWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// AttachedIfindex returns (0, false) only when detachment is confirmed: a
+// failed Unpin on detach or a failed TC attach leaving a taken-over XDP link
+// pinned keeps reporting (ifindex, true) until a clean re-attach and detach.
+func TestAttachedIfindex_PreservesUncertainDetachAndRollback(t *testing.T) {
+	ops := newFakeLinkOps("vb0", "vb1")
+	pins := newFakePins(ops)
+	v := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state.json"))
+	v.pins = pins
+
+	if idx, ok := v.AttachedIfindex("vb0"); ok || idx != 0 {
+		t.Fatalf("before attach: AttachedIfindex = (%d, %v), want (0, false)", idx, ok)
+	}
+	if _, err := v.AttachDevice("vb0", ""); err != nil {
+		t.Fatalf("AttachDevice vb0: %v", err)
+	}
+	wantIdx := uint32(ops.ifindexes["vb0"])
+	if idx, ok := v.AttachedIfindex("vb0"); !ok || idx != wantIdx {
+		t.Fatalf("while attached: AttachedIfindex = (%d, %v), want (%d, true)", idx, ok, wantIdx)
+	}
+
+	// Simulate graceful-restart Unpin failure on detach: the pinned XDP link
+	// stays attached in the kernel even though v.attached drops the record.
+	pins.unpinErr = errors.New("bpffs read-only")
+	if err := v.DetachDevice("vb0"); err == nil {
+		t.Fatal("DetachDevice with failing Unpin succeeded, want error")
+	}
+	if idx, ok := v.AttachedIfindex("vb0"); !ok || idx != wantIdx {
+		t.Fatalf("after failed detach: AttachedIfindex = (%d, %v), want (%d, true)", idx, ok, wantIdx)
+	}
+	// A retried DetachDevice hits detachRecordLocked (no kernel link close)
+	// and must not falsely clear uncertainAttach.
+	_ = v.DetachDevice("vb0")
+	if idx, ok := v.AttachedIfindex("vb0"); !ok || idx != wantIdx {
+		t.Fatalf("after retried detach: AttachedIfindex = (%d, %v), want (%d, true)", idx, ok, wantIdx)
+	}
+
+	// Once Unpin recovers, a clean re-attach and detach clears the uncertain mark.
+	pins.unpinErr = nil
+	if _, err := v.AttachDevice("vb0", ""); err != nil {
+		t.Fatalf("re-attach vb0: %v", err)
+	}
+	if err := v.DetachDevice("vb0"); err != nil {
+		t.Fatalf("clean detach vb0: %v", err)
+	}
+	if idx, ok := v.AttachedIfindex("vb0"); ok || idx != 0 {
+		t.Fatalf("after clean detach: AttachedIfindex = (%d, %v), want (0, false)", idx, ok)
+	}
+
+	// Simulate TC attach failure while a taken-over XDP pin remains attached.
+	if _, err := v.AttachDevice("vb1", ""); err != nil {
+		t.Fatalf("AttachDevice vb1: %v", err)
+	}
+	v2 := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state2.json"))
+	v2.pins = pins
+	ops.tcErr = errors.New("tc attach failed")
+	delete(pins.pinned, pinName(pinTCX, ops.ifindexes["vb1"], ""))
+	if _, err := v2.AttachDevice("vb1", ""); err == nil {
+		t.Fatal("AttachDevice vb1 with failing TC succeeded, want error")
+	}
+	wantIdx1 := uint32(ops.ifindexes["vb1"])
+	if idx, ok := v2.AttachedIfindex("vb1"); !ok || idx != wantIdx1 {
+		t.Fatalf("after taken-over XDP rollback: AttachedIfindex = (%d, %v), want (%d, true)", idx, ok, wantIdx1)
+	}
+
+	// Rename + failed Unpin on detach: even though the old name is no longer
+	// found by v.alive (so DetachDevice swallows closeErr), the raw unpin error
+	// must keep the original ifindex marked uncertain.
+	ops.tcErr = nil
+	ops.ifindexes["vb2"] = 30
+	if _, err := v.AttachDevice("vb2", ""); err != nil {
+		t.Fatalf("AttachDevice vb2: %v", err)
+	}
+	delete(ops.ifindexes, "vb2")
+	ops.ifindexes["vb2-renamed"] = 30
+	pins.unpinErr = errors.New("bpffs read-only")
+	if err := v.DetachDevice("vb2"); err != nil {
+		t.Fatalf("DetachDevice renamed vb2: %v", err)
+	}
+	if idx, ok := v.AttachedIfindex("vb2"); !ok || idx != 30 {
+		t.Fatalf("after renamed failed-Unpin detach: AttachedIfindex = (%d, %v), want (30, true)", idx, ok)
+	}
+	pins.unpinErr = nil
+
+	// XDP-stage graceful-restart take failure: an unreadable pinned XDP link
+	// may still be attached in the kernel, so AttachedIfindex must stay true.
+	ops.ifindexes["vb3"] = 31
+	pins.takeErr = map[string]error{pinXDP: errors.New("corrupt xdp pin")}
+	if _, err := v.AttachDevice("vb3", ""); err == nil {
+		t.Fatal("AttachDevice vb3 with takeErr succeeded, want error")
+	}
+	if idx, ok := v.AttachedIfindex("vb3"); !ok || idx != 31 {
+		t.Fatalf("after XDP pin take failure: AttachedIfindex = (%d, %v), want (31, true)", idx, ok)
+	}
+	pins.takeErr = nil
+
+	// reattachLocked failure after failed detach cleanup: TakeOverPrograms
+	// drops v.attached[name] but must preserve uncertainAttach with its ifindex.
+	ops.ifindexes["vb4"] = 32
+	if _, err := v.AttachDevice("vb4", ""); err != nil {
+		t.Fatalf("AttachDevice vb4: %v", err)
+	}
+	v3 := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state3.json"))
+	v3.pins = pins
+	if _, err := v3.AttachDevice("vb4", ""); err != nil {
+		t.Fatalf("v3 take-over AttachDevice vb4: %v", err)
+	}
+	ops.replaceErr = errors.New("replace unsupported")
+	pins.unpinErr = errors.New("bpffs read-only")
+	// Force reattachLocked to fail before openLinks (invalid mode), verifying
+	// that reattachLocked itself preserves uncertainAttach after closeErr != nil.
+	v3.devMu.Lock()
+	v3.attached["vb4"].Mode = "invalid"
+	v3.devMu.Unlock()
+	if err := v3.TakeOverPrograms(); err == nil {
+		t.Fatal("TakeOverPrograms succeeded, want error")
+	}
+	if idx, ok := v3.AttachedIfindex("vb4"); !ok || idx != 32 {
+		t.Fatalf("after failed reattachLocked: AttachedIfindex = (%d, %v), want (32, true)", idx, ok)
+	}
+
+	// XDP attach failure under graceful restart (after TCX succeeds and rolls
+	// back): openLinks must keep the ifindex marked uncertain while v.pins != nil.
+	ops.replaceErr = nil
+	ops.xdpErr = errors.New("xdp attach failed")
+	pins.unpinErr = nil
+	ops.ifindexes["vb5"] = 33
+	if _, err := v.AttachDevice("vb5", ""); err == nil {
+		t.Fatal("AttachDevice vb5 with failing XDP succeeded, want error")
+	}
+	if idx, ok := v.AttachedIfindex("vb5"); !ok || idx != 33 {
+		t.Fatalf("after graceful-restart XDP attach failure: AttachedIfindex = (%d, %v), want (33, true)", idx, ok)
+	}
+	ops.xdpErr = nil
+
+	// dropLocked cleanup failure: closeAttachments error while dropping a stale
+	// attachment must keep the ifindex marked uncertain.
+	ops.ifindexes["vb6"] = 34
+	if _, err := v.AttachDevice("vb6", ""); err != nil {
+		t.Fatalf("AttachDevice vb6: %v", err)
+	}
+	pins.unpinErr = errors.New("bpffs read-only")
+	v.devMu.Lock()
+	v.dropLocked(v.attached["vb6"], "stale")
+	v.devMu.Unlock()
+	if idx, ok := v.AttachedIfindex("vb6"); !ok || idx != 34 {
+		t.Fatalf("after dropLocked close error: AttachedIfindex = (%d, %v), want (34, true)", idx, ok)
+	}
+	pins.unpinErr = nil
+
+	// Startup ReconcileDevices failure: non-ErrNoInterface attach failure marks
+	// uncertainAttach with the resolved ifindex (or 0 when lookup itself fails).
+	reconcileState := filepath.Join(t.TempDir(), "reconcile.json")
+	rm, err := netresource.NewResourceManager(reconcileState, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rm.AddDevice("vb7", "generic"); err != nil {
+		t.Fatal(err)
+	}
+	rOps := newFakeLinkOps("vb7")
+	rOps.ifindexes["vb7"] = 35
+	rOps.xdpErr = errors.New("xdp attach failed")
+	vr := newTestVinbero(t, rOps, reconcileState)
+	if err := vr.ReconcileDevices(); err != nil {
+		t.Fatalf("ReconcileDevices (known ifindex): %v", err)
+	}
+	if idx, ok := vr.AttachedIfindex("vb7"); !ok || idx != 35 {
+		t.Fatalf("after ReconcileDevices failure (known ifindex): AttachedIfindex = (%d, %v), want (35, true)", idx, ok)
+	}
+
+	reconcileUnknownState := filepath.Join(t.TempDir(), "reconcile-unknown.json")
+	rmUnknown, err := netresource.NewResourceManager(reconcileUnknownState, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rmUnknown.AddDevice("vb8", "generic"); err != nil {
+		t.Fatal(err)
+	}
+	rOpsUnknown := newFakeLinkOps()
+	rOpsUnknown.lookupErr = errors.New("netlink busy")
+	vrUnknown := newTestVinbero(t, rOpsUnknown, reconcileUnknownState)
+	if err := vrUnknown.ReconcileDevices(); err != nil {
+		t.Fatalf("ReconcileDevices (unknown ifindex): %v", err)
+	}
+	if idx, ok := vrUnknown.AttachedIfindex("vb8"); !ok || idx != 0 {
+		t.Fatalf("after ReconcileDevices failure (unknown ifindex): AttachedIfindex = (%d, %v), want (0, true)", idx, ok)
+	}
+}
