@@ -258,10 +258,11 @@ func (p *PluginOps) settleReplay() (unstated, whole bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	whole = p.groupRefused == ""
-	// A retired instance's publication applied nothing, so it repairs
-	// nothing the name's current instance shows.
+	// A retired instance's publication applied nothing, and an instance
+	// that is no longer the current one does not speak for it: neither
+	// repairs what the name's current instance shows.
 	if whole && !p.retired {
-		p.refusal.end()
+		p.refusal.endFor(p)
 	}
 	return p.settleGroupEpochLocked(), whole
 }

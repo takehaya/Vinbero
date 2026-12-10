@@ -132,3 +132,70 @@ func TestRetiredPublicationKeepsTheRefusal(t *testing.T) {
 		})
 	}
 }
+
+// The old instance's publication can pass its live check, then complete
+// after the successor is visible and before teardown retires the old one.
+// The record changes owner before the successor is visible, so that
+// publication ends neither the successor's refusal nor its stopped
+// marker. The manager's share is driven here directly: the publication
+// cannot be held past its live check without holding the apply lock its
+// settle takes.
+func TestSupersededPublicationKeepsTheSuccessorsRefusal(t *testing.T) {
+	m := &Manager{}
+	old, _ := compositionOps(t)
+	succ, _ := compositionOps(t)
+	m.mu.Lock()
+	m.shareRefusalLocked("custom-behavior", old)
+	m.shareRefusalLocked("custom-behavior", succ)
+	m.mu.Unlock()
+	succ.mu.Lock()
+	succ.refuseGroupsLocked("apply commit: the successor's declaration")
+	succ.mu.Unlock()
+	succ.stopGroupRepair()
+
+	old.beginInputReplay()
+	if _, whole := old.settleReplay(); !whole {
+		t.Fatal("the old instance's replay was not whole; the test proves nothing")
+	}
+	_, _, failure := succ.OutputState()
+	if !strings.Contains(failure, "the successor's declaration") || !strings.Contains(failure, "stopped replaying") {
+		t.Fatalf("after the old instance's publication: %q", failure)
+	}
+	// The current instance's whole replay does end it.
+	succ.mu.Lock()
+	succ.groupRefused = ""
+	succ.mu.Unlock()
+	succ.beginInputReplay()
+	succ.settleReplay()
+	if _, _, failure := succ.OutputState(); failure != "" {
+		t.Fatalf("after the current instance's whole replay: %q", failure)
+	}
+}
+
+// A successful unregister drops the name's record: a later registration
+// of the name starts without the refusal, and the manager keeps nothing
+// for a name it no longer has.
+func TestUnregisterDropsTheRefusalRecord(t *testing.T) {
+	m, src, _, p, _ := resyncManager(t, BackendNative, time.Hour)
+	src.emit("custom-behavior", resyncRoutes(t, 1)[0])
+	waitDelivered(t, m, "custom-behavior")
+	p.ops.mu.Lock()
+	p.ops.refuseGroupsLocked("apply commit: before the unregister")
+	p.ops.mu.Unlock()
+	if err := m.Unregister(context.Background(), "custom-behavior"); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, kept := m.refusals["custom-behavior"]
+	m.mu.Unlock()
+	if kept {
+		t.Fatal("the manager kept the record of an unregistered name")
+	}
+	if err := m.Register(context.Background(), p.reg); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, m, "custom-behavior")
+	if st, _ := m.StatsFor("custom-behavior"); st.OutputFailure != "" {
+		t.Fatalf("a new registration of the name: %q", st.OutputFailure)
+	}
+}

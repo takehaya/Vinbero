@@ -15,10 +15,16 @@ import "sync"
 // published with every groups transaction taken, or when a flush of the
 // name's outputs succeeds. The stopped marker also ends when a new
 // instance is installed, whose registration replay is the next repair.
+//
+// The current instance is owner: the last one given the record, which
+// changes before the new instance is visible. An older instance whose
+// publication is still under way then ends nothing. A record no manager
+// has shared has no owner and belongs to the instance that made it.
 type groupRefusal struct {
 	mu      sync.Mutex
 	reason  string
 	stopped bool
+	owner   *PluginOps
 }
 
 func (r *groupRefusal) refuse(reason string) {
@@ -33,16 +39,29 @@ func (r *groupRefusal) stop() {
 	r.stopped = true
 }
 
-// newInstance ends the stopped marker for an instance about to replay.
-func (r *groupRefusal) newInstance() {
+// newInstance makes ops, about to replay, the current instance and ends
+// the stopped marker.
+func (r *groupRefusal) newInstance(ops *PluginOps) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.stopped = false
+	r.owner, r.stopped = ops, false
 }
 
+// end ends the refusal whoever ends it: a flush of the name's outputs.
 func (r *groupRefusal) end() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.reason, r.stopped = "", false
+}
+
+// endFor ends the refusal for a replay of ops taken whole, only if ops is
+// the current instance.
+func (r *groupRefusal) endFor(ops *PluginOps) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.owner != nil && r.owner != ops {
+		return
+	}
 	r.reason, r.stopped = "", false
 }
 
@@ -69,6 +88,6 @@ func (m *Manager) shareRefusalLocked(name string, ops *PluginOps) {
 	if own, _ := ops.refusal.state(); own != "" {
 		r.refuse(own)
 	}
-	r.newInstance()
+	r.newInstance(ops)
 	ops.refusal = r
 }

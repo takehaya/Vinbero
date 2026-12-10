@@ -203,7 +203,8 @@ type Manager struct {
 	mu      sync.Mutex
 	plugins map[string]*plugin
 	// refusals is the shown groups refusal of each plugin name (see
-	// groups_refusal.go). Guarded by mu; entries are cleared, never removed.
+	// groups_refusal.go). Guarded by mu; a successful unregister removes
+	// the name's entry.
 	refusals        map[string]*groupRefusal
 	tentativeClaims *tentativeClaimView
 	closed          bool
@@ -1411,6 +1412,10 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: remove plugin %q from store: %w", name, err)
 	}
+	// The name's outputs are gone, so is what it showed about them.
+	m.mu.Lock()
+	delete(m.refusals, name)
+	m.mu.Unlock()
 
 	if ds, ok := m.source.(delegationSource); ok {
 		ds.SetDelegation(name, nil)
