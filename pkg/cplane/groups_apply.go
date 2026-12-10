@@ -189,9 +189,6 @@ func (p *PluginOps) inheritGroups(old *PluginOps) {
 	defer p.applyMu.Unlock()
 	p.groups.groups, p.groups.byOutput, p.groups.stamp, p.groups.condemned = old.groups.groups, old.groups.byOutput, 0, nil
 	old.groups.groups, old.groups.byOutput, old.groups.stamp, old.groups.condemned = nil, nil, 0, nil
-	for _, g := range p.groups.groups {
-		g.gen = 0
-	}
 	p.groups.sources.adopt(p.groups.groups)
 }
 

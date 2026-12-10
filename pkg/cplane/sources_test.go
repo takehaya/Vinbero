@@ -888,9 +888,10 @@ func TestSourcesHandoffRemovesCondemnedGroups(t *testing.T) {
 }
 
 // A replacement whose first event for a source, before it adopts the
-// groups, is a withdrawal and whose next is a new advertisement: it never
-// knew the path's earlier contexts, so the inherited group naming the
-// source is condemned and removed, though its registration replay fails.
+// groups, is a withdrawal and whose next is a new advertisement: it holds
+// the path its predecessor knew, so the inherited group naming the source
+// is condemned and removed, though its registration replay fails, and the
+// group of a source no event touched stays.
 func TestSourcesHandoffWithdrawAdvertiseBeforeAdoption(t *testing.T) {
 	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
 	_, r1 := twoRoutes(t, m, src, ops, p)
@@ -916,6 +917,136 @@ func TestSourcesHandoffWithdrawAdvertiseBeforeAdoption(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the inherited group of a withdrawn source to go", func() bool { return !installed(ops, "10.1.9.0/24") })
+	if !installed(ops, "10.1.1.0/24") {
+		t.Fatalf("an inherited group of an untouched source went: %v", sortedV4(ops))
+	}
+}
+
+// After the adoption, the replacement's first event for a source is an
+// advertisement in the same context: the source is still live there, so
+// the inherited group naming it stays.
+func TestSourcesHandoffSameContextAdvertisementKeepsTheGroup(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, p)
+	src.mu.Lock()
+	src.snapshotErr = errors.New("no rib")
+	src.mu.Unlock()
+	if err := m.Register(context.Background(), p.reg); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	next := m.plugins["custom-behavior"]
+	m.mu.Unlock()
+	src.emit("custom-behavior", vpnPath(t, "10.1.0.0/24", "fd00:2::7"))
+	waitDelivered(t, m, "custom-behavior")
+	next.ops.sweepCondemned(true, true)
+	if got := sortedV4(ops); !slices.Equal(got, []string{"10.1.0.0/24", "10.1.1.0/24", "10.1.9.0/24"}) {
+		t.Fatalf("entries after a same-context advertisement: %v", got)
+	}
+}
+
+// A group the old generation checked before the registry switched and
+// indexed after it is judged by the successor: a withdrawal and a new
+// advertisement the successor saw in between condemn it at the adoption,
+// and a group of a source no event touched stays.
+func TestSourcesHandoffCondemnsAGroupCheckedBeforeTheSwap(t *testing.T) {
+	_, _, old := trackedOps(t)
+	_, _, next := trackedOps(t)
+	w1, h1 := pathKeyOf("one")
+	_, h2 := pathKeyOf("two")
+	handPath(old, "one", 1, "mobile")
+	handPath(old, "two", 2, "mobile")
+	ok, gen := old.declarable(withSources(grp("a", [2]byte{1, 1}), h1))
+	if !ok {
+		t.Fatal("the source is not live before the swap")
+	}
+	a := &outputGroup{context: "mobile", sources: []uint64{h1}, gen: gen}
+	b := &outputGroup{context: "mobile", sources: []uint64{h2}, gen: gen}
+	old.handOver(next)
+	next.see(w1, 3)
+	handPath(next, "one", 3)
+	handPath(next, "one", 4, "mobile") // advertised again and handed
+	old.name("a", a, true)
+	if len(old.condemned) != 0 {
+		t.Fatal("the closed tracker condemned a group")
+	}
+	next.adopt(map[string]*outputGroup{"a": a, "b": b})
+	var keys []string
+	for _, c := range next.condemned {
+		keys = append(keys, c.key)
+	}
+	if !slices.Equal(keys, []string{"a"}) {
+		t.Fatalf("condemned at the adoption: %v", keys)
+	}
+}
+
+// A path the worker handed out of every context is forgotten; when it is
+// made again, a group checked before is condemned when it is indexed.
+func TestSourcesRemadePathCondemnsAGroupCheckedBefore(t *testing.T) {
+	_, _, tracker := trackedOps(t)
+	w1, h1 := pathKeyOf("one")
+	handPath(tracker, "one", 1, "mobile")
+	_, gen := tracker.declarable(withSources(grp("a", [2]byte{1, 1}), h1))
+	tracker.see(w1, 2)
+	handPath(tracker, "one", 2)
+	handPath(tracker, "one", 3, "mobile")
+	tracker.name("a", &outputGroup{context: "mobile", sources: []uint64{h1}, gen: gen}, true)
+	if len(tracker.condemned) != 1 {
+		t.Fatal("a group checked before its source's path was forgotten was not condemned")
+	}
+}
+
+// A handler that resolved the old generation and reaches its tracker after
+// the registry switched hands the event to the successor, while the old
+// worker is still inside a call and the old generation not torn down.
+func TestSourcesHandoffReroutesALateHandler(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	entered, release := stall(t, p)
+	src.emit("custom-behavior", r1)
+	waitEntered(t, entered)
+	resolved, proceed := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	p.input.sources.handle = func(k sdk.BGPPathKey) uint64 {
+		once.Do(func() { close(resolved); <-proceed })
+		return sourceHandle(k)
+	}
+	emitted := make(chan struct{})
+	go func() {
+		defer close(emitted)
+		src.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	}()
+	<-resolved
+	done := make(chan error, 1)
+	go func() { done <- m.Register(context.Background(), p.reg) }()
+	var next *plugin
+	waitFor(t, "the successor to be installed", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		next = m.plugins["custom-behavior"]
+		return next != p
+	})
+	// Until the old worker returns, Register is in teardown and nothing
+	// but live events reaches the successor's worker.
+	next.worker.mu.Lock()
+	before := next.worker.submitted
+	next.worker.mu.Unlock()
+	close(proceed)
+	<-emitted
+	next.worker.mu.Lock()
+	reached := next.worker.submitted - before
+	next.worker.mu.Unlock()
+	p.input.sources.mu.Lock()
+	kept := len(p.input.sources.paths)
+	p.input.sources.mu.Unlock()
+	if reached != 1 || kept != 0 {
+		t.Fatalf("the late event reached the successor %d times; the old tracker holds %d paths", reached, kept)
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the group of the withdrawn source to go", func() bool { return !installed(ops, "10.1.9.0/24") })
 }
 
 // A successor adopts its predecessor's groups and checks them against the
@@ -930,6 +1061,7 @@ func TestSourcesHandoffCondemnsOnEventsSeenBySuccessor(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { m.teardown(ctx, next) })
+	handOverSources(p, next, true)
 	next.input.sources.see(EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24")), m.seq.Add(1))
 	next.ops.inheritGroups(p.ops)
 	waitFor(t, "the adopted groups of a withdrawn source to go", func() bool {

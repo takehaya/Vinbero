@@ -66,12 +66,9 @@ type sourceTracker struct {
 	// overflowed is set when the tracker went over its bound: no source is
 	// live until the next replay starts.
 	overflowed bool
-	// keepAll keeps the paths of every event until a predecessor's groups
-	// are adopted or a replay starts, so the adoption can tell what changed
-	// since this generation began receiving events.
-	keepAll bool
-	// closed is set when the plugin's worker stopped: an event that reaches
-	// the tracker afterwards belongs to the plugin's successor.
+	// closed is set when the registry switched to the plugin's successor:
+	// an event that reaches the tracker afterwards belongs to the successor,
+	// and the tracker holds no path and judges no group.
 	closed bool
 	// lossOwed is set when the tracker went over its bound: the plugin's
 	// input is lost. It and collision, the first two paths found sharing a
@@ -96,6 +93,8 @@ type sourcePath struct {
 	seen      *seenEvent
 	// outGen is the generation of the last event that took the path out
 	// of a context: a group checked before it is condemned when indexed.
+	// A path is forgotten only after such an event or a replay's start, so
+	// one made again starts at the generation it is made in.
 	outGen uint64
 }
 
@@ -120,7 +119,7 @@ func newSourceTracker(policy *inputPolicy, logger *zap.Logger) *sourceTracker {
 	return &sourceTracker{
 		policy: policy, logger: logger, limit: sourcePathsPerMaxPath * policy.maxPaths, stale: sourceStaleAfter,
 		handle: sourceHandle, wake: func() {},
-		paths: map[uint64]*sourcePath{}, named: map[uint64]map[string]string{}, keepAll: true,
+		paths: map[uint64]*sourcePath{}, named: map[uint64]map[string]string{},
 	}
 }
 
@@ -201,12 +200,32 @@ func (t *sourceTracker) report() (lost bool) {
 	return lost
 }
 
-// close marks the plugin's worker stopped. What the tracker condemned
-// until then is settled by the caller.
-func (t *sourceTracker) close() {
+// handOverSources runs at the registry swap, under the manager's mutex.
+// The old generation's tracker is closed, and with its input preserved its
+// paths and generation move to the successor's, which starts from them and
+// infers nothing. What the old tracker condemned is settled at its teardown.
+func handOverSources(old, next *plugin, preserve bool) {
+	if old == nil || old.input.tracker() == nil {
+		return
+	}
+	var to *sourceTracker
+	if preserve {
+		to = next.input.tracker()
+	}
+	old.input.sources.handOver(to)
+}
+
+// handOver closes t and moves its per-path state to next, if any. It is the
+// only place two trackers are held: t's mutex, then next's.
+func (t *sourceTracker) handOver(next *sourceTracker) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.closed = true
+	if next != nil {
+		next.mu.Lock()
+		next.paths, next.gen, next.replayStart, next.overflowed = t.paths, t.gen, t.replayStart, t.overflowed
+		next.mu.Unlock()
+	}
+	t.closed, t.paths = true, map[uint64]*sourcePath{}
 }
 
 // pathLocked is the tracker's record of a path, made if it has none. It is
@@ -222,7 +241,7 @@ func (t *sourceTracker) pathLocked(h uint64, key sdk.BGPPathKey) (*sourcePath, b
 			t.paths = map[uint64]*sourcePath{}
 			return nil, true
 		}
-		path = &sourcePath{key: key}
+		path = &sourcePath{key: key, outGen: t.gen}
 		t.paths[h] = path
 	}
 	t.collideLocked(path, key)
@@ -320,10 +339,10 @@ func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, 
 	t.dueLocked(seq)
 	path := t.paths[h]
 	if path == nil {
-		if t.overflowed || (len(contexts) == 0 && !t.keepAll) {
+		if t.overflowed || len(contexts) == 0 || t.closed {
 			return
 		}
-		path = &sourcePath{key: key}
+		path = &sourcePath{key: key, outGen: t.gen}
 		t.paths[h] = path
 	}
 	t.collideLocked(path, key)
@@ -337,7 +356,7 @@ func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, 
 // forgetLocked drops a path the tracker has nothing to say about. The
 // caller holds t.mu.
 func (t *sourceTracker) forgetLocked(h uint64, path *sourcePath) {
-	if path.handed == nil && path.seen == nil && !path.collided && !t.keepAll {
+	if path.handed == nil && path.seen == nil && !path.collided {
 		delete(t.paths, h)
 	}
 }
@@ -350,7 +369,7 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.replayStart, t.overflowed, t.keepAll = seq, false, false
+	t.replayStart, t.overflowed = seq, false
 	for h, path := range t.paths {
 		path.handed, path.handedKey = nil, ""
 		t.forgetLocked(h, path)
@@ -359,10 +378,14 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 
 // published runs when a replay was published. An event seen before the
 // replay began is in what the replay read, so it no longer restricts a
-// path. It returns a condemnation number newer than every group's stamp.
-func (t *sourceTracker) published() uint64 {
+// path. It returns a condemnation number newer than every group's stamp,
+// and false from a closed tracker, whose paths the successor judges.
+func (t *sourceTracker) published() (uint64, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closed {
+		return 0, false
+	}
 	for h, path := range t.paths {
 		if path.seen != nil && path.seen.seq < t.replayStart {
 			path.seen = nil
@@ -370,7 +393,7 @@ func (t *sourceTracker) published() uint64 {
 		t.forgetLocked(h, path)
 	}
 	t.gen++
-	return t.gen
+	return t.gen, true
 }
 
 // live reports whether every source is live in ctx. Without a tracker (a
@@ -416,21 +439,29 @@ func (t *sourceTracker) declarable(g *v1.PluginGroupReplace) (ok bool, gen uint6
 // name records the sources of a group the store holds, or forgets them.
 // A group installed after an event took one of its sources, which the
 // demux could not condemn as it was not named yet, is condemned at once.
+// A closed tracker leaves that to the successor's adoption.
 func (t *sourceTracker) name(key string, g *outputGroup, add bool) {
 	if t == nil || len(g.sources) == 0 {
 		return
 	}
 	t.mu.Lock()
 	t.nameLocked(key, g, add)
-	stale := add && (!t.liveLocked(g.sources, g.context) || t.outSinceLocked(g))
-	if stale {
-		t.gen++
-		t.condemned = append(t.condemned, condemnation{key: key, gen: t.gen, at: time.Now(), due: true})
-	}
+	stale := add && !t.closed && t.staleLocked(key, g)
 	t.mu.Unlock()
 	if stale {
 		t.wake()
 	}
+}
+
+// staleLocked condemns g at once if a source is not live in its context or
+// an event seen after its check took one out. The caller holds t.mu.
+func (t *sourceTracker) staleLocked(key string, g *outputGroup) bool {
+	if t.liveLocked(g.sources, g.context) && !t.outSinceLocked(g) {
+		return false
+	}
+	t.gen++
+	t.condemned = append(t.condemned, condemnation{key: key, gen: t.gen, at: time.Now(), due: true})
+	return true
 }
 
 func (t *sourceTracker) nameLocked(key string, g *outputGroup, add bool) {
@@ -461,29 +492,21 @@ func (t *sourceTracker) groupsReset() {
 	t.failed = 0
 }
 
-// adopt takes over a predecessor's groups. A source whose path had an
-// event since this generation began is checked against that event: a group
-// it took the source from is condemned at once.
+// adopt takes over a predecessor's groups, which keep their stamps: the
+// tracker holds the predecessor's paths and continues its generation, so
+// each group is checked as indexing checks it.
 func (t *sourceTracker) adopt(groups map[string]*outputGroup) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
-	t.keepAll = false
-	t.gen++
-	n := len(t.condemned)
+	condemned := false
 	for key, g := range groups {
-		t.nameLocked(key, g, true)
-		for _, h := range g.sources {
-			if path := t.paths[h]; path != nil && (!path.holds(g.context) || path.outGen > g.gen) {
-				t.condemned = append(t.condemned, condemnation{key: key, gen: t.gen, at: time.Now(), due: true})
-			}
+		if len(g.sources) > 0 {
+			t.nameLocked(key, g, true)
+			condemned = t.staleLocked(key, g) || condemned
 		}
 	}
-	for h, path := range t.paths {
-		t.forgetLocked(h, path)
-	}
-	condemned := len(t.condemned) > n
 	t.mu.Unlock()
 	if condemned {
 		t.wake()
@@ -501,12 +524,9 @@ func (t *sourceTracker) outSinceLocked(g *outputGroup) bool {
 	return false
 }
 
-// takenOut reports whether contexts lacks one the path was last in, the
-// path's handle is shared, or its earlier contexts are not known.
+// takenOut reports whether contexts lacks one the path was last in or the
+// path's handle is shared.
 func (p *sourcePath) takenOut(contexts []string) bool {
-	if p.handed == nil && p.seen == nil {
-		return true
-	}
 	last := p.handed
 	if p.seen != nil {
 		last = p.seen.contexts
@@ -517,18 +537,6 @@ func (p *sourcePath) takenOut(contexts []string) bool {
 		}
 	}
 	return p.collided
-}
-
-// holds reports whether the newest the tracker knows of the path puts it
-// in ctx.
-func (p *sourcePath) holds(ctx string) bool {
-	if p.collided {
-		return false
-	}
-	if p.seen != nil {
-		return slices.Contains(p.seen.contexts, ctx)
-	}
-	return slices.Contains(p.handed, ctx)
 }
 
 // takeDue removes and returns the condemnations to act on now: those whose

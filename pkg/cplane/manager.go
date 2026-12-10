@@ -790,6 +790,7 @@ func (m *Manager) installPluginGeneration(
 	m.shareRefusalLocked(reg.Name, p.ops)
 	m.plugins[reg.Name] = p
 	p.cancel = cancel
+	handOverSources(old, p, preserveInput)
 	return old, existed, wasInactive, preserveInput, p.inst
 }
 
@@ -1472,7 +1473,6 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// No delivery will return any more: every condemned group goes
 		// now, before a successor can take the groups over.
 		p.input.sweeper.close()
-		p.input.sources.close()
 		p.ops.settleCondemned()
 	}
 	if err := p.inst.Close(ctx); err != nil {
@@ -1995,7 +1995,7 @@ func (m *Manager) reportStatus(p *plugin, status *v1.PluginEventStatus) {
 // block.
 func (m *Manager) handlerFor(name string) bgp.RouteHandler {
 	return func(ev bgp.RouteEvent) {
-		// A plugin torn down after it was resolved hands the event to the
+		// A plugin replaced after it was resolved hands the event to the
 		// generation that replaced it.
 		if m.routeTo(name, ev) {
 			m.routeTo(name, ev)

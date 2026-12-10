@@ -98,7 +98,11 @@ func (p *PluginOps) removeUnshownSources() {
 		return
 	}
 	p.applyMu.Lock()
-	gen := t.published()
+	defer p.applyMu.Unlock()
+	gen, open := t.published()
+	if !open {
+		return
+	}
 	for key, g := range p.groups.groups {
 		if len(g.sources) > 0 && !t.live(g.sources, g.context) {
 			p.groups.condemn(key, gen)
@@ -106,7 +110,6 @@ func (p *PluginOps) removeUnshownSources() {
 	}
 	err := p.removeCondemnedLocked()
 	t.noteRemoval(time.Now(), len(p.groups.condemned), err)
-	p.applyMu.Unlock()
 }
 
 // settleCondemned removes every condemned group of a plugin whose worker
