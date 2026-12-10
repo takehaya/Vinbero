@@ -243,6 +243,13 @@ func TestSidHold_IdentityRows(t *testing.T) {
 	if !strings.HasPrefix(string(got), "plugin:sha256:") || len(got) >= sidIdentBytes {
 		t.Errorf("long identity stored as %q", got)
 	}
+	// A kind too long to keep is replaced, so the digest is never cut.
+	longKind := strings.Repeat("k", sidIdentBytes)
+	r1, _ := sidIdentRowFor(OwnerRPC, sidhold.Identity(longKind+":a"))
+	r2, _ := sidIdentRowFor(OwnerRPC, sidhold.Identity(longKind+":b"))
+	if r1 == r2 || !strings.HasPrefix(string(r1.identity()), "long:sha256:") {
+		t.Errorf("long kinds: %q, %q", r1.identity(), r2.identity())
+	}
 }
 
 // H7: a held key is taken back by the same owner tag and identity only;
@@ -314,9 +321,10 @@ func TestSidHold_IdentityChangeAtALiveKey(t *testing.T) {
 	}
 }
 
-// H13: with a zero hold time a row that cannot be written does not fail
-// the install; the SID is unknown.
-func TestSidHold_ZeroHoldInstallsWithoutARow(t *testing.T) {
+// H13, H14: with a zero hold time a row that cannot be written does not
+// fail the install, and the SID is unknown; with a hold time it fails a
+// new key's install, but not one over the caller's live key.
+func TestSidHold_FullIdentityMap(t *testing.T) {
 	const capacity = 32
 	m := holdOps(t, 0, capacity)
 	row, _ := sidIdentRowFor(OwnerRPC, idB)
@@ -329,6 +337,18 @@ func TestSidHold_ZeroHoldInstallsWithoutARow(t *testing.T) {
 	mustCreateAs(t, m, p, OwnerRPC, idA)
 	if _, ok, _, _, hasRow := rows(t, m, p); !ok || hasRow {
 		t.Errorf("installed %v, row %v: want installed without a row", ok, hasRow)
+	}
+	// With a hold time, a full identity map fails a new key's create (H14)
+	// but not a create over the caller's own live key, whose row is written
+	// behind the entry: that SID is logged and left unknown, held from
+	// everyone once removed.
+	m.sidHoldTime = holdTime
+	if err := createAs(m, "fd00:1:c::2/128", OwnerRPC, idA); err == nil || !strings.Contains(err.Error(), "SID identity") {
+		t.Errorf("new key, identity map full: %v", err)
+	}
+	mustCreateAs(t, m, p, OwnerRPC, idA)
+	if _, ok, _, _, hasRow := rows(t, m, p); !ok || hasRow {
+		t.Errorf("own live key: installed %v, row %v: want installed without a row", ok, hasRow)
 	}
 }
 
@@ -420,6 +440,11 @@ func TestSidHold_InPlaceSkipsAHeldKey(t *testing.T) {
 	if _, err := m.UpdateSidFunctionInPlace(p, OwnerRPC, 0, nil, 0); !errors.Is(err, ErrNotInPlace) {
 		t.Errorf("in place over a held key: %v", err)
 	}
+	// That owner row goes with the hold: the next owner is not refused.
+	if err := m.ReleaseSidHold(p); err != nil {
+		t.Fatal(err)
+	}
+	mustCreateAs(t, m, p, OwnerBuiltin, idB)
 }
 
 // The identity rows are pinned and reopened; reopened at another capacity

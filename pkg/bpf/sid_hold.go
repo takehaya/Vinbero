@@ -158,6 +158,9 @@ func sidIdentRowFor(owner OwnerTag, id sidhold.Identity) (sidIdentRow, error) {
 	s := string(id)
 	if len(s) >= sidIdentBytes {
 		kind, _, _ := strings.Cut(s, ":")
+		if len(kind) > 32 {
+			kind = "long"
+		}
 		sum := sha256.Sum256([]byte(s))
 		s = kind + ":sha256:" + hex.EncodeToString(sum[:])
 	}
@@ -216,6 +219,8 @@ type sidInstall struct {
 	writeRow     bool // a row naming the caller is to be written
 	dropRow      bool // a row names someone else: an identity change, or a row a crash left
 	newKey       bool
+	live         bool             // a live entry is there: old
+	old          SidFunctionEntry // put back when its owner row cannot be written
 	alreadyOwned bool
 	superseded   uint16 // aux index of the live entry it replaces
 }
@@ -246,12 +251,12 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 		}
 		p.writeRow = false
 	case exists && hasRow && p.named && row.names(p.row): // upsert
-		p.writeRow, p.superseded = false, cur.AuxIndex
+		p.writeRow, p.superseded, p.live, p.old = false, cur.AuxIndex, true, cur
 	case exists:
 		if m.sidHoldTime > 0 && hasRow && !(row.owner() == OwnerRPC && owner == OwnerRPC) {
 			return nil, &SIDHeldError{Prefix: lpmKeyV6ToString(key), Owner: row.owner(), Identity: row.identity()}
 		}
-		p.dropRow, p.superseded = hasRow, cur.AuxIndex
+		p.dropRow, p.superseded, p.live, p.old = hasRow, cur.AuxIndex, true, cur
 	default: // a row here was left by a crash: it goes first, so it can never name the new SID
 		p.newKey, p.dropRow = true, hasRow
 	}
@@ -293,9 +298,10 @@ func (m *MapOperations) heldError(key *LpmKeyV6, row sidIdentRow, hasRow bool) e
 	return e
 }
 
-// writeSidInstall writes p with entry: a new key's row ahead, the owner
-// row, the entry, an existing key's row behind. Rows this install added go
-// again when the entry write fails; no failure deletes an entry.
+// writeSidInstall writes p with entry: a row already at the key that names
+// someone else goes first, then a new key's row ahead, the owner row and the
+// entry (writeOwnerAndEntry), and an existing key's row behind. Rows this
+// install added go again when it fails; no failure deletes an entry.
 func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) error {
 	if p.dropRow {
 		if err := m.deleteSidIdentRow(p.key); err != nil {
@@ -313,23 +319,15 @@ func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) 
 			rowAdded = true
 		}
 	}
-	undo := func() {
+	if err := m.writeOwnerAndEntry(p, entry); err != nil {
 		if rowAdded {
 			_ = m.deleteSidIdentRow(p.key)
 		}
-	}
-	if !p.alreadyOwned {
-		if err := m.sidFunctionOwners.Put(p.key, p.owner); err != nil {
-			undo()
-			return m.sidCapacityError("SID function owner", err)
+		var w sidWriteError
+		if errors.As(err, &w) {
+			return m.sidCapacityError(w.what, w.err)
 		}
-	}
-	if err := m.objs.SidFunctionMap.Put(p.key, entry); err != nil {
-		if !p.alreadyOwned {
-			_ = m.sidFunctionOwners.Delete(p.key)
-		}
-		undo()
-		return m.sidCapacityError("SID function entry", err)
+		return err
 	}
 	delete(m.sidHolds, *p.key)
 	if p.writeRow && !p.newKey {
@@ -339,6 +337,51 @@ func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) 
 	}
 	return nil
 }
+
+// writeOwnerAndEntry writes the caller's owner row, unless it is there, and
+// the entry. Where no live entry is, the owner row goes first: a crash leaves
+// a row the start deletes. Over a live entry without one it goes after, and
+// a failure puts the old entry back: no crash or failure attributes an entry
+// to a caller that did not write it, and none deletes one. A new key's
+// identity row, if any, is deleted by the caller before the error counts
+// rows (sidCapacityError).
+func (m *MapOperations) writeOwnerAndEntry(p *sidInstall, entry *SidFunctionEntry) error {
+	switch {
+	case p.alreadyOwned:
+		if err := m.objs.SidFunctionMap.Put(p.key, entry); err != nil {
+			return sidWriteError{"SID function entry", err}
+		}
+		return nil
+	case p.live:
+		if err := m.objs.SidFunctionMap.Put(p.key, entry); err != nil {
+			return sidWriteError{"SID function entry", err}
+		}
+		if err := m.sidFunctionOwners.Put(p.key, p.owner); err != nil {
+			if rerr := m.objs.SidFunctionMap.Put(p.key, &p.old); rerr != nil {
+				m.sidLog().Error("SID entry not put back after a failed owner row", zap.String("prefix", lpmKeyV6ToString(p.key)), zap.Error(rerr))
+			}
+			return sidWriteError{"SID function owner", err}
+		}
+		return nil
+	}
+	if err := m.sidFunctionOwners.Put(p.key, p.owner); err != nil {
+		return sidWriteError{"SID function owner", err}
+	}
+	if err := m.objs.SidFunctionMap.Put(p.key, entry); err != nil {
+		_ = m.sidFunctionOwners.Delete(p.key)
+		return sidWriteError{"SID function entry", err}
+	}
+	return nil
+}
+
+// sidWriteError is a failed write; writeSidInstall turns it into a
+// sidCapacityError once the install's own rows are gone.
+type sidWriteError struct {
+	what string
+	err  error
+}
+
+func (e sidWriteError) Error() string { return e.what + ": " + e.err.Error() }
 
 // holdSidLocked replaces the live entry cur at key by the held marker and
 // starts its hold; the identity row stays. Steps after the marker that fail
@@ -363,7 +406,8 @@ func (m *MapOperations) holdSidLocked(key *LpmKeyV6, cur SidFunctionEntry) error
 }
 
 // endSidHoldLocked ends the hold of key: the entry goes only if it is still
-// the held marker, then the identity row.
+// the held marker (with an owner row left by a failed removal step), then
+// the identity row.
 func (m *MapOperations) endSidHoldLocked(key *LpmKeyV6) error {
 	cur, exists, err := m.exactSidFunctionEntry(key)
 	if err != nil {
@@ -372,6 +416,11 @@ func (m *MapOperations) endSidHoldLocked(key *LpmKeyV6) error {
 	if exists && cur != heldSidEntry {
 		delete(m.sidHolds, *key) // taken back
 		return nil
+	}
+	// An owner row a removal could not delete (holdSidLocked) goes first, so
+	// it cannot outlive the hold and refuse the next owner.
+	if err := m.sidFunctionOwners.Delete(key); err != nil {
+		return fmt.Errorf("delete the owner row of a held SID: %w", err)
 	}
 	if exists {
 		if err := deleteMapKey(m.objs.SidFunctionMap, key); err != nil {
@@ -483,33 +532,42 @@ func (m *MapOperations) staleSidRows(all map[LpmKeyV6]bool) (idents, owners []Lp
 }
 
 // RecoverSidHolds runs at start, before anything installs: it deletes the
-// rows that mean nothing and starts a full hold for every held key; with a
-// zero hold time it ends them.
+// rows that mean nothing (a row it cannot delete is logged: H5 rows are
+// deleted again before a create at their key, or at the next start) and
+// starts a full hold for every held key; with a zero hold time it ends
+// them. An error means the held keys are not known, or one could not be
+// ended: the start must not go on.
 func (m *MapOperations) RecoverSidHolds() (holds, stale int, err error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 	held, all, err := m.scanSidKeys()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, fmt.Errorf("scan SID functions: %w", err)
 	}
 	idents, owners, err := m.staleSidRows(all)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, fmt.Errorf("scan SID rows: %w", err)
 	}
+	var rowErrs error
 	for i := range idents {
-		err = errors.Join(err, m.deleteSidIdentRow(&idents[i]))
+		rowErrs = errors.Join(rowErrs, m.deleteSidIdentRow(&idents[i]))
 	}
 	for i := range owners {
-		err = errors.Join(err, m.sidFunctionOwners.Delete(&owners[i]))
+		rowErrs = errors.Join(rowErrs, m.sidFunctionOwners.Delete(&owners[i]))
+	}
+	if rowErrs != nil {
+		m.sidLog().Warn("SID rows left by a stop not all deleted", zap.Error(rowErrs))
 	}
 	for i := range held {
-		if m.sidHoldTime == 0 {
-			err = errors.Join(err, m.endSidHoldLocked(&held[i]))
+		if m.sidHoldTime > 0 {
+			m.sidHolds[held[i]] = m.sidNow().Add(m.sidHoldTime)
 			continue
 		}
-		m.sidHolds[held[i]] = m.sidNow().Add(m.sidHoldTime)
+		if err := m.endSidHoldLocked(&held[i]); err != nil {
+			return len(held), 0, fmt.Errorf("end the hold of %s: %w", lpmKeyV6ToString(&held[i]), err)
+		}
 	}
-	return len(held), len(idents) + len(owners), err
+	return len(held), len(idents) + len(owners), nil
 }
 
 // sidCapacityError adds, for a full map, the counts of live and held keys

@@ -567,7 +567,8 @@ func openSidIdentities(cfg *config.Config, mapOps *bpf.MapOperations, logger *za
 	}
 	holds, stale, err := mapOps.RecoverSidHolds()
 	if err != nil {
-		logger.Warn("clearing SID rows left by a stop", zap.Error(err))
+		_ = mapOps.CloseSidIdentities()
+		return fmt.Errorf("recover the held SID addresses: %w", err)
 	}
 	if holds+stale > 0 {
 		logger.Info("SID rows checked at start", zap.Int("held", holds), zap.Int("stale_rows_deleted", stale))
