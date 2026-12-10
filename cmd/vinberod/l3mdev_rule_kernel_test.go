@@ -313,3 +313,19 @@ func TestBoot_UidRangeRulesBeforeTheL3mdevRule(t *testing.T) {
 		t.Errorf("warned about %q, want only the rule with uid 0", got)
 	}
 }
+
+// Rules that differ only in a selector fibRule has no field for are named
+// apart, so each is warned about.
+func TestBoot_WarnsAboutRulesThatDifferOnlyInDSCP(t *testing.T) {
+	b := newL3mdevBoot(t)
+	for _, d := range []string{"10", "20"} {
+		if out, err := exec.Command("ip", "-4", "rule", "add", "pref", "100", "dscp", d, "lookup", "main").CombinedOutput(); err != nil {
+			t.Skipf("ip rule dscp: %v: %s", err, out)
+		}
+	}
+	b.boot(true, nil)
+	want := []string{"pref 100 from all dscp 10 lookup main", "pref 100 from all dscp 20 lookup main"}
+	if got := b.warnedRules(); !slices.Equal(got, want) {
+		t.Errorf("warned about %q, want %q", got, want)
+	}
+}
