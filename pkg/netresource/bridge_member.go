@@ -7,6 +7,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -79,7 +80,10 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 // RemoveBridgeMember releases a port from a managed bridge and drops it from
 // the bridge's members, whether it was declared at attach time or added at
 // runtime. A port that is gone, or no longer enslaved to this bridge, only
-// loses its state entry; removing a port that is not a member succeeds.
+// loses its state entry; removing a port that is not a member succeeds. A
+// port that goes after its lookup (a pod's veth, which the kernel removes a
+// moment after the pod's network namespace) is gone too: the kernel answers
+// the release with ENODEV.
 func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
 	if _, ok := m.GetBridgeByName(bridge); !ok {
 		return fmt.Errorf("bridge %s is not managed", bridge)
@@ -88,11 +92,15 @@ func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
 	if err != nil {
 		return fmt.Errorf("bridge %s lookup: %w", bridge, err)
 	}
-	port, err := netlink.LinkByName(member)
+	lookup := netlink.LinkByName
+	if m.memberByName != nil {
+		lookup = m.memberByName
+	}
+	port, err := lookup(member)
 	switch {
 	case err == nil:
 		if port.Attrs().MasterIndex == br.Attrs().Index {
-			if err := netlink.LinkSetNoMaster(port); err != nil {
+			if err := netlink.LinkSetNoMaster(port); err != nil && !errors.Is(err, unix.ENODEV) {
 				return fmt.Errorf("release %s from %s: %w", member, bridge, err)
 			}
 		}

@@ -40,6 +40,10 @@ type ResourceManager struct {
 	closeGuard TableCloseGuard
 	// configDevices are the config's VRF devices (SetConfigVrfDevices).
 	configDevices []ConfigVrfDevice
+	// memberByName looks up the port RemoveBridgeMember releases; nil is
+	// netlink.LinkByName. Tests use it to remove the port right after the
+	// lookup.
+	memberByName func(name string) (netlink.Link, error)
 	// heldMu guards running, wantOpen, heldOpen and openFailed.
 	heldMu sync.Mutex
 	// running is set by FinishBoot: from then on a close the guard objects
