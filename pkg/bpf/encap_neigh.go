@@ -444,7 +444,9 @@ func neighManaged(n netlink.Neigh) bool { return n.FlagsExt&netlink.NTF_EXT_MANA
 //
 //   - a map write hands it the destinations it wrote (SetEncapChangeHook),
 //     and only a destination not yet in the set is resolved;
-//   - a route, nexthop-object or ip-rule change re-resolves the set;
+//   - a nexthop-object or ip-rule change re-resolves the set, and so does a
+//     route change whose prefix contains a destination of the set, in a
+//     table a resolution reads (routeTables, routeContains);
 //   - a deleted neighbour entry of a next hop in the set, or of one the
 //     keeper made, is made managed again, whoever made it managed first: a
 //     device that loses its carrier flushes its neighbours, managed ones
@@ -502,6 +504,10 @@ type EncapNeighKeeper struct {
 	// start of its walk to the end of its releases (nil when no sweep
 	// runs): the sweep keeps it whatever the walk saw.
 	walkNotified map[netip.Addr]struct{}
+	// watched are the destinations a route change is checked against
+	// (routeContains): the set as of the last pass or sweep, and the ones
+	// a resolution is reading routes for, added before it reads any.
+	watched map[netip.Addr]struct{}
 
 	// mu guards the set and the owned entries, and is held by a pass.
 	mu sync.Mutex
@@ -525,6 +531,76 @@ type EncapNeighKeeper struct {
 	wantedDevs map[uint32]struct{}
 	// warned holds what was logged, so a lasting condition logs once.
 	warned map[string]string
+}
+
+// routeContains reports whether the change u's destination prefix contains
+// a destination the keeper holds or is resolving. Only a route whose prefix
+// contains a destination takes part in its longest-prefix match, in any
+// table, so another cannot change what it resolves to. A change without a
+// destination prefix is a default route and contains every destination of
+// its family.
+func (k *EncapNeighKeeper) routeContains(u netlink.RouteUpdate) bool {
+	prefix, ok := routeDstPrefix(u.Route)
+	if !ok {
+		return true // unreadable: re-resolve rather than miss
+	}
+	k.pmu.Lock()
+	defer k.pmu.Unlock()
+	for d := range k.watched {
+		if prefix.Contains(d.WithZone("")) { // a zoned address is in no prefix
+			return true
+		}
+	}
+	return false
+}
+
+// routeDstPrefix is a route's destination prefix; a route without one is
+// the default route of its family.
+func routeDstPrefix(r netlink.Route) (netip.Prefix, bool) {
+	if r.Dst == nil {
+		switch r.Family {
+		case unix.AF_INET:
+			return netip.PrefixFrom(netip.IPv4Unspecified(), 0), true
+		case unix.AF_INET6:
+			return netip.PrefixFrom(netip.IPv6Unspecified(), 0), true
+		}
+		return netip.Prefix{}, false
+	}
+	addr, ok := netip.AddrFromSlice(r.Dst.IP)
+	if !ok {
+		return netip.Prefix{}, false
+	}
+	if r.Family == unix.AF_INET {
+		addr = addr.Unmap()
+	}
+	ones, bits := r.Dst.Mask.Size()
+	if bits != addr.BitLen() {
+		return netip.Prefix{}, false
+	}
+	return netip.PrefixFrom(addr, ones), true
+}
+
+// watchResolving adds dsts to the watched destinations before a resolution
+// reads routes for them, so a route change after that read is checked
+// against them even before they are in the set.
+func (k *EncapNeighKeeper) watchResolving(dsts []netip.Addr) {
+	k.pmu.Lock()
+	defer k.pmu.Unlock()
+	for _, d := range dsts {
+		k.watched[d] = struct{}{}
+	}
+}
+
+// syncWatchedLocked makes the watched destinations the set, once a pass or
+// sweep is done changing it. The caller holds mu.
+func (k *EncapNeighKeeper) syncWatchedLocked() {
+	w := make(map[netip.Addr]struct{}, len(k.dests))
+	for d := range k.dests {
+		w[d] = struct{}{}
+	}
+	k.pmu.Lock()
+	k.watched = w
+	k.pmu.Unlock()
 }
 
 // routeTables tells whether a route change can change what a resolution
@@ -608,6 +684,7 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 		resweep: encapNeighResweep,
 		wake:    make(chan struct{}, 1),
 		pending: map[netip.Addr]struct{}{},
+		watched: map[netip.Addr]struct{}{},
 		relink:  map[uint32]struct{}{},
 		dests:   map[netip.Addr][]NeighTarget{},
 		missed:  map[netip.Addr]int{},
@@ -733,6 +810,7 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	defer k.syncWatchedLocked()
 	defer func() { k.dropped = nil }()
 	seen := make(map[netip.Addr]struct{}, len(dsts)+len(notified))
 	for _, d := range dsts {
@@ -775,6 +853,7 @@ func (k *EncapNeighKeeper) pass() error {
 	ev := k.takeEvents()
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	defer k.syncWatchedLocked()
 	var dsts []netip.Addr
 	if ev.reroute {
 		for d := range k.dests {
@@ -801,6 +880,7 @@ func (k *EncapNeighKeeper) pass() error {
 // are added. Then the neighbour entries are brought in line (applyLocked,
 // with relink).
 func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink map[uint32]struct{}) error {
+	k.watchResolving(dsts)
 	resolved, nhObject, rerr := k.res.resolve(dsts)
 	if resolved == nil {
 		k.warnOnce("resolve", "cannot resolve the next hops of encapsulation destinations", rerr)
@@ -1287,7 +1367,7 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 				routesDown()
 				continue
 			}
-			if tables.reached(u) {
+			if tables.reached(u) && k.routeContains(u) {
 				reroute()
 			}
 		case _, ok := <-nexthopsC:
