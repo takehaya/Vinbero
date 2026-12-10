@@ -487,6 +487,81 @@ func TestSourcesWithdrawalDuringApplyCondemnsTheGroup(t *testing.T) {
 	wantOwned(t, p, f)
 }
 
+// A withdrawal and a new advertisement of the source, both seen after the
+// apply checked the group and before it is indexed, leave the source live:
+// the group, checked before the withdrawal, is condemned all the same.
+func TestSourcesWithdrawAdvertiseDuringApplyCondemnsTheGroup(t *testing.T) {
+	p, f, tracker := trackedOps(t)
+	sweeps := make(chan struct{}, 4)
+	tracker.wake = func() { sweeps <- struct{}{} }
+	w1, h1 := pathKeyOf("one")
+	handPath(tracker, "one", 1, "mobile")
+	var once sync.Once
+	f.mu.Lock()
+	f.beforeCreate = func(string) {
+		once.Do(func() {
+			tracker.see(w1, 2)
+			tracker.mu.Lock()
+			tracker.paths[h1].seen.contexts = []string{"mobile"} // advertised again
+			tracker.mu.Unlock()
+		})
+	}
+	f.mu.Unlock()
+	if err := putGroups(p, withSources(grp("a", [2]byte{1, 1}), h1)); err != nil {
+		t.Fatal(err)
+	}
+	if !tracker.live([]uint64{h1}, "mobile") {
+		t.Fatal("the source is not live again")
+	}
+	select {
+	case <-sweeps:
+	default:
+		t.Fatal("the group checked before the withdrawal was not condemned")
+	}
+	p.sweepCondemned(false, false)
+	wantOwned(t, p, f)
+}
+
+// blockingCore is a log sink whose writes wait until released.
+type blockingCore struct {
+	zapcore.LevelEnabler
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingCore) With([]zapcore.Field) zapcore.Core { return c }
+func (c *blockingCore) Check(e zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	return ce.AddCore(e, c)
+}
+func (c *blockingCore) Write(zapcore.Entry, []zapcore.Field) error {
+	c.entered <- struct{}{}
+	<-c.release
+	return nil
+}
+func (c *blockingCore) Sync() error { return nil }
+
+// Saying that a removal failed does not hold the tracker's mutex, which the
+// BGP watch goroutine takes for every event.
+func TestSourcesRemovalFailureLogDoesNotHoldTheTracker(t *testing.T) {
+	_, _, tracker := trackedOps(t)
+	core := &blockingCore{LevelEnabler: zapcore.DebugLevel, entered: make(chan struct{}, 1), release: make(chan struct{})}
+	tracker.logger = zap.New(core)
+	defer close(core.release)
+	go tracker.noteRemoval(time.Now(), 1, errors.New("map full"))
+	<-core.entered
+	w1, _ := pathKeyOf("one")
+	seen := make(chan struct{})
+	go func() {
+		defer close(seen)
+		tracker.see(w1, 1)
+	}()
+	select {
+	case <-seen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("see waited for the removal failure to be logged")
+	}
+}
+
 // A handler that resolved the plugin before its replacement and reaches
 // the tracker after the old generation was torn down records nothing there:
 // it hands the event to the successor, which removes the group it took over.

@@ -94,6 +94,9 @@ type sourcePath struct {
 	handed    []string
 	handedKey string
 	seen      *seenEvent
+	// outGen is the generation of the last event that took the path out
+	// of a context: a group checked before it is condemned when indexed.
+	outGen uint64
 }
 
 type seenEvent struct {
@@ -161,10 +164,17 @@ func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (gone bool) {
 	}
 	path, lost := t.pathLocked(h, key)
 	contexts := t.seenContextsLocked(r, path, contextKey)
+	out := path != nil && path.takenOut(contexts)
 	if path != nil {
 		path.seen = &seenEvent{seq: seq, contexts: contexts, contextKey: contextKey, withdraw: r.IsWithdraw}
 	}
 	condemned := t.condemnLocked(h, path, contexts, seq)
+	if out {
+		if !condemned {
+			t.gen++
+		}
+		path.outGen = t.gen
+	}
 	noted := t.collision != nil
 	t.mu.Unlock()
 	if condemned || lost || noted {
@@ -412,7 +422,7 @@ func (t *sourceTracker) name(key string, g *outputGroup, add bool) {
 	}
 	t.mu.Lock()
 	t.nameLocked(key, g, add)
-	stale := add && !t.liveLocked(g.sources, g.context)
+	stale := add && (!t.liveLocked(g.sources, g.context) || t.outSinceLocked(g))
 	if stale {
 		t.gen++
 		t.condemned = append(t.condemned, condemnation{key: key, gen: t.gen, at: time.Now(), due: true})
@@ -465,7 +475,7 @@ func (t *sourceTracker) adopt(groups map[string]*outputGroup) {
 	for key, g := range groups {
 		t.nameLocked(key, g, true)
 		for _, h := range g.sources {
-			if path := t.paths[h]; path != nil && !path.holds(g.context) {
+			if path := t.paths[h]; path != nil && (!path.holds(g.context) || path.outGen > g.gen) {
 				t.condemned = append(t.condemned, condemnation{key: key, gen: t.gen, at: time.Now(), due: true})
 			}
 		}
@@ -478,6 +488,32 @@ func (t *sourceTracker) adopt(groups map[string]*outputGroup) {
 	if condemned {
 		t.wake()
 	}
+}
+
+// outSinceLocked reports whether an event seen after g's check took one
+// of its sources out of a context. The caller holds t.mu.
+func (t *sourceTracker) outSinceLocked(g *outputGroup) bool {
+	for _, h := range g.sources {
+		if path := t.paths[h]; path != nil && path.outGen > g.gen {
+			return true
+		}
+	}
+	return false
+}
+
+// takenOut reports whether contexts lacks one the path was last in, or the
+// path's handle is shared.
+func (p *sourcePath) takenOut(contexts []string) bool {
+	last := p.handed
+	if p.seen != nil {
+		last = p.seen.contexts
+	}
+	for _, ctx := range last {
+		if !slices.Contains(contexts, ctx) {
+			return true
+		}
+	}
+	return p.collided
 }
 
 // holds reports whether the newest the tracker knows of the path puts it
@@ -521,21 +557,26 @@ func (t *sourceTracker) failing() bool {
 // noteRemoval records how many condemned groups are still installed after
 // an attempt to remove them, and when to try again. The sweeper is woken
 // to wait for that, whichever goroutine made the attempt.
+//
+// The caller holds applyMu, so the counts are recorded in the order the
+// attempts were made. It logs after releasing the tracker's mutex, which
+// the BGP watch goroutine takes.
 func (t *sourceTracker) noteRemoval(now time.Time, failed int, err error) {
-	if failed > 0 {
-		defer t.wake()
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.failed = failed
 	if failed == 0 {
-		t.retryDelay, t.failedSaid = 0, false
+		t.mu.Lock()
+		t.failed, t.retryDelay, t.failedSaid = 0, 0, false
+		t.mu.Unlock()
 		return
 	}
+	t.mu.Lock()
+	t.failed = failed
 	t.retryDelay = min(max(2*t.retryDelay, condemnedRetryMin), condemnedRetryMax)
 	t.retryAt = now.Add(t.retryDelay)
-	if !t.failedSaid {
-		t.failedSaid = true
+	first := !t.failedSaid
+	t.failedSaid = true
+	t.mu.Unlock()
+	t.wake()
+	if first {
 		t.logger.Warn("a group naming a source that is no longer live could not be removed and will keep being retried",
 			zap.Int("groups", failed), zap.Error(err))
 		return

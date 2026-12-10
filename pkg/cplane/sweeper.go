@@ -73,9 +73,8 @@ func (p *PluginOps) sweepCondemned(all, retry bool) time.Duration {
 			p.groups.condemn(c.key, c.gen)
 		}
 		err := p.removeCondemnedLocked()
-		failed := len(p.groups.condemned)
+		t.noteRemoval(now, len(p.groups.condemned), err)
 		p.applyMu.Unlock()
-		t.noteRemoval(now, failed, err)
 	}
 	return t.nextWake(now)
 }
@@ -106,9 +105,8 @@ func (p *PluginOps) removeUnshownSources() {
 		}
 	}
 	err := p.removeCondemnedLocked()
-	failed := len(p.groups.condemned)
+	t.noteRemoval(time.Now(), len(p.groups.condemned), err)
 	p.applyMu.Unlock()
-	t.noteRemoval(time.Now(), failed, err)
 }
 
 // settleCondemned removes every condemned group of a plugin whose worker
