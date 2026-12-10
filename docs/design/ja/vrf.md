@@ -91,7 +91,9 @@ headend が encap したパケットの外側の IPv6 ヘッダは underlay の�
 
 対象は H.Encaps と H.Encaps.Red (IPv4 / IPv6)、H.Insert と H.Insert.Red、H.Encaps.L2 系、MUP の H.M.GTP4.D と GTP6 の headend、service proxy の戻り (End.AS / End.AD / End.AM) です。vrf_id は front door が決めた値を tail call の文脈から渡すので、encap ごとの map lookup は増えません。
 
-BUM の複製 (TC の clone と xdp mode の devmap egress) は、送信元の L2 headend の circuit の port で引きます。その port が閉じた VRF table の VRF device に enslave されていると、unicast の encap も BUM のコピーも VRF table で止まります。そのため閉じた VRF に限って、次を拒否します。閉じているかは table で決まります。Vinbero が管理する VRF のうち `no_unreachable_default` でないものが 1 つでもその table を使っていれば、その table の VRF はすべて閉じています (opt-out した VRF も、Vinbero が管理していない VRF device も、閉じた VRF と table を共有していれば閉じています)。管理していない VRF や opt-out した VRF だけが使う table の VRF の port は、そのまま使えます。
+BUM の複製 (TC の clone と xdp mode の devmap egress) も、送信元の AC の vrf_id で同じように引きます。vrf_id は front door と同じく `ingress_vrf_map` で引きます。xdp mode では複製の計画を立てるときに 1 回、TC では clone ごとに 1 回です。control plane が flood 先の uplink を決める probe ([bum_mode.md](bum_mode.md#ecmp-の-underlay)) も、AC ごとに同じ値で引きます。probe と複製は同じ答えになります。tenant VRF の AC からの BUM の外側には、unicast の encap と同じく ip rule が効きません。
+
+BUM の複製 (TC の clone と xdp mode の devmap egress) は、送信元の L2 headend の circuit の port で引きます。circuit の vrf_id が 0 なら、この lookup は ip rule をたどります。その port が閉じた VRF table の VRF device に enslave されていると、unicast の encap も BUM のコピーも VRF table で止まります。そのため閉じた VRF に限って、次を拒否します。閉じているかは table で決まります。Vinbero が管理する VRF のうち `no_unreachable_default` でないものが 1 つでもその table を使っていれば、その table の VRF はすべて閉じています (opt-out した VRF も、Vinbero が管理していない VRF device も、閉じた VRF と table を共有していれば閉じています)。管理していない VRF や opt-out した VRF だけが使う table の VRF の port は、そのまま使えます。
 
 - `HeadendL2Create` で、閉じた VRF の port に circuit を作ること
 - `VrfCreate` で、circuit を持つ port を閉じる VRF に入れること。要求の member に加えて、adopt する device に kernel が既に持つ port も確かめます。開いていた table をその VRF が閉じるときは、その table を使うほかの VRF device (管理していないものも含みます) の port も確かめます
@@ -112,11 +114,11 @@ Vinbero の lookup は次のように分かれます。印が立った family �
 
 | lookup | 呼ぶ経路 | flags | rule をたどるか |
 |---|---|---|---|
-| encap の外側 (`srv6_fib_lookup_encap()`) で、入口の vrf_id が 0 | H.Encaps、H.Insert、L2 headend、GTP headend、service proxy の戻り (End.AS / End.AD / End.AM) | 0 | たどる |
+| encap の外側 (`srv6_fib_lookup_outer()`) で、入口の vrf_id が 0 | H.Encaps、H.Insert、L2 headend、GTP headend、service proxy の戻り (End.AS / End.AD / End.AM)、BUM の複製と uplink probe (XDP と tc) | 0 | たどる |
 | 同じ lookup で、入口の vrf_id が 0 以外 (tenant VRF の AC) | 同上 | `DIRECT \| TBID` (main table) | たどらない |
 | 同じ lookup で、TBID を使えない場合 | 上の vrf_id が 0 以外の経路すべて | 0 | たどる |
 | VRF device での lookup | SID に VRF を指定した End.DT4 / DT6 / DT46、End.T、uT とその USD の decap、plugin の `decap_vrf` (`plugin_endt_vrf_map` の VRF) で入る built-in の decap | `DIRECT` (VRF の table) | たどらない |
-| IPv6 の転送 | End、End.T、uN、uT、End.B6、End.M.GTP6.D と .E、IPv6 の decap 後の転送 (End.DT6 など)、service proxy の転送、BUM の複製と uplink probe (XDP と tc) | 0 | たどる |
+| IPv6 の転送 | End、End.T、uN、uT、End.B6、End.M.GTP6.D と .E、IPv6 の decap 後の転送 (End.DT6 など)、service proxy の転送 | 0 | たどる |
 | IPv6 の隣接解決 | End.X、uA、End.X 系の USD | 0 | たどる |
 | IPv4 の転送 (`srv6_fib_lookup_and_update_v4()`) | End.DT4 など decap 後の IPv4、End.M.GTP4.E | 0 | たどる |
 
