@@ -114,61 +114,188 @@ func isNotFound(err error) bool {
 	return errors.As(err, &lnf)
 }
 
+// vethNotCreatedError marks a CreateVeth failure where no new veth remains
+// created by this ADD, so Plugin.Add rollback releases only IPAM and the
+// attachment record without touching a potentially foreign host interface.
+type vethNotCreatedError struct{ err error }
+
+func (e vethNotCreatedError) Error() string { return e.err.Error() }
+func (e vethNotCreatedError) Unwrap() error { return e.err }
+
+// CreateVeth creates the veth pair with the peer directly inside netnsPath,
+// with podIf and mtu set at creation so the kernel never moves or renames the
+// peer across namespaces. tmpIf is only used on EEXIST to identify and clean
+// up a leftover pair from an earlier binary version that crashed mid-create.
 func (kernelNetops) CreateVeth(netnsPath, podIf, hostIf, tmpIf string, mtu int) (Veth, error) {
-	pod, closeNS, err := openNetns(netnsPath)
-	if err != nil {
-		return Veth{}, err
-	}
-	defer closeNS()
-	if _, err := pod.LinkByName(podIf); err == nil {
-		return Veth{}, fmt.Errorf("interface %s already exists in %s", podIf, netnsPath)
-	}
-	// Leftovers of an earlier attempt that died before its cleanup.
-	for _, name := range []string{hostIf, tmpIf} {
-		if l, err := netlink.LinkByName(name); err == nil {
-			if err := netlink.LinkDel(l); err != nil {
-				return Veth{}, fmt.Errorf("remove stale %s: %w", name, err)
-			}
-		}
-	}
-	veth := &netlink.Veth{
-		LinkAttrs: netlink.LinkAttrs{Name: hostIf, MTU: mtu},
-		PeerName:  tmpIf,
-	}
-	if err := netlink.LinkAdd(veth); err != nil {
-		return Veth{}, fmt.Errorf("create veth %s: %w", hostIf, err)
-	}
-	peer, err := netlink.LinkByName(tmpIf)
-	if err != nil {
-		return Veth{}, fmt.Errorf("veth peer %s: %w", tmpIf, err)
-	}
 	ns, err := netns.GetFromPath(netnsPath)
 	if err != nil {
-		return Veth{}, err
+		return Veth{}, vethNotCreatedError{fmt.Errorf("open netns %s: %w", netnsPath, err)}
 	}
 	defer func() { _ = ns.Close() }()
-	if err := netlink.LinkSetNsFd(peer, int(ns)); err != nil {
-		return Veth{}, fmt.Errorf("move %s into %s: %w", tmpIf, netnsPath, err)
+
+	veth := &netlink.Veth{
+		LinkAttrs:     netlink.LinkAttrs{Name: hostIf, MTU: mtu},
+		PeerName:      podIf,
+		PeerNamespace: netlink.NsFd(ns),
 	}
-	podLink, err := pod.LinkByName(tmpIf)
+	if mtu > 0 {
+		veth.PeerMTU = uint32(mtu)
+	}
+	pod, err := addVethOrRecover(veth, ns, netnsPath, podIf, hostIf, tmpIf)
 	if err != nil {
-		return Veth{}, err
+		return Veth{}, vethNotCreatedError{err}
 	}
-	if err := pod.LinkSetName(podLink, podIf); err != nil {
-		return Veth{}, fmt.Errorf("rename %s to %s: %w", tmpIf, podIf, err)
+	if pod == nil {
+		pod, err = netlink.NewHandleAt(ns, unix.NETLINK_ROUTE)
+		if err != nil {
+			return Veth{}, failAfterLinkAdd(fmt.Errorf("netlink in netns %s: %w", netnsPath, err), hostIf, veth.Index)
+		}
 	}
-	if err := pod.LinkSetMTU(podLink, mtu); err != nil {
-		return Veth{}, err
-	}
-	podLink, err = pod.LinkByName(podIf)
+	defer pod.Close()
+
+	podLink, err := pod.LinkByName(podIf)
 	if err != nil {
-		return Veth{}, err
+		return Veth{}, failAfterLinkAdd(err, hostIf, veth.Index)
 	}
 	hostLink, err := netlink.LinkByName(hostIf)
 	if err != nil {
-		return Veth{}, err
+		return Veth{}, failAfterLinkAdd(err, hostIf, veth.Index)
 	}
-	return Veth{HostMAC: hostLink.Attrs().HardwareAddr, PodMAC: podLink.Attrs().HardwareAddr}, nil
+	return Veth{
+		HostMAC: hostLink.Attrs().HardwareAddr,
+		PodMAC:  podLink.Attrs().HardwareAddr,
+	}, nil
+}
+
+func failAfterLinkAdd(err error, hostIf string, createdIndex int) error {
+	if cerr := cleanupCreatedVeth(hostIf, createdIndex); cerr != nil {
+		return errors.Join(err, cerr)
+	}
+	return vethNotCreatedError{err}
+}
+
+// addVethOrRecover runs LinkAdd for veth; on EEXIST it checks whether podIf
+// already exists in the pod namespace (refusing to touch an existing pod
+// interface) and otherwise removes a proven legacy (hostIf, tmpIf) stale pair
+// and retries once. Unrelated host interfaces are preserved. If it opens a pod
+// netlink handle to inspect podIf, it returns that open handle on success so
+// the caller can reuse it.
+func addVethOrRecover(veth *netlink.Veth, ns netns.NsHandle, netnsPath, podIf, hostIf, tmpIf string) (*netlink.Handle, error) {
+	err := netlink.LinkAdd(veth)
+	if err == nil {
+		return nil, nil
+	}
+	if !errors.Is(err, unix.EEXIST) {
+		return nil, fmt.Errorf("create veth %s: %w", hostIf, err)
+	}
+	pod, herr := netlink.NewHandleAt(ns, unix.NETLINK_ROUTE)
+	if herr != nil {
+		return nil, fmt.Errorf("netlink in netns %s: %w", netnsPath, herr)
+	}
+	if _, lerr := pod.LinkByName(podIf); lerr == nil {
+		pod.Close()
+		return nil, fmt.Errorf("interface %s already exists in %s", podIf, netnsPath)
+	} else if !isNotFound(lerr) {
+		pod.Close()
+		return nil, lerr
+	}
+	if err := removeStaleHostVeth(pod, ns, hostIf, tmpIf, err); err != nil {
+		pod.Close()
+		return nil, err
+	}
+	if retryErr := netlink.LinkAdd(veth); retryErr != nil {
+		if errors.Is(retryErr, unix.EEXIST) {
+			if _, lerr := pod.LinkByName(podIf); lerr == nil {
+				pod.Close()
+				return nil, fmt.Errorf("interface %s already exists in %s", podIf, netnsPath)
+			}
+		}
+		pod.Close()
+		return nil, fmt.Errorf("create veth %s: %w", hostIf, retryErr)
+	}
+	return pod, nil
+}
+
+func removeStaleHostVeth(pod *netlink.Handle, ns netns.NsHandle, hostIf, tmpIf string, origErr error) error {
+	l, err := netlink.LinkByName(hostIf)
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create veth %s: %w", hostIf, err)
+	}
+	hostVeth, ok := l.(*netlink.Veth)
+	if !ok || !isLegacyStaleVeth(pod, ns, hostVeth, tmpIf) {
+		return fmt.Errorf("create veth %s: %w", hostIf, origErr)
+	}
+	if err := netlink.LinkDel(hostVeth); err != nil && !isNotFound(err) {
+		return fmt.Errorf("remove stale %s: %w", hostIf, err)
+	}
+	return nil
+}
+
+// isLegacyStaleVeth reports whether hostVeth is a reciprocal veth pair with
+// tmpIf either still in the host netns or already moved into ns (the two
+// crash points of an older plugin that created tmpIf before moving/renaming).
+func isLegacyStaleVeth(pod *netlink.Handle, ns netns.NsHandle, hostVeth *netlink.Veth, tmpIf string) bool {
+	if tmpIf == "" {
+		return false
+	}
+	attrs := hostVeth.Attrs()
+	if attrs.NetNsID < 0 {
+		peer, err := netlink.LinkByName(tmpIf)
+		if err != nil {
+			return false
+		}
+		if _, ok := peer.(*netlink.Veth); !ok {
+			return false
+		}
+		pattrs := peer.Attrs()
+		return pattrs.NetNsID < 0 &&
+			attrs.ParentIndex == pattrs.Index &&
+			pattrs.ParentIndex == attrs.Index
+	}
+	podNsID, err := netlink.GetNetNsIdByFd(int(ns))
+	if err != nil || podNsID < 0 || attrs.NetNsID != podNsID {
+		return false
+	}
+	peer, err := pod.LinkByName(tmpIf)
+	if err != nil {
+		return false
+	}
+	if _, ok := peer.(*netlink.Veth); !ok {
+		return false
+	}
+	pattrs := peer.Attrs()
+	return attrs.ParentIndex == pattrs.Index && pattrs.ParentIndex == attrs.Index
+}
+
+func cleanupCreatedVeth(hostIf string, createdIndex int) error {
+	var (
+		l   netlink.Link
+		err error
+	)
+	if createdIndex > 0 {
+		l, err = netlink.LinkByIndex(createdIndex)
+	} else {
+		l, err = netlink.LinkByName(hostIf)
+	}
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lookup %s for cleanup: %w", hostIf, err)
+	}
+	if l.Attrs().Name != hostIf {
+		return nil
+	}
+	if _, ok := l.(*netlink.Veth); !ok {
+		return nil
+	}
+	if err := netlink.LinkDel(l); err != nil && !isNotFound(err) {
+		return fmt.Errorf("cleanup %s: %w", hostIf, err)
+	}
+	return nil
 }
 
 func (kernelNetops) ConfigurePod(p PodConfig) error {
