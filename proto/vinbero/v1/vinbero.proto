@@ -855,7 +855,12 @@ message VrfSetPolicyResponse {
   VrfPolicy policy = 1;
 }
 
-message VrfShowRequest {}
+message VrfShowRequest {
+  // Leave members_without_ac empty and skip the member check, which reads
+  // every interface of the host. For a caller that needs only the VRFs'
+  // own state (the CNI plugin, on every pod ADD).
+  bool skip_member_check = 1;
+}
 message VrfShowResponse {
   repeated Vrf vrfs = 1; // both facets (kernel device + ingress membership)
   VrfPolicy policy = 2;

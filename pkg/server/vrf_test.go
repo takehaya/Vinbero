@@ -19,6 +19,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/protobuf/proto"
 )
 
 // fakeProgrammer captures the last ingress_vrf_map / policy write so a
@@ -1846,5 +1847,45 @@ func TestVrfServer_GoneACRemovalWrittenWithoutASaveOfItsOwn(t *testing.T) {
 				t.Errorf("the removal of vb-a was not written: saved %v", last.RuntimeACs)
 			}
 		})
+	}
+}
+
+// VrfShow reads the host's interfaces once for the member check, unless the
+// request skips it: then members_without_ac is empty, nothing is read, and
+// the rest of the answer is the same.
+func TestVrfServer_ShowSkipMemberCheck(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	dumps := 0
+	s.links = func() (vrf.Links, error) {
+		dumps++
+		return vrf.Links{11: {Name: "eth1", XDP: true, Master: 100}, 100: {Name: "vrf-cust", IsVrf: true, VrfTable: 100}}, nil
+	}
+	ctx := context.Background()
+	if _, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100, Members: []string{"eth1"}}},
+	})); err != nil {
+		t.Fatalf("VrfCreate: %v", err)
+	}
+	show := func(skip bool) *v1.VrfShowResponse {
+		t.Helper()
+		dumps = 0
+		resp, err := s.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: skip}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.Msg
+	}
+	full := show(false)
+	if dumps != 1 || len(full.GetVrfs()) != 1 || !slices.Equal(full.GetVrfs()[0].GetMembersWithoutAc(), []string{"eth1"}) {
+		t.Fatalf("full show: %d link reads, %v; want 1 read and eth1 uncovered", dumps, full.GetVrfs())
+	}
+	light := show(true)
+	if dumps != 0 {
+		t.Errorf("show skipping the member check read the links %d times", dumps)
+	}
+	want := proto.Clone(full).(*v1.VrfShowResponse)
+	want.GetVrfs()[0].MembersWithoutAc = nil
+	if !proto.Equal(light, want) {
+		t.Errorf("show skipping the member check = %v, want %v", light, want)
 	}
 }
