@@ -248,6 +248,18 @@ func entryGone(sidOps interface {
 	return !ok
 }
 
+// removedDespiteError reports whether a DeleteSidFunction of prefix that
+// returned an error removed the entry all the same (it failed on the owner
+// row after the entry and its aux index were gone). The function can then
+// be released: nothing at the address decaps any more. sidOps that cannot
+// list the map report false, keeping the function as for any failed delete.
+func removedDespiteError(sidOps SidOps, prefix string) bool {
+	inv, ok := sidOps.(interface {
+		ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error)
+	})
+	return ok && entryGone(inv, prefix)
+}
+
 // entriesByAddress lists the installed entries' prefixes by masked address.
 func entriesByAddress(sidOps interface {
 	ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error)
