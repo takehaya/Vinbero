@@ -50,6 +50,7 @@ type groupDeclared struct {
 	sources      []uint64
 	v4, v6       []declaredHeadend
 	removal      bool
+	gen          uint64
 }
 
 // mergeGroupsLocked adds a committed GROUPS transaction to what is pending,
@@ -61,6 +62,7 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 		return nil
 	}
 	seen := make(map[string]bool, len(txn.groups))
+	kept := make([]*v1.PluginGroupReplace, 0, len(txn.groups))
 	entries, bytes := p.groupEntries, p.groupBytes
 	for _, g := range txn.groups {
 		if err := checkGroup(g); err != nil {
@@ -70,6 +72,13 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 			return fmt.Errorf("group %q declared twice", g.Key)
 		}
 		seen[g.Key] = true
+		if ok, _ := p.groups.sources.declarable(g); !ok {
+			// Built before a change of its sources the plugin has not
+			// been handed yet; that change makes it declare again.
+			p.logger.Debug("a group naming a source that is not live in its context was not taken", zap.String("group", g.Key))
+			continue
+		}
+		kept = append(kept, g)
 		if old := p.groupDecl[g.Key]; old != nil {
 			entries -= old.entries
 			bytes -= old.bytes
@@ -85,9 +94,9 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 		return &pendingLimitError{fmt.Sprintf("pending groups would hold %d bytes, limit %d", bytes, limit)}
 	}
 	if p.groupDecl == nil {
-		p.groupDecl = make(map[string]*pendingGroup, len(txn.groups))
+		p.groupDecl = make(map[string]*pendingGroup, len(kept))
 	}
-	for _, g := range txn.groups {
+	for _, g := range kept {
 		p.groupDecl[g.Key] = &pendingGroup{g: g, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: groupBytes(g)}
 		if p.groupEpoch {
 			if p.groupEpochKeys == nil {
@@ -170,12 +179,17 @@ func (p *PluginOps) startGroupEpochLocked() {
 // inheritGroups takes over the groups of the instance a preserved
 // generation replaces, whose outputs stay installed, so the replacement's
 // first epoch removes the keyed groups it does not declare again.
+//
+// The groups keep the stamps of the predecessor's source tracker, whose
+// paths and generation this plugin's tracker took over at the swap.
+// The tracker field of either store is left alone: it is read without
+// applyMu.
 func (p *PluginOps) inheritGroups(old *PluginOps) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	p.groups = old.groups
-	p.groups.stamp = 0
-	old.groups = groupStore{}
+	p.groups.groups, p.groups.byOutput, p.groups.stamp, p.groups.condemned = old.groups.groups, old.groups.byOutput, 0, nil
+	old.groups.groups, old.groups.byOutput, old.groups.stamp, old.groups.condemned = nil, nil, 0, nil
+	p.groups.sources.adopt(p.groups.groups)
 }
 
 // applyPendingGroups applies the pending groups if the plugin is live. A
@@ -260,12 +274,21 @@ func (p *PluginOps) groupsLiveLocked() bool {
 func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sweep bool, declared map[string]bool) (map[string]error, error) {
 	failed := map[string]error{}
 	items := make([]groupDeclared, 0, len(decl))
+	// Read before the sources are checked: a condemnation after it
+	// removes what this applies (sources.go).
 	for _, key := range slices.Sorted(maps.Keys(decl)) {
+		ok, gen := p.groups.sources.declarable(decl[key])
+		if !ok {
+			// Not applied and not kept: a source stopped being live
+			// since the commit.
+			continue
+		}
 		g, err := p.normalizeGroup(decl[key])
 		if err != nil {
 			failed[key] = err
 			continue
 		}
+		g.gen = gen
 		items = append(items, g)
 	}
 	if sweep {
@@ -400,7 +423,7 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 				}
 			}
 		}
-		replaces[i] = groupReplace{key: g.key, context: g.context, sources: g.sources, v4: resolved[2*i], v6: resolved[2*i+1]}
+		replaces[i] = groupReplace{key: g.key, context: g.context, sources: g.sources, gen: g.gen, v4: resolved[2*i], v6: resolved[2*i+1]}
 	}
 	txn, err := p.groups.begin(replaces)
 	if err != nil {
@@ -413,6 +436,30 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 	}
 	txn.commit(stamp)
 	return nil
+}
+
+// removeCondemnedLocked removes the condemned groups: together, and if
+// that fails each on its own, so one failure holds back no other. What
+// fails stays condemned. The caller holds applyMu.
+func (p *PluginOps) removeCondemnedLocked() error {
+	var items []groupDeclared
+	for _, key := range slices.Sorted(maps.Keys(p.groups.condemned)) {
+		if g := p.groups.groups[key]; g == nil || g.gen >= p.groups.condemned[key] {
+			delete(p.groups.condemned, key)
+			continue
+		}
+		items = append(items, groupDeclared{key: key, removal: true})
+	}
+	if len(items) == 0 || p.applyHeadendGroups(items) == nil {
+		return nil
+	}
+	var errs []error
+	for _, g := range items {
+		if err := p.applyHeadendGroups([]groupDeclared{g}); err != nil {
+			errs = append(errs, fmt.Errorf("remove group %q naming a source that is not live: %w", g.key, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // groupsCount is what group replaces count against the entry limits: each

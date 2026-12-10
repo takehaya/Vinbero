@@ -44,6 +44,20 @@ type inputPolicy struct {
 type inputDelivery struct {
 	policy *inputPolicy
 	held   map[sdk.BGPPathKey]bool
+	// sources is told what is handed to the plugin; sweeper removes the
+	// groups it condemns (sources.go, sweeper.go). Both are nil outside a
+	// manager.
+	sources *sourceTracker
+	sweeper *sweeper
+}
+
+// tracker is the plugin's source tracker, nil for a plugin without an input
+// policy.
+func (d *inputDelivery) tracker() *sourceTracker {
+	if d == nil {
+		return nil
+	}
+	return d.sources
 }
 
 func inputPrefix(raw string, peer bool) (netip.Prefix, error) {
@@ -407,6 +421,7 @@ func (d *inputDelivery) prepare(batch *v1.PluginEventBatch) (*v1.PluginEventBatc
 func (d *inputDelivery) prepareEvent(ev *v1.PluginEvent) (*v1.PluginEvent, error) {
 	if ev.Kind == v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY && ev.ReplaySource == ReplaySourceBGP {
 		d.held = map[sdk.BGPPathKey]bool{}
+		d.sources.beginReplay(ev.Sequence)
 	}
 	if ev.Kind != v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE {
 		return ev, nil
@@ -429,13 +444,17 @@ func (d *inputDelivery) prepareRoute(ev *v1.PluginEvent) (*v1.PluginEvent, error
 	if err != nil {
 		return nil, err
 	}
-	if len(contexts) > 0 {
-		return d.holdRoute(ev, key, contexts, previous)
+	var out *v1.PluginEvent
+	switch {
+	case len(contexts) > 0:
+		if out, err = d.holdRoute(ev, key, contexts, previous); err != nil {
+			return nil, err
+		}
+	case previous:
+		out = d.releaseRoute(ev, key)
 	}
-	if previous {
-		return d.releaseRoute(ev, key), nil
-	}
-	return nil, nil
+	d.sources.hand(key, ev.Sequence, contexts, routeContextKey(r))
+	return out, nil
 }
 
 // routeContexts returns the contexts that expose the route to the plugin. A

@@ -790,6 +790,7 @@ func (m *Manager) installPluginGeneration(
 	m.shareRefusalLocked(reg.Name, p.ops)
 	m.plugins[reg.Name] = p
 	p.cancel = cancel
+	handOverSources(old, p, preserveInput)
 	return old, existed, wasInactive, preserveInput, p.inst
 }
 
@@ -1269,6 +1270,11 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 	if err != nil {
 		return nil, err
 	}
+	var sources *sourceTracker
+	if policy != nil {
+		sources = newSourceTracker(policy, ops.logger)
+		ops.groups.sources = sources
+	}
 	cache, lease := m.registrationCompilationCache(reg)
 	inst, err := m.instantiate(ctx, reg, config, ops, cache)
 	if err != nil {
@@ -1277,15 +1283,17 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		return nil, err
 	}
 	p := &plugin{name: reg.Name, reg: reg, inst: inst, ops: ops, counters: newCounters(), config: config, compilationCache: cache, cacheLease: lease}
+	onFail := func(err error) { m.instanceFailed(p, err) }
 	if policy != nil {
-		p.input = &inputDelivery{policy: policy}
+		p.input = &inputDelivery{policy: policy, sources: sources}
+		onFail = sweepBeforeFail(ops, onFail)
 	}
 	interval := reg.TickInterval
 	if interval > 0 && interval < MinTickInterval {
 		interval = MinTickInterval
 	}
 	p.worker = newWorker(reg.Name, m.logger, inst.HandleEvents,
-		func(err error) { m.instanceFailed(p, err) },
+		onFail,
 		func(status *v1.PluginEventStatus) { m.delivered(p, status) },
 		func() error { return m.tick(p) },
 		interval,
@@ -1299,6 +1307,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 				m.retryForwardingCleanup()
 			}
 			ops.RetryPending()
+			ops.sweepCondemned(false, true)
 			m.mu.Lock()
 			m.repayInputRecoveryLocked(p)
 			m.mu.Unlock()
@@ -1315,6 +1324,14 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 			contexts.Contexts = append(contexts.Contexts, c.Name)
 		}
 		p.worker.contextBytes = proto.Size(contexts)
+		p.worker.afterBatch = ops.sweepDelivered
+		p.worker.onDrop = func(batch *v1.PluginEventBatch) {
+			for _, ev := range batch.Events {
+				sources.dropped(ev.Sequence)
+			}
+		}
+		p.input.sweeper = startSweeper(func() time.Duration { return m.sweepSources(p) })
+		sources.wake = p.input.sweeper.wake
 	}
 	p.worker.prepare = func(batch *v1.PluginEventBatch) (*v1.PluginEventBatch, error) {
 		for _, ev := range batch.Events {
@@ -1451,6 +1468,12 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// Waits for the batch already inside the guest, so the instance is
 		// not closed out from under a running call.
 		p.worker.close()
+	}
+	if p.input != nil && p.input.sweeper != nil {
+		// No delivery will return any more: every condemned group goes
+		// now, before a successor can take the groups over.
+		p.input.sweeper.close()
+		p.ops.settleCondemned()
 	}
 	if err := p.inst.Close(ctx); err != nil {
 		m.logger.Warn("closing plugin instance", zap.String("plugin", p.name), zap.Error(err))
@@ -1972,23 +1995,57 @@ func (m *Manager) reportStatus(p *plugin, status *v1.PluginEventStatus) {
 // block.
 func (m *Manager) handlerFor(name string) bgp.RouteHandler {
 	return func(ev bgp.RouteEvent) {
-		m.mu.Lock()
-		p, ok := m.plugins[name]
-		dead := ok && p.dead
-		m.mu.Unlock()
-		if !ok || dead {
-			return
+		// A plugin replaced after it was resolved hands the event to the
+		// generation that replaced it.
+		if m.routeTo(name, ev) {
+			m.routeTo(name, ev)
 		}
-		if !p.worker.submitLiveRoute(m.routeBatch(ev)) && p.reg.Input != nil {
-			p.ops.noteInputLoss()
-		}
+	}
+}
 
-		// A drop leaves the plugin's view with a hole. Rebuild it rather
-		// than letting the next declaration prune what it never saw. This
-		// runs on the BGP watch goroutine, so the snapshot itself is
-		// handed to a goroutine of its own.
+// sweepSources runs on a plugin's sweeper. An input its source tracker
+// lost is reported here, off the BGP watch goroutine, as a dropped event's
+// is: the input is lost and a snapshot owed. Then the condemned groups that
+// are due are removed.
+func (m *Manager) sweepSources(p *plugin) time.Duration {
+	if p.input.sources.report() {
+		p.ops.noteInputLoss()
+		p.worker.owe()
 		m.repaySnapshotDebt(p)
 	}
+	return p.ops.sweepCondemned(false, false)
+}
+
+// routeTo queues one route event for the named plugin. It reports whether
+// the plugin it resolved had already been torn down.
+func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
+	m.mu.Lock()
+	p, ok := m.plugins[name]
+	dead := ok && p.dead
+	m.mu.Unlock()
+	if !ok || dead {
+		return false
+	}
+	batch := m.routeBatch(ev)
+	seq := batch.Events[0].Sequence
+	// Seen before it is queued, so a drop still counts.
+	if p.input.tracker().see(batch.Events[0].Route, seq) {
+		return true
+	}
+	accepted := p.worker.submitLiveRoute(batch)
+	if !accepted {
+		p.input.tracker().dropped(seq)
+	}
+	if !accepted && p.reg.Input != nil {
+		p.ops.noteInputLoss()
+	}
+
+	// A drop leaves the plugin's view with a hole. Rebuild it rather
+	// than letting the next declaration prune what it never saw. This
+	// runs on the BGP watch goroutine, so the snapshot itself is
+	// handed to a goroutine of its own.
+	m.repaySnapshotDebt(p)
+	return false
 }
 
 // WaitIdle blocks until every event accepted for the named plugin has been

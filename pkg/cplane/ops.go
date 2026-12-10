@@ -719,7 +719,8 @@ func (p *PluginOps) notePendingFailure(kind v1.PluginApplyKind) bool {
 func (p *PluginOps) PendingDeclarations() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n := len(p.pending)
+	// A condemned group still installed waits on its removal.
+	n := len(p.pending) + p.groups.sources.pendingRemovals()
 	if p.groupsLiveLocked() {
 		n += len(p.groupDecl)
 		if p.groupSweepDueLocked() {
