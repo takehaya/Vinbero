@@ -45,3 +45,22 @@ func TestIdentitiesAreStable(t *testing.T) {
 		}
 	}
 }
+
+// Non-ASCII names are escaped the same way whatever Unicode version the Go
+// release knows: every rune above ASCII is escaped, so a code point that a
+// later release learns to print does not change an identity. U+1FAE8 was
+// assigned after U+00E9 by many years; both are escaped.
+func TestIdentitiesEscapeNonASCII(t *testing.T) {
+	for _, tc := range []struct {
+		got  Identity
+		want string
+	}{
+		{VRF("caf\u00e9", 8), `vrf:"caf\u00e9":8`},
+		{Plugin("o", "\U0001fae8", ""), `plugin:"o":"\U0001fae8":""`},
+		{EVPN("x\xff", 1, 17), `evpn:"x\xff":1:17`},
+	} {
+		if string(tc.got) != tc.want {
+			t.Errorf("got %q, want %q", tc.got, tc.want)
+		}
+	}
+}

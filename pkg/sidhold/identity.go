@@ -13,7 +13,9 @@ import (
 )
 
 // Identity names who installed a SID. It is built only by the constructors
-// below; the zero value is Anonymous.
+// below; the zero value is Anonymous. Names are quoted with only ASCII
+// left as is (strconv.QuoteToASCII), so an identity does not depend on the
+// Unicode tables of the Go release that built it.
 type Identity string
 
 // Anonymous is the identity of an install that names no owner: test helpers
@@ -23,20 +25,20 @@ const Anonymous Identity = ""
 // VRF is the identity of an auto-advertise service SID (End.DT4, End.DT6) of
 // the VRF named vrf. action is the SID's srv6_local_action.
 func VRF(vrf string, action uint8) Identity {
-	return Identity("vrf:" + strconv.Quote(vrf) + ":" + strconv.Itoa(int(action)))
+	return Identity("vrf:" + strconv.QuoteToASCII(vrf) + ":" + strconv.Itoa(int(action)))
 }
 
 // EVPN is the identity of an EVPN SID (End.DT2U, End.DT2M) of bridge domain
 // bd, advertised for the VRF named vrf.
 func EVPN(vrf string, bd uint16, action uint8) Identity {
-	return Identity(fmt.Sprintf("evpn:%q:%d:%d", vrf, bd, action))
+	return Identity(fmt.Sprintf("evpn:%+q:%d:%d", vrf, bd, action))
 }
 
 // Plugin is the identity of a control-plane plugin's local SID: the plugin's
 // owner tag, the name it declared the SID under, and the VRF the SID may
 // decapsulate into ("" for none).
 func Plugin(owner, name, decapVRF string) Identity {
-	return Identity(fmt.Sprintf("plugin:%q:%q:%q", owner, name, decapVRF))
+	return Identity(fmt.Sprintf("plugin:%+q:%+q:%+q", owner, name, decapVRF))
 }
 
 // Operator is the identity of a SID created over the API. digest identifies

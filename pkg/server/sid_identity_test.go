@@ -145,3 +145,15 @@ func stubInterfaceNames(t *testing.T, names map[uint32]string) {
 	}
 	t.Cleanup(func() { interfaceName = orig })
 }
+
+// Strings are escaped above ASCII, independent of the Unicode tables of the
+// Go release (see sidhold.Identity).
+func TestOperatorIdentityEscapesNonASCII(t *testing.T) {
+	got, err := canonicalMessage(dt4Request("caf\u00e9").ProtoReflect(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `1=8;6=1;10="caf\u00e9";`; got != want {
+		t.Errorf("canonical form %s, want %s", got, want)
+	}
+}

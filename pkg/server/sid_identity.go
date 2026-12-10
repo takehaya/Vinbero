@@ -93,7 +93,7 @@ func canonicalMessage(m protoreflect.Message, top bool) (string, error) {
 
 func canonicalDevice(idx uint32) string {
 	if name, ok := interfaceName(idx); ok {
-		return "dev" + strconv.Quote(name)
+		return "dev" + strconv.QuoteToASCII(name)
 	}
 	return "ifindex" + strconv.FormatUint(uint64(idx), 10)
 }
@@ -120,7 +120,7 @@ func canonicalValue(fd protoreflect.FieldDescriptor, v protoreflect.Value) (stri
 func canonicalScalar(fd protoreflect.FieldDescriptor, v protoreflect.Value) (string, error) {
 	switch fd.Kind() {
 	case protoreflect.StringKind:
-		return strconv.Quote(v.String()), nil
+		return strconv.QuoteToASCII(v.String()), nil
 	case protoreflect.BytesKind:
 		return "x" + hex.EncodeToString(v.Bytes()), nil
 	case protoreflect.BoolKind:
