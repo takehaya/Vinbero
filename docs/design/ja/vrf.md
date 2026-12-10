@@ -124,7 +124,7 @@ IPv6 と IPv4 の転送の行は、VRF を指定していない SID と、VRF de
 
 TBID を使えないのは、kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合、起動時の確認が失敗した場合、`internal.bpf.fib_lookup_tbid: "off"` の場合です。End.DT4 / DT6 / DT46 と End.T / uT は、SID に VRF を指定していればその device を ifindex にして引きます。vinberod は SID を作るときにその device が VRF device かを確かめ、VRF device なら SID の aux の `vrf_device` を 1 にします。`vrf_device` が 1 の SID の flags は `BPF_FIB_LOOKUP_DIRECT` (table ID なし) です。plugin の `decap_vrf` は Vinbero が管理する VRF の device なので、常にこの flags です。kernel はその VRF の table だけを引き、ip rule は読みません。そのため次のどれにも左右されません。
 
-- l3mdev rule が無い (netns で 2 つ目以降の VRF device は kernel が rule を足さないので、消した rule は戻りません)
+- l3mdev rule が無い (netns で 2 つ目以降の VRF device では kernel は rule を足さないので、消した rule を kernel は戻しません。vinberod が足し直すのは [l3mdev rule](#l3mdev-rule) の場合だけです)
 - l3mdev rule より前に別の table を選ぶ rule がある
 - VRF の table が開いている (`no_unreachable_default`、または TBID を使えない kernel)
 
@@ -253,7 +253,7 @@ data plane の lookup キーはあくまで ifindex です (kernel FIB の要求
 
 ### l3mdev rule
 
-l3mdev rule は、VRF device か、それに enslave された interface での lookup を、その VRF の table へ向けます。kernel はこの rule を、netns で最初の VRF device を作ったときにだけ足します。一度消した rule は戻りません。rule が無いと、XDP が kernel へ渡した tenant の AC のパケットは main table で転送されます。
+l3mdev rule は、VRF device か、それに enslave された interface での lookup を、その VRF の table へ向けます。kernel はこの rule を、netns で最初の VRF device を作ったときにだけ足します。一度消した rule を kernel は戻しません。rule が無いと、XDP が kernel へ渡した tenant の AC のパケットは main table で転送されます。
 
 `enable_l3mdev_rule` を指定しない VRF は、kernel device と AC を持つ間、l3mdev rule を保ちます。vinberod は reconcile のたびに (起動時と、AC と policy の操作のたび) family ごとに l3mdev rule を探します。数えるのは、kernel が足すものと同じ形の rule です。selector や `not` の付いた l3mdev rule は tenant のパケットの一部にしか一致しないので、数えません。どの pref にも無ければ pref 1000 に足し、足したことと理由を info log に出します。ほかの rule は足さず、消さず、並べ替えません。自分で足した rule も消しません。起動時は、config を読んで設定が決まってから足します。
 
