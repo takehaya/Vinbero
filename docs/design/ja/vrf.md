@@ -255,7 +255,7 @@ data plane の lookup キーはあくまで ifindex です (kernel FIB の要求
 
 l3mdev rule は、VRF device か、それに enslave された interface での lookup を、その VRF の table へ向けます。kernel はこの rule を、netns で最初の VRF device を作ったときにだけ足します。一度消した rule を kernel は戻しません。rule が無いと、XDP が kernel へ渡した tenant の AC のパケットは main table で転送されます。
 
-`enable_l3mdev_rule` を指定しない VRF は、kernel device と AC を持つ間、l3mdev rule を保ちます。vinberod は reconcile のたびに、family ごとに l3mdev rule を探します。reconcile は、起動時と、AC と policy の操作のたびと、AC を持つ VRF に device を作ったときに走ります。数えるのは、kernel が足すものと同じ形の rule です。selector や `not` の付いた l3mdev rule は tenant のパケットの一部にしか一致しないので、数えません。vinberod が読み取れない selector も、付いているものとして扱います。どの pref にも無ければ pref 1000 に足し、足したことと理由を info log に出します。ほかの rule は足さず、消さず、並べ替えません。自分で足した rule も消しません。起動時は、config を読んで設定が決まってから足します。
+`enable_l3mdev_rule` を指定しない VRF は、kernel device と AC を持つ間、l3mdev rule を保ちます。vinberod は reconcile のたびに、family ごとに l3mdev rule を探します。reconcile は、起動時と、AC と policy の操作のたびと、AC を持つ VRF に device を作ったときに走ります。数えるのは、kernel が足すものと同じ形の rule です。selector や `not` の付いた l3mdev rule は tenant のパケットの一部にしか一致しないので、数えません。vinberod が読み取れない selector も、付いているものとして扱います。どの pref にも無ければ pref 1000 に足し、足したことと理由を info log に出します。動作中に消された rule も、次の reconcile で足します。rule を置きたくない VRF には `enable_l3mdev_rule: false` を指定します。info log もこの指定を案内します。ほかの rule は足さず、消さず、並べ替えません。自分で足した rule も消しません。VRF を消すときも vinberod を止めるときも、rule を消したり元に戻したりしません。起動時は、config を読んで設定が決まってから足します。
 
 - `true`: device を作るときと adopt するときにも足します。AC が無くても reconcile で保ちます。
 - `false`: この VRF のためには足しません。AC を持つ間、warning を 1 度出します。rule は netns で family ごとに 1 つなので、ほかの VRF のために足すことはあります。
