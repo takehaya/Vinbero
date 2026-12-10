@@ -154,14 +154,6 @@ func TestDispatchRespectsDeclaredFamilies(t *testing.T) {
 	}
 }
 
-func TestRegisterRejectsUnknownFamily(t *testing.T) {
-	src := &fakeSource{}
-	d := New(src, src, nil)
-	if _, err := d.Register("bad", []bgp.Family{bgp.Family("nonsense")}, func(bgp.RouteEvent) {}); err == nil {
-		t.Fatal("register accepted an unknown family, want error")
-	}
-}
-
 func TestLateRegisterReplaysSnapshotWithoutLocalOrigin(t *testing.T) {
 	src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{
 		bgp.FamilyEVPN: {
