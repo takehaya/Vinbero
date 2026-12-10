@@ -251,10 +251,10 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 // binding's SIDs for that object (Binding.VRFID) with its vrf_id on disk. A
 // failed save is only logged, as Bind does: the SIDs are then installed as
 // sidhold.Unknown (Binding.VRFSaved), and the next successful save writes the
-// id. An object a failed attempt created stays, like any VRF a binding
-// ensured. That is safe: the object holds no data-plane state, VrfDelete
-// removes it like any other, and no SID names its id before the id is on
-// disk, after which it is never handed to another VRF.
+// id. A refused attempt deletes the object it created, while that object is
+// still bare (DeleteIfBare), so refused binds under new names leave no VRF
+// objects behind. Its id stays retired: a SID the exporter installed for it
+// and then removed may still be held under that id.
 //
 // Normalize runs before the exporter reads ExportRTs and EVPN reads
 // Families: a caller that set only Families (or only the legacy lists)
@@ -265,13 +265,26 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 	}
 	updated = updated.Normalize()
 	prev, existed := s.mgr.Get(updated.VRFName)
-	v, err := s.mgr.VRF().Ensure(updated.VRFName)
+	v, created, err := s.mgr.VRF().EnsureNew(updated.VRFName)
 	if err != nil {
 		return err
 	}
 	s.mgr.VRF().TrySave()
 	updated.VRFID = v.ID
 	updated = s.mgr.StampSaved(updated)
+	if err := s.applyBinding(updated, prev, existed); err != nil {
+		if created && s.mgr.VRF().DeleteIfBare(v.Name, v.ID) {
+			s.mgr.VRF().TrySave()
+		}
+		return err
+	}
+	s.notifyBindingCommit(prev, updated, existed)
+	return nil
+}
+
+// applyBinding hands updated to the exporter, saves it and binds it,
+// undoing the exporter when the save or the bind fails.
+func (s *VrfBgpServer) applyBinding(updated, prev vrfbgp.Binding, existed bool) error {
 	undoExporter, err := s.applyExporterBinding(updated, prev, existed)
 	if err != nil {
 		return err
@@ -285,7 +298,6 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 		}
 		return undoExporter(err)
 	}
-	s.notifyBindingCommit(prev, updated, existed)
 	return nil
 }
 
