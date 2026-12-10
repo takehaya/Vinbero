@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	gobgpapi "github.com/osrg/gobgp/v4/api"
+	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
 	"go.uber.org/zap"
 
@@ -45,6 +46,10 @@ type Session struct {
 	server *gobgpsrv.BgpServer
 	// serveDone closes after Serve has published all of its shutdown state.
 	serveDone <-chan struct{}
+	// deferredListenPort is the port StartListening opens, while Start
+	// deferred it (bgp.GlobalConfig.DeferListen); zero otherwise. Guarded
+	// by srvMu.
+	deferredListenPort int32
 
 	advMu      sync.Mutex
 	advertised map[bgp.RouteKey]uuid.UUID
@@ -117,11 +122,12 @@ func (s *Session) Start(ctx context.Context, cfg bgp.GlobalConfig) error {
 		defer close(serveDone)
 		srv.Serve()
 	}()
+	listenPort, deferred := startListenPort(cfg)
 	req := &gobgpapi.StartBgpRequest{
 		Global: &gobgpapi.Global{
 			Asn:        cfg.LocalASN,
 			RouterId:   cfg.RouterID,
-			ListenPort: cfg.ListenPort,
+			ListenPort: listenPort,
 		},
 	}
 	if err := srv.StartBgp(ctx, req); err != nil {
@@ -130,11 +136,50 @@ func (s *Session) Start(ctx context.Context, cfg bgp.GlobalConfig) error {
 	}
 	s.server = srv
 	s.serveDone = serveDone
+	s.deferredListenPort = deferred
 	s.logger.Info("BGP session started",
 		zap.Uint32("local_asn", cfg.LocalASN),
 		zap.String("router_id", cfg.RouterID),
 		zap.Int32("listen_port", cfg.ListenPort),
+		zap.Bool("listen_deferred", deferred != 0),
 	)
+	return nil
+}
+
+// startListenPort is the listen port Start passes to gobgp, and the port it
+// leaves for StartListening (zero when it defers none). gobgp reads 0 as its
+// default port and a negative port as no listener.
+func startListenPort(cfg bgp.GlobalConfig) (listen, deferred int32) {
+	if !cfg.DeferListen || cfg.ListenPort < 0 {
+		return cfg.ListenPort, 0
+	}
+	deferred = cfg.ListenPort
+	if deferred == 0 {
+		deferred = gobgppkt.BGP_PORT
+	}
+	return -1, deferred
+}
+
+// StartListening opens the listen port Start deferred
+// (bgp.GlobalConfig.DeferListen), with the TCP-MD5 keys of the neighbors
+// added so far. Before it, a connection to the port is refused by the
+// kernel, and the remote speaker tries again on its connect retry timer.
+// It does nothing when Start deferred no port or the port is open already.
+func (s *Session) StartListening(ctx context.Context) error {
+	s.srvMu.Lock()
+	defer s.srvMu.Unlock()
+	if s.server == nil {
+		return bgp.ErrSessionNotStarted
+	}
+	port := s.deferredListenPort
+	if port == 0 {
+		return nil
+	}
+	if err := s.server.StartListening(ctx, port); err != nil {
+		return fmt.Errorf("listen on BGP port %d: %w", port, err)
+	}
+	s.deferredListenPort = 0
+	s.logger.Info("BGP listener started", zap.Int32("listen_port", port))
 	return nil
 }
 
