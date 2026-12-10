@@ -16,7 +16,7 @@ settings:
   # Runtime options for BPF program
   enable_stats: false   # Enable packet statistics collection
   fdb_aging_seconds: 300  # FDB entry aging timeout in seconds (0=disabled)
-  sid_hold_time_sec: 0    # Keep a removed SID's address held this long (0=disabled; keep 0 for now: locator allocation does not avoid held addresses yet)
+  sid_hold_time_sec: 0    # Keep a removed SID's address held this long (0=disabled; keep 0 for now: plugin SID allocation does not avoid held addresses yet)
   entries:
     sid_function:
       capacity: 1024
