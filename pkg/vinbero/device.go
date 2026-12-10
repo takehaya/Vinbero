@@ -248,26 +248,36 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 // first: vinbero_main hands some packets to vinbero_tc_ingress through
 // metadata and XDP_PASS (core/decap_meta.h), and a handed-over packet that
 // finds no TC program is routed by the kernel instead (a decapsulated VRF
-// packet in the ingress port's main table). TCX alone is harmless: without
-// XDP nothing writes that metadata. If the XDP link fails, the TCX link is
-// detached again so no half-attached device is left. Under graceful restart
-// (v.pins) a link an earlier process pinned for the interface is taken over,
-// and a new one is pinned. Both links stay attached across a stop, or
-// neither does: when one could not be pinned, the other is unpinned too, and
-// the device detaches when the daemon stops. A daemon that dies between the
-// two pins leaves the TCX link pinned alone; the next start takes it over
-// and attaches the XDP link.
+// packet in the ingress port's main table). TCX without XDP is the lesser
+// state, the one a detach passes through: nothing on the port writes
+// metadata, and only a frame another XDP program redirected in with its own
+// metadata, which vinbero_main would have cleared, reaches the TC program
+// with any. If the XDP link fails, the TCX link is detached again so no
+// half-attached device is left.
+//
+// Under graceful restart (v.pins) a link an earlier process pinned for the
+// interface is taken over, and a new one is pinned; a new XDP link only once
+// the TCX link is pinned. Both links stay attached across a stop, or neither
+// does: when one could not be pinned, the other is unpinned too, and the
+// device detaches when the daemon stops. A daemon that dies between the two
+// pins leaves the TCX link pinned alone; the next start takes it over and
+// attaches the XDP link. A new XDP link next to a taken-over TCX link (that
+// case, or an XDP mode change) gets this process's TC program first, so the
+// two always come from the same process.
 func (v *Vinbero) openLinks(a *deviceAttachment, flags link.XDPAttachFlags) error {
 	ops := v.linkOps()
 	var err error
 	var xdpPinned, tcPinned bool
-	a.tc, a.tcTaken, tcPinned, err = v.openLink(pinTCX, a.Ifindex, "", func() (link.Link, error) {
+	a.tc, a.tcTaken, tcPinned, err = v.openLink(pinTCX, a.Ifindex, "", true, func() (link.Link, error) {
 		return ops.attachTC(a.Ifindex)
 	})
 	if err != nil {
 		return fmt.Errorf("attach TC program to device %s: %w", a.Name, err)
 	}
-	a.xdp, a.xdpTaken, xdpPinned, err = v.openLink(pinXDP, a.Ifindex, a.Mode, func() (link.Link, error) {
+	a.xdp, a.xdpTaken, xdpPinned, err = v.openLink(pinXDP, a.Ifindex, a.Mode, tcPinned, func() (link.Link, error) {
+		if err := v.ownTakenTC(a); err != nil {
+			return nil, err
+		}
 		return ops.attachXDP(a.Ifindex, flags)
 	})
 	if err != nil {
@@ -279,6 +289,20 @@ func (v *Vinbero) openLinks(a *deviceAttachment, flags link.XDPAttachFlags) erro
 		return fmt.Errorf("attach XDP program to device %s: %w", a.Name, err)
 	}
 	v.unpinHalf(a, xdpPinned, tcPinned)
+	return nil
+}
+
+// ownTakenTC puts this process's program on a's TCX link when it was taken
+// over from an earlier process, before a new XDP link joins it. It reads
+// the maps this process has not written yet, as the new XDP program does.
+func (v *Vinbero) ownTakenTC(a *deviceAttachment) error {
+	if !a.tcTaken {
+		return nil
+	}
+	if err := v.linkOps().replace(a.tc, pinTCX); err != nil {
+		return fmt.Errorf("graceful restart: replace the TC program taken over before attaching XDP: %w", err)
+	}
+	a.tcTaken = false
 	return nil
 }
 
@@ -301,12 +325,12 @@ func (v *Vinbero) unpinHalf(a *deviceAttachment, xdpPinned, tcPinned bool) {
 }
 
 // openLink takes over the pinned link of kind for ifindex, or attaches one
-// and pins it, and reports whether it is taken over and whether it is
-// pinned. Without v.pins it only attaches. A pinned link that cannot be read
+// and, with pinNew, pins it, and reports whether it is taken over and
+// whether it is pinned. Without v.pins it only attaches. A pinned link that cannot be read
 // fails the attach: a new TCX link would run next to it, and a new XDP link
 // cannot be attached under it. A link that cannot be pinned stays attached
 // unpinned, with a warning.
-func (v *Vinbero) openLink(kind string, ifindex int, mode string, attach func() (link.Link, error)) (link.Link, bool, bool, error) {
+func (v *Vinbero) openLink(kind string, ifindex int, mode string, pinNew bool, attach func() (link.Link, error)) (link.Link, bool, bool, error) {
 	if v.pins == nil {
 		l, err := attach()
 		return l, false, false, err
@@ -324,6 +348,11 @@ func (v *Vinbero) openLink(kind string, ifindex int, mode string, attach func() 
 	}
 	if l, err = attach(); err != nil {
 		return nil, false, false, err
+	}
+	if !pinNew {
+		v.logger.Warn("graceful restart: link not pinned, as the other link of the device is not",
+			zap.String("link", kind), zap.Int("ifindex", ifindex))
+		return l, false, false, nil
 	}
 	if err := v.pins.pin(l, kind, ifindex, mode); err != nil {
 		v.logger.Warn("graceful restart: link not pinned", zap.String("link", kind), zap.Int("ifindex", ifindex), zap.Error(err))
