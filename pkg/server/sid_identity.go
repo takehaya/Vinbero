@@ -4,28 +4,139 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
 
-	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
-// operatorIdentity is the identity a SidFunctionCreate request installs its
-// SID for: a digest of the request without the fields that choose the
-// address (trigger_prefix, locator_ref). The same request made again, at the
-// same or at another address, is the same identity; a request that differs
-// in anything else is another one. It names devices as the request does (a
-// VRF by name), so a VRF device made again under the same name does not
-// change it.
-func operatorIdentity(sidFunc *v1.SidFunction) (sidhold.Identity, error) {
-	req := proto.Clone(sidFunc).(*v1.SidFunction)
-	req.TriggerPrefix = ""
-	req.LocatorRef = nil
-	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(req)
+// Fields of SidFunction the operator identity leaves out or rewrites.
+const (
+	sidFieldTriggerPrefix protoreflect.FieldNumber = 2
+	sidFieldOif           protoreflect.FieldNumber = 9
+	sidFieldLocatorRef    protoreflect.FieldNumber = 21
+	sidFieldIfaceIn       protoreflect.FieldNumber = 23
+)
+
+// interfaceName names the device with ifindex idx; a test replaces it.
+var interfaceName = func(idx uint32) (string, bool) {
+	iface, err := net.InterfaceByIndex(int(idx))
 	if err != nil {
-		return sidhold.Anonymous, fmt.Errorf("identify the request: %w", err)
+		return "", false
 	}
-	sum := sha256.Sum256(b)
+	return iface.Name, true
+}
+
+// operatorIdentity is the identity a SidFunctionCreate request installs its
+// SID for: a digest of the request as sent, without the fields that choose
+// the address (trigger_prefix, locator_ref) and with the devices named by
+// ifindex (oif, iface_in) named by their device name instead, so that a
+// device made again under the same name, or a VRF named by vrf_name, does not
+// change it. The same request made again, at the same or another address and
+// after a restart, is the same identity; one that differs in any other field,
+// or spells the same SID differently (a default left out or written, JSON
+// instead of raw aux bytes), is another.
+//
+// The digest is taken over canonicalMessage, not over the protobuf wire
+// encoding, whose byte form the protobuf library does not promise to keep.
+func operatorIdentity(sidFunc *v1.SidFunction) (sidhold.Identity, error) {
+	canon, err := canonicalMessage(sidFunc.ProtoReflect(), true)
+	if err != nil {
+		var none sidhold.Identity
+		return none, fmt.Errorf("identify the request: %w", err)
+	}
+	sum := sha256.Sum256([]byte(canon))
 	return sidhold.Operator(hex.EncodeToString(sum[:16])), nil
+}
+
+// canonicalMessage writes every set field of m in field-number order as
+// number=value, each followed by ';'. Unknown fields are left out. top marks
+// the SidFunction itself, whose address fields are left out and whose
+// ifindex fields are written as device names.
+func canonicalMessage(m protoreflect.Message, top bool) (string, error) {
+	fields := m.Descriptor().Fields()
+	nums := make([]protoreflect.FieldNumber, 0, fields.Len())
+	for i := range fields.Len() {
+		fd := fields.Get(i)
+		if m.Has(fd) {
+			nums = append(nums, fd.Number())
+		}
+	}
+	slices.Sort(nums)
+	var b strings.Builder
+	for _, n := range nums {
+		fd := fields.ByNumber(n)
+		var v string
+		var err error
+		switch {
+		case top && (n == sidFieldTriggerPrefix || n == sidFieldLocatorRef):
+			continue
+		case top && (n == sidFieldOif || n == sidFieldIfaceIn):
+			v = canonicalDevice(uint32(m.Get(fd).Uint()))
+		default:
+			v, err = canonicalValue(fd, m.Get(fd))
+		}
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "%d=%s;", n, v)
+	}
+	return b.String(), nil
+}
+
+func canonicalDevice(idx uint32) string {
+	if name, ok := interfaceName(idx); ok {
+		return "dev" + strconv.Quote(name)
+	}
+	return "ifindex" + strconv.FormatUint(uint64(idx), 10)
+}
+
+func canonicalValue(fd protoreflect.FieldDescriptor, v protoreflect.Value) (string, error) {
+	if fd.IsMap() {
+		return "", fmt.Errorf("field %s: maps are not supported", fd.Name())
+	}
+	if !fd.IsList() {
+		return canonicalScalar(fd, v)
+	}
+	list := v.List()
+	parts := make([]string, list.Len())
+	for i := range list.Len() {
+		s, err := canonicalScalar(fd, list.Get(i))
+		if err != nil {
+			return "", err
+		}
+		parts[i] = s
+	}
+	return "[" + strings.Join(parts, ",") + "]", nil
+}
+
+func canonicalScalar(fd protoreflect.FieldDescriptor, v protoreflect.Value) (string, error) {
+	switch fd.Kind() {
+	case protoreflect.StringKind:
+		return strconv.Quote(v.String()), nil
+	case protoreflect.BytesKind:
+		return "x" + hex.EncodeToString(v.Bytes()), nil
+	case protoreflect.BoolKind:
+		return strconv.FormatBool(v.Bool()), nil
+	case protoreflect.EnumKind:
+		return strconv.FormatInt(int64(v.Enum()), 10), nil
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
+		protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		return strconv.FormatInt(v.Int(), 10), nil
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind,
+		protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		return strconv.FormatUint(v.Uint(), 10), nil
+	case protoreflect.MessageKind:
+		inner, err := canonicalMessage(v.Message(), false)
+		if err != nil {
+			return "", err
+		}
+		return "{" + inner + "}", nil
+	}
+	return "", fmt.Errorf("field %s: kind %s is not supported", fd.Name(), fd.Kind())
 }

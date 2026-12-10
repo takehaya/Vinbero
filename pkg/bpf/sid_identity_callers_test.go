@@ -13,7 +13,9 @@ import (
 // TestProductionSIDInstallsNameTheirIdentity keeps every production install
 // of a SID outside this package on the identity-taking create functions.
 // CreateSidFunction and CreateSidFunctionWithAuxIndex install under
-// sidhold.Anonymous and are kept for tests.
+// sidhold.Anonymous and are kept for tests: production code may not name them
+// at all (a call, a method value or a method expression), nor pass
+// sidhold.Anonymous itself.
 func TestProductionSIDInstallsNameTheirIdentity(t *testing.T) {
 	anonymous := map[string]bool{"CreateSidFunction": true, "CreateSidFunctionWithAuxIndex": true}
 	fset := token.NewFileSet()
@@ -24,7 +26,7 @@ func TestProductionSIDInstallsNameTheirIdentity(t *testing.T) {
 				return err
 			}
 			if d.IsDir() {
-				if path == filepath.Join("..", "..", "pkg", "bpf") {
+				if path == filepath.Join("..", "..", "pkg", "bpf") || path == filepath.Join("..", "..", "pkg", "sidhold") {
 					return filepath.SkipDir
 				}
 				return nil
@@ -38,13 +40,16 @@ func TestProductionSIDInstallsNameTheirIdentity(t *testing.T) {
 			}
 			checked++
 			ast.Inspect(f, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
+				sel, ok := n.(*ast.SelectorExpr)
 				if !ok {
 					return true
 				}
-				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && anonymous[sel.Sel.Name] {
+				if anonymous[sel.Sel.Name] {
 					t.Errorf("%s: %s installs a SID with no identity; use %sAs",
-						fset.Position(call.Pos()), sel.Sel.Name, sel.Sel.Name)
+						fset.Position(sel.Pos()), sel.Sel.Name, sel.Sel.Name)
+				}
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "sidhold" && sel.Sel.Name == "Anonymous" {
+					t.Errorf("%s: a production install names no identity (sidhold.Anonymous)", fset.Position(sel.Pos()))
 				}
 				return true
 			})
