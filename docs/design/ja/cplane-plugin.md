@@ -1682,20 +1682,13 @@ store 無効時の SID 名は memory のみで保持し、address の安定性�
 
 ## まだ無いもの
 
-EVPN と MUP の desired set は実装していません。用途が先に無いという理由
-だけでなく、前提が揃っていないためです。
-
-MUP の uplink map (`mup_uplink_v{4,6}_map`) の entry は owner tag を持ち
-ません。packet が運ぶ F-TEID が key なので、そういう設計になっています。
-owner が無い store では、どの entry が誰のものかを reconcile が判定でき
-ません。plugin に触らせる前に owner 追跡を足す必要があります。
-
-EVPN は owner の問題は無いものの、bd_peer と FDB の状態は DF election、
-split-horizon、ESI の不変条件と組で成り立っています。plugin が entry を
-直接宣言できるようにすると、その不変条件を壊す形の宣言が書けてしまいます。
-DF election のような判断ロジックそのものの差し替えは本設計の非目標に置いて
-あり、EVPN の desired set はその判断と不可分です。用途が具体化したときに、
-何を宣言させるのが安全かを決めてから足します。
+MUP の uplink と EVPN の bridge-domain の転送は、composition の一部として宣言
+できます (capability の `mup` と `evpn`)。MUP の uplink map には owner map が
+あり、reconcile は自分の owner の entry だけを書き換えます。EVPN で plugin が
+宣言できるのは、input context の bridge-domain での MAC ごとの転送先と flood
+の相手 (`PluginEvpnForward`) です。DF election、split-horizon、ESI の判断は
+daemon に残り、plugin からは宣言できません。DF election のような判断ロジック
+そのものの差し替えは本設計の非目標です。
 
 ## 開発の進め方
 
@@ -1715,7 +1708,6 @@ Copilot が行数上限でレビューできないためです。以後の追加
 
 次に足す候補は次のとおりです。
 
-- EVPN と MUP の desired set (上記の前提を揃えてから)。
 - Rust の SDK shim。
 - EVPN advertise の producer 分離。exporter と operator の RPC の 2 つの書き手が
   あるのに無名の producer を共有しています。EVPN の withdraw は producer を
