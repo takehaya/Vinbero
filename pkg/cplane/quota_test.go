@@ -204,6 +204,60 @@ func TestLocalSIDQuotaLoweredAcrossRestart(t *testing.T) {
 	}
 }
 
+// A plugin holding more SIDs than a lowered quota and than the smallest
+// transaction (4,096 entries) can still declare what it holds, or fewer,
+// through the guest-facing calls: the transaction may carry as many
+// entries as it holds. One SID more is refused.
+func TestLocalSIDQuotaLoweredLargeSetThroughTransaction(t *testing.T) {
+	const held = minTransactionEntries + 4
+	names := make([]string, held)
+	for i := range names {
+		names[i] = fmt.Sprintf("s%05d", i)
+	}
+	declared := func(n int) []LocalSID {
+		out := make([]LocalSID, 0, n)
+		for _, name := range names[:n] {
+			out = append(out, LocalSID{Name: name, Locator: "main", Slot: 33})
+		}
+		return out
+	}
+	chunk := func(sids []LocalSID) *v1.PluginApplyChunk {
+		c := &v1.PluginApplyChunk{}
+		for _, s := range sids {
+			c.LocalSids = append(c.LocalSids, &v1.PluginLocalSid{Name: s.Name, Locator: s.Locator, Slot: s.Slot})
+		}
+		return c
+	}
+	set := NewLocalSIDSet(&fakeAllocator{}, newFakeSIDOps(), nil, nil)
+	if _, _, err := set.Apply(ownerA, declared(held), unlimited); err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewPluginOps(PluginOpsConfig{
+		Owner: ownerA, Headend: newFakeHeadendOps(), LocalSIDs: set, Capabilities: testCaps(),
+		Guard:  NewGuard(Scope{Locators: []string{"main"}, EndpointSlots: []uint32{33}}, nil, nil),
+		Quotas: Quotas{MaxLocalSIDs: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID
+	if err := putChunk(p, kind, chunk(declared(held))); err != nil {
+		t.Fatalf("redeclaring the %d held SIDs under quota 1: %v", held, err)
+	}
+	if err := putChunk(p, kind, chunk(declared(held-2))); err != nil {
+		t.Fatalf("shrinking to %d under quota 1: %v", held-2, err)
+	}
+	if err := putChunk(p, kind, chunk(declared(held-1))); err == nil {
+		t.Fatalf("growing back to %d under quota 1 was accepted", held-1)
+	}
+	if set.LiveCount(ownerA) != held-2 {
+		t.Fatalf("holds %d SIDs, want %d", set.LiveCount(ownerA), held-2)
+	}
+}
+
 // A negative quota is the escape hatch for an operator who means it.
 func TestNegativeQuotaIsUnbounded(t *testing.T) {
 	ops := newFakeHeadendOps()
