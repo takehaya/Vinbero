@@ -69,7 +69,7 @@ SID ごとの例外は無く、AC に分類した interface では SID は一切
 
 - VRF table に locator の範囲 (または default) への経路を置いた場合。パケットはその経路で underlay へ出て、別の PE の SID に underlay 側から届きます
 - VRF を `no_unreachable_default` で作った場合と、Vinbero が管理していない VRF device の場合。table に一致する経路が無いと、kernel は main table へ進んで探します
-- l3mdev rule (prio 1000) より前の ip rule が別の table を選ぶ場合。たとえば prio 100 の `ip rule add ... lookup main` に一致した tenant のパケットは、VRF table を引かずに main table で転送されます。kernel は l3mdev rule より前の rule を許すので、Vinbero はこれを止めません。tenant のパケットに一致しうる rule を l3mdev rule より前に置かないでください
+- l3mdev rule (prio 1000) より前の ip rule が別の table を選ぶ場合。たとえば prio 100 の `ip rule add ... lookup main` に一致した tenant のパケットは、VRF table を引かずに main table で転送されます。kernel は l3mdev rule より前の rule を許すので、Vinbero はこれを止めません。tenant のパケットに一致しうる rule を l3mdev rule より前に置かないでください。XDP が VRF device で引く lookup (VRF を指定した decap と End.T / uT) は rule をたどらないので、この rule の影響を受けません ([ip rule と FIB lookup のコスト](#ip-rule-と-fib-lookup-のコスト))
 - AC にした interface が VRF device に enslave されていない場合。kernel はそのパケットを main table で引きます。このような AC も使えますが、miss は global の table に届きます
 - 同じ SID の kernel の seg6local route がある場合。XDP が渡したパケットを kernel が処理します
 
@@ -115,11 +115,20 @@ Vinbero の lookup は次のように分かれます。印が立った family �
 | encap の外側 (`srv6_fib_lookup_encap()`) で、入口の vrf_id が 0 | H.Encaps、H.Insert、L2 headend、GTP headend、service proxy の戻り (End.AS / End.AD / End.AM) | 0 | たどる |
 | 同じ lookup で、入口の vrf_id が 0 以外 (tenant VRF の AC) | 同上 | `DIRECT \| TBID` (main table) | たどらない |
 | 同じ lookup で、TBID を使えない場合 | 上の vrf_id が 0 以外の経路すべて | 0 | たどる |
+| VRF device での lookup | SID に VRF を指定した End.DT4 / DT6 / DT46、End.T、uT とその USD の decap、plugin の `decap_vrf` (`plugin_endt_vrf_map` の VRF) で入る built-in の decap | `DIRECT` (VRF の table) | たどらない |
 | IPv6 の転送 | End、End.T、uN、uT、End.B6、End.M.GTP6.D と .E、IPv6 の decap 後の転送 (End.DT6 など)、service proxy の転送、BUM の複製と uplink probe (XDP と tc) | 0 | たどる |
 | IPv6 の隣接解決 | End.X、uA、End.X 系の USD | 0 | たどる |
 | IPv4 の転送 (`srv6_fib_lookup_and_update_v4()`) | End.DT4 など decap 後の IPv4、End.M.GTP4.E | 0 | たどる |
 
-TBID を使えないのは、kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合、起動時の確認が失敗した場合、`internal.bpf.fib_lookup_tbid: "off"` の場合です。End.DT4 / DT6 / DT46 と End.T / uT は、SID に VRF を指定していればその VRF device を ifindex にして引き、VRF の table へは l3mdev rule が向けます。VRF を指定していない End.DT4 / DT6 / DT46 は入口の interface で引きます。
+IPv6 と IPv4 の転送の行は、VRF を指定していない SID と、VRF device ではない interface での lookup です。
+
+TBID を使えないのは、kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合、起動時の確認が失敗した場合、`internal.bpf.fib_lookup_tbid: "off"` の場合です。End.DT4 / DT6 / DT46 と End.T / uT は、SID に VRF を指定していればその VRF device を ifindex にして引きます。flags は `BPF_FIB_LOOKUP_DIRECT` (table ID なし) です。kernel はその VRF の table だけを引き、ip rule は読みません。そのため次のどれにも左右されません。
+
+- l3mdev rule が無い (netns で 2 つ目以降の VRF device は kernel が rule を足さないので、消した rule は戻りません)
+- l3mdev rule より前に別の table を選ぶ rule がある
+- VRF の table が開いている (`no_unreachable_default`、または TBID を使えない kernel)
+
+VRF の table に一致しない宛先は drop します。kernel の lookup なら main table へ進む宛先でも、main table は引きません。VRF を指定していない End.DT4 / DT6 / DT46 は入口の interface で引きます。
 
 1 回の lookup で増えるのは数十 ns です。`BPF_PROG_TEST_RUN` で `bpf_fib_lookup` だけを繰り返したところ、既定の rule だけの netns に比べて、rule をたどる lookup はおよそ 30 ns 長く、direct lookup は変わりませんでした。
 
@@ -132,7 +141,7 @@ TBID を使えないのは、kernel が `BPF_FIB_LOOKUP_TBID` を受け付けな
 
 #### global VRF の direct lookup (`fib_lookup_global`)
 
-`internal.bpf.fib_lookup_global` は、上の表で flags 0 の lookup (vrf_id 0 のもの、TBID を使えないときの tenant の encap を除く) の引き方を決めます。既定の `"rules"` ではすべて flags 0 のままです。`"auto"` にすると、vinberod が自分の netns の状態を見て、full lookup (flags 0) と同じ答えになると確かめられる間だけ、その family の lookup を `BPF_FIB_LOOKUP_DIRECT` (table ID なし) で引きます。direct lookup は table を 1 つだけ引き、rule を読みません。引く table は、lookup の device が VRF device か VRF device に enslave された port ならその VRF の table、それ以外は main table です。対象は表の flags 0 の行すべてで、encap の外側 (vrf_id 0)、IPv6 と IPv4 の転送、隣接解決、VRF device 上の decap と End.T、BUM の uplink probe (XDP と tc) を含みます。tenant の encap は今までどおり `DIRECT | TBID` で main table を引きます。
+`internal.bpf.fib_lookup_global` は、上の表で flags 0 の lookup (vrf_id 0 のもの、TBID を使えないときの tenant の encap を除く) の引き方を決めます。既定の `"rules"` ではすべて flags 0 のままです。`"auto"` にすると、vinberod が自分の netns の状態を見て、full lookup (flags 0) と同じ答えになると確かめられる間だけ、その family の lookup を `BPF_FIB_LOOKUP_DIRECT` (table ID なし) で引きます。direct lookup は table を 1 つだけ引き、rule を読みません。引く table は、lookup の device が VRF device か VRF device に enslave された port ならその VRF の table、それ以外は main table です。対象は表の flags 0 の行すべてです。encap の外側 (vrf_id 0) と転送 (IPv6 と IPv4) のほか、隣接解決と BUM の uplink probe (XDP と tc) も含みます。VRF device での lookup は、この設定にかかわらず `DIRECT` です。tenant の encap は今までどおり `DIRECT | TBID` で main table を引きます。
 
 `"auto"` は table ID の lookup を前提にします。kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合、起動時の確認が失敗した場合、`fib_lookup_tbid: "off"` の場合は、vinberod は起動時に warning を 1 行出して `"rules"` で動きます。この場合は VRF の table を閉じないので、下の条件を満たせないためです。
 
@@ -229,8 +238,8 @@ End.DT4/DT6/DT46 は decap 後に `bpf_fib_lookup(ifindex=VRF device)` で per-V
 
 - 作成は `VrfService/VrfCreate` (CLI は `vbctl vrf create --name X --table-id N [--members ...] [--enable-l3mdev-rule] [--no-unreachable-default]`)。netlink 操作と JSON state への永続化は `pkg/netresource` が機構レイヤとして担い、`vrf.Manager` は `DeviceOps` interface 経由で駆動します (ingress facet に対する `Programmer`/`bpf.MapOperations` と同じ分離)。
 - 同名 device が既に居る場合は adopt します。ただし link が本当に VRF device で table が一致するときだけです (名前一致だけで NIC を取り込まない)。adopt は device を up にし、不足 member を enslave し、l3mdev rule を要求どおり足します。
-- 作成と adopt では、table に IPv4 と IPv6 の `unreachable default` (metric 4278198272、protocol boot) を足します。Linux の VRF のドキュメントが勧める経路で、metric を大きくしてあるので table の他の経路が常に優先されます。これが無いと、table で一致しなかった lookup は l3mdev rule を抜けて main table へ進みます。member を enslave する前に足すので、member のパケットが main table に届く間はありません。table に operator の default route が既にあれば置き換えず、そちらが使われ続けます。同じ metric の経路が既にあればそれを残します。protocol が boot なので、route watcher (redistribute `static` / `connected`) は広告しません。IPv6 の無い host (`ipv6.disable=1`) では IPv4 の経路だけを足し、そのことを 1 行 log に出します。kernel の `bpf_fib_lookup` が `BPF_FIB_LOOKUP_TBID` を受け付けない場合 (または `internal.bpf.fib_lookup_tbid: "off"`) は、どの table にも足しません ([encap の外側の経路](#encap-の外側の経路))
-- 次の構成では `--no-unreachable-default` (config では `no_unreachable_default: true`) を指定します。kernel の seg6 encap route を VRF table に置き、外側の SID を main table で引かせる構成や、tenant の通信を main table で折り返す構成です。この VRF の table に一致しない lookup は main table へ進みます
+- 作成と adopt では、table に IPv4 と IPv6 の `unreachable default` (metric 4278198272、protocol boot) を足します。Linux の VRF のドキュメントが勧める経路で、metric を大きくしてあるので table の他の経路が常に優先されます。これが無いと、kernel の lookup は table で一致しなければ l3mdev rule を抜けて main table へ進みます。XDP が VRF device で引く lookup は、この経路の有無にかかわらず VRF の table しか引きません ([ip rule と FIB lookup のコスト](#ip-rule-と-fib-lookup-のコスト))。member を enslave する前に足すので、member のパケットが main table に届く間はありません。table に operator の default route が既にあれば置き換えず、そちらが使われ続けます。同じ metric の経路が既にあればそれを残します。protocol が boot なので、route watcher (redistribute `static` / `connected`) は広告しません。IPv6 の無い host (`ipv6.disable=1`) では IPv4 の経路だけを足し、そのことを 1 行 log に出します。kernel の `bpf_fib_lookup` が `BPF_FIB_LOOKUP_TBID` を受け付けない場合 (または `internal.bpf.fib_lookup_tbid: "off"`) は、どの table にも足しません ([encap の外側の経路](#encap-の外側の経路))
+- 次の構成では `--no-unreachable-default` (config では `no_unreachable_default: true`) を指定します。kernel の seg6 encap route を VRF table に置き、外側の SID を main table で引かせる構成や、tenant の通信を main table で折り返す構成です。この VRF の table に一致しない kernel の lookup は main table へ進みます。XDP の decap と End.T / uT のパケットは main table へ進まず、table に一致しなければ drop します。main table で折り返せるのは、kernel が転送するパケットだけです
 - この設定は VRF ごとに state に記録し、`VrfCreate` と `VrfShow` は効いている値を返します。既にある VRF の設定を `VrfCreate` で変えることはできず、違う値の要求はエラーになります。config の `vrfs.entries[].no_unreachable_default` は次の起動で効きます。起動時の reconcile は、どの table にも経路を足す前に config の値を state の記録に当てはめるので、設定を書いた後の最初の起動から効きます。設定の項目ができる前の記録は「未決定」として扱い、config がその VRF を宣言していれば config の値、していなければ既定 (経路を足す) に決めて記録します。opt-out に変えた VRF からは、Vinbero が足した経路を外します (次の項目と同じ規則)
 - Vinbero は、自分で足した経路 (family ごと) を state に記録します。外すのはその経路だけで、adopt の時点で既にあった経路 (operator のもの) には触れません
 - 削除では、device を消したあとで、その VRF が足した経路を外します。device を使わない経路は device と一緒には消えないためです。ただし同じ table を、opt-out していない別の管理 VRF が使っていれば経路は残し、その VRF の記録に移します。Vinbero が管理していない VRF device が同じ table を使っていても経路は残します (その device が経路に頼っているかを Vinbero は知りえないため)。opt-out した VRF しか残らない table からは外します。opt-out した VRF が、経路を持つ VRF と table を共有すると、table には経路が残るので warning を出します

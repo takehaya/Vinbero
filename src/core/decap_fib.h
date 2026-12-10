@@ -119,7 +119,8 @@ static __always_inline int decap_fib_forward_v6_impl(
     bool neigh_only)
 {
     struct bpf_fib_lookup p = {};
-    int ret = srv6_fib_lookup_v6_params(ctx, &p, &ip6h->saddr, &ip6h->daddr, fib_ifindex, 0);
+    srv6_fib_v6_params_set(&p, &ip6h->saddr, &ip6h->daddr, fib_ifindex, 0);
+    int ret = bpf_fib_lookup(ctx, &p, sizeof(p), srv6_fib_dev_flags(ctx, fib_ifindex, AF_INET6, p.ipv6_dst));
     return decap_fib_action(ctx, eth, ret, &p, fib_ifindex, neigh_only);
 }
 

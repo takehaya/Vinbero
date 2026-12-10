@@ -233,9 +233,13 @@ static __noinline int bum_remote_egress_body(struct xdp_md *ctx, __u64 seq, __u3
     // be honoured from here, so the copy is dropped and counted.
     // An unresolved neighbour cannot be handed to the kernel to resolve
     // from a devmap program: the control plane keeps the slots' next hops
-    // resolved instead (managed neighbour entries).
+    // resolved instead (managed neighbour entries). The AC is a port, never
+    // a VRF device, so the lookup takes srv6_fib_v6_params_set's flags.
     __u32 oif = 0;
-    int fib = srv6_fib_lookup_and_update(ctx, ip6h, eth, &oif, src_if);
+    struct bpf_fib_lookup fib_params = {};
+    int fib = srv6_fib_v6_result(
+        srv6_fib_lookup_v6_params(ctx, &fib_params, &ip6h->saddr, &ip6h->daddr, src_if, 0),
+        &fib_params, eth, &oif);
     if (fib == FIB_RESULT_NO_NEIGH) {
         bum_note_uplink_resync();
         STATS_INC(STATS_BUM_EGRESS_NO_NEIGH, pkt_len);
