@@ -3,6 +3,7 @@ package bpf
 import (
 	"bytes"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -99,6 +100,12 @@ func (e *bumOuterEnv) xdpCopyGateway(t *testing.T) (uint32, net.HardwareAddr) {
 	if err := e.sync.SyncBD(bumTestBD); err != nil {
 		t.Fatal(err)
 	}
+	return e.xdpCopy(t)
+}
+
+// xdpCopy is xdpCopyGateway with the devmaps as they are.
+func (e *bumOuterEnv) xdpCopy(t *testing.T) (uint32, net.HardwareAddr) {
+	t.Helper()
 	pkt := e.frame(t, bumOuterBDVlan, bcast)
 	if ret, _ := e.h.runOnIfindex(pkt, e.tenant); ret != XDP_REDIRECT {
 		t.Fatalf("BUM ingress: action %d, want XDP_REDIRECT (devmap broadcast)", ret)
@@ -171,23 +178,7 @@ func TestBumCopyOuterLookupFromTenantVRF(t *testing.T) {
 // always take the same outer path.
 func TestBumCopyAndUnicastTakeTheSameOuterPathUnderAnIPRule(t *testing.T) {
 	e := newBumOuterEnv(t)
-	altMAC, _ := net.ParseMAC("02:00:00:00:ec:02")
-	alt := linkUp(t, "evrf-alt", "fd00:a::1/64")
-	if err := netlink.NeighAdd(&netlink.Neigh{
-		LinkIndex: alt, Family: netlink.FAMILY_V6, State: netlink.NUD_PERMANENT,
-		IP: net.ParseIP("fd00:a::2"), HardwareAddr: altMAC,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	_, sids, _ := net.ParseCIDR("fc00:e00::/32")
-	if err := netlink.RouteAdd(&netlink.Route{Dst: sids, Gw: net.ParseIP("fd00:a::2"), LinkIndex: alt, Table: 300}); err != nil {
-		t.Fatalf("route in table 300: %v", err)
-	}
-	rule := netlink.NewRule()
-	rule.Family, rule.Priority, rule.IifName, rule.Table = netlink.FAMILY_V6, 100, "evrf-ten", 300
-	if err := netlink.RuleAdd(rule); err != nil {
-		t.Fatalf("ip rule: %v", err)
-	}
+	altMAC := e.ruleToAnotherTable(t)
 
 	for _, c := range []struct {
 		vrf  uint32
@@ -205,5 +196,107 @@ func TestBumCopyAndUnicastTakeTheSameOuterPathUnderAnIPRule(t *testing.T) {
 			t.Errorf("vrf %d: unicast sent to %s, xdp BUM copy to %s (uplink %d), tc BUM copy to %s; want all to %s (%s)",
 				c.vrf, unicast, xdp, up, tc, c.want, c.path)
 		}
+	}
+}
+
+// ruleToAnotherTable adds `pref 100 iif evrf-ten lookup 300`, before the
+// l3mdev rule, with table 300 routing the SIDs through another gateway on
+// another uplink, and returns that gateway's MAC.
+func (e *bumOuterEnv) ruleToAnotherTable(t *testing.T) net.HardwareAddr {
+	t.Helper()
+	altMAC, _ := net.ParseMAC("02:00:00:00:ec:02")
+	alt := linkUp(t, "evrf-alt", "fd00:a::1/64")
+	if err := netlink.NeighAdd(&netlink.Neigh{
+		LinkIndex: alt, Family: netlink.FAMILY_V6, State: netlink.NUD_PERMANENT,
+		IP: net.ParseIP("fd00:a::2"), HardwareAddr: altMAC,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, sids, _ := net.ParseCIDR("fc00:e00::/32")
+	if err := netlink.RouteAdd(&netlink.Route{Dst: sids, Gw: net.ParseIP("fd00:a::2"), LinkIndex: alt, Table: 300}); err != nil {
+		t.Fatalf("route in table 300: %v", err)
+	}
+	rule := netlink.NewRule()
+	rule.Family, rule.Priority, rule.IifName, rule.Table = netlink.FAMILY_V6, 100, "evrf-ten", 300
+	if err := netlink.RuleAdd(rule); err != nil {
+		t.Fatalf("ip rule: %v", err)
+	}
+	return altMAC
+}
+
+// A change of an AC's VRF in the front door rebuilds the BD's devmaps: the
+// copies take the new VRF's outer path without a route event or a dropped
+// copy first.
+func TestBumDevmapsFollowAnACsVRFChange(t *testing.T) {
+	e := newBumOuterEnv(t)
+	altMAC := e.ruleToAnotherTable(t)
+	e.h.mapOps.SetBumDevmapSync(e.sync)
+	t.Cleanup(func() { e.h.mapOps.SetBumDevmapSync(nil) })
+
+	for _, c := range []struct {
+		vrf  uint32
+		want net.HardwareAddr
+	}{{1, e.gwMAC}, {0, altMAC}, {1, e.gwMAC}} {
+		e.setVrf(t, c.vrf) // no SyncBD: the map write rebuilds
+		if up, got := e.xdpCopy(t); !bytes.Equal(got, c.want) {
+			t.Errorf("after the AC moved to vrf %d: copy sent to %s (plan uplink %d), want %s", c.vrf, got, up, c.want)
+		}
+	}
+}
+
+// A copy whose lookup no longer succeeds asks for a resync, so a stale
+// devmap is rebuilt even when the new answer is a drop.
+func TestBumEgressDropAsksForResync(t *testing.T) {
+	e := newBumOuterEnv(t)
+	e.setVrf(t, 1)
+	if _, got := e.xdpCopyGateway(t); !bytes.Equal(got, e.gwMAC) {
+		t.Fatalf("copy sent to %s, want %s", got, e.gwMAC)
+	}
+	// Behind the sync's back, the BD's AC goes to vrf 0: its lookup now
+	// stops at the VRF table's unreachable default.
+	k := IngressACKey{Ifindex: e.tenant, VlanId: bumOuterBDVlan}
+	if err := e.h.objs.IngressVrfMap.Put(&k, uint32(0)); err != nil {
+		t.Fatal(err)
+	}
+	e.sync.uplinkResyncRose()
+	if _, got := e.xdpCopy(t); got != nil {
+		t.Fatalf("copy sent to %s, want it dropped", got)
+	}
+	if !e.sync.uplinkResyncRose() {
+		t.Error("the dropped copy did not ask for a resync (bum_uplink_resync)")
+	}
+}
+
+// The probe asks once for each VRF an AC device's VLANs are in: two VLANs
+// of one port in different VRFs look their peers up differently.
+func TestBumProbeAsksEachVRFOfADevice(t *testing.T) {
+	h := newXDPBumHelper(t)
+	var queries []UplinkQuery
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(q UplinkQuery) (BumUplink, error) {
+		queries = append(queries, q)
+		return BumUplink{Ifindex: 1, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, nil)
+	src, _ := ParseIPv6("fc00::1")
+	segs, n, _ := ParseSegments([]string{"fc00::200"})
+	for _, vlan := range []uint16{10, 20, 30} {
+		h.createHeadendL2Entry(1, vlan, src, segs, n, bumTestBD)
+	}
+	if err := h.mapOps.CreateBdPeer(bumTestBD, 0, &HeadendEntry{
+		Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: n, SrcAddr: src, Segments: segs,
+	}, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mapOps.SetIngressPolicy(true, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mapOps.SetIngressVrf(map[IngressACKey]uint32{{Ifindex: 1, VlanId: 10}: 1, {Ifindex: 1, VlanId: 20}: 0, {Ifindex: 1, VlanId: 30}: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncBD(bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+	want := []UplinkQuery{{AC: 1, VrfID: 1, Src: src, Dst: segs[0]}, {AC: 1, VrfID: 0, Src: src, Dst: segs[0]}}
+	if !slices.Equal(queries, want) {
+		t.Errorf("queries = %+v, want one per VRF: %+v", queries, want)
 	}
 }
