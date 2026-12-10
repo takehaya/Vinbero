@@ -50,7 +50,8 @@ const (
 // refuseGroupsLocked records that the host did not take a GROUPS
 // transaction. The caller holds p.mu.
 func (p *PluginOps) refuseGroupsLocked(reason string) {
-	p.groupRefused, p.groupRefusalNew, p.groupUnrepaired = reason, true, reason
+	p.groupRefused, p.groupRefusalNew = reason, true
+	p.refusal.refuse(reason)
 }
 
 // refuseGroupsOf records the refusal if generation is an open GROUPS
@@ -117,13 +118,13 @@ func (p *PluginOps) groupsTakenWhole() bool {
 func (p *PluginOps) stopGroupRepair() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.groupRepairStopped = true
+	p.refusal.stop()
 }
 
 // endGroupStateLocked ends the refused and the unstated states, for a
 // plugin whose outputs were flushed. The caller holds p.mu.
 func (p *PluginOps) endGroupStateLocked() {
-	p.groupUnrepaired, p.groupRepairStopped = "", false
+	p.refusal.end()
 	p.groupUnstated = false
 }
 
@@ -131,16 +132,17 @@ func (p *PluginOps) endGroupStateLocked() {
 // host did not take, or one the plugin has not stated complete. The caller
 // holds p.mu.
 func (p *PluginOps) groupStateLocked() string {
+	reason, stopped := p.refusal.state()
 	switch {
-	case p.groupUnrepaired == "" && p.groupUnstated:
+	case reason == "" && p.groupUnstated:
 		return "the plugin has not stated its declaration complete since its last replay; " +
 			"the groups it holds stay installed until it does"
-	case p.groupUnrepaired == "":
+	case reason == "":
 		return ""
-	case p.groupRepairStopped:
-		return "a declaration was not taken, and the host stopped replaying the input for it: " + p.groupUnrepaired
+	case stopped:
+		return "a declaration was not taken, and the host stopped replaying the input for it: " + reason
 	}
-	return "a declaration was not taken, and the host replays the input for it: " + p.groupUnrepaired
+	return "a declaration was not taken, and the host replays the input for it: " + reason
 }
 
 // repairRefusedGroups runs on the worker after a call into the plugin
@@ -256,8 +258,11 @@ func (p *PluginOps) settleReplay() (unstated, whole bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	whole = p.groupRefused == ""
-	if whole {
-		p.groupUnrepaired, p.groupRepairStopped = "", false
+	// A retired instance's publication applied nothing, and an instance
+	// that is no longer the current one does not speak for it: neither
+	// repairs what the name's current instance shows.
+	if whole && !p.retired {
+		p.refusal.endFor(p)
 	}
 	return p.settleGroupEpochLocked(), whole
 }

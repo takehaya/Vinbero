@@ -200,8 +200,12 @@ type Manager struct {
 	// stay comparable across a restart.
 	started time.Time
 
-	mu              sync.Mutex
-	plugins         map[string]*plugin
+	mu      sync.Mutex
+	plugins map[string]*plugin
+	// refusals is the shown groups refusal of each plugin name (see
+	// groups_refusal.go). Guarded by mu; a successful unregister removes
+	// the name's entry.
+	refusals        map[string]*groupRefusal
 	tentativeClaims *tentativeClaimView
 	closed          bool
 	seq             atomic.Uint64
@@ -781,6 +785,9 @@ func (m *Manager) installPluginGeneration(
 	preserveInput = sameInputAuthority(old, reg) && bytes.Equal(old.reg.Config, reg.Config)
 	// Reserve registration replay before the new generation becomes observable.
 	p.pendingSnapshots++
+	// So is the name's refusal record, so that no read of the plugin's
+	// stats sees this generation without a refusal its predecessor shows.
+	m.shareRefusalLocked(reg.Name, p.ops)
 	m.plugins[reg.Name] = p
 	p.cancel = cancel
 	return old, existed, wasInactive, preserveInput, p.inst
@@ -1363,7 +1370,11 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	delete(m.plugins, name)
 	m.mu.Unlock()
 	if !ok {
-		return m.unregisterUnrestored(name)
+		if err := m.unregisterUnrestored(name); err != nil {
+			return err
+		}
+		m.dropRefusal(name)
+		return nil
 	}
 
 	// Order matters. Delivery stops first so nothing new is declared, then
@@ -1406,6 +1417,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: remove plugin %q from store: %w", name, err)
 	}
+	m.dropRefusal(name)
 
 	if ds, ok := m.source.(delegationSource); ok {
 		ds.SetDelegation(name, nil)

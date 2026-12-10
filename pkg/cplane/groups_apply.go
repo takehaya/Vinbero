@@ -176,16 +176,6 @@ func (p *PluginOps) inheritGroups(old *PluginOps) {
 	p.groups = old.groups
 	p.groups.stamp = 0
 	old.groups = groupStore{}
-	// The refusal the old instance shows is not repaired yet: the
-	// successor shows it until its own replay is published with every
-	// groups transaction taken. Not its stopped marker: the successor's
-	// registration replay is the next repair.
-	old.mu.Lock()
-	unrepaired := old.groupUnrepaired
-	old.mu.Unlock()
-	p.mu.Lock()
-	p.groupUnrepaired = unrepaired
-	p.mu.Unlock()
 }
 
 // applyPendingGroups applies the pending groups if the plugin is live. A

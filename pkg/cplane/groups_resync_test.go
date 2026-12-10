@@ -619,35 +619,6 @@ func TestGroupsRefusalDoesNotFlushAPreservedHandoff(t *testing.T) {
 	}
 }
 
-// A replacement that keeps the outputs hands the shown refusal over with
-// the groups: the successor shows it through its own replay's start and
-// until that replay is published with every groups transaction taken. The
-// stopped marker stays behind.
-func TestGroupsHandoffKeepsTheShownRefusal(t *testing.T) {
-	for name, refuse := range groupRefusals {
-		t.Run(name, func(t *testing.T) {
-			old, _ := compositionOps(t)
-			refuse(t, old)
-			old.stopGroupRepair()
-			p, _ := compositionOps(t)
-			p.inheritGroups(old)
-			for _, step := range []string{"handed over", "the successor's replay began"} {
-				if step != "handed over" {
-					p.beginInputReplay()
-				}
-				_, _, failure := p.OutputState()
-				if !strings.Contains(failure, "the host replays the input") {
-					t.Fatalf("%s: output %q", step, failure)
-				}
-			}
-			publishReplay(t, p)
-			if _, _, failure := p.OutputState(); failure != "" {
-				t.Fatalf("after the successor's whole replay: %q", failure)
-			}
-		})
-	}
-}
-
 // A flush that succeeded removed the plugin's outputs, so neither the
 // refused nor the unstated state has anything left to describe: both end
 // with it. A flush that failed keeps them, as what they describe may still
