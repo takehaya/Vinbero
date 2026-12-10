@@ -83,32 +83,89 @@ func TestAllocateUsableSIDStopsAfterTheBound(t *testing.T) {
 	}
 }
 
-// The locator is removed between the allocation and the check of its range:
-// the allocation is refused, and nothing is handed out unchecked.
-func TestAllocateUsableSIDLocatorGone(t *testing.T) {
-	m := NewManager()
+func addL(t *testing.T, m *Manager, block, node, function, arg uint8) {
+	t.Helper()
 	if err := m.Add(&Locator{
-		Name: "L", Prefix: netip.MustParsePrefix("fd00:1:1::/48"),
-		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
+		Name: "L", Prefix: netip.PrefixFrom(netip.MustParseAddr("fd00:1:1::"), int(block)+int(node)).Masked(),
+		BlockLen: block, NodeLen: node, FunctionLen: function, ArgumentLen: arg,
 		Behavior: BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0x20,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	afterAllocateForTest = func() {
+}
+
+// The locator is removed while the range of its SID is checked: the SID is
+// refused, not handed out for a locator that is gone.
+func TestAllocateUsableSIDLocatorGone(t *testing.T) {
+	m := NewManager()
+	addL(t, m, 32, 16, 16, 64)
+	sid, _, err := m.AllocateUsableSID("L", nil, func(netip.Prefix) error {
 		if err := m.Delete("L", true); err != nil {
 			t.Fatal(err)
 		}
-	}
-	t.Cleanup(func() { afterAllocateForTest = nil })
-	checked := false
-	sid, _, err := m.AllocateUsableSID("L", nil, func(netip.Prefix) error { checked = true; return nil })
+		return nil
+	})
 	if !errors.Is(err, ErrLocatorNotFound) || sid.IsValid() {
 		t.Fatalf("got %v %v, want the allocation refused", sid, err)
 	}
-	if checked {
-		t.Error("the range of a removed locator was checked")
+}
+
+// The locator is deleted and added again under its name with another layout
+// while its SID is checked: the range asked about is the one of the layout
+// the SID was cut from, and the SID is refused, since the name now names
+// another locator.
+func TestAllocateUsableSIDLocatorReAdded(t *testing.T) {
+	m := NewManager()
+	addL(t, m, 32, 16, 16, 64)
+	var asked []netip.Prefix
+	sid, _, err := m.AllocateUsableSID("L", nil, func(fn netip.Prefix) error {
+		asked = append(asked, fn)
+		if err := m.Delete("L", true); err != nil {
+			t.Fatal(err)
+		}
+		addL(t, m, 24, 24, 24, 56)
+		return nil
+	})
+	if len(asked) != 1 || asked[0] != netip.MustParsePrefix("fd00:1:1:10::/64") {
+		t.Errorf("asked about %v, want the range of the layout the SID was cut from", asked)
 	}
-	if _, ok := m.BindingOf(netip.MustParseAddr("fd00:1:1:10::")); ok {
-		t.Error("the refused SID is still bound")
+	if !errors.Is(err, ErrLocatorNotFound) || sid.IsValid() {
+		t.Fatalf("got %v %v, want the SID of the removed layout refused", sid, err)
+	}
+}
+
+// A refused SID's locator is deleted and added again, and another caller
+// takes the same address from it; giving the refused SID back frees nothing,
+// so the other caller keeps its SID.
+func TestAllocateUsableSIDReleaseAfterReAdd(t *testing.T) {
+	m := NewManager()
+	addL(t, m, 32, 16, 16, 64)
+	refused := errors.New("refused")
+	taken := netip.MustParseAddr("fd00:1:1:10::")
+	calls := 0
+	sid, _, err := m.AllocateUsableSID("L", nil, func(netip.Prefix) error {
+		calls++
+		if calls > 1 {
+			return nil
+		}
+		if err := m.Delete("L", true); err != nil {
+			t.Fatal(err)
+		}
+		addL(t, m, 32, 16, 16, 64)
+		fn := uint32(0x10)
+		if other, _, err := m.AllocateSID("L", &fn); err != nil || other != taken {
+			t.Fatalf("the other caller: %v %v", other, err)
+		}
+		return refused
+	})
+	if err != nil || sid == taken {
+		t.Fatalf("got %v %v, want another SID", sid, err)
+	}
+	if b, ok := m.BindingOf(taken); !ok || b.Function != 0x10 {
+		t.Errorf("the other caller's SID was freed: %+v %v", b, ok)
+	}
+	fn := uint32(0x10)
+	if _, _, err := m.AllocateSID("L", &fn); !errors.Is(err, ErrFunctionInUse) {
+		t.Errorf("the other caller's function is free again: %v", err)
 	}
 }
