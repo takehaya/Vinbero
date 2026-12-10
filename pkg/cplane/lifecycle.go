@@ -99,11 +99,15 @@ func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin
 }
 
 // endRegistrationLocked ends a registration's window on any exit, so that
-// no generation is left publishing nothing for ever. The caller holds m.mu.
-func (p *plugin) endRegistrationLocked() {
-	if p.state == genTakingOver || p.state == genHandingOver {
+// no generation is left publishing nothing for ever, and reports a death
+// the handover recorded but did not get to apply (it panicked), which the
+// caller then applies. The caller holds m.mu.
+func (p *plugin) endRegistrationLocked() (died bool) {
+	died = p.state == genDiedHandingOver
+	if p.state != genHolds && p.state != genDiedTakingOver && p.state != genRemovalFailed {
 		p.moveLocked(genHolds)
 	}
+	return died
 }
 
 // diesTakingOver handles the death of a generation that does not hold the

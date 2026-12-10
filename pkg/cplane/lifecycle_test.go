@@ -2,8 +2,11 @@ package cplane
 
 import (
 	"context"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"go.uber.org/zap"
@@ -224,5 +227,113 @@ func TestDiedHandingOverDiesAsTheHolder(t *testing.T) {
 	}
 	if st, _ := m.StatsFor(p.name); !st.Dead || st.CleanupPending || ops.countV4() != 0 {
 		t.Fatalf("after the handover: %+v, entries %v", st, sortedV4(ops))
+	}
+}
+
+// A death while the handover runs into a generation, here while the
+// handover flushes the owner for a changed configuration, is applied when
+// the handover ends. A handover that completes leaves the generation dead as
+// the holder: fenced, its removal run, and its registration replay
+// installs nothing. One that fails ends as a failed prune: the generation is
+// torn down and out of the registry, and nothing is left unfenced.
+func TestDeathDuringTheHandover(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		name := "the handover completes"
+		if fails {
+			name = "the handover fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+			twoRoutes(t, m, src, ops, old)
+			reg := old.reg
+			reg.Config = append(slices.Clone(reg.Config), ' ')
+			if fails {
+				ops.failDelete("10.1.9.0/24")
+			}
+			var succ *plugin
+			var during generationState
+			var fencedDuring bool
+			var once sync.Once
+			ops.mu.Lock()
+			ops.beforeDelete = func(string) {
+				once.Do(func() {
+					m.mu.Lock()
+					succ = m.plugins[old.name]
+					m.mu.Unlock()
+					m.markPluginDead(succ)
+					during, fencedDuring = stateOf(m, succ), retired(succ)
+				})
+			}
+			ops.mu.Unlock()
+			err := m.Register(context.Background(), reg)
+			ops.mu.Lock()
+			ops.beforeDelete = nil
+			ops.mu.Unlock()
+
+			if succ == nil || succ == old {
+				t.Fatal("no death during the handover")
+			}
+			if during != genDiedHandingOver || fencedDuring {
+				t.Fatalf("during the handover: state %d, fenced %v", during, fencedDuring)
+			}
+			if !retired(succ) || stateOf(m, succ) != genHolds {
+				t.Fatalf("after the handover: fenced %v, state %d", retired(succ), stateOf(m, succ))
+			}
+			if fails {
+				if err == nil {
+					t.Fatal("a failed handover registered")
+				}
+				m.mu.Lock()
+				_, listed := m.plugins[old.name]
+				m.mu.Unlock()
+				if listed || len(m.Unrestored()) != 1 {
+					t.Fatalf("after a failed handover: listed %v, unrestored %v", listed, m.Unrestored())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.WaitIdle(old.name, 5*time.Second)
+			if st, _ := m.StatsFor(old.name); !st.Dead || st.CleanupPending || ops.countV4() != 0 {
+				t.Fatalf("after the handover: %+v, entries %v", st, sortedV4(ops))
+			}
+		})
+	}
+}
+
+// A handover that panics after a death was recorded ends the window as
+// well: the registration's exit applies the death.
+func TestDeathDuringAHandoverThatPanics(t *testing.T) {
+	m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, old)
+	reg := old.reg
+	reg.Config = append(slices.Clone(reg.Config), ' ')
+	var succ *plugin
+	var once sync.Once
+	ops.mu.Lock()
+	ops.beforeDelete = func(string) {
+		once.Do(func() {
+			m.mu.Lock()
+			succ = m.plugins[old.name]
+			m.mu.Unlock()
+			m.markPluginDead(succ)
+			panic("injected panic in the handover")
+		})
+	}
+	ops.mu.Unlock()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the handover did not panic")
+			}
+		}()
+		_ = m.Register(context.Background(), reg)
+	}()
+	ops.mu.Lock()
+	ops.beforeDelete = nil
+	ops.mu.Unlock()
+	if !retired(succ) || !succ.dead || stateOf(m, succ) != genHolds {
+		t.Fatalf("after the panic: fenced %v, dead %v, state %d", retired(succ), succ.dead, stateOf(m, succ))
 	}
 }

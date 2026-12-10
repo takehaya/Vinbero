@@ -879,8 +879,12 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		// An exit before the takeover, a panic included, leaves no
 		// instance that never snapshots again.
 		p.pendingSnapshots--
-		p.endRegistrationLocked()
+		dying := p.endRegistrationLocked() && m.plugins[p.name] == p
 		m.mu.Unlock()
+		if dying {
+			// A death the handover recorded before it panicked.
+			m.markPluginDead(p)
+		}
 	}()
 
 	if ds, ok := m.source.(delegationSource); ok {
