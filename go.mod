@@ -63,4 +63,4 @@ require (
 // The pseudo-version pins the head of the fork's feat/deferred-listen-v4.11.0
 // branch. If these land in upstream gobgp the replace directive can be
 // dropped.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.0.20261210051904-c2362b1b8a80
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.0.20261210053121-aa72dd2cea08
