@@ -41,6 +41,14 @@ type config struct {
 	fixedPrefix, triggerPrefix     string
 	fixedBehavior, triggerBehavior int
 	triggerAfter                   time.Duration
+	// gracefulRestart is the Restart Time offered in the Graceful Restart
+	// capability; 0 leaves the capability out. With it negotiated, the
+	// speaker sends End-of-RIB after the table on every establishment.
+	gracefulRestart int
+	// reconnect logs every change of the session state and re-adds the
+	// neighbor when an established session goes down, so that it dials
+	// again at once rather than after gobgp's idle hold timer.
+	reconnect bool
 }
 
 const (
@@ -59,6 +67,11 @@ const (
 	maxPrefixes = 65_536
 	// maxSlots bounds one run: 300 seconds at 10,000 updates per second.
 	maxSlots = 3_000_000
+	// maxRestartTime is the largest Restart Time the capability carries
+	// (12 bits, RFC 4724).
+	maxRestartTime = 4095
+	// sessionPoll is how often the session state is read with -reconnect.
+	sessionPoll = 10 * time.Millisecond
 )
 
 type event struct {
@@ -71,6 +84,7 @@ type event struct {
 	Prefix     string `json:"prefix"`
 	TEID       uint32 `json:"teid,omitempty"`
 	SID        string `json:"sid,omitempty"`
+	State      string `json:"state,omitempty"` // session events: the new BGP state
 	PlannedNS  int64  `json:"planned_ns"`
 	DecisionNS int64  `json:"decision_ns"`
 	StartNS    int64  `json:"start_ns"`
@@ -341,6 +355,9 @@ func loadSlots(c config) (int, error) {
 	}
 	if !c.sentinel && c.rate == 0 && c.burst == 0 {
 		return 0, fmt.Errorf("a run without the sentinel needs a rate or a burst")
+	}
+	if c.gracefulRestart < 0 || c.gracefulRestart > maxRestartTime {
+		return 0, fmt.Errorf("graceful-restart must be 0..%d seconds", maxRestartTime)
 	}
 	if c.duration < time.Second || c.duration > 5*time.Minute || c.hold <= 0 || c.readyTimeout <= 0 {
 		return 0, fmt.Errorf("duration must be 1s..300s; hold and ready-timeout must be positive")
@@ -727,9 +744,22 @@ func run(ctx context.Context, c config) (retErr error) {
 		return err
 	}
 	defer func() { _ = g.speaker.Stop(context.Background()) }()
-	if err := g.speaker.AddPeer(ctx, bgp.PeerConfig{Neighbor: c.neighbor, PeerASN: 65100,
-		Families: families, HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 2}); err != nil {
+	peer := bgp.PeerConfig{Neighbor: c.neighbor, PeerASN: 65100,
+		Families: families, HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 2}
+	if c.gracefulRestart > 0 {
+		peer.GracefulRestart = &bgp.GracefulRestart{RestartTimeSec: uint32(c.gracefulRestart), Families: families}
+	}
+	if err := g.speaker.AddPeer(ctx, peer); err != nil {
 		return err
+	}
+	if c.reconnect {
+		watchCtx, stopWatch := context.WithCancel(ctx)
+		watchDone := make(chan error, 1)
+		go func() { watchDone <- watchSession(watchCtx, g.speaker, peer, g.record) }()
+		defer func() {
+			stopWatch()
+			retErr = errors.Join(retErr, <-watchDone)
+		}()
 	}
 	if err := g.advertiseInitial(ctx); err != nil {
 		return err
@@ -774,6 +804,63 @@ func run(ctx context.Context, c config) (retErr error) {
 	saved = true
 	fmt.Fprintln(os.Stderr, "load_complete: expected state saved; BGP session held")
 	return errors.Join(loadErr, holdSession(ctx, c))
+}
+
+// peerControl is the part of the speaker the session watch uses.
+type peerControl interface {
+	Peers(ctx context.Context) ([]bgp.PeerState, error)
+	AddPeer(ctx context.Context, p bgp.PeerConfig) error
+	DeletePeer(ctx context.Context, neighbor string) error
+}
+
+// watchSession logs every change of the neighbor's session state until ctx
+// ends. When an established session goes down -- the receiver restarted --
+// it deletes and re-adds the neighbor: gobgp would otherwise wait out its
+// idle hold timer (30 s and growing) before dialing again. The routes stay
+// in the speaker's table, so the new session carries all of them, and
+// End-of-RIB when graceful restart was negotiated.
+func watchSession(ctx context.Context, speaker peerControl, peer bgp.PeerConfig, record *recorder) error {
+	last := ""
+	for {
+		peers, err := speaker.Peers(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		state := "absent"
+		for _, p := range peers {
+			if p.Neighbor == peer.Neighbor {
+				state = p.SessionState
+			}
+		}
+		if state != last {
+			now := time.Now().UnixNano()
+			if err := record.write(event{Kind: "session", Index: -1, State: state, Prefix: peer.Neighbor, StartNS: now, EndNS: now}); err != nil {
+				return err
+			}
+			if last == "established" {
+				e := event{Kind: "reconnect", Index: -1, Prefix: peer.Neighbor, StartNS: time.Now().UnixNano()}
+				err := errors.Join(speaker.DeletePeer(ctx, peer.Neighbor), speaker.AddPeer(ctx, peer))
+				e.EndNS = time.Now().UnixNano()
+				if err != nil {
+					e.Error = err.Error()
+				}
+				if err := errors.Join(err, record.write(e)); err != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
+					return err
+				}
+				state = "readded"
+			}
+			last = state
+		}
+		if err := pause(ctx, sessionPoll); err != nil {
+			return nil
+		}
+	}
 }
 
 // holdSession keeps the session up until the driver creates the stop file.
@@ -823,6 +910,8 @@ func main() {
 	flag.StringVar(&c.triggerPrefix, "trigger-prefix", "", "vpnv4: one more prefix, advertised to "+sidA+" once, trigger-after into the load window")
 	flag.IntVar(&c.triggerBehavior, "trigger-behavior", 0, "vpnv4: SRv6 endpoint behavior of the trigger prefix; 0 uses the family default")
 	flag.DurationVar(&c.triggerAfter, "trigger-after", 0, "when the trigger prefix is advertised, from the start of the load window; inside the window")
+	flag.IntVar(&c.gracefulRestart, "graceful-restart", 0, fmt.Sprintf("offer Graceful Restart with this Restart Time, 1..%d s, so End-of-RIB follows the table on every establishment; 0 offers none", maxRestartTime))
+	flag.BoolVar(&c.reconnect, "reconnect", false, "log session state changes and dial again at once when an established session goes down (a receiver restart)")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
