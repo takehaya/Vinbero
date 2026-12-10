@@ -6,7 +6,7 @@
 
 attach は interface ごとに管理します。1 つの attach は XDP の entry program (`vinbero_main`) と TCX ingress の program (`vinbero_tc_ingress`、BUM と、decap したパケットの neighbour 解決に使います) の組です。
 
-- XDP を先に attach し、TCX の attach に失敗したら XDP を外して失敗を返します。片方だけ載った interface は残りません
+- TCX を先に attach し、XDP の attach に失敗したら TCX を外して失敗を返します。片方だけ載った interface は残りません。TCX を先にするのは、`vinbero_main` が XDP の metadata で `vinbero_tc_ingress` にパケットを渡すためです ([forwarding_model.md](forwarding_model.md))。TCX の無い interface で XDP が動くと、渡したパケットを kernel が転送してしまいます。XDP の無い TCX では metadata を書く program がいないので、TC の program が metadata を受け取るのは、ほかの XDP program が metadata を付けたまま redirect してきたフレームだけです (`vinbero_main` が動いていれば消す metadata です)。detach は XDP から外すので、外す間も同じ状態を通ります
 - mode は XDP の attach mode で、`driver` / `generic` / `offload` のいずれかです。指定しなければ `internal.bpf.device_mode` を使います。`internal.bpf.device_mode` が不正なら、`internal.devices` が空でも起動を拒否します。veth のように native XDP の挙動が kernel に依存する interface は、attach ごとに `generic` を指定できます
 - 同じ interface を同じ mode で attach し直すと、kernel に触れず成功します。別の mode で attach し直すと `FAILED_PRECONDITION` で拒否するので、先に detach します
 - `settings.l2.bum_mode: xdp` で動いている daemon では、`internal.bpf.device_mode` と違う mode の attach を `FAILED_PRECONDITION` で拒否します。xdp モードの BUM の BPF program は 1 つの XDP mode 向けに作られるためです (下の「xdp モードの BUM」を参照)
