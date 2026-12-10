@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"strings"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -220,6 +221,29 @@ func TestFormatProxyInnerType(t *testing.T) {
 	for _, tc := range cases {
 		if got := formatProxyInnerType(tc.in); got != tc.want {
 			t.Errorf("formatProxyInnerType(%v) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// The unknown-value error is the only hint an operator gets at the accepted
+// names, so it must list every name except UNSPECIFIED. The names are
+// collected by walking a map, whose iteration order rotates from call to
+// call; repeating the call exercises every starting point, so stopping at
+// the first skipped element instead of continuing past it cannot hide.
+func TestResolveProtoEnumErrorListsEveryValidName(t *testing.T) {
+	want := []string{"H_INSERT", "H_ENCAPS", "H_M_GTP6_D"}
+	for i := 0; i < 64; i++ {
+		_, err := resolveMode("no-such-mode")
+		if err == nil {
+			t.Fatal("unknown mode did not return an error")
+		}
+		for _, name := range want {
+			if !strings.Contains(err.Error(), name) {
+				t.Fatalf("call %d: error %q is missing %q", i, err, name)
+			}
+		}
+		if strings.Contains(err.Error(), "UNSPECIFIED") {
+			t.Fatalf("call %d: error %q lists UNSPECIFIED", i, err)
 		}
 	}
 }

@@ -80,12 +80,18 @@ func TestFdbListTable(t *testing.T) {
 }
 
 // A learned entry carries the time since it was last seen; age is what
-// tells an operator whether the entry is about to age out.
+// tells an operator whether the entry is about to age out. The offset stays
+// far below the host's uptime so the test also runs on a freshly booted
+// runner, where CLOCK_MONOTONIC itself is only seconds old.
 func TestFdbListShowsAgeOfLearnedEntry(t *testing.T) {
+	const elapsed = 5 * time.Second
 	now := monotonicNowNs()
+	if now < uint64(elapsed)+uint64(time.Second) {
+		t.Skipf("CLOCK_MONOTONIC is %v since boot, too short to place a timestamp %v ago", time.Duration(now), elapsed)
+	}
 	list := &rpc[v1.FdbListRequest, v1.FdbListResponse]{procedure: vinberov1connect.FdbServiceFdbListProcedure,
 		resp: &v1.FdbListResponse{Entries: []*v1.FdbEntry{
-			{BdId: 10, Mac: "aa:bb:cc:dd:ee:01", Oif: 7, LastSeen: now - uint64((2 * time.Hour).Nanoseconds())},
+			{BdId: 10, Mac: "aa:bb:cc:dd:ee:01", Oif: 7, LastSeen: now - uint64(elapsed)},
 		}}}
 	out, _, err := vinberoCLI(t, list)("fdb", "list")
 	if err != nil {
@@ -99,39 +105,47 @@ func TestFdbListShowsAgeOfLearnedEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AGE %q is not a duration: %v", rows[0]["AGE"], err)
 	}
-	// The clock is read again inside formatAge, so allow the second the
-	// call may have crossed before the minute field would change.
-	if age < 2*time.Hour || age >= 2*time.Hour+time.Minute {
-		t.Errorf("AGE = %v, want about 2h", age)
+	// The clock is read again inside formatAge; the two reads are
+	// microseconds apart, so the value is elapsed plus that gap.
+	if age < elapsed || age >= elapsed+time.Second {
+		t.Errorf("AGE = %v, want about %v", age, elapsed)
 	}
 }
 
 func TestFormatAge(t *testing.T) {
+	// last_seen is a CLOCK_MONOTONIC value, so a timestamp N ns ago only
+	// exists once the host has been up that long. Cases that need more
+	// uptime than this runner has are skipped with that reason instead of
+	// underflowing; the buckets themselves are still pinned below.
+	now := monotonicNowNs()
 	for _, tc := range []struct {
-		name     string
-		ago      time.Duration
-		min, max time.Duration
+		name string
+		ago  time.Duration
+		want string
 	}{
 		// last_seen is read less than a second ago: too young to report.
-		{name: "just seen", ago: 0, min: 0, max: time.Second},
-		{name: "seconds", ago: 30 * time.Second, min: 30 * time.Second, max: 31 * time.Second},
-		{name: "minutes", ago: 90 * time.Second, min: 90 * time.Second, max: 91 * time.Second},
-		{name: "hours", ago: 2*time.Hour + 30*time.Minute, min: 2*time.Hour + 30*time.Minute, max: 2*time.Hour + 30*time.Minute + time.Second},
+		{name: "just seen", ago: 0, want: "0s"},
+		{name: "seconds", ago: 5 * time.Second, want: "5s"},
+		// The minute-and-seconds form starts at 60s, not 59s.
+		{name: "59 seconds", ago: 59 * time.Second, want: "59s"},
+		{name: "one minute", ago: 60 * time.Second, want: "1m0s"},
+		{name: "minutes", ago: 90 * time.Second, want: "1m30s"},
+		{name: "hours", ago: 2*time.Hour + 30*time.Minute, want: "2h30m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := formatAge(monotonicNowNs() - uint64(tc.ago))
-			age, err := time.ParseDuration(got)
-			if err != nil {
-				t.Fatalf("formatAge = %q, not a duration: %v", got, err)
+			if now < uint64(tc.ago)+uint64(time.Second) {
+				t.Skipf("CLOCK_MONOTONIC is %v since boot, too short to place a timestamp %v ago", time.Duration(now), tc.ago)
 			}
-			if age < tc.min || age >= tc.max {
-				t.Errorf("formatAge = %q (%v), want [%v, %v)", got, age, tc.min, tc.max)
+			// The clock is read again microseconds later, so the value is
+			// tc.ago plus that gap and lands in the same truncated bucket.
+			if got := formatAge(now - uint64(tc.ago)); got != tc.want {
+				t.Errorf("formatAge(%v ago) = %q, want %q", tc.ago, got, tc.want)
 			}
 		})
 	}
 	// A timestamp ahead of the monotonic clock (a stale value from another
 	// boot, say) must not render as a negative age.
-	if got := formatAge(monotonicNowNs() + uint64(time.Hour.Nanoseconds())); got != "0s" {
+	if got := formatAge(now + uint64(time.Hour.Nanoseconds())); got != "0s" {
 		t.Errorf("formatAge(future) = %q, want 0s", got)
 	}
 }
