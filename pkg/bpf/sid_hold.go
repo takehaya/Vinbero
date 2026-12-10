@@ -228,6 +228,11 @@ func (m *MapOperations) deleteSidIdentRow(key *LpmKeyV6) error {
 	if m.sidIdents == nil {
 		return nil
 	}
+	if m.identDeleteFault != nil {
+		if err := m.identDeleteFault(); err != nil {
+			return err
+		}
+	}
 	if err := deleteMapKey(m.sidIdents, key); err != nil {
 		return fmt.Errorf("delete SID identity: %w", err)
 	}
@@ -482,8 +487,14 @@ func (m *MapOperations) endSidHoldLocked(key *LpmKeyV6) error {
 			return fmt.Errorf("delete held SID: %w", err)
 		}
 	}
+	// The hold is forgotten only once its row is gone, so the next sweep
+	// tries a failed row delete again (an install that took the key back in
+	// between makes that retry return above without touching its row).
+	if err := m.deleteSidIdentRow(key); err != nil {
+		return err
+	}
 	delete(m.sidHolds, *key)
-	return m.deleteSidIdentRow(key)
+	return nil
 }
 
 // ReleaseSidHold ends the hold of prefix now.

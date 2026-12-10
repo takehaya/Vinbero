@@ -227,6 +227,8 @@ type MapOperations struct {
 	// ownerDeleteFault, set only by tests, fails the owner-row delete of a
 	// SID removal after its entry is deleted.
 	ownerDeleteFault func() error
+	// identDeleteFault, set only by tests, fails an identity-row delete.
+	identDeleteFault func() error
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
