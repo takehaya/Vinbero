@@ -200,6 +200,21 @@ func TestReceiverRestartOverRealSessions(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
+	// The watch logs a state only when it next reads it, sessionPoll after
+	// the change at most. A session that holds the route is therefore not
+	// yet a logged "established": wait for the record itself before the
+	// session is ended, or the watch may never see it up.
+	logged := func(n int) func() bool {
+		return func() bool {
+			seen := 0
+			for _, e := range events(t, bytes.NewBufferString(buf.String())) {
+				if e.Kind == "session" && e.State == "established" {
+					seen++
+				}
+			}
+			return seen >= n
+		}
+	}
 	hasRoute := func(sink *gobgpsrv.BgpServer) bool {
 		n := 0
 		_ = sink.ListPath(apiutil.ListPathRequest{TableType: gobgpapi.TableType_TABLE_TYPE_GLOBAL, Family: gobgppkt.RF_IPv4_VPN},
@@ -209,11 +224,13 @@ func TestReceiverRestartOverRealSessions(t *testing.T) {
 
 	first := receiver()
 	waitFor("the first session", func() bool { return hasRoute(first) })
+	waitFor("the first session in the log", logged(1))
 	first.Stop()
 	waitFor("the reconnect", func() bool { return strings.Contains(buf.String(), `"kind":"reconnect"`) })
 	second := receiver()
 	t.Cleanup(second.Stop)
 	waitFor("the route on the new receiver", func() bool { return hasRoute(second) })
+	waitFor("the second session in the log", logged(2))
 	stopWatch()
 	if err := <-watchDone; err != nil {
 		t.Fatal(err)
