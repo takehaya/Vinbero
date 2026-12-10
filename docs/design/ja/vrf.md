@@ -120,15 +120,15 @@ Vinbero の lookup は次のように分かれます。印が立った family �
 | IPv6 の隣接解決 | End.X、uA、End.X 系の USD | 0 | たどる |
 | IPv4 の転送 (`srv6_fib_lookup_and_update_v4()`) | End.DT4 など decap 後の IPv4、End.M.GTP4.E | 0 | たどる |
 
-IPv6 と IPv4 の転送の行は、VRF を指定していない SID と、VRF device ではない interface での lookup です。
+IPv6 と IPv4 の転送の行は、VRF を指定していない SID と、VRF device ではない interface での lookup です。SID の VRF に VRF device ではない device を指定した場合も、こちらの行です。
 
-TBID を使えないのは、kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合、起動時の確認が失敗した場合、`internal.bpf.fib_lookup_tbid: "off"` の場合です。End.DT4 / DT6 / DT46 と End.T / uT は、SID に VRF を指定していればその VRF device を ifindex にして引きます。flags は `BPF_FIB_LOOKUP_DIRECT` (table ID なし) です。kernel はその VRF の table だけを引き、ip rule は読みません。そのため次のどれにも左右されません。
+TBID を使えないのは、kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合、起動時の確認が失敗した場合、`internal.bpf.fib_lookup_tbid: "off"` の場合です。End.DT4 / DT6 / DT46 と End.T / uT は、SID に VRF を指定していればその device を ifindex にして引きます。vinberod は SID を作るときにその device が VRF device かを確かめ、VRF device なら SID の aux の `vrf_device` を 1 にします。`vrf_device` が 1 の SID の flags は `BPF_FIB_LOOKUP_DIRECT` (table ID なし) です。plugin の `decap_vrf` は Vinbero が管理する VRF の device なので、常にこの flags です。kernel はその VRF の table だけを引き、ip rule は読みません。そのため次のどれにも左右されません。
 
 - l3mdev rule が無い (netns で 2 つ目以降の VRF device は kernel が rule を足さないので、消した rule は戻りません)
 - l3mdev rule より前に別の table を選ぶ rule がある
 - VRF の table が開いている (`no_unreachable_default`、または TBID を使えない kernel)
 
-VRF の table に一致しない宛先は drop します。kernel の lookup なら main table へ進む宛先でも、main table は引きません。drop したパケットは、stats (`enable_stats: true`) の `DROP` に数えます。VRF を指定していない End.DT4 / DT6 / DT46 は入口の interface で引きます。
+VRF の table に一致しない宛先は drop します。kernel の lookup なら main table へ進む宛先でも、main table は引きません。drop したパケットは、stats (`enable_stats: true`) の `DROP` に数えます。VRF を指定していない End.DT4 / DT6 / DT46 は入口の interface で引きます。VRF device ではない device を VRF に指定した SID は、その device で ip rule をたどって引きます。
 
 VRF の外へ意図して出すには、VRF の table に経路を置き、その device を VRF に enslave されていないものにします (route leak)。たとえば `ip route add 198.51.100.0/24 via 192.0.2.1 dev eth2 table 100` を置きます。table 100 の VRF で decap した 198.51.100.0/24 宛のパケットは、eth2 の 192.0.2.1 へ redirect されます。l3mdev rule が無くても同じです。
 
