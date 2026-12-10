@@ -1,6 +1,7 @@
 package cni
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -163,6 +164,21 @@ type vethNotCreatedError struct{ err error }
 func (e vethNotCreatedError) Error() string { return e.err.Error() }
 func (e vethNotCreatedError) Unwrap() error { return e.err }
 
+// randomLocalUnicastMAC returns a random 6-byte locally-administered unicast
+// Ethernet address (bit 0 = 0 unicast, bit 1 = 1 locally administered).
+// Passing it via IFLA_ADDRESS on LinkAdd makes the kernel register the host
+// veth with addr_assign_type = NET_ADDR_SET so systemd-udev's MACAddressPolicy
+// leaves the MAC alone instead of overwriting it after the pod's permanent
+// gateway neighbour has been installed.
+func randomLocalUnicastMAC() (net.HardwareAddr, error) {
+	var mac [6]byte
+	if _, err := rand.Read(mac[:]); err != nil {
+		return nil, fmt.Errorf("generate host veth MAC: %w", err)
+	}
+	mac[0] = (mac[0] & 0xfe) | 0x02
+	return net.HardwareAddr(mac[:]), nil
+}
+
 // CreateVeth creates the veth pair with the peer directly inside netnsPath,
 // with podIf and mtu set at creation so the kernel never moves or renames the
 // peer across namespaces. tmpIf is only used on EEXIST to identify and clean
@@ -174,8 +190,12 @@ func (k kernelNetops) CreateVeth(netnsPath, podIf, hostIf, tmpIf string, mtu int
 	}
 	defer func() { _ = ns.Close() }()
 
+	hostMAC, err := randomLocalUnicastMAC()
+	if err != nil {
+		return Veth{}, vethNotCreatedError{err}
+	}
 	veth := &netlink.Veth{
-		LinkAttrs:     netlink.LinkAttrs{Name: hostIf, MTU: mtu},
+		LinkAttrs:     netlink.LinkAttrs{Name: hostIf, MTU: mtu, HardwareAddr: hostMAC},
 		PeerName:      podIf,
 		PeerNamespace: netlink.NsFd(ns),
 	}

@@ -2161,7 +2161,8 @@ func (m *MapOperations) DeleteMupUplinkV6(instance uint32, endpoint string, teid
 // SetIngressVrf replaces the {ifindex, vlan} -> vrf_id mapping
 // (ingress_vrf_map) with the given one, all-or-nothing: the live mapping is
 // snapshotted first and any partial progress is rolled back on a write/delete
-// error, so a failure leaves the old classification fully in place.
+// error, so a failure leaves the old classification fully in place. A change
+// rebuilds the BUM devmaps: an AC's VRF decides its copies' outer lookup.
 func (m *MapOperations) SetIngressVrf(mapping map[IngressACKey]uint32) error {
 	old := make(map[IngressACKey]uint32)
 	var key IngressACKey
@@ -2209,14 +2210,20 @@ func (m *MapOperations) SetIngressVrf(mapping map[IngressACKey]uint32) error {
 		}
 		touched = append(touched, k)
 	}
+	if len(touched) > 0 {
+		m.resyncBumAll()
+	}
 	return nil
 }
 
 // SetIngressPolicy writes the global ingress policy (index 0). enabled gates
 // the data-plane front-door lookup; defaultDeny drops (or passes, per
 // denyAction) an unmapped AC instead of falling into the global VRF (vrf 0).
+// A change rebuilds the BUM devmaps, as SetIngressVrf does.
 func (m *MapOperations) SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8) error {
 	var key uint32
+	var prev IngressPolicy
+	_ = m.objs.IngressPolicyMap.Lookup(&key, &prev)
 	pol := IngressPolicy{DenyAction: denyAction}
 	if enabled {
 		pol.Enabled = 1
@@ -2226,6 +2233,9 @@ func (m *MapOperations) SetIngressPolicy(enabled, defaultDeny bool, denyAction u
 	}
 	if err := m.objs.IngressPolicyMap.Put(&key, &pol); err != nil {
 		return fmt.Errorf("failed to put ingress policy: %w", err)
+	}
+	if pol != prev {
+		m.resyncBumAll()
 	}
 	return nil
 }
