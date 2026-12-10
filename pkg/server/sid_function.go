@@ -874,7 +874,10 @@ func (s *SidFunctionServer) SidFunctionFlush(
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	var count uint32
-	for prefix := range entries {
+	for prefix, entry := range entries {
+		if entry.Held() {
+			continue // a held address is not a SID: release_holds ends it
+		}
 		err := s.deleteOneSidFunction(prefix)
 		if err == nil {
 			count++

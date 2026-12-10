@@ -43,6 +43,10 @@ type sidIdentRow struct {
 // SID is written with flavor 0xFF.
 var heldSidEntry = SidFunctionEntry{Flavor: 0xFF}
 
+// Held reports whether e is the held marker: the key is a held address,
+// not a SID.
+func (e SidFunctionEntry) Held() bool { return e == heldSidEntry }
+
 // ErrSIDHeld refuses an install at a key held for another identity, under
 // a held key of another identity, or over a live SID of another identity.
 var ErrSIDHeld = errors.New("SID address held")
