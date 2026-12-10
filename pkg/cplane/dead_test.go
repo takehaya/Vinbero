@@ -114,7 +114,8 @@ func TestDeadPluginLeavesNothing(t *testing.T) {
 				p.ops.mu.Lock()
 				want := "not stated"
 				if how == "instantiation" {
-					p.ops.groupUnrepaired, want = "injected refusal", "injected refusal"
+					p.ops.refusal.refuse("injected refusal")
+					want = "injected refusal"
 				} else {
 					p.ops.groupUnstated = true
 				}
