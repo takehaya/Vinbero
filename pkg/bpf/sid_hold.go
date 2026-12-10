@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -314,6 +315,71 @@ func (m *MapOperations) coveringHold(key *LpmKeyV6, p *sidInstall) error {
 		}
 	}
 	return nil
+}
+
+// SidAddressUsable reports whether an allocator may hand out the SIDs of
+// the function range fn to an install of id by owner (R16). It refuses when a
+// held key of another identity covers fn or lies in it, or when a live entry
+// of another identity lies in it; the error names that key and whom it is
+// for. A held key or live entry whose row names this install does not
+// refuse: its own identity takes it back. A live entry shorter than fn (a uN
+// locator SID, say) does not refuse either: SIDs inside it are the normal
+// layout, and the longer entry wins the lookup.
+func (m *MapOperations) SidAddressUsable(fn netip.Prefix, owner OwnerTag, id sidhold.Identity) error {
+	rng, err := buildLpmKeyV6(fn.Masked().String())
+	if err != nil {
+		return err
+	}
+	want, err := sidIdentRowFor(owner, id)
+	if err != nil {
+		return err
+	}
+	named := id != sidhold.Anonymous
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	for held := range m.sidHolds {
+		if held.Prefixlen < rng.Prefixlen && lpmKeyCovers(&held, rng) {
+			if err := m.refuseUnlessNamed(&held, want, named, true); err != nil {
+				return err
+			}
+		}
+	}
+	var key LpmKeyV6
+	var entry SidFunctionEntry
+	iter := m.objs.SidFunctionMap.Iterate()
+	for iter.Next(&key, &entry) {
+		if key.Prefixlen < rng.Prefixlen || !lpmKeyCovers(rng, &key) {
+			continue
+		}
+		k := key
+		if err := m.refuseUnlessNamed(&k, want, named, entry == heldSidEntry); err != nil {
+			return err
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("failed to iterate SID function map: %w", err)
+	}
+	return nil
+}
+
+// refuseUnlessNamed returns the SIDHeldError of key unless its row names
+// want; held tells a held key from a live one.
+func (m *MapOperations) refuseUnlessNamed(key *LpmKeyV6, want sidIdentRow, named, held bool) error {
+	row, hasRow, err := m.sidIdentRow(key)
+	if err != nil {
+		return err
+	}
+	if hasRow && named && row.names(want) {
+		return nil
+	}
+	if held {
+		return m.heldError(key, row, hasRow)
+	}
+	e := &SIDHeldError{Prefix: lpmKeyV6ToString(key)}
+	if hasRow && row.identity() != sidhold.Unknown {
+		e.Owner, e.Identity = row.owner(), row.identity()
+	}
+	return e
 }
 
 func lpmKeyCovers(outer, inner *LpmKeyV6) bool {

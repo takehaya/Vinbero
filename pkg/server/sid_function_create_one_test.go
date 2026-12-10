@@ -114,12 +114,14 @@ func TestCreateOneSidFunctionRollback(t *testing.T) {
 		}
 	})
 
-	t.Run("failed write releases the locator_ref function", func(t *testing.T) {
+	t.Run("refused locator_ref function is released", func(t *testing.T) {
+		// Another owner's entry at a free function: the allocation refuses
+		// it (R16) before anything is written.
 		occupy("fd00:aaaa:b002:a004::/64")
 		sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "loc1", u32(0xa004))
 		sf.Nexthop = "fe80::1"
-		if err := s.createOneSidFunction(sf); !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
-			t.Fatalf("err = %v, want the owner mismatch", err)
+		if err := s.createOneSidFunction(sf); !errors.Is(err, bpf.ErrSIDHeld) {
+			t.Fatalf("err = %v, want the address refused", err)
 		}
 		if !fnFree(mgr, 0xa004) {
 			t.Error("function 0xa004 still claimed")

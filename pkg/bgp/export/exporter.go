@@ -58,6 +58,23 @@ type SidOps interface {
 	DeleteSidFunction(triggerPrefix string, requester bpf.OwnerTag) error
 }
 
+// sidAddressChecker is the part of the map operations that tells whether an
+// allocated SID's function range may go to an identity (R16); a SidOps
+// without it refuses nothing.
+type sidAddressChecker interface {
+	SidAddressUsable(fn netip.Prefix, owner bpf.OwnerTag, id sidhold.Identity) error
+}
+
+// usableFor returns the check an allocation for id by owner makes through
+// ops, or nil when ops has none.
+func usableFor(ops SidOps, owner bpf.OwnerTag, id sidhold.Identity) func(netip.Prefix) error {
+	c, ok := ops.(sidAddressChecker)
+	if !ok {
+		return nil
+	}
+	return func(fn netip.Prefix) error { return c.SidAddressUsable(fn, owner, id) }
+}
+
 // VRFResolver maps a VRF name to the kernel ifindex of its l3mdev device and
 // the routing table id that device owns. The export path needs the ifindex to
 // build the End.DT4/DT6 aux entry and the table id to match incoming route
@@ -890,13 +907,14 @@ func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, if
 	if sid, ok := e.retained.adopt(ref.Name, locatorName, ifindex, action); ok {
 		return sid, nil
 	}
-	sid, _, err := e.locators.AllocateSID(locatorName, nil)
+	id := sidhold.VRF(ref, action)
+	sid, _, err := e.locators.AllocateUsableSID(locatorName, nil, usableFor(e.sidOps, bpf.OwnerBuiltin, id))
 	if err != nil {
 		return netip.Addr{}, err
 	}
 	entry := &bpf.SidFunctionEntry{Action: action}
 	aux := bpf.NewSidAuxL3Vrf(ifindex)
-	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, sidhold.VRF(ref, action)); err != nil {
+	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, id); err != nil {
 		e.locators.ReleaseSID(sid)
 		return netip.Addr{}, err
 	}
