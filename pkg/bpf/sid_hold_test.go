@@ -430,3 +430,37 @@ func TestSidHold_IdentitiesArePinned(t *testing.T) {
 		_ = n.CloseSidIdentities()
 	}
 }
+
+// Every create path writes its rows before the entry, so a row that cannot
+// be written leaves a live entry as it was. On main the owner row came
+// after the entry, and its failure deleted the entry. Both create paths,
+// with a zero hold time and with one.
+func TestSidHold_FailedRowWriteKeepsTheLiveEntry(t *testing.T) {
+	const capacity = 32
+	for _, hold := range []time.Duration{0, holdTime} {
+		m := holdOps(t, hold, capacity)
+		for i := 1; i <= capacity; i++ { // the owner map is full
+			if err := m.sidFunctionOwners.Put(mustKey(t, fmt.Sprintf("fd00:1:11::%x/128", i)), OwnerBuiltin); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const p = "fd00:1:12::1/128"
+		live := SidFunctionEntry{Action: actionEndX, AuxIndex: 7}
+		if err := m.objs.SidFunctionMap.Put(mustKey(t, p), &live); err != nil { // no owner row
+			t.Fatal(err)
+		}
+		if err := createAs(m, p, OwnerRPC, idA); err == nil {
+			t.Fatalf("hold %v: install with a full owner map succeeded", hold)
+		}
+		idx, err := m.AllocPluginAux("plugin:v1:x:1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.CreateSidFunctionWithAuxIndexAs(p, &SidFunctionEntry{Action: actionEnd, AuxIndex: uint16(idx)}, "plugin:v1:x:1", OwnerRPC, idA); err == nil {
+			t.Fatalf("hold %v: install with an aux index and a full owner map succeeded", hold)
+		}
+		if entry, ok, owner, _, hasRow := rows(t, m, p); !ok || entry != live || owner != "" || hasRow {
+			t.Errorf("hold %v: entry %+v (%v), owner %q, row %v: want the live entry unchanged", hold, entry, ok, owner, hasRow)
+		}
+	}
+}
