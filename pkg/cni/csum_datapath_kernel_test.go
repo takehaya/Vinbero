@@ -2,6 +2,7 @@ package cni
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -342,7 +343,12 @@ func (e *csdpEnv) addWire(t *testing.T, nodeMAC, rcvMAC net.HardwareAddr) {
 		} else {
 			enc.Flags[nl.SEG6_LOCAL_NH6] = true
 		}
-		mustRoute(t, w, &netlink.Route{LinkIndex: r0.Attrs().Index, Dst: hostPrefix(tg.sid), Encap: enc})
+		if err := w.RouteAdd(&netlink.Route{LinkIndex: r0.Attrs().Index, Dst: hostPrefix(tg.sid), Encap: enc}); err != nil {
+			if errors.Is(err, unix.EOPNOTSUPP) {
+				t.Skipf("no seg6local support: %v", err)
+			}
+			t.Fatalf("seg6local route %s: %v", tg.sid, err)
+		}
 	}
 	// Permanent neighbours: the fixture does not depend on ARP or ND.
 	mustNeigh(t, w, ul1.Attrs().Index, csdpNodeV4, nodeMAC)
