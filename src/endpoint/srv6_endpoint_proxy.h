@@ -38,17 +38,19 @@ static __always_inline int svc_fwd_l3_out(
     }
 
     // FIB mode: the operator routes the inner destination via IFACE-OUT,
-    // so a plain lookup resolves the service-facing next hop and MACs.
+    // so a plain lookup resolves the service-facing next hop and MACs. An
+    // unresolved one goes to the kernel to resolve; any other miss drops
+    // rather than reach a local socket or another route.
     if (inner_type == SVC_INNER_IPV4) {
         struct iphdr *iph = (void *)(eth + 1);
         if ((void *)(iph + 1) > data_end)
             return XDP_DROP;
-        return decap_fib_forward_v4(ctx, eth, iph, ctx->ingress_ifindex);
+        return decap_fib_forward_neigh_only_v4(ctx, eth, iph, ctx->ingress_ifindex);
     }
     struct ipv6hdr *inner_ip6h = (void *)(eth + 1);
     if ((void *)(inner_ip6h + 1) > data_end)
         return XDP_DROP;
-    return decap_fib_forward_v6(ctx, eth, inner_ip6h, ctx->ingress_ifindex);
+    return decap_fib_forward_neigh_only_v6(ctx, eth, inner_ip6h, ctx->ingress_ifindex);
 }
 
 // End.AS forward, SRH present. Strips the whole SR encapsulation (any SL —

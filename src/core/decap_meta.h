@@ -19,7 +19,11 @@
 // and sends it once resolved. The packet never enters the port's own IP stack.
 //
 // The tc program acts on this metadata only because this XDP program clears
-// every metadata a frame arrives with (vinbero_main, xdp_meta_clear).
+// every metadata a frame arrives with (vinbero_main, xdp_meta_clear),
+// including a frame another native XDP program redirected in. A frame that
+// reaches tc ingress without passing XDP (another tc program's redirect with
+// BPF_F_INGRESS) keeps the metadata it carries: only a privileged BPF program
+// can send one, and that program could call bpf_redirect_neigh itself.
 
 // "VNDH". At bytes 4-7, where the BUM metadata (bum_meta.h, 8 bytes, read as
 // one __u64 whose upper half is its marker) keeps its own, so neither reader

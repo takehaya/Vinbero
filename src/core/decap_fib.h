@@ -19,6 +19,11 @@
 //     in the port's table, so only NO_NEIGH is handed over, through tc
 //     (core/decap_meta.h); the others are dropped and counted.
 //   - a lookup error, or a result this program does not ask for: drop.
+//
+// A service proxy in FIB mode (the *_neigh_only variants) sends the payload
+// towards its service only: it hands over NO_NEIGH, so the kernel resolves
+// the service-facing next hop, and drops the other results, which the
+// kernel would deliver locally or route elsewhere.
 
 #include <linux/types.h>
 #include <linux/if_ether.h>
@@ -38,7 +43,8 @@ static __always_inline int decap_fib_unresolved(
     int ret,
     const struct bpf_fib_lookup *p,
     __u32 fib_ifindex,
-    __u64 len)
+    __u64 len,
+    bool neigh_only)
 {
     switch (ret) {
     case BPF_FIB_LKUP_RET_BLACKHOLE:
@@ -53,6 +59,10 @@ static __always_inline int decap_fib_unresolved(
     case BPF_FIB_LKUP_RET_FRAG_NEEDED:
         break;
     default:
+        STATS_INC(STATS_DECAP_NOT_HANDED, len);
+        return XDP_DROP;
+    }
+    if (neigh_only && ret != BPF_FIB_LKUP_RET_NO_NEIGH) {
         STATS_INC(STATS_DECAP_NOT_HANDED, len);
         return XDP_DROP;
     }
@@ -77,39 +87,68 @@ static __always_inline int decap_fib_action(
     struct ethhdr *eth,
     int ret,
     const struct bpf_fib_lookup *p,
-    __u32 fib_ifindex)
+    __u32 fib_ifindex,
+    bool neigh_only)
 {
     __u64 len = ctx->data_end - ctx->data;
     if (ret != BPF_FIB_LKUP_RET_SUCCESS)
-        return decap_fib_unresolved(ctx, ret, p, fib_ifindex, len);
+        return decap_fib_unresolved(ctx, ret, p, fib_ifindex, len, neigh_only);
     __builtin_memcpy(eth->h_dest, p->dmac, ETH_ALEN);
     __builtin_memcpy(eth->h_source, p->smac, ETH_ALEN);
     STATS_INC(STATS_DECAP_REDIRECT, len);
     return xdp_redirect_dev(p->ifindex);
 }
 
-// Forward the decapsulated IPv4 packet iph (eth's ethertype already IPv4).
-static __always_inline int decap_fib_forward_v4(
+static __always_inline int decap_fib_forward_v4_impl(
     struct xdp_md *ctx,
     struct ethhdr *eth,
     struct iphdr *iph,
-    __u32 fib_ifindex)
+    __u32 fib_ifindex,
+    bool neigh_only)
 {
     struct bpf_fib_lookup p = {};
     int ret = srv6_fib_lookup_v4_params(ctx, &p, iph, fib_ifindex);
-    return decap_fib_action(ctx, eth, ret, &p, fib_ifindex);
+    return decap_fib_action(ctx, eth, ret, &p, fib_ifindex, neigh_only);
+}
+
+static __always_inline int decap_fib_forward_v6_impl(
+    struct xdp_md *ctx,
+    struct ethhdr *eth,
+    struct ipv6hdr *ip6h,
+    __u32 fib_ifindex,
+    bool neigh_only)
+{
+    struct bpf_fib_lookup p = {};
+    int ret = srv6_fib_lookup_v6_params(ctx, &p, &ip6h->saddr, &ip6h->daddr, fib_ifindex, 0);
+    return decap_fib_action(ctx, eth, ret, &p, fib_ifindex, neigh_only);
+}
+
+// Forward the decapsulated IPv4 packet iph (eth's ethertype already IPv4).
+static __always_inline int decap_fib_forward_v4(
+    struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *iph, __u32 fib_ifindex)
+{
+    return decap_fib_forward_v4_impl(ctx, eth, iph, fib_ifindex, false);
 }
 
 // Forward the decapsulated IPv6 packet ip6h.
 static __always_inline int decap_fib_forward_v6(
-    struct xdp_md *ctx,
-    struct ethhdr *eth,
-    struct ipv6hdr *ip6h,
-    __u32 fib_ifindex)
+    struct xdp_md *ctx, struct ethhdr *eth, struct ipv6hdr *ip6h, __u32 fib_ifindex)
 {
-    struct bpf_fib_lookup p = {};
-    int ret = srv6_fib_lookup_v6_params(ctx, &p, &ip6h->saddr, &ip6h->daddr, fib_ifindex, 0);
-    return decap_fib_action(ctx, eth, ret, &p, fib_ifindex);
+    return decap_fib_forward_v6_impl(ctx, eth, ip6h, fib_ifindex, false);
+}
+
+// As decap_fib_forward_v4/v6, for a service proxy in FIB mode: only an
+// unresolved neighbour goes to the kernel.
+static __always_inline int decap_fib_forward_neigh_only_v4(
+    struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *iph, __u32 fib_ifindex)
+{
+    return decap_fib_forward_v4_impl(ctx, eth, iph, fib_ifindex, true);
+}
+
+static __always_inline int decap_fib_forward_neigh_only_v6(
+    struct xdp_md *ctx, struct ethhdr *eth, struct ipv6hdr *ip6h, __u32 fib_ifindex)
+{
+    return decap_fib_forward_v6_impl(ctx, eth, ip6h, fib_ifindex, true);
 }
 
 #endif // DECAP_FIB_H
