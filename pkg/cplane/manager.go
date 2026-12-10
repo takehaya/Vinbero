@@ -868,11 +868,15 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	if !existed {
 		unstopped = nil
 	}
+	windowEnded := false
 	defer func() {
 		// An exit that did not end the window, a panic, leaves the
 		// generation dead rather than half taken over, and no predecessor
-		// running outside the registry.
-		m.endRegistration(ctx, p, unstopped)
+		// running outside the registry. A window handOver ended is left as
+		// it ended.
+		if !windowEnded {
+			m.endRegistration(ctx, p, unstopped)
+		}
 		m.mu.Lock()
 		p.pendingSnapshots--
 		m.mu.Unlock()
@@ -888,10 +892,11 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	if existed {
 		// Stop the old instance without flushing: the new one inherits the
 		// owner tag and re-declares over the same state. This also cancels its
-		// subscription, ending the overlap. It is no longer the exit's to stop
-		// once its teardown has begun, even if that teardown panics.
-		unstopped = nil
+		// subscription, ending the overlap. It stays the exit's to stop until
+		// the teardown returns: each step of it is safe to repeat, so the
+		// exit finishes one that panicked part way.
 		m.teardown(ctx, old)
+		unstopped = nil
 	}
 	// The new instance's first headend apply reads the maps in full rather
 	// than diffing against the reconciler's record of its predecessor's, as
@@ -899,7 +904,9 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	// more, so nothing re-creates that record before the new one publishes.
 	p.ops.headend.ForgetApplied(p.ops.owner)
 
-	if err := m.handOver(ctx, reg, p, old, preserveInput); err != nil {
+	err = m.handOver(ctx, reg, p, old, preserveInput)
+	windowEnded = true
+	if err != nil {
 		return err
 	}
 	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
@@ -1486,7 +1493,8 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 }
 
 // teardown stops delivery and closes an instance without touching the
-// state it wrote.
+// state it wrote. Each step is safe to repeat, so a teardown that panicked
+// part way can be run again to finish it (a registration's exit does).
 func (m *Manager) teardown(ctx context.Context, p *plugin) {
 	m.mu.Lock()
 	cancel := p.cancel

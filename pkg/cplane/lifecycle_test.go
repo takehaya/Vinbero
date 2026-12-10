@@ -693,3 +693,43 @@ func TestPanicBeforeThePredecessorIsTornDown(t *testing.T) {
 		t.Fatalf("entries after the removal: %v", got)
 	}
 }
+
+// A panic inside the predecessor's teardown, here in its subscription's
+// cancel, is finished by the registration's exit: the predecessor stops,
+// and the new generation dies taking over and removes the owner's state.
+func TestPanicInThePredecessorTeardown(t *testing.T) {
+	m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, old)
+	m.mu.Lock()
+	cancel := old.cancel
+	old.cancel = func() {
+		cancel()
+		panic("injected panic in the predecessor's cancel")
+	}
+	m.mu.Unlock()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the registration did not panic")
+			}
+		}()
+		_ = m.Register(context.Background(), old.reg)
+	}()
+	m.mu.Lock()
+	succ := m.plugins[old.name]
+	m.mu.Unlock()
+	if got := old.ops.generation(); got != genRetired {
+		t.Fatalf("the predecessor: state %d, not torn down", got)
+	}
+	select {
+	case <-old.worker.done:
+	default:
+		t.Fatal("the predecessor's worker still runs")
+	}
+	if got := succ.ops.generation(); got != genDeadRemoved {
+		t.Fatalf("the new generation: state %d", got)
+	}
+	if got := sortedV4(ops); len(got) != 0 {
+		t.Fatalf("entries after the removal: %v", got)
+	}
+}
