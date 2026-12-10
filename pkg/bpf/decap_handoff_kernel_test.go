@@ -724,7 +724,7 @@ func TestDecapHandOverIgnoresForeignMetadata(t *testing.T) {
 // ipExtCounter reads one IpExt counter of the node's namespace. It reads the
 // calling thread's view: /proc/net is the thread group leader's, and the main
 // thread need not be in the node's namespace (a goroutine that exits locked
-// to it leaves it wedged wherever it was, e.g. ProbeGenericBroadcastCopies).
+// to it leaves it wherever that goroutine took it).
 func ipExtCounter(t *testing.T, name string) uint64 {
 	t.Helper()
 	runtime.LockOSThread()
