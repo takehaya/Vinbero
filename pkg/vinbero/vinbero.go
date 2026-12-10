@@ -111,8 +111,16 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 
 	// Create map operations and recover aux index state from existing entries
 	mapOps := bpf.NewMapOperations(obj)
+	// An allocator started without the owners of the pinned entries' aux
+	// indices would hand those indices out again, so the start stops here.
 	if err := mapOps.RecoverAuxIndices(); err != nil {
-		logger.Warn("failed to recover aux indices, starting fresh", zap.Error(err))
+		_ = obj.Close()
+		if errors.Is(err, bpf.ErrAuxOwnersMissing) {
+			return nil, fmt.Errorf("pinned maps in %s are not usable by this build: "+
+				"stop vinberod, remove the pin directory and apply the configuration again: %w",
+				cfg.Setting.PinMaps.Path, err)
+		}
+		return nil, fmt.Errorf("recover the aux index owners: %w", err)
 	}
 	// A stop or a failure between allocating a SID's aux index and switching
 	// to it (or releasing the one it replaced) leaves an index nothing uses.

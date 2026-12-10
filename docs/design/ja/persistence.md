@@ -394,9 +394,21 @@ Phase 2 で `aux_owner_map` (BPF ARRAY map) を `sid_aux_map` と同じ keyspace
 起動時のフロー:
 
 1. `aux_owner_map` が空でなければそれを iterate して owner を再構築 (Phase 2 path)。**独立 PluginAux も復元される**ため、SID に bind されていない索引も daemon 再起動を跨いで生存します。
-2. 空のときは fallback として `sid_function_map` を iterate して owner を再構築 (Phase 1d 互換)。再構築後 `aux_owner_map` に書き戻し、次回起動以降は Phase 2 path を取ります (legacy → v1 forward migration)。
+2. 空のときは、`sid_function_map` に aux index を参照する entry が無ければ (新しい pin dir、`pin_maps` 無効) そのまま起動します。参照する entry があれば起動を拒否します。
 
-pin 無効時は `aux_owner_map` も in-memory なので、allocator は fresh start します。
+起動を拒否するのは、entry から owner を決められないためです。control-plane plugin の local SID は plugin の slot を action に持ち、その aux は vinberod が割り当てます。action から owner を推すと、vinberod の割り当てた aux に plugin の owner タグが付き、`vbctl plugin aux free` や `vbctl plugin aux purge` がその SID の aux を 0 で上書きして index を解放します。owner の分からないまま空の allocator で起動すると、entry が参照している index を別の SID に払い出します。`aux_owner_map` を読めないときも同じ理由で起動を止めます。
+
+拒否したときのエラーは次のとおりです。
+
+```
+pinned maps in /sys/fs/bpf/vinbero are not usable by this build: stop vinberod, remove the pin directory and apply the configuration again: aux_owner_map holds no owner tag while SID entries refer to aux indices (3 entries)
+```
+
+対処は [pin の互換条件](#pin-の互換条件) と同じで、daemon を止めて pin dir を削除し、起動してから設定を適用し直します。
+
+aux index を払い出すときは、払い出す前に `aux_owner_map` に owner タグを書き、書けなければ払い出しません。このため、owner タグが無いのに aux を参照する entry がある状態になるのは、`aux_owner_map` の pin だけを手で消したときか、owner タグがすべて読めなくなったときです。`aux_owner_map` を持たない版の pin dir は headend map の key の大きさが違うので、この確認より前に [pin の互換条件](#pin-の互換条件) で拒否されます。
+
+pin 無効時は map が毎回空から始まるので、owner も aux を参照する entry も無い状態で起動します。
 
 owner タグ format は `pkg/bpf/maps.go::AuxOwnerVersion` で版数管理しており、`ParseAuxOwnerTag` は legacy の unversioned format (`plugin:endpoint:32` / `builtin`) と v1 の versioned format (`plugin:v1:endpoint:32` / `builtin:v1`) の両方を受理します。
 

@@ -721,94 +721,70 @@ func (a *indexAllocator) RecoverWithOwners(owners map[uint32]string) {
 	}
 }
 
-// RecoverAuxIndices rebuilds the in-memory allocator state at startup.
+// ErrAuxOwnersMissing is returned by RecoverAuxIndices when aux_owner_map
+// holds no owner tag while sid_function_map entries refer to aux indices.
+// The owners cannot be told from the entries (a control-plane plugin's local
+// SID carries a plugin slot as its action and host-owned aux), so the start
+// is refused instead of guessing them.
+var ErrAuxOwnersMissing = errors.New("aux_owner_map holds no owner tag while SID entries refer to aux indices")
+
+// RecoverAuxIndices rebuilds the in-memory allocator state at startup from
+// aux_owner_map, the owner tag of every live aux index. Every allocation
+// writes its tag before the index is handed out, so a map that holds tags
+// holds the tag of each index an entry refers to. Stand-alone
+// PluginAuxAlloc indices that are not yet bound to a SID function are
+// recovered too.
 //
-// Persisted path (preferred): when aux_owner_map carries tags, iterate
-// it and feed RecoverWithOwners directly. Stand-alone PluginAuxAlloc
-// indices that are not yet bound to a SID function are recovered too —
-// something the sid_function_map walk below cannot do.
-//
-// SID-function reconstruction fallback: when aux_owner_map is empty
-// (fresh pin path, or pin_maps disabled), rebuild owners from
-// sid_function_map by looking at each entry's action — actions below
-// EndpointPluginBase are vinbero-managed (AuxOwnerBuiltin), the rest
-// are plugin-owned at the endpoint PROG_ARRAY slot indicated by action.
-// If persistence is on, recovered tags are then written back into
-// aux_owner_map so subsequent restarts take the persisted path.
-//
-// Entries whose action is in the plugin range but >= EndpointProgMax are
-// considered corrupt (no AllocPluginAux path can produce them today; they
-// would come from a manual bpftool edit or a kernel-side bug). They are
-// skipped -- the idx is left unowned so a fresh alloc can reuse it after
-// the operator cleans up the SID entry.
+// An aux_owner_map without a usable tag is fine only when no entry refers to an aux
+// index (an empty or new pin, or pin_maps disabled). Otherwise it returns
+// ErrAuxOwnersMissing: an allocator started empty would hand out indices
+// the installed entries still use.
 func (m *MapOperations) RecoverAuxIndices() error {
-	// Persisted path: try aux_owner_map first when present.
-	if m.auxAlloc.ownerMap != nil {
-		owners, err := m.auxAlloc.ownerMap.Iterate()
-		if err != nil {
-			return fmt.Errorf("read aux_owner_map: %w", err)
-		}
-		if len(owners) > 0 {
-			// Translate the persisted tags into the in-memory canonical
-			// form used by AllocOwner / FreeOwner.
-			inMem := make(map[uint32]string, len(owners))
-			for idx, tag := range owners {
-				kind, mt, slot, perr := ParseAuxOwnerTag(tag)
-				if perr != nil {
-					// Corrupt persisted tag: drop the idx so a fresh
-					// alloc can reuse it. The unused slot is harmless.
-					continue
-				}
-				switch kind {
-				case AuxOwnerKindBuiltin:
-					inMem[idx] = AuxOwnerBuiltin
-				case AuxOwnerKindPlugin:
-					inMem[idx] = AuxOwnerPluginTag(mt, slot)
-				}
-			}
-			m.auxAlloc.RecoverWithOwners(inMem)
-			return nil
-		}
-		// owner_map empty -> fall through to v1 reconstruction + back-fill.
+	owners, err := m.auxAlloc.ownerMap.Iterate()
+	if err != nil {
+		return fmt.Errorf("read aux_owner_map: %w", err)
 	}
-
-	var key LpmKeyV6
-	var entry SidFunctionEntry
-	iter := m.objs.SidFunctionMap.Iterate()
-
-	owners := make(map[uint32]string)
-	for iter.Next(&key, &entry) {
-		if entry.AuxIndex == 0 {
+	// Translate the persisted tags into the in-memory canonical form used
+	// by AllocOwner / FreeOwner.
+	inMem := make(map[uint32]string, len(owners))
+	for idx, tag := range owners {
+		kind, mt, slot, perr := ParseAuxOwnerTag(tag)
+		if perr != nil {
+			// Corrupt persisted tag: drop the idx so a fresh alloc can
+			// reuse it. The unused slot is harmless.
 			continue
 		}
-		idx := uint32(entry.AuxIndex)
-		action := uint32(entry.Action)
-		if action >= EndpointPluginBase {
-			if action >= EndpointProgMax {
-				// Out-of-range plugin action: skip recovery so the idx isn't
-				// claimed by a tag no live plugin can ever match.
-				continue
-			}
-			// endpoint PROG_ARRAY slot == action for plugin behaviors
-			owners[idx] = AuxOwnerPluginTag(MapTypeEndpoint, action)
-		} else {
-			owners[idx] = AuxOwnerBuiltin
+		switch kind {
+		case AuxOwnerKindBuiltin:
+			inMem[idx] = AuxOwnerBuiltin
+		case AuxOwnerKindPlugin:
+			inMem[idx] = AuxOwnerPluginTag(mt, slot)
+		}
+	}
+	if len(inMem) == 0 {
+		return m.refuseUnownedAux()
+	}
+	m.auxAlloc.RecoverWithOwners(inMem)
+	return nil
+}
+
+// refuseUnownedAux returns ErrAuxOwnersMissing when an entry of
+// sid_function_map refers to an aux index.
+func (m *MapOperations) refuseUnownedAux() error {
+	var key LpmKeyV6
+	var entry SidFunctionEntry
+	refs := 0
+	iter := m.objs.SidFunctionMap.Iterate()
+	for iter.Next(&key, &entry) {
+		if entry.AuxIndex != 0 {
+			refs++
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("failed to iterate SID function map for recovery: %w", err)
+		return fmt.Errorf("scan the SID function map for aux references: %w", err)
 	}
-
-	m.auxAlloc.RecoverWithOwners(owners)
-
-	// legacy -> v1 forward migration: write the recovered tags back into
-	// aux_owner_map so subsequent restarts take the persisted path.
-	// Best-effort: a transient failure here just means the next start
-	// re-runs the legacy reconstruction from sid_function_map.
-	if m.auxAlloc.ownerMap != nil {
-		for idx, tag := range owners {
-			_ = m.auxAlloc.ownerMap.Put(idx, tag)
-		}
+	if refs > 0 {
+		return fmt.Errorf("%w (%d entries)", ErrAuxOwnersMissing, refs)
 	}
 	return nil
 }
