@@ -697,10 +697,10 @@ func mustEnsure(t *testing.T, m *Manager, name string) VRF {
 type fakeL3mdevKeeper struct {
 	calls          int
 	need, optedOut []string
-	tables         map[string]uint32
+	tables         map[string][]uint32
 }
 
-func (k *fakeL3mdevKeeper) KeepL3mdevRule(need, optedOut []string, tables map[string]uint32) {
+func (k *fakeL3mdevKeeper) KeepL3mdevRule(need, optedOut []string, tables map[string][]uint32) {
 	k.calls++
 	k.need, k.optedOut, k.tables = need, optedOut, tables
 }
@@ -751,9 +751,9 @@ func TestManager_ReconcileKeepsTheL3mdevRule(t *testing.T) {
 	if k.calls != 1 {
 		t.Fatalf("keeper called %d times, want 1", k.calls)
 	}
-	wantTables := map[string]uint32{"dflt": 100, "eth1": 100, "on": 101, "eth2": 101, "off": 102, "eth3": 102}
+	wantTables := map[string][]uint32{"dflt": {100}, "eth1": {100}, "on": {101}, "eth2": {101}, "off": {102}, "eth3": {102}}
 	if !slices.Equal(k.need, []string{"dflt", "on", "onnoac"}) || !slices.Equal(k.optedOut, []string{"off"}) ||
-		!maps.Equal(k.tables, wantTables) {
+		!maps.EqualFunc(k.tables, wantTables, slices.Equal[[]uint32]) {
 		t.Errorf("keeper got need %v, opted out %v, tables %v; want [dflt on onnoac], [off], %v",
 			k.need, k.optedOut, k.tables, wantTables)
 	}
@@ -780,5 +780,56 @@ func TestManager_CreateDeviceKeepsTheL3mdevRuleSetting(t *testing.T) {
 	v, _ = m.Get("a")
 	if r := v.Device.L3mdevRule(); r == nil || !*r {
 		t.Errorf("enable_l3mdev_rule after a create with true = %v, want true", r)
+	}
+}
+
+// An interface with VLAN ACs in two VRFs carries both tables, so a rule on
+// that interface to either table is not taken for the other VRF's own.
+func TestManager_L3mdevRuleTablesOfASharedInterface(t *testing.T) {
+	m := NewManager()
+	k := &fakeL3mdevKeeper{}
+	m.SetL3mdevRuleKeeper(k)
+	for name, table := range map[string]uint32{"a": 100, "b": 200} {
+		mustEnsure(t, m, name)
+		if _, err := m.SetDevice(name, Device{TableID: table}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.AddAC("a", AC{Interface: "eth0", VLAN: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AddAC("b", AC{Interface: "eth0", VLAN: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(resolver(map[string]uint32{"eth0": 10}), &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := k.tables["eth0"]; len(got) != 2 || !slices.Contains(got, 100) || !slices.Contains(got, 200) {
+		t.Errorf("tables[eth0] = %v, want 100 and 200", got)
+	}
+}
+
+// KeepL3mdevRule between reconciles counts a VRF whose ACs the last
+// reconcile programmed and that has just got its kernel device.
+func TestManager_KeepL3mdevRuleAfterADeviceIsAdded(t *testing.T) {
+	m := NewManager()
+	k := &fakeL3mdevKeeper{}
+	m.SetL3mdevRuleKeeper(k)
+	mustEnsure(t, m, "a")
+	if _, err := m.AddAC("a", AC{Interface: "eth1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(resolver(map[string]uint32{"eth1": 11}), &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(k.need) != 0 {
+		t.Fatalf("need before the device = %v, want none", k.need)
+	}
+	if _, err := m.CreateDevice("a", Device{TableID: 100}, &fakeDeviceOps{}); err != nil {
+		t.Fatal(err)
+	}
+	m.KeepL3mdevRule()
+	if !slices.Equal(k.need, []string{"a"}) || !slices.Equal(k.tables["eth1"], []uint32{100}) {
+		t.Errorf("after the device: need %v, tables %v; want [a] and eth1 in 100", k.need, k.tables)
 	}
 }

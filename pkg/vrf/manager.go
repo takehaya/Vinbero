@@ -144,10 +144,13 @@ type VRF struct {
 type Manager struct {
 	mu           sync.RWMutex
 	l3mdevKeeper L3mdevRuleKeeper
-	byName       map[string]*VRF
-	byID         map[uint32]string
-	nextID       uint32
-	policy       Policy
+	// l3mdevMapping is the ingress mapping the last reconcile programmed,
+	// for KeepL3mdevRule between reconciles.
+	l3mdevMapping map[bpf.IngressACKey]uint32
+	byName        map[string]*VRF
+	byID          map[uint32]string
+	nextID        uint32
+	policy        Policy
 	// runtimeACs are the ACs added over the API that have resolved at least
 	// once (MarkRuntimeAC). Unlike config-declared ACs, one whose interface
 	// disappears is skipped by Reconcile, and they are what Save persists.
@@ -1283,11 +1286,12 @@ type Programmer interface {
 //   - optedOut are the VRFs with a kernel device and an AC that set it to
 //     false.
 //   - tables maps the AC interfaces and the device names of the VRFs with an
-//     AC (in need or optedOut) to their VRF's table.
+//     AC (in need or optedOut) to their VRFs' tables. An interface with VLAN
+//     ACs in several VRFs has each of their tables.
 //
 // *netresource.ResourceManager satisfies it.
 type L3mdevRuleKeeper interface {
-	KeepL3mdevRule(need, optedOut []string, tables map[string]uint32)
+	KeepL3mdevRule(need, optedOut []string, tables map[string][]uint32)
 }
 
 // SetL3mdevRuleKeeper sets what Reconcile hands the VRFs with ACs to. Without
@@ -1298,13 +1302,26 @@ func (m *Manager) SetL3mdevRuleKeeper(k L3mdevRuleKeeper) {
 	m.l3mdevKeeper = k
 }
 
+// KeepL3mdevRule hands the keeper the VRFs as they are now, with the ACs the
+// last reconcile programmed. Call it after a change that gives a VRF with
+// ACs a kernel device: such a change needs no ingress reconcile, but the
+// VRF now needs the l3mdev rule (or, opted out, its warning).
+func (m *Manager) KeepL3mdevRule() {
+	snaps, _ := m.reconcileSnapshot()
+	m.mu.RLock()
+	mapping := m.l3mdevMapping
+	m.mu.RUnlock()
+	m.keepL3mdevRule(snaps, mapping)
+}
+
 // keepL3mdevRule hands the keeper the VRFs with a kernel device, split as
 // L3mdevRuleKeeper says. An AC counts while it is in mapping (one whose
 // interface is gone does not).
 func (m *Manager) keepL3mdevRule(snaps []acSnapshot, mapping map[bpf.IngressACKey]uint32) {
-	m.mu.RLock()
+	m.mu.Lock()
 	k := m.l3mdevKeeper
-	m.mu.RUnlock()
+	m.l3mdevMapping = mapping
+	m.mu.Unlock()
 	if k == nil {
 		return
 	}
@@ -1313,7 +1330,7 @@ func (m *Manager) keepL3mdevRule(snaps []acSnapshot, mapping map[bpf.IngressACKe
 		live[id] = true
 	}
 	var need, optedOut []string
-	tables := map[string]uint32{}
+	tables := map[string][]uint32{}
 	for _, s := range snaps {
 		if !s.device {
 			continue
@@ -1331,12 +1348,19 @@ func (m *Manager) keepL3mdevRule(snaps []acSnapshot, mapping map[bpf.IngressACKe
 		if !live[s.id] {
 			continue
 		}
-		tables[s.name] = s.table
+		tables[s.name] = addTable(tables[s.name], s.table)
 		for _, ac := range s.acs {
-			tables[ac.Interface] = s.table
+			tables[ac.Interface] = addTable(tables[ac.Interface], s.table)
 		}
 	}
 	k.KeepL3mdevRule(need, optedOut, tables)
+}
+
+func addTable(tables []uint32, t uint32) []uint32 {
+	if slices.Contains(tables, t) {
+		return tables
+	}
+	return append(tables, t)
 }
 
 // Reconcile resolves every VRF's AC interface names to ifindexes and programs

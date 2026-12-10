@@ -213,7 +213,8 @@ func (s *VrfServer) reconcileOrRollback(undo func() error) error {
 // and allocates its vrf_id, so a device-created VRF is a full first-class
 // object from the start. The request is the kernel facet only: acs and vrf_id
 // are server-owned and must be unset. No ingress reconcile is needed (no AC
-// changed).
+// changed), but a VRF that had ACs before its device may now need the
+// l3mdev rule, so the keeper is told.
 func (s *VrfServer) VrfCreate(
 	_ context.Context,
 	req *connect.Request[v1.VrfCreateRequest],
@@ -232,6 +233,9 @@ func (s *VrfServer) VrfCreate(
 		if opErr != nil {
 			resp.Errors = append(resp.Errors, opErr)
 		}
+	}
+	if len(resp.Created) > 0 {
+		s.mgr.KeepL3mdevRule()
 	}
 	return connect.NewResponse(resp), nil
 }
