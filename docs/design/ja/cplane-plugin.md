@@ -446,7 +446,8 @@ source は group を作るのに使った path の source handle です。source
 host が path の identity (family、destination、peer、path id) から導く値で、
 input policy を持つ plugin への経路の event に載ります。同じ path なら更新、
 取り下げ、replay、instance をまたいで同じ値です。host は source を group の
-記録に残します。path の取り下げで group を消すのは plugin の宣言です。
+記録に残し、source が group の context で有効な間だけ group を残します
+(「source の取り下げ」の節)。
 
 entry は plugin ごとに 1 つの group にしか属しません。composition の headend の
 group も含めて、宣言の後の状態で検査します。1 つの宣言で 2 つの group を
@@ -516,6 +517,53 @@ replay の宣言をすべて受け取ると終わります。
 group の記録も捨てます。owner の出力を消す flush (登録の解除、scope の縮小)
 は、まだ適用していない宣言も捨てます。flush が成功すると、述べていない状態と
 宣言を断られた状態の表示も消えます。flush が失敗したときは、表示を残します。
+
+### source の取り下げ
+
+input policy を持つ plugin では、source を挙げた group を、host は各 source が
+その group の context で有効な間だけ残します。source が context C で有効とは、
+worker がその path を C で plugin に渡していて、demux が受けたまま worker が
+まだ渡していない event がその path を取り下げも C から外しもしていないことです。
+replay が始まると渡した記録は空になり、replay が渡し直します。demux が受けた
+event の記録は queue に入れる前に書くので、queue が捨てた event も数えます。
+この記録は、worker がその event を渡したときに消えます。replay が渡す同じ
+path の写しは event より古いことがあるので、写しでは消えません。replay が
+始まる前に受けた event の記録は、その replay の公開のときに消えます。
+
+demux が受けた event が path を取り下げるか context から外すと、その path を
+その context で挙げている group は消す対象になります。demux の goroutine は
+対象を記録するだけで、map には書きません。対象の group を消すのは、その event
+を運んだ配送が plugin から戻ったときです。戻り方は問いません。queue が event
+を捨てたときは、別の goroutine がすぐに消します。配送が遅れていても、demux が
+event を受けてから 5 秒たてば消します。配送が trap したときは、instance を
+再起動する前に消します。plugin がその配送の中で同じ key の group を有効な
+source で宣言し直していれば、その group は消しません。消すのに失敗した group
+は対象のまま残り、まだ適用していない宣言として数えます。失敗した削除は 1 秒
+から 15 秒まで間隔を倍にしながら再試行し、次の event の前にも再試行します。
+
+有効でない source を挙げた宣言は、適用せず、残さず、replay の中でもその key を
+宣言したことになりません。commit は成功します。source を有効でなくした event
+はこの後 plugin に届くので、plugin はそれを受け取ってから宣言し直せます。まだ
+適用していない宣言は、
+適用するときにもう一度同じ検査をします。headend の無い group (key の削除) と
+source を挙げない group は検査しません。
+
+replay を公開するときは、その replay が group の context で渡さなかった source
+を挙げる group を消します。plugin が宣言の完了を述べたかどうかは関係しません。
+demux が受けていない変化で source が取り下げられた group も、この検査で
+消えます。
+
+登録の更新で group を引き継ぐときは、前の instance の worker が止まった時点で
+消す対象をすべて消してから引き継ぎます。消せない group が残ると引き継がず、
+owner の出力を全部消します。新しい instance は、自分あてに demux が受けた
+event と引き継いだ group を照らし合わせ、source を取り下げられた group を
+すぐに消します。
+
+2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
+それを挙げる group を消し、error を 1 回 log に出します。記録する path が
+`max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が
+始まるまで有効な source はありません。composition の headend、source を挙げ
+ない group、local SID、広告は、この節の対象外です。
 
 ## ABI
 
