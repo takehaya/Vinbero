@@ -270,7 +270,8 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 		return err
 	}
 	s.mgr.VRF().TrySave()
-	updated.VRFID, updated.VRFSaved = v.ID, s.mgr.VRF().Saved(v.ID)
+	updated.VRFID = v.ID
+	updated = s.mgr.StampSaved(updated)
 	undoExporter, err := s.applyExporterBinding(updated, prev, existed)
 	if err != nil {
 		return err

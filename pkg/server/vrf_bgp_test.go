@@ -12,6 +12,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/cplane"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
@@ -1823,5 +1824,41 @@ func TestVrfBgpBind_UnsavedVRFIsNotRefused(t *testing.T) {
 	}
 	if b := exp.enabled["fresh"]; b.VRFID == 0 || b.VRFSaved {
 		t.Errorf("exporter got %+v, want the object's id, not saved", b)
+	}
+}
+
+// A binding named "global" (the global VRF, vrf_id 0) gets the same identity
+// when the runtime bind hands it to the exporter, from Get and List, and from
+// the binding registry after a restart: one function stamps VRFSaved.
+func TestVrfBgpBind_GlobalBindingKeepsItsIdentity(t *testing.T) {
+	mgr := vrfbgp.NewManager()
+	mgr.VRF().SetStore(&vrfStateRecorder{})
+	exp := &fakeVrfExporter{}
+	s := NewVrfBgpServer(mgr, exp, nil, nil, nil, nil)
+	resp, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
+		Bindings: []*v1.VrfBgpBinding{
+			{VrfName: "global", Rd: "65100:1", ExportRts: []string{"65000:1"}, DefaultLocator: "LOC1", Redistribute: []string{"static"}},
+		},
+	}))
+	if err != nil || len(resp.Msg.Bound) != 1 {
+		t.Fatalf("VrfBgpBind global: %v %+v", err, resp)
+	}
+	identity := func(b vrfbgp.Binding) sidhold.Identity {
+		return sidhold.VRF(sidhold.VRFRef{Name: b.VRFName, ID: b.VRFID, Saved: b.VRFSaved}, 8)
+	}
+	want := sidhold.VRF(sidhold.VRFRef{Name: "global", ID: 0, Saved: true}, 8)
+	got, _ := mgr.Get("global")
+	if id := identity(exp.enabled["global"]); id != want {
+		t.Errorf("exporter got %q, want %q", id, want)
+	}
+	if id, l := identity(got), mgr.List(); id != want || len(l) != 1 || identity(l[0]) != want {
+		t.Errorf("Get %q, List %+v, want %q", id, l, want)
+	}
+	restarted := vrfbgp.NewManager()
+	if err := restarted.Restore(mgr.List()); err != nil {
+		t.Fatal(err)
+	}
+	if l := restarted.List(); len(l) != 1 || identity(l[0]) != want {
+		t.Errorf("after a restart: %+v, want %q", l, want)
 	}
 }

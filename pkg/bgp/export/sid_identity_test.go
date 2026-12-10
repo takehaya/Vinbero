@@ -8,8 +8,8 @@ import (
 
 // Each service SID is installed for its VRF object and behavior, so the
 // address of one VRF's SID can be told from another VRF's, including a VRF
-// made again under the same name (another vrf_id); a VRF whose id is not on
-// disk, or a binding naming no object, installs as Unknown.
+// made again under the same name (another vrf_id); a binding not stamped as
+// on disk, whatever its id, installs as Unknown.
 func TestServiceSIDsInstallForTheirVRF(t *testing.T) {
 	for _, tc := range []struct {
 		id    uint32

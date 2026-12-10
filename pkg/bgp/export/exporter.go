@@ -43,9 +43,9 @@ const (
 )
 
 // bindingVRF names the VRF object b is for: b.VRFID, which the binding
-// registry sets when it ensures the object, and b.VRFSaved. A binding whose
-// id is not on disk (or that names no object, id 0) makes its SIDs' identity
-// sidhold.Unknown.
+// registry sets when it ensures the object, and b.VRFSaved
+// (vrfbgp.Manager.StampSaved). A binding not stamped as on disk makes its
+// SIDs' identity sidhold.Unknown.
 func bindingVRF(b vrfbgp.Binding) sidhold.VRFRef {
 	return sidhold.VRFRef{Name: b.VRFName, ID: b.VRFID, Saved: b.VRFSaved}
 }

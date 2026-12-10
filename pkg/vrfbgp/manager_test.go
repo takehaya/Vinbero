@@ -749,3 +749,25 @@ func (s *vrfStore) StageVRFState(vrf.State) func() error {
 }
 
 func (s *vrfStore) Synced() func() error { return func() error { return nil } }
+
+// The global VRF's id 0 is on disk like any saved id: a binding named
+// "global" is VRFSaved from Bind, from Get and List, and after a restart.
+func TestManager_GlobalBindingIsSaved(t *testing.T) {
+	m := NewManager()
+	m.VRF().SetStore(&vrfStore{})
+	b := Binding{VRFName: "global", ExportRTs: []string{"65000:100"}, DefaultLocator: "LOC1"}
+	if err := m.Bind(b); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := m.Get("global")
+	if l := m.List(); got.VRFID != 0 || !got.VRFSaved || len(l) != 1 || l[0].VRFID != 0 || !l[0].VRFSaved {
+		t.Fatalf("Get %+v, List %+v: want vrf_id 0, saved", got, l)
+	}
+	restarted := NewManager()
+	if err := restarted.Restore([]Binding{b}); err != nil {
+		t.Fatal(err)
+	}
+	if again := restarted.List(); len(again) != 1 || again[0].VRFID != 0 || !again[0].VRFSaved {
+		t.Errorf("after a restart: %+v", again)
+	}
+}

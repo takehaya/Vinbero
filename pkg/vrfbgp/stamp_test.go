@@ -1,0 +1,75 @@
+package vrfbgp
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestVRFSavedHasOneStampingSite keeps StampSaved the only production code
+// that sets Binding.VRFSaved: an assignment to the field, a composite literal
+// naming it, or its address taken anywhere else fails the test. Two places
+// computing the same fact can disagree (a binding named "global" once got
+// one identity at runtime and another after a restart).
+func TestVRFSavedHasOneStampingSite(t *testing.T) {
+	const field = "VRFSaved"
+	fset := token.NewFileSet()
+	checked, stamps := 0, 0
+	for _, root := range []string{"../../pkg", "../../cmd", "../../sdk/go"} {
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return err
+			}
+			f, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				return err
+			}
+			checked++
+			for _, decl := range f.Decls {
+				inStamp := false
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "StampSaved" && f.Name.Name == "vrfbgp" {
+					inStamp = true
+				}
+				ast.Inspect(decl, func(n ast.Node) bool {
+					var at ast.Node
+					switch n := n.(type) {
+					case *ast.AssignStmt:
+						for _, l := range n.Lhs {
+							if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == field {
+								at = sel
+							}
+						}
+					case *ast.KeyValueExpr:
+						if k, ok := n.Key.(*ast.Ident); ok && k.Name == field {
+							at = k
+						}
+					case *ast.UnaryExpr:
+						if sel, ok := n.X.(*ast.SelectorExpr); ok && n.Op == token.AND && sel.Sel.Name == field {
+							at = sel
+						}
+					}
+					if at == nil {
+						return true
+					}
+					if inStamp {
+						stamps++
+					} else {
+						t.Errorf("%s: sets %s outside vrfbgp.StampSaved", fset.Position(at.Pos()), field)
+					}
+					return true
+				})
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if checked < 100 || stamps != 1 {
+		t.Fatalf("checked %d files, found %d writes in StampSaved: the walk is not reaching the source tree", checked, stamps)
+	}
+}
