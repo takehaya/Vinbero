@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -8,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // TestProductionSIDInstallsNameTheirIdentity keeps every production install
@@ -61,5 +64,19 @@ func TestProductionSIDInstallsNameTheirIdentity(t *testing.T) {
 	}
 	if checked < 100 {
 		t.Fatalf("checked only %d files: the walk is not reaching the source tree", checked)
+	}
+}
+
+// The identity-taking creates refuse an empty identity before touching any
+// map, so no install path can pass one unnoticed (an aliased import of
+// sidhold, a zero-valued variable).
+func TestCreateSidFunctionAsRefusesNoIdentity(t *testing.T) {
+	var m MapOperations
+	entry := &SidFunctionEntry{Action: 1, AuxIndex: 1}
+	if err := m.CreateSidFunctionAs("fd00::1/128", entry, nil, OwnerRPC, sidhold.Anonymous); !errors.Is(err, ErrNoSIDIdentity) {
+		t.Errorf("CreateSidFunctionAs with no identity: %v, want ErrNoSIDIdentity", err)
+	}
+	if err := m.CreateSidFunctionWithAuxIndexAs("fd00::1/128", entry, "plugin", OwnerRPC, sidhold.Anonymous); !errors.Is(err, ErrNoSIDIdentity) {
+		t.Errorf("CreateSidFunctionWithAuxIndexAs with no identity: %v, want ErrNoSIDIdentity", err)
 	}
 }

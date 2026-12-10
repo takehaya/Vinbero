@@ -1294,18 +1294,30 @@ func (m *MapOperations) allocAndPutBuiltinAux(entry *SidFunctionEntry, aux *SidA
 	return nil
 }
 
+// ErrNoSIDIdentity rejects an identity-taking install given no identity.
+var ErrNoSIDIdentity = errors.New("a SID install must name what it is installed for")
+
 // CreateSidFunction is CreateSidFunctionAs for an install that names no
-// identity (sidhold.Anonymous). Production callers name theirs.
+// identity (sidhold.Anonymous), kept for tests. Production callers name
+// theirs.
 func (m *MapOperations) CreateSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag) error {
-	return m.CreateSidFunctionAs(triggerPrefix, entry, aux, owner, sidhold.Anonymous)
+	return m.createSidFunction(triggerPrefix, entry, aux, owner, sidhold.Anonymous)
 }
 
 // CreateSidFunctionAs adds a SID function entry and optional aux data.
 // owner is persisted to sid_function_owner_map so cross-owner mutation
 // is rejected (see ErrEntryOwnerMismatch). An empty owner is rejected
 // up front (see ErrEmptyOwner). id names what the SID is installed for
-// (package sidhold); owner only says which kind of producer wrote it.
+// (package sidhold); owner only says which kind of producer wrote it. An
+// empty id is rejected (ErrNoSIDIdentity).
 func (m *MapOperations) CreateSidFunctionAs(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag, id sidhold.Identity) error {
+	if id == sidhold.Anonymous {
+		return ErrNoSIDIdentity
+	}
+	return m.createSidFunction(triggerPrefix, entry, aux, owner, id)
+}
+
+func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag, id sidhold.Identity) error {
 	key, err := buildLpmKeyV6(triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
@@ -1414,15 +1426,23 @@ func (m *MapOperations) releaseSupersededBuiltinAux(oldIdx, newIdx uint16) {
 // AuxOwnerPluginTag(mapType, slot)); mismatch returns ErrOwnerMismatch.
 // entryOwner is the OwnerTag persisted to sid_function_owner_map so the
 // entry itself participates in the same ownership scheme as builtin SIDs.
-// It installs under sidhold.Anonymous; production callers use
-// CreateSidFunctionWithAuxIndexAs.
+// It installs under sidhold.Anonymous and is kept for tests; production
+// callers use CreateSidFunctionWithAuxIndexAs.
 func (m *MapOperations) CreateSidFunctionWithAuxIndex(triggerPrefix string, entry *SidFunctionEntry, expectedAuxOwner string, entryOwner OwnerTag) error {
-	return m.CreateSidFunctionWithAuxIndexAs(triggerPrefix, entry, expectedAuxOwner, entryOwner, sidhold.Anonymous)
+	return m.createSidFunctionWithAuxIndex(triggerPrefix, entry, expectedAuxOwner, entryOwner, sidhold.Anonymous)
 }
 
 // CreateSidFunctionWithAuxIndexAs is CreateSidFunctionWithAuxIndex for an
-// install made for id (see CreateSidFunctionAs).
+// install made for id (see CreateSidFunctionAs). An empty id is rejected
+// (ErrNoSIDIdentity).
 func (m *MapOperations) CreateSidFunctionWithAuxIndexAs(triggerPrefix string, entry *SidFunctionEntry, expectedAuxOwner string, entryOwner OwnerTag, id sidhold.Identity) error {
+	if id == sidhold.Anonymous {
+		return ErrNoSIDIdentity
+	}
+	return m.createSidFunctionWithAuxIndex(triggerPrefix, entry, expectedAuxOwner, entryOwner, id)
+}
+
+func (m *MapOperations) createSidFunctionWithAuxIndex(triggerPrefix string, entry *SidFunctionEntry, expectedAuxOwner string, entryOwner OwnerTag, id sidhold.Identity) error {
 	if entry.AuxIndex == 0 {
 		return fmt.Errorf("aux_index must be non-zero")
 	}

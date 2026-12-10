@@ -33,14 +33,16 @@ var interfaceName = func(idx uint32) (string, bool) {
 }
 
 // operatorIdentity is the identity a SidFunctionCreate request installs its
-// SID for: a digest of the request as sent, without the fields that choose
-// the address (trigger_prefix, locator_ref) and with the devices named by
-// ifindex (oif, iface_in) named by their device name instead, so that a
+// SID for: a digest of the request's field values, without the fields that
+// choose the address (trigger_prefix, locator_ref) and with the devices named
+// by ifindex (oif, iface_in) named by their device name instead, so that a
 // device made again under the same name, or a VRF named by vrf_name, does not
-// change it. The same request made again, at the same or another address and
-// after a restart, is the same identity; one that differs in any other field,
-// or spells the same SID differently (a default left out or written, JSON
-// instead of raw aux bytes), is another.
+// change it. An ifindex that no device has (End.DX2 and the proxies accept
+// one) has no name and stays a number. The same request made again, at the
+// same or another address and after a restart, is the same identity; one
+// that differs in any other field value is another. A field without presence
+// at its default counts as not sent; an optional field written as its default
+// differs from one left out, and JSON aux differs from the same raw bytes.
 //
 // The digest is taken over canonicalMessage, not over the protobuf wire
 // encoding, whose byte form the protobuf library does not promise to keep.
