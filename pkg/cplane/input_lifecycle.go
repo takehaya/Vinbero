@@ -36,7 +36,18 @@ func (p *PluginOps) beginInputReplay() {
 	p.latestComposition = nil
 	p.startGroupEpochLocked()
 }
+
+// finishInputReplay makes the input ready when a replay is published, and
+// removes the groups naming a source the replay did not show.
 func (p *PluginOps) finishInputReplay() error {
+	if err := p.markInputReady(); err != nil {
+		return err
+	}
+	p.removeUnshownSources()
+	return nil
+}
+
+func (p *PluginOps) markInputReady() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.strictInputs {
