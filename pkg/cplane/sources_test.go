@@ -454,12 +454,7 @@ func TestSourcesPendingGroupRecheckedAtApply(t *testing.T) {
 	if err := completeGroups(p, withSources(grp("b", [2]byte{2, 6}), h2)); err != nil {
 		t.Fatalf("a commit naming a withdrawn source was refused: %v", err)
 	}
-	if err := p.finishInputReplay(); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Publish(); err != nil {
-		t.Fatal(err)
-	}
+	publishReplay(t, p)
 	// "a" stays as it was: its new declaration is dropped at apply, after
 	// confirming the key. "b" is removed by the complete declaration.
 	wantOwned(t, p, f, "10.0.0.1/32/1")
