@@ -249,6 +249,12 @@ type plugin struct {
 	// plugin that is dropping events is by definition slow, so a replay
 	// per drop would pile up without bound.
 	snapshotting bool
+	// registering is set while the registration that installed this
+	// instance has yet to take over its predecessor's groups or prune its
+	// outputs: a snapshot then would publish into a store that is about to
+	// be replaced, so none starts. The registration replay follows. Guarded
+	// by Manager.mu.
+	registering bool
 	// pendingSnapshots covers restart/registration and the handoff to an
 	// asynchronous replay before its goroutine sets snapshotting.
 	// Guarded by Manager.mu.
@@ -785,6 +791,7 @@ func (m *Manager) installPluginGeneration(
 	preserveInput = sameInputAuthority(old, reg) && bytes.Equal(old.reg.Config, reg.Config)
 	// Reserve registration replay before the new generation becomes observable.
 	p.pendingSnapshots++
+	p.registering = true
 	// So is the name's refusal record, so that no read of the plugin's
 	// stats sees this generation without a refusal its predecessor shows.
 	m.shareRefusalLocked(reg.Name, p.ops)
@@ -866,7 +873,9 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	old, existed, wasInactive, preserveInput, inst := m.installPluginGeneration(reg, p, cancel)
 	defer func() {
 		m.mu.Lock()
-		p.pendingSnapshots--
+		// An exit before the takeover, a panic included, leaves no
+		// instance that never snapshots again.
+		p.pendingSnapshots, p.registering = p.pendingSnapshots-1, false
 		m.mu.Unlock()
 	}()
 
@@ -923,6 +932,9 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		}
 	}
 
+	m.mu.Lock()
+	p.registering = false
+	m.mu.Unlock()
 	if m.snapshots != nil {
 		m.snapshot(p)
 	} else {
@@ -1685,7 +1697,7 @@ const (
 // not run on the BGP watch goroutine.
 func (m *Manager) snapshot(p *plugin) {
 	m.mu.Lock()
-	if current := m.plugins[p.name]; current != p || p.dead {
+	if current := m.plugins[p.name]; current != p || p.dead || p.registering {
 		m.mu.Unlock()
 		return
 	}
