@@ -141,6 +141,13 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 		res.DNS = ipamRes.DNS
 	}
 	if err != nil {
+		var noVeth vethNotCreatedError
+		if errors.As(err, &noVeth) {
+			if terr := p.releaseUnusedAttachment(ctx, store, a, u); terr != nil {
+				return nil, fmt.Errorf("%w (cleanup: %v)", err, terr)
+			}
+			return nil, err
+		}
 		withoutDaemon, terr := p.teardown(ctx, daemon, store, a, u)
 		if withoutDaemon {
 			op.withoutDaemon()
@@ -152,6 +159,16 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 	}
 	store.reachable(wiring)
 	return res, nil
+}
+
+// releaseUnusedAttachment releases the IPAM lease and removes the store record
+// when CreateVeth failed without leaving a newly created veth, avoiding
+// teardown or deletion of an unrelated host interface.
+func (p *Plugin) releaseUnusedAttachment(ctx context.Context, store *Store, a Attachment, u undo) error {
+	if err := p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner); err != nil {
+		return err
+	}
+	return store.Delete(a.ContainerID, a.IfName)
 }
 
 func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *NetConf, args *skel.CmdArgs, a *Attachment, tmpIf string, routes []netip.Prefix) (*current.Result, error) {

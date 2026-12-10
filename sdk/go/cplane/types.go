@@ -49,6 +49,11 @@ type Route struct {
 	LargeCommunities    []LargeCommunity
 	OpaqueNLRI          []byte
 	OpaqueRouteKey      []byte
+	// SourceHandle names this path for a group built from it
+	// (GroupReplace.Sources). The host derives it from the path's identity,
+	// so an update and its withdrawal carry the same one, in every replay
+	// and instance. Set only under an input policy.
+	SourceHandle uint64
 }
 
 // PrefixSIDSubSubTLV carries one custom SRv6 Information Sub-Sub-TLV
@@ -181,6 +186,8 @@ const (
 	Advertise      Kind = 3
 	LocalSIDs      Kind = 4
 	CompositionSet Kind = 5
+	// Groups declares headends per group: see Client.ApplyGroups.
+	Groups Kind = 6
 )
 
 // HeadendEntry is one headend declaration. VRF names the VRF the entry

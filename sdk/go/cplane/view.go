@@ -1,6 +1,9 @@
 package cplane
 
-import "net/netip"
+import (
+	"net/netip"
+	"sort"
+)
 
 // PathKey identifies an input path. It is not a forwarding key: paths with
 // different RDs, peers or ADD-PATH IDs can still compete for the same headend.
@@ -29,9 +32,12 @@ func (r Route) Key() (PathKey, bool) {
 
 // RouteView maintains accepted BGP prefix routes and a pending-apply flag.
 // It does not select a winning path. Use one view for the BGP source, update it
-// with every delivered event (including rejected routes), and call Applied only
-// after a successful synchronous declaration. A failed declaration stays pending
-// so a later tick can retry, without needing another route update.
+// with every delivered event (including rejected routes). For a whole-set
+// declaration, call Applied only after it succeeded: a failed declaration stays
+// pending so a later tick can retry, without needing another route update. With
+// TrackPrefixes and groups, take ChangedPrefixes and call Applied before
+// declaring; the host repairs a groups declaration it did not take by replaying
+// the input, so nothing is kept for a retry.
 //
 // The zero value is ready for live events. A BGP replay suspends Pending across
 // batches and ticks until its end marker; other sources do not reset this view.
@@ -41,11 +47,20 @@ func (r Route) Key() (PathKey, bool) {
 type RouteView struct {
 	// Accept filters advertisements, never withdrawals. Rejected updates remove
 	// the previous version of that path, if any. Nil accepts all prefix routes.
-	Accept    func(Route) bool
-	paths     map[PathKey]Route
-	byBGPKey  map[BGPPathKey]PathKey
-	replaying bool
-	dirty     bool
+	Accept func(Route) bool
+	// TrackPrefixes keeps the paths indexed by prefix and the set of
+	// prefixes whose paths changed since the last Applied, for a plugin
+	// that declares per prefix (ChangedPrefixes, RangePrefix). A BGP replay
+	// starts the set empty and the prefixes the replay delivers enter it,
+	// so at the replay's end it names every prefix the view holds. Set
+	// TrackPrefixes before the first event.
+	TrackPrefixes bool
+	paths         map[PathKey]Route
+	byBGPKey      map[BGPPathKey]PathKey
+	byPrefix      map[string]map[PathKey]struct{}
+	changed       map[string]struct{}
+	replaying     bool
+	dirty         bool
 }
 
 func (v *RouteView) Update(events []Event) {
@@ -53,7 +68,7 @@ func (v *RouteView) Update(events []Event) {
 		switch ev.Kind {
 		case EventStartOfReplay:
 			if ev.ReplaySource == BGPSource {
-				v.paths, v.byBGPKey = nil, nil
+				v.paths, v.byBGPKey, v.byPrefix, v.changed = nil, nil, nil, nil
 				v.replaying, v.dirty = true, true
 			}
 		case EventEndOfReplay:
@@ -86,6 +101,7 @@ func (v *RouteView) route(route Route) {
 		v.unindex(key, old)
 	}
 	v.paths[key] = route
+	v.indexPrefix(key)
 	if bgpKey, ok := route.BGPKey(); ok {
 		if v.byBGPKey == nil {
 			v.byBGPKey = make(map[BGPPathKey]PathKey)
@@ -119,13 +135,81 @@ func (v *RouteView) unindex(key PathKey, route Route) {
 	if bgpKey, ok := route.BGPKey(); ok && v.byBGPKey[bgpKey] == key {
 		delete(v.byBGPKey, bgpKey)
 	}
+	if !v.TrackPrefixes {
+		return
+	}
+	v.markChanged(key.Prefix)
+	if set := v.byPrefix[key.Prefix]; set != nil {
+		delete(set, key)
+		if len(set) == 0 {
+			delete(v.byPrefix, key.Prefix)
+		}
+	}
 }
 
-func (v *RouteView) Pending() bool   { return v.dirty && !v.replaying }
+func (v *RouteView) indexPrefix(key PathKey) {
+	if !v.TrackPrefixes {
+		return
+	}
+	v.markChanged(key.Prefix)
+	if v.byPrefix == nil {
+		v.byPrefix = make(map[string]map[PathKey]struct{})
+	}
+	set := v.byPrefix[key.Prefix]
+	if set == nil {
+		set = make(map[PathKey]struct{}, 1)
+		v.byPrefix[key.Prefix] = set
+	}
+	set[key] = struct{}{}
+}
+
+func (v *RouteView) markChanged(prefix string) {
+	if v.changed == nil {
+		v.changed = make(map[string]struct{})
+	}
+	v.changed[prefix] = struct{}{}
+}
+
+// ChangedPrefixes is, with TrackPrefixes, the prefixes whose paths changed
+// since the last Applied, sorted. A prefix whose last path went is in it
+// too.
+func (v *RouteView) ChangedPrefixes() []string {
+	prefixes := make([]string, 0, len(v.changed))
+	for prefix := range v.changed {
+		prefixes = append(prefixes, prefix)
+	}
+	sort.Strings(prefixes)
+	return prefixes
+}
+
+// RangePrefix visits, with TrackPrefixes, the paths of one prefix in
+// unspecified order.
+func (v *RouteView) RangePrefix(prefix string, visit func(PathKey, Route)) {
+	for key := range v.byPrefix[prefix] {
+		visit(key, v.paths[key])
+	}
+}
+
+// Pending reports whether there is something to declare: with
+// TrackPrefixes, a changed prefix; otherwise a change since Applied. Never
+// during a replay.
+func (v *RouteView) Pending() bool {
+	if v.replaying {
+		return false
+	}
+	if v.TrackPrefixes {
+		return len(v.changed) > 0
+	}
+	return v.dirty
+}
 func (v *RouteView) Replaying() bool { return v.replaying }
+
+// Applied records that everything pending was declared: it clears Pending
+// and, with TrackPrefixes, the changed prefixes. It does nothing during a
+// replay.
 func (v *RouteView) Applied() {
 	if !v.replaying {
-		v.dirty = false
+		v.dirty, v.changed = false, nil
 	}
 }
 

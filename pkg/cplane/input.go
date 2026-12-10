@@ -95,10 +95,26 @@ func familySubscribed(families []bgp.Family, parsed bgp.Family) bool {
 	return false
 }
 
+// checkDeliveredFamilies refuses a BGP family the daemon never hands to a
+// plugin. It negotiates IPv4 unicast with peers but passes none of its
+// routes to a plugin, live or in a replay; a plugin subscribed to it would
+// wait for routes that never come, and its replays would fail.
+func checkDeliveredFamilies(families ...bgp.Family) error {
+	for _, f := range families {
+		if f == bgp.FamilyIPv4Unicast {
+			return fmt.Errorf("BGP family %s is not delivered to plugins: the daemon negotiates it with peers but passes none of its routes to a plugin", f)
+		}
+	}
+	return nil
+}
+
 func validateInputGrantFamily(ctxName, f string, g *v1.CplaneInputGrant, families []bgp.Family) error {
 	parsed, e := bgp.ParseFamily(f)
 	if e != nil {
 		return e
+	}
+	if e := checkDeliveredFamilies(parsed); e != nil {
+		return fmt.Errorf("input %q: %w", ctxName, e)
 	}
 	if !familySubscribed(families, parsed) {
 		return fmt.Errorf("input %q: family %s outside subscription", ctxName, f)

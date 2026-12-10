@@ -27,6 +27,9 @@ type fakeHeadendOps struct {
 	failOn  string   // prefix whose create fails
 	failDel string   // prefix whose delete fails
 	listErr error
+	// beforeCreate, when set, runs before each v4 write, outside mu: what
+	// else happens while an apply is in progress.
+	beforeCreate func(prefix string)
 }
 
 // maskKey is what the real map does to a prefix before it becomes a key.
@@ -108,6 +111,9 @@ func (f *fakeHeadendOps) GetHeadendV6Owner(rawPrefix string) (bpf.OwnerTag, bool
 
 func (f *fakeHeadendOps) CreateHeadendV4(rawPrefix string, e *bpf.HeadendEntry, owner bpf.OwnerTag) error {
 	p := maskKey(rawPrefix)
+	if f.beforeCreate != nil {
+		f.beforeCreate(p)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if p == f.failOn {

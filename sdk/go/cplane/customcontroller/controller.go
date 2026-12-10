@@ -28,7 +28,14 @@ type Controller struct {
 	// holds them back after a refused declaration until the next replay ends.
 	composition, inputWait bool
 	revision               uint64
+
+	// restating is set while the call that ends a replay runs: its groups
+	// declaration restates every prefix. See declareGroups.
+	restating bool
 }
+
+// maxGroupsPerDeclaration is how many groups one commit carries.
+const maxGroupsPerDeclaration = 1024
 
 // New decodes the JSON configuration, completes it from the registration's
 // grants and starts the controller. Native and WASM adapters both call it.
@@ -120,13 +127,19 @@ func newController(config Config, client *cplane.Client, log func(cplane.LogLeve
 	if noHeadend {
 		log(cplane.LogInfo, "headend unavailable; running without headend writes")
 	}
+	if config.HeadendGroups && !composition {
+		return nil, fmt.Errorf("routing.headend_groups needs an input policy")
+	}
 	c.routes.Accept = c.acceptsRoute
+	c.routes.TrackPrefixes = config.HeadendGroups
 	c.reconcile()
 	return c, nil
 }
 
 // Tick retries declarations, including a local SID whose notification was lost.
-func (c *Controller) Tick(int64) { c.reconcile() }
+func (c *Controller) Tick(int64) {
+	c.reconcile()
+}
 
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 	c.routes.Update(events)
@@ -144,6 +157,7 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 		}
 	}
 	c.reconcile()
+	c.restating = false
 	return nil
 }
 
@@ -152,6 +166,7 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 // so each replay declares them again, also after a refusal.
 func (c *Controller) endOfReplay() {
 	c.inputWait = false
+	c.restating = true
 	if !c.composition || !c.config.allocates() || c.localSIDPending {
 		return
 	}
@@ -258,19 +273,25 @@ func (c *Controller) reconcile() {
 			c.log(cplane.LogWarn, err.Error())
 		}
 	}
-	if c.routes.Pending() && !c.headendUnavailable && !c.inputWait {
+	// With groups the end of a replay declares even when no prefix is
+	// left: that declaration states the replay's declaration complete.
+	if (c.routes.Pending() || c.restating) && !c.headendUnavailable && !c.inputWait {
 		c.declareHeadends()
 	}
 }
 
-// declareHeadends declares the whole headend set. Without a policy a refused
+// declareHeadends declares the whole headend set, or with HeadendGroups the
+// groups of the prefixes that changed. Without a policy a refused
 // begin means no headend writes and other failures retry on events and ticks.
 // Under a policy the host refuses a begin only while the input is incomplete,
 // which a replay clears; other failures are reported and declared again on the
 // next route change, and the host retries a composition it could not apply.
 func (c *Controller) declareHeadends() {
 	var err error
-	if c.composition {
+	if c.config.HeadendGroups {
+		c.declareGroups()
+		return
+	} else if c.composition {
 		c.revision++
 		err = c.client.ApplyComposition(cplane.Composition{Revision: c.revision, Headends: c.forwarding()})
 	} else {
@@ -292,6 +313,113 @@ func (c *Controller) declareHeadends() {
 		}
 		c.log(cplane.LogWarn, err.Error())
 	}
+}
+
+// declareGroups declares one group per changed prefix, in commits of at
+// most maxGroupsPerDeclaration groups, and keeps no record of what the
+// host took. A route change declares the prefixes that call touched, an
+// empty group for a prefix left without a usable path, which removes its
+// entry. During a replay nothing is declared; the call that ends it
+// declares every prefix that has an entry and, with its last commit, states
+// the declaration complete, so the host removes the groups it did not name.
+//
+// The plugin never declares again what the host did not take. The host
+// keeps and retries a group of a commit it accepted but cannot apply yet.
+// When it takes nothing of a commit (its limits, a failure), it replays the
+// input after a delay, and the declaration at the end of that replay is the
+// repair; until then it removes nothing for not having been declared. So a
+// commit that fails is logged and ends this call's declaration. A refused
+// begin waits for the end of the next replay, as the composition does. A
+// group the client refuses as malformed is reported and left out, the rest
+// are declared, and the declaration is not stated complete: the host keeps
+// the group that prefix had.
+func (c *Controller) declareGroups() {
+	prefixes := c.routes.ChangedPrefixes()
+	c.routes.Applied()
+	groups := make([]cplane.GroupReplace, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		g := c.group(prefix)
+		if c.restating && len(g.Headends) == 0 {
+			continue
+		}
+		groups = append(groups, g)
+	}
+	whole := true
+	for {
+		batch := groups[:min(len(groups), maxGroupsPerDeclaration)]
+		groups = groups[len(batch):]
+		last := len(groups) == 0
+		taken, dropped := c.declareBatch(batch, c.restating && whole && last)
+		if !taken {
+			return
+		}
+		whole = whole && !dropped
+		if last {
+			break
+		}
+	}
+	c.log(cplane.LogInfo, "declared headend")
+}
+
+// declareBatch declares one commit's groups, stating the declaration
+// complete if complete is set, and reports whether the host took it and
+// whether a malformed group was left out, which withdraws the statement.
+func (c *Controller) declareBatch(batch []cplane.GroupReplace, complete bool) (taken, dropped bool) {
+	for {
+		if len(batch) == 0 && !complete {
+			return true, dropped
+		}
+		apply := c.client.ApplyGroups
+		if complete {
+			apply = c.client.CompleteGroups
+		}
+		err := apply(batch)
+		var malformed *cplane.GroupError
+		switch {
+		case err == nil:
+			return true, dropped
+		case errors.Is(err, cplane.ErrBeginRefused):
+			c.inputWait = true
+			c.log(cplane.LogInfo, "input not ready; declaring headends again after the next replay")
+			return false, dropped
+		case errors.As(err, &malformed):
+			c.log(cplane.LogError, err.Error())
+			rest := slices.DeleteFunc(slices.Clone(batch), func(g cplane.GroupReplace) bool { return g.Key == malformed.Key })
+			if len(rest) == len(batch) {
+				return false, true
+			}
+			batch, dropped, complete = rest, true, false
+		default:
+			c.log(cplane.LogWarn, fmt.Sprintf("%v; the host replays the input and the groups are declared again then", err))
+			return false, dropped
+		}
+	}
+}
+
+// group is one prefix's group: the entry for the path forwarding() would
+// choose for it, built from that path only.
+func (c *Controller) group(prefix string) cplane.GroupReplace {
+	g := cplane.GroupReplace{Key: prefix}
+	var bestKey cplane.PathKey
+	var best *cplane.Route
+	c.routes.RangePrefix(prefix, func(key cplane.PathKey, route cplane.Route) {
+		if best == nil || lessPath(key, bestKey) {
+			bestKey, best = key, &route
+		}
+	})
+	if best == nil {
+		return g
+	}
+	seg, ok := c.resolveSegment(prefix, *best)
+	if !ok {
+		return g
+	}
+	if len(best.Contexts) > 0 {
+		g.Context = best.Contexts[0]
+	}
+	g.Sources = []uint64{best.SourceHandle}
+	g.Headends = []cplane.HeadendEntry{{TriggerPrefix: prefix, Segments: []string{seg}, SrcAddr: c.config.HeadendSource, VRF: c.config.HeadendVRF}}
+	return g
 }
 
 func (c *Controller) headendEntries() []cplane.HeadendEntry {

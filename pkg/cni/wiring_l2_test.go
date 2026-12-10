@@ -92,6 +92,7 @@ func TestAddL2Minimal(t *testing.T) {
 // Rollback at each ADD step undoes in reverse, including the bridge membership.
 func TestAddL2RollbackEachStep(t *testing.T) {
 	for _, step := range []string{
+		"veth ",
 		"harden br-l2",
 		"rpc bridge-member-add",
 		"rpc ac-add",

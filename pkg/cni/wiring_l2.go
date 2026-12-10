@@ -17,7 +17,7 @@ import (
 // (vrf 0) or forwarded before the bridge domain owns it.
 func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf *NetConf, args *skel.CmdArgs, a *Attachment, tmpIf string) (*current.Result, error) {
 	if err := store.withNodeLock(func() error { return p.provisionBridgeDomain(ctx, daemon, conf) }); err != nil {
-		return nil, err
+		return nil, vethNotCreatedError{err}
 	}
 
 	veth, err := p.Net.CreateVeth(args.Netns, args.IfName, a.HostVeth, tmpIf, conf.MTU)

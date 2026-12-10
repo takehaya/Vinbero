@@ -130,7 +130,7 @@ ADD / DEL / CHECK は、その attachment (container ID と interface 名) の l
 
 複数の attachment が共有するものだけは、`dataDir` の lock (`dataDir/.node.lock`) を短く持って 1 つずつ行います。
 
-- VRF と binding の確認と作成 (`VrfShow` と `VrfCreate`、`VrfBgpList` と `VrfBgpBind`)。同じ VRF の最初の pod が同時に来ても、bind するのは 1 つで、残りは既存の binding を確かめます (`VrfBgpBind` は既存の binding を置き換えるためです)
+- VRF と binding の確認と作成 (`VrfShow` と `VrfCreate`、`VrfBgpList` と `VrfBgpBind`)。`VrfShow` には `skip_member_check` を付け、vinberod に host の interface をすべて読ませません ([vrf.md](vrf.md))。同じ VRF の最初の pod が同時に来ても、bind するのは 1 つで、残りは既存の binding を確かめます (`VrfBgpBind` は既存の binding を置き換えるためです)
 - L2 mode の bridge domain の確認、binding、bridge の hardening
 - 停止の印 (`.daemon-unreachable`) と掃除の印 (`.swept`) の読み書き
 

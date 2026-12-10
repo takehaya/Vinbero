@@ -539,3 +539,30 @@ func TestInputPrepareRejectsRouteWithoutPayload(t *testing.T) {
 		t.Fatal("held state from an event before the error was dropped")
 	}
 }
+
+// IPv4 unicast is negotiated with peers but never delivered to a plugin,
+// live or in a replay, so a registration subscribing to it, or an input
+// grant naming it, is refused with a reason that says so. A grant written
+// as a valid unicast grant still fails only for the family.
+func TestUndeliveredFamilyIsRefused(t *testing.T) {
+	withGrant := func(g *v1.CplaneInputGrant) *v1.CplaneInputPolicy {
+		p := compositionPolicy()
+		p.Contexts[0].Grants = append(p.Contexts[0].Grants, g)
+		return p
+	}
+	if _, err := parseInputPolicy(withGrant(&v1.CplaneInputGrant{Families: []string{"ipv4_unicast"}, Prefixes: []string{"0.0.0.0/0"}, Peers: []string{"192.0.2.1"}}), nil); err == nil || !strings.Contains(err.Error(), "not delivered to plugins") {
+		t.Fatalf("grant naming ipv4_unicast: %v", err)
+	}
+	if _, err := parseInputPolicy(withGrant(&v1.CplaneInputGrant{Families: []string{"ipv6_unicast"}, Prefixes: []string{"::/0"}, Peers: []string{"2001:db8::1"}}), nil); err != nil {
+		t.Fatalf("the same grant for ipv6_unicast: %v", err)
+	}
+
+	m, _ := newTestManager(t, newFakeSource(), newFakeClaims())
+	reg := Registration{Name: "v4uc", Module: examplePlugin(t), Capabilities: testCaps(), Scope: testScope(), Families: []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyIPv4Unicast}}
+	if err := m.Register(context.Background(), reg); err == nil || !strings.Contains(err.Error(), "not delivered to plugins") {
+		t.Fatalf("registration subscribing to ipv4_unicast: %v", err)
+	}
+	if m.plugins["v4uc"] != nil {
+		t.Fatal("the refused registration is running")
+	}
+}
