@@ -37,6 +37,7 @@ func TestAddL2WiresInOrder(t *testing.T) {
 		"rpc vrf-bgp-bind tenant-l2 65100:1 LOC1",
 		"harden br-l2",
 		"veth /var/run/netns/c1 net1 " + host + " mtu=1422",
+		"pod-txcsum-off /var/run/netns/c1 net1",
 		"rpc bridge-member-add tenant-l2 " + host,
 		"link-up " + host,
 		"rpc ac-add tenant-l2 " + host,
@@ -93,6 +94,7 @@ func TestAddL2Minimal(t *testing.T) {
 func TestAddL2RollbackEachStep(t *testing.T) {
 	for _, step := range []string{
 		"veth ",
+		"pod-txcsum-off ",
 		"harden br-l2",
 		"rpc bridge-member-add",
 		"rpc ac-add",

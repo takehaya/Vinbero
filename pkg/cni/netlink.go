@@ -29,6 +29,8 @@ type PodConfig struct {
 	Address netip.Addr     // configured as a /32
 	Routes  []netip.Prefix // routed via podGateway
 	GwMAC   net.HardwareAddr
+	// TxChecksumOff makes CheckPod also require TX checksum offload off.
+	TxChecksumOff bool
 }
 
 // HostConfig is the host side of an attachment.
@@ -43,6 +45,9 @@ type HostConfig struct {
 // Netops is the netlink work of an attachment.
 type Netops interface {
 	CreateVeth(netnsPath, podIf, hostIf, tmpIf string, mtu int) (Veth, error)
+	// DisablePodTxChecksum turns TX checksum offload off on the pod
+	// interface (NetConf.TxChecksumOffload).
+	DisablePodTxChecksum(netnsPath, podIf string) error
 	ConfigurePod(p PodConfig) error
 	// EnslaveHost puts the host veth into the VRF and brings it up.
 	EnslaveHost(hostIf, vrf string) error
@@ -90,6 +95,8 @@ type PodL2Config struct {
 	Netns   string
 	IfName  string
 	Address netip.Prefix // configured on-link (the whole prefix)
+	// TxChecksumOff makes CheckPodL2 also require TX checksum offload off.
+	TxChecksumOff bool
 }
 
 // kernelNetops implements Netops with netlink handles, one per namespace,
@@ -484,12 +491,22 @@ func (kernelNetops) CheckPod(p PodConfig) error {
 	if err != nil {
 		return err
 	}
+	if !hasAddr(addrs, p.Address) {
+		return fmt.Errorf("pod interface %s lacks address %s", p.IfName, p.Address)
+	}
+	if p.TxChecksumOff {
+		return checkPodTxChecksumOff(p.Netns, p.IfName)
+	}
+	return nil
+}
+
+func hasAddr(addrs []netlink.Addr, want netip.Addr) bool {
 	for _, a := range addrs {
-		if ip, ok := netip.AddrFromSlice(a.IP); ok && ip.Unmap() == p.Address {
-			return nil
+		if ip, ok := netip.AddrFromSlice(a.IP); ok && ip.Unmap() == want {
+			return true
 		}
 	}
-	return fmt.Errorf("pod interface %s lacks address %s", p.IfName, p.Address)
+	return false
 }
 
 func (kernelNetops) CheckHost(h HostConfig) error {

@@ -62,6 +62,7 @@ pod から別 node の pod への packet は host veth の XDP で、pod の VRF
 | `maxPrefixes` | 0 (無制限) | binding を作るときの広告数の上限 |
 | `deviceMode` | `generic` | host veth の XDP attach mode。`generic` / `driver` |
 | `mtu` | 1436 | veth 両端の MTU |
+| `txChecksumOffload` | `false` | `true` にすると pod 側 interface の TX checksum offload を残します。既定では ADD が切ります ([pod の TX checksum offload](#pod-の-tx-checksum-offload)) |
 | `dataDir` | `/var/lib/vinbero/cni` | attachment の記録を置く directory。記録は container ID と interface 名ごとの file で、DEL と CHECK が読みます。ADD の network configuration と `CNI_ARGS` も記録し、DEL の来ない pod の片付けに使います ([pod が DEL なしに消えたとき](#pod-が-del-なしに消えたとき)) |
 | `opLog` | 無し | ADD / DEL / CHECK の 1 回ごとに JSON を 1 行追記する file の絶対 path ([操作の記録](#操作の記録)) |
 | `ipam` | 必須 | 委譲先の IPAM plugin の設定 |
@@ -80,7 +81,7 @@ ADD は次の順に進みます。
 
 1. IPAM ADD で IPv4 アドレスを得ます
 2. attachment を `dataDir` に記録します。以降で失敗したときは DEL と同じ手順で巻き戻します
-3. veth を作り、pod 側を設定します。作った直後の確認で失敗したときは、作った veth を消し、IPAM の lease と記録だけを戻します。消す前に veth が消えていても、消えたものとして扱います
+3. veth を作り、pod 側の TX checksum offload を切ってから (`txChecksumOffload: true` なら切りません)、pod 側を設定します。作った直後の確認で失敗したときは、作った veth を消し、IPAM の lease と記録だけを戻します。消す前に veth が消えていても、消えたものとして扱います
 4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます
 5. host veth を VRF に enslave し、`VrfAcAdd`、`DeviceAttach` を呼びます。AC には、veth が消えたら vinberod が外す印 (`remove_with_interface`) を付けます
 6. 最後に VRF table へ /32 と neighbour を入れます。veth が data plane に載ってから広告が出ます
@@ -91,7 +92,7 @@ vinberod がエラーを返した DEL が片付くかどうかは runtime によ
 
 VRF と binding は最後の pod が消えても残します。
 
-CHECK は記録、IPAM CHECK (whereabouts のように CHECK を実装しない IPAM plugin の "not implemented" は無視します)、pod 側のアドレス、host 側の VRF 所属と /32、`DeviceList` の attach を確かめます。
+CHECK は記録、IPAM CHECK (whereabouts のように CHECK を実装しない IPAM plugin の "not implemented" は無視します)、pod 側のアドレス、host 側の VRF 所属と /32、`DeviceList` の attach を確かめます。`txChecksumOffload` が `false` なら、pod 側の TX checksum offload が off であることも確かめます。
 
 ### vinberod に届かないとき
 
@@ -336,7 +337,7 @@ bridge domain (bridge device と `bd_id`) は node の vinberod config で事前
 | `bridge` / `bdId` | 必須 | config で宣言した bridge device 名と `bd_id` (1..65535)。plugin は VRF がこの bridge facet を持つことを確認し、無ければ ADD を失敗させます |
 | `rd` / `rts` / `locator` | 省略可 | EVPN binding。3 つそろえて書きます。`rts[].family` は `evpn` だけです。書けば、binding が無い VRF に `redistribute` なしで binding を作ります。書かなければ config の binding を使います |
 | `mtu` | 1422 | underlay 1500 から外側 IPv6 (40)、SID 1 つの SRH (24)、内側 Ethernet (14) を引いた値です |
-| `deviceMode` / `dataDir` / `opLog` / `server` / `maxPrefixes` | L3 と同じ | |
+| `deviceMode` / `dataDir` / `opLog` / `server` / `maxPrefixes` / `txChecksumOffload` | L3 と同じ | |
 | `ipam` | 必須 | IPv4 のみ。委譲先の IPAM。1 つの bridge domain は node 間で重ならない払い出しが要ります (whereabouts、または host-local を node ごとに range 分け) |
 
 RD は node ごと、RT は tenant ごとにそろえます。推奨は、config で node 固有の binding と locator を宣言し、NAD には共通の bridge/`bdId`/VRF と IPAM を書く形です。
@@ -379,7 +380,7 @@ ADD は次の順です。VRF 0 への露出を避けるため、pod 側は最後
 1. IPAM ADD で IPv4 アドレスを得て、attachment を記録します
 2. config の bridge facet (と、binding を書いていれば binding) を確認します
 3. bridge を hardening します
-4. veth を作ります (pod 側は down)
+4. veth を作り、pod 側の TX checksum offload を切ります (pod 側は down。`txChecksumOffload: true` なら切りません)
 5. host veth を bridge の member にし、up にします
 6. `VrfAcAdd`、`HeadendL2Create` (`bd_id`)、`DeviceAttach` で front door を用意します
 7. tc BUM では pod MAC を bridge の static FDB に登録します
@@ -387,13 +388,34 @@ ADD は次の順です。VRF 0 への露出を避けるため、pod 側は最後
 
 DEL は記録の mode に従い逆順に、static FDB、`HeadendL2Delete`、`DeviceDetach`、`VrfAcRemove`、bridge member の削除、veth の削除、IPAM DEL を行います。転送を先に止めてから AC と member を外し、AC と member が消えるまで veth と lease を解放しません。`not_found` はその対象の成功として扱います。netns 消失、veth 消失 (DEL の途中で消えた場合を含みます)、DEL の再実行に対応します。bridge domain と binding は最後の pod が消えても残します。vinberod に届かない間も、L3 mode と違ってこの順を保ち ([vinberod に届かないとき](#vinberod-に届かないとき) の順は取りません)、記録を残してエラーを返します。pod の netns が消えて veth が無くなった後は、掃除 ([pod が DEL なしに消えたとき](#pod-が-del-なしに消えたとき)) が vinberod に届いたときに残りを片付けます。
 
-CHECK は記録、IPAM CHECK、pod の on-link アドレス、bridge の hardening、host veth の member 所属、`bd_id` の回線、device attach を確かめます。`mode` の無い旧記録は L3 として読むので、古い plugin が作った attachment の DEL と CHECK はそのまま動きます。
+CHECK は記録、IPAM CHECK、pod の on-link アドレス (`txChecksumOffload` が `false` なら pod 側の TX checksum offload が off であることも)、bridge の hardening、host veth の member 所属、`bd_id` の回線、device attach を確かめます。`mode` の無い旧記録は L3 として読むので、古い plugin が作った attachment の DEL と CHECK はそのまま動きます。
 
 ### restart と上限
 
 daemon を再起動しても、bridge facet と member、binding、VRF の vrf_id、実行時 AC、L2 回線は state file から戻り、BGP から RT2/RT3/FDB/peer を受け直します。再起動した daemon は、CNI を呼び直さずに既存の L2 pod を転送します ([persistence.md](persistence.md))。
 
 ADD の成功は、全 remote PE がこの node を受け入れたことを意味しません。bridge domain が flood の上限 (remote PE 32 台) に達した node や、remote peer を入れられなかった node があると、あふれた相手には届きません。daemon の log に `maximum number of peers` が出ます。operator は `vbctl bd-peer list --bd-id N` と daemon の log で、参加 node 数と peer を確認します。
+
+## pod の TX checksum offload
+
+veth は TX checksum offload を持ちます。そのため、設定を変えなければ、pod の stack は UDP / TCP / SCTP の checksum を device に任せて送ります (`CHECKSUM_PARTIAL`)。host veth の headend はこの packet を XDP で encapsulate して redirect しますが、その先に内側の checksum を仕上げる処理はありません。
+
+- generic XDP の redirect は skb を driver に直接渡し、kernel の software fallback (`validate_xmit_skb`) を経由しません
+- native XDP では packet が checksum の状態を持たない frame になります
+- underlay の NIC は外側の packet の L4 checksum として仕上げようとしますが、SRv6 の header の後ろにある内側の transport header を見つけません。たとえば mlx5 は header を自分で解析し、`csum_start` を使いません
+
+受け取った pod は、checksum の誤りとして packet を捨てます。ここまでの説明は kernel 6.6.163 と 7.0.14 の source を読んで確かめたもので、NIC での挙動は試験していません。veth の underlay では受け取る側が skb の checksum の状態を信用するので、この誤りは表に出ません。`pkg/cni` の kernel test は underlay 上の bytes を読みます。offload が on なら内側の checksum が仕上がっておらず、既定の設定なら仕上がっていることを確かめます。
+
+そこで ADD は、pod 側の interface (`net1`) の TX checksum offload を切ります。pod の stack が checksum を仕上げてから送ります。そのため、内側の checksum は underlay の NIC によらず正しくなります。attach mode が generic でも driver でも同じです。この設定には次の費用と制約があります。
+
+- pod の CPU が、送る packet の checksum を software で計算します
+- TSO は checksum offload を前提にするので、`net1` の TSO も off になります。GSO は残るので、分割は pod 側の veth で software が行います
+- offload は ADD のときに設定します。TX checksum offload を切らない plugin で作った pod は、作り直すまで offload が on のままです。CHECK はその pod を失敗として報告します
+- `NET_ADMIN` を持つ pod は offload を on に戻せます。戻すと、その pod の UDP と TCP は届かなくなることがあります
+
+`txChecksumOffload: true` は、checksum を `csum_start` の位置で仕上げる device だけを underlay に使う network のための設定です。たとえば virtio-net は `csum_start` と `csum_offset` を host に渡し、host がその位置で仕上げます。`pkg/cni` の kernel test は、これを tap の virtio-net header で確かめます。この設定では TSO も on のままです。generic XDP では MTU を超える大きさの TSO の packet が redirect で捨てられ、TCP は再送で回復するまで遅れます。kernel test では、64 KiB の送信で pod が再送しました。捨てる箇所 (`xdp_ok_fwd_dev` の MTU 判定) は source を読んで確かめたものです。
+
+同じことは、local の stack が送る veth や tap に headend を付けるとき全般に当てはまります。物理 NIC の受信側に付けた headend は、外部の機器から受け取る packet の checksum が仕上がっているので影響を受けません。
 
 ## 制約
 

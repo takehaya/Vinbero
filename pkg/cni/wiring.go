@@ -171,14 +171,30 @@ func (p *Plugin) releaseUnusedAttachment(ctx context.Context, store *Store, a At
 	return store.Delete(a.ContainerID, a.IfName)
 }
 
-func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *NetConf, args *skel.CmdArgs, a *Attachment, tmpIf string, routes []netip.Prefix) (*current.Result, error) {
+// createVeth creates the pair, records its MACs and, unless the network
+// keeps TX checksum offload, turns it off on the pod end before the pod
+// interface comes up.
+func (p *Plugin) createVeth(store *Store, conf *NetConf, args *skel.CmdArgs, a *Attachment, tmpIf string) (Veth, error) {
 	veth, err := p.Net.CreateVeth(args.Netns, args.IfName, a.HostVeth, tmpIf, conf.MTU)
 	if err != nil {
-		return nil, err
+		return Veth{}, err
 	}
 	a.PodMAC, a.HostMAC = veth.PodMAC.String(), veth.HostMAC.String()
 	if err := store.Put(*a); err != nil {
-		return nil, fmt.Errorf("record attachment: %w", err)
+		return Veth{}, fmt.Errorf("record attachment: %w", err)
+	}
+	if !conf.TxChecksumOffload {
+		if err := p.Net.DisablePodTxChecksum(args.Netns, args.IfName); err != nil {
+			return Veth{}, err
+		}
+	}
+	return veth, nil
+}
+
+func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *NetConf, args *skel.CmdArgs, a *Attachment, tmpIf string, routes []netip.Prefix) (*current.Result, error) {
+	veth, err := p.createVeth(store, conf, args, a, tmpIf)
+	if err != nil {
+		return nil, err
 	}
 	podIP := a.Address.Addr()
 	if err := p.Net.ConfigurePod(PodConfig{
@@ -452,7 +468,9 @@ func (p *Plugin) check(args *skel.CmdArgs, op *opRecorder) error {
 	if err := p.IPAM.Check(ctx, conf.IPAM.Type, args.StdinData); err != nil && !checkNotImplemented(err) {
 		return fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
 	}
-	if err := p.Net.CheckPod(PodConfig{Netns: args.Netns, IfName: args.IfName, Address: a.Address.Addr()}); err != nil {
+	if err := p.Net.CheckPod(PodConfig{
+		Netns: args.Netns, IfName: args.IfName, Address: a.Address.Addr(), TxChecksumOff: !conf.TxChecksumOffload,
+	}); err != nil {
 		return err
 	}
 	if err := p.Net.CheckHost(HostConfig{
