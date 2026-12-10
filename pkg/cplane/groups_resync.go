@@ -49,7 +49,7 @@ const (
 // refuseGroupsLocked records that the host did not take a GROUPS
 // transaction. The caller holds p.mu.
 func (p *PluginOps) refuseGroupsLocked(reason string) {
-	p.groupRefused, p.groupRefusalNew = reason, true
+	p.groupRefused, p.groupRefusalNew, p.groupUnrepaired = reason, true, reason
 }
 
 // refuseGroupsOf records the refusal if generation is an open GROUPS
@@ -113,10 +113,18 @@ func (p *PluginOps) groupsTakenWhole() bool {
 	return p.groupRefused == ""
 }
 
-func (p *PluginOps) setGroupRepairStopped(stopped bool) {
+func (p *PluginOps) stopGroupRepair() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.groupRepairStopped = stopped
+	p.groupRepairStopped = true
+}
+
+// groupsRepaired ends the refusal shown in the output state, once a replay
+// was published with every GROUPS transaction taken.
+func (p *PluginOps) groupsRepaired() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.groupUnrepaired, p.groupRepairStopped = "", false
 }
 
 // groupStateLocked is what the output state shows of a declaration the
@@ -124,15 +132,15 @@ func (p *PluginOps) setGroupRepairStopped(stopped bool) {
 // holds p.mu.
 func (p *PluginOps) groupStateLocked() string {
 	switch {
-	case p.groupRefused == "" && p.groupUnstated:
+	case p.groupUnrepaired == "" && p.groupUnstated:
 		return "the plugin has not stated its declaration complete since its last replay; " +
 			"the groups it holds stay installed until it does"
-	case p.groupRefused == "":
+	case p.groupUnrepaired == "":
 		return ""
 	case p.groupRepairStopped:
-		return "a declaration was not taken, and the host stopped replaying the input for it: " + p.groupRefused
+		return "a declaration was not taken, and the host stopped replaying the input for it: " + p.groupUnrepaired
 	}
-	return "a declaration was not taken, and the host replays the input for it: " + p.groupRefused
+	return "a declaration was not taken, and the host replays the input for it: " + p.groupUnrepaired
 }
 
 // repairRefusedGroups runs on the worker after a call into the plugin
@@ -155,7 +163,7 @@ func (m *Manager) repairRefusedGroups(p *plugin) {
 	p.resyncWholeAt = time.Time{}
 	if p.resyncs >= maxGroupResyncs {
 		p.resyncStopped = true
-		p.ops.setGroupRepairStopped(true)
+		p.ops.stopGroupRepair()
 		m.logger.Error("a plugin's groups declaration is still not taken after replaying its input; "+
 			"no further replay is started for it, and what the plugin declared and the host did not take stays unapplied "+
 			"until the input is replayed for another reason or the plugin is registered again",
@@ -220,8 +228,8 @@ func (m *Manager) noteReplayPublished(p *plugin) {
 	p.resyncStopped = false
 	p.resyncWholeAt = time.Now()
 	m.mu.Unlock()
+	p.ops.groupsRepaired()
 	if stopped {
-		p.ops.setGroupRepairStopped(false)
 		m.logger.Info("a plugin's groups declaration was taken whole again", zap.String("plugin", p.name))
 	}
 }

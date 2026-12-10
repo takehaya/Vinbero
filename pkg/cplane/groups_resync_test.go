@@ -245,6 +245,22 @@ func TestGroupsRefusalIsReportedOnce(t *testing.T) {
 			if _, refused := p.takeGroupsRefusal(); refused || !p.groupsTakenWhole() {
 				t.Fatal("a replay's start kept the refusal")
 			}
+			// The output state keeps naming it until a replay is published
+			// with every transaction taken: the replay that started may
+			// still fail before it ends.
+			p.mu.Lock()
+			shown := p.groupStateLocked()
+			p.mu.Unlock()
+			if !strings.Contains(shown, "was not taken") {
+				t.Fatalf("output state at the repair replay's start: %q", shown)
+			}
+			p.groupsRepaired()
+			p.mu.Lock()
+			shown = p.groupStateLocked()
+			p.mu.Unlock()
+			if shown != "" {
+				t.Fatalf("output state after the repair: %q", shown)
+			}
 		})
 	}
 	p, _ := compositionOps(t)

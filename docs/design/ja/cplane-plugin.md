@@ -471,8 +471,10 @@ plugin は同じ宣言を送り直しません。commit が失敗するのは ho
 plugin の入力を replay し直し、その replay で plugin が宣言したものを、受け
 取れなかった宣言の代わりにします。replay は失敗の 1 秒後に始め、続けて受け
 取れないたびに待ちを倍にします。replay の宣言を受け取ってから 1 分以内の失敗は
-続きとして数えます。5 回続けて replay しても受け取れなければ replay をやめ、
-error を 1 回 log に出し、出力の状態に理由を出します。その後に別の理由 (入力の
+続きとして数えます。受け取れなかった理由は出力の状態に出し、replay の宣言を
+すべて受け取ってその replay を公開するまで残します。replay を始めた時点では
+消しません。5 回続けて replay しても受け取れなければ replay をやめ、error を
+1 回 log に出し、出力の状態にも replay をやめたことを出します。その後に別の理由 (入力の
 喪失、instance の再起動、登録) で行った replay の宣言を受け取れば、replay を
 やめた状態は終わります。plugin が自分で transaction を abort したときは replay しません。
 
@@ -538,7 +540,7 @@ host が提供するもの。すべて `vinbero` module から import します�
 | `now_monotonic() -> i64` | `on_tick` と同じ clock による単調増加の ns |
 | `input_features() -> i64` | host が渡せる入力形式と、host が対応する機能 (headend の VRF など) の bitmap |
 | `grants(ptr, cap) -> i32` | 登録内容 (`PluginGrants`) を guest の buffer に書き、長さを返す |
-| `apply_begin(kind) -> i64` | desired-set transaction を開く (headend v4/v6、advertise、local SID) |
+| `apply_begin(kind) -> i64` | desired-set transaction を開く (headend v4/v6、advertise、local SID、composition、groups) |
 | `apply_put(gen, ptr, len) -> i32` | 宣言の chunk を積む |
 | `apply_commit(gen) -> i32` | 差分を適用する |
 | `apply_abort(gen)` | transaction を捨てる |

@@ -296,9 +296,12 @@ its end marker. Markers for other sources do not alter it. An empty completed
 replay is pending too, so stale headend entries can be pruned. The zero value
 accepts live events before any replay marker arrives.
 
-When `Pending()` is true, use `Range` to compute your desired headend set. Call
-`Applied()` only after the declaration succeeds. On failure it stays pending;
-a tick can retry using the latest view. Methods assume serialized callbacks.
+When `Pending()` is true, use `Range` to compute your desired headend set. For a
+whole-set declaration, call `Applied()` only after the declaration succeeds; on
+failure it stays pending, and a tick can retry using the latest view. With
+`TrackPrefixes` and groups, take `ChangedPrefixes()` and call `Applied()` before
+declaring: the host repairs a declaration it did not take by replaying the input
+(see above), so nothing is kept for a retry. Methods assume serialized callbacks.
 Do not mutate retained route slices or the view during `Range`.
 
 The view does not choose a path or combine its SIDs. Several input paths can

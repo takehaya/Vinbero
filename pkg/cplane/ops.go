@@ -71,11 +71,15 @@ type PluginOps struct {
 	groupFailure             string
 	// groupRefused is why the host did not take a GROUPS transaction since
 	// the current replay began ("" when it took them all), groupRefusalNew
-	// whether the manager has yet to hear of it, and groupRepairStopped
-	// that the manager gave up replaying for it. See groups_resync.go.
+	// whether the manager has yet to hear of it. groupUnrepaired is the
+	// latest refusal no replay has yet repaired: it outlives the start of
+	// the replay that repairs it and ends only when a replay is published
+	// with every GROUPS transaction taken. groupRepairStopped is that the
+	// manager gave up replaying for it. See groups_resync.go.
 	// Guarded by mu.
 	groupRefused       string
 	groupRefusalNew    bool
+	groupUnrepaired    string
 	groupRepairStopped bool
 	// groupUnstated is set when a replay was published and the plugin, which
 	// holds keyed groups, has not stated its declaration complete since; it
