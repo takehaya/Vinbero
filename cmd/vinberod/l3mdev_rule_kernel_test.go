@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -188,25 +189,55 @@ func TestBoot_OptOutAddsNoRuleAndWarns(t *testing.T) {
 	}
 }
 
-// A rule before the l3mdev rule that a tenant's packet can match is named
-// in a start warning; one that matches only another input device is not.
-// Neither is changed.
+// An opted-out VRF's ACs still count for the rules before an l3mdev rule
+// that is there: such a rule is named at start.
+func TestBoot_OptOutStillWarnsAboutARuleBeforeTheL3mdevRule(t *testing.T) {
+	b := newL3mdevBoot(t)
+	ipRule(t, "-4", "add", "pref", "2000", "l3mdev")
+	ipRule(t, "-4", "add", "pref", "100", "lookup", "main")
+	off := false
+	b.boot(true, &off)
+	if got := b.warnedRules(); !slices.Equal(got, []string{"pref 100 from all lookup main"}) {
+		t.Errorf("warned about %q, want only \"pref 100 from all lookup main\"", got)
+	}
+}
+
+// A rule the kernel reads before the l3mdev rule and that a tenant's packet
+// can match is named in a start warning: one with a lower pref, an inverted
+// one, and one with the same pref added before the l3mdev rule (the kernel
+// reads rules of one pref in the order they were added). One that matches
+// only another input device is not. None is changed.
 func TestBoot_WarnsAboutARuleBeforeTheL3mdevRule(t *testing.T) {
 	b := newL3mdevBoot(t)
-	ipRule(t, "-4", "add", "pref", "100", "lookup", "main")
-	ipRule(t, "-4", "add", "pref", "101", "iif", "l3t-x0", "lookup", "main")
-	b.boot(true, nil)
-	var named []string
-	for _, e := range b.logged("warn", "before the l3mdev rule") {
-		named = append(named, e.ContextMap()["rule"].(string))
+	rules := [][]string{
+		{"pref", "100", "lookup", "main"},
+		{"pref", "101", "iif", "l3t-x0", "lookup", "main"},
+		{"pref", "102", "not", "iif", "l3t-x0", "lookup", "main"},
+		{"pref", "1000", "lookup", "200"},
 	}
-	if len(named) != 1 || named[0] != "pref 100 from all lookup main" {
-		t.Errorf("warned about %q, want only \"pref 100 from all lookup main\"", named)
+	for _, r := range rules {
+		ipRule(t, "-4", append([]string{"add"}, r...)...)
+	}
+	b.boot(true, nil)
+	want := []string{"pref 100 from all lookup main", "pref 102 not from all iif l3t-x0 lookup main", "pref 1000 from all lookup 200"}
+	if got := b.warnedRules(); !slices.Equal(got, want) {
+		t.Errorf("warned about %q, want %q", got, want)
 	}
 	out, _ := exec.Command("ip", "-4", "rule", "show").CombinedOutput()
-	for _, want := range []string{"100:\tfrom all lookup main", "101:\tfrom all iif l3t-x0 lookup main"} {
+	for _, want := range []string{"100:\tfrom all lookup main", "101:\tfrom all iif l3t-x0 lookup main",
+		"102:\tnot from all iif l3t-x0 lookup main", "1000:\tfrom all lookup 200"} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("rule %q changed:\n%s", want, out)
 		}
 	}
+}
+
+// warnedRules are the rules the warnings about rules before the l3mdev rule
+// name, in order.
+func (b *l3mdevBoot) warnedRules() []string {
+	var named []string
+	for _, e := range b.logged("warn", "before the l3mdev rule") {
+		named = append(named, e.ContextMap()["rule"].(string))
+	}
+	return named
 }
