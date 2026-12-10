@@ -49,6 +49,20 @@ func replacingInTheWindow(t *testing.T, m *Manager, src *fakeSource, p *plugin, 
 	return succ, release, done
 }
 
+// queuedTogether holds p's worker while emit queues events, so they are
+// all queued before the first is delivered. A dead plugin is handed no new
+// event, so a second failure is queued behind the first only this way.
+func queuedTogether(t *testing.T, p *plugin, emit func()) {
+	t.Helper()
+	held, gate := make(chan struct{}), make(chan struct{})
+	if !p.worker.submitBarrier(func() { close(held); <-gate }) {
+		t.Fatal("the worker is stopped")
+	}
+	<-held
+	emit()
+	close(gate)
+}
+
 // drained waits until p's worker has handled everything submitted before.
 func drained(t *testing.T, p *plugin) {
 	t.Helper()
@@ -429,8 +443,10 @@ func TestWindowFailuresThroughTheWorker(t *testing.T) {
 	}{
 		{"a failed call, and a second one queued", func(t *testing.T, src *fakeSource, succ *plugin) {
 			calls := failing(t, succ)
-			src.emit(succ.name, ev3(t))
-			src.emit(succ.name, ev4(t))
+			queuedTogether(t, succ, func() {
+				src.emit(succ.name, ev3(t))
+				src.emit(succ.name, ev4(t))
+			})
 			drained(t, succ)
 			if calls.get() != 2 {
 				t.Fatalf("%d failing calls, want 2", calls.get())
@@ -523,8 +539,10 @@ func TestDeathDuringTheHandoverThroughTheWorker(t *testing.T) {
 	var fencedDuring bool
 	succ, err := flushingWith(t, m, ops, old, func(succ *plugin) {
 		calls := failing(t, succ)
-		src.emit(succ.name, vpnPath(t, "10.1.3.0/24", "fd00:2::4"))
-		src.emit(succ.name, vpnPath(t, "10.1.4.0/24", "fd00:2::5"))
+		queuedTogether(t, succ, func() {
+			src.emit(succ.name, vpnPath(t, "10.1.3.0/24", "fd00:2::4"))
+			src.emit(succ.name, vpnPath(t, "10.1.4.0/24", "fd00:2::5"))
+		})
 		waitFor(t, "two failing calls handled", func() bool { return calls.get() == 2 })
 		drained(t, succ)
 		during, fencedDuring = succ.ops.generation(), fenced(succ)
