@@ -266,6 +266,18 @@ map and packet checks before withdrawal.
 All event times describe the source API boundary; they do not establish the
 receiver's enqueue rate or prove that every intermediate version was applied.
 
+For a receiver restart, `-graceful-restart SEC` offers the Graceful Restart
+capability with that Restart Time (1 to 4,095 s). When the receiver offers it
+too, every establishment of the session is followed by the whole table and then
+End-of-RIB, so the receiver can tell a resent route from one that is gone.
+`-reconnect` reads the session state every 10 ms and logs each change as a
+`session` record with the new `state`. When an established session goes down,
+it deletes and re-adds the neighbor and logs a `reconnect` record. Without the
+re-add, GoBGP would wait out its idle hold timer (30 s and growing) before
+dialing the restarted receiver. Routes offered while the session is down stay
+in the speaker's table and go out on the new session. Neither option changes
+a run that does not set it.
+
 ## Relay sinks and batching
 
 `rq1relay` is the speaker outside the daemon. `-sink=rpc` (the default) writes
@@ -524,7 +536,17 @@ number of mismatched keys and a sample of them. `wait` exits 3 in that case.
 
 The observer stops with an error when the daemon exits (watched through a
 pidfd, so a reused PID is not mistaken for the daemon), because the handles it
-holds would keep showing the last state of maps nobody writes any more. The
+holds would keep showing the last state of maps nobody writes any more.
+With `-follow PIDFILE`, `watch` goes on instead: it logs an `exit` record,
+closes the old handles, and polls `PIDFILE` for a different PID whose maps
+open. It then logs a `reopen` record with the new and the previous PID, the
+gap (`gap_ns`, monotonic) and the number of attempts, and sweeps the new
+daemon's maps with the state it already had. The first sweep after a restart
+therefore reports, as `set` and `del`, every entry that differs from the last
+sweep before it. The driver writes the new daemon's PID to the file after
+starting it. No sweep runs during the gap, so a change that is undone within
+the gap is not seen. Without a successor within `-follow-timeout` (default
+1 minute) the run fails. The
 handles bypass the daemon's owner bookkeeping; `rq1mapwatch` never writes.
 
 ## Process CPU and memory sampler
