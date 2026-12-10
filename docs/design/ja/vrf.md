@@ -55,6 +55,7 @@ data plane は XDP 入口で ingress front door を 1 回だけ通します。`i
   - untagged 側が underlay (AC が無いか `global` の AC) の trunk では、AC の無い tag は vrf 0 になります
   - VLAN の AC しか持たない port に届いた untagged のフレームも vrf 0 になります。その port で同じ保証が要るときは default-deny を有効にします
 - `ingress_vrf_map` の writer は `vrf.Manager.Reconcile` だけです。
+- reconcile は、どの AC の interface も名前から ifindex に直して `ingress_vrf_map` を書きます。前の reconcile で直した ifindex は、その interface が今もその名前を持つと kernel が答えたときだけ使います。この確認には `SIOCGIFNAME` を使い、`rtnl_lock` を取りません。名前で netlink に問い合わせるのは、新しい AC と、確認できなかった AC だけです。名前は namespace の中で 1 つの interface にしか付かないので、確かめた ifindex は問い合わせても同じです。同じ名前で作り直した veth は ifindex が変わるので、問い合わせ直します。
 
 詳細は [forwarding_model.md](forwarding_model.md) の VRF axis を参照してください。
 

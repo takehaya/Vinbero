@@ -94,7 +94,20 @@ type PodL2Config struct {
 
 // kernelNetops implements Netops with netlink handles, one per namespace,
 // so the calling thread never switches namespaces.
-type kernelNetops struct{}
+type kernelNetops struct {
+	// linkByName looks a host link up for a teardown step; nil is
+	// netlink.LinkByName. Tests use it to remove the link right after the
+	// lookup.
+	linkByName func(name string) (netlink.Link, error)
+}
+
+// hostLink looks up the host link name for a teardown step.
+func (k kernelNetops) hostLink(name string) (netlink.Link, error) {
+	if k.linkByName != nil {
+		return k.linkByName(name)
+	}
+	return netlink.LinkByName(name)
+}
 
 func openNetns(path string) (*netlink.Handle, func(), error) {
 	ns, err := netns.GetFromPath(path)
@@ -112,6 +125,17 @@ func openNetns(path string) (*netlink.Handle, func(), error) {
 func isNotFound(err error) bool {
 	var lnf netlink.LinkNotFoundError
 	return errors.As(err, &lnf)
+}
+
+// linkGone reports whether a teardown step found its host link gone: the
+// lookup by name found none, or the link went after the lookup and the
+// kernel answered the request naming its ifindex with ENODEV. Removing a
+// pod's network namespace destroys its veth pair in the kernel's own time,
+// so a DEL can find the host side and lose it a moment later. What the
+// step removes (a route, a neighbour, an FDB entry, the link itself) goes
+// with the link.
+func linkGone(err error) bool {
+	return isNotFound(err) || errors.Is(err, unix.ENODEV)
 }
 
 // vethNotCreatedError marks a CreateVeth failure where no new veth remains
@@ -386,15 +410,18 @@ func (kernelNetops) AddHostRoute(h HostConfig) error {
 	return nil
 }
 
-func (kernelNetops) DelHostRoute(h HostConfig) error {
-	link, err := netlink.LinkByName(h.Veth)
-	if isNotFound(err) {
-		return nil // the kernel dropped both with the link
+// DelHostRoute removes the pod's host route and neighbour entry. Both go
+// with the host veth, so a veth that is gone, before or during the call,
+// leaves nothing to remove (linkGone).
+func (k kernelNetops) DelHostRoute(h HostConfig) error {
+	link, err := k.hostLink(h.Veth)
+	if linkGone(err) {
+		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err := netlink.RouteDel(hostRoute(link, h)); err != nil && !errors.Is(err, unix.ESRCH) {
+	if err := netlink.RouteDel(hostRoute(link, h)); err != nil && !errors.Is(err, unix.ESRCH) && !linkGone(err) {
 		return fmt.Errorf("delete route %s/32 table %d: %w", h.PodIP, h.TableID, err)
 	}
 	err = netlink.NeighDel(&netlink.Neigh{
@@ -402,15 +429,17 @@ func (kernelNetops) DelHostRoute(h HostConfig) error {
 		Family:    unix.AF_INET,
 		IP:        net.IP(h.PodIP.AsSlice()),
 	})
-	if err != nil && !errors.Is(err, unix.ENOENT) {
+	if err != nil && !errors.Is(err, unix.ENOENT) && !linkGone(err) {
 		return fmt.Errorf("delete neighbour %s: %w", h.PodIP, err)
 	}
 	return nil
 }
 
-func (kernelNetops) DeleteVeth(hostIf string) error {
-	l, err := netlink.LinkByName(hostIf)
-	if isNotFound(err) {
+// DeleteVeth deletes the host veth; one that is gone, before or during the
+// call, is deleted (linkGone).
+func (k kernelNetops) DeleteVeth(hostIf string) error {
+	l, err := k.hostLink(hostIf)
+	if linkGone(err) {
 		return nil
 	}
 	if err != nil {
@@ -419,7 +448,7 @@ func (kernelNetops) DeleteVeth(hostIf string) error {
 	if _, ok := l.(*netlink.Veth); !ok {
 		return nil // not the pair ADD created
 	}
-	if err := netlink.LinkDel(l); err != nil && !isNotFound(err) {
+	if err := netlink.LinkDel(l); err != nil && !linkGone(err) {
 		return fmt.Errorf("delete %s: %w", hostIf, err)
 	}
 	return nil
