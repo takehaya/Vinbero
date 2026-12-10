@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	stdmaps "maps"
 	"strings"
 	"testing"
 	"time"
@@ -110,8 +111,14 @@ func TestSidHoldRPCs(t *testing.T) {
 	if err != nil || flushed.Msg.DeletedCount != 1 || flushed.Msg.ReleasedHoldCount != 2 {
 		t.Fatalf("flush with release_holds: %v %+v, want 1 deleted and 2 released", err, flushed)
 	}
-	if left, _ := ops.ListSidHolds(); len(left) != 3 {
-		t.Errorf("after the flush: %+v, want the service, unknown and no-row holds", left)
+	left, err := ops.ListSidHolds()
+	got := map[string]bpf.OwnerTag{}
+	for _, h := range left {
+		got[h.Prefix] = h.Owner
+	}
+	want := map[string]bpf.OwnerTag{service: bpf.OwnerBuiltin, unknown: bpf.OwnerBuiltin, noRow: ""}
+	if err != nil || !stdmaps.Equal(got, want) {
+		t.Errorf("after the flush: %v (%v), want %v", got, err, want)
 	}
 	if e, err := ops.GetSidFunction(live); err == nil {
 		t.Errorf("%s after the flush: %+v, want gone (removed, its hold then released)", live, e)
