@@ -4346,9 +4346,14 @@ func TestXDPProgPluginEndDT4VrfGrant(t *testing.T) {
 
 		t.Run(p.name+"/a grant decaps and takes the same FIB decision as a built-in End.DT4", func(t *testing.T) {
 			const vrfIfindex = uint32(1) // loopback: present in the test env
-			// Built-in reference: an ordinary End.DT4 into the same VRF ifindex.
+			// Built-in reference: an ordinary End.DT4 into the same VRF ifindex,
+			// bound as a grant is: to a VRF device (a marked aux), so both
+			// take the VRF-device lookup. Loopback stands in for the VRF.
 			hb := newXDPTestHelper(t)
-			hb.createSidFunctionWithVRF(sid+"/128", actionEndDT4, vrfIfindex)
+			if err := hb.mapOps.CreateSidFunction(sid+"/128", &SidFunctionEntry{Action: actionEndDT4},
+				SidAuxMarkVrfDevice(NewSidAuxL3Vrf(vrfIfindex)), OwnerRPC); err != nil {
+				t.Fatalf("create the built-in End.DT4: %v", err)
+			}
 			builtinRet, _ := hb.run(buildPkt(t))
 
 			// Plugin path: End.DT4 in a plugin slot, aux nulled, VRF from the grant.

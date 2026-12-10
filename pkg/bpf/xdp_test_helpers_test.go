@@ -13,6 +13,7 @@ import (
 	"github.com/google/gopacket/layers"
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/packet"
+	"github.com/vishvananda/netlink"
 )
 
 // ========== Test Constants ==========
@@ -194,10 +195,16 @@ func (h *xdpTestHelper) createSidFunctionWithBD(prefix string, action uint8, bdI
 	}
 }
 
+// createSidFunctionWithVRF installs a SID bound to vrfIfindex as the control
+// plane does: the aux is marked (SidAuxMarkVrfDevice) when vrfIfindex is a
+// VRF device in the current namespace.
 func (h *xdpTestHelper) createSidFunctionWithVRF(prefix string, action uint8, vrfIfindex uint32) {
 	h.t.Helper()
 	entry := &SidFunctionEntry{Action: action, Flavor: 0}
 	aux := NewSidAuxL3Vrf(vrfIfindex)
+	if l, err := netlink.LinkByIndex(int(vrfIfindex)); vrfIfindex != 0 && err == nil && l.Type() == "vrf" {
+		SidAuxMarkVrfDevice(aux)
+	}
 	if err := h.mapOps.CreateSidFunction(prefix, entry, aux, OwnerRPC); err != nil {
 		h.t.Fatalf("Failed to create SID function entry: %v", err)
 	}
