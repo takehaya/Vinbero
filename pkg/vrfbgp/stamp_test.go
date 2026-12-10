@@ -12,8 +12,9 @@ import (
 
 // TestVRFSavedHasOneStampingSite keeps StampSaved the only production code
 // that sets Binding.VRFSaved: an assignment to the field, a composite literal
-// naming it, an unkeyed Binding literal (which sets every field), or its
-// address taken anywhere else fails the test. Two places
+// naming it, an unkeyed Binding literal (which sets every field, also with
+// its type elided inside a slice or map literal), or its address taken
+// anywhere else fails the test. Two places
 // computing the same fact can disagree (a binding named "global" once got
 // one identity at runtime and another after a restart).
 func TestVRFSavedHasOneStampingSite(t *testing.T) {
@@ -49,10 +50,11 @@ func TestVRFSavedHasOneStampingSite(t *testing.T) {
 							at = k
 						}
 					case *ast.CompositeLit:
-						if isBindingType(n.Type) && len(n.Elts) > 0 {
-							if _, keyed := n.Elts[0].(*ast.KeyValueExpr); !keyed {
-								at = n
-							}
+						if isBindingType(n.Type) && unkeyed(n) {
+							at = n
+						}
+						if lit := elidedUnkeyedBinding(n); lit != nil {
+							at = lit
 						}
 					case *ast.UnaryExpr:
 						if sel, ok := n.X.(*ast.SelectorExpr); ok && n.Op == token.AND && sel.Sel.Name == field {
@@ -91,4 +93,42 @@ func isBindingType(e ast.Expr) bool {
 		return ok && x.Name == "vrfbgp" && e.Sel.Name == "Binding"
 	}
 	return false
+}
+
+// unkeyed reports a composite literal that sets fields by position.
+func unkeyed(lit *ast.CompositeLit) bool {
+	if len(lit.Elts) == 0 {
+		return false
+	}
+	_, keyed := lit.Elts[0].(*ast.KeyValueExpr)
+	return !keyed
+}
+
+// elidedUnkeyedBinding returns an unkeyed element literal of a slice, array
+// or map literal of Binding (or *Binding) whose type is elided.
+func elidedUnkeyedBinding(lit *ast.CompositeLit) *ast.CompositeLit {
+	var elem ast.Expr
+	switch t := lit.Type.(type) {
+	case *ast.ArrayType:
+		elem = t.Elt
+	case *ast.MapType:
+		elem = t.Value
+	default:
+		return nil
+	}
+	if star, ok := elem.(*ast.StarExpr); ok {
+		elem = star.X
+	}
+	if !isBindingType(elem) {
+		return nil
+	}
+	for _, e := range lit.Elts {
+		if kv, ok := e.(*ast.KeyValueExpr); ok {
+			e = kv.Value
+		}
+		if inner, ok := e.(*ast.CompositeLit); ok && inner.Type == nil && unkeyed(inner) {
+			return inner
+		}
+	}
+	return nil
 }
