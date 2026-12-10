@@ -68,7 +68,7 @@ type fakeVrfDeviceOps struct {
 	noUnreachable map[string]bool
 }
 
-func (f *fakeVrfDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev, noUnreachable bool) (uint32, error) {
+func (f *fakeVrfDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev *bool, noUnreachable bool) (uint32, error) {
 	if f.createErr != nil {
 		return 0, f.createErr
 	}
@@ -564,7 +564,7 @@ func TestVrfServer_Show(t *testing.T) {
 func TestVrfServer_Create(t *testing.T) {
 	s, _, dev := newTestVrfServerFull()
 	resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
-		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100, EnableL3MdevRule: true}},
+		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100, EnableL3MdevRule: proto.Bool(true)}},
 	}))
 	if err != nil {
 		t.Fatalf("VrfCreate: %v", err)

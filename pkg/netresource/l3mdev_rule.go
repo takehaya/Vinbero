@@ -1,0 +1,310 @@
+package netresource
+
+import (
+	"encoding/binary"
+	"fmt"
+	"net"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
+	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
+)
+
+// The l3mdev rule (`from all lookup [l3mdev-table]`) sends a lookup whose
+// input or output device is enslaved to a VRF to that VRF's table. The
+// kernel adds it with the first VRF device of a namespace only, so a rule
+// deleted once does not come back. Without it, a packet the data plane
+// passes to the kernel from a tenant's AC is routed in the main table.
+//
+// Vinbero adds the rule only where a family has no l3mdev rule at any
+// priority, at l3mdevRulePriority. It never removes a rule, and it does not
+// touch, move or put back any other rule.
+
+// l3mdevRulePriority is where the l3mdev rule is added: after the local
+// table (0) and well before main (32766), the kernel's own choice.
+const l3mdevRulePriority = 1000
+
+// l3mdevFamilies are the families the rule is kept for, with their names in
+// the log.
+var l3mdevFamilies = []struct {
+	family int
+	name   string
+}{{unix.AF_INET, "ipv4"}, {unix.AF_INET6, "ipv6"}}
+
+// fibRule is one ip rule, as the kernel dumps it. The netlink library's
+// RuleList leaves out the action and FRA_L3MDEV (an l3mdev rule reads back
+// as a rule with table 0), so the dump is parsed here.
+type fibRule struct {
+	pref     int
+	action   uint8 // FR_ACT_*
+	table    uint32
+	l3mdev   bool
+	invert   bool
+	src, dst *net.IPNet
+	iif, oif string
+	mark     uint32
+	mask     *uint32
+	gotoPref uint32
+}
+
+// listRules dumps the family's ip rules.
+func listRules(family int) ([]fibRule, error) {
+	req := nl.NewNetlinkRequest(unix.RTM_GETRULE, unix.NLM_F_DUMP)
+	msg := nl.NewRtMsg()
+	msg.Family = uint8(family)
+	req.AddData(msg)
+	msgs, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWRULE)
+	if err != nil {
+		return nil, err
+	}
+	rules := make([]fibRule, 0, len(msgs))
+	for _, m := range msgs {
+		if len(m) < unix.SizeofRtMsg {
+			continue
+		}
+		hdr := nl.DeserializeRtMsg(m) // fib_rule_hdr: Type is the action
+		attrs, err := nl.ParseRouteAttr(m[unix.SizeofRtMsg:])
+		if err != nil {
+			return nil, err
+		}
+		r := fibRule{action: hdr.Type, table: uint32(hdr.Table), invert: hdr.Flags&netlink.FibRuleInvert != 0}
+		for _, a := range attrs {
+			r.setAttr(a, hdr)
+		}
+		rules = append(rules, r)
+	}
+	return rules, nil
+}
+
+func (r *fibRule) setAttr(a syscall.NetlinkRouteAttr, hdr *nl.RtMsg) {
+	u32 := func() uint32 {
+		if len(a.Value) < 4 {
+			return 0
+		}
+		return binary.NativeEndian.Uint32(a.Value)
+	}
+	prefix := func(bits uint8) *net.IPNet {
+		return &net.IPNet{IP: net.IP(a.Value), Mask: net.CIDRMask(int(bits), 8*len(a.Value))}
+	}
+	switch a.Attr.Type {
+	case nl.FRA_PRIORITY:
+		r.pref = int(u32())
+	case nl.FRA_TABLE:
+		r.table = u32()
+	case nl.FRA_L3MDEV:
+		r.l3mdev = len(a.Value) > 0 && a.Value[0] != 0
+	case nl.FRA_SRC:
+		r.src = prefix(hdr.Src_len)
+	case nl.FRA_DST:
+		r.dst = prefix(hdr.Dst_len)
+	case nl.FRA_IIFNAME:
+		r.iif = strings.TrimRight(string(a.Value), "\x00")
+	case nl.FRA_OIFNAME:
+		r.oif = strings.TrimRight(string(a.Value), "\x00")
+	case nl.FRA_FWMARK:
+		r.mark = u32()
+	case nl.FRA_FWMASK:
+		m := u32()
+		r.mask = &m
+	case nl.FRA_GOTO:
+		r.gotoPref = u32()
+	}
+}
+
+// l3mdevRulePrefs returns the priorities of the family's l3mdev rules.
+func l3mdevRulePrefs(family int) ([]int, error) {
+	rules, err := listRules(family)
+	if err != nil {
+		return nil, err
+	}
+	var prefs []int
+	for _, r := range rules {
+		if r.l3mdev {
+			prefs = append(prefs, r.pref)
+		}
+	}
+	return prefs, nil
+}
+
+// addL3mdevRule adds the family's l3mdev rule at l3mdevRulePriority. The
+// message is built from the raw nl helpers because the netlink library's
+// Rule cannot express FRA_L3MDEV: RuleAdd with a plain priority/table rule
+// installs a `lookup <n>` rule that does not consult the packet's VRF table
+// (and the AF_INET6 variant is rejected with EINVAL).
+func addL3mdevRule(family int) error {
+	req := nl.NewNetlinkRequest(unix.RTM_NEWRULE, unix.NLM_F_CREATE|unix.NLM_F_EXCL|unix.NLM_F_ACK)
+	msg := nl.NewRtMsg() // layout-compatible with fib_rule_hdr (Type = action)
+	msg.Family = uint8(family)
+	msg.Table = 0                 // l3mdev rules carry no fixed table
+	msg.Type = unix.FR_ACT_TO_TBL // resolved through the packet's l3mdev at lookup time
+	msg.Protocol = 0
+	msg.Scope = 0
+	req.AddData(msg)
+	req.AddData(nl.NewRtAttr(nl.FRA_L3MDEV, []byte{1}))
+	req.AddData(nl.NewRtAttr(nl.FRA_PRIORITY, nl.Uint32Attr(l3mdevRulePriority)))
+	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
+	return err
+}
+
+// ensureL3mdevRule adds the l3mdev rule to each family that has none, and
+// logs what it added and why (reason).
+func (m *ResourceManager) ensureL3mdevRule(reason string) error {
+	for _, f := range l3mdevFamilies {
+		prefs, err := l3mdevRulePrefs(f.family)
+		if err != nil {
+			return fmt.Errorf("list %s rules: %w", f.name, err)
+		}
+		if len(prefs) > 0 {
+			continue
+		}
+		if err := addL3mdevRule(f.family); err != nil {
+			return fmt.Errorf("add the %s l3mdev rule: %w", f.name, err)
+		}
+		m.logger.Info("Added the l3mdev ip rule: the namespace had none, and without it the kernel routes "+
+			"a packet from a VRF's AC in the main table",
+			zap.String("family", f.name), zap.Int("pref", l3mdevRulePriority), zap.String("reason", reason))
+	}
+	return nil
+}
+
+// KeepL3mdevRule keeps the l3mdev rule for the VRFs whose ACs the kernel may
+// route packets from. vrf.Manager calls it on every reconcile (at start and
+// after each AC and policy change).
+//
+//   - need are the VRFs with a kernel device and an AC that leave
+//     enable_l3mdev_rule unset or true: a family with no l3mdev rule gets one.
+//   - optedOut are the VRFs with a device and an AC that set it to false:
+//     each is warned about once.
+//   - tenantIfaces are the AC interfaces of need and optedOut. An ip rule
+//     before the l3mdev rule that can take a packet from them to another
+//     table is warned about once, by name; Vinbero does not change it.
+//
+// A failure is logged; the reconcile goes on.
+func (m *ResourceManager) KeepL3mdevRule(need, optedOut, tenantIfaces []string) {
+	for _, name := range optedOut {
+		if m.warnL3mdevOnce("opt-out " + name) {
+			m.logger.Warn("A VRF with ACs opts out of the l3mdev ip rule (enable_l3mdev_rule: false): Vinbero does not add "+
+				"the rule for it. Without an l3mdev rule, the kernel routes a packet from its ACs in the main table",
+				zap.String("vrf", name))
+		}
+	}
+	if len(need) == 0 {
+		return
+	}
+	if err := m.ensureL3mdevRule("VRFs with ACs: " + strings.Join(need, ", ")); err != nil {
+		m.logger.Warn("Could not keep the l3mdev ip rule", zap.Error(err))
+		return
+	}
+	devices := append(slices.Clone(need), optedOut...)
+	for _, f := range l3mdevFamilies {
+		m.warnRulesBeforeL3mdev(f.family, f.name, tenantIfaces, devices)
+	}
+}
+
+// warnRulesBeforeL3mdev warns about each rule of the family placed before
+// its first l3mdev rule that can take a packet from a tenant's AC to another
+// table. A rule cannot when it does not send the lookup to a table (a
+// blackhole, unreachable, prohibit or nop rule), sends it to the local
+// table, matches an output device, or matches an input device that is
+// neither a tenant AC nor a VRF device.
+func (m *ResourceManager) warnRulesBeforeL3mdev(family int, name string, tenantIfaces, vrfDevices []string) {
+	rules, err := listRules(family)
+	if err != nil {
+		m.logger.Warn("Could not list ip rules", zap.String("family", name), zap.Error(err))
+		return
+	}
+	first := -1
+	for _, r := range rules {
+		if r.l3mdev && (first < 0 || r.pref < first) {
+			first = r.pref
+		}
+	}
+	for _, r := range rules {
+		if first < 0 || r.pref >= first || !r.takesTenantPacket(tenantIfaces, vrfDevices) {
+			continue
+		}
+		desc := r.String()
+		if m.warnL3mdevOnce(name + " " + desc) {
+			m.logger.Warn("An ip rule before the l3mdev rule can take a packet from a VRF's AC to another table: "+
+				"the kernel routes such a packet by this rule, not in the VRF's table. Vinbero does not change it",
+				zap.String("family", name), zap.String("rule", desc))
+		}
+	}
+}
+
+func (r fibRule) takesTenantPacket(tenantIfaces, vrfDevices []string) bool {
+	switch r.action {
+	case unix.FR_ACT_TO_TBL:
+		if r.table == unix.RT_TABLE_LOCAL || r.l3mdev {
+			return false
+		}
+	case unix.FR_ACT_GOTO:
+	default:
+		return false
+	}
+	if r.oif != "" {
+		return false
+	}
+	if r.iif != "" && !slices.Contains(tenantIfaces, r.iif) && !slices.Contains(vrfDevices, r.iif) {
+		return false
+	}
+	return true
+}
+
+// String names the rule the way `ip rule` prints it.
+func (r fibRule) String() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "pref %d", r.pref)
+	if r.invert {
+		b.WriteString(" not")
+	}
+	from := "all"
+	if r.src != nil {
+		from = r.src.String()
+	}
+	fmt.Fprintf(&b, " from %s", from)
+	if r.dst != nil {
+		fmt.Fprintf(&b, " to %s", r.dst)
+	}
+	if r.mark != 0 || r.mask != nil {
+		fmt.Fprintf(&b, " fwmark %#x", r.mark)
+		if r.mask != nil {
+			fmt.Fprintf(&b, "/%#x", *r.mask)
+		}
+	}
+	if r.iif != "" {
+		fmt.Fprintf(&b, " iif %s", r.iif)
+	}
+	if r.action == unix.FR_ACT_GOTO {
+		fmt.Fprintf(&b, " goto %d", r.gotoPref)
+		return b.String()
+	}
+	switch r.table {
+	case unix.RT_TABLE_MAIN:
+		b.WriteString(" lookup main")
+	case unix.RT_TABLE_DEFAULT:
+		b.WriteString(" lookup default")
+	default:
+		fmt.Fprintf(&b, " lookup %d", r.table)
+	}
+	return b.String()
+}
+
+// warnL3mdevOnce reports whether key has not been warned about yet, and
+// marks it.
+func (m *ResourceManager) warnL3mdevOnce(key string) bool {
+	m.l3mdevMu.Lock()
+	defer m.l3mdevMu.Unlock()
+	if m.l3mdevWarned == nil {
+		m.l3mdevWarned = map[string]bool{}
+	}
+	if m.l3mdevWarned[key] {
+		return false
+	}
+	m.l3mdevWarned[key] = true
+	return true
+}

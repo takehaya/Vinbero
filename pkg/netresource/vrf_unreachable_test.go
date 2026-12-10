@@ -94,7 +94,7 @@ func reachesInVrf(t *testing.T, vrfName, dst string) bool {
 
 func createVrfOrSkip(t *testing.T, m *ResourceManager, name string, table uint32, noUnreachable bool) uint32 {
 	t.Helper()
-	ifindex, err := m.CreateVrf(name, table, nil, false, noUnreachable)
+	ifindex, err := m.CreateVrf(name, table, nil, nil, noUnreachable)
 	if err != nil {
 		if errors.Is(err, unix.EOPNOTSUPP) {
 			t.Skipf("kernel lacks the vrf module: %v", err)
@@ -139,10 +139,10 @@ func TestCreateVrfUnreachableDefault(t *testing.T) {
 	// that asks for the other setting is refused.
 	createVrfOrSkip(t, m, "vrf-u", 100, false)
 	wantUnreachable(t, 100, 1)
-	if _, err := m.CreateVrf("vrf-u", 100, nil, false, true); err == nil {
+	if _, err := m.CreateVrf("vrf-u", 100, nil, nil, true); err == nil {
 		t.Error("changing the setting of vrf-u at runtime: want an error")
 	}
-	if _, err := m.CreateVrf("vrf-open", 200, nil, false, false); err == nil {
+	if _, err := m.CreateVrf("vrf-open", 200, nil, nil, false); err == nil {
 		t.Error("changing the setting of vrf-open at runtime: want an error")
 	}
 	wantUnreachable(t, 100, 1)
@@ -307,7 +307,7 @@ func TestDeleteVrfRemovesUnreachableDefault(t *testing.T) {
 func TestCreateVrfFailureRollsBack(t *testing.T) {
 	withTestNetns(t)
 	m := newTestManager(t)
-	if _, err := m.CreateVrf("vrf-bad", 100, []string{"nosuchif0"}, false, false); err == nil {
+	if _, err := m.CreateVrf("vrf-bad", 100, []string{"nosuchif0"}, nil, false); err == nil {
 		t.Fatal("CreateVrf with a missing member: want an error")
 	} else if errors.Is(err, unix.EOPNOTSUPP) {
 		t.Skipf("kernel lacks the vrf module: %v", err)
@@ -325,7 +325,7 @@ func TestCreateVrfFailureRollsBack(t *testing.T) {
 	if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf-op"}, Table: 200}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.CreateVrf("vrf-op", 200, []string{"nosuchif0"}, false, false); err == nil {
+	if _, err := m.CreateVrf("vrf-op", 200, []string{"nosuchif0"}, nil, false); err == nil {
 		t.Fatal("adopt with a missing member: want an error")
 	}
 	wantUnreachable(t, 200, 0)

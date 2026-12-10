@@ -571,7 +571,9 @@ message Vrf {
   string name = 1; // VRF name (e.g., "vrf100")
   uint32 table_id = 2; // Linux routing table ID (kernel-device facet)
   repeated string members = 3; // Interfaces to enslave to this VRF (kernel-device facet)
-  bool enable_l3mdev_rule = 4; // Add "ip rule add l3mdev" if not already present
+  // Add the l3mdev ip rule when it is missing. Unset: on for a VRF that has
+  // ACs. false: off, with a warning when the VRF has ACs.
+  optional bool enable_l3mdev_rule = 4;
   uint32 vrf_id = 5; // ingress/data-plane id, server-assigned (0 = global/default VRF)
   repeated VrfAc acs = 6; // ingress access-circuit membership
   uint32 ifindex = 7; // kernel VRF device ifindex, server-assigned (0 = deviceless)

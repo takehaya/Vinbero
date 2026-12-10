@@ -46,6 +46,11 @@ type ResourceManager struct {
 	memberByName func(name string) (netlink.Link, error)
 	// heldMu guards running, wantOpen, heldOpen and openFailed.
 	heldMu sync.Mutex
+
+	// l3mdevWarned are the warnings KeepL3mdevRule gave (an opted-out VRF,
+	// a rule before the l3mdev rule), so each is given once.
+	l3mdevMu     sync.Mutex
+	l3mdevWarned map[string]bool
 	// running is set by FinishBoot: from then on a close the guard objects
 	// to is refused instead of the table being held open.
 	running bool

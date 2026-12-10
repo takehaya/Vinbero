@@ -68,7 +68,7 @@ func TestTableCloseGuard_Kernel(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	v := newKernelVinbero(t, statePath)
 	defer func() { _ = v.Close() }()
-	if _, err := v.GetResourceManager().CreateVrf("vrf-b", 600, nil, false, true); err != nil {
+	if _, err := v.GetResourceManager().CreateVrf("vrf-b", 600, nil, nil, true); err != nil {
 		t.Fatalf("CreateVrf vrf-b: %v", err)
 	}
 	entry := &bpf.HeadendEntry{
@@ -104,7 +104,7 @@ func TestTableCloseGuard_Kernel(t *testing.T) {
 	}
 
 	m.FinishBoot()
-	if _, err := m.CreateVrf("vrf-c", 700, []string{"kvg1"}, false, false); err == nil || !strings.Contains(err.Error(), "{kvg1, vlan 0}") {
+	if _, err := m.CreateVrf("vrf-c", 700, []string{"kvg1"}, nil, false); err == nil || !strings.Contains(err.Error(), "{kvg1, vlan 0}") {
 		t.Errorf("CreateVrf vrf-c = %v, want the refusal naming the circuit on kvg1", err)
 	}
 	if n := unreachableDefaults(t, 700); n != 0 {

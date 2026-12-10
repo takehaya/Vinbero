@@ -148,8 +148,10 @@ func (c VRFsConfig) PolicyDeclared() bool {
 // kernel-device facet and the optional L2 bridge facet. table_id != 0 creates
 // (or adopts) the Linux VRF device at boot; members, enable_l3mdev_rule and
 // no_unreachable_default require it. The device's table gets an IPv4 and an
-// IPv6 unreachable default unless no_unreachable_default is set. bridge
-// creates (or adopts) the Linux bridge as the VRF's bridge domain. Removing an
+// IPv6 unreachable default unless no_unreachable_default is set.
+// enable_l3mdev_rule left out keeps the kernel's l3mdev ip rule while the VRF
+// has ACs (it is added if missing); true also adds it at boot; false opts
+// out, with a warning while the VRF has ACs. bridge creates (or adopts) the Linux bridge as the VRF's bridge domain. Removing an
 // entry does NOT delete an already-created device or bridge (config is
 // additive; deletion is an explicit `vbctl vrf delete` /
 // `vbctl vrf bridge-detach`).
@@ -158,7 +160,7 @@ type VRFConfig struct {
 	ACs                  []VRFACConfig    `yaml:"acs,omitempty"`
 	TableID              uint32           `yaml:"table_id,omitempty"`
 	Members              []string         `yaml:"members,omitempty"`
-	EnableL3mdevRule     bool             `yaml:"enable_l3mdev_rule,omitempty"`
+	EnableL3mdevRule     *bool            `yaml:"enable_l3mdev_rule,omitempty"`
 	NoUnreachableDefault bool             `yaml:"no_unreachable_default,omitempty"`
 	Bridge               *VRFBridgeConfig `yaml:"bridge,omitempty"`
 }

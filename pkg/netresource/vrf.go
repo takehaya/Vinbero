@@ -6,9 +6,7 @@ import (
 	"slices"
 
 	"github.com/vishvananda/netlink"
-	"github.com/vishvananda/netlink/nl"
 	"go.uber.org/zap"
-	"golang.org/x/sys/unix"
 )
 
 // CreateVrf creates (or idempotently adopts) the kernel VRF device and
@@ -23,7 +21,12 @@ import (
 // and on an adopt alike. The setting of a tracked VRF is not changed here: a
 // request that asks for the other one is refused (see
 // checkUnreachableDefault).
-func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []string, enableL3mdevRule, noUnreachableDefault bool) (uint32, error) {
+//
+// l3mdevRule is the VRF's enable_l3mdev_rule: nil when it is not given, which
+// leaves the rule to KeepL3mdevRule; true adds the rule now if it is missing;
+// false records the opt-out.
+func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []string, l3mdevRule *bool, noUnreachableDefault bool) (uint32, error) {
+	enableL3mdevRule := l3mdevRule != nil && *l3mdevRule
 	if err := m.checkUnreachableDefault(name, noUnreachableDefault); err != nil {
 		return 0, err
 	}
@@ -33,7 +36,7 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 		if err != nil {
 			return 0, err
 		}
-		g := m.ensureVrfInState(name, tableID, members, enableL3mdevRule, noUnreachableDefault, added, ifindex)
+		g := m.ensureVrfInState(name, tableID, members, l3mdevRule, noUnreachableDefault, added, ifindex)
 		if err := m.waitDurable(g); err != nil {
 			return ifindex, fmt.Errorf("persist state after adopting VRF %s: %w", name, err)
 		}
@@ -48,7 +51,7 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 
 	// A fresh create cannot collide with an existing name (createVrfNetlink
 	// would have failed on LinkAdd), so the upsert takes its append branch.
-	g := m.ensureVrfInState(name, tableID, members, enableL3mdevRule, noUnreachableDefault, added, ifindex)
+	g := m.ensureVrfInState(name, tableID, members, l3mdevRule, noUnreachableDefault, added, ifindex)
 
 	if err := m.waitDurable(g); err != nil {
 		return ifindex, fmt.Errorf("persist state after creating VRF %s: %w", name, err)
@@ -104,7 +107,7 @@ func (m *ResourceManager) adoptVrfDevice(records []ManagedVrf, link netlink.Link
 		}
 	}
 	if enableL3mdevRule {
-		if err := ensureL3mdevRule(); err != nil {
+		if err := m.ensureL3mdevRule("enable_l3mdev_rule is set for VRF " + name); err != nil {
 			return fail(fmt.Errorf("add l3mdev rule: %w", err))
 		}
 	}
@@ -191,7 +194,7 @@ func (m *ResourceManager) ListVrfs() []ManagedVrf {
 // delete + recreate, same as changing its table. The unreachable-default
 // setting is recorded as given (CreateVrf refuses one that differs from a
 // tracked VRF's), and added joins the families whose route Vinbero added.
-func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, members []string, enableL3mdevRule, noUnreachableDefault bool, added []string, ifindex uint32) (staged uint64) {
+func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, members []string, l3mdevRule *bool, noUnreachableDefault bool, added []string, ifindex uint32) (staged uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer func() { staged = m.stageLocked() }()
@@ -202,7 +205,9 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, members 
 		e := &m.state.VRFs[i]
 		e.TableID = tableID // verified against the live device by the adopt check
 		e.Ifindex = ifindex
-		e.EnableL3mdevRule = e.EnableL3mdevRule || enableL3mdevRule
+		if l3mdevRule != nil {
+			e.EnableL3mdevRule, e.L3mdevRuleOptOut = *l3mdevRule, !*l3mdevRule
+		}
 		e.setNoUnreachableDefault(noUnreachableDefault)
 		e.addUnreachableFamilies(added)
 		for _, member := range members {
@@ -215,7 +220,9 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, members 
 	}
 	v := ManagedVrf{
 		Name: name, TableID: tableID, Members: slices.Clone(members),
-		EnableL3mdevRule: enableL3mdevRule, Ifindex: ifindex,
+		EnableL3mdevRule: l3mdevRule != nil && *l3mdevRule,
+		L3mdevRuleOptOut: l3mdevRule != nil && !*l3mdevRule,
+		Ifindex:          ifindex,
 	}
 	v.setNoUnreachableDefault(noUnreachableDefault)
 	v.addUnreachableFamilies(added)
@@ -277,58 +284,10 @@ func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, ta
 	}
 
 	if enableL3mdevRule {
-		if err := ensureL3mdevRule(); err != nil {
+		if err := m.ensureL3mdevRule("enable_l3mdev_rule is set for VRF " + name); err != nil {
 			return fail(fmt.Errorf("add l3mdev rule: %w", err))
 		}
 	}
 
 	return uint32(link.Attrs().Index), added, nil
-}
-
-// l3mdevRulePriority is where the l3mdev rule is installed: after the local
-// table (0) and well before main (32766), matching the `ip rule add l3mdev
-// ... prio 1000` convention.
-const l3mdevRulePriority = 1000
-
-func ensureL3mdevRule() error {
-	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
-		if err := ensureL3mdevRuleForFamily(family); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// ensureL3mdevRuleForFamily installs an l3mdev rule (`from all lookup
-// [l3mdev-table]`) at l3mdevRulePriority if none is present. An l3mdev rule
-// parses back with no table and no iif, which is what the presence check
-// matches (a rule added out-of-band via `ip rule add l3mdev` counts too).
-//
-// The message is built via the raw nl helpers because the released
-// vishvananda/netlink Rule API cannot express FRA_L3MDEV: RuleAdd with a
-// plain priority/table rule installs a `lookup <n>` rule that does NOT
-// consult the packet's VRF table (and the AF_INET6 variant is rejected with
-// EINVAL outright).
-func ensureL3mdevRuleForFamily(family int) error {
-	rules, err := netlink.RuleList(family)
-	if err != nil {
-		return err
-	}
-	for _, r := range rules {
-		if r.IifName == "" && r.Table == 0 && r.Priority == l3mdevRulePriority {
-			return nil
-		}
-	}
-	req := nl.NewNetlinkRequest(unix.RTM_NEWRULE, unix.NLM_F_CREATE|unix.NLM_F_EXCL|unix.NLM_F_ACK)
-	msg := nl.NewRtMsg() // layout-compatible with fib_rule_hdr (Type = action)
-	msg.Family = uint8(family)
-	msg.Table = 0                 // l3mdev rules carry no fixed table
-	msg.Type = unix.FR_ACT_TO_TBL // resolved through the packet's l3mdev at lookup time
-	msg.Protocol = 0
-	msg.Scope = 0
-	req.AddData(msg)
-	req.AddData(nl.NewRtAttr(nl.FRA_L3MDEV, []byte{1}))
-	req.AddData(nl.NewRtAttr(nl.FRA_PRIORITY, nl.Uint32Attr(l3mdevRulePriority)))
-	_, err = req.Execute(unix.NETLINK_ROUTE, 0)
-	return err
 }

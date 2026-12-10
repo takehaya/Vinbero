@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -53,16 +54,11 @@ func newTestManager(t *testing.T) *ResourceManager {
 // exists (how a FRA_L3MDEV rule parses back through RuleList).
 func hasL3mdevRule(t *testing.T, family int) bool {
 	t.Helper()
-	rules, err := netlink.RuleList(family)
+	prefs, err := l3mdevRulePrefs(family)
 	if err != nil {
-		t.Fatalf("RuleList: %v", err)
+		t.Fatalf("list l3mdev rules: %v", err)
 	}
-	for _, r := range rules {
-		if r.IifName == "" && r.Table == 0 && r.Priority == l3mdevRulePriority {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(prefs, l3mdevRulePriority)
 }
 
 // The l3mdev rule installs for both families and is idempotent. The released
@@ -71,7 +67,8 @@ func hasL3mdevRule(t *testing.T, family int) bool {
 // message path.
 func TestEnsureL3mdevRule(t *testing.T) {
 	withTestNetns(t)
-	if err := ensureL3mdevRule(); err != nil {
+	m := newTestManager(t)
+	if err := m.ensureL3mdevRule("test"); err != nil {
 		t.Fatalf("ensureL3mdevRule: %v", err)
 	}
 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
@@ -80,8 +77,13 @@ func TestEnsureL3mdevRule(t *testing.T) {
 		}
 	}
 	// Idempotent: a second call must not error or double-install.
-	if err := ensureL3mdevRule(); err != nil {
+	if err := m.ensureL3mdevRule("test"); err != nil {
 		t.Fatalf("ensureL3mdevRule (second): %v", err)
+	}
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		if prefs, _ := l3mdevRulePrefs(family); len(prefs) != 1 {
+			t.Errorf("family %d: l3mdev rules at %v, want one", family, prefs)
+		}
 	}
 }
 
@@ -98,7 +100,7 @@ func TestCreateDeleteVrf(t *testing.T) {
 		t.Fatalf("LinkAdd dummy: %v", err)
 	}
 
-	ifindex, err := m.CreateVrf("vrf-t", 100, []string{"vrftest0"}, true, false)
+	ifindex, err := m.CreateVrf("vrf-t", 100, []string{"vrftest0"}, l3mdevOn(), false)
 	if err != nil {
 		// EOPNOTSUPP = the kernel has no vrf module (CI loads it via
 		// modprobe; a minimal dev kernel may not ship it at all).
@@ -129,19 +131,19 @@ func TestCreateDeleteVrf(t *testing.T) {
 	// An adopt with unspecified members/l3mdev (the CLI defaults) must MERGE
 	// into the tracked entry, not weaken it: the recorded members and l3mdev
 	// flag survive so a post-reboot Reconcile recreates the full device.
-	if again, err := m.CreateVrf("vrf-t", 100, nil, false, false); err != nil || again != ifindex {
+	if again, err := m.CreateVrf("vrf-t", 100, nil, nil, false); err != nil || again != ifindex {
 		t.Errorf("adopt = (%d, %v), want (%d, nil)", again, err, ifindex)
 	}
 	if vrfs := m.ListVrfs(); len(vrfs) != 1 ||
 		len(vrfs[0].Members) != 1 || vrfs[0].Members[0] != "vrftest0" || !vrfs[0].EnableL3mdevRule {
 		t.Errorf("adopt weakened the state entry: %+v", vrfs)
 	}
-	if _, err := m.CreateVrf("vrf-t", 200, nil, false, false); err == nil ||
+	if _, err := m.CreateVrf("vrf-t", 200, nil, nil, false); err == nil ||
 		!strings.Contains(err.Error(), "table") {
 		t.Errorf("table-mismatch adopt: err = %v, want table error", err)
 	}
 	// Adopting a non-VRF link by name refuses.
-	if _, err := m.CreateVrf("vrftest0", 100, nil, false, false); err == nil {
+	if _, err := m.CreateVrf("vrftest0", 100, nil, nil, false); err == nil {
 		t.Error("adopting a dummy link as VRF: want error")
 	}
 
@@ -233,4 +235,10 @@ func TestCreateDeleteBridge(t *testing.T) {
 	if len(m.ListBridges()) != 0 {
 		t.Errorf("state still holds bridges after delete: %+v", m.ListBridges())
 	}
+}
+
+// l3mdevOn is an enable_l3mdev_rule: true for CreateVrf.
+func l3mdevOn() *bool {
+	on := true
+	return &on
 }

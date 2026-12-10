@@ -182,7 +182,7 @@ type fakeDeviceOps struct {
 	noUnreachable map[string]bool
 }
 
-func (f *fakeDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev, noUnreachable bool) (uint32, error) {
+func (f *fakeDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev *bool, noUnreachable bool) (uint32, error) {
 	if f.createErr != nil {
 		return 0, f.createErr
 	}
@@ -691,4 +691,64 @@ func mustEnsure(t *testing.T, m *Manager, name string) VRF {
 		t.Fatalf("Ensure(%q): %v", name, err)
 	}
 	return v
+}
+
+type fakeL3mdevKeeper struct {
+	calls                   int
+	need, optedOut, tenants []string
+}
+
+func (k *fakeL3mdevKeeper) KeepL3mdevRule(need, optedOut, tenantIfaces []string) {
+	k.calls++
+	k.need, k.optedOut, k.tenants = need, optedOut, tenantIfaces
+}
+
+// Reconcile hands the l3mdev rule keeper the VRFs with a kernel device and
+// an AC in the ingress map, split by enable_l3mdev_rule: false. A VRF
+// without a device, without an AC, or with only a gone AC is left out.
+func TestManager_ReconcileKeepsTheL3mdevRule(t *testing.T) {
+	m := NewManager()
+	k := &fakeL3mdevKeeper{}
+	m.SetL3mdevRuleKeeper(k)
+	devices := map[string]Device{
+		"dflt":   {TableID: 100},
+		"on":     {TableID: 101, EnableL3mdevRule: true},
+		"off":    {TableID: 102, L3mdevRuleOptOut: true},
+		"noac":   {TableID: 103},
+		"goneac": {TableID: 104},
+	}
+	for name, d := range devices {
+		mustEnsure(t, m, name)
+		if _, err := m.SetDevice(name, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustEnsure(t, m, "nodev")
+	for name, ifname := range map[string]string{"dflt": "eth1", "on": "eth2", "off": "eth3", "nodev": "eth4"} {
+		if _, err := m.AddAC(name, AC{Interface: ifname}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.AddAC("goneac", AC{Interface: "gone0"}); err != nil {
+		t.Fatal(err)
+	}
+	m.MarkRuntimeAC("goneac", AC{Interface: "gone0"}, false)
+	known := resolver(map[string]uint32{"eth1": 11, "eth2": 12, "eth3": 13, "eth4": 14})
+	res := func(n string) (uint32, error) {
+		if n == "gone0" {
+			return 0, fmt.Errorf("%w: %s", ErrInterfaceGone, n)
+		}
+		return known(n)
+	}
+	if err := m.Reconcile(res, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	if k.calls != 1 {
+		t.Fatalf("keeper called %d times, want 1", k.calls)
+	}
+	if !slices.Equal(k.need, []string{"dflt", "on"}) || !slices.Equal(k.optedOut, []string{"off"}) ||
+		!slices.Equal(k.tenants, []string{"eth1", "eth3", "eth2"}) {
+		t.Errorf("keeper got need %v, opted out %v, tenant interfaces %v; want [dflt on], [off], [eth1 eth3 eth2]",
+			k.need, k.optedOut, k.tenants)
+	}
 }
