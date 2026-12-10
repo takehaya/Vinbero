@@ -198,7 +198,7 @@ func (m *ResourceManager) addL3mdevRuleIfMissing(family int, name string, rules 
 		return fmt.Errorf("add the %s l3mdev rule: %w", name, err)
 	}
 	m.logger.Info("Added the l3mdev ip rule: the namespace had none, and without it the kernel routes "+
-		"a packet from a VRF's AC in the main table",
+		"a packet from a VRF's AC in the main table. To keep it out, set enable_l3mdev_rule: false on the VRFs in reason",
 		zap.String("family", name), zap.Int("pref", l3mdevRulePriority), zap.String("reason", reason))
 	return nil
 }
