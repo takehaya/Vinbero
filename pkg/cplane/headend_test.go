@@ -30,6 +30,8 @@ type fakeHeadendOps struct {
 	// beforeCreate, when set, runs before each v4 write, outside mu: what
 	// else happens while an apply is in progress.
 	beforeCreate func(prefix string)
+	// beforeDelete, when set, runs before each v4 delete, outside mu.
+	beforeDelete func(prefix string)
 }
 
 // maskKey is what the real map does to a prefix before it becomes a key.
@@ -154,6 +156,9 @@ func (f *fakeHeadendOps) failDelete(prefix string) {
 
 func (f *fakeHeadendOps) DeleteHeadendV4(rawPrefix string, requester bpf.OwnerTag) error {
 	p := maskKey(rawPrefix)
+	if hook := f.deleteHook(); hook != nil {
+		hook(p)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if p == f.failDel {
@@ -514,4 +519,10 @@ func TestRedeclaringAnUnmaskedPrefixDoesNotChurn(t *testing.T) {
 	if second.Created != 0 {
 		t.Errorf("redeclaring the same set created %d entries again", second.Created)
 	}
+}
+
+func (f *fakeHeadendOps) deleteHook() func(string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.beforeDelete
 }

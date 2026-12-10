@@ -236,9 +236,6 @@ type plugin struct {
 	// fails on a route it is replayed, which would otherwise keep the
 	// counter below maxRestarts and restart it forever.
 	replayed bool
-	// dead marks an instance that failed and was not restarted, so events
-	// stop being handed to a module that cannot take them.
-	dead bool
 	// counters holds this plugin's observable statistics.
 	counters *counters
 	// snapshotting is set while a rib replay is in flight for this plugin.
@@ -249,12 +246,6 @@ type plugin struct {
 	// plugin that is dropping events is by definition slow, so a replay
 	// per drop would pile up without bound.
 	snapshotting bool
-	// registering is set while the registration that installed this
-	// instance has yet to take over its predecessor's groups or prune its
-	// outputs: a snapshot then would publish into a store that is about to
-	// be replaced, so none starts. The registration replay follows. Guarded
-	// by Manager.mu.
-	registering bool
 	// pendingSnapshots covers restart/registration and the handoff to an
 	// asynchronous replay before its goroutine sets snapshotting.
 	// Guarded by Manager.mu.
@@ -667,13 +658,16 @@ func slotSet(slots []uint32) map[uint32]struct{} {
 // change keeps the existing fail-closed prune. Backend, module and business
 // configuration do not define authority. Retention also requires unchanged
 // opaque configuration; an observer may never re-declare output. Caller holds m.mu.
+//
+// A replay in progress does not prevent retention. Outputs are applied only
+// by a published, ready instance, so what is installed while the old one
+// replays is its last published set (or nothing, after an input fault
+// removed it); a fault or a pending cleanup still flushes (inputHandoffClean).
 func sameInputAuthority(old *plugin, reg Registration) bool {
-	if old == nil || old.dead || old.reg.Input == nil || reg.Input == nil {
+	if old == nil || old.isDead() || old.reg.Input == nil || reg.Input == nil {
 		return false
 	}
-	ready, _, _ := old.ops.InputState()
-	return ready &&
-		proto.Equal(old.reg.Input, reg.Input) &&
+	return proto.Equal(old.reg.Input, reg.Input) &&
 		reflect.DeepEqual(old.reg.Families, reg.Families) &&
 		reflect.DeepEqual(old.reg.Behaviors, reg.Behaviors) &&
 		reflect.DeepEqual(old.reg.Capabilities, reg.Capabilities) &&
@@ -780,7 +774,7 @@ func (m *Manager) installPluginGeneration(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old, existed = m.plugins[reg.Name]
-	wasInactive = !existed || old.dead
+	wasInactive = !existed || old.isDead()
 	if wasInactive && m.tentativeClaims != nil && m.tentativeClaims.plugin == reg.Name {
 		// Determine visibility at the generation swap itself: if old died
 		// asynchronously during build or subscribe, pin tentativeClaims to
@@ -791,7 +785,6 @@ func (m *Manager) installPluginGeneration(
 	preserveInput = sameInputAuthority(old, reg) && bytes.Equal(old.reg.Config, reg.Config)
 	// Reserve registration replay before the new generation becomes observable.
 	p.pendingSnapshots++
-	p.registering = true
 	// So is the name's refusal record, so that no read of the plugin's
 	// stats sees this generation without a refusal its predecessor shows.
 	m.shareRefusalLocked(reg.Name, p.ops)
@@ -871,11 +864,21 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	}
 
 	old, existed, wasInactive, preserveInput, inst := m.installPluginGeneration(reg, p, cancel)
+	unstopped := old
+	if !existed {
+		unstopped = nil
+	}
+	windowEnded := false
 	defer func() {
+		// An exit that did not end the window, a panic, leaves the
+		// generation dead rather than half taken over, and no predecessor
+		// running outside the registry. A window handOver ended is left as
+		// it ended.
+		if !windowEnded {
+			m.endRegistration(ctx, p, unstopped)
+		}
 		m.mu.Lock()
-		// An exit before the takeover, a panic included, leaves no
-		// instance that never snapshots again.
-		p.pendingSnapshots, p.registering = p.pendingSnapshots-1, false
+		p.pendingSnapshots--
 		m.mu.Unlock()
 	}()
 
@@ -889,8 +892,11 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	if existed {
 		// Stop the old instance without flushing: the new one inherits the
 		// owner tag and re-declares over the same state. This also cancels its
-		// subscription, ending the overlap.
+		// subscription, ending the overlap. It stays the exit's to stop until
+		// the teardown returns: each step of it is safe to repeat, so the
+		// exit finishes one that panicked part way.
 		m.teardown(ctx, old)
+		unstopped = nil
 	}
 	// The new instance's first headend apply reads the maps in full rather
 	// than diffing against the reconciler's record of its predecessor's, as
@@ -898,31 +904,10 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	// more, so nothing re-creates that record before the new one publishes.
 	p.ops.headend.ForgetApplied(p.ops.owner)
 
-	// The state under this owner is inherited whether it came from the
-	// instance just torn down or from before a daemon restart, and a
-	// registration must remove what its capabilities or scope no longer cover.
-	// The plugin cannot do this itself: its own declaration of that state is
-	// now refused, and refused whole, so it would simply stop reconciling with
-	// the old entries still installed.
-	//
-	// Not gated on having replaced something: a restore goes through here with
-	// nothing in the registry and its predecessor's writes still pinned in the
-	// maps, which is the same situation. An unchanged input authority and
-	// byte-identical configuration can keep the last complete forwarding set
-	// until the replacement's replay publishes. Recheck after closing the old
-	// worker: its final in-flight call may have discovered an input/output
-	// fault.
-	if !preserveInput || !old.ops.inputHandoffClean() {
-		if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
-			return m.failPrune(ctx, reg, p, removed, err)
-		} else if removed > 0 {
-			m.logger.Info("removed the state outside a plugin's new capabilities or scope",
-				zap.String("plugin", reg.Name), zap.Int("removed", removed))
-		}
-	} else {
-		// The old instance's groups stay installed, so the new one takes
-		// them over: its first epoch removes those it does not declare.
-		p.ops.inheritGroups(old.ops)
+	err = m.handOver(ctx, reg, p, old, preserveInput)
+	windowEnded = true
+	if err != nil {
+		return err
 	}
 	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
 
@@ -932,9 +917,6 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		}
 	}
 
-	m.mu.Lock()
-	p.registering = false
-	m.mu.Unlock()
 	if m.snapshots != nil {
 		m.snapshot(p)
 	} else {
@@ -956,6 +938,50 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		zap.Bool("replaced", existed),
 		zap.Int("behaviors", len(reg.Behaviors)),
 		zap.Strings("capabilities", reg.Capabilities.Names()))
+	return nil
+}
+
+// takeOverOwnerState decides what a new generation does with the state
+// under its owner tag before its replay publishes.
+//
+// The state under this owner is inherited whether it came from the
+// instance just torn down or from before a daemon restart, and a
+// registration must remove what its capabilities or scope no longer cover.
+// The plugin cannot do this itself: its own declaration of that state is
+// now refused, and refused whole, so it would simply stop reconciling with
+// the old entries still installed.
+//
+// Not gated on having replaced something: a restore goes through here with
+// nothing in the registry and its predecessor's writes still pinned in the
+// maps, which is the same situation. An unchanged input authority and
+// byte-identical configuration can keep the last complete forwarding set
+// until the replacement's replay publishes. Recheck after closing the old
+// worker: its final in-flight call may have discovered an input/output
+// fault.
+func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
+	if preserveInput && old.ops.inputHandoffClean() {
+		// The old instance's groups stay installed, so the new one takes
+		// them over: its first epoch removes those it does not declare.
+		// What is installed is made what the groups record, since no
+		// epoch would repair a difference a failed apply left.
+		p.ops.inheritGroups(old.ops)
+		removed, err := p.ops.matchInheritedGroups()
+		if err == nil {
+			if removed > 0 {
+				m.logger.Info("removed headends no group of the previous instance held",
+					zap.String("plugin", reg.Name), zap.Int("removed", removed))
+			}
+			return nil
+		}
+		m.logger.Warn("could not make the headends match the groups of the previous instance; flushing instead",
+			zap.String("plugin", reg.Name), zap.Error(err))
+	}
+	if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
+		return m.failPrune(ctx, reg, p, removed, err)
+	} else if removed > 0 {
+		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
+			zap.String("plugin", reg.Name), zap.Int("removed", removed))
+	}
 	return nil
 }
 
@@ -1270,6 +1296,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		EncapSource:       m.encapSource,
 		Logger:            m.logger.Named("plugin." + reg.Name),
 		ApplyMutex:        &m.applyMu,
+		takingOver:        true,
 		Capabilities:      reg.Capabilities,
 		Guard:             NewGuard(reg.Scope, m.locatorInfo, m.vrfBindings),
 		Behaviors:         reg.Behaviors,
@@ -1422,13 +1449,13 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		// It is out of the registry and its instance is closed, so it is
 		// no longer running; the state it could not remove is what is left
 		// to deal with. Put it back so the operator can retry.
+		p.ops.removalFailed()
 		m.mu.Lock()
 		if _, taken := m.plugins[name]; !taken {
-			// Marked dead: the instance is closed and the worker stopped,
-			// so nothing about it is running. It is back in the registry
-			// only so the operator can see the state it could not remove
-			// and retry the removal.
-			p.dead = true
+			// Removal failed, a dead state: the instance is closed and the
+			// worker stopped, so nothing about it is running. It is back in
+			// the registry only so the operator can see the state it could
+			// not remove and retry the removal.
 			m.plugins[name] = p
 		}
 		m.mu.Unlock()
@@ -1439,8 +1466,8 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	if err := m.store.Remove(name); err != nil {
 		// Keep a stopped registration and its claims until the durable
 		// removal succeeds, so an operator can see the failure and retry.
+		p.ops.removalFailed()
 		m.mu.Lock()
-		p.dead = true
 		m.plugins[name] = p
 		m.mu.Unlock()
 		m.notifyPluginClaimsOffline(name)
@@ -1466,7 +1493,8 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 }
 
 // teardown stops delivery and closes an instance without touching the
-// state it wrote.
+// state it wrote. Each step is safe to repeat, so a teardown that panicked
+// part way can be run again to finish it (a registration's exit does).
 func (m *Manager) teardown(ctx context.Context, p *plugin) {
 	m.mu.Lock()
 	cancel := p.cancel
@@ -1538,8 +1566,24 @@ func (m *Manager) List() []string {
 func (m *Manager) instanceFailed(p *plugin, cause error) {
 	m.mu.Lock()
 	current, ok := m.plugins[p.name]
-	if !ok || current != p || p.dead {
+	if !ok || current != p {
 		// Already replaced or removed; nothing to restart.
+		m.mu.Unlock()
+		return
+	}
+	switch p.ops.generation() {
+	case genHolds:
+	case genTakingOver, genHandingOver:
+		// It does not hold the owner yet: neither a restart nor an input
+		// cleanup may touch what its predecessor may still write. It dies.
+		m.mu.Unlock()
+		m.markPluginDead(p)
+		m.logger.Error("a replacing control-plane plugin failed before it took over; it is stopped, not restarted",
+			zap.String("plugin", p.name), zap.Error(cause))
+		return
+	default:
+		// Dead already (a second failure queued behind the first) or
+		// retired: nothing to restart.
 		m.mu.Unlock()
 		return
 	}
@@ -1566,8 +1610,7 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 
 	if restarts > maxRestarts {
 		m.markPluginDead(p)
-		m.logger.Error("control-plane plugin stopped after repeated failures; "+
-			"its data-plane state is left in place for inspection",
+		m.logger.Error("control-plane plugin stopped after repeated failures; "+deadStateFate(p.reg),
 			zap.String("plugin", p.name),
 			zap.Int("restarts", restarts-1),
 			zap.Error(cause))
@@ -1662,7 +1705,7 @@ func (m *Manager) launchSnapshotLocked(p *plugin, after func()) {
 // repayInputRecoveryLocked transfers completed cleanup's replay request to
 // pending delivery atomically with stats. The caller holds m.mu.
 func (m *Manager) repayInputRecoveryLocked(p *plugin) {
-	if m.plugins[p.name] != p || p.dead || !p.ops.takeInputRecoveryReplay() {
+	if m.plugins[p.name] != p || p.isDead() || !p.ops.takeInputRecoveryReplay() {
 		return
 	}
 	m.launchSnapshotLocked(p, nil)
@@ -1674,7 +1717,7 @@ func (m *Manager) repayInputRecoveryLocked(p *plugin) {
 func (m *Manager) repaySnapshotDebt(p *plugin) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.plugins[p.name] != p || p.dead || !p.worker.takeSnapshotDebt() {
+	if m.plugins[p.name] != p || p.isDead() || !p.worker.takeSnapshotDebt() {
 		return
 	}
 	m.launchSnapshotLocked(p, nil)
@@ -1697,7 +1740,7 @@ const (
 // not run on the BGP watch goroutine.
 func (m *Manager) snapshot(p *plugin) {
 	m.mu.Lock()
-	if current := m.plugins[p.name]; current != p || p.dead || p.registering {
+	if current := m.plugins[p.name]; current != p || p.ops.generation() != genHolds {
 		m.mu.Unlock()
 		return
 	}
@@ -1724,7 +1767,7 @@ func (m *Manager) snapshot(p *plugin) {
 		}
 	}
 	m.mu.Lock()
-	if m.plugins[p.name] != p || p.dead {
+	if m.plugins[p.name] != p || p.isDead() {
 		p.snapshotting = false
 		m.mu.Unlock()
 		return
@@ -1807,7 +1850,7 @@ func (m *Manager) snapshot(p *plugin) {
 // queued for a failed instance must never publish its replacement's state.
 func (m *Manager) publish(p *plugin, inst pluginInstance) {
 	m.mu.Lock()
-	live := m.plugins[p.name] == p && p.inst == inst && !p.dead
+	live := m.plugins[p.name] == p && p.inst == inst && !p.isDead()
 	m.mu.Unlock()
 	if !live {
 		return
@@ -1867,7 +1910,7 @@ func (m *Manager) snapshotFor(name string) error {
 func (m *Manager) tick(p *plugin) error {
 	m.mu.Lock()
 	inst := p.inst
-	dead := p.dead
+	dead := p.isDead()
 	m.mu.Unlock()
 	if dead {
 		return nil
@@ -2033,7 +2076,7 @@ func (m *Manager) sweepSources(p *plugin) time.Duration {
 func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
 	m.mu.Lock()
 	p, ok := m.plugins[name]
-	dead := ok && p.dead
+	dead := ok && p.isDead()
 	m.mu.Unlock()
 	if !ok || dead {
 		return false
@@ -2100,7 +2143,7 @@ func (m *Manager) WaitRestored(ctx context.Context, bound time.Duration) bool {
 	m.mu.Lock()
 	running := make([]*plugin, 0, len(m.plugins))
 	for _, p := range m.plugins {
-		if !p.dead {
+		if !p.isDead() {
 			running = append(running, p)
 		}
 	}

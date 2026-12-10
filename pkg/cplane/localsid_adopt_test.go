@@ -566,7 +566,7 @@ func TestWaitRestoredIsBounded(t *testing.T) {
 	m := &Manager{plugins: map[string]*plugin{}}
 	w := &worker{}
 	w.submitted = 1
-	m.plugins["slow"] = &plugin{name: "slow", worker: w}
+	m.plugins["slow"] = &plugin{name: "slow", worker: w, ops: &PluginOps{}}
 	start := time.Now()
 	if m.WaitRestored(context.Background(), 20*time.Millisecond) {
 		t.Fatal("a plugin that never caught up was reported restored")
@@ -579,7 +579,7 @@ func TestWaitRestoredIsBounded(t *testing.T) {
 	if m.WaitRestored(ctx, time.Hour) {
 		t.Fatal("a cancelled wait was reported complete")
 	}
-	m.plugins["slow"].dead = true
+	forceGeneration(m.plugins["slow"].ops, genDeadKept)
 	if !m.WaitRestored(context.Background(), time.Millisecond) {
 		t.Fatal("a dead plugin held the wait")
 	}

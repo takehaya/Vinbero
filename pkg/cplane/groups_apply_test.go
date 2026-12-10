@@ -184,7 +184,9 @@ func TestGroupsFailureIsKeptPerGroup(t *testing.T) {
 		t.Errorf("failure = %q, want b and c named", failure)
 	}
 	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.4/32/4")
-	if keys := slices.Sorted(mapsKeys(p.groupDecl)); !slices.Equal(keys, []string{"b", "c"}) || p.inputHandoffClean() {
+	// A pending group does not stop a successor from taking the groups
+	// over: its replay restates them.
+	if keys := slices.Sorted(mapsKeys(p.groupDecl)); !slices.Equal(keys, []string{"b", "c"}) || !p.inputHandoffClean() {
 		t.Errorf("pending = %v, handoff clean %t", keys, p.inputHandoffClean())
 	}
 
@@ -497,9 +499,11 @@ func TestGroupsClaimOnAKeptEntryDoesNotBlockItsHolder(t *testing.T) {
 	}
 }
 
-// Retiring an instance keeps its group state, so a failed or pending group
-// still makes the handoff unclean and the successor flushes.
-func TestGroupsRetireKeepsTheHandoffUnclean(t *testing.T) {
+// Retiring an instance keeps its group state, and a failed or pending group
+// leaves the handoff clean: the successor takes the installed groups over,
+// its replay restates the group the host could not apply, and nothing it
+// still wants is flushed.
+func TestGroupsRetireKeepsTheHandoffClean(t *testing.T) {
 	p, f := compositionOps(t)
 	if err := f.CreateHeadendV4("10.0.0.5/32", groupEntry(5), bpf.OwnerRPC); err != nil {
 		t.Fatal(err)
@@ -514,8 +518,8 @@ func TestGroupsRetireKeepsTheHandoffUnclean(t *testing.T) {
 		t.Fatal("group a was applied over another owner's entry")
 	}
 	p.retire()
-	if p.inputHandoffClean() {
-		t.Error("a retired instance with a pending group reported a clean handoff")
+	if _, pending := p.groupDecl["a"]; !pending || !p.inputHandoffClean() {
+		t.Errorf("after retirement: pending %t, handoff clean %t", pending, p.inputHandoffClean())
 	}
 }
 

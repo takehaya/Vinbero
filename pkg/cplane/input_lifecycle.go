@@ -102,9 +102,14 @@ func (p *PluginOps) cleanupInput() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	retired := p.retired
+	// Only the holder, or a dead plugin's ops that owe the removal
+	// (cleanupDead), remove the owner's state. One that does not hold the
+	// owner yet leaves the cleanup owed (inputCleanupPending) to the
+	// handover's end; retired ops handed the owner off. With applyMu held,
+	// no move changes this meanwhile.
+	removes := p.gen.removesOwnerState()
 	p.mu.Unlock()
-	if retired {
+	if !removes {
 		return nil
 	}
 	var errs []error

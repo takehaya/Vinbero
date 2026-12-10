@@ -45,11 +45,14 @@ type PluginOps struct {
 	inputReady, inputReplaying       bool
 	inputFault                       string
 	inputCleanupPending              bool
-	inputRecoveryReplay              bool
-	inputEpoch                       uint64
-	owner                            bpf.OwnerTag
-	headend                          *headend.Reconciler
-	caps                             wasm.Capabilities
+	// bindingReconcileOwed: a binding edit arrived while the generation
+	// took over or was handed over to; the handover\'s end applies it.
+	bindingReconcileOwed bool
+	inputRecoveryReplay  bool
+	inputEpoch           uint64
+	owner                bpf.OwnerTag
+	headend              *headend.Reconciler
+	caps                 wasm.Capabilities
 	// behaviors are the endpoint behavior codepoints the registration
 	// claimed, which bound what an advertisement may carry.
 	behaviors []uint16
@@ -109,8 +112,14 @@ type PluginOps struct {
 	applyMu *sync.Mutex
 
 	mu sync.Mutex
-	// Retirement is permanent: a replacement gets its own ops, even for the same owner.
-	retired bool
+	// gen is the generation's life (lifecycle.go): whether it is fenced,
+	// dead, holds the owner or owes the removal of the owner's state. It is
+	// guarded by genMu, a leaf lock, and written only by moveLocked, whose
+	// caller holds mu, so a reader holding mu may read it directly.
+	genMu sync.Mutex
+	gen   generationState
+	// deadCleanupFailed is whether a failure of that removal was logged.
+	deadCleanupFailed bool
 	// open holds the transactions the plugin has begun but not finished.
 	open map[uint64]*applyTxn
 	// nextGen numbers transactions. It never restarts within an instance,
@@ -189,6 +198,9 @@ type PluginOpsConfig struct {
 	// VRF but the global one.
 	VRFs         vrf.Directory
 	StrictInputs bool
+	// takingOver starts the ops as a generation a registration is replacing
+	// the owner's holder with, rather than as the holder.
+	takingOver bool
 	// Owner is the tag every write by this plugin carries.
 	Owner bpf.OwnerTag
 	// Headend is the map surface the plugin's declarations reconcile into.
@@ -278,7 +290,12 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 	if applyMu == nil {
 		applyMu = &sync.Mutex{}
 	}
+	gen := genHolds
+	if cfg.takingOver {
+		gen = genTakingOver
+	}
 	return &PluginOps{
+		gen:      gen,
 		owner:    cfg.Owner,
 		services: cfg.Services, policy: cfg.Policy, resolveMUPInstance: cfg.ResolveMUPInstance,
 		vrfs:           cfg.VRFs,
@@ -373,7 +390,7 @@ func (p *PluginOps) ApplyBegin(kind uint32) (uint64, error) {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.retired {
+	if p.gen.fenced() {
 		return 0, fmt.Errorf("plugin registration retired")
 	}
 	if p.strictInputs && p.inputFault != "" {
@@ -582,7 +599,7 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 // is only recorded: see the staged field.
 func (p *PluginOps) Publish() error {
 	p.mu.Lock()
-	if p.retired {
+	if p.gen.fenced() {
 		p.mu.Unlock()
 		return fmt.Errorf("plugin registration retired")
 	}
@@ -626,7 +643,7 @@ func (p *PluginOps) Publish() error {
 func (p *PluginOps) holdForRetry(txn *applyTxn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.retired {
+	if p.gen.fenced() {
 		return
 	}
 	if p.pending == nil {
@@ -651,8 +668,11 @@ func (p *PluginOps) holdForRetry(txn *applyTxn) {
 // arrives is what repairs it.
 func (p *PluginOps) RetryPending() {
 	p.mu.Lock()
-	if p.retired {
+	if p.gen.fenced() {
 		p.mu.Unlock()
+		// A dead plugin's worker keeps running for this: its timer is
+		// what retries the removal of the state the plugin left.
+		_ = p.cleanupDead()
 		return
 	}
 	if p.strictInputs && !p.inputReady {
@@ -1222,7 +1242,7 @@ func chunkSize(msg *v1.PluginApplyChunk) int {
 func (p *PluginOps) isStale(txn *applyTxn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.retired || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady || txn.seq < p.lastDesired[txn.kind])) || (txn.seq != 0 && txn.seq < p.lastApplied[txn.kind])
+	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady || txn.seq < p.lastDesired[txn.kind])) || (txn.seq != 0 && txn.seq < p.lastApplied[txn.kind])
 }
 
 // markApplied records this transaction as the newest of its kind, once its
@@ -1314,7 +1334,7 @@ func (p *PluginOps) BeginInstance() {
 	p.headend.ForgetApplied(p.owner)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.retired {
+	if p.gen.fenced() {
 		return
 	}
 	p.open = make(map[uint64]*applyTxn)
@@ -1354,22 +1374,126 @@ func (p *PluginOps) DiscardTransactions() {
 // does not declare again. An epoch stays open until the plugin states its
 // declaration complete, so requiring it closed would flush a plugin that
 // had a declaration refused, or has not stated one, at every replacement.
+//
+// Neither does a group declaration still pending, or one that failed: it
+// is a difference between what the plugin declared last and what is
+// installed, and the successor's replay restates every group it wants.
+// Flushing instead would remove every output the successor is about to
+// declare again. A group its sources condemned that could not be removed
+// does make it unclean: that group is withdrawn state, which a successor
+// that took it over would keep installed until a replay it may not get.
 func (p *PluginOps) inputHandoffClean() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.strictInputs && p.inputFault == "" && !p.inputCleanupPending &&
 		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0 &&
-		len(p.groupDecl) == 0 && p.groupFailure == ""
+		p.groups.sources.pendingRemovals() == 0
+}
+
+// matchInheritedGroups makes the headends under the owner exactly what the
+// groups a successor took over record, and reports how many it removed.
+// Every headend a plugin with an input policy installs belongs to a group
+// (the composition's is the group ""), but a group apply that fails partway
+// keeps what it already wrote while the store keeps the group as it was: an
+// entry no group records, or a recorded entry holding another value; a
+// delete that removed an entry but not its owner record leaves a bare
+// reservation. The instance that failed applies its next declaration in
+// full, which repairs all of that; a successor may apply nothing, and its
+// epoch removes only the groups recorded. Called by the registration that
+// hands the groups over, before the successor publishes. A full apply of
+// the recorded set removes every other key the owner holds, a bare owner
+// record included. Nothing is written when they match.
+func (p *PluginOps) matchInheritedGroups() (int, error) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.headend.ForgetApplied(p.owner)
+	want := recordedHeadends(&p.groups)
+	var (
+		removed  int
+		firstErr error
+	)
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		held, err := p.headend.OwnedEntries(p.owner, af)
+		var reserved int
+		if err == nil {
+			// OwnedEntries lists only keys whose entry is present.
+			reserved, err = p.headend.OwnedCount(p.owner, af)
+		}
+		if err == nil && reserved == len(held) && headendsMatch(af, held, want[af]) {
+			continue
+		}
+		if err == nil {
+			var res ApplyResult
+			res, err = p.headend.ApplySet(p.owner, af, desiredHeadends(want[af]), -1)
+			removed += res.Pruned
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	// The successor's first apply still reads the maps in full.
+	p.headend.ForgetApplied(p.owner)
+	return removed, firstErr
+}
+
+// recordedHeadends is every headend the store's groups record, by family.
+func recordedHeadends(s *groupStore) map[AddressFamily]map[headendOutput]bpf.HeadendEntry {
+	out := map[AddressFamily]map[headendOutput]bpf.HeadendEntry{AFv4: {}, AFv6: {}}
+	for _, g := range s.groups {
+		for o, e := range g.headends {
+			out[o.af][o] = e
+		}
+	}
+	return out
+}
+
+// headendsMatch reports whether held is exactly want.
+func headendsMatch(af AddressFamily, held []HeadendDesired, want map[headendOutput]bpf.HeadendEntry) bool {
+	if len(held) != len(want) {
+		return false
+	}
+	for _, e := range held {
+		id, err := headend.Key(af, e)
+		w, ok := want[headendOutput{af: af, id: id}]
+		if err != nil || !ok || e.Entry == nil || *e.Entry != w {
+			return false
+		}
+	}
+	return true
+}
+
+func desiredHeadends(set map[headendOutput]bpf.HeadendEntry) []HeadendDesired {
+	out := make([]HeadendDesired, 0, len(set))
+	for o, e := range set {
+		out = append(out, o.desired(&e))
+	}
+	return out
 }
 
 // retire fences saved callbacks and transactions before the owner is handed off.
-// Flush remains available so failed cleanup can be retried.
+// Flush remains available so failed cleanup can be retried. Whoever retires
+// the ops takes the owner over, so a dead plugin's own cleanup ends here.
 func (p *PluginOps) retire() {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.retired = true
+	p.fenceLocked()
+	p.moveLocked(genRetired)
+}
+
+// removalFailed records an unregistration whose removal failed.
+func (p *PluginOps) removalFailed() {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.moveLocked(genRemovalFailed)
+}
+
+// fenceLocked drops what the plugin declared and has not applied, for a
+// move into a fenced state. The caller holds applyMu and p.mu.
+func (p *PluginOps) fenceLocked() {
 	p.inputEpoch++
 	p.inputReady = false
 	p.published = false
@@ -1378,8 +1502,8 @@ func (p *PluginOps) retire() {
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	p.pending = nil
-	// The group declarations stay: whether they were all applied decides
-	// whether a successor may keep the outputs (inputHandoffClean).
+	// The group declarations stay for the output state, but are never
+	// applied (groupsLiveLocked): a successor's replay restates them.
 }
 
 func (p *PluginOps) pruneOutOfScopeHeadendsLocked() (int, error) {
@@ -1543,9 +1667,9 @@ func (p *PluginOps) ReconcileAdvertised(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	retired := p.retired
+	follows := p.bindingsFollowedLocked()
 	p.mu.Unlock()
-	if retired {
+	if !follows {
 		return 0, nil
 	}
 	return p.reconcileAdvertisedLocked(ctx)

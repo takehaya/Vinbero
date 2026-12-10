@@ -108,7 +108,7 @@ func (m *Manager) claimedHolderOf(holders BehaviorHolders, behavior uint16) (str
 		return "", false
 	}
 	p, running := m.plugins[name]
-	if !running || p.dead {
+	if !running || p.isDead() {
 		return "", false
 	}
 	return name, true
@@ -118,7 +118,7 @@ func (m *Manager) isPluginLive(name string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.plugins[name]
-	return ok && !p.dead
+	return ok && !p.isDead()
 }
 
 func (m *Manager) notifyPluginClaimsOffline(name string) {
@@ -130,11 +130,29 @@ func (m *Manager) notifyPluginClaimsOffline(name string) {
 	}
 }
 
+// markPluginDead stops a plugin the host gave up restarting. A plugin with
+// an input policy is fenced and its owner's state removed (dead.go); a
+// failed removal is retried by its worker's timer, and the plugin shows
+// cleanup pending until then. It runs on the plugin's worker goroutine
+// (instanceFailed from the worker's onFail), where every guest call of the
+// plugin runs. The mark is published after the fence, which waits for a
+// host operation holding the apply lock (a binding reconcile), so nothing
+// of the plugin applies once it shows dead.
+//
+// The death is the generation's (lifecycle.go), recorded once: a second
+// mark moves nothing. A generation that does not hold the owner yet
+// removes nothing here.
 func (m *Manager) markPluginDead(p *plugin) {
-	m.mu.Lock()
-	p.dead = true
-	m.mu.Unlock()
+	if p.ops.die() == deathOfHolder {
+		m.afterHolderDeath(p)
+	}
+}
+
+// afterHolderDeath withdraws the VRF routes advertised towards a dead
+// holder's SIDs, before the SIDs are removed, and runs the removal it owes.
+func (m *Manager) afterHolderDeath(p *plugin) {
 	m.notifyPluginClaimsOffline(p.name)
+	_ = p.ops.cleanupDead()
 }
 
 // withdrawDroppedClaims withdraws VRF auto-export routes for behaviors dropped

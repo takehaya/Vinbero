@@ -145,7 +145,7 @@ func TestInputHandoffRetainsForwardingUntilReplay(t *testing.T) {
 }
 
 func TestInputHandoffRevocationStillFlushes(t *testing.T) {
-	for _, change := range []string{"policy", "scope", "capability", "limits", "restore", "input_fault", "output_fault", "not_ready", "cleanup_pending", "dead"} {
+	for _, change := range []string{"policy", "scope", "capability", "limits", "restore", "input_fault", "output_fault", "cleanup_pending", "dead"} {
 		t.Run(change, func(t *testing.T) {
 			f := &handoffMaps{serviceFake: newServiceFake()}
 			src := &handoffSource{compositionSource: &compositionSource{newFakeSource()}}
@@ -181,16 +181,12 @@ func TestInputHandoffRevocationStillFlushes(t *testing.T) {
 				m.plugins["handoff"].ops.noteInputLoss()
 			case "dead":
 				m.mu.Lock()
-				m.plugins["handoff"].dead = true
+				forceGeneration(m.plugins["handoff"].ops, genDeadKept)
 				m.mu.Unlock()
-			case "not_ready", "cleanup_pending":
+			case "cleanup_pending":
 				p := m.plugins["handoff"].ops
 				p.mu.Lock()
-				if change == "not_ready" {
-					p.inputReady = false
-				} else {
-					p.inputCleanupPending = true
-				}
+				p.inputCleanupPending = true
 				p.mu.Unlock()
 			case "output_fault":
 				p := m.plugins["handoff"].ops

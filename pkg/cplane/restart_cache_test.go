@@ -68,7 +68,7 @@ func TestCompilationCacheSurvivesRestartAndCompatibleReplacement(t *testing.T) {
 		t.Fatal("restart did not finish")
 	}
 	m.mu.Lock()
-	current, dead, reused := p.inst, p.dead, p.compilationCache == cache
+	current, dead, reused := p.inst, p.isDead(), p.compilationCache == cache
 	m.mu.Unlock()
 	if current == first || dead || !reused {
 		t.Fatal("restart did not reuse this generation's cache with immutable input")
