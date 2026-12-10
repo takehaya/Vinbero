@@ -997,6 +997,11 @@ func (m *Manager) CreateDevice(name string, d Device, ops DeviceOps) (VRF, error
 	}
 	m.mu.RLock()
 	err := m.allocatableLocked(name)
+	if v := m.byName[name]; err == nil && v != nil && v.Device != nil && d.L3mdevRule() == nil {
+		// A request that leaves enable_l3mdev_rule unset keeps what the
+		// device has, as the device's state record does.
+		d.EnableL3mdevRule, d.L3mdevRuleOptOut = v.Device.EnableL3mdevRule, v.Device.L3mdevRuleOptOut
+	}
 	m.mu.RUnlock()
 	if err != nil {
 		return VRF{}, err

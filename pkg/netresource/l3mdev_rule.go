@@ -115,21 +115,6 @@ func (r *fibRule) setAttr(a syscall.NetlinkRouteAttr, hdr *nl.RtMsg) {
 	}
 }
 
-// l3mdevRulePrefs returns the priorities of the family's l3mdev rules.
-func l3mdevRulePrefs(family int) ([]int, error) {
-	rules, err := listRules(family)
-	if err != nil {
-		return nil, err
-	}
-	var prefs []int
-	for _, r := range rules {
-		if r.l3mdev {
-			prefs = append(prefs, r.pref)
-		}
-	}
-	return prefs, nil
-}
-
 // addL3mdevRule adds the family's l3mdev rule at l3mdevRulePriority. The
 // message is built from the raw nl helpers because the netlink library's
 // Rule cannot express FRA_L3MDEV: RuleAdd with a plain priority/table rule
@@ -154,20 +139,29 @@ func addL3mdevRule(family int) error {
 // logs what it added and why (reason).
 func (m *ResourceManager) ensureL3mdevRule(reason string) error {
 	for _, f := range l3mdevFamilies {
-		prefs, err := l3mdevRulePrefs(f.family)
+		rules, err := listRules(f.family)
 		if err != nil {
 			return fmt.Errorf("list %s rules: %w", f.name, err)
 		}
-		if len(prefs) > 0 {
-			continue
+		if err := m.addL3mdevRuleIfMissing(f.family, f.name, rules, reason); err != nil {
+			return err
 		}
-		if err := addL3mdevRule(f.family); err != nil {
-			return fmt.Errorf("add the %s l3mdev rule: %w", f.name, err)
-		}
-		m.logger.Info("Added the l3mdev ip rule: the namespace had none, and without it the kernel routes "+
-			"a packet from a VRF's AC in the main table",
-			zap.String("family", f.name), zap.Int("pref", l3mdevRulePriority), zap.String("reason", reason))
 	}
+	return nil
+}
+
+// addL3mdevRuleIfMissing adds the family's l3mdev rule when rules (the
+// family's dump) hold none, and logs it.
+func (m *ResourceManager) addL3mdevRuleIfMissing(family int, name string, rules []fibRule, reason string) error {
+	if slices.ContainsFunc(rules, func(r fibRule) bool { return r.l3mdev }) {
+		return nil
+	}
+	if err := addL3mdevRule(family); err != nil {
+		return fmt.Errorf("add the %s l3mdev rule: %w", name, err)
+	}
+	m.logger.Info("Added the l3mdev ip rule: the namespace had none, and without it the kernel routes "+
+		"a packet from a VRF's AC in the main table",
+		zap.String("family", name), zap.Int("pref", l3mdevRulePriority), zap.String("reason", reason))
 	return nil
 }
 
@@ -183,7 +177,8 @@ func (m *ResourceManager) ensureL3mdevRule(reason string) error {
 //     before the l3mdev rule that can take a packet from them to another
 //     table is warned about once, by name; Vinbero does not change it.
 //
-// A failure is logged; the reconcile goes on.
+// Each family is handled on its own. A failure is logged once per family
+// and step; the reconcile goes on.
 func (m *ResourceManager) KeepL3mdevRule(need, optedOut, tenantIfaces []string) {
 	for _, name := range optedOut {
 		if m.warnL3mdevOnce("opt-out " + name) {
@@ -192,50 +187,69 @@ func (m *ResourceManager) KeepL3mdevRule(need, optedOut, tenantIfaces []string) 
 				zap.String("vrf", name))
 		}
 	}
-	if len(need) == 0 {
-		return
-	}
-	if err := m.ensureL3mdevRule("VRFs with ACs: " + strings.Join(need, ", ")); err != nil {
-		m.logger.Warn("Could not keep the l3mdev ip rule", zap.Error(err))
+	if len(need) == 0 && len(optedOut) == 0 {
 		return
 	}
 	devices := append(slices.Clone(need), optedOut...)
 	for _, f := range l3mdevFamilies {
-		m.warnRulesBeforeL3mdev(f.family, f.name, tenantIfaces, devices)
+		m.keepL3mdevRuleFamily(f.family, f.name, need, tenantIfaces, devices)
 	}
 }
 
-// warnRulesBeforeL3mdev warns about each rule of the family placed before
-// its first l3mdev rule that can take a packet from a tenant's AC to another
-// table. A rule cannot when it does not send the lookup to a table (a
-// blackhole, unreachable, prohibit or nop rule), sends it to the local
-// table, matches an output device, or matches an input device that is
-// neither a tenant AC nor a VRF device.
-func (m *ResourceManager) warnRulesBeforeL3mdev(family int, name string, tenantIfaces, vrfDevices []string) {
+func (m *ResourceManager) keepL3mdevRuleFamily(family int, name string, need, tenantIfaces, vrfDevices []string) {
 	rules, err := listRules(family)
 	if err != nil {
-		m.logger.Warn("Could not list ip rules", zap.String("family", name), zap.Error(err))
+		m.warnL3mdevFailure(name, "list", err)
 		return
 	}
-	first := -1
-	for _, r := range rules {
-		if r.l3mdev && (first < 0 || r.pref < first) {
-			first = r.pref
+	if len(need) > 0 {
+		if err := m.addL3mdevRuleIfMissing(family, name, rules, "VRFs with ACs: "+strings.Join(need, ", ")); err != nil {
+			m.warnL3mdevFailure(name, "add", err)
+			return
+		}
+		if rules, err = listRules(family); err != nil {
+			m.warnL3mdevFailure(name, "list", err)
+			return
 		}
 	}
-	for _, r := range rules {
-		if first < 0 || r.pref >= first || !r.takesTenantPacket(tenantIfaces, vrfDevices) {
+	m.warnRulesBeforeL3mdev(name, rules, tenantIfaces, vrfDevices)
+}
+
+func (m *ResourceManager) warnL3mdevFailure(family, step string, err error) {
+	if m.warnL3mdevOnce("failed " + step + " " + family) {
+		m.logger.Warn("Could not keep the l3mdev ip rule", zap.String("family", family), zap.String("step", step), zap.Error(err))
+	}
+}
+
+// warnRulesBeforeL3mdev warns about each rule the kernel reads before the
+// family's first l3mdev rule that can take a packet from a tenant's AC to
+// another table. rules are the family's dump, in the order the kernel reads
+// them (rules of the same pref included). A family without an l3mdev rule
+// has nothing to warn about here: its VRFs are warned about by name.
+func (m *ResourceManager) warnRulesBeforeL3mdev(family string, rules []fibRule, tenantIfaces, vrfDevices []string) {
+	first := slices.IndexFunc(rules, func(r fibRule) bool { return r.l3mdev })
+	if first < 0 {
+		return
+	}
+	for _, r := range rules[:first] {
+		if !r.takesTenantPacket(tenantIfaces, vrfDevices) {
 			continue
 		}
 		desc := r.String()
-		if m.warnL3mdevOnce(name + " " + desc) {
+		if m.warnL3mdevOnce(family + " " + desc) {
 			m.logger.Warn("An ip rule before the l3mdev rule can take a packet from a VRF's AC to another table: "+
 				"the kernel routes such a packet by this rule, not in the VRF's table. Vinbero does not change it",
-				zap.String("family", name), zap.String("rule", desc))
+				zap.String("family", family), zap.String("rule", desc))
 		}
 	}
 }
 
+// takesTenantPacket reports whether the rule can send a packet from a
+// tenant's AC to a table other than the VRF's. It cannot when it sends the
+// lookup to no table (a blackhole, unreachable, prohibit or nop rule) or to
+// the local table, matches an output device, or matches an input device
+// that is neither a tenant AC nor a VRF device. An inverted rule (`not`)
+// matches what its selectors do not, so it counts whatever they are.
 func (r fibRule) takesTenantPacket(tenantIfaces, vrfDevices []string) bool {
 	switch r.action {
 	case unix.FR_ACT_TO_TBL:
@@ -245,6 +259,9 @@ func (r fibRule) takesTenantPacket(tenantIfaces, vrfDevices []string) bool {
 	case unix.FR_ACT_GOTO:
 	default:
 		return false
+	}
+	if r.invert {
+		return true
 	}
 	if r.oif != "" {
 		return false

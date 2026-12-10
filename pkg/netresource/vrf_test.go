@@ -242,3 +242,18 @@ func l3mdevOn() *bool {
 	on := true
 	return &on
 }
+
+// l3mdevRulePrefs returns the priorities of the family's l3mdev rules.
+func l3mdevRulePrefs(family int) ([]int, error) {
+	rules, err := listRules(family)
+	if err != nil {
+		return nil, err
+	}
+	var prefs []int
+	for _, r := range rules {
+		if r.l3mdev {
+			prefs = append(prefs, r.pref)
+		}
+	}
+	return prefs, nil
+}

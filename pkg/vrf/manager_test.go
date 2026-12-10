@@ -752,3 +752,27 @@ func TestManager_ReconcileKeepsTheL3mdevRule(t *testing.T) {
 			k.need, k.optedOut, k.tenants)
 	}
 }
+
+// A create that leaves enable_l3mdev_rule unset keeps the setting the device
+// has, as the device's state record does.
+func TestManager_CreateDeviceKeepsTheL3mdevRuleSetting(t *testing.T) {
+	m := NewManager()
+	ops := &fakeDeviceOps{}
+	if _, err := m.CreateDevice("a", Device{TableID: 100, L3mdevRuleOptOut: true}, ops); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateDevice("a", Device{TableID: 100}, ops); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := m.Get("a")
+	if r := v.Device.L3mdevRule(); r == nil || *r {
+		t.Errorf("enable_l3mdev_rule after an unset create = %v, want false", r)
+	}
+	if _, err := m.CreateDevice("a", Device{TableID: 100, EnableL3mdevRule: true}, ops); err != nil {
+		t.Fatal(err)
+	}
+	v, _ = m.Get("a")
+	if r := v.Device.L3mdevRule(); r == nil || !*r {
+		t.Errorf("enable_l3mdev_rule after a create with true = %v, want true", r)
+	}
+}
