@@ -268,10 +268,13 @@ static __always_inline int usid_forward(struct xdp_md *ctx, void *dst,
     if ((void *)(ip6h + 1) > data_end)
         return XDP_DROP;
 
+    // fib_ifindex carries SRV6_FIB_VRF_DEV for a uT bound to a VRF device
+    // (srv6_fib_dev_flags); uN and uA look up on the ingress port.
     struct bpf_fib_lookup p = {};
-    int ret = srv6_fib_lookup_v6_params(ctx, &p, &ip6h->saddr,
-                                        dst ? dst : &ip6h->daddr,
-                                        fib_ifindex, 0);
+    srv6_fib_v6_params_set(&p, &ip6h->saddr, dst ? dst : &ip6h->daddr,
+                           srv6_fib_dev(fib_ifindex), 0);
+    int ret = bpf_fib_lookup(ctx, &p, sizeof(p),
+                             srv6_fib_dev_flags(fib_ifindex, AF_INET6, p.ipv6_dst));
     __u32 out_ifindex;
     int r = srv6_fib_v6_result(ret, &p, eth, &out_ifindex);
     if (r == FIB_RESULT_REDIRECT)
