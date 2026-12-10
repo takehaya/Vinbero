@@ -76,6 +76,8 @@ service proxy (End.AS/End.AD) の FIB mode は、payload を service へ向け�
 - VRF device で引いて、転送しない宛先、IP forwarding が無効、LWT の経路のいずれかになったパケット。kernel なら VRF の中で受け取るか転送するパケットです。kernel へ渡すには、パケットを VRF device の入口へ redirect する仕組みと、宛先 MAC を VRF device の MAC に書き換えるための、VRF ごとの MAC の map が要ります
 - native XDP で metadata の領域を持たない driver で、VRF device で引いて neighbour が未解決になったパケット。veth の native XDP では metadata を書けることを確かめています。mlx5 では確かめていません
 
+decap 後の lookup にはパケットの長さを渡さないので、出口の MTU を確かめません。出口の MTU を超える内側のパケットに対して、kernel の転送のように分割したり ICMP (fragmentation needed、Packet Too Big) を返したりはしません。
+
 `vbctl stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。
 
 | カウンタ | 意味 |
