@@ -107,21 +107,34 @@ static __always_inline __u32 srv6_fib_global_flags(__u8 family, const void *dst)
     return BPF_FIB_LOOKUP_DIRECT;
 }
 
-// The flags for an XDP lookup of a forwarded or decapsulated packet on the
-// device ifindex. The data plane runs such a lookup on the SID's VRF device
-// (End.DT4/DT6/DT46, End.T and uT with a VRF, their USD decapsulation, a
-// plugin's decapsulation grant) or, when the SID has none, on the ingress
-// port: a device other than ctx->ingress_ifindex is a VRF device. A lookup
-// there reads the VRF's table and nothing else. BPF_FIB_LOOKUP_DIRECT
-// without a table ID makes the kernel read the table of the device's l3mdev
-// (l3mdev_fib_table_rcu in bpf_ipv4_fib_lookup and bpf_ipv6_fib_lookup) and
-// walk no ip rule, so neither a missing l3mdev rule, nor a rule before it,
-// nor an open VRF table takes the packet to another table. A lookup on the
-// ingress port keeps srv6_fib_global_flags.
-static __always_inline __u32 srv6_fib_dev_flags(
-    struct xdp_md *ctx, __u32 ifindex, __u8 family, const void *dst)
+// A lookup device known to be a VRF device carries this bit (ifindexes are
+// positive ints, so it never names a device). The control plane sets the
+// aux entry's l3vrf.vrf_device for a SID it binds to a VRF device (End.T,
+// End.DT4/DT6/DT46, uT, End.T(REPLACE)), and aux_vrf_or_ingress_ifindex
+// adds the bit; a plugin's decapsulation grant always names a VRF device
+// (resolve_decap_vrf). A tagged ifindex never equals ctx->ingress_ifindex,
+// so the paths that tell a VRF-bound lookup from an ingress one by that
+// comparison keep working.
+#define SRV6_FIB_VRF_DEV 0x80000000u
+
+// The device a lookup on ifindex runs on: ifindex without SRV6_FIB_VRF_DEV.
+static __always_inline __u32 srv6_fib_dev(__u32 ifindex)
 {
-    if (ifindex != ctx->ingress_ifindex)
+    return ifindex & ~SRV6_FIB_VRF_DEV;
+}
+
+// The flags for an XDP lookup of a forwarded or decapsulated packet on
+// ifindex. On a VRF device (SRV6_FIB_VRF_DEV) the lookup reads the VRF's
+// table and nothing else: BPF_FIB_LOOKUP_DIRECT without a table ID makes
+// the kernel read the table of the device's l3mdev (l3mdev_fib_table_rcu in
+// bpf_ipv4_fib_lookup and bpf_ipv6_fib_lookup) and walk no ip rule, so
+// neither a missing l3mdev rule, nor a rule before it, nor an open VRF
+// table takes the packet to another table. Every other lookup, on the
+// ingress port or on a SID's device that is not a VRF device, keeps
+// srv6_fib_global_flags.
+static __always_inline __u32 srv6_fib_dev_flags(__u32 ifindex, __u8 family, const void *dst)
+{
+    if (ifindex & SRV6_FIB_VRF_DEV)
         return BPF_FIB_LOOKUP_DIRECT;
     return srv6_fib_global_flags(family, dst);
 }
@@ -144,10 +157,9 @@ static __always_inline __u32 srv6_fib_dev_flags(
 // the ingress-device lookup too, and the VRF tables are left open.
 //
 // Every IPv6 lookup goes through here: the XDP path (srv6_fib_lookup_v6_core,
-// which replaces the flags of a lookup on a VRF device with
-// srv6_fib_dev_flags, and srv6_fib_lookup_encap), the tc path's encap and the
-// control plane's uplink probe (bum_uplink_probe), so a change to the inputs
-// reaches each of them.
+// which takes its flags from srv6_fib_dev_flags, and srv6_fib_lookup_encap),
+// the tc path's encap and the control plane's uplink probe
+// (bum_uplink_probe), so a change to the inputs reaches each of them.
 // End.X adjacency resolution does not: it looks up the configured next hop
 // with the exposed inner source (endpoint_resolve_adjacency), and takes its
 // flags from srv6_fib_global_flags itself.
@@ -211,8 +223,8 @@ static __always_inline int srv6_fib_v6_result(
 
 // Core IPv6 FIB lookup with explicit dst address, update Ethernet header
 // dst: FIB lookup destination (ip6h->daddr for normal, nexthop for End.X)
-// ifindex: L3 device index for lookup: ctx->ingress_ifindex or a VRF device
-// (srv6_fib_dev_flags)
+// ifindex: L3 device index for lookup: ctx->ingress_ifindex or the SID's
+// device, with SRV6_FIB_VRF_DEV when it is a VRF device (srv6_fib_dev_flags)
 // Returns: FIB_RESULT_REDIRECT (success), FIB_RESULT_DROP, or FIB_RESULT_PASS
 // On success, eth header is updated and out_ifindex is set
 static __always_inline int srv6_fib_lookup_v6_core(
@@ -224,9 +236,9 @@ static __always_inline int srv6_fib_lookup_v6_core(
     __u32 ifindex)
 {
     struct bpf_fib_lookup fib_params = {};
-    srv6_fib_v6_params_set(&fib_params, &ip6h->saddr, dst, ifindex, 0);
+    srv6_fib_v6_params_set(&fib_params, &ip6h->saddr, dst, srv6_fib_dev(ifindex), 0);
     int ret = bpf_fib_lookup(ctx, &fib_params, sizeof(fib_params),
-                             srv6_fib_dev_flags(ctx, ifindex, AF_INET6, fib_params.ipv6_dst));
+                             srv6_fib_dev_flags(ifindex, AF_INET6, fib_params.ipv6_dst));
     return srv6_fib_v6_result(ret, &fib_params, eth, out_ifindex);
 }
 
@@ -299,8 +311,9 @@ static __always_inline int srv6_fib_redirect_encap(
 // ========================================================================
 
 // Run the IPv4 FIB lookup of iph on the device ifindex into zeroed params
-// and return bpf_fib_lookup's result. ifindex: ctx->ingress_ifindex or a
-// VRF device (srv6_fib_dev_flags).
+// and return bpf_fib_lookup's result. ifindex: ctx->ingress_ifindex or the
+// SID's device, with SRV6_FIB_VRF_DEV when it is a VRF device
+// (srv6_fib_dev_flags).
 static __always_inline int srv6_fib_lookup_v4_params(
     struct xdp_md *ctx,
     struct bpf_fib_lookup *params,
@@ -308,16 +321,16 @@ static __always_inline int srv6_fib_lookup_v4_params(
     __u32 ifindex)
 {
     params->family = AF_INET;
-    params->ifindex = ifindex;
+    params->ifindex = srv6_fib_dev(ifindex);
     params->ipv4_src = iph->saddr;
     params->ipv4_dst = iph->daddr;
     return bpf_fib_lookup(ctx, params, sizeof(*params),
-                          srv6_fib_dev_flags(ctx, ifindex, AF_INET, &params->ipv4_dst));
+                          srv6_fib_dev_flags(ifindex, AF_INET, &params->ipv4_dst));
 }
 
 // Perform IPv4 FIB lookup and update Ethernet header
-// ifindex: L3 device index for lookup: ctx->ingress_ifindex or a VRF device
-// (srv6_fib_dev_flags)
+// ifindex: L3 device index for lookup: ctx->ingress_ifindex or the SID's
+// device, with SRV6_FIB_VRF_DEV when it is a VRF device (srv6_fib_dev_flags)
 static __always_inline int srv6_fib_lookup_and_update_v4(
     struct xdp_md *ctx,
     struct iphdr *iph,
