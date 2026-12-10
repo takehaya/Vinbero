@@ -69,7 +69,7 @@ SID ごとの例外は無く、AC に分類した interface では SID は一切
 
 - VRF table に locator の範囲 (または default) への経路を置いた場合。パケットはその経路で underlay へ出て、別の PE の SID に underlay 側から届きます
 - VRF を `no_unreachable_default` で作った場合と、Vinbero が管理していない VRF device の場合。table に一致する経路が無いと、kernel は main table へ進んで探します
-- l3mdev rule (prio 1000) より前の ip rule が別の table を選ぶ場合。たとえば prio 100 の `ip rule add ... lookup main` に一致した tenant のパケットは、VRF table を引かずに main table で転送されます。kernel は l3mdev rule より前の rule を許すので、Vinbero はこれを止めません。tenant のパケットに一致しうる rule を l3mdev rule より前に置かないでください。XDP が VRF device で引く lookup (VRF を指定した decap と End.T / uT) は rule をたどらないので、この rule の影響を受けません ([ip rule と FIB lookup のコスト](#ip-rule-と-fib-lookup-のコスト))
+- l3mdev rule (prio 1000) より前の ip rule が別の table を選ぶ場合。たとえば prio 100 の `ip rule add ... lookup main` に一致した tenant のパケットは、VRF table を引かずに main table で転送されます。kernel は l3mdev rule より前の rule を許すので、Vinbero はこれを止めません。ただし、そのような rule を見つけると warning に出します ([l3mdev rule](#l3mdev-rule))。tenant のパケットに一致しうる rule を l3mdev rule より前に置かないでください。XDP が VRF device で引く lookup (VRF を指定した decap と End.T / uT) は rule をたどらないので、この rule の影響を受けません ([ip rule と FIB lookup のコスト](#ip-rule-と-fib-lookup-のコスト))
 - AC にした interface が VRF device に enslave されていない場合。kernel はそのパケットを main table で引きます。このような AC も使えますが、miss は global の table に届きます
 - 同じ SID の kernel の seg6local route がある場合。XDP が渡したパケットを kernel が処理します
 
@@ -238,18 +238,34 @@ BGP を有効にして起動すると、vinberod は data plane を attach す�
 
 End.DT4/DT6/DT46 は decap 後に `bpf_fib_lookup(ifindex=VRF device)` で per-VRF FIB を引くため、Linux VRF device が必要です。この device の lifecycle を VRF オブジェクトが持ちます。
 
-- 作成は `VrfService/VrfCreate` (CLI は `vbctl vrf create --name X --table-id N [--members ...] [--enable-l3mdev-rule] [--no-unreachable-default]`)。netlink 操作と JSON state への永続化は `pkg/netresource` が機構レイヤとして担い、`vrf.Manager` は `DeviceOps` interface 経由で駆動します (ingress facet に対する `Programmer`/`bpf.MapOperations` と同じ分離)。
-- 同名 device が既に居る場合は adopt します。ただし link が本当に VRF device で table が一致するときだけです (名前一致だけで NIC を取り込まない)。adopt は device を up にし、不足 member を enslave し、l3mdev rule を要求どおり足します。
+- 作成は `VrfService/VrfCreate` (CLI は `vbctl vrf create --name X --table-id N [--members ...] [--enable-l3mdev-rule[=false]] [--no-unreachable-default]`)。netlink 操作と JSON state への永続化は `pkg/netresource` が機構レイヤとして担い、`vrf.Manager` は `DeviceOps` interface 経由で駆動します (ingress facet に対する `Programmer`/`bpf.MapOperations` と同じ分離)。
+- 同名 device が既に居る場合は adopt します。ただし link が本当に VRF device で table が一致するときだけです (名前一致だけで NIC を取り込まない)。adopt は device を up にし、不足 member を enslave し、`enable_l3mdev_rule: true` なら l3mdev rule を足します。
 - 作成と adopt では、table に IPv4 と IPv6 の `unreachable default` (metric 4278198272、protocol boot) を足します。Linux の VRF のドキュメントが勧める経路で、metric を大きくしてあるので table の他の経路が常に優先されます。これが無いと、kernel の lookup は table で一致しなければ l3mdev rule を抜けて main table へ進みます。XDP が VRF device で引く lookup は、この経路の有無にかかわらず VRF の table しか引きません ([ip rule と FIB lookup のコスト](#ip-rule-と-fib-lookup-のコスト))。member を enslave する前に足すので、member のパケットが main table に届く間はありません。table に operator の default route が既にあれば置き換えず、そちらが使われ続けます。同じ metric の経路が既にあればそれを残します。protocol が boot なので、route watcher (redistribute `static` / `connected`) は広告しません。IPv6 の無い host (`ipv6.disable=1`) では IPv4 の経路だけを足し、そのことを 1 行 log に出します。kernel の `bpf_fib_lookup` が `BPF_FIB_LOOKUP_TBID` を受け付けない場合 (または `internal.bpf.fib_lookup_tbid: "off"`) は、どの table にも足しません ([encap の外側の経路](#encap-の外側の経路))
 - 次の構成では `--no-unreachable-default` (config では `no_unreachable_default: true`) を指定します。kernel の seg6 encap route を VRF table に置き、外側の SID を main table で引かせる構成や、tenant の通信を main table で折り返す構成です。この VRF の table に一致しない kernel の lookup は main table へ進みます。XDP の decap と End.T / uT のパケットは main table へ進まず、table に一致しなければ drop します。main table で折り返せるのは、kernel が転送するパケットだけです
 - この設定は VRF ごとに state に記録し、`VrfCreate` と `VrfShow` は効いている値を返します。既にある VRF の設定を `VrfCreate` で変えることはできず、違う値の要求はエラーになります。config の `vrfs.entries[].no_unreachable_default` は次の起動で効きます。起動時の reconcile は、どの table にも経路を足す前に config の値を state の記録に当てはめるので、設定を書いた後の最初の起動から効きます。設定の項目ができる前の記録は「未決定」として扱い、config がその VRF を宣言していれば config の値、していなければ既定 (経路を足す) に決めて記録します。opt-out に変えた VRF からは、Vinbero が足した経路を外します (次の項目と同じ規則)
 - Vinbero は、自分で足した経路 (family ごと) を state に記録します。外すのはその経路だけで、adopt の時点で既にあった経路 (operator のもの) には触れません
 - 削除では、device を消したあとで、その VRF が足した経路を外します。device を使わない経路は device と一緒には消えないためです。ただし同じ table を、opt-out していない別の管理 VRF が使っていれば経路は残し、その VRF の記録に移します。Vinbero が管理していない VRF device が同じ table を使っていても経路は残します (その device が経路に頼っているかを Vinbero は知りえないため)。opt-out した VRF しか残らない table からは外します。opt-out した VRF が、経路を持つ VRF と table を共有すると、table には経路が残るので warning を出します
 - 作成が途中で失敗した場合 (存在しない member など) は、その呼び出しで足した経路を外し、新しく作った device も消します。adopt の失敗では device を残し、足した経路だけを外します
-- state への記録はマージです (members は union、l3mdev flag は OR)。runtime は device を上方収束しかしない (enslave/add のみ) ため、未指定フィールドで記録が弱まることはありません。device を縮めたいときは delete して作り直します (table 変更と同じ)。
-- l3mdev rule は本物の `from all lookup [l3mdev-table]` rule を prio 1000 に入れます (FRA_L3MDEV を raw rtnetlink で構築)。
+- state への記録はマージです。members は union です。`enable_l3mdev_rule` は、指定した要求だけが記録を置き換えます。runtime は device を上方収束しかしない (enslave/add のみ) ため、未指定フィールドで記録が弱まることはありません。device を縮めたいときは delete して作り直します (table 変更と同じ)。
+- l3mdev rule は本物の `from all lookup [l3mdev-table]` rule を prio 1000 に入れます (FRA_L3MDEV を raw rtnetlink で構築)。いつ入れるかは次の [l3mdev rule](#l3mdev-rule) のとおりです。
 
 data plane の lookup キーはあくまで ifindex です (kernel FIB の要求)。vrf_id と ifindex の両方を 1 つの VRF が持つことで、operator からは 1 つのオブジェクトに見えます。
+
+### l3mdev rule
+
+l3mdev rule は、VRF device か、それに enslave された interface での lookup を、その VRF の table へ向けます。kernel はこの rule を、netns で最初の VRF device を作ったときにだけ足します。一度消した rule は戻りません。rule が無いと、XDP が kernel へ渡した tenant の AC のパケットは main table で転送されます。
+
+`enable_l3mdev_rule` を指定しない VRF は、kernel device と AC を持つ間、l3mdev rule を保ちます。vinberod は reconcile のたびに (起動時と、AC と policy の操作のたび) family ごとに l3mdev rule を探します。どの prio にも無ければ prio 1000 に足し、足したことと理由を info log に出します。ほかの rule は足さず、消さず、並べ替えません。自分で足した rule も消しません。
+
+- `true`: device を作るときと adopt するときにも足します。
+- `false`: この VRF のためには足しません。AC を持つ間、warning を 1 度出します。rule は netns で family ごとに 1 つなので、ほかの VRF のために足すことはあります。
+
+reconcile は、l3mdev rule より前の rule も調べます。tenant のパケットを別の table へ送りうる rule があれば、`pref 100 from all lookup main` の形で warning に 1 度ずつ出します。rule は変えません。次の rule は tenant のパケットを動かさないので、warning に出しません。
+
+- table を引かない rule (`blackhole` など)
+- local table を引く rule
+- `oif` を持つ rule
+- `iif` が AC でも VRF device でもない rule
 
 ## bridge facet
 
