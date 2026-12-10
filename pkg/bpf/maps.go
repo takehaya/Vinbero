@@ -1710,6 +1710,11 @@ func (m *MapOperations) GetSidFunction(triggerPrefix string) (*SidFunctionEntry,
 	if err := m.objs.SidFunctionMap.Lookup(key, &entry); err != nil {
 		return nil, fmt.Errorf("failed to lookup SID function entry: %w", err)
 	}
+	if entry == heldSidEntry {
+		// R18: the longest match is a held address. Its packets are dropped
+		// even where a shorter SID covers it, so no SID serves the prefix.
+		return nil, fmt.Errorf("lookup SID function entry: %s is a held address: %w", triggerPrefix, ebpf.ErrKeyNotExist)
+	}
 	return &entry, nil
 }
 
@@ -1790,6 +1795,9 @@ func (m *MapOperations) ListSidFunctions() (map[string]*SidFunctionEntry, error)
 	iter := m.objs.SidFunctionMap.Iterate()
 
 	for iter.Next(&key, &entry) {
+		if entry == heldSidEntry {
+			continue // R18: a held address is not a SID (ListSidHolds shows it)
+		}
 		prefix := lpmKeyV6ToString(&key)
 		entryCopy := entry
 		result[prefix] = &entryCopy
