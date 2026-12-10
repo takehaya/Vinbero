@@ -128,7 +128,7 @@ TBID を使えないのは、kernel が `BPF_FIB_LOOKUP_TBID` を受け付けな
 - l3mdev rule より前に別の table を選ぶ rule がある
 - VRF の table が開いている (`no_unreachable_default`、または TBID を使えない kernel)
 
-VRF の table に一致しない宛先は drop します。kernel の lookup なら main table へ進む宛先でも、main table は引きません。drop したパケットは、stats (`enable_stats: true`) の `DROP` に数えます。VRF を指定していない End.DT4 / DT6 / DT46 は入口の interface で引きます。VRF device ではない device を VRF に指定した SID は、その device で ip rule をたどって引きます。
+VRF の table に一致しない宛先は drop します。kernel の lookup なら main table へ進む宛先でも、main table は引きません。drop したパケットは、stats (`enable_stats: true`) の `DROP` に数えます。decap したパケットは、ほかに 1 つの counter にも数えます。開いた table に経路が無ければ `DECAP_NOT_HANDED`、unreachable default に一致すれば `DECAP_FIB_DROP` です ([forwarding_model.md](forwarding_model.md#decap-後の転送))。VRF を指定していない End.DT4 / DT6 / DT46 は入口の interface で引きます。VRF device ではない device を VRF に指定した SID は、その device で ip rule をたどって引きます。
 
 VRF の外へ意図して出すには、VRF の table に経路を置き、その device を VRF に enslave されていないものにします (route leak)。たとえば `ip route add 198.51.100.0/24 via 192.0.2.1 dev eth2 table 100` を置きます。table 100 の VRF で decap した 198.51.100.0/24 宛のパケットは、eth2 の 192.0.2.1 へ redirect されます。l3mdev rule が無くても同じです。
 
