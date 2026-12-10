@@ -12,7 +12,8 @@ import (
 
 // TestVRFSavedHasOneStampingSite keeps StampSaved the only production code
 // that sets Binding.VRFSaved: an assignment to the field, a composite literal
-// naming it, or its address taken anywhere else fails the test. Two places
+// naming it, an unkeyed Binding literal (which sets every field), or its
+// address taken anywhere else fails the test. Two places
 // computing the same fact can disagree (a binding named "global" once got
 // one identity at runtime and another after a restart).
 func TestVRFSavedHasOneStampingSite(t *testing.T) {
@@ -47,6 +48,12 @@ func TestVRFSavedHasOneStampingSite(t *testing.T) {
 						if k, ok := n.Key.(*ast.Ident); ok && k.Name == field {
 							at = k
 						}
+					case *ast.CompositeLit:
+						if isBindingType(n.Type) && len(n.Elts) > 0 {
+							if _, keyed := n.Elts[0].(*ast.KeyValueExpr); !keyed {
+								at = n
+							}
+						}
 					case *ast.UnaryExpr:
 						if sel, ok := n.X.(*ast.SelectorExpr); ok && n.Op == token.AND && sel.Sel.Name == field {
 							at = sel
@@ -72,4 +79,16 @@ func TestVRFSavedHasOneStampingSite(t *testing.T) {
 	if checked < 100 || stamps != 1 {
 		t.Fatalf("checked %d files, found %d writes in StampSaved: the walk is not reaching the source tree", checked, stamps)
 	}
+}
+
+// isBindingType reports a Binding or vrfbgp.Binding type expression.
+func isBindingType(e ast.Expr) bool {
+	switch e := e.(type) {
+	case *ast.Ident:
+		return e.Name == "Binding"
+	case *ast.SelectorExpr:
+		x, ok := e.X.(*ast.Ident)
+		return ok && x.Name == "vrfbgp" && e.Sel.Name == "Binding"
+	}
+	return false
 }

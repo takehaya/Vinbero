@@ -716,13 +716,13 @@ func TestManager_BindingNamesItsVRFObject(t *testing.T) {
 	}
 }
 
-// Get and List say whether the binding's vrf_id is on disk now.
+// Get, List and BindingByRD say whether the binding's vrf_id is on disk now.
 func TestManager_BindingSaysItsVRFIDIsSaved(t *testing.T) {
 	m := NewManager()
 	st := &vrfStore{}
 	m.VRF().SetStore(st)
 	st.err = errors.New("disk full")
-	if err := m.Bind(Binding{VRFName: "vrf-a", ExportRTs: []string{"65000:100"}, DefaultLocator: "LOC1"}); err != nil {
+	if err := m.Bind(Binding{VRFName: "vrf-a", RD: "65000:1", ExportRTs: []string{"65000:100"}, DefaultLocator: "LOC1"}); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := m.Get("vrf-a"); b.VRFID == 0 || b.VRFSaved {
@@ -737,6 +737,9 @@ func TestManager_BindingSaysItsVRFIDIsSaved(t *testing.T) {
 	}
 	if l := m.List(); len(l) != 1 || !l[0].VRFSaved {
 		t.Errorf("List after the write: %+v", l)
+	}
+	if b, ok := m.BindingByRD("65000:1"); !ok || !b.VRFSaved {
+		t.Errorf("BindingByRD after the write: %+v (%v)", b, ok)
 	}
 }
 

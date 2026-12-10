@@ -560,8 +560,9 @@ func (m *Manager) Get(vrfName string) (Binding, bool) {
 
 // StampSaved returns b with VRFSaved set to vrf.Manager.Saved(b.VRFID), the
 // VRF state on disk now. It is the one place VRFSaved is set
-// (TestVRFSavedHasOneStampingSite), and Saved alone decides about any id,
-// the global VRF's 0 included. It takes the VRF manager's read lock, which
+// (TestVRFSavedHasOneStampingSite), every accessor handing a binding out
+// calls it, and Saved alone decides about any id, the global VRF's 0
+// included. It takes the VRF manager's read lock, which
 // may nest under m.mu, as elsewhere.
 func (m *Manager) StampSaved(b Binding) Binding {
 	b.VRFSaved = m.vrf.Saved(b.VRFID)
@@ -595,7 +596,7 @@ func (m *Manager) findUnique(pred func(Binding) bool) (Binding, bool) {
 	if n != 1 {
 		return Binding{}, false
 	}
-	return found, true
+	return m.StampSaved(found), true
 }
 
 // List returns a snapshot of every binding.
