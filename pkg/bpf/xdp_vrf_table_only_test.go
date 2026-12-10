@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"testing"
@@ -52,6 +53,16 @@ func TestXDPProgVRFLookupReadsOnlyVRFTable(t *testing.T) {
 			dst4: mainOnly4, dst6: mainOnly6, want: "no redirect", failsWithout: "main",
 		},
 		{
+			name:  "a leak route in V's table to a device outside V",
+			setup: vrfLeakRoutes,
+			dst4:  mainOnly4, dst6: mainOnly6, want: "leak", failsWithout: "leak",
+		},
+		{
+			name:  "a leak route in V's table, no l3mdev rule",
+			setup: append([][]string{{"-4", "rule", "del", "pref", "1000"}, {"-6", "rule", "del", "pref", "1000"}}, vrfLeakRoutes...),
+			dst4:  mainOnly4, dst6: mainOnly6, want: "leak", failsWithout: "main",
+		},
+		{
 			name: "closed VRF table with the l3mdev rule, a destination V routes",
 			dst4: routed4, dst6: routed6, want: "VRF A", failsWithout: "VRF A",
 		},
@@ -77,7 +88,7 @@ func TestXDPProgVRFLookupReadsOnlyVRFTable(t *testing.T) {
 					continue
 				}
 				ret, out := h.run(pkt)
-				if got := e.table(ret, out); got != host.want {
+				if got := e.tableOrLeak(ret, out); got != host.want {
 					t.Errorf("%s: ret %d, next hop from %s, want %s (a lookup through the ip rules gives %s)",
 						b.name, ret, got, host.want, host.failsWithout)
 				}
@@ -86,11 +97,30 @@ func TestXDPProgVRFLookupReadsOnlyVRFTable(t *testing.T) {
 	}
 }
 
+// vrfLeakRoutes is how an operator sends a destination out of V on
+// purpose: a route in V's own table (121) through a device in no VRF,
+// vto-l, whose next hop is at vrfLeakMAC.
+var vrfLeakRoutes = [][]string{
+	{"-4", "route", "add", "203.0.113.0/24", "via", "10.250.48.2", "dev", "vto-l", "table", "121"},
+	{"-6", "route", "add", "2001:db8:77::/48", "via", "fd00:5e:30::2", "dev", "vto-l", "table", "121"},
+}
+
+var vrfLeakMAC = net.HardwareAddr{0x02, 0x5e, 0x00, 0x00, 0x00, 0x30}
+
+// tableOrLeak is table, naming the leak route's next hop "leak".
+func (e *vrfSelectEnv) tableOrLeak(ret uint32, out []byte) string {
+	if ret == XDP_REDIRECT && bytes.Equal(out[0:6], vrfLeakMAC) {
+		return "leak"
+	}
+	return e.table(ret, out)
+}
+
 // newVrfTableOnlyEnv builds, in a new namespace, VRF V (table 121, the
 // vrfSelectEnv's VRF A, closed by an unreachable default unless open) and
 // the main table with the same routes through another next hop, plus a main
 // default route through that next hop (10.250.47.2, fd00:5e:2f::2 on
-// vto-m-p). Creating V adds the l3mdev rule at pref 1000.
+// vto-m-p), and vto-l, a device in no VRF with a resolved next hop that
+// only vrfLeakRoutes use. Creating V adds the l3mdev rule at pref 1000.
 func newVrfTableOnlyEnv(t *testing.T, open bool) *vrfSelectEnv {
 	t.Helper()
 	inNewNetns(t)
@@ -107,6 +137,16 @@ func newVrfTableOnlyEnv(t *testing.T, open bool) *vrfSelectEnv {
 	}
 	ipCmd(t, "-4", "route", "add", "default", "via", "10.250.47.2", "dev", "vto-m-p")
 	ipCmd(t, "-6", "route", "add", "default", "via", "fd00:5e:2f::2", "dev", "vto-m-p")
+	for _, args := range [][]string{
+		{"link", "add", "vto-l", "type", "dummy"},
+		{"link", "set", "vto-l", "up"},
+		{"addr", "add", "10.250.48.1/24", "dev", "vto-l"},
+		{"-6", "addr", "add", "fd00:5e:30::1/64", "dev", "vto-l", "nodad"},
+		{"neigh", "replace", "10.250.48.2", "lladdr", vrfLeakMAC.String(), "dev", "vto-l", "nud", "permanent"},
+		{"-6", "neigh", "replace", "fd00:5e:30::2", "lladdr", vrfLeakMAC.String(), "dev", "vto-l", "nud", "permanent"},
+	} {
+		ipCmd(t, args...)
+	}
 	if !open {
 		for _, fam := range []string{"-4", "-6"} {
 			ipCmd(t, fam, "route", "add", "unreachable", "default", "table", "121", "metric", "4278198272")
@@ -189,6 +229,13 @@ func vrfTableOnlyBehaviors(h *xdpTestHelper, dst4, dst6 string) []vrfTableOnlyBe
 		install(t, sid.String()+"/48", &SidFunctionEntry{Action: actionEndUt, Flavor: flavor}, NewSidAuxUsidVrf(vrf, usidBlockLenBytes))
 		return sid
 	}
+	// End.T(REP) for C-SID 0x5e0001<n> (LNFL 32); replDA addresses it, in
+	// fd00:aabb:ccdd::/48, which both tables route.
+	tRep := func(t *testing.T, n int, flavor uint8, vrf uint32) uint32 {
+		csid := uint32(0x5e000100 | n)
+		install(t, replDA(csid, 0).String()+"/80", &SidFunctionEntry{Action: actionEndReplace, Flavor: flavor}, NewSidAuxReplaceVrf(vrf, replBlockBytes, 4))
+		return csid
+	}
 	return []vrfTableOnlyBehavior{
 		builtin("End.DT4", actionEndDT4, true, true),
 		builtin("End.DT6", actionEndDT6, true, false),
@@ -221,6 +268,25 @@ func vrfTableOnlyBehaviors(h *xdpTestHelper, dst4, dst6 string) []vrfTableOnlyBe
 			da := append(net.IP{}, uT(t, n, 0, vrf)...)
 			da[6], da[7] = 0x01, 0x01
 			pkt, err := buildUsidIPv6Packet(src, da, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return pkt, true
+		}},
+		{"End.T(REP) advance", func(t *testing.T, n int, vrf uint32) ([]byte, bool) {
+			if dst6 != vrfSelDst6 {
+				return nil, false // the advanced DA is fixed: a routed one
+			}
+			segs := []net.IP{mkContainer32(0, 0, 0, 0), mkContainer32(0x510500aa, 0x510500bb, 0x510500cc, 0x510500dd)}
+			pkt, err := buildSRv6Packet(src, replDA(tRep(t, n, 0, vrf), 2), segs, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return pkt, true
+		}},
+		{"End.T(REP) USD IPv6 inner", func(t *testing.T, n int, vrf uint32) ([]byte, bool) {
+			s, d, typ := inner(false)
+			pkt, err := buildEncapsulatedPacket(src, replDA(tRep(t, n, flavorUSD, vrf), 0), []net.IP{mkContainer32(0, 0, 0, 0)}, 0, s, d, typ)
 			if err != nil {
 				t.Fatal(err)
 			}
