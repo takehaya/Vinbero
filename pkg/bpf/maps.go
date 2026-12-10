@@ -221,6 +221,9 @@ type MapOperations struct {
 	// sidPutFault, set only by tests, fails a sid_function_map write of an
 	// install (putSidEntry) before it is made.
 	sidPutFault func(*SidFunctionEntry) error
+	// auxPutFault, set only by tests, fails the sid_aux_map write of
+	// allocAndPutBuiltinAux before it is made.
+	auxPutFault func(idx uint32) error
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
@@ -1281,11 +1284,13 @@ func ParseIPv6(addr string) ([IPv6AddrLen]uint8, error) {
 
 // allocAndPutBuiltinAux reserves an aux index under the builtin owner tag,
 // writes aux to sid_aux_map at that index, and stamps entry.AuxIndex so
-// the caller can chain a sid_function_map write. On failure the slot is
-// released so the allocator never leaks. Used only from CreateSidFunction
-// (aux != nil); CreateSidFunctionWithAuxIndex consumes an aux index that
-// is already owned by a plugin.
-func (m *MapOperations) allocAndPutBuiltinAux(entry *SidFunctionEntry, aux *SidAuxEntry) error {
+// the caller can chain a sid_function_map write at key. On failure the
+// index is released unless the entry now at key refers to it (H15); one
+// kept that way is freed by CollectUnreferencedBuiltinAux at the next
+// start. Used from CreateSidFunction (aux != nil) and the in-place change;
+// CreateSidFunctionWithAuxIndex consumes an aux index that is already
+// owned by a plugin.
+func (m *MapOperations) allocAndPutBuiltinAux(key *LpmKeyV6, entry *SidFunctionEntry, aux *SidAuxEntry) error {
 	defer m.encapWrote(sidPolicyDst(entry, aux)...)
 	idx, err := m.auxAlloc.AllocOwner(AuxOwnerBuiltin)
 	if err != nil {
@@ -1295,14 +1300,25 @@ func (m *MapOperations) allocAndPutBuiltinAux(entry *SidFunctionEntry, aux *SidA
 	// principle exceed 65535 if the operator raised sid_aux_map size,
 	// which would silently truncate. Reject before storing the truncated
 	// value.
+	release := func() {
+		if !m.auxReferencedAt(key, idx) {
+			_ = m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+		}
+	}
 	if idx > math.MaxUint16 {
-		_ = m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+		release()
 		return fmt.Errorf("aux index %d exceeds uint16 range; reduce sid_aux_map capacity below %d",
 			idx, math.MaxUint16+1)
 	}
 	entry.AuxIndex = uint16(idx)
-	if err := m.objs.SidAuxMap.Put(idx, aux); err != nil {
-		_ = m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+	if m.auxPutFault != nil {
+		err = m.auxPutFault(idx)
+	}
+	if err == nil {
+		err = m.objs.SidAuxMap.Put(idx, aux)
+	}
+	if err != nil {
+		release()
 		return fmt.Errorf("failed to put SID aux entry: %w", err)
 	}
 	return nil
@@ -1345,7 +1361,7 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 		return err
 	}
 	if aux != nil {
-		if err := m.allocAndPutBuiltinAux(entry, aux); err != nil {
+		if err := m.allocAndPutBuiltinAux(key, entry, aux); err != nil {
 			return err
 		}
 	}

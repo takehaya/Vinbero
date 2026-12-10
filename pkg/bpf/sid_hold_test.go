@@ -684,3 +684,43 @@ func TestSidHold_FailedResizeKeepsTheOldRows(t *testing.T) {
 		t.Errorf("old row %q (%v)", row.identity(), err)
 	}
 }
+
+// H15 at the aux write: when it fails, the fresh index is freed only after
+// reading the entry at the key. If that entry refers to the index (written
+// meanwhile, out of step with the allocator), the index stays allocated;
+// otherwise it is freed.
+func TestSidHold_FailedAuxWriteReadsTheEntry(t *testing.T) {
+	m := holdOps(t, 0, 0)
+	const p = "fd00:1:18::1/128"
+	aux := NewSidAuxNexthop(nexthopBytes(t, "fd00:1:1::99"))
+	allocated := func(idx uint32) bool {
+		for _, info := range m.ListAuxByOwner("", 0, false) {
+			if info.Index == idx && info.Owner == AuxOwnerBuiltin {
+				return true
+			}
+		}
+		return false
+	}
+	for _, referenced := range []bool{true, false} {
+		var failed uint32
+		m.auxPutFault = func(idx uint32) error {
+			failed = idx
+			if referenced {
+				if err := m.objs.SidFunctionMap.Put(mustKey(t, p), &SidFunctionEntry{Action: actionEndX, AuxIndex: uint16(idx)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return errors.New("injected aux write failure")
+		}
+		if err := m.CreateSidFunctionAs(p, &SidFunctionEntry{Action: actionEndX}, aux, OwnerRPC, idA); err == nil {
+			t.Fatalf("referenced %v: create succeeded", referenced)
+		}
+		m.auxPutFault = nil
+		if failed == 0 || allocated(failed) != referenced {
+			t.Errorf("referenced %v: index %d allocated %v", referenced, failed, allocated(failed))
+		}
+		if err := m.objs.SidFunctionMap.Delete(mustKey(t, p)); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			t.Fatal(err)
+		}
+	}
+}

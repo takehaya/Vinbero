@@ -114,7 +114,7 @@ type mapInPlaceSteps struct {
 }
 
 func (s mapInPlaceSteps) newAux(entry *SidFunctionEntry, aux *SidAuxEntry) error {
-	return s.m.allocAndPutBuiltinAux(entry, aux)
+	return s.m.allocAndPutBuiltinAux(s.key, entry, aux)
 }
 
 func (s mapInPlaceSteps) putGrant(idx, ifindex uint32) error {
