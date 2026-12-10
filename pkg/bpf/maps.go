@@ -1042,6 +1042,20 @@ func SidAuxReplaceData(entry *SidAuxEntry) (nexthop [IPv6AddrLen]uint8, blockLen
 	return entry.Nexthop.Nexthop, raw[16], raw[17]
 }
 
+// SidAuxMarkVrfDevice records in an aux entry made by NewSidAuxL3Vrf,
+// NewSidAuxUsidVrf or NewSidAuxReplaceVrf that its ifindex is a VRF device
+// (l3vrf.vrf_device): the data plane then looks the SID's packets up in
+// that VRF's table only. Set it only after checking the device is a VRF.
+func SidAuxMarkVrfDevice(entry *SidAuxEntry) *SidAuxEntry {
+	entry.Nexthop.Nexthop[4] = 1
+	return entry
+}
+
+// SidAuxVrfDevice reports whether SidAuxMarkVrfDevice marked entry.
+func SidAuxVrfDevice(entry *SidAuxEntry) bool {
+	return entry.Nexthop.Nexthop[4] != 0
+}
+
 // SidAuxL3VrfData extracts the VRF ifindex from the l3vrf variant.
 func SidAuxL3VrfData(entry *SidAuxEntry) uint32 {
 	return binary.NativeEndian.Uint32(entry.Nexthop.Nexthop[0:4])

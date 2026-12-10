@@ -79,12 +79,15 @@ func TestXDPPluginDXDecapGrant(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				h := newXDPTestHelper(t)
 				program := h.objs.TailcallEndpointEndDx4
-				action := actionEndDX4
+				// The built-in reference decapsulates into the granted VRF as
+				// the grant does: End.DT4/DT6 with a marked aux (a built-in DX
+				// with an SRH looks up on the ingress port).
+				refAction := uint8(actionEndDT4)
 				innerType := innerTypeIPv4
 				innerSrc, innerDst := net.ParseIP("10.0.0.1").To4(), net.ParseIP("192.0.2.100").To4()
 				if ipv6 {
 					program = h.objs.TailcallEndpointEndDx6
-					action = actionEndDX6
+					refAction = actionEndDT6
 					innerType = innerTypeIPv6
 					innerSrc = net.ParseIP("2001:db8:1::1")
 					innerDst = net.ParseIP("2001:db8:2::1")
@@ -128,7 +131,11 @@ func TestXDPPluginDXDecapGrant(t *testing.T) {
 				if len(out) >= len(pkt) {
 					t.Fatal("grant did not permit decapsulation")
 				}
-				h.createSidFunctionWithVRF("fd00:1:700::20/128", action, 1)
+				// Loopback stands in for the granted VRF device.
+				if err := h.mapOps.CreateSidFunction("fd00:1:700::20/128", &SidFunctionEntry{Action: refAction},
+					SidAuxMarkVrfDevice(NewSidAuxL3Vrf(1)), OwnerRPC); err != nil {
+					t.Fatal(err)
+				}
 				builtinRet, builtinOut := h.run(build("fd00:1:700::20"))
 				if ret != builtinRet || !bytes.Equal(out, builtinOut) {
 					t.Fatalf("granted handoff differs from builtin: %d/%d", ret, builtinRet)

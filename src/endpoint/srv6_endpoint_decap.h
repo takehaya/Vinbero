@@ -38,7 +38,8 @@ static __always_inline int resolve_decap_vrf(
         if (!g || !g->vrf_ifindex) {
             return -1;
         }
-        *out = g->vrf_ifindex;
+        // The control plane grants only a VRF device (a managed VRF's).
+        *out = g->vrf_ifindex | SRV6_FIB_VRF_DEV;
         return 0;
     }
     *out = aux_vrf_or_ingress_ifindex(aux, ctx);

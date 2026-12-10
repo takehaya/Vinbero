@@ -420,10 +420,15 @@ struct sid_aux_entry {
         // Replaces the former end_b6_policy_map (LPM trie).
         struct headend_entry b6_policy;                    // 208 bytes
 
-        // End.T/DT4/DT6/DT46: VRF-aware FIB lookup target.
+        // End.T/DT4/DT6/DT46: VRF-aware FIB lookup target. uT and
+        // End.T(REPLACE) alias it through their leading bytes (usid).
+        // vrf_device is 1 when the control plane bound the SID to a VRF
+        // device: the lookup then reads that VRF's table only
+        // (SRV6_FIB_VRF_DEV in core/srv6_fib.h).
         struct {
             __u32 vrf_ifindex;
-        } l3vrf;                                           // 4 bytes
+            __u8 vrf_device;
+        } l3vrf;                                           // 5 bytes
 
         // End.AS/AD forward direction (service programming proxy).
         // inner_type is a single SVC_INNER_* bit: the one payload type the
