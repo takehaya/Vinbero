@@ -652,11 +652,14 @@ func (p *PluginOps) OutputState() (uint64, uint64, string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	failure := p.outputFailure
-	if p.groupFailure != "" {
+	for _, part := range []string{p.groupFailure, p.groupStateLocked()} {
+		if part == "" {
+			continue
+		}
 		if failure != "" {
 			failure += "; "
 		}
-		failure += "groups: " + p.groupFailure
+		failure += "groups: " + part
 	}
 	return p.desiredRevision, p.appliedRevision, failure
 }

@@ -162,6 +162,10 @@ type Manager struct {
 	// silent about it.
 	limits wasm.Limits
 	logger *zap.Logger
+	// groupResyncDelay is the first wait before a replay that repairs a
+	// refused groups declaration: groupResyncDelay unless a test shortens
+	// it before registering a plugin.
+	groupResyncDelay time.Duration
 
 	// unrestored holds the plugins the store had but that would not come
 	// back, keyed by name.
@@ -249,6 +253,15 @@ type plugin struct {
 	// bypass this deadline, and stopping the worker cancels the wait.
 	snapshotRetryAt time.Time
 	snapshotBackoff time.Duration
+	// resyncs counts the replays in a row started because the host did not
+	// take a groups declaration, resyncTimer is the one scheduled,
+	// resyncStopped that no further one is started, and resyncWholeAt when
+	// a replay was last taken whole. See groups_resync.go. Guarded by
+	// Manager.mu.
+	resyncs       int
+	resyncTimer   *time.Timer
+	resyncStopped bool
+	resyncWholeAt time.Time
 }
 
 // ManagerConfig builds a Manager.
@@ -377,24 +390,25 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		allowNative:        cfg.AllowNative,
 		resolveInputTarget: cfg.ResolveInputTarget, retryForwardingCleanup: cfg.RetryForwardingCleanup,
 		services: services, resolveMUPInstance: cfg.ResolveMUPInstance,
-		vrfs:        cfg.VRFs,
-		advertise:   newNamedAdvertiseSet(cfg, leases),
-		localSIDs:   NewLocalSIDSet(cfg.Locators, cfg.SIDFunctions, cfg.EndtVRFGrants, cfg.ResolveVRF),
-		source:      cfg.Source,
-		snapshots:   snapshots,
-		claims:      cfg.Claims,
-		headend:     reconciler,
-		quotas:      cfg.Quotas.withDefaults(),
-		limits:      cfg.DefaultLimits,
-		store:       cfg.Store,
-		leases:      leases,
-		encapSource: cfg.EncapSource,
-		locatorInfo: cfg.LocatorInfo,
-		vrfBindings: cfg.VRFBindings,
-		logger:      logger,
-		started:     time.Now(),
-		plugins:     make(map[string]*plugin),
-		unrestored:  make(map[string]UnrestoredPlugin),
+		vrfs:             cfg.VRFs,
+		advertise:        newNamedAdvertiseSet(cfg, leases),
+		localSIDs:        NewLocalSIDSet(cfg.Locators, cfg.SIDFunctions, cfg.EndtVRFGrants, cfg.ResolveVRF),
+		source:           cfg.Source,
+		snapshots:        snapshots,
+		claims:           cfg.Claims,
+		headend:          reconciler,
+		quotas:           cfg.Quotas.withDefaults(),
+		limits:           cfg.DefaultLimits,
+		store:            cfg.Store,
+		leases:           leases,
+		encapSource:      cfg.EncapSource,
+		locatorInfo:      cfg.LocatorInfo,
+		vrfBindings:      cfg.VRFBindings,
+		logger:           logger,
+		started:          time.Now(),
+		groupResyncDelay: groupResyncDelay,
+		plugins:          make(map[string]*plugin),
+		unrestored:       make(map[string]UnrestoredPlugin),
 	}
 	if cfg.OnClaimedSIDChange != nil {
 		m.onClaimedSIDChange = cfg.OnClaimedSIDChange
@@ -667,6 +681,9 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	// which reads as a broken plugin. Refused here rather than at the RPC
 	// so the restore path is held to it too -- a stored registration gone
 	// incoherent is refused instead of restored into that state.
+	if err := checkDeliveredFamilies(reg.Families...); err != nil {
+		return nil, err
+	}
 	policy, err := parseInputPolicy(reg.Input, reg.Families)
 	if err != nil {
 		return nil, err
@@ -1412,6 +1429,7 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 	m.mu.Lock()
 	cancel := p.cancel
 	p.cancel = nil
+	m.cancelGroupResyncLocked(p)
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -1758,6 +1776,7 @@ func (m *Manager) publish(p *plugin, inst pluginInstance) {
 		m.logger.Warn("applying what a plugin declared before replay completed",
 			zap.String("plugin", p.name), zap.Error(err))
 	}
+	m.noteReplayPublished(p)
 }
 
 // snapshotFor rebuilds one plugin's view on the calling goroutine,
@@ -1816,6 +1835,7 @@ func (m *Manager) tick(p *plugin) error {
 		p.restarts = 0
 	}
 	m.mu.Unlock()
+	m.repairRefusedGroups(p)
 	return nil
 }
 
@@ -1907,6 +1927,7 @@ func (m *Manager) delivered(p *plugin, status *v1.PluginEventStatus) {
 	}
 	m.mu.Unlock()
 	m.reportStatus(p, status)
+	m.repairRefusedGroups(p)
 }
 
 // reportStatus records what a plugin said about the events it was given.

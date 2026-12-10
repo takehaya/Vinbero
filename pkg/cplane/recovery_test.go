@@ -199,7 +199,7 @@ func TestMalformedStatusStillCompletesReplay(t *testing.T) {
 
 func TestEmptySuccessfulStatusResetsFailures(t *testing.T) {
 	m := &Manager{logger: zap.NewNop()}
-	p := &plugin{counters: newCounters(), replayed: true}
+	p := &plugin{counters: newCounters(), replayed: true, ops: &PluginOps{}}
 	w := &worker{
 		logger:   zap.NewNop(),
 		handler:  func(context.Context, []byte) ([]byte, error) { return nil, nil },
@@ -219,7 +219,7 @@ func TestEmptySuccessfulStatusResetsFailures(t *testing.T) {
 // part of that replay and does not show the plugin has recovered.
 func TestDeliveryDuringTheReplayKeepsFailures(t *testing.T) {
 	m := &Manager{logger: zap.NewNop()}
-	p := &plugin{counters: newCounters(), restarts: 3}
+	p := &plugin{counters: newCounters(), restarts: 3, ops: &PluginOps{}}
 	m.delivered(p, &v1.PluginEventStatus{})
 	if p.restarts != 3 {
 		t.Fatalf("a delivery during the replay reset the restart counter to %d", p.restarts)
@@ -235,7 +235,7 @@ func TestDeliveryDuringTheReplayKeepsFailures(t *testing.T) {
 // after the replay show it working, so its rare failures do not add up.
 func TestSuccessfulTickAfterTheReplayResetsFailures(t *testing.T) {
 	m := &Manager{logger: zap.NewNop()}
-	p := &plugin{counters: newCounters(), inst: fakeInstance{}, restarts: 3}
+	p := &plugin{counters: newCounters(), inst: fakeInstance{}, restarts: 3, ops: &PluginOps{}}
 	if err := m.tick(p); err != nil || p.restarts != 3 {
 		t.Fatalf("a tick during the replay: err=%v restarts=%d, want 3", err, p.restarts)
 	}
@@ -517,7 +517,7 @@ func TestManagerTickAndNowShareClockAcrossInstances(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = m.tick(&plugin{inst: inst})
+		err = m.tick(&plugin{inst: inst, ops: ops})
 		_ = inst.Close(context.Background())
 		if err != nil {
 			t.Fatalf("tick and now_monotonic disagree: %v", err)

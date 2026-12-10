@@ -444,6 +444,13 @@ message PluginApplyChunk {
   repeated PluginBgpAdvertisement bgp_advertisements = 7;
   uint64 desired_revision = 8;
   repeated PluginGroupReplace group_replaces = 9;
+  // In a GROUPS transaction: with this transaction the plugin has declared
+  // every group it wants since its last replay began. The host removes the
+  // keyed groups a replay did not declare only once a transaction saying so
+  // was committed and taken, and only if it took every GROUPS transaction
+  // since that replay began. Without it nothing is removed for not having
+  // been declared.
+  bool groups_complete = 10;
 }
 
 // PluginConfig is the operator's configuration for a plugin instance,

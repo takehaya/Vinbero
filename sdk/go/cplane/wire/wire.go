@@ -101,6 +101,10 @@ func (e *Encoder) varint(v uint64) {
 	}
 	*e = append(*e, byte(v))
 }
+
+// Varint appends a bare varint, as an element of a packed repeated field.
+func (e *Encoder) Varint(v uint64) { e.varint(v) }
+
 func (e *Encoder) Uint(field int, value uint64) {
 	if value == 0 {
 		return
