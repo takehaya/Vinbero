@@ -412,8 +412,17 @@ func (r *RetainedSIDs) stillEarlierRun(current map[netip.Addr]retainedSID, sid n
 	return false
 }
 
+// delete removes sid's entry and reports whether it is gone. A delete that
+// failed after removing the entry (on its owner row) counts as done: the
+// entry no longer decaps, and its aux index may already be another's.
 func (r *RetainedSIDs) delete(sid netip.Addr) bool {
-	if err := r.sidOps.DeleteSidFunction(sid.String()+"/128", bpf.OwnerBuiltin); err != nil {
+	prefix := sid.String() + "/128"
+	if err := r.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
+		if r.inv != nil && entryGone(r.inv, prefix) {
+			r.logger.Warn("graceful restart: removing a service SID of the earlier run failed after the entry was gone; counted as removed",
+				zap.String("sid", sid.String()), zap.Error(err))
+			return true
+		}
 		r.logger.Warn("graceful restart: remove a service SID of the earlier run; it still decaps into its earlier VRF device and is tried again",
 			zap.String("sid", sid.String()), zap.Error(err))
 		return false

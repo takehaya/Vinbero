@@ -251,3 +251,63 @@ func TestRetainedSweepPendingOrphanOutlivesAFailedInstall(t *testing.T) {
 		t.Errorf("removed %d, pending %d; want the earlier entry removed", n, r.Pending())
 	}
 }
+
+// partialDeletes is inventorySidOps whose DeleteSidFunction removes the
+// entries in partial and then fails, as a delete whose owner-row cleanup
+// fails does.
+type partialDeletes struct {
+	*inventorySidOps
+	partial map[string]bool
+}
+
+func (f *partialDeletes) DeleteSidFunction(p string, o bpf.OwnerTag) error {
+	if f.partial[p] {
+		delete(f.entries, p)
+		return errors.New("delete owner row failed")
+	}
+	return f.inventorySidOps.DeleteSidFunction(p, o)
+}
+
+// A delete that failed after removing the entry ends the removal at once:
+// a later write at the address by this run (which may get the freed aux
+// index back) is never taken for the earlier entry.
+func TestRetainedSweepPartialDeleteCountsAsRemoved(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	ops := &partialDeletes{inventorySidOps: inv, partial: map[string]bool{"fd00:1:1:12::/128": true}}
+	r := RetainSIDs(ops, e.locators, nil, mapResolver{"vrf1": 10}, zap.NewNop())
+	removed := r.Sweep()
+	if removed != 3 || r.Pending() != 0 {
+		t.Fatalf("removed %d, pending %d; want the partly deleted SID counted as removed", removed, r.Pending())
+	}
+	fn := uint32(0x12)
+	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err != nil {
+		t.Fatalf("the removed SID's function was not released: %v", err)
+	}
+	// This run writes the address again; nothing is pending to delete it.
+	inv.entries["fd00:1:1:12::/128"] = &bpf.SidFunctionEntry{Action: endpointActionDT4, AuxIndex: 3}
+	ops.partial = nil
+	if n := r.Sweep(); n != 0 || slices.Contains(inv.deleted, "fd00:1:1:12::/128") {
+		t.Errorf("a later sweep removed %d (deleted %v)", n, inv.deleted)
+	}
+}
+
+// The same for the stale exporter SIDs of InstalledSIDs.
+func TestSweepStalePartialDeleteCountsAsRemoved(t *testing.T) {
+	f := newInstalledFake()
+	f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin
+	m := installedLocators(t)
+	s := MarkInstalledSIDs(&partialInstalled{installedFake: f}, m, zap.NewNop())
+	if n := s.SweepStale(); n != 1 || s.Pending() != 0 {
+		t.Errorf("removed %d, pending %d; want the partly deleted SID counted as removed", n, s.Pending())
+	}
+}
+
+// partialInstalled is installedFake whose delete removes the entry and then
+// fails.
+type partialInstalled struct{ *installedFake }
+
+func (f *partialInstalled) DeleteSidFunction(p string, _ bpf.OwnerTag) error {
+	delete(f.owners, p)
+	return errors.New("delete owner row failed")
+}
