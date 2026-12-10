@@ -12,6 +12,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"go.uber.org/zap"
 )
 
@@ -38,7 +39,7 @@ type locatorLayoutLookup interface {
 // SIDFunctionOps is the sid_function surface a local-SID reconcile needs.
 // *bpf.MapOperations satisfies it.
 type SIDFunctionOps interface {
-	CreateSidFunction(triggerPrefix string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error
+	CreateSidFunctionAs(triggerPrefix string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error
 	// Delete must check ownership and withdraw the exact entry's VRF grant
 	// before freeing its aux index, including on retries after partial deletion.
 	DeleteSidFunction(triggerPrefix string, requester bpf.OwnerTag) error
@@ -162,9 +163,9 @@ type LocalSIDSet struct {
 	// leaves a DecapVRF declaration refused rather than silently ungranted --
 	// which would install a SID the data plane then drops on.
 	grants EndtVRFGrantOps
-	// resolveVRF turns a VRF name into the kernel ifindex the grant records.
+	// resolveVRF turns a VRF name into the VRF it decapsulates into (DecapVRF).
 	// Nil is the same as a daemon that cannot serve a DecapVRF SID.
-	resolveVRF func(vrfName string) (uint32, error)
+	resolveVRF func(vrfName string) (DecapVRF, error)
 	// grantLease serializes a decap-grant install (resolve the VRF ifindex,
 	// then write the grant) against VrfDelete's grant-reference check and
 	// device teardown. Held only for a DecapVRF SID, and only across those two
@@ -201,7 +202,7 @@ type LocalSIDSet struct {
 // case declaring a local SID reports that this daemon cannot serve one.
 // grants and resolveVRF may be nil, in which case a DecapVRF declaration is
 // refused rather than installed as a SID the data plane would drop on.
-func NewLocalSIDSet(alloc SIDAllocator, sids SIDFunctionOps, grants EndtVRFGrantOps, resolveVRF func(string) (uint32, error)) *LocalSIDSet {
+func NewLocalSIDSet(alloc SIDAllocator, sids SIDFunctionOps, grants EndtVRFGrantOps, resolveVRF func(string) (DecapVRF, error)) *LocalSIDSet {
 	return &LocalSIDSet{
 		alloc:      alloc,
 		sids:       sids,
@@ -736,7 +737,7 @@ func (l *LocalSIDSet) SIDStructure(owner bpf.OwnerTag, sid netip.Addr) (bgp.SIDS
 // declared no aux bytes of its own, since the built-in handoff nulls those
 // bytes and takes the VRF from the grant instead.
 func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint8, want LocalSID) (uint32, error) {
-	var vrfIfindex uint32
+	var decap DecapVRF
 	if want.DecapVRF != "" {
 		// Hold the grant lease across the resolve and the PutEndtVRFGrant below
 		// (and the CreateSidFunction between them). VrfDelete takes the same
@@ -748,11 +749,11 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 			l.grantLease.Lock()
 			defer l.grantLease.Unlock()
 		}
-		idx, err := l.decapIfindex(want)
+		d, err := l.decapVRF(want)
 		if err != nil {
 			return 0, err
 		}
-		vrfIfindex = idx
+		decap = d
 	}
 
 	entry := &bpf.SidFunctionEntry{Action: uint8(want.Slot)}
@@ -761,7 +762,7 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 		aux = bpf.NewSidAuxPluginRaw(want.AuxRaw)
 	}
 	prefix := formatSIDPrefix(sid, prefixLen)
-	if err := l.sids.CreateSidFunction(prefix, entry, aux, owner); err != nil {
+	if err := l.sids.CreateSidFunctionAs(prefix, entry, aux, owner, sidhold.Plugin(string(owner), want.Name, decap.ref(want.DecapVRF))); err != nil {
 		return 0, fmt.Errorf("local sid %q: install %s: %w", want.Name, prefix, err)
 	}
 	if want.DecapVRF != "" {
@@ -771,7 +772,7 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 		// record an ifindex that a concurrent delete is in the middle of
 		// freeing. Outside a lease (grantLease nil, e.g. a test) this is the
 		// same ifindex-keyed reference every VRF facet uses.
-		if err := l.grants.PutEndtVRFGrant(uint32(entry.AuxIndex), vrfIfindex); err != nil {
+		if err := l.grants.PutEndtVRFGrant(uint32(entry.AuxIndex), decap.Ifindex); err != nil {
 			// Undo the dispatch entry so nothing is left pointing at a decap
 			// with no grant, which the data plane would drop on. If the undo
 			// itself fails the entry is still live: signal that so the caller
@@ -786,22 +787,45 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 	return uint32(entry.AuxIndex), nil
 }
 
-// decapIfindex resolves the VRF a DecapVRF declaration names to the kernel
-// ifindex its grant records. The caller holds the grant lease across this
-// and the grant write.
-func (l *LocalSIDSet) decapIfindex(want LocalSID) (uint32, error) {
+// DecapVRF is the VRF a DecapVRF declaration resolves to, read from one VRF
+// object: the kernel ifindex of its L3 device, which the grant records, and
+// its vrf_id, which the SID's identity carries (sidhold.VRFRef) so that a VRF
+// made again under the same name is another VRF. Saved says the id is on
+// disk; a SID for an unsaved id is sidhold.Unknown.
+type DecapVRF struct {
+	Ifindex uint32
+	ID      uint32
+	Saved   bool
+}
+
+func (d DecapVRF) ref(name string) sidhold.VRFRef {
+	if name == "" {
+		return sidhold.VRFRef{}
+	}
+	return sidhold.VRFRef{Name: name, ID: d.ID, Saved: d.Saved}
+}
+
+// decapVRF resolves the VRF a DecapVRF declaration names. The caller holds
+// the grant lease across this and the grant write.
+func (l *LocalSIDSet) decapVRF(want LocalSID) (DecapVRF, error) {
 	if l.grants == nil || l.resolveVRF == nil {
-		return 0, fmt.Errorf("local sid %q: declares decap VRF %q, but this daemon cannot grant one",
+		return DecapVRF{}, fmt.Errorf("local sid %q: declares decap VRF %q, but this daemon cannot grant one",
 			want.Name, want.DecapVRF)
 	}
-	idx, err := l.resolveVRF(want.DecapVRF)
+	d, err := l.resolveVRF(want.DecapVRF)
 	if err != nil {
-		return 0, fmt.Errorf("local sid %q: resolve decap VRF %q: %w", want.Name, want.DecapVRF, err)
+		return DecapVRF{}, fmt.Errorf("local sid %q: resolve decap VRF %q: %w", want.Name, want.DecapVRF, err)
 	}
-	if idx == 0 {
-		return 0, fmt.Errorf("local sid %q: decap VRF %q resolved to ifindex 0", want.Name, want.DecapVRF)
+	if d.Ifindex == 0 {
+		return DecapVRF{}, fmt.Errorf("local sid %q: decap VRF %q resolved to ifindex 0", want.Name, want.DecapVRF)
 	}
-	return idx, nil
+	return d, nil
+}
+
+// decapIfindex is the kernel ifindex decapVRF resolves to.
+func (l *LocalSIDSet) decapIfindex(want LocalSID) (uint32, error) {
+	d, err := l.decapVRF(want)
+	return d.Ifindex, err
 }
 
 // removeEntry deletes the dispatch entry and keeps the address.

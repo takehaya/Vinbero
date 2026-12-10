@@ -11,6 +11,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // fakeAllocator hands out sequential SIDs from a pretend locator and
@@ -67,7 +68,8 @@ type fakeSIDOps struct {
 	installs  int
 	auxNext   uint16 // next aux index to stamp when an entry carries aux
 	ops       []string
-	grants    EndtVRFGrantOps // optional map-layer grant cleanup, as in MapOperations
+	grants    EndtVRFGrantOps             // optional map-layer grant cleanup, as in MapOperations
+	ids       map[string]sidhold.Identity // identity of the last install of each prefix
 }
 
 func newFakeSIDOps() *fakeSIDOps {
@@ -77,12 +79,16 @@ func newFakeSIDOps() *fakeSIDOps {
 	}
 }
 
-func (f *fakeSIDOps) CreateSidFunction(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error {
+func (f *fakeSIDOps) CreateSidFunctionAs(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if prefix == f.failOn {
 		return errors.New("simulated install failure")
 	}
+	if f.ids == nil {
+		f.ids = map[string]sidhold.Identity{}
+	}
+	f.ids[prefix] = id
 	if cur, ok := f.owners[prefix]; ok && cur != owner {
 		return bpf.ErrEntryOwnerMismatch
 	}
@@ -242,7 +248,7 @@ func TestLocalSIDDecapVRFGrant(t *testing.T) {
 		return 0, fmt.Errorf("unknown vrf %q", name)
 	}
 	sids.grants = grants
-	set := NewLocalSIDSet(alloc, sids, grants, resolve)
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(resolve))
 	owner := bpf.OwnerTag("plugin:demo")
 
 	out, _, err := set.Apply(owner, []LocalSID{{
@@ -300,7 +306,7 @@ func TestLocalSIDDecapVRFGrantHeldDuringResolve(t *testing.T) {
 		}
 	}
 	sids.grants = grants
-	set := NewLocalSIDSet(alloc, sids, grants, resolve)
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(resolve))
 	set.grantLease = &lease
 	owner := bpf.OwnerTag("plugin:demo")
 
@@ -330,7 +336,7 @@ func TestLocalSIDDecapVRFIdempotent(t *testing.T) {
 	grants := newFakeGrantOps()
 	resolve := func(string) (uint32, error) { return 7, nil }
 	sids.grants = grants
-	set := NewLocalSIDSet(alloc, sids, grants, resolve)
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(resolve))
 	owner := bpf.OwnerTag("plugin:demo")
 	decl := []LocalSID{{Name: "a", Locator: "main", Slot: 32, DecapVRF: "vrf-cust"}}
 
@@ -378,7 +384,7 @@ func TestLocalSIDRebindStrandDoesNotDeleteReusedGrant(t *testing.T) {
 		return 22, nil
 	}
 	sids.grants = grants
-	set := NewLocalSIDSet(alloc, sids, grants, resolve)
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(resolve))
 	owner := bpf.OwnerTag("plugin:demo")
 
 	// 1. Install "a" with decap vrf-a: grant lands at aux index 1.
@@ -431,7 +437,7 @@ func TestLocalSIDDecapVRFStrandedEntryKeepsAddress(t *testing.T) {
 	grants := newFakeGrantOps()
 	grants.putErr = errors.New("grant map full")
 	sids.grants = grants
-	set := NewLocalSIDSet(alloc, sids, grants, func(string) (uint32, error) { return 9, nil })
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(func(string) (uint32, error) { return 9, nil }))
 	owner := bpf.OwnerTag("plugin:demo")
 
 	// The rollback delete of the just-created entry also fails, so the entry
@@ -720,14 +726,14 @@ func TestLocalSIDSweepsLeftoversFromAPreviousRun(t *testing.T) {
 	alloc := &fakeAllocator{}
 	sids := newFakeSIDOps()
 	// As if a previous run had installed these under the same owner.
-	if err := sids.CreateSidFunction("fd00:9::1/128", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA); err != nil {
+	if err := sids.CreateSidFunctionAs("fd00:9::1/128", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA, sidhold.Anonymous); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if err := sids.CreateSidFunction("fd00:9::2/128", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA); err != nil {
+	if err := sids.CreateSidFunctionAs("fd00:9::2/128", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA, sidhold.Anonymous); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	// Another owner's entry must survive the sweep.
-	if err := sids.CreateSidFunction("fd00:9::9/128", &bpf.SidFunctionEntry{Action: 34}, nil, ownerB); err != nil {
+	if err := sids.CreateSidFunctionAs("fd00:9::9/128", &bpf.SidFunctionEntry{Action: 34}, nil, ownerB, sidhold.Anonymous); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
@@ -759,7 +765,7 @@ func TestLocalSIDSweepReleasesLeftoverFunctions(t *testing.T) {
 	sids := newFakeSIDOps()
 	set := NewLocalSIDSet(alloc, sids, nil, nil)
 	for _, p := range []string{"fd00:9::1/128", "fd00:9::3/128"} {
-		if err := sids.CreateSidFunction(p, &bpf.SidFunctionEntry{Action: 33}, nil, ownerA); err != nil {
+		if err := sids.CreateSidFunctionAs(p, &bpf.SidFunctionEntry{Action: 33}, nil, ownerA, sidhold.Anonymous); err != nil {
 			t.Fatalf("seed %s: %v", p, err)
 		}
 	}
@@ -788,10 +794,10 @@ func TestLocalSIDSweepReleasesLeftoverFunctions(t *testing.T) {
 func TestLocalSIDSweepKeepsASharedAddress(t *testing.T) {
 	alloc := &fakeAllocator{}
 	sids := newFakeSIDOps()
-	if err := sids.CreateSidFunction("fd00:9::/64", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA); err != nil {
+	if err := sids.CreateSidFunctionAs("fd00:9::/64", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA, sidhold.Anonymous); err != nil {
 		t.Fatal(err)
 	}
-	if err := sids.CreateSidFunction("fd00:9::/128", &bpf.SidFunctionEntry{Action: 34}, nil, ownerB); err != nil {
+	if err := sids.CreateSidFunctionAs("fd00:9::/128", &bpf.SidFunctionEntry{Action: 34}, nil, ownerB, sidhold.Anonymous); err != nil {
 		t.Fatal(err)
 	}
 	set := NewLocalSIDSet(alloc, sids, nil, nil)
@@ -909,7 +915,7 @@ func TestRedeclarationRefusesDecapVRFChange(t *testing.T) {
 					set = persistentSet(t, newTestStore(t), inventoryAllocator(t), sids, grants, decapResolver)
 				} else {
 					sids.grants = grants
-					set = NewLocalSIDSet(&fakeAllocator{}, sids, grants, decapResolver)
+					set = NewLocalSIDSet(&fakeAllocator{}, sids, grants, byIfindex(decapResolver))
 				}
 				first, _, err := set.Apply(ownerA, []LocalSID{{Name: "self", Locator: "main", Slot: 32, DecapVRF: tc.from}}, unlimited)
 				if err != nil {

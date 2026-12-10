@@ -666,3 +666,111 @@ func TestBind_KeepsEndpointBehavior(t *testing.T) {
 		t.Fatal("Bind accepted opaque endpoint behavior 0xFFFF")
 	}
 }
+
+// Bind and Restore set each binding's VRFID to its VRF object's vrf_id:
+// the same after an unbind and a bind again, another for a VRF made again
+// under the same name.
+func TestManager_BindingNamesItsVRFObject(t *testing.T) {
+	m := NewManager()
+	b := Binding{VRFName: "vrf-a", ExportRTs: []string{"65000:100"}, DefaultLocator: "LOC1"}
+	boundID := func() uint32 {
+		t.Helper()
+		got, ok := m.Get("vrf-a")
+		v, vok := m.VRF().Get("vrf-a")
+		if !ok || !vok || got.VRFID == 0 || got.VRFID != v.ID {
+			t.Fatalf("binding %+v (bound %v), VRF object %+v (exists %v)", got, ok, v, vok)
+		}
+		return got.VRFID
+	}
+	if err := m.Bind(b); err != nil {
+		t.Fatal(err)
+	}
+	first := boundID()
+	if err := m.Unbind("vrf-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Bind(b); err != nil {
+		t.Fatal(err)
+	}
+	if again := boundID(); again != first {
+		t.Errorf("vrf_id %d after binding again, want %d", again, first)
+	}
+	if err := m.Unbind("vrf-a"); err != nil {
+		t.Fatal(err)
+	}
+	m.VRF().Delete("vrf-a")
+	if err := m.Bind(b); err != nil {
+		t.Fatal(err)
+	}
+	if made := boundID(); made == first {
+		t.Errorf("a VRF made again kept vrf_id %d", first)
+	}
+
+	restored := NewManager()
+	if err := restored.Restore([]Binding{b.Normalize()}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := restored.Get("vrf-a")
+	if v, _ := restored.VRF().Get("vrf-a"); got.VRFID == 0 || got.VRFID != v.ID {
+		t.Errorf("restored binding %+v, VRF object %+v", got, v)
+	}
+}
+
+// Get, List and BindingByRD say whether the binding's vrf_id is on disk now.
+func TestManager_BindingSaysItsVRFIDIsSaved(t *testing.T) {
+	m := NewManager()
+	st := &vrfStore{}
+	m.VRF().SetStore(st)
+	st.err = errors.New("disk full")
+	if err := m.Bind(Binding{VRFName: "vrf-a", RD: "65000:1", ExportRTs: []string{"65000:100"}, DefaultLocator: "LOC1"}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := m.Get("vrf-a"); b.VRFID == 0 || b.VRFSaved {
+		t.Fatalf("unwritten: %+v", b)
+	}
+	st.err = nil
+	if err := m.VRF().Save(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := m.Get("vrf-a"); !b.VRFSaved {
+		t.Errorf("Get after the write: %+v", b)
+	}
+	if l := m.List(); len(l) != 1 || !l[0].VRFSaved {
+		t.Errorf("List after the write: %+v", l)
+	}
+	if b, ok := m.BindingByRD("65000:1"); !ok || !b.VRFSaved {
+		t.Errorf("BindingByRD after the write: %+v (%v)", b, ok)
+	}
+}
+
+// vrfStore is a vrf.StateStore whose writes fail while err is set.
+type vrfStore struct{ err error }
+
+func (s *vrfStore) StageVRFState(vrf.State) func() error {
+	err := s.err
+	return func() error { return err }
+}
+
+func (s *vrfStore) Synced() func() error { return func() error { return nil } }
+
+// The global VRF's id 0 is on disk like any saved id: a binding named
+// "global" is VRFSaved from Bind, from Get and List, and after a restart.
+func TestManager_GlobalBindingIsSaved(t *testing.T) {
+	m := NewManager()
+	m.VRF().SetStore(&vrfStore{})
+	b := Binding{VRFName: "global", ExportRTs: []string{"65000:100"}, DefaultLocator: "LOC1"}
+	if err := m.Bind(b); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := m.Get("global")
+	if l := m.List(); got.VRFID != 0 || !got.VRFSaved || len(l) != 1 || l[0].VRFID != 0 || !l[0].VRFSaved {
+		t.Fatalf("Get %+v, List %+v: want vrf_id 0, saved", got, l)
+	}
+	restarted := NewManager()
+	if err := restarted.Restore([]Binding{b}); err != nil {
+		t.Fatal(err)
+	}
+	if again := restarted.List(); len(again) != 1 || again[0].VRFID != 0 || !again[0].VRFSaved {
+		t.Errorf("after a restart: %+v", again)
+	}
+}

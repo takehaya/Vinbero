@@ -30,7 +30,7 @@ func TestLocalSIDDeleteRetryDoesNotRevokeReusedGrant(t *testing.T) {
 	maps := &partialSIDDelete{fakeSIDOps: newFakeSIDOps()}
 	grants := newFakeGrantOps()
 	maps.grants = grants
-	set := NewLocalSIDSet(alloc, maps, grants, func(string) (uint32, error) { return 42, nil })
+	set := NewLocalSIDSet(alloc, maps, grants, byIfindex(func(string) (uint32, error) { return 42, nil }))
 	out, _, err := set.Apply(ownerA, []LocalSID{{Name: "self", Locator: "main", Slot: 33, DecapVRF: "blue"}}, unlimited)
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestLocalSIDRedeclareAfterFailedDeleteRestoresGrant(t *testing.T) {
 	maps := newFakeSIDOps()
 	grants := newFakeGrantOps()
 	maps.grants = grants
-	set := NewLocalSIDSet(alloc, maps, grants, func(string) (uint32, error) { return 42, nil })
+	set := NewLocalSIDSet(alloc, maps, grants, byIfindex(func(string) (uint32, error) { return 42, nil }))
 	want := []LocalSID{{Name: "self", Locator: "main", Slot: 33, DecapVRF: "blue"}}
 	out, _, err := set.Apply(ownerA, want, unlimited)
 	if err != nil {
