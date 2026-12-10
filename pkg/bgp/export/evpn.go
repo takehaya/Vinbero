@@ -454,13 +454,14 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 // sid_function_map, owned by Vinbero and installed for the bridge domain of
 // the VRF object ref. On failure the function is returned to the pool. The caller holds e.mu.
 func (e *EVPNExporter) installL2SID(ref sidhold.VRFRef, locatorName string, bdID uint16, bridgeIfindex uint32, action uint8) (netip.Addr, error) {
-	sid, _, err := e.locators.AllocateSID(locatorName, nil)
+	id := sidhold.EVPN(ref, bdID, action)
+	sid, _, err := e.locators.AllocateUsableSID(locatorName, nil, usableFor(e.sidOps, bpf.OwnerBuiltin, id))
 	if err != nil {
 		return netip.Addr{}, err
 	}
 	entry := &bpf.SidFunctionEntry{Action: action}
 	aux := bpf.NewSidAuxL2(bdID, bridgeIfindex)
-	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, sidhold.EVPN(ref, bdID, action)); err != nil {
+	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, id); err != nil {
 		e.locators.ReleaseSID(sid)
 		return netip.Addr{}, err
 	}

@@ -81,7 +81,7 @@ func TestAllocateUsidFunctionPrefix(t *testing.T) {
 				locName = c.locName
 			}
 			sf := &v1.SidFunction{Action: c.action, LocatorRef: &v1.LocatorRef{Name: locName}, CsidLen: c.csidLen, UsidBlockLen: c.blockLen}
-			release, err := s.allocateUsidFunctionPrefix(sf, loc, c.action, c.requested)
+			release, err := s.allocateUsidFunctionPrefix(sf, loc, c.action, c.requested, nil)
 			if release == nil {
 				t.Fatal("nil rollback")
 			}
@@ -147,7 +147,7 @@ func TestAllocateUsidFunctionPrefix_PinnedOwnClaim(t *testing.T) {
 
 	loc, _ := mgr.Get("loc1")
 	again := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "loc1", &fn)
-	release, err := s.allocateUsidFunctionPrefix(again, loc, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, &fn)
+	release, err := s.allocateUsidFunctionPrefix(again, loc, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, &fn, nil)
 	if err != nil || again.TriggerPrefix != prefix {
 		t.Fatalf("pinned own claim: err = %v, trigger = %q, want %q", err, again.TriggerPrefix, prefix)
 	}
@@ -167,7 +167,7 @@ func TestAllocateUsidFunctionPrefix_PinnedOwnClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	failing := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "loc1", &fn)
-	release, err = s.allocateUsidFunctionPrefix(failing, loc, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, &fn)
+	release, err = s.allocateUsidFunctionPrefix(failing, loc, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, &fn, nil)
 	if release == nil || err == nil || errors.Is(err, locator.ErrFunctionInUse) || failing.TriggerPrefix != "" {
 		t.Fatalf("failed claim lookup: err = %v, trigger = %q, want the lookup error and no trigger", err, failing.TriggerPrefix)
 	}

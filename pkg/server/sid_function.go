@@ -153,7 +153,7 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 	if err != nil {
 		return err
 	}
-	releaseLocatorSID, err := s.resolveLocatorRef(sidFunc)
+	releaseLocatorSID, err := s.resolveLocatorRefFor(sidFunc, s.usableFor(id))
 	if err != nil {
 		return err
 	}
@@ -321,6 +321,7 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 	loc locator.Locator,
 	action v1.Srv6LocalAction,
 	requested *uint32,
+	usable func(netip.Prefix) error,
 ) (func(), error) {
 	noop := func() {}
 	name := sidFunc.GetLocatorRef().GetName()
@@ -331,7 +332,7 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 		}
 	}
 	prefixBits := int(loc.BlockLen) + int(loc.NodeLen) + int(loc.FunctionLen)
-	sid, _, err := s.locatorMgr.AllocateSID(name, requested)
+	sid, _, err := s.locatorMgr.AllocateUsableSID(name, requested, usable)
 	if err != nil {
 		// SidFunctionCreate is an upsert: a pinned function whose CSID
 		// is already held by this very entry re-resolves to the same
@@ -406,6 +407,21 @@ func (s *SidFunctionServer) pinnedFunctionIsOurs(loc locator.Locator, prefixBits
 //     The allocation doubles as the uSID claim, so claimUsidFunction is
 //     skipped for locator_ref entries.
 func (s *SidFunctionServer) resolveLocatorRef(sidFunc *v1.SidFunction) (func(), error) {
+	return s.resolveLocatorRefFor(sidFunc, nil)
+}
+
+// usableFor returns the check an allocation for the request identity id
+// makes before handing out an address (R16), or nil without map operations.
+func (s *SidFunctionServer) usableFor(id sidhold.Identity) func(netip.Prefix) error {
+	if s.mapOps == nil {
+		return nil
+	}
+	return func(fn netip.Prefix) error { return s.mapOps.SidAddressUsable(fn, bpf.OwnerRPC, id) }
+}
+
+// resolveLocatorRefFor is resolveLocatorRef with usable asked about every
+// address it allocates (AllocateUsableSID).
+func (s *SidFunctionServer) resolveLocatorRefFor(sidFunc *v1.SidFunction, usable func(netip.Prefix) error) (func(), error) {
 	noop := func() {}
 	ref := sidFunc.GetLocatorRef()
 	if ref == nil {
@@ -454,10 +470,10 @@ func (s *SidFunctionServer) resolveLocatorRef(sidFunc *v1.SidFunction) (func(), 
 		if err != nil {
 			return noop, err
 		}
-		return s.allocateUsidFunctionPrefix(sidFunc, loc, action, requested)
+		return s.allocateUsidFunctionPrefix(sidFunc, loc, action, requested, usable)
 	}
 
-	sid, _, err := s.locatorMgr.AllocateSID(ref.GetName(), requested)
+	sid, _, err := s.locatorMgr.AllocateUsableSID(ref.GetName(), requested, usable)
 	if err != nil {
 		return noop, fmt.Errorf("locator %q: %w", ref.GetName(), err)
 	}

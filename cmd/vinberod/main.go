@@ -129,6 +129,9 @@ func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *v
 	if err := vin.StartEncapNeighKeeper(ctx); err != nil {
 		return fmt.Errorf("start the encapsulation next-hop keeper: %w", err)
 	}
+	if err := vin.StartSidHoldSweep(ctx); err != nil {
+		return fmt.Errorf("start the SID hold sweep: %w", err)
+	}
 	// internal.bpf.fib_lookup_global "auto": the global VRF's lookups take
 	// the direct lookup while the namespace allows it.
 	if err := vin.StartFibLookupMode(ctx); err != nil {
