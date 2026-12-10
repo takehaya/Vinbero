@@ -20,6 +20,8 @@ import (
 )
 
 type Vinbero struct {
+	// stopSweep stops the SID hold sweep and waits for it (nil: none runs).
+	stopSweep func()
 	cfg       *config.Config
 	obj       *bpf.BpfObjects
 	mapOps    *bpf.MapOperations
@@ -335,14 +337,32 @@ func (v *Vinbero) StartBumRouteWatch(ctx context.Context) error {
 const bumRouteDebounce = 200 * time.Millisecond
 
 // StartSidHoldSweep ends each SID hold once its time has passed, checking
-// every sidHoldSweepInterval, until ctx is done. A no-op with no hold time.
+// every sidHoldSweepInterval, until ctx is done or Close stops it (Close
+// waits for a sweep in progress before it closes the maps). A no-op with no
+// hold time.
 func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 	hold := v.mapOps.SidHoldTime()
 	if hold == 0 {
 		return nil
 	}
-	t := time.NewTicker(sidHoldSweepInterval(hold))
+	v.stopSweep = runSidHoldSweep(ctx, sidHoldSweepInterval(hold), func() {
+		if n, err := v.mapOps.EndExpiredSidHolds(); err != nil {
+			v.logger.Warn("SID holds not all ended; tried again at the next sweep", zap.Int("ended", n), zap.Error(err))
+		} else if n > 0 {
+			v.logger.Info("SID holds ended", zap.Int("ended", n))
+		}
+	})
+	return nil
+}
+
+// runSidHoldSweep calls sweep every interval until ctx is done or the
+// returned stop is called. stop returns only once no sweep runs or will.
+func runSidHoldSweep(ctx context.Context, interval time.Duration, sweep func()) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	t := time.NewTicker(interval)
 	go func() {
+		defer close(done)
 		defer t.Stop()
 		for {
 			select {
@@ -350,14 +370,16 @@ func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 				return
 			case <-t.C:
 			}
-			if n, err := v.mapOps.EndExpiredSidHolds(); err != nil {
-				v.logger.Warn("SID holds not all ended; tried again at the next sweep", zap.Int("ended", n), zap.Error(err))
-			} else if n > 0 {
-				v.logger.Info("SID holds ended", zap.Int("ended", n))
+			if ctx.Err() != nil {
+				return
 			}
+			sweep()
 		}
 	}()
-	return nil
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // sidHoldSweepInterval is a tenth of the hold time, within 1s..1m: a hold
@@ -560,6 +582,12 @@ func (v *Vinbero) GetConfig() *config.Config {
 
 func (v *Vinbero) Close() error {
 	var errs []error
+
+	// Before the maps close: a sweep in progress finishes first.
+	if v.stopSweep != nil {
+		v.stopSweep()
+		v.stopSweep = nil
+	}
 
 	if v.fdbWatcher != nil {
 		v.fdbWatcher.Stop()
