@@ -864,10 +864,15 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	}
 
 	old, existed, wasInactive, preserveInput, inst := m.installPluginGeneration(reg, p, cancel)
+	unstopped := old
+	if !existed {
+		unstopped = nil
+	}
 	defer func() {
 		// An exit that did not end the window, a panic, leaves the
-		// generation dead rather than half taken over.
-		m.endRegistration(p)
+		// generation dead rather than half taken over, and no predecessor
+		// running outside the registry.
+		m.endRegistration(ctx, p, unstopped)
 		m.mu.Lock()
 		p.pendingSnapshots--
 		m.mu.Unlock()
@@ -883,7 +888,9 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	if existed {
 		// Stop the old instance without flushing: the new one inherits the
 		// owner tag and re-declares over the same state. This also cancels its
-		// subscription, ending the overlap.
+		// subscription, ending the overlap. It is no longer the exit's to stop
+		// once its teardown has begun, even if that teardown panics.
+		unstopped = nil
 		m.teardown(ctx, old)
 	}
 	// The new instance's first headend apply reads the maps in full rather

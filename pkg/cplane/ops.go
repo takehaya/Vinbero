@@ -45,11 +45,14 @@ type PluginOps struct {
 	inputReady, inputReplaying       bool
 	inputFault                       string
 	inputCleanupPending              bool
-	inputRecoveryReplay              bool
-	inputEpoch                       uint64
-	owner                            bpf.OwnerTag
-	headend                          *headend.Reconciler
-	caps                             wasm.Capabilities
+	// bindingReconcileOwed: a binding edit arrived while the generation
+	// took over or was handed over to; the handover\'s end applies it.
+	bindingReconcileOwed bool
+	inputRecoveryReplay  bool
+	inputEpoch           uint64
+	owner                bpf.OwnerTag
+	headend              *headend.Reconciler
+	caps                 wasm.Capabilities
 	// behaviors are the endpoint behavior codepoints the registration
 	// claimed, which bound what an advertisement may carry.
 	behaviors []uint16
@@ -1664,9 +1667,9 @@ func (p *PluginOps) ReconcileAdvertised(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	fenced := p.gen.fenced()
+	follows := p.bindingsFollowedLocked()
 	p.mu.Unlock()
-	if fenced {
+	if !follows {
 		return 0, nil
 	}
 	return p.reconcileAdvertisedLocked(ctx)

@@ -89,6 +89,13 @@ func (s generationState) fenced() bool {
 	return false
 }
 
+// followsBindings: a binding edit is applied through these ops now. Only
+// the holder and a dead generation that keeps its state follow one; a
+// generation taking over or handing over leaves it owed (rule 3d).
+func (s generationState) followsBindings() bool {
+	return s == genHolds || s == genDeadKept
+}
+
 // removesOwnerState: the input cleanup may remove the owner's state now.
 // A generation that does not hold the owner yet leaves it owed.
 func (s generationState) removesOwnerState() bool {
@@ -214,6 +221,31 @@ func (p *PluginOps) endHandover() deathOutcome {
 	return deathNone
 }
 
+// takeOwedBindingReconcile reports, and clears, a binding reconcile left
+// owed while the generation did not follow bindings, once it does.
+func (p *PluginOps) takeOwedBindingReconcile() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.bindingReconcileOwed || !p.gen.followsBindings() {
+		return false
+	}
+	p.bindingReconcileOwed = false
+	return true
+}
+
+// bindingsFollowedLocked reports whether a binding edit is applied now,
+// and leaves it owed when the generation is taking over or handing over.
+// A fenced generation neither applies nor owes it. The caller holds p.mu.
+func (p *PluginOps) bindingsFollowedLocked() bool {
+	if p.gen.followsBindings() {
+		return true
+	}
+	if !p.gen.fenced() {
+		p.bindingReconcileOwed = true
+	}
+	return false
+}
+
 // owesInputCleanup reports whether an input failure while the generation
 // did not hold the owner left the cleanup owed.
 func (p *PluginOps) owesInputCleanup() bool {
@@ -248,32 +280,52 @@ func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin
 		return nil
 	}
 	err := m.takeOverOwnerState(ctx, reg, p, old, preserveInput)
-	m.endHandover(p)
+	m.endHandover(ctx, p)
 	return err
 }
 
 // endHandover ends the handover into p and applies what it ends with.
-func (m *Manager) endHandover(p *plugin) {
+func (m *Manager) endHandover(ctx context.Context, p *plugin) {
 	if p.ops.endHandover() == deathOfHolder {
 		m.afterHolderDeath(p)
-		return
-	}
-	if p.ops.generation() == genHolds && p.ops.owesInputCleanup() {
+	} else if p.ops.generation() == genHolds && p.ops.owesInputCleanup() {
 		if err := p.ops.cleanupInput(); err != nil {
 			m.logger.Warn("input cleanup pending", zap.String("plugin", p.name), zap.Error(err))
 		}
+	}
+	m.reconcileOwedBindings(ctx, p)
+}
+
+// reconcileOwedBindings applies a binding edit that arrived while p did
+// not follow bindings, once it does.
+func (m *Manager) reconcileOwedBindings(ctx context.Context, p *plugin) {
+	if !p.ops.takeOwedBindingReconcile() {
+		return
+	}
+	if _, err := p.ops.ReconcileAdvertised(ctx); err != nil {
+		m.logger.Error("could not re-derive what a plugin advertises after a VRF binding changed",
+			zap.String("plugin", p.name), zap.Error(err))
 	}
 }
 
 // endRegistration ends a registration's window if the registration did
 // not: only a panic leaves it open. The generation is then dead, never a
-// holder half taken over: one still taking over dies removing nothing, and
-// one the handover ran into dies as the holder.
-func (m *Manager) endRegistration(p *plugin) {
+// holder half taken over. One still taking over dies as one that never
+// held the owner: the predecessor, if the registration had not torn it
+// down yet (unstopped), is torn down here, so nothing keeps writing
+// outside the registry, and the removal the handover would have decided
+// follows (rule 3e). One the handover ran into dies as the holder.
+func (m *Manager) endRegistration(ctx context.Context, p, unstopped *plugin) {
 	switch p.ops.generation() {
-	case genTakingOver, genHandingOver, genDiedHandingOver:
+	case genTakingOver, genDiedTakingOver:
 		m.markPluginDead(p)
-		m.endHandover(p)
+		if unstopped != nil {
+			m.teardown(ctx, unstopped)
+		}
+		m.finishDiedTakingOver(p)
+	case genHandingOver, genDiedHandingOver:
+		m.markPluginDead(p)
+		m.endHandover(ctx, p)
 	}
 }
 

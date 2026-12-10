@@ -257,7 +257,7 @@ func TestDiedHandingOverDiesAsTheHolder(t *testing.T) {
 		t.Fatal("removed before the handover ended")
 	}
 
-	m.endHandover(p)
+	m.endHandover(context.Background(), p)
 	if got := p.ops.generation(); got != genDeadRemoved {
 		t.Fatalf("after the handover: state %d", got)
 	}
@@ -543,5 +543,135 @@ func TestDeathDuringTheHandoverThroughTheWorker(t *testing.T) {
 	}
 	if got := succ.ops.generation(); got != genDeadRemoved || ops.countV4() != 0 {
 		t.Fatalf("after the handover: state %d, entries %v", got, sortedV4(ops))
+	}
+}
+
+// A binding edit is applied through a generation only while it holds the
+// owner or is dead and keeps its state. Taking over or handing over, it is
+// owed and runs when the handover makes the generation the holder; fenced,
+// it is neither applied nor owed.
+func TestBindingEditWaitsForTheHolder(t *testing.T) {
+	for _, tc := range []struct {
+		state         generationState
+		applied, owed bool
+	}{
+		{genHolds, true, false},
+		{genDeadKept, true, false},
+		{genTakingOver, false, true},
+		{genHandingOver, false, true},
+		{genDiedHandingOver, false, true},
+		{genDiedTakingOver, false, false},
+		{genRetired, false, false},
+	} {
+		p, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
+		adds, withdrawals := adv.counts()
+		forceGeneration(p, tc.state)
+		bindings := p.guard.bindings.(*fakeBindingSource)
+		blue, _ := bindings.Get(testVRF)
+		blue.RD = "65000:77"
+		bindings.set(testVRF, blue)
+		if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		a, w := adv.counts()
+		if applied := a != adds || w != withdrawals; applied != tc.applied {
+			t.Errorf("state %d: applied %v", tc.state, applied)
+		}
+		if owed := p.bindingReconcileOwed; owed != tc.owed {
+			t.Errorf("state %d: owed %v", tc.state, owed)
+		}
+		if tc.state != genHandingOver {
+			continue
+		}
+		// The handover ends: the generation holds the owner, and the edit
+		// that waited is applied.
+		m := &Manager{logger: zap.NewNop()}
+		m.endHandover(t.Context(), &plugin{name: "p", ops: p})
+		if got := p.generation(); got != genHolds {
+			t.Fatalf("after the handover: state %d", got)
+		}
+		if a, w := adv.counts(); a != adds+1 || w != withdrawals+1 {
+			t.Fatalf("the owed edit was not applied at the handover's end: adds %d withdrawals %d", a, w)
+		}
+		if p.bindingReconcileOwed {
+			t.Fatal("the edit is still owed")
+		}
+	}
+}
+
+// Through the manager: a binding edit while the new generation takes over
+// is owed by it, not applied, and the handover's end applies it.
+func TestBindingEditDuringTheWindowThroughTheManager(t *testing.T) {
+	m, src, _, old := sourcesManager(t, customInputPolicy(1, 0))
+	succ, release, done := replacingInTheWindow(t, m, src, old, vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+	m.ReconcileAdvertised(context.Background())
+	succ.ops.mu.Lock()
+	owed := succ.ops.bindingReconcileOwed
+	succ.ops.mu.Unlock()
+	if !owed {
+		t.Fatalf("the edit during the window is not owed (state %d)", succ.ops.generation())
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	succ.ops.mu.Lock()
+	owed = succ.ops.bindingReconcileOwed
+	succ.ops.mu.Unlock()
+	if owed || succ.ops.generation() != genHolds {
+		t.Fatalf("after the handover: owed %v, state %d", owed, succ.ops.generation())
+	}
+}
+
+// panicDelegation is the test source with a delegation update that panics
+// once armed: a registration that panics after the new generation is
+// current and before the predecessor is torn down.
+type panicDelegation struct {
+	*fakeSource
+	armed bool
+}
+
+func (s *panicDelegation) SetDelegation(string, func(bgp.RouteEvent) bool) {
+	if s.armed {
+		s.armed = false
+		panic("injected panic before the predecessor's teardown")
+	}
+}
+
+// A registration that panics before tearing the predecessor down leaves no
+// running writer outside the registry: the predecessor is torn down by the
+// exit, and the new generation dies as one that never held the owner. With
+// an input policy its removal runs.
+func TestPanicBeforeThePredecessorIsTornDown(t *testing.T) {
+	m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, old)
+	m.source = &panicDelegation{fakeSource: src, armed: true}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the registration did not panic")
+			}
+		}()
+		_ = m.Register(context.Background(), old.reg)
+	}()
+	m.mu.Lock()
+	succ := m.plugins[old.name]
+	m.mu.Unlock()
+	if succ == old {
+		t.Fatal("the new generation never became current")
+	}
+	if got := old.ops.generation(); got != genRetired {
+		t.Fatalf("the predecessor: state %d, not torn down", got)
+	}
+	select {
+	case <-old.worker.done:
+	default:
+		t.Fatal("the predecessor's worker still runs")
+	}
+	if got := succ.ops.generation(); got != genDeadRemoved {
+		t.Fatalf("the new generation: state %d", got)
+	}
+	if got := sortedV4(ops); len(got) != 0 {
+		t.Fatalf("entries after the removal: %v", got)
 	}
 }

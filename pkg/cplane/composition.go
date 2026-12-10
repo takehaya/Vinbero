@@ -669,9 +669,9 @@ func (p *PluginOps) OutputState() (uint64, uint64, string) {
 func (p *PluginOps) reconcileComposition(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
 	p.mu.Lock()
-	fenced := p.gen.fenced()
+	follows := p.bindingsFollowedLocked()
 	p.mu.Unlock()
-	if fenced {
+	if !follows {
 		p.applyMu.Unlock()
 		return 0, nil
 	}
