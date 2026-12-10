@@ -464,19 +464,34 @@ func sortedIfindexes(links Links) []uint32 {
 	return out
 }
 
-// WarnOpenSIDPorts logs one warning per port SIDPortsWithoutAC lists in a
-// VRF whose table is open. WarnMembersWithoutAC names a closed VRF's ports.
-func (m *Manager) WarnOpenSIDPorts(links Links, lg *zap.Logger) {
-	for _, p := range m.SIDPortsWithoutAC(links) {
-		if p.Closed {
-			continue
-		}
+// WarnSIDPorts logs one warning per port SIDPortsWithoutAC lists that
+// WarnMembersWithoutAC does not already name: every such port of an open
+// VRF, and a closed VRF's port that its own untagged AC covers but whose
+// tagged packets of a global AC reach local SIDs.
+func (m *Manager) WarnSIDPorts(links Links, lg *zap.Logger) {
+	for _, p := range m.SIDPortsNotNamed(links) {
 		lg.Warn("VRF member port is not an access circuit: packets from it are in the global VRF, "+
 			"and the lookups local SIDs do for them follow the host's rules, into the VRF's table with the l3mdev rule "+
 			"and into main without it; make the port an AC of the VRF (vbctl vrf ac-add / vrfs.entries[].acs) "+
 			"or take it out of the VRF device",
 			zap.String("vrf", p.VRF), zap.String("interface", p.Interface))
 	}
+}
+
+// SIDPortsNotNamed is SIDPortsWithoutAC without the ports MembersWithoutAC
+// lists.
+func (m *Manager) SIDPortsNotNamed(links Links) []SIDPort {
+	named := map[[2]string]bool{}
+	for _, f := range m.MembersWithoutAC(links, "") {
+		named[[2]string{f.VRF, f.Interface}] = true
+	}
+	var out []SIDPort
+	for _, p := range m.SIDPortsWithoutAC(links) {
+		if !named[[2]string{p.VRF, p.Interface}] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // L2CircuitOnClosedVRF is an L2 headend circuit on a port of a VRF whose

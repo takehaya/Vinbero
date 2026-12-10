@@ -224,15 +224,30 @@ func TestSIDPortsWithoutAC(t *testing.T) {
 	}
 }
 
-// One warning per such port of an open VRF; a closed VRF's ports are
-// WarnMembersWithoutAC's.
-func TestWarnOpenSIDPorts(t *testing.T) {
+// One warning per such port that WarnMembersWithoutAC does not name: eth9
+// in the open VRF. eth2 is named there. A closed VRF's port that its own
+// untagged AC covers is named here once a global AC takes some of its
+// packets.
+func TestWarnSIDPorts(t *testing.T) {
 	m, links := membersFixture(t)
-	core, logs := observer.New(zap.WarnLevel)
-	m.WarnOpenSIDPorts(links, zap.New(core))
-	got := logs.FilterMessageSnippet("is not an access circuit").All()
-	if len(got) != 1 || got[0].ContextMap()["interface"] != "eth9" || got[0].ContextMap()["vrf"] != "vrf-open" {
-		t.Errorf("warnings = %v, want eth9 in vrf-open", logs.All())
+	warned := func() []string {
+		t.Helper()
+		core, logs := observer.New(zap.WarnLevel)
+		m.WarnSIDPorts(links, zap.New(core))
+		var out []string
+		for _, e := range logs.FilterMessageSnippet("is not an access circuit:").All() {
+			out = append(out, e.ContextMap()["vrf"].(string)+"/"+e.ContextMap()["interface"].(string))
+		}
+		return out
+	}
+	if got := warned(); !slices.Equal(got, []string{"vrf-open/eth9"}) {
+		t.Errorf("warnings = %v, want vrf-open/eth9", got)
+	}
+	if _, err := m.AddAC(GlobalVRFName, AC{Interface: "eth3", VLAN: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if got := warned(); !slices.Equal(got, []string{"vrf-a/eth3", "vrf-open/eth9"}) {
+		t.Errorf("eth3 with a global tagged AC: warnings = %v, want vrf-a/eth3 and vrf-open/eth9", got)
 	}
 }
 
