@@ -237,9 +237,9 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
 }
 
 // Forward on the shifted DA. dst == NULL looks up the DA itself (uN);
-// otherwise dst is the uA nexthop. Fail closed on a routing failure: the
-// DA was rewritten, so handing the packet to the kernel would forward a
-// half-processed container.
+// otherwise dst is the uA (or End.X(REP)) nexthop. Fail closed on a routing
+// failure: the DA was rewritten, so handing the packet to the kernel would
+// forward a half-processed container.
 //
 // NO_NEIGH is not a routing failure: the route exists and only its
 // neighbour is unresolved. XDP cannot emit a Neighbor Solicitation, so
@@ -251,12 +251,11 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
 // without that, a packet that arrived with a hop limit of 2 would be
 // answered with Time Exceeded after a single logical uN hop.
 //
-// uA cannot do that: it forwards over a configured adjacency, and the
-// kernel would route by the DA instead, which is a different next hop (in
-// a lab where the shifted DA has no route at all, an ICMPv6 unreachable
-// comes back rather than the packet). So uA stays fail-closed on
-// NO_NEIGH; its next hop must be a resolved neighbour, exactly like
-// classic End.X.
+// uA cannot pass it up: it forwards over a configured adjacency, and the
+// kernel would route by the DA instead, a different next hop. It hands
+// the packet to tc with the adjacency lookup's answer instead
+// (endpoint_adj_hand_over), which leaves via the adjacency and keeps the
+// hop limit spent here.
 static __always_inline int usid_forward(struct xdp_md *ctx, void *dst,
                                         __u16 l3_offset, __u32 fib_ifindex)
 {
@@ -269,19 +268,29 @@ static __always_inline int usid_forward(struct xdp_md *ctx, void *dst,
     if ((void *)(ip6h + 1) > data_end)
         return XDP_DROP;
 
+    // fib_ifindex carries SRV6_FIB_VRF_DEV for a uT bound to a VRF device
+    // (srv6_fib_dev_flags); uN and uA look up on the ingress port.
+    struct bpf_fib_lookup p = {};
+    srv6_fib_v6_params_set(&p, &ip6h->saddr, dst ? dst : &ip6h->daddr,
+                           srv6_fib_dev(fib_ifindex), 0);
+    int ret = bpf_fib_lookup(ctx, &p, sizeof(p),
+                             srv6_fib_dev_flags(fib_ifindex, AF_INET6, p.ipv6_dst));
     __u32 out_ifindex;
-    int r = srv6_fib_lookup_v6_core(ctx, ip6h, eth, &out_ifindex,
-                                    dst ? dst : &ip6h->daddr,
-                                    fib_ifindex);
+    int r = srv6_fib_v6_result(ret, &p, eth, &out_ifindex);
     if (r == FIB_RESULT_REDIRECT)
         return xdp_redirect_dev(out_ifindex);
+    if (dst) {
+        if (r == FIB_RESULT_NO_NEIGH)
+            return endpoint_adj_hand_over(ctx, &p);
+        STATS_INC(STATS_ADJ_DROP, data_end - data);
+        return XDP_DROP;
+    }
     // dst == NULL means the lookup key was the DA itself (uN), so the
     // kernel repeats exactly this forwarding decision -- but only when the
     // lookup ran in the ingress context. A uT VRF lookup is one the kernel
     // would not repeat (it routes by the ingress interface's VRF
     // membership), so uT stays fail-closed on NO_NEIGH.
-    if (r == FIB_RESULT_NO_NEIGH && dst == NULL &&
-        fib_ifindex == ctx->ingress_ifindex) {
+    if (r == FIB_RESULT_NO_NEIGH && fib_ifindex == ctx->ingress_ifindex) {
         ip6h->hop_limit++;
         return XDP_PASS;
     }
