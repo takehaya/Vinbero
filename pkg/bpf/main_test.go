@@ -52,6 +52,11 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "pkg/bpf tests: cannot create a network namespace (no BPF privileges); running in the caller's namespace")
 		os.Exit(runReleasing(m))
 	}
+	if os.Getenv(probeOnMainThreadEnv) != "" {
+		// The child of TestBpfLoadGenericCopyProbeLeavesNothing: it runs in
+		// its parent's namespace, which is already prepared.
+		os.Exit(probeFromMainThread())
+	}
 	if err := prepareIsolatedNetns(); err != nil {
 		fmt.Fprintln(os.Stderr, "pkg/bpf tests: prepare the isolated network namespace:", err)
 		os.Exit(1)

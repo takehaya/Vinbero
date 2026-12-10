@@ -30,23 +30,63 @@ import (
 // device, whose egress programs stamp a different byte into the frame. A
 // few frames go in from an ordinary AF_PACKET socket on the other end and
 // come back there; private buffers keep the two stamps apart. Nothing it
-// creates outlives the call: the namespace belongs to a thread that exits
-// with the probe, and the veth pair goes with the namespace.
+// creates outlives the call: the probe runs on a thread locked for it, never
+// the main one, which goes back to its own namespace afterwards, so the
+// probe's namespace, and the veth pair in it, lose their last user.
 func ProbeGenericBroadcastCopies(timeout time.Duration) (private bool, err error) {
-	type result struct {
-		private bool
-		err     error
-	}
-	done := make(chan result, 1)
-	go func() {
-		// The goroutine never unlocks its thread: when it returns, the Go
-		// runtime ends the thread, and with it the namespace it entered.
-		runtime.LockOSThread()
-		p, err := probeGenericBroadcastCopies(timeout)
-		done <- result{p, err}
-	}()
-	r := <-done
+	r := probeOffMainThread(timeout)
 	return r.private, r.err
+}
+
+type probeResult struct {
+	private bool
+	err     error
+}
+
+// probeOffMainThread runs the probe on a goroutine locked to a thread that
+// is not the main one. A goroutine that finds itself on the main thread
+// keeps it locked while a nested one runs the probe, which therefore runs
+// elsewhere: a thread that cannot leave the probe's namespace has to end
+// with its goroutine, and the Go runtime never ends the main thread (it
+// parks it for good, in that namespace).
+func probeOffMainThread(timeout time.Duration) probeResult {
+	done := make(chan probeResult, 1)
+	go func() {
+		runtime.LockOSThread()
+		if unix.Gettid() == unix.Getpid() {
+			r := probeOffMainThread(timeout)
+			runtime.UnlockOSThread()
+			done <- r
+			return
+		}
+		p, err := probeInOwnNetns(timeout)
+		done <- probeResult{p, err}
+	}()
+	return <-done
+}
+
+// probeInOwnNetns runs the probe in a new network namespace and puts the
+// locked calling thread back into its own one. It unlocks the thread only
+// once it is back: a thread that cannot return stays locked, and the Go
+// runtime ends it when its goroutine returns rather than run other
+// goroutines in the probe's namespace.
+func probeInOwnNetns(timeout time.Duration) (bool, error) {
+	home, err := unix.Open("/proc/thread-self/ns/net", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		runtime.UnlockOSThread()
+		return false, fmt.Errorf("open this thread's network namespace: %w", err)
+	}
+	defer func() { _ = unix.Close(home) }()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		runtime.UnlockOSThread()
+		return false, fmt.Errorf("create a network namespace: %w", err)
+	}
+	private, err := probeGenericBroadcastCopies(timeout)
+	if serr := unix.Setns(home, unix.CLONE_NEWNET); serr != nil {
+		return false, errors.Join(err, fmt.Errorf("return to the network namespace: %w", serr))
+	}
+	runtime.UnlockOSThread()
+	return private, err
 }
 
 const (
@@ -123,11 +163,9 @@ func sendAndReceiveProbeFrames(sendFD, recvFD, txIndex int, timeout time.Duratio
 	return stamps, nil
 }
 
+// probeGenericBroadcastCopies runs the probe in the calling thread's network
+// namespace, a new one of its own (probeInOwnNetns).
 func probeGenericBroadcastCopies(timeout time.Duration) (bool, error) {
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		return false, fmt.Errorf("create a network namespace: %w", err)
-	}
-
 	rxIndex, txIndex, err := setupProbeVethPair()
 	if err != nil {
 		return false, err
