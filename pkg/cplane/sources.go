@@ -501,9 +501,12 @@ func (t *sourceTracker) outSinceLocked(g *outputGroup) bool {
 	return false
 }
 
-// takenOut reports whether contexts lacks one the path was last in, or the
-// path's handle is shared.
+// takenOut reports whether contexts lacks one the path was last in, the
+// path's handle is shared, or its earlier contexts are not known.
 func (p *sourcePath) takenOut(contexts []string) bool {
+	if p.handed == nil && p.seen == nil {
+		return true
+	}
 	last := p.handed
 	if p.seen != nil {
 		last = p.seen.contexts

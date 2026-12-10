@@ -557,7 +557,10 @@ demux が受けていない変化で source が取り下げられた group も�
 消す対象をすべて消してから引き継ぎます。消せない group が残ると引き継がず、
 owner の出力を全部消します。新しい instance は、自分あてに demux が受けた
 event と引き継いだ group を照らし合わせ、source を取り下げられた group を
-すぐに消します。
+すぐに消します。それまでの context が分からない path の event は、その path を
+context から外したものとして扱います。引き継ぐ前の新しい instance はどの path
+の context も知らないので、source の path に最初の event が届くと、その
+source を挙げる引き継いだ group を消します。
 
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が

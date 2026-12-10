@@ -887,6 +887,37 @@ func TestSourcesHandoffRemovesCondemnedGroups(t *testing.T) {
 	}
 }
 
+// A replacement whose first event for a source, before it adopts the
+// groups, is a withdrawal and whose next is a new advertisement: it never
+// knew the path's earlier contexts, so the inherited group naming the
+// source is condemned and removed, though its registration replay fails.
+func TestSourcesHandoffWithdrawAdvertiseBeforeAdoption(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	entered, release := stall(t, p)
+	src.emit("custom-behavior", r1)
+	waitEntered(t, entered)
+	src.mu.Lock()
+	src.snapshotErr = errors.New("no rib")
+	src.mu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- m.Register(context.Background(), p.reg) }()
+	// The old worker is inside a call, so teardown, and the adoption after
+	// it, wait while the successor already receives the events.
+	waitFor(t, "the successor to be installed", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.plugins["custom-behavior"] != p
+	})
+	src.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	src.emit("custom-behavior", vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the inherited group of a withdrawn source to go", func() bool { return !installed(ops, "10.1.9.0/24") })
+}
+
 // A successor adopts its predecessor's groups and checks them against the
 // events it saw since it began: a group whose source such an event took
 // away is removed.
