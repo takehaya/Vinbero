@@ -40,7 +40,7 @@ func TestXDPProgVRFLookupReadsOnlyVRFTable(t *testing.T) {
 				{"-4", "rule", "del", "pref", "1000"}, {"-6", "rule", "del", "pref", "1000"},
 				{"neigh", "del", "10.250.47.2", "dev", "vto-m-p"}, {"neigh", "del", "fd00:5e:2f::2", "dev", "vto-m-p"},
 			},
-			dst4: routed4, dst6: routed6, want: "VRF A", failsWithout: "no redirect",
+			dst4: routed4, dst6: routed6, want: "VRF A", failsWithout: "dropped",
 		},
 		{
 			name:  "a rule before the l3mdev rule",
@@ -50,7 +50,7 @@ func TestXDPProgVRFLookupReadsOnlyVRFTable(t *testing.T) {
 		{
 			name: "open VRF table, a destination only main routes",
 			open: true,
-			dst4: mainOnly4, dst6: mainOnly6, want: "no redirect", failsWithout: "main",
+			dst4: mainOnly4, dst6: mainOnly6, want: "dropped", failsWithout: "main",
 		},
 		{
 			name:  "a leak route in V's table to a device outside V",
@@ -68,7 +68,7 @@ func TestXDPProgVRFLookupReadsOnlyVRFTable(t *testing.T) {
 		},
 		{
 			name: "closed VRF table with the l3mdev rule, a destination V does not route",
-			dst4: mainOnly4, dst6: mainOnly6, want: "no redirect", failsWithout: "no redirect",
+			dst4: mainOnly4, dst6: mainOnly6, want: "dropped", failsWithout: "dropped",
 		},
 	}
 	n := 0
@@ -107,8 +107,12 @@ var vrfLeakRoutes = [][]string{
 
 var vrfLeakMAC = net.HardwareAddr{0x02, 0x5e, 0x00, 0x00, 0x00, 0x30}
 
-// tableOrLeak is table, naming the leak route's next hop "leak".
+// tableOrLeak is table, naming the leak route's next hop "leak" and an
+// XDP_DROP "dropped" (a miss must not reach the kernel either).
 func (e *vrfSelectEnv) tableOrLeak(ret uint32, out []byte) string {
+	if ret == XDP_DROP {
+		return "dropped"
+	}
 	if ret == XDP_REDIRECT && bytes.Equal(out[0:6], vrfLeakMAC) {
 		return "leak"
 	}
