@@ -5,12 +5,104 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/cilium/ebpf"
 	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/config"
 )
+
+// controlOnlyResizablePins lists pinned control maps that no BPF program
+// references (userspace control plane only). Because no attached XDP/TC
+// program holds a file descriptor to these maps, growing an undersized pin
+// at startup can swap the pin in place without interrupting forwarding.
+var controlOnlyResizablePins = []string{
+	"sid_function_owner_map",
+}
+
+// MigrateControlOnlyPins grows pinned control-plane-only maps whose pinned
+// MaxEntries is smaller than the configured capacity (for example, an upgrade
+// from a build that left sid_function_owner_map at 1,024 while the primary
+// sid_function_map was configured larger).
+//
+// Each qualifying map is recreated at the new size, every existing row is
+// copied, and the new pin replaces the old one via atomic rename so a crash
+// at any step leaves either the old or the new pin readable, never neither.
+// Shrinking is never performed and stays a refusal in ReadCollection.
+//
+// If any other pinned control map is incompatible in a way neither this pass
+// nor MigrateReadOnlyPins can resolve (such as a BPF-referenced map whose
+// capacity changed), nothing is recreated so ReadCollection reports the
+// whole incompatible set and leaves existing pins untouched.
+func MigrateControlOnlyPins(cfg *config.Config) ([]string, error) {
+	if cfg == nil || !cfg.Setting.PinMaps.Enabled {
+		return nil, nil
+	}
+	spec, err := LoadBpf()
+	if err != nil {
+		return nil, fmt.Errorf("fail to load bpf spec: %w", err)
+	}
+	if err := overrideMapCapacities(spec, cfg); err != nil {
+		return nil, err
+	}
+	return migrateControlOnlyPins(spec, PinPath(cfg))
+}
+
+func migrateControlOnlyPins(spec *ebpf.CollectionSpec, pinPath string) ([]string, error) {
+	pins, err := controlOnlyPinsToGrow(spec, pinPath)
+	if err != nil {
+		return nil, err
+	}
+	var migrated []string
+	for _, p := range pins {
+		if err := recreatePin(p.spec, p.path); err != nil {
+			return migrated, fmt.Errorf("growing the pinned %s: %w", p.name, err)
+		}
+		migrated = append(migrated, p.name)
+	}
+	return migrated, nil
+}
+
+func controlOnlyPinsToGrow(spec *ebpf.CollectionSpec, pinPath string) ([]pinnedMap, error) {
+	var toGrow []pinnedMap
+	for _, name := range pinnedControlMaps {
+		ms, ok := spec.Maps[name]
+		if !ok {
+			continue
+		}
+		path := filepath.Join(pinPath, name)
+		old, err := ebpf.LoadPinnedMap(path, nil)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("opening the pinned %s: %w", name, err)
+		}
+		same, onlyFlag := pinMatch(ms, old)
+		growOnly := !same && slices.Contains(controlOnlyResizablePins, name) && pinGrowOnlyMatch(ms, old)
+		_ = old.Close()
+		if !same && !onlyFlag && !growOnly {
+			return nil, nil
+		}
+		if growOnly {
+			toGrow = append(toGrow, pinnedMap{name: name, spec: ms, path: path})
+		}
+	}
+	return toGrow, nil
+}
+
+// pinGrowOnlyMatch reports whether old differs from ms solely by having a
+// smaller MaxEntries (same type, key/value sizes, and flags). Shrinking
+// returns false so it remains a refusal in ReadCollection.
+func pinGrowOnlyMatch(ms *ebpf.MapSpec, old *ebpf.Map) bool {
+	if old.MaxEntries() >= ms.MaxEntries {
+		return false
+	}
+	candidate := ms.Copy()
+	candidate.MaxEntries = old.MaxEntries()
+	return candidate.Compatible(old) == nil
+}
 
 // MigrateReadOnlyPins prepares the control maps an earlier build pinned for
 // this build's flags.
@@ -129,6 +221,13 @@ const migratingPinSuffix = "_migrating"
 // recreatePin replaces the map pinned at path with a new one from ms that
 // holds the old map's entries.
 func recreatePin(ms *ebpf.MapSpec, path string) error {
+	return recreatePinWithHook(ms, path, nil)
+}
+
+// recreatePinWithHook performs recreatePin and, when beforeRename is non-nil,
+// invokes it after the new map has been populated and pinned beside path but
+// before os.Rename swaps it into place.
+func recreatePinWithHook(ms *ebpf.MapSpec, path string, beforeRename func(tmpPath string) error) error {
 	// A pin a crashed run left beside this one goes first, before another
 	// copy of the map is made.
 	tmp := path + migratingPinSuffix
@@ -154,6 +253,11 @@ func recreatePin(ms *ebpf.MapSpec, path string) error {
 	// and a crash leaves either the old pin or the new one, never neither.
 	if err := m.Pin(tmp); err != nil {
 		return fmt.Errorf("pinning the new map: %w", err)
+	}
+	if beforeRename != nil {
+		if err := beforeRename(tmp); err != nil {
+			return err
+		}
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = unix.Unlink(tmp)

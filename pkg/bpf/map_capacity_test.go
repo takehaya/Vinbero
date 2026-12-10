@@ -6,11 +6,14 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
+
 	"github.com/takehaya/vinbero/pkg/config"
 )
 
@@ -101,6 +104,42 @@ func TestOverrideMapCapacities(t *testing.T) {
 		if ownerSpec.MaxEntries != mainSpec.MaxEntries {
 			t.Errorf("owner map %q MaxEntries (%d) != main map %q MaxEntries (%d)",
 				name, ownerSpec.MaxEntries, mainName, mainSpec.MaxEntries)
+		}
+	}
+}
+
+// TestControlOnlyResizablePinsNotReferencedByBPF verifies the safety invariant
+// behind MigrateControlOnlyPins: no compiled BPF program references any map in
+// controlOnlyResizablePins, while the BPF-referenced side maps added alongside
+// it (bd_peer_l2_ext_map, headend_l2_ext_map, bd_local_esi_map) are indeed
+// referenced by programs and therefore never eligible for in-place swap.
+func TestControlOnlyResizablePinsNotReferencedByBPF(t *testing.T) {
+	spec, err := LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	referenced := make(map[string][]string)
+	for progName, prog := range spec.Programs {
+		for _, ins := range prog.Instructions {
+			if ins.IsLoadFromMap() {
+				ref := ins.Reference()
+				if ref != "" && !slices.Contains(referenced[ref], progName) {
+					referenced[ref] = append(referenced[ref], progName)
+				}
+			}
+		}
+	}
+	for _, name := range controlOnlyResizablePins {
+		if !slices.Contains(pinnedControlMaps, name) {
+			t.Errorf("%s is in controlOnlyResizablePins but not in pinnedControlMaps", name)
+		}
+		if progs := referenced[name]; len(progs) > 0 {
+			t.Errorf("%s is referenced by BPF programs %v and must not be in controlOnlyResizablePins", name, progs)
+		}
+	}
+	for _, name := range []string{"bd_peer_l2_ext_map", "headend_l2_ext_map", "bd_local_esi_map"} {
+		if len(referenced[name]) == 0 {
+			t.Errorf("expected BPF programs to reference %s, found none", name)
 		}
 	}
 }
@@ -282,11 +321,13 @@ func TestSidFunctionCapacityAboveDefault(t *testing.T) {
 	}
 }
 
-func pinMapWithMaxEntries(t *testing.T, spec *ebpf.CollectionSpec, dir, name string, maxEntries uint32) *ebpf.Map {
+func pinMapWithSpec(t *testing.T, spec *ebpf.CollectionSpec, dir, name string, edit func(*ebpf.MapSpec)) *ebpf.Map {
 	t.Helper()
 	ms := spec.Maps[name].Copy()
-	ms.MaxEntries = maxEntries
 	ms.Pinning = ebpf.PinNone
+	if edit != nil {
+		edit(ms)
+	}
 	m, err := ebpf.NewMap(ms)
 	if err != nil {
 		t.Fatalf("NewMap(%s): %v", name, err)
@@ -298,11 +339,313 @@ func pinMapWithMaxEntries(t *testing.T, spec *ebpf.CollectionSpec, dir, name str
 	return m
 }
 
-func TestPinnedOwnerMapCapacityMismatchRefused(t *testing.T) {
+func ownerForTestSID(i int) OwnerTag {
+	if i%2 == 0 {
+		return OwnerRPC
+	}
+	return OwnerPluginBundle("upgrade-test")
+}
+
+// seedLegacySidPins creates the on-disk pin state left by an earlier build
+// started with sid_function.capacity = targetCap: sid_function_map,
+// sid_aux_map, and aux_owner_map have targetCap entries, while
+// sid_function_owner_map stayed at ownerCap (typically 1,024). It populates
+// rowCount SIDs and their owner tags.
+func seedLegacySidPins(t *testing.T, spec *ebpf.CollectionSpec, dir string, targetCap, ownerCap uint32, rowCount int, dropRdonly bool) {
+	t.Helper()
+	sidMap := pinMapWithSpec(t, spec, dir, "sid_function_map", func(ms *ebpf.MapSpec) {
+		ms.MaxEntries = targetCap
+		if dropRdonly {
+			ms.Flags &^= unix.BPF_F_RDONLY_PROG
+		}
+	})
+	defer func() { _ = sidMap.Close() }()
+	for _, name := range []string{"sid_aux_map", "aux_owner_map"} {
+		m := pinMapWithSpec(t, spec, dir, name, func(ms *ebpf.MapSpec) {
+			ms.MaxEntries = targetCap
+			if dropRdonly {
+				ms.Flags &^= unix.BPF_F_RDONLY_PROG
+			}
+		})
+		_ = m.Close()
+	}
+	ownerMap := pinMapWithSpec(t, spec, dir, "sid_function_owner_map", func(ms *ebpf.MapSpec) {
+		ms.MaxEntries = ownerCap
+	})
+	defer func() { _ = ownerMap.Close() }()
+
+	entry := SidFunctionEntry{Action: 1} // End
+	for i := 1; i <= rowCount; i++ {
+		key, err := buildLpmKeyV6(fmt.Sprintf("fc00:1::%x/128", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sidMap.Put(key, &entry); err != nil {
+			t.Fatalf("seed sid_function_map #%d: %v", i, err)
+		}
+		if err := ownerMap.Put(key, encodeOwnerTag(string(ownerForTestSID(i)))); err != nil {
+			t.Fatalf("seed sid_function_owner_map #%d: %v", i, err)
+		}
+	}
+}
+
+// TestMigrateControlOnlyPinsUpgradeGrowsOwnerMap verifies the lossless upgrade
+// path: an earlier build with sid_function.capacity=1100 left a full 1,024-row
+// sid_function_owner_map on bpffs. Starting with this build grows the owner
+// map in place, preserves all 1,024 owner rows, adopts the pins, and accepts
+// additional SIDs up to 1,100.
+func TestMigrateControlOnlyPinsUpgradeGrowsOwnerMap(t *testing.T) {
+	rootDir := requireBpffs(t)
+	spec, err := LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const oldOwnerCap = 1024
+	const wantCap = 1100
+
+	t.Run("grow_1024_to_1100_keeps_all_rows", func(t *testing.T) {
+		dir := filepath.Join(rootDir, "grow")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		seedLegacySidPins(t, spec, dir, wantCap, oldOwnerCap, oldOwnerCap, false)
+
+		cfg := &config.Config{
+			Setting: config.SettingConfig{
+				PinMaps: config.PinMapsConfig{Enabled: true, Path: dir},
+				Entries: config.EntriesConfig{
+					SidFunction: config.EntryCapacityConfig{Capacity: wantCap},
+				},
+			},
+		}
+
+		grown, err := MigrateControlOnlyPins(cfg)
+		if err != nil {
+			t.Fatalf("MigrateControlOnlyPins: %v", err)
+		}
+		if !slices.Equal(grown, []string{"sid_function_owner_map"}) {
+			t.Fatalf("MigrateControlOnlyPins = %v, want [sid_function_owner_map]", grown)
+		}
+		if migrated, err := MigrateReadOnlyPins(cfg); err != nil || len(migrated) != 0 {
+			t.Fatalf("MigrateReadOnlyPins = %v (%v), want none", migrated, err)
+		}
+
+		objs, err := ReadCollection(nil, cfg)
+		if err != nil {
+			t.Fatalf("ReadCollection after owner-map migration: %v", err)
+		}
+		t.Cleanup(func() { _ = objs.Close() })
+
+		if got := objs.SidFunctionOwnerMap.MaxEntries(); got != wantCap {
+			t.Fatalf("SidFunctionOwnerMap MaxEntries = %d, want %d", got, wantCap)
+		}
+		mapOps := NewMapOperations(objs)
+		for i := 1; i <= oldOwnerCap; i++ {
+			prefix := fmt.Sprintf("fc00:1::%x/128", i)
+			gotOwner, ok, err := mapOps.GetSidFunctionOwner(prefix)
+			if err != nil || !ok || gotOwner != ownerForTestSID(i) {
+				t.Fatalf("row #%d (%s) owner = (%q, %v, %v), want (%q, true, nil)",
+					i, prefix, gotOwner, ok, err, ownerForTestSID(i))
+			}
+		}
+
+		// Populate the remaining capacity up to wantCap (1,100 rows total).
+		for i := oldOwnerCap + 1; i <= wantCap; i++ {
+			prefix := fmt.Sprintf("fc00:1::%x/128", i)
+			if err := mapOps.CreateSidFunction(prefix, &SidFunctionEntry{Action: 1}, nil, ownerForTestSID(i)); err != nil {
+				t.Fatalf("CreateSidFunction #%d (%s): %v", i, prefix, err)
+			}
+		}
+		lastPrefix := fmt.Sprintf("fc00:1::%x/128", wantCap)
+		if gotOwner, ok, err := mapOps.GetSidFunctionOwner(lastPrefix); err != nil || !ok || gotOwner != ownerForTestSID(wantCap) {
+			t.Fatalf("new row #%d owner = (%q, %v, %v), want (%q, true, nil)",
+				wantCap, gotOwner, ok, err, ownerForTestSID(wantCap))
+		}
+
+		// Re-running migration on the already-grown pin is a no-op.
+		if again, err := MigrateControlOnlyPins(cfg); err != nil || len(again) != 0 {
+			t.Fatalf("second MigrateControlOnlyPins = %v (%v), want none", again, err)
+		}
+	})
+
+	t.Run("grow_combined_with_rdonly_migration", func(t *testing.T) {
+		dir := filepath.Join(rootDir, "grow-rdonly")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		seedLegacySidPins(t, spec, dir, wantCap, oldOwnerCap, 16, true)
+
+		cfg := &config.Config{
+			Setting: config.SettingConfig{
+				PinMaps: config.PinMapsConfig{Enabled: true, Path: dir},
+				Entries: config.EntriesConfig{
+					SidFunction: config.EntryCapacityConfig{Capacity: wantCap},
+				},
+			},
+		}
+
+		grown, err := MigrateControlOnlyPins(cfg)
+		if err != nil || !slices.Equal(grown, []string{"sid_function_owner_map"}) {
+			t.Fatalf("MigrateControlOnlyPins = %v (%v), want [sid_function_owner_map]", grown, err)
+		}
+		migrated, err := MigrateReadOnlyPins(cfg)
+		if err != nil || !slices.Contains(migrated, "sid_function_map") {
+			t.Fatalf("MigrateReadOnlyPins = %v (%v), want sid_function_map migrated", migrated, err)
+		}
+		objs, err := ReadCollection(nil, cfg)
+		if err != nil {
+			t.Fatalf("ReadCollection: %v", err)
+		}
+		defer func() { _ = objs.Close() }()
+		if got := objs.SidFunctionOwnerMap.MaxEntries(); got != wantCap {
+			t.Fatalf("SidFunctionOwnerMap MaxEntries = %d, want %d", got, wantCap)
+		}
+		gotOwner, ok, err := NewMapOperations(objs).GetSidFunctionOwner("fc00:1::10/128")
+		if err != nil || !ok || gotOwner != ownerForTestSID(16) {
+			t.Fatalf("owner after combined migration = (%q, %v, %v), want (%q, true, nil)",
+				gotOwner, ok, err, ownerForTestSID(16))
+		}
+	})
+}
+
+// TestMigrateControlOnlyPinsCrashBetweenSteps simulates crashes during
+// migration (between Pin(tmp) and Rename(tmp, path), and immediately after
+// Rename before ReadCollection) and verifies that a readable pin always
+// remains and the next startup recovers cleanly.
+func TestMigrateControlOnlyPinsCrashBetweenSteps(t *testing.T) {
+	rootDir := requireBpffs(t)
+	spec, err := LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const oldOwnerCap = 1024
+	const wantCap = 1100
+	const seededRows = 32
+
+	t.Run("crash_after_pin_before_rename", func(t *testing.T) {
+		dir := filepath.Join(rootDir, "crash-before-rename")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		seedLegacySidPins(t, spec, dir, wantCap, oldOwnerCap, seededRows, false)
+
+		targetSpec := spec.Maps["sid_function_owner_map"].Copy()
+		targetSpec.MaxEntries = wantCap
+		ownerPath := filepath.Join(dir, "sid_function_owner_map")
+		simCrash := errors.New("simulated crash before rename")
+
+		var tmpSeen string
+		err := recreatePinWithHook(targetSpec, ownerPath, func(tmpPath string) error {
+			tmpSeen = tmpPath
+			return simCrash
+		})
+		if !errors.Is(err, simCrash) {
+			t.Fatalf("recreatePinWithHook error = %v, want %v", err, simCrash)
+		}
+
+		// Both the stale staging pin and the untouched original pin exist, and
+		// the original pin remains readable with every row intact.
+		if _, statErr := os.Stat(tmpSeen); statErr != nil {
+			t.Fatalf("expected staging pin %s after simulated crash: %v", tmpSeen, statErr)
+		}
+		oldPin, err := ebpf.LoadPinnedMap(ownerPath, nil)
+		if err != nil {
+			t.Fatalf("original pin unreadable after crash: %v", err)
+		}
+		if oldPin.MaxEntries() != oldOwnerCap {
+			_ = oldPin.Close()
+			t.Fatalf("original pin MaxEntries = %d, want %d", oldPin.MaxEntries(), oldOwnerCap)
+		}
+		for i := 1; i <= seededRows; i++ {
+			key, kerr := buildLpmKeyV6(fmt.Sprintf("fc00:1::%x/128", i))
+			if kerr != nil {
+				_ = oldPin.Close()
+				t.Fatal(kerr)
+			}
+			var raw [auxOwnerTagBytes]byte
+			if lerr := oldPin.Lookup(key, &raw); lerr != nil {
+				_ = oldPin.Close()
+				t.Fatalf("original pin missing row #%d after crash: %v", i, lerr)
+			}
+			if tag, ok := decodeOwnerTag(raw[:]); !ok || OwnerTag(tag) != ownerForTestSID(i) {
+				_ = oldPin.Close()
+				t.Fatalf("original pin row #%d = (%q, %v), want %q", i, tag, ok, ownerForTestSID(i))
+			}
+		}
+		_ = oldPin.Close()
+
+		// Next startup cleans up the stale staging pin, completes migration, and starts.
+		cfg := &config.Config{
+			Setting: config.SettingConfig{
+				PinMaps: config.PinMapsConfig{Enabled: true, Path: dir},
+				Entries: config.EntriesConfig{
+					SidFunction: config.EntryCapacityConfig{Capacity: wantCap},
+				},
+			},
+		}
+		grown, err := MigrateControlOnlyPins(cfg)
+		if err != nil || !slices.Equal(grown, []string{"sid_function_owner_map"}) {
+			t.Fatalf("recovery MigrateControlOnlyPins = %v (%v), want [sid_function_owner_map]", grown, err)
+		}
+		if _, statErr := os.Stat(tmpSeen); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("stale staging pin %s survived recovery: %v", tmpSeen, statErr)
+		}
+		objs, err := ReadCollection(nil, cfg)
+		if err != nil {
+			t.Fatalf("ReadCollection after crash recovery: %v", err)
+		}
+		defer func() { _ = objs.Close() }()
+		mapOps := NewMapOperations(objs)
+		for i := 1; i <= seededRows; i++ {
+			prefix := fmt.Sprintf("fc00:1::%x/128", i)
+			gotOwner, ok, err := mapOps.GetSidFunctionOwner(prefix)
+			if err != nil || !ok || gotOwner != ownerForTestSID(i) {
+				t.Fatalf("recovered row #%d owner = (%q, %v, %v), want %q", i, gotOwner, ok, err, ownerForTestSID(i))
+			}
+		}
+	})
+
+	t.Run("crash_after_rename_before_load", func(t *testing.T) {
+		dir := filepath.Join(rootDir, "crash-after-rename")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		seedLegacySidPins(t, spec, dir, wantCap, oldOwnerCap, seededRows, false)
+
+		cfg := &config.Config{
+			Setting: config.SettingConfig{
+				PinMaps: config.PinMapsConfig{Enabled: true, Path: dir},
+				Entries: config.EntriesConfig{
+					SidFunction: config.EntryCapacityConfig{Capacity: wantCap},
+				},
+			},
+		}
+		if grown, err := MigrateControlOnlyPins(cfg); err != nil || !slices.Equal(grown, []string{"sid_function_owner_map"}) {
+			t.Fatalf("first MigrateControlOnlyPins = %v (%v)", grown, err)
+		}
+		// Simulate crash before ReadCollection; next startup retries cleanly.
+		if grown, err := MigrateControlOnlyPins(cfg); err != nil || len(grown) != 0 {
+			t.Fatalf("post-crash MigrateControlOnlyPins = %v (%v), want none", grown, err)
+		}
+		objs, err := ReadCollection(nil, cfg)
+		if err != nil {
+			t.Fatalf("ReadCollection after post-rename crash: %v", err)
+		}
+		defer func() { _ = objs.Close() }()
+		gotOwner, ok, err := NewMapOperations(objs).GetSidFunctionOwner("fc00:1::20/128")
+		if err != nil || !ok || gotOwner != ownerForTestSID(seededRows) {
+			t.Fatalf("owner = (%q, %v, %v), want %q", gotOwner, ok, err, ownerForTestSID(seededRows))
+		}
+	})
+}
+
+func TestPinnedMapShrinkAndBPFReferencedMismatchRefused(t *testing.T) {
 	rootDir := requireBpffs(t)
 
-	t.Run("old_build_owner_map_smaller", func(t *testing.T) {
-		dir := filepath.Join(rootDir, "old-build-sid")
+	t.Run("shrink_owner_map_refused", func(t *testing.T) {
+		dir := filepath.Join(rootDir, "shrink-owner")
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -310,22 +653,23 @@ func TestPinnedOwnerMapCapacityMismatchRefused(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Simulate an earlier build started with sid_function.capacity=2048:
-		// sid_function_map / sid_aux_map / aux_owner_map were pinned at 2048,
-		// while sid_function_owner_map stayed at its default 1024.
+		// Pinned sid_function_owner_map has 2,048 capacity with 1,100 rows in
+		// use, while the requested capacity shrinks to 1,024.
 		for _, name := range []string{"sid_function_map", "sid_aux_map", "aux_owner_map"} {
-			m := pinMapWithMaxEntries(t, spec, dir, name, 2048)
+			m := pinMapWithSpec(t, spec, dir, name, func(ms *ebpf.MapSpec) { ms.MaxEntries = 1024 })
 			_ = m.Close()
 		}
-		ownerMap := pinMapWithMaxEntries(t, spec, dir, "sid_function_owner_map", 1024)
-		sidKey, err := buildLpmKeyV6("fc00:1::1/128")
-		if err != nil {
-			_ = ownerMap.Close()
-			t.Fatal(err)
-		}
-		if err := ownerMap.Put(sidKey, encodeOwnerTag(string(OwnerRPC))); err != nil {
-			_ = ownerMap.Close()
-			t.Fatal(err)
+		ownerMap := pinMapWithSpec(t, spec, dir, "sid_function_owner_map", func(ms *ebpf.MapSpec) { ms.MaxEntries = 2048 })
+		for i := 1; i <= 1100; i++ {
+			key, kerr := buildLpmKeyV6(fmt.Sprintf("fc00:3::%x/128", i))
+			if kerr != nil {
+				_ = ownerMap.Close()
+				t.Fatal(kerr)
+			}
+			if perr := ownerMap.Put(key, encodeOwnerTag(string(OwnerRPC))); perr != nil {
+				_ = ownerMap.Close()
+				t.Fatalf("seed owner #%d: %v", i, perr)
+			}
 		}
 		_ = ownerMap.Close()
 
@@ -333,42 +677,45 @@ func TestPinnedOwnerMapCapacityMismatchRefused(t *testing.T) {
 			Setting: config.SettingConfig{
 				PinMaps: config.PinMapsConfig{Enabled: true, Path: dir},
 				Entries: config.EntriesConfig{
-					SidFunction: config.EntryCapacityConfig{Capacity: 2048},
+					SidFunction: config.EntryCapacityConfig{Capacity: 1024},
 				},
 			},
 		}
 
-		if migrated, merr := MigrateReadOnlyPins(cfg); merr != nil || len(migrated) != 0 {
-			t.Fatalf("MigrateReadOnlyPins recreated %v (%v), want none for capacity mismatch", migrated, merr)
+		if grown, err := MigrateControlOnlyPins(cfg); err != nil || len(grown) != 0 {
+			t.Fatalf("MigrateControlOnlyPins shrunk or modified pins: %v (%v)", grown, err)
 		}
-
+		if migrated, err := MigrateReadOnlyPins(cfg); err != nil || len(migrated) != 0 {
+			t.Fatalf("MigrateReadOnlyPins modified pins: %v (%v)", migrated, err)
+		}
 		objs, err := ReadCollection(nil, cfg)
 		if err == nil {
 			_ = objs.Close()
-			t.Fatal("ReadCollection adopted a pinned sid_function_owner_map of mismatched capacity")
+			t.Fatal("ReadCollection succeeded despite shrinking sid_function_owner_map")
 		}
 		if !errors.Is(err, ebpf.ErrMapIncompatible) {
-			t.Fatalf("ReadCollection error = %v, want ebpf.ErrMapIncompatible", err)
+			t.Fatalf("error = %v, want ebpf.ErrMapIncompatible", err)
 		}
-		if !strings.Contains(err.Error(), "sid_function_owner_map") {
-			t.Fatalf("ReadCollection error %q does not name sid_function_owner_map", err.Error())
+		if !strings.Contains(err.Error(), "sid_function_owner_map") || !strings.Contains(err.Error(), "remove the pin directory") {
+			t.Fatalf("error %q lacks map name or operator recovery instructions", err.Error())
 		}
 
-		// The existing pin must remain untouched on bpffs so operator state is not lost.
+		// Existing 2,048-entry pin and all 1,100 rows remain untouched.
 		pinned, err := ebpf.LoadPinnedMap(filepath.Join(dir, "sid_function_owner_map"), nil)
 		if err != nil {
 			t.Fatalf("existing pin disappeared: %v", err)
 		}
 		defer func() { _ = pinned.Close() }()
-		if pinned.MaxEntries() != 1024 {
-			t.Errorf("existing pin MaxEntries = %d, want 1024", pinned.MaxEntries())
+		if pinned.MaxEntries() != 2048 {
+			t.Errorf("existing pin MaxEntries = %d, want 2048", pinned.MaxEntries())
+		}
+		lastKey, err := buildLpmKeyV6("fc00:3::44c/128") // 1100 == 0x44c
+		if err != nil {
+			t.Fatal(err)
 		}
 		var raw [auxOwnerTagBytes]byte
-		if err := pinned.Lookup(sidKey, &raw); err != nil {
-			t.Fatalf("existing pin lost its owner entry: %v", err)
-		}
-		if tag, ok := decodeOwnerTag(raw[:]); !ok || OwnerTag(tag) != OwnerRPC {
-			t.Errorf("existing pin owner = (%q, %v), want (%q, true)", tag, ok, OwnerRPC)
+		if err := pinned.Lookup(lastKey, &raw); err != nil {
+			t.Fatalf("existing pin lost row #1100: %v", err)
 		}
 	})
 
@@ -381,14 +728,13 @@ func TestPinnedOwnerMapCapacityMismatchRefused(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Simulate an earlier build started with bd_peer.capacity=2048:
-		// bd_peer_map / bd_peer_owner_map / bd_peer_reverse_map were pinned at
-		// 2048, while bd_peer_l2_ext_map stayed at its default 1024.
+		// bd_peer_l2_ext_map is referenced by XDP and TC programs, so an
+		// undersized pin must remain a refusal rather than being swapped in place.
 		for _, name := range []string{"bd_peer_map", "bd_peer_owner_map", "bd_peer_reverse_map"} {
-			m := pinMapWithMaxEntries(t, spec, dir, name, 2048)
+			m := pinMapWithSpec(t, spec, dir, name, func(ms *ebpf.MapSpec) { ms.MaxEntries = 2048 })
 			_ = m.Close()
 		}
-		extMap := pinMapWithMaxEntries(t, spec, dir, "bd_peer_l2_ext_map", 1024)
+		extMap := pinMapWithSpec(t, spec, dir, "bd_peer_l2_ext_map", func(ms *ebpf.MapSpec) { ms.MaxEntries = 1024 })
 		peerKey := BpfBdPeerL2ExtKey{BdId: 1, Index: 1}
 		wantVal := BpfBdPeerL2ExtVal{Esi: [ESILen]byte{0x02}}
 		if err := extMap.Put(&peerKey, &wantVal); err != nil {
@@ -406,6 +752,9 @@ func TestPinnedOwnerMapCapacityMismatchRefused(t *testing.T) {
 			},
 		}
 
+		if grown, merr := MigrateControlOnlyPins(cfg); merr != nil || len(grown) != 0 {
+			t.Fatalf("MigrateControlOnlyPins recreated %v (%v), want none", grown, merr)
+		}
 		if migrated, merr := MigrateReadOnlyPins(cfg); merr != nil || len(migrated) != 0 {
 			t.Fatalf("MigrateReadOnlyPins recreated %v (%v), want none", migrated, merr)
 		}
@@ -417,8 +766,8 @@ func TestPinnedOwnerMapCapacityMismatchRefused(t *testing.T) {
 		if !errors.Is(err, ebpf.ErrMapIncompatible) {
 			t.Fatalf("ReadCollection error = %v, want ebpf.ErrMapIncompatible", err)
 		}
-		if !strings.Contains(err.Error(), "bd_peer_l2_ext_map") {
-			t.Fatalf("ReadCollection error %q does not name bd_peer_l2_ext_map", err.Error())
+		if !strings.Contains(err.Error(), "bd_peer_l2_ext_map") || !strings.Contains(err.Error(), "remove the pin directory") {
+			t.Fatalf("ReadCollection error %q lacks map name or recovery instructions", err.Error())
 		}
 
 		pinned, err := ebpf.LoadPinnedMap(filepath.Join(dir, "bd_peer_l2_ext_map"), nil)
@@ -435,7 +784,7 @@ func TestPinnedOwnerMapCapacityMismatchRefused(t *testing.T) {
 		}
 	})
 
-	t.Run("capacity_grown_across_restart", func(t *testing.T) {
+	t.Run("capacity_grown_across_restart_leaves_pins_untouched", func(t *testing.T) {
 		dir := filepath.Join(rootDir, "grown")
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -470,6 +819,12 @@ func TestPinnedOwnerMapCapacityMismatchRefused(t *testing.T) {
 					BdPeer:      config.EntryCapacityConfig{Capacity: 2048},
 				},
 			},
+		}
+		// Because BPF-referenced sid_function_map is also 1,024, startup
+		// migration must not partially grow sid_function_owner_map; otherwise
+		// rolling back to capacity=1024 would fail.
+		if grown, merr := MigrateControlOnlyPins(cfgLarge); merr != nil || len(grown) != 0 {
+			t.Fatalf("MigrateControlOnlyPins recreated %v (%v), want none", grown, merr)
 		}
 		if migrated, merr := MigrateReadOnlyPins(cfgLarge); merr != nil || len(migrated) != 0 {
 			t.Fatalf("MigrateReadOnlyPins recreated %v (%v), want none", migrated, merr)

@@ -92,16 +92,8 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		devices = append(devices, *iface)
 	}
 
-	// When an earlier build left its pins without BPF_F_RDONLY_PROG, every
-	// pinned control map is recreated with this build's flags, entries and
-	// all, so the load below can adopt them.
-	migrated, err := bpf.MigrateReadOnlyPins(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("fail to migrate pinned maps: %w", err)
-	}
-	if len(migrated) > 0 {
-		logger.Info("recreated maps an earlier build pinned with BPF_F_RDONLY_PROG, keeping their entries",
-			zap.Strings("maps", migrated))
+	if err := migrateStartupPins(cfg, logger); err != nil {
+		return nil, err
 	}
 
 	obj, err := bpf.ReadCollection(cfg.BpfConstants(), cfg)
@@ -551,4 +543,28 @@ func (v *Vinbero) Close() error {
 		errs = append(errs, fmt.Errorf("failed to close bpf objects: %w", err))
 	}
 	return errors.Join(errs...)
+}
+
+// migrateStartupPins runs in-place pin migrations before ReadCollection:
+// first growing undersized control-plane-only pins (such as
+// sid_function_owner_map from a pre-resize build), then recreating pins left
+// by an earlier build without BPF_F_RDONLY_PROG.
+func migrateStartupPins(cfg *config.Config, logger *zap.Logger) error {
+	grown, err := bpf.MigrateControlOnlyPins(cfg)
+	if err != nil {
+		return fmt.Errorf("fail to migrate pinned maps: %w", err)
+	}
+	if len(grown) > 0 {
+		logger.Info("grew control-plane pinned maps to configured capacity, keeping their entries",
+			zap.Strings("maps", grown))
+	}
+	migrated, err := bpf.MigrateReadOnlyPins(cfg)
+	if err != nil {
+		return fmt.Errorf("fail to migrate pinned maps: %w", err)
+	}
+	if len(migrated) > 0 {
+		logger.Info("recreated maps an earlier build pinned with BPF_F_RDONLY_PROG, keeping their entries",
+			zap.Strings("maps", migrated))
+	}
+	return nil
 }
