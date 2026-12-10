@@ -1,0 +1,134 @@
+package cplane
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// A refused groups declaration is shown under the plugin's name, so an
+// unchanged re-registration that keeps the outputs shows it on the
+// successor from the moment the successor is visible: while the old
+// instance is still inside a call and being torn down, and while the
+// successor's own replay runs. The stopped marker ends with the new
+// instance. The refusal ends when the successor's replay is taken whole,
+// and stays, with the new reason, when that replay is refused too.
+func TestRefusalIsShownAcrossAHandoff(t *testing.T) {
+	for _, successorRefused := range []bool{false, true} {
+		name := "successor taken whole"
+		if successorRefused {
+			name = "successor refused"
+		}
+		t.Run(name, func(t *testing.T) {
+			m, src, ops, p, _ := resyncManager(t, BackendNative, time.Hour)
+			routes := resyncRoutes(t, 4)
+			for _, r := range routes[:2] {
+				src.emit("custom-behavior", r)
+			}
+			waitDelivered(t, m, "custom-behavior")
+			src.setRib(routes[:3]...)
+			setGroupLimit(p, 1)
+			m.snapshot(p)
+			waitDelivered(t, m, "custom-behavior")
+			p.ops.stopGroupRepair()
+			if st, _ := m.StatsFor("custom-behavior"); !strings.Contains(st.OutputFailure, "stopped replaying") {
+				t.Fatalf("before the re-registration: %q", st.OutputFailure)
+			}
+			setGroupLimit(p, 0)
+
+			// Hold the old instance inside a call: a live route whose
+			// group it is writing.
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once, releaseOnce sync.Once
+			defer releaseOnce.Do(func() { close(release) })
+			ops.beforeCreate = func(prefix string) {
+				if prefix == "10.1.3.0/24" {
+					once.Do(func() { close(entered); <-release })
+				}
+			}
+			src.setRib(routes...)
+			src.emit("custom-behavior", routes[3])
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the old instance did not reach the write")
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- m.Register(context.Background(), p.reg) }()
+			var succ *plugin
+			waitFor(t, "the successor to be visible", func() bool {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				succ = m.plugins["custom-behavior"]
+				return succ != p
+			})
+			// The old instance is still inside its call, so teardown waits.
+			// StatsFor would wait too, here: the call holds the headend
+			// owner lock that the entry count takes. Read the output state
+			// StatsFor reports, which does not wait.
+			for range 3 {
+				if _, _, failure := succ.ops.OutputState(); !strings.Contains(failure, "the host replays the input") {
+					t.Fatalf("while the old instance is torn down: %q", failure)
+				}
+			}
+			if successorRefused {
+				setGroupLimit(succ, 1)
+			}
+			releaseOnce.Do(func() { close(release) })
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			waitDelivered(t, m, "custom-behavior")
+			st, _ := m.StatsFor("custom-behavior")
+			switch {
+			case successorRefused && !strings.Contains(st.OutputFailure, "the host replays the input"):
+				t.Fatalf("after the successor's refused replay: %q", st.OutputFailure)
+			case !successorRefused && st.OutputFailure != "":
+				t.Fatalf("after the successor's whole replay: %q", st.OutputFailure)
+			}
+		})
+	}
+}
+
+// The old instance's last call can be refused after the successor is
+// installed; the refusal is the name's, so the successor shows it.
+func TestRefusalOfTheLastCallIsShownOnTheSuccessor(t *testing.T) {
+	m, src, _, p, _ := resyncManager(t, BackendNative, time.Hour)
+	src.emit("custom-behavior", resyncRoutes(t, 1)[0])
+	waitDelivered(t, m, "custom-behavior")
+	if err := m.Register(context.Background(), p.reg); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, m, "custom-behavior")
+	if st, _ := m.StatsFor("custom-behavior"); st.OutputFailure != "" {
+		t.Fatalf("before: %q", st.OutputFailure)
+	}
+	p.ops.mu.Lock()
+	p.ops.refuseGroupsLocked("apply commit: the old instance's last declaration")
+	p.ops.mu.Unlock()
+	if st, _ := m.StatsFor("custom-behavior"); !strings.Contains(st.OutputFailure, "the old instance's last declaration") {
+		t.Fatalf("on the successor: %q", st.OutputFailure)
+	}
+}
+
+// A retired instance's publication applies nothing, so it does not end
+// the refusal the name shows.
+func TestRetiredPublicationKeepsTheRefusal(t *testing.T) {
+	for name, refuse := range groupRefusals {
+		t.Run(name, func(t *testing.T) {
+			p, _ := compositionOps(t)
+			refuse(t, p)
+			p.beginInputReplay()
+			p.retire()
+			if _, whole := p.settleReplay(); !whole {
+				t.Fatal("the replay was not whole; the test proves nothing")
+			}
+			if _, _, failure := p.OutputState(); !strings.Contains(failure, "was not taken") {
+				t.Fatalf("after a retired instance's publication: %q", failure)
+			}
+		})
+	}
+}

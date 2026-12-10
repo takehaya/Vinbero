@@ -71,16 +71,13 @@ type PluginOps struct {
 	groupFailure             string
 	// groupRefused is why the host did not take a GROUPS transaction since
 	// the current replay began ("" when it took them all), groupRefusalNew
-	// whether the manager has yet to hear of it. groupUnrepaired is the
-	// latest refusal no replay has yet repaired: it outlives the start of
-	// the replay that repairs it and ends only when a replay is published
-	// with every GROUPS transaction taken. groupRepairStopped is that the
-	// manager gave up replaying for it. See groups_resync.go.
-	// Guarded by mu.
-	groupRefused       string
-	groupRefusalNew    bool
-	groupUnrepaired    string
-	groupRepairStopped bool
+	// whether the manager has yet to hear of it. refusal is what the output
+	// state shows of it, shared by every instance of the plugin's name (see
+	// groups_refusal.go); the pointer is replaced only before the instance
+	// is visible. Guarded by mu.
+	groupRefused    string
+	groupRefusalNew bool
+	refusal         *groupRefusal
 	// groupUnstated is set when a replay was published and the plugin, which
 	// holds keyed groups, has not stated its declaration complete since; it
 	// stays set across later replays until a statement is taken. Guarded by
@@ -288,6 +285,7 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 		strictInputs:   cfg.StrictInputs,
 		inputReplaying: cfg.StrictInputs,
 		applyMu:        applyMu,
+		refusal:        &groupRefusal{},
 		caps:           cfg.Capabilities,
 		guard:          cfg.Guard,
 		behaviors:      slices.Clone(cfg.Behaviors),
