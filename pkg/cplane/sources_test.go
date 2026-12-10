@@ -349,6 +349,52 @@ func TestSourcesTrapRemovesBeforeRestart(t *testing.T) {
 	}
 }
 
+// A sweep that finds nothing due returns only once a removal another
+// goroutine took the due condemnations for has finished. Here the sweeper
+// takes what the failing delivery made due and waits for the apply lock;
+// the failing delivery's own sweep must not let the restart begin meanwhile.
+func TestSourcesTrapWaitsForTheSweeperRemoval(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, p)
+	tr := p.input.sources
+	w := EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24"))
+	key, _ := inputSDKRoute(w).BGPKey()
+	seq := m.seq.Add(1)
+	tr.see(w, seq)
+	tr.hand(key, seq, nil, routeContextKey(w))
+
+	p.ops.applyMu.Lock()
+	held := true
+	defer func() {
+		if held {
+			p.ops.applyMu.Unlock()
+		}
+	}()
+	tr.delivered()
+	p.input.sweeper.wake()
+	waitFor(t, "the sweeper to take the due condemnations", func() bool {
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		return len(tr.condemned) == 0
+	})
+	atRestart := make(chan []string, 1)
+	go sweepBeforeFail(p.ops, func(error) { atRestart <- sortedV4(ops) })(errors.New("trap"))
+	var got []string
+	select {
+	case got = <-atRestart:
+	case <-time.After(time.Second):
+		// Waiting for the sweeper's removal, as it must.
+	}
+	p.ops.applyMu.Unlock()
+	held = false
+	if got == nil {
+		got = <-atRestart
+	}
+	if slices.Contains(got, "10.1.9.0/24") || slices.Contains(got, "10.1.0.0/24") {
+		t.Fatalf("entries when the restart began: %v", got)
+	}
+}
+
 func setStale(p *plugin, d time.Duration) {
 	p.input.sources.mu.Lock()
 	defer p.input.sources.mu.Unlock()

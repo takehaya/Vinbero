@@ -42,10 +42,14 @@ const (
 
 // sourceTracker is one plugin's record of which sources are live.
 type sourceTracker struct {
-	policy *inputPolicy
-	logger *zap.Logger
-	limit  int
-	stale  time.Duration
+	// sweepMu runs one sweep at a time (sweepCondemned), so a sweep that
+	// finds nothing due returns only once a removal another goroutine took
+	// the due condemnations for has finished. Taken before applyMu and mu.
+	sweepMu sync.Mutex
+	policy  *inputPolicy
+	logger  *zap.Logger
+	limit   int
+	stale   time.Duration
 	// handle derives a path's source handle; tests replace it.
 	handle func(sdk.BGPPathKey) uint64
 	// wake asks the sweeper to look at the condemnations now.
