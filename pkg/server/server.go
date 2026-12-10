@@ -287,7 +287,11 @@ func (s *Server) Setup() {
 	}
 	if s.vrfBgpMgr != nil {
 		vrfMgr := s.vrfBgpMgr.VRF()
+		// Under the VRF servers' lock, so the check sees no AC or policy
+		// change that a failed reconcile then rolls back.
 		sidFunctionServer.SetVRFPortCheck(func() ([]vrf.SIDPort, error) {
+			vrfMu.Lock()
+			defer vrfMu.Unlock()
 			links, err := vrf.SnapshotLinks()
 			if err != nil {
 				return nil, err

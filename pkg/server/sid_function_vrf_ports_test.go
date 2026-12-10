@@ -21,9 +21,9 @@ func vrfPortLister(calls *int) func() ([]vrf.SIDPort, error) {
 	}
 }
 
-// Only a SID that looks a packet up on its ingress port counts: one without
-// a VRF that is not an L2 behaviour.
+// Only a SID that looks a packet up on its ingress port counts.
 func TestTakesVRFPortPackets(t *testing.T) {
+	staticMAC := "02:00:00:00:00:01"
 	for _, c := range []struct {
 		f    *v1.SidFunction
 		want bool
@@ -36,6 +36,16 @@ func TestTakesVRFPortPackets(t *testing.T) {
 		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2V}, false},
 		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2}, false},
 		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M}, false},
+		// vrf_name moves only the T/DT lookups; End.X ignores it.
+		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X, VrfName: "vrf-a"}, true},
+		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, VrfName: "vrf-a"}, false},
+		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE, VrfName: "vrf-a"}, false},
+		// The proxies look up only an L3 inner packet without a static MAC.
+		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS, InnerType: v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV4}, true},
+		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD, InnerType: v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV6}, true},
+		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS, InnerType: v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV4, ServiceMac: &staticMAC}, false},
+		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD, InnerType: v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_ETHERNET}, false},
+		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM, InnerType: v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV4, ServiceMac: &staticMAC}, false},
 	} {
 		if got := takesVRFPortPackets(c.f); got != c.want {
 			t.Errorf("%v vrf %q: %v, want %v", c.f.GetAction(), c.f.GetVrfName(), got, c.want)

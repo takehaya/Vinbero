@@ -202,18 +202,29 @@ func (s *SidFunctionServer) warnSIDPorts(created []*v1.SidFunction) {
 }
 
 // takesVRFPortPackets reports a local SID that looks a packet up on the
-// port it came in on: any SID without a VRF, except the L2 behaviours, which
-// forward without a FIB lookup.
+// port it came in on. vrf_name moves the lookup to the VRF's device only for
+// the behaviours that use it (End.T, End.DT4/DT6/DT46, uT, End.T(REP)); the
+// others ignore or refuse it. The L2 behaviours forward without a FIB lookup,
+// End.AM sends to its static MAC, and End.AS/End.AD look up only an L3 inner
+// packet without a service_mac.
 func takesVRFPortPackets(f *v1.SidFunction) bool {
-	if f.GetVrfName() != "" {
-		return false
-	}
 	switch f.GetAction() {
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
+		return f.GetVrfName() == ""
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2V,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M:
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
 		return false
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD:
+		return f.GetServiceMac() == "" && f.GetInnerType() != v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_ETHERNET
 	}
 	return true
 }
