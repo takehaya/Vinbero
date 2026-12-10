@@ -113,6 +113,9 @@ func TestSidHoldRPCs(t *testing.T) {
 	if left, _ := ops.ListSidHolds(); len(left) != 3 {
 		t.Errorf("after the flush: %+v, want the service, unknown and no-row holds", left)
 	}
+	if e, err := ops.GetSidFunction(live); err == nil {
+		t.Errorf("%s after the flush: %+v, want gone (removed, its hold then released)", live, e)
+	}
 
 	// P2: each named address; one not held is an item error.
 	released, err := s.SidHoldRelease(ctx, connect.NewRequest(&v1.SidHoldReleaseRequest{TriggerPrefixes: []string{service, free, unknown, noRow}}))
@@ -154,7 +157,7 @@ func TestSidFunctionFlushCountsWithoutHolds(t *testing.T) {
 		t.Fatalf("flush: %v %+v, want 2 deleted, 0 released", err, flushed)
 	}
 	entries, err := ops.ListSidFunctions()
-	if err != nil || len(entries) != 1 {
+	if err != nil || len(entries) != 1 || entries["fd00:1:21::3/128"] == nil {
 		t.Errorf("left %v (%v), want the built-in SID only", entries, err)
 	}
 	if holds, _ := ops.ListSidHolds(); len(holds) != 0 {
