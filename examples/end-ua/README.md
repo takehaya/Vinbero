@@ -63,10 +63,11 @@ router2 has no route to either terminal SID, so a uA that ignored its
 configured nexthop and looked the shifted DA up in the FIB could not forward
 at all. Phase 2 passing is therefore the evidence that uA uses its adjacency.
 
-Unlike uN, uA stays fail-closed when the FIB answers NO_NEIGH: handing the
-packet up would let the kernel route it by the DA, which is a different next
-hop. The test resolves the neighbours before sending traffic, exactly as
-classic End.X requires.
+When the FIB answers NO_NEIGH for the adjacency, uA hands the packet to the
+TC program, which sends it out of the adjacency with `bpf_redirect_neigh`;
+the kernel resolves the neighbour. It is not routed by the DA. Phase 2
+flushes router2's neighbour table before sending traffic, so the first
+packets take that path.
 
 ## Constraints
 

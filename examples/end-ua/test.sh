@@ -75,13 +75,14 @@ ip netns exec "$ns_router2" ${VINBERO_BIN} -s http://127.0.0.1:8082 \
   sid create --trigger-prefix fd00:aaaa:b002:a001::/64 --action END_UA --nexthop fc00:12::1
 print_success "SID functions registered"
 
-# uA forwards over its configured adjacency, so it stays fail-closed when
-# bpf_fib_lookup answers NO_NEIGH: handing the packet up would let the
-# kernel route it by the DA instead, which is a different next hop. The
-# neighbours therefore have to be resolved before the traffic, exactly as
-# classic End.X requires.
-resolve_neigh "$ns_router2" fc00:23::1
-resolve_neigh "$ns_router2" fc00:12::1
+# Start from a cold neighbor table on purpose. bpf_fib_lookup answers
+# NO_NEIGH for the adjacency until NDP resolves, and uA hands those packets
+# to the TC program, which sends them out of the adjacency with
+# bpf_redirect_neigh (the kernel resolves the neighbour). Traffic below
+# therefore has to come up on its own; if uA ever goes back to dropping
+# NO_NEIGH, this is what catches it.
+ip netns exec "$ns_router2" ip -6 neigh flush all
+sleep 1
 
 # Both directions leave router2 over the adjacency named by the uA SID, not
 # by a FIB lookup on the shifted DA: router2 has no route to the terminal
