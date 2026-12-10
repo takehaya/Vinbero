@@ -1314,6 +1314,14 @@ capability が何であれ観測と log だけをする plugin として起動�
   input policy は登録中に変えられないので、同じ名前の登録は必ずこの flush を行います。
   再試行の状態は memory にだけ持ち、保存しません。
   削除の途中で daemon が止まっても、次の起動で登録を restore し、その登録が replay の前に owner を flush します。
+- 登録の更新では、新しい instance が旧 instance より先に current になります。
+  新しい instance が owner の状態を書いたり消したりできるのは、旧 instance を止めて状態の引継ぎ (または権限外の撤去) を終えてからです。
+  引継ぎの前に新しい instance が止まると、host は input policy の有無にかかわらず、その場で宣言を受け付けなくします。
+  旧 instance がまだ書ける間は、何も消しません。
+  旧 instance を止めた後は引継ぎをしません。input policy を持つ plugin では owner の状態を全部消し、失敗したら上と同じく再試行します。
+  input policy を持たない plugin では、旧 instance の最後の出力が、plugin を置き換えるか登録を解除するまで残り、更新されません。
+  plugin は stats で dead と出て、host はそのことを error として 1 回 log に出します。
+  引継ぎの途中で止まったときは、引継ぎを終えてから、owner を持つ plugin として止めます。
 - daemon の shutdown では flush しません。
 - unregister は flush が成功してから claim と store を手放します。先に
   手放すと、flush が失敗したときに retry する手段が無くなります。claim を
