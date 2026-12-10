@@ -84,12 +84,10 @@ func (p *ManagedVrfPolicy) UnmarshalJSON(data []byte) error {
 }
 
 // ManagedServiceSID is one auto-advertise service SID and the VRF it was
-// minted for: its name and the vrf_id of its VRF object (absent in a record
-// written before the id was recorded). Behavior is "End.DT4" or "End.DT6".
+// minted for. Behavior is "End.DT4" or "End.DT6".
 type ManagedServiceSID struct {
 	SID      string `json:"sid"`
 	VRF      string `json:"vrf"`
-	VRFID    uint32 `json:"vrf_id,omitempty"`
 	Behavior string `json:"behavior"`
 }
 

@@ -5,20 +5,16 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/takehaya/vinbero/pkg/sidhold"
 	"go.uber.org/zap"
 )
 
 // ServiceSIDRecord names the VRF an auto-advertise End.DT4 or End.DT6 SID
 // was minted for. The pinned entry holds only the VRF device's ifindex,
 // which another VRF can hold after a restart; the record is what tells a
-// graceful restart that a VRF taking the SID back is the same VRF. VRFID is
-// that VRF object's vrf_id, so a VRF made again under the same name is
-// another VRF; 0 in a record written before the id was recorded.
+// graceful restart that a VRF taking the SID back is the same VRF.
 type ServiceSIDRecord struct {
 	SID    netip.Addr
 	VRF    string
-	VRFID  uint32
 	Action uint8
 }
 
@@ -62,15 +58,14 @@ func (r *ServiceSIDRecords) lookup(sid netip.Addr) (ServiceSIDRecord, bool) {
 	return rec, ok
 }
 
-// put records that sid was minted for, or taken back by, the VRF object vrf
-// with action.
-func (r *ServiceSIDRecords) put(sid netip.Addr, vrf sidhold.VRFRef, action uint8) {
+// put records that sid was minted for vrf with action.
+func (r *ServiceSIDRecords) put(sid netip.Addr, vrf string, action uint8) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	rec := ServiceSIDRecord{SID: sid, VRF: vrf.Name, VRFID: vrf.ID, Action: action}
+	rec := ServiceSIDRecord{SID: sid, VRF: vrf, Action: action}
 	if cur, ok := r.recs[sid]; ok && cur == rec {
 		return
 	}

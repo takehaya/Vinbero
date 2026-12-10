@@ -888,13 +888,11 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 // installs it into sid_function_map as an l3vrf endpoint owned by Vinbero
 // (OwnerBuiltin). On any failure the function is returned to the pool so a
 // failed install leaks nothing. Under a graceful restart the SID the earlier
-// run installed for the same VRF object, device and behavior is taken back
-// instead (RetainedSIDs); it is in the map already. A SID minted or taken
-// back is recorded with the VRF object (ServiceSIDRecords). The caller holds
-// e.mu.
+// run installed for the same VRF name, device and behavior is taken back
+// instead (RetainedSIDs); it is in the map already. A minted SID is recorded
+// with the VRF's name (ServiceSIDRecords). The caller holds e.mu.
 func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, ifindex uint32, action uint8) (netip.Addr, error) {
-	if sid, ok := e.retained.adopt(ref, locatorName, ifindex, action); ok {
-		e.records.put(sid, ref, action)
+	if sid, ok := e.retained.adopt(ref.Name, locatorName, ifindex, action); ok {
 		return sid, nil
 	}
 	sid, _, err := e.locators.AllocateSID(locatorName, nil)
@@ -907,7 +905,7 @@ func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, if
 		e.locators.ReleaseSID(sid)
 		return netip.Addr{}, err
 	}
-	e.records.put(sid, ref, action)
+	e.records.put(sid, ref.Name, action)
 	return sid, nil
 }
 

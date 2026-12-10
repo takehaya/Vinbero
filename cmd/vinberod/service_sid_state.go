@@ -36,7 +36,7 @@ func (s serviceSIDStateStore) ServiceSIDRecords() []export.ServiceSIDRecord {
 				zap.String("sid", r.SID), zap.String("vrf", r.VRF), zap.String("behavior", r.Behavior))
 			continue
 		}
-		out = append(out, export.ServiceSIDRecord{SID: sid, VRF: r.VRF, VRFID: r.VRFID, Action: action})
+		out = append(out, export.ServiceSIDRecord{SID: sid, VRF: r.VRF, Action: action})
 	}
 	return out
 }
@@ -44,7 +44,7 @@ func (s serviceSIDStateStore) ServiceSIDRecords() []export.ServiceSIDRecord {
 func (s serviceSIDStateStore) SaveServiceSIDRecords(recs []export.ServiceSIDRecord) error {
 	out := make([]netresource.ManagedServiceSID, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, netresource.ManagedServiceSID{SID: r.SID.String(), VRF: r.VRF, VRFID: r.VRFID, Behavior: actionBehavior(r.Action)})
+		out = append(out, netresource.ManagedServiceSID{SID: r.SID.String(), VRF: r.VRF, Behavior: actionBehavior(r.Action)})
 	}
 	return s.res.SaveServiceSIDs(out)
 }
