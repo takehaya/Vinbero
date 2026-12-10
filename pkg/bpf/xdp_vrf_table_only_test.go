@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/vishvananda/netlink"
 )
 
 // A lookup in a VRF reads that VRF's table and nothing else, whatever the ip
@@ -94,6 +95,46 @@ func TestXDPProgVRFLookupReadsOnlyVRFTable(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A SID bound to a device that is not a VRF device (its aux not marked by
+// SidAuxMarkVrfDevice) keeps the lookup through the ip rules: an iif rule
+// for that device still picks the table. vto-l is in no VRF; the rule
+// sends its lookups to V's table, so V's next hop shows the rule applied.
+func TestXDPProgSIDOnNonVRFDeviceKeepsRules(t *testing.T) {
+	h := newXDPTestHelper(t)
+	e := newVrfTableOnlyEnv(t, false)
+	for _, fam := range []string{"-4", "-6"} {
+		ipCmd(t, fam, "rule", "add", "pref", "100", "iif", "vto-l", "lookup", "121")
+	}
+	l, err := netlink.LinkByName("vto-l")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := uint32(l.Attrs().Index)
+	rows := []struct {
+		name   string
+		action uint8
+		v4     bool
+	}{
+		{"End.DT4", actionEndDT4, true},
+		{"End.DT6", actionEndDT6, false},
+		{"End.DT46 IPv4 inner", actionEndDT46, true},
+	}
+	for i, r := range rows {
+		sid := net.ParseIP(fmt.Sprintf("fd00:5e:6%02x::1", i+1))
+		prefix := sid.String() + "/128"
+		if err := h.mapOps.CreateSidFunction(prefix, &SidFunctionEntry{Action: r.action}, NewSidAuxL3Vrf(dev), OwnerRPC); err != nil {
+			t.Fatalf("create SID %s: %v", prefix, err)
+		}
+		t.Cleanup(func() { _ = h.mapOps.ForceDeleteSidFunction(prefix) })
+		pkt, innerSrc, innerDst := decapPacket(t, sid, r.v4, false)
+		ret, out := h.run(pkt)
+		if got := e.tableOrLeak(ret, out); got != "VRF A" {
+			t.Errorf("%s: ret %d, next hop from %s, want V's next hop (the iif rule applied)", r.name, ret, got)
+		}
+		verifyDecapsulated(t, out, innerSrc, innerDst, r.v4)
 	}
 }
 
@@ -204,7 +245,7 @@ func vrfTableOnlyBehaviors(h *xdpTestHelper, dst4, dst6 string) []vrfTableOnlyBe
 	builtin := func(name string, action uint8, srh, v4 bool) vrfTableOnlyBehavior {
 		return vrfTableOnlyBehavior{name, func(t *testing.T, n int, vrf uint32) ([]byte, bool) {
 			sid := net.ParseIP(fmt.Sprintf("fd00:5e:5%02x::1", n))
-			install(t, sid.String()+"/128", &SidFunctionEntry{Action: action}, NewSidAuxL3Vrf(vrf))
+			install(t, sid.String()+"/128", &SidFunctionEntry{Action: action}, SidAuxMarkVrfDevice(NewSidAuxL3Vrf(vrf)))
 			return encap(t, sid, srh, v4), true
 		}}
 	}
@@ -223,21 +264,21 @@ func vrfTableOnlyBehaviors(h *xdpTestHelper, dst4, dst6 string) []vrfTableOnlyBe
 	}
 	endT := func(t *testing.T, n int, flavor uint8, vrf uint32) net.IP {
 		sid := net.ParseIP(fmt.Sprintf("fd00:5e:4%02x::1", n))
-		install(t, sid.String()+"/128", &SidFunctionEntry{Action: actionEndT, Flavor: flavor}, NewSidAuxL3Vrf(vrf))
+		install(t, sid.String()+"/128", &SidFunctionEntry{Action: actionEndT, Flavor: flavor}, SidAuxMarkVrfDevice(NewSidAuxL3Vrf(vrf)))
 		return sid
 	}
 	// uT SID fd00:5e:3<n>::/48 (F3216); its next uSID 0x0101 shifts the DA
 	// to fd00:5e:101::, which both tables route like vrfSelDst6.
 	uT := func(t *testing.T, n int, flavor uint8, vrf uint32) net.IP {
 		sid := net.ParseIP(fmt.Sprintf("fd00:5e:3%02x::", n))
-		install(t, sid.String()+"/48", &SidFunctionEntry{Action: actionEndUt, Flavor: flavor}, NewSidAuxUsidVrf(vrf, usidBlockLenBytes))
+		install(t, sid.String()+"/48", &SidFunctionEntry{Action: actionEndUt, Flavor: flavor}, SidAuxMarkVrfDevice(NewSidAuxUsidVrf(vrf, usidBlockLenBytes)))
 		return sid
 	}
 	// End.T(REP) for C-SID 0x5e0001<n> (LNFL 32); replDA addresses it, in
 	// fd00:aabb:ccdd::/48, which both tables route.
 	tRep := func(t *testing.T, n int, flavor uint8, vrf uint32) uint32 {
 		csid := uint32(0x5e000100 | n)
-		install(t, replDA(csid, 0).String()+"/80", &SidFunctionEntry{Action: actionEndReplace, Flavor: flavor}, NewSidAuxReplaceVrf(vrf, replBlockBytes, 4))
+		install(t, replDA(csid, 0).String()+"/80", &SidFunctionEntry{Action: actionEndReplace, Flavor: flavor}, SidAuxMarkVrfDevice(NewSidAuxReplaceVrf(vrf, replBlockBytes, 4)))
 		return csid
 	}
 	return []vrfTableOnlyBehavior{
