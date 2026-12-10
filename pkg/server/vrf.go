@@ -87,7 +87,10 @@ type VrfServer struct {
 	// closed VRF (nil checks nothing); logger receives the warnings.
 	// Defaults: the kernel, nil and a no-op logger (SetLogger,
 	// SetL2CircuitPorts).
-	links   func() (vrf.Links, error)
+	links func() (vrf.Links, error)
+	// members reads the ports of one VRF device and their VLAN parents
+	// (vrf.SnapshotMembers), for the member check after an AC removal.
+	members func(vrfIfindex uint32) (vrf.Links, error)
 	l2Ports func() ([]uint32, error)
 	logger  *zap.Logger
 	// mu serializes the mutation handlers' mutate+reconcile(+rollback)
@@ -138,7 +141,7 @@ func NewVrfServer(mgr *vrf.Manager, prog vrf.Programmer, dev vrf.DeviceOps, sids
 		mu = &sync.Mutex{}
 	}
 	return &VrfServer{mgr: mgr, prog: prog, resolve: vrf.ResolveByName, dev: dev, sids: sids, bindings: bindings, bridges: bridges, fdb: fdb, evpn: evpn, evpnReplay: evpnReplay, mu: mu, grantLease: grantLease,
-		links: vrf.SnapshotLinks, logger: zap.NewNop()}
+		links: vrf.SnapshotLinks, members: vrf.SnapshotMembers, logger: zap.NewNop()}
 }
 
 // SetL2CircuitPorts installs the lister of the ports that carry an L2
@@ -999,13 +1002,26 @@ func (s *VrfServer) acRemoveLocked(req *connect.Request[v1.VrfAcRemoveRequest]) 
 	// The removal can leave a member port of the VRF without an AC, whose
 	// encapsulation the unreachable default then drops: name it.
 	if removed {
-		if links, err := s.links(); err != nil {
-			s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
-		} else {
-			s.mgr.WarnMembersWithoutAC(links, name, s.logger)
-		}
+		s.warnMembersWithoutAC(name)
 	}
 	return saved, nil
+}
+
+// warnMembersWithoutAC warns about the member ports of the VRF name that no
+// AC covers. It reads only that VRF's ports (members), not every link: an AC
+// removal runs on every Pod deletion, and only a VRF whose table ends in the
+// unreachable default can have such a port.
+func (s *VrfServer) warnMembersWithoutAC(name string) {
+	ifindex, closed := s.mgr.ClosedDevice(name)
+	if !closed {
+		return
+	}
+	links, err := s.members(ifindex)
+	if err != nil {
+		s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
+		return
+	}
+	s.mgr.WarnMembersWithoutAC(links, name, s.logger)
 }
 
 func (s *VrfServer) VrfSetPolicy(

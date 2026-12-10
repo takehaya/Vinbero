@@ -1,11 +1,14 @@
 package vrf
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 )
 
 // LinkInfo is what the member and L2-circuit checks need of one interface.
@@ -32,22 +35,88 @@ func SnapshotLinks() (Links, error) {
 	}
 	out := make(Links, len(all))
 	for _, l := range all {
-		a := l.Attrs()
-		info := LinkInfo{Name: a.Name, Master: uint32(a.MasterIndex)}
-		if a.Xdp != nil && a.Xdp.Attached {
-			info.XDP = true
-		}
-		if v, ok := l.(*netlink.Vlan); ok {
-			info.VLANOf = uint32(a.ParentIndex)
-			info.VLANID = uint16(v.VlanId)
-		}
-		if v, ok := l.(*netlink.Vrf); ok {
-			info.IsVrf = true
-			info.VrfTable = v.Table
-		}
-		out[uint32(a.Index)] = info
+		out[uint32(l.Attrs().Index)] = linkInfoOf(l)
 	}
 	return out, nil
+}
+
+// SnapshotMembers reads what MembersWithoutAC needs to check the one VRF
+// whose device is vrfIfindex: the ports of that device, and the parents of
+// the VLAN subinterfaces among them. The kernel is asked for the device's
+// ports only (IFLA_MASTER); a kernel that ignores the filter sends every
+// link, and the others are dropped here. A parent is read by its ifindex,
+// and one that is gone is left out, as a full snapshot would leave it out.
+func SnapshotMembers(vrfIfindex uint32) (Links, error) {
+	return snapshotMembers(vrfIfindex, dumpPorts, netlink.LinkByIndex)
+}
+
+func snapshotMembers(vrfIfindex uint32, ports func(uint32) ([]netlink.Link, error), byIndex func(int) (netlink.Link, error)) (Links, error) {
+	all, err := ports(vrfIfindex)
+	if err != nil {
+		return nil, fmt.Errorf("list the ports of ifindex %d: %w", vrfIfindex, err)
+	}
+	out := Links{}
+	for _, l := range all {
+		if a := l.Attrs(); uint32(a.MasterIndex) == vrfIfindex {
+			out[uint32(a.Index)] = linkInfoOf(l)
+		}
+	}
+	var parents []uint32
+	for _, l := range out {
+		if _, held := out[l.VLANOf]; l.VLANOf != 0 && !held && !slices.Contains(parents, l.VLANOf) {
+			parents = append(parents, l.VLANOf)
+		}
+	}
+	for _, i := range parents {
+		l, err := byIndex(int(i))
+		var gone netlink.LinkNotFoundError
+		switch {
+		case errors.As(err, &gone):
+			continue
+		case err != nil:
+			return nil, fmt.Errorf("read the parent ifindex %d of a VLAN port: %w", i, err)
+		}
+		out[i] = linkInfoOf(l)
+	}
+	return out, nil
+}
+
+// dumpPorts lists the links whose master is vrfIfindex, as the kernel
+// filters them (a kernel without the filter lists every link).
+func dumpPorts(vrfIfindex uint32) ([]netlink.Link, error) {
+	req := nl.NewNetlinkRequest(unix.RTM_GETLINK, unix.NLM_F_DUMP)
+	req.AddData(nl.NewIfInfomsg(unix.AF_UNSPEC))
+	req.AddData(nl.NewRtAttr(unix.IFLA_MASTER, nl.Uint32Attr(vrfIfindex)))
+	msgs, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWLINK)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netlink.Link, 0, len(msgs))
+	for _, m := range msgs {
+		l, err := netlink.LinkDeserialize(nil, m)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, nil
+}
+
+func linkInfoOf(l netlink.Link) LinkInfo {
+	a := l.Attrs()
+	info := LinkInfo{Name: a.Name, Master: uint32(a.MasterIndex)}
+	if a.Xdp != nil && a.Xdp.Attached {
+		info.XDP = true
+	}
+	if v, ok := l.(*netlink.Vlan); ok {
+		info.VLANOf = uint32(a.ParentIndex)
+		info.VLANID = uint16(v.VlanId)
+	}
+	if v, ok := l.(*netlink.Vrf); ok {
+		info.IsVrf = true
+		info.VrfTable = v.Table
+	}
+	return info
 }
 
 // SetTablesClosed says whether the managed VRF tables end in the
@@ -148,6 +217,18 @@ func (m *Manager) TableClosedAfterCreate(table uint32, noUnreachableDefault bool
 		}
 	}
 	return !noUnreachableDefault || m.closedTablesLocked()[table]
+}
+
+// ClosedDevice returns the ifindex of the kernel device of the VRF named
+// name when its table ends in the unreachable default: the one device whose
+// ports MembersWithoutAC(links, name) can report.
+func (m *Manager) ClosedDevice(name string) (uint32, bool) {
+	for ifindex, v := range m.closedVRFs() {
+		if v.Name == name {
+			return ifindex, true
+		}
+	}
+	return 0, false
 }
 
 // ClosedVRFOfPort returns the VRF device the port with this ifindex is
