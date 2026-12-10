@@ -73,6 +73,12 @@ type NetConf struct {
 	DeviceMode string `json:"deviceMode,omitempty"`
 	// MTU of both veth ends.
 	MTU int `json:"mtu,omitempty"`
+	// TxChecksumOffload keeps TX checksum offload on the pod interface. By
+	// default ADD turns it off, so the pod's stack finishes every checksum
+	// before the headend encapsulates the packet: a NIC does not find the
+	// inner transport header behind the SRv6 encapsulation, and a packet
+	// left for it to finish reaches the other pod with a wrong checksum.
+	TxChecksumOffload bool `json:"txChecksumOffload,omitempty"`
 	// DataDir holds the per-attachment records DEL and CHECK read.
 	DataDir string `json:"dataDir,omitempty"`
 	// OpLog, when set, is a file the plugin appends one JSON line to for

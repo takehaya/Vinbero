@@ -125,6 +125,7 @@ func TestAddRollbackEachStep(t *testing.T) {
 	const binding = `,"rd":"65000:100","rts":[{"family":"vpnv4","rt":"65000:100"}],"locator":"LOC1"`
 	for _, step := range []string{
 		"veth ",
+		"pod-txcsum-off ",
 		"pod ",
 		"rpc vrf-create",
 		"rpc vrf-bgp-bind",

@@ -147,18 +147,26 @@ func (kernelNetops) CheckPodL2(p PodL2Config) error {
 	if err != nil {
 		return err
 	}
-	want := p.Address.Addr()
+	if !hasOnLinkAddr(addrs, p.Address) {
+		return fmt.Errorf("pod interface %s lacks on-link address %s", p.IfName, p.Address)
+	}
+	if p.TxChecksumOff {
+		return checkPodTxChecksumOff(p.Netns, p.IfName)
+	}
+	return nil
+}
+
+func hasOnLinkAddr(addrs []netlink.Addr, want netip.Prefix) bool {
 	for _, a := range addrs {
 		ip, ok := netip.AddrFromSlice(a.IP)
-		if !ok || ip.Unmap() != want {
+		if !ok || ip.Unmap() != want.Addr() {
 			continue
 		}
-		ones, _ := a.Mask.Size()
-		if ones == p.Address.Bits() {
-			return nil
+		if ones, _ := a.Mask.Size(); ones == want.Bits() {
+			return true
 		}
 	}
-	return fmt.Errorf("pod interface %s lacks on-link address %s", p.IfName, p.Address)
+	return false
 }
 
 func (kernelNetops) CheckL2Host(hostIf, bridge string) error {
