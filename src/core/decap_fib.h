@@ -2,7 +2,8 @@
 #define DECAP_FIB_H
 
 // Forwarding of a decapsulated inner L3 packet by a FIB lookup on the device
-// fib_ifindex: the SID's VRF device, or the ingress port when there is none
+// fib_ifindex: the SID's device (with SRV6_FIB_VRF_DEV when it is a VRF
+// device, srv6_fib_dev_flags), or the ingress port when there is none
 // (End.DT4/DT6/DT46 with and without an SRH, End.DX4/DX6, the USD flavor, a
 // service proxy in FIB mode, a plugin's L3 decap).
 //
@@ -119,7 +120,8 @@ static __always_inline int decap_fib_forward_v6_impl(
     bool neigh_only)
 {
     struct bpf_fib_lookup p = {};
-    int ret = srv6_fib_lookup_v6_params(ctx, &p, &ip6h->saddr, &ip6h->daddr, fib_ifindex, 0);
+    srv6_fib_v6_params_set(&p, &ip6h->saddr, &ip6h->daddr, srv6_fib_dev(fib_ifindex), 0);
+    int ret = bpf_fib_lookup(ctx, &p, sizeof(p), srv6_fib_dev_flags(fib_ifindex, AF_INET6, p.ipv6_dst));
     return decap_fib_action(ctx, eth, ret, &p, fib_ifindex, neigh_only);
 }
 

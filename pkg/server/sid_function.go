@@ -1045,7 +1045,7 @@ func buildUsidAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex
 		if err := requireVrfDevice(sidFunc.VrfName); err != nil {
 			return nil, err
 		}
-		return bpf.NewSidAuxUsidVrf(vrfIfindex, uint8(blockLen/8)), nil
+		return bpf.SidAuxMarkVrfDevice(bpf.NewSidAuxUsidVrf(vrfIfindex, uint8(blockLen/8))), nil
 	}
 	if sidFunc.VrfName != "" {
 		return nil, fmt.Errorf("uN/uA do not take a vrf_name (use uT)")
@@ -1070,7 +1070,7 @@ func buildReplaceAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfin
 		return nil, 0, err
 	}
 	if isTReplace {
-		return bpf.NewSidAuxReplaceVrf(vrfIfindex, uint8(blockLen/8), uint8(csidLen/8)),
+		return bpf.SidAuxMarkVrfDevice(bpf.NewSidAuxReplaceVrf(vrfIfindex, uint8(blockLen/8), uint8(csidLen/8))),
 			uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE), nil
 	}
 	return bpf.NewSidAuxReplace(nexthop, uint8(blockLen/8), uint8(csidLen/8)), uint8(action), nil
@@ -1187,6 +1187,16 @@ func buildEndAnAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
 	return bpf.NewSidAuxServiceName(name), nil
 }
 
+// markIfVrfDevice marks aux as bound to a VRF device when name is one. The
+// data plane then looks the SID's packets up in that VRF's table only; on
+// any other device it keeps the lookup through the ip rules.
+func markIfVrfDevice(aux *bpf.SidAuxEntry, name string) *bpf.SidAuxEntry {
+	if requireVrfDevice(name) == nil {
+		bpf.SidAuxMarkVrfDevice(aux)
+	}
+	return aux
+}
+
 func (s *SidFunctionServer) buildActionAux(
 	action v1.Srv6LocalAction,
 	sidFunc *v1.SidFunction,
@@ -1199,7 +1209,7 @@ func (s *SidFunctionServer) buildActionAux(
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46:
 		if vrfIfindex != 0 {
-			return bpf.NewSidAuxL3Vrf(vrfIfindex), nil
+			return markIfVrfDevice(bpf.NewSidAuxL3Vrf(vrfIfindex), sidFunc.VrfName), nil
 		}
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X:
 		nexthop, err := bpf.ParseIPv6(sidFunc.Nexthop)
