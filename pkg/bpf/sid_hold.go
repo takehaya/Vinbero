@@ -644,6 +644,15 @@ func (m *MapOperations) sidCapacityError(what string, err error) error {
 		what, err, len(all)-len(held), len(held), len(idents)+len(owners), hint)
 }
 
+// SetSidHoldTime sets how long a removed SID's address is held; zero (the
+// default) deletes it at once. A change applies to the holds started after
+// it; holds found at start take the value set before RecoverSidHolds.
+func (m *MapOperations) SetSidHoldTime(d time.Duration) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	m.sidHoldTime = d
+}
+
 // CloseSidIdentities closes the identity rows (they stay pinned).
 func (m *MapOperations) CloseSidIdentities() error {
 	if m.sidIdents == nil {

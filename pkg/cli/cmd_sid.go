@@ -19,6 +19,7 @@ func sidFunctionCommand() *cli.Command {
 		Aliases: []string{"sid"},
 		Usage:   "Manage SRv6 SID endpoint functions",
 		Subcommands: []*cli.Command{
+			sidHoldCommand(),
 			{
 				Name:  "create",
 				Usage: "Create a SID function",
@@ -81,15 +82,19 @@ func sidFunctionCommand() *cli.Command {
 				Usage: "Delete every SID function entry (requires --yes)",
 				Flags: []cli.Flag{
 					&cli.BoolFlag{Name: "yes", Usage: "Confirm the destructive operation", Required: true},
+					&cli.BoolFlag{Name: "release-holds", Usage: "Also end the hold of every address an operator SID left, so any request may use it"},
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
 					resp, err := clients.Sid.SidFunctionFlush(context.Background(),
-						connect.NewRequest(&v1.SidFunctionFlushRequest{}))
+						connect.NewRequest(&v1.SidFunctionFlushRequest{ReleaseHolds: c.Bool("release-holds")}))
 					if err != nil {
 						return err
 					}
 					fmt.Printf("Flushed %d SID functions\n", resp.Msg.DeletedCount)
+					if c.Bool("release-holds") {
+						fmt.Printf("Released %d held SID addresses\n", resp.Msg.ReleasedHoldCount)
+					}
 					fmt.Println("Note: plugin-owned aux entries are NOT freed by flush.")
 					fmt.Println("      Use `vbctl plugin aux free --map-type ... --slot ... --index ...`")
 					fmt.Println("      per index to release them, or `vbctl plugin list -v` to inspect.")

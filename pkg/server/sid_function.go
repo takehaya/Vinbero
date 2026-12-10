@@ -885,7 +885,13 @@ func (s *SidFunctionServer) SidFunctionFlush(
 		}
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	return connect.NewResponse(&v1.SidFunctionFlushResponse{DeletedCount: count}), nil
+	resp := &v1.SidFunctionFlushResponse{DeletedCount: count}
+	if req.Msg.ReleaseHolds {
+		if resp.ReleasedHoldCount, err = s.releaseOperatorHolds(); err != nil {
+			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+	}
+	return connect.NewResponse(resp), nil
 }
 
 // remapLbsSidFunction maps LBS behaviors onto their base behavior plus the
