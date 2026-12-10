@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // listingSidOps is fakeSidOps that can list its entries. A delete of a
@@ -23,8 +24,8 @@ func newListingSidOps() *listingSidOps {
 		partial: map[string]bool{}, stuck: map[string]bool{}}
 }
 
-func (f *listingSidOps) CreateSidFunction(p string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, o bpf.OwnerTag) error {
-	if err := f.fakeSidOps.CreateSidFunction(p, entry, aux, o); err != nil {
+func (f *listingSidOps) CreateSidFunctionAs(p string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, o bpf.OwnerTag, id sidhold.Identity) error {
+	if err := f.fakeSidOps.CreateSidFunctionAs(p, entry, aux, o, id); err != nil {
 		return err
 	}
 	f.entries[p] = true

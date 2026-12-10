@@ -314,10 +314,11 @@ type ManagerConfig struct {
 	SIDFunctions SIDFunctionOps
 	// EndtVRFGrants records the VRF a plugin-dispatched End.DT4/DT6/DT46 may
 	// decapsulate into, and ResolveVRF turns a scoped VRF name into the
-	// kernel ifindex it records. Both nil leaves a DecapVRF local SID refused
-	// rather than installed as one the data plane drops on.
+	// kernel ifindex it records and the vrf_id of its VRF object (DecapVRF).
+	// Both nil leaves a DecapVRF local SID refused rather than installed as
+	// one the data plane drops on.
 	EndtVRFGrants EndtVRFGrantOps
-	ResolveVRF    func(vrfName string) (uint32, error)
+	ResolveVRF    func(vrfName string) (DecapVRF, error)
 	// Quotas bound how much any one plugin may hold. Zero fields take the
 	// defaults.
 	Quotas Quotas

@@ -20,6 +20,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // sidFunctionErrorIdentifier picks a stable string for the OperationError
@@ -144,6 +145,11 @@ func (s *SidFunctionServer) SidFunctionCreate(
 // claimed at the top is returned to the pool on any downstream failure,
 // removing the need for hand-mirrored rollback calls at each error path.
 func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error {
+	// Taken before resolveLocatorRef writes the allocated trigger_prefix in.
+	id, err := operatorIdentity(sidFunc)
+	if err != nil {
+		return err
+	}
 	releaseLocatorSID, err := s.resolveLocatorRef(sidFunc)
 	if err != nil {
 		return err
@@ -213,7 +219,7 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 		}()
 	}
 
-	if err := s.writeSidFunction(sidFunc, entry, aux); err != nil {
+	if err := s.writeSidFunction(sidFunc, entry, aux, id); err != nil {
 		return err
 	}
 	committed = true
@@ -260,21 +266,22 @@ func (s *SidFunctionServer) bindProxyCircuit(sidFunc *v1.SidFunction) (func(), e
 	}, nil
 }
 
-// writeSidFunction writes the SID entry of sidFunc owned by the RPC.
+// writeSidFunction writes the SID entry of sidFunc owned by the RPC and
+// installed for id.
 //
 // plugin_aux_index path: aux already owned by the PluginAux RPC
-// lifecycle. CreateSidFunctionWithAuxIndex verifies the owner tag
+// lifecycle. CreateSidFunctionWithAuxIndexAs verifies the owner tag
 // atomically with the bind so a racing Free cannot reassign the idx.
 // SID functions live in the endpoint LPM map, so the owner tag is
 // always derived against MapTypeEndpoint. Headend plugins (if they
 // gain a separate plugin_aux_index path in the future) will need
 // their own bind helper with a different map_type.
-func (s *SidFunctionServer) writeSidFunction(sidFunc *v1.SidFunction, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry) error {
+func (s *SidFunctionServer) writeSidFunction(sidFunc *v1.SidFunction, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, id sidhold.Identity) error {
 	if sidFunc.PluginAuxIndex != 0 {
 		owner := bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, uint32(sidFunc.Action))
-		return s.mapOps.CreateSidFunctionWithAuxIndex(sidFunc.TriggerPrefix, entry, owner, bpf.OwnerRPC)
+		return s.mapOps.CreateSidFunctionWithAuxIndexAs(sidFunc.TriggerPrefix, entry, owner, bpf.OwnerRPC, id)
 	}
-	return s.mapOps.CreateSidFunction(sidFunc.TriggerPrefix, entry, aux, bpf.OwnerRPC)
+	return s.mapOps.CreateSidFunctionAs(sidFunc.TriggerPrefix, entry, aux, bpf.OwnerRPC, id)
 }
 
 // unbindSupersededCircuit drops the binding of the circuit oldIf/oldVlan
@@ -600,8 +607,8 @@ func usidClaimAction(a v1.Srv6LocalAction) bool {
 // function.
 //
 // Without the claim the allocator would still consider that CSID free and
-// hand it to a service SID (`vbctl sid add --locator-ref LOC --function
-// 0xc001`). The resulting /128 wins the LPM match over the claiming /64
+// hand it to a service SID (`vinbero sid create --locator-ref LOC
+// --locator-function 0xc001`). The resulting /128 wins the LPM match over the claiming /64
 // for the terminal DA, so the End.X fall-through (or the REPLACE walk)
 // would be silently replaced by the service behavior -- a data-plane
 // mis-forward with no error at registration time.

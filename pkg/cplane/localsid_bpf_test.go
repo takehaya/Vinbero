@@ -12,6 +12,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/packet"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	sdkcplane "github.com/takehaya/vinbero/sdk/go/cplane"
 )
 
@@ -141,9 +142,9 @@ type recordingMapOps struct {
 	ops []string
 }
 
-func (r *recordingMapOps) CreateSidFunction(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error {
+func (r *recordingMapOps) CreateSidFunctionAs(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error {
 	r.ops = append(r.ops, "create "+prefix)
-	return r.MapOperations.CreateSidFunction(prefix, e, aux, owner)
+	return r.MapOperations.CreateSidFunctionAs(prefix, e, aux, owner, id)
 }
 
 func (r *recordingMapOps) DeleteSidFunction(prefix string, owner bpf.OwnerTag) error {
