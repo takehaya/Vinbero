@@ -16,6 +16,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // handoverFixture is restartFixture with a second locator and a clock the
@@ -1086,5 +1087,21 @@ func TestHandoverUnconfirmedDrainWaits(t *testing.T) {
 	f.step()
 	if d := f.set.drainsOf(ownerA)[0].drain; d.phase != drainQuiet {
 		t.Fatalf("an unconfirmed drain is %s at its deadline, want quiet", d.phase)
+	}
+}
+
+// A handed-over SID is installed under its generation's identity, so the old
+// address, once removed and held, is never taken back by the newer SID;
+// generation 0 is the identity a SID had before generations existed.
+func TestHandoverInstallsUnderItsGeneration(t *testing.T) {
+	f := newHandoverFixture(t)
+	before := f.apply([]LocalSID{decapSelf("main", 33)})[0]
+	after := f.apply([]LocalSID{decapSelf("second", 33)})[0]
+	ref := sidhold.VRFRef{Name: "tenant-a", ID: 1, Saved: true}
+	f.maps.mu.Lock()
+	old, cur := f.maps.ids[before.dispatchPrefix()], f.maps.ids[after.dispatchPrefix()]
+	f.maps.mu.Unlock()
+	if old != sidhold.Plugin(string(ownerA), "self", ref, 0) || cur != sidhold.Plugin(string(ownerA), "self", ref, 1) || old == cur {
+		t.Fatalf("identities %q and %q", old, cur)
 	}
 }

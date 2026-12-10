@@ -176,7 +176,7 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	l.live[owner][name] = pending
 	l.mu.Unlock()
 
-	auxIndex, err := l.install(owner, sid, prefixLen, want)
+	auxIndex, err := l.install(owner, sid, prefixLen, want, generation)
 	if err != nil {
 		return AllocatedSID{}, false, err
 	}

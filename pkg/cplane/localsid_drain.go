@@ -199,7 +199,7 @@ func (l *LocalSIDSet) handover(owner bpf.OwnerTag, got AllocatedSID, want LocalS
 	l.live[owner][want.Name] = pending
 	l.mu.Unlock()
 
-	auxIndex, err := l.install(owner, pending.SID, pending.prefixLen, want)
+	auxIndex, err := l.install(owner, pending.SID, pending.prefixLen, want, pending.generation)
 	if err != nil {
 		if errors.Is(err, errInstallEntryStranded) {
 			return AllocatedSID{}, err

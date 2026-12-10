@@ -33,8 +33,8 @@ func TestLocalSIDInstallsForItsDeclaration(t *testing.T) {
 		t.Fatalf("apply: %v", err)
 	}
 	want := map[string]sidhold.Identity{
-		"a": sidhold.Plugin("plugin:demo", "a", sidhold.VRFRef{}),
-		"b": sidhold.Plugin("plugin:demo", "b", sidhold.VRFRef{Name: "vrf-cust", ID: 5, Saved: true}),
+		"a": sidhold.Plugin("plugin:demo", "a", sidhold.VRFRef{}, 0),
+		"b": sidhold.Plugin("plugin:demo", "b", sidhold.VRFRef{Name: "vrf-cust", ID: 5, Saved: true}, 0),
 		"c": sidhold.Unknown,
 	}
 	if len(out) != len(want) {

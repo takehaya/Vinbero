@@ -370,7 +370,7 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 	if err := l.removeEntry(owner, got); err != nil {
 		return AllocatedSID{}, err
 	}
-	auxIndex, err := l.install(owner, got.SID, prefixLen, want)
+	auxIndex, err := l.install(owner, got.SID, prefixLen, want, got.generation)
 	if err != nil {
 		if errors.Is(err, errInstallEntryStranded) {
 			strandedGot := got
@@ -416,7 +416,7 @@ func (l *LocalSIDSet) allocateAndInstall(
 	if err != nil {
 		return AllocatedSID{}, fmt.Errorf("local sid %q: allocate from %q: %w", name, want.Locator, err)
 	}
-	auxIndex, err := l.install(owner, sid, prefixLen, want)
+	auxIndex, err := l.install(owner, sid, prefixLen, want, 0)
 	if err != nil {
 		if errors.Is(err, errInstallEntryStranded) {
 			l.mu.Lock()
@@ -798,7 +798,7 @@ func (l *LocalSIDSet) SIDStructure(owner bpf.OwnerTag, sid netip.Addr) (bgp.SIDS
 // non-zero aux index for the grant to key on -- even when the plugin
 // declared no aux bytes of its own, since the built-in handoff nulls those
 // bytes and takes the VRF from the grant instead.
-func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint8, want LocalSID) (uint32, error) {
+func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint8, want LocalSID, generation uint32) (uint32, error) {
 	var decap DecapVRF
 	if want.DecapVRF != "" {
 		// Hold the grant lease across the resolve and the PutEndtVRFGrant below
@@ -824,7 +824,7 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 		aux = bpf.NewSidAuxPluginRaw(want.AuxRaw)
 	}
 	prefix := formatSIDPrefix(sid, prefixLen)
-	if err := l.sids.CreateSidFunctionAs(prefix, entry, aux, owner, sidhold.Plugin(string(owner), want.Name, decap.ref(want.DecapVRF))); err != nil {
+	if err := l.sids.CreateSidFunctionAs(prefix, entry, aux, owner, sidhold.Plugin(string(owner), want.Name, decap.ref(want.DecapVRF), generation)); err != nil {
 		return 0, fmt.Errorf("local sid %q: install %s: %w", want.Name, prefix, err)
 	}
 	if want.DecapVRF != "" {
