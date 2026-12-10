@@ -71,6 +71,11 @@ static __always_inline int process_srv6_decap_nosrh(
     struct sid_function_entry *entry = bpf_map_lookup_elem(&sid_function_map, &key);
     if (!entry)
         return XDP_PASS;
+    // A held SID address (action 0, the held marker) drops its packets:
+    // neither the kernel nor a covering headend entry may serve an address
+    // kept for the SID removed from it.
+    if (entry->action == SRV6_LOCAL_ACTION_UNSPECIFIED)
+        return XDP_DROP;
 
     // uN/uA/uT process any upper-layer protocol without an SRH (RFC 9800
     // Sec.4.1: NEXT-C-SID applies to SRH-less packets too). Everything
@@ -113,6 +118,11 @@ static __always_inline int process_srv6_localsid(
     struct sid_function_entry *entry = bpf_map_lookup_elem(&sid_function_map, &key);
     if (!entry)
         return XDP_PASS;
+    // A held SID address (action 0, the held marker) drops its packets:
+    // neither the kernel nor a covering headend entry may serve an address
+    // kept for the SID removed from it.
+    if (entry->action == SRV6_LOCAL_ACTION_UNSPECIFIED)
+        return XDP_DROP;
 
     if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_LOCALSID, 0, entry->action) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, entry->action);
