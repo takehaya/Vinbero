@@ -74,7 +74,7 @@ static __always_inline int decap_fib_unresolved(
         STATS_INC(STATS_DECAP_NOT_HANDED, len);
         return XDP_DROP;
     }
-    if (!xdp_write_decap_meta(ctx, p)) {
+    if (!xdp_write_decap_meta(ctx, p, DECAP_META_KIND_DECAP)) {
         STATS_INC(STATS_DECAP_META_FAIL, len);
         return XDP_DROP;
     }

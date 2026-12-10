@@ -118,6 +118,13 @@ static __always_inline int endpoint_fib_redirect_core(struct endpoint_ctx *ectx,
         // VRF-bound lookup (End.T/uT) is one the kernel would not repeat
         // for a packet that arrived on a non-VRF interface, so it fails
         // closed instead of escaping the table binding.
+        //
+        // Classic End.X (dst is its adjacency) is the exception the kernel
+        // does not repeat: it routes the packet by the DA, the next
+        // segment, not via the adjacency, and never resolves the
+        // adjacency. Kept, because the DA's route delivers those packets;
+        // a known difference from the kernel's own End.X, which drops them
+        // or resolves the adjacency (docs/design/ja/forwarding_model.md).
         if (fib_ifindex != ectx->ctx->ingress_ifindex)
             return XDP_DROP;
         return XDP_PASS;
@@ -313,36 +320,66 @@ static __always_inline int endpoint_spend_inner_hop(void *inner, __u8 inner_prot
     return 0;
 }
 
+// An adjacency lookup's outcome (endpoint_resolve_adjacency).
+#define ADJ_RESOLVED 0  // route and neighbour: the MACs are written, redirect
+#define ADJ_NO_NEIGH 1  // the neighbour is unresolved: hand over (endpoint_adj_hand_over)
+#define ADJ_UNUSABLE 2  // anything else: counted, the caller drops
+
+// Hand a packet whose adjacency has no neighbour entry to tc: XDP cannot
+// solicit the neighbour, and the kernel, given the packet, would route it
+// by its destination address rather than via the adjacency. So the
+// lookup's own answer (egress device and next hop) goes along as metadata,
+// and vinbero_tc_ingress sends the packet with bpf_redirect_neigh, which
+// resolves the neighbour, as the kernel's own End.X does
+// (core/decap_meta.h). Leaving through tc is leaving this node like a
+// redirect: the hop limit this node spent stands. Packet pointers are
+// invalid afterwards.
+static __always_inline int endpoint_adj_hand_over(struct xdp_md *ctx, const struct bpf_fib_lookup *p)
+{
+    __u64 len = ctx->data_end - ctx->data;
+    if (!xdp_write_decap_meta(ctx, p, DECAP_META_KIND_ADJ)) {
+        STATS_INC(STATS_ADJ_META_FAIL, len);
+        return XDP_DROP;
+    }
+    STATS_INC(STATS_ADJ_HANDED, len);
+    return XDP_PASS;
+}
+
 // Resolve an End.X-family adjacency: a plain neighbour/route resolution
 // of the configured nexthop, with the source set to the packet that will
 // actually leave (the exposed inner IPv6 source, or unspecified for an
 // inner IPv4 packet) so source-specific routing cannot pick a different
-// interface than the forwarded packet would. Writes the resolved MACs
-// into eth on success.
+// interface than the forwarded packet would. p must be zeroed; it keeps the
+// lookup's answer. Returns ADJ_*: on ADJ_RESOLVED the MACs are written into
+// eth, an ADJ_UNUSABLE result is counted.
 static __always_inline int endpoint_resolve_adjacency(
     struct xdp_md *ctx, struct ethhdr *eth,
-    const void *inner_src6, void *nexthop, __u32 *oif)
+    const void *inner_src6, void *nexthop, struct bpf_fib_lookup *p)
 {
-    struct bpf_fib_lookup fib_params = {};
-    fib_params.family = AF_INET6;
-    fib_params.ifindex = ctx->ingress_ifindex;
+    p->family = AF_INET6;
+    p->ifindex = ctx->ingress_ifindex;
     if (inner_src6)
-        __builtin_memcpy(fib_params.ipv6_src, inner_src6, sizeof(fib_params.ipv6_src));
-    __builtin_memcpy(fib_params.ipv6_dst, nexthop, sizeof(fib_params.ipv6_dst));
-    __u32 flags = srv6_fib_global_flags(AF_INET6, fib_params.ipv6_dst);
-    if (bpf_fib_lookup(ctx, &fib_params, sizeof(fib_params), flags) != BPF_FIB_LKUP_RET_SUCCESS)
-        return -1;
-    __builtin_memcpy(eth->h_dest, fib_params.dmac, ETH_ALEN);
-    __builtin_memcpy(eth->h_source, fib_params.smac, ETH_ALEN);
-    *oif = fib_params.ifindex;
-    return 0;
+        __builtin_memcpy(p->ipv6_src, inner_src6, sizeof(p->ipv6_src));
+    __builtin_memcpy(p->ipv6_dst, nexthop, sizeof(p->ipv6_dst));
+    __u32 flags = srv6_fib_global_flags(AF_INET6, p->ipv6_dst);
+    int ret = bpf_fib_lookup(ctx, p, sizeof(*p), flags);
+    if (ret == BPF_FIB_LKUP_RET_SUCCESS) {
+        __builtin_memcpy(eth->h_dest, p->dmac, ETH_ALEN);
+        __builtin_memcpy(eth->h_source, p->smac, ETH_ALEN);
+        return ADJ_RESOLVED;
+    }
+    if (ret == BPF_FIB_LKUP_RET_NO_NEIGH)
+        return ADJ_NO_NEIGH;
+    STATS_INC(STATS_ADJ_DROP, ctx->data_end - ctx->data);
+    return ADJ_UNUSABLE;
 }
 
 // USD towards an adjacency (RFC 8986 Sec.4.16.3 for End.X: the exposed
 // packet is forwarded via a member of J, not by a FIB lookup on its
-// destination). The adjacency is resolved on the still-encapsulated
-// packet so the resolved MACs ride through the decap's eth save/restore;
-// the adjacency must resolve, exactly like classic End.X forwarding.
+// destination). The adjacency is looked up on the still-encapsulated
+// packet so the resolved MACs ride through the decap's eth save/restore.
+// An unresolved neighbour hands the exposed packet to tc; any other
+// unresolved result drops it before the decap.
 static __always_inline int endpoint_handle_usd_nexthop(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
@@ -380,8 +417,9 @@ static __always_inline int endpoint_handle_usd_nexthop(
             return XDP_DROP;
     }
 
-    __u32 oif;
-    if (endpoint_resolve_adjacency(ctx, eth, inner_src6, nexthop, &oif) != 0)
+    struct bpf_fib_lookup adj = {};
+    int r = endpoint_resolve_adjacency(ctx, eth, inner_src6, nexthop, &adj);
+    if (r == ADJ_UNUSABLE)
         return XDP_DROP;
 
     if (endpoint_spend_inner_hop(inner, inner_proto) != 0)
@@ -396,7 +434,9 @@ static __always_inline int endpoint_handle_usd_nexthop(
     if ((void *)(eth + 1) > data_end)
         return XDP_DROP;
     eth->h_proto = bpf_htons(inner_proto == IPPROTO_IPIP ? ETH_P_IP : ETH_P_IPV6);
-    return xdp_redirect_dev(oif);
+    if (r == ADJ_RESOLVED)
+        return xdp_redirect_dev(adj.ifindex);
+    return endpoint_adj_hand_over(ctx, &adj);
 }
 
 // Handle USP flavor: strip SRH at SL=0 and perform FIB lookup

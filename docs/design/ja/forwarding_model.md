@@ -89,6 +89,31 @@ decap 後の lookup にはパケットの長さを渡さないので、XDP の r
 | `DECAP_META_FAIL` | driver が metadata を書かせず drop した |
 | `DECAP_TC_NEIGH` | tc が lookup の答えを読んで `bpf_redirect_neigh` へ渡した (GRO がまとめた skb は 1 つと数えます) |
 
+## adjacency への転送
+
+uA、End.X(REP)、End.X 系の USD (End.X、uA、End.X(REP) の USD flavor) は、SID の aux に設定した nexthop (adjacency) へパケットを送ります。Vinbero は nexthop のアドレスを入口の interface で `bpf_fib_lookup` で引き、結果を次のとおりに扱います。
+
+| lookup の結果 | 扱い |
+|---|---|
+| 成功 | XDP で出口へ redirect |
+| neighbour が未解決 | lookup の答えを付けて tc へ渡す |
+| それ以外 (経路が無い、ノード自身のアドレス、blackhole、unreachable、prohibit、IP forwarding が無効、LWT の経路) | drop |
+
+neighbour が未解決のパケットを XDP_PASS で kernel に渡しても、adjacency へは届きません。kernel はパケットの宛先で経路を引くので、uA や End.X(REP) なら書き換えた DA の経路で、USD なら decap した内側のパケットの宛先の経路で送ってしまいます。そこで decap 後の転送と同じ仕組みを使います。lookup が答えた出口の device と next hop (adjacency、または adjacency への経路の gateway) を XDP の metadata に書いて XDP_PASS し、`vinbero_tc_ingress` が `bpf_redirect_neigh` で出口へ送ります。kernel が neighbour を解決するまで、パケットは neighbour の queue で待ちます。解決した後のパケットは XDP の redirect で送ります。metadata の扱い、GRO、出口の MTU については [decap 後の転送](#decap-後の転送) と同じです。
+
+tc へ渡すパケットは、redirect するパケットと同じ処理を済ませています。uA と End.X(REP) は DA を進めて hop limit を 1 減らし、USD は decap して内側のパケットの hop limit (IPv4 では TTL) を 1 減らします。`bpf_redirect_neigh` は kernel の転送経路を通らないので、hop limit はそれ以上減りません。
+
+classic End.X (SRH の segment を進めて adjacency へ送る End.X) は扱いが違います。nexthop を引けなかったパケットは、neighbour が未解決の場合も含めて hop limit を戻して kernel へ渡します。drop するのは blackhole、unreachable、prohibit の経路だけです。kernel は DA (次の segment) で経路を引くので、DA に経路があればパケットは adjacency ではなく DA の経路で届き、無ければ ICMPv6 unreachable が返ります。adjacency の neighbour は解決されません。Linux の seg6local の End.X は adjacency へ送るか drop するので、ここは Linux と違う既知の制約です。DA の経路で届いている通信を止めないために、この扱いを残しています。
+
+`vbctl stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。classic End.X のパケットは数えません。
+
+| カウンタ | 意味 |
+|---|---|
+| `ADJ_HANDED` | adjacency の neighbour が未解決で、lookup の答えを付けて tc へ渡した |
+| `ADJ_DROP` | neighbour の未解決以外の理由で adjacency を引けず、drop した |
+| `ADJ_META_FAIL` | adjacency の neighbour が未解決だが、driver が metadata を書かせず drop した |
+| `ADJ_TC_NEIGH` | tc が adjacency の答えを読んで `bpf_redirect_neigh` へ渡した (GRO がまとめた skb は 1 つと数えます) |
+
 ## default と explicit という共通パターン
 
 どのスコープ軸にも、設定不要の default fallback と、明示的に tenant を切る explicit 形があります。default は設定が無いときの挙動で、instance 化や VRF 化をする前と同じ動きになります。

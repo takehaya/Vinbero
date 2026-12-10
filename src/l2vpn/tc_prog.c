@@ -17,12 +17,16 @@ int vinbero_tc_ingress(struct __sk_buff *skb)
         return tc_do_single_pe_encap(skb, skb->cb[1], skb->cb[2]);
     }
 
-    // A decapsulated packet whose VRF next hop has no neighbour entry: the
-    // XDP program handed over the lookup's egress and next hop
-    // (core/decap_meta.h). The kernel resolves the neighbour and sends it.
+    // A packet whose next hop has no neighbour entry, after a decap into a
+    // VRF or on a configured adjacency: the XDP program handed over the
+    // lookup's egress and next hop (core/decap_meta.h). The kernel resolves
+    // the neighbour and sends it.
     struct decap_meta dm;
     if (tc_read_decap_meta(skb, &dm)) {
-        STATS_INC(STATS_DECAP_TC_NEIGH, skb->len);
+        if (dm.kind == DECAP_META_KIND_ADJ)
+            STATS_INC(STATS_ADJ_TC_NEIGH, skb->len);
+        else
+            STATS_INC(STATS_DECAP_TC_NEIGH, skb->len);
         return bpf_redirect_neigh(dm.ifindex, &dm.nh, sizeof(dm.nh), 0);
     }
 

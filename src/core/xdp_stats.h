@@ -38,6 +38,12 @@ enum stats_counter {
     STATS_DECAP_NOT_HANDED   = 22,  // dropped: a VRF lookup the kernel would still handle (not forwarded, forwarding off, lwt route), or a lookup error
     STATS_DECAP_META_FAIL    = 23,  // dropped: NO_NEIGH in a VRF, the driver gave no room for XDP metadata
     STATS_DECAP_TC_NEIGH     = 24,  // tc: a handed-over decapsulated packet sent with bpf_redirect_neigh
+    // Forwarding over a configured adjacency (uA, End.X(REP), End.X-family USD), by the adjacency lookup's result.
+    // Classic End.X is not counted here: it gives every unresolved result to the kernel.
+    STATS_ADJ_HANDED         = 25,  // the adjacency's neighbour is unresolved: handed to tc with the lookup's answer
+    STATS_ADJ_DROP           = 26,  // dropped: any other unresolved result (no route, local, blackhole, ...)
+    STATS_ADJ_META_FAIL      = 27,  // dropped: neighbour unresolved, the driver gave no room for XDP metadata
+    STATS_ADJ_TC_NEIGH       = 28,  // tc: a handed-over adjacency packet sent with bpf_redirect_neigh
     STATS_MAX,
 };
 
