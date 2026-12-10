@@ -141,13 +141,13 @@ func newTestExporterLogger(t *testing.T, logger *zap.Logger) (*Exporter, *fakeAd
 	adv := &fakeAdvertiser{}
 	sid := &fakeSidOps{}
 	e := New(adv, sid, locs, vrfbgp.NewManager(), fakeResolver{ifindex: 10, table: testTable}, "2001:db8:ff::1", UnderlayConfig{}, logger)
-	e.SetVRFIDs(testVRFIDs{})
 	return e, adv, sid
 }
 
 func testBinding() vrfbgp.Binding {
 	return vrfbgp.Binding{
 		VRFName:        "vrf1",
+		VRFID:          3,
 		RD:             "65000:100",
 		ExportRTs:      []string{"65000:100"},
 		DefaultLocator: "LOC1",
@@ -270,6 +270,7 @@ func TestOnRoute_SkipsVPNv6WithoutVpnv6Family(t *testing.T) {
 	e, adv, _ := newTestExporter(t)
 	b := vrfbgp.Binding{
 		VRFName:        "vrf-v4-only",
+		VRFID:          4,
 		RD:             "65000:100",
 		DefaultLocator: "LOC1",
 		// Per-family vpnv4 RT only; FamilyVPNv6 absent.

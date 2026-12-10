@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"go.uber.org/zap"
 )
 
@@ -139,6 +140,52 @@ func TestRetainSIDsSameVRFTakesBack(t *testing.T) {
 	if store.vrfOf("fd00:1:1:10::") != "vrf1" || store.vrfOf("fd00:1:1:11::") != "vrf1" || len(store.recs) != 2 {
 		t.Errorf("records %v, want vrf1's two", store.recs)
 	}
+	// The records predate the vrf_id; taking the SIDs back writes it.
+	for _, rec := range store.recs {
+		if rec.VRFID != testBinding().VRFID {
+			t.Errorf("record %v after the take-back, want vrf_id %d", rec, testBinding().VRFID)
+		}
+	}
+}
+
+// A record names the VRF object it was minted for: the same object takes
+// its SIDs back, while a VRF made again under the same name (another
+// vrf_id, the same device) mints new ones and leaves the earlier SIDs to
+// the sweep.
+func TestRetainSIDsNeedsTheSameVRFObject(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		vrfID    uint32
+		takeBack bool
+	}{
+		{"same VRF object", 3, true},
+		{"VRF made again under the same name", 9, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _, base := newTestExporter(t)
+			inv := earlierRunSIDs(e, base)
+			store := vrf1Records()
+			for i := range store.recs {
+				store.recs[i].VRFID = 3
+			}
+			recs := NewServiceSIDRecords(store, zap.NewNop())
+			e.SetRetainedSIDs(RetainSIDs(inv, e.locators, recs, mapResolver{"vrf1": 10}, zap.NewNop()))
+			e.SetServiceSIDRecords(recs)
+			b := testBinding()
+			b.VRFID = tc.vrfID
+			if _, err := e.EnableVRF(b); err != nil {
+				t.Fatalf("EnableVRF: %v", err)
+			}
+			if took := len(inv.created) == 0; took != tc.takeBack {
+				t.Errorf("took back %v (minted %v), want %v", took, inv.created, tc.takeBack)
+			}
+			for _, c := range inv.created {
+				if c.id != sidhold.VRF(sidhold.VRFRef{Name: "vrf1", ID: tc.vrfID}, c.action) {
+					t.Errorf("minted %s for %q", c.prefix, c.id)
+				}
+			}
+		})
+	}
 }
 
 // A state file written before the records were kept (the first restart
@@ -239,9 +286,9 @@ func TestExporterRecordsServiceSIDs(t *testing.T) {
 func TestServiceSIDRecordsFailedWriteIsCarried(t *testing.T) {
 	store := &memSIDStore{saveErr: errors.New("disk full")}
 	recs := NewServiceSIDRecords(store, zap.NewNop())
-	recs.put(netip.MustParseAddr("fd00:1:1:10::"), "vrf1", endpointActionDT4)
+	recs.put(netip.MustParseAddr("fd00:1:1:10::"), sidhold.VRFRef{Name: "vrf1", ID: 3}, endpointActionDT4)
 	store.saveErr = nil
-	recs.put(netip.MustParseAddr("fd00:1:1:11::"), "vrf1", endpointActionDT6)
+	recs.put(netip.MustParseAddr("fd00:1:1:11::"), sidhold.VRFRef{Name: "vrf1", ID: 3}, endpointActionDT6)
 	if len(store.recs) != 2 {
 		t.Errorf("records %v, want both", store.recs)
 	}

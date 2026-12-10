@@ -103,7 +103,7 @@ func TestRuntimeRecords_UnknownFieldIsRefused(t *testing.T) {
 		`{"runtime_locators":[{"name":"L","prefix":"fd00::/48","block_len":32,"node_len":16,"function_len":16,"argument_len":64,"behavior":"classic","function_auto_start":0,"function_auto_end":0,"flavor":"psp"}]}`,
 		`{"runtime_ethernet_segments":[{"esi":"01:00:00:00:00:00:00:00:00:01","redundancy_mode":"ESI_REDUNDANCY_MODE_ALL_ACTIVE","df_election":"preference"}]}`,
 		`{"runtime_vrf_policy":{"default_deny":true,"deny_action":"drop","log":true}}`,
-		`{"service_sids":[{"sid":"fd00:1:1:10::","vrf":"a","behavior":"End.DT4","vrf_id":3}]}`,
+		`{"service_sids":[{"sid":"fd00:1:1:10::","vrf":"a","vrf_id":3,"behavior":"End.DT4","bd_id":3}]}`,
 	} {
 		path := filepath.Join(t.TempDir(), "state.json")
 		if err := os.WriteFile(path, []byte(data), 0644); err != nil {
@@ -112,6 +112,24 @@ func TestRuntimeRecords_UnknownFieldIsRefused(t *testing.T) {
 		if _, err := NewResourceManager(path, zap.NewNop()); err == nil || !strings.Contains(err.Error(), "unknown field") {
 			t.Errorf("%s: err = %v, want an unknown-field refusal", data, err)
 		}
+	}
+}
+
+// A service SID record carries the vrf_id of its VRF object when one was
+// recorded; a record written before has none.
+func TestRuntimeRecords_ServiceSIDVRFID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	data := `{"service_sids":[{"sid":"fd00:1:1:10::","vrf":"a","vrf_id":3,"behavior":"End.DT4"},{"sid":"fd00:1:1:11::","vrf":"a","behavior":"End.DT6"}]}`
+	if err := os.WriteFile(path, []byte(data), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := m.ServiceSIDs()
+	if len(got) != 2 || got[0].VRFID != 3 || got[1].VRFID != 0 {
+		t.Errorf("records = %+v, want vrf_id 3 and none", got)
 	}
 }
 

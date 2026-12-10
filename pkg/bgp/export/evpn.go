@@ -74,8 +74,6 @@ type EVPNExporter struct {
 	evpn     EVPNAdvertiser
 	sidOps   SidOps
 	locators *locator.Manager
-	// vrfs names the VRF object a bridge domain's SIDs are installed for.
-	vrfs VRFIDs
 	// nextHop is the BGP next hop stamped on every RT2: this PE's reachable IPv6
 	// address (its loopback), NOT the locator base -- same rule as the L3VPN path.
 	nextHop string
@@ -88,16 +86,14 @@ type EVPNExporter struct {
 }
 
 // NewEVPNExporter wires an EVPN exporter (RT2 + RT3 per bridge domain, RT4 per
-// Ethernet Segment). vrfs resolves the VRF a binding names to its vrf_id,
-// which the identity of each bridge domain SID carries. nextHop is the advertising
+// Ethernet Segment). nextHop is the advertising
 // PE's reachable IPv6 address (its loopback); the caller resolves a bridge domain
 // to its binding and passes it to EnableBD.
-func NewEVPNExporter(evpn EVPNAdvertiser, sidOps SidOps, locators *locator.Manager, vrfs VRFIDs, nextHop string, logger *zap.Logger) *EVPNExporter {
+func NewEVPNExporter(evpn EVPNAdvertiser, sidOps SidOps, locators *locator.Manager, nextHop string, logger *zap.Logger) *EVPNExporter {
 	return &EVPNExporter{
 		evpn:     evpn,
 		sidOps:   sidOps,
 		locators: locators,
-		vrfs:     vrfs,
 		nextHop:  nextHop,
 		logger:   logger.Named("bgp.export.evpn"),
 		bds:      make(map[uint16]*bdState),
@@ -268,14 +264,18 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 	if st, ok := e.bds[bdID]; ok && bdAdvertiseUnchanged(st, b, bridgeIfindex) {
 		return nil
 	}
+	ref, err := bindingVRF(b)
+	if err != nil {
+		return err
+	}
 	// Replace any existing enablement so a re-enable updates cleanly.
 	e.disableBDLocked(bdID)
 
-	dt2uSID, err := e.installL2SID(b.VRFName, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2U)
+	dt2uSID, err := e.installL2SID(ref, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2U)
 	if err != nil {
 		return fmt.Errorf("vrf %q: install End.DT2U SID: %w", b.VRFName, err)
 	}
-	dt2mSID, err := e.installL2SID(b.VRFName, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2M)
+	dt2mSID, err := e.installL2SID(ref, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2M)
 	if err != nil {
 		// Roll the DT2U SID back so a half-enabled BD leaves no orphan. If the
 		// rollback delete itself fails, surface it: the DT2U SID is then stranded
@@ -454,12 +454,8 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 // installL2SID mints a function from locatorName and installs an L2 bridge-domain
 // endpoint SID for the given action (End.DT2U for RT2, End.DT2M for RT3) into
 // sid_function_map, owned by Vinbero and installed for the bridge domain of
-// vrf. On failure the function is returned to the pool. The caller holds e.mu.
-func (e *EVPNExporter) installL2SID(vrf, locatorName string, bdID uint16, bridgeIfindex uint32, action uint8) (netip.Addr, error) {
-	ref, err := vrfRef(e.vrfs, vrf)
-	if err != nil {
-		return netip.Addr{}, err
-	}
+// the VRF object ref. On failure the function is returned to the pool. The caller holds e.mu.
+func (e *EVPNExporter) installL2SID(ref sidhold.VRFRef, locatorName string, bdID uint16, bridgeIfindex uint32, action uint8) (netip.Addr, error) {
 	sid, _, err := e.locators.AllocateSID(locatorName, nil)
 	if err != nil {
 		return netip.Addr{}, err

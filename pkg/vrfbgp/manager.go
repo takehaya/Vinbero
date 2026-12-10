@@ -177,6 +177,14 @@ type FamilyPolicy struct {
 // Binding is one VRF's BGP route-target policy.
 type Binding struct {
 	VRFName string
+	// VRFID is the vrf_id of the VRF object VRFName names, set by Bind and
+	// Restore when they ensure that object; it is not saved with the
+	// binding (the VRF state holds it). The SIDs auto-advertise installs
+	// for the binding name the VRF by it (sidhold.VRFRef), so a VRF made
+	// again under the same name is another VRF. A VRF cannot be deleted
+	// while a binding names it, so the id stays right while the binding is
+	// held.
+	VRFID uint32
 	// RD is the route distinguisher this VRF advertises its local prefixes
 	// under (RFC 4364). It is empty for receive-only bindings; the auto
 	// advertise path (pkg/bgp/export) requires it to be non-empty before it
@@ -460,9 +468,11 @@ func (m *Manager) Bind(b Binding) error {
 		return err
 	}
 	// VRF identity is independent of the binding's lifetime.
-	if _, err := m.vrf.Ensure(b.VRFName); err != nil {
+	v, err := m.vrf.Ensure(b.VRFName)
+	if err != nil {
 		return err
 	}
+	b.VRFID = v.ID
 	// A caller that saves the binding (SaveWith) saves the VRF state before
 	// Bind, so this finds nothing to write. For a binding that is not saved
 	// (one the config file declares) an id that could not be saved stays

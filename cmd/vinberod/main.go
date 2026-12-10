@@ -306,7 +306,6 @@ func initBGPControlPlane(
 			bc.session,
 			vin.GetMapOperations(),
 			locatorMgr,
-			vrfBgpMgr.VRF(),
 			cfg.BGP.Global.NextHop,
 			lg,
 		)

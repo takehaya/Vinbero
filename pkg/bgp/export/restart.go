@@ -10,6 +10,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // sidInventory is what RetainSIDs reads from sid_function_map.
@@ -23,12 +24,14 @@ type sidInventory interface {
 // retainedSID is a service SID an earlier run's exporter installed: an
 // End.DT4 or End.DT6 of the VRF device ifindex, minted from locator for the
 // VRF named vrf. vrf is empty when no record names it (a state file written
-// before the records were kept): such a SID is never taken back.
+// before the records were kept): such a SID is never taken back. vrfID is
+// the recorded VRF object's id, 0 when the record predates it.
 type retainedSID struct {
 	locator string
 	action  uint8
 	ifindex uint32
 	vrf     string
+	vrfID   uint32
 	// auxIndex is the entry's aux index: a later write at the address,
 	// by this run, gets another one, so it tells the earlier run's entry
 	// from one written since.
@@ -135,7 +138,7 @@ func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFun
 		r.orphans[sid] = retainedSID{action: entry.Action, auxIndex: entry.AuxIndex}
 		return
 	}
-	rs.vrf = r.recordedVRF(sid, rs.action)
+	rs.vrf, rs.vrfID = r.recordedVRF(sid, rs.action)
 	if rs.vrf != "" && !r.vrfHoldsDevice(sid, rs) {
 		if r.removeNow(sid) {
 			return
@@ -145,16 +148,16 @@ func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFun
 	r.kept[sid] = rs
 }
 
-// recordedVRF returns the VRF the record of sid names, or "" when there is
-// no record for it with action.
-func (r *RetainedSIDs) recordedVRF(sid netip.Addr, action uint8) string {
+// recordedVRF returns the VRF the record of sid names and its vrf_id, or ""
+// when there is no record for it with action.
+func (r *RetainedSIDs) recordedVRF(sid netip.Addr, action uint8) (string, uint32) {
 	rec, ok := r.records.lookup(sid)
 	if !ok || rec.Action != action || rec.VRF == "" {
 		r.logger.Info("graceful restart: no record names the VRF of a service SID of the earlier run; no VRF takes it back, and it is removed at the sweep",
 			zap.String("sid", sid.String()))
-		return ""
+		return "", 0
 	}
-	return rec.VRF
+	return rec.VRF, rec.VRFID
 }
 
 // vrfHoldsDevice reports whether rs's recorded VRF still has the device its
@@ -249,26 +252,33 @@ func (r *RetainedSIDs) reserve(inv sidInventory, sid netip.Addr, entry *bpf.SidF
 	return retainedSID{locator: loc.Name, action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux), auxIndex: entry.AuxIndex}, nil
 }
 
-// adopt hands a kept SID minted for vrf, that decaps into ifindex with
+// adopt hands a kept SID minted for the VRF object vrf, that decaps into ifindex with
 // action, from locatorName, to the caller, which owns it from now on like
 // one it minted.
-func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uint8) (netip.Addr, bool) {
-	if r == nil || vrf == "" {
+func (r *RetainedSIDs) adopt(vrf sidhold.VRFRef, locatorName string, ifindex uint32, action uint8) (netip.Addr, bool) {
+	if r == nil || vrf.Name == "" {
 		return netip.Addr{}, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for sid, k := range r.kept {
-		if k.vrf == vrf && k.locator == locatorName && k.ifindex == ifindex && k.action == action {
+		if k.sameVRF(vrf) && k.locator == locatorName && k.ifindex == ifindex && k.action == action {
 			delete(r.kept, sid)
 			r.adopted[sid] = k
 			r.logger.Info("graceful restart: service SID of the earlier run kept",
-				zap.String("sid", sid.String()), zap.String("vrf", vrf),
+				zap.String("sid", sid.String()), zap.String("vrf", vrf.Name), zap.Uint32("vrf_id", vrf.ID),
 				zap.Uint32("vrf_ifindex", ifindex), zap.Uint8("action", action))
 			return sid, true
 		}
 	}
 	return netip.Addr{}, false
+}
+
+// sameVRF reports whether k was minted for the VRF object vrf. A record
+// that predates the vrf_id names the VRF by name only, as before; it is
+// written again with the id when the SID is taken back.
+func (k retainedSID) sameVRF(vrf sidhold.VRFRef) bool {
+	return k.vrf == vrf.Name && (k.vrfID == 0 || k.vrfID == vrf.ID)
 }
 
 // giveBack returns an adopted SID to the kept ones, for a rollback: the

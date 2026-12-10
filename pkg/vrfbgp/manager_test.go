@@ -666,3 +666,52 @@ func TestBind_KeepsEndpointBehavior(t *testing.T) {
 		t.Fatal("Bind accepted opaque endpoint behavior 0xFFFF")
 	}
 }
+
+// Bind and Restore set each binding's VRFID to its VRF object's vrf_id:
+// the same after an unbind and a bind again, another for a VRF made again
+// under the same name.
+func TestManager_BindingNamesItsVRFObject(t *testing.T) {
+	m := NewManager()
+	b := Binding{VRFName: "vrf-a", ExportRTs: []string{"65000:100"}, DefaultLocator: "LOC1"}
+	boundID := func() uint32 {
+		t.Helper()
+		got, ok := m.Get("vrf-a")
+		v, vok := m.VRF().Get("vrf-a")
+		if !ok || !vok || got.VRFID == 0 || got.VRFID != v.ID {
+			t.Fatalf("binding %+v (bound %v), VRF object %+v (exists %v)", got, ok, v, vok)
+		}
+		return got.VRFID
+	}
+	if err := m.Bind(b); err != nil {
+		t.Fatal(err)
+	}
+	first := boundID()
+	if err := m.Unbind("vrf-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Bind(b); err != nil {
+		t.Fatal(err)
+	}
+	if again := boundID(); again != first {
+		t.Errorf("vrf_id %d after binding again, want %d", again, first)
+	}
+	if err := m.Unbind("vrf-a"); err != nil {
+		t.Fatal(err)
+	}
+	m.VRF().Delete("vrf-a")
+	if err := m.Bind(b); err != nil {
+		t.Fatal(err)
+	}
+	if made := boundID(); made == first {
+		t.Errorf("a VRF made again kept vrf_id %d", first)
+	}
+
+	restored := NewManager()
+	if err := restored.Restore([]Binding{b.Normalize()}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := restored.Get("vrf-a")
+	if v, _ := restored.VRF().Get("vrf-a"); got.VRFID == 0 || got.VRFID != v.ID {
+		t.Errorf("restored binding %+v, VRF object %+v", got, v)
+	}
+}

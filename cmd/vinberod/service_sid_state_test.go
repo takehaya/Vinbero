@@ -12,8 +12,9 @@ import (
 	"github.com/takehaya/vinbero/pkg/netresource"
 )
 
-// The records go through the state file and back; one that does not parse
-// is skipped, so no VRF takes its SID back.
+// The records go through the state file and back, with the vrf_id when one
+// is recorded; one that does not parse is skipped, so no VRF takes its SID
+// back.
 func TestServiceSIDStateStore(t *testing.T) {
 	res, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
 	if err != nil {
@@ -21,7 +22,7 @@ func TestServiceSIDStateStore(t *testing.T) {
 	}
 	s := serviceSIDStateStore{res: res, logger: zap.NewNop()}
 	want := []export.ServiceSIDRecord{
-		{SID: netip.MustParseAddr("fd00:1:1:10::"), VRF: "vrf-a", Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4)},
+		{SID: netip.MustParseAddr("fd00:1:1:10::"), VRF: "vrf-a", VRFID: 3, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4)},
 		{SID: netip.MustParseAddr("fd00:1:1:11::"), VRF: "vrf-a", Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6)},
 	}
 	if err := s.SaveServiceSIDRecords(want); err != nil {
