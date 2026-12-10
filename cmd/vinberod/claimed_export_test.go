@@ -14,6 +14,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -117,7 +118,7 @@ func (r *routeLog) prefixes() []string {
 
 type noSIDOps struct{}
 
-func (noSIDOps) CreateSidFunction(string, *bpf.SidFunctionEntry, *bpf.SidAuxEntry, bpf.OwnerTag) error {
+func (noSIDOps) CreateSidFunctionAs(string, *bpf.SidFunctionEntry, *bpf.SidAuxEntry, bpf.OwnerTag, sidhold.Identity) error {
 	return errors.New("a claimed-behavior VRF mints no SID")
 }
 func (noSIDOps) DeleteSidFunction(string, bpf.OwnerTag) error { return nil }

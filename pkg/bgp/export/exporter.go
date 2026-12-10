@@ -30,6 +30,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -41,11 +42,19 @@ const (
 	endpointActionDT6 = uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6)
 )
 
+// bindingVRF names the VRF object b is for: b.VRFID, which the binding
+// registry sets when it ensures the object, and b.VRFSaved
+// (vrfbgp.Manager.StampSaved). A binding not stamped as on disk makes its
+// SIDs' identity sidhold.Unknown.
+func bindingVRF(b vrfbgp.Binding) sidhold.VRFRef {
+	return sidhold.VRFRef{Name: b.VRFName, ID: b.VRFID, Saved: b.VRFSaved}
+}
+
 // SidOps is the subset of bpf.MapOperations the exporter needs to install
 // and remove the per-VRF Endpoint SID. Narrowing it to an interface keeps
 // the exporter unit-testable without a live BPF collection.
 type SidOps interface {
-	CreateSidFunction(triggerPrefix string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error
+	CreateSidFunctionAs(triggerPrefix string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error
 	DeleteSidFunction(triggerPrefix string, requester bpf.OwnerTag) error
 }
 
@@ -424,11 +433,12 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		return table, nil
 	}
 
-	v4SID, err := e.installEndpointSID(b.VRFName, b.DefaultLocator, ifindex, endpointActionDT4)
+	ref := bindingVRF(b)
+	v4SID, err := e.installEndpointSID(ref, b.DefaultLocator, ifindex, endpointActionDT4)
 	if err != nil {
 		return 0, fmt.Errorf("vrf %q: install End.DT4 SID: %w", b.VRFName, err)
 	}
-	v6SID, err := e.installEndpointSID(b.VRFName, b.DefaultLocator, ifindex, endpointActionDT6)
+	v6SID, err := e.installEndpointSID(ref, b.DefaultLocator, ifindex, endpointActionDT6)
 	if err != nil {
 		// Roll the End.DT4 SID back so a half-enabled VRF leaves no orphan. One
 		// the earlier run installed goes back to the retained SIDs instead
@@ -605,7 +615,9 @@ func (e *Exporter) vrfAdvertiseUnchanged(b vrfbgp.Binding) bool {
 	if !ok {
 		return false
 	}
-	if st.binding.RD != b.RD ||
+	// The SIDs name the VRF object (VRFID). VRFSaved is not compared: a SID
+	// installed as Unknown stays so until the binding changes.
+	if st.binding.RD != b.RD || st.binding.VRFID != b.VRFID ||
 		(b.EndpointBehavior == 0 && st.binding.DefaultLocator != b.DefaultLocator) ||
 		st.binding.MaxPrefixes != b.MaxPrefixes ||
 		st.binding.EndpointBehavior != b.EndpointBehavior ||
@@ -871,11 +883,11 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 // installs it into sid_function_map as an l3vrf endpoint owned by Vinbero
 // (OwnerBuiltin). On any failure the function is returned to the pool so a
 // failed install leaks nothing. Under a graceful restart the SID the earlier
-// run installed for the same VRF, device and behavior is taken back instead
-// (RetainedSIDs); it is in the map already. A minted SID is recorded with
-// vrf (ServiceSIDRecords). The caller holds e.mu.
-func (e *Exporter) installEndpointSID(vrf, locatorName string, ifindex uint32, action uint8) (netip.Addr, error) {
-	if sid, ok := e.retained.adopt(vrf, locatorName, ifindex, action); ok {
+// run installed for the same VRF name, device and behavior is taken back
+// instead (RetainedSIDs); it is in the map already. A minted SID is recorded
+// with the VRF's name (ServiceSIDRecords). The caller holds e.mu.
+func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, ifindex uint32, action uint8) (netip.Addr, error) {
+	if sid, ok := e.retained.adopt(ref.Name, locatorName, ifindex, action); ok {
 		return sid, nil
 	}
 	sid, _, err := e.locators.AllocateSID(locatorName, nil)
@@ -884,11 +896,11 @@ func (e *Exporter) installEndpointSID(vrf, locatorName string, ifindex uint32, a
 	}
 	entry := &bpf.SidFunctionEntry{Action: action}
 	aux := bpf.NewSidAuxL3Vrf(ifindex)
-	if err := e.sidOps.CreateSidFunction(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin); err != nil {
+	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, sidhold.VRF(ref, action)); err != nil {
 		e.locators.ReleaseSID(sid)
 		return netip.Addr{}, err
 	}
-	e.records.put(sid, vrf, action)
+	e.records.put(sid, ref.Name, action)
 	return sid, nil
 }
 

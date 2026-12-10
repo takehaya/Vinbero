@@ -127,6 +127,12 @@ func TestRestore_KeepsBindingsAsSaved(t *testing.T) {
 	}
 	for _, want := range []Binding{legacy, fams, empty, bare, claimed} {
 		got, ok := m.Get(want.VRFName)
+		// Restore names the VRF object it ensured (VRFID); the rest is as
+		// saved.
+		if v, _ := m.VRF().Get(want.VRFName); got.VRFID == 0 || got.VRFID != v.ID {
+			t.Errorf("%s restored with vrf_id %d, VRF object %+v", want.VRFName, got.VRFID, v)
+		}
+		got.VRFID = 0
 		if !ok || !reflect.DeepEqual(got, want) {
 			t.Errorf("%s restored as %+v, want %+v", want.VRFName, got, want)
 		}

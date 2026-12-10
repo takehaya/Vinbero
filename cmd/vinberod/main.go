@@ -453,14 +453,16 @@ func buildDaemonCplaneManager(
 		SIDFunctions:  vin.GetMapOperations(),
 		EndtVRFGrants: vin.GetMapOperations(),
 		// A plugin-dispatched End.DT4/DT6/DT46 decaps into the VRF's kernel
-		// device, so the grant records that device's ifindex. A VRF with only
+		// device, so the grant records that device's ifindex; the SID's
+		// identity records the vrf_id of the same VRF object, or is Unknown
+		// while that id is not on disk. A VRF with only
 		// ingress ACs and no L3 device cannot be a decap target; resolving
 		// fails and the declaration is retried or refused, the same as a
 		// locator that is not registered yet.
-		ResolveVRF: func(vrfName string) (uint32, error) {
+		ResolveVRF: func(vrfName string) (cplane.DecapVRF, error) {
 			v, ok := vrfBgpMgr.VRF().Get(vrfName)
 			if !ok || v.Device == nil || v.Device.Ifindex == 0 {
-				return 0, fmt.Errorf("vrf %q has no L3 device ifindex", vrfName)
+				return cplane.DecapVRF{}, fmt.Errorf("vrf %q has no L3 device ifindex", vrfName)
 			}
 			// The manager can be momentarily ahead of the kernel: a VrfDelete
 			// whose netlink teardown succeeded but whose state persist failed
@@ -473,13 +475,13 @@ func buildDaemonCplaneManager(
 			// number.
 			kernelIdx, err := vrf.ResolveByName(vrfName)
 			if err != nil {
-				return 0, fmt.Errorf("vrf %q: kernel device lookup: %w", vrfName, err)
+				return cplane.DecapVRF{}, fmt.Errorf("vrf %q: kernel device lookup: %w", vrfName, err)
 			}
 			if kernelIdx != v.Device.Ifindex {
-				return 0, fmt.Errorf("vrf %q: kernel ifindex %d does not match managed ifindex %d",
+				return cplane.DecapVRF{}, fmt.Errorf("vrf %q: kernel ifindex %d does not match managed ifindex %d",
 					vrfName, kernelIdx, v.Device.Ifindex)
 			}
-			return v.Device.Ifindex, nil
+			return cplane.DecapVRF{Ifindex: v.Device.Ifindex, ID: v.ID, Saved: vrfBgpMgr.VRF().Saved(v.ID)}, nil
 		},
 		EncapSource: bc.applier.EncapSourceAddr,
 		// A VRF binding may name a plugin's endpoint behavior; auto-advertise
@@ -969,7 +971,7 @@ func startBGPRuntime(
 	}
 	stopAutoAdvertise, err := startPluginsAutoAdvertiseThenPeers(ctx, cplaneMgr, autoAdvertise,
 		cfg.Setting.GracefulRestart.Enabled, autoAdvertiseReplayBound,
-		func() error { return addBGPPeers(ctx, bc.session, peers) }, lg)
+		func() error { return addBGPPeersThenListen(ctx, bc.session, peers) }, lg)
 	if stopAutoAdvertise != nil {
 		cleanups = append(cleanups, stopAutoAdvertise)
 	}
@@ -1209,12 +1211,13 @@ func exporterShutdown(e exporterStopper, gracefulRestart bool) func() {
 }
 
 // startBGPSpeaker brings up the in-process BGP speaker, without neighbors
-// (addBGPPeers).
+// and without its listener (addBGPPeersThenListen).
 func startBGPSpeaker(ctx context.Context, session bgp.Session, cfg config.BGPConfig) error {
 	return session.Start(ctx, bgp.GlobalConfig{
 		LocalASN:       cfg.Global.LocalASN,
 		RouterID:       cfg.Global.RouterID,
 		ListenPort:     cfg.Global.ListenPort,
+		DeferListen:    true,
 		OpaqueFamilies: opaqueFamilySpecs(cfg.Global.OpaqueFamilies),
 	})
 }
@@ -1287,16 +1290,32 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 	return peers, nil
 }
 
-// addBGPPeers registers every neighbor with the started speaker. Peer FSMs
-// run asynchronously; this returns once they are configured, not once they
+// peerListener is the part of the speaker addBGPPeersThenListen drives.
+// *gobgp.Session satisfies it.
+type peerListener interface {
+	AddPeer(ctx context.Context, p bgp.PeerConfig) error
+	StartListening(ctx context.Context) error
+}
+
+// addBGPPeersThenListen registers every neighbor with the started speaker,
+// and only then opens its listen port, which startBGPSpeaker left closed.
+// A neighbor that connects earlier is refused by the kernel and tries again
+// on its connect retry timer. An open port would accept the connection of a
+// neighbor not added yet and close it, and some speakers (FRR among them)
+// wait about 30 seconds before they connect again after that. Under
+// graceful restart that can outlast the wait for their routes
+// (settings.graceful_restart.restart_time_sec): this node then removes the
+// forwarding state the earlier run learned from them just before they send
+// it again, and traffic to those routes stops until it is back. Peer FSMs run
+// asynchronously; this returns once they are configured, not once they
 // reach ESTABLISHED.
-func addBGPPeers(ctx context.Context, session bgp.Session, peers []bgp.PeerConfig) error {
+func addBGPPeersThenListen(ctx context.Context, session peerListener, peers []bgp.PeerConfig) error {
 	for _, p := range peers {
 		if err := session.AddPeer(ctx, p); err != nil {
 			return err
 		}
 	}
-	return nil
+	return session.StartListening(ctx)
 }
 
 // bringUpDataPlane programs the ingress classification, then attaches the

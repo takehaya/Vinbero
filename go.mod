@@ -49,11 +49,18 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect
 )
 
-// gobgp fork carries the draft-mpmz-bess-mup-safi-01 T1ST framing patch.
-// Some peers only accept draft-01 framing (source-less T1ST routes must
-// omit the trailing SourceAddressLength octet; -03 framing is still
-// accepted on decode, and a received -03 route is sent on unchanged). The
-// tag tracks the fork's mup-t1st-source-optional-v4.11.0 branch on top of
-// the upstream v4.11.0 release. If the patch lands in upstream gobgp the
-// replace directive can be dropped.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.0.20261208074739-b97290ca9708
+// gobgp fork carries, on top of the upstream v4.11.0 release:
+//   - the draft-mpmz-bess-mup-safi-01 T1ST framing patch. Some peers only
+//     accept draft-01 framing (source-less T1ST routes must omit the
+//     trailing SourceAddressLength octet; -03 framing is still accepted on
+//     decode, and a received -03 route is sent on unchanged);
+//   - FSM fixes taken from upstream master and the OpenConfirm hold timer
+//     fix;
+//   - the plugin-defined opaque family and route-key framing hook;
+//   - BgpServer.StartListening, which opens the BGP listeners after the
+//     neighbors are configured, so vinberod can refuse connections until
+//     its neighbors are added.
+// The pseudo-version pins the head of the fork's feat/deferred-listen-v4.11.0
+// branch. If these land in upstream gobgp the replace directive can be
+// dropped.
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.0.20261210053121-aa72dd2cea08

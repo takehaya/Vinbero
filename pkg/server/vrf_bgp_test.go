@@ -12,6 +12,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/cplane"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
@@ -1715,4 +1716,149 @@ func TestVrfBgpServer_RequestsVpnReplayWhenImportsShrink(t *testing.T) {
 		unbind(t, s, "vrf-a", "vrf-b", "missing")
 		wantReplays(t, "batch unbind", *got, v4, v4)
 	})
+}
+
+// vrfStateRecorder is a vrf.StateStore that keeps the last state written,
+// or fails every write while err is set.
+type vrfStateRecorder struct {
+	last vrf.State
+	err  error
+}
+
+func (r *vrfStateRecorder) StageVRFState(st vrf.State) func() error {
+	if r.err != nil {
+		return func() error { return r.err }
+	}
+	r.last = st
+	return func() error { return nil }
+}
+func (r *vrfStateRecorder) Synced() func() error { return func() error { return nil } }
+
+func (r *vrfStateRecorder) savedID(name string) (uint32, bool) {
+	for _, v := range r.last.VRFs {
+		if v.Name == name {
+			return v.ID, true
+		}
+	}
+	return 0, false
+}
+
+// idCheckingExporter checks, at AddVRF, that the binding names the VRF
+// object by its vrf_id, and that VRFSaved says whether the id is on disk.
+type idCheckingExporter struct {
+	fakeVrfExporter
+	t     *testing.T
+	mgr   *vrfbgp.Manager
+	saved *vrfStateRecorder
+	ids   []uint32
+}
+
+func (e *idCheckingExporter) AddVRF(b vrfbgp.Binding) error {
+	v, ok := e.mgr.VRF().Get(b.VRFName)
+	if !ok || v.ID == 0 || b.VRFID != v.ID {
+		e.t.Errorf("AddVRF(%q) with vrf_id %d; the VRF object is %+v (exists %v)", b.VRFName, b.VRFID, v, ok)
+	}
+	if id, ok := e.saved.savedID(b.VRFName); b.VRFSaved != (ok && id == b.VRFID) {
+		e.t.Errorf("AddVRF(%q): VRFSaved %v, on disk: vrf_id %d (%v)", b.VRFName, b.VRFSaved, id, ok)
+	}
+	e.ids = append(e.ids, b.VRFID)
+	return e.fakeVrfExporter.AddVRF(b)
+}
+
+// The first bind of a VRF that has no VRF object yet makes and saves the
+// object before the exporter installs the binding's SIDs, which name it by
+// its vrf_id; binding again keeps the id; a VRF made again under the same
+// name gets another.
+func TestVrfBgpBind_ExporterGetsTheSavedVRFObject(t *testing.T) {
+	mgr := vrfbgp.NewManager()
+	saved := &vrfStateRecorder{}
+	mgr.VRF().SetStore(saved)
+	exp := &idCheckingExporter{t: t, mgr: mgr, saved: saved}
+	s := NewVrfBgpServer(mgr, exp, nil, nil, nil, nil)
+	bind := func() {
+		t.Helper()
+		resp, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
+			Bindings: []*v1.VrfBgpBinding{
+				{VrfName: "fresh", Rd: "65100:200", ExportRts: []string{"65000:200"}, DefaultLocator: "LOC1", Redistribute: []string{"static"}},
+			},
+		}))
+		if err != nil || len(resp.Msg.Bound) != 1 {
+			t.Fatalf("VrfBgpBind: %v %+v", err, resp)
+		}
+	}
+	unbind := func() {
+		t.Helper()
+		if _, err := s.VrfBgpUnbind(context.Background(), connect.NewRequest(&v1.VrfBgpUnbindRequest{VrfNames: []string{"fresh"}})); err != nil {
+			t.Fatalf("VrfBgpUnbind: %v", err)
+		}
+	}
+	bind()
+	unbind()
+	bind()
+	unbind()
+	mgr.VRF().Delete("fresh")
+	bind()
+	if len(exp.ids) != 3 || exp.ids[0] != exp.ids[1] || exp.ids[2] == exp.ids[0] {
+		t.Errorf("vrf_ids at AddVRF = %v, want the same id twice, then another", exp.ids)
+	}
+}
+
+// A VRF state that cannot be written does not fail the change of a binding
+// the config declares (which writes no binding): the exporter installs the
+// SIDs for an id that is not on disk (VRFSaved false, so their identity is
+// Unknown).
+func TestVrfBgpBind_UnsavedVRFIsNotRefused(t *testing.T) {
+	mgr := vrfbgp.NewManager()
+	saved := &vrfStateRecorder{err: errors.New("disk full")}
+	mgr.VRF().SetStore(saved)
+	mgr.SetConfigDeclared([]string{"fresh"})
+	exp := &idCheckingExporter{t: t, mgr: mgr, saved: saved}
+	s := NewVrfBgpServer(mgr, exp, nil, nil, nil, nil)
+	resp, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
+		Bindings: []*v1.VrfBgpBinding{
+			{VrfName: "fresh", Rd: "65100:200", ExportRts: []string{"65000:200"}, DefaultLocator: "LOC1", Redistribute: []string{"static"}},
+		},
+	}))
+	if err != nil || len(resp.Msg.Bound) != 1 {
+		t.Fatalf("VrfBgpBind with an unwritable VRF state: %v %+v", err, resp)
+	}
+	if b := exp.enabled["fresh"]; b.VRFID == 0 || b.VRFSaved {
+		t.Errorf("exporter got %+v, want the object's id, not saved", b)
+	}
+}
+
+// A binding named "global" (the global VRF, vrf_id 0) gets the same identity
+// when the runtime bind hands it to the exporter, from Get and List, and from
+// the binding registry after a restart: one function stamps VRFSaved.
+func TestVrfBgpBind_GlobalBindingKeepsItsIdentity(t *testing.T) {
+	mgr := vrfbgp.NewManager()
+	mgr.VRF().SetStore(&vrfStateRecorder{})
+	exp := &fakeVrfExporter{}
+	s := NewVrfBgpServer(mgr, exp, nil, nil, nil, nil)
+	resp, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
+		Bindings: []*v1.VrfBgpBinding{
+			{VrfName: "global", Rd: "65100:1", ExportRts: []string{"65000:1"}, DefaultLocator: "LOC1", Redistribute: []string{"static"}},
+		},
+	}))
+	if err != nil || len(resp.Msg.Bound) != 1 {
+		t.Fatalf("VrfBgpBind global: %v %+v", err, resp)
+	}
+	identity := func(b vrfbgp.Binding) sidhold.Identity {
+		return sidhold.VRF(sidhold.VRFRef{Name: b.VRFName, ID: b.VRFID, Saved: b.VRFSaved}, 8)
+	}
+	want := sidhold.VRF(sidhold.VRFRef{Name: "global", ID: 0, Saved: true}, 8)
+	got, _ := mgr.Get("global")
+	if id := identity(exp.enabled["global"]); id != want {
+		t.Errorf("exporter got %q, want %q", id, want)
+	}
+	if id, l := identity(got), mgr.List(); id != want || len(l) != 1 || identity(l[0]) != want {
+		t.Errorf("Get %q, List %+v, want %q", id, l, want)
+	}
+	restarted := vrfbgp.NewManager()
+	if err := restarted.Restore(mgr.List()); err != nil {
+		t.Fatal(err)
+	}
+	if l := restarted.List(); len(l) != 1 || identity(l[0]) != want {
+		t.Errorf("after a restart: %+v, want %q", l, want)
+	}
 }

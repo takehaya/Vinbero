@@ -86,10 +86,10 @@ func (f *updateFixture) start() {
 	f.maps.grants = f.grants
 	resolve := func(name string) (uint32, error) { return f.resolve(name) }
 	if f.store == nil {
-		f.set = NewLocalSIDSet(&fakeAllocator{}, f.maps, f.grants, resolve)
+		f.set = NewLocalSIDSet(&fakeAllocator{}, f.maps, f.grants, byIfindex(resolve))
 	} else {
 		f.store = reopenInventory(f.t, f.store)
-		f.set = NewLocalSIDSet(inventoryAllocator(f.t), f.maps, f.grants, resolve)
+		f.set = NewLocalSIDSet(inventoryAllocator(f.t), f.maps, f.grants, byIfindex(resolve))
 		if err := f.set.enablePersistence(f.store); err != nil {
 			f.t.Fatal(err)
 		}

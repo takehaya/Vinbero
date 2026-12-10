@@ -177,6 +177,17 @@ type FamilyPolicy struct {
 // Binding is one VRF's BGP route-target policy.
 type Binding struct {
 	VRFName string
+	// VRFID is the vrf_id of the VRF object VRFName names, set by Bind and
+	// Restore when they ensure that object; it is not saved with the
+	// binding (the VRF state holds it). The SIDs auto-advertise installs
+	// for the binding name the VRF by it (sidhold.VRFRef), so a VRF made
+	// again under the same name is another VRF. A VRF cannot be deleted
+	// while a binding names it, so the id stays right while the binding is
+	// held. VRFSaved says the id was on disk when the binding was handed out;
+	// a SID installed for an unsaved id is sidhold.Unknown. Only StampSaved
+	// sets it.
+	VRFID    uint32
+	VRFSaved bool
 	// RD is the route distinguisher this VRF advertises its local prefixes
 	// under (RFC 4364). It is empty for receive-only bindings; the auto
 	// advertise path (pkg/bgp/export) requires it to be non-empty before it
@@ -460,9 +471,11 @@ func (m *Manager) Bind(b Binding) error {
 		return err
 	}
 	// VRF identity is independent of the binding's lifetime.
-	if _, err := m.vrf.Ensure(b.VRFName); err != nil {
+	v, err := m.vrf.Ensure(b.VRFName)
+	if err != nil {
 		return err
 	}
+	b.VRFID = v.ID
 	// A caller that saves the binding (SaveWith) saves the VRF state before
 	// Bind, so this finds nothing to write. For a binding that is not saved
 	// (one the config file declares) an id that could not be saved stays
@@ -542,7 +555,18 @@ func (m *Manager) Get(vrfName string) (Binding, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	b, ok := m.bindings[vrfName]
-	return b, ok
+	return m.StampSaved(b), ok
+}
+
+// StampSaved returns b with VRFSaved set to vrf.Manager.Saved(b.VRFID), the
+// VRF state on disk now. It is the one place VRFSaved is set
+// (TestVRFSavedHasOneStampingSite), every accessor handing a binding out
+// calls it, and Saved alone decides about any id, the global VRF's 0
+// included. It takes the VRF manager's read lock, which
+// may nest under m.mu, as elsewhere.
+func (m *Manager) StampSaved(b Binding) Binding {
+	b.VRFSaved = m.vrf.Saved(b.VRFID)
+	return b
 }
 
 // BindingByRD returns the binding whose RD matches rd, used by the MUP
@@ -572,7 +596,7 @@ func (m *Manager) findUnique(pred func(Binding) bool) (Binding, bool) {
 	if n != 1 {
 		return Binding{}, false
 	}
-	return found, true
+	return m.StampSaved(found), true
 }
 
 // List returns a snapshot of every binding.
@@ -581,7 +605,7 @@ func (m *Manager) List() []Binding {
 	defer m.mu.RUnlock()
 	out := make([]Binding, 0, len(m.bindings))
 	for _, b := range m.bindings {
-		out = append(out, b)
+		out = append(out, m.StampSaved(b))
 	}
 	return out
 }

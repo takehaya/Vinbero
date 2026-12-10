@@ -45,7 +45,7 @@ func TestCDplaneMalformedConfigPreservesRunningInstance(t *testing.T) {
 			m, err := NewManager(ManagerConfig{AllowNative: true,
 				Source: src, Claims: claims, Headend: headend, Advertiser: adv,
 				Locators: alloc, SIDFunctions: sids, EndtVRFGrants: grants,
-				ResolveVRF:  func(string) (uint32, error) { return 7, nil },
+				ResolveVRF:  byIfindex(func(string) (uint32, error) { return 7, nil }),
 				EncapSource: testEncapSource, LocatorInfo: testLocators(), VRFBindings: testBindings()})
 			if err != nil {
 				t.Fatal(err)
