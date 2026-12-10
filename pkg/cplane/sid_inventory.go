@@ -186,9 +186,11 @@ func (r *sidRecord) check(version int) error {
 	return nil
 }
 
-// save writes records as version 1 when none is draining -- generations are
-// dropped then, since each name has one record and generation 0's key is
-// unambiguous -- and as version 2 otherwise.
+// save writes records as version 2 while any of them drains or is past
+// generation 0, and as version 1 otherwise. A name's generation is kept as
+// long as the name has a record: dropping it would let a later handover
+// install a second SID under an identity (sidhold.Plugin) an earlier
+// generation of the name already had.
 func (s *sidInventoryStore) save(records []sidRecord) error {
 	if records == nil {
 		records = []sidRecord{}
@@ -200,13 +202,8 @@ func (s *sidInventoryStore) save(records []sidRecord) error {
 			return fmt.Errorf("local SID inventory has invalid owner %q", records[i].Owner)
 		}
 		records[i].Plugin = owner.Bundle
-		if records[i].Draining {
+		if records[i].Draining || records[i].Generation != 0 {
 			version = sidInventoryDrainVersion
-		}
-	}
-	if version == sidInventoryVersion {
-		for i := range records {
-			records[i].Generation = 0
 		}
 	}
 	sort.Slice(records, func(i, j int) bool {

@@ -21,7 +21,7 @@ func (p *PluginOps) markRoutesReplayed() {
 // (localsid_drain.go): a SID no route names any more is retired and, after
 // the grace, removed; one still named at its deadline stops being owned, and
 // the owner's routes are re-resolved so the ones naming it are withdrawn. A
-// retired instance does nothing.
+// retired instance only retries removals already started.
 func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 	if p.localSIDs == nil || !p.localSIDs.HoldsDraining(p.owner) {
 		return nil
@@ -31,8 +31,10 @@ func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 	retired := p.retired
 	p.mu.Unlock()
 	if retired {
+		// Unregistering removed the drains; one whose removal failed part
+		// way is retried until the unregister is.
 		p.applyMu.Unlock()
-		return nil
+		return p.localSIDs.RetryRemovals(p.owner, now)
 	}
 	named := p.routeSIDs()
 	reresolve, err := p.localSIDs.drainStep(p.owner, now, func(sid netip.Addr) bool {

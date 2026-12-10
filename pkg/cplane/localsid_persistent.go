@@ -248,10 +248,11 @@ func (l *LocalSIDSet) applyPersistent(owner bpf.OwnerTag, byName map[string]Loca
 		if err := l.removePersistent(owner, got); err != nil {
 			return nil, res, err
 		}
-		// The name is no longer declared: a drain it held may go.
-		l.settleName(owner, got.Name)
 		res.Pruned++
 	}
+	// A drain held for a name no longer declared may go, whether or not the
+	// name still had a current record (a restart after its removal).
+	l.settleUndeclared(owner, byName)
 	sort.Strings(names)
 	out := make([]AllocatedSID, 0, len(names))
 	for _, name := range names {

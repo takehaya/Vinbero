@@ -333,13 +333,23 @@ func (l *LocalSIDSet) setInstalled(owner bpf.OwnerTag, installed AllocatedSID) {
 	}
 }
 
-// settleName settles the held drains of a name no longer declared.
-func (l *LocalSIDSet) settleName(owner bpf.OwnerTag, name string) {
+// settleUndeclared settles the held drains of every name declared is
+// without: nothing will install for that name.
+func (l *LocalSIDSet) settleUndeclared(owner bpf.OwnerTag, declared map[string]LocalSID) {
 	l.mu.Lock()
-	settled := l.settleNameLocked(owner, name, l.now())
+	now := l.now()
+	settled, names := false, make(map[string]bool)
+	for _, got := range l.draining[owner] {
+		if _, ok := declared[got.Name]; !ok {
+			names[got.Name] = true
+		}
+	}
+	for name := range names {
+		settled = l.settleNameLocked(owner, name, now) || settled
+	}
 	l.mu.Unlock()
 	if settled {
-		l.saveSettled(owner, name)
+		l.saveSettled(owner, "")
 	}
 }
 
@@ -477,11 +487,17 @@ func (l *LocalSIDSet) MarkRoutesReplayed(owner bpf.OwnerTag) {
 // SID no longer owned is still named: the caller re-resolves the owner's
 // routes, which drops those naming it.
 func (l *LocalSIDSet) drainStep(owner bpf.OwnerTag, now time.Time, named func(netip.Addr) bool) (bool, error) {
-	l.opMu.Lock()
-	defer l.opMu.Unlock()
 	l.mu.Lock()
 	replayed := !l.awaitReplay[owner]
 	l.mu.Unlock()
+	return l.drainStepAs(owner, now, named, replayed)
+}
+
+// drainStepAs is drainStep with replayed given: whether an empty route set
+// from named means that no route names a SID.
+func (l *LocalSIDSet) drainStepAs(owner bpf.OwnerTag, now time.Time, named func(netip.Addr) bool, replayed bool) (bool, error) {
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
 	reresolve := false
 	var errs []error
 	for _, got := range l.drainsOf(owner) {
@@ -573,11 +589,31 @@ func (l *LocalSIDSet) DrainingOwners() []bpf.OwnerTag {
 
 // DrainWithoutRoutes advances the draining SIDs of an owner no running
 // plugin holds -- one whose plugin was not restored -- so their deadline
-// still ends them; nothing in this run originates routes for it. A held SID
-// stays held: its name has no installed SID.
+// still ends them. The empty route set it passes is never taken to mean
+// that no route names a SID (a plugin may be starting meanwhile), so only
+// the deadline retires one. A held SID stays held: its name has no
+// installed SID.
 func (l *LocalSIDSet) DrainWithoutRoutes(owner bpf.OwnerTag, now time.Time) error {
-	_, err := l.drainStep(owner, now, func(netip.Addr) bool { return false })
+	_, err := l.drainStepAs(owner, now, func(netip.Addr) bool { return false }, false)
 	return err
+}
+
+// RetryRemovals retries the removal of owner's drains already removing,
+// and advances nothing else: for a plugin being unregistered whose removal
+// failed part way.
+func (l *LocalSIDSet) RetryRemovals(owner bpf.OwnerTag, now time.Time) error {
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
+	var errs []error
+	for _, got := range l.drainsOf(owner) {
+		if got.drain.phase != drainRemoving {
+			continue
+		}
+		if _, err := l.stepDrain(owner, got, drainEvent{kind: evTick, now: now}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // pruneDraining removes the draining SIDs of owner that keep rejects (a

@@ -234,7 +234,9 @@ func TestHandoverDrainsAndRemoves(t *testing.T) {
 	if _, bound := f.allocator().BindingOf(before.SID); bound {
 		t.Fatal("old address still reserved")
 	}
-	if inv := f.records(); inv.Version != sidInventoryVersion || len(inv.Records) != 1 || inv.Records[0].SID != after.SID {
+	// Version 2 stays while the name is past generation 0.
+	if inv := f.records(); inv.Version != sidInventoryDrainVersion || len(inv.Records) != 1 || inv.Records[0].SID != after.SID ||
+		inv.Records[0].Generation != 1 || inv.Records[0].Draining {
 		t.Fatalf("inventory %+v", inv)
 	}
 	f.restart()
@@ -773,7 +775,7 @@ func TestHandoverRemovalFailureRetries(t *testing.T) {
 	if _, bound := f.allocator().BindingOf(before.SID); bound || f.set.HoldsDraining(ownerA) {
 		t.Fatal("retry did not finish the removal")
 	}
-	if inv := f.records(); inv.Version != sidInventoryVersion || len(inv.Records) != 1 {
+	if inv := f.records(); inv.Version != sidInventoryDrainVersion || len(inv.Records) != 1 || inv.Records[0].Draining {
 		t.Fatalf("inventory %+v", inv)
 	}
 }
@@ -1111,5 +1113,136 @@ func TestHandoverInstallsUnderItsGeneration(t *testing.T) {
 	f.maps.mu.Unlock()
 	if old != sidhold.Plugin(string(ownerA), "self", ref, 0) || cur != sidhold.Plugin(string(ownerA), "self", ref, 1) || old == cur {
 		t.Fatalf("identities %q and %q", old, cur)
+	}
+}
+
+// A name keeps its generation after its drains are gone: the inventory stays
+// version 2 while any record is past generation 0, so a restart cannot hand
+// a later SID of the name an identity an earlier one already had.
+func TestHandoverGenerationOutlivesTheDrain(t *testing.T) {
+	f := newHandoverFixture(t)
+	first := f.apply([]LocalSID{selfDecl("main", 33, 0)})[0]
+	second := f.apply([]LocalSID{selfDecl("second", 33, 0)})[0]
+	f.step()
+	f.clock = f.clock.Add(drainGrace)
+	f.step()
+	if f.set.HoldsDraining(ownerA) {
+		t.Fatal("drain not removed")
+	}
+	if inv := f.records(); inv.Version != sidInventoryDrainVersion || len(inv.Records) != 1 || inv.Records[0].Generation != 1 {
+		t.Fatalf("inventory %+v, want version 2 keeping generation 1", inv)
+	}
+	f.restart()
+	f.apply([]LocalSID{selfDecl("second", 33, 0)})
+	third := f.apply([]LocalSID{selfDecl("main", 33, 0)})[0]
+	f.maps.mu.Lock()
+	ids := []sidhold.Identity{f.maps.ids[first.dispatchPrefix()], f.maps.ids[second.dispatchPrefix()], f.maps.ids[third.dispatchPrefix()]}
+	f.maps.mu.Unlock()
+	if third.generation != 2 || ids[2] != sidhold.Plugin(string(ownerA), "self", sidhold.VRFRef{}, 2) || ids[2] == ids[1] {
+		t.Fatalf("third SID generation %d, identities %q", third.generation, ids)
+	}
+}
+
+// A held drain whose name was released settles even when the name has no
+// current record left: here the write recording the settle failed, and the
+// next run's declaration without the name settles it.
+func TestHandoverHeldNameReleasedAcrossARestart(t *testing.T) {
+	f := newHandoverFixture(t)
+	f.apply([]LocalSID{decapSelf("main", 33)})
+	f.grants.putErr = errors.New("grant write failed")
+	f.maps.delFailOn = "fd00:1:2:1::/128"
+	if _, err := f.tryApply(decapSelf("second", 33)); !errors.Is(err, errInstallEntryStranded) {
+		t.Fatalf("stranded install: %v", err)
+	}
+	f.grants.putErr, f.maps.delFailOn = nil, ""
+	f.store.sids.write = scriptedInventoryWrites("ok", "fail")
+	if _, err := f.tryApply(); err != nil {
+		t.Fatal(err)
+	}
+	f.store.sids.write = writeFileAtomic
+	if inv := f.records(); len(inv.Records) != 1 || inv.Records[0].DrainPhase != "held" {
+		t.Fatalf("inventory %+v, want the drain still held on disk", inv)
+	}
+	f.restart()
+	if _, err := f.tryApply(); err != nil {
+		t.Fatal(err)
+	}
+	if d := f.set.drainsOf(ownerA)[0].drain; d.phase != drainDraining || !d.deadline.Equal(f.clock.Add(drainDeadline)) {
+		t.Fatalf("drain %+v, want draining once its released name was seen", d)
+	}
+}
+
+// Pruning a held drain's replacement while the name stays declared (a scope
+// narrowed off the new locator only) keeps the drain held and serving: its
+// name has no installed SID.
+func TestHandoverHeldThroughAPrunedReplacement(t *testing.T) {
+	f := newHandoverFixture(t)
+	before := f.apply([]LocalSID{decapSelf("main", 33)})[0]
+	f.store.sids.write = scriptedInventoryWrites("fail")
+	if _, err := f.tryApply(decapSelf("second", 33)); err == nil {
+		t.Fatal("write failure hidden")
+	}
+	f.store.sids.write = writeFileAtomic
+	if _, err := f.set.PruneExcept(ownerA, nil); err != nil {
+		t.Fatal(err)
+	}
+	if sid, _, ok := f.set.DecapSID(ownerA, "tenant-a"); !ok || sid != before.SID || f.set.drainsOf(ownerA)[0].drain.phase != drainHeld {
+		t.Fatalf("DecapSID = %s %v; the held drain went with its replacement", sid, ok)
+	}
+}
+
+// A plugin not running when the drain loop looked may be starting: the
+// empty route set used for it is never taken to mean no route names a SID,
+// even once that owner's routes are marked replayed. Only the deadline
+// retires the SID.
+func TestDrainWithoutRoutesWaitsForTheDeadline(t *testing.T) {
+	f := newHandoverFixture(t)
+	f.apply([]LocalSID{decapSelf("main", 33)})
+	f.apply([]LocalSID{decapSelf("second", 33)})
+	f.restart()
+	if err := f.set.adoptRestoredDrains(ownerA); err != nil {
+		t.Fatal(err)
+	}
+	f.set.MarkRoutesReplayed(ownerA)
+	if err := f.set.DrainWithoutRoutes(ownerA, f.clock); err != nil {
+		t.Fatal(err)
+	}
+	if d := f.set.drainsOf(ownerA)[0].drain; d.phase != drainDraining {
+		t.Fatalf("drain went %s before its deadline without its plugin's routes", d.phase)
+	}
+	if err := f.set.DrainWithoutRoutes(ownerA, f.clock.Add(drainDeadline)); err != nil {
+		t.Fatal(err)
+	}
+	if d := f.set.drainsOf(ownerA)[0].drain; d.phase != drainQuiet {
+		t.Fatalf("drain is %s at its deadline, want quiet", d.phase)
+	}
+}
+
+// An unregister whose drain removal failed part way leaves the instance
+// retired; its drain loop still retries the removal until it completes.
+func TestRetiredOpsRetryDrainRemoval(t *testing.T) {
+	f := newHandoverFixture(t)
+	ops, _ := handoverOps(t, f)
+	before := f.apply([]LocalSID{selfDecl("main", 33, 0)})[0]
+	f.apply([]LocalSID{selfDecl("second", 33, 0)})
+	f.maps.delFailOn = before.dispatchPrefix()
+	if err := f.set.releaseDraining(ownerA); err == nil {
+		t.Fatal("removal failure hidden")
+	}
+	if d := f.set.drainsOf(ownerA)[0].drain; d.phase != drainRemoving {
+		t.Fatalf("drain %s, want removing", d.phase)
+	}
+	f.maps.delFailOn = ""
+	ops.mu.Lock()
+	ops.retired = true
+	ops.mu.Unlock()
+	if err := ops.DrainLocalSIDs(context.Background(), f.clock); err != nil {
+		t.Fatal(err)
+	}
+	if f.set.HoldsDraining(ownerA) {
+		t.Fatal("a retired instance did not retry the removal")
+	}
+	if _, ok := f.maps.entryFor(before.dispatchPrefix()); ok {
+		t.Fatal("entry left")
 	}
 }
