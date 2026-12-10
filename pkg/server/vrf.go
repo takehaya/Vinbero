@@ -234,7 +234,8 @@ func (s *VrfServer) VrfCreate(
 			resp.Errors = append(resp.Errors, opErr)
 		}
 	}
-	if len(resp.Created) > 0 {
+	// Also after an error: a device can be in place with its record unsaved.
+	if len(req.Msg.Vrfs) > 0 {
 		s.mgr.KeepL3mdevRule()
 	}
 	return connect.NewResponse(resp), nil

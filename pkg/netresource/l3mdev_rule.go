@@ -1,6 +1,7 @@
 package netresource
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -53,10 +54,10 @@ type fibRule struct {
 	gotoPref uint32
 	// uid is the uid range selector, [start, end].
 	uid *[2]uint32
-	// more is set when the rule has a selector not parsed above (ip proto,
-	// ports, tunnel id, suppressors, dscp, flow label, or one newer than
-	// this code).
-	more bool
+	// extra are the rule's other selectors (ip proto, ports, tunnel id,
+	// suppressors, dscp, flow label, or one newer than this code), in
+	// ip-rule style where this code knows the attribute.
+	extra []string
 }
 
 // plainL3mdev reports whether the rule is the l3mdev rule the kernel adds:
@@ -64,7 +65,7 @@ type fibRule struct {
 // An l3mdev rule with a selector, `not`, or another action covers less.
 func (r fibRule) plainL3mdev() bool {
 	return r.l3mdev && r.action == unix.FR_ACT_TO_TBL && !r.invert && r.src == nil && r.dst == nil &&
-		r.iif == "" && r.oif == "" && r.tos == 0 && r.mark == 0 && r.mask == nil && r.uid == nil && !r.more
+		r.iif == "" && r.oif == "" && r.tos == 0 && r.mark == 0 && r.mask == nil && r.uid == nil && len(r.extra) == 0
 }
 
 // listRules dumps the family's ip rules.
@@ -137,14 +138,18 @@ func (r *fibRule) setAttr(a syscall.NetlinkRouteAttr, hdr *nl.RtMsg) {
 		}
 	case nl.FRA_SUPPRESS_PREFIXLEN, nl.FRA_SUPPRESS_IFGROUP:
 		// The kernel dumps these on every rule, with -1 when unset.
-		r.more = r.more || u32() != math.MaxUint32
+		if v := u32(); v != math.MaxUint32 {
+			r.extra = append(r.extra, fmt.Sprintf("%s %d", suppressName[a.Attr.Type], v))
+		}
 	case nl.FRA_PROTOCOL, nl.FRA_FLOW, nl.FRA_PAD, nl.FRA_UNSPEC:
 		// Who added the rule, a realm, padding: not selectors.
 	default:
 		// ip proto, ports, tunnel id, and any selector this code does not
 		// know (dscp, flow label, a newer one). Taking it as a selector
 		// keeps the plain-rule check from passing a partial rule.
-		r.more = true
+		if full, ok := fullMask[a.Attr.Type]; !ok || !bytes.Equal(a.Value, full) {
+			r.extra = append(r.extra, extraSelector(a))
+		}
 	}
 }
 
@@ -351,8 +356,8 @@ func (r fibRule) String() string {
 	if r.uid != nil {
 		fmt.Fprintf(&b, " uidrange %d-%d", r.uid[0], r.uid[1])
 	}
-	if r.more {
-		b.WriteString(" (and more selectors)")
+	for _, e := range r.extra {
+		b.WriteString(" " + e)
 	}
 	if r.action == unix.FR_ACT_GOTO {
 		fmt.Fprintf(&b, " goto %d", r.gotoPref)
@@ -382,4 +387,44 @@ func (m *ResourceManager) warnL3mdevOnce(key string) bool {
 	}
 	m.l3mdevWarned[key] = true
 	return true
+}
+
+var suppressName = map[uint16]string{
+	nl.FRA_SUPPRESS_PREFIXLEN: "suppress_prefixlength",
+	nl.FRA_SUPPRESS_IFGROUP:   "suppress_ifgroup",
+}
+
+// FRA_DSCP and the match masks, newer than the nl and unix constants.
+const (
+	fraDSCP      = 25
+	fraSportMask = 28
+	fraDportMask = 29
+	fraDSCPMask  = 30
+)
+
+// fullMask is the value of each mask attribute that leaves its selector
+// whole: the kernel dumps it beside the selector, and ip rule omits it.
+var fullMask = map[uint16][]byte{
+	fraSportMask: {0xff, 0xff},
+	fraDportMask: {0xff, 0xff},
+	fraDSCPMask:  {0x3f},
+}
+
+// extraSelector names a selector attribute that fibRule has no field for,
+// ip-rule style where this code knows it and by number and value otherwise,
+// so that two rules differing only in it get different names.
+func extraSelector(a syscall.NetlinkRouteAttr) string {
+	v := a.Value
+	switch {
+	case a.Attr.Type == nl.FRA_IP_PROTO && len(v) >= 1:
+		return fmt.Sprintf("ipproto %d", v[0])
+	case (a.Attr.Type == nl.FRA_SPORT_RANGE || a.Attr.Type == nl.FRA_DPORT_RANGE) && len(v) >= 4:
+		name := map[uint16]string{nl.FRA_SPORT_RANGE: "sport", nl.FRA_DPORT_RANGE: "dport"}[a.Attr.Type]
+		return fmt.Sprintf("%s %d-%d", name, binary.NativeEndian.Uint16(v), binary.NativeEndian.Uint16(v[2:]))
+	case a.Attr.Type == nl.FRA_TUN_ID && len(v) >= 8:
+		return fmt.Sprintf("tun_id %d", binary.BigEndian.Uint64(v))
+	case a.Attr.Type == fraDSCP && len(v) >= 1:
+		return fmt.Sprintf("dscp %d", v[0])
+	}
+	return fmt.Sprintf("attr%d %x", a.Attr.Type, v)
 }
