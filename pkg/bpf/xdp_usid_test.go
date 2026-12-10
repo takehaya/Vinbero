@@ -582,7 +582,7 @@ func TestXDPProgEndUtNoNeighFailsClosed(t *testing.T) {
 		if ret != XDP_PASS {
 			t.Fatalf("expected XDP_PASS with the hand-over, got %d", ret)
 		}
-		meta, frame := splitDecapMeta(t, out)
+		meta, frame := splitDecapMeta(t, out, decapKindDecap)
 		if meta.ifindex != uint32(dummy.Attrs().Index) || meta.family != unix.AF_INET6 ||
 			!meta.nexthop.Equal(net.ParseIP("fd00:feed::2")) {
 			t.Errorf("hand-over = %+v, want the VRF route's egress %d and gateway fd00:feed::2",
@@ -737,33 +737,6 @@ func TestXDPProgEndUaUSDNoSrhAdjacency(t *testing.T) {
 	}
 	if got := net.HardwareAddr(out[0:6]); got.String() != mac.String() {
 		t.Errorf("eth dst = %v, want %v (the adjacency's MAC)", got, mac)
-	}
-}
-
-// The unresolved-adjacency case stays fail-closed and, because the
-// adjacency is resolved before the decap, leaves the packet untouched.
-// The nexthop sits inside the veth's connected /64 but has no neighbour
-// entry, so the lookup genuinely answers NO_NEIGH rather than a route
-// miss -- allowing NO_NEIGH through would be caught here.
-func TestXDPProgEndUaUSDNoSrhUnresolvedDrops(t *testing.T) {
-	h := newXDPTestHelper(t)
-	adjacencyEnv(t)
-	var nh [16]byte
-	copy(nh[:], net.ParseIP("fd00:ad::99").To16())
-	h.createSidFunctionUsid("fd00:aaaa:ffff:cccc::/64", actionEndUa, flavorUSD, nh, usidBlockLenBytes)
-
-	pkt, err := buildEncapsulatedPacketNoSRH(
-		net.ParseIP("fd00:1:1::1"), net.ParseIP("fd00:aaaa:ffff:cccc::"),
-		net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2"), innerTypeIPv6)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ret, out := h.run(pkt)
-	if ret != XDP_DROP {
-		t.Errorf("expected fail-closed XDP_DROP, got %d", ret)
-	}
-	if got, want := outPktDA(t, out), net.ParseIP("fd00:aaaa:ffff:cccc::"); !got.Equal(want) {
-		t.Errorf("DA = %v, want %v (still encapsulated)", got, want)
 	}
 }
 

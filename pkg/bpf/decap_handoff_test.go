@@ -9,13 +9,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The hand-over of a decapsulated packet to tc (src/core/decap_meta.h).
+// The hand-over of a packet to tc (src/core/decap_meta.h).
 const (
 	decapMetaLen    = 32
 	decapMetaMarker = 0x564E4448 // "VNDH"
+	// DECAP_META_KIND_*, the byte at offset 28: which lookup wrote it.
+	decapKindDecap = 1
+	decapKindAdj   = 2
 )
 
-// decapHandOver is struct decap_meta: the egress device and next hop the VRF
+// decapHandOver is struct decap_meta: the egress device and next hop the
 // lookup chose.
 type decapHandOver struct {
 	ifindex uint32
@@ -23,13 +26,16 @@ type decapHandOver struct {
 	nexthop net.IP
 }
 
-// splitDecapMeta reads the hand-over BPF_PROG_TEST_RUN returns in front of
-// the frame (the run's output starts at data_meta) and returns it with the
-// frame.
-func splitDecapMeta(t *testing.T, out []byte) (decapHandOver, []byte) {
+// splitDecapMeta reads the hand-over of kind (decapKind*) BPF_PROG_TEST_RUN
+// returns in front of the frame (the run's output starts at data_meta) and
+// returns it with the frame.
+func splitDecapMeta(t *testing.T, out []byte, kind byte) (decapHandOver, []byte) {
 	t.Helper()
 	if len(out) < decapMetaLen || binary.NativeEndian.Uint32(out[4:8]) != decapMetaMarker {
-		t.Fatalf("no decap hand-over metadata in front of the frame: % x", out[:min(len(out), decapMetaLen)])
+		t.Fatalf("no hand-over metadata in front of the frame: % x", out[:min(len(out), decapMetaLen)])
+	}
+	if out[28] != kind {
+		t.Fatalf("hand-over kind %d, want %d: % x", out[28], kind, out[:decapMetaLen])
 	}
 	h := decapHandOver{
 		ifindex: binary.NativeEndian.Uint32(out[0:4]),
