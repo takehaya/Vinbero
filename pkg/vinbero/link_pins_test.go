@@ -216,6 +216,92 @@ func TestGracefulRestart_ReplaceFailureReattaches(t *testing.T) {
 	}
 }
 
+// The takeover puts this process's TC program on before its XDP program: a
+// newer XDP program may hand packets to TC through metadata an earlier TC
+// program does not read.
+func TestGracefulRestart_TakeOverReplacesTCFirst(t *testing.T) {
+	ops := newFakeLinkOps("eth0")
+	pins := newFakePins(ops)
+	v1 := newPinnedVinbero(t, ops, pins, "", "eth0")
+	if err := v1.AttachConfigDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.closeAllDevices(); err != nil {
+		t.Fatal(err)
+	}
+	v2 := newPinnedVinbero(t, ops, pins, "", "eth0")
+	if err := v2.AttachConfigDevices(); err != nil {
+		t.Fatal(err)
+	}
+	ops.calls = nil
+	if err := v2.TakeOverPrograms(); err != nil {
+		t.Fatalf("TakeOverPrograms: %v", err)
+	}
+	if want := []string{"replace tc:10", "replace xdp:10"}; !slices.Equal(ops.calls, want) {
+		t.Errorf("calls = %v, want %v", ops.calls, want)
+	}
+}
+
+// A daemon that died between the two pins left one link pinned alone. The
+// next start takes it over and attaches the missing link at once, so the
+// port is not left running XDP without TC; the takeover then replaces the
+// program of the link taken over.
+func TestGracefulRestart_LonePinTakenOverWithItsPartner(t *testing.T) {
+	for _, c := range []struct {
+		name, lone        string
+		wantAttach        []string
+		wantReplace       string
+		xdpTaken, tcTaken bool
+	}{
+		// What this build leaves: TCX is pinned first.
+		{"TCX pinned alone", pinTCX, []string{"attach xdp:10"}, "replace tc:10", false, true},
+		// What an earlier build, pinning XDP first, could leave.
+		{"XDP pinned alone", pinXDP, []string{"attach tc:10"}, "replace xdp:10", true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ops := newFakeLinkOps("eth0")
+			pins := newFakePins(ops)
+			var l link.Link
+			var err error
+			if c.lone == pinTCX {
+				l, err = ops.attachTC(10)
+			} else {
+				l, err = ops.attachXDP(10, 0)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := pins.pin(l, c.lone, 10, map[string]string{pinTCX: "", pinXDP: "driver"}[c.lone]); err != nil {
+				t.Fatal(err)
+			}
+			_ = l.Close() // the process died: only the pin holds it
+			ops.calls = nil
+
+			v := newPinnedVinbero(t, ops, pins, "", "eth0")
+			if err := v.AttachConfigDevices(); err != nil {
+				t.Fatalf("AttachConfigDevices: %v", err)
+			}
+			if !slices.Equal(ops.calls, c.wantAttach) {
+				t.Errorf("start: calls = %v, want %v", ops.calls, c.wantAttach)
+			}
+			a := v.attached["eth0"]
+			if a == nil || a.xdpTaken != c.xdpTaken || a.tcTaken != c.tcTaken {
+				t.Fatalf("eth0 = %+v, want xdpTaken=%t tcTaken=%t", a, c.xdpTaken, c.tcTaken)
+			}
+			if got := pins.attached(); !slices.Equal(got, []string{"tc:10", "xdp:10"}) {
+				t.Errorf("attached = %v, want both links", got)
+			}
+			ops.calls = nil
+			if err := v.TakeOverPrograms(); err != nil {
+				t.Fatalf("TakeOverPrograms: %v", err)
+			}
+			if !slices.Equal(ops.calls, []string{c.wantReplace}) {
+				t.Errorf("takeover: calls = %v, want [%s]", ops.calls, c.wantReplace)
+			}
+		})
+	}
+}
+
 // A device attached in another XDP mode than its pinned link is attached
 // anew in the mode asked for.
 func TestGracefulRestart_ModeChangeAttachesAnew(t *testing.T) {

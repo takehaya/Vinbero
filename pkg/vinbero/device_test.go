@@ -45,6 +45,9 @@ type fakeLinkOps struct {
 	// program on; replaceErr fails it.
 	replaced   []string
 	replaceErr error
+	// calls lists every attach ("attach xdp:<ifindex>") and replace
+	// ("replace tc:<ifindex>") in order.
+	calls []string
 }
 
 func newFakeLinkOps(names ...string) *fakeLinkOps {
@@ -78,6 +81,7 @@ func (f *fakeLinkOps) attachXDP(ifindex int, _ link.XDPAttachFlags) (link.Link, 
 	}
 	f.attaches++
 	key := fmt.Sprintf("xdp:%d", ifindex)
+	f.calls = append(f.calls, "attach "+key)
 	f.open[key]++
 	return &fakeLink{ops: f, name: key}, nil
 }
@@ -87,6 +91,7 @@ func (f *fakeLinkOps) attachTC(ifindex int) (link.Link, error) {
 		return nil, f.tcErr
 	}
 	key := fmt.Sprintf("tc:%d", ifindex)
+	f.calls = append(f.calls, "attach "+key)
 	f.open[key]++
 	return &fakeLink{ops: f, name: key}, nil
 }
@@ -96,6 +101,7 @@ func (f *fakeLinkOps) replace(l link.Link, kind string) error {
 		return f.replaceErr
 	}
 	f.replaced = append(f.replaced, l.(*fakeLink).name)
+	f.calls = append(f.calls, "replace "+l.(*fakeLink).name)
 	return nil
 }
 
@@ -187,6 +193,40 @@ func TestAttachDevice_RollbackOnTCFailure(t *testing.T) {
 		t.Error("a failed attach left a record")
 	}
 	ops.tcErr = nil
+	if _, err := v.AttachDevice("veth1", ""); err != nil {
+		t.Errorf("retry after the failure: %v", err)
+	}
+}
+
+// TC goes on before XDP: vinbero_main hands packets over to
+// vinbero_tc_ingress, and a port must never run XDP without it.
+func TestAttachDevice_TCBeforeXDP(t *testing.T) {
+	ops := newFakeLinkOps("veth1")
+	v := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state.json"))
+	if _, err := v.AttachDevice("veth1", ""); err != nil {
+		t.Fatalf("AttachDevice: %v", err)
+	}
+	if want := []string{"attach tc:10", "attach xdp:10"}; !slices.Equal(ops.calls, want) {
+		t.Errorf("calls = %v, want %v", ops.calls, want)
+	}
+}
+
+// A failing XDP attach closes the TCX link again: no half-attached device,
+// nothing recorded.
+func TestAttachDevice_RollbackOnXDPFailure(t *testing.T) {
+	ops := newFakeLinkOps("veth1")
+	ops.xdpErr = errors.New("xdp unsupported")
+	v := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state.json"))
+	if _, err := v.AttachDevice("veth1", ""); err == nil {
+		t.Fatal("AttachDevice with a failing XDP attach: want error")
+	}
+	if ops.live() != 0 {
+		t.Errorf("live links after rollback = %v", ops.open)
+	}
+	if len(v.ListDevices()) != 0 || len(v.resMgr.ListDevices()) != 0 {
+		t.Error("a failed attach left a record")
+	}
+	ops.xdpErr = nil
 	if _, err := v.AttachDevice("veth1", ""); err != nil {
 		t.Errorf("retry after the failure: %v", err)
 	}
