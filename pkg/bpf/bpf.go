@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,40 +63,130 @@ var pinnedControlMaps = []string{
 // setting at zero commits nothing: cilium/ebpf sizes the buffer itself.
 const maxVerifierLogSize = 64 * 1024 * 1024
 
-func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) {
+type mapCapacityOverride struct {
+	setting    string
+	capacity   int
+	multiplier int
+	maps       []string
+}
+
+func validateMapCapacity(setting string, capacity, multiplier int) (uint32, error) {
+	if capacity == 0 {
+		return 0, nil
+	}
+	if capacity < 0 {
+		return 0, fmt.Errorf("settings.entries.%s.capacity must be non-negative, got %d", setting, capacity)
+	}
+	maxCap := uint64(math.MaxUint32) / uint64(multiplier)
+	if uint64(capacity) > maxCap {
+		return 0, fmt.Errorf("settings.entries.%s.capacity (%d) exceeds maximum (%d)", setting, capacity, maxCap)
+	}
+	return uint32(uint64(capacity) * uint64(multiplier)), nil
+}
+
+func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) error {
 	if cfg == nil {
-		return
+		return nil
 	}
 	entries := cfg.Setting.Entries
-	mapSizes := map[string]int{
-		"sid_function_map":     entries.SidFunction.Capacity,
-		"sid_aux_map":          entries.SidFunction.Capacity,
-		"aux_owner_map":        entries.SidFunction.Capacity,
-		"plugin_endt_vrf_map":  entries.SidFunction.Capacity,
-		"headend_v4_map":       entries.Headendv4.Capacity,
-		"headend_v4_owner_map": entries.Headendv4.Capacity,
-		"headend_v6_map":       entries.Headendv6.Capacity,
-		"headend_v6_owner_map": entries.Headendv6.Capacity,
-		"headend_l2_map":       entries.HeadendL2.Capacity,
-		"fdb_map":              entries.Fdb.Capacity,
-		"fdb_owner_map":        entries.Fdb.Capacity,
-		"bd_peer_owner_map":    entries.BdPeer.Capacity,
-		"bd_peer_map":          entries.BdPeer.Capacity,
-		"bd_peer_reverse_map":  entries.BdPeer.Capacity,
-		"dx2v_map":             entries.VlanTable.Capacity,
-		"sr_policy_map":        entries.SrPolicy.Capacity,
-		"ecmp_group_map":       entries.EcmpGroup.Capacity,
-		"ecmp_group_owner_map": entries.EcmpGroup.Capacity,
-		"ecmp_live_map":        entries.EcmpGroup.Capacity,
-		"ecmp_path_map":        entries.EcmpGroup.Capacity * EcmpMaxPaths,
-		"service_ingress_map":  entries.ServiceIngress.Capacity,
-		"ad_cache_map":         entries.ServiceIngress.Capacity,
+	overrides := []mapCapacityOverride{
+		{
+			setting:    "sid_function",
+			capacity:   entries.SidFunction.Capacity,
+			multiplier: 1,
+			maps: []string{
+				"sid_function_map",
+				"sid_function_owner_map",
+				"sid_aux_map",
+				"aux_owner_map",
+				"plugin_endt_vrf_map",
+			},
+		},
+		{
+			setting:    "headendv4",
+			capacity:   entries.Headendv4.Capacity,
+			multiplier: 1,
+			maps:       []string{"headend_v4_map", "headend_v4_owner_map"},
+		},
+		{
+			setting:    "headendv6",
+			capacity:   entries.Headendv6.Capacity,
+			multiplier: 1,
+			maps:       []string{"headend_v6_map", "headend_v6_owner_map"},
+		},
+		{
+			setting:    "headend_l2",
+			capacity:   entries.HeadendL2.Capacity,
+			multiplier: 1,
+			maps:       []string{"headend_l2_map", "headend_l2_ext_map", "bd_local_esi_map"},
+		},
+		{
+			setting:    "fdb",
+			capacity:   entries.Fdb.Capacity,
+			multiplier: 1,
+			maps:       []string{"fdb_map", "fdb_owner_map"},
+		},
+		{
+			setting:    "bd_peer",
+			capacity:   entries.BdPeer.Capacity,
+			multiplier: 1,
+			maps: []string{
+				"bd_peer_map",
+				"bd_peer_owner_map",
+				"bd_peer_reverse_map",
+				"bd_peer_l2_ext_map",
+			},
+		},
+		{
+			setting:    "vlan_table",
+			capacity:   entries.VlanTable.Capacity,
+			multiplier: 1,
+			maps:       []string{"dx2v_map"},
+		},
+		{
+			setting:    "sr_policy",
+			capacity:   entries.SrPolicy.Capacity,
+			multiplier: 1,
+			maps:       []string{"sr_policy_map"},
+		},
+		{
+			setting:    "ecmp_group",
+			capacity:   entries.EcmpGroup.Capacity,
+			multiplier: 1,
+			maps:       []string{"ecmp_group_map", "ecmp_group_owner_map", "ecmp_live_map"},
+		},
+		{
+			setting:    "ecmp_group",
+			capacity:   entries.EcmpGroup.Capacity,
+			multiplier: EcmpMaxPaths,
+			maps:       []string{"ecmp_path_map"},
+		},
+		{
+			setting:    "service_ingress",
+			capacity:   entries.ServiceIngress.Capacity,
+			multiplier: 1,
+			maps:       []string{"service_ingress_map", "ad_cache_map"},
+		},
 	}
-	for name, size := range mapSizes {
-		if ms, ok := spec.Maps[name]; ok && size > 0 {
-			ms.MaxEntries = uint32(size)
+	sizes := make([]uint32, len(overrides))
+	for i, ov := range overrides {
+		size, err := validateMapCapacity(ov.setting, ov.capacity, ov.multiplier)
+		if err != nil {
+			return err
+		}
+		sizes[i] = size
+	}
+	for i, ov := range overrides {
+		if sizes[i] == 0 {
+			continue
+		}
+		for _, name := range ov.maps {
+			if ms, ok := spec.Maps[name]; ok {
+				ms.MaxEntries = sizes[i]
+			}
 		}
 	}
+	return nil
 }
 
 // PinPath is the directory settings.pin_maps pins the control maps under.
@@ -170,7 +261,9 @@ func ReadCollection(constants map[string]any, cfg *config.Config) (*BpfObjects, 
 		}
 	}
 
-	overrideMapCapacities(spec, cfg)
+	if err := overrideMapCapacities(spec, cfg); err != nil {
+		return nil, err
+	}
 
 	collOpts, pinPath, err := buildCollectionOptions(spec, cfg)
 	if err != nil {
