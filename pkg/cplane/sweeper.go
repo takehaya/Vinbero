@@ -1,0 +1,128 @@
+package cplane
+
+import (
+	"sync"
+	"time"
+)
+
+// sweeper is the goroutine that removes a plugin's condemned groups when
+// nothing else will soon: a dropped event's at once, the others when the
+// stale bound passes, and failed removals again after a delay. It is
+// neither the BGP watch goroutine, which must not block on the maps, nor
+// the plugin's worker, which may be inside a long call.
+type sweeper struct {
+	kick      chan struct{}
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+// startSweeper runs sweep whenever woken and again after the wait it
+// returns (zero: until woken).
+func startSweeper(sweep func() time.Duration) *sweeper {
+	s := &sweeper{kick: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+	go s.run(sweep)
+	return s
+}
+
+func (s *sweeper) run(sweep func() time.Duration) {
+	defer close(s.done)
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-s.kick:
+		case <-timer.C:
+		}
+		timer.Stop()
+		if next := sweep(); next > 0 {
+			timer.Reset(next)
+		}
+	}
+}
+
+// wake never blocks: it runs on the BGP watch goroutine.
+func (s *sweeper) wake() {
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (s *sweeper) close() {
+	s.closeOnce.Do(func() { close(s.stop) })
+	<-s.done
+}
+
+// sweepCondemned removes the condemned groups that are due (all of them
+// with all), and the ones whose removal failed when their retry is due or
+// with retry. It returns how long until the next is due.
+func (p *PluginOps) sweepCondemned(all, retry bool) time.Duration {
+	t := p.groups.sources
+	if t == nil {
+		return 0
+	}
+	now := time.Now()
+	due, retryDue := t.takeDue(now, all)
+	if len(due) > 0 || retryDue || (retry && t.failing()) {
+		p.applyMu.Lock()
+		for _, c := range due {
+			p.groups.condemn(c.key, c.gen)
+		}
+		err := p.removeCondemnedLocked()
+		failed := len(p.groups.condemned)
+		p.applyMu.Unlock()
+		t.noteRemoval(now, failed, err)
+	}
+	return t.nextWake(now)
+}
+
+// sweepBeforeFail removes the condemned groups the failing delivery made
+// due before the instance is restarted: the worker calls its onFail inside
+// the delivery, ahead of what it does after one.
+func sweepBeforeFail(p *PluginOps, fail func(error)) func(error) {
+	return func(err error) {
+		p.sweepCondemned(false, false)
+		fail(err)
+	}
+}
+
+// removeUnshownSources runs when a replay is published: a group naming a
+// source the replay did not show in the group's context is removed,
+// whether or not the plugin stated its declaration complete.
+func (p *PluginOps) removeUnshownSources() {
+	t := p.groups.sources
+	if t == nil {
+		return
+	}
+	p.applyMu.Lock()
+	gen := t.published()
+	for key, g := range p.groups.groups {
+		if len(g.sources) > 0 && !t.live(g.sources, g.context) {
+			p.groups.condemn(key, gen)
+		}
+	}
+	err := p.removeCondemnedLocked()
+	failed := len(p.groups.condemned)
+	p.applyMu.Unlock()
+	t.noteRemoval(time.Now(), failed, err)
+}
+
+// settleCondemned removes every condemned group of a plugin whose worker
+// stopped, so none is handed to a successor. One that still cannot be
+// removed leaves the handoff unclean, and the successor flushes.
+func (p *PluginOps) settleCondemned() {
+	if p.groups.sources == nil {
+		return
+	}
+	p.sweepCondemned(true, true)
+	if p.groups.sources.pendingRemovals() == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.groupFailure = "a group naming a source that is no longer live could not be removed"
+}

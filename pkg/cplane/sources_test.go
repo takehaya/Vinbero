@@ -1,0 +1,731 @@
+package cplane
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/protobuf/proto"
+)
+
+// The custom behavior declaring one group per prefix, each naming the path
+// it was built from, on live batches of one event.
+
+func sourcesManager(t *testing.T, policy *v1.CplaneInputPolicy) (*Manager, *fakeSource, *fakeHeadendOps, *plugin) {
+	t.Helper()
+	m, src, ops, _ := customInputManagerWith(t, BackendNative, policy, customGroupsConfig)
+	m.mu.Lock()
+	p := m.plugins["custom-behavior"]
+	m.mu.Unlock()
+	return m, src, ops, p
+}
+
+func vpnPath(t *testing.T, prefix, sid string) bgp.RouteEvent {
+	return customInputRoute(t, prefix, sid, "65000:1", false)
+}
+
+func vpnWithdraw(t *testing.T, prefix string) bgp.RouteEvent {
+	return customInputRoute(t, prefix, "", "", true)
+}
+
+// sourceOf is the handle the host gives the path of ev.
+func sourceOf(t *testing.T, ev bgp.RouteEvent) uint64 {
+	t.Helper()
+	key, ok := inputSDKRoute(EncodeRouteEvent(ev)).BGPKey()
+	if !ok {
+		t.Fatal("route without a path identity")
+	}
+	return sourceHandle(key)
+}
+
+// vpnGroup is a group of one headend, built from the given sources.
+func vpnGroup(key, context, prefix string, sources ...uint64) *v1.PluginGroupReplace {
+	return &v1.PluginGroupReplace{Key: key, Context: context, Sources: sources, Headends: []*v1.PluginHeadendEntry{{
+		TriggerPrefix: prefix, Segments: []string{"fd00:9::1"}, SrcAddr: "fd00:feed::1",
+	}}}
+}
+
+// installed reports whether the maps hold an entry for prefix.
+func installed(ops *fakeHeadendOps, prefix string) bool {
+	return slices.Contains(sortedV4(ops), prefix)
+}
+
+// script replaces the plugin's guest call with f, which is given the batch
+// and the call it replaces. It is installed on the worker, so it cannot
+// race a delivery in flight.
+func script(t *testing.T, p *plugin, f func(batch *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error)) {
+	t.Helper()
+	installed := make(chan struct{})
+	if !p.worker.submitBarrier(func() {
+		real := p.worker.handler
+		p.worker.handler = func(ctx context.Context, raw []byte) ([]byte, error) {
+			var batch v1.PluginEventBatch
+			if err := proto.Unmarshal(raw, &batch); err != nil {
+				return nil, err
+			}
+			return f(&batch, func() ([]byte, error) { return real(ctx, raw) })
+		}
+		close(installed)
+	}) {
+		t.Fatal("could not install the script")
+	}
+	<-installed
+}
+
+// stall makes the next guest call wait for release; entered is closed once
+// it waits.
+func stall(t *testing.T, p *plugin) (entered chan struct{}, release func()) {
+	t.Helper()
+	entered, gate := make(chan struct{}), make(chan struct{})
+	var once, enter sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	script(t, p, func(_ *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+		enter.Do(func() {
+			close(entered)
+			<-gate
+		})
+		return call()
+	})
+	return entered, release
+}
+
+func waitEntered(t *testing.T, entered chan struct{}) {
+	t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the worker did not enter the stalled call")
+	}
+}
+
+func withdrawing(batch *v1.PluginEventBatch) bool {
+	for _, ev := range batch.Events {
+		if ev.GetRoute() == nil || !ev.GetRoute().IsWithdraw {
+			return false
+		}
+	}
+	return len(batch.Events) > 0
+}
+
+// twoRoutes installs 10.1.0.0/24 and 10.1.1.0/24 through the plugin, and a
+// group "x" of 10.1.9.0/24 naming the first route in context vpn, which the
+// plugin itself knows nothing about.
+func twoRoutes(t *testing.T, m *Manager, src *fakeSource, ops *fakeHeadendOps, p *plugin) (r0, r1 bgp.RouteEvent) {
+	t.Helper()
+	r0, r1 = vpnPath(t, "10.1.0.0/24", "fd00:2::1"), vpnPath(t, "10.1.1.0/24", "fd00:2::2")
+	src.setRib(r0, r1)
+	src.emit("custom-behavior", r0)
+	src.emit("custom-behavior", r1)
+	waitDelivered(t, m, "custom-behavior")
+	if err := putGroups(p.ops, vpnGroup("x", "vpn", "10.1.9.0/24", sourceOf(t, r0))); err != nil {
+		t.Fatal(err)
+	}
+	if got := sortedV4(ops); !slices.Equal(got, []string{"10.1.0.0/24", "10.1.1.0/24", "10.1.9.0/24"}) {
+		t.Fatalf("entries before the change: %v", got)
+	}
+	return r0, r1
+}
+
+// A withdrawal removes every group naming the path, the ones the plugin
+// does not take back itself included, once the delivery carrying it
+// returns, and not before.
+func TestSourcesWithdrawalRemovesAfterItsDelivery(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, p)
+	var during []string
+	script(t, p, func(batch *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+		if withdrawing(batch) {
+			// The plugin does not take its group back either.
+			during = sortedV4(ops)
+			return nil, nil
+		}
+		return call()
+	})
+	src.setRib(vpnPath(t, "10.1.1.0/24", "fd00:2::2"))
+	src.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	waitDelivered(t, m, "custom-behavior")
+	if len(during) != 3 {
+		t.Fatalf("entries while the withdrawal was being delivered: %v", during)
+	}
+	if got := sortedV4(ops); !slices.Equal(got, []string{"10.1.1.0/24"}) {
+		t.Fatalf("entries after the withdrawal: %v", got)
+	}
+	if st, _ := m.StatsFor("custom-behavior"); st.PendingDeclarations != 0 {
+		t.Fatalf("pending after the removal: %d", st.PendingDeclarations)
+	}
+}
+
+// A group the plugin replaces in the call that hands it the withdrawal,
+// naming a source that is live, is not removed.
+func TestSourcesReplacementInTheCallKeepsTheGroup(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	script(t, p, func(batch *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+		if withdrawing(batch) {
+			if err := putGroups(p.ops, vpnGroup("x", "vpn", "10.1.9.0/24", sourceOf(t, r1))); err != nil {
+				return nil, err
+			}
+		}
+		return call()
+	})
+	ops.takeWrites()
+	src.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	waitDelivered(t, m, "custom-behavior")
+	if !installed(ops, "10.1.9.0/24") || installed(ops, "10.1.0.0/24") {
+		t.Fatalf("entries after a replaced withdrawal: %v", sortedV4(ops))
+	}
+	if writes := ops.takeWrites(); slices.Contains(writes, "delete v4 10.1.9.0/24") {
+		t.Fatalf("the replaced group blinked: %v", writes)
+	}
+}
+
+// fillQueue stalls the worker and fills its queue, so the next live event
+// is dropped.
+func fillQueue(t *testing.T, src *fakeSource, p *plugin, ev bgp.RouteEvent) func() {
+	t.Helper()
+	entered, release := stall(t, p)
+	src.emit("custom-behavior", ev)
+	waitEntered(t, entered)
+	dropped := p.worker.droppedCount()
+	for range deliveryQueueDepth {
+		src.emit("custom-behavior", ev)
+	}
+	if p.worker.droppedCount() != dropped {
+		t.Fatal("the queue overflowed early")
+	}
+	return release
+}
+
+// A dropped withdrawal is acted on at once by the sweeper, while the
+// worker is still inside a call.
+func TestSourcesDroppedWithdrawalRemovedAtOnce(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	release := fillQueue(t, src, p, r1)
+	src.setRib(r1)
+	dropped := p.worker.droppedCount()
+	src.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	if p.worker.droppedCount() == dropped {
+		t.Fatal("the withdrawal was not dropped")
+	}
+	waitFor(t, "the sweeper to remove the groups of a dropped withdrawal", func() bool {
+		return !installed(ops, "10.1.9.0/24") && !installed(ops, "10.1.0.0/24")
+	})
+	if !installed(ops, "10.1.1.0/24") {
+		t.Fatalf("a group of a live source went: %v", sortedV4(ops))
+	}
+	release()
+	waitDelivered(t, m, "custom-behavior")
+	if got := sortedV4(ops); !slices.Equal(got, []string{"10.1.1.0/24"}) {
+		t.Fatalf("after recovery: %v", got)
+	}
+}
+
+// A live event held during a replay and dropped when the worker stops
+// while releasing the hold is reported, so its condemnations do not wait
+// for a delivery that never comes.
+func TestWorkerReportsDroppedHeldEvents(t *testing.T) {
+	gate, entered := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	var reported []uint64
+	var enter sync.Once
+	w := newWorker("drop", zap.NewNop(), func(context.Context, []byte) ([]byte, error) {
+		enter.Do(func() { close(entered) })
+		<-gate
+		return nil, nil
+	}, func(error) {}, func(*v1.PluginEventStatus) {}, nil, 0, nil)
+	w.onDrop = func(batch *v1.PluginEventBatch) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, ev := range batch.Events {
+			reported = append(reported, ev.Sequence)
+		}
+	}
+	w.submitLiveRoute(liveTestRoute(1))
+	<-entered
+	for i := range deliveryQueueDepth {
+		if !w.submitLiveRoute(liveTestRoute(uint64(i + 2))) {
+			t.Fatal("the queue filled early")
+		}
+	}
+	w.beginSnapshot()
+	w.submitLiveRoute(liveTestRoute(900))
+	released := make(chan struct{})
+	go func() {
+		w.endSnapshot()
+		close(released)
+	}()
+	closed := make(chan struct{})
+	go func() {
+		w.close()
+		close(closed)
+	}()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("releasing the hold did not end when the worker stopped")
+	}
+	close(gate)
+	<-closed
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(reported, []uint64{900}) {
+		t.Fatalf("reported drops %v, want [900]", reported)
+	}
+}
+
+// The worker calls onFail inside a failing delivery, before anything that
+// runs after one. The closure built for it removes the groups the failing
+// delivery condemned first, so they are gone before the instance restarts.
+func TestSourcesTrapRemovesBeforeRestart(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, p)
+	w := EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24"))
+	key, _ := inputSDKRoute(w).BGPKey()
+	seq := m.seq.Add(1)
+	p.input.sources.see(w, seq)
+	p.input.sources.hand(key, seq, nil, routeContextKey(w))
+	var atRestart []string
+	sweepBeforeFail(p.ops, func(error) { atRestart = sortedV4(ops) })(errors.New("trap"))
+	if slices.Contains(atRestart, "10.1.9.0/24") || slices.Contains(atRestart, "10.1.0.0/24") {
+		t.Fatalf("entries when the restart began: %v", atRestart)
+	}
+
+	// Through the worker: the call that is handed the withdrawal traps.
+	m2, src2, ops2, p2 := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m2, src2, ops2, p2)
+	script(t, p2, func(batch *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+		if withdrawing(batch) {
+			return nil, errors.New("trap")
+		}
+		return call()
+	})
+	src2.setRib(vpnPath(t, "10.1.1.0/24", "fd00:2::2"))
+	src2.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	waitDelivered(t, m2, "custom-behavior")
+	if got := sortedV4(ops2); !slices.Equal(got, []string{"10.1.1.0/24"}) {
+		t.Fatalf("entries after the trap and the restart: %v", got)
+	}
+}
+
+func setStale(p *plugin, d time.Duration) {
+	p.input.sources.mu.Lock()
+	defer p.input.sources.mu.Unlock()
+	p.input.sources.stale = d
+}
+
+// A withdrawal stuck behind a slow call is acted on once the stale bound
+// passes, not at once, and while the call is still running.
+func TestSourcesSlowDeliveryRemovedAfterStale(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	setStale(p, 300*time.Millisecond)
+	entered, release := stall(t, p)
+	src.emit("custom-behavior", r1)
+	waitEntered(t, entered)
+	seen := time.Now()
+	src.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	if !installed(ops, "10.1.9.0/24") {
+		t.Fatal("a queued withdrawal removed its group before its delivery or the stale bound")
+	}
+	waitFor(t, "the stale bound", func() bool { return !installed(ops, "10.1.9.0/24") })
+	if waited := time.Since(seen); waited < 300*time.Millisecond {
+		t.Fatalf("removed after %v, before the stale bound", waited)
+	}
+	release()
+	waitDelivered(t, m, "custom-behavior")
+}
+
+// An update that takes the path out of one context condemns the groups of
+// that context only.
+func TestSourcesContextChangeCondemnsThatContext(t *testing.T) {
+	policy := &v1.CplaneInputPolicy{Version: 1, MaxBatchEvents: 1, Contexts: []*v1.CplaneInputContext{
+		{Name: "all", Grants: []*v1.CplaneInputGrant{{Families: []string{"vpnv4"}, RouteTargets: []string{"65000:1", "65000:2"}}}},
+		{Name: "vpn", Grants: []*v1.CplaneInputGrant{{Families: []string{"vpnv4"}, RouteTargets: []string{"65000:1"}}}},
+	}}
+	m, src, ops, p := sourcesManager(t, policy)
+	r0 := vpnPath(t, "10.1.0.0/24", "fd00:2::1")
+	src.emit("custom-behavior", r0)
+	waitDelivered(t, m, "custom-behavior")
+	h := sourceOf(t, r0)
+	if err := putGroups(p.ops, vpnGroup("in-all", "all", "10.1.8.0/24", h), vpnGroup("in-vpn", "vpn", "10.1.9.0/24", h)); err != nil {
+		t.Fatal(err)
+	}
+	if got := sortedV4(ops); !slices.Equal(got, []string{"10.1.0.0/24", "10.1.8.0/24", "10.1.9.0/24"}) {
+		t.Fatalf("entries before the update: %v", got)
+	}
+	src.emit("custom-behavior", customInputRoute(t, "10.1.0.0/24", "fd00:2::1", "65000:2", false))
+	waitDelivered(t, m, "custom-behavior")
+	if got := sortedV4(ops); !slices.Equal(got, []string{"10.1.0.0/24", "10.1.8.0/24"}) {
+		t.Fatalf("entries after the path left vpn: %v", got)
+	}
+}
+
+// A declaration built before a withdrawal and committed after the demux
+// saw it is accepted but not applied and not kept.
+func TestSourcesDeclarationAfterWithdrawalIsNotApplied(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	r0, r1 := twoRoutes(t, m, src, ops, p)
+	entered, release := stall(t, p)
+	src.emit("custom-behavior", r1)
+	waitEntered(t, entered)
+	src.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	if err := putGroups(p.ops, vpnGroup("late", "vpn", "10.1.7.0/24", sourceOf(t, r0))); err != nil {
+		t.Fatalf("the commit was refused: %v", err)
+	}
+	if installed(ops, "10.1.7.0/24") {
+		t.Fatal("a group naming a withdrawn source was applied")
+	}
+	p.ops.mu.Lock()
+	kept := p.ops.groupDecl["late"] != nil
+	p.ops.mu.Unlock()
+	if kept {
+		t.Fatal("a group naming a withdrawn source was kept")
+	}
+	release()
+	waitDelivered(t, m, "custom-behavior")
+	if installed(ops, "10.1.7.0/24") || installed(ops, "10.1.9.0/24") {
+		t.Fatalf("entries after the withdrawal: %v", sortedV4(ops))
+	}
+}
+
+// trackedOps is a plugin's ops with a source tracker, outside a manager.
+func trackedOps(t *testing.T) (*PluginOps, *serviceFake, *sourceTracker) {
+	t.Helper()
+	p, f := compositionOps(t)
+	tracker := newSourceTracker(p.policy, zap.NewNop())
+	p.groups.sources = tracker
+	return p, f, tracker
+}
+
+// pathKeyOf is a withdrawal of a path, and the path's handle.
+func pathKeyOf(dest string) (*v1.PluginRoute, uint64) {
+	r := &v1.PluginRoute{IsWithdraw: true, Peer: "192.0.2.1", BgpPath: &v1.PluginBGPPath{Codec: bgp.BGPPathCodec, Afi: 1, Safi: 128, RouteKey: []byte(dest)}}
+	key, _ := inputSDKRoute(r).BGPKey()
+	return r, sourceHandle(key)
+}
+
+func handPath(tracker *sourceTracker, dest string, seq uint64, contexts ...string) {
+	r, _ := pathKeyOf(dest)
+	key, _ := inputSDKRoute(r).BGPKey()
+	tracker.hand(key, seq, contexts, "k")
+}
+
+func withSources(g *v1.PluginGroupReplace, sources ...uint64) *v1.PluginGroupReplace {
+	g.Sources = sources
+	return g
+}
+
+// A group declared while its source was live, pending until a replay is
+// published, is checked again when it is applied. A declaration naming a
+// source that is not live does not confirm its key in the replay, so the
+// complete declaration removes the old group of that key.
+func TestSourcesPendingGroupRecheckedAtApply(t *testing.T) {
+	p, f, tracker := trackedOps(t)
+	_, h1 := pathKeyOf("one")
+	w2, h2 := pathKeyOf("two")
+	handPath(tracker, "one", 1, "mobile")
+	handPath(tracker, "two", 2, "mobile")
+	if err := putGroups(p, withSources(grp("a", [2]byte{1, 1}), h1), withSources(grp("b", [2]byte{2, 2}), h1)); err != nil {
+		t.Fatal(err)
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.2/32/2")
+
+	p.beginInputReplay()
+	tracker.beginReplay(3)
+	handPath(tracker, "one", 4, "mobile")
+	handPath(tracker, "two", 5, "mobile")
+	// "a" is declared while "two" is live; "b" after its withdrawal was seen.
+	if err := putGroups(p, withSources(grp("a", [2]byte{1, 5}), h2)); err != nil {
+		t.Fatal(err)
+	}
+	tracker.see(w2, 6)
+	if err := completeGroups(p, withSources(grp("b", [2]byte{2, 6}), h2)); err != nil {
+		t.Fatalf("a commit naming a withdrawn source was refused: %v", err)
+	}
+	if err := p.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	// "a" stays as it was: its new declaration is dropped at apply, after
+	// confirming the key. "b" is removed by the complete declaration.
+	wantOwned(t, p, f, "10.0.0.1/32/1")
+	if n := p.PendingDeclarations(); n != 0 {
+		t.Fatalf("pending after publication: %d", n)
+	}
+}
+
+// A withdrawal and a new advertisement of the path, both seen before the
+// worker hands either over: the withdrawal's condemnation stays, and the
+// plugin's declaration after the advertisement puts the group back.
+func TestSourcesWithdrawAdvertiseKeepsCondemnation(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	script(t, p, func(batch *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+		if withdrawing(batch) {
+			return nil, nil // the plugin hears the advertisement only
+		}
+		return call()
+	})
+	entered, release := stall(t, p)
+	src.emit("custom-behavior", r1)
+	waitEntered(t, entered)
+	src.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	src.emit("custom-behavior", vpnPath(t, "10.1.0.0/24", "fd00:2::5"))
+	ops.takeWrites()
+	release()
+	waitDelivered(t, m, "custom-behavior")
+	writes := ops.takeWrites()
+	if !slices.Contains(writes, "delete v4 10.1.0.0/24") || !installed(ops, "10.1.0.0/24") {
+		t.Fatalf("writes %v, entries %v: want the group removed, then declared again", writes, sortedV4(ops))
+	}
+	if installed(ops, "10.1.9.0/24") {
+		t.Fatal("a group nobody declared again came back")
+	}
+}
+
+// A condemned group whose removal fails stays condemned, counts as pending
+// and is retried by the sweeper and before the next batch.
+func TestSourcesFailedRemovalIsRetried(t *testing.T) {
+	for _, retry := range []string{"sweeper", "before the next batch"} {
+		t.Run(retry, func(t *testing.T) {
+			m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+			_, r1 := twoRoutes(t, m, src, ops, p)
+			ops.failDelete("10.1.9.0/24")
+			src.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+			waitDelivered(t, m, "custom-behavior")
+			if !installed(ops, "10.1.9.0/24") {
+				t.Fatal("the removal did not fail")
+			}
+			if st, _ := m.StatsFor("custom-behavior"); st.PendingDeclarations != 1 {
+				t.Fatalf("pending with a failed removal: %d", st.PendingDeclarations)
+			}
+			ops.mu.Lock()
+			ops.failDel = ""
+			ops.mu.Unlock()
+			failedAt := time.Now()
+			if retry == "sweeper" {
+				waitFor(t, "the retry", func() bool { return !installed(ops, "10.1.9.0/24") })
+				if time.Since(failedAt) > 5*time.Second {
+					t.Fatal("retried later than the first delay")
+				}
+			} else {
+				src.emit("custom-behavior", r1)
+				waitDelivered(t, m, "custom-behavior")
+				if installed(ops, "10.1.9.0/24") {
+					t.Fatal("not retried before the next batch")
+				}
+			}
+			if st, _ := m.StatsFor("custom-behavior"); st.PendingDeclarations != 0 {
+				t.Fatalf("pending after the retry: %d", st.PendingDeclarations)
+			}
+		})
+	}
+}
+
+// An event without a path identity is not tracked; the worker fails the
+// input when it reaches it. A path whose contexts cannot be computed is in
+// none: the groups naming it are condemned and it is not live.
+func TestSourcesEventWithoutIdentityIsNotTracked(t *testing.T) {
+	policy, err := parseInputPolicy(customInputPolicy(1, 0), []bgp.Family{bgp.FamilyVPNv4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := newSourceTracker(policy, zap.NewNop())
+	if lost := tracker.see(&v1.PluginRoute{Family: "vpnv4"}, 1); lost || len(tracker.paths) != 0 {
+		t.Fatalf("an event without identity: lost %t, paths %d", lost, len(tracker.paths))
+	}
+
+	r := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+	key, _ := inputSDKRoute(r).BGPKey()
+	h := sourceHandle(key)
+	tracker.hand(key, 2, []string{"vpn"}, routeContextKey(r))
+	tracker.name("g", &outputGroup{context: "vpn", sources: []uint64{h}}, true)
+	if !tracker.live([]uint64{h}, "vpn") {
+		t.Fatal("a handed path is not live")
+	}
+	broken := proto.Clone(r).(*v1.PluginRoute)
+	broken.BgpPath.Attributes = [][]byte{{0xc0, 0x10, 0x03, 0x00, 0x02, 0x00}}
+	tracker.see(broken, 3)
+	if tracker.live([]uint64{h}, "vpn") {
+		t.Fatal("a path whose contexts cannot be computed is live")
+	}
+	if due, _ := tracker.takeDue(time.Now(), true); len(due) != 1 || due[0].key != "g" {
+		t.Fatalf("condemned %v", due)
+	}
+}
+
+// Two paths with one handle: the handle is never live, the groups naming
+// it are condemned, and it is said once.
+func TestSourceTrackerCollisionIsNeverLive(t *testing.T) {
+	policy, err := parseInputPolicy(customInputPolicy(1, 0), []bgp.Family{bgp.FamilyVPNv4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := newSourceTracker(policy, zap.NewNop())
+	core, logs := observer.New(zapcore.ErrorLevel)
+	tracker.logger = zap.New(core)
+	tracker.handle = func(sdk.BGPPathKey) uint64 { return 7 }
+	tracker.beginReplay(1)
+	a := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+	b := EncodeRouteEvent(vpnPath(t, "10.1.1.0/24", "fd00:2::2"))
+	ka, _ := inputSDKRoute(a).BGPKey()
+	kb, _ := inputSDKRoute(b).BGPKey()
+	tracker.hand(ka, 2, []string{"vpn"}, routeContextKey(a))
+	tracker.name("g", &outputGroup{context: "vpn", sources: []uint64{7}}, true)
+	if !tracker.live([]uint64{7}, "vpn") {
+		t.Fatal("the first path is not live")
+	}
+	tracker.see(b, 3)
+	tracker.hand(kb, 3, []string{"vpn"}, routeContextKey(b))
+	tracker.see(a, 4)
+	if tracker.live([]uint64{7}, "vpn") {
+		t.Fatal("a handle two paths share is live")
+	}
+	if due, _ := tracker.takeDue(time.Now(), true); len(due) == 0 || due[0].key != "g" {
+		t.Fatalf("condemned %v", due)
+	}
+	if n := logs.FilterMessageSnippet("share one source handle").Len(); n != 1 {
+		t.Fatalf("said %d times", n)
+	}
+}
+
+// Over its bound the tracker loses the plugin's input, and no source is
+// live until the next replay starts.
+func TestSourceTrackerOverBoundLosesInput(t *testing.T) {
+	m, src, _, p := sourcesManager(t, customInputPolicy(1, 1))
+	entered, release := stall(t, p)
+	outside := func(i int) bgp.RouteEvent {
+		return customInputRoute(t, "10.2."+string(rune('0'+i))+".0/24", "fd00:2::1", "65000:9", false)
+	}
+	src.emit("custom-behavior", outside(0))
+	waitEntered(t, entered)
+	for i := 1; i <= sourcePathsPerMaxPath; i++ {
+		src.emit("custom-behavior", outside(i))
+		if _, fault, _ := p.ops.InputState(); fault != "" {
+			t.Fatalf("input lost at %d paths", i)
+		}
+	}
+	src.emit("custom-behavior", outside(sourcePathsPerMaxPath+1))
+	if _, fault, _ := p.ops.InputState(); !strings.Contains(fault, "lost input") {
+		t.Fatalf("fault over the bound: %q", fault)
+	}
+	if p.input.sources.live(nil, "vpn") {
+		t.Fatal("a tracker over its bound reports sources live")
+	}
+	release()
+	waitDelivered(t, m, "custom-behavior")
+	if ready, fault, _ := p.ops.InputState(); !ready || fault != "" {
+		t.Fatalf("after the replay: ready %t fault %q", ready, fault)
+	}
+}
+
+// A replay that does not show a group's source removes the group at its
+// publication, though the plugin did not state its declaration complete.
+func TestSourcesReplayRemovesGroupsOfUnshownSources(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, p)
+	script(t, p, func(batch *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+		for _, ev := range batch.Events {
+			if ev.Kind == v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY {
+				return nil, nil // never declares at the end, never states it
+			}
+		}
+		return call()
+	})
+	src.setRib(vpnPath(t, "10.1.1.0/24", "fd00:2::2"))
+	m.snapshot(p)
+	waitDelivered(t, m, "custom-behavior")
+	if got := sortedV4(ops); !slices.Equal(got, []string{"10.1.1.0/24"}) {
+		t.Fatalf("entries after a replay without the first route: %v", got)
+	}
+}
+
+// When a worker stops, every condemnation is acted on before its groups
+// can pass to a successor.
+func TestSourcesHandoffRemovesCondemnedGroups(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	setStale(p, time.Hour)
+	// A withdrawal the stopped worker never delivers.
+	w := EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24"))
+	p.input.sources.see(w, m.seq.Add(1))
+	p.input.sweeper.close()
+	p.ops.settleCondemned()
+	if installed(ops, "10.1.0.0/24") || installed(ops, "10.1.9.0/24") || !installed(ops, "10.1.1.0/24") {
+		t.Fatalf("entries after the worker stopped: %v", sortedV4(ops))
+	}
+	if !p.ops.inputHandoffClean() {
+		t.Fatal("a successful removal left the handoff unclean")
+	}
+
+	// Through a replacement whose own replay cannot run: what the old
+	// generation was told is all that removes the groups.
+	m2, src2, ops2, p2 := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m2, src2, ops2, p2)
+	entered, release := stall(t, p2)
+	src2.emit("custom-behavior", r1)
+	waitEntered(t, entered)
+	src2.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	src2.mu.Lock()
+	src2.snapshotErr = errors.New("no rib")
+	src2.mu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- m2.Register(context.Background(), p2.reg) }()
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := sortedV4(ops2); !slices.Equal(got, []string{"10.1.1.0/24"}) {
+		t.Fatalf("entries handed to the successor: %v", got)
+	}
+	src2.mu.Lock()
+	src2.snapshotErr = nil
+	src2.mu.Unlock()
+
+	// A removal that still fails leaves the handoff unclean.
+	m3, src3, ops3, p3 := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m3, src3, ops3, p3)
+	ops3.failDelete("10.1.9.0/24")
+	p3.input.sources.see(EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24")), m3.seq.Add(1))
+	p3.input.sweeper.close()
+	p3.ops.settleCondemned()
+	if p3.ops.inputHandoffClean() {
+		t.Fatal("a failed removal left the handoff clean")
+	}
+}
+
+// A successor adopts its predecessor's groups and checks them against the
+// events it saw since it began: a group whose source such an event took
+// away is removed.
+func TestSourcesHandoffCondemnsOnEventsSeenBySuccessor(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, p)
+	ctx := context.Background()
+	next, err := m.build(ctx, p.reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.teardown(ctx, next) })
+	next.input.sources.see(EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24")), m.seq.Add(1))
+	next.ops.inheritGroups(p.ops)
+	waitFor(t, "the adopted groups of a withdrawn source to go", func() bool {
+		return !installed(ops, "10.1.0.0/24") && !installed(ops, "10.1.9.0/24")
+	})
+	if !installed(ops, "10.1.1.0/24") {
+		t.Fatalf("an adopted group of a live source went: %v", sortedV4(ops))
+	}
+}

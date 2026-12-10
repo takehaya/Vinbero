@@ -1269,6 +1269,11 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 	if err != nil {
 		return nil, err
 	}
+	var sources *sourceTracker
+	if policy != nil {
+		sources = newSourceTracker(policy, ops.logger)
+		ops.groups.sources = sources
+	}
 	cache, lease := m.registrationCompilationCache(reg)
 	inst, err := m.instantiate(ctx, reg, config, ops, cache)
 	if err != nil {
@@ -1277,15 +1282,17 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		return nil, err
 	}
 	p := &plugin{name: reg.Name, reg: reg, inst: inst, ops: ops, counters: newCounters(), config: config, compilationCache: cache, cacheLease: lease}
+	onFail := func(err error) { m.instanceFailed(p, err) }
 	if policy != nil {
-		p.input = &inputDelivery{policy: policy}
+		p.input = &inputDelivery{policy: policy, sources: sources}
+		onFail = sweepBeforeFail(ops, onFail)
 	}
 	interval := reg.TickInterval
 	if interval > 0 && interval < MinTickInterval {
 		interval = MinTickInterval
 	}
 	p.worker = newWorker(reg.Name, m.logger, inst.HandleEvents,
-		func(err error) { m.instanceFailed(p, err) },
+		onFail,
 		func(status *v1.PluginEventStatus) { m.delivered(p, status) },
 		func() error { return m.tick(p) },
 		interval,
@@ -1299,6 +1306,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 				m.retryForwardingCleanup()
 			}
 			ops.RetryPending()
+			ops.sweepCondemned(false, true)
 			m.mu.Lock()
 			m.repayInputRecoveryLocked(p)
 			m.mu.Unlock()
@@ -1315,6 +1323,14 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 			contexts.Contexts = append(contexts.Contexts, c.Name)
 		}
 		p.worker.contextBytes = proto.Size(contexts)
+		p.worker.afterBatch = func() { ops.sweepCondemned(false, false) }
+		p.worker.onDrop = func(batch *v1.PluginEventBatch) {
+			for _, ev := range batch.Events {
+				sources.dropped(ev.Sequence)
+			}
+		}
+		p.input.sweeper = startSweeper(func() time.Duration { return ops.sweepCondemned(false, false) })
+		sources.wake = p.input.sweeper.wake
 	}
 	p.worker.prepare = func(batch *v1.PluginEventBatch) (*v1.PluginEventBatch, error) {
 		for _, ev := range batch.Events {
@@ -1451,6 +1467,12 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// Waits for the batch already inside the guest, so the instance is
 		// not closed out from under a running call.
 		p.worker.close()
+	}
+	if p.input != nil && p.input.sweeper != nil {
+		// No delivery will return any more: every condemned group goes
+		// now, before a successor can take the groups over.
+		p.input.sweeper.close()
+		p.ops.settleCondemned()
 	}
 	if err := p.inst.Close(ctx); err != nil {
 		m.logger.Warn("closing plugin instance", zap.String("plugin", p.name), zap.Error(err))
@@ -1979,7 +2001,18 @@ func (m *Manager) handlerFor(name string) bgp.RouteHandler {
 		if !ok || dead {
 			return
 		}
-		if !p.worker.submitLiveRoute(m.routeBatch(ev)) && p.reg.Input != nil {
+		batch := m.routeBatch(ev)
+		seq := batch.Events[0].Sequence
+		// Seen before it is queued, so a drop still counts.
+		lost := p.input.tracker().see(batch.Events[0].Route, seq)
+		accepted := p.worker.submitLiveRoute(batch)
+		if !accepted {
+			p.input.tracker().dropped(seq)
+		}
+		if lost {
+			p.worker.owe()
+		}
+		if (!accepted || lost) && p.reg.Input != nil {
 			p.ops.noteInputLoss()
 		}
 

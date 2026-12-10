@@ -32,6 +32,9 @@ type outputGroup struct {
 	context  string
 	sources  []uint64
 	headends map[headendOutput]bpf.HeadendEntry
+	// gen is the source tracker's condemnation number read before the
+	// group's sources were checked (sources.go).
+	gen uint64
 }
 
 // groupStore is one plugin's applied groups. It is read and changed only
@@ -44,6 +47,14 @@ type groupStore struct {
 	// declaration is applied as the store's difference; zero applies the
 	// next declaration in full.
 	stamp headend.Stamp
+	// sources is the plugin's source tracker, which indexes the groups by
+	// the sources they name; nil for a plugin without an input policy. It
+	// is set when the plugin is built and never changes.
+	sources *sourceTracker
+	// condemned is the groups to remove because a source they name is not
+	// live, each with the condemnation's number: a group applied with a
+	// stamp at least that is a replacement and stays.
+	condemned map[string]uint64
 }
 
 // groupReplace is one group's outputs after a declaration. A group with no
@@ -53,6 +64,7 @@ type groupReplace struct {
 	context string
 	sources []uint64
 	v4, v6  []HeadendDesired
+	gen     uint64
 }
 
 // groupTxn is a declaration checked against the store and not yet applied.
@@ -90,7 +102,7 @@ func (s *groupStore) begin(replaces []groupReplace) (*groupTxn, error) {
 // named by another replaced group, nor held by a group the declaration
 // keeps.
 func (t *groupTxn) build(g groupReplace) (*outputGroup, error) {
-	out := &outputGroup{context: g.context, sources: g.sources, headends: make(map[headendOutput]bpf.HeadendEntry, len(g.v4)+len(g.v6))}
+	out := &outputGroup{context: g.context, sources: g.sources, gen: g.gen, headends: make(map[headendOutput]bpf.HeadendEntry, len(g.v4)+len(g.v6))}
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		set := g.v4
 		if af == AFv6 {
@@ -197,25 +209,51 @@ func (t *groupTxn) commit(stamp headend.Stamp) {
 					delete(s.byOutput, o)
 				}
 			}
+			s.sources.name(key, old, false)
 		}
 	}
 	for key, next := range t.next {
-		if next == nil {
-			delete(s.groups, key)
-			continue
-		}
-		s.groups[key] = next
-		for o := range next.headends {
-			s.byOutput[o] = key
-		}
+		s.install(key, next)
 	}
 	s.stamp = stamp
+}
+
+// install puts one replaced group in place. A replacement stamped after
+// the group's condemnation ends it.
+func (s *groupStore) install(key string, next *outputGroup) {
+	if next == nil {
+		delete(s.groups, key)
+		delete(s.condemned, key)
+		return
+	}
+	s.groups[key] = next
+	for o := range next.headends {
+		s.byOutput[o] = key
+	}
+	s.sources.name(key, next, true)
+	if gen, ok := s.condemned[key]; ok && next.gen >= gen {
+		delete(s.condemned, key)
+	}
+}
+
+// condemn marks a group for removal unless it was applied after the
+// condemnation gen.
+func (s *groupStore) condemn(key string, gen uint64) {
+	g := s.groups[key]
+	if g == nil || g.gen >= gen {
+		return
+	}
+	if s.condemned == nil {
+		s.condemned = map[string]uint64{}
+	}
+	s.condemned[key] = max(s.condemned[key], gen)
 }
 
 // reset forgets every group, after the plugin's outputs were removed
 // outside the store. The next declaration is applied in full.
 func (s *groupStore) reset() {
-	s.groups, s.byOutput, s.stamp = nil, nil, 0
+	s.groups, s.byOutput, s.stamp, s.condemned = nil, nil, 0, nil
+	s.sources.groupsReset()
 }
 
 // keyed is the keys of the groups a GROUPS declaration made, sorted.
