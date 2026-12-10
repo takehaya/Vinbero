@@ -300,3 +300,44 @@ func TestCheckL2ReportsInconsistencies(t *testing.T) {
 		})
 	}
 }
+
+// attachDetachFails refuses the device attach (so ADD fails) and the detach
+// (so its teardown fails too).
+type attachDetachFails struct{ *fakeDaemon }
+
+func (attachDetachFails) AttachDevice(context.Context, string, string) error {
+	return errors.New("attach refused")
+}
+
+func (attachDetachFails) DetachDevice(context.Context, string) error {
+	return errors.New("detach refused")
+}
+
+// When the cleanup after a failed ADD also fails, the ADD's error carries it;
+// a cleanup that succeeds does not change the error.
+func TestAddReportsCleanupFailure(t *testing.T) {
+	t.Run("cleanup fails", func(t *testing.T) {
+		p, _, _ := newTestPlugin(t, "10.100.1.5/24")
+		d := p.Daemon("").(*fakeDaemon)
+		p.Daemon = func(string) Daemon { return attachDetachFails{d} }
+		_, err := p.Add(testArgs("c1", "tenant-a", 100, ""))
+		if err == nil {
+			t.Fatal("ADD succeeded although the attach was refused")
+		}
+		if !strings.Contains(err.Error(), "attach refused") || !strings.Contains(err.Error(), "cleanup: detach refused") {
+			t.Errorf("ADD = %v, want the original error and the cleanup error", err)
+		}
+	})
+
+	t.Run("cleanup succeeds", func(t *testing.T) {
+		p, r, _ := newTestPlugin(t, "10.100.1.5/24")
+		r.fail = "rpc device-attach"
+		_, err := p.Add(testArgs("c1", "tenant-a", 100, ""))
+		if err == nil || !strings.Contains(err.Error(), "injected failure: rpc device-attach") {
+			t.Fatalf("ADD = %v", err)
+		}
+		if strings.Contains(err.Error(), "cleanup:") {
+			t.Errorf("ADD = %v, want no cleanup note after a successful teardown", err)
+		}
+	})
+}
