@@ -123,3 +123,41 @@ func TestSidHoldRPCs(t *testing.T) {
 		t.Errorf("holds left: %+v", left)
 	}
 }
+
+// P3 with a zero hold time (production today): the flush counts the
+// operator SIDs it deleted, leaves another owner's SID, and makes no hold.
+func TestSidFunctionFlushCountsWithoutHolds(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Fatalf("BPF collection load failed (run with sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	ops := bpf.NewMapOperations(objs)
+	if err := ops.OpenSidIdentities("", zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ops.CloseSidIdentities() })
+	s := NewSidFunctionServer(ops, nil, nil, zap.NewNop())
+	ctx := context.Background()
+	end := v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END
+	created, err := s.SidFunctionCreate(ctx, connect.NewRequest(&v1.SidFunctionCreateRequest{SidFunctions: []*v1.SidFunction{
+		{TriggerPrefix: "fd00:1:21::1/128", Action: end}, {TriggerPrefix: "fd00:1:21::2/128", Action: end},
+	}}))
+	if err != nil || len(created.Msg.Errors) != 0 {
+		t.Fatalf("SidFunctionCreate: %v %v", err, created)
+	}
+	if err := ops.CreateSidFunctionAs("fd00:1:21::3/128", &bpf.SidFunctionEntry{Action: uint8(end)}, nil, bpf.OwnerBuiltin, sidhold.Unknown); err != nil {
+		t.Fatal(err)
+	}
+	flushed, err := s.SidFunctionFlush(ctx, connect.NewRequest(&v1.SidFunctionFlushRequest{ReleaseHolds: true}))
+	if err != nil || flushed.Msg.DeletedCount != 2 || flushed.Msg.ReleasedHoldCount != 0 {
+		t.Fatalf("flush: %v %+v, want 2 deleted, 0 released", err, flushed)
+	}
+	entries, err := ops.ListSidFunctions()
+	if err != nil || len(entries) != 1 {
+		t.Errorf("left %v (%v), want the built-in SID only", entries, err)
+	}
+	if holds, _ := ops.ListSidHolds(); len(holds) != 0 {
+		t.Errorf("holds %+v, want none", holds)
+	}
+}
