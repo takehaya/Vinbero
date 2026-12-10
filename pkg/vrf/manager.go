@@ -80,12 +80,27 @@ type AC struct {
 // NoUnreachableDefault leaves the routing table without the unreachable
 // default the mechanics layer otherwise adds, so a miss in the table goes on
 // to the main table.
+//
+// EnableL3mdevRule and L3mdevRuleOptOut are enable_l3mdev_rule set to true
+// and to false. Neither set is the default: Reconcile keeps the l3mdev rule
+// while the VRF has an AC (L3mdevRuleKeeper). True also adds it when the
+// device is made; false opts out, with a warning while the VRF has an AC.
 type Device struct {
 	TableID              uint32
 	Members              []string
 	EnableL3mdevRule     bool
+	L3mdevRuleOptOut     bool
 	NoUnreachableDefault bool
 	Ifindex              uint32
+}
+
+// L3mdevRule is the device's enable_l3mdev_rule: nil when it is not set.
+func (d Device) L3mdevRule() *bool {
+	if !d.EnableL3mdevRule && !d.L3mdevRuleOptOut {
+		return nil
+	}
+	on := d.EnableL3mdevRule
+	return &on
 }
 
 // Bridge is the L2 bridge-domain facet of a VRF: the Linux bridge End.DT2 /
@@ -127,11 +142,15 @@ type VRF struct {
 // Manager owns the VRF objects, the id allocator (monotonic; 0 reserved for the
 // global VRF), the global policy, and the ingress_vrf_map programming.
 type Manager struct {
-	mu     sync.RWMutex
-	byName map[string]*VRF
-	byID   map[uint32]string
-	nextID uint32
-	policy Policy
+	mu           sync.RWMutex
+	l3mdevKeeper L3mdevRuleKeeper
+	// l3mdevMapping is the ingress mapping the last reconcile programmed,
+	// for KeepL3mdevRule between reconciles.
+	l3mdevMapping map[bpf.IngressACKey]uint32
+	byName        map[string]*VRF
+	byID          map[uint32]string
+	nextID        uint32
+	policy        Policy
 	// runtimeACs are the ACs added over the API that have resolved at least
 	// once (MarkRuntimeAC). Unlike config-declared ACs, one whose interface
 	// disappears is skipped by Reconcile, and they are what Save persists.
@@ -928,7 +947,7 @@ type DeviceOps interface {
 	// CreateVrf returns the device's ifindex. A non-zero ifindex with an
 	// error means the device exists (with its routes and members) but its
 	// record could not be saved.
-	CreateVrf(name string, tableID uint32, members []string, enableL3mdevRule, noUnreachableDefault bool) (uint32, error)
+	CreateVrf(name string, tableID uint32, members []string, l3mdevRule *bool, noUnreachableDefault bool) (uint32, error)
 	DeleteVrf(name string) error
 }
 
@@ -981,11 +1000,16 @@ func (m *Manager) CreateDevice(name string, d Device, ops DeviceOps) (VRF, error
 	}
 	m.mu.RLock()
 	err := m.allocatableLocked(name)
+	if v := m.byName[name]; err == nil && v != nil && v.Device != nil && d.L3mdevRule() == nil {
+		// A request that leaves enable_l3mdev_rule unset keeps what the
+		// device has, as the device's state record does.
+		d.EnableL3mdevRule, d.L3mdevRuleOptOut = v.Device.EnableL3mdevRule, v.Device.L3mdevRuleOptOut
+	}
 	m.mu.RUnlock()
 	if err != nil {
 		return VRF{}, err
 	}
-	ifindex, err := ops.CreateVrf(name, d.TableID, d.Members, d.EnableL3mdevRule, d.NoUnreachableDefault)
+	ifindex, err := ops.CreateVrf(name, d.TableID, d.Members, d.L3mdevRule(), d.NoUnreachableDefault)
 	if err != nil {
 		if ifindex != 0 {
 			// The device is there though its record is not saved: the facet
@@ -1254,6 +1278,91 @@ type Programmer interface {
 	SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8) error
 }
 
+// L3mdevRuleKeeper keeps the kernel's l3mdev ip rule for the VRFs whose ACs
+// the kernel may route packets from (a packet the data plane passes up).
+//
+//   - need are the VRFs with a kernel device that set enable_l3mdev_rule to
+//     true, or leave it unset and have an AC in the ingress map.
+//   - optedOut are the VRFs with a kernel device and an AC that set it to
+//     false.
+//   - tables maps the AC interfaces and the device names of the VRFs with an
+//     AC (in need or optedOut) to their VRFs' tables. An interface with VLAN
+//     ACs in several VRFs has each of their tables.
+//
+// *netresource.ResourceManager satisfies it.
+type L3mdevRuleKeeper interface {
+	KeepL3mdevRule(need, optedOut []string, tables map[string][]uint32)
+}
+
+// SetL3mdevRuleKeeper sets what Reconcile hands the VRFs with ACs to. Without
+// one, Reconcile leaves the ip rules alone.
+func (m *Manager) SetL3mdevRuleKeeper(k L3mdevRuleKeeper) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.l3mdevKeeper = k
+}
+
+// KeepL3mdevRule hands the keeper the VRFs as they are now, with the ACs the
+// last reconcile programmed. Call it after a change that gives a VRF with
+// ACs a kernel device: such a change needs no ingress reconcile, but the
+// VRF now needs the l3mdev rule (or, opted out, its warning).
+func (m *Manager) KeepL3mdevRule() {
+	snaps, _ := m.reconcileSnapshot()
+	m.mu.RLock()
+	mapping := m.l3mdevMapping
+	m.mu.RUnlock()
+	m.keepL3mdevRule(snaps, mapping)
+}
+
+// keepL3mdevRule hands the keeper the VRFs with a kernel device, split as
+// L3mdevRuleKeeper says. An AC counts while it is in mapping (one whose
+// interface is gone does not).
+func (m *Manager) keepL3mdevRule(snaps []acSnapshot, mapping map[bpf.IngressACKey]uint32) {
+	m.mu.Lock()
+	k := m.l3mdevKeeper
+	m.l3mdevMapping = mapping
+	m.mu.Unlock()
+	if k == nil {
+		return
+	}
+	live := make(map[uint32]bool, len(mapping))
+	for _, id := range mapping {
+		live[id] = true
+	}
+	var need, optedOut []string
+	tables := map[string][]uint32{}
+	for _, s := range snaps {
+		if !s.device {
+			continue
+		}
+		switch {
+		case s.l3mdevOn:
+			need = append(need, s.name)
+		case !live[s.id]:
+			continue
+		case s.l3mdevOptOut:
+			optedOut = append(optedOut, s.name)
+		default:
+			need = append(need, s.name)
+		}
+		if !live[s.id] {
+			continue
+		}
+		tables[s.name] = addTable(tables[s.name], s.table)
+		for _, ac := range s.acs {
+			tables[ac.Interface] = addTable(tables[ac.Interface], s.table)
+		}
+	}
+	k.KeepL3mdevRule(need, optedOut, tables)
+}
+
+func addTable(tables []uint32, t uint32) []uint32 {
+	if slices.Contains(tables, t) {
+		return tables
+	}
+	return append(tables, t)
+}
+
 // Reconcile resolves every VRF's AC interface names to ifindexes and programs
 // ingress_vrf_map ({ifindex, vlan} -> vrf_id) plus the global policy. As the
 // single owner of ingress_vrf_map it does a full make-before-break replace
@@ -1293,6 +1402,7 @@ func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Prog
 	if err := prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction); err != nil {
 		return done, err
 	}
+	m.keepL3mdevRule(snaps, mapping)
 	if len(gone) > 0 && m.dropGoneACs(gone) {
 		return m.SaveLater(), nil
 	}
@@ -1322,6 +1432,13 @@ type acSnapshot struct {
 	// withIf those of them that go with their interface.
 	runtime map[AC]bool
 	withIf  map[AC]bool
+	// device is whether the VRF has a kernel device, table its table, and
+	// l3mdevOn and l3mdevOptOut whether it sets enable_l3mdev_rule to true
+	// or to false.
+	device       bool
+	table        uint32
+	l3mdevOn     bool
+	l3mdevOptOut bool
 }
 
 // reconcileSnapshot copies the VRFs (in name order), their ACs, and the
@@ -1342,6 +1459,10 @@ func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
 	for _, name := range names {
 		v := m.byName[name]
 		s := acSnapshot{name: v.Name, id: v.ID, acs: append([]AC(nil), v.ACs...), runtime: map[AC]bool{}, withIf: map[AC]bool{}}
+		if v.Device != nil {
+			s.device, s.table = true, v.Device.TableID
+			s.l3mdevOn, s.l3mdevOptOut = v.Device.EnableL3mdevRule, v.Device.L3mdevRuleOptOut
+		}
 		for _, ac := range v.ACs {
 			if _, ok := m.runtimeACs[runtimeACKey{v.Name, ac}]; ok {
 				s.runtime[ac] = true

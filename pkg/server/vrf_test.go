@@ -68,7 +68,7 @@ type fakeVrfDeviceOps struct {
 	noUnreachable map[string]bool
 }
 
-func (f *fakeVrfDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev, noUnreachable bool) (uint32, error) {
+func (f *fakeVrfDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev *bool, noUnreachable bool) (uint32, error) {
 	if f.createErr != nil {
 		return 0, f.createErr
 	}
@@ -564,7 +564,7 @@ func TestVrfServer_Show(t *testing.T) {
 func TestVrfServer_Create(t *testing.T) {
 	s, _, dev := newTestVrfServerFull()
 	resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
-		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100, EnableL3MdevRule: true}},
+		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100, EnableL3MdevRule: proto.Bool(true)}},
 	}))
 	if err != nil {
 		t.Fatalf("VrfCreate: %v", err)
@@ -1982,5 +1982,33 @@ func TestVrfServer_ShowSkipMemberCheck(t *testing.T) {
 	want.GetVrfs()[0].MembersWithoutAc = nil
 	if !proto.Equal(light, want) {
 		t.Errorf("show skipping the member check = %v, want %v", light, want)
+	}
+}
+
+type l3mdevKeeperCalls struct{ need [][]string }
+
+func (k *l3mdevKeeperCalls) KeepL3mdevRule(need, _ []string, _ map[string][]uint32) {
+	k.need = append(k.need, need)
+}
+
+// VrfCreate that gives an ingress-only VRF with ACs its kernel device tells
+// the l3mdev rule keeper, which then counts the VRF.
+func TestVrfServer_CreateDeviceForAVRFWithACsKeepsTheL3mdevRule(t *testing.T) {
+	s, _ := newTestVrfServer()
+	k := &l3mdevKeeperCalls{}
+	s.mgr.SetL3mdevRuleKeeper(k)
+	if _, err := s.VrfAcAdd(context.Background(), connect.NewRequest(&v1.VrfAcAddRequest{
+		Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: "eth0", Vlan: 100},
+	})); err != nil {
+		t.Fatalf("VrfAcAdd: %v", err)
+	}
+	resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("VrfCreate: %v %v", err, resp.Msg.GetErrors())
+	}
+	if len(k.need) == 0 || !slices.Equal(k.need[len(k.need)-1], []string{"tenant-a"}) {
+		t.Errorf("keeper calls %v, want the last one to need [tenant-a]", k.need)
 	}
 }

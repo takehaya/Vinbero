@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -360,6 +361,16 @@ func (e *decapLive) podSide() {
 	lo, err := h.LinkByName("lo")
 	must(t, "pod lo", err)
 	must(t, "pod lo up", h.LinkSetUp(lo))
+	// The node must not learn the gateway fe80::3 before the IPv4-via-IPv6
+	// case resolves it, and it learns every address the pod sends a Router
+	// or Neighbor Solicitation from (the node forwards, so it takes an RS as
+	// a router does, RFC 4861 6.2.6). The pod sends both from one of its
+	// link-local addresses, fe80::3 or the one the kernel adds: which one
+	// depends on the order they were set up in and on the kernel version.
+	// So the pod sends no RS
+	// here, and below it gets the node's link-local address as a permanent
+	// neighbour, so it never probes it with an NS either.
+	nsExec(t, e.pod, "sysctl", "-qw", "net.ipv6.conf.dl-p.router_solicitations=0")
 	must(t, "pod up", h.LinkSetUp(p))
 	for _, a := range []string{dlPod4 + "/32", dlPod4Via + "/32", dlForged + "/32", dlPod6 + "/128", dlPodLL + "/64"} {
 		addAddr(t, h, p, a)
@@ -371,7 +382,7 @@ func (e *decapLive) podSide() {
 		_, dst, _ := net.ParseCIDR(d)
 		must(t, "pod default "+d, h.RouteAdd(&netlink.Route{LinkIndex: p.Attrs().Index, Dst: dst, Scope: netlink.SCOPE_LINK}))
 	}
-	for _, ip := range []string{dlSnd4, dlSnd6} {
+	for _, ip := range []string{dlSnd4, dlSnd6, eui64LinkLocal(dlMACh).String()} {
 		must(t, "pod neighbour "+ip, h.NeighSet(&netlink.Neigh{
 			LinkIndex: p.Attrs().Index, Family: familyOf(ip), State: netlink.NUD_PERMANENT,
 			IP: net.ParseIP(ip), HardwareAddr: dlMACh,
@@ -473,6 +484,23 @@ func (e *decapLive) dump() string {
 	return b.String()
 }
 
+// eui64LinkLocal is the link-local address the kernel gives a link with
+// the MAC address mac (addr_gen_mode eui64, the default).
+func eui64LinkLocal(mac net.HardwareAddr) net.IP {
+	return net.IP{0xfe, 0x80, 0, 0, 0, 0, 0, 0, mac[0] ^ 2, mac[1], mac[2], 0xff, 0xfe, mac[3], mac[4], mac[5]}
+}
+
+// forgetNeigh deletes the node's neighbour entry for ip on the link
+// ifindex, if there is one: a case that needs the neighbour unresolved makes
+// it so rather than assume that nothing on the link has resolved it yet.
+func forgetNeigh(t *testing.T, ifindex int, ip string) {
+	t.Helper()
+	err := netlink.NeighDel(&netlink.Neigh{LinkIndex: ifindex, Family: familyOf(ip), IP: net.ParseIP(ip)})
+	if err != nil && !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("delete the neighbour entry for %s: %v", ip, err)
+	}
+}
+
 // neighValid reports whether the node has a usable neighbour entry for ip on
 // the link ifindex.
 func neighValid(t *testing.T, ifindex int, ip string) bool {
@@ -498,6 +526,7 @@ func TestDecapNoNeighHandOverInVRF(t *testing.T) {
 	for _, pod := range []string{dlPod4, dlPod6} {
 		t.Run(pod, func(t *testing.T) {
 			e.t = t
+			forgetNeigh(t, e.host.Attrs().Index, pod)
 			if neighValid(t, e.host.Attrs().Index, pod) {
 				t.Fatalf("the node already has a neighbour entry for %s", pod)
 			}
@@ -527,6 +556,7 @@ func TestDecapNoNeighHandOverInVRF(t *testing.T) {
 	// answers with an IPv6 next hop for an IPv4 packet.
 	t.Run("IPv4 via an IPv6 gateway", func(t *testing.T) {
 		e.t = t
+		forgetNeigh(t, e.host.Attrs().Index, dlPodLL)
 		if neighValid(t, e.host.Attrs().Index, dlPodLL) {
 			t.Fatalf("the node already has a neighbour entry for %s", dlPodLL)
 		}
