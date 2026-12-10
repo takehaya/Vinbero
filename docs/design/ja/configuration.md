@@ -233,6 +233,8 @@ settings:
       max_memory_pages: 2048   # 128 MiB
 ```
 
+`max_local_sids` を下げて再起動すると、新しい quota より多くの local SID を持ったままの plugin があり得ます。そうした plugin でも、拒否するのは持っている数を増やす宣言だけです。持っている数を超えない宣言は受け付けます。同じ集合や減らした集合のほか、名前を入れ替えた集合も通ります。plugin は quota に向けて減らせ、scope を狭めたときの撤去も止まりません。持っている数は `vinbero plugin cplane stats` の `SIDS` 列に `持っている数/quota` で出ます。
+
 `limits` は登録の時点の値を登録と一緒に保存します。再起動後の restore は保存した値を使うので、設定を変えた値はその後に登録した plugin に効きます。登録済みの plugin に当てるには登録し直します。設定で指定しなかった項目は保存せず、その時点の設定か既定値を使います。native controller は `max_module_bytes` と `max_memory_pages` の対象外で、`call_timeout_ms` は host の関数を呼んだときと処理が戻ったときに確かめるだけです (実行中の処理は止めません)。
 
 WASM の plugin が使っている memory は `vinbero plugin cplane stats` の `MEM_PAGES` に `現在/最大/上限` の page 数で出ます ([cplane-plugin.md](cplane-plugin.md#運用))。

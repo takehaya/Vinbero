@@ -796,6 +796,8 @@ scope の縮小は plugin の desired-set 宣言だけでは直りません。�
 おり、狭い scope で restore した plugin はそれを 1 つも触れないためです。
 headend はまだ許される部分集合を desired set として apply します。local SID は
 削除する名前だけを選び、残す SID の再作成を伴わずに prune します。
+残す SID の数が `max_local_sids` を超えていても、持っている数より減るので、quota は
+この prune を拒否しません。
 
 capability を削除した場合も、scope が変わらなくても host がその種類の状態を
 撤去します。権限を失った plugin は空集合の宣言もできないためです。
@@ -997,6 +999,8 @@ WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と�
 transaction) に入れられる entry の数は、その宣言が数えられる quota に合わせます。headend の
 宣言は headend の quota、広告と local SID はそれぞれの quota、composition は headend と広告の
 quota の合計です。下限は 4096、上限は 131072 で、無制限の quota でも 1 回の宣言はこの上限までです。
+local SID の宣言には、plugin が持っている SID の数までも入れられます。quota を下げた後も、
+持っている集合を宣言し直せるようにするためです。
 宣言の大きさは許される entry 1 件あたり 512 byte (wire の大きさ) までで、16 MiB を下回りません。
 envelope の `max_paths` を送らない古い host と、その field を知らない古い SDK で作った guest では
 既定の 4096 path のままなので、それを超える経路を持つには host と guest の両方をこの版にします。
