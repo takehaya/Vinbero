@@ -292,3 +292,93 @@ func TestSIDPortsWithoutACNeedsTheVRFDevice(t *testing.T) {
 		t.Errorf("ifindex 20 reused by another VRF: ports = %+v, want only eth2", got)
 	}
 }
+
+func setDevices(t *testing.T, m *Manager, devs map[string]Device) {
+	t.Helper()
+	for name, d := range devs {
+		d.NoUnreachableDefault = true
+		if _, err := m.SetDevice(name, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func wantSIDPorts(t *testing.T, got []SIDPort, want ...string) {
+	t.Helper()
+	var names []string
+	for _, p := range got {
+		names = append(names, p.VRF+"/"+p.Interface)
+	}
+	if !slices.Equal(names, want) {
+		t.Errorf("ports = %v, want %v", names, want)
+	}
+}
+
+// A record whose device went outside Vinbero keeps its ifindex. When the
+// kernel gives it to a new VRF's device on the same table, the port is
+// named under the new VRF: the stale record, though it sorts after the new
+// one, matches no live link by name.
+func TestSIDPortsWithoutACIgnoresAStaleRecord(t *testing.T) {
+	m := NewManager()
+	setDevices(t, m, map[string]Device{
+		"z-old": {TableID: 100, Ifindex: 20},
+		"a-new": {TableID: 100, Ifindex: 20},
+	})
+	links := Links{
+		9:  {Name: "eth9", XDP: true, Master: 20},
+		20: {Name: "a-new", IsVrf: true, VrfTable: 100},
+	}
+	wantSIDPorts(t, m.SIDPortsWithoutAC(links), "a-new/eth9")
+
+	// A link that took the name on another table, or that is no VRF
+	// device, is not the VRF's device.
+	links[20] = LinkInfo{Name: "z-old", IsVrf: true, VrfTable: 200}
+	wantSIDPorts(t, m.SIDPortsWithoutAC(links))
+	links[20] = LinkInfo{Name: "z-old"}
+	wantSIDPorts(t, m.SIDPortsWithoutAC(links))
+}
+
+// vinberod adopts the link a lookup by the VRF's name finds, which may be
+// an altname. Such a VRF's ports are named, wherever its device now is.
+func TestSIDPortsWithoutACFindsTheDeviceByAltname(t *testing.T) {
+	m := NewManager()
+	setDevices(t, m, map[string]Device{"tenant-production": {TableID: 100, Ifindex: 30}})
+	links := Links{
+		9:  {Name: "eth9", XDP: true, Master: 20},
+		20: {Name: "vrf0", AltNames: []string{"tenant-production"}, IsVrf: true, VrfTable: 100},
+	}
+	wantSIDPorts(t, m.SIDPortsWithoutAC(links), "tenant-production/eth9")
+}
+
+// Two VRFs on one table: each port is named under the VRF whose device it
+// is enslaved to, whatever ifindexes the records stored; and a device two
+// records reach (by its name and an altname) gets one VRF.
+func TestSIDPortsWithoutACTwoVRFsOnOneTable(t *testing.T) {
+	m := NewManager()
+	setDevices(t, m, map[string]Device{
+		"vrf-a": {TableID: 100, Ifindex: 21},
+		"vrf-b": {TableID: 100, Ifindex: 20},
+	})
+	links := Links{
+		8:  {Name: "eth8", XDP: true, Master: 21},
+		9:  {Name: "eth9", XDP: true, Master: 20},
+		20: {Name: "vrf-a", IsVrf: true, VrfTable: 100},
+		21: {Name: "vrf-b", IsVrf: true, VrfTable: 100},
+	}
+	wantSIDPorts(t, m.SIDPortsWithoutAC(links), "vrf-b/eth8", "vrf-a/eth9")
+
+	for _, alias := range []string{"a-alias", "z-alias"} {
+		t.Run("one device, two names: "+alias, func(t *testing.T) {
+			m := NewManager()
+			setDevices(t, m, map[string]Device{
+				alias:  {TableID: 100, Ifindex: 20},
+				"vrf0": {TableID: 100, Ifindex: 20},
+			})
+			links := Links{
+				9:  {Name: "eth9", XDP: true, Master: 20},
+				20: {Name: "vrf0", AltNames: []string{alias}, IsVrf: true, VrfTable: 100},
+			}
+			wantSIDPorts(t, m.SIDPortsWithoutAC(links), "vrf0/eth9")
+		})
+	}
+}

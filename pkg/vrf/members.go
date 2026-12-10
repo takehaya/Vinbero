@@ -13,13 +13,16 @@ import (
 
 // LinkInfo is what the member and L2-circuit checks need of one interface.
 type LinkInfo struct {
-	Name    string
-	Master  uint32 // ifindex of the master device, 0 for none
-	XDP     bool   // an XDP program is attached
-	VLANOf  uint32 // a VLAN subinterface: the parent's ifindex (0 otherwise)
-	VLANID  uint16
-	IsVrf   bool
-	VrfName string
+	Name string
+	// AltNames are the link's alternative names; the kernel resolves a
+	// name lookup through them too.
+	AltNames []string
+	Master   uint32 // ifindex of the master device, 0 for none
+	XDP      bool   // an XDP program is attached
+	VLANOf   uint32 // a VLAN subinterface: the parent's ifindex (0 otherwise)
+	VLANID   uint16
+	IsVrf    bool
+	VrfName  string
 	// VrfTable is a VRF device's routing table (0 for other links).
 	VrfTable uint32
 }
@@ -133,7 +136,7 @@ func dumpPorts(vrfIfindex uint32) ([]netlink.Link, error) {
 
 func linkInfoOf(l netlink.Link) LinkInfo {
 	a := l.Attrs()
-	info := LinkInfo{Name: a.Name, Master: uint32(a.MasterIndex)}
+	info := LinkInfo{Name: a.Name, AltNames: a.AltNames, Master: uint32(a.MasterIndex)}
 	if a.Xdp != nil && a.Xdp.Attached {
 		info.XDP = true
 	}
@@ -396,19 +399,14 @@ func (m *Manager) SIDPortsWithoutAC(links Links) []SIDPort {
 	closed := m.closedTablesLocked()
 	m.mu.RUnlock()
 	vrfs := m.List()
-	byDevice := map[uint32]VRF{}
-	for _, v := range vrfs {
-		if v.Device != nil && v.Device.Ifindex != 0 {
-			byDevice[v.Device.Ifindex] = v
-		}
-	}
+	byDevice := vrfDevices(vrfs, links)
 	acs := m.acsByIfindex(vrfs, links)
 	deny := m.Policy().DefaultDeny
 	var out []SIDPort
 	for _, i := range sortedIfindexes(links) {
 		l := links[i]
 		v, ok := byDevice[l.Master]
-		if !ok || !l.XDP || !isDeviceOf(links[l.Master], v) || !inGlobalVRF(acs[i], deny) {
+		if !ok || !l.XDP || !inGlobalVRF(acs[i], deny) {
 			continue
 		}
 		out = append(out, SIDPort{VRF: v.Name, Interface: l.Name, Closed: closed[v.Device.TableID]})
@@ -416,11 +414,40 @@ func (m *Manager) SIDPortsWithoutAC(links Links) []SIDPort {
 	return out
 }
 
-// isDeviceOf reports whether master is still the VRF device of v: a VRF
-// device on v's table. A stale record's ifindex may have gone to another
-// link.
-func isDeviceOf(master LinkInfo, v VRF) bool {
-	return master.IsVrf && master.VrfTable == v.Device.TableID
+// vrfDevices maps the ifindex of each managed VRF's live device to the VRF.
+// A VRF's device is named as the VRF: vinberod creates it so, and adopts
+// the link a lookup by that name finds, which the kernel resolves through
+// altnames too. So a record maps to the link whose name or altname is the
+// VRF's, when that link is a VRF device on the record's table; otherwise
+// (its device went outside Vinbero, say) it maps to none. The ifindex a
+// record stored is not read: the kernel may have given it to another link,
+// another VRF's device on the same table included. Records reach one link
+// only through different names of it; the record named by its primary
+// name, else the first by name, gets it, so each link has one VRF.
+func vrfDevices(vrfs []VRF, links Links) map[uint32]VRF {
+	byName := make(map[string]uint32, len(links))
+	for i, l := range links {
+		byName[l.Name] = i
+		for _, alt := range l.AltNames {
+			byName[alt] = i
+		}
+	}
+	out := map[uint32]VRF{}
+	for _, v := range vrfs { // in name order
+		i, ok := byName[v.Name]
+		if !ok || v.Device == nil {
+			continue
+		}
+		l := links[i]
+		if !l.IsVrf || l.VrfTable != v.Device.TableID {
+			continue
+		}
+		if prev, taken := out[i]; taken && (prev.Name == l.Name || v.Name != l.Name) {
+			continue
+		}
+		out[i] = v
+	}
+	return out
 }
 
 // acsByIfindex maps each port's ifindex to its ACs' VLANs and the IDs of the
