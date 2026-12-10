@@ -162,6 +162,19 @@ settings:
   fdb_aging_seconds: 300
 ```
 
+### `settings.sid_hold_time_sec`
+
+削除した SID のアドレスを、その SID を入れた主体のために保留しておく秒数です。保留中のアドレスに届いたパケットは捨て、そこへ SID を入れ直せるのは同じ主体だけです。保留は `vinbero sid hold list` で確認でき、`vinbero sid hold release` で終えられます。`0` では削除したアドレスをすぐに空け、起動時には前回の実行が残した保留も終えます。
+
+| 型 | デフォルト | 範囲 |
+|---|---|---|
+| uint | `0` (保留しない) | 0..86400 |
+
+```yaml
+settings:
+  sid_hold_time_sec: 300
+```
+
 ### `settings.l2.*`
 
 Bridge Domain の BUM 複製モード。詳細は [bum_mode.md](bum_mode.md) を参照してください。

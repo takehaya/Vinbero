@@ -644,6 +644,35 @@ func (m *MapOperations) sidCapacityError(what string, err error) error {
 		what, err, len(all)-len(held), len(held), len(idents)+len(owners), hint)
 }
 
+// EndExpiredSidHolds ends every hold whose time has passed (R10). A hold it
+// cannot end stays and is tried again by the next call; the errors are
+// returned joined.
+func (m *MapOperations) EndExpiredSidHolds() (int, error) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	now := m.sidNow()
+	ended := 0
+	var errs error
+	for key, until := range m.sidHolds {
+		if now.Before(until) {
+			continue
+		}
+		if err := m.endSidHoldLocked(&key); err != nil {
+			errs = errors.Join(errs, fmt.Errorf("end the hold of %s: %w", lpmKeyV6ToString(&key), err))
+			continue
+		}
+		ended++
+	}
+	return ended, errs
+}
+
+// SidHoldTime returns the hold time SetSidHoldTime set.
+func (m *MapOperations) SidHoldTime() time.Duration {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	return m.sidHoldTime
+}
+
 // SetSidHoldTime sets how long a removed SID's address is held; zero (the
 // default) deletes it at once. A change applies to the holds started after
 // it; holds found at start take the value set before RecoverSidHolds.

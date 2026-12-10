@@ -334,6 +334,38 @@ func (v *Vinbero) StartBumRouteWatch(ctx context.Context) error {
 
 const bumRouteDebounce = 200 * time.Millisecond
 
+// StartSidHoldSweep ends each SID hold once its time has passed, checking
+// every sidHoldSweepInterval, until ctx is done. A no-op with no hold time.
+func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
+	hold := v.mapOps.SidHoldTime()
+	if hold == 0 {
+		return nil
+	}
+	t := time.NewTicker(sidHoldSweepInterval(hold))
+	go func() {
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			if n, err := v.mapOps.EndExpiredSidHolds(); err != nil {
+				v.logger.Warn("SID holds not all ended; tried again at the next sweep", zap.Int("ended", n), zap.Error(err))
+			} else if n > 0 {
+				v.logger.Info("SID holds ended", zap.Int("ended", n))
+			}
+		}
+	}()
+	return nil
+}
+
+// sidHoldSweepInterval is a tenth of the hold time, within 1s..1m: a hold
+// lasts at most that much longer than set.
+func sidHoldSweepInterval(hold time.Duration) time.Duration {
+	return min(max(hold/10, time.Second), time.Minute)
+}
+
 // StartEncapNeighKeeper keeps the underlay next hop of every encapsulation a
 // managed neighbour (bpf.EncapNeighKeeper), so an encapsulation never waits
 // for other traffic to resolve it. It sweeps once before returning and keeps
@@ -562,6 +594,8 @@ func openSidIdentities(cfg *config.Config, mapOps *bpf.MapOperations, logger *za
 	if cfg.Setting.PinMaps.Enabled {
 		pinDir = bpf.PinPath(cfg)
 	}
+	// Before RecoverSidHolds: a start with 0 ends the holds it finds.
+	mapOps.SetSidHoldTime(time.Duration(cfg.Setting.SidHoldTimeSec) * time.Second)
 	if err := mapOps.OpenSidIdentities(pinDir, logger); err != nil {
 		return fmt.Errorf("open the SID identity rows: %w", err)
 	}

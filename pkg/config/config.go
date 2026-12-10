@@ -469,7 +469,16 @@ type SettingConfig struct {
 	L2              L2Config            `yaml:"l2,omitempty"`                              // L2VPN data-plane settings (BUM replication mode).
 	// GracefulRestart keeps forwarding across a vinberod restart.
 	GracefulRestart GracefulRestartConfig `yaml:"graceful_restart,omitempty"`
+	// SidHoldTimeSec keeps the address of a removed SID held, for what the
+	// SID was installed for, this long: its packets are dropped, and only
+	// that installer may install there again (`vinbero sid hold` lists and
+	// releases holds). 0, the default, deletes the address at once, and a
+	// start with 0 ends the holds an earlier run left.
+	SidHoldTimeSec uint32 `yaml:"sid_hold_time_sec,omitempty" default:"0"`
 }
+
+// MaxSidHoldTimeSec bounds settings.sid_hold_time_sec (one day).
+const MaxSidHoldTimeSec = 86400
 
 // MaxRestartTimeSec is the largest Restart Time the BGP Graceful Restart
 // Capability can carry: the field is 12 bits (RFC 4724 Section 3).
@@ -673,6 +682,9 @@ func Load(s string) (*Config, error) {
 	}
 	if err := cfg.Setting.GracefulRestart.Validate(cfg.Setting.PinMaps); err != nil {
 		return nil, err
+	}
+	if cfg.Setting.SidHoldTimeSec > MaxSidHoldTimeSec {
+		return nil, fmt.Errorf("settings.sid_hold_time_sec %d out of range (0..%d)", cfg.Setting.SidHoldTimeSec, MaxSidHoldTimeSec)
 	}
 	if err := cfg.Setting.CplanePlugins.Limits.Validate(); err != nil {
 		return nil, err
