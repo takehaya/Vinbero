@@ -331,7 +331,7 @@ type resolver struct {
 func defaultResolver() resolver {
 	return resolver{
 		dumpMain: func() ([]netlink.Route, error) {
-			return netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Table: mainTableID}, netlink.RT_FILTER_TABLE)
+			return netlinksub.ListTableRoutes(netlink.FAMILY_V6, mainTableID)
 		},
 		ruleGet: func(dst net.IP) ([]netlink.Route, error) {
 			return netlink.RouteGetWithOptions(dst, &netlink.RouteGetOptions{FIBMatch: true})
@@ -482,9 +482,11 @@ type EncapNeighKeeper struct {
 	// subLinks to link changes; linkList lists the devices for the carrier
 	// state after the link subscription comes back. Tests replace them.
 	subRoutes func() (*routeSub, error)
-	subNeighs func() (*neighSub, error)
-	subLinks  func() (*linkSub, error)
-	linkList  func() ([]netlink.Link, error)
+	// ruleTables lists the tables the IPv6 ip rules name (routeTables).
+	ruleTables func() (map[int]struct{}, error)
+	subNeighs  func() (*neighSub, error)
+	subLinks   func() (*linkSub, error)
+	linkList   func() ([]netlink.Link, error)
 	// routeSt, neighSt and linkSt follow the three subscriptions and log
 	// their state changes.
 	routeSt, neighSt, linkSt *netlinksub.State
@@ -525,6 +527,59 @@ type EncapNeighKeeper struct {
 	warned map[string]string
 }
 
+// routeTables tells whether a route change can change what a resolution
+// finds. Destinations are IPv6 (the encapsulation's outer header), so an
+// IPv4 route change cannot. A resolution reads the IPv6 main table directly
+// (dumpMain) and follows the IPv6 ip rules for a lookup with no input or
+// output interface (ruleGet), which reaches local, main and default and any
+// table a rule names. A VRF's table no rule names is not reached: its
+// l3mdev rule needs an interface in the VRF.
+type routeTables struct {
+	list func() (map[int]struct{}, error)
+	// named are the tables the rules named when last read; stale says
+	// they are to be read again (after a rule or nexthop message, or a
+	// resubscription, which may have missed one).
+	named map[int]struct{}
+	stale bool
+}
+
+// reached reports whether the change u is in a table a resolution reads.
+// A failed read of the rules counts as reaching, and the rules stay to be
+// read again.
+func (r *routeTables) reached(u netlink.RouteUpdate) bool {
+	if u.Family != unix.AF_INET6 {
+		return false
+	}
+	switch u.Table {
+	case 0, unix.RT_TABLE_LOCAL, unix.RT_TABLE_MAIN, unix.RT_TABLE_DEFAULT:
+		return true
+	}
+	if r.stale {
+		named, err := r.list()
+		if err != nil {
+			return true
+		}
+		r.named, r.stale = named, false
+	}
+	_, ok := r.named[u.Table]
+	return ok
+}
+
+// ipv6RuleTables lists the tables the IPv6 ip rules name.
+func ipv6RuleTables() (map[int]struct{}, error) {
+	rules, err := netlink.RuleList(netlink.FAMILY_V6)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int]struct{}, len(rules))
+	for _, r := range rules {
+		if r.Table > 0 {
+			out[r.Table] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
 // encapNeighResweep is the interval of the full walk.
 const encapNeighResweep = 30 * time.Second
 
@@ -563,6 +618,7 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 	k.neighSt = netlinksub.New(k.logger, "encap next hops: neighbours")
 	k.linkSt = netlinksub.New(k.logger, "encap next hops: links")
 	k.subRoutes = func() (*routeSub, error) { return subscribeRouteEvents(k.routeSt) }
+	k.ruleTables = ipv6RuleTables
 	k.subNeighs = k.subscribeNeighs
 	k.subLinks = k.subscribeLinks
 	k.linkList = netlink.LinkList
@@ -1208,6 +1264,11 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 		k.setFlag(true, false)
 		pending()
 	}
+	tables := routeTables{list: k.ruleTables, stale: true}
+	rulesChanged := func() {
+		tables.stale = true
+		reroute()
+	}
 	var routeRetry, neighRetry, linkRetry <-chan time.Time
 	routesDown := func() {
 		close(routes.done)
@@ -1221,20 +1282,22 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case _, ok := <-routesC:
+		case u, ok := <-routesC:
 			if !ok {
 				routesDown()
 				continue
 			}
-			reroute()
+			if tables.reached(u) {
+				reroute()
+			}
 		case _, ok := <-nexthopsC:
 			if !ok {
 				routesDown()
 				continue
 			}
-			reroute()
+			rulesChanged()
 		case <-routeRetry:
-			routes, routeRetry = k.retryRouteSub(reroute)
+			routes, routeRetry = k.retryRouteSub(rulesChanged)
 		case u, ok := <-neighsC:
 			if !ok {
 				close(neighs.done)

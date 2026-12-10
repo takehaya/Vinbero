@@ -108,6 +108,14 @@ type worker struct {
 	// to wait for, so work deferred to "the next event" would wait
 	// forever.
 	beforeBatch func()
+	// afterBatch runs on this goroutine after each batch handed to the
+	// guest, whatever the delivery returned. A failing delivery calls
+	// onFail first.
+	afterBatch func()
+	// onDrop is told of held live events dropped without the demux
+	// handler knowing: when the hold is released into a full queue, or the
+	// worker stops while releasing it.
+	onDrop func(*v1.PluginEventBatch)
 }
 
 // newWorker starts the delivery goroutine for one plugin.
@@ -237,10 +245,7 @@ func (w *worker) run() {
 			}
 			ok := true
 			if next.batch != nil {
-				if w.beforeBatch != nil {
-					w.beforeBatch()
-				}
-				ok = w.deliver(next.batch)
+				ok = w.deliverBatch(next.batch)
 			}
 			if ok && next.complete != nil {
 				next.complete()
@@ -260,6 +265,19 @@ func (w *worker) run() {
 			}
 		}
 	}
+}
+
+// deliverBatch hands one batch to the guest between the work that runs
+// before and after each.
+func (w *worker) deliverBatch(batch *v1.PluginEventBatch) bool {
+	if w.beforeBatch != nil {
+		w.beforeBatch()
+	}
+	ok := w.deliver(batch)
+	if w.afterBatch != nil {
+		w.afterBatch()
+	}
+	return ok
 }
 
 func liveRoute(d delivery) bool {
@@ -450,6 +468,7 @@ func (w *worker) endSnapshot() {
 				w.mu.Lock()
 				w.processed++
 				w.mu.Unlock()
+				w.reportDrop(next)
 			}
 		}
 	}
@@ -460,7 +479,7 @@ func (w *worker) endSnapshot() {
 	// that happens to a live event when the queue is full, and it owes the
 	// same snapshot.
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	var lost []delivery
 	for _, next := range w.pending {
 		select {
 		case w.queue <- next:
@@ -468,10 +487,22 @@ func (w *worker) endSnapshot() {
 			w.dropped++
 			w.processed++
 			w.oweLocked()
+			lost = append(lost, next)
 		}
 	}
 	w.pending = nil
 	w.holding = false
+	w.mu.Unlock()
+	for _, next := range lost {
+		w.reportDrop(next)
+	}
+}
+
+// reportDrop tells onDrop of a live event that will not be delivered.
+func (w *worker) reportDrop(d delivery) {
+	if w.onDrop != nil && d.live && d.batch != nil {
+		w.onDrop(d.batch)
+	}
 }
 
 // submitBlocking queues a batch, waiting for room rather than dropping.

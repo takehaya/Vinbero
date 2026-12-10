@@ -345,9 +345,12 @@ func TestRefusedGroupsAreRepairedByAReplay(t *testing.T) {
 		if got := sortedV4(ops); len(got) != 2 {
 			t.Fatalf("entries before the refusal: %v", got)
 		}
-		// The replay delivers routes 2 and 3 only, and its declaration of
-		// two groups does not fit.
-		src.setRib(routes[2:]...)
+		// The replay delivers all four routes, and its declaration does
+		// not fit: nothing is removed for not having been declared. (A
+		// group whose route a replay does not show goes whatever the
+		// declaration, so the replay shows them all.) The repair replay
+		// then finds routes 2 and 3 only.
+		src.setRib(routes...)
 		setGroupLimit(p, 1)
 		before := src.snapshotCount()
 		m.snapshot(p)
@@ -355,6 +358,7 @@ func TestRefusedGroupsAreRepairedByAReplay(t *testing.T) {
 		if got := sortedV4(ops); len(got) != 2 {
 			t.Fatalf("a refused replay changed the entries: %v", got)
 		}
+		src.setRib(routes[2:]...)
 		st, _ := m.StatsFor("custom-behavior")
 		if st.DeliveryIdle || !strings.Contains(st.OutputFailure, "the host replays the input") {
 			t.Fatalf("while the repair is scheduled: idle %t, output %q", st.DeliveryIdle, st.OutputFailure)
@@ -598,11 +602,12 @@ func TestGroupsRefusalDoesNotFlushAPreservedHandoff(t *testing.T) {
 		src.emit("custom-behavior", r)
 	}
 	waitDelivered(t, m, "custom-behavior")
-	src.setRib(routes[1:]...)
+	src.setRib(routes...)
 	setGroupLimit(p, 1)
 	m.snapshot(p)
 	waitDelivered(t, m, "custom-behavior")
 	ops.takeWrites()
+	src.setRib(routes[1:]...)
 	if err := m.Register(context.Background(), p.reg); err != nil {
 		t.Fatal(err)
 	}

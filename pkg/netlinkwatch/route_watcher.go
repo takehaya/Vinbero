@@ -541,7 +541,9 @@ func (w *RouteWatcher) DumpTable(table uint32) error {
 	return nil
 }
 
-// listTable lists the routes of a table, both families.
+// listTable lists the routes of a table, both families. The kernel sends
+// that table's routes only (netlinksub.ListTableRoutes), and a table with
+// no route yet gives an empty list.
 func listTable(table uint32) ([]netlink.Route, error) {
-	return netlink.RouteListFiltered(unix.AF_UNSPEC, &netlink.Route{Table: int(table)}, netlink.RT_FILTER_TABLE)
+	return netlinksub.ListTableRoutes(unix.AF_UNSPEC, table)
 }
