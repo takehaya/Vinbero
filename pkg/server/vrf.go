@@ -1048,17 +1048,12 @@ func (s *VrfServer) VrfSetPolicy(
 
 func (s *VrfServer) VrfShow(
 	_ context.Context,
-	_ *connect.Request[v1.VrfShowRequest],
+	req *connect.Request[v1.VrfShowRequest],
 ) (*connect.Response[v1.VrfShowResponse], error) {
 	vrfs := s.mgr.List()
-	// One read of the host's interfaces covers every VRF's member check.
 	uncovered := map[string][]string{}
-	if links, err := s.links(); err != nil {
-		s.logger.Warn("cannot check the VRF member ports for VrfShow", zap.Error(err))
-	} else {
-		for _, m := range s.mgr.MembersWithoutAC(links, "") {
-			uncovered[m.VRF] = append(uncovered[m.VRF], m.Interface)
-		}
+	if !req.Msg.GetSkipMemberCheck() {
+		uncovered = s.membersWithoutAC()
 	}
 	out := make([]*v1.Vrf, 0, len(vrfs))
 	for _, v := range vrfs {
@@ -1074,6 +1069,21 @@ func (s *VrfServer) VrfShow(
 		Vrfs:   out,
 		Policy: &v1.VrfPolicy{DefaultDeny: pol.DefaultDeny, DenyAction: denyActionString(pol.DenyAction)},
 	}), nil
+}
+
+// membersWithoutAC lists, by VRF, the member ports no AC covers. One read of
+// the host's interfaces covers every VRF.
+func (s *VrfServer) membersWithoutAC() map[string][]string {
+	uncovered := map[string][]string{}
+	links, err := s.links()
+	if err != nil {
+		s.logger.Warn("cannot check the VRF member ports for VrfShow", zap.Error(err))
+		return uncovered
+	}
+	for _, m := range s.mgr.MembersWithoutAC(links, "") {
+		uncovered[m.VRF] = append(uncovered[m.VRF], m.Interface)
+	}
+	return uncovered
 }
 
 // vrfToProto renders a VRF's full state: identity (name, vrf_id), the ingress
