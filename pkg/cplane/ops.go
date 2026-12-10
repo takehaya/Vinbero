@@ -1369,12 +1369,15 @@ func (p *PluginOps) DiscardTransactions() {
 // is a difference between what the plugin declared last and what is
 // installed, and the successor's replay restates every group it wants.
 // Flushing instead would remove every output the successor is about to
-// declare again.
+// declare again. A group its sources condemned that could not be removed
+// does make it unclean: that group is withdrawn state, which a successor
+// that took it over would keep installed until a replay it may not get.
 func (p *PluginOps) inputHandoffClean() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.strictInputs && p.inputFault == "" && !p.inputCleanupPending &&
-		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0
+		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0 &&
+		p.groups.sources.pendingRemovals() == 0
 }
 
 // matchInheritedGroups makes the headends under the owner exactly what the
