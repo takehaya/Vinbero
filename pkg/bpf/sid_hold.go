@@ -420,7 +420,8 @@ func (m *MapOperations) putSidEntry(key *LpmKeyV6, e *SidFunctionEntry) error {
 
 // auxReferencedAt reads the entry now at key and reports whether it refers
 // to aux index idx. A failed read counts as yes (H15): the index stays
-// allocated, and CollectUnreferencedBuiltinAux frees it at the next start.
+// allocated, and CollectUnreferencedBuiltinAux frees it at a start where
+// no entry refers to it.
 func (m *MapOperations) auxReferencedAt(key *LpmKeyV6, idx uint32) bool {
 	cur, exists, err := m.exactSidFunctionEntry(key)
 	return err != nil || (exists && uint32(cur.AuxIndex) == idx)

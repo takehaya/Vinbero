@@ -1285,9 +1285,10 @@ func ParseIPv6(addr string) ([IPv6AddrLen]uint8, error) {
 // allocAndPutBuiltinAux reserves an aux index under the builtin owner tag,
 // writes aux to sid_aux_map at that index, and stamps entry.AuxIndex so
 // the caller can chain a sid_function_map write at key. On failure the
-// index is released unless the entry now at key refers to it (H15); one
-// kept that way is freed by CollectUnreferencedBuiltinAux at the next
-// start. Used from CreateSidFunction (aux != nil) and the in-place change;
+// index is released unless the entry now at key refers to it (H15). A
+// kept index goes with that entry (its removal or replacement frees it),
+// or at a start where no entry refers to it (CollectUnreferencedBuiltinAux).
+// Used from CreateSidFunction (aux != nil) and the in-place change;
 // CreateSidFunctionWithAuxIndex consumes an aux index that is already
 // owned by a plugin.
 func (m *MapOperations) allocAndPutBuiltinAux(key *LpmKeyV6, entry *SidFunctionEntry, aux *SidAuxEntry) error {
