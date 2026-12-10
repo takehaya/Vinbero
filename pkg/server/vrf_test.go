@@ -1385,6 +1385,7 @@ func TestVrfServer_MemberChecks(t *testing.T) {
 	s.links = func() (vrf.Links, error) {
 		return vrf.Links{11: {Name: "eth1", XDP: true, Master: 100}, 100: {Name: "vrf-cust", IsVrf: true, VrfTable: 100}}, nil
 	}
+	s.members = portsOf(s.links)
 	core, logs := observer.New(zap.WarnLevel)
 	s.SetLogger(zap.New(core))
 	ctx := context.Background()
@@ -1424,6 +1425,100 @@ func TestVrfServer_MemberChecks(t *testing.T) {
 	got := logs.FilterMessageSnippet("is not an access circuit of its VRF").All()
 	if len(got) != 1 || got[0].ContextMap()["interface"] != "eth1" || got[0].ContextMap()["vrf"] != "vrf-cust" {
 		t.Errorf("warnings after the removal = %v, want one for vrf-cust / eth1", logs.All())
+	}
+}
+
+// portsOf answers the member read from a full set of links as the kernel
+// does: the ports of the device, and the parents of their VLAN
+// subinterfaces.
+func portsOf(links func() (vrf.Links, error)) func(uint32) (vrf.Links, error) {
+	return func(dev uint32) (vrf.Links, error) {
+		all, err := links()
+		if err != nil {
+			return nil, err
+		}
+		out := vrf.Links{}
+		for i, l := range all {
+			if l.Master == dev {
+				out[i] = l
+			}
+		}
+		var vlans []vrf.LinkInfo
+		for _, l := range out {
+			vlans = append(vlans, l)
+		}
+		for _, l := range vlans {
+			if p, ok := all[l.VLANOf]; ok && l.VLANOf != 0 {
+				out[l.VLANOf] = p
+			}
+		}
+		return out, nil
+	}
+}
+
+// An AC removal (what every Pod deletion does) reads the ports of the one
+// VRF it changed, not every link, and still warns about the member it left
+// uncovered: eth1, and eth0.7 (a VLAN of the attached eth0, not a member).
+// A removal from a VRF that opted out of the unreachable default reads
+// nothing.
+func TestVrfServer_ACRemoveReadsOnlyTheVRFPorts(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	fixture := func() (vrf.Links, error) {
+		return vrf.Links{
+			11:  {Name: "eth1", XDP: true, Master: 100},
+			10:  {Name: "eth0", XDP: true},
+			13:  {Name: "eth0.7", Master: 100, VLANOf: 10, VLANID: 7},
+			100: {Name: "vrf-cust", IsVrf: true, VrfTable: 100},
+		}, nil
+	}
+	full := 0
+	s.links = func() (vrf.Links, error) { full++; return fixture() }
+	var read []uint32
+	ports := portsOf(fixture)
+	s.members = func(dev uint32) (vrf.Links, error) { read = append(read, dev); return ports(dev) }
+	core, logs := observer.New(zap.WarnLevel)
+	s.SetLogger(zap.New(core))
+	ctx := context.Background()
+	for _, v := range []*v1.Vrf{{Name: "vrf-cust", TableId: 100}, {Name: "vrf-open", TableId: 200, NoUnreachableDefault: true}} {
+		if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{v}})); err != nil || len(resp.Msg.Errors) != 0 {
+			t.Fatalf("VrfCreate %s: %v %v", v.Name, err, resp.Msg.GetErrors())
+		}
+	}
+	for _, ac := range []struct {
+		vrf string
+		ac  *v1.VrfAc
+	}{
+		{"vrf-cust", &v1.VrfAc{InterfaceName: "eth1"}},
+		{"vrf-cust", &v1.VrfAc{InterfaceName: "eth0", Vlan: 7}},
+		{"vrf-open", &v1.VrfAc{InterfaceName: "eth0", Vlan: 9}},
+	} {
+		if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{Name: ac.vrf, Ac: ac.ac})); err != nil {
+			t.Fatalf("VrfAcAdd %s %v: %v", ac.vrf, ac.ac, err)
+		}
+	}
+	full, read = 0, nil
+	logs.TakeAll()
+
+	for _, ac := range []*v1.VrfAc{{InterfaceName: "eth1"}, {InterfaceName: "eth0", Vlan: 7}} {
+		if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{Name: "vrf-cust", Ac: ac})); err != nil {
+			t.Fatalf("VrfAcRemove %v: %v", ac, err)
+		}
+	}
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{Name: "vrf-open", Ac: &v1.VrfAc{InterfaceName: "eth0", Vlan: 9}})); err != nil {
+		t.Fatalf("VrfAcRemove vrf-open: %v", err)
+	}
+	if full != 0 {
+		t.Errorf("the AC removals listed every link %d times, want 0", full)
+	}
+	if !slices.Equal(read, []uint32{100, 100}) {
+		t.Errorf("member reads %v, want vrf-cust's device (100) once per removal from it", read)
+	}
+	var warned []string
+	for _, e := range logs.FilterMessageSnippet("is not an access circuit of its VRF").All() {
+		warned = append(warned, e.ContextMap()["interface"].(string))
+	}
+	if !slices.Equal(warned, []string{"eth1", "eth1", "eth0.7"}) {
+		t.Errorf("warned for %v, want eth1 after the first removal, then eth1 and eth0.7", warned)
 	}
 }
 
