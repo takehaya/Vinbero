@@ -371,7 +371,7 @@ func logMemberWithoutAC(lg *zap.Logger, f MemberWithoutAC) {
 }
 
 // SIDPort is a port XDP runs on, enslaved to the device of a managed VRF,
-// whose untagged packets are in the global VRF, where local SIDs take them.
+// that carries packets in the global VRF, where local SIDs take them.
 type SIDPort struct {
 	VRF       string
 	Interface string
@@ -408,12 +408,19 @@ func (m *Manager) SIDPortsWithoutAC(links Links) []SIDPort {
 	for _, i := range sortedIfindexes(links) {
 		l := links[i]
 		v, ok := byDevice[l.Master]
-		if !ok || !l.XDP || !inGlobalVRF(acs[i], deny) {
+		if !ok || !l.XDP || !isDeviceOf(links[l.Master], v) || !inGlobalVRF(acs[i], deny) {
 			continue
 		}
 		out = append(out, SIDPort{VRF: v.Name, Interface: l.Name, Closed: closed[v.Device.TableID]})
 	}
 	return out
+}
+
+// isDeviceOf reports whether master is still the VRF device of v: a VRF
+// device on v's table. A stale record's ifindex may have gone to another
+// link.
+func isDeviceOf(master LinkInfo, v VRF) bool {
+	return master.IsVrf && master.VrfTable == v.Device.TableID
 }
 
 // acsByIfindex maps each port's ifindex to its ACs' VLANs and the IDs of the

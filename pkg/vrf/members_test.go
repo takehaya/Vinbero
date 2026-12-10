@@ -278,3 +278,17 @@ func TestSIDPortsWithoutACMatchesTheDataPlane(t *testing.T) {
 		t.Errorf("eth9 covered through its altname: ports = %+v, want only eth2", got)
 	}
 }
+
+// A port is not listed when its master's ifindex, recorded for a managed
+// VRF, now belongs to a link that is not that VRF's device.
+func TestSIDPortsWithoutACNeedsTheVRFDevice(t *testing.T) {
+	m, links := membersFixture(t)
+	links[20] = LinkInfo{Name: "br-new"}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth2" {
+		t.Errorf("ifindex 20 reused by a bridge: ports = %+v, want only eth2", got)
+	}
+	links[20] = LinkInfo{Name: "vrf-other", IsVrf: true, VrfTable: 300}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth2" {
+		t.Errorf("ifindex 20 reused by another VRF: ports = %+v, want only eth2", got)
+	}
+}

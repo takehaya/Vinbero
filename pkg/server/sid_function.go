@@ -206,8 +206,8 @@ func (s *SidFunctionServer) warnSIDPorts(created []*v1.SidFunction) {
 // the behaviours that use it (End.T, End.DT4/DT6/DT46, uT, End.T(REP)); the
 // others ignore or refuse it. The L2 behaviours forward without a FIB lookup,
 // End.AM sends to its static MAC, End.AS/End.AD look up only an L3 inner
-// packet without a service_mac, and End.M.GTP6.D.Di, End.BM, End.S and
-// End.BPF hand their packets to the kernel. A vrf_name that names a device
+// packet without a service_mac, and an unspecified action, End.M.GTP6.D.Di,
+// End.BM, End.S and End.BPF hand their packets to the kernel. A vrf_name that names a device
 // other than a VRF is taken as a VRF here.
 func takesVRFPortPackets(f *v1.SidFunction) bool {
 	switch f.GetAction() {
@@ -225,6 +225,7 @@ func takesVRFPortPackets(f *v1.SidFunction) bool {
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM,
 		// No program, or one that only checks the packet: it goes to the
 		// kernel.
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_UNSPECIFIED,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_BM,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_S,
