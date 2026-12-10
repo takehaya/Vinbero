@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -626,5 +628,59 @@ func TestSidHold_CopyReportsAFailedScan(t *testing.T) {
 	_ = from.Close() // every read of it fails
 	if _, err := copySidIdents(from, m.sidIdents); err == nil {
 		t.Error("a scan of a map that cannot be read reported no error")
+	}
+}
+
+// H7 for a covering hold: a held /64 refuses an install inside it that its
+// row does not name before the owner row at the new key is looked at, so a
+// stale owner row there (F10) never hides ErrSIDHeld. The install the /64's
+// row names then meets that owner row as on main.
+func TestSidHold_CoveringHoldBeforeTheOwnerRow(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	const covering, inside = "fd00:1:16::/64", "fd00:1:16::1/128"
+	mustCreateAs(t, m, covering, OwnerRPC, idA)
+	if err := m.DeleteSidFunction(covering, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.sidFunctionOwners.Put(mustKey(t, inside), OwnerBuiltin); err != nil { // its start delete failed
+		t.Fatal(err)
+	}
+	if err := createAs(m, inside, OwnerRPC, idB); !errors.Is(err, ErrSIDHeld) {
+		t.Errorf("another identity under a held key, with a stale owner row: %v, want ErrSIDHeld", err)
+	}
+	if err := createAs(m, inside, OwnerRPC, idA); !errors.Is(err, ErrEntryOwnerMismatch) {
+		t.Errorf("the held key's own identity, with a stale owner row: %v, want ErrEntryOwnerMismatch as on main", err)
+	}
+}
+
+// F11: a resize whose new pin cannot be made fails and leaves the old rows
+// pinned, so the next start still finds them.
+func TestSidHold_FailedResizeKeepsTheOldRows(t *testing.T) {
+	dir := requireBpffs(t)
+	m := holdOps(t, 0, 0)
+	_ = m.CloseSidIdentities()
+	if err := m.OpenSidIdentities(dir, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	const p = "fd00:1:17::1/128"
+	mustCreateAs(t, m, p, OwnerRPC, idA)
+	_ = m.CloseSidIdentities()
+	path := filepath.Join(dir, SidIdentMapName)
+	if err := os.MkdirAll(filepath.Join(path+"_new", "busy"), 0o755); err != nil { // the new pin cannot be made
+		t.Fatal(err)
+	}
+	n := holdOps(t, 0, 64)
+	_ = n.CloseSidIdentities()
+	if err := n.OpenSidIdentities(dir, zap.NewNop()); err == nil {
+		t.Fatal("a resize whose pin failed succeeded")
+	}
+	old, err := ebpf.LoadPinnedMap(path, nil)
+	if err != nil {
+		t.Fatalf("the old rows are no longer pinned: %v", err)
+	}
+	defer old.Close()
+	var row sidIdentRow
+	if err := old.Lookup(mustKey(t, p), &row); err != nil || row.identity() != idA {
+		t.Errorf("old row %q (%v)", row.identity(), err)
 	}
 }

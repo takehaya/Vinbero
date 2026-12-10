@@ -115,20 +115,39 @@ func (m *MapOperations) OpenSidIdentities(pinDir string, logger *zap.Logger) err
 		return err
 	}
 	if old != nil {
-		lost, err := copySidIdents(old, idents)
-		if err != nil { // the old rows stay pinned; the start fails (F11)
-			_ = idents.Close()
-			_ = old.Close()
-			return fmt.Errorf("copy %s: %w", path, err)
-		}
-		logger.Info("resized the SID identity rows", zap.Uint32("capacity", spec.MaxEntries), zap.Int("unknown", lost))
-		_ = old.Unpin()
-		_ = old.Close()
+		return m.replaceSidIdents(old, idents, path, logger)
 	}
 	if err := idents.Pin(path); err != nil {
 		_ = idents.Close()
 		return fmt.Errorf("pin %s: %w", path, err)
 	}
+	m.sidIdents = idents
+	return nil
+}
+
+// replaceSidIdents copies the old rows into idents, pins idents beside
+// them and renames it over them in one step: every failure returns with the
+// old rows still pinned at path, and the start fails (F11).
+func (m *MapOperations) replaceSidIdents(old, idents *ebpf.Map, path string, logger *zap.Logger) error {
+	defer old.Close()
+	fail := func(err error) error {
+		_ = idents.Close()
+		return err
+	}
+	lost, err := copySidIdents(old, idents)
+	if err != nil {
+		return fail(fmt.Errorf("copy %s: %w", path, err))
+	}
+	next := path + "_new" // bpffs refuses names with a dot
+	_ = os.Remove(next)   // a pin left by a stop between the two steps below
+	if err := idents.Pin(next); err != nil {
+		return fail(fmt.Errorf("pin %s: %w", next, err))
+	}
+	if err := os.Rename(next, path); err != nil {
+		_ = idents.Unpin()
+		return fail(fmt.Errorf("replace %s: %w", path, err))
+	}
+	logger.Info("resized the SID identity rows", zap.Uint32("capacity", idents.MaxEntries()), zap.Int("unknown", lost))
 	m.sidIdents = idents
 	return nil
 }
@@ -248,10 +267,14 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 		return nil, err
 	}
 	held := exists && cur == heldSidEntry
-	// A held key refuses everyone its row does not name before the owner
-	// check: an owner row a removal left there means nothing (H5).
+	// A held key, at the key or covering it, refuses everyone its row does
+	// not name before the owner check: an owner row a removal left there
+	// means nothing (H5).
 	if held && (!hasRow || !p.named || !row.names(p.row)) {
 		return nil, m.heldError(key, row, hasRow)
+	}
+	if err := m.coveringHold(key, p); err != nil {
+		return nil, err
 	}
 	if p.alreadyOwned, err = checkEntryOwner(m.sidFunctionOwners, key, owner); err != nil {
 		return nil, err
@@ -269,7 +292,7 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 	default: // a row here was left by a crash: it goes first, so it can never name the new SID
 		p.newKey, p.dropRow = true, hasRow
 	}
-	return p, m.coveringHold(key, p)
+	return p, nil
 }
 
 // coveringHold refuses an install under a held key of another identity.
