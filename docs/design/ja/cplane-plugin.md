@@ -1322,6 +1322,9 @@ capability が何であれ観測と log だけをする plugin として起動�
   input policy を持たない plugin では、旧 instance の最後の出力が、plugin を置き換えるか登録を解除するまで残り、更新されません。
   plugin は stats で dead と出て、host はそのことを error として 1 回 log に出します。
   引継ぎの途中で止まったときは、引継ぎを終えてから、owner を持つ plugin として止めます。
+  引継ぎは plugin の event を待たず、自身の map と経路の操作だけを待つので、timeout はありません。
+  引継ぎが失敗したときは新しい instance を閉じ、登録は失敗して、plugin は unrestored として残ります。
+  引継ぎが panic したときは、登録の終わりで止まったことを反映します。
 - daemon の shutdown では flush しません。
 - unregister は flush が成功してから claim と store を手放します。先に
   手放すと、flush が失敗したときに retry する手段が無くなります。claim を
