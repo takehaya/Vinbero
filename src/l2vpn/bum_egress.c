@@ -229,9 +229,12 @@ static __noinline int bum_remote_egress_body(struct xdp_md *ctx, __u64 seq, __u3
 
     // The lookup runs on the source AC, the device the tc path's lookup
     // uses too, with its ingress VRF: a copy from a tenant AC has its outer
-    // header looked up in main, as a unicast encapsulation's is. The devmap entry fixed the egress device; a FIB answer that
-    // disagrees (route change since the control plane resolved it) cannot
-    // be honoured from here, so the copy is dropped and counted.
+    // header looked up in main, as a unicast encapsulation's is. The
+    // devmap entry fixed the egress device; a FIB answer that disagrees
+    // (route change, or the AC's VRF changed, since the control plane
+    // resolved it) cannot be honoured from here, so the copy is dropped and
+    // counted. A slot is only in the devmap when its lookup succeeded, so
+    // any other answer now asks for a resync as well.
     // An unresolved neighbour cannot be handed to the kernel to resolve
     // from a devmap program: the control plane keeps the slots' next hops
     // resolved instead (managed neighbour entries).
@@ -242,8 +245,10 @@ static __noinline int bum_remote_egress_body(struct xdp_md *ctx, __u64 seq, __u3
         STATS_INC(STATS_BUM_EGRESS_NO_NEIGH, pkt_len);
         return XDP_DROP;
     }
-    if (fib != FIB_RESULT_REDIRECT)
+    if (fib != FIB_RESULT_REDIRECT) {
+        bum_note_uplink_resync();
         goto drop;
+    }
     if (oif != egress_if) {
         bum_note_uplink_resync();
         STATS_INC(STATS_BUM_UPLINK_MISMATCH, pkt_len);

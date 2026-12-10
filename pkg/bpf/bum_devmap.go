@@ -367,8 +367,10 @@ func unservable(acs []bumAC, ifindexes []uint32, slots []bumSlot) string {
 }
 
 // resolveUplink returns a peer's uplink. A BD has one devmap, so one uplink
-// per peer, but the FIB lookup runs on the frame's own AC: the ACs of a BD
-// agree unless an iif ip rule or a VRF sends one of them to another table.
+// per peer, but the FIB lookup runs on the frame's own AC with the AC's
+// ingress VRF (frontDoorVrf; ACs of one device on different VLANs can be in
+// different VRFs): the ACs of a BD agree unless an iif ip rule or a VRF
+// sends one of them to another table.
 // disagree reports such a split, an AC that has no usable route included;
 // one devmap cannot serve that, so the BD takes the tc path, where every
 // frame's copies are looked up on its own AC (splitACsReason). others are
@@ -377,12 +379,20 @@ func unservable(acs []bumAC, ifindexes []uint32, slots []bumSlot) string {
 // is in the devmap.
 func (s *BumDevmapSync) resolveUplink(acs []bumAC, peer *HeadendEntry) (up BumUplink, others []BumUplink, disagree bool, err error) {
 	found := false
+	type query struct{ ifindex, vrf uint32 }
+	asked := map[query]bool{}
 	for _, ac := range acs {
 		vrf, e := s.frontDoorVrf(ac)
 		if e != nil {
 			err, disagree = e, true
 			continue
 		}
+		// The lookup depends on the device and the VRF, not the VLAN: ask
+		// once per pair.
+		if asked[query{ac.ifindex, vrf}] {
+			continue
+		}
+		asked[query{ac.ifindex, vrf}] = true
 		got, e := s.uplink(UplinkQuery{AC: ac.ifindex, VrfID: vrf, Src: peer.SrcAddr, Dst: peer.Segments[0]})
 		switch {
 		case errors.Is(e, unix.ENODEV):
@@ -570,15 +580,16 @@ func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, seen map[string]
 		return nil, s.clearBDLocked(bdID, "")
 	}
 	ifindexes := make([]uint32, 0, len(acs))
-	var probed []bumAC // one AC per device: xdp mode serves one VLAN ID per BD
 	for _, ac := range acs {
 		if !slices.Contains(ifindexes, ac.ifindex) {
 			ifindexes = append(ifindexes, ac.ifindex)
-			probed = append(probed, ac)
 		}
 	}
 	slices.Sort(ifindexes)
-	slices.SortFunc(probed, func(a, b bumAC) int { return cmp.Compare(a.ifindex, b.ifindex) })
+	probed := slices.Clone(acs)
+	slices.SortFunc(probed, func(a, b bumAC) int {
+		return cmp.Or(cmp.Compare(a.ifindex, b.ifindex), cmp.Compare(a.vlanID, b.vlanID))
+	})
 
 	slots, split, err := s.resolveBDSlotsLocked(bdID, probed)
 	if err != nil {
@@ -1187,6 +1198,21 @@ func (m *MapOperations) resyncBum(bdIDs ...uint16) {
 		if err := s.SyncBD(bd); err != nil {
 			s.logger.Warn("xdp BUM: devmap rebuild failed", zap.Uint16("bd_id", bd), zap.Error(err))
 		}
+	}
+}
+
+// resyncBumAll rebuilds every BD's devmaps: after a change to the front
+// door's classification (ingress_vrf_map, ingress_policy_map), which sets
+// the VRF the copies and the probe look an AC's peers up with.
+func (m *MapOperations) resyncBumAll() {
+	m.bumMu.Lock()
+	s := m.bum
+	m.bumMu.Unlock()
+	if s == nil {
+		return
+	}
+	if err := s.SyncAll(); err != nil {
+		s.logger.Warn("xdp BUM: devmap rebuild failed", zap.Error(err))
 	}
 }
 
