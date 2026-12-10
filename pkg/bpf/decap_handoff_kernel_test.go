@@ -452,7 +452,7 @@ func (e *decapLive) dump() string {
 		}
 	}
 	b.WriteString("\n")
-	for _, c := range [][]string{{"ip", "neigh", "show"}, {"ip", "-s", "link", "show", "dl-h"}, {"ethtool", "-S", "dl-h"}} {
+	for _, c := range [][]string{{"ip", "neigh", "show"}, {"ip", "route", "show", "table", "all"}, {"ip", "-s", "link", "show", "dl-h"}, {"ethtool", "-S", "dl-h"}, {"nstat", "-asz"}} {
 		out, _ := exec.Command(c[0], c[1:]...).CombinedOutput()
 		fmt.Fprintf(&b, "$ %s\n%s", strings.Join(c, " "), out)
 	}
@@ -681,10 +681,15 @@ func TestDecapHandOverIgnoresForeignMetadata(t *testing.T) {
 	}
 }
 
-// ipExtCounter reads one IpExt counter of the node's namespace.
+// ipExtCounter reads one IpExt counter of the node's namespace. It reads the
+// calling thread's view: /proc/net is the thread group leader's, and the main
+// thread need not be in the node's namespace (a goroutine that exits locked
+// to it leaves it wedged wherever it was, e.g. ProbeGenericBroadcastCopies).
 func ipExtCounter(t *testing.T, name string) uint64 {
 	t.Helper()
-	raw, err := os.ReadFile("/proc/net/netstat")
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw, err := os.ReadFile("/proc/thread-self/net/netstat")
 	must(t, "read /proc/net/netstat", err)
 	var names []string
 	for _, line := range strings.Split(string(raw), "\n") {
