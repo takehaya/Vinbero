@@ -95,6 +95,13 @@ func l3mdevPrefs(t *testing.T, fam string) []string {
 // boot runs the daemon's VRF start-up for one config VRF "tenant" (table
 // 100, member l3t-ac0); withAC adds l3t-ac0 as its AC.
 func (b *l3mdevBoot) boot(withAC bool, l3mdevRule *bool) {
+	b.t.Helper()
+	b.bootFrom(`{"vrfs":[],"bridges":[]}`, withAC, l3mdevRule)
+}
+
+// bootFrom is boot from a saved netresource state: the resource manager's
+// own reconcile runs first, as at a daemon start (InitResourceManager).
+func (b *l3mdevBoot) bootFrom(state string, withAC bool, l3mdevRule *bool) {
 	t := b.t
 	t.Helper()
 	entry := config.VRFConfig{Name: "tenant", TableID: 100, Members: []string{"l3t-ac0"}, EnableL3mdevRule: l3mdevRule}
@@ -102,11 +109,14 @@ func (b *l3mdevBoot) boot(withAC bool, l3mdevRule *bool) {
 		entry.ACs = []config.VRFACConfig{{Interface: "l3t-ac0"}}
 	}
 	path := filepath.Join(t.TempDir(), "state.json")
-	if err := os.WriteFile(path, []byte(`{"vrfs":[],"bridges":[]}`), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(state), 0644); err != nil {
 		t.Fatal(err)
 	}
 	resMgr, err := netresource.NewResourceManager(path, zap.New(b.core))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resMgr.Reconcile(); err != nil {
 		t.Fatal(err)
 	}
 	cfg := config.VRFsConfig{Entries: []config.VRFConfig{entry}}
@@ -240,4 +250,41 @@ func (b *l3mdevBoot) warnedRules() []string {
 		named = append(named, e.ContextMap()["rule"].(string))
 	}
 	return named
+}
+
+// A VRF saved with enable_l3mdev_rule: true and set to false in the config
+// before a restart gets no rule at that restart: the setting the config
+// gives is the one that counts.
+func TestBoot_ConfigOptOutWinsOverTheSavedSetting(t *testing.T) {
+	b := newL3mdevBoot(t)
+	off := false
+	b.bootFrom(`{"vrfs":[{"name":"tenant","table_id":100,"members":["l3t-ac0"],"enable_l3mdev_rule":true}],"bridges":[]}`, true, &off)
+	for _, fam := range []string{"-4", "-6"} {
+		if got := l3mdevPrefs(t, fam); len(got) != 0 {
+			t.Errorf("ip %s: l3mdev rules at %v, want none", fam, got)
+		}
+	}
+}
+
+// An l3mdev rule with a selector covers only part of a tenant's packets: it
+// does not count as the rule, and the daemon adds the plain one.
+func TestBoot_AnL3mdevRuleWithASelectorIsNotTheRule(t *testing.T) {
+	b := newL3mdevBoot(t)
+	ipRule(t, "-4", "add", "pref", "2000", "from", "192.0.2.0/24", "l3mdev")
+	b.boot(true, nil)
+	if got := l3mdevPrefs(t, "-4"); !slices.Equal(got, []string{"1000", "2000"}) {
+		t.Errorf("ip -4: l3mdev rules at %v, want the added one at 1000 and the operator's at 2000", got)
+	}
+}
+
+// A rule that sends a tenant's AC to its own VRF's table is not warned
+// about; one that sends it elsewhere is.
+func TestBoot_NoWarningForARuleToTheVRFsOwnTable(t *testing.T) {
+	b := newL3mdevBoot(t)
+	ipRule(t, "-4", "add", "pref", "100", "iif", "l3t-ac0", "lookup", "100")
+	ipRule(t, "-4", "add", "pref", "101", "iif", "l3t-ac0", "lookup", "main")
+	b.boot(true, nil)
+	if got := b.warnedRules(); !slices.Equal(got, []string{"pref 101 from all iif l3t-ac0 lookup main"}) {
+		t.Errorf("warned about %q, want only the rule to main", got)
+	}
 }
