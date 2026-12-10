@@ -1,0 +1,432 @@
+package bpf
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/config"
+	"github.com/takehaya/vinbero/pkg/sidhold"
+)
+
+var (
+	idA      = sidhold.Operator("aa")
+	idB      = sidhold.Operator("bb")
+	idVRF    = sidhold.VRF(sidhold.VRFRef{Name: "blue", ID: 3, Saved: true}, actionEnd)
+	holdTime = time.Minute
+	holdNow  = time.Unix(1_000_000, 0)
+)
+
+// holdOps loads a collection (capacity 0: the default) with its identity
+// rows and the given hold time, on a fixed clock.
+func holdOps(t *testing.T, hold time.Duration, capacity int) *MapOperations {
+	t.Helper()
+	var cfg *config.Config
+	if capacity > 0 {
+		cfg = &config.Config{Setting: config.SettingConfig{Entries: config.EntriesConfig{
+			SidFunction: config.EntryCapacityConfig{Capacity: capacity},
+		}}}
+	}
+	objs, err := ReadCollection(nil, cfg)
+	if err != nil {
+		t.Fatalf("Failed to load BPF objects: %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	m := NewMapOperations(objs)
+	if err := m.OpenSidIdentities("", zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.CloseSidIdentities() })
+	m.sidHoldTime = hold
+	m.sidClock = func() time.Time { return holdNow }
+	return m
+}
+
+func createAs(m *MapOperations, prefix string, owner OwnerTag, id sidhold.Identity) error {
+	return m.CreateSidFunctionAs(prefix, &SidFunctionEntry{Action: actionEnd}, nil, owner, id)
+}
+
+func mustCreateAs(t *testing.T, m *MapOperations, prefix string, owner OwnerTag, id sidhold.Identity) {
+	t.Helper()
+	if err := createAs(m, prefix, owner, id); err != nil {
+		t.Fatalf("create %s for %s: %v", prefix, id, err)
+	}
+}
+
+func mustKey(t *testing.T, prefix string) *LpmKeyV6 {
+	t.Helper()
+	key, err := buildLpmKeyV6(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// rows reports the entry, the owner row and the identity row at prefix.
+func rows(t *testing.T, m *MapOperations, prefix string) (entry SidFunctionEntry, hasEntry bool, owner OwnerTag, id sidhold.Identity, hasRow bool) {
+	t.Helper()
+	key := mustKey(t, prefix)
+	entry, hasEntry, err := m.exactSidFunctionEntry(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner, _, err = m.sidFunctionOwners.Lookup(key); err != nil {
+		t.Fatal(err)
+	}
+	row, hasRow, err := m.sidIdentRow(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entry, hasEntry, owner, row.identity(), hasRow
+}
+
+func wantHeld(t *testing.T, err error, identity sidhold.Identity) {
+	t.Helper()
+	var held *SIDHeldError
+	if !errors.As(err, &held) || !errors.Is(err, ErrSIDHeld) {
+		t.Fatalf("got %v, want SIDHeldError", err)
+	}
+	if held.Identity != identity {
+		t.Errorf("held for %q, want %q", held.Identity, identity)
+	}
+}
+
+// H1, H2, H9: a removal with a hold time leaves the held marker, which no
+// action dispatches, drops the owner row, keeps the identity row and frees
+// the builtin aux; a forced removal holds the same way.
+func TestSidHold_RemovalLeavesTheHeldMarker(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	const p, q = "fd00:1:4::1/128", "fd00:1:4::2/128"
+	nh := nexthopBytes(t, "fe80::1")
+	if err := m.CreateSidFunctionAs(p, &SidFunctionEntry{Action: actionEndX}, NewSidAuxNexthop(nh), OwnerRPC, idA); err != nil {
+		t.Fatal(err)
+	}
+	aux := auxIndexOf(t, m, p)
+	mustCreateAs(t, m, q, OwnerBuiltin, idVRF)
+	if err := m.DeleteSidFunction(p, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ForceDeleteSidFunction(q); err != nil {
+		t.Fatal(err)
+	}
+	for prefix, id := range map[string]sidhold.Identity{p: idA, q: idVRF} {
+		entry, ok, owner, got, hasRow := rows(t, m, prefix)
+		if !ok || entry != heldSidEntry || entry.Action != 0 {
+			t.Errorf("%s: entry %+v (%v), want the held marker", prefix, entry, ok)
+		}
+		if owner != "" || !hasRow || got != id {
+			t.Errorf("%s: owner %q, identity %q (%v), want no owner row and %q", prefix, owner, got, hasRow, id)
+		}
+		if until := m.sidHolds[*mustKey(t, prefix)]; !until.Equal(holdNow.Add(holdTime)) {
+			t.Errorf("%s: held until %v", prefix, until)
+		}
+	}
+	if m.auxAlloc.OwnerOf(uint32(aux)) != "" {
+		t.Errorf("aux %d still allocated after the removal", aux)
+	}
+	if err := m.DeleteSidFunction(p, OwnerRPC); err != nil {
+		t.Errorf("removing a held key again: %v", err)
+	}
+}
+
+// H3, H4, and sidhold.Unknown: a live key without a row is unknown, and
+// once removed it is held from everyone; an Unknown row takes nothing back,
+// not even for Unknown.
+func TestSidHold_UnknownIsHeldFromEveryone(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	const p, q = "fd00:1:4::11/128", "fd00:1:4::12/128"
+	if err := m.CreateSidFunction(p, &SidFunctionEntry{Action: actionEnd}, nil, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, hasRow := rows(t, m, p); hasRow {
+		t.Fatal("an install naming no identity wrote a row")
+	}
+	mustCreateAs(t, m, q, OwnerBuiltin, sidhold.Unknown)
+	for _, prefix := range []string{p, q} {
+		if err := m.ForceDeleteSidFunction(prefix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantHeld(t, createAs(m, p, OwnerRPC, idA), "")
+	wantHeld(t, createAs(m, q, OwnerBuiltin, sidhold.Unknown), "")
+}
+
+// H5, H11: at start, rows without an entry and the owner row of a held key
+// are deleted, and every held key starts a full hold; with a zero hold time
+// a held key found at start is ended.
+func TestSidHold_StartClearsRowsAndRestartsHolds(t *testing.T) {
+	for _, hold := range []time.Duration{holdTime, 0} {
+		m := holdOps(t, hold, 0)
+		const held, orphan, live = "fd00:1:4::21/128", "fd00:1:4::22/128", "fd00:1:4::23/128"
+		mustCreateAs(t, m, held, OwnerRPC, idA)
+		mustCreateAs(t, m, live, OwnerRPC, idB)
+		k := mustKey(t, held)
+		if err := m.objs.SidFunctionMap.Put(k, &heldSidEntry); err != nil { // a crash after the marker
+			t.Fatal(err)
+		}
+		row, _ := sidIdentRowFor(OwnerRPC, idB)
+		if err := m.sidIdents.Put(mustKey(t, orphan), &row); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.sidFunctionOwners.Put(mustKey(t, orphan), OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+		holds, stale, err := m.RecoverSidHolds()
+		if err != nil || holds != 1 || stale != 3 {
+			t.Fatalf("hold %v: holds %d, stale %d, %v", hold, holds, stale, err)
+		}
+		if _, ok, owner, _, hasRow := rows(t, m, orphan); ok || owner != "" || hasRow {
+			t.Errorf("hold %v: rows of %s stay", hold, orphan)
+		}
+		entry, ok, owner, _, hasRow := rows(t, m, held)
+		switch {
+		case hold > 0 && (!ok || entry != heldSidEntry || owner != "" || !hasRow || !m.sidHolds[*k].Equal(holdNow.Add(hold))):
+			t.Errorf("held key after start: %+v %v %q %v %v", entry, ok, owner, hasRow, m.sidHolds[*k])
+		case hold == 0 && (ok || hasRow):
+			t.Errorf("zero hold: the held key stays (%v, row %v)", ok, hasRow)
+		}
+		if _, ok, owner, id, _ := rows(t, m, live); !ok || owner != OwnerRPC || id != idB {
+			t.Errorf("hold %v: the live key lost its rows", hold)
+		}
+	}
+}
+
+// H6, H14: a new key's rows go again when its entry cannot be written, and
+// the error of a full map counts live, held and stale rows, naming the
+// release command only when keys are held.
+func TestSidHold_FailedNewKeyLeavesNoRows(t *testing.T) {
+	const capacity = 32
+	m := holdOps(t, holdTime, capacity)
+	for i := 1; i <= capacity; i++ { // filled by another writer: no rows
+		if err := m.objs.SidFunctionMap.Put(mustKey(t, fmt.Sprintf("fd00:1:5::%x/128", i)), &SidFunctionEntry{Action: actionEnd}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const p = "fd00:1:6::1/128"
+	err := createAs(m, p, OwnerRPC, idA)
+	if err == nil || !strings.Contains(err.Error(), "32 live, 0 held, 0 stale rows") || strings.Contains(err.Error(), "release") {
+		t.Fatalf("install into a full map: %v", err)
+	}
+	if _, _, owner, _, hasRow := rows(t, m, p); owner != "" || hasRow {
+		t.Errorf("rows of the failed install stay: owner %q, identity row %v", owner, hasRow)
+	}
+	if err := m.objs.SidFunctionMap.Put(mustKey(t, "fd00:1:5::1/128"), &heldSidEntry); err != nil {
+		t.Fatal(err)
+	}
+	if err := createAs(m, p, OwnerRPC, idA); err == nil || !strings.Contains(err.Error(), "31 live, 1 held") || !strings.Contains(err.Error(), "vinbero sid hold release") {
+		t.Errorf("install into a full map with a held key: %v", err)
+	}
+}
+
+// H6: an identity that is not printable ASCII is refused before anything is
+// written; one too long for a row is stored as its kind and a SHA-256.
+func TestSidHold_IdentityRows(t *testing.T) {
+	m := holdOps(t, 0, 0)
+	const p, q = "fd00:1:6::11/128", "fd00:1:6::12/128"
+	if err := createAs(m, p, OwnerRPC, sidhold.Identity("rpc:\xe9")); !errors.Is(err, ErrBadSIDIdentity) {
+		t.Fatalf("non-ASCII identity: %v", err)
+	}
+	if _, ok, owner, _, hasRow := rows(t, m, p); ok || owner != "" || hasRow {
+		t.Error("a refused identity wrote something")
+	}
+	long := sidhold.Plugin("plugin:v1:bundle=b", strings.Repeat("n", 200), sidhold.VRFRef{})
+	mustCreateAs(t, m, q, OwnerRPC, long)
+	_, _, _, got, _ := rows(t, m, q)
+	if !strings.HasPrefix(string(got), "plugin:sha256:") || len(got) >= sidIdentBytes {
+		t.Errorf("long identity stored as %q", got)
+	}
+}
+
+// H7: a held key is taken back by the same owner tag and identity only;
+// a held key of another identity covering a new key refuses it, one
+// inside it does not.
+func TestSidHold_TakeBack(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	const p = "fd00:1:7::1/128"
+	mustCreateAs(t, m, p, OwnerRPC, idA)
+	if err := m.DeleteSidFunction(p, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	err := createAs(m, p, OwnerRPC, idB)
+	wantHeld(t, err, idA)
+	if !strings.Contains(err.Error(), "vinbero sid hold release "+p) {
+		t.Errorf("refusal does not name the release command: %v", err)
+	}
+	wantHeld(t, createAs(m, p, OwnerBuiltin, idA), idA)
+	mustCreateAs(t, m, p, OwnerRPC, idA)
+	if entry, _, owner, id, _ := rows(t, m, p); entry == heldSidEntry || owner != OwnerRPC || id != idA {
+		t.Errorf("after the take-back: %+v %q %q", entry, owner, id)
+	}
+	if _, held := m.sidHolds[*mustKey(t, p)]; held {
+		t.Error("the take-back left a deadline")
+	}
+
+	const outer, inner = "fd00:1:8::/64", "fd00:1:8::1/128"
+	mustCreateAs(t, m, outer, OwnerRPC, idA)
+	if err := m.DeleteSidFunction(outer, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	wantHeld(t, createAs(m, inner, OwnerRPC, idB), idA)
+	mustCreateAs(t, m, inner, OwnerRPC, idA)
+
+	const small, big = "fd00:1:9::1/128", "fd00:1:9::/64"
+	mustCreateAs(t, m, small, OwnerRPC, idA)
+	if err := m.DeleteSidFunction(small, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	mustCreateAs(t, m, big, OwnerRPC, idB)
+}
+
+// H8, H13: with a hold time a live key changes identity from operator to
+// operator only, its row replaced; any other change is refused. With a zero
+// hold time nothing refuses on rows, and a removal deletes the row.
+func TestSidHold_IdentityChangeAtALiveKey(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	const p, q = "fd00:1:a::1/128", "fd00:1:a::2/128"
+	mustCreateAs(t, m, p, OwnerRPC, idA)
+	mustCreateAs(t, m, p, OwnerRPC, idA) // upsert
+	mustCreateAs(t, m, p, OwnerRPC, idB)
+	if _, _, _, id, _ := rows(t, m, p); id != idB {
+		t.Errorf("operator change left identity %q", id)
+	}
+	mustCreateAs(t, m, q, OwnerBuiltin, idVRF)
+	other := sidhold.VRF(sidhold.VRFRef{Name: "red", ID: 4, Saved: true}, actionEnd)
+	wantHeld(t, createAs(m, q, OwnerBuiltin, other), idVRF)
+
+	m.sidHoldTime = 0
+	mustCreateAs(t, m, q, OwnerBuiltin, other)
+	if _, _, _, id, _ := rows(t, m, q); id != other {
+		t.Errorf("zero hold: identity %q, want %q", id, other)
+	}
+	if err := m.DeleteSidFunction(q, OwnerBuiltin); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, owner, _, hasRow := rows(t, m, q); ok || owner != "" || hasRow {
+		t.Error("zero hold: a removal left something")
+	}
+}
+
+// H13: with a zero hold time a row that cannot be written does not fail
+// the install; the SID is unknown.
+func TestSidHold_ZeroHoldInstallsWithoutARow(t *testing.T) {
+	const capacity = 32
+	m := holdOps(t, 0, capacity)
+	row, _ := sidIdentRowFor(OwnerRPC, idB)
+	for i := 1; i <= capacity; i++ {
+		if err := m.sidIdents.Put(mustKey(t, fmt.Sprintf("fd00:1:b::%x/128", i)), &row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const p = "fd00:1:c::1/128"
+	mustCreateAs(t, m, p, OwnerRPC, idA)
+	if _, ok, _, _, hasRow := rows(t, m, p); !ok || hasRow {
+		t.Errorf("installed %v, row %v: want installed without a row", ok, hasRow)
+	}
+}
+
+// H10: the end of a hold deletes the held marker and the row; a key taken
+// back is not ended, and its row stays.
+func TestSidHold_Release(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	const p, q = "fd00:1:d::1/128", "fd00:1:d::2/128"
+	for _, prefix := range []string{p, q} {
+		mustCreateAs(t, m, prefix, OwnerRPC, idA)
+		if err := m.DeleteSidFunction(prefix, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+	}
+	holds, err := m.ListSidHolds()
+	if err != nil || len(holds) != 2 || holds[0].Identity != idA || holds[0].Owner != OwnerRPC || !holds[0].Until.Equal(holdNow.Add(holdTime)) {
+		t.Fatalf("ListSidHolds: %+v, %v", holds, err)
+	}
+	if err := m.ReleaseSidHold(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _, _, hasRow := rows(t, m, p); ok || hasRow {
+		t.Error("released key stays")
+	}
+	if err := m.ReleaseSidHold(p); !errors.Is(err, ErrSIDNotHeld) {
+		t.Errorf("releasing a free key: %v", err)
+	}
+	mustCreateAs(t, m, q, OwnerRPC, idA) // taken back
+	m.sidHolds[*mustKey(t, q)] = holdNow
+	if err := m.endSidHoldLocked(mustKey(t, q)); err != nil {
+		t.Fatal(err)
+	}
+	if entry, ok, _, id, _ := rows(t, m, q); !ok || entry == heldSidEntry || id != idA {
+		t.Error("the end of a hold removed a key taken back")
+	}
+	mustCreateAs(t, m, p, OwnerRPC, idB)
+	if err := m.DeleteSidFunction(p, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := m.ReleaseAllSidHolds(); err != nil || n != 1 {
+		t.Errorf("ReleaseAllSidHolds: %d, %v", n, err)
+	}
+}
+
+// H12: in full maps, removals, take-backs and same-identity upserts still
+// succeed.
+func TestSidHold_FullMapsNeedNoFreeSlot(t *testing.T) {
+	const capacity = 32
+	m := holdOps(t, holdTime, capacity)
+	for i := 1; i <= capacity; i++ {
+		mustCreateAs(t, m, fmt.Sprintf("fd00:1:e::%x/128", i), OwnerRPC, sidhold.Operator(fmt.Sprintf("%02x", i)))
+	}
+	const p = "fd00:1:e::1/128"
+	if err := m.DeleteSidFunction(p, OwnerRPC); err != nil {
+		t.Fatalf("removal: %v", err)
+	}
+	mustCreateAs(t, m, p, OwnerRPC, sidhold.Operator("01"))
+	mustCreateAs(t, m, p, OwnerRPC, sidhold.Operator("01"))
+}
+
+// A held key is not changed in place: the install takes it back.
+func TestSidHold_InPlaceSkipsAHeldKey(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	const p = "fd00:1:f::1/128"
+	mustCreateAs(t, m, p, OwnerRPC, idA)
+	if err := m.DeleteSidFunction(p, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.sidFunctionOwners.Put(mustKey(t, p), OwnerRPC); err != nil { // its delete failed
+		t.Fatal(err)
+	}
+	if _, err := m.UpdateSidFunctionInPlace(p, OwnerRPC, 0, nil, 0); !errors.Is(err, ErrNotInPlace) {
+		t.Errorf("in place over a held key: %v", err)
+	}
+}
+
+// The identity rows are pinned and reopened; reopened at another capacity
+// they are copied.
+func TestSidHold_IdentitiesArePinned(t *testing.T) {
+	dir := requireBpffs(t)
+	m := holdOps(t, 0, 0)
+	if err := m.CloseSidIdentities(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.OpenSidIdentities(dir, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	const p = "fd00:1:10::1/128"
+	mustCreateAs(t, m, p, OwnerRPC, idA)
+	_ = m.CloseSidIdentities()
+	for _, capacity := range []int{0, 64} {
+		n := holdOps(t, 0, capacity)
+		_ = n.CloseSidIdentities()
+		if err := n.OpenSidIdentities(dir, zap.NewNop()); err != nil {
+			t.Fatal(err)
+		}
+		if row, ok, err := n.sidIdentRow(mustKey(t, p)); err != nil || !ok || row.identity() != idA {
+			t.Errorf("capacity %d: row %q (%v, %v)", capacity, row.identity(), ok, err)
+		}
+		if got := n.sidIdents.MaxEntries(); got != n.objs.SidFunctionMap.MaxEntries() {
+			t.Errorf("capacity %d: %d rows", capacity, got)
+		}
+		_ = n.CloseSidIdentities()
+	}
+}

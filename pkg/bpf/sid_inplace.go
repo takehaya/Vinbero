@@ -98,7 +98,7 @@ func (m *MapOperations) UpdateSidFunctionInPlace(triggerPrefix string, owner Own
 	if err != nil {
 		return 0, err
 	}
-	if !owned || !exists {
+	if !owned || !exists || old == heldSidEntry { // a held key is taken back by an install
 		return 0, fmt.Errorf("%w: %s", ErrNotInPlace, triggerPrefix)
 	}
 	return changeInPlace(mapInPlaceSteps{m: m, key: key}, uint32(old.AuxIndex), slot, aux, grantIfindex)

@@ -1,0 +1,554 @@
+package bpf
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unsafe"
+
+	"github.com/cilium/ebpf"
+	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
+
+	"github.com/takehaya/vinbero/pkg/sidhold"
+)
+
+// A removed SID's address can be kept (held) for what it was installed for,
+// so that no other installer takes its traffic for the hold time. The held
+// key stays in sid_function_map as the held marker, which dispatches
+// nothing; sid_function_ident_map holds, per key, the owner tag and the
+// identity (package sidhold) that may take it back. The hold time is zero
+// until it is configured: then a removal deletes as before, and the
+// identity rows are written but refuse nothing.
+
+// SidIdentMapName is the pin name of the identity rows, next to the pinned
+// maps of the collection.
+const SidIdentMapName = "sid_function_ident_map"
+
+// sidIdentBytes bounds a stored identity (with its terminating zero).
+const sidIdentBytes = 128
+
+// sidIdentRow is one row of sid_function_ident_map.
+type sidIdentRow struct {
+	Owner    [auxOwnerTagBytes]byte
+	Identity [sidIdentBytes]byte
+}
+
+// heldSidEntry is the value of a held key: action 0 has no program, and no
+// SID is written with flavor 0xFF.
+var heldSidEntry = SidFunctionEntry{Flavor: 0xFF}
+
+// ErrSIDHeld refuses an install at a key held for another identity, under
+// a held key of another identity, or over a live SID of another identity.
+var ErrSIDHeld = errors.New("SID address held")
+
+// ErrBadSIDIdentity refuses an identity that is not printable ASCII.
+var ErrBadSIDIdentity = errors.New("SID identity is not printable ASCII")
+
+// ErrSIDNotHeld: the released prefix is not a held key.
+var ErrSIDNotHeld = errors.New("SID address not held")
+
+// SIDHeldError says which key refused an install, and for whom it is kept.
+type SIDHeldError struct {
+	Prefix   string
+	Owner    OwnerTag         // empty: unknown
+	Identity sidhold.Identity // empty: unknown, held from everyone
+	Until    time.Time        // zero: a live SID
+}
+
+func (e *SIDHeldError) Error() string {
+	holder := "everyone (its installer is unknown)"
+	if e.Identity != "" {
+		holder = fmt.Sprintf("%s (owner %s)", e.Identity, e.Owner)
+	}
+	if e.Until.IsZero() {
+		return fmt.Sprintf("%v: %s is installed for %s", ErrSIDHeld, e.Prefix, holder)
+	}
+	return fmt.Sprintf("%v: %s is held for %s until %s; release it with `vinbero sid hold release %s`",
+		ErrSIDHeld, e.Prefix, holder, e.Until.Format(time.RFC3339), e.Prefix)
+}
+
+func (e *SIDHeldError) Unwrap() error { return ErrSIDHeld }
+
+// SidHold is one held key as ListSidHolds reports it.
+type SidHold struct {
+	Prefix   string
+	Owner    OwnerTag
+	Identity sidhold.Identity // empty: unknown, held from everyone
+	Until    time.Time
+}
+
+// OpenSidIdentities opens the identity rows: from pinDir when it holds
+// them, else created (and pinned there; no pin with an empty pinDir), sized
+// like sid_function_map. Rows of a map sized otherwise are copied; a row
+// that does not fit leaves its key unknown.
+func (m *MapOperations) OpenSidIdentities(pinDir string, logger *zap.Logger) error {
+	m.sidLogger = logger
+	spec := &ebpf.MapSpec{
+		Name:       "sid_ident_map",
+		Type:       ebpf.Hash,
+		KeySize:    uint32(unsafe.Sizeof(LpmKeyV6{})),
+		ValueSize:  uint32(unsafe.Sizeof(sidIdentRow{})),
+		MaxEntries: m.objs.SidFunctionMap.MaxEntries(),
+	}
+	if pinDir == "" {
+		idents, err := ebpf.NewMap(spec)
+		m.sidIdents = idents
+		return err
+	}
+	path := filepath.Join(pinDir, SidIdentMapName)
+	old, err := ebpf.LoadPinnedMap(path, nil)
+	switch {
+	case err == nil && old.KeySize() == spec.KeySize && old.ValueSize() == spec.ValueSize && old.MaxEntries() == spec.MaxEntries:
+		m.sidIdents = old
+		return nil
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	idents, err := ebpf.NewMap(spec)
+	if err != nil {
+		return err
+	}
+	if old != nil {
+		lost := copySidIdents(old, idents)
+		logger.Info("resized the SID identity rows", zap.Uint32("capacity", spec.MaxEntries), zap.Int("unknown", lost))
+		_ = old.Unpin()
+		_ = old.Close()
+	}
+	if err := idents.Pin(path); err != nil {
+		_ = idents.Close()
+		return fmt.Errorf("pin %s: %w", path, err)
+	}
+	m.sidIdents = idents
+	return nil
+}
+
+// copySidIdents copies the rows of from into to and returns how many did
+// not fit (or were of another layout).
+func copySidIdents(from, to *ebpf.Map) (lost int) {
+	if from.KeySize() != to.KeySize() || from.ValueSize() != to.ValueSize() {
+		return int(from.MaxEntries())
+	}
+	var key LpmKeyV6
+	var row sidIdentRow
+	iter := from.Iterate()
+	for iter.Next(&key, &row) {
+		if to.Put(&key, &row) != nil {
+			lost++
+		}
+	}
+	return lost
+}
+
+// sidIdentRowFor encodes the row of an install, refusing an identity that
+// is not printable ASCII; one too long for the row is kept as its kind and
+// a SHA-256.
+func sidIdentRowFor(owner OwnerTag, id sidhold.Identity) (sidIdentRow, error) {
+	var row sidIdentRow
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x20 || id[i] > 0x7e {
+			return row, fmt.Errorf("%w: %q", ErrBadSIDIdentity, id)
+		}
+	}
+	s := string(id)
+	if len(s) >= sidIdentBytes {
+		kind, _, _ := strings.Cut(s, ":")
+		sum := sha256.Sum256([]byte(s))
+		s = kind + ":sha256:" + hex.EncodeToString(sum[:])
+	}
+	row.Owner = encodeOwnerTag(string(owner))
+	copy(row.Identity[:], s)
+	return row, nil
+}
+
+func (r sidIdentRow) owner() OwnerTag {
+	s, _ := decodeOwnerTag(r.Owner[:])
+	return OwnerTag(s)
+}
+
+func (r sidIdentRow) identity() sidhold.Identity {
+	s, _ := decodeOwnerTag(r.Identity[:])
+	return sidhold.Identity(s)
+}
+
+// names reports whether the row names this install. sidhold.Unknown names
+// no one, itself included.
+func (r sidIdentRow) names(want sidIdentRow) bool {
+	return r == want && r.identity() != sidhold.Unknown
+}
+
+func (m *MapOperations) sidIdentRow(key *LpmKeyV6) (sidIdentRow, bool, error) {
+	var row sidIdentRow
+	if m.sidIdents == nil {
+		return row, false, nil
+	}
+	if err := m.sidIdents.Lookup(key, &row); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return row, false, nil
+		}
+		return row, false, fmt.Errorf("lookup SID identity: %w", err)
+	}
+	return row, true, nil
+}
+
+func (m *MapOperations) deleteSidIdentRow(key *LpmKeyV6) error {
+	if m.sidIdents == nil {
+		return nil
+	}
+	if err := deleteMapKey(m.sidIdents, key); err != nil {
+		return fmt.Errorf("delete SID identity: %w", err)
+	}
+	return nil
+}
+
+// sidInstall is how one install proceeds, decided under sidLifecycle
+// before anything is written.
+type sidInstall struct {
+	key          *LpmKeyV6
+	owner        OwnerTag
+	row          sidIdentRow
+	named        bool // the install names an identity
+	writeRow     bool // a row naming the caller is to be written
+	dropRow      bool // the live key's row names someone else (an identity change)
+	newKey       bool
+	alreadyOwned bool
+	superseded   uint16 // aux index of the live entry it replaces
+}
+
+// planSidInstall decides an install of id by owner at key.
+func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold.Identity) (*sidInstall, error) {
+	named := id != sidhold.Anonymous
+	p := &sidInstall{key: key, owner: owner, named: named, writeRow: named && m.sidIdents != nil}
+	var err error
+	if p.row, err = sidIdentRowFor(owner, id); err != nil {
+		return nil, err
+	}
+	if p.alreadyOwned, err = checkEntryOwner(m.sidFunctionOwners, key, owner); err != nil {
+		return nil, err
+	}
+	cur, exists, err := m.exactSidFunctionEntry(key)
+	if err != nil {
+		return nil, err
+	}
+	row, hasRow, err := m.sidIdentRow(key)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case exists && cur == heldSidEntry: // take-back
+		if !hasRow || !p.named || !row.names(p.row) {
+			return nil, m.heldError(key, row, hasRow)
+		}
+		p.writeRow = false
+	case exists && hasRow && p.named && row.names(p.row): // upsert
+		p.writeRow, p.superseded = false, cur.AuxIndex
+	case exists:
+		if m.sidHoldTime > 0 && hasRow && !(row.owner() == OwnerRPC && owner == OwnerRPC) {
+			return nil, &SIDHeldError{Prefix: lpmKeyV6ToString(key), Owner: row.owner(), Identity: row.identity()}
+		}
+		p.dropRow, p.superseded = hasRow, cur.AuxIndex
+	default:
+		p.newKey = true
+	}
+	return p, m.coveringHold(key, p)
+}
+
+// coveringHold refuses an install under a held key of another identity.
+func (m *MapOperations) coveringHold(key *LpmKeyV6, p *sidInstall) error {
+	for held := range m.sidHolds {
+		if held.Prefixlen >= key.Prefixlen || !lpmKeyCovers(&held, key) {
+			continue
+		}
+		row, hasRow, err := m.sidIdentRow(&held)
+		if err != nil {
+			return err
+		}
+		if !hasRow || !p.named || !row.names(p.row) {
+			return m.heldError(&held, row, hasRow)
+		}
+	}
+	return nil
+}
+
+func lpmKeyCovers(outer, inner *LpmKeyV6) bool {
+	for i := uint32(0); i < outer.Prefixlen; i++ {
+		bit := byte(0x80) >> (i % 8)
+		if outer.Addr[i/8]&bit != inner.Addr[i/8]&bit {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *MapOperations) heldError(key *LpmKeyV6, row sidIdentRow, hasRow bool) error {
+	e := &SIDHeldError{Prefix: lpmKeyV6ToString(key), Until: m.sidHolds[*key]}
+	if hasRow && row.identity() != sidhold.Unknown {
+		e.Owner, e.Identity = row.owner(), row.identity()
+	}
+	return e
+}
+
+// writeSidInstall writes p with entry: a new key's row ahead, the owner
+// row, the entry, an existing key's row behind. Rows this install added go
+// again when the entry write fails; no failure deletes an entry.
+func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) error {
+	if p.dropRow {
+		if err := m.deleteSidIdentRow(p.key); err != nil {
+			return err
+		}
+	}
+	rowAdded := false
+	if p.writeRow && p.newKey {
+		if err := m.sidIdents.Put(p.key, &p.row); err != nil {
+			if m.sidHoldTime > 0 {
+				return m.sidCapacityError("SID identity", err)
+			}
+			m.sidLog().Warn("SID identity not written; the SID is unknown", zap.String("prefix", lpmKeyV6ToString(p.key)), zap.Error(err))
+		} else {
+			rowAdded = true
+		}
+	}
+	undo := func() {
+		if rowAdded {
+			_ = m.deleteSidIdentRow(p.key)
+		}
+	}
+	if !p.alreadyOwned {
+		if err := m.sidFunctionOwners.Put(p.key, p.owner); err != nil {
+			undo()
+			return m.sidCapacityError("SID function owner", err)
+		}
+	}
+	if err := m.objs.SidFunctionMap.Put(p.key, entry); err != nil {
+		if !p.alreadyOwned {
+			_ = m.sidFunctionOwners.Delete(p.key)
+		}
+		undo()
+		return m.sidCapacityError("SID function entry", err)
+	}
+	delete(m.sidHolds, *p.key)
+	if p.writeRow && !p.newKey {
+		if err := m.sidIdents.Put(p.key, &p.row); err != nil {
+			m.sidLog().Warn("SID identity not written; the SID is unknown", zap.String("prefix", lpmKeyV6ToString(p.key)), zap.Error(err))
+		}
+	}
+	return nil
+}
+
+// holdSidLocked replaces the live entry cur at key by the held marker and
+// starts its hold; the identity row stays. Steps after the marker that fail
+// are logged: the aux index of a grant not withdrawn stays allocated.
+func (m *MapOperations) holdSidLocked(key *LpmKeyV6, cur SidFunctionEntry) error {
+	if err := m.objs.SidFunctionMap.Put(key, &heldSidEntry); err != nil {
+		return fmt.Errorf("hold SID function entry: %w", err)
+	}
+	m.sidHolds[*key] = m.sidNow().Add(m.sidHoldTime)
+	errs := []error{m.sidFunctionOwners.Delete(key)}
+	if cur.AuxIndex != 0 {
+		if err := m.DeleteEndtVRFGrant(uint32(cur.AuxIndex)); err != nil {
+			errs = append(errs, err)
+		} else {
+			m.freeBuiltinAux(uint32(cur.AuxIndex))
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		m.sidLog().Warn("SID held; cleanup incomplete", zap.String("prefix", lpmKeyV6ToString(key)), zap.Error(err))
+	}
+	return nil
+}
+
+// endSidHoldLocked ends the hold of key: the entry goes only if it is still
+// the held marker, then the identity row.
+func (m *MapOperations) endSidHoldLocked(key *LpmKeyV6) error {
+	cur, exists, err := m.exactSidFunctionEntry(key)
+	if err != nil {
+		return err
+	}
+	if exists && cur != heldSidEntry {
+		delete(m.sidHolds, *key) // taken back
+		return nil
+	}
+	if exists {
+		if err := deleteMapKey(m.objs.SidFunctionMap, key); err != nil {
+			return fmt.Errorf("delete held SID: %w", err)
+		}
+	}
+	delete(m.sidHolds, *key)
+	return m.deleteSidIdentRow(key)
+}
+
+// ReleaseSidHold ends the hold of prefix now.
+func (m *MapOperations) ReleaseSidHold(prefix string) error {
+	key, err := buildLpmKeyV6(prefix)
+	if err != nil {
+		return err
+	}
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	cur, exists, err := m.exactSidFunctionEntry(key)
+	if err != nil {
+		return err
+	}
+	if !exists || cur != heldSidEntry {
+		return fmt.Errorf("%w: %s", ErrSIDNotHeld, prefix)
+	}
+	row, _, _ := m.sidIdentRow(key)
+	m.sidLog().Info("SID hold released", zap.String("prefix", prefix), zap.String("identity", string(row.identity())),
+		zap.Duration("remaining", time.Until(m.sidHolds[*key])))
+	return m.endSidHoldLocked(key)
+}
+
+// ListSidHolds returns the held keys.
+func (m *MapOperations) ListSidHolds() ([]SidHold, error) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	held, _, err := m.scanSidKeys()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SidHold, 0, len(held))
+	for _, key := range held {
+		row, _, err := m.sidIdentRow(&key)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, SidHold{Prefix: lpmKeyV6ToString(&key), Owner: row.owner(), Identity: row.identity(), Until: m.sidHolds[key]})
+	}
+	return out, nil
+}
+
+// ReleaseAllSidHolds ends every hold now and returns how many ended.
+func (m *MapOperations) ReleaseAllSidHolds() (int, error) {
+	holds, err := m.ListSidHolds()
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, h := range holds {
+		if err := m.ReleaseSidHold(h.Prefix); err != nil && !errors.Is(err, ErrSIDNotHeld) {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
+// scanSidKeys returns the held keys of sid_function_map and every key.
+func (m *MapOperations) scanSidKeys() (held []LpmKeyV6, all map[LpmKeyV6]bool, err error) {
+	all = make(map[LpmKeyV6]bool)
+	var key LpmKeyV6
+	var e SidFunctionEntry
+	iter := m.objs.SidFunctionMap.Iterate()
+	for iter.Next(&key, &e) {
+		all[key] = e == heldSidEntry
+		if e == heldSidEntry {
+			held = append(held, key)
+		}
+	}
+	return held, all, iter.Err()
+}
+
+// staleSidRows returns the identity rows whose key has no entry and the
+// owner rows whose key has no entry or is held.
+func (m *MapOperations) staleSidRows(all map[LpmKeyV6]bool) (idents, owners []LpmKeyV6, err error) {
+	var key LpmKeyV6
+	var row sidIdentRow
+	if m.sidIdents != nil {
+		iter := m.sidIdents.Iterate()
+		for iter.Next(&key, &row) {
+			if _, ok := all[key]; !ok {
+				idents = append(idents, key)
+			}
+		}
+		if err := iter.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
+	if m.sidFunctionOwners != nil {
+		var tag [auxOwnerTagBytes]byte
+		iter := m.sidFunctionOwners.m.Iterate()
+		for iter.Next(&key, &tag) {
+			if held, ok := all[key]; !ok || held {
+				owners = append(owners, key)
+			}
+		}
+		err = iter.Err()
+	}
+	return idents, owners, err
+}
+
+// RecoverSidHolds runs at start, before anything installs: it deletes the
+// rows that mean nothing and starts a full hold for every held key; with a
+// zero hold time it ends them.
+func (m *MapOperations) RecoverSidHolds() (holds, stale int, err error) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	held, all, err := m.scanSidKeys()
+	if err != nil {
+		return 0, 0, err
+	}
+	idents, owners, err := m.staleSidRows(all)
+	if err != nil {
+		return 0, 0, err
+	}
+	for i := range idents {
+		err = errors.Join(err, m.deleteSidIdentRow(&idents[i]))
+	}
+	for i := range owners {
+		err = errors.Join(err, m.sidFunctionOwners.Delete(&owners[i]))
+	}
+	for i := range held {
+		if m.sidHoldTime == 0 {
+			err = errors.Join(err, m.endSidHoldLocked(&held[i]))
+			continue
+		}
+		m.sidHolds[held[i]] = m.sidNow().Add(m.sidHoldTime)
+	}
+	return len(held), len(idents) + len(owners), err
+}
+
+// sidCapacityError adds, for a full map, the counts of live and held keys
+// and stale rows, and the release command when keys are held.
+func (m *MapOperations) sidCapacityError(what string, err error) error {
+	if !errors.Is(err, unix.ENOSPC) && !errors.Is(err, unix.E2BIG) {
+		return fmt.Errorf("failed to put %s: %w", what, err)
+	}
+	held, all, serr := m.scanSidKeys()
+	idents, owners, rerr := m.staleSidRows(all)
+	if serr != nil || rerr != nil {
+		return fmt.Errorf("failed to put %s: %w", what, err)
+	}
+	hint := ""
+	if len(held) > 0 {
+		hint = "; release held addresses with `vinbero sid hold release`"
+	}
+	return fmt.Errorf("failed to put %s: %w (%d live, %d held, %d stale rows%s)",
+		what, err, len(all)-len(held), len(held), len(idents)+len(owners), hint)
+}
+
+// CloseSidIdentities closes the identity rows (they stay pinned).
+func (m *MapOperations) CloseSidIdentities() error {
+	if m.sidIdents == nil {
+		return nil
+	}
+	return m.sidIdents.Close()
+}
+
+func (m *MapOperations) sidLog() *zap.Logger {
+	if m.sidLogger == nil {
+		return zap.NewNop()
+	}
+	return m.sidLogger
+}
+
+func (m *MapOperations) sidNow() time.Time {
+	if m.sidClock != nil {
+		return m.sidClock()
+	}
+	return time.Now()
+}
