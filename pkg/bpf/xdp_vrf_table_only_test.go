@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -77,7 +78,7 @@ func TestXDPProgVRFLookupReadsOnlyVRFTable(t *testing.T) {
 		t.Run(host.name, func(t *testing.T) {
 			// One goroutine from here on: the namespace is the locked
 			// thread's.
-			h := newXDPTestHelper(t)
+			h := newXDPTestHelperWithStats(t)
 			e := newVrfTableOnlyEnv(t, host.open)
 			for _, args := range host.setup {
 				ipCmd(t, args...)
@@ -88,13 +89,53 @@ func TestXDPProgVRFLookupReadsOnlyVRFTable(t *testing.T) {
 				if !ok {
 					continue
 				}
+				before := readStatPackets(t, h)
 				ret, out := h.run(pkt)
 				if got := e.tableOrLeak(ret, out); got != host.want {
 					t.Errorf("%s: ret %d, next hop from %s, want %s (a lookup through the ip rules gives %s)",
 						b.name, ret, got, host.want, host.failsWithout)
 				}
+				if host.want == "dropped" {
+					checkVrfMissCounted(t, b.name, host.open, before, readStatPackets(t, h))
+				}
 			}
 		})
+	}
+}
+
+// readStatPackets returns every stats counter's packet count by name.
+func readStatPackets(t *testing.T, h *xdpTestHelper) map[string]uint64 {
+	t.Helper()
+	all, err := h.mapOps.ReadStats()
+	if err != nil {
+		t.Fatalf("read stats: %v", err)
+	}
+	m := make(map[string]uint64, len(all))
+	for _, s := range all {
+		m[s.Name] = s.Packets
+	}
+	return m
+}
+
+// checkVrfMissCounted checks how a packet dropped for a miss in V's table
+// was counted: DROP for every behavior, and for a decapsulated one
+// DECAP_NOT_HANDED when V's table is open (the lookup is NOT_FWDED) or
+// DECAP_FIB_DROP when its unreachable default matched. A behavior
+// decapsulates when its name says DT, DX or USD.
+func checkVrfMissCounted(t *testing.T, name string, open bool, before, after map[string]uint64) {
+	t.Helper()
+	want := map[string]uint64{"DROP": 1, "DECAP_NOT_HANDED": 0, "DECAP_FIB_DROP": 0}
+	if strings.Contains(name, "DT") || strings.Contains(name, "DX") || strings.Contains(name, "USD") {
+		if open {
+			want["DECAP_NOT_HANDED"] = 1
+		} else {
+			want["DECAP_FIB_DROP"] = 1
+		}
+	}
+	for c, d := range want {
+		if got := after[c] - before[c]; got != d {
+			t.Errorf("%s: %s +%d, want +%d", name, c, got, d)
+		}
 	}
 }
 
