@@ -587,9 +587,9 @@ message Vrf {
   // this VRF ("eth2", or "eth2.100" for a VLAN subinterface without its
   // {parent, VLAN} AC): their packets are in the global VRF, and with the
   // unreachable default their encapsulation is dropped at the VRF table.
-  // Without the unreachable default, the ports XDP runs on whose untagged
-  // packets are in the global VRF: the lookups local SIDs do for them follow
-  // the host's rules. Server-reported (VrfShow).
+  // Without the unreachable default, the ports XDP runs on that carry packets
+  // in the global VRF: the lookups local SIDs do for them follow the host's
+  // rules. Server-reported (VrfShow).
   repeated string members_without_ac = 10;
   // Set when the device's table has no unreachable default although this
   // VRF asks for it, because the daemon's start found an L2 headend circuit

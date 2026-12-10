@@ -235,3 +235,31 @@ func TestWarnOpenSIDPorts(t *testing.T) {
 		t.Errorf("warnings = %v, want eth9 in vrf-open", logs.All())
 	}
 }
+
+// A port counts when the global VRF owns any of its ACs, even with a
+// tenant's untagged AC: those tagged packets reach local SIDs. ACs are
+// matched by the ifindex the last reconcile resolved, so an AC naming an
+// altname of the port covers it.
+func TestSIDPortsWithoutACMatchesTheDataPlane(t *testing.T) {
+	m, links := membersFixture(t)
+	if _, err := m.AddAC("vrf-a", AC{Interface: "eth2"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth9" {
+		t.Fatalf("eth2 with its tenant AC: ports = %+v, want only eth9", got)
+	}
+	if _, err := m.AddAC(GlobalVRFName, AC{Interface: "eth2", VLAN: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 2 || got[0].Interface != "eth2" {
+		t.Errorf("eth2 with a global tagged AC: ports = %+v, want eth2 and eth9", got)
+	}
+	m.CacheResolved(func(uint32, string) bool { return true })
+	m.setResolved(map[string]uint32{"uplink9": 9})
+	if _, err := m.AddAC("vrf-open", AC{Interface: "uplink9"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth2" {
+		t.Errorf("eth9 covered through its altname: ports = %+v, want only eth2", got)
+	}
+}

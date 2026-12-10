@@ -1164,7 +1164,7 @@ func (s *VrfServer) membersWithoutAC() map[string][]string {
 		uncovered[m.VRF] = append(uncovered[m.VRF], m.Interface)
 	}
 	for _, p := range s.mgr.SIDPortsWithoutAC(links) {
-		if !p.Closed {
+		if !p.Closed && !slices.Contains(uncovered[p.VRF], p.Interface) {
 			uncovered[p.VRF] = append(uncovered[p.VRF], p.Interface)
 		}
 	}

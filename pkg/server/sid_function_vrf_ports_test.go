@@ -40,6 +40,10 @@ func TestTakesVRFPortPackets(t *testing.T) {
 		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X, VrfName: "vrf-a"}, true},
 		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, VrfName: "vrf-a"}, false},
 		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE, VrfName: "vrf-a"}, false},
+		// No program: the packet goes to the kernel.
+		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_BM}, false},
+		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_S}, false},
+		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_BPF}, false},
 		// The proxies look up only an L3 inner packet without a static MAC.
 		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS, InnerType: v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV4}, true},
 		{&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD, InnerType: v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV6}, true},

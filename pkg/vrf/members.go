@@ -380,44 +380,79 @@ type SIDPort struct {
 }
 
 // SIDPortsWithoutAC returns, for every managed VRF with a kernel device, the
-// member ports XDP runs on whose untagged packets are in the global VRF: the
-// global VRF owns the AC {port, 0}, or no VRF owns it and the ingress policy
-// does not deny it. A local SID without a VRF looks such a packet up on the
-// port, so the lookup follows the l3mdev rule into the VRF's table, or goes
-// to main without the rule. A tagged packet with an unknown tag on a port
-// whose untagged AC is a tenant's never reaches a local SID, so {port, 0}
-// alone decides. A VLAN subinterface is not listed: XDP runs on its parent,
-// and the lookup uses the parent.
+// member ports XDP runs on that carry packets in the global VRF: the global
+// VRF owns one of the port's ACs (any VLAN), or no VRF owns its untagged AC
+// {port, 0} and the ingress policy does not deny it, so its untagged packets,
+// and tagged ones without an AC, are in the global VRF. A tagged packet with
+// an unknown tag on a port whose untagged AC is a tenant's never reaches a
+// local SID. A local SID without a VRF looks such a packet up on the port,
+// so the lookup follows the l3mdev rule into the VRF's table, or goes to
+// main without the rule. A VLAN subinterface is not listed: XDP runs on its
+// parent, and the lookup uses the parent. ACs are matched to ports by
+// ifindex, as the data plane does: by the last reconcile's resolution when
+// there is one (an AC may name an altname), else by the port's name.
 func (m *Manager) SIDPortsWithoutAC(links Links) []SIDPort {
 	m.mu.RLock()
 	closed := m.closedTablesLocked()
 	m.mu.RUnlock()
+	vrfs := m.List()
 	byDevice := map[uint32]VRF{}
-	owner := map[string]uint32{} // untagged AC's interface -> its VRF's ID
-	for _, v := range m.List() {
+	for _, v := range vrfs {
 		if v.Device != nil && v.Device.Ifindex != 0 {
 			byDevice[v.Device.Ifindex] = v
 		}
-		for _, ac := range v.ACs {
-			if ac.VLAN == 0 {
-				owner[ac.Interface] = v.ID
-			}
-		}
 	}
+	acs := m.acsByIfindex(vrfs, links)
 	deny := m.Policy().DefaultDeny
 	var out []SIDPort
 	for _, i := range sortedIfindexes(links) {
 		l := links[i]
 		v, ok := byDevice[l.Master]
-		if !ok || !l.XDP {
-			continue
-		}
-		if id, owned := owner[l.Name]; owned && id != GlobalVRFID || !owned && deny {
+		if !ok || !l.XDP || !inGlobalVRF(acs[i], deny) {
 			continue
 		}
 		out = append(out, SIDPort{VRF: v.Name, Interface: l.Name, Closed: closed[v.Device.TableID]})
 	}
 	return out
+}
+
+// acsByIfindex maps each port's ifindex to its ACs' VLANs and the IDs of the
+// VRFs that own them.
+func (m *Manager) acsByIfindex(vrfs []VRF, links Links) map[uint32]map[uint16]uint32 {
+	resolved, _ := m.lastResolved()
+	byName := make(map[string]uint32, len(links))
+	for i, l := range links {
+		byName[l.Name] = i
+	}
+	out := map[uint32]map[uint16]uint32{}
+	for _, v := range vrfs {
+		for _, ac := range v.ACs {
+			i, ok := resolved[ac.Interface]
+			if !ok {
+				i, ok = byName[ac.Interface]
+			}
+			if !ok {
+				continue
+			}
+			if out[i] == nil {
+				out[i] = map[uint16]uint32{}
+			}
+			out[i][ac.VLAN] = v.ID
+		}
+	}
+	return out
+}
+
+// inGlobalVRF reports whether some packets of a port with these ACs (VLAN ->
+// owning VRF's ID) are in the global VRF.
+func inGlobalVRF(acs map[uint16]uint32, deny bool) bool {
+	for _, id := range acs {
+		if id == GlobalVRFID {
+			return true
+		}
+	}
+	_, untagged := acs[0]
+	return !untagged && !deny
 }
 
 func sortedIfindexes(links Links) []uint32 {
