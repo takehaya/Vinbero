@@ -520,7 +520,9 @@ group など) は普段どおり適用し、入力を失ったときは普段ど
 食い違うことがあります。新しい instance が述べた時点で消えるのは記録にある
 group だけなので、引き継ぎの時点で host が owner の headend を記録どおりに
 揃えます。どの group の記録にも無い entry は消し、記録と値の違う entry は
-記録の値に戻します。揃えられなければ引き継がずに flush します。
+記録の値に戻します。entry を消すときに owner map の削除だけが失敗すると、
+entry の無い key が owner map に owner のものとして残るので、これも消します。
+揃えられなければ引き継がずに flush します。
 入力を失うと、composition と同じく host が owner の headend を全部消し、
 group の記録も捨てます。owner の出力を消す flush (登録の解除、scope の縮小)
 は、まだ適用していない宣言も捨てます。flush が成功すると、述べていない状態と

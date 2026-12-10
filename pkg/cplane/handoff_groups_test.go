@@ -140,6 +140,24 @@ func TestInheritedGroupsAreMatchedAtTheHandoff(t *testing.T) {
 		}
 		wantOwned(t, p, f, "10.0.0.1/32/1")
 	})
+	// A delete that removes the entry but fails on its owner record leaves
+	// the key reserved with no entry; OwnedEntries does not list it.
+	t.Run("an owner record whose entry is gone", func(t *testing.T) {
+		p, f := compositionOps(t)
+		if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.owner4["10.0.0.5/32"] = p.owner
+		f.mu.Unlock()
+		if _, err := p.matchInheritedGroups(); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := p.headend.OwnedCount(p.owner, AFv4); err != nil || n != 1 {
+			t.Fatalf("the owner holds %d keys (%v), want the recorded one", n, err)
+		}
+		wantOwned(t, p, f, "10.0.0.1/32/1")
+	})
 	t.Run("nothing to change", func(t *testing.T) {
 		p, f := compositionOps(t)
 		if err := putGroups(p, grp("a", [2]byte{1, 1}), grp("b", [2]byte{3, 3})); err != nil {

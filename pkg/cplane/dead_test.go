@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -196,6 +197,36 @@ func TestDeadPluginCleanupIsRetried(t *testing.T) {
 // Nothing the stopped instance declares is applied after the mark: a
 // transaction it began before is refused at its commit, a new one at its
 // begin, and nothing reaches the maps.
+// A host operation on the plugin's outputs runs off its worker goroutine
+// (a VRF binding reconcile holds the apply lock while it withdraws and
+// re-applies). The plugin shows dead only once it is fenced, so such an
+// operation has finished by then and none applies after.
+func TestDeadMarkFollowsTheFence(t *testing.T) {
+	forEachCustomBackend(t, func(t *testing.T, backend string) {
+		m, _, ops, _, p := deadSetup(t, backend)
+		// instanceFailed takes the apply lock itself before it marks, so the
+		// mark is driven directly.
+		m.applyMu.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.markPluginDead(p)
+		}()
+		for range 20 {
+			if st, _ := m.StatsFor(p.name); st.Dead {
+				t.Error("shown dead while a host operation held the apply lock")
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		m.applyMu.Unlock()
+		<-done
+		if st, _ := m.StatsFor(p.name); !st.Dead || ops.countV4() != 0 {
+			t.Fatalf("dead %v, entries %v", st.Dead, sortedV4(ops))
+		}
+	})
+}
+
 func TestDeadPluginCannotApply(t *testing.T) {
 	p, f := compositionOps(t)
 	open, err := p.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS))

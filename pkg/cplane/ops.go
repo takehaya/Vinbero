@@ -1382,11 +1382,14 @@ func (p *PluginOps) inputHandoffClean() bool {
 // Every headend a plugin with an input policy installs belongs to a group
 // (the composition's is the group ""), but a group apply that fails partway
 // keeps what it already wrote while the store keeps the group as it was: an
-// entry no group records, or a recorded entry holding another value. The
-// instance that failed applies its next declaration in full, which repairs
-// that; a successor may apply nothing, and its epoch removes only the
-// groups recorded. Called by the registration that hands the groups over,
-// before the successor publishes. Nothing is written when they match.
+// entry no group records, or a recorded entry holding another value; a
+// delete that removed an entry but not its owner record leaves a bare
+// reservation. The instance that failed applies its next declaration in
+// full, which repairs all of that; a successor may apply nothing, and its
+// epoch removes only the groups recorded. Called by the registration that
+// hands the groups over, before the successor publishes. A full apply of
+// the recorded set removes every other key the owner holds, a bare owner
+// record included. Nothing is written when they match.
 func (p *PluginOps) matchInheritedGroups() (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
@@ -1398,7 +1401,12 @@ func (p *PluginOps) matchInheritedGroups() (int, error) {
 	)
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		held, err := p.headend.OwnedEntries(p.owner, af)
-		if err == nil && headendsMatch(af, held, want[af]) {
+		var reserved int
+		if err == nil {
+			// OwnedEntries lists only keys whose entry is present.
+			reserved, err = p.headend.OwnedCount(p.owner, af)
+		}
+		if err == nil && reserved == len(held) && headendsMatch(af, held, want[af]) {
 			continue
 		}
 		if err == nil {
