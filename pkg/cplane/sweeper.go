@@ -60,11 +60,19 @@ func (s *sweeper) close() {
 // sweepCondemned removes the condemned groups that are due (all of them
 // with all), and the ones whose removal failed when their retry is due or
 // with retry. It returns how long until the next is due.
+//
+// One sweep runs at a time. The worker, the sweeper and a teardown all
+// sweep, and the due condemnations are taken before the apply lock: without
+// this, a sweep finding nothing due because another had just taken them
+// would return before their removal, and what runs after a delivery (the
+// restart after a failed one) could begin with them still installed.
 func (p *PluginOps) sweepCondemned(all, retry bool) time.Duration {
 	t := p.groups.sources
 	if t == nil {
 		return 0
 	}
+	t.sweepMu.Lock()
+	defer t.sweepMu.Unlock()
 	now := time.Now()
 	due, retryDue := t.takeDue(now, all)
 	if len(due) > 0 || retryDue || (retry && t.failing()) {

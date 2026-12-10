@@ -344,8 +344,60 @@ func TestSourcesTrapRemovesBeforeRestart(t *testing.T) {
 	src2.setRib(vpnPath(t, "10.1.1.0/24", "fd00:2::2"))
 	src2.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
 	waitDelivered(t, m2, "custom-behavior")
+	// WaitIdle covers the events accepted so far. The restart's replay is
+	// submitted later, by a goroutine of its own, so wait for it as well.
+	waitFor(t, "the restart's replay", func() bool {
+		st, _ := m2.StatsFor("custom-behavior")
+		return st.DeliveryIdle
+	})
 	if got := sortedV4(ops2); !slices.Equal(got, []string{"10.1.1.0/24"}) {
 		t.Fatalf("entries after the trap and the restart: %v", got)
+	}
+}
+
+// A sweep that finds nothing due returns only once a removal another
+// goroutine took the due condemnations for has finished. Here the sweeper
+// takes what the failing delivery made due and waits for the apply lock;
+// the failing delivery's own sweep must not let the restart begin meanwhile.
+func TestSourcesTrapWaitsForTheSweeperRemoval(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, p)
+	tr := p.input.sources
+	w := EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24"))
+	key, _ := inputSDKRoute(w).BGPKey()
+	seq := m.seq.Add(1)
+	tr.see(w, seq)
+	tr.hand(key, seq, nil, routeContextKey(w))
+
+	p.ops.applyMu.Lock()
+	held := true
+	defer func() {
+		if held {
+			p.ops.applyMu.Unlock()
+		}
+	}()
+	tr.delivered()
+	p.input.sweeper.wake()
+	waitFor(t, "the sweeper to take the due condemnations", func() bool {
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		return len(tr.condemned) == 0
+	})
+	atRestart := make(chan []string, 1)
+	go sweepBeforeFail(p.ops, func(error) { atRestart <- sortedV4(ops) })(errors.New("trap"))
+	var got []string
+	select {
+	case got = <-atRestart:
+	case <-time.After(time.Second):
+		// Waiting for the sweeper's removal, as it must.
+	}
+	p.ops.applyMu.Unlock()
+	held = false
+	if got == nil {
+		got = <-atRestart
+	}
+	if slices.Contains(got, "10.1.9.0/24") || slices.Contains(got, "10.1.0.0/24") {
+		t.Fatalf("entries when the restart began: %v", got)
 	}
 }
 
