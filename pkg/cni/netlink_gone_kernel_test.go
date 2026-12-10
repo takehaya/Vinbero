@@ -141,3 +141,64 @@ func TestPluginDelHostVethGoneMidway(t *testing.T) {
 		t.Errorf("routes left in table 100 after DEL = %v", routes)
 	}
 }
+
+// ADD's own veth deletions follow the same rule as DEL: a veth that goes
+// after the lookup counts as deleted.
+func TestCreateVethCleanupHostLinkGoneMidway(t *testing.T) {
+	t.Run("created_veth", func(t *testing.T) {
+		// ADD created the pair, then failed (here: the host-side read),
+		// and the pair went between the cleanup's lookup and its delete.
+		podNS := withHostAndPodNetns(t)
+		host, tmp := vethNames("gone-cleanup", "net1")
+		failed := errors.New("injected host lookup failure")
+		k := kernelNetops{
+			linkByName: func(name string) (netlink.Link, error) {
+				if name == host {
+					return nil, failed
+				}
+				return netlink.LinkByName(name)
+			},
+			linkByIndex: func(ifindex int) (netlink.Link, error) {
+				l, err := netlink.LinkByIndex(ifindex)
+				if err != nil {
+					return l, err
+				}
+				if err := netlink.LinkDel(l); err != nil {
+					t.Fatalf("delete ifindex %d after the lookup: %v", ifindex, err)
+				}
+				return l, nil
+			},
+		}
+		_, err := k.CreateVeth(podNS, "net1", host, tmp, 1436)
+		var notCreated vethNotCreatedError
+		if !errors.As(err, &notCreated) || !errors.Is(err, failed) {
+			t.Fatalf("CreateVeth error = %v, want the failure as vethNotCreatedError (nothing left created)", err)
+		}
+		assertHostLinkAbsent(t, host)
+	})
+	t.Run("stale_legacy_pair", func(t *testing.T) {
+		// A legacy stale pair that goes after the checks prove it stale:
+		// it counts as removed and the create is retried.
+		podNS := withHostAndPodNetns(t)
+		host, tmp := vethNames("gone-stale", "net1")
+		if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: host}, PeerName: tmp}); err != nil {
+			t.Fatalf("add stale legacy veth: %v", err)
+		}
+		k := kernelNetops{linkByName: func(name string) (netlink.Link, error) {
+			l, err := netlink.LinkByName(name)
+			if err == nil && name == tmp {
+				if err := netlink.LinkDel(l); err != nil {
+					t.Fatalf("delete the stale pair after the peer lookup: %v", err)
+				}
+			}
+			return l, err
+		}}
+		if _, err := k.CreateVeth(podNS, "net1", host, tmp, 1436); err != nil {
+			t.Fatalf("CreateVeth with the stale pair gone after the checks: %v", err)
+		}
+		if _, err := netlink.LinkByName(host); err != nil {
+			t.Fatalf("host veth not created: %v", err)
+		}
+		assertHostLinkAbsent(t, tmp)
+	})
+}
