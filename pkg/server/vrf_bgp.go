@@ -10,6 +10,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -68,6 +69,16 @@ type VrfBgpServer struct {
 	// the paths that took their values from it. Nil where no plugin
 	// manager was built, which is every daemon without BGP.
 	cplane CplaneManager
+	// vrfRefCheck refuses the deletion of a VRF id that headend state still
+	// names (VrfServer.checkHeadendRefs). nil keeps every VRF object a
+	// refused bind created.
+	vrfRefCheck func(name string, id uint32) error
+}
+
+// SetVrfRefCheck installs the check a refused bind runs, under the VRF id
+// lease, before it deletes the VRF object it created.
+func (s *VrfBgpServer) SetVrfRefCheck(check func(name string, id uint32) error) {
+	s.vrfRefCheck = check
 }
 
 // NewVrfBgpServer wires the handler. mu is the mutation mutex, shared with
@@ -273,13 +284,39 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 	updated.VRFID = v.ID
 	updated = s.mgr.StampSaved(updated)
 	if err := s.applyBinding(updated, prev, existed); err != nil {
-		if created && s.mgr.VRF().DeleteIfBare(v.Name, v.ID) {
-			s.mgr.VRF().TrySave()
+		if created {
+			s.dropRefusedVRF(v)
 		}
 		return err
 	}
 	s.notifyBindingCommit(prev, updated, existed)
 	return nil
+}
+
+// dropRefusedVRF deletes the VRF object a refused bind created (R24), the
+// way VrfDelete does: StartDelete waits for every writer holding the id
+// lease and runs the headend check, and the object goes only if it is still
+// bare. Anything else keeps it. A failed save is logged by TrySave; the
+// state file then keeps the object until the next successful save.
+func (s *VrfBgpServer) dropRefusedVRF(v vrf.VRF) {
+	if s.vrfRefCheck == nil {
+		return
+	}
+	mgr := s.mgr.VRF()
+	abort, err := mgr.StartDelete(v.Name, func(id uint32) error {
+		if id != v.ID {
+			return errors.New("the VRF was made again")
+		}
+		return s.vrfRefCheck(v.Name, id)
+	})
+	if err != nil {
+		return
+	}
+	if !mgr.DeleteIfBare(v.Name, v.ID) {
+		abort()
+		return
+	}
+	mgr.TrySave()
 }
 
 // applyBinding hands updated to the exporter, saves it and binds it,
