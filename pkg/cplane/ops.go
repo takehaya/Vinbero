@@ -1661,6 +1661,7 @@ func (p *PluginOps) Flush() error {
 	// Nothing declared before the flush may come back after it.
 	p.mu.Lock()
 	p.clearGroupsLocked()
+	p.endGroupStateLocked()
 	p.mu.Unlock()
 	var firstErr error
 	if p.advertise != nil {

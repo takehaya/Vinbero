@@ -1533,7 +1533,7 @@ observer は設定を解釈せず BGPPath 機能を確認し、MUP と EVPN は 
 独自 behavior は input policy なしで登録すると JSON の設定をそのまま受け取り、input policy 付きで登録すると envelope を decode して payload を同じ JSON の設定として読みます。
 input policy 付きのとき、host は転送の宣言を composition と group 単位の宣言でしか受け付けません。
 そのため独自 behavior は既定では headend の集合を composition で宣言し、各 entry を、その prefix に選んだ path が持つ input context のうち host が並べた順で最初のものに置きます。
-`routing.headend_groups` を指定すると prefix ごとに 1 つの group で宣言します。key は prefix で、選んだ path の source handle を source に書きます。経路が変わったときは変わった prefix の group だけを宣言するので、1 回の宣言の手間は経路の数によりません。host の全量 apply (30 秒ごと) は、そのときだけ全部の entry を書き直します。replay の終わりには全部の prefix を宣言します。plugin は、host がまだ受け取っていない内容を持つ prefix の集合を持ち、event、tick、replay の終わりのたびにそこから宣言します。1 回の commit は 1,024 group までです。prefix が集合から出るのは、それを宣言した commit を host が受け取ったときだけです。host が受け取らなかった commit の後は、1、2、4 … tick (最大 64 tick) 待ってから宣言し直します。replay が始まると集合は空になり、待ちも終わります。
+`routing.headend_groups` を指定すると prefix ごとに 1 つの group で宣言します。key は prefix で、選んだ path の source handle を source に書きます。経路が変わったときは変わった prefix の group だけを宣言するので、1 回の宣言の手間は経路の数によりません。host の全量 apply (30 秒ごと) は、そのときだけ全部の entry を書き直します。replay の途中では何も宣言せず、replay の終わりに entry を持つ prefix をすべて宣言し、最後の commit で宣言が完全だと明示します。1 回の commit は 1,024 group までです。変わった prefix の集合は宣言の前に空にし、host が受け取らなかった宣言も plugin は宣言し直しません。host が入力を replay し、その replay の終わりの宣言が代わりになります。
 revision は instance の中で宣言ごとに増やし、replay を跨いでも戻しません。
 host は composition にも group にも encap source を貸さないので `routing.headend_source` が必須です。
 input policy 付きの広告には対応していないので、広告する設定は登録時に拒否します。

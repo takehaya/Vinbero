@@ -221,9 +221,10 @@ has declared every group it wants since the replay began. Only then does the
 host remove the groups the replay did not declare, and only if it took every
 groups declaration since the replay began. Without the statement nothing is
 removed for not having been declared: if a group could not be built or sent,
-do not call `CompleteGroups`, and the host keeps what the plugin held. The
-host reports a plugin that finished a replay without the statement once in its
-log and in the plugin's output state.
+do not call `CompleteGroups`, and the host keeps what the plugin held. A
+plugin that holds keyed groups (installed or pending) and finished a replay
+without the statement is reported once in the host's log and in the plugin's
+output state; a plugin with none owes no statement.
 
 Never declare a group again because of what the host returned. A group the
 host accepted but cannot apply is kept and retried, the others of the same

@@ -69,12 +69,7 @@ func TestGroupsRefusedReplayRemovesNothing(t *testing.T) {
 			if err := completeGroups(p); err != nil {
 				t.Fatal(err)
 			}
-			if err := p.finishInputReplay(); err != nil {
-				t.Fatal(err)
-			}
-			if err := p.Publish(); err != nil {
-				t.Fatal(err)
-			}
+			publishReplay(t, p)
 			wantOwned(t, p, f, "10.0.0.1/32/5", "10.0.0.2/32/2")
 			if _, _, failure := p.OutputState(); !strings.Contains(failure, "a declaration was not taken") {
 				t.Errorf("output state %q does not name the refusal", failure)
@@ -89,12 +84,7 @@ func TestGroupsRefusedReplayRemovesNothing(t *testing.T) {
 			if err := completeGroups(p, grp("a", [2]byte{1, 5})); err != nil {
 				t.Fatal(err)
 			}
-			if err := p.finishInputReplay(); err != nil {
-				t.Fatal(err)
-			}
-			if err := p.Publish(); err != nil {
-				t.Fatal(err)
-			}
+			publishReplay(t, p)
 			wantOwned(t, p, f, "10.0.0.1/32/5")
 			if _, _, failure := p.OutputState(); failure != "" {
 				t.Errorf("output state after a replay taken whole: %q", failure)
@@ -124,13 +114,10 @@ func TestGroupsEpochEndsOnlyWithTheStatement(t *testing.T) {
 	if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.finishInputReplay(); err != nil {
-		t.Fatal(err)
+	if began := publishReplay(t, p); !began {
+		t.Fatal("the unstated state did not begin at publication")
 	}
-	if err := p.Publish(); err != nil {
-		t.Fatal(err)
-	}
-	if !p.settleGroupEpoch() || p.settleGroupEpoch() {
+	if again, _ := p.settleReplay(); again {
 		t.Fatal("the unstated state did not begin once at publication")
 	}
 	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.2/32/2")
@@ -147,13 +134,7 @@ func TestGroupsEpochEndsOnlyWithTheStatement(t *testing.T) {
 	if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.finishInputReplay(); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Publish(); err != nil {
-		t.Fatal(err)
-	}
-	if p.settleGroupEpoch() {
+	if publishReplay(t, p) {
 		t.Fatal("the unstated state began again: it lasts until a statement")
 	}
 	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.2/32/2")
@@ -191,13 +172,7 @@ func TestGroupsEpochEndsOnlyWithTheStatement(t *testing.T) {
 	if err := putComposition(q, forwardingComposition(2, [2]byte{7, 7})); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.finishInputReplay(); err != nil {
-		t.Fatal(err)
-	}
-	if err := q.Publish(); err != nil {
-		t.Fatal(err)
-	}
-	if q.settleGroupEpoch() || q.groupEpoch {
+	if publishReplay(t, q) || q.groupEpoch {
 		t.Fatal("a plugin without keyed groups was left owing a statement")
 	}
 	if _, _, failure := q.OutputState(); failure != "" {
@@ -254,7 +229,7 @@ func TestGroupsRefusalIsReportedOnce(t *testing.T) {
 			if !strings.Contains(shown, "was not taken") {
 				t.Fatalf("output state at the repair replay's start: %q", shown)
 			}
-			p.groupsRepaired()
+			p.settleReplay()
 			p.mu.Lock()
 			shown = p.groupStateLocked()
 			p.mu.Unlock()
@@ -320,6 +295,20 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// publishReplay publishes a replay as the manager does: Publish, then
+// settleReplay. It reports whether the unstated state began.
+func publishReplay(t *testing.T, p *PluginOps) bool {
+	t.Helper()
+	if err := p.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	began, _ := p.settleReplay()
+	return began
 }
 
 func resyncState(m *Manager, p *plugin) (resyncs int, scheduled, stopped bool) {
@@ -590,4 +579,41 @@ func TestGroupsRefusalDoesNotFlushAPreservedHandoff(t *testing.T) {
 	if len(got) != 2 || !strings.HasPrefix(got[0], "10.1.1.0/24") || !strings.HasPrefix(got[1], "10.1.2.0/24") {
 		t.Fatalf("entries after the replacement: %v", got)
 	}
+}
+
+// A flush removes the plugin's outputs, so neither the refused nor the
+// unstated state has anything left to describe: both end with it, and a
+// plugin kept for inspection after unregistering shows neither.
+func TestGroupsFlushEndsTheGroupsState(t *testing.T) {
+	for name, refuse := range groupRefusals {
+		t.Run(name, func(t *testing.T) {
+			p, _ := compositionOps(t)
+			refuse(t, p)
+			if _, _, failure := p.OutputState(); !strings.Contains(failure, "was not taken") {
+				t.Fatalf("before the flush: %q", failure)
+			}
+			if err := p.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, failure := p.OutputState(); failure != "" {
+				t.Fatalf("after the flush: %q", failure)
+			}
+		})
+	}
+	t.Run("unstated", func(t *testing.T) {
+		p, _ := compositionOps(t)
+		if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
+			t.Fatal(err)
+		}
+		p.beginInputReplay()
+		if !publishReplay(t, p) {
+			t.Fatal("the unstated state did not begin")
+		}
+		if err := p.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, failure := p.OutputState(); failure != "" {
+			t.Fatalf("after the flush: %q", failure)
+		}
+	})
 }

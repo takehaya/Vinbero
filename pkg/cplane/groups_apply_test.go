@@ -230,12 +230,7 @@ func TestGroupsReplayIsAnEpoch(t *testing.T) {
 	if err := putComposition(p, forwardingComposition(2, [2]byte{7, 7})); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.finishInputReplay(); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Publish(); err != nil {
-		t.Fatal(err)
-	}
+	publishReplay(t, p)
 	wantOwned(t, p, f, "10.0.0.1/32/3", "10.0.0.7/32/7")
 	if _, ok := p.groups.groups["b"]; ok || p.groupEpoch {
 		t.Errorf("after the epoch: groups %v, epoch pending %t", p.groups.groups, p.groupEpoch)
@@ -245,12 +240,7 @@ func TestGroupsReplayIsAnEpoch(t *testing.T) {
 	if err := completeGroups(p); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.finishInputReplay(); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Publish(); err != nil {
-		t.Fatal(err)
-	}
+	publishReplay(t, p)
 	wantOwned(t, p, f, "10.0.0.7/32/7")
 }
 
@@ -276,12 +266,7 @@ func TestGroupsInputLossRemovesAndReplayReinstalls(t *testing.T) {
 	if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.finishInputReplay(); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Publish(); err != nil {
-		t.Fatal(err)
-	}
+	publishReplay(t, p)
 	wantOwned(t, p, f, "10.0.0.1/32/1")
 }
 
@@ -489,12 +474,7 @@ func TestGroupsPreservedHandoffRemovesUndeclaredGroups(t *testing.T) {
 	if err := completeGroups(next, grp("a", [2]byte{1, 1})); err != nil {
 		t.Fatal(err)
 	}
-	if err := next.finishInputReplay(); err != nil {
-		t.Fatal(err)
-	}
-	if err := next.Publish(); err != nil {
-		t.Fatal(err)
-	}
+	publishReplay(t, next)
 	wantOwned(t, next, f, "10.0.0.1/32/1")
 	if len(old.groups.groups) != 0 {
 		t.Error("the old instance kept its groups")

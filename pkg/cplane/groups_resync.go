@@ -119,12 +119,11 @@ func (p *PluginOps) stopGroupRepair() {
 	p.groupRepairStopped = true
 }
 
-// groupsRepaired ends the refusal shown in the output state, once a replay
-// was published with every GROUPS transaction taken.
-func (p *PluginOps) groupsRepaired() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+// endGroupStateLocked ends the refused and the unstated states, for a
+// plugin whose outputs were flushed. The caller holds p.mu.
+func (p *PluginOps) endGroupStateLocked() {
 	p.groupUnrepaired, p.groupRepairStopped = "", false
+	p.groupUnstated = false
 }
 
 // groupStateLocked is what the output state shows of a declaration the
@@ -215,12 +214,13 @@ func (m *Manager) cancelGroupResyncLocked(p *plugin) {
 // once; one whose groups declaration the host took whole ends a run of
 // refusals.
 func (m *Manager) noteReplayPublished(p *plugin) {
-	if p.ops.settleGroupEpoch() {
+	unstated, whole := p.ops.settleReplay()
+	if unstated {
 		m.logger.Error("a plugin finished a replay without stating its groups declaration complete; "+
 			"the groups it holds stay installed, and none is removed for not having been declared, until it does",
 			zap.String("plugin", p.name))
 	}
-	if !p.ops.groupsTakenWhole() {
+	if !whole {
 		return
 	}
 	m.mu.Lock()
@@ -228,23 +228,32 @@ func (m *Manager) noteReplayPublished(p *plugin) {
 	p.resyncStopped = false
 	p.resyncWholeAt = time.Now()
 	m.mu.Unlock()
-	p.ops.groupsRepaired()
 	if stopped {
 		m.logger.Info("a plugin's groups declaration was taken whole again", zap.String("plugin", p.name))
 	}
 }
 
-// settleGroupEpoch runs when a replay was published. An epoch with nothing
-// to remove (the plugin holds no keyed group and has none pending) ends
-// there, as there is nothing a statement could decide. Otherwise, if the
-// plugin has not stated its declaration complete, it is now in the unstated
-// state: what it held stays installed until it states it. settleGroupEpoch
-// reports whether that state began with this replay.
-func (p *PluginOps) settleGroupEpoch() bool {
+// settleReplay runs when a replay was published, after Publish. If the
+// host took every GROUPS transaction since the replay began, the refusal
+// shown in the output state ends here, and whole reports it. An epoch with
+// nothing to remove (the plugin holds no keyed group and has none pending)
+// ends here too, as there is nothing a statement could decide. Otherwise,
+// if the plugin has not stated its declaration complete, it is now in the
+// unstated state: what it held stays installed until it states it;
+// unstated reports whether that state began with this replay.
+func (p *PluginOps) settleReplay() (unstated, whole bool) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	whole = p.groupRefused == ""
+	if whole {
+		p.groupUnrepaired, p.groupRepairStopped = "", false
+	}
+	return p.settleGroupEpochLocked(), whole
+}
+
+func (p *PluginOps) settleGroupEpochLocked() bool {
 	if !p.groupEpoch || p.groupComplete || !p.groupsLiveLocked() {
 		return false
 	}
