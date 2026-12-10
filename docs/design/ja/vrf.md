@@ -255,9 +255,9 @@ data plane の lookup キーはあくまで ifindex です (kernel FIB の要求
 
 l3mdev rule は、VRF device か、それに enslave された interface での lookup を、その VRF の table へ向けます。kernel はこの rule を、netns で最初の VRF device を作ったときにだけ足します。一度消した rule は戻りません。rule が無いと、XDP が kernel へ渡した tenant の AC のパケットは main table で転送されます。
 
-`enable_l3mdev_rule` を指定しない VRF は、kernel device と AC を持つ間、l3mdev rule を保ちます。vinberod は reconcile のたびに (起動時と、AC と policy の操作のたび) family ごとに l3mdev rule を探します。どの prio にも無ければ prio 1000 に足し、足したことと理由を info log に出します。ほかの rule は足さず、消さず、並べ替えません。自分で足した rule も消しません。
+`enable_l3mdev_rule` を指定しない VRF は、kernel device と AC を持つ間、l3mdev rule を保ちます。vinberod は reconcile のたびに (起動時と、AC と policy の操作のたび) family ごとに l3mdev rule を探します。数えるのは、kernel が足すものと同じ形の rule です。selector や `not` の付いた l3mdev rule は tenant のパケットの一部にしか一致しないので、数えません。どの pref にも無ければ pref 1000 に足し、足したことと理由を info log に出します。ほかの rule は足さず、消さず、並べ替えません。自分で足した rule も消しません。起動時は、config を読んで設定が決まってから足します。
 
-- `true`: device を作るときと adopt するときにも足します。
+- `true`: device を作るときと adopt するときにも足します。AC が無くても reconcile で保ちます。
 - `false`: この VRF のためには足しません。AC を持つ間、warning を 1 度出します。rule は netns で family ごとに 1 つなので、ほかの VRF のために足すことはあります。
 
 reconcile は、kernel が l3mdev rule より先に読む rule も調べます。同じ pref の rule は足された順に読まれるので、l3mdev rule より先に足された同じ pref の rule も含みます。tenant のパケットを別の table へ送りうる rule があれば、`pref 100 from all lookup main` の形で warning に 1 度ずつ出します。rule は変えません。次の rule は tenant のパケットを動かさないので、warning に出しません。
@@ -266,6 +266,7 @@ reconcile は、kernel が l3mdev rule より先に読む rule も調べます�
 - local table を引く rule
 - `oif` を持つ rule (`not` の付いたものを除く)
 - `iif` が AC でも VRF device でもない rule (`not` の付いたものを除く)
+- `iif` が AC か VRF device で、その VRF の table を引く rule
 
 l3mdev rule の追加や rule の一覧の取得に失敗しても、reconcile は続けます。失敗は family ごとに warning に 1 度出します。
 
