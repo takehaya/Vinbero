@@ -111,9 +111,9 @@ func TestAllocateUsableSIDLocatorGone(t *testing.T) {
 }
 
 // The locator is deleted and added again under its name with another layout
-// while its SID is checked: the range asked about is the one of the layout
-// the SID was cut from, and the SID is refused, since the name now names
-// another locator.
+// while its SID is checked: the SID is refused, since the name now names
+// another locator. That the range comes from the layout the SID was cut
+// from is TestAllocationKeepsTheLayoutItWasCutFrom.
 func TestAllocateUsableSIDLocatorReAdded(t *testing.T) {
 	m := NewManager()
 	addL(t, m, 32, 16, 16, 64)
@@ -167,5 +167,36 @@ func TestAllocateUsableSIDReleaseAfterReAdd(t *testing.T) {
 	fn := uint32(0x10)
 	if _, _, err := m.AllocateSID("L", &fn); !errors.Is(err, ErrFunctionInUse) {
 		t.Errorf("the other caller's function is free again: %v", err)
+	}
+}
+
+// An allocation keeps the layout it was cut from: after the locator is
+// deleted and added again under its name with another layout, its range is
+// still the old one, it is no longer registered, and releasing it frees
+// nothing of the new locator.
+func TestAllocationKeepsTheLayoutItWasCutFrom(t *testing.T) {
+	m := NewManager()
+	addL(t, m, 32, 16, 16, 64)
+	a, err := m.allocate("L", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Delete("L", true); err != nil {
+		t.Fatal(err)
+	}
+	addL(t, m, 24, 24, 24, 56)
+	if got, want := a.functionRange(), netip.MustParsePrefix("fd00:1:1:10::/64"); got != want {
+		t.Errorf("range %v after the re-add, want %v from the layout it was cut from", got, want)
+	}
+	if m.registered(a) {
+		t.Error("the allocation counts as registered after the re-add")
+	}
+	other, _, err := m.AllocateSID("L", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.release(a)
+	if _, ok := m.BindingOf(other); !ok {
+		t.Error("releasing the old allocation freed the new locator's SID")
 	}
 }
