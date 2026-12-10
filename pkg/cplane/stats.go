@@ -115,8 +115,10 @@ type PluginStats struct {
 	Quarantined uint64
 	// Snapshots counts rib replays delivered to it.
 	Snapshots uint64
-	// Dead reports a plugin left stopped after repeated failures. Its
-	// state is still installed; it is simply no longer being fed.
+	// Dead reports a plugin left stopped after repeated failures. The
+	// state of a plugin with an input policy is removed, CleanupPending
+	// until that succeeded; a plugin without one keeps its state
+	// installed, simply no longer fed.
 	Dead bool
 	// PendingDeclarations is how many of its declarations are waiting on
 	// something that does not exist yet, retried in the background. A

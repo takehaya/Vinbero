@@ -102,9 +102,11 @@ func (p *PluginOps) cleanupInput() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	retired := p.retired
+	// Retired ops no longer own the owner's state, unless they are a dead
+	// plugin's that still owe its removal (cleanupDead).
+	handedOff := p.retired && !p.deadCleanup
 	p.mu.Unlock()
-	if retired {
+	if handedOff {
 		return nil
 	}
 	var errs []error

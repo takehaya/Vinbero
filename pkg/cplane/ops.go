@@ -111,6 +111,13 @@ type PluginOps struct {
 	mu sync.Mutex
 	// Retirement is permanent: a replacement gets its own ops, even for the same owner.
 	retired bool
+	// deadCleanup is set when a plugin with an input policy was marked dead
+	// and the removal of its owner's state has not succeeded yet. Its ops
+	// are retired, but still remove that state until a registration or an
+	// unregistration takes the owner over (retire). See dead.go.
+	deadCleanup bool
+	// deadCleanupFailed is whether a failure of that removal was logged.
+	deadCleanupFailed bool
 	// open holds the transactions the plugin has begun but not finished.
 	open map[uint64]*applyTxn
 	// nextGen numbers transactions. It never restarts within an instance,
@@ -653,6 +660,9 @@ func (p *PluginOps) RetryPending() {
 	p.mu.Lock()
 	if p.retired {
 		p.mu.Unlock()
+		// A dead plugin's worker keeps running for this: its timer is
+		// what retries the removal of the state the plugin left.
+		_ = p.cleanupDead()
 		return
 	}
 	if p.strictInputs && !p.inputReady {
@@ -1354,21 +1364,79 @@ func (p *PluginOps) DiscardTransactions() {
 // does not declare again. An epoch stays open until the plugin states its
 // declaration complete, so requiring it closed would flush a plugin that
 // had a declaration refused, or has not stated one, at every replacement.
+//
+// Neither does a group declaration still pending, or one that failed: it
+// is a difference between what the plugin declared last and what is
+// installed, and the successor's replay restates every group it wants.
+// Flushing instead would remove every output the successor is about to
+// declare again.
 func (p *PluginOps) inputHandoffClean() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.strictInputs && p.inputFault == "" && !p.inputCleanupPending &&
-		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0 &&
-		len(p.groupDecl) == 0 && p.groupFailure == ""
+		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0
+}
+
+// pruneUngroupedHeadends removes the headends under the owner that no group
+// records, and reports how many it removed. Every headend a plugin with an
+// input policy installs belongs to a group (the composition's is the group
+// ""), but a group apply that fails partway can leave an entry it wrote
+// without the group being recorded. The instance that failed applies its
+// next declaration in full, which removes it; a successor that takes the
+// groups over may declare nothing, and its epoch removes only the groups
+// recorded. Called by the registration that hands the groups over, before
+// the successor publishes.
+func (p *PluginOps) pruneUngroupedHeadends() (int, error) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.headend.ForgetApplied(p.owner)
+	var (
+		removed  int
+		firstErr error
+	)
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		held, err := p.headend.OwnedEntries(p.owner, af)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		keep := make([]HeadendDesired, 0, len(held))
+		for _, e := range held {
+			id, err := headend.Key(af, e)
+			if _, grouped := p.groups.byOutput[headendOutput{af: af, id: id}]; err == nil && grouped {
+				keep = append(keep, e)
+			}
+		}
+		if len(keep) == len(held) {
+			continue
+		}
+		res, err := p.headend.ApplySet(p.owner, af, keep, -1)
+		removed += res.Pruned
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	// The successor's first apply still reads the maps in full.
+	p.headend.ForgetApplied(p.owner)
+	return removed, firstErr
 }
 
 // retire fences saved callbacks and transactions before the owner is handed off.
-// Flush remains available so failed cleanup can be retried.
+// Flush remains available so failed cleanup can be retried. Whoever retires
+// the ops takes the owner over, so a dead plugin's own cleanup ends here.
 func (p *PluginOps) retire() {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.retireLocked()
+	p.deadCleanup = false
+}
+
+// retireLocked is retire for a caller holding applyMu and p.mu.
+func (p *PluginOps) retireLocked() {
 	p.retired = true
 	p.inputEpoch++
 	p.inputReady = false
@@ -1378,8 +1446,8 @@ func (p *PluginOps) retire() {
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	p.pending = nil
-	// The group declarations stay: whether they were all applied decides
-	// whether a successor may keep the outputs (inputHandoffClean).
+	// The group declarations stay for the output state, but are never
+	// applied (groupsLiveLocked): a successor's replay restates them.
 }
 
 func (p *PluginOps) pruneOutOfScopeHeadendsLocked() (int, error) {

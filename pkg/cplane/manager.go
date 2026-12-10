@@ -667,13 +667,16 @@ func slotSet(slots []uint32) map[uint32]struct{} {
 // change keeps the existing fail-closed prune. Backend, module and business
 // configuration do not define authority. Retention also requires unchanged
 // opaque configuration; an observer may never re-declare output. Caller holds m.mu.
+//
+// A replay in progress does not prevent retention. Outputs are applied only
+// by a published, ready instance, so what is installed while the old one
+// replays is its last published set (or nothing, after an input fault
+// removed it); a fault or a pending cleanup still flushes (inputHandoffClean).
 func sameInputAuthority(old *plugin, reg Registration) bool {
 	if old == nil || old.dead || old.reg.Input == nil || reg.Input == nil {
 		return false
 	}
-	ready, _, _ := old.ops.InputState()
-	return ready &&
-		proto.Equal(old.reg.Input, reg.Input) &&
+	return proto.Equal(old.reg.Input, reg.Input) &&
 		reflect.DeepEqual(old.reg.Families, reg.Families) &&
 		reflect.DeepEqual(old.reg.Behaviors, reg.Behaviors) &&
 		reflect.DeepEqual(old.reg.Capabilities, reg.Capabilities) &&
@@ -898,31 +901,8 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	// more, so nothing re-creates that record before the new one publishes.
 	p.ops.headend.ForgetApplied(p.ops.owner)
 
-	// The state under this owner is inherited whether it came from the
-	// instance just torn down or from before a daemon restart, and a
-	// registration must remove what its capabilities or scope no longer cover.
-	// The plugin cannot do this itself: its own declaration of that state is
-	// now refused, and refused whole, so it would simply stop reconciling with
-	// the old entries still installed.
-	//
-	// Not gated on having replaced something: a restore goes through here with
-	// nothing in the registry and its predecessor's writes still pinned in the
-	// maps, which is the same situation. An unchanged input authority and
-	// byte-identical configuration can keep the last complete forwarding set
-	// until the replacement's replay publishes. Recheck after closing the old
-	// worker: its final in-flight call may have discovered an input/output
-	// fault.
-	if !preserveInput || !old.ops.inputHandoffClean() {
-		if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
-			return m.failPrune(ctx, reg, p, removed, err)
-		} else if removed > 0 {
-			m.logger.Info("removed the state outside a plugin's new capabilities or scope",
-				zap.String("plugin", reg.Name), zap.Int("removed", removed))
-		}
-	} else {
-		// The old instance's groups stay installed, so the new one takes
-		// them over: its first epoch removes those it does not declare.
-		p.ops.inheritGroups(old.ops)
+	if err := m.takeOverOwnerState(ctx, reg, p, old, preserveInput); err != nil {
+		return err
 	}
 	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
 
@@ -956,6 +936,49 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		zap.Bool("replaced", existed),
 		zap.Int("behaviors", len(reg.Behaviors)),
 		zap.Strings("capabilities", reg.Capabilities.Names()))
+	return nil
+}
+
+// takeOverOwnerState decides what a new generation does with the state
+// under its owner tag before its replay publishes.
+//
+// The state under this owner is inherited whether it came from the
+// instance just torn down or from before a daemon restart, and a
+// registration must remove what its capabilities or scope no longer cover.
+// The plugin cannot do this itself: its own declaration of that state is
+// now refused, and refused whole, so it would simply stop reconciling with
+// the old entries still installed.
+//
+// Not gated on having replaced something: a restore goes through here with
+// nothing in the registry and its predecessor's writes still pinned in the
+// maps, which is the same situation. An unchanged input authority and
+// byte-identical configuration can keep the last complete forwarding set
+// until the replacement's replay publishes. Recheck after closing the old
+// worker: its final in-flight call may have discovered an input/output
+// fault.
+func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
+	if preserveInput && old.ops.inputHandoffClean() {
+		// The old instance's groups stay installed, so the new one takes
+		// them over: its first epoch removes those it does not declare.
+		// A headend no group records is removed now, since no epoch would.
+		p.ops.inheritGroups(old.ops)
+		removed, err := p.ops.pruneUngroupedHeadends()
+		if err == nil {
+			if removed > 0 {
+				m.logger.Info("removed headends no group of the previous instance held",
+					zap.String("plugin", reg.Name), zap.Int("removed", removed))
+			}
+			return nil
+		}
+		m.logger.Warn("could not remove the headends no group of the previous instance held; flushing instead",
+			zap.String("plugin", reg.Name), zap.Error(err))
+	}
+	if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
+		return m.failPrune(ctx, reg, p, removed, err)
+	} else if removed > 0 {
+		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
+			zap.String("plugin", reg.Name), zap.Int("removed", removed))
+	}
 	return nil
 }
 
@@ -1566,8 +1589,7 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 
 	if restarts > maxRestarts {
 		m.markPluginDead(p)
-		m.logger.Error("control-plane plugin stopped after repeated failures; "+
-			"its data-plane state is left in place for inspection",
+		m.logger.Error("control-plane plugin stopped after repeated failures; "+deadStateFate(p.reg),
 			zap.String("plugin", p.name),
 			zap.Int("restarts", restarts-1),
 			zap.Error(cause))

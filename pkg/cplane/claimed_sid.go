@@ -130,11 +130,19 @@ func (m *Manager) notifyPluginClaimsOffline(name string) {
 	}
 }
 
+// markPluginDead stops a plugin the host gave up restarting. A plugin with
+// an input policy is fenced and its owner's state removed (dead.go); a
+// failed removal is retried by its worker's timer, and the plugin shows
+// cleanup pending until then.
 func (m *Manager) markPluginDead(p *plugin) {
 	m.mu.Lock()
 	p.dead = true
 	m.mu.Unlock()
+	p.ops.fenceDead()
+	// The VRF routes advertised towards its SIDs are withdrawn before the
+	// SIDs are removed.
 	m.notifyPluginClaimsOffline(p.name)
+	_ = p.ops.cleanupDead()
 }
 
 // withdrawDroppedClaims withdraws VRF auto-export routes for behaviors dropped

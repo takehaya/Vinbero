@@ -502,17 +502,24 @@ group が残ります。空でない key の group を持つ plugin が、replay
 group など) は普段どおり適用し、入力を失ったときは普段どおり owner の headend
 を全部消します。replay に現れなかった経路の group は、plugin が述べるまで
 残ります。plugin が述べるか、登録の更新で instance が替わるか、登録を解除
-すると、述べていない状態は終わります。停止 (dead) した plugin の出力は残り、
-出力の状態の表示も残ります。replay を 5 回続けて受け取れずに replay をやめた
-状態は、述べていない状態とは別のものです。宣言を断られた状態の一つで、後の
-replay の宣言をすべて受け取ると終わります。
+すると、述べていない状態は終わります。host が plugin を止めた (dead) ときは、
+出力を消し終えた時点で、宣言を断られた状態の表示とともに終わります (lifecycle
+の節)。replay を 5 回続けて受け取れずに replay をやめた状態は、述べていない状態
+とは別のものです。宣言を断られた状態の一つで、後の replay の宣言をすべて受け
+取ると終わります。
 
 登録の更新で前の instance の出力をそのまま引き継ぐときは group の記録も引き
 継ぐので、新しい instance が述べた時点で、その replay で宣言されなかった group
-が消えます。前の instance が述べていない状態や、宣言を断られた状態でも引き
+が消えます。前の instance が述べていない状態や宣言を断られた状態でも、replay
+の途中でも、まだ適用していない group や適用に失敗した group があっても引き
 継ぎます。断られた宣言の表示も引き継ぎ、新しい instance の replay の宣言を
 すべて受け取ってその replay を公開するまで残します。replay をやめた状態は
 引き継ぎません。次の直しは、新しい instance の登録の replay が担うためです。
+適用していない宣言は捨て、新しい instance の replay が宣言し直します。
+適用が途中で失敗した group は、map に書き込めた entry が残っても group の
+記録には載りません。新しい instance が述べた時点で消えるのは記録にある group
+だけなので、どの group の記録にも無い headend は引き継ぎの時点で host が消します。
+消せなければ引き継がずに flush します。
 入力を失うと、composition と同じく host が owner の headend を全部消し、
 group の記録も捨てます。owner の出力を消す flush (登録の解除、scope の縮小)
 は、まだ適用していない宣言も捨てます。flush が成功すると、述べていない状態と
@@ -1286,12 +1293,24 @@ capability が何であれ観測と log だけをする plugin として起動�
   状態を残して止めます。上限は連続失敗の数で、replay を終えた instance への成功配送か
   成功した tick でリセットします。replay の途中の配送 (開始の印など) は数えないので、replay される
   経路で毎回失敗する plugin も上限で止まります。
+  input policy を持たない plugin は、止めた後も状態を残します。
   止めた後の広告と headend は fail-static で、以後の network の変化を映し
   ません。短時間の障害では撤去より安全ですが、長く放置すると古い経路を
   広告し続けることになります。この判断は daemon が下せないので operator に
   返します。止まった plugin は stats に出るので、戻さないと決めたら
   unregister が広告ごと撤去します。停止からの経過で広告だけ落とすような
   自動の段階的撤去は入れていません。
+- input policy を持つ plugin を止めたときは、host が owner の状態を全部消します。
+  広告、service entry、headend (group を含む)、local SID を消し、lease も返します。
+  この plugin の出力は入力から導いたもので、入力を読む plugin が居なくなると古くなる一方だからです。
+  止めた時点で host は plugin の宣言を受け付けなくなるので、止めた instance の宣言は、その前に始めた transaction も含めて適用しません。
+  削除が失敗したら、成功するまで worker の 15 秒の timer で再試行し、その間は stats の `cleanup_pending` が true です。
+  local SID は、ほかの削除がすべて成功してから解放します。入力を失ったときと同じ順序です。
+  消し終えると、出力の状態に残っていた group の状態の表示も消えます。
+  同じ名前の登録と登録の解除は、先に owner の状態を flush し、flush が失敗したら登録も解除も失敗します。
+  input policy は登録中に変えられないので、同じ名前の登録は必ずこの flush を行います。
+  再試行の状態は memory にだけ持ち、保存しません。
+  削除の途中で daemon が止まっても、次の起動で登録を restore し、その登録が replay の前に owner を flush します。
 - daemon の shutdown では flush しません。
 - unregister は flush が成功してから claim と store を手放します。先に
   手放すと、flush が失敗したときに retry する手段が無くなります。claim を
@@ -1435,8 +1454,8 @@ stateDiagram-v2
     Running --> Running: upgrade の publish 前失敗。claim を前の集合へ戻し旧 instance を維持
     Running --> VolatileRunning: upgrade の publish 後 persist 失敗
     Running --> Running: trap や budget 超過。instance を作り直し snapshot から収束
-    Running --> Dead: 連続失敗が上限を超え fail-static
-    Running --> Dead: instance の作り直し自体に失敗。上限を待たず fail-static
+    Running --> Dead: 連続失敗が上限を超える。input policy なしは fail-static、ありは状態を削除
+    Running --> Dead: instance の作り直し自体に失敗。上限を待たず止める
     Running --> Stored: daemon shutdown。flush しない
     Running --> Absent: unregister。flush 成功
     Running --> FlushedStored: unregister。flush 成功後の store 削除失敗
@@ -1445,6 +1464,7 @@ stateDiagram-v2
     Dead --> Stored: daemon restart。manifest から再試行
     Dead --> Absent: unregister の retry 成功
     Dead --> Dead: retry の flush 失敗。部分削除は rollback しない
+    Dead --> Dead: input policy ありで状態の削除に失敗。worker の timer で再試行
 
     Stored --> Running: restore 成功
     Stored --> Unrestored: restore の publish 前失敗
