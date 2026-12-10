@@ -31,6 +31,13 @@ enum stats_counter {
     STATS_BUM_SHARED_BUFFER  = 16,  // xdp mode: remote copy dropped, its buffer is shared with another
     STATS_BUM_EGRESS_NO_NEIGH = 17, // xdp mode: remote copy dropped, the uplink next hop's neighbour is unresolved
     STATS_BUM_XDP_META_FAIL  = 18,  // native xdp mode: BUM sent the tc way, the driver gave no room for XDP metadata
+    // Decapsulated L3 packets (End.DT4/DT6/DT46, End.DX4/DX6, plugin L3 decap), by the inner lookup's result.
+    STATS_DECAP_REDIRECT     = 19,  // redirected: route and neighbour resolved
+    STATS_DECAP_FIB_DROP     = 20,  // dropped on purpose: blackhole, unreachable or prohibit route
+    STATS_DECAP_KERNEL       = 21,  // handed to the kernel: XDP_PASS on the lookup's own port, or NO_NEIGH through tc
+    STATS_DECAP_NOT_HANDED   = 22,  // dropped: a VRF lookup the kernel would still handle (not forwarded, forwarding off, lwt route), or a lookup error
+    STATS_DECAP_META_FAIL    = 23,  // dropped: NO_NEIGH in a VRF, the driver gave no room for XDP metadata
+    STATS_DECAP_TC_NEIGH     = 24,  // tc: a handed-over decapsulated packet sent with bpf_redirect_neigh
     STATS_MAX,
 };
 

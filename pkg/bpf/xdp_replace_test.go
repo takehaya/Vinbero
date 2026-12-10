@@ -467,8 +467,8 @@ func TestXDPProgEndReplaceUSDTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	ret, out := h.run(pkt)
-	if ret == XDP_PASS {
-		t.Errorf("expected XDP_REDIRECT or XDP_DROP after decap, got XDP_PASS")
+	if ret != XDP_REDIRECT && ret != XDP_PASS {
+		t.Errorf("expected XDP_REDIRECT or XDP_PASS (lookup on the ingress device) after decap, got %d", ret)
 	}
 	if got, want := outPktDA(t, out), net.ParseIP("2001:db8::2"); !got.Equal(want) {
 		t.Errorf("inner DA = %v, want %v (outer + SRH stripped)", got, want)
@@ -557,8 +557,8 @@ func TestXDPProgEndReplaceUSDNoSrh(t *testing.T) {
 		t.Fatal(err)
 	}
 	ret, out := h.run(pkt)
-	if ret == XDP_PASS {
-		t.Errorf("expected XDP_REDIRECT or XDP_DROP, got XDP_PASS")
+	if ret != XDP_REDIRECT && ret != XDP_PASS {
+		t.Errorf("expected XDP_REDIRECT or XDP_PASS (lookup on the ingress device), got %d", ret)
 	}
 	if got, want := outPktDA(t, out), net.ParseIP("2001:db8::2"); !got.Equal(want) {
 		t.Errorf("inner DA = %v, want %v (decapped)", got, want)

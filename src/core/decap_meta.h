@@ -1,0 +1,82 @@
+#ifndef DECAP_META_H
+#define DECAP_META_H
+
+#include <linux/types.h>
+#include <linux/bpf.h>
+#include <bpf/bpf_helpers.h>
+
+// The hand-over of a decapsulated packet whose next hop has no neighbour
+// entry, from the XDP program to the tc ingress program of the same port.
+//
+// After End.DT4/DT6/DT46 (or a plugin's L3 decap) looked the inner packet up
+// in a VRF and the lookup answered BPF_FIB_LKUP_RET_NO_NEIGH, the XDP program
+// cannot send it: it has no MAC for the next hop. The kernel would resolve
+// the neighbour if it saw the packet, but passing it up on the ingress port
+// would route it in that port's table, not the VRF's. So the XDP program
+// writes the lookup's own answer (egress device and next hop) as metadata and
+// passes the packet; the tc ingress program hands it to bpf_redirect_neigh,
+// which creates the neighbour if it is missing, queues the packet, solicits,
+// and sends it once resolved. The packet never enters the port's own IP stack.
+//
+// The tc program acts on this metadata only because this XDP program clears
+// every metadata a frame arrives with (vinbero_main, xdp_meta_clear),
+// including a frame another native XDP program redirected in. A frame that
+// reaches tc ingress without passing XDP (another tc program's redirect with
+// BPF_F_INGRESS) keeps the metadata it carries: only a privileged BPF program
+// can send one, and that program could call bpf_redirect_neigh itself.
+
+// "VNDH". At bytes 4-7, where the BUM metadata (bum_meta.h, 8 bytes, read as
+// one __u64 whose upper half is its marker) keeps its own, so neither reader
+// takes the other's metadata.
+#define DECAP_META_MARKER 0x564E4448
+
+struct decap_meta {
+    __u32 ifindex;               // egress device the VRF lookup chose
+    __u32 marker;                // DECAP_META_MARKER
+    struct bpf_redir_neigh nh;   // next hop the VRF lookup chose
+    __u32 pad;
+};
+
+// 32 bytes is the most metadata XDP allows (xdp_metalen_invalid).
+_Static_assert(sizeof(struct decap_meta) == 32, "decap_meta must be 32 bytes");
+
+// XDP: write the hand-over for the lookup p, whose egress is p->ifindex and
+// whose next hop is p->ipv4_dst or p->ipv6_dst (p->family: the kernel turns
+// an IPv4 lookup into AF_INET6 for an IPv6 gateway). Returns whether it was
+// written; a driver may give no room for metadata. Packet pointers are
+// invalid afterwards.
+static __always_inline bool xdp_write_decap_meta(struct xdp_md *ctx, const struct bpf_fib_lookup *p)
+{
+    if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(struct decap_meta)) != 0)
+        return false;
+    void *data = (void *)(long)ctx->data;
+    struct decap_meta *m = (void *)(long)ctx->data_meta;
+    if ((void *)(m + 1) > data)
+        return false;
+    __builtin_memset(m, 0, sizeof(*m));
+    m->ifindex = p->ifindex;
+    m->marker = DECAP_META_MARKER;
+    m->nh.nh_family = p->family;
+    if (p->family == AF_INET6)
+        __builtin_memcpy(m->nh.ipv6_nh, p->ipv6_dst, sizeof(m->nh.ipv6_nh));
+    else
+        m->nh.ipv4_nh = p->ipv4_dst;
+    return true;
+}
+
+// tc: read the hand-over: metadata at least this long with the marker. The
+// BUM metadata (8 bytes) is too short to be taken for it, and none comes from
+// outside the XDP program.
+static __always_inline bool tc_read_decap_meta(struct __sk_buff *skb, struct decap_meta *out)
+{
+    void *data = (void *)(long)skb->data;
+    struct decap_meta *m = (void *)(long)skb->data_meta;
+    if ((void *)(m + 1) > data)
+        return false;
+    if (m->marker != DECAP_META_MARKER)
+        return false;
+    __builtin_memcpy(out, m, sizeof(*out));
+    return true;
+}
+
+#endif // DECAP_META_H

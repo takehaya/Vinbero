@@ -274,6 +274,22 @@ static __always_inline int srv6_fib_redirect_encap(
 // IPv4 FIB Lookup Helpers
 // ========================================================================
 
+// Run the IPv4 FIB lookup of iph on the device ifindex into zeroed params
+// and return bpf_fib_lookup's result.
+static __always_inline int srv6_fib_lookup_v4_params(
+    struct xdp_md *ctx,
+    struct bpf_fib_lookup *params,
+    struct iphdr *iph,
+    __u32 ifindex)
+{
+    params->family = AF_INET;
+    params->ifindex = ifindex;
+    params->ipv4_src = iph->saddr;
+    params->ipv4_dst = iph->daddr;
+    return bpf_fib_lookup(ctx, params, sizeof(*params),
+                          srv6_fib_global_flags(AF_INET, &params->ipv4_dst));
+}
+
 // Perform IPv4 FIB lookup and update Ethernet header
 // ifindex: L3 device index for lookup (use ctx->ingress_ifindex or VRF ifindex)
 static __always_inline int srv6_fib_lookup_and_update_v4(
@@ -284,13 +300,7 @@ static __always_inline int srv6_fib_lookup_and_update_v4(
     __u32 ifindex)
 {
     struct bpf_fib_lookup fib_params = {};
-    fib_params.family = AF_INET;
-    fib_params.ifindex = ifindex;
-    fib_params.ipv4_src = iph->saddr;
-    fib_params.ipv4_dst = iph->daddr;
-
-    int ret = bpf_fib_lookup(ctx, &fib_params, sizeof(fib_params),
-                             srv6_fib_global_flags(AF_INET, &fib_params.ipv4_dst));
+    int ret = srv6_fib_lookup_v4_params(ctx, &fib_params, iph, ifindex);
 
     switch (ret) {
     case BPF_FIB_LKUP_RET_SUCCESS:

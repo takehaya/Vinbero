@@ -38,7 +38,7 @@ flowchart TD
 
 パケットはまず ingress front door を通ります。`ingress_vrf_map` を {ifindex, vlan} で引いて vrf_id を決め、`tailcall_ctx.vrf_id` に載せて以降のハンドラへ運びます。front door が無効なら全パケットが global VRF (vrf_id 0、underlay) になります。default-deny を有効にすると、どの VRF にも分類されない access circuit を drop できます。
 
-`sid_function_map` を引くのは vrf_id 0 のパケットだけです。tenant VRF の access circuit から来た IPv6 パケットは、宛先がこのノードの local SID でも SID の表を引かずに headend の lookup へ進みます。このゲートが守る範囲と、kernel の VRF table が受け持つ残りは [vrf.md](vrf.md) の「local SID と AC」にあります。local SID 宛のパケットは `sid_function_map` で behavior を引き、`sid_aux_map` に置いた behavior ごとのパラメータで配送先が決まります。decap 系 (End.DT4/DT6/DT46) は aux の vrf_ifindex が指す kernel VRF へ渡し、そこからは kernel の per-VRF FIB が転送します。End.DT2/DT2M は bridge domain へ、End や End.X や GTP behavior は global の next hop へ向かいます。uSID の uN と uA も同じ `sid_function_map` に載りますが、これらは /128 でなく locator prefix (/48 と /64) のエントリで、DA を書き換えながら転送します。詳細は [usid.md](usid.md) を参照してください。
+`sid_function_map` を引くのは vrf_id 0 のパケットだけです。tenant VRF の access circuit から来た IPv6 パケットは、宛先がこのノードの local SID でも SID の表を引かずに headend の lookup へ進みます。このゲートが守る範囲と、kernel の VRF table が受け持つ残りは [vrf.md](vrf.md) の「local SID と AC」にあります。local SID 宛のパケットは `sid_function_map` で behavior を引き、`sid_aux_map` に置いた behavior ごとのパラメータで配送先が決まります。decap 系 (End.DT4/DT6/DT46) は aux の vrf_ifindex が指す kernel VRF へ渡し、そこからは kernel の per-VRF FIB が転送します。lookup の結果ごとの扱いは「[decap 後の転送](#decap-後の転送)」にあります。End.DT2/DT2M は bridge domain へ、End や End.X や GTP behavior は global の next hop へ向かいます。uSID の uN と uA も同じ `sid_function_map` に載りますが、これらは /128 でなく locator prefix (/48 と /64) のエントリで、DA を書き換えながら転送します。詳細は [usid.md](usid.md) を参照してください。
 
 encap 対象のパケットは `headend_v4/v6_map` を {vrf_id, prefix} で引きます。vrf_id は front door が決めた入口の VRF です。tenant VRF のパケットはその VRF の entry だけに一致し、一致しなくても global VRF の entry を引き直しません。AC の無い入口のパケットは global VRF (vrf_id 0) の entry を引きます。BGP の applier は受信した VPN 経路を import する各 VRF に書き、RPC と plugin は指定した VRF (省略時は global VRF) に書きます ([vrf.md](vrf.md#headend-entry-の-vrf))。そのため同じ prefix でも VRF ごとに別の転送先を持てます。エントリが H.Encaps なら service SID へ encap し、color が付いていれば `sr_policy_map` を policy_id で引いて transport SID を前置します。エントリが MUP の gate なら、front door で決めた vrf_id を使って `mup_uplink_v4/v6_map` を {vrf_id, endpoint, TEID} で引いて direct SID を得ます。同じ N3 endpoint と TEID 空間を複数の VRF が共有しても、vrf_id がキーに入るので衝突しません。encap した外側の IPv6 ヘッダの next hop は main table で引きます。vrf_id 0 のパケットは入口の interface で (ip rule を通して)、tenant VRF のパケットは ip rule を通さずに main table を直接引きます (`BPF_FIB_LOOKUP_TBID` を受け付ける kernel の場合。受け付けない kernel ではすべて入口で引き、VRF の table は閉じません)。next hop の neighbour は vinberod が managed の entry にして解決したまま保ちます。link の flap で kernel が neighbour を消しても作り直し、carrier が戻るとすぐに解決し直します。詳細は [vrf.md](vrf.md) の「encap の外側の経路」と「encap の next hop の neighbour」にあります。ip rule の履歴が FIB lookup のコストに効くことと、`internal.bpf.fib_lookup_global: "auto"` で vrf_id 0 の lookup を同じ答えになる間だけ ip rule を通さずに引く動きは、[vrf.md](vrf.md) の「ip rule と FIB lookup のコスト」にあります。headend に一致しなかったパケットは kernel へ渡し (XDP_PASS)、入口が VRF device に enslave されていれば kernel の VRF table が引きます。Vinbero が管理する VRF の table は unreachable default で終わるので、table に無い宛先は main table へは進みません。
 
@@ -50,6 +50,44 @@ encap 対象のパケットは `headend_v4/v6_map` を {vrf_id, prefix} で引�
 - VRF (vrf_id): routing/forwarding instance の identity です。control plane では `pkg/vrf` の一級オブジェクトが name と数値 vrf_id (0 = global/underlay) と ingress membership ({interface, VLAN}) を持ちます。data plane では front door が ingress access circuit を vrf_id に分類し、headend の lookup (`headend_v4/v6_map`) と MUP F-TEID lookup (`mup_uplink_v4/v6_map`) がその vrf_id をキーに含めるので、同じ宛先 prefix や同じ N3 endpoint と TEID 空間を複数の VRF が使っても衝突しません。BGP の RT policy (`vrfbgp`)、MUP、EVPN は name で VRF に紐付く facet です。オブジェクト全体の設計は [vrf.md](vrf.md) を参照してください。
 - kernel VRF: VRF の L3 facet です。End.DT4/DT6/DT46 が aux の vrf_ifindex で kernel VRF へ渡し、per-VRF の L3 FIB は kernel が持ちます。eBPF 側はどの VRF へ渡すかだけを決めます。この kernel device は VRF object の facet として `vrf.Manager` が lifecycle を持ち、1 つの VRF が vrf_id と table_id と ifindex を併せ持ちます。作成と削除は `vbctl vrf create` / `vbctl vrf delete` または config の `vrfs.entries[].table_id` で、netlink 操作と JSON state への永続化は `pkg/netresource` が機構レイヤとして担います。削除は ingress AC、vrf-bgp binding、bridge facet、その vrf_id の headend entry、SID 参照のいずれかが残っている間は拒否します ([vrf.md](vrf.md#削除))。config から entry を消しても device は消えません (config は加算的で、削除は明示的な `vbctl vrf delete` です)。data plane の lookup キーは ifindex です (kernel の要求)。Vinbero が作るか adopt した device の table には unreachable default を足すので、per-VRF の lookup は table に無い宛先で main table へ進みません。End.DT4/DT6/DT46 が decap したパケットも、VRF table に無い宛先なら drop します。
 - bridge domain (bd): L2 の tenant です。`fdb_map` を {bd, MAC} で引き、BUM は bd 単位で flood します。
+
+## decap 後の転送
+
+decap した後、Vinbero は内側のパケットの宛先を `bpf_fib_lookup` で引きます。aux に VRF があれば VRF device で (VRF の table を)、無ければ入口の interface で引きます。End.DT4/DT6/DT46、End.DX4/DX6、USD flavor のように、decap してから FIB を引く behavior はどれも次の表のとおりに扱います。service proxy の FIB mode だけは扱いが違い、後で説明します。
+
+| lookup の結果 | 入口の interface で引いたとき | VRF device で引いたとき |
+|---|---|---|
+| 成功 | XDP で出口へ redirect | 同じ |
+| blackhole、unreachable、prohibit の経路 (VRF の unreachable default を含む) | drop | 同じ |
+| neighbour が未解決 | kernel へ渡す | lookup の答えを付けて tc へ渡す |
+| 転送しない宛先 (local address、経路が無い、broadcast など)、IP forwarding が無効、LWT の経路 | kernel へ渡す | drop |
+| lookup の error (VRF device が無いなど) | drop | 同じ |
+
+入口の interface で引いた lookup は、kernel がそのパケットを受け取って引く lookup と同じです。そのため XDP で扱わない結果は XDP_PASS で kernel へ渡し、kernel が経路を引き直して neighbour を解決するか、ICMP を返します。
+
+VRF device で引いた lookup は、kernel には引き直せません。入口の interface は VRF に属さないので、kernel は main table を引いてしまいます。neighbour が未解決のときは、lookup が答えた出口の device と next hop を XDP の metadata に書いて XDP_PASS し、TCX ingress の `vinbero_tc_ingress` がそれを読んで `bpf_redirect_neigh` で出口へ送ります。kernel が neighbour を解決するまで、パケットは neighbour の queue で待ちます。解決した後のパケットは XDP の redirect で送ります。GRO は metadata が同じパケットだけをまとめるので、まとめた skb もそのまま出口へ送れます。
+
+`vinbero_main` は、どのパケットも metadata を消してから処理します。ほかの XDP program から redirect されてきたフレームに metadata が付いていても、tc がそれを Vinbero の書いた答えと取り違えることはありません。ただし、ほかの tc program が `BPF_F_INGRESS` で入口へ redirect したフレームは `vinbero_main` を通らないので、付いてきた metadata が残ります。そうしたフレームを送れるのは特権を持つ BPF program だけで、その program は自分で `bpf_redirect_neigh` を呼べます。
+
+service proxy (End.AS/End.AD) の FIB mode は、payload を service へ向けてだけ送ります。neighbour が未解決なら kernel へ渡して解決させ、ほかの結果はすべて drop します。kernel へ渡すと、local の socket に届いたり別の経路で送られたりするためです。
+
+次の場合は drop します。
+
+- VRF device で引いて、転送しない宛先、IP forwarding が無効、LWT の経路のいずれかになったパケット。kernel なら VRF の中で受け取るか転送するパケットです。kernel へ渡すには、パケットを VRF device の入口へ redirect する仕組みと、宛先 MAC を VRF device の MAC に書き換えるための、VRF ごとの MAC の map が要ります
+- native XDP で metadata の領域を持たない driver で、VRF device で引いて neighbour が未解決になったパケット。veth の native XDP では metadata を書けることを確かめています。mlx5 では確かめていません
+
+decap 後の lookup にはパケットの長さを渡さないので、XDP の redirect と tc からの `bpf_redirect_neigh` は出口の MTU を確かめません。出口の MTU を超える内側のパケットに対して、kernel の転送のように分割したり ICMP (fragmentation needed、Packet Too Big) を返したりはしません。kernel へ渡したパケットは、kernel がいつもどおり MTU を確かめます。
+
+`vbctl stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。
+
+| カウンタ | 意味 |
+|---|---|
+| `DECAP_REDIRECT` | decap した後、XDP で出口へ redirect した |
+| `DECAP_FIB_DROP` | 経路が blackhole、unreachable、prohibit で drop した |
+| `DECAP_KERNEL` | kernel へ渡した (VRF device で引いて tc へ渡したパケットを含む) |
+| `DECAP_NOT_HANDED` | kernel にも tc にも渡せない結果で drop した |
+| `DECAP_META_FAIL` | driver が metadata を書かせず drop した |
+| `DECAP_TC_NEIGH` | tc が lookup の答えを読んで `bpf_redirect_neigh` へ渡した (GRO がまとめた skb は 1 つと数えます) |
 
 ## default と explicit という共通パターン
 

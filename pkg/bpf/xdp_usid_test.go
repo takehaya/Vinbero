@@ -255,11 +255,11 @@ func TestXDPProgEndUnUSDNoSrh(t *testing.T) {
 			t.Fatal(err)
 		}
 		ret, out := h.run(pkt)
-		// Whether the post-decap FIB resolves depends on the host's routing
-		// table, so the verdict is XDP_REDIRECT or the fail-closed XDP_DROP;
-		// XDP_PASS would mean the USD branch never ran.
-		if ret == XDP_PASS {
-			t.Errorf("expected XDP_REDIRECT or XDP_DROP, got XDP_PASS")
+		// The post-decap lookup runs on the ingress device (lo here), so the
+		// verdict is XDP_REDIRECT or, unresolved, XDP_PASS to the kernel
+		// (core/decap_fib.h); the inner DA below shows the USD branch ran.
+		if ret != XDP_REDIRECT && ret != XDP_PASS {
+			t.Errorf("expected XDP_REDIRECT or XDP_PASS (lookup on the ingress device), got %d", ret)
 		}
 		if !verifyEtherType(t, out, 0x0800) {
 			t.Errorf("expected decapped IPv4 packet")
@@ -274,8 +274,8 @@ func TestXDPProgEndUnUSDNoSrh(t *testing.T) {
 			t.Fatal(err)
 		}
 		ret, out := h.run(pkt)
-		if ret == XDP_PASS {
-			t.Errorf("expected XDP_REDIRECT or XDP_DROP, got XDP_PASS")
+		if ret != XDP_REDIRECT && ret != XDP_PASS {
+			t.Errorf("expected XDP_REDIRECT or XDP_PASS (lookup on the ingress device), got %d", ret)
 		}
 		if !verifyEtherType(t, out, 0x86DD) {
 			t.Errorf("expected decapped IPv6 packet")
@@ -295,8 +295,8 @@ func TestXDPProgEndUnUSDNoSrh(t *testing.T) {
 			t.Fatal(err)
 		}
 		ret, out := h.run(pkt)
-		if ret == XDP_PASS {
-			t.Errorf("expected XDP_REDIRECT or XDP_DROP, got XDP_PASS")
+		if ret != XDP_REDIRECT && ret != XDP_PASS {
+			t.Errorf("expected XDP_REDIRECT or XDP_PASS (lookup on the ingress device), got %d", ret)
 		}
 		if got, want := outPktDA(t, out), net.ParseIP("2001:db8::2"); !got.Equal(want) {
 			t.Errorf("inner DA = %v, want %v (shifted, then decapped)", got, want)
@@ -398,8 +398,8 @@ func TestXDPProgEndUt(t *testing.T) {
 			t.Fatal(err)
 		}
 		ret, out := h.run(pkt)
-		if ret == XDP_PASS {
-			t.Errorf("expected XDP_REDIRECT or XDP_DROP, got XDP_PASS")
+		if ret != XDP_REDIRECT && ret != XDP_PASS {
+			t.Errorf("expected XDP_REDIRECT or XDP_PASS (lookup on the ingress device), got %d", ret)
 		}
 		if got, want := outPktDA(t, out), net.ParseIP("2001:db8::2"); !got.Equal(want) {
 			t.Errorf("inner DA = %v, want %v (outer stripped)", got, want)
@@ -429,7 +429,8 @@ func TestXDPProgEndUt(t *testing.T) {
 // VRF holds a route through an unresolvable gateway on a dummy device, so
 // the lookup answers NO_NEIGH in a non-ingress context and the packet must
 // drop. Deleting the ingress condition in usid_forward turns this into an
-// XDP_PASS and fails the test.
+// XDP_PASS and fails the test. A decapsulated packet is different: its VRF
+// lookup's egress and next hop travel to tc with it (the USD subtest).
 func TestXDPProgEndUtNoNeighFailsClosed(t *testing.T) {
 	h := newXDPTestHelper(t)
 	// NO_NEIGH needs a lookup that gets as far as the neighbour: with IPv6
@@ -525,13 +526,16 @@ func TestXDPProgEndUtNoNeighFailsClosed(t *testing.T) {
 
 	t.Run("SRH USD decap looks up in the VRF", func(t *testing.T) {
 		// SL=0 USD on a uT: the inner FIB lookup runs in the bound VRF
-		// (endpoint_handle_usd now takes the fib ifindex); the VRF route's
-		// unresolvable gateway keeps it fail-closed.
+		// (endpoint_handle_usd takes the fib ifindex). The VRF route's
+		// gateway is unresolved, so the packet is handed to tc with the VRF
+		// lookup's own egress and next hop (core/decap_meta.h), never
+		// passed up to be routed in the port's table.
 		//
 		// The main table (the ingress context) holds a RESOLVED route for
 		// the same inner destination, so a lookup that ignored the VRF
-		// would redirect instead of dropping: a control SID bound to no
-		// VRF must redirect, the one bound to the VRF must drop.
+		// would redirect instead: a control SID bound to no VRF must
+		// redirect, the one bound to the VRF must hand over to the VRF's
+		// next hop.
 		_, mainDst, _ := net.ParseCIDR("2001:db8:42::/48")
 		if err := netlink.RouteAdd(&netlink.Route{LinkIndex: mainDum.Attrs().Index, Dst: mainDst}); err != nil {
 			t.Fatalf("main-table route add: %v", err)
@@ -575,10 +579,16 @@ func TestXDPProgEndUtNoNeighFailsClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		ret, out := h.run(pkt)
-		if ret != XDP_DROP {
-			t.Errorf("expected fail-closed XDP_DROP, got %d", ret)
+		if ret != XDP_PASS {
+			t.Fatalf("expected XDP_PASS with the hand-over, got %d", ret)
 		}
-		if got, want := outPktDA(t, out), net.ParseIP("2001:db8:42::1"); !got.Equal(want) {
+		meta, frame := splitDecapMeta(t, out)
+		if meta.ifindex != uint32(dummy.Attrs().Index) || meta.family != unix.AF_INET6 ||
+			!meta.nexthop.Equal(net.ParseIP("fd00:feed::2")) {
+			t.Errorf("hand-over = %+v, want the VRF route's egress %d and gateway fd00:feed::2",
+				meta, dummy.Attrs().Index)
+		}
+		if got, want := outPktDA(t, frame), net.ParseIP("2001:db8:42::1"); !got.Equal(want) {
 			t.Errorf("inner DA = %v, want %v (decapped)", got, want)
 		}
 	})

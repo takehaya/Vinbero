@@ -45,9 +45,9 @@ static __always_inline int resolve_decap_vrf(
     return 0;
 }
 
-// Decap + FIB redirect for inner IPv4.
-// SL check → strip outer headers → set EtherType → FIB redirect.
-// XDP_PASS is converted to XDP_DROP (packet structure changed after decap).
+// Decap + FIB forward for inner IPv4.
+// SL check → strip outer headers → set EtherType → FIB lookup in the VRF
+// (core/decap_fib.h decides redirect, hand-over to the kernel, or drop).
 static __always_inline int decap_and_fib_v4(
     struct xdp_md *ctx,
     struct ipv6_sr_hdr *srh,
@@ -69,11 +69,10 @@ static __always_inline int decap_and_fib_v4(
 
     eth->h_proto = bpf_htons(ETH_P_IP);
 
-    int action = srv6_fib_redirect_v4(ctx, iph, eth, fib_ifindex);
-    return (action == XDP_PASS) ? XDP_DROP : action;
+    return decap_fib_forward_v4(ctx, eth, iph, fib_ifindex);
 }
 
-// Decap + FIB redirect for inner IPv6.
+// Decap + FIB forward for inner IPv6 (core/decap_fib.h).
 static __always_inline int decap_and_fib_v6(
     struct xdp_md *ctx,
     struct ipv6_sr_hdr *srh,
@@ -94,8 +93,7 @@ static __always_inline int decap_and_fib_v6(
     if ((void *)(inner_ip6h + 1) > data_end) return XDP_DROP;
 
 
-    int action = srv6_fib_redirect(ctx, inner_ip6h, eth, fib_ifindex);
-    return (action == XDP_PASS) ? XDP_DROP : action;
+    return decap_fib_forward_v6(ctx, eth, inner_ip6h, fib_ifindex);
 }
 
 // ========================================================================

@@ -9,6 +9,7 @@
 
 #include "core/xdp_prog.h"
 #include "core/srv6.h"
+#include "core/decap_fib.h"
 #include "headend/srv6_headend_utils.h"
 #include "core/srv6_fib.h"
 #include "endpoint/srv6_decaps.h"
@@ -268,8 +269,7 @@ static __always_inline int endpoint_handle_usd(
         struct iphdr *iph = (void *)(eth + 1);
         if ((void *)(iph + 1) > data_end) return XDP_DROP;
         eth->h_proto = bpf_htons(ETH_P_IP);
-        int action = srv6_fib_redirect_v4(ctx, iph, eth, fib_ifindex);
-        return (action == XDP_PASS) ? XDP_DROP : action;
+        return decap_fib_forward_v4(ctx, eth, iph, fib_ifindex);
     }
 
     if (inner_proto == IPPROTO_IPV6) {
@@ -283,8 +283,7 @@ static __always_inline int endpoint_handle_usd(
         if ((void *)(eth + 1) > data_end) return XDP_DROP;
         struct ipv6hdr *inner_ip6h = (void *)(eth + 1);
         if ((void *)(inner_ip6h + 1) > data_end) return XDP_DROP;
-        int action = srv6_fib_redirect(ctx, inner_ip6h, eth, fib_ifindex);
-        return (action == XDP_PASS) ? XDP_DROP : action;
+        return decap_fib_forward_v6(ctx, eth, inner_ip6h, fib_ifindex);
     }
 
     DEBUG_PRINT("USD: Unsupported inner protocol %d\n", inner_proto);
