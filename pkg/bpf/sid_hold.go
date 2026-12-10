@@ -648,9 +648,10 @@ func (m *MapOperations) sidCapacityError(what string, err error) error {
 		what, err, len(all)-len(held), len(held), len(idents)+len(owners), hint)
 }
 
-// EndExpiredSidHolds ends every hold whose time has passed (R10). A hold it
-// cannot end stays and is tried again by the next call; the errors are
-// returned joined.
+// EndExpiredSidHolds ends every hold whose time has passed (R10). A hold
+// whose entry or owner row it cannot delete stays and is tried again by the
+// next call; an identity row it cannot delete is removed before the next
+// create at its key or at the next start. The errors are returned joined.
 func (m *MapOperations) EndExpiredSidHolds() (int, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()

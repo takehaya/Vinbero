@@ -174,7 +174,7 @@ settings:
 
 ```yaml
 settings:
-  sid_hold_time_sec: 300
+  sid_hold_time_sec: 0
 ```
 
 ### `settings.l2.*`

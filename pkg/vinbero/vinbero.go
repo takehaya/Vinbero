@@ -347,7 +347,7 @@ func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 	}
 	v.stopSweep = runSidHoldSweep(ctx, sidHoldSweepInterval(hold), func() {
 		if n, err := v.mapOps.EndExpiredSidHolds(); err != nil {
-			v.logger.Warn("SID holds not all ended; tried again at the next sweep", zap.Int("ended", n), zap.Error(err))
+			v.logger.Warn("SID holds not all ended cleanly; a hold still held is tried again at the next sweep, a leftover identity row goes before the next create at its key or at the next start", zap.Int("ended", n), zap.Error(err))
 		} else if n > 0 {
 			v.logger.Info("SID holds ended", zap.Int("ended", n))
 		}
