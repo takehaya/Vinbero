@@ -134,6 +134,8 @@ settings:
 
 相手の vinberod も有効にすると、互いの再起動の間、相手の経路を保ちます。
 
+`bgp.peers[].passive` を付けた neighbor とは、再起動の後の再接続を相手に任せます。相手によっては Restart Time が過ぎるまで接続してこないので、[srv6_bgp.md の graceful restart](srv6_bgp.md#graceful-restart) を参照してください。
+
 ### `settings.state_path`
 
 ネットワークリソース (Bridge / VRF) の **管理状態を永続化する JSON ファイル**。詳しくは [persistence.md](persistence.md) を参照。

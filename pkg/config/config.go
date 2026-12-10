@@ -405,7 +405,11 @@ type BGPPeerConfig struct {
 	// Passive stops this peer from dialing out; it only accepts the
 	// neighbor's inbound connection. Set it on exactly one end of each
 	// iBGP full-mesh pair: when both ends dial, a connection collision can
-	// flap the session or keep the first one from ever coming up.
+	// flap the session or keep the first one from ever coming up. After a
+	// restart a passive neighbor's session waits for the neighbor to
+	// connect, and under graceful restart (for vpnv4, vpnv6 or
+	// ipv6_unicast) some helpers do not connect while they wait for the
+	// restarting peer; vinberod warns about such a neighbor at start.
 	Passive bool `yaml:"passive,omitempty"`
 	// ConnectRetrySec is the BGP ConnectRetry timer in seconds. Defaults to
 	// 5 (gobgp's own default is 120) so a peer unreachable at startup
