@@ -128,7 +128,9 @@ TBID を使えないのは、kernel が `BPF_FIB_LOOKUP_TBID` を受け付けな
 - l3mdev rule より前に別の table を選ぶ rule がある
 - VRF の table が開いている (`no_unreachable_default`、または TBID を使えない kernel)
 
-VRF の table に一致しない宛先は drop します。kernel の lookup なら main table へ進む宛先でも、main table は引きません。VRF を指定していない End.DT4 / DT6 / DT46 は入口の interface で引きます。
+VRF の table に一致しない宛先は drop します。kernel の lookup なら main table へ進む宛先でも、main table は引きません。drop したパケットは、stats (`enable_stats: true`) の `DROP` に数えます。VRF を指定していない End.DT4 / DT6 / DT46 は入口の interface で引きます。
+
+VRF の外へ意図して出すには、VRF の table に経路を置き、その device を VRF に enslave されていないものにします (route leak)。たとえば `ip route add 198.51.100.0/24 via 192.0.2.1 dev eth2 table 100` を置きます。table 100 の VRF で decap した 198.51.100.0/24 宛のパケットは、eth2 の 192.0.2.1 へ redirect されます。l3mdev rule が無くても同じです。
 
 1 回の lookup で増えるのは数十 ns です。`BPF_PROG_TEST_RUN` で `bpf_fib_lookup` だけを繰り返したところ、既定の rule だけの netns に比べて、rule をたどる lookup はおよそ 30 ns 長く、direct lookup は変わりませんでした。
 
