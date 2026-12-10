@@ -390,3 +390,48 @@ func TestDeadPluginWithoutPolicyKeepsState(t *testing.T) {
 		t.Fatalf("after the stop: %d entries, cleanup pending %t", ops.countV4(), st.CleanupPending)
 	}
 }
+
+// The other removal steps of a dead plugin's cleanup, the advertisement
+// withdrawal and the service flush, fail and are retried the same way: the
+// removal stays owed until the worker's retry succeeds.
+func TestDeadCleanupRetriesTheWithdrawAndTheServiceFlush(t *testing.T) {
+	t.Run("withdraw", func(t *testing.T) {
+		p, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
+		adv.mu.Lock()
+		adv.failWithdraw = "10.7.0.0/24"
+		adv.mu.Unlock()
+		forceGeneration(p, genDeadRemoving)
+		if err := p.cleanupDead(); err == nil {
+			t.Fatal("a failed withdrawal was not reported")
+		}
+		if p.generation() != genDeadRemoving || p.advertise.LiveCount(p.owner) == 0 {
+			t.Fatalf("after the failure: state %d, %d live", p.generation(), p.advertise.LiveCount(p.owner))
+		}
+		adv.mu.Lock()
+		adv.failWithdraw = ""
+		adv.mu.Unlock()
+		p.RetryPending() // what the worker's timer calls
+		if p.generation() != genDeadRemoved || p.advertise.LiveCount(p.owner) != 0 {
+			t.Fatalf("after the retry: state %d, %d live", p.generation(), p.advertise.LiveCount(p.owner))
+		}
+	})
+	t.Run("service flush", func(t *testing.T) {
+		p, f := compositionOps(t)
+		if err := putComposition(p, desiredComposition(1)); err != nil {
+			t.Fatal(err)
+		}
+		f.failFDBDelete = true
+		forceGeneration(p, genDeadRemoving)
+		if err := p.cleanupDead(); err == nil {
+			t.Fatal("a failed service flush was not reported")
+		}
+		if p.generation() != genDeadRemoving || len(f.fdb) == 0 {
+			t.Fatalf("after the failure: state %d, %d FDB entries", p.generation(), len(f.fdb))
+		}
+		f.failFDBDelete = false
+		p.RetryPending()
+		if p.generation() != genDeadRemoved || len(f.fdb) != 0 || len(f.peers) != 0 {
+			t.Fatalf("after the retry: state %d, %d FDB entries, %d peers", p.generation(), len(f.fdb), len(f.peers))
+		}
+	})
+}

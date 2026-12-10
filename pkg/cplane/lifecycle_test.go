@@ -12,6 +12,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -738,15 +739,37 @@ func TestPanicInThePredecessorTeardown(t *testing.T) {
 // A panic inside the predecessor's teardown while it removes a condemned
 // group releases the apply lock as it unwinds, so the registration's exit
 // can finish the teardown and fence the new generation instead of waiting
-// for ever. The group's removal failed first, so the teardown retries it.
+// for ever. Whether the removal is a retry of one that failed or its first
+// attempt, the new generation's removal of the owner leaves nothing.
 func TestPanicInTheTeardownSweep(t *testing.T) {
-	m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
-	r0, _ := twoRoutes(t, m, src, ops, old)
-	ops.failDelete("10.1.9.0/24")
-	src.emit(old.name, vpnWithdraw(t, r0.VPN.Prefix))
-	waitFor(t, "the failed removal of the condemned group", func() bool {
-		return old.ops.groups.sources.failing()
+	t.Run("a retry of a failed removal", func(t *testing.T) {
+		m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+		r0, _ := twoRoutes(t, m, src, ops, old)
+		ops.failDelete("10.1.9.0/24")
+		src.emit(old.name, vpnWithdraw(t, r0.VPN.Prefix))
+		waitFor(t, "the failed removal of the condemned group", func() bool {
+			return old.ops.groups.sources.failing()
+		})
+		registerPanickingInTheTeardownSweep(t, m, ops, old)
 	})
+	t.Run("the first attempt", func(t *testing.T) {
+		m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+		r0, _ := twoRoutes(t, m, src, ops, old)
+		// Condemned as routeTo does, by a withdrawal the worker never
+		// receives: only the teardown's settlement takes it.
+		batch := m.routeBatch(vpnWithdraw(t, r0.VPN.Prefix))
+		old.input.tracker().see(batch.Events[0].Route, batch.Events[0].Sequence)
+		if old.ops.groups.sources.failing() {
+			t.Fatal("a removal was attempted before the teardown")
+		}
+		registerPanickingInTheTeardownSweep(t, m, ops, old)
+	})
+}
+
+// registerPanickingInTheTeardownSweep re-registers old with the first
+// headend delete of its teardown panicking.
+func registerPanickingInTheTeardownSweep(t *testing.T, m *Manager, ops *fakeHeadendOps, old *plugin) {
+	t.Helper()
 	var once sync.Once
 	ops.mu.Lock()
 	ops.beforeDelete = func(prefix string) {
@@ -786,5 +809,78 @@ func TestPanicInTheTeardownSweep(t *testing.T) {
 	}
 	if got := sortedV4(ops); len(got) != 0 {
 		t.Fatalf("entries after the removal: %v", got)
+	}
+}
+
+// Without an input policy, a binding edit goes through the plain
+// re-derivation: applied while the generation holds the owner and after
+// the death mark leaves it dead with its state kept, owed while it takes
+// over, and applied when the handover makes it the holder.
+func TestBindingEditWithoutAnInputPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		takingOver    bool
+		die           bool
+		applied, owed bool
+	}{
+		{"holds", false, false, true, false},
+		{"dead, state kept", false, true, true, false},
+		{"taking over", true, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adv := &fakeAdvertiser{}
+			set := NewAdvertiseSet(adv, NewLeases())
+			bindings := testBindings()
+			ops, err := NewPluginOps(PluginOpsConfig{
+				Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(), Advertise: set,
+				Capabilities: testCaps(), Guard: NewGuard(narrowScope(t), testLocators(), bindings),
+				takingOver: tc.takingOver,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{{
+				Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
+				NextHop: "2001:db8::1", RouteTargets: []string{testRD},
+			}}, unlimited); err != nil {
+				t.Fatal(err)
+			}
+			if tc.die {
+				ops.die()
+				if got := ops.generation(); got != genDeadKept {
+					t.Fatalf("after the death mark: state %d", got)
+				}
+			}
+			retargeted := func() bool {
+				adv.mu.Lock()
+				defer adv.mu.Unlock()
+				if len(adv.advertise) == 0 {
+					return false
+				}
+				last := adv.advertise[len(adv.advertise)-1]
+				return len(last.RTs) == 1 && last.RTs[0] == "65000:999"
+			}
+			bindings.set(testVRF, vrfbgp.Binding{VRFName: testVRF, RD: testRD, ExportRTs: []string{"65000:999"}}.Normalize())
+			if _, err := ops.ReconcileAdvertised(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			ops.mu.Lock()
+			owed := ops.bindingReconcileOwed
+			ops.mu.Unlock()
+			if retargeted() != tc.applied || owed != tc.owed {
+				t.Fatalf("applied %v, owed %v", retargeted(), owed)
+			}
+			if !tc.takingOver {
+				return
+			}
+			if !ops.beginHandover() {
+				t.Fatal("no handover")
+			}
+			m := &Manager{logger: zap.NewNop()}
+			m.endHandover(context.Background(), &plugin{name: "p", ops: ops})
+			if ops.generation() != genHolds || !retargeted() {
+				t.Fatalf("after the handover: state %d, applied %v", ops.generation(), retargeted())
+			}
+		})
 	}
 }
