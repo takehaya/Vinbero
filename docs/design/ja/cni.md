@@ -80,7 +80,7 @@ ADD は次の順に進みます。
 
 1. IPAM ADD で IPv4 アドレスを得ます
 2. attachment を `dataDir` に記録します。以降で失敗したときは DEL と同じ手順で巻き戻します
-3. veth を作り、pod 側を設定します
+3. veth を作り、pod 側を設定します。作った直後の確認で失敗したときは、作った veth を消し、IPAM の lease と記録だけを戻します。消す前に veth が消えていても、消えたものとして扱います
 4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます
 5. host veth を VRF に enslave し、`VrfAcAdd`、`DeviceAttach` を呼びます。AC には、veth が消えたら vinberod が外す印 (`remove_with_interface`) を付けます
 6. 最後に VRF table へ /32 と neighbour を入れます。veth が data plane に載ってから広告が出ます
