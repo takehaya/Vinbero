@@ -681,6 +681,9 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	// which reads as a broken plugin. Refused here rather than at the RPC
 	// so the restore path is held to it too -- a stored registration gone
 	// incoherent is refused instead of restored into that state.
+	if err := checkDeliveredFamilies(reg.Families...); err != nil {
+		return nil, err
+	}
 	policy, err := parseInputPolicy(reg.Input, reg.Families)
 	if err != nil {
 		return nil, err

@@ -278,8 +278,10 @@ do not guarantee the name/address mapping.
 
 ## Maintaining a route view
 
-`RouteView` supports `vpnv4`, `vpnv6`, `ipv4_unicast` and `ipv6_unicast` prefix
-routes. `Accept` filters advertisements; a rejected update removes the prior
+`RouteView` supports `vpnv4`, `vpnv6` and `ipv6_unicast` prefix routes. It also
+reads `ipv4_unicast` routes, but Vinbero delivers none to a plugin: the daemon
+negotiates that family with peers only, and refuses a registration or an input
+grant that names it. `Accept` filters advertisements; a rejected update removes the prior
 version of that path. Withdrawals match recorded paths without needing behavior
 attributes. Identity includes family, RD, masked prefix, peer and ADD-PATH ID.
 Under an input policy the host withdraws a path that lost its last context by
