@@ -23,6 +23,13 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	if err != nil {
 		return err
 	}
+	// The flush removes the name's outputs, so it ends what the name
+	// shows about them, as a running instance's flush does.
+	m.mu.Lock()
+	if r := m.refusals[name]; r != nil {
+		ops.refusal = r
+	}
+	m.mu.Unlock()
 	if err := ops.Flush(); err != nil {
 		return fmt.Errorf("cplane: flush unrestored plugin %q: %w", name, err)
 	}

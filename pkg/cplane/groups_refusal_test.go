@@ -3,6 +3,8 @@ package cplane
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -219,5 +221,53 @@ func TestUnregisterDropsTheRefusalRecord(t *testing.T) {
 				t.Fatalf("a new registration of the name: %q", st.OutputFailure)
 			}
 		})
+	}
+}
+
+// Unregistering a plugin held unrestored flushes its outputs through a
+// fresh instance. That flush ends the name's record even when the store
+// removal after it fails: the outputs are gone, so no instance of the
+// name, the failed one included, shows the refusal.
+func TestUnrestoredFlushEndsTheRefusal(t *testing.T) {
+	ctx := context.Background()
+	m, src, _, p, _ := resyncManager(t, BackendNative, time.Hour)
+	m.store = newTestStore(t)
+	src.emit("custom-behavior", resyncRoutes(t, 1)[0])
+	waitDelivered(t, m, "custom-behavior")
+	p.ops.mu.Lock()
+	p.ops.refuseGroupsLocked("apply commit: before the unregister")
+	p.ops.mu.Unlock()
+	if err := m.failPrune(ctx, p.reg, p, 0, errors.New("injected prune failure")); err == nil {
+		t.Fatal("failPrune reported no error")
+	}
+	// A non-empty directory where the module is: the store removal fails.
+	man, err := m.store.readManifest("custom-behavior")
+	if err != nil {
+		t.Fatal(err)
+	}
+	module, err := m.store.modulePathFor("custom-behavior", man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(module); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(module, "keep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Unregister(ctx, "custom-behavior"); err == nil {
+		t.Fatal("the unregister succeeded; the test proves nothing")
+	}
+	m.mu.Lock()
+	r := m.refusals["custom-behavior"]
+	m.mu.Unlock()
+	if r == nil {
+		t.Fatal("no record for the name; the test proves nothing")
+	}
+	if reason, _ := r.state(); reason != "" {
+		t.Fatalf("the name's record after its outputs were flushed: %q", reason)
+	}
+	if _, _, failure := p.ops.OutputState(); failure != "" {
+		t.Fatalf("the failed instance after its outputs were flushed: %q", failure)
 	}
 }
