@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package vinbero.v1;
 
+import "google/protobuf/timestamp.proto";
 import "vinbero/v1/enums.proto";
 import "vinbero/v1/locator.proto";
 
@@ -18,6 +19,12 @@ service SidFunctionService {
   rpc SidFunctionList(SidFunctionListRequest) returns (SidFunctionListResponse);
   rpc SidFunctionFlush(SidFunctionFlushRequest) returns (SidFunctionFlushResponse);
   rpc SidFunctionGet(SidFunctionGetRequest) returns (SidFunctionGetResponse);
+  // SidHoldList lists the held SID addresses: removed SIDs whose address is
+  // kept for what they were installed for until the hold ends.
+  rpc SidHoldList(SidHoldListRequest) returns (SidHoldListResponse);
+  // SidHoldRelease ends the holds of the given addresses now, so anyone may
+  // install at them.
+  rpc SidHoldRelease(SidHoldReleaseRequest) returns (SidHoldReleaseResponse);
 }
 
 // SidFunction represents a single SRv6 Endpoint function configuration.
@@ -153,9 +160,38 @@ message SidFunctionGetResponse {
   SidFunction sid_function = 1;
 }
 
-message SidFunctionFlushRequest {}
+message SidFunctionFlushRequest {
+  // release_holds also ends the hold of every address an operator SID left
+  // (the flushed ones and any removed before), as SidHoldRelease does.
+  bool release_holds = 1;
+}
 message SidFunctionFlushResponse {
   uint32 deleted_count = 1;
+  uint32 released_hold_count = 2;
+}
+
+// SidHold is a held SID address.
+message SidHold {
+  string trigger_prefix = 1;
+  // owner is the owner tag of the SID that was removed; identity what it was
+  // installed for. An identity "unknown", or both empty (its installer is
+  // unknown), holds the address from everyone.
+  string owner = 2;
+  string identity = 3;
+  google.protobuf.Timestamp held_until = 4;
+}
+
+message SidHoldListRequest {}
+message SidHoldListResponse {
+  repeated SidHold holds = 1;
+}
+
+message SidHoldReleaseRequest {
+  repeated string trigger_prefixes = 1;
+}
+message SidHoldReleaseResponse {
+  repeated string released_trigger_prefixes = 1;
+  repeated OperationError errors = 2;
 }
 
 // Headendv4Service manages SRv6 Headend behavior for IPv4 packets.

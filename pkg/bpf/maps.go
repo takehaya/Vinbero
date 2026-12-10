@@ -224,6 +224,9 @@ type MapOperations struct {
 	// auxPutFault, set only by tests, fails the sid_aux_map write of
 	// allocAndPutBuiltinAux before it is made.
 	auxPutFault func(idx uint32) error
+	// ownerDeleteFault, set only by tests, fails the owner-row delete of a
+	// SID removal after its entry is deleted.
+	ownerDeleteFault func() error
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
@@ -1569,6 +1572,17 @@ func (m *MapOperations) FreePluginAux(idx uint32, owner string) error {
 // requester owns it. Cross-owner deletes return ErrEntryOwnerMismatch.
 // Use ForceDeleteSidFunction for migration / force-override paths.
 func (m *MapOperations) DeleteSidFunction(triggerPrefix string, requester OwnerTag) error {
+	_, err := m.deleteSidFunctionInternal(triggerPrefix, requester, false)
+	return err
+}
+
+// RemoveSidFunction is DeleteSidFunction that also reports whether this
+// call removed a SID: false when the key was absent or already held, true
+// once the entry is gone even if a later step returns an error. A
+// caller that acts on what it read before the call (a flush's count, a
+// proxy SID's return circuit) acts only on true, since another writer may
+// have removed the SID in between.
+func (m *MapOperations) RemoveSidFunction(triggerPrefix string, requester OwnerTag) (bool, error) {
 	return m.deleteSidFunctionInternal(triggerPrefix, requester, false)
 }
 
@@ -1576,19 +1590,20 @@ func (m *MapOperations) DeleteSidFunction(triggerPrefix string, requester OwnerT
 // recorded owner. Reserved for operator escape hatches and the implicit
 // scope=all flush path; everyday RPC/BGP paths should use DeleteSidFunction.
 func (m *MapOperations) ForceDeleteSidFunction(triggerPrefix string) error {
-	return m.deleteSidFunctionInternal(triggerPrefix, "", true)
+	_, err := m.deleteSidFunctionInternal(triggerPrefix, "", true)
+	return err
 }
 
-func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requester OwnerTag, force bool) error {
+func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requester OwnerTag, force bool) (bool, error) {
 	key, err := buildLpmKeyV6(triggerPrefix)
 	if err != nil {
-		return fmt.Errorf("failed to build LPM key: %w", err)
+		return false, fmt.Errorf("failed to build LPM key: %w", err)
 	}
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 	if !force {
 		if _, err := checkEntryOwner(m.sidFunctionOwners, key, requester); err != nil {
-			return err
+			return false, err
 		}
 	}
 
@@ -1597,13 +1612,16 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	// before the delete discovers the miss. Resolve the exact prefix first.
 	cur, exists, err := m.exactSidFunctionEntry(key)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if exists && cur == heldSidEntry {
-		return nil // held: no SID to remove
+		return false, nil
 	}
 	if exists && m.sidHoldTime > 0 && m.sidIdents != nil {
-		return m.holdSidLocked(key, cur)
+		if err := m.holdSidLocked(key, cur); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	auxIndex := cur.AuxIndex
 
@@ -1622,13 +1640,13 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	// be false on every retry.
 	if auxIndex != 0 {
 		if err := m.DeleteEndtVRFGrant(uint32(auxIndex)); err != nil {
-			return fmt.Errorf("withdraw decap-VRF grant for aux %d: %w", auxIndex, err)
+			return false, fmt.Errorf("withdraw decap-VRF grant for aux %d: %w", auxIndex, err)
 		}
 	}
 
 	existed, err := deleteMapKeyExisted(m.objs.SidFunctionMap, key)
 	if err != nil {
-		return fmt.Errorf("failed to delete SID function entry: %w", err)
+		return false, fmt.Errorf("failed to delete SID function entry: %w", err)
 	}
 
 	// Plugin-owned aux is NOT freed here — the plugin path (PluginAuxFree
@@ -1643,15 +1661,42 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	}
 	// Cleanup follows the successful main-map deletion even if removing its
 	// owner row fails. A retry can no longer recover the removed aux index.
-	if err := m.sidFunctionOwners.Delete(key); err != nil {
-		return fmt.Errorf("failed to delete SID function owner: %w", err)
+	if err := m.deleteSidOwnerRow(key); err != nil {
+		// The SID is gone all the same: report it removed, so the caller
+		// still unbinds what it read for it.
+		return existed, fmt.Errorf("failed to delete SID function owner: %w", err)
 	}
 	// The SID is gone: a row left behind means nothing (deleted at start,
 	// or before the next create at this key).
 	if err := m.deleteSidIdentRow(key); err != nil {
 		m.sidLog().Warn("SID identity row left after a removal", zap.String("prefix", triggerPrefix), zap.Error(err))
 	}
-	return nil
+	return existed, nil
+}
+
+// deleteSidOwnerRow deletes the owner row of a removed SID
+// (ownerDeleteFault lets tests fail it).
+func (m *MapOperations) deleteSidOwnerRow(key *LpmKeyV6) error {
+	if m.ownerDeleteFault != nil {
+		if err := m.ownerDeleteFault(); err != nil {
+			return err
+		}
+	}
+	return m.sidFunctionOwners.Delete(key)
+}
+
+// FailSidOwnerDeleteForTest makes the owner-row delete of the next SID
+// removals fail with err (nil restores it). Only tests call it: it lets a
+// test outside this package reach the state where the entry is gone and
+// the owner row is not.
+func (m *MapOperations) FailSidOwnerDeleteForTest(err error) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	if err == nil {
+		m.ownerDeleteFault = nil
+		return
+	}
+	m.ownerDeleteFault = func() error { return err }
 }
 
 // GetSidFunction retrieves a SID function entry from the map

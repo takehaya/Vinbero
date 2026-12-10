@@ -68,6 +68,12 @@ const (
 	// SidFunctionServiceSidFunctionGetProcedure is the fully-qualified name of the SidFunctionService's
 	// SidFunctionGet RPC.
 	SidFunctionServiceSidFunctionGetProcedure = "/vinbero.v1.SidFunctionService/SidFunctionGet"
+	// SidFunctionServiceSidHoldListProcedure is the fully-qualified name of the SidFunctionService's
+	// SidHoldList RPC.
+	SidFunctionServiceSidHoldListProcedure = "/vinbero.v1.SidFunctionService/SidHoldList"
+	// SidFunctionServiceSidHoldReleaseProcedure is the fully-qualified name of the SidFunctionService's
+	// SidHoldRelease RPC.
+	SidFunctionServiceSidHoldReleaseProcedure = "/vinbero.v1.SidFunctionService/SidHoldRelease"
 	// Headendv4ServiceHeadendv4CreateProcedure is the fully-qualified name of the Headendv4Service's
 	// Headendv4Create RPC.
 	Headendv4ServiceHeadendv4CreateProcedure = "/vinbero.v1.Headendv4Service/Headendv4Create"
@@ -210,6 +216,8 @@ var (
 	sidFunctionServiceSidFunctionListMethodDescriptor   = sidFunctionServiceServiceDescriptor.Methods().ByName("SidFunctionList")
 	sidFunctionServiceSidFunctionFlushMethodDescriptor  = sidFunctionServiceServiceDescriptor.Methods().ByName("SidFunctionFlush")
 	sidFunctionServiceSidFunctionGetMethodDescriptor    = sidFunctionServiceServiceDescriptor.Methods().ByName("SidFunctionGet")
+	sidFunctionServiceSidHoldListMethodDescriptor       = sidFunctionServiceServiceDescriptor.Methods().ByName("SidHoldList")
+	sidFunctionServiceSidHoldReleaseMethodDescriptor    = sidFunctionServiceServiceDescriptor.Methods().ByName("SidHoldRelease")
 	headendv4ServiceServiceDescriptor                   = v1.File_vinbero_v1_vinbero_proto.Services().ByName("Headendv4Service")
 	headendv4ServiceHeadendv4CreateMethodDescriptor     = headendv4ServiceServiceDescriptor.Methods().ByName("Headendv4Create")
 	headendv4ServiceHeadendv4DeleteMethodDescriptor     = headendv4ServiceServiceDescriptor.Methods().ByName("Headendv4Delete")
@@ -277,6 +285,12 @@ type SidFunctionServiceClient interface {
 	SidFunctionList(context.Context, *connect.Request[v1.SidFunctionListRequest]) (*connect.Response[v1.SidFunctionListResponse], error)
 	SidFunctionFlush(context.Context, *connect.Request[v1.SidFunctionFlushRequest]) (*connect.Response[v1.SidFunctionFlushResponse], error)
 	SidFunctionGet(context.Context, *connect.Request[v1.SidFunctionGetRequest]) (*connect.Response[v1.SidFunctionGetResponse], error)
+	// SidHoldList lists the held SID addresses: removed SIDs whose address is
+	// kept for what they were installed for until the hold ends.
+	SidHoldList(context.Context, *connect.Request[v1.SidHoldListRequest]) (*connect.Response[v1.SidHoldListResponse], error)
+	// SidHoldRelease ends the holds of the given addresses now, so anyone may
+	// install at them.
+	SidHoldRelease(context.Context, *connect.Request[v1.SidHoldReleaseRequest]) (*connect.Response[v1.SidHoldReleaseResponse], error)
 }
 
 // NewSidFunctionServiceClient constructs a client for the vinbero.v1.SidFunctionService service. By
@@ -319,6 +333,18 @@ func NewSidFunctionServiceClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(sidFunctionServiceSidFunctionGetMethodDescriptor),
 			connect.WithClientOptions(opts...),
 		),
+		sidHoldList: connect.NewClient[v1.SidHoldListRequest, v1.SidHoldListResponse](
+			httpClient,
+			baseURL+SidFunctionServiceSidHoldListProcedure,
+			connect.WithSchema(sidFunctionServiceSidHoldListMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
+		sidHoldRelease: connect.NewClient[v1.SidHoldReleaseRequest, v1.SidHoldReleaseResponse](
+			httpClient,
+			baseURL+SidFunctionServiceSidHoldReleaseProcedure,
+			connect.WithSchema(sidFunctionServiceSidHoldReleaseMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -329,6 +355,8 @@ type sidFunctionServiceClient struct {
 	sidFunctionList   *connect.Client[v1.SidFunctionListRequest, v1.SidFunctionListResponse]
 	sidFunctionFlush  *connect.Client[v1.SidFunctionFlushRequest, v1.SidFunctionFlushResponse]
 	sidFunctionGet    *connect.Client[v1.SidFunctionGetRequest, v1.SidFunctionGetResponse]
+	sidHoldList       *connect.Client[v1.SidHoldListRequest, v1.SidHoldListResponse]
+	sidHoldRelease    *connect.Client[v1.SidHoldReleaseRequest, v1.SidHoldReleaseResponse]
 }
 
 // SidFunctionCreate calls vinbero.v1.SidFunctionService.SidFunctionCreate.
@@ -356,6 +384,16 @@ func (c *sidFunctionServiceClient) SidFunctionGet(ctx context.Context, req *conn
 	return c.sidFunctionGet.CallUnary(ctx, req)
 }
 
+// SidHoldList calls vinbero.v1.SidFunctionService.SidHoldList.
+func (c *sidFunctionServiceClient) SidHoldList(ctx context.Context, req *connect.Request[v1.SidHoldListRequest]) (*connect.Response[v1.SidHoldListResponse], error) {
+	return c.sidHoldList.CallUnary(ctx, req)
+}
+
+// SidHoldRelease calls vinbero.v1.SidFunctionService.SidHoldRelease.
+func (c *sidFunctionServiceClient) SidHoldRelease(ctx context.Context, req *connect.Request[v1.SidHoldReleaseRequest]) (*connect.Response[v1.SidHoldReleaseResponse], error) {
+	return c.sidHoldRelease.CallUnary(ctx, req)
+}
+
 // SidFunctionServiceHandler is an implementation of the vinbero.v1.SidFunctionService service.
 type SidFunctionServiceHandler interface {
 	SidFunctionCreate(context.Context, *connect.Request[v1.SidFunctionCreateRequest]) (*connect.Response[v1.SidFunctionCreateResponse], error)
@@ -363,6 +401,12 @@ type SidFunctionServiceHandler interface {
 	SidFunctionList(context.Context, *connect.Request[v1.SidFunctionListRequest]) (*connect.Response[v1.SidFunctionListResponse], error)
 	SidFunctionFlush(context.Context, *connect.Request[v1.SidFunctionFlushRequest]) (*connect.Response[v1.SidFunctionFlushResponse], error)
 	SidFunctionGet(context.Context, *connect.Request[v1.SidFunctionGetRequest]) (*connect.Response[v1.SidFunctionGetResponse], error)
+	// SidHoldList lists the held SID addresses: removed SIDs whose address is
+	// kept for what they were installed for until the hold ends.
+	SidHoldList(context.Context, *connect.Request[v1.SidHoldListRequest]) (*connect.Response[v1.SidHoldListResponse], error)
+	// SidHoldRelease ends the holds of the given addresses now, so anyone may
+	// install at them.
+	SidHoldRelease(context.Context, *connect.Request[v1.SidHoldReleaseRequest]) (*connect.Response[v1.SidHoldReleaseResponse], error)
 }
 
 // NewSidFunctionServiceHandler builds an HTTP handler from the service implementation. It returns
@@ -401,6 +445,18 @@ func NewSidFunctionServiceHandler(svc SidFunctionServiceHandler, opts ...connect
 		connect.WithSchema(sidFunctionServiceSidFunctionGetMethodDescriptor),
 		connect.WithHandlerOptions(opts...),
 	)
+	sidFunctionServiceSidHoldListHandler := connect.NewUnaryHandler(
+		SidFunctionServiceSidHoldListProcedure,
+		svc.SidHoldList,
+		connect.WithSchema(sidFunctionServiceSidHoldListMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
+	sidFunctionServiceSidHoldReleaseHandler := connect.NewUnaryHandler(
+		SidFunctionServiceSidHoldReleaseProcedure,
+		svc.SidHoldRelease,
+		connect.WithSchema(sidFunctionServiceSidHoldReleaseMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/vinbero.v1.SidFunctionService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case SidFunctionServiceSidFunctionCreateProcedure:
@@ -413,6 +469,10 @@ func NewSidFunctionServiceHandler(svc SidFunctionServiceHandler, opts ...connect
 			sidFunctionServiceSidFunctionFlushHandler.ServeHTTP(w, r)
 		case SidFunctionServiceSidFunctionGetProcedure:
 			sidFunctionServiceSidFunctionGetHandler.ServeHTTP(w, r)
+		case SidFunctionServiceSidHoldListProcedure:
+			sidFunctionServiceSidHoldListHandler.ServeHTTP(w, r)
+		case SidFunctionServiceSidHoldReleaseProcedure:
+			sidFunctionServiceSidHoldReleaseHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -440,6 +500,14 @@ func (UnimplementedSidFunctionServiceHandler) SidFunctionFlush(context.Context, 
 
 func (UnimplementedSidFunctionServiceHandler) SidFunctionGet(context.Context, *connect.Request[v1.SidFunctionGetRequest]) (*connect.Response[v1.SidFunctionGetResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.SidFunctionService.SidFunctionGet is not implemented"))
+}
+
+func (UnimplementedSidFunctionServiceHandler) SidHoldList(context.Context, *connect.Request[v1.SidHoldListRequest]) (*connect.Response[v1.SidHoldListResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.SidFunctionService.SidHoldList is not implemented"))
+}
+
+func (UnimplementedSidFunctionServiceHandler) SidHoldRelease(context.Context, *connect.Request[v1.SidHoldReleaseRequest]) (*connect.Response[v1.SidHoldReleaseResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.SidFunctionService.SidHoldRelease is not implemented"))
 }
 
 // Headendv4ServiceClient is a client for the vinbero.v1.Headendv4Service service.

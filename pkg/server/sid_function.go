@@ -76,6 +76,9 @@ type SidFunctionServer struct {
 	// locators keeps the locators registered over the API in the state
 	// file; nil saves nothing. Called under mu.
 	locators LocatorStore
+	// afterCircuitRead runs between the proxy circuit read and the delete
+	// in removeOneSidFunction; nil outside tests.
+	afterCircuitRead func(prefix string)
 }
 
 // LocatorStore keeps the locators registered over the API across a restart.
@@ -763,20 +766,27 @@ func (s *SidFunctionServer) entryRemainsAt(addr netip.Addr) bool {
 	return false
 }
 
-// deleteOneSidFunction removes one SID and unbinds its proxy return
+// removeOneSidFunction removes one SID and unbinds its proxy return
 // circuit. The circuit is captured before the delete (the aux that holds
 // iface_in/vlan_in is gone afterwards) and unbound only after the delete
 // succeeds, so a non-RPC-owned SID (which DeleteSidFunction refuses) keeps
 // its circuit. Caller holds s.mu.
-func (s *SidFunctionServer) deleteOneSidFunction(prefix string) error {
+//
+// It reports whether this call removed the SID. The proxy circuit is read
+// before the delete takes the SID lock, so another writer may remove the
+// SID in between: the circuit is unbound only when this call removed it.
+func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 	circuitIf, circuitVlan, hasCircuit := s.captureProxyCircuit(prefix)
+	if s.afterCircuitRead != nil {
+		s.afterCircuitRead(prefix)
+	}
 	// A uA claim is keyed by the masked address of its /64, which is also
 	// the address a locator-minted /128 service SID would use. Decide from
 	// the entry being deleted, before it is gone, so deleting some unrelated
 	// /64 at that address cannot free a live service SID's function.
 	releasesUsidClaim, err := s.usidClaimIsOurs(prefix)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Ask who owns the claim before the entry is gone, and refuse to touch
 	// the map at all when that answer is unavailable.
@@ -784,12 +794,15 @@ func (s *SidFunctionServer) deleteOneSidFunction(prefix string) error {
 	if p, perr := netip.ParsePrefix(prefix); perr == nil {
 		_, owned, oerr := s.usidClaimOwner(p.Masked().Addr())
 		if oerr != nil {
-			return oerr
+			return false, oerr
 		}
 		claimedByOtherUA = owned && !releasesUsidClaim
 	}
-	if err := s.mapOps.DeleteSidFunction(prefix, bpf.OwnerRPC); err != nil {
-		return err
+	// A SID removed before a later step failed is finished here too (P3a):
+	// a retry finds no entry and could not find its circuit.
+	removed, err := s.mapOps.RemoveSidFunction(prefix, bpf.OwnerRPC)
+	if err != nil && !removed {
+		return false, err
 	}
 	// Locator-minted SIDs return their function value to the pool, and so
 	// does a uA entry that claimed its function CSID. Bindings for direct
@@ -804,7 +817,7 @@ func (s *SidFunctionServer) deleteOneSidFunction(prefix string) error {
 		}
 	}
 	// End.B6 policy is cleaned up automatically with the aux entry.
-	if hasCircuit {
+	if hasCircuit && removed {
 		if err := s.mapOps.DeleteServiceIngress(circuitIf, circuitVlan); err != nil {
 			s.logger.Warn("failed to unbind the proxy return circuit on delete",
 				zap.String("trigger_prefix", prefix),
@@ -812,7 +825,14 @@ func (s *SidFunctionServer) deleteOneSidFunction(prefix string) error {
 				zap.Error(err))
 		}
 	}
-	return nil
+	return removed, err
+}
+
+// deleteOneSidFunction is removeOneSidFunction for a caller that needs only
+// the error.
+func (s *SidFunctionServer) deleteOneSidFunction(prefix string) error {
+	_, err := s.removeOneSidFunction(prefix)
+	return err
 }
 
 // SidFunctionList lists all SID function entries
@@ -875,9 +895,13 @@ func (s *SidFunctionServer) SidFunctionFlush(
 	}
 	var count uint32
 	for prefix := range entries {
-		err := s.deleteOneSidFunction(prefix)
+		// A held address, or a SID another writer removed after the list,
+		// is not counted: only what this flush removed is.
+		removed, err := s.removeOneSidFunction(prefix)
 		if err == nil {
-			count++
+			if removed {
+				count++
+			}
 			continue
 		}
 		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
@@ -885,7 +909,13 @@ func (s *SidFunctionServer) SidFunctionFlush(
 		}
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	return connect.NewResponse(&v1.SidFunctionFlushResponse{DeletedCount: count}), nil
+	resp := &v1.SidFunctionFlushResponse{DeletedCount: count}
+	if req.Msg.ReleaseHolds {
+		if resp.ReleasedHoldCount, err = s.releaseOperatorHolds(); err != nil {
+			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+	}
+	return connect.NewResponse(resp), nil
 }
 
 // remapLbsSidFunction maps LBS behaviors onto their base behavior plus the

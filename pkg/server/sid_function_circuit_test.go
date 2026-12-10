@@ -2,13 +2,18 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/netip"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
+	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // newLiveSidServer builds a SidFunctionServer backed by a real BPF map
@@ -135,5 +140,81 @@ func TestSidFunctionFlushOwnerScope(t *testing.T) {
 	}
 	if _, err := mapOps.GetServiceIngress(9, 0); err != nil {
 		t.Fatalf("BGP-owned circuit was unbound by an RPC flush: %v", err)
+	}
+}
+
+// P3 under a concurrent writer: the flush reads a BGP-owned proxy SID's
+// circuit, then BGP removes the SID before the flush's delete. The delete
+// then finds a held or absent key and succeeds; the flush must neither
+// count it nor unbind the circuit it read (BGP may bind it again).
+func TestSidFunctionFlushRacingForeignRemoval(t *testing.T) {
+	for _, hold := range []time.Duration{0, time.Minute} {
+		t.Run(fmt.Sprintf("hold %v", hold), func(t *testing.T) {
+			s, mapOps := newLiveSidServer(t)
+			if err := mapOps.OpenSidIdentities("", zap.NewNop()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = mapOps.CloseSidIdentities() })
+			mapOps.SetSidHoldTime(hold)
+
+			const prefix = "fc00:2::31/128"
+			entry := &bpf.SidFunctionEntry{Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD)}
+			svc := &bpf.SidAuxService{IfaceOut: 11, IfaceIn: 11, InnerType: bpf.SvcInnerIPv4}
+			bgpOwner := bpf.OwnerBGPVPN(65000, "65000:100")
+			if err := mapOps.CreateSidFunctionAs(prefix, entry, bpf.NewSidAuxService(svc), bgpOwner, sidhold.Unknown); err != nil {
+				t.Fatalf("create BGP SID: %v", err)
+			}
+			if _, err := mapOps.CreateServiceIngress(11, 0, &bpf.ServiceIngressEntry{
+				Behavior: bpf.SvcRetAD, InnerTypeMask: bpf.SvcInnerIPv4,
+				Sid: netip.MustParseAddr("fc00:2::31").As16(),
+			}); err != nil {
+				t.Fatalf("bind BGP circuit: %v", err)
+			}
+			s.afterCircuitRead = func(p string) {
+				if p == prefix {
+					if err := mapOps.DeleteSidFunction(prefix, bgpOwner); err != nil {
+						t.Errorf("BGP removal: %v", err)
+					}
+				}
+			}
+
+			flushed, err := s.SidFunctionFlush(context.Background(), connect.NewRequest(&v1.SidFunctionFlushRequest{}))
+			if err != nil || flushed.Msg.DeletedCount != 0 {
+				t.Fatalf("flush: %v %+v, want 0 deleted", err, flushed)
+			}
+			if _, err := mapOps.GetServiceIngress(11, 0); err != nil {
+				t.Errorf("the BGP circuit was unbound by the flush: %v", err)
+			}
+		})
+	}
+}
+
+// P3a, the exact sequence: the delete removes the RPC-owned proxy SID's
+// entry, then its owner-row delete fails. The error is returned, and the
+// circuit is unbound before it: a retry finds no entry and could not find
+// the circuit any more.
+func TestSidFunctionDeleteFailedOwnerRowUnbindsCircuit(t *testing.T) {
+	s, mapOps := newLiveSidServer(t)
+	const prefix = "fc00:2::41/128"
+	createSid(t, s, adProxy(prefix, 12, 12))
+	if _, err := mapOps.GetServiceIngress(12, 0); err != nil {
+		t.Fatalf("circuit not bound after create: %v", err)
+	}
+	mapOps.FailSidOwnerDeleteForTest(errors.New("injected owner-row delete failure"))
+	t.Cleanup(func() { mapOps.FailSidOwnerDeleteForTest(nil) })
+
+	resp, err := s.SidFunctionDelete(context.Background(),
+		connect.NewRequest(&v1.SidFunctionDeleteRequest{TriggerPrefixes: []string{prefix}}))
+	if err != nil {
+		t.Fatalf("SidFunctionDelete: %v", err)
+	}
+	if len(resp.Msg.Errors) != 1 {
+		t.Fatalf("delete errors %v, want the owner-row failure", resp.Msg.Errors)
+	}
+	if e, err := mapOps.GetSidFunction(prefix); err == nil {
+		t.Fatalf("SID still installed: %+v", e)
+	}
+	if _, err := mapOps.GetServiceIngress(12, 0); err == nil {
+		t.Errorf("the removed SID's circuit is still bound")
 	}
 }
