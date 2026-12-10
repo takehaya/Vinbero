@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -172,30 +173,51 @@ func TestSupersededPublicationKeepsTheSuccessorsRefusal(t *testing.T) {
 	}
 }
 
-// A successful unregister drops the name's record: a later registration
-// of the name starts without the refusal, and the manager keeps nothing
-// for a name it no longer has.
+// A successful unregister drops the name's record, whether the plugin is
+// running or held unrestored after a failed prune: a later registration of
+// the name starts without the refusal, and the manager keeps nothing for a
+// name it no longer has.
 func TestUnregisterDropsTheRefusalRecord(t *testing.T) {
-	m, src, _, p, _ := resyncManager(t, BackendNative, time.Hour)
-	src.emit("custom-behavior", resyncRoutes(t, 1)[0])
-	waitDelivered(t, m, "custom-behavior")
-	p.ops.mu.Lock()
-	p.ops.refuseGroupsLocked("apply commit: before the unregister")
-	p.ops.mu.Unlock()
-	if err := m.Unregister(context.Background(), "custom-behavior"); err != nil {
-		t.Fatal(err)
-	}
-	m.mu.Lock()
-	_, kept := m.refusals["custom-behavior"]
-	m.mu.Unlock()
-	if kept {
-		t.Fatal("the manager kept the record of an unregistered name")
-	}
-	if err := m.Register(context.Background(), p.reg); err != nil {
-		t.Fatal(err)
-	}
-	waitDelivered(t, m, "custom-behavior")
-	if st, _ := m.StatsFor("custom-behavior"); st.OutputFailure != "" {
-		t.Fatalf("a new registration of the name: %q", st.OutputFailure)
+	for _, unrestored := range []bool{false, true} {
+		name := "running"
+		if unrestored {
+			name = "unrestored after a failed prune"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			m, src, _, p, _ := resyncManager(t, BackendNative, time.Hour)
+			src.emit("custom-behavior", resyncRoutes(t, 1)[0])
+			waitDelivered(t, m, "custom-behavior")
+			p.ops.mu.Lock()
+			p.ops.refuseGroupsLocked("apply commit: before the unregister")
+			p.ops.mu.Unlock()
+			if unrestored {
+				if err := m.failPrune(ctx, p.reg, p, 0, errors.New("injected prune failure")); err == nil {
+					t.Fatal("failPrune reported no error")
+				}
+				m.unrestoredMu.Lock()
+				_, held := m.unrestored["custom-behavior"]
+				m.unrestoredMu.Unlock()
+				if !held {
+					t.Fatal("the plugin is not held unrestored; the test proves nothing")
+				}
+			}
+			if err := m.Unregister(ctx, "custom-behavior"); err != nil {
+				t.Fatal(err)
+			}
+			m.mu.Lock()
+			_, kept := m.refusals["custom-behavior"]
+			m.mu.Unlock()
+			if kept {
+				t.Fatal("the manager kept the record of an unregistered name")
+			}
+			if err := m.Register(ctx, p.reg); err != nil {
+				t.Fatal(err)
+			}
+			waitDelivered(t, m, "custom-behavior")
+			if st, _ := m.StatsFor("custom-behavior"); st.OutputFailure != "" {
+				t.Fatalf("a new registration of the name: %q", st.OutputFailure)
+			}
+		})
 	}
 }

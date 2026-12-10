@@ -71,6 +71,15 @@ func (r *groupRefusal) state() (reason string, stopped bool) {
 	return r.reason, r.stopped
 }
 
+// dropRefusal forgets name's record after a successful unregister,
+// running or unrestored: the name's outputs are gone, so is what it
+// showed about them.
+func (m *Manager) dropRefusal(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.refusals, name)
+}
+
 // shareRefusalLocked gives an instance of name, not yet visible, the
 // name's refusal record. A refusal the instance recorded on its own before
 // (while it was being built) is kept. The caller holds m.mu.

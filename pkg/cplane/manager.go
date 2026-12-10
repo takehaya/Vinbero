@@ -1369,7 +1369,11 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	delete(m.plugins, name)
 	m.mu.Unlock()
 	if !ok {
-		return m.unregisterUnrestored(name)
+		if err := m.unregisterUnrestored(name); err != nil {
+			return err
+		}
+		m.dropRefusal(name)
+		return nil
 	}
 
 	// Order matters. Delivery stops first so nothing new is declared, then
@@ -1412,10 +1416,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: remove plugin %q from store: %w", name, err)
 	}
-	// The name's outputs are gone, so is what it showed about them.
-	m.mu.Lock()
-	delete(m.refusals, name)
-	m.mu.Unlock()
+	m.dropRefusal(name)
 
 	if ds, ok := m.source.(delegationSource); ok {
 		ds.SetDelegation(name, nil)
