@@ -69,9 +69,7 @@ func (l *LocalSIDSet) adoptPinned(owner bpf.OwnerTag, got AllocatedSID, want Loc
 	adopted.Structure = st
 	adopted.auxIndex = auxIndex
 	adopted.stranded, adopted.recoverOwnerless, adopted.fromInventory = false, false, false
-	l.mu.Lock()
-	l.live[owner][got.Name] = adopted
-	l.mu.Unlock()
+	l.setInstalled(owner, adopted)
 	l.logger.Info("kept the dispatch entry an earlier run installed for a local SID",
 		zap.String("owner", string(owner)), zap.String("name", want.Name), zap.String("sid", sid.String()))
 	_ = l.changed(adopted.decapVRF, nil)

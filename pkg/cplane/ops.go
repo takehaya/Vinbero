@@ -838,6 +838,7 @@ func (p *PluginOps) applyTransaction(txn *applyTxn) error {
 		}
 		p.mu.Unlock()
 		if err == nil {
+			p.markRoutesReplayed()
 			p.markApplied(txn)
 		}
 		return err
@@ -893,6 +894,7 @@ func (p *PluginOps) applyTransaction(txn *applyTxn) error {
 			zap.Int("created", res.Created),
 			zap.Int("updated", res.Updated),
 			zap.Int("withdrawn", res.Pruned))
+		p.markRoutesReplayed()
 		p.markApplied(txn)
 		return nil
 	}
@@ -1419,22 +1421,36 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 	if p.localSIDs == nil {
 		return 0, false, nil
 	}
+	allowed := func(s LocalSID) bool { return p.caps.Has(wasm.CapLocalSID) && p.guard.checkLocalSID(s) == nil }
 	held := p.localSIDs.LiveSIDs(p.owner)
 	keep := make([]LocalSID, 0, len(held))
 	for _, s := range held {
-		if p.caps.Has(wasm.CapLocalSID) && p.guard.checkLocalSID(s) == nil {
+		if allowed(s) {
 			keep = append(keep, s)
 		}
 	}
-	if len(keep) == len(held) {
+	// A draining SID out of scope goes too, with the routes naming it,
+	// whether or not any current SID does.
+	drop := make(map[netip.Addr]struct{})
+	for sid, s := range p.localSIDs.drainingDeclarations(p.owner) {
+		if !allowed(s) {
+			drop[sid] = struct{}{}
+		}
+	}
+	if len(keep) == len(held) && len(drop) == 0 {
 		return 0, false, nil
 	}
-	removed, err := p.withdrawSIDReferencesLocked(ctx, keep)
+	removed, err := p.withdrawSIDReferencesExceptLocked(ctx, keep, drop)
 	if err != nil {
 		return removed, true, err
 	}
 	res, err := p.localSIDs.PruneExcept(p.owner, keep)
-	return removed + res.Pruned, false, err
+	removed += res.Pruned
+	if err != nil {
+		return removed, false, err
+	}
+	drained, err := p.localSIDs.pruneDraining(p.owner, drop)
+	return removed + drained, false, err
 }
 
 // PruneOutOfScope removes state this owner's capabilities or scope no longer
@@ -1492,6 +1508,13 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 // entry changes. It applies to live commits, publication retries and authorization
 // pruning. A failed withdrawal leaves every SID intact. Called with applyMu held.
 func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID) (int, error) {
+	return p.withdrawSIDReferencesExceptLocked(ctx, desired, nil)
+}
+
+// withdrawSIDReferencesExceptLocked is withdrawSIDReferencesLocked that also
+// withdraws the routes naming the draining SIDs in drop, which are about to
+// be removed. Called with applyMu held.
+func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}) (int, error) {
 	if _, _, err := p.localSIDs.prepareDesired(p.owner, desired, p.quotas.MaxLocalSIDs); err != nil {
 		return 0, err
 	}
@@ -1499,6 +1522,9 @@ func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []L
 		return 0, nil
 	}
 	addresses := p.localSIDs.unchangedAddresses(p.owner, desired)
+	for sid := range drop {
+		delete(addresses, sid)
+	}
 	routes := p.advertise.LiveRoutes(p.owner)
 	keep := make([]AdvertisedRoute, 0, len(routes))
 	for _, route := range routes {

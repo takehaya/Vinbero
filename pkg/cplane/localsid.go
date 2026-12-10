@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"sort"
 	"sync"
+	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -116,6 +117,13 @@ type AllocatedSID struct {
 	// the pinned maps are shown to hold exactly what installing it would
 	// write (adoptPinned).
 	fromInventory bool
+	// generation tells apart the SIDs one name has held across handovers
+	// (localsid_drain.go); it picks the reservation key.
+	generation uint32
+	// drain is the lifecycle of a SID replaced by a newer generation of its
+	// name (held in LocalSIDSet.draining; localsid_drain_phase.go); zero for
+	// a current SID.
+	drain drainState
 }
 
 // dispatchPrefix returns the LPM trigger prefix installed in sid_function_map.
@@ -180,8 +188,19 @@ type LocalSIDSet struct {
 	grantLease *sync.Mutex
 
 	mu sync.Mutex
-	// live maps owner -> name -> what was allocated for it.
+	// live maps owner -> name -> what was allocated for it: the current SID
+	// of each declared name.
 	live map[bpf.OwnerTag]map[string]AllocatedSID
+	// draining holds, per owner, the SIDs replaced by a newer generation of
+	// their name that still serve the routes naming them. Only a tracker with
+	// an inventory hands over, so it is empty without one.
+	draining map[bpf.OwnerTag][]AllocatedSID
+	// awaitReplay holds the owners loaded from the inventory whose routes
+	// have not been applied in this run (MarkRoutesReplayed): until then an
+	// empty route set does not show that peers stopped using a drain.
+	awaitReplay map[bpf.OwnerTag]bool
+	// now is the clock drain deadlines are set by. Never nil.
+	now func() time.Time
 	// swept records the owners whose leftovers from a previous daemon run
 	// have already been cleared.
 	swept map[bpf.OwnerTag]bool
@@ -204,13 +223,16 @@ type LocalSIDSet struct {
 // refused rather than installed as a SID the data plane would drop on.
 func NewLocalSIDSet(alloc SIDAllocator, sids SIDFunctionOps, grants EndtVRFGrantOps, resolveVRF func(string) (DecapVRF, error)) *LocalSIDSet {
 	return &LocalSIDSet{
-		alloc:      alloc,
-		sids:       sids,
-		grants:     grants,
-		resolveVRF: resolveVRF,
-		live:       make(map[bpf.OwnerTag]map[string]AllocatedSID),
-		swept:      make(map[bpf.OwnerTag]bool),
-		logger:     zap.NewNop(),
+		alloc:       alloc,
+		sids:        sids,
+		grants:      grants,
+		resolveVRF:  resolveVRF,
+		live:        make(map[bpf.OwnerTag]map[string]AllocatedSID),
+		draining:    make(map[bpf.OwnerTag][]AllocatedSID),
+		awaitReplay: make(map[bpf.OwnerTag]bool),
+		now:         time.Now,
+		swept:       make(map[bpf.OwnerTag]bool),
+		logger:      zap.NewNop(),
 	}
 }
 
@@ -239,6 +261,9 @@ func (l *LocalSIDSet) prepareDesired(owner bpf.OwnerTag, desired []LocalSID, quo
 
 	if cap, bounded := limitOf(quota); bounded && len(names) > cap {
 		return nil, nil, &QuotaError{What: "local SIDs", Declared: len(names), Quota: cap}
+	}
+	if err := l.checkDrainQuota(owner, desired, quota); err != nil {
+		return nil, nil, err
 	}
 	if err := l.checkDecapVRFKept(owner, desired); err != nil {
 		return nil, nil, err
@@ -534,9 +559,17 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 	for _, got := range l.live[owner] {
 		held[got.dispatchPrefix()] = struct{}{}
 	}
+	for _, got := range l.draining[owner] {
+		held[got.dispatchPrefix()] = struct{}{}
+	}
 	heldAddrs := make(map[netip.Addr]struct{})
 	for _, byName := range l.live {
 		for _, got := range byName {
+			heldAddrs[got.SID] = struct{}{}
+		}
+	}
+	for _, drains := range l.draining {
+		for _, got := range drains {
 			heldAddrs[got.SID] = struct{}{}
 		}
 	}
@@ -648,6 +681,9 @@ func (l *LocalSIDSet) ReleaseOwner(owner bpf.OwnerTag) error {
 		delete(current, name)
 		l.mu.Unlock()
 	}
+	if err := l.releaseDraining(owner); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	l.mu.Lock()
 	if len(current) == 0 {
 		delete(l.live, owner)
@@ -682,16 +718,35 @@ func (l *LocalSIDSet) LiveSIDs(owner bpf.OwnerTag) []LocalSID {
 	return out
 }
 
-// unchangedAddresses resolves the declarations that will keep their entries.
-// Callers serialize this snapshot with Apply before using it to remove SIDs.
+// unchangedAddresses resolves the addresses whose entries stay in place
+// across applying desired: declarations that keep their entries, SIDs that
+// will be handed over (they keep serving their routes while draining) and
+// SIDs already draining. Callers serialize this snapshot with Apply before
+// using it to remove SIDs.
 func (l *LocalSIDSet) unchangedAddresses(owner bpf.OwnerTag, desired []LocalSID) map[netip.Addr]struct{} {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	addresses := make(map[netip.Addr]struct{}, len(desired))
 	_, inPlace := l.sids.(inPlaceSIDFunctionOps)
+	var moving []AllocatedSID
 	for _, want := range desired {
 		got, ok := l.live[owner][want.Name]
-		if ok && (got.matches(want) || inPlace && got.changesInPlace(want)) {
+		if !ok {
+			continue
+		}
+		if got.matches(want) || inPlace && got.changesInPlace(want) {
+			addresses[got.SID] = struct{}{}
+		} else if l.inventory != nil && got.movesAddress(want) {
+			moving = append(moving, got)
+		}
+	}
+	for _, got := range l.draining[owner] {
+		addresses[got.SID] = struct{}{}
+	}
+	l.mu.Unlock()
+	for _, got := range moving {
+		// A failed read keeps the routes: Apply then refuses the
+		// declaration on the same read rather than replacing the SID.
+		if ok, err := l.handoverCandidate(owner, got); ok || err != nil {
 			addresses[got.SID] = struct{}{}
 		}
 	}
@@ -715,12 +770,19 @@ func (l *LocalSIDSet) OwnsSID(owner bpf.OwnerTag, sid netip.Addr) bool {
 }
 
 // SIDStructure returns the effective SID Structure installed for an owned,
-// non-stranded local SID. ok is false when owner does not hold sid.
+// non-stranded local SID. ok is false when owner does not hold sid. A
+// draining SID is still owned until its deadline: the routes naming it stay
+// valid while the plugin moves them to the SID that replaced it.
 func (l *LocalSIDSet) SIDStructure(owner bpf.OwnerTag, sid netip.Addr) (bgp.SIDStructure, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, got := range l.live[owner] {
 		if got.SID == sid && !got.stranded {
+			return got.Structure, true
+		}
+	}
+	for _, got := range l.draining[owner] {
+		if got.SID == sid && !got.stranded && got.drain.phase.owned() {
 			return got.Structure, true
 		}
 	}
