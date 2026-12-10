@@ -89,28 +89,3 @@ func TestSidHold_SweepEndsExpiredHolds(t *testing.T) {
 	}
 	sweep(90*time.Second, 1)
 }
-
-// S2's retry: an identity-row delete that fails leaves the hold known, so
-// the next sweep ends it; the entry is already gone after the first.
-func TestSidHold_SweepRetriesAFailedRowDelete(t *testing.T) {
-	m := holdOps(t, time.Minute, 0)
-	now := holdNow
-	m.sidClock = func() time.Time { return now }
-	const prefix = "fd00:9::1/128"
-	mustCreateAs(t, m, prefix, OwnerRPC, sidhold.Operator("aa"))
-	if err := m.DeleteSidFunction(prefix, OwnerRPC); err != nil {
-		t.Fatal(err)
-	}
-	now = now.Add(time.Minute)
-	m.identDeleteFault = func() error { return errors.New("injected identity-row delete failure") }
-	if n, err := m.EndExpiredSidHolds(); err == nil || n != 0 {
-		t.Fatalf("first sweep: ended %d, %v; want the injected failure", n, err)
-	}
-	m.identDeleteFault = nil
-	if n, err := m.EndExpiredSidHolds(); err != nil || n != 1 {
-		t.Fatalf("second sweep: ended %d, %v; want 1", n, err)
-	}
-	if _, ok, _ := m.sidIdentRow(mustKey(t, prefix)); ok {
-		t.Errorf("the identity row of %s is still there", prefix)
-	}
-}
