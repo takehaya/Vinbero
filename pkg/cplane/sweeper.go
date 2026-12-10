@@ -76,15 +76,23 @@ func (p *PluginOps) sweepCondemned(all, retry bool) time.Duration {
 	now := time.Now()
 	due, retryDue := t.takeDue(now, all)
 	if len(due) > 0 || retryDue || (retry && t.failing()) {
-		p.applyMu.Lock()
-		for _, c := range due {
-			p.groups.condemn(c.key, c.gen)
-		}
-		err := p.removeCondemnedLocked()
-		t.noteRemoval(now, len(p.groups.condemned), err)
-		p.applyMu.Unlock()
+		p.removeDueCondemned(t, now, due)
 	}
 	return t.nextWake(now)
+}
+
+// removeDueCondemned removes the condemned groups a sweep took, under the
+// apply lock. The lock is released by defer: a teardown that panics here
+// must not leave it held, or the registration's exit, which fences the new
+// generation under it, would wait for ever.
+func (p *PluginOps) removeDueCondemned(t *sourceTracker, now time.Time, due []condemnation) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	for _, c := range due {
+		p.groups.condemn(c.key, c.gen)
+	}
+	err := p.removeCondemnedLocked()
+	t.noteRemoval(now, len(p.groups.condemned), err)
 }
 
 // sweepBeforeFail removes the condemned groups the failing delivery made

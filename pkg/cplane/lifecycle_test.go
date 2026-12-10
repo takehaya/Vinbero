@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -725,6 +726,60 @@ func TestPanicInThePredecessorTeardown(t *testing.T) {
 	case <-old.worker.done:
 	default:
 		t.Fatal("the predecessor's worker still runs")
+	}
+	if got := succ.ops.generation(); got != genDeadRemoved {
+		t.Fatalf("the new generation: state %d", got)
+	}
+	if got := sortedV4(ops); len(got) != 0 {
+		t.Fatalf("entries after the removal: %v", got)
+	}
+}
+
+// A panic inside the predecessor's teardown while it removes a condemned
+// group releases the apply lock as it unwinds, so the registration's exit
+// can finish the teardown and fence the new generation instead of waiting
+// for ever. The group's removal failed first, so the teardown retries it.
+func TestPanicInTheTeardownSweep(t *testing.T) {
+	m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+	r0, _ := twoRoutes(t, m, src, ops, old)
+	ops.failDelete("10.1.9.0/24")
+	src.emit(old.name, vpnWithdraw(t, r0.VPN.Prefix))
+	waitFor(t, "the failed removal of the condemned group", func() bool {
+		return old.ops.groups.sources.failing()
+	})
+	var once sync.Once
+	ops.mu.Lock()
+	ops.beforeDelete = func(prefix string) {
+		buf := make([]byte, 1<<16)
+		if !strings.Contains(string(buf[:runtime.Stack(buf, false)]), "(*Manager).teardown") {
+			return
+		}
+		once.Do(func() {
+			ops.mu.Lock()
+			ops.failDel = ""
+			ops.mu.Unlock()
+			panic("injected panic in the teardown's removal of " + prefix)
+		})
+	}
+	ops.mu.Unlock()
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		_ = m.Register(context.Background(), old.reg)
+	}()
+	select {
+	case r := <-done:
+		if r == nil {
+			t.Fatal("the registration did not panic")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the registration hangs after a panic in the teardown's sweep")
+	}
+	m.mu.Lock()
+	succ := m.plugins[old.name]
+	m.mu.Unlock()
+	if got := old.ops.generation(); got != genRetired {
+		t.Fatalf("the predecessor: state %d, not torn down", got)
 	}
 	if got := succ.ops.generation(); got != genDeadRemoved {
 		t.Fatalf("the new generation: state %d", got)
