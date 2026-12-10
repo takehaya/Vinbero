@@ -4,7 +4,7 @@
 
 ## attach の単位
 
-attach は interface ごとに管理します。1 つの attach は XDP の entry program (`vinbero_main`) と TCX ingress の program (`vinbero_tc_ingress`、BUM 用) の組です。
+attach は interface ごとに管理します。1 つの attach は XDP の entry program (`vinbero_main`) と TCX ingress の program (`vinbero_tc_ingress`、BUM と、decap したパケットの neighbour 解決に使います) の組です。
 
 - XDP を先に attach し、TCX の attach に失敗したら XDP を外して失敗を返します。片方だけ載った interface は残りません
 - mode は XDP の attach mode で、`driver` / `generic` / `offload` のいずれかです。指定しなければ `internal.bpf.device_mode` を使います。`internal.bpf.device_mode` が不正なら、`internal.devices` が空でも起動を拒否します。veth のように native XDP の挙動が kernel に依存する interface は、attach ごとに `generic` を指定できます

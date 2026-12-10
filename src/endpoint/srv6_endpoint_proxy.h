@@ -43,14 +43,12 @@ static __always_inline int svc_fwd_l3_out(
         struct iphdr *iph = (void *)(eth + 1);
         if ((void *)(iph + 1) > data_end)
             return XDP_DROP;
-        int action = srv6_fib_redirect_v4(ctx, iph, eth, ctx->ingress_ifindex);
-        return (action == XDP_PASS) ? XDP_DROP : action;
+        return decap_fib_forward_v4(ctx, eth, iph, ctx->ingress_ifindex);
     }
     struct ipv6hdr *inner_ip6h = (void *)(eth + 1);
     if ((void *)(inner_ip6h + 1) > data_end)
         return XDP_DROP;
-    int action = srv6_fib_redirect(ctx, inner_ip6h, eth, ctx->ingress_ifindex);
-    return (action == XDP_PASS) ? XDP_DROP : action;
+    return decap_fib_forward_v6(ctx, eth, inner_ip6h, ctx->ingress_ifindex);
 }
 
 // End.AS forward, SRH present. Strips the whole SR encapsulation (any SL —

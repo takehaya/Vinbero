@@ -2,7 +2,7 @@
 
 ## 前提条件
 
-- Linux kernel 5.15 以上 (eBPF/XDP 対応)
+- Linux kernel 6.6 以上 (XDP と、TC の program を attach する TCX を使います)
 - Go 1.21 以上
 - Docker (BPF コード生成用)
 - root 権限 (eBPF 操作に必要)

@@ -25,8 +25,7 @@ static __always_inline int nosrh_fib_v4(
 
     eth->h_proto = bpf_htons(ETH_P_IP);
 
-    int action = srv6_fib_redirect_v4(ctx, iph, eth, fib_ifindex);
-    return (action == XDP_PASS) ? XDP_DROP : action;
+    return decap_fib_forward_v4(ctx, eth, iph, fib_ifindex);
 }
 
 static __always_inline int nosrh_fib_v6(
@@ -46,8 +45,7 @@ static __always_inline int nosrh_fib_v6(
 
     eth->h_proto = bpf_htons(ETH_P_IPV6);
 
-    int action = srv6_fib_redirect(ctx, inner_ip6h, eth, fib_ifindex);
-    return (action == XDP_PASS) ? XDP_DROP : action;
+    return decap_fib_forward_v6(ctx, eth, inner_ip6h, fib_ifindex);
 }
 
 // Shared no-SRH tunnel decap: strip the outer IPv6 (no SRH on the wire)
