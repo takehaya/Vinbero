@@ -135,8 +135,8 @@ func (l *LocalSIDSet) nextGeneration(owner bpf.OwnerTag, name string) (uint32, e
 }
 
 // reservationFor is the reservation key and generation a declaration of name
-// allocates under: the current SID's own, or a fresh one.
-func (l *LocalSIDSet) reservationFor(owner bpf.OwnerTag, name string, got AllocatedSID, held bool) (string, uint32, error) {
+// allocates under: the current SID's own, or a fresh one at floor or above.
+func (l *LocalSIDSet) reservationFor(owner bpf.OwnerTag, name string, got AllocatedSID, held bool, floor uint32) (string, uint32, error) {
 	if held {
 		return got.reservation.Key, got.generation, nil
 	}
@@ -144,6 +144,7 @@ func (l *LocalSIDSet) reservationFor(owner bpf.OwnerTag, name string, got Alloca
 	if err != nil {
 		return "", 0, err
 	}
+	generation = max(generation, floor)
 	return generationReservationKey(owner, name, generation), generation, nil
 }
 

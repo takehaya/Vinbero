@@ -495,13 +495,17 @@ func TestHandoverAcrossARestart(t *testing.T) {
 		t.Fatal("not retired after the replay")
 	}
 
-	// Without a replay the stored deadline still ends it.
+	// Without a replay the stored deadline still ends it: at the deadline
+	// it stops being owned, then retires, then goes after the grace.
 	g := newHandoverFixture(t)
 	g.apply([]LocalSID{selfDecl("main", 33, 0)})
 	g.apply([]LocalSID{selfDecl("second", 33, 0)})
 	g.restart()
 	g.apply([]LocalSID{selfDecl("second", 33, 0)})
 	g.clock = g.clock.Add(drainDeadline)
+	if !g.step() || g.set.drainsOf(ownerA)[0].drain.phase != drainExpired {
+		t.Fatal("not expired at the deadline with the owner's routes unknown")
+	}
 	g.step()
 	g.clock = g.clock.Add(drainGrace)
 	g.step()
@@ -876,8 +880,9 @@ func TestHandoverDrainsForAPluginThatIsNotRunning(t *testing.T) {
 	if !m.localSIDs.HoldsDraining(ownerA) {
 		t.Fatal("drained before its deadline without the owner's routes")
 	}
-	m.DrainLocalSIDs(ctx, f.clock.Add(drainDeadline))
-	m.DrainLocalSIDs(ctx, f.clock.Add(drainDeadline+drainGrace))
+	for _, at := range []time.Duration{drainDeadline, drainDeadline + drainInterval, drainDeadline + drainInterval + drainGrace} {
+		m.DrainLocalSIDs(ctx, f.clock.Add(at))
+	}
 	if _, ok := f.maps.entryFor(before.dispatchPrefix()); ok || m.localSIDs.HoldsDraining(ownerA) {
 		t.Fatal("drain of a plugin that is not running outlived its deadline")
 	}
@@ -1057,7 +1062,8 @@ func TestCloseWaitsForADrainIteration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticks <- f.clock.Add(drainDeadline)
+	ticks <- f.clock.Add(drainDeadline) // expires it
+	go func() { ticks <- f.clock.Add(drainDeadline + drainInterval) }()
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):
@@ -1095,8 +1101,12 @@ func TestHandoverUnconfirmedDrainWaits(t *testing.T) {
 	}
 	f.clock = f.clock.Add(drainDeadline)
 	f.step()
+	if d := f.set.drainsOf(ownerA)[0].drain; d.phase != drainExpired {
+		t.Fatalf("an unconfirmed drain is %s at its deadline, want expired", d.phase)
+	}
+	f.step()
 	if d := f.set.drainsOf(ownerA)[0].drain; d.phase != drainQuiet {
-		t.Fatalf("an unconfirmed drain is %s at its deadline, want quiet", d.phase)
+		t.Fatalf("an unconfirmed drain is %s after its deadline, want quiet", d.phase)
 	}
 }
 
@@ -1143,9 +1153,9 @@ func TestHandoverGenerationOutlivesTheDrain(t *testing.T) {
 	}
 }
 
-// A held drain whose name was released settles even when the name has no
-// current record left: here the write recording the settle failed, and the
-// next run's declaration without the name settles it.
+// A held drain whose name was released settles at the apply that leaves the
+// name out, before anything else in that apply can fail: here across a
+// restart, with the removal of the name's stranded current SID failing.
 func TestHandoverHeldNameReleasedAcrossARestart(t *testing.T) {
 	f := newHandoverFixture(t)
 	f.apply([]LocalSID{decapSelf("main", 33)})
@@ -1154,21 +1164,16 @@ func TestHandoverHeldNameReleasedAcrossARestart(t *testing.T) {
 	if _, err := f.tryApply(decapSelf("second", 33)); !errors.Is(err, errInstallEntryStranded) {
 		t.Fatalf("stranded install: %v", err)
 	}
-	f.grants.putErr, f.maps.delFailOn = nil, ""
-	f.store.sids.write = scriptedInventoryWrites("ok", "fail")
-	if _, err := f.tryApply(); err != nil {
-		t.Fatal(err)
-	}
-	f.store.sids.write = writeFileAtomic
-	if inv := f.records(); len(inv.Records) != 1 || inv.Records[0].DrainPhase != "held" {
-		t.Fatalf("inventory %+v, want the drain still held on disk", inv)
-	}
+	f.grants.putErr = nil
 	f.restart()
-	if _, err := f.tryApply(); err != nil {
-		t.Fatal(err)
+	if _, err := f.tryApply(); err == nil {
+		t.Fatal("the failing removal was hidden")
 	}
 	if d := f.set.drainsOf(ownerA)[0].drain; d.phase != drainDraining || !d.deadline.Equal(f.clock.Add(drainDeadline)) {
 		t.Fatalf("drain %+v, want draining once its released name was seen", d)
+	}
+	if r := f.records().Records[0]; r.DrainPhase != "draining" {
+		t.Fatalf("drain record %+v, want draining", r)
 	}
 }
 
@@ -1210,11 +1215,16 @@ func TestDrainWithoutRoutesWaitsForTheDeadline(t *testing.T) {
 	if d := f.set.drainsOf(ownerA)[0].drain; d.phase != drainDraining {
 		t.Fatalf("drain went %s before its deadline without its plugin's routes", d.phase)
 	}
-	if err := f.set.DrainWithoutRoutes(ownerA, f.clock.Add(drainDeadline)); err != nil {
-		t.Fatal(err)
-	}
-	if d := f.set.drainsOf(ownerA)[0].drain; d.phase != drainQuiet {
-		t.Fatalf("drain is %s at its deadline, want quiet", d.phase)
+	// At the deadline it stops being owned first, so a route the starting
+	// plugin may have applied is re-resolved away by that plugin's own
+	// next step; only a later step retires it.
+	for i, want := range []drainPhase{drainExpired, drainQuiet} {
+		if err := f.set.DrainWithoutRoutes(ownerA, f.clock.Add(drainDeadline+time.Duration(i)*drainInterval)); err != nil {
+			t.Fatal(err)
+		}
+		if d := f.set.drainsOf(ownerA)[0].drain; d.phase != want {
+			t.Fatalf("drain is %s, want %s", d.phase, want)
+		}
 	}
 }
 
@@ -1244,5 +1254,25 @@ func TestRetiredOpsRetryDrainRemoval(t *testing.T) {
 	}
 	if _, ok := f.maps.entryFor(before.dispatchPrefix()); ok {
 		t.Fatal("entry left")
+	}
+}
+
+// Replacing a current SID that no longer serves (its entry gone) with one at
+// another address keeps the name's generations growing, although the old
+// record is removed before the new reservation: no identity repeats.
+func TestHandoverGenerationGrowsThroughAReplacement(t *testing.T) {
+	f := newHandoverFixture(t)
+	f.apply([]LocalSID{selfDecl("main", 33, 0)})
+	second := f.apply([]LocalSID{selfDecl("second", 33, 0)})[0]
+	f.step()
+	f.clock = f.clock.Add(drainGrace)
+	f.step()
+	f.restart()
+	f.maps.mu.Lock()
+	delete(f.maps.entries, second.dispatchPrefix())
+	f.maps.mu.Unlock()
+	third := f.apply([]LocalSID{selfDecl("main", 33, 0)})[0]
+	if third.generation != 2 || f.set.HoldsDraining(ownerA) {
+		t.Fatalf("replacement generation %d (drains %v), want 2 and no handover", third.generation, f.set.HoldsDraining(ownerA))
 	}
 }

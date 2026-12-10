@@ -17,9 +17,9 @@ import "time"
 //	          lasts one hook call, under opMu.
 //	quiet     no route names it and the hook ran without it; removed
 //	          drainGrace after it went quiet.
-//	expired   past its deadline while routes still named it, or named again
-//	          once quiet: no longer owned, so re-resolving the owner's routes
-//	          drops them.
+//	expired   past its deadline while routes still named it or the owner's
+//	          routes were not known, or named again once quiet: no longer
+//	          owned, so re-resolving the owner's routes drops them.
 //	removing  its removal started; retried until done.
 type drainPhase uint8
 
@@ -165,13 +165,16 @@ func (d drainState) tick(ev drainEvent) (drainState, drainAction) {
 	switch d.phase {
 	case drainDraining:
 		past := !ev.now.Before(d.deadline)
-		if ev.named {
+		if ev.named || (past && !ev.replayed) {
+			// Named at the deadline, or at the deadline with the owner's
+			// routes unknown: it stops being owned first, so whatever still
+			// names it is re-resolved away before it can retire.
 			if past {
 				return drainState{phase: drainExpired, deadline: d.deadline}, actReresolve
 			}
 			return d, actNone
 		}
-		if !ev.replayed && !past {
+		if !ev.replayed {
 			return d, actNone
 		}
 		return d.retire(ev)

@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -117,7 +118,15 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	l.mu.Lock()
 	got, held := l.live[owner][name]
 	l.mu.Unlock()
+	// floor is the lowest generation a new reservation may take: past the
+	// current SID's even when moveAddress removes its record first, so a
+	// name's generations only grow while it has a record.
+	var floor uint32
 	if held && got.movesAddress(want) {
+		if got.generation == math.MaxUint32 {
+			return AllocatedSID{}, false, fmt.Errorf("local sid %q: no generation left to move to", name)
+		}
+		floor = got.generation + 1
 		installed, done, kept, err := l.moveAddress(owner, got, want)
 		if err != nil || done {
 			return installed, done, err
@@ -127,7 +136,7 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	if l.persistentAlloc == nil {
 		return AllocatedSID{}, false, fmt.Errorf("local SID inventory requires a persistent allocator")
 	}
-	key, generation, err := l.reservationFor(owner, name, got, held)
+	key, generation, err := l.reservationFor(owner, name, got, held, floor)
 	if err != nil {
 		return AllocatedSID{}, false, err
 	}
@@ -232,6 +241,10 @@ func (l *LocalSIDSet) clearForInstall(owner bpf.OwnerTag, got AllocatedSID, held
 
 func (l *LocalSIDSet) applyPersistent(owner bpf.OwnerTag, byName map[string]LocalSID, names []string) ([]AllocatedSID, ApplyResult, error) {
 	var res ApplyResult
+	// A drain held for a name no longer declared may go, whether or not the
+	// name still has a current record (a restart after its removal), and
+	// whatever fails later in this apply.
+	l.settleUndeclared(owner, byName)
 	if err := l.adoptRestoredDrains(owner); err != nil {
 		return nil, res, err
 	}
@@ -250,9 +263,6 @@ func (l *LocalSIDSet) applyPersistent(owner bpf.OwnerTag, byName map[string]Loca
 		}
 		res.Pruned++
 	}
-	// A drain held for a name no longer declared may go, whether or not the
-	// name still had a current record (a restart after its removal).
-	l.settleUndeclared(owner, byName)
 	sort.Strings(names)
 	out := make([]AllocatedSID, 0, len(names))
 	for _, name := range names {
