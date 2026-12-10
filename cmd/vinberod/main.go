@@ -622,6 +622,10 @@ func run(cliCtx *cli.Context) error {
 	}
 	vrfBgpMgr := vrfbgp.NewManager()
 	vrfBgpMgr.VRF().SetLogger(lg)
+	// An AC whose interface still has the ifindex and the (primary) name
+	// the last reconcile found is not asked for again over netlink on
+	// every AC change (vrf.IfindexNamed). One named by an altname is.
+	vrfBgpMgr.VRF().CacheResolved(vrf.IfindexNamed)
 	vrfBgpMgr.VRF().SetTablesClosed(vin.FibLookupTBID())
 	vrfBgpMgr.VRF().SetTablesHeldOpen(vin.GetResourceManager().TablesHeldOpen)
 	bindingVRFs := make([]string, 0, len(cfg.BGP.VrfBindings))

@@ -168,6 +168,13 @@ type Manager struct {
 	// about, so a stale AC is reported once rather than on every reconcile.
 	goneMu  sync.Mutex
 	goneACs map[runtimeACKey]struct{}
+	// resolved is the interface name -> ifindex mapping of the last
+	// reconcile, and confirm the check that lets the next reuse an entry
+	// (CacheResolved; nil asks the resolver every time). Guarded by
+	// resolvedMu.
+	resolvedMu sync.Mutex
+	resolved   map[string]uint32
+	confirm    func(ifindex uint32, name string) bool
 	// tablesOpen: the managed VRF tables have no unreachable default
 	// (SetTablesClosed(false)).
 	tablesOpen bool
@@ -1293,8 +1300,8 @@ type acSnapshot struct {
 
 // reconcileSnapshot copies the VRFs (in name order), their ACs, and the
 // policy under the read lock, so Reconcile resolves interface names without
-// it. resolve is net.InterfaceByName in production — a netlink/sysfs call
-// that can block — and holding the lock across it would stall AddAC /
+// it. resolve is ResolveByName in production — a netlink request that can
+// block — and holding the lock across it would stall AddAC /
 // RemoveAC / SetPolicy writers. Name order makes a duplicate-key error name
 // the same pair every time (map iteration order is otherwise random).
 func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
@@ -1327,10 +1334,12 @@ func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
 func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error)) (map[bpf.IngressACKey]uint32, []runtimeACKey, error) {
 	mapping := make(map[bpf.IngressACKey]uint32)
 	var gone []runtimeACKey
+	prev, confirm := m.lastResolved()
+	r := &acResolver{resolve: resolve, prev: prev, confirm: confirm, next: map[string]uint32{}}
 	for _, s := range snaps {
 		for _, ac := range s.acs {
 			key := runtimeACKey{s.name, ac}
-			idx, err := resolve(ac.Interface)
+			idx, err := r.ifindex(ac.Interface)
 			if errors.Is(err, ErrInterfaceGone) && s.runtime[ac] {
 				if s.withIf[ac] {
 					gone = append(gone, key)
@@ -1356,6 +1365,7 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 			mapping[mk] = s.id
 		}
 	}
+	m.setResolved(r.next)
 	return mapping, gone, nil
 }
 
@@ -1398,7 +1408,58 @@ func (m *Manager) noteGone(key runtimeACKey, gone bool) bool {
 	return gone && !known
 }
 
-// ResolveByName is the production interface-name resolver (net.InterfaceByName).
+// CacheResolved lets a reconcile reuse the ifindex the previous one found
+// for an AC's interface, once confirm says that ifindex is named so now
+// (IfindexNamed in production). Without it every reconcile asks the
+// resolver for every AC.
+func (m *Manager) CacheResolved(confirm func(ifindex uint32, name string) bool) {
+	m.resolvedMu.Lock()
+	defer m.resolvedMu.Unlock()
+	m.confirm = confirm
+}
+
+// lastResolved is the previous reconcile's mapping and the check, nil
+// without CacheResolved.
+func (m *Manager) lastResolved() (map[string]uint32, func(uint32, string) bool) {
+	m.resolvedMu.Lock()
+	defer m.resolvedMu.Unlock()
+	return m.resolved, m.confirm
+}
+
+func (m *Manager) setResolved(next map[string]uint32) {
+	m.resolvedMu.Lock()
+	defer m.resolvedMu.Unlock()
+	if m.confirm != nil {
+		m.resolved = next
+	}
+}
+
+// acResolver resolves the ACs of one reconcile: a name the previous one
+// mapped keeps its ifindex when confirm says the interface is still named
+// so, which costs no rtnl_lock; any other name goes to resolve. Names are
+// unique in a namespace, so a confirmed ifindex is what resolve would
+// return now.
+type acResolver struct {
+	resolve func(string) (uint32, error)
+	prev    map[string]uint32
+	confirm func(uint32, string) bool
+	next    map[string]uint32
+}
+
+func (r *acResolver) ifindex(name string) (uint32, error) {
+	if idx, ok := r.prev[name]; ok && r.confirm != nil && r.confirm(idx, name) {
+		r.next[name] = idx
+		return idx, nil
+	}
+	idx, err := r.resolve(name)
+	if err == nil {
+		r.next[name] = idx
+	}
+	return idx, err
+}
+
+// ResolveByName is the production interface-name resolver: an RTM_GETLINK
+// request by name, which the kernel answers under rtnl_lock.
 func ResolveByName(name string) (uint32, error) {
 	l, err := netlink.LinkByName(name)
 	if errors.As(err, &netlink.LinkNotFoundError{}) {
