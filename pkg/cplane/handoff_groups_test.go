@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
@@ -95,28 +96,62 @@ func TestHandoffFlushesUnlessHealthy(t *testing.T) {
 	}
 }
 
-// A group apply that fails partway can leave an entry it wrote that no
-// group records. A successor that takes the groups over removes it at the
-// handover: its epoch would not, since it removes only recorded groups.
-func TestUngroupedHeadendsAreRemovedAtTheHandoff(t *testing.T) {
-	t.Run("a partly failed apply leaves one", func(t *testing.T) {
+// A group apply that fails partway keeps what it already wrote, while the
+// store keeps the group as it was: an entry no group records, or a recorded
+// entry holding another value. A successor that takes the groups over makes
+// the headends what the groups record at the handover: its epoch would
+// remove only recorded groups, and it may apply nothing at all.
+func TestInheritedGroupsAreMatchedAtTheHandoff(t *testing.T) {
+	failPartway := func(t *testing.T, p *PluginOps, f *serviceFake, g *v1.PluginGroupReplace) {
+		t.Helper()
+		f.mu.Lock()
+		f.failOn = "10.0.0.2/32"
+		f.mu.Unlock()
+		putGroupsKept(t, p, g)
+		f.mu.Lock()
+		f.failOn = ""
+		f.mu.Unlock()
+	}
+	t.Run("an entry no group records", func(t *testing.T) {
 		p, f := compositionOps(t)
 		if err := putGroups(p, grp("b", [2]byte{3, 3})); err != nil {
 			t.Fatal(err)
 		}
-		f.mu.Lock()
-		f.failOn = "10.0.0.2/32"
-		f.mu.Unlock()
-		putGroupsKept(t, p, grp("a", [2]byte{1, 1}, [2]byte{2, 2}))
+		failPartway(t, p, f, grp("a", [2]byte{1, 1}, [2]byte{2, 2}))
 		wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.3/32/3")
 		if _, recorded := p.groups.groups["a"]; recorded {
 			t.Fatal("setup: the failed group was recorded")
 		}
-		removed, err := p.pruneUngroupedHeadends()
+		removed, err := p.matchInheritedGroups()
 		if err != nil || removed != 1 {
 			t.Fatalf("removed %d, %v", removed, err)
 		}
 		wantOwned(t, p, f, "10.0.0.3/32/3")
+	})
+	t.Run("a recorded entry with another value", func(t *testing.T) {
+		p, f := compositionOps(t)
+		if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
+			t.Fatal(err)
+		}
+		failPartway(t, p, f, grp("a", [2]byte{1, 7}, [2]byte{2, 2}))
+		wantOwned(t, p, f, "10.0.0.1/32/7")
+		if _, err := p.matchInheritedGroups(); err != nil {
+			t.Fatal(err)
+		}
+		wantOwned(t, p, f, "10.0.0.1/32/1")
+	})
+	t.Run("nothing to change", func(t *testing.T) {
+		p, f := compositionOps(t)
+		if err := putGroups(p, grp("a", [2]byte{1, 1}), grp("b", [2]byte{3, 3})); err != nil {
+			t.Fatal(err)
+		}
+		f.takeWrites()
+		if removed, err := p.matchInheritedGroups(); err != nil || removed != 0 {
+			t.Fatalf("removed %d, %v", removed, err)
+		}
+		if writes := f.takeWrites(); len(writes) != 0 {
+			t.Fatalf("a handover of matching groups wrote %v", writes)
+		}
 	})
 	forEachCustomBackend(t, func(t *testing.T, backend string) {
 		m, _, ops, _ := customInputManagerWith(t, backend, customInputPolicy(16, 0), customGroupsConfig)

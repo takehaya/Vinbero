@@ -133,7 +133,10 @@ func (m *Manager) notifyPluginClaimsOffline(name string) {
 // markPluginDead stops a plugin the host gave up restarting. A plugin with
 // an input policy is fenced and its owner's state removed (dead.go); a
 // failed removal is retried by its worker's timer, and the plugin shows
-// cleanup pending until then.
+// cleanup pending until then. It runs on the plugin's worker goroutine
+// (instanceFailed from the worker's onFail), where every guest call of the
+// plugin runs, so no call of the dying instance is in flight or can start
+// between the mark and the fence.
 func (m *Manager) markPluginDead(p *plugin) {
 	m.mu.Lock()
 	p.dead = true

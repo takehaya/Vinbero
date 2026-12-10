@@ -960,9 +960,10 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	if preserveInput && old.ops.inputHandoffClean() {
 		// The old instance's groups stay installed, so the new one takes
 		// them over: its first epoch removes those it does not declare.
-		// A headend no group records is removed now, since no epoch would.
+		// What is installed is made what the groups record, since no
+		// epoch would repair a difference a failed apply left.
 		p.ops.inheritGroups(old.ops)
-		removed, err := p.ops.pruneUngroupedHeadends()
+		removed, err := p.ops.matchInheritedGroups()
 		if err == nil {
 			if removed > 0 {
 				m.logger.Info("removed headends no group of the previous instance held",
@@ -970,7 +971,7 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 			}
 			return nil
 		}
-		m.logger.Warn("could not remove the headends no group of the previous instance held; flushing instead",
+		m.logger.Warn("could not make the headends match the groups of the previous instance; flushing instead",
 			zap.String("plugin", reg.Name), zap.Error(err))
 	}
 	if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {

@@ -1377,43 +1377,35 @@ func (p *PluginOps) inputHandoffClean() bool {
 		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0
 }
 
-// pruneUngroupedHeadends removes the headends under the owner that no group
-// records, and reports how many it removed. Every headend a plugin with an
-// input policy installs belongs to a group (the composition's is the group
-// ""), but a group apply that fails partway can leave an entry it wrote
-// without the group being recorded. The instance that failed applies its
-// next declaration in full, which removes it; a successor that takes the
-// groups over may declare nothing, and its epoch removes only the groups
-// recorded. Called by the registration that hands the groups over, before
-// the successor publishes.
-func (p *PluginOps) pruneUngroupedHeadends() (int, error) {
+// matchInheritedGroups makes the headends under the owner exactly what the
+// groups a successor took over record, and reports how many it removed.
+// Every headend a plugin with an input policy installs belongs to a group
+// (the composition's is the group ""), but a group apply that fails partway
+// keeps what it already wrote while the store keeps the group as it was: an
+// entry no group records, or a recorded entry holding another value. The
+// instance that failed applies its next declaration in full, which repairs
+// that; a successor may apply nothing, and its epoch removes only the
+// groups recorded. Called by the registration that hands the groups over,
+// before the successor publishes. Nothing is written when they match.
+func (p *PluginOps) matchInheritedGroups() (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.headend.ForgetApplied(p.owner)
+	want := recordedHeadends(&p.groups)
 	var (
 		removed  int
 		firstErr error
 	)
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		held, err := p.headend.OwnedEntries(p.owner, af)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+		if err == nil && headendsMatch(af, held, want[af]) {
 			continue
 		}
-		keep := make([]HeadendDesired, 0, len(held))
-		for _, e := range held {
-			id, err := headend.Key(af, e)
-			if _, grouped := p.groups.byOutput[headendOutput{af: af, id: id}]; err == nil && grouped {
-				keep = append(keep, e)
-			}
+		if err == nil {
+			var res ApplyResult
+			res, err = p.headend.ApplySet(p.owner, af, desiredHeadends(want[af]), -1)
+			removed += res.Pruned
 		}
-		if len(keep) == len(held) {
-			continue
-		}
-		res, err := p.headend.ApplySet(p.owner, af, keep, -1)
-		removed += res.Pruned
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -1421,6 +1413,40 @@ func (p *PluginOps) pruneUngroupedHeadends() (int, error) {
 	// The successor's first apply still reads the maps in full.
 	p.headend.ForgetApplied(p.owner)
 	return removed, firstErr
+}
+
+// recordedHeadends is every headend the store's groups record, by family.
+func recordedHeadends(s *groupStore) map[AddressFamily]map[headendOutput]bpf.HeadendEntry {
+	out := map[AddressFamily]map[headendOutput]bpf.HeadendEntry{AFv4: {}, AFv6: {}}
+	for _, g := range s.groups {
+		for o, e := range g.headends {
+			out[o.af][o] = e
+		}
+	}
+	return out
+}
+
+// headendsMatch reports whether held is exactly want.
+func headendsMatch(af AddressFamily, held []HeadendDesired, want map[headendOutput]bpf.HeadendEntry) bool {
+	if len(held) != len(want) {
+		return false
+	}
+	for _, e := range held {
+		id, err := headend.Key(af, e)
+		w, ok := want[headendOutput{af: af, id: id}]
+		if err != nil || !ok || e.Entry == nil || *e.Entry != w {
+			return false
+		}
+	}
+	return true
+}
+
+func desiredHeadends(set map[headendOutput]bpf.HeadendEntry) []HeadendDesired {
+	out := make([]HeadendDesired, 0, len(set))
+	for o, e := range set {
+		out = append(out, o.desired(&e))
+	}
+	return out
 }
 
 // retire fences saved callbacks and transactions before the owner is handed off.

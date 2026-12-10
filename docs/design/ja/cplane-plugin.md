@@ -516,10 +516,11 @@ group など) は普段どおり適用し、入力を失ったときは普段ど
 すべて受け取ってその replay を公開するまで残します。replay をやめた状態は
 引き継ぎません。次の直しは、新しい instance の登録の replay が担うためです。
 適用していない宣言は捨て、新しい instance の replay が宣言し直します。
-適用が途中で失敗した group は、map に書き込めた entry が残っても group の
-記録には載りません。新しい instance が述べた時点で消えるのは記録にある group
-だけなので、どの group の記録にも無い headend は引き継ぎの時点で host が消します。
-消せなければ引き継がずに flush します。
+適用が途中で失敗した group では、map に書き込めた entry が group の記録と
+食い違うことがあります。新しい instance が述べた時点で消えるのは記録にある
+group だけなので、引き継ぎの時点で host が owner の headend を記録どおりに
+揃えます。どの group の記録にも無い entry は消し、記録と値の違う entry は
+記録の値に戻します。揃えられなければ引き継がずに flush します。
 入力を失うと、composition と同じく host が owner の headend を全部消し、
 group の記録も捨てます。owner の出力を消す flush (登録の解除、scope の縮小)
 は、まだ適用していない宣言も捨てます。flush が成功すると、述べていない状態と
