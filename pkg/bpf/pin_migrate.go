@@ -46,7 +46,9 @@ func MigrateReadOnlyPins(cfg *config.Config) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fail to load bpf spec: %w", err)
 	}
-	overrideMapCapacities(spec, cfg)
+	if err := overrideMapCapacities(spec, cfg); err != nil {
+		return nil, err
+	}
 	return migrateReadOnlyPins(spec, PinPath(cfg))
 }
 
