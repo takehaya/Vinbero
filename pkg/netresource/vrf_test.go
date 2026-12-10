@@ -3,6 +3,7 @@ package netresource
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -83,6 +84,36 @@ func TestEnsureL3mdevRule(t *testing.T) {
 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
 		if prefs, _ := l3mdevRulePrefs(family); len(prefs) != 1 {
 			t.Errorf("family %d: l3mdev rules at %v, want one", family, prefs)
+		}
+	}
+}
+
+// DeleteVrf leaves the l3mdev rule, even one the daemon added for the VRF:
+// the daemon removes no ip rule.
+func TestDeleteVrfLeavesTheL3mdevRule(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	// The kernel adds its own rule with the first VRF device; take it out,
+	// so the rule that stays is the one the daemon adds.
+	if _, err := m.CreateVrf("vrfpre0", 50, nil, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, fam := range []string{"-4", "-6"} {
+		if out, err := exec.Command("ip", fam, "rule", "del", "pref", "1000", "l3mdev").CombinedOutput(); err != nil {
+			t.Fatalf("ip %s rule del: %v: %s", fam, err, out)
+		}
+	}
+	if _, err := m.CreateVrf("vrfdel0", 100, nil, l3mdevOn(), true); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"vrfdel0", "vrfpre0"} {
+		if err := m.DeleteVrf(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		if prefs, _ := l3mdevRulePrefs(family); len(prefs) != 1 || prefs[0] != 1000 {
+			t.Errorf("family %d: l3mdev rules at %v after the deletes, want the one at 1000", family, prefs)
 		}
 	}
 }

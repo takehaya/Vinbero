@@ -152,6 +152,9 @@ func TestBoot_AddsTheMissingL3mdevRuleForAVRFWithACs(t *testing.T) {
 	if reason := added[0].ContextMap()["reason"]; !strings.Contains(reason.(string), "tenant") {
 		t.Errorf("the log gives the reason %q, want it to name the VRF", reason)
 	}
+	if msg := added[0].Message; !strings.Contains(msg, "enable_l3mdev_rule: false") {
+		t.Errorf("the log %q does not name the opt-out", msg)
+	}
 }
 
 // An l3mdev rule anywhere counts: the daemon adds none, and moves nothing.
