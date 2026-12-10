@@ -745,6 +745,8 @@ scope の縮小は plugin の desired-set 宣言だけでは直りません。�
 おり、狭い scope で restore した plugin はそれを 1 つも触れないためです。
 headend はまだ許される部分集合を desired set として apply します。local SID は
 削除する名前だけを選び、残す SID の再作成を伴わずに prune します。
+残す SID の数が `max_local_sids` を超えていても、持っている数より減るので、quota は
+この prune を拒否しません。
 
 capability を削除した場合も、scope が変わらなくても host がその種類の状態を
 撤去します。権限を失った plugin は空集合の宣言もできないためです。

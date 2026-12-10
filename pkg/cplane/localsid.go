@@ -237,13 +237,27 @@ func (l *LocalSIDSet) prepareDesired(owner bpf.OwnerTag, desired []LocalSID, quo
 		names = append(names, s.Name)
 	}
 
-	if cap, bounded := limitOf(quota); bounded && len(names) > cap {
-		return nil, nil, &QuotaError{What: "local SIDs", Declared: len(names), Quota: cap}
+	if err := l.checkLocalSIDQuota(owner, len(names), quota); err != nil {
+		return nil, nil, err
 	}
 	if err := l.checkDecapVRFKept(owner, desired); err != nil {
 		return nil, nil, err
 	}
 	return byName, names, nil
+}
+
+// checkLocalSIDQuota refuses a declaration that would leave owner holding more
+// local SIDs than both the quota and what it holds now. Only growth is
+// refused: after the quota is lowered, a plugin above it may go on declaring
+// the same number of SIDs or fewer, which is what lets it, and authorization
+// pruning, shrink toward the quota. A reconcile releases dropped names before
+// it allocates new ones, so the count never goes above the larger of the two.
+func (l *LocalSIDSet) checkLocalSIDQuota(owner bpf.OwnerTag, declared, quota int) error {
+	limit, bounded := limitOf(quota)
+	if !bounded || declared <= limit || declared <= l.LiveCount(owner) {
+		return nil
+	}
+	return &QuotaError{What: "local SIDs", Declared: declared, Quota: limit}
 }
 
 // checkDecapVRFKept refuses a declaration that keeps a SID's name but changes
