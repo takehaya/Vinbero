@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"errors"
 	"net"
 	"testing"
 )
@@ -82,4 +83,52 @@ func TestXDPHeldAddressDrops(t *testing.T) {
 			t.Errorf("got %d, want XDP_DROP", ret)
 		}
 	})
+
+	// The REPLACE re-dispatch onto a held address drops: the step at the
+	// first entry runs (one hop), none at the held one. (It failed closed on
+	// the empty slot 0 before as well; the check makes that explicit.)
+	t.Run("a REPLACE step onto a held address", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndReplace, 0, [16]byte{}, 4)
+		h.putHeld("fd00:aabb:ccdd:3333:4444::/80")
+		segs := []net.IP{mkContainer32(0x510500aa, 0x33334444, 0, 0)}
+		pkt, err := buildSRv6Packet(src, replDA(0x11112222, 2), segs, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ret, out := h.run(pkt)
+		if ret != XDP_DROP {
+			t.Errorf("got %d, want XDP_DROP", ret)
+		}
+		if hl := outPktHopLimit(t, out); hl != 63 {
+			t.Errorf("hop limit = %d, want 63 (no step at the held address)", hl)
+		}
+	})
+
+	// Only the marker is held: a live action-0 SID that is not the marker
+	// (the API accepts action 0) is served as before, by no endpoint
+	// program, so the packet passes on.
+	t.Run("an action-0 SID that is not the marker passes as before", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		if err := h.mapOps.CreateSidFunction(held+"/128", &SidFunctionEntry{}, nil, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+		pkt, err := buildSRv6Packet(src, net.ParseIP(held), []net.IP{net.ParseIP("fd00:1:100::9"), net.ParseIP(held)}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ret, _ := h.run(pkt); ret != XDP_PASS {
+			t.Errorf("got %d, want XDP_PASS", ret)
+		}
+	})
+}
+
+// No install may store the held marker's value: it would be a held address
+// with no hold behind it.
+func TestCreateSidFunctionRefusesTheHeldMarker(t *testing.T) {
+	h := newXDPTestHelper(t)
+	marker := heldSidEntry
+	if err := h.mapOps.CreateSidFunction("fd00:1:100::7/128", &marker, nil, OwnerRPC); !errors.Is(err, ErrHeldMarkerEntry) {
+		t.Fatalf("CreateSidFunction(the marker) = %v, want ErrHeldMarkerEntry", err)
+	}
 }

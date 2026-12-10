@@ -205,7 +205,7 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
             bpf_map_lookup_elem(&sid_function_map, &key);
         if (!next)
             return 1;
-        if (next->action == SRV6_LOCAL_ACTION_UNSPECIFIED)
+        if (sid_entry_is_held(next))
             return -1; // a held SID address: drop, never the kernel
         if (next->action != entry->action ||
             next->aux_index != entry->aux_index) {

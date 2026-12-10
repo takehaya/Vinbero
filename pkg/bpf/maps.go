@@ -1354,6 +1354,9 @@ func (m *MapOperations) CreateSidFunctionAs(triggerPrefix string, entry *SidFunc
 }
 
 func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag, id sidhold.Identity) error {
+	if aux == nil && *entry == heldSidEntry {
+		return ErrHeldMarkerEntry
+	}
 	key, err := buildLpmKeyV6(triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)

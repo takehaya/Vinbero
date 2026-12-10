@@ -50,6 +50,10 @@ var ErrSIDHeld = errors.New("SID address held")
 // ErrBadSIDIdentity refuses an identity that is not printable ASCII.
 var ErrBadSIDIdentity = errors.New("SID identity is not printable ASCII")
 
+// ErrHeldMarkerEntry refuses an install of the held marker's value
+// (action 0, flavor 0xFF, no aux): the data plane drops it as a held address.
+var ErrHeldMarkerEntry = errors.New("action 0 with flavor 0xFF and no aux is reserved for a held SID address")
+
 // ErrSIDNotHeld: the released prefix is not a held key.
 var ErrSIDNotHeld = errors.New("SID address not held")
 

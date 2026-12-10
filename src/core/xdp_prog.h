@@ -356,6 +356,14 @@ struct sid_function_entry {
     __u16 aux_index;              // Index into sid_aux_map (0 = no aux)
 } __attribute__((packed));
 
+// sid_entry_is_held: the entry is the held marker (action 0, flavor 0xFF,
+// no aux) the control plane leaves at a removed SID's address while it is
+// held. It is not a SID: its packets are dropped.
+static __always_inline int sid_entry_is_held(const struct sid_function_entry *e)
+{
+    return e->action == 0 && e->flavor == 0xFF && e->aux_index == 0;
+}
+
 // SID Auxiliary entry – action-specific fields (ARRAY map value)
 // Discriminated by sid_function_entry.action. Size is pinned at
 // SID_AUX_PLUGIN_RAW_MAX by the plugin_raw variant (see below), so adding
