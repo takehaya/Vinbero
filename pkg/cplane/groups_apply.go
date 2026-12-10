@@ -180,8 +180,8 @@ func (p *PluginOps) startGroupEpochLocked() {
 // generation replaces, whose outputs stay installed, so the replacement's
 // first epoch removes the keyed groups it does not declare again.
 //
-// The groups were stamped by the predecessor's source tracker; stamped
-// zero here, every condemnation of this plugin's tracker applies to them.
+// The groups keep the stamps of the predecessor's source tracker, whose
+// paths and generation this plugin's tracker took over at the swap.
 // The tracker field of either store is left alone: it is read without
 // applyMu.
 func (p *PluginOps) inheritGroups(old *PluginOps) {
