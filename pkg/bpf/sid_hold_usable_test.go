@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/sidhold"
 )
@@ -59,5 +60,49 @@ func TestSidAddressUsable(t *testing.T) {
 	}
 	if err := usable("fd00:2:3:10::/64", OwnerRPC, sidhold.Anonymous); err == nil {
 		t.Error("an install with no identity is handed another identity's range")
+	}
+}
+
+// wantRefusedAt checks that err is a refusal naming prefix and identity.
+func wantRefusedAt(t *testing.T, err error, prefix string, id sidhold.Identity) {
+	t.Helper()
+	wantHeld(t, err, id)
+	var e *SIDHeldError
+	if errors.As(err, &e) && e.Prefix != prefix {
+		t.Errorf("refusal names %s, want %s", e.Prefix, prefix)
+	}
+}
+
+// R16 names the key that refuses, and the live-entry part holds with no
+// hold time too: another identity's live entry in the range refuses it, its
+// own identity does not, and a shorter live entry does not.
+func TestSidAddressUsableNamesTheKeyAtAnyHoldTime(t *testing.T) {
+	for _, hold := range []time.Duration{holdTime, 0} {
+		m := holdOps(t, hold, 0)
+		usable := func(fn string, id sidhold.Identity) error {
+			return m.SidAddressUsable(netip.MustParsePrefix(fn), OwnerRPC, id)
+		}
+		const live = "fd00:2:3:10::7/128"
+		mustCreateAs(t, m, live, OwnerRPC, idA)
+		mustCreateAs(t, m, "fd00:2:4::/48", OwnerRPC, idA)
+		wantRefusedAt(t, usable("fd00:2:3:10::/64", idB), live, idA)
+		if err := usable("fd00:2:3:10::/64", idA); err != nil {
+			t.Errorf("hold %v: its own identity is refused: %v", hold, err)
+		}
+		if err := usable("fd00:2:4:10::/64", idB); err != nil {
+			t.Errorf("hold %v: a shorter live entry refuses: %v", hold, err)
+		}
+		if hold == 0 {
+			continue
+		}
+		const inside, outer = "fd00:2:1:10::/128", "fd00:2:2::/48"
+		for _, p := range []string{inside, outer} {
+			mustCreateAs(t, m, p, OwnerRPC, idA)
+			if err := m.DeleteSidFunction(p, OwnerRPC); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wantRefusedAt(t, usable("fd00:2:1:10::/64", idB), inside, idA)
+		wantRefusedAt(t, usable("fd00:2:2:10::/64", idB), outer, idA)
 	}
 }
