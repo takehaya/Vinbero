@@ -660,7 +660,12 @@ func TestHandoverInventoryFormat(t *testing.T) {
 		{"version 1 with a generation", func(inv *sidInventory) { inv.Version = 1 }},
 		{"draining without a deadline", func(inv *sidInventory) { inv.Records[0].DrainDeadline = 0 }},
 		{"deadline without draining", func(inv *sidInventory) { inv.Records[1].DrainDeadline = 5 }},
-		{"two current records", func(inv *sidInventory) { inv.Records[0].Draining, inv.Records[0].DrainDeadline = false, 0 }},
+		{"two current records", func(inv *sidInventory) {
+			inv.Records[0].Draining, inv.Records[0].DrainDeadline, inv.Records[0].DrainPhase = false, 0, ""
+		}},
+		{"draining without a phase", func(inv *sidInventory) { inv.Records[0].DrainPhase = "" }},
+		{"a phase that is not stored", func(inv *sidInventory) { inv.Records[0].DrainPhase = "quiet" }},
+		{"a phase on a current record", func(inv *sidInventory) { inv.Records[1].DrainPhase = "held" }},
 		{"unknown version", func(inv *sidInventory) { inv.Version = 3 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -685,6 +690,9 @@ func TestHandoverInventoryFormat(t *testing.T) {
 	}
 	if _, err := f.store.sids.load(); err != nil {
 		t.Fatalf("a valid version 2 inventory: %v", err)
+	}
+	if good.Records[0].DrainPhase != "draining" || good.Records[1].DrainPhase != "" {
+		t.Fatalf("stored phases %q, %q", good.Records[0].DrainPhase, good.Records[1].DrainPhase)
 	}
 }
 
