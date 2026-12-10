@@ -449,6 +449,8 @@ func (m *MapOperations) holdSidLocked(key *LpmKeyV6, cur SidFunctionEntry) error
 		if err := m.DeleteEndtVRFGrant(uint32(cur.AuxIndex)); err != nil {
 			errs = append(errs, err)
 		} else {
+			// H15: under the SID lock, the marker write that just succeeded
+			// is the read of the entry; it no longer refers to this index.
 			m.freeBuiltinAux(uint32(cur.AuxIndex))
 		}
 	}

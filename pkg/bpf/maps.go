@@ -1635,7 +1635,9 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	// RPC) owns that lifecycle, so SID delete just unbinds the reference.
 	// Builtin aux is freed in lockstep with the zero-write so a racing
 	// PluginAuxFree → PluginAuxAlloc cannot reassign idx between the
-	// owner check and the map op.
+	// owner check and the map op. Under the SID lock, the delete that just
+	// succeeded is the read of the entry H15 asks for: the key no longer
+	// refers to idx.
 	if existed && auxIndex != 0 {
 		m.freeBuiltinAux(uint32(auxIndex))
 	}
