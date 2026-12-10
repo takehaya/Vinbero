@@ -3,6 +3,7 @@ package netresource
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"net"
 	"slices"
 	"strings"
@@ -46,9 +47,21 @@ type fibRule struct {
 	invert   bool
 	src, dst *net.IPNet
 	iif, oif string
+	tos      uint8
 	mark     uint32
 	mask     *uint32
 	gotoPref uint32
+	// more is set when the rule has a selector not parsed above (ip proto,
+	// ports, uid range, tunnel id, suppressors).
+	more bool
+}
+
+// plainL3mdev reports whether the rule is the l3mdev rule the kernel adds:
+// it sends every lookup on a VRF device or its slave to the VRF's table.
+// An l3mdev rule with a selector, `not`, or another action covers less.
+func (r fibRule) plainL3mdev() bool {
+	return r.l3mdev && r.action == unix.FR_ACT_TO_TBL && !r.invert && r.src == nil && r.dst == nil &&
+		r.iif == "" && r.oif == "" && r.tos == 0 && r.mark == 0 && r.mask == nil && !r.more
 }
 
 // listRules dumps the family's ip rules.
@@ -71,7 +84,7 @@ func listRules(family int) ([]fibRule, error) {
 		if err != nil {
 			return nil, err
 		}
-		r := fibRule{action: hdr.Type, table: uint32(hdr.Table), invert: hdr.Flags&netlink.FibRuleInvert != 0}
+		r := fibRule{action: hdr.Type, table: uint32(hdr.Table), tos: hdr.Tos, invert: hdr.Flags&netlink.FibRuleInvert != 0}
 		for _, a := range attrs {
 			r.setAttr(a, hdr)
 		}
@@ -112,6 +125,11 @@ func (r *fibRule) setAttr(a syscall.NetlinkRouteAttr, hdr *nl.RtMsg) {
 		r.mask = &m
 	case nl.FRA_GOTO:
 		r.gotoPref = u32()
+	case nl.FRA_IP_PROTO, nl.FRA_SPORT_RANGE, nl.FRA_DPORT_RANGE, nl.FRA_UID_RANGE, nl.FRA_TUN_ID:
+		r.more = true
+	case nl.FRA_SUPPRESS_PREFIXLEN, nl.FRA_SUPPRESS_IFGROUP:
+		// The kernel dumps these on every rule, with -1 when unset.
+		r.more = r.more || u32() != math.MaxUint32
 	}
 }
 
@@ -153,7 +171,7 @@ func (m *ResourceManager) ensureL3mdevRule(reason string) error {
 // addL3mdevRuleIfMissing adds the family's l3mdev rule when rules (the
 // family's dump) hold none, and logs it.
 func (m *ResourceManager) addL3mdevRuleIfMissing(family int, name string, rules []fibRule, reason string) error {
-	if slices.ContainsFunc(rules, func(r fibRule) bool { return r.l3mdev }) {
+	if slices.ContainsFunc(rules, fibRule.plainL3mdev) {
 		return nil
 	}
 	if err := addL3mdevRule(family); err != nil {
@@ -169,17 +187,19 @@ func (m *ResourceManager) addL3mdevRuleIfMissing(family int, name string, rules 
 // route packets from. vrf.Manager calls it on every reconcile (at start and
 // after each AC and policy change).
 //
-//   - need are the VRFs with a kernel device and an AC that leave
-//     enable_l3mdev_rule unset or true: a family with no l3mdev rule gets one.
+//   - need are the VRFs with a kernel device that set enable_l3mdev_rule to
+//     true, or leave it unset and have an AC: a family without the plain
+//     l3mdev rule gets one.
 //   - optedOut are the VRFs with a device and an AC that set it to false:
 //     each is warned about once.
-//   - tenantIfaces are the AC interfaces of need and optedOut. An ip rule
-//     before the l3mdev rule that can take a packet from them to another
-//     table is warned about once, by name; Vinbero does not change it.
+//   - tables maps the AC interfaces and VRF devices of the VRFs with an AC
+//     to their VRF's table. An ip rule before the l3mdev rule that can take
+//     a packet from those ACs to another table is warned about once, by
+//     name; Vinbero does not change it.
 //
 // Each family is handled on its own. A failure is logged once per family
 // and step; the reconcile goes on.
-func (m *ResourceManager) KeepL3mdevRule(need, optedOut, tenantIfaces []string) {
+func (m *ResourceManager) KeepL3mdevRule(need, optedOut []string, tables map[string]uint32) {
 	for _, name := range optedOut {
 		if m.warnL3mdevOnce("opt-out " + name) {
 			m.logger.Warn("A VRF with ACs opts out of the l3mdev ip rule (enable_l3mdev_rule: false): Vinbero does not add "+
@@ -190,20 +210,19 @@ func (m *ResourceManager) KeepL3mdevRule(need, optedOut, tenantIfaces []string) 
 	if len(need) == 0 && len(optedOut) == 0 {
 		return
 	}
-	devices := append(slices.Clone(need), optedOut...)
 	for _, f := range l3mdevFamilies {
-		m.keepL3mdevRuleFamily(f.family, f.name, need, tenantIfaces, devices)
+		m.keepL3mdevRuleFamily(f.family, f.name, need, tables)
 	}
 }
 
-func (m *ResourceManager) keepL3mdevRuleFamily(family int, name string, need, tenantIfaces, vrfDevices []string) {
+func (m *ResourceManager) keepL3mdevRuleFamily(family int, name string, need []string, tables map[string]uint32) {
 	rules, err := listRules(family)
 	if err != nil {
 		m.warnL3mdevFailure(name, "list", err)
 		return
 	}
 	if len(need) > 0 {
-		if err := m.addL3mdevRuleIfMissing(family, name, rules, "VRFs with ACs: "+strings.Join(need, ", ")); err != nil {
+		if err := m.addL3mdevRuleIfMissing(family, name, rules, "VRFs that need it: "+strings.Join(need, ", ")); err != nil {
 			m.warnL3mdevFailure(name, "add", err)
 			return
 		}
@@ -212,7 +231,7 @@ func (m *ResourceManager) keepL3mdevRuleFamily(family int, name string, need, te
 			return
 		}
 	}
-	m.warnRulesBeforeL3mdev(name, rules, tenantIfaces, vrfDevices)
+	m.warnRulesBeforeL3mdev(name, rules, tables)
 }
 
 func (m *ResourceManager) warnL3mdevFailure(family, step string, err error) {
@@ -224,15 +243,18 @@ func (m *ResourceManager) warnL3mdevFailure(family, step string, err error) {
 // warnRulesBeforeL3mdev warns about each rule the kernel reads before the
 // family's first l3mdev rule that can take a packet from a tenant's AC to
 // another table. rules are the family's dump, in the order the kernel reads
-// them (rules of the same pref included). A family without an l3mdev rule
-// has nothing to warn about here: its VRFs are warned about by name.
-func (m *ResourceManager) warnRulesBeforeL3mdev(family string, rules []fibRule, tenantIfaces, vrfDevices []string) {
-	first := slices.IndexFunc(rules, func(r fibRule) bool { return r.l3mdev })
+// them (rules of the same pref included). A family without the plain l3mdev
+// rule has nothing to warn about here: its VRFs are warned about by name.
+func (m *ResourceManager) warnRulesBeforeL3mdev(family string, rules []fibRule, tables map[string]uint32) {
+	if len(tables) == 0 {
+		return
+	}
+	first := slices.IndexFunc(rules, fibRule.plainL3mdev)
 	if first < 0 {
 		return
 	}
 	for _, r := range rules[:first] {
-		if !r.takesTenantPacket(tenantIfaces, vrfDevices) {
+		if !r.takesTenantPacket(tables) {
 			continue
 		}
 		desc := r.String()
@@ -245,12 +267,14 @@ func (m *ResourceManager) warnRulesBeforeL3mdev(family string, rules []fibRule, 
 }
 
 // takesTenantPacket reports whether the rule can send a packet from a
-// tenant's AC to a table other than the VRF's. It cannot when it sends the
-// lookup to no table (a blackhole, unreachable, prohibit or nop rule) or to
-// the local table, matches an output device, or matches an input device
-// that is neither a tenant AC nor a VRF device. An inverted rule (`not`)
-// matches what its selectors do not, so it counts whatever they are.
-func (r fibRule) takesTenantPacket(tenantIfaces, vrfDevices []string) bool {
+// tenant's AC to a table other than the VRF's. tables maps the tenant ACs
+// and VRF devices to their VRF's table. It cannot when it sends the lookup
+// to no table (a blackhole, unreachable, prohibit or nop rule), to the local
+// table, or (an l3mdev rule) to the VRF's own; when it matches an output
+// device; or when it matches an input device that is not in tables, or one
+// that is and looks up that VRF's table. An inverted rule (`not`) matches
+// what its selectors do not, so it counts whatever they are.
+func (r fibRule) takesTenantPacket(tables map[string]uint32) bool {
 	switch r.action {
 	case unix.FR_ACT_TO_TBL:
 		if r.table == unix.RT_TABLE_LOCAL || r.l3mdev {
@@ -266,10 +290,11 @@ func (r fibRule) takesTenantPacket(tenantIfaces, vrfDevices []string) bool {
 	if r.oif != "" {
 		return false
 	}
-	if r.iif != "" && !slices.Contains(tenantIfaces, r.iif) && !slices.Contains(vrfDevices, r.iif) {
-		return false
+	if r.iif == "" {
+		return true
 	}
-	return true
+	table, tenant := tables[r.iif]
+	return tenant && !(r.action == unix.FR_ACT_TO_TBL && r.table == table)
 }
 
 // String names the rule the way `ip rule` prints it.
@@ -287,6 +312,9 @@ func (r fibRule) String() string {
 	if r.dst != nil {
 		fmt.Fprintf(&b, " to %s", r.dst)
 	}
+	if r.tos != 0 {
+		fmt.Fprintf(&b, " tos %#x", r.tos)
+	}
 	if r.mark != 0 || r.mask != nil {
 		fmt.Fprintf(&b, " fwmark %#x", r.mark)
 		if r.mask != nil {
@@ -295,6 +323,12 @@ func (r fibRule) String() string {
 	}
 	if r.iif != "" {
 		fmt.Fprintf(&b, " iif %s", r.iif)
+	}
+	if r.oif != "" {
+		fmt.Fprintf(&b, " oif %s", r.oif)
+	}
+	if r.more {
+		b.WriteString(" (and more selectors)")
 	}
 	if r.action == unix.FR_ACT_GOTO {
 		fmt.Fprintf(&b, " goto %d", r.gotoPref)

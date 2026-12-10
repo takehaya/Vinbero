@@ -1277,12 +1277,17 @@ type Programmer interface {
 
 // L3mdevRuleKeeper keeps the kernel's l3mdev ip rule for the VRFs whose ACs
 // the kernel may route packets from (a packet the data plane passes up).
-// need are the VRFs with a kernel device and an AC in the ingress map that
-// leave enable_l3mdev_rule unset or true, optedOut those that set it to
-// false, and tenantIfaces the AC interfaces of both.
+//
+//   - need are the VRFs with a kernel device that set enable_l3mdev_rule to
+//     true, or leave it unset and have an AC in the ingress map.
+//   - optedOut are the VRFs with a kernel device and an AC that set it to
+//     false.
+//   - tables maps the AC interfaces and the device names of the VRFs with an
+//     AC (in need or optedOut) to their VRF's table.
+//
 // *netresource.ResourceManager satisfies it.
 type L3mdevRuleKeeper interface {
-	KeepL3mdevRule(need, optedOut, tenantIfaces []string)
+	KeepL3mdevRule(need, optedOut []string, tables map[string]uint32)
 }
 
 // SetL3mdevRuleKeeper sets what Reconcile hands the VRFs with ACs to. Without
@@ -1293,8 +1298,9 @@ func (m *Manager) SetL3mdevRuleKeeper(k L3mdevRuleKeeper) {
 	m.l3mdevKeeper = k
 }
 
-// keepL3mdevRule hands the keeper the VRFs with a kernel device and an AC in
-// mapping (an AC whose interface is gone does not count).
+// keepL3mdevRule hands the keeper the VRFs with a kernel device, split as
+// L3mdevRuleKeeper says. An AC counts while it is in mapping (one whose
+// interface is gone does not).
 func (m *Manager) keepL3mdevRule(snaps []acSnapshot, mapping map[bpf.IngressACKey]uint32) {
 	m.mu.RLock()
 	k := m.l3mdevKeeper
@@ -1306,23 +1312,31 @@ func (m *Manager) keepL3mdevRule(snaps []acSnapshot, mapping map[bpf.IngressACKe
 	for _, id := range mapping {
 		live[id] = true
 	}
-	var need, optedOut, ifaces []string
+	var need, optedOut []string
+	tables := map[string]uint32{}
 	for _, s := range snaps {
-		if !s.device || !live[s.id] {
+		if !s.device {
 			continue
 		}
-		if s.l3mdevOptOut {
+		switch {
+		case s.l3mdevOn:
+			need = append(need, s.name)
+		case !live[s.id]:
+			continue
+		case s.l3mdevOptOut:
 			optedOut = append(optedOut, s.name)
-		} else {
+		default:
 			need = append(need, s.name)
 		}
+		if !live[s.id] {
+			continue
+		}
+		tables[s.name] = s.table
 		for _, ac := range s.acs {
-			if !slices.Contains(ifaces, ac.Interface) {
-				ifaces = append(ifaces, ac.Interface)
-			}
+			tables[ac.Interface] = s.table
 		}
 	}
-	k.KeepL3mdevRule(need, optedOut, ifaces)
+	k.KeepL3mdevRule(need, optedOut, tables)
 }
 
 // Reconcile resolves every VRF's AC interface names to ifindexes and programs
@@ -1394,9 +1408,12 @@ type acSnapshot struct {
 	// withIf those of them that go with their interface.
 	runtime map[AC]bool
 	withIf  map[AC]bool
-	// device is whether the VRF has a kernel device, and l3mdevOptOut
-	// whether it sets enable_l3mdev_rule to false.
+	// device is whether the VRF has a kernel device, table its table, and
+	// l3mdevOn and l3mdevOptOut whether it sets enable_l3mdev_rule to true
+	// or to false.
 	device       bool
+	table        uint32
+	l3mdevOn     bool
 	l3mdevOptOut bool
 }
 
@@ -1419,7 +1436,8 @@ func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
 		v := m.byName[name]
 		s := acSnapshot{name: v.Name, id: v.ID, acs: append([]AC(nil), v.ACs...), runtime: map[AC]bool{}, withIf: map[AC]bool{}}
 		if v.Device != nil {
-			s.device, s.l3mdevOptOut = true, v.Device.L3mdevRuleOptOut
+			s.device, s.table = true, v.Device.TableID
+			s.l3mdevOn, s.l3mdevOptOut = v.Device.EnableL3mdevRule, v.Device.L3mdevRuleOptOut
 		}
 		for _, ac := range v.ACs {
 			if _, ok := m.runtimeACs[runtimeACKey{v.Name, ac}]; ok {

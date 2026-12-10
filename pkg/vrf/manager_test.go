@@ -3,6 +3,7 @@ package vrf
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 
@@ -694,18 +695,21 @@ func mustEnsure(t *testing.T, m *Manager, name string) VRF {
 }
 
 type fakeL3mdevKeeper struct {
-	calls                   int
-	need, optedOut, tenants []string
+	calls          int
+	need, optedOut []string
+	tables         map[string]uint32
 }
 
-func (k *fakeL3mdevKeeper) KeepL3mdevRule(need, optedOut, tenantIfaces []string) {
+func (k *fakeL3mdevKeeper) KeepL3mdevRule(need, optedOut []string, tables map[string]uint32) {
 	k.calls++
-	k.need, k.optedOut, k.tenants = need, optedOut, tenantIfaces
+	k.need, k.optedOut, k.tables = need, optedOut, tables
 }
 
-// Reconcile hands the l3mdev rule keeper the VRFs with a kernel device and
-// an AC in the ingress map, split by enable_l3mdev_rule: false. A VRF
-// without a device, without an AC, or with only a gone AC is left out.
+// Reconcile hands the l3mdev rule keeper the VRFs with a kernel device: those
+// with an AC in the ingress map, split by enable_l3mdev_rule: false, and
+// those that set it to true. A VRF without a device, or without an AC (or
+// with only a gone one) and not set to true, is left out. The tables map
+// the ACs and devices of the VRFs with an AC.
 func TestManager_ReconcileKeepsTheL3mdevRule(t *testing.T) {
 	m := NewManager()
 	k := &fakeL3mdevKeeper{}
@@ -715,6 +719,7 @@ func TestManager_ReconcileKeepsTheL3mdevRule(t *testing.T) {
 		"on":     {TableID: 101, EnableL3mdevRule: true},
 		"off":    {TableID: 102, L3mdevRuleOptOut: true},
 		"noac":   {TableID: 103},
+		"onnoac": {TableID: 105, EnableL3mdevRule: true},
 		"goneac": {TableID: 104},
 	}
 	for name, d := range devices {
@@ -746,10 +751,11 @@ func TestManager_ReconcileKeepsTheL3mdevRule(t *testing.T) {
 	if k.calls != 1 {
 		t.Fatalf("keeper called %d times, want 1", k.calls)
 	}
-	if !slices.Equal(k.need, []string{"dflt", "on"}) || !slices.Equal(k.optedOut, []string{"off"}) ||
-		!slices.Equal(k.tenants, []string{"eth1", "eth3", "eth2"}) {
-		t.Errorf("keeper got need %v, opted out %v, tenant interfaces %v; want [dflt on], [off], [eth1 eth3 eth2]",
-			k.need, k.optedOut, k.tenants)
+	wantTables := map[string]uint32{"dflt": 100, "eth1": 100, "on": 101, "eth2": 101, "off": 102, "eth3": 102}
+	if !slices.Equal(k.need, []string{"dflt", "on", "onnoac"}) || !slices.Equal(k.optedOut, []string{"off"}) ||
+		!maps.Equal(k.tables, wantTables) {
+		t.Errorf("keeper got need %v, opted out %v, tables %v; want [dflt on onnoac], [off], %v",
+			k.need, k.optedOut, k.tables, wantTables)
 	}
 }
 
