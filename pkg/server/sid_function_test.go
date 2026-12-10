@@ -1242,6 +1242,25 @@ func TestProtoToEntry_USID(t *testing.T) {
 		})
 	}
 
+	t.Run("End.T and End.DT4/DT6/DT46 do not mark a non-VRF device", func(t *testing.T) {
+		// "lo" is not a VRF: the SID is accepted and keeps the lookup
+		// through the ip rules (an unmarked aux).
+		for _, action := range []v1.Srv6LocalAction{
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46,
+		} {
+			_, aux, err := s.protoToEntry(&v1.SidFunction{Action: action, TriggerPrefix: "fd00:aaaa:b005::1/128", VrfName: "lo"})
+			if err != nil {
+				t.Fatalf("%v: %v", action, err)
+			}
+			if bpf.SidAuxL3VrfData(aux) == 0 || bpf.SidAuxVrfDevice(aux) {
+				t.Errorf("%v: aux ifindex %d, marked %v; want lo's ifindex, not marked", action, bpf.SidAuxL3VrfData(aux), bpf.SidAuxVrfDevice(aux))
+			}
+		}
+	})
+
 	t.Run("uT rejects a non-VRF device", func(t *testing.T) {
 		// "lo" resolves but is not a VRF: binding uT to it would run the
 		// lookup in the ingress context, the exact degradation the
@@ -1277,6 +1296,24 @@ func TestProtoToEntry_USID(t *testing.T) {
 		if _, blockLenBytes := bpf.SidAuxUsidData(aux); blockLenBytes != 4 {
 			t.Errorf("block_len_bytes = %d, want 4", blockLenBytes)
 		}
+		if !bpf.SidAuxVrfDevice(aux) {
+			t.Error("uT aux not marked as bound to a VRF device")
+		}
+		// End.T and End.DT4/DT6/DT46 mark a VRF device too.
+		for _, action := range []v1.Srv6LocalAction{
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46,
+		} {
+			_, aux, err := s.protoToEntry(&v1.SidFunction{Action: action, TriggerPrefix: "fd00:aaaa:b005::1/128", VrfName: "utp2e-vrf0"})
+			if err != nil {
+				t.Fatalf("%v: %v", action, err)
+			}
+			if !bpf.SidAuxVrfDevice(aux) || bpf.SidAuxL3VrfData(aux) != uint32(vrfDev.Attrs().Index) {
+				t.Errorf("%v: aux ifindex %d, marked %v; want the VRF's ifindex, marked", action, bpf.SidAuxL3VrfData(aux), bpf.SidAuxVrfDevice(aux))
+			}
+		}
 	})
 }
 
@@ -1310,6 +1347,9 @@ func TestProtoToEntry_EndTReplaceVrf(t *testing.T) {
 	}
 	if _, blockLenBytes, csidLenBytes := bpf.SidAuxReplaceData(aux); blockLenBytes != 6 || csidLenBytes != 4 {
 		t.Errorf("geometry = %d/%d bytes, want 6/4", blockLenBytes, csidLenBytes)
+	}
+	if !bpf.SidAuxVrfDevice(aux) {
+		t.Error("End.T(REP) aux not marked as bound to a VRF device")
 	}
 }
 

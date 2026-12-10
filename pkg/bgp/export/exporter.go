@@ -913,7 +913,8 @@ func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, if
 		return netip.Addr{}, err
 	}
 	entry := &bpf.SidFunctionEntry{Action: action}
-	aux := bpf.NewSidAuxL3Vrf(ifindex)
+	// The resolver accepts only a VRF device (netlink_resolver.go).
+	aux := bpf.SidAuxMarkVrfDevice(bpf.NewSidAuxL3Vrf(ifindex))
 	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, id); err != nil {
 		e.locators.ReleaseSID(sid)
 		return netip.Addr{}, err

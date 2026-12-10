@@ -791,10 +791,10 @@ func TestDecapHandOverTCPWithGRO(t *testing.T) {
 	}
 }
 
-// The hand-over relies on the l3mdev rule, as every VRF lookup does: the
-// kernel adds it with the first VRF of a namespace only. Without it, a
-// lookup in the VRF device runs in the main table. This records what the
-// hand-over then does; the control plane keeps the rule in place.
+// The SIDs are bound to a VRF device, so their lookup reads the VRF's table
+// only and needs no l3mdev rule (the kernel adds it with the first VRF of a
+// namespace only). Without the rule the packet still reaches the pod, and
+// the next hop the hand-over carries is the VRF's, not the main table's.
 func TestDecapHandOverWithoutL3mdevRule(t *testing.T) {
 	e := newDecapLive(t, true)
 	t.Cleanup(func() { ensureL3mdevRules(t) })
@@ -807,19 +807,18 @@ func TestDecapHandOverWithoutL3mdevRule(t *testing.T) {
 
 	t.Run("main table without a route", func(t *testing.T) {
 		e.t = t
-		// The main table has no route to the pod: NOT_FWDED, dropped.
-		not0 := e.stat("DECAP_NOT_HANDED")
-		if got := e.send(rx, dlPod4, 1, time.Second); got != 0 {
-			t.Errorf("the packet arrived without the l3mdev rule")
+		// The main table has no route to the pod; the VRF's has.
+		tc0 := e.stat("DECAP_TC_NEIGH")
+		if got := e.send(rx, dlPod4, 1, 5*time.Second); got != 1 {
+			t.Fatalf("the packet did not arrive without the l3mdev rule\n%s", e.dump())
 		}
-		if e.stat("DECAP_NOT_HANDED") != not0+1 {
-			t.Errorf("DECAP_NOT_HANDED +%d, want +1\n%s", e.stat("DECAP_NOT_HANDED")-not0, e.dump())
+		if e.stat("DECAP_TC_NEIGH") != tc0+1 {
+			t.Errorf("DECAP_TC_NEIGH +%d, want +1 (the pod's neighbour was unresolved)\n%s", e.stat("DECAP_TC_NEIGH")-tc0, e.dump())
 		}
 	})
 	t.Run("main table default via an unresolved gateway", func(t *testing.T) {
 		e.t = t
-		// The hand-over carries the main table's next hop: the packet goes
-		// to the main default's gateway, not to the pod.
+		// A main default the lookup would end in through the ip rules.
 		must(t, "add a main-table device", netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "dl-m"}}))
 		m, err := netlink.LinkByName("dl-m")
 		must(t, "dl-m", err)
@@ -829,21 +828,15 @@ func TestDecapHandOverWithoutL3mdevRule(t *testing.T) {
 		must(t, "dl-m address", netlink.AddrAdd(m, addr))
 		_, def, _ := net.ParseCIDR("0.0.0.0/0")
 		must(t, "main default", netlink.RouteAdd(&netlink.Route{Dst: def, Gw: net.ParseIP("10.100.8.2"), LinkIndex: m.Attrs().Index}))
-		tc0 := e.stat("DECAP_TC_NEIGH")
-		if got := e.send(rx, dlPod4, 1, time.Second); got != 0 {
-			t.Errorf("the packet arrived without the l3mdev rule")
-		}
-		if e.stat("DECAP_TC_NEIGH") != tc0+1 {
-			t.Errorf("DECAP_TC_NEIGH +%d, want +1\n%s", e.stat("DECAP_TC_NEIGH")-tc0, e.dump())
+		if got := e.send(rx, dlPod4, 1, 5*time.Second); got != 1 {
+			t.Fatalf("the packet did not arrive without the l3mdev rule\n%s", e.dump())
 		}
 		ns, err := netlink.NeighList(m.Attrs().Index, netlink.FAMILY_V4)
 		must(t, "list dl-m neighbours", err)
-		solicited := false
 		for _, n := range ns {
-			solicited = solicited || n.IP.Equal(net.ParseIP("10.100.8.2"))
-		}
-		if !solicited {
-			t.Errorf("no neighbour entry for the main default's gateway: the hand-over did not go there")
+			if n.IP.Equal(net.ParseIP("10.100.8.2")) {
+				t.Errorf("a neighbour entry for the main default's gateway: a packet went there")
+			}
 		}
 	})
 }

@@ -18,12 +18,14 @@
 
 // Pick the VRF ifindex from aux->l3vrf, falling back to the ingress
 // interface when aux is absent or carries a zero ifindex (e.g. End.T
-// without a configured VRF).
+// without a configured VRF). A VRF device carries SRV6_FIB_VRF_DEV.
 static __always_inline __u32 aux_vrf_or_ingress_ifindex(
     struct sid_aux_entry *aux,
     struct xdp_md *ctx)
 {
-    return (aux && aux->l3vrf.vrf_ifindex) ? aux->l3vrf.vrf_ifindex : ctx->ingress_ifindex;
+    if (!aux || !aux->l3vrf.vrf_ifindex)
+        return ctx->ingress_ifindex;
+    return aux->l3vrf.vrf_ifindex | (aux->l3vrf.vrf_device ? SRV6_FIB_VRF_DEV : 0);
 }
 
 // Endpoint processing context - shared by all endpoint functions
