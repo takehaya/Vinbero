@@ -451,7 +451,14 @@ func (p *PluginOps) entryLimit(kind v1.PluginApplyKind) int {
 	if p.maxEntries > 0 {
 		return p.maxEntries
 	}
-	return transactionEntryLimit(p.quotas, kind)
+	limit := transactionEntryLimit(p.quotas, kind)
+	// A plugin above a lowered local-SID quota may still declare as many
+	// SIDs as it holds (checkLocalSIDQuota), so its transaction may carry
+	// that many.
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && p.localSIDs != nil {
+		limit = min(max(limit, p.localSIDs.LiveCount(p.owner)), maxTransactionEntries)
+	}
+	return limit
 }
 
 // transactionEntryLimit derives a transaction's entry limit from the quota
