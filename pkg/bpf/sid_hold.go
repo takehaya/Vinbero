@@ -214,7 +214,7 @@ type sidInstall struct {
 	row          sidIdentRow
 	named        bool // the install names an identity
 	writeRow     bool // a row naming the caller is to be written
-	dropRow      bool // the live key's row names someone else (an identity change)
+	dropRow      bool // a row names someone else: an identity change, or a row a crash left
 	newKey       bool
 	alreadyOwned bool
 	superseded   uint16 // aux index of the live entry it replaces
@@ -252,8 +252,8 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 			return nil, &SIDHeldError{Prefix: lpmKeyV6ToString(key), Owner: row.owner(), Identity: row.identity()}
 		}
 		p.dropRow, p.superseded = hasRow, cur.AuxIndex
-	default:
-		p.newKey = true
+	default: // a row here was left by a crash: it goes first, so it can never name the new SID
+		p.newKey, p.dropRow = true, hasRow
 	}
 	return p, m.coveringHold(key, p)
 }

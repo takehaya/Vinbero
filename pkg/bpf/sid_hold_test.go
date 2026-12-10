@@ -206,9 +206,13 @@ func TestSidHold_FailedNewKeyLeavesNoRows(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	row, _ := sidIdentRowFor(OwnerRPC, idB)
+	if err := m.sidIdents.Put(mustKey(t, "fd00:1:6::ff/128"), &row); err != nil { // left by a crash
+		t.Fatal(err)
+	}
 	const p = "fd00:1:6::1/128"
 	err := createAs(m, p, OwnerRPC, idA)
-	if err == nil || !strings.Contains(err.Error(), "32 live, 0 held, 0 stale rows") || strings.Contains(err.Error(), "release") {
+	if err == nil || !strings.Contains(err.Error(), "32 live, 0 held, 1 stale rows") || strings.Contains(err.Error(), "release") {
 		t.Fatalf("install into a full map: %v", err)
 	}
 	if _, _, owner, _, hasRow := rows(t, m, p); owner != "" || hasRow {
@@ -383,6 +387,23 @@ func TestSidHold_FullMapsNeedNoFreeSlot(t *testing.T) {
 	}
 	mustCreateAs(t, m, p, OwnerRPC, sidhold.Operator("01"))
 	mustCreateAs(t, m, p, OwnerRPC, sidhold.Operator("01"))
+
+	// A SID with builtin aux data: its removal frees the aux index, so its
+	// take-back finds one (a create allocates its aux index as on main).
+	const q = "fd00:1:e::2/128"
+	nh := nexthopBytes(t, "fe80::1")
+	withAux := func() error {
+		return m.CreateSidFunctionAs(q, &SidFunctionEntry{Action: actionEndX}, NewSidAuxNexthop(nh), OwnerRPC, sidhold.Operator("02"))
+	}
+	if err := withAux(); err != nil {
+		t.Fatalf("upsert with aux: %v", err)
+	}
+	if err := m.DeleteSidFunction(q, OwnerRPC); err != nil {
+		t.Fatalf("removal with aux: %v", err)
+	}
+	if err := withAux(); err != nil {
+		t.Fatalf("take-back with aux: %v", err)
+	}
 }
 
 // A held key is not changed in place: the install takes it back.
@@ -461,6 +482,34 @@ func TestSidHold_FailedRowWriteKeepsTheLiveEntry(t *testing.T) {
 		}
 		if entry, ok, owner, _, hasRow := rows(t, m, p); !ok || entry != live || owner != "" || hasRow {
 			t.Errorf("hold %v: entry %+v (%v), owner %q, row %v: want the live entry unchanged", hold, entry, ok, owner, hasRow)
+		}
+	}
+}
+
+// A row left by a crash at a key with no entry never names the SID created
+// there next: it is deleted before the create writes, with or without a
+// hold time and whether or not the create names an identity.
+func TestSidHold_StaleRowNeverNamesANewSID(t *testing.T) {
+	for _, hold := range []time.Duration{0, holdTime} {
+		m := holdOps(t, hold, 0)
+		const p = "fd00:1:13::1/128"
+		row, _ := sidIdentRowFor(OwnerRPC, idB)
+		if err := m.sidIdents.Put(mustKey(t, p), &row); err != nil {
+			t.Fatal(err)
+		}
+		mustCreateAs(t, m, p, OwnerRPC, idA)
+		if _, _, _, id, _ := rows(t, m, p); id != idA {
+			t.Errorf("hold %v: the new SID is named %q", hold, id)
+		}
+		const q = "fd00:1:13::2/128" // an install naming no identity leaves the key unknown
+		if err := m.sidIdents.Put(mustKey(t, q), &row); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.CreateSidFunction(q, &SidFunctionEntry{Action: actionEnd}, nil, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, hasRow := rows(t, m, q); hasRow {
+			t.Errorf("hold %v: a stale row names a SID that named no identity", hold)
 		}
 	}
 }

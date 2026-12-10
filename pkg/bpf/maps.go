@@ -1625,7 +1625,12 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	if err := m.sidFunctionOwners.Delete(key); err != nil {
 		return fmt.Errorf("failed to delete SID function owner: %w", err)
 	}
-	return m.deleteSidIdentRow(key)
+	// The SID is gone: a row left behind means nothing (deleted at start,
+	// or before the next create at this key).
+	if err := m.deleteSidIdentRow(key); err != nil {
+		m.sidLog().Warn("SID identity row left after a removal", zap.String("prefix", triggerPrefix), zap.Error(err))
+	}
+	return nil
 }
 
 // GetSidFunction retrieves a SID function entry from the map
