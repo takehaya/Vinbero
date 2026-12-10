@@ -1297,7 +1297,9 @@ type peerListener interface {
 }
 
 // warnPassiveGracefulRestart logs one warning for each neighbor that is
-// passive while graceful restart is on. After a restart such a session comes
+// passive and negotiates graceful restart for at least one of its families
+// (the families whose forwarding state the neighbor keeps for this node, as
+// the capability lists them). After a restart such a session comes
 // back only when the neighbor (the helper) connects, and some helpers do not
 // connect while they wait for a restarting peer: the session then stays down
 // until their wait, the Restart Time this node advertises, is over, and by
@@ -1305,7 +1307,8 @@ type peerListener interface {
 // routes (settings.graceful_restart.restart_time_sec).
 func warnPassiveGracefulRestart(peers []bgp.PeerConfig, lg *zap.Logger) {
 	for _, p := range peers {
-		if !p.Passive || p.GracefulRestart == nil {
+		if !p.Passive || p.GracefulRestart == nil ||
+			!slices.ContainsFunc(p.Families, func(f bgp.Family) bool { return slices.Contains(p.GracefulRestart.Families, f) }) {
 			continue
 		}
 		lg.Warn("graceful restart with a passive neighbor: after a restart this node waits for the neighbor to connect, "+

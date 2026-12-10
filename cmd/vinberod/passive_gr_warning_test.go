@@ -10,15 +10,17 @@ import (
 	"github.com/takehaya/vinbero/pkg/config"
 )
 
-// The start warns once for each passive neighbor under graceful restart, and
-// not for an active neighbor or without graceful restart.
+// The start warns once for each passive neighbor that negotiates graceful
+// restart for one of its families, and not for an active neighbor, for a
+// passive one whose families are all outside graceful restart (its helper
+// keeps nothing and does not wait), or without graceful restart.
 func TestWarnPassiveGracefulRestart(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		gr   bool
 		want []string
 	}{
-		{"graceful restart", true, []string{"2001:db8::2", "2001:db8::3"}},
+		{"graceful restart", true, []string{"2001:db8::2", "2001:db8::4"}},
 		{"no graceful restart", false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -27,6 +29,7 @@ func TestWarnPassiveGracefulRestart(t *testing.T) {
 				{Neighbor: "2001:db8::1", PeerASN: 65000, Families: []string{"vpnv4"}},
 				{Neighbor: "2001:db8::2", PeerASN: 65000, Families: []string{"vpnv4"}, Passive: true},
 				{Neighbor: "2001:db8::3", PeerASN: 65000, Families: []string{"evpn"}, Passive: true},
+				{Neighbor: "2001:db8::4", PeerASN: 65000, Families: []string{"evpn", "vpnv6"}, Passive: true},
 			}
 			peers, err := bgpPeerConfigs(cfg, true)
 			if err != nil {
