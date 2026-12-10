@@ -177,7 +177,7 @@ func TestAttachDevice(t *testing.T) {
 	}
 }
 
-// A failing TC attach closes the XDP link again: no half-attached device,
+// A failing TC attach leaves nothing attached (XDP is not tried) and
 // nothing recorded.
 func TestAttachDevice_RollbackOnTCFailure(t *testing.T) {
 	ops := newFakeLinkOps("veth1")
@@ -219,6 +219,9 @@ func TestAttachDevice_RollbackOnXDPFailure(t *testing.T) {
 	v := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state.json"))
 	if _, err := v.AttachDevice("veth1", ""); err == nil {
 		t.Fatal("AttachDevice with a failing XDP attach: want error")
+	}
+	if want := []string{"attach tc:10"}; !slices.Equal(ops.calls, want) {
+		t.Errorf("calls = %v, want %v (the TCX link the rollback closes)", ops.calls, want)
 	}
 	if ops.live() != 0 {
 		t.Errorf("live links after rollback = %v", ops.open)

@@ -306,31 +306,38 @@ func TestGracefulRestart_LonePinTakenOverWithItsPartner(t *testing.T) {
 	}
 }
 
-// When the TC program taken over cannot be replaced, no new XDP link is put
-// next to it: the attach fails, and the pinned TCX link stays as the earlier
-// run left it (the start then detaches pins no device took over).
-func TestGracefulRestart_LoneTCXNotReplacedFailsTheAttach(t *testing.T) {
+// When the TC program taken over cannot be replaced before a new XDP link
+// joins it, the TCX link is detached and attached anew: no XDP link runs
+// next to the earlier TC program, and the start does not fail.
+func TestGracefulRestart_LoneTCXNotReplacedAttachesAnew(t *testing.T) {
 	ops := newFakeLinkOps("eth0")
 	pins := newFakePins(ops)
-	l, err := ops.attachTC(10)
+	old, err := ops.attachTC(10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pins.pin(l, pinTCX, 10, ""); err != nil {
+	if err := pins.pin(old, pinTCX, 10, ""); err != nil {
 		t.Fatal(err)
 	}
-	_ = l.Close()
+	_ = old.Close()
 	ops.replaceErr = errors.New("link update not supported")
-	attaches := ops.attaches
+	ops.calls = nil
 	v := newPinnedVinbero(t, ops, pins, "", "eth0")
-	if err := v.AttachConfigDevices(); err == nil {
-		t.Fatal("AttachConfigDevices: want an error")
+	if err := v.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
 	}
-	if ops.attaches != attaches {
-		t.Errorf("XDP attaches = %d, want none next to the earlier TC program", ops.attaches-attaches)
+	if want := []string{"attach tc:10", "attach xdp:10"}; !slices.Equal(ops.calls, want) {
+		t.Errorf("calls = %v, want %v", ops.calls, want)
 	}
-	if got := pins.attached(); !slices.Equal(got, []string{"tc:10"}) {
-		t.Errorf("attached = %v, want the earlier TCX link only", got)
+	a := v.attached["eth0"]
+	if a == nil || a.xdpTaken || a.tcTaken || a.tc == old {
+		t.Fatalf("eth0 = %+v, want new XDP and TCX links", a)
+	}
+	if l := pins.pinned[pinName(pinTCX, 10, "")]; l == nil || l == old {
+		t.Errorf("TCX pin = %v, want the new link pinned in place of the earlier one", l)
+	}
+	if ops.open["tc:10"] != 1 {
+		t.Errorf("open TCX links = %d, want only the new one", ops.open["tc:10"])
 	}
 }
 
