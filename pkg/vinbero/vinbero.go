@@ -20,6 +20,8 @@ import (
 )
 
 type Vinbero struct {
+	// stopSweep stops the SID hold sweep and waits for it (nil: none runs).
+	stopSweep func()
 	cfg       *config.Config
 	obj       *bpf.BpfObjects
 	mapOps    *bpf.MapOperations
@@ -334,6 +336,58 @@ func (v *Vinbero) StartBumRouteWatch(ctx context.Context) error {
 
 const bumRouteDebounce = 200 * time.Millisecond
 
+// StartSidHoldSweep ends each SID hold once its time has passed, checking
+// every sidHoldSweepInterval, until ctx is done or Close stops it (Close
+// waits for a sweep in progress before it closes the maps). A no-op with no
+// hold time.
+func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
+	hold := v.mapOps.SidHoldTime()
+	if hold == 0 {
+		return nil
+	}
+	v.stopSweep = runSidHoldSweep(ctx, sidHoldSweepInterval(hold), func() {
+		if n, err := v.mapOps.EndExpiredSidHolds(); err != nil {
+			v.logger.Warn("SID holds not all ended cleanly; a hold still held is tried again at the next sweep, a leftover identity row goes before the next create at its key or at the next start", zap.Int("ended", n), zap.Error(err))
+		} else if n > 0 {
+			v.logger.Info("SID holds ended", zap.Int("ended", n))
+		}
+	})
+	return nil
+}
+
+// runSidHoldSweep calls sweep every interval until ctx is done or the
+// returned stop is called. stop returns only once no sweep runs or will.
+func runSidHoldSweep(ctx context.Context, interval time.Duration, sweep func()) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	t := time.NewTicker(interval)
+	go func() {
+		defer close(done)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			sweep()
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// sidHoldSweepInterval is a tenth of the hold time, within 1s..1m: a hold
+// lasts at most that much longer than set.
+func sidHoldSweepInterval(hold time.Duration) time.Duration {
+	return min(max(hold/10, time.Second), time.Minute)
+}
+
 // StartEncapNeighKeeper keeps the underlay next hop of every encapsulation a
 // managed neighbour (bpf.EncapNeighKeeper), so an encapsulation never waits
 // for other traffic to resolve it. It sweeps once before returning and keeps
@@ -529,6 +583,12 @@ func (v *Vinbero) GetConfig() *config.Config {
 func (v *Vinbero) Close() error {
 	var errs []error
 
+	// Before the maps close: a sweep in progress finishes first.
+	if v.stopSweep != nil {
+		v.stopSweep()
+		v.stopSweep = nil
+	}
+
 	if v.fdbWatcher != nil {
 		v.fdbWatcher.Stop()
 	}
@@ -562,6 +622,8 @@ func openSidIdentities(cfg *config.Config, mapOps *bpf.MapOperations, logger *za
 	if cfg.Setting.PinMaps.Enabled {
 		pinDir = bpf.PinPath(cfg)
 	}
+	// Before RecoverSidHolds: a start with 0 ends the holds it finds.
+	mapOps.SetSidHoldTime(time.Duration(cfg.Setting.SidHoldTimeSec) * time.Second)
 	if err := mapOps.OpenSidIdentities(pinDir, logger); err != nil {
 		return fmt.Errorf("open the SID identity rows: %w", err)
 	}

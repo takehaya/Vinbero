@@ -10,6 +10,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -68,6 +69,16 @@ type VrfBgpServer struct {
 	// the paths that took their values from it. Nil where no plugin
 	// manager was built, which is every daemon without BGP.
 	cplane CplaneManager
+	// vrfRefCheck refuses the deletion of a VRF id that headend state still
+	// names (VrfServer.checkHeadendRefs). nil keeps every VRF object a
+	// refused bind created.
+	vrfRefCheck func(name string, id uint32) error
+}
+
+// SetVrfRefCheck installs the check a refused bind runs, under the VRF id
+// lease, before it deletes the VRF object it created.
+func (s *VrfBgpServer) SetVrfRefCheck(check func(name string, id uint32) error) {
+	s.vrfRefCheck = check
 }
 
 // NewVrfBgpServer wires the handler. mu is the mutation mutex, shared with
@@ -251,10 +262,10 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 // binding's SIDs for that object (Binding.VRFID) with its vrf_id on disk. A
 // failed save is only logged, as Bind does: the SIDs are then installed as
 // sidhold.Unknown (Binding.VRFSaved), and the next successful save writes the
-// id. An object a failed attempt created stays, like any VRF a binding
-// ensured. That is safe: the object holds no data-plane state, VrfDelete
-// removes it like any other, and no SID names its id before the id is on
-// disk, after which it is never handed to another VRF.
+// id. A refused attempt deletes the object it created, while that object is
+// still bare (DeleteIfBare), so refused binds under new names leave no VRF
+// objects behind. Its id stays retired: a SID the exporter installed for it
+// and then removed may still be held under that id.
 //
 // Normalize runs before the exporter reads ExportRTs and EVPN reads
 // Families: a caller that set only Families (or only the legacy lists)
@@ -265,13 +276,52 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 	}
 	updated = updated.Normalize()
 	prev, existed := s.mgr.Get(updated.VRFName)
-	v, err := s.mgr.VRF().Ensure(updated.VRFName)
+	v, created, err := s.mgr.VRF().EnsureNew(updated.VRFName)
 	if err != nil {
 		return err
 	}
 	s.mgr.VRF().TrySave()
 	updated.VRFID = v.ID
 	updated = s.mgr.StampSaved(updated)
+	if err := s.applyBinding(updated, prev, existed); err != nil {
+		if created {
+			s.dropRefusedVRF(v)
+		}
+		return err
+	}
+	s.notifyBindingCommit(prev, updated, existed)
+	return nil
+}
+
+// dropRefusedVRF deletes the VRF object a refused bind created (R24), the
+// way VrfDelete does: StartDelete waits for every writer holding the id
+// lease and runs the headend check, and the object goes only if it is still
+// bare. Anything else keeps it. A failed save is logged by TrySave; the
+// state file then keeps the object until the next successful save.
+func (s *VrfBgpServer) dropRefusedVRF(v vrf.VRF) {
+	if s.vrfRefCheck == nil {
+		return
+	}
+	mgr := s.mgr.VRF()
+	abort, err := mgr.StartDelete(v.Name, func(id uint32) error {
+		if id != v.ID {
+			return errors.New("the VRF was made again")
+		}
+		return s.vrfRefCheck(v.Name, id)
+	})
+	if err != nil {
+		return
+	}
+	if !mgr.DeleteIfBare(v.Name, v.ID) {
+		abort()
+		return
+	}
+	mgr.TrySave()
+}
+
+// applyBinding hands updated to the exporter, saves it and binds it,
+// undoing the exporter when the save or the bind fails.
+func (s *VrfBgpServer) applyBinding(updated, prev vrfbgp.Binding, existed bool) error {
 	undoExporter, err := s.applyExporterBinding(updated, prev, existed)
 	if err != nil {
 		return err
@@ -285,7 +335,6 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 		}
 		return undoExporter(err)
 	}
-	s.notifyBindingCommit(prev, updated, existed)
 	return nil
 }
 

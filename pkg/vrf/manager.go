@@ -277,13 +277,21 @@ func (v *VRF) clone() VRF {
 // a stable id even before any AC is configured. The returned VRF's ACs are a
 // copy (see clone). It fails only when a new VRF finds no id left.
 func (m *Manager) Ensure(name string) (VRF, error) {
+	v, _, err := m.EnsureNew(name)
+	return v, err
+}
+
+// EnsureNew is Ensure that also reports whether this call created the VRF,
+// so a caller whose change is then refused can drop it (DeleteIfBare).
+func (m *Manager) EnsureNew(name string) (VRF, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	_, had := m.byName[name]
 	v, err := m.ensureLocked(name)
 	if err != nil {
-		return VRF{}, err
+		return VRF{}, false, err
 	}
-	return v.clone(), nil
+	return v.clone(), !had, nil
 }
 
 func (m *Manager) ensureLocked(name string) (*VRF, error) {
@@ -559,6 +567,24 @@ func (m *Manager) Delete(name string) {
 	if !ok {
 		return
 	}
+	m.deleteLocked(name, v)
+}
+
+// DeleteIfBare deletes name only while it is still the object with id and
+// has no AC, device or bridge: what EnsureNew alone made. Another call that
+// gave it one in the meantime keeps it. It reports whether it deleted.
+func (m *Manager) DeleteIfBare(name string, id uint32) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.byName[name]
+	if !ok || name == GlobalVRFName || v.ID != id || len(v.ACs) != 0 || v.Device != nil || v.Bridge != nil {
+		return false
+	}
+	m.deleteLocked(name, v)
+	return true
+}
+
+func (m *Manager) deleteLocked(name string, v *VRF) {
 	delete(m.byName, name)
 	delete(m.byID, v.ID)
 	delete(m.deleting, name)

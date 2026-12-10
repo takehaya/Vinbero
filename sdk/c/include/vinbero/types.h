@@ -4,7 +4,10 @@
 /*
  * Public data structures exchanged between vinbero and plugins.
  *
- *   - struct sid_function_entry: lookup result in sid_function_map
+ *   - struct sid_function_entry: lookup result in sid_function_map. The
+ *     entry {action 0, flavor 0xFF, aux_index 0} is reserved: it marks a held
+ *     SID address, not a SID (sid_entry_is_held). vinbero drops its packets;
+ *     a plugin that looks the map up itself must not serve them either.
  *   - struct sid_aux_entry     : auxiliary data (union of per-behavior variants)
  *   - struct headend_entry     : lookup result in headend_v4_map / headend_v6_map
  *   - struct headend_v4_key / headend_v6_key: their {vrf_id, prefix} keys
