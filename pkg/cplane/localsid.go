@@ -12,6 +12,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"go.uber.org/zap"
 )
 
@@ -38,7 +39,7 @@ type locatorLayoutLookup interface {
 // SIDFunctionOps is the sid_function surface a local-SID reconcile needs.
 // *bpf.MapOperations satisfies it.
 type SIDFunctionOps interface {
-	CreateSidFunction(triggerPrefix string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error
+	CreateSidFunctionAs(triggerPrefix string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error
 	// Delete must check ownership and withdraw the exact entry's VRF grant
 	// before freeing its aux index, including on retries after partial deletion.
 	DeleteSidFunction(triggerPrefix string, requester bpf.OwnerTag) error
@@ -761,7 +762,7 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 		aux = bpf.NewSidAuxPluginRaw(want.AuxRaw)
 	}
 	prefix := formatSIDPrefix(sid, prefixLen)
-	if err := l.sids.CreateSidFunction(prefix, entry, aux, owner); err != nil {
+	if err := l.sids.CreateSidFunctionAs(prefix, entry, aux, owner, sidhold.Plugin(string(owner), want.Name, want.DecapVRF)); err != nil {
 		return 0, fmt.Errorf("local sid %q: install %s: %w", want.Name, prefix, err)
 	}
 	if want.DecapVRF != "" {

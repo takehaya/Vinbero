@@ -30,6 +30,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -45,7 +46,7 @@ const (
 // and remove the per-VRF Endpoint SID. Narrowing it to an interface keeps
 // the exporter unit-testable without a live BPF collection.
 type SidOps interface {
-	CreateSidFunction(triggerPrefix string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error
+	CreateSidFunctionAs(triggerPrefix string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error
 	DeleteSidFunction(triggerPrefix string, requester bpf.OwnerTag) error
 }
 
@@ -884,7 +885,7 @@ func (e *Exporter) installEndpointSID(vrf, locatorName string, ifindex uint32, a
 	}
 	entry := &bpf.SidFunctionEntry{Action: action}
 	aux := bpf.NewSidAuxL3Vrf(ifindex)
-	if err := e.sidOps.CreateSidFunction(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin); err != nil {
+	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, sidhold.VRF(vrf, action)); err != nil {
 		e.locators.ReleaseSID(sid)
 		return netip.Addr{}, err
 	}

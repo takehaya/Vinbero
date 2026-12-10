@@ -21,6 +21,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // pinnedFakeSIDOps is fakeSIDOps with the aux side of the map layer: the aux
@@ -43,8 +44,8 @@ func newPinnedFakeSIDOps() *pinnedFakeSIDOps {
 	}
 }
 
-func (f *pinnedFakeSIDOps) CreateSidFunction(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error {
-	if err := f.fakeSIDOps.CreateSidFunction(prefix, e, aux, owner); err != nil {
+func (f *pinnedFakeSIDOps) CreateSidFunctionAs(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error {
+	if err := f.fakeSIDOps.CreateSidFunctionAs(prefix, e, aux, owner, id); err != nil {
 		return err
 	}
 	if aux != nil {

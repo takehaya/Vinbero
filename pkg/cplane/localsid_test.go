@@ -11,6 +11,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // fakeAllocator hands out sequential SIDs from a pretend locator and
@@ -67,7 +68,8 @@ type fakeSIDOps struct {
 	installs  int
 	auxNext   uint16 // next aux index to stamp when an entry carries aux
 	ops       []string
-	grants    EndtVRFGrantOps // optional map-layer grant cleanup, as in MapOperations
+	grants    EndtVRFGrantOps             // optional map-layer grant cleanup, as in MapOperations
+	ids       map[string]sidhold.Identity // identity of the last install of each prefix
 }
 
 func newFakeSIDOps() *fakeSIDOps {
@@ -77,12 +79,16 @@ func newFakeSIDOps() *fakeSIDOps {
 	}
 }
 
-func (f *fakeSIDOps) CreateSidFunction(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error {
+func (f *fakeSIDOps) CreateSidFunctionAs(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if prefix == f.failOn {
 		return errors.New("simulated install failure")
 	}
+	if f.ids == nil {
+		f.ids = map[string]sidhold.Identity{}
+	}
+	f.ids[prefix] = id
 	if cur, ok := f.owners[prefix]; ok && cur != owner {
 		return bpf.ErrEntryOwnerMismatch
 	}
@@ -720,14 +726,14 @@ func TestLocalSIDSweepsLeftoversFromAPreviousRun(t *testing.T) {
 	alloc := &fakeAllocator{}
 	sids := newFakeSIDOps()
 	// As if a previous run had installed these under the same owner.
-	if err := sids.CreateSidFunction("fd00:9::1/128", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA); err != nil {
+	if err := sids.CreateSidFunctionAs("fd00:9::1/128", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA, sidhold.Anonymous); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if err := sids.CreateSidFunction("fd00:9::2/128", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA); err != nil {
+	if err := sids.CreateSidFunctionAs("fd00:9::2/128", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA, sidhold.Anonymous); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	// Another owner's entry must survive the sweep.
-	if err := sids.CreateSidFunction("fd00:9::9/128", &bpf.SidFunctionEntry{Action: 34}, nil, ownerB); err != nil {
+	if err := sids.CreateSidFunctionAs("fd00:9::9/128", &bpf.SidFunctionEntry{Action: 34}, nil, ownerB, sidhold.Anonymous); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
@@ -759,7 +765,7 @@ func TestLocalSIDSweepReleasesLeftoverFunctions(t *testing.T) {
 	sids := newFakeSIDOps()
 	set := NewLocalSIDSet(alloc, sids, nil, nil)
 	for _, p := range []string{"fd00:9::1/128", "fd00:9::3/128"} {
-		if err := sids.CreateSidFunction(p, &bpf.SidFunctionEntry{Action: 33}, nil, ownerA); err != nil {
+		if err := sids.CreateSidFunctionAs(p, &bpf.SidFunctionEntry{Action: 33}, nil, ownerA, sidhold.Anonymous); err != nil {
 			t.Fatalf("seed %s: %v", p, err)
 		}
 	}
@@ -788,10 +794,10 @@ func TestLocalSIDSweepReleasesLeftoverFunctions(t *testing.T) {
 func TestLocalSIDSweepKeepsASharedAddress(t *testing.T) {
 	alloc := &fakeAllocator{}
 	sids := newFakeSIDOps()
-	if err := sids.CreateSidFunction("fd00:9::/64", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA); err != nil {
+	if err := sids.CreateSidFunctionAs("fd00:9::/64", &bpf.SidFunctionEntry{Action: 33}, nil, ownerA, sidhold.Anonymous); err != nil {
 		t.Fatal(err)
 	}
-	if err := sids.CreateSidFunction("fd00:9::/128", &bpf.SidFunctionEntry{Action: 34}, nil, ownerB); err != nil {
+	if err := sids.CreateSidFunctionAs("fd00:9::/128", &bpf.SidFunctionEntry{Action: 34}, nil, ownerB, sidhold.Anonymous); err != nil {
 		t.Fatal(err)
 	}
 	set := NewLocalSIDSet(alloc, sids, nil, nil)

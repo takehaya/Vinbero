@@ -16,6 +16,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -70,7 +71,7 @@ func (r staticIntegrationVRFResolver) Resolve(string) (uint32, uint32, error) {
 
 type noopExportSIDOps struct{}
 
-func (noopExportSIDOps) CreateSidFunction(string, *bpf.SidFunctionEntry, *bpf.SidAuxEntry, bpf.OwnerTag) error {
+func (noopExportSIDOps) CreateSidFunctionAs(string, *bpf.SidFunctionEntry, *bpf.SidAuxEntry, bpf.OwnerTag, sidhold.Identity) error {
 	return nil
 }
 
