@@ -344,6 +344,12 @@ func TestSourcesTrapRemovesBeforeRestart(t *testing.T) {
 	src2.setRib(vpnPath(t, "10.1.1.0/24", "fd00:2::2"))
 	src2.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
 	waitDelivered(t, m2, "custom-behavior")
+	// WaitIdle covers the events accepted so far. The restart's replay is
+	// submitted later, by a goroutine of its own, so wait for it as well.
+	waitFor(t, "the restart's replay", func() bool {
+		st, _ := m2.StatsFor("custom-behavior")
+		return st.DeliveryIdle
+	})
 	if got := sortedV4(ops2); !slices.Equal(got, []string{"10.1.1.0/24"}) {
 		t.Fatalf("entries after the trap and the restart: %v", got)
 	}
