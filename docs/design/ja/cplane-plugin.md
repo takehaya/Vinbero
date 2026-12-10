@@ -462,12 +462,50 @@ group と reconciler が拒否した group (他 owner の key、quota など) �
 いない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
 です。key は 512 byte まで、source は group あたり 1,024 個までです。
 
-replay は plugin の状態を全部言い直すものなので、replay の後の最初の適用で、
-replay の間に宣言されなかった group を消します。最初の replay、入力を失った
-後の replay、instance の開始の後の replay のどれも同じです。この削除が失敗
-したときは、replay で宣言された group を残したまま削除だけを再試行します。
+host が受け取った宣言の commit は、適用できずに残した group があっても成功を
+返し、残した group は plugin の出力の状態 (output failure) に名前が出ます。
+plugin は同じ宣言を送り直しません。commit が失敗するのは host が何も受け取ら
+なかったときです。まだ適用していない宣言が上限を超えたとき (拒否として返し
+ます)、put が失敗したとき、開いている transaction が上限に達して begin を
+断ったとき、host 自身が失敗したときがこれに当たります。このとき host は
+plugin の入力を replay し直し、その replay で plugin が宣言したものを、受け
+取れなかった宣言の代わりにします。replay は失敗の 1 秒後に始め、続けて受け
+取れないたびに待ちを倍にします。replay の宣言を受け取ってから 1 分以内の失敗は
+続きとして数えます。5 回続けて replay しても受け取れなければ replay をやめ、
+error を 1 回 log に出し、出力の状態に理由を出します。その後に別の理由 (入力の
+喪失、instance の再起動、登録) で行った replay の宣言を受け取れば、replay を
+やめた状態は終わります。plugin が自分で transaction を abort したときは replay しません。
+
+replay は plugin の状態を全部言い直すものです。plugin は replay の間に、残し
+たい group をすべて宣言します。経路が届くたびに宣言しても、replay の終わりに
+まとめて宣言してもかまいません。そのうえで、replay が始まってから残したい
+group をすべて宣言したことを、GROUPS の transaction で 1 回述べます
+(`groups_complete`、SDK では `CompleteGroups`)。host はその transaction を
+受け取り、replay が始まってから GROUPS の transaction を 1 つも断っていなけ
+れば、replay が始まってから宣言されなかった group を消します。replay の間に
+述べたときは公開のときに、公開の後に述べたときはその commit のときに消します。
+最初の replay、入力を失った後の replay、instance の開始の後の replay のどれも
+同じです。この削除が失敗したときは、宣言された group を残したまま削除だけを
+再試行します。
+
+述べないかぎり、宣言されなかったことを理由に group を消すことはありません。
+plugin が group を作れなかったときや送れなかったときは、述べなければ前の
+group が残ります。空でない key の group を持つ plugin が、replay の公開の時点でまだ
+述べていなければ、host は error を 1 回 log に出し、出力の状態に完了を述べて
+いないことを出します。metric はありません。plugin の stats の出力の状態
+(`vinbero` の CLI と RPC) で見ます。述べていない状態の間も、host が最後に受け取った
+宣言の group は転送を続けます。経路の変化に応じた宣言 (取り下げで空にした
+group など) は普段どおり適用し、入力を失ったときは普段どおり owner の headend
+を全部消します。replay に現れなかった経路の group は、plugin が述べるまで
+残ります。plugin が述べるか、登録の更新で instance が替わるか、登録を解除
+すると、述べていない状態は終わります。停止 (dead) した plugin の出力は残り、
+出力の状態の表示も残ります。replay を 5 回続けて受け取れずに止まった状態は、
+述べていない状態が operator の対処まで続くものです。
+
 登録の更新で前の instance の出力をそのまま引き継ぐときは group の記録も引き
-継ぐので、新しい instance の replay で宣言されなかった group が消えます。
+継ぐので、新しい instance が述べた時点で、その replay で宣言されなかった group
+が消えます。前の instance が述べていない状態や、宣言を断られた状態でも引き
+継ぎます。
 入力を失うと、composition と同じく host が owner の headend を全部消し、
 group の記録も捨てます。owner の出力を消す flush (登録の解除、scope の縮小)
 は、まだ適用していない宣言も捨てます。
@@ -1492,9 +1530,10 @@ headend scope が IPv6 prefix だけなら IPv4 の経路を一切受け付け�
 observer は設定を解釈せず BGPPath 機能を確認し、MUP と EVPN は context input envelope を decode します。
 独自 behavior は input policy なしで登録すると JSON の設定をそのまま受け取り、input policy 付きで登録すると envelope を decode して payload を同じ JSON の設定として読みます。
 input policy 付きのとき、host は転送の宣言を composition と group 単位の宣言でしか受け付けません。
-そのため独自 behavior は headend の集合を composition で宣言し、各 entry を、その prefix に選んだ path が持つ input context のうち host が並べた順で最初のものに置きます。
+そのため独自 behavior は既定では headend の集合を composition で宣言し、各 entry を、その prefix に選んだ path が持つ input context のうち host が並べた順で最初のものに置きます。
+`routing.headend_groups` を指定すると prefix ごとに 1 つの group で宣言します。key は prefix で、選んだ path の source handle を source に書きます。経路が変わったときは変わった prefix の group だけを宣言するので、1 回の宣言の手間は経路の数によりません。host の全量 apply (30 秒ごと) は、そのときだけ全部の entry を書き直します。replay の終わりには全部の prefix を宣言します。plugin は、host がまだ受け取っていない内容を持つ prefix の集合を持ち、event、tick、replay の終わりのたびにそこから宣言します。1 回の commit は 1,024 group までです。prefix が集合から出るのは、それを宣言した commit を host が受け取ったときだけです。host が受け取らなかった commit の後は、1、2、4 … tick (最大 64 tick) 待ってから宣言し直します。replay が始まると集合は空になり、待ちも終わります。
 revision は instance の中で宣言ごとに増やし、replay を跨いでも戻しません。
-host は composition に encap source を貸さないので `routing.headend_source` が必須です。
+host は composition にも group にも encap source を貸さないので `routing.headend_source` が必須です。
 input policy 付きの広告には対応していないので、広告する設定は登録時に拒否します。
 広告する場合は input policy なしで登録します。
 local SID は確保します。

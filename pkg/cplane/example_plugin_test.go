@@ -22,7 +22,7 @@ import (
 // initializer -- which is what makes it worth testing against the host.
 // Building it needs standard Go (make cplane-example), so the test skips when
 // the artifact is not there rather than failing on a missing toolchain.
-func examplePlugin(t *testing.T) []byte {
+func examplePlugin(t testing.TB) []byte {
 	t.Helper()
 	if nativeExampleTests() {
 		return nil

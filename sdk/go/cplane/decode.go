@@ -233,6 +233,11 @@ func decodeRouteExtendedField(d *wire.Decoder, out *Route) bool {
 		return decodeBytesCopy(d, &out.OpaqueNLRI)
 	case 23:
 		return decodeBytesCopy(d, &out.OpaqueRouteKey)
+	case 24:
+		if d.Type != wire.Varint {
+			return false
+		}
+		out.SourceHandle = d.Uint
 	}
 	return true
 }

@@ -63,6 +63,10 @@ type Config struct {
 	// Otherwise an empty HeadendPrefixes accepts every IPv4 prefix.
 	ReceiveNone bool
 	AuxRaw      []byte
+	// HeadendGroups declares the headends under an input policy one group
+	// per prefix (Client.ApplyGroups) rather than as one composition, so a
+	// route change costs the prefixes it touches.
+	HeadendGroups bool
 }
 
 // SubSubTLVSpec is one JSON-configured custom Prefix-SID Information
@@ -98,6 +102,7 @@ type Routing struct {
 	LargeCommunities    *[]string        `json:"large_communities"`
 	MatchSubSubTLVType  *uint8           `json:"match_sub_sub_tlv_type"`
 	MatchLargeCommunity *string          `json:"match_large_community"`
+	HeadendGroups       *bool            `json:"headend_groups"`
 }
 
 type configuration struct {
@@ -326,6 +331,7 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 	if err = r.resolveReceiveMetadataFilters(&c); err != nil {
 		return Config{}, err
 	}
+	c.HeadendGroups = r.HeadendGroups != nil && *r.HeadendGroups
 	advertises := r.Prefix != nil || r.VRF != nil || r.NextHop != nil
 	if !advertises && r.Locator == nil && r.Slot == nil && r.DecapVRF == nil && r.ArgumentLen == nil {
 		return c, nil

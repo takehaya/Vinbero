@@ -26,9 +26,15 @@ const (
 // transaction: by the entry and byte limits of the GROUPS kind.
 //
 // A replay (the first one, one after lost input, a new instance) restates
-// the plugin's whole state. It is an epoch: every keyed group the replay did
-// not declare is removed at the first apply after it, and until that
-// removal succeeds the epoch remembers which keys the replay declared.
+// the plugin's whole state. It opens an epoch, which remembers the keys
+// declared since. The epoch ends when the plugin states, in a transaction
+// the host took, that it has declared every group it wants since the replay
+// began (groups_complete): the first apply after that removes every keyed
+// group not declared in the epoch, and is retried until the removal
+// succeeded. Until the statement nothing is removed for not having been
+// declared, because a plugin that could not build or send a group has said
+// nothing about it; a statement in an epoch in which the host refused a
+// transaction does not count either (groups_resync.go).
 
 // pendingGroup is one group declared and not applied yet, with what it
 // counts against the pending limits.
@@ -73,10 +79,10 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 	}
 	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS
 	if limit := p.entryLimit(kind); entries > limit {
-		return fmt.Errorf("pending groups would hold %d entries, limit %d", entries, limit)
+		return &pendingLimitError{fmt.Sprintf("pending groups would hold %d entries, limit %d", entries, limit)}
 	}
 	if limit := p.byteLimit(kind); bytes > limit {
-		return fmt.Errorf("pending groups would hold %d bytes, limit %d", bytes, limit)
+		return &pendingLimitError{fmt.Sprintf("pending groups would hold %d bytes, limit %d", bytes, limit)}
 	}
 	if p.groupDecl == nil {
 		p.groupDecl = make(map[string]*pendingGroup, len(txn.groups))
@@ -91,7 +97,16 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 		}
 	}
 	p.groupEntries, p.groupBytes = entries, bytes
+	if txn.complete && p.groupEpoch {
+		p.groupComplete = true
+	}
 	return nil
+}
+
+// groupSweepDueLocked reports whether the next apply removes the keyed
+// groups the epoch did not declare. The caller holds p.mu.
+func (p *PluginOps) groupSweepDueLocked() bool {
+	return p.groupEpoch && p.groupComplete && p.groupRefused == ""
 }
 
 // groupBytes is what one group counts against the byte limit: its size in
@@ -99,6 +114,14 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 func groupBytes(g *v1.PluginGroupReplace) int {
 	return proto.Size(&v1.PluginApplyChunk{GroupReplaces: []*v1.PluginGroupReplace{g}})
 }
+
+// pendingLimitError refuses a declaration that would hold more pending
+// than the limits allow. It is a denial, like a spent quota. The plugin
+// does not declare again for it: see groups_resync.go.
+type pendingLimitError struct{ msg string }
+
+func (e *pendingLimitError) Error() string { return e.msg }
+func (e *pendingLimitError) Denied() bool  { return true }
 
 func checkGroup(g *v1.PluginGroupReplace) error {
 	if g.Key == "" {
@@ -127,9 +150,10 @@ func (p *PluginOps) dropPendingGroupLocked(key string) {
 func (p *PluginOps) clearGroupsLocked() {
 	p.groupDecl = nil
 	p.groupEntries, p.groupBytes = 0, 0
-	p.groupEpoch = false
+	p.groupEpoch, p.groupComplete = false, false
 	p.groupEpochKeys = nil
 	p.groupFailure = ""
+	p.groupRefused, p.groupRefusalNew = "", false
 }
 
 // startGroupEpochLocked drops what is pending and makes the next apply an
@@ -158,17 +182,22 @@ func (p *PluginOps) applyPendingGroups() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	if !p.groupsLiveLocked() || (len(p.groupDecl) == 0 && !p.groupEpoch) {
+	sweep, epoch := p.groupSweepDueLocked(), p.inputEpoch
+	if !p.groupsLiveLocked() || (len(p.groupDecl) == 0 && !sweep) {
 		p.mu.Unlock()
 		return nil
 	}
-	pending := maps.Clone(p.groupDecl)
-	decl := make(map[string]*v1.PluginGroupReplace, len(pending))
-	for key, pg := range pending {
-		decl[key] = pg.g
+	// Copied entry by entry: a clone keeps the capacity a replay grew the
+	// map to, which would make every later apply cost the replay's size.
+	pending := make(map[string]*pendingGroup, len(p.groupDecl))
+	decl := make(map[string]*v1.PluginGroupReplace, len(p.groupDecl))
+	for key, pg := range p.groupDecl {
+		pending[key], decl[key] = pg, pg.g
 	}
-	sweep, epoch := p.groupEpoch, p.inputEpoch
-	declared := maps.Clone(p.groupEpochKeys)
+	var declared map[string]bool
+	if sweep {
+		declared = maps.Clone(p.groupEpochKeys)
+	}
 	p.mu.Unlock()
 
 	failed, sweepErr := p.applyGroupsLocked(decl, sweep, declared)
@@ -180,13 +209,19 @@ func (p *PluginOps) applyPendingGroups() error {
 			p.dropPendingGroupLocked(key)
 		}
 	}
+	if len(p.groupDecl) == 0 {
+		p.groupDecl = nil
+	}
 	if sweep && sweepErr == nil && p.inputEpoch == epoch {
-		p.groupEpoch = false
+		p.groupEpoch, p.groupComplete = false, false
 		p.groupEpochKeys = nil
+		p.endUnstatedLocked()
 	}
 	// A declared key matters to the epoch's removal only while its group
-	// exists or is pending.
-	for key := range p.groupEpochKeys {
+	// exists or is pending, and only this apply's keys can have stopped:
+	// an epoch stays open as long as the plugin does not end it, so this
+	// must not cost its size on every apply.
+	for key := range pending {
 		if _, held := p.groups.groups[key]; !held && p.groupDecl[key] == nil {
 			delete(p.groupEpochKeys, key)
 		}

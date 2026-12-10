@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -26,11 +27,21 @@ func grp(key string, hostSeg ...[2]byte) *v1.PluginGroupReplace {
 }
 
 func putGroups(p *PluginOps, groups ...*v1.PluginGroupReplace) error {
+	return commitGroups(p, false, groups...)
+}
+
+// completeGroups commits groups with the statement that the plugin has
+// declared every group it wants since its last replay began.
+func completeGroups(p *PluginOps, groups ...*v1.PluginGroupReplace) error {
+	return commitGroups(p, true, groups...)
+}
+
+func commitGroups(p *PluginOps, complete bool, groups ...*v1.PluginGroupReplace) error {
 	g, err := p.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS))
 	if err != nil {
 		return err
 	}
-	b, err := proto.Marshal(&v1.PluginApplyChunk{GroupReplaces: groups})
+	b, err := proto.Marshal(&v1.PluginApplyChunk{GroupReplaces: groups, GroupsComplete: complete})
 	if err != nil {
 		return err
 	}
@@ -39,6 +50,17 @@ func putGroups(p *PluginOps, groups ...*v1.PluginGroupReplace) error {
 		return err
 	}
 	return p.ApplyCommit(g)
+}
+
+// putGroupsKept commits groups the host accepts and reports what it keeps
+// for retry: the commit succeeds, and the failure is in the output state.
+func putGroupsKept(t *testing.T, p *PluginOps, groups ...*v1.PluginGroupReplace) string {
+	t.Helper()
+	if err := putGroups(p, groups...); err != nil {
+		t.Fatalf("an accepted declaration failed its commit: %v", err)
+	}
+	_, _, failure := p.OutputState()
+	return failure
 }
 
 // owned lists the v4 prefixes the plugin holds, with their segment's last
@@ -157,12 +179,9 @@ func TestGroupsFailureIsKeptPerGroup(t *testing.T) {
 	}
 	outOfScope := grp("c", [2]byte{9, 9})
 	outOfScope.Headends[0].TriggerPrefix = "172.16.0.0/16"
-	err := putGroups(p, grp("b", [2]byte{1, 5}, [2]byte{2, 2}), outOfScope, grp("d", [2]byte{4, 4}))
-	if err == nil {
-		t.Fatal("the failing groups were not reported")
-	}
-	if !strings.Contains(err.Error(), `group "b"`) || !strings.Contains(err.Error(), `group "c"`) {
-		t.Errorf("err = %v, want b and c named", err)
+	failure := putGroupsKept(t, p, grp("b", [2]byte{1, 5}, [2]byte{2, 2}), outOfScope, grp("d", [2]byte{4, 4}))
+	if !strings.Contains(failure, `group "b"`) || !strings.Contains(failure, `group "c"`) {
+		t.Errorf("failure = %q, want b and c named", failure)
 	}
 	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.4/32/4")
 	if keys := slices.Sorted(mapsKeys(p.groupDecl)); !slices.Equal(keys, []string{"b", "c"}) || p.inputHandoffClean() {
@@ -192,9 +211,9 @@ func mapsKeys[V any](m map[string]V) func(func(string) bool) {
 }
 
 // A replay restates the plugin's state. What it declares is held until the
-// publication barrier and applied there, and the keyed groups it did not
-// declare are removed with it; the composition's headends are not a keyed
-// group and stay.
+// publication barrier and applied there, and once the plugin states its
+// declaration complete the keyed groups it did not declare are removed;
+// the composition's headends are not a keyed group and stay.
 func TestGroupsReplayIsAnEpoch(t *testing.T) {
 	p, f := compositionOps(t)
 	if err := putComposition(p, forwardingComposition(1, [2]byte{7, 7})); err != nil {
@@ -204,7 +223,7 @@ func TestGroupsReplayIsAnEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.beginInputReplay()
-	if err := putGroups(p, grp("a", [2]byte{1, 3})); err != nil {
+	if err := completeGroups(p, grp("a", [2]byte{1, 3})); err != nil {
 		t.Fatal(err)
 	}
 	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.2/32/2", "10.0.0.7/32/7")
@@ -223,6 +242,9 @@ func TestGroupsReplayIsAnEpoch(t *testing.T) {
 	}
 	// A replay that declares no group removes them all.
 	p.beginInputReplay()
+	if err := completeGroups(p); err != nil {
+		t.Fatal(err)
+	}
 	if err := p.finishInputReplay(); err != nil {
 		t.Fatal(err)
 	}
@@ -270,8 +292,8 @@ func TestGroupsShareOwnershipWithTheComposition(t *testing.T) {
 	if err := putComposition(p, forwardingComposition(1, [2]byte{1, 1})); err != nil {
 		t.Fatal(err)
 	}
-	if err := putGroups(p, grp("a", [2]byte{1, 1})); err == nil || !strings.Contains(err.Error(), `held by group ""`) {
-		t.Fatalf("group claiming the composition's entry: %v", err)
+	if failure := putGroupsKept(t, p, grp("a", [2]byte{1, 1})); !strings.Contains(failure, `held by group ""`) {
+		t.Fatalf("group claiming the composition's entry: %q", failure)
 	}
 	if err := putComposition(p, forwardingComposition(2)); err != nil {
 		t.Fatal(err)
@@ -330,7 +352,7 @@ func TestGroupsEpochRemovalFailureKeepsDeclaredGroups(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.beginInputReplay()
-	if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
+	if err := completeGroups(p, grp("a", [2]byte{1, 1})); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.finishInputReplay(); err != nil {
@@ -362,9 +384,8 @@ func TestGroupsSwapSurvivesAnUnrelatedRefusal(t *testing.T) {
 	if err := f.CreateHeadendV4("10.0.0.5/32", groupEntry(5), bpf.OwnerRPC); err != nil {
 		t.Fatal(err)
 	}
-	err := putGroups(p, grp("a", [2]byte{2, 2}), grp("b", [2]byte{1, 1}), grp("c", [2]byte{5, 5}))
-	if err == nil || !strings.Contains(err.Error(), `group "c"`) {
-		t.Fatalf("err = %v, want group c refused", err)
+	if failure := putGroupsKept(t, p, grp("a", [2]byte{2, 2}), grp("b", [2]byte{1, 1}), grp("c", [2]byte{5, 5})); !strings.Contains(failure, `group "c"`) {
+		t.Fatalf("failure = %q, want group c refused", failure)
 	}
 	if holder := p.groups.byOutput[headendOutput{af: AFv4, id: bpf.HeadendID{Prefix: "10.0.0.1/32"}}]; holder != "b" {
 		t.Errorf("10.0.0.1 held by %q after the swap", holder)
@@ -385,7 +406,7 @@ func TestGroupsPartialWriteFailureConverges(t *testing.T) {
 		t.Fatal(err)
 	}
 	failCreate(f, "10.0.0.4/32")
-	if err := putGroups(p, grp("a", [2]byte{1, 7}, [2]byte{3, 3}, [2]byte{4, 4})); err == nil {
+	if failure := putGroupsKept(t, p, grp("a", [2]byte{1, 7}, [2]byte{3, 3}, [2]byte{4, 4})); failure == "" {
 		t.Fatal("the injected failure was not reported")
 	}
 	failCreate(f, "")
@@ -403,7 +424,7 @@ func TestGroupsFlushDropsPendingGroups(t *testing.T) {
 	if err := f.CreateHeadendV4("10.0.0.5/32", groupEntry(5), bpf.OwnerRPC); err != nil {
 		t.Fatal(err)
 	}
-	if err := putGroups(p, grp("a", [2]byte{1, 1}), grp("b", [2]byte{5, 5})); err == nil {
+	if failure := putGroupsKept(t, p, grp("a", [2]byte{1, 1}), grp("b", [2]byte{5, 5})); failure == "" {
 		t.Fatal("group b was applied over another owner's entry")
 	}
 	if err := p.Flush(); err != nil {
@@ -465,7 +486,7 @@ func TestGroupsPreservedHandoffRemovesUndeclaredGroups(t *testing.T) {
 	old.retire()
 	next.inheritGroups(old)
 	next.beginInputReplay()
-	if err := putGroups(next, grp("a", [2]byte{1, 1})); err != nil {
+	if err := completeGroups(next, grp("a", [2]byte{1, 1})); err != nil {
 		t.Fatal(err)
 	}
 	if err := next.finishInputReplay(); err != nil {
@@ -487,9 +508,8 @@ func TestGroupsClaimOnAKeptEntryDoesNotBlockItsHolder(t *testing.T) {
 	if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
 		t.Fatal(err)
 	}
-	err := putGroups(p, grp("a", [2]byte{1, 5}), grp("b", [2]byte{1, 1}))
-	if err == nil || !strings.HasPrefix(err.Error(), `group "b"`) || strings.Contains(err.Error(), "\n") {
-		t.Fatalf("err = %v, want only group b refused", err)
+	if failure := putGroupsKept(t, p, grp("a", [2]byte{1, 5}), grp("b", [2]byte{1, 1})); !strings.HasPrefix(failure, `groups: group "b"`) || strings.Contains(failure, "\n") {
+		t.Fatalf("failure = %q, want only group b refused", failure)
 	}
 	wantOwned(t, p, f, "10.0.0.1/32/5")
 	if keys := slices.Sorted(mapsKeys(p.groupDecl)); !slices.Equal(keys, []string{"b"}) {
@@ -510,7 +530,7 @@ func TestGroupsRetireKeepsTheHandoffUnclean(t *testing.T) {
 	if !p.inputHandoffClean() {
 		t.Fatal("clean plugin reported unclean")
 	}
-	if err := putGroups(p, grp("a", [2]byte{5, 5})); err == nil {
+	if failure := putGroupsKept(t, p, grp("a", [2]byte{5, 5})); failure == "" {
 		t.Fatal("group a was applied over another owner's entry")
 	}
 	p.retire()
@@ -531,7 +551,78 @@ func TestGroupsPendingBytesCountFraming(t *testing.T) {
 			t.Fatalf("%s within the limit: %v", key, err)
 		}
 	}
-	if err := putGroups(p, &v1.PluginGroupReplace{Key: "z"}); err == nil || !strings.Contains(err.Error(), "pending groups would hold") {
-		t.Fatalf("a third group over %d pending bytes: %v", p.maxBytes, err)
+	var denied interface{ Denied() bool }
+	if err := putGroups(p, &v1.PluginGroupReplace{Key: "z"}); err == nil || !strings.Contains(err.Error(), "pending groups would hold") || !errors.As(err, &denied) {
+		t.Fatalf("a third group over %d pending bytes: %v, want a denial", p.maxBytes, err)
+	}
+}
+
+// A newer declaration of a key merged while an apply of the older one is
+// in progress is not lost when that apply finishes: it stays pending, and
+// the apply its own commit runs installs it.
+func TestGroupsNewerDeclarationDuringAnApplyStaysPending(t *testing.T) {
+	p, f := compositionOps(t)
+	merged := false
+	f.beforeCreate = func(prefix string) {
+		if prefix != "10.0.0.1/32" || merged {
+			return
+		}
+		merged = true
+		// What a concurrent commit does before it waits for applyMu.
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if err := p.mergeGroupsLocked(&applyTxn{inputEpoch: p.inputEpoch, groups: []*v1.PluginGroupReplace{grp("a", [2]byte{1, 9})}}); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
+		t.Fatal(err)
+	}
+	f.beforeCreate = nil
+	if !merged {
+		t.Fatal("the hook did not run during the apply")
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/1")
+	if pending := p.groupDecl["a"]; pending == nil || pending.g.Headends[0].Segments[0] != "fd00:a::9" {
+		t.Fatalf("the newer declaration was dropped: %v", p.groupDecl)
+	}
+	if err := p.applyPendingGroups(); err != nil {
+		t.Fatal(err)
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/9")
+	if p.PendingDeclarations() != 0 {
+		t.Errorf("pending after the second apply: %d", p.PendingDeclarations())
+	}
+}
+
+// An epoch that removes several groups and fails on one of them removes
+// the others, keeps the group the replay declared, and retries only the
+// failed removal, which then succeeds.
+func TestGroupsEpochRemovalFailingPartwayRetriesOnlyWhatFailed(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := putGroups(p, grp("x", [2]byte{9, 9}), grp("y", [2]byte{8, 8}), grp("z", [2]byte{7, 7})); err != nil {
+		t.Fatal(err)
+	}
+	p.beginInputReplay()
+	if err := completeGroups(p, grp("a", [2]byte{1, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	failDelete(f, "10.0.0.8/32")
+	err := p.Publish()
+	if err == nil || !strings.Contains(err.Error(), `group "y"`) || strings.Contains(err.Error(), `group "x"`) || strings.Contains(err.Error(), `group "z"`) {
+		t.Fatalf("err = %v, want only the removal of y reported", err)
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.8/32/8")
+	if keys := slices.Sorted(mapsKeys(p.groups.groups)); !slices.Equal(keys, []string{"a", "y"}) || !p.groupEpoch {
+		t.Fatalf("groups %v, epoch pending %t", keys, p.groupEpoch)
+	}
+	failDelete(f, "")
+	p.RetryPending()
+	wantOwned(t, p, f, "10.0.0.1/32/1")
+	if p.groupEpoch || p.PendingDeclarations() != 0 {
+		t.Errorf("after the retry: epoch %t, pending %d", p.groupEpoch, p.PendingDeclarations())
 	}
 }

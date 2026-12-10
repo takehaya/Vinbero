@@ -365,7 +365,7 @@ func testBindings() *fakeBindingSource {
 // for it. Delivery is asynchronous -- a guest call must not run on the BGP
 // watch goroutine -- so a test that emits and immediately asserts would
 // race the worker.
-func waitDelivered(t *testing.T, m *Manager, name string) {
+func waitDelivered(t testing.TB, m *Manager, name string) {
 	t.Helper()
 	if !m.WaitIdle(name, 5*time.Second) {
 		t.Fatalf("plugin %q did not consume its events within the timeout", name)

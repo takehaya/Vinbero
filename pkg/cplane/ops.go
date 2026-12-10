@@ -57,15 +57,31 @@ type PluginOps struct {
 	// applied. It is read and changed under applyMu.
 	groups groupStore
 	// groupDecl is the GROUPS declarations not applied yet, by key, and
-	// groupEntries and groupBytes what they hold. groupEpoch is whether the
-	// next apply removes the keyed groups the current replay did not
-	// declare, and groupEpochKeys the keys it declared. groupFailure is why
-	// the last apply left some pending. See groups_apply.go. Guarded by mu.
+	// groupEntries and groupBytes what they hold. groupEpoch is whether a
+	// replay began whose undeclared keyed groups have not been removed yet,
+	// groupEpochKeys the keys declared since it began, and groupComplete
+	// whether the plugin stated that declaration complete. groupFailure is
+	// why the last apply left some pending. See groups_apply.go. Guarded by
+	// mu.
 	groupDecl                map[string]*pendingGroup
 	groupEntries, groupBytes int
 	groupEpoch               bool
 	groupEpochKeys           map[string]bool
+	groupComplete            bool
 	groupFailure             string
+	// groupRefused is why the host did not take a GROUPS transaction since
+	// the current replay began ("" when it took them all), groupRefusalNew
+	// whether the manager has yet to hear of it, and groupRepairStopped
+	// that the manager gave up replaying for it. See groups_resync.go.
+	// Guarded by mu.
+	groupRefused       string
+	groupRefusalNew    bool
+	groupRepairStopped bool
+	// groupUnstated is set when a replay was published and the plugin, which
+	// holds keyed groups, has not stated its declaration complete since; it
+	// stays set across later replays until a statement is taken. Guarded by
+	// mu.
+	groupUnstated bool
 	// guard bounds which keys this plugin may name, and derives the parts
 	// of an advertisement that are not the plugin's to spell. A nil guard
 	// permits nothing: a plugin whose operator said nothing about where it
@@ -158,6 +174,9 @@ type applyTxn struct {
 	routes  []AdvertisedRoute
 	sids    []LocalSID
 	groups  []*v1.PluginGroupReplace
+	// complete is a GROUPS transaction's statement that the plugin has
+	// declared every group it wants since its last replay began.
+	complete bool
 }
 
 // PluginOpsConfig builds a PluginOps.
@@ -358,8 +377,8 @@ func (p *PluginOps) ApplyBegin(kind uint32) (uint64, error) {
 	if p.strictInputs && p.inputFault != "" {
 		return 0, fmt.Errorf("input incomplete: %s", p.inputFault)
 	}
-	if len(p.open) >= p.maxOpen {
-		return 0, fmt.Errorf("apply begin: %d transactions already open, limit %d", len(p.open), p.maxOpen)
+	if err := p.openLimitLocked(applyKind); err != nil {
+		return 0, err
 	}
 	p.nextGen++
 	gen := p.nextGen
@@ -465,6 +484,14 @@ func transactionEntryLimit(q Quotas, kind v1.PluginApplyKind) int {
 // the data plane here: a chunk that arrives and is then followed by a trap
 // must leave no trace.
 func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
+	err := p.applyPut(generation, chunk)
+	if err != nil {
+		p.refuseGroupsOf(generation, err.Error())
+	}
+	return err
+}
+
+func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	var msg v1.PluginApplyChunk
 	if err := proto.Unmarshal(chunk, &msg); err != nil {
 		return fmt.Errorf("apply put: decode chunk: %w", err)
@@ -496,6 +523,7 @@ func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
 		txn.groups = append(txn.groups, msg.GroupReplaces...)
+		txn.complete = txn.complete || msg.GroupsComplete
 		txn.bytes += size
 		return nil
 	}
@@ -549,7 +577,7 @@ func (p *PluginOps) Publish() error {
 		p.mu.Unlock()
 		return fmt.Errorf("plugin registration retired")
 	}
-	if p.published && len(p.staged) == 0 && len(p.groupDecl) == 0 && !p.groupEpoch {
+	if p.published && len(p.staged) == 0 && len(p.groupDecl) == 0 && !p.groupSweepDueLocked() {
 		p.mu.Unlock()
 		return nil
 	}
@@ -685,7 +713,7 @@ func (p *PluginOps) PendingDeclarations() int {
 	n := len(p.pending)
 	if p.groupsLiveLocked() {
 		n += len(p.groupDecl)
-		if p.groupEpoch {
+		if p.groupSweepDueLocked() {
 			n++
 		}
 	}
@@ -703,12 +731,7 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 	txn, ok := p.open[generation]
 	if ok && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
 		delete(p.open, generation)
-		err := p.mergeGroupsLocked(txn)
-		p.mu.Unlock()
-		if err != nil {
-			return fmt.Errorf("apply commit: %w", err)
-		}
-		return p.applyPendingGroups()
+		return p.commitGroupsLocked(txn)
 	}
 	if ok && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION && (txn.composition == nil || txn.composition.DesiredRevision == 0 || txn.composition.DesiredRevision < p.desiredRevision) {
 		delete(p.open, generation)
@@ -1138,7 +1161,7 @@ func checkChunkKind(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	if len(msg.GetLocalSids()) > 0 && kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
 		unexpected = append(unexpected, "local SIDs")
 	}
-	if len(msg.GetGroupReplaces()) > 0 && kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+	if (len(msg.GetGroupReplaces()) > 0 || msg.GetGroupsComplete()) && kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
 		unexpected = append(unexpected, "group replaces")
 	}
 	if len(unexpected) > 0 {
@@ -1315,12 +1338,18 @@ func (p *PluginOps) DiscardTransactions() {
 
 // inputHandoffClean can also be checked after retirement, when inputReady has
 // been cleared. Registration separately requires readiness before teardown.
+//
+// An open groups epoch does not make it unclean: the groups installed are
+// ones the plugin declared, and the successor's own epoch removes those it
+// does not declare again. An epoch stays open until the plugin states its
+// declaration complete, so requiring it closed would flush a plugin that
+// had a declaration refused, or has not stated one, at every replacement.
 func (p *PluginOps) inputHandoffClean() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.strictInputs && p.inputFault == "" && !p.inputCleanupPending &&
 		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0 &&
-		len(p.groupDecl) == 0 && !p.groupEpoch && p.groupFailure == ""
+		len(p.groupDecl) == 0 && p.groupFailure == ""
 }
 
 // retire fences saved callbacks and transactions before the owner is handed off.
