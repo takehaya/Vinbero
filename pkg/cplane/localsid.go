@@ -790,17 +790,19 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 // DecapVRF is the VRF a DecapVRF declaration resolves to, read from one VRF
 // object: the kernel ifindex of its L3 device, which the grant records, and
 // its vrf_id, which the SID's identity carries (sidhold.VRFRef) so that a VRF
-// made again under the same name is another VRF.
+// made again under the same name is another VRF. Saved says the id is on
+// disk; a SID for an unsaved id is sidhold.Unknown.
 type DecapVRF struct {
 	Ifindex uint32
 	ID      uint32
+	Saved   bool
 }
 
 func (d DecapVRF) ref(name string) sidhold.VRFRef {
 	if name == "" {
 		return sidhold.VRFRef{}
 	}
-	return sidhold.VRFRef{Name: name, ID: d.ID}
+	return sidhold.VRFRef{Name: name, ID: d.ID, Saved: d.Saved}
 }
 
 // decapVRF resolves the VRF a DecapVRF declaration names. The caller holds

@@ -31,7 +31,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	"github.com/takehaya/vinbero/pkg/sidhold"
-	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -44,14 +43,11 @@ const (
 )
 
 // bindingVRF names the VRF object b is for: b.VRFID, which the binding
-// registry sets when it ensures the object. A named VRF never has id 0, so a
-// named binding with id 0 came from no registry; it gets no SID, since its
-// identity could not tell that VRF from a later one of the same name.
-func bindingVRF(b vrfbgp.Binding) (sidhold.VRFRef, error) {
-	if b.VRFID == vrf.GlobalVRFID && !vrf.IsGlobalName(b.VRFName) {
-		return sidhold.VRFRef{}, fmt.Errorf("vrf %q: the binding names no VRF object", b.VRFName)
-	}
-	return sidhold.VRFRef{Name: b.VRFName, ID: b.VRFID}, nil
+// registry sets when it ensures the object, and b.VRFSaved. A binding whose
+// id is not on disk (or that names no object, id 0) makes its SIDs' identity
+// sidhold.Unknown.
+func bindingVRF(b vrfbgp.Binding) sidhold.VRFRef {
+	return sidhold.VRFRef{Name: b.VRFName, ID: b.VRFID, Saved: b.VRFSaved}
 }
 
 // SidOps is the subset of bpf.MapOperations the exporter needs to install
@@ -437,10 +433,7 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		return table, nil
 	}
 
-	ref, err := bindingVRF(b)
-	if err != nil {
-		return 0, err
-	}
+	ref := bindingVRF(b)
 	v4SID, err := e.installEndpointSID(ref, b.DefaultLocator, ifindex, endpointActionDT4)
 	if err != nil {
 		return 0, fmt.Errorf("vrf %q: install End.DT4 SID: %w", b.VRFName, err)
@@ -622,7 +615,9 @@ func (e *Exporter) vrfAdvertiseUnchanged(b vrfbgp.Binding) bool {
 	if !ok {
 		return false
 	}
-	if st.binding.RD != b.RD ||
+	// The SIDs name the VRF object (VRFID). VRFSaved is not compared: a SID
+	// installed as Unknown stays so until the binding changes.
+	if st.binding.RD != b.RD || st.binding.VRFID != b.VRFID ||
 		(b.EndpointBehavior == 0 && st.binding.DefaultLocator != b.DefaultLocator) ||
 		st.binding.MaxPrefixes != b.MaxPrefixes ||
 		st.binding.EndpointBehavior != b.EndpointBehavior ||

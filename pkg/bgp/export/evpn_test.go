@@ -93,6 +93,7 @@ func evpnTestBinding() vrfbgp.Binding {
 	return vrfbgp.Binding{
 		VRFName:        "evi100",
 		VRFID:          3,
+		VRFSaved:       true,
 		RD:             "65000:100",
 		DefaultLocator: "LOC1",
 		Families: map[bgp.Family]vrfbgp.FamilyPolicy{

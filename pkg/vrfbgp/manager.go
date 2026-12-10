@@ -183,8 +183,11 @@ type Binding struct {
 	// for the binding name the VRF by it (sidhold.VRFRef), so a VRF made
 	// again under the same name is another VRF. A VRF cannot be deleted
 	// while a binding names it, so the id stays right while the binding is
-	// held.
-	VRFID uint32
+	// held. VRFSaved says the id was on disk (vrf.Manager.Saved) when Get or
+	// List returned the binding; a SID installed for an unsaved id is
+	// sidhold.Unknown.
+	VRFID    uint32
+	VRFSaved bool
 	// RD is the route distinguisher this VRF advertises its local prefixes
 	// under (RFC 4364). It is empty for receive-only bindings; the auto
 	// advertise path (pkg/bgp/export) requires it to be non-empty before it
@@ -552,7 +555,14 @@ func (m *Manager) Get(vrfName string) (Binding, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	b, ok := m.bindings[vrfName]
-	return b, ok
+	return m.withSaved(b), ok
+}
+
+// withSaved sets b.VRFSaved from the VRF state on disk now. The caller holds
+// m.mu; the VRF manager's lock is taken under it, as elsewhere.
+func (m *Manager) withSaved(b Binding) Binding {
+	b.VRFSaved = b.VRFID != 0 && m.vrf.Saved(b.VRFID)
+	return b
 }
 
 // BindingByRD returns the binding whose RD matches rd, used by the MUP
@@ -591,7 +601,7 @@ func (m *Manager) List() []Binding {
 	defer m.mu.RUnlock()
 	out := make([]Binding, 0, len(m.bindings))
 	for _, b := range m.bindings {
-		out = append(out, b)
+		out = append(out, m.withSaved(b))
 	}
 	return out
 }

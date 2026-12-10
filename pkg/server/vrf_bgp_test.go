@@ -1717,10 +1717,17 @@ func TestVrfBgpServer_RequestsVpnReplayWhenImportsShrink(t *testing.T) {
 	})
 }
 
-// vrfStateRecorder is a vrf.StateStore that keeps the last state recorded.
-type vrfStateRecorder struct{ last vrf.State }
+// vrfStateRecorder is a vrf.StateStore that keeps the last state written,
+// or fails every write while err is set.
+type vrfStateRecorder struct {
+	last vrf.State
+	err  error
+}
 
 func (r *vrfStateRecorder) StageVRFState(st vrf.State) func() error {
+	if r.err != nil {
+		return func() error { return r.err }
+	}
 	r.last = st
 	return func() error { return nil }
 }
@@ -1736,7 +1743,7 @@ func (r *vrfStateRecorder) savedID(name string) (uint32, bool) {
 }
 
 // idCheckingExporter checks, at AddVRF, that the binding names the VRF
-// object by its vrf_id and that the id is already saved.
+// object by its vrf_id, and that VRFSaved says whether the id is on disk.
 type idCheckingExporter struct {
 	fakeVrfExporter
 	t     *testing.T
@@ -1750,8 +1757,8 @@ func (e *idCheckingExporter) AddVRF(b vrfbgp.Binding) error {
 	if !ok || v.ID == 0 || b.VRFID != v.ID {
 		e.t.Errorf("AddVRF(%q) with vrf_id %d; the VRF object is %+v (exists %v)", b.VRFName, b.VRFID, v, ok)
 	}
-	if id, ok := e.saved.savedID(b.VRFName); !ok || id != b.VRFID {
-		e.t.Errorf("AddVRF(%q): vrf_id %d not saved yet (saved %d, %v)", b.VRFName, b.VRFID, id, ok)
+	if id, ok := e.saved.savedID(b.VRFName); b.VRFSaved != (ok && id == b.VRFID) {
+		e.t.Errorf("AddVRF(%q): VRFSaved %v, on disk: vrf_id %d (%v)", b.VRFName, b.VRFSaved, id, ok)
 	}
 	e.ids = append(e.ids, b.VRFID)
 	return e.fakeVrfExporter.AddVRF(b)
@@ -1792,5 +1799,29 @@ func TestVrfBgpBind_ExporterGetsTheSavedVRFObject(t *testing.T) {
 	bind()
 	if len(exp.ids) != 3 || exp.ids[0] != exp.ids[1] || exp.ids[2] == exp.ids[0] {
 		t.Errorf("vrf_ids at AddVRF = %v, want the same id twice, then another", exp.ids)
+	}
+}
+
+// A VRF state that cannot be written does not fail the change of a binding
+// the config declares (which writes no binding): the exporter installs the
+// SIDs for an id that is not on disk (VRFSaved false, so their identity is
+// Unknown).
+func TestVrfBgpBind_UnsavedVRFIsNotRefused(t *testing.T) {
+	mgr := vrfbgp.NewManager()
+	saved := &vrfStateRecorder{err: errors.New("disk full")}
+	mgr.VRF().SetStore(saved)
+	mgr.SetConfigDeclared([]string{"fresh"})
+	exp := &idCheckingExporter{t: t, mgr: mgr, saved: saved}
+	s := NewVrfBgpServer(mgr, exp, nil, nil, nil, nil)
+	resp, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
+		Bindings: []*v1.VrfBgpBinding{
+			{VrfName: "fresh", Rd: "65100:200", ExportRts: []string{"65000:200"}, DefaultLocator: "LOC1", Redistribute: []string{"static"}},
+		},
+	}))
+	if err != nil || len(resp.Msg.Bound) != 1 {
+		t.Fatalf("VrfBgpBind with an unwritable VRF state: %v %+v", err, resp)
+	}
+	if b := exp.enabled["fresh"]; b.VRFID == 0 || b.VRFSaved {
+		t.Errorf("exporter got %+v, want the object's id, not saved", b)
 	}
 }

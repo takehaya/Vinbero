@@ -686,3 +686,41 @@ func TestState_UnsavedDeleteClearedOnlyByASaveThatHeldIt(t *testing.T) {
 		t.Error("still unsaved after a save that held it")
 	}
 }
+
+// Saved holds for an id once a state holding it is on disk: never without a
+// store, not after a failed write, and for the ids a restored state held.
+func TestSavedIsWhatIsOnDisk(t *testing.T) {
+	m := NewManager()
+	a, err := m.Ensure("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.Saved(GlobalVRFID) || m.Saved(a.ID) {
+		t.Fatalf("without a store: Saved(global) %v, Saved(%d) %v", m.Saved(GlobalVRFID), a.ID, m.Saved(a.ID))
+	}
+	st := &fakeStore{err: errors.New("disk full")}
+	m.SetStore(st)
+	if err := m.Save(); err == nil || m.Saved(a.ID) {
+		t.Fatalf("failed write: err %v, Saved(%d) %v", err, a.ID, m.Saved(a.ID))
+	}
+	st.err = nil
+	if err := m.Save(); err != nil || !m.Saved(a.ID) {
+		t.Fatalf("write: err %v, Saved(%d) %v", err, a.ID, m.Saved(a.ID))
+	}
+	b, err := m.Ensure("b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Saved(b.ID) || !m.Saved(a.ID) {
+		t.Errorf("after a new VRF: Saved(%d) %v, Saved(%d) %v", b.ID, m.Saved(b.ID), a.ID, m.Saved(a.ID))
+	}
+
+	r := NewManager()
+	r.SetStore(&fakeStore{})
+	if err := r.Restore(State{VRFs: []PersistedVRF{{Name: "c", ID: 4}}, NextID: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Saved(4) || r.Saved(5) {
+		t.Errorf("restored next_vrf_id 5: Saved(4) %v, Saved(5) %v", r.Saved(4), r.Saved(5))
+	}
+}

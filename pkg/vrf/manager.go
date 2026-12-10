@@ -144,6 +144,12 @@ type Manager struct {
 	store  StateStore
 	dirty  bool
 	saveMu sync.Mutex
+	// savedNext is the next_vrf_id of the last state known to be on disk
+	// (Restore, a successful save), recordedNext that of the last state
+	// recorded with the store. An id below savedNext is never handed out
+	// again, whatever happens to the daemon (Saved). Guarded by mu.
+	savedNext    uint32
+	recordedNext uint32
 	// unsavedDeletes are the VRFs deleted since the last successful Save, so
 	// a retried delete can tell "already deleted, not yet saved" from an
 	// unknown name. Each is stamped from deleteSeq, so a save clears only
@@ -632,19 +638,22 @@ func (m *Manager) SaveLater() func() error {
 	// changed, in one recorded before.
 	deleted := maps.Clone(m.unsavedDeletes)
 	if !m.dirty {
+		next := m.recordedNext
 		m.mu.Unlock()
-		return m.afterSave(store.Synced(), deleted)
+		return m.afterSave(store.Synced(), deleted, next)
 	}
 	state := m.stateLocked()
 	m.dirty = false
+	m.recordedNext = state.NextID
 	m.mu.Unlock()
-	return m.afterSave(store.StageVRFState(state), deleted)
+	return m.afterSave(store.StageVRFState(state), deleted, state.NextID)
 }
 
 // afterSave wraps the wait for a recorded state: a failed write leaves the
 // state dirty, so the next save records it again, and a successful one
-// clears the deletes it held (a VRF deleted again since keeps its mark).
-func (m *Manager) afterSave(wait func() error, deleted map[string]uint64) func() error {
+// clears the deletes it held (a VRF deleted again since keeps its mark) and
+// makes the ids below next Saved.
+func (m *Manager) afterSave(wait func() error, deleted map[string]uint64, next uint32) func() error {
 	return func() error {
 		if err := wait(); err != nil {
 			m.mu.Lock()
@@ -653,6 +662,7 @@ func (m *Manager) afterSave(wait func() error, deleted map[string]uint64) func()
 			return fmt.Errorf("save vrf state: %w", err)
 		}
 		m.mu.Lock()
+		m.savedNext = max(m.savedNext, next)
 		for name, seq := range deleted {
 			if m.unsavedDeletes[name] == seq {
 				delete(m.unsavedDeletes, name)
@@ -749,7 +759,19 @@ func (m *Manager) Restore(s State) error {
 		m.restored[p.Name] = struct{}{}
 	}
 	m.nextID = max(s.NextID, 1)
+	m.savedNext = s.NextID
 	return nil
+}
+
+// Saved reports whether id is on disk: the global VRF's id, or an id below
+// the next_vrf_id of the last state written. Such an id is never handed to
+// another VRF, also after a crash; an id allocated since may be, so nothing
+// that outlives the daemon may name it yet. Without a store nothing is on
+// disk.
+func (m *Manager) Saved(id uint32) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return id == GlobalVRFID || (m.store != nil && id < m.savedNext)
 }
 
 // checkSavedACs validates the saved runtime ACs of one VRF and records their

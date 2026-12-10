@@ -715,3 +715,37 @@ func TestManager_BindingNamesItsVRFObject(t *testing.T) {
 		t.Errorf("restored binding %+v, VRF object %+v", got, v)
 	}
 }
+
+// Get and List say whether the binding's vrf_id is on disk now.
+func TestManager_BindingSaysItsVRFIDIsSaved(t *testing.T) {
+	m := NewManager()
+	st := &vrfStore{}
+	m.VRF().SetStore(st)
+	st.err = errors.New("disk full")
+	if err := m.Bind(Binding{VRFName: "vrf-a", ExportRTs: []string{"65000:100"}, DefaultLocator: "LOC1"}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := m.Get("vrf-a"); b.VRFID == 0 || b.VRFSaved {
+		t.Fatalf("unwritten: %+v", b)
+	}
+	st.err = nil
+	if err := m.VRF().Save(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := m.Get("vrf-a"); !b.VRFSaved {
+		t.Errorf("Get after the write: %+v", b)
+	}
+	if l := m.List(); len(l) != 1 || !l[0].VRFSaved {
+		t.Errorf("List after the write: %+v", l)
+	}
+}
+
+// vrfStore is a vrf.StateStore whose writes fail while err is set.
+type vrfStore struct{ err error }
+
+func (s *vrfStore) StageVRFState(vrf.State) func() error {
+	err := s.err
+	return func() error { return err }
+}
+
+func (s *vrfStore) Synced() func() error { return func() error { return nil } }

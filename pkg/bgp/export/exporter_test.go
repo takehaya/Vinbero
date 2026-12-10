@@ -148,6 +148,7 @@ func testBinding() vrfbgp.Binding {
 	return vrfbgp.Binding{
 		VRFName:        "vrf1",
 		VRFID:          3,
+		VRFSaved:       true,
 		RD:             "65000:100",
 		ExportRTs:      []string{"65000:100"},
 		DefaultLocator: "LOC1",
@@ -271,6 +272,7 @@ func TestOnRoute_SkipsVPNv6WithoutVpnv6Family(t *testing.T) {
 	b := vrfbgp.Binding{
 		VRFName:        "vrf-v4-only",
 		VRFID:          4,
+		VRFSaved:       true,
 		RD:             "65000:100",
 		DefaultLocator: "LOC1",
 		// Per-family vpnv4 RT only; FamilyVPNv6 absent.

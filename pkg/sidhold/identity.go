@@ -13,6 +13,8 @@
 // on the Unicode tables of the Go release that built it nor on any wire
 // encoding or map order. A VRF is named by its object (VRFRef): name and
 // vrf_id, so a VRF deleted and made again under the same name is another VRF.
+// A VRF whose vrf_id is not on disk yet cannot be told from a later one, so
+// an identity naming it is Unknown.
 package sidhold
 
 import (
@@ -28,12 +30,27 @@ type Identity string
 // and callers that predate identities.
 const Anonymous Identity = ""
 
+// Unknown is the identity of a SID installed for a VRF whose vrf_id is not
+// on disk yet: after a crash that id may go to another VRF of the same name,
+// so the SID cannot be told from that VRF's. It matches no install: a removed
+// SID with this identity is kept from everyone until its hold ends or is
+// released, which costs availability only.
+const Unknown Identity = "unknown"
+
 // VRFRef names one VRF object: its name and its vrf_id (pkg/vrf), which is
-// never handed out twice. Unbinding and binding a VRF again keeps both; a new
-// VRF under an old name gets another id. The zero value names no VRF.
+// never handed out twice once it is on disk (Saved, vrf.Manager.Saved).
+// Unbinding and binding a VRF again keeps both; a new VRF under an old name
+// gets another id. The zero value names no VRF; a named VRFRef that is not
+// Saved makes the identity naming it Unknown.
 type VRFRef struct {
-	Name string
-	ID   uint32
+	Name  string
+	ID    uint32
+	Saved bool
+}
+
+// unsaved reports a VRF that is named but whose id is not on disk.
+func (r VRFRef) unsaved() bool {
+	return r != (VRFRef{}) && !r.Saved
 }
 
 func (r VRFRef) field() string {
@@ -46,12 +63,18 @@ func (r VRFRef) field() string {
 // VRF is the identity of an auto-advertise service SID (End.DT4, End.DT6) of
 // the VRF vrf. action is the SID's srv6_local_action.
 func VRF(vrf VRFRef, action uint8) Identity {
+	if vrf.unsaved() {
+		return Unknown
+	}
 	return encode("vrf", vrf.field(), number(uint64(action)))
 }
 
 // EVPN is the identity of an EVPN SID (End.DT2U, End.DT2M) of bridge domain
 // bd, advertised for the VRF vrf.
 func EVPN(vrf VRFRef, bd uint16, action uint8) Identity {
+	if vrf.unsaved() {
+		return Unknown
+	}
 	return encode("evpn", vrf.field(), number(uint64(bd)), number(uint64(action)))
 }
 
@@ -59,6 +82,9 @@ func EVPN(vrf VRFRef, bd uint16, action uint8) Identity {
 // owner tag, the name it declared the SID under, and the VRF the SID may
 // decapsulate into (the zero VRFRef for none).
 func Plugin(owner, name string, decap VRFRef) Identity {
+	if decap.unsaved() {
+		return Unknown
+	}
 	return encode("plugin", quote(owner), quote(name), decap.field())
 }
 

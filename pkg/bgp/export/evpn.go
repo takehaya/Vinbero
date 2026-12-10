@@ -198,6 +198,7 @@ func (e *EVPNExporter) disableESLocked(esi [bpf.ESILen]byte) {
 func bdAdvertiseUnchanged(st *bdState, b vrfbgp.Binding, bridgeIfindex uint32) bool {
 	return st.bridgeIfindex == bridgeIfindex &&
 		st.binding.RD == b.RD &&
+		st.binding.VRFID == b.VRFID && // the SIDs name the VRF object
 		st.binding.DefaultLocator == b.DefaultLocator &&
 		st.binding.MaxPrefixes == b.MaxPrefixes &&
 		sameStringSet(st.binding.ExportRTsForFamily(bgp.FamilyEVPN), b.ExportRTsForFamily(bgp.FamilyEVPN))
@@ -264,13 +265,10 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 	if st, ok := e.bds[bdID]; ok && bdAdvertiseUnchanged(st, b, bridgeIfindex) {
 		return nil
 	}
-	ref, err := bindingVRF(b)
-	if err != nil {
-		return err
-	}
 	// Replace any existing enablement so a re-enable updates cleanly.
 	e.disableBDLocked(bdID)
 
+	ref := bindingVRF(b)
 	dt2uSID, err := e.installL2SID(ref, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2U)
 	if err != nil {
 		return fmt.Errorf("vrf %q: install End.DT2U SID: %w", b.VRFName, err)

@@ -248,13 +248,13 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 // failed.
 //
 // The VRF object is ensured and saved first, so the exporter installs the
-// binding's SIDs for that object (Binding.VRFID) and its vrf_id is on disk
-// before any SID names it. An object a failed attempt created stays, like
-// any VRF a binding ensured. That is safe: the object holds no data-plane
-// state, VrfDelete removes it like any other, and its saved vrf_id is never
-// handed out again, so nothing can later name that id for another VRF. A
-// failed save changes nothing else; the object stays unsaved and the next
-// save writes it.
+// binding's SIDs for that object (Binding.VRFID) with its vrf_id on disk. A
+// failed save is only logged, as Bind does: the SIDs are then installed as
+// sidhold.Unknown (Binding.VRFSaved), and the next successful save writes the
+// id. An object a failed attempt created stays, like any VRF a binding
+// ensured. That is safe: the object holds no data-plane state, VrfDelete
+// removes it like any other, and no SID names its id before the id is on
+// disk, after which it is never handed to another VRF.
 //
 // Normalize runs before the exporter reads ExportRTs and EVPN reads
 // Families: a caller that set only Families (or only the legacy lists)
@@ -269,10 +269,8 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 	if err != nil {
 		return err
 	}
-	if err := s.mgr.VRF().Save(); err != nil {
-		return fmt.Errorf("binding of vrf %q not changed: %w: %v", updated.VRFName, errBindingNotSaved, err)
-	}
-	updated.VRFID = v.ID
+	s.mgr.VRF().TrySave()
+	updated.VRFID, updated.VRFSaved = v.ID, s.mgr.VRF().Saved(v.ID)
 	undoExporter, err := s.applyExporterBinding(updated, prev, existed)
 	if err != nil {
 		return err

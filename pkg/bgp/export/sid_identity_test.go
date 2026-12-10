@@ -8,59 +8,78 @@ import (
 
 // Each service SID is installed for its VRF object and behavior, so the
 // address of one VRF's SID can be told from another VRF's, including a VRF
-// made again under the same name (another vrf_id).
+// made again under the same name (another vrf_id); a VRF whose id is not on
+// disk, or a binding naming no object, installs as Unknown.
 func TestServiceSIDsInstallForTheirVRF(t *testing.T) {
-	for _, id := range []uint32{3, 9} {
+	for _, tc := range []struct {
+		id    uint32
+		saved bool
+		want  func(action uint8) sidhold.Identity
+	}{
+		{3, true, func(a uint8) sidhold.Identity {
+			return sidhold.VRF(sidhold.VRFRef{Name: "vrf1", ID: 3, Saved: true}, a)
+		}},
+		{9, true, func(a uint8) sidhold.Identity {
+			return sidhold.VRF(sidhold.VRFRef{Name: "vrf1", ID: 9, Saved: true}, a)
+		}},
+		{9, false, func(uint8) sidhold.Identity { return sidhold.Unknown }},
+		{0, false, func(uint8) sidhold.Identity { return sidhold.Unknown }},
+	} {
 		e, _, sid := newTestExporter(t)
 		b := testBinding()
-		b.VRFID = id
+		b.VRFID, b.VRFSaved = tc.id, tc.saved
 		if _, err := e.EnableVRF(b); err != nil {
-			t.Fatalf("EnableVRF: %v", err)
+			t.Fatalf("EnableVRF(id %d, saved %v): %v", tc.id, tc.saved, err)
 		}
-		ref := sidhold.VRFRef{Name: "vrf1", ID: id}
 		assertCreatedIdentities(t, sid.created, map[uint8]sidhold.Identity{
-			endpointActionDT4: sidhold.VRF(ref, endpointActionDT4),
-			endpointActionDT6: sidhold.VRF(ref, endpointActionDT6),
+			endpointActionDT4: tc.want(endpointActionDT4),
+			endpointActionDT6: tc.want(endpointActionDT6),
 		})
 	}
 }
 
-// A binding that names no VRF object (a named VRF with vrf_id 0) gets no
-// SID: its identity could not tell that VRF from a later one of the same
-// name.
-func TestServiceSIDNeedsAVRFObject(t *testing.T) {
-	e, _, sid := newTestExporter(t)
-	b := testBinding()
-	b.VRFID = 0
-	if _, err := e.EnableVRF(b); err == nil {
-		t.Fatal("EnableVRF of a binding with no VRF object succeeded")
+// A binding for another VRF object under the same name is not "unchanged":
+// re-adding it reinstalls the SIDs for the new object.
+func TestVRFAdvertiseUnchangedComparesTheVRFObject(t *testing.T) {
+	e, _, _ := newTestExporter(t)
+	if _, err := e.EnableVRF(testBinding()); err != nil {
+		t.Fatal(err)
 	}
-	if len(sid.created) != 0 {
-		t.Fatalf("installed %+v", sid.created)
+	if !e.vrfAdvertiseUnchanged(testBinding()) {
+		t.Fatal("the same binding is not unchanged")
+	}
+	for _, id := range []uint32{4, 0} {
+		b := testBinding()
+		b.VRFID = id
+		if e.vrfAdvertiseUnchanged(b) {
+			t.Errorf("a binding with vrf_id %d is unchanged from vrf_id 3", id)
+		}
 	}
 }
 
 // Each EVPN SID is installed for its VRF object, bridge domain and behavior;
-// a binding with no VRF object changes nothing.
+// enabling the bridge domain again for another VRF object reinstalls them.
 func TestL2SIDsInstallForTheirBridgeDomain(t *testing.T) {
 	e, _, sid := newTestEVPNExporter(t)
 	if err := e.EnableBD(evpnTestBinding(), 100, 10); err != nil {
 		t.Fatalf("EnableBD: %v", err)
 	}
-	ref := sidhold.VRFRef{Name: "evi100", ID: 3}
+	ref := sidhold.VRFRef{Name: "evi100", ID: 3, Saved: true}
 	assertCreatedIdentities(t, sid.created, map[uint8]sidhold.Identity{
 		endpointActionDT2U: sidhold.EVPN(ref, 100, endpointActionDT2U),
 		endpointActionDT2M: sidhold.EVPN(ref, 100, endpointActionDT2M),
 	})
 	b := evpnTestBinding()
-	b.VRFID = 0
-	b.DefaultLocator = "other"
-	if err := e.EnableBD(b, 100, 10); err == nil {
-		t.Fatal("EnableBD of a binding with no VRF object succeeded")
+	b.VRFID = 4
+	sid.created = nil
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD for another VRF object: %v", err)
 	}
-	if len(sid.deleted) != 0 || len(sid.created) != 2 {
-		t.Fatalf("a refused enable changed SIDs: created %d, deleted %v", len(sid.created), sid.deleted)
-	}
+	ref.ID = 4
+	assertCreatedIdentities(t, sid.created, map[uint8]sidhold.Identity{
+		endpointActionDT2U: sidhold.EVPN(ref, 100, endpointActionDT2U),
+		endpointActionDT2M: sidhold.EVPN(ref, 100, endpointActionDT2M),
+	})
 }
 
 func assertCreatedIdentities(t *testing.T, created []sidCreate, want map[uint8]sidhold.Identity) {
