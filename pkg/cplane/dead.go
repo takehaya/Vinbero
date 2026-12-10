@@ -36,6 +36,36 @@ func (p *PluginOps) fenceDead() {
 	p.deadCleanup = true
 }
 
+// fenceTakingOver retires the ops of a generation that died before it
+// held the owner, whatever its input policy: it never held the owner, so
+// there is nothing of its own to keep writable for inspection, and its
+// predecessor's state must not be written through it. It owes no removal
+// yet (oweDeadRemoval).
+func (p *PluginOps) fenceTakingOver() {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.retired {
+		p.retireLocked()
+	}
+}
+
+// oweDeadRemoval makes the removal of the owner's state this generation's,
+// once a generation that died before it held the owner is all there is of
+// the plugin: its predecessor is retired. Only a plugin with an input
+// policy removes its state when it dies.
+func (p *PluginOps) oweDeadRemoval() {
+	if !p.strictInputs {
+		return
+	}
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.deadCleanup = true
+}
+
 // cleanupDead removes what a dead plugin's owner holds, if that is still
 // owed. A failure is logged once and shown as cleanup pending until a
 // retry succeeds.

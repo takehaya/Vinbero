@@ -249,12 +249,12 @@ type plugin struct {
 	// plugin that is dropping events is by definition slow, so a replay
 	// per drop would pile up without bound.
 	snapshotting bool
-	// registering is set while the registration that installed this
-	// instance has yet to take over its predecessor's groups or prune its
-	// outputs: a snapshot then would publish into a store that is about to
-	// be replaced, so none starts. The registration replay follows. Guarded
-	// by Manager.mu.
-	registering bool
+	// state is where this generation stands in its registration
+	// (lifecycle.go). Until the registration that installed it has taken
+	// over its predecessor's groups or pruned its outputs, a snapshot would
+	// publish into a store that is about to be replaced, so none starts:
+	// the registration replay follows. Guarded by Manager.mu.
+	state generationState
 	// pendingSnapshots covers restart/registration and the handoff to an
 	// asynchronous replay before its goroutine sets snapshotting.
 	// Guarded by Manager.mu.
@@ -794,7 +794,7 @@ func (m *Manager) installPluginGeneration(
 	preserveInput = sameInputAuthority(old, reg) && bytes.Equal(old.reg.Config, reg.Config)
 	// Reserve registration replay before the new generation becomes observable.
 	p.pendingSnapshots++
-	p.registering = true
+	p.moveLocked(genTakingOver)
 	// So is the name's refusal record, so that no read of the plugin's
 	// stats sees this generation without a refusal its predecessor shows.
 	m.shareRefusalLocked(reg.Name, p.ops)
@@ -878,7 +878,8 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		m.mu.Lock()
 		// An exit before the takeover, a panic included, leaves no
 		// instance that never snapshots again.
-		p.pendingSnapshots, p.registering = p.pendingSnapshots-1, false
+		p.pendingSnapshots--
+		p.endRegistrationLocked()
 		m.mu.Unlock()
 	}()
 
@@ -901,7 +902,7 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	// more, so nothing re-creates that record before the new one publishes.
 	p.ops.headend.ForgetApplied(p.ops.owner)
 
-	if err := m.takeOverOwnerState(ctx, reg, p, old, preserveInput); err != nil {
+	if err := m.handOver(ctx, reg, p, old, preserveInput); err != nil {
 		return err
 	}
 	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
@@ -912,9 +913,6 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		}
 	}
 
-	m.mu.Lock()
-	p.registering = false
-	m.mu.Unlock()
 	if m.snapshots != nil {
 		m.snapshot(p)
 	} else {
@@ -1453,6 +1451,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 			// only so the operator can see the state it could not remove
 			// and retry the removal.
 			p.dead = true
+			p.moveLocked(genRemovalFailed)
 			m.plugins[name] = p
 		}
 		m.mu.Unlock()
@@ -1465,6 +1464,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		// removal succeeds, so an operator can see the failure and retry.
 		m.mu.Lock()
 		p.dead = true
+		p.moveLocked(genRemovalFailed)
 		m.plugins[name] = p
 		m.mu.Unlock()
 		m.notifyPluginClaimsOffline(name)
@@ -1720,7 +1720,7 @@ const (
 // not run on the BGP watch goroutine.
 func (m *Manager) snapshot(p *plugin) {
 	m.mu.Lock()
-	if current := m.plugins[p.name]; current != p || p.dead || p.registering {
+	if current := m.plugins[p.name]; current != p || p.dead || p.state != genHolds {
 		m.mu.Unlock()
 		return
 	}

@@ -1,0 +1,228 @@
+package cplane
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+)
+
+// replacingInTheWindow holds p's worker inside the call that carries ev and
+// re-registers p meanwhile. It returns the new generation, current while
+// the registration still waits for that call, the release of the call, and
+// the registration's result.
+func replacingInTheWindow(t *testing.T, m *Manager, src *fakeSource, p *plugin, ev bgp.RouteEvent) (*plugin, func(), <-chan error) {
+	t.Helper()
+	entered, release := stall(t, p)
+	src.emit(p.name, ev)
+	waitEntered(t, entered)
+	done := make(chan error, 1)
+	go func() { done <- m.Register(context.Background(), p.reg) }()
+	var succ *plugin
+	waitFor(t, "the new generation to be current", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		succ = m.plugins[p.name]
+		return succ != p
+	})
+	return succ, release, done
+}
+
+func retired(p *plugin) bool {
+	p.ops.mu.Lock()
+	defer p.ops.mu.Unlock()
+	return p.ops.retired
+}
+
+func stateOf(m *Manager, p *plugin) generationState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return p.state
+}
+
+// A new generation with an input policy that dies while it takes over is
+// fenced at once and removes nothing while its predecessor may still write.
+// Once the predecessor is retired, there is no handover: the host removes
+// the owner's state, the predecessor's last write included.
+func TestDiedTakingOverRemovesAfterThePredecessorRetires(t *testing.T) {
+	m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, old)
+	before := sortedV4(ops)
+	// The predecessor's call in flight declares the group of 10.1.2.0/24.
+	late := vpnPath(t, "10.1.2.0/24", "fd00:2::3")
+	src.setRib(vpnPath(t, "10.1.0.0/24", "fd00:2::1"), vpnPath(t, "10.1.1.0/24", "fd00:2::2"), late)
+	succ, release, done := replacingInTheWindow(t, m, src, old, late)
+
+	m.markPluginDead(succ)
+	if !retired(succ) || stateOf(m, succ) != genDiedTakingOver {
+		t.Fatalf("the new generation is not fenced as dying while taking over: state %d", stateOf(m, succ))
+	}
+	if st, _ := m.StatsFor(old.name); !st.Dead {
+		t.Fatal("the plugin does not show dead")
+	}
+	if got := sortedV4(ops); strings.Join(got, ",") != strings.Join(before, ",") {
+		t.Fatalf("removed while the predecessor may write: %v, was %v", got, before)
+	}
+
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if ops.countV4() != 0 {
+		t.Fatalf("left after the predecessor retired: %v", sortedV4(ops))
+	}
+	if st, _ := m.StatsFor(old.name); !st.Dead || st.CleanupPending || st.HeadendEntries != 0 {
+		t.Fatalf("stats: %+v", st)
+	}
+}
+
+// The handover never runs into a generation that died while taking over:
+// the move is refused, and the dead generation takes no group over.
+func TestNoHandoverIntoADeadGeneration(t *testing.T) {
+	for _, from := range []generationState{genDiedTakingOver, genDiedHandingOver, genRemovalFailed} {
+		p := &plugin{state: from}
+		if p.moveLocked(genHandingOver) {
+			t.Fatalf("a generation in state %d moved to handing over", from)
+		}
+	}
+
+	m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, old)
+	succ, release, done := replacingInTheWindow(t, m, src, old, r1)
+	m.markPluginDead(succ)
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	succ.ops.applyMu.Lock()
+	keyed := len(succ.ops.groups.keyed())
+	succ.ops.applyMu.Unlock()
+	if keyed != 0 {
+		t.Fatalf("the dead generation took %d groups over", keyed)
+	}
+	if stateOf(m, succ) != genHolds || !succ.dead {
+		t.Fatalf("after the window: state %d, dead %v", stateOf(m, succ), succ.dead)
+	}
+}
+
+// observe sends the manager's warnings and errors to an observer.
+func observe(m *Manager) *observer.ObservedLogs {
+	core, logs := observer.New(zapcore.WarnLevel)
+	m.mu.Lock()
+	m.logger = zap.New(core)
+	m.mu.Unlock()
+	return logs
+}
+
+// diedTakingOverWithoutPolicy replaces a plugin without an input policy
+// whose predecessor's call in flight declares 10.0.1.0/24, and has the new
+// generation die while it takes over.
+func diedTakingOverWithoutPolicy(t *testing.T) (*Manager, *fakeHeadendOps, *plugin, *plugin, *observer.ObservedLogs) {
+	t.Helper()
+	m, src, ops := exampleManager(t)
+	src.emit("custom-behavior", customBehaviorRoute("10.0.0.0/24", "fd00:2::100"))
+	waitDelivered(t, m, "custom-behavior")
+	m.mu.Lock()
+	old := m.plugins["custom-behavior"]
+	m.mu.Unlock()
+	logs := observe(m)
+	succ, release, done := replacingInTheWindow(t, m, src, old, customBehaviorRoute("10.0.1.0/24", "fd00:2::101"))
+	m.markPluginDead(succ)
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	return m, ops, old, succ, logs
+}
+
+const keptOutputsLog = "the previous instance's outputs stay installed"
+
+// A new generation without an input policy that dies while it takes over
+// shows dead, and one error says the previous instance's outputs stay.
+func TestDiedTakingOverWithoutPolicyIsShown(t *testing.T) {
+	m, _, _, succ, logs := diedTakingOverWithoutPolicy(t)
+	if st, _ := m.StatsFor(succ.name); !st.Dead {
+		t.Fatalf("stats: %+v", st)
+	}
+	// Fenced though it has no input policy: it never held the owner, and
+	// the previous instance's outputs must not be written through it.
+	if !retired(succ) {
+		t.Fatal("the dead generation's ops are not fenced")
+	}
+	errs := logs.FilterLevelExact(zapcore.ErrorLevel).FilterMessageSnippet(keptOutputsLog).Len()
+	if errs != 1 {
+		t.Fatalf("%d error entries say the outputs stay, want 1: %v", errs, logs.All())
+	}
+}
+
+// The previous instance's last outputs, its late write included, stay
+// installed, and the log says until when.
+func TestDiedTakingOverWithoutPolicyKeepsOutputs(t *testing.T) {
+	_, ops, _, _, logs := diedTakingOverWithoutPolicy(t)
+	for _, prefix := range []string{"10.0.0.0/24", "10.0.1.0/24"} {
+		if !installed(ops, prefix) {
+			t.Fatalf("%s is gone: %v", prefix, sortedV4(ops))
+		}
+	}
+	if logs.FilterMessageSnippet("until the plugin is replaced or unregistered").Len() != 1 {
+		t.Fatalf("the log does not say until when: %v", logs.All())
+	}
+}
+
+// An unregistration after that leaves nothing, and nothing in the window
+// can bring the outputs back: not a host reconcile, not the retry timer of
+// either generation.
+func TestUnregisterAfterDiedTakingOverLeavesNothing(t *testing.T) {
+	m, ops, old, succ, _ := diedTakingOverWithoutPolicy(t)
+	if err := m.Unregister(context.Background(), "custom-behavior"); err != nil {
+		t.Fatal(err)
+	}
+	if ops.countV4() != 0 {
+		t.Fatalf("left after the unregistration: %v", sortedV4(ops))
+	}
+	ctx := context.Background()
+	m.ReconcileAdvertised(ctx)
+	for _, p := range []*plugin{old, succ} {
+		_, _ = p.ops.ReconcileAdvertised(ctx)
+		p.ops.RetryPending()
+		_, _ = p.ops.reconcileComposition(ctx)
+	}
+	if ops.countV4() != 0 {
+		t.Fatalf("back after the unregistration: %v", sortedV4(ops))
+	}
+}
+
+// A generation that dies while the handover runs into it is not fenced
+// then: the handover writes through its ops. It dies once the handover is
+// done, as the owner's holder: fenced, and with an input policy its removal
+// owed and run.
+func TestDiedHandingOverDiesAsTheHolder(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, p)
+	m.mu.Lock()
+	p.state = genHandingOver
+	m.mu.Unlock()
+
+	m.markPluginDead(p)
+	if retired(p) || stateOf(m, p) != genDiedHandingOver {
+		t.Fatalf("while handing over: retired %v, state %d", retired(p), stateOf(m, p))
+	}
+	if st, _ := m.StatsFor(p.name); st.Dead || ops.countV4() == 0 {
+		t.Fatalf("died before the handover was done: %+v, entries %v", st, sortedV4(ops))
+	}
+
+	if !m.endHandover(p) {
+		t.Fatal("the end of the handover did not report the death")
+	}
+	m.markPluginDead(p)
+	if !retired(p) || stateOf(m, p) != genHolds {
+		t.Fatalf("after the handover: retired %v, state %d", retired(p), stateOf(m, p))
+	}
+	if st, _ := m.StatsFor(p.name); !st.Dead || st.CleanupPending || ops.countV4() != 0 {
+		t.Fatalf("after the handover: %+v, entries %v", st, sortedV4(ops))
+	}
+}

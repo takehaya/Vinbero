@@ -312,6 +312,11 @@ func TestUnregisterDeadPluginWithCleanupPending(t *testing.T) {
 	if st, ok := m.StatsFor(p.name); !ok || !st.Dead {
 		t.Fatalf("after the failed unregistration: listed %t, %+v", ok, st)
 	}
+	// Back in the registry in a state of its own, not as a plugin the
+	// host stopped: nothing of it runs, and the removal is retryable.
+	if got := stateOf(m, p); got != genRemovalFailed {
+		t.Fatalf("after the failed unregistration: state %d, want removal failed", got)
+	}
 	clearDeleteFailure(ops)
 	if err := m.Unregister(context.Background(), p.name); err != nil {
 		t.Fatal(err)

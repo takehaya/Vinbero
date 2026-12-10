@@ -139,6 +139,9 @@ func (m *Manager) notifyPluginClaimsOffline(name string) {
 // host operation holding the apply lock (a binding reconcile), so nothing
 // of the plugin applies once it shows dead.
 func (m *Manager) markPluginDead(p *plugin) {
+	if m.diesTakingOver(p) {
+		return
+	}
 	p.ops.fenceDead()
 	m.mu.Lock()
 	p.dead = true
