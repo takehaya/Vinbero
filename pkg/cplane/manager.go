@@ -1472,6 +1472,7 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// No delivery will return any more: every condemned group goes
 		// now, before a successor can take the groups over.
 		p.input.sweeper.close()
+		p.input.sources.close()
 		p.ops.settleCondemned()
 	}
 	if err := p.inst.Close(ctx); err != nil {
@@ -1994,34 +1995,48 @@ func (m *Manager) reportStatus(p *plugin, status *v1.PluginEventStatus) {
 // block.
 func (m *Manager) handlerFor(name string) bgp.RouteHandler {
 	return func(ev bgp.RouteEvent) {
-		m.mu.Lock()
-		p, ok := m.plugins[name]
-		dead := ok && p.dead
-		m.mu.Unlock()
-		if !ok || dead {
-			return
+		// A plugin torn down after it was resolved hands the event to the
+		// generation that replaced it.
+		if m.routeTo(name, ev) {
+			m.routeTo(name, ev)
 		}
-		batch := m.routeBatch(ev)
-		seq := batch.Events[0].Sequence
-		// Seen before it is queued, so a drop still counts.
-		lost := p.input.tracker().see(batch.Events[0].Route, seq)
-		accepted := p.worker.submitLiveRoute(batch)
-		if !accepted {
-			p.input.tracker().dropped(seq)
-		}
-		if lost {
-			p.worker.owe()
-		}
-		if (!accepted || lost) && p.reg.Input != nil {
-			p.ops.noteInputLoss()
-		}
-
-		// A drop leaves the plugin's view with a hole. Rebuild it rather
-		// than letting the next declaration prune what it never saw. This
-		// runs on the BGP watch goroutine, so the snapshot itself is
-		// handed to a goroutine of its own.
-		m.repaySnapshotDebt(p)
 	}
+}
+
+// routeTo queues one route event for the named plugin. It reports whether
+// the plugin it resolved had already been torn down.
+func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
+	m.mu.Lock()
+	p, ok := m.plugins[name]
+	dead := ok && p.dead
+	m.mu.Unlock()
+	if !ok || dead {
+		return false
+	}
+	batch := m.routeBatch(ev)
+	seq := batch.Events[0].Sequence
+	// Seen before it is queued, so a drop still counts.
+	lost, gone := p.input.tracker().see(batch.Events[0].Route, seq)
+	if gone {
+		return true
+	}
+	accepted := p.worker.submitLiveRoute(batch)
+	if !accepted {
+		p.input.tracker().dropped(seq)
+	}
+	if lost {
+		p.worker.owe()
+	}
+	if (!accepted || lost) && p.reg.Input != nil {
+		p.ops.noteInputLoss()
+	}
+
+	// A drop leaves the plugin's view with a hole. Rebuild it rather
+	// than letting the next declaration prune what it never saw. This
+	// runs on the BGP watch goroutine, so the snapshot itself is
+	// handed to a goroutine of its own.
+	m.repaySnapshotDebt(p)
+	return false
 }
 
 // WaitIdle blocks until every event accepted for the named plugin has been

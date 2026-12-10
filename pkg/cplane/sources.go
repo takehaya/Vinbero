@@ -69,7 +69,10 @@ type sourceTracker struct {
 	// keepAll keeps the paths of every event until a predecessor's groups
 	// are adopted or a replay starts, so the adoption can tell what changed
 	// since this generation began receiving events.
-	keepAll       bool
+	keepAll bool
+	// closed is set when the plugin's worker stopped: an event that reaches
+	// the tracker afterwards belongs to the plugin's successor.
+	closed        bool
 	collisionSaid bool
 	// failed is how many condemned groups could not be removed, retryAt
 	// when the sweeper tries again and retryDelay the wait after that.
@@ -135,18 +138,23 @@ func routeContextKey(r *v1.PluginRoute) string {
 // see records a live event the demux is about to queue, and condemns the
 // groups it takes a source from. It runs on the BGP watch goroutine and
 // takes only the tracker's mutex. It reports whether the tracker went over
-// its bound, which loses the plugin's input.
-func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (lost bool) {
+// its bound, which loses the plugin's input, and whether the tracker is
+// closed, which records nothing.
+func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (lost, gone bool) {
 	if t == nil || r == nil {
-		return false
+		return false, false
 	}
 	key, ok := inputSDKRoute(r).BGPKey()
 	if !ok {
 		// The worker fails the input when it reaches it.
-		return false
+		return false, false
 	}
 	h, contextKey := t.handle(key), routeContextKey(r)
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return false, true
+	}
 	path, lost := t.pathLocked(h, key)
 	contexts := t.seenContextsLocked(r, path, contextKey)
 	if path != nil {
@@ -157,7 +165,15 @@ func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (lost bool) {
 	if condemned {
 		t.wake()
 	}
-	return lost
+	return lost, false
+}
+
+// close marks the plugin's worker stopped. What the tracker condemned
+// until then is settled by the caller.
+func (t *sourceTracker) close() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closed = true
 }
 
 // pathLocked is the tracker's record of a path, made if it has none. It is
@@ -346,6 +362,10 @@ func (t *sourceTracker) live(sources []uint64, ctx string) bool {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.liveLocked(sources, ctx)
+}
+
+func (t *sourceTracker) liveLocked(sources []uint64, ctx string) bool {
 	if t.overflowed {
 		return false
 	}
@@ -369,13 +389,23 @@ func (t *sourceTracker) declarable(g *v1.PluginGroupReplace) bool {
 }
 
 // name records the sources of a group the store holds, or forgets them.
+// A group installed after an event took one of its sources, which the
+// demux could not condemn as it was not named yet, is condemned at once.
 func (t *sourceTracker) name(key string, g *outputGroup, add bool) {
 	if t == nil || len(g.sources) == 0 {
 		return
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.nameLocked(key, g, add)
+	stale := add && !t.liveLocked(g.sources, g.context)
+	if stale {
+		t.gen++
+		t.condemned = append(t.condemned, condemnation{key: key, gen: t.gen, at: time.Now(), due: true})
+	}
+	t.mu.Unlock()
+	if stale {
+		t.wake()
+	}
 }
 
 func (t *sourceTracker) nameLocked(key string, g *outputGroup, add bool) {

@@ -463,6 +463,67 @@ func TestSourcesPendingGroupRecheckedAtApply(t *testing.T) {
 	}
 }
 
+// A withdrawal seen after an apply checked a new group's source and before
+// the group is indexed finds no group to condemn. The group is condemned as
+// it is indexed instead, and removed.
+func TestSourcesWithdrawalDuringApplyCondemnsTheGroup(t *testing.T) {
+	p, f, tracker := trackedOps(t)
+	sweeps := make(chan struct{}, 4)
+	tracker.wake = func() { sweeps <- struct{}{} }
+	w1, h1 := pathKeyOf("one")
+	handPath(tracker, "one", 1, "mobile")
+	f.mu.Lock()
+	f.beforeCreate = func(string) { tracker.see(w1, 2) }
+	f.mu.Unlock()
+	if err := putGroups(p, withSources(grp("a", [2]byte{1, 1}), h1)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sweeps:
+	default:
+		t.Fatal("the group indexed after its source was withdrawn was not condemned")
+	}
+	p.sweepCondemned(false, false)
+	wantOwned(t, p, f)
+}
+
+// A handler that resolved the plugin before its replacement and reaches
+// the tracker after the old generation was torn down records nothing there:
+// it hands the event to the successor, which removes the group it took over.
+func TestSourcesLateEventGoesToTheSuccessor(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, p)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	p.input.sources.handle = func(k sdk.BGPPathKey) uint64 {
+		once.Do(func() { close(entered); <-release })
+		return sourceHandle(k)
+	}
+	emitted := make(chan struct{})
+	go func() {
+		defer close(emitted)
+		src.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	}()
+	<-entered
+	// The successor's replay cannot run, so no publication removes the group.
+	src.mu.Lock()
+	src.snapshotErr = errors.New("no rib")
+	src.mu.Unlock()
+	if err := m.Register(context.Background(), p.reg); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	next := m.plugins["custom-behavior"]
+	m.mu.Unlock()
+	if !installed(ops, "10.1.9.0/24") {
+		t.Fatalf("the group was not handed over: %v", sortedV4(ops))
+	}
+	setStale(next, 100*time.Millisecond)
+	close(release)
+	<-emitted
+	waitFor(t, "the successor removes the group", func() bool { return !installed(ops, "10.1.9.0/24") })
+}
+
 // A withdrawal and a new advertisement of the path, both seen before the
 // worker hands either over: the withdrawal's condemnation stays, and the
 // plugin's declaration after the advertisement puts the group back.
@@ -540,7 +601,7 @@ func TestSourcesEventWithoutIdentityIsNotTracked(t *testing.T) {
 		t.Fatal(err)
 	}
 	tracker := newSourceTracker(policy, zap.NewNop())
-	if lost := tracker.see(&v1.PluginRoute{Family: "vpnv4"}, 1); lost || len(tracker.paths) != 0 {
+	if lost, _ := tracker.see(&v1.PluginRoute{Family: "vpnv4"}, 1); lost || len(tracker.paths) != 0 {
 		t.Fatalf("an event without identity: lost %t, paths %d", lost, len(tracker.paths))
 	}
 
