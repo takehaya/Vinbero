@@ -721,24 +721,28 @@ func (a *indexAllocator) RecoverWithOwners(owners map[uint32]string) {
 	}
 }
 
-// ErrAuxOwnersMissing is returned by RecoverAuxIndices when aux_owner_map
-// holds no owner tag while sid_function_map entries refer to aux indices.
-// The owners cannot be told from the entries (a control-plane plugin's local
-// SID carries a plugin slot as its action and host-owned aux), so the start
-// is refused instead of guessing them.
-var ErrAuxOwnersMissing = errors.New("aux_owner_map holds no owner tag while SID entries refer to aux indices")
+// ErrAuxOwnersMissing is returned by RecoverAuxIndices when a
+// sid_function_map entry with a builtin action refers to an aux index whose
+// builtin owner tag is not in aux_owner_map. Such aux is always the host's,
+// and its tag is written before the index is handed out, so a missing tag
+// means aux_owner_map lost it; the owners are not guessed from the entries.
+var ErrAuxOwnersMissing = errors.New("aux_owner_map lacks the builtin owner tag of aux indices that SID entries refer to")
 
 // RecoverAuxIndices rebuilds the in-memory allocator state at startup from
 // aux_owner_map, the owner tag of every live aux index. Every allocation
-// writes its tag before the index is handed out, so a map that holds tags
-// holds the tag of each index an entry refers to. Stand-alone
+// writes its tag before the index is handed out. Stand-alone
 // PluginAuxAlloc indices that are not yet bound to a SID function are
 // recovered too.
 //
-// An aux_owner_map without a usable tag is fine only when no entry refers to an aux
-// index (an empty or new pin, or pin_maps disabled). Otherwise it returns
-// ErrAuxOwnersMissing: an allocator started empty would hand out indices
-// the installed entries still use.
+// The owners are never guessed from sid_function_map: an action in the
+// plugin range does not tell whose its aux is (a control-plane plugin's
+// local SID carries a plugin slot and host-owned aux). It is checked
+// instead that every aux index a builtin-action entry refers to is tagged
+// builtin; if not, it returns ErrAuxOwnersMissing, since an allocator
+// started without those owners would hand the indices out again. A
+// plugin-range entry may refer to an index with no tag (its plugin aux was
+// freed, or the SID was given a raw plugin_aux_index); the index is free
+// then, as it is in the running daemon.
 func (m *MapOperations) RecoverAuxIndices() error {
 	owners, err := m.auxAlloc.ownerMap.Iterate()
 	if err != nil {
@@ -751,7 +755,7 @@ func (m *MapOperations) RecoverAuxIndices() error {
 		kind, mt, slot, perr := ParseAuxOwnerTag(tag)
 		if perr != nil {
 			// Corrupt persisted tag: drop the idx so a fresh alloc can
-			// reuse it. The unused slot is harmless.
+			// reuse it, unless a builtin entry refers to it (below).
 			continue
 		}
 		switch kind {
@@ -761,30 +765,32 @@ func (m *MapOperations) RecoverAuxIndices() error {
 			inMem[idx] = AuxOwnerPluginTag(mt, slot)
 		}
 	}
-	if len(inMem) == 0 {
-		return m.refuseUnownedAux()
+	if err := m.checkBuiltinAuxOwned(inMem); err != nil {
+		return err
 	}
 	m.auxAlloc.RecoverWithOwners(inMem)
 	return nil
 }
 
-// refuseUnownedAux returns ErrAuxOwnersMissing when an entry of
-// sid_function_map refers to an aux index.
-func (m *MapOperations) refuseUnownedAux() error {
+// checkBuiltinAuxOwned returns ErrAuxOwnersMissing when an entry of
+// sid_function_map with a builtin action refers to an aux index that owners
+// does not tag builtin.
+func (m *MapOperations) checkBuiltinAuxOwned(owners map[uint32]string) error {
 	var key LpmKeyV6
 	var entry SidFunctionEntry
-	refs := 0
+	missing := 0
 	iter := m.objs.SidFunctionMap.Iterate()
 	for iter.Next(&key, &entry) {
-		if entry.AuxIndex != 0 {
-			refs++
+		if entry.AuxIndex != 0 && uint32(entry.Action) < EndpointPluginBase &&
+			owners[uint32(entry.AuxIndex)] != AuxOwnerBuiltin {
+			missing++
 		}
 	}
 	if err := iter.Err(); err != nil {
 		return fmt.Errorf("scan the SID function map for aux references: %w", err)
 	}
-	if refs > 0 {
-		return fmt.Errorf("%w (%d entries)", ErrAuxOwnersMissing, refs)
+	if missing > 0 {
+		return fmt.Errorf("%w (%d entries)", ErrAuxOwnersMissing, missing)
 	}
 	return nil
 }

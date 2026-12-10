@@ -10,6 +10,7 @@ import (
 	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 
+	apiv1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/config"
 )
@@ -43,7 +44,7 @@ func TestAuxOwnersMissingRefusesStart_Kernel(t *testing.T) {
 	}
 	nh := [16]byte{0xfe, 0x80, 15: 1}
 	if err := v1.GetMapOperations().CreateSidFunction("fc00:7::1/128",
-		&bpf.SidFunctionEntry{Action: uint8(bpf.EndpointPluginBase)}, bpf.NewSidAuxNexthop(nh), bpf.OwnerBuiltin); err != nil {
+		&bpf.SidFunctionEntry{Action: uint8(apiv1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X)}, bpf.NewSidAuxNexthop(nh), bpf.OwnerBuiltin); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	if err := v1.Close(); err != nil {
