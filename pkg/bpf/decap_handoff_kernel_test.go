@@ -354,9 +354,10 @@ func (e *decapLive) podSide() {
 	// The node must not learn the gateway fe80::3 before the IPv4-via-IPv6
 	// case resolves it, and it learns every address the pod sends a Router
 	// or Neighbor Solicitation from (the node forwards, so it takes an RS as
-	// a router does, RFC 4861 6.2.6). The pod sends both from its oldest
-	// link-local address, which is fe80::3 or the one the kernel adds,
-	// depending on when each finished its setup. So the pod sends no RS
+	// a router does, RFC 4861 6.2.6). The pod sends both from one of its
+	// link-local addresses, fe80::3 or the one the kernel adds: which one
+	// depends on the order they were set up in and on the kernel version.
+	// So the pod sends no RS
 	// here, and below it gets the node's link-local address as a permanent
 	// neighbour, so it never probes it with an NS either.
 	nsExec(t, e.pod, "sysctl", "-qw", "net.ipv6.conf.dl-p.router_solicitations=0")
