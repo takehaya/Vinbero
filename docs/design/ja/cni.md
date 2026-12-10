@@ -28,7 +28,7 @@ pod netns                              node (host netns)
   (neighbour は両側とも nud permanent)
 ```
 
-- pod 側には IPAM のアドレスを /32 で付けます。IPAM が返した prefix (例: /16) と IPAM の `routes` は、どこにも付けない gateway `169.254.1.1` 経由の経路にします (`onlink`)。gateway の neighbour は host veth の MAC で permanent に置くので、pod は ARP を出しません。primary network の default route には触れません。IPAM が `0.0.0.0/0` を返すと ADD は失敗し、primary の経路と同じ宛先の経路も置き換えずに失敗させます
+- pod 側には IPAM のアドレスを /32 で付けます。IPAM が返した prefix (例: /16) と IPAM の `routes` は、どこにも付けない gateway `169.254.1.1` 経由の経路にします (`onlink`)。gateway の neighbour は host veth の MAC で permanent に置くので、pod は ARP を出しません。host veth には作成時にランダムな locally-administered unicast MAC (`IFLA_ADDRESS`、`NET_ADDR_SET`) を明示して付け、systemd-udev の既定の `MACAddressPolicy=persistent` が作成後に MAC を書き換えないようにします。primary network の default route には触れません。IPAM が `0.0.0.0/0` を返すと ADD は失敗し、primary の経路と同じ宛先の経路も置き換えずに失敗させます
 - host 側の veth は VRF device に enslave します。同じ node の pod 間は kernel の VRF table で折り返します。VRF は vinberod が作る (plugin の `VrfCreate` か config の `vrfs.entries[]`) ので、table は IPv4 / IPv6 の unreachable default で終わります ([vrf.md](vrf.md#kernel-device-facet))。pod が net1 に送った宛先が VRF table にも headend の表にも無ければ、node の kernel が止めて ICMP unreachable を返し、main table には進みません
 - host 側に pod の /32 を `proto static` で VRF table に入れます。vinberod の route watcher は redistribute `static` が RTPROT_STATIC だけを拾うので、これが VPNv4 広告の起点になります。pod の permanent neighbour も入れ、End.DT4 の decap 後の `bpf_fib_lookup` が NO_NEIGH に落ちないようにします。binding の `endpoint_behavior` に control plane plugin の codepoint を書くと、同じ /32 を End.DT4 の SID ではなく plugin の SID で広告します ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。CNI plugin の動作は変わりません
 - host veth は `DeviceAttach` で XDP / TC に載せ、`VrfAcAdd` で VRF の ingress AC にします
@@ -92,7 +92,7 @@ vinberod がエラーを返した DEL が片付くかどうかは runtime によ
 
 VRF と binding は最後の pod が消えても残します。
 
-CHECK は記録、IPAM CHECK (whereabouts のように CHECK を実装しない IPAM plugin の "not implemented" は無視します)、pod 側のアドレス、host 側の VRF 所属と /32、`DeviceList` の attach を確かめます。`txChecksumOffload` が `false` なら、pod 側の TX checksum offload が off であることも確かめます。
+CHECK は記録、IPAM CHECK (whereabouts のように CHECK を実装しない IPAM plugin の "not implemented" は無視します)、pod 側のアドレス、host 側の VRF 所属と /32、`DeviceList` の attach を確かめます。`txChecksumOffload` が `false` なら、pod 側の TX checksum offload が off であることも確かめます。pod 側の gateway neighbour (`169.254.1.1`) と host veth の MAC の一致は確かめません。この変更より前に `MACAddressPolicy=persistent` の host で作った pod には、作り直すまで古い MAC の neighbour が残っている場合があります。該当する pod は、pod 内の `ip -n <pod-netns> neigh show 169.254.1.1 dev <ifname>` と host 側の `ip link show dev <host-veth>` の MAC を比べて確認できます。
 
 ### vinberod に届かないとき
 
