@@ -3,10 +3,13 @@ package bpf
 import (
 	"errors"
 	"fmt"
+	"net"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/config"
@@ -440,6 +443,10 @@ func TestSidHold_InPlaceSkipsAHeldKey(t *testing.T) {
 	if _, err := m.UpdateSidFunctionInPlace(p, OwnerRPC, 0, nil, 0); !errors.Is(err, ErrNotInPlace) {
 		t.Errorf("in place over a held key: %v", err)
 	}
+	// Another owner is refused as by any held key, not by that owner row.
+	if err := createAs(m, p, OwnerBuiltin, idB); !errors.Is(err, ErrSIDHeld) {
+		t.Errorf("another owner at a held key with an owner row left: %v, want ErrSIDHeld", err)
+	}
 	// That owner row goes with the hold: the next owner is not refused.
 	if err := m.ReleaseSidHold(p); err != nil {
 		t.Fatal(err)
@@ -536,5 +543,88 @@ func TestSidHold_StaleRowNeverNamesANewSID(t *testing.T) {
 		if _, _, _, _, hasRow := rows(t, m, q); hasRow {
 			t.Errorf("hold %v: a stale row names a SID that named no identity", hold)
 		}
+	}
+}
+
+// H15, the exact sequence: a create over a live entry without an owner row
+// writes its entry and then cannot write the owner row (the owner map is
+// full), and the put-back of the old entry fails too. The new entry stays
+// live, so its aux index stays allocated with its data and a packet is
+// handled by it (End.X keeps the SRH; the old End with PSP strips it).
+func TestSidHold_FailedPutBackKeepsTheNewEntrysAux(t *testing.T) {
+	const capacity = 32
+	for _, hold := range []time.Duration{0, holdTime} {
+		m := holdOps(t, hold, capacity)
+		for i := 1; i <= capacity; i++ {
+			if err := m.sidFunctionOwners.Put(mustKey(t, fmt.Sprintf("fd00:1:14::%x/128", i)), OwnerBuiltin); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const p = "fd00:1:100::8/128"
+		old := SidFunctionEntry{Action: actionEnd, Flavor: flavorPSP}
+		if err := m.objs.SidFunctionMap.Put(mustKey(t, p), &old); err != nil { // no owner row
+			t.Fatal(err)
+		}
+		m.sidPutFault = func(e *SidFunctionEntry) error {
+			if *e == old {
+				return errors.New("injected put-back failure")
+			}
+			return nil
+		}
+		aux := NewSidAuxNexthop(nexthopBytes(t, "fd00:1:1::99"))
+		err := m.CreateSidFunctionAs(p, &SidFunctionEntry{Action: actionEndX}, aux, OwnerRPC, idA)
+		if err == nil || !strings.Contains(err.Error(), "the new entry stays without an owner row") {
+			t.Fatalf("hold %v: create: %v", hold, err)
+		}
+		m.sidPutFault = nil
+		entry, ok, owner, _, _ := rows(t, m, p)
+		if !ok || entry.Action != actionEndX || entry.AuxIndex == 0 || owner != "" {
+			t.Fatalf("hold %v: entry %+v (%v), owner %q: want the new entry, unowned", hold, entry, ok, owner)
+		}
+		idx := uint32(entry.AuxIndex)
+		allocated := false
+		for _, info := range m.ListAuxByOwner("", 0, false) {
+			allocated = allocated || (info.Index == idx && info.Owner == AuxOwnerBuiltin)
+		}
+		var got SidAuxEntry
+		if err := m.objs.SidAuxMap.Lookup(idx, &got); err != nil || !allocated || !reflect.DeepEqual(&got, aux) {
+			t.Errorf("hold %v: aux %d allocated %v, data kept %v (%v)", hold, idx, allocated, reflect.DeepEqual(&got, aux), err)
+		}
+		if next, err := m.AllocPluginAux("plugin:v1:x:1"); err != nil || next == idx {
+			t.Errorf("hold %v: the next allocation got %d (%v), the live entry's index", hold, next, err)
+		}
+		pkt, err := buildSRv6Packet(net.ParseIP("fd00:1:1::1"), net.ParseIP("fd00:1:100::8"),
+			[]net.IP{net.ParseIP("fd00:1:100::9"), net.ParseIP("fd00:1:100::8")}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := ebpf.RunOptions{Data: pkt, DataOut: make([]byte, 1500), Repeat: 1}
+		ret, err := m.objs.VinberoMain.Run(&opts)
+		if err != nil || ret != XDP_PASS {
+			t.Fatalf("hold %v: run = %d, %v", hold, ret, err)
+		}
+		if out := opts.DataOut[:len(pkt)]; out[ethHeaderLen+6] != 43 { // IPv6 next header: SRH kept
+			t.Errorf("hold %v: next header %d: the packet was not handled by the new End.X entry", hold, out[ethHeaderLen+6])
+		}
+		verifyDAAndSL(t, opts.DataOut, "fd00:1:100::9", 1)
+	}
+}
+
+// A resize copy that cannot read the old rows to the end reports it (on
+// that error OpenSidIdentities returns before it unpins them).
+func TestSidHold_CopyReportsAFailedScan(t *testing.T) {
+	m := holdOps(t, 0, 0)
+	spec := &ebpf.MapSpec{Type: ebpf.Hash, KeySize: m.sidIdents.KeySize(), ValueSize: m.sidIdents.ValueSize(), MaxEntries: 4}
+	from, err := ebpf.NewMap(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, _ := sidIdentRowFor(OwnerRPC, idA)
+	if err := from.Put(mustKey(t, "fd00:1:15::1/128"), &row); err != nil {
+		t.Fatal(err)
+	}
+	_ = from.Close() // every read of it fails
+	if _, err := copySidIdents(from, m.sidIdents); err == nil {
+		t.Error("a scan of a map that cannot be read reported no error")
 	}
 }

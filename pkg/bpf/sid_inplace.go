@@ -29,6 +29,9 @@ type inPlaceSteps interface {
 	putGrant(idx, ifindex uint32) error
 	putEntry(entry *SidFunctionEntry) error
 	deleteGrant(idx uint32) error
+	// referenced reads the live entry: does it refer to idx? A failed
+	// read counts as yes.
+	referenced(idx uint32) bool
 	freeAux(idx uint32)
 	after(d time.Duration, fn func())
 }
@@ -63,9 +66,10 @@ func changeInPlace(s inPlaceSteps, oldIdx uint32, slot uint8, aux *SidAuxEntry, 
 }
 
 // undoInPlaceAux releases an aux index that no entry refers to any more:
-// its grant first (granted), then the index.
+// its grant first (granted), then the index. The live entry is read first
+// (H15): an index it still refers to is kept.
 func undoInPlaceAux(s inPlaceSteps, idx uint32, granted bool) {
-	if idx == 0 {
+	if idx == 0 || s.referenced(idx) {
 		return
 	}
 	if granted && s.deleteGrant(idx) != nil {
@@ -122,6 +126,8 @@ func (s mapInPlaceSteps) putEntry(entry *SidFunctionEntry) error {
 }
 
 func (s mapInPlaceSteps) deleteGrant(idx uint32) error { return s.m.DeleteEndtVRFGrant(idx) }
+
+func (s mapInPlaceSteps) referenced(idx uint32) bool { return s.m.auxReferencedAt(s.key, idx) }
 
 func (s mapInPlaceSteps) freeAux(idx uint32) { s.m.freeBuiltinAux(idx) }
 

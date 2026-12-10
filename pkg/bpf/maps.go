@@ -218,6 +218,9 @@ type MapOperations struct {
 	sidHolds    map[LpmKeyV6]time.Time
 	sidLogger   *zap.Logger
 	sidClock    func() time.Time
+	// sidPutFault, set only by tests, fails a sid_function_map write of an
+	// install (putSidEntry) before it is made.
+	sidPutFault func(*SidFunctionEntry) error
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
@@ -1346,13 +1349,12 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 			return err
 		}
 	}
-	auxCleanup := func() {
-		if aux != nil {
+	if err := m.writeSidInstall(plan, entry); err != nil {
+		// H15: the live entry decides, not the path. A failed put-back
+		// leaves the new entry, and its aux index, live.
+		if aux != nil && !m.auxReferencedAt(key, uint32(entry.AuxIndex)) {
 			_ = m.auxAlloc.FreeOwner(uint32(entry.AuxIndex), AuxOwnerBuiltin)
 		}
-	}
-	if err := m.writeSidInstall(plan, entry); err != nil {
-		auxCleanup()
 		return err
 	}
 	m.releaseSupersededBuiltinAux(plan.superseded, entry.AuxIndex)

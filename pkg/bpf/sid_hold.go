@@ -115,7 +115,12 @@ func (m *MapOperations) OpenSidIdentities(pinDir string, logger *zap.Logger) err
 		return err
 	}
 	if old != nil {
-		lost := copySidIdents(old, idents)
+		lost, err := copySidIdents(old, idents)
+		if err != nil { // the old rows stay pinned; the start fails (F11)
+			_ = idents.Close()
+			_ = old.Close()
+			return fmt.Errorf("copy %s: %w", path, err)
+		}
 		logger.Info("resized the SID identity rows", zap.Uint32("capacity", spec.MaxEntries), zap.Int("unknown", lost))
 		_ = old.Unpin()
 		_ = old.Close()
@@ -129,10 +134,11 @@ func (m *MapOperations) OpenSidIdentities(pinDir string, logger *zap.Logger) err
 }
 
 // copySidIdents copies the rows of from into to and returns how many did
-// not fit (or were of another layout).
-func copySidIdents(from, to *ebpf.Map) (lost int) {
+// not fit (or were of another layout), and an error when from could not be
+// read to the end.
+func copySidIdents(from, to *ebpf.Map) (lost int, err error) {
 	if from.KeySize() != to.KeySize() || from.ValueSize() != to.ValueSize() {
-		return int(from.MaxEntries())
+		return int(from.MaxEntries()), nil
 	}
 	var key LpmKeyV6
 	var row sidIdentRow
@@ -142,7 +148,7 @@ func copySidIdents(from, to *ebpf.Map) (lost int) {
 			lost++
 		}
 	}
-	return lost
+	return lost, iter.Err()
 }
 
 // sidIdentRowFor encodes the row of an install, refusing an identity that
@@ -233,9 +239,6 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 	if p.row, err = sidIdentRowFor(owner, id); err != nil {
 		return nil, err
 	}
-	if p.alreadyOwned, err = checkEntryOwner(m.sidFunctionOwners, key, owner); err != nil {
-		return nil, err
-	}
 	cur, exists, err := m.exactSidFunctionEntry(key)
 	if err != nil {
 		return nil, err
@@ -244,11 +247,17 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 	if err != nil {
 		return nil, err
 	}
+	held := exists && cur == heldSidEntry
+	// A held key refuses everyone its row does not name before the owner
+	// check: an owner row a removal left there means nothing (H5).
+	if held && (!hasRow || !p.named || !row.names(p.row)) {
+		return nil, m.heldError(key, row, hasRow)
+	}
+	if p.alreadyOwned, err = checkEntryOwner(m.sidFunctionOwners, key, owner); err != nil {
+		return nil, err
+	}
 	switch {
-	case exists && cur == heldSidEntry: // take-back
-		if !hasRow || !p.named || !row.names(p.row) {
-			return nil, m.heldError(key, row, hasRow)
-		}
+	case held: // take-back
 		p.writeRow = false
 	case exists && hasRow && p.named && row.names(p.row): // upsert
 		p.writeRow, p.superseded, p.live, p.old = false, cur.AuxIndex, true, cur
@@ -348,17 +357,19 @@ func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) 
 func (m *MapOperations) writeOwnerAndEntry(p *sidInstall, entry *SidFunctionEntry) error {
 	switch {
 	case p.alreadyOwned:
-		if err := m.objs.SidFunctionMap.Put(p.key, entry); err != nil {
+		if err := m.putSidEntry(p.key, entry); err != nil {
 			return sidWriteError{"SID function entry", err}
 		}
 		return nil
 	case p.live:
-		if err := m.objs.SidFunctionMap.Put(p.key, entry); err != nil {
+		if err := m.putSidEntry(p.key, entry); err != nil {
 			return sidWriteError{"SID function entry", err}
 		}
 		if err := m.sidFunctionOwners.Put(p.key, p.owner); err != nil {
-			if rerr := m.objs.SidFunctionMap.Put(p.key, &p.old); rerr != nil {
-				m.sidLog().Error("SID entry not put back after a failed owner row", zap.String("prefix", lpmKeyV6ToString(p.key)), zap.Error(rerr))
+			if rerr := m.putSidEntry(p.key, &p.old); rerr != nil {
+				m.sidLog().Error("SID entry not put back after a failed owner row; the new entry stays, without an owner row",
+					zap.String("prefix", lpmKeyV6ToString(p.key)), zap.Error(rerr))
+				err = fmt.Errorf("%w (the new entry stays without an owner row: put-back failed: %v)", err, rerr)
 			}
 			return sidWriteError{"SID function owner", err}
 		}
@@ -367,11 +378,29 @@ func (m *MapOperations) writeOwnerAndEntry(p *sidInstall, entry *SidFunctionEntr
 	if err := m.sidFunctionOwners.Put(p.key, p.owner); err != nil {
 		return sidWriteError{"SID function owner", err}
 	}
-	if err := m.objs.SidFunctionMap.Put(p.key, entry); err != nil {
+	if err := m.putSidEntry(p.key, entry); err != nil {
 		_ = m.sidFunctionOwners.Delete(p.key)
 		return sidWriteError{"SID function entry", err}
 	}
 	return nil
+}
+
+// putSidEntry writes an install's entry (sidPutFault lets tests fail it).
+func (m *MapOperations) putSidEntry(key *LpmKeyV6, e *SidFunctionEntry) error {
+	if m.sidPutFault != nil {
+		if err := m.sidPutFault(e); err != nil {
+			return err
+		}
+	}
+	return m.objs.SidFunctionMap.Put(key, e)
+}
+
+// auxReferencedAt reads the entry now at key and reports whether it refers
+// to aux index idx. A failed read counts as yes (H15): the index stays
+// allocated, and CollectUnreferencedBuiltinAux frees it at the next start.
+func (m *MapOperations) auxReferencedAt(key *LpmKeyV6, idx uint32) bool {
+	cur, exists, err := m.exactSidFunctionEntry(key)
+	return err != nil || (exists && uint32(cur.AuxIndex) == idx)
 }
 
 // sidWriteError is a failed write; writeSidInstall turns it into a
