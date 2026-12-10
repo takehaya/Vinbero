@@ -118,6 +118,10 @@ func (p *PluginOps) settleCondemned() {
 	if p.groups.sources == nil {
 		return
 	}
+	if p.groups.sources.takeLoss() {
+		// Lost before the sweeper reported it: the handoff is not clean.
+		p.noteInputLoss()
+	}
 	p.sweepCondemned(true, true)
 	if p.groups.sources.pendingRemovals() == 0 {
 		return

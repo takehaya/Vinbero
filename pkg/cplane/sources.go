@@ -72,7 +72,10 @@ type sourceTracker struct {
 	keepAll bool
 	// closed is set when the plugin's worker stopped: an event that reaches
 	// the tracker afterwards belongs to the plugin's successor.
-	closed        bool
+	closed bool
+	// lossOwed is set when the tracker went over its bound: the plugin's
+	// input is lost, which the sweeper reports off the BGP watch goroutine.
+	lossOwed      bool
 	collisionSaid bool
 	// failed is how many condemned groups could not be removed, retryAt
 	// when the sweeper tries again and retryDelay the wait after that.
@@ -137,23 +140,22 @@ func routeContextKey(r *v1.PluginRoute) string {
 
 // see records a live event the demux is about to queue, and condemns the
 // groups it takes a source from. It runs on the BGP watch goroutine and
-// takes only the tracker's mutex. It reports whether the tracker went over
-// its bound, which loses the plugin's input, and whether the tracker is
-// closed, which records nothing.
-func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (lost, gone bool) {
+// takes only the tracker's mutex. It reports whether the tracker is closed,
+// which records nothing.
+func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (gone bool) {
 	if t == nil || r == nil {
-		return false, false
+		return false
 	}
 	key, ok := inputSDKRoute(r).BGPKey()
 	if !ok {
 		// The worker fails the input when it reaches it.
-		return false, false
+		return false
 	}
 	h, contextKey := t.handle(key), routeContextKey(r)
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
-		return false, true
+		return true
 	}
 	path, lost := t.pathLocked(h, key)
 	contexts := t.seenContextsLocked(r, path, contextKey)
@@ -162,10 +164,19 @@ func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (lost, gone bool) {
 	}
 	condemned := t.condemnLocked(h, path, contexts, seq)
 	t.mu.Unlock()
-	if condemned {
+	if condemned || lost {
 		t.wake()
 	}
-	return lost, false
+	return false
+}
+
+// takeLoss reports, once, that the tracker went over its bound.
+func (t *sourceTracker) takeLoss() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	lost := t.lossOwed
+	t.lossOwed = false
+	return lost
 }
 
 // close marks the plugin's worker stopped. What the tracker condemned
@@ -185,7 +196,7 @@ func (t *sourceTracker) pathLocked(h uint64, key sdk.BGPPathKey) (*sourcePath, b
 			return nil, false
 		}
 		if len(t.paths) >= t.limit {
-			t.overflowed = true
+			t.overflowed, t.lossOwed = true, true
 			t.paths = map[uint64]*sourcePath{}
 			t.logger.Warn("a plugin's input holds more paths than its source tracker keeps; its input is lost until the next replay",
 				zap.Int("limit", t.limit))

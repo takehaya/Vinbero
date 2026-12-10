@@ -1329,7 +1329,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 				sources.dropped(ev.Sequence)
 			}
 		}
-		p.input.sweeper = startSweeper(func() time.Duration { return ops.sweepCondemned(false, false) })
+		p.input.sweeper = startSweeper(func() time.Duration { return m.sweepSources(p) })
 		sources.wake = p.input.sweeper.wake
 	}
 	p.worker.prepare = func(batch *v1.PluginEventBatch) (*v1.PluginEventBatch, error) {
@@ -2003,6 +2003,19 @@ func (m *Manager) handlerFor(name string) bgp.RouteHandler {
 	}
 }
 
+// sweepSources runs on a plugin's sweeper. An input its source tracker
+// lost is reported here, off the BGP watch goroutine, as a dropped event's
+// is: the input is lost and a snapshot owed. Then the condemned groups that
+// are due are removed.
+func (m *Manager) sweepSources(p *plugin) time.Duration {
+	if p.input.sources.takeLoss() {
+		p.ops.noteInputLoss()
+		p.worker.owe()
+		m.repaySnapshotDebt(p)
+	}
+	return p.ops.sweepCondemned(false, false)
+}
+
 // routeTo queues one route event for the named plugin. It reports whether
 // the plugin it resolved had already been torn down.
 func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
@@ -2016,18 +2029,14 @@ func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
 	batch := m.routeBatch(ev)
 	seq := batch.Events[0].Sequence
 	// Seen before it is queued, so a drop still counts.
-	lost, gone := p.input.tracker().see(batch.Events[0].Route, seq)
-	if gone {
+	if p.input.tracker().see(batch.Events[0].Route, seq) {
 		return true
 	}
 	accepted := p.worker.submitLiveRoute(batch)
 	if !accepted {
 		p.input.tracker().dropped(seq)
 	}
-	if lost {
-		p.worker.owe()
-	}
-	if (!accepted || lost) && p.reg.Input != nil {
+	if !accepted && p.reg.Input != nil {
 		p.ops.noteInputLoss()
 	}
 

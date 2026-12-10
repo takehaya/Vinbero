@@ -601,8 +601,8 @@ func TestSourcesEventWithoutIdentityIsNotTracked(t *testing.T) {
 		t.Fatal(err)
 	}
 	tracker := newSourceTracker(policy, zap.NewNop())
-	if lost, _ := tracker.see(&v1.PluginRoute{Family: "vpnv4"}, 1); lost || len(tracker.paths) != 0 {
-		t.Fatalf("an event without identity: lost %t, paths %d", lost, len(tracker.paths))
+	if tracker.see(&v1.PluginRoute{Family: "vpnv4"}, 1); len(tracker.paths) != 0 || tracker.takeLoss() {
+		t.Fatalf("an event without identity: paths %d", len(tracker.paths))
 	}
 
 	r := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
@@ -675,10 +675,26 @@ func TestSourceTrackerOverBoundLosesInput(t *testing.T) {
 			t.Fatalf("input lost at %d paths", i)
 		}
 	}
-	src.emit("custom-behavior", outside(sourcePathsPerMaxPath+1))
-	if _, fault, _ := p.ops.InputState(); !strings.Contains(fault, "lost input") {
-		t.Fatalf("fault over the bound: %q", fault)
+	// The BGP watch goroutine does not wait for the plugin's ops: the loss
+	// is reported by the sweeper.
+	p.ops.mu.Lock()
+	emitted := make(chan struct{})
+	go func() {
+		defer close(emitted)
+		src.emit("custom-behavior", outside(sourcePathsPerMaxPath+1))
+	}()
+	select {
+	case <-emitted:
+	case <-time.After(5 * time.Second):
+		p.ops.mu.Unlock()
+		<-emitted
+		t.Fatal("the event over the bound waited for the plugin's ops")
 	}
+	p.ops.mu.Unlock()
+	waitFor(t, "the input lost over the bound", func() bool {
+		_, fault, _ := p.ops.InputState()
+		return strings.Contains(fault, "lost input")
+	})
 	if p.input.sources.live(nil, "vpn") {
 		t.Fatal("a tracker over its bound reports sources live")
 	}
