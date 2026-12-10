@@ -601,7 +601,7 @@ func TestSourcesEventWithoutIdentityIsNotTracked(t *testing.T) {
 		t.Fatal(err)
 	}
 	tracker := newSourceTracker(policy, zap.NewNop())
-	if tracker.see(&v1.PluginRoute{Family: "vpnv4"}, 1); len(tracker.paths) != 0 || tracker.takeLoss() {
+	if tracker.see(&v1.PluginRoute{Family: "vpnv4"}, 1); len(tracker.paths) != 0 || tracker.report() {
 		t.Fatalf("an event without identity: paths %d", len(tracker.paths))
 	}
 
@@ -654,9 +654,41 @@ func TestSourceTrackerCollisionIsNeverLive(t *testing.T) {
 	if due, _ := tracker.takeDue(time.Now(), true); len(due) == 0 || due[0].key != "g" {
 		t.Fatalf("condemned %v", due)
 	}
+	// Said by the sweeper, not on the BGP watch goroutine.
+	if n := logs.Len(); n != 0 {
+		t.Fatalf("see logged %d times", n)
+	}
+	tracker.report()
+	tracker.report()
 	if n := logs.FilterMessageSnippet("share one source handle").Len(); n != 1 {
 		t.Fatalf("said %d times", n)
 	}
+}
+
+// A group's stamp is read with its check: a group checked after a
+// condemnation, its source live again, outlives that condemnation.
+func TestSourcesStampIsReadWithTheCheck(t *testing.T) {
+	p, f, tracker := trackedOps(t)
+	w1, h1 := pathKeyOf("one")
+	handPath(tracker, "one", 1, "mobile")
+	if err := putGroups(p, withSources(grp("a", [2]byte{1, 1}), h1)); err != nil {
+		t.Fatal(err)
+	}
+	tracker.see(w1, 2)
+	// Advertised again in the context before either event is handed over.
+	tracker.mu.Lock()
+	tracker.paths[h1].seen.contexts = []string{"mobile"}
+	condemnedAt := tracker.condemned[0].gen
+	tracker.mu.Unlock()
+	ok, gen := tracker.declarable(withSources(grp("a", [2]byte{1, 2}), h1))
+	if !ok || gen < condemnedAt {
+		t.Fatalf("checked after the condemnation: ok %t, stamp %d, condemned at %d", ok, gen, condemnedAt)
+	}
+	if err := putGroups(p, withSources(grp("a", [2]byte{1, 2}), h1)); err != nil {
+		t.Fatal(err)
+	}
+	p.sweepCondemned(true, false)
+	wantOwned(t, p, f, "10.0.0.1/32/2")
 }
 
 // Over its bound the tracker loses the plugin's input, and no source is

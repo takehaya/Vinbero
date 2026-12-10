@@ -2008,7 +2008,7 @@ func (m *Manager) handlerFor(name string) bgp.RouteHandler {
 // is: the input is lost and a snapshot owed. Then the condemned groups that
 // are due are removed.
 func (m *Manager) sweepSources(p *plugin) time.Duration {
-	if p.input.sources.takeLoss() {
+	if p.input.sources.report() {
 		p.ops.noteInputLoss()
 		p.worker.owe()
 		m.repaySnapshotDebt(p)

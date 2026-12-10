@@ -74,8 +74,10 @@ type sourceTracker struct {
 	// the tracker afterwards belongs to the plugin's successor.
 	closed bool
 	// lossOwed is set when the tracker went over its bound: the plugin's
-	// input is lost, which the sweeper reports off the BGP watch goroutine.
+	// input is lost. It and collision, the first two paths found sharing a
+	// handle, are reported by the sweeper, off the BGP watch goroutine.
 	lossOwed      bool
+	collision     []string
 	collisionSaid bool
 	// failed is how many condemned groups could not be removed, retryAt
 	// when the sweeper tries again and retryDelay the wait after that.
@@ -163,19 +165,29 @@ func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (gone bool) {
 		path.seen = &seenEvent{seq: seq, contexts: contexts, contextKey: contextKey, withdraw: r.IsWithdraw}
 	}
 	condemned := t.condemnLocked(h, path, contexts, seq)
+	noted := t.collision != nil
 	t.mu.Unlock()
-	if condemned || lost {
+	if condemned || lost || noted {
 		t.wake()
 	}
 	return false
 }
 
-// takeLoss reports, once, that the tracker went over its bound.
-func (t *sourceTracker) takeLoss() bool {
+// report logs what see found, off the BGP watch goroutine, and reports,
+// once, that the tracker went over its bound, which loses the input.
+func (t *sourceTracker) report() (lost bool) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	lost := t.lossOwed
-	t.lossOwed = false
+	lost, collision := t.lossOwed, t.collision
+	t.lossOwed, t.collision = false, nil
+	t.mu.Unlock()
+	if lost {
+		t.logger.Warn("a plugin's input holds more paths than its source tracker keeps; its input is lost until the next replay",
+			zap.Int("limit", t.limit))
+	}
+	if collision != nil {
+		t.logger.Error("two paths share one source handle; groups naming it are removed and it is never live",
+			zap.String("path", collision[0]), zap.String("other", collision[1]))
+	}
 	return lost
 }
 
@@ -198,8 +210,6 @@ func (t *sourceTracker) pathLocked(h uint64, key sdk.BGPPathKey) (*sourcePath, b
 		if len(t.paths) >= t.limit {
 			t.overflowed, t.lossOwed = true, true
 			t.paths = map[uint64]*sourcePath{}
-			t.logger.Warn("a plugin's input holds more paths than its source tracker keeps; its input is lost until the next replay",
-				zap.Int("limit", t.limit))
 			return nil, true
 		}
 		path = &sourcePath{key: key}
@@ -217,8 +227,7 @@ func (t *sourceTracker) collideLocked(path *sourcePath, key sdk.BGPPathKey) {
 	path.collided = true
 	if !t.collisionSaid {
 		t.collisionSaid = true
-		t.logger.Error("two paths share one source handle; groups naming it are removed and it is never live",
-			zap.String("path", key.Destination), zap.String("other", path.key.Destination))
+		t.collision = []string{key.Destination, path.key.Destination}
 	}
 }
 
@@ -354,17 +363,6 @@ func (t *sourceTracker) published() uint64 {
 	return t.gen
 }
 
-// generation is the stamp of a group whose sources are checked after this
-// call.
-func (t *sourceTracker) generation() uint64 {
-	if t == nil {
-		return 0
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.gen
-}
-
 // live reports whether every source is live in ctx. Without a tracker (a
 // plugin built outside a manager) there is nothing to check against.
 func (t *sourceTracker) live(sources []uint64, ctx string) bool {
@@ -394,9 +392,15 @@ func (t *sourceTracker) liveLocked(sources []uint64, ctx string) bool {
 
 // declarable reports whether a declared group may be applied: one that
 // deletes its key or names no source always may, one with headends only
-// while its sources are live in its context.
-func (t *sourceTracker) declarable(g *v1.PluginGroupReplace) bool {
-	return len(g.Headends) == 0 || len(g.Sources) == 0 || t.live(g.Sources, g.Context)
+// while its sources are live in its context. gen is the group's stamp,
+// read with the check, so only a condemnation after the check removes it.
+func (t *sourceTracker) declarable(g *v1.PluginGroupReplace) (ok bool, gen uint64) {
+	if t == nil {
+		return true, 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(g.Headends) == 0 || len(g.Sources) == 0 || t.liveLocked(g.Sources, g.Context), t.gen
 }
 
 // name records the sources of a group the store holds, or forgets them.

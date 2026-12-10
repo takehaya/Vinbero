@@ -72,7 +72,7 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 			return fmt.Errorf("group %q declared twice", g.Key)
 		}
 		seen[g.Key] = true
-		if !p.groups.sources.declarable(g) {
+		if ok, _ := p.groups.sources.declarable(g); !ok {
 			// Built before a change of its sources the plugin has not
 			// been handed yet; that change makes it declare again.
 			p.logger.Debug("a group naming a source that is not live in its context was not taken", zap.String("group", g.Key))
@@ -279,9 +279,9 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 	items := make([]groupDeclared, 0, len(decl))
 	// Read before the sources are checked: a condemnation after it
 	// removes what this applies (sources.go).
-	gen := p.groups.sources.generation()
 	for _, key := range slices.Sorted(maps.Keys(decl)) {
-		if !p.groups.sources.declarable(decl[key]) {
+		ok, gen := p.groups.sources.declarable(decl[key])
+		if !ok {
 			// Not applied and not kept: a source stopped being live
 			// since the commit.
 			continue
