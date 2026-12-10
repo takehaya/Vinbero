@@ -30,8 +30,9 @@ import (
 // that wants more than its limits allow) would otherwise replay forever, so
 // after maxGroupResyncs replays in a row the manager stops, says so once,
 // and the plugin's output state names the reason until a later replay is
-// taken whole. A run ends when a replay taken whole is followed by
-// groupResyncQuiet without a refusal.
+// taken whole. A run ends when the replay that repaired it is followed by
+// groupResyncQuiet without a refusal; later replays do not restart that
+// minute.
 
 const (
 	// groupResyncDelay is how long after a refused groups declaration the
@@ -41,8 +42,8 @@ const (
 	// maxGroupResyncs is how many replays in a row a refused declaration
 	// starts.
 	maxGroupResyncs = 5
-	// groupResyncQuiet is how long after a replay taken whole a refusal
-	// counts as a new one, not as the same one again.
+	// groupResyncQuiet is how long after the replay that repaired a run a
+	// refusal counts as a new one, not as the same one again.
 	groupResyncQuiet = time.Minute
 )
 
@@ -226,7 +227,12 @@ func (m *Manager) noteReplayPublished(p *plugin) {
 	m.mu.Lock()
 	stopped := p.resyncStopped
 	p.resyncStopped = false
-	p.resyncWholeAt = time.Now()
+	// The quiet minute runs from the replay that repaired the run, not from
+	// any whole replay after it: unrelated replays must not keep a run of
+	// refusals far apart from ever ending.
+	if p.resyncs > 0 && p.resyncWholeAt.IsZero() {
+		p.resyncWholeAt = time.Now()
+	}
 	m.mu.Unlock()
 	if stopped {
 		m.logger.Info("a plugin's groups declaration was taken whole again", zap.String("plugin", p.name))

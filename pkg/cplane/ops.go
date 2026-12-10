@@ -1661,7 +1661,6 @@ func (p *PluginOps) Flush() error {
 	// Nothing declared before the flush may come back after it.
 	p.mu.Lock()
 	p.clearGroupsLocked()
-	p.endGroupStateLocked()
 	p.mu.Unlock()
 	var firstErr error
 	if p.advertise != nil {
@@ -1700,6 +1699,14 @@ func (p *PluginOps) Flush() error {
 			return firstErr
 		}
 		p.leases.ReleaseOwner(p.owner)
+	}
+	if firstErr == nil {
+		// Only now is nothing left that the groups states describe; a
+		// failed flush keeps them, as what they describe may still be
+		// installed.
+		p.mu.Lock()
+		p.endGroupStateLocked()
+		p.mu.Unlock()
 	}
 	return firstErr
 }

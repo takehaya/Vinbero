@@ -421,9 +421,11 @@ func TestRefusedGroupsStopAfterRepeatedReplays(t *testing.T) {
 	}
 }
 
-// The run of refusals ends only when a replay taken whole is followed by
-// groupResyncQuiet without one: a refusal sooner continues the count, so a
-// plugin that is refused again right after each repair still stops.
+// The run of refusals ends only when the replay that repaired it is
+// followed by groupResyncQuiet without one: a refusal sooner continues the
+// count, so a plugin that is refused again right after each repair still
+// stops. The minute runs from that repairing replay; other replays taken
+// whole after it do not restart it.
 func TestRefusedGroupsCountContinuesUntilQuiet(t *testing.T) {
 	// Long enough that the limit is lifted before the repair replay starts.
 	m, src, _, p, _ := resyncManager(t, BackendNative, 300*time.Millisecond)
@@ -443,12 +445,18 @@ func TestRefusedGroupsCountContinuesUntilQuiet(t *testing.T) {
 	if n, _, _ := resyncState(m, p); n != 2 {
 		t.Fatalf("resyncs %d after two refusals close together, want 2", n)
 	}
+	// The repairing replay was a minute ago. A replay for another reason,
+	// taken whole, since then does not restart that minute.
 	m.mu.Lock()
 	p.resyncWholeAt = time.Now().Add(-groupResyncQuiet)
 	m.mu.Unlock()
+	before := src.snapshotCount()
+	m.snapshot(p)
+	waitFor(t, "the unrelated replay", func() bool { return src.snapshotCount() == before+1 })
+	waitFor(t, "idle", func() bool { st, _ := m.StatsFor("custom-behavior"); return st.DeliveryIdle })
 	refuseOnce()
 	if n, _, _ := resyncState(m, p); n != 1 {
-		t.Fatalf("resyncs %d after a quiet period, want the count started again", n)
+		t.Fatalf("resyncs %d after a quiet period with an unrelated replay in it, want the count started again", n)
 	}
 }
 
@@ -581,9 +589,10 @@ func TestGroupsRefusalDoesNotFlushAPreservedHandoff(t *testing.T) {
 	}
 }
 
-// A flush removes the plugin's outputs, so neither the refused nor the
-// unstated state has anything left to describe: both end with it, and a
-// plugin kept for inspection after unregistering shows neither.
+// A flush that succeeded removed the plugin's outputs, so neither the
+// refused nor the unstated state has anything left to describe: both end
+// with it. A flush that failed keeps them, as what they describe may still
+// be installed and the plugin is kept for the operator to retry.
 func TestGroupsFlushEndsTheGroupsState(t *testing.T) {
 	for name, refuse := range groupRefusals {
 		t.Run(name, func(t *testing.T) {
@@ -600,6 +609,28 @@ func TestGroupsFlushEndsTheGroupsState(t *testing.T) {
 			}
 		})
 	}
+	t.Run("failed flush", func(t *testing.T) {
+		p, f := compositionOps(t)
+		if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
+			t.Fatal(err)
+		}
+		wantOwned(t, p, f, "10.0.0.1/32/1")
+		groupRefusals["failed put"](t, p)
+		failDelete(f, "10.0.0.1/32")
+		if err := p.Flush(); err == nil {
+			t.Fatal("the flush did not fail")
+		}
+		if _, _, failure := p.OutputState(); !strings.Contains(failure, "was not taken") {
+			t.Fatalf("after a failed flush, with the group still installed: %q", failure)
+		}
+		failDelete(f, "")
+		if err := p.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, failure := p.OutputState(); failure != "" {
+			t.Fatalf("after the flush succeeded: %q", failure)
+		}
+	})
 	t.Run("unstated", func(t *testing.T) {
 		p, _ := compositionOps(t)
 		if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
