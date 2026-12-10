@@ -260,12 +260,14 @@ l3mdev rule は、VRF device か、それに enslave された interface での 
 - `true`: device を作るときと adopt するときにも足します。
 - `false`: この VRF のためには足しません。AC を持つ間、warning を 1 度出します。rule は netns で family ごとに 1 つなので、ほかの VRF のために足すことはあります。
 
-reconcile は、l3mdev rule より前の rule も調べます。tenant のパケットを別の table へ送りうる rule があれば、`pref 100 from all lookup main` の形で warning に 1 度ずつ出します。rule は変えません。次の rule は tenant のパケットを動かさないので、warning に出しません。
+reconcile は、kernel が l3mdev rule より先に読む rule も調べます。同じ pref の rule は足された順に読まれるので、l3mdev rule より先に足された同じ pref の rule も含みます。tenant のパケットを別の table へ送りうる rule があれば、`pref 100 from all lookup main` の形で warning に 1 度ずつ出します。rule は変えません。次の rule は tenant のパケットを動かさないので、warning に出しません。
 
 - table を引かない rule (`blackhole` など)
 - local table を引く rule
-- `oif` を持つ rule
-- `iif` が AC でも VRF device でもない rule
+- `oif` を持つ rule (`not` の付いたものを除く)
+- `iif` が AC でも VRF device でもない rule (`not` の付いたものを除く)
+
+l3mdev rule の追加や rule の一覧の取得に失敗しても、reconcile は続けます。失敗は family ごとに warning に 1 度出します。
 
 ## bridge facet
 
