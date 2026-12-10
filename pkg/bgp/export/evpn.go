@@ -471,10 +471,15 @@ func (e *EVPNExporter) installL2SID(locatorName string, bdID uint16, bridgeIfind
 // later AllocateSID hand out the same SID, whose CreateSidFunction would then hit
 // an owner conflict on the stuck entry. Leaking the SID is the safer outcome.
 func (e *EVPNExporter) removeL2SID(sid netip.Addr) error {
-	if err := e.sidOps.DeleteSidFunction(sid.String()+"/128", bpf.OwnerBuiltin); err != nil {
-		e.logger.Warn("delete L2 endpoint SID; keeping it allocated to avoid reuse",
+	prefix := sid.String() + "/128"
+	if err := e.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
+		if !removedDespiteError(e.sidOps, sid) {
+			e.logger.Warn("delete L2 endpoint SID; keeping it allocated to avoid reuse",
+				zap.String("sid", sid.String()), zap.Error(err))
+			return err
+		}
+		e.logger.Warn("delete L2 endpoint SID failed after the entry was removed; releasing its function",
 			zap.String("sid", sid.String()), zap.Error(err))
-		return err
 	}
 	e.locators.ReleaseSID(sid)
 	return nil

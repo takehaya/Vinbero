@@ -907,11 +907,17 @@ func (e *Exporter) removeEndpointSID(sid netip.Addr) {
 	if e.retained.giveBack(sid) {
 		return
 	}
-	if err := e.sidOps.DeleteSidFunction(sid.String()+"/128", bpf.OwnerBuiltin); err != nil {
-		// The entry may still be installed: keep its function from the next
-		// allocation, as removeL2SID does. It stays in use until a restart.
-		e.logger.Warn("delete Endpoint SID; keeping its function allocated", zap.String("sid", sid.String()), zap.Error(err))
-		return
+	prefix := sid.String() + "/128"
+	if err := e.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
+		if !removedDespiteError(e.sidOps, sid) {
+			// The entry may still be installed: keep its function from the
+			// next allocation, as removeL2SID does. It stays in use until a
+			// restart.
+			e.logger.Warn("delete Endpoint SID; keeping its function allocated", zap.String("sid", sid.String()), zap.Error(err))
+			return
+		}
+		e.logger.Warn("delete Endpoint SID failed after the entry was removed; releasing its function",
+			zap.String("sid", sid.String()), zap.Error(err))
 	}
 	e.records.drop(sid)
 	e.locators.ReleaseSID(sid)
