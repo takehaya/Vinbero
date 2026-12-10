@@ -132,7 +132,7 @@ binding の `endpoint_behavior` は、auto-advertise が経路に付ける servi
 
 受信側では、この codepoint を持つ経路は claim している plugin に配られ、built-in の applier は install しません ([cplane-plugin.md](cplane-plugin.md#behavior-の-claim))。
 
-auto-advertise は kernel の経路の event を購読してから、binding の table の既存の経路を別の request で読んで広報します。購読が終わったとき (受信 buffer の溢れなど) は、encap の next hop の keeper と同じ待ち方と log で購読し直し ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))、table を読み直します。広報済みで table から消えた prefix を先に取り消し、その間に増えた経路をそれから広報します (`max_prefixes` の枠を先に空けるためです)。table の読み込みが失敗したとき (kernel が dump を中断したときを含みます) は、購読し直しと同じ待ち方で読み直し、warning (`netlink listing incomplete; retrying`) を error が変わったときだけ出します。kernel は削除された device の IPv4 の経路を、RTM_DELROUTE を送らずに消します (pod の netns と一緒に消えた veth の /32 など)。そのため link の event も購読し、link が削除されるたびと、その購読を始め直すたびに table を読み直し、広報済みで table から消えた prefix を取り消します。このときは取り消しだけで、残っている経路は広報し直しません。
+auto-advertise は kernel の経路の event を購読してから、binding の table の既存の経路を別の request で読んで広報します。購読が終わったとき (受信 buffer の溢れなど) は、encap の next hop の keeper と同じ待ち方と log で購読し直し ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))、table を読み直します。広報済みで table から消えた prefix を先に取り消し、その間に増えた経路をそれから広報します (`max_prefixes` の枠を先に空けるためです)。table の読み込みが失敗したとき (kernel が dump を中断したときを含みます) は、購読し直しと同じ待ち方で読み直し、warning (`netlink listing incomplete; retrying`) を error が変わったときだけ出します。kernel は削除された device の IPv4 の経路を、RTM_DELROUTE を送らずに消します (pod の netns と一緒に消えた veth の /32 など)。そのため link の event も購読し、link が削除されるたびと、その購読を始め直すたびに table を読み直し、広報済みで table から消えた prefix を取り消します。このときは取り消しだけで、残っている経路は広報し直しません。table を読む request は strict checking (`NETLINK_GET_STRICT_CHK`) を付けた socket から送り、kernel にはその table の経路だけを返させます。strict checking を受け付けない kernel はすべての table の経路を返し、vinberod がほかの table の経路を捨てます。
 
 ## color: 通す経路の意図を付ける
 

@@ -331,7 +331,7 @@ type resolver struct {
 func defaultResolver() resolver {
 	return resolver{
 		dumpMain: func() ([]netlink.Route, error) {
-			return netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Table: mainTableID}, netlink.RT_FILTER_TABLE)
+			return netlinksub.ListTableRoutes(netlink.FAMILY_V6, mainTableID)
 		},
 		ruleGet: func(dst net.IP) ([]netlink.Route, error) {
 			return netlink.RouteGetWithOptions(dst, &netlink.RouteGetOptions{FIBMatch: true})
