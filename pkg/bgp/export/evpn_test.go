@@ -85,7 +85,7 @@ func newTestEVPNExporter(t *testing.T) (*EVPNExporter, *fakeEVPNAdv, *fakeSidOps
 	}
 	adv := &fakeEVPNAdv{}
 	sid := &fakeSidOps{}
-	e := NewEVPNExporter(adv, sid, locs, "2001:db8:ff::1", zap.NewNop())
+	e := NewEVPNExporter(adv, sid, locs, testVRFIDs{}, "2001:db8:ff::1", zap.NewNop())
 	return e, adv, sid
 }
 
@@ -179,7 +179,7 @@ func TestEnableBDRejectsInvalidNextHop(t *testing.T) {
 		t.Fatalf("add locator: %v", err)
 	}
 	for _, nh := range []string{"", "10.0.0.1", "not-an-ip"} {
-		e := NewEVPNExporter(&fakeEVPNAdv{}, &fakeSidOps{}, locs, nh, zap.NewNop())
+		e := NewEVPNExporter(&fakeEVPNAdv{}, &fakeSidOps{}, locs, testVRFIDs{}, nh, zap.NewNop())
 		if err := e.EnableBD(evpnTestBinding(), 100, 10); err == nil {
 			t.Errorf("EnableBD with next_hop %q should fail (must be a valid IPv6)", nh)
 		}
@@ -497,7 +497,7 @@ func TestEnableESRejectsEmptyRDAndBadNextHop(t *testing.T) {
 	if err := e.EnableES(testESI, ""); err == nil {
 		t.Error("EnableES without an RD should fail")
 	}
-	bad := NewEVPNExporter(&fakeEVPNAdv{}, &fakeSidOps{}, locator.NewManager(), "10.0.0.1", zap.NewNop())
+	bad := NewEVPNExporter(&fakeEVPNAdv{}, &fakeSidOps{}, locator.NewManager(), testVRFIDs{}, "10.0.0.1", zap.NewNop())
 	if err := bad.EnableES(testESI, "65000:200"); err == nil {
 		t.Error("EnableES with a non-IPv6 next_hop should fail")
 	}

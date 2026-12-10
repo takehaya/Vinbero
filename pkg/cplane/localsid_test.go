@@ -248,7 +248,7 @@ func TestLocalSIDDecapVRFGrant(t *testing.T) {
 		return 0, fmt.Errorf("unknown vrf %q", name)
 	}
 	sids.grants = grants
-	set := NewLocalSIDSet(alloc, sids, grants, resolve)
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(resolve))
 	owner := bpf.OwnerTag("plugin:demo")
 
 	out, _, err := set.Apply(owner, []LocalSID{{
@@ -306,7 +306,7 @@ func TestLocalSIDDecapVRFGrantHeldDuringResolve(t *testing.T) {
 		}
 	}
 	sids.grants = grants
-	set := NewLocalSIDSet(alloc, sids, grants, resolve)
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(resolve))
 	set.grantLease = &lease
 	owner := bpf.OwnerTag("plugin:demo")
 
@@ -336,7 +336,7 @@ func TestLocalSIDDecapVRFIdempotent(t *testing.T) {
 	grants := newFakeGrantOps()
 	resolve := func(string) (uint32, error) { return 7, nil }
 	sids.grants = grants
-	set := NewLocalSIDSet(alloc, sids, grants, resolve)
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(resolve))
 	owner := bpf.OwnerTag("plugin:demo")
 	decl := []LocalSID{{Name: "a", Locator: "main", Slot: 32, DecapVRF: "vrf-cust"}}
 
@@ -384,7 +384,7 @@ func TestLocalSIDRebindStrandDoesNotDeleteReusedGrant(t *testing.T) {
 		return 22, nil
 	}
 	sids.grants = grants
-	set := NewLocalSIDSet(alloc, sids, grants, resolve)
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(resolve))
 	owner := bpf.OwnerTag("plugin:demo")
 
 	// 1. Install "a" with decap vrf-a: grant lands at aux index 1.
@@ -437,7 +437,7 @@ func TestLocalSIDDecapVRFStrandedEntryKeepsAddress(t *testing.T) {
 	grants := newFakeGrantOps()
 	grants.putErr = errors.New("grant map full")
 	sids.grants = grants
-	set := NewLocalSIDSet(alloc, sids, grants, func(string) (uint32, error) { return 9, nil })
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(func(string) (uint32, error) { return 9, nil }))
 	owner := bpf.OwnerTag("plugin:demo")
 
 	// The rollback delete of the just-created entry also fails, so the entry
@@ -915,7 +915,7 @@ func TestRedeclarationRefusesDecapVRFChange(t *testing.T) {
 					set = persistentSet(t, newTestStore(t), inventoryAllocator(t), sids, grants, decapResolver)
 				} else {
 					sids.grants = grants
-					set = NewLocalSIDSet(&fakeAllocator{}, sids, grants, decapResolver)
+					set = NewLocalSIDSet(&fakeAllocator{}, sids, grants, byIfindex(decapResolver))
 				}
 				first, _, err := set.Apply(ownerA, []LocalSID{{Name: "self", Locator: "main", Slot: 32, DecapVRF: tc.from}}, unlimited)
 				if err != nil {

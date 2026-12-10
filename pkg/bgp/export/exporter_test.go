@@ -141,6 +141,7 @@ func newTestExporterLogger(t *testing.T, logger *zap.Logger) (*Exporter, *fakeAd
 	adv := &fakeAdvertiser{}
 	sid := &fakeSidOps{}
 	e := New(adv, sid, locs, vrfbgp.NewManager(), fakeResolver{ifindex: 10, table: testTable}, "2001:db8:ff::1", UnderlayConfig{}, logger)
+	e.SetVRFIDs(testVRFIDs{})
 	return e, adv, sid
 }
 

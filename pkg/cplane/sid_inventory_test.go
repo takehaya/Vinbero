@@ -39,7 +39,7 @@ func persistentSet(t *testing.T, store *Store, alloc *locator.Manager, sids SIDF
 	case *interruptedSIDInstall:
 		f.grants = grants
 	}
-	s := NewLocalSIDSet(alloc, sids, grants, resolve)
+	s := NewLocalSIDSet(alloc, sids, grants, byIfindex(resolve))
 	if err := s.enablePersistence(store); err != nil {
 		t.Fatal(err)
 	}

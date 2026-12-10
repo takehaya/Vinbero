@@ -74,6 +74,8 @@ type EVPNExporter struct {
 	evpn     EVPNAdvertiser
 	sidOps   SidOps
 	locators *locator.Manager
+	// vrfs names the VRF object a bridge domain's SIDs are installed for.
+	vrfs VRFIDs
 	// nextHop is the BGP next hop stamped on every RT2: this PE's reachable IPv6
 	// address (its loopback), NOT the locator base -- same rule as the L3VPN path.
 	nextHop string
@@ -86,14 +88,16 @@ type EVPNExporter struct {
 }
 
 // NewEVPNExporter wires an EVPN exporter (RT2 + RT3 per bridge domain, RT4 per
-// Ethernet Segment). nextHop is the advertising
+// Ethernet Segment). vrfs resolves the VRF a binding names to its vrf_id,
+// which the identity of each bridge domain SID carries. nextHop is the advertising
 // PE's reachable IPv6 address (its loopback); the caller resolves a bridge domain
 // to its binding and passes it to EnableBD.
-func NewEVPNExporter(evpn EVPNAdvertiser, sidOps SidOps, locators *locator.Manager, nextHop string, logger *zap.Logger) *EVPNExporter {
+func NewEVPNExporter(evpn EVPNAdvertiser, sidOps SidOps, locators *locator.Manager, vrfs VRFIDs, nextHop string, logger *zap.Logger) *EVPNExporter {
 	return &EVPNExporter{
 		evpn:     evpn,
 		sidOps:   sidOps,
 		locators: locators,
+		vrfs:     vrfs,
 		nextHop:  nextHop,
 		logger:   logger.Named("bgp.export.evpn"),
 		bds:      make(map[uint16]*bdState),
@@ -452,13 +456,17 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 // sid_function_map, owned by Vinbero and installed for the bridge domain of
 // vrf. On failure the function is returned to the pool. The caller holds e.mu.
 func (e *EVPNExporter) installL2SID(vrf, locatorName string, bdID uint16, bridgeIfindex uint32, action uint8) (netip.Addr, error) {
+	ref, err := vrfRef(e.vrfs, vrf)
+	if err != nil {
+		return netip.Addr{}, err
+	}
 	sid, _, err := e.locators.AllocateSID(locatorName, nil)
 	if err != nil {
 		return netip.Addr{}, err
 	}
 	entry := &bpf.SidFunctionEntry{Action: action}
 	aux := bpf.NewSidAuxL2(bdID, bridgeIfindex)
-	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, sidhold.EVPN(vrf, bdID, action)); err != nil {
+	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, sidhold.EVPN(ref, bdID, action)); err != nil {
 		e.locators.ReleaseSID(sid)
 		return netip.Addr{}, err
 	}

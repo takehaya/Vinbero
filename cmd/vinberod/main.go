@@ -306,6 +306,7 @@ func initBGPControlPlane(
 			bc.session,
 			vin.GetMapOperations(),
 			locatorMgr,
+			vrfBgpMgr.VRF(),
 			cfg.BGP.Global.NextHop,
 			lg,
 		)
@@ -453,14 +454,15 @@ func buildDaemonCplaneManager(
 		SIDFunctions:  vin.GetMapOperations(),
 		EndtVRFGrants: vin.GetMapOperations(),
 		// A plugin-dispatched End.DT4/DT6/DT46 decaps into the VRF's kernel
-		// device, so the grant records that device's ifindex. A VRF with only
+		// device, so the grant records that device's ifindex; the SID's
+		// identity records the vrf_id of the same VRF object. A VRF with only
 		// ingress ACs and no L3 device cannot be a decap target; resolving
 		// fails and the declaration is retried or refused, the same as a
 		// locator that is not registered yet.
-		ResolveVRF: func(vrfName string) (uint32, error) {
+		ResolveVRF: func(vrfName string) (cplane.DecapVRF, error) {
 			v, ok := vrfBgpMgr.VRF().Get(vrfName)
 			if !ok || v.Device == nil || v.Device.Ifindex == 0 {
-				return 0, fmt.Errorf("vrf %q has no L3 device ifindex", vrfName)
+				return cplane.DecapVRF{}, fmt.Errorf("vrf %q has no L3 device ifindex", vrfName)
 			}
 			// The manager can be momentarily ahead of the kernel: a VrfDelete
 			// whose netlink teardown succeeded but whose state persist failed
@@ -473,13 +475,13 @@ func buildDaemonCplaneManager(
 			// number.
 			kernelIdx, err := vrf.ResolveByName(vrfName)
 			if err != nil {
-				return 0, fmt.Errorf("vrf %q: kernel device lookup: %w", vrfName, err)
+				return cplane.DecapVRF{}, fmt.Errorf("vrf %q: kernel device lookup: %w", vrfName, err)
 			}
 			if kernelIdx != v.Device.Ifindex {
-				return 0, fmt.Errorf("vrf %q: kernel ifindex %d does not match managed ifindex %d",
+				return cplane.DecapVRF{}, fmt.Errorf("vrf %q: kernel ifindex %d does not match managed ifindex %d",
 					vrfName, kernelIdx, v.Device.Ifindex)
 			}
-			return v.Device.Ifindex, nil
+			return cplane.DecapVRF{Ifindex: v.Device.Ifindex, ID: v.ID}, nil
 		},
 		EncapSource: bc.applier.EncapSourceAddr,
 		// A VRF binding may name a plugin's endpoint behavior; auto-advertise

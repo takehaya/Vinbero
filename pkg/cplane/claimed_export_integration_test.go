@@ -125,7 +125,7 @@ func TestClaimedVRFExportIntegrationWithManager(t *testing.T) {
 	mgr, err := NewManager(exampleManagerConfig(ManagerConfig{
 		Source: newFakeSource(), Claims: demux.NewClaimRegistry(nil), Headend: newFakeHeadendOps(),
 		Locators: locMgr, SIDFunctions: sids, EndtVRFGrants: grants,
-		ResolveVRF:         func(string) (uint32, error) { return 7, nil },
+		ResolveVRF:         byIfindex(func(string) (uint32, error) { return 7, nil }),
 		EncapSource:        testEncapSource,
 		LocatorInfo:        testLocators(),
 		VRFBindings:        testBindings(),

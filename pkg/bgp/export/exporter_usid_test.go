@@ -50,6 +50,7 @@ func TestOnRouteFillsSIDStructure(t *testing.T) {
 		adv := &fakeAdvertiser{}
 		e := New(adv, &fakeSidOps{}, locs, vrfbgp.NewManager(),
 			fakeResolver{ifindex: 10, table: testTable}, "2001:db8:ff::1", UnderlayConfig{}, zap.NewNop())
+		e.SetVRFIDs(testVRFIDs{})
 		b := testBinding()
 		b.DefaultLocator = "LOCU"
 		if _, err := e.EnableVRF(b); err != nil {

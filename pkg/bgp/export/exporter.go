@@ -42,6 +42,27 @@ const (
 	endpointActionDT6 = uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6)
 )
 
+// VRFIDs resolves a VRF name to the vrf_id of its VRF object, without
+// creating one; *vrf.Manager satisfies it. A SID installed for a VRF names
+// the VRF by name and id (sidhold.VRFRef), so a VRF made again under the same
+// name is another VRF.
+type VRFIDs interface {
+	LookupID(name string) (uint32, error)
+}
+
+// vrfRef names the VRF object called name for a SID's identity. It fails when
+// vrfs is nil or no VRF has that name.
+func vrfRef(vrfs VRFIDs, name string) (sidhold.VRFRef, error) {
+	if vrfs == nil {
+		return sidhold.VRFRef{}, fmt.Errorf("vrf %q: no VRF directory to name the SID's VRF", name)
+	}
+	id, err := vrfs.LookupID(name)
+	if err != nil {
+		return sidhold.VRFRef{}, fmt.Errorf("vrf %q: name the SID's VRF: %w", name, err)
+	}
+	return sidhold.VRFRef{Name: name, ID: id}, nil
+}
+
 // SidOps is the subset of bpf.MapOperations the exporter needs to install
 // and remove the per-VRF Endpoint SID. Narrowing it to an interface keeps
 // the exporter unit-testable without a live BPF collection.
@@ -103,6 +124,10 @@ type underlayState struct {
 // setup / teardown path, so one mutex guards all state.
 type Exporter struct {
 	mu sync.Mutex
+	// vrfIDs names the VRF object a service SID is installed for. New sets
+	// it to the binding registry's VRF manager; tests replace it (SetVRFIDs).
+	// Guarded by mu.
+	vrfIDs VRFIDs
 	// opMu serializes the exporter's own runtime mutators AddVRF / RemoveVRF so
 	// their remove-then-enable steps cannot interleave for the same VRF, and it
 	// guards stopped. It does NOT span vrfbgp.Manager: the manager/exporter
@@ -170,6 +195,14 @@ type Exporter struct {
 	retrying        bool
 }
 
+// SetVRFIDs replaces what resolves a VRF name to its vrf_id (by default the
+// VRF manager of the binding registry). Call it before Start.
+func (e *Exporter) SetVRFIDs(v VRFIDs) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.vrfIDs = v
+}
+
 // SetRetainedSIDs makes the exporter take back the service SIDs an earlier
 // run installed (graceful restart). Call it before Start.
 func (e *Exporter) SetRetainedSIDs(r *RetainedSIDs) {
@@ -198,6 +231,7 @@ func New(advertiser bgp.RouteAdvertiser, sidOps SidOps, locators *locator.Manage
 		sidOps:      sidOps,
 		locators:    locators,
 		vrfBindings: vrfBindings,
+		vrfIDs:      vrfBindings.VRF(),
 		resolver:    resolver,
 		nextHop:     nextHop,
 		underlayCfg: underlay,
@@ -879,13 +913,17 @@ func (e *Exporter) installEndpointSID(vrf, locatorName string, ifindex uint32, a
 	if sid, ok := e.retained.adopt(vrf, locatorName, ifindex, action); ok {
 		return sid, nil
 	}
+	ref, err := vrfRef(e.vrfIDs, vrf)
+	if err != nil {
+		return netip.Addr{}, err
+	}
 	sid, _, err := e.locators.AllocateSID(locatorName, nil)
 	if err != nil {
 		return netip.Addr{}, err
 	}
 	entry := &bpf.SidFunctionEntry{Action: action}
 	aux := bpf.NewSidAuxL3Vrf(ifindex)
-	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, sidhold.VRF(vrf, action)); err != nil {
+	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, sidhold.VRF(ref, action)); err != nil {
 		e.locators.ReleaseSID(sid)
 		return netip.Addr{}, err
 	}
