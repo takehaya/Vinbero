@@ -508,7 +508,9 @@ group など) は普段どおり適用し、入力を失ったときは普段ど
 登録の更新で前の instance の出力をそのまま引き継ぐときは group の記録も引き
 継ぐので、新しい instance が述べた時点で、その replay で宣言されなかった group
 が消えます。前の instance が述べていない状態や、宣言を断られた状態でも引き
-継ぎます。
+継ぎます。断られた宣言の表示も引き継ぎ、新しい instance の replay の宣言を
+すべて受け取ってその replay を公開するまで残します。replay をやめた状態は
+引き継ぎません。次の直しは、新しい instance の登録の replay が担うためです。
 入力を失うと、composition と同じく host が owner の headend を全部消し、
 group の記録も捨てます。owner の出力を消す flush (登録の解除、scope の縮小)
 は、まだ適用していない宣言も捨てます。flush が成功すると、述べていない状態と

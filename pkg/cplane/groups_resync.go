@@ -200,7 +200,8 @@ func (m *Manager) resyncGroups(p *plugin) {
 }
 
 // cancelGroupResyncLocked drops a scheduled replay of a plugin that is
-// being torn down. The caller holds m.mu.
+// being torn down, or whose refusal a replay taken whole has repaired. The
+// caller holds m.mu.
 func (m *Manager) cancelGroupResyncLocked(p *plugin) {
 	if p.resyncTimer == nil {
 		return
@@ -227,6 +228,8 @@ func (m *Manager) noteReplayPublished(p *plugin) {
 	m.mu.Lock()
 	stopped := p.resyncStopped
 	p.resyncStopped = false
+	// This replay repaired what an earlier refusal scheduled a replay for.
+	m.cancelGroupResyncLocked(p)
 	// The quiet minute runs from the replay that repaired the run, not from
 	// any whole replay after it: unrelated replays must not keep a run of
 	// refusals far apart from ever ending.
@@ -277,6 +280,6 @@ func (p *PluginOps) settleGroupEpochLocked() bool {
 func (p *PluginOps) endUnstatedLocked() {
 	if p.groupUnstated {
 		p.groupUnstated = false
-		p.logger.Info("plugin stated its groups declaration complete; groups it did not declare are removed")
+		p.logger.Info("plugin stated its groups declaration complete")
 	}
 }

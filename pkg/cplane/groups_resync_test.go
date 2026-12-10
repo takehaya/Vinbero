@@ -145,8 +145,19 @@ func TestGroupsEpochEndsOnlyWithTheStatement(t *testing.T) {
 		}
 		p.ApplyAbort(g)
 	}
-	// The statement, after the replay's publication, ends the epoch.
+	// The statement, after the replay's publication, ends the unstated
+	// state even if the removal it starts fails: that failure is shown as
+	// the group failure, and the removal is retried until the epoch ends.
+	failDelete(f, "10.0.0.2/32")
 	if err := completeGroups(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, failure := p.OutputState(); failure == "" || strings.Contains(failure, "has not stated") || p.groupUnstated {
+		t.Fatalf("after the statement, its removal failing: output %q, unstated %t", failure, p.groupUnstated)
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.2/32/2")
+	failDelete(f, "")
+	if err := p.applyPendingGroups(); err != nil {
 		t.Fatal(err)
 	}
 	wantOwned(t, p, f, "10.0.0.1/32/1")
@@ -544,6 +555,25 @@ func TestScheduledGroupRepairIsDropped(t *testing.T) {
 		}
 		waitFor(t, "idle", func() bool { st, _ := m.StatsFor("custom-behavior"); return st.DeliveryIdle })
 	})
+	t.Run("a replay taken whole", func(t *testing.T) {
+		// The repair is an hour away; the replay that began for another
+		// reason repaired the refusal, so it is cancelled at publication
+		// and the plugin is idle at once.
+		m, src, _, p, _ := resyncManager(t, BackendNative, time.Hour)
+		src.setRib(resyncRoutes(t, 3)...)
+		setGroupLimit(p, 2)
+		m.snapshot(p)
+		waitDelivered(t, m, "custom-behavior")
+		if _, scheduled, _ := resyncState(m, p); !scheduled {
+			t.Fatal("no repair scheduled")
+		}
+		setGroupLimit(p, 0)
+		m.snapshot(p)
+		waitFor(t, "idle", func() bool { st, _ := m.StatsFor("custom-behavior"); return st.DeliveryIdle })
+		if _, scheduled, _ := resyncState(m, p); scheduled {
+			t.Fatal("the repaired refusal's replay is still scheduled")
+		}
+	})
 	t.Run("another replay began", func(t *testing.T) {
 		m, src, p, before := refused(t)
 		setGroupLimit(p, 0)
@@ -586,6 +616,35 @@ func TestGroupsRefusalDoesNotFlushAPreservedHandoff(t *testing.T) {
 	got := sortedV4(ops)
 	if len(got) != 2 || !strings.HasPrefix(got[0], "10.1.1.0/24") || !strings.HasPrefix(got[1], "10.1.2.0/24") {
 		t.Fatalf("entries after the replacement: %v", got)
+	}
+}
+
+// A replacement that keeps the outputs hands the shown refusal over with
+// the groups: the successor shows it through its own replay's start and
+// until that replay is published with every groups transaction taken. The
+// stopped marker stays behind.
+func TestGroupsHandoffKeepsTheShownRefusal(t *testing.T) {
+	for name, refuse := range groupRefusals {
+		t.Run(name, func(t *testing.T) {
+			old, _ := compositionOps(t)
+			refuse(t, old)
+			old.stopGroupRepair()
+			p, _ := compositionOps(t)
+			p.inheritGroups(old)
+			for _, step := range []string{"handed over", "the successor's replay began"} {
+				if step != "handed over" {
+					p.beginInputReplay()
+				}
+				_, _, failure := p.OutputState()
+				if !strings.Contains(failure, "the host replays the input") {
+					t.Fatalf("%s: output %q", step, failure)
+				}
+			}
+			publishReplay(t, p)
+			if _, _, failure := p.OutputState(); failure != "" {
+				t.Fatalf("after the successor's whole replay: %q", failure)
+			}
+		})
 	}
 }
 

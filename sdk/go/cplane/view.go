@@ -32,9 +32,12 @@ func (r Route) Key() (PathKey, bool) {
 
 // RouteView maintains accepted BGP prefix routes and a pending-apply flag.
 // It does not select a winning path. Use one view for the BGP source, update it
-// with every delivered event (including rejected routes), and call Applied only
-// after a successful synchronous declaration. A failed declaration stays pending
-// so a later tick can retry, without needing another route update.
+// with every delivered event (including rejected routes). For a whole-set
+// declaration, call Applied only after it succeeded: a failed declaration stays
+// pending so a later tick can retry, without needing another route update. With
+// TrackPrefixes and groups, take ChangedPrefixes and call Applied before
+// declaring; the host repairs a groups declaration it did not take by replaying
+// the input, so nothing is kept for a retry.
 //
 // The zero value is ready for live events. A BGP replay suspends Pending across
 // batches and ticks until its end marker; other sources do not reset this view.
