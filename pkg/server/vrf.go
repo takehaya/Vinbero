@@ -1149,8 +1149,10 @@ func (s *VrfServer) VrfShow(
 	}), nil
 }
 
-// membersWithoutAC lists, by VRF, the member ports no AC covers. One read of
-// the host's interfaces covers every VRF.
+// membersWithoutAC lists, by VRF, the member ports no AC covers: those of a
+// closed VRF (MembersWithoutAC), and the ports of an open VRF whose packets
+// local SIDs take (SIDPortsWithoutAC). One read of the host's interfaces
+// covers every VRF.
 func (s *VrfServer) membersWithoutAC() map[string][]string {
 	uncovered := map[string][]string{}
 	links, err := s.links()
@@ -1160,6 +1162,11 @@ func (s *VrfServer) membersWithoutAC() map[string][]string {
 	}
 	for _, m := range s.mgr.MembersWithoutAC(links, "") {
 		uncovered[m.VRF] = append(uncovered[m.VRF], m.Interface)
+	}
+	for _, p := range s.mgr.SIDPortsWithoutAC(links) {
+		if !p.Closed {
+			uncovered[p.VRF] = append(uncovered[p.VRF], p.Interface)
+		}
 	}
 	return uncovered
 }

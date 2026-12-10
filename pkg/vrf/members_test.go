@@ -194,3 +194,44 @@ func TestCreateDeviceUnsavedCountsAsClosed(t *testing.T) {
 		t.Error("a port of the unsaved device does not count as closed")
 	}
 }
+
+// Local SIDs take the packets of a port XDP runs on that is enslaved to a
+// managed VRF's device and whose untagged packets are in the global VRF, in
+// an open VRF as in a closed one: eth9 (open) and eth2 (closed). eth3 has
+// its untagged AC; a VLAN subinterface is looked up on its parent, which is
+// in no VRF; eth11 is in no VRF. Default deny keeps a port without an AC out
+// of the global VRF.
+func TestSIDPortsWithoutAC(t *testing.T) {
+	m, links := membersFixture(t)
+	got := m.SIDPortsWithoutAC(links)
+	want := []SIDPort{{VRF: "vrf-a", Interface: "eth2", Closed: true}, {VRF: "vrf-open", Interface: "eth9"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("ports = %+v, want %+v", got, want)
+	}
+	m.SetTablesClosed(false)
+	if got := m.SIDPortsWithoutAC(links); len(got) != 2 || got[0].Closed {
+		t.Errorf("open tables: ports = %+v, want both, neither closed", got)
+	}
+	if _, err := m.AddAC("vrf-open", AC{Interface: "eth9"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth2" {
+		t.Errorf("eth9 with its AC: ports = %+v, want only eth2", got)
+	}
+	m.SetPolicy(Policy{DefaultDeny: true})
+	if got := m.SIDPortsWithoutAC(links); len(got) != 0 {
+		t.Errorf("default deny: ports = %+v, want none", got)
+	}
+}
+
+// One warning per such port of an open VRF; a closed VRF's ports are
+// WarnMembersWithoutAC's.
+func TestWarnOpenSIDPorts(t *testing.T) {
+	m, links := membersFixture(t)
+	core, logs := observer.New(zap.WarnLevel)
+	m.WarnOpenSIDPorts(links, zap.New(core))
+	got := logs.FilterMessageSnippet("is not an access circuit").All()
+	if len(got) != 1 || got[0].ContextMap()["interface"] != "eth9" || got[0].ContextMap()["vrf"] != "vrf-open" {
+		t.Errorf("warnings = %v, want eth9 in vrf-open", logs.All())
+	}
+}
