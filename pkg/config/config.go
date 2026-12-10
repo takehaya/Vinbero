@@ -473,7 +473,9 @@ type SettingConfig struct {
 	// SID was installed for, this long: its packets are dropped, and only
 	// that installer may install there again (`vinbero sid hold` lists and
 	// releases holds). 0, the default, deletes the address at once, and a
-	// start with 0 ends the holds an earlier run left.
+	// start with 0 ends the holds an earlier run left. Keep it 0 for now:
+	// locator allocation does not avoid held addresses yet, so a SID given
+	// an address held for another installer is refused.
 	SidHoldTimeSec uint32 `yaml:"sid_hold_time_sec,omitempty" default:"0"`
 }
 
