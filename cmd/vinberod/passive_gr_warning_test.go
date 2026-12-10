@@ -1,0 +1,56 @@
+package main
+
+import (
+	"testing"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/takehaya/vinbero/pkg/config"
+)
+
+// The start warns once for each passive neighbor under graceful restart, and
+// not for an active neighbor or without graceful restart.
+func TestWarnPassiveGracefulRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gr   bool
+		want []string
+	}{
+		{"graceful restart", true, []string{"2001:db8::2", "2001:db8::3"}},
+		{"no graceful restart", false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := grConfig(tc.gr)
+			cfg.BGP.Peers = []config.BGPPeerConfig{
+				{Neighbor: "2001:db8::1", PeerASN: 65000, Families: []string{"vpnv4"}},
+				{Neighbor: "2001:db8::2", PeerASN: 65000, Families: []string{"vpnv4"}, Passive: true},
+				{Neighbor: "2001:db8::3", PeerASN: 65000, Families: []string{"evpn"}, Passive: true},
+			}
+			peers, err := bgpPeerConfigs(cfg, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			core, logs := observer.New(zapcore.DebugLevel)
+			warnPassiveGracefulRestart(peers, zap.New(core))
+
+			var got []string
+			for _, e := range logs.All() {
+				if e.Level != zapcore.WarnLevel {
+					t.Errorf("unexpected %s log: %s", e.Level, e.Message)
+					continue
+				}
+				got = append(got, e.ContextMap()["neighbor"].(string))
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("warned for %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Errorf("warned for %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}

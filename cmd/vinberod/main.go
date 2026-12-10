@@ -866,6 +866,7 @@ func startBGPRuntime(
 	if err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
+	warnPassiveGracefulRestart(peers, lg)
 	// Registered before the Start attempt so a partial failure (global up,
 	// peers half-added) still gets torn down. Under graceful restart the
 	// sessions close without a NOTIFICATION (gobgp.Session.Stop), so the
@@ -1293,6 +1294,26 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 type peerListener interface {
 	AddPeer(ctx context.Context, p bgp.PeerConfig) error
 	StartListening(ctx context.Context) error
+}
+
+// warnPassiveGracefulRestart logs one warning for each neighbor that is
+// passive while graceful restart is on. After a restart such a session comes
+// back only when the neighbor (the helper) connects, and some helpers do not
+// connect while they wait for a restarting peer: the session then stays down
+// until their wait, the Restart Time this node advertises, is over, and by
+// then this node may have removed the earlier run's state for the neighbor's
+// routes (settings.graceful_restart.restart_time_sec).
+func warnPassiveGracefulRestart(peers []bgp.PeerConfig, lg *zap.Logger) {
+	for _, p := range peers {
+		if !p.Passive || p.GracefulRestart == nil {
+			continue
+		}
+		lg.Warn("graceful restart with a passive neighbor: after a restart this node waits for the neighbor to connect, "+
+			"and some helpers do not connect while they wait for a restarting peer, so the session can stay down "+
+			"until the Restart Time is over",
+			zap.String("neighbor", p.Neighbor),
+			zap.Uint32("restart_time_sec", p.GracefulRestart.RestartTimeSec))
+	}
 }
 
 // addBGPPeersThenListen registers every neighbor with the started speaker,
