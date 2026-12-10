@@ -114,6 +114,10 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		}
 		return nil, fmt.Errorf("recover the aux index owners: %w", err)
 	}
+	if err := openSidIdentities(cfg, mapOps, logger); err != nil {
+		_ = obj.Close()
+		return nil, err
+	}
 	// A stop or a failure between allocating a SID's aux index and switching
 	// to it (or releasing the one it replaced) leaves an index nothing uses.
 	if n, err := mapOps.CollectUnreferencedBuiltinAux(); err != nil {
@@ -122,6 +126,7 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		logger.Info("freed SID aux indices no entry refers to", zap.Int("aux_indices", n))
 	}
 	if err := mapOps.RecoverBdFloodSlots(); err != nil {
+		_ = mapOps.CloseSidIdentities()
 		_ = obj.Close()
 		return nil, fmt.Errorf("recover the flood slots of the bridge domains: %w", err)
 	}
@@ -130,6 +135,7 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 	if l2 := &cfg.Setting.L2; l2.ConfiguresXDP() {
 		native := cfg.InternalConfig.BpfOptions.DeviceMode == "driver"
 		if bumSync, err = setupBumXDP(obj, mapOps, l2, native, logger); err != nil {
+			_ = mapOps.CloseSidIdentities()
 			_ = obj.Close()
 			return nil, err
 		}
@@ -539,10 +545,35 @@ func (v *Vinbero) Close() error {
 	if err := v.releaseGeneration(); err != nil {
 		errs = append(errs, err)
 	}
+	if err := v.mapOps.CloseSidIdentities(); err != nil {
+		errs = append(errs, fmt.Errorf("failed to close the SID identity rows: %w", err))
+	}
 	if err := v.obj.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("failed to close bpf objects: %w", err))
 	}
 	return errors.Join(errs...)
+}
+
+// openSidIdentities opens the SID identity rows, pinned with the other maps
+// under pin_maps, and clears what a crash left in them before anything
+// installs a SID.
+func openSidIdentities(cfg *config.Config, mapOps *bpf.MapOperations, logger *zap.Logger) error {
+	pinDir := ""
+	if cfg.Setting.PinMaps.Enabled {
+		pinDir = bpf.PinPath(cfg)
+	}
+	if err := mapOps.OpenSidIdentities(pinDir, logger); err != nil {
+		return fmt.Errorf("open the SID identity rows: %w", err)
+	}
+	holds, stale, err := mapOps.RecoverSidHolds()
+	if err != nil {
+		_ = mapOps.CloseSidIdentities()
+		return fmt.Errorf("recover the held SID addresses: %w", err)
+	}
+	if holds+stale > 0 {
+		logger.Info("SID rows checked at start", zap.Int("held", holds), zap.Int("stale_rows_deleted", stale))
+	}
+	return nil
 }
 
 // migrateStartupPins runs in-place pin migrations before ReadCollection:
