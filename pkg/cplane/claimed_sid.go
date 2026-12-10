@@ -248,6 +248,12 @@ func (l *LocalSIDSet) DecapSIDChecked(owner bpf.OwnerTag, vrfName string) (netip
 		}
 		candidates = append(candidates, got)
 	}
+	// A held drain still serves its name: the name has no installed SID.
+	for _, got := range l.draining[owner] {
+		if got.drain.phase.answers() && !got.stranded && got.decapVRF == vrfName && got.argumentLen == 0 {
+			candidates = append(candidates, got)
+		}
+	}
 	slotReady := l.slotReady
 	l.mu.Unlock()
 	slices.SortFunc(candidates, func(a, b AllocatedSID) int { return strings.Compare(a.Name, b.Name) })
@@ -334,14 +340,23 @@ func (l *LocalSIDSet) DecapVRFsForSlot(slot uint32) []string {
 	defer l.mu.Unlock()
 	seen := make(map[string]struct{})
 	var vrfs []string
+	note := func(got AllocatedSID) {
+		if got.slot == slot && got.decapVRF != "" {
+			if _, dup := seen[got.decapVRF]; !dup {
+				seen[got.decapVRF] = struct{}{}
+				vrfs = append(vrfs, got.decapVRF)
+			}
+		}
+	}
 	for _, held := range l.live {
 		for _, got := range held {
-			if got.slot == slot && got.decapVRF != "" {
-				if _, dup := seen[got.decapVRF]; !dup {
-					seen[got.decapVRF] = struct{}{}
-					vrfs = append(vrfs, got.decapVRF)
-				}
-			}
+			note(got)
+		}
+	}
+	// A draining SID still dispatches to its slot.
+	for _, drains := range l.draining {
+		for _, got := range drains {
+			note(got)
 		}
 	}
 	slices.Sort(vrfs)

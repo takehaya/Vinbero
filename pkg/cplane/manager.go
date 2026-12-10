@@ -209,6 +209,13 @@ type Manager struct {
 	tentativeClaims *tentativeClaimView
 	closed          bool
 	seq             atomic.Uint64
+
+	// drainStop ends the loop that advances draining local SIDs
+	// (drainLoop); drainDone is closed when it has returned. Both are nil
+	// without a store: only a tracker with an inventory hands over.
+	drainStop     chan struct{}
+	drainDone     chan struct{}
+	drainStopOnce sync.Once
 }
 
 // plugin is one registered and running module.
@@ -350,6 +357,9 @@ type ManagerConfig struct {
 	// inside its reconcile, so it must not call back into the manager except
 	// through ResolveClaimedVRFSID. Nil tells nobody.
 	OnClaimedSIDChange func(vrfName string, behaviors []uint16) error
+	// drainTicks, when set, drives the drain loop instead of a ticker
+	// every drainInterval (tests).
+	drainTicks <-chan time.Time
 	// EndpointSlotReady reports whether a plugin XDP program is currently
 	// loaded in the given endpoint PROG_ARRAY slot. When non-nil,
 	// ResolveClaimedVRFSID withholds a DecapVRF SID until its slot is ready.
@@ -460,8 +470,72 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 			m.recordUnrestored(reg, fmt.Errorf("registration awaiting restore"))
 			m.reserveInputDelegation(reg)
 		}
+		m.drainStop, m.drainDone = make(chan struct{}), make(chan struct{})
+		ticks, stopTicks := cfg.drainTicks, func() {}
+		if ticks == nil {
+			ticker := time.NewTicker(drainInterval)
+			ticks, stopTicks = ticker.C, ticker.Stop
+		}
+		go m.drainLoop(ticks, stopTicks)
 	}
 	return m, nil
+}
+
+// drainInterval is how often draining local SIDs are advanced.
+const drainInterval = 5 * time.Second
+
+// drainLoop advances every running plugin's draining local SIDs until Close.
+func (m *Manager) drainLoop(ticks <-chan time.Time, stopTicks func()) {
+	defer close(m.drainDone)
+	defer stopTicks()
+	for {
+		select {
+		case <-m.drainStop:
+			return
+		case now := <-ticks:
+			m.DrainLocalSIDs(context.Background(), now)
+		}
+	}
+}
+
+// DrainLocalSIDs advances every running plugin's draining local SIDs to now.
+// Failures are logged per plugin and retried on the next call.
+func (m *Manager) DrainLocalSIDs(ctx context.Context, now time.Time) {
+	m.mu.Lock()
+	plugins := make([]*plugin, 0, len(m.plugins))
+	for _, p := range m.plugins {
+		plugins = append(plugins, p)
+	}
+	m.mu.Unlock()
+	sort.Slice(plugins, func(i, j int) bool { return plugins[i].name < plugins[j].name })
+	running := make(map[bpf.OwnerTag]bool, len(plugins))
+	for _, p := range plugins {
+		running[p.ops.owner] = true
+		if err := p.ops.DrainLocalSIDs(ctx, now); err != nil {
+			m.logger.Warn("could not advance a plugin's draining local SIDs; retrying",
+				zap.String("plugin", p.name), zap.Error(err))
+		}
+	}
+	// An owner whose plugin is not running (not restored) originates no
+	// route in this run; its drains still end at their deadline.
+	for _, owner := range m.localSIDs.DrainingOwners() {
+		if running[owner] {
+			continue
+		}
+		if err := m.localSIDs.DrainWithoutRoutes(owner, now); err != nil {
+			m.logger.Warn("could not advance draining local SIDs of a plugin that is not running; retrying",
+				zap.String("owner", string(owner)), zap.Error(err))
+		}
+	}
+}
+
+// stopDrainLoop ends drainLoop and waits for it to return.
+func (m *Manager) stopDrainLoop() {
+	if m.drainStop == nil {
+		return
+	}
+	m.drainStopOnce.Do(func() { close(m.drainStop) })
+	<-m.drainDone
 }
 
 // EndtVRFGrantLease is the lock a plugin's decap-grant install and a VrfDelete
@@ -1201,7 +1275,7 @@ func (m *Manager) Forget(name string) error {
 	if owners[bpf.OwnerPluginBundle(name)] {
 		return fmt.Errorf("plugin %q holds forwarding inventory; Unregister it to clean up", name)
 	}
-	if m.localSIDs.LiveCount(bpf.OwnerPluginBundle(name)) > 0 {
+	if owner := bpf.OwnerPluginBundle(name); m.localSIDs.LiveCount(owner) > 0 || m.localSIDs.HoldsDraining(owner) {
 		return fmt.Errorf("cplane: plugin %q still holds local SID inventory; Unregister it to clean up its state", name)
 	}
 	if m.claims != nil {
@@ -1465,6 +1539,9 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 // leaves the data plane as it stands, and only an explicit unregister
 // means the state should go away. Close is terminal: later registrations fail.
 func (m *Manager) Close(ctx context.Context) {
+	// The drain loop is stopped first and waited for, so no plugin is
+	// advanced while, or after, it is torn down.
+	m.stopDrainLoop()
 	m.registerMu.Lock()
 	defer m.registerMu.Unlock()
 	m.mu.Lock()

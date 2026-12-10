@@ -15,7 +15,16 @@ import (
 	"github.com/takehaya/vinbero/pkg/locator"
 )
 
-const sidInventoryVersion = 1
+// sidInventoryVersion is the format written while no SID is draining: one
+// record per name, readable by every daemon that reads this inventory.
+// sidInventoryDrainVersion adds generations and draining records (a SID
+// handed over to a new address but still serving its old routes); it is
+// written only while one exists, so a daemon that knows only version 1
+// refuses it rather than forgetting a reserved address.
+const (
+	sidInventoryVersion      = 1
+	sidInventoryDrainVersion = 2
+)
 
 type sidRecord struct {
 	Owner       bpf.OwnerTag    `json:"-"`
@@ -28,6 +37,17 @@ type sidRecord struct {
 	AuxRaw      []byte          `json:"aux_raw,omitempty"`
 	DecapVRF    string          `json:"decap_vrf,omitempty"`
 	ArgumentLen uint32          `json:"argument_len,omitempty"`
+	// Generation tells apart the SIDs one name has held across handovers;
+	// it picks the reservation key. Version 1 records are generation 0.
+	Generation uint32 `json:"generation,omitempty"`
+	// Draining marks a SID replaced by a newer generation of its name that
+	// still serves the routes naming it, until DrainDeadline (Unix seconds)
+	// at the latest.
+	Draining      bool  `json:"draining,omitempty"`
+	DrainDeadline int64 `json:"drain_deadline,omitempty"`
+	// DrainPhase is a draining record's phase: "held" while its name has no
+	// installed SID (it stays held across a restart), "draining" otherwise.
+	DrainPhase string `json:"drain_phase,omitempty"`
 }
 
 type sidInventory struct {
@@ -100,39 +120,33 @@ func (s *sidInventoryStore) load() ([]sidRecord, error) {
 	if err := dec.Decode(new(any)); err != io.EOF {
 		return nil, fmt.Errorf("local SID inventory has trailing data")
 	}
-	if inv.Version != sidInventoryVersion {
+	if inv.Version != sidInventoryVersion && inv.Version != sidInventoryDrainVersion {
 		return nil, fmt.Errorf("local SID inventory version %d is unsupported", inv.Version)
 	}
 	if inv.Records == nil {
 		return nil, fmt.Errorf("local SID inventory is missing its records array")
 	}
-	names := make(map[string]bool)
+	keys := make(map[string]bool)
+	current := make(map[string]bool)
 	addresses := make(map[netip.Addr]bool)
 	reservations := make([]locator.SIDReservation, 0, len(inv.Records))
 	for i := range inv.Records {
 		r := &inv.Records[i]
-		if err := bpf.ValidatePluginBundleName(r.Plugin); err != nil {
+		if err := r.check(inv.Version); err != nil {
 			return nil, err
 		}
-		r.Owner = bpf.OwnerPluginBundle(r.Plugin)
-		if err := validateLocalSID(r.desired()); err != nil {
-			return nil, err
-		}
-		if err := r.Locator.Validate(); err != nil {
-			return nil, err
-		}
-		if err := checkLocatorArgumentLen(r.Name, r.Locator, r.ArgumentLen); err != nil {
-			return nil, err
-		}
-		sid, err := r.Locator.BuildSID(r.Function)
-		if err != nil || sid != r.SID || r.SID.Zone() != "" {
-			return nil, fmt.Errorf("local SID inventory %q/%q has inconsistent address", r.Owner, r.Name)
-		}
-		key := sidReservationKey(r.Owner, r.Name)
-		if names[key] || addresses[r.SID] {
+		key := r.reservation().Key
+		if keys[key] || addresses[r.SID] {
 			return nil, fmt.Errorf("local SID inventory duplicates %q/%q or address %s", r.Owner, r.Name, r.SID)
 		}
-		names[key], addresses[r.SID] = true, true
+		keys[key], addresses[r.SID] = true, true
+		if !r.Draining {
+			name := sidReservationKey(r.Owner, r.Name)
+			if current[name] {
+				return nil, fmt.Errorf("local SID inventory holds two current SIDs for %q/%q", r.Owner, r.Name)
+			}
+			current[name] = true
+		}
 		reservations = append(reservations, r.reservation())
 	}
 	if err := locator.NewManager().RestoreSIDReservations(reservations); err != nil {
@@ -141,24 +155,67 @@ func (s *sidInventoryStore) load() ([]sidRecord, error) {
 	return inv.Records, nil
 }
 
+// check validates one decoded record and fills in its owner.
+func (r *sidRecord) check(version int) error {
+	if err := bpf.ValidatePluginBundleName(r.Plugin); err != nil {
+		return err
+	}
+	r.Owner = bpf.OwnerPluginBundle(r.Plugin)
+	if err := validateLocalSID(r.desired()); err != nil {
+		return err
+	}
+	if err := r.Locator.Validate(); err != nil {
+		return err
+	}
+	if err := checkLocatorArgumentLen(r.Name, r.Locator, r.ArgumentLen); err != nil {
+		return err
+	}
+	sid, err := r.Locator.BuildSID(r.Function)
+	if err != nil || sid != r.SID || r.SID.Zone() != "" {
+		return fmt.Errorf("local SID inventory %q/%q has inconsistent address", r.Owner, r.Name)
+	}
+	if version == sidInventoryVersion && (r.Generation != 0 || r.Draining || r.DrainDeadline != 0 || r.DrainPhase != "") {
+		return fmt.Errorf("local SID inventory version 1 record %q/%q carries handover state", r.Owner, r.Name)
+	}
+	if r.Draining != (r.DrainDeadline > 0) {
+		return fmt.Errorf("local SID inventory %q/%q: a draining record needs a deadline, and only one does", r.Owner, r.Name)
+	}
+	if r.Draining != (r.DrainPhase == drainHeld.String() || r.DrainPhase == drainDraining.String()) {
+		return fmt.Errorf("local SID inventory %q/%q: a draining record needs a phase (held or draining), and only one has one", r.Owner, r.Name)
+	}
+	return nil
+}
+
+// save writes records as version 2 while any of them drains or is past
+// generation 0, and as version 1 otherwise. A name's generation is kept as
+// long as the name has a record: dropping it would let a later handover
+// install a second SID under an identity (sidhold.Plugin) an earlier
+// generation of the name already had.
 func (s *sidInventoryStore) save(records []sidRecord) error {
 	if records == nil {
 		records = []sidRecord{}
 	}
+	version := sidInventoryVersion
 	for i := range records {
 		owner, ok, err := bpf.ParsePluginOwnerTag(string(records[i].Owner))
 		if err != nil || !ok || !owner.IsBundle() {
 			return fmt.Errorf("local SID inventory has invalid owner %q", records[i].Owner)
 		}
 		records[i].Plugin = owner.Bundle
+		if records[i].Draining || records[i].Generation != 0 {
+			version = sidInventoryDrainVersion
+		}
 	}
 	sort.Slice(records, func(i, j int) bool {
 		if records[i].Owner != records[j].Owner {
 			return records[i].Owner < records[j].Owner
 		}
-		return records[i].Name < records[j].Name
+		if records[i].Name != records[j].Name {
+			return records[i].Name < records[j].Name
+		}
+		return records[i].Generation < records[j].Generation
 	})
-	body, err := json.MarshalIndent(sidInventory{Version: sidInventoryVersion, Records: records}, "", "  ")
+	body, err := json.MarshalIndent(sidInventory{Version: version, Records: records}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -180,8 +237,18 @@ func sidReservationKey(owner bpf.OwnerTag, name string) string {
 	return fmt.Sprintf("cplane/%d:%s%s", len(owner), owner, name)
 }
 
+// generationReservationKey is the reservation key of one generation of a
+// name. Generation 0 keeps the key every SID had before handovers existed;
+// a later one lives in its own namespace, length-framed like the first.
+func generationReservationKey(owner bpf.OwnerTag, name string, generation uint32) string {
+	if generation == 0 {
+		return sidReservationKey(owner, name)
+	}
+	return fmt.Sprintf("cplane-gen/%d:%s%d:%s/%d", len(owner), owner, len(name), name, generation)
+}
+
 func (r sidRecord) reservation() locator.SIDReservation {
-	return locator.SIDReservation{Key: sidReservationKey(r.Owner, r.Name), Locator: r.Locator, Function: r.Function}
+	return locator.SIDReservation{Key: generationReservationKey(r.Owner, r.Name, r.Generation), Locator: r.Locator, Function: r.Function}
 }
 
 // PersistentSIDAllocator protects caller-keyed allocations even before locators

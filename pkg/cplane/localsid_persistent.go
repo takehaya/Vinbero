@@ -2,7 +2,9 @@ package cplane
 
 import (
 	"fmt"
+	"math"
 	"sort"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
@@ -24,31 +26,65 @@ func (l *LocalSIDSet) enablePersistence(store *Store) error {
 	}
 	l.inventory, l.persistentAlloc = store.sids, alloc
 	for _, r := range records {
-		if l.live[r.Owner] == nil {
-			l.live[r.Owner] = make(map[string]AllocatedSID)
-		}
 		prefixLen, st := layoutFromLocator(r.Locator, r.ArgumentLen)
-		l.live[r.Owner][r.Name] = AllocatedSID{
+		got := AllocatedSID{
 			Name: r.Name, SID: r.SID, Locator: r.Locator.Name, Structure: st, slot: r.Slot,
 			auxRaw: append([]byte(nil), r.AuxRaw...), decapVRF: r.DecapVRF,
 			argumentLen: r.ArgumentLen, prefixLen: prefixLen,
 			reservation: r.reservation(), stranded: true, recoverOwnerless: true,
-			fromInventory: true,
+			fromInventory: true, generation: r.Generation,
 		}
+		// Until the owner's routes are applied again, its drains do not
+		// take an empty route set as no route naming them.
+		l.awaitReplay[r.Owner] = true
+		if r.Draining {
+			// The drain resumes in its stored phase: a held one stays held
+			// until its name's SID installs; a draining one keeps its
+			// deadline.
+			got.drain = drainState{phase: drainDraining, deadline: time.Unix(r.DrainDeadline, 0)}
+			if r.DrainPhase == drainHeld.String() {
+				got.drain = drainState{phase: drainHeld}
+			}
+			l.draining[r.Owner] = append(l.draining[r.Owner], got)
+			continue
+		}
+		if l.live[r.Owner] == nil {
+			l.live[r.Owner] = make(map[string]AllocatedSID)
+		}
+		l.live[r.Owner][r.Name] = got
 	}
 	return nil
 }
 
+// inventoryRecords is every record, current and draining, except the
+// current SID of skipOwner's skipName.
 func (l *LocalSIDSet) inventoryRecords(skipOwner bpf.OwnerTag, skipName string) []sidRecord {
+	return l.inventoryRecordsExcept(func(owner bpf.OwnerTag, got AllocatedSID, draining bool) bool {
+		return !draining && owner == skipOwner && got.Name == skipName
+	})
+}
+
+// inventoryRecordsExcept is every record, current and draining, that skip
+// does not name.
+func (l *LocalSIDSet) inventoryRecordsExcept(skip func(owner bpf.OwnerTag, got AllocatedSID, draining bool) bool) []sidRecord {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var records []sidRecord
 	for owner, held := range l.live {
-		for name, got := range held {
-			if owner == skipOwner && name == skipName {
-				continue
+		for _, got := range held {
+			if !skip(owner, got, false) {
+				records = append(records, recordOf(owner, got))
 			}
-			records = append(records, recordOf(owner, got))
+		}
+	}
+	for owner, drains := range l.draining {
+		for _, got := range drains {
+			if !skip(owner, got, true) {
+				r := recordOf(owner, got)
+				r.Draining, r.DrainDeadline = true, max(got.drain.deadline.Unix(), 1)
+				r.DrainPhase = got.drain.phase.stored().String()
+				records = append(records, r)
+			}
 		}
 	}
 	return records
@@ -59,6 +95,7 @@ func recordOf(owner bpf.OwnerTag, got AllocatedSID) sidRecord {
 		Owner: owner, Name: got.Name, SID: got.SID, Locator: got.reservation.Locator,
 		Function: got.reservation.Function, Slot: got.slot,
 		AuxRaw: got.auxRaw, DecapVRF: got.decapVRF, ArgumentLen: got.argumentLen,
+		Generation: got.generation,
 	}
 }
 
@@ -81,16 +118,29 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	l.mu.Lock()
 	got, held := l.live[owner][name]
 	l.mu.Unlock()
-	if held && got.Locator != want.Locator {
-		if err := l.removePersistent(owner, got); err != nil {
-			return AllocatedSID{}, false, err
+	// floor is the lowest generation a new reservation may take: past the
+	// current SID's even when moveAddress removes its record first, so a
+	// name's generations only grow while it has a record.
+	var floor uint32
+	if held && got.movesAddress(want) {
+		if got.generation == math.MaxUint32 {
+			return AllocatedSID{}, false, fmt.Errorf("local sid %q: no generation left to move to", name)
 		}
-		held = false
+		floor = got.generation + 1
+		installed, done, kept, err := l.moveAddress(owner, got, want)
+		if err != nil || done {
+			return installed, done, err
+		}
+		held = kept
 	}
 	if l.persistentAlloc == nil {
 		return AllocatedSID{}, false, fmt.Errorf("local SID inventory requires a persistent allocator")
 	}
-	sid, reservation, err := l.persistentAlloc.AllocateReservedSID(sidReservationKey(owner, name), want.Locator)
+	key, generation, err := l.reservationFor(owner, name, got, held, floor)
+	if err != nil {
+		return AllocatedSID{}, false, err
+	}
+	sid, reservation, err := l.persistentAlloc.AllocateReservedSID(key, want.Locator)
 	if err != nil {
 		return AllocatedSID{}, false, fmt.Errorf("local sid %q: reserve: %w", name, err)
 	}
@@ -125,7 +175,7 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 		Name: name, SID: sid, Locator: want.Locator, Structure: st,
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...), decapVRF: want.DecapVRF,
 		argumentLen: want.ArgumentLen, prefixLen: prefixLen,
-		reservation: reservation, stranded: true,
+		reservation: reservation, stranded: true, generation: generation,
 	}
 	if err := l.saveSID(owner, pending); err != nil {
 		return AllocatedSID{}, false, err
@@ -135,7 +185,7 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	l.live[owner][name] = pending
 	l.mu.Unlock()
 
-	auxIndex, err := l.install(owner, sid, prefixLen, want)
+	auxIndex, err := l.install(owner, sid, prefixLen, want, generation)
 	if err != nil {
 		return AllocatedSID{}, false, err
 	}
@@ -143,11 +193,27 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	installed.auxIndex = auxIndex
 	installed.stranded = false
 	installed.recoverOwnerless = false
-	l.mu.Lock()
-	l.live[owner][name] = installed
-	l.mu.Unlock()
+	l.setInstalled(owner, installed)
 	_ = l.changed(installed.decapVRF, nil)
 	return installed, held, nil
+}
+
+// moveAddress handles a declaration that moves got to another address. A
+// SID that still serves is handed over (localsid_drain.go): done is true.
+// Otherwise one on another locator is removed first, as before (held false),
+// and the caller installs the declaration.
+func (l *LocalSIDSet) moveAddress(owner bpf.OwnerTag, got AllocatedSID, want LocalSID) (installed AllocatedSID, done, held bool, err error) {
+	installed, done, err = l.handoverIfServing(owner, got, want)
+	if err != nil || done {
+		return installed, done, true, err
+	}
+	if got.Locator == want.Locator {
+		return AllocatedSID{}, false, true, nil
+	}
+	if err := l.removePersistent(owner, got); err != nil {
+		return AllocatedSID{}, false, false, err
+	}
+	return AllocatedSID{}, false, false, nil
 }
 
 // clearForInstall makes room to install a SID at target. For a name not
@@ -175,6 +241,13 @@ func (l *LocalSIDSet) clearForInstall(owner bpf.OwnerTag, got AllocatedSID, held
 
 func (l *LocalSIDSet) applyPersistent(owner bpf.OwnerTag, byName map[string]LocalSID, names []string) ([]AllocatedSID, ApplyResult, error) {
 	var res ApplyResult
+	// A drain held for a name no longer declared may go, whether or not the
+	// name still has a current record (a restart after its removal), and
+	// whatever fails later in this apply.
+	l.settleUndeclared(owner, byName)
+	if err := l.adoptRestoredDrains(owner); err != nil {
+		return nil, res, err
+	}
 	l.mu.Lock()
 	var stale []AllocatedSID
 	for name, got := range l.live[owner] {
@@ -337,15 +410,34 @@ func (l *LocalSIDSet) inventoryScopes() map[string]Scope {
 		plugin, _, _ := bpf.ParsePluginOwnerTag(string(owner))
 		scope := Scope{}
 		for _, got := range held {
-			scope.Locators = append(scope.Locators, got.Locator)
-			scope.EndpointSlots = append(scope.EndpointSlots, got.slot)
-			if got.decapVRF != "" {
-				scope.VRFs = append(scope.VRFs, got.decapVRF)
-			}
+			scope.add(got)
+		}
+		for _, got := range l.draining[owner] {
+			scope.add(got)
+		}
+		out[plugin.Bundle] = scope
+	}
+	for owner, drains := range l.draining {
+		if _, seen := l.live[owner]; seen {
+			continue
+		}
+		plugin, _, _ := bpf.ParsePluginOwnerTag(string(owner))
+		scope := Scope{}
+		for _, got := range drains {
+			scope.add(got)
 		}
 		out[plugin.Bundle] = scope
 	}
 	return out
+}
+
+// add widens the scope to cover one inventory SID.
+func (s *Scope) add(got AllocatedSID) {
+	s.Locators = append(s.Locators, got.Locator)
+	s.EndpointSlots = append(s.EndpointSlots, got.slot)
+	if got.decapVRF != "" {
+		s.VRFs = append(s.VRFs, got.decapVRF)
+	}
 }
 
 // PruneExcept only retires removed names; retained records are not declarations
