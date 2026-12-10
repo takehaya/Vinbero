@@ -2925,6 +2925,23 @@ func (m *MapOperations) deriveBdLocalEsi(bd uint16) error {
 	return nil
 }
 
+// HasHeadendL2 reports whether headend_l2_map holds any entry for ifindex,
+// stopping at the first match.
+func (m *MapOperations) HasHeadendL2(ifindex uint32) (bool, error) {
+	var key HeadendL2Key
+	var val HeadendEntry
+	iter := m.objs.HeadendL2Map.Iterate()
+	for iter.Next(&key, &val) {
+		if key.Ifindex == ifindex {
+			return true, nil
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return false, fmt.Errorf("iterate headend_l2_map: %w", err)
+	}
+	return false, nil
+}
+
 // DeleteHeadendL2Where removes every headend_l2 entry whose interface match
 // selects and returns how many it removed. An entry is keyed by ifindex, so
 // this is the only way to reach the entries of an interface that no longer
