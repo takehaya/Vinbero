@@ -288,3 +288,28 @@ func TestBoot_NoWarningForARuleToTheVRFsOwnTable(t *testing.T) {
 		t.Errorf("warned about %q, want only the rule to main", got)
 	}
 }
+
+// An l3mdev rule with a selector this code does not parse (dscp) does not
+// count as the rule either.
+func TestBoot_AnL3mdevRuleWithAnUnparsedSelectorIsNotTheRule(t *testing.T) {
+	b := newL3mdevBoot(t)
+	if out, err := exec.Command("ip", "-4", "rule", "add", "pref", "2000", "dscp", "10", "l3mdev").CombinedOutput(); err != nil {
+		t.Skipf("ip rule dscp: %v: %s", err, out)
+	}
+	b.boot(true, nil)
+	if got := l3mdevPrefs(t, "-4"); !slices.Equal(got, []string{"1000", "2000"}) {
+		t.Errorf("ip -4: l3mdev rules at %v, want the added one at 1000 and the operator's at 2000", got)
+	}
+}
+
+// A forwarded packet's lookup carries uid 0: a uidrange rule without it is
+// not warned about, one with it is.
+func TestBoot_UidRangeRulesBeforeTheL3mdevRule(t *testing.T) {
+	b := newL3mdevBoot(t)
+	ipRule(t, "-4", "add", "pref", "100", "uidrange", "1000-1000", "lookup", "main")
+	ipRule(t, "-4", "add", "pref", "101", "uidrange", "0-0", "lookup", "main")
+	b.boot(true, nil)
+	if got := b.warnedRules(); !slices.Equal(got, []string{"pref 101 from all uidrange 0-0 lookup main"}) {
+		t.Errorf("warned about %q, want only the rule with uid 0", got)
+	}
+}
