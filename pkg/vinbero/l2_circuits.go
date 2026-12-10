@@ -24,6 +24,7 @@ type l2CircuitMaps interface {
 	DeleteHeadendL2(ifindex uint32, vlanID uint16) error
 	GetHeadendL2(ifindex uint32, vlanID uint16) (*bpf.HeadendEntry, error)
 	GetHeadendL2Esi(ifindex uint32, vlanID uint16) ([bpf.ESILen]byte, error)
+	HasHeadendL2(ifindex uint32) (bool, error)
 	DeleteHeadendL2Where(match func(ifindex uint32) bool) (int, error)
 }
 
@@ -306,6 +307,26 @@ func (c *L2Circuits) Flush() (uint32, error) {
 		return uint32(n), fmt.Errorf("the circuits are removed from the data plane, but the state file still marks them as being deleted (repeat the flush, or the next start removes them): %w", err)
 	}
 	return uint32(n), nil
+}
+
+// hasIfindex reports whether ifindex has any saved circuit record or
+// headend_l2 BPF map entry. On a map lookup error it returns true so the
+// caller falls back to confirming deletion rather than skipping cleanup.
+func (c *L2Circuits) hasIfindex(ifindex uint32) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.store != nil {
+		for _, r := range c.store.L2Circuits() {
+			if r.Ifindex == ifindex {
+				return true
+			}
+		}
+	}
+	if c.maps == nil {
+		return false
+	}
+	has, err := c.maps.HasHeadendL2(ifindex)
+	return err != nil || has
 }
 
 // deleteWhere removes the entries and records of the interfaces match

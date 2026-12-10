@@ -240,6 +240,7 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 		v.attached = make(map[string]*deviceAttachment)
 	}
 	v.attached[name] = a
+	delete(v.uncertainAttach, name)
 	v.logger.Info("Attached device", zap.String("device", name), zap.Int("ifindex", ifindex),
 		zap.String("mode", mode), zap.Bool("config", fromConfig), zap.Bool("taken_over", a.xdpTaken || a.tcTaken))
 	return a, nil
@@ -272,6 +273,9 @@ func (v *Vinbero) openLinks(a *deviceAttachment, flags link.XDPAttachFlags) erro
 	var xdpPinned, tcPinned bool
 	a.tc, a.tcTaken, tcPinned, err = v.openTC(a)
 	if err != nil {
+		if v.pins != nil {
+			v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
+		}
 		return fmt.Errorf("attach TC program to device %s: %w", a.Name, err)
 	}
 	a.xdp, a.xdpTaken, xdpPinned, err = v.openLink(pinXDP, a.Ifindex, a.Mode, func() bool { return tcPinned }, func() (link.Link, error) {
@@ -281,6 +285,9 @@ func (v *Vinbero) openLinks(a *deviceAttachment, flags link.XDPAttachFlags) erro
 		return ops.attachXDP(a.Ifindex, flags)
 	})
 	if err != nil {
+		if v.pins != nil {
+			v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
+		}
 		// A taken-over TCX link stays as the earlier run left it, pinned
 		// and running; a new one is detached.
 		if a.tc == nil {
@@ -454,8 +461,17 @@ func (v *Vinbero) detachLocked(name string) (closeErr error, saved func() error,
 	}
 	// The links are closed even when Close reports an error, so the record
 	// goes either way: keeping it would only make the next detach fail.
-	closeErr = v.closeLinks(a)
+	// On any close/unpin error — even if the old name is gone (e.g. the
+	// interface was renamed before detach) — remember the ifindex as
+	// uncertain so callers do not assume the kernel XDP link is detached.
+	var rawErr error
+	closeErr, rawErr = v.closeLinks(a)
 	delete(v.attached, name)
+	if rawErr != nil {
+		v.markUncertainAttachLocked(name, uint32(a.Ifindex))
+	} else {
+		delete(v.uncertainAttach, name)
+	}
 	v.logger.Info("Detached device", zap.String("device", name))
 	saved = done
 	if v.resMgr != nil {
@@ -508,14 +524,16 @@ func (v *Vinbero) notAttached(name string) error {
 
 // closeLinks closes XDP before TC, the same order as Close: XDP is the
 // ingress, and an XDP_PASS carrying BUM metadata must not reach a detached
-// TC program. A close error is ignored when the interface is gone (the
-// kernel already released the attachment).
-func (v *Vinbero) closeLinks(a *deviceAttachment) error {
-	err := v.closeAttachments(true, a)
-	if err == nil || !v.alive(a) {
-		return nil
+// TC program. The returned error is ignored when the interface is gone by
+// name (the kernel already released the attachment); rawErr always reports
+// the underlying close/unpin error so callers can track uncertain detach on
+// renamed interfaces.
+func (v *Vinbero) closeLinks(a *deviceAttachment) (err error, rawErr error) {
+	rawErr = v.closeAttachments(true, a)
+	if rawErr == nil || !v.alive(a) {
+		return nil, rawErr
 	}
-	return fmt.Errorf("detach device %s: %w", a.Name, err)
+	return fmt.Errorf("detach device %s: %w", a.Name, rawErr), rawErr
 }
 
 // closeAttachments closes the XDP links of every attachment, then their TC
@@ -539,6 +557,30 @@ func (v *Vinbero) closeAttachments(detach bool, as ...*deviceAttachment) error {
 	return errors.Join(errs...)
 }
 
+func (v *Vinbero) markUncertainAttachLocked(name string, ifindex uint32) {
+	if v.uncertainAttach == nil {
+		v.uncertainAttach = make(map[string]uint32)
+	}
+	v.uncertainAttach[name] = ifindex
+}
+
+// AttachedIfindex reports whether name may currently have Vinbero's XDP data
+// plane attached, along with its tracked ifindex (0 if unknown). It returns
+// (0, false) only when Vinbero has neither an active attachment nor an
+// unconfirmed detach, rollback, or reconcile failure for name.
+func (v *Vinbero) AttachedIfindex(name string) (uint32, bool) {
+	v.devMu.Lock()
+	defer v.devMu.Unlock()
+	if a, ok := v.attached[name]; ok {
+		return uint32(a.Ifindex), true
+	}
+	if idx, ok := v.uncertainAttach[name]; ok {
+		return idx, true
+	}
+	return 0, false
+}
+
+// isConfigDevice reports whether name is listed in internal.devices.
 func (v *Vinbero) isConfigDevice(name string) bool {
 	return slices.ContainsFunc(v.devices, func(d net.Interface) bool { return d.Name == name })
 }
@@ -560,6 +602,7 @@ func (v *Vinbero) alive(a *deviceAttachment) bool {
 func (v *Vinbero) dropLocked(a *deviceAttachment, why string) {
 	if err := v.closeAttachments(true, a); err != nil {
 		v.logger.Debug("close stale device links", zap.String("device", a.Name), zap.Error(err))
+		v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
 	}
 	delete(v.attached, a.Name)
 	v.logger.Info("Dropped stale device", zap.String("device", a.Name), zap.String("reason", why))
@@ -618,6 +661,11 @@ func (v *Vinbero) ReconcileDevices() error {
 				zap.String("device", d.Name), zap.String("mode", d.Mode), zap.Error(err))
 			drop = append(drop, d.Name)
 		default:
+			var idx uint32
+			if i, ierr := v.linkOps().ifindex(d.Name); ierr == nil && i > 0 {
+				idx = uint32(i)
+			}
+			v.markUncertainAttachLocked(d.Name, idx)
 			v.logger.Warn("Reconcile: device not attached; keeping its state entry for the next start",
 				zap.String("device", d.Name), zap.String("mode", d.Mode), zap.Error(err))
 		}
@@ -743,8 +791,9 @@ func (v *Vinbero) takeOverLocked(a *deviceAttachment) error {
 // reattachLocked detaches a's links and attaches the device anew. A device
 // that cannot be attached again is forgotten. Caller holds v.devMu.
 func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
-	if err := v.closeAttachments(true, a); err != nil {
-		v.logger.Warn("graceful restart: detaching a device taken over", zap.String("device", a.Name), zap.Error(err))
+	closeErr := v.closeAttachments(true, a)
+	if closeErr != nil {
+		v.logger.Warn("graceful restart: detaching a device taken over", zap.String("device", a.Name), zap.Error(closeErr))
 	}
 	_, flags, err := v.resolveMode(a.Mode)
 	if err == nil {
@@ -753,8 +802,12 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 	}
 	if err != nil {
 		delete(v.attached, a.Name)
+		if closeErr != nil {
+			v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
+		}
 		return fmt.Errorf("graceful restart: device %s could not be attached again: %w", a.Name, err)
 	}
+	delete(v.uncertainAttach, a.Name)
 	return nil
 }
 

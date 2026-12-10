@@ -16,9 +16,10 @@ import (
 type fakePins struct {
 	ops    *fakeLinkOps
 	pinned map[string]*fakeLink // pin name -> link
-	// takeErr and pinErr fail take and pin of a kind (pinXDP, pinTCX).
-	takeErr map[string]error
-	pinErr  map[string]error
+	// takeErr, pinErr, and unpinErr fail take, pin, and Unpin.
+	takeErr  map[string]error
+	pinErr   map[string]error
+	unpinErr error
 	// history lists every pin made, in order, including those unpinned since.
 	history []string
 }
@@ -71,6 +72,9 @@ func (p *fakePins) sweep(keep map[int]bool) (int, error) {
 
 func (l *fakeLink) Unpin() error {
 	if l.pins != nil {
+		if l.pins.unpinErr != nil {
+			return l.pins.unpinErr
+		}
 		delete(l.pins.pinned, l.pinName)
 	}
 	return nil

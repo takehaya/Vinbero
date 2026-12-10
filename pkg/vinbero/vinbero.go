@@ -33,12 +33,16 @@ type Vinbero struct {
 	// unsaved names the detached devices whose state write failed, so a
 	// retried detach writes the state again instead of NOT_FOUND. Guarded
 	// by devMu.
-	unsaved    map[string]bool
-	fdbWatcher *netlinkwatch.FDBWatcher
-	resMgr     *netresource.ResourceManager
-	l2         *L2Circuits        // set by InitResourceManager
-	es         *EthernetSegments  // set by InitResourceManager
-	bumSync    *bpf.BumDevmapSync // nil unless a BD runs in xdp BUM mode
+	unsaved map[string]bool
+	// uncertainAttach records devices whose XDP link may still be attached
+	// in the kernel after a failed detach, rollback, or reconcile (name ->
+	// last known ifindex, or 0 if unknown). Guarded by devMu.
+	uncertainAttach map[string]uint32
+	fdbWatcher      *netlinkwatch.FDBWatcher
+	resMgr          *netresource.ResourceManager
+	l2              *L2Circuits        // set by InitResourceManager
+	es              *EthernetSegments  // set by InitResourceManager
+	bumSync         *bpf.BumDevmapSync // nil unless a BD runs in xdp BUM mode
 	// pins keeps the device links pinned under settings.graceful_restart;
 	// nil otherwise. linkPinDir is where they are pinned, under the pin_maps
 	// path; it is set whether or not pin_maps is on, so a start without
