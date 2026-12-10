@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"testing"
@@ -185,5 +186,35 @@ func TestSidFunctionFlushRacingForeignRemoval(t *testing.T) {
 				t.Errorf("the BGP circuit was unbound by the flush: %v", err)
 			}
 		})
+	}
+}
+
+// P3a, the exact sequence: the delete removes the RPC-owned proxy SID's
+// entry, then its owner-row delete fails. The error is returned, and the
+// circuit is unbound before it: a retry finds no entry and could not find
+// the circuit any more.
+func TestSidFunctionDeleteFailedOwnerRowUnbindsCircuit(t *testing.T) {
+	s, mapOps := newLiveSidServer(t)
+	const prefix = "fc00:2::41/128"
+	createSid(t, s, adProxy(prefix, 12, 12))
+	if _, err := mapOps.GetServiceIngress(12, 0); err != nil {
+		t.Fatalf("circuit not bound after create: %v", err)
+	}
+	mapOps.FailSidOwnerDeleteForTest(errors.New("injected owner-row delete failure"))
+	t.Cleanup(func() { mapOps.FailSidOwnerDeleteForTest(nil) })
+
+	resp, err := s.SidFunctionDelete(context.Background(),
+		connect.NewRequest(&v1.SidFunctionDeleteRequest{TriggerPrefixes: []string{prefix}}))
+	if err != nil {
+		t.Fatalf("SidFunctionDelete: %v", err)
+	}
+	if len(resp.Msg.Errors) != 1 {
+		t.Fatalf("delete errors %v, want the owner-row failure", resp.Msg.Errors)
+	}
+	if e, err := mapOps.GetSidFunction(prefix); err == nil {
+		t.Fatalf("SID still installed: %+v", e)
+	}
+	if _, err := mapOps.GetServiceIngress(12, 0); err == nil {
+		t.Errorf("the removed SID's circuit is still bound")
 	}
 }

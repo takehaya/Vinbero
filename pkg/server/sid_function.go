@@ -798,8 +798,10 @@ func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 		}
 		claimedByOtherUA = owned && !releasesUsidClaim
 	}
+	// A SID removed before a later step failed is finished here too (P3a):
+	// a retry finds no entry and could not find its circuit.
 	removed, err := s.mapOps.RemoveSidFunction(prefix, bpf.OwnerRPC)
-	if err != nil {
+	if err != nil && !removed {
 		return false, err
 	}
 	// Locator-minted SIDs return their function value to the pool, and so
@@ -823,7 +825,7 @@ func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 				zap.Error(err))
 		}
 	}
-	return removed, nil
+	return removed, err
 }
 
 // deleteOneSidFunction is removeOneSidFunction for a caller that needs only
