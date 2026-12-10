@@ -1325,6 +1325,9 @@ capability が何であれ観測と log だけをする plugin として起動�
   引継ぎは plugin の event を待たず、自身の map と経路の操作だけを待つので、timeout はありません。
   引継ぎが失敗したときは新しい instance を閉じ、登録は失敗して、plugin は unrestored として残ります。
   引継ぎが panic したときは、登録の終わりで止まったことを反映します。
+  旧 instance を止める前に登録が panic したときは、登録の終わりで旧 instance を止めてから、新しい instance を引継ぎの前に止まったものとして扱います。
+  旧 instance の停止そのものが途中で panic しても、登録の終わりで停止を最後まで行うので、registry の外で書き続ける instance は残りません。
+  引継ぎの間に VRF binding が変わったときは、新しい instance にはすぐには反映せず、引継ぎを終えて owner を持った時点で反映します。
 - daemon の shutdown では flush しません。
 - unregister は flush が成功してから claim と store を手放します。先に
   手放すと、flush が失敗したときに retry する手段が無くなります。claim を
