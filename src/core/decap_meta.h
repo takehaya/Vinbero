@@ -5,8 +5,13 @@
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
 
-// The hand-over of a decapsulated packet whose next hop has no neighbour
-// entry, from the XDP program to the tc ingress program of the same port.
+// The hand-over of a packet whose next hop has no neighbour entry, from the
+// XDP program to the tc ingress program of the same port. Two lookups use it
+// (the kind byte says which, for the counters): the inner lookup after a
+// decap into a VRF, described below, and the lookup of a configured
+// adjacency (uA, End.X(REP), End.X-family USD), which the kernel would not
+// repeat either: given the packet, it routes by the destination address, not
+// via the adjacency (endpoint/srv6_endpoint_core.h, endpoint_adj_hand_over).
 //
 // After End.DT4/DT6/DT46 (or a plugin's L3 decap) looked the inner packet up
 // in a VRF and the lookup answered BPF_FIB_LKUP_RET_NO_NEIGH, the XDP program
@@ -30,22 +35,29 @@
 // takes the other's metadata.
 #define DECAP_META_MARKER 0x564E4448
 
+// Which lookup wrote the hand-over. It only picks tc's counter: tc trusts
+// the hand-over on the marker alone, as above.
+#define DECAP_META_KIND_DECAP 1
+#define DECAP_META_KIND_ADJ   2
+
 struct decap_meta {
-    __u32 ifindex;               // egress device the VRF lookup chose
+    __u32 ifindex;               // egress device the lookup chose
     __u32 marker;                // DECAP_META_MARKER
-    struct bpf_redir_neigh nh;   // next hop the VRF lookup chose
-    __u32 pad;
+    struct bpf_redir_neigh nh;   // next hop the lookup chose
+    __u8 kind;                   // DECAP_META_KIND_*
+    __u8 pad[3];
 };
 
 // 32 bytes is the most metadata XDP allows (xdp_metalen_invalid).
 _Static_assert(sizeof(struct decap_meta) == 32, "decap_meta must be 32 bytes");
 
-// XDP: write the hand-over for the lookup p, whose egress is p->ifindex and
-// whose next hop is p->ipv4_dst or p->ipv6_dst (p->family: the kernel turns
-// an IPv4 lookup into AF_INET6 for an IPv6 gateway). Returns whether it was
-// written; a driver may give no room for metadata. Packet pointers are
-// invalid afterwards.
-static __always_inline bool xdp_write_decap_meta(struct xdp_md *ctx, const struct bpf_fib_lookup *p)
+// XDP: write the hand-over of kind (DECAP_META_KIND_*) for the lookup p,
+// whose egress is p->ifindex and whose next hop is p->ipv4_dst or
+// p->ipv6_dst (p->family: the kernel turns an IPv4 lookup into AF_INET6 for
+// an IPv6 gateway). Returns whether it was written; a driver may give no
+// room for metadata. Packet pointers are invalid afterwards.
+static __always_inline bool xdp_write_decap_meta(struct xdp_md *ctx, const struct bpf_fib_lookup *p,
+                                                 __u8 kind)
 {
     if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(struct decap_meta)) != 0)
         return false;
@@ -56,6 +68,7 @@ static __always_inline bool xdp_write_decap_meta(struct xdp_md *ctx, const struc
     __builtin_memset(m, 0, sizeof(*m));
     m->ifindex = p->ifindex;
     m->marker = DECAP_META_MARKER;
+    m->kind = kind;
     m->nh.nh_family = p->family;
     if (p->family == AF_INET6)
         __builtin_memcpy(m->nh.ipv6_nh, p->ipv6_dst, sizeof(m->nh.ipv6_nh));

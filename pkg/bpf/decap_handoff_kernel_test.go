@@ -60,6 +60,7 @@ type decapLive struct {
 	sndH     *netlink.Handle
 	podH     *netlink.Handle
 	inNS     func(ns netns.NsHandle, fn func())
+	makeNS   func() (netns.NsHandle, *netlink.Handle)
 	uplink   netlink.Link // dl-i, the node's uplink (XDP + TCX)
 	host     netlink.Link // dl-h, the pod's host veth
 	vrf      netlink.Link // nil without a VRF
@@ -71,6 +72,36 @@ type decapLive struct {
 // VRF, so the inner lookup runs on the uplink.
 func newDecapLive(t *testing.T, inVRF bool) *decapLive {
 	t.Helper()
+	e := newLiveNode(t)
+	e.snd, e.sndH = e.makeNS()
+	e.pod, e.podH = e.makeNS()
+
+	e.uplink = e.vethTo("dl-i", dlMACi, "dl-s", dlMACs, e.snd)
+	e.host = e.vethTo("dl-h", dlMACh, "dl-p", dlMACp, e.pod)
+	table := unix.RT_TABLE_MAIN
+	if inVRF {
+		table = dlTable
+		e.addVRF()
+	}
+	e.nodeRoutes(table)
+	e.attach()
+	if inVRF {
+		e.h.createSidFunctionWithVRF(dlSID4+"/128", actionEndDT4, uint32(e.vrf.Attrs().Index))
+		e.h.createSidFunctionWithVRF(dlSID6+"/128", actionEndDT6, uint32(e.vrf.Attrs().Index))
+	} else {
+		e.h.createSidFunction(dlSID4+"/128", actionEndDT4)
+		e.h.createSidFunction(dlSID6+"/128", actionEndDT6)
+	}
+	e.sender()
+	e.podSide()
+	return e
+}
+
+// newLiveNode prepares the node (this package's namespace: forwarding on,
+// no DAD) and the helpers that make other namespaces and run code in them.
+func newLiveNode(t *testing.T) *decapLive {
+	t.Helper()
+	requireScratchNetns(t)
 	e := &decapLive{t: t, h: newXDPTestHelperWithStats(t)}
 	setSysctl(t, "/proc/sys/net/ipv6/conf/default/accept_dad", "0")
 	enableIPForwarding(t)
@@ -98,7 +129,7 @@ func newDecapLive(t *testing.T, inVRF bool) *decapLive {
 		defer back()
 		fn()
 	}
-	makeNS := func() (netns.NsHandle, *netlink.Handle) {
+	e.makeNS = func() (netns.NsHandle, *netlink.Handle) {
 		t.Helper()
 		var ns netns.NsHandle
 		func() {
@@ -116,27 +147,6 @@ func newDecapLive(t *testing.T, inVRF bool) *decapLive {
 		t.Cleanup(h.Close)
 		return ns, h
 	}
-	e.snd, e.sndH = makeNS()
-	e.pod, e.podH = makeNS()
-
-	e.uplink = e.vethTo("dl-i", dlMACi, "dl-s", dlMACs, e.snd)
-	e.host = e.vethTo("dl-h", dlMACh, "dl-p", dlMACp, e.pod)
-	table := unix.RT_TABLE_MAIN
-	if inVRF {
-		table = dlTable
-		e.addVRF()
-	}
-	e.nodeRoutes(table)
-	e.attach()
-	if inVRF {
-		e.h.createSidFunctionWithVRF(dlSID4+"/128", actionEndDT4, uint32(e.vrf.Attrs().Index))
-		e.h.createSidFunctionWithVRF(dlSID6+"/128", actionEndDT6, uint32(e.vrf.Attrs().Index))
-	} else {
-		e.h.createSidFunction(dlSID4+"/128", actionEndDT4)
-		e.h.createSidFunction(dlSID6+"/128", actionEndDT6)
-	}
-	e.sender()
-	e.podSide()
 	return e
 }
 
