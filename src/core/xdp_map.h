@@ -178,7 +178,10 @@ struct {
 // never take this extra lookup.
 #define INGRESS_VRF_CONTINUE (-1)
 #define INGRESS_VRF_CIRCUIT_ONLY (-2)
-static __always_inline int resolve_ingress_vrf(struct xdp_md *ctx, __u16 vlan_id, __u32 *vrf_id_out)
+//
+// ingress_vrf_lookup is the same for any device, for the tc path, which
+// resolves the source AC of a BUM copy the way the front door did.
+static __always_inline int ingress_vrf_lookup(__u32 ifindex, __u16 vlan_id, __u32 *vrf_id_out)
 {
     *vrf_id_out = 0; // global VRF default; written on every return path so the caller never propagates a stale vrf_id
     __u32 pkey = 0;
@@ -187,7 +190,7 @@ static __always_inline int resolve_ingress_vrf(struct xdp_md *ctx, __u16 vlan_id
         return INGRESS_VRF_CONTINUE; // front door off: everything is global VRF (back-compat)
 
     struct ingress_ac_key key = {};
-    key.ifindex = ctx->ingress_ifindex;
+    key.ifindex = ifindex;
     key.vlan_id = vlan_id;
     __u32 *vrf = bpf_map_lookup_elem(&ingress_vrf_map, &key);
     if (vrf) {
@@ -205,6 +208,11 @@ static __always_inline int resolve_ingress_vrf(struct xdp_md *ctx, __u16 vlan_id
         }
     }
     return INGRESS_VRF_CONTINUE; // miss, default-deny off: global VRF (vrf 0)
+}
+
+static __always_inline int resolve_ingress_vrf(struct xdp_md *ctx, __u16 vlan_id, __u32 *vrf_id_out)
+{
+    return ingress_vrf_lookup(ctx->ingress_ifindex, vlan_id, vrf_id_out);
 }
 
 // SR Policy map: policy_id (headend_entry.policy_id) -> transport SID list.

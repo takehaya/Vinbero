@@ -228,14 +228,15 @@ static __noinline int bum_remote_egress_body(struct xdp_md *ctx, __u64 seq, __u3
         goto drop;
 
     // The lookup runs on the source AC, the device the tc path's lookup
-    // uses too. The devmap entry fixed the egress device; a FIB answer that
+    // uses too, with its ingress VRF: a copy from a tenant AC has its outer
+    // header looked up in main, as a unicast encapsulation's is. The devmap entry fixed the egress device; a FIB answer that
     // disagrees (route change since the control plane resolved it) cannot
     // be honoured from here, so the copy is dropped and counted.
     // An unresolved neighbour cannot be handed to the kernel to resolve
     // from a devmap program: the control plane keeps the slots' next hops
     // resolved instead (managed neighbour entries).
     __u32 oif = 0;
-    int fib = srv6_fib_lookup_and_update(ctx, ip6h, eth, &oif, src_if);
+    int fib = srv6_fib_lookup_outer(ctx, ip6h, eth, &oif, src_if, plan->vrf_id);
     if (fib == FIB_RESULT_NO_NEIGH) {
         bum_note_uplink_resync();
         STATS_INC(STATS_BUM_EGRESS_NO_NEIGH, pkt_len);
@@ -330,7 +331,7 @@ int bum_remote_egress_test(struct xdp_md *ctx)
 // multipath route the kernel hashes source, destination, flowinfo and L4,
 // so a peer's uplink can only be resolved by asking the way the data plane
 // does: the lookup above (srv6_fib_lookup_v6_params), on the source AC, with
-// the peer's encap source and first segment. The answer lands in the
+// the AC's ingress VRF and the peer's encap source and first segment. The answer lands in the
 // packet: the uplink in ifindex and, as the helper leaves it, the next hop
 // in dst (the gateway, or dst itself on link).
 struct bum_uplink_probe_io {
@@ -338,9 +339,10 @@ struct bum_uplink_probe_io {
     __u8 dst[16];      // in: first segment; out: next hop
     __u32 ifindex;     // in: the BD's AC; out: uplink
     __s32 ret;         // out: bpf_fib_lookup's return value
+    __u32 vrf_id;      // in: the AC's ingress VRF (ingress_vrf_lookup)
 };
 
-_Static_assert(sizeof(struct bum_uplink_probe_io) == 40, "bum_uplink_probe_io layout");
+_Static_assert(sizeof(struct bum_uplink_probe_io) == 44, "bum_uplink_probe_io layout");
 
 SEC("xdp")
 int bum_uplink_probe(struct xdp_md *ctx)
@@ -350,7 +352,7 @@ int bum_uplink_probe(struct xdp_md *ctx)
         return XDP_ABORTED;
 
     struct bpf_fib_lookup fib_params = {};
-    io->ret = srv6_fib_lookup_v6_params(ctx, &fib_params, io->src, io->dst, io->ifindex, 0);
+    io->ret = srv6_fib_lookup_v6_params(ctx, &fib_params, io->src, io->dst, io->ifindex, io->vrf_id);
     io->ifindex = fib_params.ifindex;
     __builtin_memcpy(io->dst, fib_params.ipv6_dst, sizeof(io->dst));
     return XDP_PASS;

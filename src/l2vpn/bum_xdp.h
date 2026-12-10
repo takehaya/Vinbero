@@ -189,7 +189,9 @@ struct bum_plan {
     __u8 n_uplinks;
     __u8 shared;              // remote copies seen on the ingress buffer
     __u8 hairpin;             // a planned slot's uplink is the source AC
-    __u8 _pad[5];
+    __u8 _pad;
+    __u32 vrf_id;             // the source AC's ingress VRF (the front door's):
+                              // the copies' outer lookup (srv6_fib_lookup_outer)
     struct bum_plan_uplink up[BUM_PLAN_MAX_UPLINKS];
 };
 
@@ -431,6 +433,9 @@ __noinline int bum_xdp_broadcast(struct xdp_md *ctx, __u32 bd_id, __u32 vlan_id)
     plan->n_uplinks = 0;
     plan->shared = 0;
     plan->hairpin = 0;
+    __u32 vrf_id;
+    ingress_vrf_lookup(src_if, (__u16)vlan_id, &vrf_id);
+    plan->vrf_id = vrf_id;
 
     struct headend_l2_key src_key = { .ifindex = src_if, .vlan_id = (__u16)vlan_id };
     struct headend_l2_ext_val *src_ext = bpf_map_lookup_elem(&headend_l2_ext_map, &src_key);
