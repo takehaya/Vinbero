@@ -5,7 +5,7 @@ import "go.uber.org/zap"
 // A plugin with an input policy that the host stops (markPluginDead) leaves
 // nothing behind. Its forwarding follows an input nobody reads any more, so
 // what it holds would go stale with the network, and no plugin is left to
-// correct it. At the mark its ops are retired, as at a handoff, so nothing
+// correct it. At the mark its ops are fenced, as at a handoff, so nothing
 // the stopped instance declared or is still declaring is applied; then the
 // host removes everything the owner holds, the way an input loss does
 // (cleanupInput), and retries on the worker's timer until that succeeded.
@@ -17,63 +17,11 @@ import "go.uber.org/zap"
 // registration, strict like every input-policy one, flushes the owner
 // before the plugin's replay.
 
-// fenceDead retires the ops of a plugin with an input policy that was
-// marked dead and makes the removal of its owner's state theirs. A plugin
-// without an input policy is left as it is: its state stays for
-// inspection, and follows binding edits as before.
-func (p *PluginOps) fenceDead() {
-	if !p.strictInputs {
-		return
-	}
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.retired {
-		return // already handed over
-	}
-	p.retireLocked()
-	p.deadCleanup = true
-}
-
-// fenceTakingOver retires the ops of a generation that died before it
-// held the owner, whatever its input policy: it never held the owner, so
-// there is nothing of its own to keep writable for inspection, and its
-// predecessor's state must not be written through it. It owes no removal
-// yet (oweDeadRemoval).
-func (p *PluginOps) fenceTakingOver() {
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.retired {
-		p.retireLocked()
-	}
-}
-
-// oweDeadRemoval makes the removal of the owner's state this generation's,
-// once a generation that died before it held the owner is all there is of
-// the plugin: its predecessor is retired. Only a plugin with an input
-// policy removes its state when it dies.
-func (p *PluginOps) oweDeadRemoval() {
-	if !p.strictInputs {
-		return
-	}
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.deadCleanup = true
-}
-
 // cleanupDead removes what a dead plugin's owner holds, if that is still
 // owed. A failure is logged once and shown as cleanup pending until a
 // retry succeeds.
 func (p *PluginOps) cleanupDead() error {
-	p.mu.Lock()
-	owed := p.deadCleanup
-	p.mu.Unlock()
-	if !owed {
+	if p.generation() != genDeadRemoving {
 		return nil
 	}
 	if err := p.cleanupInput(); err != nil {
@@ -99,11 +47,10 @@ func (p *PluginOps) finishDeadCleanup() {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	if !p.deadCleanup {
+	if !p.moveLocked(genDeadRemoved) {
 		p.mu.Unlock()
 		return // taken over meanwhile; the new owner flushes
 	}
-	p.deadCleanup = false
 	p.clearGroupsLocked()
 	p.endGroupStateLocked()
 	p.outputFailure = ""

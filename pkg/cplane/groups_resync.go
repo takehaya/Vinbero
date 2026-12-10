@@ -156,7 +156,7 @@ func (m *Manager) repairRefusedGroups(p *plugin) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.plugins[p.name] != p || p.dead || m.closed || p.resyncTimer != nil || p.resyncStopped {
+	if m.plugins[p.name] != p || p.isDead() || m.closed || p.resyncTimer != nil || p.resyncStopped {
 		return
 	}
 	if !p.resyncWholeAt.IsZero() && time.Since(p.resyncWholeAt) >= groupResyncQuiet {
@@ -190,7 +190,7 @@ func (m *Manager) resyncGroups(p *plugin) {
 	}
 	p.resyncTimer = nil
 	p.pendingSnapshots--
-	if m.plugins[p.name] != p || p.dead || m.closed {
+	if m.plugins[p.name] != p || p.isDead() || m.closed {
 		return
 	}
 	if p.ops.groupsTakenWhole() {
@@ -261,7 +261,7 @@ func (p *PluginOps) settleReplay() (unstated, whole bool) {
 	// A retired instance's publication applied nothing, and an instance
 	// that is no longer the current one does not speak for it: neither
 	// repairs what the name's current instance shows.
-	if whole && !p.retired {
+	if whole && !p.gen.fenced() {
 		p.refusal.endFor(p)
 	}
 	return p.settleGroupEpochLocked(), whole

@@ -237,7 +237,7 @@ func (m *Manager) StatsFor(name string) (PluginStats, bool) {
 func (m *Manager) statsFor(p *plugin) PluginStats {
 	m.mu.Lock()
 	restarts := p.restarts
-	dead := p.dead
+	dead := p.isDead()
 	reg := p.reg
 	memory := instanceMemory(p.inst)
 	idle := !dead && !p.snapshotting && p.pendingSnapshots == 0 && !p.ops.inputRecoveryPending() && p.worker.idle()

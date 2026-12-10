@@ -236,9 +236,6 @@ type plugin struct {
 	// fails on a route it is replayed, which would otherwise keep the
 	// counter below maxRestarts and restart it forever.
 	replayed bool
-	// dead marks an instance that failed and was not restarted, so events
-	// stop being handed to a module that cannot take them.
-	dead bool
 	// counters holds this plugin's observable statistics.
 	counters *counters
 	// snapshotting is set while a rib replay is in flight for this plugin.
@@ -249,12 +246,6 @@ type plugin struct {
 	// plugin that is dropping events is by definition slow, so a replay
 	// per drop would pile up without bound.
 	snapshotting bool
-	// state is where this generation stands in its registration
-	// (lifecycle.go). Until the registration that installed it has taken
-	// over its predecessor's groups or pruned its outputs, a snapshot would
-	// publish into a store that is about to be replaced, so none starts:
-	// the registration replay follows. Guarded by Manager.mu.
-	state generationState
 	// pendingSnapshots covers restart/registration and the handoff to an
 	// asynchronous replay before its goroutine sets snapshotting.
 	// Guarded by Manager.mu.
@@ -673,7 +664,7 @@ func slotSet(slots []uint32) map[uint32]struct{} {
 // replays is its last published set (or nothing, after an input fault
 // removed it); a fault or a pending cleanup still flushes (inputHandoffClean).
 func sameInputAuthority(old *plugin, reg Registration) bool {
-	if old == nil || old.dead || old.reg.Input == nil || reg.Input == nil {
+	if old == nil || old.isDead() || old.reg.Input == nil || reg.Input == nil {
 		return false
 	}
 	return proto.Equal(old.reg.Input, reg.Input) &&
@@ -783,7 +774,7 @@ func (m *Manager) installPluginGeneration(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old, existed = m.plugins[reg.Name]
-	wasInactive = !existed || old.dead
+	wasInactive = !existed || old.isDead()
 	if wasInactive && m.tentativeClaims != nil && m.tentativeClaims.plugin == reg.Name {
 		// Determine visibility at the generation swap itself: if old died
 		// asynchronously during build or subscribe, pin tentativeClaims to
@@ -794,7 +785,6 @@ func (m *Manager) installPluginGeneration(
 	preserveInput = sameInputAuthority(old, reg) && bytes.Equal(old.reg.Config, reg.Config)
 	// Reserve registration replay before the new generation becomes observable.
 	p.pendingSnapshots++
-	p.moveLocked(genTakingOver)
 	// So is the name's refusal record, so that no read of the plugin's
 	// stats sees this generation without a refusal its predecessor shows.
 	m.shareRefusalLocked(reg.Name, p.ops)
@@ -875,16 +865,12 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 
 	old, existed, wasInactive, preserveInput, inst := m.installPluginGeneration(reg, p, cancel)
 	defer func() {
+		// An exit that did not end the window, a panic, leaves the
+		// generation dead rather than half taken over.
+		m.endRegistration(p)
 		m.mu.Lock()
-		// An exit before the takeover, a panic included, leaves no
-		// instance that never snapshots again.
 		p.pendingSnapshots--
-		dying := p.endRegistrationLocked() && m.plugins[p.name] == p
 		m.mu.Unlock()
-		if dying {
-			// A death the handover recorded before it panicked.
-			m.markPluginDead(p)
-		}
 	}()
 
 	if ds, ok := m.source.(delegationSource); ok {
@@ -1296,6 +1282,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		EncapSource:       m.encapSource,
 		Logger:            m.logger.Named("plugin." + reg.Name),
 		ApplyMutex:        &m.applyMu,
+		takingOver:        true,
 		Capabilities:      reg.Capabilities,
 		Guard:             NewGuard(reg.Scope, m.locatorInfo, m.vrfBindings),
 		Behaviors:         reg.Behaviors,
@@ -1448,14 +1435,13 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		// It is out of the registry and its instance is closed, so it is
 		// no longer running; the state it could not remove is what is left
 		// to deal with. Put it back so the operator can retry.
+		p.ops.removalFailed()
 		m.mu.Lock()
 		if _, taken := m.plugins[name]; !taken {
-			// Marked dead: the instance is closed and the worker stopped,
-			// so nothing about it is running. It is back in the registry
-			// only so the operator can see the state it could not remove
-			// and retry the removal.
-			p.dead = true
-			p.moveLocked(genRemovalFailed)
+			// Removal failed, a dead state: the instance is closed and the
+			// worker stopped, so nothing about it is running. It is back in
+			// the registry only so the operator can see the state it could
+			// not remove and retry the removal.
 			m.plugins[name] = p
 		}
 		m.mu.Unlock()
@@ -1466,9 +1452,8 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	if err := m.store.Remove(name); err != nil {
 		// Keep a stopped registration and its claims until the durable
 		// removal succeeds, so an operator can see the failure and retry.
+		p.ops.removalFailed()
 		m.mu.Lock()
-		p.dead = true
-		p.moveLocked(genRemovalFailed)
 		m.plugins[name] = p
 		m.mu.Unlock()
 		m.notifyPluginClaimsOffline(name)
@@ -1566,8 +1551,24 @@ func (m *Manager) List() []string {
 func (m *Manager) instanceFailed(p *plugin, cause error) {
 	m.mu.Lock()
 	current, ok := m.plugins[p.name]
-	if !ok || current != p || p.dead {
+	if !ok || current != p {
 		// Already replaced or removed; nothing to restart.
+		m.mu.Unlock()
+		return
+	}
+	switch p.ops.generation() {
+	case genHolds:
+	case genTakingOver, genHandingOver:
+		// It does not hold the owner yet: neither a restart nor an input
+		// cleanup may touch what its predecessor may still write. It dies.
+		m.mu.Unlock()
+		m.markPluginDead(p)
+		m.logger.Error("a replacing control-plane plugin failed before it took over; it is stopped, not restarted",
+			zap.String("plugin", p.name), zap.Error(cause))
+		return
+	default:
+		// Dead already (a second failure queued behind the first) or
+		// retired: nothing to restart.
 		m.mu.Unlock()
 		return
 	}
@@ -1689,7 +1690,7 @@ func (m *Manager) launchSnapshotLocked(p *plugin, after func()) {
 // repayInputRecoveryLocked transfers completed cleanup's replay request to
 // pending delivery atomically with stats. The caller holds m.mu.
 func (m *Manager) repayInputRecoveryLocked(p *plugin) {
-	if m.plugins[p.name] != p || p.dead || !p.ops.takeInputRecoveryReplay() {
+	if m.plugins[p.name] != p || p.isDead() || !p.ops.takeInputRecoveryReplay() {
 		return
 	}
 	m.launchSnapshotLocked(p, nil)
@@ -1701,7 +1702,7 @@ func (m *Manager) repayInputRecoveryLocked(p *plugin) {
 func (m *Manager) repaySnapshotDebt(p *plugin) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.plugins[p.name] != p || p.dead || !p.worker.takeSnapshotDebt() {
+	if m.plugins[p.name] != p || p.isDead() || !p.worker.takeSnapshotDebt() {
 		return
 	}
 	m.launchSnapshotLocked(p, nil)
@@ -1724,7 +1725,7 @@ const (
 // not run on the BGP watch goroutine.
 func (m *Manager) snapshot(p *plugin) {
 	m.mu.Lock()
-	if current := m.plugins[p.name]; current != p || p.dead || p.state != genHolds {
+	if current := m.plugins[p.name]; current != p || p.ops.generation() != genHolds {
 		m.mu.Unlock()
 		return
 	}
@@ -1751,7 +1752,7 @@ func (m *Manager) snapshot(p *plugin) {
 		}
 	}
 	m.mu.Lock()
-	if m.plugins[p.name] != p || p.dead {
+	if m.plugins[p.name] != p || p.isDead() {
 		p.snapshotting = false
 		m.mu.Unlock()
 		return
@@ -1834,7 +1835,7 @@ func (m *Manager) snapshot(p *plugin) {
 // queued for a failed instance must never publish its replacement's state.
 func (m *Manager) publish(p *plugin, inst pluginInstance) {
 	m.mu.Lock()
-	live := m.plugins[p.name] == p && p.inst == inst && !p.dead
+	live := m.plugins[p.name] == p && p.inst == inst && !p.isDead()
 	m.mu.Unlock()
 	if !live {
 		return
@@ -1894,7 +1895,7 @@ func (m *Manager) snapshotFor(name string) error {
 func (m *Manager) tick(p *plugin) error {
 	m.mu.Lock()
 	inst := p.inst
-	dead := p.dead
+	dead := p.isDead()
 	m.mu.Unlock()
 	if dead {
 		return nil
@@ -2060,7 +2061,7 @@ func (m *Manager) sweepSources(p *plugin) time.Duration {
 func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
 	m.mu.Lock()
 	p, ok := m.plugins[name]
-	dead := ok && p.dead
+	dead := ok && p.isDead()
 	m.mu.Unlock()
 	if !ok || dead {
 		return false
@@ -2127,7 +2128,7 @@ func (m *Manager) WaitRestored(ctx context.Context, bound time.Duration) bool {
 	m.mu.Lock()
 	running := make([]*plugin, 0, len(m.plugins))
 	for _, p := range m.plugins {
-		if !p.dead {
+		if !p.isDead() {
 			running = append(running, p)
 		}
 	}

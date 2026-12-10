@@ -108,7 +108,7 @@ func (m *Manager) claimedHolderOf(holders BehaviorHolders, behavior uint16) (str
 		return "", false
 	}
 	p, running := m.plugins[name]
-	if !running || p.dead {
+	if !running || p.isDead() {
 		return "", false
 	}
 	return name, true
@@ -118,7 +118,7 @@ func (m *Manager) isPluginLive(name string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.plugins[name]
-	return ok && !p.dead
+	return ok && !p.isDead()
 }
 
 func (m *Manager) notifyPluginClaimsOffline(name string) {
@@ -138,16 +138,19 @@ func (m *Manager) notifyPluginClaimsOffline(name string) {
 // plugin runs. The mark is published after the fence, which waits for a
 // host operation holding the apply lock (a binding reconcile), so nothing
 // of the plugin applies once it shows dead.
+//
+// The death is the generation's (lifecycle.go), recorded once: a second
+// mark moves nothing. A generation that does not hold the owner yet
+// removes nothing here.
 func (m *Manager) markPluginDead(p *plugin) {
-	if m.diesTakingOver(p) {
-		return
+	if p.ops.die() == deathOfHolder {
+		m.afterHolderDeath(p)
 	}
-	p.ops.fenceDead()
-	m.mu.Lock()
-	p.dead = true
-	m.mu.Unlock()
-	// The VRF routes advertised towards its SIDs are withdrawn before the
-	// SIDs are removed.
+}
+
+// afterHolderDeath withdraws the VRF routes advertised towards a dead
+// holder's SIDs, before the SIDs are removed, and runs the removal it owes.
+func (m *Manager) afterHolderDeath(p *plugin) {
 	m.notifyPluginClaimsOffline(p.name)
 	_ = p.ops.cleanupDead()
 }

@@ -109,13 +109,12 @@ type PluginOps struct {
 	applyMu *sync.Mutex
 
 	mu sync.Mutex
-	// Retirement is permanent: a replacement gets its own ops, even for the same owner.
-	retired bool
-	// deadCleanup is set when a plugin with an input policy was marked dead
-	// and the removal of its owner's state has not succeeded yet. Its ops
-	// are retired, but still remove that state until a registration or an
-	// unregistration takes the owner over (retire). See dead.go.
-	deadCleanup bool
+	// gen is the generation's life (lifecycle.go): whether it is fenced,
+	// dead, holds the owner or owes the removal of the owner's state. It is
+	// guarded by genMu, a leaf lock, and written only by moveLocked, whose
+	// caller holds mu, so a reader holding mu may read it directly.
+	genMu sync.Mutex
+	gen   generationState
 	// deadCleanupFailed is whether a failure of that removal was logged.
 	deadCleanupFailed bool
 	// open holds the transactions the plugin has begun but not finished.
@@ -196,6 +195,9 @@ type PluginOpsConfig struct {
 	// VRF but the global one.
 	VRFs         vrf.Directory
 	StrictInputs bool
+	// takingOver starts the ops as a generation a registration is replacing
+	// the owner's holder with, rather than as the holder.
+	takingOver bool
 	// Owner is the tag every write by this plugin carries.
 	Owner bpf.OwnerTag
 	// Headend is the map surface the plugin's declarations reconcile into.
@@ -285,7 +287,12 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 	if applyMu == nil {
 		applyMu = &sync.Mutex{}
 	}
+	gen := genHolds
+	if cfg.takingOver {
+		gen = genTakingOver
+	}
 	return &PluginOps{
+		gen:      gen,
 		owner:    cfg.Owner,
 		services: cfg.Services, policy: cfg.Policy, resolveMUPInstance: cfg.ResolveMUPInstance,
 		vrfs:           cfg.VRFs,
@@ -380,7 +387,7 @@ func (p *PluginOps) ApplyBegin(kind uint32) (uint64, error) {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.retired {
+	if p.gen.fenced() {
 		return 0, fmt.Errorf("plugin registration retired")
 	}
 	if p.strictInputs && p.inputFault != "" {
@@ -589,7 +596,7 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 // is only recorded: see the staged field.
 func (p *PluginOps) Publish() error {
 	p.mu.Lock()
-	if p.retired {
+	if p.gen.fenced() {
 		p.mu.Unlock()
 		return fmt.Errorf("plugin registration retired")
 	}
@@ -633,7 +640,7 @@ func (p *PluginOps) Publish() error {
 func (p *PluginOps) holdForRetry(txn *applyTxn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.retired {
+	if p.gen.fenced() {
 		return
 	}
 	if p.pending == nil {
@@ -658,7 +665,7 @@ func (p *PluginOps) holdForRetry(txn *applyTxn) {
 // arrives is what repairs it.
 func (p *PluginOps) RetryPending() {
 	p.mu.Lock()
-	if p.retired {
+	if p.gen.fenced() {
 		p.mu.Unlock()
 		// A dead plugin's worker keeps running for this: its timer is
 		// what retries the removal of the state the plugin left.
@@ -1232,7 +1239,7 @@ func chunkSize(msg *v1.PluginApplyChunk) int {
 func (p *PluginOps) isStale(txn *applyTxn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.retired || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady || txn.seq < p.lastDesired[txn.kind])) || (txn.seq != 0 && txn.seq < p.lastApplied[txn.kind])
+	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady || txn.seq < p.lastDesired[txn.kind])) || (txn.seq != 0 && txn.seq < p.lastApplied[txn.kind])
 }
 
 // markApplied records this transaction as the newest of its kind, once its
@@ -1324,7 +1331,7 @@ func (p *PluginOps) BeginInstance() {
 	p.headend.ForgetApplied(p.owner)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.retired {
+	if p.gen.fenced() {
 		return
 	}
 	p.open = make(map[uint64]*applyTxn)
@@ -1468,13 +1475,22 @@ func (p *PluginOps) retire() {
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.retireLocked()
-	p.deadCleanup = false
+	p.fenceLocked()
+	p.moveLocked(genRetired)
 }
 
-// retireLocked is retire for a caller holding applyMu and p.mu.
-func (p *PluginOps) retireLocked() {
-	p.retired = true
+// removalFailed records an unregistration whose removal failed.
+func (p *PluginOps) removalFailed() {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.moveLocked(genRemovalFailed)
+}
+
+// fenceLocked drops what the plugin declared and has not applied, for a
+// move into a fenced state. The caller holds applyMu and p.mu.
+func (p *PluginOps) fenceLocked() {
 	p.inputEpoch++
 	p.inputReady = false
 	p.published = false
@@ -1648,9 +1664,9 @@ func (p *PluginOps) ReconcileAdvertised(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	retired := p.retired
+	fenced := p.gen.fenced()
 	p.mu.Unlock()
-	if retired {
+	if fenced {
 		return 0, nil
 	}
 	return p.reconcileAdvertisedLocked(ctx)

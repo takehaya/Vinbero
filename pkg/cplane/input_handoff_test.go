@@ -181,7 +181,7 @@ func TestInputHandoffRevocationStillFlushes(t *testing.T) {
 				m.plugins["handoff"].ops.noteInputLoss()
 			case "dead":
 				m.mu.Lock()
-				m.plugins["handoff"].dead = true
+				forceGeneration(m.plugins["handoff"].ops, genDeadKept)
 				m.mu.Unlock()
 			case "cleanup_pending":
 				p := m.plugins["handoff"].ops

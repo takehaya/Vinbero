@@ -234,7 +234,7 @@ func TestDeadPluginCannotApply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.fenceDead()
+	p.die()
 	if err := p.cleanupDead(); err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +314,7 @@ func TestUnregisterDeadPluginWithCleanupPending(t *testing.T) {
 	}
 	// Back in the registry in a state of its own, not as a plugin the
 	// host stopped: nothing of it runs, and the removal is retryable.
-	if got := stateOf(m, p); got != genRemovalFailed {
+	if got := p.ops.generation(); got != genRemovalFailed {
 		t.Fatalf("after the failed unregistration: state %d, want removal failed", got)
 	}
 	clearDeleteFailure(ops)

@@ -6,133 +6,275 @@ import (
 	"go.uber.org/zap"
 )
 
-// generationState is where one generation of a plugin (one *plugin, one
-// PluginOps, one worker) stands in its registration. It is guarded by
-// Manager.mu and changed only through moveLocked.
+// generationState is a generation's life: one *plugin, one PluginOps, one
+// worker, from the registration that builds it until a successor or an
+// unregistration takes its owner over. Whether the generation is dead, is
+// fenced (applies nothing the plugin declares), holds the owner or owes the
+// removal of the owner's state is read from it; none of these is kept
+// anywhere else.
 //
 // A registration makes its new generation current before it has retired
 // the one it replaces: events route to the new one while the old one may
 // still be inside its last call. Only one of them may write the owner's
 // state, so the new one holds the owner only once the registration has
 // taken over or pruned what the old one left (its handover). Until then it
-// starts no snapshot, and a death is handled for what it is: a generation
-// that never held the owner removes nothing while its predecessor may still
-// write.
+// publishes nothing, starts no snapshot and removes nothing: an input
+// failure leaves the cleanup owed, and a death removes nothing while the
+// predecessor may still write.
 type generationState uint8
 
 const (
-	// genHolds: the generation holds the owner. It runs, or, when dead,
-	// owes the removal of the owner's state if it has an input policy.
+	// genHolds: running, holding the owner. Ops built outside a
+	// registration start here.
 	genHolds generationState = iota
-	// genTakingOver: current, but its predecessor may still write. It
-	// publishes nothing and writes nothing of the owner's.
+	// genTakingOver: current, but the predecessor may still write.
 	genTakingOver
-	// genHandingOver: the registration is taking the owner over into it.
+	// genHandingOver: the registration's handover writes through these ops.
 	genHandingOver
-	// genDiedTakingOver: it died while taking over. Its ops are fenced; it
-	// removes nothing until the registration, once the predecessor is
-	// retired, decides instead of a handover.
+	// genDiedTakingOver: died before the handover. Fenced; removes nothing.
+	// The registration decides, once the predecessor is retired, whether a
+	// removal is owed; without an input policy it stays here, the
+	// predecessor's last outputs installed.
 	genDiedTakingOver
-	// genDiedHandingOver: it died while the handover ran into it. The
-	// handover finishes, and it then dies as the owner's holder.
+	// genDiedHandingOver: died while the handover ran. Not fenced, since the
+	// handover writes through these ops; it dies as the holder once the
+	// handover ends.
 	genDiedHandingOver
-	// genRemovalFailed: an unregistration could not remove its state. It
-	// is back in the registry, stopped, for the operator to retry.
+	// genDeadKept: a holder without an input policy died. Its state stays
+	// for inspection and follows binding edits.
+	genDeadKept
+	// genDeadRemoving: a holder with an input policy died. Fenced, and the
+	// removal of the owner's state is owed until it succeeds.
+	genDeadRemoving
+	// genDeadRemoved: that removal succeeded.
+	genDeadRemoved
+	// genRetired: a successor or an unregistration took the owner over, or
+	// the generation was torn down.
+	genRetired
+	// genRemovalFailed: an unregistration could not remove the state. Back
+	// in the registry, stopped, for the operator to retry.
 	genRemovalFailed
 )
 
 var generationMoves = map[generationState][]generationState{
-	genHolds:           {genTakingOver, genRemovalFailed},
-	genTakingOver:      {genHandingOver, genDiedTakingOver, genHolds},
-	genHandingOver:     {genHolds, genDiedHandingOver},
-	genDiedTakingOver:  {genHolds},
-	genDiedHandingOver: {genHolds},
+	genHolds:           {genDeadKept, genDeadRemoving, genRetired},
+	genTakingOver:      {genHandingOver, genDiedTakingOver, genRetired},
+	genHandingOver:     {genHolds, genDiedHandingOver, genRetired},
+	genDiedTakingOver:  {genDeadRemoving, genRetired},
+	genDiedHandingOver: {genDeadKept, genDeadRemoving, genRetired},
+	genDeadKept:        {genRetired},
+	genDeadRemoving:    {genDeadRemoved, genRetired},
+	genDeadRemoved:     {genRetired},
+	genRetired:         {genRemovalFailed},
+	genRemovalFailed:   {genRetired},
 }
 
-// moveLocked moves p to state to and reports whether that move is one a
-// generation may make. A move it may not make changes nothing. The caller
-// holds m.mu.
-func (p *plugin) moveLocked(to generationState) bool {
-	for _, next := range generationMoves[p.state] {
+// dead: the plugin no longer runs.
+func (s generationState) dead() bool {
+	switch s {
+	case genDiedTakingOver, genDiedHandingOver, genDeadKept, genDeadRemoving, genDeadRemoved, genRemovalFailed:
+		return true
+	}
+	return false
+}
+
+// fenced: nothing the plugin declares is applied through these ops, and
+// no host operation writes the owner's state through them but the removal
+// a dead plugin owes.
+func (s generationState) fenced() bool {
+	switch s {
+	case genDiedTakingOver, genDeadRemoving, genDeadRemoved, genRetired, genRemovalFailed:
+		return true
+	}
+	return false
+}
+
+// removesOwnerState: the input cleanup may remove the owner's state now.
+// A generation that does not hold the owner yet leaves it owed.
+func (s generationState) removesOwnerState() bool {
+	return s == genHolds || s == genDeadRemoving
+}
+
+// moveLocked moves the generation to state to and reports whether that is
+// a move the table allows; any other changes nothing. It is the only
+// writer of the state. The caller holds p.mu; a move into a fenced state
+// also holds applyMu, so a fenced state is seen only once no apply runs.
+func (p *PluginOps) moveLocked(to generationState) bool {
+	p.genMu.Lock()
+	defer p.genMu.Unlock()
+	for _, next := range generationMoves[p.gen] {
 		if next == to {
-			p.state = to
+			p.gen = to
 			return true
 		}
 	}
 	return false
 }
 
-// beginHandover starts the registration's handover into p, unless p died
-// while taking over: then it reports false, and the registration removes
-// or keeps the owner's state as for a dead plugin instead.
-func (m *Manager) beginHandover(p *plugin) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// generation reads the state. Its lock is a leaf, so any caller may.
+// Plugins built by hand in tests may have no ops; they hold.
+func (p *PluginOps) generation() generationState {
+	if p == nil {
+		return genHolds
+	}
+	p.genMu.Lock()
+	defer p.genMu.Unlock()
+	return p.gen
+}
+
+// isDead reports whether the plugin no longer runs.
+func (p *plugin) isDead() bool {
+	return p.ops.generation().dead()
+}
+
+// deathOutcome is what a death mark did.
+type deathOutcome uint8
+
+const (
+	// deathNone: already dead, retired or removed; nothing moved.
+	deathNone deathOutcome = iota
+	// deathRecorded: a generation that does not hold the owner died.
+	deathRecorded
+	// deathOfHolder: the holder died; the manager withdraws what was
+	// advertised for its SIDs and runs the removal it owes.
+	deathOfHolder
+)
+
+// die records the generation's death, once. One taking over is fenced and
+// removes nothing; one the handover runs into is recorded unfenced, without
+// waiting for applyMu, which the handover holds while it writes; a holder
+// is fenced if it has an input policy, and then owes the removal.
+func (p *PluginOps) die() deathOutcome {
+	p.mu.Lock()
+	switch p.gen {
+	case genHandingOver:
+		p.moveLocked(genDiedHandingOver)
+		p.mu.Unlock()
+		return deathRecorded
+	case genTakingOver, genHolds:
+	default:
+		p.mu.Unlock()
+		return deathNone
+	}
+	p.mu.Unlock()
+
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch p.gen { // read again: it may have moved without applyMu held
+	case genTakingOver:
+		p.fenceLocked()
+		p.moveLocked(genDiedTakingOver)
+		return deathRecorded
+	case genHandingOver:
+		p.moveLocked(genDiedHandingOver)
+		return deathRecorded
+	case genHolds:
+		p.dieAsHolderLocked()
+		return deathOfHolder
+	}
+	return deathNone
+}
+
+// dieAsHolderLocked is the holder's death. The caller holds applyMu and
+// p.mu.
+func (p *PluginOps) dieAsHolderLocked() {
+	if !p.strictInputs {
+		p.moveLocked(genDeadKept)
+		return
+	}
+	p.fenceLocked()
+	p.moveLocked(genDeadRemoving)
+}
+
+// beginHandover starts the registration's handover into these ops, unless
+// the generation died while taking over: then it reports false.
+func (p *PluginOps) beginHandover() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.moveLocked(genHandingOver)
 }
 
-// endHandover makes p the owner's holder once the handover into it is done,
-// and reports whether it died meanwhile, in which case it now dies as the
-// holder.
-func (m *Manager) endHandover(p *plugin) (died bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	died = p.state == genDiedHandingOver
-	p.moveLocked(genHolds)
-	return died
+// endHandover ends the handover: the generation holds the owner, or, if
+// it died meanwhile, dies as the holder. A generation the handover tore
+// down (a failed prune) is retired, and nothing more happens.
+func (p *PluginOps) endHandover() deathOutcome {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch p.gen {
+	case genHandingOver:
+		p.moveLocked(genHolds)
+	case genDiedHandingOver:
+		p.dieAsHolderLocked()
+		return deathOfHolder
+	}
+	return deathNone
+}
+
+// owesInputCleanup reports whether an input failure while the generation
+// did not hold the owner left the cleanup owed.
+func (p *PluginOps) owesInputCleanup() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.strictInputs && p.inputCleanupPending
+}
+
+// owesRemoval makes the removal of the owner's state owed by a generation
+// that died while taking over, once its predecessor is retired: it is all
+// there is of the plugin. Only a plugin with an input policy removes its
+// state when it dies; without one it stays as it is.
+func (p *PluginOps) owesRemoval() bool {
+	if !p.strictInputs {
+		return false
+	}
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.moveLocked(genDeadRemoving)
 }
 
 // handOver takes the owner over into p once its predecessor is retired:
 // the old groups, or a prune of what p's grants no longer cover. A p that
 // died while taking over gets no handover; one that dies while it runs
-// dies as the holder once it is done.
+// dies as the holder once it is done. A cleanup an input failure left owed
+// meanwhile runs once p holds the owner.
 func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
-	if !m.beginHandover(p) {
+	if !p.ops.beginHandover() {
 		m.finishDiedTakingOver(p)
 		return nil
 	}
 	err := m.takeOverOwnerState(ctx, reg, p, old, preserveInput)
-	if m.endHandover(p) && err == nil {
-		m.markPluginDead(p)
-	}
+	m.endHandover(p)
 	return err
 }
 
-// endRegistrationLocked ends a registration's window on any exit, so that
-// no generation is left publishing nothing for ever, and reports a death
-// the handover recorded but did not get to apply (it panicked), which the
-// caller then applies. The caller holds m.mu.
-func (p *plugin) endRegistrationLocked() (died bool) {
-	died = p.state == genDiedHandingOver
-	if p.state != genHolds && p.state != genDiedTakingOver && p.state != genRemovalFailed {
-		p.moveLocked(genHolds)
+// endHandover ends the handover into p and applies what it ends with.
+func (m *Manager) endHandover(p *plugin) {
+	if p.ops.endHandover() == deathOfHolder {
+		m.afterHolderDeath(p)
+		return
 	}
-	return died
+	if p.ops.generation() == genHolds && p.ops.owesInputCleanup() {
+		if err := p.ops.cleanupInput(); err != nil {
+			m.logger.Warn("input cleanup pending", zap.String("plugin", p.name), zap.Error(err))
+		}
+	}
 }
 
-// diesTakingOver handles the death of a generation that does not hold the
-// owner yet, and reports whether it did. One taking over is fenced at once
-// and removes nothing: its predecessor may still write. One the handover is
-// running into dies once the handover is done.
-func (m *Manager) diesTakingOver(p *plugin) bool {
-	m.mu.Lock()
-	switch p.state {
-	case genTakingOver:
-		p.moveLocked(genDiedTakingOver)
-	case genHandingOver:
-		p.moveLocked(genDiedHandingOver)
-		m.mu.Unlock()
-		return true
-	default:
-		m.mu.Unlock()
-		return false
+// endRegistration ends a registration's window if the registration did
+// not: only a panic leaves it open. The generation is then dead, never a
+// holder half taken over: one still taking over dies removing nothing, and
+// one the handover ran into dies as the holder.
+func (m *Manager) endRegistration(p *plugin) {
+	switch p.ops.generation() {
+	case genTakingOver, genHandingOver, genDiedHandingOver:
+		m.markPluginDead(p)
+		m.endHandover(p)
 	}
-	m.mu.Unlock()
-	p.ops.fenceTakingOver()
-	m.mu.Lock()
-	p.dead = true
-	m.mu.Unlock()
-	return true
 }
 
 // finishDiedTakingOver runs where the handover would have, once the
@@ -142,12 +284,11 @@ func (m *Manager) diesTakingOver(p *plugin) bool {
 // on the worker's timer. Without one, the predecessor's last outputs stay
 // installed, as a dead plugin's do, and the operator is told.
 func (m *Manager) finishDiedTakingOver(p *plugin) {
-	m.mu.Lock()
-	p.moveLocked(genHolds)
-	m.mu.Unlock()
+	if p.ops.generation() != genDiedTakingOver {
+		return
+	}
 	m.notifyPluginClaimsOffline(p.name)
-	if p.reg.Input != nil {
-		p.ops.oweDeadRemoval()
+	if p.ops.owesRemoval() {
 		_ = p.ops.cleanupDead()
 		return
 	}

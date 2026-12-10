@@ -258,7 +258,7 @@ func (p *PluginOps) applyPendingGroups() error {
 // groupsLiveLocked reports whether declarations reach the maps now. The
 // caller holds p.mu.
 func (p *PluginOps) groupsLiveLocked() bool {
-	return !p.retired && p.published && (!p.strictInputs || p.inputReady)
+	return !p.gen.fenced() && p.published && (!p.strictInputs || p.inputReady)
 }
 
 // applyGroupsLocked applies decl and, for an epoch, removes the keyed

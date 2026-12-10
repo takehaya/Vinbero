@@ -2,17 +2,31 @@ package cplane
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/protobuf/proto"
 )
+
+// forceGeneration sets a state for a test that needs a generation in it
+// without the path that leads there. Production code moves only through
+// moveLocked.
+func forceGeneration(p *PluginOps, s generationState) {
+	p.genMu.Lock()
+	p.gen = s
+	p.genMu.Unlock()
+}
+
+func fenced(p *plugin) bool { return p.ops.generation().fenced() }
 
 // replacingInTheWindow holds p's worker inside the call that carries ev and
 // re-registers p meanwhile. It returns the new generation, current while
@@ -35,16 +49,48 @@ func replacingInTheWindow(t *testing.T, m *Manager, src *fakeSource, p *plugin, 
 	return succ, release, done
 }
 
-func retired(p *plugin) bool {
-	p.ops.mu.Lock()
-	defer p.ops.mu.Unlock()
-	return p.ops.retired
+// drained waits until p's worker has handled everything submitted before.
+func drained(t *testing.T, p *plugin) {
+	t.Helper()
+	done := make(chan struct{})
+	if !p.worker.submitBarrier(func() { close(done) }) {
+		t.Fatal("the worker is stopped")
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the worker did not drain")
+	}
 }
 
-func stateOf(m *Manager, p *plugin) generationState {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return p.state
+func deletes(writes []string) []string {
+	var out []string
+	for _, w := range writes {
+		if strings.HasPrefix(w, "delete") {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// The table: no handover into a generation that is not taking over, and a
+// death mark on a generation already dead, retired or removed moves nothing.
+func TestGenerationMoves(t *testing.T) {
+	for s := genHolds; s <= genRemovalFailed; s++ {
+		p := &PluginOps{gen: s}
+		p.mu.Lock()
+		moved := p.moveLocked(genHandingOver)
+		p.mu.Unlock()
+		if moved != (s == genTakingOver) {
+			t.Errorf("state %d: moved to handing over %v", s, moved)
+		}
+		if s.dead() || s == genRetired {
+			p := &PluginOps{gen: s}
+			if got := p.die(); got != deathNone || p.generation() != s {
+				t.Errorf("state %d: a second death mark did %d, now %d", s, got, p.generation())
+			}
+		}
+	}
 }
 
 // A new generation with an input policy that dies while it takes over is
@@ -61,8 +107,8 @@ func TestDiedTakingOverRemovesAfterThePredecessorRetires(t *testing.T) {
 	succ, release, done := replacingInTheWindow(t, m, src, old, late)
 
 	m.markPluginDead(succ)
-	if !retired(succ) || stateOf(m, succ) != genDiedTakingOver {
-		t.Fatalf("the new generation is not fenced as dying while taking over: state %d", stateOf(m, succ))
+	if got := succ.ops.generation(); got != genDiedTakingOver || !fenced(succ) {
+		t.Fatalf("the new generation is not fenced as dying while taking over: state %d", got)
 	}
 	if st, _ := m.StatsFor(old.name); !st.Dead {
 		t.Fatal("the plugin does not show dead")
@@ -81,18 +127,14 @@ func TestDiedTakingOverRemovesAfterThePredecessorRetires(t *testing.T) {
 	if st, _ := m.StatsFor(old.name); !st.Dead || st.CleanupPending || st.HeadendEntries != 0 {
 		t.Fatalf("stats: %+v", st)
 	}
+	if got := succ.ops.generation(); got != genDeadRemoved {
+		t.Fatalf("after the removal: state %d", got)
+	}
 }
 
 // The handover never runs into a generation that died while taking over:
-// the move is refused, and the dead generation takes no group over.
+// the dead generation takes no group over.
 func TestNoHandoverIntoADeadGeneration(t *testing.T) {
-	for _, from := range []generationState{genDiedTakingOver, genDiedHandingOver, genRemovalFailed} {
-		p := &plugin{state: from}
-		if p.moveLocked(genHandingOver) {
-			t.Fatalf("a generation in state %d moved to handing over", from)
-		}
-	}
-
 	m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
 	_, r1 := twoRoutes(t, m, src, ops, old)
 	succ, release, done := replacingInTheWindow(t, m, src, old, r1)
@@ -107,8 +149,8 @@ func TestNoHandoverIntoADeadGeneration(t *testing.T) {
 	if keyed != 0 {
 		t.Fatalf("the dead generation took %d groups over", keyed)
 	}
-	if stateOf(m, succ) != genHolds || !succ.dead {
-		t.Fatalf("after the window: state %d, dead %v", stateOf(m, succ), succ.dead)
+	if got := succ.ops.generation(); got != genDeadRemoved {
+		t.Fatalf("after the window: state %d", got)
 	}
 }
 
@@ -153,8 +195,8 @@ func TestDiedTakingOverWithoutPolicyIsShown(t *testing.T) {
 	}
 	// Fenced though it has no input policy: it never held the owner, and
 	// the previous instance's outputs must not be written through it.
-	if !retired(succ) {
-		t.Fatal("the dead generation's ops are not fenced")
+	if got := succ.ops.generation(); got != genDiedTakingOver {
+		t.Fatalf("state %d, want died taking over (fenced)", got)
 	}
 	errs := logs.FilterLevelExact(zapcore.ErrorLevel).FilterMessageSnippet(keptOutputsLog).Len()
 	if errs != 1 {
@@ -199,43 +241,66 @@ func TestUnregisterAfterDiedTakingOverLeavesNothing(t *testing.T) {
 	}
 }
 
-// A generation that dies while the handover runs into it is not fenced
-// then: the handover writes through its ops. It dies once the handover is
-// done, as the owner's holder: fenced, and with an input policy its removal
-// owed and run.
+// A generation that dies while the handover runs into it is recorded, not
+// fenced: the handover writes through its ops. It dies as the owner's
+// holder once the handover ends: fenced, its removal owed and run.
 func TestDiedHandingOverDiesAsTheHolder(t *testing.T) {
 	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
 	twoRoutes(t, m, src, ops, p)
-	m.mu.Lock()
-	p.state = genHandingOver
-	m.mu.Unlock()
+	forceGeneration(p.ops, genHandingOver)
 
 	m.markPluginDead(p)
-	if retired(p) || stateOf(m, p) != genDiedHandingOver {
-		t.Fatalf("while handing over: retired %v, state %d", retired(p), stateOf(m, p))
+	if got := p.ops.generation(); got != genDiedHandingOver || fenced(p) {
+		t.Fatalf("while handing over: state %d, fenced %v", got, fenced(p))
 	}
-	if st, _ := m.StatsFor(p.name); st.Dead || ops.countV4() == 0 {
-		t.Fatalf("died before the handover was done: %+v, entries %v", st, sortedV4(ops))
+	if ops.countV4() == 0 {
+		t.Fatal("removed before the handover ended")
 	}
 
-	if !m.endHandover(p) {
-		t.Fatal("the end of the handover did not report the death")
-	}
-	m.markPluginDead(p)
-	if !retired(p) || stateOf(m, p) != genHolds {
-		t.Fatalf("after the handover: retired %v, state %d", retired(p), stateOf(m, p))
+	m.endHandover(p)
+	if got := p.ops.generation(); got != genDeadRemoved {
+		t.Fatalf("after the handover: state %d", got)
 	}
 	if st, _ := m.StatsFor(p.name); !st.Dead || st.CleanupPending || ops.countV4() != 0 {
 		t.Fatalf("after the handover: %+v, entries %v", st, sortedV4(ops))
 	}
 }
 
-// A death while the handover runs into a generation, here while the
-// handover flushes the owner for a changed configuration, is applied when
-// the handover ends. A handover that completes leaves the generation dead as
-// the holder: fenced, its removal run, and its registration replay
-// installs nothing. One that fails ends as a failed prune: the generation is
-// torn down and out of the registry, and nothing is left unfenced.
+// flushingWith re-registers p with a changed configuration, so the
+// handover flushes the owner, and runs during(succ) at the flush's first
+// delete, inside the handover.
+func flushingWith(t *testing.T, m *Manager, ops *fakeHeadendOps, p *plugin, during func(succ *plugin)) (succ *plugin, err error) {
+	t.Helper()
+	reg := p.reg
+	reg.Config = append(slices.Clone(reg.Config), ' ')
+	var once sync.Once
+	ops.mu.Lock()
+	ops.beforeDelete = func(string) {
+		once.Do(func() {
+			m.mu.Lock()
+			succ = m.plugins[p.name]
+			m.mu.Unlock()
+			during(succ)
+		})
+	}
+	ops.mu.Unlock()
+	defer func() {
+		ops.mu.Lock()
+		ops.beforeDelete = nil
+		ops.mu.Unlock()
+	}()
+	err = m.Register(context.Background(), reg)
+	if succ == nil || succ == p {
+		t.Fatal("nothing ran during the handover")
+	}
+	return succ, err
+}
+
+// A death while the handover runs, here while it flushes the owner for a
+// changed configuration, is applied when the handover ends. A handover that
+// completes leaves the generation dead as the holder: fenced, its removal
+// run. One that fails ends as a failed prune: torn down, out of the
+// registry, nothing left unfenced.
 func TestDeathDuringTheHandover(t *testing.T) {
 	for _, fails := range []bool{false, true} {
 		name := "the handover completes"
@@ -245,39 +310,17 @@ func TestDeathDuringTheHandover(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
 			twoRoutes(t, m, src, ops, old)
-			reg := old.reg
-			reg.Config = append(slices.Clone(reg.Config), ' ')
 			if fails {
 				ops.failDelete("10.1.9.0/24")
 			}
-			var succ *plugin
 			var during generationState
 			var fencedDuring bool
-			var once sync.Once
-			ops.mu.Lock()
-			ops.beforeDelete = func(string) {
-				once.Do(func() {
-					m.mu.Lock()
-					succ = m.plugins[old.name]
-					m.mu.Unlock()
-					m.markPluginDead(succ)
-					during, fencedDuring = stateOf(m, succ), retired(succ)
-				})
-			}
-			ops.mu.Unlock()
-			err := m.Register(context.Background(), reg)
-			ops.mu.Lock()
-			ops.beforeDelete = nil
-			ops.mu.Unlock()
-
-			if succ == nil || succ == old {
-				t.Fatal("no death during the handover")
-			}
+			succ, err := flushingWith(t, m, ops, old, func(succ *plugin) {
+				m.markPluginDead(succ)
+				during, fencedDuring = succ.ops.generation(), fenced(succ)
+			})
 			if during != genDiedHandingOver || fencedDuring {
 				t.Fatalf("during the handover: state %d, fenced %v", during, fencedDuring)
-			}
-			if !retired(succ) || stateOf(m, succ) != genHolds {
-				t.Fatalf("after the handover: fenced %v, state %d", retired(succ), stateOf(m, succ))
 			}
 			if fails {
 				if err == nil {
@@ -286,15 +329,17 @@ func TestDeathDuringTheHandover(t *testing.T) {
 				m.mu.Lock()
 				_, listed := m.plugins[old.name]
 				m.mu.Unlock()
-				if listed || len(m.Unrestored()) != 1 {
-					t.Fatalf("after a failed handover: listed %v, unrestored %v", listed, m.Unrestored())
+				if got := succ.ops.generation(); got != genRetired || listed || len(m.Unrestored()) != 1 {
+					t.Fatalf("after a failed handover: state %d, listed %v, unrestored %v", got, listed, m.Unrestored())
 				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			m.WaitIdle(old.name, 5*time.Second)
+			if got := succ.ops.generation(); got != genDeadRemoved {
+				t.Fatalf("after the handover: state %d", got)
+			}
 			if st, _ := m.StatsFor(old.name); !st.Dead || st.CleanupPending || ops.countV4() != 0 {
 				t.Fatalf("after the handover: %+v, entries %v", st, sortedV4(ops))
 			}
@@ -307,33 +352,196 @@ func TestDeathDuringTheHandover(t *testing.T) {
 func TestDeathDuringAHandoverThatPanics(t *testing.T) {
 	m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
 	twoRoutes(t, m, src, ops, old)
-	reg := old.reg
-	reg.Config = append(slices.Clone(reg.Config), ' ')
 	var succ *plugin
-	var once sync.Once
-	ops.mu.Lock()
-	ops.beforeDelete = func(string) {
-		once.Do(func() {
-			m.mu.Lock()
-			succ = m.plugins[old.name]
-			m.mu.Unlock()
-			m.markPluginDead(succ)
-			panic("injected panic in the handover")
-		})
-	}
-	ops.mu.Unlock()
 	func() {
 		defer func() {
 			if recover() == nil {
 				t.Fatal("the handover did not panic")
 			}
 		}()
-		_ = m.Register(context.Background(), reg)
+		_, _ = flushingWith(t, m, ops, old, func(p *plugin) {
+			succ = p
+			m.markPluginDead(p)
+			panic("injected panic in the handover")
+		})
 	}()
-	ops.mu.Lock()
-	ops.beforeDelete = nil
-	ops.mu.Unlock()
-	if !retired(succ) || !succ.dead || stateOf(m, succ) != genHolds {
-		t.Fatalf("after the panic: fenced %v, dead %v, state %d", retired(succ), succ.dead, stateOf(m, succ))
+	if got := succ.ops.generation(); got != genDeadRemoved {
+		t.Fatalf("after the panic: state %d", got)
+	}
+}
+
+type countCalls struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (c *countCalls) add() { c.mu.Lock(); c.n++; c.mu.Unlock() }
+func (c *countCalls) get() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}
+
+// failing makes every guest call of p fail, and counts them.
+func failing(t *testing.T, p *plugin) *countCalls {
+	t.Helper()
+	c := &countCalls{}
+	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) {
+		c.add()
+		return nil, errors.New("injected failure")
+	})
+	return c
+}
+
+// failPrepare makes the next n input preparations of p fail.
+func failPrepare(t *testing.T, p *plugin, n int) {
+	t.Helper()
+	installed := make(chan struct{})
+	if !p.worker.submitBarrier(func() {
+		real := p.worker.prepare
+		left := n
+		p.worker.prepare = func(b *v1.PluginEventBatch) (*v1.PluginEventBatch, error) {
+			if left > 0 {
+				left--
+				return nil, errors.New("injected input failure")
+			}
+			return real(b)
+		}
+		close(installed)
+	}) {
+		t.Fatal("could not install the failure")
+	}
+	<-installed
+}
+
+// Each way an input failure or a failed call reaches a generation, run on
+// its own worker while the predecessor is held inside a call: none writes
+// or removes the owner's state, and a failed call is a death, never a
+// restart. An input failure leaves the cleanup owed, and it runs once the
+// handover makes the generation the holder.
+func TestWindowFailuresThroughTheWorker(t *testing.T) {
+	ev3 := func(t *testing.T) bgp.RouteEvent { return vpnPath(t, "10.1.3.0/24", "fd00:2::4") }
+	ev4 := func(t *testing.T) bgp.RouteEvent { return vpnPath(t, "10.1.4.0/24", "fd00:2::5") }
+	cases := []struct {
+		name   string
+		inject func(t *testing.T, src *fakeSource, succ *plugin)
+		dies   bool
+	}{
+		{"a failed call, and a second one queued", func(t *testing.T, src *fakeSource, succ *plugin) {
+			calls := failing(t, succ)
+			src.emit(succ.name, ev3(t))
+			src.emit(succ.name, ev4(t))
+			drained(t, succ)
+			if calls.get() != 2 {
+				t.Fatalf("%d failing calls, want 2", calls.get())
+			}
+		}, true},
+		{"a failed input preparation", func(t *testing.T, src *fakeSource, succ *plugin) {
+			failPrepare(t, succ, 1)
+			src.emit(succ.name, ev3(t))
+			drained(t, succ)
+		}, false},
+		{"an incomplete input reported by the plugin", func(t *testing.T, src *fakeSource, succ *plugin) {
+			status, err := proto.Marshal(&v1.PluginEventStatus{Results: []*v1.PluginEventResult{{
+				Disposition: v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE,
+				Reason:      "injected",
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var once sync.Once
+			script(t, succ, func(_ *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+				out, err := call()
+				once.Do(func() { out, err = status, nil })
+				return out, err
+			})
+			src.emit(succ.name, ev3(t))
+			drained(t, succ)
+		}, false},
+		{"the retry of the fault cleanup before a later batch", func(t *testing.T, src *fakeSource, succ *plugin) {
+			failPrepare(t, succ, 1)
+			src.emit(succ.name, ev3(t))
+			// This batch's beforeBatch retries the cleanup (RetryPending).
+			src.emit(succ.name, ev4(t))
+			drained(t, succ)
+		}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+			r0, r1 := twoRoutes(t, m, src, ops, old)
+			src.setRib(r0, r1, ev3(t), ev4(t))
+			succ, release, done := replacingInTheWindow(t, m, src, old, r1)
+			ops.takeWrites()
+
+			c.inject(t, src, succ)
+			if d := deletes(ops.takeWrites()); len(d) != 0 {
+				t.Fatalf("removed while the predecessor may write: %v", d)
+			}
+			m.mu.Lock()
+			restarts := succ.restarts
+			m.mu.Unlock()
+			if restarts != 0 {
+				t.Fatalf("restarted %d times while taking over", restarts)
+			}
+			got, owed := succ.ops.generation(), succ.ops.owesInputCleanup()
+			if c.dies && got != genDiedTakingOver || !c.dies && (got != genTakingOver || !owed) {
+				t.Fatalf("while taking over: state %d, cleanup owed %v", got, owed)
+			}
+
+			release()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if c.dies {
+				if got := succ.ops.generation(); got != genDeadRemoved || ops.countV4() != 0 {
+					t.Fatalf("after the window: state %d, entries %v", got, sortedV4(ops))
+				}
+				return
+			}
+			if !slices.Contains(ops.takeWrites(), "delete v4 10.1.0.0/24") {
+				t.Fatal("the owed cleanup did not run once the generation held the owner")
+			}
+			if !m.WaitIdle(old.name, 10*time.Second) {
+				t.Fatal("the plugin did not settle")
+			}
+			if st, _ := m.StatsFor(old.name); st.Dead || st.CleanupPending {
+				t.Fatalf("after the window: %+v", st)
+			}
+		})
+	}
+}
+
+// A death during the handover driven from the generation's own worker: two
+// failing calls while the handover is inside its flush. The first is
+// recorded without a fence, the second moves nothing, and neither restarts
+// it; it dies as the holder once the handover ends.
+func TestDeathDuringTheHandoverThroughTheWorker(t *testing.T) {
+	m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+	twoRoutes(t, m, src, ops, old)
+	var during generationState
+	var fencedDuring bool
+	succ, err := flushingWith(t, m, ops, old, func(succ *plugin) {
+		calls := failing(t, succ)
+		src.emit(succ.name, vpnPath(t, "10.1.3.0/24", "fd00:2::4"))
+		src.emit(succ.name, vpnPath(t, "10.1.4.0/24", "fd00:2::5"))
+		waitFor(t, "two failing calls handled", func() bool { return calls.get() == 2 })
+		drained(t, succ)
+		during, fencedDuring = succ.ops.generation(), fenced(succ)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if during != genDiedHandingOver || fencedDuring {
+		t.Fatalf("during the handover: state %d, fenced %v", during, fencedDuring)
+	}
+	m.mu.Lock()
+	restarts := succ.restarts
+	m.mu.Unlock()
+	if restarts != 0 {
+		t.Fatalf("restarted %d times during the handover", restarts)
+	}
+	if got := succ.ops.generation(); got != genDeadRemoved || ops.countV4() != 0 {
+		t.Fatalf("after the handover: state %d, entries %v", got, sortedV4(ops))
 	}
 }
