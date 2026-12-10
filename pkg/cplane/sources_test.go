@@ -190,6 +190,36 @@ func TestSourcesReplacementInTheCallKeepsTheGroup(t *testing.T) {
 	}
 }
 
+// A sweep that runs while the delivery carrying a withdrawal is still in
+// the plugin removes nothing that withdrawal condemned: those are due once
+// the delivery returns, so a group the plugin replaces in the call stays.
+func TestSourcesSweepDuringTheCallRemovesNothing(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	script(t, p, func(batch *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+		if withdrawing(batch) {
+			// What the sweeper goroutine does when it runs during the call.
+			p.ops.sweepCondemned(false, false)
+			if !installed(ops, "10.1.9.0/24") || !installed(ops, "10.1.0.0/24") {
+				t.Errorf("a sweep during the call removed: %v", sortedV4(ops))
+			}
+			if err := putGroups(p.ops, vpnGroup("x", "vpn", "10.1.9.0/24", sourceOf(t, r1))); err != nil {
+				return nil, err
+			}
+		}
+		return call()
+	})
+	ops.takeWrites()
+	src.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	waitDelivered(t, m, "custom-behavior")
+	if !installed(ops, "10.1.9.0/24") || installed(ops, "10.1.0.0/24") {
+		t.Fatalf("entries after the delivery: %v", sortedV4(ops))
+	}
+	if writes := ops.takeWrites(); slices.Contains(writes, "delete v4 10.1.9.0/24") {
+		t.Fatalf("the replaced group blinked: %v", writes)
+	}
+}
+
 // fillQueue stalls the worker and fills its queue, so the next live event
 // is dropped.
 func fillQueue(t *testing.T, src *fakeSource, p *plugin, ev bgp.RouteEvent) func() {

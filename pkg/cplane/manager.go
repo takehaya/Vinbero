@@ -1324,7 +1324,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 			contexts.Contexts = append(contexts.Contexts, c.Name)
 		}
 		p.worker.contextBytes = proto.Size(contexts)
-		p.worker.afterBatch = func() { ops.sweepCondemned(false, false) }
+		p.worker.afterBatch = ops.sweepDelivered
 		p.worker.onDrop = func(batch *v1.PluginEventBatch) {
 			for _, ev := range batch.Events {
 				sources.dropped(ev.Sequence)

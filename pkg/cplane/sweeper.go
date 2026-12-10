@@ -84,10 +84,13 @@ func (p *PluginOps) sweepCondemned(all, retry bool) time.Duration {
 // the delivery, ahead of what it does after one.
 func sweepBeforeFail(p *PluginOps, fail func(error)) func(error) {
 	return func(err error) {
-		p.sweepCondemned(false, false)
+		p.sweepDelivered()
 		fail(err)
 	}
 }
+
+// sweepDelivered removes what the delivery that just returned condemned.
+func (p *PluginOps) sweepDelivered() { p.groups.sources.delivered(); p.sweepCondemned(false, false) }
 
 // removeUnshownSources runs when a replay is published: a group naming a
 // source the replay did not show in the group's context is removed,

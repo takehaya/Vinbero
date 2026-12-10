@@ -57,6 +57,8 @@ type sourceTracker struct {
 	// store holds.
 	named     map[uint64]map[string]string
 	condemned []condemnation
+	// handing is the delivery under way's events, whose condemnations are due once it returns.
+	handing []uint64
 	// gen numbers condemnations. A group is stamped with the number read
 	// before its sources were checked, so a group whose check came after a
 	// condemnation is not removed by it.
@@ -315,11 +317,21 @@ func (t *sourceTracker) dropped(seq uint64) {
 	}
 }
 
-// dueLocked makes the condemnations of event seq due. The caller holds t.mu.
-func (t *sourceTracker) dueLocked(seq uint64) bool {
+// delivered makes the handed events' condemnations due: their delivery returned.
+func (t *sourceTracker) delivered() {
+	if t != nil {
+		t.mu.Lock()
+		t.dueLocked(t.handing...)
+		t.handing = nil
+		t.mu.Unlock()
+	}
+}
+
+// dueLocked makes the condemnations of events seqs due. The caller holds t.mu.
+func (t *sourceTracker) dueLocked(seqs ...uint64) bool {
 	found := false
 	for i := range t.condemned {
-		if t.condemned[i].seq == seq {
+		if slices.Contains(seqs, t.condemned[i].seq) {
 			t.condemned[i].due = true
 			found = true
 		}
@@ -336,7 +348,7 @@ func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, 
 	h := t.handle(key)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.dueLocked(seq)
+	t.handing = append(t.handing, seq)
 	path := t.paths[h]
 	if path == nil {
 		if t.overflowed || len(contexts) == 0 || t.closed {
