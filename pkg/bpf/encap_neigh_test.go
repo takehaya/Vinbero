@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -758,8 +759,94 @@ func TestEncapNeighKeeperResubscribes(t *testing.T) {
 		t.Error("the ended subscription was not closed")
 	}
 	base = gets()
-	second.routes <- netlink.RouteUpdate{}
+	second.routes <- mainRouteChange()
 	waitFor("a re-resolution after an event on the new subscription", func() bool { return gets() > base })
+}
+
+// mainRouteChange is an IPv6 route change in the main table.
+func mainRouteChange() netlink.RouteUpdate {
+	return netlink.RouteUpdate{Route: netlink.Route{Family: unix.AF_INET6, Table: unix.RT_TABLE_MAIN}}
+}
+
+// Only a route change a resolution could see re-resolves the set: not an
+// IPv4 one, nor an IPv6 one in a table no ip rule names (a VRF's table,
+// where a Pod's routes go). A change in main does; after a rule change, a
+// change in a table the rules now name does; a failed read of the rules
+// counts as reaching. The rules are read only when a change needs them.
+// Unprivileged: the subscriptions and the rules are fakes.
+func TestEncapNeighKeeperReroutesOnlyForReachedTables(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	var mu sync.Mutex
+	ruleGets, ruleReads := 0, 0
+	named := map[int]struct{}{}
+	var readErr error
+	k.res.ruleGet = func(net.IP) ([]netlink.Route, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		ruleGets++
+		return nil, unix.ENETUNREACH
+	}
+	k.ruleTables = func() (map[int]struct{}, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		ruleReads++
+		return maps.Clone(named), readErr
+	}
+	locked := func(f func()) { mu.Lock(); defer mu.Unlock(); f() }
+	gets := func() (n int) { locked(func() { n = ruleGets }); return n }
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	sub := &routeSub{routes: make(chan netlink.RouteUpdate), nexthops: make(chan struct{}), done: make(chan struct{})}
+	neighs := &neighSub{updates: make(chan netlink.NeighUpdate), done: make(chan struct{})}
+	links := &linkSub{updates: make(chan netlink.LinkUpdate), done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go k.watch(ctx, sub, neighs, links)
+
+	resolvedAfter := func(what string, send func()) {
+		t.Helper()
+		base := gets()
+		send()
+		deadline := time.Now().Add(5 * time.Second)
+		for gets() == base {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the set was not resolved again", what)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	change := func(family, table int) func() {
+		return func() { sub.routes <- netlink.RouteUpdate{Route: netlink.Route{Family: family, Table: table}} }
+	}
+
+	base := gets()
+	change(unix.AF_INET, unix.RT_TABLE_MAIN)()
+	change(unix.AF_INET6, 100)()
+	time.Sleep(3 * encapNeighDebounce)
+	if got := gets(); got != base {
+		t.Fatalf("an IPv4 change and an IPv6 change in a table no rule names resolved the set again (%d lookups)", got-base)
+	}
+	resolvedAfter("IPv6 change in main", change(unix.AF_INET6, unix.RT_TABLE_MAIN))
+
+	locked(func() { named[100] = struct{}{} })
+	resolvedAfter("rule change", func() { sub.nexthops <- struct{}{} })
+	resolvedAfter("IPv6 change in a table a rule now names", change(unix.AF_INET6, 100))
+
+	locked(func() { readErr = errors.New("rule dump failed") })
+	resolvedAfter("rule change", func() { sub.nexthops <- struct{}{} })
+	resolvedAfter("IPv6 change after a failed read of the rules", change(unix.AF_INET6, 300))
+
+	locked(func() {
+		// Once for the first change outside local, main and default, and
+		// once after each rule change: never for an IPv4 or a main change.
+		if ruleReads != 3 {
+			t.Errorf("the rules were read %d times, want 3", ruleReads)
+		}
+	})
 }
 
 // Pruning is conservative. A walk that failed part-way removes nothing; a
