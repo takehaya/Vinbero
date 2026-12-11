@@ -1798,10 +1798,10 @@ func (m *Manager) snapshot(p *plugin) {
 		return
 	}
 	if p.snapshotting {
-		// One is already running. Ask for another afterwards rather than
-		// starting a second alongside it.
-		m.mu.Unlock()
+		// One is already running. Ask for another afterwards while holding
+		// m.mu so the finishing snapshot's repaySnapshotDebt cannot miss it.
 		p.worker.owe()
+		m.mu.Unlock()
 		return
 	}
 	p.snapshotting = true
@@ -2133,6 +2133,9 @@ func (m *Manager) sweepSources(p *plugin) time.Duration {
 		m.repaySnapshotDebt(p)
 	}
 	next := p.ops.sweepCondemned(false, false)
+	m.mu.Lock()
+	m.repayInputRecoveryLocked(p)
+	m.mu.Unlock()
 	if wait := p.ops.expireRestored(); wait > 0 && (next == 0 || wait < next) {
 		next = wait
 	}

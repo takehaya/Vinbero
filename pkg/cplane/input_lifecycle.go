@@ -141,7 +141,7 @@ func (p *PluginOps) failInputAs(reason string, strict bool) error {
 	p.inputReplaying = false
 	p.latestComposition = nil
 	p.inputFault = reason
-	p.inputRecoveryReplay = false
+	p.inputRecoveryReplay = !strict
 	p.inputCleanupPending = true
 	p.inputEpoch++
 	p.open = map[uint64]*applyTxn{}
@@ -224,12 +224,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 	p.compositionValid = false
 	// An incomplete input cannot keep forwarding stale traffic while withdrawal
 	// retries. Keep advertising failures and their leases visible independently.
-	errs = append(errs, p.pruneHeadendsExceptLocked(strict)...)
-	if len(errs) == 0 && p.localSIDs != nil && p.releasesSIDs(strict) {
-		if err := p.localSIDs.ReleaseOwner(p.owner); err != nil {
-			errs = append(errs, err)
-		}
-	}
+	strict, errs = p.pruneAndReleaseSIDsLocked(strict, errs)
 	err := errors.Join(errs...)
 	p.mu.Lock()
 	// A strict loss that arrived while a sparing cleanup ran is still
@@ -246,6 +241,32 @@ func (p *PluginOps) cleanupInputLocked() error {
 	}
 	p.groups.sources.noteCleanup(time.Now(), owed)
 	return err
+}
+
+// pruneAndReleaseSIDsLocked removes headends and releases local SIDs once
+// headend removal succeeds. If a sparing cleanup is promoted to strict while
+// pruning or while waiting on LocalSIDSet.opMu, ReleaseOwnerIf aborts without
+// removing SIDs and this immediately runs the strict headend prune before
+// releasing local SIDs. The caller holds applyMu.
+func (p *PluginOps) pruneAndReleaseSIDsLocked(strict bool, errs []error) (bool, []error) {
+	errs = append(errs, p.pruneHeadendsExceptLocked(strict)...)
+	if len(errs) == 0 && p.localSIDs != nil {
+		if err := p.localSIDs.ReleaseOwnerIf(p.owner, func() bool { return p.releasesSIDs(strict) }); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if strict || p.releasesSIDs(false) {
+		return strict, errs
+	}
+	// Promoted to strict while sparing cleanup ran or waited on LocalSIDSet.opMu:
+	// remove all remaining sourced headends first, then release local SIDs.
+	errs = append(errs, p.pruneHeadendsExceptLocked(true)...)
+	if len(errs) == 0 && p.localSIDs != nil {
+		if err := p.localSIDs.ReleaseOwner(p.owner); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return true, errs
 }
 
 // errStrictCleanupOwed is why a successful sparing cleanup leaves the

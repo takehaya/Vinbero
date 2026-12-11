@@ -1367,7 +1367,10 @@ func (p *PluginOps) BeginInstance() {
 	p.published = false
 	if p.strictInputs {
 		p.latestComposition = nil
-		p.inputRecoveryReplay = false
+		if !p.inputCleanupPending {
+			p.inputRecoveryReplay = false
+			p.inputFault = ""
+		}
 		p.desiredRevision = 0
 		p.appliedRevision = 0
 		p.outputFailure = ""
@@ -1375,7 +1378,6 @@ func (p *PluginOps) BeginInstance() {
 		p.inputEpoch++
 		p.inputReady = false
 		p.inputReplaying = true
-		p.inputFault = ""
 		p.startGroupEpochLocked()
 	}
 }

@@ -461,7 +461,7 @@ func (t *sourceTracker) lostLocked(h uint64, path *sourcePath) bool {
 	now := time.Now()
 	t.gen++
 	path.lossGen = t.gen
-	if path.lossAt.IsZero() {
+	if path.lossAt.IsZero() || !now.Before(path.lossAt.Add(t.stale)) {
 		path.lossAt = now
 	}
 	return t.affectLocked(maps.Keys(t.named[h]), now)
@@ -486,7 +486,7 @@ func (t *sourceTracker) affectAll() {
 		now := time.Now()
 		t.gen++
 		t.trapGen = t.gen
-		if t.trapAt.IsZero() {
+		if t.trapAt.IsZero() || !now.Before(t.trapAt.Add(t.stale)) {
 			t.trapAt = now
 		}
 		affected = t.affectLocked(maps.Keys(keys), now)

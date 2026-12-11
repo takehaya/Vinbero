@@ -620,6 +620,8 @@ func TestHoldDropIsTheLiveDrop(t *testing.T) {
 		t.Run(loss.String()+"/drain_report_drop", func(t *testing.T) {
 			m, _, ops, p, _ := lossSources(t, loss)
 			setStale(p, time.Minute)
+			_, releaseReplay := stallReplay(t, p)
+			defer releaseReplay()
 			changed := vpnPath(t, "10.1.1.0/24", "fd00:2::99")
 			batch := m.routeBatch(changed)
 			r := batch.Events[0].Route
@@ -764,6 +766,67 @@ func TestStrictLossDuringASparingCleanup(t *testing.T) {
 		t.Fatalf("local SIDs held when the sourced group was removed: %d, want 1", held)
 	}
 	waitFor(t, "the local SID's release", func() bool { return p.ops.localSIDs.LiveCount(p.ops.owner) == 0 })
+}
+
+// When a sparing cleanup has finished pruning sourceless headends and is
+// waiting on LocalSIDSet.opMu, a concurrent strict promotion stops
+// ReleaseOwnerIf before any local SID is removed and removes all sourced
+// headends first.
+func TestStrictEscalationWhileWaitingForSIDLock(t *testing.T) {
+	_, src, ops, p, r0 := lossSources(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP)
+	putLocalSID(t, p.ops)
+	// Hold LocalSIDSet.opMu so the sparing cleanup blocks at ReleaseOwnerIf
+	// after deleting the sourceless headend.
+	p.ops.localSIDs.opMu.Lock()
+	opMuHeld := true
+	defer func() {
+		if opMuHeld {
+			p.ops.localSIDs.opMu.Unlock()
+		}
+	}()
+	sourcelessDeleted := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	var deleted []string
+	sidsAtSourced := -1
+	ops.mu.Lock()
+	ops.beforeDelete = func(prefix string) {
+		mu.Lock()
+		deleted = append(deleted, prefix)
+		if prefix == "10.1.0.0/24" && sidsAtSourced < 0 {
+			sidsAtSourced = p.ops.localSIDs.LiveCount(p.ops.owner)
+		}
+		mu.Unlock()
+		if prefix == "10.1.8.0/24" {
+			once.Do(func() { close(sourcelessDeleted) })
+		}
+	}
+	ops.mu.Unlock()
+	p.ops.noteInputLoss()
+	src.emit("custom-behavior", r0)
+	select {
+	case <-sourcelessDeleted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sparing cleanup did not prune the sourceless headend")
+	}
+	// Promote to strict while LocalSIDSet.opMu is still held, then release it.
+	p.ops.noteStrictInputLoss()
+	opMuHeld = false
+	p.ops.localSIDs.opMu.Unlock()
+	waitFor(t, "strict cleanup removes sourced headend", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Contains(deleted, "10.1.0.0/24")
+	})
+	mu.Lock()
+	held := sidsAtSourced
+	mu.Unlock()
+	if held != 1 {
+		t.Fatalf("local SIDs held when the sourced group was removed after opMu wait: %d, want 1", held)
+	}
+	waitFor(t, "local SID released after sourced headends", func() bool {
+		return p.ops.localSIDs.LiveCount(p.ops.owner) == 0
+	})
 }
 
 // putLocalSID gives the plugin one local SID, as its own declaration would.
@@ -1344,10 +1407,11 @@ func TestFailedTrapSparingCleanupRestartsAndRetries(t *testing.T) {
 		}
 		return call()
 	})
+	beforeSnapshots, _ := m.StatsFor("custom-behavior")
 	src.emit("custom-behavior", vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
-	waitFor(t, "trap restart with pending cleanup", func() bool {
+	waitFor(t, "trap restart finishes initial replay while cleanup is still pending", func() bool {
 		st, _ := m.StatsFor("custom-behavior")
-		return st.Restarts >= 1 && st.CleanupPending
+		return st.Restarts >= 1 && st.Snapshots > beforeSnapshots.Snapshots && p.worker.caughtUp() && st.CleanupPending && !st.InputReady
 	})
 	st, _ := m.StatsFor("custom-behavior")
 	if st.Dead {
@@ -1359,6 +1423,10 @@ func TestFailedTrapSparingCleanupRestartsAndRetries(t *testing.T) {
 	clearDeleteFailure(ops)
 	dueCleanupNow(p)
 	waitFor(t, "sweeper retries sourceless cleanup after trap", func() bool { return !installed(ops, "10.1.8.0/24") })
+	waitFor(t, "recovery replay restores InputReady promptly after sweeper cleanup", func() bool {
+		st, _ := m.StatsFor("custom-behavior")
+		return st.DeliveryIdle && st.InputReady && !st.CleanupPending
+	})
 	if !installed(ops, "10.1.0.0/24") {
 		t.Fatalf("sourced group was lost during retry: %v", v4(ops))
 	}
@@ -1587,4 +1655,86 @@ func TestReregistrationWhileAPathIsStillLostFlushes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A second drop or trap that happens more than T_stale after an earlier
+// recovered loss/trap records a fresh timestamp, so a group checked just
+// before the second event and indexed late is kept for T_stale under KEEP
+// rather than expiring immediately from the old timestamp.
+func TestSecondLossAfterTStaleUsesFreshTimestamp(t *testing.T) {
+	newTracker := func(t *testing.T) *sourceTracker {
+		t.Helper()
+		pol, err := parseInputPolicy(customInputPolicy(1, 0), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := newSourceTracker(pol, zap.NewNop())
+		tr.stale = 200 * time.Millisecond
+		return tr
+	}
+	t.Run("drop", func(t *testing.T) {
+		tr := newTracker(t)
+		r0 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+		r1 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::2"))
+		r2 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::3"))
+		key, ok := inputSDKRoute(r0).BGPKey()
+		if !ok {
+			t.Fatal("missing BGPKey")
+		}
+		h := tr.handle(key)
+		tr.hand(key, 1, []string{"vpn"}, "vpn", routeDigest(r0))
+		// First drop, pinned to an expired timestamp > T_stale ago, then recovered.
+		tr.see(r1, 2)
+		tr.dropped(r1, 2)
+		tr.mu.Lock()
+		tr.paths[h].lossAt = time.Now().Add(-time.Second)
+		tr.mu.Unlock()
+		tr.beginReplay(3)
+		tr.hand(key, 4, []string{"vpn"}, "vpn", routeDigest(r1))
+		// Group checked after recovery, before the second drop.
+		ok, gen := tr.declarable(&v1.PluginGroupReplace{
+			Key: "10.1.0.0/24", Context: "vpn", Sources: []uint64{h},
+			Headends: []*v1.PluginHeadendEntry{{}},
+		})
+		if !ok {
+			t.Fatal("path should be live after recovery")
+		}
+		// Second drop, then recovered before late indexing.
+		tr.see(r2, 5)
+		tr.dropped(r2, 5)
+		tr.beginReplay(6)
+		tr.hand(key, 7, []string{"vpn"}, "vpn", routeDigest(r2))
+		tr.name("10.1.0.0/24", &outputGroup{context: "vpn", sources: []uint64{h}, gen: gen}, true)
+		if due, _ := tr.takeDue(time.Now(), false); len(due) != 0 {
+			t.Fatalf("late-indexed group expired immediately from stale first lossAt: %+v", due)
+		}
+	})
+	t.Run("trap", func(t *testing.T) {
+		tr := newTracker(t)
+		r0 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+		key, ok := inputSDKRoute(r0).BGPKey()
+		if !ok {
+			t.Fatal("missing BGPKey")
+		}
+		h := tr.handle(key)
+		tr.hand(key, 1, []string{"vpn"}, "vpn", routeDigest(r0))
+		// First trap, pinned > T_stale ago.
+		tr.affectAll()
+		tr.mu.Lock()
+		tr.trapAt = time.Now().Add(-time.Second)
+		tr.mu.Unlock()
+		ok, gen := tr.declarable(&v1.PluginGroupReplace{
+			Key: "10.1.0.0/24", Context: "vpn", Sources: []uint64{h},
+			Headends: []*v1.PluginHeadendEntry{{}},
+		})
+		if !ok {
+			t.Fatal("path should be live")
+		}
+		// Second trap, then late indexing.
+		tr.affectAll()
+		tr.name("10.1.0.0/24", &outputGroup{context: "vpn", sources: []uint64{h}, gen: gen}, true)
+		if due, _ := tr.takeDue(time.Now(), false); len(due) != 0 {
+			t.Fatalf("late-indexed group expired immediately from stale first trapAt: %+v", due)
+		}
+	})
 }

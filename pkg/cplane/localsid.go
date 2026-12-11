@@ -620,8 +620,19 @@ func (l *LocalSIDSet) releaseSweptAddress(prefix string, heldAddrs map[netip.Add
 // ReleaseOwner removes every local SID an owner holds. It is what
 // unregistering runs.
 func (l *LocalSIDSet) ReleaseOwner(owner bpf.OwnerTag) error {
+	return l.ReleaseOwnerIf(owner, nil)
+}
+
+// ReleaseOwnerIf removes every local SID an owner holds while allow (when
+// non-nil) continues to return true, checked after acquiring opMu and before
+// each SID removal so concurrent strict input-loss escalation can stop a
+// sparing release before any local SID is removed ahead of sourced headends.
+func (l *LocalSIDSet) ReleaseOwnerIf(owner bpf.OwnerTag, allow func() bool) error {
 	l.opMu.Lock()
 	defer l.opMu.Unlock()
+	if allow != nil && !allow() {
+		return nil
+	}
 	if l.inventory != nil {
 		if err := l.sweepLeftovers(owner); err != nil {
 			return err
@@ -638,6 +649,9 @@ func (l *LocalSIDSet) ReleaseOwner(owner bpf.OwnerTag) error {
 
 	var firstErr error
 	for _, name := range names {
+		if allow != nil && !allow() {
+			break
+		}
 		l.mu.Lock()
 		got, ok := current[name]
 		l.mu.Unlock()
