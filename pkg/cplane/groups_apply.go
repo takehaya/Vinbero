@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/headend"
@@ -139,6 +140,9 @@ func checkGroup(g *v1.PluginGroupReplace) error {
 	if g.Key == "" {
 		return errors.New("group key required: the empty key is the composition's")
 	}
+	if strings.HasPrefix(g.Key, "\x00") {
+		return errors.New("group key starting with NUL: those are the host's")
+	}
 	if len(g.Key) > maxGroupKeyBytes {
 		return fmt.Errorf("group key of %d bytes, limit %d", len(g.Key), maxGroupKeyBytes)
 	}
@@ -215,9 +219,11 @@ func (p *PluginOps) applyPendingGroups() error {
 	if sweep {
 		declared = maps.Clone(p.groupEpochKeys)
 	}
+	sweepRestored := sweep && p.restoredSweepDueLocked(epoch)
 	p.mu.Unlock()
 
-	failed, sweepErr := p.applyGroupsLocked(decl, sweep, declared)
+	p.markGroupsLocked(decl)
+	failed, sweepErr := p.applyGroupsLocked(decl, sweep, sweepRestored, declared)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -271,7 +277,7 @@ func (p *PluginOps) groupsLiveLocked() bool {
 // they are applied again in components -- groups that hand entries to each
 // other stay together -- so one refused group (another owner's key, the
 // quota) does not hold back the others.
-func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sweep bool, declared map[string]bool) (map[string]error, error) {
+func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sweep, sweepRestored bool, declared map[string]bool) (map[string]error, error) {
 	failed := map[string]error{}
 	items := make([]groupDeclared, 0, len(decl))
 	// Read before the sources are checked: a condemnation after it
@@ -293,6 +299,11 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 	}
 	if sweep {
 		for _, key := range p.groups.keyed() {
+			if isRestoredKey(key) && !sweepRestored {
+				// Kept until a replay begun after the restart's decision
+				// (groups_restored.go).
+				continue
+			}
 			if _, named := decl[key]; !named && !declared[key] {
 				items = append(items, groupDeclared{key: key, removal: true})
 			}

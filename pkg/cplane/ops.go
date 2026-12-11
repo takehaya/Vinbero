@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
@@ -59,6 +60,17 @@ type PluginOps struct {
 	// groups is what the plugin's composition and GROUPS declarations
 	// applied. It is read and changed under applyMu.
 	groups groupStore
+	// markGroups records in the store that the plugin declares keyed
+	// groups (Store.MarkGroups); nil without a store. groupsMarked: it did.
+	// Guarded by applyMu.
+	markGroups   func() error
+	groupsMarked bool
+	// restoredState is when the restored groups go (groups_restored.go).
+	// Guarded by mu.
+	restoredState restoredState
+	// restoredHoldOverride replaces restoredHoldAfterDecision in tests.
+	// Guarded by applyMu.
+	restoredHoldOverride time.Duration
 	// groupDecl is the GROUPS declarations not applied yet, by key, and
 	// groupEntries and groupBytes what they hold. groupEpoch is whether a
 	// replay began whose undeclared keyed groups have not been removed yet,

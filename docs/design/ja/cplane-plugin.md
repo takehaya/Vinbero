@@ -354,7 +354,9 @@ entry を書き直します。成功したら記録を作り直します。
 
 - 記録が無いとき。daemon の起動直後 (pinned map を引き継いだ再起動を含む)
   と、plugin の instance の開始 (登録、upgrade、trap からの再起動、restore)
-  の後の最初の宣言です。
+  の後の最初の宣言です。ただし、restore で headend を復元した group にした
+  plugin では、map にある entry をそのまま記録にします
+  ([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。
 - その family の最後の全量 apply から 30 秒以上たったとき。
 - 直前の apply が map を変え始めた後で失敗したとき。
 
@@ -577,6 +579,38 @@ group を消します。
 `max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が
 始まるまで有効な source はありません。composition の headend、source を挙げ
 ない group、local SID、広告は、この節の対象外です。
+
+### daemon の再起動と復元した group
+
+input policy を持つ plugin を restore するとき、host は replay の前に owner
+の出力をすべて消していました。前回の run で key を持つ group を宣言した plugin
+では、headend を消さずに引き取ります。
+
+- 対象は、input policy を持ち、前回の run で key を持つ group を宣言したという
+  記録 (store の名前ごとの印) がある plugin です。同じ名前の plugin がこの daemon
+  で動いていない登録に限ります。daemon の起動時の restore と、restore できなかった
+  plugin を operator が登録し直す場合です。印が無いとき (印を書く前の build から
+  の upgrade) と、印を読めないときは、これまでどおり消します。
+- 復元では、owner の headend の entry のうち、新しい登録の scope に入るものを、
+  出力 1 つごとに 1 つの group にします。この group は source を持ちません。scope
+  の外の entry はすぐに消します。広告、service entry、local SID は、これまでどおり
+  消します。
+- plugin が宣言した group が復元した group の出力を挙げると、その
+  出力を引き取ります。entry が同じなら map には書きません。
+- 復元した group は、graceful restart の同期が決まるまで残します。graceful
+  restart が無効なら、起動した時点で決まったものとします。決まった後に始まった
+  replay の最初の完全な宣言で、引き取られなかった group を消します。replay が
+  どうなっても、決まってから 5 秒たてば残りを消します。
+
+operator から見える制限は次の 3 つです。
+
+- 決まった後の上限は 5 秒で固定で、設定では変えられません。replay が 5 秒の
+  うちに宣言し直さなかった出力は、いったん消え、宣言された時点で書き直されます。
+- 復元した group がある間に入力を失うと (queue があふれた場合を含みます)、
+  ほかの出力と一緒に復元した group も消えます。replay で宣言し直すまで戻りません。
+- 引き取るのは、同じ名前の plugin が動いていない登録だけです。復元した group を
+  持つ plugin を動いている間に登録し直すと、owner の出力をすべて消し、新しい登録の
+  replay で作り直します。
 
 ## ABI
 
@@ -1314,6 +1348,8 @@ capability が何であれ観測と log だけをする plugin として起動�
   input policy は登録中に変えられないので、同じ名前の登録は必ずこの flush を行います。
   再試行の状態は memory にだけ持ち、保存しません。
   削除の途中で daemon が止まっても、次の起動で登録を restore し、その登録が replay の前に owner を flush します。
+  ただし、前回の run で group を宣言した plugin は、残った headend を復元した group として引き取ります。
+  詳しくは [daemon の再起動と復元した group](#daemon-の再起動と復元した-group) を見てください。
 - 登録の更新では、新しい instance が旧 instance より先に current になります。
   新しい instance が owner の状態を書いたり消したりできるのは、旧 instance を止めて状態の引継ぎ (または権限外の撤去) を終えてからです。
   引継ぎの前に新しい instance が止まると、host は input policy の有無にかかわらず、その場で宣言を受け付けなくします。
