@@ -406,3 +406,49 @@ func (l *LocalSIDSet) PruneExcept(owner bpf.OwnerTag, keep []LocalSID) (ApplyRes
 	}
 	return res, nil
 }
+
+// HasUnadopted reports whether owner still holds any local SID loaded from the
+// persistent inventory that this daemon run has not adopted or replaced.
+func (l *LocalSIDSet) HasUnadopted(owner bpf.OwnerTag) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, got := range l.live[owner] {
+		if got.fromInventory {
+			return true
+		}
+	}
+	return false
+}
+
+// ReleaseUnadopted removes every local SID under owner that came from an
+// earlier daemon run's inventory and was never adopted or replaced in this
+// run. Adopted or newly declared SIDs under owner stay untouched.
+func (l *LocalSIDSet) ReleaseUnadopted(owner bpf.OwnerTag) error {
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
+	l.mu.Lock()
+	var stale []AllocatedSID
+	for _, got := range l.live[owner] {
+		if got.fromInventory {
+			stale = append(stale, got)
+		}
+	}
+	l.mu.Unlock()
+	if len(stale) == 0 {
+		return nil
+	}
+	sort.Slice(stale, func(i, j int) bool { return stale[i].Name < stale[j].Name })
+	remove := l.remove
+	if l.inventory != nil {
+		remove = l.removePersistent
+	}
+	for _, got := range stale {
+		if err := remove(owner, got); err != nil {
+			return err
+		}
+		l.mu.Lock()
+		delete(l.live[owner], got.Name)
+		l.mu.Unlock()
+	}
+	return nil
+}

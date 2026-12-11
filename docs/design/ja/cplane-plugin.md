@@ -689,25 +689,30 @@ input policy を持つ plugin を restore するとき、host は replay の前�
   plugin を operator が登録し直す場合です。印が無いとき (印を書く前の build から
   の upgrade) と、印を読めないときは、これまでどおり消します。
 - 復元では、owner の headend の entry のうち、新しい登録の scope に入るものを、
-  出力 1 つごとに 1 つの group にします。この group は source を持ちません。scope
-  の外の entry はすぐに消します。広告、service entry、local SID は、これまでどおり
-  消します。
+  出力 1 つごとに 1 つの group にします。この group は source を持ちません。永続
+  inventory に残っている local SID も、新しい登録の scope に入るものは消さずに
+  残し、plugin が同じ内容で宣言し直したときにその場で引き継ぎます (`adoptPinned`)。
+  scope の外の headend と local SID はすぐに消します。広告と service entry は、
+  これまでどおり消します。
 - plugin が宣言した group が復元した group の出力を挙げると、その
   出力を引き取ります。entry が同じなら map には書きません。
-- 復元した group は、graceful restart の同期が決まるまで残します。graceful
-  restart が無効なら、起動した時点で決まったものとします。決まった後に始まった
-  replay の最初の完全な宣言で、引き取られなかった group を消します。replay が
-  どうなっても、決まってから 5 秒たてば残りを消します。
+- 復元した group と未引き継ぎの local SID は、graceful restart の同期が決まるまで
+  残します。graceful restart が無効なら、起動した時点で決まったものとします。
+  決まった後に始まった replay の最初の完全な宣言で、引き取られなかった group を
+  消します。replay がどうなっても、決まってから 5 秒たてば残りの復元 group と
+  未引き継ぎの local SID を消します。
 
 operator から見える制限は次の 3 つです。
 
 - 決まった後の上限は 5 秒で固定で、設定では変えられません。replay が 5 秒の
-  うちに宣言し直さなかった出力は、いったん消え、宣言された時点で書き直されます。
-- 復元した group がある間に入力を失うと (queue があふれた場合を含みます)、
-  ほかの出力と一緒に復元した group も消えます。replay で宣言し直すまで戻りません。
-- 引き取るのは、同じ名前の plugin が動いていない登録だけです。復元した group を
-  持つ plugin を動いている間に登録し直すと、owner の出力をすべて消し、新しい登録の
-  replay で作り直します。
+  うちに宣言し直さなかった出力 (未引き継ぎの local SID を含みます) は、いったん
+  消え、宣言された時点で書き直されます。
+- 復元した group や未引き継ぎの local SID がある間に入力を失うと (queue があふれた
+  場合を含みます)、復元した group と未引き継ぎの local SID はほかの出力と一緒に
+  消えます。replay で宣言し直すまで戻りません。
+- 引き取るのは、同じ名前の plugin が動いていない登録だけです。復元した group や
+  未引き継ぎの local SID を持つ plugin を動いている間に登録し直すと、owner の出力を
+  すべて消し、新しい登録の replay で作り直します。
 
 ## ABI
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/native"
+	"github.com/takehaya/vinbero/pkg/locator"
 )
 
 // restartRig is one plugin across two runs of the daemon: the maps (the
@@ -498,5 +500,201 @@ func TestFailedBoundRemovalIsRetried(t *testing.T) {
 	}
 	if keys := p.ops.restoredKeys(); len(keys) != 0 {
 		t.Fatalf("restored groups after the retried removal: %q", keys)
+	}
+}
+
+const customGroupsSIDConfig = `{"schema_version":1,"routing":{"headend_source":"fd00:feed::1","headend_groups":true,"locator":"main","slot":32,"decap_vrf":"blue"}}`
+
+type sidRestartRig struct {
+	*restartRig
+	pinned *pinnedFakeSIDOps
+	grants *fakeGrantOps
+}
+
+func newSIDRestartRig(t *testing.T, config string, stale uint32) *sidRestartRig {
+	t.Helper()
+	r := newRestartRig(t, config, stale)
+	r.reg.Scope.VRFs = []string{"blue"}
+	return &sidRestartRig{restartRig: r, pinned: newPinnedFakeSIDOps()}
+}
+
+func (r *sidRestartRig) newLocators(t *testing.T) *locator.Manager {
+	t.Helper()
+	lm := locator.NewManager()
+	if err := lm.Add(&locator.Locator{
+		Name: "main", Prefix: netip.MustParsePrefix("fc00:1::/48"),
+		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xff,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return lm
+}
+
+func (r *sidRestartRig) manager(t *testing.T, await bool) *Manager {
+	t.Helper()
+	r.grants = newFakeGrantOps()
+	lm := r.newLocators(t)
+	m, err := NewManager(ManagerConfig{
+		AllowNative: true, Source: r.src, Claims: newFakeClaims(), Headend: r.ops,
+		EncapSource: testEncapSource, Locators: lm, LocatorInfo: lm, VRFBindings: testBindings(),
+		SIDFunctions: r.pinned, EndtVRFGrants: r.grants,
+		ResolveVRF: func(name string) (DecapVRF, error) {
+			if name == "blue" {
+				return DecapVRF{Ifindex: 7, ID: 2, Saved: true}, nil
+			}
+			return DecapVRF{}, errors.New("unknown vrf")
+		},
+		Store: r.store, AwaitRestartDecision: await,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close(context.Background()) })
+	return m
+}
+
+func (r *sidRestartRig) firstRun(t *testing.T) *Manager {
+	t.Helper()
+	m := r.manager(t, false)
+	if err := m.Register(context.Background(), r.reg); err != nil {
+		t.Fatal(err)
+	}
+	p := current(m)
+	twoRoutes(t, m, r.src, r.ops, p)
+	return m
+}
+
+func (r *sidRestartRig) takeSIDOps() []string {
+	r.pinned.mu.Lock()
+	defer r.pinned.mu.Unlock()
+	out := slices.Clone(r.pinned.ops)
+	r.pinned.ops = nil
+	return out
+}
+
+func (r *sidRestartRig) restart(t *testing.T, m *Manager, await bool) (*Manager, *plugin) {
+	t.Helper()
+	m.Close(context.Background())
+	r.ops.takeWrites()
+	r.takeSIDOps()
+	next := r.manager(t, await)
+	if err := next.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if p := current(next); r.stale > 0 && p != nil {
+		p.ops.applyMu.Lock()
+		p.ops.restoredHoldOverride = r.stale
+		p.ops.applyMu.Unlock()
+		p.input.sweeper.wake()
+	}
+	waitDelivered(t, next, "custom-behavior")
+	return next, current(next)
+}
+
+// A group-declaring input-policy plugin keeps its in-scope local SID across a
+// daemon restart and adopts the pinned dispatch entry in place via adoptPinned,
+// with zero DeleteSidFunction calls, the same SID address, and a restored
+// DecapVRF grant in the new daemon's grant map.
+func TestRestoreAdoptsLocalSIDsUnderInputPolicy(t *testing.T) {
+	r := newSIDRestartRig(t, customGroupsSIDConfig, 30)
+	m1 := r.firstRun(t)
+	owner := current(m1).ops.owner
+	before := m1.localSIDs.LiveSIDs(owner)
+	if len(before) != 1 {
+		t.Fatalf("expected 1 local SID before restart, got %+v", before)
+	}
+	beforeSID, _, ok := m1.localSIDs.DecapSID(owner, "blue")
+	if !ok || !beforeSID.IsValid() {
+		t.Fatal("DecapSID before restart is invalid")
+	}
+
+	m2, p2 := r.restart(t, m1, true)
+	if sidOps := r.takeSIDOps(); len(sidOps) != 0 {
+		t.Fatalf("restart modified pinned local SIDs instead of adopting them: %v", sidOps)
+	}
+	if p2.ops.hasUnadoptedSIDs() {
+		t.Fatal("local SID still marked unadopted after redeclaration")
+	}
+	afterSID, _, ok := m2.localSIDs.DecapSID(owner, "blue")
+	if !ok || afterSID != beforeSID {
+		t.Fatalf("adopted SID = %v (ok=%v), want %v", afterSID, ok, beforeSID)
+	}
+	r.grants.mu.Lock()
+	grantCount := len(r.grants.grants)
+	r.grants.mu.Unlock()
+	if grantCount != 1 {
+		t.Fatalf("DecapVRF grants after adoption = %d, want 1", grantCount)
+	}
+}
+
+// Narrowing a plugin's endpoint slot scope before restart removes the now
+// out-of-scope local SID during adoptRestored while keeping in-scope headends.
+func TestRestoreRemovesOutOfScopeLocalSIDsUnderInputPolicy(t *testing.T) {
+	r := newSIDRestartRig(t, customGroupsSIDConfig, 30)
+	m1 := r.firstRun(t)
+	narrowed := current(m1).reg
+	m1.Close(context.Background())
+
+	narrowed.Scope.EndpointSlots = []uint32{33}
+	narrowed.Config = []byte(customGroupsConfig)
+	if err := r.store.Save(narrowed); err != nil {
+		t.Fatal(err)
+	}
+	r.takeSIDOps()
+
+	m2 := r.manager(t, true)
+	if err := m2.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, m2, "custom-behavior")
+	if sidOps := r.takeSIDOps(); len(sidOps) != 1 {
+		t.Fatalf("expected 1 out-of-scope local SID deletion at restore, got %v", sidOps)
+	}
+	if !installed(r.ops, "10.1.9.0/24") {
+		t.Fatal("in-scope restored headend was removed when pruning out-of-scope local SID")
+	}
+}
+
+// If a restarted group-declaring plugin stops declaring its local SID, the
+// unadopted SID stays until RestartDecided and is released at the decision bound.
+func TestUnadoptedRestoredLocalSIDExpiresAtDecisionBound(t *testing.T) {
+	r := newSIDRestartRig(t, customGroupsSIDConfig, 1)
+	m1 := r.firstRun(t)
+	noSIDReg := current(m1).reg
+	m1.Close(context.Background())
+
+	// Next run keeps the same scope (so adoptRestored keeps the SID) but
+	// removes locator/slot from config so the plugin never calls ApplyLocalSIDs.
+	noSIDReg.Config = []byte(customGroupsConfig)
+	if err := r.store.Save(noSIDReg); err != nil {
+		t.Fatal(err)
+	}
+	r.takeSIDOps()
+
+	m2 := r.manager(t, true)
+	if err := m2.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p2 := current(m2)
+	p2.ops.applyMu.Lock()
+	p2.ops.restoredHoldOverride = time.Second
+	p2.ops.applyMu.Unlock()
+	p2.input.sweeper.wake()
+	waitDelivered(t, m2, "custom-behavior")
+
+	if !p2.ops.hasUnadoptedSIDs() {
+		t.Fatal("expected unadopted local SID to remain before RestartDecided")
+	}
+	decided := time.Now()
+	m2.RestartDecided()
+	waitFor(t, "unadopted local SID to expire at decision bound", func() bool {
+		return !p2.ops.hasUnadoptedSIDs()
+	})
+	if since := time.Since(decided); since < time.Second || since > 4*time.Second {
+		t.Fatalf("unadopted local SID expired after %v, want ~1s bound", since)
+	}
+	if sidOps := r.takeSIDOps(); len(sidOps) != 1 {
+		t.Fatalf("expected 1 DeleteSidFunction call at expiry, got %v", sidOps)
 	}
 }
