@@ -1,0 +1,366 @@
+package cplane
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cplane/native"
+)
+
+// restartRig is one plugin across two runs of the daemon: the maps (the
+// fake headend ops), the rib and the store outlive a manager.
+type restartRig struct {
+	src   *fakeSource
+	ops   *fakeHeadendOps
+	sids  *fakeSIDOps
+	store *Store
+	reg   Registration
+	stale time.Duration
+}
+
+func newRestartRig(t *testing.T, config string, stale uint32) *restartRig {
+	t.Helper()
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := customInputPolicy(1, 0)
+	reg := Registration{Name: "custom-behavior", Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(),
+		Input: policy, Config: []byte(config), Backend: BackendNative, NativeID: native.CustomBehavior,
+		NativeVersion: native.ImplementationVersion}
+	return &restartRig{src: newFakeSource(), ops: newFakeHeadendOps(), sids: newFakeSIDOps(), store: store, reg: reg, stale: time.Duration(stale) * time.Second}
+}
+
+func (r *restartRig) manager(t *testing.T, await bool) *Manager {
+	t.Helper()
+	m, err := NewManager(ManagerConfig{AllowNative: true, Source: r.src, Claims: newFakeClaims(), Headend: r.ops,
+		EncapSource: testEncapSource, LocatorInfo: testLocators(), VRFBindings: testBindings(),
+		Store: r.store, AwaitRestartDecision: await})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close(context.Background()) })
+	return m
+}
+
+func current(m *Manager) *plugin {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.plugins["custom-behavior"]
+}
+
+// firstRun registers the plugin, which declares a group per route, and
+// adds the group "x" (10.1.9.0/24) that the next run's plugin will not
+// declare again.
+func (r *restartRig) firstRun(t *testing.T) *Manager {
+	t.Helper()
+	m := r.manager(t, false)
+	if err := m.Register(context.Background(), r.reg); err != nil {
+		t.Fatal(err)
+	}
+	p := current(m)
+	twoRoutes(t, m, r.src, r.ops, p)
+	return m
+}
+
+// restart stops m and starts the daemon again, restoring the plugin.
+func (r *restartRig) restart(t *testing.T, m *Manager, await bool) (*Manager, *plugin) {
+	t.Helper()
+	m.Close(context.Background())
+	r.ops.takeWrites()
+	next := r.manager(t, await)
+	if err := next.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if p := current(next); r.stale > 0 && p != nil {
+		p.ops.applyMu.Lock()
+		p.ops.restoredHoldOverride = r.stale
+		p.ops.applyMu.Unlock()
+		// The sweeper may already wait for the default bound.
+		p.input.sweeper.wake()
+	}
+	waitDelivered(t, next, "custom-behavior")
+	return next, current(next)
+}
+
+// Rules 1, 4, 5 and 6: a restart adopts the owner's headends as restored
+// groups; the replay takes over the outputs it declares, with no write;
+// its complete declaration before the decision removes nothing; the
+// replay owed at the decision removes what nothing took over.
+func TestRestoreAdoptsHeadendsAsRestoredGroups(t *testing.T) {
+	// The bound is long, so it cannot be what removes the group.
+	r := newRestartRig(t, customGroupsConfig, 30)
+	m, p := r.restart(t, r.firstRun(t), true)
+	if got := sortedV4(r.ops); !slices.Equal(got, []string{"10.1.0.0/24", "10.1.1.0/24", "10.1.9.0/24"}) {
+		t.Fatalf("entries after the restart: %v", got)
+	}
+	if writes := r.ops.takeWrites(); len(writes) != 0 {
+		t.Fatalf("the restart wrote %v, want nothing", writes)
+	}
+	if keys := p.ops.restoredKeys(); len(keys) != 1 {
+		t.Fatalf("restored groups left after the replay took its outputs over: %q", keys)
+	}
+	decided := time.Now()
+	m.RestartDecided()
+	waitFor(t, "the restored group nothing took over to go", func() bool { return !installed(r.ops, "10.1.9.0/24") })
+	if since := time.Since(decided); since > 5*time.Second {
+		t.Fatalf("removed %v after the decision: by the bound, not by the replay", since)
+	}
+	if got := sortedV4(r.ops); !slices.Equal(got, []string{"10.1.0.0/24", "10.1.1.0/24"}) {
+		t.Fatalf("entries after the decision's replay: %v", got)
+	}
+}
+
+// Rule 1: without the mark (a store from before it, or a plugin that
+// never declared keyed groups) the restart flushes, as before.
+func TestRestoreWithoutGroupsMarkFlushes(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 0)
+	m := r.firstRun(t)
+	// Whether the first run wrote it is rule 2's test.
+	if err := os.Remove(filepath.Join(r.store.Dir(), "custom-behavior.groups")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	_, p := r.restart(t, m, true)
+	if installed(r.ops, "10.1.9.0/24") {
+		t.Fatalf("a restart without the mark kept the earlier run's group: %v", sortedV4(r.ops))
+	}
+	if keys := p.ops.restoredKeys(); len(keys) != 0 {
+		t.Fatalf("restored groups without the mark: %q", keys)
+	}
+}
+
+// Rule 2: the mark is written by the first keyed declaration, and only by
+// a plugin that declares keyed groups.
+func TestGroupsMarkWrittenAtFirstKeyedCommit(t *testing.T) {
+	for _, tc := range []struct {
+		config string
+		want   bool
+	}{{customGroupsConfig, true}, {customInputConfig, false}} {
+		r := newRestartRig(t, tc.config, 0)
+		m := r.manager(t, false)
+		if err := m.Register(context.Background(), r.reg); err != nil {
+			t.Fatal(err)
+		}
+		r.src.setRib(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+		r.src.emit("custom-behavior", vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+		waitDelivered(t, m, "custom-behavior")
+		if got, err := r.store.GroupsMarked("custom-behavior"); err != nil || got != tc.want {
+			t.Fatalf("config %s: marked %v (%v), want %v", tc.config, got, err, tc.want)
+		}
+	}
+}
+
+// Rule 3: an entry outside the grants is removed at the adoption.
+func TestRestoreRemovesOutOfScopeHeadends(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 0)
+	m := r.firstRun(t)
+	owner := current(m).ops.owner
+	entry := r.ops.v4Entry(t, "10.1.9.0/24")
+	if err := r.ops.CreateHeadendV4("192.0.2.0/24", &entry, owner); err != nil {
+		t.Fatal(err)
+	}
+	_, p := r.restart(t, m, true)
+	if installed(r.ops, "192.0.2.0/24") {
+		t.Fatal("an entry outside the grants survived the adoption")
+	}
+	if !installed(r.ops, "10.1.9.0/24") || len(p.ops.restoredKeys()) != 1 {
+		t.Fatalf("entries %v, restored %q", sortedV4(r.ops), p.ops.restoredKeys())
+	}
+}
+
+// Rule 5: a queue loss while restored groups are held removes them with
+// every other output, as an input loss removes everything of the plugin.
+func TestQueueLossRemovesRestoredGroups(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 0)
+	_, p := r.restart(t, r.firstRun(t), true)
+	if !installed(r.ops, "10.1.9.0/24") {
+		t.Fatal("the restored group was not kept")
+	}
+	ev := vpnPath(t, "10.1.0.0/24", "fd00:2::2")
+	release := fillQueue(t, r.src, p, ev)
+	dropped := p.worker.droppedCount()
+	r.src.emit("custom-behavior", ev)
+	if p.worker.droppedCount() == dropped {
+		t.Fatal("the event was not dropped")
+	}
+	release()
+	waitFor(t, "the restored group to go with the loss", func() bool { return !installed(r.ops, "10.1.9.0/24") })
+}
+
+// Rule 6: a replay begun before the decision does not remove the
+// restored groups, though it states completeness; the decision owes
+// another replay after it. Here that one states nothing, so the restored
+// group is still there once it ran.
+func TestDecisionDuringAReplayOwesAnother(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 0)
+	m, p := r.restart(t, r.firstRun(t), true)
+	entered, gate := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	replays := 0
+	script(t, p, func(b *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+		if !hasEventKind(b, v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY) {
+			return call()
+		}
+		mu.Lock()
+		replays++
+		n := replays
+		mu.Unlock()
+		if n == 1 {
+			close(entered)
+			<-gate
+			return call()
+		}
+		return nil, nil
+	})
+	p.worker.owe()
+	m.repaySnapshotDebt(p)
+	waitEntered(t, entered)
+	m.RestartDecided()
+	close(gate)
+	waitFor(t, "the replay owed at the decision", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return replays >= 2
+	})
+	waitDelivered(t, m, "custom-behavior")
+	if !installed(r.ops, "10.1.9.0/24") {
+		t.Fatalf("a replay begun before the decision removed the restored group: %v", sortedV4(r.ops))
+	}
+}
+
+func hasEventKind(b *v1.PluginEventBatch, kind v1.PluginEventKind) bool {
+	for _, ev := range b.Events {
+		if ev.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// Rule 7: at the bound after the decision the restored groups go, whatever
+// the replay did: here it never states completeness. The bound is 5 s;
+// the rig also shortens it, which the other tests use.
+func TestRestoredGroupsGoTheBoundAfterTheDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stale uint32
+		bound time.Duration
+	}{{"default", 0, restoredHoldAfterDecision}, {"shortened", 1, time.Second}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "default" && restoredHoldAfterDecision != 5*time.Second {
+				t.Fatalf("the bound is %v, want 5s", restoredHoldAfterDecision)
+			}
+			r := newRestartRig(t, customGroupsConfig, tc.stale)
+			m, p := r.restart(t, r.firstRun(t), true)
+			script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
+			decided := time.Now()
+			m.RestartDecided()
+			waitFor(t, "the restored group to go at the bound after the decision", func() bool { return !installed(r.ops, "10.1.9.0/24") })
+			if since := time.Since(decided); since < tc.bound || since > tc.bound+3*time.Second {
+				t.Fatalf("removed %v after the decision, want %v", since, tc.bound)
+			}
+		})
+	}
+}
+
+// v4Entry is the entry installed for prefix.
+func (f *fakeHeadendOps) v4Entry(t *testing.T, prefix string) bpf.HeadendEntry {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e := f.v4[maskKey(prefix)]
+	if e == nil {
+		t.Fatalf("no entry for %s", prefix)
+	}
+	return *e
+}
+
+// Rule 4: a declared group whose write fails stays pending and the
+// restored group keeps the entry, unchanged.
+func TestFailedTakeoverKeepsTheRestoredGroup(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 0)
+	_, p := r.restart(t, r.firstRun(t), true)
+	before := r.ops.v4Entry(t, "10.1.9.0/24")
+	g := vpnGroup("y", "vpn", "10.1.9.0/24")
+	g.Headends[0].Segments = []string{"fd00:9::2"}
+	r.ops.mu.Lock()
+	r.ops.failOn = maskKey("10.1.9.0/24")
+	r.ops.mu.Unlock()
+	if failure := putGroupsKept(t, p.ops, g); failure == "" {
+		t.Fatal("the takeover's write did not fail")
+	}
+	if keys := p.ops.restoredKeys(); len(keys) != 1 {
+		t.Fatalf("restored groups after a failed takeover: %q", keys)
+	}
+	if after := r.ops.v4Entry(t, "10.1.9.0/24"); after != before {
+		t.Fatal("a failed takeover changed the restored entry")
+	}
+	p.ops.mu.Lock()
+	pending := p.ops.groupDecl["y"] != nil
+	p.ops.mu.Unlock()
+	if !pending {
+		t.Fatal("the declaring group is not pending after its write failed")
+	}
+	r.ops.mu.Lock()
+	r.ops.failOn = ""
+	r.ops.mu.Unlock()
+	if err := p.ops.applyPendingGroups(); err != nil {
+		t.Fatal(err)
+	}
+	if keys := p.ops.restoredKeys(); len(keys) != 0 {
+		t.Fatalf("restored groups after the retried takeover: %q", keys)
+	}
+}
+
+// Rule 8: a running re-registration of a plugin that holds restored
+// groups flushes the owner's outputs, restored groups included: nothing
+// of them is carried to the successor.
+func TestReplacementHoldingRestoredGroupsFlushes(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 0)
+	m, _ := r.restart(t, r.firstRun(t), true)
+	r.ops.takeWrites()
+	if err := m.Register(context.Background(), r.reg); err != nil {
+		t.Fatal(err)
+	}
+	if writes := r.ops.takeWrites(); !slices.Contains(writes, "delete v4 10.1.9.0/24") {
+		t.Fatalf("the replacement kept the restored group: writes %v", writes)
+	}
+	waitDelivered(t, m, "custom-behavior")
+	if keys := current(m).ops.restoredKeys(); len(keys) != 0 {
+		t.Fatalf("the successor holds restored groups: %q", keys)
+	}
+}
+
+// Rule 6, the epoch: a complete declaration of an epoch begun before the
+// decision, published after it, removes no restored group. Driven on the
+// ops, so no owed replay supersedes the epoch.
+func TestEpochBegunBeforeTheDecisionKeepsRestoredGroups(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 30)
+	_, p := r.restart(t, r.firstRun(t), true)
+	p.ops.beginInputReplay()
+	p.ops.decideRestored(time.Now())
+	if err := completeGroups(p.ops, vpnGroup("a", "vpn", "10.1.5.0/24")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ops.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ops.applyPendingGroups(); err != nil {
+		t.Fatal(err)
+	}
+	if !installed(r.ops, "10.1.5.0/24") {
+		t.Fatalf("the declaration was not applied: %v", sortedV4(r.ops))
+	}
+	if !installed(r.ops, "10.1.9.0/24") {
+		t.Fatal("an epoch begun before the decision removed the restored group")
+	}
+}

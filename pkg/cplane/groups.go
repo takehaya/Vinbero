@@ -136,7 +136,14 @@ func (t *groupTxn) add(out *outputGroup, key string, af AddressFamily, d Headend
 		return fmt.Errorf("headend %s %s declared by groups %q and %q", af, id, other, key)
 	}
 	if holder, ok := t.store.byOutput[o]; ok && holder != key {
-		if _, replaced := t.next[holder]; !replaced {
+		_, replaced := t.next[holder]
+		switch {
+		case !replaced && isRestoredKey(holder):
+			// A declared group takes over a restored output: the
+			// restored group goes in the same transaction, and the
+			// entry is written only if it differs.
+			t.next[holder] = nil
+		case !replaced:
 			return fmt.Errorf("headend %s %s is held by group %q", af, id, holder)
 		}
 	}

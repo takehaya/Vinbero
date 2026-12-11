@@ -209,6 +209,9 @@ type Manager struct {
 	tentativeClaims *tentativeClaimView
 	closed          bool
 	seq             atomic.Uint64
+	// restartDecided: graceful restart's synchronization decided, or it is
+	// off. Guarded by mu.
+	restartDecided bool
 }
 
 // plugin is one registered and running module.
@@ -276,6 +279,10 @@ type ManagerConfig struct {
 	// Source delivers route events. May be nil, in which case plugins run
 	// but receive nothing -- useful for a daemon started without BGP.
 	Source EventSource
+	// AwaitRestartDecision: graceful restart is on, so the restored groups
+	// of the earlier run's plugins stay until RestartDecided. Without it the
+	// restart is decided at the start.
+	AwaitRestartDecision bool
 	// Claims records behavior claims. May be nil when there is no demux.
 	Claims BehaviorClaims
 	// VRFs resolves the VRF a headend declaration names. Nil refuses every
@@ -396,6 +403,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		advertise:        newNamedAdvertiseSet(cfg, leases),
 		localSIDs:        NewLocalSIDSet(cfg.Locators, cfg.SIDFunctions, cfg.EndtVRFGrants, cfg.ResolveVRF),
 		source:           cfg.Source,
+		restartDecided:   !cfg.AwaitRestartDecision,
 		snapshots:        snapshots,
 		claims:           cfg.Claims,
 		headend:          reconciler,
@@ -959,7 +967,12 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 // worker: its final in-flight call may have discovered an input/output
 // fault.
 func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
-	if preserveInput && old.ops.inputHandoffClean() {
+	if old == nil && m.adoptRestored(ctx, reg, p) {
+		return nil
+	}
+	// Restored groups are not carried across a running re-registration:
+	// the successor flushes them with the rest.
+	if preserveInput && !old.ops.holdsRestored() && old.ops.inputHandoffClean() {
 		// The old instance's groups stay installed, so the new one takes
 		// them over: its first epoch removes those it does not declare.
 		// What is installed is made what the groups record, since no
@@ -1313,6 +1326,9 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 	if policy != nil {
 		sources = newSourceTracker(policy, ops.logger)
 		ops.groups.sources = sources
+		if m.store != nil {
+			ops.markGroups = func() error { return m.store.MarkGroups(reg.Name) }
+		}
 	}
 	cache, lease := m.registrationCompilationCache(reg)
 	inst, err := m.instantiate(ctx, reg, config, ops, cache)
@@ -2068,7 +2084,11 @@ func (m *Manager) sweepSources(p *plugin) time.Duration {
 		p.worker.owe()
 		m.repaySnapshotDebt(p)
 	}
-	return p.ops.sweepCondemned(false, false)
+	next := p.ops.sweepCondemned(false, false)
+	if wait := p.ops.expireRestored(time.Now()); wait > 0 && (next == 0 || wait < next) {
+		next = wait
+	}
+	return next
 }
 
 // routeTo queues one route event for the named plugin. It reports whether

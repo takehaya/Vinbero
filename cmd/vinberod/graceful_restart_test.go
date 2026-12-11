@@ -92,7 +92,7 @@ func TestBGPPeerConfigsRejectsUnknownFamily(t *testing.T) {
 // The restart waits only for the families whose state it keeps: a peer with
 // none of them is not waited for, so it cannot hold the sweep back.
 func TestRestartWaits(t *testing.T) {
-	if newRestartSync(grConfig(false), nil, nil, nil) != nil {
+	if newRestartSync(grConfig(false), nil, nil, nil, nil) != nil {
 		t.Fatal("restart sync built without graceful restart")
 	}
 	peers, err := bgpPeerConfigs(grConfig(true), false)

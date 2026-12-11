@@ -410,6 +410,7 @@ func buildDaemonCplaneManager(
 	return cplane.NewManager(cplane.ManagerConfig{
 		AllowNative:            cfg.Setting.CplanePlugins.NativeEnabled,
 		Source:                 routeDemux,
+		AwaitRestartDecision:   cfg.Setting.GracefulRestart.Enabled,
 		RetryForwardingCleanup: bc.applier.RetryMUPOwnedCleanup,
 		ResolveInputTarget: func(ev bgp.RouteEvent) (string, uint16, bool) {
 			if ev.EVPN != nil {
@@ -945,7 +946,7 @@ func startBGPRuntime(
 	// Under graceful restart the End-of-RIB markers decide when the earlier
 	// run's forwarding state goes; the demux hands them over in stream order,
 	// after the routes they end. Nil otherwise.
-	restartSync := newRestartSync(cfg, peers, bc, lg)
+	restartSync := newRestartSync(cfg, peers, bc, cplaneMgr.RestartDecided, lg)
 	if restartSync != nil {
 		routeDemux.SetEndOfRIBHandler(restartSync.EndOfRIB)
 	}
@@ -1020,9 +1021,10 @@ func markInstalledSIDs(ops export.InstalledSIDOps, locs *locator.Manager, gracef
 // left, under graceful restart: the applier's and the exporter's, once every
 // neighbor sent the End-of-RIB marker of each graceful restart family it is
 // configured with, or settings.graceful_restart.restart_time_sec after the
-// start is complete (Arm).
+// start is complete (Arm). It then calls decided, for the control-plane
+// plugins' restored headends.
 // Nil without graceful restart.
-func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponents, lg *zap.Logger) *apply.RestartSync {
+func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponents, decided func(), lg *zap.Logger) *apply.RestartSync {
 	gr := cfg.Setting.GracefulRestart
 	if !gr.Enabled {
 		return nil
@@ -1040,6 +1042,9 @@ func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponent
 		if err != nil {
 			lg.Warn("graceful restart: some of the earlier run's forwarding state could not be removed", zap.Error(err))
 		}
+		// The plugins' restored headends go at the replay this owes them,
+		// or 5 s from now.
+		decided()
 	}
 	return apply.NewRestartSync(restartWaits(peers, lg), time.Duration(gr.RestartTimeSec)*time.Second, sweep, lg)
 }

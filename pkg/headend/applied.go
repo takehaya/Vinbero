@@ -1,6 +1,8 @@
 package headend
 
 import (
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -210,4 +212,77 @@ func (x *familySet) recordAfter(now time.Time) *appliedSet {
 	}
 	x.base.held = len(x.base.entries)
 	return x.base
+}
+
+// AdoptHeld makes what the maps hold under owner the reconciler's record of
+// the owner's applies, leasing every key, as a full apply that declared
+// exactly that would, but without writing. It returns the record's stamp,
+// for ApplyDelta: a later declaration then writes only what differs. It is
+// for an owner whose entries an earlier run of the daemon wrote. A key the
+// owner reserves without an entry makes the record unsound, so it returns
+// zero and records nothing; the next apply is then a full one. On an error
+// nothing is recorded or leased.
+func (r *Reconciler) AdoptHeld(owner bpf.OwnerTag) (Stamp, error) {
+	if owner == "" {
+		return 0, bpf.ErrEmptyOwner
+	}
+	unlock := r.lockOwner(owner)
+	defer unlock()
+	r.forget(owner, AFv4, AFv6)
+	now, _ := r.clock()
+	var (
+		recs  [2]*appliedSet
+		taken [2][]string
+	)
+	release := func() {
+		for _, af := range []Family{AFv4, AFv6} {
+			releaseAll(r.leases, af, taken[af], owner)
+		}
+	}
+	for _, af := range []Family{AFv4, AFv6} {
+		held, err := OwnedEntries(r.maps, owner, af)
+		if err != nil {
+			release()
+			return 0, err
+		}
+		reserved, err := ownedIDs(r.maps, owner, af)
+		if err != nil {
+			release()
+			return 0, err
+		}
+		if len(reserved) != len(held) {
+			release()
+			return 0, nil
+		}
+		entries := make(map[ID]bpf.HeadendEntry, len(held))
+		ids := make([]ID, 0, len(held))
+		for _, d := range held {
+			id, err := Key(af, d)
+			if err != nil || d.Entry == nil {
+				release()
+				return 0, fmt.Errorf("adopt %s entry %q: %w", af, d.TriggerPrefix, errors.Join(err, errNilEntry(d.Entry)))
+			}
+			entries[id] = *d.Entry
+			ids = append(ids, id)
+		}
+		if r.leases != nil {
+			taken[af], err = r.leases.AcquireAll(af.leaseKind(), leaseKeys(ids), owner)
+			if err != nil {
+				release()
+				return 0, err
+			}
+		}
+		recs[af] = &appliedSet{entries: entries, held: len(entries), readAt: now}
+	}
+	for _, af := range []Family{AFv4, AFv6} {
+		r.setRecord(owner, af, recs[af])
+	}
+	return r.stamp(owner), nil
+}
+
+func errNilEntry(e *bpf.HeadendEntry) error {
+	if e == nil {
+		return errors.New("no entry")
+	}
+	return nil
 }
