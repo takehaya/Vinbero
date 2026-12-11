@@ -278,7 +278,12 @@ func (c *l3mdevRuleCache) drainLocked() {
 		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
 			return
 		}
-		// Any other error (including ENOBUFS) means notifications may have been lost.
+		if err == unix.ENOBUFS {
+			// Clear the cache and keep draining until EAGAIN so the kernel
+			// clears socket congestion and no pre-dump messages linger.
+			clear(c.byFamily)
+			continue
+		}
 		clear(c.byFamily)
 		return
 	}
