@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -296,18 +297,31 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict bool) []error {
 		p.groups.reset()
 		return errs
 	}
-	// Read from the maps and applied against them, as a successor's
-	// match is (matchInheritedGroups).
-	p.headend.ForgetApplied(p.owner)
-	want := recordedHeadendsOf(p.groups.groups, keep)
-	for _, af := range []AddressFamily{AFv4, AFv6} {
-		if _, err := p.headend.ApplySet(p.owner, af, desiredHeadends(want[af]), -1); err != nil {
-			errs = append(errs, err)
+	var replaces []groupReplace
+	for key := range p.groups.groups {
+		if !keep[key] {
+			replaces = append(replaces, groupReplace{key: key})
 		}
 	}
-	p.headend.ForgetApplied(p.owner)
-	p.groups.keepOnly(keep)
-	return errs
+	sort.Slice(replaces, func(i, j int) bool { return replaces[i].key < replaces[j].key })
+	txn, err := p.groups.begin(replaces)
+	if err != nil {
+		return []error{err}
+	}
+	if p.groups.stamp == 0 {
+		// Reconciler records are out of sync (e.g. after a previous failed
+		// cleanup); force a full scan so any owed removals not in the store
+		// are pruned too.
+		p.headend.ForgetApplied(p.owner)
+	}
+	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, -1, txn.full)
+	if err != nil {
+		p.headend.ForgetApplied(p.owner)
+		p.groups.keepOnly(keep)
+		return []error{err}
+	}
+	txn.commit(stamp)
+	return nil
 }
 
 // InputState reports host-enforced readiness, independent of guest diagnostics.

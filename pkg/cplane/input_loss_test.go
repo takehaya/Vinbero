@@ -2112,3 +2112,46 @@ func TestTrapReplacedMidRestartEscalatesToSuccessor(t *testing.T) {
 	}
 	flushed(t, ops)
 }
+
+// Sparing input-loss cleanup applies only the sourceless-group removal delta
+// and preserves the reconciler stamp so neither the cleanup nor the following
+// recovery replay falls back to a full map scan.
+func TestSparingCleanupAppliesDeltaWithoutFullScan(t *testing.T) {
+	m, src, ops, p, r0 := lossSources(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP)
+	ops.resetLists()
+
+	// First drop: sourceless group "s" (10.1.8.0/24) is removed via delta while
+	// sourced groups stay untouched and the stamp stays valid for the replay.
+	release := fillQueue(t, src, p, vpnPath(t, "10.1.1.0/24", "fd00:2::2"))
+	changed := vpnPath(t, "10.1.1.0/24", "fd00:2::99")
+	src.setRib(r0, changed)
+	src.emit("custom-behavior", changed)
+	release()
+	waitFor(t, "first sparing cleanup and replay", func() bool {
+		st, _ := m.StatsFor("custom-behavior")
+		return st.DeliveryIdle && st.InputReady && !installed(ops, "10.1.8.0/24")
+	})
+	for _, prefix := range []string{"10.1.0.0/24", "10.1.1.0/24"} {
+		if !installed(ops, prefix) {
+			t.Fatalf("sourced prefix %s missing after first sparing cleanup: %v", prefix, v4(ops))
+		}
+	}
+	if n := ops.lists(); n != 0 {
+		t.Fatalf("first sparing cleanup + replay triggered %d full map scans, want 0", n)
+	}
+
+	// Second drop with 0 sourceless groups: O(1) no-op delta preserves stamp.
+	ops.resetLists()
+	release2 := fillQueue(t, src, p, changed)
+	changed2 := vpnPath(t, "10.1.1.0/24", "fd00:2::77")
+	src.setRib(r0, changed2)
+	src.emit("custom-behavior", changed2)
+	release2()
+	waitFor(t, "second sparing cleanup and replay", func() bool {
+		st, _ := m.StatsFor("custom-behavior")
+		return st.DeliveryIdle && st.InputReady
+	})
+	if n := ops.lists(); n != 0 {
+		t.Fatalf("second sparing cleanup + replay triggered %d full map scans, want 0", n)
+	}
+}
