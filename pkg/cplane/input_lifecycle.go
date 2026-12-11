@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -296,8 +297,12 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict bool) []error {
 		p.groups.reset()
 		return errs
 	}
-	// Read from the maps and applied against them, as a successor's
-	// match is (matchInheritedGroups).
+	if p.groups.stamp != 0 && p.trySparingDeltaLocked(keep) {
+		return nil
+	}
+	// Fallback when records are out of sync (stamp == 0 after a prior failure)
+	// or the delta failed: prune each family independently so a persistent
+	// failure in one family cannot block pruning the other.
 	p.headend.ForgetApplied(p.owner)
 	want := recordedHeadendsOf(p.groups.groups, keep)
 	for _, af := range []AddressFamily{AFv4, AFv6} {
@@ -308,6 +313,26 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict bool) []error {
 	p.headend.ForgetApplied(p.owner)
 	p.groups.keepOnly(keep)
 	return errs
+}
+
+func (p *PluginOps) trySparingDeltaLocked(keep map[string]bool) bool {
+	var replaces []groupReplace
+	for key := range p.groups.groups {
+		if !keep[key] {
+			replaces = append(replaces, groupReplace{key: key})
+		}
+	}
+	sort.Slice(replaces, func(i, j int) bool { return replaces[i].key < replaces[j].key })
+	txn, err := p.groups.begin(replaces)
+	if err != nil {
+		return false
+	}
+	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, -1, txn.full)
+	if err != nil {
+		return false
+	}
+	txn.commit(stamp)
+	return true
 }
 
 // InputState reports host-enforced readiness, independent of guest diagnostics.

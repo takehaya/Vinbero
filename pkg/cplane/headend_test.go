@@ -18,15 +18,16 @@ import (
 type fakeHeadendOps struct {
 	// mu guards everything below: the manager tests drive this from a
 	// plugin's worker goroutine while the test itself reads it.
-	mu      sync.Mutex
-	v4      map[string]*bpf.HeadendEntry
-	v6      map[string]*bpf.HeadendEntry
-	owner4  map[string]bpf.OwnerTag
-	owner6  map[string]bpf.OwnerTag
-	writes  []string // "create v4 <prefix>" / "delete v4 <prefix>", in order
-	failOn  string   // prefix whose create fails
-	failDel string   // prefix whose delete fails
-	listErr error
+	mu        sync.Mutex
+	v4        map[string]*bpf.HeadendEntry
+	v6        map[string]*bpf.HeadendEntry
+	owner4    map[string]bpf.OwnerTag
+	owner6    map[string]bpf.OwnerTag
+	writes    []string // "create v4 <prefix>" / "delete v4 <prefix>", in order
+	listCalls int
+	failOn    string // prefix whose create fails
+	failDel   string // prefix whose delete fails
+	listErr   error
 	// beforeCreate, when set, runs before each v4 write, outside mu: what
 	// else happens while an apply is in progress.
 	beforeCreate func(prefix string)
@@ -61,6 +62,7 @@ func newFakeHeadendOps() *fakeHeadendOps {
 func (f *fakeHeadendOps) ListHeadendV4() (map[string]*bpf.HeadendEntry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls++
 	out := make(map[string]*bpf.HeadendEntry, len(f.v4))
 	for k, v := range f.v4 {
 		out[k] = v
@@ -70,6 +72,7 @@ func (f *fakeHeadendOps) ListHeadendV4() (map[string]*bpf.HeadendEntry, error) {
 func (f *fakeHeadendOps) ListHeadendV6() (map[string]*bpf.HeadendEntry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls++
 	out := make(map[string]*bpf.HeadendEntry, len(f.v6))
 	for k, v := range f.v6 {
 		out[k] = v
@@ -77,9 +80,22 @@ func (f *fakeHeadendOps) ListHeadendV6() (map[string]*bpf.HeadendEntry, error) {
 	return out, f.listErr
 }
 
+func (f *fakeHeadendOps) resetLists() {
+	f.mu.Lock()
+	f.listCalls = 0
+	f.mu.Unlock()
+}
+
+func (f *fakeHeadendOps) lists() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listCalls
+}
+
 func (f *fakeHeadendOps) ListHeadendV4Owners() (map[string]bpf.OwnerTag, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls++
 	out := make(map[string]bpf.OwnerTag, len(f.owner4))
 	for key, owner := range f.owner4 {
 		out[key] = owner
@@ -90,6 +106,7 @@ func (f *fakeHeadendOps) ListHeadendV4Owners() (map[string]bpf.OwnerTag, error) 
 func (f *fakeHeadendOps) ListHeadendV6Owners() (map[string]bpf.OwnerTag, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls++
 	out := make(map[string]bpf.OwnerTag, len(f.owner6))
 	for key, owner := range f.owner6 {
 		out[key] = owner
