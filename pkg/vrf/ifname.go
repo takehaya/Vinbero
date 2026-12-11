@@ -1,6 +1,13 @@
 package vrf
 
-import "golang.org/x/sys/unix"
+import (
+	"math"
+	"os"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
 
 // IfindexNamed reports whether interface ifindex of the calling thread's
 // network namespace is named name now. It asks with SIOCGIFNAME, which the
@@ -23,4 +30,30 @@ func IfindexNamed(ifindex uint32, name string) bool {
 		return false
 	}
 	return ifr.Name() == name
+}
+
+// ResolveIfindexByName resolves a primary interface name to its ifindex
+// without taking rtnl_lock or autoloading kernel modules. It reads the
+// candidate ifindex from /sys/class/net/<name>/ifindex and confirms with
+// SIOCGIFNAME (IfindexNamed) that the interface in the calling thread's
+// network namespace currently carries that name. Returns (0, false) for
+// altnames, missing interfaces, or when sysfs belongs to a different network
+// namespace, so callers fall back to netlink.LinkByName.
+func ResolveIfindexByName(name string) (uint32, bool) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		return 0, false
+	}
+	raw, err := os.ReadFile("/sys/class/net/" + name + "/ifindex")
+	if err != nil {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 32)
+	if err != nil || n == 0 || n > math.MaxInt32 {
+		return 0, false
+	}
+	idx := uint32(n)
+	if !IfindexNamed(idx, name) {
+		return 0, false
+	}
+	return idx, true
 }

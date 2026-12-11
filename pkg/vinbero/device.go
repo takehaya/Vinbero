@@ -12,6 +12,7 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/netresource"
+	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 )
@@ -69,9 +70,12 @@ type deviceLinkOps interface {
 
 type kernelLinkOps struct{ v *Vinbero }
 
-// ifindex looks the name up with one RTM_GETLINK request (net.InterfaceByName
-// dumps every link).
+// ifindex resolves primary names without rtnl_lock via sysfs + SIOCGIFNAME and
+// falls back to one RTM_GETLINK request for altnames or unmounted sysfs.
 func (k kernelLinkOps) ifindex(name string) (int, error) {
+	if idx, ok := vrf.ResolveIfindexByName(name); ok {
+		return int(idx), nil
+	}
 	l, err := netlink.LinkByName(name)
 	if errors.As(err, &netlink.LinkNotFoundError{}) {
 		return 0, fmt.Errorf("%w: %s", ErrNoInterface, name)
