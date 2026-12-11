@@ -48,6 +48,11 @@ type RouteView struct {
 	// Accept filters advertisements, never withdrawals. Rejected updates remove
 	// the previous version of that path, if any. Nil accepts all prefix routes.
 	Accept func(Route) bool
+	// Trim optionally projects an accepted route down to the fields the caller
+	// reads from Range or RangePrefix. RouteView extracts Key and BGPKey before
+	// calling Trim, so Trim may drop BGPPath and unused slices without affecting
+	// BGPKey-only withdrawals.
+	Trim func(Route) Route
 	// TrackPrefixes keeps the paths indexed by prefix and the set of
 	// prefixes whose paths changed since the last Applied, for a plugin
 	// that declares per prefix (ChangedPrefixes, RangePrefix). A BGP replay
@@ -55,12 +60,19 @@ type RouteView struct {
 	// so at the replay's end it names every prefix the view holds. Set
 	// TrackPrefixes before the first event.
 	TrackPrefixes bool
-	paths         map[PathKey]Route
+	paths         map[PathKey]viewEntry
 	byBGPKey      map[BGPPathKey]PathKey
-	byPrefix      map[string]map[PathKey]struct{}
+	byPrefix      map[string][]PathKey
 	changed       map[string]struct{}
 	replaying     bool
 	dirty         bool
+}
+
+type viewEntry struct {
+	route     Route
+	bgpKey    BGPPathKey
+	hasBGP    bool
+	prefixIdx int
 }
 
 func (v *RouteView) Update(events []Event) {
@@ -94,15 +106,26 @@ func (v *RouteView) route(route Route) {
 		return
 	}
 	if v.paths == nil {
-		v.paths = make(map[PathKey]Route)
+		v.paths = make(map[PathKey]viewEntry)
 	}
+	bgpKey, hasBGP := route.BGPKey()
 	route.Prefix = key.Prefix
-	if old, held := v.paths[key]; held {
-		v.unindex(key, old)
+	if v.Trim != nil {
+		route = v.Trim(route)
+		route.Prefix = key.Prefix
 	}
-	v.paths[key] = route
-	v.indexPrefix(key)
-	if bgpKey, ok := route.BGPKey(); ok {
+	old, held := v.paths[key]
+	if held && old.hasBGP && v.byBGPKey[old.bgpKey] == key {
+		delete(v.byBGPKey, old.bgpKey)
+	}
+	prefixIdx := old.prefixIdx
+	if !held {
+		prefixIdx = v.indexPrefix(key)
+	} else if v.TrackPrefixes {
+		v.markChanged(key.Prefix)
+	}
+	v.paths[key] = viewEntry{route: route, bgpKey: bgpKey, hasBGP: hasBGP, prefixIdx: prefixIdx}
+	if hasBGP {
 		if v.byBGPKey == nil {
 			v.byBGPKey = make(map[BGPPathKey]PathKey)
 		}
@@ -122,45 +145,56 @@ func (v *RouteView) withdrawByBGPKey(route Route) {
 }
 
 func (v *RouteView) remove(key PathKey) {
-	route, held := v.paths[key]
+	old, held := v.paths[key]
 	if !held {
 		return
 	}
 	delete(v.paths, key)
-	v.unindex(key, route)
+	v.unindex(key, old)
 	v.dirty = true
 }
 
-func (v *RouteView) unindex(key PathKey, route Route) {
-	if bgpKey, ok := route.BGPKey(); ok && v.byBGPKey[bgpKey] == key {
-		delete(v.byBGPKey, bgpKey)
+func (v *RouteView) unindex(key PathKey, old viewEntry) {
+	if old.hasBGP && v.byBGPKey[old.bgpKey] == key {
+		delete(v.byBGPKey, old.bgpKey)
 	}
 	if !v.TrackPrefixes {
 		return
 	}
 	v.markChanged(key.Prefix)
-	if set := v.byPrefix[key.Prefix]; set != nil {
-		delete(set, key)
-		if len(set) == 0 {
-			delete(v.byPrefix, key.Prefix)
-		}
+	list := v.byPrefix[key.Prefix]
+	last := len(list) - 1
+	if old.prefixIdx < 0 || old.prefixIdx > last {
+		return
+	}
+	if old.prefixIdx < last {
+		moved := list[last]
+		list[old.prefixIdx] = moved
+		e := v.paths[moved]
+		e.prefixIdx = old.prefixIdx
+		v.paths[moved] = e
+	}
+	list[last] = PathKey{}
+	list = list[:last]
+	if len(list) == 0 {
+		delete(v.byPrefix, key.Prefix)
+	} else {
+		v.byPrefix[key.Prefix] = list
 	}
 }
 
-func (v *RouteView) indexPrefix(key PathKey) {
+func (v *RouteView) indexPrefix(key PathKey) int {
 	if !v.TrackPrefixes {
-		return
+		return 0
 	}
 	v.markChanged(key.Prefix)
 	if v.byPrefix == nil {
-		v.byPrefix = make(map[string]map[PathKey]struct{})
+		v.byPrefix = make(map[string][]PathKey)
 	}
-	set := v.byPrefix[key.Prefix]
-	if set == nil {
-		set = make(map[PathKey]struct{}, 1)
-		v.byPrefix[key.Prefix] = set
-	}
-	set[key] = struct{}{}
+	list := v.byPrefix[key.Prefix]
+	idx := len(list)
+	v.byPrefix[key.Prefix] = append(list, key)
+	return idx
 }
 
 func (v *RouteView) markChanged(prefix string) {
@@ -185,8 +219,8 @@ func (v *RouteView) ChangedPrefixes() []string {
 // RangePrefix visits, with TrackPrefixes, the paths of one prefix in
 // unspecified order.
 func (v *RouteView) RangePrefix(prefix string, visit func(PathKey, Route)) {
-	for key := range v.byPrefix[prefix] {
-		visit(key, v.paths[key])
+	for _, key := range v.byPrefix[prefix] {
+		visit(key, v.paths[key].route)
 	}
 }
 
@@ -217,7 +251,7 @@ func (v *RouteView) Applied() {
 // the slices within a Route during iteration. Selection must be independent of
 // map iteration order. During replay this view is incomplete.
 func (v *RouteView) Range(visit func(PathKey, Route)) {
-	for key, route := range v.paths {
-		visit(key, route)
+	for key, entry := range v.paths {
+		visit(key, entry.route)
 	}
 }

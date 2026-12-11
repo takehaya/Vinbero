@@ -131,6 +131,7 @@ func newController(config Config, client *cplane.Client, log func(cplane.LogLeve
 		return nil, fmt.Errorf("routing.headend_groups needs an input policy")
 	}
 	c.routes.Accept = c.acceptsRoute
+	c.routes.Trim = trimRoute
 	c.routes.TrackPrefixes = config.HeadendGroups
 	c.reconcile()
 	return c, nil
@@ -401,16 +402,17 @@ func (c *Controller) declareBatch(batch []cplane.GroupReplace, complete bool) (t
 func (c *Controller) group(prefix string) cplane.GroupReplace {
 	g := cplane.GroupReplace{Key: prefix}
 	var bestKey cplane.PathKey
-	var best *cplane.Route
+	var best cplane.Route
+	haveBest := false
 	c.routes.RangePrefix(prefix, func(key cplane.PathKey, route cplane.Route) {
-		if best == nil || lessPath(key, bestKey) {
-			bestKey, best = key, &route
+		if !haveBest || lessPath(key, bestKey) {
+			bestKey, best, haveBest = key, route, true
 		}
 	})
-	if best == nil {
+	if !haveBest {
 		return g
 	}
-	seg, ok := c.resolveSegment(prefix, *best)
+	seg, ok := c.resolveSegment(prefix, best)
 	if !ok {
 		return g
 	}
@@ -420,6 +422,20 @@ func (c *Controller) group(prefix string) cplane.GroupReplace {
 	g.Sources = []uint64{best.SourceHandle}
 	g.Headends = []cplane.HeadendEntry{{TriggerPrefix: prefix, Segments: []string{seg}, SrcAddr: c.config.HeadendSource, VRF: c.config.HeadendVRF}}
 	return g
+}
+
+func trimRoute(r cplane.Route) cplane.Route {
+	var ctx []string
+	if len(r.Contexts) > 0 {
+		ctx = []string{r.Contexts[0]}
+	}
+	return cplane.Route{
+		Prefix:       r.Prefix,
+		SRv6SID:      r.SRv6SID,
+		SIDStructure: r.SIDStructure,
+		Contexts:     ctx,
+		SourceHandle: r.SourceHandle,
+	}
 }
 
 func (c *Controller) headendEntries() []cplane.HeadendEntry {

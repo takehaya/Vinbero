@@ -90,8 +90,9 @@ func (c *Client) applyGroups(groups []GroupReplace, complete bool) error {
 		if err := c.checkHeadendVRFs(g.Headends); err != nil {
 			return &GroupError{Key: g.Key, Reason: err.Error()}
 		}
-		var chunk wire.Encoder
-		chunk.Message(9, encodeGroup(g))
+		encoded := encodeGroup(g)
+		chunk := make(wire.Encoder, 0, len(encoded)+8)
+		chunk.Message(9, encoded)
 		if len(chunk) > c.chunkLimit() {
 			return &GroupError{Key: g.Key, Reason: "larger than one chunk"}
 		}
@@ -121,11 +122,11 @@ func checkGroup(g GroupReplace, seen map[string]bool) error {
 }
 
 func encodeGroup(g GroupReplace) []byte {
-	var body wire.Encoder
+	body := make(wire.Encoder, 0, 128)
 	body.String(1, g.Key)
 	body.String(2, g.Context)
 	if len(g.Sources) > 0 {
-		var packed wire.Encoder
+		packed := make(wire.Encoder, 0, len(g.Sources)*10)
 		for _, s := range g.Sources {
 			packed.Varint(s)
 		}

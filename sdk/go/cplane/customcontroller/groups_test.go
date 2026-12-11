@@ -2,6 +2,7 @@ package customcontroller
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -430,4 +431,97 @@ func chunkLimitBetween(t *testing.T, a, b cplane.Route) int {
 	}
 	t.Fatal("no chunk limit separates the two groups")
 	return 0
+}
+
+// Trimming retained routes keeps heap usage bounded across 2,048 VPNv4 paths
+// carrying full BGPPath attributes while preserving BGPKey-only withdrawals.
+func TestControllerTrimBoundsRetainedRouteHeap(t *testing.T) {
+	const total = 2048
+	host := &recordingHost{}
+	c := groupsController(t, host, nil)
+
+	runtime.GC()
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	func() {
+		batch := make([]cplane.Event, 0, total+2)
+		batch = append(batch, cplane.Event{Kind: cplane.EventStartOfReplay, ReplaySource: cplane.BGPSource})
+		for i := range total {
+			prefix := fmt.Sprintf("10.%d.%d.0/24", i/256, i%256)
+			best := true
+			attrs := make([][]byte, 6)
+			for j := range attrs {
+				attrs[j] = make([]byte, 128)
+				attrs[j][0] = byte(j + 1)
+			}
+			r := cplane.Route{
+				Family:           "vpnv4",
+				Peer:             "192.0.2.1",
+				RD:               "65000:1",
+				Prefix:           prefix,
+				SRv6SID:          fmt.Sprintf("fd00:2::%x", i+1),
+				EndpointBehavior: DefaultBehavior,
+				Contexts:         []string{"blue", "extra"},
+				RouteTargets:     []string{"65000:100", "65000:200"},
+				SourceHandle:     uint64(i + 1),
+				BGPPath: &cplane.BGPPath{
+					Codec:      cplane.BGPPathCodec,
+					AFI:        1,
+					SAFI:       128,
+					NLRI:       make([]byte, 64),
+					RouteKey:   []byte(fmt.Sprintf("rk-%04d", i)),
+					Attributes: attrs,
+					Metadata: cplane.BGPPathMetadata{
+						PeerRouterID: "192.0.2.1",
+						Best:         &best,
+					},
+				},
+			}
+			batch = append(batch, cplane.Event{Kind: cplane.EventRoute, Route: r})
+		}
+		batch = append(batch, cplane.Event{Kind: cplane.EventEndOfReplay, ReplaySource: cplane.BGPSource})
+		c.Update(batch)
+	}()
+	host.calls = nil
+
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+
+	var retained uint64
+	if after.HeapAlloc > before.HeapAlloc {
+		retained = after.HeapAlloc - before.HeapAlloc
+	}
+	const maxRetained = 3 << 20
+	if retained > maxRetained {
+		t.Fatalf("retained heap for %d routes = %d bytes, want <= %d", total, retained, maxRetained)
+	}
+
+	// Verify stored routes dropped BGPPath and BGPKey-only withdrawal still works.
+	c.routes.Range(func(_ cplane.PathKey, r cplane.Route) {
+		if r.BGPPath != nil {
+			t.Fatalf("retained route kept BGPPath for %s", r.Prefix)
+		}
+	})
+	c.Update([]cplane.Event{{
+		Kind: cplane.EventRoute,
+		Route: cplane.Route{
+			Family:   "vpnv4",
+			Peer:     "192.0.2.1",
+			Withdraw: true,
+			BGPPath: &cplane.BGPPath{
+				Codec:    cplane.BGPPathCodec,
+				AFI:      1,
+				SAFI:     128,
+				RouteKey: []byte("rk-0000"),
+			},
+		},
+	}})
+	decls := groupDeclarations(t, host)
+	if len(decls) != 1 || len(decls[0].groups) != 1 || decls[0].groups[0] != "10.0.0.0/24 " {
+		t.Fatalf("BGPKey-only withdrawal after trim got %v, want single delete of 10.0.0.0/24", decls)
+	}
 }

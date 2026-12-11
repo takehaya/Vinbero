@@ -128,10 +128,35 @@ func decodeVarintUint32(d *wire.Decoder, dst *uint32) bool {
 	return true
 }
 
+func decodeFamilyString(d *wire.Decoder, dst *string) bool {
+	if d.Type != wire.Bytes {
+		return false
+	}
+	switch string(d.Bytes) {
+	case "vpnv4":
+		*dst = "vpnv4"
+	case "vpnv6":
+		*dst = "vpnv6"
+	case "ipv4_unicast":
+		*dst = "ipv4_unicast"
+	case "ipv6_unicast":
+		*dst = "ipv6_unicast"
+	case "l2vpn_evpn":
+		*dst = "l2vpn_evpn"
+	case "ipv4_mup":
+		*dst = "ipv4_mup"
+	case "ipv6_mup":
+		*dst = "ipv6_mup"
+	default:
+		*dst = string(d.Bytes)
+	}
+	return true
+}
+
 func decodeRouteField(d *wire.Decoder, out *Route) bool {
 	switch d.Field {
 	case 1:
-		return decodeBytesString(d, &out.Family)
+		return decodeFamilyString(d, &out.Family)
 	case 2:
 		if d.Type != wire.Varint {
 			return false
