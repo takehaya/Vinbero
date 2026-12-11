@@ -171,6 +171,7 @@ func (p *PluginOps) retryInputCleanup() {
 	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	cleanupToken := p.groups.sources.cleanupToken()
 	p.mu.Lock()
 	owed := p.inputCleanupPending
 	p.mu.Unlock()
@@ -178,7 +179,7 @@ func (p *PluginOps) retryInputCleanup() {
 		_ = p.cleanupInputLocked()
 		return
 	}
-	p.groups.sources.noteCleanup(time.Now(), nil)
+	p.groups.sources.noteCleanup(time.Now(), cleanupToken, nil)
 }
 
 // releasesSIDs decides, right before the release, whether a cleanup
@@ -194,6 +195,7 @@ func (p *PluginOps) releasesSIDs(strict bool) bool {
 // cleanupInputLocked removes the outputs an input failure leaves stale.
 // The caller holds applyMu.
 func (p *PluginOps) cleanupInputLocked() error {
+	cleanupToken := p.groups.sources.cleanupToken()
 	p.mu.Lock()
 	// Only the holder, or a dead plugin's ops that owe the removal
 	// (cleanupDead), remove the owner's state. One that does not hold the
@@ -207,7 +209,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 	if !removes {
 		// Owed to the handover's end, or to the successor; not to the
 		// sweeper.
-		p.groups.sources.noteCleanup(time.Now(), nil)
+		p.groups.sources.noteCleanup(time.Now(), cleanupToken, nil)
 		return nil
 	}
 	var errs []error
@@ -239,7 +241,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 	if again && owed == nil {
 		owed = errStrictCleanupOwed
 	}
-	p.groups.sources.noteCleanup(time.Now(), owed)
+	p.groups.sources.noteCleanup(time.Now(), cleanupToken, owed)
 	return err
 }
 

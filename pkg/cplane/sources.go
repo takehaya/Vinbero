@@ -105,6 +105,7 @@ type sourceTracker struct {
 	// sweeper runs it at cleanupAt, with the same backoff as a failed
 	// removal after a failure.
 	cleanupOwed  bool
+	cleanupSeq   uint64
 	cleanupAt    time.Time
 	cleanupDelay time.Duration
 }
@@ -516,6 +517,7 @@ func (t *sourceTracker) armCleanupNow() {
 		return
 	}
 	t.mu.Lock()
+	t.cleanupSeq++
 	t.cleanupOwed = true
 	if t.cleanupDelay == 0 {
 		t.cleanupAt = time.Time{}
@@ -524,15 +526,35 @@ func (t *sourceTracker) armCleanupNow() {
 	t.wake()
 }
 
+// cleanupToken returns the current cleanup request sequence so noteCleanup
+// only clears cleanupOwed if no newer armCleanupNow arrived while cleanup ran.
+func (t *sourceTracker) cleanupToken() uint64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cleanupSeq
+}
+
 // noteCleanup records whether an input cleanup succeeded. A failed one is
 // retried by the sweeper after a delay that doubles from
-// condemnedRetryMin to condemnedRetryMax.
-func (t *sourceTracker) noteCleanup(now time.Time, err error) {
+// condemnedRetryMin to condemnedRetryMax. A successful cleanup only clears
+// cleanupOwed if no newer cleanup request arrived since token was captured.
+func (t *sourceTracker) noteCleanup(now time.Time, token uint64, err error) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	if err == nil {
+		if t.cleanupSeq != token {
+			// A newer cleanup request arrived while this attempt ran; keep
+			// it due immediately for the sweeper.
+			t.cleanupOwed, t.cleanupDelay, t.cleanupAt = true, 0, time.Time{}
+			t.mu.Unlock()
+			t.wake()
+			return
+		}
 		t.cleanupOwed, t.cleanupDelay, t.cleanupAt = false, 0, time.Time{}
 		t.mu.Unlock()
 		return

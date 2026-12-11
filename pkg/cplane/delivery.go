@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -38,6 +39,16 @@ type delivery struct {
 	batch    *v1.PluginEventBatch
 	complete func()
 	live     bool
+	// claimed is marked once the worker dequeues the delivery or abandon()
+	// drains it from the queue, so sentToQueue only reports deliveries that
+	// landed in the queue after abandon() already ran.
+	claimed *atomic.Bool
+}
+
+func (d delivery) claim() {
+	if d.claimed != nil {
+		d.claimed.Store(true)
+	}
 }
 
 // worker owns all delivery to one plugin.
@@ -263,6 +274,7 @@ func (w *worker) run() {
 			}
 			return
 		case next := <-source:
+			next.claim()
 			var count int
 			var following *delivery
 			next, count, following = w.coalesce(next)
@@ -330,6 +342,7 @@ func (w *worker) coalesce(first delivery) (delivery, int, *delivery) {
 	for count < w.maxBatchEvents {
 		select {
 		case next := <-w.queue:
+			next.claim()
 			if !liveRoute(next) {
 				return out, count, &next
 			}
@@ -406,7 +419,7 @@ func (w *worker) stopped() bool {
 // and it is reported as unrun.
 func (w *worker) sentToQueue(d delivery) {
 	w.mu.Lock()
-	late := w.abandoned
+	late := w.abandoned && (d.claimed == nil || !d.claimed.Load())
 	if late {
 		w.processed++
 	}
@@ -433,6 +446,7 @@ func (w *worker) abandon() (any bool) {
 	for done := false; !done; {
 		select {
 		case d := <-w.queue:
+			d.claim()
 			left = append(left, d)
 		default:
 			done = true
@@ -539,6 +553,7 @@ func (w *worker) endSnapshot() {
 		w.mu.Unlock()
 
 		for _, next := range held {
+			next.claimed = new(atomic.Bool)
 			select {
 			case w.queue <- next:
 				w.sentToQueue(next)
@@ -633,6 +648,7 @@ func (w *worker) enqueueBlocking(next delivery) bool {
 	if w.beforeBlockingSend != nil {
 		w.beforeBlockingSend()
 	}
+	next.claimed = new(atomic.Bool)
 	select {
 	case w.queue <- next:
 		// A send that lands after abandon took the queue is never run.

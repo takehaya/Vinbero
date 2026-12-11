@@ -1738,3 +1738,58 @@ func TestSecondLossAfterTStaleUsesFreshTimestamp(t *testing.T) {
 		}
 	})
 }
+
+// A delivery that the worker already dequeued and completed before abandon()
+// ran must not be double-counted or reported as unrun if sentToQueue runs
+// after abandon().
+func TestCompletedDeliveryBeforeAbandonIsNotReportedUnrun(t *testing.T) {
+	var unhandled atomic.Int32
+	w := newWorker("completed", zap.NewNop(),
+		func(context.Context, []byte) ([]byte, error) { return nil, nil },
+		func(error) {}, nil, nil, 0, nil)
+	w.onUnhandled = func() { unhandled.Add(1) }
+	d := delivery{complete: func() {}, claimed: new(atomic.Bool)}
+	w.mu.Lock()
+	w.submitted++
+	w.mu.Unlock()
+	w.queue <- d
+	waitFor(t, "worker processes delivery", w.caughtUp)
+	w.close()
+	if w.abandon() {
+		t.Fatal("completed delivery should not be abandoned")
+	}
+	// Simulate sender resuming sentToQueue after abandon().
+	w.sentToQueue(d)
+	if unhandled.Load() != 0 {
+		t.Fatalf("completed delivery was reported unhandled %d times", unhandled.Load())
+	}
+	w.mu.Lock()
+	submitted, processed := w.submitted, w.processed
+	w.mu.Unlock()
+	if processed != submitted {
+		t.Fatalf("processed = %d, want %d (double-counted)", processed, submitted)
+	}
+}
+
+// A successful noteCleanup must not cancel a newer armCleanupNow that arrived
+// while the earlier cleanup attempt was running.
+func TestNoteCleanupDoesNotCancelNewerArmCleanupNow(t *testing.T) {
+	pol, err := parseInputPolicy(customInputPolicy(1, 0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := newSourceTracker(pol, zap.NewNop())
+	tr.armCleanupNow()
+	tok := tr.cleanupToken()
+	// Newer cleanup request arrives before the first attempt reports success.
+	tr.armCleanupNow()
+	tr.noteCleanup(time.Now(), tok, nil)
+	if !tr.cleanupDue(time.Now()) {
+		t.Fatal("stale noteCleanup(nil) cleared a newer armCleanupNow request")
+	}
+	// Completing with the latest token clears cleanupDue.
+	tr.noteCleanup(time.Now(), tr.cleanupToken(), nil)
+	if tr.cleanupDue(time.Now()) {
+		t.Fatal("matching noteCleanup(nil) left cleanupDue set")
+	}
+}

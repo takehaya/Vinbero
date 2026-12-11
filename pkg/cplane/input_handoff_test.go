@@ -14,13 +14,25 @@ import (
 
 type handoffSource struct {
 	*compositionSource
-	entered, release chan struct{}
+	mu          sync.Mutex
+	entered     chan struct{}
+	release     chan struct{}
+	enteredOnce sync.Once
+}
+
+func (s *handoffSource) setGate(entered, release chan struct{}) {
+	s.mu.Lock()
+	s.entered, s.release = entered, release
+	s.mu.Unlock()
 }
 
 func (s *handoffSource) SnapshotTo(f []bgp.Family, h bgp.RouteHandler) error {
-	if s.entered != nil {
-		close(s.entered)
-		<-s.release
+	s.mu.Lock()
+	entered, release := s.entered, s.release
+	s.mu.Unlock()
+	if entered != nil {
+		s.enteredOnce.Do(func() { close(entered) })
+		<-release
 	}
 	return s.compositionSource.SnapshotTo(f, h)
 }
@@ -99,17 +111,18 @@ func TestInputHandoffRetainsForwardingUntilReplay(t *testing.T) {
 			latest := mupFixture(t)
 			latest[0] = mupFixtureWithTEID(t, 512)[0]
 			src.setRib(latest...)
-			src.entered, src.release = make(chan struct{}), make(chan struct{})
+			entered, release := make(chan struct{}), make(chan struct{})
+			src.setGate(entered, release)
 			released := false
 			defer func() {
 				if !released {
-					close(src.release)
+					close(release)
 				}
 			}()
 			done := make(chan error, 1)
 			go func() { done <- m.Register(context.Background(), next) }()
 			select {
-			case <-src.entered:
+			case <-entered:
 			case err := <-done:
 				t.Fatalf("registration ended before replay: %v", err)
 			case <-time.After(90 * time.Second):
@@ -119,7 +132,7 @@ func TestInputHandoffRetainsForwardingUntilReplay(t *testing.T) {
 			if got := f.v4["10.0.0.1/32"]; got == nil || *got != before || len(f.uplinks) != 1 || len(f.v4) != 2 {
 				t.Fatalf("replacement pruned inherited forwarding: v4=%v uplinks=%v", f.v4, f.uplinks)
 			}
-			close(src.release)
+			close(release)
 			released = true
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -205,11 +218,12 @@ func TestInputHandoffRevocationStillFlushes(t *testing.T) {
 				}
 				return
 			}
-			src.entered, src.release = make(chan struct{}), make(chan struct{})
+			entered, release := make(chan struct{}), make(chan struct{})
+			src.setGate(entered, release)
 			released := false
 			defer func() {
 				if !released {
-					close(src.release)
+					close(release)
 				}
 			}()
 			done := make(chan error, 1)
@@ -221,7 +235,7 @@ func TestInputHandoffRevocationStillFlushes(t *testing.T) {
 				}
 			}()
 			select {
-			case <-src.entered:
+			case <-entered:
 			case err := <-done:
 				t.Fatalf("registration ended before replay: %v", err)
 			case <-time.After(5 * time.Second):
@@ -230,7 +244,7 @@ func TestInputHandoffRevocationStillFlushes(t *testing.T) {
 			if len(f.v4) != 0 || len(f.uplinks) != 0 {
 				t.Fatalf("%s retained revoked or untrusted forwarding: v4=%v uplinks=%v", change, f.v4, f.uplinks)
 			}
-			close(src.release)
+			close(release)
 			released = true
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -285,9 +299,10 @@ func TestInputHandoffWaitsForHealthyInFlightApply(t *testing.T) {
 		t.Fatalf("not a healthy in-flight apply: ready=%t desired=%d applied=%d", ready, desired, applied)
 	}
 
-	src.entered, src.release = make(chan struct{}), make(chan struct{})
+	entered, release := make(chan struct{}), make(chan struct{})
+	src.setGate(entered, release)
 	var replayOnce sync.Once
-	defer replayOnce.Do(func() { close(src.release) })
+	defer replayOnce.Do(func() { close(release) })
 	done := make(chan error, 1)
 	next := handoffRegistration(t, BackendNative)
 	go func() { done <- m.Register(ctx, next) }()
@@ -300,7 +315,7 @@ func TestInputHandoffWaitsForHealthyInFlightApply(t *testing.T) {
 	}
 	finishOnce.Do(func() { close(finishApply) })
 	select {
-	case <-src.entered:
+	case <-entered:
 	case err := <-done:
 		t.Fatalf("replacement ended before replay: %v", err)
 	case <-time.After(5 * time.Second):
@@ -309,7 +324,7 @@ func TestInputHandoffWaitsForHealthyInFlightApply(t *testing.T) {
 	if got := f.v4["10.0.0.1/32"]; got == nil || *got == before || len(f.v4) != 2 || len(f.uplinks) != 1 {
 		t.Fatalf("completed old apply was flushed before replay: v4=%v uplinks=%v", f.v4, f.uplinks)
 	}
-	replayOnce.Do(func() { close(src.release) })
+	replayOnce.Do(func() { close(release) })
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
