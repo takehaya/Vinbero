@@ -231,7 +231,8 @@ func (l *LocalSIDSet) exactSIDEntry(prefix string) (*bpf.SidFunctionEntry, bool,
 // can be installed at prefix (R16p-4). A hold there decides first, as the
 // install will: the plugin's own held key is free to take back, and a hold
 // of another identity at prefix or covering it refuses. Otherwise an owned
-// or present key refuses.
+// or present key refuses. A decap VRF that does not resolve is left to the
+// install, which keeps a new SID's reservation for a retry.
 func (l *LocalSIDSet) checkSIDAvailable(owner bpf.OwnerTag, want LocalSID, prefix string) error {
 	if h, ok := l.sids.(sidHoldOps); ok {
 		id, _ := l.identityOf(owner, want.Name, want.DecapVRF)

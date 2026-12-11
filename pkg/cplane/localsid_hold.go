@@ -162,10 +162,15 @@ func (l *LocalSIDSet) ownHeldKey(owner bpf.OwnerTag, got AllocatedSID) bool {
 }
 
 // checkReinstall checks, before got's entry is removed to install want at
-// target, what the install will meet (R16p-4): a moved prefix must be
-// available, and at the same prefix no hold of another identity may cover
-// it. Either refusal leaves the current SID in place.
+// target, what the install will meet (R16p-4): the decap VRF must
+// resolve, a moved prefix must be available, and at the same prefix no
+// hold of another identity may cover it. Any refusal leaves the current SID
+// in place.
 func (l *LocalSIDSet) checkReinstall(owner bpf.OwnerTag, want LocalSID, got AllocatedSID, target string) error {
+	id, err := l.identityOf(owner, want.Name, want.DecapVRF)
+	if err != nil {
+		return err
+	}
 	if target != got.dispatchPrefix() {
 		return l.checkSIDAvailable(owner, want, target)
 	}
@@ -173,7 +178,6 @@ func (l *LocalSIDSet) checkReinstall(owner bpf.OwnerTag, want LocalSID, got Allo
 	if !ok {
 		return nil
 	}
-	id, _ := l.identityOf(owner, want.Name, want.DecapVRF)
 	if _, err := h.SidHeldForInstall(target, owner, id); err != nil {
 		return fmt.Errorf("local sid %s: %w", target, err)
 	}

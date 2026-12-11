@@ -257,3 +257,27 @@ func TestLocalSIDReinstallUnderAHoldKeepsTheSID(t *testing.T) {
 		t.Errorf("the current SID after the refused reinstall: %+v %v %v", e, ok, err)
 	}
 }
+
+// A SID that decaps into a VRF is to be installed again, and its VRF does
+// not resolve now: the change is refused before the current SID is
+// removed, since the install would fail on the same resolve.
+func TestLocalSIDReinstallWithAnUnresolvedVRFKeepsTheSID(t *testing.T) {
+	objs := holdObjects(t)
+	m := holdMapOps(t, objs, true)
+	store := newTestStore(t)
+	resolves := func(string) (uint32, error) { return 7, nil }
+	first := persistentSet(t, store, inventoryAllocator(t), m, m, resolves)
+	got, _, err := first.Apply(ownerA, []LocalSID{{Name: "x", Locator: "main", Slot: 33, DecapVRF: "blue"}}, unlimited)
+	if err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	prefix := got[0].dispatchPrefix()
+
+	next := persistentSet(t, reopenInventory(t, store), inventoryAllocator(t), m, m, noDecap)
+	if _, _, err := next.Apply(ownerA, []LocalSID{{Name: "x", Locator: "main", Slot: 34, DecapVRF: "blue"}}, unlimited); err == nil {
+		t.Fatal("reinstall with an unresolved VRF succeeded")
+	}
+	if e, ok, err := m.GetSidFunctionExact(prefix); err != nil || !ok || e.Action != 33 {
+		t.Errorf("the current SID after the refused reinstall: %+v %v %v", e, ok, err)
+	}
+}
