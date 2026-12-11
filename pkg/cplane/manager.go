@@ -2085,7 +2085,7 @@ func (m *Manager) sweepSources(p *plugin) time.Duration {
 		m.repaySnapshotDebt(p)
 	}
 	next := p.ops.sweepCondemned(false, false)
-	if wait := p.ops.expireRestored(time.Now()); wait > 0 && (next == 0 || wait < next) {
+	if wait := p.ops.expireRestored(); wait > 0 && (next == 0 || wait < next) {
 		next = wait
 	}
 	return next

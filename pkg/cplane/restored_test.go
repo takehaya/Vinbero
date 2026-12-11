@@ -364,3 +364,71 @@ func TestEpochBegunBeforeTheDecisionKeepsRestoredGroups(t *testing.T) {
 		t.Fatal("an epoch begun before the decision removed the restored group")
 	}
 }
+
+// A decision RestartDecided records while the adoption has not yet taken
+// the apply lock (the adoption read the decision as not made) stays made:
+// the bound after it removes the restored group nothing took over. The
+// test runs the two in the order that interleaving leaves them.
+func TestDecisionBeforeTheAdoptionStays(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 1)
+	_, p := r.restart(t, r.firstRun(t), true)
+	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
+	decided := time.Now()
+	p.ops.decideRestored(decided)
+	if _, err := p.ops.adoptRestored(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	p.ops.mu.Lock()
+	kept := p.ops.restoredState.decided
+	p.ops.mu.Unlock()
+	if !kept {
+		t.Fatal("the adoption undid the restart decision")
+	}
+	p.input.sweeper.wake()
+	waitFor(t, "the restored group to go at the bound", func() bool { return !installed(r.ops, "10.1.9.0/24") })
+}
+
+// An owner record without an entry, which a deletion stopped part way
+// leaves, makes the maps no sound record of the owner's applies: the
+// adoption fails, and the restart flushes the owner's headends as before.
+func TestBareOwnerRecordFlushesAtTheRestart(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 30)
+	m := r.firstRun(t)
+	owner := current(m).ops.owner
+	r.ops.mu.Lock()
+	r.ops.owner4[maskKey("10.1.7.0/24")] = owner
+	r.ops.mu.Unlock()
+	_, p := r.restart(t, m, true)
+	if keys := p.ops.restoredKeys(); len(keys) != 0 {
+		t.Fatalf("restored groups adopted over an unsound record: %q", keys)
+	}
+	if writes := r.ops.takeWrites(); !slices.Contains(writes, "delete v4 10.1.9.0/24") {
+		t.Fatalf("the restart did not flush: writes %v", writes)
+	}
+}
+
+// The bound is measured when the expiry holds the apply lock: a sweep that
+// waited for it behind another apply past the bound removes the restored
+// group at once, rather than wait the bound again. The bound is an hour
+// until the decision's own sweep is done, so the sweep this test runs is
+// the only one that can remove the group.
+func TestBoundIsReadUnderTheApplyLock(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 1)
+	m, p := r.restart(t, r.firstRun(t), true)
+	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
+	p.ops.applyMu.Lock()
+	p.ops.restoredHoldOverride = time.Hour
+	p.ops.applyMu.Unlock()
+	m.RestartDecided()
+	decided := time.Now()
+	waitDelivered(t, m, "custom-behavior")
+	p.ops.applyMu.Lock()
+	p.ops.restoredHoldOverride = time.Second
+	swept := make(chan time.Duration, 1)
+	go func() { swept <- m.sweepSources(p) }()
+	time.Sleep(time.Until(decided.Add(1500 * time.Millisecond)))
+	p.ops.applyMu.Unlock()
+	if wait := <-swept; wait > 0 || installed(r.ops, "10.1.9.0/24") {
+		t.Fatalf("a sweep that waited past the bound for the apply lock waits %v more", wait)
+	}
+}

@@ -102,16 +102,17 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided bool) (int, error
 		}
 	}
 	// The maps' entries become the reconciler's record, so the replay's
-	// declaration writes only what differs from them. Without a record
-	// (zero) its first apply rewrites them in place.
+	// declaration writes only what differs from them. A record that cannot
+	// be made is an error: the caller flushes.
 	stamp, err := p.headend.AdoptHeld(p.owner)
 	if err != nil {
 		return removed, err
 	}
 	p.groups.stamp = stamp
 	p.mu.Lock()
-	p.restoredState = restoredState{}
-	if decided {
+	// RestartDecided may have decided between the caller's reading of the
+	// decision and this: a decision once made stays.
+	if decided && !p.restoredState.decided {
 		p.decideRestoredLocked(time.Now())
 	}
 	p.mu.Unlock()
@@ -172,13 +173,15 @@ func (p *PluginOps) restoredSweepDueLocked(epoch uint64) bool {
 
 // expireRestored removes the restored groups left restoredHoldAfterDecision
 // after the decision, whatever the replays did. It returns how long until it is due,
-// zero when nothing waits.
-func (p *PluginOps) expireRestored(now time.Time) time.Duration {
+// zero when nothing waits. The time is read under applyMu: a wait for
+// another plugin's apply must not move the bound.
+func (p *PluginOps) expireRestored() time.Duration {
 	if p.groups.sources == nil {
 		return 0
 	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	now := time.Now()
 	keys := p.groups.restored()
 	p.mu.Lock()
 	st := p.restoredState

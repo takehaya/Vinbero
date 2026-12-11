@@ -214,14 +214,17 @@ func (x *familySet) recordAfter(now time.Time) *appliedSet {
 	return x.base
 }
 
+// ErrUnsoundRecord: the owner reserves a key without an entry, so what the
+// maps hold cannot become its record.
+var ErrUnsoundRecord = errors.New("owner reserves keys without entries")
+
 // AdoptHeld makes what the maps hold under owner the reconciler's record of
 // the owner's applies, leasing every key, as a full apply that declared
 // exactly that would, but without writing. It returns the record's stamp,
 // for ApplyDelta: a later declaration then writes only what differs. It is
 // for an owner whose entries an earlier run of the daemon wrote. A key the
-// owner reserves without an entry makes the record unsound, so it returns
-// zero and records nothing; the next apply is then a full one. On an error
-// nothing is recorded or leased.
+// owner reserves without an entry makes the record unsound: it returns
+// ErrUnsoundRecord. On an error nothing is recorded or leased.
 func (r *Reconciler) AdoptHeld(owner bpf.OwnerTag) (Stamp, error) {
 	if owner == "" {
 		return 0, bpf.ErrEmptyOwner
@@ -252,7 +255,7 @@ func (r *Reconciler) AdoptHeld(owner bpf.OwnerTag) (Stamp, error) {
 		}
 		if len(reserved) != len(held) {
 			release()
-			return 0, nil
+			return 0, fmt.Errorf("adopt %s: %w: %d keys reserved, %d entries", af, ErrUnsoundRecord, len(reserved), len(held))
 		}
 		entries := make(map[ID]bpf.HeadendEntry, len(held))
 		ids := make([]ID, 0, len(held))
