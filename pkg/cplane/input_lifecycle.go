@@ -297,6 +297,25 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict bool) []error {
 		p.groups.reset()
 		return errs
 	}
+	if p.groups.stamp != 0 && p.trySparingDeltaLocked(keep) {
+		return nil
+	}
+	// Fallback when records are out of sync (stamp == 0 after a prior failure)
+	// or the delta failed: prune each family independently so a persistent
+	// failure in one family cannot block pruning the other.
+	p.headend.ForgetApplied(p.owner)
+	want := recordedHeadendsOf(p.groups.groups, keep)
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		if _, err := p.headend.ApplySet(p.owner, af, desiredHeadends(want[af]), -1); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	p.headend.ForgetApplied(p.owner)
+	p.groups.keepOnly(keep)
+	return errs
+}
+
+func (p *PluginOps) trySparingDeltaLocked(keep map[string]bool) bool {
 	var replaces []groupReplace
 	for key := range p.groups.groups {
 		if !keep[key] {
@@ -306,22 +325,14 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict bool) []error {
 	sort.Slice(replaces, func(i, j int) bool { return replaces[i].key < replaces[j].key })
 	txn, err := p.groups.begin(replaces)
 	if err != nil {
-		return []error{err}
-	}
-	if p.groups.stamp == 0 {
-		// Reconciler records are out of sync (e.g. after a previous failed
-		// cleanup); force a full scan so any owed removals not in the store
-		// are pruned too.
-		p.headend.ForgetApplied(p.owner)
+		return false
 	}
 	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, -1, txn.full)
 	if err != nil {
-		p.headend.ForgetApplied(p.owner)
-		p.groups.keepOnly(keep)
-		return []error{err}
+		return false
 	}
 	txn.commit(stamp)
-	return nil
+	return true
 }
 
 // InputState reports host-enforced readiness, independent of guest diagnostics.
