@@ -442,13 +442,17 @@ func (l *LocalSIDSet) ReleaseUnadopted(owner bpf.OwnerTag) error {
 	if l.inventory != nil {
 		remove = l.removePersistent
 	}
+	var firstErr error
 	for _, got := range stale {
 		if err := remove(owner, got); err != nil {
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		l.mu.Lock()
 		delete(l.live[owner], got.Name)
 		l.mu.Unlock()
 	}
-	return nil
+	return firstErr
 }

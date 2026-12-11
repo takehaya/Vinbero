@@ -256,10 +256,6 @@ func (p *PluginOps) pruneAndReleaseSIDsLocked(strict bool, errs []error) (bool, 
 	if len(errs) == 0 && p.localSIDs != nil {
 		if err := p.localSIDs.ReleaseOwnerIf(p.owner, func() bool { return p.releasesSIDs(strict) }); err != nil {
 			errs = append(errs, err)
-		} else if !strict {
-			if err := p.localSIDs.ReleaseUnadopted(p.owner); err != nil {
-				errs = append(errs, err)
-			}
 		}
 	}
 	if strict || p.releasesSIDs(false) {
