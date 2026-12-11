@@ -382,3 +382,69 @@ func TestSIDPortsWithoutACTwoVRFsOnOneTable(t *testing.T) {
 		})
 	}
 }
+
+func closedDevices(t *testing.T, m *Manager, devs map[string]Device) {
+	t.Helper()
+	for name, d := range devs {
+		if _, err := m.SetDevice(name, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func memberNames(got []MemberWithoutAC) []string {
+	var out []string
+	for _, f := range got {
+		out = append(out, f.VRF+"/"+f.Interface)
+	}
+	return out
+}
+
+// A closed VRF's record whose device went outside Vinbero keeps its
+// ifindex; the kernel gave it to a bridge. The bridge's port is no member
+// of the VRF: its packets do not reach the VRF's unreachable default.
+func TestMembersWithoutACIgnoresAStaleRecord(t *testing.T) {
+	m := NewManager()
+	closedDevices(t, m, map[string]Device{"vrf-gone": {TableID: 100, Ifindex: 20}})
+	links := Links{
+		9:  {Name: "eth9", XDP: true, Master: 20},
+		20: {Name: "br0"},
+	}
+	if got := memberNames(m.MembersWithoutAC(links, "")); len(got) != 0 {
+		t.Errorf("members without AC = %v, want none", got)
+	}
+}
+
+// Two closed VRFs on one table: each port is named under the VRF whose
+// device it is enslaved to, whatever ifindexes the records stored.
+func TestMembersWithoutACTwoClosedVRFsOnOneTable(t *testing.T) {
+	m := NewManager()
+	closedDevices(t, m, map[string]Device{
+		"vrf-a": {TableID: 100, Ifindex: 21},
+		"vrf-b": {TableID: 100, Ifindex: 20},
+	})
+	links := Links{
+		8:  {Name: "eth8", XDP: true, Master: 21},
+		9:  {Name: "eth9", XDP: true, Master: 20},
+		20: {Name: "vrf-a", IsVrf: true, VrfTable: 100},
+		21: {Name: "vrf-b", IsVrf: true, VrfTable: 100},
+	}
+	got := memberNames(m.MembersWithoutAC(links, ""))
+	if want := []string{"vrf-b/eth8", "vrf-a/eth9"}; !slices.Equal(got, want) {
+		t.Errorf("members without AC = %v, want %v", got, want)
+	}
+}
+
+// A closed VRF adopted through a device's altname keeps its members.
+func TestMembersWithoutACFindsTheDeviceByAltname(t *testing.T) {
+	m := NewManager()
+	closedDevices(t, m, map[string]Device{"tenant-production": {TableID: 100, Ifindex: 20}})
+	links := Links{
+		9:  {Name: "eth9", XDP: true, Master: 20},
+		20: {Name: "vrf0", AltNames: []string{"tenant-production"}, IsVrf: true, VrfTable: 100},
+	}
+	got := memberNames(m.MembersWithoutAC(links, ""))
+	if want := []string{"tenant-production/eth9"}; !slices.Equal(got, want) {
+		t.Errorf("members without AC = %v, want %v", got, want)
+	}
+}

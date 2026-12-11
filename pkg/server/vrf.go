@@ -91,8 +91,9 @@ type VrfServer struct {
 	// members reads the ports of one VRF device and their VLAN parents
 	// (vrf.SnapshotMembers), for the member check after a VLAN AC removal.
 	members func(vrfIfindex uint32) (vrf.Links, error)
-	// linkByName reads one interface by name (vrf.SnapshotLink), used when
-	// checking an untagged AC without an attachment tracker.
+	// linkByName reads one interface by name (vrf.SnapshotLink): a closed
+	// VRF's device before the member check after an AC removal, and the
+	// port of an untagged AC without an attachment tracker.
 	linkByName func(name string) (vrf.Links, error)
 	// linkByIndex reads one interface by ifindex (vrf.SnapshotLinkByIndex),
 	// for checking an untagged AC port (including a renamed one) without
@@ -1043,8 +1044,7 @@ func (s *VrfServer) acRemoveLocked(req *connect.Request[v1.VrfAcRemoveRequest]) 
 // is uncertain and its ifindex is unknown, it falls back to checking all ports
 // of the VRF.
 func (s *VrfServer) warnMembersWithoutAC(name string, ac vrf.AC) {
-	ifindex, closed := s.mgr.ClosedDevice(name)
-	if !closed {
+	if !s.mgr.ClosedTableOf(name) {
 		return
 	}
 	var (
@@ -1059,10 +1059,19 @@ func (s *VrfServer) warnMembersWithoutAC(name string, ac vrf.AC) {
 		attachedIfindex = idx
 		unknownIfindex = idx == 0
 	}
-	var (
-		links vrf.Links
-		err   error
-	)
+	// The VRF's device is the link named as the VRF (an altname too), not
+	// the ifindex its record stored, which the kernel may have given to
+	// another link; every read below is checked with the device in it.
+	device, err := s.linkByName(name)
+	if err != nil {
+		s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
+		return
+	}
+	ifindex, closed := s.mgr.ClosedDevice(name, device)
+	if !closed {
+		return
+	}
+	var links vrf.Links
 	switch {
 	case unknownIfindex:
 		links, err = s.members(ifindex)
@@ -1070,7 +1079,7 @@ func (s *VrfServer) warnMembersWithoutAC(name string, ac vrf.AC) {
 			s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
 			return
 		}
-		s.mgr.WarnMembersWithoutAC(links, name, s.logger)
+		s.mgr.WarnMembersWithoutAC(withLinks(links, device), name, s.logger)
 		return
 	case ac.VLAN == 0 && attachedIfindex != 0:
 		links, err = s.linkByIndex(attachedIfindex)
@@ -1083,7 +1092,19 @@ func (s *VrfServer) warnMembersWithoutAC(name string, ac vrf.AC) {
 		s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
 		return
 	}
-	s.mgr.WarnMembersWithoutACFor(links, name, ac, attachedIfindex, s.logger)
+	s.mgr.WarnMembersWithoutACFor(withLinks(links, device), name, ac, attachedIfindex, s.logger)
+}
+
+// withLinks returns a copy of links with extra's entries added.
+func withLinks(links, extra vrf.Links) vrf.Links {
+	out := make(vrf.Links, len(links)+len(extra))
+	for i, l := range links {
+		out[i] = l
+	}
+	for i, l := range extra {
+		out[i] = l
+	}
+	return out
 }
 
 func (s *VrfServer) VrfSetPolicy(
