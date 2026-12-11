@@ -124,6 +124,43 @@ func TestAllocateUsableReservedSIDKeyReservedDuringTheCheck(t *testing.T) {
 	}
 }
 
+// The key is reserved by another call while usable refuses the checked
+// function in a 2-function pool: the existing reservation is returned instead
+// of ErrPoolExhausted, and the refused function is freed.
+func TestAllocateUsableReservedSIDKeyReservedDuringRefusedCheck(t *testing.T) {
+	m := NewManager()
+	if err := m.Add(&Locator{
+		Name: "L", Prefix: netip.MustParsePrefix("fd00:1:1::/48"),
+		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
+		Behavior: BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0x11,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("refused")
+	var first netip.Addr
+	sid, r, err := m.AllocateUsableReservedSID("k", "L", func(netip.Prefix) error {
+		s, _, err := m.AllocateReservedSID("k", "L")
+		if err != nil {
+			t.Fatal(err)
+		}
+		first = s
+		return refused
+	})
+	if err != nil || sid != first || r.Key != "k" {
+		t.Fatalf("got %v %+v %v, want the reservation made during the refused check (%v)", sid, r, err, first)
+	}
+	checked := netip.MustParseAddr("fd00:1:1:10::")
+	if first == checked {
+		t.Fatalf("the concurrent reservation took the checked function %v", checked)
+	}
+	if _, ok := m.BindingOf(checked); ok {
+		t.Error("the refused function stays bound")
+	}
+	if len(m.reservedSIDs) != 1 {
+		t.Errorf("reserved SIDs %v, want one", m.reservedSIDs)
+	}
+}
+
 // The locator is removed while the SID is checked: refused, and nothing is
 // reserved for the key.
 func TestAllocateUsableReservedSIDLocatorGone(t *testing.T) {

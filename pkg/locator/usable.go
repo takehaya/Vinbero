@@ -127,6 +127,9 @@ func (m *Manager) AllocateUsableReservedSID(key, locatorName string, usable func
 	for {
 		a, err := m.allocate(locatorName, nil)
 		if err != nil {
+			if sid, r, ok, herr := m.existingReservation(key, locatorName); ok {
+				return sid, r, herr
+			}
 			return netip.Addr{}, SIDReservation{}, errors.Join(err, last)
 		}
 		last = usable(a.functionRange())
@@ -142,10 +145,19 @@ func (m *Manager) AllocateUsableReservedSID(key, locatorName string, usable func
 			return netip.Addr{}, SIDReservation{}, fmt.Errorf("%w: %q was removed while its SID was checked", ErrLocatorNotFound, locatorName)
 		}
 		refused = append(refused, a)
+		if sid, r, ok, herr := m.existingReservation(key, locatorName); ok {
+			return sid, r, herr
+		}
 		if len(refused) >= maxUsableSkips {
 			return netip.Addr{}, SIDReservation{}, last
 		}
 	}
+}
+
+func (m *Manager) existingReservation(key, locatorName string) (netip.Addr, SIDReservation, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.reservationLocked(key, locatorName)
 }
 
 // heldReservation returns the reservation key already holds, as
