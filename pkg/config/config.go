@@ -476,9 +476,10 @@ type SettingConfig struct {
 	// that installer may install there again (`vinbero sid hold` lists and
 	// releases holds). 0, the default, deletes the address at once, and a
 	// start with 0 ends the holds an earlier run left. With a hold time, the
-	// BGP exporter, EVPN and SidFunctionCreate with a locator_ref allocate
-	// around held addresses; plugin SID allocation does not yet, so a plugin
-	// SID given an address held for another installer is refused.
+	// BGP exporter, EVPN, SidFunctionCreate with a locator_ref and plugin
+	// local SIDs allocate around held addresses. A plugin SID is held for its
+	// plugin's name, the SID's name and its decap VRF, not for the plugin's
+	// module: a plugin registered again under the same name takes it back.
 	SidHoldTimeSec uint32 `yaml:"sid_hold_time_sec,omitempty" default:"0"`
 }
 
