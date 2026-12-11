@@ -133,6 +133,10 @@ type sourcePath struct {
 	// as the groups indexed at the loss were. They go with the path.
 	lossGen uint64
 	lossAt  time.Time
+	// equalDrop records a newest-seen drop whose value matched handed at the
+	// time of the drop: if an older queued event is handed afterwards and
+	// diverges from it, the path becomes lost as of equalDrop.at.
+	equalDrop *droppedEvent
 	// outGen is the generation of the last event that took the path out
 	// of a context: a group checked before it is condemned when indexed.
 	// A path is forgotten only after such an event or a replay's start, so
@@ -146,6 +150,21 @@ type seenEvent struct {
 	contextKey string
 	digest     [32]byte
 	withdraw   bool
+}
+
+type droppedEvent struct {
+	seq        uint64
+	contextKey string
+	digest     [32]byte
+	withdraw   bool
+	at         time.Time
+}
+
+func (d *droppedEvent) differsFrom(handed []string, contextKey string, digest [32]byte) bool {
+	if d.withdraw || handed == nil {
+		return d.withdraw != (handed == nil)
+	}
+	return d.digest != digest || d.contextKey != contextKey
 }
 
 // routeDigest is a collision-resistant fingerprint of the complete
@@ -226,6 +245,9 @@ func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (gone bool) {
 	out := path != nil && path.takenOut(contexts)
 	if path != nil {
 		path.lastSeq = max(path.lastSeq, seq)
+		if path.equalDrop != nil && seq > path.equalDrop.seq {
+			path.equalDrop = nil
+		}
 		path.seen = &seenEvent{seq: seq, contexts: contexts, contextKey: contextKey, digest: digest, withdraw: r.IsWithdraw}
 	}
 	condemned := t.condemnLocked(h, path, contexts, seq)
@@ -428,9 +450,20 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 	} else {
 		found = t.dueLocked(seq)
 	}
-	if path != nil && !t.closed && t.policy.perGroup && path.differs(seq) {
-		path.lostSeq = seq
-		found = t.lostLocked(h, path) || found
+	if path != nil && !t.closed && t.policy.perGroup {
+		if path.differs(seq) {
+			path.lostSeq = seq
+			path.equalDrop = nil
+			found = t.lostLocked(h, path, time.Now()) || found
+		} else if s := path.seen; s != nil && s.seq == seq {
+			path.equalDrop = &droppedEvent{
+				seq:        seq,
+				contextKey: s.contextKey,
+				digest:     s.digest,
+				withdraw:   s.withdraw,
+				at:         time.Now(),
+			}
+		}
 	}
 	t.mu.Unlock()
 	if found {
@@ -458,14 +491,13 @@ func (p *sourcePath) differs(seq uint64) bool {
 // T_stale. A declaration of the group applied after the plugin was handed
 // the path's current state carries a newer stamp and is spared. The caller
 // holds t.mu.
-func (t *sourceTracker) lostLocked(h uint64, path *sourcePath) bool {
-	now := time.Now()
+func (t *sourceTracker) lostLocked(h uint64, path *sourcePath, at time.Time) bool {
 	t.gen++
 	path.lossGen = t.gen
-	if path.lossAt.IsZero() || !now.Before(path.lossAt.Add(t.stale)) {
-		path.lossAt = now
+	if path.lossAt.IsZero() || !at.Before(path.lossAt.Add(t.stale)) {
+		path.lossAt = at
 	}
-	return t.affectLocked(maps.Keys(t.named[h]), now)
+	return t.affectLocked(maps.Keys(t.named[h]), at)
 }
 
 // affectAll affects every group naming a source, after a trap: the
@@ -607,12 +639,13 @@ func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, 
 		return
 	}
 	h := t.handle(key)
+	wake := false
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.handing = append(t.handing, seq)
 	path := t.paths[h]
 	if path == nil {
 		if t.overflowed || len(contexts) == 0 || t.closed {
+			t.mu.Unlock()
 			return
 		}
 		path = &sourcePath{key: key, outGen: t.gen}
@@ -626,16 +659,29 @@ func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, 
 		// may be older, whatever its sequence.
 		path.lostSeq = 0
 	}
+	if ed := path.equalDrop; ed != nil {
+		if seq >= ed.seq && (t.replayStart > ed.seq || path.seen != nil && path.seen.seq == seq) {
+			path.equalDrop = nil
+		} else if !t.closed && t.policy.perGroup && ed.differsFrom(contexts, contextKey, digest) {
+			path.lostSeq = ed.seq
+			path.equalDrop = nil
+			wake = t.lostLocked(h, path, ed.at)
+		}
+	}
 	if path.seen != nil && path.seen.seq == seq {
 		path.seen = nil
 	}
 	t.forgetLocked(h, path)
+	t.mu.Unlock()
+	if wake {
+		t.wake()
+	}
 }
 
 // forgetLocked drops a path the tracker has nothing to say about. The
 // caller holds t.mu.
 func (t *sourceTracker) forgetLocked(h uint64, path *sourcePath) {
-	if path.handed == nil && path.seen == nil && !path.collided && path.lostSeq == 0 {
+	if path.handed == nil && path.seen == nil && !path.collided && path.lostSeq == 0 && path.equalDrop == nil {
 		delete(t.paths, h)
 	}
 }
@@ -690,16 +736,28 @@ func (t *sourceTracker) live(sources []uint64, ctx string) bool {
 	return t.liveLocked(sources, ctx)
 }
 
-func (t *sourceTracker) liveLocked(sources []uint64, ctx string) bool {
+func (t *sourceTracker) presentInContextLocked(sources []uint64, ctx string) bool {
 	if t.overflowed {
 		return false
 	}
 	for _, h := range sources {
 		path := t.paths[h]
-		if path == nil || path.collided || path.lostSeq != 0 || !slices.Contains(path.handed, ctx) {
+		if path == nil || path.collided || !slices.Contains(path.handed, ctx) {
 			return false
 		}
 		if s := path.seen; s != nil && !slices.Contains(s.contexts, ctx) {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *sourceTracker) liveLocked(sources []uint64, ctx string) bool {
+	if !t.presentInContextLocked(sources, ctx) {
+		return false
+	}
+	for _, h := range sources {
+		if t.paths[h].lostSeq != 0 {
 			return false
 		}
 	}
@@ -741,7 +799,7 @@ func (t *sourceTracker) name(key string, g *outputGroup, add bool) {
 // losses and traps since its check affected the groups indexed then. The
 // caller holds t.mu.
 func (t *sourceTracker) staleLocked(key string, g *outputGroup) bool {
-	if t.liveLocked(g.sources, g.context) && !t.outSinceLocked(g) {
+	if t.presentInContextLocked(g.sources, g.context) && !t.outSinceLocked(g) {
 		return t.lostSinceLocked(key, g)
 	}
 	t.gen++

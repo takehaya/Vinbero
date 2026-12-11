@@ -1793,3 +1793,76 @@ func TestNoteCleanupDoesNotCancelNewerArmCleanupNow(t *testing.T) {
 		t.Fatal("matching noteCleanup(nil) left cleanupDue set")
 	}
 }
+
+// Under KEEP, if an attribute-only update is dropped between declarable() and
+// name() (so lostSeq is still non-zero when the group is indexed), the group
+// gets the T_stale grace period rather than immediate removal.
+func TestLateIndexedGroupAfterAttributeDropKeepsTStale(t *testing.T) {
+	pol, err := parseInputPolicy(customInputPolicy(1, 0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := newSourceTracker(pol, zap.NewNop())
+	tr.stale = time.Minute
+	r0 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+	r1 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::2"))
+	key, ok := inputSDKRoute(r0).BGPKey()
+	if !ok {
+		t.Fatal("missing BGPKey")
+	}
+	h := tr.handle(key)
+	tr.hand(key, 1, []string{"vpn"}, "vpn", routeDigest(r0))
+	ok, gen := tr.declarable(&v1.PluginGroupReplace{
+		Key: "10.1.0.0/24", Context: "vpn", Sources: []uint64{h},
+		Headends: []*v1.PluginHeadendEntry{{}},
+	})
+	if !ok {
+		t.Fatal("path should be live before drop")
+	}
+	// Attribute-only update dropped while group is not indexed yet (lostSeq != 0).
+	tr.see(r1, 2)
+	tr.dropped(r1, 2)
+	tr.name("10.1.0.0/24", &outputGroup{context: "vpn", sources: []uint64{h}, gen: gen}, true)
+	if due, _ := tr.takeDue(time.Now(), false); len(due) != 0 {
+		t.Fatalf("KEEP group indexed while lostSeq!=0 expired immediately instead of waiting T_stale: %+v", due)
+	}
+	if due, _ := tr.takeDue(time.Now().Add(2*time.Minute), false); len(due) != 1 || due[0].key != "10.1.0.0/24" {
+		t.Fatalf("KEEP group did not expire at T_stale: %+v", due)
+	}
+}
+
+// If A is handed, B (seq=3) is queued, and A (seq=4, equal to handed) is
+// dropped, then handing B (seq=3) afterwards diverges from the dropped A and
+// marks the path lost as of the original drop timestamp.
+func TestEqualDropFollowedByOlderQueuedDeliveryMarksLost(t *testing.T) {
+	pol, err := parseInputPolicy(customInputPolicy(1, 0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := newSourceTracker(pol, zap.NewNop())
+	tr.stale = 200 * time.Millisecond
+	rA := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+	rB := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::2"))
+	key, ok := inputSDKRoute(rA).BGPKey()
+	if !ok {
+		t.Fatal("missing BGPKey")
+	}
+	h := tr.handle(key)
+	tr.hand(key, 1, []string{"vpn"}, routeContextKey(rA), routeDigest(rA))
+	tr.name("10.1.0.0/24", &outputGroup{context: "vpn", sources: []uint64{h}, gen: 0}, true)
+	// B (seq=3) seen and queued; A (seq=4, equal to handed A) seen and dropped.
+	tr.see(rB, 3)
+	tr.see(rA, 4)
+	tr.dropped(rA, 4)
+	if !tr.live([]uint64{h}, "vpn") {
+		t.Fatal("equal drop should not mark path lost while handed is still A")
+	}
+	// Worker now delivers older queued B (seq=3), diverging from dropped A (seq=4).
+	tr.hand(key, 3, []string{"vpn"}, routeContextKey(rB), routeDigest(rB))
+	if tr.live([]uint64{h}, "vpn") {
+		t.Fatal("delivering older queued B after equal drop A must mark path lost")
+	}
+	if due, _ := tr.takeDue(time.Now().Add(time.Second), false); len(due) != 1 || due[0].key != "10.1.0.0/24" {
+		t.Fatalf("group was not condemned at T_stale after diverging from equal drop: %+v", due)
+	}
+}
