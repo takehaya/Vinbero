@@ -23,9 +23,11 @@ import (
 // without the path that leads there. Production code moves only through
 // moveLocked.
 func forceGeneration(p *PluginOps, s generationState) {
+	p.mu.Lock()
 	p.genMu.Lock()
 	p.gen = s
 	p.genMu.Unlock()
+	p.mu.Unlock()
 }
 
 func fenced(p *plugin) bool { return p.ops.generation().fenced() }

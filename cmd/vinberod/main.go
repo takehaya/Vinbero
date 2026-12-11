@@ -410,6 +410,7 @@ func buildDaemonCplaneManager(
 	return cplane.NewManager(cplane.ManagerConfig{
 		AllowNative:            cfg.Setting.CplanePlugins.NativeEnabled,
 		Source:                 routeDemux,
+		SIDHoldTime:            time.Duration(cfg.Setting.SidHoldTimeSec) * time.Second,
 		AwaitRestartDecision:   cfg.Setting.GracefulRestart.Enabled,
 		RetryForwardingCleanup: bc.applier.RetryMUPOwnedCleanup,
 		ResolveInputTarget: func(ev bgp.RouteEvent) (string, uint16, bool) {
