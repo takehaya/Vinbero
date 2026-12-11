@@ -547,7 +547,7 @@ demux が受けた event が path を取り下げるか context から外すと�
 対象を記録するだけで、map には書きません。対象の group を消すのは、その event
 を運んだ配送が plugin から戻ったときです。戻り方は問いません。queue が event
 を捨てたときは、別の goroutine がすぐに消します。配送が遅れていても、demux が
-event を受けてから 5 秒たてば消します。配送が trap したときは、instance を
+event を受けてから T_stale (既定 5 秒、入力の喪失と T_stale の節) たてば消します。配送が trap したときは、instance を
 再起動する前に消します。plugin がその配送の中で同じ key の group を有効な
 source で宣言し直していれば、その group は消しません。消すのに失敗した group
 は対象のまま残り、まだ適用していない宣言として数えます。失敗した削除は 1 秒
@@ -579,6 +579,103 @@ group を消します。
 `max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が
 始まるまで有効な source はありません。composition の headend、source を挙げ
 ない group、local SID、広告は、この節の対象外です。
+
+### 入力の喪失と T_stale
+
+input policy を持つ plugin では、入力の失い方と `on_input_loss` の指定によって
+host の扱いが変わります。
+
+queue があふれて live event を捨てたときは、`on_input_loss` の指定に応じて
+処理が分かれます。replay の保留を解くときに queue に収まらずに捨てた event も
+同じ扱いです。
+
+- `KEEP` (既定): 捨てた event が触れた path だけを調べます。その path について
+  plugin に最後に渡した `PluginRoute` の内容 (NLRI、nexthop、community、
+  large community、extended community、local preference、MED、AS path、MUP や
+  EVPN 情報を含む全 field) と違うときに、その path を挙げる group が影響を受けます。
+  影響を受けた group は、event を捨てた時点から最大 T_stale の間は最後の状態で
+  転送し、その後に host が消します。
+- `REMOVE`: `KEEP` と同じく捨てた event が触れた path だけを調べ、内容が違うときに
+  影響を受けた group を host がすぐに消します。
+- `STRICT`: 1 件でも入力を失うと、すべての group と source を挙げない出力を
+  すぐに消します。`stale_seconds` に 0 より大きい値を指定すると登録を拒否します。
+
+`KEEP` と `REMOVE` では、渡した内容と同じ event や、より新しい event に
+追い越された event では何も変わりません。影響を受けた path は、その path について
+受けた最新の live event か、event を捨てた後に始まった replay の写しを plugin に
+渡すまで有効でなく、それを挙げる宣言は適用しません。それより前に始まった replay
+の写しは、捨てた event より古いことがあるためです。
+
+取り下げた状態は残しません。取り下げや context からの除外のように、source を
+group の context から外す event を捨てたときは、どれを選んでも host がその
+group をすぐに消します (source の取り下げの節)。`KEEP` で残るのは、source が
+context に残ったまま属性などが変わった group だけです。
+
+plugin が現在の内容を受け取った後にその key の宣言を適用すると、影響は終わり
+ます。`REMOVE` で消えた group は、その宣言で戻ります。影響を受けていない group
+は、捨てた event を理由に消えることはありません。
+
+event を捨てる前に確かめた宣言の group は、後から記録に入っても、捨てた時点から
+影響を受けたものとして扱います。宣言を確かめた後で event を捨て、plugin が追い
+ついてから group を適用した場合や、登録の引き継ぎで新しい instance が group を
+受け継いだ場合です。host は path ごとに、最後に入力を失ったときの番号と最初に
+失った時刻を残し、引き継ぎではそれを新しい instance に渡します。trap も同じように
+記録します。前の instance が消す対象にした group は、引き継ぐ前に消します。
+
+source を挙げない出力 (composition、source を挙げない group、daemon 再起動から
+復元した group、service entry、広告、local SID) は、これまでどおり厳格に扱います。
+host はこれらを消し、消し終えるまで cleanup を保留にして公開を止めます。`KEEP` と
+`REMOVE` では、この削除は source を挙げる group の headend を残します。削除が
+失敗しても、消すはずだった group は記録から外し、後の全量 apply で書き戻しません。
+この削除は、worker の timer に加えて sweeper も 1 秒から 15 秒まで間隔を倍に
+しながら再試行します。
+
+instance が trap したときは、transaction を捨てます。`KEEP` と `REMOVE` では、
+source を挙げない出力を消し、source を挙げる group は残して再起動の replay で
+宣言し直させます。ただし、trap した配送に source を取り下げる event が含まれていた
+ときは、その source を挙げる group を再起動の前に消します (source の取り下げの節)。
+replay が届く前の group は trap の時点から影響を受けたものとして扱います。replay が
+失敗し続けても、`KEEP` なら T_stale で、`REMOVE` ならすぐに消えます。source を
+挙げない出力の削除が一時的に失敗しても、instance は再起動し、公開の前に削除を
+再試行します。再起動回数が上限を超えて plugin が停止するときは、厳格な喪失として
+すべての出力を消し、入力障害を記録します。`STRICT` では、最初の trap から
+すべての出力を消します。
+
+登録の更新では、`KEEP`、`REMOVE`、`STRICT` のいずれも、引き継ぎの判定時点で
+入力の喪失も未処理の配送も復元した group も無ければ、前の instance の出力を
+引き継ぎます。入力の喪失が残っているときや、前の instance が受けた event、捨てた
+event、trap、受け付けたまま渡していない配送を引き継ぎの判定までに処理し終えて
+いないときは、引き継ぎを不完全とみなし、新しい instance は出力を全部消します。
+判定の後で前の instance に届いた drop や trap や未実行の配送は、その時点で
+稼働している世代の厳格な入力喪失として扱い、同じく出力を全部消します。
+
+host が正しい入力を示せない障害では、すべての group を厳格に扱い、これまでどおり
+owner の出力を全部消します。対象は、不正な入力、path の識別子が無い event、
+`max_paths` の超過、plugin の `INPUT_INCOMPLETE`、記録する path の上限の超過です。
+source を挙げる group を残す削除の途中でこの障害が起きたときも、local SID は
+すべての group を消した後に解放します。
+
+T_stale は input policy の `stale_seconds` で決まります。0 は 5 秒で、指定できる
+のは 1 から 30 秒です (`STRICT` では 0 のみ)。配送を待つ猶予と、影響を受けた group
+を残す上限の両方に使います。登録は、T_stale が `settings.sid_hold_time_sec` で
+守れる長さを超えると拒否します。許すのは max(5 秒, hold − 25 秒) までで、拒否の
+message は設定の名前と許す値を示します。
+
+この上限の根拠は次のとおりです。古い entry は、経路の更新を失った後も T_stale
+の間は相手 node の SID へ転送します。相手がその SID を消して address を再利用
+すると、traffic は別の function に届きます。hold は消した SID の address の再利用
+を hold の間だけ止めるので、伝搬にかかる 25 秒と T_stale が hold に収まれば安全
+です。hold が 0 (既定) のときは何も守れませんが、配送を待つ 5 秒の猶予は以前から
+あるので、5 秒までは許します。古い転送を避けたい operator は `REMOVE` または
+`STRICT` を選びます。この検査は、自 node の設定を domain 全体で同じものとみなして
+います。
+
+keyed group を持つ owner には、宣言が無くても sweeper が 30 秒ごとに全量 apply
+をして、reconciler の外で変わった entry を直します。apply が失敗したときは、次の
+30 秒を待ちます。入力の喪失や replay の最中のように group を map に書けない間に
+期限が来たときは、期限を残したまま 30 秒ごとに確かめ、書けるようになった後の
+最初の機会に apply します。replay が group を宣言しなくても、この apply は止まり
+ません。
 
 ### daemon の再起動と復元した group
 
