@@ -428,12 +428,17 @@ func (l *LocalSIDSet) HasUnadopted(owner bpf.OwnerTag) bool {
 	return false
 }
 
-// ReleaseUnadopted removes every local SID under owner that came from an
+// ReleaseUnadoptedIf removes every local SID under owner that came from an
 // earlier daemon run's inventory and was never adopted or replaced in this
-// run. Adopted or newly declared SIDs under owner stay untouched.
-func (l *LocalSIDSet) ReleaseUnadopted(owner bpf.OwnerTag) error {
+// run, as long as allow returns true after opMu is acquired and before each
+// removal. Adopted or newly declared SIDs under owner stay untouched. Reports
+// aborted=true when allow returned false.
+func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) (bool, error) {
 	l.opMu.Lock()
 	defer l.opMu.Unlock()
+	if allow != nil && !allow() {
+		return true, nil
+	}
 	l.mu.Lock()
 	var stale []AllocatedSID
 	for _, got := range l.live[owner] {
@@ -443,7 +448,7 @@ func (l *LocalSIDSet) ReleaseUnadopted(owner bpf.OwnerTag) error {
 	}
 	l.mu.Unlock()
 	if len(stale) == 0 {
-		return nil
+		return false, nil
 	}
 	sort.Slice(stale, func(i, j int) bool { return stale[i].Name < stale[j].Name })
 	remove := l.remove
@@ -452,6 +457,9 @@ func (l *LocalSIDSet) ReleaseUnadopted(owner bpf.OwnerTag) error {
 	}
 	var firstErr error
 	for _, got := range stale {
+		if allow != nil && !allow() {
+			return true, firstErr
+		}
 		if err := remove(owner, got); err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -462,5 +470,5 @@ func (l *LocalSIDSet) ReleaseUnadopted(owner bpf.OwnerTag) error {
 		delete(l.live[owner], got.Name)
 		l.mu.Unlock()
 	}
-	return firstErr
+	return false, firstErr
 }

@@ -199,7 +199,6 @@ func (p *PluginOps) expireRestored() time.Duration {
 	unadoptedSIDs := p.hasUnadoptedSIDs()
 	p.mu.Lock()
 	st := p.restoredState
-	cleanupPending := p.inputCleanupPending
 	p.mu.Unlock()
 	if (len(keys) == 0 && !unadoptedSIDs) || !st.decided {
 		return 0
@@ -224,11 +223,16 @@ func (p *PluginOps) expireRestored() time.Duration {
 		}
 	}
 	if !retry && unadoptedSIDs {
-		if cleanupPending {
-			retry = true
-		} else if err := p.localSIDs.ReleaseUnadopted(p.owner); err != nil {
+		aborted, err := p.localSIDs.ReleaseUnadoptedIf(p.owner, func() bool {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return !p.inputCleanupPending
+		})
+		if err != nil {
 			p.logger.Warn("could not release the unadopted local SIDs at the bound after the restart was decided; retrying",
 				zap.Error(err))
+			retry = true
+		} else if aborted {
 			retry = true
 		}
 	}

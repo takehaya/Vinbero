@@ -698,3 +698,56 @@ func TestUnadoptedRestoredLocalSIDExpiresAtDecisionBound(t *testing.T) {
 		t.Fatalf("expected 1 DeleteSidFunction call at expiry, got %v", sidOps)
 	}
 }
+
+// If a strict input loss marks inputCleanupPending while expireRestored is
+// running (before or while waiting on opMu), ReleaseUnadoptedIf aborts without
+// releasing the unadopted SID and asks the sweeper to retry.
+func TestExpireRestoredDefersUnadoptedSIDWhenStrictLossArrives(t *testing.T) {
+	r := newSIDRestartRig(t, customGroupsSIDConfig, 1)
+	m1 := r.firstRun(t)
+	noSIDReg := current(m1).reg
+	m1.Close(context.Background())
+
+	noSIDReg.Config = []byte(customGroupsConfig)
+	if err := r.store.Save(noSIDReg); err != nil {
+		t.Fatal(err)
+	}
+	r.takeSIDOps()
+
+	m2 := r.manager(t, true)
+	if err := m2.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p2 := current(m2)
+	p2.ops.applyMu.Lock()
+	p2.ops.restoredHoldOverride = time.Millisecond
+	p2.ops.applyMu.Unlock()
+	waitDelivered(t, m2, "custom-behavior")
+
+	// Mark input cleanup pending before deciding and expiring: expireRestored
+	// must keep the unadopted SID intact and return restoredRetryEvery.
+	p2.ops.mu.Lock()
+	p2.ops.inputCleanupPending = true
+	p2.ops.decideRestoredLocked(time.Now().Add(-time.Second))
+	p2.ops.mu.Unlock()
+	if wait := p2.ops.expireRestored(); wait != restoredRetryEvery {
+		t.Fatalf("expireRestored with inputCleanupPending returned %v, want %v", wait, restoredRetryEvery)
+	}
+	if !p2.ops.hasUnadoptedSIDs() {
+		t.Fatal("expireRestored released unadopted SID while inputCleanupPending was true")
+	}
+	if sidOps := r.takeSIDOps(); len(sidOps) != 0 {
+		t.Fatalf("unexpected SID ops while inputCleanupPending: %v", sidOps)
+	}
+
+	// Clearing inputCleanupPending lets the next expireRestored release it.
+	p2.ops.mu.Lock()
+	p2.ops.inputCleanupPending = false
+	p2.ops.mu.Unlock()
+	if wait := p2.ops.expireRestored(); wait != 0 {
+		t.Fatalf("expireRestored after cleanup cleared returned %v, want 0", wait)
+	}
+	if p2.ops.hasUnadoptedSIDs() {
+		t.Fatal("unadopted SID was not released after inputCleanupPending cleared")
+	}
+}
