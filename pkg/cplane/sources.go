@@ -452,9 +452,10 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 	}
 	if path != nil && !t.closed && t.policy.perGroup {
 		if path.differs(seq) {
+			wasLost := path.lostSeq != 0
 			path.lostSeq = seq
 			path.equalDrop = nil
-			found = t.lostLocked(h, path, time.Now()) || found
+			found = t.lostLocked(h, path, time.Now(), wasLost) || found
 		} else if s := path.seen; s != nil && s.seq == seq {
 			path.equalDrop = &droppedEvent{
 				seq:        seq,
@@ -491,10 +492,10 @@ func (p *sourcePath) differs(seq uint64) bool {
 // T_stale. A declaration of the group applied after the plugin was handed
 // the path's current state carries a newer stamp and is spared. The caller
 // holds t.mu.
-func (t *sourceTracker) lostLocked(h uint64, path *sourcePath, at time.Time) bool {
+func (t *sourceTracker) lostLocked(h uint64, path *sourcePath, at time.Time, wasLost bool) bool {
 	t.gen++
 	path.lossGen = t.gen
-	if path.lossAt.IsZero() || !at.Before(path.lossAt.Add(t.stale)) {
+	if path.lossAt.IsZero() || (!wasLost && !at.Before(path.lossAt.Add(t.stale))) {
 		path.lossAt = at
 	}
 	return t.affectLocked(maps.Keys(t.named[h]), at)
@@ -663,9 +664,10 @@ func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, 
 		if seq >= ed.seq && (t.replayStart > ed.seq || path.seen != nil && path.seen.seq == seq) {
 			path.equalDrop = nil
 		} else if !t.closed && t.policy.perGroup && ed.differsFrom(contexts, contextKey, digest) {
+			wasLost := path.lostSeq != 0
 			path.lostSeq = ed.seq
 			path.equalDrop = nil
-			wake = t.lostLocked(h, path, ed.at)
+			wake = t.lostLocked(h, path, ed.at, wasLost)
 		}
 	}
 	if path.seen != nil && path.seen.seq == seq {

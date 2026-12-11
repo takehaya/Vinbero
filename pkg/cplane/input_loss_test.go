@@ -1150,6 +1150,10 @@ func TestLateDropFollowsASecondReplacement(t *testing.T) {
 	deliver()
 	waitEntered(t, read)
 	b := current(m)
+	m.mu.Lock()
+	b.snapshotRetryAt = time.Now().Add(time.Hour)
+	m.mu.Unlock()
+	waitFor(t, "B's worker to catch up", b.worker.caughtUp)
 	if err := m.Register(context.Background(), b.reg); err != nil {
 		t.Fatal(err)
 	}
@@ -1420,6 +1424,15 @@ func TestFailedTrapSparingCleanupRestartsAndRetries(t *testing.T) {
 	if !installed(ops, "10.1.0.0/24") {
 		t.Fatalf("sourced group was removed on transient trap cleanup failure: %v", v4(ops))
 	}
+	// While cleanup is still pending, the restarted instance can still stage
+	// declarations (e.g. local SIDs during configure) without being rejected
+	// by a leftover inputFault.
+	gen, err := p.ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS))
+	if err != nil {
+		t.Fatalf("ApplyBegin on restarted instance while cleanup pending failed: %v", err)
+	}
+	p.ops.DiscardTransactions()
+	_ = gen
 	clearDeleteFailure(ops)
 	dueCleanupNow(p)
 	waitFor(t, "sweeper retries sourceless cleanup after trap", func() bool { return !installed(ops, "10.1.8.0/24") })
@@ -1735,6 +1748,39 @@ func TestSecondLossAfterTStaleUsesFreshTimestamp(t *testing.T) {
 		tr.name("10.1.0.0/24", &outputGroup{context: "vpn", sources: []uint64{h}, gen: gen}, true)
 		if due, _ := tr.takeDue(time.Now(), false); len(due) != 0 {
 			t.Fatalf("late-indexed group expired immediately from stale first trapAt: %+v", due)
+		}
+	})
+	t.Run("unrecovered_drop_keeps_first_deadline", func(t *testing.T) {
+		tr := newTracker(t)
+		r0 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+		r1 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::2"))
+		r2 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::3"))
+		key, ok := inputSDKRoute(r0).BGPKey()
+		if !ok {
+			t.Fatal("missing BGPKey")
+		}
+		h := tr.handle(key)
+		tr.hand(key, 1, []string{"vpn"}, routeContextKey(r0), routeDigest(r0))
+		ok, gen := tr.declarable(&v1.PluginGroupReplace{
+			Key: "10.1.0.0/24", Context: "vpn", Sources: []uint64{h},
+			Headends: []*v1.PluginHeadendEntry{{}},
+		})
+		if !ok {
+			t.Fatal("path should be live before first drop")
+		}
+		// First drop > T_stale ago, NOT recovered.
+		tr.see(r1, 2)
+		tr.dropped(r1, 2)
+		firstAt := time.Now().Add(-time.Second)
+		tr.mu.Lock()
+		tr.paths[h].lossAt = firstAt
+		tr.mu.Unlock()
+		// Second drop while still unrecovered must keep firstAt.
+		tr.see(r2, 3)
+		tr.dropped(r2, 3)
+		tr.name("10.1.0.0/24", &outputGroup{context: "vpn", sources: []uint64{h}, gen: gen}, true)
+		if due, _ := tr.takeDue(time.Now(), false); len(due) != 1 || due[0].key != "10.1.0.0/24" {
+			t.Fatalf("unrecovered second drop extended deadline instead of keeping first lossAt: %+v", due)
 		}
 	})
 }
