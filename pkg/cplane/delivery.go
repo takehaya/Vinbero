@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -38,6 +39,16 @@ type delivery struct {
 	batch    *v1.PluginEventBatch
 	complete func()
 	live     bool
+	// claimed is marked once the worker dequeues the delivery or abandon()
+	// drains it from the queue, so sentToQueue only reports deliveries that
+	// landed in the queue after abandon() already ran.
+	claimed *atomic.Bool
+}
+
+func (d delivery) claim() {
+	if d.claimed != nil {
+		d.claimed.Store(true)
+	}
 }
 
 // worker owns all delivery to one plugin.
@@ -98,6 +109,12 @@ type worker struct {
 	// is the order the plugin is entitled to assume.
 	holding bool
 	pending []delivery
+	// leftover is the coalescer's lookahead the worker held when it
+	// stopped. abandoned is set once abandon took what the stopped worker
+	// accepted and will never deliver: a delivery that reaches the queue
+	// after it is reported by whoever put it there.
+	leftover  []delivery
+	abandoned bool
 
 	// beforeBatch runs on this goroutine ahead of each delivery, and on a
 	// slow timer of its own. It is where work that has to happen off the
@@ -116,6 +133,12 @@ type worker struct {
 	// handler knowing: when the hold is released into a full queue, or the
 	// worker stops while releasing it.
 	onDrop func(*v1.PluginEventBatch)
+	// onUnhandled is told of a delivery other than a live route that the
+	// stopped worker accepted and will never run, past abandon's inventory.
+	onUnhandled func()
+	// beforeBlockingSend, when set, runs in enqueueBlocking after its stop
+	// check. Tests only.
+	beforeBlockingSend func()
 }
 
 // newWorker starts the delivery goroutine for one plugin.
@@ -170,6 +193,13 @@ func (w *worker) submitLiveRoute(batch *v1.PluginEventBatch) bool {
 func (w *worker) submitDelivery(next delivery) bool {
 	w.mu.Lock()
 	w.submitted++
+	if w.abandoned || w.stopped() {
+		// Checked under the lock abandon takes, so nothing is accepted
+		// that abandon does not see. The caller treats it as a drop.
+		w.processed++
+		w.mu.Unlock()
+		return false
+	}
 	if w.holding {
 		// A snapshot is in flight. Hold this until it finishes rather
 		// than letting it be overtaken by an older copy of the same NLRI.
@@ -235,8 +265,16 @@ func (w *worker) run() {
 		}
 		select {
 		case <-w.stop:
+			select {
+			case d := <-carry:
+				w.mu.Lock()
+				w.leftover = append(w.leftover, d)
+				w.mu.Unlock()
+			default:
+			}
 			return
 		case next := <-source:
+			next.claim()
 			var count int
 			var following *delivery
 			next, count, following = w.coalesce(next)
@@ -304,6 +342,7 @@ func (w *worker) coalesce(first delivery) (delivery, int, *delivery) {
 	for count < w.maxBatchEvents {
 		select {
 		case next := <-w.queue:
+			next.claim()
 			if !liveRoute(next) {
 				return out, count, &next
 			}
@@ -363,6 +402,58 @@ func (w *worker) deliver(batch *v1.PluginEventBatch) bool {
 	}
 	w.onStatus(&msg)
 	return true
+}
+
+// stopped reports whether the worker was told to stop.
+func (w *worker) stopped() bool {
+	select {
+	case <-w.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// sentToQueue runs after a send put d in the queue outside the lock: if
+// the stopped worker's queue was already abandoned, nothing will deliver d,
+// and it is reported as unrun.
+func (w *worker) sentToQueue(d delivery) {
+	w.mu.Lock()
+	late := w.abandoned && (d.claimed == nil || !d.claimed.Load())
+	if late {
+		w.processed++
+	}
+	w.mu.Unlock()
+	if late {
+		w.reportUnrun(d)
+	}
+}
+
+// abandon takes, once the worker stopped and returned, every delivery it
+// accepted and will never deliver: the queue, the coalescer's lookahead
+// and the hold. It reports whether there was any. Anything accepted
+// afterwards is refused (submitDelivery) or reported by the sender
+// (sentToQueue).
+func (w *worker) abandon() (any bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.abandoned {
+		return false
+	}
+	w.abandoned = true
+	left := append(w.leftover, w.pending...)
+	w.leftover, w.pending = nil, nil
+	for done := false; !done; {
+		select {
+		case d := <-w.queue:
+			d.claim()
+			left = append(left, d)
+		default:
+			done = true
+		}
+	}
+	w.processed += uint64(len(left))
+	return len(left) > 0
 }
 
 // close stops the worker and waits for the in-flight batch to finish, so a
@@ -462,13 +553,15 @@ func (w *worker) endSnapshot() {
 		w.mu.Unlock()
 
 		for _, next := range held {
+			next.claimed = new(atomic.Bool)
 			select {
 			case w.queue <- next:
+				w.sentToQueue(next)
 			case <-w.stop:
 				w.mu.Lock()
 				w.processed++
 				w.mu.Unlock()
-				w.reportDrop(next)
+				w.reportUnrun(next)
 			}
 		}
 	}
@@ -479,10 +572,14 @@ func (w *worker) endSnapshot() {
 	// that happens to a live event when the queue is full, and it owes the
 	// same snapshot.
 	w.mu.Lock()
-	var lost []delivery
+	var lost, unrun []delivery
 	for _, next := range w.pending {
 		select {
 		case w.queue <- next:
+			if w.abandoned {
+				w.processed++
+				unrun = append(unrun, next)
+			}
 		default:
 			w.dropped++
 			w.processed++
@@ -495,6 +592,21 @@ func (w *worker) endSnapshot() {
 	w.mu.Unlock()
 	for _, next := range lost {
 		w.reportDrop(next)
+	}
+	for _, next := range unrun {
+		w.reportUnrun(next)
+	}
+}
+
+// reportUnrun reports a delivery the stopped worker accepted and will
+// never run: a live route as a drop, anything else as unhandled.
+func (w *worker) reportUnrun(d delivery) {
+	if d.live && d.batch != nil {
+		w.reportDrop(d)
+		return
+	}
+	if w.onUnhandled != nil {
+		w.onUnhandled()
 	}
 }
 
@@ -523,11 +635,24 @@ func (w *worker) submitBlocking(batch *v1.PluginEventBatch) bool {
 }
 
 func (w *worker) enqueueBlocking(next delivery) bool {
+	if w.stopped() {
+		return false
+	}
 	w.mu.Lock()
+	if w.abandoned || w.stopped() {
+		w.mu.Unlock()
+		return false
+	}
 	w.submitted++
 	w.mu.Unlock()
+	if w.beforeBlockingSend != nil {
+		w.beforeBlockingSend()
+	}
+	next.claimed = new(atomic.Bool)
 	select {
 	case w.queue <- next:
+		// A send that lands after abandon took the queue is never run.
+		w.sentToQueue(next)
 		return true
 	case <-w.stop:
 		w.mu.Lock()

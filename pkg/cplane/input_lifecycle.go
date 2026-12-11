@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 )
 
 func (p *PluginOps) holdInputReplay() {
@@ -60,34 +61,87 @@ func (p *PluginOps) markInputReady() error {
 	p.inputReplaying = false
 	return nil
 }
-func (p *PluginOps) noteInputLoss() {
+
+// noteInputLoss marks the input lost to a dropped event (the queue's or
+// the hold's): under keep or remove the cleanup owed spares the groups
+// naming a source, which the tracker judges per source (sources.go).
+func (p *PluginOps) noteInputLoss() { p.markInputLost(false) }
+
+// noteStrictInputLoss marks the input lost in a way that leaves no source
+// judgeable (tracker overflow, unidentified drop, late escalation): every
+// group is removed.
+func (p *PluginOps) noteStrictInputLoss() { p.markInputLost(true) }
+
+func (p *PluginOps) markInputLost(strict bool) {
+	p.mu.Lock()
+	if !p.strictInputs {
+		p.mu.Unlock()
+		return
+	}
+	// Without per-group handling every loss is strict.
+	p.inputCleanupStrict = p.inputCleanupStrict || strict || !p.perGroup()
+	p.inputReady = false
+	p.inputReplaying = false
+	p.inputFault = "delivery queue lost input"
+	p.inputRecoveryReplay = true
+	p.inputCleanupPending = true
+	p.inputEpoch++
+	p.pending = nil
+	p.latestComposition = nil
+	p.staged = nil
+	p.open = map[uint64]*applyTxn{}
+	p.startGroupEpochLocked()
+	p.mu.Unlock()
+	// Arm the sweeper so the owed cleanup runs off the BGP watch goroutine
+	// even if no batch enters the worker (e.g. a failing or backing-off replay).
+	p.groups.sources.armCleanupNow()
+}
+
+// recordInputFault records the final failure cause on a plugin about to
+// die past its restart limit without running a sparing cleanup first.
+func (p *PluginOps) recordInputFault(reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.strictInputs {
-		p.inputReady = false
-		p.inputReplaying = false
-		p.inputFault = "delivery queue lost input"
-		p.inputRecoveryReplay = true
-		p.inputCleanupPending = true
-		p.inputEpoch++
-		p.pending = nil
-		p.latestComposition = nil
-		p.staged = nil
-		p.open = map[uint64]*applyTxn{}
-		p.startGroupEpochLocked()
+	if !p.strictInputs {
+		return
 	}
+	p.inputReady = false
+	p.inputReplaying = false
+	p.latestComposition = nil
+	p.inputFault = reason
 }
-func (p *PluginOps) failInput(reason string) error {
+
+// failInput fails the input for a fault that means the host cannot present
+// a correct input (malformed input, INPUT_INCOMPLETE): every output is
+// removed.
+func (p *PluginOps) failInput(reason string) error { return p.failInputAs(reason, true) }
+
+// failInputSparing fails the input for a trap: under keep or remove the
+// outputs that name no source are removed, and the groups naming one are
+// affected from now (sourceTracker.affectAll) and restated by the restart's
+// replay.
+func (p *PluginOps) failInputSparing(reason string) error {
+	if !p.perGroup() {
+		return p.failInput(reason)
+	}
+	if p.strictInputs {
+		p.groups.sources.affectAll()
+	}
+	return p.failInputAs(reason, false)
+}
+
+func (p *PluginOps) failInputAs(reason string, strict bool) error {
 	if !p.strictInputs {
 		return nil
 	}
 	p.applyMu.Lock()
 	p.mu.Lock()
+	p.inputCleanupStrict = p.inputCleanupStrict || strict
 	p.inputReady = false
 	p.inputReplaying = false
 	p.latestComposition = nil
 	p.inputFault = reason
-	p.inputRecoveryReplay = false
+	p.inputRecoveryReplay = !strict
 	p.inputCleanupPending = true
 	p.inputEpoch++
 	p.open = map[uint64]*applyTxn{}
@@ -98,9 +152,50 @@ func (p *PluginOps) failInput(reason string) error {
 	p.applyMu.Unlock()
 	return p.cleanupInput()
 }
+
 func (p *PluginOps) cleanupInput() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	return p.cleanupInputLocked()
+}
+
+// retryInputCleanup retries an owed or failed input cleanup: one that
+// succeeded on another goroutine since is not run again, as its replay may
+// be applying by now.
+func (p *PluginOps) retryInputCleanup() {
+	if p.generation() == genDeadRemoving {
+		// The dead plugin's cleanup, which ends the dead generation once
+		// it succeeded.
+		_ = p.cleanupDead()
+		return
+	}
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	cleanupToken := p.groups.sources.cleanupToken()
+	p.mu.Lock()
+	owed := p.inputCleanupPending
+	p.mu.Unlock()
+	if owed {
+		_ = p.cleanupInputLocked()
+		return
+	}
+	p.groups.sources.noteCleanup(time.Now(), cleanupToken, nil)
+}
+
+// releasesSIDs decides, right before the release, whether a cleanup
+// releases the owner's local SIDs. A sparing cleanup whose loss turned
+// strict while it ran leaves them to the strict cleanup it now owes, which
+// removes every headend first: local SIDs go last on every strict removal.
+func (p *PluginOps) releasesSIDs(strict bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return strict || !p.inputCleanupStrict
+}
+
+// cleanupInputLocked removes the outputs an input failure leaves stale.
+// The caller holds applyMu.
+func (p *PluginOps) cleanupInputLocked() error {
+	cleanupToken := p.groups.sources.cleanupToken()
 	p.mu.Lock()
 	// Only the holder, or a dead plugin's ops that owe the removal
 	// (cleanupDead), remove the owner's state. One that does not hold the
@@ -108,8 +203,13 @@ func (p *PluginOps) cleanupInput() error {
 	// handover's end; retired ops handed the owner off. With applyMu held,
 	// no move changes this meanwhile.
 	removes := p.gen.removesOwnerState()
+	// A dead plugin's cleanup removes everything (cleanupDead).
+	strict := p.inputCleanupStrict || p.gen.fenced()
 	p.mu.Unlock()
 	if !removes {
+		// Owed to the handover's end, or to the successor; not to the
+		// sweeper.
+		p.groups.sources.noteCleanup(time.Now(), cleanupToken, nil)
 		return nil
 	}
 	var errs []error
@@ -126,23 +226,88 @@ func (p *PluginOps) cleanupInput() error {
 	p.compositionValid = false
 	// An incomplete input cannot keep forwarding stale traffic while withdrawal
 	// retries. Keep advertising failures and their leases visible independently.
-	for _, af := range []AddressFamily{AFv4, AFv6} {
-		if _, err := p.headend.PruneOwner(p.owner, af); err != nil {
+	strict, errs = p.pruneAndReleaseSIDsLocked(strict, errs)
+	err := errors.Join(errs...)
+	p.mu.Lock()
+	// A strict loss that arrived while a sparing cleanup ran is still
+	// owed: this cleanup kept the groups naming a source.
+	again := p.inputCleanupStrict && !strict
+	p.inputCleanupPending = err != nil || again
+	if err == nil && strict {
+		p.inputCleanupStrict = false
+	}
+	p.mu.Unlock()
+	owed := err
+	if again && owed == nil {
+		owed = errStrictCleanupOwed
+	}
+	p.groups.sources.noteCleanup(time.Now(), cleanupToken, owed)
+	return err
+}
+
+// pruneAndReleaseSIDsLocked removes headends and releases local SIDs once
+// headend removal succeeds. If a sparing cleanup is promoted to strict while
+// pruning or while waiting on LocalSIDSet.opMu, ReleaseOwnerIf aborts without
+// removing SIDs and this immediately runs the strict headend prune before
+// releasing local SIDs. The caller holds applyMu.
+func (p *PluginOps) pruneAndReleaseSIDsLocked(strict bool, errs []error) (bool, []error) {
+	errs = append(errs, p.pruneHeadendsExceptLocked(strict)...)
+	if len(errs) == 0 && p.localSIDs != nil {
+		if err := p.localSIDs.ReleaseOwnerIf(p.owner, func() bool { return p.releasesSIDs(strict) }); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	// The groups described entries the prune removed; a retried prune and
-	// the replay's declarations start from nothing.
-	p.groups.reset()
+	if strict || p.releasesSIDs(false) {
+		return strict, errs
+	}
+	// Promoted to strict while sparing cleanup ran or waited on LocalSIDSet.opMu:
+	// remove all remaining sourced headends first, then release local SIDs.
+	errs = append(errs, p.pruneHeadendsExceptLocked(true)...)
 	if len(errs) == 0 && p.localSIDs != nil {
 		if err := p.localSIDs.ReleaseOwner(p.owner); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	p.mu.Lock()
-	p.inputCleanupPending = len(errs) > 0
-	p.mu.Unlock()
-	return errors.Join(errs...)
+	return true, errs
+}
+
+// errStrictCleanupOwed is why a successful sparing cleanup leaves the
+// cleanup owed: a strict loss arrived while it ran.
+var errStrictCleanupOwed = errors.New("a strict input loss arrived during the cleanup")
+
+// pruneHeadendsExceptLocked removes the owner's headends but those of the
+// groups naming a source, which a cleanup that is not strict keeps. The
+// groups it removes leave the store and the tracker whether or not the
+// prune succeeded: they are owed removal while the cleanup is pending,
+// and a full apply of the store must not write them back. The caller
+// holds applyMu.
+func (p *PluginOps) pruneHeadendsExceptLocked(strict bool) []error {
+	keep := p.groups.sourced()
+	if strict {
+		keep = nil
+	}
+	var errs []error
+	if len(keep) == 0 {
+		for _, af := range []AddressFamily{AFv4, AFv6} {
+			if _, err := p.headend.PruneOwner(p.owner, af); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		p.groups.reset()
+		return errs
+	}
+	// Read from the maps and applied against them, as a successor's
+	// match is (matchInheritedGroups).
+	p.headend.ForgetApplied(p.owner)
+	want := recordedHeadendsOf(p.groups.groups, keep)
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		if _, err := p.headend.ApplySet(p.owner, af, desiredHeadends(want[af]), -1); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	p.headend.ForgetApplied(p.owner)
+	p.groups.keepOnly(keep)
+	return errs
 }
 
 // InputState reports host-enforced readiness, independent of guest diagnostics.

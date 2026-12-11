@@ -425,7 +425,7 @@ func TestBoundIsReadUnderTheApplyLock(t *testing.T) {
 	p.ops.applyMu.Lock()
 	p.ops.restoredHoldOverride = time.Second
 	swept := make(chan time.Duration, 1)
-	go func() { swept <- m.sweepSources(p) }()
+	go func() { swept <- p.ops.expireRestored() }()
 	time.Sleep(time.Until(decided.Add(1500 * time.Millisecond)))
 	p.ops.applyMu.Unlock()
 	if wait := <-swept; wait > 0 || installed(r.ops, "10.1.9.0/24") {

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/headend"
@@ -194,6 +195,12 @@ func (p *PluginOps) inheritGroups(old *PluginOps) {
 	p.groups.groups, p.groups.byOutput, p.groups.stamp, p.groups.condemned = old.groups.groups, old.groups.byOutput, 0, nil
 	old.groups.groups, old.groups.byOutput, old.groups.stamp, old.groups.condemned = nil, nil, 0, nil
 	p.groups.sources.adopt(p.groups.groups)
+	if p.groups.sources != nil && len(p.groups.keyed()) > 0 {
+		// The groups come whole, with their repair: a successor that
+		// declares only on change would otherwise never schedule it.
+		p.groupsRepairAt = time.Now().Add(p.groupsRepairEvery)
+		p.groups.sources.wake()
+	}
 }
 
 // applyPendingGroups applies the pending groups if the plugin is live. A
@@ -446,7 +453,50 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 		return err
 	}
 	txn.commit(stamp)
+	if p.groups.sources != nil && p.groupsRepairAt.IsZero() && len(p.groups.keyed()) > 0 {
+		// The sweeper schedules the repair (repairGroups).
+		p.groups.sources.wake()
+	}
 	return nil
+}
+
+// repairGroups applies an owner's keyed groups in full every
+// groupsRepairEvery, as the reconciler's full apply would at the owner's
+// next declaration: an owner whose groups do not change would otherwise
+// never repair an entry changed behind the reconciler. It runs on the
+// sweeper while the groups reach the maps; a failure waits for the next
+// time. One that comes due while they do not stays due, retried every
+// groupsRepairEvery, and only an owner without keyed groups drops it. It
+// returns how long until the next.
+func (p *PluginOps) repairGroups(now time.Time) time.Duration {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	live := p.groupsLiveLocked()
+	p.mu.Unlock()
+	if len(p.groups.keyed()) == 0 {
+		p.groupsRepairAt = time.Time{}
+		return 0
+	}
+	if p.groupsRepairAt.IsZero() {
+		p.groupsRepairAt = now.Add(p.groupsRepairEvery)
+	}
+	if wait := p.groupsRepairAt.Sub(now); wait > 0 {
+		return wait
+	}
+	if !live {
+		// Still due: the first tick once the groups reach the maps again
+		// repairs them. A replay that declares no group wakes nothing.
+		return p.groupsRepairEvery
+	}
+	// Applied against the maps, not the reconciler's record of them.
+	p.headend.ForgetApplied(p.owner)
+	p.groups.stamp = 0
+	if err := p.applyHeadendGroups(nil); err != nil {
+		p.logger.Debug("the periodic full apply of a plugin's groups failed; it waits for the next", zap.Error(err))
+	}
+	p.groupsRepairAt = now.Add(p.groupsRepairEvery)
+	return p.groupsRepairEvery
 }
 
 // removeCondemnedLocked removes the condemned groups: together, and if

@@ -46,6 +46,14 @@ type PluginOps struct {
 	inputReady, inputReplaying       bool
 	inputFault                       string
 	inputCleanupPending              bool
+	// inputCleanupStrict: the owed cleanup removes every headend, not only
+	// outputs without a source.
+	inputCleanupStrict bool
+	// handoffUnclean, handoffDecided, handoffKept coordinate the handoff
+	// decision with late reports from a replaced generation. Guarded by mu.
+	handoffUnclean bool
+	handoffDecided bool
+	handoffKept    bool
 	// bindingReconcileOwed: a binding edit arrived while the generation
 	// took over or was handed over to; the handover\'s end applies it.
 	bindingReconcileOwed bool
@@ -59,7 +67,9 @@ type PluginOps struct {
 	behaviors []uint16
 	// groups is what the plugin's composition and GROUPS declarations
 	// applied. It is read and changed under applyMu.
-	groups groupStore
+	groups            groupStore
+	groupsRepairEvery time.Duration
+	groupsRepairAt    time.Time
 	// markGroups records in the store that the plugin declares keyed
 	// groups (Store.MarkGroups); nil without a store. groupsMarked: it did.
 	// Guarded by applyMu.
@@ -310,27 +320,28 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 		gen:      gen,
 		owner:    cfg.Owner,
 		services: cfg.Services, policy: cfg.Policy, resolveMUPInstance: cfg.ResolveMUPInstance,
-		vrfs:           cfg.VRFs,
-		strictInputs:   cfg.StrictInputs,
-		inputReplaying: cfg.StrictInputs,
-		applyMu:        applyMu,
-		refusal:        &groupRefusal{},
-		caps:           cfg.Capabilities,
-		guard:          cfg.Guard,
-		behaviors:      slices.Clone(cfg.Behaviors),
-		advertise:      cfg.Advertise,
-		localSIDs:      cfg.LocalSIDs,
-		quotas:         cfg.Quotas.withDefaults(),
-		onLocalSIDs:    cfg.OnLocalSIDs,
-		notifiedSIDs:   make(map[string]notifiedSID),
-		encapSource:    cfg.EncapSource,
-		headend:        reconciler,
-		leases:         reconciler.Leases(),
-		logger:         logger,
-		open:           make(map[uint64]*applyTxn),
-		maxOpen:        maxOpen,
-		maxEntries:     maxEntries,
-		maxBytes:       maxBytes,
+		vrfs:              cfg.VRFs,
+		strictInputs:      cfg.StrictInputs,
+		groupsRepairEvery: headend.DefaultFullApplyInterval,
+		inputReplaying:    cfg.StrictInputs,
+		applyMu:           applyMu,
+		refusal:           &groupRefusal{},
+		caps:              cfg.Capabilities,
+		guard:             cfg.Guard,
+		behaviors:         slices.Clone(cfg.Behaviors),
+		advertise:         cfg.Advertise,
+		localSIDs:         cfg.LocalSIDs,
+		quotas:            cfg.Quotas.withDefaults(),
+		onLocalSIDs:       cfg.OnLocalSIDs,
+		notifiedSIDs:      make(map[string]notifiedSID),
+		encapSource:       cfg.EncapSource,
+		headend:           reconciler,
+		leases:            reconciler.Leases(),
+		logger:            logger,
+		open:              make(map[uint64]*applyTxn),
+		maxOpen:           maxOpen,
+		maxEntries:        maxEntries,
+		maxBytes:          maxBytes,
 	}, nil
 }
 
@@ -1356,7 +1367,9 @@ func (p *PluginOps) BeginInstance() {
 	p.published = false
 	if p.strictInputs {
 		p.latestComposition = nil
-		p.inputRecoveryReplay = false
+		if !p.inputCleanupPending {
+			p.inputRecoveryReplay = false
+		}
 		p.desiredRevision = 0
 		p.appliedRevision = 0
 		p.outputFailure = ""
@@ -1378,6 +1391,12 @@ func (p *PluginOps) DiscardTransactions() {
 	p.open = make(map[uint64]*applyTxn)
 }
 
+// perGroup reports whether this plugin's input policy uses per-group
+// input-loss handling (keep or remove) rather than strict whole-owner removal.
+func (p *PluginOps) perGroup() bool {
+	return p.groups.sources != nil && p.groups.sources.policy.perGroup
+}
+
 // inputHandoffClean can also be checked after retirement, when inputReady has
 // been cleared. Registration separately requires readiness before teardown.
 //
@@ -1395,11 +1414,56 @@ func (p *PluginOps) DiscardTransactions() {
 // does make it unclean: that group is withdrawn state, which a successor
 // that took it over would keep installed until a replay it may not get.
 func (p *PluginOps) inputHandoffClean() bool {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.strictInputs && p.inputFault == "" && !p.inputCleanupPending &&
+	return p.handoffCleanLocked()
+}
+
+// handoffCleanLocked reports whether the predecessor's state may be
+// inherited without flushing. The caller holds applyMu and p.mu.
+func (p *PluginOps) handoffCleanLocked() bool {
+	return p.strictInputs && !p.handoffUnclean && p.inputFault == "" && !p.inputCleanupPending &&
 		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0 &&
-		p.groups.sources.pendingRemovals() == 0
+		p.groups.sources.pendingRemovals() == 0 && !p.groups.sources.lossAffects(p.groups.groups)
+}
+
+// decideHandoff is the successor's one read of the handoff: whether it
+// keeps this generation's outputs. allow carries the caller's policy and
+// restored-group preconditions.
+func (p *PluginOps) decideHandoff(allow bool) bool {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.handoffDecided = true
+	p.handoffKept = allow && p.handoffCleanLocked()
+	return p.handoffKept
+}
+
+// handoffFlushed records that the successor fell back to flushing after
+// decideHandoff returned true (for example because matchInheritedGroups
+// failed), so a later report on this retired generation does not escalate.
+func (p *PluginOps) handoffFlushed() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.handoffKept = false
+}
+
+// markUnclean records that this replaced generation left an event, a drop,
+// a trap or an accepted delivery unprocessed. Before the handoff is decided
+// it makes the handoff unclean so the successor flushes. After a decision
+// that kept the outputs it returns true so the caller escalates to the
+// current generation.
+func (p *PluginOps) markUnclean() (late bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.handoffDecided {
+		p.handoffUnclean = true
+		return false
+	}
+	return p.handoffKept
 }
 
 // matchInheritedGroups makes the headends under the owner exactly what the
@@ -1450,8 +1514,17 @@ func (p *PluginOps) matchInheritedGroups() (int, error) {
 
 // recordedHeadends is every headend the store's groups record, by family.
 func recordedHeadends(s *groupStore) map[AddressFamily]map[headendOutput]bpf.HeadendEntry {
+	return recordedHeadendsOf(s.groups, nil)
+}
+
+// recordedHeadendsOf is every headend the given groups record (all of them
+// with a nil keys), by family.
+func recordedHeadendsOf(groups map[string]*outputGroup, keys map[string]bool) map[AddressFamily]map[headendOutput]bpf.HeadendEntry {
 	out := map[AddressFamily]map[headendOutput]bpf.HeadendEntry{AFv4: {}, AFv6: {}}
-	for _, g := range s.groups {
+	for key, g := range groups {
+		if keys != nil && !keys[key] {
+			continue
+		}
 		for o, e := range g.headends {
 			out[o.af][o] = e
 		}
@@ -1819,13 +1892,15 @@ func (p *PluginOps) Flush() error {
 		}
 	}
 
-	if p.localSIDs != nil {
-		if err := p.localSIDs.ReleaseOwner(p.owner); err != nil && firstErr == nil {
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		if _, err := p.headend.PruneOwner(p.owner, af); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	for _, af := range []AddressFamily{AFv4, AFv6} {
-		if _, err := p.headend.PruneOwner(p.owner, af); err != nil && firstErr == nil {
+	// Local SIDs last, and only once everything before them was removed,
+	// as the death's and the input's cleanups release them.
+	if p.localSIDs != nil && firstErr == nil {
+		if err := p.localSIDs.ReleaseOwner(p.owner); err != nil {
 			firstErr = err
 		}
 	}

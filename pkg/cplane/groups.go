@@ -263,6 +263,38 @@ func (s *groupStore) reset() {
 	s.sources.groupsReset()
 }
 
+// sourced is the keys of the groups naming a source: what a cleanup that
+// is not strict keeps.
+func (s *groupStore) sourced() map[string]bool {
+	keys := map[string]bool{}
+	for key, g := range s.groups {
+		if key != "" && len(g.sources) > 0 {
+			keys[key] = true
+		}
+	}
+	return keys
+}
+
+// keepOnly forgets every group but keep's, after the plugin's other
+// outputs were removed outside the store, or are owed removal. The kept
+// groups keep their condemnations; the next declaration is applied in full.
+func (s *groupStore) keepOnly(keep map[string]bool) {
+	for key, g := range s.groups {
+		if keep[key] {
+			continue
+		}
+		for o := range g.headends {
+			if s.byOutput[o] == key {
+				delete(s.byOutput, o)
+			}
+		}
+		s.sources.name(key, g, false)
+		delete(s.groups, key)
+		delete(s.condemned, key)
+	}
+	s.stamp = 0
+}
+
 // keyed is the keys of the groups a GROUPS declaration made, sorted.
 func (s *groupStore) keyed() []string {
 	keys := make([]string, 0, len(s.groups))

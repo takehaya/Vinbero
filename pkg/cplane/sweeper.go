@@ -74,6 +74,11 @@ func (p *PluginOps) sweepCondemned(all, retry bool) time.Duration {
 	t.sweepMu.Lock()
 	defer t.sweepMu.Unlock()
 	now := time.Now()
+	if t.cleanupDue(now) {
+		// An owed or failed input cleanup, run off the BGP watch goroutine
+		// and retried within the stale bound.
+		p.retryInputCleanup()
+	}
 	due, retryDue := t.takeDue(now, all)
 	if len(due) > 0 || retryDue || (retry && t.failing()) {
 		p.removeDueCondemned(t, now, due)
@@ -140,7 +145,16 @@ func (p *PluginOps) settleCondemned() {
 	}
 	if p.groups.sources.report() {
 		// Lost before the sweeper reported it: the handoff is not clean.
-		p.noteInputLoss()
+		p.noteStrictInputLoss()
+	}
+	p.applyMu.Lock()
+	lossLive := p.groups.sources.lossAffects(p.groups.groups)
+	p.applyMu.Unlock()
+	if lossLive {
+		// A live input-loss condemnation (kept for T_stale) is about to be
+		// drained by sweepCondemned(true, true); record the unclean handoff
+		// first so the successor flushes instead of inheriting partially.
+		p.markUnclean()
 	}
 	p.sweepCondemned(true, true)
 	if p.groups.sources.pendingRemovals() == 0 {

@@ -325,7 +325,7 @@ func TestSourcesTrapRemovesBeforeRestart(t *testing.T) {
 	key, _ := inputSDKRoute(w).BGPKey()
 	seq := m.seq.Add(1)
 	p.input.sources.see(w, seq)
-	p.input.sources.hand(key, seq, nil, routeContextKey(w))
+	p.input.sources.hand(key, seq, nil, routeContextKey(w), routeDigest(w))
 	var atRestart []string
 	sweepBeforeFail(p.ops, func(error) { atRestart = sortedV4(ops) })(errors.New("trap"))
 	if slices.Contains(atRestart, "10.1.9.0/24") || slices.Contains(atRestart, "10.1.0.0/24") {
@@ -367,7 +367,7 @@ func TestSourcesTrapWaitsForTheSweeperRemoval(t *testing.T) {
 	key, _ := inputSDKRoute(w).BGPKey()
 	seq := m.seq.Add(1)
 	tr.see(w, seq)
-	tr.hand(key, seq, nil, routeContextKey(w))
+	tr.hand(key, seq, nil, routeContextKey(w), routeDigest(w))
 
 	p.ops.applyMu.Lock()
 	held := true
@@ -501,7 +501,7 @@ func pathKeyOf(dest string) (*v1.PluginRoute, uint64) {
 func handPath(tracker *sourceTracker, dest string, seq uint64, contexts ...string) {
 	r, _ := pathKeyOf(dest)
 	key, _ := inputSDKRoute(r).BGPKey()
-	tracker.hand(key, seq, contexts, "k")
+	tracker.hand(key, seq, contexts, "k", [32]byte{})
 }
 
 func withSources(g *v1.PluginGroupReplace, sources ...uint64) *v1.PluginGroupReplace {
@@ -765,7 +765,7 @@ func TestSourcesEventWithoutIdentityIsNotTracked(t *testing.T) {
 	r := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
 	key, _ := inputSDKRoute(r).BGPKey()
 	h := sourceHandle(key)
-	tracker.hand(key, 2, []string{"vpn"}, routeContextKey(r))
+	tracker.hand(key, 2, []string{"vpn"}, routeContextKey(r), routeDigest(r))
 	tracker.name("g", &outputGroup{context: "vpn", sources: []uint64{h}}, true)
 	if !tracker.live([]uint64{h}, "vpn") {
 		t.Fatal("a handed path is not live")
@@ -797,13 +797,13 @@ func TestSourceTrackerCollisionIsNeverLive(t *testing.T) {
 	b := EncodeRouteEvent(vpnPath(t, "10.1.1.0/24", "fd00:2::2"))
 	ka, _ := inputSDKRoute(a).BGPKey()
 	kb, _ := inputSDKRoute(b).BGPKey()
-	tracker.hand(ka, 2, []string{"vpn"}, routeContextKey(a))
+	tracker.hand(ka, 2, []string{"vpn"}, routeContextKey(a), routeDigest(a))
 	tracker.name("g", &outputGroup{context: "vpn", sources: []uint64{7}}, true)
 	if !tracker.live([]uint64{7}, "vpn") {
 		t.Fatal("the first path is not live")
 	}
 	tracker.see(b, 3)
-	tracker.hand(kb, 3, []string{"vpn"}, routeContextKey(b))
+	tracker.hand(kb, 3, []string{"vpn"}, routeContextKey(b), routeDigest(b))
 	tracker.see(a, 4)
 	if tracker.live([]uint64{7}, "vpn") {
 		t.Fatal("a handle two paths share is live")
@@ -919,7 +919,7 @@ func TestSourcesReplayRemovesGroupsOfUnshownSources(t *testing.T) {
 // can pass to a successor.
 func TestSourcesHandoffRemovesCondemnedGroups(t *testing.T) {
 	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
-	_, r1 := twoRoutes(t, m, src, ops, p)
+	twoRoutes(t, m, src, ops, p)
 	setStale(p, time.Hour)
 	// A withdrawal the stopped worker never delivers.
 	w := EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24"))
@@ -937,16 +937,25 @@ func TestSourcesHandoffRemovesCondemnedGroups(t *testing.T) {
 	// generation was told is all that removes the groups.
 	m2, src2, ops2, p2 := sourcesManager(t, customInputPolicy(1, 0))
 	twoRoutes(t, m2, src2, ops2, p2)
-	entered, release := stall(t, p2)
-	src2.emit("custom-behavior", r1)
-	waitEntered(t, entered)
+	entered, gate := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	script(t, p2, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) {
+		once.Do(func() { close(entered); <-gate })
+		return nil, nil
+	})
 	src2.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	waitEntered(t, entered)
 	src2.mu.Lock()
 	src2.snapshotErr = errors.New("no rib")
 	src2.mu.Unlock()
 	done := make(chan error, 1)
 	go func() { done <- m2.Register(context.Background(), p2.reg) }()
-	release()
+	waitFor(t, "the successor to be installed", func() bool {
+		m2.mu.Lock()
+		defer m2.mu.Unlock()
+		return m2.plugins["custom-behavior"] != p2
+	})
+	close(gate)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
