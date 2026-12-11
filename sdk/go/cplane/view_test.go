@@ -179,7 +179,8 @@ func TestRouteViewTrimPreservesBGPKeyWithdrawalAndPrefixIndex(t *testing.T) {
 	}
 	p1 := withBGPPath(cplane.Route{Family: "vpnv4", RD: "65000:1", Prefix: "10.0.0.1/24", Peer: "192.0.2.1", SRv6SID: "fc00::1"}, "k1")
 	p2 := withBGPPath(cplane.Route{Family: "vpnv4", RD: "65000:2", Prefix: "10.0.0.2/24", Peer: "192.0.2.2", SRv6SID: "fc00::2"}, "k2")
-	v.Update([]cplane.Event{routeEvent(p1), routeEvent(p2)})
+	p3 := withBGPPath(cplane.Route{Family: "vpnv4", RD: "65000:3", Prefix: "10.0.0.3/24", Peer: "192.0.2.3", SRv6SID: "fc00::3"}, "k3")
+	v.Update([]cplane.Event{routeEvent(p1), routeEvent(p2), routeEvent(p3)})
 	if changed := v.ChangedPrefixes(); len(changed) != 1 || changed[0] != "10.0.0.0/24" {
 		t.Fatalf("changed after insert = %v, want [10.0.0.0/24]", changed)
 	}
@@ -198,26 +199,30 @@ func TestRouteViewTrimPreservesBGPKeyWithdrawalAndPrefixIndex(t *testing.T) {
 		}
 		seen = append(seen, r.SRv6SID)
 	})
-	if len(seen) != 2 {
-		t.Fatalf("RangePrefix visited %d paths (%v), want 2", len(seen), seen)
+	if len(seen) != 3 {
+		t.Fatalf("RangePrefix visited %d paths (%v), want 3", len(seen), seen)
 	}
 	v.Applied()
 
-	// Old identity k1 must not remove p1; new identity k1b must.
+	// Old identity k1 must not remove p1; new identity k1b must (swap-removing p3 into slot 0).
 	v.Update([]cplane.Event{routeEvent(withBGPPath(cplane.Route{Family: "vpnv4", Peer: "192.0.2.1", Withdraw: true}, "k1"))})
-	if viewCount(&v) != 2 || v.Pending() {
+	if viewCount(&v) != 3 || v.Pending() {
 		t.Fatalf("stale BGPKey removed path or marked pending: count=%d pending=%v", viewCount(&v), v.Pending())
 	}
 	v.Update([]cplane.Event{routeEvent(withBGPPath(cplane.Route{Family: "vpnv4", Peer: "192.0.2.1", Withdraw: true}, "k1b"))})
-	if viewCount(&v) != 1 || !v.Pending() {
+	if viewCount(&v) != 2 || !v.Pending() {
 		t.Fatalf("BGPKey withdrawal did not remove trimmed path: count=%d pending=%v", viewCount(&v), v.Pending())
 	}
 	v.Applied()
 
-	// Withdraw p2 by BGPKey; prefix index must become empty.
+	// Withdraw p3 (which was moved into slot 0 by swap-remove) and then p2.
+	v.Update([]cplane.Event{routeEvent(withBGPPath(cplane.Route{Family: "vpnv4", Peer: "192.0.2.3", Withdraw: true}, "k3"))})
+	if viewCount(&v) != 1 {
+		t.Fatalf("view holds %d paths after withdrawing swapped path, want 1", viewCount(&v))
+	}
 	v.Update([]cplane.Event{routeEvent(withBGPPath(cplane.Route{Family: "vpnv4", Peer: "192.0.2.2", Withdraw: true}, "k2"))})
 	if viewCount(&v) != 0 {
-		t.Fatalf("view holds %d paths after second withdrawal, want 0", viewCount(&v))
+		t.Fatalf("view holds %d paths after final withdrawal, want 0", viewCount(&v))
 	}
 	count := 0
 	v.RangePrefix("10.0.0.0/24", func(cplane.PathKey, cplane.Route) { count++ })

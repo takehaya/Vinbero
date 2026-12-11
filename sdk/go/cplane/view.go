@@ -2,7 +2,6 @@ package cplane
 
 import (
 	"net/netip"
-	"slices"
 	"sort"
 )
 
@@ -70,9 +69,10 @@ type RouteView struct {
 }
 
 type viewEntry struct {
-	route  Route
-	bgpKey BGPPathKey
-	hasBGP bool
+	route     Route
+	bgpKey    BGPPathKey
+	hasBGP    bool
+	prefixIdx int
 }
 
 func (v *RouteView) Update(events []Event) {
@@ -118,8 +118,13 @@ func (v *RouteView) route(route Route) {
 	if held && old.hasBGP && v.byBGPKey[old.bgpKey] == key {
 		delete(v.byBGPKey, old.bgpKey)
 	}
-	v.paths[key] = viewEntry{route: route, bgpKey: bgpKey, hasBGP: hasBGP}
-	v.indexPrefix(key, held)
+	prefixIdx := old.prefixIdx
+	if !held {
+		prefixIdx = v.indexPrefix(key)
+	} else if v.TrackPrefixes {
+		v.markChanged(key.Prefix)
+	}
+	v.paths[key] = viewEntry{route: route, bgpKey: bgpKey, hasBGP: hasBGP, prefixIdx: prefixIdx}
 	if hasBGP {
 		if v.byBGPKey == nil {
 			v.byBGPKey = make(map[BGPPathKey]PathKey)
@@ -157,28 +162,39 @@ func (v *RouteView) unindex(key PathKey, old viewEntry) {
 		return
 	}
 	v.markChanged(key.Prefix)
-	if list := v.byPrefix[key.Prefix]; len(list) > 0 {
-		list = slices.DeleteFunc(list, func(k PathKey) bool { return k == key })
-		if len(list) == 0 {
-			delete(v.byPrefix, key.Prefix)
-		} else {
-			v.byPrefix[key.Prefix] = list
-		}
+	list := v.byPrefix[key.Prefix]
+	last := len(list) - 1
+	if old.prefixIdx < 0 || old.prefixIdx > last {
+		return
+	}
+	if old.prefixIdx < last {
+		moved := list[last]
+		list[old.prefixIdx] = moved
+		e := v.paths[moved]
+		e.prefixIdx = old.prefixIdx
+		v.paths[moved] = e
+	}
+	list[last] = PathKey{}
+	list = list[:last]
+	if len(list) == 0 {
+		delete(v.byPrefix, key.Prefix)
+	} else {
+		v.byPrefix[key.Prefix] = list
 	}
 }
 
-func (v *RouteView) indexPrefix(key PathKey, held bool) {
+func (v *RouteView) indexPrefix(key PathKey) int {
 	if !v.TrackPrefixes {
-		return
+		return 0
 	}
 	v.markChanged(key.Prefix)
-	if held {
-		return
-	}
 	if v.byPrefix == nil {
 		v.byPrefix = make(map[string][]PathKey)
 	}
-	v.byPrefix[key.Prefix] = append(v.byPrefix[key.Prefix], key)
+	list := v.byPrefix[key.Prefix]
+	idx := len(list)
+	v.byPrefix[key.Prefix] = append(list, key)
+	return idx
 }
 
 func (v *RouteView) markChanged(prefix string) {
