@@ -406,3 +406,69 @@ func (l *LocalSIDSet) PruneExcept(owner bpf.OwnerTag, keep []LocalSID) (ApplyRes
 	}
 	return res, nil
 }
+
+// SweepLeftovers removes any pinned SID entries owned by owner that are not in
+// the live/inventory set (l.live[owner]).
+func (l *LocalSIDSet) SweepLeftovers(owner bpf.OwnerTag) error {
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
+	return l.sweepLeftovers(owner)
+}
+
+// HasUnadopted reports whether owner still holds any local SID loaded from the
+// persistent inventory that this daemon run has not adopted or replaced.
+func (l *LocalSIDSet) HasUnadopted(owner bpf.OwnerTag) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, got := range l.live[owner] {
+		if got.fromInventory {
+			return true
+		}
+	}
+	return false
+}
+
+// ReleaseUnadoptedIf removes every local SID under owner that came from an
+// earlier daemon run's inventory and was never adopted or replaced in this
+// run, as long as allow returns true after opMu is acquired and before each
+// removal. Adopted or newly declared SIDs under owner stay untouched. Reports
+// aborted=true when allow returned false.
+func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) (bool, error) {
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
+	if allow != nil && !allow() {
+		return true, nil
+	}
+	l.mu.Lock()
+	var stale []AllocatedSID
+	for _, got := range l.live[owner] {
+		if got.fromInventory {
+			stale = append(stale, got)
+		}
+	}
+	l.mu.Unlock()
+	if len(stale) == 0 {
+		return false, nil
+	}
+	sort.Slice(stale, func(i, j int) bool { return stale[i].Name < stale[j].Name })
+	remove := l.remove
+	if l.inventory != nil {
+		remove = l.removePersistent
+	}
+	var firstErr error
+	for _, got := range stale {
+		if allow != nil && !allow() {
+			return true, firstErr
+		}
+		if err := remove(owner, got); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		l.mu.Lock()
+		delete(l.live[owner], got.Name)
+		l.mu.Unlock()
+	}
+	return false, firstErr
+}
