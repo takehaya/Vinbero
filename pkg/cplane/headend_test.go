@@ -95,6 +95,7 @@ func (f *fakeHeadendOps) lists() int {
 func (f *fakeHeadendOps) ListHeadendV4Owners() (map[string]bpf.OwnerTag, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls++
 	out := make(map[string]bpf.OwnerTag, len(f.owner4))
 	for key, owner := range f.owner4 {
 		out[key] = owner
@@ -105,6 +106,7 @@ func (f *fakeHeadendOps) ListHeadendV4Owners() (map[string]bpf.OwnerTag, error) 
 func (f *fakeHeadendOps) ListHeadendV6Owners() (map[string]bpf.OwnerTag, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls++
 	out := make(map[string]bpf.OwnerTag, len(f.owner6))
 	for key, owner := range f.owner6 {
 		out[key] = owner
