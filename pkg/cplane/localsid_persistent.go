@@ -155,8 +155,9 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 
 // clearForInstall makes room to install a SID at target. For a name not
 // held yet it checks that target is free, giving the reservation back when
-// it is not. For a held one it checks that a moved prefix is free, then
-// removes the current entry, withdrawing the routes that name it first.
+// it is not. For a held one it checks that a moved prefix is free, or that
+// no hold of another identity covers the same prefix, then removes the
+// current entry, withdrawing the routes that name it first.
 func (l *LocalSIDSet) clearForInstall(owner bpf.OwnerTag, want LocalSID, got AllocatedSID, held bool, target, reservationKey string) error {
 	if !held {
 		if err := l.checkSIDAvailable(owner, want, target); err != nil {
@@ -165,10 +166,8 @@ func (l *LocalSIDSet) clearForInstall(owner bpf.OwnerTag, want LocalSID, got All
 		}
 		return nil
 	}
-	if target != got.dispatchPrefix() {
-		if err := l.checkSIDAvailable(owner, want, target); err != nil {
-			return err
-		}
+	if err := l.checkReinstall(owner, want, got, target); err != nil {
+		return err
 	}
 	if err := l.prepareSIDRemoval(owner, got); err != nil {
 		return err

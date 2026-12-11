@@ -351,10 +351,8 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 			return updated, err
 		}
 	}
-	if targetPrefix := formatSIDPrefix(got.SID, prefixLen); targetPrefix != got.dispatchPrefix() {
-		if err := l.checkSIDAvailable(owner, want, targetPrefix); err != nil {
-			return AllocatedSID{}, err
-		}
+	if err := l.checkReinstall(owner, want, got, formatSIDPrefix(got.SID, prefixLen)); err != nil {
+		return AllocatedSID{}, err
 	}
 	if err := l.removeEntry(owner, got); err != nil {
 		return AllocatedSID{}, err

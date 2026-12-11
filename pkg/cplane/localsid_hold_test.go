@@ -232,3 +232,28 @@ func TestLocalSIDStampedAtStartIsTakenBack(t *testing.T) {
 		t.Fatalf("after the next restart: got %+v %v, want %v taken back", again, err, fn1)
 	}
 }
+
+// R16p-4, same prefix: after a restart a plugin changes the slot of a SID
+// that is not adopted, so it is removed and installed again at the same
+// prefix. Under a hold of another identity covering it, the change is
+// refused before the current SID is removed, which keeps serving.
+func TestLocalSIDReinstallUnderAHoldKeepsTheSID(t *testing.T) {
+	objs := holdObjects(t)
+	m := holdMapOps(t, objs, true)
+	store := newTestStore(t)
+	first := persistentSet(t, store, inventoryAllocator(t), m, m, noDecap)
+	got, _, err := first.Apply(ownerA, []LocalSID{{Name: "x", Locator: "main", Slot: 33}}, unlimited)
+	if err != nil || got[0].SID != fn1 {
+		t.Fatalf("first run: %+v %v", got, err)
+	}
+	holdForOther(t, m, "fd00:1:1::/48")
+
+	next := persistentSet(t, reopenInventory(t, store), inventoryAllocator(t), m, m, noDecap)
+	_, _, err = next.Apply(ownerA, []LocalSID{{Name: "x", Locator: "main", Slot: 34}}, unlimited)
+	if !errors.Is(err, bpf.ErrSIDHeld) {
+		t.Errorf("reinstall got %v, want the hold's refusal", err)
+	}
+	if e, ok, err := m.GetSidFunctionExact("fd00:1:1:1::/128"); err != nil || !ok || e.Action != 33 {
+		t.Errorf("the current SID after the refused reinstall: %+v %v %v", e, ok, err)
+	}
+}
