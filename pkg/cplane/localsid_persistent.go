@@ -407,6 +407,14 @@ func (l *LocalSIDSet) PruneExcept(owner bpf.OwnerTag, keep []LocalSID) (ApplyRes
 	return res, nil
 }
 
+// SweepLeftovers removes any pinned SID entries owned by owner that are not in
+// the live/inventory set (l.live[owner]).
+func (l *LocalSIDSet) SweepLeftovers(owner bpf.OwnerTag) error {
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
+	return l.sweepLeftovers(owner)
+}
+
 // HasUnadopted reports whether owner still holds any local SID loaded from the
 // persistent inventory that this daemon run has not adopted or replaced.
 func (l *LocalSIDSet) HasUnadopted(owner bpf.OwnerTag) bool {

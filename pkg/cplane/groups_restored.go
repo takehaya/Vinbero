@@ -82,6 +82,11 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided bool) (int, error
 	if err != nil {
 		return removed, err
 	}
+	if p.localSIDs != nil {
+		if err := p.localSIDs.SweepLeftovers(p.owner); err != nil {
+			return removed, err
+		}
+	}
 	if err := p.removeTransientForRestoreLocked(ctx); err != nil {
 		return removed, err
 	}
@@ -217,7 +222,7 @@ func (p *PluginOps) expireRestored() time.Duration {
 			retry = true
 		}
 	}
-	if unadoptedSIDs {
+	if !retry && unadoptedSIDs {
 		if err := p.localSIDs.ReleaseUnadopted(p.owner); err != nil {
 			p.logger.Warn("could not release the unadopted local SIDs at the bound after the restart was decided; retrying",
 				zap.Error(err))
