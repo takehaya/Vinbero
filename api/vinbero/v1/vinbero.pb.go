@@ -4467,7 +4467,9 @@ type Vrf struct {
 	// this VRF ("eth2", or "eth2.100" for a VLAN subinterface without its
 	// {parent, VLAN} AC): their packets are in the global VRF, and with the
 	// unreachable default their encapsulation is dropped at the VRF table.
-	// Server-reported (VrfShow).
+	// Also the other ports XDP runs on that carry packets in the global VRF,
+	// with or without the unreachable default: the lookups local SIDs do for
+	// them follow the host's rules. Server-reported (VrfShow).
 	MembersWithoutAc []string `protobuf:"bytes,10,rep,name=members_without_ac,json=membersWithoutAc,proto3" json:"members_without_ac,omitempty"`
 	// Set when the device's table has no unreachable default although this
 	// VRF asks for it, because the daemon's start found an L2 headend circuit

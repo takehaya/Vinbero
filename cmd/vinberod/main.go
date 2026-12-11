@@ -1523,18 +1523,26 @@ func purgeBGPEVPN(ops apply.EVPNPurgeOps, localASN uint32, lg *zap.Logger) error
 // unreachable default drops: member ports the data plane classifies to the
 // global VRF (no AC in their VRF), and L2 headend circuits on a port of such
 // a VRF (enslaved outside Vinbero, which refuses it itself). An existing
-// configuration then does not black-hole silently.
+// configuration then does not black-hole silently. It also names the other
+// member ports whose packets local SIDs take: their lookups then depend on
+// the host's rules.
 func warnVRFPorts(mgr *vrf.Manager, mapOps *bpf.MapOperations, lg *zap.Logger) {
-	if !mgr.TablesClosed() {
-		return
-	}
 	links, err := vrf.SnapshotLinks()
 	if err != nil {
 		lg.Warn("cannot check the VRF ports", zap.Error(err))
 		return
 	}
+	warnVRFPortsOf(mgr, links, mapOps.HeadendL2Ports, lg)
+}
+
+// warnVRFPortsOf is warnVRFPorts on one snapshot of the links.
+func warnVRFPortsOf(mgr *vrf.Manager, links vrf.Links, l2Ports func() ([]uint32, error), lg *zap.Logger) {
+	mgr.WarnSIDPorts(links, lg)
+	if !mgr.TablesClosed() {
+		return
+	}
 	mgr.WarnMembersWithoutAC(links, "", lg)
-	ports, err := mapOps.HeadendL2Ports()
+	ports, err := l2Ports()
 	if err != nil {
 		lg.Warn("cannot list the L2 headend circuits", zap.Error(err))
 		return

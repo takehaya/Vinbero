@@ -1,8 +1,8 @@
 package vrf
 
 import (
-	"maps"
 	"os"
+	"reflect"
 	"runtime"
 	"slices"
 	"testing"
@@ -94,8 +94,33 @@ func TestSnapshotMembersKernel(t *testing.T) {
 		for _, i := range []int{p1.Attrs().Index, vlan.Attrs().Index, up.Attrs().Index} {
 			want[uint32(i)] = all[uint32(i)]
 		}
-		if !maps.Equal(got, want) {
+		if !reflect.DeepEqual(got, want) {
 			t.Errorf("SnapshotMembers(vrf-k) = %v, want %v", got, want)
+		}
+	})
+}
+
+// Against the kernel: a read of every link carries a VRF device's altnames,
+// through which vinberod may have adopted it.
+func TestSnapshotLinksAltNamesKernel(t *testing.T) {
+	inScratchNetns(t, func() {
+		if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf0"}, Table: 4244}); err != nil {
+			t.Fatal(err)
+		}
+		dev, err := netlink.LinkByName("vrf0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := netlink.LinkAddAltName(dev, "tenant-production"); err != nil {
+			t.Skipf("the kernel takes no altname: %v", err)
+		}
+		all, err := SnapshotLinks()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := all[uint32(dev.Attrs().Index)]
+		if !got.IsVrf || got.VrfTable != 4244 || !slices.Contains(got.AltNames, "tenant-production") {
+			t.Errorf("vrf0 = %+v, want a VRF on table 4244 with altname tenant-production", got)
 		}
 	})
 }

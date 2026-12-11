@@ -1458,6 +1458,40 @@ func TestVrfServer_MemberChecks(t *testing.T) {
 	}
 }
 
+// VrfShow lists an open VRF's attached member without an AC too: local SIDs
+// take its packets. An AC removal from an open VRF still warns nothing.
+func TestVrfServer_ShowListsAnOpenVRFPort(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	s.links = func() (vrf.Links, error) {
+		return vrf.Links{11: {Name: "eth1", XDP: true, Master: 100}, 100: {Name: "vrf-open", IsVrf: true, VrfTable: 100}}, nil
+	}
+	s.members = portsOf(s.links)
+	core, logs := observer.New(zap.WarnLevel)
+	s.SetLogger(zap.New(core))
+	ctx := context.Background()
+	if _, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-open", TableId: 100, Members: []string{"eth1"}, NoUnreachableDefault: true}},
+	})); err != nil {
+		t.Fatalf("VrfCreate: %v", err)
+	}
+	resp, err := s.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := resp.Msg.GetVrfs(); len(v) != 1 || !slices.Equal(v[0].GetMembersWithoutAc(), []string{"eth1"}) {
+		t.Errorf("VrfShow = %v, want vrf-open with members_without_ac [eth1]", v)
+	}
+	if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{Name: "vrf-open", Ac: &v1.VrfAc{InterfaceName: "eth1"}})); err != nil {
+		t.Fatalf("VrfAcAdd: %v", err)
+	}
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{Name: "vrf-open", Ac: &v1.VrfAc{InterfaceName: "eth1"}})); err != nil {
+		t.Fatalf("VrfAcRemove: %v", err)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("an open VRF's AC removal warned: %v", logs.All())
+	}
+}
+
 // portsOf answers the member read from a full set of links as the kernel
 // does: the ports of the device, and the parents of their VLAN
 // subinterfaces.

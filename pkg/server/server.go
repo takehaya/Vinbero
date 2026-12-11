@@ -285,6 +285,20 @@ func (s *Server) Setup() {
 	if s.locatorStore != nil {
 		sidFunctionServer.SetLocatorStore(s.locatorStore)
 	}
+	if s.vrfBgpMgr != nil {
+		vrfMgr := s.vrfBgpMgr.VRF()
+		// Under the VRF servers' lock, so the check sees no AC or policy
+		// change that a failed reconcile then rolls back.
+		sidFunctionServer.SetVRFPortCheck(func() ([]vrf.SIDPort, error) {
+			vrfMu.Lock()
+			defer vrfMu.Unlock()
+			links, err := vrf.SnapshotLinks()
+			if err != nil {
+				return nil, err
+			}
+			return vrfMgr.SIDPortsWithoutAC(links), nil
+		})
+	}
 
 	addLocator, delLocator := s.sourceLocatorHooks(sidFunctionServer.AddLocatorAndClaim, sidFunctionServer.DeleteLocatorGuarded, requestReplay)
 	locatorServer := NewLocatorServer(s.locatorMgr, addLocator, delLocator)

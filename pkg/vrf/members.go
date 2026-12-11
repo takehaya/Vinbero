@@ -13,13 +13,16 @@ import (
 
 // LinkInfo is what the member and L2-circuit checks need of one interface.
 type LinkInfo struct {
-	Name    string
-	Master  uint32 // ifindex of the master device, 0 for none
-	XDP     bool   // an XDP program is attached
-	VLANOf  uint32 // a VLAN subinterface: the parent's ifindex (0 otherwise)
-	VLANID  uint16
-	IsVrf   bool
-	VrfName string
+	Name string
+	// AltNames are the link's alternative names; the kernel resolves a
+	// name lookup through them too.
+	AltNames []string
+	Master   uint32 // ifindex of the master device, 0 for none
+	XDP      bool   // an XDP program is attached
+	VLANOf   uint32 // a VLAN subinterface: the parent's ifindex (0 otherwise)
+	VLANID   uint16
+	IsVrf    bool
+	VrfName  string
 	// VrfTable is a VRF device's routing table (0 for other links).
 	VrfTable uint32
 }
@@ -133,7 +136,7 @@ func dumpPorts(vrfIfindex uint32) ([]netlink.Link, error) {
 
 func linkInfoOf(l netlink.Link) LinkInfo {
 	a := l.Attrs()
-	info := LinkInfo{Name: a.Name, Master: uint32(a.MasterIndex)}
+	info := LinkInfo{Name: a.Name, AltNames: a.AltNames, Master: uint32(a.MasterIndex)}
 	if a.Xdp != nil && a.Xdp.Attached {
 		info.XDP = true
 	}
@@ -368,6 +371,161 @@ func logMemberWithoutAC(lg *zap.Logger, f MemberWithoutAC) {
 		"make the port an AC of the VRF (vbctl vrf ac-add / vrfs.entries[].acs) or opt the VRF out (no_unreachable_default)",
 		zap.String("vrf", f.VRF), zap.String("interface", f.Interface),
 		zap.String("ac_interface", f.AC.Interface), zap.Uint16("ac_vlan", f.AC.VLAN))
+}
+
+// SIDPort is a port XDP runs on, enslaved to the device of a managed VRF,
+// that carries packets in the global VRF, where local SIDs take them.
+type SIDPort struct {
+	VRF       string
+	Interface string
+	// Closed reports that the VRF's table ends in the unreachable default.
+	Closed bool
+}
+
+// SIDPortsWithoutAC returns, for every managed VRF with a kernel device, the
+// member ports XDP runs on that carry packets in the global VRF: the global
+// VRF owns one of the port's ACs (any VLAN), or no VRF owns its untagged AC
+// {port, 0} and the ingress policy does not deny it, so its untagged packets,
+// and tagged ones without an AC, are in the global VRF. A tagged packet with
+// an unknown tag on a port whose untagged AC is a tenant's never reaches a
+// local SID. A local SID without a VRF looks such a packet up on the port,
+// so the lookup follows the l3mdev rule into the VRF's table, or goes to
+// main without the rule. A VLAN subinterface is not listed: XDP runs on its
+// parent, and the lookup uses the parent. ACs are matched to ports by
+// ifindex, as the data plane does: by the last reconcile's resolution when
+// there is one (an AC may name an altname), else by the port's name.
+func (m *Manager) SIDPortsWithoutAC(links Links) []SIDPort {
+	m.mu.RLock()
+	closed := m.closedTablesLocked()
+	m.mu.RUnlock()
+	vrfs := m.List()
+	byDevice := vrfDevices(vrfs, links)
+	acs := m.acsByIfindex(vrfs, links)
+	deny := m.Policy().DefaultDeny
+	var out []SIDPort
+	for _, i := range sortedIfindexes(links) {
+		l := links[i]
+		v, ok := byDevice[l.Master]
+		if !ok || !l.XDP || !inGlobalVRF(acs[i], deny) {
+			continue
+		}
+		out = append(out, SIDPort{VRF: v.Name, Interface: l.Name, Closed: closed[v.Device.TableID]})
+	}
+	return out
+}
+
+// vrfDevices maps the ifindex of each managed VRF's live device to the VRF.
+// A VRF's device is named as the VRF: vinberod creates it so, and adopts
+// the link a lookup by that name finds, which the kernel resolves through
+// altnames too. So a record maps to the link whose name or altname is the
+// VRF's, when that link is a VRF device on the record's table; otherwise
+// (its device went outside Vinbero, say) it maps to none. The ifindex a
+// record stored is not read: the kernel may have given it to another link,
+// another VRF's device on the same table included. Records reach one link
+// only through different names of it; the record named by its primary
+// name, else the first by name, gets it, so each link has one VRF.
+func vrfDevices(vrfs []VRF, links Links) map[uint32]VRF {
+	byName := make(map[string]uint32, len(links))
+	for i, l := range links {
+		byName[l.Name] = i
+		for _, alt := range l.AltNames {
+			byName[alt] = i
+		}
+	}
+	out := map[uint32]VRF{}
+	for _, v := range vrfs { // in name order
+		i, ok := byName[v.Name]
+		if !ok || v.Device == nil {
+			continue
+		}
+		l := links[i]
+		if !l.IsVrf || l.VrfTable != v.Device.TableID {
+			continue
+		}
+		if prev, taken := out[i]; taken && (prev.Name == l.Name || v.Name != l.Name) {
+			continue
+		}
+		out[i] = v
+	}
+	return out
+}
+
+// acsByIfindex maps each port's ifindex to its ACs' VLANs and the IDs of the
+// VRFs that own them.
+func (m *Manager) acsByIfindex(vrfs []VRF, links Links) map[uint32]map[uint16]uint32 {
+	resolved, _ := m.lastResolved()
+	byName := make(map[string]uint32, len(links))
+	for i, l := range links {
+		byName[l.Name] = i
+	}
+	out := map[uint32]map[uint16]uint32{}
+	for _, v := range vrfs {
+		for _, ac := range v.ACs {
+			i, ok := resolved[ac.Interface]
+			if !ok {
+				i, ok = byName[ac.Interface]
+			}
+			if !ok {
+				continue
+			}
+			if out[i] == nil {
+				out[i] = map[uint16]uint32{}
+			}
+			out[i][ac.VLAN] = v.ID
+		}
+	}
+	return out
+}
+
+// inGlobalVRF reports whether some packets of a port with these ACs (VLAN ->
+// owning VRF's ID) are in the global VRF.
+func inGlobalVRF(acs map[uint16]uint32, deny bool) bool {
+	for _, id := range acs {
+		if id == GlobalVRFID {
+			return true
+		}
+	}
+	_, untagged := acs[0]
+	return !untagged && !deny
+}
+
+func sortedIfindexes(links Links) []uint32 {
+	out := make([]uint32, 0, len(links))
+	for i := range links {
+		out = append(out, i)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// WarnSIDPorts logs one warning per port SIDPortsWithoutAC lists that
+// WarnMembersWithoutAC does not already name: every such port of an open
+// VRF, and a closed VRF's port that its own untagged AC covers but whose
+// tagged packets of a global AC reach local SIDs.
+func (m *Manager) WarnSIDPorts(links Links, lg *zap.Logger) {
+	for _, p := range m.SIDPortsNotNamed(links) {
+		lg.Warn("VRF member port is not an access circuit: packets from it are in the global VRF, "+
+			"and the lookups local SIDs do for them follow the host's rules, into the VRF's table with the l3mdev rule "+
+			"and into main without it; make the port an AC of the VRF (vbctl vrf ac-add / vrfs.entries[].acs) "+
+			"or take it out of the VRF device",
+			zap.String("vrf", p.VRF), zap.String("interface", p.Interface))
+	}
+}
+
+// SIDPortsNotNamed is SIDPortsWithoutAC without the ports MembersWithoutAC
+// lists.
+func (m *Manager) SIDPortsNotNamed(links Links) []SIDPort {
+	named := map[[2]string]bool{}
+	for _, f := range m.MembersWithoutAC(links, "") {
+		named[[2]string{f.VRF, f.Interface}] = true
+	}
+	var out []SIDPort
+	for _, p := range m.SIDPortsWithoutAC(links) {
+		if !named[[2]string{p.VRF, p.Interface}] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // L2CircuitOnClosedVRF is an L2 headend circuit on a port of a VRF whose

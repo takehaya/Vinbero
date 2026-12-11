@@ -194,3 +194,191 @@ func TestCreateDeviceUnsavedCountsAsClosed(t *testing.T) {
 		t.Error("a port of the unsaved device does not count as closed")
 	}
 }
+
+// Local SIDs take the packets of a port XDP runs on that is enslaved to a
+// managed VRF's device and whose untagged packets are in the global VRF, in
+// an open VRF as in a closed one: eth9 (open) and eth2 (closed). eth3 has
+// its untagged AC; a VLAN subinterface is looked up on its parent, which is
+// in no VRF; eth11 is in no VRF. Default deny keeps a port without an AC out
+// of the global VRF.
+func TestSIDPortsWithoutAC(t *testing.T) {
+	m, links := membersFixture(t)
+	got := m.SIDPortsWithoutAC(links)
+	want := []SIDPort{{VRF: "vrf-a", Interface: "eth2", Closed: true}, {VRF: "vrf-open", Interface: "eth9"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("ports = %+v, want %+v", got, want)
+	}
+	m.SetTablesClosed(false)
+	if got := m.SIDPortsWithoutAC(links); len(got) != 2 || got[0].Closed {
+		t.Errorf("open tables: ports = %+v, want both, neither closed", got)
+	}
+	if _, err := m.AddAC("vrf-open", AC{Interface: "eth9"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth2" {
+		t.Errorf("eth9 with its AC: ports = %+v, want only eth2", got)
+	}
+	m.SetPolicy(Policy{DefaultDeny: true})
+	if got := m.SIDPortsWithoutAC(links); len(got) != 0 {
+		t.Errorf("default deny: ports = %+v, want none", got)
+	}
+}
+
+// One warning per such port that WarnMembersWithoutAC does not name: eth9
+// in the open VRF. eth2 is named there. A closed VRF's port that its own
+// untagged AC covers is named here once a global AC takes some of its
+// packets.
+func TestWarnSIDPorts(t *testing.T) {
+	m, links := membersFixture(t)
+	warned := func() []string {
+		t.Helper()
+		core, logs := observer.New(zap.WarnLevel)
+		m.WarnSIDPorts(links, zap.New(core))
+		var out []string
+		for _, e := range logs.FilterMessageSnippet("is not an access circuit:").All() {
+			out = append(out, e.ContextMap()["vrf"].(string)+"/"+e.ContextMap()["interface"].(string))
+		}
+		return out
+	}
+	if got := warned(); !slices.Equal(got, []string{"vrf-open/eth9"}) {
+		t.Errorf("warnings = %v, want vrf-open/eth9", got)
+	}
+	if _, err := m.AddAC(GlobalVRFName, AC{Interface: "eth3", VLAN: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if got := warned(); !slices.Equal(got, []string{"vrf-a/eth3", "vrf-open/eth9"}) {
+		t.Errorf("eth3 with a global tagged AC: warnings = %v, want vrf-a/eth3 and vrf-open/eth9", got)
+	}
+}
+
+// A port counts when the global VRF owns any of its ACs, even with a
+// tenant's untagged AC: those tagged packets reach local SIDs. ACs are
+// matched by the ifindex the last reconcile resolved, so an AC naming an
+// altname of the port covers it.
+func TestSIDPortsWithoutACMatchesTheDataPlane(t *testing.T) {
+	m, links := membersFixture(t)
+	if _, err := m.AddAC("vrf-a", AC{Interface: "eth2"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth9" {
+		t.Fatalf("eth2 with its tenant AC: ports = %+v, want only eth9", got)
+	}
+	if _, err := m.AddAC(GlobalVRFName, AC{Interface: "eth2", VLAN: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 2 || got[0].Interface != "eth2" {
+		t.Errorf("eth2 with a global tagged AC: ports = %+v, want eth2 and eth9", got)
+	}
+	m.CacheResolved(func(uint32, string) bool { return true })
+	m.setResolved(map[string]uint32{"uplink9": 9})
+	if _, err := m.AddAC("vrf-open", AC{Interface: "uplink9"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth2" {
+		t.Errorf("eth9 covered through its altname: ports = %+v, want only eth2", got)
+	}
+}
+
+// A port is not listed when its master's ifindex, recorded for a managed
+// VRF, now belongs to a link that is not that VRF's device.
+func TestSIDPortsWithoutACNeedsTheVRFDevice(t *testing.T) {
+	m, links := membersFixture(t)
+	links[20] = LinkInfo{Name: "br-new"}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth2" {
+		t.Errorf("ifindex 20 reused by a bridge: ports = %+v, want only eth2", got)
+	}
+	links[20] = LinkInfo{Name: "vrf-other", IsVrf: true, VrfTable: 300}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth2" {
+		t.Errorf("ifindex 20 reused by another VRF: ports = %+v, want only eth2", got)
+	}
+}
+
+func setDevices(t *testing.T, m *Manager, devs map[string]Device) {
+	t.Helper()
+	for name, d := range devs {
+		d.NoUnreachableDefault = true
+		if _, err := m.SetDevice(name, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func wantSIDPorts(t *testing.T, got []SIDPort, want ...string) {
+	t.Helper()
+	var names []string
+	for _, p := range got {
+		names = append(names, p.VRF+"/"+p.Interface)
+	}
+	if !slices.Equal(names, want) {
+		t.Errorf("ports = %v, want %v", names, want)
+	}
+}
+
+// A record whose device went outside Vinbero keeps its ifindex. When the
+// kernel gives it to a new VRF's device on the same table, the port is
+// named under the new VRF: the stale record, though it sorts after the new
+// one, matches no live link by name.
+func TestSIDPortsWithoutACIgnoresAStaleRecord(t *testing.T) {
+	m := NewManager()
+	setDevices(t, m, map[string]Device{
+		"z-old": {TableID: 100, Ifindex: 20},
+		"a-new": {TableID: 100, Ifindex: 20},
+	})
+	links := Links{
+		9:  {Name: "eth9", XDP: true, Master: 20},
+		20: {Name: "a-new", IsVrf: true, VrfTable: 100},
+	}
+	wantSIDPorts(t, m.SIDPortsWithoutAC(links), "a-new/eth9")
+
+	// A link that took the name on another table, or that is no VRF
+	// device, is not the VRF's device.
+	links[20] = LinkInfo{Name: "z-old", IsVrf: true, VrfTable: 200}
+	wantSIDPorts(t, m.SIDPortsWithoutAC(links))
+	links[20] = LinkInfo{Name: "z-old"}
+	wantSIDPorts(t, m.SIDPortsWithoutAC(links))
+}
+
+// vinberod adopts the link a lookup by the VRF's name finds, which may be
+// an altname. Such a VRF's ports are named, wherever its device now is.
+func TestSIDPortsWithoutACFindsTheDeviceByAltname(t *testing.T) {
+	m := NewManager()
+	setDevices(t, m, map[string]Device{"tenant-production": {TableID: 100, Ifindex: 30}})
+	links := Links{
+		9:  {Name: "eth9", XDP: true, Master: 20},
+		20: {Name: "vrf0", AltNames: []string{"tenant-production"}, IsVrf: true, VrfTable: 100},
+	}
+	wantSIDPorts(t, m.SIDPortsWithoutAC(links), "tenant-production/eth9")
+}
+
+// Two VRFs on one table: each port is named under the VRF whose device it
+// is enslaved to, whatever ifindexes the records stored; and a device two
+// records reach (by its name and an altname) gets one VRF.
+func TestSIDPortsWithoutACTwoVRFsOnOneTable(t *testing.T) {
+	m := NewManager()
+	setDevices(t, m, map[string]Device{
+		"vrf-a": {TableID: 100, Ifindex: 21},
+		"vrf-b": {TableID: 100, Ifindex: 20},
+	})
+	links := Links{
+		8:  {Name: "eth8", XDP: true, Master: 21},
+		9:  {Name: "eth9", XDP: true, Master: 20},
+		20: {Name: "vrf-a", IsVrf: true, VrfTable: 100},
+		21: {Name: "vrf-b", IsVrf: true, VrfTable: 100},
+	}
+	wantSIDPorts(t, m.SIDPortsWithoutAC(links), "vrf-b/eth8", "vrf-a/eth9")
+
+	for _, alias := range []string{"a-alias", "z-alias"} {
+		t.Run("one device, two names: "+alias, func(t *testing.T) {
+			m := NewManager()
+			setDevices(t, m, map[string]Device{
+				alias:  {TableID: 100, Ifindex: 20},
+				"vrf0": {TableID: 100, Ifindex: 20},
+			})
+			links := Links{
+				9:  {Name: "eth9", XDP: true, Master: 20},
+				20: {Name: "vrf0", AltNames: []string{alias}, IsVrf: true, VrfTable: 100},
+			}
+			wantSIDPorts(t, m.SIDPortsWithoutAC(links), "vrf0/eth9")
+		})
+	}
+}

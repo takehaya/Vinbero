@@ -21,6 +21,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/sidhold"
+	"github.com/takehaya/vinbero/pkg/vrf"
 )
 
 // sidFunctionErrorIdentifier picks a stable string for the OperationError
@@ -79,6 +80,16 @@ type SidFunctionServer struct {
 	// afterCircuitRead runs between the proxy circuit read and the delete
 	// in removeOneSidFunction; nil outside tests.
 	afterCircuitRead func(prefix string)
+	// vrfPorts lists the VRF member ports whose packets local SIDs take
+	// (vrf.Manager.SIDPortsWithoutAC); nil checks nothing.
+	vrfPorts func() ([]vrf.SIDPort, error)
+}
+
+// SetVRFPortCheck installs the lister SidFunctionCreate uses to name the
+// VRF member ports a new local SID without a VRF takes packets from. Call
+// before serving.
+func (s *SidFunctionServer) SetVRFPortCheck(fn func() ([]vrf.SIDPort, error)) {
+	s.vrfPorts = fn
 }
 
 // LocatorStore keeps the locators registered over the API across a restart.
@@ -112,6 +123,16 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	ctx context.Context,
 	req *connect.Request[v1.SidFunctionCreateRequest],
 ) (*connect.Response[v1.SidFunctionCreateResponse], error) {
+	resp, err := s.createSidFunctions(req.Msg.SidFunctions)
+	if err != nil {
+		return nil, err
+	}
+	s.warnSIDPorts(resp.Created)
+	return connect.NewResponse(resp), nil
+}
+
+// createSidFunctions is SidFunctionCreate's change, under mu.
+func (s *SidFunctionServer) createSidFunctions(sidFuncs []*v1.SidFunction) (*v1.SidFunctionCreateResponse, error) {
 	resp := &v1.SidFunctionCreateResponse{
 		Created: make([]*v1.SidFunction, 0),
 		Errors:  make([]*v1.OperationError, 0),
@@ -120,7 +141,7 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for _, sidFunc := range req.Msg.SidFunctions {
+	for _, sidFunc := range sidFuncs {
 		if err := s.createOneSidFunction(sidFunc); err != nil {
 			// A connect.Error means the request itself is malformed at
 			// the server-config level (e.g. locator_ref given but
@@ -140,7 +161,81 @@ func (s *SidFunctionServer) SidFunctionCreate(
 		resp.Created = append(resp.Created, sidFunc)
 	}
 
-	return connect.NewResponse(resp), nil
+	return resp, nil
+}
+
+// warnSIDPorts names the VRF member ports that the created local SIDs
+// without a VRF take packets from: their lookups for those packets follow
+// the host's rules, into the VRF's table with the l3mdev rule and into main
+// without it. The links are read only when such a SID was created, and
+// outside mu.
+func (s *SidFunctionServer) warnSIDPorts(created []*v1.SidFunction) {
+	if s.vrfPorts == nil {
+		return
+	}
+	var sids []string
+	for _, f := range created {
+		if takesVRFPortPackets(f) {
+			sids = append(sids, sidFunctionErrorIdentifier(f))
+		}
+	}
+	if len(sids) == 0 {
+		return
+	}
+	ports, err := s.vrfPorts()
+	if err != nil {
+		s.logger.Warn("cannot check the VRF member ports for the new local SIDs", zap.Error(err))
+		return
+	}
+	if len(ports) == 0 {
+		return
+	}
+	names := make([]string, 0, len(ports))
+	for _, p := range ports {
+		names = append(names, p.VRF+"/"+p.Interface)
+	}
+	s.logger.Warn("local SIDs without a VRF take packets from VRF member ports that are not access circuits: "+
+		"their lookups for those packets follow the host's rules, into the VRF's table with the l3mdev rule "+
+		"and into main without it; make each port an AC of its VRF (vbctl vrf ac-add / vrfs.entries[].acs) "+
+		"or take it out of the VRF device",
+		zap.Strings("sids", sids), zap.Strings("ports", names))
+}
+
+// takesVRFPortPackets reports a local SID that looks a packet up on the
+// port it came in on. vrf_name moves the lookup to the VRF's device only for
+// the behaviours that use it (End.T, End.DT4/DT6/DT46, uT, End.T(REP)); the
+// others ignore or refuse it. The L2 behaviours forward without a FIB lookup,
+// End.AM sends to its static MAC, End.AS/End.AD look up only an L3 inner
+// packet without a service_mac, and an unspecified action, End.M.GTP6.D.Di,
+// End.BM, End.S and End.BPF hand their packets to the kernel. A vrf_name that names a device
+// other than a VRF is taken as a VRF here.
+func takesVRFPortPackets(f *v1.SidFunction) bool {
+	switch f.GetAction() {
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
+		return f.GetVrfName() == ""
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2V,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM,
+		// No program, or one that only checks the packet: it goes to the
+		// kernel.
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_UNSPECIFIED,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_BM,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_S,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_BPF:
+		return false
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD:
+		return f.GetServiceMac() == "" && f.GetInnerType() != v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_ETHERNET
+	}
+	return true
 }
 
 // createOneSidFunction owns the per-entry lifecycle of a SidFunctionCreate
