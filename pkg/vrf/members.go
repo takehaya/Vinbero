@@ -216,9 +216,11 @@ func (m *Manager) closedTablesLocked() map[uint32]bool {
 	return out
 }
 
-// closedVRFs returns the managed VRFs whose kernel device's table ends in
-// the unreachable default (closedTablesLocked), by device ifindex.
-func (m *Manager) closedVRFs() map[uint32]VRF {
+// closedVRFs returns the managed VRFs whose table ends in the unreachable
+// default (closedTablesLocked), by the ifindex of their live device in links
+// (vrfDevices). The ifindex a record stored is not read: when the device went
+// outside Vinbero, the kernel may have given it to another link.
+func (m *Manager) closedVRFs(links Links) map[uint32]VRF {
 	m.mu.RLock()
 	closed := m.closedTablesLocked()
 	m.mu.RUnlock()
@@ -226,9 +228,9 @@ func (m *Manager) closedVRFs() map[uint32]VRF {
 	if len(closed) == 0 {
 		return out
 	}
-	for _, v := range m.List() {
-		if v.Device != nil && v.Device.Ifindex != 0 && closed[v.Device.TableID] {
-			out[v.Device.Ifindex] = v
+	for i, v := range vrfDevices(m.List(), links) {
+		if closed[v.Device.TableID] {
+			out[i] = v
 		}
 	}
 	return out
@@ -251,11 +253,20 @@ func (m *Manager) TableClosedAfterCreate(table uint32, noUnreachableDefault bool
 	return !noUnreachableDefault || m.closedTablesLocked()[table]
 }
 
-// ClosedDevice returns the ifindex of the kernel device of the VRF named
-// name when its table ends in the unreachable default: the one device whose
-// ports MembersWithoutAC(links, name) can report.
-func (m *Manager) ClosedDevice(name string) (uint32, bool) {
-	for ifindex, v := range m.closedVRFs() {
+// ClosedTableOf reports whether the VRF named name has a kernel device whose
+// table ends in the unreachable default. It reads no link: a caller asks it
+// before reading the device (ClosedDevice).
+func (m *Manager) ClosedTableOf(name string) bool {
+	v, ok := m.Get(name)
+	return ok && v.Device != nil && m.TableClosed(v.Device.TableID)
+}
+
+// ClosedDevice returns the ifindex of the live kernel device of the VRF named
+// name in links, when its table ends in the unreachable default: the one
+// device whose ports MembersWithoutAC(links, name) can report. links must
+// hold the device (SnapshotLink(name) reads it); a VRF without one has none.
+func (m *Manager) ClosedDevice(name string, links Links) (uint32, bool) {
+	for ifindex, v := range m.closedVRFs(links) {
 		if v.Name == name {
 			return ifindex, true
 		}
@@ -309,7 +320,7 @@ type MemberWithoutAC struct {
 // are not reported. only, when set, limits the check to that VRF.
 func (m *Manager) MembersWithoutAC(links Links, only string) []MemberWithoutAC {
 	var out []MemberWithoutAC
-	closed := m.closedVRFs()
+	closed := m.closedVRFs(links)
 	ifindexes := make([]uint32, 0, len(links))
 	for i := range links {
 		ifindexes = append(ifindexes, i)
@@ -496,6 +507,68 @@ func sortedIfindexes(links Links) []uint32 {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// DeviceNotFoundByName is a managed VRF whose device no link is named as,
+// while the link at the ifindex its record stored is a VRF device on its
+// table that no managed VRF's name names: most likely its device, renamed
+// outside Vinbero. Vinbero treats the device as gone (restore and delete
+// find it by name too), so the checks skip it.
+type DeviceNotFoundByName struct {
+	VRF string
+	// Device is the link's name now, and Ifindex its ifindex.
+	Device  string
+	Ifindex uint32
+}
+
+// DevicesNotFoundByName returns the managed VRFs whose device is not found
+// by name in links but whose stored ifindex holds a VRF device on their
+// table that no managed VRF names. The stored ifindex is read only here,
+// and nothing is ever named under the VRF from it. A link there that is no
+// VRF device, is on another table, or is another managed VRF's device (by
+// its name) is not reported, nor is a VRF whose stored ifindex holds no
+// link. only, when set, limits the check to that VRF.
+func (m *Manager) DevicesNotFoundByName(links Links, only string) []DeviceNotFoundByName {
+	vrfs := m.List()
+	found := map[string]bool{}
+	for _, v := range vrfDevices(vrfs, links) {
+		found[v.Name] = true
+	}
+	var out []DeviceNotFoundByName
+	for _, v := range vrfs {
+		if v.Device == nil || v.Device.Ifindex == 0 || found[v.Name] || (only != "" && v.Name != only) {
+			continue
+		}
+		l, ok := links[v.Device.Ifindex]
+		if !ok || !l.IsVrf || l.VrfTable != v.Device.TableID || m.namesManagedDevice(l) {
+			continue
+		}
+		out = append(out, DeviceNotFoundByName{VRF: v.Name, Device: l.Name, Ifindex: v.Device.Ifindex})
+	}
+	return out
+}
+
+// namesManagedDevice reports whether l's name or an altname is the name of a
+// managed VRF with a device: l is that VRF's device.
+func (m *Manager) namesManagedDevice(l LinkInfo) bool {
+	for _, name := range append([]string{l.Name}, l.AltNames...) {
+		if v, ok := m.Get(name); ok && v.Device != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// WarnDevicesNotFoundByName logs one warning per VRF DevicesNotFoundByName
+// reports.
+func (m *Manager) WarnDevicesNotFoundByName(links Links, only string, lg *zap.Logger) {
+	for _, d := range m.DevicesNotFoundByName(links, only) {
+		lg.Warn("VRF device not found by name: the link at the VRF's recorded ifindex is a VRF device on its table "+
+			"under another name, likely renamed outside Vinbero; Vinbero treats the VRF's device as gone, so the "+
+			"member and SID-port checks skip it, and the next start creates a new device under the VRF's name; "+
+			"rename the device back or add the VRF's name as an altname",
+			zap.String("vrf", d.VRF), zap.String("device", d.Device), zap.Uint32("ifindex", d.Ifindex))
+	}
 }
 
 // WarnSIDPorts logs one warning per port SIDPortsWithoutAC lists that

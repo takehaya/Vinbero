@@ -2,6 +2,7 @@ package vrf
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 
@@ -77,7 +78,8 @@ func TestSnapshotMembersMatchesFullSnapshot(t *testing.T) {
 				delete(full, 1) // eth1, parent of eth1.100 and eth1.200
 			}
 			k := &fakeKernel{links: asNetlink(full), filters: tc.filters}
-			ifindex, closed := m.ClosedDevice("vrf-a")
+			device := Links{10: full[10]} // as SnapshotLink("vrf-a") reads it
+			ifindex, closed := m.ClosedDevice("vrf-a", device)
 			if !closed || ifindex != 10 {
 				t.Fatalf("ClosedDevice(vrf-a) = %d, %v; want 10, true", ifindex, closed)
 			}
@@ -89,7 +91,10 @@ func TestSnapshotMembersMatchesFullSnapshot(t *testing.T) {
 			if len(want) == 0 {
 				t.Fatal("the fixture reports no member: nothing is compared")
 			}
-			if have := uncovered(m, got, "vrf-a"); !slices.Equal(have, want) {
+			// The check sees the ports with the device, as the server adds it.
+			withDevice := maps.Clone(got)
+			maps.Copy(withDevice, device)
+			if have := uncovered(m, withDevice, "vrf-a"); !slices.Equal(have, want) {
 				t.Errorf("members without AC = %v, want %v as from every link", have, want)
 			}
 			if !slices.Equal(k.byIndex, []int{1}) {
@@ -107,14 +112,23 @@ func TestSnapshotMembersMatchesFullSnapshot(t *testing.T) {
 // A VRF that opted out of the unreachable default, or that has no device,
 // has no closed device: the check reads nothing for it.
 func TestClosedDeviceOnlyForClosedVRFs(t *testing.T) {
-	m, _ := membersFixture(t)
+	m, full := membersFixture(t)
 	for _, name := range []string{"vrf-open", "vrf-none"} {
-		if i, ok := m.ClosedDevice(name); ok {
+		if i, ok := m.ClosedDevice(name, full); ok {
 			t.Errorf("ClosedDevice(%s) = %d, want none", name, i)
 		}
+		if m.ClosedTableOf(name) {
+			t.Errorf("ClosedTableOf(%s) = true, want false", name)
+		}
+	}
+	if !m.ClosedTableOf("vrf-a") {
+		t.Error("ClosedTableOf(vrf-a) = false, want true")
 	}
 	m.SetTablesClosed(false)
-	if i, ok := m.ClosedDevice("vrf-a"); ok {
+	if m.ClosedTableOf("vrf-a") {
+		t.Error("ClosedTableOf(vrf-a) with the tables open = true, want false")
+	}
+	if i, ok := m.ClosedDevice("vrf-a", full); ok {
 		t.Errorf("ClosedDevice(vrf-a) with the tables open = %d, want none", i)
 	}
 }
