@@ -36,6 +36,9 @@ func (l *LocalSIDSet) enablePersistence(store *Store) error {
 			fromInventory: true,
 		}
 	}
+	// Before any plugin registers, so before anything can remove a
+	// recorded SID.
+	l.stampInventory()
 	return nil
 }
 
@@ -90,7 +93,7 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	if l.persistentAlloc == nil {
 		return AllocatedSID{}, false, fmt.Errorf("local SID inventory requires a persistent allocator")
 	}
-	sid, reservation, err := l.persistentAlloc.AllocateReservedSID(sidReservationKey(owner, name), want.Locator)
+	sid, reservation, err := l.reserveSID(owner, sidReservationKey(owner, name), want)
 	if err != nil {
 		return AllocatedSID{}, false, fmt.Errorf("local sid %q: reserve: %w", name, err)
 	}
@@ -118,7 +121,7 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 			return updated, ok, err
 		}
 	}
-	if err := l.clearForInstall(owner, got, held, formatSIDPrefix(sid, prefixLen), reservation.Key); err != nil {
+	if err := l.clearForInstall(owner, want, got, held, formatSIDPrefix(sid, prefixLen), reservation.Key); err != nil {
 		return AllocatedSID{}, false, err
 	}
 	pending := AllocatedSID{
@@ -152,20 +155,19 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 
 // clearForInstall makes room to install a SID at target. For a name not
 // held yet it checks that target is free, giving the reservation back when
-// it is not. For a held one it checks that a moved prefix is free, then
-// removes the current entry, withdrawing the routes that name it first.
-func (l *LocalSIDSet) clearForInstall(owner bpf.OwnerTag, got AllocatedSID, held bool, target, reservationKey string) error {
+// it is not. For a held one it checks that a moved prefix is free, or that
+// no hold of another identity covers the same prefix, then removes the
+// current entry, withdrawing the routes that name it first.
+func (l *LocalSIDSet) clearForInstall(owner bpf.OwnerTag, want LocalSID, got AllocatedSID, held bool, target, reservationKey string) error {
 	if !held {
-		if err := l.checkSIDAvailable(target); err != nil {
+		if err := l.checkSIDAvailable(owner, want, target); err != nil {
 			l.persistentAlloc.ReleaseReservedSID(reservationKey)
 			return err
 		}
 		return nil
 	}
-	if target != got.dispatchPrefix() {
-		if err := l.checkSIDAvailable(target); err != nil {
-			return err
-		}
+	if err := l.checkReinstall(owner, want, got, target); err != nil {
+		return err
 	}
 	if err := l.prepareSIDRemoval(owner, got); err != nil {
 		return err
@@ -225,7 +227,23 @@ func (l *LocalSIDSet) exactSIDEntry(prefix string) (*bpf.SidFunctionEntry, bool,
 	return entry, exists, nil
 }
 
-func (l *LocalSIDSet) checkSIDAvailable(prefix string) error {
+// checkSIDAvailable checks, before anything is removed, that want's SID
+// can be installed at prefix (R16p-4). A hold there decides first, as the
+// install will: the plugin's own held key is free to take back, and a hold
+// of another identity at prefix or covering it refuses. Otherwise an owned
+// or present key refuses. A decap VRF that does not resolve is left to the
+// install, which keeps a new SID's reservation for a retry.
+func (l *LocalSIDSet) checkSIDAvailable(owner bpf.OwnerTag, want LocalSID, prefix string) error {
+	if h, ok := l.sids.(sidHoldOps); ok {
+		id, _ := l.identityOf(owner, want.Name, want.DecapVRF)
+		own, err := h.SidHeldForInstall(prefix, owner, id)
+		if err != nil {
+			return fmt.Errorf("local sid %s: %w", prefix, err)
+		}
+		if own {
+			return nil
+		}
+	}
 	_, owned, err := l.sids.GetSidFunctionOwner(prefix)
 	if err != nil {
 		return err
@@ -256,6 +274,11 @@ func (l *LocalSIDSet) removePersistentEntry(owner bpf.OwnerTag, got AllocatedSID
 		return fmt.Errorf("local sid %q at %s: %w", got.Name, prefix, bpf.ErrEntryOwnerMismatch)
 	}
 	if !owned {
+		if l.ownHeldKey(owner, got) {
+			// Removed already: a removal held it and stopped before the
+			// inventory dropped the record (R16p-3). The install takes it back.
+			return nil
+		}
 		entry, exists, err := l.exactSIDEntry(prefix)
 		if err != nil {
 			return err

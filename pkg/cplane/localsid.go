@@ -351,10 +351,8 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 			return updated, err
 		}
 	}
-	if targetPrefix := formatSIDPrefix(got.SID, prefixLen); targetPrefix != got.dispatchPrefix() {
-		if err := l.checkSIDAvailable(targetPrefix); err != nil {
-			return AllocatedSID{}, err
-		}
+	if err := l.checkReinstall(owner, want, got, formatSIDPrefix(got.SID, prefixLen)); err != nil {
+		return AllocatedSID{}, err
 	}
 	if err := l.removeEntry(owner, got); err != nil {
 		return AllocatedSID{}, err
@@ -401,7 +399,7 @@ func (l *LocalSIDSet) allocateAndInstall(
 	if err != nil {
 		return AllocatedSID{}, err
 	}
-	sid, _, err := l.alloc.AllocateSID(want.Locator, nil)
+	sid, err := l.allocateSID(owner, want)
 	if err != nil {
 		return AllocatedSID{}, fmt.Errorf("local sid %q: allocate from %q: %w", name, want.Locator, err)
 	}
@@ -790,7 +788,7 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 		aux = bpf.NewSidAuxPluginRaw(want.AuxRaw)
 	}
 	prefix := formatSIDPrefix(sid, prefixLen)
-	if err := l.sids.CreateSidFunctionAs(prefix, entry, aux, owner, sidhold.Plugin(string(owner), want.Name, decap.ref(want.DecapVRF))); err != nil {
+	if err := l.sids.CreateSidFunctionAs(prefix, entry, aux, owner, sidIdentity(owner, want.Name, want.DecapVRF, decap)); err != nil {
 		return 0, fmt.Errorf("local sid %q: install %s: %w", want.Name, prefix, err)
 	}
 	if want.DecapVRF != "" {
