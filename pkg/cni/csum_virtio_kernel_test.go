@@ -42,15 +42,26 @@ func TestKernelEncapVirtioEgress(t *testing.T) {
 			mustRoute(t, nil, &netlink.Route{LinkIndex: l.Attrs().Index, Dst: mustCIDR("fc00:2::/48"), Gw: net.ParseIP(csdpTapPeerV6)})
 			mustNeigh(t, nil, l.Attrs().Index, csdpTapPeerV6, net.HardwareAddr{0x02, 0, 0, 0, 0x97, 2})
 
+			const perTarget = 2
 			for _, tg := range csdpTargets {
-				env.sendUDPNoListener(t, tg.dst, 2)
+				env.sendUDPNoListener(t, tg.dst, perTarget)
 			}
-			frames := readVnetFrames(t, tap, 300*time.Millisecond)
-			if len(frames) != 2*len(csdpTargets) {
-				t.Fatalf("read %d encapsulated frames from the tap, want %d", len(frames), 2*len(csdpTargets))
+			want := perTarget * len(csdpTargets)
+			frames := readVnetFrames(t, tap, want, 5*time.Second)
+			if len(frames) != want {
+				t.Fatalf("read %d encapsulated frames from the tap, want %d", len(frames), want)
 			}
+			counts := map[csdpKey]int{}
 			for _, vf := range frames {
-				checkVnetFrame(t, vf, keep)
+				if f, ok := checkVnetFrame(t, vf, keep); ok {
+					counts[csdpKey{f.encap, f.family, f.proto}]++
+				}
+			}
+			for _, tg := range csdpTargets {
+				k := csdpKey{tg.encap, familyOf(tg.dst), "UDP"}
+				if counts[k] != perTarget {
+					t.Errorf("%v: read %d frames, want %d", k, counts[k], perTarget)
+				}
 			}
 		})
 	}
@@ -62,12 +73,12 @@ type vnetFrame struct {
 	frame                 []byte
 }
 
-func checkVnetFrame(t *testing.T, vf vnetFrame, keep bool) {
+func checkVnetFrame(t *testing.T, vf vnetFrame, keep bool) (csdpFrame, bool) {
 	t.Helper()
 	f, ok := parseEncapFrame(vf.frame)
 	if !ok {
 		t.Errorf("unparsable frame of %d bytes", len(vf.frame))
-		return
+		return f, false
 	}
 	needs := vf.flags&vnetFNeedsCsum != 0
 	if !keep {
@@ -75,12 +86,12 @@ func checkVnetFrame(t *testing.T, vf vnetFrame, keep bool) {
 			t.Errorf("%s %s %s: needs_csum=%v complete=%v, want a finished checksum and nothing left to finish",
 				f.encap, f.family, f.proto, needs, f.complete)
 		}
-		return
+		return f, true
 	}
 	if !needs || int(vf.csumStart) != f.l4Off {
 		t.Errorf("%s %s %s: needs_csum=%v csum_start=%d, want the request at the inner L4 header (%d)",
 			f.encap, f.family, f.proto, needs, vf.csumStart, f.l4Off)
-		return
+		return f, true
 	}
 	// Finish it as the far end of a virtio-net NIC does: fold the sum from
 	// csum_start to the end into the field at csum_start+csum_offset.
@@ -94,19 +105,21 @@ func checkVnetFrame(t *testing.T, vf vnetFrame, keep bool) {
 	if g, _ := parseEncapFrame(b); !g.complete {
 		t.Errorf("%s %s %s: finishing at csum_start gave a wrong checksum", f.encap, f.family, f.proto)
 	}
+	return f, true
 }
 
 // sendUDPNoListener sends n datagrams to dst; nothing is behind the tap.
 func (e *csdpEnv) sendUDPNoListener(t *testing.T, dst string, n int) {
 	t.Helper()
-	c, err := inNetns(e.podNS, func() (net.PacketConn, error) { return net.ListenPacket("udp", ":0") })
+	c, err := inNetns(e.podNS, func() (net.Conn, error) {
+		return net.Dial("udp", net.JoinHostPort(dst, fmt.Sprint(csdpUDP)))
+	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("udp to %s: %v", dst, err)
 	}
 	defer func() { _ = c.Close() }()
-	to := &net.UDPAddr{IP: net.ParseIP(dst), Port: csdpUDP}
 	for range n {
-		if _, err := c.WriteTo(make([]byte, 64), to); err != nil {
+		if _, err := c.Write(make([]byte, 64)); err != nil {
 			t.Fatalf("udp to %s: %v", dst, err)
 		}
 	}
@@ -138,34 +151,66 @@ func openVnetTap(t *testing.T, name string) *os.File {
 	return f
 }
 
-// readVnetFrames reads until nothing arrives for quiet, keeping the frames
-// sent to the SIDs.
-func readVnetFrames(t *testing.T, f *os.File, quiet time.Duration) []vnetFrame {
+// readVnetFrames reads until want frames sent to the SIDs arrive or timeout
+// elapses, draining any already-buffered frames on a deadline expiry.
+func readVnetFrames(t *testing.T, f *os.File, want int, timeout time.Duration) []vnetFrame {
 	t.Helper()
 	var out []vnetFrame
 	buf := make([]byte, 65536)
-	for {
-		_ = f.SetReadDeadline(time.Now().Add(quiet))
+	_ = f.SetReadDeadline(time.Now().Add(timeout))
+	for len(out) < want {
 		n, err := f.Read(buf)
 		if errors.Is(err, os.ErrDeadlineExceeded) {
-			return out
+			return drainVnetFrames(t, f, out, want, buf)
 		}
 		if err != nil {
 			t.Fatalf("read tap: %v", err)
 		}
-		if n < vnetHdrLen {
-			continue
-		}
-		vf := vnetFrame{
-			flags:      buf[0],
-			csumStart:  nativeUint16(buf[6:8]),
-			csumOffset: nativeUint16(buf[8:10]),
-			frame:      append([]byte(nil), buf[vnetHdrLen:n]...),
-		}
-		if _, ok := parseEncapFrame(vf.frame); ok {
+		if vf, ok := decodeVnetEncap(buf[:n]); ok {
 			out = append(out, vf)
 		}
 	}
+	return out
+}
+
+func drainVnetFrames(t *testing.T, f *os.File, out []vnetFrame, want int, buf []byte) []vnetFrame {
+	t.Helper()
+	_ = f.SetReadDeadline(time.Time{})
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return out
+	}
+	_ = rc.Control(func(fd uintptr) {
+		for len(out) < want {
+			n, err := unix.Read(int(fd), buf)
+			if err != nil {
+				if errors.Is(err, unix.EINTR) {
+					continue
+				}
+				return
+			}
+			if vf, ok := decodeVnetEncap(buf[:n]); ok {
+				out = append(out, vf)
+			}
+		}
+	})
+	return out
+}
+
+func decodeVnetEncap(raw []byte) (vnetFrame, bool) {
+	if len(raw) < vnetHdrLen {
+		return vnetFrame{}, false
+	}
+	vf := vnetFrame{
+		flags:      raw[0],
+		csumStart:  nativeUint16(raw[6:8]),
+		csumOffset: nativeUint16(raw[8:10]),
+		frame:      append([]byte(nil), raw[vnetHdrLen:]...),
+	}
+	if _, ok := parseEncapFrame(vf.frame); !ok {
+		return vnetFrame{}, false
+	}
+	return vf, true
 }
 
 // nativeUint16 reads a virtio-net header field, which a tap writes in the

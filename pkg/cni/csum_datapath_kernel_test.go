@@ -248,6 +248,9 @@ func (e *csdpEnv) addPod(t *testing.T, keepOffload bool) (host string, podMAC ne
 		t.Fatal(err)
 	}
 	defer closeNS()
+	if err := pod.LinkSetUp(mustLink(t, pod, "lo")); err != nil {
+		t.Fatal(err)
+	}
 	net1, err := pod.LinkByName("net1")
 	if err != nil {
 		t.Fatal(err)
