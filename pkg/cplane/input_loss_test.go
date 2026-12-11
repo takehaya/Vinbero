@@ -129,11 +129,20 @@ func TestTrackerDrops(t *testing.T) {
 	}
 	condemned := func(tracker *sourceTracker, at time.Time) (due, all int) {
 		tracker.mu.Lock()
-		all = len(tracker.condemned)
+		all = len(tracker.condemned) + len(tracker.lossCondemned)
 		tracker.mu.Unlock()
 		d, _ := tracker.takeDue(at, false)
 		tracker.mu.Lock()
-		tracker.condemned = append(tracker.condemned, d...)
+		for _, c := range d {
+			if c.loss {
+				if tracker.lossCondemned == nil {
+					tracker.lossCondemned = map[string]condemnation{}
+				}
+				tracker.lossCondemned[c.key] = c
+			} else {
+				tracker.condemned = append(tracker.condemned, c)
+			}
+		}
 		tracker.mu.Unlock()
 		return len(d), all
 	}
@@ -869,7 +878,11 @@ func TestSweeperRetryFinishesTheDeadCleanup(t *testing.T) {
 func lossCondemned(tracker *sourceTracker, key string) []condemnation {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
-	return slices.DeleteFunc(slices.Clone(tracker.condemned), func(c condemnation) bool { return c.key != key })
+	out := slices.DeleteFunc(slices.Clone(tracker.condemned), func(c condemnation) bool { return c.key != key })
+	if c, ok := tracker.lossCondemned[key]; ok {
+		out = append(out, c)
+	}
+	return out
 }
 
 // assertLossCondemned checks that key is condemned once, from the loss at
@@ -1960,9 +1973,11 @@ func TestConsecutiveDropsCoalesceLossCondemnationAndRestatementResets(t *testing
 		tr.dropped(r, i)
 	}
 	tr.mu.Lock()
-	nCondemned := len(tr.condemned)
-	firstAt := tr.condemned[0].at
-	tr.condemned[0].at = time.Now().Add(-30 * time.Second)
+	nCondemned := len(tr.lossCondemned)
+	c := tr.lossCondemned["10.1.0.0/24"]
+	firstAt := c.at
+	c.at = time.Now().Add(-30 * time.Second)
+	tr.lossCondemned["10.1.0.0/24"] = c
 	tr.mu.Unlock()
 	if nCondemned != 1 {
 		t.Fatalf("consecutive drops accumulated %d condemnations, want 1", nCondemned)
@@ -1986,8 +2001,8 @@ func TestConsecutiveDropsCoalesceLossCondemnationAndRestatementResets(t *testing
 	tr.see(rNext, 54)
 	tr.dropped(rNext, 54)
 	tr.mu.Lock()
-	gotCondemned := len(tr.condemned)
-	gotAt := tr.condemned[0].at
+	gotCondemned := len(tr.lossCondemned)
+	gotAt := tr.lossCondemned["10.1.0.0/24"].at
 	tr.mu.Unlock()
 	if gotCondemned != 1 || gotAt.Before(beforeDrop) {
 		t.Fatalf("restated group got stale deadline: count=%d at=%v before=%v", gotCondemned, gotAt, beforeDrop)
@@ -2048,4 +2063,52 @@ func TestPathRecoveryDoesNotExtendPreRecoveryGroupDeadline(t *testing.T) {
 	if len(due) != 1 || due[0].key != "old" {
 		t.Fatalf("expected only old group due immediately and fresh kept for T_stale, got %+v", due)
 	}
+}
+
+// If a replacement swaps the registry while instanceFailed() is mid-restart
+// (after passing its initial registry check and running sparing cleanup on a
+// now-closed tracker), instanceFailed() escalates via replacedUnhandled so the
+// successor flushes rather than inheriting stale groups.
+func TestTrapReplacedMidRestartEscalatesToSuccessor(t *testing.T) {
+	m, src, ops, p, r0 := lossSources(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP)
+	setStale(p, time.Hour)
+	entered, gate := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	ops.mu.Lock()
+	ops.beforeDelete = func(prefix string) {
+		if prefix == "10.1.8.0/24" {
+			once.Do(func() {
+				close(entered)
+				<-gate
+			})
+		}
+	}
+	ops.mu.Unlock()
+	var trapped sync.Once
+	script(t, p, func(batch *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+		var err error
+		trapped.Do(func() { err = errors.New("injected mid-restart trap") })
+		if err != nil {
+			return nil, err
+		}
+		return call()
+	})
+	src.emit("custom-behavior", r0)
+	waitEntered(t, entered)
+	// Swap the plugin while instanceFailed() is paused inside handleTrapInput.
+	src.mu.Lock()
+	src.snapshotErr = errors.New("no rib")
+	src.mu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- m.Register(context.Background(), p.reg) }()
+	waitFor(t, "successor installed during mid-restart trap", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.plugins["custom-behavior"] != p
+	})
+	close(gate)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	flushed(t, ops)
 }

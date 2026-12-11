@@ -1640,6 +1640,10 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	if !m.handleTrapInput(p, restarts, cause) {
 		return
 	}
+	if m.replaced(p) {
+		m.replacedUnhandled(p)
+		return
+	}
 
 	m.logger.Warn("restarting a control-plane plugin after a failed call",
 		zap.String("plugin", p.name),
@@ -1663,6 +1667,9 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	inst, err := m.instantiate(ctx, reg, p.config, p.ops, p.compilationCache)
 	if err != nil {
 		m.markPluginDead(p)
+		if m.replaced(p) {
+			m.replacedUnhandled(p)
+		}
 		m.logger.Error("could not re-instantiate a control-plane plugin",
 			zap.String("plugin", p.name), zap.Error(err))
 		return
@@ -1670,9 +1677,11 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 
 	m.mu.Lock()
 	if current, ok := m.plugins[p.name]; !ok || current != p {
-		// Replaced while we were rebuilding; drop what we just made.
+		// Replaced while we were rebuilding; drop what we just made and
+		// escalate the unhandled trap to the active generation.
 		m.mu.Unlock()
 		_ = inst.Close(ctx)
+		m.replacedUnhandled(p)
 		return
 	}
 	old := p.inst

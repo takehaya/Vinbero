@@ -63,8 +63,12 @@ type sourceTracker struct {
 	paths map[uint64]*sourcePath
 	// named is each source's groups and their context, for the groups the
 	// store holds.
-	named     map[uint64]map[string]string
-	condemned []condemnation
+	named map[uint64]map[string]string
+	// condemned holds withdrawal/context-removal condemnations tied to a
+	// delivery sequence; lossCondemned holds input-loss and trap condemnations
+	// indexed by group key for O(1) coalescing per affected group.
+	condemned     []condemnation
+	lossCondemned map[string]condemnation
 	// handing is the delivery under way's events, whose condemnations are due once it returns.
 	handing []uint64
 	// gen numbers condemnations. A group is stamped with the number read
@@ -387,6 +391,11 @@ func (t *sourceTracker) lossAffects(groups map[string]*outputGroup) bool {
 			return true
 		}
 	}
+	for key, c := range t.lossCondemned {
+		if g := groups[key]; g != nil && g.gen < c.gen {
+			return true
+		}
+	}
 	return false
 }
 
@@ -585,18 +594,19 @@ func (t *sourceTracker) affectLocked(keys iter.Seq[string], now time.Time) bool 
 // on an unrecovered path do not accumulate duplicate entries. The caller holds
 // t.mu.
 func (t *sourceTracker) putLossCondemnationLocked(key string, gen uint64, at time.Time, due bool) {
-	for i := range t.condemned {
-		c := &t.condemned[i]
-		if c.loss && c.key == key {
-			c.gen = max(c.gen, gen)
-			if at.Before(c.at) {
-				c.at = at
-			}
-			c.due = c.due || due
-			return
-		}
+	if t.lossCondemned == nil {
+		t.lossCondemned = map[string]condemnation{}
 	}
-	t.condemned = append(t.condemned, condemnation{key: key, gen: gen, at: at, due: due, loss: true})
+	if c, ok := t.lossCondemned[key]; ok {
+		c.gen = max(c.gen, gen)
+		if at.Before(c.at) {
+			c.at = at
+		}
+		c.due = c.due || due
+		t.lossCondemned[key] = c
+		return
+	}
+	t.lossCondemned[key] = condemnation{key: key, gen: gen, at: at, due: due, loss: true}
 }
 
 // armCleanupNow asks the sweeper to run a newly owed input cleanup right
@@ -904,9 +914,9 @@ func (t *sourceTracker) lostSinceLocked(key string, g *outputGroup) bool {
 
 func (t *sourceTracker) nameLocked(key string, g *outputGroup, add bool) {
 	if !add {
-		t.condemned = slices.DeleteFunc(t.condemned, func(c condemnation) bool { return c.loss && c.key == key })
-	} else {
-		t.condemned = slices.DeleteFunc(t.condemned, func(c condemnation) bool { return c.loss && c.key == key && c.gen <= g.gen })
+		delete(t.lossCondemned, key)
+	} else if c, ok := t.lossCondemned[key]; ok && c.gen <= g.gen {
+		delete(t.lossCondemned, key)
 	}
 	for _, h := range g.sources {
 		if !add {
@@ -932,6 +942,7 @@ func (t *sourceTracker) groupsReset() {
 	defer t.mu.Unlock()
 	t.named = map[uint64]map[string]string{}
 	t.condemned = nil
+	t.lossCondemned = nil
 	t.failed = 0
 }
 
@@ -998,6 +1009,12 @@ func (t *sourceTracker) takeDue(now time.Time, all bool) (due []condemnation, re
 		kept = append(kept, c)
 	}
 	t.condemned = kept
+	for key, c := range t.lossCondemned {
+		if all || c.due || !now.Before(c.at.Add(t.stale)) {
+			due = append(due, c)
+			delete(t.lossCondemned, key)
+		}
+	}
 	return due, t.failed > 0 && (all || !now.Before(t.retryAt))
 }
 
@@ -1051,6 +1068,11 @@ func (t *sourceTracker) nextWake(now time.Time) time.Duration {
 		next = t.cleanupAt
 	}
 	for _, c := range t.condemned {
+		if at := c.at.Add(t.stale); next.IsZero() || at.Before(next) {
+			next = at
+		}
+	}
+	for _, c := range t.lossCondemned {
 		if at := c.at.Add(t.stale); next.IsZero() || at.Before(next) {
 			next = at
 		}
