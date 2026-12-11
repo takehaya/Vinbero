@@ -919,7 +919,7 @@ func TestSourcesReplayRemovesGroupsOfUnshownSources(t *testing.T) {
 // can pass to a successor.
 func TestSourcesHandoffRemovesCondemnedGroups(t *testing.T) {
 	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
-	_, r1 := twoRoutes(t, m, src, ops, p)
+	twoRoutes(t, m, src, ops, p)
 	setStale(p, time.Hour)
 	// A withdrawal the stopped worker never delivers.
 	w := EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24"))
@@ -937,16 +937,25 @@ func TestSourcesHandoffRemovesCondemnedGroups(t *testing.T) {
 	// generation was told is all that removes the groups.
 	m2, src2, ops2, p2 := sourcesManager(t, customInputPolicy(1, 0))
 	twoRoutes(t, m2, src2, ops2, p2)
-	entered, release := stall(t, p2)
-	src2.emit("custom-behavior", r1)
-	waitEntered(t, entered)
+	entered, gate := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	script(t, p2, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) {
+		once.Do(func() { close(entered); <-gate })
+		return nil, nil
+	})
 	src2.emit("custom-behavior", vpnWithdraw(t, "10.1.0.0/24"))
+	waitEntered(t, entered)
 	src2.mu.Lock()
 	src2.snapshotErr = errors.New("no rib")
 	src2.mu.Unlock()
 	done := make(chan error, 1)
 	go func() { done <- m2.Register(context.Background(), p2.reg) }()
-	release()
+	waitFor(t, "the successor to be installed", func() bool {
+		m2.mu.Lock()
+		defer m2.mu.Unlock()
+		return m2.plugins["custom-behavior"] != p2
+	})
+	close(gate)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
