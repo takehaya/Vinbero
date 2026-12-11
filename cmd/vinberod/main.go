@@ -1542,6 +1542,7 @@ func warnVRFPorts(mgr *vrf.Manager, mapOps *bpf.MapOperations, lg *zap.Logger) {
 
 // warnVRFPortsOf is warnVRFPorts on one snapshot of the links.
 func warnVRFPortsOf(mgr *vrf.Manager, links vrf.Links, l2Ports func() ([]uint32, error), lg *zap.Logger) {
+	mgr.WarnDevicesNotFoundByName(links, "", lg)
 	mgr.WarnSIDPorts(links, lg)
 	if !mgr.TablesClosed() {
 		return

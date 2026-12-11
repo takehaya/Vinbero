@@ -110,6 +110,8 @@ vinberod は、そのような port を warning に出します。対象は XDP 
 
 入口の port で引く SID は behaviour で決まります。End.T、End.DT4 / DT6 / DT46、uT、End.T(REP) は、`vrf_name` が無いときだけ入口の port で引きます。`vrf_name` があれば、その device で引きます。ほかの behaviour は `vrf_name` を使いません。End.DX2、End.DX2V、End.DT2、End.DT2M は FIB を引かず、End.AM は static MAC へ送るので、対象外です。End.M.GTP6.D.Di、End.BM、End.S、End.BPF はパケットを kernel へ渡すので対象外です。End.AS と End.AD は、inner が IPv4 か IPv6 で `service_mac` が無いときだけ入口の port で引きます。ほかの behaviour は、plugin の SID も含めて対象です。
 
+Vinbero は VRF の device を名前で見分けます。名前には altname も含みます。起動時の restore と VRF の削除も、device を名前で引きます。Vinbero の外で device の名前を変え、VRF の名前を altname にも残さないと、Vinbero はその device を消えたものとして扱います。閉じた VRF の member の warning も、local SID が受け付ける port の warning も、その device の port を出しません。次の起動では、VRF の名前で新しい device を作ります。device が名前で見つからない VRF では、VRF の記録に残る ifindex の link を見ます。その link がその VRF の table を持つ VRF device で、管理するどの VRF の名前でもなければ、vinberod は device が名前で見つからないことを warning に出します。出すのは起動時と、閉じた VRF の `VrfAcRemove` の後と、入口の port で引く SID を作ったときです。直すには、device の名前を戻すか、VRF の名前を altname に足します。
+
 ### ip rule と FIB lookup のコスト
 
 Linux では、network namespace (netns) で一度でも `ip rule` を足すと、その netns の「direct でない」FIB lookup は経路表を引く前に rule の一覧をたどるようになります。rule を消しても戻らず、netns が消えるまで続きます。初期 netns なら、戻すには reboot するしかありません。この状態は IPv4 と IPv6 で別々に持たれ、IPv6 は IPv6 の rule を足したときに、IPv4 は IPv4 の rule を足すか消したときに立ちます。VRF device を netns で最初に作ると kernel が両方の family に l3mdev rule を足すので、同じ状態になります。VRF device を消しても l3mdev rule は残り、rule を消した後もこの状態は残ります。rule を消すと `ip rule` の出力は既定の一覧に戻って見えるため、この状態は `ip rule` では分かりません。

@@ -1069,6 +1069,7 @@ func (s *VrfServer) warnMembersWithoutAC(name string, ac vrf.AC) {
 	}
 	ifindex, closed := s.mgr.ClosedDevice(name, device)
 	if !closed {
+		s.warnDeviceNotFound(name, device)
 		return
 	}
 	var links vrf.Links
@@ -1093,6 +1094,23 @@ func (s *VrfServer) warnMembersWithoutAC(name string, ac vrf.AC) {
 		return
 	}
 	s.mgr.WarnMembersWithoutACFor(withLinks(links, device), name, ac, attachedIfindex, s.logger)
+}
+
+// warnDeviceNotFound warns when the closed VRF name's device is not found
+// by name (device holds what the read by name found) but the link at its
+// recorded ifindex is a VRF device on its table under another name: the
+// device, likely renamed outside Vinbero. It reads that one link.
+func (s *VrfServer) warnDeviceNotFound(name string, device vrf.Links) {
+	v, ok := s.mgr.Get(name)
+	if !ok || v.Device == nil || v.Device.Ifindex == 0 {
+		return
+	}
+	stored, err := s.linkByIndex(v.Device.Ifindex)
+	if err != nil {
+		s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
+		return
+	}
+	s.mgr.WarnDevicesNotFoundByName(withLinks(device, stored), name, s.logger)
 }
 
 // withLinks returns a copy of links with extra's entries added.

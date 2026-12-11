@@ -289,15 +289,7 @@ func (s *Server) Setup() {
 		vrfMgr := s.vrfBgpMgr.VRF()
 		// Under the VRF servers' lock, so the check sees no AC or policy
 		// change that a failed reconcile then rolls back.
-		sidFunctionServer.SetVRFPortCheck(func() ([]vrf.SIDPort, error) {
-			vrfMu.Lock()
-			defer vrfMu.Unlock()
-			links, err := vrf.SnapshotLinks()
-			if err != nil {
-				return nil, err
-			}
-			return vrfMgr.SIDPortsWithoutAC(links), nil
-		})
+		sidFunctionServer.SetVRFPortCheck(vrfPortCheck(vrfMgr, vrfMu, vrf.SnapshotLinks, s.logger))
 	}
 
 	addLocator, delLocator := s.sourceLocatorHooks(sidFunctionServer.AddLocatorAndClaim, sidFunctionServer.DeleteLocatorGuarded, requestReplay)
@@ -484,5 +476,22 @@ func (s *Server) StartAsync() error {
 		return err
 	default:
 		return nil
+	}
+}
+
+// vrfPortCheck returns the check a SID add runs: one read of the links,
+// under the VRF servers' lock, for the VRF member ports local SIDs take
+// packets from. It also warns about a VRF whose device is not found by
+// name but sits renamed at its recorded ifindex (DevicesNotFoundByName).
+func vrfPortCheck(mgr *vrf.Manager, mu sync.Locker, read func() (vrf.Links, error), lg *zap.Logger) func() ([]vrf.SIDPort, error) {
+	return func() ([]vrf.SIDPort, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		links, err := read()
+		if err != nil {
+			return nil, err
+		}
+		mgr.WarnDevicesNotFoundByName(links, "", lg)
+		return mgr.SIDPortsWithoutAC(links), nil
 	}
 }

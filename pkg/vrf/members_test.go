@@ -448,3 +448,81 @@ func TestMembersWithoutACFindsTheDeviceByAltname(t *testing.T) {
 		t.Errorf("members without AC = %v, want %v", got, want)
 	}
 }
+
+// A name miss looks at the link at the stored ifindex. Only a VRF device on
+// the record's table that no managed VRF names (a device renamed outside
+// Vinbero) is reported; in every case nothing is named under the VRF.
+func TestDevicesNotFoundByName(t *testing.T) {
+	port := LinkInfo{Name: "eth9", XDP: true, Master: 20}
+	for _, tc := range []struct {
+		name  string
+		devs  map[string]Device
+		at20  *LinkInfo
+		want  []DeviceNotFoundByName
+		named []string // SIDPortsWithoutAC and MembersWithoutAC
+	}{
+		{"renamed on the same table", map[string]Device{"blue": {TableID: 100, Ifindex: 20}},
+			&LinkInfo{Name: "blue-renamed", IsVrf: true, VrfTable: 100},
+			[]DeviceNotFoundByName{{VRF: "blue", Device: "blue-renamed", Ifindex: 20}}, nil},
+		{"reused by a link that is no VRF device", map[string]Device{"blue": {TableID: 100, Ifindex: 20}},
+			&LinkInfo{Name: "br0"}, nil, nil},
+		{"reused by a VRF on another table", map[string]Device{"blue": {TableID: 100, Ifindex: 20}},
+			&LinkInfo{Name: "other", IsVrf: true, VrfTable: 200}, nil, nil},
+		{"reused by another managed VRF's device", map[string]Device{
+			"z-old": {TableID: 100, Ifindex: 20}, "a-new": {TableID: 100, Ifindex: 20}},
+			&LinkInfo{Name: "a-new", IsVrf: true, VrfTable: 100}, nil, []string{"a-new/eth9"}},
+		{"nothing at the stored ifindex", map[string]Device{"blue": {TableID: 100, Ifindex: 20}},
+			nil, nil, nil},
+		{"found by name elsewhere; an unmanaged VRF on its table at the stored ifindex",
+			map[string]Device{"blue": {TableID: 100, Ifindex: 20}},
+			&LinkInfo{Name: "unmanaged", IsVrf: true, VrfTable: 100}, nil, []string{"blue/eth8"}},
+		{"found by an altname", map[string]Device{"blue": {TableID: 100, Ifindex: 20}},
+			&LinkInfo{Name: "vrf0", AltNames: []string{"blue"}, IsVrf: true, VrfTable: 100},
+			nil, []string{"blue/eth9"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager()
+			closedDevices(t, m, tc.devs)
+			links := Links{9: port}
+			if tc.name == "found by name elsewhere; an unmanaged VRF on its table at the stored ifindex" {
+				links[8] = LinkInfo{Name: "eth8", XDP: true, Master: 21}
+				links[21] = LinkInfo{Name: "blue", IsVrf: true, VrfTable: 100}
+			}
+			if tc.at20 != nil {
+				links[20] = *tc.at20
+			}
+			if got := m.DevicesNotFoundByName(links, ""); !slices.Equal(got, tc.want) {
+				t.Errorf("DevicesNotFoundByName = %v, want %v", got, tc.want)
+			}
+			var sid []string
+			for _, p := range m.SIDPortsWithoutAC(links) {
+				sid = append(sid, p.VRF+"/"+p.Interface)
+			}
+			if !slices.Equal(sid, tc.named) {
+				t.Errorf("SID ports = %v, want %v", sid, tc.named)
+			}
+			if got := memberNames(m.MembersWithoutAC(links, "")); !slices.Equal(got, tc.named) {
+				t.Errorf("members without AC = %v, want %v", got, tc.named)
+			}
+		})
+	}
+}
+
+// The warning names the VRF, the link and its ifindex, once; only limits it.
+func TestWarnDevicesNotFoundByName(t *testing.T) {
+	m := NewManager()
+	closedDevices(t, m, map[string]Device{
+		"blue": {TableID: 100, Ifindex: 20},
+		"red":  {TableID: 200, Ifindex: 30},
+	})
+	links := Links{
+		20: {Name: "blue-renamed", IsVrf: true, VrfTable: 100},
+		30: {Name: "red-renamed", IsVrf: true, VrfTable: 200},
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	m.WarnDevicesNotFoundByName(links, "blue", zap.New(core))
+	all := logs.FilterMessageSnippet("VRF device not found by name").All()
+	if len(all) != 1 || all[0].ContextMap()["vrf"] != "blue" || all[0].ContextMap()["device"] != "blue-renamed" {
+		t.Errorf("warnings = %v, want one for blue naming blue-renamed", logs.All())
+	}
+}

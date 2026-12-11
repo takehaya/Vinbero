@@ -509,6 +509,68 @@ func sortedIfindexes(links Links) []uint32 {
 	return out
 }
 
+// DeviceNotFoundByName is a managed VRF whose device no link is named as,
+// while the link at the ifindex its record stored is a VRF device on its
+// table that no managed VRF's name names: most likely its device, renamed
+// outside Vinbero. Vinbero treats the device as gone (restore and delete
+// find it by name too), so the checks skip it.
+type DeviceNotFoundByName struct {
+	VRF string
+	// Device is the link's name now, and Ifindex its ifindex.
+	Device  string
+	Ifindex uint32
+}
+
+// DevicesNotFoundByName returns the managed VRFs whose device is not found
+// by name in links but whose stored ifindex holds a VRF device on their
+// table that no managed VRF names. The stored ifindex is read only here,
+// and nothing is ever named under the VRF from it. A link there that is no
+// VRF device, is on another table, or is another managed VRF's device (by
+// its name) is not reported, nor is a VRF whose stored ifindex holds no
+// link. only, when set, limits the check to that VRF.
+func (m *Manager) DevicesNotFoundByName(links Links, only string) []DeviceNotFoundByName {
+	vrfs := m.List()
+	found := map[string]bool{}
+	for _, v := range vrfDevices(vrfs, links) {
+		found[v.Name] = true
+	}
+	var out []DeviceNotFoundByName
+	for _, v := range vrfs {
+		if v.Device == nil || v.Device.Ifindex == 0 || found[v.Name] || (only != "" && v.Name != only) {
+			continue
+		}
+		l, ok := links[v.Device.Ifindex]
+		if !ok || !l.IsVrf || l.VrfTable != v.Device.TableID || m.namesManagedDevice(l) {
+			continue
+		}
+		out = append(out, DeviceNotFoundByName{VRF: v.Name, Device: l.Name, Ifindex: v.Device.Ifindex})
+	}
+	return out
+}
+
+// namesManagedDevice reports whether l's name or an altname is the name of a
+// managed VRF with a device: l is that VRF's device.
+func (m *Manager) namesManagedDevice(l LinkInfo) bool {
+	for _, name := range append([]string{l.Name}, l.AltNames...) {
+		if v, ok := m.Get(name); ok && v.Device != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// WarnDevicesNotFoundByName logs one warning per VRF DevicesNotFoundByName
+// reports.
+func (m *Manager) WarnDevicesNotFoundByName(links Links, only string, lg *zap.Logger) {
+	for _, d := range m.DevicesNotFoundByName(links, only) {
+		lg.Warn("VRF device not found by name: the link at the VRF's recorded ifindex is a VRF device on its table "+
+			"under another name, likely renamed outside Vinbero; Vinbero treats the VRF's device as gone, so the "+
+			"member and SID-port checks skip it, and the next start creates a new device under the VRF's name; "+
+			"rename the device back or add the VRF's name as an altname",
+			zap.String("vrf", d.VRF), zap.String("device", d.Device), zap.Uint32("ifindex", d.Ifindex))
+	}
+}
+
 // WarnSIDPorts logs one warning per port SIDPortsWithoutAC lists that
 // WarnMembersWithoutAC does not already name: every such port of an open
 // VRF, and a closed VRF's port that its own untagged AC covers but whose
