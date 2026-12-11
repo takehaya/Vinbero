@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -177,30 +178,169 @@ func addL3mdevRule(family int) error {
 // logs what it added and why (reason).
 func (m *ResourceManager) ensureL3mdevRule(reason string) error {
 	for _, f := range l3mdevFamilies {
-		rules, err := listRules(f.family)
+		rules, err := m.cachedListRules(f.family)
 		if err != nil {
 			return fmt.Errorf("list %s rules: %w", f.name, err)
 		}
-		if err := m.addL3mdevRuleIfMissing(f.family, f.name, rules, reason); err != nil {
+		added, err := m.addL3mdevRuleIfMissing(f.family, f.name, rules, reason)
+		if err != nil {
 			return err
+		}
+		if added {
+			m.invalidateRuleCache(f.family)
 		}
 	}
 	return nil
 }
 
 // addL3mdevRuleIfMissing adds the family's l3mdev rule when rules (the
-// family's dump) hold none, and logs it.
-func (m *ResourceManager) addL3mdevRuleIfMissing(family int, name string, rules []fibRule, reason string) error {
+// family's dump) hold none, logs it, and reports whether a rule was added.
+func (m *ResourceManager) addL3mdevRuleIfMissing(family int, name string, rules []fibRule, reason string) (bool, error) {
 	if slices.ContainsFunc(rules, fibRule.plainL3mdev) {
-		return nil
+		return false, nil
 	}
 	if err := addL3mdevRule(family); err != nil {
-		return fmt.Errorf("add the %s l3mdev rule: %w", name, err)
+		return false, fmt.Errorf("add the %s l3mdev rule: %w", name, err)
 	}
 	m.logger.Info("Added the l3mdev ip rule: the namespace had none, and without it the kernel routes "+
 		"a packet from a VRF's AC in the main table. To keep it out, set enable_l3mdev_rule: false on the VRFs in reason",
 		zap.String("family", name), zap.Int("pref", l3mdevRulePriority), zap.String("reason", reason))
-	return nil
+	return true, nil
+}
+
+type ruleWatchSocket struct {
+	fd      int
+	cleanup runtime.Cleanup
+}
+
+type l3mdevRuleCache struct {
+	sock     *ruleWatchSocket
+	nsDev    uint64
+	nsIno    uint64
+	byFamily map[int][]fibRule
+	// listFn overrides listRules in tests.
+	listFn func(int) ([]fibRule, error)
+}
+
+func currentNetNSID() (uint64, uint64, bool) {
+	var st unix.Stat_t
+	if err := unix.Stat("/proc/thread-self/ns/net", &st); err != nil {
+		return 0, 0, false
+	}
+	return uint64(st.Dev), st.Ino, true
+}
+
+func openRuleWatchSocket() (*ruleWatchSocket, error) {
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
+	if err != nil {
+		return nil, err
+	}
+	sa := &unix.SockaddrNetlink{
+		Family: unix.AF_NETLINK,
+		Groups: (1 << (unix.RTNLGRP_IPV4_RULE - 1)) | (1 << (unix.RTNLGRP_IPV6_RULE - 1)),
+	}
+	if err := unix.Bind(fd, sa); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	s := &ruleWatchSocket{fd: fd}
+	s.cleanup = runtime.AddCleanup(s, func(rawFD int) { _ = unix.Close(rawFD) }, fd)
+	return s, nil
+}
+
+func (c *l3mdevRuleCache) closeLocked() {
+	if c.sock != nil {
+		c.sock.cleanup.Stop()
+		if c.sock.fd >= 0 {
+			_ = unix.Close(c.sock.fd)
+			c.sock.fd = -1
+		}
+		c.sock = nil
+	}
+	clear(c.byFamily)
+}
+
+func (c *l3mdevRuleCache) drainLocked() {
+	if c.sock == nil || c.sock.fd < 0 {
+		clear(c.byFamily)
+		return
+	}
+	var buf [4096]byte
+	for {
+		n, _, err := unix.Recvfrom(c.sock.fd, buf[:], unix.MSG_DONTWAIT)
+		if n > 0 {
+			c.invalidateFromNetlinkLocked(buf[:n])
+			continue
+		}
+		if err == unix.EINTR {
+			continue
+		}
+		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+			return
+		}
+		// Any other error (including ENOBUFS) means notifications may have been lost.
+		clear(c.byFamily)
+		return
+	}
+}
+
+func (c *l3mdevRuleCache) invalidateFromNetlinkLocked(raw []byte) {
+	msgs, err := syscall.ParseNetlinkMessage(raw)
+	if err != nil || len(msgs) == 0 {
+		clear(c.byFamily)
+		return
+	}
+	for _, msg := range msgs {
+		if len(msg.Data) < unix.SizeofRtMsg {
+			clear(c.byFamily)
+			return
+		}
+		delete(c.byFamily, int(msg.Data[0]))
+	}
+}
+
+func (m *ResourceManager) cachedListRules(family int) ([]fibRule, error) {
+	m.ruleCacheMu.Lock()
+	defer m.ruleCacheMu.Unlock()
+	if m.ruleCache == nil {
+		m.ruleCache = &l3mdevRuleCache{byFamily: map[int][]fibRule{}}
+	}
+	c := m.ruleCache
+	listFn := c.listFn
+	if listFn == nil {
+		listFn = listRules
+	}
+	dev, ino, ok := currentNetNSID()
+	if !ok {
+		return listFn(family)
+	}
+	if c.sock == nil || c.nsDev != dev || c.nsIno != ino {
+		c.closeLocked()
+		sock, err := openRuleWatchSocket()
+		if err != nil {
+			return listFn(family)
+		}
+		c.sock, c.nsDev, c.nsIno = sock, dev, ino
+	} else {
+		c.drainLocked()
+	}
+	if rules, hit := c.byFamily[family]; hit {
+		return slices.Clone(rules), nil
+	}
+	rules, err := listFn(family)
+	if err != nil {
+		return nil, err
+	}
+	c.byFamily[family] = slices.Clone(rules)
+	return rules, nil
+}
+
+func (m *ResourceManager) invalidateRuleCache(family int) {
+	m.ruleCacheMu.Lock()
+	defer m.ruleCacheMu.Unlock()
+	if m.ruleCache != nil {
+		delete(m.ruleCache.byFamily, family)
+	}
 }
 
 // KeepL3mdevRule keeps the l3mdev rule for the VRFs whose ACs the kernel may
@@ -236,19 +376,23 @@ func (m *ResourceManager) KeepL3mdevRule(need, optedOut []string, tables map[str
 }
 
 func (m *ResourceManager) keepL3mdevRuleFamily(family int, name string, need []string, tables map[string][]uint32) {
-	rules, err := listRules(family)
+	rules, err := m.cachedListRules(family)
 	if err != nil {
 		m.warnL3mdevFailure(name, "list", err)
 		return
 	}
 	if len(need) > 0 {
-		if err := m.addL3mdevRuleIfMissing(family, name, rules, "VRFs that need it: "+strings.Join(need, ", ")); err != nil {
+		added, err := m.addL3mdevRuleIfMissing(family, name, rules, "VRFs that need it: "+strings.Join(need, ", "))
+		if err != nil {
 			m.warnL3mdevFailure(name, "add", err)
 			return
 		}
-		if rules, err = listRules(family); err != nil {
-			m.warnL3mdevFailure(name, "list", err)
-			return
+		if added {
+			m.invalidateRuleCache(family)
+			if rules, err = m.cachedListRules(family); err != nil {
+				m.warnL3mdevFailure(name, "list", err)
+				return
+			}
 		}
 	}
 	m.warnRulesBeforeL3mdev(name, rules, tables)

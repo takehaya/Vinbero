@@ -1605,9 +1605,13 @@ func (r *acResolver) ifindex(name string) (uint32, error) {
 	return idx, err
 }
 
-// ResolveByName is the production interface-name resolver: an RTM_GETLINK
-// request by name, which the kernel answers under rtnl_lock.
+// ResolveByName is the production interface-name resolver: it resolves primary
+// names without rtnl_lock via sysfs + SIOCGIFNAME (ResolveIfindexByName) and
+// falls back to an RTM_GETLINK request for altnames or unmounted sysfs.
 func ResolveByName(name string) (uint32, error) {
+	if idx, ok := ResolveIfindexByName(name); ok {
+		return idx, nil
+	}
 	l, err := netlink.LinkByName(name)
 	if errors.As(err, &netlink.LinkNotFoundError{}) {
 		return 0, fmt.Errorf("%w: %s", ErrInterfaceGone, name)
