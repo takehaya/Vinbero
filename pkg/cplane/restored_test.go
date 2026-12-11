@@ -432,3 +432,71 @@ func TestBoundIsReadUnderTheApplyLock(t *testing.T) {
 		t.Fatalf("a sweep that waited past the bound for the apply lock waits %v more", wait)
 	}
 }
+
+// Rule 6 without graceful restart: the start itself is the decision, so
+// the restored groups go at the bound after it with no RestartDecided.
+// The snapshot fails, so no replay ever states completeness and the bound
+// is the only thing that can remove them; with graceful restart on, the
+// same start keeps them.
+func TestStartIsTheDecisionWithoutGracefulRestart(t *testing.T) {
+	for _, await := range []bool{false, true} {
+		r := newRestartRig(t, customGroupsConfig, 1)
+		m := r.firstRun(t)
+		r.src.mu.Lock()
+		r.src.snapshotErr = errors.New("simulated snapshot failure")
+		r.src.mu.Unlock()
+		started := time.Now()
+		_, p := r.restart(t, m, await)
+		p.ops.mu.Lock()
+		st := p.ops.restoredState
+		p.ops.mu.Unlock()
+		if keys := p.ops.restoredKeys(); len(keys) != 3 {
+			t.Fatalf("graceful restart %v: restored groups after a start no replay completed: %q", await, keys)
+		}
+		if !await {
+			if !st.decided || st.at.Before(started) || time.Since(st.at) > time.Second {
+				t.Fatalf("graceful restart off: the start did not decide the restart: %+v", st)
+			}
+			waitFor(t, "the restored groups to go at the bound after the start", func() bool { return r.ops.countV4() == 0 })
+			if since := time.Since(st.at); since < time.Second || since > 4*time.Second {
+				t.Fatalf("graceful restart off: removed %v after the start, want the 1s bound", since)
+			}
+			continue
+		}
+		if st.decided {
+			t.Fatal("graceful restart on: the start decided the restart")
+		}
+		time.Sleep(2 * time.Second)
+		if got := sortedV4(r.ops); !slices.Equal(got, []string{"10.1.0.0/24", "10.1.1.0/24", "10.1.9.0/24"}) {
+			t.Fatalf("graceful restart on: entries past the bound with no decision: %v", got)
+		}
+	}
+}
+
+// Rule 7's retry: a removal at the bound that the map refuses leaves the
+// restored group held, and it is retried until it succeeds; nothing else
+// (no replay states completeness here) removes it.
+func TestFailedBoundRemovalIsRetried(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 1)
+	m, p := r.restart(t, r.firstRun(t), true)
+	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
+	r.ops.failDelete("10.1.9.0/24")
+	decided := time.Now()
+	m.RestartDecided()
+	time.Sleep(time.Until(decided.Add(2500 * time.Millisecond)))
+	if !installed(r.ops, "10.1.9.0/24") {
+		t.Fatal("the refused removal removed the entry")
+	}
+	if keys := p.ops.restoredKeys(); !slices.Equal(keys, []string{restoredPrefix + "headend_v4 0 10.1.9.0/24"}) {
+		t.Fatalf("restored groups after the refused removal at the bound: %q", keys)
+	}
+	r.ops.failDelete("")
+	healed := time.Now()
+	waitFor(t, "the retried removal", func() bool { return !installed(r.ops, "10.1.9.0/24") })
+	if since := time.Since(healed); since > restoredRetryEvery+2*time.Second {
+		t.Fatalf("retried %v after the map accepted removals, want within %v", since, restoredRetryEvery)
+	}
+	if keys := p.ops.restoredKeys(); len(keys) != 0 {
+		t.Fatalf("restored groups after the retried removal: %q", keys)
+	}
+}
