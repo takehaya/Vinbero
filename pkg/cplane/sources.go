@@ -76,11 +76,10 @@ type sourceTracker struct {
 	// overflowed is set when the tracker went over its bound: no source is
 	// live until the next replay starts.
 	overflowed bool
-	// trapGen and trapAt record the traps, as a path's lossGen and lossAt
-	// record its losses: a group stamped before trapGen that is indexed
-	// afterwards is affected as one indexed at the trap was.
-	trapGen uint64
-	trapAt  time.Time
+	// traps records the plugin's traps as bounded (gen, at) marks so a group
+	// stamped before an earlier trap keeps its original deadline even after
+	// later traps occur.
+	traps []lossMark
 	// closed is set when the registry switched to the plugin's successor:
 	// an event that reaches the tracker afterwards belongs to the successor,
 	// and the tracker holds no path and judges no group.
@@ -126,13 +125,10 @@ type sourcePath struct {
 	// path is not live, until a current event is handed (hand). Zero when
 	// nothing was lost.
 	lostSeq uint64
-	// lossGen and lossAt record the path's input losses: the newest one's
-	// condemnation number and the earliest one's time. They outlive
-	// lostSeq, so a group stamped before the loss that is indexed after the
-	// path caught up (a late install, a successor's adoption) is affected
-	// as the groups indexed at the loss were. They go with the path.
-	lossGen uint64
-	lossAt  time.Time
+	// losses records the path's input losses as bounded (gen, at) marks so a
+	// group stamped before an earlier loss keeps its original deadline even if
+	// the path recovers and later drops again.
+	losses []lossMark
 	// equalDrop records a newest-seen drop whose value matched handed at the
 	// time of the drop: if an older queued event is handed afterwards and
 	// diverges from it, the path becomes lost as of equalDrop.at.
@@ -142,6 +138,53 @@ type sourcePath struct {
 	// A path is forgotten only after such an event or a replay's start, so
 	// one made again starts at the generation it is made in.
 	outGen uint64
+}
+
+type lossMark struct {
+	gen uint64
+	at  time.Time
+}
+
+const maxLossMarks = 16
+
+// recordLossMark records a loss at (gen, at) while keeping the history bounded:
+// already-expired marks (at >= m.at + stale) collapse into one leading expired
+// mark, consecutive unrecovered drops (sameEpisode) advance the last mark's gen
+// in place without extending its deadline, and any overflow beyond maxLossMarks
+// coalesces the last two marks to the earlier timestamp.
+func recordLossMark(marks []lossMark, gen uint64, at time.Time, stale time.Duration, sameEpisode bool) []lossMark {
+	var expGen uint64
+	var expAt time.Time
+	kept := marks[:0]
+	for _, m := range marks {
+		if !at.Before(m.at.Add(stale)) {
+			expGen = max(expGen, m.gen)
+			if expAt.IsZero() || m.at.Before(expAt) {
+				expAt = m.at
+			}
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if expGen != 0 {
+		out := make([]lossMark, 0, len(kept)+2)
+		out = append(out, lossMark{gen: expGen, at: expAt})
+		kept = append(out, kept...)
+	}
+	if sameEpisode && len(kept) > 0 {
+		kept[len(kept)-1].gen = max(kept[len(kept)-1].gen, gen)
+		return kept
+	}
+	kept = append(kept, lossMark{gen: gen, at: at})
+	if len(kept) > maxLossMarks {
+		last := len(kept) - 1
+		kept[last-1].gen = max(kept[last-1].gen, kept[last].gen)
+		if kept[last].at.Before(kept[last-1].at) {
+			kept[last-1].at = kept[last].at
+		}
+		kept = kept[:last]
+	}
+	return kept
 }
 
 type seenEvent struct {
@@ -316,7 +359,7 @@ func (t *sourceTracker) handOver(next *sourceTracker) {
 	if next != nil {
 		next.mu.Lock()
 		next.paths, next.gen, next.replayStart, next.overflowed = t.paths, t.gen, t.replayStart, t.overflowed
-		next.trapGen, next.trapAt = t.trapGen, t.trapAt
+		next.traps = slices.Clone(t.traps)
 		next.mu.Unlock()
 	}
 	t.closed, t.paths = true, map[uint64]*sourcePath{}
@@ -494,10 +537,7 @@ func (p *sourcePath) differs(seq uint64) bool {
 // holds t.mu.
 func (t *sourceTracker) lostLocked(h uint64, path *sourcePath, at time.Time, wasLost bool) bool {
 	t.gen++
-	path.lossGen = t.gen
-	if path.lossAt.IsZero() || (!wasLost && !at.Before(path.lossAt.Add(t.stale))) {
-		path.lossAt = at
-	}
+	path.losses = recordLossMark(path.losses, t.gen, at, t.stale, wasLost)
 	return t.affectLocked(maps.Keys(t.named[h]), at)
 }
 
@@ -519,10 +559,7 @@ func (t *sourceTracker) affectAll() {
 	if !t.closed && t.policy.perGroup {
 		now := time.Now()
 		t.gen++
-		t.trapGen = t.gen
-		if t.trapAt.IsZero() || !now.Before(t.trapAt.Add(t.stale)) {
-			t.trapAt = now
-		}
+		t.traps = recordLossMark(t.traps, t.gen, now, t.stale, false)
 		affected = t.affectLocked(maps.Keys(keys), now)
 	}
 	t.mu.Unlock()
@@ -537,10 +574,29 @@ func (t *sourceTracker) affectAll() {
 func (t *sourceTracker) affectLocked(keys iter.Seq[string], now time.Time) bool {
 	any := false
 	for key := range keys {
-		t.condemned = append(t.condemned, condemnation{key: key, gen: t.gen, at: now, due: t.policy.removeOnLoss, loss: true})
+		t.putLossCondemnationLocked(key, t.gen, now, t.policy.removeOnLoss)
 		any = true
 	}
 	return any
+}
+
+// putLossCondemnationLocked records or coalesces a loss condemnation for key,
+// keeping the newest generation number and earliest deadline so repeated drops
+// on an unrecovered path do not accumulate duplicate entries. The caller holds
+// t.mu.
+func (t *sourceTracker) putLossCondemnationLocked(key string, gen uint64, at time.Time, due bool) {
+	for i := range t.condemned {
+		c := &t.condemned[i]
+		if c.loss && c.key == key {
+			c.gen = max(c.gen, gen)
+			if at.Before(c.at) {
+				c.at = at
+			}
+			c.due = c.due || due
+			return
+		}
+	}
+	t.condemned = append(t.condemned, condemnation{key: key, gen: gen, at: at, due: due, loss: true})
 }
 
 // armCleanupNow asks the sweeper to run a newly owed input cleanup right
@@ -721,6 +777,9 @@ func (t *sourceTracker) published() (uint64, bool) {
 			// The replay read the path as it is now, or found it gone.
 			path.lostSeq = 0
 		}
+		if path.equalDrop != nil && path.equalDrop.seq < t.replayStart {
+			path.equalDrop = nil
+		}
 		t.forgetLocked(h, path)
 	}
 	t.gen++
@@ -826,20 +885,29 @@ func (t *sourceTracker) lostSinceLocked(key string, g *outputGroup) bool {
 			at = lossAt
 		}
 	}
-	note(t.trapGen, t.trapAt)
+	for _, m := range t.traps {
+		note(m.gen, m.at)
+	}
 	for _, h := range g.sources {
 		if path := t.paths[h]; path != nil {
-			note(path.lossGen, path.lossAt)
+			for _, m := range path.losses {
+				note(m.gen, m.at)
+			}
 		}
 	}
 	if gen == 0 {
 		return false
 	}
-	t.condemned = append(t.condemned, condemnation{key: key, gen: gen, at: at, due: t.policy.removeOnLoss, loss: true})
+	t.putLossCondemnationLocked(key, gen, at, t.policy.removeOnLoss)
 	return true
 }
 
 func (t *sourceTracker) nameLocked(key string, g *outputGroup, add bool) {
+	if !add {
+		t.condemned = slices.DeleteFunc(t.condemned, func(c condemnation) bool { return c.loss && c.key == key })
+	} else {
+		t.condemned = slices.DeleteFunc(t.condemned, func(c condemnation) bool { return c.loss && c.key == key && c.gen <= g.gen })
+	}
 	for _, h := range g.sources {
 		if !add {
 			delete(t.named[h], key)

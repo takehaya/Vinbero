@@ -1700,7 +1700,7 @@ func TestSecondLossAfterTStaleUsesFreshTimestamp(t *testing.T) {
 		tr.see(r1, 2)
 		tr.dropped(r1, 2)
 		tr.mu.Lock()
-		tr.paths[h].lossAt = time.Now().Add(-time.Second)
+		tr.paths[h].losses[0].at = time.Now().Add(-time.Second)
 		tr.mu.Unlock()
 		tr.beginReplay(3)
 		tr.hand(key, 4, []string{"vpn"}, "vpn", routeDigest(r1))
@@ -1734,7 +1734,7 @@ func TestSecondLossAfterTStaleUsesFreshTimestamp(t *testing.T) {
 		// First trap, pinned > T_stale ago.
 		tr.affectAll()
 		tr.mu.Lock()
-		tr.trapAt = time.Now().Add(-time.Second)
+		tr.traps[0].at = time.Now().Add(-time.Second)
 		tr.mu.Unlock()
 		ok, gen := tr.declarable(&v1.PluginGroupReplace{
 			Key: "10.1.0.0/24", Context: "vpn", Sources: []uint64{h},
@@ -1773,7 +1773,7 @@ func TestSecondLossAfterTStaleUsesFreshTimestamp(t *testing.T) {
 		tr.dropped(r1, 2)
 		firstAt := time.Now().Add(-time.Second)
 		tr.mu.Lock()
-		tr.paths[h].lossAt = firstAt
+		tr.paths[h].losses[0].at = firstAt
 		tr.mu.Unlock()
 		// Second drop while still unrecovered must keep firstAt.
 		tr.see(r2, 3)
@@ -1910,5 +1910,142 @@ func TestEqualDropFollowedByOlderQueuedDeliveryMarksLost(t *testing.T) {
 	}
 	if due, _ := tr.takeDue(time.Now().Add(time.Second), false); len(due) != 1 || due[0].key != "10.1.0.0/24" {
 		t.Fatalf("group was not condemned at T_stale after diverging from equal drop: %+v", due)
+	}
+}
+
+// Dropping a withdrawal for a path never handed to the plugin must not leave
+// equalDrop pinned in tracker.paths after a subsequent replay publishes.
+func TestUnshownWithdrawnEqualDropForgottenAfterReplayPublish(t *testing.T) {
+	pol, err := parseInputPolicy(customInputPolicy(1, 0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := newSourceTracker(pol, zap.NewNop())
+	w := EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24"))
+	tr.see(w, 1)
+	tr.dropped(w, 1)
+	tr.beginReplay(2)
+	if _, ok := tr.published(); !ok {
+		t.Fatal("published returned false on open tracker")
+	}
+	tr.mu.Lock()
+	remaining := len(tr.paths)
+	tr.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("unshown withdrawn equalDrop leaked %d path(s) after replay publish", remaining)
+	}
+}
+
+// Consecutive drops on an unrecovered path coalesce into a single loss
+// condemnation per group key, and restating the group resets its deadline for
+// future drops.
+func TestConsecutiveDropsCoalesceLossCondemnationAndRestatementResets(t *testing.T) {
+	pol, err := parseInputPolicy(customInputPolicy(1, 0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := newSourceTracker(pol, zap.NewNop())
+	tr.stale = time.Minute
+	r0 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+	key, ok := inputSDKRoute(r0).BGPKey()
+	if !ok {
+		t.Fatal("missing BGPKey")
+	}
+	h := tr.handle(key)
+	tr.hand(key, 1, []string{"vpn"}, routeContextKey(r0), routeDigest(r0))
+	tr.name("10.1.0.0/24", &outputGroup{context: "vpn", sources: []uint64{h}, gen: 0}, true)
+	for i := uint64(2); i <= 51; i++ {
+		r := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", fmt.Sprintf("fd00:2::%x", i)))
+		tr.see(r, i)
+		tr.dropped(r, i)
+	}
+	tr.mu.Lock()
+	nCondemned := len(tr.condemned)
+	firstAt := tr.condemned[0].at
+	tr.condemned[0].at = time.Now().Add(-30 * time.Second)
+	tr.mu.Unlock()
+	if nCondemned != 1 {
+		t.Fatalf("consecutive drops accumulated %d condemnations, want 1", nCondemned)
+	}
+	_ = firstAt
+	// Recover and restate the group with a newer stamp, then drop again: the
+	// restated group must get a fresh deadline rather than inheriting the old one.
+	rRec := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::99"))
+	tr.beginReplay(52)
+	tr.hand(key, 53, []string{"vpn"}, routeContextKey(rRec), routeDigest(rRec))
+	ok, gen := tr.declarable(&v1.PluginGroupReplace{
+		Key: "10.1.0.0/24", Context: "vpn", Sources: []uint64{h},
+		Headends: []*v1.PluginHeadendEntry{{}},
+	})
+	if !ok {
+		t.Fatal("path should be live after recovery")
+	}
+	tr.name("10.1.0.0/24", &outputGroup{context: "vpn", sources: []uint64{h}, gen: gen}, true)
+	beforeDrop := time.Now()
+	rNext := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::aa"))
+	tr.see(rNext, 54)
+	tr.dropped(rNext, 54)
+	tr.mu.Lock()
+	gotCondemned := len(tr.condemned)
+	gotAt := tr.condemned[0].at
+	tr.mu.Unlock()
+	if gotCondemned != 1 || gotAt.Before(beforeDrop) {
+		t.Fatalf("restated group got stale deadline: count=%d at=%v before=%v", gotCondemned, gotAt, beforeDrop)
+	}
+}
+
+// Recovering a path without restating an older group must not extend that old
+// group's original T_stale deadline when a later drop occurs, while a newer
+// group checked after recovery still gets the fresh deadline.
+func TestPathRecoveryDoesNotExtendPreRecoveryGroupDeadline(t *testing.T) {
+	pol, err := parseInputPolicy(customInputPolicy(1, 0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := newSourceTracker(pol, zap.NewNop())
+	tr.stale = 200 * time.Millisecond
+	r0 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
+	r1 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::2"))
+	r2 := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::3"))
+	key, ok := inputSDKRoute(r0).BGPKey()
+	if !ok {
+		t.Fatal("missing BGPKey")
+	}
+	h := tr.handle(key)
+	tr.hand(key, 1, []string{"vpn"}, routeContextKey(r0), routeDigest(r0))
+	ok, oldGen := tr.declarable(&v1.PluginGroupReplace{
+		Key: "old", Context: "vpn", Sources: []uint64{h},
+		Headends: []*v1.PluginHeadendEntry{{}},
+	})
+	if !ok {
+		t.Fatal("path should be live before first drop")
+	}
+	// t=0: first drop, pinned > T_stale ago.
+	tr.see(r1, 2)
+	tr.dropped(r1, 2)
+	tr.mu.Lock()
+	tr.paths[h].losses[0].at = time.Now().Add(-time.Second)
+	tr.mu.Unlock()
+	// t=1: path recovers; fresh group is checked after recovery.
+	tr.beginReplay(3)
+	tr.hand(key, 4, []string{"vpn"}, routeContextKey(r1), routeDigest(r1))
+	ok, freshGen := tr.declarable(&v1.PluginGroupReplace{
+		Key: "fresh", Context: "vpn", Sources: []uint64{h},
+		Headends: []*v1.PluginHeadendEntry{{}},
+	})
+	if !ok {
+		t.Fatal("path should be live after recovery")
+	}
+	// t=6: second drop.
+	tr.see(r2, 5)
+	tr.dropped(r2, 5)
+	// t=7: both groups are adopted/indexed.
+	tr.adopt(map[string]*outputGroup{
+		"old":   {context: "vpn", sources: []uint64{h}, gen: oldGen},
+		"fresh": {context: "vpn", sources: []uint64{h}, gen: freshGen},
+	})
+	due, _ := tr.takeDue(time.Now(), false)
+	if len(due) != 1 || due[0].key != "old" {
+		t.Fatalf("expected only old group due immediately and fresh kept for T_stale, got %+v", due)
 	}
 }
