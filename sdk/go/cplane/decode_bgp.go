@@ -12,7 +12,11 @@ func decodeBGPPath(data []byte) (*BGPPath, error) {
 			}
 			switch d.Field {
 			case 1:
-				out.Codec = string(d.Bytes)
+				if string(d.Bytes) == BGPPathCodec {
+					out.Codec = BGPPathCodec
+				} else {
+					out.Codec = string(d.Bytes)
+				}
 			case 4:
 				out.NLRI = append([]byte(nil), d.Bytes...)
 			case 5:
