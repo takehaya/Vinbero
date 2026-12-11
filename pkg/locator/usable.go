@@ -100,3 +100,95 @@ func (m *Manager) AllocateUsableSID(name string, requested *uint32, usable func(
 		}
 	}
 }
+
+// AllocateUsableReservedSID is AllocateReservedSID with the check of
+// AllocateUsableSID. A key that already holds a reservation gets it back
+// unchecked: that SID is the key's own. For a new key, every function
+// usable refuses is passed over and freed again, and after maxUsableSkips
+// refusals the last is returned. The reservation records the function handed
+// out, with the layout it was cut from. A SID whose locator entry is no longer
+// registered once usable returns is refused with ErrLocatorNotFound. If the
+// key was reserved while usable ran, that reservation is returned and the
+// checked function freed. A nil usable refuses nothing.
+func (m *Manager) AllocateUsableReservedSID(key, locatorName string, usable func(netip.Prefix) error) (netip.Addr, SIDReservation, error) {
+	if usable == nil {
+		return m.AllocateReservedSID(key, locatorName)
+	}
+	if sid, r, ok, err := m.heldReservation(key, locatorName); err != nil || ok {
+		return sid, r, err
+	}
+	var refused []allocation
+	defer func() {
+		for _, a := range refused {
+			m.release(a)
+		}
+	}()
+	var last error
+	for {
+		a, err := m.allocate(locatorName, nil)
+		if err != nil {
+			return netip.Addr{}, SIDReservation{}, errors.Join(err, last)
+		}
+		last = usable(a.functionRange())
+		if last == nil {
+			sid, r, reserved, current := m.reserve(key, a)
+			if reserved {
+				if sid != a.sid {
+					refused = append(refused, a)
+				}
+				return sid, r, current
+			}
+			refused = append(refused, a)
+			return netip.Addr{}, SIDReservation{}, fmt.Errorf("%w: %q was removed while its SID was checked", ErrLocatorNotFound, locatorName)
+		}
+		refused = append(refused, a)
+		if len(refused) >= maxUsableSkips {
+			return netip.Addr{}, SIDReservation{}, last
+		}
+	}
+}
+
+// heldReservation returns the reservation key already holds, as
+// AllocateReservedSID does before it allocates.
+func (m *Manager) heldReservation(key, locatorName string) (netip.Addr, SIDReservation, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if key == "" {
+		return netip.Addr{}, SIDReservation{}, false, fmt.Errorf("SID reservation: empty key")
+	}
+	if _, ok := m.entries[locatorName]; !ok {
+		return netip.Addr{}, SIDReservation{}, false, fmt.Errorf("%w: %q", ErrLocatorNotFound, locatorName)
+	}
+	sid, r, ok, err := m.reservationLocked(key, locatorName)
+	return sid, r, ok, err
+}
+
+func (m *Manager) reservationLocked(key, locatorName string) (netip.Addr, SIDReservation, bool, error) {
+	r, ok := m.reservations[key]
+	if !ok {
+		return netip.Addr{}, SIDReservation{}, false, nil
+	}
+	if r.Locator.Name != locatorName {
+		return netip.Addr{}, SIDReservation{}, true, fmt.Errorf("SID reservation %q belongs to locator %q", key, r.Locator.Name)
+	}
+	sid, err := r.Locator.BuildSID(r.Function)
+	return sid, r, true, err
+}
+
+// reserve records a, checked, as key's reservation while a's locator entry
+// is still registered. A reservation key gained meanwhile is returned instead
+// (reserved true, with its own SID). reserved false: the entry is gone.
+func (m *Manager) reserve(key string, a allocation) (netip.Addr, SIDReservation, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sid, r, ok, err := m.reservationLocked(key, a.binding.LocatorName); ok {
+		return sid, r, true, err
+	}
+	if m.entries[a.binding.LocatorName] != a.entry {
+		return netip.Addr{}, SIDReservation{}, false, nil
+	}
+	r := SIDReservation{Key: key, Locator: a.layout, Function: a.binding.Function}
+	m.reservations[key] = r
+	m.reservedSIDs[a.sid] = key
+	return a.sid, r, true, nil
+}
