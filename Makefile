@@ -318,6 +318,13 @@ cplane-custom-cdplane-behavior: ## Build the JSON-configured custom Cplane and D
 		GOTOOLCHAIN=go$(CPLANE_ARTIFACT_GO) GOOS=wasip1 GOARCH=wasm $(GOCMD) build -mod=readonly -buildmode=c-shared -trimpath \
 			-buildvcs=false -ldflags="-s -w" -o ../../../out/cplane-custom-cdplane-behavior.wasm .
 
+.PHONY: cplane-opaque-session
+cplane-opaque-session: ## Build the bidirectional custom opaque BGP session WASM controller
+	mkdir -p out
+	cd sdk/examples/cplane-opaque-session && \
+		GOTOOLCHAIN=go$(CPLANE_ARTIFACT_GO) GOOS=wasip1 GOARCH=wasm $(GOCMD) build -mod=readonly -buildmode=c-shared -trimpath \
+			-buildvcs=false -ldflags="-s -w" -o ../../../out/cplane-opaque-session.wasm .
+
 .PHONY: bench-faulty
 bench-faulty: ## Build the fault-injection plugin as WASM and a daemon that links its native controller
 	mkdir -p out/bench
