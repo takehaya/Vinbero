@@ -20,7 +20,13 @@ cleanup() {
         kill -TERM "${pids[$node]}" 2>/dev/null || true
     done
     for node in "${!pids[@]}"; do
-        wait "${pids[$node]}" 2>/dev/null || true
+        local p="${pids[$node]}"
+        for _ in $(seq 1 50); do
+            kill -0 "$p" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -KILL "$p" 2>/dev/null || true
+        wait "$p" 2>/dev/null || true
     done
     if ((rc != 0)); then
         for n in 1 2; do
@@ -32,6 +38,8 @@ cleanup() {
     exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 start_pe() {
     local n=$1 ns=$PE1

@@ -17,7 +17,7 @@ struct plugin_opaque_session_aux {
     __u8 min_ver;
     __u8 agreed_ver;
     __u8 _reserved;
-    __u32 expected_arg;
+    __be32 expected_arg;
 };
 _Static_assert(sizeof(struct plugin_opaque_session_aux) == 8,
                "aux must match the Go encoder");
@@ -53,8 +53,7 @@ arg_allowed(struct xdp_md *ctx,
     if ((void *)(ip6h + 1) > data_end || ip6h->version != 6)
         return 0;
 
-    __u32 pkt_arg = bpf_ntohl(ip6h->daddr.in6_u.u6_addr32[2]);
-    return pkt_arg == cfg->expected_arg;
+    return ip6h->daddr.in6_u.u6_addr32[2] == cfg->expected_arg;
 }
 
 VINBERO_PLUGIN(plugin_opaque_session)

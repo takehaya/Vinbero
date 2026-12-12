@@ -199,8 +199,17 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 		t.Fatalf("agreedVer after mismatch = %d, want 0", ctrl.agreedVer)
 	}
 
+	// Local SID revoked -> withdraws previous advertisements.
+	ctrl.Update([]cplane.Event{{
+		Kind:     cplane.EventLocalSID,
+		LocalSID: cplane.LocalSIDAllocated{Name: "opaque-session", SID: ""},
+	}})
+	if host.commits[cplane.Kind(3)] != 2 {
+		t.Fatalf("advertise commits after revocation = %d, want 2", host.commits[cplane.Kind(3)])
+	}
+
 	aux := EncodeAux(1, 2, 0x00001001)
-	if len(aux) != auxLen || aux[0] != 1 || aux[1] != 1 || aux[2] != 2 || binary.LittleEndian.Uint32(aux[4:8]) != 0x00001001 {
+	if len(aux) != auxLen || aux[0] != 1 || aux[1] != 1 || aux[2] != 2 || binary.BigEndian.Uint32(aux[4:8]) != 0x00001001 {
 		t.Fatalf("unexpected EncodeAux bytes: %x", aux)
 	}
 }

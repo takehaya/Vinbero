@@ -402,6 +402,7 @@ jobs:
         if: matrix.example == 'custom-bgp-opaque'
         run: |
           sudo apt-get install -y --no-install-recommends clang-18 libbpf-dev libelf-dev linux-tools-generic
+          (cd sdk/examples/cplane-opaque-session && go test -race ./...)
           make -C sdk/examples/plugin-opaque-session BPF_CLANG=clang-18
           make cplane-opaque-session
 

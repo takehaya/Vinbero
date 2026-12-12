@@ -94,14 +94,14 @@ func DecodeOpaqueSessionNLRI(raw []byte) (OpaqueSessionNLRI, error) {
 }
 
 // EncodeAux encodes the 8-byte plugin_opaque_session_aux struct shared with the
-// XDP endpoint plugin (host-order uint32 expected_arg on little-endian x86_64/arm64).
+// XDP endpoint plugin (network-order __be32 expected_arg, endian-neutral).
 func EncodeAux(minVer, agreedVer uint8, expectedArg uint32) []byte {
 	out := make([]byte, auxLen)
 	out[0] = auxSchemaVer
 	out[1] = minVer
 	out[2] = agreedVer
 	out[3] = 0
-	binary.LittleEndian.PutUint32(out[4:8], expectedArg)
+	binary.BigEndian.PutUint32(out[4:8], expectedArg)
 	return out
 }
 
@@ -180,6 +180,7 @@ type Controller struct {
 	view      *cplane.OpaqueRouteView
 	localSID  string
 	agreedVer uint8
+	advDirty  bool
 }
 
 // NewController validates config, declares the parameterized Local SID, and
@@ -240,6 +241,7 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 		}
 	}
 	if sidUpdated {
+		c.advDirty = true
 		c.reconcileAdvertise()
 	}
 	if c.view.Apply(events) && c.view.Replayed() {
@@ -248,11 +250,20 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 	return nil
 }
 
-// Tick retries advertisement if needed.
-func (c *Controller) Tick(_ int64) {}
+// Tick retries advertisement when an earlier ApplyAdvertise failed transiently.
+func (c *Controller) Tick(_ int64) {
+	if c.advDirty {
+		c.reconcileAdvertise()
+	}
+}
 
 func (c *Controller) reconcileAdvertise() {
 	if c.localSID == "" || len(c.cfg.LocalSessions) == 0 {
+		if err := c.client.ApplyAdvertise(nil); err != nil {
+			c.log(cplane.LogWarn, "opaque-session withdraw: "+err.Error())
+			return
+		}
+		c.advDirty = false
 		return
 	}
 	routes := make([]cplane.AdvertisedRoute, 0, len(c.cfg.LocalSessions))
@@ -277,7 +288,9 @@ func (c *Controller) reconcileAdvertise() {
 	}
 	if err := c.client.ApplyAdvertise(routes); err != nil {
 		c.log(cplane.LogWarn, "opaque-session advertise: "+err.Error())
+		return
 	}
+	c.advDirty = false
 }
 
 func (c *Controller) reconcilePeerRoutes() {
