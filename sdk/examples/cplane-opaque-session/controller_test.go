@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
+	"github.com/takehaya/vinbero/sdk/go/cplane/wire"
 )
 
 type fakeHost struct {
@@ -380,5 +381,40 @@ func TestController_GroupsModeIncrementalAndGracefulStartup(t *testing.T) {
 	}})
 	if host.commits[cplane.Advertise] != advBefore+1 {
 		t.Fatalf("advertise commits after same-SID recovery = %d, want %d", host.commits[cplane.Advertise], advBefore+1)
+	}
+}
+
+func TestNewFromConfigure_UnwrapsInputEnvelope(t *testing.T) {
+	host := newFakeHost()
+	client := &cplane.Client{Host: host}
+	payload := []byte(`{
+		"schema_version": 1,
+		"family": "slice_session",
+		"behavior": 32770,
+		"locator": "LOC1",
+		"slot": 32,
+		"decap_vrf": "vrf-cust",
+		"headend_vrf": "vrf-cust",
+		"headend_src": "fd00:100::",
+		"next_hop": "2001:db8:ff::1",
+		"min_ver": 1,
+		"max_ver": 2,
+		"input_context": "peer-sessions",
+		"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 4097}]
+	}`)
+	var ctx, enc wire.Encoder
+	ctx.String(1, "peer-sessions")
+	ctx.String(2, "slice_session")
+	enc.Uint(1, 1)
+	enc.Bytes(2, payload)
+	enc.String(3, cplane.BGPPathCodec)
+	enc.Message(4, ctx)
+	enc.Uint(5, 4096)
+	ctrl, err := NewFromConfigure(enc, func() uint64 { return cplane.FeatureBGPPath | cplane.FeatureInputContexts }, client, nil)
+	if err != nil {
+		t.Fatalf("NewFromConfigure(envelope): %v", err)
+	}
+	if ctrl.cfg.InputContext != "peer-sessions" {
+		t.Fatalf("InputContext = %q, want peer-sessions", ctrl.cfg.InputContext)
 	}
 }
