@@ -392,7 +392,11 @@ func (p *PluginOps) validateApplyKind(applyKind v1.PluginApplyKind, raw uint32) 
 	// The kind is checked against the granted capabilities here because
 	// one apply_begin serves them all: a plugin granted only advertise
 	// would otherwise open a headend transaction through the same door.
-	if p.strictInputs && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+	if p.strictInputs &&
+		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION &&
+		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID &&
+		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS &&
+		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
 		return fmt.Errorf("context input requires composition output")
 	}
 	switch applyKind {

@@ -12,10 +12,12 @@ import (
 )
 
 const (
-	opaqueNLRILen = 12
-	auxLen        = 8
-	auxSchemaVer  = 1
-	sidArgBits    = 32
+	opaqueNLRILen       = 12
+	auxLen              = 12
+	auxSchemaVer        = 1
+	auxFlagHasPrevArg   = 0x01
+	sidArgBits          = 32
+	maxGroupsPerCommit  = 256
 )
 
 // SessionSpec describes one local customer prefix advertised over the custom
@@ -29,20 +31,23 @@ type SessionSpec struct {
 // Config is the operator JSON payload for the bidirectional custom opaque BGP
 // session controller.
 type Config struct {
-	SchemaVersion   int           `json:"schema_version"`
-	Family          string        `json:"family"`
-	Behavior        uint32        `json:"behavior"`
-	Locator         string        `json:"locator"`
-	Slot            uint32        `json:"slot"`
-	LocalSIDName    string        `json:"local_sid_name"`
-	DecapVRF        string        `json:"decap_vrf"`
-	HeadendVRF      string        `json:"headend_vrf"`
-	HeadendSrc      string        `json:"headend_src"`
-	NextHop         string        `json:"next_hop"`
-	MinVer          uint8         `json:"min_ver"`
-	MaxVer          uint8         `json:"max_ver"`
-	LocalSessions   []SessionSpec `json:"local_sessions"`
-	ReceivePrefixes []string      `json:"receive_prefixes"`
+	SchemaVersion    int           `json:"schema_version"`
+	Family           string        `json:"family"`
+	Behavior         uint32        `json:"behavior"`
+	Locator          string        `json:"locator"`
+	Slot             uint32        `json:"slot"`
+	LocalSIDName     string        `json:"local_sid_name"`
+	DecapVRF         string        `json:"decap_vrf"`
+	HeadendVRF       string        `json:"headend_vrf"`
+	HeadendSrc       string        `json:"headend_src"`
+	NextHop          string        `json:"next_hop"`
+	MinVer           uint8         `json:"min_ver"`
+	MaxVer           uint8         `json:"max_ver"`
+	InitialAgreedVer uint8         `json:"initial_agreed_ver,omitempty"`
+	PrevSessionArg   uint32        `json:"prev_session_arg,omitempty"`
+	InputContext     string        `json:"input_context,omitempty"`
+	LocalSessions    []SessionSpec `json:"local_sessions"`
+	ReceivePrefixes  []string      `json:"receive_prefixes"`
 
 	receive []netip.Prefix
 }
@@ -93,15 +98,18 @@ func DecodeOpaqueSessionNLRI(raw []byte) (OpaqueSessionNLRI, error) {
 	}, nil
 }
 
-// EncodeAux encodes the 8-byte plugin_opaque_session_aux struct shared with the
-// XDP endpoint plugin (network-order __be32 expected_arg, endian-neutral).
-func EncodeAux(minVer, agreedVer uint8, expectedArg uint32) []byte {
+// EncodeAux encodes the 12-byte plugin_opaque_session_aux struct shared with the
+// XDP endpoint plugin (network-order __be32 expected_arg and optional prev_expected_arg).
+func EncodeAux(minVer, agreedVer uint8, expectedArg, prevArg uint32) []byte {
 	out := make([]byte, auxLen)
 	out[0] = auxSchemaVer
 	out[1] = minVer
 	out[2] = agreedVer
-	out[3] = 0
+	if prevArg != 0 {
+		out[3] = auxFlagHasPrevArg
+	}
 	binary.BigEndian.PutUint32(out[4:8], expectedArg)
+	binary.BigEndian.PutUint32(out[8:12], prevArg)
 	return out
 }
 
@@ -134,6 +142,10 @@ func parseConfig(raw []byte) (Config, error) {
 	}
 	if cfg.MinVer == 0 || cfg.MaxVer < cfg.MinVer {
 		return Config{}, fmt.Errorf("opaque-session config: invalid version range [%d, %d]", cfg.MinVer, cfg.MaxVer)
+	}
+	if cfg.InitialAgreedVer != 0 && (cfg.InitialAgreedVer < cfg.MinVer || cfg.InitialAgreedVer > cfg.MaxVer) {
+		return Config{}, fmt.Errorf("opaque-session config: initial_agreed_ver %d outside [%d, %d]",
+			cfg.InitialAgreedVer, cfg.MinVer, cfg.MaxVer)
 	}
 	if err := parseSessionSpecs(&cfg); err != nil {
 		return Config{}, err
@@ -171,16 +183,28 @@ func (c Config) allowsReceive(p netip.Prefix) bool {
 	return false
 }
 
+type evaluatedRoute struct {
+	entry   cplane.HeadendEntry
+	source  uint64
+	agreed  uint8
+	matched bool
+}
+
 // Controller drives bidirectional cooperative negotiation over a custom opaque
 // BGP family paired with a parameterized SRv6 Local SID and XDP endpoint plugin.
 type Controller struct {
-	cfg       Config
-	client    *cplane.Client
-	log       func(cplane.LogLevel, string)
-	view      *cplane.OpaqueRouteView
-	localSID  string
-	agreedVer uint8
-	advDirty  bool
+	cfg           Config
+	client        *cplane.Client
+	log           func(cplane.LogLevel, string)
+	view          *cplane.OpaqueRouteView
+	localSID      string
+	agreedVer     uint8
+	advDirty      bool
+	dirtyPrefixes map[string]struct{}
+	restating     bool
+	inputWait     bool
+	sawPeerRoutes bool
+	redeclareAdv  bool
 }
 
 // NewController validates config, declares the parameterized Local SID, and
@@ -194,12 +218,13 @@ func NewController(raw []byte, client *cplane.Client, log func(cplane.LogLevel, 
 		return nil, err
 	}
 	c := &Controller{
-		cfg:    cfg,
-		client: client,
-		log:    log,
-		view:   cplane.NewOpaqueRouteView(),
+		cfg:           cfg,
+		client:        client,
+		log:           log,
+		view:          cplane.NewOpaqueRouteView(),
+		dirtyPrefixes: make(map[string]struct{}),
 	}
-	if err := c.applyLocalSID(0); err != nil {
+	if err := c.applyLocalSID(cfg.InitialAgreedVer); err != nil {
 		return nil, fmt.Errorf("declare local sid: %w", err)
 	}
 	return c, nil
@@ -219,7 +244,7 @@ func (c *Controller) applyLocalSID(agreedVer uint8) error {
 		Slot:        c.cfg.Slot,
 		DecapVRF:    c.cfg.DecapVRF,
 		ArgumentLen: sidArgBits,
-		AuxRaw:      EncodeAux(c.cfg.MinVer, agreedVer, c.expectedArg()),
+		AuxRaw:      EncodeAux(c.cfg.MinVer, agreedVer, c.expectedArg(), c.cfg.PrevSessionArg),
 	}}
 	if err := c.client.ApplyLocalSIDs(sids); err != nil {
 		return err
@@ -231,23 +256,74 @@ func (c *Controller) applyLocalSID(agreedVer uint8) error {
 // Update processes a batch of host events and reconciles advertisements,
 // cooperative version agreement, Local SID aux state, and headend entries.
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
-	sidUpdated := false
-	for _, ev := range events {
-		if ev.Kind == cplane.EventLocalSID && ev.LocalSID.Name == c.cfg.LocalSIDName {
-			if c.localSID != ev.LocalSID.SID {
-				c.localSID = ev.LocalSID.SID
-				sidUpdated = true
-			}
-		}
-	}
+	sidUpdated, replayEnded := c.trackEvents(events)
 	if sidUpdated {
 		c.advDirty = true
 		c.reconcileAdvertise()
 	}
 	if c.view.Apply(events) && c.view.Replayed() {
-		c.reconcilePeerRoutes()
+		if c.cfg.InputContext != "" {
+			c.reconcileGroups(replayEnded)
+		} else {
+			c.reconcilePeerRoutes()
+		}
 	}
 	return nil
+}
+
+func (c *Controller) trackEvents(events []cplane.Event) (sidUpdated, replayEnded bool) {
+	for _, ev := range events {
+		switch ev.Kind {
+		case cplane.EventLocalSID:
+			if ev.LocalSID.Name == c.cfg.LocalSIDName {
+				if c.localSID != ev.LocalSID.SID || (c.redeclareAdv && ev.LocalSID.SID != "") {
+					c.localSID = ev.LocalSID.SID
+					c.redeclareAdv = false
+					sidUpdated = true
+				}
+			}
+		case cplane.EventStartOfReplay:
+			if ev.ReplaySource == cplane.BGPSource {
+				c.restating = true
+				c.inputWait = false
+				c.redeclareAdv = true
+				clear(c.dirtyPrefixes)
+			}
+		case cplane.EventEndOfReplay:
+			if ev.ReplaySource == cplane.BGPSource {
+				c.inputWait = false
+				c.redeclareAdv = true
+				replayEnded = true
+			}
+		case cplane.EventRoute:
+			if ev.Route.Family == c.cfg.Family {
+				c.sawPeerRoutes = true
+			}
+			c.recordDirtyRoute(ev.Route)
+		}
+	}
+	return sidUpdated, replayEnded
+}
+
+func (c *Controller) recordDirtyRoute(r cplane.Route) {
+	if c.cfg.InputContext == "" || r.Family != c.cfg.Family {
+		return
+	}
+	if nlri, err := DecodeOpaqueSessionNLRI(r.OpaqueNLRI); err == nil {
+		c.dirtyPrefixes[nlri.Prefix.String()] = struct{}{}
+		return
+	}
+	if p, ok := decodePrefixKey(r.OpaqueRouteKey); ok {
+		c.dirtyPrefixes[p.String()] = struct{}{}
+	}
+}
+
+func decodePrefixKey(key []byte) (netip.Prefix, bool) {
+	if len(key) < 5 || key[4] > 32 {
+		return netip.Prefix{}, false
+	}
+	addr := netip.AddrFrom4([4]byte{key[0], key[1], key[2], key[3]})
+	return netip.PrefixFrom(addr, int(key[4])).Masked(), true
 }
 
 // Tick retries advertisement when an earlier ApplyAdvertise failed transiently.
@@ -294,71 +370,198 @@ func (c *Controller) reconcileAdvertise() {
 }
 
 func (c *Controller) reconcilePeerRoutes() {
-	byPrefix := make(map[string]cplane.HeadendEntry)
-	var bestAgreed uint8
-	for _, r := range c.view.Routes() {
-		entry, agreed, ok := c.evaluatePeerRoute(r)
-		if !ok {
-			continue
-		}
-		byPrefix[entry.TriggerPrefix] = entry
-		if agreed > bestAgreed {
-			bestAgreed = agreed
-		}
-	}
-	if bestAgreed != c.agreedVer {
-		if err := c.applyLocalSID(bestAgreed); err != nil {
-			c.log(cplane.LogWarn, "opaque-session update aux: "+err.Error())
-		} else {
-			c.log(cplane.LogInfo, fmt.Sprintf("opaque-session agreed_ver=%d entries=%d", bestAgreed, len(byPrefix)))
-		}
+	byPrefix, bestAgreed := c.collectEvaluated()
+	if c.shouldSyncAgreedVer() {
+		c.syncAgreedVer(bestAgreed, len(byPrefix), false)
 	}
 	c.applyHeadends(byPrefix)
 }
 
-func (c *Controller) evaluatePeerRoute(r cplane.Route) (cplane.HeadendEntry, uint8, bool) {
+func (c *Controller) reconcileGroups(replayEnded bool) {
+	if c.inputWait && !replayEnded {
+		return
+	}
+	byPrefix, bestAgreed := c.collectEvaluated()
+	if c.shouldSyncAgreedVer() {
+		c.syncAgreedVer(bestAgreed, len(byPrefix), replayEnded)
+	} else if replayEnded {
+		// On recovery replay after input loss, re-declare the Local SID even
+		// when keeping InitialAgreedVer before peer routes arrive.
+		c.syncAgreedVer(c.agreedVer, len(byPrefix), true)
+	}
+	if replayEnded || c.restating {
+		c.restating = false
+		clear(c.dirtyPrefixes)
+		c.commitGroups(c.allGroups(byPrefix), true)
+		return
+	}
+	if len(c.dirtyPrefixes) == 0 {
+		return
+	}
+	groups := c.dirtyGroups(byPrefix)
+	clear(c.dirtyPrefixes)
+	c.commitGroups(groups, false)
+}
+
+func (c *Controller) shouldSyncAgreedVer() bool {
+	return c.sawPeerRoutes || len(c.view.Routes()) > 0 || c.cfg.InitialAgreedVer == 0
+}
+
+func (c *Controller) collectEvaluated() (map[string]evaluatedRoute, uint8) {
+	byPrefix := make(map[string]evaluatedRoute)
+	var bestAgreed uint8
+	for _, r := range c.view.Routes() {
+		ev := c.evaluatePeerRoute(r)
+		if !ev.matched {
+			continue
+		}
+		byPrefix[ev.entry.TriggerPrefix] = ev
+		if ev.agreed > bestAgreed {
+			bestAgreed = ev.agreed
+		}
+	}
+	return byPrefix, bestAgreed
+}
+
+func (c *Controller) syncAgreedVer(bestAgreed uint8, entryCount int, force bool) {
+	if !force && bestAgreed == c.agreedVer {
+		return
+	}
+	changed := bestAgreed != c.agreedVer
+	if err := c.applyLocalSID(bestAgreed); err != nil {
+		c.log(cplane.LogWarn, "opaque-session update aux: "+err.Error())
+		return
+	}
+	if changed {
+		c.log(cplane.LogInfo, fmt.Sprintf("opaque-session agreed_ver=%d entries=%d", bestAgreed, entryCount))
+	}
+}
+
+func (c *Controller) allGroups(byPrefix map[string]evaluatedRoute) []cplane.GroupReplace {
+	keys := sortedKeys(byPrefix)
+	groups := make([]cplane.GroupReplace, 0, len(keys))
+	for _, k := range keys {
+		ev := byPrefix[k]
+		groups = append(groups, c.buildGroup(k, ev, true))
+	}
+	return groups
+}
+
+func (c *Controller) dirtyGroups(byPrefix map[string]evaluatedRoute) []cplane.GroupReplace {
+	keys := make([]string, 0, len(c.dirtyPrefixes))
+	for k := range c.dirtyPrefixes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	groups := make([]cplane.GroupReplace, 0, len(keys))
+	for _, k := range keys {
+		ev, ok := byPrefix[k]
+		groups = append(groups, c.buildGroup(k, ev, ok))
+	}
+	return groups
+}
+
+func (c *Controller) buildGroup(prefix string, ev evaluatedRoute, present bool) cplane.GroupReplace {
+	g := cplane.GroupReplace{Key: prefix, Context: c.cfg.InputContext}
+	if !present {
+		return g
+	}
+	if ev.source != 0 {
+		g.Sources = []uint64{ev.source}
+	}
+	g.Headends = []cplane.HeadendEntry{ev.entry}
+	return g
+}
+
+func (c *Controller) commitGroups(groups []cplane.GroupReplace, complete bool) {
+	if len(groups) == 0 {
+		if complete {
+			c.applyGroupBatch(nil, true)
+		}
+		return
+	}
+	for len(groups) > 0 {
+		n := min(len(groups), maxGroupsPerCommit)
+		batch := groups[:n]
+		groups = groups[n:]
+		last := len(groups) == 0
+		if !c.applyGroupBatch(batch, complete && last) {
+			return
+		}
+	}
+}
+
+func (c *Controller) applyGroupBatch(batch []cplane.GroupReplace, complete bool) bool {
+	apply := c.client.ApplyGroups
+	if complete {
+		apply = c.client.CompleteGroups
+	}
+	err := apply(batch)
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, cplane.ErrBeginRefused) {
+		c.inputWait = true
+		c.log(cplane.LogInfo, "opaque-session input not ready; waiting for replay")
+		return false
+	}
+	c.log(cplane.LogWarn, "opaque-session groups: "+err.Error())
+	return false
+}
+
+func (c *Controller) evaluatePeerRoute(r cplane.Route) evaluatedRoute {
 	if r.Family != c.cfg.Family {
-		return cplane.HeadendEntry{}, 0, false
+		return evaluatedRoute{}
 	}
 	if c.cfg.Behavior != 0 && r.EndpointBehavior != c.cfg.Behavior {
-		return cplane.HeadendEntry{}, 0, false
+		return evaluatedRoute{}
 	}
 	nlri, err := DecodeOpaqueSessionNLRI(r.OpaqueNLRI)
 	if err != nil || !c.cfg.allowsReceive(nlri.Prefix) {
-		return cplane.HeadendEntry{}, 0, false
+		return evaluatedRoute{}
 	}
 	agreed, ok := NegotiateVersion(c.cfg.MinVer, c.cfg.MaxVer, nlri.MinVer, nlri.MaxVer)
 	if !ok {
-		return cplane.HeadendEntry{}, 0, false
+		return evaluatedRoute{}
 	}
 	sidAddr, err := netip.ParseAddr(r.SRv6SID)
 	if err != nil || !sidAddr.Is6() {
-		return cplane.HeadendEntry{}, 0, false
+		return evaluatedRoute{}
 	}
 	targetSID, err := cplane.WithSIDArgument(sidAddr, r.SIDStructure, sidArgBits, uint64(nlri.SessionArg))
 	if err != nil {
 		c.log(cplane.LogWarn, "opaque-session WithSIDArgument: "+err.Error())
-		return cplane.HeadendEntry{}, 0, false
+		return evaluatedRoute{}
 	}
-	return cplane.HeadendEntry{
-		TriggerPrefix: nlri.Prefix.String(),
-		Segments:      []string{targetSID.String()},
-		SrcAddr:       c.cfg.HeadendSrc,
-		VRF:           c.cfg.HeadendVRF,
-	}, agreed, true
+	return evaluatedRoute{
+		entry: cplane.HeadendEntry{
+			TriggerPrefix: nlri.Prefix.String(),
+			Segments:      []string{targetSID.String()},
+			SrcAddr:       c.cfg.HeadendSrc,
+			VRF:           c.cfg.HeadendVRF,
+		},
+		source:  r.SourceHandle,
+		agreed:  agreed,
+		matched: true,
+	}
 }
 
-func (c *Controller) applyHeadends(byPrefix map[string]cplane.HeadendEntry) {
-	keys := make([]string, 0, len(byPrefix))
-	for k := range byPrefix {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+func (c *Controller) applyHeadends(byPrefix map[string]evaluatedRoute) {
+	keys := sortedKeys(byPrefix)
 	entries := make([]cplane.HeadendEntry, 0, len(keys))
 	for _, k := range keys {
-		entries = append(entries, byPrefix[k])
+		entries = append(entries, byPrefix[k].entry)
 	}
 	if err := c.client.ApplyHeadendV4(entries); err != nil {
 		c.log(cplane.LogWarn, "opaque-session headend_v4: "+err.Error())
 	}
+}
+
+func sortedKeys(m map[string]evaluatedRoute) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
