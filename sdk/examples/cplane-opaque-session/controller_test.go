@@ -208,8 +208,177 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 		t.Fatalf("advertise commits after revocation = %d, want 2", host.commits[cplane.Kind(3)])
 	}
 
-	aux := EncodeAux(1, 2, 0x00001001)
-	if len(aux) != auxLen || aux[0] != 1 || aux[1] != 1 || aux[2] != 2 || binary.BigEndian.Uint32(aux[4:8]) != 0x00001001 {
-		t.Fatalf("unexpected EncodeAux bytes: %x", aux)
+	aux := EncodeAux(1, 2, 0x00001001, 0)
+	if len(aux) != auxLen || aux[0] != 1 || aux[1] != 1 || aux[2] != 2 || aux[3] != 0 ||
+		binary.BigEndian.Uint32(aux[4:8]) != 0x00001001 || binary.BigEndian.Uint32(aux[8:12]) != 0 {
+		t.Fatalf("unexpected EncodeAux bytes without prev: %x", aux)
+	}
+	auxPrev := EncodeAux(1, 2, 0x00002002, 0x00001001)
+	if len(auxPrev) != auxLen || auxPrev[3] != auxFlagHasPrevArg ||
+		binary.BigEndian.Uint32(auxPrev[4:8]) != 0x00002002 || binary.BigEndian.Uint32(auxPrev[8:12]) != 0x00001001 {
+		t.Fatalf("unexpected EncodeAux bytes with prev: %x", auxPrev)
+	}
+}
+
+func TestController_GroupsModeIncrementalAndGracefulStartup(t *testing.T) {
+	host := newFakeHost()
+	client := &cplane.Client{Host: host}
+	cfgJSON := []byte(`{
+		"schema_version": 1,
+		"family": "slice_session",
+		"behavior": 32770,
+		"locator": "LOC1",
+		"slot": 32,
+		"decap_vrf": "vrf-cust",
+		"headend_vrf": "vrf-cust",
+		"headend_src": "fd00:100::",
+		"next_hop": "2001:db8:ff::1",
+		"min_ver": 1,
+		"max_ver": 2,
+		"initial_agreed_ver": 2,
+		"prev_session_arg": 4097,
+		"input_context": "peer-sessions",
+		"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 8194}],
+		"receive_prefixes": ["10.2.0.0/24"]
+	}`)
+	ctrl, err := NewController(cfgJSON, client, nil)
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	if ctrl.agreedVer != 2 {
+		t.Fatalf("initial agreedVer = %d, want 2", ctrl.agreedVer)
+	}
+
+	// Empty startup replay keeps InitialAgreedVer intact and commits CompleteGroups.
+	ctrl.Update([]cplane.Event{
+		{Kind: cplane.EventStartOfReplay, ReplaySource: cplane.BGPSource},
+		{Kind: cplane.EventEndOfReplay, ReplaySource: cplane.BGPSource},
+	})
+	if ctrl.agreedVer != 2 {
+		t.Fatalf("agreedVer after empty replay = %d, want 2", ctrl.agreedVer)
+	}
+	if host.commits[cplane.Groups] != 1 {
+		t.Fatalf("group commits after replay = %d, want 1", host.commits[cplane.Groups])
+	}
+	if host.commits[cplane.HeadendV4] != 0 {
+		t.Fatalf("full-set headend_v4 commits = %d, want 0", host.commits[cplane.HeadendV4])
+	}
+
+	// Incremental peer route add -> commits via ApplyGroups.
+	peerNLRI, _ := EncodeOpaqueSessionNLRI(OpaqueSessionNLRI{
+		Prefix:     netip.MustParsePrefix("10.2.0.0/24"),
+		MinVer:     1,
+		MaxVer:     2,
+		SessionArg: 0x00002002,
+	})
+	ctrl.Update([]cplane.Event{{
+		Kind: cplane.EventRoute,
+		Route: cplane.Route{
+			Family:           "slice_session",
+			SourceHandle:     7,
+			OpaqueNLRI:       peerNLRI,
+			OpaqueRouteKey:   []byte{10, 2, 0, 0, 24},
+			SRv6SID:          "fd00:200:0:10::",
+			EndpointBehavior: 32770,
+			SIDStructure: cplane.SIDStructure{
+				LocatorBlockLen: 32,
+				LocatorNodeLen:  16,
+				FunctionLen:     16,
+				ArgumentLen:     32,
+			},
+		},
+	}})
+	if host.commits[cplane.Groups] != 2 {
+		t.Fatalf("group commits after add = %d, want 2", host.commits[cplane.Groups])
+	}
+
+	// Incompatible version -> fail-closed (agreedVer=0) and removes group.
+	badNLRI, _ := EncodeOpaqueSessionNLRI(OpaqueSessionNLRI{
+		Prefix:     netip.MustParsePrefix("10.2.0.0/24"),
+		MinVer:     3,
+		MaxVer:     3,
+		SessionArg: 0x00002002,
+	})
+	ctrl.Update([]cplane.Event{{
+		Kind: cplane.EventRoute,
+		Route: cplane.Route{
+			Family:           "slice_session",
+			SourceHandle:     7,
+			OpaqueNLRI:       badNLRI,
+			OpaqueRouteKey:   []byte{10, 2, 0, 0, 24},
+			SRv6SID:          "fd00:200:0:10::",
+			EndpointBehavior: 32770,
+			SIDStructure: cplane.SIDStructure{
+				LocatorBlockLen: 32,
+				LocatorNodeLen:  16,
+				FunctionLen:     16,
+				ArgumentLen:     32,
+			},
+		},
+	}})
+	if ctrl.agreedVer != 0 {
+		t.Fatalf("agreedVer after mismatch = %d, want 0", ctrl.agreedVer)
+	}
+	if host.commits[cplane.Groups] != 3 {
+		t.Fatalf("group commits after mismatch = %d, want 3", host.commits[cplane.Groups])
+	}
+
+	// Incremental withdraw directly from a compatible session -> fail-closed (agreedVer=0).
+	ctrl.Update([]cplane.Event{{
+		Kind: cplane.EventRoute,
+		Route: cplane.Route{
+			Family:           "slice_session",
+			SourceHandle:     7,
+			OpaqueNLRI:       peerNLRI,
+			OpaqueRouteKey:   []byte{10, 2, 0, 0, 24},
+			SRv6SID:          "fd00:200:0:10::",
+			EndpointBehavior: 32770,
+			SIDStructure: cplane.SIDStructure{
+				LocatorBlockLen: 32,
+				LocatorNodeLen:  16,
+				FunctionLen:     16,
+				ArgumentLen:     32,
+			},
+		},
+	}})
+	if ctrl.agreedVer != 2 {
+		t.Fatalf("agreedVer after re-add = %d, want 2", ctrl.agreedVer)
+	}
+	ctrl.Update([]cplane.Event{{
+		Kind: cplane.EventRoute,
+		Route: cplane.Route{
+			Family:         "slice_session",
+			Withdraw:       true,
+			OpaqueRouteKey: []byte{10, 2, 0, 0, 24},
+		},
+	}})
+	if ctrl.agreedVer != 0 {
+		t.Fatalf("agreedVer after direct withdraw = %d, want 0 (fail-closed)", ctrl.agreedVer)
+	}
+	if host.commits[cplane.Groups] != 5 {
+		t.Fatalf("group commits after direct withdraw = %d, want 5", host.commits[cplane.Groups])
+	}
+
+	// Recovery replay re-declares Local SID even when agreedVer is unchanged, and
+	// re-emits advertisements when the same SID is allocated again.
+	sidBefore := host.commits[cplane.LocalSIDs]
+	ctrl.Update([]cplane.Event{
+		{Kind: cplane.EventStartOfReplay, ReplaySource: cplane.BGPSource},
+		{Kind: cplane.EventEndOfReplay, ReplaySource: cplane.BGPSource},
+	})
+	if host.commits[cplane.LocalSIDs] != sidBefore+1 {
+		t.Fatalf("local SID commits after recovery replay = %d, want %d", host.commits[cplane.LocalSIDs], sidBefore+1)
+	}
+	ctrl.localSID = "fd00:100:0:10::"
+	advBefore := host.commits[cplane.Advertise]
+	ctrl.Update([]cplane.Event{{
+		Kind: cplane.EventLocalSID,
+		LocalSID: cplane.LocalSIDAllocated{
+			Name: "opaque-session",
+			SID:  "fd00:100:0:10::",
+		},
+	}})
+	if host.commits[cplane.Advertise] != advBefore+1 {
+		t.Fatalf("advertise commits after same-SID recovery = %d, want %d", host.commits[cplane.Advertise], advBefore+1)
 	}
 }

@@ -12,14 +12,17 @@
 #include <vinbero/types.h>
 #include <vinbero/maps.h>
 
+#define OPAQUE_SESSION_AUX_FLAG_HAS_PREV_ARG 0x01
+
 struct plugin_opaque_session_aux {
     __u8 schema_version;
     __u8 min_ver;
     __u8 agreed_ver;
-    __u8 _reserved;
+    __u8 flags;
     __be32 expected_arg;
+    __be32 prev_expected_arg;
 };
-_Static_assert(sizeof(struct plugin_opaque_session_aux) == 8,
+_Static_assert(sizeof(struct plugin_opaque_session_aux) == 12,
                "aux must match the Go encoder");
 _Static_assert(sizeof(struct plugin_opaque_session_aux) <=
                sizeof(((struct sid_aux_entry *)0)->plugin_raw), "aux too large");
@@ -53,7 +56,13 @@ arg_allowed(struct xdp_md *ctx,
     if ((void *)(ip6h + 1) > data_end || ip6h->version != 6)
         return 0;
 
-    return ip6h->daddr.in6_u.u6_addr32[2] == cfg->expected_arg;
+    __be32 got = ip6h->daddr.in6_u.u6_addr32[2];
+    if (got == cfg->expected_arg)
+        return 1;
+    if ((cfg->flags & OPAQUE_SESSION_AUX_FLAG_HAS_PREV_ARG) &&
+        got == cfg->prev_expected_arg)
+        return 1;
+    return 0;
 }
 
 VINBERO_PLUGIN(plugin_opaque_session)
@@ -64,7 +73,8 @@ VINBERO_PLUGIN(plugin_opaque_session)
 
     const struct plugin_opaque_session_aux *cfg =
         VINBERO_PLUGIN_AUX_CAST(struct plugin_opaque_session_aux, aux);
-    if (cfg->schema_version != 1 || cfg->_reserved != 0)
+    if (cfg->schema_version != 1 ||
+        (cfg->flags & ~OPAQUE_SESSION_AUX_FLAG_HAS_PREV_ARG) != 0)
         goto denied;
     if (cfg->agreed_ver == 0 || cfg->agreed_ver < cfg->min_ver)
         goto denied;
