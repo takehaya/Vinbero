@@ -1069,9 +1069,13 @@ func restartWaits(peers []bgp.PeerConfig, lg *zap.Logger) []apply.RestartPeer {
 				zap.String("neighbor", p.Neighbor), zap.Error(err))
 			continue
 		}
+		grFams := apply.GracefulRestartFamilies
+		if p.GracefulRestart != nil && len(p.GracefulRestart.Families) > 0 {
+			grFams = p.GracefulRestart.Families
+		}
 		var fams []bgp.Family
 		for _, f := range p.Families {
-			if slices.Contains(apply.GracefulRestartFamilies, f) {
+			if slices.Contains(grFams, f) {
 				fams = append(fams, f)
 			}
 		}
@@ -1266,16 +1270,31 @@ func registerConfigOpaqueFamilies(in []config.BGPOpaqueFamilyConfig) error {
 	return nil
 }
 
+// gracefulRestartFamilies returns the built-in graceful restart families plus
+// any configured opaque BGP families, so custom opaque families negotiate
+// MpGracefulRestart and wait for End-of-RIB across daemon restarts.
+func gracefulRestartFamilies(cfg *config.Config) []bgp.Family {
+	out := slices.Clone(apply.GracefulRestartFamilies)
+	for _, spec := range cfg.BGP.Global.OpaqueFamilies {
+		fam := bgp.Family(spec.Name)
+		if fam != "" && !slices.Contains(out, fam) {
+			out = append(out, fam)
+		}
+	}
+	return out
+}
+
 // bgpPeerConfigs reads the neighbors of the config. Under graceful restart
-// each negotiates it for apply.GracefulRestartFamilies, and restarted sets
-// the Restart State and Forwarding State bits: the pinned maps an earlier run
-// left were found, so the forwarding state survived.
+// each negotiates it for apply.GracefulRestartFamilies and any configured
+// opaque families, and restarted sets the Restart State and Forwarding State
+// bits: the pinned maps an earlier run left were found, so the forwarding
+// state survived.
 func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error) {
 	var gr *bgp.GracefulRestart
 	if g := cfg.Setting.GracefulRestart; g.Enabled {
 		gr = &bgp.GracefulRestart{
 			RestartTimeSec: g.RestartTimeSec,
-			Families:       apply.GracefulRestartFamilies,
+			Families:       gracefulRestartFamilies(cfg),
 			Restarting:     restarted,
 		}
 	}
