@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "family": "slice_session",
+  "behavior": 32770,
+  "locator": "LOC1",
+  "slot": 32,
+  "local_sid_name": "opaque-session",
+  "decap_vrf": "vrf-cust",
+  "headend_vrf": "vrf-cust",
+  "headend_src": "fd00:100::",
+  "next_hop": "2001:db8:ff::1",
+  "min_ver": 1,
+  "max_ver": 2,
+  "local_sessions": [
+    {
+      "prefix": "10.1.0.0/24",
+      "session_arg": 4097
+    }
+  ],
+  "receive_prefixes": [
+    "10.2.0.0/24"
+  ]
+}

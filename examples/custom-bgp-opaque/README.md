@@ -1,0 +1,26 @@
+# Bidirectional Custom BGP Opaque-Family and Parameterized SID Example
+
+Two Vinbero PEs (`PE1` and `PE2`) exchange a custom MP-BGP `(AFI=1, SAFI=220)` opaque family (`slice_session`) using the same WASM control-plane plugin ([cplane-opaque-session](../../sdk/examples/cplane-opaque-session)) and validate the negotiated 32-bit SRv6 SID argument (`LOC:FUNC:ARG::`) in XDP ([plugin-opaque-session](../../sdk/examples/plugin-opaque-session)) before decapsulating into `vrf-cust`.
+
+```text
+host1 (10.1.0.10) --- PE1 ===(MP-BGP AFI=1, SAFI=220)=== PE2 --- host2 (10.2.0.10)
+                     WASM + XDP slot 32                 WASM + XDP slot 32
+                     LOC1:FUNC:ARG::                    LOC2:FUNC:ARG::
+```
+
+## What it demonstrates
+
+1. **Bidirectional cooperative negotiation over a custom BGP family (L4 + L1)**: Each PE advertises its local prefix, supported policy version range `[min_ver, max_ver]`, and 32-bit `session_arg` in a fixed 12-byte opaque NLRI (5-byte prefix primary key). Both peers independently compute `agreed_ver = min(local.max_ver, peer.max_ver)` in one BGP exchange with zero oscillation.
+2. **Data-plane enforcement**: Each PE embeds the peer's `session_arg` into the peer's parameterized `/64` SID (`cplane.WithSIDArgument`) and programs its own Local SID `AuxRaw` with `{agreed_ver, expected_arg}`. The XDP endpoint plugin checks the outer IPv6 destination argument before tail-calling `End.DT4`.
+3. **Live renegotiation and fail-closed mismatch**: Updating `session_arg` live updates the remote headend and local XDP `AuxRaw`; advertising an incompatible version range withdraws headends on both sides and blocks traffic until restored.
+
+## Build and run
+
+```sh
+make build cplane-opaque-session
+make -C sdk/examples/plugin-opaque-session BPF_CLANG=clang-18
+cd examples/custom-bgp-opaque
+sudo ./setup.sh
+sudo ./test.sh
+sudo ./teardown.sh
+```
