@@ -12,6 +12,7 @@ import (
 // the plugin's worker, which may be inside a long call.
 type sweeper struct {
 	kick      chan struct{}
+	fence     chan chan struct{}
 	stop      chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
@@ -20,7 +21,12 @@ type sweeper struct {
 // startSweeper runs sweep whenever woken and again after the wait it
 // returns (zero: until woken).
 func startSweeper(sweep func() time.Duration) *sweeper {
-	s := &sweeper{kick: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+	s := &sweeper{
+		kick:  make(chan struct{}, 1),
+		fence: make(chan chan struct{}),
+		stop:  make(chan struct{}),
+		done:  make(chan struct{}),
+	}
 	go s.run(sweep)
 	return s
 }
@@ -34,12 +40,32 @@ func (s *sweeper) run(sweep func() time.Duration) {
 		select {
 		case <-s.stop:
 			return
+		case done := <-s.fence:
+			close(done)
+			continue
 		case <-s.kick:
 		case <-timer.C:
 		}
 		timer.Stop()
 		if next := sweep(); next > 0 {
 			timer.Reset(next)
+		}
+	}
+}
+
+// waitIdle blocks until any queued wake and in-flight sweep have finished
+// and the sweeper is parked at its select loop.
+func (s *sweeper) waitIdle() {
+	for {
+		done := make(chan struct{})
+		select {
+		case s.fence <- done:
+			<-done
+		case <-s.done:
+			return
+		}
+		if len(s.kick) == 0 {
+			return
 		}
 	}
 }

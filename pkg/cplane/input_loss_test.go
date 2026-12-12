@@ -583,8 +583,9 @@ func TestFailedStrictCleanupIsRetriedByTheSweeper(t *testing.T) {
 func TestHoldDropIsTheLiveDrop(t *testing.T) {
 	check := func(t *testing.T, loss v1.CplaneInputLoss, ops *fakeHeadendOps, p *plugin, changed bgp.RouteEvent) {
 		t.Helper()
-		if _, fault, pending := p.ops.InputState(); fault == "" || !pending {
-			t.Fatalf("the input after a hold drop: fault %q, pending %v", fault, pending)
+		ready, fault, _ := p.ops.InputState()
+		if ready || fault == "" {
+			t.Fatalf("the input after a hold drop: ready %v, fault %q", ready, fault)
 		}
 		h := sourceOf(t, changed)
 		if loss == v1.CplaneInputLoss_CPLANE_INPUT_LOSS_STRICT {
@@ -1126,6 +1127,10 @@ func lateDropAfterReplacement(t *testing.T) (m *Manager, src *fakeSource, ops *f
 	if err := m.Register(context.Background(), p.reg); err != nil {
 		t.Fatal(err)
 	}
+	b := current(m)
+	m.mu.Lock()
+	b.snapshotRetryAt = time.Now().Add(time.Hour)
+	m.mu.Unlock()
 	if !installed(ops, "10.1.9.0/24") {
 		t.Fatalf("the clean handoff did not keep the group: %v", v4(ops))
 	}
@@ -1151,6 +1156,7 @@ func TestLateDropFollowsASecondReplacement(t *testing.T) {
 		mu     sync.Mutex
 		marked []*plugin
 	)
+	m.mu.Lock()
 	m.beforeLateLoss = func(current *plugin) {
 		mu.Lock()
 		marked = append(marked, current)
@@ -1160,12 +1166,10 @@ func TestLateDropFollowsASecondReplacement(t *testing.T) {
 			<-hold
 		})
 	}
+	m.mu.Unlock()
 	deliver()
 	waitEntered(t, read)
 	b := current(m)
-	m.mu.Lock()
-	b.snapshotRetryAt = time.Now().Add(time.Hour)
-	m.mu.Unlock()
 	waitFor(t, "B's worker to catch up", b.worker.caughtUp)
 	if err := m.Register(context.Background(), b.reg); err != nil {
 		t.Fatal(err)

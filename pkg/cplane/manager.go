@@ -1814,25 +1814,28 @@ func (m *Manager) snapshot(p *plugin) {
 		return
 	}
 	p.snapshotting = true
-	delay := time.Until(p.snapshotRetryAt)
-	m.mu.Unlock()
-	if delay > 0 {
+	for {
+		if m.plugins[p.name] != p || p.isDead() {
+			p.snapshotting = false
+			m.mu.Unlock()
+			return
+		}
+		delay := time.Until(p.snapshotRetryAt)
+		if delay <= 0 {
+			break
+		}
+		m.mu.Unlock()
 		timer := time.NewTimer(delay)
-		defer timer.Stop()
 		select {
 		case <-timer.C:
 		case <-p.worker.stop:
+			timer.Stop()
 			m.mu.Lock()
 			p.snapshotting = false
 			m.mu.Unlock()
 			return
 		}
-	}
-	m.mu.Lock()
-	if m.plugins[p.name] != p || p.isDead() {
-		p.snapshotting = false
-		m.mu.Unlock()
-		return
+		m.mu.Lock()
 	}
 	inst := p.inst
 	m.mu.Unlock()
@@ -2233,12 +2236,13 @@ func (m *Manager) replacedUnhandled(p *plugin) {
 	}
 	m.mu.Lock()
 	current := m.plugins[p.name]
+	hook := m.beforeLateLoss
 	m.mu.Unlock()
 	if current == nil || current == p || current.reg.Input == nil || current.isDead() {
 		return
 	}
-	if m.beforeLateLoss != nil {
-		m.beforeLateLoss(current)
+	if hook != nil {
+		hook(current)
 	}
 	current.ops.noteStrictInputLoss()
 	if m.replaced(current) {

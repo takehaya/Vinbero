@@ -362,12 +362,14 @@ func TestSourcesTrapRemovesBeforeRestart(t *testing.T) {
 func TestSourcesTrapWaitsForTheSweeperRemoval(t *testing.T) {
 	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
 	twoRoutes(t, m, src, ops, p)
+	setStale(p, time.Minute)
 	tr := p.input.sources
 	w := EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24"))
 	key, _ := inputSDKRoute(w).BGPKey()
 	seq := m.seq.Add(1)
 	tr.see(w, seq)
 	tr.hand(key, seq, nil, routeContextKey(w), routeDigest(w))
+	p.input.sweeper.waitIdle()
 
 	p.ops.applyMu.Lock()
 	held := true
