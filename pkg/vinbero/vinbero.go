@@ -63,41 +63,19 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		// the earlier programs forwarding with nobody updating their maps.
 		(&Vinbero{linkPinDir: linkPinDir, logger: logger}).detachLeftoverLinksLocked()
 	}
-	if l2 := &cfg.Setting.L2; l2.ConfiguresXDP() {
-		if err := checkBumXDPKernel(kernelRealtimePath); err != nil {
-			return nil, err
-		}
-		// Only generic XDP copies a broadcast as skb clones; native XDP
-		// copies every frame (xdpf_clone).
-		if cfg.InternalConfig.BpfOptions.DeviceMode == "generic" {
-			if reason := bumXDPUnavailable(probeGenericBroadcastCopies); reason != "" {
-				l2.DisableXDP(reason)
-				logger.Warn("xdp BUM replication unavailable on this kernel: bridge domains configured with "+
-					"bum_mode xdp replicate BUM in tc instead (counted as BUM_XDP_FALLBACK)",
-					zap.String("reason", reason))
-			}
-		}
+	if err := configureStartupBumXDP(cfg, logger); err != nil {
+		return nil, err
 	}
-
 	if err := resolveFibLookupTBID(&cfg.InternalConfig.BpfOptions, bpf.ProbeFibLookupTBID, logger); err != nil {
 		return nil, err
 	}
 	if err := resolveFibLookupGlobal(&cfg.InternalConfig.BpfOptions, logger); err != nil {
 		return nil, err
 	}
-
-	// The devices are resolved before anything is loaded: an error return
-	// after setupBumXDP would leave its flood devmaps' reference cycle
-	// behind (bpf.ReleaseBumFlood).
-	var devices []net.Interface
-	for _, deviceName := range cfg.InternalConfig.Devices {
-		iface, err := net.InterfaceByName(deviceName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get interface %s: %w", deviceName, err)
-		}
-		devices = append(devices, *iface)
+	devices, err := resolveStartupDevices(cfg.InternalConfig.Devices)
+	if err != nil {
+		return nil, err
 	}
-
 	if err := migrateStartupPins(cfg, logger); err != nil {
 		return nil, err
 	}
@@ -106,56 +84,21 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fail to bpf load: %w", err)
 	}
-
-	// Create map operations and recover aux index state from existing entries
-	mapOps := bpf.NewMapOperations(obj)
-	// An allocator started without the owners of the pinned entries' aux
-	// indices would hand those indices out again, so the start stops here.
-	if err := mapOps.RecoverAuxIndices(); err != nil {
-		_ = obj.Close()
-		if errors.Is(err, bpf.ErrAuxOwnersMissing) {
-			return nil, fmt.Errorf("pinned maps in %s are not usable by this build: "+
-				"stop vinberod, remove the pin directory and apply the configuration again: %w",
-				cfg.Setting.PinMaps.Path, err)
-		}
-		return nil, fmt.Errorf("recover the aux index owners: %w", err)
-	}
-	if err := openSidIdentities(cfg, mapOps, logger); err != nil {
+	mapOps, bumSync, err := recoverPinnedCollectionState(cfg, obj, logger)
+	if err != nil {
 		_ = obj.Close()
 		return nil, err
 	}
-	// A stop or a failure between allocating a SID's aux index and switching
-	// to it (or releasing the one it replaced) leaves an index nothing uses.
-	if n, err := mapOps.CollectUnreferencedBuiltinAux(); err != nil {
-		logger.Warn("collecting unreferenced SID aux indices", zap.Error(err))
-	} else if n > 0 {
-		logger.Info("freed SID aux indices no entry refers to", zap.Int("aux_indices", n))
-	}
-	if err := mapOps.RecoverBdFloodSlots(); err != nil {
-		_ = mapOps.CloseSidIdentities()
-		_ = obj.Close()
-		return nil, fmt.Errorf("recover the flood slots of the bridge domains: %w", err)
-	}
-
-	var bumSync *bpf.BumDevmapSync
-	if l2 := &cfg.Setting.L2; l2.ConfiguresXDP() {
-		native := cfg.InternalConfig.BpfOptions.DeviceMode == "driver"
-		if bumSync, err = setupBumXDP(obj, mapOps, l2, native, logger); err != nil {
-			_ = mapOps.CloseSidIdentities()
-			_ = obj.Close()
-			return nil, err
-		}
-	}
 
 	v := &Vinbero{
-		cfg:     cfg,
-		obj:     obj,
-		mapOps:  mapOps,
-		devices: devices,
-		bumSync: bumSync,
-		logger:  logger,
+		cfg:        cfg,
+		obj:        obj,
+		mapOps:     mapOps,
+		devices:    devices,
+		bumSync:    bumSync,
+		linkPinDir: linkPinDir,
+		logger:     logger,
 	}
-	v.linkPinDir = linkPinDir
 	gr := cfg.Setting.GracefulRestart.Enabled
 	if gr {
 		v.dropUnusedGenerations()
@@ -172,6 +115,82 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 	}
 	v.startBumFlood(pinned)
 	return v, nil
+}
+
+func configureStartupBumXDP(cfg *config.Config, logger *zap.Logger) error {
+	l2 := &cfg.Setting.L2
+	if !l2.ConfiguresXDP() {
+		return nil
+	}
+	if err := checkBumXDPKernel(kernelRealtimePath); err != nil {
+		return err
+	}
+	// Only generic XDP copies a broadcast as skb clones; native XDP
+	// copies every frame (xdpf_clone).
+	if cfg.InternalConfig.BpfOptions.DeviceMode != "generic" {
+		return nil
+	}
+	if reason := bumXDPUnavailable(probeGenericBroadcastCopies); reason != "" {
+		l2.DisableXDP(reason)
+		logger.Warn("xdp BUM replication unavailable on this kernel: bridge domains configured with "+
+			"bum_mode xdp replicate BUM in tc instead (counted as BUM_XDP_FALLBACK)",
+			zap.String("reason", reason))
+	}
+	return nil
+}
+
+// resolveStartupDevices resolves devices before anything is loaded: an error
+// return after setupBumXDP would leave its flood devmaps' reference cycle
+// behind (bpf.ReleaseBumFlood).
+func resolveStartupDevices(names []string) ([]net.Interface, error) {
+	devices := make([]net.Interface, 0, len(names))
+	for _, deviceName := range names {
+		iface, err := net.InterfaceByName(deviceName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get interface %s: %w", deviceName, err)
+		}
+		devices = append(devices, *iface)
+	}
+	return devices, nil
+}
+
+func recoverPinnedCollectionState(cfg *config.Config, obj *bpf.BpfObjects, logger *zap.Logger) (*bpf.MapOperations, *bpf.BumDevmapSync, error) {
+	// Create map operations and recover aux index state from existing entries
+	mapOps := bpf.NewMapOperations(obj)
+	// An allocator started without the owners of the pinned entries' aux
+	// indices would hand those indices out again, so the start stops here.
+	if err := mapOps.RecoverAuxIndices(); err != nil {
+		if errors.Is(err, bpf.ErrAuxOwnersMissing) {
+			return nil, nil, fmt.Errorf("pinned maps in %s are not usable by this build: "+
+				"stop vinberod, remove the pin directory and apply the configuration again: %w",
+				cfg.Setting.PinMaps.Path, err)
+		}
+		return nil, nil, fmt.Errorf("recover the aux index owners: %w", err)
+	}
+	if err := openSidIdentities(cfg, mapOps, logger); err != nil {
+		return nil, nil, err
+	}
+	// A stop or a failure between allocating a SID's aux index and switching
+	// to it (or releasing the one it replaced) leaves an index nothing uses.
+	if n, err := mapOps.CollectUnreferencedBuiltinAux(); err != nil {
+		logger.Warn("collecting unreferenced SID aux indices", zap.Error(err))
+	} else if n > 0 {
+		logger.Info("freed SID aux indices no entry refers to", zap.Int("aux_indices", n))
+	}
+	if err := mapOps.RecoverBdFloodSlots(); err != nil {
+		_ = mapOps.CloseSidIdentities()
+		return nil, nil, fmt.Errorf("recover the flood slots of the bridge domains: %w", err)
+	}
+	var bumSync *bpf.BumDevmapSync
+	if l2 := &cfg.Setting.L2; l2.ConfiguresXDP() {
+		native := cfg.InternalConfig.BpfOptions.DeviceMode == "driver"
+		var err error
+		if bumSync, err = setupBumXDP(obj, mapOps, l2, native, logger); err != nil {
+			_ = mapOps.CloseSidIdentities()
+			return nil, nil, err
+		}
+	}
+	return mapOps, bumSync, nil
 }
 
 // startBumFlood builds the xdp BUM flood devmaps. They close the reference

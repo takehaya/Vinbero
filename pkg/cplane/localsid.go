@@ -454,7 +454,32 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 	if l.inventory != nil {
 		return l.applyPersistent(owner, byName, names)
 	}
+	return l.applyVolatileLocked(owner, byName, names)
+}
 
+func (l *LocalSIDSet) applyVolatileLocked(owner bpf.OwnerTag, byName map[string]LocalSID, names []string) ([]AllocatedSID, ApplyResult, error) {
+	var res ApplyResult
+	current, stale := l.collectVolatileStale(owner, byName)
+	for _, name := range stale {
+		l.mu.Lock()
+		got := current[name]
+		l.mu.Unlock()
+		if err := l.remove(owner, got); err != nil {
+			return nil, res, err
+		}
+		l.mu.Lock()
+		delete(current, name)
+		l.mu.Unlock()
+		res.Pruned++
+	}
+	out, err := l.applyVolatileDesiredLocked(owner, current, byName, names, &res)
+	if err != nil {
+		return nil, res, err
+	}
+	return out, res, nil
+}
+
+func (l *LocalSIDSet) collectVolatileStale(owner bpf.OwnerTag, byName map[string]LocalSID) (map[string]AllocatedSID, []string) {
 	l.mu.Lock()
 	current := l.live[owner]
 	if current == nil {
@@ -469,20 +494,10 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 	}
 	l.mu.Unlock()
 	sort.Strings(stale)
+	return current, stale
+}
 
-	for _, name := range stale {
-		l.mu.Lock()
-		got := current[name]
-		l.mu.Unlock()
-		if err := l.remove(owner, got); err != nil {
-			return nil, res, err
-		}
-		l.mu.Lock()
-		delete(current, name)
-		l.mu.Unlock()
-		res.Pruned++
-	}
-
+func (l *LocalSIDSet) applyVolatileDesiredLocked(owner bpf.OwnerTag, current map[string]AllocatedSID, byName map[string]LocalSID, names []string, res *ApplyResult) ([]AllocatedSID, error) {
 	sort.Strings(names)
 	out := make([]AllocatedSID, 0, len(names))
 	for _, name := range names {
@@ -499,7 +514,7 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 		if held && got.Locator == want.Locator {
 			updated, err := l.updateHeldSameLocator(owner, current, name, got, want)
 			if err != nil {
-				return nil, res, err
+				return nil, err
 			}
 			out = append(out, updated)
 			res.Updated++
@@ -507,7 +522,7 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 		}
 		if held {
 			if err := l.remove(owner, got); err != nil {
-				return nil, res, err
+				return nil, err
 			}
 			l.mu.Lock()
 			delete(current, name)
@@ -516,12 +531,12 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 
 		allocated, err := l.allocateAndInstall(owner, current, name, want)
 		if err != nil {
-			return nil, res, err
+			return nil, err
 		}
 		out = append(out, allocated)
 		res.Created++
 	}
-	return out, res, nil
+	return out, nil
 }
 
 // sweepLeftovers removes dispatch entries under an owner that this daemon

@@ -367,48 +367,8 @@ func (p *PluginOps) Log(level int32, msg string) {
 // ApplyBegin opens a desired-set transaction.
 func (p *PluginOps) ApplyBegin(kind uint32) (uint64, error) {
 	applyKind := v1.PluginApplyKind(kind)
-	// The kind is checked against the granted capabilities here because
-	// one apply_begin serves them all: a plugin granted only advertise
-	// would otherwise open a headend transaction through the same door.
-	if p.strictInputs && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
-		return 0, fmt.Errorf("context input requires composition output")
-	}
-	switch applyKind {
-	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
-		if !p.strictInputs || p.policy == nil {
-			return 0, fmt.Errorf("composition requires explicit input policy")
-		}
-		if !p.caps.Has(wasm.CapHeadend) && !p.caps.Has(wasm.CapMUP) && !p.caps.Has(wasm.CapEVPN) && !p.caps.Has(wasm.CapAdvertise) {
-			return 0, fmt.Errorf("composition requires write capability")
-		}
-	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS:
-		if !p.strictInputs || p.policy == nil {
-			return 0, fmt.Errorf("groups require explicit input policy")
-		}
-		if !p.caps.Has(wasm.CapHeadend) {
-			return 0, fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapHeadend)
-		}
-	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4,
-		v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6:
-		if !p.caps.Has(wasm.CapHeadend) {
-			return 0, fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapHeadend)
-		}
-	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE:
-		if !p.caps.Has(wasm.CapAdvertise) {
-			return 0, fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapAdvertise)
-		}
-		if p.advertise == nil {
-			return 0, fmt.Errorf("apply begin: this daemon cannot originate routes")
-		}
-	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
-		if !p.caps.Has(wasm.CapLocalSID) {
-			return 0, fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapLocalSID)
-		}
-		if p.localSIDs == nil {
-			return 0, fmt.Errorf("apply begin: this daemon cannot allocate SIDs")
-		}
-	default:
-		return 0, fmt.Errorf("apply begin: unknown kind %d", kind)
+	if err := p.validateApplyKind(applyKind, kind); err != nil {
+		return 0, err
 	}
 
 	p.mu.Lock()
@@ -426,6 +386,58 @@ func (p *PluginOps) ApplyBegin(kind uint32) (uint64, error) {
 	gen := p.nextGen
 	p.open[gen] = &applyTxn{kind: applyKind, inputEpoch: p.inputEpoch}
 	return gen, nil
+}
+
+func (p *PluginOps) validateApplyKind(applyKind v1.PluginApplyKind, raw uint32) error {
+	// The kind is checked against the granted capabilities here because
+	// one apply_begin serves them all: a plugin granted only advertise
+	// would otherwise open a headend transaction through the same door.
+	if p.strictInputs && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+		return fmt.Errorf("context input requires composition output")
+	}
+	switch applyKind {
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
+		return p.validateCompositionKind()
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS:
+		if !p.strictInputs || p.policy == nil {
+			return fmt.Errorf("groups require explicit input policy")
+		}
+		if !p.caps.Has(wasm.CapHeadend) {
+			return fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapHeadend)
+		}
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4,
+		v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6:
+		if !p.caps.Has(wasm.CapHeadend) {
+			return fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapHeadend)
+		}
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE:
+		if !p.caps.Has(wasm.CapAdvertise) {
+			return fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapAdvertise)
+		}
+		if p.advertise == nil {
+			return fmt.Errorf("apply begin: this daemon cannot originate routes")
+		}
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
+		if !p.caps.Has(wasm.CapLocalSID) {
+			return fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapLocalSID)
+		}
+		if p.localSIDs == nil {
+			return fmt.Errorf("apply begin: this daemon cannot allocate SIDs")
+		}
+	default:
+		return fmt.Errorf("apply begin: unknown kind %d", raw)
+	}
+	return nil
+}
+
+func (p *PluginOps) validateCompositionKind() error {
+	if !p.strictInputs || p.policy == nil {
+		return fmt.Errorf("composition requires explicit input policy")
+	}
+	if !p.caps.Has(wasm.CapHeadend) && !p.caps.Has(wasm.CapMUP) && !p.caps.Has(wasm.CapEVPN) && !p.caps.Has(wasm.CapAdvertise) {
+		return fmt.Errorf("composition requires write capability")
+	}
+	return nil
 }
 
 func (p *PluginOps) decodeChunkHeadends(kind v1.PluginApplyKind, raw []*v1.PluginHeadendEntry) ([]declaredHeadend, error) {
@@ -782,54 +794,20 @@ func (p *PluginOps) PendingDeclarations() int {
 func (p *PluginOps) ApplyCommit(generation uint64) error {
 	p.mu.Lock()
 	txn, ok := p.open[generation]
-	if ok && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
-		delete(p.open, generation)
+	if !ok {
+		p.mu.Unlock()
+		return fmt.Errorf("apply commit: no open transaction %d", generation)
+	}
+	delete(p.open, generation)
+	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
 		return p.commitGroupsLocked(txn)
 	}
-	if ok && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION && (txn.composition == nil || txn.composition.DesiredRevision == 0 || txn.composition.DesiredRevision < p.desiredRevision) {
-		delete(p.open, generation)
+	if p.isStaleCompositionLocked(txn) {
 		p.mu.Unlock()
 		return fmt.Errorf("composition revision is missing or stale")
 	}
-	if ok {
-		delete(p.open, generation)
-		// Numbered in commit order, which is the order the plugin meant.
-		// Everything downstream -- staged drains, retries -- compares this
-		// rather than trusting the order it happens to run in.
-		p.commits++
-		txn.seq = p.commits
-		if p.strictInputs {
-			if p.lastDesired == nil {
-				p.lastDesired = map[v1.PluginApplyKind]uint64{}
-			}
-			p.lastDesired[txn.kind] = txn.seq
-			delete(p.pending, txn.kind)
-			if txn.composition != nil {
-				p.desiredRevision = txn.composition.DesiredRevision
-				p.latestComposition = txn
-			}
-		}
-	}
-	published := p.published && (!p.strictInputs || p.inputReady)
-	if ok && !published {
-		// Declared before the plugin is live: hold it rather than apply
-		// it, so an instantiation that fails leaves nothing behind.
-		// Each kind declares a complete set. Keeping its older commits
-		// would retain unbounded host memory during configure or replay,
-		// despite the limits on open transactions. Move the replacement
-		// to the end so the surviving kinds retain their commit order.
-		for i, previous := range p.staged {
-			if previous.kind == txn.kind {
-				p.staged = append(p.staged[:i], p.staged[i+1:]...)
-				break
-			}
-		}
-		p.staged = append(p.staged, txn)
-	}
+	published := p.recordCommitLocked(txn)
 	p.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("apply commit: no open transaction %d", generation)
-	}
 	if !published {
 		return nil
 	}
@@ -844,6 +822,51 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 	// plugin has since replaced.
 	p.dropPending(txn.kind)
 	return nil
+}
+
+func (p *PluginOps) isStaleCompositionLocked(txn *applyTxn) bool {
+	return txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION &&
+		(txn.composition == nil || txn.composition.DesiredRevision == 0 || txn.composition.DesiredRevision < p.desiredRevision)
+}
+
+func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
+	// Numbered in commit order, which is the order the plugin meant.
+	// Everything downstream -- staged drains, retries -- compares this
+	// rather than trusting the order it happens to run in.
+	p.commits++
+	txn.seq = p.commits
+	if p.strictInputs {
+		if p.lastDesired == nil {
+			p.lastDesired = map[v1.PluginApplyKind]uint64{}
+		}
+		p.lastDesired[txn.kind] = txn.seq
+		delete(p.pending, txn.kind)
+		if txn.composition != nil {
+			p.desiredRevision = txn.composition.DesiredRevision
+			p.latestComposition = txn
+		}
+	}
+	published := p.published && (!p.strictInputs || p.inputReady)
+	if !published {
+		p.stageCommitLocked(txn)
+	}
+	return published
+}
+
+func (p *PluginOps) stageCommitLocked(txn *applyTxn) {
+	// Declared before the plugin is live: hold it rather than apply
+	// it, so an instantiation that fails leaves nothing behind.
+	// Each kind declares a complete set. Keeping its older commits
+	// would retain unbounded host memory during configure or replay,
+	// despite the limits on open transactions. Move the replacement
+	// to the end so the surviving kinds retain their commit order.
+	for i, previous := range p.staged {
+		if previous.kind == txn.kind {
+			p.staged = append(p.staged[:i], p.staged[i+1:]...)
+			break
+		}
+	}
+	p.staged = append(p.staged, txn)
 }
 
 // dropPending discards held declarations of one kind, because a newer
@@ -877,75 +900,89 @@ func (p *PluginOps) applyTransaction(txn *applyTxn) error {
 	// retry machinery covers; failing at decode time would leave that
 	// declaration with nothing to repair it.
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
-		err := p.applyComposition(txn)
-		p.mu.Lock()
-		if err != nil {
-			p.outputFailure = err.Error()
-		} else {
-			p.outputFailure = ""
-			p.appliedRevision = txn.composition.DesiredRevision
-		}
-		p.mu.Unlock()
-		if err == nil {
-			p.markApplied(txn)
-		}
-		return err
+		return p.applyCompositionTxnLocked(txn)
 	}
 	if err := p.checkScope(txn); err != nil {
 		return err
 	}
+	switch txn.kind {
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
+		return p.applyLocalSIDTxnLocked(txn)
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE:
+		return p.applyAdvertiseTxnLocked(txn)
+	default:
+		return p.applyHeadendTxnLocked(txn)
+	}
+}
 
-	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
-		if _, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids); err != nil {
-			return fmt.Errorf("apply commit: %w", err)
-		}
-		allocated, res, err := p.localSIDs.Apply(p.owner, txn.sids, p.quotas.MaxLocalSIDs)
-		if err != nil {
-			return fmt.Errorf("apply commit: %w", err)
-		}
-		p.logger.Info("plugin local SID set applied",
-			zap.Int("declared", len(txn.sids)),
-			zap.Int("allocated", res.Created),
-			zap.Int("kept", res.Updated),
-			zap.Int("released", res.Pruned))
-		// The plugin picked the names; the host picked the addresses. It
-		// cannot advertise what it has not been told.
-		//
-		// Only what this instance has not already been told is sent. Apply
-		// returns the whole live set, and a plugin that redeclares its set
-		// on every event -- which is the model this asks for -- would
-		// otherwise be handed an event for each redeclaration, redeclare in
-		// response, and never stop. A fresh instance has an empty record,
-		// so a restart still learns every address it holds.
-		if p.onLocalSIDs != nil {
-			// Recorded only once the event is queued. A dropped batch is
-			// unrecoverable here: the BGP snapshot replays routes, not SID
-			// allocations, so a plugin suppressed on the strength of an
-			// event it never received would never hear the address again.
-			if fresh := p.freshAllocations(allocated); len(fresh) > 0 {
-				if p.onLocalSIDs(fresh) {
-					p.recordNotified(fresh)
-				}
+func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
+	err := p.applyComposition(txn)
+	p.mu.Lock()
+	if err != nil {
+		p.outputFailure = err.Error()
+	} else {
+		p.outputFailure = ""
+		p.appliedRevision = txn.composition.DesiredRevision
+	}
+	p.mu.Unlock()
+	if err == nil {
+		p.markApplied(txn)
+	}
+	return err
+}
+
+func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
+	if _, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids); err != nil {
+		return fmt.Errorf("apply commit: %w", err)
+	}
+	allocated, res, err := p.localSIDs.Apply(p.owner, txn.sids, p.quotas.MaxLocalSIDs)
+	if err != nil {
+		return fmt.Errorf("apply commit: %w", err)
+	}
+	p.logger.Info("plugin local SID set applied",
+		zap.Int("declared", len(txn.sids)),
+		zap.Int("allocated", res.Created),
+		zap.Int("kept", res.Updated),
+		zap.Int("released", res.Pruned))
+	// The plugin picked the names; the host picked the addresses. It
+	// cannot advertise what it has not been told.
+	//
+	// Only what this instance has not already been told is sent. Apply
+	// returns the whole live set, and a plugin that redeclares its set
+	// on every event -- which is the model this asks for -- would
+	// otherwise be handed an event for each redeclaration, redeclare in
+	// response, and never stop. A fresh instance has an empty record,
+	// so a restart still learns every address it holds.
+	if p.onLocalSIDs != nil {
+		// Recorded only once the event is queued. A dropped batch is
+		// unrecoverable here: the BGP snapshot replays routes, not SID
+		// allocations, so a plugin suppressed on the strength of an
+		// event it never received would never hear the address again.
+		if fresh := p.freshAllocations(allocated); len(fresh) > 0 {
+			if p.onLocalSIDs(fresh) {
+				p.recordNotified(fresh)
 			}
 		}
-		p.markApplied(txn)
-		return nil
 	}
+	p.markApplied(txn)
+	return nil
+}
 
-	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
-		res, err := p.advertise.Apply(context.Background(), p.owner, txn.routes, p.quotas.MaxAdvertisedRoutes)
-		if err != nil {
-			return fmt.Errorf("apply commit: %w", err)
-		}
-		p.logger.Info("plugin advertisement set applied",
-			zap.Int("declared", len(txn.routes)),
-			zap.Int("created", res.Created),
-			zap.Int("updated", res.Updated),
-			zap.Int("withdrawn", res.Pruned))
-		p.markApplied(txn)
-		return nil
+func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
+	res, err := p.advertise.Apply(context.Background(), p.owner, txn.routes, p.quotas.MaxAdvertisedRoutes)
+	if err != nil {
+		return fmt.Errorf("apply commit: %w", err)
 	}
+	p.logger.Info("plugin advertisement set applied",
+		zap.Int("declared", len(txn.routes)),
+		zap.Int("created", res.Created),
+		zap.Int("updated", res.Updated),
+		zap.Int("withdrawn", res.Pruned))
+	p.markApplied(txn)
+	return nil
+}
 
+func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	af := AFv4
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6 {
 		af = AFv6
