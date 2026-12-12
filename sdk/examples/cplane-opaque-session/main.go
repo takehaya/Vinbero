@@ -14,7 +14,7 @@ func init() {
 	client := &cplane.Client{Host: guest.Host{}}
 	guest.Register(guest.Handlers{
 		Configure: func(data []byte) error {
-			next, err := NewController(data, client, guest.Log)
+			next, err := NewFromConfigure(data, guest.InputFeatures, client, guest.Log)
 			if err == nil {
 				current = next
 			}

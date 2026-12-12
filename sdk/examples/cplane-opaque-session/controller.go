@@ -207,6 +207,24 @@ type Controller struct {
 	redeclareAdv  bool
 }
 
+// NewFromConfigure starts the controller from the bytes the host passes to
+// configure: raw JSON without an input policy, or an input-policy envelope
+// (tag byte 0x08) whose payload is the JSON configuration.
+func NewFromConfigure(data []byte, features func() uint64, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+	if len(data) > 0 && data[0] == 0x08 {
+		var feat uint64
+		if features != nil {
+			feat = features()
+		}
+		input, err := cplane.DecodeInputConfig(data, feat)
+		if err != nil {
+			return nil, err
+		}
+		data = input.Payload
+	}
+	return NewController(data, client, log)
+}
+
 // NewController validates config, declares the parameterized Local SID, and
 // returns a ready Controller.
 func NewController(raw []byte, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
