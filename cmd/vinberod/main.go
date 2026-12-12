@@ -1405,15 +1405,34 @@ func restoreVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, m
 	if err := mgr.Restore(store.load()); err != nil {
 		return fmt.Errorf("vrf: %w (repair the state file, settings.state_path, and restart)", err)
 	}
-	if pinned != nil {
-		highest, err := pinned.HighestVRFIDInUse()
-		if err != nil {
-			return fmt.Errorf("vrf: read the vrf_ids the pinned maps hold: %w", err)
-		}
-		if err := mgr.ReserveIDsThrough(highest); err != nil {
-			return fmt.Errorf("vrf: %w", err)
-		}
+	if err := reservePinnedVRFIDs(pinned, mgr); err != nil {
+		return err
 	}
+	declared, held, err := ensureRestoredBindingVRFs(cfg, bindingVRFs, bgpEnabled, mgr, resMgr)
+	if err != nil {
+		return err
+	}
+	if err := seedAndLoadVRFs(cfg, mgr, resMgr, lg); err != nil {
+		return err
+	}
+	return finalizeRestoredVRFs(declared, held, mgr, prog, pinned, resMgr, store, lg)
+}
+
+func reservePinnedVRFIDs(pinned vrfKeyedMaps, mgr *vrf.Manager) error {
+	if pinned == nil {
+		return nil
+	}
+	highest, err := pinned.HighestVRFIDInUse()
+	if err != nil {
+		return fmt.Errorf("vrf: read the vrf_ids the pinned maps hold: %w", err)
+	}
+	if err := mgr.ReserveIDsThrough(highest); err != nil {
+		return fmt.Errorf("vrf: %w", err)
+	}
+	return nil
+}
+
+func ensureRestoredBindingVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, mgr *vrf.Manager, resMgr *netresource.ResourceManager) ([]string, []string, error) {
 	declared := make([]string, 0, len(bindingVRFs)+len(cfg.Entries))
 	for _, name := range bindingVRFs {
 		declared = append(declared, name)
@@ -1421,7 +1440,7 @@ func restoreVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, m
 		// empty one.
 		if bgpEnabled && name != "" {
 			if _, err := mgr.Ensure(name); err != nil {
-				return fmt.Errorf("bgp.vrf_bindings %q: %w", name, err)
+				return nil, nil, fmt.Errorf("bgp.vrf_bindings %q: %w", name, err)
 			}
 		}
 	}
@@ -1430,12 +1449,16 @@ func restoreVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, m
 	held := savedBindingVRFs(resMgr)
 	for _, name := range held {
 		if _, err := mgr.Ensure(name); err != nil {
-			return fmt.Errorf("runtime_vrf_bindings %q: %w", name, err)
+			return nil, nil, fmt.Errorf("runtime_vrf_bindings %q: %w", name, err)
 		}
 	}
 	for _, v := range cfg.Entries {
 		declared = append(declared, v.Name)
 	}
+	return declared, held, nil
+}
+
+func seedAndLoadVRFs(cfg config.VRFsConfig, mgr *vrf.Manager, resMgr *netresource.ResourceManager, lg *zap.Logger) error {
 	if err := seedVrfDevices(resMgr, mgr); err != nil {
 		return fmt.Errorf("vrf: %w", err)
 	}
@@ -1445,9 +1468,10 @@ func restoreVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, m
 	if err := loadVRFs(cfg, mgr, resMgr, resMgr, lg); err != nil {
 		return fmt.Errorf("vrf: %w", err)
 	}
-	if err := restoreVRFPolicy(cfg, mgr, resMgr, lg); err != nil {
-		return err
-	}
+	return restoreVRFPolicy(cfg, mgr, resMgr, lg)
+}
+
+func finalizeRestoredVRFs(declared, held []string, mgr *vrf.Manager, prog vrf.Programmer, pinned vrfKeyedMaps, resMgr *netresource.ResourceManager, store vrfStateStore, lg *zap.Logger) error {
 	before := map[uint32]string{}
 	for _, v := range mgr.List() {
 		before[v.ID] = v.Name
