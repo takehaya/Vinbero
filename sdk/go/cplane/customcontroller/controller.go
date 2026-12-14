@@ -142,11 +142,18 @@ func (c *Controller) Tick(int64) {
 	c.reconcile()
 }
 
+// maxSteeringLogsPerBatch caps per-route info logs within one Update call so
+// bulk bursts and RIB replays do not spend hostcall budget emitting lines the
+// host rate-limiter discards, while small live updates still log every prefix.
+const maxSteeringLogsPerBatch = 4
+
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 	c.routes.Update(events)
+	logged := 0
 	for _, ev := range events {
-		if ev.Kind == cplane.EventRoute && !ev.Route.Withdraw && c.acceptsRoute(ev.Route) {
+		if logged < maxSteeringLogsPerBatch && ev.Kind == cplane.EventRoute && !ev.Route.Withdraw && c.acceptsRoute(ev.Route) {
 			c.log(cplane.LogInfo, "steering "+ev.Route.Prefix)
+			logged++
 		}
 		if ev.Kind == cplane.EventEndOfReplay && ev.ReplaySource == cplane.BGPSource {
 			c.endOfReplay()

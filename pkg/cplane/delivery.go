@@ -364,6 +364,86 @@ func (w *worker) coalesce(first delivery) (delivery, int, *delivery) {
 	return out, count, nil
 }
 
+// snapshotBatcher packs contiguous snapshot route events into batches up to
+// maxBatchEvents and maxBatchBytes before enqueuing them on the worker.
+// When batching is disabled (maxBatchEvents < 2), each event is submitted as a
+// singleton.
+type snapshotBatcher struct {
+	w       *worker
+	events  []*v1.PluginEvent
+	size    int
+	count   int
+	stopped bool
+}
+
+func newSnapshotBatcher(w *worker) *snapshotBatcher {
+	return &snapshotBatcher{w: w}
+}
+
+func (b *snapshotBatcher) add(single *v1.PluginEventBatch) bool {
+	if b.stopped {
+		return false
+	}
+	if b.w.maxBatchEvents < 2 || single == nil || len(single.Events) != 1 {
+		b.flushPending()
+		if b.stopped {
+			return false
+		}
+		if b.w.submitBlocking(single) {
+			if single != nil {
+				b.count += len(single.Events)
+			}
+			return true
+		}
+		b.stopped = true
+		return false
+	}
+	n := proto.Size(single) + b.w.contextBytes + 20
+	if len(b.events) > 0 && (len(b.events) >= b.w.maxBatchEvents || n > b.w.maxBatchBytes-b.size) {
+		b.flushPending()
+		if b.stopped {
+			return false
+		}
+	}
+	if n > b.w.maxBatchBytes {
+		if b.w.submitBlocking(single) {
+			b.count++
+			return true
+		}
+		b.stopped = true
+		return false
+	}
+	if b.events == nil {
+		b.events = make([]*v1.PluginEvent, 0, b.w.maxBatchEvents)
+	}
+	b.events = append(b.events, single.Events[0])
+	b.size += n
+	if len(b.events) >= b.w.maxBatchEvents {
+		b.flushPending()
+	}
+	return !b.stopped
+}
+
+func (b *snapshotBatcher) flushPending() {
+	if len(b.events) == 0 || b.stopped {
+		b.events, b.size = nil, 0
+		return
+	}
+	batch := &v1.PluginEventBatch{Events: b.events}
+	n := len(b.events)
+	b.events, b.size = nil, 0
+	if b.w.submitBlocking(batch) {
+		b.count += n
+	} else {
+		b.stopped = true
+	}
+}
+
+func (b *snapshotBatcher) flush() int {
+	b.flushPending()
+	return b.count
+}
+
 // deliver hands one batch to the guest and acts on what comes back.
 func (w *worker) deliver(batch *v1.PluginEventBatch) bool {
 	if w.prepare != nil {
