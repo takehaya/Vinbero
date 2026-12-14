@@ -61,21 +61,38 @@ func (s *groupStore) restored() []string {
 	return keys
 }
 
-// adoptRestored makes the owner's headends restored groups and keeps in-scope
-// local SIDs from the persistent inventory for in-place adoption (adoptPinned):
-// headends and local SIDs outside the plugin's grants are removed first, and
-// advertisements and service entries are removed as Flush removes them. decided
-// says the restart is decided already. On an error the caller flushes.
-func (p *PluginOps) adoptRestored(ctx context.Context, decided bool) (int, error) {
+// adoptRestored keeps in-scope local SIDs from the persistent inventory for
+// in-place adoption (adoptPinned) or make-before-break handover, and when
+// adoptGroups is true also turns the owner's in-scope headends into restored
+// groups. When adoptGroups is false (e.g. a receiver-only plugin that never
+// declared keyed groups), any headends are pruned while in-scope persistent
+// local SIDs stay installed until redeclared or expired. On an error the caller
+// flushes.
+func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.compositionValid = false
 	p.mu.Lock()
 	p.clearGroupsLocked()
 	p.mu.Unlock()
-	removed, err := p.pruneOutOfScopeHeadendsLocked()
-	if err != nil {
-		return removed, err
+	var (
+		removed int
+		err     error
+	)
+	if adoptGroups {
+		removed, err = p.pruneOutOfScopeHeadendsLocked()
+		if err != nil {
+			return removed, err
+		}
+	} else {
+		p.headend.ForgetApplied(p.owner)
+		for _, af := range []AddressFamily{AFv4, AFv6} {
+			pruned, perr := p.headend.PruneOwner(p.owner, af)
+			removed += pruned
+			if perr != nil {
+				return removed, perr
+			}
+		}
 	}
 	sidRemoved, _, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
 	removed += sidRemoved
@@ -93,10 +110,31 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided bool) (int, error
 	p.headend.ForgetApplied(p.owner)
 	p.groups.reset()
 	p.groups.groups, p.groups.byOutput = map[string]*outputGroup{}, map[headendOutput]string{}
+	if adoptGroups {
+		if err := p.adoptRestoredHeadendsLocked(); err != nil {
+			return removed, err
+		}
+	}
+	p.mu.Lock()
+	// RestartDecided may have decided between the caller's reading of the
+	// decision and this: a decision once made stays.
+	if decided && !p.restoredState.decided {
+		p.decideRestoredLocked(time.Now())
+	}
+	p.mu.Unlock()
+	if (len(p.groups.groups) > 0 || p.hasUnadoptedSIDs()) && p.groups.sources != nil {
+		p.groups.sources.wake()
+	}
+	return removed, nil
+}
+
+// adoptRestoredHeadendsLocked wraps every held headend entry into a restored
+// group and adopts the map state into the reconciler. Caller holds applyMu.
+func (p *PluginOps) adoptRestoredHeadendsLocked() error {
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		held, err := p.headend.OwnedEntries(p.owner, af)
 		if err != nil {
-			return removed, err
+			return err
 		}
 		for _, e := range held {
 			if e.Entry == nil {
@@ -104,7 +142,7 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided bool) (int, error
 			}
 			id, err := headend.Key(af, e)
 			if err != nil {
-				return removed, err
+				return err
 			}
 			o := headendOutput{af: af, id: id}
 			key := restoredKey(o)
@@ -117,20 +155,10 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided bool) (int, error
 	// be made is an error: the caller flushes.
 	stamp, err := p.headend.AdoptHeld(p.owner)
 	if err != nil {
-		return removed, err
+		return err
 	}
 	p.groups.stamp = stamp
-	p.mu.Lock()
-	// RestartDecided may have decided between the caller's reading of the
-	// decision and this: a decision once made stays.
-	if decided && !p.restoredState.decided {
-		p.decideRestoredLocked(time.Now())
-	}
-	p.mu.Unlock()
-	if (len(p.groups.groups) > 0 || p.hasUnadoptedSIDs()) && p.groups.sources != nil {
-		p.groups.sources.wake()
-	}
-	return removed, nil
+	return nil
 }
 
 // removeTransientForRestoreLocked removes advertisements and service entries
@@ -272,21 +300,23 @@ func (m *Manager) adoptRestored(ctx context.Context, reg Registration, p *plugin
 			zap.String("plugin", reg.Name), zap.Error(err))
 		return false
 	}
-	if !marked {
+	hasSIDs := p.ops.hasUnadoptedSIDs() || (m.localSIDs != nil && m.localSIDs.HoldsDraining(p.ops.owner))
+	if !marked && !hasSIDs {
 		return false
 	}
 	m.mu.Lock()
 	decided := m.restartDecided
 	m.mu.Unlock()
-	removed, err := p.ops.adoptRestored(ctx, decided)
+	removed, err := p.ops.adoptRestored(ctx, decided, marked)
 	if err != nil {
-		m.logger.Warn("could not adopt the headends of a plugin's earlier run; flushing its state",
+		m.logger.Warn("could not adopt the state of a plugin's earlier run; flushing its state",
 			zap.String("plugin", reg.Name), zap.Error(err))
 		return false
 	}
-	p.ops.groupsMarked = true
-	m.logger.Info("adopted the headends of a plugin's earlier run as restored groups",
-		zap.String("plugin", reg.Name), zap.Int("restored", len(p.ops.restoredKeys())),
+	p.ops.groupsMarked = marked
+	m.logger.Info("adopted the state of a plugin's earlier run",
+		zap.String("plugin", reg.Name), zap.Int("restored_groups", len(p.ops.restoredKeys())),
+		zap.Bool("has_unadopted_sids", hasSIDs),
 		zap.Int("removed_out_of_scope", removed), zap.Bool("restart_decided", decided))
 	return true
 }

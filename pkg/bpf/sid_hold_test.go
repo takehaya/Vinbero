@@ -242,7 +242,7 @@ func TestSidHold_IdentityRows(t *testing.T) {
 	if _, ok, owner, _, hasRow := rows(t, m, p); ok || owner != "" || hasRow {
 		t.Error("a refused identity wrote something")
 	}
-	long := sidhold.Plugin("plugin:v1:bundle=b", strings.Repeat("n", 200), sidhold.VRFRef{})
+	long := sidhold.Plugin("plugin:v1:bundle=b", strings.Repeat("n", 200), sidhold.VRFRef{}, 0)
 	mustCreateAs(t, m, q, OwnerRPC, long)
 	_, _, _, got, _ := rows(t, m, q)
 	if !strings.HasPrefix(string(got), "plugin:sha256:") || len(got) >= sidIdentBytes {

@@ -883,6 +883,23 @@ func (p *PluginOps) dropPending(kind v1.PluginApplyKind) {
 	delete(p.reportedPending, kind)
 }
 
+// settleReleased lets a local SID set release the held drains of the names
+// it leaves out before the scope check or the withdrawal can refuse it.
+// First the inventory catches up after a failed write (CatchUp), so no
+// route is withdrawn while it may be past memory.
+func (p *PluginOps) settleReleased(txn *applyTxn) error {
+	if txn.kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID || p.localSIDs == nil {
+		return nil
+	}
+	if err := p.localSIDs.CatchUp(); err != nil {
+		return fmt.Errorf("apply commit: %w", err)
+	}
+	if err := p.localSIDs.SettleReleased(p.owner, txn.sids); err != nil {
+		return fmt.Errorf("apply commit: %w", err)
+	}
+	return nil
+}
+
 // applyTransaction is the reconcile itself, shared by a live commit and by
 // one replayed at publication.
 func (p *PluginOps) applyTransaction(txn *applyTxn) error {
@@ -905,6 +922,9 @@ func (p *PluginOps) applyTransaction(txn *applyTxn) error {
 	// declaration with nothing to repair it.
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
 		return p.applyCompositionTxnLocked(txn)
+	}
+	if err := p.settleReleased(txn); err != nil {
+		return err
 	}
 	if err := p.checkScope(txn); err != nil {
 		return err
@@ -930,6 +950,7 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	}
 	p.mu.Unlock()
 	if err == nil {
+		p.markRoutesReplayed()
 		p.markApplied(txn)
 	}
 	return err
@@ -982,6 +1003,7 @@ func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
 		zap.Int("created", res.Created),
 		zap.Int("updated", res.Updated),
 		zap.Int("withdrawn", res.Pruned))
+	p.markRoutesReplayed()
 	p.markApplied(txn)
 	return nil
 }
@@ -1675,22 +1697,40 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 	if p.localSIDs == nil {
 		return 0, false, nil
 	}
+	allowed := func(s LocalSID) bool { return p.caps.Has(wasm.CapLocalSID) && p.guard.checkLocalSID(s) == nil }
 	held := p.localSIDs.LiveSIDs(p.owner)
 	keep := make([]LocalSID, 0, len(held))
 	for _, s := range held {
-		if p.caps.Has(wasm.CapLocalSID) && p.guard.checkLocalSID(s) == nil {
+		if allowed(s) {
 			keep = append(keep, s)
 		}
 	}
-	if len(keep) == len(held) {
+	// A draining SID out of scope goes too, with the routes naming it,
+	// whether or not any current SID does.
+	drop := make(map[netip.Addr]struct{})
+	for sid, s := range p.localSIDs.drainingDeclarations(p.owner) {
+		if !allowed(s) {
+			drop[sid] = struct{}{}
+		}
+	}
+	if len(keep) == len(held) && len(drop) == 0 {
 		return 0, false, nil
 	}
-	removed, err := p.withdrawSIDReferencesLocked(ctx, keep)
+	// No route is withdrawn while the inventory may be past memory.
+	if err := p.localSIDs.CatchUp(); err != nil {
+		return 0, true, err
+	}
+	removed, err := p.withdrawSIDReferencesExceptLocked(ctx, keep, drop)
 	if err != nil {
 		return removed, true, err
 	}
 	res, err := p.localSIDs.PruneExcept(p.owner, keep)
-	return removed + res.Pruned, false, err
+	removed += res.Pruned
+	if err != nil {
+		return removed, false, err
+	}
+	drained, err := p.localSIDs.pruneDraining(p.owner, drop)
+	return removed + drained, false, err
 }
 
 // PruneOutOfScope removes state this owner's capabilities or scope no longer
@@ -1710,6 +1750,9 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 // declared is pruned.
 func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	if p.strictInputs {
+		if p.localSIDs != nil && p.localSIDs.inventory != nil {
+			return p.pruneStrictPreservingPersistentLocalSIDs(ctx)
+		}
 		if err := p.Flush(); err != nil {
 			return 0, err
 		}
@@ -1744,17 +1787,106 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	return removed, firstErr
 }
 
+// hasStrictInputFault reports whether a retired strict-input generation had an
+// active input fault or pending input cleanup, in which case its successor must
+// flush rather than preserve persistent local SIDs.
+func (p *PluginOps) hasStrictInputFault() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.strictInputs && (p.inputFault != "" || p.inputCleanupPending || p.handoffUnclean)
+}
+
+// pruneStrictPreservingPersistentLocalSIDs flushes advertisements, services,
+// and headend groups for a strict-input replacement whose configuration or
+// scope changed, while pruning only out-of-scope persistent local SIDs.
+// In-scope persistent local SIDs stay installed so the replacement instance
+// can adopt them in place or hand them over make-before-break without
+// blackholing traffic from peers that have not yet converged.
+func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context) (int, error) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.compositionValid = false
+	p.mu.Lock()
+	p.clearGroupsLocked()
+	p.mu.Unlock()
+	if err := p.localSIDs.CatchUp(); err != nil {
+		return 0, err
+	}
+	if p.advertise != nil {
+		if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
+			return 0, err
+		}
+	}
+	if p.services != nil {
+		if err := p.services.flush(p.owner); err != nil {
+			return 0, err
+		}
+	}
+	var (
+		removed  int
+		firstErr error
+	)
+	p.headend.ForgetApplied(p.owner)
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		n, err := p.headend.PruneOwner(p.owner, af)
+		removed += n
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		sidRemoved, _, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
+		removed += sidRemoved
+		if err != nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		if err := p.localSIDs.SweepLeftovers(p.owner); err != nil {
+			firstErr = err
+		}
+	}
+	p.groups.reset()
+	if p.leases != nil && firstErr == nil {
+		p.leases.ReleaseOwner(p.owner)
+	}
+	if firstErr == nil {
+		p.localSIDs.MarkAwaitingRedeclare(p.owner)
+		p.mu.Lock()
+		p.endGroupStateLocked()
+		p.decideRestoredLocked(time.Now())
+		p.mu.Unlock()
+		if p.hasUnadoptedSIDs() && p.groups.sources != nil {
+			p.groups.sources.wake()
+		}
+	}
+	return removed, firstErr
+}
+
 // withdrawSIDReferencesLocked retires references before an allocation or dispatch
 // entry changes. It applies to live commits, publication retries and authorization
 // pruning. A failed withdrawal leaves every SID intact. Called with applyMu held.
 func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID) (int, error) {
+	return p.withdrawSIDReferencesExceptLocked(ctx, desired, nil)
+}
+
+// withdrawSIDReferencesExceptLocked is withdrawSIDReferencesLocked that also
+// withdraws the routes naming the draining SIDs in drop, which are about to
+// be removed. Called with applyMu held.
+func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}) (int, error) {
 	if _, _, err := p.localSIDs.prepareDesired(p.owner, desired, p.quotas.MaxLocalSIDs); err != nil {
 		return 0, err
 	}
 	if p.advertise == nil {
 		return 0, nil
 	}
-	addresses := p.localSIDs.unchangedAddresses(p.owner, desired)
+	addresses, err := p.localSIDs.unchangedAddresses(p.owner, desired)
+	if err != nil {
+		return 0, err
+	}
+	for sid := range drop {
+		delete(addresses, sid)
+	}
 	routes := p.advertise.LiveRoutes(p.owner)
 	keep := make([]AdvertisedRoute, 0, len(routes))
 	for _, route := range routes {
@@ -1919,6 +2051,13 @@ func (p *PluginOps) Flush() error {
 	p.clearGroupsLocked()
 	p.mu.Unlock()
 	var firstErr error
+	if p.localSIDs != nil {
+		// No route is withdrawn while the local SID inventory may be past
+		// memory: the removals after the withdrawal would refuse anyway.
+		if err := p.localSIDs.CatchUp(); err != nil {
+			return err
+		}
+	}
 	if p.advertise != nil {
 		// Withdraw before removing the data plane behind it: a route left
 		// advertised for state that is gone is a blackhole its peers keep

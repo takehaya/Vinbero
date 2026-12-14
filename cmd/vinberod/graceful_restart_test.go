@@ -194,3 +194,14 @@ func TestPluginRestoreFailureOrSlownessDoesNotBlockNeighbors(t *testing.T) {
 		})
 	}
 }
+
+// A peer may hold the earlier run's routes for up to its Hold Time plus
+// that run's Restart Time, neither known here: the horizon is the largest
+// both can be, whatever graceful_restart says now and whether or not the
+// earlier run's maps survived.
+func TestPeerRoutesHeldUntil(t *testing.T) {
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if got := peerRoutesHeldUntil(start); !got.Equal(start.Add((65535 + 4095) * time.Second)) {
+		t.Fatalf("%v, want start + 65535s + 4095s", got)
+	}
+}

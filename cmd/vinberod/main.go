@@ -395,6 +395,23 @@ func startOptionalProber(cfg *config.Config, vin *vinbero.Vinbero, applier *appl
 // here: locators are registered over RPC after the daemon starts, so an
 // address captured now is usually the one that did not exist yet, and an entry
 // written with a zero source blackholes without saying so.
+// maxHoldTimeSec is the largest Hold Time a BGP OPEN can carry: the field
+// is 16 bits (RFC 4271 Section 4.2).
+const maxHoldTimeSec = 65535
+
+// peerRoutesHeldUntil is when no BGP peer can still hold a route this node
+// advertised before it started. If the earlier run restarted gracefully, a
+// peer sees its session go down at most a Hold Time after it did, which was
+// before start, and keeps the routes as stale for the Restart Time that run
+// advertised (RFC 4724). Neither value of the earlier run, nor whether it
+// restarted gracefully, is known here -- each can change with the
+// configuration -- so the largest each can be is used. It holds whether or
+// not the earlier run's maps survived: its drains come back from the
+// inventory either way, and removing one gives its address back.
+func peerRoutesHeldUntil(start time.Time) time.Time {
+	return start.Add((maxHoldTimeSec + config.MaxRestartTimeSec) * time.Second)
+}
+
 func buildDaemonCplaneManager(
 	cfg *config.Config,
 	vin *vinbero.Vinbero,
@@ -405,10 +422,12 @@ func buildDaemonCplaneManager(
 	locatorMgr *locator.Manager,
 	vrfBgpMgr *vrfbgp.Manager,
 	cplaneStore *cplane.Store,
+	peerRoutesUntil time.Time,
 	lg *zap.Logger,
 ) (*cplane.Manager, error) {
 	return cplane.NewManager(cplane.ManagerConfig{
 		AllowNative:            cfg.Setting.CplanePlugins.NativeEnabled,
+		PeerRoutesHeldUntil:    peerRoutesUntil,
 		Source:                 routeDemux,
 		SIDHoldTime:            time.Duration(cfg.Setting.SidHoldTimeSec) * time.Second,
 		AwaitRestartDecision:   cfg.Setting.GracefulRestart.Enabled,
@@ -607,6 +626,9 @@ func run(cliCtx *cli.Context) error {
 	// Whether an earlier run left its forwarding state for a graceful restart
 	// to keep. Read before NewVinbero, which pins the maps it creates.
 	restarted := cfg.Setting.GracefulRestart.Enabled && bpf.PinnedStateExists(cfg)
+	// Whether or not this run restarts gracefully, an earlier one may have,
+	// and its drains come back from the inventory even when its maps did not.
+	peerRoutesUntil := peerRoutesHeldUntil(time.Now())
 	vin, err := vinbero.NewVinbero(cfg, lg)
 	if err != nil {
 		return fmt.Errorf("initialize vinbero: %w", err)
@@ -718,7 +740,7 @@ func run(cliCtx *cli.Context) error {
 	srv.SetPluginServer(xdpPlugins)
 
 	if bc.session != nil {
-		bgpCleanup, err := startBGPRuntime(ctx, cfg, restarted, vin, bc, srv, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, &routeDemux, lg)
+		bgpCleanup, err := startBGPRuntime(ctx, cfg, restarted, peerRoutesUntil, vin, bc, srv, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, &routeDemux, lg)
 		if err != nil {
 			return err
 		}
@@ -840,6 +862,7 @@ func startBGPRuntime(
 	ctx context.Context,
 	cfg *config.Config,
 	restarted bool,
+	peerRoutesUntil time.Time,
 	vin *vinbero.Vinbero,
 	bc *bgpComponents,
 	srv *server.Server,
@@ -937,7 +960,8 @@ func startBGPRuntime(
 			lg.Warn("reserving the behaviors of stored control-plane plugins", zap.Error(err))
 		}
 	}
-	cplaneMgr, err := buildDaemonCplaneManager(cfg, vin, bc, routeDemux, claimRegistry, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, lg)
+	cplaneMgr, err := buildDaemonCplaneManager(cfg, vin, bc, routeDemux, claimRegistry, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore,
+		peerRoutesUntil, lg)
 	if err != nil {
 		return nil, fmt.Errorf("build control-plane plugin manager: %w", err)
 	}

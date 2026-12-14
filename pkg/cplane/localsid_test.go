@@ -908,49 +908,42 @@ func TestRedeclarationRefusesDecapVRFChange(t *testing.T) {
 		{"", "tenant-a"},
 	} {
 		t.Run(tc.from+"->"+tc.to, func(t *testing.T) {
-			for _, persistent := range []bool{false, true} {
-				var set *LocalSIDSet
-				sids, grants := newFakeSIDOps(), newFakeGrantOps()
-				if persistent {
-					set = persistentSet(t, newTestStore(t), inventoryAllocator(t), sids, grants, decapResolver)
-				} else {
-					sids.grants = grants
-					set = NewLocalSIDSet(&fakeAllocator{}, sids, grants, byIfindex(decapResolver))
+			sids, grants := newFakeSIDOps(), newFakeGrantOps()
+			sids.grants = grants
+			set := NewLocalSIDSet(&fakeAllocator{}, sids, grants, byIfindex(decapResolver))
+			first, _, err := set.Apply(ownerA, []LocalSID{{Name: "self", Locator: "main", Slot: 32, DecapVRF: tc.from}}, unlimited)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sids.resetLog()
+			_, _, err = set.Apply(ownerA, []LocalSID{
+				{Name: "self", Locator: "main", Slot: 32, DecapVRF: tc.to},
+				{Name: "other", Locator: "main", Slot: 33},
+			}, unlimited)
+			if !errors.Is(err, ErrDecapVRFChanged) {
+				t.Fatalf("err %v, want ErrDecapVRFChanged", err)
+			}
+			if ops := sids.log(); len(ops) != 0 {
+				t.Fatalf("a refused declaration wrote the map: %v", ops)
+			}
+			live := set.LiveSIDs(ownerA)
+			if len(live) != 1 || live[0].DecapVRF != tc.from {
+				t.Fatalf("live after the refusal: %+v", live)
+			}
+			if tc.from != "" {
+				if sid, _, ok := set.DecapSID(ownerA, tc.from); !ok || sid != first[0].SID {
+					t.Fatalf("the SID stopped serving %s", tc.from)
 				}
-				first, _, err := set.Apply(ownerA, []LocalSID{{Name: "self", Locator: "main", Slot: 32, DecapVRF: tc.from}}, unlimited)
-				if err != nil {
-					t.Fatal(err)
-				}
-				sids.resetLog()
-				_, _, err = set.Apply(ownerA, []LocalSID{
-					{Name: "self", Locator: "main", Slot: 32, DecapVRF: tc.to},
-					{Name: "other", Locator: "main", Slot: 33},
-				}, unlimited)
-				if !errors.Is(err, ErrDecapVRFChanged) {
-					t.Fatalf("persistent=%v: err %v, want ErrDecapVRFChanged", persistent, err)
-				}
-				if ops := sids.log(); len(ops) != 0 {
-					t.Fatalf("persistent=%v: a refused declaration wrote the map: %v", persistent, ops)
-				}
-				live := set.LiveSIDs(ownerA)
-				if len(live) != 1 || live[0].DecapVRF != tc.from {
-					t.Fatalf("persistent=%v: live after the refusal: %+v", persistent, live)
-				}
-				if tc.from != "" {
-					if sid, _, ok := set.DecapSID(ownerA, tc.from); !ok || sid != first[0].SID {
-						t.Fatalf("persistent=%v: the SID stopped serving %s", persistent, tc.from)
-					}
-				}
-				// Make-before-break under a new name, then drop the old one.
-				if _, _, err := set.Apply(ownerA, []LocalSID{
-					{Name: "self", Locator: "main", Slot: 32, DecapVRF: tc.from},
-					{Name: "self-2", Locator: "main", Slot: 32, DecapVRF: tc.to},
-				}, unlimited); err != nil {
-					t.Fatalf("persistent=%v: new name: %v", persistent, err)
-				}
-				if _, _, err := set.Apply(ownerA, []LocalSID{{Name: "self-2", Locator: "main", Slot: 32, DecapVRF: tc.to}}, unlimited); err != nil {
-					t.Fatalf("persistent=%v: drop the old name: %v", persistent, err)
-				}
+			}
+			// Make-before-break under a new name, then drop the old one.
+			if _, _, err := set.Apply(ownerA, []LocalSID{
+				{Name: "self", Locator: "main", Slot: 32, DecapVRF: tc.from},
+				{Name: "self-2", Locator: "main", Slot: 32, DecapVRF: tc.to},
+			}, unlimited); err != nil {
+				t.Fatalf("new name: %v", err)
+			}
+			if _, _, err := set.Apply(ownerA, []LocalSID{{Name: "self-2", Locator: "main", Slot: 32, DecapVRF: tc.to}}, unlimited); err != nil {
+				t.Fatalf("drop the old name: %v", err)
 			}
 		})
 	}

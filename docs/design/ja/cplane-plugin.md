@@ -1199,10 +1199,13 @@ service SID として自分の owner で install します。plugin が同じ pr
   claim を保持したことは warning に出します。restore に失敗した plugin は
   `vinbero plugin cplane stats` に別枠で出します。動いていないのに daemon は
   その state と claim を持ち続けるので、running な plugin だけを見せると
-  「単に居ない」ようにしか見えません。戻ってこないと判断したら
-  `vinbero plugin cplane forget` で claim と store の登録を落とせます。map に
-  残った state には触れません。それが何のためのものかを daemon は知らない
-  ためです。
+  「単に居ない」ようにしか見えません。drain 中の local SID があれば同じ枠に
+  並べ、それぞれが自分で終わる最も早い時刻を添えます (`held` の drain と、
+  この起動後に一度動いた plugin の drain には時刻がなく、plugin が動くか
+  unregister されるまで残ります)。起動時にも同じ一覧を Info で 1 行出します。
+  戻ってこないと判断したら `vinbero plugin cplane forget` で claim と store の
+  登録を落とせます。map に残った state には触れません。それが何のための
+  ものかを daemon は知らないためです。
 
 - claim を取った時点で、rib の中にその behavior を持つ経路があれば、
   built-in applier に withdraw として配り直します。claim は本来これから

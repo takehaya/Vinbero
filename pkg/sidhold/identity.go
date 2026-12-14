@@ -79,13 +79,21 @@ func EVPN(vrf VRFRef, bd uint16, action uint8) Identity {
 }
 
 // Plugin is the identity of a control-plane plugin's local SID: the plugin's
-// owner tag, the name it declared the SID under, and the VRF the SID may
-// decapsulate into (the zero VRFRef for none).
-func Plugin(owner, name string, decap VRFRef) Identity {
+// owner tag, the name it declared the SID under, the VRF the SID may
+// decapsulate into (the zero VRFRef for none), and the generation of the
+// name it was installed for. A name moved to another address while its old
+// SID still serves gets a new generation (pkg/cplane), so the old address,
+// once removed and held, is never taken back by the newer SID. Generation 0
+// is spelled without the field, exactly as before generations existed; a
+// later one appends it, which no generation 0 identity can end with.
+func Plugin(owner, name string, decap VRFRef, generation uint32) Identity {
 	if decap.unsaved() {
 		return Unknown
 	}
-	return encode("plugin", quote(owner), quote(name), decap.field())
+	if generation == 0 {
+		return encode("plugin", quote(owner), quote(name), decap.field())
+	}
+	return encode("plugin", quote(owner), quote(name), decap.field(), number(uint64(generation)))
 }
 
 // Operator is the identity of a SID created over the API. digest (lower-case

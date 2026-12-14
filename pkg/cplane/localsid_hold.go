@@ -33,17 +33,17 @@ type usableReservedSIDAllocator interface {
 // sidIdentity is the identity a plugin SID is installed for: its owner, its
 // name and the VRF object it decaps into. Install, the allocation check and
 // the start-up stamping all take it from here.
-func sidIdentity(owner bpf.OwnerTag, name, decapName string, decap DecapVRF) sidhold.Identity {
-	return sidhold.Plugin(string(owner), name, decap.ref(decapName))
+func sidIdentity(owner bpf.OwnerTag, name, decapName string, decap DecapVRF, generation uint32) sidhold.Identity {
+	return sidhold.Plugin(string(owner), name, decap.ref(decapName), generation)
 }
 
 // identityOf resolves the identity of the SID name declares outside the
 // grant lease, for a check made before install. Install resolves the VRF
 // again under the lease and its own check decides; a VRF that does not
 // resolve gives sidhold.Unknown, which nothing takes back, and the error.
-func (l *LocalSIDSet) identityOf(owner bpf.OwnerTag, name, decapName string) (sidhold.Identity, error) {
+func (l *LocalSIDSet) identityOf(owner bpf.OwnerTag, name, decapName string, generation uint32) (sidhold.Identity, error) {
 	if decapName == "" {
-		return sidIdentity(owner, name, "", DecapVRF{}), nil
+		return sidIdentity(owner, name, "", DecapVRF{}, generation), nil
 	}
 	if l.resolveVRF == nil {
 		return sidhold.Unknown, fmt.Errorf("local sid %q: cannot resolve decap VRF %q", name, decapName)
@@ -52,17 +52,17 @@ func (l *LocalSIDSet) identityOf(owner bpf.OwnerTag, name, decapName string) (si
 	if err != nil {
 		return sidhold.Unknown, err
 	}
-	return sidIdentity(owner, name, decapName, d), nil
+	return sidIdentity(owner, name, decapName, d, generation), nil
 }
 
 // usableFor returns the check an allocation for want makes, or nil when the
 // maps cannot tell.
-func (l *LocalSIDSet) usableFor(owner bpf.OwnerTag, want LocalSID) func(netip.Prefix) error {
+func (l *LocalSIDSet) usableFor(owner bpf.OwnerTag, want LocalSID, generation uint32) func(netip.Prefix) error {
 	h, ok := l.sids.(sidHoldOps)
 	if !ok {
 		return nil
 	}
-	id, _ := l.identityOf(owner, want.Name, want.DecapVRF)
+	id, _ := l.identityOf(owner, want.Name, want.DecapVRF, generation)
 	return func(fn netip.Prefix) error { return h.SidAddressUsable(fn, owner, id) }
 }
 
@@ -70,7 +70,7 @@ func (l *LocalSIDSet) usableFor(owner bpf.OwnerTag, want LocalSID) func(netip.Pr
 // another identity (R16p-1).
 func (l *LocalSIDSet) allocateSID(owner bpf.OwnerTag, want LocalSID) (netip.Addr, error) {
 	if a, ok := l.alloc.(usableSIDAllocator); ok {
-		if usable := l.usableFor(owner, want); usable != nil {
+		if usable := l.usableFor(owner, want, 0); usable != nil {
 			sid, _, err := a.AllocateUsableSID(want.Locator, nil, usable)
 			return sid, err
 		}
@@ -81,9 +81,9 @@ func (l *LocalSIDSet) allocateSID(owner bpf.OwnerTag, want LocalSID) (netip.Addr
 
 // reserveSID is allocateSID for a persistent SID under key (R16p-2). A key
 // already reserved keeps its SID unchecked: it is the key's own (R16p-3).
-func (l *LocalSIDSet) reserveSID(owner bpf.OwnerTag, key string, want LocalSID) (netip.Addr, locator.SIDReservation, error) {
+func (l *LocalSIDSet) reserveSID(owner bpf.OwnerTag, key string, want LocalSID, generation uint32) (netip.Addr, locator.SIDReservation, error) {
 	if a, ok := l.persistentAlloc.(usableReservedSIDAllocator); ok {
-		if usable := l.usableFor(owner, want); usable != nil {
+		if usable := l.usableFor(owner, want, generation); usable != nil {
 			return a.AllocateUsableReservedSID(key, want.Locator, usable)
 		}
 	}
@@ -93,10 +93,11 @@ func (l *LocalSIDSet) reserveSID(owner bpf.OwnerTag, key string, want LocalSID) 
 // stampTarget is one inventory record's entry and the identity its row
 // should name.
 type stampTarget struct {
-	prefix string
-	owner  bpf.OwnerTag
-	name   string
-	decap  string
+	prefix     string
+	owner      bpf.OwnerTag
+	name       string
+	decap      string
+	generation uint32
 }
 
 // stampTargets lists every inventory record. It runs at start, when the
@@ -107,7 +108,12 @@ func (l *LocalSIDSet) stampTargets() []stampTarget {
 	var out []stampTarget
 	for owner, held := range l.live {
 		for name, got := range held {
-			out = append(out, stampTarget{prefix: got.dispatchPrefix(), owner: owner, name: name, decap: got.decapVRF})
+			out = append(out, stampTarget{prefix: got.dispatchPrefix(), owner: owner, name: name, decap: got.decapVRF, generation: got.generation})
+		}
+	}
+	for owner, drains := range l.draining {
+		for _, got := range drains {
+			out = append(out, stampTarget{prefix: got.dispatchPrefix(), owner: owner, name: got.Name, decap: got.decapVRF, generation: got.generation})
 		}
 	}
 	return out
@@ -126,7 +132,7 @@ func (l *LocalSIDSet) stampInventory() {
 	}
 	stamped := 0
 	for _, t := range l.stampTargets() {
-		id, err := l.identityOf(t.owner, t.name, t.decap)
+		id, err := l.identityOf(t.owner, t.name, t.decap, t.generation)
 		if err != nil {
 			l.logger.Warn("local SID left without an identity: its decap VRF does not resolve",
 				zap.String("owner", string(t.owner)), zap.String("name", t.name), zap.String("prefix", t.prefix), zap.Error(err))
@@ -153,7 +159,7 @@ func (l *LocalSIDSet) ownHeldKey(owner bpf.OwnerTag, got AllocatedSID) bool {
 	if !ok {
 		return false
 	}
-	id, err := l.identityOf(owner, got.Name, got.decapVRF)
+	id, err := l.identityOf(owner, got.Name, got.decapVRF, got.generation)
 	if err != nil {
 		return false
 	}
@@ -166,13 +172,13 @@ func (l *LocalSIDSet) ownHeldKey(owner bpf.OwnerTag, got AllocatedSID) bool {
 // resolve, a moved prefix must be available, and at the same prefix no
 // hold of another identity may cover it. Any refusal leaves the current SID
 // in place.
-func (l *LocalSIDSet) checkReinstall(owner bpf.OwnerTag, want LocalSID, got AllocatedSID, target string) error {
-	id, err := l.identityOf(owner, want.Name, want.DecapVRF)
+func (l *LocalSIDSet) checkReinstall(owner bpf.OwnerTag, want LocalSID, got AllocatedSID, target string, generation uint32) error {
+	id, err := l.identityOf(owner, want.Name, want.DecapVRF, generation)
 	if err != nil {
 		return err
 	}
 	if target != got.dispatchPrefix() {
-		return l.checkSIDAvailable(owner, want, target)
+		return l.checkSIDAvailable(owner, want, target, generation)
 	}
 	h, ok := l.sids.(sidHoldOps)
 	if !ok {

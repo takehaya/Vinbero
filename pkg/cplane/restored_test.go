@@ -377,7 +377,7 @@ func TestDecisionBeforeTheAdoptionStays(t *testing.T) {
 	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
 	decided := time.Now()
 	p.ops.decideRestored(decided)
-	if _, err := p.ops.adoptRestored(context.Background(), false); err != nil {
+	if _, err := p.ops.adoptRestored(context.Background(), false, true); err != nil {
 		t.Fatal(err)
 	}
 	p.ops.mu.Lock()

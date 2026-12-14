@@ -42,7 +42,7 @@ func (l *LocalSIDSet) updateInPlace(owner bpf.OwnerTag, got AllocatedSID, want L
 	updated.slot, updated.auxRaw = want.Slot, append([]byte(nil), want.AuxRaw...)
 	if l.inventory != nil {
 		records := append(l.inventoryRecords(owner, got.Name), recordOf(owner, updated))
-		if err := l.inventory.save(records); err != nil {
+		if err := l.write(records); err != nil {
 			l.restoreRecord(owner, got)
 			return AllocatedSID{}, false, err
 		}
@@ -93,7 +93,7 @@ func (l *LocalSIDSet) restoreRecord(owner bpf.OwnerTag, got AllocatedSID) {
 	if l.inventory == nil {
 		return
 	}
-	if err := l.inventory.save(l.inventoryRecords("", "")); err != nil {
+	if err := l.write(l.inventoryRecords("", "")); err != nil {
 		l.logger.Error("could not write back the inventory record of a local SID whose in-place change failed",
 			zap.String("owner", string(owner)), zap.String("name", got.Name), zap.Error(err))
 	}

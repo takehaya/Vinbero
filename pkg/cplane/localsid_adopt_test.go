@@ -209,8 +209,10 @@ func TestRestartAdoptsIdenticalPinnedSIDs(t *testing.T) {
 	}
 }
 
-// A redeclaration that differs from what the earlier run installed is
-// removed and installed again, as before: only an identical one is kept.
+// A redeclaration that differs from what the earlier run installed, at the
+// same address, is removed and installed again, as before: only an identical
+// one is kept. (One that moves the address is handed over:
+// TestHandoverAfterRestart.)
 func TestRestartReinstallsChangedDeclaration(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -218,7 +220,6 @@ func TestRestartReinstallsChangedDeclaration(t *testing.T) {
 	}{
 		{"aux", func(s *LocalSID) { s.AuxRaw = []byte{9} }},
 		{"slot", func(s *LocalSID) { s.Slot = 40 }},
-		{"argument length", func(s *LocalSID) { s.ArgumentLen = 8 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRestartFixture(t)

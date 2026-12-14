@@ -555,5 +555,41 @@ func printUnrestoredCplanePlugins(unrestored []*v1.UnrestoredCplanePlugin) error
 			return err
 		}
 	}
-	return u.Flush()
+	if err := u.Flush(); err != nil {
+		return err
+	}
+	return printWaitingDrains(unrestored)
+}
+
+// printWaitingDrains lists, under the unrestored plugins, their draining
+// local SIDs and the earliest each can end. Each serves its old binding, or
+// nothing, until then.
+func printWaitingDrains(unrestored []*v1.UnrestoredCplanePlugin) error {
+	listed := false
+	for _, p := range unrestored {
+		listed = listed || len(p.GetWaitingDrains()) > 0
+	}
+	if !listed {
+		return nil
+	}
+	fmt.Println()
+	fmt.Println("Draining local SIDs of those plugins:")
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(w, "PLUGIN\tNAME\tSID\tPHASE\tENDS"); err != nil {
+		return err
+	}
+	for _, p := range unrestored {
+		for _, d := range p.GetWaitingDrains() {
+			ends := "when the plugin runs or is unregistered"
+			if d.GetNotBefore() != nil {
+				ends = "not before " + d.GetNotBefore().AsTime().Local().Format(time.RFC3339)
+			} else if d.GetPhase() == "held" {
+				ends = "no end time known"
+			}
+			if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", p.GetName(), d.GetName(), d.GetSid(), d.GetPhase(), ends); err != nil {
+				return err
+			}
+		}
+	}
+	return w.Flush()
 }
