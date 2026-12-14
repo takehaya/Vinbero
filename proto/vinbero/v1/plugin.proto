@@ -391,6 +391,22 @@ message UnrestoredCplanePlugin {
   string reason = 3;
   // Since is when the attempt failed.
   google.protobuf.Timestamp since = 4;
+  // WaitingDrains are its draining local SIDs: each serves its old binding,
+  // or nothing, until it ends.
+  repeated WaitingLocalSID waiting_drains = 5;
+}
+
+// WaitingLocalSID is a draining local SID of a plugin that is not running.
+message WaitingLocalSID {
+  // Name is the local SID's name in the plugin's declarations.
+  string name = 1;
+  string sid = 2;
+  // Phase is the drain's phase: held, draining, expired, quiet, hiding or
+  // removing.
+  string phase = 3;
+  // NotBefore is the earliest the drain can end by itself. Unset when it
+  // ends only once the plugin runs again or is unregistered.
+  google.protobuf.Timestamp not_before = 4;
 }
 
 message CplanePluginStatsResponse {

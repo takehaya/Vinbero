@@ -15,16 +15,27 @@ func TestIdentitiesAreDistinct(t *testing.T) {
 		EVPN(blue, 10, 23),
 		EVPN(blue, 11, 17),
 		EVPN(VRFRef{Name: "blue", ID: 4, Saved: true}, 10, 17),
-		Plugin("plugin:v1:bundle=a", "sid", VRFRef{}),
-		Plugin("plugin:v1:bundle=a", "sid", blue),
-		Plugin("plugin:v1:bundle=a", "sid", VRFRef{Name: "blue", ID: 4, Saved: true}),
-		Plugin("plugin:v1:bundle=b", "sid", VRFRef{}),
+		Plugin("plugin:v1:bundle=a", "sid", VRFRef{}, 0),
+		Plugin("plugin:v1:bundle=a", "sid", blue, 0),
+		Plugin("plugin:v1:bundle=a", "sid", VRFRef{Name: "blue", ID: 4, Saved: true}, 0),
+		Plugin("plugin:v1:bundle=b", "sid", VRFRef{}, 0),
 		// The global VRF (id 0) is a VRF, not the absence of one.
-		Plugin("plugin:v1:bundle=a", "sid", VRFRef{Name: "global", Saved: true}),
+		Plugin("plugin:v1:bundle=a", "sid", VRFRef{Name: "global", Saved: true}, 0),
 		// A separator inside a part must not make two parts read as one.
-		Plugin("a", "b:c", VRFRef{}),
-		Plugin("a:b", "c", VRFRef{}),
-		Plugin("a", "b", VRFRef{Name: "-", Saved: true}),
+		Plugin("a", "b:c", VRFRef{}, 0),
+		Plugin("a:b", "c", VRFRef{}, 0),
+		Plugin("a", "b", VRFRef{Name: "-", Saved: true}, 0),
+		// Generations of one declaration, with and without a decap VRF.
+		Plugin("plugin:v1:bundle=a", "sid", VRFRef{}, 1),
+		Plugin("plugin:v1:bundle=a", "sid", VRFRef{}, 2),
+		Plugin("plugin:v1:bundle=a", "sid", blue, 1),
+		Plugin("plugin:v1:bundle=a", "sid", VRFRef{Name: "blue", ID: 4, Saved: true}, 1),
+		// A generation must not read as part of a name or a vrf_id.
+		Plugin("a", "b", VRFRef{Name: "-", Saved: true}, 1),
+		Plugin("a", "b:1", VRFRef{}, 0),
+		Plugin("a", "b", VRFRef{}, 1),
+		Plugin("a", "b", VRFRef{Name: "c", ID: 1, Saved: true}, 2),
+		Plugin("a", "b", VRFRef{Name: "c", ID: 12, Saved: true}, 0),
 		Operator("00"),
 		Operator("01"),
 	}
@@ -44,8 +55,8 @@ func TestIdentitiesAreStable(t *testing.T) {
 	}{
 		{VRF(VRFRef{Name: "blue", ID: 3, Saved: true}, 8), `vrf:"blue"#3:8`},
 		{EVPN(VRFRef{Name: "blue", ID: 3, Saved: true}, 10, 17), `evpn:"blue"#3:10:17`},
-		{Plugin("plugin:v1:bundle=a", "sid", VRFRef{Name: "blue", ID: 3, Saved: true}), `plugin:"plugin:v1:bundle=a":"sid":"blue"#3`},
-		{Plugin("plugin:v1:bundle=a", "sid", VRFRef{}), `plugin:"plugin:v1:bundle=a":"sid":-`},
+		{Plugin("plugin:v1:bundle=a", "sid", VRFRef{Name: "blue", ID: 3, Saved: true}, 0), `plugin:"plugin:v1:bundle=a":"sid":"blue"#3`},
+		{Plugin("plugin:v1:bundle=a", "sid", VRFRef{}, 0), `plugin:"plugin:v1:bundle=a":"sid":-`},
 		{Operator("ab"), `rpc:ab`},
 	} {
 		if string(tc.got) != tc.want {
@@ -64,7 +75,7 @@ func TestIdentitiesEscapeNonASCII(t *testing.T) {
 		want string
 	}{
 		{VRF(VRFRef{Name: "caf\u00e9", ID: 1, Saved: true}, 8), `vrf:"caf\u00e9"#1:8`},
-		{Plugin("o", "\U0001fae8", VRFRef{}), `plugin:"o":"\U0001fae8":-`},
+		{Plugin("o", "\U0001fae8", VRFRef{}, 0), `plugin:"o":"\U0001fae8":-`},
 		{EVPN(VRFRef{Name: "x\xff", ID: 1, Saved: true}, 1, 17), `evpn:"x\xff"#1:1:17`},
 	} {
 		if string(tc.got) != tc.want {
@@ -79,7 +90,8 @@ func TestIdentitiesAreASCII(t *testing.T) {
 	for _, id := range []Identity{
 		VRF(VRFRef{Name: odd, ID: 1, Saved: true}, 8),
 		EVPN(VRFRef{Name: odd, ID: 1, Saved: true}, 1, 17),
-		Plugin(odd, odd, VRFRef{Name: odd, ID: 1, Saved: true}),
+		Plugin(odd, odd, VRFRef{Name: odd, ID: 1, Saved: true}, 0),
+		Plugin(odd, odd, VRFRef{Name: odd, ID: 1, Saved: true}, 7),
 	} {
 		for i := 0; i < len(id); i++ {
 			if id[i] < 0x20 || id[i] > 0x7e {
@@ -97,17 +109,42 @@ func TestUnsavedVRFIsUnknown(t *testing.T) {
 	for _, id := range []Identity{
 		VRF(unsaved, 8),
 		EVPN(unsaved, 10, 17),
-		Plugin("o", "n", unsaved),
+		Plugin("o", "n", unsaved, 0),
+		Plugin("o", "n", unsaved, 3),
 		VRF(VRFRef{Name: "blue"}, 8),
 	} {
 		if id != Unknown {
 			t.Errorf("got %q, want Unknown", id)
 		}
 	}
-	if got := Plugin("o", "n", VRFRef{}); got == Unknown {
+	if got := Plugin("o", "n", VRFRef{}, 0); got == Unknown {
 		t.Error("a plugin SID with no decap VRF is Unknown")
 	}
 	if Unknown == Anonymous || VRF(VRFRef{Name: "unknown", ID: 1, Saved: true}, 8) == Unknown {
 		t.Error("Unknown collides with another identity")
+	}
+}
+
+// Generation 0 spells a plugin identity byte for byte as it was before
+// generations existed: these are the strings the encoding produced then, for
+// every kind of decap field and for quoted and escaped names. A later
+// generation appends its number as a last field.
+func TestPluginGenerationZeroIsUnchanged(t *testing.T) {
+	blue := VRFRef{Name: "blue", ID: 3, Saved: true}
+	for _, tc := range []struct {
+		got  Identity
+		want string
+	}{
+		{Plugin("plugin:v1:bundle=a", "sid", blue, 0), `plugin:"plugin:v1:bundle=a":"sid":"blue"#3`},
+		{Plugin("plugin:v1:bundle=a", "sid", VRFRef{}, 0), `plugin:"plugin:v1:bundle=a":"sid":-`},
+		{Plugin("plugin:v1:bundle=a", "sid", VRFRef{Name: "global", Saved: true}, 0), `plugin:"plugin:v1:bundle=a":"sid":"global"#0`},
+		{Plugin("o", "\U0001fae8", VRFRef{}, 0), `plugin:"o":"\U0001fae8":-`},
+		{Plugin("a:b", "c\"d", VRFRef{}, 0), `plugin:"a:b":"c\"d":-`},
+		{Plugin("plugin:v1:bundle=a", "sid", blue, 1), `plugin:"plugin:v1:bundle=a":"sid":"blue"#3:1`},
+		{Plugin("plugin:v1:bundle=a", "sid", VRFRef{}, 4294967295), `plugin:"plugin:v1:bundle=a":"sid":-:4294967295`},
+	} {
+		if string(tc.got) != tc.want {
+			t.Errorf("got %q, want %q", tc.got, tc.want)
+		}
 	}
 }

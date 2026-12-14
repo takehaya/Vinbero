@@ -242,6 +242,7 @@ func (s *PluginServer) CplanePluginStats(
 		}
 		unrestored = append(unrestored, &v1.UnrestoredCplanePlugin{
 			Name: u.Name, EndpointBehaviors: behaviors, Reason: u.Reason, Since: timestamppb.New(u.Since),
+			WaitingDrains: waitingDrains(u.Waiting),
 		})
 	}
 	if name := req.Msg.GetName(); name != "" && len(out) == 0 && len(unrestored) == 0 {
@@ -327,4 +328,18 @@ func cplaneRPCError(err error) error {
 	default:
 		return connect.NewError(connect.CodeInternal, err)
 	}
+}
+
+// waitingDrains is the wire form of an unrestored plugin's draining local
+// SIDs; a drain that does not end by itself has no NotBefore.
+func waitingDrains(in []cplane.WaitingDrain) []*v1.WaitingLocalSID {
+	out := make([]*v1.WaitingLocalSID, 0, len(in))
+	for _, w := range in {
+		d := &v1.WaitingLocalSID{Name: w.Name, Sid: w.SID.String(), Phase: w.Phase}
+		if !w.NotBefore.IsZero() {
+			d.NotBefore = timestamppb.New(w.NotBefore)
+		}
+		out = append(out, d)
+	}
+	return out
 }

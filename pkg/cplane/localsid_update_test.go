@@ -346,15 +346,20 @@ func TestInPlaceChangeFallsBack(t *testing.T) {
 	})
 	t.Run("argument length", func(t *testing.T) {
 		f := newUpdateFixture(t, true)
-		if _, err := f.apply(LocalSID{Name: "self", Locator: "main", Slot: 33}); err != nil {
+		before, err := f.apply(LocalSID{Name: "self", Locator: "main", Slot: 33})
+		if err != nil {
 			t.Fatal(err)
 		}
 		f.maps.resetLog()
-		if _, err := f.apply(LocalSID{Name: "self", Locator: "main", Slot: 33, ArgumentLen: 16}); err != nil {
+		after, err := f.apply(LocalSID{Name: "self", Locator: "main", Slot: 33, ArgumentLen: 16})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if len(f.maps.inPlace) != 0 || len(f.maps.log()) != 2 {
-			t.Fatalf("dispatch writes %v, in-place %v", f.maps.log(), f.maps.inPlace)
+		// Not in place: handed over to a new address, the old entry drains.
+		ops := f.maps.log()
+		if len(f.maps.inPlace) != 0 || len(ops) != 1 || ops[0] != "create "+after[0].dispatchPrefix() ||
+			after[0].SID == before[0].SID {
+			t.Fatalf("dispatch writes %v, in-place %v, %s -> %s", ops, f.maps.inPlace, before[0].SID, after[0].SID)
 		}
 	})
 }

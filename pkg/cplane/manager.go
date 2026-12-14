@@ -203,6 +203,22 @@ type Manager struct {
 
 	mu      sync.Mutex
 	plugins map[string]*plugin
+	// ran holds every plugin name started in this daemon run (under mu):
+	// such a plugin may have routes naming its drains even after it
+	// stopped, so the drain loop never advances its drains without routes.
+	ran map[string]bool
+	// flushPending holds plugin names whose previous strict-input replacement
+	// required a full Flush that failed partway (removing the plugin from
+	// m.plugins). A retry with old == nil must finish Flush before entering
+	// any SID preservation path. Guarded by mu.
+	flushPending map[string]bool
+	// routelessFrom is when a drain may first advance without routes:
+	// ManagerConfig.PeerRoutesHeldUntil.
+	routelessFrom time.Time
+	// routelessClassified, when a test sets it, runs between classifying
+	// the owners that have not run and advancing their drains. Nil
+	// otherwise.
+	routelessClassified func()
 	// refusals is the shown groups refusal of each plugin name (see
 	// groups_refusal.go). Guarded by mu; a successful unregister removes
 	// the name's entry.
@@ -216,6 +232,13 @@ type Manager struct {
 	// beforeLateLoss, when set, runs in the late escalation before the
 	// generation it read as current is marked lost. Tests only.
 	beforeLateLoss func(current *plugin)
+
+	// drainStop ends the loop that advances draining local SIDs
+	// (drainLoop); drainDone is closed when it has returned. Both are nil
+	// without a store: only a tracker with an inventory hands over.
+	drainStop     chan struct{}
+	drainDone     chan struct{}
+	drainStopOnce sync.Once
 }
 
 // plugin is one registered and running module.
@@ -224,11 +247,12 @@ type Manager struct {
 // unregistration and a restart can all touch the same plugin from
 // different goroutines.
 type plugin struct {
-	input  *inputDelivery
-	config []byte
-	name   string
-	reg    Registration
-	inst   pluginInstance
+	input      *inputDelivery
+	config     []byte
+	name       string
+	firstStart bool
+	reg        Registration
+	inst       pluginInstance
 	// Compatible replacements share compiled code, never a guest instance.
 	// Each generation owns a lease until its worker and runtime have closed.
 	compilationCache wazero.CompilationCache
@@ -306,6 +330,12 @@ type ManagerConfig struct {
 	// BGP session.
 	//
 	Advertiser Advertiser
+	// PeerRoutesHeldUntil is when no BGP peer can still hold a route this
+	// node advertised before it restarted: after a graceful restart a peer
+	// keeps those routes as stale (RFC 4724). Zero when no route of an
+	// earlier run can still be held. No drain advances without routes
+	// before it.
+	PeerRoutesHeldUntil time.Time
 	// AdvertiserFor names each plugin's send side, so the BGP session can
 	// tell one plugin's routes from another's. Optional: without it every
 	// plugin shares one identity.
@@ -362,6 +392,9 @@ type ManagerConfig struct {
 	// inside its reconcile, so it must not call back into the manager except
 	// through ResolveClaimedVRFSID. Nil tells nobody.
 	OnClaimedSIDChange func(vrfName string, behaviors []uint16) error
+	// drainTicks, when set, drives the drain loop instead of a ticker
+	// every drainInterval (tests).
+	drainTicks <-chan time.Time
 	// EndpointSlotReady reports whether a plugin XDP program is currently
 	// loaded in the given endpoint PROG_ARRAY slot. When non-nil,
 	// ResolveClaimedVRFSID withholds a DecapVRF SID until its slot is ready.
@@ -427,6 +460,9 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		started:          time.Now(),
 		groupResyncDelay: groupResyncDelay,
 		plugins:          make(map[string]*plugin),
+		ran:              make(map[string]bool),
+		flushPending:     make(map[string]bool),
+		routelessFrom:    cfg.PeerRoutesHeldUntil,
 		unrestored:       make(map[string]UnrestoredPlugin),
 	}
 	if cfg.OnClaimedSIDChange != nil {
@@ -445,6 +481,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	// against VrfDelete on the same lock the server also takes.
 	m.localSIDs.grantLease = &m.endtVRFGrantLease
 	m.localSIDs.logger = logger.Named("localsid")
+	m.localSIDs.peerRoutesHeldUntil = cfg.PeerRoutesHeldUntil
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}
@@ -474,8 +511,100 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 			m.recordUnrestored(reg, fmt.Errorf("registration awaiting restore"))
 			m.reserveInputDelegation(reg)
 		}
+		m.drainStop, m.drainDone = make(chan struct{}), make(chan struct{})
+		ticks, stopTicks := cfg.drainTicks, func() {}
+		if ticks == nil {
+			ticker := time.NewTicker(drainInterval)
+			ticks, stopTicks = ticker.C, ticker.Stop
+		}
+		go m.drainLoop(ticks, stopTicks)
 	}
 	return m, nil
+}
+
+// drainInterval is how often draining local SIDs are advanced.
+const drainInterval = 5 * time.Second
+
+// drainLoop advances every running plugin's draining local SIDs until Close.
+func (m *Manager) drainLoop(ticks <-chan time.Time, stopTicks func()) {
+	defer close(m.drainDone)
+	defer stopTicks()
+	for {
+		select {
+		case <-m.drainStop:
+			return
+		case now := <-ticks:
+			m.DrainLocalSIDs(context.Background(), now)
+		}
+	}
+}
+
+// DrainLocalSIDs advances every running plugin's draining local SIDs to now.
+// Failures are logged per plugin and retried on the next call.
+func (m *Manager) DrainLocalSIDs(ctx context.Context, now time.Time) {
+	m.mu.Lock()
+	plugins := make([]*plugin, 0, len(m.plugins))
+	for _, p := range m.plugins {
+		plugins = append(plugins, p)
+	}
+	m.mu.Unlock()
+	sort.Slice(plugins, func(i, j int) bool { return plugins[i].name < plugins[j].name })
+	running := make(map[bpf.OwnerTag]bool, len(plugins))
+	for _, p := range plugins {
+		running[p.ops.owner] = true
+		if err := p.ops.DrainLocalSIDs(ctx, now); err != nil {
+			m.logger.Warn("could not advance a plugin's draining local SIDs; retrying",
+				zap.String("plugin", p.name), zap.Error(err))
+		}
+	}
+	// A drain advances without routes only when its owner has not run in
+	// this daemon run (recorded as not restored and never started since)
+	// and no peer can still hold a route naming it. Such an owner
+	// originates no route in this run, and once the routes a peer kept
+	// from before a graceful restart are gone, its drains end at their
+	// deadline. Any other owner not running -- being unregistered or
+	// restored, or stopped after it ran (a failed scope prune) -- may have
+	// routes naming its drains, which are left as they are until it runs
+	// again or is unregistered.
+	m.drainRoutelessOwners(running, now)
+}
+
+// drainRoutelessOwners advances the drains of the owners that have not run
+// in this daemon run. Under registerMu, so no such owner starts between
+// being classified and being advanced.
+func (m *Manager) drainRoutelessOwners(running map[bpf.OwnerTag]bool, now time.Time) {
+	if now.Before(m.routelessFrom) {
+		return
+	}
+	m.registerMu.Lock()
+	defer m.registerMu.Unlock()
+	routeless := m.ownersThatHaveNotRun()
+	if m.routelessClassified != nil {
+		m.routelessClassified()
+	}
+	for _, owner := range m.localSIDs.DrainingOwners() {
+		if running[owner] || !routeless[owner] {
+			continue
+		}
+		// Under applyMu, as every inventory write is: none lands between a
+		// plugin's inventory catch-up and the route withdrawal it guards.
+		m.applyMu.Lock()
+		err := m.localSIDs.DrainWithoutRoutes(owner, now)
+		m.applyMu.Unlock()
+		if err != nil {
+			m.logger.Warn("could not advance draining local SIDs of a plugin that is not running; retrying",
+				zap.String("owner", string(owner)), zap.Error(err))
+		}
+	}
+}
+
+// stopDrainLoop ends drainLoop and waits for it to return.
+func (m *Manager) stopDrainLoop() {
+	if m.drainStop == nil {
+		return
+	}
+	m.drainStopOnce.Do(func() { close(m.drainStop) })
+	<-m.drainDone
 }
 
 // EndtVRFGrantLease is the lock a plugin's decap-grant install and a VrfDelete
@@ -812,6 +941,8 @@ func (m *Manager) installPluginGeneration(
 	// stats sees this generation without a refusal its predecessor shows.
 	m.shareRefusalLocked(reg.Name, p.ops)
 	m.plugins[reg.Name] = p
+	p.firstStart = !m.ran[reg.Name]
+	m.ran[reg.Name] = true
 	p.cancel = cancel
 	handOverSources(old, p, preserveInput)
 	return old, existed, wasInactive, preserveInput, p.inst
@@ -982,7 +1113,10 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 // worker: its final in-flight call may have discovered an input/output
 // fault.
 func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
-	if old == nil && m.adoptRestored(ctx, reg, p) {
+	if m.isFlushPending(reg.Name) {
+		return m.flushPendingOwner(ctx, reg, p)
+	}
+	if old == nil && p.firstStart && m.adoptRestored(ctx, reg, p) {
 		return nil
 	}
 	// Restored groups are not carried across a running re-registration:
@@ -1005,12 +1139,43 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		m.logger.Warn("could not make the headends match the groups of the previous instance; flushing instead",
 			zap.String("plugin", reg.Name), zap.Error(err))
 	}
+	if old != nil && old.ops.hasStrictInputFault() {
+		return m.flushPendingOwner(ctx, reg, p)
+	}
 	if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
 		return m.failPrune(ctx, reg, p, removed, err)
 	} else if removed > 0 {
 		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
 			zap.String("plugin", reg.Name), zap.Int("removed", removed))
 	}
+	if old != nil && p.ops.holdsPreservedSIDs() && !old.ops.handoffPreservedSIDs() {
+		return m.flushPendingOwner(ctx, reg, p)
+	}
+	return nil
+}
+
+func (m *Manager) isFlushPending(name string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.flushPending[name]
+}
+
+func (m *Manager) setFlushPending(name string, pending bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pending {
+		m.flushPending[name] = true
+		return
+	}
+	delete(m.flushPending, name)
+}
+
+func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin) error {
+	m.setFlushPending(reg.Name, true)
+	if err := p.ops.Flush(); err != nil {
+		return m.failPrune(ctx, reg, p, 0, err)
+	}
+	m.setFlushPending(reg.Name, false)
 	return nil
 }
 
@@ -1171,6 +1336,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 			zap.String("plugin", u.Name), zap.Error(u.Reason))
 		m.recordUnrestored(Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}, u.Reason)
 	}
+	m.logWaitingDrains()
 	return listErr
 }
 
@@ -1185,6 +1351,8 @@ type UnrestoredPlugin struct {
 	Reason string
 	// Since is when the attempt failed.
 	Since time.Time
+	// Waiting are its draining local SIDs (Unrestored fills them in).
+	Waiting []WaitingDrain
 	// scope is the grant the failed registration held. Its slots and
 	// locators stay reserved against another plugin taking them while this
 	// one's state is still pinned in the maps. Empty for a manifest that
@@ -1229,6 +1397,9 @@ func (m *Manager) Unrestored() []UnrestoredPlugin {
 	}
 	m.unrestoredMu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	for i := range out {
+		out[i].Waiting = m.WaitingDrains(out[i].Name)
+	}
 	return out
 }
 
@@ -1269,7 +1440,7 @@ func (m *Manager) Forget(name string) error {
 	if owners[bpf.OwnerPluginBundle(name)] {
 		return fmt.Errorf("plugin %q holds forwarding inventory; Unregister it to clean up", name)
 	}
-	if m.localSIDs.LiveCount(bpf.OwnerPluginBundle(name)) > 0 {
+	if owner := bpf.OwnerPluginBundle(name); m.localSIDs.LiveCount(owner) > 0 || m.localSIDs.HoldsDraining(owner) {
 		return fmt.Errorf("cplane: plugin %q still holds local SID inventory; Unregister it to clean up its state", name)
 	}
 	if m.claims != nil {
@@ -1278,6 +1449,7 @@ func (m *Manager) Forget(name string) error {
 	if err := m.store.Remove(name); err != nil {
 		return fmt.Errorf("cplane: remove plugin %q from the store: %w", name, err)
 	}
+	m.setFlushPending(name, false)
 	m.clearUnrestored(name)
 	// Belt and suspenders: a plugin recorded as unrestored should not also be
 	// in the running registry (the guard above refuses that), and failPrune
@@ -1562,6 +1734,9 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 // leaves the data plane as it stands, and only an explicit unregister
 // means the state should go away. Close is terminal: later registrations fail.
 func (m *Manager) Close(ctx context.Context) {
+	// The drain loop is stopped first and waited for, so no plugin is
+	// advanced while, or after, it is torn down.
+	m.stopDrainLoop()
 	m.registerMu.Lock()
 	defer m.registerMu.Unlock()
 	m.mu.Lock()
