@@ -2578,11 +2578,13 @@ type CplaneInputPolicy struct {
 	Version  uint32                `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
 	Contexts []*CplaneInputContext `protobuf:"bytes,2,rep,name=contexts,proto3" json:"contexts,omitempty"`
 	MaxPaths uint32                `protobuf:"varint,3,opt,name=max_paths,json=maxPaths,proto3" json:"max_paths,omitempty"`
-	// Opt-in grouping of already queued live BGP route events, without waiting.
-	// 0 or 1 preserves one delivery per call; 2..16 caps events per call.
-	// Replay, barriers and non-route events remain separate. Applies to both
-	// native and WASM backends; existing buffer and call limits still apply.
-	// Input preparation and runtime failures affect the whole combined call.
+	// Opt-in grouping of contiguous snapshot replay route events and already
+	// queued live BGP route events, without waiting. 0 or 1 preserves one
+	// delivery per call; 2..16 caps events per call. START_OF_REPLAY,
+	// END_OF_REPLAY, barriers and non-route events remain separate, and replay
+	// routes never merge with live events. Applies to both native and WASM
+	// backends; existing buffer and call limits still apply. Input preparation
+	// and runtime failures affect the whole combined call.
 	MaxBatchEvents uint32 `protobuf:"varint,4,opt,name=max_batch_events,json=maxBatchEvents,proto3" json:"max_batch_events,omitempty"`
 	// What a keyed group naming a source does when an update for that source
 	// was dropped before the plugin saw it. Unspecified means keep.

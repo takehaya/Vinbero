@@ -2019,12 +2019,11 @@ func (m *Manager) snapshot(p *plugin) {
 	// or was withdrawn while it was not listening -- and a replay cannot
 	// tell it about the second kind.
 	p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP))
-	var count int
+	batcher := newSnapshotBatcher(p.worker)
 	err := m.snapshots.SnapshotTo(p.reg.Families, func(ev bgp.RouteEvent) {
-		if p.worker.submitBlocking(m.routeBatch(ev)) {
-			count++
-		}
+		batcher.add(m.routeBatch(ev))
 	})
+	count := batcher.flush()
 	if err != nil {
 		// The view is still incomplete; ask for another one on the next
 		// opportunity rather than leaving the plugin to prune what it
