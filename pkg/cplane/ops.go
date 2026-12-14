@@ -40,12 +40,16 @@ type PluginOps struct {
 	outputFailure                    string
 	compositionHash                  [32]byte
 	compositionValid                 bool
-	lastDesired                      map[v1.PluginApplyKind]uint64
-	latestComposition                *applyTxn
-	strictInputs                     bool
-	inputReady, inputReplaying       bool
-	inputFault                       string
-	inputCleanupPending              bool
+	// advertisedIndependently is true when the owner's current live routes in
+	// p.advertise were installed by PLUGIN_APPLY_KIND_ADVERTISE rather than
+	// PLUGIN_APPLY_KIND_COMPOSITION. Guarded by applyMu.
+	advertisedIndependently    bool
+	lastDesired                map[v1.PluginApplyKind]uint64
+	latestComposition          *applyTxn
+	strictInputs               bool
+	inputReady, inputReplaying bool
+	inputFault                 string
+	inputCleanupPending        bool
 	// inputCleanupStrict: the owed cleanup removes every headend, not only
 	// outputs without a source.
 	inputCleanupStrict bool
@@ -1003,6 +1007,7 @@ func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
 		zap.Int("created", res.Created),
 		zap.Int("updated", res.Updated),
 		zap.Int("withdrawn", res.Pruned))
+	p.advertisedIndependently = len(txn.routes) > 0
 	p.markRoutesReplayed()
 	p.markApplied(txn)
 	return nil
@@ -1816,6 +1821,7 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 		if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
 			return 0, err
 		}
+		p.advertisedIndependently = false
 	}
 	if p.services != nil {
 		if err := p.services.flush(p.owner); err != nil {
@@ -1902,6 +1908,32 @@ func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desir
 	p.compositionValid = false
 	res, err := p.advertise.Apply(ctx, p.owner, keep, p.quotas.MaxAdvertisedRoutes)
 	return res.Pruned, err
+}
+
+// withdrawAddressesLocked withdraws every live advertisement of p.owner whose
+// SRv6SID is in drop. Called with applyMu held.
+func (p *PluginOps) withdrawAddressesLocked(ctx context.Context, drop map[netip.Addr]struct{}) error {
+	if p.advertise == nil || len(drop) == 0 {
+		return nil
+	}
+	routes := p.advertise.LiveRoutes(p.owner)
+	keep := make([]AdvertisedRoute, 0, len(routes))
+	for _, route := range routes {
+		sid, err := netip.ParseAddr(route.SRv6SID)
+		if route.SRv6SID == "" || err != nil {
+			keep = append(keep, route)
+			continue
+		}
+		if _, dropping := drop[sid]; !dropping {
+			keep = append(keep, route)
+		}
+	}
+	if len(keep) == len(routes) {
+		return nil
+	}
+	p.compositionValid = false
+	_, err := p.advertise.Apply(ctx, p.owner, keep, p.quotas.MaxAdvertisedRoutes)
+	return err
 }
 
 // ReconcileAdvertised re-derives what this plugin originates and applies

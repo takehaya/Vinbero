@@ -474,6 +474,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	// against VrfDelete on the same lock the server also takes.
 	m.localSIDs.grantLease = &m.endtVRFGrantLease
 	m.localSIDs.logger = logger.Named("localsid")
+	m.localSIDs.peerRoutesHeldUntil = cfg.PeerRoutesHeldUntil
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}

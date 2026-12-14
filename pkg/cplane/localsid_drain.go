@@ -170,6 +170,23 @@ func (l *LocalSIDSet) raiseGenerationLocked(owner bpf.OwnerTag, name string, g u
 	l.highGen[owner][name] = max(l.highGen[owner][name], g)
 }
 
+// trimHighGenLocked drops the generation watermark for (owner, name) once no
+// current or draining record remains for it in memory. Caller holds l.mu.
+func (l *LocalSIDSet) trimHighGenLocked(owner bpf.OwnerTag, name string) {
+	if _, live := l.live[owner][name]; live {
+		return
+	}
+	for _, d := range l.draining[owner] {
+		if d.Name == name {
+			return
+		}
+	}
+	delete(l.highGen[owner], name)
+	if len(l.highGen[owner]) == 0 {
+		delete(l.highGen, owner)
+	}
+}
+
 // reservationFor is the reservation key and generation a declaration of name
 // allocates under: the current SID's own, or a fresh one past every record
 // the name still has.
@@ -423,6 +440,22 @@ func (l *LocalSIDSet) settleReleasedLocked(owner bpf.OwnerTag, desired []LocalSI
 	return nil
 }
 
+// settleNamesLocked settles held drains for the named SIDs after their current
+// records were removed without a new declaration. Caller holds opMu.
+func (l *LocalSIDSet) settleNamesLocked(owner bpf.OwnerTag, names map[string]bool) error {
+	to := l.settlements(owner, names)
+	if len(to) == 0 {
+		return nil
+	}
+	if err := l.writePhases(owner, to); err != nil {
+		return fmt.Errorf("record that the old addresses of removed local SIDs now drain: %w", err)
+	}
+	l.mu.Lock()
+	l.applyDrainsLocked(owner, to)
+	l.mu.Unlock()
+	return nil
+}
+
 // settlements is the state evSettled moves each held drain of names to.
 func (l *LocalSIDSet) settlements(owner bpf.OwnerTag, names map[string]bool) map[drainKey]drainState {
 	now := l.now()
@@ -487,6 +520,12 @@ func (l *LocalSIDSet) adoptRestoredDrains(owner bpf.OwnerTag) error {
 			return fmt.Errorf("local sid %q: read the draining entry an earlier run installed: %w", got.Name, err)
 		}
 		if !ok {
+			// Keep the reservation until PeerRoutesHeldUntil passes so peers
+			// holding stale graceful-restart routes cannot collide with a new
+			// SID allocated at the same address.
+			if l.now().Before(l.peerRoutesHeldUntil) {
+				continue
+			}
 			if err := l.forceDrain(owner, got); err != nil {
 				return err
 			}
@@ -525,7 +564,10 @@ func (l *LocalSIDSet) removeDraining(owner bpf.OwnerTag, got AllocatedSID) error
 	})
 	// A drain is never its name's newest record but when the current one
 	// was removed first, which raised highGen already.
-	if err := l.writeDropping(records, func() { l.removeDrainLocked(owner, got.Name, got.generation) }); err != nil {
+	if err := l.writeDropping(records, func() {
+		l.removeDrainLocked(owner, got.Name, got.generation)
+		l.trimHighGenLocked(owner, got.Name)
+	}); err != nil {
 		return err
 	}
 	l.logger.Info("removed a drained local SID",
@@ -575,6 +617,16 @@ func (l *LocalSIDSet) drainStep(owner bpf.OwnerTag, now time.Time, named func(ne
 	return l.drainStepAs(owner, now, named, replayed)
 }
 
+// sampleNow returns the later of floor and l.now(), so delays from lock
+// contention or withdrawal hooks advance the clock without overriding a
+// synthetic future timestamp passed by a test.
+func (l *LocalSIDSet) sampleNow(floor time.Time) time.Time {
+	if cur := l.now(); cur.After(floor) {
+		return cur
+	}
+	return floor
+}
+
 // drainStepAs is drainStep with replayed given: whether an empty route set
 // from named means that no route names a SID.
 func (l *LocalSIDSet) drainStepAs(owner bpf.OwnerTag, now time.Time, named func(netip.Addr) bool, replayed bool) (bool, error) {
@@ -588,10 +640,18 @@ func (l *LocalSIDSet) drainStepAs(owner bpf.OwnerTag, now time.Time, named func(
 	if err := l.retryRehooks(owner); err != nil {
 		errs = append(errs, err)
 	}
+	now = l.sampleNow(now)
+	if !now.Before(l.peerRoutesHeldUntil) {
+		if err := l.removeRestoredWithoutEntryLocked(owner); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for _, got := range l.drainsOf(owner) {
+		now = l.sampleNow(now)
 		again, err := l.stepDrain(owner, got, drainEvent{
 			kind: evTick, now: now, named: named(got.SID),
 			replayed: replayed && !got.fromInventory, decap: got.decapVRF != "",
+			peerHeld: got.restored && now.Before(l.peerRoutesHeldUntil),
 		})
 		reresolve = reresolve || again
 		if err != nil {
@@ -655,7 +715,7 @@ func (l *LocalSIDSet) transition(owner bpf.OwnerTag, got AllocatedSID, ev drainE
 // its record goes after its entry.
 func (l *LocalSIDSet) runDrainHook(owner bpf.OwnerTag, got AllocatedSID, now time.Time) error {
 	hookErr := l.changed(got.decapVRF, nil)
-	ev := drainEvent{kind: evHookOK, now: now}
+	ev := drainEvent{kind: evHookOK, now: l.sampleNow(now)}
 	if hookErr != nil {
 		ev.kind = evHookFailed
 	}
@@ -748,6 +808,21 @@ func (l *LocalSIDSet) DrainWithoutRoutes(owner bpf.OwnerTag, now time.Time) erro
 	return errors.Join(gone, err)
 }
 
+// RestoredEntryPresent reports whether a drain restored from the inventory
+// still has its recorded pinned entry in the map layer (or cannot be inspected
+// here). False means removeRestoredWithoutEntry will remove it at the peer
+// route horizon regardless of phase.
+func (l *LocalSIDSet) RestoredEntryPresent(owner bpf.OwnerTag, got AllocatedSID) bool {
+	if !got.fromInventory {
+		return true
+	}
+	if _, readable := l.sids.(pinnedAuxReader); !readable {
+		return true
+	}
+	ok, _, err := l.pinnedDrain(owner, got)
+	return err != nil || ok
+}
+
 // removeRestoredWithoutEntry removes owner's drains restored from the
 // inventory whose entry is not pinned as recorded, when the entries can be
 // read at all.
@@ -759,6 +834,13 @@ func (l *LocalSIDSet) removeRestoredWithoutEntry(owner bpf.OwnerTag) error {
 	defer l.opMu.Unlock()
 	if err := l.catchUp(); err != nil {
 		return err
+	}
+	return l.removeRestoredWithoutEntryLocked(owner)
+}
+
+func (l *LocalSIDSet) removeRestoredWithoutEntryLocked(owner bpf.OwnerTag) error {
+	if _, readable := l.sids.(pinnedAuxReader); !readable {
+		return nil
 	}
 	var errs []error
 	for _, got := range l.drainsOf(owner) {

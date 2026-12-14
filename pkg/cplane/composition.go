@@ -413,6 +413,7 @@ func (p *PluginOps) applyComposition(txn *applyTxn) error {
 		if err = p.advertise.WithdrawOwner(context.Background(), p.owner); err != nil {
 			return err
 		}
+		p.advertisedIndependently = false
 	}
 	if p.services == nil && (len(d.uplinks) > 0 || len(d.peers) > 0) {
 		return fmt.Errorf("service output unavailable")
@@ -697,6 +698,7 @@ func (p *PluginOps) reconcileComposition(ctx context.Context) (int, error) {
 			p.applyMu.Unlock()
 			return 0, err
 		}
+		p.advertisedIndependently = false
 	}
 	p.applyMu.Unlock()
 	if txn == nil || !ready {

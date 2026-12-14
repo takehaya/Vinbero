@@ -169,6 +169,7 @@ func (p *PluginOps) removeTransientForRestoreLocked(ctx context.Context) error {
 		if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
 			return err
 		}
+		p.advertisedIndependently = false
 	}
 	if p.services != nil {
 		if err := p.services.flush(p.owner); err != nil {
@@ -251,23 +252,37 @@ func (p *PluginOps) expireRestored() time.Duration {
 		}
 	}
 	if !retry && unadoptedSIDs {
-		aborted, err := p.localSIDs.ReleaseUnadoptedIf(p.owner, func() bool {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			return !p.inputCleanupPending
-		})
-		if err != nil {
-			p.logger.Warn("could not release the unadopted local SIDs at the bound after the restart was decided; retrying",
-				zap.Error(err))
-			retry = true
-		} else if aborted {
-			retry = true
-		}
+		retry = p.expireUnadoptedSIDsLocked()
 	}
 	if retry {
 		return restoredRetryEvery
 	}
 	return 0
+}
+
+func (p *PluginOps) expireUnadoptedSIDsLocked() bool {
+	p.mu.Lock()
+	cleanupPending := p.inputCleanupPending
+	p.mu.Unlock()
+	if cleanupPending {
+		return true
+	}
+	if err := p.withdrawAddressesLocked(context.Background(), p.localSIDs.UnadoptedDropAddresses(p.owner)); err != nil {
+		p.logger.Warn("could not withdraw routes naming unadopted local SIDs before release; retrying",
+			zap.Error(err))
+		return true
+	}
+	aborted, err := p.localSIDs.ReleaseUnadoptedIf(p.owner, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return !p.inputCleanupPending
+	})
+	if err != nil {
+		p.logger.Warn("could not release the unadopted local SIDs at the bound after the restart was decided; retrying",
+			zap.Error(err))
+		return true
+	}
+	return aborted
 }
 
 // markGroupsLocked records, once, that the plugin declares keyed groups,

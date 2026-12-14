@@ -59,7 +59,7 @@ func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 	p.mu.Lock()
 	usesComposition := p.strictInputs && (p.latestComposition != nil || p.compositionValid)
 	p.mu.Unlock()
-	if !usesComposition {
+	if p.advertisedIndependently || !usesComposition {
 		_, rerr := p.reconcileAdvertisedLocked(ctx)
 		p.applyMu.Unlock()
 		return errors.Join(err, rerr)

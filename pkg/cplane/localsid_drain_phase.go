@@ -125,6 +125,10 @@ type drainEvent struct {
 	// decap: the SID has a decap VRF, so the change hook must run without
 	// it before it goes (auto-advertise only ever names such a SID).
 	decap bool
+	// peerHeld: the SID was restored from a previous daemon run and BGP peers
+	// may still hold stale routes naming it (PeerRoutesHeldUntil), so it must
+	// not retire automatically yet.
+	peerHeld bool
 }
 
 // drainAction is what the caller does after a transition.
@@ -201,13 +205,16 @@ func (d drainState) tick(ev drainEvent) (drainState, drainAction) {
 			}
 			return d, actNone
 		}
-		if !ev.replayed {
+		if !ev.replayed || ev.peerHeld {
 			return d, actNone
 		}
 		return d.retire(ev)
 	case drainExpired:
 		if ev.named {
 			return d, actReresolve
+		}
+		if ev.peerHeld {
+			return d, actNone
 		}
 		return d.retire(ev)
 	case drainQuiet:

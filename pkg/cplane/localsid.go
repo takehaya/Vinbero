@@ -117,6 +117,11 @@ type AllocatedSID struct {
 	// the pinned maps are shown to hold exactly what installing it would
 	// write (adoptPinned).
 	fromInventory bool
+	// restored marks a record loaded from a previous daemon run's inventory
+	// and stays true even after adoptRestoredDrains confirms its pinned entry,
+	// so PeerRoutesHeldUntil still protects it from retiring while graceful-
+	// restart peers may still route to it.
+	restored bool
 	// awaitingRedeclare marks a persistent SID kept across a live strict-input
 	// config replacement so expireRestored bounds its lifetime if the
 	// replacement instance never redeclares it.
@@ -219,6 +224,10 @@ type LocalSIDSet struct {
 	rehook map[bpf.OwnerTag]map[string]bool
 	// now is the clock drain deadlines are set by. Never nil.
 	now func() time.Time
+	// peerRoutesHeldUntil is when no BGP peer can still hold a route from an
+	// earlier daemon run. Restored drains do not retire or release their
+	// reservation automatically before this time.
+	peerRoutesHeldUntil time.Time
 	// swept records the owners whose leftovers from a previous daemon run
 	// have already been cleared.
 	swept map[bpf.OwnerTag]bool
@@ -770,6 +779,9 @@ func (l *LocalSIDSet) ReleaseOwnerIf(owner bpf.OwnerTag, allow func() bool) erro
 	l.mu.Lock()
 	if len(current) == 0 {
 		delete(l.live, owner)
+	}
+	if len(l.live[owner]) == 0 && len(l.draining[owner]) == 0 {
+		delete(l.highGen, owner)
 	}
 	l.mu.Unlock()
 	return firstErr

@@ -38,8 +38,16 @@ func (m *Manager) WaitingDrains(name string) []WaitingDrain {
 	out := make([]WaitingDrain, 0, len(drains))
 	for _, got := range drains {
 		w := WaitingDrain{Name: got.Name, SID: got.SID, Phase: got.drain.phase.String()}
-		if routeless && got.drain.phase != drainHeld {
-			w.NotBefore = earliestRoutelessEnd(got.drain.deadline, m.routelessFrom)
+		if routeless {
+			if !m.localSIDs.RestoredEntryPresent(owner, got) {
+				horizon := m.routelessFrom
+				if horizon.IsZero() {
+					horizon = m.started
+				}
+				w.NotBefore = horizon
+			} else if got.drain.phase != drainHeld {
+				w.NotBefore = earliestRoutelessEnd(got.drain.deadline, m.routelessFrom)
+			}
 		}
 		out = append(out, w)
 	}

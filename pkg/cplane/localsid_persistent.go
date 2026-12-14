@@ -1,7 +1,9 @@
 package cplane
 
 import (
+	"errors"
 	"fmt"
+	"net/netip"
 	"sort"
 	"time"
 
@@ -31,7 +33,7 @@ func (l *LocalSIDSet) enablePersistence(store *Store) error {
 			auxRaw: append([]byte(nil), r.AuxRaw...), decapVRF: r.DecapVRF,
 			argumentLen: r.ArgumentLen, prefixLen: prefixLen,
 			reservation: r.reservation(), stranded: true, recoverOwnerless: true,
-			fromInventory: true, generation: r.Generation,
+			fromInventory: true, restored: true, generation: r.Generation,
 		}
 		// Until the owner's routes are applied again, its drains do not
 		// take an empty route set as no route naming them.
@@ -103,11 +105,16 @@ func (l *LocalSIDSet) inventoryRecordsExcept(skip func(owner bpf.OwnerTag, got A
 func (l *LocalSIDSet) keepHighGenerationsLocked(records []sidRecord) {
 	high := l.newestRecordsLocked()
 	for owner, names := range l.highGen {
+		ownerHigh := high[owner]
 		for name, g := range names {
-			if high[owner] == nil {
-				high[owner] = make(map[string]uint32)
+			if _, present := ownerHigh[name]; !present {
+				delete(names, name)
+				continue
 			}
-			high[owner][name] = max(high[owner][name], g)
+			ownerHigh[name] = max(ownerHigh[name], g)
+		}
+		if len(names) == 0 {
+			delete(l.highGen, owner)
 		}
 	}
 	written := make(map[bpf.OwnerTag]map[string]uint32)
@@ -437,6 +444,7 @@ func (l *LocalSIDSet) removePersistent(owner bpf.OwnerTag, got AllocatedSID) err
 	return l.writeDropping(l.inventoryRecords(owner, got.Name), func() {
 		l.raiseGenerationLocked(owner, got.Name, got.generation)
 		delete(l.live[owner], got.Name)
+		l.trimHighGenLocked(owner, got.Name)
 	})
 }
 
@@ -581,6 +589,32 @@ func (l *LocalSIDSet) HasUnadopted(owner bpf.OwnerTag) bool {
 	return false
 }
 
+// UnadoptedDropAddresses returns the addresses of owner's unadopted live SIDs
+// (fromInventory or awaitingRedeclare) that are not also held by an adopted
+// live SID or an owned draining SID of owner.
+func (l *LocalSIDSet) UnadoptedDropAddresses(owner bpf.OwnerTag) map[netip.Addr]struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	drop := make(map[netip.Addr]struct{})
+	kept := make(map[netip.Addr]struct{})
+	for _, got := range l.live[owner] {
+		if got.fromInventory || got.awaitingRedeclare {
+			drop[got.SID] = struct{}{}
+		} else if !got.stranded {
+			kept[got.SID] = struct{}{}
+		}
+	}
+	for _, got := range l.draining[owner] {
+		if !got.stranded && got.drain.phase.owned() {
+			kept[got.SID] = struct{}{}
+		}
+	}
+	for sid := range kept {
+		delete(drop, sid)
+	}
+	return drop
+}
+
 // ReleaseUnadoptedIf removes every local SID under owner that came from an
 // earlier daemon run's inventory or a strict-input replacement and was never
 // redeclared or replaced, as long as allow returns true after opMu is acquired
@@ -590,6 +624,9 @@ func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) 
 	defer l.opMu.Unlock()
 	if allow != nil && !allow() {
 		return true, nil
+	}
+	if err := l.catchUp(); err != nil {
+		return false, err
 	}
 	l.mu.Lock()
 	var stale []AllocatedSID
@@ -608,9 +645,13 @@ func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) 
 		remove = l.removePersistent
 	}
 	var firstErr error
+	removed := make(map[string]bool, len(stale))
 	for _, got := range stale {
 		if allow != nil && !allow() {
 			return true, firstErr
+		}
+		if err := l.catchUp(); err != nil {
+			return false, errors.Join(firstErr, err)
 		}
 		if err := remove(owner, got); err != nil {
 			if firstErr == nil {
@@ -621,6 +662,15 @@ func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) 
 		l.mu.Lock()
 		delete(l.live[owner], got.Name)
 		l.mu.Unlock()
+		removed[got.Name] = true
+	}
+	if l.inventory != nil && len(removed) > 0 && (allow == nil || allow()) {
+		if err := l.catchUp(); err != nil {
+			return false, errors.Join(firstErr, err)
+		}
+		if err := l.settleNamesLocked(owner, removed); err != nil {
+			firstErr = errors.Join(firstErr, err)
+		}
 	}
 	return false, firstErr
 }
