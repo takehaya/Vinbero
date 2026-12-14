@@ -203,6 +203,10 @@ func TestSnapshotBatchingInputLossRecoveryPreservesKeepGroups(t *testing.T) {
 	// Pause the worker, overflow its queue to force a real input drop and owed
 	// snapshot replay, then release and verify batched recovery finishes without
 	// stale-expiry deletions and preserves all installed routes.
+	beforeStats, ok := m.StatsFor("custom-behavior")
+	if !ok {
+		t.Fatal("missing plugin stats before input loss")
+	}
 	p := m.plugins["custom-behavior"]
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -230,8 +234,16 @@ func TestSnapshotBatchingInputLossRecoveryPreservesKeepGroups(t *testing.T) {
 	}
 	unpause()
 
-	if !m.WaitIdle("custom-behavior", 30*time.Second) {
-		t.Fatal("plugin did not become idle after batched input-loss recovery")
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		st, ok := m.StatsFor("custom-behavior")
+		if ok && st.Snapshots > beforeStats.Snapshots && st.DeliveryIdle && st.InputReady && !st.CleanupPending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("batched input-loss recovery did not finish: beforeSnapshots=%d stats=%+v", beforeStats.Snapshots, st)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if dels := deletesDuringRecovery.Load(); dels != 0 {
 		ops.mu.Lock()
@@ -246,5 +258,98 @@ func TestSnapshotBatchingInputLossRecoveryPreservesKeepGroups(t *testing.T) {
 	}
 	if got := len(sortedV4(ops)); got != totalRoutes {
 		t.Fatalf("post-recovery installed=%d, want %d", got, totalRoutes)
+	}
+}
+
+func TestSnapshotBatcherRespectsMaxBatchBytesAndOversizedEvents(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		batches [][]uint64
+	)
+	w := newWorker("snap-bytes", nil,
+		func(_ context.Context, raw []byte) ([]byte, error) {
+			var msg v1.PluginEventBatch
+			if err := proto.Unmarshal(raw, &msg); err != nil {
+				t.Errorf("unmarshal batch: %v", err)
+				return nil, err
+			}
+			seqs := make([]uint64, len(msg.Events))
+			for i, ev := range msg.Events {
+				seqs[i] = ev.Sequence
+			}
+			mu.Lock()
+			batches = append(batches, seqs)
+			mu.Unlock()
+			return nil, nil
+		},
+		func(err error) { t.Errorf("unexpected worker fail: %v", err) },
+		func(*v1.PluginEventStatus) {},
+		nil, 0, nil,
+	)
+	defer w.close()
+
+	small := func(seq uint64) *v1.PluginEventBatch {
+		return &v1.PluginEventBatch{Events: []*v1.PluginEvent{{
+			Kind:     v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE,
+			Sequence: seq,
+			Route:    &v1.PluginRoute{Family: "vpnv4", Prefix: fmt.Sprintf("10.0.%d.0/24", seq)},
+		}}}
+	}
+	oversized := func(seq uint64, pad int) *v1.PluginEventBatch {
+		return &v1.PluginEventBatch{Events: []*v1.PluginEvent{{
+			Kind:     v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE,
+			Sequence: seq,
+			Route:    &v1.PluginRoute{Family: "vpnv4", Prefix: fmt.Sprintf("10.1.%d.0/24", seq), NextHop: strings.Repeat("x", pad)},
+		}}}
+	}
+
+	const ctxBytes = 32
+	singleCost := proto.Size(small(1)) + ctxBytes + 20
+	w.maxBatchEvents = 16
+	w.contextBytes = ctxBytes
+	// Allow exactly two small events per batch, forcing a byte-limit split on the 3rd.
+	w.maxBatchBytes = singleCost*2 + 4
+
+	b := newSnapshotBatcher(w)
+	inputs := []*v1.PluginEventBatch{
+		small(1),
+		small(2),
+		small(3),
+		oversized(4, w.maxBatchBytes),
+		small(5),
+	}
+	for _, ev := range inputs {
+		if !b.add(ev) {
+			t.Fatalf("add(%d) returned false", ev.Events[0].Sequence)
+		}
+	}
+	if got := b.flush(); got != len(inputs) {
+		t.Fatalf("flush count = %d, want %d", got, len(inputs))
+	}
+	done := make(chan struct{})
+	if !w.submitBarrier(func() { close(done) }) {
+		t.Fatal("submitBarrier returned false")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for byte-bounded batches")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := [][]uint64{{1, 2}, {3}, {4}, {5}}
+	if len(batches) != len(want) {
+		t.Fatalf("batches = %v, want %v", batches, want)
+	}
+	for i := range want {
+		if len(batches[i]) != len(want[i]) {
+			t.Fatalf("batch[%d] = %v, want %v (all=%v)", i, batches[i], want[i], batches)
+		}
+		for j := range want[i] {
+			if batches[i][j] != want[i][j] {
+				t.Fatalf("batch[%d][%d] = %d, want %d (all=%v)", i, j, batches[i][j], want[i][j], batches)
+			}
+		}
 	}
 }
