@@ -462,6 +462,7 @@ func (l *LocalSIDSet) applyDrainsLocked(owner bpf.OwnerTag, to map[drainKey]drai
 		got := &l.draining[owner][i]
 		if next, ok := to[drainKey{got.Name, got.generation}]; ok {
 			got.drain = next
+			got.awaitingRedeclare = false
 		}
 	}
 }

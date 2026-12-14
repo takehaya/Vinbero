@@ -336,3 +336,39 @@ func TestReviewFixWaitingDrainsNotBeforeWhenPinnedEntryMissing(t *testing.T) {
 		t.Fatalf("missing-entry NotBefore = %s, want peer horizon %s", got, horizon)
 	}
 }
+
+func TestReviewFixOrphanHeldDrainMarkedAwaitingRedeclareAndSettledOnExpiry(t *testing.T) {
+	f := newHandoverFixture(t)
+	if _, err := f.tryApply(decapSelf("main", 32)); err != nil {
+		t.Fatalf("initial apply: %v", err)
+	}
+	// Fail handover write so gen 0 stays drainHeld and gen 1 is in live, then
+	// prune live gen 1 (simulating a strict-input scope narrow leaving only gen 0 held).
+	f.store.sids.write = scriptedInventoryWrites("fail")
+	if _, err := f.tryApply(decapSelf("second", 32)); err == nil {
+		t.Fatal("expected write failure")
+	}
+	f.store.sids.write = writeFileAtomic
+	if _, err := f.set.PruneExcept(ownerA, nil); err != nil {
+		t.Fatalf("PruneExcept: %v", err)
+	}
+	if f.set.LiveCount(ownerA) != 0 {
+		t.Fatalf("expected 0 live SIDs after PruneExcept, got %d", f.set.LiveCount(ownerA))
+	}
+
+	f.set.MarkAwaitingRedeclare(ownerA)
+	if !f.set.HasUnadopted(ownerA) {
+		t.Fatal("expected HasUnadopted=true for orphaned held drain after MarkAwaitingRedeclare")
+	}
+	aborted, err := f.set.ReleaseUnadoptedIf(ownerA, nil)
+	if err != nil || aborted {
+		t.Fatalf("ReleaseUnadoptedIf: aborted=%v err=%v", aborted, err)
+	}
+	if f.set.HasUnadopted(ownerA) {
+		t.Fatal("expected HasUnadopted=false after settling orphaned held drain")
+	}
+	drains := f.set.drainsOf(ownerA)
+	if len(drains) != 1 || drains[0].drain.phase != drainDraining {
+		t.Fatalf("drains after expiry = %+v, want 1 drainDraining", drains)
+	}
+}

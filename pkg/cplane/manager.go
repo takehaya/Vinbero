@@ -1140,7 +1140,7 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
 			zap.String("plugin", reg.Name), zap.Int("removed", removed))
 	}
-	if old != nil && p.ops.hasUnadoptedSIDs() && !old.ops.handoffPreservedSIDs() {
+	if old != nil && p.ops.holdsPreservedSIDs() && !old.ops.handoffPreservedSIDs() {
 		if err := p.ops.Flush(); err != nil {
 			return m.failPrune(ctx, reg, p, 0, err)
 		}

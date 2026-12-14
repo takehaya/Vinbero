@@ -592,8 +592,8 @@ func (l *LocalSIDSet) SweepLeftovers(owner bpf.OwnerTag) error {
 	return l.sweepLeftovers(owner)
 }
 
-// MarkAwaitingRedeclare flags every current persistent SID of owner so
-// expireRestored bounds their lifetime if a replacement instance never
+// MarkAwaitingRedeclare flags every current persistent SID and held drain of
+// owner so expireRestored bounds their lifetime if a replacement instance never
 // redeclares them.
 func (l *LocalSIDSet) MarkAwaitingRedeclare(owner bpf.OwnerTag) {
 	l.mu.Lock()
@@ -602,16 +602,26 @@ func (l *LocalSIDSet) MarkAwaitingRedeclare(owner bpf.OwnerTag) {
 		got.awaitingRedeclare = true
 		l.live[owner][name] = got
 	}
+	for i := range l.draining[owner] {
+		if l.draining[owner][i].drain.phase == drainHeld {
+			l.draining[owner][i].awaitingRedeclare = true
+		}
+	}
 }
 
-// HasUnadopted reports whether owner still holds any local SID loaded from the
-// persistent inventory or preserved across a strict-input replacement that has
-// not yet been redeclared or replaced.
+// HasUnadopted reports whether owner still holds any local SID or held drain
+// loaded from the persistent inventory or preserved across a strict-input
+// replacement that has not yet been redeclared or replaced.
 func (l *LocalSIDSet) HasUnadopted(owner bpf.OwnerTag) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, got := range l.live[owner] {
 		if got.fromInventory || got.awaitingRedeclare {
+			return true
+		}
+	}
+	for _, got := range l.draining[owner] {
+		if got.drain.phase == drainHeld && (got.fromInventory || got.awaitingRedeclare) {
 			return true
 		}
 	}
@@ -665,9 +675,6 @@ func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) 
 		}
 	}
 	l.mu.Unlock()
-	if len(stale) == 0 {
-		return false, nil
-	}
 	sort.Slice(stale, func(i, j int) bool { return stale[i].Name < stale[j].Name })
 	remove := l.remove
 	if l.inventory != nil {
@@ -691,5 +698,44 @@ func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) 
 		delete(l.live[owner], got.Name)
 		l.mu.Unlock()
 	}
+	if l.inventory != nil && (allow == nil || allow()) {
+		if err := l.settleOrphanHeldDrainsLocked(owner); err != nil {
+			firstErr = errors.Join(firstErr, err)
+		}
+	}
 	return false, firstErr
+}
+
+// settleOrphanHeldDrainsLocked transitions any unadopted held drains whose
+// name has no live record left to draining, so expireRestored bounds their
+// lifetime when a replacement instance never commits LOCAL_SID. Caller holds opMu.
+func (l *LocalSIDSet) settleOrphanHeldDrainsLocked(owner bpf.OwnerTag) error {
+	l.mu.Lock()
+	orphanHeld := make(map[string]bool)
+	for _, got := range l.draining[owner] {
+		if got.drain.phase != drainHeld || (!got.fromInventory && !got.awaitingRedeclare) {
+			continue
+		}
+		if _, hasLive := l.live[owner][got.Name]; !hasLive {
+			orphanHeld[got.Name] = true
+		}
+	}
+	l.mu.Unlock()
+	if len(orphanHeld) == 0 {
+		return nil
+	}
+	if err := l.catchUp(); err != nil {
+		return err
+	}
+	to := l.settlements(owner, orphanHeld)
+	if len(to) == 0 {
+		return nil
+	}
+	if err := l.writePhases(owner, to); err != nil {
+		return fmt.Errorf("record that orphaned held local SIDs now drain: %w", err)
+	}
+	l.mu.Lock()
+	l.applyDrainsLocked(owner, to)
+	l.mu.Unlock()
+	return nil
 }

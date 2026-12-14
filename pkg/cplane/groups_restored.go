@@ -183,6 +183,10 @@ func (p *PluginOps) hasUnadoptedSIDs() bool {
 	return p.localSIDs != nil && p.localSIDs.HasUnadopted(p.owner)
 }
 
+func (p *PluginOps) holdsPreservedSIDs() bool {
+	return p.hasUnadoptedSIDs() || (p.localSIDs != nil && p.localSIDs.HoldsDraining(p.owner))
+}
+
 // decideRestored decides the restart for the plugin's restored groups and
 // unadopted local SIDs. It reports whether it holds any, which then need a
 // replay begun after the decision.
