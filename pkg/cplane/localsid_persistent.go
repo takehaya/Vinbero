@@ -448,6 +448,35 @@ func (l *LocalSIDSet) removePersistent(owner bpf.OwnerTag, got AllocatedSID) err
 	})
 }
 
+// removePersistentSettling removes got and settles any held drains of got.Name
+// in the same atomic inventory write, so a write failure leaves both untouched
+// for the next retry.
+func (l *LocalSIDSet) removePersistentSettling(owner bpf.OwnerTag, got AllocatedSID) error {
+	if err := l.prepareSIDRemoval(owner, got); err != nil {
+		return err
+	}
+	if err := l.removePersistentEntry(owner, got); err != nil {
+		return err
+	}
+	to := l.settlements(owner, map[string]bool{got.Name: true})
+	records := l.inventoryRecords(owner, got.Name)
+	for i := range records {
+		r := &records[i]
+		next, ok := to[drainKey{r.Name, r.Generation}]
+		if !ok || !r.Draining || r.Owner != owner {
+			continue
+		}
+		r.DrainDeadline = max(next.deadline.Unix(), 1)
+		r.DrainPhase = next.stored().String()
+	}
+	return l.writeDropping(records, func() {
+		l.raiseGenerationLocked(owner, got.Name, got.generation)
+		delete(l.live[owner], got.Name)
+		l.trimHighGenLocked(owner, got.Name)
+		l.applyDrainsLocked(owner, to)
+	})
+}
+
 // prepareSIDRemoval marks got unconfirmed, so DecapSID stops answering with
 // it, and runs the change hook while its dispatch entry is still in place:
 // routes naming the SID are withdrawn while it still forwards. If the hook
@@ -642,10 +671,9 @@ func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) 
 	sort.Slice(stale, func(i, j int) bool { return stale[i].Name < stale[j].Name })
 	remove := l.remove
 	if l.inventory != nil {
-		remove = l.removePersistent
+		remove = l.removePersistentSettling
 	}
 	var firstErr error
-	removed := make(map[string]bool, len(stale))
 	for _, got := range stale {
 		if allow != nil && !allow() {
 			return true, firstErr
@@ -662,15 +690,6 @@ func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) 
 		l.mu.Lock()
 		delete(l.live[owner], got.Name)
 		l.mu.Unlock()
-		removed[got.Name] = true
-	}
-	if l.inventory != nil && len(removed) > 0 && (allow == nil || allow()) {
-		if err := l.catchUp(); err != nil {
-			return false, errors.Join(firstErr, err)
-		}
-		if err := l.settleNamesLocked(owner, removed); err != nil {
-			firstErr = errors.Join(firstErr, err)
-		}
 	}
 	return false, firstErr
 }

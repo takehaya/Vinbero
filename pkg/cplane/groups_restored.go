@@ -267,6 +267,11 @@ func (p *PluginOps) expireUnadoptedSIDsLocked() bool {
 	if cleanupPending {
 		return true
 	}
+	if err := p.localSIDs.CatchUp(); err != nil {
+		p.logger.Warn("could not catch up local SID inventory before releasing unadopted SIDs; retrying",
+			zap.Error(err))
+		return true
+	}
 	if err := p.withdrawAddressesLocked(context.Background(), p.localSIDs.UnadoptedDropAddresses(p.owner)); err != nil {
 		p.logger.Warn("could not withdraw routes naming unadopted local SIDs before release; retrying",
 			zap.Error(err))

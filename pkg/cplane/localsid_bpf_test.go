@@ -270,6 +270,7 @@ func TestHandoverDrainKeepsTheVRFGrantBPF(t *testing.T) {
 	}
 	now := time.Now()
 	for _, at := range []time.Time{now, now.Add(drainGrace)} {
+		set.now = func() time.Time { return at }
 		if _, err := set.drainStep(ownerA, at, func(netip.Addr) bool { return false }); err != nil {
 			t.Fatal(err)
 		}

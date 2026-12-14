@@ -440,22 +440,6 @@ func (l *LocalSIDSet) settleReleasedLocked(owner bpf.OwnerTag, desired []LocalSI
 	return nil
 }
 
-// settleNamesLocked settles held drains for the named SIDs after their current
-// records were removed without a new declaration. Caller holds opMu.
-func (l *LocalSIDSet) settleNamesLocked(owner bpf.OwnerTag, names map[string]bool) error {
-	to := l.settlements(owner, names)
-	if len(to) == 0 {
-		return nil
-	}
-	if err := l.writePhases(owner, to); err != nil {
-		return fmt.Errorf("record that the old addresses of removed local SIDs now drain: %w", err)
-	}
-	l.mu.Lock()
-	l.applyDrainsLocked(owner, to)
-	l.mu.Unlock()
-	return nil
-}
-
 // settlements is the state evSettled moves each held drain of names to.
 func (l *LocalSIDSet) settlements(owner bpf.OwnerTag, names map[string]bool) map[drainKey]drainState {
 	now := l.now()

@@ -1000,6 +1000,9 @@ func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
 	res, err := p.advertise.Apply(context.Background(), p.owner, txn.routes, p.quotas.MaxAdvertisedRoutes)
 	if err != nil {
+		if res.Created > 0 || res.Updated > 0 {
+			p.advertisedIndependently = true
+		}
 		return fmt.Errorf("apply commit: %w", err)
 	}
 	p.logger.Info("plugin advertisement set applied",
@@ -1519,6 +1522,19 @@ func (p *PluginOps) handoffFlushed() {
 	p.handoffKept = false
 }
 
+// handoffPreservedSIDs records that the successor kept persistent local SIDs
+// from this retired generation even when headend groups were flushed (e.g. on
+// config change). Returns false if an unclean input report already arrived.
+func (p *PluginOps) handoffPreservedSIDs() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.handoffUnclean || p.inputFault != "" || p.inputCleanupPending {
+		return false
+	}
+	p.handoffKept = true
+	return true
+}
+
 // markUnclean records that this replaced generation left an event, a drop,
 // a trap or an accepted delivery unprocessed. Before the handoff is decided
 // it makes the handoff unclean so the successor flushes. After a decision
@@ -1527,8 +1543,8 @@ func (p *PluginOps) handoffFlushed() {
 func (p *PluginOps) markUnclean() (late bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.handoffUnclean = true
 	if !p.handoffDecided {
-		p.handoffUnclean = true
 		return false
 	}
 	return p.handoffKept
