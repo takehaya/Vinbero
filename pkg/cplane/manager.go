@@ -207,6 +207,11 @@ type Manager struct {
 	// such a plugin may have routes naming its drains even after it
 	// stopped, so the drain loop never advances its drains without routes.
 	ran map[string]bool
+	// flushPending holds plugin names whose previous strict-input replacement
+	// required a full Flush that failed partway (removing the plugin from
+	// m.plugins). A retry with old == nil must finish Flush before entering
+	// any SID preservation path. Guarded by mu.
+	flushPending map[string]bool
 	// routelessFrom is when a drain may first advance without routes:
 	// ManagerConfig.PeerRoutesHeldUntil.
 	routelessFrom time.Time
@@ -242,11 +247,12 @@ type Manager struct {
 // unregistration and a restart can all touch the same plugin from
 // different goroutines.
 type plugin struct {
-	input  *inputDelivery
-	config []byte
-	name   string
-	reg    Registration
-	inst   pluginInstance
+	input      *inputDelivery
+	config     []byte
+	name       string
+	firstStart bool
+	reg        Registration
+	inst       pluginInstance
 	// Compatible replacements share compiled code, never a guest instance.
 	// Each generation owns a lease until its worker and runtime have closed.
 	compilationCache wazero.CompilationCache
@@ -455,6 +461,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		groupResyncDelay: groupResyncDelay,
 		plugins:          make(map[string]*plugin),
 		ran:              make(map[string]bool),
+		flushPending:     make(map[string]bool),
 		routelessFrom:    cfg.PeerRoutesHeldUntil,
 		unrestored:       make(map[string]UnrestoredPlugin),
 	}
@@ -934,6 +941,7 @@ func (m *Manager) installPluginGeneration(
 	// stats sees this generation without a refusal its predecessor shows.
 	m.shareRefusalLocked(reg.Name, p.ops)
 	m.plugins[reg.Name] = p
+	p.firstStart = !m.ran[reg.Name]
 	m.ran[reg.Name] = true
 	p.cancel = cancel
 	handOverSources(old, p, preserveInput)
@@ -1105,7 +1113,10 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 // worker: its final in-flight call may have discovered an input/output
 // fault.
 func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
-	if old == nil && m.adoptRestored(ctx, reg, p) {
+	if m.isFlushPending(reg.Name) {
+		return m.flushPendingOwner(ctx, reg, p)
+	}
+	if old == nil && p.firstStart && m.adoptRestored(ctx, reg, p) {
 		return nil
 	}
 	// Restored groups are not carried across a running re-registration:
@@ -1129,10 +1140,7 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 			zap.String("plugin", reg.Name), zap.Error(err))
 	}
 	if old != nil && old.ops.hasStrictInputFault() {
-		if err := p.ops.Flush(); err != nil {
-			return m.failPrune(ctx, reg, p, 0, err)
-		}
-		return nil
+		return m.flushPendingOwner(ctx, reg, p)
 	}
 	if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
 		return m.failPrune(ctx, reg, p, removed, err)
@@ -1141,10 +1149,33 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 			zap.String("plugin", reg.Name), zap.Int("removed", removed))
 	}
 	if old != nil && p.ops.holdsPreservedSIDs() && !old.ops.handoffPreservedSIDs() {
-		if err := p.ops.Flush(); err != nil {
-			return m.failPrune(ctx, reg, p, 0, err)
-		}
+		return m.flushPendingOwner(ctx, reg, p)
 	}
+	return nil
+}
+
+func (m *Manager) isFlushPending(name string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.flushPending[name]
+}
+
+func (m *Manager) setFlushPending(name string, pending bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pending {
+		m.flushPending[name] = true
+		return
+	}
+	delete(m.flushPending, name)
+}
+
+func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin) error {
+	m.setFlushPending(reg.Name, true)
+	if err := p.ops.Flush(); err != nil {
+		return m.failPrune(ctx, reg, p, 0, err)
+	}
+	m.setFlushPending(reg.Name, false)
 	return nil
 }
 
@@ -1418,6 +1449,7 @@ func (m *Manager) Forget(name string) error {
 	if err := m.store.Remove(name); err != nil {
 		return fmt.Errorf("cplane: remove plugin %q from the store: %w", name, err)
 	}
+	m.setFlushPending(name, false)
 	m.clearUnrestored(name)
 	// Belt and suspenders: a plugin recorded as unrestored should not also be
 	// in the running registry (the guard above refuses that), and failPrune
