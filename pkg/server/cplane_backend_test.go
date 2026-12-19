@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -80,5 +81,71 @@ func TestCplaneRegisterUndeliveredFamilyIsInvalidArgument(t *testing.T) {
 	}))
 	if connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), "vpnv4|") || strings.Contains(err.Error(), "ipv4_unicast") {
 		t.Fatalf("misspelled family: %v", err)
+	}
+}
+
+// Whatever is wrong with a registration's request reaches the caller as an
+// invalid argument, not as a failure of the daemon. What another registration
+// holds is a failed precondition.
+func TestCplaneRegisterRefusalCodes(t *testing.T) {
+	m, err := cplane.NewManager(cplane.ManagerConfig{AllowNative: true, Headend: struct{ cplane.HeadendMapOps }{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(context.Background())
+	s := &PluginServer{cplane: m, logger: zap.NewNop()}
+	input := func(change func(*v1.CplaneInputPolicy, *v1.CplaneInputContext, *v1.CplaneInputGrant)) *v1.CplanePluginRegisterRequest {
+		g := &v1.CplaneInputGrant{Families: []string{"mup_ipv4", "evpn"}, RouteTargets: []string{"65000:1"}}
+		c := &v1.CplaneInputContext{Name: "c", Grants: []*v1.CplaneInputGrant{g}}
+		p := &v1.CplaneInputPolicy{Version: 1, Contexts: []*v1.CplaneInputContext{c}}
+		change(p, c, g)
+		return &v1.CplanePluginRegisterRequest{Input: p}
+	}
+	type (
+		policy  = *v1.CplaneInputPolicy
+		inputCt = *v1.CplaneInputContext
+		grant   = *v1.CplaneInputGrant
+	)
+	for name, req := range map[string]*v1.CplanePluginRegisterRequest{
+		"grant without route targets": input(func(_ policy, _ inputCt, g grant) { g.RouteTargets = nil }),
+		"unknown family in a grant":   input(func(_ policy, _ inputCt, g grant) { g.Families = []string{"nonsense"} }),
+		"malformed route target":      input(func(_ policy, _ inputCt, g grant) { g.RouteTargets = []string{"nonsense"} }),
+		"malformed prefix":            input(func(_ policy, _ inputCt, g grant) { g.Prefixes = []string{"nonsense"} }),
+		"malformed peer":              input(func(_ policy, _ inputCt, g grant) { g.Peers = []string{"nonsense"} }),
+		"malformed endpoint":          input(func(_ policy, c inputCt, _ grant) { c.EndpointPrefixes = []string{"nonsense"} }),
+		"malformed TEID":              input(func(_ policy, c inputCt, _ grant) { c.TeidPrefixes = []string{"1/33"} }),
+		"undelegable MUP type":        input(func(_ policy, c inputCt, _ grant) { c.DelegateMupTypes = []uint32{1} }),
+		"EVPN without a bridge domain": input(func(_ policy, c inputCt, _ grant) {
+			c.DelegateEvpn = true
+		}),
+		"delegation without the capability": input(func(_ policy, c inputCt, _ grant) { c.DelegateMupTypes = []uint32{3} }),
+		"policy version":                    input(func(p policy, _ inputCt, _ grant) { p.Version = 2 }),
+		"path limit":                        input(func(p policy, _ inputCt, _ grant) { p.MaxPaths = 1 << 30 }),
+		"batch limit":                       input(func(p policy, _ inputCt, _ grant) { p.MaxBatchEvents = 17 }),
+		"stale time":                        input(func(p policy, _ inputCt, _ grant) { p.StaleSeconds = 31 }),
+		"stale time beyond the SID hold":    input(func(p policy, _ inputCt, _ grant) { p.StaleSeconds = 30 }),
+		"plugin name":                       {Name: "a/b"},
+		"scope short of the capabilities": {Capabilities: []string{"headend"},
+			Scope: &v1.CplanePluginScope{Locators: []string{"main"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if req.Name == "" {
+				req.Name = "bgp-observer"
+			}
+			req.Backend, req.NativeId = "native", "bgp-observer"
+			_, err := s.CplanePluginRegister(context.Background(), connect.NewRequest(req))
+			var invalid *cplane.InvalidRegistrationError
+			if connect.CodeOf(err) != connect.CodeInvalidArgument || !errors.As(err, &invalid) {
+				t.Fatalf("register = %v, want an invalid argument", err)
+			}
+		})
+	}
+	for _, err := range []error{cplane.ErrInputPolicyHeld, cplane.ErrGrantHeld} {
+		if code := connect.CodeOf(cplaneRPCError(fmt.Errorf("register: %w", err))); code != connect.CodeFailedPrecondition {
+			t.Errorf("%v maps to %v", err, code)
+		}
+	}
+	if code := connect.CodeOf(cplaneRPCError(errors.New("map write failed"))); code != connect.CodeInternal {
+		t.Errorf("a daemon failure maps to %v", code)
 	}
 }

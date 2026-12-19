@@ -15,7 +15,6 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
-	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
@@ -304,24 +303,24 @@ func parseBehaviors(codepoints []uint32) ([]uint16, error) {
 }
 
 // cplaneRPCError maps a manager failure onto a Connect code an operator can
-// act on: a module or a name the daemon refused is the caller's to fix,
-// everything else is the daemon's.
+// act on: a registration refused for what it asks is the caller's to fix, one
+// that asks for what something else holds has to wait for it, and everything
+// else is the daemon's.
 func cplaneRPCError(err error) error {
+	var invalid *cplane.InvalidRegistrationError
 	switch {
 	case errors.Is(err, cplane.ErrNativeDisabled):
 		return connect.NewError(connect.CodePermissionDenied, err)
-	case errors.Is(err, wasm.ErrAdmission),
+	case errors.As(err, &invalid),
+		errors.Is(err, wasm.ErrAdmission),
 		errors.Is(err, demux.ErrUnclaimable),
-		errors.Is(err, bgp.ErrFamilyNotDelivered),
-		errors.Is(err, cplane.ErrScopeDoesNotCoverCapabilities),
-		errors.Is(err, bpf.ErrBundleNameInvalid),
-		errors.Is(err, bpf.ErrBundleNameTooLong):
-		// The module, the codepoint, the family, the name or the
-		// scope/capability combination is wrong, and the caller is holding
-		// all of them.
+		errors.Is(err, bgp.ErrFamilyNotDelivered):
+		// The request itself is wrong, or the module or the codepoint in
+		// it, and the caller is holding all of them.
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	case errors.Is(err, cplane.ErrLeaseHeld),
 		errors.Is(err, cplane.ErrGrantHeld),
+		errors.Is(err, cplane.ErrInputPolicyHeld),
 		errors.Is(err, demux.ErrBehaviorHeld):
 		// Nothing is wrong with the request; something else holds what it
 		// asked for, and the caller decides what gives.

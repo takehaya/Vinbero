@@ -77,7 +77,8 @@ func (l Limits) withDefaults() Limits {
 // RPC layer can map a rejected module to InvalidArgument and a runaway one
 // to something an operator reads differently.
 var (
-	// ErrAdmission means the module was refused before it ever ran.
+	// ErrAdmission means the module was refused before it was delivered an
+	// event, or refused the config it was registered with.
 	ErrAdmission = errors.New("wasm: module rejected")
 	// ErrCallTimeout means a call exceeded its budget; the instance is
 	// gone and must be re-instantiated.
@@ -462,7 +463,7 @@ func (i *Instance) configure(ctx context.Context, blob []byte) error {
 		return fmt.Errorf("wasm: %s: %w", ExportConfigure, err)
 	}
 	if rc != 0 {
-		return fmt.Errorf("wasm: %s rejected the config (status %d)", ExportConfigure, int32(rc))
+		return fmt.Errorf("%w: %s rejected the config (status %d)", ErrAdmission, ExportConfigure, int32(rc))
 	}
 	return nil
 }
