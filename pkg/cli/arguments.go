@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 
@@ -34,15 +35,14 @@ func refuseStrayArguments(cmds []*cli.Command) {
 		// the parser reports that without calling Before. After still runs
 		// then, and its error is added to the parser's.
 		cmd.After = func(c *cli.Context) error {
+			var err error
 			if after != nil {
-				if err := after(c); err != nil {
-					return err
-				}
+				err = after(c)
 			}
-			if !missesRequiredFlag(c) {
-				return nil // Before ran, and has refused the word itself
+			if missesRequiredFlag(c) { // else Before ran and has checked
+				err = errors.Join(err, strayArgumentError(c))
 			}
-			return strayArgumentError(c)
+			return err
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
 	"github.com/urfave/cli/v2"
 )
 
@@ -148,6 +151,21 @@ func TestFlushRefusesSpacedYesValue(t *testing.T) {
 	}
 }
 
+// The commands that take positional arguments send all of them.
+func TestPositionalArgumentsReachTheRequest(t *testing.T) {
+	release := &rpc[v1.SidHoldReleaseRequest, v1.SidHoldReleaseResponse]{procedure: vinberov1connect.SidFunctionServiceSidHoldReleaseProcedure}
+	get := &rpc[v1.HeadendGroupGetRequest, v1.HeadendGroupGetResponse]{
+		procedure: vinberov1connect.HeadendGroupServiceHeadendGroupGetProcedure,
+		resp:      &v1.HeadendGroupGetResponse{Group: &v1.HeadendGroup{GroupId: 7}},
+	}
+	checkRequests(t, []fakeRPC{release, get}, []requestCase{
+		{name: "hold release", args: []string{"sid", "hold", "release", "fd00::1/128", "fd00::2/128"},
+			rpc: release, want: &v1.SidHoldReleaseRequest{TriggerPrefixes: []string{"fd00::1/128", "fd00::2/128"}}},
+		{name: "headend-group get", args: []string{"headend-group", "get", "7"},
+			rpc: get, want: &v1.HeadendGroupGetRequest{GroupId: 7}},
+	})
+}
+
 // refuseStrayArguments keeps a command's own hooks.
 func TestRefuseStrayArgumentsKeepsHooks(t *testing.T) {
 	var calls []string
@@ -162,5 +180,20 @@ func TestRefuseStrayArgumentsKeepsHooks(t *testing.T) {
 	}
 	if want := []string{"before", "action", "after"}; !slices.Equal(calls, want) {
 		t.Errorf("calls = %v, want %v", calls, want)
+	}
+
+	// A failing After does not hide the word from the user.
+	failing := &cli.Command{
+		Name:  "c",
+		Flags: []cli.Flag{confirmFlag()},
+		After: func(*cli.Context) error { return errors.New("cleanup failed") },
+	}
+	refuseStrayArguments([]*cli.Command{failing})
+	app = &cli.App{Name: "app", Writer: io.Discard, Commands: []*cli.Command{failing}}
+	err := app.Run([]string{"app", "c", "stray", "--yes"})
+	for _, want := range []string{`"yes" not set`, "cleanup failed", `unexpected argument "stray"`} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to contain %q", err, want)
+		}
 	}
 }
