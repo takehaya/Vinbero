@@ -124,10 +124,11 @@ func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
 // installUnicastLocked installs p's route over the most preferred next hop the
 // kernel takes, which ends what was pending for p. When it takes none, the
 // route written before stays and p is pending: removing that route instead
-// could leave an announced prefix without one for good. Only when every path
-// has the next hop of that route is it known to be right, and nothing is
-// pending. A prefix without a route does not become pending either: its
-// install is tried again by the next event only. Callers hold a.unicast.mu.
+// could leave an announced prefix without one for good. Two prefixes do not
+// become pending: one whose paths all have the next hop of that route, and one
+// without a route, whose install is tried again by the next event only. One
+// that is pending stays so until a write succeeds, since a failed write does
+// not tell what the kernel holds. Callers hold a.unicast.mu.
 func (a *Applier) installUnicastLocked(p netip.Prefix) error {
 	u := a.unicast
 	prefix := zap.String("prefix", p.String())
@@ -146,12 +147,8 @@ func (a *Applier) installUnicastLocked(p netip.Prefix) error {
 		u.installed[p] = nh
 		return nil
 	}
-	if nh, ok := u.installed[p]; ok {
-		if len(hops) == 1 && hops[0] == nh {
-			delete(u.pending, p)
-		} else {
-			u.pending[p] = struct{}{}
-		}
+	if nh, ok := u.installed[p]; ok && (len(hops) != 1 || hops[0] != nh) {
+		u.pending[p] = struct{}{}
 	}
 	return errors.Join(refused...)
 }

@@ -264,14 +264,20 @@ func TestUnicastFailedRewriteIsNotPending(t *testing.T) {
 	if pending, installed := unicastState(a, sharedPrefix); pending || !installed || requests.Load() != 0 {
 		t.Errorf("pending %v, installed %v, requests %d; want installed only", pending, installed, requests.Load())
 	}
-	// Moving to hopC fails and is pending; moving back ends that.
+	// Moving to hopC fails and is pending, and stays so when moving back fails
+	// too: the kernel may have taken hopC.
 	a.Apply(unicastFrom(fromA, sharedPrefix, hopC))
 	if pending, _ := unicastState(a, sharedPrefix); !pending {
 		t.Error("not pending with a route over a next hop nobody announces")
 	}
 	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
-	if err := a.ReconcileTracked(); err != nil {
-		t.Errorf("ReconcileTracked = %v, want nothing left to do", err)
+	if pending, _ := unicastState(a, sharedPrefix); !pending {
+		t.Error("a failed write ended the pending one")
+	}
+	clear(kf.refuse)
+	before := kf.writes
+	if err := a.ReconcileTracked(); err != nil || kf.writes != before+1 {
+		t.Errorf("ReconcileTracked = %v with %d writes, want hopA written once", err, kf.writes-before)
 	}
 	wantGateway(t, kf, hopA)
 }
