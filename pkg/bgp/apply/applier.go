@@ -199,6 +199,8 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 	a.vpnGroups.reset()
 	if a.retained != nil {
 		a.retainEarlierRun(dp)
+	} else {
+		a.removeEarlierRunUnicast()
 	}
 	return a
 }

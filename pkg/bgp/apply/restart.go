@@ -25,7 +25,7 @@ type retainedState struct {
 	// triggers are the VPN trigger entries owned by OwnerBGPVPN(localASN),
 	// by destination. Their groups are vpnGroupTable.retainedIDs.
 	triggers map[vpnDestKey]struct{}
-	// unicast are the kernel routes tagged RTPROT_BGP.
+	// unicast are the prefixes of the kernel routes (fib.Injector.List).
 	unicast []netip.Prefix
 }
 
@@ -39,8 +39,8 @@ type retainedInventory interface {
 // WithGracefulRestart keeps the forwarding state of the GracefulRestartFamilies
 // an earlier run left: the VPN trigger entries and ECMP groups its applier
 // wrote, and the kernel routes it installed for unicast routes. Without it
-// the applier removes the earlier run's groups at construction, and the boot
-// removes the triggers (PurgeBuiltinHeadends). The routes BGP delivers again
+// the applier removes the earlier run's groups and kernel routes at
+// construction, and the boot removes the triggers (PurgeBuiltinHeadends). The routes BGP delivers again
 // overwrite what they find; SweepRetained removes the rest.
 func WithGracefulRestart() Option {
 	return func(a *Applier) {
@@ -101,6 +101,36 @@ func (a *Applier) retainEarlierRun(dp dataPlane) {
 		zap.Int("vpn_triggers", len(a.retained.triggers)),
 		zap.Int("vpn_groups", len(a.vpnGroups.retainedIDs)),
 		zap.Int("unicast_routes", len(a.retained.unicast)))
+}
+
+// removeEarlierRunUnicast removes the kernel routes an earlier run left: it
+// was killed, could not remove them at shutdown, or ran with graceful
+// restart. It runs from NewApplier without graceful restart, before any route
+// arrives. A route it cannot remove is pending removal, and the tracked pass
+// is asked for.
+func (a *Applier) removeEarlierRunUnicast() {
+	routes, err := a.fib.List()
+	if err != nil {
+		a.logger.Error("list the kernel routes an earlier run installed; they are not removed", zap.Error(err))
+		return
+	}
+	a.unicast.mu.Lock()
+	defer a.unicast.mu.Unlock()
+	failed := false
+	removed := 0
+	for _, r := range routes {
+		if err := a.removeUnicastLocked(r.Prefix); err != nil {
+			failed = true
+			a.logger.Error("remove a unicast route an earlier run installed",
+				zap.String("prefix", r.Prefix.String()), zap.Error(err))
+			continue
+		}
+		removed++
+	}
+	if removed > 0 {
+		a.logger.Info("removed the unicast routes an earlier run installed", zap.Int("routes", removed))
+	}
+	a.flushTrackedFailure(&failed)
 }
 
 // RetainedSweep is what SweepRetained removed and failed to remove. Unicast
