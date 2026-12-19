@@ -1388,11 +1388,14 @@ func (m *Manager) clearUnrestored(name string) {
 }
 
 // Unrestored lists the plugins the store held that would not start,
-// sorted by name.
+// sorted by name. Each is the caller's own copy, without the input policy
+// and scope the manager keeps reserved for the plugin.
 func (m *Manager) Unrestored() []UnrestoredPlugin {
 	m.unrestoredMu.Lock()
 	out := make([]UnrestoredPlugin, 0, len(m.unrestored))
 	for _, u := range m.unrestored {
+		u.Behaviors = slices.Clone(u.Behaviors)
+		u.input, u.scope = nil, Scope{}
 		out = append(out, u)
 	}
 	m.unrestoredMu.Unlock()
