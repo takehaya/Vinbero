@@ -151,7 +151,7 @@ func withdrawUnicast(a *Applier, p netip.Prefix) {
 	})
 }
 
-// unicastState reports whether p is pending removal and whether the applier
+// unicastState reports whether p is pending and whether the applier
 // records it as installed.
 func unicastState(a *Applier, p netip.Prefix) (pending, installed bool) {
 	a.unicast.mu.Lock()

@@ -24,7 +24,7 @@ const (
 	vpnReplayMaxRetries = 6
 	// vpnReplayFailureCooldown is how long, after a series gave up, a
 	// retry asked for by a failed write (requestTrackedAfterFailure) is
-	// ignored. A write that keeps failing is hit again by every route event
+	// put off. A write that keeps failing is hit again by every route event
 	// that reconciles it, and each would otherwise start a new series of
 	// passes. Five minutes keeps such a failure to one series (seven
 	// passes) per five minutes; a request that is not caused by a failure

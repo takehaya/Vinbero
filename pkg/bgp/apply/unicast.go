@@ -17,9 +17,9 @@ import (
 // installed are the prefixes this run installed, kept only under graceful
 // restart so the sweep can tell them from the earlier run's (nil otherwise).
 //
-// pending are the prefixes whose kernel route is not what BGP last asked for
-// because a removal failed, with what is still to be done. A pending prefix
-// is not installed, and it is not forgotten: the tracked pass
+// pending are the prefixes whose removal failed and whose last kernel write
+// since then has not succeeded either, with what is still to be done. A
+// pending prefix is not recorded as installed, and it is not forgotten: the tracked pass
 // (ReconcileTracked) does it again. It is kept with and without graceful
 // restart, since without it nothing else records such a route.
 //
