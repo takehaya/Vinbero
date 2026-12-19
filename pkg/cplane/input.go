@@ -286,7 +286,7 @@ func parseInputContext(c *v1.CplaneInputContext, families []bgp.Family) (inputCo
 		ctx.teids = append(ctx.teids, p)
 	}
 	for _, t := range c.DelegateMupTypes {
-		if t != 3 && t != 4 {
+		if !delegableMUPType(t) {
 			return inputContext{}, fmt.Errorf("input %q: only MUP ST1/ST2 may be delegated", c.Name)
 		}
 	}
@@ -809,30 +809,67 @@ func (m *Manager) reserveInputDelegation(reg Registration) bool {
 // it delegates. For a policy parseInputPolicy accepts, it delegates the same
 // routes. Nothing in it is refused: what has no bearing on a delegation is
 // ignored, such as a family that has since left the configuration, and a
-// restriction that cannot be read no longer restricts. The context still
-// bounds the delegation to its bridge domain, or to its VRF and MUP route
-// types.
+// restriction that is missing or cannot be read does not restrict. The context
+// still bounds the delegation to its bridge domain, or to its VRF and the MUP
+// route types that can be delegated.
 func storedDelegation(raw *v1.CplaneInputPolicy) *inputPolicy {
 	policy := &inputPolicy{spec: raw}
 	for _, c := range raw.GetContexts() {
 		if c == nil {
 			continue
 		}
+		c = proto.Clone(c).(*v1.CplaneInputContext)
+		c.DelegateMupTypes = slices.DeleteFunc(c.DelegateMupTypes, func(t uint32) bool { return !delegableMUPType(t) })
 		ctx := inputContext{spec: c}
 		for _, g := range c.Grants {
-			grant := inputGrant{families: map[string]bool{}}
-			for _, f := range g.GetFamilies() {
-				grant.families[f] = true
-			}
-			// Each is nil, which matches every route, when an entry is malformed.
-			grant.rts, _ = inputRouteTargets(g.GetRouteTargets())
-			grant.prefixes, _ = inputPrefixes(g.GetPrefixes(), false)
-			grant.peers, _ = inputPrefixes(g.GetPeers(), true)
-			ctx.grants = append(ctx.grants, grant)
+			ctx.grants = append(ctx.grants, storedGrant(g))
+		}
+		if len(c.DelegateMupTypes) > 0 {
+			ctx.grantUnnamed("mup_ipv4", "mup_ipv6")
+		}
+		if c.DelegateEvpn {
+			ctx.grantUnnamed("evpn")
 		}
 		policy.contexts = append(policy.contexts, ctx)
 	}
 	return policy
+}
+
+// storedGrant reads a grant of a stored policy. A list with a malformed entry
+// is left nil, which matches every route.
+func storedGrant(g *v1.CplaneInputGrant) inputGrant {
+	grant := inputGrant{families: map[string]bool{}}
+	for _, f := range g.GetFamilies() {
+		grant.families[f] = true
+	}
+	grant.rts, _ = inputRouteTargets(g.GetRouteTargets())
+	grant.prefixes, _ = inputPrefixes(g.GetPrefixes(), false)
+	grant.peers, _ = inputPrefixes(g.GetPeers(), true)
+	return grant
+}
+
+// grantUnnamed grants every route of the families when no grant of the context
+// names any of them. A delegation is accepted only with such a grant, so what
+// it was restricted to is missing from the stored policy.
+func (c *inputContext) grantUnnamed(families ...string) {
+	for _, g := range c.grants {
+		for _, f := range families {
+			if g.families[f] {
+				return
+			}
+		}
+	}
+	grant := inputGrant{families: map[string]bool{}}
+	for _, f := range families {
+		grant.families[f] = true
+	}
+	c.grants = append(c.grants, grant)
+}
+
+// delegableMUPType reports whether t is a session type, the only MUP routes a
+// policy may delegate.
+func delegableMUPType(t uint32) bool {
+	return t == uint32(bgp.MUPRouteTypeT1ST) || t == uint32(bgp.MUPRouteTypeT2ST)
 }
 
 func (m *Manager) delegationMatcher(p *inputPolicy) func(bgp.RouteEvent) bool {

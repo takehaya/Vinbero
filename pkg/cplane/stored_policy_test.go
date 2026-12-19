@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -55,6 +58,19 @@ func TestStoredPolicyThatNoLongerParsesKeepsItsDelegation(t *testing.T) {
 			change: func(r *Registration) {
 				r.Input.Contexts[0].Grants[0].RouteTargets = []string{"65000:8", "nonsense"}
 			}, reason: `route target "nonsense"`, widened: true},
+		{name: "a peer that cannot be read",
+			change: func(r *Registration) {
+				r.Input.Contexts[0].Grants[0].Peers = []string{"198.51.100.1", "nonsense"}
+			}, reason: "input \"mobile\""},
+		{name: "a prefix that cannot be read",
+			change: func(r *Registration) {
+				r.Input.Contexts[0].Grants[0].Prefixes = []string{"203.0.113.0/24", "nonsense"}
+			}, reason: `invalid prefix "nonsense"`},
+		{name: "no grant",
+			change: func(r *Registration) { r.Input.Contexts[0].Grants = nil }, reason: "grant count", widened: true},
+		{name: "an empty family list",
+			change: func(r *Registration) { r.Input.Contexts[0].Grants[0].Families = nil },
+			reason: "invalid grant bounds", widened: true},
 		{name: "a limit that is now too high",
 			change: func(r *Registration) { r.Input.MaxPaths = 1 << 30 }, reason: "max_paths exceeds"},
 		{name: "a version this daemon does not know",
@@ -159,26 +175,28 @@ func routeTarget(t *testing.T, rt string) []byte {
 }
 
 // What a policy delegates is the same whether it is read to run the plugin or
-// to keep its delegation.
+// to keep its delegation. st1 and st2 say whether it delegates the fixture's
+// session routes; a discovery route is never delegated.
 func TestStoredDelegationMatchesTheParsedPolicy(t *testing.T) {
 	events := mupFixture(t)
-	for name, change := range map[string]func(*v1.CplaneInputContext){
-		"as is":                func(*v1.CplaneInputContext) {},
-		"another route target": func(c *v1.CplaneInputContext) { c.Grants[0].RouteTargets = []string{"65000:8"} },
-		"another peer":         func(c *v1.CplaneInputContext) { c.Grants[0].Peers = []string{"198.51.100.1"} },
-		"every peer":           func(c *v1.CplaneInputContext) { c.Grants[0].Peers = []string{"0.0.0.0/0", "::/0"} },
-		"another prefix":       func(c *v1.CplaneInputContext) { c.Grants[0].Prefixes = []string{"203.0.113.0/24"} },
-		"some prefixes":        func(c *v1.CplaneInputContext) { c.Grants[0].Prefixes = []string{"10.0.0.0/8"} },
-		"another family": func(c *v1.CplaneInputContext) {
-			c.Grants[0].Families = []string{"mup_ipv6", "evpn"}
-		},
-		"one type":    func(c *v1.CplaneInputContext) { c.DelegateMupTypes = []uint32{4} },
-		"another VRF": func(c *v1.CplaneInputContext) { c.MupVrf = "red" },
-		"none":        func(c *v1.CplaneInputContext) { c.DelegateMupTypes, c.DelegateEvpn = nil, false },
+	for name, tc := range map[string]struct {
+		change   func(*v1.CplaneInputContext)
+		st1, st2 bool
+	}{
+		"as is":                {func(*v1.CplaneInputContext) {}, true, true},
+		"another route target": {func(c *v1.CplaneInputContext) { c.Grants[0].RouteTargets = []string{"65000:8"} }, false, false},
+		"another peer":         {func(c *v1.CplaneInputContext) { c.Grants[0].Peers = []string{"198.51.100.1"} }, false, false},
+		"every peer":           {func(c *v1.CplaneInputContext) { c.Grants[0].Peers = []string{"0.0.0.0/0", "::/0"} }, true, true},
+		"another prefix":       {func(c *v1.CplaneInputContext) { c.Grants[0].Prefixes = []string{"203.0.113.0/24"} }, false, false},
+		"one prefix":           {func(c *v1.CplaneInputContext) { c.Grants[0].Prefixes = []string{"10.0.0.0/8"} }, true, false},
+		"another family":       {func(c *v1.CplaneInputContext) { c.Grants[0].Families = []string{"mup_ipv6", "evpn"} }, false, false},
+		"one type":             {func(c *v1.CplaneInputContext) { c.DelegateMupTypes = []uint32{4} }, false, true},
+		"another VRF":          {func(c *v1.CplaneInputContext) { c.MupVrf = "red" }, false, false},
+		"none":                 {func(c *v1.CplaneInputContext) { c.DelegateMupTypes, c.DelegateEvpn = nil, false }, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw := compositionPolicy()
-			change(raw.Contexts[0])
+			tc.change(raw.Contexts[0])
 			parsed, err := parseInputPolicy(raw, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -189,11 +207,30 @@ func TestStoredDelegationMatchesTheParsedPolicy(t *testing.T) {
 			}
 			target := func(bgp.RouteEvent) (string, uint16, bool) { return "", 100, true }
 			for i, ev := range events {
-				if got, want := stored.delegates(ev, target), parsed.delegates(ev, target); got != want {
-					t.Errorf("route %d: delegated %v, want %v", i, got, want)
+				want := map[bgp.MUPRouteType]bool{bgp.MUPRouteTypeT1ST: tc.st1, bgp.MUPRouteTypeT2ST: tc.st2}[ev.MUP.Type]
+				if got, running := stored.delegates(ev, target), parsed.delegates(ev, target); got != want || running != want {
+					t.Errorf("route %d: delegated %v when stored and %v when running, want %v", i, got, running, want)
 				}
 			}
 		})
+	}
+}
+
+// A stored policy that also names discovery types, which no policy may
+// delegate, keeps only the session routes from the built-ins: they resolve
+// the sessions of other VRFs with the discovery routes.
+func TestStoredDelegationLeavesDiscoveryRoutes(t *testing.T) {
+	raw := compositionPolicy()
+	raw.Contexts[0].DelegateMupTypes = []uint32{1, 2, 4}
+	stored := storedDelegation(raw)
+	for _, ev := range mupFixture(t) {
+		got := stored.delegates(ev, func(bgp.RouteEvent) (string, uint16, bool) { return "", 100, true })
+		if want := ev.MUP.Type == bgp.MUPRouteTypeT2ST; got != want {
+			t.Errorf("%s: delegated %v, want %v", ev.MUP.Type, got, want)
+		}
+	}
+	if !slices.Equal(raw.Contexts[0].DelegateMupTypes, []uint32{1, 2, 4}) {
+		t.Error("the stored policy was changed")
 	}
 }
 
@@ -262,11 +299,35 @@ func (c *blockingClaims) Replace(name string, behaviors []uint16) error {
 }
 
 // A restored plugin that runs but could not be saved again applies the routes
-// it was delegated, so the log does not say that they are not updated.
+// it was delegated, so the log does not say that they are not updated. The
+// store loses the manifest of one plugin here, and the module of the other.
 func TestRestoredButUnsavedPluginIsNotReportedAsWithholding(t *testing.T) {
+	native := delegatingRegistration(t)
+	// A plugin with an input policy is always configured, and this fixture
+	// accepts any configuration.
+	echo, err := os.ReadFile(filepath.Join("wasm", "testdata", "echo.wasm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	module := native
+	module.Name, module.Backend, module.Module = "echo", BackendWASM, echo
+	module.NativeID, module.NativeVersion, module.NativeIdentity, module.Config = "", "", "", nil
+	t.Run("manifest", func(t *testing.T) {
+		testRestoredButUnsaved(t, native, func(s *Store) { blockManifestRemoval(t, s, native.Name) })
+	})
+	t.Run("module", func(t *testing.T) {
+		testRestoredButUnsaved(t, module, func(s *Store) {
+			path := filepath.Join(s.dir, moduleFileName(module.Name, module.Module))
+			if err := errors.Join(os.Remove(path), os.MkdirAll(filepath.Join(path, "blocker"), 0o700)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+
+func testRestoredButUnsaved(t *testing.T, reg Registration, lose func(*Store)) {
 	ctx := context.Background()
 	store := newTestStore(t)
-	reg := delegatingRegistration(t)
 	if err := store.Save(reg); err != nil {
 		t.Fatal(err)
 	}
@@ -288,12 +349,12 @@ func TestRestoredButUnsavedPluginIsNotReportedAsWithholding(t *testing.T) {
 	if err := d.Start(); err != nil {
 		t.Fatal(err)
 	}
-	claims.block = func() { blockManifestRemoval(t, store, reg.Name) }
+	claims.block = func() { lose(store) }
 	if err := m.Restore(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if un := m.Unrestored(); len(m.List()) != 1 || len(un) != 1 || !strings.Contains(un[0].Reason, "could not be persisted") {
-		t.Fatalf("setup: running %v, unrestored %+v", m.List(), un)
+	if un := m.Unrestored(); len(m.List()) != 1 || len(un) != 1 {
+		t.Fatalf("setup: running %v, unrestored %+v, log %+v", m.List(), un, logs.All())
 	}
 	if n := logs.FilterMessageSnippet("keeping the MUP and EVPN routes delegated").Len(); n != 0 {
 		t.Errorf("the running plugin was reported as not updating its routes %d times", n)

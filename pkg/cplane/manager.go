@@ -1376,8 +1376,9 @@ func (m *Manager) Restore(ctx context.Context) error {
 			zap.String("plugin", u.Name), zap.Error(u.Reason))
 		reg := Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}
 		// Reserved when the manager was built, unless the manifest could
-		// not be read then.
-		if m.reserveInputDelegation(reg) {
+		// not be read then. A plugin restored above, whose files went
+		// missing since, holds its own.
+		if !m.isPluginLive(u.Name) && m.reserveInputDelegation(reg) {
 			m.warnDelegationKept(u.Name)
 		}
 		m.recordUnrestored(reg, u.Reason)
