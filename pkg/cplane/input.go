@@ -3,6 +3,7 @@ package cplane
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -107,6 +108,38 @@ func inputPrefix(raw string, peer bool) (netip.Prefix, error) {
 	}
 	return p.Masked(), nil
 }
+
+// inputPrefixes parses a list of prefixes; with peer, an entry may also be a
+// bare address.
+func inputPrefixes(raws []string, peer bool) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, raw := range raws {
+		p, err := inputPrefix(raw, peer)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// inputRouteTargets parses route targets into the set of their wire encodings.
+func inputRouteTargets(raws []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, raw := range raws {
+		rt, err := gp.ParseRouteTarget(raw)
+		if err != nil {
+			return nil, fmt.Errorf("route target %q: %w", raw, err)
+		}
+		data, err := rt.Serialize()
+		if err != nil {
+			return nil, fmt.Errorf("route target %q: %w", raw, err)
+		}
+		out[string(data)] = true
+	}
+	return out, nil
+}
+
 func parseTEIDScope(raw string) (teidScope, error) {
 	parts := strings.Split(raw, "/")
 	if len(parts) != 2 {
@@ -146,11 +179,6 @@ func familySubscribed(families []bgp.Family, parsed bgp.Family) bool {
 // subscription or in an input grant, a family no plugin receives: it would
 // wait for routes that never come, and a replay of such a subscription fails.
 // The demux checks the subscription again; nothing else checks the grants.
-//
-// parseInputPolicy does not apply this rule. It also reads the policy of a
-// stored plugin to keep what that plugin was delegated away from the built-in
-// appliers (reserveInputDelegation), which must hold most of all for a plugin
-// this check stops from starting.
 func checkDeliveredFamilies(reg *Registration) error {
 	for _, f := range reg.Families {
 		if err := bgp.CheckDeliverableFamily(f); err != nil {
@@ -184,7 +212,7 @@ func uniqueFamilies(families []bgp.Family) []bgp.Family {
 func validateInputGrantFamily(ctxName, f string, g *v1.CplaneInputGrant, families []bgp.Family) error {
 	parsed, e := bgp.ParseFamily(f)
 	if e != nil {
-		return e
+		return fmt.Errorf("input %q: %w", ctxName, e)
 	}
 	if !familySubscribed(families, parsed) {
 		return fmt.Errorf("input %q: family %s outside subscription", ctxName, f)
@@ -211,7 +239,7 @@ func parseInputGrant(ctxName string, g *v1.CplaneInputGrant, families []bgp.Fami
 	if g == nil || len(g.Families) == 0 || len(g.Families) > 8 || len(g.RouteTargets) > 128 || len(g.Peers) > 128 || len(g.Prefixes) > 128 {
 		return inputGrant{}, fmt.Errorf("input %q: invalid grant bounds", ctxName)
 	}
-	grant := inputGrant{families: map[string]bool{}, rts: map[string]bool{}}
+	grant := inputGrant{families: map[string]bool{}}
 	for _, f := range g.Families {
 		if e := validateInputGrantFamily(ctxName, f, g, families); e != nil {
 			return inputGrant{}, e
@@ -219,30 +247,15 @@ func parseInputGrant(ctxName string, g *v1.CplaneInputGrant, families []bgp.Fami
 		grant.families[f] = true
 		familySet[f] = true
 	}
-	for _, raw := range g.RouteTargets {
-		rt, e := gp.ParseRouteTarget(raw)
-		if e != nil {
-			return inputGrant{}, e
-		}
-		data, e := rt.Serialize()
-		if e != nil {
-			return inputGrant{}, e
-		}
-		grant.rts[string(data)] = true
+	var err error
+	if grant.rts, err = inputRouteTargets(g.RouteTargets); err != nil {
+		return inputGrant{}, fmt.Errorf("input %q: %w", ctxName, err)
 	}
-	for _, raw := range g.Prefixes {
-		p, e := inputPrefix(raw, false)
-		if e != nil {
-			return inputGrant{}, e
-		}
-		grant.prefixes = append(grant.prefixes, p)
+	if grant.prefixes, err = inputPrefixes(g.Prefixes, false); err != nil {
+		return inputGrant{}, fmt.Errorf("input %q: %w", ctxName, err)
 	}
-	for _, raw := range g.Peers {
-		p, e := inputPrefix(raw, true)
-		if e != nil {
-			return inputGrant{}, e
-		}
-		grant.peers = append(grant.peers, p)
+	if grant.peers, err = inputPrefixes(g.Peers, true); err != nil {
+		return inputGrant{}, fmt.Errorf("input %q: %w", ctxName, err)
 	}
 	return grant, nil
 }
@@ -261,17 +274,14 @@ func parseInputContext(c *v1.CplaneInputContext, families []bgp.Family) (inputCo
 		ctx.families = append(ctx.families, f)
 	}
 	sort.Strings(ctx.families)
-	for _, raw := range c.EndpointPrefixes {
-		p, e := inputPrefix(raw, false)
-		if e != nil {
-			return inputContext{}, e
-		}
-		ctx.endpoints = append(ctx.endpoints, p)
+	var err error
+	if ctx.endpoints, err = inputPrefixes(c.EndpointPrefixes, false); err != nil {
+		return inputContext{}, fmt.Errorf("input %q: %w", c.Name, err)
 	}
 	for _, raw := range c.TeidPrefixes {
 		p, e := parseTEIDScope(raw)
 		if e != nil {
-			return inputContext{}, e
+			return inputContext{}, fmt.Errorf("input %q: %w", c.Name, e)
 		}
 		ctx.teids = append(ctx.teids, p)
 	}
@@ -684,7 +694,7 @@ func (m *Manager) checkUnrestoredDelegationConflictsLocked(regName string, polic
 					return err
 				}
 				if owners[bpf.OwnerPluginBundle(name)] {
-					return fmt.Errorf("unknown forwarding grant held by unrestored %s; clean up first", name)
+					return fmt.Errorf("cplane: %w: unrestored plugin %q holds forwarding state whose input policy is unknown; clean up first", ErrGrantHeld, name)
 				}
 			}
 			continue
@@ -693,7 +703,7 @@ func (m *Manager) checkUnrestoredDelegationConflictsLocked(regName string, polic
 			for _, b := range u.input.Contexts {
 				evpnC, mupC := contextsConflictDelegation(a.spec, b)
 				if evpnC || mupC {
-					return fmt.Errorf("delegation held by unrestored %s", name)
+					return fmt.Errorf("cplane: %w: the delegation of input %q is held by unrestored plugin %q", ErrGrantHeld, a.spec.Name, name)
 				}
 			}
 		}
@@ -701,7 +711,9 @@ func (m *Manager) checkUnrestoredDelegationConflictsLocked(regName string, polic
 	return nil
 }
 
-func (m *Manager) checkContextDelegationLocked(reg Registration, c inputContext) error {
+// checkContextDelegation refuses a delegation the registration's own
+// capabilities, scope or context do not cover.
+func checkContextDelegation(reg Registration, c inputContext) error {
 	if len(c.spec.DelegateMupTypes) > 0 && !reg.Capabilities.Has(wasm.CapMUP) {
 		return fmt.Errorf("MUP delegation requires mup capability")
 	}
@@ -716,6 +728,11 @@ func (m *Manager) checkContextDelegationLocked(reg Registration, c inputContext)
 			return fmt.Errorf("ST2 delegation needs explicit endpoint and TEID scopes")
 		}
 	}
+	return nil
+}
+
+// checkDelegationFreeLocked refuses a delegation a running plugin holds.
+func (m *Manager) checkDelegationFreeLocked(reg Registration, c inputContext) error {
 	for name, other := range m.plugins {
 		if name == reg.Name || other.input == nil {
 			continue
@@ -723,26 +740,31 @@ func (m *Manager) checkContextDelegationLocked(reg Registration, c inputContext)
 		for _, held := range other.input.policy.contexts {
 			evpnC, mupC := contextsConflictDelegation(c.spec, held.spec)
 			if evpnC {
-				return fmt.Errorf("bridge domain is delegated to %s", name)
+				return fmt.Errorf("cplane: %w: bridge domain %d is delegated to plugin %q", ErrGrantHeld, c.spec.BridgeDomain, name)
 			}
 			if mupC {
-				return fmt.Errorf("MUP instance is delegated to %s", name)
+				return fmt.Errorf("cplane: %w: the MUP routes of VRF %q are delegated to plugin %q", ErrGrantHeld, c.spec.MupVrf, name)
 			}
 		}
 	}
 	return nil
 }
 
+// ErrInputPolicyHeld is a registration that changes the input policy of a
+// plugin that is running or could not be restored. The request may be valid;
+// it has to wait until the plugin is unregistered.
+var ErrInputPolicyHeld = errors.New("input policy cannot be changed while it is held")
+
 func (m *Manager) checkInputRegistration(reg Registration, policy *inputPolicy) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if old := m.plugins[reg.Name]; old != nil && !proto.Equal(old.reg.Input, reg.Input) {
-		return fmt.Errorf("input policy is immutable while registered; unregister and clean up before changing it")
+		return fmt.Errorf("cplane: plugin %q: %w: unregister the plugin and clean up before changing it", reg.Name, ErrInputPolicyHeld)
 	}
 	m.unrestoredMu.Lock()
 	defer m.unrestoredMu.Unlock()
 	if old, ok := m.unrestored[reg.Name]; ok && !proto.Equal(old.input, reg.Input) {
-		return fmt.Errorf("input policy held by unrestored owner; clean up before replacing")
+		return fmt.Errorf("cplane: plugin %q was not restored: %w: unregister the plugin to clean up before replacing it", reg.Name, ErrInputPolicyHeld)
 	}
 	if !policy.hasDelegation() {
 		return nil
@@ -757,24 +779,59 @@ func (m *Manager) checkInputRegistration(reg Registration, policy *inputPolicy) 
 		return err
 	}
 	for _, c := range policy.contexts {
-		if err := m.checkContextDelegationLocked(reg, c); err != nil {
+		if err := m.checkDelegationFreeLocked(reg, c); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (m *Manager) reserveInputDelegation(reg Registration) {
-	policy, err := parseInputPolicy(reg.Input, reg.Families)
-	if err != nil || !policy.hasDelegation() {
-		return
+// reserveInputDelegation keeps the routes a stored plugin was delegated away
+// from the built-in appliers until it is registered or unregistered. The
+// plugin's forwarding state may still be installed, so this must hold most of
+// all for a plugin that will not start, also because its policy no longer
+// parses. It reports whether the policy delegates anything.
+func (m *Manager) reserveInputDelegation(reg Registration) bool {
+	policy := storedDelegation(reg.Input)
+	ds, ok := m.source.(delegationSource)
+	if !ok || !policy.hasDelegation() {
+		return false
 	}
-	if ds, ok := m.source.(delegationSource); ok {
-		ds.SetDelegation(reg.Name, m.delegationMatcher(policy))
-		if r, ok := m.source.(BuiltinRetractor); ok {
-			r.RetractClaimedFromBuiltins()
+	ds.SetDelegation(reg.Name, m.delegationMatcher(policy))
+	if r, ok := m.source.(BuiltinRetractor); ok {
+		r.RetractClaimedFromBuiltins()
+	}
+	return true
+}
+
+// storedDelegation reads from a stored policy only what decides which routes
+// it delegates. For a policy parseInputPolicy accepts, it delegates the same
+// routes. Nothing in it is refused: what has no bearing on a delegation is
+// ignored, such as a family that has since left the configuration, and a
+// restriction that cannot be read no longer restricts. The context still
+// bounds the delegation to its bridge domain, or to its VRF and MUP route
+// types.
+func storedDelegation(raw *v1.CplaneInputPolicy) *inputPolicy {
+	policy := &inputPolicy{spec: raw}
+	for _, c := range raw.GetContexts() {
+		if c == nil {
+			continue
 		}
+		ctx := inputContext{spec: c}
+		for _, g := range c.Grants {
+			grant := inputGrant{families: map[string]bool{}}
+			for _, f := range g.GetFamilies() {
+				grant.families[f] = true
+			}
+			// Each is nil, which matches every route, when an entry is malformed.
+			grant.rts, _ = inputRouteTargets(g.GetRouteTargets())
+			grant.prefixes, _ = inputPrefixes(g.GetPrefixes(), false)
+			grant.peers, _ = inputPrefixes(g.GetPeers(), true)
+			ctx.grants = append(ctx.grants, grant)
+		}
+		policy.contexts = append(policy.contexts, ctx)
 	}
+	return policy
 }
 
 func (m *Manager) delegationMatcher(p *inputPolicy) func(bgp.RouteEvent) bool {
