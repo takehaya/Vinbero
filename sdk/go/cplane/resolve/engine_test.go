@@ -104,6 +104,12 @@ func TestRegisterValidatesRuleShape(t *testing.T) {
 	rank := func(name string, get func(underlayRoute) resolve.Value[int]) *resolve.Field[underlayRoute, int] {
 		return &resolve.Field[underlayRoute, int]{Name: name, Get: get}
 	}
+	longest := func(f resolve.Field[underlayRoute, netip.Prefix]) func(*resolve.Rule[vpnRoute, underlayRoute]) {
+		return func(rule *resolve.Rule[vpnRoute, underlayRoute]) {
+			rank := resolve.LongestPrefix(resolve.Right(f))
+			rule.Rank = &rank
+		}
+	}
 	for name, mutate := range map[string]func(*resolve.Rule[vpnRoute, underlayRoute]){
 		"empty name": func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Name = "" },
 		// The duplicate also behaves differently, so it would show if it
@@ -129,6 +135,8 @@ func TestRegisterValidatesRuleShape(t *testing.T) {
 			r.Rank = rank("", func(underlayRoute) resolve.Value[int] { return resolve.Known(0) })
 		},
 		"rank without a getter":            func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Rank = rank("rank", nil) },
+		"longest prefix, unnamed field":    longest(unnamed(prefix)),
+		"longest prefix, unreadable field": longest(withoutGetter(prefix)),
 		"equal, unnamed left field":        equal(unnamed(vpnPrefix), prefix),
 		"equal, unreadable left field":     equal(withoutGetter(vpnPrefix), prefix),
 		"equal, unnamed right field":       equal(vpnPrefix, unnamed(prefix)),

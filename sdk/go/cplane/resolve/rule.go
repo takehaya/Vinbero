@@ -141,8 +141,16 @@ func All[L comparable, R comparable](first Condition[L, R], rest ...Condition[L,
 	}
 	return out
 }
+
+// LongestPrefix ranks candidates by prefix length. Over a field without a name
+// or a getter the rank has no name either, so Register refuses it. If the caller
+// names that rank anyway, every matching candidate reports invalid_rank.
 func LongestPrefix[R comparable](r RightRef[R, netip.Prefix]) Field[R, int] {
-	return Field[R, int]{Name: "longest(" + r.field.Name + ")", Get: func(v R) Value[int] {
+	name := ""
+	if r.field.Name != "" && r.field.Get != nil {
+		name = "longest(" + r.field.Name + ")"
+	}
+	return Field[R, int]{Name: name, Get: func(v R) Value[int] {
 		p, e := read(r.field, v)
 		if e == "" && !p.IsValid() {
 			e = "invalid prefix"

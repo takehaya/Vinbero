@@ -61,6 +61,7 @@ This host setting is preserved in input policy and stats and does not alter the 
 A selector projects a packet into a comparable value containing every field the output builder reads.
 A field accessor returns Present, Missing, Invalid, or Ambiguous; a missing Direct Segment community is distinct from a present zero-valued community.
 Typed left and right references prevent accidentally comparing two fields from the same side.
+`Register` refuses a condition over a field without a name or a getter, and a rank that has no name or getter itself; `LongestPrefix` over such a field returns a rank without a name.
 
 ```go
 engine, err := resolve.NewEngine(view, resolve.Limits{})
