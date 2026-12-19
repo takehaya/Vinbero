@@ -62,15 +62,14 @@ func TestCplanePluginStatsEmpty(t *testing.T) {
 }
 
 func TestCplanePluginStatsReport(t *testing.T) {
-	since := time.Now().Add(-2 * time.Hour).Round(0)
+	const up = 2*time.Hour + 45*time.Second
+	since := time.Now().Add(-up).Round(0)
 	stats := &rpc[v1.CplanePluginStatsRequest, v1.CplanePluginStatsResponse]{procedure: vinberov1connect.PluginServiceCplanePluginStatsProcedure,
 		resp: &v1.CplanePluginStatsResponse{
 			Plugins: []*v1.CplanePluginStat{
 				{
 					Name:                "p1",
 					Backend:             "wasm",
-					NativeId:            "impl",
-					NativeVersion:       "3",
 					Capabilities:        []string{"headend", "advertise"},
 					EndpointBehaviors:   []uint32{0x8001},
 					DroppedEvents:       5,
@@ -98,7 +97,7 @@ func TestCplanePluginStatsReport(t *testing.T) {
 				// A plugin with nothing granted or claimed still gets a row;
 				// the empty list-valued columns read "-" and the family
 				// subscription reads "all".
-				{Name: "p2", Backend: "native", Dead: true, CleanupPending: true},
+				{Name: "p2", Backend: "native", NativeId: "impl", NativeVersion: "3", Dead: true, CleanupPending: true},
 				{Name: "p3", Since: timestamppb.New(since)},
 			},
 			Unrestored: []*v1.UnrestoredCplanePlugin{{Name: "dead", EndpointBehaviors: []uint32{0x8002}, Reason: "locator missing"}},
@@ -108,6 +107,8 @@ func TestCplanePluginStatsReport(t *testing.T) {
 	checkRequests(t, rpcs, []requestCase{
 		{name: "one plugin", args: []string{"plugin", "cplane", "stats", "--name", "p1"},
 			want: &v1.CplanePluginStatsRequest{Name: "p1"}},
+		{name: "every plugin", args: []string{"plugin", "cplane", "stats"},
+			want: &v1.CplanePluginStatsRequest{}},
 	})
 
 	out, _, err := vinberoCLI(t, rpcs...)("plugin", "cplane", "stats")
@@ -117,18 +118,18 @@ func TestCplanePluginStatsReport(t *testing.T) {
 	mainTable, _, _ := strings.Cut(out, "\n\n")
 	checkRows(t, mainTable, []map[string]string{
 		{
-			"NAME": "p1", "BACKEND": "wasm", "IMPLEMENTATION": "impl@3", "CAPABILITIES": "headend,advertise",
+			"NAME": "p1", "BACKEND": "wasm", "IMPLEMENTATION": "-", "CAPABILITIES": "headend,advertise",
 			"BEHAVIORS": "0x8001", "STATE": "running", "SINCE": "-", "DROPPED": "5", "RESTARTS": "2",
 			"QUARANTINED": "1", "SNAPSHOTS": "3", "PENDING": "4", "HEADEND": "10/20", "ADVERTISED": "30/40",
 			"SIDS": "50/60", "MEM_PAGES": "7/8/9", "FAMILIES": "vpnv4", "DELIVERY_IDLE": "true",
 		},
 		{
-			"NAME": "p2", "BACKEND": "native", "IMPLEMENTATION": "-", "CAPABILITIES": "-", "BEHAVIORS": "-",
+			"NAME": "p2", "BACKEND": "native", "IMPLEMENTATION": "impl@3", "CAPABILITIES": "-", "BEHAVIORS": "-",
 			"STATE": "stopped", "SINCE": "-", "MEM_PAGES": "-", "FAMILIES": "all", "DELIVERY_IDLE": "false",
 		},
 		{"NAME": "p3", "STATE": "running"},
 	})
-	checkSince(t, tableRows(t, mainTable)[2]["SINCE"], since, 2*time.Hour)
+	checkSince(t, tableRows(t, mainTable)[2]["SINCE"], since, up)
 	wantLines(t, out,
 		"Scopes:",
 		"loc1", "va", "10.0.0.0/24", "16,17", "18", "32", "65000", "foo",
@@ -275,6 +276,7 @@ func TestCplanePluginStateLabel(t *testing.T) {
 		{"dead", &v1.CplanePluginStat{Dead: true}, "stopped"},
 		// A dead plugin is reported as stopped whatever else is pending:
 		// nothing feeds it any more.
+		{"dead after its cleanup", &v1.CplanePluginStat{Dead: true, Input: input, InputFault: "boom"}, "stopped"},
 		{"dead with everything pending", &v1.CplanePluginStat{Dead: true, Input: input, InputFault: "boom", CleanupPending: true}, "stopped"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -416,7 +418,8 @@ func TestPrintCplaneScopes(t *testing.T) {
 }
 
 func TestPrintUnrestoredCplanePlugins(t *testing.T) {
-	since := time.Now().Add(-2 * time.Hour).Round(0)
+	const up = 2*time.Hour + 45*time.Second
+	since := time.Now().Add(-up).Round(0)
 	out, err := captureStdout(t, func() error {
 		return printUnrestoredCplanePlugins([]*v1.UnrestoredCplanePlugin{
 			{Name: "dead", EndpointBehaviors: []uint32{0x8002}, Reason: "locator missing",
@@ -432,7 +435,7 @@ func TestPrintUnrestoredCplanePlugins(t *testing.T) {
 	if len(rows) != 1 || rows[0]["NAME"] != "dead" || rows[0]["BEHAVIORS"] != "0x8002" || rows[0]["REASON"] != "locator missing" {
 		t.Fatalf("unrestored row = %v", rows)
 	}
-	checkSince(t, rows[0]["SINCE"], since, 2*time.Hour)
+	checkSince(t, rows[0]["SINCE"], since, up)
 }
 
 // scopeRows returns the rows of the "Scopes:" block of a stats report, or of

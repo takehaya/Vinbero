@@ -84,14 +84,13 @@ func TestFdbListTable(t *testing.T) {
 }
 
 // A learned entry carries the time since it was last seen; age is what
-// tells an operator whether the entry is about to age out. The offset stays
-// far below the host's uptime so the test also runs on a freshly booted
-// runner, where CLOCK_MONOTONIC itself is only seconds old.
+// tells an operator whether the entry is about to age out.
 func TestFdbListShowsAgeOfLearnedEntry(t *testing.T) {
 	const elapsed = 5 * time.Second
 	now := monotonicNowNs()
-	if now < uint64(elapsed)+uint64(time.Second) {
-		t.Skipf("CLOCK_MONOTONIC is %v since boot, too short to place a timestamp %v ago", time.Duration(now), elapsed)
+	if need := elapsed + time.Second; now < uint64(need) {
+		runWithUptime(t, need)
+		return
 	}
 	list := &rpc[v1.FdbListRequest, v1.FdbListResponse]{procedure: vinberov1connect.FdbServiceFdbListProcedure,
 		resp: &v1.FdbListResponse{Entries: []*v1.FdbEntry{
@@ -136,7 +135,7 @@ func TestFormatAge(t *testing.T) {
 		// those past the hour.
 		{name: "just under an hour", ago: time.Hour - 100*time.Millisecond, want: "59m59s"},
 		{name: "one hour", ago: time.Hour, want: "1h0m"},
-		{name: "hours and minutes", ago: 2*time.Hour + 30*time.Minute, want: "2h30m"},
+		{name: "hours and minutes", ago: 2*time.Hour + 30*time.Minute + 45*time.Second, want: "2h30m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if need := tc.ago + time.Second; monotonicNowNs() < uint64(need) {

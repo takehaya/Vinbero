@@ -72,9 +72,7 @@ func TestRequiredFlagsStopTheCommandBeforeTheRPC(t *testing.T) {
 	}
 }
 
-// bind and update refuse a missing --vrf and nothing else: every other input is
-// optional, for bind because the server has a default and for update because an
-// omitted flag keeps the stored value.
+// bind and update refuse a missing --vrf; every other flag may be left out.
 func TestVrfBgpBindAndUpdateRequireOnlyVRF(t *testing.T) {
 	for _, cmd := range []*cli.Command{vrfBgpBindCommand(), vrfBgpUpdateCommand()} {
 		t.Run(cmd.Name, func(t *testing.T) {

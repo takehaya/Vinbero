@@ -86,7 +86,15 @@ func TestHeadendV6Commands(t *testing.T) {
 		{"TRIGGER PREFIX": "2001:db8:1::/48", "VRF": "tenant-a", "MODE": "", "SRC ADDR": "fc00::1", "SEGMENTS": "fc00::c"},
 		{"TRIGGER PREFIX": "2001:db8:2::/48", "VRF": "vrf_id=9", "MODE": "", "SRC ADDR": "fc00::1", "SEGMENTS": "fc00::d"},
 	})
-	checkJSON(t, run, list.resp.Headendv6S, "headend-v6", "list")
+	checkJSON(t, run, list.resp.Headendv6S, "headend-v6", "list", "--all-vrfs")
+
+	// The default list is the global VRF, whose entries carry no VRF name.
+	list.resp = &v1.Headendv6ListResponse{Headendv6S: list.resp.Headendv6S[:1]}
+	out, _, err = run("headend-v6", "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRows(t, out, []map[string]string{{"TRIGGER PREFIX": "2001:db8::/32", "VRF": "global"}})
 }
 
 func TestHeadendL2Commands(t *testing.T) {

@@ -238,6 +238,17 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 					"evpn": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
 				}
 			})},
+		{name: "every route target flag together", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--import-rts", "65000:9", "--export-rts", "65000:8",
+				"--rt", "evpn:65000:999", "--rt", "vpnv6:65000:998"},
+			want: full(func(b *v1.VrfBgpBinding) {
+				b.ImportRts = []string{"65000:9"}
+				b.ExportRts = []string{"65000:8"}
+				b.Families = map[string]*v1.VrfBgpFamily{
+					"evpn":  {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
+					"vpnv6": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:998"}}},
+				}
+			})},
 		{name: "no flag keeps everything", rpc: update,
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a"},
 			want: full(func(*v1.VrfBgpBinding) {})},
@@ -263,6 +274,7 @@ func TestVrfBgpUpdateRejectsBadFlags(t *testing.T) {
 	} {
 		checkRejected(t, r, []rejectCase{
 			{name: "rt without a family", args: []string{"vrf-bgp", "update", "--vrf", "v", "--rt", "vpnv4"}, wantErr: "want FAMILY:RT"},
+			{name: "endpoint behavior outside the plugin range", args: []string{"vrf-bgp", "update", "--vrf", "v", "--endpoint-behavior", "0x7FFF"}, wantErr: "--endpoint-behavior"},
 			{name: "max-prefixes past 32 bits", args: []string{"vrf-bgp", "update", "--vrf", "v", "--max-prefixes", "4294967296"}, wantErr: "--max-prefixes"},
 		})
 	}
