@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -51,6 +52,47 @@ func scribble(v reflect.Value) {
 	}
 }
 
+// requireFilled fails on an empty list reachable from v: editing one shows
+// nothing about whether it is shared.
+func requireFilled(t *testing.T, path string, v reflect.Value) {
+	t.Helper()
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			t.Fatalf("%s is nil", path)
+		}
+		requireFilled(t, path, v.Elem())
+	case reflect.Slice:
+		if v.Len() == 0 {
+			t.Fatalf("%s is empty", path)
+		}
+		for i := range v.Len() {
+			requireFilled(t, path, v.Index(i))
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if f := v.Type().Field(i); f.IsExported() {
+				requireFilled(t, path+"."+f.Name, v.Field(i))
+			}
+		}
+	}
+}
+
+// requireReports fails unless st shows what reg was granted.
+func requireReports(t *testing.T, st PluginStats, reg Registration) {
+	t.Helper()
+	families := make([]string, 0, len(reg.Families))
+	for _, f := range reg.Families {
+		families = append(families, string(f))
+	}
+	slices.Sort(families)
+	if st.Name != reg.Name || !proto.Equal(st.Input, reg.Input) || !reflect.DeepEqual(st.Scope, reg.Scope) ||
+		!slices.Equal(st.Behaviors, reg.Behaviors) || !slices.Equal(st.Families, families) ||
+		!slices.Equal(st.Capabilities, reg.Capabilities.Names()) {
+		t.Fatalf("stats %+v do not show the registration %+v", st, reg)
+	}
+}
+
 func asJSON(t *testing.T, v any) string {
 	t.Helper()
 	raw, err := json.Marshal(v)
@@ -82,20 +124,23 @@ func (s *delegationRecorder) delegates(ev bgp.RouteEvent) bool {
 
 // statsAliasManager runs one plugin whose registration fills every list its
 // stats report.
-func statsAliasManager(t *testing.T) (*Manager, *delegationRecorder, Registration) {
+func statsAliasManager(t *testing.T) (*Manager, *delegationRecorder, *serviceFake, Registration) {
 	t.Helper()
 	src := &delegationRecorder{compositionSource: &compositionSource{newFakeSource()}}
 	f := newServiceFake()
 	m, err := NewManager(ManagerConfig{
 		AllowNative: true, Source: src, Headend: f, ForwardingMaps: f, Claims: newFakeClaims(),
 		ResolveMUPInstance: func(string) (uint32, error) { return 7, nil },
-		ResolveInputTarget: func(bgp.RouteEvent) (string, uint16, bool) { return "", 0, true },
+		ResolveInputTarget: func(bgp.RouteEvent) (string, uint16, bool) { return "tenant", 0, true },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { m.Close(context.Background()) })
 	reg := handoffRegistration(t, BackendNative)
+	reg.Input.Contexts[0].MupVrf = "tenant"
+	reg.Input.Contexts[0].Grants[0].Peers = []string{"0.0.0.0/0", "::/0"}
+	reg.Input.Contexts[0].Grants[0].Prefixes = []string{"0.0.0.0/0"}
 	reg.Families = []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, bgp.FamilyEVPN}
 	reg.Behaviors = []uint16{0x8001}
 	reg.Scope.Locators = []string{"main"}
@@ -110,7 +155,9 @@ func statsAliasManager(t *testing.T) (*Manager, *delegationRecorder, Registratio
 		t.Fatal(err)
 	}
 	handoffIdle(t, m)
-	return m, src, reg
+	st, _ := m.StatsFor(reg.Name)
+	requireFilled(t, "stats", reflect.ValueOf(st))
+	return m, src, f, reg
 }
 
 // What the stats and the list return is the caller's: editing any of it
@@ -135,7 +182,7 @@ func TestEditingStatsLeavesTheRunningPluginAlone(t *testing.T) {
 	}
 	for name, read := range reads {
 		t.Run(name, func(t *testing.T) {
-			m, src, reg := statsAliasManager(t)
+			m, src, _, reg := statsAliasManager(t)
 			m.mu.Lock()
 			running := m.plugins[reg.Name].reg
 			m.mu.Unlock()
@@ -145,6 +192,7 @@ func TestEditingStatsLeavesTheRunningPluginAlone(t *testing.T) {
 			if !src.delegates(route) {
 				t.Fatal("the fixture's route is not delegated")
 			}
+			requireReports(t, read(t, m), reg)
 			wantRunning, wantStats := asJSON(t, running), asJSON(t, read(t, m))
 
 			edited := read(t, m)
@@ -185,8 +233,9 @@ func TestEditingStatsLeavesTheRunningPluginAlone(t *testing.T) {
 // Two readers may each edit what they were handed while the plugin is
 // delivered routes and reports on them. The race detector is the check.
 func TestStatsReadersMayEditConcurrently(t *testing.T) {
-	m, src, reg := statsAliasManager(t)
-	src.setRib(mupFixture(t)...)
+	m, src, f, reg := statsAliasManager(t)
+	routes := mupFixture(t)
+	routes[0].MUP.Type = bgp.MUPRouteTypeT1ST // as its NLRI says
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
@@ -198,14 +247,23 @@ func TestStatsReadersMayEditConcurrently(t *testing.T) {
 			}
 		})
 	}
-	for _, ev := range mupFixture(t) {
-		src.emit(reg.Name, ev)
-		src.delegates(ev)
+	for _, ev := range routes {
+		if !src.emit(reg.Name, ev) {
+			t.Error("the plugin has no handler")
+		}
+		if !src.delegates(routes[0]) {
+			t.Error("a delegated route is no longer withheld from the built-in appliers")
+		}
 	}
 	wg.Wait()
 	if !m.WaitIdle(reg.Name, 5*time.Second) {
 		t.Fatal("the plugin did not drain")
 	}
+	if _, ok := f.getV4("10.0.0.1/32"); !ok {
+		t.Error("the plugin did not install the entry of the delivered routes")
+	}
+	st, _ := m.StatsFor(reg.Name)
+	requireReports(t, st, reg)
 }
 
 // The unrestored listing is a copy as well: the manager keeps reporting the
@@ -237,6 +295,9 @@ func TestEditingTheUnrestoredListLeavesTheHeldRecordAlone(t *testing.T) {
 	listed := d.m.Unrestored()
 	if len(listed) != 1 || len(listed[0].Behaviors) != 1 || len(listed[0].Waiting) != 1 {
 		t.Fatalf("unrestored %+v, want one plugin with a behavior and a drain", listed)
+	}
+	if listed[0].Name != "hp" || listed[0].Behaviors[0] != 0x8001 || !strings.Contains(listed[0].Reason, "simulated withdraw failure") {
+		t.Errorf("unrestored %+v, want the plugin with its behavior and the failure", listed[0])
 	}
 	if listed[0].input != nil || !listed[0].scope.Empty() {
 		t.Errorf("the listing carries the held input policy or scope: %+v", listed[0])
