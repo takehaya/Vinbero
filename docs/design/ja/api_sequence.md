@@ -493,7 +493,7 @@ sequenceDiagram
     XDP->>XDP: SRv6パケット受信 → decap
     XDP->>FDB: MAC lookup (bd_id, inner_src_mac)
     alt 未学習
-        XDP->>FDB: CreateFdb(bd_id, mac, {oif=bridge_ifindex, is_remote=1})
+        XDP->>FDB: CreateFdb(bd_id, mac, {peer_index, is_remote=1})
     end
     XDP->>BR: decapされたL2フレームをbridge宛に転送
 
@@ -531,11 +531,17 @@ sequenceDiagram
     V-->>Op: Created
 
     Op->>V: FdbList
-    V-->>Op: [{bd_id: 100, mac: "aa:bb:cc:dd:ee:01",<br/>oif: 5, is_static: true, is_remote: false},<br/>{bd_id: 100, mac: "aa:bb:cc:dd:ee:02",<br/>oif: 3, is_static: false, is_remote: true,<br/>last_seen: 123456789}]
+    V-->>Op: [{bd_id: 100, mac: "aa:bb:cc:dd:ee:01",<br/>oif: 5, is_static: true, is_remote: false},<br/>{bd_id: 100, mac: "aa:bb:cc:dd:ee:02",<br/>oif: 0, is_static: false, is_remote: true,<br/>last_seen: 123456789, age_ns: 5000000000}]
 
     Op->>V: FdbDelete<br/>{bd_id: 100, mac: "aa:bb:cc:dd:ee:01"}
     V-->>Op: Deleted
 ```
+
+**last_seen と age_ns:**
+- `last_seen`: `bpf_ktime_get_ns()` の値。vinberod が動くホストの起動時刻から数えるので、別のホストの時計とは比べられない
+- `age_ns`: 最後に観測してからの経過時間（ナノ秒）。vinberod が応答を作るときに自分のホストの時計で計算する。エージングの対象にならないエントリ（静的エントリ、`last_seen=0`）では省略される
+
+`vinbero fdb list` の AGE 列は `age_ns` を表示する。`age_ns` がないとき（この項目を持たない古い vinberod に接続した場合を含む）は `-` になる。
 
 ---
 

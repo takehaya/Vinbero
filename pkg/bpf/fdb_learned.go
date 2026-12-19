@@ -33,7 +33,7 @@ func (m *MapOperations) LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32) 
 		} else if current.IsStatic != 0 || current.IsRemote != 0 {
 			return false, nil
 		}
-		value := FdbEntry{Oif: oif, BdId: bdID, LastSeen: currentKtimeNs()}
+		value := FdbEntry{Oif: oif, BdId: bdID, LastSeen: CurrentKtimeNs()}
 		err = m.objs.FdbMap.Update(key, &value, flags)
 		if errors.Is(err, ebpf.ErrKeyExist) || errors.Is(err, ebpf.ErrKeyNotExist) {
 			continue

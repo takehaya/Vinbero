@@ -170,7 +170,8 @@ eval "$(vinbero completion zsh)"
 Each resource command carries a `flush` subcommand (requires `--yes`) that
 clears the underlying BPF map in one call; useful together with
 `settings.pin_maps.enabled` for resetting persistent state without
-removing the pin directory.
+removing the pin directory. With `--yes=false` it deletes nothing and exits
+with an error.
 
 ## Supported SRv6 Functions
 

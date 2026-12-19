@@ -3199,7 +3199,7 @@ func (m *MapOperations) LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs
 	if withinNs == 0 {
 		return true
 	}
-	now := currentKtimeNs()
+	now := CurrentKtimeNs()
 	return e.LastSeen != 0 && e.LastSeen <= now && now-e.LastSeen <= withinNs
 }
 
@@ -3232,7 +3232,7 @@ func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, Fd
 	var entry FdbEntry
 	iter := m.objs.FdbMap.Iterate()
 
-	now := currentKtimeNs()
+	now := CurrentKtimeNs()
 	var toDelete []FdbKey
 	for iter.Next(&key, &entry) {
 		if entry.IsStatic != 0 || entry.LastSeen == 0 {
@@ -3283,8 +3283,9 @@ func (m *MapOperations) deleteAgedFdbEntryLocked(k FdbKey, now, maxAgeNs uint64)
 	}, true, nil
 }
 
-// currentKtimeNs reads CLOCK_MONOTONIC to match bpf_ktime_get_ns()
-func currentKtimeNs() uint64 {
+// CurrentKtimeNs reads CLOCK_MONOTONIC to match bpf_ktime_get_ns(). The value
+// counts from this host's boot: compare it only with timestamps taken on it.
+func CurrentKtimeNs() uint64 {
 	var ts unix.Timespec
 	_ = unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts)
 	return uint64(ts.Sec)*1e9 + uint64(ts.Nsec)
