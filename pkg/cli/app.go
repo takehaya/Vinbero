@@ -20,7 +20,7 @@ func SetVersion(v string) {
 }
 
 func NewApp() *cli.App {
-	return &cli.App{
+	app := &cli.App{
 		Name:                 "vinbero",
 		Version:              version,
 		Usage:                "Vinbero CLI - SRv6 control plane client",
@@ -66,6 +66,8 @@ func NewApp() *cli.App {
 			completion.Command(),
 		},
 	}
+	refuseStrayArguments(app.Commands)
+	return app
 }
 
 func clientsFromContext(c *cli.Context) *Clients {

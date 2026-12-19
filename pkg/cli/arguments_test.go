@@ -1,0 +1,162 @@
+package cli
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/urfave/cli/v2"
+)
+
+// takesArguments lists the commands that read positional arguments, with how
+// many of them one valid call needs. Every other command must refuse any.
+var takesArguments = map[string][]string{
+	"headend-group get":         {"7"},
+	"sid-function hold release": {"fd00::1/128", "fd00::2/128"},
+}
+
+// walkCommands calls visit with the path of every command in the tree.
+func walkCommands(cmds []*cli.Command, parent []string, visit func(path []string, cmd *cli.Command)) {
+	for _, cmd := range cmds {
+		path := append(slices.Clone(parent), cmd.Name)
+		visit(path, cmd)
+		walkCommands(cmd.Subcommands, path, visit)
+	}
+}
+
+// requiredFlags gives every required flag of cmd a value its type accepts.
+func requiredFlags(t *testing.T, cmd *cli.Command) []string {
+	t.Helper()
+	var args []string
+	for _, f := range cmd.Flags {
+		if rf, ok := f.(cli.RequiredFlag); !ok || !rf.IsRequired() {
+			continue
+		}
+		name := f.Names()[0]
+		set := flag.NewFlagSet(name, flag.ContinueOnError)
+		if err := f.Apply(set); err != nil {
+			t.Fatalf("--%s: %v", name, err)
+		}
+		value := "1"
+		if _, ok := f.(*cli.BoolFlag); ok {
+			value = "true"
+		}
+		if err := set.Set(name, value); err != nil {
+			t.Fatalf("--%s does not accept %q; teach requiredFlags its type: %v", name, value, err)
+		}
+		args = append(args, fmt.Sprintf("--%s=%s", name, value))
+	}
+	return args
+}
+
+// The flag parser stops at the first word it cannot place, so a command that
+// ignored such a word would run without the flags after it: a flush meant for
+// one bridge domain would cover all of them. A command that takes no
+// arguments refuses them instead, before any request is sent.
+func TestCommandsRefuseStrayArguments(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, "test server", http.StatusTeapot)
+	}))
+	defer srv.Close()
+	run := func(path, args []string) (int32, error) {
+		before := requests.Load()
+		app := NewApp()
+		app.Writer = io.Discard
+		app.ExitErrHandler = func(*cli.Context, error) {} // the default exits the process
+		err := app.Run(slices.Concat([]string{"vinbero", "-s", srv.URL}, path, args))
+		return requests.Load() - before, err
+	}
+
+	unseen := maps.Clone(takesArguments)
+	walkCommands(NewApp().Commands, nil, func(path []string, cmd *cli.Command) {
+		name := strings.Join(path, " ")
+		t.Run(name, func(t *testing.T) {
+			if cmd.Action == nil {
+				// A group: the word is an unknown subcommand.
+				if sent, err := run(path, []string{"stray"}); err == nil || !strings.Contains(err.Error(), "stray") || sent != 0 {
+					t.Errorf("err = %v, requests = %d; want an error naming the word and no request", err, sent)
+				}
+				return
+			}
+
+			required := requiredFlags(t, cmd)
+			if args, ok := takesArguments[name]; ok {
+				delete(unseen, name)
+				if sent, err := run(path, append(required, args...)); sent != 1 {
+					t.Errorf("%v sent %d request(s), want 1 (err = %v)", args, sent, err)
+				}
+				return
+			}
+
+			for _, args := range [][]string{
+				append(slices.Clone(required), "stray"),
+				append(slices.Clone(required), "stray", "--bd-id", "100"),
+				// The required flags are then among those not read.
+				append([]string{"stray"}, required...),
+			} {
+				sent, err := run(path, args)
+				if err == nil || strings.Count(err.Error(), `unexpected argument "stray"`) != 1 ||
+					!strings.Contains(err.Error(), "flags after it were not read") {
+					t.Errorf("%v: err = %v, want one naming the stray word once and the unread flags", args, err)
+				}
+				if sent != 0 {
+					t.Errorf("%v sent %d request(s), want none", args, sent)
+				}
+			}
+			// An unset shell variable in quotes is a word too.
+			if sent, err := run(path, append(slices.Clone(required), "")); err == nil || sent != 0 {
+				t.Errorf("empty word: err = %v, requests = %d; want an error and no request", err, sent)
+			}
+		})
+	})
+	for name := range unseen {
+		t.Errorf("%s is listed as taking arguments but is not a command", name)
+	}
+}
+
+// A value after a space is not the value of a boolean flag. The command must
+// not run with the flag true and the flags after it dropped.
+func TestFlushRefusesSpacedYesValue(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("request sent: %s", r.URL.Path)
+	}))
+	defer srv.Close()
+	for _, args := range [][]string{
+		{"bd-peer", "flush", "--yes", "false", "--bd-id", "100"},
+		{"fdb", "flush", "--yes", "false", "--keep-static"},
+		{"fdb", "flush", "--yes", "--keep-static", "false", "--bd-id", "100"},
+		{"vlan-table", "flush", "--yes", "true", "--table-id", "5"},
+	} {
+		err := NewApp().Run(append([]string{"vinbero", "-s", srv.URL}, args...))
+		if err == nil || !strings.Contains(err.Error(), "unexpected argument") {
+			t.Errorf("%v: err = %v, want the stray value refused", args, err)
+		}
+	}
+}
+
+// refuseStrayArguments keeps a command's own After hook.
+func TestRefuseStrayArgumentsKeepsAfter(t *testing.T) {
+	var calls []string
+	cmd := &cli.Command{
+		Name:   "c",
+		Action: func(*cli.Context) error { calls = append(calls, "action"); return nil },
+		After:  func(*cli.Context) error { calls = append(calls, "after"); return nil },
+	}
+	refuseStrayArguments([]*cli.Command{cmd})
+	app := &cli.App{Name: "app", Commands: []*cli.Command{cmd}}
+	if err := app.Run([]string{"app", "c"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"action", "after"}; !slices.Equal(calls, want) {
+		t.Errorf("calls = %v, want %v", calls, want)
+	}
+}
