@@ -144,7 +144,10 @@ func All[L comparable, R comparable](first Condition[L, R], rest ...Condition[L,
 func LongestPrefix[R comparable](r RightRef[R, netip.Prefix]) Field[R, int] {
 	return Field[R, int]{Name: "longest(" + r.field.Name + ")", Get: func(v R) Value[int] {
 		p, e := read(r.field, v)
-		if e != "" || !p.IsValid() {
+		if e == "" && !p.IsValid() {
+			e = "invalid prefix"
+		}
+		if e != "" {
 			return Bad[int](e)
 		}
 		return Known(p.Bits())
