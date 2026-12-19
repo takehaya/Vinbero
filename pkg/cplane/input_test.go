@@ -287,6 +287,7 @@ func mupFixtureWithTEID(t *testing.T, value uint32) []bgp.RouteEvent {
 	ec, _ := gp.ParseRouteTarget("65000:7")
 	ext := gp.NewPathAttributeExtendedCommunities([]gp.ExtendedCommunityInterface{ec, gp.NewMUPExtended(gp.EC_SUBTYPE_MUP_DIRECT_SEG, 0, 0)})
 	ns := []gp.NLRI{gp.NewMUPType1SessionTransformedRoute(rd, p("10.0.0.1/32"), netip.AddrFrom4(teid), 9, a("172.16.0.1"), nil), gp.NewMUPInterworkSegmentDiscoveryRoute(rd, p("172.16.0.0/24")), gp.NewMUPType2SessionTransformedRoute(rd, 64, a("192.0.2.1"), netip.AddrFrom4(teid)), gp.NewMUPDirectSegmentDiscoveryRoute(rd, a("192.0.2.2"))}
+	types := []bgp.MUPRouteType{bgp.MUPRouteTypeT1ST, bgp.MUPRouteTypeISD, bgp.MUPRouteTypeT2ST, bgp.MUPRouteTypeDSD}
 	var out []bgp.RouteEvent
 	for i, n := range ns {
 		attrs := []gp.PathAttributeInterface{ext}
@@ -297,7 +298,7 @@ func mupFixtureWithTEID(t *testing.T, value uint32) []bgp.RouteEvent {
 			attrs = append(attrs, sid(gp.END_DT4))
 		}
 		r := nativeInput(t, n, attrs...)
-		out = append(out, bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, Source: bgp.PathSource{Peer: a(r.Peer)}, MUP: &bgp.MUPRoute{Type: bgp.MUPRouteType(i + 1), RD: "65000:7"}, BGPPath: &bgp.EncodedBGPPath{Codec: r.BgpPath.Codec, AFI: uint16(r.BgpPath.Afi), SAFI: uint8(r.BgpPath.Safi), NLRI: r.BgpPath.Nlri, RouteKey: r.BgpPath.RouteKey, Attributes: r.BgpPath.Attributes}})
+		out = append(out, bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, Source: bgp.PathSource{Peer: a(r.Peer)}, MUP: &bgp.MUPRoute{Type: types[i], RD: "65000:7"}, BGPPath: &bgp.EncodedBGPPath{Codec: r.BgpPath.Codec, AFI: uint16(r.BgpPath.Afi), SAFI: uint8(r.BgpPath.Safi), NLRI: r.BgpPath.Nlri, RouteKey: r.BgpPath.RouteKey, Attributes: r.BgpPath.Attributes}})
 	}
 	return out
 }

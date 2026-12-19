@@ -56,9 +56,9 @@ service PluginService {
   // the same from outside. These counters are what tell them apart.
   rpc CplanePluginStats(CplanePluginStatsRequest) returns (CplanePluginStatsResponse);
   // CplanePluginForget drops a plugin the store held that would not start:
-  // it releases the behaviors still claimed on its behalf and removes it
-  // from the store. The state it left in the maps is not touched, because
-  // nothing here knows what that state was for.
+  // it removes it from the store and releases the behaviors and the
+  // delegated routes still held on its behalf. The state it left in the maps
+  // is not touched, because nothing here knows what that state was for.
   rpc CplanePluginForget(CplanePluginForgetRequest) returns (CplanePluginForgetResponse);
 }
 

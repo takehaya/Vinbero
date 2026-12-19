@@ -57,16 +57,6 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	if err := m.store.Remove(name); err != nil {
 		return err
 	}
-	if ds, ok := m.source.(delegationSource); ok {
-		ds.SetDelegation(name, nil)
-		if r, ok := m.source.(BuiltinClaimRefresher); ok {
-			r.RefreshBuiltinClaims()
-		}
-	}
-	// Refresh while the plugin's behaviors are still claimed, as for running plugins.
-	if m.claims != nil {
-		m.claims.Release(name)
-	}
-	m.clearUnrestored(name)
+	m.releaseReservations(name)
 	return nil
 }

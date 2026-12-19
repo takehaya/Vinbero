@@ -218,9 +218,9 @@ func cplaneSubcommand() *cli.Command {
 				Name:      "forget",
 				Usage:     "Drop a plugin that could not be restored",
 				ArgsUsage: "--name <plugin>",
-				Description: "Releases the endpoint behaviors still claimed on its behalf and\n" +
-					"removes it from the store, so a plugin that will not start stops\n" +
-					"withholding routes from everything else.\n\n" +
+				Description: "Removes it from the store and releases the endpoint behaviors and\n" +
+					"the MUP and EVPN routes still held on its behalf, so a plugin that\n" +
+					"will not start stops withholding routes from everything else.\n\n" +
 					"The state it left in the maps is not touched: nothing here knows\n" +
 					"what that state was for. Register a working version of the plugin if\n" +
 					"you want it reconciled, or remove the entries by hand.",

@@ -84,9 +84,9 @@ type PluginServiceClient interface {
 	// the same from outside. These counters are what tell them apart.
 	CplanePluginStats(ctx context.Context, in *CplanePluginStatsRequest, opts ...grpc.CallOption) (*CplanePluginStatsResponse, error)
 	// CplanePluginForget drops a plugin the store held that would not start:
-	// it releases the behaviors still claimed on its behalf and removes it
-	// from the store. The state it left in the maps is not touched, because
-	// nothing here knows what that state was for.
+	// it removes it from the store and releases the behaviors and the
+	// delegated routes still held on its behalf. The state it left in the maps
+	// is not touched, because nothing here knows what that state was for.
 	CplanePluginForget(ctx context.Context, in *CplanePluginForgetRequest, opts ...grpc.CallOption) (*CplanePluginForgetResponse, error)
 }
 
@@ -272,9 +272,9 @@ type PluginServiceServer interface {
 	// the same from outside. These counters are what tell them apart.
 	CplanePluginStats(context.Context, *CplanePluginStatsRequest) (*CplanePluginStatsResponse, error)
 	// CplanePluginForget drops a plugin the store held that would not start:
-	// it releases the behaviors still claimed on its behalf and removes it
-	// from the store. The state it left in the maps is not touched, because
-	// nothing here knows what that state was for.
+	// it removes it from the store and releases the behaviors and the
+	// delegated routes still held on its behalf. The state it left in the maps
+	// is not touched, because nothing here knows what that state was for.
 	CplanePluginForget(context.Context, *CplanePluginForgetRequest) (*CplanePluginForgetResponse, error)
 }
 
