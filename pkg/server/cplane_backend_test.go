@@ -2,10 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/demux"
 	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"go.uber.org/zap"
@@ -35,5 +39,46 @@ func TestCplaneNativeRegistrationTransport(t *testing.T) {
 	}
 	if code := connect.CodeOf(cplaneRPCError(wasm.ErrAdmission)); code != connect.CodeInvalidArgument {
 		t.Fatal(code)
+	}
+}
+
+// A request that names a family no plugin receives is the caller's to fix, so
+// it is an invalid argument wherever it is refused: in the family list, in an
+// input grant, which only the manager reads, and by the demux.
+func TestCplaneRegisterUndeliveredFamilyIsInvalidArgument(t *testing.T) {
+	m, err := cplane.NewManager(cplane.ManagerConfig{AllowNative: true, Headend: struct{ cplane.HeadendMapOps }{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(context.Background())
+	s := &PluginServer{cplane: m, logger: zap.NewNop()}
+	for name, req := range map[string]*v1.CplanePluginRegisterRequest{
+		"family list": {Families: []string{"evpn", "ipv4_unicast"}},
+		"input grant": {Input: &v1.CplaneInputPolicy{Version: 1, Contexts: []*v1.CplaneInputContext{{
+			Name: "c", Grants: []*v1.CplaneInputGrant{{
+				Families: []string{"ipv4_unicast"}, Prefixes: []string{"10.0.0.0/8"}, Peers: []string{"192.0.2.1"},
+			}},
+		}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req.Name, req.Backend = "bgp-observer", "native"
+			_, err := s.CplanePluginRegister(context.Background(), connect.NewRequest(req))
+			if connect.CodeOf(err) != connect.CodeInvalidArgument || !errors.Is(err, bgp.ErrFamilyNotDelivered) {
+				t.Fatalf("register = %v, want an invalid argument naming the family", err)
+			}
+		})
+	}
+
+	_, err = demux.New(nil, nil, nil).Register("p", []bgp.Family{bgp.FamilyIPv4Unicast}, func(bgp.RouteEvent) {})
+	if code := connect.CodeOf(cplaneRPCError(err)); code != connect.CodeInvalidArgument {
+		t.Fatalf("demux refusal %v maps to %v", err, code)
+	}
+
+	// The hint for a misspelled family offers only families that are accepted.
+	_, err = s.CplanePluginRegister(context.Background(), connect.NewRequest(&v1.CplanePluginRegisterRequest{
+		Name: "bgp-observer", Backend: "native", Families: []string{"vpn4"},
+	}))
+	if connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), "vpnv4|") || strings.Contains(err.Error(), "ipv4_unicast") {
+		t.Fatalf("misspelled family: %v", err)
 	}
 }

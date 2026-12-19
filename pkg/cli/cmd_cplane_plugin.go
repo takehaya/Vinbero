@@ -44,7 +44,7 @@ func cplaneSubcommand() *cli.Command {
 					&cli.StringFlag{Name: "native-version", Usage: "Exact native implementation version (defaults to the daemon's catalog version)"},
 					&cli.StringFlag{Name: "input-policy", Usage: "JSON input context grants and explicit delegation (input API v1)"},
 					&cli.StringFlag{Name: "config", Usage: "Path to the operator config blob handed to the module (optional)"},
-					&cli.StringSliceFlag{Name: "family", Usage: "BGP family to deliver (repeatable); omit for every family"},
+					&cli.StringSliceFlag{Name: "family", Usage: "BGP family to deliver (repeatable); omit for every family. ipv4_unicast is negotiated with peers only and is refused"},
 					&cli.StringSliceFlag{
 						Name: "capability",
 						Usage: "What the plugin may do (repeatable): headend (declare headend encap entries), " +

@@ -38,10 +38,6 @@ import (
 // subscribed.
 var ErrAlreadyStarted = errors.New("demux: already started")
 
-// ErrFamilyNotDelivered is returned when a consumer lists a family whose
-// routes never reach consumers: one outside bgp.DeliverableFamilies.
-var ErrFamilyNotDelivered = errors.New("not delivered to route consumers")
-
 // consumer is one registered handler and the families it asked for. A nil
 // families map means every family.
 type consumer struct {
@@ -186,7 +182,10 @@ func (d *Demux) register(name string, families []bgp.Family, handler bgp.RouteHa
 	if len(families) > 0 {
 		c.families = make(map[bgp.Family]struct{}, len(families))
 		for _, f := range families {
-			if err := consumerFamilyError(f); err != nil {
+			// Plugin registrations are refused earlier, before anything is
+			// built (cplane.Manager); this holds every other consumer, and a
+			// caller that skipped that check, to the same rule.
+			if err := bgp.CheckDeliverableFamily(f); err != nil {
 				return nil, fmt.Errorf("demux: register %q: %w", name, err)
 			}
 			c.families[f] = struct{}{}
@@ -372,7 +371,7 @@ func (d *Demux) SnapshotTo(families []bgp.Family, h bgp.RouteHandler) error {
 	}
 	want := families
 	if len(want) == 0 {
-		want = allFamilies()
+		want = bgp.DeliverableFamilies()
 	}
 	for _, fam := range want {
 		err := d.lister.ListRoutes(fam, func(ev bgp.RouteEvent) {
@@ -428,7 +427,7 @@ func (d *Demux) RetractClaimedFromBuiltins() {
 	}
 
 	var retracted int
-	for _, fam := range allFamilies() {
+	for _, fam := range bgp.DeliverableFamilies() {
 		err := d.lister.ListRoutes(fam, func(ev bgp.RouteEvent) {
 			if ev.Source.IsLocal() || ev.IsWithdraw {
 				return
@@ -577,7 +576,7 @@ func (d *Demux) replay(c *consumer, families []bgp.Family) {
 	}
 	want := families
 	if len(want) == 0 {
-		want = allFamilies()
+		want = bgp.DeliverableFamilies()
 	}
 	for _, fam := range want {
 		err := d.lister.ListRoutes(fam, func(ev bgp.RouteEvent) {
@@ -596,28 +595,6 @@ func (d *Demux) replay(c *consumer, families []bgp.Family) {
 				zap.String("family", fam.String()),
 				zap.Error(err))
 		}
-	}
-}
-
-// allFamilies lists the families a snapshot replay covers when a consumer
-// did not narrow its subscription: the families register accepts.
-func allFamilies() []bgp.Family {
-	return bgp.DeliverableFamilies()
-}
-
-// consumerFamilyError says why a consumer cannot subscribe to f, or returns
-// nil when it can. A built-in family outside bgp.DeliverableFamilies is
-// negotiated with peers, but its received routes never become route events
-// and the BGP session cannot list it, so a consumer listing it would receive
-// none of its routes and every snapshot taken for it would fail.
-func consumerFamilyError(f bgp.Family) error {
-	switch {
-	case bgp.IsDeliverableFamily(f):
-		return nil
-	case bgp.IsBuiltinFamily(f):
-		return fmt.Errorf("family %q is %w: it is negotiated with BGP peers only", f, ErrFamilyNotDelivered)
-	default:
-		return fmt.Errorf("unknown family %q", f)
 	}
 }
 

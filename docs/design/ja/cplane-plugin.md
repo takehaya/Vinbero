@@ -162,7 +162,9 @@ demux が引き受ける規則は 2 つです。
 - local-origin path を live stream と snapshot replay の両方で落とします。
   plugin が広告を始めると自ノードの経路が post-policy stream に還流し、
   consumer が self-pointing な状態を作ってしまうためです。
-- consumer が宣言した family だけを配ります。
+- consumer が宣言した family だけを配ります。宣言できるのは受信経路が consumer に
+  届く family だけです。`ipv4_unicast` は peer と negotiate できますが経路はどの
+  consumer にも届かないので、宣言した登録を拒否します。
 
 配送は plugin ごとの worker goroutine で行います。demux の handler は BGP
 watch goroutine で走り、そこは block してはいけない契約です。call budget
@@ -1411,6 +1413,24 @@ plugin のように見えるので、operator の手元で断ります。scope �
 capability が何であれ観測と log だけをする plugin として起動します
 (scope の節)。弾くのは中途半端な scope だけです。
 
+購読する family と input policy の grant に `ipv4_unicast` を書いた登録も拒否します。
+受け付けると、plugin は届かない経路を待ち続け、snapshot も毎回失敗します。
+RPC は `INVALID_ARGUMENT` を返します。検査は claim の取得と plugin の build より前に
+行うので、拒否された upgrade は稼働中の版、claim、広告、store のどれも変えません。
+同じ規則を demux も登録時に検査します。
+
+以前の daemon が `ipv4_unicast` を含めて保存した manifest は、daemon を更新すると
+restore に失敗します。plugin は起動せず、`stats` の unrestored 枠に理由が出ます。
+behavior の claim、built-in からの委譲、pinned state、manifest は残るので、該当する
+経路が built-in に渡ることはありませんが、plugin を戻すまで更新もされません。
+戻し方は、family を書いた場所で違います。
+
+- 購読の family だけに書いていた場合は、`--family ipv4_unicast` を外して同じ名前で
+  登録し直します。
+- input policy の grant に書いていた場合は、先に `unregister` します。残っている
+  input policy と違う policy での登録は拒否するためです。`unregister` は plugin の
+  転送状態と広告を撤去するので、grant を直して登録し直すまで転送は止まります。
+
 ## lifecycle
 
 - 同名での再登録は in-place upgrade です。
@@ -1728,6 +1748,7 @@ instance の値が残ります。同じ名前で登録し直すと 0 から数�
 native の plugin は上限を持たないので `-` です。
 
 `stats` の `FAMILIES` は登録した購読 family を表示し、省略時は `all` です。
+同じ family を重ねて指定した登録は 1 回の指定として扱います。
 RPC の `families` はこの場合に空配列になります。`DELIVERY_IDLE` と RPC の
 `delivery_idle` は、受け付けた event と replay の完了 barrier の処理が終わり、
 snapshot の作成と再実行待ち、保留中の配送、snapshot debt が無い時点で true になります。

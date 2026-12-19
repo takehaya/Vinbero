@@ -117,6 +117,11 @@ var deliverableBuiltinFamilies = [...]Family{
 // consumers: the built-in ones, then every registered opaque family sorted
 // by name. A family outside this list may be negotiated with peers, but no
 // consumer receives its routes, live or in a snapshot.
+//
+// The opaque part is read when called, but a BGP session creates its table
+// for an opaque family only when it starts. Opaque families are therefore
+// registered before the session starts and stay registered while it runs: one
+// added later would be listed here and fail every full snapshot.
 func DeliverableFamilies() []Family {
 	opaque := RegisteredOpaqueFamilies()
 	out := make([]Family, 0, len(deliverableBuiltinFamilies)+len(opaque))
@@ -134,6 +139,28 @@ func IsDeliverableFamily(f Family) bool {
 	}
 	_, ok := LookupOpaqueFamily(f)
 	return ok
+}
+
+// ErrFamilyNotDelivered is a built-in family outside DeliverableFamilies. The
+// name is right and peers can negotiate it, but a route consumer that lists it
+// would receive none of its routes, so whoever asked for it has to drop it.
+var ErrFamilyNotDelivered = errors.New("not delivered to route consumers")
+
+// CheckDeliverableFamily says why a route consumer cannot subscribe to f, or
+// returns nil when it can. Only a family that is negotiated with peers and
+// never delivered wraps ErrFamilyNotDelivered; any other name is unknown.
+func CheckDeliverableFamily(f Family) error {
+	if IsDeliverableFamily(f) {
+		return nil
+	}
+	if IsBuiltinFamily(f) {
+		return fmt.Errorf("family %q is %w: it is negotiated with BGP peers only", f, ErrFamilyNotDelivered)
+	}
+	names := make([]string, 0, len(deliverableBuiltinFamilies))
+	for _, d := range DeliverableFamilies() {
+		names = append(names, string(d))
+	}
+	return fmt.Errorf("unknown family %q (want %s)", f, strings.Join(names, "|"))
 }
 
 // GlobalConfig is the BGP speaker's own identity.

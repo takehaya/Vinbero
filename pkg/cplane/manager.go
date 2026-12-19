@@ -827,14 +827,13 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	if err := m.validateBackend(reg); err != nil {
 		return nil, err
 	}
-	// A capability with nothing in the scope to exercise it on is an inert
-	// registration: it runs, declares, and has every declaration refused,
-	// which reads as a broken plugin. Refused here rather than at the RPC
-	// so the restore path is held to it too -- a stored registration gone
-	// incoherent is refused instead of restored into that state.
-	if err := checkDeliveredFamilies(reg.Families...); err != nil {
+	// The demux refuses these families too, but only when the plugin
+	// subscribes: by then its claims are taken, it is built, and the exports
+	// of the behaviors an upgrade drops are withdrawn.
+	if err := checkDeliveredFamilies(reg); err != nil {
 		return nil, err
 	}
+	reg.Families = uniqueFamilies(reg.Families)
 	policy, err := parseInputPolicy(reg.Input, reg.Families)
 	if err != nil {
 		return nil, err
@@ -851,6 +850,11 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 			return nil, fmt.Errorf("context input API requires a snapshot source")
 		}
 	}
+	// A capability with nothing in the scope to exercise it on is an inert
+	// registration: it runs, declares, and has every declaration refused,
+	// which reads as a broken plugin. Refused here rather than at the RPC
+	// so the restore path is held to it too -- a stored registration gone
+	// incoherent is refused instead of restored into that state.
 	if err := ScopeCoversCapabilities(reg.Capabilities, reg.Scope); err != nil {
 		return nil, err
 	}
