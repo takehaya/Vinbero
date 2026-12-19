@@ -1361,7 +1361,7 @@ SID は名前を復元できず、記録された owner から判定できる en
 
 | surface | 追跡場所 | restore 直後の prune | 再登録の prune | unregister の flush |
 |---|---|---|---|---|
-| headend | BPF map。reconciler が owner ごとに前回の apply の集合を記録し、全量 apply で全走査する | owner 記録がある entry は見える | 見える | 見える。広告と local SID の後に消し、失敗した entry と lease は残る |
+| headend | BPF map。reconciler が owner ごとに前回の apply の集合を記録し、全量 apply で全走査する | owner 記録がある entry は見える | 見える | 見える。広告の後、local SID の前に消し、失敗した entry と lease は残る |
 | local SID | cplane store の inventory と、それを復元した live 集合 | store 有効時は見える。削除対象だけを撤去する | 見える | 再宣言前でも inventory から削除できる。予約は map 撤去と inventory 更新の完了後に解放する |
 | 広告 | in-memory の live 集合。wire の所有は gobgp session の producer が追跡する | 見えない。再起動直後は空で、wire 側も session ごと消えている | 見える | 見える。最初に withdraw する |
 | behavior claim | demux の claim registry。withdraw の判定は path 単位の ledger も使う | prune の対象外。起動時に manifest から demux start より先に予約する | prune の対象外。upgrade は instantiate より前に新集合へ置換する | flush の対象外。flush 成功後に解放する |
@@ -1421,7 +1421,7 @@ RPC は `INVALID_ARGUMENT` を返します。検査は claim の取得と plugin
 購読する family は demux も登録時に検査します。grant を検査するのはここだけです。
 
 登録の検査は、要求の内容 (family、input policy、scope) を先に見て、backend を最後に
-見ます。native を無効にした daemon でも、内容の誤りはその誤りとして返ります。
+見て、その後でほかの plugin との衝突を見ます。native を無効にした daemon でも、内容の誤りはその誤りとして返ります。
 `PERMISSION_DENIED` になるのは、内容の検査を通った native の登録だけです。
 
 以前の daemon が `ipv4_unicast` を含めて保存した manifest は、daemon を更新すると
@@ -1572,7 +1572,7 @@ section は spec 上 instantiate 中に実行されるので、これも guest �
 | restore 成功 | 起動時の予約のまま | 保持 | 追加 | local SID は inventory から予約し、再宣言で同じ address の entry を引き継ぐか作り直す。広告も宣言で作り直す |
 | restore 失敗 | 保持 (withhold 継続) | 保持 | publish 前の失敗は載せず unrestored に記録。publish 後の persist 失敗は動いたまま unrestored にも載る (下記) | prune 前の失敗は触らない。prune まで進んだ失敗は削除できた分だけ減る。slot と locator の予約は manifest の scope と SID inventory から残る |
 | upgrade (同名再登録) | 新しい集合に置換。外した codepoint は旧 state の reconcile より先に返る | 更新 | instance を入れ替え (owner tag は同一) | input API の健全な状態は同じ入力権限・制限と byte 単位で同じ設定の場合だけ保持し、新 module の宣言が差分を吸収。設定変更は replay 前に旧状態を撤去 |
-| unregister | flush 成功後に解放 | flush 成功後に削除を試みる。running plugin の削除失敗は warning。unrestored plugin の削除失敗は error として再試行できる | 削除。flush 失敗時は dead または unrestored として残す | guest が起動しなくても owner の状態を削除し広告を withdraw |
+| unregister | flush 成功後に解放 | flush 成功後に削除する。削除の失敗は error として再試行できる | 削除。flush か store 削除の失敗時は dead または unrestored として残す | guest が起動しなくても owner の状態を削除し広告を withdraw |
 | forget (未走行かつ local SID inventory 無し) | store の削除後に解放 | 削除 | unrestored から削除 | 触らない。slot と locator の予約は返る |
 
 input API を使う同名置換では、opaque な設定 bytes の変更も旧 forwarding set を保持しない条件です。
@@ -1601,12 +1601,12 @@ module の変更だけで同じ設定の意味が変わる場合まで、観測�
 - restore と再登録の prune は面ごと・entry ごとに進み、途中の失敗を
   rollback しません。prune で失敗した restore の map は「触らない」では
   なく、削除できた分だけ減った状態で残ります。
-- unregister の flush は広告の withdraw、local SID、headend の順に進みます。
-  withdraw が失敗した場合は SID と headend の削除へ進みません。それ以降の削除は
-  失敗した面を保持して残りも試み、削除済みの entry は rollback しません。
+- unregister の flush は広告の withdraw、headend、local SID の順に進みます。
+  withdraw が失敗した場合は headend と SID の削除へ進まず、headend の削除が
+  失敗した場合は SID の削除へ進みません。削除済みの entry は rollback しません。
   running plugin は dead として戻り、unrestored plugin はそのまま残るので retry
-  できます。running plugin の flush 成功後の store 削除失敗は warning に留めます。
-  unrestored plugin では store 削除の失敗も error とし、claim と管理情報を保持します。
+  できます。flush 成功後の store 削除の失敗も同じ扱いで、error を返し、claim、委譲、
+  管理情報を保持します。
   削除は manifest、module、directory の sync の順に進むので、どの段階で
   失敗したかで結果が分かれます。manifest の unlink 前なら restart が
   plugin を持ち帰り (状態は flush 済みなので空から再開するだけです)、
@@ -1669,6 +1669,7 @@ stateDiagram-v2
     RunningUnrestored --> Absent: unregister。unrestored の記録も消す
 
     FlushedStored --> Running: 次回起動の restore。空の state から再開
+    FlushedStored --> Absent: unregister の retry 成功
 
     VolatileRunning --> Running: 登録の retry で manifest を揃える
     VolatileRunning --> Stored: daemon restart で残った版の manifest を読む
@@ -1686,7 +1687,8 @@ stateDiagram-v2
   結末です。pinned state だけが残り、claim が予約されないのでその codepoint の
   経路は built-in へ流れます。不変条件の表の persist 失敗の行が対処です。
 - flush 済み manifest 残存は、unregister の flush が成功した後に store 削除
-  だけ失敗し、かつ manifest の unlink 前だった状態です。restart は空の
+  だけ失敗し、かつ manifest の unlink 前だった状態です。plugin は dead として
+  registry に残り、unregister を retry できます。restart は空の
   state で plugin を持ち帰ります。unlink 後の失敗なら manifest は無いので
   未登録と同じです。
 
@@ -1759,8 +1761,8 @@ instance の値が残ります。同じ名前で登録し直すと 0 から数�
 native の plugin は上限を持たないので `-` です。
 
 `stats` の `FAMILIES` は登録した購読 family を表示し、省略時は `all` です。
-同じ family を重ねて指定した登録は 1 回の指定として扱います。
-RPC の `families` はこの場合に空配列になります。`DELIVERY_IDLE` と RPC の
+RPC の `families` は省略時に空配列になります。同じ family を重ねて指定した登録は
+1 回の指定として扱います。`DELIVERY_IDLE` と RPC の
 `delivery_idle` は、受け付けた event と replay の完了 barrier の処理が終わり、
 snapshot の作成と再実行待ち、保留中の配送、snapshot debt が無い時点で true になります。
 dead な plugin は false です。これは取得時点の配送状態で、後続 event、実行中の

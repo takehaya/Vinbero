@@ -701,7 +701,9 @@ func (m *Manager) checkUnrestoredDelegationConflictsLocked(regName string, polic
 	return nil
 }
 
-func (m *Manager) checkContextDelegationLocked(reg Registration, c inputContext) error {
+// checkContextDelegation refuses a delegation the registration's own
+// capabilities, scope or context do not cover.
+func checkContextDelegation(reg Registration, c inputContext) error {
 	if len(c.spec.DelegateMupTypes) > 0 && !reg.Capabilities.Has(wasm.CapMUP) {
 		return fmt.Errorf("MUP delegation requires mup capability")
 	}
@@ -716,6 +718,11 @@ func (m *Manager) checkContextDelegationLocked(reg Registration, c inputContext)
 			return fmt.Errorf("ST2 delegation needs explicit endpoint and TEID scopes")
 		}
 	}
+	return nil
+}
+
+// checkDelegationFreeLocked refuses a delegation a running plugin holds.
+func (m *Manager) checkDelegationFreeLocked(reg Registration, c inputContext) error {
 	for name, other := range m.plugins {
 		if name == reg.Name || other.input == nil {
 			continue
@@ -757,7 +764,7 @@ func (m *Manager) checkInputRegistration(reg Registration, policy *inputPolicy) 
 		return err
 	}
 	for _, c := range policy.contexts {
-		if err := m.checkContextDelegationLocked(reg, c); err != nil {
+		if err := m.checkDelegationFreeLocked(reg, c); err != nil {
 			return err
 		}
 	}

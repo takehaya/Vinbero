@@ -846,6 +846,11 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 			int(sidHoldPropagation.Seconds()), int(defaultStale.Seconds()))
 	}
 	if policy != nil {
+		for _, c := range policy.contexts {
+			if err := checkContextDelegation(*reg, c); err != nil {
+				return nil, fmt.Errorf("input %q: %w", c.spec.Name, err)
+			}
+		}
 		reg.Input = policy.spec
 	}
 	// A capability with nothing in the scope to exercise it on is an inert
@@ -1689,8 +1694,8 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 
 // releaseReservations gives up what is held for a plugin that is gone: its
 // delegation, its behavior claims, and the record of a failed restore, which
-// reserves its grants and input policy. A running plugin has such a record too
-// when its registration could not be saved. Every way a plugin leaves ends
+// reserves its grants and input policy. A running plugin still has that record
+// when the registration that started it could not be saved. Every way a plugin leaves ends
 // here, once the store has dropped it, so a restart reserves nothing either.
 func (m *Manager) releaseReservations(name string) {
 	if ds, ok := m.source.(delegationSource); ok {

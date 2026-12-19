@@ -158,6 +158,48 @@ func TestUndeliveredFamilyIsRefusedBeforeAnythingChanges(t *testing.T) {
 	}
 }
 
+// A mistake in what a registration asks is reported as that mistake whether or
+// not the daemon runs native controllers. Only a native registration that is
+// right otherwise is refused for being native.
+func TestRegistrationContentIsCheckedBeforeItsBackend(t *testing.T) {
+	scoped := mustScope(t, ScopeSpec{VRFs: []string{"red"}, HeadendPrefixes: []string{"10.0.0.0/8"}})
+	for _, tc := range []struct {
+		name   string
+		change func(*Registration)
+		want   string
+	}{
+		{"subscription", func(r *Registration) { r.Families = []bgp.Family{bgp.FamilyIPv4Unicast} }, `family "ipv4_unicast" is not delivered`},
+		{"input grant", func(r *Registration) { r.Input = withUnicastGrant(r.Input) }, `family "ipv4_unicast" is not delivered`},
+		{"input policy", func(r *Registration) { r.Input.Version = 2 }, "version 1"},
+		{"delegation outside the scope", func(r *Registration) { r.Input.Contexts[0].MupVrf, r.Scope = "blue", scoped }, "outside plugin scope"},
+		{"capability outside the scope", func(r *Registration) { r.Input, r.Scope = nil, mustScope(t, ScopeSpec{VRFs: []string{"red"}}) }, ErrScopeDoesNotCoverCapabilities.Error()},
+		{"nothing", func(*Registration) {}, ErrNativeDisabled.Error()},
+	} {
+		for _, allowed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, native controllers %v", tc.name, allowed), func(t *testing.T) {
+				m, err := NewManager(ManagerConfig{AllowNative: allowed, Source: &compositionSource{newFakeSource()}, Headend: newFakeHeadendOps()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { m.Close(context.Background()) })
+				reg := delegatingRegistration(t)
+				reg.Behaviors = nil
+				tc.change(&reg)
+				_, err = m.prepareRegistration(&reg)
+				if allowed && tc.want == ErrNativeDisabled.Error() {
+					if err != nil {
+						t.Fatalf("a valid registration: %v", err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("prepareRegistration = %v, want %q", err, tc.want)
+				}
+			})
+		}
+	}
+}
+
 // The same unicast grant is accepted for ipv6_unicast, so what is refused
 // above is the family. A name no family has is refused as unknown instead.
 func TestDeliveredFamilyCheckNamesOnlyTheFamily(t *testing.T) {
