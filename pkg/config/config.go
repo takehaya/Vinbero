@@ -148,8 +148,10 @@ func (c VRFsConfig) PolicyDeclared() bool {
 // kernel-device facet and the optional L2 bridge facet. table_id != 0 creates
 // (or adopts) the Linux VRF device at boot; members, enable_l3mdev_rule and
 // no_unreachable_default require it. The device's table gets an IPv4 and an
-// IPv6 unreachable default unless no_unreachable_default is set. bridge
-// creates (or adopts) the Linux bridge as the VRF's bridge domain. Removing an
+// IPv6 unreachable default unless no_unreachable_default is set.
+// enable_l3mdev_rule left out keeps the kernel's l3mdev ip rule while the VRF
+// has ACs (it is added if missing); true also adds it at boot; false opts
+// out, with a warning while the VRF has ACs. bridge creates (or adopts) the Linux bridge as the VRF's bridge domain. Removing an
 // entry does NOT delete an already-created device or bridge (config is
 // additive; deletion is an explicit `vbctl vrf delete` /
 // `vbctl vrf bridge-detach`).
@@ -158,7 +160,7 @@ type VRFConfig struct {
 	ACs                  []VRFACConfig    `yaml:"acs,omitempty"`
 	TableID              uint32           `yaml:"table_id,omitempty"`
 	Members              []string         `yaml:"members,omitempty"`
-	EnableL3mdevRule     bool             `yaml:"enable_l3mdev_rule,omitempty"`
+	EnableL3mdevRule     *bool            `yaml:"enable_l3mdev_rule,omitempty"`
 	NoUnreachableDefault bool             `yaml:"no_unreachable_default,omitempty"`
 	Bridge               *VRFBridgeConfig `yaml:"bridge,omitempty"`
 }
@@ -405,7 +407,11 @@ type BGPPeerConfig struct {
 	// Passive stops this peer from dialing out; it only accepts the
 	// neighbor's inbound connection. Set it on exactly one end of each
 	// iBGP full-mesh pair: when both ends dial, a connection collision can
-	// flap the session or keep the first one from ever coming up.
+	// flap the session or keep the first one from ever coming up. After a
+	// restart a passive neighbor's session waits for the neighbor to
+	// connect, and under graceful restart (for vpnv4, vpnv6 or
+	// ipv6_unicast) some helpers do not connect while they wait for the
+	// restarting peer; vinberod warns about such a neighbor at start.
 	Passive bool `yaml:"passive,omitempty"`
 	// ConnectRetrySec is the BGP ConnectRetry timer in seconds. Defaults to
 	// 5 (gobgp's own default is 120) so a peer unreachable at startup
@@ -465,7 +471,20 @@ type SettingConfig struct {
 	L2              L2Config            `yaml:"l2,omitempty"`                              // L2VPN data-plane settings (BUM replication mode).
 	// GracefulRestart keeps forwarding across a vinberod restart.
 	GracefulRestart GracefulRestartConfig `yaml:"graceful_restart,omitempty"`
+	// SidHoldTimeSec keeps the address of a removed SID held, for what the
+	// SID was installed for, this long: its packets are dropped, and only
+	// that installer may install there again (`vinbero sid hold` lists and
+	// releases holds). 0, the default, deletes the address at once, and a
+	// start with 0 ends the holds an earlier run left. With a hold time, the
+	// BGP exporter, EVPN, SidFunctionCreate with a locator_ref and plugin
+	// local SIDs allocate around held addresses. A plugin SID is held for its
+	// plugin's name, the SID's name and its decap VRF, not for the plugin's
+	// module: a plugin registered again under the same name takes it back.
+	SidHoldTimeSec uint32 `yaml:"sid_hold_time_sec,omitempty" default:"0"`
 }
+
+// MaxSidHoldTimeSec bounds settings.sid_hold_time_sec (one day).
+const MaxSidHoldTimeSec = 86400
 
 // MaxRestartTimeSec is the largest Restart Time the BGP Graceful Restart
 // Capability can carry: the field is 12 bits (RFC 4724 Section 3).
@@ -669,6 +688,9 @@ func Load(s string) (*Config, error) {
 	}
 	if err := cfg.Setting.GracefulRestart.Validate(cfg.Setting.PinMaps); err != nil {
 		return nil, err
+	}
+	if cfg.Setting.SidHoldTimeSec > MaxSidHoldTimeSec {
+		return nil, fmt.Errorf("settings.sid_hold_time_sec %d out of range (0..%d)", cfg.Setting.SidHoldTimeSec, MaxSidHoldTimeSec)
 	}
 	if err := cfg.Setting.CplanePlugins.Limits.Validate(); err != nil {
 		return nil, err

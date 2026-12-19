@@ -75,6 +75,18 @@ func (f *fakeL2Maps) GetHeadendL2Esi(ifindex uint32, vlan uint16) ([bpf.ESILen]b
 	return f.esi[circuitKey{ifindex, vlan}], nil
 }
 
+func (f *fakeL2Maps) HasHeadendL2(ifindex uint32) (bool, error) {
+	if f.failWhere {
+		return false, errors.New("injected lookup failure")
+	}
+	for k := range f.entries {
+		if k.ifindex == ifindex {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (f *fakeL2Maps) DeleteHeadendL2Where(match func(uint32) bool) (int, error) {
 	if f.failWhere {
 		return 0, errors.New("injected flush failure")

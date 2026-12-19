@@ -88,10 +88,12 @@ func (m *Manager) Restore(bindings []Binding) error {
 		}
 	}
 	m.mu.RUnlock()
-	for _, b := range out {
-		if _, err := m.vrf.Ensure(b.VRFName); err != nil {
+	for i, b := range out {
+		v, err := m.vrf.Ensure(b.VRFName)
+		if err != nil {
 			return fmt.Errorf("vrfbgp: saved binding of vrf %q: %w", b.VRFName, err)
 		}
+		out[i].VRFID = v.ID
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

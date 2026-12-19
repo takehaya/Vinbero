@@ -87,9 +87,24 @@ type VrfServer struct {
 	// closed VRF (nil checks nothing); logger receives the warnings.
 	// Defaults: the kernel, nil and a no-op logger (SetLogger,
 	// SetL2CircuitPorts).
-	links   func() (vrf.Links, error)
-	l2Ports func() ([]uint32, error)
-	logger  *zap.Logger
+	links func() (vrf.Links, error)
+	// members reads the ports of one VRF device and their VLAN parents
+	// (vrf.SnapshotMembers), for the member check after a VLAN AC removal.
+	members func(vrfIfindex uint32) (vrf.Links, error)
+	// linkByName reads one interface by name (vrf.SnapshotLink): a closed
+	// VRF's device before the member check after an AC removal, and the
+	// port of an untagged AC without an attachment tracker.
+	linkByName func(name string) (vrf.Links, error)
+	// linkByIndex reads one interface by ifindex (vrf.SnapshotLinkByIndex),
+	// for checking an untagged AC port (including a renamed one) without
+	// dumping every port of the VRF.
+	linkByIndex func(ifindex uint32) (vrf.Links, error)
+	// attached reports whether name may have Vinbero's XDP data plane attached,
+	// along with its tracked ifindex (0 if unknown, e.g. after a reconcile
+	// failure). Nil skips the pre-check.
+	attached func(name string) (uint32, bool)
+	l2Ports  func() ([]uint32, error)
+	logger   *zap.Logger
 	// mu serializes the mutation handlers' mutate+reconcile(+rollback)
 	// sequence and the device / bridge create+delete flows. SetIngressVrf /
 	// SetIngressPolicy replace the maps with a snapshot-then-rollback strategy
@@ -138,7 +153,15 @@ func NewVrfServer(mgr *vrf.Manager, prog vrf.Programmer, dev vrf.DeviceOps, sids
 		mu = &sync.Mutex{}
 	}
 	return &VrfServer{mgr: mgr, prog: prog, resolve: vrf.ResolveByName, dev: dev, sids: sids, bindings: bindings, bridges: bridges, fdb: fdb, evpn: evpn, evpnReplay: evpnReplay, mu: mu, grantLease: grantLease,
-		links: vrf.SnapshotLinks, logger: zap.NewNop()}
+		links: vrf.SnapshotLinks, members: vrf.SnapshotMembers, linkByName: vrf.SnapshotLink, linkByIndex: vrf.SnapshotLinkByIndex, logger: zap.NewNop()}
+}
+
+// SetDeviceAttached installs the in-memory data-plane attachment check
+// (Vinbero.AttachedIfindex) so VrfAcRemove can skip netlink queries for
+// confirmed-detached interfaces and look up attached (including renamed)
+// interfaces by ifindex.
+func (s *VrfServer) SetDeviceAttached(fn func(name string) (uint32, bool)) {
+	s.attached = fn
 }
 
 // SetL2CircuitPorts installs the lister of the ports that carry an L2
@@ -210,7 +233,8 @@ func (s *VrfServer) reconcileOrRollback(undo func() error) error {
 // and allocates its vrf_id, so a device-created VRF is a full first-class
 // object from the start. The request is the kernel facet only: acs and vrf_id
 // are server-owned and must be unset. No ingress reconcile is needed (no AC
-// changed).
+// changed), but a VRF that had ACs before its device may now need the
+// l3mdev rule, so the keeper is told.
 func (s *VrfServer) VrfCreate(
 	_ context.Context,
 	req *connect.Request[v1.VrfCreateRequest],
@@ -229,6 +253,10 @@ func (s *VrfServer) VrfCreate(
 		if opErr != nil {
 			resp.Errors = append(resp.Errors, opErr)
 		}
+	}
+	// Also after an error: a device can be in place with its record unsaved.
+	if len(req.Msg.Vrfs) > 0 {
+		s.mgr.KeepL3mdevRule()
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -258,7 +286,8 @@ func (s *VrfServer) createOne(in *v1.Vrf) (*vrf.VRF, *v1.OperationError) {
 	created, err := s.mgr.CreateDevice(in.GetName(), vrf.Device{
 		TableID:              in.GetTableId(),
 		Members:              in.GetMembers(),
-		EnableL3mdevRule:     in.GetEnableL3MdevRule(),
+		EnableL3mdevRule:     in.EnableL3MdevRule != nil && *in.EnableL3MdevRule,
+		L3mdevRuleOptOut:     in.EnableL3MdevRule != nil && !*in.EnableL3MdevRule,
 		NoUnreachableDefault: in.GetNoUnreachableDefault(),
 	}, s.dev)
 	if err != nil {
@@ -943,10 +972,15 @@ func (s *VrfServer) VrfAcRemove(
 	req *connect.Request[v1.VrfAcRemoveRequest],
 ) (*connect.Response[v1.VrfAcRemoveResponse], error) {
 	s.mu.Lock()
-	saved, err := s.acRemoveLocked(req)
+	saved, removed, acVal, err := s.acRemoveLocked(req)
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	// The removal is already live in memory and the data plane, even if the
+	// state write below fails: check outside mu before waiting/returning.
+	if removed {
+		s.warnMembersWithoutAC(req.Msg.GetName(), acVal)
 	}
 	if err := saved(); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, notSaved("ac removed", err))
@@ -956,21 +990,21 @@ func (s *VrfServer) VrfAcRemove(
 
 // acRemoveLocked is VrfAcRemove's change. The caller holds mu, and waits
 // for saved after letting go of it.
-func (s *VrfServer) acRemoveLocked(req *connect.Request[v1.VrfAcRemoveRequest]) (func() error, error) {
+func (s *VrfServer) acRemoveLocked(req *connect.Request[v1.VrfAcRemoveRequest]) (func() error, bool, vrf.AC, error) {
 	ac := req.Msg.GetAc()
 	// Required fields: RemoveAC is idempotent on a genuinely-absent AC, but an
 	// empty name or interface is an operator typo, not a legitimate remove, so
 	// reject it instead of silently no-op'ing.
 	if req.Msg.GetName() == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("vrf name is required"))
+		return nil, false, vrf.AC{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("vrf name is required"))
 	}
 	if ac.GetInterfaceName() == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("ac interface_name is required"))
+		return nil, false, vrf.AC{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("ac interface_name is required"))
 	}
 	// Range-check before the uint16 cast: a vlan past 4095 would wrap (e.g.
 	// 4096 -> 0) and delete a different AC than the operator named.
 	if ac.GetVlan() > 4095 {
-		return nil, connect.NewError(connect.CodeInvalidArgument,
+		return nil, false, vrf.AC{}, connect.NewError(connect.CodeInvalidArgument,
 			fmt.Errorf("vlan %d out of range (0..4095)", ac.GetVlan()))
 	}
 	name := req.Msg.GetName()
@@ -993,19 +1027,102 @@ func (s *VrfServer) acRemoveLocked(req *connect.Request[v1.VrfAcRemoveRequest]) 
 		}
 	}
 	if err := s.reconcileOrRollback(undo); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, false, vrf.AC{}, connect.NewError(connect.CodeInternal, err)
 	}
 	saved := s.mgr.SaveLater()
-	// The removal can leave a member port of the VRF without an AC, whose
-	// encapsulation the unreachable default then drops: name it.
-	if removed {
-		if links, err := s.links(); err != nil {
-			s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
-		} else {
-			s.mgr.WarnMembersWithoutAC(links, name, s.logger)
-		}
+	return saved, removed, acVal, nil
+}
+
+// warnMembersWithoutAC warns if removing ac from the VRF name left the port(s)
+// covered by ac without an AC. It skips netlink when the VRF table is open or
+// when Vinbero has confirmed that ac.Interface is not attached to its XDP data
+// plane (including every clean Pod deletion, where DetachDevice runs before
+// VrfAcRemove). For an untagged AC on an attached (or uncertain-detach)
+// interface with a known ifindex it reads only that interface by ifindex
+// (handling renames too); for a VLAN AC it reads the VRF's ports and filters
+// warnings to ac (matching by name or tracked ifindex). When attachment state
+// is uncertain and its ifindex is unknown, it falls back to checking all ports
+// of the VRF.
+func (s *VrfServer) warnMembersWithoutAC(name string, ac vrf.AC) {
+	if !s.mgr.ClosedTableOf(name) {
+		return
 	}
-	return saved, nil
+	var (
+		attachedIfindex uint32
+		unknownIfindex  bool
+	)
+	if s.attached != nil {
+		idx, ok := s.attached(ac.Interface)
+		if !ok {
+			return
+		}
+		attachedIfindex = idx
+		unknownIfindex = idx == 0
+	}
+	// The VRF's device is the link named as the VRF (an altname too), not
+	// the ifindex its record stored, which the kernel may have given to
+	// another link; every read below is checked with the device in it.
+	device, err := s.linkByName(name)
+	if err != nil {
+		s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
+		return
+	}
+	ifindex, closed := s.mgr.ClosedDevice(name, device)
+	if !closed {
+		s.warnDeviceNotFound(name, device)
+		return
+	}
+	var links vrf.Links
+	switch {
+	case unknownIfindex:
+		links, err = s.members(ifindex)
+		if err != nil {
+			s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
+			return
+		}
+		s.mgr.WarnMembersWithoutAC(withLinks(links, device), name, s.logger)
+		return
+	case ac.VLAN == 0 && attachedIfindex != 0:
+		links, err = s.linkByIndex(attachedIfindex)
+	case ac.VLAN == 0:
+		links, err = s.linkByName(ac.Interface)
+	default:
+		links, err = s.members(ifindex)
+	}
+	if err != nil {
+		s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
+		return
+	}
+	s.mgr.WarnMembersWithoutACFor(withLinks(links, device), name, ac, attachedIfindex, s.logger)
+}
+
+// warnDeviceNotFound warns when the closed VRF name's device is not found
+// by name (device holds what the read by name found) but the link at its
+// recorded ifindex is a VRF device on its table under another name: the
+// device, likely renamed outside Vinbero. It reads that one link.
+func (s *VrfServer) warnDeviceNotFound(name string, device vrf.Links) {
+	v, ok := s.mgr.Get(name)
+	if !ok || v.Device == nil || v.Device.Ifindex == 0 {
+		return
+	}
+	stored, err := s.linkByIndex(v.Device.Ifindex)
+	if err != nil {
+		s.logger.Warn("cannot check the VRF's member ports after the AC removal", zap.Error(err))
+		return
+	}
+	s.mgr.WarnDevicesNotFoundByName(withLinks(device, stored), name, s.logger)
+}
+
+// withLinks returns a copy of links with extra's entries added.
+func withLinks(links, extra vrf.Links) vrf.Links {
+	out := make(vrf.Links, len(links)+len(extra))
+	for i, l := range links {
+		out[i] = l
+	}
+	for i, l := range extra {
+		out[i] = l
+	}
+	return out
 }
 
 func (s *VrfServer) VrfSetPolicy(
@@ -1048,17 +1165,12 @@ func (s *VrfServer) VrfSetPolicy(
 
 func (s *VrfServer) VrfShow(
 	_ context.Context,
-	_ *connect.Request[v1.VrfShowRequest],
+	req *connect.Request[v1.VrfShowRequest],
 ) (*connect.Response[v1.VrfShowResponse], error) {
 	vrfs := s.mgr.List()
-	// One read of the host's interfaces covers every VRF's member check.
 	uncovered := map[string][]string{}
-	if links, err := s.links(); err != nil {
-		s.logger.Warn("cannot check the VRF member ports for VrfShow", zap.Error(err))
-	} else {
-		for _, m := range s.mgr.MembersWithoutAC(links, "") {
-			uncovered[m.VRF] = append(uncovered[m.VRF], m.Interface)
-		}
+	if !req.Msg.GetSkipMemberCheck() {
+		uncovered = s.membersWithoutAC()
 	}
 	out := make([]*v1.Vrf, 0, len(vrfs))
 	for _, v := range vrfs {
@@ -1076,6 +1188,28 @@ func (s *VrfServer) VrfShow(
 	}), nil
 }
 
+// membersWithoutAC lists, by VRF, the member ports no AC covers: those of a
+// closed VRF (MembersWithoutAC), and the other ports whose packets local
+// SIDs take (SIDPortsNotNamed). One read of the host's interfaces
+// covers every VRF.
+func (s *VrfServer) membersWithoutAC() map[string][]string {
+	uncovered := map[string][]string{}
+	links, err := s.links()
+	if err != nil {
+		s.logger.Warn("cannot check the VRF member ports for VrfShow", zap.Error(err))
+		return uncovered
+	}
+	for _, m := range s.mgr.MembersWithoutAC(links, "") {
+		uncovered[m.VRF] = append(uncovered[m.VRF], m.Interface)
+	}
+	for _, p := range s.mgr.SIDPortsNotNamed(links) {
+		if !slices.Contains(uncovered[p.VRF], p.Interface) {
+			uncovered[p.VRF] = append(uncovered[p.VRF], p.Interface)
+		}
+	}
+	return uncovered
+}
+
 // vrfToProto renders a VRF's full state: identity (name, vrf_id), the ingress
 // facet (access circuits), and the kernel-device facet when present.
 func vrfToProto(v vrf.VRF) *v1.Vrf {
@@ -1090,7 +1224,7 @@ func vrfToProto(v vrf.VRF) *v1.Vrf {
 	if v.Device != nil {
 		out.TableId = v.Device.TableID
 		out.Members = v.Device.Members
-		out.EnableL3MdevRule = v.Device.EnableL3mdevRule
+		out.EnableL3MdevRule = v.Device.L3mdevRule()
 		out.NoUnreachableDefault = v.Device.NoUnreachableDefault
 		out.Ifindex = v.Device.Ifindex
 	}

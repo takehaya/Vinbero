@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -98,6 +99,43 @@ func ParseFamily(s string) (Family, error) {
 	return f, nil
 }
 
+// deliverableBuiltinFamilies are the built-in families whose received routes
+// reach route consumers, in the order a full snapshot replays them.
+// FamilyIPv4Unicast is left out: it can be negotiated with a peer, but its
+// received routes are never turned into route events.
+var deliverableBuiltinFamilies = [...]Family{
+	FamilyVPNv4,
+	FamilyVPNv6,
+	FamilyIPv6Unicast,
+	FamilySRPolicyIPv6,
+	FamilyEVPN,
+	FamilyMUPIPv4,
+	FamilyMUPIPv6,
+}
+
+// DeliverableFamilies lists the families whose received routes reach route
+// consumers: the built-in ones, then every registered opaque family sorted
+// by name. A family outside this list may be negotiated with peers, but no
+// consumer receives its routes, live or in a snapshot.
+func DeliverableFamilies() []Family {
+	opaque := RegisteredOpaqueFamilies()
+	out := make([]Family, 0, len(deliverableBuiltinFamilies)+len(opaque))
+	out = append(out, deliverableBuiltinFamilies[:]...)
+	for _, spec := range opaque {
+		out = append(out, spec.Name)
+	}
+	return out
+}
+
+// IsDeliverableFamily reports whether f is one of DeliverableFamilies.
+func IsDeliverableFamily(f Family) bool {
+	if slices.Contains(deliverableBuiltinFamilies[:], f) {
+		return true
+	}
+	_, ok := LookupOpaqueFamily(f)
+	return ok
+}
+
 // GlobalConfig is the BGP speaker's own identity.
 type GlobalConfig struct {
 	LocalASN uint32
@@ -106,6 +144,11 @@ type GlobalConfig struct {
 	// listener entirely (in-process / passive-only operation), which is
 	// the default for Vinbero so it can coexist with a host BGP daemon.
 	ListenPort int32
+	// DeferListen keeps ListenPort closed after Start until the session's
+	// StartListening, so a connection that arrives before the neighbors
+	// are added is refused by the kernel rather than accepted and closed
+	// as one from an unknown neighbor.
+	DeferListen bool
 	// OpaqueFamilies lists operator-configured plugin-defined (AFI, SAFI)
 	// families to register in the BGP codec and RIB before starting the
 	// speaker.

@@ -403,8 +403,10 @@ func TestXDPProgEndXReplace(t *testing.T) {
 	copy(nexthop[:], net.ParseIP("fe80::1").To16())
 	h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndXReplace, 0, nexthop, 4)
 
-	// Same walk as End(REP), forwarded towards the aux nexthop
-	// (fail-closed on the unresolved neighbour, like End.X / uA).
+	// Same walk as End(REP), forwarded towards the aux nexthop. Forwarding
+	// is off in the test namespace, so the adjacency lookup fails and the
+	// packet drops (an unresolved neighbour would be handed to tc instead:
+	// adjacency_handoff_test.go).
 	segs := []net.IP{
 		mkContainer32(0, 0, 0, 0),
 		mkContainer32(0x510500aa, 0x510500bb, 0x510500cc, 0x510500dd),
@@ -467,8 +469,8 @@ func TestXDPProgEndReplaceUSDTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	ret, out := h.run(pkt)
-	if ret == XDP_PASS {
-		t.Errorf("expected XDP_REDIRECT or XDP_DROP after decap, got XDP_PASS")
+	if ret != XDP_REDIRECT && ret != XDP_PASS {
+		t.Errorf("expected XDP_REDIRECT or XDP_PASS (lookup on the ingress device) after decap, got %d", ret)
 	}
 	if got, want := outPktDA(t, out), net.ParseIP("2001:db8::2"); !got.Equal(want) {
 		t.Errorf("inner DA = %v, want %v (outer + SRH stripped)", got, want)
@@ -557,8 +559,8 @@ func TestXDPProgEndReplaceUSDNoSrh(t *testing.T) {
 		t.Fatal(err)
 	}
 	ret, out := h.run(pkt)
-	if ret == XDP_PASS {
-		t.Errorf("expected XDP_REDIRECT or XDP_DROP, got XDP_PASS")
+	if ret != XDP_REDIRECT && ret != XDP_PASS {
+		t.Errorf("expected XDP_REDIRECT or XDP_PASS (lookup on the ingress device), got %d", ret)
 	}
 	if got, want := outPktDA(t, out), net.ParseIP("2001:db8::2"); !got.Equal(want) {
 		t.Errorf("inner DA = %v, want %v (decapped)", got, want)

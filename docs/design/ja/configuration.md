@@ -134,6 +134,8 @@ settings:
 
 相手の vinberod も有効にすると、互いの再起動の間、相手の経路を保ちます。
 
+`bgp.peers[].passive` を付けた neighbor とは、再起動の後の再接続を相手に任せます。相手によっては Restart Time が過ぎるまで接続してこないので、[srv6_bgp.md の graceful restart](srv6_bgp.md#graceful-restart) を参照してください。
+
 ### `settings.state_path`
 
 ネットワークリソース (Bridge / VRF) の **管理状態を永続化する JSON ファイル**。詳しくは [persistence.md](persistence.md) を参照。
@@ -158,6 +160,23 @@ End.DT2 の FDB エントリを aging で削除する秒数。`0` で aging 無�
 ```yaml
 settings:
   fdb_aging_seconds: 300
+```
+
+### `settings.sid_hold_time_sec`
+
+削除した SID のアドレスを、その SID を入れた主体のために保留しておく秒数です。保留中のアドレスに届いたパケットは捨て、そこへ SID を入れ直せるのは同じ主体だけです。保留は `vinbero sid hold list` で確認でき、`vinbero sid hold release` で終えられます。`0` では削除したアドレスをすぐに空け、起動時には前回の実行が残した保留も終えます。
+
+`0` 以外の値を設定したとき、保留中のアドレスを割り当てで避けるのは、BGP、EVPN、`vinbero sid create --locator-ref`、プラグインが locator から SID を割り当てる処理です。これらは、ほかの主体のために保留中のアドレスを使わずに、次の function の値を割り当てます。function の値を指定した要求は、そのアドレスが保留中であることを示して拒否します。
+
+プラグインの SID の主体は、プラグインの名前、SID の名前、decap 先の VRF で決まり、プラグインのモジュールは主体に含みません。そのため、同じ名前で登録し直したプラグインは、モジュールが変わっていても、前のプラグインのために保留中のアドレスを取り戻します。
+
+| 型 | デフォルト | 範囲 |
+|---|---|---|
+| uint | `0` (保留しない) | 0..86400 |
+
+```yaml
+settings:
+  sid_hold_time_sec: 0
 ```
 
 ### `settings.l2.*`
@@ -231,6 +250,8 @@ settings:
       max_memory_pages: 2048   # 128 MiB
 ```
 
+`max_local_sids` を下げて再起動すると、新しい quota より多くの local SID を持ったままの plugin があり得ます。そうした plugin でも、拒否するのは持っている数を増やす宣言だけです。持っている数を超えない宣言は受け付けます。同じ集合や減らした集合のほか、名前を入れ替えた集合も通ります。plugin は quota に向けて減らせ、scope を狭めたときの撤去も止まりません。持っている数は `vinbero plugin cplane stats` の `SIDS` 列に `持っている数/quota` で出ます。
+
 `limits` は登録の時点の値を登録と一緒に保存します。再起動後の restore は保存した値を使うので、設定を変えた値はその後に登録した plugin に効きます。登録済みの plugin に当てるには登録し直します。設定で指定しなかった項目は保存せず、その時点の設定か既定値を使います。native controller は `max_module_bytes` と `max_memory_pages` の対象外で、`call_timeout_ms` は host の関数を呼んだときと処理が戻ったときに確かめるだけです (実行中の処理は止めません)。
 
 WASM の plugin が使っている memory は `vinbero plugin cplane stats` の `MEM_PAGES` に `現在/最大/上限` の page 数で出ます ([cplane-plugin.md](cplane-plugin.md#運用))。
@@ -260,7 +281,7 @@ VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md)
 | `vrfs.entries[].name` | string | VRF 名。予約名 `global` は vrf_id 0 (underlay) に対応し、AC は持てるが kernel device は持てない |
 | `vrfs.entries[].table_id` | uint32 | 0 以外で kernel VRF device を作成 (既存 device は adopt)。End.DT4/DT6/DT46 の FIB lookup 先 |
 | `vrfs.entries[].members` | []string | device に enslave する interface。`table_id` が必要 |
-| `vrfs.entries[].enable_l3mdev_rule` | bool | l3mdev ip rule (prio 1000) を入れる。`table_id` が必要 |
+| `vrfs.entries[].enable_l3mdev_rule` | bool | 省略: AC を持つ間、l3mdev ip rule が無ければ prio 1000 に足す。`true`: device の作成と adopt でも足す。`false`: 足さず、AC を持つ間は warning を出す。`table_id` が必要 ([vrf.md](vrf.md#l3mdev-rule)) |
 | `vrfs.entries[].no_unreachable_default` | bool | device の table に IPv4 / IPv6 の `unreachable default` を足さない。既定 (false) では足すので、table に無い宛先は main table へ進まずに止まる。値は起動時に state の記録より優先して当てはめ、変えた値は次の起動で効く (opt-out にすると Vinbero が足した経路を外す)。`table_id` が必要 |
 | `vrfs.entries[].acs[].interface` | string | この VRF に分類する ingress interface |
 | `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0 = untagged) |

@@ -25,8 +25,7 @@ static __always_inline int nosrh_fib_v4(
 
     eth->h_proto = bpf_htons(ETH_P_IP);
 
-    int action = srv6_fib_redirect_v4(ctx, iph, eth, fib_ifindex);
-    return (action == XDP_PASS) ? XDP_DROP : action;
+    return decap_fib_forward_v4(ctx, eth, iph, fib_ifindex);
 }
 
 static __always_inline int nosrh_fib_v6(
@@ -46,8 +45,7 @@ static __always_inline int nosrh_fib_v6(
 
     eth->h_proto = bpf_htons(ETH_P_IPV6);
 
-    int action = srv6_fib_redirect(ctx, inner_ip6h, eth, fib_ifindex);
-    return (action == XDP_PASS) ? XDP_DROP : action;
+    return decap_fib_forward_v6(ctx, eth, inner_ip6h, fib_ifindex);
 }
 
 // Shared no-SRH tunnel decap: strip the outer IPv6 (no SRH on the wire)
@@ -73,11 +71,11 @@ static __always_inline int nosrh_decap_and_fib(struct xdp_md *ctx,
     return XDP_DROP;
 }
 
-// No-SRH USD decap towards an adjacency (End.X family): resolve the
-// nexthop on the still-encapsulated packet (the MACs ride through the
-// decap's eth save/restore), strip the outer IPv6, and redirect out of
-// the resolved interface. The adjacency must resolve, like classic
-// End.X forwarding.
+// No-SRH USD decap towards an adjacency (End.X family): look the nexthop
+// up on the still-encapsulated packet (the MACs ride through the decap's
+// eth save/restore), strip the outer IPv6, and redirect out of the
+// resolved interface. An unresolved neighbour hands the exposed packet to
+// tc; any other unresolved result drops it before the decap.
 static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
                                                void *nexthop,
                                                __u8 nh, __u16 l3_off)
@@ -109,8 +107,9 @@ static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
         return XDP_DROP;
     }
 
-    __u32 oif;
-    if (endpoint_resolve_adjacency(ctx, eth, inner_src6, nexthop, &oif) != 0)
+    struct bpf_fib_lookup adj = {};
+    int r = endpoint_resolve_adjacency(ctx, eth, inner_src6, nexthop, &adj);
+    if (r == ADJ_UNUSABLE)
         return XDP_DROP;
 
     if (endpoint_spend_inner_hop(inner, nh) != 0)
@@ -132,7 +131,9 @@ static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
     if ((void *)(eth + 1) > data_end)
         return XDP_DROP;
     eth->h_proto = bpf_htons(nh == IPPROTO_IPIP ? ETH_P_IP : ETH_P_IPV6);
-    return xdp_redirect_dev(oif);
+    if (r == ADJ_RESOLVED)
+        return xdp_redirect_dev(adj.ifindex);
+    return endpoint_adj_hand_over(ctx, &adj);
 }
 
 // ========== Pattern A: localsid-only actions ==========

@@ -25,6 +25,8 @@ const (
 	SidFunctionService_SidFunctionList_FullMethodName   = "/vinbero.v1.SidFunctionService/SidFunctionList"
 	SidFunctionService_SidFunctionFlush_FullMethodName  = "/vinbero.v1.SidFunctionService/SidFunctionFlush"
 	SidFunctionService_SidFunctionGet_FullMethodName    = "/vinbero.v1.SidFunctionService/SidFunctionGet"
+	SidFunctionService_SidHoldList_FullMethodName       = "/vinbero.v1.SidFunctionService/SidHoldList"
+	SidFunctionService_SidHoldRelease_FullMethodName    = "/vinbero.v1.SidFunctionService/SidHoldRelease"
 )
 
 // SidFunctionServiceClient is the client API for SidFunctionService service.
@@ -36,6 +38,12 @@ type SidFunctionServiceClient interface {
 	SidFunctionList(ctx context.Context, in *SidFunctionListRequest, opts ...grpc.CallOption) (*SidFunctionListResponse, error)
 	SidFunctionFlush(ctx context.Context, in *SidFunctionFlushRequest, opts ...grpc.CallOption) (*SidFunctionFlushResponse, error)
 	SidFunctionGet(ctx context.Context, in *SidFunctionGetRequest, opts ...grpc.CallOption) (*SidFunctionGetResponse, error)
+	// SidHoldList lists the held SID addresses: removed SIDs whose address is
+	// kept for what they were installed for until the hold ends.
+	SidHoldList(ctx context.Context, in *SidHoldListRequest, opts ...grpc.CallOption) (*SidHoldListResponse, error)
+	// SidHoldRelease ends the holds of the given addresses now, so anyone may
+	// install at them.
+	SidHoldRelease(ctx context.Context, in *SidHoldReleaseRequest, opts ...grpc.CallOption) (*SidHoldReleaseResponse, error)
 }
 
 type sidFunctionServiceClient struct {
@@ -91,6 +99,24 @@ func (c *sidFunctionServiceClient) SidFunctionGet(ctx context.Context, in *SidFu
 	return out, nil
 }
 
+func (c *sidFunctionServiceClient) SidHoldList(ctx context.Context, in *SidHoldListRequest, opts ...grpc.CallOption) (*SidHoldListResponse, error) {
+	out := new(SidHoldListResponse)
+	err := c.cc.Invoke(ctx, SidFunctionService_SidHoldList_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sidFunctionServiceClient) SidHoldRelease(ctx context.Context, in *SidHoldReleaseRequest, opts ...grpc.CallOption) (*SidHoldReleaseResponse, error) {
+	out := new(SidHoldReleaseResponse)
+	err := c.cc.Invoke(ctx, SidFunctionService_SidHoldRelease_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SidFunctionServiceServer is the server API for SidFunctionService service.
 // All implementations should embed UnimplementedSidFunctionServiceServer
 // for forward compatibility
@@ -100,6 +126,12 @@ type SidFunctionServiceServer interface {
 	SidFunctionList(context.Context, *SidFunctionListRequest) (*SidFunctionListResponse, error)
 	SidFunctionFlush(context.Context, *SidFunctionFlushRequest) (*SidFunctionFlushResponse, error)
 	SidFunctionGet(context.Context, *SidFunctionGetRequest) (*SidFunctionGetResponse, error)
+	// SidHoldList lists the held SID addresses: removed SIDs whose address is
+	// kept for what they were installed for until the hold ends.
+	SidHoldList(context.Context, *SidHoldListRequest) (*SidHoldListResponse, error)
+	// SidHoldRelease ends the holds of the given addresses now, so anyone may
+	// install at them.
+	SidHoldRelease(context.Context, *SidHoldReleaseRequest) (*SidHoldReleaseResponse, error)
 }
 
 // UnimplementedSidFunctionServiceServer should be embedded to have forward compatible implementations.
@@ -120,6 +152,12 @@ func (UnimplementedSidFunctionServiceServer) SidFunctionFlush(context.Context, *
 }
 func (UnimplementedSidFunctionServiceServer) SidFunctionGet(context.Context, *SidFunctionGetRequest) (*SidFunctionGetResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SidFunctionGet not implemented")
+}
+func (UnimplementedSidFunctionServiceServer) SidHoldList(context.Context, *SidHoldListRequest) (*SidHoldListResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SidHoldList not implemented")
+}
+func (UnimplementedSidFunctionServiceServer) SidHoldRelease(context.Context, *SidHoldReleaseRequest) (*SidHoldReleaseResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SidHoldRelease not implemented")
 }
 
 // UnsafeSidFunctionServiceServer may be embedded to opt out of forward compatibility for this service.
@@ -223,6 +261,42 @@ func _SidFunctionService_SidFunctionGet_Handler(srv interface{}, ctx context.Con
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SidFunctionService_SidHoldList_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SidHoldListRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SidFunctionServiceServer).SidHoldList(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SidFunctionService_SidHoldList_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SidFunctionServiceServer).SidHoldList(ctx, req.(*SidHoldListRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SidFunctionService_SidHoldRelease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SidHoldReleaseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SidFunctionServiceServer).SidHoldRelease(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SidFunctionService_SidHoldRelease_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SidFunctionServiceServer).SidHoldRelease(ctx, req.(*SidHoldReleaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SidFunctionService_ServiceDesc is the grpc.ServiceDesc for SidFunctionService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -249,6 +323,14 @@ var SidFunctionService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SidFunctionGet",
 			Handler:    _SidFunctionService_SidFunctionGet_Handler,
+		},
+		{
+			MethodName: "SidHoldList",
+			Handler:    _SidFunctionService_SidHoldList_Handler,
+		},
+		{
+			MethodName: "SidHoldRelease",
+			Handler:    _SidFunctionService_SidHoldRelease_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

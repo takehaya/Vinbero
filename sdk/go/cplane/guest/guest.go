@@ -165,9 +165,13 @@ func pointer(buf []byte) uint32 {
 }
 
 func Log(level cplane.LogLevel, message string) {
-	data := []byte(message)
-	hostLog(int32(level), pointer(data), uint32(len(data)))
-	runtime.KeepAlive(data)
+	if len(message) == 0 {
+		hostLog(int32(level), 0, 0)
+		return
+	}
+	ptr := uint32(uintptr(unsafe.Pointer(unsafe.StringData(message))))
+	hostLog(int32(level), ptr, uint32(len(message)))
+	runtime.KeepAlive(message)
 }
 func NowMonotonic() int64 { return hostNow() }
 

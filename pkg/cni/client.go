@@ -124,7 +124,7 @@ func opErrors(errs []*v1.OperationError) error {
 func (d *rpcDaemon) EnsureVRF(ctx context.Context, name string, tableID uint32) error {
 	showCtx, cancelShow := d.bound(ctx)
 	defer cancelShow()
-	show, err := d.vrf.VrfShow(showCtx, connect.NewRequest(&v1.VrfShowRequest{}))
+	show, err := d.vrf.VrfShow(showCtx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: true}))
 	if err != nil {
 		return fmt.Errorf("VrfShow: %w", err)
 	}
@@ -320,7 +320,7 @@ func (d *rpcDaemon) DeviceAttached(ctx context.Context, ifname string) (bool, er
 func (d *rpcDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) error {
 	ctx, cancel := d.bound(ctx)
 	defer cancel()
-	show, err := d.vrf.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{}))
+	show, err := d.vrf.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: true}))
 	if err != nil {
 		return fmt.Errorf("VrfShow: %w", err)
 	}

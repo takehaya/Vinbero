@@ -1,6 +1,7 @@
 package cni
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -29,6 +30,8 @@ type PodConfig struct {
 	Address netip.Addr     // configured as a /32
 	Routes  []netip.Prefix // routed via podGateway
 	GwMAC   net.HardwareAddr
+	// TxChecksumOff makes CheckPod also require TX checksum offload off.
+	TxChecksumOff bool
 }
 
 // HostConfig is the host side of an attachment.
@@ -43,6 +46,9 @@ type HostConfig struct {
 // Netops is the netlink work of an attachment.
 type Netops interface {
 	CreateVeth(netnsPath, podIf, hostIf, tmpIf string, mtu int) (Veth, error)
+	// DisablePodTxChecksum turns TX checksum offload off on the pod
+	// interface (NetConf.TxChecksumOffload).
+	DisablePodTxChecksum(netnsPath, podIf string) error
 	ConfigurePod(p PodConfig) error
 	// EnslaveHost puts the host veth into the VRF and brings it up.
 	EnslaveHost(hostIf, vrf string) error
@@ -90,11 +96,36 @@ type PodL2Config struct {
 	Netns   string
 	IfName  string
 	Address netip.Prefix // configured on-link (the whole prefix)
+	// TxChecksumOff makes CheckPodL2 also require TX checksum offload off.
+	TxChecksumOff bool
 }
 
 // kernelNetops implements Netops with netlink handles, one per namespace,
 // so the calling thread never switches namespaces.
-type kernelNetops struct{}
+type kernelNetops struct {
+	// linkByName and linkByIndex look a host link up for a teardown step
+	// or for ADD's own veth cleanup; nil is netlink.LinkByName and
+	// netlink.LinkByIndex. Tests use them to remove the link right after
+	// the lookup.
+	linkByName  func(name string) (netlink.Link, error)
+	linkByIndex func(ifindex int) (netlink.Link, error)
+}
+
+// hostLink looks up the host link name.
+func (k kernelNetops) hostLink(name string) (netlink.Link, error) {
+	if k.linkByName != nil {
+		return k.linkByName(name)
+	}
+	return netlink.LinkByName(name)
+}
+
+// hostLinkByIndex looks up the host link ifindex.
+func (k kernelNetops) hostLinkByIndex(ifindex int) (netlink.Link, error) {
+	if k.linkByIndex != nil {
+		return k.linkByIndex(ifindex)
+	}
+	return netlink.LinkByIndex(ifindex)
+}
 
 func openNetns(path string) (*netlink.Handle, func(), error) {
 	ns, err := netns.GetFromPath(path)
@@ -114,61 +145,224 @@ func isNotFound(err error) bool {
 	return errors.As(err, &lnf)
 }
 
-func (kernelNetops) CreateVeth(netnsPath, podIf, hostIf, tmpIf string, mtu int) (Veth, error) {
-	pod, closeNS, err := openNetns(netnsPath)
-	if err != nil {
-		return Veth{}, err
+// linkGone reports whether a teardown step found its host link gone: the
+// lookup by name found none, or the link went after the lookup and the
+// kernel answered the request naming its ifindex with ENODEV. Removing a
+// pod's network namespace destroys its veth pair in the kernel's own time,
+// so a DEL can find the host side and lose it a moment later. What the
+// step removes (a route, a neighbour, an FDB entry, the link itself) goes
+// with the link.
+func linkGone(err error) bool {
+	return isNotFound(err) || errors.Is(err, unix.ENODEV)
+}
+
+// vethNotCreatedError marks a CreateVeth failure where no new veth remains
+// created by this ADD, so Plugin.Add rollback releases only IPAM and the
+// attachment record without touching a potentially foreign host interface.
+type vethNotCreatedError struct{ err error }
+
+func (e vethNotCreatedError) Error() string { return e.err.Error() }
+func (e vethNotCreatedError) Unwrap() error { return e.err }
+
+// randomLocalUnicastMAC returns a random 6-byte locally-administered unicast
+// Ethernet address (bit 0 = 0 unicast, bit 1 = 1 locally administered).
+// Passing it via IFLA_ADDRESS on LinkAdd makes the kernel register the host
+// veth with addr_assign_type = NET_ADDR_SET so systemd-udev's MACAddressPolicy
+// leaves the MAC alone instead of overwriting it after the pod's permanent
+// gateway neighbour has been installed.
+func randomLocalUnicastMAC() (net.HardwareAddr, error) {
+	var mac [6]byte
+	if _, err := rand.Read(mac[:]); err != nil {
+		return nil, fmt.Errorf("generate host veth MAC: %w", err)
 	}
-	defer closeNS()
-	if _, err := pod.LinkByName(podIf); err == nil {
-		return Veth{}, fmt.Errorf("interface %s already exists in %s", podIf, netnsPath)
-	}
-	// Leftovers of an earlier attempt that died before its cleanup.
-	for _, name := range []string{hostIf, tmpIf} {
-		if l, err := netlink.LinkByName(name); err == nil {
-			if err := netlink.LinkDel(l); err != nil {
-				return Veth{}, fmt.Errorf("remove stale %s: %w", name, err)
-			}
-		}
-	}
-	veth := &netlink.Veth{
-		LinkAttrs: netlink.LinkAttrs{Name: hostIf, MTU: mtu},
-		PeerName:  tmpIf,
-	}
-	if err := netlink.LinkAdd(veth); err != nil {
-		return Veth{}, fmt.Errorf("create veth %s: %w", hostIf, err)
-	}
-	peer, err := netlink.LinkByName(tmpIf)
-	if err != nil {
-		return Veth{}, fmt.Errorf("veth peer %s: %w", tmpIf, err)
-	}
+	mac[0] = (mac[0] & 0xfe) | 0x02
+	return net.HardwareAddr(mac[:]), nil
+}
+
+// CreateVeth creates the veth pair with the peer directly inside netnsPath,
+// with podIf and mtu set at creation so the kernel never moves or renames the
+// peer across namespaces. tmpIf is only used on EEXIST to identify and clean
+// up a leftover pair from an earlier binary version that crashed mid-create.
+func (k kernelNetops) CreateVeth(netnsPath, podIf, hostIf, tmpIf string, mtu int) (Veth, error) {
 	ns, err := netns.GetFromPath(netnsPath)
 	if err != nil {
-		return Veth{}, err
+		return Veth{}, vethNotCreatedError{fmt.Errorf("open netns %s: %w", netnsPath, err)}
 	}
 	defer func() { _ = ns.Close() }()
-	if err := netlink.LinkSetNsFd(peer, int(ns)); err != nil {
-		return Veth{}, fmt.Errorf("move %s into %s: %w", tmpIf, netnsPath, err)
-	}
-	podLink, err := pod.LinkByName(tmpIf)
+
+	hostMAC, err := randomLocalUnicastMAC()
 	if err != nil {
-		return Veth{}, err
+		return Veth{}, vethNotCreatedError{err}
 	}
-	if err := pod.LinkSetName(podLink, podIf); err != nil {
-		return Veth{}, fmt.Errorf("rename %s to %s: %w", tmpIf, podIf, err)
+	veth := &netlink.Veth{
+		LinkAttrs:     netlink.LinkAttrs{Name: hostIf, MTU: mtu, HardwareAddr: hostMAC},
+		PeerName:      podIf,
+		PeerNamespace: netlink.NsFd(ns),
 	}
-	if err := pod.LinkSetMTU(podLink, mtu); err != nil {
-		return Veth{}, err
+	if mtu > 0 {
+		veth.PeerMTU = uint32(mtu)
 	}
-	podLink, err = pod.LinkByName(podIf)
+	pod, err := k.addVethOrRecover(veth, ns, netnsPath, podIf, hostIf, tmpIf)
 	if err != nil {
-		return Veth{}, err
+		return Veth{}, vethNotCreatedError{err}
 	}
-	hostLink, err := netlink.LinkByName(hostIf)
+	if pod == nil {
+		pod, err = netlink.NewHandleAt(ns, unix.NETLINK_ROUTE)
+		if err != nil {
+			return Veth{}, k.failAfterLinkAdd(fmt.Errorf("netlink in netns %s: %w", netnsPath, err), hostIf, veth.Index)
+		}
+	}
+	defer pod.Close()
+
+	podLink, err := pod.LinkByName(podIf)
 	if err != nil {
-		return Veth{}, err
+		return Veth{}, k.failAfterLinkAdd(err, hostIf, veth.Index)
 	}
-	return Veth{HostMAC: hostLink.Attrs().HardwareAddr, PodMAC: podLink.Attrs().HardwareAddr}, nil
+	hostLink, err := k.hostLink(hostIf)
+	if err != nil {
+		return Veth{}, k.failAfterLinkAdd(err, hostIf, veth.Index)
+	}
+	return Veth{
+		HostMAC: hostLink.Attrs().HardwareAddr,
+		PodMAC:  podLink.Attrs().HardwareAddr,
+	}, nil
+}
+
+func (k kernelNetops) failAfterLinkAdd(err error, hostIf string, createdIndex int) error {
+	if cerr := k.cleanupCreatedVeth(hostIf, createdIndex); cerr != nil {
+		return errors.Join(err, cerr)
+	}
+	return vethNotCreatedError{err}
+}
+
+// addVethOrRecover runs LinkAdd for veth; on EEXIST it checks whether podIf
+// already exists in the pod namespace (refusing to touch an existing pod
+// interface) and otherwise removes a proven legacy (hostIf, tmpIf) stale pair
+// and retries once. Unrelated host interfaces are preserved. If it opens a pod
+// netlink handle to inspect podIf, it returns that open handle on success so
+// the caller can reuse it.
+func (k kernelNetops) addVethOrRecover(veth *netlink.Veth, ns netns.NsHandle, netnsPath, podIf, hostIf, tmpIf string) (*netlink.Handle, error) {
+	err := netlink.LinkAdd(veth)
+	if err == nil {
+		return nil, nil
+	}
+	if !errors.Is(err, unix.EEXIST) {
+		return nil, fmt.Errorf("create veth %s: %w", hostIf, err)
+	}
+	pod, herr := netlink.NewHandleAt(ns, unix.NETLINK_ROUTE)
+	if herr != nil {
+		return nil, fmt.Errorf("netlink in netns %s: %w", netnsPath, herr)
+	}
+	if _, lerr := pod.LinkByName(podIf); lerr == nil {
+		pod.Close()
+		return nil, fmt.Errorf("interface %s already exists in %s", podIf, netnsPath)
+	} else if !isNotFound(lerr) {
+		pod.Close()
+		return nil, lerr
+	}
+	if err := k.removeStaleHostVeth(pod, ns, hostIf, tmpIf, err); err != nil {
+		pod.Close()
+		return nil, err
+	}
+	if retryErr := netlink.LinkAdd(veth); retryErr != nil {
+		if errors.Is(retryErr, unix.EEXIST) {
+			if _, lerr := pod.LinkByName(podIf); lerr == nil {
+				pod.Close()
+				return nil, fmt.Errorf("interface %s already exists in %s", podIf, netnsPath)
+			}
+		}
+		pod.Close()
+		return nil, fmt.Errorf("create veth %s: %w", hostIf, retryErr)
+	}
+	return pod, nil
+}
+
+// removeStaleHostVeth removes a proven legacy stale pair. A pair that goes
+// after the checks counts as removed (linkGone): the retried LinkAdd then
+// finds the name free.
+func (k kernelNetops) removeStaleHostVeth(pod *netlink.Handle, ns netns.NsHandle, hostIf, tmpIf string, origErr error) error {
+	l, err := k.hostLink(hostIf)
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create veth %s: %w", hostIf, err)
+	}
+	hostVeth, ok := l.(*netlink.Veth)
+	if !ok || !k.isLegacyStaleVeth(pod, ns, hostVeth, tmpIf) {
+		return fmt.Errorf("create veth %s: %w", hostIf, origErr)
+	}
+	if err := netlink.LinkDel(hostVeth); err != nil && !linkGone(err) {
+		return fmt.Errorf("remove stale %s: %w", hostIf, err)
+	}
+	return nil
+}
+
+// isLegacyStaleVeth reports whether hostVeth is a reciprocal veth pair with
+// tmpIf either still in the host netns or already moved into ns (the two
+// crash points of an older plugin that created tmpIf before moving/renaming).
+func (k kernelNetops) isLegacyStaleVeth(pod *netlink.Handle, ns netns.NsHandle, hostVeth *netlink.Veth, tmpIf string) bool {
+	if tmpIf == "" {
+		return false
+	}
+	attrs := hostVeth.Attrs()
+	if attrs.NetNsID < 0 {
+		peer, err := k.hostLink(tmpIf)
+		if err != nil {
+			return false
+		}
+		if _, ok := peer.(*netlink.Veth); !ok {
+			return false
+		}
+		pattrs := peer.Attrs()
+		return pattrs.NetNsID < 0 &&
+			attrs.ParentIndex == pattrs.Index &&
+			pattrs.ParentIndex == attrs.Index
+	}
+	podNsID, err := netlink.GetNetNsIdByFd(int(ns))
+	if err != nil || podNsID < 0 || attrs.NetNsID != podNsID {
+		return false
+	}
+	peer, err := pod.LinkByName(tmpIf)
+	if err != nil {
+		return false
+	}
+	if _, ok := peer.(*netlink.Veth); !ok {
+		return false
+	}
+	pattrs := peer.Attrs()
+	return attrs.ParentIndex == pattrs.Index && pattrs.ParentIndex == attrs.Index
+}
+
+// cleanupCreatedVeth deletes the veth this ADD created. One that goes after
+// the lookup counts as deleted (linkGone), so the failure is still one that
+// left no veth behind.
+func (k kernelNetops) cleanupCreatedVeth(hostIf string, createdIndex int) error {
+	var (
+		l   netlink.Link
+		err error
+	)
+	if createdIndex > 0 {
+		l, err = k.hostLinkByIndex(createdIndex)
+	} else {
+		l, err = k.hostLink(hostIf)
+	}
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lookup %s for cleanup: %w", hostIf, err)
+	}
+	if l.Attrs().Name != hostIf {
+		return nil
+	}
+	if _, ok := l.(*netlink.Veth); !ok {
+		return nil
+	}
+	if err := netlink.LinkDel(l); err != nil && !linkGone(err) {
+		return fmt.Errorf("cleanup %s: %w", hostIf, err)
+	}
+	return nil
 }
 
 func (kernelNetops) ConfigurePod(p PodConfig) error {
@@ -259,15 +453,18 @@ func (kernelNetops) AddHostRoute(h HostConfig) error {
 	return nil
 }
 
-func (kernelNetops) DelHostRoute(h HostConfig) error {
-	link, err := netlink.LinkByName(h.Veth)
-	if isNotFound(err) {
-		return nil // the kernel dropped both with the link
+// DelHostRoute removes the pod's host route and neighbour entry. Both go
+// with the host veth, so a veth that is gone, before or during the call,
+// leaves nothing to remove (linkGone).
+func (k kernelNetops) DelHostRoute(h HostConfig) error {
+	link, err := k.hostLink(h.Veth)
+	if linkGone(err) {
+		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err := netlink.RouteDel(hostRoute(link, h)); err != nil && !errors.Is(err, unix.ESRCH) {
+	if err := netlink.RouteDel(hostRoute(link, h)); err != nil && !errors.Is(err, unix.ESRCH) && !linkGone(err) {
 		return fmt.Errorf("delete route %s/32 table %d: %w", h.PodIP, h.TableID, err)
 	}
 	err = netlink.NeighDel(&netlink.Neigh{
@@ -275,15 +472,17 @@ func (kernelNetops) DelHostRoute(h HostConfig) error {
 		Family:    unix.AF_INET,
 		IP:        net.IP(h.PodIP.AsSlice()),
 	})
-	if err != nil && !errors.Is(err, unix.ENOENT) {
+	if err != nil && !errors.Is(err, unix.ENOENT) && !linkGone(err) {
 		return fmt.Errorf("delete neighbour %s: %w", h.PodIP, err)
 	}
 	return nil
 }
 
-func (kernelNetops) DeleteVeth(hostIf string) error {
-	l, err := netlink.LinkByName(hostIf)
-	if isNotFound(err) {
+// DeleteVeth deletes the host veth; one that is gone, before or during the
+// call, is deleted (linkGone).
+func (k kernelNetops) DeleteVeth(hostIf string) error {
+	l, err := k.hostLink(hostIf)
+	if linkGone(err) {
 		return nil
 	}
 	if err != nil {
@@ -292,7 +491,7 @@ func (kernelNetops) DeleteVeth(hostIf string) error {
 	if _, ok := l.(*netlink.Veth); !ok {
 		return nil // not the pair ADD created
 	}
-	if err := netlink.LinkDel(l); err != nil && !isNotFound(err) {
+	if err := netlink.LinkDel(l); err != nil && !linkGone(err) {
 		return fmt.Errorf("delete %s: %w", hostIf, err)
 	}
 	return nil
@@ -312,12 +511,22 @@ func (kernelNetops) CheckPod(p PodConfig) error {
 	if err != nil {
 		return err
 	}
+	if !hasAddr(addrs, p.Address) {
+		return fmt.Errorf("pod interface %s lacks address %s", p.IfName, p.Address)
+	}
+	if p.TxChecksumOff {
+		return checkPodTxChecksumOff(p.Netns, p.IfName)
+	}
+	return nil
+}
+
+func hasAddr(addrs []netlink.Addr, want netip.Addr) bool {
 	for _, a := range addrs {
-		if ip, ok := netip.AddrFromSlice(a.IP); ok && ip.Unmap() == p.Address {
-			return nil
+		if ip, ok := netip.AddrFromSlice(a.IP); ok && ip.Unmap() == want {
+			return true
 		}
 	}
-	return fmt.Errorf("pod interface %s lacks address %s", p.IfName, p.Address)
+	return false
 }
 
 func (kernelNetops) CheckHost(h HostConfig) error {

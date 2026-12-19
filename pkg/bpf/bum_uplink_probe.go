@@ -10,8 +10,8 @@ import (
 )
 
 // uplinkProbeIOLen is sizeof(struct bum_uplink_probe_io): src, dst, ifindex,
-// ret (bum_egress.c).
-const uplinkProbeIOLen = IPv6AddrLen + IPv6AddrLen + 4 + 4
+// ret, vrf_id (bum_egress.c).
+const uplinkProbeIOLen = IPv6AddrLen + IPv6AddrLen + 4 + 4 + 4
 
 // ProbeUplinkResolver resolves a peer's uplink by running prog
 // (bum_uplink_probe) through BPF_PROG_TEST_RUN. The program makes the same
@@ -33,6 +33,7 @@ func ProbeUplinkResolver(prog *ebpf.Program) UplinkResolver {
 		copy(in[0:IPv6AddrLen], q.Src[:])
 		copy(in[IPv6AddrLen:2*IPv6AddrLen], q.Dst[:])
 		binary.NativeEndian.PutUint32(in[2*IPv6AddrLen:], q.AC)
+		binary.NativeEndian.PutUint32(in[2*IPv6AddrLen+8:], q.VrfID)
 
 		out := make([]byte, uplinkProbeIOLen)
 		ret, err := prog.Run(&ebpf.RunOptions{Data: in, DataOut: out})

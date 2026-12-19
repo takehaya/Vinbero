@@ -24,6 +24,8 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -60,12 +62,14 @@ func main() {
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   rq1mapwatch snapshot -pid PID [-out FILE]
-  rq1mapwatch watch -pid PID -log FILE [-interval 1ms] [-stop-file FILE]
+  rq1mapwatch watch -pid PID -log FILE [-interval 1ms] [-stop-file FILE] [-follow PIDFILE [-follow-timeout 1m]]
                     [-expected FILE -result FILE [-match-timeout 30s]]
   rq1mapwatch wait -pid PID -expected FILE [-result FILE] [-timeout 30s] [-interval 1ms]
 
 watch runs until -stop-file exists or SIGINT/SIGTERM. The expected file may
 appear while it runs. wait exits 0 when the tables match and 3 on timeout.
+With -follow, an exit of vinberod does not end watch: it logs the exit, waits
+for a different PID in PIDFILE whose maps open, logs the reopen and goes on.
 `)
 	os.Exit(2)
 }
@@ -115,6 +119,12 @@ type watchConfig struct {
 	result       string
 	matchTimeout time.Duration
 	exitOnResult bool
+	// follow names a file holding the PID of the vinberod to watch next.
+	// With it, the exit of the watched process does not end the run: the
+	// watcher waits for a new PID there and goes on with that process's
+	// maps, so a daemon restart shows as one gap in the log.
+	follow        string
+	followTimeout time.Duration
 }
 
 // record is one JSONL line of the change log.
@@ -126,10 +136,49 @@ type record struct {
 	Error string `json:"error,omitempty"`
 }
 
+// source is what one sweep reads: the maps of one vinberod process.
+type source interface {
+	reader
+	readMethod() string
+	Close() error
+}
+
+// target is the watched vinberod: its maps and its exit.
+type target struct {
+	pid     int
+	reader  source
+	exited  func() (bool, error)
+	release func()
+}
+
+// openTarget watches pid's exit before it opens pid's maps: if the process
+// exits while its maps are being found, even when the PID is reused at
+// once, the first sweep after that stops.
+func openTarget(pid int) (*target, error) {
+	exited, release, err := watchProcess(pid)
+	if err != nil {
+		return nil, err
+	}
+	r, err := openReader(pid)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return &target{pid: pid, reader: r, exited: exited, release: release}, nil
+}
+
+func (t *target) close() {
+	_ = t.reader.Close()
+	t.release()
+}
+
 type watcher struct {
-	cfg      watchConfig
-	reader   *mapReader
-	exited   func() (bool, error)
+	cfg  watchConfig
+	open func(pid int) (*target, error)
+	cur  *target
+	// method is how the tables were last read, kept when no process is
+	// being watched.
+	method   string
 	badSince int64 // mono time the expected file was first unreadable JSON
 	tracker  *tracker
 	log      *bufio.Writer
@@ -163,13 +212,15 @@ func runWatch(ctx context.Context, args []string, waitMode bool) (bool, error) {
 		fs.StringVar(&c.log, "log", "", "new JSONL change log")
 		fs.StringVar(&c.stopFile, "stop-file", "", "stop once this file exists")
 		fs.DurationVar(&c.matchTimeout, "match-timeout", 30*time.Second, "report no match this long after the expected set is loaded")
+		fs.StringVar(&c.follow, "follow", "", "after vinberod exits, read the PID of its successor from this file and watch that one")
+		fs.DurationVar(&c.followTimeout, "follow-timeout", time.Minute, "with -follow, give up this long after an exit without a successor whose maps open")
 	}
 	_ = fs.Parse(args)
 	c.exitOnResult = waitMode
 	if err := c.validate(waitMode); err != nil {
 		return false, err
 	}
-	w := &watcher{cfg: c, tracker: newTracker()}
+	w := &watcher{cfg: c, open: openTarget, tracker: newTracker()}
 	if c.log != "" {
 		f, err := os.OpenFile(c.log, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
@@ -179,20 +230,16 @@ func runWatch(ctx context.Context, args []string, waitMode bool) (bool, error) {
 		w.log = bufio.NewWriterSize(f, 1<<16)
 		w.enc = json.NewEncoder(w.log)
 	}
-	// The pidfd comes first: if that process exits while its maps are being
-	// found, even when the PID is reused at once, the first sweep stops.
-	exited, release, err := watchProcess(c.pid)
+	t, err := w.open(c.pid)
 	if err != nil {
 		return false, err
 	}
-	defer release()
-	w.exited = exited
-	r, err := openReader(c.pid)
-	if err != nil {
-		return false, err
-	}
-	defer r.Close()
-	w.reader = r
+	w.cur = t
+	defer func() {
+		if w.cur != nil {
+			w.cur.close()
+		}
+	}()
 	err = w.run(ctx)
 	w.writeStop(err)
 	return w.matched, errors.Join(err, w.flush())
@@ -201,7 +248,7 @@ func runWatch(ctx context.Context, args []string, waitMode bool) (bool, error) {
 func (w *watcher) writeStop(runErr error) {
 	wall, mono := clock()
 	stop := map[string]any{"kind": "stop", "unix_ns": wall, "mono_ns": mono, "sweeps": w.sweeps, "errors": w.errors,
-		"overruns": w.overruns, "max_sweep_ns": w.maxNS, "read_method": w.reader.readMethod(), "resolved": w.resolved}
+		"overruns": w.overruns, "max_sweep_ns": w.maxNS, "read_method": w.readMethod(), "resolved": w.resolved}
 	if w.sweeps > 0 {
 		stop["mean_sweep_ns"] = w.totalNS / int64(w.sweeps)
 	}
@@ -225,6 +272,8 @@ func (c *watchConfig) validate(waitMode bool) error {
 		return fmt.Errorf("-expected needs -result")
 	case c.matchTimeout <= 0:
 		return fmt.Errorf("the match timeout must be positive")
+	case c.follow != "" && c.followTimeout <= 0:
+		return fmt.Errorf("-follow-timeout must be positive")
 	}
 	for _, p := range []string{c.result, c.result + ".tmp"} {
 		if c.result == "" {
@@ -262,8 +311,15 @@ func (w *watcher) run(ctx context.Context) error {
 		if err := w.flush(); err != nil {
 			return err
 		}
-		if gone, err := w.exited(); err != nil || gone {
-			return errors.Join(err, fmt.Errorf("vinberod %d exited; its maps are no longer current", w.cfg.pid))
+		if gone, err := w.cur.exited(); err != nil || gone {
+			if err != nil || w.cfg.follow == "" {
+				return errors.Join(err, fmt.Errorf("vinberod %d exited; its maps are no longer current", w.cur.pid))
+			}
+			if done, err := w.followSuccessor(ctx); err != nil || done {
+				return err
+			}
+			next = time.Now()
+			continue
 		}
 		done, err := w.control(err == nil)
 		if err != nil || done {
@@ -284,7 +340,7 @@ func (w *watcher) run(ctx context.Context) error {
 
 func (w *watcher) sweepOnce(prevStart int64) (Stamp, error) {
 	startWall, startMono := clock()
-	entries, err := sweep(w.reader)
+	entries, err := sweep(w.cur.reader)
 	endWall, endMono := clock()
 	stamp := Stamp{Sweep: w.sweeps, StartUnixNS: startWall, EndUnixNS: endWall, StartMonoNS: startMono, EndMonoNS: endMono, PrevStartUnix: prevStart}
 	w.sweeps++
@@ -395,7 +451,7 @@ func (w *watcher) resolve() error {
 	res.LoadedUnixNS = w.loaded
 	res.ResolvedUnixNS, _ = clock()
 	res.Sweeps, res.IntervalNS, res.MaxSweepNS = w.sweeps, w.cfg.interval.Nanoseconds(), w.maxNS
-	res.ReadMethod = w.reader.readMethod()
+	res.ReadMethod = w.readMethod()
 	res.ExpectationSource = w.cfg.expected
 	w.write(map[string]any{"kind": "result", "result": res})
 	if w.cfg.result == "" {
@@ -404,6 +460,74 @@ func (w *watcher) resolve() error {
 		return enc.Encode(res)
 	}
 	return writeJSONAtomic(w.cfg.result, res)
+}
+
+func (w *watcher) readMethod() string {
+	if w.cur != nil {
+		w.method = w.cur.reader.readMethod()
+	}
+	return w.method
+}
+
+// followSuccessor runs after the watched vinberod exited: it logs the exit,
+// then polls the follow file for a different PID whose maps open, and logs
+// the reopen with the gap in observation. The tracker keeps its state, so
+// the first sweep of the successor reports every entry that differs from
+// the last sweep of the predecessor. It returns true when the stop file
+// appeared first.
+func (w *watcher) followSuccessor(ctx context.Context) (bool, error) {
+	old := w.cur.pid
+	w.readMethod()
+	w.cur.close()
+	w.cur = nil
+	exitWall, exitMono := clock()
+	w.write(map[string]any{"kind": "exit", "pid": old, "unix_ns": exitWall, "mono_ns": exitMono})
+	if err := w.flush(); err != nil {
+		return true, err
+	}
+	poll := max(w.cfg.interval, 10*time.Millisecond)
+	attempts := 0
+	var lastErr error
+	for {
+		if pid, err := readPID(w.cfg.follow); err == nil && pid != old {
+			attempts++
+			t, err := w.open(pid)
+			if err == nil {
+				w.cur = t
+				wall, mono := clock()
+				w.write(map[string]any{"kind": "reopen", "pid": pid, "previous_pid": old, "unix_ns": wall, "mono_ns": mono,
+					"gap_ns": mono - exitMono, "attempts": attempts})
+				return false, w.flush()
+			}
+			lastErr = err
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			lastErr = err
+		}
+		if done, err := w.control(false); err != nil || done {
+			return true, err
+		}
+		if _, mono := clock(); mono-exitMono >= w.cfg.followTimeout.Nanoseconds() {
+			return true, errors.Join(fmt.Errorf("no successor of vinberod %d within %s", old, w.cfg.followTimeout), lastErr)
+		}
+		select {
+		case <-ctx.Done():
+			return true, nil
+		case <-time.After(poll):
+		}
+	}
+}
+
+// readPID reads a PID file: one positive decimal number.
+func readPID(path string) (int, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		return 0, fmt.Errorf("%s: not a PID: %q", path, raw)
+	}
+	return pid, nil
 }
 
 func (w *watcher) write(v any) {

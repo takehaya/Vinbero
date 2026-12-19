@@ -38,7 +38,7 @@ func vrfCommand() *cli.Command {
 					&cli.StringFlag{Name: "name", Required: true, Usage: "VRF name"},
 					&cli.UintFlag{Name: "table-id", Required: true, Usage: "Routing table ID"},
 					&cli.StringFlag{Name: "members", Usage: "Member interfaces (comma-separated)"},
-					&cli.BoolFlag{Name: "enable-l3mdev-rule", Usage: "Add l3mdev routing rule"},
+					&cli.BoolFlag{Name: "enable-l3mdev-rule", Usage: "Add the l3mdev ip rule if it is missing (the default while the VRF has ACs); =false opts out"},
 					&cli.BoolFlag{Name: "no-unreachable-default", Usage: "Do not add the unreachable default routes to the table (a miss then goes on to the main table)"},
 				},
 				Action: func(c *cli.Context) error {
@@ -53,7 +53,7 @@ func vrfCommand() *cli.Command {
 							Name:                 c.String("name"),
 							TableId:              tableID,
 							Members:              members,
-							EnableL3MdevRule:     c.Bool("enable-l3mdev-rule"),
+							EnableL3MdevRule:     l3mdevRuleFlag(c),
 							NoUnreachableDefault: c.Bool("no-unreachable-default"),
 						}}}))
 					if err != nil {
@@ -318,4 +318,14 @@ func vrfCommand() *cli.Command {
 			},
 		},
 	}
+}
+
+// l3mdevRuleFlag is --enable-l3mdev-rule when it is given, and nil (the
+// default: on while the VRF has ACs) when it is not.
+func l3mdevRuleFlag(c *cli.Context) *bool {
+	if !c.IsSet("enable-l3mdev-rule") {
+		return nil
+	}
+	on := c.Bool("enable-l3mdev-rule")
+	return &on
 }

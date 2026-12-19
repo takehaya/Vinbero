@@ -59,7 +59,7 @@ func TestTableHeldOpenForL2Circuit(t *testing.T) {
 	if len(warned) != 1 || warned[0].ContextMap()["table_id"] != uint32(600) || warned[0].ContextMap()["port"] != "eth6" {
 		t.Errorf("warnings = %v, want one naming table 600 and eth6", logs.All())
 	}
-	if _, err := m2.CreateVrf("vrf-d", 600, nil, false, false); err != nil {
+	if _, err := m2.CreateVrf("vrf-d", 600, nil, nil, false); err != nil {
 		t.Fatalf("boot-time create on the held table: %v", err)
 	}
 	wantUnreachable(t, 600, 0)
@@ -91,14 +91,14 @@ func TestTableHeldOpenForL2Circuit(t *testing.T) {
 
 	// Running: refused, and the failed create leaves no device.
 	m4.FinishBoot()
-	if _, err := m4.CreateVrf("vrf-c", 700, nil, false, false); err == nil || !strings.Contains(err.Error(), "L2 headend circuit {eth6, vlan 0}") {
+	if _, err := m4.CreateVrf("vrf-c", 700, nil, nil, false); err == nil || !strings.Contains(err.Error(), "L2 headend circuit {eth6, vlan 0}") {
 		t.Errorf("CreateVrf on table 700 = %v, want the refusal naming the circuit", err)
 	}
 	if _, err := netlink.LinkByName("vrf-c"); err == nil {
 		t.Error("the refused create left vrf-c behind")
 	}
 	wantUnreachable(t, 700, 0)
-	if _, err := m4.CreateVrf("vrf-e", 800, nil, false, false); err != nil {
+	if _, err := m4.CreateVrf("vrf-e", 800, nil, nil, false); err != nil {
 		t.Fatalf("CreateVrf on a table without a circuit: %v", err)
 	}
 	wantUnreachable(t, 800, 1)
@@ -129,7 +129,7 @@ func TestTableCheckedOverEveryMember(t *testing.T) {
 		addDummy(t, name)
 	}
 	createVrfOrSkip(t, m, "vrf-a", 600, false)
-	if _, err := m.CreateVrf("vrf-b", 600, []string{"kvh6"}, false, true); err != nil {
+	if _, err := m.CreateVrf("vrf-b", 600, []string{"kvh6"}, nil, true); err != nil {
 		t.Fatal(err)
 	}
 	kvh6, err := netlink.LinkByName("kvh6")
@@ -161,7 +161,7 @@ func TestTableCheckedOverEveryMember(t *testing.T) {
 
 	m2.FinishBoot()
 	createVrfOrSkip(t, m2, "vrf-e", 620, false)
-	_, err = m2.CreateVrf("vrf-f", 620, []string{"kvh8"}, false, true)
+	_, err = m2.CreateVrf("vrf-f", 620, []string{"kvh8"}, nil, true)
 	if err == nil || !strings.Contains(err.Error(), "{kvh8, vlan 0}") {
 		t.Errorf("an opted-out create enslaving kvh8 on closed table 620 = %v, want the refusal", err)
 	}
@@ -257,7 +257,7 @@ func TestCreateVrfUnsavedReturnsIfindex(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.statePath = filepath.Join(blocker, "state.json")
-	ifindex, err := m.CreateVrf("vrf-u", 640, nil, false, false)
+	ifindex, err := m.CreateVrf("vrf-u", 640, nil, nil, false)
 	if err == nil {
 		t.Skip("the state was saved; cannot make the persist fail here")
 	}

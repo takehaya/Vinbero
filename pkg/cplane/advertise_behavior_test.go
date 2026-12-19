@@ -293,7 +293,7 @@ func TestExamplePluginAdvertisesOnlyItsClaimedBehavior(t *testing.T) {
 			m, err := NewManager(exampleManagerConfig(ManagerConfig{
 				Source: newFakeSource(), Claims: newFakeClaims(), Headend: newFakeHeadendOps(),
 				Advertiser: adv, Locators: &fakeAllocator{}, SIDFunctions: sids, EndtVRFGrants: grants,
-				ResolveVRF:  func(string) (uint32, error) { return 7, nil },
+				ResolveVRF:  byIfindex(func(string) (uint32, error) { return 7, nil }),
 				EncapSource: testEncapSource, LocatorInfo: testLocators(), VRFBindings: testBindings(),
 			}))
 			if err != nil {

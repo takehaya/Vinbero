@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/google/gopacket"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/packet"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	sdkcplane "github.com/takehaya/vinbero/sdk/go/cplane"
 )
 
@@ -141,9 +143,9 @@ type recordingMapOps struct {
 	ops []string
 }
 
-func (r *recordingMapOps) CreateSidFunction(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error {
+func (r *recordingMapOps) CreateSidFunctionAs(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error {
 	r.ops = append(r.ops, "create "+prefix)
-	return r.MapOperations.CreateSidFunction(prefix, e, aux, owner)
+	return r.MapOperations.CreateSidFunctionAs(prefix, e, aux, owner, id)
 }
 
 func (r *recordingMapOps) DeleteSidFunction(prefix string, owner bpf.OwnerTag) error {
@@ -222,5 +224,61 @@ func TestRestartAdoptsPinnedSIDBPF(t *testing.T) {
 	}
 	if after[pluginSlot].Packets-before[pluginSlot].Packets != 1 {
 		t.Fatalf("the adopted SID did not dispatch to slot %d", pluginSlot)
+	}
+}
+
+// TestHandoverDrainKeepsTheVRFGrantBPF closes F18 over real maps: after a
+// decap SID is handed over and its name then released, the draining SID's
+// grant alone is what EndtVRFGrantReferences -- the check VrfDelete refuses
+// on -- finds for the VRF; once the drain is removed, nothing is found.
+func TestHandoverDrainKeepsTheVRFGrantBPF(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root for BPF maps")
+	}
+	objs, err := bpf.ReadCollection(map[string]any{"enable_stats": uint8(1)}, nil)
+	if err != nil {
+		t.Fatalf("ReadCollection: %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	const pluginSlot, vrfIfindex uint32 = 33, 7
+	if err := objs.SidEndpointProgs.Update(pluginSlot, objs.TailcallEndpointEnd, ebpf.UpdateAny); err != nil {
+		t.Fatalf("register plugin slot %d: %v", pluginSlot, err)
+	}
+	alloc := inventoryAllocator(t)
+	second := secondLocator()
+	if err := alloc.Add(&second); err != nil {
+		t.Fatal(err)
+	}
+	ops := bpf.NewMapOperations(objs)
+	set := persistentSet(t, newTestStore(t), alloc, ops, ops, func(string) (uint32, error) { return vrfIfindex, nil })
+	decl := func(loc string) []LocalSID {
+		return []LocalSID{{Name: "decap", Locator: loc, Slot: pluginSlot, DecapVRF: "tenant-a"}}
+	}
+	before, _, err := set.Apply(ownerA, decl("main"), unlimited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := set.Apply(ownerA, decl("second"), unlimited); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := set.Apply(ownerA, nil, unlimited); err != nil {
+		t.Fatal(err)
+	}
+	aux, found, err := ops.EndtVRFGrantReferences(vrfIfindex)
+	if err != nil || !found || aux != before[0].auxIndex {
+		t.Fatalf("grant references = %d %v %v, want the draining SID's aux %d", aux, found, err, before[0].auxIndex)
+	}
+	now := time.Now()
+	for _, at := range []time.Time{now, now.Add(drainGrace)} {
+		set.now = func() time.Time { return at }
+		if _, err := set.drainStep(ownerA, at, func(netip.Addr) bool { return false }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if set.HoldsDraining(ownerA) {
+		t.Fatal("drain not removed")
+	}
+	if _, found, err := ops.EndtVRFGrantReferences(vrfIfindex); err != nil || found {
+		t.Fatalf("grant references after the drain went: %v %v", found, err)
 	}
 }

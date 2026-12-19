@@ -82,7 +82,8 @@ type BpfBumPlan struct {
 	N_uplinks  uint8
 	Shared     uint8
 	Hairpin    uint8
-	Pad        [5]uint8
+	Pad        uint8
+	VrfId      uint32
 	Up         [8]struct {
 		_       structs.HostLayout
 		Ifindex uint32

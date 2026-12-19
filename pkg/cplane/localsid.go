@@ -7,11 +7,13 @@ import (
 	"net/netip"
 	"sort"
 	"sync"
+	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"go.uber.org/zap"
 )
 
@@ -38,7 +40,7 @@ type locatorLayoutLookup interface {
 // SIDFunctionOps is the sid_function surface a local-SID reconcile needs.
 // *bpf.MapOperations satisfies it.
 type SIDFunctionOps interface {
-	CreateSidFunction(triggerPrefix string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error
+	CreateSidFunctionAs(triggerPrefix string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error
 	// Delete must check ownership and withdraw the exact entry's VRF grant
 	// before freeing its aux index, including on retries after partial deletion.
 	DeleteSidFunction(triggerPrefix string, requester bpf.OwnerTag) error
@@ -115,6 +117,22 @@ type AllocatedSID struct {
 	// the pinned maps are shown to hold exactly what installing it would
 	// write (adoptPinned).
 	fromInventory bool
+	// restored marks a record loaded from a previous daemon run's inventory
+	// and stays true even after adoptRestoredDrains confirms its pinned entry,
+	// so PeerRoutesHeldUntil still protects it from retiring while graceful-
+	// restart peers may still route to it.
+	restored bool
+	// awaitingRedeclare marks a persistent SID kept across a live strict-input
+	// config replacement so expireRestored bounds its lifetime if the
+	// replacement instance never redeclares it.
+	awaitingRedeclare bool
+	// generation tells apart the SIDs one name has held across handovers
+	// (localsid_drain.go); it picks the reservation key.
+	generation uint32
+	// drain is the lifecycle of a SID replaced by a newer generation of its
+	// name (held in LocalSIDSet.draining; localsid_drain_phase.go); zero for
+	// a current SID.
+	drain drainState
 }
 
 // dispatchPrefix returns the LPM trigger prefix installed in sid_function_map.
@@ -162,9 +180,9 @@ type LocalSIDSet struct {
 	// leaves a DecapVRF declaration refused rather than silently ungranted --
 	// which would install a SID the data plane then drops on.
 	grants EndtVRFGrantOps
-	// resolveVRF turns a VRF name into the kernel ifindex the grant records.
+	// resolveVRF turns a VRF name into the VRF it decapsulates into (DecapVRF).
 	// Nil is the same as a daemon that cannot serve a DecapVRF SID.
-	resolveVRF func(vrfName string) (uint32, error)
+	resolveVRF func(vrfName string) (DecapVRF, error)
 	// grantLease serializes a decap-grant install (resolve the VRF ifindex,
 	// then write the grant) against VrfDelete's grant-reference check and
 	// device teardown. Held only for a DecapVRF SID, and only across those two
@@ -179,8 +197,37 @@ type LocalSIDSet struct {
 	grantLease *sync.Mutex
 
 	mu sync.Mutex
-	// live maps owner -> name -> what was allocated for it.
+	// live maps owner -> name -> what was allocated for it: the current SID
+	// of each declared name.
 	live map[bpf.OwnerTag]map[string]AllocatedSID
+	// draining holds, per owner, the SIDs replaced by a newer generation of
+	// their name that still serve the routes naming them. Only a tracker with
+	// an inventory hands over, so it is empty without one.
+	draining map[bpf.OwnerTag][]AllocatedSID
+	// awaitReplay holds the owners loaded from the inventory whose routes
+	// have not been applied in this run (MarkRoutesReplayed): until then an
+	// empty route set does not show that peers stopped using a drain.
+	awaitReplay map[bpf.OwnerTag]bool
+	// onDisk holds, by reservation key, every record the inventory may hold:
+	// those of the last successful write and of every write attempted since
+	// (localsid_write.go).
+	onDisk map[string]bool
+	// highGen is, per owner and name, the highest generation the name has
+	// had while any record of it is left (nextGeneration).
+	highGen map[bpf.OwnerTag]map[string]uint32
+	// behind is set while a write has failed since the last successful one:
+	// the inventory may hold what memory does not (catchUp).
+	behind bool
+	// rehook holds, per owner, the decap VRFs whose change hook must run
+	// again: the hook that was to advertise a held drain again, after a
+	// failed one withdrew it, failed too (runDrainHook). Under mu.
+	rehook map[bpf.OwnerTag]map[string]bool
+	// now is the clock drain deadlines are set by. Never nil.
+	now func() time.Time
+	// peerRoutesHeldUntil is when no BGP peer can still hold a route from an
+	// earlier daemon run. Restored drains do not retire or release their
+	// reservation automatically before this time.
+	peerRoutesHeldUntil time.Time
 	// swept records the owners whose leftovers from a previous daemon run
 	// have already been cleared.
 	swept map[bpf.OwnerTag]bool
@@ -201,15 +248,20 @@ type LocalSIDSet struct {
 // case declaring a local SID reports that this daemon cannot serve one.
 // grants and resolveVRF may be nil, in which case a DecapVRF declaration is
 // refused rather than installed as a SID the data plane would drop on.
-func NewLocalSIDSet(alloc SIDAllocator, sids SIDFunctionOps, grants EndtVRFGrantOps, resolveVRF func(string) (uint32, error)) *LocalSIDSet {
+func NewLocalSIDSet(alloc SIDAllocator, sids SIDFunctionOps, grants EndtVRFGrantOps, resolveVRF func(string) (DecapVRF, error)) *LocalSIDSet {
 	return &LocalSIDSet{
-		alloc:      alloc,
-		sids:       sids,
-		grants:     grants,
-		resolveVRF: resolveVRF,
-		live:       make(map[bpf.OwnerTag]map[string]AllocatedSID),
-		swept:      make(map[bpf.OwnerTag]bool),
-		logger:     zap.NewNop(),
+		alloc:       alloc,
+		sids:        sids,
+		grants:      grants,
+		resolveVRF:  resolveVRF,
+		live:        make(map[bpf.OwnerTag]map[string]AllocatedSID),
+		draining:    make(map[bpf.OwnerTag][]AllocatedSID),
+		awaitReplay: make(map[bpf.OwnerTag]bool),
+		onDisk:      make(map[string]bool),
+		highGen:     make(map[bpf.OwnerTag]map[string]uint32),
+		now:         time.Now,
+		swept:       make(map[bpf.OwnerTag]bool),
+		logger:      zap.NewNop(),
 	}
 }
 
@@ -236,13 +288,30 @@ func (l *LocalSIDSet) prepareDesired(owner bpf.OwnerTag, desired []LocalSID, quo
 		names = append(names, s.Name)
 	}
 
-	if cap, bounded := limitOf(quota); bounded && len(names) > cap {
-		return nil, nil, &QuotaError{What: "local SIDs", Declared: len(names), Quota: cap}
+	if err := l.checkLocalSIDQuota(owner, len(names), quota); err != nil {
+		return nil, nil, err
+	}
+	if err := l.checkDrainQuota(owner, desired, quota); err != nil {
+		return nil, nil, err
 	}
 	if err := l.checkDecapVRFKept(owner, desired); err != nil {
 		return nil, nil, err
 	}
 	return byName, names, nil
+}
+
+// checkLocalSIDQuota refuses a declaration that would leave owner holding more
+// local SIDs than both the quota and what it holds now. Only growth is
+// refused: after the quota is lowered, a plugin above it may go on declaring
+// the same number of SIDs or fewer, which is what lets it, and authorization
+// pruning, shrink toward the quota. A reconcile releases dropped names before
+// it allocates new ones, so the count never goes above the larger of the two.
+func (l *LocalSIDSet) checkLocalSIDQuota(owner bpf.OwnerTag, declared, quota int) error {
+	limit, bounded := limitOf(quota)
+	if !bounded || declared <= limit || declared <= l.LiveCount(owner) {
+		return nil
+	}
+	return &QuotaError{What: "local SIDs", Declared: declared, Quota: limit}
 }
 
 // checkDecapVRFKept refuses a declaration that keeps a SID's name but changes
@@ -254,6 +323,12 @@ func (l *LocalSIDSet) prepareDesired(owner bpf.OwnerTag, desired []LocalSID, quo
 // binding under a new name (a new address) and drops the old name once its
 // routes have moved.
 func (l *LocalSIDSet) checkDecapVRFKept(owner bpf.OwnerTag, desired []LocalSID) error {
+	if l.inventory != nil {
+		// Persistent trackers hand a DecapVRF change over to a fresh SID
+		// (H-2) so the old address keeps decapsulating into the old VRF
+		// while it drains and never changes binding in place.
+		return nil
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, want := range desired {
@@ -336,15 +411,13 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 			return updated, err
 		}
 	}
-	if targetPrefix := formatSIDPrefix(got.SID, prefixLen); targetPrefix != got.dispatchPrefix() {
-		if err := l.checkSIDAvailable(targetPrefix); err != nil {
-			return AllocatedSID{}, err
-		}
+	if err := l.checkReinstall(owner, want, got, formatSIDPrefix(got.SID, prefixLen), got.generation); err != nil {
+		return AllocatedSID{}, err
 	}
 	if err := l.removeEntry(owner, got); err != nil {
 		return AllocatedSID{}, err
 	}
-	auxIndex, err := l.install(owner, got.SID, prefixLen, want)
+	auxIndex, err := l.install(owner, got.SID, prefixLen, want, got.generation)
 	if err != nil {
 		if errors.Is(err, errInstallEntryStranded) {
 			strandedGot := got
@@ -386,11 +459,11 @@ func (l *LocalSIDSet) allocateAndInstall(
 	if err != nil {
 		return AllocatedSID{}, err
 	}
-	sid, _, err := l.alloc.AllocateSID(want.Locator, nil)
+	sid, err := l.allocateSID(owner, want)
 	if err != nil {
 		return AllocatedSID{}, fmt.Errorf("local sid %q: allocate from %q: %w", name, want.Locator, err)
 	}
-	auxIndex, err := l.install(owner, sid, prefixLen, want)
+	auxIndex, err := l.install(owner, sid, prefixLen, want, 0)
 	if err != nil {
 		if errors.Is(err, errInstallEntryStranded) {
 			l.mu.Lock()
@@ -430,6 +503,13 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 	if owner == "" {
 		return nil, res, bpf.ErrEmptyOwner
 	}
+	if err := l.catchUp(); err != nil {
+		return nil, res, err
+	}
+	// Before anything here can refuse the set (localsid_drain.go).
+	if err := l.settleReleasedLocked(owner, desired); err != nil {
+		return nil, res, err
+	}
 	byName, names, err := l.prepareDesired(owner, desired, quota)
 	if err != nil {
 		return nil, res, err
@@ -441,7 +521,32 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 	if l.inventory != nil {
 		return l.applyPersistent(owner, byName, names)
 	}
+	return l.applyVolatileLocked(owner, byName, names)
+}
 
+func (l *LocalSIDSet) applyVolatileLocked(owner bpf.OwnerTag, byName map[string]LocalSID, names []string) ([]AllocatedSID, ApplyResult, error) {
+	var res ApplyResult
+	current, stale := l.collectVolatileStale(owner, byName)
+	for _, name := range stale {
+		l.mu.Lock()
+		got := current[name]
+		l.mu.Unlock()
+		if err := l.remove(owner, got); err != nil {
+			return nil, res, err
+		}
+		l.mu.Lock()
+		delete(current, name)
+		l.mu.Unlock()
+		res.Pruned++
+	}
+	out, err := l.applyVolatileDesiredLocked(owner, current, byName, names, &res)
+	if err != nil {
+		return nil, res, err
+	}
+	return out, res, nil
+}
+
+func (l *LocalSIDSet) collectVolatileStale(owner bpf.OwnerTag, byName map[string]LocalSID) (map[string]AllocatedSID, []string) {
 	l.mu.Lock()
 	current := l.live[owner]
 	if current == nil {
@@ -456,20 +561,10 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 	}
 	l.mu.Unlock()
 	sort.Strings(stale)
+	return current, stale
+}
 
-	for _, name := range stale {
-		l.mu.Lock()
-		got := current[name]
-		l.mu.Unlock()
-		if err := l.remove(owner, got); err != nil {
-			return nil, res, err
-		}
-		l.mu.Lock()
-		delete(current, name)
-		l.mu.Unlock()
-		res.Pruned++
-	}
-
+func (l *LocalSIDSet) applyVolatileDesiredLocked(owner bpf.OwnerTag, current map[string]AllocatedSID, byName map[string]LocalSID, names []string, res *ApplyResult) ([]AllocatedSID, error) {
 	sort.Strings(names)
 	out := make([]AllocatedSID, 0, len(names))
 	for _, name := range names {
@@ -486,7 +581,7 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 		if held && got.Locator == want.Locator {
 			updated, err := l.updateHeldSameLocator(owner, current, name, got, want)
 			if err != nil {
-				return nil, res, err
+				return nil, err
 			}
 			out = append(out, updated)
 			res.Updated++
@@ -494,7 +589,7 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 		}
 		if held {
 			if err := l.remove(owner, got); err != nil {
-				return nil, res, err
+				return nil, err
 			}
 			l.mu.Lock()
 			delete(current, name)
@@ -503,12 +598,12 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 
 		allocated, err := l.allocateAndInstall(owner, current, name, want)
 		if err != nil {
-			return nil, res, err
+			return nil, err
 		}
 		out = append(out, allocated)
 		res.Created++
 	}
-	return out, res, nil
+	return out, nil
 }
 
 // sweepLeftovers removes dispatch entries under an owner that this daemon
@@ -533,9 +628,17 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 	for _, got := range l.live[owner] {
 		held[got.dispatchPrefix()] = struct{}{}
 	}
+	for _, got := range l.draining[owner] {
+		held[got.dispatchPrefix()] = struct{}{}
+	}
 	heldAddrs := make(map[netip.Addr]struct{})
 	for _, byName := range l.live {
 		for _, got := range byName {
+			heldAddrs[got.SID] = struct{}{}
+		}
+	}
+	for _, drains := range l.draining {
+		for _, got := range drains {
 			heldAddrs[got.SID] = struct{}{}
 		}
 	}
@@ -605,8 +708,22 @@ func (l *LocalSIDSet) releaseSweptAddress(prefix string, heldAddrs map[netip.Add
 // ReleaseOwner removes every local SID an owner holds. It is what
 // unregistering runs.
 func (l *LocalSIDSet) ReleaseOwner(owner bpf.OwnerTag) error {
+	return l.ReleaseOwnerIf(owner, nil)
+}
+
+// ReleaseOwnerIf removes every local SID an owner holds while allow (when
+// non-nil) continues to return true, checked after acquiring opMu and before
+// each SID removal so concurrent strict input-loss escalation can stop a
+// sparing release before any local SID is removed ahead of sourced headends.
+func (l *LocalSIDSet) ReleaseOwnerIf(owner bpf.OwnerTag, allow func() bool) error {
 	l.opMu.Lock()
 	defer l.opMu.Unlock()
+	if allow != nil && !allow() {
+		return nil
+	}
+	if err := l.catchUp(); err != nil {
+		return err
+	}
 	if l.inventory != nil {
 		if err := l.sweepLeftovers(owner); err != nil {
 			return err
@@ -623,6 +740,13 @@ func (l *LocalSIDSet) ReleaseOwner(owner bpf.OwnerTag) error {
 
 	var firstErr error
 	for _, name := range names {
+		if allow != nil && !allow() {
+			break
+		}
+		// A write that failed for an earlier name stops the rest.
+		if err := l.catchUp(); err != nil {
+			return errors.Join(firstErr, err)
+		}
 		l.mu.Lock()
 		got, ok := current[name]
 		l.mu.Unlock()
@@ -647,9 +771,17 @@ func (l *LocalSIDSet) ReleaseOwner(owner bpf.OwnerTag) error {
 		delete(current, name)
 		l.mu.Unlock()
 	}
+	if allow == nil || allow() {
+		if err := l.releaseDrainingIf(owner, allow); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	l.mu.Lock()
 	if len(current) == 0 {
 		delete(l.live, owner)
+	}
+	if len(l.live[owner]) == 0 && len(l.draining[owner]) == 0 {
+		delete(l.highGen, owner)
 	}
 	l.mu.Unlock()
 	return firstErr
@@ -681,20 +813,44 @@ func (l *LocalSIDSet) LiveSIDs(owner bpf.OwnerTag) []LocalSID {
 	return out
 }
 
-// unchangedAddresses resolves the declarations that will keep their entries.
-// Callers serialize this snapshot with Apply before using it to remove SIDs.
-func (l *LocalSIDSet) unchangedAddresses(owner bpf.OwnerTag, desired []LocalSID) map[netip.Addr]struct{} {
+// unchangedAddresses resolves the addresses whose entries stay in place
+// across applying desired: declarations that keep their entries, SIDs that
+// will be handed over (they keep serving their routes while draining) and
+// SIDs already draining. Callers serialize this snapshot with Apply before
+// using it to remove SIDs.
+func (l *LocalSIDSet) unchangedAddresses(owner bpf.OwnerTag, desired []LocalSID) (map[netip.Addr]struct{}, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	addresses := make(map[netip.Addr]struct{}, len(desired))
 	_, inPlace := l.sids.(inPlaceSIDFunctionOps)
+	var moving []AllocatedSID
 	for _, want := range desired {
 		got, ok := l.live[owner][want.Name]
-		if ok && (got.matches(want) || inPlace && got.changesInPlace(want)) {
+		if !ok {
+			continue
+		}
+		if got.matches(want) || inPlace && got.changesInPlace(want) {
+			addresses[got.SID] = struct{}{}
+		} else if l.inventory != nil && got.movesAddress(want) {
+			moving = append(moving, got)
+		}
+	}
+	for _, got := range l.draining[owner] {
+		addresses[got.SID] = struct{}{}
+	}
+	l.mu.Unlock()
+	for _, got := range moving {
+		ok, err := l.handoverCandidate(owner, got)
+		if err != nil {
+			// Refuse before touching routes or SIDs: keeping a route on a
+			// failed read would leave it pointing at an address Apply might
+			// replace if a transient read error recovered before Apply's read.
+			return nil, fmt.Errorf("local sid %q: check the entry being handed over: %w", got.Name, err)
+		}
+		if ok {
 			addresses[got.SID] = struct{}{}
 		}
 	}
-	return addresses
+	return addresses, nil
 }
 
 func (l *LocalSIDSet) LiveCount(owner bpf.OwnerTag) int {
@@ -714,12 +870,19 @@ func (l *LocalSIDSet) OwnsSID(owner bpf.OwnerTag, sid netip.Addr) bool {
 }
 
 // SIDStructure returns the effective SID Structure installed for an owned,
-// non-stranded local SID. ok is false when owner does not hold sid.
+// non-stranded local SID. ok is false when owner does not hold sid. A
+// draining SID is still owned until its deadline: the routes naming it stay
+// valid while the plugin moves them to the SID that replaced it.
 func (l *LocalSIDSet) SIDStructure(owner bpf.OwnerTag, sid netip.Addr) (bgp.SIDStructure, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, got := range l.live[owner] {
 		if got.SID == sid && !got.stranded {
+			return got.Structure, true
+		}
+	}
+	for _, got := range l.draining[owner] {
+		if got.SID == sid && !got.stranded && got.drain.phase.owned() {
 			return got.Structure, true
 		}
 	}
@@ -735,8 +898,8 @@ func (l *LocalSIDSet) SIDStructure(owner bpf.OwnerTag, sid netip.Addr) (bgp.SIDS
 // non-zero aux index for the grant to key on -- even when the plugin
 // declared no aux bytes of its own, since the built-in handoff nulls those
 // bytes and takes the VRF from the grant instead.
-func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint8, want LocalSID) (uint32, error) {
-	var vrfIfindex uint32
+func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint8, want LocalSID, generation uint32) (uint32, error) {
+	var decap DecapVRF
 	if want.DecapVRF != "" {
 		// Hold the grant lease across the resolve and the PutEndtVRFGrant below
 		// (and the CreateSidFunction between them). VrfDelete takes the same
@@ -748,11 +911,11 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 			l.grantLease.Lock()
 			defer l.grantLease.Unlock()
 		}
-		idx, err := l.decapIfindex(want)
+		d, err := l.decapVRF(want)
 		if err != nil {
 			return 0, err
 		}
-		vrfIfindex = idx
+		decap = d
 	}
 
 	entry := &bpf.SidFunctionEntry{Action: uint8(want.Slot)}
@@ -761,7 +924,7 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 		aux = bpf.NewSidAuxPluginRaw(want.AuxRaw)
 	}
 	prefix := formatSIDPrefix(sid, prefixLen)
-	if err := l.sids.CreateSidFunction(prefix, entry, aux, owner); err != nil {
+	if err := l.sids.CreateSidFunctionAs(prefix, entry, aux, owner, sidIdentity(owner, want.Name, want.DecapVRF, decap, generation)); err != nil {
 		return 0, fmt.Errorf("local sid %q: install %s: %w", want.Name, prefix, err)
 	}
 	if want.DecapVRF != "" {
@@ -771,7 +934,7 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 		// record an ifindex that a concurrent delete is in the middle of
 		// freeing. Outside a lease (grantLease nil, e.g. a test) this is the
 		// same ifindex-keyed reference every VRF facet uses.
-		if err := l.grants.PutEndtVRFGrant(uint32(entry.AuxIndex), vrfIfindex); err != nil {
+		if err := l.grants.PutEndtVRFGrant(uint32(entry.AuxIndex), decap.Ifindex); err != nil {
 			// Undo the dispatch entry so nothing is left pointing at a decap
 			// with no grant, which the data plane would drop on. If the undo
 			// itself fails the entry is still live: signal that so the caller
@@ -786,22 +949,45 @@ func (l *LocalSIDSet) install(owner bpf.OwnerTag, sid netip.Addr, prefixLen uint
 	return uint32(entry.AuxIndex), nil
 }
 
-// decapIfindex resolves the VRF a DecapVRF declaration names to the kernel
-// ifindex its grant records. The caller holds the grant lease across this
-// and the grant write.
-func (l *LocalSIDSet) decapIfindex(want LocalSID) (uint32, error) {
+// DecapVRF is the VRF a DecapVRF declaration resolves to, read from one VRF
+// object: the kernel ifindex of its L3 device, which the grant records, and
+// its vrf_id, which the SID's identity carries (sidhold.VRFRef) so that a VRF
+// made again under the same name is another VRF. Saved says the id is on
+// disk; a SID for an unsaved id is sidhold.Unknown.
+type DecapVRF struct {
+	Ifindex uint32
+	ID      uint32
+	Saved   bool
+}
+
+func (d DecapVRF) ref(name string) sidhold.VRFRef {
+	if name == "" {
+		return sidhold.VRFRef{}
+	}
+	return sidhold.VRFRef{Name: name, ID: d.ID, Saved: d.Saved}
+}
+
+// decapVRF resolves the VRF a DecapVRF declaration names. The caller holds
+// the grant lease across this and the grant write.
+func (l *LocalSIDSet) decapVRF(want LocalSID) (DecapVRF, error) {
 	if l.grants == nil || l.resolveVRF == nil {
-		return 0, fmt.Errorf("local sid %q: declares decap VRF %q, but this daemon cannot grant one",
+		return DecapVRF{}, fmt.Errorf("local sid %q: declares decap VRF %q, but this daemon cannot grant one",
 			want.Name, want.DecapVRF)
 	}
-	idx, err := l.resolveVRF(want.DecapVRF)
+	d, err := l.resolveVRF(want.DecapVRF)
 	if err != nil {
-		return 0, fmt.Errorf("local sid %q: resolve decap VRF %q: %w", want.Name, want.DecapVRF, err)
+		return DecapVRF{}, fmt.Errorf("local sid %q: resolve decap VRF %q: %w", want.Name, want.DecapVRF, err)
 	}
-	if idx == 0 {
-		return 0, fmt.Errorf("local sid %q: decap VRF %q resolved to ifindex 0", want.Name, want.DecapVRF)
+	if d.Ifindex == 0 {
+		return DecapVRF{}, fmt.Errorf("local sid %q: decap VRF %q resolved to ifindex 0", want.Name, want.DecapVRF)
 	}
-	return idx, nil
+	return d, nil
+}
+
+// decapIfindex is the kernel ifindex decapVRF resolves to.
+func (l *LocalSIDSet) decapIfindex(want LocalSID) (uint32, error) {
+	d, err := l.decapVRF(want)
+	return d.Ifindex, err
 }
 
 // removeEntry deletes the dispatch entry and keeps the address.

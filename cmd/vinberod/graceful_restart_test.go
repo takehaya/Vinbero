@@ -92,7 +92,7 @@ func TestBGPPeerConfigsRejectsUnknownFamily(t *testing.T) {
 // The restart waits only for the families whose state it keeps: a peer with
 // none of them is not waited for, so it cannot hold the sweep back.
 func TestRestartWaits(t *testing.T) {
-	if newRestartSync(grConfig(false), nil, nil, nil) != nil {
+	if newRestartSync(grConfig(false), nil, nil, nil, nil) != nil {
 		t.Fatal("restart sync built without graceful restart")
 	}
 	peers, err := bgpPeerConfigs(grConfig(true), false)
@@ -192,5 +192,16 @@ func TestPluginRestoreFailureOrSlownessDoesNotBlockNeighbors(t *testing.T) {
 				t.Fatal("the wait was not bounded")
 			}
 		})
+	}
+}
+
+// A peer may hold the earlier run's routes for up to its Hold Time plus
+// that run's Restart Time, neither known here: the horizon is the largest
+// both can be, whatever graceful_restart says now and whether or not the
+// earlier run's maps survived.
+func TestPeerRoutesHeldUntil(t *testing.T) {
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if got := peerRoutesHeldUntil(start); !got.Equal(start.Add((65535 + 4095) * time.Second)) {
+		t.Fatalf("%v, want start + 65535s + 4095s", got)
 	}
 }

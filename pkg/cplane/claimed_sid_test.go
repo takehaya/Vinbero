@@ -29,7 +29,7 @@ func decapResolver(name string) (uint32, error) {
 func decapSet() (*LocalSIDSet, *fakeSIDOps) {
 	sids, grants := newFakeSIDOps(), newFakeGrantOps()
 	sids.grants = grants
-	return NewLocalSIDSet(&fakeAllocator{}, sids, grants, decapResolver), sids
+	return NewLocalSIDSet(&fakeAllocator{}, sids, grants, byIfindex(decapResolver)), sids
 }
 
 // DecapSID answers with the one installed, argument-less SID an owner holds
@@ -95,7 +95,7 @@ func TestDecapSIDArgumentAndStructure(t *testing.T) {
 	sids := newFakeSIDOps()
 	grants := newFakeGrantOps()
 	sids.grants = grants
-	set := NewLocalSIDSet(inventoryAllocator(t), sids, grants, decapResolver)
+	set := NewLocalSIDSet(inventoryAllocator(t), sids, grants, byIfindex(decapResolver))
 	if _, _, err := set.Apply(ownerA, []LocalSID{
 		{Name: "arg", Locator: "main", Slot: 32, DecapVRF: "tenant-a", ArgumentLen: 16},
 	}, unlimited); err != nil {
@@ -297,7 +297,7 @@ func TestResolveClaimedVRFSIDFollowsThePlugin(t *testing.T) {
 	m, err := NewManager(exampleManagerConfig(ManagerConfig{
 		Source: newFakeSource(), Claims: demux.NewClaimRegistry(nil), Headend: newFakeHeadendOps(),
 		Locators: &fakeAllocator{}, SIDFunctions: sids, EndtVRFGrants: grants,
-		ResolveVRF:  func(string) (uint32, error) { return 7, nil },
+		ResolveVRF:  byIfindex(func(string) (uint32, error) { return 7, nil }),
 		EncapSource: testEncapSource, LocatorInfo: testLocators(), VRFBindings: testBindings(),
 		OnClaimedSIDChange: changes.hook,
 	}))
@@ -514,7 +514,7 @@ func TestResolveClaimedVRFSIDWithoutHoldersDuringRegistration(t *testing.T) {
 	sids.grants = grants
 	m, err := NewManager(ManagerConfig{
 		Headend: newFakeHeadendOps(), Claims: newFakeClaims(),
-		Locators: &fakeAllocator{}, SIDFunctions: sids, EndtVRFGrants: grants, ResolveVRF: decapResolver,
+		Locators: &fakeAllocator{}, SIDFunctions: sids, EndtVRFGrants: grants, ResolveVRF: byIfindex(decapResolver),
 		OnClaimedSIDChange: func(string, []uint16) error { return nil },
 	})
 	if err != nil {
@@ -643,7 +643,7 @@ func TestUpgradeBuildFailureDoesNotAdvertiseNewClaim(t *testing.T) {
 	m, err = NewManager(exampleManagerConfig(ManagerConfig{
 		Source: newFakeSource(), Claims: claims, Headend: newFakeHeadendOps(),
 		Locators: &fakeAllocator{}, SIDFunctions: sids, EndtVRFGrants: grants,
-		ResolveVRF:         func(string) (uint32, error) { return 7, nil },
+		ResolveVRF:         byIfindex(func(string) (uint32, error) { return 7, nil }),
 		EncapSource:        testEncapSource,
 		LocatorInfo:        testLocators(),
 		VRFBindings:        testBindings(),
@@ -730,7 +730,7 @@ func TestUpgradeDroppedClaimWithdrawFailureKeepsOldPlugin(t *testing.T) {
 	m, err = NewManager(exampleManagerConfig(ManagerConfig{
 		Source: newFakeSource(), Claims: demux.NewClaimRegistry(nil), Headend: newFakeHeadendOps(),
 		Locators: &fakeAllocator{}, SIDFunctions: sids, EndtVRFGrants: grants,
-		ResolveVRF:         func(string) (uint32, error) { return 7, nil },
+		ResolveVRF:         byIfindex(func(string) (uint32, error) { return 7, nil }),
 		EncapSource:        testEncapSource,
 		LocatorInfo:        testLocators(),
 		VRFBindings:        testBindings(),
@@ -906,7 +906,7 @@ func TestPluginDeathNotifiesAndRevivalHidesKeptClaimsUntilPrune(t *testing.T) {
 		Locators:      &fakeAllocator{},
 		SIDFunctions:  sids,
 		EndtVRFGrants: grants,
-		ResolveVRF:    decapResolver,
+		ResolveVRF:    byIfindex(decapResolver),
 		EncapSource:   testEncapSource,
 		LocatorInfo:   testLocators(),
 		VRFBindings:   testBindings(),
@@ -1112,7 +1112,7 @@ func TestFailPruneRecoveryNotifiesQuietVRF(t *testing.T) {
 		Locators:      &fakeAllocator{},
 		SIDFunctions:  sids,
 		EndtVRFGrants: grants,
-		ResolveVRF:    decapResolver,
+		ResolveVRF:    byIfindex(decapResolver),
 		EncapSource:   testEncapSource,
 		LocatorInfo:   testLocators(),
 		VRFBindings:   testBindings(),
@@ -1260,7 +1260,7 @@ func TestResolveClaimedVRFSIDCheckedReportsEndpointSlotReadError(t *testing.T) {
 	mgr, err := NewManager(ManagerConfig{
 		Source: newFakeSource(), Claims: claims, Headend: newFakeHeadendOps(),
 		Locators: inventoryAllocator(t), SIDFunctions: sids, EndtVRFGrants: grants,
-		ResolveVRF:  func(string) (uint32, error) { return 7, nil },
+		ResolveVRF:  byIfindex(func(string) (uint32, error) { return 7, nil }),
 		EncapSource: testEncapSource,
 		LocatorInfo: testLocators(),
 		VRFBindings: testBindings(),

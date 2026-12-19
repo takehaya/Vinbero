@@ -182,10 +182,24 @@ With `--input-policy`, the host delivers only the routes the policy grants,
 as the [route API](../../cplane-route-api.md) describes, and passes the
 configuration inside the input envelope; both backends read the envelope's
 payload as the configuration below. The host then takes forwarding only as a
-composition, so the plugin declares its headend set as one, with a revision
-that grows with each declaration of an instance, and each entry in the first
-input context of the path chosen for its prefix. The host does not lend its
-encap source to a composition, so `routing.headend_source` is required.
+composition or as groups. By default the plugin declares its headend set as
+one composition, with a revision that grows with each declaration of an
+instance, and each entry in the first input context of the path chosen for
+its prefix. With `routing.headend_groups` it declares one group per prefix
+instead, keyed by the prefix, naming the chosen path's source handle: a route
+change declares only the prefixes it touches, so its cost does not grow with
+the number of routes (the host still restates the whole set in its full apply,
+once per full-apply interval). Nothing is declared during a replay; its end
+declares every prefix that has an entry, at most 1,024 groups per commit, and
+with the last commit states the declaration complete, so the host removes the
+groups of prefixes the replay no longer holds. The plugin keeps no record of
+what the host took and never declares a group again: the host keeps and
+retries a group it accepted but cannot apply, and after a commit it did not
+take it replays the plugin's input, whose end declares everything again. A
+group the client refuses as malformed is logged and left out, and that
+replay's declaration is not stated complete, so the host keeps the group the
+prefix had. The host does not lend its encap source to either, so
+`routing.headend_source` is required.
 Advertising under an input policy is not supported by this plugin: a
 configuration that advertises is refused at registration, and a sender
 registers without a policy. A local SID is still allocated; the host releases
@@ -232,6 +246,7 @@ value, leave the key out and the plugin takes it from the registration:
 | `behavior` | endpoint behavior codepoint to steer and to advertise | the claimed behavior if exactly one is claimed; `0x8001` if none, which only a configuration that does not advertise may use |
 | `headend_prefixes` | IPv4 receive prefixes (CIDR) | the IPv4 prefixes of the headend scope; none at all if the scope has only IPv6 prefixes |
 | `headend_source` | outer IPv6 source of the headend entries; required under an input policy | the daemon's encap source |
+| `headend_groups` | `true` declares the headends one group per prefix rather than as one composition; needs an input policy | one composition |
 | `headend_vrf` | VRF the headend entries of received routes are declared in; packets are looked up in the VRF of the access circuit they enter on, so a receiver serving a tenant names the tenant's VRF (the registration must grant it with `--vrf`). The claim keeps Vinbero's own applier off a received route's prefix only in the VRFs that import the route's route targets, so name one of those | the global VRF; it is not taken from the scope's VRFs, which also serve advertisements and decapsulation |
 | `locator` | locator to take a local SID from | the scope's locator, if it lists exactly one |
 | `slot` | eBPF endpoint slot the SID dispatches to, in [32,64) | the scope's endpoint slot, if it lists exactly one |

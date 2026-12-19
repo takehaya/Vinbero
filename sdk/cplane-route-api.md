@@ -41,13 +41,13 @@ The byte budget measures retained encoded data plus accounting overhead, not the
 Existing registrations without `input` keep their original configure bytes and legacy output API.
 The presence of an `input_features` import alone never switches the configure format.
 
-### Grouping live updates
+### Grouping route updates
 
-Set the top-level `"max_batch_events": 16` in the JSON passed to `--input-policy` to allow the host to group live BGP route events that are already queued.
+Set the top-level `"max_batch_events": 16` in the JSON passed to `--input-policy` to allow the host to group contiguous snapshot replay BGP route events and already queued live BGP route events.
 Omitting the field, or setting it to 0 or 1, retains one delivery per call; values from 2 through 16 set the maximum event count.
 The same policy applies to native and WASM controllers.
-The worker adds no timer or waiting period to fill a group and stops at replay, completion barriers, and other event types.
-Queue and replay-hold limits continue to count original deliveries; the existing buffer size and call timeout still bound each handler call.
+The worker adds no timer or waiting period to fill a group and never merges across `START_OF_REPLAY`, `END_OF_REPLAY`, completion barriers, non-route events, or replay/live boundaries.
+Non-blocking live queue and replay-hold drop limits continue to count original live deliveries; blocking snapshot replay packs up to `max_batch_events` routes per queued batch, and the existing buffer size and call timeout still bound each handler call.
 
 Events retain their order and sequence numbers, including successive replacements of the same path.
 A controller that reconciles once per callback may install only the final desired state of that group, so enable grouping when intermediate forwarding states are unnecessary.

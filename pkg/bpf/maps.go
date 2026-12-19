@@ -14,12 +14,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/cilium/ebpf"
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/evpn"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 const (
@@ -207,6 +210,23 @@ type MapOperations struct {
 	// concurrent updates can free an index the other has just reused, or
 	// read one entry and then act on another. Zero value is usable.
 	sidLifecycle sync.Mutex
+	// The identity rows of the SIDs and their holds (sid_hold.go): nil rows
+	// until OpenSidIdentities; a zero hold time holds nothing. sidHolds maps
+	// each held key to the end of its hold. Guarded by sidLifecycle.
+	sidIdents   *ebpf.Map
+	sidHoldTime time.Duration
+	sidHolds    map[LpmKeyV6]time.Time
+	sidLogger   *zap.Logger
+	sidClock    func() time.Time
+	// sidPutFault, set only by tests, fails a sid_function_map write of an
+	// install (putSidEntry) before it is made.
+	sidPutFault func(*SidFunctionEntry) error
+	// auxPutFault, set only by tests, fails the sid_aux_map write of
+	// allocAndPutBuiltinAux before it is made.
+	auxPutFault func(idx uint32) error
+	// ownerDeleteFault, set only by tests, fails the owner-row delete of a
+	// SID removal after its entry is deleted.
+	ownerDeleteFault func() error
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
@@ -281,6 +301,7 @@ func NewMapOperations(objs *BpfObjects) *MapOperations {
 		mupUplinkV6Owners: newEntryOwnerMap(objs.MupUplinkV6OwnerMap),
 		fdbOwners:         newEntryOwnerMap(objs.FdbOwnerMap),
 		bdPeerOwners:      newEntryOwnerMap(objs.BdPeerOwnerMap),
+		sidHolds:          make(map[LpmKeyV6]time.Time),
 	}
 }
 
@@ -721,94 +742,76 @@ func (a *indexAllocator) RecoverWithOwners(owners map[uint32]string) {
 	}
 }
 
-// RecoverAuxIndices rebuilds the in-memory allocator state at startup.
+// ErrAuxOwnersMissing is returned by RecoverAuxIndices when a
+// sid_function_map entry with a builtin action refers to an aux index whose
+// builtin owner tag is not in aux_owner_map. Such aux is always the host's,
+// and its tag is written before the index is handed out, so a missing tag
+// means aux_owner_map lost it; the owners are not guessed from the entries.
+var ErrAuxOwnersMissing = errors.New("aux_owner_map lacks the builtin owner tag of aux indices that SID entries refer to")
+
+// RecoverAuxIndices rebuilds the in-memory allocator state at startup from
+// aux_owner_map, the owner tag of every live aux index. Every allocation
+// writes its tag before the index is handed out. Stand-alone
+// PluginAuxAlloc indices that are not yet bound to a SID function are
+// recovered too.
 //
-// Persisted path (preferred): when aux_owner_map carries tags, iterate
-// it and feed RecoverWithOwners directly. Stand-alone PluginAuxAlloc
-// indices that are not yet bound to a SID function are recovered too —
-// something the sid_function_map walk below cannot do.
-//
-// SID-function reconstruction fallback: when aux_owner_map is empty
-// (fresh pin path, or pin_maps disabled), rebuild owners from
-// sid_function_map by looking at each entry's action — actions below
-// EndpointPluginBase are vinbero-managed (AuxOwnerBuiltin), the rest
-// are plugin-owned at the endpoint PROG_ARRAY slot indicated by action.
-// If persistence is on, recovered tags are then written back into
-// aux_owner_map so subsequent restarts take the persisted path.
-//
-// Entries whose action is in the plugin range but >= EndpointProgMax are
-// considered corrupt (no AllocPluginAux path can produce them today; they
-// would come from a manual bpftool edit or a kernel-side bug). They are
-// skipped -- the idx is left unowned so a fresh alloc can reuse it after
-// the operator cleans up the SID entry.
+// The owners are never guessed from sid_function_map: an action in the
+// plugin range does not tell whose its aux is (a control-plane plugin's
+// local SID carries a plugin slot and host-owned aux). It is checked
+// instead that every aux index a builtin-action entry refers to is tagged
+// builtin; if not, it returns ErrAuxOwnersMissing, since an allocator
+// started without those owners would hand the indices out again. A
+// plugin-range entry may refer to an index with no tag (its plugin aux was
+// freed, or the SID was given a raw plugin_aux_index); the index is free
+// then, as it is in the running daemon.
 func (m *MapOperations) RecoverAuxIndices() error {
-	// Persisted path: try aux_owner_map first when present.
-	if m.auxAlloc.ownerMap != nil {
-		owners, err := m.auxAlloc.ownerMap.Iterate()
-		if err != nil {
-			return fmt.Errorf("read aux_owner_map: %w", err)
-		}
-		if len(owners) > 0 {
-			// Translate the persisted tags into the in-memory canonical
-			// form used by AllocOwner / FreeOwner.
-			inMem := make(map[uint32]string, len(owners))
-			for idx, tag := range owners {
-				kind, mt, slot, perr := ParseAuxOwnerTag(tag)
-				if perr != nil {
-					// Corrupt persisted tag: drop the idx so a fresh
-					// alloc can reuse it. The unused slot is harmless.
-					continue
-				}
-				switch kind {
-				case AuxOwnerKindBuiltin:
-					inMem[idx] = AuxOwnerBuiltin
-				case AuxOwnerKindPlugin:
-					inMem[idx] = AuxOwnerPluginTag(mt, slot)
-				}
-			}
-			m.auxAlloc.RecoverWithOwners(inMem)
-			return nil
-		}
-		// owner_map empty -> fall through to v1 reconstruction + back-fill.
+	owners, err := m.auxAlloc.ownerMap.Iterate()
+	if err != nil {
+		return fmt.Errorf("read aux_owner_map: %w", err)
 	}
-
-	var key LpmKeyV6
-	var entry SidFunctionEntry
-	iter := m.objs.SidFunctionMap.Iterate()
-
-	owners := make(map[uint32]string)
-	for iter.Next(&key, &entry) {
-		if entry.AuxIndex == 0 {
+	// Translate the persisted tags into the in-memory canonical form used
+	// by AllocOwner / FreeOwner.
+	inMem := make(map[uint32]string, len(owners))
+	for idx, tag := range owners {
+		kind, mt, slot, perr := ParseAuxOwnerTag(tag)
+		if perr != nil {
+			// Corrupt persisted tag: drop the idx so a fresh alloc can
+			// reuse it, unless a builtin entry refers to it (below).
 			continue
 		}
-		idx := uint32(entry.AuxIndex)
-		action := uint32(entry.Action)
-		if action >= EndpointPluginBase {
-			if action >= EndpointProgMax {
-				// Out-of-range plugin action: skip recovery so the idx isn't
-				// claimed by a tag no live plugin can ever match.
-				continue
-			}
-			// endpoint PROG_ARRAY slot == action for plugin behaviors
-			owners[idx] = AuxOwnerPluginTag(MapTypeEndpoint, action)
-		} else {
-			owners[idx] = AuxOwnerBuiltin
+		switch kind {
+		case AuxOwnerKindBuiltin:
+			inMem[idx] = AuxOwnerBuiltin
+		case AuxOwnerKindPlugin:
+			inMem[idx] = AuxOwnerPluginTag(mt, slot)
+		}
+	}
+	if err := m.checkBuiltinAuxOwned(inMem); err != nil {
+		return err
+	}
+	m.auxAlloc.RecoverWithOwners(inMem)
+	return nil
+}
+
+// checkBuiltinAuxOwned returns ErrAuxOwnersMissing when an entry of
+// sid_function_map with a builtin action refers to an aux index that owners
+// does not tag builtin.
+func (m *MapOperations) checkBuiltinAuxOwned(owners map[uint32]string) error {
+	var key LpmKeyV6
+	var entry SidFunctionEntry
+	missing := 0
+	iter := m.objs.SidFunctionMap.Iterate()
+	for iter.Next(&key, &entry) {
+		if entry.AuxIndex != 0 && uint32(entry.Action) < EndpointPluginBase &&
+			owners[uint32(entry.AuxIndex)] != AuxOwnerBuiltin {
+			missing++
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("failed to iterate SID function map for recovery: %w", err)
+		return fmt.Errorf("scan the SID function map for aux references: %w", err)
 	}
-
-	m.auxAlloc.RecoverWithOwners(owners)
-
-	// legacy -> v1 forward migration: write the recovered tags back into
-	// aux_owner_map so subsequent restarts take the persisted path.
-	// Best-effort: a transient failure here just means the next start
-	// re-runs the legacy reconstruction from sid_function_map.
-	if m.auxAlloc.ownerMap != nil {
-		for idx, tag := range owners {
-			_ = m.auxAlloc.ownerMap.Put(idx, tag)
-		}
+	if missing > 0 {
+		return fmt.Errorf("%w (%d entries)", ErrAuxOwnersMissing, missing)
 	}
 	return nil
 }
@@ -1037,6 +1040,20 @@ func SidAuxUsidTargetData(entry *SidAuxEntry) (targetBlock [IPv6AddrLen]uint8, t
 func SidAuxReplaceData(entry *SidAuxEntry) (nexthop [IPv6AddrLen]uint8, blockLenBytes, csidLenBytes uint8) {
 	raw := (*[20]byte)(unsafe.Pointer(entry))
 	return entry.Nexthop.Nexthop, raw[16], raw[17]
+}
+
+// SidAuxMarkVrfDevice records in an aux entry made by NewSidAuxL3Vrf,
+// NewSidAuxUsidVrf or NewSidAuxReplaceVrf that its ifindex is a VRF device
+// (l3vrf.vrf_device): the data plane then looks the SID's packets up in
+// that VRF's table only. Set it only after checking the device is a VRF.
+func SidAuxMarkVrfDevice(entry *SidAuxEntry) *SidAuxEntry {
+	entry.Nexthop.Nexthop[4] = 1
+	return entry
+}
+
+// SidAuxVrfDevice reports whether SidAuxMarkVrfDevice marked entry.
+func SidAuxVrfDevice(entry *SidAuxEntry) bool {
+	return entry.Nexthop.Nexthop[4] != 0
 }
 
 // SidAuxL3VrfData extracts the VRF ifindex from the l3vrf variant.
@@ -1284,11 +1301,14 @@ func ParseIPv6(addr string) ([IPv6AddrLen]uint8, error) {
 
 // allocAndPutBuiltinAux reserves an aux index under the builtin owner tag,
 // writes aux to sid_aux_map at that index, and stamps entry.AuxIndex so
-// the caller can chain a sid_function_map write. On failure the slot is
-// released so the allocator never leaks. Used only from CreateSidFunction
-// (aux != nil); CreateSidFunctionWithAuxIndex consumes an aux index that
-// is already owned by a plugin.
-func (m *MapOperations) allocAndPutBuiltinAux(entry *SidFunctionEntry, aux *SidAuxEntry) error {
+// the caller can chain a sid_function_map write at key. On failure the
+// index is released unless the entry now at key refers to it (H15). A
+// kept index goes with that entry (its removal or replacement frees it),
+// or at a start where no entry refers to it (CollectUnreferencedBuiltinAux).
+// Used from CreateSidFunction (aux != nil) and the in-place change;
+// CreateSidFunctionWithAuxIndex consumes an aux index that is already
+// owned by a plugin.
+func (m *MapOperations) allocAndPutBuiltinAux(key *LpmKeyV6, entry *SidFunctionEntry, aux *SidAuxEntry) error {
 	defer m.encapWrote(sidPolicyDst(entry, aux)...)
 	idx, err := m.auxAlloc.AllocOwner(AuxOwnerBuiltin)
 	if err != nil {
@@ -1298,67 +1318,84 @@ func (m *MapOperations) allocAndPutBuiltinAux(entry *SidFunctionEntry, aux *SidA
 	// principle exceed 65535 if the operator raised sid_aux_map size,
 	// which would silently truncate. Reject before storing the truncated
 	// value.
+	release := func() {
+		if !m.auxReferencedAt(key, idx) {
+			_ = m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+		}
+	}
 	if idx > math.MaxUint16 {
-		_ = m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+		release()
 		return fmt.Errorf("aux index %d exceeds uint16 range; reduce sid_aux_map capacity below %d",
 			idx, math.MaxUint16+1)
 	}
 	entry.AuxIndex = uint16(idx)
-	if err := m.objs.SidAuxMap.Put(idx, aux); err != nil {
-		_ = m.auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+	if m.auxPutFault != nil {
+		err = m.auxPutFault(idx)
+	}
+	if err == nil {
+		err = m.objs.SidAuxMap.Put(idx, aux)
+	}
+	if err != nil {
+		release()
 		return fmt.Errorf("failed to put SID aux entry: %w", err)
 	}
 	return nil
 }
 
-// CreateSidFunction adds a SID function entry and optional aux data.
+// ErrNoSIDIdentity rejects an identity-taking install given no identity.
+var ErrNoSIDIdentity = errors.New("a SID install must name what it is installed for")
+
+// CreateSidFunction is CreateSidFunctionAs for an install that names no
+// identity (sidhold.Anonymous), kept for tests. Production callers name
+// theirs.
+func (m *MapOperations) CreateSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag) error {
+	return m.createSidFunction(triggerPrefix, entry, aux, owner, sidhold.Anonymous)
+}
+
+// CreateSidFunctionAs adds a SID function entry and optional aux data.
 // owner is persisted to sid_function_owner_map so cross-owner mutation
 // is rejected (see ErrEntryOwnerMismatch). An empty owner is rejected
-// up front (see ErrEmptyOwner).
-func (m *MapOperations) CreateSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag) error {
+// up front (see ErrEmptyOwner). id names what the SID is installed for
+// (package sidhold); owner only says which kind of producer wrote it. An
+// empty id is rejected (ErrNoSIDIdentity).
+func (m *MapOperations) CreateSidFunctionAs(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag, id sidhold.Identity) error {
+	if id == sidhold.Anonymous {
+		return ErrNoSIDIdentity
+	}
+	return m.createSidFunction(triggerPrefix, entry, aux, owner, id)
+}
+
+func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag, id sidhold.Identity) error {
+	if aux == nil && *entry == heldSidEntry {
+		return ErrHeldMarkerEntry
+	}
 	key, err := buildLpmKeyV6(triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
 	}
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	alreadyOwned, err := checkEntryOwner(m.sidFunctionOwners, key, owner)
-	if err != nil {
-		return err
-	}
-	// This is an upsert. Whatever aux the superseded entry pointed at goes
-	// unreferenced the moment the new entry lands, so remember it now.
-	supersededAux, err := m.exactSidFunctionAuxIndex(key)
+	// An upsert leaves the aux the superseded entry pointed at unreferenced
+	// the moment the new entry lands; the plan remembers it.
+	plan, err := m.planSidInstall(key, owner, id)
 	if err != nil {
 		return err
 	}
 	if aux != nil {
-		if err := m.allocAndPutBuiltinAux(entry, aux); err != nil {
+		if err := m.allocAndPutBuiltinAux(key, entry, aux); err != nil {
 			return err
 		}
 	}
-	auxCleanup := func() {
-		if aux != nil {
+	if err := m.writeSidInstall(plan, entry); err != nil {
+		// H15: the live entry decides, not the path. A failed put-back
+		// leaves the new entry, and its aux index, live.
+		if aux != nil && !m.auxReferencedAt(key, uint32(entry.AuxIndex)) {
 			_ = m.auxAlloc.FreeOwner(uint32(entry.AuxIndex), AuxOwnerBuiltin)
 		}
-	}
-	if err := putMainAndOwner(m.objs.SidFunctionMap, m.sidFunctionOwners, key, entry, owner, alreadyOwned, "SID function", auxCleanup); err != nil {
 		return err
 	}
-	m.releaseSupersededBuiltinAux(supersededAux, entry.AuxIndex)
+	m.releaseSupersededBuiltinAux(plan.superseded, entry.AuxIndex)
 	return nil
-}
-
-// exactSidFunctionAuxIndex returns the aux index of the entry stored under
-// exactly key, or 0 when this prefix has no entry of its own.
-//
-// sid_function_map is an LPM trie, so Lookup may return a covering entry.
-// An owner row is not proof of an exact dispatch: an interrupted deletion
-// can leave only the owner behind. A hit therefore needs an exact-key scan,
-// both when deleting and when finding the aux superseded by an upsert.
-func (m *MapOperations) exactSidFunctionAuxIndex(key *LpmKeyV6) (uint16, error) {
-	entry, _, err := m.exactSidFunctionEntry(key)
-	return entry.AuxIndex, err
 }
 
 // GetSidFunctionExact distinguishes an exact SID from a covering LPM entry.
@@ -1377,6 +1414,12 @@ func (m *MapOperations) GetSidFunctionExact(triggerPrefix string) (*SidFunctionE
 	return &entry, true, nil
 }
 
+// exactSidFunctionEntry returns the entry stored under exactly key.
+//
+// sid_function_map is an LPM trie, so Lookup may return a covering entry.
+// An owner row is not proof of an exact dispatch: an interrupted deletion
+// can leave only the owner behind. A hit therefore needs an exact-key scan,
+// both when deleting and when finding the aux superseded by an upsert.
 func (m *MapOperations) exactSidFunctionEntry(key *LpmKeyV6) (SidFunctionEntry, bool, error) {
 	var covering SidFunctionEntry
 	if err := m.objs.SidFunctionMap.Lookup(key, &covering); err != nil {
@@ -1424,7 +1467,23 @@ func (m *MapOperations) releaseSupersededBuiltinAux(oldIdx, newIdx uint16) {
 // AuxOwnerPluginTag(mapType, slot)); mismatch returns ErrOwnerMismatch.
 // entryOwner is the OwnerTag persisted to sid_function_owner_map so the
 // entry itself participates in the same ownership scheme as builtin SIDs.
+// It installs under sidhold.Anonymous and is kept for tests; production
+// callers use CreateSidFunctionWithAuxIndexAs.
 func (m *MapOperations) CreateSidFunctionWithAuxIndex(triggerPrefix string, entry *SidFunctionEntry, expectedAuxOwner string, entryOwner OwnerTag) error {
+	return m.createSidFunctionWithAuxIndex(triggerPrefix, entry, expectedAuxOwner, entryOwner, sidhold.Anonymous)
+}
+
+// CreateSidFunctionWithAuxIndexAs is CreateSidFunctionWithAuxIndex for an
+// install made for id (see CreateSidFunctionAs). An empty id is rejected
+// (ErrNoSIDIdentity).
+func (m *MapOperations) CreateSidFunctionWithAuxIndexAs(triggerPrefix string, entry *SidFunctionEntry, expectedAuxOwner string, entryOwner OwnerTag, id sidhold.Identity) error {
+	if id == sidhold.Anonymous {
+		return ErrNoSIDIdentity
+	}
+	return m.createSidFunctionWithAuxIndex(triggerPrefix, entry, expectedAuxOwner, entryOwner, id)
+}
+
+func (m *MapOperations) createSidFunctionWithAuxIndex(triggerPrefix string, entry *SidFunctionEntry, expectedAuxOwner string, entryOwner OwnerTag, id sidhold.Identity) error {
 	if entry.AuxIndex == 0 {
 		return fmt.Errorf("aux_index must be non-zero")
 	}
@@ -1440,22 +1499,18 @@ func (m *MapOperations) CreateSidFunctionWithAuxIndex(triggerPrefix string, entr
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 
-	alreadyOwned, err := checkEntryOwner(m.sidFunctionOwners, key, entryOwner)
-	if err != nil {
-		return err
-	}
 	// Binding a plugin aux over an entry that carried a builtin one leaves
 	// that builtin index unreferenced, same as any other upsert.
-	supersededAux, err := m.exactSidFunctionAuxIndex(key)
+	plan, err := m.planSidInstall(key, entryOwner, id)
 	if err != nil {
 		return err
 	}
 	if err := m.auxAlloc.WithOwnerLocked(uint32(entry.AuxIndex), expectedAuxOwner, func() error {
-		return putMainAndOwner(m.objs.SidFunctionMap, m.sidFunctionOwners, key, entry, entryOwner, alreadyOwned, "SID function", nil)
+		return m.writeSidInstall(plan, entry)
 	}); err != nil {
 		return err
 	}
-	m.releaseSupersededBuiltinAux(supersededAux, entry.AuxIndex)
+	m.releaseSupersededBuiltinAux(plan.superseded, entry.AuxIndex)
 	return nil
 }
 
@@ -1534,6 +1589,17 @@ func (m *MapOperations) FreePluginAux(idx uint32, owner string) error {
 // requester owns it. Cross-owner deletes return ErrEntryOwnerMismatch.
 // Use ForceDeleteSidFunction for migration / force-override paths.
 func (m *MapOperations) DeleteSidFunction(triggerPrefix string, requester OwnerTag) error {
+	_, err := m.deleteSidFunctionInternal(triggerPrefix, requester, false)
+	return err
+}
+
+// RemoveSidFunction is DeleteSidFunction that also reports whether this
+// call removed a SID: false when the key was absent or already held, true
+// once the entry is gone even if a later step returns an error. A
+// caller that acts on what it read before the call (a flush's count, a
+// proxy SID's return circuit) acts only on true, since another writer may
+// have removed the SID in between.
+func (m *MapOperations) RemoveSidFunction(triggerPrefix string, requester OwnerTag) (bool, error) {
 	return m.deleteSidFunctionInternal(triggerPrefix, requester, false)
 }
 
@@ -1541,29 +1607,40 @@ func (m *MapOperations) DeleteSidFunction(triggerPrefix string, requester OwnerT
 // recorded owner. Reserved for operator escape hatches and the implicit
 // scope=all flush path; everyday RPC/BGP paths should use DeleteSidFunction.
 func (m *MapOperations) ForceDeleteSidFunction(triggerPrefix string) error {
-	return m.deleteSidFunctionInternal(triggerPrefix, "", true)
+	_, err := m.deleteSidFunctionInternal(triggerPrefix, "", true)
+	return err
 }
 
-func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requester OwnerTag, force bool) error {
+func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requester OwnerTag, force bool) (bool, error) {
 	key, err := buildLpmKeyV6(triggerPrefix)
 	if err != nil {
-		return fmt.Errorf("failed to build LPM key: %w", err)
+		return false, fmt.Errorf("failed to build LPM key: %w", err)
 	}
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 	if !force {
 		if _, err := checkEntryOwner(m.sidFunctionOwners, key, requester); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	// A retry can find an absent entry with a remaining owner row. An LPM
 	// lookup alone would then return a covering SID and revoke its grant
 	// before the delete discovers the miss. Resolve the exact prefix first.
-	auxIndex, err := m.exactSidFunctionAuxIndex(key)
+	cur, exists, err := m.exactSidFunctionEntry(key)
 	if err != nil {
-		return err
+		return false, err
 	}
+	if exists && cur == heldSidEntry {
+		return false, nil
+	}
+	if exists && m.sidHoldTime > 0 && m.sidIdents != nil {
+		if err := m.holdSidLocked(key, cur); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	auxIndex := cur.AuxIndex
 
 	// Withdraw any decap-VRF grant keyed by this aux index first, while the SID
 	// entry and its owner are still present. The grant is keyed by aux index,
@@ -1580,35 +1657,63 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	// be false on every retry.
 	if auxIndex != 0 {
 		if err := m.DeleteEndtVRFGrant(uint32(auxIndex)); err != nil {
-			return fmt.Errorf("withdraw decap-VRF grant for aux %d: %w", auxIndex, err)
+			return false, fmt.Errorf("withdraw decap-VRF grant for aux %d: %w", auxIndex, err)
 		}
 	}
 
 	existed, err := deleteMapKeyExisted(m.objs.SidFunctionMap, key)
 	if err != nil {
-		return fmt.Errorf("failed to delete SID function entry: %w", err)
+		return false, fmt.Errorf("failed to delete SID function entry: %w", err)
 	}
 
 	// Plugin-owned aux is NOT freed here — the plugin path (PluginAuxFree
 	// RPC) owns that lifecycle, so SID delete just unbinds the reference.
 	// Builtin aux is freed in lockstep with the zero-write so a racing
 	// PluginAuxFree → PluginAuxAlloc cannot reassign idx between the
-	// owner check and the map op.
+	// owner check and the map op. Under the SID lock, the delete that just
+	// succeeded is the read of the entry H15 asks for: the key no longer
+	// refers to idx.
 	if existed && auxIndex != 0 {
-		idx := uint32(auxIndex)
-		_ = m.auxAlloc.WithOwnerLocked(idx, AuxOwnerBuiltin, func() error {
-			var zero SidAuxEntry
-			_ = m.objs.SidAuxMap.Put(idx, &zero)
-			m.auxAlloc.freeOwnerLocked(idx)
-			return nil
-		})
+		m.freeBuiltinAux(uint32(auxIndex))
 	}
 	// Cleanup follows the successful main-map deletion even if removing its
 	// owner row fails. A retry can no longer recover the removed aux index.
-	if err := m.sidFunctionOwners.Delete(key); err != nil {
-		return fmt.Errorf("failed to delete SID function owner: %w", err)
+	if err := m.deleteSidOwnerRow(key); err != nil {
+		// The SID is gone all the same: report it removed, so the caller
+		// still unbinds what it read for it.
+		return existed, fmt.Errorf("failed to delete SID function owner: %w", err)
 	}
-	return nil
+	// The SID is gone: a row left behind means nothing (deleted at start,
+	// or before the next create at this key).
+	if err := m.deleteSidIdentRow(key); err != nil {
+		m.sidLog().Warn("SID identity row left after a removal", zap.String("prefix", triggerPrefix), zap.Error(err))
+	}
+	return existed, nil
+}
+
+// deleteSidOwnerRow deletes the owner row of a removed SID
+// (ownerDeleteFault lets tests fail it).
+func (m *MapOperations) deleteSidOwnerRow(key *LpmKeyV6) error {
+	if m.ownerDeleteFault != nil {
+		if err := m.ownerDeleteFault(); err != nil {
+			return err
+		}
+	}
+	return m.sidFunctionOwners.Delete(key)
+}
+
+// FailSidOwnerDeleteForTest makes the owner-row delete of the next SID
+// removals fail with err (nil restores it). Only tests call it: it lets a
+// test outside this package reach the state where the entry is gone and
+// the owner row is not.
+func (m *MapOperations) FailSidOwnerDeleteForTest(err error) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	if err == nil {
+		m.ownerDeleteFault = nil
+		return
+	}
+	m.ownerDeleteFault = func() error { return err }
 }
 
 // GetSidFunction retrieves a SID function entry from the map
@@ -1621,6 +1726,11 @@ func (m *MapOperations) GetSidFunction(triggerPrefix string) (*SidFunctionEntry,
 	var entry SidFunctionEntry
 	if err := m.objs.SidFunctionMap.Lookup(key, &entry); err != nil {
 		return nil, fmt.Errorf("failed to lookup SID function entry: %w", err)
+	}
+	if entry == heldSidEntry {
+		// R18: the longest match is a held address. Its packets are dropped
+		// even where a shorter SID covers it, so no SID serves the prefix.
+		return nil, fmt.Errorf("lookup SID function entry: %s is a held address: %w", triggerPrefix, ebpf.ErrKeyNotExist)
 	}
 	return &entry, nil
 }
@@ -1702,6 +1812,9 @@ func (m *MapOperations) ListSidFunctions() (map[string]*SidFunctionEntry, error)
 	iter := m.objs.SidFunctionMap.Iterate()
 
 	for iter.Next(&key, &entry) {
+		if entry == heldSidEntry {
+			continue // R18: a held address is not a SID (ListSidHolds shows it)
+		}
 		prefix := lpmKeyV6ToString(&key)
 		entryCopy := entry
 		result[prefix] = &entryCopy
@@ -1715,7 +1828,7 @@ func (m *MapOperations) ListSidFunctions() (map[string]*SidFunctionEntry, error)
 
 // ===== Stats Map Operations =====
 
-const StatsMax = 19
+const StatsMax = 29
 
 var StatsCounterName = [StatsMax]string{
 	"RX_PACKETS", "PASS", "DROP", "REDIRECT", "ABORTED",
@@ -1724,6 +1837,9 @@ var StatsCounterName = [StatsMax]string{
 	"BUM_EGRESS_TX", "BUM_EGRESS_DROP", "BUM_UPLINK_MISMATCH",
 	"BUM_PLAN_STALE", "BUM_PLAN_SURPLUS", "BUM_SHARED_BUFFER",
 	"BUM_EGRESS_NO_NEIGH", "BUM_XDP_META_FAIL",
+	"DECAP_REDIRECT", "DECAP_FIB_DROP", "DECAP_KERNEL", "DECAP_NOT_HANDED",
+	"DECAP_META_FAIL", "DECAP_TC_NEIGH",
+	"ADJ_HANDED", "ADJ_DROP", "ADJ_META_FAIL", "ADJ_TC_NEIGH",
 }
 
 type AggregatedStats struct {
@@ -2045,7 +2161,8 @@ func (m *MapOperations) DeleteMupUplinkV6(instance uint32, endpoint string, teid
 // SetIngressVrf replaces the {ifindex, vlan} -> vrf_id mapping
 // (ingress_vrf_map) with the given one, all-or-nothing: the live mapping is
 // snapshotted first and any partial progress is rolled back on a write/delete
-// error, so a failure leaves the old classification fully in place.
+// error, so a failure leaves the old classification fully in place. A change
+// rebuilds the BUM devmaps: an AC's VRF decides its copies' outer lookup.
 func (m *MapOperations) SetIngressVrf(mapping map[IngressACKey]uint32) error {
 	old := make(map[IngressACKey]uint32)
 	var key IngressACKey
@@ -2093,14 +2210,20 @@ func (m *MapOperations) SetIngressVrf(mapping map[IngressACKey]uint32) error {
 		}
 		touched = append(touched, k)
 	}
+	if len(touched) > 0 {
+		m.resyncBumAll()
+	}
 	return nil
 }
 
 // SetIngressPolicy writes the global ingress policy (index 0). enabled gates
 // the data-plane front-door lookup; defaultDeny drops (or passes, per
 // denyAction) an unmapped AC instead of falling into the global VRF (vrf 0).
+// A change rebuilds the BUM devmaps, as SetIngressVrf does.
 func (m *MapOperations) SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8) error {
 	var key uint32
+	var prev IngressPolicy
+	_ = m.objs.IngressPolicyMap.Lookup(&key, &prev)
 	pol := IngressPolicy{DenyAction: denyAction}
 	if enabled {
 		pol.Enabled = 1
@@ -2110,6 +2233,9 @@ func (m *MapOperations) SetIngressPolicy(enabled, defaultDeny bool, denyAction u
 	}
 	if err := m.objs.IngressPolicyMap.Put(&key, &pol); err != nil {
 		return fmt.Errorf("failed to put ingress policy: %w", err)
+	}
+	if pol != prev {
+		m.resyncBumAll()
 	}
 	return nil
 }
@@ -2807,6 +2933,23 @@ func (m *MapOperations) deriveBdLocalEsi(bd uint16) error {
 		return fmt.Errorf("failed to put bd_local_esi entry: %w", err)
 	}
 	return nil
+}
+
+// HasHeadendL2 reports whether headend_l2_map holds any entry for ifindex,
+// stopping at the first match.
+func (m *MapOperations) HasHeadendL2(ifindex uint32) (bool, error) {
+	var key HeadendL2Key
+	var val HeadendEntry
+	iter := m.objs.HeadendL2Map.Iterate()
+	for iter.Next(&key, &val) {
+		if key.Ifindex == ifindex {
+			return true, nil
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return false, fmt.Errorf("iterate headend_l2_map: %w", err)
+	}
+	return false, nil
 }
 
 // DeleteHeadendL2Where removes every headend_l2 entry whose interface match

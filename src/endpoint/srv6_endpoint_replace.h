@@ -183,6 +183,8 @@ static __always_inline int replace_local_redispatch(
         bpf_map_lookup_elem(&sid_function_map, &key);
     if (!next)
         return 0;
+    if (sid_entry_is_held(next))
+        return -1; // a held SID address: drop
     __u8 dispatch = srh_present ? DISPATCH_LOCALSID : DISPATCH_NOSRH;
     __u8 inner = srh_present ? 0 : ip6h->nexthdr;
     if (tailcall_ctx_write_sid(next, l3_offset, dispatch,

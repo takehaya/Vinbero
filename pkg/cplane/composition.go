@@ -413,6 +413,7 @@ func (p *PluginOps) applyComposition(txn *applyTxn) error {
 		if err = p.advertise.WithdrawOwner(context.Background(), p.owner); err != nil {
 			return err
 		}
+		p.advertisedIndependently = false
 	}
 	if p.services == nil && (len(d.uplinks) > 0 || len(d.peers) > 0) {
 		return fmt.Errorf("service output unavailable")
@@ -652,11 +653,14 @@ func (p *PluginOps) OutputState() (uint64, uint64, string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	failure := p.outputFailure
-	if p.groupFailure != "" {
+	for _, part := range []string{p.groupFailure, p.groupStateLocked()} {
+		if part == "" {
+			continue
+		}
 		if failure != "" {
 			failure += "; "
 		}
-		failure += "groups: " + p.groupFailure
+		failure += "groups: " + part
 	}
 	return p.desiredRevision, p.appliedRevision, failure
 }
@@ -666,9 +670,9 @@ func (p *PluginOps) OutputState() (uint64, uint64, string) {
 func (p *PluginOps) reconcileComposition(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
 	p.mu.Lock()
-	retired := p.retired
+	follows := p.bindingsFollowedLocked()
 	p.mu.Unlock()
-	if retired {
+	if !follows {
 		p.applyMu.Unlock()
 		return 0, nil
 	}
@@ -694,6 +698,7 @@ func (p *PluginOps) reconcileComposition(ctx context.Context) (int, error) {
 			p.applyMu.Unlock()
 			return 0, err
 		}
+		p.advertisedIndependently = false
 	}
 	p.applyMu.Unlock()
 	if txn == nil || !ready {

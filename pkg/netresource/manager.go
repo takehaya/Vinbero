@@ -40,8 +40,21 @@ type ResourceManager struct {
 	closeGuard TableCloseGuard
 	// configDevices are the config's VRF devices (SetConfigVrfDevices).
 	configDevices []ConfigVrfDevice
+	// memberByName looks up the port RemoveBridgeMember releases; nil is
+	// netlink.LinkByName. Tests use it to remove the port right after the
+	// lookup.
+	memberByName func(name string) (netlink.Link, error)
 	// heldMu guards running, wantOpen, heldOpen and openFailed.
 	heldMu sync.Mutex
+
+	// l3mdevWarned are the warnings KeepL3mdevRule gave (an opted-out VRF,
+	// a rule before the l3mdev rule), so each is given once.
+	l3mdevMu     sync.Mutex
+	l3mdevWarned map[string]bool
+	// ruleCacheMu guards ruleCache independently of l3mdevMu so warning
+	// deduplication never nests inside rule-cache operations.
+	ruleCacheMu sync.Mutex
+	ruleCache   *l3mdevRuleCache
 	// running is set by FinishBoot: from then on a close the guard objects
 	// to is refused instead of the table being held open.
 	running bool
@@ -138,13 +151,16 @@ func (m *ResourceManager) Reconcile() error {
 			}
 		}
 		m.openHeldTablesLocked()
+		// The l3mdev rule is not added here (false below): the config, read
+		// after this, may have changed the VRF's enable_l3mdev_rule. The
+		// VRF reconcile adds it once the setting is known (KeepL3mdevRule).
 		for i := range m.state.VRFs {
 			v := &m.state.VRFs[i]
 			link, err := netlink.LinkByName(v.Name)
 			if err != nil {
 				m.logger.Info("Reconcile: recreating VRF",
 					zap.String("name", v.Name), zap.Uint32("table_id", v.TableID))
-				ifindex, added, err := m.createVrfNetlink(m.state.VRFs, v.Name, v.TableID, v.Members, v.EnableL3mdevRule, v.OptedOut())
+				ifindex, added, err := m.createVrfNetlink(m.state.VRFs, v.Name, v.TableID, v.Members, false, v.OptedOut())
 				if err != nil {
 					return fix("vrf "+v.Name, err)
 				}
@@ -152,7 +168,7 @@ func (m *ResourceManager) Reconcile() error {
 				v.addUnreachableFamilies(added)
 				continue
 			}
-			ifindex, added, err := m.adoptVrfDevice(m.state.VRFs, link, v.Name, v.TableID, v.Members, v.EnableL3mdevRule, v.OptedOut())
+			ifindex, added, err := m.adoptVrfDevice(m.state.VRFs, link, v.Name, v.TableID, v.Members, false, v.OptedOut())
 			if err != nil {
 				return fix("vrf "+v.Name, err)
 			}

@@ -24,7 +24,7 @@ func customInputPolicy(maxBatch, maxPaths uint32) *v1.CplaneInputPolicy {
 
 // customInputRoute is a VPNv4 route as the host receives it, with the packet
 // model an input policy reads its route targets from.
-func customInputRoute(t *testing.T, prefix, sid, rt string, withdraw bool) bgp.RouteEvent {
+func customInputRoute(t testing.TB, prefix, sid, rt string, withdraw bool) bgp.RouteEvent {
 	t.Helper()
 	rd := gp.NewRouteDistinguisherTwoOctetAS(65000, 1)
 	nlri, err := gp.NewLabeledVPNIPAddrPrefix(netip.MustParsePrefix(prefix), *gp.NewMPLSLabelStack(0), rd)
@@ -56,7 +56,7 @@ func customInputManager(t *testing.T, backend string, policy *v1.CplaneInputPoli
 	return m, src, ops
 }
 
-func customInputManagerWith(t *testing.T, backend string, policy *v1.CplaneInputPolicy, config string) (*Manager, *fakeSource, *fakeHeadendOps, *fakeSIDOps) {
+func customInputManagerWith(t testing.TB, backend string, policy *v1.CplaneInputPolicy, config string) (*Manager, *fakeSource, *fakeHeadendOps, *fakeSIDOps) {
 	t.Helper()
 	reg := Registration{Name: "custom-behavior", Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(), Input: policy, Config: []byte(config)}
 	if backend == BackendNative {

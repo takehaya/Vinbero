@@ -106,6 +106,9 @@ func (f fakeNet) CreateVeth(ns, podIf, hostIf, tmpIf string, mtu int) (Veth, err
 	})
 	return Veth{HostMAC: hostMAC, PodMAC: podMAC}, nil
 }
+func (f fakeNet) DisablePodTxChecksum(ns, podIf string) error {
+	return f.r.do("pod-txcsum-off %s %s", ns, podIf)
+}
 func (f fakeNet) ConfigurePod(p PodConfig) error {
 	return f.r.do("pod %s %s routes=%v gw=%s", p.IfName, p.Address, p.Routes, p.GwMAC)
 }
@@ -134,7 +137,9 @@ func (f fakeNet) HostLinks() (map[string]struct{}, error) {
 	})
 	return out, nil
 }
-func (f fakeNet) CheckPod(p PodConfig) error   { return f.r.do("check-pod %s %s", p.IfName, p.Address) }
+func (f fakeNet) CheckPod(p PodConfig) error {
+	return f.r.do("check-pod %s %s txcsum-off=%v", p.IfName, p.Address, p.TxChecksumOff)
+}
 func (f fakeNet) CheckHost(h HostConfig) error { return f.r.do("check-host %s %s", h.Veth, h.PodIP) }
 
 func (f fakeNet) LinkUp(ifname string) error { return f.r.do("link-up %s", ifname) }
@@ -150,7 +155,7 @@ func (f fakeNet) DelStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	return f.r.do("fdb-del %s %s", hostIf, mac)
 }
 func (f fakeNet) CheckPodL2(p PodL2Config) error {
-	return f.r.do("check-pod-l2 %s %s", p.IfName, p.Address)
+	return f.r.do("check-pod-l2 %s %s txcsum-off=%v", p.IfName, p.Address, p.TxChecksumOff)
 }
 func (f fakeNet) CheckL2Host(hostIf, bridge string) error {
 	return f.r.do("check-l2host %s %s", hostIf, bridge)
@@ -329,6 +334,7 @@ func TestAddWiresInOrder(t *testing.T) {
 	want := []string{
 		"ipam-add host-local",
 		"veth /var/run/netns/c1 net1 " + host + " mtu=1436",
+		"pod-txcsum-off /var/run/netns/c1 net1",
 		"pod net1 10.100.1.5 routes=[10.100.0.0/16] gw=02:00:00:00:00:01",
 		"rpc vrf-create tenant-a 100",
 		"rpc vrf-bgp-bind tenant-a 65000:100 LOC1",
@@ -727,4 +733,46 @@ func routeTo(dst net.IPNet) *types.Route { return &types.Route{Dst: dst} }
 
 func bindingProto(rd, locator, redistribute string) *v1.VrfBgpBinding {
 	return &v1.VrfBgpBinding{VrfName: "v", Rd: rd, DefaultLocator: locator, Redistribute: []string{redistribute}}
+}
+
+// ADD turns TX checksum offload off on the pod end unless the network keeps
+// it, in both modes, and CHECK asks for the same state.
+func TestTxChecksumOffload(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		args  func(extra string) *skel.CmdArgs
+		check string
+	}{
+		{"l3", func(extra string) *skel.CmdArgs { return testArgs("c1", "tenant-a", 100, extra) }, "check-pod net1 10.100.1.5"},
+		{"l2", func(extra string) *skel.CmdArgs { return testArgsL2("c1", extra) }, "check-pod-l2 net1 10.200.1.5/24"},
+	} {
+		for _, keep := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/keep=%v", tc.name, keep), func(t *testing.T) {
+				ip := "10.100.1.5/24"
+				if tc.name == "l2" {
+					ip = "10.200.1.5/24"
+				}
+				p, r, _ := newTestPlugin(t, ip)
+				extra := ""
+				if keep {
+					extra = `,"txChecksumOffload":true`
+				}
+				args := tc.args(extra)
+				if _, err := p.Add(args); err != nil {
+					t.Fatal(err)
+				}
+				if err := p.Check(args); err != nil {
+					t.Fatal(err)
+				}
+				off := slices.Contains(r.calls, "pod-txcsum-off /var/run/netns/c1 net1")
+				if off == keep {
+					t.Errorf("txChecksumOffload=%v: offload turned off = %v: %v", keep, off, r.calls)
+				}
+				wantCheck := fmt.Sprintf("%s txcsum-off=%v", tc.check, !keep)
+				if !slices.Contains(r.calls, wantCheck) {
+					t.Errorf("CHECK did not ask for %q: %v", wantCheck, r.calls)
+				}
+			})
+		}
+	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/evpn"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -197,6 +198,7 @@ func (e *EVPNExporter) disableESLocked(esi [bpf.ESILen]byte) {
 func bdAdvertiseUnchanged(st *bdState, b vrfbgp.Binding, bridgeIfindex uint32) bool {
 	return st.bridgeIfindex == bridgeIfindex &&
 		st.binding.RD == b.RD &&
+		st.binding.VRFID == b.VRFID && // the SIDs name the VRF object
 		st.binding.DefaultLocator == b.DefaultLocator &&
 		st.binding.MaxPrefixes == b.MaxPrefixes &&
 		sameStringSet(st.binding.ExportRTsForFamily(bgp.FamilyEVPN), b.ExportRTsForFamily(bgp.FamilyEVPN))
@@ -266,11 +268,12 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 	// Replace any existing enablement so a re-enable updates cleanly.
 	e.disableBDLocked(bdID)
 
-	dt2uSID, err := e.installL2SID(b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2U)
+	ref := bindingVRF(b)
+	dt2uSID, err := e.installL2SID(ref, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2U)
 	if err != nil {
 		return fmt.Errorf("vrf %q: install End.DT2U SID: %w", b.VRFName, err)
 	}
-	dt2mSID, err := e.installL2SID(b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2M)
+	dt2mSID, err := e.installL2SID(ref, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2M)
 	if err != nil {
 		// Roll the DT2U SID back so a half-enabled BD leaves no orphan. If the
 		// rollback delete itself fails, surface it: the DT2U SID is then stranded
@@ -448,16 +451,17 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 
 // installL2SID mints a function from locatorName and installs an L2 bridge-domain
 // endpoint SID for the given action (End.DT2U for RT2, End.DT2M for RT3) into
-// sid_function_map, owned by Vinbero. On failure the function is returned to the
-// pool. The caller holds e.mu.
-func (e *EVPNExporter) installL2SID(locatorName string, bdID uint16, bridgeIfindex uint32, action uint8) (netip.Addr, error) {
-	sid, _, err := e.locators.AllocateSID(locatorName, nil)
+// sid_function_map, owned by Vinbero and installed for the bridge domain of
+// the VRF object ref. On failure the function is returned to the pool. The caller holds e.mu.
+func (e *EVPNExporter) installL2SID(ref sidhold.VRFRef, locatorName string, bdID uint16, bridgeIfindex uint32, action uint8) (netip.Addr, error) {
+	id := sidhold.EVPN(ref, bdID, action)
+	sid, _, err := e.locators.AllocateUsableSID(locatorName, nil, usableFor(e.sidOps, bpf.OwnerBuiltin, id))
 	if err != nil {
 		return netip.Addr{}, err
 	}
 	entry := &bpf.SidFunctionEntry{Action: action}
 	aux := bpf.NewSidAuxL2(bdID, bridgeIfindex)
-	if err := e.sidOps.CreateSidFunction(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin); err != nil {
+	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, id); err != nil {
 		e.locators.ReleaseSID(sid)
 		return netip.Addr{}, err
 	}
@@ -471,10 +475,15 @@ func (e *EVPNExporter) installL2SID(locatorName string, bdID uint16, bridgeIfind
 // later AllocateSID hand out the same SID, whose CreateSidFunction would then hit
 // an owner conflict on the stuck entry. Leaking the SID is the safer outcome.
 func (e *EVPNExporter) removeL2SID(sid netip.Addr) error {
-	if err := e.sidOps.DeleteSidFunction(sid.String()+"/128", bpf.OwnerBuiltin); err != nil {
-		e.logger.Warn("delete L2 endpoint SID; keeping it allocated to avoid reuse",
+	prefix := sid.String() + "/128"
+	if err := e.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
+		if !removedDespiteError(e.sidOps, sid) {
+			e.logger.Warn("delete L2 endpoint SID; keeping it allocated to avoid reuse",
+				zap.String("sid", sid.String()), zap.Error(err))
+			return err
+		}
+		e.logger.Warn("delete L2 endpoint SID failed after the entry was removed; releasing its function",
 			zap.String("sid", sid.String()), zap.Error(err))
-		return err
 	}
 	e.locators.ReleaseSID(sid)
 	return nil

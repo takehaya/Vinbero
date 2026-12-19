@@ -393,10 +393,26 @@ Phase 2 で `aux_owner_map` (BPF ARRAY map) を `sid_aux_map` と同じ keyspace
 
 起動時のフロー:
 
-1. `aux_owner_map` が空でなければそれを iterate して owner を再構築 (Phase 2 path)。**独立 PluginAux も復元される**ため、SID に bind されていない索引も daemon 再起動を跨いで生存します。
-2. 空のときは fallback として `sid_function_map` を iterate して owner を再構築 (Phase 1d 互換)。再構築後 `aux_owner_map` に書き戻し、次回起動以降は Phase 2 path を取ります (legacy → v1 forward migration)。
+1. `aux_owner_map` を iterate して owner を再構築します。**独立 PluginAux も復元される**ため、SID に bind されていない索引も daemon 再起動を跨いで生存します。
+2. builtin の action (`EndpointPluginBase` 未満) を持つ `sid_function_map` の entry が参照する aux index に、`builtin` の owner タグが付いているかを確かめます。付いていない index が 1 つでもあれば起動を拒否します。
 
-pin 無効時は `aux_owner_map` も in-memory なので、allocator は fresh start します。
+builtin の action を持つ entry の aux は必ず vinberod が割り当て、割り当てる前に `aux_owner_map` に owner タグを書きます。タグが無いのは `aux_owner_map` からタグが失われたときだけです。
+
+plugin の範囲の action を持つ entry は確かめません。action からは aux の owner が分からないためです。control-plane plugin の local SID は plugin の slot を action に持ちますが、その aux は vinberod が割り当てます。一方、`vbctl plugin aux free` や、`PluginUnregister` の後の `vbctl plugin aux purge` で plugin の aux を解放した後も、その aux を参照する SID は残ります。plugin の aux を解放した後のこの状態では、動作中の daemon でもその index は空きなので、再起動後も空きのまま起動します。
+
+以前は `aux_owner_map` が空のとき、action が plugin の範囲なら plugin の owner と推して再構築していました。これでは control-plane plugin の local SID の aux に plugin の owner タグが付き、`vbctl plugin aux free` や `vbctl plugin aux purge` がその SID の aux を 0 で上書きして index を解放します。また、`RecoverAuxIndices` が失敗しても空の allocator で起動していたので、entry が参照している index を別の SID に払い出すことがありました。いまは owner を推さず、`aux_owner_map` を読めないときも起動を止めます。
+
+拒否したときのエラーは次のとおりです。
+
+```
+initialize vinbero: pinned maps in /sys/fs/bpf/vinbero are not usable by this build: stop vinberod, remove the pin directory and apply the configuration again: aux_owner_map lacks the builtin owner tag of aux indices that SID entries refer to (3 entries)
+```
+
+対処は [pin の互換条件](#pin-の互換条件) と同じで、daemon を止めて pin dir を削除し、起動してから設定を適用し直します。
+
+この拒否に当たるのは、`aux_owner_map` の pin だけを手で消したときか、owner タグが読めなくなったときです。`aux_owner_map` を持たない版の pin dir は headend map の key の大きさが違うので、この確認より前に [pin の互換条件](#pin-の互換条件) で拒否されます。
+
+pin 無効時は map が毎回空から始まるので、owner も aux を参照する entry も無い状態で起動します。
 
 owner タグ format は `pkg/bpf/maps.go::AuxOwnerVersion` で版数管理しており、`ParseAuxOwnerTag` は legacy の unversioned format (`plugin:endpoint:32` / `builtin`) と v1 の versioned format (`plugin:v1:endpoint:32` / `builtin:v1`) の両方を受理します。
 
@@ -426,8 +442,10 @@ XDP と TC (TCX) の program は bpf_link で attach します。
   - tail call の table (`PROG_ARRAY`) も、load ごとに `links/progs/<XDP の entry program の id>/` に pin します。kernel は `PROG_ARRAY` の最後の user reference が閉じると中身を空にするので、pin しないと、process が終わった時点で attach したままの program の tail call がすべて失敗します。xdp モードの BUM では、同じ場所に `bum_flood_map` も pin します (`pin_maps` だけでも pin します。[bum_mode.md](bum_mode.md#要件と制約))
   - 次の daemon は attach の段で、interface の ifindex と XDP の mode が同じ pin を引き継ぎます。program はまだ前回のものです。ifindex が違う pin (interface を作り直した) と mode の違う pin は外してから attach し直すので、その device だけ短く止まります
   - その device の pin が読めない (load できない) と、その device の attach は失敗します。新しい TCX の link を足すと前回の program と 2 つ並んで動き、XDP は前回の link の下に attach できないためです。引き継いだ XDP の link は前回のまま pin して残すので、前回の program が転送を続けます。pin を消すと attach し直せます
-  - XDP と TCX の link は、2 つとも pin するか、どちらも pin しないかのどちらかです。片方の pin に失敗した device はもう片方の pin も外し、daemon の停止で 2 つとも外れます
-  - 起動の最後 (BGP の runtime、plugin、exporter の起動の後、RPC server の起動の前) に、引き継いだ link の program を自分の program に差し替えます (`bpf_link_update`)。差し替えは atomic で、program の無い瞬間はありません。この時点で、自分の program が読む pin しない map (`ingress_vrf_map`、policy、ES など) は書き終わっています。prober の `ecmp_live_map` だけは、prober が起動したばかりで空なので、prober の判定がそろうまで (既定で interval × multiplier、300 ms) すべての path を生きているとみなします。差し替えに失敗した link は外して attach し直します
+  - attach を終えた device の XDP と TCX の link は、2 つとも pin するか、どちらも pin しないかのどちらかです。片方の pin に失敗した device はもう片方の pin も外し、daemon の停止で 2 つとも外れます
+  - attach と pin は TCX、XDP の順で、新しい XDP の link は TCX の link を pin できたときだけ pin します。2 つの pin の間で daemon が止まると、TCX の link だけが pin されて残ります。その interface では次の起動まで XDP が動かず、パケットは kernel が転送します。次の daemon はその TCX の link を引き継ぎ、XDP の link をすぐに attach して pin します
+  - 引き継いだ TCX の link の隣に新しい XDP の link を attach するとき (上の場合と、XDP の mode を変えた場合) は、先に TCX の link の program を自分の program に差し替えます。差し替えに失敗した TCX の link は外して attach し直します
+  - 起動の最後 (BGP の runtime、plugin、exporter の起動の後、RPC server の起動の前) に、引き継いだ link の program を自分の program に差し替えます (`bpf_link_update`)。差し替えは atomic で、program の無い瞬間はありません。この時点で、自分の program が読む pin しない map (`ingress_vrf_map`、policy、ES など) は書き終わっています。prober の `ecmp_live_map` だけは、prober が起動したばかりで空なので、prober の判定がそろうまで (既定で interval × multiplier、300 ms) すべての path を生きているとみなします。差し替えは TC、XDP の順です。今回の XDP の program が metadata で渡すパケットを、前回の TC の program が読めない場合があるためです。差し替えに失敗した link は外して attach し直します
   - state の device を attach し直した後、どの device にも引き継がれなかった pin は外します。config から外した device、state から外れた device、attach し直せなかった device (一時的な失敗も含みます。前回の program に古い map のまま転送を続けさせないためです) の pin です。`DeviceDetach` と interface の消滅でも pin を外します
   - pin した tail call の table のうち、pin した XDP の link がどれも使っていない load の分 (pin した後で起動に失敗した load の分) は、次の起動が外します
   - 差し替えの後、前の世代の pin を外します。`bum_flood_map` は外す前に空にして、flood devmap と egress program の参照の輪を切ります。`graceful_restart` を無効にした起動は、link とあわせて外します
@@ -489,6 +507,7 @@ downgrade (flag の無い build に戻す) では、古い build がこの flag 
 - **停止**: auto-advertise の経路を withdraw せず、End.DT4 / DT6 の SID も消しません。BGP の kernel の経路 (`ipv6_unicast`) も消しません。session は NOTIFICATION を送らずに閉じるので、相手は経路を stale として保ちます。crash (SIGKILL) でも TCP が閉じるだけなので、相手は同じように保ちます。
 - **起動**: 前回の BGP applier が書いた VPN の trigger と ECMP group、BGP の kernel の経路を消さずに残し、「前回の状態」として覚えます。auto-advertise は、前回の End.DT4 / DT6 の SID のうち、記録の VRF の名前、device、behavior が同じものを引き継ぎます ([auto-advertise の service SID](#auto-advertise-の-service-sid))。新しく割り当てると、相手の stale の経路が指す SID が別の VRF に decap されうるためです。前回の SID の function は、locator の登録の直後に予約するので、plugin などに割り当てられることはありません。locator が無くなった SID は予約できず、引き継ぎもしませんが、掃除で消します。起動が途中で失敗したときは、withdraw も SID の削除もしません (次の起動が引き継ぐか消します)。
 - **前回の状態の掃除**: config の全 neighbor から、`vpnv4` / `vpnv6` / `ipv6_unicast` のうちその neighbor に設定した family の End-of-RIB が届くか、起動が終わってから (neighbor を足し、auto-advertise が SID を引き継いだ後から) `restart_time_sec` が過ぎると、前回の状態のうち、この起動で経路を受け直さなかったものを消します。trigger を先に、ECMP group を後に消し、どの VRF も引き継がなかった SID も消します (`auto_advertise` を無効にして再起動した場合も同じです)。この起動で withdraw が届いたのに消せなかった BGP の kernel の経路も、このとき消します。掃除で消せなかった kernel の経路は、[書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) で消し直します。log に `graceful restart: removed the forwarding state of the earlier run` を 1 行出し、`after` が起動 (BGP の起動) からの時間です。
+- **消せなかった SID**: 掃除で消せなかった前回の SID は、消せるまで残り、前回の device に decap し続けます。その device がもう別の VRF のものでも同じです。掃除の log の `service_sids_pending` がその数です。消し直すたびに `graceful restart: earlier-run SIDs could not be removed; they keep decapsulating until removed, retrying` の warning を出し、`pending` に残りの数、`retry_in` に次に消し直すまでの時間を載せます。消し直しは 1 秒後から間隔を倍にし、1 分ごとまで延ばして続けます。すべて消せると `graceful restart: removed the earlier-run SIDs left by the sweep` を出して終わります。entry が前回のものから替わった SID は、その entry に触れずに消し直しの対象から外します。daemon を止めると消し直しも止まり、残った SID は pin した map に残るので、次の起動が扱います。
 - **前回の状態があったか**: pin dir に前回の map が残っていたときだけ、相手に「転送の状態を保った」と伝えます (Capability の Restart State bit と Forwarding State bit)。host の再起動の後など、pin dir が空のときは伝えません。
 
 作り手ごとに、`graceful_restart` で再起動を越えて残るものは次のとおりです。

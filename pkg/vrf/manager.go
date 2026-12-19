@@ -80,12 +80,27 @@ type AC struct {
 // NoUnreachableDefault leaves the routing table without the unreachable
 // default the mechanics layer otherwise adds, so a miss in the table goes on
 // to the main table.
+//
+// EnableL3mdevRule and L3mdevRuleOptOut are enable_l3mdev_rule set to true
+// and to false. Neither set is the default: Reconcile keeps the l3mdev rule
+// while the VRF has an AC (L3mdevRuleKeeper). True also adds it when the
+// device is made; false opts out, with a warning while the VRF has an AC.
 type Device struct {
 	TableID              uint32
 	Members              []string
 	EnableL3mdevRule     bool
+	L3mdevRuleOptOut     bool
 	NoUnreachableDefault bool
 	Ifindex              uint32
+}
+
+// L3mdevRule is the device's enable_l3mdev_rule: nil when it is not set.
+func (d Device) L3mdevRule() *bool {
+	if !d.EnableL3mdevRule && !d.L3mdevRuleOptOut {
+		return nil
+	}
+	on := d.EnableL3mdevRule
+	return &on
 }
 
 // Bridge is the L2 bridge-domain facet of a VRF: the Linux bridge End.DT2 /
@@ -127,11 +142,15 @@ type VRF struct {
 // Manager owns the VRF objects, the id allocator (monotonic; 0 reserved for the
 // global VRF), the global policy, and the ingress_vrf_map programming.
 type Manager struct {
-	mu     sync.RWMutex
-	byName map[string]*VRF
-	byID   map[uint32]string
-	nextID uint32
-	policy Policy
+	mu           sync.RWMutex
+	l3mdevKeeper L3mdevRuleKeeper
+	// l3mdevMapping is the ingress mapping the last reconcile programmed,
+	// for KeepL3mdevRule between reconciles.
+	l3mdevMapping map[bpf.IngressACKey]uint32
+	byName        map[string]*VRF
+	byID          map[uint32]string
+	nextID        uint32
+	policy        Policy
 	// runtimeACs are the ACs added over the API that have resolved at least
 	// once (MarkRuntimeAC). Unlike config-declared ACs, one whose interface
 	// disappears is skipped by Reconcile, and they are what Save persists.
@@ -144,6 +163,12 @@ type Manager struct {
 	store  StateStore
 	dirty  bool
 	saveMu sync.Mutex
+	// savedNext is the next_vrf_id of the last state known to be on disk
+	// (Restore, a successful save), recordedNext that of the last state
+	// recorded with the store. An id below savedNext is never handed out
+	// again, whatever happens to the daemon (Saved). Guarded by mu.
+	savedNext    uint32
+	recordedNext uint32
 	// unsavedDeletes are the VRFs deleted since the last successful Save, so
 	// a retried delete can tell "already deleted, not yet saved" from an
 	// unknown name. Each is stamped from deleteSeq, so a save clears only
@@ -162,6 +187,13 @@ type Manager struct {
 	// about, so a stale AC is reported once rather than on every reconcile.
 	goneMu  sync.Mutex
 	goneACs map[runtimeACKey]struct{}
+	// resolved is the interface name -> ifindex mapping of the last
+	// reconcile, and confirm the check that lets the next reuse an entry
+	// (CacheResolved; nil asks the resolver every time). Guarded by
+	// resolvedMu.
+	resolvedMu sync.Mutex
+	resolved   map[string]uint32
+	confirm    func(ifindex uint32, name string) bool
 	// tablesOpen: the managed VRF tables have no unreachable default
 	// (SetTablesClosed(false)).
 	tablesOpen bool
@@ -264,13 +296,21 @@ func (v *VRF) clone() VRF {
 // a stable id even before any AC is configured. The returned VRF's ACs are a
 // copy (see clone). It fails only when a new VRF finds no id left.
 func (m *Manager) Ensure(name string) (VRF, error) {
+	v, _, err := m.EnsureNew(name)
+	return v, err
+}
+
+// EnsureNew is Ensure that also reports whether this call created the VRF,
+// so a caller whose change is then refused can drop it (DeleteIfBare).
+func (m *Manager) EnsureNew(name string) (VRF, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	_, had := m.byName[name]
 	v, err := m.ensureLocked(name)
 	if err != nil {
-		return VRF{}, err
+		return VRF{}, false, err
 	}
-	return v.clone(), nil
+	return v.clone(), !had, nil
 }
 
 func (m *Manager) ensureLocked(name string) (*VRF, error) {
@@ -546,6 +586,24 @@ func (m *Manager) Delete(name string) {
 	if !ok {
 		return
 	}
+	m.deleteLocked(name, v)
+}
+
+// DeleteIfBare deletes name only while it is still the object with id and
+// has no AC, device or bridge: what EnsureNew alone made. Another call that
+// gave it one in the meantime keeps it. It reports whether it deleted.
+func (m *Manager) DeleteIfBare(name string, id uint32) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.byName[name]
+	if !ok || name == GlobalVRFName || v.ID != id || len(v.ACs) != 0 || v.Device != nil || v.Bridge != nil {
+		return false
+	}
+	m.deleteLocked(name, v)
+	return true
+}
+
+func (m *Manager) deleteLocked(name string, v *VRF) {
 	delete(m.byName, name)
 	delete(m.byID, v.ID)
 	delete(m.deleting, name)
@@ -632,19 +690,22 @@ func (m *Manager) SaveLater() func() error {
 	// changed, in one recorded before.
 	deleted := maps.Clone(m.unsavedDeletes)
 	if !m.dirty {
+		next := m.recordedNext
 		m.mu.Unlock()
-		return m.afterSave(store.Synced(), deleted)
+		return m.afterSave(store.Synced(), deleted, next)
 	}
 	state := m.stateLocked()
 	m.dirty = false
+	m.recordedNext = state.NextID
 	m.mu.Unlock()
-	return m.afterSave(store.StageVRFState(state), deleted)
+	return m.afterSave(store.StageVRFState(state), deleted, state.NextID)
 }
 
 // afterSave wraps the wait for a recorded state: a failed write leaves the
 // state dirty, so the next save records it again, and a successful one
-// clears the deletes it held (a VRF deleted again since keeps its mark).
-func (m *Manager) afterSave(wait func() error, deleted map[string]uint64) func() error {
+// clears the deletes it held (a VRF deleted again since keeps its mark) and
+// makes the ids below next Saved.
+func (m *Manager) afterSave(wait func() error, deleted map[string]uint64, next uint32) func() error {
 	return func() error {
 		if err := wait(); err != nil {
 			m.mu.Lock()
@@ -653,6 +714,7 @@ func (m *Manager) afterSave(wait func() error, deleted map[string]uint64) func()
 			return fmt.Errorf("save vrf state: %w", err)
 		}
 		m.mu.Lock()
+		m.savedNext = max(m.savedNext, next)
 		for name, seq := range deleted {
 			if m.unsavedDeletes[name] == seq {
 				delete(m.unsavedDeletes, name)
@@ -749,7 +811,19 @@ func (m *Manager) Restore(s State) error {
 		m.restored[p.Name] = struct{}{}
 	}
 	m.nextID = max(s.NextID, 1)
+	m.savedNext = s.NextID
 	return nil
+}
+
+// Saved reports whether id is on disk: the global VRF's id, or an id below
+// the next_vrf_id of the last state written. Such an id is never handed to
+// another VRF, also after a crash; an id allocated since may be, so nothing
+// that outlives the daemon may name it yet. Without a store nothing is on
+// disk.
+func (m *Manager) Saved(id uint32) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return id == GlobalVRFID || (m.store != nil && id < m.savedNext)
 }
 
 // checkSavedACs validates the saved runtime ACs of one VRF and records their
@@ -827,9 +901,11 @@ func (m *Manager) RestoreDone() bool {
 }
 
 // ReleaseRuntimeAC drops the runtime record of ac under whichever VRF holds
-// it, and reports that VRF. The config uses it to take an AC over: from then
-// on the AC is config-declared, so an interface that does not resolve is an
-// error again, and it can move to the VRF the config names.
+// it, and reports that VRF. A record that names a VRF the manager no longer
+// has is dropped too, and reports nothing released: no VRF holds the AC.
+// The config uses it to take an AC over: from then on the AC is
+// config-declared, so an interface that does not resolve is an error again,
+// and it can move to the VRF the config names.
 func (m *Manager) ReleaseRuntimeAC(ac AC) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -838,7 +914,13 @@ func (m *Manager) ReleaseRuntimeAC(ac AC) (string, bool) {
 			continue
 		}
 		delete(m.runtimeACs, key)
-		v := m.byName[key.vrf]
+		v, ok := m.byName[key.vrf]
+		if !ok {
+			// The record outlived its VRF: drop it so the next release does
+			// not meet it again. It is not part of the saved state, which only
+			// holds the records of the ACs a VRF has.
+			return "", false
+		}
 		v.ACs = slices.DeleteFunc(v.ACs, func(a AC) bool { return a == ac })
 		v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == ac })
 		m.dirty = true
@@ -865,7 +947,7 @@ type DeviceOps interface {
 	// CreateVrf returns the device's ifindex. A non-zero ifindex with an
 	// error means the device exists (with its routes and members) but its
 	// record could not be saved.
-	CreateVrf(name string, tableID uint32, members []string, enableL3mdevRule, noUnreachableDefault bool) (uint32, error)
+	CreateVrf(name string, tableID uint32, members []string, l3mdevRule *bool, noUnreachableDefault bool) (uint32, error)
 	DeleteVrf(name string) error
 }
 
@@ -918,11 +1000,16 @@ func (m *Manager) CreateDevice(name string, d Device, ops DeviceOps) (VRF, error
 	}
 	m.mu.RLock()
 	err := m.allocatableLocked(name)
+	if v := m.byName[name]; err == nil && v != nil && v.Device != nil && d.L3mdevRule() == nil {
+		// A request that leaves enable_l3mdev_rule unset keeps what the
+		// device has, as the device's state record does.
+		d.EnableL3mdevRule, d.L3mdevRuleOptOut = v.Device.EnableL3mdevRule, v.Device.L3mdevRuleOptOut
+	}
 	m.mu.RUnlock()
 	if err != nil {
 		return VRF{}, err
 	}
-	ifindex, err := ops.CreateVrf(name, d.TableID, d.Members, d.EnableL3mdevRule, d.NoUnreachableDefault)
+	ifindex, err := ops.CreateVrf(name, d.TableID, d.Members, d.L3mdevRule(), d.NoUnreachableDefault)
 	if err != nil {
 		if ifindex != 0 {
 			// The device is there though its record is not saved: the facet
@@ -1191,6 +1278,91 @@ type Programmer interface {
 	SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8) error
 }
 
+// L3mdevRuleKeeper keeps the kernel's l3mdev ip rule for the VRFs whose ACs
+// the kernel may route packets from (a packet the data plane passes up).
+//
+//   - need are the VRFs with a kernel device that set enable_l3mdev_rule to
+//     true, or leave it unset and have an AC in the ingress map.
+//   - optedOut are the VRFs with a kernel device and an AC that set it to
+//     false.
+//   - tables maps the AC interfaces and the device names of the VRFs with an
+//     AC (in need or optedOut) to their VRFs' tables. An interface with VLAN
+//     ACs in several VRFs has each of their tables.
+//
+// *netresource.ResourceManager satisfies it.
+type L3mdevRuleKeeper interface {
+	KeepL3mdevRule(need, optedOut []string, tables map[string][]uint32)
+}
+
+// SetL3mdevRuleKeeper sets what Reconcile hands the VRFs with ACs to. Without
+// one, Reconcile leaves the ip rules alone.
+func (m *Manager) SetL3mdevRuleKeeper(k L3mdevRuleKeeper) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.l3mdevKeeper = k
+}
+
+// KeepL3mdevRule hands the keeper the VRFs as they are now, with the ACs the
+// last reconcile programmed. Call it after a change that gives a VRF with
+// ACs a kernel device: such a change needs no ingress reconcile, but the
+// VRF now needs the l3mdev rule (or, opted out, its warning).
+func (m *Manager) KeepL3mdevRule() {
+	snaps, _ := m.reconcileSnapshot()
+	m.mu.RLock()
+	mapping := m.l3mdevMapping
+	m.mu.RUnlock()
+	m.keepL3mdevRule(snaps, mapping)
+}
+
+// keepL3mdevRule hands the keeper the VRFs with a kernel device, split as
+// L3mdevRuleKeeper says. An AC counts while it is in mapping (one whose
+// interface is gone does not).
+func (m *Manager) keepL3mdevRule(snaps []acSnapshot, mapping map[bpf.IngressACKey]uint32) {
+	m.mu.Lock()
+	k := m.l3mdevKeeper
+	m.l3mdevMapping = mapping
+	m.mu.Unlock()
+	if k == nil {
+		return
+	}
+	live := make(map[uint32]bool, len(mapping))
+	for _, id := range mapping {
+		live[id] = true
+	}
+	var need, optedOut []string
+	tables := map[string][]uint32{}
+	for _, s := range snaps {
+		if !s.device {
+			continue
+		}
+		switch {
+		case s.l3mdevOn:
+			need = append(need, s.name)
+		case !live[s.id]:
+			continue
+		case s.l3mdevOptOut:
+			optedOut = append(optedOut, s.name)
+		default:
+			need = append(need, s.name)
+		}
+		if !live[s.id] {
+			continue
+		}
+		tables[s.name] = addTable(tables[s.name], s.table)
+		for _, ac := range s.acs {
+			tables[ac.Interface] = addTable(tables[ac.Interface], s.table)
+		}
+	}
+	k.KeepL3mdevRule(need, optedOut, tables)
+}
+
+func addTable(tables []uint32, t uint32) []uint32 {
+	if slices.Contains(tables, t) {
+		return tables
+	}
+	return append(tables, t)
+}
+
 // Reconcile resolves every VRF's AC interface names to ifindexes and programs
 // ingress_vrf_map ({ifindex, vlan} -> vrf_id) plus the global policy. As the
 // single owner of ingress_vrf_map it does a full make-before-break replace
@@ -1230,6 +1402,7 @@ func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Prog
 	if err := prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction); err != nil {
 		return done, err
 	}
+	m.keepL3mdevRule(snaps, mapping)
 	if len(gone) > 0 && m.dropGoneACs(gone) {
 		return m.SaveLater(), nil
 	}
@@ -1259,12 +1432,19 @@ type acSnapshot struct {
 	// withIf those of them that go with their interface.
 	runtime map[AC]bool
 	withIf  map[AC]bool
+	// device is whether the VRF has a kernel device, table its table, and
+	// l3mdevOn and l3mdevOptOut whether it sets enable_l3mdev_rule to true
+	// or to false.
+	device       bool
+	table        uint32
+	l3mdevOn     bool
+	l3mdevOptOut bool
 }
 
 // reconcileSnapshot copies the VRFs (in name order), their ACs, and the
 // policy under the read lock, so Reconcile resolves interface names without
-// it. resolve is net.InterfaceByName in production — a netlink/sysfs call
-// that can block — and holding the lock across it would stall AddAC /
+// it. resolve is ResolveByName in production — a netlink request that can
+// block — and holding the lock across it would stall AddAC /
 // RemoveAC / SetPolicy writers. Name order makes a duplicate-key error name
 // the same pair every time (map iteration order is otherwise random).
 func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
@@ -1279,6 +1459,10 @@ func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
 	for _, name := range names {
 		v := m.byName[name]
 		s := acSnapshot{name: v.Name, id: v.ID, acs: append([]AC(nil), v.ACs...), runtime: map[AC]bool{}, withIf: map[AC]bool{}}
+		if v.Device != nil {
+			s.device, s.table = true, v.Device.TableID
+			s.l3mdevOn, s.l3mdevOptOut = v.Device.EnableL3mdevRule, v.Device.L3mdevRuleOptOut
+		}
 		for _, ac := range v.ACs {
 			if _, ok := m.runtimeACs[runtimeACKey{v.Name, ac}]; ok {
 				s.runtime[ac] = true
@@ -1297,10 +1481,12 @@ func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
 func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error)) (map[bpf.IngressACKey]uint32, []runtimeACKey, error) {
 	mapping := make(map[bpf.IngressACKey]uint32)
 	var gone []runtimeACKey
+	prev, confirm := m.lastResolved()
+	r := &acResolver{resolve: resolve, prev: prev, confirm: confirm, next: map[string]uint32{}}
 	for _, s := range snaps {
 		for _, ac := range s.acs {
 			key := runtimeACKey{s.name, ac}
-			idx, err := resolve(ac.Interface)
+			idx, err := r.ifindex(ac.Interface)
 			if errors.Is(err, ErrInterfaceGone) && s.runtime[ac] {
 				if s.withIf[ac] {
 					gone = append(gone, key)
@@ -1326,6 +1512,7 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 			mapping[mk] = s.id
 		}
 	}
+	m.setResolved(r.next)
 	return mapping, gone, nil
 }
 
@@ -1368,8 +1555,63 @@ func (m *Manager) noteGone(key runtimeACKey, gone bool) bool {
 	return gone && !known
 }
 
-// ResolveByName is the production interface-name resolver (net.InterfaceByName).
+// CacheResolved lets a reconcile reuse the ifindex the previous one found
+// for an AC's interface, once confirm says that ifindex is named so now
+// (IfindexNamed in production). Without it every reconcile asks the
+// resolver for every AC.
+func (m *Manager) CacheResolved(confirm func(ifindex uint32, name string) bool) {
+	m.resolvedMu.Lock()
+	defer m.resolvedMu.Unlock()
+	m.confirm = confirm
+}
+
+// lastResolved is the previous reconcile's mapping and the check, nil
+// without CacheResolved.
+func (m *Manager) lastResolved() (map[string]uint32, func(uint32, string) bool) {
+	m.resolvedMu.Lock()
+	defer m.resolvedMu.Unlock()
+	return m.resolved, m.confirm
+}
+
+func (m *Manager) setResolved(next map[string]uint32) {
+	m.resolvedMu.Lock()
+	defer m.resolvedMu.Unlock()
+	if m.confirm != nil {
+		m.resolved = next
+	}
+}
+
+// acResolver resolves the ACs of one reconcile: a name the previous one
+// mapped keeps its ifindex when confirm says the interface is still named
+// so, which costs no rtnl_lock; any other name goes to resolve. Names are
+// unique in a namespace, so a confirmed ifindex is what resolve would
+// return now.
+type acResolver struct {
+	resolve func(string) (uint32, error)
+	prev    map[string]uint32
+	confirm func(uint32, string) bool
+	next    map[string]uint32
+}
+
+func (r *acResolver) ifindex(name string) (uint32, error) {
+	if idx, ok := r.prev[name]; ok && r.confirm != nil && r.confirm(idx, name) {
+		r.next[name] = idx
+		return idx, nil
+	}
+	idx, err := r.resolve(name)
+	if err == nil {
+		r.next[name] = idx
+	}
+	return idx, err
+}
+
+// ResolveByName is the production interface-name resolver: it resolves primary
+// names without rtnl_lock via sysfs + SIOCGIFNAME (ResolveIfindexByName) and
+// falls back to an RTM_GETLINK request for altnames or unmounted sysfs.
 func ResolveByName(name string) (uint32, error) {
+	if idx, ok := ResolveIfindexByName(name); ok {
+		return idx, nil
+	}
 	l, err := netlink.LinkByName(name)
 	if errors.As(err, &netlink.LinkNotFoundError{}) {
 		return 0, fmt.Errorf("%w: %s", ErrInterfaceGone, name)

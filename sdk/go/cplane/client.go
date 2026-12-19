@@ -157,14 +157,19 @@ func (c *Client) checkLocalSIDArguments(sids []LocalSID) error {
 	return nil
 }
 
+// chunkLimit is how many bytes one chunk, and so one entry, may hold.
+func (c *Client) chunkLimit() int {
+	if c.MaxChunkBytes > 0 {
+		return c.MaxChunkBytes
+	}
+	return 32 << 10
+}
+
 func (c *Client) apply(kind Kind, count int, encode func(int) []byte) error {
 	if c.Host == nil {
 		return ErrNoHost
 	}
-	limit := c.MaxChunkBytes
-	if limit <= 0 {
-		limit = 32 << 10
-	}
+	limit := c.chunkLimit()
 	gen := c.Host.Begin(kind)
 	if gen == 0 {
 		return ErrBeginRefused

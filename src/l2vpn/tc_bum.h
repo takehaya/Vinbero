@@ -64,21 +64,17 @@ static __always_inline int tc_materialize_vlan(
     return 0;
 }
 
-// TC FIB lookup for IPv6 and update Ethernet header
+// TC FIB lookup of a copy's outer header on its source AC (skb->ifindex),
+// with the AC's ingress VRF, and update Ethernet header.
 static __always_inline int tc_srv6_fib_lookup_and_update(
     struct __sk_buff *skb,
     struct ipv6hdr *ip6h,
     struct ethhdr *eth,
-    __u32 *out_ifindex)
+    __u32 *out_ifindex,
+    __u32 vrf_id)
 {
-    struct bpf_fib_lookup fib_params = {};
-    int ret = srv6_fib_lookup_v6_params(skb, &fib_params, &ip6h->saddr, &ip6h->daddr, skb->ifindex, 0);
-    if (ret != BPF_FIB_LKUP_RET_SUCCESS)
+    if (srv6_fib_lookup_outer(skb, ip6h, eth, out_ifindex, skb->ifindex, vrf_id) != FIB_RESULT_REDIRECT)
         return -1;
-
-    __builtin_memcpy(eth->h_dest, fib_params.dmac, ETH_ALEN);
-    __builtin_memcpy(eth->h_source, fib_params.smac, ETH_ALEN);
-    *out_ifindex = fib_params.ifindex;
     return 0;
 }
 
@@ -161,6 +157,10 @@ static __noinline int tc_do_single_pe_encap_impl(
     bool reduced)
 {
     __u16 vlan_id = (__u16)skb->cb[3];
+    // The source AC's ingress VRF, resolved as the front door did for the
+    // frame: the clone is on the AC (skb->ifindex) with the frame's VLAN.
+    __u32 vrf_id;
+    ingress_vrf_lookup(skb->ifindex, vlan_id, &vrf_id);
 
     struct bd_peer_key pk = { .bd_id = (__u16)cb_bd_id, .index = (__u16)cb_pe_index };
     struct headend_entry *entry = bpf_map_lookup_elem(&bd_peer_map, &pk);
@@ -218,7 +218,7 @@ static __noinline int tc_do_single_pe_encap_impl(
 
     // FIB lookup for next-hop MAC
     __u32 ifindex;
-    if (tc_srv6_fib_lookup_and_update(skb, outer_ip6h, new_eth, &ifindex) != 0)
+    if (tc_srv6_fib_lookup_and_update(skb, outer_ip6h, new_eth, &ifindex, vrf_id) != 0)
         return TC_ACT_SHOT;
 
     if (needs_vlan && tc_materialize_vlan(skb, new_headers_len, vlan_id) != 0)

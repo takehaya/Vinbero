@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -84,9 +85,13 @@ type BumUplink struct {
 // UplinkQuery is one uplink lookup: the arguments the data plane's FIB
 // lookup uses for a copy to this peer (bum_egress.c).
 type UplinkQuery struct {
-	AC  uint32 // the BD's source AC: the device the lookup runs on
-	Src [IPv6AddrLen]byte
-	Dst [IPv6AddrLen]byte
+	AC uint32 // the BD's source AC: the device the lookup runs on
+	// VrfID is the AC's ingress VRF, as the front door resolves it
+	// (frontDoorVrf). The copy's lookup passes the same id: a non-zero one
+	// looks the outer header up in main, as a unicast encapsulation does.
+	VrfID uint32
+	Src   [IPv6AddrLen]byte
+	Dst   [IPv6AddrLen]byte
 }
 
 // UplinkResolver returns the uplink a remote PE's copies are routed out of.
@@ -293,6 +298,38 @@ type bumAC struct {
 	vlanID  uint16
 }
 
+// frontDoorVrf returns the ingress VRF the data plane's front door gives a
+// frame from ac (ingress_vrf_lookup): 0 with the front door off; the entry of
+// {ifindex, vlan}; for a tagged frame without one and default-deny off, the
+// port's untagged tenant VRF; 0 otherwise.
+func (s *BumDevmapSync) frontDoorVrf(ac bumAC) (uint32, error) {
+	var pol IngressPolicy
+	if err := s.objs.IngressPolicyMap.Lookup(uint32(0), &pol); err != nil {
+		return 0, fmt.Errorf("read ingress_policy: %w", err)
+	}
+	if pol.Enabled == 0 {
+		return 0, nil
+	}
+	vrf, found, err := s.ingressVrf(ac.ifindex, ac.vlanID)
+	if err != nil || found || pol.DefaultDeny != 0 || ac.vlanID == 0 {
+		return vrf, err
+	}
+	vrf, _, err = s.ingressVrf(ac.ifindex, 0)
+	return vrf, err
+}
+
+func (s *BumDevmapSync) ingressVrf(ifindex uint32, vlan uint16) (uint32, bool, error) {
+	var vrf uint32
+	err := s.objs.IngressVrfMap.Lookup(&IngressACKey{Ifindex: ifindex, VlanId: vlan}, &vrf)
+	switch {
+	case errors.Is(err, ebpf.ErrKeyNotExist):
+		return 0, false, nil
+	case err != nil:
+		return 0, false, fmt.Errorf("read ingress_vrf {%d, %d}: %w", ifindex, vlan, err)
+	}
+	return vrf, true, nil
+}
+
 // splitACsReason is why a BD whose ACs resolve a peer differently runs in
 // tc mode (resolveUplink, unservable).
 const splitACsReason = "its ACs resolve a peer differently (an iif ip rule, a VRF, or an AC with no usable route), " +
@@ -330,18 +367,33 @@ func unservable(acs []bumAC, ifindexes []uint32, slots []bumSlot) string {
 }
 
 // resolveUplink returns a peer's uplink. A BD has one devmap, so one uplink
-// per peer, but the FIB lookup runs on the frame's own AC: the ACs of a BD
-// agree unless an iif ip rule or a VRF sends one of them to another table.
+// per peer, but the FIB lookup runs on the frame's own AC with the AC's
+// ingress VRF (frontDoorVrf; ACs of one device on different VLANs can be in
+// different VRFs): the ACs of a BD agree unless an iif ip rule or a VRF
+// sends one of them to another table.
 // disagree reports such a split, an AC that has no usable route included;
 // one devmap cannot serve that, so the BD takes the tc path, where every
 // frame's copies are looked up on its own AC (splitACsReason). others are
 // the answers of the other ACs that differ from up: their next hops need
 // resolving too. An AC whose device is gone is passed over, the same as it
 // is in the devmap.
-func (s *BumDevmapSync) resolveUplink(acs []uint32, peer *HeadendEntry) (up BumUplink, others []BumUplink, disagree bool, err error) {
+func (s *BumDevmapSync) resolveUplink(acs []bumAC, peer *HeadendEntry) (up BumUplink, others []BumUplink, disagree bool, err error) {
 	found := false
+	type query struct{ ifindex, vrf uint32 }
+	asked := map[query]bool{}
 	for _, ac := range acs {
-		got, e := s.uplink(UplinkQuery{AC: ac, Src: peer.SrcAddr, Dst: peer.Segments[0]})
+		vrf, e := s.frontDoorVrf(ac)
+		if e != nil {
+			err, disagree = e, true
+			continue
+		}
+		// The lookup depends on the device and the VRF, not the VLAN: ask
+		// once per pair.
+		if asked[query{ac.ifindex, vrf}] {
+			continue
+		}
+		asked[query{ac.ifindex, vrf}] = true
+		got, e := s.uplink(UplinkQuery{AC: ac.ifindex, VrfID: vrf, Src: peer.SrcAddr, Dst: peer.Segments[0]})
 		switch {
 		case errors.Is(e, unix.ENODEV):
 			err = e
@@ -433,7 +485,7 @@ func (b *bdBuild) close() {
 	_ = b.local.Close()
 }
 
-func (s *BumDevmapSync) resolveBDSlotsLocked(bdID uint16, ifindexes []uint32) ([]bumSlot, bool, error) {
+func (s *BumDevmapSync) resolveBDSlotsLocked(bdID uint16, acs []bumAC) ([]bumSlot, bool, error) {
 	var (
 		slots []bumSlot
 		split bool
@@ -451,7 +503,7 @@ func (s *BumDevmapSync) resolveBDSlotsLocked(bdID uint16, ifindexes []uint32) ([
 		if peer.FloodExclude != 0 || peer.NumSegments < 1 {
 			continue
 		}
-		up, others, disagree, err := s.resolveUplink(ifindexes, &peer)
+		up, others, disagree, err := s.resolveUplink(acs, &peer)
 		split = split || disagree
 		if err != nil {
 			left[i] = struct{}{}
@@ -534,8 +586,12 @@ func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, seen map[string]
 		}
 	}
 	slices.Sort(ifindexes)
+	probed := slices.Clone(acs)
+	slices.SortFunc(probed, func(a, b bumAC) int {
+		return cmp.Or(cmp.Compare(a.ifindex, b.ifindex), cmp.Compare(a.vlanID, b.vlanID))
+	})
 
-	slots, split, err := s.resolveBDSlotsLocked(bdID, ifindexes)
+	slots, split, err := s.resolveBDSlotsLocked(bdID, probed)
 	if err != nil {
 		return nil, err
 	}
@@ -1142,6 +1198,21 @@ func (m *MapOperations) resyncBum(bdIDs ...uint16) {
 		if err := s.SyncBD(bd); err != nil {
 			s.logger.Warn("xdp BUM: devmap rebuild failed", zap.Uint16("bd_id", bd), zap.Error(err))
 		}
+	}
+}
+
+// resyncBumAll rebuilds every BD's devmaps: after a change to the front
+// door's classification (ingress_vrf_map, ingress_policy_map), which sets
+// the VRF the copies and the probe look an AC's peers up with.
+func (m *MapOperations) resyncBumAll() {
+	m.bumMu.Lock()
+	s := m.bum
+	m.bumMu.Unlock()
+	if s == nil {
+		return
+	}
+	if err := s.SyncAll(); err != nil {
+		s.logger.Warn("xdp BUM: devmap rebuild failed", zap.Error(err))
 	}
 }
 

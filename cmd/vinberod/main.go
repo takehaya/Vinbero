@@ -98,6 +98,9 @@ type bgpComponents struct {
 	// installed, under graceful restart; nil otherwise. Built whether or
 	// not this run advertises, so they are reserved and swept either way.
 	retainedSIDs *export.RetainedSIDs
+	// sweepRetry tries the earlier run's SIDs the restart sweep could not
+	// remove again; nil without graceful restart.
+	sweepRetry *export.SweepRetrier
 	// serviceSIDRecords names, in the state file, the VRF each
 	// auto-advertise End.DT4 / DT6 SID was minted for; nil with BGP off.
 	serviceSIDRecords *export.ServiceSIDRecords
@@ -125,6 +128,9 @@ func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *v
 	}
 	if err := vin.StartEncapNeighKeeper(ctx); err != nil {
 		return fmt.Errorf("start the encapsulation next-hop keeper: %w", err)
+	}
+	if err := vin.StartSidHoldSweep(ctx); err != nil {
+		return fmt.Errorf("start the SID hold sweep: %w", err)
 	}
 	// internal.bpf.fib_lookup_global "auto": the global VRF's lookups take
 	// the direct lookup while the namespace allows it.
@@ -389,6 +395,23 @@ func startOptionalProber(cfg *config.Config, vin *vinbero.Vinbero, applier *appl
 // here: locators are registered over RPC after the daemon starts, so an
 // address captured now is usually the one that did not exist yet, and an entry
 // written with a zero source blackholes without saying so.
+// maxHoldTimeSec is the largest Hold Time a BGP OPEN can carry: the field
+// is 16 bits (RFC 4271 Section 4.2).
+const maxHoldTimeSec = 65535
+
+// peerRoutesHeldUntil is when no BGP peer can still hold a route this node
+// advertised before it started. If the earlier run restarted gracefully, a
+// peer sees its session go down at most a Hold Time after it did, which was
+// before start, and keeps the routes as stale for the Restart Time that run
+// advertised (RFC 4724). Neither value of the earlier run, nor whether it
+// restarted gracefully, is known here -- each can change with the
+// configuration -- so the largest each can be is used. It holds whether or
+// not the earlier run's maps survived: its drains come back from the
+// inventory either way, and removing one gives its address back.
+func peerRoutesHeldUntil(start time.Time) time.Time {
+	return start.Add((maxHoldTimeSec + config.MaxRestartTimeSec) * time.Second)
+}
+
 func buildDaemonCplaneManager(
 	cfg *config.Config,
 	vin *vinbero.Vinbero,
@@ -399,11 +422,15 @@ func buildDaemonCplaneManager(
 	locatorMgr *locator.Manager,
 	vrfBgpMgr *vrfbgp.Manager,
 	cplaneStore *cplane.Store,
+	peerRoutesUntil time.Time,
 	lg *zap.Logger,
 ) (*cplane.Manager, error) {
 	return cplane.NewManager(cplane.ManagerConfig{
 		AllowNative:            cfg.Setting.CplanePlugins.NativeEnabled,
+		PeerRoutesHeldUntil:    peerRoutesUntil,
 		Source:                 routeDemux,
+		SIDHoldTime:            time.Duration(cfg.Setting.SidHoldTimeSec) * time.Second,
+		AwaitRestartDecision:   cfg.Setting.GracefulRestart.Enabled,
 		RetryForwardingCleanup: bc.applier.RetryMUPOwnedCleanup,
 		ResolveInputTarget: func(ev bgp.RouteEvent) (string, uint16, bool) {
 			if ev.EVPN != nil {
@@ -450,14 +477,16 @@ func buildDaemonCplaneManager(
 		SIDFunctions:  vin.GetMapOperations(),
 		EndtVRFGrants: vin.GetMapOperations(),
 		// A plugin-dispatched End.DT4/DT6/DT46 decaps into the VRF's kernel
-		// device, so the grant records that device's ifindex. A VRF with only
+		// device, so the grant records that device's ifindex; the SID's
+		// identity records the vrf_id of the same VRF object, or is Unknown
+		// while that id is not on disk. A VRF with only
 		// ingress ACs and no L3 device cannot be a decap target; resolving
 		// fails and the declaration is retried or refused, the same as a
 		// locator that is not registered yet.
-		ResolveVRF: func(vrfName string) (uint32, error) {
+		ResolveVRF: func(vrfName string) (cplane.DecapVRF, error) {
 			v, ok := vrfBgpMgr.VRF().Get(vrfName)
 			if !ok || v.Device == nil || v.Device.Ifindex == 0 {
-				return 0, fmt.Errorf("vrf %q has no L3 device ifindex", vrfName)
+				return cplane.DecapVRF{}, fmt.Errorf("vrf %q has no L3 device ifindex", vrfName)
 			}
 			// The manager can be momentarily ahead of the kernel: a VrfDelete
 			// whose netlink teardown succeeded but whose state persist failed
@@ -470,13 +499,13 @@ func buildDaemonCplaneManager(
 			// number.
 			kernelIdx, err := vrf.ResolveByName(vrfName)
 			if err != nil {
-				return 0, fmt.Errorf("vrf %q: kernel device lookup: %w", vrfName, err)
+				return cplane.DecapVRF{}, fmt.Errorf("vrf %q: kernel device lookup: %w", vrfName, err)
 			}
 			if kernelIdx != v.Device.Ifindex {
-				return 0, fmt.Errorf("vrf %q: kernel ifindex %d does not match managed ifindex %d",
+				return cplane.DecapVRF{}, fmt.Errorf("vrf %q: kernel ifindex %d does not match managed ifindex %d",
 					vrfName, kernelIdx, v.Device.Ifindex)
 			}
-			return v.Device.Ifindex, nil
+			return cplane.DecapVRF{Ifindex: v.Device.Ifindex, ID: v.ID, Saved: vrfBgpMgr.VRF().Saved(v.ID)}, nil
 		},
 		EncapSource: bc.applier.EncapSourceAddr,
 		// A VRF binding may name a plugin's endpoint behavior; auto-advertise
@@ -597,6 +626,9 @@ func run(cliCtx *cli.Context) error {
 	// Whether an earlier run left its forwarding state for a graceful restart
 	// to keep. Read before NewVinbero, which pins the maps it creates.
 	restarted := cfg.Setting.GracefulRestart.Enabled && bpf.PinnedStateExists(cfg)
+	// Whether or not this run restarts gracefully, an earlier one may have,
+	// and its drains come back from the inventory even when its maps did not.
+	peerRoutesUntil := peerRoutesHeldUntil(time.Now())
 	vin, err := vinbero.NewVinbero(cfg, lg)
 	if err != nil {
 		return fmt.Errorf("initialize vinbero: %w", err)
@@ -617,6 +649,10 @@ func run(cliCtx *cli.Context) error {
 	}
 	vrfBgpMgr := vrfbgp.NewManager()
 	vrfBgpMgr.VRF().SetLogger(lg)
+	// An AC whose interface still has the ifindex and the (primary) name
+	// the last reconcile found is not asked for again over netlink on
+	// every AC change (vrf.IfindexNamed). One named by an altname is.
+	vrfBgpMgr.VRF().CacheResolved(vrf.IfindexNamed)
 	vrfBgpMgr.VRF().SetTablesClosed(vin.FibLookupTBID())
 	vrfBgpMgr.VRF().SetTablesHeldOpen(vin.GetResourceManager().TablesHeldOpen)
 	bindingVRFs := make([]string, 0, len(cfg.BGP.VrfBindings))
@@ -704,7 +740,7 @@ func run(cliCtx *cli.Context) error {
 	srv.SetPluginServer(xdpPlugins)
 
 	if bc.session != nil {
-		bgpCleanup, err := startBGPRuntime(ctx, cfg, restarted, vin, bc, srv, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, &routeDemux, lg)
+		bgpCleanup, err := startBGPRuntime(ctx, cfg, restarted, peerRoutesUntil, vin, bc, srv, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, &routeDemux, lg)
 		if err != nil {
 			return err
 		}
@@ -826,6 +862,7 @@ func startBGPRuntime(
 	ctx context.Context,
 	cfg *config.Config,
 	restarted bool,
+	peerRoutesUntil time.Time,
 	vin *vinbero.Vinbero,
 	bc *bgpComponents,
 	srv *server.Server,
@@ -863,6 +900,7 @@ func startBGPRuntime(
 	if err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
+	warnPassiveGracefulRestart(peers, lg)
 	// Registered before the Start attempt so a partial failure (global up,
 	// peers half-added) still gets torn down. Under graceful restart the
 	// sessions close without a NOTIFICATION (gobgp.Session.Stop), so the
@@ -922,7 +960,8 @@ func startBGPRuntime(
 			lg.Warn("reserving the behaviors of stored control-plane plugins", zap.Error(err))
 		}
 	}
-	cplaneMgr, err := buildDaemonCplaneManager(cfg, vin, bc, routeDemux, claimRegistry, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, lg)
+	cplaneMgr, err := buildDaemonCplaneManager(cfg, vin, bc, routeDemux, claimRegistry, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore,
+		peerRoutesUntil, lg)
 	if err != nil {
 		return nil, fmt.Errorf("build control-plane plugin manager: %w", err)
 	}
@@ -932,7 +971,7 @@ func startBGPRuntime(
 	// Under graceful restart the End-of-RIB markers decide when the earlier
 	// run's forwarding state goes; the demux hands them over in stream order,
 	// after the routes they end. Nil otherwise.
-	restartSync := newRestartSync(cfg, peers, bc, lg)
+	restartSync := newRestartSync(cfg, peers, bc, cplaneMgr.RestartDecided, lg)
 	if restartSync != nil {
 		routeDemux.SetEndOfRIBHandler(restartSync.EndOfRIB)
 	}
@@ -966,7 +1005,7 @@ func startBGPRuntime(
 	}
 	stopAutoAdvertise, err := startPluginsAutoAdvertiseThenPeers(ctx, cplaneMgr, autoAdvertise,
 		cfg.Setting.GracefulRestart.Enabled, autoAdvertiseReplayBound,
-		func() error { return addBGPPeers(ctx, bc.session, peers) }, lg)
+		func() error { return addBGPPeersThenListen(ctx, bc.session, peers) }, lg)
 	if stopAutoAdvertise != nil {
 		cleanups = append(cleanups, stopAutoAdvertise)
 	}
@@ -983,7 +1022,7 @@ func startBGPRuntime(
 		// tears down: what is left is the next run's to sweep. Armed only
 		// now that the exporter has taken back the SIDs it keeps, since the
 		// sweep removes the others.
-		cleanups = append(cleanups, restartSync.Stop)
+		cleanups = append(cleanups, restartSync.Stop, bc.sweepRetry.Stop)
 		restartSync.Arm()
 	}
 	committed = true
@@ -1007,25 +1046,39 @@ func markInstalledSIDs(ops export.InstalledSIDOps, locs *locator.Manager, gracef
 // left, under graceful restart: the applier's and the exporter's, once every
 // neighbor sent the End-of-RIB marker of each graceful restart family it is
 // configured with, or settings.graceful_restart.restart_time_sec after the
-// start is complete (Arm).
+// start is complete (Arm). It then calls decided, for the control-plane
+// plugins' restored headends.
 // Nil without graceful restart.
-func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponents, lg *zap.Logger) *apply.RestartSync {
+func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponents, decided func(), lg *zap.Logger) *apply.RestartSync {
 	gr := cfg.Setting.GracefulRestart
 	if !gr.Enabled {
 		return nil
 	}
+	bc.sweepRetry = export.NewSweepRetrier(func() (int, int) { return sweepEarlierSIDs(bc) }, lg)
 	sweep := func(reason string, elapsed time.Duration) {
 		res, err := bc.applier.SweepRetained()
-		sids := bc.retainedSIDs.Sweep() + bc.installedSIDs.SweepStale()
+		sids, pending := sweepEarlierSIDs(bc)
 		lg.Info("graceful restart: removed the forwarding state of the earlier run that BGP did not deliver again",
 			zap.String("reason", reason), zap.Duration("after", elapsed),
 			zap.Int("vpn_triggers", res.Triggers), zap.Int("vpn_groups", res.Groups),
-			zap.Int("unicast_routes", res.Unicast), zap.Int("service_sids", sids), zap.Int("failed", res.Failed))
+			zap.Int("unicast_routes", res.Unicast), zap.Int("service_sids", sids),
+			zap.Int("service_sids_pending", pending), zap.Int("failed", res.Failed))
+		bc.sweepRetry.Pending(pending)
 		if err != nil {
 			lg.Warn("graceful restart: some of the earlier run's forwarding state could not be removed", zap.Error(err))
 		}
+		// The plugins' restored headends go at the replay this owes them,
+		// or 5 s from now.
+		decided()
 	}
 	return apply.NewRestartSync(restartWaits(peers, lg), time.Duration(gr.RestartTimeSec)*time.Second, sweep, lg)
+}
+
+// sweepEarlierSIDs removes the earlier run's service SIDs nothing took back,
+// and reports how many it removed and how many are left to try again.
+func sweepEarlierSIDs(bc *bgpComponents) (removed, pending int) {
+	removed = bc.retainedSIDs.Sweep() + bc.installedSIDs.SweepStale()
+	return removed, bc.retainedSIDs.Pending() + bc.installedSIDs.Pending()
 }
 
 // restartWaits is, for each neighbor, the graceful restart families it is
@@ -1040,9 +1093,13 @@ func restartWaits(peers []bgp.PeerConfig, lg *zap.Logger) []apply.RestartPeer {
 				zap.String("neighbor", p.Neighbor), zap.Error(err))
 			continue
 		}
+		grFams := apply.GracefulRestartFamilies
+		if p.GracefulRestart != nil && len(p.GracefulRestart.Families) > 0 {
+			grFams = p.GracefulRestart.Families
+		}
 		var fams []bgp.Family
 		for _, f := range p.Families {
-			if slices.Contains(apply.GracefulRestartFamilies, f) {
+			if slices.Contains(grFams, f) {
 				fams = append(fams, f)
 			}
 		}
@@ -1196,12 +1253,13 @@ func exporterShutdown(e exporterStopper, gracefulRestart bool) func() {
 }
 
 // startBGPSpeaker brings up the in-process BGP speaker, without neighbors
-// (addBGPPeers).
+// and without its listener (addBGPPeersThenListen).
 func startBGPSpeaker(ctx context.Context, session bgp.Session, cfg config.BGPConfig) error {
 	return session.Start(ctx, bgp.GlobalConfig{
 		LocalASN:       cfg.Global.LocalASN,
 		RouterID:       cfg.Global.RouterID,
 		ListenPort:     cfg.Global.ListenPort,
+		DeferListen:    true,
 		OpaqueFamilies: opaqueFamilySpecs(cfg.Global.OpaqueFamilies),
 	})
 }
@@ -1236,16 +1294,31 @@ func registerConfigOpaqueFamilies(in []config.BGPOpaqueFamilyConfig) error {
 	return nil
 }
 
+// gracefulRestartFamilies returns the built-in graceful restart families plus
+// any configured opaque BGP families, so custom opaque families negotiate
+// MpGracefulRestart and wait for End-of-RIB across daemon restarts.
+func gracefulRestartFamilies(cfg *config.Config) []bgp.Family {
+	out := slices.Clone(apply.GracefulRestartFamilies)
+	for _, spec := range cfg.BGP.Global.OpaqueFamilies {
+		fam := bgp.Family(spec.Name)
+		if fam != "" && !slices.Contains(out, fam) {
+			out = append(out, fam)
+		}
+	}
+	return out
+}
+
 // bgpPeerConfigs reads the neighbors of the config. Under graceful restart
-// each negotiates it for apply.GracefulRestartFamilies, and restarted sets
-// the Restart State and Forwarding State bits: the pinned maps an earlier run
-// left were found, so the forwarding state survived.
+// each negotiates it for apply.GracefulRestartFamilies and any configured
+// opaque families, and restarted sets the Restart State and Forwarding State
+// bits: the pinned maps an earlier run left were found, so the forwarding
+// state survived.
 func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error) {
 	var gr *bgp.GracefulRestart
 	if g := cfg.Setting.GracefulRestart; g.Enabled {
 		gr = &bgp.GracefulRestart{
 			RestartTimeSec: g.RestartTimeSec,
-			Families:       apply.GracefulRestartFamilies,
+			Families:       gracefulRestartFamilies(cfg),
 			Restarting:     restarted,
 		}
 	}
@@ -1274,16 +1347,55 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 	return peers, nil
 }
 
-// addBGPPeers registers every neighbor with the started speaker. Peer FSMs
-// run asynchronously; this returns once they are configured, not once they
+// peerListener is the part of the speaker addBGPPeersThenListen drives.
+// *gobgp.Session satisfies it.
+type peerListener interface {
+	AddPeer(ctx context.Context, p bgp.PeerConfig) error
+	StartListening(ctx context.Context) error
+}
+
+// warnPassiveGracefulRestart logs one warning for each neighbor that is
+// passive and negotiates graceful restart for at least one of its families
+// (the families whose forwarding state the neighbor keeps for this node, as
+// the capability lists them). After a restart such a session comes
+// back only when the neighbor (the helper) connects, and some helpers do not
+// connect while they wait for a restarting peer: the session then stays down
+// until their wait, the Restart Time this node advertises, is over, and by
+// then this node may have removed the earlier run's state for the neighbor's
+// routes (settings.graceful_restart.restart_time_sec).
+func warnPassiveGracefulRestart(peers []bgp.PeerConfig, lg *zap.Logger) {
+	for _, p := range peers {
+		if !p.Passive || p.GracefulRestart == nil ||
+			!slices.ContainsFunc(p.Families, func(f bgp.Family) bool { return slices.Contains(p.GracefulRestart.Families, f) }) {
+			continue
+		}
+		lg.Warn("graceful restart with a passive neighbor: after a restart this node waits for the neighbor to connect, "+
+			"and some helpers do not connect while they wait for a restarting peer, so the session can stay down "+
+			"until the Restart Time is over",
+			zap.String("neighbor", p.Neighbor),
+			zap.Uint32("restart_time_sec", p.GracefulRestart.RestartTimeSec))
+	}
+}
+
+// addBGPPeersThenListen registers every neighbor with the started speaker,
+// and only then opens its listen port, which startBGPSpeaker left closed.
+// A neighbor that connects earlier is refused by the kernel and tries again
+// on its connect retry timer. An open port would accept the connection of a
+// neighbor not added yet and close it, and some speakers (FRR among them)
+// wait about 30 seconds before they connect again after that. Under
+// graceful restart that can outlast the wait for their routes
+// (settings.graceful_restart.restart_time_sec): this node then removes the
+// forwarding state the earlier run learned from them just before they send
+// it again, and traffic to those routes stops until it is back. Peer FSMs run
+// asynchronously; this returns once they are configured, not once they
 // reach ESTABLISHED.
-func addBGPPeers(ctx context.Context, session bgp.Session, peers []bgp.PeerConfig) error {
+func addBGPPeersThenListen(ctx context.Context, session peerListener, peers []bgp.PeerConfig) error {
 	for _, p := range peers {
 		if err := session.AddPeer(ctx, p); err != nil {
 			return err
 		}
 	}
-	return nil
+	return session.StartListening(ctx)
 }
 
 // bringUpDataPlane programs the ingress classification, then attaches the
@@ -1336,15 +1448,34 @@ func restoreVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, m
 	if err := mgr.Restore(store.load()); err != nil {
 		return fmt.Errorf("vrf: %w (repair the state file, settings.state_path, and restart)", err)
 	}
-	if pinned != nil {
-		highest, err := pinned.HighestVRFIDInUse()
-		if err != nil {
-			return fmt.Errorf("vrf: read the vrf_ids the pinned maps hold: %w", err)
-		}
-		if err := mgr.ReserveIDsThrough(highest); err != nil {
-			return fmt.Errorf("vrf: %w", err)
-		}
+	if err := reservePinnedVRFIDs(pinned, mgr); err != nil {
+		return err
 	}
+	declared, held, err := ensureRestoredBindingVRFs(cfg, bindingVRFs, bgpEnabled, mgr, resMgr)
+	if err != nil {
+		return err
+	}
+	if err := seedAndLoadVRFs(cfg, mgr, resMgr, lg); err != nil {
+		return err
+	}
+	return finalizeRestoredVRFs(declared, held, mgr, prog, pinned, resMgr, store, lg)
+}
+
+func reservePinnedVRFIDs(pinned vrfKeyedMaps, mgr *vrf.Manager) error {
+	if pinned == nil {
+		return nil
+	}
+	highest, err := pinned.HighestVRFIDInUse()
+	if err != nil {
+		return fmt.Errorf("vrf: read the vrf_ids the pinned maps hold: %w", err)
+	}
+	if err := mgr.ReserveIDsThrough(highest); err != nil {
+		return fmt.Errorf("vrf: %w", err)
+	}
+	return nil
+}
+
+func ensureRestoredBindingVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, mgr *vrf.Manager, resMgr *netresource.ResourceManager) ([]string, []string, error) {
 	declared := make([]string, 0, len(bindingVRFs)+len(cfg.Entries))
 	for _, name := range bindingVRFs {
 		declared = append(declared, name)
@@ -1352,7 +1483,7 @@ func restoreVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, m
 		// empty one.
 		if bgpEnabled && name != "" {
 			if _, err := mgr.Ensure(name); err != nil {
-				return fmt.Errorf("bgp.vrf_bindings %q: %w", name, err)
+				return nil, nil, fmt.Errorf("bgp.vrf_bindings %q: %w", name, err)
 			}
 		}
 	}
@@ -1361,12 +1492,16 @@ func restoreVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, m
 	held := savedBindingVRFs(resMgr)
 	for _, name := range held {
 		if _, err := mgr.Ensure(name); err != nil {
-			return fmt.Errorf("runtime_vrf_bindings %q: %w", name, err)
+			return nil, nil, fmt.Errorf("runtime_vrf_bindings %q: %w", name, err)
 		}
 	}
 	for _, v := range cfg.Entries {
 		declared = append(declared, v.Name)
 	}
+	return declared, held, nil
+}
+
+func seedAndLoadVRFs(cfg config.VRFsConfig, mgr *vrf.Manager, resMgr *netresource.ResourceManager, lg *zap.Logger) error {
 	if err := seedVrfDevices(resMgr, mgr); err != nil {
 		return fmt.Errorf("vrf: %w", err)
 	}
@@ -1376,9 +1511,10 @@ func restoreVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, m
 	if err := loadVRFs(cfg, mgr, resMgr, resMgr, lg); err != nil {
 		return fmt.Errorf("vrf: %w", err)
 	}
-	if err := restoreVRFPolicy(cfg, mgr, resMgr, lg); err != nil {
-		return err
-	}
+	return restoreVRFPolicy(cfg, mgr, resMgr, lg)
+}
+
+func finalizeRestoredVRFs(declared, held []string, mgr *vrf.Manager, prog vrf.Programmer, pinned vrfKeyedMaps, resMgr *netresource.ResourceManager, store vrfStateStore, lg *zap.Logger) error {
 	before := map[uint32]string{}
 	for _, v := range mgr.List() {
 		before[v.ID] = v.Name
@@ -1395,6 +1531,11 @@ func restoreVRFs(cfg config.VRFsConfig, bindingVRFs []string, bgpEnabled bool, m
 	mgr.SetStore(store)
 	if err := mgr.Save(); err != nil {
 		lg.Warn("VRF state not saved; vrf_ids and runtime ACs will not survive a restart until a save succeeds", zap.Error(err))
+	}
+	if resMgr != nil {
+		// Every reconcile from here on, this first one included, keeps the
+		// l3mdev ip rule for the VRFs with ACs.
+		mgr.SetL3mdevRuleKeeper(resMgr)
 	}
 	if err := mgr.Reconcile(vrf.ResolveByName, prog); err != nil {
 		return fmt.Errorf("vrf: %w", err)
@@ -1455,18 +1596,27 @@ func purgeBGPEVPN(ops apply.EVPNPurgeOps, localASN uint32, lg *zap.Logger) error
 // unreachable default drops: member ports the data plane classifies to the
 // global VRF (no AC in their VRF), and L2 headend circuits on a port of such
 // a VRF (enslaved outside Vinbero, which refuses it itself). An existing
-// configuration then does not black-hole silently.
+// configuration then does not black-hole silently. It also names the other
+// member ports whose packets local SIDs take: their lookups then depend on
+// the host's rules.
 func warnVRFPorts(mgr *vrf.Manager, mapOps *bpf.MapOperations, lg *zap.Logger) {
-	if !mgr.TablesClosed() {
-		return
-	}
 	links, err := vrf.SnapshotLinks()
 	if err != nil {
 		lg.Warn("cannot check the VRF ports", zap.Error(err))
 		return
 	}
+	warnVRFPortsOf(mgr, links, mapOps.HeadendL2Ports, lg)
+}
+
+// warnVRFPortsOf is warnVRFPorts on one snapshot of the links.
+func warnVRFPortsOf(mgr *vrf.Manager, links vrf.Links, l2Ports func() ([]uint32, error), lg *zap.Logger) {
+	mgr.WarnDevicesNotFoundByName(links, "", lg)
+	mgr.WarnSIDPorts(links, lg)
+	if !mgr.TablesClosed() {
+		return
+	}
 	mgr.WarnMembersWithoutAC(links, "", lg)
-	ports, err := mapOps.HeadendL2Ports()
+	ports, err := l2Ports()
 	if err != nil {
 		lg.Warn("cannot list the L2 headend circuits", zap.Error(err))
 		return
@@ -1538,12 +1688,13 @@ func loadVRFEntry(v config.VRFConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vr
 		if _, err := mgr.CreateDevice(v.Name, vrf.Device{
 			TableID:              v.TableID,
 			Members:              v.Members,
-			EnableL3mdevRule:     v.EnableL3mdevRule,
+			EnableL3mdevRule:     v.EnableL3mdevRule != nil && *v.EnableL3mdevRule,
+			L3mdevRuleOptOut:     v.EnableL3mdevRule != nil && !*v.EnableL3mdevRule,
 			NoUnreachableDefault: v.NoUnreachableDefault,
 		}, dev); err != nil {
 			return err
 		}
-	} else if len(v.Members) > 0 || v.EnableL3mdevRule || v.NoUnreachableDefault {
+	} else if len(v.Members) > 0 || v.EnableL3mdevRule != nil || v.NoUnreachableDefault {
 		return fmt.Errorf("vrf %q: members / enable_l3mdev_rule / no_unreachable_default require table_id (they configure the kernel device)", v.Name)
 	}
 	if v.Bridge != nil {
@@ -1614,6 +1765,7 @@ func seedVrfDevices(resMgr *netresource.ResourceManager, mgr *vrf.Manager) error
 			TableID:              mv.TableID,
 			Members:              mv.Members,
 			EnableL3mdevRule:     mv.EnableL3mdevRule,
+			L3mdevRuleOptOut:     mv.L3mdevRuleOptOut,
 			NoUnreachableDefault: mv.OptedOut(),
 			Ifindex:              mv.Ifindex,
 		}); err != nil {

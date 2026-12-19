@@ -19,6 +19,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/protobuf/proto"
 )
 
 // fakeProgrammer captures the last ingress_vrf_map / policy write so a
@@ -67,7 +68,7 @@ type fakeVrfDeviceOps struct {
 	noUnreachable map[string]bool
 }
 
-func (f *fakeVrfDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev, noUnreachable bool) (uint32, error) {
+func (f *fakeVrfDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev *bool, noUnreachable bool) (uint32, error) {
 	if f.createErr != nil {
 		return 0, f.createErr
 	}
@@ -563,7 +564,7 @@ func TestVrfServer_Show(t *testing.T) {
 func TestVrfServer_Create(t *testing.T) {
 	s, _, dev := newTestVrfServerFull()
 	resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
-		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100, EnableL3MdevRule: true}},
+		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100, EnableL3MdevRule: proto.Bool(true)}},
 	}))
 	if err != nil {
 		t.Fatalf("VrfCreate: %v", err)
@@ -1212,16 +1213,42 @@ func TestVrfServer_DeleteIsPersisted(t *testing.T) {
 }
 
 // A removal whose save fails stays in effect in memory and in the data plane,
-// the error says so, and the retry after the disk recovers saves it.
+// still emits the uncovered-member warning for a closed VRF with an attached
+// port, returns an error saying the write failed, and the retry after the disk
+// recovers saves it.
 func TestVrfServer_AcRemoveSaveFailureKeepsTheRemoval(t *testing.T) {
-	s, prog := newTestVrfServer()
+	s, prog, _ := newTestVrfServerFull()
 	store := &fakeVrfStore{}
 	s.mgr.SetStore(store)
+	fixture := func() (vrf.Links, error) {
+		return vrf.Links{
+			11:  {Name: "eth1", XDP: true, Master: 100},
+			100: {Name: "tenant-a", IsVrf: true, VrfTable: 100},
+		}, nil
+	}
+	s.links = fixture
+	s.members = portsOf(fixture)
+	s.linkByName = linkOf(fixture)
+	s.linkByIndex = linkByIndexOf(fixture)
+	s.SetDeviceAttached(func(name string) (uint32, bool) {
+		if name == "eth1" {
+			return 11, true
+		}
+		return 0, false
+	})
+	core, logs := observer.New(zap.WarnLevel)
+	s.SetLogger(zap.New(core))
 	ctx := context.Background()
+	if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("VrfCreate: %v %v", err, resp.Msg.GetErrors())
+	}
 	ac := &v1.VrfAc{InterfaceName: "eth1"}
 	if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{Name: "tenant-a", Ac: ac})); err != nil {
 		t.Fatal(err)
 	}
+	logs.TakeAll()
 	store.err = errors.New("disk full")
 	remove := func() error {
 		_, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{Name: "tenant-a", Ac: ac}))
@@ -1233,6 +1260,9 @@ func TestVrfServer_AcRemoveSaveFailureKeepsTheRemoval(t *testing.T) {
 	}
 	if v, _ := s.mgr.Get("tenant-a"); len(v.ACs) != 0 || len(prog.mapping) != 0 {
 		t.Fatalf("removal not in effect: ACs %v, map %v", v.ACs, prog.mapping)
+	}
+	if got := logs.FilterMessageSnippet("is not an access circuit of its VRF").All(); len(got) != 1 || got[0].ContextMap()["interface"] != "eth1" {
+		t.Errorf("warnings on save-failing VrfAcRemove = %v, want one for eth1", logs.All())
 	}
 	store.err = nil
 	if err := remove(); err != nil {
@@ -1384,6 +1414,8 @@ func TestVrfServer_MemberChecks(t *testing.T) {
 	s.links = func() (vrf.Links, error) {
 		return vrf.Links{11: {Name: "eth1", XDP: true, Master: 100}, 100: {Name: "vrf-cust", IsVrf: true, VrfTable: 100}}, nil
 	}
+	s.members = portsOf(s.links)
+	s.linkByName = linkOf(s.links)
 	core, logs := observer.New(zap.WarnLevel)
 	s.SetLogger(zap.New(core))
 	ctx := context.Background()
@@ -1423,6 +1455,472 @@ func TestVrfServer_MemberChecks(t *testing.T) {
 	got := logs.FilterMessageSnippet("is not an access circuit of its VRF").All()
 	if len(got) != 1 || got[0].ContextMap()["interface"] != "eth1" || got[0].ContextMap()["vrf"] != "vrf-cust" {
 		t.Errorf("warnings after the removal = %v, want one for vrf-cust / eth1", logs.All())
+	}
+}
+
+// VrfShow lists an open VRF's attached member without an AC too: local SIDs
+// take its packets. An AC removal from an open VRF still warns nothing.
+func TestVrfServer_ShowListsAnOpenVRFPort(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	s.links = func() (vrf.Links, error) {
+		return vrf.Links{11: {Name: "eth1", XDP: true, Master: 100}, 100: {Name: "vrf-open", IsVrf: true, VrfTable: 100}}, nil
+	}
+	s.members = portsOf(s.links)
+	core, logs := observer.New(zap.WarnLevel)
+	s.SetLogger(zap.New(core))
+	ctx := context.Background()
+	if _, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-open", TableId: 100, Members: []string{"eth1"}, NoUnreachableDefault: true}},
+	})); err != nil {
+		t.Fatalf("VrfCreate: %v", err)
+	}
+	resp, err := s.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := resp.Msg.GetVrfs(); len(v) != 1 || !slices.Equal(v[0].GetMembersWithoutAc(), []string{"eth1"}) {
+		t.Errorf("VrfShow = %v, want vrf-open with members_without_ac [eth1]", v)
+	}
+	if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{Name: "vrf-open", Ac: &v1.VrfAc{InterfaceName: "eth1"}})); err != nil {
+		t.Fatalf("VrfAcAdd: %v", err)
+	}
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{Name: "vrf-open", Ac: &v1.VrfAc{InterfaceName: "eth1"}})); err != nil {
+		t.Fatalf("VrfAcRemove: %v", err)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("an open VRF's AC removal warned: %v", logs.All())
+	}
+}
+
+// portsOf answers the member read from a full set of links as the kernel
+// does: the ports of the device, and the parents of their VLAN
+// subinterfaces.
+func portsOf(links func() (vrf.Links, error)) func(uint32) (vrf.Links, error) {
+	return func(dev uint32) (vrf.Links, error) {
+		all, err := links()
+		if err != nil {
+			return nil, err
+		}
+		out := vrf.Links{}
+		for i, l := range all {
+			if l.Master == dev {
+				out[i] = l
+			}
+		}
+		var vlans []vrf.LinkInfo
+		for _, l := range out {
+			vlans = append(vlans, l)
+		}
+		for _, l := range vlans {
+			if p, ok := all[l.VLANOf]; ok && l.VLANOf != 0 {
+				out[l.VLANOf] = p
+			}
+		}
+		return out, nil
+	}
+}
+
+// linkOf answers a single-interface lookup from a full set of links as
+// SnapshotLink does.
+func linkOf(links func() (vrf.Links, error)) func(string) (vrf.Links, error) {
+	return func(name string) (vrf.Links, error) {
+		all, err := links()
+		if err != nil {
+			return nil, err
+		}
+		for i, l := range all {
+			if l.Name == name {
+				return vrf.Links{i: l}, nil
+			}
+		}
+		return vrf.Links{}, nil
+	}
+}
+
+// linkByIndexOf answers a single-interface lookup by ifindex from a full set
+// of links as SnapshotLinkByIndex does.
+func linkByIndexOf(links func() (vrf.Links, error)) func(uint32) (vrf.Links, error) {
+	return func(ifindex uint32) (vrf.Links, error) {
+		all, err := links()
+		if err != nil {
+			return nil, err
+		}
+		if l, ok := all[ifindex]; ok {
+			return vrf.Links{ifindex: l}, nil
+		}
+		return vrf.Links{}, nil
+	}
+}
+
+// An AC removal on an attached interface checks only what the removed AC
+// covered: an untagged AC reads only that one link by ifindex (no VRF port
+// dump), a VLAN AC reads the VRF's ports and warns only for the removed VLAN
+// (without re-warning unrelated uncovered members), and a VRF that opted out
+// of the unreachable default reads nothing.
+func TestVrfServer_ACRemoveReadsOnlyTheVRFPorts(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	fixture := func() (vrf.Links, error) {
+		return vrf.Links{
+			11:  {Name: "eth1", XDP: true, Master: 100},
+			10:  {Name: "eth0", XDP: true},
+			13:  {Name: "eth0.7", Master: 100, VLANOf: 10, VLANID: 7},
+			100: {Name: "vrf-cust", IsVrf: true, VrfTable: 100},
+		}, nil
+	}
+	full := 0
+	s.links = func() (vrf.Links, error) { full++; return fixture() }
+	var read []uint32
+	ports := portsOf(fixture)
+	s.members = func(dev uint32) (vrf.Links, error) { read = append(read, dev); return ports(dev) }
+	var lookedUp []uint32
+	byIndex := linkByIndexOf(fixture)
+	s.linkByIndex = func(idx uint32) (vrf.Links, error) { lookedUp = append(lookedUp, idx); return byIndex(idx) }
+	// The only read by name is the closed VRF's device, once per removal.
+	var byName []string
+	devByName := linkOf(fixture)
+	s.linkByName = func(name string) (vrf.Links, error) { byName = append(byName, name); return devByName(name) }
+	s.SetDeviceAttached(func(name string) (uint32, bool) {
+		switch name {
+		case "eth0":
+			return 10, true
+		case "eth1":
+			return 11, true
+		default:
+			return 0, false
+		}
+	})
+	core, logs := observer.New(zap.WarnLevel)
+	s.SetLogger(zap.New(core))
+	ctx := context.Background()
+	for _, v := range []*v1.Vrf{{Name: "vrf-cust", TableId: 100}, {Name: "vrf-open", TableId: 200, NoUnreachableDefault: true}} {
+		if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{v}})); err != nil || len(resp.Msg.Errors) != 0 {
+			t.Fatalf("VrfCreate %s: %v %v", v.Name, err, resp.Msg.GetErrors())
+		}
+	}
+	for _, ac := range []struct {
+		vrf string
+		ac  *v1.VrfAc
+	}{
+		{"vrf-cust", &v1.VrfAc{InterfaceName: "eth1"}},
+		{"vrf-cust", &v1.VrfAc{InterfaceName: "eth0", Vlan: 7}},
+		{"vrf-open", &v1.VrfAc{InterfaceName: "eth0", Vlan: 9}},
+	} {
+		if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{Name: ac.vrf, Ac: ac.ac})); err != nil {
+			t.Fatalf("VrfAcAdd %s %v: %v", ac.vrf, ac.ac, err)
+		}
+	}
+	full, read, lookedUp, byName = 0, nil, nil, nil
+	logs.TakeAll()
+
+	for _, ac := range []*v1.VrfAc{{InterfaceName: "eth1"}, {InterfaceName: "eth0", Vlan: 7}} {
+		if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{Name: "vrf-cust", Ac: ac})); err != nil {
+			t.Fatalf("VrfAcRemove %v: %v", ac, err)
+		}
+	}
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{Name: "vrf-open", Ac: &v1.VrfAc{InterfaceName: "eth0", Vlan: 9}})); err != nil {
+		t.Fatalf("VrfAcRemove vrf-open: %v", err)
+	}
+	if full != 0 {
+		t.Errorf("the AC removals listed every link %d times, want 0", full)
+	}
+	if !slices.Equal(lookedUp, []uint32{11}) {
+		t.Errorf("single-link lookups %v, want [11] for the untagged AC", lookedUp)
+	}
+	if !slices.Equal(read, []uint32{100}) {
+		t.Errorf("member dumps %v, want [100] only for the VLAN AC removal", read)
+	}
+	if !slices.Equal(byName, []string{"vrf-cust", "vrf-cust"}) {
+		t.Errorf("reads by name %v, want the closed VRF's device once per removal, none for the open VRF", byName)
+	}
+	var warned []string
+	for _, e := range logs.FilterMessageSnippet("is not an access circuit of its VRF").All() {
+		warned = append(warned, e.ContextMap()["interface"].(string))
+	}
+	if !slices.Equal(warned, []string{"eth1", "eth0.7"}) {
+		t.Errorf("warned for %v, want [eth1 eth0.7] without re-warning eth1", warned)
+	}
+}
+
+// TestVrfServer_ACRemoveSkipsRTNLWhenDetached verifies the Pod DEL path: once
+// DetachDevice has cleanly removed the pod veth from Vinbero's attached set,
+// removing its AC from a closed VRF makes zero RTNL calls (neither dumpPorts
+// nor single-link lookup) and emits no warning, while VrfShow still reports
+// any uncovered attached member.
+func TestVrfServer_ACRemoveSkipsRTNLWhenDetached(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	s.resolve = func(name string) (uint32, error) {
+		switch name {
+		case "eth1":
+			return 11, nil
+		case "vb0":
+			return 20, nil
+		default:
+			return 0, fmt.Errorf("no such interface %q", name)
+		}
+	}
+	attached := map[string]uint32{"vb0": 20, "eth1": 11}
+	fixture := func() (vrf.Links, error) {
+		_, vbAttached := attached["vb0"]
+		return vrf.Links{
+			11:  {Name: "eth1", XDP: true, Master: 100},
+			20:  {Name: "vb0", XDP: vbAttached, Master: 100},
+			100: {Name: "vrf-cust", IsVrf: true, VrfTable: 100},
+		}, nil
+	}
+	fullCalls, memberCalls, linkNameCalls, linkIdxCalls := 0, 0, 0, 0
+	s.links = func() (vrf.Links, error) { fullCalls++; return fixture() }
+	ports := portsOf(fixture)
+	byName := linkOf(fixture)
+	byIndex := linkByIndexOf(fixture)
+	s.members = func(dev uint32) (vrf.Links, error) { memberCalls++; return ports(dev) }
+	s.linkByName = func(name string) (vrf.Links, error) { linkNameCalls++; return byName(name) }
+	s.linkByIndex = func(idx uint32) (vrf.Links, error) { linkIdxCalls++; return byIndex(idx) }
+	s.SetDeviceAttached(func(name string) (uint32, bool) { idx, ok := attached[name]; return idx, ok })
+	core, logs := observer.New(zap.WarnLevel)
+	s.SetLogger(zap.New(core))
+
+	ctx := context.Background()
+	if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("VrfCreate: %v %v", err, resp.Msg.GetErrors())
+	}
+	if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+		Name: "vrf-cust", Ac: &v1.VrfAc{InterfaceName: "vb0"},
+	})); err != nil {
+		t.Fatalf("VrfAcAdd: %v", err)
+	}
+
+	// Pod DEL order: DetachDevice runs first, then VrfAcRemove.
+	delete(attached, "vb0")
+	fullCalls, memberCalls, linkNameCalls, linkIdxCalls = 0, 0, 0, 0
+	logs.TakeAll()
+
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{
+		Name: "vrf-cust", Ac: &v1.VrfAc{InterfaceName: "vb0"},
+	})); err != nil {
+		t.Fatalf("VrfAcRemove: %v", err)
+	}
+	if fullCalls != 0 || memberCalls != 0 || linkNameCalls != 0 || linkIdxCalls != 0 {
+		t.Fatalf("detached VrfAcRemove made RTNL calls: full=%d members=%d byName=%d byIndex=%d, want 0/0/0/0",
+			fullCalls, memberCalls, linkNameCalls, linkIdxCalls)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("detached VrfAcRemove logged warnings (should not re-warn eth1): %v", logs.All())
+	}
+
+	// VrfShow still inspects kernel links and reports the uncovered eth1.
+	resp, err := s.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{}))
+	if err != nil {
+		t.Fatalf("VrfShow: %v", err)
+	}
+	if got := resp.Msg.GetVrfs()[0].GetMembersWithoutAc(); !slices.Equal(got, []string{"eth1"}) {
+		t.Errorf("VrfShow members_without_ac = %v, want [eth1]", got)
+	}
+
+	// Warning runs after VrfServer.mu is unlocked: a callback inside linkByIndex
+	// must be able to acquire s.mu without deadlocking.
+	if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+		Name: "vrf-cust", Ac: &v1.VrfAc{InterfaceName: "eth1"},
+	})); err != nil {
+		t.Fatalf("VrfAcAdd eth1: %v", err)
+	}
+	lockFree := false
+	s.linkByIndex = func(idx uint32) (vrf.Links, error) {
+		s.mu.Lock()
+		lockFree = true
+		s.mu.Unlock()
+		return byIndex(idx)
+	}
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{
+		Name: "vrf-cust", Ac: &v1.VrfAc{InterfaceName: "eth1"},
+	})); err != nil {
+		t.Fatalf("VrfAcRemove eth1: %v", err)
+	}
+	if !lockFree {
+		t.Error("warnMembersWithoutAC did not run linkByIndex")
+	}
+	if got := logs.FilterMessageSnippet("is not an access circuit of its VRF").All(); len(got) != 1 || got[0].ContextMap()["interface"] != "eth1" {
+		t.Errorf("attached eth1 removal warnings = %v, want one for eth1", logs.All())
+	}
+}
+
+// TestVrfServer_ACRemoveWarnsOnRenamedAttachedInterface verifies that removing
+// an AC by its original name still warns if the attached interface was renamed
+// in the kernel — both for untagged ports (checked by ifindex, 0 dumps) and
+// for VLAN subinterfaces whose parent was renamed (without warning unrelated
+// members or sibling VLANs).
+func TestVrfServer_ACRemoveWarnsOnRenamedAttachedInterface(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	eth1Name := "eth1"
+	eth0Name := "eth0"
+	fixture := func() (vrf.Links, error) {
+		return vrf.Links{
+			11:  {Name: eth1Name, XDP: true, Master: 100},
+			10:  {Name: eth0Name, XDP: true},
+			13:  {Name: "eth0.7", Master: 100, VLANOf: 10, VLANID: 7},
+			14:  {Name: "eth0.8", Master: 100, VLANOf: 10, VLANID: 8},
+			15:  {Name: "eth2", XDP: true, Master: 100},
+			100: {Name: "vrf-cust", IsVrf: true, VrfTable: 100},
+		}, nil
+	}
+	fullCalls := 0
+	var memberCalls, idxCalls []uint32
+	s.links = func() (vrf.Links, error) { fullCalls++; return fixture() }
+	ports := portsOf(fixture)
+	byIndex := linkByIndexOf(fixture)
+	s.members = func(dev uint32) (vrf.Links, error) { memberCalls = append(memberCalls, dev); return ports(dev) }
+	s.linkByIndex = func(idx uint32) (vrf.Links, error) { idxCalls = append(idxCalls, idx); return byIndex(idx) }
+	s.linkByName = linkOf(fixture) // the VRF's device, read by name
+	s.SetDeviceAttached(func(name string) (uint32, bool) {
+		switch name {
+		case "eth0":
+			return 10, true
+		case "eth1":
+			return 11, true
+		default:
+			return 0, false
+		}
+	})
+	core, logs := observer.New(zap.WarnLevel)
+	s.SetLogger(zap.New(core))
+	ctx := context.Background()
+	if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("VrfCreate: %v %v", err, resp.Msg.GetErrors())
+	}
+	for _, ac := range []*v1.VrfAc{{InterfaceName: "eth1"}, {InterfaceName: "eth0", Vlan: 7}} {
+		if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{Name: "vrf-cust", Ac: ac})); err != nil {
+			t.Fatalf("VrfAcAdd %v: %v", ac, err)
+		}
+	}
+
+	// Rename both attached interfaces in the kernel; ifindexes 11 and 10 stay
+	// unchanged and Vinbero's attachment records still track them under the
+	// names used at AttachDevice time.
+	eth1Name = "eth1-renamed"
+	eth0Name = "eth0-renamed"
+	fullCalls, memberCalls, idxCalls = 0, nil, nil
+	logs.TakeAll()
+
+	// 1. Untagged AC removed under old name "eth1": must look up ifindex 11 and warn.
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{
+		Name: "vrf-cust", Ac: &v1.VrfAc{InterfaceName: "eth1"},
+	})); err != nil {
+		t.Fatalf("VrfAcRemove untagged eth1: %v", err)
+	}
+	if fullCalls != 0 || len(memberCalls) != 0 || !slices.Equal(idxCalls, []uint32{11}) {
+		t.Fatalf("renamed untagged AC calls: full=%d members=%v byIndex=%v, want 0/[]/[11]",
+			fullCalls, memberCalls, idxCalls)
+	}
+	if got := logs.FilterMessageSnippet("is not an access circuit of its VRF").All(); len(got) != 1 || got[0].ContextMap()["interface"] != "eth1-renamed" {
+		t.Fatalf("renamed untagged AC warnings = %v, want single warning for eth1-renamed", logs.All())
+	}
+
+	// 2. VLAN AC removed under old parent name "eth0" VLAN 7: must warn eth0.7
+	// only (not sibling eth0.8 and not unrelated eth2 or eth1-renamed).
+	logs.TakeAll()
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{
+		Name: "vrf-cust", Ac: &v1.VrfAc{InterfaceName: "eth0", Vlan: 7},
+	})); err != nil {
+		t.Fatalf("VrfAcRemove VLAN eth0.7: %v", err)
+	}
+	if !slices.Equal(memberCalls, []uint32{100}) {
+		t.Fatalf("renamed VLAN AC member dumps = %v, want [100]", memberCalls)
+	}
+	if got := logs.FilterMessageSnippet("is not an access circuit of its VRF").All(); len(got) != 1 || got[0].ContextMap()["interface"] != "eth0.7" {
+		t.Fatalf("renamed VLAN AC warnings = %v, want single warning for eth0.7", logs.All())
+	}
+}
+
+// TestVrfServer_ACRemoveWarnsOnUncertainDetach verifies both conservative
+// fallbacks when attachment state is uncertain: a known ifindex (e.g. failed
+// Unpin on detach) queries that link by ifindex and warns if XDP is still
+// active, and an unknown ifindex (0, true) falls back to checking the VRF's
+// ports.
+func TestVrfServer_ACRemoveWarnsOnUncertainDetach(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	s.resolve = func(name string) (uint32, error) {
+		switch name {
+		case "vb0":
+			return 20, nil
+		case "eth1":
+			return 11, nil
+		default:
+			return 0, fmt.Errorf("no such interface %q", name)
+		}
+	}
+	fixture := func() (vrf.Links, error) {
+		return vrf.Links{
+			20:  {Name: "vb0", XDP: true, Master: 100},
+			11:  {Name: "eth1", XDP: true, Master: 100},
+			100: {Name: "vrf-cust", IsVrf: true, VrfTable: 100},
+		}, nil
+	}
+	var memberCalls, idxCalls []uint32
+	ports := portsOf(fixture)
+	byIndex := linkByIndexOf(fixture)
+	s.links = fixture
+	s.members = func(dev uint32) (vrf.Links, error) { memberCalls = append(memberCalls, dev); return ports(dev) }
+	s.linkByIndex = func(idx uint32) (vrf.Links, error) { idxCalls = append(idxCalls, idx); return byIndex(idx) }
+	s.linkByName = linkOf(fixture) // the VRF's device, read by name
+	s.SetDeviceAttached(func(name string) (uint32, bool) {
+		switch name {
+		case "vb0":
+			return 20, true // failed detach retained ifindex
+		case "eth1":
+			return 0, true // uncertain with unknown ifindex
+		default:
+			return 0, false
+		}
+	})
+	core, logs := observer.New(zap.WarnLevel)
+	s.SetLogger(zap.New(core))
+	ctx := context.Background()
+	if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("VrfCreate: %v %v", err, resp.Msg.GetErrors())
+	}
+	for _, ifname := range []string{"vb0", "eth1"} {
+		if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+			Name: "vrf-cust", Ac: &v1.VrfAc{InterfaceName: ifname},
+		})); err != nil {
+			t.Fatalf("VrfAcAdd %s: %v", ifname, err)
+		}
+	}
+	logs.TakeAll()
+
+	// 1. Uncertain detach with known ifindex 20: checks ifindex 20 and warns.
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{
+		Name: "vrf-cust", Ac: &v1.VrfAc{InterfaceName: "vb0"},
+	})); err != nil {
+		t.Fatalf("VrfAcRemove vb0: %v", err)
+	}
+	if !slices.Equal(idxCalls, []uint32{20}) || len(memberCalls) != 0 {
+		t.Fatalf("known-ifindex uncertain detach calls: byIndex=%v members=%v, want [20]/[]", idxCalls, memberCalls)
+	}
+	if got := logs.FilterMessageSnippet("is not an access circuit of its VRF").All(); len(got) != 1 || got[0].ContextMap()["interface"] != "vb0" {
+		t.Fatalf("known-ifindex uncertain detach warnings = %v, want one for vb0", logs.All())
+	}
+
+	// 2. Uncertain attach with unknown ifindex (0, true): falls back to VRF port dump.
+	logs.TakeAll()
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{
+		Name: "vrf-cust", Ac: &v1.VrfAc{InterfaceName: "eth1"},
+	})); err != nil {
+		t.Fatalf("VrfAcRemove eth1: %v", err)
+	}
+	if !slices.Equal(memberCalls, []uint32{100}) {
+		t.Fatalf("unknown-ifindex uncertain attach member dumps = %v, want [100]", memberCalls)
+	}
+	var warned []string
+	for _, e := range logs.FilterMessageSnippet("is not an access circuit of its VRF").All() {
+		warned = append(warned, e.ContextMap()["interface"].(string))
+	}
+	if !slices.Contains(warned, "eth1") {
+		t.Fatalf("unknown-ifindex uncertain attach warnings = %v, want eth1 included", warned)
 	}
 }
 
@@ -1846,5 +2344,239 @@ func TestVrfServer_GoneACRemovalWrittenWithoutASaveOfItsOwn(t *testing.T) {
 				t.Errorf("the removal of vb-a was not written: saved %v", last.RuntimeACs)
 			}
 		})
+	}
+}
+
+// VrfShow reads the host's interfaces once for the member check, unless the
+// request skips it: then members_without_ac is empty, nothing is read, and
+// the rest of the answer is the same.
+func TestVrfServer_ShowSkipMemberCheck(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	dumps := 0
+	s.links = func() (vrf.Links, error) {
+		dumps++
+		return vrf.Links{11: {Name: "eth1", XDP: true, Master: 100}, 100: {Name: "vrf-cust", IsVrf: true, VrfTable: 100}}, nil
+	}
+	ctx := context.Background()
+	if _, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100, Members: []string{"eth1"}}},
+	})); err != nil {
+		t.Fatalf("VrfCreate: %v", err)
+	}
+	show := func(skip bool) *v1.VrfShowResponse {
+		t.Helper()
+		dumps = 0
+		resp, err := s.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: skip}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.Msg
+	}
+	full := show(false)
+	if dumps != 1 || len(full.GetVrfs()) != 1 || !slices.Equal(full.GetVrfs()[0].GetMembersWithoutAc(), []string{"eth1"}) {
+		t.Fatalf("full show: %d link reads, %v; want 1 read and eth1 uncovered", dumps, full.GetVrfs())
+	}
+	light := show(true)
+	if dumps != 0 {
+		t.Errorf("show skipping the member check read the links %d times", dumps)
+	}
+	want := proto.Clone(full).(*v1.VrfShowResponse)
+	want.GetVrfs()[0].MembersWithoutAc = nil
+	if !proto.Equal(light, want) {
+		t.Errorf("show skipping the member check = %v, want %v", light, want)
+	}
+}
+
+type l3mdevKeeperCalls struct{ need [][]string }
+
+func (k *l3mdevKeeperCalls) KeepL3mdevRule(need, _ []string, _ map[string][]uint32) {
+	k.need = append(k.need, need)
+}
+
+// VrfCreate that gives an ingress-only VRF with ACs its kernel device tells
+// the l3mdev rule keeper, which then counts the VRF.
+func TestVrfServer_CreateDeviceForAVRFWithACsKeepsTheL3mdevRule(t *testing.T) {
+	s, _ := newTestVrfServer()
+	k := &l3mdevKeeperCalls{}
+	s.mgr.SetL3mdevRuleKeeper(k)
+	if _, err := s.VrfAcAdd(context.Background(), connect.NewRequest(&v1.VrfAcAddRequest{
+		Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: "eth0", Vlan: 100},
+	})); err != nil {
+		t.Fatalf("VrfAcAdd: %v", err)
+	}
+	resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("VrfCreate: %v %v", err, resp.Msg.GetErrors())
+	}
+	if len(k.need) == 0 || !slices.Equal(k.need[len(k.need)-1], []string{"tenant-a"}) {
+		t.Errorf("keeper calls %v, want the last one to need [tenant-a]", k.need)
+	}
+}
+
+// After an AC removal, the check reads the ports of the VRF's device found
+// by name, not of the ifindex its record stored (100 here, now a bridge's):
+// a device that moved is read where it is, and a device that is gone has no
+// members to warn about.
+func TestVrfServer_ACRemoveFindsTheDeviceByName(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		live       bool
+		wantRead   []uint32
+		wantWarned []string
+	}{
+		{"device moved", true, []uint32{300}, []string{"eth0.7"}},
+		{"device gone", false, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := newTestVrfServerFull()
+			fixture := func() (vrf.Links, error) {
+				l := vrf.Links{
+					10:  {Name: "eth0", XDP: true},
+					100: {Name: "br0"},
+					13:  {Name: "eth0.7", Master: 100, VLANOf: 10, VLANID: 7},
+				}
+				if tc.live {
+					l[300] = vrf.LinkInfo{Name: "vrf-cust", IsVrf: true, VrfTable: 100}
+					l[13] = vrf.LinkInfo{Name: "eth0.7", Master: 300, VLANOf: 10, VLANID: 7}
+				}
+				return l, nil
+			}
+			s.links = fixture
+			ports := portsOf(fixture)
+			var read []uint32
+			s.members = func(dev uint32) (vrf.Links, error) { read = append(read, dev); return ports(dev) }
+			s.linkByName = linkOf(fixture)
+			s.linkByIndex = linkByIndexOf(fixture)
+			s.SetDeviceAttached(func(name string) (uint32, bool) { return 10, name == "eth0" })
+			core, logs := observer.New(zap.WarnLevel)
+			s.SetLogger(zap.New(core))
+			ctx := context.Background()
+			if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+				Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100}},
+			})); err != nil || len(resp.Msg.Errors) != 0 {
+				t.Fatalf("VrfCreate: %v %v", err, resp.Msg.GetErrors())
+			}
+			if v, _ := s.mgr.Get("vrf-cust"); v.Device == nil || v.Device.Ifindex != 100 {
+				t.Fatalf("vrf-cust's record = %+v, want the stored ifindex 100", v.Device)
+			}
+			ac := &v1.VrfAc{InterfaceName: "eth0", Vlan: 7}
+			if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{Name: "vrf-cust", Ac: ac})); err != nil {
+				t.Fatalf("VrfAcAdd: %v", err)
+			}
+			read = nil
+			logs.TakeAll()
+			if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{Name: "vrf-cust", Ac: ac})); err != nil {
+				t.Fatalf("VrfAcRemove: %v", err)
+			}
+			if !slices.Equal(read, tc.wantRead) {
+				t.Errorf("member dumps %v, want %v", read, tc.wantRead)
+			}
+			var warned []string
+			for _, e := range logs.FilterMessageSnippet("is not an access circuit of its VRF").All() {
+				warned = append(warned, e.ContextMap()["interface"].(string))
+			}
+			if !slices.Equal(warned, tc.wantWarned) {
+				t.Errorf("warned for %v, want %v", warned, tc.wantWarned)
+			}
+		})
+	}
+}
+
+// VrfShow does not list a port of the link that took a closed VRF's stored
+// ifindex after its device went outside Vinbero.
+func TestVrfServer_ShowIgnoresAStaleDevice(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	s.links = func() (vrf.Links, error) {
+		return vrf.Links{11: {Name: "eth1", XDP: true, Master: 100}, 100: {Name: "br0"}}, nil
+	}
+	ctx := context.Background()
+	if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("VrfCreate: %v %v", err, resp.Msg.GetErrors())
+	}
+	resp, err := s.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := resp.Msg.GetVrfs(); len(v) != 1 || len(v[0].GetMembersWithoutAc()) != 0 {
+		t.Errorf("VrfShow = %v, want vrf-cust with no members_without_ac", v)
+	}
+}
+
+// A closed VRF's device renamed outside Vinbero: the AC removal finds no
+// device by name, reads the one link at the stored ifindex, and warns that
+// the device is not found by name; it names no member under the VRF.
+func TestVrfServer_ACRemoveWarnsAboutARenamedDevice(t *testing.T) {
+	s, _, _ := newTestVrfServerFull()
+	fixture := func() (vrf.Links, error) {
+		return vrf.Links{
+			10:  {Name: "eth0", XDP: true},
+			100: {Name: "vrf-cust-renamed", IsVrf: true, VrfTable: 100},
+			13:  {Name: "eth0.7", Master: 100, VLANOf: 10, VLANID: 7},
+		}, nil
+	}
+	s.links = fixture
+	ports := portsOf(fixture)
+	var read []uint32
+	s.members = func(dev uint32) (vrf.Links, error) { read = append(read, dev); return ports(dev) }
+	s.linkByName = linkOf(fixture)
+	byIndex := linkByIndexOf(fixture)
+	var lookedUp []uint32
+	s.linkByIndex = func(idx uint32) (vrf.Links, error) { lookedUp = append(lookedUp, idx); return byIndex(idx) }
+	s.SetDeviceAttached(func(name string) (uint32, bool) { return 10, name == "eth0" })
+	core, logs := observer.New(zap.WarnLevel)
+	s.SetLogger(zap.New(core))
+	ctx := context.Background()
+	if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-cust", TableId: 100}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("VrfCreate: %v %v", err, resp.Msg.GetErrors())
+	}
+	ac := &v1.VrfAc{InterfaceName: "eth0", Vlan: 7}
+	if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{Name: "vrf-cust", Ac: ac})); err != nil {
+		t.Fatalf("VrfAcAdd: %v", err)
+	}
+	read, lookedUp = nil, nil
+	logs.TakeAll()
+	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{Name: "vrf-cust", Ac: ac})); err != nil {
+		t.Fatalf("VrfAcRemove: %v", err)
+	}
+	if len(read) != 0 || !slices.Equal(lookedUp, []uint32{100}) {
+		t.Errorf("reads: member dumps %v, by ifindex %v; want none and [100]", read, lookedUp)
+	}
+	if n := logs.FilterMessageSnippet("is not an access circuit of its VRF").Len(); n != 0 {
+		t.Errorf("%d member warnings, want none: %v", n, logs.All())
+	}
+	dev := logs.FilterMessageSnippet("VRF device not found by name").All()
+	if len(dev) != 1 || dev[0].ContextMap()["vrf"] != "vrf-cust" || dev[0].ContextMap()["device"] != "vrf-cust-renamed" {
+		t.Errorf("warnings = %v, want one that vrf-cust's device is not found by name", logs.All())
+	}
+}
+
+// The check a SID add runs warns, from its one read, about a VRF whose
+// device sits renamed at its stored ifindex, and names no port under it.
+func TestVrfPortCheckWarnsAboutARenamedDevice(t *testing.T) {
+	m := vrf.NewManager()
+	if _, err := m.SetDevice("blue", vrf.Device{TableID: 100, Ifindex: 20, NoUnreachableDefault: true}); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	read := func() (vrf.Links, error) {
+		reads++
+		return vrf.Links{
+			9:  {Name: "eth9", XDP: true, Master: 20},
+			20: {Name: "blue-renamed", IsVrf: true, VrfTable: 100},
+		}, nil
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	ports, err := vrfPortCheck(m, &sync.Mutex{}, read, zap.New(core))()
+	if err != nil || len(ports) != 0 || reads != 1 {
+		t.Errorf("check = %v, %v after %d reads; want no port after one read", ports, err, reads)
+	}
+	if n := logs.FilterMessageSnippet("VRF device not found by name").Len(); n != 1 {
+		t.Errorf("warnings = %v, want one that blue's device is not found by name", logs.All())
 	}
 }

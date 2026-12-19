@@ -356,6 +356,14 @@ struct sid_function_entry {
     __u16 aux_index;              // Index into sid_aux_map (0 = no aux)
 } __attribute__((packed));
 
+// sid_entry_is_held: the entry is the held marker (action 0, flavor 0xFF,
+// no aux) the control plane leaves at a removed SID's address while it is
+// held. It is not a SID: its packets are dropped.
+static __always_inline int sid_entry_is_held(const struct sid_function_entry *e)
+{
+    return e->action == 0 && e->flavor == 0xFF && e->aux_index == 0;
+}
+
 // SID Auxiliary entry – action-specific fields (ARRAY map value)
 // Discriminated by sid_function_entry.action. Size is pinned at
 // SID_AUX_PLUGIN_RAW_MAX by the plugin_raw variant (see below), so adding
@@ -412,10 +420,15 @@ struct sid_aux_entry {
         // Replaces the former end_b6_policy_map (LPM trie).
         struct headend_entry b6_policy;                    // 208 bytes
 
-        // End.T/DT4/DT6/DT46: VRF-aware FIB lookup target.
+        // End.T/DT4/DT6/DT46: VRF-aware FIB lookup target. uT and
+        // End.T(REPLACE) alias it through their leading bytes (usid).
+        // vrf_device is 1 when the control plane bound the SID to a VRF
+        // device: the lookup then reads that VRF's table only
+        // (SRV6_FIB_VRF_DEV in core/srv6_fib.h).
         struct {
             __u32 vrf_ifindex;
-        } l3vrf;                                           // 4 bytes
+            __u8 vrf_device;
+        } l3vrf;                                           // 5 bytes
 
         // End.AS/AD forward direction (service programming proxy).
         // inner_type is a single SVC_INNER_* bit: the one payload type the

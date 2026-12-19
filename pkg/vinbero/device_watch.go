@@ -90,9 +90,17 @@ func subscribeLinks(ns netns.NsHandle, st *netlinksub.State) (<-chan netlink.Lin
 	return updates, sub, nil
 }
 
+// linkLookup is the netlink.Handle surface the link watcher reads.
+// *netlink.Handle satisfies it directly; tests substitute a counting fake.
+type linkLookup interface {
+	LinkByName(name string) (netlink.Link, error)
+	LinkByIndex(index int) (netlink.Link, error)
+	LinkList() ([]netlink.Link, error)
+}
+
 // watchOnce runs one subscription until it ends (true) or done is closed
 // (false), and closes it.
-func (v *Vinbero) watchOnce(h *netlink.Handle, updates <-chan netlink.LinkUpdate, sub chan struct{}, done <-chan struct{}) bool {
+func (v *Vinbero) watchOnce(h linkLookup, updates <-chan netlink.LinkUpdate, sub chan struct{}, done <-chan struct{}) bool {
 	defer func() {
 		close(sub)
 		// The subscription's reader may block on a full channel; drained,
@@ -123,7 +131,7 @@ func (v *Vinbero) watchOnce(h *netlink.Handle, updates <-chan netlink.LinkUpdate
 // handleLinkUpdate acts on one link update of the subscription: it follows
 // a rename or a new hardware address, and forgets the attachment and the
 // headend_l2 entries of an interface whose deletion it confirms.
-func (v *Vinbero) handleLinkUpdate(h *netlink.Handle, u netlink.LinkUpdate) {
+func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 	if u.Family == unix.AF_BRIDGE {
 		// A port leaving a bridge also sends RTM_DELLINK (family
 		// AF_BRIDGE) while the interface lives on.
@@ -144,24 +152,55 @@ func (v *Vinbero) handleLinkUpdate(h *netlink.Handle, u netlink.LinkUpdate) {
 		return
 	}
 	name, ifindex := u.Attrs().Name, u.Attrs().Index
-	if l, err := h.LinkByName(name); err == nil && l.Attrs().Index == ifindex {
-		return
-	} else if err != nil && !errors.As(err, &netlink.LinkNotFoundError{}) {
-		v.logger.Warn("device watch: confirm deletion", zap.String("device", name), zap.Error(err))
+	attached := v.hasAttachment(name, ifindex)
+	hasL2 := v.hasHeadendL2(uint32(ifindex))
+	if !attached && !hasL2 {
 		return
 	}
-	v.linkDeleted(name, ifindex)
-	// The name is confirmed gone, but a new interface can already
-	// hold the ifindex; check it before touching its entries.
-	if _, err := h.LinkByIndex(ifindex); errors.As(err, &netlink.LinkNotFoundError{}) {
-		v.deleteHeadendL2(func(i uint32) bool { return i == uint32(ifindex) })
+	if attached {
+		if l, err := h.LinkByName(name); err == nil && l.Attrs().Index == ifindex {
+			return
+		} else if err != nil && !errors.As(err, &netlink.LinkNotFoundError{}) {
+			v.logger.Warn("device watch: confirm deletion", zap.String("device", name), zap.Error(err))
+			return
+		}
+		v.linkDeleted(name, ifindex)
+	}
+	if hasL2 {
+		// A new interface can already hold the ifindex; check it before
+		// touching its entries.
+		if _, err := h.LinkByIndex(ifindex); errors.As(err, &netlink.LinkNotFoundError{}) {
+			v.deleteHeadendL2(func(i uint32) bool { return i == uint32(ifindex) })
+		}
+	}
+}
+
+func (v *Vinbero) hasAttachment(name string, ifindex int) bool {
+	v.devMu.Lock()
+	a, ok := v.attached[name]
+	v.devMu.Unlock()
+	return ok && a.Ifindex == ifindex
+}
+
+func (v *Vinbero) hasHeadendL2(ifindex uint32) bool {
+	if ifindex == 0 {
+		return false
+	}
+	switch {
+	case v.l2 != nil:
+		return v.l2.hasIfindex(ifindex)
+	case v.mapOps != nil:
+		has, err := v.mapOps.HasHeadendL2(ifindex)
+		return err != nil || has
+	default:
+		return false
 	}
 }
 
 // sweepLinks compares the attachments and headend_l2 entries with the
 // interfaces that exist, which catches a deletion the subscription missed and
 // retries a removal that failed.
-func (v *Vinbero) sweepLinks(h *netlink.Handle) {
+func (v *Vinbero) sweepLinks(h linkLookup) {
 	present, err := linkIndexes(h.LinkList())
 	if err != nil {
 		v.logger.Warn("device watch: sweep", zap.Error(err))
@@ -189,7 +228,7 @@ func (v *Vinbero) linkDeleted(name string, ifindex int) {
 // missed and, with pinned maps, one that happened while the daemon was down.
 // present may predate an interface created since, so an ifindex missing from
 // it is confirmed gone before its entries are removed.
-func (v *Vinbero) pruneHeadendL2(h *netlink.Handle, present map[string]int) {
+func (v *Vinbero) pruneHeadendL2(h linkLookup, present map[string]int) {
 	live := make(map[uint32]struct{}, len(present))
 	for _, ifindex := range present {
 		live[uint32(ifindex)] = struct{}{}

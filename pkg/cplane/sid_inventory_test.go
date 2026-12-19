@@ -11,6 +11,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 func inventoryLocator() locator.Locator {
@@ -38,7 +39,7 @@ func persistentSet(t *testing.T, store *Store, alloc *locator.Manager, sids SIDF
 	case *interruptedSIDInstall:
 		f.grants = grants
 	}
-	s := NewLocalSIDSet(alloc, sids, grants, resolve)
+	s := NewLocalSIDSet(alloc, sids, grants, byIfindex(resolve))
 	if err := s.enablePersistence(store); err != nil {
 		t.Fatal(err)
 	}
@@ -268,9 +269,9 @@ type interruptedSIDInstall struct {
 	dropOwner   bool
 }
 
-func (f *interruptedSIDInstall) CreateSidFunction(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error {
+func (f *interruptedSIDInstall) CreateSidFunctionAs(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error {
 	if f.afterCreate {
-		if err := f.fakeSIDOps.CreateSidFunction(prefix, e, aux, owner); err != nil {
+		if err := f.fakeSIDOps.CreateSidFunctionAs(prefix, e, aux, owner, id); err != nil {
 			return err
 		}
 		if f.dropOwner {

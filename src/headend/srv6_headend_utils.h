@@ -144,9 +144,17 @@ static __always_inline int copy_segments_to_srh_reduced(
             void *dst = srh_segments + (i * 16);
             if (dst + 16 > data_end)
                 return -1;
-            __u8 idx = num_segments - 1 - i;
+            __u64 idx = num_segments - 1 - i;
             if (idx >= MAX_SEGMENTS)
                 return -1;
+            // Bound idx again in the register that indexes segments. clang
+            // may test one copy of idx and index with another it reloads
+            // from the stack, and the 6.6 verifier does not carry a bound
+            // from one copy to another (no scalar ID on spill; later kernels
+            // assign one). Never taken: the test above already returned.
+            asm volatile("if %[idx] < %[max] goto +1\n\t%[idx] = 0"
+                         : [idx] "+r"(idx)
+                         : [max] "i"(MAX_SEGMENTS));
             __builtin_memcpy(dst, &segments[idx], 16);
         }
     }

@@ -137,10 +137,12 @@ static __always_inline int process_untagged_packet(
 SEC("xdp_vinbero_main")
 int vinbero_main(struct xdp_md *ctx)
 {
-    // Native xdp-mode BUM: the devmap egress program trusts metadata, so
-    // none may come from outside this program (see core/xdp_redirect.h).
-    if (bum_xdp_native)
-        xdp_meta_clear(ctx);
+    // The tc ingress program (the decap hand-over, core/decap_meta.h, and
+    // tc-mode BUM) and the native xdp-mode BUM devmap egress program trust
+    // metadata, so none may come from outside this program: a frame
+    // redirected in from another XDP program keeps that program's metadata
+    // (see core/xdp_redirect.h).
+    xdp_meta_clear(ctx);
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;

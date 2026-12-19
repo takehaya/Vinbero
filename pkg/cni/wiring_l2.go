@@ -17,16 +17,12 @@ import (
 // (vrf 0) or forwarded before the bridge domain owns it.
 func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf *NetConf, args *skel.CmdArgs, a *Attachment, tmpIf string) (*current.Result, error) {
 	if err := store.withNodeLock(func() error { return p.provisionBridgeDomain(ctx, daemon, conf) }); err != nil {
-		return nil, err
+		return nil, vethNotCreatedError{err}
 	}
 
-	veth, err := p.Net.CreateVeth(args.Netns, args.IfName, a.HostVeth, tmpIf, conf.MTU)
+	veth, err := p.createVeth(store, conf, args, a, tmpIf)
 	if err != nil {
 		return nil, err
-	}
-	a.PodMAC, a.HostMAC = veth.PodMAC.String(), veth.HostMAC.String()
-	if err := store.Put(*a); err != nil {
-		return nil, fmt.Errorf("record attachment: %w", err)
 	}
 
 	if err := daemon.AddBridgeMember(ctx, conf.VRF, a.HostVeth); err != nil {
@@ -132,7 +128,9 @@ func (p *Plugin) checkL2(ctx context.Context, daemon Daemon, conf *NetConf, args
 	if err := p.IPAM.Check(ctx, conf.IPAM.Type, args.StdinData); err != nil && !checkNotImplemented(err) {
 		return fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
 	}
-	if err := p.Net.CheckPodL2(PodL2Config{Netns: args.Netns, IfName: args.IfName, Address: a.Address}); err != nil {
+	if err := p.Net.CheckPodL2(PodL2Config{
+		Netns: args.Netns, IfName: args.IfName, Address: a.Address, TxChecksumOff: !conf.TxChecksumOffload,
+	}); err != nil {
 		return err
 	}
 	if err := p.Net.CheckBridgeHardening(conf.Bridge); err != nil {

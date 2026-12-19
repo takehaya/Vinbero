@@ -101,6 +101,37 @@ func TestBridgeMember_AddRemove(t *testing.T) {
 	}
 }
 
+// A port that goes between RemoveBridgeMember's lookup and its release (a
+// pod's veth, removed by the kernel a moment after the pod's namespace) is
+// gone: the removal succeeds and forgets the member.
+func TestBridgeMember_RemoveGoneAfterLookup(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	addDummy(t, "mem-g0")
+	if _, err := m.CreateBridge("br-gone", 602, nil, "evi-gone"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if err := m.AddBridgeMember("br-gone", "mem-g0"); err != nil {
+		t.Fatalf("AddBridgeMember: %v", err)
+	}
+	m.memberByName = func(name string) (netlink.Link, error) {
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			return l, err
+		}
+		if err := netlink.LinkDel(l); err != nil {
+			t.Fatalf("delete %s after the lookup: %v", name, err)
+		}
+		return l, nil
+	}
+	if err := m.RemoveBridgeMember("br-gone", "mem-g0"); err != nil {
+		t.Fatalf("RemoveBridgeMember with the port gone after the lookup: %v", err)
+	}
+	if got, _ := m.GetBridgeByName("br-gone"); len(got.Members) != 0 || len(got.RuntimeMembers) != 0 {
+		t.Errorf("state after remove = members %v runtime %v", got.Members, got.RuntimeMembers)
+	}
+}
+
 // A member add whose state write failed is written by the retry, even though
 // the member is already recorded in memory.
 func TestBridgeMember_RetryAfterPersistFailure(t *testing.T) {

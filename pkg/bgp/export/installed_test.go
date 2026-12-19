@@ -170,6 +170,9 @@ func TestSweepStaleExporterSIDs(t *testing.T) {
 	if free(t, m, 0x11) {
 		t.Error("the function of a SID whose delete failed was released")
 	}
+	if p := s.Pending(); p != 1 {
+		t.Errorf("Pending = %d, want the SID whose delete failed", p)
+	}
 	delete(f.deleteErr, "fd00:1:1:11::/128")
 	if n := s.SweepStale(); n != 1 || !free(t, m, 0x11) {
 		t.Fatalf("retry removed %d; function freed: %v", n, free(t, m, 0x11))

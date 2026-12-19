@@ -15,6 +15,7 @@ type fakeInPlaceSteps struct {
 	nextIdx uint16
 	log     []string
 	later   []func()
+	live    uint32 // the aux index the live entry refers to
 }
 
 func (f *fakeInPlaceSteps) step(name string) error {
@@ -37,6 +38,7 @@ func (f *fakeInPlaceSteps) putEntry(*SidFunctionEntry) error { return f.step("en
 func (f *fakeInPlaceSteps) deleteGrant(idx uint32) error {
 	return f.step(map[bool]string{true: "delete-grant-new", false: "delete-grant-old"}[idx == uint32(f.nextIdx)])
 }
+func (f *fakeInPlaceSteps) referenced(idx uint32) bool { return idx == f.live }
 func (f *fakeInPlaceSteps) freeAux(idx uint32) {
 	f.log = append(f.log, map[bool]string{true: "free-new", false: "free-old"}[idx == uint32(f.nextIdx)])
 }
@@ -109,6 +111,30 @@ func TestChangeInPlaceFailureTable(t *testing.T) {
 				t.Fatalf("deferred release %v, want %v", got, tc.runLater)
 			}
 		})
+	}
+}
+
+// H15: an undo reads the live entry first and keeps an index it still
+// refers to, whichever path ran: nothing of that index is touched, its grant
+// included.
+func TestChangeInPlaceKeepsAReferencedIndex(t *testing.T) {
+	f := &fakeInPlaceSteps{fail: map[string]bool{"entry": true}, nextIdx: 9, live: 9}
+	if _, err := changeInPlace(f, 5, 33, &SidAuxEntry{}, 7); err == nil {
+		t.Fatal("changeInPlace succeeded with a failed entry switch")
+	}
+	if want := []string{"aux", "grant", "entry"}; !slices.Equal(f.log, want) {
+		t.Errorf("steps %v, want %v", f.log, want)
+	}
+	f = &fakeInPlaceSteps{fail: map[string]bool{}, nextIdx: 9, live: 5}
+	if _, err := changeInPlace(f, 5, 33, &SidAuxEntry{}, 7); err != nil {
+		t.Fatal(err)
+	}
+	before := len(f.log)
+	for _, fn := range f.later {
+		fn()
+	}
+	if got := f.log[before:]; len(got) != 0 {
+		t.Errorf("deferred release of an index the live entry refers to: %v", got)
 	}
 }
 

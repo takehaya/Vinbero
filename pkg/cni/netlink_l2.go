@@ -147,18 +147,26 @@ func (kernelNetops) CheckPodL2(p PodL2Config) error {
 	if err != nil {
 		return err
 	}
-	want := p.Address.Addr()
+	if !hasOnLinkAddr(addrs, p.Address) {
+		return fmt.Errorf("pod interface %s lacks on-link address %s", p.IfName, p.Address)
+	}
+	if p.TxChecksumOff {
+		return checkPodTxChecksumOff(p.Netns, p.IfName)
+	}
+	return nil
+}
+
+func hasOnLinkAddr(addrs []netlink.Addr, want netip.Prefix) bool {
 	for _, a := range addrs {
 		ip, ok := netip.AddrFromSlice(a.IP)
-		if !ok || ip.Unmap() != want {
+		if !ok || ip.Unmap() != want.Addr() {
 			continue
 		}
-		ones, _ := a.Mask.Size()
-		if ones == p.Address.Bits() {
-			return nil
+		if ones, _ := a.Mask.Size(); ones == want.Bits() {
+			return true
 		}
 	}
-	return fmt.Errorf("pod interface %s lacks on-link address %s", p.IfName, p.Address)
+	return false
 }
 
 func (kernelNetops) CheckL2Host(hostIf, bridge string) error {
@@ -176,8 +184,8 @@ func (kernelNetops) CheckL2Host(hostIf, bridge string) error {
 	return nil
 }
 
-func fdbNeigh(hostIf string, mac net.HardwareAddr) (*netlink.Neigh, netlink.Link, error) {
-	l, err := netlink.LinkByName(hostIf)
+func fdbNeigh(lookup func(string) (netlink.Link, error), hostIf string, mac net.HardwareAddr) (*netlink.Neigh, netlink.Link, error) {
+	l, err := lookup(hostIf)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -195,7 +203,7 @@ func fdbNeigh(hostIf string, mac net.HardwareAddr) (*netlink.Neigh, netlink.Link
 }
 
 func (kernelNetops) AddStaticFDB(hostIf string, mac net.HardwareAddr) error {
-	n, _, err := fdbNeigh(hostIf, mac)
+	n, _, err := fdbNeigh(netlink.LinkByName, hostIf, mac)
 	if err != nil {
 		return err
 	}
@@ -208,15 +216,18 @@ func (kernelNetops) AddStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	return nil
 }
 
-func (kernelNetops) DelStaticFDB(hostIf string, mac net.HardwareAddr) error {
-	n, _, err := fdbNeigh(hostIf, mac)
-	if isNotFound(err) {
-		return nil // the kernel dropped the entry with the port
+// DelStaticFDB removes the pod's static FDB entry. It goes with the port,
+// so a host veth that is gone, before or during the call, leaves nothing to
+// remove (linkGone).
+func (k kernelNetops) DelStaticFDB(hostIf string, mac net.HardwareAddr) error {
+	n, _, err := fdbNeigh(k.hostLink, hostIf, mac)
+	if linkGone(err) {
+		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err := netlink.NeighDel(n); err != nil && !errors.Is(err, unix.ENOENT) {
+	if err := netlink.NeighDel(n); err != nil && !errors.Is(err, unix.ENOENT) && !linkGone(err) {
 		return fmt.Errorf("delete static fdb %s dev %s: %w", mac, hostIf, err)
 	}
 	return nil

@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -82,6 +83,178 @@ func TestLocalSIDQuota(t *testing.T) {
 	}
 	if set.LiveCount(ownerA) != 0 {
 		t.Fatal("a refused declaration allocated something")
+	}
+}
+
+// sidsNamed declares one local SID per name, each in its own slot.
+func sidsNamed(names ...string) []LocalSID {
+	out := make([]LocalSID, 0, len(names))
+	for i, name := range names {
+		out = append(out, LocalSID{Name: name, Locator: "main", Slot: uint32(33 + i)})
+	}
+	return out
+}
+
+// A lowered local-SID quota refuses only growth: a declaration no larger
+// than what the plugin holds is accepted, whatever the quota, and one that
+// grows the set is refused above the quota.
+func TestLocalSIDQuotaRefusesOnlyGrowth(t *testing.T) {
+	type step struct {
+		declare []string
+		quota   int
+		refused bool
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+		held  int
+	}{
+		{"same set after the quota is lowered", []step{
+			{[]string{"a", "b"}, 2, false},
+			{[]string{"a", "b"}, 1, false},
+		}, 2},
+		{"pruning toward a lowered quota", []step{
+			{[]string{"a", "b", "c"}, 3, false},
+			{[]string{"a", "b"}, 1, false},
+		}, 2},
+		{"growth above the quota", []step{
+			{[]string{"a", "b"}, 2, false},
+			{[]string{"a", "b", "c"}, 2, true},
+		}, 2},
+		{"growth while over a lowered quota", []step{
+			{[]string{"a", "b"}, 2, false},
+			{[]string{"a", "b", "c"}, 1, true},
+		}, 2},
+		{"renaming within what is held", []step{
+			{[]string{"a", "b"}, 2, false},
+			{[]string{"a", "c"}, 1, false},
+		}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sids := newFakeSIDOps()
+			set := NewLocalSIDSet(&fakeAllocator{}, sids, nil, nil)
+			for i, s := range tc.steps {
+				_, _, err := set.Apply(ownerA, sidsNamed(s.declare...), s.quota)
+				var quotaErr *QuotaError
+				switch {
+				case s.refused && !errors.As(err, &quotaErr):
+					t.Fatalf("step %d: declaring %v under quota %d: got %v, want a quota refusal", i, s.declare, s.quota, err)
+				case !s.refused && err != nil:
+					t.Fatalf("step %d: declaring %v under quota %d: %v", i, s.declare, s.quota, err)
+				}
+			}
+			if got := set.LiveCount(ownerA); got != tc.held || sids.count() != tc.held {
+				t.Fatalf("holds %d SIDs (%d dispatch entries), want %d", got, sids.count(), tc.held)
+			}
+		})
+	}
+}
+
+// Authorization pruning under a lowered quota: three SIDs, a quota of one,
+// and a scope that keeps two. The prune is not growth, so the quota does
+// not block it.
+func TestLocalSIDQuotaDoesNotBlockScopePrune(t *testing.T) {
+	sids := newFakeSIDOps()
+	set := NewLocalSIDSet(&fakeAllocator{}, sids, nil, nil)
+	if _, _, err := set.Apply(ownerA, sidsNamed("a", "b", "c"), unlimited); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := NewPluginOps(PluginOpsConfig{
+		Owner: ownerA, Headend: newFakeHeadendOps(), LocalSIDs: set, Capabilities: testCaps(),
+		Guard:  NewGuard(Scope{Locators: []string{"main"}, EndpointSlots: []uint32{33, 34}}, nil, nil),
+		Quotas: Quotas{MaxLocalSIDs: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := ops.PruneOutOfScope(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("prune: removed %d, %v", n, err)
+	}
+	if set.LiveCount(ownerA) != 2 || sids.count() != 2 {
+		t.Fatalf("holds %d SIDs (%d dispatch entries) after the prune, want 2", set.LiveCount(ownerA), sids.count())
+	}
+}
+
+// The quota is read at start, so it is lowered across a restart. With the
+// store, the restarted daemon restores what the plugin held and counts it:
+// the same set and a smaller one are accepted under the lowered quota, and
+// growing back is refused.
+func TestLocalSIDQuotaLoweredAcrossRestart(t *testing.T) {
+	store := newTestStore(t)
+	maps := newFakeSIDOps()
+	first := persistentSet(t, store, inventoryAllocator(t), maps, nil, nil)
+	if _, _, err := first.Apply(ownerA, sidsNamed("a", "b", "c"), 3); err != nil {
+		t.Fatal(err)
+	}
+	next := persistentSet(t, reopenInventory(t, store), inventoryAllocator(t), maps, nil, nil)
+	if _, _, err := next.Apply(ownerA, sidsNamed("a", "b", "c"), 1); err != nil {
+		t.Fatalf("redeclaring the held set under quota 1: %v", err)
+	}
+	if _, _, err := next.Apply(ownerA, sidsNamed("a", "b"), 1); err != nil {
+		t.Fatalf("pruning to two under quota 1: %v", err)
+	}
+	var quotaErr *QuotaError
+	if _, _, err := next.Apply(ownerA, sidsNamed("a", "b", "c"), 1); !errors.As(err, &quotaErr) ||
+		quotaErr.Declared != 3 || quotaErr.Quota != 1 {
+		t.Fatalf("growing back to three under quota 1: got %v, want a quota refusal", err)
+	}
+	if next.LiveCount(ownerA) != 2 || maps.count() != 2 {
+		t.Fatalf("holds %d SIDs (%d dispatch entries), want 2", next.LiveCount(ownerA), maps.count())
+	}
+}
+
+// A plugin holding more SIDs than a lowered quota and than the smallest
+// transaction (4,096 entries) can still declare what it holds, or fewer,
+// through the guest-facing calls: the transaction may carry as many
+// entries as it holds. One SID more is refused.
+func TestLocalSIDQuotaLoweredLargeSetThroughTransaction(t *testing.T) {
+	const held = minTransactionEntries + 4
+	names := make([]string, held)
+	for i := range names {
+		names[i] = fmt.Sprintf("s%05d", i)
+	}
+	declared := func(n int) []LocalSID {
+		out := make([]LocalSID, 0, n)
+		for _, name := range names[:n] {
+			out = append(out, LocalSID{Name: name, Locator: "main", Slot: 33})
+		}
+		return out
+	}
+	chunk := func(sids []LocalSID) *v1.PluginApplyChunk {
+		c := &v1.PluginApplyChunk{}
+		for _, s := range sids {
+			c.LocalSids = append(c.LocalSids, &v1.PluginLocalSid{Name: s.Name, Locator: s.Locator, Slot: s.Slot})
+		}
+		return c
+	}
+	set := NewLocalSIDSet(&fakeAllocator{}, newFakeSIDOps(), nil, nil)
+	if _, _, err := set.Apply(ownerA, declared(held), unlimited); err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewPluginOps(PluginOpsConfig{
+		Owner: ownerA, Headend: newFakeHeadendOps(), LocalSIDs: set, Capabilities: testCaps(),
+		Guard:  NewGuard(Scope{Locators: []string{"main"}, EndpointSlots: []uint32{33}}, nil, nil),
+		Quotas: Quotas{MaxLocalSIDs: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID
+	if err := putChunk(p, kind, chunk(declared(held))); err != nil {
+		t.Fatalf("redeclaring the %d held SIDs under quota 1: %v", held, err)
+	}
+	if err := putChunk(p, kind, chunk(declared(held-2))); err != nil {
+		t.Fatalf("shrinking to %d under quota 1: %v", held-2, err)
+	}
+	if err := putChunk(p, kind, chunk(declared(held-1))); err == nil {
+		t.Fatalf("growing back to %d under quota 1 was accepted", held-1)
+	}
+	if set.LiveCount(ownerA) != held-2 {
+		t.Fatalf("holds %d SIDs, want %d", set.LiveCount(ownerA), held-2)
 	}
 }
 

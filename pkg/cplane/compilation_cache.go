@@ -89,7 +89,7 @@ func (m *Manager) registrationCompilationCache(reg Registration) (wazero.Compila
 }
 
 func sameCompilationAuthority(old *plugin, reg Registration) bool {
-	return old != nil && !old.dead && old.reg.Backend == BackendWASM && reg.Backend == BackendWASM &&
+	return old != nil && !old.isDead() && old.reg.Backend == BackendWASM && reg.Backend == BackendWASM &&
 		bytes.Equal(old.reg.Module, reg.Module) &&
 		wasm.DefaultLimits().Merge(old.reg.Limits) == wasm.DefaultLimits().Merge(reg.Limits) &&
 		proto.Equal(old.reg.Input, reg.Input) &&

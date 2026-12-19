@@ -1,0 +1,386 @@
+package cplane
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/headend"
+	"go.uber.org/zap"
+)
+
+// Restored groups are the headends an earlier run of the daemon left under
+// the owner of a plugin that declared keyed groups (Store.MarkGroups), one
+// group per entry, without sources. A declared group naming one of their
+// outputs takes it over (groupTxn.add). They stay until the restart is
+// decided (graceful restart's synchronization, or the start itself without
+// it), then until the first complete declaration of a replay begun after
+// the decision, and never longer than restoredHoldAfterDecision after it.
+
+// restoredHoldAfterDecision bounds how long restored groups stay after
+// the restart is decided, whatever the replays did: the bound a condemned
+// group waiting for its delivery has (sourceStaleAfter), which holds for
+// any SID hold. restoredRetryEvery paces a removal at the bound that failed.
+const (
+	restoredHoldAfterDecision = sourceStaleAfter
+	restoredRetryEvery        = time.Second
+)
+
+// restoredPrefix starts every restored group's key. A plugin cannot
+// declare a key starting with NUL (checkGroup).
+const restoredPrefix = "\x00restored "
+
+func restoredKey(o headendOutput) string {
+	return fmt.Sprintf("%s%s %d %s", restoredPrefix, o.af, o.id.VRF, o.id.Prefix)
+}
+
+func isRestoredKey(key string) bool { return strings.HasPrefix(key, restoredPrefix) }
+
+// restoredState is when the restored groups of a plugin go. Guarded by
+// the plugin's mu.
+type restoredState struct {
+	// decided: the restart is decided, at epoch (the input epoch then) and
+	// at (the time then).
+	decided bool
+	epoch   uint64
+	at      time.Time
+}
+
+// restored is the keys of the restored groups, sorted.
+func (s *groupStore) restored() []string {
+	var keys []string
+	for _, key := range s.keyed() {
+		if isRestoredKey(key) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// adoptRestored keeps in-scope local SIDs from the persistent inventory for
+// in-place adoption (adoptPinned) or make-before-break handover, and when
+// adoptGroups is true also turns the owner's in-scope headends into restored
+// groups. When adoptGroups is false (e.g. a receiver-only plugin that never
+// declared keyed groups), any headends are pruned while in-scope persistent
+// local SIDs stay installed until redeclared or expired. On an error the caller
+// flushes.
+func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool) (int, error) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.compositionValid = false
+	p.mu.Lock()
+	p.clearGroupsLocked()
+	p.mu.Unlock()
+	var (
+		removed int
+		err     error
+	)
+	if adoptGroups {
+		removed, err = p.pruneOutOfScopeHeadendsLocked()
+		if err != nil {
+			return removed, err
+		}
+	} else {
+		p.headend.ForgetApplied(p.owner)
+		for _, af := range []AddressFamily{AFv4, AFv6} {
+			pruned, perr := p.headend.PruneOwner(p.owner, af)
+			removed += pruned
+			if perr != nil {
+				return removed, perr
+			}
+		}
+	}
+	sidRemoved, _, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
+	removed += sidRemoved
+	if err != nil {
+		return removed, err
+	}
+	if p.localSIDs != nil {
+		if err := p.localSIDs.SweepLeftovers(p.owner); err != nil {
+			return removed, err
+		}
+	}
+	if err := p.removeTransientForRestoreLocked(ctx); err != nil {
+		return removed, err
+	}
+	p.headend.ForgetApplied(p.owner)
+	p.groups.reset()
+	p.groups.groups, p.groups.byOutput = map[string]*outputGroup{}, map[headendOutput]string{}
+	if adoptGroups {
+		if err := p.adoptRestoredHeadendsLocked(); err != nil {
+			return removed, err
+		}
+	}
+	p.mu.Lock()
+	// RestartDecided may have decided between the caller's reading of the
+	// decision and this: a decision once made stays.
+	if decided && !p.restoredState.decided {
+		p.decideRestoredLocked(time.Now())
+	}
+	p.mu.Unlock()
+	if (len(p.groups.groups) > 0 || p.hasUnadoptedSIDs()) && p.groups.sources != nil {
+		p.groups.sources.wake()
+	}
+	return removed, nil
+}
+
+// adoptRestoredHeadendsLocked wraps every held headend entry into a restored
+// group and adopts the map state into the reconciler. Caller holds applyMu.
+func (p *PluginOps) adoptRestoredHeadendsLocked() error {
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		held, err := p.headend.OwnedEntries(p.owner, af)
+		if err != nil {
+			return err
+		}
+		for _, e := range held {
+			if e.Entry == nil {
+				continue
+			}
+			id, err := headend.Key(af, e)
+			if err != nil {
+				return err
+			}
+			o := headendOutput{af: af, id: id}
+			key := restoredKey(o)
+			p.groups.groups[key] = &outputGroup{headends: map[headendOutput]bpf.HeadendEntry{o: *e.Entry}}
+			p.groups.byOutput[o] = key
+		}
+	}
+	// The maps' entries become the reconciler's record, so the replay's
+	// declaration writes only what differs from them. A record that cannot
+	// be made is an error: the caller flushes.
+	stamp, err := p.headend.AdoptHeld(p.owner)
+	if err != nil {
+		return err
+	}
+	p.groups.stamp = stamp
+	return nil
+}
+
+// removeTransientForRestoreLocked removes advertisements and service entries
+// before replay while leaving in-scope headends and persistent local SIDs in
+// place for adoption. The caller holds applyMu.
+func (p *PluginOps) removeTransientForRestoreLocked(ctx context.Context) error {
+	if p.advertise != nil {
+		if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
+			return err
+		}
+		p.advertisedIndependently = false
+	}
+	if p.services != nil {
+		if err := p.services.flush(p.owner); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *PluginOps) hasUnadoptedSIDs() bool {
+	return p.localSIDs != nil && p.localSIDs.HasUnadopted(p.owner)
+}
+
+func (p *PluginOps) holdsPreservedSIDs() bool {
+	return p.hasUnadoptedSIDs() || (p.localSIDs != nil && p.localSIDs.HoldsDraining(p.owner))
+}
+
+// decideRestored decides the restart for the plugin's restored groups and
+// unadopted local SIDs. It reports whether it holds any, which then need a
+// replay begun after the decision.
+func (p *PluginOps) decideRestored(now time.Time) bool {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	held := len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.restoredState.decided {
+		p.decideRestoredLocked(now)
+	}
+	if held && p.groups.sources != nil {
+		p.groups.sources.wake()
+	}
+	return held
+}
+
+// decideRestoredLocked: the caller holds p.mu.
+func (p *PluginOps) decideRestoredLocked(now time.Time) {
+	p.restoredState = restoredState{decided: true, epoch: p.inputEpoch, at: now}
+}
+
+// restoredSweepDueLocked reports whether an epoch's sweep removes the
+// restored groups it did not take over: only one begun after the
+// decision. The caller holds p.mu.
+func (p *PluginOps) restoredSweepDueLocked(epoch uint64) bool {
+	return p.restoredState.decided && epoch > p.restoredState.epoch
+}
+
+// expireRestored removes the restored groups left restoredHoldAfterDecision
+// after the decision, whatever the replays did. It returns how long until it is due,
+// zero when nothing waits. The time is read under applyMu: a wait for
+// another plugin's apply must not move the bound.
+func (p *PluginOps) expireRestored() time.Duration {
+	if p.groups.sources == nil {
+		return 0
+	}
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	now := time.Now()
+	keys := p.groups.restored()
+	unadoptedSIDs := p.hasUnadoptedSIDs()
+	p.mu.Lock()
+	st := p.restoredState
+	p.mu.Unlock()
+	if (len(keys) == 0 && !unadoptedSIDs) || !st.decided {
+		return 0
+	}
+	if wait := st.at.Add(p.restoredHold()).Sub(now); wait > 0 {
+		return wait
+	}
+	retry := false
+	if len(keys) > 0 {
+		items := make([]groupDeclared, 0, len(keys))
+		for _, key := range keys {
+			items = append(items, groupDeclared{key: key, removal: true})
+		}
+		if err := p.applyHeadendGroups(items); err != nil {
+			var errs []error
+			for _, g := range items {
+				errs = append(errs, p.applyHeadendGroups([]groupDeclared{g}))
+			}
+			p.logger.Warn("could not remove the restored headends at the bound after the restart was decided; retrying",
+				zap.Error(errors.Join(errs...)))
+			retry = true
+		}
+	}
+	if !retry && unadoptedSIDs {
+		retry = p.expireUnadoptedSIDsLocked()
+	}
+	if retry {
+		return restoredRetryEvery
+	}
+	return 0
+}
+
+func (p *PluginOps) expireUnadoptedSIDsLocked() bool {
+	p.mu.Lock()
+	cleanupPending := p.inputCleanupPending
+	p.mu.Unlock()
+	if cleanupPending {
+		return true
+	}
+	if err := p.localSIDs.CatchUp(); err != nil {
+		p.logger.Warn("could not catch up local SID inventory before releasing unadopted SIDs; retrying",
+			zap.Error(err))
+		return true
+	}
+	if err := p.withdrawAddressesLocked(context.Background(), p.localSIDs.UnadoptedDropAddresses(p.owner)); err != nil {
+		p.logger.Warn("could not withdraw routes naming unadopted local SIDs before release; retrying",
+			zap.Error(err))
+		return true
+	}
+	aborted, err := p.localSIDs.ReleaseUnadoptedIf(p.owner, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return !p.inputCleanupPending
+	})
+	if err != nil {
+		p.logger.Warn("could not release the unadopted local SIDs at the bound after the restart was decided; retrying",
+			zap.Error(err))
+		return true
+	}
+	return aborted
+}
+
+// markGroupsLocked records, once, that the plugin declares keyed groups,
+// before their first apply writes them: a start that finds the mark adopts
+// the owner's headends. A failed write is retried at the next apply; until
+// then a restart flushes, as without the mark. The caller holds applyMu.
+func (p *PluginOps) markGroupsLocked(decl map[string]*v1.PluginGroupReplace) {
+	if p.groupsMarked || p.markGroups == nil || len(decl) == 0 {
+		return
+	}
+	if err := p.markGroups(); err != nil {
+		p.logger.Warn("could not record that a plugin declares keyed groups; a restart flushes its headends until it is",
+			zap.Error(err))
+		return
+	}
+	p.groupsMarked = true
+}
+
+// adoptRestored makes the owner's headends p's restored groups when nothing
+// of the name ran in this daemon, p has an input policy and the store marks
+// it as declaring keyed groups. It reports whether it did; otherwise the
+// caller flushes or prunes as before.
+func (m *Manager) adoptRestored(ctx context.Context, reg Registration, p *plugin) bool {
+	if p.input == nil || p.ops.groups.sources == nil || m.store == nil {
+		return false
+	}
+	marked, err := m.store.GroupsMarked(reg.Name)
+	if err != nil {
+		m.logger.Warn("could not read whether a plugin declared keyed groups; flushing its state",
+			zap.String("plugin", reg.Name), zap.Error(err))
+		return false
+	}
+	hasSIDs := p.ops.hasUnadoptedSIDs() || (m.localSIDs != nil && m.localSIDs.HoldsDraining(p.ops.owner))
+	if !marked && !hasSIDs {
+		return false
+	}
+	m.mu.Lock()
+	decided := m.restartDecided
+	m.mu.Unlock()
+	removed, err := p.ops.adoptRestored(ctx, decided, marked)
+	if err != nil {
+		m.logger.Warn("could not adopt the state of a plugin's earlier run; flushing its state",
+			zap.String("plugin", reg.Name), zap.Error(err))
+		return false
+	}
+	p.ops.groupsMarked = marked
+	m.logger.Info("adopted the state of a plugin's earlier run",
+		zap.String("plugin", reg.Name), zap.Int("restored_groups", len(p.ops.restoredKeys())),
+		zap.Bool("has_unadopted_sids", hasSIDs),
+		zap.Int("removed_out_of_scope", removed), zap.Bool("restart_decided", decided))
+	return true
+}
+
+// RestartDecided is graceful restart's decision: every plugin holding
+// restored groups is owed a replay, whose complete declaration removes
+// those it does not take over, and they go restoredHoldAfterDecision
+// after now at the latest. A plugin in a replay gets another after it.
+func (m *Manager) RestartDecided() {
+	m.mu.Lock()
+	m.restartDecided = true
+	plugins := make([]*plugin, 0, len(m.plugins))
+	for _, p := range m.plugins {
+		plugins = append(plugins, p)
+	}
+	m.mu.Unlock()
+	now := time.Now()
+	for _, p := range plugins {
+		if p.isDead() || !p.ops.decideRestored(now) {
+			continue
+		}
+		p.worker.owe()
+		m.repaySnapshotDebt(p)
+	}
+}
+
+// restoredKeys is the keys of the restored groups.
+func (p *PluginOps) restoredKeys() []string {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	return p.groups.restored()
+}
+
+// holdsRestored reports whether p holds restored groups or unadopted local SIDs.
+func (p *PluginOps) holdsRestored() bool { return len(p.restoredKeys()) > 0 || p.hasUnadoptedSIDs() }
+
+// restoredHold is restoredHoldAfterDecision, or the test's override.
+func (p *PluginOps) restoredHold() time.Duration {
+	if p.restoredHoldOverride > 0 {
+		return p.restoredHoldOverride
+	}
+	return restoredHoldAfterDecision
+}

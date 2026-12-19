@@ -391,6 +391,9 @@ func (s *Store) Remove(name string) error {
 	if err := os.Remove(module); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("cplane store: remove module for %q: %w", name, err)
 	}
+	if err := s.removeGroupsMark(name); err != nil {
+		return err
+	}
 	// The unlinks are directory entries like any other, and buffered like
 	// any other. Without this a power loss just after a successful
 	// unregister can bring the plugin back on the next boot.

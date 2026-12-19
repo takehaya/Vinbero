@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -40,10 +41,55 @@ type inputPolicy struct {
 	contexts       []inputContext
 	maxPaths       int
 	maxBatchEvents int
+	// stale is T_stale, the one bound on forwarding on state the plugin has
+	// not caught up with (stale_seconds).
+	stale time.Duration
+	// perGroup is true for keep and remove (and unspecified, which defaults
+	// to keep); false for explicit strict.
+	perGroup bool
+	// removeOnLoss: a group an input loss affected is removed at once
+	// (on_input_loss REMOVE) rather than kept for at most stale.
+	removeOnLoss bool
 }
+
+// defaultStale is T_stale when stale_seconds is 0, and the least the SID
+// hold check allows: the grace a condemned group waits for its delivery,
+// which exists however the hold is set.
+const defaultStale = 5 * time.Second
+
+// maxStaleSeconds bounds stale_seconds.
+const maxStaleSeconds = 30
+
+// sidHoldPropagation is what the SID hold must cover besides T_stale: the
+// time a withdrawal takes to reach this host.
+const sidHoldPropagation = 25 * time.Second
+
+// staleAllowed is the largest T_stale the SID hold covers. A stale entry
+// steers traffic to a remote SID for up to T_stale after an update was
+// lost; the hold keeps a removed SID's address from reuse for its length.
+// Beyond defaultStale, which a condemned group already waits however the
+// hold is set, T_stale must fit in the hold less the propagation.
+func staleAllowed(hold time.Duration) time.Duration {
+	return max(defaultStale, hold-sidHoldPropagation)
+}
+
 type inputDelivery struct {
 	policy *inputPolicy
 	held   map[sdk.BGPPathKey]bool
+	// sources is told what is handed to the plugin; sweeper removes the
+	// groups it condemns (sources.go, sweeper.go). Both are nil outside a
+	// manager.
+	sources *sourceTracker
+	sweeper *sweeper
+}
+
+// tracker is the plugin's source tracker, nil for a plugin without an input
+// policy.
+func (d *inputDelivery) tracker() *sourceTracker {
+	if d == nil {
+		return nil
+	}
+	return d.sources
 }
 
 func inputPrefix(raw string, peer bool) (netip.Prefix, error) {
@@ -95,10 +141,26 @@ func familySubscribed(families []bgp.Family, parsed bgp.Family) bool {
 	return false
 }
 
+// checkDeliveredFamilies refuses a BGP family the daemon never hands to a
+// plugin. It negotiates IPv4 unicast with peers but passes none of its
+// routes to a plugin, live or in a replay; a plugin subscribed to it would
+// wait for routes that never come, and its replays would fail.
+func checkDeliveredFamilies(families ...bgp.Family) error {
+	for _, f := range families {
+		if f == bgp.FamilyIPv4Unicast {
+			return fmt.Errorf("BGP family %s is not delivered to plugins: the daemon negotiates it with peers but passes none of its routes to a plugin", f)
+		}
+	}
+	return nil
+}
+
 func validateInputGrantFamily(ctxName, f string, g *v1.CplaneInputGrant, families []bgp.Family) error {
 	parsed, e := bgp.ParseFamily(f)
 	if e != nil {
 		return e
+	}
+	if e := checkDeliveredFamilies(parsed); e != nil {
+		return fmt.Errorf("input %q: %w", ctxName, e)
 	}
 	if !familySubscribed(families, parsed) {
 		return fmt.Errorf("input %q: family %s outside subscription", ctxName, f)
@@ -203,6 +265,25 @@ func parseInputContext(c *v1.CplaneInputContext, families []bgp.Family) (inputCo
 	return ctx, nil
 }
 
+func parseInputLossPolicy(spec *v1.CplaneInputPolicy) (stale time.Duration, perGroup, removeOnLoss bool, err error) {
+	if _, ok := v1.CplaneInputLoss_name[int32(spec.OnInputLoss)]; !ok {
+		return 0, false, false, fmt.Errorf("input: unknown on_input_loss %d", spec.OnInputLoss)
+	}
+	perGroup = spec.OnInputLoss != v1.CplaneInputLoss_CPLANE_INPUT_LOSS_STRICT
+	if !perGroup && spec.StaleSeconds > 0 {
+		return 0, false, false, fmt.Errorf("input: stale_seconds applies only to keep or remove on_input_loss")
+	}
+	if spec.StaleSeconds > maxStaleSeconds {
+		return 0, false, false, fmt.Errorf("input: stale_seconds must be 0 (for %d) or 1..%d", int(defaultStale.Seconds()), maxStaleSeconds)
+	}
+	stale = defaultStale
+	if spec.StaleSeconds > 0 {
+		stale = time.Duration(spec.StaleSeconds) * time.Second
+	}
+	removeOnLoss = spec.OnInputLoss == v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE
+	return stale, perGroup, removeOnLoss, nil
+}
+
 func parseInputPolicy(raw *v1.CplaneInputPolicy, families []bgp.Family) (*inputPolicy, error) {
 	if raw == nil {
 		return nil, nil
@@ -222,7 +303,14 @@ func parseInputPolicy(raw *v1.CplaneInputPolicy, families []bgp.Family) (*inputP
 		return nil, fmt.Errorf("input: max_batch_events must be 0, 1, or 2..16")
 	}
 	batchLimit := max(1, int(spec.MaxBatchEvents))
-	policy := &inputPolicy{spec: spec, maxPaths: limit, maxBatchEvents: batchLimit}
+	stale, perGroup, removeOnLoss, err := parseInputLossPolicy(spec)
+	if err != nil {
+		return nil, err
+	}
+	policy := &inputPolicy{
+		spec: spec, maxPaths: limit, maxBatchEvents: batchLimit,
+		stale: stale, perGroup: perGroup, removeOnLoss: removeOnLoss,
+	}
 	names := map[string]bool{}
 	for _, c := range spec.Contexts {
 		if c == nil || c.Name == "" || len(c.Name) > 63 || names[c.Name] || len(c.Grants) == 0 || len(c.Grants) > 64 {
@@ -391,6 +479,7 @@ func (d *inputDelivery) prepare(batch *v1.PluginEventBatch) (*v1.PluginEventBatc
 func (d *inputDelivery) prepareEvent(ev *v1.PluginEvent) (*v1.PluginEvent, error) {
 	if ev.Kind == v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY && ev.ReplaySource == ReplaySourceBGP {
 		d.held = map[sdk.BGPPathKey]bool{}
+		d.sources.beginReplay(ev.Sequence)
 	}
 	if ev.Kind != v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE {
 		return ev, nil
@@ -413,13 +502,17 @@ func (d *inputDelivery) prepareRoute(ev *v1.PluginEvent) (*v1.PluginEvent, error
 	if err != nil {
 		return nil, err
 	}
-	if len(contexts) > 0 {
-		return d.holdRoute(ev, key, contexts, previous)
+	var out *v1.PluginEvent
+	switch {
+	case len(contexts) > 0:
+		if out, err = d.holdRoute(ev, key, contexts, previous); err != nil {
+			return nil, err
+		}
+	case previous:
+		out = d.releaseRoute(ev, key)
 	}
-	if previous {
-		return d.releaseRoute(ev, key), nil
-	}
-	return nil, nil
+	d.sources.hand(key, ev.Sequence, contexts, routeContextKey(r), routeDigest(r))
+	return out, nil
 }
 
 // routeContexts returns the contexts that expose the route to the plugin. A

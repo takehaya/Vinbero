@@ -16,6 +16,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -76,6 +77,7 @@ func (f *fakeAdvertiser) Withdraw(_ context.Context, key bgp.RouteKey) error {
 type sidCreate struct {
 	prefix string
 	action uint8
+	id     sidhold.Identity
 }
 
 type fakeSidOps struct {
@@ -86,12 +88,12 @@ type fakeSidOps struct {
 	calls      int
 }
 
-func (f *fakeSidOps) CreateSidFunction(triggerPrefix string, entry *bpf.SidFunctionEntry, _ *bpf.SidAuxEntry, _ bpf.OwnerTag) error {
+func (f *fakeSidOps) CreateSidFunctionAs(triggerPrefix string, entry *bpf.SidFunctionEntry, _ *bpf.SidAuxEntry, _ bpf.OwnerTag, id sidhold.Identity) error {
 	f.calls++
 	if f.failOnCall != 0 && f.calls == f.failOnCall {
 		return errors.New("create failed")
 	}
-	f.created = append(f.created, sidCreate{prefix: triggerPrefix, action: entry.Action})
+	f.created = append(f.created, sidCreate{prefix: triggerPrefix, action: entry.Action, id: id})
 	return nil
 }
 
@@ -145,6 +147,8 @@ func newTestExporterLogger(t *testing.T, logger *zap.Logger) (*Exporter, *fakeAd
 func testBinding() vrfbgp.Binding {
 	return vrfbgp.Binding{
 		VRFName:        "vrf1",
+		VRFID:          3,
+		VRFSaved:       true,
 		RD:             "65000:100",
 		ExportRTs:      []string{"65000:100"},
 		DefaultLocator: "LOC1",
@@ -267,6 +271,8 @@ func TestOnRoute_SkipsVPNv6WithoutVpnv6Family(t *testing.T) {
 	e, adv, _ := newTestExporter(t)
 	b := vrfbgp.Binding{
 		VRFName:        "vrf-v4-only",
+		VRFID:          4,
+		VRFSaved:       true,
 		RD:             "65000:100",
 		DefaultLocator: "LOC1",
 		// Per-family vpnv4 RT only; FamilyVPNv6 absent.

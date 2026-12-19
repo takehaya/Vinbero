@@ -165,6 +165,66 @@ func TestState_ConfigTakesOverRuntimeAC(t *testing.T) {
 	}
 }
 
+// A runtime record can name a VRF the manager no longer has: MarkRuntimeAC
+// records the AC before it looks the VRF up, and Delete drops only the records
+// of the ACs the VRF holds. Releasing such a record drops it without touching
+// any VRF and reports no owner, because no VRF holds the AC; the other VRFs'
+// ACs and records stay as they were.
+func TestState_ReleaseRuntimeACWhoseVRFIsGone(t *testing.T) {
+	pod := AC{"vb0", 0}
+	other := AC{"vb1", 0}
+	for name, tc := range map[string]struct {
+		setup        func(m *Manager)
+		wantOwner    string
+		wantReleased bool
+	}{
+		"record names a VRF that is gone": {
+			setup: func(m *Manager) {
+				addRuntimeAC(t, m, "tenant", other)
+				m.MarkRuntimeAC("ghost", pod, true)
+			},
+			wantOwner:    "",
+			wantReleased: false,
+		},
+		"record names a live VRF holding the AC": {
+			setup: func(m *Manager) {
+				addRuntimeAC(t, m, "tenant", other)
+				addRuntimeAC(t, m, "tenant", pod)
+				m.MarkRuntimeAC("tenant", pod, true)
+			},
+			wantOwner:    "tenant",
+			wantReleased: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := NewManager()
+			tc.setup(m)
+			owner, released := m.ReleaseRuntimeAC(pod)
+			if owner != tc.wantOwner || released != tc.wantReleased {
+				t.Fatalf("ReleaseRuntimeAC = %q, %v; want %q, %v", owner, released, tc.wantOwner, tc.wantReleased)
+			}
+			if m.IsRuntimeAC("ghost", pod) || m.IsRuntimeAC("tenant", pod) {
+				t.Error("the released AC kept its runtime record")
+			}
+			if m.RemovesWithInterface("ghost", pod) || m.RemovesWithInterface("tenant", pod) {
+				t.Error("the released AC kept its remove-with-interface record")
+			}
+			// The release must not touch another AC of the same VRF.
+			v, ok := m.Get("tenant")
+			if !ok || !reflect.DeepEqual(v.ACs, []AC{other}) {
+				t.Errorf("tenant ACs = %v (exists %v), want %v", v.ACs, ok, []AC{other})
+			}
+			if !m.IsRuntimeAC("tenant", other) {
+				t.Error("the release dropped another AC's runtime record")
+			}
+			// The record is gone, so a second release does not meet it again.
+			if _, released := m.ReleaseRuntimeAC(pod); released {
+				t.Error("a second release reported the AC again")
+			}
+		})
+	}
+}
+
 func TestState_RestoreRefusesContradictions(t *testing.T) {
 	for name, tc := range map[string]struct {
 		st   State
@@ -624,5 +684,43 @@ func TestState_UnsavedDeleteClearedOnlyByASaveThatHeldIt(t *testing.T) {
 	}
 	if m.UnsavedDelete("a") {
 		t.Error("still unsaved after a save that held it")
+	}
+}
+
+// Saved holds for an id once a state holding it is on disk: never without a
+// store, not after a failed write, and for the ids a restored state held.
+func TestSavedIsWhatIsOnDisk(t *testing.T) {
+	m := NewManager()
+	a, err := m.Ensure("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.Saved(GlobalVRFID) || m.Saved(a.ID) {
+		t.Fatalf("without a store: Saved(global) %v, Saved(%d) %v", m.Saved(GlobalVRFID), a.ID, m.Saved(a.ID))
+	}
+	st := &fakeStore{err: errors.New("disk full")}
+	m.SetStore(st)
+	if err := m.Save(); err == nil || m.Saved(a.ID) {
+		t.Fatalf("failed write: err %v, Saved(%d) %v", err, a.ID, m.Saved(a.ID))
+	}
+	st.err = nil
+	if err := m.Save(); err != nil || !m.Saved(a.ID) {
+		t.Fatalf("write: err %v, Saved(%d) %v", err, a.ID, m.Saved(a.ID))
+	}
+	b, err := m.Ensure("b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Saved(b.ID) || !m.Saved(a.ID) {
+		t.Errorf("after a new VRF: Saved(%d) %v, Saved(%d) %v", b.ID, m.Saved(b.ID), a.ID, m.Saved(a.ID))
+	}
+
+	r := NewManager()
+	r.SetStore(&fakeStore{})
+	if err := r.Restore(State{VRFs: []PersistedVRF{{Name: "c", ID: 4}}, NextID: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Saved(4) || r.Saved(5) {
+		t.Errorf("restored next_vrf_id 5: Saved(4) %v, Saved(5) %v", r.Saved(4), r.Saved(5))
 	}
 }

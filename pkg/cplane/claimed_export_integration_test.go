@@ -16,6 +16,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -70,7 +71,7 @@ func (r staticIntegrationVRFResolver) Resolve(string) (uint32, uint32, error) {
 
 type noopExportSIDOps struct{}
 
-func (noopExportSIDOps) CreateSidFunction(string, *bpf.SidFunctionEntry, *bpf.SidAuxEntry, bpf.OwnerTag) error {
+func (noopExportSIDOps) CreateSidFunctionAs(string, *bpf.SidFunctionEntry, *bpf.SidAuxEntry, bpf.OwnerTag, sidhold.Identity) error {
 	return nil
 }
 
@@ -124,7 +125,7 @@ func TestClaimedVRFExportIntegrationWithManager(t *testing.T) {
 	mgr, err := NewManager(exampleManagerConfig(ManagerConfig{
 		Source: newFakeSource(), Claims: demux.NewClaimRegistry(nil), Headend: newFakeHeadendOps(),
 		Locators: locMgr, SIDFunctions: sids, EndtVRFGrants: grants,
-		ResolveVRF:         func(string) (uint32, error) { return 7, nil },
+		ResolveVRF:         byIfindex(func(string) (uint32, error) { return 7, nil }),
 		EncapSource:        testEncapSource,
 		LocatorInfo:        testLocators(),
 		VRFBindings:        testBindings(),

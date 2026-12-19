@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
 )
@@ -45,7 +47,10 @@ func TestVrfRequests(t *testing.T) {
 	checkRequests(t, r.all(), []requestCase{
 		{name: "create with members and the l3mdev rule", rpc: r.create,
 			args: []string{"vrf", "create", "--name", "vrf100", "--table-id", "100", "--members", "eth0, eth1,", "--enable-l3mdev-rule"},
-			want: &v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "vrf100", TableId: 100, Members: []string{"eth0", "eth1"}, EnableL3MdevRule: true}}}},
+			want: &v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "vrf100", TableId: 100, Members: []string{"eth0", "eth1"}, EnableL3MdevRule: proto.Bool(true)}}}},
+		{name: "create opting out of the l3mdev rule", rpc: r.create,
+			args: []string{"vrf", "create", "--name", "vrf100", "--table-id", "100", "--enable-l3mdev-rule=false"},
+			want: &v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "vrf100", TableId: 100, EnableL3MdevRule: proto.Bool(false)}}}},
 		{name: "create without the unreachable default", rpc: r.create,
 			args: []string{"vrf", "create", "--name", "vrf100", "--table-id", "100", "--no-unreachable-default"},
 			want: &v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "vrf100", TableId: 100, NoUnreachableDefault: true}}}},

@@ -308,9 +308,11 @@ func TestXDPProgEndDX(t *testing.T) {
 			ret, outPkt := h.run(pkt)
 
 			if tt.expectDecap {
-				// After decap: XDP_REDIRECT (FIB success) or XDP_DROP (FIB fail)
-				if ret != XDP_REDIRECT && ret != XDP_DROP {
-					t.Errorf("Expected XDP_REDIRECT or XDP_DROP after decap, got %d", ret)
+				// After decap: XDP_REDIRECT (FIB success) or XDP_PASS: the lookup
+				// runs on the ingress device (lo here), so an unresolved one goes to
+				// the kernel, whose own lookup is the same (core/decap_fib.h).
+				if ret != XDP_REDIRECT && ret != XDP_PASS {
+					t.Errorf("Expected XDP_REDIRECT or XDP_PASS after decap, got %d", ret)
 				}
 				if !verifyDecapsulated(t, outPkt, net.ParseIP(tt.innerSrcIP), net.ParseIP(tt.innerDstIP), tt.isIPv4) {
 					return
@@ -572,7 +574,7 @@ func TestXDPProgEndDT(t *testing.T) {
 		// End.DT46 tests (dual-stack: IPv6 inner)
 		{"End.DT46 SL=0 IPv6 inner", actionEndDT46, false, "fd00:1:100::30/128", "fd00:1:1::1", "fd00:1:100::30", []string{"fd00:1:100::30"}, 0, "2001:db8:1::1", "2001:db8:2::1", 0, true},
 		{"End.DT46 SL!=0 (pass)", actionEndDT46, true, "fd00:1:100::30/128", "fd00:1:1::1", "fd00:1:100::30", []string{"fd00:1:100::40", "fd00:1:100::30"}, 1, "10.0.0.1", "192.0.2.100", 0, false},
-		// VRF path tests (vrf_ifindex != 0, FIB will fail in test env → XDP_DROP after decap)
+		// VRF path tests (vrf_ifindex 999: no such device, the lookup errs → XDP_DROP after decap)
 		{"End.DT4 SL=0 with VRF", actionEndDT4, true, "fd00:1:100::40/128", "fd00:1:1::1", "fd00:1:100::40", []string{"fd00:1:100::40"}, 0, "10.0.0.1", "192.0.2.100", 999, true},
 		{"End.DT6 SL=0 with VRF", actionEndDT6, false, "fd00:1:100::50/128", "fd00:1:1::1", "fd00:1:100::50", []string{"fd00:1:100::50"}, 0, "2001:db8:1::1", "2001:db8:2::1", 999, true},
 		{"End.DT46 SL=0 IPv4 with VRF", actionEndDT46, true, "fd00:1:100::60/128", "fd00:1:1::1", "fd00:1:100::60", []string{"fd00:1:100::60"}, 0, "10.0.0.1", "192.0.2.100", 999, true},
@@ -607,9 +609,16 @@ func TestXDPProgEndDT(t *testing.T) {
 			ret, outPkt := h.run(pkt)
 
 			if tt.expectDecap {
-				// After decap: XDP_REDIRECT (FIB success) or XDP_DROP (FIB fail in test env)
-				if ret != XDP_REDIRECT && ret != XDP_DROP {
-					t.Errorf("Expected XDP_REDIRECT or XDP_DROP after decap, got %d", ret)
+				// After decap: XDP_REDIRECT (FIB success) or XDP_PASS: the lookup
+				// runs on the ingress device (lo here), so an unresolved one goes to
+				// the kernel, whose own lookup is the same (core/decap_fib.h). A
+				// lookup in a VRF device that does not exist (999) is a lookup
+				// error, never handed over: XDP_DROP.
+				switch {
+				case tt.vrfIfindex != 0 && ret != XDP_DROP:
+					t.Errorf("Expected XDP_DROP after decap into a VRF that does not exist, got %d", ret)
+				case tt.vrfIfindex == 0 && ret != XDP_REDIRECT && ret != XDP_PASS:
+					t.Errorf("Expected XDP_REDIRECT or XDP_PASS after decap, got %d", ret)
 				}
 				if !verifyDecapsulated(t, outPkt, net.ParseIP(tt.innerSrcIP), net.ParseIP(tt.innerDstIP), tt.isIPv4) {
 					return
@@ -1296,8 +1305,10 @@ func TestXDPProgEndUSD(t *testing.T) {
 				}
 
 				ret, outPkt := h.run(pkt)
-				if ret != XDP_REDIRECT && ret != XDP_DROP {
-					t.Errorf("Expected XDP_REDIRECT or XDP_DROP after decap, got %d", ret)
+				// The lookup runs on the ingress device (lo here): an
+				// unresolved one goes to the kernel (core/decap_fib.h).
+				if ret != XDP_REDIRECT && ret != XDP_PASS {
+					t.Errorf("Expected XDP_REDIRECT or XDP_PASS after decap, got %d", ret)
 				}
 				if !verifyDecapsulated(t, outPkt, net.ParseIP(tt.innerSrcIP), net.ParseIP(tt.innerDstIP), tt.isIPv4) {
 					return
@@ -4335,9 +4346,14 @@ func TestXDPProgPluginEndDT4VrfGrant(t *testing.T) {
 
 		t.Run(p.name+"/a grant decaps and takes the same FIB decision as a built-in End.DT4", func(t *testing.T) {
 			const vrfIfindex = uint32(1) // loopback: present in the test env
-			// Built-in reference: an ordinary End.DT4 into the same VRF ifindex.
+			// Built-in reference: an ordinary End.DT4 into the same VRF ifindex,
+			// bound as a grant is: to a VRF device (a marked aux), so both
+			// take the VRF-device lookup. Loopback stands in for the VRF.
 			hb := newXDPTestHelper(t)
-			hb.createSidFunctionWithVRF(sid+"/128", actionEndDT4, vrfIfindex)
+			if err := hb.mapOps.CreateSidFunction(sid+"/128", &SidFunctionEntry{Action: actionEndDT4},
+				SidAuxMarkVrfDevice(NewSidAuxL3Vrf(vrfIfindex)), OwnerRPC); err != nil {
+				t.Fatalf("create the built-in End.DT4: %v", err)
+			}
 			builtinRet, _ := hb.run(buildPkt(t))
 
 			// Plugin path: End.DT4 in a plugin slot, aux nulled, VRF from the grant.

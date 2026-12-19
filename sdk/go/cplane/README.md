@@ -206,6 +206,41 @@ in the VRF of the access circuit it arrived on (the global VRF for a port with
 none), so an entry that encapsulates a tenant's traffic goes in that tenant's
 VRF.
 
+Under an input policy, `Client.ApplyGroups` declares headends per group: each
+`GroupReplace` states one group's whole content under a key the plugin
+chooses, and a declaration names only the groups that changed. A group with no
+headends is deleted; the empty key is reserved. `Sources` names the
+`Route.SourceHandle` of each path the group was built from; the host derives
+the handle from the path's identity, so an update and its withdrawal carry the
+same one.
+
+A replay restates the plugin's state: during it, declare every group you want
+(as each one's routes arrive, or all at the end), then say so once with
+`Client.CompleteGroups`, which declares its groups and states that the plugin
+has declared every group it wants since the replay began. Only then does the
+host remove the groups the replay did not declare, and only if it took every
+groups declaration since the replay began. Without the statement nothing is
+removed for not having been declared: if a group could not be built or sent,
+do not call `CompleteGroups`, and the host keeps what the plugin held. A
+plugin that holds keyed groups (installed or pending) and finished a replay
+without the statement is reported once in the host's log and in the plugin's
+output state; a plugin with none owes no statement.
+
+Never declare a group again because of what the host returned. A group the
+host accepted but cannot apply is kept and retried, the others of the same
+declaration are applied, and the commit succeeds. A commit fails only when the
+host took nothing of it (its pending limits, a failed chunk, its limit on open
+transactions, a host failure); the host then replays the plugin's input after
+a delay, and what the plugin declares in that replay stands in for the failed
+commit. A group the client can tell the host would not take (a bad key or
+source list, larger than one chunk, a VRF the host does not support) fails
+with a `GroupError` naming it before anything is sent: leave it out, declare
+the others, and do not state that replay's declaration complete.
+`RouteView` with `TrackPrefixes` keeps the prefixes whose paths changed since
+the last `Applied` (`ChangedPrefixes`; a replay starts the set again, so at
+its end it names every prefix the view holds) and gives the paths of one
+prefix (`RangePrefix`).
+
 Naming a VRF needs a host that reports `FeatureHeadendVRF` (the
 `input_features` bitmap). A host without it would ignore the field and write
 the entry into the global VRF, so the client refuses such a declaration with
@@ -244,8 +279,10 @@ do not guarantee the name/address mapping.
 
 ## Maintaining a route view
 
-`RouteView` supports `vpnv4`, `vpnv6`, `ipv4_unicast` and `ipv6_unicast` prefix
-routes. `Accept` filters advertisements; a rejected update removes the prior
+`RouteView` supports `vpnv4`, `vpnv6` and `ipv6_unicast` prefix routes. It also
+reads `ipv4_unicast` routes, but Vinbero delivers none to a plugin: the daemon
+negotiates that family with peers only, and refuses a registration or an input
+grant that names it. `Accept` filters advertisements; a rejected update removes the prior
 version of that path. Withdrawals match recorded paths without needing behavior
 attributes. Identity includes family, RD, masked prefix, peer and ADD-PATH ID.
 Under an input policy the host withdraws a path that lost its last context by
@@ -260,9 +297,12 @@ its end marker. Markers for other sources do not alter it. An empty completed
 replay is pending too, so stale headend entries can be pruned. The zero value
 accepts live events before any replay marker arrives.
 
-When `Pending()` is true, use `Range` to compute your desired headend set. Call
-`Applied()` only after the declaration succeeds. On failure it stays pending;
-a tick can retry using the latest view. Methods assume serialized callbacks.
+When `Pending()` is true, use `Range` to compute your desired headend set. For a
+whole-set declaration, call `Applied()` only after the declaration succeeds; on
+failure it stays pending, and a tick can retry using the latest view. With
+`TrackPrefixes` and groups, take `ChangedPrefixes()` and call `Applied()` before
+declaring: the host repairs a declaration it did not take by replaying the input
+(see above), so nothing is kept for a retry. Methods assume serialized callbacks.
 Do not mutate retained route slices or the view during `Range`.
 
 The view does not choose a path or combine its SIDs. Several input paths can

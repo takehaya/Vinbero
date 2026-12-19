@@ -187,6 +187,11 @@ type ManagedVrf struct {
 	TableID          uint32   `json:"table_id"`
 	Members          []string `json:"members"`
 	EnableL3mdevRule bool     `json:"enable_l3mdev_rule"`
+	// L3mdevRuleOptOut records an explicit enable_l3mdev_rule: false: the
+	// l3mdev rule is not added for this VRF even when it has ACs
+	// (KeepL3mdevRule). Unset (both false) means the default, which adds
+	// the rule while the VRF has ACs.
+	L3mdevRuleOptOut bool `json:"l3mdev_rule_opt_out,omitempty"`
 	// NoUnreachableDefault records whether the table goes without the
 	// unreachable default that a create, an adopt and Reconcile otherwise
 	// add. Nil (a record written before the field existed) is not decided

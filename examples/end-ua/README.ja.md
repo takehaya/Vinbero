@@ -46,7 +46,7 @@ sudo ./teardown.sh
 
 router2 は terminal SID への経路を一切持たないので、uA が設定した nexthop を使わずに shift 後の DA を FIB で引いた場合は転送できません。phase 2 の ping が通ること自体が adjacency 転送の確認になります。
 
-uN と違い、uA は FIB が NO_NEIGH を返したパケットを fail-closed で drop します。kernel に渡すと adjacency ではなく DA 側の経路で転送されてしまうためです。したがって phase 2 は traffic の前に neighbor を解決します。classic End.X と同じ要件です。
+adjacency の neighbour が未解決で FIB が NO_NEIGH を返すと、uA はパケットを TC の program に渡し、TC の program が `bpf_redirect_neigh` で adjacency に送ります。neighbour は kernel が解決します。DA で経路を引き直すことはありません。phase 2 は traffic の前に router2 の neighbor table を消すので、最初のパケットはこの経路を通ります。
 
 ## 制約
 

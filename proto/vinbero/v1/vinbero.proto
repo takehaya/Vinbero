@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package vinbero.v1;
 
+import "google/protobuf/timestamp.proto";
 import "vinbero/v1/enums.proto";
 import "vinbero/v1/locator.proto";
 
@@ -18,6 +19,12 @@ service SidFunctionService {
   rpc SidFunctionList(SidFunctionListRequest) returns (SidFunctionListResponse);
   rpc SidFunctionFlush(SidFunctionFlushRequest) returns (SidFunctionFlushResponse);
   rpc SidFunctionGet(SidFunctionGetRequest) returns (SidFunctionGetResponse);
+  // SidHoldList lists the held SID addresses: removed SIDs whose address is
+  // kept for what they were installed for until the hold ends.
+  rpc SidHoldList(SidHoldListRequest) returns (SidHoldListResponse);
+  // SidHoldRelease ends the holds of the given addresses now, so anyone may
+  // install at them.
+  rpc SidHoldRelease(SidHoldReleaseRequest) returns (SidHoldReleaseResponse);
 }
 
 // SidFunction represents a single SRv6 Endpoint function configuration.
@@ -153,9 +160,38 @@ message SidFunctionGetResponse {
   SidFunction sid_function = 1;
 }
 
-message SidFunctionFlushRequest {}
+message SidFunctionFlushRequest {
+  // release_holds also ends the hold of every address an operator SID left
+  // (the flushed ones and any removed before), as SidHoldRelease does.
+  bool release_holds = 1;
+}
 message SidFunctionFlushResponse {
   uint32 deleted_count = 1;
+  uint32 released_hold_count = 2;
+}
+
+// SidHold is a held SID address.
+message SidHold {
+  string trigger_prefix = 1;
+  // owner is the owner tag of the SID that was removed; identity what it was
+  // installed for. An identity "unknown", or both empty (its installer is
+  // unknown), holds the address from everyone.
+  string owner = 2;
+  string identity = 3;
+  google.protobuf.Timestamp held_until = 4;
+}
+
+message SidHoldListRequest {}
+message SidHoldListResponse {
+  repeated SidHold holds = 1;
+}
+
+message SidHoldReleaseRequest {
+  repeated string trigger_prefixes = 1;
+}
+message SidHoldReleaseResponse {
+  repeated string released_trigger_prefixes = 1;
+  repeated OperationError errors = 2;
 }
 
 // Headendv4Service manages SRv6 Headend behavior for IPv4 packets.
@@ -535,7 +571,9 @@ message Vrf {
   string name = 1; // VRF name (e.g., "vrf100")
   uint32 table_id = 2; // Linux routing table ID (kernel-device facet)
   repeated string members = 3; // Interfaces to enslave to this VRF (kernel-device facet)
-  bool enable_l3mdev_rule = 4; // Add "ip rule add l3mdev" if not already present
+  // Add the l3mdev ip rule when it is missing. Unset: on for a VRF that has
+  // ACs. false: off, with a warning when the VRF has ACs.
+  optional bool enable_l3mdev_rule = 4;
   uint32 vrf_id = 5; // ingress/data-plane id, server-assigned (0 = global/default VRF)
   repeated VrfAc acs = 6; // ingress access-circuit membership
   uint32 ifindex = 7; // kernel VRF device ifindex, server-assigned (0 = deviceless)
@@ -549,7 +587,9 @@ message Vrf {
   // this VRF ("eth2", or "eth2.100" for a VLAN subinterface without its
   // {parent, VLAN} AC): their packets are in the global VRF, and with the
   // unreachable default their encapsulation is dropped at the VRF table.
-  // Server-reported (VrfShow).
+  // Also the other ports XDP runs on that carry packets in the global VRF,
+  // with or without the unreachable default: the lookups local SIDs do for
+  // them follow the host's rules. Server-reported (VrfShow).
   repeated string members_without_ac = 10;
   // Set when the device's table has no unreachable default although this
   // VRF asks for it, because the daemon's start found an L2 headend circuit
@@ -855,7 +895,12 @@ message VrfSetPolicyResponse {
   VrfPolicy policy = 1;
 }
 
-message VrfShowRequest {}
+message VrfShowRequest {
+  // Leave members_without_ac empty and skip the member check, which reads
+  // every interface of the host. For a caller that needs only the VRFs'
+  // own state (the CNI plugin, on every pod ADD).
+  bool skip_member_check = 1;
+}
 message VrfShowResponse {
   repeated Vrf vrfs = 1; // both facets (kernel device + ingress membership)
   VrfPolicy policy = 2;

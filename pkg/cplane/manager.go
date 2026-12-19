@@ -145,6 +145,7 @@ type Manager struct {
 	resolveMUPInstance     func(string) (uint32, error)
 	vrfs                   vrf.Directory
 	source                 EventSource
+	sidHoldTime            time.Duration
 	snapshots              SnapshotSource
 	claims                 BehaviorClaims
 	headend                *headend.Reconciler
@@ -162,6 +163,10 @@ type Manager struct {
 	// silent about it.
 	limits wasm.Limits
 	logger *zap.Logger
+	// groupResyncDelay is the first wait before a replay that repairs a
+	// refused groups declaration: groupResyncDelay unless a test shortens
+	// it before registering a plugin.
+	groupResyncDelay time.Duration
 
 	// unrestored holds the plugins the store had but that would not come
 	// back, keyed by name.
@@ -196,11 +201,44 @@ type Manager struct {
 	// stay comparable across a restart.
 	started time.Time
 
-	mu              sync.Mutex
-	plugins         map[string]*plugin
+	mu      sync.Mutex
+	plugins map[string]*plugin
+	// ran holds every plugin name started in this daemon run (under mu):
+	// such a plugin may have routes naming its drains even after it
+	// stopped, so the drain loop never advances its drains without routes.
+	ran map[string]bool
+	// flushPending holds plugin names whose previous strict-input replacement
+	// required a full Flush that failed partway (removing the plugin from
+	// m.plugins). A retry with old == nil must finish Flush before entering
+	// any SID preservation path. Guarded by mu.
+	flushPending map[string]bool
+	// routelessFrom is when a drain may first advance without routes:
+	// ManagerConfig.PeerRoutesHeldUntil.
+	routelessFrom time.Time
+	// routelessClassified, when a test sets it, runs between classifying
+	// the owners that have not run and advancing their drains. Nil
+	// otherwise.
+	routelessClassified func()
+	// refusals is the shown groups refusal of each plugin name (see
+	// groups_refusal.go). Guarded by mu; a successful unregister removes
+	// the name's entry.
+	refusals        map[string]*groupRefusal
 	tentativeClaims *tentativeClaimView
 	closed          bool
 	seq             atomic.Uint64
+	// restartDecided: graceful restart's synchronization decided, or it is
+	// off. Guarded by mu.
+	restartDecided bool
+	// beforeLateLoss, when set, runs in the late escalation before the
+	// generation it read as current is marked lost. Tests only.
+	beforeLateLoss func(current *plugin)
+
+	// drainStop ends the loop that advances draining local SIDs
+	// (drainLoop); drainDone is closed when it has returned. Both are nil
+	// without a store: only a tracker with an inventory hands over.
+	drainStop     chan struct{}
+	drainDone     chan struct{}
+	drainStopOnce sync.Once
 }
 
 // plugin is one registered and running module.
@@ -209,11 +247,12 @@ type Manager struct {
 // unregistration and a restart can all touch the same plugin from
 // different goroutines.
 type plugin struct {
-	input  *inputDelivery
-	config []byte
-	name   string
-	reg    Registration
-	inst   pluginInstance
+	input      *inputDelivery
+	config     []byte
+	name       string
+	firstStart bool
+	reg        Registration
+	inst       pluginInstance
 	// Compatible replacements share compiled code, never a guest instance.
 	// Each generation owns a lease until its worker and runtime have closed.
 	compilationCache wazero.CompilationCache
@@ -228,9 +267,6 @@ type plugin struct {
 	// fails on a route it is replayed, which would otherwise keep the
 	// counter below maxRestarts and restart it forever.
 	replayed bool
-	// dead marks an instance that failed and was not restarted, so events
-	// stop being handed to a module that cannot take them.
-	dead bool
 	// counters holds this plugin's observable statistics.
 	counters *counters
 	// snapshotting is set while a rib replay is in flight for this plugin.
@@ -249,6 +285,15 @@ type plugin struct {
 	// bypass this deadline, and stopping the worker cancels the wait.
 	snapshotRetryAt time.Time
 	snapshotBackoff time.Duration
+	// resyncs counts the replays in a row started because the host did not
+	// take a groups declaration, resyncTimer is the one scheduled,
+	// resyncStopped that no further one is started, and resyncWholeAt when
+	// a replay was last taken whole. See groups_resync.go. Guarded by
+	// Manager.mu.
+	resyncs       int
+	resyncTimer   *time.Timer
+	resyncStopped bool
+	resyncWholeAt time.Time
 }
 
 // ManagerConfig builds a Manager.
@@ -262,6 +307,14 @@ type ManagerConfig struct {
 	// Source delivers route events. May be nil, in which case plugins run
 	// but receive nothing -- useful for a daemon started without BGP.
 	Source EventSource
+	// SIDHoldTime is settings.sid_hold_time_sec: how long a removed SID's
+	// address is kept from reuse. It bounds an input policy's T_stale
+	// (staleAllowed). Zero, the default, means no hold.
+	SIDHoldTime time.Duration
+	// AwaitRestartDecision: graceful restart is on, so the restored groups
+	// of the earlier run's plugins stay until RestartDecided. Without it the
+	// restart is decided at the start.
+	AwaitRestartDecision bool
 	// Claims records behavior claims. May be nil when there is no demux.
 	Claims BehaviorClaims
 	// VRFs resolves the VRF a headend declaration names. Nil refuses every
@@ -277,6 +330,12 @@ type ManagerConfig struct {
 	// BGP session.
 	//
 	Advertiser Advertiser
+	// PeerRoutesHeldUntil is when no BGP peer can still hold a route this
+	// node advertised before it restarted: after a graceful restart a peer
+	// keeps those routes as stale (RFC 4724). Zero when no route of an
+	// earlier run can still be held. No drain advances without routes
+	// before it.
+	PeerRoutesHeldUntil time.Time
 	// AdvertiserFor names each plugin's send side, so the BGP session can
 	// tell one plugin's routes from another's. Optional: without it every
 	// plugin shares one identity.
@@ -301,10 +360,11 @@ type ManagerConfig struct {
 	SIDFunctions SIDFunctionOps
 	// EndtVRFGrants records the VRF a plugin-dispatched End.DT4/DT6/DT46 may
 	// decapsulate into, and ResolveVRF turns a scoped VRF name into the
-	// kernel ifindex it records. Both nil leaves a DecapVRF local SID refused
-	// rather than installed as one the data plane drops on.
+	// kernel ifindex it records and the vrf_id of its VRF object (DecapVRF).
+	// Both nil leaves a DecapVRF local SID refused rather than installed as
+	// one the data plane drops on.
 	EndtVRFGrants EndtVRFGrantOps
-	ResolveVRF    func(vrfName string) (uint32, error)
+	ResolveVRF    func(vrfName string) (DecapVRF, error)
 	// Quotas bound how much any one plugin may hold. Zero fields take the
 	// defaults.
 	Quotas Quotas
@@ -332,6 +392,9 @@ type ManagerConfig struct {
 	// inside its reconcile, so it must not call back into the manager except
 	// through ResolveClaimedVRFSID. Nil tells nobody.
 	OnClaimedSIDChange func(vrfName string, behaviors []uint16) error
+	// drainTicks, when set, drives the drain loop instead of a ticker
+	// every drainInterval (tests).
+	drainTicks <-chan time.Time
 	// EndpointSlotReady reports whether a plugin XDP program is currently
 	// loaded in the given endpoint PROG_ARRAY slot. When non-nil,
 	// ResolveClaimedVRFSID withholds a DecapVRF SID until its slot is ready.
@@ -377,24 +440,30 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		allowNative:        cfg.AllowNative,
 		resolveInputTarget: cfg.ResolveInputTarget, retryForwardingCleanup: cfg.RetryForwardingCleanup,
 		services: services, resolveMUPInstance: cfg.ResolveMUPInstance,
-		vrfs:        cfg.VRFs,
-		advertise:   newNamedAdvertiseSet(cfg, leases),
-		localSIDs:   NewLocalSIDSet(cfg.Locators, cfg.SIDFunctions, cfg.EndtVRFGrants, cfg.ResolveVRF),
-		source:      cfg.Source,
-		snapshots:   snapshots,
-		claims:      cfg.Claims,
-		headend:     reconciler,
-		quotas:      cfg.Quotas.withDefaults(),
-		limits:      cfg.DefaultLimits,
-		store:       cfg.Store,
-		leases:      leases,
-		encapSource: cfg.EncapSource,
-		locatorInfo: cfg.LocatorInfo,
-		vrfBindings: cfg.VRFBindings,
-		logger:      logger,
-		started:     time.Now(),
-		plugins:     make(map[string]*plugin),
-		unrestored:  make(map[string]UnrestoredPlugin),
+		vrfs:             cfg.VRFs,
+		advertise:        newNamedAdvertiseSet(cfg, leases),
+		localSIDs:        NewLocalSIDSet(cfg.Locators, cfg.SIDFunctions, cfg.EndtVRFGrants, cfg.ResolveVRF),
+		source:           cfg.Source,
+		sidHoldTime:      cfg.SIDHoldTime,
+		restartDecided:   !cfg.AwaitRestartDecision,
+		snapshots:        snapshots,
+		claims:           cfg.Claims,
+		headend:          reconciler,
+		quotas:           cfg.Quotas.withDefaults(),
+		limits:           cfg.DefaultLimits,
+		store:            cfg.Store,
+		leases:           leases,
+		encapSource:      cfg.EncapSource,
+		locatorInfo:      cfg.LocatorInfo,
+		vrfBindings:      cfg.VRFBindings,
+		logger:           logger,
+		started:          time.Now(),
+		groupResyncDelay: groupResyncDelay,
+		plugins:          make(map[string]*plugin),
+		ran:              make(map[string]bool),
+		flushPending:     make(map[string]bool),
+		routelessFrom:    cfg.PeerRoutesHeldUntil,
+		unrestored:       make(map[string]UnrestoredPlugin),
 	}
 	if cfg.OnClaimedSIDChange != nil {
 		m.onClaimedSIDChange = cfg.OnClaimedSIDChange
@@ -412,6 +481,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	// against VrfDelete on the same lock the server also takes.
 	m.localSIDs.grantLease = &m.endtVRFGrantLease
 	m.localSIDs.logger = logger.Named("localsid")
+	m.localSIDs.peerRoutesHeldUntil = cfg.PeerRoutesHeldUntil
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}
@@ -441,8 +511,100 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 			m.recordUnrestored(reg, fmt.Errorf("registration awaiting restore"))
 			m.reserveInputDelegation(reg)
 		}
+		m.drainStop, m.drainDone = make(chan struct{}), make(chan struct{})
+		ticks, stopTicks := cfg.drainTicks, func() {}
+		if ticks == nil {
+			ticker := time.NewTicker(drainInterval)
+			ticks, stopTicks = ticker.C, ticker.Stop
+		}
+		go m.drainLoop(ticks, stopTicks)
 	}
 	return m, nil
+}
+
+// drainInterval is how often draining local SIDs are advanced.
+const drainInterval = 5 * time.Second
+
+// drainLoop advances every running plugin's draining local SIDs until Close.
+func (m *Manager) drainLoop(ticks <-chan time.Time, stopTicks func()) {
+	defer close(m.drainDone)
+	defer stopTicks()
+	for {
+		select {
+		case <-m.drainStop:
+			return
+		case now := <-ticks:
+			m.DrainLocalSIDs(context.Background(), now)
+		}
+	}
+}
+
+// DrainLocalSIDs advances every running plugin's draining local SIDs to now.
+// Failures are logged per plugin and retried on the next call.
+func (m *Manager) DrainLocalSIDs(ctx context.Context, now time.Time) {
+	m.mu.Lock()
+	plugins := make([]*plugin, 0, len(m.plugins))
+	for _, p := range m.plugins {
+		plugins = append(plugins, p)
+	}
+	m.mu.Unlock()
+	sort.Slice(plugins, func(i, j int) bool { return plugins[i].name < plugins[j].name })
+	running := make(map[bpf.OwnerTag]bool, len(plugins))
+	for _, p := range plugins {
+		running[p.ops.owner] = true
+		if err := p.ops.DrainLocalSIDs(ctx, now); err != nil {
+			m.logger.Warn("could not advance a plugin's draining local SIDs; retrying",
+				zap.String("plugin", p.name), zap.Error(err))
+		}
+	}
+	// A drain advances without routes only when its owner has not run in
+	// this daemon run (recorded as not restored and never started since)
+	// and no peer can still hold a route naming it. Such an owner
+	// originates no route in this run, and once the routes a peer kept
+	// from before a graceful restart are gone, its drains end at their
+	// deadline. Any other owner not running -- being unregistered or
+	// restored, or stopped after it ran (a failed scope prune) -- may have
+	// routes naming its drains, which are left as they are until it runs
+	// again or is unregistered.
+	m.drainRoutelessOwners(running, now)
+}
+
+// drainRoutelessOwners advances the drains of the owners that have not run
+// in this daemon run. Under registerMu, so no such owner starts between
+// being classified and being advanced.
+func (m *Manager) drainRoutelessOwners(running map[bpf.OwnerTag]bool, now time.Time) {
+	if now.Before(m.routelessFrom) {
+		return
+	}
+	m.registerMu.Lock()
+	defer m.registerMu.Unlock()
+	routeless := m.ownersThatHaveNotRun()
+	if m.routelessClassified != nil {
+		m.routelessClassified()
+	}
+	for _, owner := range m.localSIDs.DrainingOwners() {
+		if running[owner] || !routeless[owner] {
+			continue
+		}
+		// Under applyMu, as every inventory write is: none lands between a
+		// plugin's inventory catch-up and the route withdrawal it guards.
+		m.applyMu.Lock()
+		err := m.localSIDs.DrainWithoutRoutes(owner, now)
+		m.applyMu.Unlock()
+		if err != nil {
+			m.logger.Warn("could not advance draining local SIDs of a plugin that is not running; retrying",
+				zap.String("owner", string(owner)), zap.Error(err))
+		}
+	}
+}
+
+// stopDrainLoop ends drainLoop and waits for it to return.
+func (m *Manager) stopDrainLoop() {
+	if m.drainStop == nil {
+		return
+	}
+	m.drainStopOnce.Do(func() { close(m.drainStop) })
+	<-m.drainDone
 }
 
 // EndtVRFGrantLease is the lock a plugin's decap-grant install and a VrfDelete
@@ -642,13 +804,16 @@ func slotSet(slots []uint32) map[uint32]struct{} {
 // change keeps the existing fail-closed prune. Backend, module and business
 // configuration do not define authority. Retention also requires unchanged
 // opaque configuration; an observer may never re-declare output. Caller holds m.mu.
+//
+// A replay in progress does not prevent retention. Outputs are applied only
+// by a published, ready instance, so what is installed while the old one
+// replays is its last published set (or nothing, after an input fault
+// removed it); a fault or a pending cleanup still flushes (inputHandoffClean).
 func sameInputAuthority(old *plugin, reg Registration) bool {
-	if old == nil || old.dead || old.reg.Input == nil || reg.Input == nil {
+	if old == nil || old.isDead() || old.reg.Input == nil || reg.Input == nil {
 		return false
 	}
-	ready, _, _ := old.ops.InputState()
-	return ready &&
-		proto.Equal(old.reg.Input, reg.Input) &&
+	return proto.Equal(old.reg.Input, reg.Input) &&
 		reflect.DeepEqual(old.reg.Families, reg.Families) &&
 		reflect.DeepEqual(old.reg.Behaviors, reg.Behaviors) &&
 		reflect.DeepEqual(old.reg.Capabilities, reg.Capabilities) &&
@@ -667,9 +832,18 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	// which reads as a broken plugin. Refused here rather than at the RPC
 	// so the restore path is held to it too -- a stored registration gone
 	// incoherent is refused instead of restored into that state.
+	if err := checkDeliveredFamilies(reg.Families...); err != nil {
+		return nil, err
+	}
 	policy, err := parseInputPolicy(reg.Input, reg.Families)
 	if err != nil {
 		return nil, err
+	}
+	if allowed := staleAllowed(m.sidHoldTime); policy != nil && policy.stale > allowed {
+		return nil, fmt.Errorf("input: stale_seconds %d exceeds the %d s that settings.sid_hold_time_sec (%d s) covers: "+
+			"T_stale may be at most the hold minus %d s, and is always allowed up to %d s",
+			int(policy.stale.Seconds()), int(allowed.Seconds()), int(m.sidHoldTime.Seconds()),
+			int(sidHoldPropagation.Seconds()), int(defaultStale.Seconds()))
 	}
 	if policy != nil {
 		reg.Input = policy.spec
@@ -752,7 +926,7 @@ func (m *Manager) installPluginGeneration(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old, existed = m.plugins[reg.Name]
-	wasInactive = !existed || old.dead
+	wasInactive = !existed || old.isDead()
 	if wasInactive && m.tentativeClaims != nil && m.tentativeClaims.plugin == reg.Name {
 		// Determine visibility at the generation swap itself: if old died
 		// asynchronously during build or subscribe, pin tentativeClaims to
@@ -763,8 +937,14 @@ func (m *Manager) installPluginGeneration(
 	preserveInput = sameInputAuthority(old, reg) && bytes.Equal(old.reg.Config, reg.Config)
 	// Reserve registration replay before the new generation becomes observable.
 	p.pendingSnapshots++
+	// So is the name's refusal record, so that no read of the plugin's
+	// stats sees this generation without a refusal its predecessor shows.
+	m.shareRefusalLocked(reg.Name, p.ops)
 	m.plugins[reg.Name] = p
+	p.firstStart = !m.ran[reg.Name]
+	m.ran[reg.Name] = true
 	p.cancel = cancel
+	handOverSources(old, p, preserveInput)
 	return old, existed, wasInactive, preserveInput, p.inst
 }
 
@@ -838,7 +1018,19 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	}
 
 	old, existed, wasInactive, preserveInput, inst := m.installPluginGeneration(reg, p, cancel)
+	unstopped := old
+	if !existed {
+		unstopped = nil
+	}
+	windowEnded := false
 	defer func() {
+		// An exit that did not end the window, a panic, leaves the
+		// generation dead rather than half taken over, and no predecessor
+		// running outside the registry. A window handOver ended is left as
+		// it ended.
+		if !windowEnded {
+			m.endRegistration(ctx, p, unstopped)
+		}
 		m.mu.Lock()
 		p.pendingSnapshots--
 		m.mu.Unlock()
@@ -854,8 +1046,11 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	if existed {
 		// Stop the old instance without flushing: the new one inherits the
 		// owner tag and re-declares over the same state. This also cancels its
-		// subscription, ending the overlap.
+		// subscription, ending the overlap. It stays the exit's to stop until
+		// the teardown returns: each step of it is safe to repeat, so the
+		// exit finishes one that panicked part way.
 		m.teardown(ctx, old)
+		unstopped = nil
 	}
 	// The new instance's first headend apply reads the maps in full rather
 	// than diffing against the reconciler's record of its predecessor's, as
@@ -863,31 +1058,10 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	// more, so nothing re-creates that record before the new one publishes.
 	p.ops.headend.ForgetApplied(p.ops.owner)
 
-	// The state under this owner is inherited whether it came from the
-	// instance just torn down or from before a daemon restart, and a
-	// registration must remove what its capabilities or scope no longer cover.
-	// The plugin cannot do this itself: its own declaration of that state is
-	// now refused, and refused whole, so it would simply stop reconciling with
-	// the old entries still installed.
-	//
-	// Not gated on having replaced something: a restore goes through here with
-	// nothing in the registry and its predecessor's writes still pinned in the
-	// maps, which is the same situation. An unchanged input authority and
-	// byte-identical configuration can keep the last complete forwarding set
-	// until the replacement's replay publishes. Recheck after closing the old
-	// worker: its final in-flight call may have discovered an input/output
-	// fault.
-	if !preserveInput || !old.ops.inputHandoffClean() {
-		if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
-			return m.failPrune(ctx, reg, p, removed, err)
-		} else if removed > 0 {
-			m.logger.Info("removed the state outside a plugin's new capabilities or scope",
-				zap.String("plugin", reg.Name), zap.Int("removed", removed))
-		}
-	} else {
-		// The old instance's groups stay installed, so the new one takes
-		// them over: its first epoch removes those it does not declare.
-		p.ops.inheritGroups(old.ops)
+	err = m.handOver(ctx, reg, p, old, preserveInput)
+	windowEnded = true
+	if err != nil {
+		return err
 	}
 	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
 
@@ -918,6 +1092,90 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		zap.Bool("replaced", existed),
 		zap.Int("behaviors", len(reg.Behaviors)),
 		zap.Strings("capabilities", reg.Capabilities.Names()))
+	return nil
+}
+
+// takeOverOwnerState decides what a new generation does with the state
+// under its owner tag before its replay publishes.
+//
+// The state under this owner is inherited whether it came from the
+// instance just torn down or from before a daemon restart, and a
+// registration must remove what its capabilities or scope no longer cover.
+// The plugin cannot do this itself: its own declaration of that state is
+// now refused, and refused whole, so it would simply stop reconciling with
+// the old entries still installed.
+//
+// Not gated on having replaced something: a restore goes through here with
+// nothing in the registry and its predecessor's writes still pinned in the
+// maps, which is the same situation. An unchanged input authority and
+// byte-identical configuration can keep the last complete forwarding set
+// until the replacement's replay publishes. Recheck after closing the old
+// worker: its final in-flight call may have discovered an input/output
+// fault.
+func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
+	if m.isFlushPending(reg.Name) {
+		return m.flushPendingOwner(ctx, reg, p)
+	}
+	if old == nil && p.firstStart && m.adoptRestored(ctx, reg, p) {
+		return nil
+	}
+	// Restored groups are not carried across a running re-registration:
+	// the successor flushes them with the rest.
+	if old != nil && old.ops.decideHandoff(preserveInput && !old.ops.holdsRestored()) {
+		// The old instance's groups stay installed, so the new one takes
+		// them over: its first epoch removes those it does not declare.
+		// What is installed is made what the groups record, since no
+		// epoch would repair a difference a failed apply left.
+		p.ops.inheritGroups(old.ops)
+		removed, err := p.ops.matchInheritedGroups()
+		if err == nil {
+			if removed > 0 {
+				m.logger.Info("removed headends no group of the previous instance held",
+					zap.String("plugin", reg.Name), zap.Int("removed", removed))
+			}
+			return nil
+		}
+		old.ops.handoffFlushed()
+		m.logger.Warn("could not make the headends match the groups of the previous instance; flushing instead",
+			zap.String("plugin", reg.Name), zap.Error(err))
+	}
+	if old != nil && old.ops.hasStrictInputFault() {
+		return m.flushPendingOwner(ctx, reg, p)
+	}
+	if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
+		return m.failPrune(ctx, reg, p, removed, err)
+	} else if removed > 0 {
+		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
+			zap.String("plugin", reg.Name), zap.Int("removed", removed))
+	}
+	if old != nil && p.ops.holdsPreservedSIDs() && !old.ops.handoffPreservedSIDs() {
+		return m.flushPendingOwner(ctx, reg, p)
+	}
+	return nil
+}
+
+func (m *Manager) isFlushPending(name string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.flushPending[name]
+}
+
+func (m *Manager) setFlushPending(name string, pending bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pending {
+		m.flushPending[name] = true
+		return
+	}
+	delete(m.flushPending, name)
+}
+
+func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin) error {
+	m.setFlushPending(reg.Name, true)
+	if err := p.ops.Flush(); err != nil {
+		return m.failPrune(ctx, reg, p, 0, err)
+	}
+	m.setFlushPending(reg.Name, false)
 	return nil
 }
 
@@ -1078,6 +1336,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 			zap.String("plugin", u.Name), zap.Error(u.Reason))
 		m.recordUnrestored(Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}, u.Reason)
 	}
+	m.logWaitingDrains()
 	return listErr
 }
 
@@ -1092,6 +1351,8 @@ type UnrestoredPlugin struct {
 	Reason string
 	// Since is when the attempt failed.
 	Since time.Time
+	// Waiting are its draining local SIDs (Unrestored fills them in).
+	Waiting []WaitingDrain
 	// scope is the grant the failed registration held. Its slots and
 	// locators stay reserved against another plugin taking them while this
 	// one's state is still pinned in the maps. Empty for a manifest that
@@ -1136,6 +1397,9 @@ func (m *Manager) Unrestored() []UnrestoredPlugin {
 	}
 	m.unrestoredMu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	for i := range out {
+		out[i].Waiting = m.WaitingDrains(out[i].Name)
+	}
 	return out
 }
 
@@ -1176,7 +1440,7 @@ func (m *Manager) Forget(name string) error {
 	if owners[bpf.OwnerPluginBundle(name)] {
 		return fmt.Errorf("plugin %q holds forwarding inventory; Unregister it to clean up", name)
 	}
-	if m.localSIDs.LiveCount(bpf.OwnerPluginBundle(name)) > 0 {
+	if owner := bpf.OwnerPluginBundle(name); m.localSIDs.LiveCount(owner) > 0 || m.localSIDs.HoldsDraining(owner) {
 		return fmt.Errorf("cplane: plugin %q still holds local SID inventory; Unregister it to clean up its state", name)
 	}
 	if m.claims != nil {
@@ -1185,6 +1449,7 @@ func (m *Manager) Forget(name string) error {
 	if err := m.store.Remove(name); err != nil {
 		return fmt.Errorf("cplane: remove plugin %q from the store: %w", name, err)
 	}
+	m.setFlushPending(name, false)
 	m.clearUnrestored(name)
 	// Belt and suspenders: a plugin recorded as unrestored should not also be
 	// in the running registry (the guard above refuses that), and failPrune
@@ -1232,6 +1497,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		EncapSource:       m.encapSource,
 		Logger:            m.logger.Named("plugin." + reg.Name),
 		ApplyMutex:        &m.applyMu,
+		takingOver:        true,
 		Capabilities:      reg.Capabilities,
 		Guard:             NewGuard(reg.Scope, m.locatorInfo, m.vrfBindings),
 		Behaviors:         reg.Behaviors,
@@ -1244,6 +1510,14 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 	if err != nil {
 		return nil, err
 	}
+	var sources *sourceTracker
+	if policy != nil {
+		sources = newSourceTracker(policy, ops.logger)
+		ops.groups.sources = sources
+		if m.store != nil {
+			ops.markGroups = func() error { return m.store.MarkGroups(reg.Name) }
+		}
+	}
 	cache, lease := m.registrationCompilationCache(reg)
 	inst, err := m.instantiate(ctx, reg, config, ops, cache)
 	if err != nil {
@@ -1252,15 +1526,17 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		return nil, err
 	}
 	p := &plugin{name: reg.Name, reg: reg, inst: inst, ops: ops, counters: newCounters(), config: config, compilationCache: cache, cacheLease: lease}
+	onFail := func(err error) { m.instanceFailed(p, err) }
 	if policy != nil {
-		p.input = &inputDelivery{policy: policy}
+		p.input = &inputDelivery{policy: policy, sources: sources}
+		onFail = sweepBeforeFail(ops, onFail)
 	}
 	interval := reg.TickInterval
 	if interval > 0 && interval < MinTickInterval {
 		interval = MinTickInterval
 	}
 	p.worker = newWorker(reg.Name, m.logger, inst.HandleEvents,
-		func(err error) { m.instanceFailed(p, err) },
+		onFail,
 		func(status *v1.PluginEventStatus) { m.delivered(p, status) },
 		func() error { return m.tick(p) },
 		interval,
@@ -1274,6 +1550,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 				m.retryForwardingCleanup()
 			}
 			ops.RetryPending()
+			ops.sweepCondemned(false, true)
 			m.mu.Lock()
 			m.repayInputRecoveryLocked(p)
 			m.mu.Unlock()
@@ -1290,6 +1567,11 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 			contexts.Contexts = append(contexts.Contexts, c.Name)
 		}
 		p.worker.contextBytes = proto.Size(contexts)
+		p.worker.afterBatch = ops.sweepDelivered
+		p.worker.onDrop = func(batch *v1.PluginEventBatch) { m.dropInput(p, batch) }
+		p.worker.onUnhandled = func() { m.replacedUnhandled(p) }
+		p.input.sweeper = startSweeper(func() time.Duration { return m.sweepSources(p) })
+		sources.wake = p.input.sweeper.wake
 	}
 	p.worker.prepare = func(batch *v1.PluginEventBatch) (*v1.PluginEventBatch, error) {
 		for _, ev := range batch.Events {
@@ -1345,7 +1627,11 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	delete(m.plugins, name)
 	m.mu.Unlock()
 	if !ok {
-		return m.unregisterUnrestored(name)
+		if err := m.unregisterUnrestored(name); err != nil {
+			return err
+		}
+		m.dropRefusal(name)
+		return nil
 	}
 
 	// Order matters. Delivery stops first so nothing new is declared, then
@@ -1364,13 +1650,13 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		// It is out of the registry and its instance is closed, so it is
 		// no longer running; the state it could not remove is what is left
 		// to deal with. Put it back so the operator can retry.
+		p.ops.removalFailed()
 		m.mu.Lock()
 		if _, taken := m.plugins[name]; !taken {
-			// Marked dead: the instance is closed and the worker stopped,
-			// so nothing about it is running. It is back in the registry
-			// only so the operator can see the state it could not remove
-			// and retry the removal.
-			p.dead = true
+			// Removal failed, a dead state: the instance is closed and the
+			// worker stopped, so nothing about it is running. It is back in
+			// the registry only so the operator can see the state it could
+			// not remove and retry the removal.
 			m.plugins[name] = p
 		}
 		m.mu.Unlock()
@@ -1381,13 +1667,14 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	if err := m.store.Remove(name); err != nil {
 		// Keep a stopped registration and its claims until the durable
 		// removal succeeds, so an operator can see the failure and retry.
+		p.ops.removalFailed()
 		m.mu.Lock()
-		p.dead = true
 		m.plugins[name] = p
 		m.mu.Unlock()
 		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: remove plugin %q from store: %w", name, err)
 	}
+	m.dropRefusal(name)
 
 	if ds, ok := m.source.(delegationSource); ok {
 		ds.SetDelegation(name, nil)
@@ -1407,11 +1694,13 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 }
 
 // teardown stops delivery and closes an instance without touching the
-// state it wrote.
+// state it wrote. Each step is safe to repeat, so a teardown that panicked
+// part way can be run again to finish it (a registration's exit does).
 func (m *Manager) teardown(ctx context.Context, p *plugin) {
 	m.mu.Lock()
 	cancel := p.cancel
 	p.cancel = nil
+	m.cancelGroupResyncLocked(p)
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -1420,6 +1709,17 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// Waits for the batch already inside the guest, so the instance is
 		// not closed out from under a running call.
 		p.worker.close()
+		if p.worker.abandon() {
+			// Accepted and never delivered: a successor must not keep
+			// what these ops installed.
+			p.ops.markUnclean()
+		}
+	}
+	if p.input != nil && p.input.sweeper != nil {
+		// No delivery will return any more: every condemned group goes
+		// now, before a successor can take the groups over.
+		p.input.sweeper.close()
+		p.ops.settleCondemned()
 	}
 	if err := p.inst.Close(ctx); err != nil {
 		m.logger.Warn("closing plugin instance", zap.String("plugin", p.name), zap.Error(err))
@@ -1434,6 +1734,9 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 // leaves the data plane as it stands, and only an explicit unregister
 // means the state should go away. Close is terminal: later registrations fail.
 func (m *Manager) Close(ctx context.Context) {
+	// The drain loop is stopped first and waited for, so no plugin is
+	// advanced while, or after, it is torn down.
+	m.stopDrainLoop()
 	m.registerMu.Lock()
 	defer m.registerMu.Unlock()
 	m.mu.Lock()
@@ -1472,8 +1775,26 @@ func (m *Manager) List() []string {
 func (m *Manager) instanceFailed(p *plugin, cause error) {
 	m.mu.Lock()
 	current, ok := m.plugins[p.name]
-	if !ok || current != p || p.dead {
-		// Already replaced or removed; nothing to restart.
+	if !ok || current != p {
+		// Already replaced or removed; nothing to restart. The call it
+		// failed was not processed.
+		m.mu.Unlock()
+		m.replacedUnhandled(p)
+		return
+	}
+	switch p.ops.generation() {
+	case genHolds:
+	case genTakingOver, genHandingOver:
+		// It does not hold the owner yet: neither a restart nor an input
+		// cleanup may touch what its predecessor may still write. It dies.
+		m.mu.Unlock()
+		m.markPluginDead(p)
+		m.logger.Error("a replacing control-plane plugin failed before it took over; it is stopped, not restarted",
+			zap.String("plugin", p.name), zap.Error(cause))
+		return
+	default:
+		// Dead already (a second failure queued behind the first) or
+		// retired: nothing to restart.
 		m.mu.Unlock()
 		return
 	}
@@ -1491,20 +1812,11 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	m.mu.Unlock()
 
 	p.ops.DiscardTransactions()
-	if p.reg.Input != nil {
-		if err := p.ops.failInput(cause.Error()); err != nil {
-			m.markPluginDead(p)
-			return
-		}
+	if !m.handleTrapInput(p, restarts, cause) {
+		return
 	}
-
-	if restarts > maxRestarts {
-		m.markPluginDead(p)
-		m.logger.Error("control-plane plugin stopped after repeated failures; "+
-			"its data-plane state is left in place for inspection",
-			zap.String("plugin", p.name),
-			zap.Int("restarts", restarts-1),
-			zap.Error(cause))
+	if m.replaced(p) {
+		m.replacedUnhandled(p)
 		return
 	}
 
@@ -1530,6 +1842,9 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	inst, err := m.instantiate(ctx, reg, p.config, p.ops, p.compilationCache)
 	if err != nil {
 		m.markPluginDead(p)
+		if m.replaced(p) {
+			m.replacedUnhandled(p)
+		}
 		m.logger.Error("could not re-instantiate a control-plane plugin",
 			zap.String("plugin", p.name), zap.Error(err))
 		return
@@ -1537,9 +1852,11 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 
 	m.mu.Lock()
 	if current, ok := m.plugins[p.name]; !ok || current != p {
-		// Replaced while we were rebuilding; drop what we just made.
+		// Replaced while we were rebuilding; drop what we just made and
+		// escalate the unhandled trap to the active generation.
 		m.mu.Unlock()
 		_ = inst.Close(ctx)
+		m.replacedUnhandled(p)
 		return
 	}
 	old := p.inst
@@ -1576,6 +1893,35 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	m.mu.Unlock()
 }
 
+// handleTrapInput runs the input-policy cleanup or final death transition
+// after a failed plugin call. It reports whether instanceFailed should
+// continue restarting the instance.
+func (m *Manager) handleTrapInput(p *plugin, restarts int, cause error) bool {
+	if restarts > maxRestarts {
+		if p.reg.Input != nil {
+			p.ops.recordInputFault(cause.Error())
+		}
+		m.markPluginDead(p)
+		m.logger.Error("control-plane plugin stopped after repeated failures; "+deadStateFate(p.reg),
+			zap.String("plugin", p.name),
+			zap.Int("restarts", restarts-1),
+			zap.Error(cause))
+		return false
+	}
+	if p.reg.Input == nil {
+		return true
+	}
+	if err := p.ops.failInputSparing(cause.Error()); err != nil {
+		if !p.ops.perGroup() {
+			m.markPluginDead(p)
+			return false
+		}
+		m.logger.Warn("sparing input cleanup after a failed call could not finish; retrying",
+			zap.String("plugin", p.name), zap.Error(err))
+	}
+	return true
+}
+
 // launchSnapshotLocked publishes the pending work before starting its
 // goroutine. The caller holds m.mu, so stats cannot observe an idle gap.
 func (m *Manager) launchSnapshotLocked(p *plugin, after func()) {
@@ -1596,7 +1942,7 @@ func (m *Manager) launchSnapshotLocked(p *plugin, after func()) {
 // repayInputRecoveryLocked transfers completed cleanup's replay request to
 // pending delivery atomically with stats. The caller holds m.mu.
 func (m *Manager) repayInputRecoveryLocked(p *plugin) {
-	if m.plugins[p.name] != p || p.dead || !p.ops.takeInputRecoveryReplay() {
+	if m.plugins[p.name] != p || p.isDead() || !p.ops.takeInputRecoveryReplay() {
 		return
 	}
 	m.launchSnapshotLocked(p, nil)
@@ -1608,7 +1954,7 @@ func (m *Manager) repayInputRecoveryLocked(p *plugin) {
 func (m *Manager) repaySnapshotDebt(p *plugin) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.plugins[p.name] != p || p.dead || !p.worker.takeSnapshotDebt() {
+	if m.plugins[p.name] != p || p.isDead() || !p.worker.takeSnapshotDebt() {
 		return
 	}
 	m.launchSnapshotLocked(p, nil)
@@ -1631,37 +1977,40 @@ const (
 // not run on the BGP watch goroutine.
 func (m *Manager) snapshot(p *plugin) {
 	m.mu.Lock()
-	if current := m.plugins[p.name]; current != p || p.dead {
+	if current := m.plugins[p.name]; current != p || p.ops.generation() != genHolds {
 		m.mu.Unlock()
 		return
 	}
 	if p.snapshotting {
-		// One is already running. Ask for another afterwards rather than
-		// starting a second alongside it.
-		m.mu.Unlock()
+		// One is already running. Ask for another afterwards while holding
+		// m.mu so the finishing snapshot's repaySnapshotDebt cannot miss it.
 		p.worker.owe()
+		m.mu.Unlock()
 		return
 	}
 	p.snapshotting = true
-	delay := time.Until(p.snapshotRetryAt)
-	m.mu.Unlock()
-	if delay > 0 {
+	for {
+		if m.plugins[p.name] != p || p.isDead() {
+			p.snapshotting = false
+			m.mu.Unlock()
+			return
+		}
+		delay := time.Until(p.snapshotRetryAt)
+		if delay <= 0 {
+			break
+		}
+		m.mu.Unlock()
 		timer := time.NewTimer(delay)
-		defer timer.Stop()
 		select {
 		case <-timer.C:
 		case <-p.worker.stop:
+			timer.Stop()
 			m.mu.Lock()
 			p.snapshotting = false
 			m.mu.Unlock()
 			return
 		}
-	}
-	m.mu.Lock()
-	if m.plugins[p.name] != p || p.dead {
-		p.snapshotting = false
-		m.mu.Unlock()
-		return
+		m.mu.Lock()
 	}
 	inst := p.inst
 	m.mu.Unlock()
@@ -1702,12 +2051,11 @@ func (m *Manager) snapshot(p *plugin) {
 	// or was withdrawn while it was not listening -- and a replay cannot
 	// tell it about the second kind.
 	p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP))
-	var count int
+	batcher := newSnapshotBatcher(p.worker)
 	err := m.snapshots.SnapshotTo(p.reg.Families, func(ev bgp.RouteEvent) {
-		if p.worker.submitBlocking(m.routeBatch(ev)) {
-			count++
-		}
+		batcher.add(m.routeBatch(ev))
 	})
+	count := batcher.flush()
 	if err != nil {
 		// The view is still incomplete; ask for another one on the next
 		// opportunity rather than leaving the plugin to prune what it
@@ -1741,7 +2089,7 @@ func (m *Manager) snapshot(p *plugin) {
 // queued for a failed instance must never publish its replacement's state.
 func (m *Manager) publish(p *plugin, inst pluginInstance) {
 	m.mu.Lock()
-	live := m.plugins[p.name] == p && p.inst == inst && !p.dead
+	live := m.plugins[p.name] == p && p.inst == inst && !p.isDead()
 	m.mu.Unlock()
 	if !live {
 		return
@@ -1758,6 +2106,12 @@ func (m *Manager) publish(p *plugin, inst pluginInstance) {
 		m.logger.Warn("applying what a plugin declared before replay completed",
 			zap.String("plugin", p.name), zap.Error(err))
 	}
+	if p.input != nil && p.input.sources != nil {
+		// Wake the sweeper so a periodic group repair that came due during
+		// the replay runs now that the groups reach the maps again.
+		p.input.sources.wake()
+	}
+	m.noteReplayPublished(p)
 }
 
 // snapshotFor rebuilds one plugin's view on the calling goroutine,
@@ -1784,13 +2138,20 @@ func (m *Manager) snapshotFor(name string) error {
 	if m.snapshots == nil {
 		return fmt.Errorf("cplane: the event source serves no snapshot")
 	}
-	p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP))
+	if !p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP)) {
+		return fmt.Errorf("cplane: plugin %q stopped during replay submission", name)
+	}
+	stopped := false
 	if err := m.snapshots.SnapshotTo(p.reg.Families, func(ev bgp.RouteEvent) {
-		p.worker.submitBlocking(m.routeBatch(ev))
+		if !stopped && !p.worker.submitBlocking(m.routeBatch(ev)) {
+			stopped = true
+		}
 	}); err != nil {
 		return err
 	}
-	p.worker.submitBlocking(m.endOfReplayBatch(ReplaySourceBGP))
+	if stopped || !p.worker.submitBlocking(m.endOfReplayBatch(ReplaySourceBGP)) {
+		return fmt.Errorf("cplane: plugin %q stopped during replay submission", name)
+	}
 	return nil
 }
 
@@ -1800,7 +2161,7 @@ func (m *Manager) snapshotFor(name string) error {
 func (m *Manager) tick(p *plugin) error {
 	m.mu.Lock()
 	inst := p.inst
-	dead := p.dead
+	dead := p.isDead()
 	m.mu.Unlock()
 	if dead {
 		return nil
@@ -1816,6 +2177,7 @@ func (m *Manager) tick(p *plugin) error {
 		p.restarts = 0
 	}
 	m.mu.Unlock()
+	m.repairRefusedGroups(p)
 	return nil
 }
 
@@ -1907,6 +2269,7 @@ func (m *Manager) delivered(p *plugin, status *v1.PluginEventStatus) {
 	}
 	m.mu.Unlock()
 	m.reportStatus(p, status)
+	m.repairRefusedGroups(p)
 }
 
 // reportStatus records what a plugin said about the events it was given.
@@ -1938,23 +2301,130 @@ func (m *Manager) reportStatus(p *plugin, status *v1.PluginEventStatus) {
 // block.
 func (m *Manager) handlerFor(name string) bgp.RouteHandler {
 	return func(ev bgp.RouteEvent) {
-		m.mu.Lock()
-		p, ok := m.plugins[name]
-		dead := ok && p.dead
-		m.mu.Unlock()
-		if !ok || dead {
-			return
+		// A plugin replaced after it was resolved hands the event to the
+		// generation that replaced it.
+		for m.routeTo(name, ev) {
 		}
-		if !p.worker.submitLiveRoute(m.routeBatch(ev)) && p.reg.Input != nil {
-			p.ops.noteInputLoss()
-		}
+	}
+}
 
-		// A drop leaves the plugin's view with a hole. Rebuild it rather
-		// than letting the next declaration prune what it never saw. This
-		// runs on the BGP watch goroutine, so the snapshot itself is
-		// handed to a goroutine of its own.
+// sweepSources runs on a plugin's sweeper. An input its source tracker
+// lost is reported here, off the BGP watch goroutine, as a dropped event's
+// is: the input is lost and a snapshot owed. Then the condemned groups that
+// are due are removed.
+func (m *Manager) sweepSources(p *plugin) time.Duration {
+	if p.input.sources.report() {
+		p.ops.noteStrictInputLoss()
+		p.worker.owe()
 		m.repaySnapshotDebt(p)
 	}
+	next := p.ops.sweepCondemned(false, false)
+	m.mu.Lock()
+	m.repayInputRecoveryLocked(p)
+	m.mu.Unlock()
+	if wait := p.ops.expireRestored(); wait > 0 && (next == 0 || wait < next) {
+		next = wait
+	}
+	if repair := p.ops.repairGroups(time.Now()); repair > 0 && (next == 0 || repair < next) {
+		next = repair
+	}
+	return next
+}
+
+// routeTo queues one route event for the named plugin. It reports whether
+// the plugin it resolved had already been torn down.
+func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
+	m.mu.Lock()
+	p, ok := m.plugins[name]
+	dead := ok && p.isDead()
+	m.mu.Unlock()
+	if !ok || dead {
+		return false
+	}
+	batch := m.routeBatch(ev)
+	seq := batch.Events[0].Sequence
+	// Seen before it is queued, so a drop still counts.
+	if p.input.tracker().see(batch.Events[0].Route, seq) {
+		return true
+	}
+	if !p.worker.submitLiveRoute(batch) {
+		m.dropInput(p, batch)
+	}
+	return false
+}
+
+// dropInput handles every drop of a live event the plugin will never be
+// handed: the live submit's, and the hold's at the end of its drain.
+func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
+	unidentified := false
+	for _, ev := range batch.Events {
+		r := ev.GetRoute()
+		p.input.tracker().dropped(r, ev.Sequence)
+		if r == nil {
+			unidentified = true
+			continue
+		}
+		if _, ok := inputSDKRoute(r).BGPKey(); !ok {
+			unidentified = true
+		}
+	}
+	if m.replaced(p) {
+		m.replacedUnhandled(p)
+		return
+	}
+	if p.isDead() {
+		return
+	}
+	switch {
+	case p.reg.Input == nil:
+	case unidentified:
+		p.ops.noteStrictInputLoss()
+	default:
+		p.ops.noteInputLoss()
+	}
+	if m.replaced(p) {
+		// Replaced between the two reads: the loss may have reached
+		// these ops after the successor read the handoff.
+		m.replacedUnhandled(p)
+		return
+	}
+	m.repaySnapshotDebt(p)
+}
+
+// replaced reports whether the registry holds another generation, or none,
+// under p's name.
+func (m *Manager) replaced(p *plugin) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.plugins[p.name] != p
+}
+
+// replacedUnhandled handles an event, drop, trap or accepted delivery that
+// a replaced generation did not process: before the handoff decision it
+// makes the handoff unclean so the successor flushes; after a clean
+// decision it marks the current generation strictly lost and follows any
+// further replacement.
+func (m *Manager) replacedUnhandled(p *plugin) {
+	if p.reg.Input == nil || !p.ops.markUnclean() {
+		return
+	}
+	m.mu.Lock()
+	current := m.plugins[p.name]
+	hook := m.beforeLateLoss
+	m.mu.Unlock()
+	if current == nil || current == p || current.reg.Input == nil || current.isDead() {
+		return
+	}
+	if hook != nil {
+		hook(current)
+	}
+	current.ops.noteStrictInputLoss()
+	if m.replaced(current) {
+		m.replacedUnhandled(current)
+		return
+	}
+	current.worker.owe()
+	m.repaySnapshotDebt(current)
 }
 
 // WaitIdle blocks until every event accepted for the named plugin has been
@@ -1997,7 +2467,7 @@ func (m *Manager) WaitRestored(ctx context.Context, bound time.Duration) bool {
 	m.mu.Lock()
 	running := make([]*plugin, 0, len(m.plugins))
 	for _, p := range m.plugins {
-		if !p.dead {
+		if !p.isDead() {
 			running = append(running, p)
 		}
 	}

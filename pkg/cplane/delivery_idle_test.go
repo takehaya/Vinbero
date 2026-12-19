@@ -77,7 +77,7 @@ func TestDeliveryIdleRejectsReplayDebtAndReportsSubscription(t *testing.T) {
 	}
 	m.mu.Lock()
 	p.snapshotting = false
-	p.dead = true
+	forceGeneration(p.ops, genDeadKept)
 	m.mu.Unlock()
 	st, _ = m.StatsFor(reg.Name)
 	if st.DeliveryIdle {
@@ -361,7 +361,7 @@ func TestDeliveryIdleRestartFailureReleasesReservation(t *testing.T) {
 			m.mu.Unlock()
 			m.instanceFailed(p, errors.New("injected failure"))
 			m.mu.Lock()
-			pending, dead := p.pendingSnapshots, p.dead
+			pending, dead := p.pendingSnapshots, p.isDead()
 			m.mu.Unlock()
 			st, _ := m.StatsFor(reg.Name)
 			if pending != 0 || !dead || st.DeliveryIdle {

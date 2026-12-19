@@ -83,3 +83,38 @@ func TestEnsureVRF(t *testing.T) {
 		})
 	}
 }
+
+// dumpCountingVrfClient answers VrfShow like vinberod and counts the
+// requests that make vinberod read every interface of the host (those that
+// do not skip the member check).
+type dumpCountingVrfClient struct {
+	fakeVrfClient
+	dumps int
+}
+
+func (f *dumpCountingVrfClient) VrfShow(ctx context.Context, req *connect.Request[v1.VrfShowRequest]) (*connect.Response[v1.VrfShowResponse], error) {
+	if !req.Msg.GetSkipMemberCheck() {
+		f.dumps++
+	}
+	return f.fakeVrfClient.VrfShow(ctx, req)
+}
+
+// The VRF checks of a pod ADD (L3 and L2) do not make vinberod dump the
+// host's links, and still see the VRF and bridge as before.
+func TestEnsureChecksDoNotDumpLinks(t *testing.T) {
+	vrf := &dumpCountingVrfClient{fakeVrfClient: fakeVrfClient{vrfs: []*v1.Vrf{{
+		Name: "tenant-a", TableId: 100, Ifindex: 7,
+		Bridge: &v1.Bridge{Name: "br-a", BdId: 10},
+	}}}}
+	d := &rpcDaemon{vrf: vrf, timeout: time.Second}
+	ctx := context.Background()
+	if err := d.EnsureVRF(ctx, "tenant-a", 100); err != nil || vrf.creates != 0 {
+		t.Fatalf("EnsureVRF = %v, creates %d", err, vrf.creates)
+	}
+	if err := d.EnsureBridgeDomain(ctx, "tenant-a", "br-a", 10); err != nil {
+		t.Fatalf("EnsureBridgeDomain = %v", err)
+	}
+	if vrf.dumps != 0 {
+		t.Errorf("%d VrfShow requests asked vinberod for the member check (a full link dump)", vrf.dumps)
+	}
+}

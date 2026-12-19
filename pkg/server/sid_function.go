@@ -20,6 +20,8 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
+	"github.com/takehaya/vinbero/pkg/vrf"
 )
 
 // sidFunctionErrorIdentifier picks a stable string for the OperationError
@@ -75,6 +77,19 @@ type SidFunctionServer struct {
 	// locators keeps the locators registered over the API in the state
 	// file; nil saves nothing. Called under mu.
 	locators LocatorStore
+	// afterCircuitRead runs between the proxy circuit read and the delete
+	// in removeOneSidFunction; nil outside tests.
+	afterCircuitRead func(prefix string)
+	// vrfPorts lists the VRF member ports whose packets local SIDs take
+	// (vrf.Manager.SIDPortsWithoutAC); nil checks nothing.
+	vrfPorts func() ([]vrf.SIDPort, error)
+}
+
+// SetVRFPortCheck installs the lister SidFunctionCreate uses to name the
+// VRF member ports a new local SID without a VRF takes packets from. Call
+// before serving.
+func (s *SidFunctionServer) SetVRFPortCheck(fn func() ([]vrf.SIDPort, error)) {
+	s.vrfPorts = fn
 }
 
 // LocatorStore keeps the locators registered over the API across a restart.
@@ -108,6 +123,16 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	ctx context.Context,
 	req *connect.Request[v1.SidFunctionCreateRequest],
 ) (*connect.Response[v1.SidFunctionCreateResponse], error) {
+	resp, err := s.createSidFunctions(req.Msg.SidFunctions)
+	if err != nil {
+		return nil, err
+	}
+	s.warnSIDPorts(resp.Created)
+	return connect.NewResponse(resp), nil
+}
+
+// createSidFunctions is SidFunctionCreate's change, under mu.
+func (s *SidFunctionServer) createSidFunctions(sidFuncs []*v1.SidFunction) (*v1.SidFunctionCreateResponse, error) {
 	resp := &v1.SidFunctionCreateResponse{
 		Created: make([]*v1.SidFunction, 0),
 		Errors:  make([]*v1.OperationError, 0),
@@ -116,7 +141,7 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for _, sidFunc := range req.Msg.SidFunctions {
+	for _, sidFunc := range sidFuncs {
 		if err := s.createOneSidFunction(sidFunc); err != nil {
 			// A connect.Error means the request itself is malformed at
 			// the server-config level (e.g. locator_ref given but
@@ -136,7 +161,81 @@ func (s *SidFunctionServer) SidFunctionCreate(
 		resp.Created = append(resp.Created, sidFunc)
 	}
 
-	return connect.NewResponse(resp), nil
+	return resp, nil
+}
+
+// warnSIDPorts names the VRF member ports that the created local SIDs
+// without a VRF take packets from: their lookups for those packets follow
+// the host's rules, into the VRF's table with the l3mdev rule and into main
+// without it. The links are read only when such a SID was created, and
+// outside mu.
+func (s *SidFunctionServer) warnSIDPorts(created []*v1.SidFunction) {
+	if s.vrfPorts == nil {
+		return
+	}
+	var sids []string
+	for _, f := range created {
+		if takesVRFPortPackets(f) {
+			sids = append(sids, sidFunctionErrorIdentifier(f))
+		}
+	}
+	if len(sids) == 0 {
+		return
+	}
+	ports, err := s.vrfPorts()
+	if err != nil {
+		s.logger.Warn("cannot check the VRF member ports for the new local SIDs", zap.Error(err))
+		return
+	}
+	if len(ports) == 0 {
+		return
+	}
+	names := make([]string, 0, len(ports))
+	for _, p := range ports {
+		names = append(names, p.VRF+"/"+p.Interface)
+	}
+	s.logger.Warn("local SIDs without a VRF take packets from VRF member ports that are not access circuits: "+
+		"their lookups for those packets follow the host's rules, into the VRF's table with the l3mdev rule "+
+		"and into main without it; make each port an AC of its VRF (vbctl vrf ac-add / vrfs.entries[].acs) "+
+		"or take it out of the VRF device",
+		zap.Strings("sids", sids), zap.Strings("ports", names))
+}
+
+// takesVRFPortPackets reports a local SID that looks a packet up on the
+// port it came in on. vrf_name moves the lookup to the VRF's device only for
+// the behaviours that use it (End.T, End.DT4/DT6/DT46, uT, End.T(REP)); the
+// others ignore or refuse it. The L2 behaviours forward without a FIB lookup,
+// End.AM sends to its static MAC, End.AS/End.AD look up only an L3 inner
+// packet without a service_mac, and an unspecified action, End.M.GTP6.D.Di,
+// End.BM, End.S and End.BPF hand their packets to the kernel. A vrf_name that names a device
+// other than a VRF is taken as a VRF here.
+func takesVRFPortPackets(f *v1.SidFunction) bool {
+	switch f.GetAction() {
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
+		return f.GetVrfName() == ""
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2V,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM,
+		// No program, or one that only checks the packet: it goes to the
+		// kernel.
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_UNSPECIFIED,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_BM,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_S,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_BPF:
+		return false
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD:
+		return f.GetServiceMac() == "" && f.GetInnerType() != v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_ETHERNET
+	}
+	return true
 }
 
 // createOneSidFunction owns the per-entry lifecycle of a SidFunctionCreate
@@ -144,7 +243,12 @@ func (s *SidFunctionServer) SidFunctionCreate(
 // claimed at the top is returned to the pool on any downstream failure,
 // removing the need for hand-mirrored rollback calls at each error path.
 func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error {
-	releaseLocatorSID, err := s.resolveLocatorRef(sidFunc)
+	// Taken before resolveLocatorRef writes the allocated trigger_prefix in.
+	id, err := operatorIdentity(sidFunc)
+	if err != nil {
+		return err
+	}
+	releaseLocatorSID, err := s.resolveLocatorRefFor(sidFunc, s.usableFor(id))
 	if err != nil {
 		return err
 	}
@@ -213,7 +317,7 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 		}()
 	}
 
-	if err := s.writeSidFunction(sidFunc, entry, aux); err != nil {
+	if err := s.writeSidFunction(sidFunc, entry, aux, id); err != nil {
 		return err
 	}
 	committed = true
@@ -260,21 +364,22 @@ func (s *SidFunctionServer) bindProxyCircuit(sidFunc *v1.SidFunction) (func(), e
 	}, nil
 }
 
-// writeSidFunction writes the SID entry of sidFunc owned by the RPC.
+// writeSidFunction writes the SID entry of sidFunc owned by the RPC and
+// installed for id.
 //
 // plugin_aux_index path: aux already owned by the PluginAux RPC
-// lifecycle. CreateSidFunctionWithAuxIndex verifies the owner tag
+// lifecycle. CreateSidFunctionWithAuxIndexAs verifies the owner tag
 // atomically with the bind so a racing Free cannot reassign the idx.
 // SID functions live in the endpoint LPM map, so the owner tag is
 // always derived against MapTypeEndpoint. Headend plugins (if they
 // gain a separate plugin_aux_index path in the future) will need
 // their own bind helper with a different map_type.
-func (s *SidFunctionServer) writeSidFunction(sidFunc *v1.SidFunction, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry) error {
+func (s *SidFunctionServer) writeSidFunction(sidFunc *v1.SidFunction, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, id sidhold.Identity) error {
 	if sidFunc.PluginAuxIndex != 0 {
 		owner := bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, uint32(sidFunc.Action))
-		return s.mapOps.CreateSidFunctionWithAuxIndex(sidFunc.TriggerPrefix, entry, owner, bpf.OwnerRPC)
+		return s.mapOps.CreateSidFunctionWithAuxIndexAs(sidFunc.TriggerPrefix, entry, owner, bpf.OwnerRPC, id)
 	}
-	return s.mapOps.CreateSidFunction(sidFunc.TriggerPrefix, entry, aux, bpf.OwnerRPC)
+	return s.mapOps.CreateSidFunctionAs(sidFunc.TriggerPrefix, entry, aux, bpf.OwnerRPC, id)
 }
 
 // unbindSupersededCircuit drops the binding of the circuit oldIf/oldVlan
@@ -311,6 +416,7 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 	loc locator.Locator,
 	action v1.Srv6LocalAction,
 	requested *uint32,
+	usable func(netip.Prefix) error,
 ) (func(), error) {
 	noop := func() {}
 	name := sidFunc.GetLocatorRef().GetName()
@@ -321,7 +427,7 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 		}
 	}
 	prefixBits := int(loc.BlockLen) + int(loc.NodeLen) + int(loc.FunctionLen)
-	sid, _, err := s.locatorMgr.AllocateSID(name, requested)
+	sid, _, err := s.locatorMgr.AllocateUsableSID(name, requested, usable)
 	if err != nil {
 		// SidFunctionCreate is an upsert: a pinned function whose CSID
 		// is already held by this very entry re-resolves to the same
@@ -396,6 +502,21 @@ func (s *SidFunctionServer) pinnedFunctionIsOurs(loc locator.Locator, prefixBits
 //     The allocation doubles as the uSID claim, so claimUsidFunction is
 //     skipped for locator_ref entries.
 func (s *SidFunctionServer) resolveLocatorRef(sidFunc *v1.SidFunction) (func(), error) {
+	return s.resolveLocatorRefFor(sidFunc, nil)
+}
+
+// usableFor returns the check an allocation for the request identity id
+// makes before handing out an address (R16), or nil without map operations.
+func (s *SidFunctionServer) usableFor(id sidhold.Identity) func(netip.Prefix) error {
+	if s.mapOps == nil {
+		return nil
+	}
+	return func(fn netip.Prefix) error { return s.mapOps.SidAddressUsable(fn, bpf.OwnerRPC, id) }
+}
+
+// resolveLocatorRefFor is resolveLocatorRef with usable asked about every
+// address it allocates (AllocateUsableSID).
+func (s *SidFunctionServer) resolveLocatorRefFor(sidFunc *v1.SidFunction, usable func(netip.Prefix) error) (func(), error) {
 	noop := func() {}
 	ref := sidFunc.GetLocatorRef()
 	if ref == nil {
@@ -444,10 +565,10 @@ func (s *SidFunctionServer) resolveLocatorRef(sidFunc *v1.SidFunction) (func(), 
 		if err != nil {
 			return noop, err
 		}
-		return s.allocateUsidFunctionPrefix(sidFunc, loc, action, requested)
+		return s.allocateUsidFunctionPrefix(sidFunc, loc, action, requested, usable)
 	}
 
-	sid, _, err := s.locatorMgr.AllocateSID(ref.GetName(), requested)
+	sid, _, err := s.locatorMgr.AllocateUsableSID(ref.GetName(), requested, usable)
 	if err != nil {
 		return noop, fmt.Errorf("locator %q: %w", ref.GetName(), err)
 	}
@@ -600,8 +721,8 @@ func usidClaimAction(a v1.Srv6LocalAction) bool {
 // function.
 //
 // Without the claim the allocator would still consider that CSID free and
-// hand it to a service SID (`vbctl sid add --locator-ref LOC --function
-// 0xc001`). The resulting /128 wins the LPM match over the claiming /64
+// hand it to a service SID (`vinbero sid create --locator-ref LOC
+// --locator-function 0xc001`). The resulting /128 wins the LPM match over the claiming /64
 // for the terminal DA, so the End.X fall-through (or the REPLACE walk)
 // would be silently replaced by the service behavior -- a data-plane
 // mis-forward with no error at registration time.
@@ -756,20 +877,27 @@ func (s *SidFunctionServer) entryRemainsAt(addr netip.Addr) bool {
 	return false
 }
 
-// deleteOneSidFunction removes one SID and unbinds its proxy return
+// removeOneSidFunction removes one SID and unbinds its proxy return
 // circuit. The circuit is captured before the delete (the aux that holds
 // iface_in/vlan_in is gone afterwards) and unbound only after the delete
 // succeeds, so a non-RPC-owned SID (which DeleteSidFunction refuses) keeps
 // its circuit. Caller holds s.mu.
-func (s *SidFunctionServer) deleteOneSidFunction(prefix string) error {
+//
+// It reports whether this call removed the SID. The proxy circuit is read
+// before the delete takes the SID lock, so another writer may remove the
+// SID in between: the circuit is unbound only when this call removed it.
+func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 	circuitIf, circuitVlan, hasCircuit := s.captureProxyCircuit(prefix)
+	if s.afterCircuitRead != nil {
+		s.afterCircuitRead(prefix)
+	}
 	// A uA claim is keyed by the masked address of its /64, which is also
 	// the address a locator-minted /128 service SID would use. Decide from
 	// the entry being deleted, before it is gone, so deleting some unrelated
 	// /64 at that address cannot free a live service SID's function.
 	releasesUsidClaim, err := s.usidClaimIsOurs(prefix)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Ask who owns the claim before the entry is gone, and refuse to touch
 	// the map at all when that answer is unavailable.
@@ -777,12 +905,15 @@ func (s *SidFunctionServer) deleteOneSidFunction(prefix string) error {
 	if p, perr := netip.ParsePrefix(prefix); perr == nil {
 		_, owned, oerr := s.usidClaimOwner(p.Masked().Addr())
 		if oerr != nil {
-			return oerr
+			return false, oerr
 		}
 		claimedByOtherUA = owned && !releasesUsidClaim
 	}
-	if err := s.mapOps.DeleteSidFunction(prefix, bpf.OwnerRPC); err != nil {
-		return err
+	// A SID removed before a later step failed is finished here too (P3a):
+	// a retry finds no entry and could not find its circuit.
+	removed, err := s.mapOps.RemoveSidFunction(prefix, bpf.OwnerRPC)
+	if err != nil && !removed {
+		return false, err
 	}
 	// Locator-minted SIDs return their function value to the pool, and so
 	// does a uA entry that claimed its function CSID. Bindings for direct
@@ -797,7 +928,7 @@ func (s *SidFunctionServer) deleteOneSidFunction(prefix string) error {
 		}
 	}
 	// End.B6 policy is cleaned up automatically with the aux entry.
-	if hasCircuit {
+	if hasCircuit && removed {
 		if err := s.mapOps.DeleteServiceIngress(circuitIf, circuitVlan); err != nil {
 			s.logger.Warn("failed to unbind the proxy return circuit on delete",
 				zap.String("trigger_prefix", prefix),
@@ -805,7 +936,14 @@ func (s *SidFunctionServer) deleteOneSidFunction(prefix string) error {
 				zap.Error(err))
 		}
 	}
-	return nil
+	return removed, err
+}
+
+// deleteOneSidFunction is removeOneSidFunction for a caller that needs only
+// the error.
+func (s *SidFunctionServer) deleteOneSidFunction(prefix string) error {
+	_, err := s.removeOneSidFunction(prefix)
+	return err
 }
 
 // SidFunctionList lists all SID function entries
@@ -868,9 +1006,13 @@ func (s *SidFunctionServer) SidFunctionFlush(
 	}
 	var count uint32
 	for prefix := range entries {
-		err := s.deleteOneSidFunction(prefix)
+		// A held address, or a SID another writer removed after the list,
+		// is not counted: only what this flush removed is.
+		removed, err := s.removeOneSidFunction(prefix)
 		if err == nil {
-			count++
+			if removed {
+				count++
+			}
 			continue
 		}
 		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
@@ -878,7 +1020,13 @@ func (s *SidFunctionServer) SidFunctionFlush(
 		}
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	return connect.NewResponse(&v1.SidFunctionFlushResponse{DeletedCount: count}), nil
+	resp := &v1.SidFunctionFlushResponse{DeletedCount: count}
+	if req.Msg.ReleaseHolds {
+		if resp.ReleasedHoldCount, err = s.releaseOperatorHolds(); err != nil {
+			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+	}
+	return connect.NewResponse(resp), nil
 }
 
 // remapLbsSidFunction maps LBS behaviors onto their base behavior plus the
@@ -992,7 +1140,7 @@ func buildUsidAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex
 		if err := requireVrfDevice(sidFunc.VrfName); err != nil {
 			return nil, err
 		}
-		return bpf.NewSidAuxUsidVrf(vrfIfindex, uint8(blockLen/8)), nil
+		return bpf.SidAuxMarkVrfDevice(bpf.NewSidAuxUsidVrf(vrfIfindex, uint8(blockLen/8))), nil
 	}
 	if sidFunc.VrfName != "" {
 		return nil, fmt.Errorf("uN/uA do not take a vrf_name (use uT)")
@@ -1017,7 +1165,7 @@ func buildReplaceAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfin
 		return nil, 0, err
 	}
 	if isTReplace {
-		return bpf.NewSidAuxReplaceVrf(vrfIfindex, uint8(blockLen/8), uint8(csidLen/8)),
+		return bpf.SidAuxMarkVrfDevice(bpf.NewSidAuxReplaceVrf(vrfIfindex, uint8(blockLen/8), uint8(csidLen/8))),
 			uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE), nil
 	}
 	return bpf.NewSidAuxReplace(nexthop, uint8(blockLen/8), uint8(csidLen/8)), uint8(action), nil
@@ -1134,6 +1282,16 @@ func buildEndAnAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
 	return bpf.NewSidAuxServiceName(name), nil
 }
 
+// markIfVrfDevice marks aux as bound to a VRF device when name is one. The
+// data plane then looks the SID's packets up in that VRF's table only; on
+// any other device it keeps the lookup through the ip rules.
+func markIfVrfDevice(aux *bpf.SidAuxEntry, name string) *bpf.SidAuxEntry {
+	if requireVrfDevice(name) == nil {
+		bpf.SidAuxMarkVrfDevice(aux)
+	}
+	return aux
+}
+
 func (s *SidFunctionServer) buildActionAux(
 	action v1.Srv6LocalAction,
 	sidFunc *v1.SidFunction,
@@ -1146,7 +1304,7 @@ func (s *SidFunctionServer) buildActionAux(
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46:
 		if vrfIfindex != 0 {
-			return bpf.NewSidAuxL3Vrf(vrfIfindex), nil
+			return markIfVrfDevice(bpf.NewSidAuxL3Vrf(vrfIfindex), sidFunc.VrfName), nil
 		}
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X:
 		nexthop, err := bpf.ParseIPv6(sidFunc.Nexthop)

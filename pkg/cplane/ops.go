@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
@@ -39,33 +40,78 @@ type PluginOps struct {
 	outputFailure                    string
 	compositionHash                  [32]byte
 	compositionValid                 bool
-	lastDesired                      map[v1.PluginApplyKind]uint64
-	latestComposition                *applyTxn
-	strictInputs                     bool
-	inputReady, inputReplaying       bool
-	inputFault                       string
-	inputCleanupPending              bool
-	inputRecoveryReplay              bool
-	inputEpoch                       uint64
-	owner                            bpf.OwnerTag
-	headend                          *headend.Reconciler
-	caps                             wasm.Capabilities
+	// advertisedIndependently is true when the owner's current live routes in
+	// p.advertise were installed by PLUGIN_APPLY_KIND_ADVERTISE rather than
+	// PLUGIN_APPLY_KIND_COMPOSITION. Guarded by applyMu.
+	advertisedIndependently    bool
+	lastDesired                map[v1.PluginApplyKind]uint64
+	latestComposition          *applyTxn
+	strictInputs               bool
+	inputReady, inputReplaying bool
+	inputFault                 string
+	inputCleanupPending        bool
+	// inputCleanupStrict: the owed cleanup removes every headend, not only
+	// outputs without a source.
+	inputCleanupStrict bool
+	// handoffUnclean, handoffDecided, handoffKept coordinate the handoff
+	// decision with late reports from a replaced generation. Guarded by mu.
+	handoffUnclean bool
+	handoffDecided bool
+	handoffKept    bool
+	// bindingReconcileOwed: a binding edit arrived while the generation
+	// took over or was handed over to; the handover\'s end applies it.
+	bindingReconcileOwed bool
+	inputRecoveryReplay  bool
+	inputEpoch           uint64
+	owner                bpf.OwnerTag
+	headend              *headend.Reconciler
+	caps                 wasm.Capabilities
 	// behaviors are the endpoint behavior codepoints the registration
 	// claimed, which bound what an advertisement may carry.
 	behaviors []uint16
 	// groups is what the plugin's composition and GROUPS declarations
 	// applied. It is read and changed under applyMu.
-	groups groupStore
+	groups            groupStore
+	groupsRepairEvery time.Duration
+	groupsRepairAt    time.Time
+	// markGroups records in the store that the plugin declares keyed
+	// groups (Store.MarkGroups); nil without a store. groupsMarked: it did.
+	// Guarded by applyMu.
+	markGroups   func() error
+	groupsMarked bool
+	// restoredState is when the restored groups go (groups_restored.go).
+	// Guarded by mu.
+	restoredState restoredState
+	// restoredHoldOverride replaces restoredHoldAfterDecision in tests.
+	// Guarded by applyMu.
+	restoredHoldOverride time.Duration
 	// groupDecl is the GROUPS declarations not applied yet, by key, and
-	// groupEntries and groupBytes what they hold. groupEpoch is whether the
-	// next apply removes the keyed groups the current replay did not
-	// declare, and groupEpochKeys the keys it declared. groupFailure is why
-	// the last apply left some pending. See groups_apply.go. Guarded by mu.
+	// groupEntries and groupBytes what they hold. groupEpoch is whether a
+	// replay began whose undeclared keyed groups have not been removed yet,
+	// groupEpochKeys the keys declared since it began, and groupComplete
+	// whether the plugin stated that declaration complete. groupFailure is
+	// why the last apply left some pending. See groups_apply.go. Guarded by
+	// mu.
 	groupDecl                map[string]*pendingGroup
 	groupEntries, groupBytes int
 	groupEpoch               bool
 	groupEpochKeys           map[string]bool
+	groupComplete            bool
 	groupFailure             string
+	// groupRefused is why the host did not take a GROUPS transaction since
+	// the current replay began ("" when it took them all), groupRefusalNew
+	// whether the manager has yet to hear of it. refusal is what the output
+	// state shows of it, shared by every instance of the plugin's name (see
+	// groups_refusal.go); the pointer is replaced only before the instance
+	// is visible. Guarded by mu.
+	groupRefused    string
+	groupRefusalNew bool
+	refusal         *groupRefusal
+	// groupUnstated is set when a replay was published and the plugin, which
+	// holds keyed groups, has not stated its declaration complete since; it
+	// stays set across later replays until a statement is taken. Guarded by
+	// mu.
+	groupUnstated bool
 	// guard bounds which keys this plugin may name, and derives the parts
 	// of an advertisement that are not the plugin's to spell. A nil guard
 	// permits nothing: a plugin whose operator said nothing about where it
@@ -92,8 +138,14 @@ type PluginOps struct {
 	applyMu *sync.Mutex
 
 	mu sync.Mutex
-	// Retirement is permanent: a replacement gets its own ops, even for the same owner.
-	retired bool
+	// gen is the generation's life (lifecycle.go): whether it is fenced,
+	// dead, holds the owner or owes the removal of the owner's state. It is
+	// guarded by genMu, a leaf lock, and written only by moveLocked, whose
+	// caller holds mu, so a reader holding mu may read it directly.
+	genMu sync.Mutex
+	gen   generationState
+	// deadCleanupFailed is whether a failure of that removal was logged.
+	deadCleanupFailed bool
 	// open holds the transactions the plugin has begun but not finished.
 	open map[uint64]*applyTxn
 	// nextGen numbers transactions. It never restarts within an instance,
@@ -158,6 +210,9 @@ type applyTxn struct {
 	routes  []AdvertisedRoute
 	sids    []LocalSID
 	groups  []*v1.PluginGroupReplace
+	// complete is a GROUPS transaction's statement that the plugin has
+	// declared every group it wants since its last replay began.
+	complete bool
 }
 
 // PluginOpsConfig builds a PluginOps.
@@ -169,6 +224,9 @@ type PluginOpsConfig struct {
 	// VRF but the global one.
 	VRFs         vrf.Directory
 	StrictInputs bool
+	// takingOver starts the ops as a generation a registration is replacing
+	// the owner's holder with, rather than as the holder.
+	takingOver bool
 	// Owner is the tag every write by this plugin carries.
 	Owner bpf.OwnerTag
 	// Headend is the map surface the plugin's declarations reconcile into.
@@ -258,29 +316,36 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 	if applyMu == nil {
 		applyMu = &sync.Mutex{}
 	}
+	gen := genHolds
+	if cfg.takingOver {
+		gen = genTakingOver
+	}
 	return &PluginOps{
+		gen:      gen,
 		owner:    cfg.Owner,
 		services: cfg.Services, policy: cfg.Policy, resolveMUPInstance: cfg.ResolveMUPInstance,
-		vrfs:           cfg.VRFs,
-		strictInputs:   cfg.StrictInputs,
-		inputReplaying: cfg.StrictInputs,
-		applyMu:        applyMu,
-		caps:           cfg.Capabilities,
-		guard:          cfg.Guard,
-		behaviors:      slices.Clone(cfg.Behaviors),
-		advertise:      cfg.Advertise,
-		localSIDs:      cfg.LocalSIDs,
-		quotas:         cfg.Quotas.withDefaults(),
-		onLocalSIDs:    cfg.OnLocalSIDs,
-		notifiedSIDs:   make(map[string]notifiedSID),
-		encapSource:    cfg.EncapSource,
-		headend:        reconciler,
-		leases:         reconciler.Leases(),
-		logger:         logger,
-		open:           make(map[uint64]*applyTxn),
-		maxOpen:        maxOpen,
-		maxEntries:     maxEntries,
-		maxBytes:       maxBytes,
+		vrfs:              cfg.VRFs,
+		strictInputs:      cfg.StrictInputs,
+		groupsRepairEvery: headend.DefaultFullApplyInterval,
+		inputReplaying:    cfg.StrictInputs,
+		applyMu:           applyMu,
+		refusal:           &groupRefusal{},
+		caps:              cfg.Capabilities,
+		guard:             cfg.Guard,
+		behaviors:         slices.Clone(cfg.Behaviors),
+		advertise:         cfg.Advertise,
+		localSIDs:         cfg.LocalSIDs,
+		quotas:            cfg.Quotas.withDefaults(),
+		onLocalSIDs:       cfg.OnLocalSIDs,
+		notifiedSIDs:      make(map[string]notifiedSID),
+		encapSource:       cfg.EncapSource,
+		headend:           reconciler,
+		leases:            reconciler.Leases(),
+		logger:            logger,
+		open:              make(map[uint64]*applyTxn),
+		maxOpen:           maxOpen,
+		maxEntries:        maxEntries,
+		maxBytes:          maxBytes,
 	}, nil
 }
 
@@ -306,65 +371,81 @@ func (p *PluginOps) Log(level int32, msg string) {
 // ApplyBegin opens a desired-set transaction.
 func (p *PluginOps) ApplyBegin(kind uint32) (uint64, error) {
 	applyKind := v1.PluginApplyKind(kind)
-	// The kind is checked against the granted capabilities here because
-	// one apply_begin serves them all: a plugin granted only advertise
-	// would otherwise open a headend transaction through the same door.
-	if p.strictInputs && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
-		return 0, fmt.Errorf("context input requires composition output")
-	}
-	switch applyKind {
-	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
-		if !p.strictInputs || p.policy == nil {
-			return 0, fmt.Errorf("composition requires explicit input policy")
-		}
-		if !p.caps.Has(wasm.CapHeadend) && !p.caps.Has(wasm.CapMUP) && !p.caps.Has(wasm.CapEVPN) && !p.caps.Has(wasm.CapAdvertise) {
-			return 0, fmt.Errorf("composition requires write capability")
-		}
-	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS:
-		if !p.strictInputs || p.policy == nil {
-			return 0, fmt.Errorf("groups require explicit input policy")
-		}
-		if !p.caps.Has(wasm.CapHeadend) {
-			return 0, fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapHeadend)
-		}
-	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4,
-		v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6:
-		if !p.caps.Has(wasm.CapHeadend) {
-			return 0, fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapHeadend)
-		}
-	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE:
-		if !p.caps.Has(wasm.CapAdvertise) {
-			return 0, fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapAdvertise)
-		}
-		if p.advertise == nil {
-			return 0, fmt.Errorf("apply begin: this daemon cannot originate routes")
-		}
-	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
-		if !p.caps.Has(wasm.CapLocalSID) {
-			return 0, fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapLocalSID)
-		}
-		if p.localSIDs == nil {
-			return 0, fmt.Errorf("apply begin: this daemon cannot allocate SIDs")
-		}
-	default:
-		return 0, fmt.Errorf("apply begin: unknown kind %d", kind)
+	if err := p.validateApplyKind(applyKind, kind); err != nil {
+		return 0, err
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.retired {
+	if p.gen.fenced() {
 		return 0, fmt.Errorf("plugin registration retired")
 	}
 	if p.strictInputs && p.inputFault != "" {
 		return 0, fmt.Errorf("input incomplete: %s", p.inputFault)
 	}
-	if len(p.open) >= p.maxOpen {
-		return 0, fmt.Errorf("apply begin: %d transactions already open, limit %d", len(p.open), p.maxOpen)
+	if err := p.openLimitLocked(applyKind); err != nil {
+		return 0, err
 	}
 	p.nextGen++
 	gen := p.nextGen
 	p.open[gen] = &applyTxn{kind: applyKind, inputEpoch: p.inputEpoch}
 	return gen, nil
+}
+
+func (p *PluginOps) validateApplyKind(applyKind v1.PluginApplyKind, raw uint32) error {
+	// The kind is checked against the granted capabilities here because
+	// one apply_begin serves them all: a plugin granted only advertise
+	// would otherwise open a headend transaction through the same door.
+	if p.strictInputs &&
+		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION &&
+		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID &&
+		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS &&
+		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
+		return fmt.Errorf("context input requires composition output")
+	}
+	switch applyKind {
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
+		return p.validateCompositionKind()
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS:
+		if !p.strictInputs || p.policy == nil {
+			return fmt.Errorf("groups require explicit input policy")
+		}
+		if !p.caps.Has(wasm.CapHeadend) {
+			return fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapHeadend)
+		}
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4,
+		v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6:
+		if !p.caps.Has(wasm.CapHeadend) {
+			return fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapHeadend)
+		}
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE:
+		if !p.caps.Has(wasm.CapAdvertise) {
+			return fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapAdvertise)
+		}
+		if p.advertise == nil {
+			return fmt.Errorf("apply begin: this daemon cannot originate routes")
+		}
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
+		if !p.caps.Has(wasm.CapLocalSID) {
+			return fmt.Errorf("apply begin: plugin was not granted the %q capability", wasm.CapLocalSID)
+		}
+		if p.localSIDs == nil {
+			return fmt.Errorf("apply begin: this daemon cannot allocate SIDs")
+		}
+	default:
+		return fmt.Errorf("apply begin: unknown kind %d", raw)
+	}
+	return nil
+}
+
+func (p *PluginOps) validateCompositionKind() error {
+	if !p.strictInputs || p.policy == nil {
+		return fmt.Errorf("composition requires explicit input policy")
+	}
+	if !p.caps.Has(wasm.CapHeadend) && !p.caps.Has(wasm.CapMUP) && !p.caps.Has(wasm.CapEVPN) && !p.caps.Has(wasm.CapAdvertise) {
+		return fmt.Errorf("composition requires write capability")
+	}
+	return nil
 }
 
 func (p *PluginOps) decodeChunkHeadends(kind v1.PluginApplyKind, raw []*v1.PluginHeadendEntry) ([]declaredHeadend, error) {
@@ -430,7 +511,14 @@ func (p *PluginOps) entryLimit(kind v1.PluginApplyKind) int {
 	if p.maxEntries > 0 {
 		return p.maxEntries
 	}
-	return transactionEntryLimit(p.quotas, kind)
+	limit := transactionEntryLimit(p.quotas, kind)
+	// A plugin above a lowered local-SID quota may still declare as many
+	// SIDs as it holds (checkLocalSIDQuota), so its transaction may carry
+	// that many.
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && p.localSIDs != nil {
+		limit = min(max(limit, p.localSIDs.LiveCount(p.owner)), maxTransactionEntries)
+	}
+	return limit
 }
 
 // transactionEntryLimit derives a transaction's entry limit from the quota
@@ -465,6 +553,14 @@ func transactionEntryLimit(q Quotas, kind v1.PluginApplyKind) int {
 // the data plane here: a chunk that arrives and is then followed by a trap
 // must leave no trace.
 func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
+	err := p.applyPut(generation, chunk)
+	if err != nil {
+		p.refuseGroupsOf(generation, err.Error())
+	}
+	return err
+}
+
+func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	var msg v1.PluginApplyChunk
 	if err := proto.Unmarshal(chunk, &msg); err != nil {
 		return fmt.Errorf("apply put: decode chunk: %w", err)
@@ -496,6 +592,7 @@ func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
 		txn.groups = append(txn.groups, msg.GroupReplaces...)
+		txn.complete = txn.complete || msg.GroupsComplete
 		txn.bytes += size
 		return nil
 	}
@@ -545,11 +642,11 @@ func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 // is only recorded: see the staged field.
 func (p *PluginOps) Publish() error {
 	p.mu.Lock()
-	if p.retired {
+	if p.gen.fenced() {
 		p.mu.Unlock()
 		return fmt.Errorf("plugin registration retired")
 	}
-	if p.published && len(p.staged) == 0 && len(p.groupDecl) == 0 && !p.groupEpoch {
+	if p.published && len(p.staged) == 0 && len(p.groupDecl) == 0 && !p.groupSweepDueLocked() {
 		p.mu.Unlock()
 		return nil
 	}
@@ -589,7 +686,7 @@ func (p *PluginOps) Publish() error {
 func (p *PluginOps) holdForRetry(txn *applyTxn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.retired {
+	if p.gen.fenced() {
 		return
 	}
 	if p.pending == nil {
@@ -614,8 +711,11 @@ func (p *PluginOps) holdForRetry(txn *applyTxn) {
 // arrives is what repairs it.
 func (p *PluginOps) RetryPending() {
 	p.mu.Lock()
-	if p.retired {
+	if p.gen.fenced() {
 		p.mu.Unlock()
+		// A dead plugin's worker keeps running for this: its timer is
+		// what retries the removal of the state the plugin left.
+		_ = p.cleanupDead()
 		return
 	}
 	if p.strictInputs && !p.inputReady {
@@ -682,10 +782,11 @@ func (p *PluginOps) notePendingFailure(kind v1.PluginApplyKind) bool {
 func (p *PluginOps) PendingDeclarations() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n := len(p.pending)
+	// A condemned group still installed waits on its removal.
+	n := len(p.pending) + p.groups.sources.pendingRemovals()
 	if p.groupsLiveLocked() {
 		n += len(p.groupDecl)
-		if p.groupEpoch {
+		if p.groupSweepDueLocked() {
 			n++
 		}
 	}
@@ -701,59 +802,20 @@ func (p *PluginOps) PendingDeclarations() int {
 func (p *PluginOps) ApplyCommit(generation uint64) error {
 	p.mu.Lock()
 	txn, ok := p.open[generation]
-	if ok && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
-		delete(p.open, generation)
-		err := p.mergeGroupsLocked(txn)
+	if !ok {
 		p.mu.Unlock()
-		if err != nil {
-			return fmt.Errorf("apply commit: %w", err)
-		}
-		return p.applyPendingGroups()
+		return fmt.Errorf("apply commit: no open transaction %d", generation)
 	}
-	if ok && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION && (txn.composition == nil || txn.composition.DesiredRevision == 0 || txn.composition.DesiredRevision < p.desiredRevision) {
-		delete(p.open, generation)
+	delete(p.open, generation)
+	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+		return p.commitGroupsLocked(txn)
+	}
+	if p.isStaleCompositionLocked(txn) {
 		p.mu.Unlock()
 		return fmt.Errorf("composition revision is missing or stale")
 	}
-	if ok {
-		delete(p.open, generation)
-		// Numbered in commit order, which is the order the plugin meant.
-		// Everything downstream -- staged drains, retries -- compares this
-		// rather than trusting the order it happens to run in.
-		p.commits++
-		txn.seq = p.commits
-		if p.strictInputs {
-			if p.lastDesired == nil {
-				p.lastDesired = map[v1.PluginApplyKind]uint64{}
-			}
-			p.lastDesired[txn.kind] = txn.seq
-			delete(p.pending, txn.kind)
-			if txn.composition != nil {
-				p.desiredRevision = txn.composition.DesiredRevision
-				p.latestComposition = txn
-			}
-		}
-	}
-	published := p.published && (!p.strictInputs || p.inputReady)
-	if ok && !published {
-		// Declared before the plugin is live: hold it rather than apply
-		// it, so an instantiation that fails leaves nothing behind.
-		// Each kind declares a complete set. Keeping its older commits
-		// would retain unbounded host memory during configure or replay,
-		// despite the limits on open transactions. Move the replacement
-		// to the end so the surviving kinds retain their commit order.
-		for i, previous := range p.staged {
-			if previous.kind == txn.kind {
-				p.staged = append(p.staged[:i], p.staged[i+1:]...)
-				break
-			}
-		}
-		p.staged = append(p.staged, txn)
-	}
+	published := p.recordCommitLocked(txn)
 	p.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("apply commit: no open transaction %d", generation)
-	}
 	if !published {
 		return nil
 	}
@@ -770,6 +832,51 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 	return nil
 }
 
+func (p *PluginOps) isStaleCompositionLocked(txn *applyTxn) bool {
+	return txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION &&
+		(txn.composition == nil || txn.composition.DesiredRevision == 0 || txn.composition.DesiredRevision < p.desiredRevision)
+}
+
+func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
+	// Numbered in commit order, which is the order the plugin meant.
+	// Everything downstream -- staged drains, retries -- compares this
+	// rather than trusting the order it happens to run in.
+	p.commits++
+	txn.seq = p.commits
+	if p.strictInputs {
+		if p.lastDesired == nil {
+			p.lastDesired = map[v1.PluginApplyKind]uint64{}
+		}
+		p.lastDesired[txn.kind] = txn.seq
+		delete(p.pending, txn.kind)
+		if txn.composition != nil {
+			p.desiredRevision = txn.composition.DesiredRevision
+			p.latestComposition = txn
+		}
+	}
+	published := p.published && (!p.strictInputs || p.inputReady)
+	if !published {
+		p.stageCommitLocked(txn)
+	}
+	return published
+}
+
+func (p *PluginOps) stageCommitLocked(txn *applyTxn) {
+	// Declared before the plugin is live: hold it rather than apply
+	// it, so an instantiation that fails leaves nothing behind.
+	// Each kind declares a complete set. Keeping its older commits
+	// would retain unbounded host memory during configure or replay,
+	// despite the limits on open transactions. Move the replacement
+	// to the end so the surviving kinds retain their commit order.
+	for i, previous := range p.staged {
+		if previous.kind == txn.kind {
+			p.staged = append(p.staged[:i], p.staged[i+1:]...)
+			break
+		}
+	}
+	p.staged = append(p.staged, txn)
+}
+
 // dropPending discards held declarations of one kind, because a newer
 // declaration of that kind has been applied.
 func (p *PluginOps) dropPending(kind v1.PluginApplyKind) {
@@ -778,6 +885,23 @@ func (p *PluginOps) dropPending(kind v1.PluginApplyKind) {
 	delete(p.pending, kind)
 	// It applied, so the next time it does not is worth saying again.
 	delete(p.reportedPending, kind)
+}
+
+// settleReleased lets a local SID set release the held drains of the names
+// it leaves out before the scope check or the withdrawal can refuse it.
+// First the inventory catches up after a failed write (CatchUp), so no
+// route is withdrawn while it may be past memory.
+func (p *PluginOps) settleReleased(txn *applyTxn) error {
+	if txn.kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID || p.localSIDs == nil {
+		return nil
+	}
+	if err := p.localSIDs.CatchUp(); err != nil {
+		return fmt.Errorf("apply commit: %w", err)
+	}
+	if err := p.localSIDs.SettleReleased(p.owner, txn.sids); err != nil {
+		return fmt.Errorf("apply commit: %w", err)
+	}
+	return nil
 }
 
 // applyTransaction is the reconcile itself, shared by a live commit and by
@@ -801,75 +925,98 @@ func (p *PluginOps) applyTransaction(txn *applyTxn) error {
 	// retry machinery covers; failing at decode time would leave that
 	// declaration with nothing to repair it.
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
-		err := p.applyComposition(txn)
-		p.mu.Lock()
-		if err != nil {
-			p.outputFailure = err.Error()
-		} else {
-			p.outputFailure = ""
-			p.appliedRevision = txn.composition.DesiredRevision
-		}
-		p.mu.Unlock()
-		if err == nil {
-			p.markApplied(txn)
-		}
+		return p.applyCompositionTxnLocked(txn)
+	}
+	if err := p.settleReleased(txn); err != nil {
 		return err
 	}
 	if err := p.checkScope(txn); err != nil {
 		return err
 	}
+	switch txn.kind {
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
+		return p.applyLocalSIDTxnLocked(txn)
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE:
+		return p.applyAdvertiseTxnLocked(txn)
+	default:
+		return p.applyHeadendTxnLocked(txn)
+	}
+}
 
-	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
-		if _, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids); err != nil {
-			return fmt.Errorf("apply commit: %w", err)
-		}
-		allocated, res, err := p.localSIDs.Apply(p.owner, txn.sids, p.quotas.MaxLocalSIDs)
-		if err != nil {
-			return fmt.Errorf("apply commit: %w", err)
-		}
-		p.logger.Info("plugin local SID set applied",
-			zap.Int("declared", len(txn.sids)),
-			zap.Int("allocated", res.Created),
-			zap.Int("kept", res.Updated),
-			zap.Int("released", res.Pruned))
-		// The plugin picked the names; the host picked the addresses. It
-		// cannot advertise what it has not been told.
-		//
-		// Only what this instance has not already been told is sent. Apply
-		// returns the whole live set, and a plugin that redeclares its set
-		// on every event -- which is the model this asks for -- would
-		// otherwise be handed an event for each redeclaration, redeclare in
-		// response, and never stop. A fresh instance has an empty record,
-		// so a restart still learns every address it holds.
-		if p.onLocalSIDs != nil {
-			// Recorded only once the event is queued. A dropped batch is
-			// unrecoverable here: the BGP snapshot replays routes, not SID
-			// allocations, so a plugin suppressed on the strength of an
-			// event it never received would never hear the address again.
-			if fresh := p.freshAllocations(allocated); len(fresh) > 0 {
-				if p.onLocalSIDs(fresh) {
-					p.recordNotified(fresh)
-				}
+func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
+	err := p.applyComposition(txn)
+	p.mu.Lock()
+	if err != nil {
+		p.outputFailure = err.Error()
+	} else {
+		p.outputFailure = ""
+		p.appliedRevision = txn.composition.DesiredRevision
+	}
+	p.mu.Unlock()
+	if err == nil {
+		p.markRoutesReplayed()
+		p.markApplied(txn)
+	}
+	return err
+}
+
+func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
+	if _, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids); err != nil {
+		return fmt.Errorf("apply commit: %w", err)
+	}
+	allocated, res, err := p.localSIDs.Apply(p.owner, txn.sids, p.quotas.MaxLocalSIDs)
+	if err != nil {
+		return fmt.Errorf("apply commit: %w", err)
+	}
+	p.logger.Info("plugin local SID set applied",
+		zap.Int("declared", len(txn.sids)),
+		zap.Int("allocated", res.Created),
+		zap.Int("kept", res.Updated),
+		zap.Int("released", res.Pruned))
+	// The plugin picked the names; the host picked the addresses. It
+	// cannot advertise what it has not been told.
+	//
+	// Only what this instance has not already been told is sent. Apply
+	// returns the whole live set, and a plugin that redeclares its set
+	// on every event -- which is the model this asks for -- would
+	// otherwise be handed an event for each redeclaration, redeclare in
+	// response, and never stop. A fresh instance has an empty record,
+	// so a restart still learns every address it holds.
+	if p.onLocalSIDs != nil {
+		// Recorded only once the event is queued. A dropped batch is
+		// unrecoverable here: the BGP snapshot replays routes, not SID
+		// allocations, so a plugin suppressed on the strength of an
+		// event it never received would never hear the address again.
+		if fresh := p.freshAllocations(allocated); len(fresh) > 0 {
+			if p.onLocalSIDs(fresh) {
+				p.recordNotified(fresh)
 			}
 		}
-		p.markApplied(txn)
-		return nil
 	}
+	p.markApplied(txn)
+	return nil
+}
 
-	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
-		res, err := p.advertise.Apply(context.Background(), p.owner, txn.routes, p.quotas.MaxAdvertisedRoutes)
-		if err != nil {
-			return fmt.Errorf("apply commit: %w", err)
+func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
+	res, err := p.advertise.Apply(context.Background(), p.owner, txn.routes, p.quotas.MaxAdvertisedRoutes)
+	if err != nil {
+		if res.Created > 0 || res.Updated > 0 {
+			p.advertisedIndependently = true
 		}
-		p.logger.Info("plugin advertisement set applied",
-			zap.Int("declared", len(txn.routes)),
-			zap.Int("created", res.Created),
-			zap.Int("updated", res.Updated),
-			zap.Int("withdrawn", res.Pruned))
-		p.markApplied(txn)
-		return nil
+		return fmt.Errorf("apply commit: %w", err)
 	}
+	p.logger.Info("plugin advertisement set applied",
+		zap.Int("declared", len(txn.routes)),
+		zap.Int("created", res.Created),
+		zap.Int("updated", res.Updated),
+		zap.Int("withdrawn", res.Pruned))
+	p.advertisedIndependently = len(txn.routes) > 0
+	p.markRoutesReplayed()
+	p.markApplied(txn)
+	return nil
+}
 
+func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	af := AFv4
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6 {
 		af = AFv6
@@ -1138,7 +1285,7 @@ func checkChunkKind(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	if len(msg.GetLocalSids()) > 0 && kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
 		unexpected = append(unexpected, "local SIDs")
 	}
-	if len(msg.GetGroupReplaces()) > 0 && kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+	if (len(msg.GetGroupReplaces()) > 0 || msg.GetGroupsComplete()) && kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
 		unexpected = append(unexpected, "group replaces")
 	}
 	if len(unexpected) > 0 {
@@ -1189,7 +1336,7 @@ func chunkSize(msg *v1.PluginApplyChunk) int {
 func (p *PluginOps) isStale(txn *applyTxn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.retired || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady || txn.seq < p.lastDesired[txn.kind])) || (txn.seq != 0 && txn.seq < p.lastApplied[txn.kind])
+	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady || txn.seq < p.lastDesired[txn.kind])) || (txn.seq != 0 && txn.seq < p.lastApplied[txn.kind])
 }
 
 // markApplied records this transaction as the newest of its kind, once its
@@ -1281,7 +1428,7 @@ func (p *PluginOps) BeginInstance() {
 	p.headend.ForgetApplied(p.owner)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.retired {
+	if p.gen.fenced() {
 		return
 	}
 	p.open = make(map[uint64]*applyTxn)
@@ -1291,7 +1438,9 @@ func (p *PluginOps) BeginInstance() {
 	p.published = false
 	if p.strictInputs {
 		p.latestComposition = nil
-		p.inputRecoveryReplay = false
+		if !p.inputCleanupPending {
+			p.inputRecoveryReplay = false
+		}
 		p.desiredRevision = 0
 		p.appliedRevision = 0
 		p.outputFailure = ""
@@ -1313,24 +1462,207 @@ func (p *PluginOps) DiscardTransactions() {
 	p.open = make(map[uint64]*applyTxn)
 }
 
+// perGroup reports whether this plugin's input policy uses per-group
+// input-loss handling (keep or remove) rather than strict whole-owner removal.
+func (p *PluginOps) perGroup() bool {
+	return p.groups.sources != nil && p.groups.sources.policy.perGroup
+}
+
 // inputHandoffClean can also be checked after retirement, when inputReady has
 // been cleared. Registration separately requires readiness before teardown.
+//
+// An open groups epoch does not make it unclean: the groups installed are
+// ones the plugin declared, and the successor's own epoch removes those it
+// does not declare again. An epoch stays open until the plugin states its
+// declaration complete, so requiring it closed would flush a plugin that
+// had a declaration refused, or has not stated one, at every replacement.
+//
+// Neither does a group declaration still pending, or one that failed: it
+// is a difference between what the plugin declared last and what is
+// installed, and the successor's replay restates every group it wants.
+// Flushing instead would remove every output the successor is about to
+// declare again. A group its sources condemned that could not be removed
+// does make it unclean: that group is withdrawn state, which a successor
+// that took it over would keep installed until a replay it may not get.
 func (p *PluginOps) inputHandoffClean() bool {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.strictInputs && p.inputFault == "" && !p.inputCleanupPending &&
+	return p.handoffCleanLocked()
+}
+
+// handoffCleanLocked reports whether the predecessor's state may be
+// inherited without flushing. The caller holds applyMu and p.mu.
+func (p *PluginOps) handoffCleanLocked() bool {
+	return p.strictInputs && !p.handoffUnclean && p.inputFault == "" && !p.inputCleanupPending &&
 		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0 &&
-		len(p.groupDecl) == 0 && !p.groupEpoch && p.groupFailure == ""
+		p.groups.sources.pendingRemovals() == 0 && !p.groups.sources.lossAffects(p.groups.groups)
+}
+
+// decideHandoff is the successor's one read of the handoff: whether it
+// keeps this generation's outputs. allow carries the caller's policy and
+// restored-group preconditions.
+func (p *PluginOps) decideHandoff(allow bool) bool {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.handoffDecided = true
+	p.handoffKept = allow && p.handoffCleanLocked()
+	return p.handoffKept
+}
+
+// handoffFlushed records that the successor fell back to flushing after
+// decideHandoff returned true (for example because matchInheritedGroups
+// failed), so a later report on this retired generation does not escalate.
+func (p *PluginOps) handoffFlushed() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.handoffKept = false
+}
+
+// handoffPreservedSIDs records that the successor kept persistent local SIDs
+// from this retired generation even when headend groups were flushed (e.g. on
+// config change). Returns false if an unclean input report already arrived.
+func (p *PluginOps) handoffPreservedSIDs() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.handoffUnclean || p.inputFault != "" || p.inputCleanupPending {
+		return false
+	}
+	p.handoffKept = true
+	return true
+}
+
+// markUnclean records that this replaced generation left an event, a drop,
+// a trap or an accepted delivery unprocessed. Before the handoff is decided
+// it makes the handoff unclean so the successor flushes. After a decision
+// that kept the outputs it returns true so the caller escalates to the
+// current generation.
+func (p *PluginOps) markUnclean() (late bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.handoffUnclean = true
+	if !p.handoffDecided {
+		return false
+	}
+	return p.handoffKept
+}
+
+// matchInheritedGroups makes the headends under the owner exactly what the
+// groups a successor took over record, and reports how many it removed.
+// Every headend a plugin with an input policy installs belongs to a group
+// (the composition's is the group ""), but a group apply that fails partway
+// keeps what it already wrote while the store keeps the group as it was: an
+// entry no group records, or a recorded entry holding another value; a
+// delete that removed an entry but not its owner record leaves a bare
+// reservation. The instance that failed applies its next declaration in
+// full, which repairs all of that; a successor may apply nothing, and its
+// epoch removes only the groups recorded. Called by the registration that
+// hands the groups over, before the successor publishes. A full apply of
+// the recorded set removes every other key the owner holds, a bare owner
+// record included. Nothing is written when they match.
+func (p *PluginOps) matchInheritedGroups() (int, error) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.headend.ForgetApplied(p.owner)
+	want := recordedHeadends(&p.groups)
+	var (
+		removed  int
+		firstErr error
+	)
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		held, err := p.headend.OwnedEntries(p.owner, af)
+		var reserved int
+		if err == nil {
+			// OwnedEntries lists only keys whose entry is present.
+			reserved, err = p.headend.OwnedCount(p.owner, af)
+		}
+		if err == nil && reserved == len(held) && headendsMatch(af, held, want[af]) {
+			continue
+		}
+		if err == nil {
+			var res ApplyResult
+			res, err = p.headend.ApplySet(p.owner, af, desiredHeadends(want[af]), -1)
+			removed += res.Pruned
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	// The successor's first apply still reads the maps in full.
+	p.headend.ForgetApplied(p.owner)
+	return removed, firstErr
+}
+
+// recordedHeadends is every headend the store's groups record, by family.
+func recordedHeadends(s *groupStore) map[AddressFamily]map[headendOutput]bpf.HeadendEntry {
+	return recordedHeadendsOf(s.groups, nil)
+}
+
+// recordedHeadendsOf is every headend the given groups record (all of them
+// with a nil keys), by family.
+func recordedHeadendsOf(groups map[string]*outputGroup, keys map[string]bool) map[AddressFamily]map[headendOutput]bpf.HeadendEntry {
+	out := map[AddressFamily]map[headendOutput]bpf.HeadendEntry{AFv4: {}, AFv6: {}}
+	for key, g := range groups {
+		if keys != nil && !keys[key] {
+			continue
+		}
+		for o, e := range g.headends {
+			out[o.af][o] = e
+		}
+	}
+	return out
+}
+
+// headendsMatch reports whether held is exactly want.
+func headendsMatch(af AddressFamily, held []HeadendDesired, want map[headendOutput]bpf.HeadendEntry) bool {
+	if len(held) != len(want) {
+		return false
+	}
+	for _, e := range held {
+		id, err := headend.Key(af, e)
+		w, ok := want[headendOutput{af: af, id: id}]
+		if err != nil || !ok || e.Entry == nil || *e.Entry != w {
+			return false
+		}
+	}
+	return true
+}
+
+func desiredHeadends(set map[headendOutput]bpf.HeadendEntry) []HeadendDesired {
+	out := make([]HeadendDesired, 0, len(set))
+	for o, e := range set {
+		out = append(out, o.desired(&e))
+	}
+	return out
 }
 
 // retire fences saved callbacks and transactions before the owner is handed off.
-// Flush remains available so failed cleanup can be retried.
+// Flush remains available so failed cleanup can be retried. Whoever retires
+// the ops takes the owner over, so a dead plugin's own cleanup ends here.
 func (p *PluginOps) retire() {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.retired = true
+	p.fenceLocked()
+	p.moveLocked(genRetired)
+}
+
+// removalFailed records an unregistration whose removal failed.
+func (p *PluginOps) removalFailed() {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.moveLocked(genRemovalFailed)
+}
+
+// fenceLocked drops what the plugin declared and has not applied, for a
+// move into a fenced state. The caller holds applyMu and p.mu.
+func (p *PluginOps) fenceLocked() {
 	p.inputEpoch++
 	p.inputReady = false
 	p.published = false
@@ -1339,8 +1671,8 @@ func (p *PluginOps) retire() {
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	p.pending = nil
-	// The group declarations stay: whether they were all applied decides
-	// whether a successor may keep the outputs (inputHandoffClean).
+	// The group declarations stay for the output state, but are never
+	// applied (groupsLiveLocked): a successor's replay restates them.
 }
 
 func (p *PluginOps) pruneOutOfScopeHeadendsLocked() (int, error) {
@@ -1386,22 +1718,40 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 	if p.localSIDs == nil {
 		return 0, false, nil
 	}
+	allowed := func(s LocalSID) bool { return p.caps.Has(wasm.CapLocalSID) && p.guard.checkLocalSID(s) == nil }
 	held := p.localSIDs.LiveSIDs(p.owner)
 	keep := make([]LocalSID, 0, len(held))
 	for _, s := range held {
-		if p.caps.Has(wasm.CapLocalSID) && p.guard.checkLocalSID(s) == nil {
+		if allowed(s) {
 			keep = append(keep, s)
 		}
 	}
-	if len(keep) == len(held) {
+	// A draining SID out of scope goes too, with the routes naming it,
+	// whether or not any current SID does.
+	drop := make(map[netip.Addr]struct{})
+	for sid, s := range p.localSIDs.drainingDeclarations(p.owner) {
+		if !allowed(s) {
+			drop[sid] = struct{}{}
+		}
+	}
+	if len(keep) == len(held) && len(drop) == 0 {
 		return 0, false, nil
 	}
-	removed, err := p.withdrawSIDReferencesLocked(ctx, keep)
+	// No route is withdrawn while the inventory may be past memory.
+	if err := p.localSIDs.CatchUp(); err != nil {
+		return 0, true, err
+	}
+	removed, err := p.withdrawSIDReferencesExceptLocked(ctx, keep, drop)
 	if err != nil {
 		return removed, true, err
 	}
 	res, err := p.localSIDs.PruneExcept(p.owner, keep)
-	return removed + res.Pruned, false, err
+	removed += res.Pruned
+	if err != nil {
+		return removed, false, err
+	}
+	drained, err := p.localSIDs.pruneDraining(p.owner, drop)
+	return removed + drained, false, err
 }
 
 // PruneOutOfScope removes state this owner's capabilities or scope no longer
@@ -1421,6 +1771,9 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 // declared is pruned.
 func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	if p.strictInputs {
+		if p.localSIDs != nil && p.localSIDs.inventory != nil {
+			return p.pruneStrictPreservingPersistentLocalSIDs(ctx)
+		}
 		if err := p.Flush(); err != nil {
 			return 0, err
 		}
@@ -1455,17 +1808,107 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	return removed, firstErr
 }
 
+// hasStrictInputFault reports whether a retired strict-input generation had an
+// active input fault or pending input cleanup, in which case its successor must
+// flush rather than preserve persistent local SIDs.
+func (p *PluginOps) hasStrictInputFault() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.strictInputs && (p.inputFault != "" || p.inputCleanupPending || p.handoffUnclean)
+}
+
+// pruneStrictPreservingPersistentLocalSIDs flushes advertisements, services,
+// and headend groups for a strict-input replacement whose configuration or
+// scope changed, while pruning only out-of-scope persistent local SIDs.
+// In-scope persistent local SIDs stay installed so the replacement instance
+// can adopt them in place or hand them over make-before-break without
+// blackholing traffic from peers that have not yet converged.
+func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context) (int, error) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.compositionValid = false
+	p.mu.Lock()
+	p.clearGroupsLocked()
+	p.mu.Unlock()
+	if err := p.localSIDs.CatchUp(); err != nil {
+		return 0, err
+	}
+	if p.advertise != nil {
+		if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
+			return 0, err
+		}
+		p.advertisedIndependently = false
+	}
+	if p.services != nil {
+		if err := p.services.flush(p.owner); err != nil {
+			return 0, err
+		}
+	}
+	var (
+		removed  int
+		firstErr error
+	)
+	p.headend.ForgetApplied(p.owner)
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		n, err := p.headend.PruneOwner(p.owner, af)
+		removed += n
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		sidRemoved, _, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
+		removed += sidRemoved
+		if err != nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		if err := p.localSIDs.SweepLeftovers(p.owner); err != nil {
+			firstErr = err
+		}
+	}
+	p.groups.reset()
+	if p.leases != nil && firstErr == nil {
+		p.leases.ReleaseOwner(p.owner)
+	}
+	if firstErr == nil {
+		p.localSIDs.MarkAwaitingRedeclare(p.owner)
+		p.mu.Lock()
+		p.endGroupStateLocked()
+		p.decideRestoredLocked(time.Now())
+		p.mu.Unlock()
+		if p.hasUnadoptedSIDs() && p.groups.sources != nil {
+			p.groups.sources.wake()
+		}
+	}
+	return removed, firstErr
+}
+
 // withdrawSIDReferencesLocked retires references before an allocation or dispatch
 // entry changes. It applies to live commits, publication retries and authorization
 // pruning. A failed withdrawal leaves every SID intact. Called with applyMu held.
 func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID) (int, error) {
+	return p.withdrawSIDReferencesExceptLocked(ctx, desired, nil)
+}
+
+// withdrawSIDReferencesExceptLocked is withdrawSIDReferencesLocked that also
+// withdraws the routes naming the draining SIDs in drop, which are about to
+// be removed. Called with applyMu held.
+func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}) (int, error) {
 	if _, _, err := p.localSIDs.prepareDesired(p.owner, desired, p.quotas.MaxLocalSIDs); err != nil {
 		return 0, err
 	}
 	if p.advertise == nil {
 		return 0, nil
 	}
-	addresses := p.localSIDs.unchangedAddresses(p.owner, desired)
+	addresses, err := p.localSIDs.unchangedAddresses(p.owner, desired)
+	if err != nil {
+		return 0, err
+	}
+	for sid := range drop {
+		delete(addresses, sid)
+	}
 	routes := p.advertise.LiveRoutes(p.owner)
 	keep := make([]AdvertisedRoute, 0, len(routes))
 	for _, route := range routes {
@@ -1481,6 +1924,32 @@ func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []L
 	p.compositionValid = false
 	res, err := p.advertise.Apply(ctx, p.owner, keep, p.quotas.MaxAdvertisedRoutes)
 	return res.Pruned, err
+}
+
+// withdrawAddressesLocked withdraws every live advertisement of p.owner whose
+// SRv6SID is in drop. Called with applyMu held.
+func (p *PluginOps) withdrawAddressesLocked(ctx context.Context, drop map[netip.Addr]struct{}) error {
+	if p.advertise == nil || len(drop) == 0 {
+		return nil
+	}
+	routes := p.advertise.LiveRoutes(p.owner)
+	keep := make([]AdvertisedRoute, 0, len(routes))
+	for _, route := range routes {
+		sid, err := netip.ParseAddr(route.SRv6SID)
+		if route.SRv6SID == "" || err != nil {
+			keep = append(keep, route)
+			continue
+		}
+		if _, dropping := drop[sid]; !dropping {
+			keep = append(keep, route)
+		}
+	}
+	if len(keep) == len(routes) {
+		return nil
+	}
+	p.compositionValid = false
+	_, err := p.advertise.Apply(ctx, p.owner, keep, p.quotas.MaxAdvertisedRoutes)
+	return err
 }
 
 // ReconcileAdvertised re-derives what this plugin originates and applies
@@ -1504,9 +1973,9 @@ func (p *PluginOps) ReconcileAdvertised(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	retired := p.retired
+	follows := p.bindingsFollowedLocked()
 	p.mu.Unlock()
-	if retired {
+	if !follows {
 		return 0, nil
 	}
 	return p.reconcileAdvertisedLocked(ctx)
@@ -1630,6 +2099,13 @@ func (p *PluginOps) Flush() error {
 	p.clearGroupsLocked()
 	p.mu.Unlock()
 	var firstErr error
+	if p.localSIDs != nil {
+		// No route is withdrawn while the local SID inventory may be past
+		// memory: the removals after the withdrawal would refuse anyway.
+		if err := p.localSIDs.CatchUp(); err != nil {
+			return err
+		}
+	}
 	if p.advertise != nil {
 		// Withdraw before removing the data plane behind it: a route left
 		// advertised for state that is gone is a blackhole its peers keep
@@ -1644,13 +2120,15 @@ func (p *PluginOps) Flush() error {
 		}
 	}
 
-	if p.localSIDs != nil {
-		if err := p.localSIDs.ReleaseOwner(p.owner); err != nil && firstErr == nil {
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		if _, err := p.headend.PruneOwner(p.owner, af); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	for _, af := range []AddressFamily{AFv4, AFv6} {
-		if _, err := p.headend.PruneOwner(p.owner, af); err != nil && firstErr == nil {
+	// Local SIDs last, and only once everything before them was removed,
+	// as the death's and the input's cleanups release them.
+	if p.localSIDs != nil && firstErr == nil {
+		if err := p.localSIDs.ReleaseOwner(p.owner); err != nil {
 			firstErr = err
 		}
 	}
@@ -1666,6 +2144,14 @@ func (p *PluginOps) Flush() error {
 			return firstErr
 		}
 		p.leases.ReleaseOwner(p.owner)
+	}
+	if firstErr == nil {
+		// Only now is nothing left that the groups states describe; a
+		// failed flush keeps them, as what they describe may still be
+		// installed.
+		p.mu.Lock()
+		p.endGroupStateLocked()
+		p.mu.Unlock()
 	}
 	return firstErr
 }

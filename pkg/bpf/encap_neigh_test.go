@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -758,8 +759,207 @@ func TestEncapNeighKeeperResubscribes(t *testing.T) {
 		t.Error("the ended subscription was not closed")
 	}
 	base = gets()
-	second.routes <- netlink.RouteUpdate{}
+	second.routes <- mainRouteChange()
 	waitFor("a re-resolution after an event on the new subscription", func() bool { return gets() > base })
+}
+
+// mainRouteChange is an IPv6 route change in the main table.
+func mainRouteChange() netlink.RouteUpdate {
+	return netlink.RouteUpdate{Route: netlink.Route{Family: unix.AF_INET6, Table: unix.RT_TABLE_MAIN}}
+}
+
+// Only a route change a resolution could see re-resolves the set: not an
+// IPv4 one, nor an IPv6 one in a table no ip rule names (a VRF's table,
+// where a Pod's routes go). A change in main does; after a rule change, a
+// change in a table the rules now name does; a failed read of the rules
+// counts as reaching. The rules are read only when a change needs them.
+// Unprivileged: the subscriptions and the rules are fakes.
+func TestEncapNeighKeeperReroutesOnlyForReachedTables(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	var mu sync.Mutex
+	ruleGets, ruleReads := 0, 0
+	named := map[int]struct{}{}
+	var readErr error
+	k.res.ruleGet = func(net.IP) ([]netlink.Route, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		ruleGets++
+		return nil, unix.ENETUNREACH
+	}
+	k.ruleTables = func() (map[int]struct{}, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		ruleReads++
+		return maps.Clone(named), readErr
+	}
+	locked := func(f func()) { mu.Lock(); defer mu.Unlock(); f() }
+	gets := func() (n int) { locked(func() { n = ruleGets }); return n }
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	sub := &routeSub{routes: make(chan netlink.RouteUpdate), nexthops: make(chan struct{}), done: make(chan struct{})}
+	neighs := &neighSub{updates: make(chan netlink.NeighUpdate), done: make(chan struct{})}
+	links := &linkSub{updates: make(chan netlink.LinkUpdate), done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go k.watch(ctx, sub, neighs, links)
+
+	resolvedAfter := func(what string, send func()) {
+		t.Helper()
+		base := gets()
+		send()
+		deadline := time.Now().Add(5 * time.Second)
+		for gets() == base {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the set was not resolved again", what)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	change := func(family, table int) func() {
+		return func() { sub.routes <- netlink.RouteUpdate{Route: netlink.Route{Family: family, Table: table}} }
+	}
+
+	base := gets()
+	change(unix.AF_INET, unix.RT_TABLE_MAIN)()
+	change(unix.AF_INET6, 100)()
+	time.Sleep(3 * encapNeighDebounce)
+	if got := gets(); got != base {
+		t.Fatalf("an IPv4 change and an IPv6 change in a table no rule names resolved the set again (%d lookups)", got-base)
+	}
+	resolvedAfter("IPv6 change in main", change(unix.AF_INET6, unix.RT_TABLE_MAIN))
+
+	locked(func() { named[100] = struct{}{} })
+	resolvedAfter("rule change", func() { sub.nexthops <- struct{}{} })
+	resolvedAfter("IPv6 change in a table a rule now names", change(unix.AF_INET6, 100))
+
+	locked(func() { readErr = errors.New("rule dump failed") })
+	resolvedAfter("rule change", func() { sub.nexthops <- struct{}{} })
+	resolvedAfter("IPv6 change after a failed read of the rules", change(unix.AF_INET6, 300))
+
+	locked(func() {
+		// Once for the first change outside local, main and default, and
+		// once after each rule change: never for an IPv4 or a main change.
+		if ruleReads != 3 {
+			t.Errorf("the rules were read %d times, want 3", ruleReads)
+		}
+	})
+}
+
+// routeChange is a route change in table with destination prefix dst
+// ("" for a route without one, a default route).
+func routeChange(family, table int, dst string) netlink.RouteUpdate {
+	r := netlink.Route{Family: family, Table: table}
+	if dst != "" {
+		_, n, err := net.ParseCIDR(dst)
+		if err != nil {
+			panic(err)
+		}
+		r.Dst = n
+	}
+	return netlink.RouteUpdate{Route: r}
+}
+
+// A route change in a table a resolution reads re-resolves the set only if
+// its prefix contains a destination: a default route does, a covering
+// prefix does, a /128 of the destination does; a link-local prefix, a /128
+// host route of another address (a veth's) and an IPv4 default do not.
+// Unprivileged: the subscriptions are fakes.
+func TestEncapNeighKeeperReroutesOnlyForPrefixesOfItsDestinations(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	var mu sync.Mutex
+	dumps := 0
+	k.res.dumpMain = func() ([]netlink.Route, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		dumps++
+		return main, nil
+	}
+	k.ruleTables = func() (map[int]struct{}, error) { return map[int]struct{}{}, nil }
+	count := func() (n int) { mu.Lock(); defer mu.Unlock(); return dumps }
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	sub := &routeSub{routes: make(chan netlink.RouteUpdate), nexthops: make(chan struct{}), done: make(chan struct{})}
+	neighs := &neighSub{updates: make(chan netlink.NeighUpdate), done: make(chan struct{})}
+	links := &linkSub{updates: make(chan netlink.LinkUpdate), done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go k.watch(ctx, sub, neighs, links)
+
+	base := count()
+	for _, u := range []netlink.RouteUpdate{
+		routeChange(unix.AF_INET6, unix.RT_TABLE_MAIN, "fe80::/64"),
+		routeChange(unix.AF_INET6, unix.RT_TABLE_LOCAL, "fe80::abcd/128"),
+		routeChange(unix.AF_INET6, unix.RT_TABLE_MAIN, "fc00:9::5/128"),
+		routeChange(unix.AF_INET6, unix.RT_TABLE_MAIN, "fc00:2::/32"),
+		routeChange(unix.AF_INET, unix.RT_TABLE_MAIN, ""),
+	} {
+		sub.routes <- u
+	}
+	time.Sleep(3 * encapNeighDebounce)
+	if got := count(); got != base {
+		t.Fatalf("changes whose prefix contains no destination resolved the set again (%d dumps)", got-base)
+	}
+	for _, c := range []struct {
+		what string
+		u    netlink.RouteUpdate
+	}{
+		{"a default route", routeChange(unix.AF_INET6, unix.RT_TABLE_MAIN, "")},
+		{"a covering prefix", routeChange(unix.AF_INET6, unix.RT_TABLE_MAIN, "fc00::/16")},
+		{"the destination's /128", routeChange(unix.AF_INET6, unix.RT_TABLE_LOCAL, "fc00:1::1/128")},
+	} {
+		base := count()
+		sub.routes <- c.u
+		deadline := time.Now().Add(5 * time.Second)
+		for count() == base {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the set was not resolved again", c.what)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+// A destination is checked against route changes from before its
+// resolution reads any route, not only once it is in the set: a change
+// right after that read re-resolves it.
+func TestEncapNeighKeeperWatchesWhatItResolves(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	d := netip.MustParseAddr("fc00:1::7")
+	covering := routeChange(unix.AF_INET6, unix.RT_TABLE_MAIN, "fc00:1::/48")
+	var during bool
+	k.res.dumpMain = func() ([]netlink.Route, error) {
+		during = k.routeContains(covering)
+		return main, nil
+	}
+	if k.routeContains(covering) {
+		t.Fatal("a destination never written is watched")
+	}
+	k.Notify([]netip.Addr{d})
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if !during {
+		t.Error("a destination being resolved was not watched while its routes were read")
+	}
+	if !k.routeContains(covering) {
+		t.Error("a resolved destination is not watched")
+	}
+	// A link-local destination written with its zone is in its prefix.
+	k.watchResolving([]netip.Addr{netip.MustParseAddr("fe80::9%eth0")})
+	if !k.routeContains(routeChange(unix.AF_INET6, unix.RT_TABLE_MAIN, "fe80::/64")) {
+		t.Error("a zoned link-local destination is not in fe80::/64")
+	}
 }
 
 // Pruning is conservative. A walk that failed part-way removes nothing; a

@@ -21,6 +21,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // pinnedFakeSIDOps is fakeSIDOps with the aux side of the map layer: the aux
@@ -43,8 +44,8 @@ func newPinnedFakeSIDOps() *pinnedFakeSIDOps {
 	}
 }
 
-func (f *pinnedFakeSIDOps) CreateSidFunction(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag) error {
-	if err := f.fakeSIDOps.CreateSidFunction(prefix, e, aux, owner); err != nil {
+func (f *pinnedFakeSIDOps) CreateSidFunctionAs(prefix string, e *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error {
+	if err := f.fakeSIDOps.CreateSidFunctionAs(prefix, e, aux, owner, id); err != nil {
 		return err
 	}
 	if aux != nil {
@@ -99,7 +100,7 @@ func (f *restartFixture) start() {
 	f.grants = newFakeGrantOps()
 	f.maps.grants = f.grants
 	f.set = NewLocalSIDSet(inventoryAllocator(f.t), f.maps, f.grants,
-		func(name string) (uint32, error) { return f.resolve(name) })
+		byIfindex(func(name string) (uint32, error) { return f.resolve(name) }))
 	if err := f.set.enablePersistence(f.store); err != nil {
 		f.t.Fatal(err)
 	}
@@ -208,8 +209,10 @@ func TestRestartAdoptsIdenticalPinnedSIDs(t *testing.T) {
 	}
 }
 
-// A redeclaration that differs from what the earlier run installed is
-// removed and installed again, as before: only an identical one is kept.
+// A redeclaration that differs from what the earlier run installed, at the
+// same address, is removed and installed again, as before: only an identical
+// one is kept. (One that moves the address is handed over:
+// TestHandoverAfterRestart.)
 func TestRestartReinstallsChangedDeclaration(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -217,7 +220,6 @@ func TestRestartReinstallsChangedDeclaration(t *testing.T) {
 	}{
 		{"aux", func(s *LocalSID) { s.AuxRaw = []byte{9} }},
 		{"slot", func(s *LocalSID) { s.Slot = 40 }},
-		{"argument length", func(s *LocalSID) { s.ArgumentLen = 8 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRestartFixture(t)
@@ -479,7 +481,7 @@ func testRestoredPluginAdoption(t *testing.T, failFor, bound time.Duration, want
 		m, err := NewManager(exampleManagerConfig(ManagerConfig{
 			Source: newFakeSource(), Claims: demux.NewClaimRegistry(nil), Headend: newFakeHeadendOps(),
 			Locators: locators(), SIDFunctions: maps, EndtVRFGrants: grants,
-			ResolveVRF:        func(string) (uint32, error) { return 7, nil },
+			ResolveVRF:        byIfindex(func(string) (uint32, error) { return 7, nil }),
 			EncapSource:       testEncapSource,
 			LocatorInfo:       testLocators(),
 			VRFBindings:       testBindings(),
@@ -565,7 +567,7 @@ func TestWaitRestoredIsBounded(t *testing.T) {
 	m := &Manager{plugins: map[string]*plugin{}}
 	w := &worker{}
 	w.submitted = 1
-	m.plugins["slow"] = &plugin{name: "slow", worker: w}
+	m.plugins["slow"] = &plugin{name: "slow", worker: w, ops: &PluginOps{}}
 	start := time.Now()
 	if m.WaitRestored(context.Background(), 20*time.Millisecond) {
 		t.Fatal("a plugin that never caught up was reported restored")
@@ -578,7 +580,7 @@ func TestWaitRestoredIsBounded(t *testing.T) {
 	if m.WaitRestored(ctx, time.Hour) {
 		t.Fatal("a cancelled wait was reported complete")
 	}
-	m.plugins["slow"].dead = true
+	forceGeneration(m.plugins["slow"].ops, genDeadKept)
 	if !m.WaitRestored(context.Background(), time.Millisecond) {
 		t.Fatal("a dead plugin held the wait")
 	}

@@ -328,6 +328,7 @@ jobs:
           - gtp6-encap
           - gtp6-drop-in
           - custom-cdplane-behavior
+          - custom-bgp-opaque
           - device-attach
           - cni-l3
           - cni-l2
@@ -396,6 +397,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang-18 libbpf-dev libelf-dev linux-tools-generic
           make -C sdk/examples/plugin-custom-cdplane-behavior BPF_CLANG=clang-18
           make cplane-custom-cdplane-behavior
+
+      - name: Build plugins for the custom opaque BGP example
+        if: matrix.example == 'custom-bgp-opaque'
+        run: |
+          sudo apt-get install -y --no-install-recommends clang-18 libbpf-dev libelf-dev linux-tools-generic
+          (cd sdk/examples/cplane-opaque-session && go test -race ./...)
+          make -C sdk/examples/plugin-opaque-session BPF_CLANG=clang-18
+          make cplane-opaque-session
 
       - name: Install the CNI reference plugins (host-local IPAM)
         if: matrix.example == 'cni-l3' || matrix.example == 'cni-l2' || matrix.example == 'graceful-restart'
