@@ -76,18 +76,26 @@ func TestCommandsRefuseStrayArguments(t *testing.T) {
 		return requests.Load() - before, err
 	}
 
+	refuses := func(t *testing.T, path []string, word string, args []string) {
+		t.Helper()
+		sent, err := run(path, args)
+		if err == nil || strings.Count(err.Error(), fmt.Sprintf("unexpected argument %q", word)) != 1 ||
+			!strings.Contains(err.Error(), "flags after it were not read") {
+			t.Errorf("%v %q: err = %v, want one naming the stray word once and the unread flags", path, args, err)
+		}
+		if sent != 0 {
+			t.Errorf("%v %q sent %d request(s), want none", path, args, sent)
+		}
+	}
+
+	// A word before the command itself.
+	refuses(t, nil, "stray", []string{"stray", "fdb", "flush", "--yes"})
+	refuses(t, nil, "", []string{"", "fdb", "flush", "--yes"})
+
 	unseen := maps.Clone(takesArguments)
 	walkCommands(NewApp().Commands, nil, func(path []string, cmd *cli.Command) {
 		name := strings.Join(path, " ")
 		t.Run(name, func(t *testing.T) {
-			if cmd.Action == nil {
-				// A group: the word is an unknown subcommand.
-				if sent, err := run(path, []string{"stray"}); err == nil || !strings.Contains(err.Error(), "stray") || sent != 0 {
-					t.Errorf("err = %v, requests = %d; want an error naming the word and no request", err, sent)
-				}
-				return
-			}
-
 			required := requiredFlags(t, cmd)
 			if args, ok := takesArguments[name]; ok {
 				delete(unseen, name)
@@ -97,24 +105,20 @@ func TestCommandsRefuseStrayArguments(t *testing.T) {
 				return
 			}
 
-			for _, args := range [][]string{
-				append(slices.Clone(required), "stray"),
-				append(slices.Clone(required), "stray", "--bd-id", "100"),
-				// The required flags are then among those not read.
-				append([]string{"stray"}, required...),
-			} {
-				sent, err := run(path, args)
-				if err == nil || strings.Count(err.Error(), `unexpected argument "stray"`) != 1 ||
-					!strings.Contains(err.Error(), "flags after it were not read") {
-					t.Errorf("%v: err = %v, want one naming the stray word once and the unread flags", args, err)
-				}
-				if sent != 0 {
-					t.Errorf("%v sent %d request(s), want none", args, sent)
-				}
-			}
 			// An unset shell variable in quotes is a word too.
-			if sent, err := run(path, append(slices.Clone(required), "")); err == nil || sent != 0 {
-				t.Errorf("empty word: err = %v, requests = %d; want an error and no request", err, sent)
+			for _, word := range []string{"stray", ""} {
+				refuses(t, path, word, append(slices.Clone(required), word))
+				refuses(t, path, word, append(slices.Clone(required), word, "--bd-id", "100"))
+				// The required flags are then among those not read.
+				refuses(t, path, word, append([]string{word}, required...))
+			}
+
+			// help is a subcommand of every command, not a stray word.
+			if sent, err := run(path, append(slices.Clone(required), "help")); err != nil || sent != 0 {
+				t.Errorf("help: err = %v, requests = %d; want neither", err, sent)
+			}
+			if _, err := run(path, []string{"help"}); err != nil && strings.Contains(err.Error(), "unexpected argument") {
+				t.Errorf("help without the required flags: err = %v, want only those named", err)
 			}
 		})
 	})
@@ -135,6 +139,7 @@ func TestFlushRefusesSpacedYesValue(t *testing.T) {
 		{"fdb", "flush", "--yes", "false", "--keep-static"},
 		{"fdb", "flush", "--yes", "--keep-static", "false", "--bd-id", "100"},
 		{"vlan-table", "flush", "--yes", "true", "--table-id", "5"},
+		{"fdb", "flush", "--yes=false", "stray", "--bd-id", "100"},
 	} {
 		err := NewApp().Run(append([]string{"vinbero", "-s", srv.URL}, args...))
 		if err == nil || !strings.Contains(err.Error(), "unexpected argument") {
@@ -143,20 +148,19 @@ func TestFlushRefusesSpacedYesValue(t *testing.T) {
 	}
 }
 
-// refuseStrayArguments keeps a command's own After hook.
-func TestRefuseStrayArgumentsKeepsAfter(t *testing.T) {
+// refuseStrayArguments keeps a command's own hooks.
+func TestRefuseStrayArgumentsKeepsHooks(t *testing.T) {
 	var calls []string
-	cmd := &cli.Command{
-		Name:   "c",
-		Action: func(*cli.Context) error { calls = append(calls, "action"); return nil },
-		After:  func(*cli.Context) error { calls = append(calls, "after"); return nil },
+	record := func(name string) func(*cli.Context) error {
+		return func(*cli.Context) error { calls = append(calls, name); return nil }
 	}
+	cmd := &cli.Command{Name: "c", Before: record("before"), Action: record("action"), After: record("after")}
 	refuseStrayArguments([]*cli.Command{cmd})
 	app := &cli.App{Name: "app", Commands: []*cli.Command{cmd}}
 	if err := app.Run([]string{"app", "c"}); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"action", "after"}; !slices.Equal(calls, want) {
+	if want := []string{"before", "action", "after"}; !slices.Equal(calls, want) {
 		t.Errorf("calls = %v, want %v", calls, want)
 	}
 }

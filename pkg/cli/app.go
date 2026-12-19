@@ -39,6 +39,9 @@ func NewApp() *cli.App {
 			},
 		},
 		Before: func(c *cli.Context) error {
+			if err := strayArgumentError(c); err != nil {
+				return err
+			}
 			clients := NewClients(c.String("server"))
 			c.App.Metadata[clientsKey] = clients
 			return nil
