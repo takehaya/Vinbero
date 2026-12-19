@@ -76,7 +76,7 @@ down, err := resolve.Register(engine, resolve.Rule[mup.ST1, mup.ISD]{
 `Equal`, `Contains`, and `All` express the join independently of MUP or EVPN.
 Rules use equality or prefix indexes and enforce rule, work, and diagnostic budgets.
 Right-side supporters of the same canonical destination collapse only when their complete projections agree.
-Different right destinations, conflicting projections, and equal-ranked ties remain ambiguous.
+Right candidates with different destinations or conflicting projections stay distinct; a tie between them at the highest rank is ambiguous, and without a `Rank` every matching candidate ties.
 Each left path is an independent query; writing callers must coalesce identical outputs and suppress conflicts at the actual forwarding key, which can be shared even by different BGP destinations.
 No map iteration order chooses a winner, and these rules do not implement BGP best-path selection.
 The generic VPN service-SID to IPv6-unicast longest-prefix example is exercised in `go/cplane/resolve/rule_test.go`.
