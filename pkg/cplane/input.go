@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,26 +142,49 @@ func familySubscribed(families []bgp.Family, parsed bgp.Family) bool {
 	return false
 }
 
-// checkDeliveredFamilies refuses a BGP family the daemon never hands to a
-// plugin. It negotiates IPv4 unicast with peers but passes none of its
-// routes to a plugin, live or in a replay; a plugin subscribed to it would
-// wait for routes that never come, and its replays would fail.
-func checkDeliveredFamilies(families ...bgp.Family) error {
-	for _, f := range families {
-		if f == bgp.FamilyIPv4Unicast {
-			return fmt.Errorf("BGP family %s is not delivered to plugins: the daemon negotiates it with peers but passes none of its routes to a plugin", f)
+// checkDeliveredFamilies refuses a registration that names, in its
+// subscription or in an input grant, a family no plugin receives: it would
+// wait for routes that never come, and a replay of such a subscription fails.
+// The demux checks the subscription again; nothing else checks the grants.
+//
+// parseInputPolicy does not apply this rule. It also reads the policy of a
+// stored plugin to keep what that plugin was delegated away from the built-in
+// appliers (reserveInputDelegation), which must hold most of all for a plugin
+// this check stops from starting.
+func checkDeliveredFamilies(reg *Registration) error {
+	for _, f := range reg.Families {
+		if err := bgp.CheckDeliverableFamily(f); err != nil {
+			return fmt.Errorf("cplane: plugin %q: %w", reg.Name, err)
+		}
+	}
+	for _, c := range reg.Input.GetContexts() {
+		for _, g := range c.GetGrants() {
+			for _, f := range g.GetFamilies() {
+				if err := bgp.CheckDeliverableFamily(bgp.Family(f)); err != nil {
+					return fmt.Errorf("cplane: plugin %q: input %q: %w", reg.Name, c.GetName(), err)
+				}
+			}
 		}
 	}
 	return nil
+}
+
+// uniqueFamilies drops repeated names, keeping the order. A snapshot lists
+// the loc-rib once per name, so a repeated one would be replayed twice.
+func uniqueFamilies(families []bgp.Family) []bgp.Family {
+	var out []bgp.Family
+	for _, f := range families {
+		if !slices.Contains(out, f) {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func validateInputGrantFamily(ctxName, f string, g *v1.CplaneInputGrant, families []bgp.Family) error {
 	parsed, e := bgp.ParseFamily(f)
 	if e != nil {
 		return e
-	}
-	if e := checkDeliveredFamilies(parsed); e != nil {
-		return fmt.Errorf("input %q: %w", ctxName, e)
 	}
 	if !familySubscribed(families, parsed) {
 		return fmt.Errorf("input %q: family %s outside subscription", ctxName, f)

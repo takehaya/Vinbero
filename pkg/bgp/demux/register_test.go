@@ -13,14 +13,7 @@ import (
 // A consumer with no handler would be called with nowhere to send the event,
 // so every registration entry point refuses it and keeps no consumer.
 func TestRegisterRejectsNilHandler(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		register func(*Demux, string, []bgp.Family, bgp.RouteHandler) (func(), error)
-	}{
-		{"Register", (*Demux).Register},
-		{"RegisterQuiet", (*Demux).RegisterQuiet},
-		{"RegisterBuiltin", (*Demux).RegisterBuiltin},
-	} {
+	for _, tc := range registerEntryPoints {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &fakeSource{}
 			d := New(src, src, nil)
@@ -169,8 +162,8 @@ func TestRegisterRefusesUndeliverableFamily(t *testing.T) {
 
 					var refused collector
 					cancel, err := ep.register(d, "refused", families, refused.handle)
-					if !errors.Is(err, ErrFamilyNotDelivered) {
-						t.Fatalf("register(%v) = %v, want ErrFamilyNotDelivered", families, err)
+					if !errors.Is(err, bgp.ErrFamilyNotDelivered) {
+						t.Fatalf("register(%v) = %v, want bgp.ErrFamilyNotDelivered", families, err)
 					}
 					if cancel != nil {
 						t.Error("a refused registration returned a cancel func")
@@ -224,7 +217,7 @@ func TestRegisterRefusesUnknownFamily(t *testing.T) {
 				if want := fmt.Sprintf("unknown family %q", f); !strings.Contains(err.Error(), want) {
 					t.Errorf("error %q does not say %s", err, want)
 				}
-				if errors.Is(err, ErrFamilyNotDelivered) {
+				if errors.Is(err, bgp.ErrFamilyNotDelivered) {
 					t.Errorf("an unknown family was reported as undelivered: %v", err)
 				}
 				if got := registeredNames(t, d); len(got) != 0 {
@@ -251,7 +244,6 @@ func TestRegisterAcceptsDeliverableFamilies(t *testing.T) {
 		{"nil", nil, all},
 		{"empty", []bgp.Family{}, all},
 		{"every deliverable family", all, all},
-		{"registered opaque", []bgp.Family{spec.Name}, []bgp.Family{spec.Name}},
 	}
 	for _, f := range all {
 		cases = append(cases, struct {
@@ -290,8 +282,10 @@ func TestRegisterAcceptsDeliverableFamilies(t *testing.T) {
 	}
 }
 
-// Pin of unchanged behaviour: which opaque families are deliverable is read
-// when a route or a snapshot needs it, not when a consumer registers. A
+// Pin of unchanged behaviour: the demux reads the opaque family registry when a
+// snapshot needs it, not when a consumer registers. This is a property of the
+// registry and the demux only: a real BGP session has no table for a family
+// registered after it started, which is why the daemon registers them first. A
 // consumer that named no family receives an opaque family registered after
 // it, live and in a snapshot. A consumer cannot name an opaque family before
 // it is registered: until then the name is unknown.
@@ -305,7 +299,7 @@ func TestOpaqueFamilyRegisteredAfterConsumer(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := d.Register("named", []bgp.Family{name}, func(bgp.RouteEvent) {})
-	if err == nil || !strings.Contains(err.Error(), "unknown family") || errors.Is(err, ErrFamilyNotDelivered) {
+	if err == nil || !strings.Contains(err.Error(), "unknown family") || errors.Is(err, bgp.ErrFamilyNotDelivered) {
 		t.Fatalf("naming an unregistered opaque family: err = %v, want unknown family", err)
 	}
 	if err := d.Start(); err != nil {
@@ -330,25 +324,31 @@ func TestOpaqueFamilyRegisteredAfterConsumer(t *testing.T) {
 	}
 }
 
-// allFamilies, the list a replay covers when a consumer named no family, is
-// bgp.DeliverableFamilies: the families Register accepts. A family Register
-// refuses is never asked for, and every family it accepts is.
-func TestAllFamiliesIsTheDeliverableList(t *testing.T) {
-	check := func(t *testing.T) []bgp.Family {
+// A snapshot for a consumer that named no family lists the loc-rib once for
+// each deliverable family, including an opaque family registered since the last
+// one, and never for ipv4_unicast, which the session cannot list.
+func TestFullSnapshotListsTheDeliverableFamilies(t *testing.T) {
+	src := &fakeSource{}
+	lister := &countingLister{fakeSource: src}
+	d := New(src, lister, nil)
+	listed := func() []bgp.Family {
 		t.Helper()
-		got, want := allFamilies(), bgp.DeliverableFamilies()
-		if !slices.Equal(got, want) {
-			t.Fatalf("allFamilies() = %v, want bgp.DeliverableFamilies() = %v", got, want)
+		before := len(lister.asked())
+		if err := d.SnapshotTo(nil, func(bgp.RouteEvent) {}); err != nil {
+			t.Fatal(err)
 		}
-		if slices.Contains(got, bgp.FamilyIPv4Unicast) {
-			t.Fatalf("allFamilies() = %v includes ipv4_unicast", got)
-		}
-		return got
+		return lister.asked()[before:]
 	}
-	check(t)
+	builtin := []bgp.Family{
+		bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyIPv6Unicast, bgp.FamilySRPolicyIPv6,
+		bgp.FamilyEVPN, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6,
+	}
+	if got := listed(); !slices.Equal(got, builtin) {
+		t.Fatalf("full snapshot listed %v, want %v", got, builtin)
+	}
 	spec := bgp.OpaqueFamilySpec{Name: "opaque-all", AFI: 1, SAFI: 97, FixedLen: 8, KeyBytes: 8}
 	registerOpaque(t, spec)
-	if got := check(t); !slices.Contains(got, spec.Name) {
-		t.Fatalf("allFamilies() = %v misses the registered opaque family %q", got, spec.Name)
+	if got, want := listed(), append(builtin, spec.Name); !slices.Equal(got, want) {
+		t.Fatalf("full snapshot listed %v, want %v", got, want)
 	}
 }

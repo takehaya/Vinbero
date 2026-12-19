@@ -189,6 +189,8 @@ message CplanePluginRegisterRequest {
   bytes config = 3;
   // Families restricts which BGP families the plugin is delivered, by the
   // operator-facing name ("vpnv4", "evpn", ...). Empty means every family.
+  // "ipv4_unicast" is refused with INVALID_ARGUMENT, here and in an input
+  // grant: it is negotiated with peers, but no plugin receives its routes.
   repeated string families = 4;
   // EndpointBehaviors are the SRv6 endpoint behavior codepoints this
   // plugin claims. Routes naming one are withheld from vinbero's own
@@ -478,6 +480,8 @@ message CplaneInputContext {
 }
 
 message CplaneInputGrant {
+  // Families must be among the ones the plugin subscribes to.
+  // "ipv4_unicast" is refused, as in CplanePluginRegisterRequest.families.
   repeated string families = 1;
   repeated string route_targets = 2;
   repeated string prefixes = 3;
