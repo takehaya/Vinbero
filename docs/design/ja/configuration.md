@@ -67,7 +67,7 @@ internal:
     bind: "127.0.0.1:8080"
 ```
 
-`bind` で listen できない場合 (port が使用中、address が interface に無いなど)、vinberod は `start server: listen tcp ...` の error で終了します。`Vinbero started successfully` の log は、listen を始めた後に出ます。起動後に API の待受が止まった場合は error を log に残し、転送と BGP は続けます。API は vinberod を再起動するまで使えません。
+`bind` で listen できない場合 (port が使用中、address が interface に無いなど)、vinberod は `start server: listen tcp ...` の error で終了します。`Vinbero started successfully` の log は、listen を始めた後に出ます。起動後に API の待受が止まった場合は error を log に残し、転送と BGP は続けます。API への新しい接続は vinberod を再起動するまで受け付けません。
 
 ### `internal.logger.*`
 

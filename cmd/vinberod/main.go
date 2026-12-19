@@ -638,6 +638,9 @@ func run(cliCtx *cli.Context) error {
 			lg.Warn("closing the data plane", zap.Error(err))
 		}
 	}()
+	// Ends the watchers before the maps they write close, also when the start
+	// fails without a signal.
+	defer stop()
 
 	if err := vin.InitResourceManager(); err != nil {
 		return fmt.Errorf("init resource manager: %w", err)

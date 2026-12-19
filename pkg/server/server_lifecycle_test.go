@@ -2,8 +2,11 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -19,8 +22,13 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-// lifecycleAddr is an address no other test listens on.
-const lifecycleAddr = "127.77.4.75:18475"
+// lifecycleAddr is an address only this process listens on: the tests tell a
+// server that still listens by failing to bind it, and other checkouts may run
+// them at the same time.
+var lifecycleAddr = func() string {
+	pid := os.Getpid()
+	return fmt.Sprintf("127.%d.%d.%d:18475", 64+pid>>16&63, pid>>8&255, pid&255)
+}()
 
 func newLifecycleServer(logger *zap.Logger) *Server {
 	cfg := &config.Config{}
@@ -40,42 +48,50 @@ func requireNotListening(t *testing.T, when string) {
 	_ = ln.Close()
 }
 
-// A Shutdown that returns while Setup is still running keeps the server from
-// listening afterwards, whichever way it was started.
-func TestShutdownDuringSetupPreventsStart(t *testing.T) {
-	for name, start := range map[string]func(*Server) error{
-		"ListenAndServe": (*Server).ListenAndServe,
-		"StartAsync":     (*Server).StartAsync,
+// A Shutdown that returns while Setup is still running leaves nothing
+// listening, and nothing listens once the start returns.
+func TestShutdownDuringSetup(t *testing.T) {
+	for name, tc := range map[string]struct {
+		start func(*Server) error
+		want  error
+	}{
+		"ListenAndServe":  {(*Server).ListenAndServe, http.ErrServerClosed},
+		"StartAsync":      {(*Server).StartAsync, nil},
+		"Setup and Start": {func(s *Server) error { s.Setup(); return s.Start() }, http.ErrServerClosed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			inSetup, release := make(chan struct{}), make(chan struct{})
 			var once sync.Once
-			// Setup logs each service it registers: the first line holds it.
+			// Setup logs each service it registers: the first such line
+			// holds it.
 			core, _ := observer.New(zapcore.InfoLevel)
-			logger := zap.New(core, zap.Hooks(func(zapcore.Entry) error {
-				once.Do(func() {
-					close(inSetup)
-					<-release
-				})
+			logger := zap.New(core, zap.Hooks(func(e zapcore.Entry) error {
+				if strings.HasPrefix(e.Message, "Registered ") {
+					once.Do(func() {
+						close(inSetup)
+						<-release
+					})
+				}
 				return nil
 			}))
 			s := newLifecycleServer(logger)
 			started := make(chan error, 1)
-			go func() { started <- start(s) }()
+			go func() { started <- tc.start(s) }()
 			waitClosed(t, inSetup)
 			if err := s.Shutdown(t.Context()); err != nil {
 				t.Fatalf("Shutdown = %v", err)
 			}
+			requireNotListening(t, "when Shutdown returned")
 			close(release)
 			select {
 			case err := <-started:
-				if !errors.Is(err, http.ErrServerClosed) {
-					t.Errorf("start after Shutdown = %v, want %v", err, http.ErrServerClosed)
+				if !errors.Is(err, tc.want) {
+					t.Errorf("start = %v, want %v", err, tc.want)
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("the server serves after Shutdown returned")
 			}
-			requireNotListening(t, "after Shutdown")
+			requireNotListening(t, "when the start returned")
 		})
 	}
 }
@@ -127,22 +143,40 @@ func TestStartAsyncListensBeforeItReturns(t *testing.T) {
 	requireNotListening(t, "after Shutdown")
 }
 
-// An address that cannot be listened on fails the start, and the retries
-// Setup wired do not outlive it.
+// An address that cannot be listened on fails the start before Setup wires
+// anything, so no retry of a failed write runs against what the caller closes.
 func TestStartAsyncReportsListenFailure(t *testing.T) {
 	ln, err := net.Listen("tcp", lifecycleAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = ln.Close() }()
-	s := newLifecycleServer(zap.NewNop())
+	core, logs := observer.New(zapcore.InfoLevel)
+	s := newLifecycleServer(zap.New(core))
 	if err := s.StartAsync(); !errors.Is(err, syscall.EADDRINUSE) {
 		t.Errorf("StartAsync on an address in use = %v, want %v", err, syscall.EADDRINUSE)
 	}
-	s.replayer.mu.Lock()
-	defer s.replayer.mu.Unlock()
-	if !s.replayer.stopped {
-		t.Error("the replayer still runs after a failed start")
+	if logs.Len() != 0 {
+		t.Errorf("a start that cannot listen logged %v, want nothing set up", logs.All())
+	}
+}
+
+// A second start is refused: Shutdown would close only the last listener.
+func TestSecondStartIsRefused(t *testing.T) {
+	s := newLifecycleServer(zap.NewNop())
+	s.cfg.InternalConfig.Server.BindAddress = "127.0.0.1:0"
+	if err := s.StartAsync(); err != nil {
+		t.Fatalf("StartAsync = %v", err)
+	}
+	if _, ln, err := s.listen(); err == nil {
+		_ = ln.Close()
+		t.Error("a second start listens too")
+	}
+	if err := s.Shutdown(t.Context()); err != nil {
+		t.Errorf("Shutdown = %v", err)
+	}
+	if err := s.StartAsync(); !errors.Is(err, http.ErrServerClosed) {
+		t.Errorf("StartAsync after Shutdown = %v, want %v", err, http.ErrServerClosed)
 	}
 }
 
@@ -180,4 +214,34 @@ func TestShutdownClosesListenerBeforeServe(t *testing.T) {
 	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 		t.Errorf("Serve after Shutdown = %v, want %v", err, http.ErrServerClosed)
 	}
+}
+
+type blockingCloseListener struct {
+	net.Listener
+	closing, release chan struct{}
+}
+
+func (l *blockingCloseListener) Close() error {
+	close(l.closing)
+	<-l.release
+	return nil
+}
+
+// Shutdown and Serve may both close the listener: whichever is second waits
+// for the first to have closed the socket.
+func TestOnceCloseListenerWaitsForTheFirstClose(t *testing.T) {
+	inner := &blockingCloseListener{closing: make(chan struct{}), release: make(chan struct{})}
+	l := &onceCloseListener{Listener: inner}
+	first, second := make(chan struct{}), make(chan struct{})
+	go func() { defer close(first); _ = l.Close() }()
+	waitClosed(t, inner.closing)
+	go func() { defer close(second); _ = l.Close() }()
+	select {
+	case <-second:
+		t.Error("the second Close returned while the first was closing")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(inner.release)
+	waitClosed(t, first)
+	waitClosed(t, second)
 }
