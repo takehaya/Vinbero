@@ -50,9 +50,11 @@ func withUnicastGrant(p *v1.CplaneInputPolicy) *v1.CplaneInputPolicy {
 
 // A registration that subscribes to a family no plugin receives, or names one
 // in an input grant, is refused before anything is touched. The request here
-// upgrades a running plugin and drops a behavior, so going any further would
-// replace its claims and withdraw the exports of the dropped behavior; its
-// module is not WASM, so building it would fail with another error.
+// upgrades a running plugin and drops a behavior, so going on with the
+// subscription would replace its claims and withdraw the exports of the dropped
+// behavior; its module is not WASM, so building it would fail with another
+// error. The grant is also a changed input policy, which is refused later for
+// that reason: the caller is told about the family first.
 func TestUndeliveredFamilyIsRefusedBeforeAnythingChanges(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -237,7 +239,7 @@ func TestRestoreReportsStoredUndeliveredFamily(t *testing.T) {
 // and the routes it was delegated stay away from the built-in appliers, before
 // and after the failed restore: its forwarding state is still installed, and a
 // built-in would write over it. Its input policy cannot be changed while it is
-// held, so it is unregistered before it is registered without the grant.
+// held; unregistering it ends that and gives the routes to the built-ins.
 func TestStoredUndeliveredGrantKeepsItsDelegation(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)
@@ -299,5 +301,8 @@ func TestStoredUndeliveredGrantKeepsItsDelegation(t *testing.T) {
 	}
 	if un := m.Unrestored(); len(un) != 0 {
 		t.Fatalf("unrestored after unregister = %+v", un)
+	}
+	if installed != 1 {
+		t.Fatalf("the built-in received the delegated route %d times after unregister, want 1", installed)
 	}
 }

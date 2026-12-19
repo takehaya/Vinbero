@@ -144,7 +144,8 @@ func familySubscribed(families []bgp.Family, parsed bgp.Family) bool {
 
 // checkDeliveredFamilies refuses a registration that names, in its
 // subscription or in an input grant, a family no plugin receives: it would
-// wait for routes that never come, and its replays would fail.
+// wait for routes that never come, and a replay of such a subscription fails.
+// The demux checks the subscription again; nothing else checks the grants.
 //
 // parseInputPolicy does not apply this rule. It also reads the policy of a
 // stored plugin to keep what that plugin was delegated away from the built-in

@@ -2784,8 +2784,8 @@ type CplaneInputGrant struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	// Families follow the rule of CplanePluginRegisterRequest.families, and
-	// must be among the ones the plugin subscribes to.
+	// Families must be among the ones the plugin subscribes to.
+	// "ipv4_unicast" is refused, as in CplanePluginRegisterRequest.families.
 	Families     []string `protobuf:"bytes,1,rep,name=families,proto3" json:"families,omitempty"`
 	RouteTargets []string `protobuf:"bytes,2,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`
 	Prefixes     []string `protobuf:"bytes,3,rep,name=prefixes,proto3" json:"prefixes,omitempty"`

@@ -827,8 +827,8 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	if err := m.validateBackend(reg); err != nil {
 		return nil, err
 	}
-	// The demux refuses these families too, but only when the plugin
-	// subscribes: by then its claims are taken, it is built, and the exports
+	// The demux refuses a subscription to such a family too, but only when
+	// the plugin subscribes: by then its claims are taken, it is built, and the exports
 	// of the behaviors an upgrade drops are withdrawn.
 	if err := checkDeliveredFamilies(reg); err != nil {
 		return nil, err

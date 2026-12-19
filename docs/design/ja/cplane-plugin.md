@@ -1414,10 +1414,11 @@ capability が何であれ観測と log だけをする plugin として起動�
 (scope の節)。弾くのは中途半端な scope だけです。
 
 購読する family と input policy の grant に `ipv4_unicast` を書いた登録も拒否します。
-受け付けると、plugin は届かない経路を待ち続け、snapshot も毎回失敗します。
+受け付けると、plugin は届かない経路を待ち続けます。購読に書いた場合は snapshot も
+毎回失敗します。
 RPC は `INVALID_ARGUMENT` を返します。検査は claim の取得と plugin の build より前に
 行うので、拒否された upgrade は稼働中の版、claim、広告、store のどれも変えません。
-同じ規則を demux も登録時に検査します。
+購読する family は demux も登録時に検査します。grant を検査するのはここだけです。
 
 以前の daemon が `ipv4_unicast` を含めて保存した manifest は、daemon を更新すると
 restore に失敗します。plugin は起動せず、`stats` の unrestored 枠に理由が出ます。
@@ -1426,10 +1427,13 @@ behavior の claim、built-in からの委譲、pinned state、manifest は残�
 戻し方は、family を書いた場所で違います。
 
 - 購読の family だけに書いていた場合は、`--family ipv4_unicast` を外して同じ名前で
-  登録し直します。
+  登録し直します。それが唯一の `--family` だった場合は、代わりに必要な family を
+  指定します。`--family` を 1 つも付けない登録は全 family の購読になります。
 - input policy の grant に書いていた場合は、先に `unregister` します。残っている
   input policy と違う policy での登録は拒否するためです。`unregister` は plugin の
-  転送状態と広告を撤去するので、grant を直して登録し直すまで転送は止まります。
+  転送状態と広告を撤去し、claim と委譲を解放します。grant を直して登録し直すまで、
+  委譲していた経路は built-in が自身の規則で適用します。claim していた behavior の
+  経路が built-in に渡るのは、次の更新からです。
 
 ## lifecycle
 
