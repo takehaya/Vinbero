@@ -287,6 +287,8 @@ daemon が止まっている間は、前回の program が前回の entry で転
 
 1 つの host で複数の vinberod を動かすときは、`settings.state_path` をそれぞれ別にします。`settings.pin_maps.path` も別にします。`pin_maps` を無効にしていても、起動時にこの path の下の `links/` に残った link を外すためです (`graceful_restart` が無効のとき)。同じ file を共有すると、ほかの daemon の回線を自分の interface と照合して消し、ほかの daemon の locator、Ethernet Segment、policy を自分のものとして戻します (examples は daemon ごとに別の file を使います)。
 
+BGP の `ipv6_unicast` を受信する vinberod は、1 つの netns に 1 つだけにします。kernel に書いた経路がどの vinberod のものかは区別できず、一方の起動や停止で他方の経路が消えるためです ([IPv6 unicast の経路](srv6_bgp.md#ipv6-unicast-の経路))。
+
 ## BPF マップ: in-memory vs pinned
 
 SRv6 制御状態 (`sid_function_map`, `sid_aux_map`, `headend_*_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `dx2v_map`, `sr_policy_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_group_owner_map`) は daemon が所有する eBPF マップです。`settings.pin_maps.enabled` で挙動が切り替わります。

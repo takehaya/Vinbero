@@ -4,10 +4,12 @@
 // FIB -- so an IPv6 unicast route received over BGP must be pushed into
 // the kernel routing table for the data plane to use it.
 //
-// Every route written here is tagged with RTPROT_BGP, so an operator can
-// list exactly Vinbero's BGP-driven entries with `ip route show proto
-// bgp` and List() can filter to them without disturbing routes owned by
-// other daemons.
+// Every route written here is in the main table, tagged with RTPROT_BGP and
+// has the metric RouteMetric. Together they tell Vinbero's routes from
+// everyone else's: other BGP daemons tag theirs with RTPROT_BGP too, so the
+// protocol alone does not. An operator lists them with `ip -6 route show
+// proto bgp metric 986`. Nothing tells the routes of two vinberod in one
+// network namespace apart, so only one of them may receive unicast routes.
 package fib
 
 import (
@@ -23,6 +25,16 @@ import (
 
 // routeProtocol marks every FIB entry Vinbero installs as BGP-originated.
 const routeProtocol = netlink.RouteProtocol(unix.RTPROT_BGP)
+
+// RouteMetric is the metric of every route Vinbero installs, and of no route
+// another program should install with RTPROT_BGP. The kernel keeps routes to
+// one prefix with different metrics apart, so replacing or deleting a route
+// with this metric leaves the others in place.
+//
+// It is below 1024, the metric an IPv6 route gets when none is given, so a
+// BGP route is used before such a route to the same prefix, and above the
+// metrics of connected routes (256) and of the usual routing daemons.
+const RouteMetric = 986
 
 // NextHop is one way out for a prefix. At least one of Gw and Ifindex must
 // be set: with neither there is nothing for the kernel to resolve the hop
@@ -52,7 +64,8 @@ func (nh NextHop) validate(i int) error {
 	return nil
 }
 
-// Route is a kernel FIB entry Vinbero manages for a BGP-learned prefix.
+// Route is a kernel FIB entry Vinbero manages for a BGP-learned prefix. Its
+// table, protocol and metric are fixed (see the package comment).
 type Route struct {
 	Prefix netip.Prefix
 	// NextHops is empty for a directly connected route, one element for an
@@ -62,8 +75,6 @@ type Route struct {
 	// other way would make a route stop comparing equal to itself after a
 	// round trip.
 	NextHops []NextHop
-	Table    int // 0 = main table
-	Metric   int // route priority; 0 = kernel default
 }
 
 // weightToHops converts a natural 1-based weight to the rtnh_hops value the
@@ -82,10 +93,10 @@ type Injector interface {
 	// same prefix. It is idempotent: re-adding an identical route is a
 	// no-op from the caller's perspective.
 	Add(r Route) error
-	// Delete removes the route for prefix. Deleting a prefix that is not
-	// present is not an error.
+	// Delete removes the Vinbero-owned route for prefix, and no other route
+	// to it. Deleting a prefix that has none is not an error.
 	Delete(prefix netip.Prefix) error
-	// List returns every route currently tagged RTPROT_BGP.
+	// List returns every Vinbero-owned route, an earlier run's included.
 	List() ([]Route, error)
 }
 
@@ -116,8 +127,7 @@ func (*KernelInjector) Delete(prefix netip.Prefix) error {
 	if err != nil {
 		return err
 	}
-	route := &netlink.Route{Dst: dst, Protocol: routeProtocol}
-	if err := netlink.RouteDel(route); err != nil {
+	if err := netlink.RouteDel(ownedRoute(dst)); err != nil {
 		// ESRCH: the route is already gone. Treat Delete as idempotent
 		// so a double-withdraw or a restart mid-teardown is harmless.
 		if errors.Is(err, syscall.ESRCH) {
@@ -129,13 +139,17 @@ func (*KernelInjector) Delete(prefix netip.Prefix) error {
 }
 
 func (*KernelInjector) List() ([]Route, error) {
-	filter := &netlink.Route{Protocol: routeProtocol}
-	nlRoutes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_PROTOCOL)
+	nlRoutes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, ownedRoute(nil),
+		netlink.RT_FILTER_PROTOCOL|netlink.RT_FILTER_TABLE)
 	if err != nil {
 		return nil, fmt.Errorf("fib: list routes: %w", err)
 	}
 	out := make([]Route, 0, len(nlRoutes))
 	for i := range nlRoutes {
+		// netlink has no filter for the metric.
+		if nlRoutes[i].Priority != RouteMetric {
+			continue
+		}
 		if r, ok := fromNetlinkRoute(&nlRoutes[i]); ok {
 			out = append(out, r)
 		}
@@ -143,17 +157,22 @@ func (*KernelInjector) List() ([]Route, error) {
 	return out, nil
 }
 
+// ownedRoute is a route to dst with the attributes that mark it as Vinbero's.
+func ownedRoute(dst *net.IPNet) *netlink.Route {
+	return &netlink.Route{
+		Dst:      dst,
+		Protocol: routeProtocol,
+		Table:    unix.RT_TABLE_MAIN,
+		Priority: RouteMetric,
+	}
+}
+
 func toNetlinkRoute(r Route) (*netlink.Route, error) {
 	dst, err := prefixToIPNet(r.Prefix)
 	if err != nil {
 		return nil, err
 	}
-	nl := &netlink.Route{
-		Dst:      dst,
-		Protocol: routeProtocol,
-		Table:    r.Table,
-		Priority: r.Metric,
-	}
+	nl := ownedRoute(dst)
 	switch len(r.NextHops) {
 	case 0:
 	case 1:
@@ -194,7 +213,7 @@ func fromNetlinkRoute(nl *netlink.Route) (Route, bool) {
 	if !ok {
 		return Route{}, false
 	}
-	r := Route{Prefix: prefix, Table: nl.Table, Metric: nl.Priority}
+	r := Route{Prefix: prefix}
 	if len(nl.MultiPath) > 0 {
 		for _, info := range nl.MultiPath {
 			nh := NextHop{Ifindex: info.LinkIndex, Weight: info.Hops + 1}

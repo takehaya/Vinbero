@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -284,5 +285,118 @@ func TestToNetlinkRouteRejectsUnresolvableNextHop(t *testing.T) {
 				t.Errorf("valid next hop rejected: %v", err)
 			}
 		})
+	}
+}
+
+// foreignRoutes are routes to prefix that other programs could install: each
+// shares the protocol, the metric or the table with a Vinbero route, and none
+// shares all three.
+func foreignRoutes(prefix netip.Prefix) map[string]*netlink.Route {
+	dst := &net.IPNet{IP: prefix.Addr().AsSlice(), Mask: net.CIDRMask(prefix.Bits(), 128)}
+	gw := net.ParseIP("fd00:f1b::7")
+	return map[string]*netlink.Route{
+		"bgp, lower metric":   {Dst: dst, Gw: gw, Protocol: unix.RTPROT_BGP, Priority: 20},
+		"bgp, default metric": {Dst: dst, Gw: gw, Protocol: unix.RTPROT_BGP},
+		"static":              {Dst: dst, Gw: gw, Protocol: unix.RTPROT_STATIC},
+		"static, our metric":  {Dst: dst, Gw: gw, Protocol: unix.RTPROT_STATIC, Priority: RouteMetric},
+		"bgp, other table":    {Dst: dst, Gw: gw, Protocol: unix.RTPROT_BGP, Priority: RouteMetric, Table: 100},
+	}
+}
+
+// gateways returns the gateways of the routes to prefix in table.
+func gateways(t *testing.T, prefix netip.Prefix, table int) []string {
+	t.Helper()
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		t.Fatalf("list table %d: %v", table, err)
+	}
+	var out []string
+	for _, r := range routes {
+		if p, ok := IPNetToPrefix(r.Dst); ok && p == prefix {
+			out = append(out, r.Gw.String())
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// A route another program installed is neither listed nor deleted, whether or
+// not Vinbero has a route to the same prefix. Listing it would make the
+// removal of an earlier run's routes act on it.
+func TestKernelInjector_LeavesForeignRoutes(t *testing.T) {
+	prefix := netip.MustParsePrefix("fd00:dead::/64")
+	for name, foreign := range foreignRoutes(prefix) {
+		t.Run(name, func(t *testing.T) {
+			withTestNetns(t)
+			inj := NewKernelInjector()
+			table := foreign.Table
+			if table == 0 {
+				table = unix.RT_TABLE_MAIN
+			}
+			if err := netlink.RouteAdd(foreign); err != nil {
+				t.Fatalf("add the foreign route: %v", err)
+			}
+			if got, err := inj.List(); err != nil || len(got) != 0 {
+				t.Errorf("List = %v, %v; want no route", got, err)
+			}
+			if err := inj.Delete(prefix); err != nil {
+				t.Errorf("Delete without a route of our own: %v", err)
+			}
+			if got := gateways(t, prefix, table); !slices.Equal(got, []string{"fd00:f1b::7"}) {
+				t.Fatalf("routes after Delete = %v, want the foreign one", got)
+			}
+		})
+	}
+}
+
+// Vinbero's route exists next to another program's route to the same prefix:
+// installing, updating and deleting it leaves the other one in place.
+func TestKernelInjector_OwnRouteNextToForeign(t *testing.T) {
+	prefix := netip.MustParsePrefix("fd00:dead::/64")
+	via := func(gw string) Route {
+		return Route{Prefix: prefix, NextHops: []NextHop{{Gw: netip.MustParseAddr(gw)}}}
+	}
+	for _, name := range []string{"bgp, lower metric", "bgp, default metric", "static"} {
+		t.Run(name, func(t *testing.T) {
+			withTestNetns(t)
+			inj := NewKernelInjector()
+			if err := netlink.RouteAdd(foreignRoutes(prefix)[name]); err != nil {
+				t.Fatalf("add the foreign route: %v", err)
+			}
+			for _, gw := range []string{"fd00:f1b::2", "fd00:f1b::3"} {
+				if err := inj.Add(via(gw)); err != nil {
+					t.Fatalf("Add via %s: %v", gw, err)
+				}
+				if got := gateways(t, prefix, unix.RT_TABLE_MAIN); !slices.Equal(got, []string{gw, "fd00:f1b::7"}) {
+					t.Fatalf("routes after Add = %v, want ours via %s and the foreign one", got, gw)
+				}
+			}
+			if got, err := inj.List(); err != nil || len(got) != 1 || got[0].NextHops[0].Gw.String() != "fd00:f1b::3" {
+				t.Errorf("List = %v, %v; want our route only", got, err)
+			}
+			if err := inj.Delete(prefix); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+			if got := gateways(t, prefix, unix.RT_TABLE_MAIN); !slices.Equal(got, []string{"fd00:f1b::7"}) {
+				t.Errorf("routes after Delete = %v, want the foreign one", got)
+			}
+		})
+	}
+}
+
+// The BGP route is used before one to the same prefix that was added without
+// a metric.
+func TestKernelInjector_PreferredOverDefaultMetric(t *testing.T) {
+	withTestNetns(t)
+	prefix := netip.MustParsePrefix("fd00:dead::/64")
+	if err := netlink.RouteAdd(foreignRoutes(prefix)["static"]); err != nil {
+		t.Fatalf("add the static route: %v", err)
+	}
+	if err := NewKernelInjector().Add(Route{Prefix: prefix, NextHops: []NextHop{{Gw: netip.MustParseAddr("fd00:f1b::2")}}}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	got, err := netlink.RouteGet(net.ParseIP("fd00:dead::1"))
+	if err != nil || len(got) != 1 || got[0].Gw.String() != "fd00:f1b::2" {
+		t.Errorf("lookup = %v, %v; want the BGP route via fd00:f1b::2", got, err)
 	}
 }

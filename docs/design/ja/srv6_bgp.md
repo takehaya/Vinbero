@@ -135,6 +135,17 @@ binding の `endpoint_behavior` は、auto-advertise が経路に付ける servi
 
 auto-advertise は kernel の経路の event を購読してから、binding の table の既存の経路を別の request で読んで広報します。購読が終わったとき (受信 buffer の溢れなど) は、encap の next hop の keeper と同じ待ち方と log で購読し直し ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))、table を読み直します。広報済みで table から消えた prefix を先に取り消し、その間に増えた経路をそれから広報します (`max_prefixes` の枠を先に空けるためです)。table の読み込みが失敗したとき (kernel が dump を中断したときを含みます) は、購読し直しと同じ待ち方で読み直し、warning (`netlink listing incomplete; retrying`) を error が変わったときだけ出します。kernel は削除された device の IPv4 の経路を、RTM_DELROUTE を送らずに消します (pod の netns と一緒に消えた veth の /32 など)。そのため link の event も購読し、link が削除されるたびと、その購読を始め直すたびに table を読み直し、広報済みで table から消えた prefix を取り消します。このときは取り消しだけで、残っている経路は広報し直しません。table を読む request は strict checking (`NETLINK_GET_STRICT_CHK`) を付けた socket から送り、kernel にはその table の経路だけを返させます。strict checking を受け付けない kernel はすべての table の経路を返し、vinberod がほかの table の経路を捨てます。
 
+## IPv6 unicast の経路
+
+受信した `ipv6_unicast` の経路は、kernel の main table に書きます。data plane は encap の外側の next hop を kernel の FIB で引くためです。
+
+書く経路には protocol `bgp` と metric 986 を付けます。`ip -6 route show proto bgp metric 986` で一覧できます。vinberod が置き換えたり消したりするのは、main table にあって protocol と metric が両方とも一致する経路だけです。FRR のような別の BGP の daemon も protocol `bgp` を使うので、protocol だけでは自分の経路を見分けられません。kernel は同じ prefix でも metric の違う経路を別々に持つので、別の daemon や operator が同じ prefix に入れた経路は、vinberod が経路を書いても消しても残ります。
+
+- 同じ prefix に経路が複数あるとき、kernel は metric の小さいものを使います。metric を指定せずに入れた IPv6 の経路は 1024 なので、BGP の経路が優先します。BGP の経路を withdraw すると、残っている経路に戻ります。metric が 986 より小さい経路があれば、そちらが優先します。
+- protocol `bgp` と metric 986 の組を、ほかのプログラムの経路に使わないでください。vinberod は自分の経路と見なして消します。
+- `graceful_restart` を使わないときは、停止で自分の経路を消します。crash や撤去の失敗で残った経路は、次に BGP を有効にして起動したときに、経路を受け取る前に消します。`graceful_restart` での扱いは [persistence.md](persistence.md#graceful-restart) にあります。
+- 1 つの netns で複数の vinberod が `ipv6_unicast` を受信する構成には対応しません。経路を見分けられず、一方の起動や停止で他方の経路が消えるためです。
+
 ## color: 通す経路の意図を付ける
 
 color extended community (RFC 9012) は、経路に特定の path を通すという意図を付ける 32bit のタグです。VPN 経路に color が付いていると、その経路宛のトラフィックを、bare な service SID へ直行させるのではなく、指定の path 上に乗せたい、という意味になります。
