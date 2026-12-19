@@ -183,6 +183,7 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 		{"--mup-gtp4-source-prefix", "", func(b *v1.VrfBgpBinding) { b.MupGtp4SourcePrefix = "" }},
 		{"--endpoint-behavior", "0x8002", func(b *v1.VrfBgpBinding) { b.EndpointBehavior = 0x8002 }},
 		{"--endpoint-behavior", "0", func(b *v1.VrfBgpBinding) { b.EndpointBehavior = 0 }},
+		{"--endpoint-behavior", "", func(b *v1.VrfBgpBinding) { b.EndpointBehavior = 0 }},
 	} {
 		single = append(single, requestCase{name: tc.flag + "=" + tc.value, rpc: update,
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", tc.flag, tc.value}, want: full(tc.mutate)})
@@ -220,6 +221,15 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 		// Touching --rt replaces the family map and clears the legacy lists,
 		// which the caller did not pass.
 		{name: "families replaced", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--rt", "vpnv4:65000:999"},
+			want: full(func(b *v1.VrfBgpBinding) {
+				b.ImportRts = nil
+				b.ExportRts = nil
+				b.Families = map[string]*v1.VrfBgpFamily{
+					"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
+				}
+			})},
+		{name: "another family replaces the stored one", rpc: update,
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--rt", "evpn:65000:999"},
 			want: full(func(b *v1.VrfBgpBinding) {
 				b.ImportRts = nil
@@ -228,6 +238,9 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 					"evpn": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
 				}
 			})},
+		{name: "no flag keeps everything", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a"},
+			want: full(func(*v1.VrfBgpBinding) {})},
 		// No prior binding: nothing to preserve.
 		{name: "no prior binding", rpc: update,
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-b"},
@@ -244,11 +257,15 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 // Flags that cannot be parsed stop update before it reads or writes
 // anything.
 func TestVrfBgpUpdateRejectsBadFlags(t *testing.T) {
-	update := &rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure}
-	checkRejected(t, update, []rejectCase{
-		{name: "rt without a family", args: []string{"vrf-bgp", "update", "--vrf", "v", "--rt", "vpnv4"}, wantErr: "want FAMILY:RT"},
-		{name: "max-prefixes past 32 bits", args: []string{"vrf-bgp", "update", "--vrf", "v", "--max-prefixes", "4294967296"}, wantErr: "--max-prefixes"},
-	})
+	for _, r := range []fakeRPC{
+		&rpc[v1.VrfBgpListRequest, v1.VrfBgpListResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpListProcedure},
+		&rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure},
+	} {
+		checkRejected(t, r, []rejectCase{
+			{name: "rt without a family", args: []string{"vrf-bgp", "update", "--vrf", "v", "--rt", "vpnv4"}, wantErr: "want FAMILY:RT"},
+			{name: "max-prefixes past 32 bits", args: []string{"vrf-bgp", "update", "--vrf", "v", "--max-prefixes", "4294967296"}, wantErr: "--max-prefixes"},
+		})
+	}
 }
 
 // A failure to read the stored binding stops the update before it is sent:

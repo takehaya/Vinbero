@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,13 +116,10 @@ func TestFdbListShowsAgeOfLearnedEntry(t *testing.T) {
 	}
 }
 
+// last_seen is a CLOCK_MONOTONIC value, so a timestamp from some time ago only
+// exists once the host has been up that long. A case that needs more uptime
+// than the host has, as the hours do on a CI runner, runs in a time namespace.
 func TestFormatAge(t *testing.T) {
-	// last_seen is a CLOCK_MONOTONIC value, so a timestamp N ns ago only
-	// exists once the host has been up that long. On a host up for less than
-	// a case needs, the case is skipped instead of underflowing. The buckets
-	// around an hour need more uptime than a CI runner has; they are in
-	// TestFormatAgeHours.
-	now := monotonicNowNs()
 	for _, tc := range []struct {
 		name string
 		ago  time.Duration
@@ -134,10 +132,16 @@ func TestFormatAge(t *testing.T) {
 		{name: "just under a minute", ago: time.Minute - 100*time.Millisecond, want: "59s"},
 		{name: "one minute", ago: 60 * time.Second, want: "1m0s"},
 		{name: "minutes", ago: 90 * time.Second, want: "1m30s"},
+		// The hour-and-minute form starts at one hour, and its minutes are
+		// those past the hour.
+		{name: "just under an hour", ago: time.Hour - 100*time.Millisecond, want: "59m59s"},
+		{name: "one hour", ago: time.Hour, want: "1h0m"},
+		{name: "hours and minutes", ago: 2*time.Hour + 30*time.Minute, want: "2h30m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if now < uint64(tc.ago)+uint64(time.Second) {
-				t.Skipf("CLOCK_MONOTONIC is %v since boot, too short to place a timestamp %v ago", time.Duration(now), tc.ago)
+			if need := tc.ago + time.Second; monotonicNowNs() < uint64(need) {
+				runWithUptime(t, need)
+				return
 			}
 			if got := formatAgeAgo(tc.ago); got != tc.want {
 				t.Errorf("formatAge(%v ago) = %q, want %q", tc.ago, got, tc.want)
@@ -146,35 +150,8 @@ func TestFormatAge(t *testing.T) {
 	}
 	// A timestamp ahead of the monotonic clock (a stale value from another
 	// boot, say) must not render as a negative age.
-	if got := formatAge(now + uint64(time.Hour.Nanoseconds())); got != "0s" {
+	if got := formatAge(monotonicNowNs() + uint64(time.Hour)); got != "0s" {
 		t.Errorf("formatAge(future) = %q, want 0s", got)
-	}
-}
-
-// The hour-and-minute form starts at one hour, and its minutes are those past
-// the hour. The cases need hours of uptime. A host that has not been up that
-// long, as a CI runner, runs this test again in a time namespace whose
-// CLOCK_MONOTONIC is ahead, which takes root.
-func TestFormatAgeHours(t *testing.T) {
-	const uptime = 2*time.Hour + 31*time.Minute
-	if monotonicNowNs() < uint64(uptime) {
-		runWithUptime(t, uptime)
-		return
-	}
-	for _, tc := range []struct {
-		name string
-		ago  time.Duration
-		want string
-	}{
-		{name: "just under an hour", ago: time.Hour - 100*time.Millisecond, want: "59m59s"},
-		{name: "one hour", ago: time.Hour, want: "1h0m"},
-		{name: "hours and minutes", ago: 2*time.Hour + 30*time.Minute, want: "2h30m"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := formatAgeAgo(tc.ago); got != tc.want {
-				t.Errorf("formatAge(%v ago) = %q, want %q", tc.ago, got, tc.want)
-			}
-		})
 	}
 }
 
@@ -208,12 +185,17 @@ func runWithUptime(t *testing.T, uptime time.Duration) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("unshare", "--time", fmt.Sprintf("--monotonic=%d", int(uptime.Seconds())), "--fork", "--kill-child",
-		exe, "-test.run=^"+t.Name()+"$", "-test.v")
+	// Whole seconds, rounded up.
+	offset := fmt.Sprintf("--monotonic=%d", int(uptime.Seconds())+1)
+	pattern := "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$"
+	cmd := exec.Command("unshare", "--time", offset, "--fork", "--kill-child", exe, "-test.run="+pattern, "-test.v")
 	cmd.Env = append(os.Environ(), childEnv+"=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("in a time namespace: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Fatalf("the test did not run in the time namespace:\n%s", out)
 	}
 	t.Logf("in a time namespace:\n%s", out)
 }

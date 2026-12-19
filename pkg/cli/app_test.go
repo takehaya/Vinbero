@@ -18,7 +18,7 @@ func TestSetVersion(t *testing.T) {
 	}
 }
 
-// Every command reads the clients the Before hook stores in the app
+// Commands that call the daemon read the clients the Before hook stores in the app
 // metadata. A context outside that hook cannot serve them, and the CLI must
 // fail there with a message that names the cause, not with a nil dereference
 // or a failed type assertion.

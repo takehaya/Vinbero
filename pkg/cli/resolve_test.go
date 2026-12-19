@@ -227,8 +227,8 @@ func TestFormatProxyInnerType(t *testing.T) {
 }
 
 // The unknown-value error is the only hint an operator gets at the accepted
-// names, so it must list every name except UNSPECIFIED, and nothing else. The
-// listed names are compared as a set: some are a prefix of others (H_ENCAPS,
+// names, so it must list every enum name except UNSPECIFIED, and nothing else.
+// The listed names are compared as a set: some are a prefix of others (H_ENCAPS,
 // H_ENCAPS_L2), so a substring search would not notice a missing one. The
 // names are collected by walking a map in an order that changes from call to
 // call; the call is repeated so that stopping at the skipped element, instead

@@ -62,7 +62,7 @@ func TestCplanePluginStatsEmpty(t *testing.T) {
 }
 
 func TestCplanePluginStatsReport(t *testing.T) {
-	since := time.Now().Add(-2 * time.Hour)
+	since := time.Now().Add(-2 * time.Hour).Round(0)
 	stats := &rpc[v1.CplanePluginStatsRequest, v1.CplanePluginStatsResponse]{procedure: vinberov1connect.PluginServiceCplanePluginStatsProcedure,
 		resp: &v1.CplanePluginStatsResponse{
 			Plugins: []*v1.CplanePluginStat{
@@ -274,8 +274,8 @@ func TestCplanePluginStateLabel(t *testing.T) {
 		{"cleanup pending with an input fault", &v1.CplanePluginStat{Input: input, InputFault: "unknown locator", CleanupPending: true}, "cleanup-pending"},
 		{"dead", &v1.CplanePluginStat{Dead: true}, "stopped"},
 		// A dead plugin is reported as stopped whatever else is pending:
-		// its state stays installed but nothing feeds it any more.
-		{"dead with everything pending", &v1.CplanePluginStat{Dead: true, InputFault: "boom", CleanupPending: true}, "stopped"},
+		// nothing feeds it any more.
+		{"dead with everything pending", &v1.CplanePluginStat{Dead: true, Input: input, InputFault: "boom", CleanupPending: true}, "stopped"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := cplanePluginStateLabel(tc.stat); got != tc.want {
@@ -329,10 +329,10 @@ func TestFormatSince(t *testing.T) {
 		{"seconds", 30 * time.Second, 30 * time.Second},
 		{"rounded up", 30*time.Second + 600*time.Millisecond, 31 * time.Second},
 		{"minutes", 90 * time.Second, 90 * time.Second},
-		{"hours", 2*time.Hour + 30*time.Minute, 2*time.Hour + 30*time.Minute},
+		{"hours", 2*time.Hour + 30*time.Minute + 45*time.Second, 2*time.Hour + 30*time.Minute + 45*time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			since := time.Now().Add(-tc.ago)
+			since := time.Now().Add(-tc.ago).Round(0)
 			checkSince(t, formatSince(since, true), since, tc.want)
 		})
 	}
@@ -340,7 +340,8 @@ func TestFormatSince(t *testing.T) {
 
 // checkSince checks an uptime just rendered for since: whole seconds, no less
 // than want, what it was when the test picked since, and no more than the
-// nearest second by now.
+// nearest second by now. since carries no monotonic reading (Round(0)), as a
+// protobuf timestamp does not, so both sides follow the wall clock.
 func checkSince(t *testing.T, got string, since time.Time, want time.Duration) {
 	t.Helper()
 	limit := time.Since(since).Round(time.Second)
@@ -415,7 +416,7 @@ func TestPrintCplaneScopes(t *testing.T) {
 }
 
 func TestPrintUnrestoredCplanePlugins(t *testing.T) {
-	since := time.Now().Add(-2 * time.Hour)
+	since := time.Now().Add(-2 * time.Hour).Round(0)
 	out, err := captureStdout(t, func() error {
 		return printUnrestoredCplanePlugins([]*v1.UnrestoredCplanePlugin{
 			{Name: "dead", EndpointBehaviors: []uint32{0x8002}, Reason: "locator missing",

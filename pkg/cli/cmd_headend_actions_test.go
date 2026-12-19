@@ -46,7 +46,7 @@ func TestHeadendV6Commands(t *testing.T) {
 		{name: "delete", rpc: del,
 			args: []string{"headend-v6", "delete", "--trigger-prefix", "2001:db8::/32", "--vrf", "tenant-a"},
 			want: &v1.Headendv6DeleteRequest{TriggerPrefixes: []string{"2001:db8::/32"}, VrfName: "tenant-a"}},
-		// A numeric mode is a plugin slot and goes to the daemon as given.
+		// A numeric mode goes to the daemon as given; 16 is a plugin slot.
 		{name: "create with a plugin slot as the mode", rpc: create,
 			args: []string{"headend-v6", "create", "--trigger-prefix", "2001:db8::/32", "--src-addr", "fc00::1", "--segments", "fc00::a", "--mode", "16"},
 			want: &v1.Headendv6CreateRequest{Headendv6S: []*v1.Headendv6{{
@@ -77,7 +77,7 @@ func TestHeadendV6Commands(t *testing.T) {
 		{[]string{"headend-v6", "flush", "--yes"}, "Flushed 3 Headend v6 entries\n"},
 	})
 
-	out, _, err := run("headend-v6", "list")
+	out, _, err := run("headend-v6", "list", "--all-vrfs")
 	if err != nil {
 		t.Fatal(err)
 	}
