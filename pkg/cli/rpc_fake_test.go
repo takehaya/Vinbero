@@ -157,6 +157,18 @@ func checkRejected(t *testing.T, r fakeRPC, cases []rejectCase) {
 	}
 }
 
+// checkFails runs each command line and checks that it fails with the error
+// the server returned. An error from anywhere else, such as a flag the
+// command no longer has, means the RPC was never reached and fails the check.
+func checkFails(t *testing.T, run runner, serverErr error, cmds [][]string) {
+	t.Helper()
+	for _, args := range cmds {
+		if _, _, err := run(args...); err == nil || !strings.Contains(err.Error(), serverErr.Error()) {
+			t.Errorf("%v: err = %v, want the server's %q", args, err, serverErr)
+		}
+	}
+}
+
 var tableHeaderCell = regexp.MustCompile(`\S+(?: \S+)*`)
 
 // tableRows reads printTable output: the first line is the header, and each

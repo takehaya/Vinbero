@@ -2,6 +2,9 @@ package cli
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -114,9 +117,10 @@ func TestFdbListShowsAgeOfLearnedEntry(t *testing.T) {
 
 func TestFormatAge(t *testing.T) {
 	// last_seen is a CLOCK_MONOTONIC value, so a timestamp N ns ago only
-	// exists once the host has been up that long. Cases that need more
-	// uptime than this runner has are skipped with that reason instead of
-	// underflowing; the buckets themselves are still pinned below.
+	// exists once the host has been up that long. On a host up for less than
+	// a case needs, the case is skipped instead of underflowing. The buckets
+	// around an hour need more uptime than a CI runner has; they are in
+	// TestFormatAgeHours.
 	now := monotonicNowNs()
 	for _, tc := range []struct {
 		name string
@@ -130,7 +134,6 @@ func TestFormatAge(t *testing.T) {
 		{name: "59 seconds", ago: 59 * time.Second, want: "59s"},
 		{name: "one minute", ago: 60 * time.Second, want: "1m0s"},
 		{name: "minutes", ago: 90 * time.Second, want: "1m30s"},
-		{name: "hours", ago: 2*time.Hour + 30*time.Minute, want: "2h30m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if now < uint64(tc.ago)+uint64(time.Second) {
@@ -150,6 +153,60 @@ func TestFormatAge(t *testing.T) {
 	}
 }
 
+// The hour-and-minute form starts at one hour, and its minutes are those past
+// the hour. The cases need hours of uptime. A host that has not been up that
+// long, as a CI runner, runs this test again in a time namespace whose
+// CLOCK_MONOTONIC is ahead, which takes root.
+func TestFormatAgeHours(t *testing.T) {
+	const uptime = 3 * time.Hour
+	if monotonicNowNs() < uint64(uptime) {
+		runWithUptime(t, uptime)
+		return
+	}
+	for _, tc := range []struct {
+		name string
+		ago  time.Duration
+		want string
+	}{
+		{name: "just under an hour", ago: 59*time.Minute + 50*time.Second, want: "59m50s"},
+		{name: "one hour", ago: time.Hour, want: "1h0m"},
+		{name: "hours and minutes", ago: 2*time.Hour + 30*time.Minute, want: "2h30m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatAge(monotonicNowNs() - uint64(tc.ago)); got != tc.want {
+				t.Errorf("formatAge(%v ago) = %q, want %q", tc.ago, got, tc.want)
+			}
+		})
+	}
+}
+
+// runWithUptime runs the calling test again in a child process whose
+// CLOCK_MONOTONIC is at least uptime past the host's, and fails the test when
+// the child does. Root that cannot create the namespace is a failure, not a
+// skip, so the test cannot stop running on CI unnoticed.
+func runWithUptime(t *testing.T, uptime time.Duration) {
+	t.Helper()
+	const childEnv = "VINBERO_CLI_TEST_TIME_NAMESPACE"
+	if os.Getenv(childEnv) != "" {
+		t.Fatalf("CLOCK_MONOTONIC is %v in the time namespace, want at least %v", time.Duration(monotonicNowNs()), uptime)
+	}
+	if os.Geteuid() != 0 {
+		t.Skipf("CLOCK_MONOTONIC is %v since boot, want %v; a time namespace needs root", time.Duration(monotonicNowNs()), uptime)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("unshare", "--time", fmt.Sprintf("--monotonic=%d", int(uptime.Seconds())), "--fork", "--kill-child",
+		exe, "-test.run=^"+t.Name()+"$", "-test.v")
+	cmd.Env = append(os.Environ(), childEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("in a time namespace: %v\n%s", err, out)
+	}
+	t.Logf("in a time namespace:\n%s", out)
+}
+
 // monotonicNowNs is the same clock bpf_ktime_get_ns() reports, which is what
 // an FDB entry's last_seen is taken from.
 func monotonicNowNs() uint64 {
@@ -167,15 +224,10 @@ func TestFdbCommandsFailWhenTheServerDoes(t *testing.T) {
 		&rpc[v1.FdbFlushRequest, v1.FdbFlushResponse]{procedure: vinberov1connect.FdbServiceFdbFlushProcedure, err: errFakeFdbRPC},
 		&rpc[v1.FdbListRequest, v1.FdbListResponse]{procedure: vinberov1connect.FdbServiceFdbListProcedure, err: errFakeFdbRPC},
 	}
-	run := vinberoCLI(t, rpcs...)
-	for _, args := range [][]string{
+	checkFails(t, vinberoCLI(t, rpcs...), errFakeFdbRPC, [][]string{
 		{"fdb", "create", "--bd-id", "10", "--mac", "aa:bb:cc:dd:ee:ff", "--oif", "7"},
 		{"fdb", "delete", "--bd-id", "10", "--mac", "aa:bb:cc:dd:ee:ff"},
 		{"fdb", "flush", "--yes"},
 		{"fdb", "list"},
-	} {
-		if _, _, err := run(args...); err == nil {
-			t.Errorf("%v exited 0 after the RPC failed", args)
-		}
-	}
+	})
 }

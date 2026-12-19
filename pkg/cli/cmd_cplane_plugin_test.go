@@ -64,8 +64,12 @@ func TestParseBehaviorFlagsRejectsBadValues(t *testing.T) {
 // arrive at the daemon as 32, pass its range check, and grant a slot the
 // operator never named.
 func TestSlotFlagsThatDoNotFitAreRefused(t *testing.T) {
-	if _, err := uintSliceToUint32("endpoint-slot", []uint{math.MaxUint32 + 1}); err == nil {
+	_, err := uintSliceToUint32("endpoint-slot", []uint{math.MaxUint32 + 1})
+	if err == nil {
 		t.Fatal("a slot number wider than 32 bits was accepted")
+	}
+	if !strings.Contains(err.Error(), "--endpoint-slot 4294967296 out of range") {
+		t.Errorf("err = %v, want the flag and the value named", err)
 	}
 	got, err := uintSliceToUint32("endpoint-slot", []uint{32, 33})
 	if err != nil {

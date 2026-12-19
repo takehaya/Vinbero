@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/urfave/cli/v2"
@@ -18,13 +20,18 @@ func TestSetVersion(t *testing.T) {
 
 // Every command reads the clients the Before hook stores in the app
 // metadata. A context outside that hook cannot serve them, and the CLI must
-// fail loudly rather than panic later with a nil dereference.
+// fail there with a message that names the cause, not with a nil dereference
+// or a failed type assertion.
 func TestClientsFromContextWithoutBeforeHookPanics(t *testing.T) {
 	app := cli.NewApp()
 	ctx := cli.NewContext(app, nil, nil)
 	defer func() {
-		if recover() == nil {
+		r := recover()
+		if r == nil {
 			t.Fatal("clientsFromContext returned without the Before hook")
+		}
+		if msg := fmt.Sprint(r); !strings.Contains(msg, "Before hook missing") {
+			t.Errorf("panic = %q, want one that names the missing Before hook", msg)
 		}
 	}()
 	clientsFromContext(ctx)

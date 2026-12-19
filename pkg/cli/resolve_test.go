@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -226,24 +227,34 @@ func TestFormatProxyInnerType(t *testing.T) {
 }
 
 // The unknown-value error is the only hint an operator gets at the accepted
-// names, so it must list every name except UNSPECIFIED. The names are
-// collected by walking a map, whose iteration order rotates from call to
-// call; repeating the call exercises every starting point, so stopping at
-// the first skipped element instead of continuing past it cannot hide.
+// names, so it must list every name except UNSPECIFIED, and nothing else. The
+// listed names are compared as a set: some are a prefix of others (H_ENCAPS,
+// H_ENCAPS_L2), so a substring search would not notice a missing one. The
+// names are collected by walking a map, whose iteration order rotates from
+// call to call; repeating the call exercises every starting point, so stopping
+// at the first skipped element instead of continuing past it cannot hide.
 func TestResolveProtoEnumErrorListsEveryValidName(t *testing.T) {
-	want := []string{"H_INSERT", "H_ENCAPS", "H_M_GTP6_D"}
-	for i := 0; i < 64; i++ {
+	var want []string
+	for name := range v1.Srv6HeadendBehavior_value {
+		if short := strings.TrimPrefix(name, "SRV6_HEADEND_BEHAVIOR_"); short != "UNSPECIFIED" {
+			want = append(want, short)
+		}
+	}
+	slices.Sort(want)
+	for i := range 64 {
 		_, err := resolveMode("no-such-mode")
 		if err == nil {
 			t.Fatal("unknown mode did not return an error")
 		}
-		for _, name := range want {
-			if !strings.Contains(err.Error(), name) {
-				t.Fatalf("call %d: error %q is missing %q", i, err, name)
-			}
+		list, ok := strings.CutPrefix(err.Error(), "unknown value: no-such-mode (valid: ")
+		list, closed := strings.CutSuffix(list, ")")
+		if !ok || !closed {
+			t.Fatalf("call %d: error %q does not name the input and the valid names", i, err)
 		}
-		if strings.Contains(err.Error(), "UNSPECIFIED") {
-			t.Fatalf("call %d: error %q lists UNSPECIFIED", i, err)
+		got := strings.Split(list, ", ")
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("call %d: error lists\n %v\nwant\n %v", i, got, want)
 		}
 	}
 }
