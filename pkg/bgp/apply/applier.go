@@ -148,9 +148,9 @@ type Applier struct {
 	mupWriteFailed bool
 	// retained is the earlier run's forwarding state, kept under graceful
 	// restart until SweepRetained (guarded by vpnMu once routes arrive);
-	// nil otherwise. unicast tracks the unicast prefixes whose kernel
-	// route is still to be removed or installed after a failed removal and,
-	// under graceful restart, those this run installed.
+	// nil otherwise. unicast tracks the paths received for each unicast
+	// prefix, the kernel routes this run installed, and those still to be
+	// written again after a failure.
 	retained *retainedState
 	unicast  *unicastHeld
 	logger   *zap.Logger
@@ -210,12 +210,15 @@ func (a *Applier) SetMUPDefaultAllow(allow bool) { a.mupDefaultAllow = allow }
 
 // CleanupFIB removes every kernel FIB route Vinbero installed for
 // BGP-learned prefixes. It is meant for graceful shutdown so those
-// routes do not outlive the process. Nothing stays pending, so a tracked
-// pass still running does not install a route again after it. Headend map
+// routes do not outlive the process. Nothing stays recorded, so neither a
+// tracked pass still running nor a late withdraw installs a route again after
+// it. Headend map
 // entries are owner-tagged and reconciled separately.
 func (a *Applier) CleanupFIB() error {
 	a.unicast.mu.Lock()
 	defer a.unicast.mu.Unlock()
+	clear(a.unicast.paths)
+	clear(a.unicast.installed)
 	clear(a.unicast.pending)
 	routes, err := a.fib.List()
 	if err != nil {
@@ -238,7 +241,7 @@ func (a *Applier) Apply(ev bgp.RouteEvent) {
 	case ev.VPN != nil:
 		a.applyVPN(ev.VPN, ev.Source, ev.IsWithdraw, ev.ExcludedVRFs)
 	case ev.Unicast != nil:
-		a.applyUnicast(ev.Unicast, ev.IsWithdraw)
+		a.applyUnicast(ev.Unicast, ev.Source, ev.IsWithdraw)
 	case ev.EVPN != nil:
 		a.applyEVPN(ev)
 	case ev.MUP != nil:
@@ -572,48 +575,57 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	return true
 }
 
-// applyUnicast installs or removes the kernel route of a unicast prefix. It
-// keeps one route per prefix and does not look at which peer sent the event:
-// the last announce wins, and a withdraw removes the route even when another
-// peer still announces the prefix.
-func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, withdraw bool) {
+// applyUnicast records or forgets the path src sent for a unicast prefix and
+// brings the prefix's kernel route in line: one route, over a path some peer
+// still announces (unicastHeld.nextHops has the order), removed with the last
+// path. A withdraw that leaves the preferred path in use writes nothing. A
+// withdraw of a prefix no path is recorded for still removes its route, which
+// an earlier run may have left.
+func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdraw bool) {
 	prefix, err := netip.ParsePrefix(ur.Prefix)
 	if err != nil {
 		a.logger.Error("parse unicast prefix",
 			zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
-	a.unicast.mu.Lock()
-	defer a.unicast.mu.Unlock()
-	if withdraw {
-		// A failed removal stays pending for the tracked pass.
-		if err := a.removeUnicastLocked(prefix); err != nil {
-			failed := true
-			a.flushTrackedFailure(&failed)
-			a.logger.Error("withdraw unicast route",
-				zap.String("prefix", ur.Prefix), zap.Error(err))
-		}
-		return
-	}
-	r := fib.Route{Prefix: prefix}
-	if ur.NextHop != "" {
-		nh, err := netip.ParseAddr(ur.NextHop)
-		if err != nil {
+	u := a.unicast
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var nextHop netip.Addr
+	if !withdraw && ur.NextHop != "" {
+		if nextHop, err = netip.ParseAddr(ur.NextHop); err != nil {
 			a.logger.Error("parse unicast nexthop",
 				zap.String("nexthop", ur.NextHop), zap.Error(err))
+			if _, ok := u.paths[prefix][src]; !ok {
+				return
+			}
+			// The UPDATE replaced the path src sent before.
+			withdraw = true
+		}
+	}
+	if withdraw {
+		u.dropPath(prefix, src)
+		if u.routed(prefix) {
 			return
 		}
-		r.NextHops = []fib.NextHop{{Gw: nh}}
+	} else {
+		u.setPath(prefix, src, nextHop)
 	}
-	if err := a.installUnicastLocked(r); err != nil {
-		// Only a prefix whose removal had failed is pending here.
-		_, failed := a.unicast.pending[prefix]
+	if err := a.writeUnicastLocked(prefix); err != nil {
+		// A pending prefix is for the tracked pass.
+		_, failed := u.pending[prefix]
 		a.flushTrackedFailure(&failed)
-		a.logger.Error("install unicast route",
-			zap.String("prefix", ur.Prefix), zap.Error(err))
+		msg := "install unicast route"
+		if len(u.paths[prefix]) == 0 {
+			msg = "withdraw unicast route"
+		}
+		a.logger.Error(msg, zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
-	a.logger.Info("unicast route installed", zap.String("prefix", ur.Prefix))
+	if nh, ok := u.installed[prefix]; ok {
+		a.logger.Info("unicast route installed",
+			zap.String("prefix", ur.Prefix), zap.Stringer("nexthop", nh))
+	}
 }
 
 // buildHeadendEntryFrom assembles the headend entry that encapsulates
