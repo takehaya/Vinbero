@@ -820,11 +820,12 @@ func sameInputAuthority(old *plugin, reg Registration) bool {
 		reflect.DeepEqual(old.reg.Scope, reg.Scope) && old.reg.Limits == reg.Limits
 }
 
+// prepareRegistration checks a registration on its own, before anything another
+// plugin holds is looked at. What it asks for comes first and the backend that
+// would run it last: a mistake in the families, the input policy or the scope
+// is reported as that mistake also on a daemon that runs no native controllers.
 func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	if err := bpf.ValidatePluginBundleName(reg.Name); err != nil {
-		return nil, err
-	}
-	if err := m.validateBackend(reg); err != nil {
 		return nil, err
 	}
 	// The demux refuses a subscription to such a family too, but only when
@@ -846,9 +847,6 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	}
 	if policy != nil {
 		reg.Input = policy.spec
-		if m.snapshots == nil {
-			return nil, fmt.Errorf("context input API requires a snapshot source")
-		}
 	}
 	// A capability with nothing in the scope to exercise it on is an inert
 	// registration: it runs, declares, and has every declaration refused,
@@ -857,6 +855,12 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	// incoherent is refused instead of restored into that state.
 	if err := ScopeCoversCapabilities(reg.Capabilities, reg.Scope); err != nil {
 		return nil, err
+	}
+	if err := m.validateBackend(reg); err != nil {
+		return nil, err
+	}
+	if policy != nil && m.snapshots == nil {
+		return nil, fmt.Errorf("context input API requires a snapshot source")
 	}
 	return policy, nil
 }

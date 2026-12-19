@@ -1420,6 +1420,10 @@ RPC は `INVALID_ARGUMENT` を返します。検査は claim の取得と plugin
 行うので、拒否された upgrade は稼働中の版、claim、広告、store のどれも変えません。
 購読する family は demux も登録時に検査します。grant を検査するのはここだけです。
 
+登録の検査は、要求の内容 (family、input policy、scope) を先に見て、backend を最後に
+見ます。native を無効にした daemon でも、内容の誤りはその誤りとして返ります。
+`PERMISSION_DENIED` になるのは、内容の検査を通った native の登録だけです。
+
 以前の daemon が `ipv4_unicast` を含めて保存した manifest は、daemon を更新すると
 restore に失敗します。plugin は起動せず、`stats` の unrestored 枠に理由が出ます。
 behavior の claim、built-in からの委譲、pinned state、manifest は残るので、該当する
