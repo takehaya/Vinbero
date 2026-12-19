@@ -1425,9 +1425,9 @@ capability が何であれ観測と log だけをする plugin として起動�
 | code | 拒否の理由 |
 |---|---|
 | `INVALID_ARGUMENT` | 登録の内容の誤り。名前、family、module、plugin が受け付けない config、input policy (route target の無い grant、未知の family、範囲外の値など)、委譲に要る capability や scope の不足が当たる。内容を直さない限り通らない。 |
-| `FAILED_PRECONDITION` | 要求したものを別の登録が持っている。behavior、slot、locator、委譲の衝突と、登録中または unrestored の plugin の input policy の変更が当たる。持っている側を `unregister` すれば、同じ登録が通る。 |
+| `FAILED_PRECONDITION` | 要求したものを別の登録が持っている。behavior、slot、locator、委譲の衝突と、登録中または unrestored の plugin の input policy の変更が当たる。持っている側を `unregister` すれば、この理由では拒否されなくなる。 |
 | `PERMISSION_DENIED` | native plugin が設定で無効になっている。 |
-| `INTERNAL` | 上のどれでもない失敗。daemon 側の失敗のほか、module が初期化や configure の途中で trap した場合も含む。 |
+| `INTERNAL` | 上のどれでもない失敗。daemon 側の失敗のほか、module が初期化や configure を最後まで実行できなかった場合も含む。 |
 
 登録の検査は、要求の内容 (family、input policy、scope) を先に見て、backend を最後に
 見ます。native を無効にした daemon でも、内容の誤りはその誤りとして返ります。
@@ -1445,7 +1445,7 @@ behavior の claim、built-in からの委譲、pinned state、manifest は残�
 委譲は、input policy 全体を解釈できなくても保ちます。host は、どの経路を委譲したかを
 決める項目だけを読み、今の設定に無い family など、委譲に関わらない誤りを無視します。
 route target、prefix、peer の list に読めない値が 1 つでもあれば、その list では経路を
-絞り込みません。このとき、委譲していなかった経路まで委譲とみなすことがありますが、
+絞り込みません。委譲した family の grant が無い場合も、その family の経路を絞り込みません。このとき、委譲していなかった経路まで委譲とみなすことがありますが、
 対象は context の bridge domain、または VRF と MUP の経路種別に当たる経路に限ります。
 委譲とみなした経路と同じ NLRI の別の path も、VPN 以外の family の規則どおり built-in から
 外れます。

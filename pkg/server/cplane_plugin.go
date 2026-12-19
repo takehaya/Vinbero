@@ -15,6 +15,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
@@ -314,9 +315,13 @@ func cplaneRPCError(err error) error {
 	case errors.As(err, &invalid),
 		errors.Is(err, wasm.ErrAdmission),
 		errors.Is(err, demux.ErrUnclaimable),
-		errors.Is(err, bgp.ErrFamilyNotDelivered):
+		errors.Is(err, bgp.ErrFamilyNotDelivered),
+		errors.Is(err, bpf.ErrBundleNameInvalid),
+		errors.Is(err, bpf.ErrBundleNameTooLong):
 		// The request itself is wrong, or the module or the codepoint in
-		// it, and the caller is holding all of them.
+		// it, and the caller is holding all of them. A registration's name
+		// is checked as part of the request; the store checks the name of
+		// any other call.
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	case errors.Is(err, cplane.ErrLeaseHeld),
 		errors.Is(err, cplane.ErrGrantHeld),

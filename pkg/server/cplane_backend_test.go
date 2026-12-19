@@ -11,6 +11,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"go.uber.org/zap"
@@ -156,6 +157,10 @@ func TestCplaneRegisterRefusalCodes(t *testing.T) {
 				t.Fatalf("register = %v, want an invalid argument: %s", err, tc.want)
 			}
 		})
+	}
+	// The store refuses the name of an unregistration the same way.
+	if code := connect.CodeOf(cplaneRPCError(bpf.ValidatePluginBundleName("a b"))); code != connect.CodeInvalidArgument {
+		t.Errorf("a name that cannot be stored maps to %v", code)
 	}
 	for _, err := range []error{cplane.ErrInputPolicyHeld, cplane.ErrGrantHeld} {
 		if code := connect.CodeOf(cplaneRPCError(fmt.Errorf("register: %w", err))); code != connect.CodeFailedPrecondition {
