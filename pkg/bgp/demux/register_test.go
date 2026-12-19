@@ -165,6 +165,9 @@ func TestRegisterRefusesUndeliverableFamily(t *testing.T) {
 					if !errors.Is(err, bgp.ErrFamilyNotDelivered) {
 						t.Fatalf("register(%v) = %v, want bgp.ErrFamilyNotDelivered", families, err)
 					}
+					if !errors.Is(err, ErrFamilyNotDelivered) {
+						t.Fatalf("register(%v) = %v does not match demux.ErrFamilyNotDelivered", families, err)
+					}
 					if cancel != nil {
 						t.Error("a refused registration returned a cancel func")
 					}

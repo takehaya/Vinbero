@@ -231,7 +231,7 @@ vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 
 ## 一括削除 (flush)
 
-各リソース種別に `flush` サブコマンドがあり、そのマップ配下を一掃できます。誤操作防止のため **`--yes` 必須**。
+各リソース種別に `flush` サブコマンドがあり、そのマップ配下を一掃できます。誤操作防止のため **`--yes` 必須**。`--yes=false` を渡した場合は何も削除せず、エラーで終了します。
 
 ```bash
 vinbero sid flush --yes              # SID function 全消去

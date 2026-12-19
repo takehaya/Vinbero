@@ -57,10 +57,6 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	if err := m.store.Remove(name); err != nil {
 		return err
 	}
-	m.releaseDelegation(name)
-	if m.claims != nil {
-		m.claims.Release(name)
-	}
-	m.clearUnrestored(name)
+	m.releaseReservations(name)
 	return nil
 }

@@ -142,9 +142,9 @@ type PluginServiceClient interface {
 	// the same from outside. These counters are what tell them apart.
 	CplanePluginStats(context.Context, *connect.Request[v1.CplanePluginStatsRequest]) (*connect.Response[v1.CplanePluginStatsResponse], error)
 	// CplanePluginForget drops a plugin the store held that would not start:
-	// it releases the behaviors still claimed on its behalf and removes it
-	// from the store. The state it left in the maps is not touched, because
-	// nothing here knows what that state was for.
+	// it removes it from the store and releases the behaviors and the
+	// delegated routes still held on its behalf. The state it left in the maps
+	// is not touched, because nothing here knows what that state was for.
 	CplanePluginForget(context.Context, *connect.Request[v1.CplanePluginForgetRequest]) (*connect.Response[v1.CplanePluginForgetResponse], error)
 }
 
@@ -379,9 +379,9 @@ type PluginServiceHandler interface {
 	// the same from outside. These counters are what tell them apart.
 	CplanePluginStats(context.Context, *connect.Request[v1.CplanePluginStatsRequest]) (*connect.Response[v1.CplanePluginStatsResponse], error)
 	// CplanePluginForget drops a plugin the store held that would not start:
-	// it releases the behaviors still claimed on its behalf and removes it
-	// from the store. The state it left in the maps is not touched, because
-	// nothing here knows what that state was for.
+	// it removes it from the store and releases the behaviors and the
+	// delegated routes still held on its behalf. The state it left in the maps
+	// is not touched, because nothing here knows what that state was for.
 	CplanePluginForget(context.Context, *connect.Request[v1.CplanePluginForgetRequest]) (*connect.Response[v1.CplanePluginForgetResponse], error)
 }
 

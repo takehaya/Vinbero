@@ -1205,7 +1205,7 @@ service SID として自分の owner で install します。plugin が同じ pr
   並べ、それぞれが自分で終わる最も早い時刻を添えます (`held` の drain と、
   この起動後に一度動いた plugin の drain には時刻がなく、plugin が動くか
   unregister されるまで残ります)。起動時にも同じ一覧を Info で 1 行出します。
-  戻ってこないと判断したら `vinbero plugin cplane forget` で claim と委譲と store の
+  戻ってこないと判断したら `vinbero plugin cplane forget` で claim、委譲、store の
   登録を落とせます。map に残った state には触れません。それが何のための
   ものかを daemon は知らないためです。
 
@@ -1372,7 +1372,7 @@ owner の状態を削除できます。inventory が残る間の `forget` は拒
 別 owner の entry との衝突や map 操作の失敗はエラーとして残し、claim と予約を保持します。
 衝突先の正しい owner を確認して解消してから `unregister` を再試行してください。
 
-inventory を持たない unrestored plugin の `forget` は、claim と委譲と登録と
+inventory を持たない unrestored plugin の `forget` は、claim、委譲、登録と
 slot / locator の scope 予約を返し、map の状態を残します。名前を復元できない旧 SID や
 headend の残存 state はこの操作では削除できません。残存 entry が参照する slot を
 別の program に渡すと旧 aux bytes を新しい layout として読むため、その slot と
@@ -1429,6 +1429,10 @@ capability が何であれ観測と log だけをする plugin として起動�
 | `PERMISSION_DENIED` | native plugin が設定で無効になっている。 |
 | `INTERNAL` | 上のどれでもない失敗。daemon 側の失敗のほか、module が初期化や configure の途中で trap した場合も含む。 |
 
+登録の検査は、要求の内容 (family、input policy、scope) を先に見て、backend を最後に
+見ます。native を無効にした daemon でも、内容の誤りはその誤りとして返ります。
+`PERMISSION_DENIED` になるのは、内容の検査を通った native の登録だけです。
+
 ### 保存した登録が今の検査を通らないとき
 
 restore も同じ検査を通します。そのため、保存した後に daemon や設定が変わると、以前は
@@ -1446,7 +1450,6 @@ route target、prefix、peer の list に読めない値が 1 つでもあれば
 委譲とみなした経路と同じ NLRI の別の path も、VPN 以外の family の規則どおり built-in から
 外れます。
 委譲を保っている plugin は、restore の失敗時に warning で log に出します。
-委譲は `unregister` と `forget` で解放します。
 manifest を JSON として読めないときは委譲の内容も分からないので、保てません。
 
 戻し方は、誤りの場所で違います。設定から外した opaque family が原因なら、設定に戻して
@@ -1460,8 +1463,14 @@ daemon を再起動すれば、保存した登録のまま restore されます�
   input policy と違う policy での登録は拒否するためです。`unregister` は plugin の
   転送状態と広告を撤去し、claim と委譲を解放します。grant を直して登録し直すまで、
   委譲していた経路は built-in が自身の規則で適用します。claim していた behavior の
-  経路が built-in に渡るのは、次の更新からです。input policy のほかの誤りも同じ手順で
-  直します。
+  経路は `unregister` の中では built-in に渡しませんが、その後は保証しません。経路の
+  更新のほか、別の plugin の `unregister` や RIB replay でも渡ります。input policy の
+  ほかの誤りも同じ手順で直します。
+
+戻さないと決めた plugin は `unregister` か `forget` で除きます。どちらも store から
+削除できた後に claim と委譲を解放し、委譲していた経路を built-in に渡します。daemon を
+再起動しても予約は戻りません。`forget` は map の状態を残すので、転送状態の inventory を
+持つ plugin では拒否します。
 
 ## lifecycle
 
@@ -1591,7 +1600,7 @@ section は spec 上 instantiate 中に実行されるので、これも guest �
 | restore 失敗 | 保持 (withhold 継続) | 保持 | publish 前の失敗は載せず unrestored に記録。publish 後の persist 失敗は動いたまま unrestored にも載る (下記) | prune 前の失敗は触らない。prune まで進んだ失敗は削除できた分だけ減る。slot と locator の予約は manifest の scope と SID inventory から残る |
 | upgrade (同名再登録) | 新しい集合に置換。外した codepoint は旧 state の reconcile より先に返る | 更新 | instance を入れ替え (owner tag は同一) | input API の健全な状態は同じ入力権限・制限と byte 単位で同じ設定の場合だけ保持し、新 module の宣言が差分を吸収。設定変更は replay 前に旧状態を撤去 |
 | unregister | flush 成功後に解放 | flush 成功後に削除を試みる。running plugin の削除失敗は warning。unrestored plugin の削除失敗は error として再試行できる | 削除。flush 失敗時は dead または unrestored として残す | guest が起動しなくても owner の状態を削除し広告を withdraw |
-| forget (未走行かつ local SID inventory 無し) | 解放 | 削除 | unrestored から削除 | 触らない。slot と locator の予約は返る |
+| forget (未走行かつ local SID inventory 無し) | store の削除後に解放 | 削除 | unrestored から削除 | 触らない。slot と locator の予約は返る |
 
 input API を使う同名置換では、opaque な設定 bytes の変更も旧 forwarding set を保持しない条件です。
 host は `observe_only` 等の plugin 固有設定を解釈しません。
@@ -1629,11 +1638,10 @@ module の変更だけで同じ設定の意味が変わる場合まで、観測�
   失敗したかで結果が分かれます。manifest の unlink 前なら restart が
   plugin を持ち帰り (状態は flush 済みなので空から再開するだけです)、
   unlink 後なら restart には既に見えません。
-- forget は委譲と claim を解放してから store を消すので、store 削除が失敗すると
-  error を返しつつ委譲と claim だけが先に失われます。unrestored の記録と slot /
-  locator の予約と map の状態は残ります。store 側は失敗の段階次第で、
-  manifest の unlink 前なら丸ごと残り、unlink 後なら restart が読む
-  manifest は既にありません。
+- forget は store を消してから claim と委譲を解放します。store 削除が失敗すると
+  error を返し、claim、委譲、unrestored の記録、slot / locator の予約、map の状態は
+  すべて残るので、retry できます。store 側は失敗の段階次第で、manifest の
+  unlink 前なら丸ごと残り、unlink 後なら restart が読む manifest は既にありません。
 
 ### 状態遷移図
 
@@ -1651,7 +1659,6 @@ stateDiagram-v2
     state "稼働中かつ unrestored 表示" as RunningUnrestored
     state "flush 済み manifest 残存" as FlushedStored
     state "forget 後の残存 state" as Forgotten
-    state "forget 部分失敗" as ForgetPartial
     state "claim 予約なしの pinned state" as Orphaned
 
     [*] --> Absent
@@ -1681,11 +1688,12 @@ stateDiagram-v2
     Stored --> RunningUnrestored: restore の publish 後 persist 失敗
 
     Unrestored --> Running: 再登録または次回 restore の成功で unrestored を消す
-    Unrestored --> Forgotten: SID inventory 無しで forget 成功。claim と委譲と store と scope の予約を解放
-    Unrestored --> ForgetPartial: forget の途中失敗。claim と委譲だけ先に失う
+    Unrestored --> Forgotten: SID inventory 無しで forget 成功。store から削除し、claim と委譲と scope の予約を解放
+    Unrestored --> Unrestored: forget の store 削除失敗。予約はすべて残り retry できる
 
     RunningUnrestored --> Running: 登録の retry 成功で unrestored を消す
     RunningUnrestored --> RunningUnrestored: forget は running のため拒否
+    RunningUnrestored --> Absent: unregister。unrestored の記録も消す
 
     FlushedStored --> Running: 次回起動の restore。空の state から再開
 
@@ -1708,8 +1716,6 @@ stateDiagram-v2
   だけ失敗し、かつ manifest の unlink 前だった状態です。restart は空の
   state で plugin を持ち帰ります。unlink 後の失敗なら manifest は無いので
   未登録と同じです。
-- forget 部分失敗は claim と委譲だけ先に失われた状態で、unrestored の記録と slot /
-  locator の予約と map の状態は残ります。
 
 restore 中に publish 後の persist 失敗が起きたときの二重表示は、instance が
 動いたまま restore 側が一律に失敗を記録するためです。実害は表示の混乱に

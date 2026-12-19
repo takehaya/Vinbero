@@ -235,74 +235,222 @@ func TestRestoreReportsStoredUndeliveredFamily(t *testing.T) {
 	}
 }
 
-// A stored plugin whose input grant names ipv4_unicast does not start either,
-// and the routes it was delegated stay away from the built-in appliers, before
-// and after the failed restore: its forwarding state is still installed, and a
-// built-in would write over it. Its input policy cannot be changed while it is
-// held; unregistering it ends that and gives the routes to the built-ins.
-func TestStoredUndeliveredGrantKeepsItsDelegation(t *testing.T) {
-	ctx := context.Background()
-	store := newTestStore(t)
-	caps, err := wasm.ParseCapabilities([]string{"headend", "mup", "evpn"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	reg := storedRegistration(t)
-	reg.Families, reg.Behaviors, reg.Capabilities = nil, nil, caps
-	reg.Input = withUnicastGrant(compositionPolicy())
-	if err := store.Save(reg); err != nil {
-		t.Fatal(err)
-	}
+// delegationDaemon is one daemon run over store: a demux with a built-in applier
+// and a manager that delegates every MUP route its plugins' policies match.
+type delegationDaemon struct {
+	m         *Manager
+	feed      *rollbackRouteFeed
+	claims    *demux.ClaimRegistry
+	installed int // advertisements the built-in applier received
+}
 
-	feed := &rollbackRouteFeed{}
-	d := demux.New(feed, nil, nil)
+func startDelegationDaemon(t *testing.T, store *Store) *delegationDaemon {
+	t.Helper()
+	r := &delegationDaemon{feed: &rollbackRouteFeed{}, claims: demux.NewClaimRegistry(nil)}
+	d := demux.New(r.feed, nil, nil)
+	d.SetClaimRegistry(r.claims)
 	t.Cleanup(d.Stop)
-	installed := 0
 	if _, err := d.RegisterBuiltin("builtin", []bgp.Family{bgp.FamilyMUPIPv4}, func(ev bgp.RouteEvent) {
 		if !ev.IsWithdraw {
-			installed++
+			r.installed++
 		}
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := ReserveStoredClaims(store, r.claims, nil); err != nil {
+		t.Fatal(err)
+	}
+	maps := newServiceFake()
 	m, err := NewManager(ManagerConfig{
-		Source: d, Store: store, Headend: newFakeHeadendOps(),
+		AllowNative: true, Source: d, Store: store, Claims: r.claims, Headend: maps, ForwardingMaps: maps,
+		ResolveMUPInstance: func(string) (uint32, error) { return 7, nil },
 		ResolveInputTarget: func(bgp.RouteEvent) (string, uint16, bool) { return "", 0, true },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.Close(ctx) })
+	t.Cleanup(func() { m.Close(context.Background()) })
 	if err := d.Start(); err != nil {
 		t.Fatal(err)
 	}
-	delegated := mupFixture(t)[3]
-	feed.emit(delegated)
-	if installed != 0 {
-		t.Fatal("a built-in received a delegated route before the restore")
-	}
-	if err := m.Restore(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if un := m.Unrestored(); len(un) != 1 || !strings.Contains(un[0].Reason, `input "mobile": family "ipv4_unicast" is not delivered`) {
-		t.Fatalf("unrestored = %+v", un)
-	}
-	feed.emit(delegated)
-	if installed != 0 {
-		t.Fatal("a built-in received a delegated route after the failed restore")
-	}
+	r.m = m
+	return r
+}
 
-	reg.Input = compositionPolicy()
-	if err := m.Register(ctx, reg); err == nil || !strings.Contains(err.Error(), "clean up before replacing") {
-		t.Fatalf("registering with another input policy while the old one is held: %v", err)
-	}
-	if err := m.Unregister(ctx, reg.Name); err != nil {
+// delegatingRegistration is a plugin whose policy delegates MUP routes to it.
+func delegatingRegistration(t *testing.T) Registration {
+	t.Helper()
+	caps, err := wasm.ParseCapabilities([]string{"headend", "mup", "evpn"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if un := m.Unrestored(); len(un) != 0 {
+	scope, err := ParseScope(ScopeSpec{HeadendPrefixes: []string{"10.0.0.0/8", "192.0.2.0/24"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl, ok := native.Lookup(native.MUPComposition)
+	if !ok {
+		t.Fatal("the composition plugin is not in the catalog")
+	}
+	return Registration{
+		Name: "mobile", Backend: BackendNative, NativeID: native.MUPComposition,
+		NativeVersion: impl.Version, NativeIdentity: impl.Identity,
+		Config:    []byte(`{"context":"mobile","source":"fd00:feed::1","args_offset":7,"observe_only":false}`),
+		Behaviors: []uint16{0x8001}, Capabilities: caps, Scope: scope, Input: compositionPolicy(),
+	}
+}
+
+// blockManifestRemoval makes the store unable to remove name's manifest, also
+// as root, until the returned function puts the manifest back.
+func blockManifestRemoval(t *testing.T, store *Store, name string) func() {
+	t.Helper()
+	path, saved := store.manifestPath(name), filepath.Join(t.TempDir(), "manifest")
+	if err := errors.Join(os.Rename(path, saved), os.MkdirAll(filepath.Join(path, "blocker"), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := errors.Join(os.Remove(filepath.Join(path, "blocker")), os.Remove(path), os.Rename(saved, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A stored plugin that names ipv4_unicast does not start either, and the routes
+// it was delegated stay away from the built-in appliers, before and after the
+// failed restore: its forwarding state may still be installed, and a built-in
+// would write over it. Every way the plugin leaves gives them back, with its
+// claims, and so does the next start of the daemon.
+func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testing.T) {
+	ctx := context.Background()
+	inGrant := func(r *Registration) { r.Input = withUnicastGrant(r.Input) }
+	inSubscription := func(r *Registration) {
+		r.Families = []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, bgp.FamilyEVPN, bgp.FamilyIPv4Unicast}
+	}
+	unregister := func(m *Manager, name string) error { return m.Unregister(ctx, name) }
+	for _, tc := range []struct {
+		name   string
+		store  func(*Registration)
+		repair bool // register the plugin without the family before it leaves
+		leave  func(*Manager, string) error
+	}{
+		{"grant, unregister", inGrant, false, unregister},
+		{"grant, forget", inGrant, false, (*Manager).Forget},
+		{"subscription, unregister", inSubscription, false, unregister},
+		{"subscription, forget", inSubscription, false, (*Manager).Forget},
+		{"subscription, register again, unregister", inSubscription, true, unregister},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			reg := delegatingRegistration(t)
+			tc.store(&reg)
+			if err := store.Save(reg); err != nil {
+				t.Fatal(err)
+			}
+			delegated := mupFixture(t)[2]
+			if delegated.MUP.Type != bgp.MUPRouteTypeT2ST {
+				t.Fatalf("the fixture is a %s route, want t2st", delegated.MUP.Type)
+			}
+			r := startDelegationDaemon(t, store)
+			withheld := func(when string) {
+				t.Helper()
+				r.feed.emit(delegated)
+				if r.installed != 0 || !slices.Equal(r.claims.Claims(reg.Name), reg.Behaviors) {
+					t.Fatalf("%s: the built-in received the delegated route %d times, claims %#x", when, r.installed, r.claims.Claims(reg.Name))
+				}
+			}
+
+			withheld("before the restore")
+			if err := r.m.Restore(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if un := r.m.Unrestored(); len(un) != 1 || !strings.Contains(un[0].Reason, `"ipv4_unicast" is not delivered`) {
+				t.Fatalf("unrestored = %+v", un)
+			}
+			withheld("after the failed restore")
+
+			if tc.repair {
+				fixed := reg
+				fixed.Families = reg.Families[:3]
+				if err := r.m.Register(ctx, fixed); err != nil {
+					t.Fatal(err)
+				}
+				withheld("after registering again")
+			} else {
+				changed := reg
+				changed.Families, changed.Input = nil, compositionPolicy()
+				changed.Input.MaxPaths = 1
+				if err := r.m.Register(ctx, changed); err == nil || !strings.Contains(err.Error(), "clean up before replacing") {
+					t.Fatalf("registering with another input policy while the old one is held: %v", err)
+				}
+			}
+
+			unblock := blockManifestRemoval(t, store, reg.Name)
+			if err := tc.leave(r.m, reg.Name); err == nil {
+				t.Fatal("the plugin left although the store still holds it")
+			}
+			withheld("after a removal the store refused")
+			unblock()
+
+			if err := tc.leave(r.m, reg.Name); err != nil {
+				t.Fatal(err)
+			}
+			if r.installed != 1 {
+				t.Fatalf("the built-in received the retained delegated route %d times, want 1", r.installed)
+			}
+			r.feed.emit(delegated)
+			if r.installed != 2 {
+				t.Fatal("the built-in did not receive a new advertisement of the delegated route")
+			}
+			if un, held := r.m.Unrestored(), r.claims.Claims(reg.Name); len(un) != 0 || len(held) != 0 {
+				t.Fatalf("still held: unrestored %+v, claims %#x", un, held)
+			}
+
+			next := startDelegationDaemon(t, store)
+			if err := next.m.Restore(ctx); err != nil {
+				t.Fatal(err)
+			}
+			next.feed.emit(delegated)
+			if next.installed != 1 || len(next.m.Unrestored()) != 0 {
+				t.Fatalf("after a restart the built-in received the route %d times, unrestored %+v", next.installed, next.m.Unrestored())
+			}
+		})
+	}
+}
+
+// A plugin whose registration could not be saved runs and keeps the record of
+// its failed restore. Unregistering it ends the record too: it reserves the
+// plugin's input policy and grants, and would refuse them to the next one.
+func TestUnregisterEndsTheRecordOfAnUnsavedRegistration(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	reg := delegatingRegistration(t)
+	reg.Families = []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, bgp.FamilyEVPN, bgp.FamilyIPv4Unicast}
+	if err := store.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+	r := startDelegationDaemon(t, store)
+	if err := r.m.Restore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	reg.Families = reg.Families[:3]
+	unblock := blockManifestRemoval(t, store, reg.Name)
+	if err := r.m.Register(ctx, reg); err == nil || !strings.Contains(err.Error(), "could not be persisted") {
+		t.Fatalf("Register = %v, want a failure to save", err)
+	}
+	unblock()
+	if len(r.m.List()) != 1 || len(r.m.Unrestored()) != 1 {
+		t.Fatalf("setup: running %v, unrestored %+v", r.m.List(), r.m.Unrestored())
+	}
+	if err := r.m.Unregister(ctx, reg.Name); err != nil {
+		t.Fatal(err)
+	}
+	if un := r.m.Unrestored(); len(un) != 0 {
 		t.Fatalf("unrestored after unregister = %+v", un)
 	}
-	if installed != 1 {
-		t.Fatalf("the built-in received the delegated route %d times after unregister, want 1", installed)
+	other := reg
+	other.Name = "other"
+	if err := r.m.Register(ctx, other); err != nil {
+		t.Fatalf("another plugin asking for what the first one held: %v", err)
 	}
 }
