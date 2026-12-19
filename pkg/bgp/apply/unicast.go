@@ -29,8 +29,8 @@ import (
 // installed are the prefixes whose route this run wrote to the kernel and did
 // not ask it to remove since, with the next hop last written.
 //
-// pending are the prefixes whose kernel route is known to be wrong after a
-// failed write: one still to be removed, when the prefix has no path, and
+// pending are the prefixes whose kernel route may be wrong after a failed
+// write: one still to be removed, when the prefix has no path, and
 // otherwise one still to be replaced by a path's. The tracked pass
 // (ReconcileTracked) writes them again, from paths as they are then.
 //
@@ -123,9 +123,9 @@ func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
 
 // installUnicastLocked installs p's route over the most preferred next hop the
 // kernel takes, which ends what was pending for p. When it takes none, the
-// route written before stays. If no path has its next hop any more, p is
-// pending: removing the route instead could leave an announced prefix without
-// one for good. If a path still has it, the route is right and nothing is
+// route written before stays and p is pending: removing that route instead
+// could leave an announced prefix without one for good. Only when every path
+// has the next hop of that route is it known to be right, and nothing is
 // pending. A prefix without a route does not become pending either: its
 // install is tried again by the next event only. Callers hold a.unicast.mu.
 func (a *Applier) installUnicastLocked(p netip.Prefix) error {
@@ -147,7 +147,7 @@ func (a *Applier) installUnicastLocked(p netip.Prefix) error {
 		return nil
 	}
 	if nh, ok := u.installed[p]; ok {
-		if slices.Contains(hops, nh) {
+		if len(hops) == 1 && hops[0] == nh {
 			delete(u.pending, p)
 		} else {
 			u.pending[p] = struct{}{}
