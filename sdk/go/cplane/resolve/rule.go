@@ -124,8 +124,11 @@ func Contains[L comparable, R comparable](r RightRef[R, netip.Prefix], l LeftRef
 }
 func All[L comparable, R comparable](first Condition[L, R], rest ...Condition[L, R]) Condition[L, R] {
 	out := first
+	// The copy keeps the conditions whose validity is recorded below, even if
+	// the caller reuses the slice it passed as rest.
+	conditions := append([]Condition[L, R]{first}, rest...)
 	out.match = func(l L, r R) (bool, string) {
-		for _, c := range append([]Condition[L, R]{first}, rest...) {
+		for _, c := range conditions {
 			if c.match == nil {
 				return false, "invalid predicate"
 			}

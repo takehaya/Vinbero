@@ -172,6 +172,17 @@ func TestRegisterValidatesRuleShape(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a condition replaced after All does not enter the rule", func(t *testing.T) {
+		rest := []resolve.Condition[vpnRoute, underlayRoute]{resolve.Contains(resolve.Right(prefix), resolve.Left(sid))}
+		r := vpnRule()
+		r.Match = resolve.All(r.Match, rest...)
+		rest[0] = resolve.Contains(resolve.Right(withoutGetter(prefix)), resolve.Left(sid))
+		e, p := probeEngine(t, r)
+		e.Update(replay(vpn(t), underlay(t, "2001:db8::/32", "192.0.2.2", "2001:db8:ffff::1")))
+		if len(p.Results()) != 1 || len(e.Status().Issues) != 0 {
+			t.Fatalf("want one pair and no issue: pairs=%+v status=%+v", p.Results(), e.Status())
+		}
+	})
 	t.Run("nil engine", func(t *testing.T) {
 		if _, err := resolve.Register[vpnRoute, underlayRoute](nil, vpnRule()); err == nil {
 			t.Fatal("nil engine accepted")
