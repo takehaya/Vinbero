@@ -139,7 +139,7 @@ func TestStoredPolicyThatNoLongerParsesKeepsItsDelegation(t *testing.T) {
 // for the route target.
 func mupWithRouteTarget(t *testing.T, rt string) bgp.RouteEvent {
 	t.Helper()
-	ev := mupFixture(t)[3]
+	ev := mupFixture(t)[2]
 	for i, attr := range ev.BGPPath.Attributes {
 		ev.BGPPath.Attributes[i] = bytes.Replace(attr, routeTarget(t, "65000:7"), routeTarget(t, rt), 1)
 	}
@@ -243,6 +243,60 @@ func TestRestoreReservesADelegationFirstReadThen(t *testing.T) {
 	}
 	if err := m.checkInputRegistration(Registration{Name: "other"}, policy); !errors.Is(err, ErrGrantHeld) {
 		t.Fatalf("another plugin asking for the same delegation: %v, want ErrGrantHeld", err)
+	}
+}
+
+// blockingClaims runs block when a registration takes its claims, which is
+// after the restore has read the manifest and before the plugin is saved.
+type blockingClaims struct {
+	*demux.ClaimRegistry
+	block func()
+}
+
+func (c *blockingClaims) Replace(name string, behaviors []uint16) error {
+	if c.block != nil {
+		c.block()
+		c.block = nil
+	}
+	return c.ClaimRegistry.Replace(name, behaviors)
+}
+
+// A restored plugin that runs but could not be saved again applies the routes
+// it was delegated, so the log does not say that they are not updated.
+func TestRestoredButUnsavedPluginIsNotReportedAsWithholding(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	reg := delegatingRegistration(t)
+	if err := store.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+	claims := &blockingClaims{ClaimRegistry: demux.NewClaimRegistry(nil)}
+	d := demux.New(&rollbackRouteFeed{}, nil, nil)
+	d.SetClaimRegistry(claims.ClaimRegistry)
+	t.Cleanup(d.Stop)
+	maps := newServiceFake()
+	core, logs := observer.New(zap.WarnLevel)
+	m, err := NewManager(ManagerConfig{
+		AllowNative: true, Source: d, Store: store, Claims: claims, Headend: maps, ForwardingMaps: maps, Logger: zap.New(core),
+		ResolveMUPInstance: func(string) (uint32, error) { return 7, nil },
+		ResolveInputTarget: func(bgp.RouteEvent) (string, uint16, bool) { return "", 0, true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close(ctx) })
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	claims.block = func() { blockManifestRemoval(t, store, reg.Name) }
+	if err := m.Restore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if un := m.Unrestored(); len(m.List()) != 1 || len(un) != 1 || !strings.Contains(un[0].Reason, "could not be persisted") {
+		t.Fatalf("setup: running %v, unrestored %+v", m.List(), un)
+	}
+	if n := logs.FilterMessageSnippet("keeping the MUP and EVPN routes delegated").Len(); n != 0 {
+		t.Errorf("the running plugin was reported as not updating its routes %d times", n)
 	}
 }
 
