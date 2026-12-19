@@ -177,7 +177,8 @@ Only `headend-group get <group-id>` and `sid-function hold release PREFIX...`
 take positional arguments. Every other command exits with an error when it is
 given one, and sends no request: flags after a stray word are not read, so
 `peer flush --yes false --bd-id 100` would otherwise flush the peers of every bridge domain.
-Write the value of a boolean flag with `=`, as in `--yes=false`.
+Write the value of a boolean flag with `=`, as in `--yes=false`. `help`,
+`--help` and `--version` only print their text and run no command.
 
 ## Supported SRv6 Functions
 
