@@ -155,8 +155,6 @@ func statsAliasManager(t *testing.T) (*Manager, *delegationRecorder, *serviceFak
 		t.Fatal(err)
 	}
 	handoffIdle(t, m)
-	st, _ := m.StatsFor(reg.Name)
-	requireFilled(t, "stats", reflect.ValueOf(st))
 	return m, src, f, reg
 }
 
@@ -192,8 +190,12 @@ func TestEditingStatsLeavesTheRunningPluginAlone(t *testing.T) {
 			if !src.delegates(route) {
 				t.Fatal("the fixture's route is not delegated")
 			}
-			requireReports(t, read(t, m), reg)
-			wantRunning, wantStats := asJSON(t, running), asJSON(t, read(t, m))
+			// Taken before the first read, which must not change it either.
+			wantRunning := asJSON(t, running)
+			first := read(t, m)
+			requireReports(t, first, reg)
+			requireFilled(t, "stats", reflect.ValueOf(first))
+			wantStats := asJSON(t, first)
 
 			edited := read(t, m)
 			scribble(reflect.ValueOf(&edited))
@@ -299,7 +301,7 @@ func TestEditingTheUnrestoredListLeavesTheHeldRecordAlone(t *testing.T) {
 	if listed[0].Name != "hp" || listed[0].Behaviors[0] != 0x8001 || !strings.Contains(listed[0].Reason, "simulated withdraw failure") {
 		t.Errorf("unrestored %+v, want the plugin with its behavior and the failure", listed[0])
 	}
-	if listed[0].input != nil || !listed[0].scope.Empty() {
+	if listed[0].input != nil || !reflect.DeepEqual(listed[0].scope, Scope{}) {
 		t.Errorf("the listing carries the held input policy or scope: %+v", listed[0])
 	}
 	scribble(reflect.ValueOf(&listed))

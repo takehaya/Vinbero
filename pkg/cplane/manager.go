@@ -1387,9 +1387,11 @@ func (m *Manager) clearUnrestored(name string) {
 	delete(m.unrestored, name)
 }
 
-// Unrestored lists the plugins the store held that would not start,
-// sorted by name. Each is the caller's own copy, without the input policy
-// and scope the manager keeps reserved for the plugin.
+// Unrestored lists the plugins recorded as not restored, sorted by name:
+// those that would not start or that a failed prune stopped, and those the
+// store or an inventory holds that have not been started yet. Each is the
+// caller's own copy, without the input policy and scope the manager keeps
+// reserved for the plugin.
 func (m *Manager) Unrestored() []UnrestoredPlugin {
 	m.unrestoredMu.Lock()
 	out := make([]UnrestoredPlugin, 0, len(m.unrestored))
