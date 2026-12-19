@@ -79,7 +79,7 @@ func TestCleanupFIB(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &cleanupFib{inventory: tc.inventory, listErr: tc.listErr, deleteErr: tc.deleteErr}
-			err := (&Applier{fib: f}).CleanupFIB()
+			err := (&Applier{fib: f, unicast: newUnicastHeld()}).CleanupFIB()
 			if tc.wantErr == nil {
 				if err != nil {
 					t.Fatalf("CleanupFIB() = %v, want nil", err)

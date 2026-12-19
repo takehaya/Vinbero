@@ -81,7 +81,7 @@ func sidFunctionCommand() *cli.Command {
 				Name:  "flush",
 				Usage: "Delete every SID function entry (requires --yes)",
 				Flags: []cli.Flag{
-					&cli.BoolFlag{Name: "yes", Usage: "Confirm the destructive operation", Required: true},
+					confirmFlag(),
 					&cli.BoolFlag{Name: "release-holds", Usage: "Also end the hold of every address an operator SID left, so any request may use it"},
 				},
 				Action: func(c *cli.Context) error {

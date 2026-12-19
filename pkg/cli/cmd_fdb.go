@@ -8,7 +8,6 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/urfave/cli/v2"
-	"golang.org/x/sys/unix"
 )
 
 // fdbEntryType names an entry for the TYPE column. A remote entry installed
@@ -88,7 +87,7 @@ func fdbCommand() *cli.Command {
 				Name:  "flush",
 				Usage: "Delete FDB entries (requires --yes)",
 				Flags: []cli.Flag{
-					&cli.BoolFlag{Name: "yes", Required: true, Usage: "Confirm the destructive operation"},
+					confirmFlag(),
 					&cli.UintFlag{Name: "bd-id", Usage: "Only flush this BD (default: all BDs)"},
 					&cli.BoolFlag{Name: "keep-static", Usage: "Preserve user-configured static entries"},
 				},
@@ -128,9 +127,11 @@ func fdbCommand() *cli.Command {
 					for _, e := range resp.Msg.Entries {
 						entryType := fdbEntryType(e)
 
+						// last_seen is on the clock of the daemon's host, so
+						// without age_ns (an older daemon) the age is unknown.
 						age := "-"
-						if !e.IsStatic && e.LastSeen > 0 {
-							age = formatAge(e.LastSeen)
+						if e.AgeNs != nil {
+							age = formatAge(time.Duration(*e.AgeNs))
 						}
 
 						rows = append(rows, []string{
@@ -149,15 +150,7 @@ func fdbCommand() *cli.Command {
 	}
 }
 
-func formatAge(lastSeenNs uint64) string {
-	var ts unix.Timespec
-	_ = unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts)
-	nowNs := uint64(ts.Sec)*1e9 + uint64(ts.Nsec)
-
-	if lastSeenNs > nowNs {
-		return "0s"
-	}
-	age := time.Duration(nowNs-lastSeenNs) * time.Nanosecond
+func formatAge(age time.Duration) string {
 	if age < time.Second {
 		return "0s"
 	}

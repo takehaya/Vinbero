@@ -532,7 +532,7 @@ func TestVPNSourceLocatorWriteFailureConverges(t *testing.T) {
 	// The synchronous pass in the RPC and the first replay attempt fail.
 	l.dp.FailEcmpWrites(2)
 	l.createLocator("fd00:200::/48")
-	if n := l.logs.FilterMessageSnippet("after the source locator was registered failed").Len(); n != 1 {
+	if n := l.logs.FilterMessageSnippet("still failing after the source locator was registered").Len(); n != 1 {
 		t.Errorf("failed write warnings = %d, want 1", n)
 	}
 	// The retry is the tracked pass, after the replayer's backoff.

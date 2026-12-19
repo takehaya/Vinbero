@@ -354,8 +354,15 @@ message FdbEntry {
   bool is_untag = 4; // Reserved for future VLAN tag stripping on egress
   bool is_remote = 5; // true if learned via SRv6 End.DT2 (remote PE)
   bool is_static = 6; // true if user-configured (never aged out)
-  uint64 last_seen = 7; // bpf_ktime_get_ns() timestamp (0 for static entries)
+  // bpf_ktime_get_ns() timestamp (0 for static entries). It counts from the
+  // boot of the daemon's host, so it cannot be compared with a clock of
+  // another host; use age_ns for the time since the entry was last seen.
+  uint64 last_seen = 7;
   string esi = 8; // Remote only: RFC 7432 ESI (e.g., "00:11:22:33:44:55:66:77:88:99"), empty=single-homing
+  // Nanoseconds since the entry was last seen, measured on the daemon's host
+  // when it built the response. Absent for entries that do not age (static, or
+  // last_seen = 0) and from daemons that predate the field.
+  optional uint64 age_ns = 9;
 }
 
 message FdbListRequest {}
