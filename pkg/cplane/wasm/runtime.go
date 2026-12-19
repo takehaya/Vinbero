@@ -458,6 +458,9 @@ func (i *Instance) configure(ctx context.Context, blob []byte) error {
 		}
 		return nil
 	}
+	if len(blob) > i.limits.MaxBufferBytes {
+		return fmt.Errorf("%w: config is %d bytes, limit %d", ErrAdmission, len(blob), i.limits.MaxBufferBytes)
+	}
 	rc, err := i.callWithBuffer(ctx, fn, blob)
 	if err != nil {
 		return fmt.Errorf("wasm: %s: %w", ExportConfigure, err)

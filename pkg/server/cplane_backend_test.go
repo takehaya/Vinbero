@@ -106,37 +106,40 @@ func TestCplaneRegisterRefusalCodes(t *testing.T) {
 		inputCt = *v1.CplaneInputContext
 		grant   = *v1.CplaneInputGrant
 	)
-	for name, req := range map[string]*v1.CplanePluginRegisterRequest{
-		"grant without route targets": input(func(_ policy, _ inputCt, g grant) { g.RouteTargets = nil }),
-		"unknown family in a grant":   input(func(_ policy, _ inputCt, g grant) { g.Families = []string{"nonsense"} }),
-		"malformed route target":      input(func(_ policy, _ inputCt, g grant) { g.RouteTargets = []string{"nonsense"} }),
-		"malformed prefix":            input(func(_ policy, _ inputCt, g grant) { g.Prefixes = []string{"nonsense"} }),
-		"malformed peer":              input(func(_ policy, _ inputCt, g grant) { g.Peers = []string{"nonsense"} }),
-		"malformed endpoint":          input(func(_ policy, c inputCt, _ grant) { c.EndpointPrefixes = []string{"nonsense"} }),
-		"malformed TEID":              input(func(_ policy, c inputCt, _ grant) { c.TeidPrefixes = []string{"1/33"} }),
-		"undelegable MUP type":        input(func(_ policy, c inputCt, _ grant) { c.DelegateMupTypes = []uint32{1} }),
-		"EVPN without a bridge domain": input(func(_ policy, c inputCt, _ grant) {
-			c.DelegateEvpn = true
-		}),
-		"delegation without the capability": input(func(_ policy, c inputCt, _ grant) { c.DelegateMupTypes = []uint32{3} }),
-		"policy version":                    input(func(p policy, _ inputCt, _ grant) { p.Version = 2 }),
-		"path limit":                        input(func(p policy, _ inputCt, _ grant) { p.MaxPaths = 1 << 30 }),
-		"batch limit":                       input(func(p policy, _ inputCt, _ grant) { p.MaxBatchEvents = 17 }),
-		"stale time":                        input(func(p policy, _ inputCt, _ grant) { p.StaleSeconds = 31 }),
-		"stale time beyond the SID hold":    input(func(p policy, _ inputCt, _ grant) { p.StaleSeconds = 30 }),
-		"plugin name":                       {Name: "a/b"},
-		"scope short of the capabilities": {Capabilities: []string{"headend"},
-			Scope: &v1.CplanePluginScope{Locators: []string{"main"}}},
+	for _, tc := range []struct {
+		name string
+		req  *v1.CplanePluginRegisterRequest
+		want string
+	}{
+		{"grant without route targets", input(func(_ policy, _ inputCt, g grant) { g.RouteTargets = nil }), "needs route targets"},
+		{"unknown family in a grant", input(func(_ policy, _ inputCt, g grant) { g.Families = []string{"nonsense"} }), "unknown"},
+		{"malformed route target", input(func(_ policy, _ inputCt, g grant) { g.RouteTargets = []string{"nonsense"} }), "route target"},
+		{"malformed prefix", input(func(_ policy, _ inputCt, g grant) { g.Prefixes = []string{"bad-prefix"} }), "bad-prefix"},
+		{"malformed peer", input(func(_ policy, _ inputCt, g grant) { g.Peers = []string{"bad-peer"} }), "bad-peer"},
+		{"malformed endpoint", input(func(_ policy, c inputCt, _ grant) { c.EndpointPrefixes = []string{"bad-endpoint"} }), "bad-endpoint"},
+		{"malformed TEID", input(func(_ policy, c inputCt, _ grant) { c.TeidPrefixes = []string{"1/33"} }), "invalid TEID prefix"},
+		{"undelegable MUP type", input(func(_ policy, c inputCt, _ grant) { c.DelegateMupTypes = []uint32{1} }), "only MUP ST1/ST2"},
+		{"EVPN without a bridge domain", input(func(_ policy, c inputCt, _ grant) { c.DelegateEvpn = true }), "needs a bridge domain"},
+		{"delegation without the capability", input(func(_ policy, c inputCt, _ grant) { c.DelegateMupTypes = []uint32{3} }), "requires mup capability"},
+		{"policy version", input(func(p policy, _ inputCt, _ grant) { p.Version = 2 }), "version 1"},
+		{"path limit", input(func(p policy, _ inputCt, _ grant) { p.MaxPaths = 1 << 30 }), "max_paths exceeds"},
+		{"batch limit", input(func(p policy, _ inputCt, _ grant) { p.MaxBatchEvents = 17 }), "max_batch_events"},
+		{"stale time", input(func(p policy, _ inputCt, _ grant) { p.StaleSeconds = 31 }), "stale_seconds must be"},
+		{"stale time beyond the SID hold", input(func(p policy, _ inputCt, _ grant) { p.StaleSeconds = 30 }), "sid_hold_time_sec"},
+		{"plugin name", &v1.CplanePluginRegisterRequest{Name: "a/b"}, "invalid plugin bundle name"},
+		{"scope short of the capabilities", &v1.CplanePluginRegisterRequest{Capabilities: []string{"headend"},
+			Scope: &v1.CplanePluginScope{Locators: []string{"main"}}}, "scope does not cover"},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.req
 			if req.Name == "" {
 				req.Name = "bgp-observer"
 			}
 			req.Backend, req.NativeId = "native", "bgp-observer"
 			_, err := s.CplanePluginRegister(context.Background(), connect.NewRequest(req))
 			var invalid *cplane.InvalidRegistrationError
-			if connect.CodeOf(err) != connect.CodeInvalidArgument || !errors.As(err, &invalid) {
-				t.Fatalf("register = %v, want an invalid argument", err)
+			if connect.CodeOf(err) != connect.CodeInvalidArgument || !errors.As(err, &invalid) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("register = %v, want an invalid argument: %s", err, tc.want)
 			}
 		})
 	}
