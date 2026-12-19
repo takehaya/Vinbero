@@ -134,6 +134,8 @@ type Applier struct {
 	// it when a write of tracked state failed; ReconcileTracked itself
 	// reports its failures by its return value.
 	onTrackedFailure atomic.Pointer[func()]
+	// missedTrackedFailure records a failure from before SetTrackedRetry.
+	missedTrackedFailure atomic.Bool
 	// replaying is set while ReplayAndReconcile delivers its replay. The
 	// tracked pass that follows the replay reports what failed, so those
 	// deliveries do not ask for a retry of their own.
@@ -146,8 +148,9 @@ type Applier struct {
 	mupWriteFailed bool
 	// retained is the earlier run's forwarding state, kept under graceful
 	// restart until SweepRetained (guarded by vpnMu once routes arrive);
-	// nil otherwise. unicast tracks the unicast prefixes whose removal
-	// failed and, under graceful restart, those this run installed.
+	// nil otherwise. unicast tracks the unicast prefixes whose kernel
+	// route is still to be removed or installed after a failed removal and,
+	// under graceful restart, those this run installed.
 	retained *retainedState
 	unicast  *unicastHeld
 	logger   *zap.Logger
@@ -207,9 +210,13 @@ func (a *Applier) SetMUPDefaultAllow(allow bool) { a.mupDefaultAllow = allow }
 
 // CleanupFIB removes every kernel FIB route Vinbero installed for
 // BGP-learned prefixes. It is meant for graceful shutdown so those
-// routes do not outlive the process. Headend map entries are
-// owner-tagged and reconciled separately.
+// routes do not outlive the process. Nothing stays pending, so a tracked
+// pass still running does not install a route again after it. Headend map
+// entries are owner-tagged and reconciled separately.
 func (a *Applier) CleanupFIB() error {
+	a.unicast.mu.Lock()
+	defer a.unicast.mu.Unlock()
+	clear(a.unicast.pending)
 	routes, err := a.fib.List()
 	if err != nil {
 		return fmt.Errorf("list BGP FIB routes: %w", err)
@@ -333,22 +340,36 @@ func (a *Applier) ReplayAndReconcile(replay func(scope ReplayScope) error) error
 // ReconcileTracked pass after a write of tracked state failed outside that
 // pass: on the live receive path, or in a reconcile an RPC drove. f must
 // not block or call back into the applier. It may be set while routes
-// arrive (the RPC server is set up after the BGP session starts); a failure
-// before then is retried by the next event or pass.
-func (a *Applier) SetTrackedRetry(f func()) { a.onTrackedFailure.Store(&f) }
+// arrive (the RPC server is set up after the BGP session starts); if a write
+// failed before then, f is called at once.
+func (a *Applier) SetTrackedRetry(f func()) {
+	a.onTrackedFailure.Store(&f)
+	if a.missedTrackedFailure.Swap(false) {
+		f()
+	}
+}
 
-// flushTrackedFailure hands a failure recorded under one of the applier's
-// locks to the retry, and clears it. The caller holds the lock that guards
-// *failed. Deliveries of a replay do not ask: the tracked pass after the
+// flushTrackedFailure hands a recorded failure to the retry, and clears it.
+// The caller holds the lock that guards *failed, if one does. Deliveries of a replay do not ask: the tracked pass after the
 // replay reports what is still failing.
 func (a *Applier) flushTrackedFailure(failed *bool) {
 	if !*failed {
 		return
 	}
 	*failed = false
-	if f := a.onTrackedFailure.Load(); f != nil && !a.replaying.Load() {
-		(*f)()
+	if a.replaying.Load() {
+		return
 	}
+	f := a.onTrackedFailure.Load()
+	if f == nil {
+		// Recorded before the second look, so a SetTrackedRetry running
+		// now sees the record or is seen here.
+		a.missedTrackedFailure.Store(true)
+		if f = a.onTrackedFailure.Load(); f == nil {
+			return
+		}
+	}
+	(*f)()
 }
 
 // vpnFailed and mupFailed record a failed tracked write and return false,
@@ -549,6 +570,10 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	return true
 }
 
+// applyUnicast installs or removes the kernel route of a unicast prefix. It
+// keeps one route per prefix and does not look at which peer sent the event:
+// the last announce wins, and a withdraw removes the route even when another
+// peer still announces the prefix.
 func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, withdraw bool) {
 	prefix, err := netip.ParsePrefix(ur.Prefix)
 	if err != nil {
@@ -558,10 +583,11 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, withdraw bool) {
 	}
 	a.unicast.mu.Lock()
 	defer a.unicast.mu.Unlock()
-	defer a.flushTrackedFailure(&a.unicast.removeFailed)
 	if withdraw {
 		// A failed removal stays pending for the tracked pass.
 		if err := a.removeUnicastLocked(prefix); err != nil {
+			failed := true
+			a.flushTrackedFailure(&failed)
 			a.logger.Error("withdraw unicast route",
 				zap.String("prefix", ur.Prefix), zap.Error(err))
 		}
@@ -577,15 +603,14 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, withdraw bool) {
 		}
 		r.NextHops = []fib.NextHop{{Gw: nh}}
 	}
-	if err := a.fib.Add(r); err != nil {
-		// A pending removal of the prefix stays: what the kernel holds for
-		// it, if anything, is the withdrawn route, not one this announce
-		// installed.
+	if err := a.installUnicastLocked(r); err != nil {
+		// Only a prefix whose removal had failed is pending here.
+		_, failed := a.unicast.pending[prefix]
+		a.flushTrackedFailure(&failed)
 		a.logger.Error("install unicast route",
 			zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
-	a.unicast.installedLocked(prefix)
 	a.logger.Info("unicast route installed", zap.String("prefix", ur.Prefix))
 }
 

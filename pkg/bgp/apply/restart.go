@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"sync"
 
 	"go.uber.org/zap"
 
@@ -35,80 +34,6 @@ type retainedState struct {
 type retainedInventory interface {
 	ListHeadendV4OwnerIDs() (map[bpf.HeadendID]bpf.OwnerTag, error)
 	ListHeadendV6OwnerIDs() (map[bpf.HeadendID]bpf.OwnerTag, error)
-}
-
-// unicastHeld is what the applier records of the kernel routes it writes for
-// unicast prefixes.
-//
-// installed are the prefixes this run installed, kept only under graceful
-// restart so the sweep can tell them from the earlier run's (nil otherwise).
-//
-// pending are the prefixes whose route is to be removed but whose removal
-// failed. A pending prefix is not installed, and it is not forgotten: the
-// tracked pass (ReconcileTracked) and the sweep remove it again, and an
-// install of the same prefix ends it. pending is kept with and without
-// graceful restart, since without it nothing else records such a route.
-//
-// mu is held across a kernel write and its record, by applyUnicast, the
-// tracked pass and the sweep, so one that runs off the route goroutine (the
-// retry, the restart timer) cannot remove a route between its install and
-// its record, or after an install ended its pending removal.
-type unicastHeld struct {
-	mu        sync.Mutex
-	installed map[netip.Prefix]struct{}
-	pending   map[netip.Prefix]struct{}
-	// removeFailed records, under mu, that a removal failed. applyUnicast
-	// and the sweep hand it to flushTrackedFailure before they unlock; the
-	// tracked pass clears it, since it reports failures by its count.
-	removeFailed bool
-}
-
-func newUnicastHeld() *unicastHeld {
-	return &unicastHeld{pending: make(map[netip.Prefix]struct{})}
-}
-
-// installedLocked records that p's route is in place: an earlier failed
-// removal of p no longer applies. Callers hold mu.
-func (u *unicastHeld) installedLocked(p netip.Prefix) {
-	delete(u.pending, p)
-	if u.installed != nil {
-		u.installed[p] = struct{}{}
-	}
-}
-
-// removeUnicastLocked removes p's kernel route. When the delete fails, p is
-// pending until a later removal succeeds or an install of p ends it. Delete
-// reports a route that is already gone as removed (fib.Injector), so that
-// ends the pending removal too. Callers hold a.unicast.mu.
-func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
-	u := a.unicast
-	delete(u.installed, p)
-	if err := a.fib.Delete(p); err != nil {
-		u.pending[p] = struct{}{}
-		u.removeFailed = true
-		return err
-	}
-	delete(u.pending, p)
-	return nil
-}
-
-// retryUnicastRemovals removes again the kernel routes of the pending
-// prefixes, once each, and returns how many are still pending.
-// ReconcileTracked calls it, and reports a failure by that count rather than
-// by a request for another pass.
-func (a *Applier) retryUnicastRemovals() int {
-	u := a.unicast
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	for p := range u.pending {
-		if err := a.removeUnicastLocked(p); err != nil {
-			a.logger.Error("withdraw unicast route", zap.String("prefix", p.String()), zap.Error(err))
-			continue
-		}
-		a.logger.Info("pending unicast route removed", zap.String("prefix", p.String()))
-	}
-	u.removeFailed = false
-	return len(u.pending)
 }
 
 // WithGracefulRestart keeps the forwarding state of the GracefulRestartFamilies
@@ -179,8 +104,8 @@ func (a *Applier) retainEarlierRun(dp dataPlane) {
 }
 
 // RetainedSweep is what SweepRetained removed and failed to remove. Unicast
-// counts kernel routes, including those of prefixes this run withdrew whose
-// removal had failed.
+// counts kernel routes of the earlier run only; a route only this run wrote
+// and could not remove is the tracked pass's.
 type RetainedSweep struct {
 	Triggers, Groups, Unicast int
 	Failed                    int
@@ -189,7 +114,7 @@ type RetainedSweep struct {
 // SweepRetained removes the forwarding state the earlier run left that this
 // run has not written again: the VPN triggers of destinations it does not
 // track, then the earlier run's ECMP groups, then the kernel routes of
-// prefixes it has not installed, together with those pending removal. The
+// prefixes it has not installed. The
 // triggers go first: a trigger still in place forwards over its group, and
 // over its own fallback segments once the group is gone. A kernel route it
 // cannot remove stays pending removal, for the tracked pass to retry. Call it
@@ -212,27 +137,39 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	return out, errors.Join(errs...)
 }
 
-// sweepRetainedUnicast makes the earlier run's prefixes this run has not
-// installed pending removal, and removes every pending prefix's kernel route.
-// One it cannot remove stays pending, and the tracked pass is asked for.
+// sweepRetainedUnicast removes the kernel routes of the earlier run's
+// prefixes this run has not installed. One whose install is pending is left
+// to the tracked pass. One it cannot remove is pending removal, and the
+// tracked pass is asked for. Prefixes only this run wrote are not touched.
 func (a *Applier) sweepRetainedUnicast(r *retainedState, out *RetainedSweep, errs *[]error) {
+	failed := false
+	for _, p := range r.unicast {
+		removed, err := a.sweepUnicastPrefix(p)
+		switch {
+		case err != nil:
+			failed = true
+			out.Failed++
+			*errs = append(*errs, fmt.Errorf("unicast route %s: %w", p, err))
+		case removed:
+			out.Unicast++
+		}
+	}
+	a.flushTrackedFailure(&failed)
+}
+
+// sweepUnicastPrefix removes the earlier run's route for p, unless this run
+// installed p or is still to install it.
+func (a *Applier) sweepUnicastPrefix(p netip.Prefix) (removed bool, err error) {
 	u := a.unicast
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	defer a.flushTrackedFailure(&u.removeFailed)
-	for _, p := range r.unicast {
-		if _, held := u.installed[p]; !held {
-			u.pending[p] = struct{}{}
-		}
+	if _, held := u.installed[p]; held || u.pending[p].install != nil {
+		return false, nil
 	}
-	for p := range u.pending {
-		if err := a.removeUnicastLocked(p); err != nil {
-			out.Failed++
-			*errs = append(*errs, fmt.Errorf("unicast route %s: %w", p, err))
-			continue
-		}
-		out.Unicast++
+	if err := a.removeUnicastLocked(p); err != nil {
+		return false, err
 	}
+	return true, nil
 }
 
 // sweepRetainedVPNLocked removes the earlier run's triggers this run does not

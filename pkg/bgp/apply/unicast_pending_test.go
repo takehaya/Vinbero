@@ -96,6 +96,16 @@ func (f *kernelFib) has(p netip.Prefix) bool {
 	return ok
 }
 
+// gateway is the next hop of p's route, or the zero Addr without one.
+func (f *kernelFib) gateway(p netip.Prefix) netip.Addr {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if hops := f.routes[p].NextHops; len(hops) == 1 {
+		return hops[0].Gw
+	}
+	return netip.Addr{}
+}
+
 func (f *kernelFib) deleteCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -124,10 +134,12 @@ func newUnicastApplier(t *testing.T, f fib.Injector, gr bool, logger *zap.Logger
 		vrfbgp.NewManager(), f, "LOC1", 65000, logger, opts...)
 }
 
-func announceUnicast(a *Applier, p netip.Prefix) {
+func announceUnicast(a *Applier, p netip.Prefix) { announceUnicastVia(a, p, "fd00:1::2") }
+
+func announceUnicastVia(a *Applier, p netip.Prefix, nextHop string) {
 	a.Apply(bgp.RouteEvent{
 		Family:  bgp.FamilyIPv6Unicast,
-		Unicast: &bgp.UnicastRoute{Prefix: p.String(), NextHop: "fd00:1::2"},
+		Unicast: &bgp.UnicastRoute{Prefix: p.String(), NextHop: nextHop},
 	})
 }
 
@@ -247,9 +259,10 @@ func TestUnicastPendingRemovalOfMissingRouteSucceeds(t *testing.T) {
 }
 
 // Under graceful restart a prefix pending removal is not one this run holds:
-// the sweep removes it, whether the earlier run also installed it (and it
-// is in the sweep's list) or only this run did.
-func TestUnicastPendingRemovalNotSkippedBySweep(t *testing.T) {
+// the sweep removes it if the earlier run had installed it too. One only this
+// run installed is not the earlier run's, so the sweep neither removes nor
+// counts it, and the tracked pass removes it.
+func TestUnicastSweepTakesOnlyEarlierRunsPending(t *testing.T) {
 	both := netip.MustParsePrefix("2001:db8:1::/48")
 	thisRun := netip.MustParsePrefix("2001:db8:2::/48")
 	kf := newKernelFib(both)
@@ -266,12 +279,17 @@ func TestUnicastPendingRemovalNotSkippedBySweep(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SweepRetained: %v", err)
 	}
-	if kf.has(both) || kf.has(thisRun) {
-		t.Errorf("after the sweep the kernel still holds %v / %v, want both pending removals done",
-			kf.has(both), kf.has(thisRun))
+	if kf.has(both) || !kf.has(thisRun) {
+		t.Errorf("after the sweep the kernel holds %v / %v, want only this run's", kf.has(both), kf.has(thisRun))
 	}
-	if swept.Unicast != 2 || swept.Failed != 0 {
-		t.Errorf("sweep = %+v, want 2 unicast routes removed", swept)
+	if swept.Unicast != 1 || swept.Failed != 0 {
+		t.Errorf("sweep = %+v, want 1 unicast route removed", swept)
+	}
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if kf.has(thisRun) {
+		t.Error("the route only this run installed is still in the kernel after the tracked pass")
 	}
 }
 
@@ -296,12 +314,14 @@ func TestUnicastSweepFailureStaysPending(t *testing.T) {
 	if kf.has(stale) {
 		t.Error("the earlier run's route is still in the kernel after the tracked pass")
 	}
+	if n := requests.Load(); n != 1 {
+		t.Errorf("tracked retry requests after the pass = %d, want still 1", n)
+	}
 }
 
 // An announce of a prefix pending removal ends the removal: the install
 // wins, and no delete reaches the kernel after it, from the tracked pass or
-// the sweep. An announce whose install fails does not: the old route is still
-// to be removed.
+// the sweep.
 func TestUnicastAnnounceEndsPendingRemoval(t *testing.T) {
 	p := netip.MustParsePrefix("2001:db8:9::/64")
 	for _, m := range unicastModes {
@@ -320,42 +340,160 @@ func TestUnicastAnnounceEndsPendingRemoval(t *testing.T) {
 			if err := a.ReconcileTracked(); err != nil {
 				t.Fatalf("ReconcileTracked = %v", err)
 			}
-			if _, err := a.SweepRetained(); err != nil {
+			if _, err := a.SweepRetained(); err != nil { // nothing to do without graceful restart
 				t.Fatalf("SweepRetained = %v", err)
 			}
 			if n := kf.deleteCount() - before; n != 0 || !kf.has(p) {
 				t.Fatalf("after the re-announce: %d deletes, route installed %v; want none and installed", n, kf.has(p))
 			}
 		})
-		t.Run(m.name+", install failed", func(t *testing.T) {
-			kf := newKernelFib()
-			a := newUnicastApplier(t, kf, m.gr, zap.NewNop())
-			announceUnicast(a, p)
-			kf.set(func(f *kernelFib) { f.failDeletes, f.failAdds = 1, 1 })
-			withdrawUnicast(a, p)
-			announceUnicast(a, p)
-			if err := a.ReconcileTracked(); err != nil {
-				t.Fatalf("ReconcileTracked = %v", err)
-			}
-			if kf.has(p) {
-				t.Error("a failed install ended the pending removal; the old route stayed")
-			}
-		})
 	}
 }
 
-// trackedSeries is the passes one series of the daemon's tracked retry runs
-// against a failure that does not go away: the first and six retries
-// (vpnReplayMaxRetries in pkg/server), after which the series gives up.
-const trackedSeries = 7
+// An announce of a prefix pending removal whose install fails too turns the
+// removal into an install: the tracked pass installs the announced route and
+// never deletes the prefix. With the withdrawn route's next hop the kernel
+// already holds what BGP wants, and BGP would not send it again after a
+// delete; with another next hop the old route is replaced.
+func TestUnicastFailedReinstallIsInstalledNotRemoved(t *testing.T) {
+	p := netip.MustParsePrefix("2001:db8:9::/64")
+	for _, m := range unicastModes {
+		for _, nextHop := range []string{"fd00:1::2", "fd00:1::3"} {
+			t.Run(m.name+", via "+nextHop, func(t *testing.T) {
+				kf := newKernelFib(p) // the earlier run had it too
+				a := newUnicastApplier(t, kf, m.gr, zap.NewNop())
+				requests := countRetryRequests(a)
+				announceUnicastVia(a, p, "fd00:1::2")
+				kf.set(func(f *kernelFib) { f.failDeletes, f.failAdds = 1, 2 })
+				withdrawUnicast(a, p)
+				announceUnicastVia(a, p, nextHop)
+				if n := requests.Load(); n != 2 {
+					t.Errorf("tracked retry requests = %d, want 2 (the withdraw and the install)", n)
+				}
+				before := kf.deleteCount()
+				if _, err := a.SweepRetained(); err != nil {
+					t.Fatalf("SweepRetained = %v", err)
+				}
+				var tw *TrackedWriteError
+				if err := a.ReconcileTracked(); !errors.As(err, &tw) || tw.Unicast != 1 {
+					t.Fatalf("ReconcileTracked with the install still failing = %v, want 1 unicast route pending", err)
+				}
+				if err := a.ReconcileTracked(); err != nil {
+					t.Fatalf("ReconcileTracked = %v, want the install done", err)
+				}
+				if n := kf.deleteCount() - before; n != 0 {
+					t.Errorf("%d deletes of a prefix BGP announces, want none", n)
+				}
+				if got, want := kf.gateway(p), netip.MustParseAddr(nextHop); got != want {
+					t.Errorf("kernel route via %v, want %v", got, want)
+				}
+				if pending, installed := unicastState(a, p); pending || installed != m.gr {
+					t.Errorf("after the pass: pending %v, installed %v; want not pending, installed %v", pending, installed, m.gr)
+				}
+			})
+		}
+	}
+}
+
+// The last event decides what a pending prefix needs: a withdraw after a
+// failed re-install makes it a removal again.
+func TestUnicastWithdrawEndsPendingInstall(t *testing.T) {
+	p := netip.MustParsePrefix("2001:db8:9::/64")
+	kf := newKernelFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	announceUnicast(a, p)
+	kf.set(func(f *kernelFib) { f.failDeletes, f.failAdds = 2, 1 })
+	withdrawUnicast(a, p)
+	announceUnicast(a, p)
+	withdrawUnicast(a, p)
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if kf.has(p) {
+		t.Error("the withdrawn route is in the kernel after the tracked pass")
+	}
+}
+
+// A failed install of a prefix with no failed removal is not pending.
+func TestUnicastFailedInstallAloneIsNotPending(t *testing.T) {
+	p := netip.MustParsePrefix("2001:db8:9::/64")
+	kf := newKernelFib()
+	a := newUnicastApplier(t, kf, true, zap.NewNop())
+	requests := countRetryRequests(a)
+	kf.set(func(f *kernelFib) { f.failAdds = 1 })
+	announceUnicast(a, p)
+	if pending, installed := unicastState(a, p); pending || installed || requests.Load() != 0 {
+		t.Errorf("pending %v, installed %v, requests %d; want none", pending, installed, requests.Load())
+	}
+}
+
+// A removal that fails before the daemon installed the retry is not lost:
+// installing it asks for the pass, once.
+func TestUnicastFailureBeforeRetryInstalled(t *testing.T) {
+	p := netip.MustParsePrefix("2001:db8:9::/64")
+	kf := newKernelFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	announceUnicast(a, p)
+	kf.set(func(f *kernelFib) { f.failDeletes = 1 })
+	withdrawUnicast(a, p)
+	if n := countRetryRequests(a).Load(); n != 1 {
+		t.Errorf("requests when the retry is installed = %d, want 1", n)
+	}
+	if n := countRetryRequests(a).Load(); n != 0 {
+		t.Errorf("requests when it is installed again = %d, want 0", n)
+	}
+}
+
+// A withdraw that fails during a replay asks for nothing itself; the tracked
+// pass that ends the replay removes the route.
+func TestUnicastFailedWithdrawDuringReplay(t *testing.T) {
+	p := netip.MustParsePrefix("2001:db8:9::/64")
+	kf := newKernelFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	requests := countRetryRequests(a)
+	announceUnicast(a, p)
+	err := a.ReplayAndReconcile(func(scope ReplayScope) error {
+		return scope(func() error {
+			kf.set(func(f *kernelFib) { f.failDeletes = 1 })
+			withdrawUnicast(a, p)
+			return nil
+		})
+	})
+	if err != nil || kf.has(p) || requests.Load() != 0 {
+		t.Errorf("replay = %v, route left %v, requests %d; want the route removed by the replay's own pass",
+			err, kf.has(p), requests.Load())
+	}
+}
+
+// CleanupFIB leaves nothing pending, so a tracked pass that runs after it
+// does not install a route again.
+func TestCleanupFIBEndsPending(t *testing.T) {
+	p := netip.MustParsePrefix("2001:db8:9::/64")
+	kf := newKernelFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	announceUnicast(a, p)
+	kf.set(func(f *kernelFib) { f.failDeletes, f.failAdds = 1, 1 })
+	withdrawUnicast(a, p)
+	announceUnicast(a, p)
+	if err := a.CleanupFIB(); err != nil {
+		t.Fatalf("CleanupFIB = %v", err)
+	}
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if kf.has(p) {
+		t.Error("the tracked pass installed a route again after CleanupFIB")
+	}
+}
 
 // The applier asks for a tracked pass once per failed withdraw; each pass
 // tries every pending removal once, logs each failure, reports what is still
-// pending in its error and asks for nothing itself, so the retry's own bound
-// (one series of passes, then a cool-down) is what stops it. The prefix then
-// stays pending: the next tracked pass, from any trigger, or the graceful
-// restart sweep removes it once the kernel takes the delete.
-func TestUnicastPendingRemovalRetryIsBounded(t *testing.T) {
+// pending in its error and asks for nothing itself, so how often it is tried
+// is the caller's to bound (vpnReplayer in pkg/server). The prefix stays
+// pending however many passes fail, and the next one removes it once the
+// kernel takes the delete.
+func TestUnicastPendingRemovalTriedOncePerPass(t *testing.T) {
+	const passes = 3
 	p := netip.MustParsePrefix("2001:db8:9::/64")
 	for _, m := range unicastModes {
 		t.Run(m.name, func(t *testing.T) {
@@ -369,7 +507,7 @@ func TestUnicastPendingRemovalRetryIsBounded(t *testing.T) {
 			if n := requests.Load(); n != 1 {
 				t.Fatalf("tracked retry requests after the failed withdraw = %d, want 1", n)
 			}
-			for pass := range trackedSeries {
+			for pass := range passes {
 				before := kf.deleteCount()
 				err := a.ReconcileTracked()
 				var tw *TrackedWriteError
@@ -381,35 +519,30 @@ func TestUnicastPendingRemovalRetryIsBounded(t *testing.T) {
 				}
 			}
 			if n := requests.Load(); n != 1 {
-				t.Errorf("tracked retry requests after the series = %d, want still 1: a pass reports by its error", n)
+				t.Errorf("tracked retry requests after the passes = %d, want still 1: a pass reports by its error", n)
 			}
-			failures := logs.FilterMessage("withdraw unicast route").FilterField(zap.String("prefix", p.String()))
-			if n := failures.FilterLevelExact(zapcore.ErrorLevel).Len(); n != 1+trackedSeries {
-				t.Errorf("error lines for the failed removal = %d, want %d (the withdraw and each pass)", n, 1+trackedSeries)
+			for msg, want := range map[string]int{"withdraw unicast route": 1, "remove pending unicast route": passes} {
+				lines := logs.FilterMessage(msg).FilterField(zap.String("prefix", p.String()))
+				if n := lines.FilterLevelExact(zapcore.ErrorLevel).Len(); n != want {
+					t.Errorf("error lines %q = %d, want %d", msg, n, want)
+				}
 			}
 			if !kf.has(p) {
 				t.Fatal("setup: a failing delete removed the route")
 			}
 			if pending, installed := unicastState(a, p); !pending || installed {
-				t.Fatalf("after the series: pending %v, installed %v; want still pending, not installed", pending, installed)
+				t.Fatalf("after the passes: pending %v, installed %v; want still pending, not installed", pending, installed)
 			}
 
 			kf.set(func(f *kernelFib) { f.failDeletes = 0 })
-			if m.gr {
-				swept, err := a.SweepRetained()
-				if err != nil || swept.Unicast != 1 {
-					t.Fatalf("sweep = %+v, %v; want the pending removal done", swept, err)
-				}
-			} else {
-				if err := a.ReconcileTracked(); err != nil {
-					t.Fatalf("ReconcileTracked after the kernel recovered = %v", err)
-				}
-				if n := logs.FilterMessage("pending unicast route removed").FilterLevelExact(zapcore.InfoLevel).Len(); n != 1 {
-					t.Errorf("info lines for the retried removal = %d, want 1", n)
-				}
+			if err := a.ReconcileTracked(); err != nil {
+				t.Fatalf("ReconcileTracked after the kernel recovered = %v", err)
+			}
+			if n := logs.FilterMessage("pending unicast route removed").FilterLevelExact(zapcore.InfoLevel).Len(); n != 1 {
+				t.Errorf("info lines for the retried removal = %d, want 1", n)
 			}
 			if kf.has(p) {
-				t.Error("the pending removal was dropped after the series gave up")
+				t.Error("the pending removal was dropped")
 			}
 		})
 	}

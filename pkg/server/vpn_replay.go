@@ -29,7 +29,9 @@ const (
 	// passes. Five minutes keeps such a failure to one series (seven
 	// passes) per five minutes; a request that is not caused by a failure
 	// (a binding change, the source locator registration) starts a series
-	// at any time.
+	// at any time. When the cool-down ends, tracked state that still failed
+	// at the give-up or failed during it gets a series of its own: nothing
+	// else would retry a withdrawn route, which no event hits again.
 	vpnReplayFailureCooldown = 5 * time.Minute
 )
 
@@ -47,7 +49,8 @@ const (
 // does not track by another replay of its family, and a replay that could
 // not read the rib by the whole replay. Retries back off and are bounded: a
 // series that still fails after vpnReplayMaxRetries retries is logged once
-// and dropped. A new request runs at once, ends any backoff wait, and starts
+// and dropped, except that the tracked pass is tried again when the cool-down
+// (vpnReplayFailureCooldown) ends. A new request runs at once, ends any backoff wait, and starts
 // a fresh series; a request caused by a failed write does not (see
 // requestTrackedAfterFailure). Requests made while a pass runs are merged
 // into the next one.
@@ -80,6 +83,9 @@ type vpnReplayer struct {
 	// is not failure-caused); see vpnReplayFailureCooldown.
 	gaveUpAt time.Time
 	now      func() time.Time
+	// cooldownEnd runs the tracked pass when the cool-down ends; nil when
+	// no tracked state waits for that.
+	cooldownEnd *time.Timer
 }
 
 func newVPNReplayer(replay func([]bgp.Family) error, tracked func() error, logger *zap.Logger) *vpnReplayer {
@@ -121,7 +127,7 @@ func (r *vpnReplayer) request(families []bgp.Family) {
 // pass is merged into its next retry, with the series' delay and budget, so
 // a failure that every route event hits again cannot keep passes running.
 // With no series running it starts one, unless the last one gave up less
-// than the cool-down ago.
+// than the cool-down ago: the pass then runs when the cool-down ends.
 func (r *vpnReplayer) requestTrackedAfterFailure() {
 	if r.tracked == nil {
 		return
@@ -133,6 +139,7 @@ func (r *vpnReplayer) requestTrackedAfterFailure() {
 		return
 	}
 	if !r.gaveUpAt.IsZero() && r.now().Sub(r.gaveUpAt) < r.cooldown {
+		r.resumeAfterCooldownLocked()
 		return
 	}
 	r.gaveUpAt = time.Time{}
@@ -140,7 +147,29 @@ func (r *vpnReplayer) requestTrackedAfterFailure() {
 	r.startLocked()
 }
 
-// startLocked starts a fresh series: what was waiting for a retry runs now
+// resumeAfterCooldownLocked asks for the tracked pass again when the
+// cool-down ends, unless that is already arranged.
+func (r *vpnReplayer) resumeAfterCooldownLocked() {
+	if r.cooldownEnd != nil {
+		return
+	}
+	var t *time.Timer
+	t = time.AfterFunc(r.cooldown-r.now().Sub(r.gaveUpAt), func() {
+		r.mu.Lock()
+		due := r.cooldownEnd == t
+		if due {
+			r.cooldownEnd = nil
+		}
+		r.mu.Unlock()
+		if due {
+			r.requestTrackedAfterFailure()
+		}
+	})
+	r.cooldownEnd = t
+}
+
+// startLocked starts a fresh series, which also does what waited for the end
+// of a cool-down (every pass includes the tracked one): what was waiting for a retry runs now
 // with the new request, the delay and the attempt count restart, and a
 // worker waiting out a backoff is woken.
 func (r *vpnReplayer) startLocked() {
@@ -152,6 +181,10 @@ func (r *vpnReplayer) startLocked() {
 	r.retryTracked = false
 	r.attempts = 0
 	r.series++
+	if r.cooldownEnd != nil {
+		r.cooldownEnd.Stop()
+		r.cooldownEnd = nil
+	}
 	if !r.running {
 		r.running = true
 		go r.run()
@@ -184,12 +217,17 @@ func (r *vpnReplayer) recordFailure(
 	if r.attempts > r.maxRetries {
 		r.attempts = 0
 		r.gaveUpAt = r.now()
+		resume := againTracked || r.retryTracked
+		if resume {
+			r.resumeAfterCooldownLocked()
+		}
 		r.retryTracked = false
 		r.running = false
 		r.mu.Unlock()
-		r.logger.Error("giving up retrying failed writes until the next replay request",
+		r.logger.Error("giving up this series of retries of failed writes",
 			zap.Int("retries", r.maxRetries), zap.Int("still_failing", failing),
-			zap.Any("families", again), zap.Bool("tracked", againTracked), zap.Error(err))
+			zap.Any("families", again), zap.Bool("tracked", againTracked),
+			zap.Bool("retry_after_cooldown", resume), zap.Duration("cooldown", r.cooldown), zap.Error(err))
 		return true
 	}
 	for _, fam := range again {

@@ -343,3 +343,74 @@ func TestVPNReplayerFailureBeforeExitRuns(t *testing.T) {
 		t.Errorf("tracked passes = %d, want 1", n)
 	}
 }
+
+// Tracked state still failing when a series gives up gets the tracked pass
+// again when the cool-down ends, without any event asking for it.
+func TestVPNReplayerResumesTrackedAfterCooldown(t *testing.T) {
+	tr := newScriptedTracked()
+	for range vpnReplayMaxRetries + 1 {
+		tr.errs <- &apply.TrackedWriteError{Unicast: 1}
+	}
+	r := newRetryTestReplayer(&fakeVPNReplay{seen: make(chan struct{}, 8)}, tr, nil)
+	r.cooldown = 50 * time.Millisecond
+	r.requestTrackedAfterFailure()
+	for range vpnReplayMaxRetries + 2 { // the series, then the pass after the cool-down
+		waitTracked(t, tr)
+	}
+	waitReplayerIdle(t, r)
+	if n := tr.calls.Load(); n != vpnReplayMaxRetries+2 {
+		t.Errorf("tracked passes = %d, want %d", n, vpnReplayMaxRetries+2)
+	}
+}
+
+// A failure during the cool-down is not dropped: it waits for the end of the
+// cool-down, also when the series that gave up had left no tracked state. A
+// request that is not failure-caused does that work itself, so nothing waits
+// any more.
+func TestVPNReplayerFailureDuringCooldownWaits(t *testing.T) {
+	newReplayer := func(cooldown time.Duration) (*vpnReplayer, *fakeVPNReplay, *scriptedTracked) {
+		errs := make([]error, vpnReplayMaxRetries+1)
+		for i := range errs {
+			errs[i] = errors.New("list failed")
+		}
+		f := &fakeVPNReplay{errs: errs, seen: make(chan struct{}, 32)}
+		tr := newScriptedTracked()
+		r := newRetryTestReplayer(f, tr, nil)
+		r.cooldown = cooldown
+		r.request([]bgp.Family{bgp.FamilyVPNv4})
+		for range vpnReplayMaxRetries + 1 {
+			waitReplay(t, f)
+		}
+		waitReplayerIdle(t, r)
+		return r, f, tr
+	}
+	waiting := func(r *vpnReplayer) bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.cooldownEnd != nil
+	}
+
+	r, _, tr := newReplayer(200 * time.Millisecond)
+	if waiting(r) {
+		t.Error("a give-up without tracked failures waits for the end of the cool-down")
+	}
+	r.requestTrackedAfterFailure()
+	r.requestTrackedAfterFailure()
+	waitTracked(t, tr)
+	waitReplayerIdle(t, r)
+	if n := tr.calls.Load(); n != 1 {
+		t.Errorf("tracked passes = %d, want 1", n)
+	}
+
+	r, f, _ := newReplayer(time.Hour)
+	r.requestTrackedAfterFailure()
+	if !waiting(r) {
+		t.Fatal("a failure during the cool-down was dropped")
+	}
+	r.request([]bgp.Family{bgp.FamilyVPNv4})
+	waitReplay(t, f)
+	waitReplayerIdle(t, r)
+	if waiting(r) {
+		t.Error("the request left the wait for the cool-down in place")
+	}
+}
