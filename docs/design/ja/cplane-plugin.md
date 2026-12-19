@@ -574,6 +574,13 @@ owner の出力を全部消します。registry が新しい instance に切り�
 後に、その source を context から外した event があれば、引き継いだ時点でその
 group を消します。
 
+前の instance の replay が途中か、失敗したままで公開されていないときも、group を
+引き継ぎます。その replay がまだ渡していない path は、replay が始まる前の記録で
+移します。取り下げられたかどうかは、replay を公開するまで分からないためです。
+その replay が path を group の context の外で渡していれば、その group は引き継ぐ前に
+消します。記録する path が上限に達していて移せないときも、その path を挙げる group を
+消します。
+
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が
 `max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が
