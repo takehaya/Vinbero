@@ -1324,7 +1324,9 @@ func (m *Manager) Restore(ctx context.Context) error {
 		if err := m.Register(ctx, reg); err != nil {
 			m.logger.Error("could not restore a plugin from the store",
 				zap.String("plugin", reg.Name), zap.Error(err))
-			if delegates {
+			// One that is running and only could not be saved applies
+			// its routes itself.
+			if delegates && !m.isPluginLive(reg.Name) {
 				m.warnDelegationKept(reg.Name)
 			}
 			// Its behaviors are re-reserved. Register rolls its own claim
@@ -1368,10 +1370,13 @@ func (m *Manager) Restore(ctx context.Context) error {
 	for _, u := range m.store.Unloadable() {
 		m.logger.Warn("a stored plugin could not be restored; its state is left in place",
 			zap.String("plugin", u.Name), zap.Error(u.Reason))
-		if storedDelegation(u.Input).hasDelegation() {
+		reg := Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}
+		// Reserved when the manager was built, unless the manifest could
+		// not be read then.
+		if m.reserveInputDelegation(reg) {
 			m.warnDelegationKept(u.Name)
 		}
-		m.recordUnrestored(Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}, u.Reason)
+		m.recordUnrestored(reg, u.Reason)
 	}
 	m.logWaitingDrains()
 	return listErr
@@ -1448,8 +1453,8 @@ func (m *Manager) Unrestored() []UnrestoredPlugin {
 	return out
 }
 
-// Forget removes a plugin that would not start: it releases the claim it
-// was holding, drops it from the store, and stops reporting it.
+// Forget removes a plugin that would not start: it releases the claim and
+// the delegation it was holding, drops it from the store, and stops reporting it.
 //
 // It is the counterpart of Unregister for something that never ran. The
 // state it left in the maps is not touched. Plugins with tracked local SIDs
@@ -1488,6 +1493,7 @@ func (m *Manager) Forget(name string) error {
 	if owner := bpf.OwnerPluginBundle(name); m.localSIDs.LiveCount(owner) > 0 || m.localSIDs.HoldsDraining(owner) {
 		return fmt.Errorf("cplane: plugin %q still holds local SID inventory; Unregister it to clean up its state", name)
 	}
+	m.releaseDelegation(name)
 	if m.claims != nil {
 		m.claims.Release(name)
 	}
@@ -1721,12 +1727,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	}
 	m.dropRefusal(name)
 
-	if ds, ok := m.source.(delegationSource); ok {
-		ds.SetDelegation(name, nil)
-		if refresh, ok := m.source.(BuiltinClaimRefresher); ok {
-			refresh.RefreshBuiltinClaims()
-		}
-	}
+	m.releaseDelegation(name)
 	if m.claims != nil {
 		// Keep behavior claims through the refresh above so it cannot
 		// re-advertise retained paths matching those claims. After release,

@@ -699,9 +699,10 @@ func (m *Manager) checkUnrestoredDelegationConflictsLocked(regName string, polic
 			}
 			continue
 		}
+		held := storedDelegation(u.input)
 		for _, a := range policy.contexts {
-			for _, b := range u.input.Contexts {
-				evpnC, mupC := contextsConflictDelegation(a.spec, b)
+			for _, b := range held.contexts {
+				evpnC, mupC := contextsConflictDelegation(a.spec, b.spec)
 				if evpnC || mupC {
 					return fmt.Errorf("cplane: %w: the delegation of input %q is held by unrestored plugin %q", ErrGrantHeld, a.spec.Name, name)
 				}
@@ -802,6 +803,20 @@ func (m *Manager) reserveInputDelegation(reg Registration) bool {
 		r.RetractClaimedFromBuiltins()
 	}
 	return true
+}
+
+// releaseDelegation gives the routes a plugin was delegated back to the
+// built-in appliers. The refresh is not to re-advertise retained paths that
+// match the plugin's behavior claims, so those are released after this.
+func (m *Manager) releaseDelegation(name string) {
+	ds, ok := m.source.(delegationSource)
+	if !ok {
+		return
+	}
+	ds.SetDelegation(name, nil)
+	if r, ok := m.source.(BuiltinClaimRefresher); ok {
+		r.RefreshBuiltinClaims()
+	}
 }
 
 // storedDelegation reads from a stored policy only what decides which routes

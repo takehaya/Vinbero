@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 
@@ -19,7 +18,7 @@ import (
 
 // A stored plugin whose input policy no longer parses does not start, and the
 // routes it was delegated stay away from the built-in appliers before and
-// after the failed restore, until it is unregistered: its forwarding state may
+// after the failed restore, until it is unregistered or forgotten: its forwarding state may
 // still be installed. The reason is in stats, and the log says the delegation
 // is kept. A route outside the delegation still reaches the built-ins when the
 // part of the policy that excludes it can be read.
@@ -61,94 +60,90 @@ func TestStoredPolicyThatNoLongerParsesKeepsItsDelegation(t *testing.T) {
 		{name: "a version this daemon does not know",
 			change: func(r *Registration) { r.Input.Version = 2 }, reason: "version 1"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			store := newTestStore(t)
-			caps, err := wasm.ParseCapabilities([]string{"headend", "mup", "evpn"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			reg := storedRegistration(t)
-			reg.Families, reg.Behaviors, reg.Capabilities, reg.Input = nil, nil, caps, compositionPolicy()
-			tc.change(&reg)
-			if err := store.Save(reg); err != nil {
-				t.Fatal(err)
-			}
-
-			feed := &rollbackRouteFeed{}
-			d := demux.New(feed, nil, nil)
-			t.Cleanup(d.Stop)
-			installed := 0
-			if _, err := d.RegisterBuiltin("builtin", []bgp.Family{bgp.FamilyMUPIPv4}, func(ev bgp.RouteEvent) {
-				if !ev.IsWithdraw {
-					installed++
+		for how, release := range map[string]func(*Manager, string) error{
+			"unregister": func(m *Manager, name string) error { return m.Unregister(context.Background(), name) },
+			"forget":     (*Manager).Forget,
+		} {
+			t.Run(tc.name+"/"+how, func(t *testing.T) {
+				ctx := context.Background()
+				store := newTestStore(t)
+				caps, err := wasm.ParseCapabilities([]string{"headend", "mup", "evpn"})
+				if err != nil {
+					t.Fatal(err)
 				}
-			}); err != nil {
-				t.Fatal(err)
-			}
-			vrf := ""
-			core, logs := observer.New(zap.WarnLevel)
-			m, err := NewManager(ManagerConfig{
-				Source: d, Store: store, Headend: newFakeHeadendOps(), Logger: zap.New(core),
-				ResolveInputTarget: func(bgp.RouteEvent) (string, uint16, bool) { return vrf, 0, true },
+				reg := storedRegistration(t)
+				reg.Families, reg.Behaviors, reg.Capabilities, reg.Input = nil, nil, caps, compositionPolicy()
+				tc.change(&reg)
+				if err := store.Save(reg); err != nil {
+					t.Fatal(err)
+				}
+
+				feed := &rollbackRouteFeed{}
+				d := demux.New(feed, nil, nil)
+				t.Cleanup(d.Stop)
+				installed := map[bgp.Family]int{}
+				if _, err := d.RegisterBuiltin("builtin", []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyEVPN}, func(ev bgp.RouteEvent) {
+					if !ev.IsWithdraw {
+						installed[ev.Family]++
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				// deliver gives the built-in a MUP and an EVPN route and checks
+				// whether it received both or neither.
+				deliver := func(when, rt string, want int) {
+					t.Helper()
+					clear(installed)
+					feed.emit(mupWithRouteTarget(t, rt))
+					feed.emit(evpnPolicyPath(t, false, rt, 7, "02:00:00:00:00:01", "2001:db8::1", "fd00:2::1"))
+					if installed[bgp.FamilyMUPIPv4] != want || installed[bgp.FamilyEVPN] != want {
+						t.Fatalf("%s: a built-in received %v, want %d of each family", when, installed, want)
+					}
+				}
+				vrf, bd := "", uint16(100)
+				core, logs := observer.New(zap.WarnLevel)
+				m, err := NewManager(ManagerConfig{
+					Source: d, Store: store, Headend: newFakeHeadendOps(), Logger: zap.New(core),
+					ResolveInputTarget: func(bgp.RouteEvent) (string, uint16, bool) { return vrf, bd, true },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { m.Close(ctx) })
+				if err := d.Start(); err != nil {
+					t.Fatal(err)
+				}
+				deliver("before the restore", "65000:7", 0)
+				_ = m.Restore(ctx) // a manifest that does not load is also an error of the listing
+				if un := m.Unrestored(); len(un) != 1 || !strings.Contains(un[0].Reason, tc.reason) {
+					t.Fatalf("unrestored = %+v, want the reason %q", un, tc.reason)
+				}
+				if n := logs.FilterMessageSnippet("keeping the MUP and EVPN routes delegated").Len(); n != 1 {
+					t.Errorf("the kept delegation was logged %d times, want once", n)
+				}
+				deliver("after the failed restore", "65000:7", 0)
+				deliver("another route target", "65000:9", map[bool]int{false: 1, true: 0}[tc.widened])
+				vrf, bd = "other", 200
+				deliver("another VRF and bridge domain", "65000:7", 1)
+				vrf, bd = "", 100
+				if err := release(m, reg.Name); err != nil {
+					t.Fatal(err)
+				}
+				deliver("after the plugin is released", "65000:7", 1)
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { m.Close(ctx) })
-			if err := d.Start(); err != nil {
-				t.Fatal(err)
-			}
-			delegated := mupFixture(t)[3]
-			feed.emit(delegated)
-			if installed != 0 {
-				t.Fatal("a built-in received a delegated route before the restore")
-			}
-			_ = m.Restore(ctx) // a manifest that does not load is also an error of the listing
-			if un := m.Unrestored(); len(un) != 1 || !strings.Contains(un[0].Reason, tc.reason) {
-				t.Fatalf("unrestored = %+v, want the reason %q", un, tc.reason)
-			}
-			if n := logs.FilterMessageSnippet("keeping the MUP and EVPN routes delegated").Len(); n != 1 {
-				t.Errorf("the kept delegation was logged %d times, want once", n)
-			}
-			feed.emit(delegated)
-			if installed != 0 {
-				t.Fatal("a built-in received a delegated route after the failed restore")
-			}
-
-			// Another route target, and another VRF.
-			other, path := delegated, *delegated.BGPPath
-			path.Attributes = slices.Clone(path.Attributes)
-			changed := false
-			for i, attr := range path.Attributes {
-				path.Attributes[i] = bytes.Replace(attr, routeTarget(t, "65000:7"), routeTarget(t, "65000:9"), 1)
-				changed = changed || !bytes.Equal(path.Attributes[i], attr)
-			}
-			if !changed {
-				t.Fatal("the route carries no route target 65000:7")
-			}
-			other.BGPPath = &path
-			feed.emit(other)
-			if want := map[bool]int{false: 1, true: 0}[tc.widened]; installed != want {
-				t.Fatalf("a built-in received a route with another route target %d times, want %d", installed, want)
-			}
-			installed, vrf = 0, "other"
-			feed.emit(delegated)
-			if installed != 1 {
-				t.Fatal("a route of another VRF was withheld from the built-ins")
-			}
-
-			installed, vrf = 0, ""
-			if err := m.Unregister(ctx, reg.Name); err != nil {
-				t.Fatal(err)
-			}
-			installed = 0
-			feed.emit(delegated)
-			if installed != 1 {
-				t.Fatal("a built-in did not receive the route after the plugin was unregistered")
-			}
-		})
+		}
 	}
+}
+
+// mupWithRouteTarget is an ST2 route, whose attributes are the fixture's except
+// for the route target.
+func mupWithRouteTarget(t *testing.T, rt string) bgp.RouteEvent {
+	t.Helper()
+	ev := mupFixture(t)[3]
+	for i, attr := range ev.BGPPath.Attributes {
+		ev.BGPPath.Attributes[i] = bytes.Replace(attr, routeTarget(t, "65000:7"), routeTarget(t, rt), 1)
+	}
+	return ev
 }
 
 func routeTarget(t *testing.T, rt string) []byte {
@@ -199,6 +194,55 @@ func TestStoredDelegationMatchesTheParsedPolicy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A manifest that could only be read after the manager was built has its
+// delegation reserved by the restore. A damaged context in it is skipped, also
+// when another plugin asks for a delegation.
+func TestRestoreReservesADelegationFirstReadThen(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	feed := &rollbackRouteFeed{}
+	d := demux.New(feed, nil, nil)
+	t.Cleanup(d.Stop)
+	received := 0
+	if _, err := d.RegisterBuiltin("builtin", []bgp.Family{bgp.FamilyMUPIPv4}, func(ev bgp.RouteEvent) {
+		if !ev.IsWithdraw {
+			received++
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(ManagerConfig{Source: d, Store: store, Headend: newFakeHeadendOps(),
+		ResolveInputTarget: func(bgp.RouteEvent) (string, uint16, bool) { return "", 100, true }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close(ctx) })
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reg := storedRegistration(t)
+	reg.Behaviors, reg.Input = nil, compositionPolicy()
+	reg.Families = []bgp.Family{bgp.FamilyMUPIPv4, "left_family"}
+	reg.Input.Contexts = append([]*v1.CplaneInputContext{nil}, reg.Input.Contexts...)
+	if err := store.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Restore(ctx); err == nil {
+		t.Fatal("a manifest naming an unknown family was restored")
+	}
+	feed.emit(mupWithRouteTarget(t, "65000:7"))
+	if received != 0 {
+		t.Fatal("a built-in received a delegated route after the restore")
+	}
+	policy, err := parseInputPolicy(compositionPolicy(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.checkInputRegistration(Registration{Name: "other"}, policy); !errors.Is(err, ErrGrantHeld) {
+		t.Fatalf("another plugin asking for the same delegation: %v, want ErrGrantHeld", err)
 	}
 }
 
