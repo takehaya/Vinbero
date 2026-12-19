@@ -49,8 +49,8 @@ func TestFdbListReportsAge(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = objs.Close() })
 	ops := bpf.NewMapOperations(objs)
-	// Last seen 1 ns after boot, so the age is this host's uptime.
-	const lastSeen = 1
+	// Last seen half of this host's uptime ago.
+	lastSeen := bpf.CurrentKtimeNs() / 2
 	mac := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
 	if err := ops.CreateFdb(10, mac, &bpf.FdbEntry{Oif: 7, LastSeen: lastSeen}); err != nil {
 		t.Fatal(err)
@@ -66,6 +66,6 @@ func TestFdbListReportsAge(t *testing.T) {
 	}
 	e := resp.Msg.Entries[0]
 	if e.LastSeen != lastSeen || e.AgeNs == nil || *e.AgeNs < before-lastSeen || *e.AgeNs > after-lastSeen {
-		t.Errorf("entry = %v, want last_seen %d and age_ns in [%d, %d]", e, uint64(lastSeen), before-lastSeen, after-lastSeen)
+		t.Errorf("entry = %v, want last_seen %d and age_ns in [%d, %d]", e, lastSeen, before-lastSeen, after-lastSeen)
 	}
 }

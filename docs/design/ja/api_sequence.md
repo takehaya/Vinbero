@@ -493,7 +493,7 @@ sequenceDiagram
     XDP->>XDP: SRv6パケット受信 → decap
     XDP->>FDB: MAC lookup (bd_id, inner_src_mac)
     alt 未学習
-        XDP->>FDB: CreateFdb(bd_id, mac, {oif=bridge_ifindex, is_remote=1})
+        XDP->>FDB: CreateFdb(bd_id, mac, {peer_index, is_remote=1})
     end
     XDP->>BR: decapされたL2フレームをbridge宛に転送
 
