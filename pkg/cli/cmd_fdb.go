@@ -88,7 +88,7 @@ func fdbCommand() *cli.Command {
 				Name:  "flush",
 				Usage: "Delete FDB entries (requires --yes)",
 				Flags: []cli.Flag{
-					&cli.BoolFlag{Name: "yes", Required: true, Usage: "Confirm the destructive operation"},
+					confirmFlag(),
 					&cli.UintFlag{Name: "bd-id", Usage: "Only flush this BD (default: all BDs)"},
 					&cli.BoolFlag{Name: "keep-static", Usage: "Preserve user-configured static entries"},
 				},
