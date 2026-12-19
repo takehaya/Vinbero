@@ -9,6 +9,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/fib"
 )
 
 // GracefulRestartFamilies are the families whose forwarding state the
@@ -40,8 +41,9 @@ type retainedInventory interface {
 // an earlier run left: the VPN trigger entries and ECMP groups its applier
 // wrote, and the kernel routes it installed for unicast routes. Without it
 // the applier removes the earlier run's groups and kernel routes at
-// construction, and the boot removes the triggers (PurgeBuiltinHeadends). The routes BGP delivers again
-// overwrite what they find; SweepRetained removes the rest.
+// construction, and the boot removes the triggers (PurgeBuiltinHeadends). The
+// routes BGP delivers again overwrite what they find; SweepRetained removes
+// the rest.
 func WithGracefulRestart() Option {
 	return func(a *Applier) {
 		a.retained = &retainedState{triggers: make(map[vpnDestKey]struct{})}
@@ -103,34 +105,58 @@ func (a *Applier) retainEarlierRun(dp dataPlane) {
 		zap.Int("unicast_routes", len(a.retained.unicast)))
 }
 
+// bootListAttempts bounds how often removeEarlierRunUnicast lists the routes.
+const bootListAttempts = 5
+
 // removeEarlierRunUnicast removes the kernel routes an earlier run left: it
 // was killed, could not remove them at shutdown, or ran with graceful
 // restart. It runs from NewApplier without graceful restart, before any route
-// arrives. A route it cannot remove is pending removal, and the tracked pass
-// is asked for.
+// arrives. It lists the routes until a listing has none left to remove, since
+// a listing can miss routes while another program changes the table, and again
+// after one that failed. A route it cannot remove is pending removal, and the
+// tracked pass is asked for.
 func (a *Applier) removeEarlierRunUnicast() {
-	routes, err := a.fib.List()
-	if err != nil {
-		a.logger.Error("list the kernel routes an earlier run installed; they are not removed", zap.Error(err))
-		return
+	var (
+		err     error
+		failed  bool
+		removed int
+	)
+	for range bootListAttempts {
+		var routes []fib.Route
+		if routes, err = a.fib.List(); err != nil {
+			continue
+		}
+		n := a.removeListedUnicast(routes, &failed)
+		removed += n
+		if n == 0 {
+			break
+		}
 	}
+	if err != nil {
+		a.logger.Error("list the kernel routes an earlier run installed; those not listed are not removed", zap.Error(err))
+	}
+	if removed > 0 {
+		a.logger.Info("removed the unicast routes an earlier run installed", zap.Int("routes", removed))
+	}
+	a.flushTrackedFailure(&failed)
+}
+
+// removeListedUnicast removes routes, returns how many it removed and sets
+// failed when one could not be.
+func (a *Applier) removeListedUnicast(routes []fib.Route, failed *bool) int {
 	a.unicast.mu.Lock()
 	defer a.unicast.mu.Unlock()
-	failed := false
 	removed := 0
 	for _, r := range routes {
 		if err := a.removeUnicastLocked(r.Prefix); err != nil {
-			failed = true
+			*failed = true
 			a.logger.Error("remove a unicast route an earlier run installed",
 				zap.String("prefix", r.Prefix.String()), zap.Error(err))
 			continue
 		}
 		removed++
 	}
-	if removed > 0 {
-		a.logger.Info("removed the unicast routes an earlier run installed", zap.Int("routes", removed))
-	}
-	a.flushTrackedFailure(&failed)
+	return removed
 }
 
 // RetainedSweep is what SweepRetained removed and failed to remove. Unicast

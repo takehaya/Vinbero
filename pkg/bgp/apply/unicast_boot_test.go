@@ -65,3 +65,36 @@ func TestEarlierRunUnicastAtBootListFails(t *testing.T) {
 		t.Errorf("errors logged = %v, want one", logs.All())
 	}
 }
+
+// partialFib is a kernelFib whose listings fail or miss a route, in the order
+// of plan; once it is used up they are complete.
+type partialFib struct {
+	*kernelFib
+	plan []string
+}
+
+func (f *partialFib) List() ([]fib.Route, error) {
+	routes, err := f.kernelFib.List()
+	if len(f.plan) == 0 || err != nil {
+		return routes, err
+	}
+	step := f.plan[0]
+	f.plan = f.plan[1:]
+	if step == "fail" {
+		return nil, errors.New("try again")
+	}
+	return routes[1:], nil
+}
+
+// A listing that fails, or misses a route without saying so, is followed by
+// another one, so no route stays.
+func TestEarlierRunUnicastAtBootListsAgain(t *testing.T) {
+	p1, p2 := netip.MustParsePrefix("2001:db8:1::/48"), netip.MustParsePrefix("2001:db8:2::/48")
+	for _, plan := range [][]string{{"fail"}, {"miss one"}, {"fail", "miss one"}} {
+		f := &partialFib{kernelFib: newKernelFib(p1, p2), plan: plan}
+		newUnicastApplier(t, f, false, zap.NewNop())
+		if f.has(p1) || f.has(p2) {
+			t.Errorf("listings %v: route %s present %v, route %s present %v; want neither", plan, p1, f.has(p1), p2, f.has(p2))
+		}
+	}
+}

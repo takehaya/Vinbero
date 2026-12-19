@@ -144,7 +144,7 @@ auto-advertise は kernel の経路の event を購読してから、binding の
 - 同じ prefix に経路が複数あるとき、kernel は metric の小さいものを使います。metric を指定せずに入れた IPv6 の経路は 1024 なので、BGP の経路が優先します。BGP の経路を withdraw すると、残っている経路に戻ります。metric が 986 より小さい経路があれば、そちらが優先します。
 - main table の metric 986 を、ほかのプログラムの経路に使わないでください。IPv4 でも IPv6 でも、protocol が `bgp` でなくても同じです。vinberod は、protocol `bgp` の経路を自分の経路と見なして消します。それ以外の protocol の経路も、同じ prefix の経路を書くときに置き換えることがあります。
 - `graceful_restart` を使わないときは、停止で自分の経路を消します。crash や撤去の失敗で残った経路は、次に BGP を有効にして起動したときに、経路を受け取る前に消します。`graceful_restart` での扱いは [persistence.md](persistence.md#graceful-restart) にあります。
-- metric 986 を付ける前の版が書いた IPv6 の経路は、metric が 1024 です。別のプログラムの経路と見分けられないので、この版は消しません。残っていると、同じ prefix の BGP の経路を withdraw した後に使われます。前の版を crash や `graceful_restart` で止めてから更新したときは、`ip -6 route show proto bgp metric 1024` で確かめ、前の版が書いた経路を手で消してください。`graceful_restart` を使わずに止めたときは、前の版が停止で消しています。
+- metric 986 を付ける前の版が書いた IPv6 の経路は、metric が 1024 です。別のプログラムの経路と見分けられないので、この版は消しません。残っていると、同じ prefix の BGP の経路を withdraw した後に使われます。前の版は、`graceful_restart` を使わずに正常に停止すると経路を消しますが、crash したとき、停止で撤去に失敗したとき (log に `BGP FIB cleanup failed`)、`graceful_restart` を使っていたときは残します。このような止め方をしてから更新したときは、`ip -6 route show proto bgp metric 1024` で確かめ、前の版が書いた経路を手で消してください。
 - `ipv6_unicast` を受信する vinberod と同じ netns で、BGP を有効にした別の vinberod を動かす構成には対応しません。どちらの vinberod の経路かは見分けられず、一方の起動や停止で他方の経路が消えるためです。別の vinberod が `ipv6_unicast` を受信しなくても同じです。
 
 ## color: 通す経路の意図を付ける

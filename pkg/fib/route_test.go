@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os/exec"
 	"runtime"
 	"slices"
 	"testing"
@@ -314,6 +315,42 @@ func TestListComplete(t *testing.T) {
 				t.Errorf("err %v after %d reads, want %v after %d", err, reads, c.wantErr, c.wantReads)
 			}
 		})
+	}
+}
+
+// A route in another table that netlink cannot decode does not fail the
+// listing. An SRv6 route with an HMAC is one.
+func TestKernelInjector_ListIgnoresUndecodableRoute(t *testing.T) {
+	withTestNetns(t)
+	out, err := exec.Command("ip", "-6", "route", "add", "fd00:cafe::/64", "encap", "seg6", "mode", "encap",
+		"segs", "fd00:9::1", "hmac", "7", "dev", "fibtest0", "table", "100").CombinedOutput()
+	if err != nil {
+		t.Skipf("this host cannot add an SRv6 route with an HMAC: %v: %s", err, out)
+	}
+	inj := NewKernelInjector()
+	prefix := netip.MustParsePrefix("fd00:dead::/64")
+	if err := inj.Add(Route{Prefix: prefix, NextHops: []NextHop{{Gw: netip.MustParseAddr("fd00:f1b::2")}}}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if got, err := inj.List(); err != nil || len(got) != 1 || got[0].Prefix != prefix {
+		t.Errorf("List = %v, %v; want our route", got, err)
+	}
+}
+
+// The table, protocol and metric are documented for operators, and they are
+// how a later version finds the routes this one leaves.
+func TestKernelInjector_RouteAttributes(t *testing.T) {
+	withTestNetns(t)
+	prefix := netip.MustParsePrefix("fd00:dead::/64")
+	if err := NewKernelInjector().Add(Route{Prefix: prefix, NextHops: []NextHop{{Gw: netip.MustParseAddr("fd00:f1b::2")}}}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	got, err := netlink.RouteGet(net.ParseIP("fd00:dead::1"))
+	if err != nil || len(got) != 1 {
+		t.Fatalf("lookup = %v, %v; want one route", got, err)
+	}
+	if r := got[0]; r.Table != unix.RT_TABLE_MAIN || r.Protocol != unix.RTPROT_BGP || r.Priority != 986 {
+		t.Errorf("table %d protocol %d metric %d, want main, bgp, 986", r.Table, r.Protocol, r.Priority)
 	}
 }
 

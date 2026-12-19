@@ -7,11 +7,12 @@
 // Every route written here is in the main table, tagged with RTPROT_BGP and
 // has the metric RouteMetric, which is reserved for Vinbero there. The metric
 // tells Vinbero's routes from everyone else's; the protocol alone does not,
-// since other BGP daemons tag theirs with RTPROT_BGP too. An operator lists them with `ip -6 route show
-// proto bgp metric 986`. Nothing tells the routes of two vinberod apart, and
-// each removes those it finds when it starts or stops, so a vinberod that
-// receives unicast routes must be the only one with BGP enabled in its network
-// namespace.
+// since other BGP daemons tag theirs with RTPROT_BGP too. An operator lists
+// them with `ip -6 route show proto bgp metric 986`.
+//
+// Nothing tells the routes of two vinberod apart, and each removes those it
+// finds when it starts or stops, so a vinberod that receives unicast routes
+// must be the only one with BGP enabled in its network namespace.
 package fib
 
 import (
@@ -32,7 +33,7 @@ const routeProtocol = netlink.RouteProtocol(unix.RTPROT_BGP)
 // may use it in the main table, whatever the protocol of its routes. The
 // kernel keeps routes to one prefix with different metrics apart, so replacing
 // or deleting a route with this metric leaves the others in place. Within one
-// metric it does not: a replace ignores the protocol, and IPv6 joins the
+// metric it does not: a replace ignores the protocol, and IPv6 can join the
 // routes into one multipath route that a delete removes whole.
 //
 // It is below 1024, the metric an IPv6 route gets when none is given, so a
@@ -144,8 +145,10 @@ func (*KernelInjector) Delete(prefix netip.Prefix) error {
 
 func (*KernelInjector) List() ([]Route, error) {
 	nlRoutes, err := listComplete(func() ([]netlink.Route, error) {
-		return netlink.RouteListFiltered(netlink.FAMILY_ALL, ownedRoute(nil),
-			netlink.RT_FILTER_PROTOCOL|netlink.RT_FILTER_TABLE)
+		// Without RT_FILTER_TABLE netlink skips the other tables before it
+		// decodes their routes. With it, a route it cannot decode in any
+		// table fails the whole listing.
+		return netlink.RouteListFiltered(netlink.FAMILY_ALL, ownedRoute(nil), netlink.RT_FILTER_PROTOCOL)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("fib: list routes: %w", err)
