@@ -47,7 +47,7 @@ func TestRequiredFlagsStopTheCommandBeforeTheRPC(t *testing.T) {
 			args: []string{"sr-policy", "create", "--color", "1", "--segments", "fd00::1"}, wantErr: `"endpoint"`},
 		{name: "sr-policy delete without endpoint", rpc: &rpc[v1.SrPolicyDeleteRequest, v1.SrPolicyDeleteResponse]{procedure: vinberov1connect.SrPolicyServiceSrPolicyDeleteProcedure},
 			args: []string{"sr-policy", "delete", "--color", "1"}, wantErr: `"endpoint"`},
-		// Every plugin aux command addresses one (map-type, slot) owner.
+		// Every plugin aux command but list addresses one (map-type, slot) owner.
 		{name: "aux alloc without slot", rpc: &rpc[v1.PluginAuxAllocRequest, v1.PluginAuxAllocResponse]{procedure: vinberov1connect.PluginServicePluginAuxAllocProcedure},
 			args: []string{"plugin", "aux", "alloc", "--map-type", "endpoint", "--raw", "01"}, wantErr: `"slot"`},
 		{name: "aux update without slot", rpc: &rpc[v1.PluginAuxUpdateRequest, v1.PluginAuxUpdateResponse]{procedure: vinberov1connect.PluginServicePluginAuxUpdateProcedure},

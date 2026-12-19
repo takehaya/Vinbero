@@ -52,7 +52,7 @@ func TestVrfBgpBindAndUnbind(t *testing.T) {
 
 	checkRejected(t, bind, []rejectCase{
 		{name: "vrf is required", args: []string{"vrf-bgp", "bind"}, wantErr: `"vrf"`},
-		{name: "rt without a family", args: []string{"vrf-bgp", "bind", "--vrf", "v", "--rt", "vpnv4"}, wantErr: "want FAMILY:RT"},
+		{name: "rt that is only a family", args: []string{"vrf-bgp", "bind", "--vrf", "v", "--rt", "vpnv4"}, wantErr: "want FAMILY:RT"},
 		{name: "rt that is not a pair", args: []string{"vrf-bgp", "bind", "--vrf", "v", "--rt", "vpnv4:65000"}, wantErr: "want ASN:value or IP:value"},
 		{name: "rt direction without an RT", args: []string{"vrf-bgp", "bind", "--vrf", "v", "--rt", "vpnv4:65000:import"}, wantErr: "direction without an RT"},
 		{name: "max-prefixes past 32 bits", args: []string{"vrf-bgp", "bind", "--vrf", "v", "--max-prefixes", "4294967296"}, wantErr: "--max-prefixes"},
@@ -136,6 +136,7 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 		EndpointBehavior:    0x8001,
 		Families: map[string]*v1.VrfBgpFamily{
 			"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:200", Direction: "import"}}},
+			"vpnv6": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:201"}}},
 		},
 	}
 	list := &rpc[v1.VrfBgpListRequest, v1.VrfBgpListResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpListProcedure,
@@ -156,6 +157,7 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 			EndpointBehavior:    0x8001,
 			Families: map[string]*v1.VrfBgpFamily{
 				"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:200", Direction: "import"}}},
+				"vpnv6": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:201"}}},
 			},
 		}
 		mutate(binding)
@@ -273,7 +275,7 @@ func TestVrfBgpUpdateRejectsBadFlags(t *testing.T) {
 		&rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure},
 	} {
 		checkRejected(t, r, []rejectCase{
-			{name: "rt without a family", args: []string{"vrf-bgp", "update", "--vrf", "v", "--rt", "vpnv4"}, wantErr: "want FAMILY:RT"},
+			{name: "rt that is only a family", args: []string{"vrf-bgp", "update", "--vrf", "v", "--rt", "vpnv4"}, wantErr: "want FAMILY:RT"},
 			{name: "endpoint behavior outside the plugin range", args: []string{"vrf-bgp", "update", "--vrf", "v", "--endpoint-behavior", "0x7FFF"}, wantErr: "--endpoint-behavior"},
 			{name: "max-prefixes past 32 bits", args: []string{"vrf-bgp", "update", "--vrf", "v", "--max-prefixes", "4294967296"}, wantErr: "--max-prefixes"},
 		})
@@ -414,6 +416,8 @@ func TestSplitRTAndDirection(t *testing.T) {
 		{in: "65000:200:import", rt: "65000:200", dir: "import"},
 		{in: "65000:200:BOTH", rt: "65000:200", dir: "both"},
 		{in: "10.0.0.1:200", rt: "10.0.0.1:200"},
+		// An empty last part is not a direction; the daemon refuses the RT.
+		{in: "65000:200:", rt: "65000:200:"},
 		{in: "10.0.0.1:200:export", rt: "10.0.0.1:200", dir: "export"},
 		{in: "65000", wantErr: "want ASN:value or IP:value"},
 		{in: "import", wantErr: "want ASN:value or IP:value"},

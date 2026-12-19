@@ -94,7 +94,10 @@ func TestHeadendV6Commands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkRows(t, out, []map[string]string{{"TRIGGER PREFIX": "2001:db8::/32", "VRF": "global"}})
+	checkRows(t, out, []map[string]string{
+		{"TRIGGER PREFIX": "2001:db8::/32", "VRF": "global", "MODE": "H_ENCAPS", "SRC ADDR": "fc00::1", "SEGMENTS": "fc00::a,fc00::b"},
+	})
+	checkJSON(t, run, list.resp.Headendv6S, "headend-v6", "list")
 }
 
 func TestHeadendL2Commands(t *testing.T) {

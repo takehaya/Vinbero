@@ -273,17 +273,27 @@ func TestCplanePluginStateLabel(t *testing.T) {
 		// why a replay has not finished, and a pending cleanup outranks both.
 		{"input fault while replaying", &v1.CplanePluginStat{Input: input, InputFault: "unknown locator"}, "input-incomplete"},
 		{"cleanup pending with an input fault", &v1.CplanePluginStat{Input: input, InputFault: "unknown locator", CleanupPending: true}, "cleanup-pending"},
-		{"dead", &v1.CplanePluginStat{Dead: true}, "stopped"},
-		// A dead plugin is reported as stopped whatever else is pending:
-		// nothing feeds it any more.
-		{"dead after its cleanup", &v1.CplanePluginStat{Dead: true, Input: input, InputFault: "boom"}, "stopped"},
-		{"dead with everything pending", &v1.CplanePluginStat{Dead: true, Input: input, InputFault: "boom", CleanupPending: true}, "stopped"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := cplanePluginStateLabel(tc.stat); got != tc.want {
 				t.Errorf("cplanePluginStateLabel = %q, want %q", got, tc.want)
 			}
 		})
+	}
+
+	// A dead plugin is reported as stopped whatever else is pending: nothing
+	// feeds it any more.
+	for _, input := range []*v1.CplaneInputPolicy{nil, input} {
+		for _, ready := range []bool{false, true} {
+			for _, fault := range []string{"", "boom"} {
+				for _, cleanup := range []bool{false, true} {
+					stat := &v1.CplanePluginStat{Dead: true, Input: input, InputReady: ready, InputFault: fault, CleanupPending: cleanup}
+					if got := cplanePluginStateLabel(stat); got != "stopped" {
+						t.Errorf("cplanePluginStateLabel(%v) = %q, want stopped", stat, got)
+					}
+				}
+			}
+		}
 	}
 }
 
