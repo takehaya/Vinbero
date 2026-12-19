@@ -80,23 +80,30 @@ func TestShutdownDuringSetupPreventsStart(t *testing.T) {
 	}
 }
 
-// Wherever Shutdown falls in a start, the address is free once it returns
-// and stays free once the start returns.
+// Wherever Shutdown falls around the listen, the address is free once it
+// returns and stays free once the start returns. Setup is done beforehand: it
+// takes far longer than the listen, which Shutdown would then always precede.
 func TestShutdownRacingStart(t *testing.T) {
+	listened := 0
 	for i := range 200 {
 		s := newLifecycleServer(zap.NewNop())
+		s.Setup()
 		started := make(chan error, 1)
-		go func() { started <- s.StartAsync() }()
-		time.Sleep(time.Duration(i) * 10 * time.Microsecond)
+		go func() { started <- s.Start() }()
+		time.Sleep(time.Duration(i%20) * 10 * time.Microsecond)
 		if err := s.Shutdown(t.Context()); err != nil {
 			t.Fatalf("Shutdown = %v", err)
 		}
 		requireNotListening(t, "when Shutdown returned")
-		if err := <-started; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			t.Fatalf("StartAsync = %v", err)
+		if err := <-started; !errors.Is(err, http.ErrServerClosed) {
+			t.Fatalf("Start = %v, want %v", err, http.ErrServerClosed)
 		}
 		requireNotListening(t, "when the start returned")
+		if s.listener != nil {
+			listened++
+		}
 	}
+	t.Logf("Shutdown came after the listen in %d of 200 starts", listened)
 }
 
 // StartAsync returns nil only once the server accepts connections.
