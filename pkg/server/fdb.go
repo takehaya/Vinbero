@@ -32,23 +32,38 @@ func (s *FdbServer) FdbList(
 		Entries: make([]*v1.FdbEntry, 0, len(entries)),
 	}
 
+	// Read after the scan, so that no listed entry was seen later than now.
+	now := bpf.CurrentKtimeNs()
 	for key, entry := range entries {
-		mac := net.HardwareAddr(key.Mac[:])
-		fdbEntry := &v1.FdbEntry{
-			BdId:     uint32(key.BdId),
-			Mac:      mac.String(),
-			Oif:      entry.Oif,
-			IsRemote: entry.IsRemote != 0,
-			IsStatic: entry.IsStatic != 0,
-			LastSeen: entry.LastSeen,
-		}
-		if entry.IsRemote != 0 {
-			fdbEntry.Esi = bpf.FormatESI(entry.Esi)
-		}
-		resp.Entries = append(resp.Entries, fdbEntry)
+		resp.Entries = append(resp.Entries, fdbEntryToProto(key, entry, now))
 	}
 
 	return connect.NewResponse(resp), nil
+}
+
+// fdbEntryToProto renders one fdb_map entry. nowNs is the bpf_ktime_get_ns()
+// clock of this host, the only clock LastSeen can be compared with.
+func fdbEntryToProto(key bpf.FdbKey, entry *bpf.FdbEntry, nowNs uint64) *v1.FdbEntry {
+	out := &v1.FdbEntry{
+		BdId:     uint32(key.BdId),
+		Mac:      net.HardwareAddr(key.Mac[:]).String(),
+		Oif:      entry.Oif,
+		IsRemote: entry.IsRemote != 0,
+		IsStatic: entry.IsStatic != 0,
+		LastSeen: entry.LastSeen,
+	}
+	if entry.IsRemote != 0 {
+		out.Esi = bpf.FormatESI(entry.Esi)
+	}
+	// The entries AgeFdbEntries never ages out have no age.
+	if entry.IsStatic == 0 && entry.LastSeen != 0 {
+		var age uint64
+		if entry.LastSeen < nowNs {
+			age = nowNs - entry.LastSeen
+		}
+		out.AgeNs = &age
+	}
+	return out
 }
 
 // checkBdIDRange rejects a wire bd_id past uint16 before the narrowing cast:
