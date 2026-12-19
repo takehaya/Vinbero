@@ -406,9 +406,9 @@ func TestVPNReplayerStop(t *testing.T) {
 			r.requestTrackedAfterFailure()
 			waitTracked(t, tr)
 			tc.reach(r, tr)
+			before := tr.calls.Load()
 			r.stop()
 			waitReplayerIdle(t, r)
-			before := tr.calls.Load()
 			r.requestTrackedAfterFailure()
 			r.request([]bgp.Family{bgp.FamilyVPNv4})
 			time.Sleep(100 * time.Millisecond) // past the cool-down
@@ -419,12 +419,32 @@ func TestVPNReplayerStop(t *testing.T) {
 	}
 }
 
+// A pass that fails after stop neither retries nor says it will.
+func TestVPNReplayerStopDuringPass(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	started, release := make(chan struct{}), make(chan struct{})
+	calls := 0
+	r := newVPNReplayer((&fakeVPNReplay{}).replay, func() error {
+		calls++
+		close(started)
+		<-release
+		return &apply.TrackedWriteError{Unicast: 1}
+	}, zap.New(core))
+	r.requestTrackedAfterFailure()
+	waitClosed(t, started)
+	r.stop()
+	close(release)
+	waitReplayerIdle(t, r)
+	if calls != 1 || logs.Len() != 0 {
+		t.Errorf("passes = %d, log lines = %d; want 1 pass and no line", calls, logs.Len())
+	}
+}
+
 // Shutdown stops the retries, also when the RPC server never started.
 func TestServerShutdownStopsReplayer(t *testing.T) {
 	tr := newScriptedTracked()
 	r := newRetryTestReplayer(&fakeVPNReplay{}, tr, nil)
-	s := &Server{logger: zap.NewNop()}
-	s.replayer.Store(r)
+	s := &Server{logger: zap.NewNop(), replayer: r}
 	if err := s.Shutdown(t.Context()); err != nil {
 		t.Fatalf("Shutdown = %v", err)
 	}
@@ -466,9 +486,15 @@ func TestVPNReplayerFailureDuringCooldownWaits(t *testing.T) {
 	if waiting(r) {
 		t.Error("a give-up without tracked failures waits for the end of the cool-down")
 	}
+	r.mu.Lock()
+	gaveUpAt := r.gaveUpAt
+	r.mu.Unlock()
 	r.requestTrackedAfterFailure()
 	r.requestTrackedAfterFailure()
 	waitTracked(t, tr)
+	if d := time.Since(gaveUpAt); d < r.cooldown {
+		t.Errorf("the pass ran %v after the give-up, want at least the cool-down of %v", d, r.cooldown)
+	}
 	waitReplayerIdle(t, r)
 	if n := tr.calls.Load(); n != 1 {
 		t.Errorf("tracked passes = %d, want 1", n)

@@ -231,6 +231,11 @@ func (r *vpnReplayer) recordFailure(
 	err error,
 ) bool {
 	r.mu.Lock()
+	if r.stopped {
+		r.running = false
+		r.mu.Unlock()
+		return true
+	}
 	if r.series != series {
 		for _, fam := range again {
 			r.dirty[fam] = struct{}{}
@@ -243,7 +248,7 @@ func (r *vpnReplayer) recordFailure(
 	if r.attempts > r.maxRetries {
 		r.attempts = 0
 		r.gaveUpAt = r.now()
-		resume := (againTracked || r.retryTracked) && !r.stopped
+		resume := againTracked || r.retryTracked
 		if resume {
 			r.resumeAfterCooldownLocked()
 		}

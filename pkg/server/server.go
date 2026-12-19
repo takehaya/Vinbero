@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
-	"sync/atomic"
 
 	"go.uber.org/zap"
 
@@ -52,9 +51,10 @@ type Server struct {
 	mux          *http.ServeMux
 	server       *http.Server
 
-	// replayer runs vpnReplay and the retries. Setup sets it, on its own
-	// goroutine under StartAsync, and Shutdown stops it.
-	replayer atomic.Pointer[vpnReplayer]
+	// replayer runs vpnReplay and the retries; nil when BGP is off.
+	// NewServer makes it, so a Shutdown that comes before Setup (which runs
+	// on its own goroutine under StartAsync) stops it too.
+	replayer *vpnReplayer
 
 	// Prober status surface (nil when the prober is disabled) and its
 	// config echo for the status RPC.
@@ -119,6 +119,13 @@ func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresourc
 		s.esReElectDF = srPolicyApplier.ReelectDF
 		s.mupSrc = srPolicyApplier
 		s.tracked = srPolicyApplier
+	}
+	if s.vpnReplay != nil {
+		var tracked func() error
+		if s.tracked != nil {
+			tracked = s.tracked.ReconcileTracked
+		}
+		s.replayer = newVPNReplayer(s.vpnReplay, tracked, s.logger)
 	}
 	return s
 }
@@ -218,16 +225,10 @@ func (s *Server) Setup() {
 	// the source locator registration, and tracked writes the applier saw
 	// fail outside a pass of its own.
 	var requestReplay func([]bgp.Family)
-	if s.vpnReplay != nil {
-		var tracked func() error
-		if s.tracked != nil {
-			tracked = s.tracked.ReconcileTracked
-		}
-		replayer := newVPNReplayer(s.vpnReplay, tracked, s.logger)
-		s.replayer.Store(replayer)
-		requestReplay = replayer.request
+	if s.replayer != nil {
+		requestReplay = s.replayer.request
 		if r, ok := s.tracked.(trackedRetrySetter); ok {
-			r.SetTrackedRetry(replayer.requestTrackedAfterFailure)
+			r.SetTrackedRetry(s.replayer.requestTrackedAfterFailure)
 		}
 		// An EVPN route whose bridge domain had no free peer index left in
 		// the range it needs is not retried on its own: freeing an index of
@@ -449,8 +450,8 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 // Shutdown gracefully shuts down the server, and ends the retries of failed
 // writes.
 func (s *Server) Shutdown(ctx context.Context) error {
-	if r := s.replayer.Load(); r != nil {
-		r.stop()
+	if s.replayer != nil {
+		s.replayer.stop()
 	}
 	if s.server == nil {
 		return nil
