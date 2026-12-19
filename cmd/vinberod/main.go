@@ -638,9 +638,6 @@ func run(cliCtx *cli.Context) error {
 			lg.Warn("closing the data plane", zap.Error(err))
 		}
 	}()
-	// Ends the watchers before the maps they write close, also when the start
-	// fails without a signal.
-	defer stop()
 
 	if err := vin.InitResourceManager(); err != nil {
 		return fmt.Errorf("init resource manager: %w", err)
@@ -701,7 +698,12 @@ func run(cliCtx *cli.Context) error {
 		return fmt.Errorf("vrf bindings: %w", err)
 	}
 	warnVRFPorts(vrfBgpMgr.VRF(), vin.GetMapOperations(), lg)
-	if err := startDaemonWatchers(ctx, vin, vrfBgpMgr); err != nil {
+	// Cancelled before vin.Close above closes the maps the watchers write, also
+	// when the start fails without a signal. stop is not called for that: it
+	// would let a second signal kill the daemon during the close.
+	watchCtx, endWatchers := context.WithCancel(ctx)
+	defer endWatchers()
+	if err := startDaemonWatchers(watchCtx, vin, vrfBgpMgr); err != nil {
 		return err
 	}
 

@@ -6,10 +6,10 @@ import (
 	"testing"
 )
 
-// The watchers write maps when their context ends, so a start that fails ends
-// it before vin.Close closes the maps. Deferred calls run last to first: the
-// cancel is deferred after the close, and before the watchers start.
-func TestWatchersEndBeforeMapsClose(t *testing.T) {
+// The watchers write maps when their context ends, so a start that fails
+// cancels it before vin.Close closes the maps. Deferred calls run last to
+// first: the cancel is deferred after the close, and before the watchers start.
+func TestWatchersCancelledBeforeMapsClose(t *testing.T) {
 	body, err := os.ReadFile("main.go")
 	if err != nil {
 		t.Fatal(err)
@@ -22,11 +22,11 @@ func TestWatchersEndBeforeMapsClose(t *testing.T) {
 	if !ok {
 		t.Fatal("run does not close the data plane")
 	}
-	beforeWatchers, _, ok := strings.Cut(afterClose, "startDaemonWatchers(")
+	beforeWatchers, _, ok := strings.Cut(afterClose, "startDaemonWatchers(watchCtx,")
 	if !ok {
 		t.Fatal("run does not start the watchers after deferring the close")
 	}
-	if !strings.Contains(beforeWatchers, "defer stop()") {
-		t.Error("run does not defer stop() between the deferred vin.Close() and the watchers' start")
+	if !strings.Contains(beforeWatchers, "\n\tdefer endWatchers()\n") {
+		t.Error("run does not defer endWatchers() between the deferred vin.Close() and the watchers' start")
 	}
 }

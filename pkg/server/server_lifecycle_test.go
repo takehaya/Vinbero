@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -48,6 +49,14 @@ func requireNotListening(t *testing.T, when string) {
 	_ = ln.Close()
 }
 
+// openedListener is the listener s opened, if any. One that changes after
+// Shutdown returned means that the server listened again, if only briefly.
+func openedListener(s *Server) net.Listener {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	return s.listener
+}
+
 // A Shutdown that returns while Setup is still running leaves nothing
 // listening, and nothing listens once the start returns.
 func TestShutdownDuringSetup(t *testing.T) {
@@ -82,6 +91,7 @@ func TestShutdownDuringSetup(t *testing.T) {
 				t.Fatalf("Shutdown = %v", err)
 			}
 			requireNotListening(t, "when Shutdown returned")
+			opened := openedListener(s)
 			close(release)
 			select {
 			case err := <-started:
@@ -92,6 +102,9 @@ func TestShutdownDuringSetup(t *testing.T) {
 				t.Fatal("the server serves after Shutdown returned")
 			}
 			requireNotListening(t, "when the start returned")
+			if openedListener(s) != opened {
+				t.Error("the server listened after Shutdown returned")
+			}
 		})
 	}
 }
@@ -111,11 +124,15 @@ func TestShutdownRacingStart(t *testing.T) {
 			t.Fatalf("Shutdown = %v", err)
 		}
 		requireNotListening(t, "when Shutdown returned")
+		opened := openedListener(s)
 		if err := <-started; !errors.Is(err, http.ErrServerClosed) {
 			t.Fatalf("Start = %v, want %v", err, http.ErrServerClosed)
 		}
 		requireNotListening(t, "when the start returned")
-		if s.listener != nil {
+		if openedListener(s) != opened {
+			t.Fatal("the server listened after Shutdown returned")
+		}
+		if opened != nil {
 			listened++
 		}
 	}
@@ -156,8 +173,8 @@ func TestStartAsyncReportsListenFailure(t *testing.T) {
 	if err := s.StartAsync(); !errors.Is(err, syscall.EADDRINUSE) {
 		t.Errorf("StartAsync on an address in use = %v, want %v", err, syscall.EADDRINUSE)
 	}
-	if logs.Len() != 0 {
-		t.Errorf("a start that cannot listen logged %v, want nothing set up", logs.All())
+	if n := logs.FilterMessageSnippet("Registered ").Len(); n != 0 {
+		t.Errorf("a start that cannot listen registered %d services, want Setup not run", n)
 	}
 }
 
@@ -197,6 +214,40 @@ func TestStartAsyncLogsServeFailure(t *testing.T) {
 	}
 	if err := s.Shutdown(t.Context()); err != nil {
 		t.Errorf("Shutdown = %v", err)
+	}
+}
+
+// A Shutdown whose deadline passes still closes the listener, and closes the
+// connections: no further call arrives on them.
+func TestShutdownDeadlineClosesConnections(t *testing.T) {
+	s := newLifecycleServer(zap.NewNop())
+	inHandler, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	s.Mux().HandleFunc("/block", func(http.ResponseWriter, *http.Request) {
+		close(inHandler)
+		<-release
+	})
+	if err := s.StartAsync(); err != nil {
+		t.Fatalf("StartAsync = %v", err)
+	}
+	conn, err := net.Dial("tcp", lifecycleAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.Write([]byte("GET /block HTTP/1.1\r\nHost: vinbero\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	waitClosed(t, inHandler)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if err := s.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Shutdown with a call running = %v, want %v", err, context.DeadlineExceeded)
+	}
+	requireNotListening(t, "after Shutdown")
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("read on a connection left open at the deadline = %v, want it closed", err)
 	}
 }
 

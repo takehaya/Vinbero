@@ -437,7 +437,8 @@ func (s *Server) Setup() {
 }
 
 // Start listens and serves until Shutdown, after a Setup by the caller. Like http.Server.ListenAndServe it
-// always returns an error, http.ErrServerClosed after Shutdown.
+// always returns an error, http.ErrServerClosed after Shutdown. After any other
+// error Shutdown still has to end the retries Setup wired.
 func (s *Server) Start() error {
 	srv, ln, err := s.listen()
 	if err != nil {
@@ -504,6 +505,8 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 // Shutdown gracefully shuts down the server, and ends the retries of failed
 // writes. Once it returns, also with an error, the server does not listen, and
 // a start that has not reached its listen yet fails with http.ErrServerClosed.
+// Connections still open when ctx ends are closed, so no new call arrives on
+// them; a call already running is not waited for.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if s.replayer != nil {
 		s.replayer.stop()
@@ -520,6 +523,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// srv closes only a listener that Serve has taken over. Serve refuses
 	// one it gets from now on, but until then it would stay open.
 	_ = ln.Close()
+	if err != nil {
+		_ = srv.Close()
+	}
 	return err
 }
 
