@@ -763,7 +763,8 @@ func run(cliCtx *cli.Context) error {
 	// rather than registering a table the watcher has not started yet. The
 	// deferred shutdown runs first on teardown (LIFO), stopping new RPCs
 	// before the exporter withdraws (under graceful restart: detaches) and
-	// the BGP session drops.
+	// the BGP session drops. A bind address that cannot be listened on ends
+	// the start: the daemon would otherwise run with no API to change it.
 	if err := srv.StartAsync(); err != nil {
 		return fmt.Errorf("start server: %w", err)
 	}
