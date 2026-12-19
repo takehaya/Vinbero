@@ -38,6 +38,10 @@ import (
 // subscribed.
 var ErrAlreadyStarted = errors.New("demux: already started")
 
+// ErrFamilyNotDelivered is bgp.ErrFamilyNotDelivered under the name it had
+// before the rule moved to package bgp. Both names match with errors.Is.
+var ErrFamilyNotDelivered = bgp.ErrFamilyNotDelivered
+
 // consumer is one registered handler and the families it asked for. A nil
 // families map means every family.
 type consumer struct {
