@@ -2,12 +2,13 @@ package cli
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
-	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 )
 
 var errFakeFdbRPC = errors.New("fdb service unavailable")
@@ -61,7 +62,7 @@ func TestFdbListTable(t *testing.T) {
 		resp: &v1.FdbListResponse{Entries: []*v1.FdbEntry{
 			// A learned entry that has not been seen since boot has no age.
 			{BdId: 10, Mac: "aa:bb:cc:dd:ee:01", Oif: 7},
-			// A static entry never ages out, whatever last_seen says.
+			// A static entry never ages out, so the daemon reports no age.
 			{BdId: 11, Mac: "aa:bb:cc:dd:ee:02", Oif: 8, IsStatic: true, LastSeen: 1234},
 			// A remote entry installed from BGP is also flagged static.
 			{BdId: 12, Mac: "aa:bb:cc:dd:ee:03", IsRemote: true, IsStatic: true},
@@ -79,83 +80,54 @@ func TestFdbListTable(t *testing.T) {
 	checkJSON(t, run, list.resp.Entries, "fdb", "list")
 }
 
-// A learned entry carries the time since it was last seen; age is what
-// tells an operator whether the entry is about to age out. The offset stays
-// far below the host's uptime so the test also runs on a freshly booted
-// runner, where CLOCK_MONOTONIC itself is only seconds old.
-func TestFdbListShowsAgeOfLearnedEntry(t *testing.T) {
-	const elapsed = 5 * time.Second
-	now := monotonicNowNs()
-	if now < uint64(elapsed)+uint64(time.Second) {
-		t.Skipf("CLOCK_MONOTONIC is %v since boot, too short to place a timestamp %v ago", time.Duration(now), elapsed)
-	}
+// AGE is the age the daemon measured. last_seen is on the clock of the
+// daemon's host, so whatever its value says next to this host's uptime, it
+// must not change the column; a daemon that sends no age_ns shows no age.
+func TestFdbListShowsAgeMeasuredByDaemon(t *testing.T) {
+	age := func(d time.Duration) *uint64 { return proto.Uint64(uint64(d)) }
 	list := &rpc[v1.FdbListRequest, v1.FdbListResponse]{procedure: vinberov1connect.FdbServiceFdbListProcedure,
 		resp: &v1.FdbListResponse{Entries: []*v1.FdbEntry{
-			{BdId: 10, Mac: "aa:bb:cc:dd:ee:01", Oif: 7, LastSeen: now - uint64(elapsed)},
+			// The daemon's host booted long after this one.
+			{BdId: 10, Mac: "aa:bb:cc:dd:ee:01", Oif: 7, LastSeen: 1, AgeNs: age(5 * time.Second)},
+			// The daemon's host has been up far longer than this one.
+			{BdId: 10, Mac: "aa:bb:cc:dd:ee:02", Oif: 7, LastSeen: math.MaxInt64, AgeNs: age(90 * time.Second)},
+			{BdId: 10, Mac: "aa:bb:cc:dd:ee:03", IsRemote: true, LastSeen: 1, AgeNs: age(0)},
+			{BdId: 10, Mac: "aa:bb:cc:dd:ee:04", Oif: 7, LastSeen: 1},
 		}}}
-	out, _, err := vinberoCLI(t, list)("fdb", "list")
+	run := vinberoCLI(t, list)
+	out, _, err := run("fdb", "list")
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows := tableRows(t, out)
-	if len(rows) != 1 {
-		t.Fatalf("table has %d rows, want 1:\n%s", len(rows), out)
-	}
-	age, err := time.ParseDuration(rows[0]["AGE"])
-	if err != nil {
-		t.Fatalf("AGE %q is not a duration: %v", rows[0]["AGE"], err)
-	}
-	// The clock is read again inside formatAge; the two reads are
-	// microseconds apart, so the value is elapsed plus that gap.
-	if age < elapsed || age >= elapsed+time.Second {
-		t.Errorf("AGE = %v, want about %v", age, elapsed)
-	}
+	checkRows(t, out, []map[string]string{
+		{"MAC": "aa:bb:cc:dd:ee:01", "AGE": "5s"},
+		{"MAC": "aa:bb:cc:dd:ee:02", "AGE": "1m30s"},
+		{"MAC": "aa:bb:cc:dd:ee:03", "AGE": "0s"},
+		{"MAC": "aa:bb:cc:dd:ee:04", "AGE": "-"},
+	})
+	checkJSON(t, run, list.resp.Entries, "fdb", "list")
 }
 
 func TestFormatAge(t *testing.T) {
-	// last_seen is a CLOCK_MONOTONIC value, so a timestamp N ns ago only
-	// exists once the host has been up that long. Cases that need more
-	// uptime than this runner has are skipped with that reason instead of
-	// underflowing; the buckets themselves are still pinned below.
-	now := monotonicNowNs()
 	for _, tc := range []struct {
-		name string
-		ago  time.Duration
+		age  time.Duration
 		want string
 	}{
-		// last_seen is read less than a second ago: too young to report.
-		{name: "just seen", ago: 0, want: "0s"},
-		{name: "seconds", ago: 5 * time.Second, want: "5s"},
-		// The minute-and-seconds form starts at 60s, not 59s.
-		{name: "59 seconds", ago: 59 * time.Second, want: "59s"},
-		{name: "one minute", ago: 60 * time.Second, want: "1m0s"},
-		{name: "minutes", ago: 90 * time.Second, want: "1m30s"},
-		{name: "hours", ago: 2*time.Hour + 30*time.Minute, want: "2h30m"},
+		{0, "0s"},
+		{time.Second - 1, "0s"},
+		{time.Second, "1s"},
+		{time.Minute - 1, "59s"},
+		{time.Minute, "1m0s"},
+		{90 * time.Second, "1m30s"},
+		{time.Hour - 1, "59m59s"},
+		{time.Hour, "1h0m"},
+		{2*time.Hour + 30*time.Minute, "2h30m"},
+		{50 * time.Hour, "50h0m"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if now < uint64(tc.ago)+uint64(time.Second) {
-				t.Skipf("CLOCK_MONOTONIC is %v since boot, too short to place a timestamp %v ago", time.Duration(now), tc.ago)
-			}
-			// The clock is read again microseconds later, so the value is
-			// tc.ago plus that gap and lands in the same truncated bucket.
-			if got := formatAge(now - uint64(tc.ago)); got != tc.want {
-				t.Errorf("formatAge(%v ago) = %q, want %q", tc.ago, got, tc.want)
-			}
-		})
+		if got := formatAge(tc.age); got != tc.want {
+			t.Errorf("formatAge(%v) = %q, want %q", tc.age, got, tc.want)
+		}
 	}
-	// A timestamp ahead of the monotonic clock (a stale value from another
-	// boot, say) must not render as a negative age.
-	if got := formatAge(now + uint64(time.Hour.Nanoseconds())); got != "0s" {
-		t.Errorf("formatAge(future) = %q, want 0s", got)
-	}
-}
-
-// monotonicNowNs is the same clock bpf_ktime_get_ns() reports, which is what
-// an FDB entry's last_seen is taken from.
-func monotonicNowNs() uint64 {
-	var ts unix.Timespec
-	_ = unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts)
-	return uint64(ts.Sec)*1e9 + uint64(ts.Nsec)
 }
 
 // A failing RPC fails the command; none of these mutations may report
