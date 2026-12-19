@@ -1,6 +1,7 @@
 package fib
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"runtime"
@@ -288,9 +289,57 @@ func TestToNetlinkRouteRejectsUnresolvableNextHop(t *testing.T) {
 	}
 }
 
+// A dump the kernel interrupts is read again, a bounded number of times, and
+// any other error is returned at once.
+func TestListComplete(t *testing.T) {
+	other := errors.New("netlink failed")
+	for _, c := range []struct {
+		name      string
+		errs      []error // of each read; the last one repeats
+		wantErr   error
+		wantReads int
+	}{
+		{"complete", []error{nil}, nil, 1},
+		{"interrupted twice", []error{netlink.ErrDumpInterrupted, netlink.ErrDumpInterrupted, nil}, nil, 3},
+		{"always interrupted", []error{netlink.ErrDumpInterrupted}, netlink.ErrDumpInterrupted, listAttempts},
+		{"another error", []error{other}, other, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			reads := 0
+			_, err := listComplete(func() ([]netlink.Route, error) {
+				reads++
+				return nil, c.errs[min(reads, len(c.errs))-1]
+			})
+			if !errors.Is(err, c.wantErr) || reads != c.wantReads {
+				t.Errorf("err %v after %d reads, want %v after %d", err, reads, c.wantErr, c.wantReads)
+			}
+		})
+	}
+}
+
+// A received default route is listed and deleted like any other.
+func TestKernelInjector_DefaultRoute(t *testing.T) {
+	withTestNetns(t)
+	inj := NewKernelInjector()
+	prefix := netip.MustParsePrefix("::/0")
+	if err := inj.Add(Route{Prefix: prefix, NextHops: []NextHop{{Gw: netip.MustParseAddr("fd00:f1b::2")}}}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if got, err := inj.List(); err != nil || len(got) != 1 || got[0].Prefix != prefix {
+		t.Fatalf("List = %v, %v; want the default route", got, err)
+	}
+	if err := inj.Delete(prefix); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if got, err := inj.List(); err != nil || len(got) != 0 {
+		t.Errorf("List after Delete = %v, %v; want none", got, err)
+	}
+}
+
 // foreignRoutes are routes to prefix that other programs could install: each
 // shares the protocol, the metric or the table with a Vinbero route, and none
-// shares all three.
+// shares all three. "static, our metric" uses the reserved metric: it is not
+// listed or deleted on its own, but an install would replace it.
 func foreignRoutes(prefix netip.Prefix) map[string]*netlink.Route {
 	dst := &net.IPNet{IP: prefix.Addr().AsSlice(), Mask: net.CIDRMask(prefix.Bits(), 128)}
 	gw := net.ParseIP("fd00:f1b::7")
@@ -385,18 +434,27 @@ func TestKernelInjector_OwnRouteNextToForeign(t *testing.T) {
 }
 
 // The BGP route is used before one to the same prefix that was added without
-// a metric.
+// a metric, and that one is used again once the BGP route is deleted.
 func TestKernelInjector_PreferredOverDefaultMetric(t *testing.T) {
 	withTestNetns(t)
 	prefix := netip.MustParsePrefix("fd00:dead::/64")
 	if err := netlink.RouteAdd(foreignRoutes(prefix)["static"]); err != nil {
 		t.Fatalf("add the static route: %v", err)
 	}
-	if err := NewKernelInjector().Add(Route{Prefix: prefix, NextHops: []NextHop{{Gw: netip.MustParseAddr("fd00:f1b::2")}}}); err != nil {
+	lookup := func(want string) {
+		t.Helper()
+		got, err := netlink.RouteGet(net.ParseIP("fd00:dead::1"))
+		if err != nil || len(got) != 1 || got[0].Gw.String() != want {
+			t.Errorf("lookup = %v, %v; want the route via %s", got, err, want)
+		}
+	}
+	inj := NewKernelInjector()
+	if err := inj.Add(Route{Prefix: prefix, NextHops: []NextHop{{Gw: netip.MustParseAddr("fd00:f1b::2")}}}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	got, err := netlink.RouteGet(net.ParseIP("fd00:dead::1"))
-	if err != nil || len(got) != 1 || got[0].Gw.String() != "fd00:f1b::2" {
-		t.Errorf("lookup = %v, %v; want the BGP route via fd00:f1b::2", got, err)
+	lookup("fd00:f1b::2")
+	if err := inj.Delete(prefix); err != nil {
+		t.Fatalf("Delete: %v", err)
 	}
+	lookup("fd00:f1b::7")
 }

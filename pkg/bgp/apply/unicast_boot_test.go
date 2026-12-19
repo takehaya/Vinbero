@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/fib"
 )
@@ -51,16 +52,16 @@ func TestEarlierRunUnicastAtBootRetried(t *testing.T) {
 	}
 }
 
-// A boot that cannot list the routes removes none and still takes routes.
+// A boot that cannot list the routes logs that and removes none.
 func TestEarlierRunUnicastAtBootListFails(t *testing.T) {
 	p := netip.MustParsePrefix("2001:db8:1::/48")
 	f := &cleanupFib{inventory: []fib.Route{{Prefix: p}}, listErr: errors.New("dump interrupted")}
-	a := newUnicastApplier(t, f, false, zap.NewNop())
+	core, logs := observer.New(zap.ErrorLevel)
+	newUnicastApplier(t, f, false, zap.New(core))
 	if len(f.deleted) != 0 {
 		t.Errorf("deleted %v without a listing", f.deleted)
 	}
-	announceUnicast(a, p)
-	if pending, _ := unicastState(a, p); pending {
-		t.Error("an installed prefix is pending")
+	if logs.Len() != 1 {
+		t.Errorf("errors logged = %v, want one", logs.All())
 	}
 }

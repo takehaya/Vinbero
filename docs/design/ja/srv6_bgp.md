@@ -139,12 +139,13 @@ auto-advertise は kernel の経路の event を購読してから、binding の
 
 受信した `ipv6_unicast` の経路は、kernel の main table に書きます。data plane は encap の外側の next hop を kernel の FIB で引くためです。
 
-書く経路には protocol `bgp` と metric 986 を付けます。`ip -6 route show proto bgp metric 986` で一覧できます。vinberod が置き換えたり消したりするのは、main table にあって protocol と metric が両方とも一致する経路だけです。FRR のような別の BGP の daemon も protocol `bgp` を使うので、protocol だけでは自分の経路を見分けられません。kernel は同じ prefix でも metric の違う経路を別々に持つので、別の daemon や operator が同じ prefix に入れた経路は、vinberod が経路を書いても消しても残ります。
+書く経路には protocol `bgp` と metric 986 を付けます。`ip -6 route show proto bgp metric 986` で一覧できます。main table の metric 986 は vinberod 専用で、これで自分の経路を見分けます。FRR のような別の BGP の daemon も protocol `bgp` を使うので、protocol だけでは見分けられません。kernel は同じ prefix でも metric の違う経路を別々に持つので、別の daemon や operator が同じ prefix に入れた経路は、metric が 986 でなければ、vinberod が経路を書いても消しても残ります。
 
 - 同じ prefix に経路が複数あるとき、kernel は metric の小さいものを使います。metric を指定せずに入れた IPv6 の経路は 1024 なので、BGP の経路が優先します。BGP の経路を withdraw すると、残っている経路に戻ります。metric が 986 より小さい経路があれば、そちらが優先します。
-- protocol `bgp` と metric 986 の組を、ほかのプログラムの経路に使わないでください。vinberod は自分の経路と見なして消します。
+- main table の metric 986 を、ほかのプログラムの経路に使わないでください。IPv4 でも IPv6 でも、protocol が `bgp` でなくても同じです。vinberod は、protocol `bgp` の経路を自分の経路と見なして消します。それ以外の protocol の経路も、同じ prefix の経路を書くときに置き換えることがあります。
 - `graceful_restart` を使わないときは、停止で自分の経路を消します。crash や撤去の失敗で残った経路は、次に BGP を有効にして起動したときに、経路を受け取る前に消します。`graceful_restart` での扱いは [persistence.md](persistence.md#graceful-restart) にあります。
-- 1 つの netns で複数の vinberod が `ipv6_unicast` を受信する構成には対応しません。経路を見分けられず、一方の起動や停止で他方の経路が消えるためです。
+- metric 986 を付ける前の版が書いた IPv6 の経路は、metric が 1024 です。別のプログラムの経路と見分けられないので、この版は消しません。残っていると、同じ prefix の BGP の経路を withdraw した後に使われます。前の版を crash や `graceful_restart` で止めてから更新したときは、`ip -6 route show proto bgp metric 1024` で確かめ、前の版が書いた経路を手で消してください。`graceful_restart` を使わずに止めたときは、前の版が停止で消しています。
+- `ipv6_unicast` を受信する vinberod と同じ netns で、BGP を有効にした別の vinberod を動かす構成には対応しません。どちらの vinberod の経路かは見分けられず、一方の起動や停止で他方の経路が消えるためです。別の vinberod が `ipv6_unicast` を受信しなくても同じです。
 
 ## color: 通す経路の意図を付ける
 

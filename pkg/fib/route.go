@@ -5,11 +5,13 @@
 // the kernel routing table for the data plane to use it.
 //
 // Every route written here is in the main table, tagged with RTPROT_BGP and
-// has the metric RouteMetric. Together they tell Vinbero's routes from
-// everyone else's: other BGP daemons tag theirs with RTPROT_BGP too, so the
-// protocol alone does not. An operator lists them with `ip -6 route show
-// proto bgp metric 986`. Nothing tells the routes of two vinberod in one
-// network namespace apart, so only one of them may receive unicast routes.
+// has the metric RouteMetric, which is reserved for Vinbero there. The metric
+// tells Vinbero's routes from everyone else's; the protocol alone does not,
+// since other BGP daemons tag theirs with RTPROT_BGP too. An operator lists them with `ip -6 route show
+// proto bgp metric 986`. Nothing tells the routes of two vinberod apart, and
+// each removes those it finds when it starts or stops, so a vinberod that
+// receives unicast routes must be the only one with BGP enabled in its network
+// namespace.
 package fib
 
 import (
@@ -26,10 +28,12 @@ import (
 // routeProtocol marks every FIB entry Vinbero installs as BGP-originated.
 const routeProtocol = netlink.RouteProtocol(unix.RTPROT_BGP)
 
-// RouteMetric is the metric of every route Vinbero installs, and of no route
-// another program should install with RTPROT_BGP. The kernel keeps routes to
-// one prefix with different metrics apart, so replacing or deleting a route
-// with this metric leaves the others in place.
+// RouteMetric is the metric of every route Vinbero installs. No other program
+// may use it in the main table, whatever the protocol of its routes. The
+// kernel keeps routes to one prefix with different metrics apart, so replacing
+// or deleting a route with this metric leaves the others in place. Within one
+// metric it does not: a replace ignores the protocol, and IPv6 joins the
+// routes into one multipath route that a delete removes whole.
 //
 // It is below 1024, the metric an IPv6 route gets when none is given, so a
 // BGP route is used before such a route to the same prefix, and above the
@@ -139,8 +143,10 @@ func (*KernelInjector) Delete(prefix netip.Prefix) error {
 }
 
 func (*KernelInjector) List() ([]Route, error) {
-	nlRoutes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, ownedRoute(nil),
-		netlink.RT_FILTER_PROTOCOL|netlink.RT_FILTER_TABLE)
+	nlRoutes, err := listComplete(func() ([]netlink.Route, error) {
+		return netlink.RouteListFiltered(netlink.FAMILY_ALL, ownedRoute(nil),
+			netlink.RT_FILTER_PROTOCOL|netlink.RT_FILTER_TABLE)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("fib: list routes: %w", err)
 	}
@@ -155,6 +161,22 @@ func (*KernelInjector) List() ([]Route, error) {
 		}
 	}
 	return out, nil
+}
+
+// listAttempts bounds how often listComplete reads the routes.
+const listAttempts = 5
+
+// listComplete reads the routes again while the kernel interrupts the dump,
+// which it does when another program changes the table meanwhile.
+func listComplete(list func() ([]netlink.Route, error)) ([]netlink.Route, error) {
+	var routes []netlink.Route
+	var err error
+	for range listAttempts {
+		if routes, err = list(); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
+	return routes, err
 }
 
 // ownedRoute is a route to dst with the attributes that mark it as Vinbero's.
@@ -204,8 +226,8 @@ func toNetlinkRoute(r Route) (*netlink.Route, error) {
 }
 
 func fromNetlinkRoute(nl *netlink.Route) (Route, bool) {
-	// A nil Dst is the default route (0.0.0.0/0 or ::/0); Vinbero never
-	// installs one, so skip rather than surfacing it.
+	// Without a Dst there is no prefix to report. The default route has one
+	// (0.0.0.0/0 or ::/0).
 	if nl.Dst == nil {
 		return Route{}, false
 	}
