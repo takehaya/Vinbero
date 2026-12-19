@@ -114,13 +114,13 @@ type RetainedSweep struct {
 // SweepRetained removes the forwarding state the earlier run left that this
 // run has not written again: the VPN triggers of destinations it does not
 // track, then the earlier run's ECMP groups, then the kernel routes of
-// prefixes it has not installed. The
-// triggers go first: a trigger still in place forwards over its group, and
-// over its own fallback segments once the group is gone. A kernel route it
-// cannot remove stays pending removal, for the tracked pass to retry. Call it
-// once the peers have delivered their routes again (their End-of-RIB markers)
-// or the restart time ran out. It runs once; later calls, and calls on an
-// applier without WithGracefulRestart, do nothing.
+// prefixes it has not installed. The triggers go first: a trigger still in
+// place forwards over its group, and over its own fallback segments once the
+// group is gone. A kernel route it cannot remove stays pending removal, for
+// the tracked pass to retry. Call it once the peers have delivered their
+// routes again (their End-of-RIB markers) or the restart time ran out. It runs
+// once; later calls, and calls on an applier without WithGracefulRestart, do
+// nothing.
 func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	a.vpnMu.Lock()
 	r := a.retained

@@ -350,8 +350,9 @@ func (a *Applier) SetTrackedRetry(f func()) {
 }
 
 // flushTrackedFailure hands a recorded failure to the retry, and clears it.
-// The caller holds the lock that guards *failed, if one does. Deliveries of a replay do not ask: the tracked pass after the
-// replay reports what is still failing.
+// The caller holds the lock that guards *failed, if one does. Deliveries of a
+// replay do not ask: the tracked pass after the replay reports what is still
+// failing.
 func (a *Applier) flushTrackedFailure(failed *bool) {
 	if !*failed {
 		return
@@ -363,9 +364,10 @@ func (a *Applier) flushTrackedFailure(failed *bool) {
 	f := a.onTrackedFailure.Load()
 	if f == nil {
 		// Recorded before the second look, so a SetTrackedRetry running
-		// now sees the record or is seen here.
+		// now sees the record or is seen here. Whoever takes the record
+		// asks, so the pass is asked for once.
 		a.missedTrackedFailure.Store(true)
-		if f = a.onTrackedFailure.Load(); f == nil {
+		if f = a.onTrackedFailure.Load(); f == nil || !a.missedTrackedFailure.Swap(false) {
 			return
 		}
 	}

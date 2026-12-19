@@ -50,10 +50,10 @@ const (
 // not read the rib by the whole replay. Retries back off and are bounded: a
 // series that still fails after vpnReplayMaxRetries retries is logged once
 // and dropped, except that the tracked pass is tried again when the cool-down
-// (vpnReplayFailureCooldown) ends. A new request runs at once, ends any backoff wait, and starts
-// a fresh series; a request caused by a failed write does not (see
-// requestTrackedAfterFailure). Requests made while a pass runs are merged
-// into the next one.
+// (vpnReplayFailureCooldown) ends. A new request runs at once, ends any
+// backoff wait, and starts a fresh series; a request caused by a failed write
+// does not (see requestTrackedAfterFailure). Requests made while a pass runs
+// are merged into the next one.
 type vpnReplayer struct {
 	replay func([]bgp.Family) error // runs the tracked pass after the replay
 	// tracked runs the tracked pass alone; nil turns tracked-only retries
@@ -86,6 +86,7 @@ type vpnReplayer struct {
 	// cooldownEnd runs the tracked pass when the cool-down ends; nil when
 	// no tracked state waits for that.
 	cooldownEnd *time.Timer
+	stopped     bool // see stop
 }
 
 func newVPNReplayer(replay func([]bgp.Family) error, tracked func() error, logger *zap.Logger) *vpnReplayer {
@@ -114,6 +115,9 @@ func (r *vpnReplayer) request(families []bgp.Family) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.stopped {
+		return
+	}
 	for _, fam := range families {
 		r.dirty[fam] = struct{}{}
 	}
@@ -134,6 +138,13 @@ func (r *vpnReplayer) requestTrackedAfterFailure() {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.requestTrackedLocked()
+}
+
+func (r *vpnReplayer) requestTrackedLocked() {
+	if r.stopped {
+		return
+	}
 	if r.running {
 		r.retryTracked = true
 		return
@@ -156,22 +167,40 @@ func (r *vpnReplayer) resumeAfterCooldownLocked() {
 	var t *time.Timer
 	t = time.AfterFunc(r.cooldown-r.now().Sub(r.gaveUpAt), func() {
 		r.mu.Lock()
-		due := r.cooldownEnd == t
-		if due {
+		defer r.mu.Unlock()
+		if r.cooldownEnd == t {
 			r.cooldownEnd = nil
-		}
-		r.mu.Unlock()
-		if due {
-			r.requestTrackedAfterFailure()
+			r.requestTrackedLocked()
 		}
 	})
 	r.cooldownEnd = t
 }
 
+// cancelCooldownEndLocked drops what resumeAfterCooldownLocked arranged.
+func (r *vpnReplayer) cancelCooldownEndLocked() {
+	if r.cooldownEnd != nil {
+		r.cooldownEnd.Stop()
+		r.cooldownEnd = nil
+	}
+}
+
+// stop ends the retries, for the daemon's shutdown: no pass starts after it,
+// and later requests do nothing. It does not wait for a pass already running.
+func (r *vpnReplayer) stop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = true
+	r.cancelCooldownEndLocked()
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
 // startLocked starts a fresh series, which also does what waited for the end
-// of a cool-down (every pass includes the tracked one): what was waiting for a retry runs now
-// with the new request, the delay and the attempt count restart, and a
-// worker waiting out a backoff is woken.
+// of a cool-down (every pass includes the tracked one): what was waiting for a
+// retry runs now with the new request, the delay and the attempt count
+// restart, and a worker waiting out a backoff is woken.
 func (r *vpnReplayer) startLocked() {
 	for fam := range r.retry {
 		r.dirty[fam] = struct{}{}
@@ -181,10 +210,7 @@ func (r *vpnReplayer) startLocked() {
 	r.retryTracked = false
 	r.attempts = 0
 	r.series++
-	if r.cooldownEnd != nil {
-		r.cooldownEnd.Stop()
-		r.cooldownEnd = nil
-	}
+	r.cancelCooldownEndLocked()
 	if !r.running {
 		r.running = true
 		go r.run()
@@ -217,7 +243,7 @@ func (r *vpnReplayer) recordFailure(
 	if r.attempts > r.maxRetries {
 		r.attempts = 0
 		r.gaveUpAt = r.now()
-		resume := againTracked || r.retryTracked
+		resume := (againTracked || r.retryTracked) && !r.stopped
 		if resume {
 			r.resumeAfterCooldownLocked()
 		}
@@ -246,6 +272,11 @@ func (r *vpnReplayer) run() {
 	var series uint64
 	for {
 		r.mu.Lock()
+		if r.stopped {
+			r.running = false
+			r.mu.Unlock()
+			return
+		}
 		if r.series != series {
 			series, delay = r.series, r.retryMin
 		}

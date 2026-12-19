@@ -345,21 +345,93 @@ func TestVPNReplayerFailureBeforeExitRuns(t *testing.T) {
 }
 
 // Tracked state still failing when a series gives up gets the tracked pass
-// again when the cool-down ends, without any event asking for it.
+// again when the cool-down ends, not before, and without any event asking for
+// it.
 func TestVPNReplayerResumesTrackedAfterCooldown(t *testing.T) {
-	tr := newScriptedTracked()
-	for range vpnReplayMaxRetries + 1 {
-		tr.errs <- &apply.TrackedWriteError{Unicast: 1}
+	const cooldown = 50 * time.Millisecond
+	passes := make(chan time.Time, 16)
+	n := 0
+	tracked := func() error {
+		n++
+		passes <- time.Now()
+		if n <= vpnReplayMaxRetries+1 {
+			return &apply.TrackedWriteError{Unicast: 1}
+		}
+		return nil
 	}
-	r := newRetryTestReplayer(&fakeVPNReplay{seen: make(chan struct{}, 8)}, tr, nil)
-	r.cooldown = 50 * time.Millisecond
+	r := newVPNReplayer((&fakeVPNReplay{}).replay, tracked, nil)
+	r.retryMin, r.retryMax, r.cooldown = time.Millisecond, 2*time.Millisecond, cooldown
 	r.requestTrackedAfterFailure()
+	var at []time.Time
 	for range vpnReplayMaxRetries + 2 { // the series, then the pass after the cool-down
-		waitTracked(t, tr)
+		select {
+		case p := <-passes:
+			at = append(at, p)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("tracked passes = %d, want %d", len(at), vpnReplayMaxRetries+2)
+		}
+	}
+	if wait := at[len(at)-1].Sub(at[len(at)-2]); wait < cooldown {
+		t.Errorf("the pass after the give-up came after %v, want at least the cool-down of %v", wait, cooldown)
 	}
 	waitReplayerIdle(t, r)
-	if n := tr.calls.Load(); n != vpnReplayMaxRetries+2 {
-		t.Errorf("tracked passes = %d, want %d", n, vpnReplayMaxRetries+2)
+	if len(passes) != 0 {
+		t.Errorf("%d more tracked passes after one that succeeded", len(passes))
+	}
+}
+
+// stop ends a backoff and a wait for the cool-down, and nothing runs after it.
+func TestVPNReplayerStop(t *testing.T) {
+	giveUp := func(r *vpnReplayer, tr *scriptedTracked) {
+		for range vpnReplayMaxRetries {
+			waitTracked(t, tr)
+		}
+		waitReplayerIdle(t, r)
+	}
+	for name, tc := range map[string]struct {
+		retry time.Duration
+		reach func(*vpnReplayer, *scriptedTracked)
+	}{
+		"during a backoff":   {time.Hour, func(*vpnReplayer, *scriptedTracked) {}},
+		"during a cool-down": {time.Millisecond, giveUp},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr := newScriptedTracked()
+			for range vpnReplayMaxRetries + 1 {
+				tr.errs <- &apply.TrackedWriteError{Unicast: 1}
+			}
+			f := &fakeVPNReplay{seen: make(chan struct{}, 8)}
+			r := newRetryTestReplayer(f, tr, nil)
+			r.retryMin, r.retryMax, r.cooldown = tc.retry, tc.retry, 50*time.Millisecond
+			r.requestTrackedAfterFailure()
+			waitTracked(t, tr)
+			tc.reach(r, tr)
+			r.stop()
+			waitReplayerIdle(t, r)
+			before := tr.calls.Load()
+			r.requestTrackedAfterFailure()
+			r.request([]bgp.Family{bgp.FamilyVPNv4})
+			time.Sleep(100 * time.Millisecond) // past the cool-down
+			if n := tr.calls.Load() - before; n != 0 || len(f.snapshot()) != 0 {
+				t.Errorf("after stop: %d tracked passes and %d replays, want none", n, len(f.snapshot()))
+			}
+		})
+	}
+}
+
+// Shutdown stops the retries, also when the RPC server never started.
+func TestServerShutdownStopsReplayer(t *testing.T) {
+	tr := newScriptedTracked()
+	r := newRetryTestReplayer(&fakeVPNReplay{}, tr, nil)
+	s := &Server{logger: zap.NewNop()}
+	s.replayer.Store(r)
+	if err := s.Shutdown(t.Context()); err != nil {
+		t.Fatalf("Shutdown = %v", err)
+	}
+	r.requestTrackedAfterFailure()
+	waitReplayerIdle(t, r)
+	if n := tr.calls.Load(); n != 0 {
+		t.Errorf("tracked passes after Shutdown = %d, want none", n)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"go.uber.org/zap"
 
@@ -50,6 +51,11 @@ type Server struct {
 	logger       *zap.Logger
 	mux          *http.ServeMux
 	server       *http.Server
+
+	// replayer runs vpnReplay and the retries. Setup sets it, on its own
+	// goroutine under StartAsync, and Shutdown stops it.
+	replayer atomic.Pointer[vpnReplayer]
+
 	// Prober status surface (nil when the prober is disabled) and its
 	// config echo for the status RPC.
 	proberSrc        ProberStatusSource
@@ -218,6 +224,7 @@ func (s *Server) Setup() {
 			tracked = s.tracked.ReconcileTracked
 		}
 		replayer := newVPNReplayer(s.vpnReplay, tracked, s.logger)
+		s.replayer.Store(replayer)
 		requestReplay = replayer.request
 		if r, ok := s.tracked.(trackedRetrySetter); ok {
 			r.SetTrackedRetry(replayer.requestTrackedAfterFailure)
@@ -439,8 +446,12 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 	return &http.Server{Addr: addr, Handler: h, Protocols: protocols}
 }
 
-// Shutdown gracefully shuts down the server
+// Shutdown gracefully shuts down the server, and ends the retries of failed
+// writes.
 func (s *Server) Shutdown(ctx context.Context) error {
+	if r := s.replayer.Load(); r != nil {
+		r.stop()
+	}
 	if s.server == nil {
 		return nil
 	}
