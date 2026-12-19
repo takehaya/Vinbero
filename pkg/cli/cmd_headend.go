@@ -74,7 +74,7 @@ func headendV4Command() *cli.Command {
 				Name:  "flush",
 				Usage: "Delete the Headend v4 entries the API wrote in one VRF (default: the global VRF), or with --all-vrfs in every VRF (requires --yes)",
 				Flags: []cli.Flag{
-					&cli.BoolFlag{Name: "yes", Required: true, Usage: "Confirm the destructive operation"},
+					confirmFlag(),
 					headendVRFFlag(),
 					headendAllVRFsFlag(),
 				},
@@ -185,7 +185,7 @@ func headendV6Command() *cli.Command {
 				Name:  "flush",
 				Usage: "Delete the Headend v6 entries the API wrote in one VRF (default: the global VRF), or with --all-vrfs in every VRF (requires --yes)",
 				Flags: []cli.Flag{
-					&cli.BoolFlag{Name: "yes", Required: true, Usage: "Confirm the destructive operation"},
+					confirmFlag(),
 					headendVRFFlag(),
 					headendAllVRFsFlag(),
 				},
@@ -310,7 +310,7 @@ func headendL2Command() *cli.Command {
 				Name:  "flush",
 				Usage: "Delete every Headend L2 entry (requires --yes)",
 				Flags: []cli.Flag{
-					&cli.BoolFlag{Name: "yes", Required: true, Usage: "Confirm the destructive operation"},
+					confirmFlag(),
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
