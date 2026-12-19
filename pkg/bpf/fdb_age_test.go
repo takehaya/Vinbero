@@ -44,7 +44,7 @@ func fdbAgeKey(n byte) FdbKey {
 func TestAgeFdbEntries(t *testing.T) {
 	h := newXDPTestHelper(t)
 	m, fdb, owners := fdbAgeMaps(t, h, false, false)
-	now := currentKtimeNs()
+	now := CurrentKtimeNs()
 	old := now - uint64(10*time.Second)
 	entries := map[byte]FdbEntry{
 		1:  {LastSeen: old},                            // aged: deleted
@@ -79,7 +79,7 @@ func TestAgeFdbEntries(t *testing.T) {
 		case 9:
 			_ = fdb.Delete(&k)
 		case 10:
-			e := FdbEntry{LastSeen: currentKtimeNs()}
+			e := FdbEntry{LastSeen: CurrentKtimeNs()}
 			_ = fdb.Put(&k, &e)
 		case 11:
 			e := FdbEntry{LastSeen: old, IsStatic: 1}
@@ -132,7 +132,7 @@ func TestAgeFdbEntries(t *testing.T) {
 // far with it; a failed scan returns no entries.
 func TestAgeFdbEntriesErrors(t *testing.T) {
 	h := newXDPTestHelper(t)
-	old := currentKtimeNs() - uint64(10*time.Second)
+	old := CurrentKtimeNs() - uint64(10*time.Second)
 
 	m, fdb, owners := fdbAgeMaps(t, h, false, true)
 	k := fdbAgeKey(1)

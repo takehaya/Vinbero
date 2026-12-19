@@ -85,7 +85,7 @@ func (s *Server) sourceLocatorHooks(add func(*locator.Locator) error, del func(s
 		}
 		if loc.Name == source {
 			if err := s.tracked.ReconcileTracked(); err != nil {
-				s.logger.Warn("writing routes after the source locator was registered failed; retrying",
+				s.logger.Warn("tracked writes still failing after the source locator was registered; retrying",
 					zap.String("locator", loc.Name), zap.Error(err))
 			}
 			requestReplay([]bgp.Family{bgp.FamilyEVPN})

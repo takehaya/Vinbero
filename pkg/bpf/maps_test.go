@@ -803,7 +803,7 @@ func TestFdbAging(t *testing.T) {
 	freshMAC := net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x03}
 	freshEntry := &FdbEntry{
 		Oif:      3,
-		LastSeen: currentKtimeNs(),
+		LastSeen: CurrentKtimeNs(),
 	}
 	if err := h.mapOps.CreateFdb(bdID, freshMAC, freshEntry); err != nil {
 		t.Fatalf("create fresh: %v", err)

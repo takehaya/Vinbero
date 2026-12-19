@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"math"
 
@@ -20,4 +21,23 @@ func uint32Flag(c *cli.Context, name string) (uint32, error) {
 		return 0, fmt.Errorf("--%s %d out of range (max %d)", name, v, uint32(math.MaxUint32))
 	}
 	return uint32(v), nil
+}
+
+// confirmFlag is the --yes flag of a destructive command.
+//
+// Required only checks that the flag is present, so --yes=false would pass it
+// and run the command. The flag's action refuses any value but true, and runs
+// before the command's own action, so no request is sent.
+func confirmFlag() cli.Flag {
+	return &cli.BoolFlag{
+		Name:     "yes",
+		Required: true,
+		Usage:    "Confirm the destructive operation",
+		Action: func(_ *cli.Context, confirmed bool) error {
+			if !confirmed {
+				return errors.New("not confirmed: --yes is false, nothing was deleted")
+			}
+			return nil
+		},
+	}
 }

@@ -83,7 +83,7 @@ func bdPeerCommand() *cli.Command {
 				Name:  "flush",
 				Usage: "Delete BD peers (requires --yes)",
 				Flags: []cli.Flag{
-					&cli.BoolFlag{Name: "yes", Required: true, Usage: "Confirm the destructive operation"},
+					confirmFlag(),
 					&cli.UintFlag{Name: "bd-id", Usage: "Only flush this BD (default: all BDs)"},
 				},
 				Action: func(c *cli.Context) error {
