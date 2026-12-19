@@ -46,6 +46,20 @@ func TestHeadendV6Commands(t *testing.T) {
 		{name: "delete", rpc: del,
 			args: []string{"headend-v6", "delete", "--trigger-prefix", "2001:db8::/32", "--vrf", "tenant-a"},
 			want: &v1.Headendv6DeleteRequest{TriggerPrefixes: []string{"2001:db8::/32"}, VrfName: "tenant-a"}},
+		// A numeric mode is a plugin slot and goes to the daemon as given.
+		{name: "create with a plugin slot as the mode", rpc: create,
+			args: []string{"headend-v6", "create", "--trigger-prefix", "2001:db8::/32", "--src-addr", "fc00::1", "--segments", "fc00::a", "--mode", "16"},
+			want: &v1.Headendv6CreateRequest{Headendv6S: []*v1.Headendv6{{
+				Mode:          16,
+				TriggerPrefix: "2001:db8::/32",
+				SrcAddr:       "fc00::1",
+				Segments:      []string{"fc00::a"},
+			}}}},
+		// Without --vrf or --all-vrfs, flush and list stay in the global VRF.
+		{name: "flush the global VRF", rpc: flush, args: []string{"headend-v6", "flush", "--yes"},
+			want: &v1.Headendv6FlushRequest{}},
+		{name: "list the global VRF", rpc: list, args: []string{"headend-v6", "list"},
+			want: &v1.Headendv6ListRequest{}},
 		{name: "flush every VRF", rpc: flush, args: []string{"headend-v6", "flush", "--yes", "--all-vrfs"},
 			want: &v1.Headendv6FlushRequest{AllVrfs: true}},
 		{name: "flush one VRF", rpc: flush, args: []string{"headend-v6", "flush", "--yes", "--vrf", "tenant-a"},

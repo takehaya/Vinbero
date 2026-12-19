@@ -81,7 +81,7 @@ func TestVrfBgpBindAndUpdateRequireOnlyVRF(t *testing.T) {
 			var required []string
 			for _, f := range cmd.Flags {
 				if rf, ok := f.(cli.RequiredFlag); ok && rf.IsRequired() {
-					required = append(required, f.Names()...)
+					required = append(required, f.Names()[0])
 				}
 			}
 			if !slices.Equal(required, []string{"vrf"}) {

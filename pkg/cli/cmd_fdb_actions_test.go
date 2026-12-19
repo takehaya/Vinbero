@@ -108,10 +108,10 @@ func TestFdbListShowsAgeOfLearnedEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AGE %q is not a duration: %v", rows[0]["AGE"], err)
 	}
-	// The clock is read again inside formatAge; the two reads are
-	// microseconds apart, so the value is elapsed plus that gap.
-	if age < elapsed || age >= elapsed+time.Second {
-		t.Errorf("AGE = %v, want about %v", age, elapsed)
+	// The clock is read again inside formatAge, so the value is elapsed plus
+	// at most what the command took.
+	if limit := elapsed + time.Duration(monotonicNowNs()-now); age < elapsed || age > limit {
+		t.Errorf("AGE = %v, want between %v and %v", age, elapsed, limit)
 	}
 }
 
@@ -131,7 +131,7 @@ func TestFormatAge(t *testing.T) {
 		{name: "just seen", ago: 0, want: "0s"},
 		{name: "seconds", ago: 5 * time.Second, want: "5s"},
 		// The minute-and-seconds form starts at 60s, not 59s.
-		{name: "59 seconds", ago: 59 * time.Second, want: "59s"},
+		{name: "just under a minute", ago: time.Minute - 100*time.Millisecond, want: "59s"},
 		{name: "one minute", ago: 60 * time.Second, want: "1m0s"},
 		{name: "minutes", ago: 90 * time.Second, want: "1m30s"},
 	} {
@@ -139,9 +139,7 @@ func TestFormatAge(t *testing.T) {
 			if now < uint64(tc.ago)+uint64(time.Second) {
 				t.Skipf("CLOCK_MONOTONIC is %v since boot, too short to place a timestamp %v ago", time.Duration(now), tc.ago)
 			}
-			// The clock is read again microseconds later, so the value is
-			// tc.ago plus that gap and lands in the same truncated bucket.
-			if got := formatAge(now - uint64(tc.ago)); got != tc.want {
+			if got := formatAgeAgo(tc.ago); got != tc.want {
 				t.Errorf("formatAge(%v ago) = %q, want %q", tc.ago, got, tc.want)
 			}
 		})
@@ -158,7 +156,7 @@ func TestFormatAge(t *testing.T) {
 // long, as a CI runner, runs this test again in a time namespace whose
 // CLOCK_MONOTONIC is ahead, which takes root.
 func TestFormatAgeHours(t *testing.T) {
-	const uptime = 3 * time.Hour
+	const uptime = 2*time.Hour + 31*time.Minute
 	if monotonicNowNs() < uint64(uptime) {
 		runWithUptime(t, uptime)
 		return
@@ -168,15 +166,28 @@ func TestFormatAgeHours(t *testing.T) {
 		ago  time.Duration
 		want string
 	}{
-		{name: "just under an hour", ago: 59*time.Minute + 50*time.Second, want: "59m50s"},
+		{name: "just under an hour", ago: time.Hour - 100*time.Millisecond, want: "59m59s"},
 		{name: "one hour", ago: time.Hour, want: "1h0m"},
 		{name: "hours and minutes", ago: 2*time.Hour + 30*time.Minute, want: "2h30m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := formatAge(monotonicNowNs() - uint64(tc.ago)); got != tc.want {
+			if got := formatAgeAgo(tc.ago); got != tc.want {
 				t.Errorf("formatAge(%v ago) = %q, want %q", tc.ago, got, tc.want)
 			}
 		})
+	}
+}
+
+// formatAgeAgo formats the age of a timestamp taken ago before now. formatAge
+// reads the clock itself; a call that was held up between the two reads is
+// repeated, so the result is for ago plus less than 10ms.
+func formatAgeAgo(ago time.Duration) string {
+	for {
+		now := monotonicNowNs()
+		got := formatAge(now - uint64(ago))
+		if monotonicNowNs()-now < uint64(10*time.Millisecond) {
+			return got
+		}
 	}
 }
 
@@ -215,8 +226,8 @@ func monotonicNowNs() uint64 {
 	return uint64(ts.Sec)*1e9 + uint64(ts.Nsec)
 }
 
-// A failing RPC fails the command; none of these mutations may report
-// success when the server refused or was unreachable.
+// A failing RPC fails the command; none of these commands may report success
+// when the server returned an error.
 func TestFdbCommandsFailWhenTheServerDoes(t *testing.T) {
 	rpcs := []fakeRPC{
 		&rpc[v1.FdbCreateRequest, v1.FdbCreateResponse]{procedure: vinberov1connect.FdbServiceFdbCreateProcedure, err: errFakeFdbRPC},

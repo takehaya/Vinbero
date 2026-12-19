@@ -24,6 +24,7 @@ func TestSetVersion(t *testing.T) {
 // or a failed type assertion.
 func TestClientsFromContextWithoutBeforeHookPanics(t *testing.T) {
 	app := cli.NewApp()
+	app.Setup() // as Run does, so the metadata map exists but has no clients
 	ctx := cli.NewContext(app, nil, nil)
 	defer func() {
 		r := recover()

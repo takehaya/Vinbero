@@ -230,31 +230,44 @@ func TestFormatProxyInnerType(t *testing.T) {
 // names, so it must list every name except UNSPECIFIED, and nothing else. The
 // listed names are compared as a set: some are a prefix of others (H_ENCAPS,
 // H_ENCAPS_L2), so a substring search would not notice a missing one. The
-// names are collected by walking a map, whose iteration order rotates from
-// call to call; repeating the call exercises every starting point, so stopping
-// at the first skipped element instead of continuing past it cannot hide.
+// names are collected by walking a map in an order that changes from call to
+// call; the call is repeated so that stopping at the skipped element, instead
+// of continuing past it, does not pass because that element came last.
 func TestResolveProtoEnumErrorListsEveryValidName(t *testing.T) {
-	var want []string
-	for name := range v1.Srv6HeadendBehavior_value {
-		if short := strings.TrimPrefix(name, "SRV6_HEADEND_BEHAVIOR_"); short != "UNSPECIFIED" {
-			want = append(want, short)
-		}
-	}
-	slices.Sort(want)
-	for i := range 64 {
-		_, err := resolveMode("no-such-mode")
-		if err == nil {
-			t.Fatal("unknown mode did not return an error")
-		}
-		list, ok := strings.CutPrefix(err.Error(), "unknown value: no-such-mode (valid: ")
-		list, closed := strings.CutSuffix(list, ")")
-		if !ok || !closed {
-			t.Fatalf("call %d: error %q does not name the input and the valid names", i, err)
-		}
-		got := strings.Split(list, ", ")
-		slices.Sort(got)
-		if !slices.Equal(got, want) {
-			t.Fatalf("call %d: error lists\n %v\nwant\n %v", i, got, want)
-		}
+	for _, tc := range []struct {
+		name, prefix string
+		values       map[string]int32
+		resolve      func(string) error
+	}{
+		{"action", "SRV6_LOCAL_ACTION_", v1.Srv6LocalAction_value, func(s string) error { _, err := resolveAction(s); return err }},
+		{"mode", "SRV6_HEADEND_BEHAVIOR_", v1.Srv6HeadendBehavior_value, func(s string) error { _, err := resolveMode(s); return err }},
+		{"flavor", "SRV6_LOCAL_FLAVOR_", v1.Srv6LocalFlavor_value, func(s string) error { _, err := resolveFlavor(s); return err }},
+		{"proxy inner type", "SRV6_PROXY_INNER_TYPE_", v1.Srv6ProxyInnerType_value, func(s string) error { _, err := resolveProxyInnerType(s); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var want []string
+			for name := range tc.values {
+				if short := strings.TrimPrefix(name, tc.prefix); short != "UNSPECIFIED" {
+					want = append(want, short)
+				}
+			}
+			slices.Sort(want)
+			for i := range 64 {
+				err := tc.resolve("no-such-name")
+				if err == nil {
+					t.Fatal("an unknown name did not return an error")
+				}
+				list, ok := strings.CutPrefix(err.Error(), "unknown value: no-such-name (valid: ")
+				list, closed := strings.CutSuffix(list, ")")
+				if !ok || !closed {
+					t.Fatalf("call %d: error %q does not name the input and the valid names", i, err)
+				}
+				got := strings.Split(list, ", ")
+				slices.Sort(got)
+				if !slices.Equal(got, want) {
+					t.Fatalf("call %d: error lists\n %v\nwant\n %v", i, got, want)
+				}
+			}
+		})
 	}
 }

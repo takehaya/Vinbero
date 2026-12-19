@@ -62,6 +62,7 @@ func TestCplanePluginStatsEmpty(t *testing.T) {
 }
 
 func TestCplanePluginStatsReport(t *testing.T) {
+	since := time.Now().Add(-2 * time.Hour)
 	stats := &rpc[v1.CplanePluginStatsRequest, v1.CplanePluginStatsResponse]{procedure: vinberov1connect.PluginServiceCplanePluginStatsProcedure,
 		resp: &v1.CplanePluginStatsResponse{
 			Plugins: []*v1.CplanePluginStat{
@@ -88,7 +89,6 @@ func TestCplanePluginStatsReport(t *testing.T) {
 					MemoryMaxPages:      9,
 					Families:            []string{"vpnv4"},
 					DeliveryIdle:        true,
-					Since:               timestamppb.New(time.Now().Add(-2 * time.Hour)),
 					Scope:               &v1.CplanePluginScope{Locators: []string{"loc1"}, Vrfs: []string{"va"}, HeadendPrefixes: []string{"10.0.0.0/24"}, HeadendV4Slots: []uint32{16, 17}, HeadendV6Slots: []uint32{18}, EndpointSlots: []uint32{32}, PrefixSidSubSubTlvs: []uint32{2}, LargeCommunityAdmins: []uint32{65000}, OpaqueFamilies: []string{"foo"}},
 					Input:               &v1.CplaneInputPolicy{Version: 1},
 					InputReady:          true,
@@ -99,6 +99,7 @@ func TestCplanePluginStatsReport(t *testing.T) {
 				// the empty list-valued columns read "-" and the family
 				// subscription reads "all".
 				{Name: "p2", Backend: "native", Dead: true, CleanupPending: true},
+				{Name: "p3", Since: timestamppb.New(since)},
 			},
 			Unrestored: []*v1.UnrestoredCplanePlugin{{Name: "dead", EndpointBehaviors: []uint32{0x8002}, Reason: "locator missing"}},
 		}}
@@ -117,7 +118,7 @@ func TestCplanePluginStatsReport(t *testing.T) {
 	checkRows(t, mainTable, []map[string]string{
 		{
 			"NAME": "p1", "BACKEND": "wasm", "IMPLEMENTATION": "impl@3", "CAPABILITIES": "headend,advertise",
-			"BEHAVIORS": "0x8001", "STATE": "running", "DROPPED": "5", "RESTARTS": "2",
+			"BEHAVIORS": "0x8001", "STATE": "running", "SINCE": "-", "DROPPED": "5", "RESTARTS": "2",
 			"QUARANTINED": "1", "SNAPSHOTS": "3", "PENDING": "4", "HEADEND": "10/20", "ADVERTISED": "30/40",
 			"SIDS": "50/60", "MEM_PAGES": "7/8/9", "FAMILIES": "vpnv4", "DELIVERY_IDLE": "true",
 		},
@@ -125,8 +126,9 @@ func TestCplanePluginStatsReport(t *testing.T) {
 			"NAME": "p2", "BACKEND": "native", "IMPLEMENTATION": "-", "CAPABILITIES": "-", "BEHAVIORS": "-",
 			"STATE": "stopped", "SINCE": "-", "MEM_PAGES": "-", "FAMILIES": "all", "DELIVERY_IDLE": "false",
 		},
+		{"NAME": "p3", "STATE": "running"},
 	})
-	checkSince(t, tableRows(t, mainTable)[0]["SINCE"], 2*time.Hour)
+	checkSince(t, tableRows(t, mainTable)[2]["SINCE"], since, 2*time.Hour)
 	wantLines(t, out,
 		"Scopes:",
 		"loc1", "va", "10.0.0.0/24", "16,17", "18", "32", "65000", "foo",
@@ -205,11 +207,11 @@ func TestCplaneRegisterRequest(t *testing.T) {
 	checkRejected(t, register, []rejectCase{
 		{name: "missing module", args: []string{"plugin", "cplane", "register", "--name", "p", "--wasm", wasm + ".missing"}, wantErr: "read module"},
 		{name: "missing config", args: []string{"plugin", "cplane", "register", "--name", "p", "--config", cfg + ".missing"}, wantErr: "read config"},
-		{name: "missing input policy", args: []string{"plugin", "cplane", "register", "--name", "p", "--input-policy", policy + ".missing"}, wantErr: policy + ".missing"},
+		{name: "missing input policy", args: []string{"plugin", "cplane", "register", "--name", "p", "--input-policy", policy + ".missing"}, wantErr: policy + ".missing: no such file"},
 		{name: "unparsable input policy", args: []string{"plugin", "cplane", "register", "--name", "p", "--input-policy", writeTemp(t, "bad.json", "{")}, wantErr: "input policy"},
 		{name: "tick past 32 bits", args: []string{"plugin", "cplane", "register", "--name", "p", "--tick-ms", "4294967296"}, wantErr: "--tick-ms"},
 		// The flag parser itself refuses this one; the error names the flag.
-		{name: "slot wider than the request field", args: []string{"plugin", "cplane", "register", "--name", "p", "--endpoint-slot", "4294967328"}, wantErr: `"4294967328" for flag -endpoint-slot:`},
+		{name: "slot wider than the request field", args: []string{"plugin", "cplane", "register", "--name", "p", "--endpoint-slot", "4294967328"}, wantErr: `for flag -endpoint-slot: strconv.ParseUint: parsing "4294967328": value out of range`},
 		{name: "behavior outside 16 bits", args: []string{"plugin", "cplane", "register", "--name", "p", "--behavior", "0x10000"}, wantErr: "endpoint behavior"},
 	})
 }
@@ -270,9 +272,10 @@ func TestCplanePluginStateLabel(t *testing.T) {
 		// why a replay has not finished, and a pending cleanup outranks both.
 		{"input fault while replaying", &v1.CplanePluginStat{Input: input, InputFault: "unknown locator"}, "input-incomplete"},
 		{"cleanup pending with an input fault", &v1.CplanePluginStat{Input: input, InputFault: "unknown locator", CleanupPending: true}, "cleanup-pending"},
+		{"dead", &v1.CplanePluginStat{Dead: true}, "stopped"},
 		// A dead plugin is reported as stopped whatever else is pending:
 		// its state stays installed but nothing feeds it any more.
-		{"dead", &v1.CplanePluginStat{Dead: true, InputFault: "boom", CleanupPending: true}, "stopped"},
+		{"dead with everything pending", &v1.CplanePluginStat{Dead: true, InputFault: "boom", CleanupPending: true}, "stopped"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := cplanePluginStateLabel(tc.stat); got != tc.want {
@@ -329,18 +332,21 @@ func TestFormatSince(t *testing.T) {
 		{"hours", 2*time.Hour + 30*time.Minute, 2*time.Hour + 30*time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkSince(t, formatSince(time.Now().Add(-tc.ago), true), tc.want)
+			since := time.Now().Add(-tc.ago)
+			checkSince(t, formatSince(since, true), since, tc.want)
 		})
 	}
 }
 
-// checkSince checks a rendered uptime: whole seconds, and want plus at most the
-// time the test itself may have taken since it picked the timestamp.
-func checkSince(t *testing.T, got string, want time.Duration) {
+// checkSince checks an uptime just rendered for since: whole seconds, no less
+// than want, what it was when the test picked since, and no more than the
+// nearest second by now.
+func checkSince(t *testing.T, got string, since time.Time, want time.Duration) {
 	t.Helper()
+	limit := time.Since(since).Round(time.Second)
 	age, err := time.ParseDuration(got)
-	if err != nil || age%time.Second != 0 || age < want || age > want+10*time.Second {
-		t.Errorf("uptime = %q (err %v), want %v in whole seconds", got, err, want)
+	if err != nil || age%time.Second != 0 || age < want || age > limit {
+		t.Errorf("uptime = %q (err %v), want whole seconds between %v and %v", got, err, want, limit)
 	}
 }
 
@@ -409,10 +415,11 @@ func TestPrintCplaneScopes(t *testing.T) {
 }
 
 func TestPrintUnrestoredCplanePlugins(t *testing.T) {
+	since := time.Now().Add(-2 * time.Hour)
 	out, err := captureStdout(t, func() error {
 		return printUnrestoredCplanePlugins([]*v1.UnrestoredCplanePlugin{
 			{Name: "dead", EndpointBehaviors: []uint32{0x8002}, Reason: "locator missing",
-				Since: timestamppb.New(time.Now().Add(-2 * time.Hour))},
+				Since: timestamppb.New(since)},
 		})
 	})
 	if err != nil {
@@ -424,7 +431,7 @@ func TestPrintUnrestoredCplanePlugins(t *testing.T) {
 	if len(rows) != 1 || rows[0]["NAME"] != "dead" || rows[0]["BEHAVIORS"] != "0x8002" || rows[0]["REASON"] != "locator missing" {
 		t.Fatalf("unrestored row = %v", rows)
 	}
-	checkSince(t, rows[0]["SINCE"], 2*time.Hour)
+	checkSince(t, rows[0]["SINCE"], since, 2*time.Hour)
 }
 
 // scopeRows returns the rows of the "Scopes:" block of a stats report, or of

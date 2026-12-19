@@ -60,9 +60,9 @@ func TestParseBehaviorFlagsRejectsBadValues(t *testing.T) {
 }
 
 // uint is 64 bits on the platforms this runs on, so a slot number wider
-// than the request field wraps silently. --endpoint-slot 4294967328 would
-// arrive at the daemon as 32, pass its range check, and grant a slot the
-// operator never named.
+// than the request field wraps silently: 4294967328 becomes 32, which would
+// pass the daemon's range check and grant a slot the operator never named. The
+// flag parser refuses such a number first; the conversion does not rely on it.
 func TestSlotFlagsThatDoNotFitAreRefused(t *testing.T) {
 	_, err := uintSliceToUint32("endpoint-slot", []uint{math.MaxUint32 + 1})
 	if err == nil {

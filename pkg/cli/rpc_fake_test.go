@@ -21,6 +21,7 @@ import (
 type fakeRPC interface {
 	route(mux *http.ServeMux)
 	request() proto.Message // last request received, nil before any call
+	callCount() int         // requests received since the last reset
 	reset()
 }
 
@@ -55,6 +56,8 @@ func (r *rpc[Req, Resp]) request() proto.Message {
 	}
 	return any(r.got).(proto.Message)
 }
+
+func (r *rpc[Req, Resp]) callCount() int { return r.calls }
 
 func (r *rpc[Req, Resp]) reset() { r.got, r.calls = nil, 0 }
 
@@ -110,7 +113,7 @@ type requestCase struct {
 
 // checkRequests runs each case against a server that serves rpcs and
 // compares the whole request message, so a dropped, swapped or defaulted
-// field fails the case.
+// field fails the case, and so does a second request to the same RPC.
 func checkRequests(t *testing.T, rpcs []fakeRPC, cases []requestCase) {
 	t.Helper()
 	run := vinberoCLI(t, rpcs...)
@@ -128,6 +131,9 @@ func checkRequests(t *testing.T, rpcs []fakeRPC, cases []requestCase) {
 			}
 			if got := target.request(); got == nil || !proto.Equal(got, tc.want) {
 				t.Errorf("%v sent\n %v\nwant\n %v", tc.args, got, tc.want)
+			}
+			if n := target.callCount(); n != 1 {
+				t.Errorf("%v sent %d requests, want 1", tc.args, n)
 			}
 		})
 	}
@@ -158,13 +164,18 @@ func checkRejected(t *testing.T, r fakeRPC, cases []rejectCase) {
 }
 
 // checkFails runs each command line and checks that it fails with the error
-// the server returned. An error from anywhere else, such as a flag the
-// command no longer has, means the RPC was never reached and fails the check.
+// the server returned and prints nothing on stdout, where it would report
+// success. An error from anywhere else, such as a flag the command no longer
+// has, means the RPC was never reached and fails the check.
 func checkFails(t *testing.T, run runner, serverErr error, cmds [][]string) {
 	t.Helper()
 	for _, args := range cmds {
-		if _, _, err := run(args...); err == nil || !strings.Contains(err.Error(), serverErr.Error()) {
+		out, _, err := run(args...)
+		if err == nil || !strings.Contains(err.Error(), serverErr.Error()) {
 			t.Errorf("%v: err = %v, want the server's %q", args, err, serverErr)
+		}
+		if out != "" {
+			t.Errorf("%v printed %q after the RPC failed", args, out)
 		}
 	}
 }

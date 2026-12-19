@@ -139,7 +139,7 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 		},
 	}
 	list := &rpc[v1.VrfBgpListRequest, v1.VrfBgpListResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpListProcedure,
-		resp: &v1.VrfBgpListResponse{Bindings: []*v1.VrfBgpBinding{prior}}}
+		resp: &v1.VrfBgpListResponse{Bindings: []*v1.VrfBgpBinding{{VrfName: "tenant-z", Rd: "65100:1"}, prior}}}
 	update := &rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure,
 		resp: &v1.UpdateBindingResponse{Binding: &v1.VrfBgpBinding{VrfName: "tenant-a"}}}
 
@@ -162,6 +162,33 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 		return &v1.UpdateBindingRequest{Binding: binding}
 	}
 
+	clearRTs := func(b *v1.VrfBgpBinding) { b.ImportRts, b.ExportRts, b.Families = nil, nil, nil }
+
+	// One flag at a time, so a flag whose guard looks at another one is seen
+	// both when it is passed and when it is not.
+	var single []requestCase
+	for _, tc := range []struct {
+		flag, value string
+		mutate      func(*v1.VrfBgpBinding)
+	}{
+		{"--rd", "65100:999", func(b *v1.VrfBgpBinding) { b.Rd = "65100:999" }},
+		{"--rd", "", func(b *v1.VrfBgpBinding) { b.Rd = "" }},
+		{"--default-locator", "loc2", func(b *v1.VrfBgpBinding) { b.DefaultLocator = "loc2" }},
+		{"--default-locator", "", func(b *v1.VrfBgpBinding) { b.DefaultLocator = "" }},
+		{"--redistribute", "static", func(b *v1.VrfBgpBinding) { b.Redistribute = []string{"static"} }},
+		{"--redistribute", "", func(b *v1.VrfBgpBinding) { b.Redistribute = nil }},
+		{"--max-prefixes", "7", func(b *v1.VrfBgpBinding) { b.MaxPrefixes = 7 }},
+		{"--max-prefixes", "0", func(b *v1.VrfBgpBinding) { b.MaxPrefixes = 0 }},
+		{"--mup-gtp4-source-prefix", "fc00:2::/96", func(b *v1.VrfBgpBinding) { b.MupGtp4SourcePrefix = "fc00:2::/96" }},
+		{"--mup-gtp4-source-prefix", "", func(b *v1.VrfBgpBinding) { b.MupGtp4SourcePrefix = "" }},
+		{"--endpoint-behavior", "0x8002", func(b *v1.VrfBgpBinding) { b.EndpointBehavior = 0x8002 }},
+		{"--endpoint-behavior", "0", func(b *v1.VrfBgpBinding) { b.EndpointBehavior = 0 }},
+	} {
+		single = append(single, requestCase{name: tc.flag + "=" + tc.value, rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", tc.flag, tc.value}, want: full(tc.mutate)})
+	}
+	checkRequests(t, []fakeRPC{list, update}, single)
+
 	checkRequests(t, []fakeRPC{list, update}, []requestCase{
 		// --endpoint-behavior 0 is an explicit return to the built-in behavior,
 		// not an omitted flag.
@@ -169,28 +196,6 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--rd", "65100:999", "--endpoint-behavior", "0"},
 			want: full(func(b *v1.VrfBgpBinding) {
 				b.Rd = "65100:999"
-				b.EndpointBehavior = 0
-			})},
-		{name: "every scalar replaced", rpc: update,
-			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--rd", "65100:999", "--default-locator", "loc2",
-				"--redistribute", "static", "--max-prefixes", "7", "--mup-gtp4-source-prefix", "fc00:2::/96", "--endpoint-behavior", "0x8002"},
-			want: full(func(b *v1.VrfBgpBinding) {
-				b.Rd = "65100:999"
-				b.DefaultLocator = "loc2"
-				b.Redistribute = []string{"static"}
-				b.MaxPrefixes = 7
-				b.MupGtp4SourcePrefix = "fc00:2::/96"
-				b.EndpointBehavior = 0x8002
-			})},
-		{name: "every scalar cleared", rpc: update,
-			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--rd", "", "--default-locator", "",
-				"--redistribute", "", "--max-prefixes", "0", "--mup-gtp4-source-prefix", "", "--endpoint-behavior", ""},
-			want: full(func(b *v1.VrfBgpBinding) {
-				b.Rd = ""
-				b.DefaultLocator = ""
-				b.Redistribute = nil
-				b.MaxPrefixes = 0
-				b.MupGtp4SourcePrefix = ""
 				b.EndpointBehavior = 0
 			})},
 		// Each legacy list alone also counts as touching the RT group.
@@ -208,22 +213,19 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 				b.ExportRts = []string{"65000:8"}
 				b.Families = nil
 			})},
-		{name: "route targets cleared", rpc: update,
-			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--import-rts", ""},
-			want: full(func(b *v1.VrfBgpBinding) {
-				b.ImportRts = nil
-				b.ExportRts = nil
-				b.Families = nil
-			})},
+		{name: "route targets cleared through the import list", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--import-rts", ""}, want: full(clearRTs)},
+		{name: "route targets cleared through the export list", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--export-rts", ""}, want: full(clearRTs)},
 		// Touching --rt replaces the family map and clears the legacy lists,
 		// which the caller did not pass.
 		{name: "families replaced", rpc: update,
-			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--rt", "vpnv4:65000:999"},
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--rt", "evpn:65000:999"},
 			want: full(func(b *v1.VrfBgpBinding) {
 				b.ImportRts = nil
 				b.ExportRts = nil
 				b.Families = map[string]*v1.VrfBgpFamily{
-					"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
+					"evpn": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
 				}
 			})},
 		// No prior binding: nothing to preserve.
