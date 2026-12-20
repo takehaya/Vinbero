@@ -135,9 +135,16 @@ func TestRefreshBuiltinClaimsDeliversInArrivalOrder(t *testing.T) {
 				src.emit(rib[teid])
 			}
 			// A walk of the RIB, which lists the paths in its own order, is
-			// not an arrival.
-			src.rib = map[bgp.Family][]bgp.RouteEvent{bgp.FamilyMUPIPv4: {rib[256], rib[512]}}
+			// not an arrival: neither a retraction nor a replay.
+			listed := []bgp.RouteEvent{rib[256], rib[512]}
+			if tc.teids[len(tc.teids)-1] == 512 {
+				slices.Reverse(listed)
+			}
+			src.rib = map[bgp.Family][]bgp.RouteEvent{bgp.FamilyMUPIPv4: listed}
 			d.RetractClaimedFromBuiltins()
+			if err := d.ReplayBuiltin("applier", []bgp.Family{bgp.FamilyMUPIPv4}); err != nil {
+				t.Fatal(err)
+			}
 
 			before := got.len()
 			d.SetDelegation("p", nil)
@@ -153,5 +160,65 @@ func TestRefreshBuiltinClaimsDeliversInArrivalOrder(t *testing.T) {
 				t.Fatalf("delivered TEIDs %v, want %v", teids, tc.want)
 			}
 		})
+	}
+}
+
+// The VPN applier keeps every path of a prefix, so a newer VPN path it already
+// has is not sent again after an older one it now gets.
+func TestRefreshBuiltinClaimsDoesNotRepeatVPNPaths(t *testing.T) {
+	src := &fakeSource{}
+	d := claimedDemux(t, src)
+	var got collector
+	if _, err := d.RegisterBuiltin("applier", nil, got.handle); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x8001))
+	src.emit(vpnEvent("65000:1", "10.0.1.0/24", 0))
+	before := got.len()
+	d.claims.Release("acl-prefix")
+	d.RefreshBuiltinClaims()
+	if got.len() != before+1 || got.got[before].VPN.Prefix != "10.0.0.0/24" {
+		t.Fatalf("refresh delivered %+v, want only the released path", got.got[before:])
+	}
+}
+
+// The withdrawal of a claimed path releases the other paths of its NLRI. They
+// are delivered in arrival order as well.
+func TestWithdrawOfAClaimedPathDeliversItsSiblingsInArrivalOrder(t *testing.T) {
+	path := func(peer string) bgp.RouteEvent {
+		ev := peerEvent(bgp.FamilyIPv6Unicast, peer)
+		ev.Unicast = &bgp.UnicastRoute{Prefix: "2001:db8:1::/48", NextHop: peer}
+		return ev
+	}
+	src := &fakeSource{}
+	d := New(src, src, nil)
+	claimed := path("2001:db8::1")
+	d.SetDelegation("p", func(ev bgp.RouteEvent) bool { return !ev.IsWithdraw && ev.Source == claimed.Source })
+	var got collector
+	if _, err := d.RegisterBuiltin("applier", nil, got.handle); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+	src.emit(claimed)
+	src.emit(path("2001:db8::9"))
+	src.emit(path("2001:db8::5"))
+	before := got.len()
+	claimed.IsWithdraw = true
+	src.emit(claimed)
+	var hops []string
+	for _, ev := range got.got[before:] {
+		if !ev.IsWithdraw {
+			hops = append(hops, ev.Unicast.NextHop)
+		}
+	}
+	if want := []string{"2001:db8::9", "2001:db8::5"}; !slices.Equal(hops, want) {
+		t.Fatalf("delivered next hops %v, want %v", hops, want)
 	}
 }

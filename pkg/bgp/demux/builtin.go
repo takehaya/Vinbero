@@ -87,6 +87,11 @@ func (v *builtinView) handleLocked(ev bgp.RouteEvent, claimedWithdraw bool) {
 	v.dispatchLocked(v.state.handle(ev, claimedWithdraw, v.claimed))
 }
 
+// replayLocked delivers a path a walk of the RIB found.
+func (v *builtinView) replayLocked(ev bgp.RouteEvent) {
+	v.dispatchLocked(v.state.replay(ev, false, v.claimed))
+}
+
 func (v *builtinView) dispatchLocked(actions []bgp.RouteEvent) {
 	for _, ev := range actions {
 		v.handler(ev)

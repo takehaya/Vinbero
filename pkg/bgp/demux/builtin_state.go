@@ -14,7 +14,9 @@ type routePath struct {
 
 type builtinGroup struct {
 	routes map[routePath]bgp.RouteEvent
-	// arrived orders the routes by their last advertisement.
+	// arrived orders the routes by their last live advertisement. A walk of the
+	// RIB lists the paths in no particular order, so it adds only the paths
+	// not known yet.
 	arrived   map[routePath]uint64
 	delivered map[routePath]bgp.RouteEvent
 }
@@ -198,7 +200,26 @@ func (g *builtinGroup) deliverPlanned(plan map[routePath]builtinDelivery, advert
 	return actions
 }
 
+// arrive makes path the last of all that arrived.
+func (s *builtinDeliveryState) arrive(g *builtinGroup, path routePath) {
+	s.clock++
+	g.arrived[path] = s.clock
+}
+
+// handle takes a live event.
 func (s *builtinDeliveryState) handle(ev bgp.RouteEvent, claimedWithdraw bool, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
+	if g := s.groups[s.key(ev)]; g != nil {
+		path := routePath{nlriKey(ev), ev.Source}
+		if _, known := g.routes[path]; known {
+			s.arrive(g, path)
+		}
+	}
+	return s.replay(ev, claimedWithdraw, isClaimed)
+}
+
+// replay takes an event as handle does, without counting the advertisement of a
+// known path as an arrival. A walk of the RIB uses it.
+func (s *builtinDeliveryState) replay(ev bgp.RouteEvent, claimedWithdraw bool, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
 	if ev.Source.IsLocal() {
 		return nil
 	}
@@ -229,10 +250,8 @@ func (s *builtinDeliveryState) update(ev bgp.RouteEvent, retract bool, key strin
 		delete(g.arrived, path)
 	} else {
 		g.routes[path] = ev
-		if !retract || !known {
-			// A RIB walk that finds a known path again is not an arrival.
-			s.clock++
-			g.arrived[path] = s.clock
+		if !known {
+			s.arrive(g, path)
 		}
 	}
 	plan, whole := s.plan(g, isClaimed)
