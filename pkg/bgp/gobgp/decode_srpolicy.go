@@ -2,6 +2,7 @@ package gobgp
 
 import (
 	"net/netip"
+	"slices"
 
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
@@ -18,8 +19,9 @@ import (
 // Returns nil when the path is not a well-formed IPv6 SR Policy. On a
 // withdrawal the path carries the NLRI but no attributes, so the
 // returned candidate has the default preference and an empty segment
-// list -- the applier keys the removal off {Color, Endpoint,
-// Distinguisher} and ignores the rest.
+// list; one gobgp makes when a session is lost can keep the attributes of
+// the path. The applier keys the removal off {Color, Endpoint,
+// Distinguisher} and the event's Source, and ignores the rest.
 func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 	nlri, ok := p.Nlri.(*gobgppkt.SRPolicyNLRI)
 	if !ok {
@@ -39,6 +41,7 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 	preference, lists := decodeSRPolicyTunnel(p.Attrs)
 	cand := bgp.CandidatePath{
 		Origin:        bgp.OriginBGP,
+		Originator:    srPolicyOriginator(p),
 		Distinguisher: nlri.Distinguisher,
 		Preference:    preference,
 		SegmentLists:  lists,
@@ -54,6 +57,74 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 		Endpoint:   endpoint,
 		Candidates: []bgp.CandidatePath{cand},
 	}
+}
+
+// srPolicyOriginator returns the originator BGP gives an SR Policy path (RFC
+// 9830 Section 2.1). Its AS number is the AS that originated the route. Its
+// node address is the IP address of a Route Origin community, else the
+// ORIGINATOR_ID, else the Router ID of the peer the path came from.
+func srPolicyOriginator(p *apiutil.Path) bgp.Originator {
+	var routeOrigin, originatorID netip.Addr
+	for _, a := range p.Attrs {
+		switch attr := a.(type) {
+		case *gobgppkt.PathAttributeExtendedCommunities:
+			routeOrigin = routeOriginAddr(attr.Value)
+		case *gobgppkt.PathAttributeOriginatorId:
+			originatorID = attr.Value
+		}
+	}
+	o := bgp.Originator{ASN: originAS(p), Node: p.PeerID}
+	switch {
+	case routeOrigin.IsValid():
+		o.Node = routeOrigin
+	case originatorID.IsValid():
+		o.Node = originatorID
+	}
+	return o
+}
+
+// routeOriginAddr returns the address a Route Origin community (RFC 4360
+// Section 5) carries, or the zero Addr. The communities of a path have no
+// order, so of several the lowest address is taken.
+func routeOriginAddr(communities []gobgppkt.ExtendedCommunityInterface) netip.Addr {
+	var lowest netip.Addr
+	for _, c := range communities {
+		ip4, ok := c.(*gobgppkt.IPv4AddressSpecificExtended)
+		if !ok || !ip4.IsTransitive || ip4.SubType != gobgppkt.EC_SUBTYPE_ROUTE_ORIGIN {
+			continue
+		}
+		if !lowest.IsValid() || ip4.IPv4.Less(lowest) {
+			lowest = ip4.IPv4
+		}
+	}
+	return lowest
+}
+
+// originAS returns the AS that originated p: the last one of its AS_PATH, or
+// the lowest one of an AS_SET there, which has no order. A path without one was
+// originated in the peer's own AS. Confederation segments name member ASes, not
+// the origin.
+func originAS(p *apiutil.Path) uint32 {
+	origin := p.PeerASN
+	for _, a := range p.Attrs {
+		asPath, ok := a.(*gobgppkt.PathAttributeAsPath)
+		if !ok {
+			continue
+		}
+		for _, segment := range asPath.Value {
+			ases := segment.GetAS()
+			if len(ases) == 0 {
+				continue
+			}
+			switch segment.GetType() {
+			case gobgppkt.BGP_ASPATH_ATTR_TYPE_SEQ:
+				origin = ases[len(ases)-1]
+			case gobgppkt.BGP_ASPATH_ATTR_TYPE_SET:
+				origin = slices.Min(ases)
+			}
+		}
+	}
+	return origin
 }
 
 // decodeSRPolicyTunnel walks the SR Policy tunnel sub-TLVs once and returns
