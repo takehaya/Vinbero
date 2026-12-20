@@ -295,6 +295,76 @@ func TestManager_FacetsListRecordedMembers(t *testing.T) {
 	}
 }
 
+// movingOps is a mechanics layer for both facets whose calls change the
+// record to what after holds, as a port moving between devices does.
+type movingOps struct {
+	*fakeDeviceOps
+	*fakeBridgeOps
+	vrfs, bridges map[string][]string
+}
+
+func (o *movingOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	return cloneMembers(o.vrfs), cloneMembers(o.bridges)
+}
+
+// A port that moves into one device leaves the facet of the one it was in,
+// for every call that can move it, and also when the call could not save its
+// record.
+func TestManager_MovedPortLeavesOldFacet(t *testing.T) {
+	m := NewManager()
+	ops := &movingOps{
+		fakeDeviceOps: &fakeDeviceOps{ifindexes: map[string]uint32{"vrf-a": 42}},
+		fakeBridgeOps: &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}},
+	}
+	check := func(when string, device, bridge []string) {
+		t.Helper()
+		if v, _ := m.Get("vrf-a"); !slices.Equal(v.Device.Members, device) {
+			t.Errorf("%s: device members = %v, want %v", when, v.Device.Members, device)
+		}
+		if v, _ := m.Get("evi-100"); v.Bridge != nil && !slices.Equal(v.Bridge.Members, bridge) {
+			t.Errorf("%s: bridge members = %v, want %v", when, v.Bridge.Members, bridge)
+		}
+	}
+	create := func() error {
+		_, err := m.CreateDevice("vrf-a", Device{TableID: 100}, ops)
+		return err
+	}
+	attach := func() error {
+		_, err := m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100}, ops)
+		return err
+	}
+	set := func(device, bridge []string) {
+		ops.vrfs, ops.bridges = map[string][]string{"vrf-a": device}, map[string][]string{"br100": bridge}
+	}
+
+	set([]string{"eth1", "eth2"}, nil)
+	if err := create(); err != nil {
+		t.Fatal(err)
+	}
+	set([]string{"eth2"}, []string{"eth1"})
+	if err := attach(); err != nil {
+		t.Fatal(err)
+	}
+	check("attach", []string{"eth2"}, []string{"eth1"})
+	set([]string{"eth2", "eth1"}, nil)
+	if err := create(); err != nil {
+		t.Fatal(err)
+	}
+	check("create", []string{"eth2", "eth1"}, nil)
+	set([]string{"eth1"}, []string{"eth2"})
+	if _, err := m.AddBridgeMember("evi-100", "eth2", ops); err != nil {
+		t.Fatal(err)
+	}
+	check("member add", []string{"eth1"}, []string{"eth2"})
+
+	set(nil, []string{"eth2", "eth1"})
+	ops.fakeBridgeOps.createErr = errors.New("persist state: no space left on device")
+	if err := attach(); err == nil {
+		t.Fatal("a failing attach: want an error")
+	}
+	check("unsaved attach", nil, []string{"eth2", "eth1"})
+}
+
 // The unreachable-default opt-out reaches the mechanics layer and stays on
 // the facet; leaving it unset asks for the routes.
 func TestManager_CreateDevice_NoUnreachableDefault(t *testing.T) {

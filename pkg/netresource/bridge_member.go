@@ -66,6 +66,9 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 			e.RuntimeMembers = append(e.RuntimeMembers, member)
 		}
 	}
+	// The port had no master, but a device it was released from behind
+	// Vinbero's back may still record it.
+	m.dropFromOthersLocked(bridge, []memberPort{{name: member, link: port}})
 	// Persist even when nothing changed, so a retry after a failed write
 	// does not report success with the member still missing on disk.
 	g := m.stageLocked()

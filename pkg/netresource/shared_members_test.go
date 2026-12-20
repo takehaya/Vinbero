@@ -1,0 +1,232 @@
+package netresource
+
+import (
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+	"golang.org/x/sys/unix"
+)
+
+// restarted is a manager over the same state file after a start.
+func restarted(t *testing.T, m *ResourceManager) *ResourceManager {
+	t.Helper()
+	m2, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if err := m2.Reconcile(); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	return m2
+}
+
+// wantOnlyIn checks that device is the port's master and that its record is
+// the only one that lists the port.
+func wantOnlyIn(t *testing.T, m *ResourceManager, port, device string) {
+	t.Helper()
+	dev, err := netlink.LinkByName(device)
+	if err != nil {
+		t.Fatalf("LinkByName %s: %v", device, err)
+	}
+	if got := masterOf(t, port); got != dev.Attrs().Index {
+		t.Errorf("%s has master %d, want %s (%d)", port, got, device, dev.Attrs().Index)
+	}
+	vrfs, bridges := m.RecordedMembers()
+	var in []string
+	for _, rec := range []map[string][]string{vrfs, bridges} {
+		for name, members := range rec {
+			if slices.Contains(members, port) {
+				in = append(in, name)
+			}
+		}
+	}
+	if !slices.Equal(in, []string{device}) {
+		t.Errorf("%s is recorded in %v, want only %s", port, in, device)
+	}
+}
+
+// A port named as a member of another managed device moves there for good:
+// its old device's record drops it, so a start does not move it back.
+func TestMovedPortLeavesOldRecord(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	for _, p := range []string{"mp-vb0", "mp-bv0", "mp-bb0", "mp-vv0", "mp-rt0", "mp-stay0"} {
+		addDummy(t, p)
+	}
+	if _, err := m.CreateVrf("vrf-a", 100, []string{"mp-vb0", "mp-vv0", "mp-stay0"}, nil, false); errors.Is(err, unix.EOPNOTSUPP) {
+		t.Skipf("kernel lacks the vrf module: %v", err)
+	} else if err != nil {
+		t.Fatalf("CreateVrf: %v", err)
+	}
+	if _, err := m.CreateBridge("br-a", 100, []string{"mp-bv0", "mp-bb0"}, "evi-a"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if err := m.AddBridgeMember("br-a", "mp-rt0"); err != nil {
+		t.Fatalf("AddBridgeMember: %v", err)
+	}
+
+	// Into devices made by the call, and into one that is there.
+	if _, err := m.CreateBridge("br-b", 200, []string{"mp-vb0", "mp-bb0"}, "evi-b"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if _, err := m.CreateVrf("vrf-b", 200, []string{"mp-vv0", "mp-rt0"}, nil, false); err != nil {
+		t.Fatalf("CreateVrf: %v", err)
+	}
+	if _, err := m.CreateVrf("vrf-b", 200, []string{"mp-bv0"}, nil, false); err != nil {
+		t.Fatalf("CreateVrf: %v", err)
+	}
+
+	for _, at := range []struct {
+		when string
+		m    *ResourceManager
+	}{{"after the move", m}, {"after a start", restarted(t, m)}} {
+		t.Log(at.when)
+		for port, device := range map[string]string{
+			"mp-vb0": "br-b", "mp-bb0": "br-b",
+			"mp-vv0": "vrf-b", "mp-rt0": "vrf-b", "mp-bv0": "vrf-b",
+			"mp-stay0": "vrf-a",
+		} {
+			wantOnlyIn(t, at.m, port, device)
+		}
+	}
+}
+
+// The old record drops the port also when it lists another of its names.
+func TestMovedPortLeavesOldRecordByAltname(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	if err := netlink.LinkAddAltName(addDummy(t, "ma-0"), "ma-alternative-name"); err != nil {
+		t.Skipf("altnames: %v", err)
+	}
+	if _, err := m.CreateBridge("br-a", 100, []string{"ma-alternative-name"}, "evi-a"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if _, err := m.CreateBridge("br-b", 200, []string{"ma-0"}, "evi-b"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if got, _ := m.GetBridgeByName("br-a"); len(got.Members) != 0 {
+		t.Errorf("br-a still records %v", got.Members)
+	}
+	wantOnlyIn(t, m, "ma-0", "br-b")
+}
+
+// A port released behind Vinbero's back and then added to another bridge at
+// runtime leaves the record of its old device too.
+func TestAddedMemberLeavesOldRecord(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	port := addDummy(t, "am-0")
+	if _, err := m.CreateBridge("br-a", 100, []string{"am-0"}, "evi-a"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if _, err := m.CreateBridge("br-b", 200, nil, "evi-b"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if err := netlink.LinkSetNoMaster(port); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AddBridgeMember("br-b", "am-0"); err != nil {
+		t.Fatalf("AddBridgeMember: %v", err)
+	}
+	wantOnlyIn(t, m, "am-0", "br-b")
+	wantOnlyIn(t, restarted(t, m), "am-0", "br-b")
+}
+
+// A create that fails leaves the old record as it was.
+func TestFailedMoveKeepsOldRecord(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	addDummy(t, "fm-0")
+	if _, err := m.CreateBridge("br-a", 100, []string{"fm-0"}, "evi-a"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if _, err := m.CreateBridge("br-b", 200, []string{"fm-0", "lo"}, "evi-b"); err == nil {
+		t.Fatal("lo as a bridge port: want an error")
+	}
+	wantOnlyIn(t, m, "fm-0", "br-a")
+}
+
+// A state file that lists a port in two devices, as one written before the
+// old record was updated does, is settled at the start with a warning. The
+// device that has the port keeps it; when none has it, the last one that
+// declares it does.
+func TestReconcileSettlesSharedMember(t *testing.T) {
+	const none = ""
+	for _, tc := range []struct {
+		name         string
+		master, want string
+		runtime      bool // br-s has the port as a runtime member
+	}{
+		{name: "bridge has it", master: "br-s", want: "br-s"},
+		{name: "bridge has it as a runtime member", master: "br-s", want: "br-s", runtime: true},
+		{name: "VRF has it", master: "vrf-s", want: "vrf-s"},
+		{name: "none has it", master: none, want: "vrf-s"},
+		{name: "an unmanaged device has it", master: "br-op", want: "vrf-s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withTestNetns(t)
+			m := newTestManager(t)
+			port := addDummy(t, "sm-0")
+			if _, err := m.CreateVrf("vrf-s", 100, nil, nil, false); errors.Is(err, unix.EOPNOTSUPP) {
+				t.Skipf("kernel lacks the vrf module: %v", err)
+			} else if err != nil {
+				t.Fatalf("CreateVrf: %v", err)
+			}
+			if _, err := m.CreateBridge("br-s", 100, nil, "evi-s"); err != nil {
+				t.Fatalf("CreateBridge: %v", err)
+			}
+			if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-op"}}); err != nil {
+				t.Fatal(err)
+			}
+			m.state.VRFs[0].Members = []string{"sm-0"}
+			if tc.runtime {
+				m.state.Bridges[0].RuntimeMembers = []string{"sm-0"}
+			} else {
+				m.state.Bridges[0].Members = []string{"sm-0"}
+			}
+			if err := m.persist(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.master != none {
+				master, err := netlink.LinkByName(tc.master)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := netlink.LinkSetMaster(port, master); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			core, logs := observer.New(zap.WarnLevel)
+			m2, err := NewResourceManager(m.statePath, zap.New(core))
+			if err != nil {
+				t.Fatalf("reload: %v", err)
+			}
+			if err := m2.Reconcile(); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			wantOnlyIn(t, m2, "sm-0", tc.want)
+			got := logs.FilterField(zap.String("kept_in", tc.want)).FilterField(zap.String("member", "sm-0"))
+			if got.Len() != 1 {
+				t.Errorf("warnings = %+v, want one that names sm-0 and %s", logs.All(), tc.want)
+			}
+
+			// The settled record is on disk: the next start has no warning.
+			core, logs = observer.New(zap.WarnLevel)
+			if m2, err = NewResourceManager(m.statePath, zap.New(core)); err != nil {
+				t.Fatalf("reload: %v", err)
+			}
+			if err := m2.Reconcile(); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			wantOnlyIn(t, m2, "sm-0", tc.want)
+			if logs.Len() != 0 {
+				t.Errorf("the second start warned: %+v", logs.All())
+			}
+		})
+	}
+}

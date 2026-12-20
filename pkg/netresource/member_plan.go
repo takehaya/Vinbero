@@ -97,6 +97,61 @@ func mergeMembers(recorded []string, plan memberPlan) []string {
 	return out
 }
 
+// names are the names a record may list the port under.
+func (p memberPort) names() []string {
+	return append([]string{p.name}, linkNames(p.link)...)
+}
+
+// linkNames are the link's name and altnames.
+func linkNames(link netlink.Link) []string {
+	return append([]string{link.Attrs().Name}, link.Attrs().AltNames...)
+}
+
+// memberList is one list of member names in a record of the state.
+type memberList struct {
+	device  string // the bridge or VRF the record is of
+	runtime bool   // the bridge's RuntimeMembers
+	names   *[]string
+}
+
+// memberListsLocked returns every member list of the state, in the order
+// Reconcile restores them. The caller holds m.mu and uses them under it.
+func (m *ResourceManager) memberListsLocked() []memberList {
+	var out []memberList
+	for i := range m.state.Bridges {
+		b := &m.state.Bridges[i]
+		out = append(out, memberList{device: b.Name, names: &b.Members},
+			memberList{device: b.Name, runtime: true, names: &b.RuntimeMembers})
+	}
+	for i := range m.state.VRFs {
+		v := &m.state.VRFs[i]
+		out = append(out, memberList{device: v.Name, names: &v.Members})
+	}
+	return out
+}
+
+// dropFromOthersLocked drops the ports device has now from the records of
+// every other bridge and VRF. A port has one master, so a second record of
+// it would move it back at the next start. The caller holds m.mu and stages
+// the change together with device's own record.
+func (m *ResourceManager) dropFromOthersLocked(device string, ports []memberPort) {
+	lists := m.memberListsLocked()
+	for _, p := range ports {
+		names := p.names()
+		for _, l := range lists {
+			if l.device == device {
+				continue
+			}
+			before := len(*l.names)
+			*l.names = slices.DeleteFunc(*l.names, func(n string) bool { return slices.Contains(names, n) })
+			if len(*l.names) != before {
+				m.logger.Info("member port moved to another managed device",
+					zap.String("member", p.name), zap.String("from", l.device), zap.String("to", device))
+			}
+		}
+	}
+}
+
 // RecordedMembers returns the member ports each VRF device and each bridge
 // records, by device name; a bridge's runtime members come last.
 func (m *ResourceManager) RecordedMembers() (vrfs, bridges map[string][]string) {

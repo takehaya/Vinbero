@@ -92,6 +92,8 @@ func NewResourceManager(statePath string, logger *zap.Logger) (*ResourceManager,
 // continuing would persist a stale ifindex that the FDB watcher, the EVPN
 // enable/replay machinery, and the SID-reference delete guards all key on,
 // so they would silently operate on a dead (or kernel-reused) index.
+// A port two records list is settled on one of them first
+// (settleSharedMembersLocked).
 // Called once at startup before any API requests.
 func (m *ResourceManager) Reconcile() error {
 	fix := func(name string, err error) error {
@@ -105,6 +107,7 @@ func (m *ResourceManager) Reconcile() error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		empty = len(m.state.Bridges) == 0 && len(m.state.VRFs) == 0
+		m.settleSharedMembersLocked()
 
 		for i := range m.state.Bridges {
 			b := &m.state.Bridges[i]

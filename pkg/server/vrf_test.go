@@ -217,21 +217,40 @@ type fakeServerBridgeOps struct {
 	deleteErr error
 	memberErr error
 	events    *[]string
+	members   map[string][]string // the record, by bridge
+}
+
+func (f *fakeServerBridgeOps) record(bridge string, members ...string) {
+	if f.members == nil {
+		f.members = map[string][]string{}
+	}
+	for _, mb := range members {
+		if !slices.Contains(f.members[bridge], mb) {
+			f.members[bridge] = append(f.members[bridge], mb)
+		}
+	}
 }
 
 func (f *fakeServerBridgeOps) CreateBridge(name string, bdID uint16, members []string, ownerVRF string) (uint32, error) {
 	*f.events = append(*f.events, "create:"+name)
+	f.record(name, members...)
 	return f.ifindexes[name], nil
 }
 
-// RecordedMembers reports no record, so the facets list the requested members.
-func (f *fakeServerBridgeOps) RecordedMembers() (vrfs, bridges map[string][]string) { return nil, nil }
+func (f *fakeServerBridgeOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	bridges = map[string][]string{}
+	for name, members := range f.members {
+		bridges[name] = slices.Clone(members)
+	}
+	return nil, bridges
+}
 
 func (f *fakeServerBridgeOps) DeleteBridge(name string) error {
 	if f.deleteErr != nil {
 		return f.deleteErr
 	}
 	*f.events = append(*f.events, "delete:"+name)
+	delete(f.members, name)
 	return nil
 }
 
@@ -240,11 +259,13 @@ func (f *fakeServerBridgeOps) AddBridgeMember(bridge, member string) error {
 		return f.memberErr
 	}
 	*f.events = append(*f.events, "member-add:"+bridge+":"+member)
+	f.record(bridge, member)
 	return nil
 }
 
 func (f *fakeServerBridgeOps) RemoveBridgeMember(bridge, member string) error {
 	*f.events = append(*f.events, "member-remove:"+bridge+":"+member)
+	f.members[bridge] = slices.DeleteFunc(f.members[bridge], func(n string) bool { return n == member })
 	return nil
 }
 

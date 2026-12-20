@@ -207,11 +207,14 @@ func (m *ResourceManager) ListVrfs() []ManagedVrf {
 // delete + recreate, same as changing its table; only the members lost to
 // another master leave the record (planRecorded). The unreachable-default
 // setting is recorded as given (CreateVrf refuses one that differs from a
-// tracked VRF's), and added joins the families whose route Vinbero added.
+// tracked VRF's), and added joins the families whose route Vinbero added. The
+// ports leave the records of the other devices in the same change
+// (dropFromOthersLocked).
 func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, plan memberPlan, l3mdevRule *bool, noUnreachableDefault bool, added []string, ifindex uint32) (staged uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer func() { staged = m.stageLocked() }()
+	m.dropFromOthersLocked(name, plan.ports)
 	for i := range m.state.VRFs {
 		if m.state.VRFs[i].Name != name {
 			continue

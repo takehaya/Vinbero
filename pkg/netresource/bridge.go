@@ -164,11 +164,13 @@ func (m *ResourceManager) ListBridges() []ManagedBridge {
 // members would silently weaken what Reconcile recreates after a reboot. Only
 // the members lost to another master leave it (planRecorded). Shrinking a
 // bridge is a detach + re-attach. The caller has already verified bd_id /
-// owner identity against the tracked entry.
+// owner identity against the tracked entry. The ports leave the records of
+// the other devices in the same change (dropFromOthersLocked).
 func (m *ResourceManager) ensureBridgeInState(name string, bdID uint16, plan memberPlan, ifindex uint32, ownerVRF string) (staged uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer func() { staged = m.stageLocked() }()
+	m.dropFromOthersLocked(name, plan.ports)
 	for i := range m.state.Bridges {
 		if m.state.Bridges[i].Name != name {
 			continue
