@@ -272,6 +272,15 @@ WASM の plugin が使っている memory は `vinbero plugin cplane stats` の 
 
 既定の 64 MiB はこの controller の 8,192 session 分の memory に当たります。それだけの session を持つには、input policy の `max_paths` (既定 4096) を session の数に ISD などの経路を足した数以上に、`quotas.max_headend_entries` (既定 4096) を下りの entry と上りの entry の合計以上に上げます (共有される MUP の gate は数えません)。16,384 session では replay の終わりの評価が `call_timeout_ms` の既定 (2 秒) を超えることがあるので、memory と合わせて call timeout も見直します。controller や build の toolchain で値は変わるので、実際の値は harness の `MemoryStats` と `MEM_PAGES` で確かめ、余裕を足して決めます。
 
+### `bgp.peers[]` の timer
+
+| キー | 型 | デフォルト | 説明 |
+|---|---|---|---|
+| `hold_time_sec` | uint32 | `90` | OPEN で申し出る Hold Time。3 から 65535 まで。0 は省略と同じ |
+| `keepalive_sec` | uint32 | `hold_time_sec` の 3 分の 1 | session の Hold Time が `hold_time_sec` のときの KEEPALIVE の間隔。`hold_time_sec` より小さくする。0 は省略と同じ |
+
+Hold Time は、両端が OPEN で申し出た値の小さいほうになります。相手が短い Hold Time を申し出たときは、`keepalive_sec` によらずその 3 分の 1 の間隔で KEEPALIVE を送ります。`hold_time_sec` だけを短くした場合も、省略した `keepalive_sec` はその 3 分の 1 になります。以前の版は省略された `keepalive_sec` を 30 秒とし、範囲を検査しませんでした。そのため、`hold_time_sec: 9` の session は相手に切られ、65535 を超える `hold_time_sec` は OPEN で切り詰められていました。範囲を外れる値と、`hold_time_sec` 以上の `keepalive_sec` は、この版から読み込みで止まります。
+
 ### `bgp.vrf_bindings[]`
 
 VRF と route target の binding を、BGP session が経路を受け取り始める前に作ります。1 つの VRF の binding は 1 つです。vpnv4 と evpn のように複数の family を使う VRF は、1 つの entry の `families` にまとめて書きます。`vrf_name` が空の entry と、同じ `vrf_name` の entry が 2 つある設定は、BGP を有効にしていなくても読み込みで止まります。同じ VRF の 2 つ目の entry は 1 つ目を置き換えてしまい、1 つ目の route target が警告なしに失われるからです。

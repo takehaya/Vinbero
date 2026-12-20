@@ -56,8 +56,8 @@ settings:
 #   peers:
 #     - neighbor: "10.0.0.2"
 #       peer_asn: 65000
-#       hold_time_sec: 90
-#       keepalive_sec: 30
+#       hold_time_sec: 90        # 3..65535
+#       keepalive_sec: 30        # less than hold_time_sec; left out = hold_time_sec / 3
 #       # Only accept the neighbor's connection instead of dialing it. When
 #       # two vinberod peer, set it on exactly one end: if both dial, the two
 #       # connections can cross and keep the first session from coming up.

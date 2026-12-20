@@ -425,10 +425,16 @@ type BGPOpaqueFamilyConfig struct {
 
 // BGPPeerConfig describes one BGP neighbor.
 type BGPPeerConfig struct {
-	Neighbor     string   `yaml:"neighbor,omitempty"`
-	PeerASN      uint32   `yaml:"peer_asn,omitempty"`
-	HoldTimeSec  uint32   `yaml:"hold_time_sec,omitempty" default:"90"`
-	KeepaliveSec uint32   `yaml:"keepalive_sec,omitempty" default:"30"`
+	Neighbor string `yaml:"neighbor,omitempty"`
+	PeerASN  uint32 `yaml:"peer_asn,omitempty"`
+	// HoldTimeSec is the Hold Time this end offers in its OPEN, 3..65535
+	// (RFC 4271 Section 4.2); 0 or left out is 90.
+	HoldTimeSec uint32 `yaml:"hold_time_sec,omitempty" default:"90"`
+	// KeepaliveSec is the KEEPALIVE interval while the session's Hold Time
+	// is HoldTimeSec, and must be less than it; 0 or left out is a third of
+	// HoldTimeSec. When the neighbor offers a shorter Hold Time, gobgp sends
+	// KEEPALIVEs at a third of that one instead.
+	KeepaliveSec uint32   `yaml:"keepalive_sec,omitempty"`
 	Families     []string `yaml:"families,omitempty"` // vpnv4 / vpnv6 / ipv6_unicast / sr_policy_ipv6 / evpn / mup_ipv4
 	// Passive stops this peer from dialing out; it only accepts the
 	// neighbor's inbound connection. Set it on exactly one end of each
@@ -449,6 +455,34 @@ type BGPPeerConfig struct {
 	// prefix by default, which hides the other PEs' paths from ECMP. An
 	// iBGP full mesh does not need it, since every PE sends its own path.
 	AddPathsReceive bool `yaml:"add_paths_receive,omitempty"`
+}
+
+// The range of bgp.peers[].hold_time_sec. An OPEN carries a Hold Time of 0
+// or 3..65535 in 16 bits (RFC 4271 Section 4.2); the config reads 0 as the
+// default of 90, so the range it takes starts at 3.
+const (
+	MinHoldTimeSec = 3
+	MaxHoldTimeSec = 65535
+)
+
+// setTimers checks the Hold Time and fills a KEEPALIVE interval left out
+// with a third of it, the maximum RFC 4271 Section 4.4 calls reasonable. A
+// fixed default would
+// outlast a short Hold Time: the session negotiates this end's Hold Time
+// when it is the shorter one, and a neighbor that hears no KEEPALIVE within
+// it closes the session.
+func (p *BGPPeerConfig) setTimers() error {
+	if p.HoldTimeSec < MinHoldTimeSec || p.HoldTimeSec > MaxHoldTimeSec {
+		return fmt.Errorf("neighbor %s: hold_time_sec %d out of range (%d..%d)", p.Neighbor, p.HoldTimeSec, MinHoldTimeSec, MaxHoldTimeSec)
+	}
+	if p.KeepaliveSec == 0 {
+		p.KeepaliveSec = p.HoldTimeSec / 3
+		return nil
+	}
+	if p.KeepaliveSec >= p.HoldTimeSec {
+		return fmt.Errorf("neighbor %s: keepalive_sec %d must be less than hold_time_sec %d (leave it out for a third of the hold time)", p.Neighbor, p.KeepaliveSec, p.HoldTimeSec)
+	}
+	return nil
 }
 
 // BpfConstants returns the set of read-only constants rewritten into every
@@ -691,6 +725,9 @@ func Load(s string) (*Config, error) {
 	// deliberately (e.g. settings.fdb_aging_seconds: 0 means "disabled").
 	for i := range cfg.BGP.Peers {
 		defaults.SetDefaults(&cfg.BGP.Peers[i])
+		if err := cfg.BGP.Peers[i].setTimers(); err != nil {
+			return nil, fmt.Errorf("bgp.peers[%d]: %w", i, err)
+		}
 	}
 	for i := range cfg.BGP.Locators {
 		defaults.SetDefaults(&cfg.BGP.Locators[i])
