@@ -70,7 +70,7 @@ static __always_inline int endpoint_init(
     ectx->new_sl = ectx->segments_left - 1;
 
     // Verify bounds
-    if (ectx->new_sl > srh->first_segment || ectx->new_sl > 9) {
+    if (!srh_has_segment(srh, ectx->new_sl) || ectx->new_sl > 9) {
         return -2;
     }
 

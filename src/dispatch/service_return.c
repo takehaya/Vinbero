@@ -274,7 +274,7 @@ int tailcall_service_return_am(struct xdp_md *ctx)
         TAILCALL_RETURN(ctx, XDP_DROP);
 
     __u8 sl = srh->segments_left;
-    if (sl > srh->first_segment || sl > 9)
+    if (!srh_has_segment(srh, sl) || sl > 9)
         TAILCALL_RETURN(ctx, XDP_DROP);
 
     void *data_end = (void *)(long)ctx->data_end;

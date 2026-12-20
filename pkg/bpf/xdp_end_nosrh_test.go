@@ -139,44 +139,97 @@ func TestXDPProgEndReplacePSPThenClassicEnd(t *testing.T) {
 	}
 }
 
-// End.B6.Insert can put a second SRH in front of the one a packet carries.
-// When a REPLACE-CSID PSP later pops the outer SRH, the packet it
-// re-dispatches to the next local SID still has an SRH, and that SID must
-// process it as one.
-func TestXDPProgEndReplacePSPExposesAnotherSRH(t *testing.T) {
-	h := newXDPTestHelper(t)
-	h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndReplace, flavorPSP, [16]byte{}, 4)
-	endSID := replDA(0x33334444, 0)
-	h.createSidFunction(endSID.String()+"/128", actionEnd)
-	last := net.ParseIP("fd00:1:200::9")
-
-	segs := []net.IP{mkContainer32(0x33334444, 0, 0, 0)}
+// nestRoutingHeader returns a packet to the REPLACE-CSID SID 0x11112222
+// whose SRH names nextDA as the last segment, with the Routing header rh
+// (its Next Header ICMPv6) between that SRH and the ICMPv6 message: what a
+// PSP pop exposes.
+func nestRoutingHeader(t *testing.T, next uint32, rh []byte) []byte {
+	t.Helper()
+	segs := []net.IP{mkContainer32(next, 0, 0, 0)}
 	outer, err := buildSRv6Packet(net.ParseIP("fd00:1:1::1"), replDA(0x11112222, 1), segs, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The inner SRH: [last, endSID], Segments Left 1, then the ICMPv6.
-	inner := []byte{58, 4, 4, 1, 1, 0, 0, 0}
-	inner = append(inner, last.To16()...)
-	inner = append(inner, endSID.To16()...)
-	srh1 := ethHeaderLen + ipv6HeaderLen
-	srh1End := srh1 + srhBaseLen + len(segs)*ipv6AddrLen
-	pkt := append([]byte{}, outer[:srh1End]...)
-	pkt = append(pkt, inner...)
-	pkt = append(pkt, outer[srh1End:]...)
-	pkt[srh1] = 43 // the outer SRH is followed by the inner one
+	srh := ethHeaderLen + ipv6HeaderLen
+	end := srh + srhBaseLen + len(segs)*ipv6AddrLen
+	pkt := append([]byte{}, outer[:end]...)
+	pkt = append(pkt, rh...)
+	pkt = append(pkt, outer[end:]...)
+	pkt[srh] = 43 // the SRH is followed by rh
 	plen := binary.BigEndian.Uint16(pkt[ethHeaderLen+4:])
-	binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], plen+uint16(len(inner)))
+	binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], plen+uint16(len(rh)))
+	return pkt
+}
 
-	_, out := h.run(pkt)
-	if got := outPktDA(t, out); !got.Equal(last) {
-		t.Fatalf("DA = %v, want %v (End advanced the inner SRH)", got, last)
+// End.B6.Insert can put a second SRH in front of the one a packet carries.
+// When a REPLACE-CSID PSP later pops the outer SRH, the packet it
+// re-dispatches to the next local SID still has an SRH, and that SID must
+// process it as one. A Routing header of another type is not an SRH.
+func TestXDPProgEndReplacePSPExposesRoutingHeader(t *testing.T) {
+	const next = 0x33334444
+	last := net.ParseIP("fd00:1:200::9")
+	nextDA := replDA(next, 0)
+	setup := func(t *testing.T) *xdpTestHelper {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndReplace, flavorPSP, [16]byte{}, 4)
+		return h
 	}
-	if nh := out[ethHeaderLen+6]; nh != 43 {
-		t.Fatalf("next header = %d, want 43 (the inner SRH)", nh)
-	}
-	if sl := out[ethHeaderLen+ipv6HeaderLen+3]; sl != 0 {
-		t.Errorf("inner SRH segments left = %d, want 0", sl)
+	t.Run("SRH", func(t *testing.T) {
+		h := setup(t)
+		h.createSidFunction(nextDA.String()+"/128", actionEnd)
+		// [last, nextDA], Segments Left 1.
+		rh := append([]byte{58, 4, 4, 1, 1, 0, 0, 0}, last.To16()...)
+		rh = append(rh, nextDA.To16()...)
+		ret, out := h.run(nestRoutingHeader(t, next, rh))
+		if ret != XDP_PASS {
+			t.Fatalf("expected XDP_PASS (no route to the last segment on lo), got %d", ret)
+		}
+		if got := outPktDA(t, out); !got.Equal(last) {
+			t.Fatalf("DA = %v, want %v (End advanced the inner SRH)", got, last)
+		}
+		if nh := out[ethHeaderLen+6]; nh != 43 {
+			t.Fatalf("next header = %d, want 43 (the inner SRH)", nh)
+		}
+		if sl := out[ethHeaderLen+ipv6HeaderLen+3]; sl != 0 {
+			t.Errorf("inner SRH segments left = %d, want 0", sl)
+		}
+	})
+	t.Run("type 2 Routing header to another REPLACE SID", func(t *testing.T) {
+		h := setup(t)
+		h.createSidFunctionReplace("fd00:aabb:ccdd:3333:4444::/80", actionEndReplace, 0, [16]byte{}, 4)
+		// RFC 6275: one home address. Read as an SRH it names a segment.
+		rh := append([]byte{58, 2, 2, 1, 0, 0, 0, 0}, net.ParseIP("2001:db8::5555:6666").To16()...)
+		ret, out := h.run(nestRoutingHeader(t, next, rh))
+		if ret != XDP_PASS {
+			t.Fatalf("expected XDP_PASS, got %d", ret)
+		}
+		if got := outPktDA(t, out); !got.Equal(nextDA) {
+			t.Fatalf("DA = %v, want %v (no segment taken from a type 2 header)", got, nextDA)
+		}
+	})
+}
+
+// An SRH whose Last Entry declares more segments than Hdr Ext Len holds is
+// dropped: the missing segments would be read from the payload.
+func TestXDPProgEndRefusesSegmentsPastSRH(t *testing.T) {
+	src, sid, inPayload := net.ParseIP("fd00:1:1::1"), net.ParseIP("fc00:e::1"), net.ParseIP("fd00:1:200::9")
+	for _, c := range []struct {
+		name   string
+		hdrlen uint8
+		want   uint32
+	}{{"list inside the SRH", 2, XDP_PASS}, {"list past the SRH", 0, XDP_DROP}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newXDPTestHelper(t)
+			h.createSidFunction(sid.String()+"/128", actionEnd)
+			pkt, err := buildSRv6Packet(src, sid, []net.IP{inPayload}, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pkt[ethHeaderLen+ipv6HeaderLen+1] = c.hdrlen
+			if ret, _ := h.run(pkt); ret != c.want {
+				t.Fatalf("ret = %d, want %d", ret, c.want)
+			}
+		})
 	}
 }
 

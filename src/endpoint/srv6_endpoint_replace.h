@@ -155,9 +155,10 @@ static __always_inline int replace_maybe_psp(
 // to itself, so re-dispatch it to its own tail-call slot with its own
 // entry/aux context, exactly like uN's shift loop does. The caller
 // applies its own PSP first, so the dispatch shape follows the packet:
-// DISPATCH_LOCALSID while a Routing header follows the IPv6 header (the
-// SRH, or after a pop another SRH that an End.B6.Insert upstream had put
-// behind it), DISPATCH_NOSRH with the packet's nexthdr otherwise.
+// DISPATCH_LOCALSID while an SRH follows the IPv6 header (this one, or
+// after a pop another one that an End.B6.Insert upstream had put behind
+// it), DISPATCH_NOSRH with the packet's nexthdr otherwise, a Routing header
+// of another type included, as at the front door.
 // Pointers are re-derived here because a pop moves the packet.
 //
 // Each same-node C-SID costs one tail call, so a chain longer than the
@@ -186,7 +187,7 @@ static __always_inline int replace_local_redispatch(
         return 0;
     if (sid_entry_is_held(next))
         return -1; // a held SID address: drop
-    int srh_present = ip6h->nexthdr == IPPROTO_ROUTING;
+    int srh_present = ipv6_srh_follows(ip6h, data_end);
     __u8 dispatch = srh_present ? DISPATCH_LOCALSID : DISPATCH_NOSRH;
     __u8 inner = srh_present ? 0 : ip6h->nexthdr;
     if (tailcall_ctx_write_sid(next, l3_offset, dispatch,
