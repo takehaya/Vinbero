@@ -275,6 +275,8 @@ func TestRealTabResolvesTheProgram(t *testing.T) {
 			{"quoted dollar", link("$HOME/b$"), `"$HOME/b$"/` + p, false},
 			{"quoted parentheses", link("$HOME/my tools (dev)"), `"$HOME/my tools (dev)"/` + p, false},
 			{"escapes", link("$HOME/my tools, 道具"), `~/my\ tools,\ 道具/` + p, false},
+			{"dollar before a blank", link("$HOME/US$ tools"), `"$HOME/US$ tools"/` + p, false},
+			{"dollar before an escape", link("$HOME/US$ tools"), `~/US$\ tools/` + p, false},
 			{"variable named like a local of the script", link("alt") + "word=./alt cur=./alt", "$word/../$cur/" + p, false},
 			{"variables named like completion words", link("alt") + "words=./alt cword=./alt prev=./alt", "$words/../$cword/../$prev/" + p, true},
 		} {
