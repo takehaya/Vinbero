@@ -4,10 +4,13 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 )
 
 // This file checks the plugin dataflow analysis against an interpreter: what a
@@ -108,6 +111,17 @@ type flowMachine struct {
 	frames []*flowFrame
 	steps  int
 	wrong  string
+	// trace, when set, records every instruction the outermost function runs.
+	trace *[]flowRecord
+}
+
+// flowRecord is one instruction that a run executed: the registers before it,
+// whether it jumped, and what a call returned.
+type flowRecord struct {
+	pc    int
+	regs  [flowRegisters]flowValue
+	taken bool
+	ret   flowValue
 }
 
 // anyNumber is a number that the program got from somewhere the analysis does
@@ -192,6 +206,11 @@ func (m *flowMachine) run(fn int, args ...flowValue) flowValue {
 			stop()
 		}
 		m.check(pc, &regs)
+		var rec *flowRecord
+		if m.trace != nil && depth == 0 {
+			*m.trace = append(*m.trace, flowRecord{pc: pc, regs: regs})
+			rec = &(*m.trace)[len(*m.trace)-1]
+		}
 		in := &m.flow.ins[pc]
 		switch {
 		case in.OpCode.JumpOp() == asm.Exit:
@@ -203,9 +222,15 @@ func (m *flowMachine) run(fn int, args ...flowValue) flowValue {
 			ret := m.call(pc, &regs)
 			clear(regs[asm.R1:asm.R6])
 			regs[asm.R0] = ret
+			if rec != nil {
+				rec.ret = ret
+			}
 		case in.OpCode.Class().IsJump():
 			if m.taken(in, &regs) {
 				pc = m.layout.target(pc) - 1
+				if rec != nil {
+					rec.taken = true
+				}
 			}
 		default:
 			m.step(pc, &regs)
@@ -587,8 +612,20 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 		skip := asm.JEq.Imm(reg(), 0, "")
 		skip.Offset = 2
 		return asm.Instructions{skip, asm.Mov.Reg(asm.R0, reg()), asm.Return()}
+	case kind == 29 && r.Intn(2) == 0:
+		// A kfunc whose prototype in flowKfuncs returns an integer.
+		return asm.Instructions{kfuncCall("count_it")}
 	}
 	return asm.Instructions{clearSlot(off())}
+}
+
+// flowKfuncs is an ELF that declares the kfunc count_it, which returns an
+// integer, for the random programs to call.
+func flowKfuncs(t *testing.T) *ebpf.CollectionSpec {
+	u64 := &btf.Int{Name: "u64", Size: 8}
+	return &ebpf.CollectionSpec{Types: buildBTFSpec(t, []btf.Type{
+		&btf.Func{Name: "count_it", Type: &btf.FuncProto{Return: u64}, Linkage: btf.ExternFunc},
+	})}
 }
 
 // randomALU is an operation on dst of 32 or 64 bits with a constant or a
@@ -714,10 +751,11 @@ func runRandomly(f *pluginFlow, states []flowState, r *rand.Rand) (wrong string,
 func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 	const programs = 3000
 	refused, steps, precise := 0, 0, 0
+	coll := flowKfuncs(t)
 	for seed := range int64(programs) {
 		r := rand.New(rand.NewSource(seed))
 		ins := randomFlowProgram(r)
-		f, err := analyzePluginFlow(ins, nil)
+		f, err := analyzePluginFlow(ins, coll)
 		if err != nil {
 			// A callback that may be any function may be the running one.
 			if !strings.Contains(err.Error(), "calls itself") {
@@ -752,7 +790,7 @@ func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 			}
 		}
 		// Nor must a second analysis of the same program.
-		again, err := analyzePluginFlow(ins, nil)
+		again, err := analyzePluginFlow(ins, coll)
 		if err != nil {
 			t.Fatalf("seed %d: the second analysis failed: %v", seed, err)
 		}
@@ -820,4 +858,190 @@ func TestPluginFlow_FoldsNumbersAsTheKernel(t *testing.T) {
 			t.Errorf("%v of 0xff gives %d", movsx, st.regs[asm.R1].num)
 		}
 	}
+}
+
+// traceExit is the label of the block that a path program leaves by.
+const traceExit = "trace_exit"
+
+// pathProgram turns the run recorded in trace, of a program of one function,
+// into a program that has that path only: every conditional jump leaves the
+// program on the side the run did not take, and so does a lookup whose result
+// the run did not get. That comparison of the lookup's result with 0 comes a
+// few instructions after the call, so that copies of the result are made
+// before it. at gives the instruction of the path program that each record was
+// turned into, or -1 where the analysis cannot know yet what the run had.
+func pathProgram(ins asm.Instructions, trace []flowRecord, r *rand.Rand) (out asm.Instructions, at []int) {
+	at = make([]int, len(trace))
+	next := ""
+	emit := func(in asm.Instruction) {
+		in = in.WithSymbol(next)
+		next = ""
+		out = append(out, in)
+	}
+	var guard *asm.Instruction
+	delay := 0
+	for k, rec := range trace {
+		at[k] = -1
+		in := ins[rec.pc]
+		op := in.OpCode.JumpOp()
+		if guard != nil && (delay == 0 || in.OpCode.Class().IsJump() || writesR0(in)) {
+			emit(*guard)
+			guard = nil
+		}
+		delay--
+		switch {
+		case op == asm.Ja:
+			continue
+		case in.OpCode.Class().IsJump() && op != asm.Call && op != asm.Exit:
+			// The jump keeps its condition, which the analysis learns from.
+			j := in
+			j.Offset = -1
+			if rec.taken {
+				label := fmt.Sprintf("t%d", k)
+				emit(j.WithReference(label))
+				emit(asm.Ja.Label(traceExit))
+				next = label
+			} else {
+				emit(j.WithReference(traceExit))
+			}
+			continue
+		}
+		if guard == nil {
+			at[k] = len(out)
+		}
+		emit(in)
+		switch {
+		case op == asm.Exit:
+			return append(out, asm.Mov.Imm(asm.R0, 0).WithSymbol(traceExit), asm.Return()), at
+		case op == asm.Call && (in.Constant == int64(asm.FnMapLookupElem) || in.Constant == int64(asm.FnRingbufReserve)):
+			g := asm.JEq.Imm(asm.R0, 0, traceExit)
+			if rec.ret.kind == flowScalar {
+				g = asm.JNE.Imm(asm.R0, 0, traceExit)
+			}
+			guard, delay = &g, r.Intn(4)
+		}
+	}
+	if guard != nil {
+		emit(*guard)
+	}
+	if next != "" {
+		emit(asm.Mov.Imm(asm.R0, 0))
+	}
+	return append(out, asm.Mov.Imm(asm.R0, 0).WithSymbol(traceExit), asm.Return()), at
+}
+
+// writesR0 reports whether in changes R0.
+func writesR0(in asm.Instruction) bool {
+	switch in.OpCode.Class() {
+	case asm.LdClass, asm.LdXClass, asm.ALUClass, asm.ALU64Class:
+		return in.Dst == asm.R0
+	}
+	return false
+}
+
+// exactly reports whether the analysis f of a program with one path has the
+// value v that the run had, and nothing else that matters to the check: a map
+// pointer points into that map only, a stack pointer to that place only, and a
+// number or the context into no map and no place. run is the analysis of the
+// program the run was of, whose map numbers v uses.
+func exactly(f, run *pluginFlow, o origin, v flowValue) bool {
+	if v.kind == flowUninit {
+		return true
+	}
+	if o.unknown() || o.code != 0 {
+		return false
+	}
+	switch v.kind {
+	case flowMap:
+		bit, ok := f.bits[run.names[v.n]]
+		return ok && o.maps == 1<<bit && o.stack == noStack
+	case flowStack:
+		places, known := f.stacks.places(o.stack)
+		return o.maps == 0 && known && len(places) == 1 && places[0] == stackPlace{frame: 0, off: v.off}
+	}
+	return o.maps == 0 && o.stack == noStack
+}
+
+// randomFlowFunction is a random program of one function.
+func randomFlowFunction(r *rand.Rand) asm.Instructions {
+	label := func(i int) string { return fmt.Sprintf("f0_%d", i) }
+	out := randomStart(r, asm.R0, asm.R2, asm.R3, asm.R4, asm.R5, asm.R6, asm.R7, asm.R8, asm.R9)
+	out[0] = out[0].WithSymbol("f0_start")
+	steps := 10 + r.Intn(25)
+	for i := range steps {
+		step := randomFlowStep(r, 0, 1, label, steps)
+		if r.Intn(6) == 0 {
+			// A store through a pointer to one place of the frame, which
+			// replaces what the place held.
+			at := asm.Register(r.Intn(10))
+			step = asm.Instructions{asm.Mov.Reg(at, asm.RFP), asm.Add.Imm(at, int32(-8*(1+r.Intn(3)))),
+				asm.StoreMem(at, 0, asm.Register(r.Intn(10)), asm.DWord)}
+		}
+		step[0] = step[0].WithSymbol(label(i))
+		out = append(out, step...)
+	}
+	return append(out, asm.Mov.Imm(asm.R0, 0), asm.Return())
+}
+
+// On a program with one path the analysis knows what every register holds as
+// well as the run does, until a pointer into the stack is moved by a number it
+// does not know. Where two paths meet it may only add what the other brings;
+// this is what keeps it from refusing a plugin for a pointer that was
+// overwritten, compared with 0, subtracted from another, or stored in part.
+func TestPluginFlow_ExactOnOnePath(t *testing.T) {
+	const programs = 3000
+	coll := flowKfuncs(t)
+	compared := 0
+	for seed := range int64(programs) {
+		r := rand.New(rand.NewSource(seed))
+		ins := randomFlowFunction(r)
+		f, err := analyzePluginFlow(ins, coll)
+		if err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		var trace []flowRecord
+		m := &flowMachine{flow: f, layout: newFlowLayout(ins), states: flowStates(f), r: r, trace: &trace}
+		func() {
+			defer func() {
+				if e := recover(); e != nil {
+					if _, stopped := e.(flowStop); !stopped {
+						panic(e)
+					}
+				}
+			}()
+			// The analysis does not tell the context from a number, and the
+			// kernel makes a pointer minus the context a number; so the run
+			// gets a number for it.
+			m.run(0, m.anyNumber())
+		}()
+		if m.wrong != "" {
+			t.Fatalf("seed %d: %s", seed, m.wrong)
+		}
+		path, at := pathProgram(ins, trace, r)
+		pf, err := analyzePluginFlow(path, coll)
+		if err != nil {
+			t.Fatalf("seed %d: the path program: %v", seed, err)
+		}
+		states := flowStates(pf)
+		for k, rec := range trace {
+			if at[k] < 0 {
+				continue
+			}
+			st := &states[at[k]]
+			if slices.ContainsFunc(st.regs[:], func(o origin) bool { return o.stack == anyStack }) {
+				break
+			}
+			compared++
+			for reg, v := range rec.regs {
+				if !exactly(pf, f, st.regs[reg], v) {
+					t.Fatalf("seed %d: path instruction #%d (%v): r%d holds %+v, the analysis has %+v\n%v",
+						seed, at[k], path[at[k]], reg, v, st.regs[reg], path)
+				}
+			}
+		}
+	}
+	if compared < programs*5 {
+		t.Errorf("only %d instructions were compared", compared)
+	}
+	t.Logf("%d instructions compared", compared)
 }
