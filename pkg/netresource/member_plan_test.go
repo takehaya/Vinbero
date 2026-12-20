@@ -326,3 +326,41 @@ func TestRemoveFailedDeviceByIndex(t *testing.T) {
 		t.Error("the device of the failed create is still there")
 	}
 }
+
+// A runtime member the kernel refuses fails neither the start nor the attach
+// the config makes after it; the members after it still go in.
+func TestRefusedRuntimeMemberDoesNotFailAttach(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	for _, p := range []string{"rf-bad0", "rf-ok0"} {
+		addDummy(t, p)
+	}
+	if _, err := m.CreateBridge("br-rf", 100, nil, "evi-rf"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	for _, p := range []string{"rf-bad0", "rf-ok0"} {
+		if err := m.AddBridgeMember("br-rf", p); err != nil {
+			t.Fatalf("AddBridgeMember: %v", err)
+		}
+	}
+	// The name is now a bridge's, which cannot be a bridge port.
+	delLink(t, "rf-bad0")
+	if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "rf-bad0"}}); err != nil {
+		t.Fatal(err)
+	}
+	delLink(t, "br-rf")
+	if _, err := m.CreateBridge("br-rf", 100, nil, "evi-rf"); err != nil {
+		t.Fatalf("attach over the gone bridge: %v", err)
+	}
+	m2 := restarted(t, m)
+	ifindex, err := m2.CreateBridge("br-rf", 100, nil, "evi-rf")
+	if err != nil {
+		t.Fatalf("attach after the start: %v", err)
+	}
+	if got := masterOf(t, "rf-ok0"); got != int(ifindex) {
+		t.Errorf("rf-ok0 has master %d, want br-rf (%d)", got, ifindex)
+	}
+	if got, _ := m2.GetBridgeByName("br-rf"); !slices.Equal(got.RuntimeMembers, []string{"rf-bad0", "rf-ok0"}) {
+		t.Errorf("runtime members = %v, want both still", got.RuntimeMembers)
+	}
+}

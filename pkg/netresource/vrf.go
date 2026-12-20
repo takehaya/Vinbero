@@ -62,10 +62,10 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 	var added []string
 	done := "adopting"
 	if existing != nil {
-		ifindex, added, err = m.adoptVrfDevice(records, existing, name, tableID, plan, enableL3mdevRule, noUnreachableDefault)
+		ifindex, added, err = m.adoptVrfDevice(records, existing, name, tableID, &plan, enableL3mdevRule, noUnreachableDefault)
 	} else {
 		done = "creating"
-		ifindex, added, err = m.createVrfNetlink(records, name, tableID, plan, enableL3mdevRule, noUnreachableDefault)
+		ifindex, added, err = m.createVrfNetlink(records, name, tableID, &plan, enableL3mdevRule, noUnreachableDefault)
 	}
 	if err != nil {
 		return 0, err
@@ -96,7 +96,7 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 // and removes the routes this call added. It returns the families whose
 // route this call added. Reconcile adopts state entries through the same
 // path. records are the tracked VRFs (checkTable).
-func (m *ResourceManager) adoptVrfDevice(records []ManagedVrf, link netlink.Link, name string, tableID uint32, plan memberPlan, enableL3mdevRule, noUnreachableDefault bool) (uint32, []string, error) {
+func (m *ResourceManager) adoptVrfDevice(records []ManagedVrf, link netlink.Link, name string, tableID uint32, plan *memberPlan, enableL3mdevRule, noUnreachableDefault bool) (uint32, []string, error) {
 	vrfLink, ok := link.(*netlink.Vrf)
 	if !ok {
 		return 0, nil, fmt.Errorf("link %s exists but is %s, not a VRF device", name, link.Type())
@@ -124,7 +124,7 @@ func (m *ResourceManager) adoptVrfDevice(records []ManagedVrf, link netlink.Link
 	if err := netlink.LinkSetUp(link); err != nil {
 		return fail(fmt.Errorf("set VRF %s up: %w", name, err))
 	}
-	if giveBack, err = m.enslavePorts(plan.ports, link); err != nil {
+	if giveBack, err = m.enslavePorts(plan, link); err != nil {
 		return fail(err)
 	}
 	if enableL3mdevRule {
@@ -259,7 +259,7 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, plan mem
 // failed create leaves nothing behind. It returns the families whose route
 // it added. records are the tracked VRFs (checkTable, which runs before the
 // device is made).
-func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, tableID uint32, plan memberPlan, enableL3mdevRule, noUnreachableDefault bool) (uint32, []string, error) {
+func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, tableID uint32, plan *memberPlan, enableL3mdevRule, noUnreachableDefault bool) (uint32, []string, error) {
 	mayClose, err := m.checkTable(records, name, tableID, plan.portNames(), noUnreachableDefault)
 	if err != nil {
 		return 0, nil, fmt.Errorf("VRF %s: %w", name, err)
@@ -297,7 +297,7 @@ func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, ta
 		return fail(fmt.Errorf("set VRF %s up: %w", name, err))
 	}
 
-	if giveBack, err = m.enslavePorts(plan.ports, link); err != nil {
+	if giveBack, err = m.enslavePorts(plan, link); err != nil {
 		return fail(err)
 	}
 

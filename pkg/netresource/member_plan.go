@@ -15,6 +15,9 @@ import (
 type memberPort struct {
 	name string // the name it was requested or recorded under
 	link netlink.Link
+	// runtime marks a recorded runtime member: one the kernel refuses does
+	// not fail the call.
+	runtime bool
 }
 
 // memberPlan is what a create or adopt does with the ports of its device.
@@ -49,7 +52,9 @@ func planMembers(requested []string) (memberPlan, error) {
 // ports, so one that has another master by now is not moved: it is lost to
 // this device. One that is not on the host stays in the record, and the next
 // create or start enslaves it once it is back; a runtime member is lost, as
-// at a start: its workload is gone.
+// at a start: its workload is gone. A runtime member never fails the call,
+// here or in enslavePorts: the config attaches its bridges during the boot,
+// which a workload's port must not block.
 func (m *ResourceManager) planRecorded(p *memberPlan, device string, self int, recorded []string, runtime bool) error {
 	for _, name := range recorded {
 		if slices.Contains(p.requested, name) {
@@ -64,6 +69,10 @@ func (m *ResourceManager) planRecorded(p *memberPlan, device string, self int, r
 			}
 			continue
 		}
+		if err != nil && runtime {
+			m.warnRuntimeNotEnslaved(device, name, err)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("recorded member %s lookup: %w", name, err)
 		}
@@ -73,9 +82,14 @@ func (m *ResourceManager) planRecorded(p *memberPlan, device string, self int, r
 			p.lost = append(p.lost, name)
 			continue
 		}
-		p.ports = append(p.ports, memberPort{name: name, link: link})
+		p.ports = append(p.ports, memberPort{name: name, link: link, runtime: runtime})
 	}
 	return nil
+}
+
+func (m *ResourceManager) warnRuntimeNotEnslaved(device, member string, err error) {
+	m.logger.Warn("runtime member not enslaved; keeping it in the record for the next attach or start",
+		zap.String("device", device), zap.String("member", member), zap.Error(err))
 }
 
 // portNames are the interface names of the ports to enslave, whatever names
@@ -182,27 +196,38 @@ func (m *ResourceManager) RecordedMembers() (vrfs, bridges map[string][]string) 
 	return vrfs, bridges
 }
 
-// enslavePorts puts the ports into master, moving those that have another
-// one (see enslave). On a failure every port has the master it had before
-// the call; otherwise undo gives them back for a failure that comes later.
-func (m *ResourceManager) enslavePorts(ports []memberPort, master netlink.Link) (undo func(), err error) {
+// enslavePorts puts the ports of the plan into master, moving those that have
+// another one (see enslave). On a failure every port has the master it had
+// before the call; otherwise undo gives them back for a failure that comes
+// later. A runtime member the kernel refuses leaves the plan's ports with a
+// warning instead.
+func (m *ResourceManager) enslavePorts(plan *memberPlan, master netlink.Link) (undo func(), err error) {
 	var touched []memberPort
 	undo = func() {
 		for _, p := range touched {
 			m.restoreMaster(p)
 		}
 	}
+	ports := plan.ports
+	plan.ports = make([]memberPort, 0, len(ports))
 	for _, p := range ports {
 		if p.link.Attrs().MasterIndex == master.Attrs().Index {
+			plan.ports = append(plan.ports, p)
 			continue
+		}
+		err := enslave(p.link, master, !p.runtime)
+		if err != nil && p.runtime {
+			m.warnRuntimeNotEnslaved(master.Attrs().Name, p.name, err)
+			continue // it had no master to give it back to
 		}
 		// The kernel releases the port from its master before the new one
 		// can refuse it, so the port that fails is given back too.
 		touched = append(touched, p)
-		if err := enslave(p.link, master, true); err != nil {
+		if err != nil {
 			undo()
 			return func() {}, err
 		}
+		plan.ports = append(plan.ports, p)
 	}
 	return undo, nil
 }

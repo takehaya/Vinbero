@@ -302,8 +302,9 @@ func TestDeleteVrfRemovesUnreachableDefault(t *testing.T) {
 	wantUnreachable(t, 700, 1)
 }
 
-// A create that fails after the routes went in (a member that does not
-// exist) leaves no device, no route and no record behind.
+// A create that fails, on a member that does not exist or, after the routes
+// went in, on one the kernel refuses, leaves no device, no route and no
+// record behind.
 func TestCreateVrfFailureRollsBack(t *testing.T) {
 	withTestNetns(t)
 	m := newTestManager(t)

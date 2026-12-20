@@ -91,6 +91,13 @@ func TestMovedPortLeavesOldRecord(t *testing.T) {
 		}
 	}
 	check(m)
+	// On disk before a start could settle it: the old record and the new one
+	// change in one write.
+	saved, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	check(saved)
 	check(restarted(t, m))
 }
 
@@ -316,4 +323,25 @@ func TestRestoredRuntimeMemberLeavesOtherRecord(t *testing.T) {
 		t.Fatalf("CreateBridge again: %v", err)
 	}
 	wantOnlyIn(t, m, "rr-0", "br-a")
+}
+
+// A failed lookup of a port only one device records does not stop the start:
+// nothing has to be decided about it.
+func TestReconcileUnsharedMemberLookupFails(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	addDummy(t, "ul-0")
+	if _, err := m.CreateBridge("br-a", 100, nil, "evi-a"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if err := m.AddBridgeMember("br-a", "ul-0"); err != nil {
+		t.Fatalf("AddBridgeMember: %v", err)
+	}
+	byName := linkByName
+	t.Cleanup(func() { linkByName = byName })
+	linkByName = func(string) (netlink.Link, error) { return nil, unix.ENOBUFS }
+	if err := m.Reconcile(); err != nil {
+		t.Errorf("Reconcile: %v", err)
+	}
+	wantOnlyIn(t, m, "ul-0", "br-a")
 }

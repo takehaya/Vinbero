@@ -48,10 +48,10 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 	var ifindex uint32
 	done := "adopting"
 	if existing != nil {
-		ifindex, err = m.adoptBridgeDevice(existing, name, plan)
+		ifindex, err = m.adoptBridgeDevice(existing, name, &plan)
 	} else {
 		done = "creating"
-		ifindex, err = m.createBridgeNetlink(name, plan)
+		ifindex, err = m.createBridgeNetlink(name, &plan)
 	}
 	if err != nil {
 		return 0, err
@@ -78,14 +78,14 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 // not silently weaker than a fresh create. Reconcile adopts state entries
 // through the same path; identity (bd_id / owner VRF) is checked by the
 // caller against the tracked entry, since it is not a kernel attribute.
-func (m *ResourceManager) adoptBridgeDevice(link netlink.Link, name string, plan memberPlan) (uint32, error) {
+func (m *ResourceManager) adoptBridgeDevice(link netlink.Link, name string, plan *memberPlan) (uint32, error) {
 	if _, ok := link.(*netlink.Bridge); !ok {
 		return 0, fmt.Errorf("link %s exists but is %s, not a bridge device", name, link.Type())
 	}
 	if err := netlink.LinkSetUp(link); err != nil {
 		return 0, fmt.Errorf("set bridge %s up: %w", name, err)
 	}
-	if _, err := m.enslavePorts(plan.ports, link); err != nil {
+	if _, err := m.enslavePorts(plan, link); err != nil {
 		return 0, err
 	}
 	return uint32(link.Attrs().Index), nil
@@ -194,7 +194,7 @@ func (m *ResourceManager) ensureBridgeInState(name string, bdID uint16, plan mem
 // failure after the device exists gives the members back and removes the
 // device, so a failed create leaves nothing behind. Does not touch
 // ResourceManager state — caller is responsible for that.
-func (m *ResourceManager) createBridgeNetlink(name string, plan memberPlan) (uint32, error) {
+func (m *ResourceManager) createBridgeNetlink(name string, plan *memberPlan) (uint32, error) {
 	bridge := &netlink.Bridge{
 		LinkAttrs: netlink.LinkAttrs{Name: name},
 	}
@@ -213,7 +213,7 @@ func (m *ResourceManager) createBridgeNetlink(name string, plan memberPlan) (uin
 	if err := netlink.LinkSetUp(link); err != nil {
 		return fail(fmt.Errorf("set bridge %s up: %w", name, err))
 	}
-	if _, err := m.enslavePorts(plan.ports, link); err != nil {
+	if _, err := m.enslavePorts(plan, link); err != nil {
 		return fail(err)
 	}
 	return uint32(link.Attrs().Index), nil

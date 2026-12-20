@@ -176,11 +176,11 @@ func (m *ResourceManager) reconcileBridgeLocked(b *ManagedBridge) error {
 	}
 	var ifindex uint32
 	if link, lerr := netlink.LinkByName(b.Name); lerr == nil {
-		ifindex, err = m.adoptBridgeDevice(link, b.Name, plan)
+		ifindex, err = m.adoptBridgeDevice(link, b.Name, &plan)
 	} else {
 		m.logger.Info("Reconcile: recreating bridge",
 			zap.String("name", b.Name), zap.Uint16("bd_id", b.BdID))
-		ifindex, err = m.createBridgeNetlink(b.Name, plan)
+		ifindex, err = m.createBridgeNetlink(b.Name, &plan)
 	}
 	if err != nil {
 		return err
@@ -200,11 +200,11 @@ func (m *ResourceManager) reconcileVrfLocked(v *ManagedVrf) error {
 	var ifindex uint32
 	var added []string
 	if link, lerr := netlink.LinkByName(v.Name); lerr == nil {
-		ifindex, added, err = m.adoptVrfDevice(m.state.VRFs, link, v.Name, v.TableID, plan, false, v.OptedOut())
+		ifindex, added, err = m.adoptVrfDevice(m.state.VRFs, link, v.Name, v.TableID, &plan, false, v.OptedOut())
 	} else {
 		m.logger.Info("Reconcile: recreating VRF",
 			zap.String("name", v.Name), zap.Uint32("table_id", v.TableID))
-		ifindex, added, err = m.createVrfNetlink(m.state.VRFs, v.Name, v.TableID, plan, false, v.OptedOut())
+		ifindex, added, err = m.createVrfNetlink(m.state.VRFs, v.Name, v.TableID, &plan, false, v.OptedOut())
 	}
 	if err != nil {
 		return err
