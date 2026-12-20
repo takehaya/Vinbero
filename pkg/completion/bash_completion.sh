@@ -8,10 +8,11 @@
 # $name, ${name} and ${name[@]} take effect as in the shell; a word with
 # anything else, such as $(...), is passed to the program as typed.
 
-# The variables of the script all have this prefix, so that none of them hides
-# a variable of the user that a word uses, or fails where the user has made one
-# of that name read-only. The one exception is cur, which bash-completion reads
-# when it completes the name of a variable.
+# The variables of the script all have the prefix __vinbero_completion_, so
+# that none of them hides a variable of the user that a word uses, or fails
+# where the user has made one of that name read-only, unless the user's
+# variable has that prefix too. The one exception is cur, which bash-completion
+# reads when it completes the name of a variable.
 
 # __{{prog}}_split sets __vinbero_completion_words to the words of the line up
 # to the cursor, the last of them being the word under the cursor, and leaves
