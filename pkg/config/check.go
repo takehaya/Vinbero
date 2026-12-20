@@ -94,7 +94,7 @@ func (c *checker) value(n *yaml.Node, t reflect.Type, path string) {
 	c.seen[visit{n, t}] = true
 	switch {
 	case n.Kind == yaml.MappingNode && (t.Kind() == reflect.Struct || t.Kind() == reflect.Map):
-		c.mapping(n, t, path)
+		c.mapping(&target{t: t, path: path, given: map[string]int{}, merged: map[*yaml.Node]bool{}}, n)
 	case n.Kind == yaml.SequenceNode && t.Kind() == reflect.Slice:
 		for i, item := range n.Content {
 			at := fmt.Sprintf("%s[%d]", path, i)
@@ -104,8 +104,8 @@ func (c *checker) value(n *yaml.Node, t reflect.Type, path string) {
 			}
 			c.value(item, t.Elem(), at)
 		}
-	case isInteger(t.Kind()) && isFraction(n):
-		c.report(n, "%s: %s is not an integer", path, n.Value)
+	case isInteger(t.Kind()) && losesValue(n):
+		c.report(n, "%s: %s is not an integer it can hold", path, n.Value)
 	}
 }
 
@@ -113,49 +113,96 @@ func isInteger(k reflect.Kind) bool {
 	return k >= reflect.Int && k <= reflect.Uint64
 }
 
-// isFraction reports whether n is a number with a fractional part, which the
-// decoder cuts off for an integer field: hold_time_sec: 0.5 would be 0, the
-// default. A float that is whole, such as 1e3, loses nothing.
-func isFraction(n *yaml.Node) bool {
+// losesValue reports whether n is a float the decoder would turn into
+// another integer: it cuts a fraction off, so hold_time_sec: 0.5 would be 0,
+// the default, and wraps 2^63 to a negative number. A whole float such as 1e3
+// loses nothing.
+func losesValue(n *yaml.Node) bool {
 	var f float64
-	return n.Kind == yaml.ScalarNode && n.ShortTag() == "!!float" && n.Decode(&f) == nil && f != math.Trunc(f)
+	return n.Kind == yaml.ScalarNode && n.ShortTag() == "!!float" && n.Decode(&f) == nil &&
+		(f != math.Trunc(f) || math.Abs(f) >= 1<<63)
 }
 
-func (c *checker) mapping(n *yaml.Node, t reflect.Type, path string) {
+// target is a struct or a map being filled, by its own mapping and by those
+// merged into it.
+type target struct {
+	t    reflect.Type
+	path string
+	// given has the line each key was first given on. That one wins: a
+	// merged mapping does not replace it, so its value is not checked.
+	given map[string]int
+	// merged has the mappings already merged, so that a merge that comes
+	// back to one, itself included, ends.
+	merged map[*yaml.Node]bool
+}
+
+// mapping checks the keys n gives to, and then those n merges in.
+func (c *checker) mapping(to *target, n *yaml.Node) {
+	to.merged[n] = true
+	own := map[string]bool{}
+	var merges []*yaml.Node
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], n.Content[i+1]
 		if isMergeKey(k) {
-			c.merge(v, t, path)
+			merges = append(merges, v)
 			continue
 		}
 		key := resolveAlias(k)
 		var name string
 		if isNull(key) || key.Kind != yaml.ScalarNode || key.Decode(&name) != nil {
-			c.report(k, "a key under %s is not a string", orTopLevel(path))
+			c.report(k, "a key under %s is not a string", orTopLevel(to.path))
 			continue
 		}
-		if t == configType && strings.HasPrefix(name, ExtensionKeyPrefix) {
-			continue
-		}
-		below := strings.TrimPrefix(path+"."+name, ".")
-		vt, ok := keyType(t, name)
-		if !ok {
-			c.report(k, "unknown key %s", below)
-			continue
-		}
-		c.value(v, vt, below)
+		c.entry(to, k, v, name, own[name])
+		own[name] = true
+	}
+	for _, v := range merges {
+		c.merge(to, v)
 	}
 }
 
-// merge checks the mapping, or the list of them, a merge key brings into a
-// mapping that decodes into t.
-func (c *checker) merge(v *yaml.Node, t reflect.Type, path string) {
-	if v.Kind != yaml.SequenceNode {
-		c.value(v, t, path)
+// entry checks key k, called name, and its value v. repeated says the same
+// mapping has the key already.
+func (c *checker) entry(to *target, k, v *yaml.Node, name string, repeated bool) {
+	if to.t == configType && strings.HasPrefix(name, ExtensionKeyPrefix) {
 		return
 	}
-	for _, m := range v.Content {
-		c.value(m, t, path)
+	label := name
+	if label == "" {
+		label = `""`
+	}
+	path := strings.TrimPrefix(to.path+"."+label, ".")
+	line, given := to.given[name]
+	if given {
+		if repeated {
+			c.report(k, "key %s is already defined at line %d", path, line)
+		}
+		return
+	}
+	to.given[name] = k.Line
+	vt, ok := keyType(to.t, name)
+	if !ok {
+		c.report(k, "unknown key %s", path)
+		return
+	}
+	c.value(v, vt, path)
+}
+
+// merge checks the mapping, or the list of them, that a merge key brings in.
+func (c *checker) merge(to *target, v *yaml.Node) {
+	from := []*yaml.Node{v}
+	if v.Kind == yaml.SequenceNode {
+		from = v.Content
+	}
+	for _, item := range from {
+		m := resolveAlias(item)
+		if m.Kind != yaml.MappingNode {
+			c.report(item, "a merge under %s takes a mapping or a list of them", orTopLevel(to.path))
+			continue
+		}
+		if !to.merged[m] {
+			c.mapping(to, m)
+		}
 	}
 }
 

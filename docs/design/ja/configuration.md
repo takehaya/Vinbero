@@ -11,7 +11,7 @@ internal:    # daemon 内部 (デバイス, BPF, server bind, logger)
   ...
 settings:    # 挙動フラグと map capacity
   ...
-bgp:         # in-process BGP (--bgp-enabled で起動したときだけ使う。値の検査は常に行う)
+bgp:         # in-process BGP (speaker は --bgp-enabled で起動したときだけ動く。値の検査は常に行う)
   ...
 vrfs:        # boot 時に宣言する VRF
   ...
@@ -25,7 +25,8 @@ prober:      # ECMP path group の liveness prober
 
 - 値のないリストの要素 (`-` だけの行や `null`)。要素ごと落ち、後ろの要素の番号がずれていました。
 - 整数のキーに書いた小数 (`hold_time_sec: 0.5` など)。小数点以下が切り捨てられ、この例では既定値の 90 になっていました。
-- `---` で区切った 2 つ目以降の YAML document。読まれるのは最初の document だけでした。
+- 同じキーを alias でもう一度書いたもの。先に書いた値が置き換わっていました。
+- `---` で区切った 2 つ目以降の YAML document (中身のないものは除く)。読まれるのは最初の document だけでした。
 
 トップレベルの `x-` で始まるキーだけは読み飛ばします。YAML の anchor を置いておき、下で参照するために使えます。
 

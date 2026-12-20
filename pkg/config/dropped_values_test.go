@@ -59,14 +59,18 @@ func TestLoadRefusesEmptyListItems(t *testing.T) {
 // then accept.
 func TestLoadRefusesFractionsForIntegers(t *testing.T) {
 	checkLoad(t, []loadCase{
-		{name: "whole float", doc: "bgp:\n  peers:\n    - hold_time_sec: 1e3\n"},
 		{name: "number for a string", doc: "bgp:\n  peers:\n    - neighbor: 1.5\n"},
 		{name: "fraction below one", doc: "bgp:\n  peers:\n    - hold_time_sec: 0.5\n",
-			wantErr: []string{"line 3: bgp.peers[0].hold_time_sec: 0.5 is not an integer"}},
+			wantErr: []string{"line 3: bgp.peers[0].hold_time_sec: 0.5 is not an integer it can hold"}},
 		{name: "fraction above the range", doc: "bgp:\n  peers:\n    - hold_time_sec: 65535.5\n",
-			wantErr: []string{"hold_time_sec: 65535.5 is not an integer"}},
+			wantErr: []string{"hold_time_sec: 65535.5 is not an integer it can hold"}},
+		{name: "float that wraps", doc: "settings:\n  cplane_plugins:\n    quotas: {max_headend_entries: 9223372036854775807.5}\n",
+			wantErr: []string{"max_headend_entries: 9223372036854775807.5 is not an integer it can hold"}},
+		{name: "fraction a merge brings in but the peer overrides", doc: "x-p: &p {hold_time_sec: 0.5}\nbgp:\n  peers:\n    - {<<: *p, hold_time_sec: 90}\n"},
+		{name: "fraction one of two peers overrides", doc: "x-p: &p {hold_time_sec: 0.5}\nbgp:\n  peers:\n    - {<<: *p, hold_time_sec: 90}\n    - {<<: *p}\n",
+			wantErr: []string{"line 1: bgp.peers[1].hold_time_sec: 0.5"}},
 		{name: "fraction for keepalive", doc: "bgp:\n  peers:\n    - {hold_time_sec: 9, keepalive_sec: 0.5}\n",
-			wantErr: []string{"keepalive_sec: 0.5 is not an integer"}},
+			wantErr: []string{"keepalive_sec: 0.5 is not an integer it can hold"}},
 	})
 }
 
@@ -82,4 +86,16 @@ func TestLoadRefusesFurtherDocuments(t *testing.T) {
 		{name: "third document", doc: "internal: {}\n---\n---\nvrfs: {}\n",
 			wantErr: []string{"line 4: the file holds another YAML document"}},
 	})
+}
+
+// TestLoadKeepsWholeFloats checks that an integer written as a float loads
+// with its value.
+func TestLoadKeepsWholeFloats(t *testing.T) {
+	cfg, err := Load("bgp:\n  peers:\n    - hold_time_sec: 1e3\n")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.BGP.Peers[0].HoldTimeSec; got != 1000 {
+		t.Errorf("hold_time_sec = %d, want 1000", got)
+	}
 }
