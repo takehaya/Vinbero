@@ -40,8 +40,8 @@ func TestDecodeSRv6SID_SkipsInvalidInformationSubTLV(t *testing.T) {
 func TestDecodeSRv6SID_SkipsInvalidStructureThenContinues(t *testing.T) {
 	bad := informationSubTLV("fd00:1:1::100")
 	bad.SubSubTLVs = []gobgppkt.PrefixSIDTLVInterface{
-		// lbl+lnl+fl+al = 32+16+16+0, fit; tl+to = 20+120 overflows.
-		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 20, 120),
+		// lbl+lnl+fl+al = 32+16+20+0, fit; tl+to = 20+120 overflows.
+		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 20, 0, 20, 120),
 	}
 	psid := prefixSID(l3ServiceTLV(bad, informationSubTLV("fd00:1:1::200")))
 	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::200" {

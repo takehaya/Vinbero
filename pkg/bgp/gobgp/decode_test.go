@@ -83,7 +83,7 @@ func TestDecodeSRv6SID_TranspositionMalformed(t *testing.T) {
 						SID: netip.MustParseAddr("fd00:200::").AsSlice(),
 						SubSubTLVs: []gobgppkt.PrefixSIDTLVInterface{
 							// offset 120 + length 20 = 140 > 128 bits.
-							gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 20, 120),
+							gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 20, 0, 20, 120),
 						},
 					},
 				},

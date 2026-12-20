@@ -57,7 +57,7 @@ func ReadServiceSID(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType)
 }
 
 // serviceSIDScan keeps the first Information Sub-TLV result while counting
-// every Information Sub-TLV of the requested service type seen on the path.
+// every Information Sub-TLV in the first Service TLV of the requested type.
 type serviceSIDScan struct {
 	result      ServiceSID
 	firstErr    error

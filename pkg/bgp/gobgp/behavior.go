@@ -11,12 +11,12 @@ import (
 // Vinbero advertises. The receive path is mostly behavior-agnostic: applyVPN
 // and its siblings install a headend entry from whatever service SID the
 // route carries, and consult the codepoint only when the SID has argument
-// bits, where a behavior outside this list makes the applier ignore the SID
-// (RFC 9252 Sec. 3.2.1). So a peer advertising
-// End.DT46 or End.DX4 is handled correctly today even though Vinbero never
-// originates one, and letting a plugin claim those codepoints would divert
-// real L3VPN routes away from the built-in applier -- which is exactly the
-// thing this list exists to prevent.
+// bits, where a behavior outside this list, other than 0 (not signalled)
+// and 0xFFFF (opaque), makes the applier ignore the SID (RFC 9252 Sec.
+// 3.2.1). So a peer advertising End.DT46 or End.DX4 is handled correctly
+// today even though Vinbero never originates one, and letting a plugin claim
+// those codepoints would divert real L3VPN routes away from the built-in
+// applier -- which is exactly the thing this list exists to prevent.
 //
 // The rule an operator sees is simple: standardized behaviors belong to
 // Vinbero, and a plugin's own behavior uses a codepoint outside the

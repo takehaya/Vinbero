@@ -1395,8 +1395,8 @@ func TestApplyMUP_TransposedISDBlocksShorterISD(t *testing.T) {
 
 // A T1ST's NLRI key is {RD, prefix}, so an advertisement the applier does not
 // install (no VRF imports it, or its TEID is 0) replaces what the same path
-// advertised before, whatever TEID that had. A path from another peer does
-// not replace it.
+// advertised before, whatever TEID that had. Another path (a different peer or
+// path ID) removes the session only when the TEIDs match.
 func TestApplyMUP_T1ST_RefusedReadvertisementReplacesOwnSessionOnly(t *testing.T) {
 	const (
 		rd  = "65100:1"
@@ -1405,6 +1405,7 @@ func TestApplyMUP_T1ST_RefusedReadvertisementReplacesOwnSessionOnly(t *testing.T
 	)
 	peer1 := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::1")}
 	peer2 := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::2")}
+	peer1Path2 := bgp.PathSource{Peer: peer1.Peer, PathID: 2}
 	for _, tc := range []struct {
 		name string
 		teid uint32
@@ -1414,6 +1415,8 @@ func TestApplyMUP_T1ST_RefusedReadvertisementReplacesOwnSessionOnly(t *testing.T
 	}{
 		{"unimported with a new TEID, same path", 0x200, testRTDirect, peer1, 0},
 		{"unimported with a new TEID, other peer", 0x200, testRTDirect, peer2, 1},
+		{"unimported with a new TEID, other path ID", 0x200, testRTDirect, peer1Path2, 1},
+		{"unimported with the same TEID, other peer", 0x100, testRTDirect, peer2, 0},
 		{"TEID 0, same path", 0, testRTInterwork, peer1, 0},
 		{"TEID 0, other peer", 0, testRTInterwork, peer2, 1},
 	} {
