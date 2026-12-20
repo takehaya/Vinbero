@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -126,6 +127,33 @@ func TestReconcileRefusesReservedTables(t *testing.T) {
 				if got, ok := m2.GetVrfByName("vrf-res"); !ok || len(got.UnreachableDefaultAdded) != 0 {
 					t.Errorf("saved record = %+v (found %t), want it without added routes", got, ok)
 				}
+
+				// The repair: with another table_id in the state file the
+				// next start creates the VRFs there.
+				saved, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				repaired := regexp.MustCompile(`("table_id": *)`+id+`\b`).ReplaceAll(saved, []byte("${1}200"))
+				if err := os.WriteFile(path, repaired, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				m3, err := NewResourceManager(path, zap.NewNop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m3.Reconcile(); err != nil {
+					if errors.Is(err, unix.EOPNOTSUPP) {
+						t.Skipf("kernel lacks the vrf module: %v", err)
+					}
+					t.Fatalf("Reconcile after the repair: %v", err)
+				}
+				if got, ok := m3.GetVrfByName("vrf-res"); !ok || got.TableID != 200 || got.Ifindex == 0 {
+					t.Errorf("repaired record = %+v (found %t), want a device on table 200", got, ok)
+				}
+				wantUnreachable(t, 200, 1)
+				wantUnreachable(t, table, 0)
+				wantHostReaches(t)
 			})
 		}
 	}
