@@ -70,7 +70,20 @@ func TestStoredPolicyThatNoLongerParsesKeepsItsDelegation(t *testing.T) {
 			change: func(r *Registration) { r.Input.Contexts[0].Grants = nil }, reason: "grant count", widened: true},
 		{name: "an empty family list",
 			change: func(r *Registration) { r.Input.Contexts[0].Grants[0].Families = nil },
-			reason: "invalid grant bounds", widened: true},
+			reason: "invalid grant bounds"},
+		{name: "one of two grants is missing",
+			change: func(r *Registration) {
+				g := r.Input.Contexts[0].Grants[0]
+				g.RouteTargets = []string{"65000:8"}
+				r.Input.Contexts[0].Grants = []*v1.CplaneInputGrant{g, nil}
+			}, reason: "invalid grant bounds", widened: true},
+		{name: "one of two grants lost its families",
+			change: func(r *Registration) {
+				g := r.Input.Contexts[0].Grants[0]
+				lost := &v1.CplaneInputGrant{RouteTargets: g.RouteTargets}
+				g.RouteTargets = []string{"65000:8"}
+				r.Input.Contexts[0].Grants = []*v1.CplaneInputGrant{g, lost}
+			}, reason: "invalid grant bounds"},
 		{name: "a limit that is now too high",
 			change: func(r *Registration) { r.Input.MaxPaths = 1 << 30 }, reason: "max_paths exceeds"},
 		{name: "a version this daemon does not know",
@@ -175,24 +188,25 @@ func routeTarget(t *testing.T, rt string) []byte {
 }
 
 // What a policy delegates is the same whether it is read to run the plugin or
-// to keep its delegation. st1 and st2 say whether it delegates the fixture's
-// session routes; a discovery route is never delegated.
+// to keep its delegation. st1, st2 and evpn say whether it delegates the
+// fixture's session routes and an EVPN route; a discovery route is never
+// delegated.
 func TestStoredDelegationMatchesTheParsedPolicy(t *testing.T) {
-	events := mupFixture(t)
+	events := append(mupFixture(t), evpnPolicyPath(t, false, "65000:7", 7, "02:00:00:00:00:01", "2001:db8::1", "fd00:2::1"))
 	for name, tc := range map[string]struct {
-		change   func(*v1.CplaneInputContext)
-		st1, st2 bool
+		change         func(*v1.CplaneInputContext)
+		st1, st2, evpn bool
 	}{
-		"as is":                {func(*v1.CplaneInputContext) {}, true, true},
-		"another route target": {func(c *v1.CplaneInputContext) { c.Grants[0].RouteTargets = []string{"65000:8"} }, false, false},
-		"another peer":         {func(c *v1.CplaneInputContext) { c.Grants[0].Peers = []string{"198.51.100.1"} }, false, false},
-		"every peer":           {func(c *v1.CplaneInputContext) { c.Grants[0].Peers = []string{"0.0.0.0/0", "::/0"} }, true, true},
-		"another prefix":       {func(c *v1.CplaneInputContext) { c.Grants[0].Prefixes = []string{"203.0.113.0/24"} }, false, false},
-		"one prefix":           {func(c *v1.CplaneInputContext) { c.Grants[0].Prefixes = []string{"10.0.0.0/8"} }, true, false},
-		"another family":       {func(c *v1.CplaneInputContext) { c.Grants[0].Families = []string{"mup_ipv6", "evpn"} }, false, false},
-		"one type":             {func(c *v1.CplaneInputContext) { c.DelegateMupTypes = []uint32{4} }, false, true},
-		"another VRF":          {func(c *v1.CplaneInputContext) { c.MupVrf = "red" }, false, false},
-		"none":                 {func(c *v1.CplaneInputContext) { c.DelegateMupTypes, c.DelegateEvpn = nil, false }, false, false},
+		"as is":                {func(*v1.CplaneInputContext) {}, true, true, true},
+		"another route target": {func(c *v1.CplaneInputContext) { c.Grants[0].RouteTargets = []string{"65000:8"} }, false, false, false},
+		"another peer":         {func(c *v1.CplaneInputContext) { c.Grants[0].Peers = []string{"198.51.100.1"} }, false, false, false},
+		"every peer":           {func(c *v1.CplaneInputContext) { c.Grants[0].Peers = []string{"0.0.0.0/0", "::/0"} }, true, true, true},
+		"another prefix":       {func(c *v1.CplaneInputContext) { c.Grants[0].Prefixes = []string{"203.0.113.0/24"} }, false, false, false},
+		"one prefix":           {func(c *v1.CplaneInputContext) { c.Grants[0].Prefixes = []string{"10.0.0.0/8"} }, true, false, false},
+		"another family":       {func(c *v1.CplaneInputContext) { c.Grants[0].Families = []string{"mup_ipv6", "evpn"} }, false, false, true},
+		"one type":             {func(c *v1.CplaneInputContext) { c.DelegateMupTypes = []uint32{4} }, false, true, true},
+		"another VRF":          {func(c *v1.CplaneInputContext) { c.MupVrf = "red" }, false, false, true},
+		"none":                 {func(c *v1.CplaneInputContext) { c.DelegateMupTypes, c.DelegateEvpn = nil, false }, false, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw := compositionPolicy()
@@ -207,7 +221,10 @@ func TestStoredDelegationMatchesTheParsedPolicy(t *testing.T) {
 			}
 			target := func(bgp.RouteEvent) (string, uint16, bool) { return "", 100, true }
 			for i, ev := range events {
-				want := map[bgp.MUPRouteType]bool{bgp.MUPRouteTypeT1ST: tc.st1, bgp.MUPRouteTypeT2ST: tc.st2}[ev.MUP.Type]
+				want := tc.evpn
+				if ev.MUP != nil {
+					want = map[bgp.MUPRouteType]bool{bgp.MUPRouteTypeT1ST: tc.st1, bgp.MUPRouteTypeT2ST: tc.st2}[ev.MUP.Type]
+				}
 				if got, running := stored.delegates(ev, target), parsed.delegates(ev, target); got != want || running != want {
 					t.Errorf("route %d: delegated %v when stored and %v when running, want %v", i, got, running, want)
 				}
@@ -280,6 +297,29 @@ func TestRestoreReservesADelegationFirstReadThen(t *testing.T) {
 	}
 	if err := m.checkInputRegistration(Registration{Name: "other"}, policy); !errors.Is(err, ErrGrantHeld) {
 		t.Fatalf("another plugin asking for the same delegation: %v, want ErrGrantHeld", err)
+	}
+}
+
+// A manifest that was read when the manager was built and is damaged before the
+// restore keeps the delegation that was read, and the log says so.
+func TestDelegationIsReportedWhenTheManifestIsDamagedLater(t *testing.T) {
+	store := newTestStore(t)
+	reg := delegatingRegistration(t)
+	if err := store.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+	r := startDelegationDaemon(t, store)
+	core, logs := observer.New(zap.WarnLevel)
+	r.m.logger = zap.New(core)
+	if err := os.WriteFile(store.manifestPath(reg.Name), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.m.Restore(context.Background()); err == nil {
+		t.Fatal("a damaged manifest was restored")
+	}
+	r.feed.emit(mupWithRouteTarget(t, "65000:7"))
+	if n := logs.FilterMessageSnippet("keeping the MUP and EVPN routes delegated").Len(); r.installed != 0 || n != 1 {
+		t.Fatalf("the built-in received the delegated route %d times and the kept delegation was logged %d times, want 0 and 1", r.installed, n)
 	}
 }
 

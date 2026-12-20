@@ -822,9 +822,9 @@ func sameInputAuthority(old *plugin, reg Registration) bool {
 }
 
 // InvalidRegistrationError is a registration refused for what it asks, as
-// opposed to a daemon failure or to something another plugin holds. Only a
-// changed request can succeed, so the RPC boundary reports it as an invalid
-// argument.
+// opposed to a daemon failure or to something another plugin holds. It is
+// refused until the request, or the daemon configuration it relies on, is
+// changed, so the RPC boundary reports it as an invalid argument.
 type InvalidRegistrationError struct{ Err error }
 
 func (e *InvalidRegistrationError) Error() string { return e.Err.Error() }
@@ -1375,13 +1375,15 @@ func (m *Manager) Restore(ctx context.Context) error {
 		m.logger.Warn("a stored plugin could not be restored; its state is left in place",
 			zap.String("plugin", u.Name), zap.Error(u.Reason))
 		reg := Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}
+		// The record supplies the policy that was read when the manager was
+		// built, if the manifest can no longer be read.
+		reg = m.recordUnrestored(reg, u.Reason)
 		// Reserved when the manager was built, unless the manifest could
 		// not be read then. A plugin restored above, whose files went
 		// missing since, holds its own.
 		if !m.isPluginLive(u.Name) && m.reserveInputDelegation(reg) {
 			m.warnDelegationKept(u.Name)
 		}
-		m.recordUnrestored(reg, u.Reason)
 	}
 	m.logWaitingDrains()
 	return listErr
@@ -1415,7 +1417,9 @@ type UnrestoredPlugin struct {
 	scope Scope
 }
 
-func (m *Manager) recordUnrestored(reg Registration, cause error) {
+// recordUnrestored records reg as not restored and returns it with the scope
+// and the input policy of the name's previous record where it has none.
+func (m *Manager) recordUnrestored(reg Registration, cause error) Registration {
 	m.unrestoredMu.Lock()
 	defer m.unrestoredMu.Unlock()
 	if old, ok := m.unrestored[reg.Name]; ok {
@@ -1434,6 +1438,7 @@ func (m *Manager) recordUnrestored(reg Registration, cause error) {
 		Since:     time.Now(),
 		scope:     reg.Scope,
 	}
+	return reg
 }
 
 func (m *Manager) clearUnrestored(name string) {

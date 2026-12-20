@@ -836,11 +836,15 @@ func storedDelegation(raw *v1.CplaneInputPolicy) *inputPolicy {
 }
 
 // storedGrant reads a grant of a stored policy. A list with a malformed entry
-// is left nil, which matches every route.
+// is left nil, which matches every route, and a grant that names no family may
+// have been of any family that can be delegated.
 func storedGrant(g *v1.CplaneInputGrant) inputGrant {
 	grant := inputGrant{families: map[string]bool{}}
 	for _, f := range g.GetFamilies() {
 		grant.families[f] = true
+	}
+	if len(grant.families) == 0 {
+		grant.families = map[string]bool{"mup_ipv4": true, "mup_ipv6": true, "evpn": true}
 	}
 	grant.rts, _ = inputRouteTargets(g.GetRouteTargets())
 	grant.prefixes, _ = inputPrefixes(g.GetPrefixes(), false)
