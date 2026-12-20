@@ -61,10 +61,10 @@ __vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*
 
 # Matches a word that bash, when it completes a file name, would evaluate beyond
 # $name, ${name} and ${name[0]}: what quotes do not make literal, and, since bash
-# evaluates the text after an open single quote too, $[...], $((...)) and a
-# closed ${...} with an operator or a subscript, which can run a substitution
-# in the value of a variable or in the word.
-__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))|\$(\[|\(\(|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^]0-9@*]|[0-9@*]+([^]0-9]|\][^}])))[^}]*\})'
+# evaluates the text after an open single quote too, $[...], $((...)), a
+# subscript in ${...} and a closed ${...} with an operator, which can run a
+# substitution in the value of a variable or in the word.
+__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))|\$(\[|\(\(|\{[A-Za-z0-9_]*(\[([^]0-9@*]|[0-9@*]+([^]0-9]|\][^}]))|[^][A-Za-z0-9_}][^}]*\}))'
 
 # __{{prog}}_literal_dir reports whether the word $1 is plain text with an open
 # single quote, and its directory exists as typed. bash then completes in that

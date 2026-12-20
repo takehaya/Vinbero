@@ -200,7 +200,7 @@ func TestRealTabRunsNoSubstitution(t *testing.T) {
 			`"` + sub + `" de`, "`touch side-effect` de", "$((" + `a[` + sub + `]` + ")) de", "$((x)) de", "${y:-" + sub + "} de",
 			`"$a[x]" de`, "$a[x] de", "${a[x]} de", "<(touch side-effect) de",
 			"-- " + sub + "/", `-- "` + sub + `/`, "-- ${y:-" + sub + "}/", "-- $a[x]/", "-- ${a[x]}/", "-- $[x]/", "-- ${x@P}/", "-- `touch side-effect`/",
-			">$[x]/", "-- #$[x]/", "-- '$[x]/", "-- $'" + sub + "/", "-- '${a[x]}/", "-- '${x@P}/", "-- '${y-" + sub + "}/", "-- 'a${y/b/" + sub + "}/", "-- '${y#" + sub + "}/", `-- "it's ` + sub + "/", "-- 'a'" + sub + "/", `-- $'a\'b'` + sub + "/", `-- "a"'b'"` + sub + "/",
+			">$[x]/", "-- #$[x]/", "-- '$[x]/", "-- $'" + sub + "/", "-- '${a[x]}/", "-- '${x@P}/", "-- '${y-" + sub + "}/", "-- 'a${y/b/" + sub + "}/", "-- '${y#" + sub + "}/", "-- '${a[" + sub + "]/", `-- "it's ` + sub + "/", "-- 'a'" + sub + "/", `-- $'a\'b'` + sub + "/", `-- "a"'b'"` + sub + "/",
 		} {
 			if words[0] == '>' && sh.binary() == "zsh" {
 				continue // zsh completes a redirection without the script
