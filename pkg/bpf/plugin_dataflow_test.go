@@ -364,19 +364,146 @@ func TestPluginFlow_ReusedStackSlot(t *testing.T) {
 // one passes.
 func TestPluginFlow_UnknownCallerKeepsKnownOne(t *testing.T) {
 	entry := concat(stackStruct("put"), asm.Instructions{
+		kfuncCall("some_kfunc"),
+		asm.Mov.Reg(asm.R1, asm.R0),
+		callToSymbol("put"),
+	})
+	wantRefused(t, plugin(entry, storeThrough("put", 0)), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
+// loopOver calls callback through bpf_loop with the stack slot at off as ctx.
+func loopOver(callback string, off int32) asm.Instructions {
+	return asm.Instructions{
 		asm.Mov.Imm(asm.R1, 1),
-		loadFuncPtr(asm.R2, "each"),
-		asm.Mov.Imm(asm.R3, 0),
+		loadFuncPtr(asm.R2, callback),
+		asm.Mov.Reg(asm.R3, asm.RFP),
+		asm.Add.Imm(asm.R3, off),
 		asm.Mov.Imm(asm.R4, 0),
 		asm.FnLoop.Call(),
-	})
-	callback := asm.Instructions{
-		asm.Mov.Reg(asm.R1, asm.R2).WithSymbol("each"),
-		callToSymbol("put"),
+	}
+}
+
+// A callback reads and writes the struct it gets as ctx like a function the
+// program calls itself.
+func TestPluginFlow_CallbackContext(t *testing.T) {
+	spillBoth := concat(
+		lookupInto(asm.R6, "tailcall_ctx_map", "out"),
+		lookupInto(asm.R7, "plugin_counter_map", "out"),
+		asm.Instructions{
+			asm.StoreMem(asm.RFP, -40, asm.R6, asm.DWord),
+			asm.StoreMem(asm.RFP, -32, asm.R7, asm.DWord),
+		})
+	put := concat(asm.Instructions{asm.Mov.Reg(asm.R1, asm.R2).WithSymbol("each")}, storeThrough("", 0))
+	wantRefused(t, plugin(concat(spillBoth, loopOver("each", -40)), put), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+	wantAccepted(t, plugin(concat(spillBoth, loopOver("each", -32)), put))
+
+	// What the callback stores there does not touch the other slots.
+	sum := asm.Instructions{
+		asm.LoadMem(asm.R3, asm.R2, 0, asm.DWord).WithSymbol("sum"),
+		asm.Add.Reg(asm.R3, asm.R1),
+		asm.StoreMem(asm.R2, 0, asm.R3, asm.DWord),
 		asm.Mov.Imm(asm.R0, 0),
 		asm.Return(),
 	}
-	wantRefused(t, plugin(entry, callback, storeThrough("put", 0)), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+	reload := asm.Instructions{
+		asm.LoadMem(asm.R3, asm.RFP, -32, asm.DWord),
+		asm.StoreImm(asm.R3, 0, 1, asm.Word),
+	}
+	wantAccepted(t, plugin(concat(spillBoth, loopOver("sum", -16), reload), sum))
+
+	// A search that hands the element back through ctx.
+	find := asm.Instructions{
+		asm.StoreMem(asm.R4, 0, asm.R3, asm.DWord).WithSymbol("find"),
+		asm.Mov.Imm(asm.R0, 1),
+		asm.Return(),
+	}
+	search := forEach("fdb_map", "find")
+	search[2] = asm.Mov.Reg(asm.R3, asm.RFP)
+	search = append(search[:3:3], append(asm.Instructions{asm.Add.Imm(asm.R3, -16)}, search[3:]...)...)
+	wantAccepted(t, plugin(concat(spillBoth, search, reload), find))
+	found := asm.Instructions{
+		asm.LoadMem(asm.R3, asm.RFP, -16, asm.DWord),
+		asm.StoreImm(asm.R3, 0, 1, asm.Word),
+	}
+	wantRefused(t, plugin(concat(spillBoth, search, found), find), ErrPluginIntegrityMapWrite, "fdb_map")
+}
+
+// A function that is called and also given to something unknown may find other
+// values in its caller's frame than at the call, whenever that is seen.
+func TestPluginFlow_CalledAndDetached(t *testing.T) {
+	later := asm.Instructions{}
+	for i := range 12 {
+		label := fmt.Sprintf("later_%d", i)
+		later = append(later, asm.JEq.Imm(asm.R9, int32(i+1), label), asm.Mov.Reg(asm.R0, asm.R0).WithSymbol(label))
+	}
+	entry := concat(
+		lookupInto(asm.R6, "tailcall_ctx_map", "out"),
+		lookupInto(asm.R7, "plugin_counter_map", "out"),
+		asm.Instructions{
+			asm.StoreMem(asm.RFP, -24, asm.R6, asm.DWord),
+			asm.StoreMem(asm.RFP, -24, asm.R7, asm.DWord),
+			kfuncCall("some_kfunc"),
+			asm.Mov.Reg(asm.R1, asm.R0),
+			asm.JEq.Imm(asm.R9, 0, "call"),
+			asm.Mov.Reg(asm.R1, asm.RFP),
+			asm.Add.Imm(asm.R1, -24),
+			callToSymbol("put").WithSymbol("call"),
+		},
+		later,
+		asm.Instructions{
+			asm.StoreMem(asm.RFP, -24, asm.R6, asm.DWord),
+			loadFuncPtr(asm.R1, "put"),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			kfuncCall("some_registration"),
+		})
+	// The block with the load sees the same registers as before: only the
+	// frame it reads from is no longer the one of the call.
+	put := asm.Instructions{
+		asm.Mov.Imm(asm.R0, 0).WithSymbol("put"),
+		asm.Mov.Imm(asm.R2, 0),
+		asm.Mov.Imm(asm.R3, 0),
+		asm.Mov.Imm(asm.R4, 0),
+		asm.Mov.Imm(asm.R5, 0),
+		asm.JEq.Imm(asm.R0, 1, "put_out"),
+		asm.LoadMem(asm.R2, asm.R1, 0, asm.DWord),
+		asm.JEq.Imm(asm.R0, 1, "put_out"),
+		asm.StoreImm(asm.R2, 0, 1, asm.Word),
+		asm.Return().WithSymbol("put_out"),
+	}
+	wantRefused(t, plugin(entry, put), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
+// One function can write into the frame of the program what the next one it
+// is passed to reads.
+func TestPluginFlow_FrameWrittenByAnotherFunction(t *testing.T) {
+	entry := concat(
+		lookupInto(asm.R7, "plugin_counter_map", "out"),
+		asm.Instructions{
+			asm.StoreMem(asm.RFP, -24, asm.R7, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.RFP),
+			asm.Add.Imm(asm.R1, -24),
+			callToSymbol("both"),
+		})
+	both := asm.Instructions{
+		asm.Mov.Reg(asm.R6, asm.R1).WithSymbol("both"),
+		callToSymbol("fill"),
+		asm.Mov.Reg(asm.R1, asm.R6),
+		callToSymbol("put"),
+		asm.Return(),
+	}
+	fill := func(mapName string) asm.Instructions {
+		return concat(
+			asm.Instructions{asm.Mov.Reg(asm.R9, asm.R1).WithSymbol("fill")},
+			lookupInto(asm.R6, mapName, "fill_out"),
+			asm.Instructions{
+				asm.StoreMem(asm.R9, 0, asm.R6, asm.DWord),
+				asm.Mov.Imm(asm.R0, 0).WithSymbol("fill_out"),
+				asm.Return(),
+			})
+	}
+	wantRefused(t, plugin(entry, both, fill("tailcall_ctx_map"), storeThrough("put", 0)),
+		ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+	wantAccepted(t, plugin(entry, both, fill("plugin_other_map"), storeThrough("put", 0)))
 }
 
 // A pointer that a function returns is followed into the caller and from
