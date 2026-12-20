@@ -1,5 +1,5 @@
 // detached.c — Negative example: a tail call through a function only known by its address.
-// expect-reject: "(dynamic)" means R2 is not a known map on every path to the call
+// expect-reject: unauthorized map(s) [(dynamic)]
 //
 // The entry body takes the addresses of handoff and dispatch without calling
 // either. dispatch tail-calls into the map it is given, and only handoff says

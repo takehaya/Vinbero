@@ -325,7 +325,7 @@ func TestPluginFlow_SameVerdictEveryTime(t *testing.T) {
 		}
 	}
 	// What calls them is not known, so neither is the map.
-	if first == nil || !strings.Contains(first.Error(), "(dynamic)") {
+	if first == nil || !strings.Contains(first.Error(), "unauthorized map(s) [(dynamic)]") {
 		t.Errorf("want the tail call into an unknown map refused, got %v", first)
 	}
 }
@@ -355,7 +355,7 @@ func TestPluginFlow_SameVerdictForOneELF(t *testing.T) {
 			t.Fatalf("one parse says %s, another %s", first, again)
 		}
 	}
-	if !strings.Contains(first, "(dynamic)") {
+	if !strings.Contains(first, "unauthorized map(s) [(dynamic)]") {
 		t.Errorf("want the tail call into an unknown map refused, got %s", first)
 	}
 }
