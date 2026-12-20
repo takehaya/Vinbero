@@ -596,6 +596,11 @@ func TestDaemonUnreachable(t *testing.T) {
 	if daemonUnreachable(errors.New("injected")) || daemonUnreachable(nil) {
 		t.Error("a plain error or nil counted as unreachable")
 	}
+	// An answer joined with a call that got none.
+	mixed := errors.Join(connect.NewError(connect.CodeInternal, errors.New("no")), connect.NewError(connect.CodeUnavailable, errors.New("gone")))
+	if !daemonUnreachable(mixed) || !daemonUnreachable(fmt.Errorf("a: %w, b: %w", errors.New("x"), mixed)) {
+		t.Error("an unreachable vinberod joined with another error was missed")
+	}
 }
 
 type refusingDevices struct {

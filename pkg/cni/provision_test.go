@@ -29,6 +29,9 @@ func TestRefusedBindingDeletesTheCreatedVRF(t *testing.T) {
 			d.bindErr, r.links = refused, map[string]bool{"tenant-a": true}
 		}, false},
 		{"used by another pod", func(r *recorder, d *fakeDaemon) { d.bindErr, r.vrfPorts = refused, true }, false},
+		{"made again by somebody else", func(r *recorder, d *fakeDaemon) {
+			d.bindErr, r.vrfErr, r.vrfErrAfter = refused, errors.New("made again outside Vinbero"), 1
+		}, false},
 		{"no answer", func(_ *recorder, d *fakeDaemon) {
 			d.bindErr = connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)
 		}, false},

@@ -253,6 +253,9 @@ func (s *Store) readListed(name string) (Attachment, error) {
 	if s.path(a.ContainerID, a.IfName) != filepath.Join(s.Dir, name) {
 		return Attachment{}, fmt.Errorf("records container %s interface %s, not the attachment the file is named after", a.ContainerID, a.IfName)
 	}
+	if err := a.checkNames(a.ContainerID, a.IfName); err != nil {
+		return Attachment{}, err
+	}
 	return a, nil
 }
 

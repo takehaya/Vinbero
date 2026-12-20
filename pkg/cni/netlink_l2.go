@@ -190,8 +190,10 @@ func refuseRoutedPrefix(pod *netlink.Handle, link netlink.Link, prefix netip.Pre
 		return fmt.Errorf("list the pod's routes to %s: %w", prefix, err)
 	}
 	for _, r := range routes {
-		// A blackhole or unreachable route gives way to the connected one.
-		if r.LinkIndex == link.Attrs().Index || r.Type != unix.RTN_UNICAST {
+		// The connected route will have metric 0: it goes before a blackhole
+		// or unreachable route with a higher one, but behind one with 0.
+		fallback := r.Type != unix.RTN_UNICAST && r.Priority != 0
+		if r.LinkIndex == link.Attrs().Index || fallback {
 			continue
 		}
 		dev := fmt.Sprintf("ifindex %d", r.LinkIndex)

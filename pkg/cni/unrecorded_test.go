@@ -33,6 +33,9 @@ func TestHostLinksRetriesInterruptedDump(t *testing.T) {
 	if _, err := k.HostLinks(); !errors.Is(err, netlink.ErrDumpInterrupted) {
 		t.Errorf("HostLinks with every dump interrupted = %v", err)
 	}
+	if _, err := k.HasPorts("lo"); !errors.Is(err, netlink.ErrDumpInterrupted) {
+		t.Errorf("HasPorts with every dump interrupted = %v", err)
+	}
 }
 
 // A DEL without a usable record that fails (an L2 one whose veth is there

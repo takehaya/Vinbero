@@ -57,7 +57,7 @@ pod から別 node の pod への packet は host veth の XDP で、pod の VRF
 |---|---|---|
 | `server` | `127.0.0.1:8080` | vinberod の RPC address (`internal.server.bind`)。`host:port` か URL |
 | `mode` | `l3` | `l3` または `l2` ([L2 mode](#l2-mode)) |
-| `vrf` / `tableId` | 必須 | VRF 名と kernel の table。無ければ作り、あれば同じ table か検証します。別の VRF の device がすでに使う table を書くと、ADD は失敗します (2 つの tenant の経路が 1 つの table に混ざるためです)。`global` と table 0 / 253-255 は使えません。`tableId` は L2 mode では使いません |
+| `vrf` / `tableId` | 必須 | VRF 名と kernel の table。無ければ作り、あれば同じ table か検証します。vinberod の別の VRF の device がすでに使う table を書くと、ADD は失敗します (2 つの tenant の経路が 1 つの table に混ざるためです)。vinberod の外で作った VRF との重なりは調べません。`global` と table 0 / 253-255 は使えません。`tableId` は L2 mode では使いません |
 | `rd` / `rts` / `locator` | 省略可 | BGP binding。3 つそろえて書きます。`rts[].family` は `vpnv4` / `vpnv6`、`direction` は `import` / `export` / `both` (省略時 `both`) |
 | `maxPrefixes` | 0 (無制限) | binding を作るときの広告数の上限 |
 | `deviceMode` | `generic` | host veth の XDP attach mode。`generic` / `driver` |
@@ -82,7 +82,7 @@ ADD は次の順に進みます。
 1. attachment を、アドレス無しで `dataDir` に記録します。network configuration と `CNI_ARGS` を含むので、次の手順の途中で plugin や node が止まっても、DEL と掃除はこの記録で lease を解放できます。CNI の結果を保存していない sandbox に DEL を送らない runtime (containerd) でも、掃除が片付けます。IPAM ADD が失敗したときは、lease を書いた後に失敗したのかもしれないので、IPAM DEL を行い、記録を消してエラーを返します (IPAM plugin が無く、起動できなかったときは IPAM DEL を行いません)。IPAM plugin が応答の前に止まったとき (2 分の期限切れや signal) と、結果を読めず IPAM DEL も失敗したときは、lease が残っているかもしれないので記録を残し、DEL か掃除が lease を解放します
 2. IPAM ADD で IPv4 アドレスを得て、記録に書き足します。以降で失敗したときは DEL と同じ手順で巻き戻します
 3. veth を作り、pod 側の TX checksum offload を切ってから (`txChecksumOffload: true` なら切りません)、pod 側を設定します。作った直後の確認で失敗したときは、作った veth を消し、IPAM の lease と記録だけを戻します。消す前に veth が消えていても、消えたものとして扱います
-4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます。この ADD が VRF を作り、その後の bind を vinberod が拒否したときは、作った VRF を消します。誤った `tableId` の VRF が残ると、直した設定の ADD が失敗し続けるためです。ADD の前から kernel にあった VRF (`VrfCreate` は同じ名前の device を引き取ります) と、ほかの interface が入っている VRF は消しません。vinberod は VRF の有無を自分の記録で答えるので、ADD は bind の前に device を確かめます。device が Vinbero の外で消された、別の table で作り直された、同じ table で作り直された (ifindex が記録と違う) のどれかなら、その旨のエラーを返します。直すには vinberod を再起動します。再起動は、消えた device を作り直し、その VRF を指す SID も直します。同じ名前の device が VRF でないか別の table にある場合は、先にその device を消してください。残っていると vinberod は起動しません
+4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます。この ADD が VRF を作り、その後の bind を vinberod が拒否したときは、作った VRF を消します。誤った `tableId` の VRF が残ると、直した設定の ADD が失敗し続けるためです。ADD の前から kernel にあった VRF (`VrfCreate` は同じ名前の device を引き取ります) と、ほかの interface が入っている VRF は消しません。vinberod は VRF の有無を自分の記録で答えるので、ADD は bind の前に device を確かめます。device が Vinbero の外で消された、別の table で作り直された、同じ table で作り直された (ifindex が記録と違う) のどれかなら、その旨のエラーを返します。直すには vinberod を再起動します。再起動は、消えた device を作り直し、広告用の SID も割り当て直します。手で入れた SID は、その VRF を指していれば作り直してください ([vrf.md](vrf.md))。同じ名前の device が VRF でないか別の table にある場合は、先にその device を消してください。残っていると vinberod は起動しません
 5. VRF の device が `tableId` の table を持つ VRF として host にあることを確かめ、host veth を enslave し、`VrfAcAdd`、`DeviceAttach` を呼びます。AC には、veth が消えたら vinberod が外す印 (`remove_with_interface`) を付けます
 6. 最後に VRF table へ /32 と neighbour を入れます。veth が data plane に載ってから広告が出ます
 
@@ -111,13 +111,13 @@ vinberod に接続できない、または時間内に応答が無い (停止中
 3. vinberod の応答を待って `DeviceDetach` と `VrfAcRemove` をやり直します。待つのは、その停止で plugin が最初に vinberod に届かなかった時刻から 10 秒までです。vinberod が戻れば、普通の DEL と同じく終わります
 4. 応答が無いまま締切を過ぎても、記録を消して成功を返します。stderr に warning を出し、op log の `daemonUnreachable` を立てます
 
-停止は `dataDir` ごとに数えます。L3 mode の記録の片付け (DEL、ADD の巻き戻しや前の attachment の片付け、掃除。L2 mode の command の掃除も含みます) が vinberod に届かないまま上の順で進むと、`dataDir` の `.daemon-unreachable` に停止の始まりと、最後に届かなかった時刻を書きます。成功した ADD と、vinberod から応答を得た L3 mode の片付けと L3 mode の CHECK はこの file を消します。ただし、応答を得た呼び出しを始めた後に、別の command が vinberod に届かなかったと書いていれば、そちらが新しいので消しません。CHECK は書かず、L2 mode の片付けと CHECK は書きも消しもしません。最後に届かなかった時刻から 2 秒以内に attachment の lock ([lock](#lock)) を取った command は同じ停止の中にあります。2 秒より後に lock を取った command が vinberod に届かなければ、新しい停止を数えます。同じ停止の中の command は、ADD の配線 (netlink の手順を含みます。L2 mode も同じです) と、L3 mode の片付けの最初の試みを締切で切ります。締切まで 1 秒も無いときは 1 秒で切ります。L2 mode の片付けと、どちらの mode の CHECK も RPC を切りません。
+停止は `dataDir` ごとに数えます。L3 mode の記録の片付け (DEL、ADD の巻き戻しや前の attachment の片付け、掃除。L2 mode の command の掃除も含みます) が vinberod に届かないまま上の順で進むと、`dataDir` の `.daemon-unreachable` に停止の始まりと、最後に届かなかった時刻を書きます。成功した ADD と、vinberod から応答を得た L3 mode の片付けと L3 mode の CHECK はこの file を消します。ただし、応答を得た呼び出しを始めた後に、別の command が vinberod に届かなかったと書いていれば、そちらが新しいので消しません。CHECK は書かず、L2 mode の片付けと CHECK は書きも消しもしません。最後に届かなかった時刻から 2 秒以内に attachment の lock ([lock](#lock)) を取った command は同じ停止の中にあります。2 秒より後に lock を取った command が vinberod に届かなければ、新しい停止を数えます。同じ停止の中の command は、ADD の配線 (netlink の手順を含みます。L2 mode も同じです。bind を拒否された後の VRF の削除だけは、RPC の timeout まで待ちます) と、L3 mode の片付けの最初の試みを締切で切ります。締切まで 1 秒も無いときは 1 秒で切ります。L2 mode の片付けと、どちらの mode の CHECK も RPC を切りません。
 
 このため、止まっている (接続を拒む) vinberod では、同時に動く L3 mode の DEL も続けて来る DEL も同じ締切まで待ち、1 つずつ 10 秒待つことはありません。待つ間も、別の pod の command は進みます。同じ停止の中で締切の後に lock を取った DEL は待ちません。DEL の間が 2 秒より空けば、次の DEL は新しい停止としてまた 10 秒まで待ちます。vinberod が一度戻ってまた止まった場合は、その間に command が来なくても別の停止になります (1 つの command の実行中に戻ってまた止まった場合は同じ停止です)。lock を取ってから vinberod に届かないと分かるまでの時間 (遅い IPAM ADD など) では停止は区切れません。接続はできるのに応答しない vinberod では、各 RPC が timeout (10 秒) まで待ちます。停止の最初の L3 mode の DEL は `DeviceDetach` と `VrfAcRemove` で 20 秒かかり、その後に並んだ L3 mode の DEL は締切か 1 秒で切ります。L2 mode の DEL は 3 つの RPC で 30 秒かかります (`VrfAcRemove` が届かなければ、bridge member の削除は頼みません)。L2 mode の片付けと CHECK は停止を書かないので、それらが 2 秒より長く待った後の command は、新しい停止として数えます。L2 mode の network だけが使う `dataDir` では停止を数えないので、どの command も RPC ごとの timeout まで待ちます。
 
 vinberod に残る AC と attach は vinberod が自分で消します。AC は `remove_with_interface` 付きなので、vinberod は veth の消えた AC を、起動時の reconcile か、次の AC の RPC (同じ node の次の ADD や DEL) の reconcile で外します ([vrf.md](vrf.md#ingress-facet))。veth を、待つ前に消すのは、待つ間に vinberod が起動しても、起動時の reconcile が AC を外せるようにするためです。attach は、vinberod が link の削除を見て忘れ、再起動時にも interface の無い記録を捨てます ([device_attach.md](device_attach.md#消えた-interface-の後始末))。停止中に消した /32 は、vinberod が起動時に VRF table を読み直すので広告されません。
 
-vinberod が `VrfAcAdd` の応答で印を返さなかった場合 (印を知らない vinberod) と、記録に network configuration が無い場合 (前の版の plugin の記録) は、vinberod は AC を消しません。このときは上の順を取らず、`VrfAcRemove` が届くまで veth と IPAM の lease と記録を残してエラーを返します。
+vinberod が `VrfAcAdd` の応答で印を返さなかった場合 (印を知らない vinberod) と、記録に network configuration が無い場合 (前の版の plugin の記録。veth を作る前に止まった ADD の記録は除きます) は、vinberod は AC を消しません。このときは上の順を取らず、`VrfAcRemove` が届くまで veth と IPAM の lease と記録を残してエラーを返します。
 
 L3 mode の ADD の途中で vinberod に届かなかった場合も、veth、IPAM の lease、記録を待たずに片付けてから ADD のエラーを返します。AC は、`VrfAcAdd` より前なら足していないか、足していれば印付きです。L2 mode の ADD は、L2 mode の DEL と同じ順で巻き戻すので、vinberod に届かなければ記録を残してエラーを返します。
 
@@ -125,7 +125,7 @@ L3 mode の ADD の途中で vinberod に届かなかった場合も、veth、IP
 
 runtime の crash や node の再起動では、DEL が一度も来ないまま pod の netns が消えることがあります。veth の対は netns と一緒に消えるので、host veth の無い記録の pod はもう interface を持ちません。ADD と DEL は、前の掃除から 10 秒以上経っていれば、自分の処理の後に `dataDir` の記録を調べ、host veth が無いものを DEL と同じ手順で片付けます。IPAM DEL は、記録に残した ADD の network configuration と `CNI_ARGS` で、その pod の container ID と interface 名に対して実行します。vinberod には待たずに 1 回だけ頼みます。L3 mode の記録は、届かなくても lease と記録を片付けます (AC は上と同じく vinberod が外します)。L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録は、DEL と同じく vinberod に届くまで lease と記録を残し、次の掃除でやり直します。veth の MAC を持たない記録 (veth を作る前に止まった ADD の記録) は、mode によらず lease を解放して記録を消します ([ADD / DEL / CHECK](#add--del--check))。片付けた数は op log の `swept` に出ます。前の掃除の時刻は `dataDir` の `.swept` の mtime です。
 
-掃除は 1 回につき 5 秒で打ち切り、残りは次の掃除に回します。掃除は command の結果を返す前に走るので、node の再起動後に記録が多く残っていても、pod の ADD が runtime の期限を超えないようにするためです。期限は IPAM DEL と vinberod の RPC にも効き、期限が来ると IPAM plugin の process も止めて記録を残します。vinberod には記録 1 つにつき 2 秒まで頼みます。応答が無ければ、その回の掃除では以後 vinberod に頼まず、応答の要る記録 (L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録) を次の掃除に回し、残りの L3 mode の記録だけを片付けます。片付ける順は毎回変えるので、いつも期限まで終わらない記録があっても、ほかの記録の片付けは進みます。
+掃除は 1 回につき 5 秒で打ち切り、残りは次の掃除に回します。掃除は command の結果を返す前に走るので、node の再起動後に記録が多く残っていても、pod の ADD が runtime の期限を超えないようにするためです。期限は IPAM DEL と vinberod の RPC にも効き、期限が来ると IPAM plugin の process も止めて記録を残します。vinberod には記録 1 つにつき 2 秒まで頼みます。応答が無ければ、その回の掃除では以後 vinberod に頼まず、応答の要る記録 (L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録) を次の掃除に回し、応答の要らない記録だけを片付けます。片付ける順は毎回変えるので、いつも期限まで終わらない記録があっても、ほかの記録の片付けは進みます。
 
 pod の netns と一緒に kernel が消した /32 は、vinberod が link の削除を見て VRF table を読み直し、広告を取り下げます ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。DEL が netns より後に来た場合も同じです。
 
@@ -174,7 +174,7 @@ attachment の lock を持ったまま `dataDir` の lock を取ることはあ�
 
 時刻は wall clock (UTC) と `CLOCK_MONOTONIC` の ns (`monoNs`) の 2 つです。`monoNs` は wall clock を合わせ直しても戻ったり飛んだりせず、同じ kernel の上の process どうし (time namespace を分けていない container を含む) で引き算できます。
 
-network configuration が読めない (JSON の誤りや必須 field の欠落) command は、file の path が分からないので記録しません。file に書けなくても command の結果は変わらず、plugin は stderr に warning を出すだけです。path は通常の file でなければなりません。symlink は辿らず、FIFO などには書きません。plugin は追記するだけで file を回転しないので、大きくなったら運用側で切り詰めます。書き込みは `O_APPEND` で、1 行を 1 回の write で書きます。並行する command の行は混ざらず、切り詰めた後の行は file の先頭から続きます。
+network configuration が読めない command (JSON の誤り。ADD と CHECK では必須 field の欠落も含みます) は、file の path が分からないので記録しません。file に書けなくても command の結果は変わらず、plugin は stderr に warning を出すだけです。path は通常の file でなければなりません。symlink は辿らず、FIFO などには書きません。plugin は追記するだけで file を回転しないので、大きくなったら運用側で切り詰めます。書き込みは `O_APPEND` で、1 行を 1 回の write で書きます。並行する command の行は混ざらず、切り詰めた後の行は file の先頭から続きます。
 
 ## vinberod 側に必要な設定
 

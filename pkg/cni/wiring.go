@@ -187,8 +187,9 @@ func (p *Plugin) lease(ctx context.Context, store *Store, conf *NetConf, args *s
 // record stays, for DEL and the sweep, when the lease may still be there: the
 // plugin was killed (it may hang again, so IPAM DEL is left to them too), or
 // IPAM DEL failed as well. When the plugin itself answered both with an
-// error, the record goes: a configuration it refuses would fail every later
-// IPAM DEL alike.
+// error, and does not call the second transient, the record goes: a
+// configuration it refuses would fail every later IPAM DEL alike, and each
+// retry of the pod would leave one more record.
 func (p *Plugin) undoFailedIPAM(ctx context.Context, store *Store, a Attachment, u undo, addErr error) {
 	switch {
 	case errors.Is(addErr, errIPAMKilled):
@@ -199,7 +200,7 @@ func (p *Plugin) undoFailedIPAM(ctx context.Context, store *Store, a Attachment,
 		if err != nil {
 			warnf("release the address of container %s interface %s after the failed IPAM ADD: %v", a.ContainerID, a.IfName, err)
 		}
-		if err != nil && (!ipamAnswered(addErr) || !ipamAnswered(err)) {
+		if err != nil && (!ipamAnswered(addErr) || !ipamAnswered(err) || ipamSaysRetry(err)) {
 			return
 		}
 	}
@@ -364,35 +365,38 @@ func (p *Plugin) makeVRF(ctx context.Context, daemon Daemon, conf *NetConf, b *B
 	if err != nil {
 		return err
 	}
-	created, err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID)
-	if err != nil || b == nil {
+	ifindex, created, err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID)
+	if err != nil {
 		return err
 	}
-	if err := p.Net.CheckVRF(conf.VRF, conf.TableID, 0); err != nil {
+	if err := p.Net.CheckVRF(conf.VRF, conf.TableID, ifindex); err != nil || b == nil {
 		return err
 	}
 	err = daemon.EnsureBinding(ctx, *b)
 	if err != nil && created && !hadDevice && !daemonUnreachable(err) {
 		// vinberod just answered: what is left of ctx does not matter.
-		if derr := p.deleteUnusedVRF(context.WithoutCancel(ctx), daemon, conf.VRF); derr != nil {
+		if derr := p.deleteUnusedVRF(context.WithoutCancel(ctx), daemon, conf, ifindex); derr != nil {
 			warnf("vrf %s, created for a binding vinberod refused, stays: %v", conf.VRF, derr)
 		}
 	}
 	return err
 }
 
-// deleteUnusedVRF deletes a VRF without ports. An ADD of another pod whose
-// network has no binding may have put its veth there meanwhile; vinberod
-// does not know the port before its AC.
-func (p *Plugin) deleteUnusedVRF(ctx context.Context, daemon Daemon, vrf string) error {
-	used, err := p.Net.HasPorts(vrf)
+// deleteUnusedVRF deletes the VRF made with ifindex if it has no ports. An
+// ADD of another pod whose network has no binding may have put its veth
+// there meanwhile; vinberod does not know the port before its AC.
+func (p *Plugin) deleteUnusedVRF(ctx context.Context, daemon Daemon, conf *NetConf, ifindex uint32) error {
+	if err := p.Net.CheckVRF(conf.VRF, conf.TableID, ifindex); err != nil {
+		return err
+	}
+	used, err := p.Net.HasPorts(conf.VRF)
 	if err != nil {
 		return err
 	}
 	if used {
 		return fmt.Errorf("it has ports")
 	}
-	return daemon.DeleteVRF(ctx, vrf)
+	return daemon.DeleteVRF(ctx, conf.VRF)
 }
 
 // podAddress picks the IPv4 address from the IPAM result and the routes

@@ -29,7 +29,7 @@ func (f *fakeVrfClient) VrfShow(context.Context, *connect.Request[v1.VrfShowRequ
 
 func (f *fakeVrfClient) VrfCreate(context.Context, *connect.Request[v1.VrfCreateRequest]) (*connect.Response[v1.VrfCreateResponse], error) {
 	f.creates++
-	return connect.NewResponse(&v1.VrfCreateResponse{}), nil
+	return connect.NewResponse(&v1.VrfCreateResponse{Created: []*v1.Vrf{{Name: "tenant-a", TableId: 100, Ifindex: 7}}}), nil
 }
 
 func (f *fakeVrfClient) VrfDelete(_ context.Context, req *connect.Request[v1.VrfDeleteRequest]) (*connect.Response[v1.VrfDeleteResponse], error) {
@@ -92,9 +92,12 @@ func TestEnsureVRF(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			vrf := &fakeVrfClient{vrfs: tc.vrfs}
 			d := &rpcDaemon{vrf: vrf, timeout: time.Second}
-			created, err := d.EnsureVRF(context.Background(), "tenant-a", 100)
+			ensured, created, err := d.EnsureVRF(context.Background(), "tenant-a", 100)
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Errorf("err = %v, want %q", err, tc.wantErr)
+			}
+			if (ensured == 7) != (err == nil) {
+				t.Errorf("ifindex = %d, %v", ensured, err)
 			}
 			if vrf.creates != tc.creates || created != tc.created {
 				t.Errorf("creates = %d, created %v, want %d, %v", vrf.creates, created, tc.creates, tc.created)
@@ -144,7 +147,7 @@ func TestEnsureChecksDoNotDumpLinks(t *testing.T) {
 	}}}}
 	d := &rpcDaemon{vrf: vrf, timeout: time.Second}
 	ctx := context.Background()
-	if _, err := d.EnsureVRF(ctx, "tenant-a", 100); err != nil || vrf.creates != 0 {
+	if _, _, err := d.EnsureVRF(ctx, "tenant-a", 100); err != nil || vrf.creates != 0 {
 		t.Fatalf("EnsureVRF = %v, creates %d", err, vrf.creates)
 	}
 	if err := d.EnsureBridgeDomain(ctx, "tenant-a", "br-a", 10); err != nil {

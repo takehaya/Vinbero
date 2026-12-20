@@ -58,7 +58,7 @@ func TestIPAMHelperProcess(t *testing.T) {
 // more.
 func TestKilledPluginKillsItsIPAM(t *testing.T) {
 	dir := installIPAM(t, `cd "${0%/*}"
-readlink /proc/$$/fd/3 > lockfile
+readlink /proc/$$/fd/3 /proc/$$/fd/4 > lockfile
 : > started
 while [ ! -e go ]; do read -r _ < /proc/uptime; done
 : > lease
@@ -76,8 +76,9 @@ while [ ! -e go ]; do read -r _ < /proc/uptime; done
 	_ = helper.Wait()
 
 	s := &Store{Dir: store}
-	if got, _ := os.ReadFile(filepath.Join(dir, "lockfile")); strings.TrimSpace(string(got)) != s.lockPath("c1", "net1") {
-		t.Errorf("the IPAM plugin holds %q, want the attachment lock", got)
+	want := s.lockPath("c1", "net1") + "\n" + filepath.Join(store, compatLockFile) + "\n"
+	if got, _ := os.ReadFile(filepath.Join(dir, "lockfile")); string(got) != want {
+		t.Errorf("the IPAM plugin holds %q, want the attachment lock and the one under it", got)
 	}
 	locked := make(chan error, 1)
 	go func() {
@@ -166,7 +167,10 @@ func TestIPAMExecResultAndErrors(t *testing.T) {
 // does not decode has: ADD runs IPAM DEL, and keeps its record when that
 // leaves a doubt.
 func TestFailedIPAMAddReleasesTheLease(t *testing.T) {
-	const fail = `{"code":11,"msg":"no"}`
+	const (
+		fail  = `{"code":7,"msg":"bad range"}`
+		retry = `{"code":11,"msg":"try again"}`
+	)
 	for _, tc := range []struct {
 		name, add, del string
 		dels           int
@@ -176,6 +180,7 @@ func TestFailedIPAMAddReleasesTheLease(t *testing.T) {
 		{"result does not decode, DEL fails", `echo '{"cniVersion":"1.0.0","ips":['`, `echo '` + fail + `'; exit 1`, 1, true},
 		{"error after the lease", `echo '` + fail + `'; exit 1`, ``, 1, false},
 		{"error from both", `echo '` + fail + `'; exit 1`, `echo '` + fail + `'; exit 1`, 1, false},
+		{"error, then DEL to be retried", `echo '` + retry + `'; exit 1`, `echo '` + retry + `'; exit 1`, 1, true},
 		{"error, then DEL killed", `echo '` + fail + `'; exit 1`, `kill -9 $$`, 1, true},
 		{"killed", `kill -9 $$`, ``, 0, true},
 	} {
@@ -217,31 +222,33 @@ fi
 	})
 }
 
-// lockIPAM reports the calls whose context does not carry the attachment
-// lock for the IPAM plugin to inherit.
+// lockIPAM reports the calls whose context does not carry the lock of the
+// attachment they are for, for the IPAM plugin to inherit.
 type lockIPAM struct {
 	fakeIPAM
 	t *testing.T
 }
 
-func (f lockIPAM) held(ctx context.Context, call string) {
-	if l, ok := ctx.Value(heldLockKey{}).(*os.File); !ok || l == nil {
-		f.t.Errorf("IPAM %s runs without the attachment lock", call)
+func (f lockIPAM) held(ctx context.Context, call, containerID string) {
+	if !slices.ContainsFunc(heldLocks(ctx), func(l *os.File) bool {
+		return strings.HasPrefix(filepath.Base(l.Name()), containerID)
+	}) {
+		f.t.Errorf("IPAM %s runs without the lock of %s", call, containerID)
 	}
 }
 
 func (f lockIPAM) Add(ctx context.Context, typ string, conf []byte) (*current.Result, error) {
-	f.held(ctx, "ADD")
+	f.held(ctx, "ADD", "c")
 	return f.fakeIPAM.Add(ctx, typ, conf)
 }
 
 func (f lockIPAM) Del(ctx context.Context, typ string, conf []byte, o Owner) error {
-	f.held(ctx, "DEL of "+o.ContainerID)
+	f.held(ctx, "DEL", o.ContainerID)
 	return f.fakeIPAM.Del(ctx, typ, conf, o)
 }
 
 func (f lockIPAM) Check(ctx context.Context, typ string, conf []byte) error {
-	f.held(ctx, "CHECK")
+	f.held(ctx, "CHECK", "c")
 	return f.fakeIPAM.Check(ctx, typ, conf)
 }
 
@@ -251,7 +258,12 @@ func TestIPAMRunsUnderTheAttachmentLock(t *testing.T) {
 	sweepEvery(t, 0)
 	p, r, _ := newTestPlugin(t, "10.100.1.5/24")
 	p.IPAM = lockIPAM{fakeIPAM{r: r, ip: "10.100.1.5/24"}, t}
-	addGone(t, p, r, ModeL3, 1)
+	gone := testArgs("c0", "tenant-a", 100, "")
+	if _, err := p.Add(gone); err != nil {
+		t.Fatal(err)
+	}
+	host, _ := vethNames("c0", "net1")
+	delete(r.links, host)
 	for _, args := range []*skel.CmdArgs{testArgs("c1", "tenant-a", 100, ""), testArgsL2("c2", "")} {
 		if _, err := p.Add(args); err != nil {
 			t.Fatal(err)
@@ -263,7 +275,7 @@ func TestIPAMRunsUnderTheAttachmentLock(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !slices.ContainsFunc(r.ipamDels, func(o Owner) bool { return strings.HasPrefix(o.ContainerID, "gone") }) {
+	if !slices.ContainsFunc(r.ipamDels, func(o Owner) bool { return o.ContainerID == "c0" }) {
 		t.Error("the sweep did not run")
 	}
 }

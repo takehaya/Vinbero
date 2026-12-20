@@ -45,10 +45,11 @@ type recorder struct {
 	// links are the host veths the fake netlink has (CreateVeth adds,
 	// DeleteVeth removes).
 	links map[string]bool
-	// vrfErr is what checking the VRF's device finds, and vrfPorts whether
-	// the VRF has ports.
-	vrfErr   error
-	vrfPorts bool
+	// vrfErr is what checking the VRF's device finds after vrfErrAfter
+	// checks, and vrfPorts whether the VRF has ports.
+	vrfErr                 error
+	vrfErrAfter, vrfChecks int
+	vrfPorts               bool
 	// ipamDels are the owners IPAM DEL released, in order, and
 	// ipamDelConfs the network configurations it read.
 	ipamDels     []Owner
@@ -126,8 +127,16 @@ func (f fakeNet) EnslaveHost(hostIf, vrf string, _ uint32) error {
 }
 
 // CheckVRF and HasPorts are not logged: most tests do not care.
-func (f fakeNet) CheckVRF(string, uint32, uint32) (err error) {
-	f.r.locked(func() { err = f.r.vrfErr })
+func (f fakeNet) CheckVRF(_ string, _, ifindex uint32) (err error) {
+	f.r.locked(func() {
+		f.r.vrfChecks++
+		if f.r.vrfErr != nil && f.r.vrfChecks > f.r.vrfErrAfter {
+			err = f.r.vrfErr
+		}
+	})
+	if ifindex != 7 {
+		return fmt.Errorf("the VRF's device checked with ifindex %d, not the one vinberod has", ifindex)
+	}
 	return err
 }
 func (f fakeNet) HasPorts(string) (used bool, err error) {
@@ -264,11 +273,11 @@ func (f *fakeDaemon) VRFReady(ctx context.Context, name string, _ uint32) (uint3
 func (f *fakeDaemon) BindingReady(_ context.Context, b Binding) (bool, error) {
 	return f.ready, f.r.do("rpc vrf-bgp-list %s", b.VRF)
 }
-func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) (bool, error) {
+func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) (uint32, bool, error) {
 	if err := f.r.hang(ctx, "vrf-create"); err != nil {
-		return false, err
+		return 0, false, err
 	}
-	return !f.known, f.r.do("rpc vrf-create %s %d", name, table)
+	return 7, !f.known, f.r.do("rpc vrf-create %s %d", name, table)
 }
 func (f *fakeDaemon) DeleteVRF(_ context.Context, name string) error {
 	return f.r.do("rpc vrf-delete %s", name)
