@@ -64,7 +64,7 @@ func ValidateIPv6NextHop(nextHop string) (netip.Addr, error) {
 // as GoBGP applies it): multicast, and IPv4 in 0.0.0.0/8 or 240.0.0.0/4 other
 // than 0.0.0.0 itself, and :: with a zone and ::ffff:0.0.0.0, which GoBGP
 // does not replace and sends as unspecified. An IPv4-mapped address is checked
-// as the IPv4 address that is sent.
+// as the IPv4 address that a receiver reads in it.
 func ValidateNextHop(nextHop string) (netip.Addr, error) {
 	if nextHop == "" {
 		return netip.Addr{}, errors.New("is required")
