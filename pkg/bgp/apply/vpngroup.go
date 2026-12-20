@@ -279,12 +279,16 @@ func (t *vpnGroupTable) unstick(dk vpnDestKey, rk vpnRouteKey) {
 }
 
 // settled drops the records kept to retry a removal from dk, now that the
-// data plane holds dk without those paths, or not at all.
-func (t *vpnGroupTable) settled(dk vpnDestKey) {
+// data plane holds dk without those paths, or not at all. The record of a path
+// keep reports, one the trigger in place still mirrors, stays.
+func (t *vpnGroupTable) settled(dk vpnDestKey, keep func(vpnPathKey) bool) {
 	for rk := range t.stuck[dk] {
+		if keep != nil && keep(rk.path) {
+			continue
+		}
 		t.setPlaced(rk, slices.DeleteFunc(slices.Clone(t.placed[rk]), func(v uint32) bool { return v == dk.vrf }))
+		t.unstick(dk, rk)
 	}
-	delete(t.stuck, dk)
 }
 
 // groupOwner is the owner every group this table writes carries. It is
@@ -662,6 +666,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// still names the path and policy it mirrored.
 	d.stampGroup(ms)
 	a.releaseHeldPolicies(d, d.triggerSteer)
+	a.vpnGroups.settled(dk, d.triggerNames)
 	d.src, d.hasSrc = src, true
 
 	// The trigger mirrors the first member so the fallback forwards the same
@@ -687,7 +692,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	d.setTrigger(ms[0])
 	d.stampOnly(ms)
 	a.releaseHeldPolicies(d, nil)
-	a.vpnGroups.settled(dk)
+	a.vpnGroups.settled(dk, nil)
 	a.dropRetainedTriggerLocked(dk)
 	a.logger.Info("VPN prefix programmed",
 		zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Int("paths", len(ms)),
@@ -805,7 +810,7 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	a.prober.Unregister(d.groupID)
 	a.releaseHeldPolicies(d, nil)
 	delete(a.vpnGroups.dests, dk)
-	a.vpnGroups.settled(dk)
+	a.vpnGroups.settled(dk, nil)
 	a.vpnGroups.freeIDs = append(a.vpnGroups.freeIDs, d.groupID)
 	if d.groupWritten {
 		a.vpnGroups.freed = true

@@ -914,6 +914,83 @@ func TestVPNGroup_EvictedReadvertisementOfAStuckPathKeepsItsRecord(t *testing.T)
 	}
 }
 
+// A path withdrawn from a prefix whose group was never written leaves no
+// record: there is nothing of it in the data plane to remove.
+func TestVPNGroup_WithdrawFromAnUnwrittenPrefixLeavesNoRecord(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fillPathBound(a, prefix)
+	for i := range 4 {
+		rd := fmt.Sprintf("65000:%d", 900+i)
+		a.Apply(vpnEvent(prefix, rd, "fd00:1:1:0::", "fd00::900", false))
+		a.Apply(vpnEvent(prefix, rd, "fd00:1:1:0::", "fd00::900", true))
+	}
+	// The first pushed out the path that came last; the others found room.
+	if len(a.vpnGroups.stuck) != 0 || len(a.vpnGroups.placed) != maxPathsPerDest-1 {
+		t.Errorf("%d stuck and %d placed records, want 0 and %d", len(a.vpnGroups.stuck), len(a.vpnGroups.placed), maxPathsPerDest-1)
+	}
+}
+
+// Once the group is written without the paths whose removal failed, their
+// records go, although the trigger write that follows fails: only the path
+// the trigger in place mirrors keeps its record.
+func TestVPNGroup_FailedRemovalIsForgottenOnceTheGroupIsWritten(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	for i := range 4 { // 65000:0 comes first, and the trigger mirrors it
+		a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", i), fmt.Sprintf("fd00:1:1:1%02x::", i), fmt.Sprintf("fd00::%x", i+1), false))
+	}
+	fh.putEcmpErr = errors.New("map busy")
+	a.Apply(vpnEvent(prefix, "65000:0", "fd00:1:1:100::", "fd00::1", true))
+	a.Apply(vpnEvent(prefix, "65000:2", "fd00:1:1:102::", "fd00::3", true))
+	if n := len(a.vpnGroups.stuck[vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}]); n != 2 {
+		t.Fatalf("%d stuck records, want 2", n)
+	}
+	fh.putEcmpErr = nil
+	fh.createErr = errors.New("trigger map busy")
+	if err := a.ReconcileTracked(); err == nil {
+		t.Fatal("ReconcileTracked succeeded although the trigger write fails")
+	}
+	stuck := a.vpnGroups.stuck[vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}]
+	if _, trigger := stuck[vpnRouteKey{family: bgp.FamilyVPNv4, prefix: prefix, path: vpnPathKey{rd: "65000:0", source: bgp.PathSource{Peer: netip.MustParseAddr("fd00::1")}}}]; len(stuck) != 1 || !trigger {
+		t.Errorf("stuck records = %v, want the trigger's path alone", stuck)
+	}
+	if n := len(a.vpnGroups.placed); n != 3 {
+		t.Errorf("%d placed records, want the 2 paths held and the trigger's", n)
+	}
+}
+
+// While the trigger cannot be written, a member that leaves (withdrawn, or
+// pushed out at the bound) is gone from the data plane once the group is
+// written without it, so it keeps no record.
+func TestVPNGroup_MemberLeavingWhileTheTriggerFailsKeepsNoRecord(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	fh.createErr = errors.New("trigger map busy")
+	// Paths sharing one SID are one member: the one that comes last is the
+	// second member.
+	for i := range maxPathsPerDest - 1 {
+		a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", i), "fd00:1:1:100::", fmt.Sprintf("fd00::%x", i+1), false))
+	}
+	a.Apply(vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false))
+	groupID := a.vpnGroups.dests[vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}].groupID
+	if sids := groupSIDs(t, fh, groupID); !slices.Contains(sids, "fd00:1:1:f00::") {
+		t.Fatalf("members = %v, want the last path among them", sids)
+	}
+	a.Apply(vpnEvent(prefix, "65000:900", "fd00:1:1:200::", "fd00::900", false)) // pushes it out
+	a.Apply(vpnEvent(prefix, "65000:900", "fd00:1:1:200::", "fd00::900", true))
+	if sids := groupSIDs(t, fh, groupID); len(sids) != 1 {
+		t.Fatalf("members = %v, want the group written without the paths that left", sids)
+	}
+	if len(a.vpnGroups.stuck) != 0 || len(a.vpnGroups.placed) != maxPathsPerDest-1 {
+		t.Errorf("%d stuck and %d placed records, want 0 and %d", len(a.vpnGroups.stuck), len(a.vpnGroups.placed), maxPathsPerDest-1)
+	}
+}
+
 // A path that was a member until paths before it took its place is not in the
 // group as last written, so its policy is not held when it leaves.
 func TestVPNGroup_PolicyOfAFormerMemberIsNotHeld(t *testing.T) {

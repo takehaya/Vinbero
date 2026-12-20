@@ -450,10 +450,13 @@ func (a *Applier) removeVPNPath(dk vpnDestKey, pk vpnPathKey) bool {
 		// to release.
 		a.holdPolicy(d, old)
 	}
-	// A group written without the path holds nothing of it even when the
-	// trigger write then failed, unless the trigger mirrors the path.
+	// A path never stamped is not in the data plane, and a group written
+	// without the path holds nothing of it even when the trigger write then
+	// failed, unless the trigger mirrors the path. The last path stays
+	// recorded while the retirement fails, so that its withdraw retries it.
 	gen := d.groupWrites
-	ok := a.reconcileVPNGroup(dk, d) || a.vpnGroups.dests[dk] == nil || d.writtenWithout(gen, pk)
+	ok := a.reconcileVPNGroup(dk, d) || a.vpnGroups.dests[dk] == nil ||
+		(len(d.paths) > 0 && old != nil && !old.stamped) || d.writtenWithout(gen, pk)
 	a.vpnGroups.roomAfterRemoval(dk)
 	return ok
 }
