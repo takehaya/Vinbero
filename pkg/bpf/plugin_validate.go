@@ -445,8 +445,8 @@ func knownSubprogNames(ins asm.Instructions) map[string]struct{} {
 
 // roViolation describes one disallowed map write detected during static
 // analysis. Aggregated across the program so a single error message can
-// list every offender; mapName == "" means the store target could not be
-// resolved to a static map reference.
+// list every offender; mapName == "" means the target of the store, or the
+// map a map helper changes, could not be resolved to a static map reference.
 type roViolation struct {
 	insIdx  int
 	mapName string
@@ -469,6 +469,42 @@ const roRegisterCount = 11 // R0..R10
 type roRegisterIdentity struct {
 	mapName string
 	seeded  bool
+	// others says that, on another path into a jump target, the register
+	// held something else than mapName: another map, or a value the scan
+	// could not resolve (unresolved). The join keeps in mapName the map
+	// whose write is the worst (roJoin).
+	others, unresolved bool
+}
+
+// roRank orders what a write through a register may hit: an integrity map, a
+// read-only map, another map, nothing that is known.
+func roRank(id roRegisterIdentity, roMaps map[string]struct{}) int {
+	switch _, ro := roMaps[id.mapName]; {
+	case id.mapName == "":
+		return 0
+	case !ro:
+		return 1
+	}
+	if _, integrity := integrityMapNames[id.mapName]; integrity {
+		return 3
+	}
+	return 2
+}
+
+// roJoin returns what a register holds where two paths meet with a and b: the
+// one whose write is worse, which also may be the other.
+func roJoin(a, b roRegisterIdentity, roMaps map[string]struct{}) roRegisterIdentity {
+	if a == b {
+		return a
+	}
+	w := a
+	if roRank(b, roMaps) > roRank(a, roMaps) {
+		w = b
+	}
+	w.others = a.others || b.others || a.mapName != b.mapName
+	w.unresolved = a.unresolved || b.unresolved || a.mapName == "" || b.mapName == ""
+	w.seeded = a.seeded || b.seeded
+	return w
 }
 
 func stepROStore(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) {
@@ -598,22 +634,27 @@ type roJumps struct {
 // what a jump brings, and a few are enough for the loops a compiler emits.
 const maxROPasses = 16
 
-// enter replaces regs at an instruction that only jumps lead to: the one before
-// it ends another path, whose registers say nothing about this one. Until the
-// jumps to it were seen, nothing reaches it.
+// enter sets regs at a jump target to what the jumps there bring, joined with
+// what the instruction before it leaves when it continues to it. Where only
+// jumps lead, the one before ends another path, whose registers say nothing
+// about this one; until the jumps to it were seen, nothing reaches it.
 func (f *roJumps) enter(offset asm.RawInstructionOffset, regs *[roRegisterCount]roRegisterIdentity) {
-	if !f.ended {
-		return
-	}
-	if held := f.regs[offset]; held != nil {
+	held := f.regs[offset]
+	switch {
+	case held == nil && f.ended:
+		*regs = [roRegisterCount]roRegisterIdentity{}
+	case held == nil:
+	case f.ended:
 		*regs = *held
-		return
+	default:
+		for r := range regs {
+			regs[r] = roJoin(regs[r], held[r], f.roMaps)
+		}
 	}
-	*regs = [roRegisterCount]roRegisterIdentity{}
 }
 
-// leave records where the instruction in at offset jumps to. Of two jumps to
-// one place, a read-only map counts before another map, and that before none.
+// leave records where the instruction in at offset jumps to, joining what two
+// jumps to one place bring (roJoin).
 func (f *roJumps) leave(
 	in *asm.Instruction, offset asm.RawInstructionOffset, regs *[roRegisterCount]roRegisterIdentity,
 ) {
@@ -631,10 +672,8 @@ func (f *roJumps) leave(
 		return
 	}
 	for r := range held {
-		_, heldRO := f.roMaps[held[r].mapName]
-		_, ro := f.roMaps[regs[r].mapName]
-		if held[r].mapName == "" && regs[r].mapName != "" || ro && !heldRO {
-			held[r] = regs[r]
+		if joined := roJoin(held[r], regs[r], f.roMaps); joined != held[r] {
+			held[r] = joined
 			f.grew = true
 		}
 	}
@@ -766,19 +805,19 @@ func checkStoreInstruction(
 		return roViolation{}, false
 	}
 	dst := int(in.Dst)
-	var mapName string
+	var id roRegisterIdentity
 	if dst >= 0 && dst < len(regs) {
-		mapName = regs[dst].mapName
+		id = regs[dst]
 	}
-	if mapName == "" {
-		if mainBody {
-			return roViolation{insIdx: idx, fatal: true}, true
-		}
-		return roViolation{}, false
+	// A target that may be one the scan could not resolve is refused in the
+	// entry body, also beside a map it did resolve.
+	unresolved := mainBody && (id.mapName == "" || id.unresolved)
+	if _, ro := roMaps[id.mapName]; ro {
+		_, integrity := integrityMapNames[id.mapName]
+		return roViolation{insIdx: idx, mapName: id.mapName, fatal: integrity || unresolved}, true
 	}
-	if _, ro := roMaps[mapName]; ro {
-		_, integrity := integrityMapNames[mapName]
-		return roViolation{insIdx: idx, mapName: mapName, fatal: integrity}, true
+	if unresolved {
+		return roViolation{insIdx: idx, fatal: true}, true
 	}
 	return roViolation{}, false
 }
@@ -805,18 +844,15 @@ func checkCallWrites(
 			continue
 		}
 		mapName := regs[r].mapName
-		if mapName == "" {
-			if mainBody && r == asm.R1 && mutates {
-				out = append(out, roViolation{insIdx: idx, arg: r, call: callName(in), fatal: true})
-			}
-			continue
-		}
+		unresolved := mainBody && r == asm.R1 && mutates && (mapName == "" || regs[r].unresolved)
 		if _, ro := roMaps[mapName]; ro {
 			_, integrity := integrityMapNames[mapName]
 			out = append(out, roViolation{
 				insIdx: idx, mapName: mapName, arg: r, call: callName(in),
-				changesMap: r == asm.R1 && mutates, fatal: integrity,
+				changesMap: r == asm.R1 && mutates, fatal: integrity || unresolved,
 			})
+		} else if unresolved {
+			out = append(out, roViolation{insIdx: idx, arg: r, call: callName(in), fatal: true})
 		}
 	}
 	return out
@@ -849,6 +885,11 @@ func (v roViolation) String() string {
 				"rather than assumed safe", v.insIdx, v.call, v.arg)
 	case v.arg == asm.R0:
 		return fmt.Sprintf("instruction #%d: store into read-only map %q", v.insIdx, v.mapName)
+	case v.call == asm.FnForEachMapElem.String():
+		return fmt.Sprintf(
+			"instruction #%d: %s hands its callback a pointer to each value of read-only map %q, "+
+				"which the check does not follow; read the values with bpf_map_lookup_elem instead",
+			v.insIdx, v.call, v.mapName)
 	case v.changesMap:
 		return fmt.Sprintf("instruction #%d: %s changes read-only map %q (argument %s)",
 			v.insIdx, v.call, v.mapName, v.arg)
@@ -909,9 +950,11 @@ func formatROViolations(specName string, violations []roViolation) error {
 // integrity-map write hidden in a noinline helper is caught, not only one in
 // the entry body. An unresolved store is flagged fail-closed in the entry
 // body (it cannot be proven to miss an integrity map) but not inside a
-// subprogram when its argument remains unresolved. The only added rejection
-// is an RO shared-map write through a directly passed, resolved pointer;
-// everything else accepted by this check remains accepted.
+// subprogram when its argument remains unresolved.
+//
+// At a jump target the registers are the join of every path into it (roJoin):
+// a read-only map on any of them is a write into it, and a value that could
+// not be resolved on one of them makes an entry-body write unresolved.
 //
 // Historically this scanned only the entry body: the epilogue body appended
 // after it stores to slot_stats_* through a map pointer passed as an argument,
@@ -979,7 +1022,7 @@ func checkROInstruction(
 	if v, bad := checkStoreInstruction(in, idx, regs, mainBody, roMaps); bad {
 		out = append(out, v)
 	}
-	if !onlyQueries(in, coll, regs[asm.R1].mapName) {
+	if regs[asm.R1].others || !onlyQueries(in, coll, regs[asm.R1].mapName) {
 		out = append(out, checkCallWrites(in, writtenArgs(in, coll), idx, regs, mainBody, roMaps)...)
 	}
 	return out
