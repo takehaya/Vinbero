@@ -209,4 +209,11 @@ func TestLockInstanceWithUnwritableStateDirectory(t *testing.T) {
 		l.Release()
 		t.Error("a second daemon was let in on a state file whose lock it can only read")
 	}
+	if err := os.Chmod(held+".lock", 0); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := LockInstance(lockConfig(held, filepath.Join(dir, "pin-d"), true), zap.NewNop()); err == nil {
+		l.Release()
+		t.Error("a second daemon was let in on a state file whose lock it cannot open")
+	}
 }

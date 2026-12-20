@@ -61,10 +61,11 @@ func (l *InstanceLock) Release() {
 // disabled (no bpffs), there is nothing there for anyone, and only the state
 // file is locked.
 //
-// A state directory that cannot be written (read-only, or no permission)
-// does not stop the start, which works without one: if no lock file is
-// there to lock, it is logged and only the pin directory is locked. This
-// daemon cannot overwrite another's state file there.
+// A state directory that cannot be written (read-only, full, or no
+// permission) does not stop the start, which works without one: if no lock
+// file is there to lock, it is logged and only the pin directory is locked.
+// The state file then stays unlocked until the next start, even if the
+// directory becomes writable meanwhile.
 func LockInstance(cfg *config.Config, logger *zap.Logger) (*InstanceLock, error) {
 	l := &InstanceLock{}
 	f, err := lockStateFile(StatePath(cfg))
@@ -72,7 +73,7 @@ func LockInstance(cfg *config.Config, logger *zap.Logger) (*InstanceLock, error)
 	case err == nil:
 		l.files = append(l.files, f)
 	case isUnwritable(err):
-		logger.Warn("the state directory cannot be written, so the state file is not locked and changes to it will not be saved",
+		logger.Warn("the state directory cannot be written, so the state file is not locked; restart vinberod once the directory is writable",
 			zap.Error(err))
 	default:
 		return nil, err
@@ -108,16 +109,25 @@ func lockStateFile(statePath string) (*os.File, error) {
 		return f, err
 	}
 	f, rerr := lockPath(path, os.O_RDONLY|unix.O_NOFOLLOW, what, statePath, setting)
-	if errors.Is(rerr, fs.ErrNotExist) {
+	switch {
+	case rerr == nil:
+		return f, nil
+	case errors.Is(rerr, fs.ErrNotExist):
 		return nil, err
+	case isUnwritable(rerr):
+		// The lock file is there, and another vinberod may hold it. %v, so
+		// the caller does not take this for a directory without one.
+		return nil, fmt.Errorf("the lock file exists but cannot be opened: %v", rerr)
+	default:
+		return nil, rerr
 	}
-	return f, rerr
 }
 
-// isUnwritable reports whether err says that a path is on a read-only file
-// system or not this process's to write.
+// isUnwritable reports whether err says that a path is on a read-only or
+// full file system, or not this process's to write.
 func isUnwritable(err error) bool {
-	return errors.Is(err, unix.EROFS) || errors.Is(err, fs.ErrPermission)
+	return errors.Is(err, unix.EROFS) || errors.Is(err, fs.ErrPermission) ||
+		errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT)
 }
 
 // stateLockPath is the lock file of the state file statePath: beside it in
