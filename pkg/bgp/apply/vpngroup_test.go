@@ -620,3 +620,24 @@ func TestVPNGroup_PolicyIDIsHeldUntilTheGroupIsWrittenWithoutIt(t *testing.T) {
 		})
 	}
 }
+
+// A withdrawn path whose removal failed stays recorded so that another
+// withdraw retries it. Once the prefix is written without it, the record goes.
+func TestVPNGroup_FailedRemovalIsForgottenOnceWritten(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:2", "fd00:1:1:b::", "fd00::2", false))
+	fh.putEcmpErr = errors.New("map busy")
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:2", "fd00:1:1:b::", "fd00::2", true))
+	if len(a.vpnGroups.placed) != 2 || len(a.vpnGroups.stuck) != 1 {
+		t.Fatalf("after the failed removal: %d placed, %d stuck; want 2 and 1", len(a.vpnGroups.placed), len(a.vpnGroups.stuck))
+	}
+	fh.putEcmpErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if len(a.vpnGroups.placed) != 1 || len(a.vpnGroups.stuck) != 0 {
+		t.Errorf("after the tracked pass: %d placed, %d stuck; want 1 and 0", len(a.vpnGroups.placed), len(a.vpnGroups.stuck))
+	}
+}

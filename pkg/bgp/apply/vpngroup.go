@@ -151,8 +151,8 @@ type vpnGroupTable struct {
 	dests map[vpnDestKey]*vpnDest
 	// placed is, for each received path, the VRFs whose destination holds
 	// it, in ascending order. stuck indexes the records kept only because
-	// the path's removal from that destination failed: when the tracked
-	// pass retires the destination, they are dropped with it.
+	// the path's removal from that destination failed: once the destination
+	// is written without the path, or retired, they are dropped (settled).
 	placed map[vpnRouteKey][]uint32
 	stuck  map[vpnDestKey]map[vpnRouteKey]struct{}
 	ecmp   ecmpOps
@@ -237,9 +237,9 @@ func (t *vpnGroupTable) unstick(dk vpnDestKey, rk vpnRouteKey) {
 	}
 }
 
-// retired drops the records kept to retry a removal from dk, now that dk is
-// gone.
-func (t *vpnGroupTable) retired(dk vpnDestKey) {
+// settled drops the records kept to retry a removal from dk, now that the
+// data plane holds dk without those paths, or not at all.
+func (t *vpnGroupTable) settled(dk vpnDestKey) {
 	for rk := range t.stuck[dk] {
 		t.setPlaced(rk, slices.DeleteFunc(slices.Clone(t.placed[rk]), func(v uint32) bool { return v == dk.vrf }))
 	}
@@ -581,6 +581,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	d.writeFailed = false
 	d.triggerWritten = true
 	a.releaseHeldPolicies(d)
+	a.vpnGroups.settled(dk)
 	a.dropRetainedTriggerLocked(dk)
 	a.logger.Info("VPN prefix programmed",
 		zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Int("paths", len(ms)),
@@ -690,7 +691,7 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	a.prober.Unregister(d.groupID)
 	a.releaseHeldPolicies(d)
 	delete(a.vpnGroups.dests, dk)
-	a.vpnGroups.retired(dk)
+	a.vpnGroups.settled(dk)
 	a.vpnGroups.freeIDs = append(a.vpnGroups.freeIDs, d.groupID)
 	if d.groupWritten {
 		a.vpnGroups.freed = true
