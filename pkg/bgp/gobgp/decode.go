@@ -87,6 +87,10 @@ const (
 type serviceLabel struct {
 	value uint32
 	bits  uint8
+	// keepTransposed takes a SID that signals a transposition as sent,
+	// without the transposed bits, instead of refusing it. The consumer must
+	// refuse such a SID by its structure.
+	keepTransposed bool
 }
 
 // gobgpRawWithdrawLabel is what GoBGP returns, unshifted, for a VPN label
@@ -126,6 +130,13 @@ func pathServiceLabel(p *apiutil.Path) serviceLabel {
 		return vpnServiceLabel(n.Labels.Labels[0])
 	case *gobgppkt.EVPNNLRI:
 		return evpnPathLabel(p.Attrs, n)
+	case *gobgppkt.MUPNLRI:
+		// An ISD has no label field either, but the downlink layout refuses
+		// a transposed SID and an ISD refused there keeps blocking a shorter
+		// ISD. Refusing the SID here would send the sessions of the ISD's
+		// prefix to the shorter one's gateway instead.
+		_, isd := n.RouteTypeData.(*gobgppkt.MUPInterworkSegmentDiscoveryRoute)
+		return serviceLabel{keepTransposed: isd}
 	default:
 		return serviceLabel{}
 	}
@@ -228,7 +239,7 @@ func srv6InformationSID(info *gobgppkt.SRv6InformationSubTLV, label serviceLabel
 	if !ok {
 		return nil, bgp.SIDStructure{}, false
 	}
-	if structure.TranspositionLen == 0 {
+	if structure.TranspositionLen == 0 || label.keepTransposed {
 		return info.SID, structure, true
 	}
 	folded := make([]byte, 16)

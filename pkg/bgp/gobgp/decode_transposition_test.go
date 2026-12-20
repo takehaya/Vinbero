@@ -282,37 +282,38 @@ func TestDecodeEVPN_TranspositionBeforeTheAssumedLocatorIsInvalid(t *testing.T) 
 	}
 }
 
-// An ISD keeps a transposed SID as sent, with its structure: the downlink
-// layout refuses it, and the refused ISD must keep blocking a shorter one.
-// A usable SID later in the same Service TLV is still preferred.
+// An ISD keeps a transposed SID as sent, with its structure, behavior and
+// custom Sub-Sub-TLVs: the downlink layout refuses it, and the refused ISD
+// must keep blocking a shorter one. A later Sub-TLV does not take its place.
 func TestDecodeMUP_ISDKeepsTransposedSID(t *testing.T) {
 	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
 	nlri := gobgppkt.NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("172.16.0.0/24"))
+	custom := &gobgppkt.PrefixSIDUnknownTLV{
+		TLV:   gobgppkt.TLV{Type: gobgppkt.TLVType(bgp.MinCustomPrefixSIDSubSubTLVType), Length: 1},
+		Value: []byte{0xab},
+	}
 	transposed := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:a::"), gobgppkt.ENDM_GTP4E,
-		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 8, 72, 8, 48))
-	usable := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:a:0:100::"), gobgppkt.ENDM_GTP4E,
-		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 8, 72, 0, 0))
+		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 8, 72, 8, 48), custom)
+	linkLocal := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fe80::1"), gobgppkt.ENDM_GTP4E)
 
-	for _, tc := range []struct {
-		name   string
-		subs   []gobgppkt.PrefixSIDTLVInterface
-		sid    string
-		wantTL uint8
-	}{
-		{"transposed only", []gobgppkt.PrefixSIDTLVInterface{transposed}, "fd00:a::", 8},
-		{"usable after transposed", []gobgppkt.PrefixSIDTLVInterface{transposed, usable}, "fd00:a:0:100::", 0},
+	for name, subs := range map[string][]gobgppkt.PrefixSIDTLVInterface{
+		"only Sub-TLV":           {transposed},
+		"before an unusable SID": {transposed, linkLocal},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := mupPath(nlri, gobgppkt.NewPathAttributePrefixSID(gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, tc.subs...)))
+		t.Run(name, func(t *testing.T) {
+			p := mupPath(nlri, gobgppkt.NewPathAttributePrefixSID(gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, subs...)))
 			ev, ok := pathToRouteEvent(p)
 			if !ok || ev.MUP == nil {
 				t.Fatalf("pathToRouteEvent = %+v, %v", ev, ok)
 			}
-			if ev.MUP.SRv6SID != tc.sid || ev.MUP.SIDStructure.TranspositionLen != tc.wantTL {
-				t.Errorf("SID/structure = %q/%+v, want %s with transposition length %d", ev.MUP.SRv6SID, ev.MUP.SIDStructure, tc.sid, tc.wantTL)
+			if ev.MUP.SRv6SID != "fd00:a::" || ev.MUP.SIDStructure.TranspositionLen != 8 {
+				t.Errorf("SID/structure = %q/%+v, want fd00:a:: with its transposition", ev.MUP.SRv6SID, ev.MUP.SIDStructure)
 			}
 			if want := uint16(gobgppkt.ENDM_GTP4E); ev.EndpointBehavior != want || ev.MUP.EndpointBehavior != want {
 				t.Errorf("behavior = %#x/%#x, want %#x", ev.EndpointBehavior, ev.MUP.EndpointBehavior, want)
+			}
+			if len(ev.PrefixSIDSubSubTLVs) != 1 {
+				t.Errorf("PrefixSIDSubSubTLVs = %+v, want the custom one", ev.PrefixSIDSubSubTLVs)
 			}
 		})
 	}
