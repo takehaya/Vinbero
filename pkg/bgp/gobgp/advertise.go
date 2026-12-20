@@ -106,9 +106,11 @@ func (s *Session) canonicalRouteKey(key bgp.RouteKey) (bgp.RouteKey, error) {
 		}
 		return key, nil
 	}
-	prefix, err := netip.ParsePrefix(key.Prefix)
+	// Checked before it is masked: ::ffff:10.0.0.1/0 masks to ::/0, which is
+	// another route.
+	prefix, err := parseNLRIPrefix(key.Family, key.Prefix)
 	if err != nil {
-		return key, fmt.Errorf("parse prefix %q: %w", key.Prefix, err)
+		return key, err
 	}
 	key.Prefix = prefix.Masked().String()
 	return key, nil

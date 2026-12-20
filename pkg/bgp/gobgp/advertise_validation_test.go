@@ -253,6 +253,35 @@ func TestWithdrawRejectsMalformedKey(t *testing.T) {
 	}
 }
 
+// A prefix no route of the family can have must not be masked into the key of
+// one that is advertised.
+func TestWithdrawRefusesPrefixOfAnotherFamily(t *testing.T) {
+	ctx := context.Background()
+	s := newTestSession(t)
+	startTestSession(t, s)
+	if err := s.Advertise(ctx, bgp.VPNRoute{
+		Family: bgp.FamilyVPNv6, Prefix: "::/0", RD: "65000:1", SRv6SID: "fd00::1", NextHop: "2001:db8::1",
+	}); err != nil {
+		t.Fatalf("Advertise: %v", err)
+	}
+	for _, tc := range []struct {
+		key     bgp.RouteKey
+		wantErr string
+	}{
+		{bgp.RouteKey{Family: bgp.FamilyVPNv6, RD: "65000:1", Prefix: "::ffff:10.0.0.1/0"}, "is not IPv6"},
+		{bgp.RouteKey{Family: bgp.FamilyVPNv4, RD: "65000:1", Prefix: "::/0"}, "is not IPv4"},
+		{bgp.RouteKey{Family: bgp.FamilyIPv6Unicast, Prefix: "0.0.0.0/0"}, "is not IPv6"},
+	} {
+		checkValidateError(t, "Withdraw "+tc.key.Prefix, s.Withdraw(ctx, tc.key), tc.wantErr)
+	}
+	s.advMu.Lock()
+	n := len(s.advertised)
+	s.advMu.Unlock()
+	if n != 1 {
+		t.Errorf("%d routes tracked after the refused withdrawals, want the default route", n)
+	}
+}
+
 func TestFamilyToAPI(t *testing.T) {
 	name := bgp.Family("test_opaque_family_to_api")
 	registerOpaqueTestFamily(t, opaqueTestSpec(name))
