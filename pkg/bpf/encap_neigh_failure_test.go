@@ -370,3 +370,39 @@ func TestEncapNeighKeeperEventsDoNotHurryTheRetry(t *testing.T) {
 		t.Errorf("after a success: %+v, want no retry", r)
 	}
 }
+
+// A destination a sweep drops, and that is written while the sweep runs, goes
+// back into the set with its next hops even when a failed lookup stops the
+// sweep's releases before they look at it.
+func TestEncapNeighKeeperRescuesWithoutReleases(t *testing.T) {
+	a, b := netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1")
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 2)}
+	walk := []netip.Addr{a, b}
+	gw := neighKey(2, net.ParseIP("fe80::2"))
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	walk = []netip.Addr{a}
+	if _, err := k.Sweep(); err != nil { // the first miss
+		t.Fatal(err)
+	}
+	k.res.dumpMain = func() ([]netlink.Route, error) {
+		k.Notify([]netip.Addr{b}) // written while the sweep runs
+		return nil, unix.ENOBUFS  // and a's lookup fails
+	}
+	if _, err := k.Sweep(); !errors.Is(err, unix.ENOBUFS) {
+		t.Fatalf("sweep whose dump failed: %v, want ENOBUFS", err)
+	}
+	k.mu.Lock()
+	got, in := k.dests[b]
+	_, wanted := k.wanted[gw]
+	k.mu.Unlock()
+	if !in || !slices.ContainsFunc(got, func(t NeighTarget) bool { return t.key() == gw }) || !wanted {
+		t.Errorf("the written destination %s: in the set %v with %v, next hop wanted %v; want it back with %s", b, in, got, wanted, gw)
+	}
+	if _, ok := nt.entries[gw]; !ok {
+		t.Errorf("%s was given back", gw)
+	}
+}

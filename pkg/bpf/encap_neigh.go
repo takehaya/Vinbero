@@ -1113,7 +1113,7 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	defer k.syncWatchedLocked()
-	defer func() { k.dropped = nil }()
+	defer k.rescueDroppedLocked()
 	relink := k.takeLeftLocked(ev.relink)
 	aerr := k.adoptEarlierLocked()
 	k.walked = werr == nil
@@ -1551,6 +1551,17 @@ func (k *EncapNeighKeeper) rescuePLocked(dsts []netip.Addr) bool {
 		k.poke() // never blocks
 	}
 	return rescued
+}
+
+// rescueDroppedLocked ends a sweep's drops: the dropped destinations written
+// since its walk began go back into the set (rescuePLocked), whether or not a
+// release looked at them, as the releases stop once a user is not known.
+// Callers hold mu.
+func (k *EncapNeighKeeper) rescueDroppedLocked() {
+	k.pmu.Lock()
+	k.rescuePLocked(slices.Collect(maps.Keys(k.dropped)))
+	k.pmu.Unlock()
+	k.dropped = nil
 }
 
 func (k *EncapNeighKeeper) targetsLocked() []NeighTarget {
