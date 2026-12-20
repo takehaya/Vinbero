@@ -133,9 +133,10 @@ jobs:
           make -C sdk/examples/plugin-end BPF_CLANG=clang-18
           make -C sdk/examples/plugin-h-encaps BPF_CLANG=clang-18
 
-      # pkg/completion presses TAB in both shells and skips a missing one.
-      - name: Install zsh for the completion tests
-        run: sudo apt-get install -y --no-install-recommends zsh
+      # pkg/completion presses TAB in bash, with and without this package, and in
+      # zsh, on a pseudo-terminal. It skips what is missing.
+      - name: Install the shells for the completion tests
+        run: sudo apt-get install -y --no-install-recommends bash-completion zsh
 
       # The tests below run under sudo, and some build Go code themselves
       # (WASM guests) with the go on PATH. sudo resets PATH to its

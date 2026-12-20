@@ -151,7 +151,21 @@ eval "$(vinbero completion bash)"
 eval "$(vinbero completion zsh)"
 ```
 
+Both need the completion of the shell itself. In zsh, run `autoload -Uz compinit && compinit` first. In bash, the `bash-completion` package is optional.
+
 If you keep the output in a file instead, write it again after an upgrade.
+
+TAB does not run the command line you are typing, so the words before the cursor are not evaluated:
+
+- Quotes, backslashes, `~`, `$name`, `${name}` and `${name[@]}` are understood, and in bash also braces and file name patterns.
+- Anything else, such as `$(...)`, backticks, `$((...))`, `${name:-value}` or `$1`, is taken as typed. If such a word stands for a subcommand or for several words, the candidates after it are those of the wrong command. If it is in the path of `vinbero` itself, there are none.
+- A word under the cursor that holds a substitution or arithmetic is not completed to a file name.
+
+Three cases are outside the reach of the completion script:
+
+- By default, zsh expands the word under the cursor before it asks for completions. A command substitution in that word, as in `vinbero plugin validate --program $(cmd)`, runs on TAB, with any program. `bindkey '^I' complete-word` turns that off.
+- bash 3.2 evaluates an array subscript and `$[...]` in the word under the cursor when it completes a file name, with any program. A variable used there can hold a command substitution, which then runs.
+- A wrapper around `vinbero` that clears the environment, as `sudo` does, and also drops the last argument or adds one after it, can make TAB run the command.
 
 ### Available Commands
 

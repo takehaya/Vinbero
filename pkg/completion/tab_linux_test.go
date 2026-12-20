@@ -1,0 +1,246 @@
+package completion
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// interactiveShell starts sh interactively on a terminal, with the script
+// loaded the way the README says, and extra run before the script.
+type interactiveShell struct {
+	name  string
+	args  []string
+	setup string
+}
+
+var bashCompletionPackage = "/usr/share/bash-completion/bash_completion"
+
+func interactiveShells() []interactiveShell {
+	bash := `PS1='$ '
+bind 'set bell-style none'
+bind -x '"\C-x\C-r": printf "%s\n" "$READLINE_LINE" >"$HOME/line"'
+`
+	zsh := `PS1='$ '
+autoload -Uz compinit && compinit -u -D
+__line() { print -r -- "$BUFFER" >"$HOME/line" }
+zle -N __line
+bindkey '^X^R' __line
+`
+	return []interactiveShell{
+		{"bash", []string{"--norc", "--noprofile", "-i"}, bash + `. "` + bashCompletionPackage + `"` + "\n"},
+		{"bash without bash-completion", []string{"--norc", "--noprofile", "-i"}, bash},
+		{"zsh", []string{"-f", "-i"}, zsh},
+	}
+}
+
+func (sh interactiveShell) binary() string {
+	return strings.Fields(sh.name)[0]
+}
+
+func (sh interactiveShell) script() string {
+	if sh.binary() == "zsh" {
+		return RenderZsh(testProg)
+	}
+	return RenderBash(testProg)
+}
+
+// typeTab starts sh, runs setup in it, loads the script and types keys. It
+// returns the line the editor holds then, with its words single-spaced, and
+// fails the test when the program ran its command.
+func typeTab(t *testing.T, sh interactiveShell, setup, keys string) string {
+	t.Helper()
+	t.Parallel() // each shell has its own home directory and terminal
+	path, err := exec.LookPath(sh.binary())
+	if err != nil {
+		t.Skipf("%s is not installed", sh.binary())
+	}
+	if strings.Contains(sh.setup, bashCompletionPackage) {
+		if _, err := os.Stat(bashCompletionPackage); err != nil {
+			t.Skip("the bash-completion package is not installed")
+		}
+	}
+	if sh.binary() == "bash" {
+		// bind -x sets READLINE_LINE since bash 4.0.
+		if out, err := exec.Command(path, "-c", `echo "${BASH_VERSINFO[0]}"`).Output(); err != nil || string(out) < "4" {
+			t.Skipf("bash %s cannot show its line buffer", strings.TrimSpace(string(out)))
+		}
+	}
+	dir, env, ranFile := tabEnvironment(t)
+	env = append(env, "TERM=xterm", "LC_ALL=C.UTF-8", "COMPLETION_TEST_SCRIPT="+sh.script())
+	term := startTerminal(t, dir, env, sh.setup+setup+"\n"+`eval "$COMPLETION_TEST_SCRIPT"`, path, sh.args...)
+	line := term.tab(keys)
+	if ran, err := os.ReadFile(ranFile); err == nil {
+		t.Errorf("TAB in %q ran the command: %s", keys, ran)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "side-effect")); err == nil {
+		t.Errorf("TAB in %q ran a command substitution of the line", keys)
+	}
+	return strings.Join(strings.Fields(line), " ")
+}
+
+// left moves the cursor n characters to the left.
+func left(n int) string {
+	return strings.Repeat("\x02", n) // C-b
+}
+
+func TestRealTabCompletes(t *testing.T) {
+	p := testProg
+	for _, sh := range interactiveShells() {
+		for _, tc := range []struct {
+			name, setup, keys, want string
+		}{
+			{"subcommand", "", p + " sid de\t", p + " sid delete"},
+			{"flag", "", p + " sid delete --tri\t", p + " sid delete --trigger-prefix"},
+			{"quoted subcommand", "", p + ` "sid" de` + "\t", p + ` "sid" delete`},
+			{"subcommand in a variable", "sub=sid", p + ` $sub de` + "\t", p + ` $sub delete`},
+			{"quoted subcommand before a flag", "", p + ` sid "delete" --tri` + "\t", p + ` sid "delete" --trigger-prefix`},
+			{"cursor before an argument", "", p + " sid delete --tri fc00::1/128" + left(12) + "\t",
+				p + " sid delete --trigger-prefix fc00::1/128"},
+			{"cursor before a flag", "", p + " sid delete --v fc00::1/128 --trigger-prefix" + left(29) + "\t",
+				p + " sid delete --vrf fc00::1/128 --trigger-prefix"},
+			{"array", "list=(--server x)", p + ` "${list[@]}" sid de` + "\t", p + ` "${list[@]}" sid delete`},
+			{"value with colons", "", p + " --server=http://[::1]:80 sid de\t", p + " --server=http://[::1]:80 sid delete"},
+			{"quoted value with a colon", "", p + ` --server "a b":c sid de` + "\t", p + ` --server "a b":c sid delete`},
+			{"redirection", "", p + " 2>/dev/null sid de\t", p + " 2>/dev/null sid delete"},
+			{"redirection to a name with a colon", "", p + " >out:1 sid de\t", p + " >out:1 sid delete"},
+			{"number before a redirection", "", p + " --server 2 > out sid de\t", p + " --server 2 > out sid delete"},
+			{"file name of a redirection", "touch unique-name", p + " sid > uniq\t", p + " sid > unique-name"},
+			{"after an unknown user name", "", p + " --server ~nobody-here sid de\t", p + " --server ~nobody-here sid delete"},
+			{"set -u", "set -u", p + " sid de\t", p + " sid delete"},
+		} {
+			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
+				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
+					t.Errorf("TAB in %q left %q, want %q", tc.keys, got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestRealBashTabCompletes(t *testing.T) {
+	p := testProg
+	for _, sh := range interactiveShells() {
+		if sh.binary() != "bash" {
+			continue
+		}
+		for _, tc := range []struct{ name, setup, keys, want string }{
+			// zsh passes these two as typed.
+			{"braces", "", p + " s{id,} de\t", p + " s{id,} delete"},
+			{"file name pattern", "touch sid", p + " s?d de\t", p + " s?d delete"},
+			// The candidates are "help" and "h".
+			{"cursor between two blanks", "", p + " sid delete  fc00::1/128" + left(12) + "\t", p + " sid delete h fc00::1/128"},
+		} {
+			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
+				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
+					t.Errorf("TAB in %q left %q, want %q", tc.keys, got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// The words of the line are expanded only where that runs nothing.
+func TestRealTabRunsNoSubstitution(t *testing.T) {
+	const sub = "$(touch side-effect)"
+	p := testProg
+	// By default zsh expands the word under the cursor before it completes.
+	const setup = "x='a[" + sub + "]'; a=(1 2); bindkey '^I' complete-word 2>/dev/null"
+	for _, sh := range interactiveShells() {
+		for _, words := range []string{
+			`"` + sub + `" de`, "`touch side-effect` de", "$((" + `a[` + sub + `]` + ")) de", "$((x)) de", "${y:-" + sub + "} de",
+			`"$a[x]" de`, "$a[x] de", "${a[x]} de", "<(touch side-effect) de",
+			"-- " + sub + "/", `-- "` + sub + `/`, "-- ${y:-" + sub + "}/", "-- $a[x]/", "-- ${a[x]}/", "-- $[x]/", "-- ${x@P}/", "-- `touch side-effect`/",
+		} {
+			t.Run(sh.name+"/"+words, func(t *testing.T) {
+				typeTab(t, sh, setup, p+" sid "+words+"\t\t")
+			})
+		}
+	}
+}
+
+// Without candidates the shells complete a file name.
+func TestRealTabCompletesFileNames(t *testing.T) {
+	const setup = "mkdir dir; touch dir/unique-name; bindkey '^I' complete-word 2>/dev/null"
+	for _, sh := range interactiveShells() {
+		for _, dir := range []string{"dir", "~/dir", "$HOME/dir", "${HOME}/dir"} {
+			t.Run(sh.name+"/"+dir, func(t *testing.T) {
+				line := testProg + " sid delete -- " + dir + "/uniq"
+				if got := typeTab(t, sh, setup, line+"\t"); got != line+"ue-name" {
+					t.Errorf("TAB in %q left %q, want %q", line, got, line+"ue-name")
+				}
+			})
+		}
+	}
+}
+
+// The word that names the program resolves as in the shell, also when the
+// program is not on PATH. The variables hold relative paths, since the
+// temporary directory may hold a space, and an unquoted variable is then
+// split into words.
+func TestRealTabResolvesTheProgram(t *testing.T) {
+	p := testProg
+	const offPath = "PATH=/usr/bin:/bin\n"
+	link := func(dir string) string {
+		return `mkdir -p "` + dir + `" && ln -s "$HOME/bin/` + p + `" "` + dir + `/"` + "\n"
+	}
+	for _, sh := range interactiveShells() {
+		for _, tc := range []struct {
+			name, setup, prog string
+			bashOnly          bool
+		}{
+			{"tilde", "", "~/bin/" + p, false},
+			{"quoted variable", "", `"$HOME"/bin/` + p, false},
+			{"variables in braces", link("$HOME/alt") + "dir=alt", `"${HOME}/${dir}"/` + p, false},
+			{"quoted parentheses", link("$HOME/my tools (dev)"), `"$HOME/my tools (dev)"/` + p, false},
+			{"escapes", link("$HOME/my tools, 道具"), `~/my\ tools,\ 道具/` + p, false},
+			{"variable named like a local of the script", link("alt") + "word=./alt cur=./alt", "$word/../$cur/" + p, false},
+			{"variables named like completion words", link("alt") + "words=./alt cword=./alt prev=./alt", "$words/../$cword/../$prev/" + p, true},
+		} {
+			if tc.bashOnly && sh.binary() != "bash" {
+				continue
+			}
+			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
+				keys := tc.prog + " sid de\t"
+				if got, want := typeTab(t, sh, offPath+tc.setup, keys), tc.prog+" sid delete"; got != want {
+					t.Errorf("TAB in %q left %q, want %q", keys, got, want)
+				}
+			})
+		}
+	}
+}
+
+// A program word that expands to more than one word, or only by running a
+// command, is not called.
+func TestRealTabDoesNotRunAnotherProgram(t *testing.T) {
+	p := testProg
+	other := `printf '%s\n' '#!/bin/sh' 'echo ran >"$HOME/side-effect"' >"$HOME/other"; chmod +x "$HOME/other"` + "\n"
+	for _, sh := range interactiveShells() {
+		for _, tc := range []struct{ name, setup, prog string }{
+			// The line would run $HOME/other with the argument "x/<prog>".
+			{"split variable", "w='./other x'; setopt shwordsplit 2>/dev/null", "$w/" + p},
+			{"substitution", "", "$(./other)/" + p},
+		} {
+			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
+				typeTab(t, sh, other+tc.setup, tc.prog+" sid de\t")
+			})
+		}
+	}
+}
+
+func TestRealTabAfterDoubleDashDoesNotRunTheCommand(t *testing.T) {
+	p := testProg
+	for _, sh := range interactiveShells() {
+		for _, keys := range []string{
+			p + " sid delete --trigger-prefix fc00::1/128 --\t\t",
+			p + " sid delete --trigger-prefix fc00::1/128 -- \t\t",
+			p + " sid delete -- --trigger-prefix fc00::1/128" + left(26) + "\t\t",
+		} {
+			t.Run(sh.name+"/"+keys, func(t *testing.T) {
+				typeTab(t, sh, "", keys)
+			})
+		}
+	}
+}

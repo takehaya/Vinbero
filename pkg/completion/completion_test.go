@@ -40,6 +40,7 @@ func TestMain(m *testing.M) {
 func testApp() *cli.App {
 	return &cli.App{
 		Name:                 testProg,
+		Version:              "1.0.0",
 		EnableBashCompletion: true,
 		Flags:                []cli.Flag{&cli.StringFlag{Name: "server"}},
 		Commands: []*cli.Command{{
@@ -109,30 +110,12 @@ func pressTab(t *testing.T, sh testShell, line ...string) []string {
 	if err != nil {
 		t.Skipf("%s is not installed", sh.name)
 	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "bin")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(self, filepath.Join(bin, testProg)); err != nil {
-		t.Fatal(err)
-	}
-	ranFile := filepath.Join(dir, "ran")
-
+	dir, env, ranFile := tabEnvironment(t)
 	cmd := exec.Command(path, append(slices.Clone(sh.args), line...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
-		"HOME="+dir,
-		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+	cmd.Env = append(env,
 		"COMPLETION_TEST_SETUP="+sh.setup,
 		"COMPLETION_TEST_SCRIPT="+sh.script,
-		ranFileEnv+"="+ranFile,
-		"BASH_ENV=",
-		"GORACE=atexit_sleep_ms=0", // each TAB starts the test binary again
 	)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
@@ -149,6 +132,43 @@ func pressTab(t *testing.T, sh testShell, line ...string) []string {
 	return strings.Fields(string(out))
 }
 
+// tabEnvironment returns a home directory for a shell, its environment and
+// the file the test program writes when it runs its command. The program is on
+// PATH as testProg. Variables of the test's own environment that the scripts
+// or the test program read are left out.
+func tabEnvironment(t *testing.T) (dir string, env []string, ranFile string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir = t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(self, filepath.Join(bin, testProg)); err != nil {
+		t.Fatal(err)
+	}
+	ranFile = filepath.Join(dir, "ran")
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		switch {
+		case name == "0", name == "BASH_ENV", name == "ENV", name == "ZDOTDIR", name == "SHELL",
+			strings.HasPrefix(name, "COMPLETION_TEST_"), strings.HasPrefix(name, "VINBERO_"):
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"HOME="+dir,
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		ranFileEnv+"="+ranFile,
+		"GORACE=atexit_sleep_ms=0", // each TAB starts the test binary again
+	)
+	return dir, env, ranFile
+}
+
 func TestTabCompletes(t *testing.T) {
 	for _, sh := range testShells() {
 		for _, tc := range []struct {
@@ -161,6 +181,9 @@ func TestTabCompletes(t *testing.T) {
 			{[]string{testProg, "sid", "delete", "--v"}, "--vrf"},
 			{[]string{testProg, "sid", "delete", "--trigger-prefix", "fc00::1/128", "-"}, "--vrf"},
 			{[]string{testProg, "sid", "delete", "--trigger-prefix", "fc00::1/128", "--"}, "--vrf"},
+			{[]string{testProg, `"sid"`, "de"}, "delete"},
+			{[]string{testProg, `'s'i\d`, `"de"lete`, "--v"}, "--vrf"},
+			{[]string{testProg, "$(echo sid)", ""}, "sid"}, // passed as typed, not a command
 		} {
 			t.Run(fmt.Sprintf("%s/%s", sh.name, strings.Join(tc.line, " ")), func(t *testing.T) {
 				if got := pressTab(t, sh, tc.line...); !slices.Contains(got, tc.want) {
@@ -222,7 +245,10 @@ func TestTabResolvesTheProgram(t *testing.T) {
 		{"tilde", bash, "", "~/bin/" + testProg},
 		{"variable", bash, "", `"$HOME"/bin/` + testProg},
 		{"variable in braces", bash, "", `"${HOME}/bin"/` + testProg},
-		{"variable named like a local of the script", bash, `prog="$HOME/bin"`, "$prog/" + testProg},
+		// Relative: the temporary directory may hold a space, which would split
+		// the unquoted variable.
+		{"variable named like a local of the script", bash, `word=./bin cur=./bin`, "$word/../$cur/" + testProg},
+		{"variable named like a local in zsh", zsh, `word=./bin`, "$word/" + testProg},
 		{"special characters", bash, `ln -s bin "$HOME/my tools, 道具"`, `~/my\ tools,\ 道具/` + testProg},
 		{"alias", bash, `alias ` + testProg + `='"$HOME/bin/` + testProg + `"'`, testProg},
 		// "cat" is also a file on PATH; the alias wins, as in the shell.
