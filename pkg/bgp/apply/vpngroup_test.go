@@ -476,6 +476,65 @@ func TestVPNGroup_PathPushedOutIsReplayedWhenRoomFrees(t *testing.T) {
 	}
 }
 
+// Room made inside a replay for a path the bound left out is handed to the
+// capacity retry once the replay is over, as a replay of the family.
+func TestVPNGroup_RoomMadeInsideAReplayAsksAfterIt(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	var asked [][]bgp.Family
+	a.SetCapacityRetry(func(f []bgp.Family) { asked = append(asked, f) })
+	fillPathBound(a, "10.0.0.0/24")
+	err := a.ReplayAndReconcile(func(scope ReplayScope) error {
+		return scope(func() error {
+			a.Apply(vpnEvent("10.0.0.0/24", "65000:900", "fd00:1:1:f00::", "fd00::900", false))
+			a.Apply(vpnEvent("10.0.0.0/24", "65000:0", "fd00:1:1:100::", "fd00::1", true))
+			if len(asked) != 0 {
+				t.Errorf("asked for %v inside the replay", asked)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		t.Fatalf("ReplayAndReconcile = %v", err)
+	}
+	if len(asked) != 1 || !slices.Equal(asked[0], []bgp.Family{bgp.FamilyVPNv4}) {
+		t.Errorf("asked for %v after the replay, want a replay of vpnv4", asked)
+	}
+}
+
+// Paths that share a SID are ordered by RD, peer and path id: at the bound the
+// same paths stay whichever order they arrive in.
+func TestVPNGroup_PathBoundOrdersPathsThatShareASID(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	dk := vpnDestKey{family: bgp.FamilyVPNv4, prefix: prefix}
+	n := maxPathsPerDest + 1
+	event := func(i int) bgp.RouteEvent {
+		ev := vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false)
+		ev.Source.PathID = uint32(i)
+		return ev
+	}
+	for name, order := range map[string]func(int) int{
+		"ascending":  func(i int) int { return i },
+		"descending": func(i int) int { return n - 1 - i },
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := NewApplier(newFakeHeadend(), testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			for i := range n {
+				a.Apply(event(order(i)))
+			}
+			d := a.vpnGroups.dests[dk]
+			if len(d.paths) != maxPathsPerDest {
+				t.Fatalf("%d paths kept, want %d", len(d.paths), maxPathsPerDest)
+			}
+			for k := range d.paths {
+				if k.source.PathID == uint32(n-1) {
+					t.Errorf("kept path id %d, which comes last", n-1)
+				}
+			}
+		})
+	}
+}
+
 // A prefix refused at maxTrackedVPNDests is not recorded. Once a prefix is
 // retired the applier asks for a replay of the refused family, which
 // delivers the prefix again, and it is written.

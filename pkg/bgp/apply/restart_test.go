@@ -319,6 +319,9 @@ func TestGracefulRestart_RetryKeepsATriggerWrittenAgain(t *testing.T) {
 	}
 	fh.deleteErr = nil
 	a.Apply(vpnRoute("10.9.0.0/24", "fd00:2:2:a::"))
+	if _, ok := a.retained.triggers[vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: "10.9.0.0/24"}]; ok {
+		t.Error("the earlier trigger is still recorded after this run wrote it")
+	}
 	if err := a.ReconcileTracked(); err != nil {
 		t.Fatalf("tracked pass = %v", err)
 	}
