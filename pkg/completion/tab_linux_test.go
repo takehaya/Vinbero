@@ -117,6 +117,7 @@ func TestRealTabCompletes(t *testing.T) {
 			{"variable named like a local of the shell", "line=http://x", p + " --server $line sid de\t", p + " --server $line sid delete"},
 			{"variable in braces named like a local of the shell", "state=http://x", p + " --server ${state} sid de\t", p + " --server ${state} sid delete"},
 			{"empty array in quotes", "extras=()", p + ` --server "http://x${extras[@]}" sid de` + "\t", p + ` --server "http://x${extras[@]}" sid delete`},
+			{"at sign in a value", "", p + " --server http://x:80/a@b sid de\t", p + " --server http://x:80/a@b sid delete"},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {

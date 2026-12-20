@@ -10,9 +10,9 @@
 
 # __{{prog}}_split sets words to the words of the line up to the cursor, the last
 # of them being the word under the cursor, and leaves redirections out. It does
-# what _init_completion -n "=:" does where bash-completion 2 is not installed:
-# bash itself splits COMP_WORDS at "=" and ":" too. It fails when the cursor is
-# on a redirection.
+# what _init_completion -n "=:" does where bash-completion 2 is not installed,
+# and joins what bash itself splits at "=", ":", "@" and the other characters
+# of COMP_WORDBREAKS. It fails when the cursor is on a redirection.
 __{{prog}}_split() {
     local i piece typed gap n=0 redirection= rest=${COMP_LINE#*"${COMP_WORDS[0]}"}
     words=("${COMP_WORDS[0]}")
@@ -38,7 +38,9 @@ __{{prog}}_split() {
         elif [[ $redirection == operator ]]; then
             words[n]=$piece
             redirection=target
-        elif [[ -z $gap && ( $piece == [=:]* || ${words[n]} == *[=:] ) ]]; then
+        elif [[ -z $gap ]]; then
+            # bash splits a word also at the characters of COMP_WORDBREAKS,
+            # such as "@" in a URL.
             words[n]+=$piece
         else
             if [[ -z $redirection ]]; then
