@@ -114,9 +114,6 @@ func TestDelWithConfigurationADDWouldRefuse(t *testing.T) {
 
 	// Without the IPAM plugin's name nothing can release the address: DEL
 	// fails before it undoes anything.
-	if _, err := p.Add(testArgs("c2", "tenant-a", 100, "")); err != nil {
-		t.Fatal(err)
-	}
 	r.calls = nil
 	noIPAM := testArgs("c2", "tenant-a", 100, "")
 	noIPAM.StdinData = []byte(strings.Replace(string(noIPAM.StdinData), `"ipam":{"type":"host-local"}`, `"ipam":{}`, 1))
@@ -153,5 +150,62 @@ func TestSweepUndoesRecordInvalidNow(t *testing.T) {
 	}
 	if !slices.ContainsFunc(r.ipamDels, func(o Owner) bool { return o.ContainerID == "gone" }) {
 		t.Errorf("IPAM DEL owners = %+v, want the gone pod's", r.ipamDels)
+	}
+}
+
+// DEL, and an ADD that finds a previous attachment, release the address
+// with the network configuration and CNI_ARGS ADD recorded: the lease is in
+// the pool and store ADD's ipam section named, whatever the runtime passes
+// now.
+func TestUndoReleasesWithRecordedIPAM(t *testing.T) {
+	p, r, dir := newTestPlugin(t, "10.100.1.5/24")
+	added := testArgs("c1", "tenant-a", 100, "")
+	added.StdinData = []byte(strings.Replace(string(added.StdinData), `"ipam":{"type":"host-local"}`, `"ipam":{"type":"host-local","ranges":[[{"subnet":"10.100.1.0/24"}]]}`, 1))
+	added.Args = "K8S_POD_NAMESPACE=ns1;K8S_POD_NAME=pod-a"
+	if _, err := p.Add(added); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"DEL", "ADD"} {
+		t.Run(cmd, func(t *testing.T) {
+			changed := testArgs("c1", "tenant-a", 100, "")
+			changed.StdinData = []byte(strings.Replace(string(changed.StdinData), `"ipam":{"type":"host-local"}`, `"ipam":{"type":"whereabouts","range":"10.200.0.0/16"}`, 1))
+			changed.Args = "K8S_POD_NAMESPACE=ns1;K8S_POD_NAME=pod-a;IgnoreUnknown=1"
+			r.calls, r.ipamDels, r.ipamDelConfs = nil, nil, nil
+			var err error
+			if cmd == "DEL" {
+				err = p.Del(changed)
+			} else {
+				p.IPAM = fakeIPAM{r: r, ip: "10.200.1.5/16"}
+				_, err = p.Add(changed)
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", cmd, err)
+			}
+			if len(r.ipamDelConfs) != 1 || r.ipamDelConfs[0] != string(added.StdinData) || r.ipamDels[0].Args != added.Args {
+				t.Errorf("IPAM DEL read %q with CNI_ARGS %+v, want ADD's %q with %q", r.ipamDelConfs, r.ipamDels, added.StdinData, added.Args)
+			}
+			if !slices.Contains(r.calls, "ipam-del host-local") {
+				t.Errorf("IPAM DEL did not run the recorded plugin:\n%s", strings.Join(r.calls, "\n"))
+			}
+			if cmd == "DEL" {
+				if _, err := p.Add(added); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+	// The recorded IPAM plugin releases the address even when the
+	// configuration DEL gets names none. (The record is the one the last
+	// subtest left; -run may have selected only one of them.)
+	rec, _, _ := (&Store{Dir: dir}).Get("c1", "net1")
+	recConf, _ := ParseTeardownConf(rec.Conf)
+	noIPAM := testArgs("c1", "tenant-a", 100, "")
+	noIPAM.StdinData = []byte(strings.Replace(string(noIPAM.StdinData), `"ipam":{"type":"host-local"}`, `"ipam":{}`, 1))
+	r.calls = nil
+	if err := p.Del(noIPAM); err != nil {
+		t.Fatalf("DEL without ipam.type of a recorded attachment: %v", err)
+	}
+	if !slices.Contains(r.calls, "ipam-del "+recConf.IPAM.Type) {
+		t.Errorf("DEL did not release with the recorded plugin:\n%s", strings.Join(r.calls, "\n"))
 	}
 }

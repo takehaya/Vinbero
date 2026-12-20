@@ -42,8 +42,10 @@ type recorder struct {
 	// links are the host veths the fake netlink has (CreateVeth adds,
 	// DeleteVeth removes).
 	links map[string]bool
-	// ipamDels are the owners IPAM DEL released, in order.
-	ipamDels []Owner
+	// ipamDels are the owners IPAM DEL released, in order, and
+	// ipamDelConfs the network configurations it read.
+	ipamDels     []Owner
+	ipamDelConfs []string
 	// slow delays the calls whose log line starts with a key, outside mu,
 	// so commands that run at once overlap there.
 	slow map[string]time.Duration
@@ -179,12 +181,15 @@ func (f fakeIPAM) Add(_ context.Context, typ string, _ []byte) (*current.Result,
 	ipn.IP, _, _ = net.ParseCIDR(f.ip)
 	return &current.Result{IPs: []*current.IPConfig{{Address: *ipn}}}, nil
 }
-func (f fakeIPAM) Del(_ context.Context, typ string, _ []byte, owner Owner) error {
+func (f fakeIPAM) Del(_ context.Context, typ string, conf []byte, owner Owner) error {
 	time.Sleep(f.delDelay)
 	if err := f.r.do("ipam-del %s", typ); err != nil {
 		return err
 	}
-	f.r.locked(func() { f.r.ipamDels = append(f.r.ipamDels, owner) })
+	f.r.locked(func() {
+		f.r.ipamDels = append(f.r.ipamDels, owner)
+		f.r.ipamDelConfs = append(f.r.ipamDelConfs, string(conf))
+	})
 	return nil
 }
 func (f fakeIPAM) Check(_ context.Context, typ string, _ []byte) error {

@@ -1,6 +1,7 @@
 package cni
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -82,14 +83,14 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 	ctx := context.Background()
 	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
 	daemon := p.Daemon(conf.Server)
-	u := undoFor(conf, args, false)
+	u := undoFor(Attachment{}, conf, args, false)
 
 	// ADD without DEL: start from scratch, releasing the old address. A
 	// record that does not decode is undone as one without a record.
 	if old, ok, corrupt, err := readRecord(store, args, conf); err != nil {
 		return nil, err
 	} else if ok || corrupt {
-		if _, err := p.teardown(ctx, daemon, store, old, u); err != nil {
+		if _, err := p.teardown(ctx, daemon, store, old, undoFor(old, conf, args, false)); err != nil {
 			return nil, fmt.Errorf("clean up the previous attachment: %w", err)
 		}
 	}
@@ -340,7 +341,7 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	if err != nil {
 		return err
 	}
-	u := undoFor(conf, args, true)
+	u := undoFor(a, conf, args, true)
 	if err := u.check(); err != nil {
 		return err
 	}
@@ -374,7 +375,7 @@ func readRecord(store *Store, args *skel.CmdArgs, conf *NetConf) (a Attachment, 
 	return Attachment{
 		ContainerID: args.ContainerID, IfName: args.IfName,
 		Mode: conf.Mode, VRF: conf.VRF, TableID: conf.TableID,
-		Bridge: conf.Bridge, BdID: conf.BdID, HostVeth: host, Conf: args.StdinData,
+		Bridge: conf.Bridge, BdID: conf.BdID, HostVeth: host, Conf: args.StdinData, CNIArgs: args.Args,
 	}, false, corrupt, nil
 }
 
@@ -399,14 +400,32 @@ func (u undo) check() error {
 	return nil
 }
 
-// undoFor is the undo of the command's own attachment.
-func undoFor(conf *NetConf, args *skel.CmdArgs, wait bool) undo {
-	return undo{
+// undoFor is the undo of the command's own attachment a. Its IPAM DEL
+// releases the address with the network configuration and CNI_ARGS ADD
+// recorded: the IPAM plugin, pool and store the lease is in, whatever the
+// command's configuration says now. A record without them (an older
+// plugin's, or none) uses the command's.
+func undoFor(a Attachment, conf *NetConf, args *skel.CmdArgs, wait bool) undo {
+	u := undo{
 		ipamType: conf.IPAM.Type,
 		conf:     args.StdinData,
 		owner:    Owner{ContainerID: args.ContainerID, IfName: args.IfName, Netns: args.Netns, Args: args.Args},
 		wait:     wait,
 	}
+	if len(a.Conf) == 0 {
+		return u
+	}
+	u.owner.Args = a.CNIArgs
+	if bytes.Equal(a.Conf, args.StdinData) {
+		return u
+	}
+	rec, err := ParseTeardownConf(a.Conf)
+	if err != nil || rec.IPAM.Type == "" {
+		warnf("container %s interface %s: the recorded network configuration names no IPAM plugin; releasing the address with the command's", args.ContainerID, args.IfName)
+		return u
+	}
+	u.ipamType, u.conf = rec.IPAM.Type, a.Conf
+	return u
 }
 
 // teardown undoes an attachment in the reverse order of setup and drops the
