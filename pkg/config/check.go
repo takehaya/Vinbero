@@ -260,7 +260,7 @@ func (c *checker) mapping(to *target, n *yaml.Node) {
 		key := resolveAlias(k)
 		var name string
 		if isNull(key) || key.Kind != yaml.ScalarNode || key.Decode(&name) != nil {
-			c.report(k, "a key under %s is not a string", orTopLevel(to.path))
+			c.report(k, "a key under %s is not a string", orTopLevel{to.path})
 			continue
 		}
 		c.entry(to, k, v, name, own[name])
@@ -367,7 +367,7 @@ func (c *checker) merge(to *target, v *yaml.Node) {
 	for _, item := range from {
 		m := resolveAlias(item)
 		if m.Kind != yaml.MappingNode {
-			c.report(item, "a merge under %s takes a mapping or a list of them", orTopLevel(to.path))
+			c.report(item, "a merge under %s takes a mapping or a list of them", orTopLevel{to.path})
 			continue
 		}
 		if !to.merged[m] {
@@ -415,11 +415,15 @@ func resolveAlias(n *yaml.Node) *yaml.Node {
 	return n
 }
 
-func orTopLevel(path *nodePath) string {
-	if path == nil {
+// orTopLevel writes path, or "the top level" for nil, only when the error
+// that holds it is written.
+type orTopLevel struct{ path *nodePath }
+
+func (o orTopLevel) String() string {
+	if o.path == nil {
 		return "the top level"
 	}
-	return path.String()
+	return o.path.String()
 }
 
 // nodePath is where a node sits in the file: a key of the mapping or an

@@ -85,25 +85,42 @@ func TestLoadNamesAtMostMaxReported(t *testing.T) {
 }
 
 // TestLoadCheckDoesNotCopyPaths checks that the check writes out a path
-// only for an error: a long family name over many list items must not be
-// copied once per item.
+// only for an error it names: a long family name over many list items, or
+// over many problems beyond maxReported, must not be copied once per item.
 func TestLoadCheckDoesNotCopyPaths(t *testing.T) {
-	allocated := func(name string) uint64 {
+	allocated := func(name, value, wantErr string) uint64 {
 		doc := "bgp:\n  global:\n    opaque_families:\n      - {name: &af " + name +
-			", afi: 1, safi: 220, fixed_len: 16, has_rd: true}\n  vrf_bindings:\n    - vrf_name: a\n      families:\n        *af : {route_targets: [" +
-			strings.TrimSuffix(strings.Repeat(`{rt: "65000:1"}, `, 1024), ", ") + "]}\n"
+			", afi: 1, safi: 220, fixed_len: 16, has_rd: true}\n  vrf_bindings:\n    - vrf_name: a\n      families:\n        *af : " + value + "\n"
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		if _, err := Load(doc); err != nil {
+		_, err := Load(doc)
+		runtime.ReadMemStats(&after)
+		if wantErr == "" && err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		runtime.ReadMemStats(&after)
+		if wantErr != "" && (err == nil || !strings.Contains(err.Error(), wantErr)) {
+			t.Fatalf("Load = %v, want an error containing %q", err, wantErr)
+		}
 		return after.TotalAlloc - before.TotalAlloc
 	}
-	short := allocated("a")
-	long := allocated(strings.Repeat("a", 16384))
-	if long > short+1<<20 {
-		t.Errorf("Load allocated %d bytes with a 16384 byte family name, %d with a 1 byte one", long, short)
+	list := func(item string) string {
+		return strings.TrimSuffix(strings.Repeat(item+", ", 1024), ", ")
+	}
+	for _, tc := range []struct{ name, value, wantErr string }{
+		{name: "route targets", value: "{route_targets: [" + list(`{rt: "65000:1"}`) + "]}"},
+		{name: "merges of nothing", value: "{<<: [" + list("~") + "]}", wantErr: "and 1004 more"},
+		{name: "keys that are not strings", value: "{" + list("[k]: 1") + "}", wantErr: "and 1004 more"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := strings.Repeat("a", 16384)
+			short := allocated("a", tc.value, tc.wantErr)
+			long := allocated(name, tc.value, tc.wantErr)
+			// Less than half a copy of the name per item: the errors
+			// named hold it, but the 1024 items must not.
+			if limit := uint64(len(name)) * 1024 / 2; long > short+limit {
+				t.Errorf("Load allocated %d bytes with a %d byte family name, %d with a 1 byte one", long, len(name), short)
+			}
+		})
 	}
 }
 
