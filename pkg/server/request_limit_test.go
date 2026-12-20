@@ -102,22 +102,25 @@ func TestEveryServiceBoundsRequestSize(t *testing.T) {
 	}
 }
 
-// PluginService takes a request over the limit of the other services, and one
-// over 64 MiB where the config admits modules of that size. Zeros are no
-// valid message, which is what the answer then complains about.
-func TestPluginServiceTakesLargeRequests(t *testing.T) {
+// A request within the limit is decoded: zeros are no valid message, which is
+// what the answer then complains about. PluginService takes more than the
+// others, and more than 64 MiB where max_module_bytes is raised.
+func TestRequestsWithinTheLimitAreDecoded(t *testing.T) {
 	raised := &config.Config{}
 	raised.Setting.CplanePlugins.Limits.MaxModuleBytes = 40 << 20
 	plugin := v1.File_vinbero_v1_plugin_proto.Services().ByName("PluginService")
+	locator := v1.File_vinbero_v1_locator_proto.Services().ByName("LocatorService")
 	for name, tc := range map[string]struct {
+		svc protoreflect.ServiceDescriptor
 		cfg *config.Config
 		mib int // and one byte
 	}{
-		"default":             {&config.Config{}, requestMaxBytes >> 20},
-		"raised module limit": {raised, 64},
+		"default":             {plugin, &config.Config{}, requestMaxBytes >> 20},
+		"another service":     {locator, &config.Config{}, requestMaxBytes>>20 - 1},
+		"raised module limit": {plugin, raised, 64},
 	} {
 		t.Run(name, func(t *testing.T) {
-			msg := postGzip(t, newLimitTestServer(t, tc.cfg), plugin, gzipZeros(t, tc.mib))
+			msg := postGzip(t, newLimitTestServer(t, tc.cfg), tc.svc, gzipZeros(t, tc.mib))
 			if !strings.Contains(msg, connect.CodeInvalidArgument.String()) {
 				t.Errorf("answer to %d MiB = %s, want %v", tc.mib, msg, connect.CodeInvalidArgument)
 			}
@@ -134,6 +137,7 @@ func TestPluginRequestLimitFollowsConfig(t *testing.T) {
 		{48 << 20, 0, 104 << 20}, // the default buffer is 4 MiB
 		{0, 32 << 20, 96 << 20},  // the default module is 16 MiB
 		{48 << 20, 16 << 20, 128 << 20},
+		{math.MaxInt/4 + 1, 1, math.MaxInt/2 + 3},
 		{math.MaxInt, 0, math.MaxInt},
 		{1, math.MaxInt, math.MaxInt},
 		{-1, -1, 64 << 20},

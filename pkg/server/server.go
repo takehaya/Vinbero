@@ -210,7 +210,7 @@ func NewPluginServerFromConfig(cfg *config.Config, mapOps *bpf.MapOperations, lo
 	return NewPluginServer(mapOps, cfg.BpfConstants(), roEnforce, logger)
 }
 
-// requestMaxBytes bounds one request message, before and after decompression.
+// requestMaxBytes bounds one request message, both before and after decompression.
 // connect reads a message into memory before it calls the handler, so without
 // a limit a small compressed request could exhaust the daemon's memory. It
 // leaves room for a batch of tens of thousands of entries.
@@ -225,7 +225,7 @@ func pluginRequestMaxBytes(cfg *config.Config) int {
 	limits, defaults := cfg.Setting.CplanePlugins.Limits, wasm.DefaultLimits()
 	module := cmp.Or(max(limits.MaxModuleBytes, 0), defaults.MaxModuleBytes)
 	blob := cmp.Or(max(limits.MaxBufferBytes, 0), defaults.MaxBufferBytes)
-	if module > math.MaxInt/4 || blob > math.MaxInt/4 {
+	if module > math.MaxInt/2-blob {
 		return math.MaxInt
 	}
 	return max(64<<20, 2*(module+blob))
@@ -495,16 +495,17 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		IdleTimeout:       idleTimeout,
 	}
 	// Older Go versions (1.25 among them) wait without a deadline for the first
-	// bytes, which tell HTTP/2 from HTTP/1.1, and leave one set here on an
-	// HTTP/2 connection until its first request. The connection is idle once
-	// the HTTP/2 preface is read, and IdleTimeout takes over; an idle HTTP/1.1
-	// connection gets its deadline after this call.
+	// bytes, which tell HTTP/2 from HTTP/1.1. A read deadline set here would
+	// not do: they go on with the connection after it, its context canceled.
+	var silent sync.Map // net.Conn to the *time.Timer that closes it
 	srv.ConnState = func(c net.Conn, state http.ConnState) {
-		switch state {
-		case http.StateNew:
-			_ = c.SetReadDeadline(time.Now().Add(srv.ReadHeaderTimeout))
-		case http.StateIdle:
-			_ = c.SetReadDeadline(time.Time{})
+		if state == http.StateNew {
+			silent.Store(c, time.AfterFunc(srv.ReadHeaderTimeout, func() { _ = c.Close() }))
+			return
+		}
+		// Headers read, an HTTP/2 preface read, or closed.
+		if timer, ok := silent.LoadAndDelete(c); ok {
+			timer.(*time.Timer).Stop()
 		}
 	}
 	return srv

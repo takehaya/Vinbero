@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -96,12 +98,12 @@ func TestStalledConnectionsAreClosed(t *testing.T) {
 			addr := startShortTimeouts(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 			}))
+			start := time.Now()
 			conn, err := net.Dial("tcp", addr)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = conn.Close() }()
-			start := time.Now()
 			if _, err := io.WriteString(conn, sent); err != nil {
 				t.Fatal(err)
 			}
@@ -113,6 +115,25 @@ func TestStalledConnectionsAreClosed(t *testing.T) {
 				t.Errorf("closed after %v, before any timeout", took)
 			}
 		})
+	}
+}
+
+// A connection that was silent for longer than headers may take is closed, and
+// does not answer a late request with a canceled context.
+func TestLateFirstRequestIsNotCanceled(t *testing.T) {
+	addr := startShortTimeouts(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "context: %v", r.Context().Err())
+	}))
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	time.Sleep(300 * time.Millisecond)
+	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if answer, _ := io.ReadAll(conn); strings.Contains(string(answer), context.Canceled.Error()) {
+		t.Errorf("answer to a late request: %s", answer)
 	}
 }
 
