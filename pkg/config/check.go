@@ -113,7 +113,7 @@ func (c *checker) value(n *yaml.Node, t reflect.Type, path string) {
 			}
 			c.value(item, t.Elem(), at)
 		}
-	case isInteger(t.Kind()) && losesValue(n, t.Kind()):
+	case isInteger(t.Kind()) && losesValue(n, t):
 		c.report(n, "%s: %s is not an integer it can hold", path, n.Value)
 	}
 }
@@ -123,13 +123,14 @@ func isInteger(k reflect.Kind) bool {
 }
 
 // losesValue reports whether n is a float the decoder would not turn into
-// the integer written, for a field of kind k. The decoder converts the
+// the integer written, for a field of integer type t. The decoder converts the
 // float64 it parses: it cuts a fraction off, so hold_time_sec: 0.5 would be
 // 0, the default; it rounds a number float64 does not hold, such as
 // -9223372036854775809, which YAML reads as a float once it is beyond
 // int64, or 1e-1000001, which becomes 0; and it wraps one beyond the range
-// of the kind. A whole float such as 1e3 loses nothing.
-func losesValue(n *yaml.Node, k reflect.Kind) bool {
+// of int64 or uint64, and refuses one beyond a narrower type with no path
+// in its error. A whole float such as 1e3 loses nothing.
+func losesValue(n *yaml.Node, t reflect.Type) bool {
 	var f float64
 	if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!float" || n.Decode(&f) != nil {
 		return false
@@ -141,10 +142,17 @@ func losesValue(n *yaml.Node, k reflect.Kind) bool {
 	if !ok || written.Cmp(new(big.Rat).SetFloat64(f)) != 0 || !written.IsInt() {
 		return true
 	}
-	if k >= reflect.Uint {
-		return !written.Num().IsUint64()
+	return !fits(written.Num(), t)
+}
+
+// fits reports whether v is within the range of integer type t.
+func fits(v *big.Int, t reflect.Type) bool {
+	lo, hi := big.NewInt(0), new(big.Int).Lsh(big.NewInt(1), uint(t.Bits()))
+	if t.Kind() < reflect.Uint {
+		hi.Rsh(hi, 1)
+		lo.Neg(hi)
 	}
-	return !written.Num().IsInt64()
+	return v.Cmp(lo) >= 0 && v.Cmp(hi) < 0
 }
 
 // writtenNumber is the exact number YAML reads in s, the text of a float: an

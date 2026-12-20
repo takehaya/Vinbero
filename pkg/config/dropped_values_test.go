@@ -87,6 +87,12 @@ func TestLoadRefusesFractionsForIntegers(t *testing.T) {
 		{name: "fraction too small for float64 to read exactly", doc: "settings: {fdb_aging_seconds: 1e-1000001}\n",
 			wantErr: []string{"line 1: settings.fdb_aging_seconds: 1e-1000001 is not an integer it can hold"}},
 		{name: "octal with a float tag", doc: "settings: {fdb_aging_seconds: !!float 010}\n"},
+		{name: "float beyond a uint8 that many merge", doc: "x-l: &l {block_len: 256.0}\nbgp:\n  locators: [{<<: *l}, {<<: *l}]\n",
+			wantErr: []string{"line 1: bgp.locators[0].block_len: 256.0 is not an integer it can hold"}},
+		{name: "largest uint8 as a float", doc: "bgp:\n  locators: [{block_len: 255.0}]\n"},
+		{name: "smallest int32 as a float", doc: "bgp:\n  global: {listen_port: -2147483648.0}\n"},
+		{name: "float below an int32", doc: "bgp:\n  global: {listen_port: -2147483649.0}\n",
+			wantErr: []string{"line 2: bgp.global.listen_port: -2147483649.0 is not an integer it can hold"}},
 		{name: "fraction for keepalive", doc: "bgp:\n  peers:\n    - {hold_time_sec: 9, keepalive_sec: 0.5}\n",
 			wantErr: []string{"keepalive_sec: 0.5 is not an integer it can hold"}},
 	})
