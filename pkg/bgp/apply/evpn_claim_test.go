@@ -502,6 +502,49 @@ func TestEVPNOrderOfMovesSurvivesARebindFromTwoNeighbors(t *testing.T) {
 	}
 }
 
+// PE3's NLRI is announced after PE2's in bd 100. Neighbor A's copy is the one
+// in use, and B's names another SID of PE3. When A withdraws, B's copy takes
+// over: no news, so the place stays. The import then moves to bd 200 and the
+// routes are delivered again, in either order. PE3's NLRI keeps its place
+// ahead of PE2's although B's copy has another target than A's had.
+func TestEVPNOrderOfMovesSurvivesARebindAfterATakeover(t *testing.T) {
+	const rt = "65000:300"
+	for _, lastFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("last announced replayed first=%v", lastFirst), func(t *testing.T) {
+			a, fh, vm := evpnTwoBDApplier(t, testLocatorManager(t))
+			if err := vm.Bind(evpnBinding("evi-100", "65000:100", rt)); err != nil {
+				t.Fatal(err)
+			}
+			pe2, pe3 := claimHost(2, rt), claimHost(3, rt)
+			pe3B := *pe3
+			pe3B.SRv6SID = "fd00:3:3:d3::"
+			a.Apply(evpnFrom(evpnPeerA, pe2))
+			a.Apply(evpnFrom(evpnPeerA, pe3))
+			a.Apply(evpnFrom(evpnPeerB, &pe3B))
+			a.Apply(evpnWithdrawFrom(evpnPeerA, pe3))
+			if got := macSIDIn(fh, 100); got != pe3B.SRv6SID {
+				t.Fatalf("setup: MAC in bd 100 forwards to %s, want PE3 through B's copy", got)
+			}
+			if err := errors.Join(vm.Bind(evpnBinding("evi-100", "65000:100")), vm.Bind(evpnBinding("evi-200", "65000:200", rt))); err != nil {
+				t.Fatal(err)
+			}
+			replay := []struct {
+				src bgp.PathSource
+				r   bgp.EVPNRoute
+			}{{evpnPeerA, *pe2}, {evpnPeerB, pe3B}}
+			if lastFirst {
+				slices.Reverse(replay)
+			}
+			for _, e := range replay {
+				a.Apply(evpnFrom(e.src, &e.r))
+			}
+			if got := macSIDIn(fh, 200); got != pe3B.SRv6SID {
+				t.Errorf("MAC in bd 200 forwards to %s, want PE3 (%s), whose NLRI was announced last", got, pe3B.SRv6SID)
+			}
+		})
+	}
+}
+
 // The range is full, and the only route of a peer moves to another PE. The index
 // it frees itself is the one its new peer gets.
 func TestEVPNMoveWithinAFullRange(t *testing.T) {

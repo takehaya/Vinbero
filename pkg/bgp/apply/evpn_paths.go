@@ -208,18 +208,20 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 
 // placeChange is what r, about to be recorded for the RT2 k, does to k's place
 // if it becomes the path that counts. A copy of what is known keeps the place.
-// One with the target that gave k its place moves the place to bridge domain
-// bdID when it is delivered again because its import moved there. Anything
-// else is news of where the host is.
+// When the import of what is known moved to bridge domain bdID, r, delivered
+// again for it, moves the place there: r has the target that gave k its place,
+// or that of the path that counts now (another source's copy may have taken
+// over since). Anything else is news of where the host is.
 func (a *Applier) placeChange(k evpnRouteKey, r *bgp.EVPNRoute, bdID uint16) placeChangeKind {
-	if place, placed := a.evpn.places[k]; placed && place.bdID != bdID && sameL2Target(place.route, r) {
+	before, beforeBD := a.announcedEVPNPath(k)
+	known := before != nil && beforeBD == bdID && sameL2Target(before, r)
+	if place, placed := a.evpn.places[k]; placed && place.bdID != bdID && (known || sameL2Target(place.route, r)) {
 		return placeMoved
 	}
-	before, beforeBD := a.announcedEVPNPath(k)
-	if before == nil || beforeBD != bdID || !sameL2Target(before, r) {
-		return placeNews
+	if known {
+		return placeKept
 	}
-	return placeKept
+	return placeNews
 }
 
 // placeChangeKind is what an RT2 path does to the place of its route.
