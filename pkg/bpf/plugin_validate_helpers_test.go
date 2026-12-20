@@ -244,6 +244,14 @@ var helperOutputs = map[asm.BuiltinFunc][]asm.Register{
 	asm.FnProbeReadUser:        {asm.R1},
 	asm.FnProbeReadUserStr:     {asm.R1},
 	asm.FnPerfEventReadValue:   {asm.R3},
+	asm.FnPerfEventOutput:      {asm.R2},
+	asm.FnRingbufOutput:        {asm.R1},
+	asm.FnRingbufReserve:       {asm.R1},
+	asm.FnUserRingbufDrain:     {asm.R1},
+	asm.FnTaskStorageGet:       {asm.R1},
+	asm.FnTaskStorageDelete:    {asm.R1},
+	asm.FnCgrpStorageGet:       {asm.R1},
+	asm.FnCgrpStorageDelete:    {asm.R1},
 	asm.FnRingbufReserveDynptr: {asm.R4},
 	asm.FnRingbufSubmitDynptr:  {asm.R1},
 	asm.FnRingbufDiscardDynptr: {asm.R1},
@@ -618,5 +626,20 @@ func TestValidatePluginROWrites_SeedJoinedWithIntegrityMap(t *testing.T) {
 	err := ValidatePluginProgram(buildSpec("seed_join", ebpf.XDP, append(main, sub...)), roSet())
 	if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "tailcall_ctx_map") {
 		t.Fatalf("want the write into tailcall_ctx_map refused, got: %v", err)
+	}
+}
+
+// An error names a helper as a C program calls it.
+func TestHelperCName(t *testing.T) {
+	for fn, want := range map[asm.BuiltinFunc]string{
+		asm.FnXdpLoadBytes:        "bpf_xdp_load_bytes",
+		asm.FnGetNsCurrentPidTgid: "bpf_get_ns_current_pid_tgid",
+		asm.FnSkcToTcp6Sock:       "bpf_skc_to_tcp6_sock",
+		asm.FnL3CsumReplace:       "bpf_l3_csum_replace",
+		asm.FnMapPeekElem:         "bpf_map_peek_elem",
+	} {
+		if got := helperCName(fn); got != want {
+			t.Errorf("%v: got %q, want %q", fn, got, want)
+		}
 	}
 }

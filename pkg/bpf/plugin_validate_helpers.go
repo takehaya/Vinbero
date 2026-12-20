@@ -37,6 +37,10 @@ func (a helperArgs) has(r asm.Register) bool {
 // bpf_check_mtu, bpf_strtol and bpf_strtoul on 6.6, so the kernel does not
 // refuse a value of a BPF_F_RDONLY_PROG map there.
 //
+// A map argument counts as written where the helper adds, takes or deletes
+// what the map holds: the map helpers, the local storage helpers (a get may
+// create the entry), and the ring and perf buffers.
+//
 // bpf_map_peek_elem only reads its value argument when the map is a Bloom
 // filter (onlyQueries).
 //
@@ -108,10 +112,10 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnSendSignal:                 argsNone,
 	asm.FnSendSignalThread:           argsNone,
 	asm.FnTaskPtRegs:                 argsNone,
-	asm.FnTaskStorageGet:             argsNone,
-	asm.FnTaskStorageDelete:          argsNone,
-	asm.FnCgrpStorageGet:             argsNone,
-	asm.FnCgrpStorageDelete:          argsNone,
+	asm.FnTaskStorageGet:             argR1,
+	asm.FnTaskStorageDelete:          argR1,
+	asm.FnCgrpStorageGet:             argR1,
+	asm.FnCgrpStorageDelete:          argR1,
 	asm.FnPerCpuPtr:                  argsNone,
 	asm.FnThisCpuPtr:                 argsNone,
 	asm.FnLoop:                       argsNone,
@@ -128,18 +132,18 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnProbeReadUser:      argR1,
 	asm.FnProbeReadUserStr:   argR1,
 
-	asm.FnPerfEventOutput:      argsNone,
+	asm.FnPerfEventOutput:      argR2,
 	asm.FnPerfEventRead:        argsNone,
 	asm.FnPerfEventReadValue:   argR3,
-	asm.FnRingbufOutput:        argsNone,
-	asm.FnRingbufReserve:       argsNone,
+	asm.FnRingbufOutput:        argR1,
+	asm.FnRingbufReserve:       argR1,
 	asm.FnRingbufSubmit:        argsNone,
 	asm.FnRingbufDiscard:       argsNone,
 	asm.FnRingbufQuery:         argsNone,
 	asm.FnRingbufReserveDynptr: argR4,
 	asm.FnRingbufSubmitDynptr:  argR1,
 	asm.FnRingbufDiscardDynptr: argR1,
-	asm.FnUserRingbufDrain:     argsNone,
+	asm.FnUserRingbufDrain:     argR1,
 
 	// A dynptr over a map value is a second way to write that value, so the
 	// memory behind it counts as written.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -870,7 +871,7 @@ func checkCallWrites(
 // callName names the callee of a helper or kfunc call for an error message.
 func callName(in asm.Instruction) string {
 	if in.IsBuiltinCall() {
-		return asm.BuiltinFunc(in.Constant).String()
+		return helperCName(asm.BuiltinFunc(in.Constant))
 	}
 	if ref := in.Reference(); ref != "" {
 		return "kfunc " + ref
@@ -894,7 +895,7 @@ func (v roViolation) String() string {
 				"rather than assumed safe", v.insIdx, v.call, v.arg)
 	case v.arg == asm.R0:
 		return fmt.Sprintf("instruction #%d: store into read-only map %q", v.insIdx, v.mapName)
-	case v.call == asm.FnForEachMapElem.String():
+	case v.call == helperCName(asm.FnForEachMapElem):
 		return fmt.Sprintf(
 			"instruction #%d: %s hands its callback a pointer to each value of read-only map %q, "+
 				"which the check does not follow; read the values with bpf_map_lookup_elem instead",
@@ -1143,4 +1144,24 @@ func checkExitProximity(spec *ebpf.ProgramSpec) error {
 		}
 	}
 	return nil
+}
+
+// helperCName returns the name a C program calls the helper fn by, such as
+// bpf_xdp_load_bytes for asm.FnXdpLoadBytes.
+func helperCName(fn asm.BuiltinFunc) string {
+	name, ok := strings.CutPrefix(fn.String(), "Fn")
+	if !ok {
+		return fn.String()
+	}
+	var b strings.Builder
+	b.WriteString("bpf")
+	prev := '_'
+	for _, c := range name {
+		if unicode.IsUpper(c) && (unicode.IsLower(prev) || unicode.IsDigit(prev) || prev == '_') {
+			b.WriteByte('_')
+		}
+		b.WriteRune(unicode.ToLower(c))
+		prev = c
+	}
+	return b.String()
 }
