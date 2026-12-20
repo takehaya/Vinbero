@@ -49,4 +49,22 @@ func TestRegisterWaitsWithoutTheSlotLock(t *testing.T) {
 	if err := <-done; connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Errorf("got %v", err)
 	}
+
+	// The parsing itself goes ahead while slotMu is held elsewhere: an ELF
+	// it refuses is refused without waiting for slotMu.
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
+	go func() {
+		_, err := s.PluginRegister(context.Background(), connect.NewRequest(&v1.PluginRegisterRequest{
+			MapType: bpf.MapTypeEndpoint, Index: 32, Program: "prog", BpfElf: []byte("x")}))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Errorf("got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("parsing waited for slotMu")
+	}
 }
