@@ -298,7 +298,9 @@ func jsonIntegerDigits(n json.Number) (string, error) {
 		switch {
 		case errors.Is(err, strconv.ErrRange) && strings.HasPrefix(exponent, "-"):
 			return "", fmt.Errorf("expected integer, got fractional %v", n)
-		case errors.Is(err, strconv.ErrRange) || err == nil && e > 20:
+		// The digits stand for at least 10^(e-len(fraction)), so this
+		// refuses only values past 20 digits and keeps shift from wrapping.
+		case errors.Is(err, strconv.ErrRange) || err == nil && e > 20+len(fraction):
 			return "", errIntegerTooLong
 		case err != nil:
 			return "", fmt.Errorf("invalid number %q", n)

@@ -212,6 +212,10 @@ func TestEncodeIntExactFromJSONNumber(t *testing.T) {
 		{"huge negative exponent", 8, unsigned, "1e-999999999999999999999", 0, "expected integer, got fractional 1e-999999999999999999999"},
 		{"huge exponent in a 64-bit field", 8, signed, "1e999999999999999999999", 0, "value 1e999999999999999999999 does not fit in int64"},
 		{"21 digits", 8, unsigned, "1e20", 0, "value 1e20 does not fit in uint64"},
+		{"exponent past 20 that the fraction takes back", 8, unsigned, "0.000000000000000000001e21", 1, ""},
+		{"exponent past 20 in int64 range", 8, signed, "0.001e21", 1e18, ""},
+		{"exponent past 20 in a small field", 4, unsigned, "0.00000000000000000001e21", 10, ""},
+		{"exponent past 20 and past uint64", 8, unsigned, "0.1e21", 0, "value 0.1e21 does not fit in uint64"},
 		{"exponent past a small field", 1, unsigned, "2.56e2", 0, "value 256 does not fit in uint8"},
 		{"exponent past int64 in a small field", 4, signed, "1e19", 0, "value 1e19 does not fit in int64"},
 	}
