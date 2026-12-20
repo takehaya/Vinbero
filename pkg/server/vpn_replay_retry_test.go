@@ -1176,3 +1176,40 @@ func TestVPNReplayerOwedReplayRunsWithTheFreedRoomPassAtGiveUp(t *testing.T) {
 		t.Errorf("owed %v after the replay succeeded, want none", r.owed)
 	}
 }
+
+// A replay asked for while the families owed wait for the end of the
+// cool-down takes them along: it starts a series, which drops that wait.
+func TestVPNReplayerRequestDuringTheCooldownTakesTheOwedFamilies(t *testing.T) {
+	errs := make([]error, vpnReplayMaxRetries+1)
+	for i := range errs {
+		errs[i] = errors.New("list failed")
+	}
+	f := &fakeVPNReplay{errs: errs, seen: make(chan struct{}, 16)}
+	r := newRetryTestReplayer(f, newScriptedTracked(), nil)
+	r.cooldown = time.Hour
+	defer r.stop()
+	r.requestAfterFree([]bgp.Family{bgp.FamilyVPNv4})
+	for range vpnReplayMaxRetries + 1 {
+		waitReplay(t, f)
+	}
+	waitReplayerIdle(t, r)
+	r.mu.Lock()
+	waiting := r.cooldownEnd != nil
+	r.mu.Unlock()
+	if !waiting {
+		t.Fatal("the owed replay does not wait for the end of the cool-down")
+	}
+	r.request([]bgp.Family{bgp.FamilyEVPN})
+	waitReplay(t, f)
+	waitReplayerIdle(t, r)
+	got := f.snapshot()
+	last := slices.Sorted(slices.Values(got[len(got)-1]))
+	if want := []bgp.Family{bgp.FamilyEVPN, bgp.FamilyVPNv4}; !slices.Equal(last, slices.Sorted(slices.Values(want))) {
+		t.Errorf("replay after the request = %v, want %v", last, want)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.owed) != 0 {
+		t.Errorf("owed %v after the replay succeeded, want none", r.owed)
+	}
+}
