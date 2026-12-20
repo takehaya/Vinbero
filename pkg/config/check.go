@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -219,8 +220,8 @@ func (c *checker) entry(to *target, k, v *yaml.Node, name string, earlier *yaml.
 		return
 	}
 	label := name
-	if label == "" {
-		label = `""`
+	if name == "" || strings.ContainsAny(name, ".[]\" ") {
+		label = strconv.Quote(name)
 	}
 	path := strings.TrimPrefix(to.path+"."+label, ".")
 	if c.givenBefore(to, k, v, name, path, earlier) {
