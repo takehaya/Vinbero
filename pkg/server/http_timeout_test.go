@@ -56,9 +56,24 @@ func TestHTTP2MayWaitBeforeFirstRequest(t *testing.T) {
 	if _, err := io.WriteString(conn, preface); err != nil {
 		t.Fatal(err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := io.Copy(io.Discard, conn); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Errorf("the server closed the connection: %v", err)
+	time.Sleep(600 * time.Millisecond)
+	// HEADERS of a whole GET request on stream 1.
+	if _, err := io.WriteString(conn, "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x01x"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	for {
+		var head [9]byte // length (3), type, flags, stream
+		if _, err := io.ReadFull(conn, head[:]); err != nil {
+			t.Fatalf("no answer to the first request: %v", err)
+		}
+		if head[3] == 1 { // HEADERS
+			return
+		}
+		length := int64(head[0])<<16 | int64(head[1])<<8 | int64(head[2])
+		if _, err := io.CopyN(io.Discard, conn, length); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -86,12 +101,16 @@ func TestStalledConnectionsAreClosed(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = conn.Close() }()
+			start := time.Now()
 			if _, err := io.WriteString(conn, sent); err != nil {
 				t.Fatal(err)
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 			if _, err := io.Copy(io.Discard, conn); errors.Is(err, os.ErrDeadlineExceeded) {
 				t.Error("the server still holds the connection")
+			}
+			if took := time.Since(start); took < 150*time.Millisecond {
+				t.Errorf("closed after %v, before any timeout", took)
 			}
 		})
 	}

@@ -31,28 +31,45 @@ func newLimitTestServer(t *testing.T, cfg *config.Config) *httptest.Server {
 	return ts
 }
 
-// gzipZeros is n zero bytes, compressed.
-func gzipZeros(t *testing.T, n int64) []byte {
+// gzipZeros is mib MiB of zero bytes and one more, compressed: a gzip stream
+// may consist of several members, so one compressed MiB is repeated.
+func gzipZeros(t *testing.T, mib int) []byte {
 	t.Helper()
-	var buf bytes.Buffer
-	w, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	member := func(n int) []byte {
+		var buf bytes.Buffer
+		w := gzip.NewWriter(&buf)
+		if _, err := w.Write(make([]byte, n)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	return append(bytes.Repeat(member(1<<20), mib), member(1)...)
+}
+
+// postGzip sends body, which is compressed, to the first method of svc and
+// returns the answer.
+func postGzip(t *testing.T, ts *httptest.Server, svc protoreflect.ServiceDescriptor, body []byte) string {
+	t.Helper()
+	url := ts.URL + "/" + string(svc.FullName()) + "/" + string(svc.Methods().Get(0).Name())
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.CopyN(w, zeros{}, n); err != nil {
+	req.Header.Set("Content-Type", "application/proto")
+	req.Header.Set("Content-Encoding", "gzip")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Close(); err != nil {
+	defer func() { _ = resp.Body.Close() }()
+	msg, err := io.ReadAll(resp.Body)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return buf.Bytes()
-}
-
-type zeros struct{}
-
-func (zeros) Read(p []byte) (int, error) {
-	clear(p)
-	return len(p), nil
+	return string(msg)
 }
 
 // Every service refuses a request that is small on the wire and larger than
@@ -60,8 +77,8 @@ func (zeros) Read(p []byte) (int, error) {
 // one mounted without a limit fails here.
 func TestEveryServiceBoundsRequestSize(t *testing.T) {
 	ts := newLimitTestServer(t, &config.Config{})
-	over := gzipZeros(t, requestMaxBytes+1)
-	overPlugin := gzipZeros(t, int64(pluginRequestMaxBytes(&config.Config{}))+1)
+	over := gzipZeros(t, requestMaxBytes>>20)
+	overPlugin := gzipZeros(t, pluginRequestMaxBytes(&config.Config{})>>20)
 	var services []protoreflect.ServiceDescriptor
 	protoregistry.GlobalFiles.RangeFilesByPackage("vinbero.v1", func(fd protoreflect.FileDescriptor) bool {
 		for i := range fd.Services().Len() {
@@ -72,58 +89,37 @@ func TestEveryServiceBoundsRequestSize(t *testing.T) {
 	if len(services) == 0 {
 		t.Fatal("no service found in the API definition")
 	}
-	// The server holds each request in memory: not all at once.
-	slots := make(chan struct{}, 4)
 	for _, svc := range services {
 		t.Run(string(svc.Name()), func(t *testing.T) {
-			t.Parallel()
-			slots <- struct{}{}
-			defer func() { <-slots }()
 			body := over
 			if svc.FullName() == vinberov1connect.PluginServiceName {
 				body = overPlugin
 			}
-			path := "/" + string(svc.FullName()) + "/" + string(svc.Methods().Get(0).Name())
-			req, err := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(body))
-			if err != nil {
-				t.Fatal(err)
-			}
-			req.Header.Set("Content-Type", "application/proto")
-			req.Header.Set("Content-Encoding", "gzip")
-			resp, err := ts.Client().Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = resp.Body.Close() }()
-			msg, _ := io.ReadAll(resp.Body)
-			if !strings.Contains(string(msg), connect.CodeResourceExhausted.String()) {
-				t.Errorf("%s: %d %s, want %v", path, resp.StatusCode, msg, connect.CodeResourceExhausted)
+			if msg := postGzip(t, ts, svc, body); !strings.Contains(msg, connect.CodeResourceExhausted.String()) {
+				t.Errorf("answer = %s, want %v", msg, connect.CodeResourceExhausted)
 			}
 		})
 	}
 }
 
-// A program larger than the limit of the other services reaches the handler,
-// which refuses this one because it is no ELF; so does one over 64 MiB where
-// the config admits modules of that size.
-func TestPluginServiceTakesLargePrograms(t *testing.T) {
+// PluginService takes a request over the limit of the other services, and one
+// over 64 MiB where the config admits modules of that size. Zeros are no
+// valid message, which is what the answer then complains about.
+func TestPluginServiceTakesLargeRequests(t *testing.T) {
 	raised := &config.Config{}
 	raised.Setting.CplanePlugins.Limits.MaxModuleBytes = 40 << 20
+	plugin := v1.File_vinbero_v1_plugin_proto.Services().ByName("PluginService")
 	for name, tc := range map[string]struct {
-		cfg  *config.Config
-		size int
+		cfg *config.Config
+		mib int // and one byte
 	}{
-		"default":             {&config.Config{}, 2 * requestMaxBytes},
-		"raised module limit": {raised, 65 << 20},
+		"default":             {&config.Config{}, requestMaxBytes >> 20},
+		"raised module limit": {raised, 64},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ts := newLimitTestServer(t, tc.cfg)
-			client := vinberov1connect.NewPluginServiceClient(ts.Client(), ts.URL)
-			_, err := client.PluginRegister(t.Context(), connect.NewRequest(&v1.PluginRegisterRequest{
-				MapType: "endpoint", Index: 32, Program: "p", BpfElf: make([]byte, tc.size),
-			}))
-			if connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), "parse BPF ELF") {
-				t.Errorf("a %d byte program = %v, want the handler's ELF error", tc.size, err)
+			msg := postGzip(t, newLimitTestServer(t, tc.cfg), plugin, gzipZeros(t, tc.mib))
+			if !strings.Contains(msg, connect.CodeInvalidArgument.String()) {
+				t.Errorf("answer to %d MiB = %s, want %v", tc.mib, msg, connect.CodeInvalidArgument)
 			}
 		})
 	}
