@@ -479,18 +479,18 @@ func TestDelIsIdempotent(t *testing.T) {
 		t.Error("record left after DEL")
 	}
 
-	// A second DEL (and a DEL without netns) has no record: it still
-	// undoes the derived veth and the IPAM lease, without a route.
+	// A second DEL (and a DEL without netns) has no record and finds no
+	// veth: it releases the IPAM lease and asks vinberod once to forget
+	// the veth.
 	r.calls = nil
 	args.Netns = ""
 	if err := p.Del(args); err != nil {
 		t.Fatal(err)
 	}
 	want = []string{
+		"ipam-del host-local",
 		"rpc device-detach " + host,
 		"rpc ac-remove tenant-a " + host,
-		"veth-del " + host,
-		"ipam-del host-local",
 	}
 	if !slices.Equal(r.calls, want) {
 		t.Errorf("repeated DEL calls = %v, want %v", r.calls, want)

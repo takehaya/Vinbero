@@ -154,13 +154,14 @@ func TestDelL2Idempotent(t *testing.T) {
 	if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); ok {
 		t.Error("record left after DEL")
 	}
-	// A second DEL (netns gone, no record) still undoes the derived veth.
+	// A second DEL (netns gone, no record, no veth) still releases the
+	// lease and asks vinberod to forget the derived veth.
 	r.calls = nil
 	args.Netns = ""
 	if err := p.Del(args); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(r.calls, "rpc ac-remove tenant-l2 "+host) || !slices.Contains(r.calls, "veth-del "+host) {
+	if !slices.Contains(r.calls, "rpc ac-remove tenant-l2 "+host) || !slices.Contains(r.calls, "ipam-del host-local") {
 		t.Errorf("repeated DEL did not undo the derived wiring: %v", r.calls)
 	}
 }

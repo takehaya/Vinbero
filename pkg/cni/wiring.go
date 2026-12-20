@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -90,7 +91,11 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 	if old, ok, corrupt, err := readRecord(store, args, conf); err != nil {
 		return nil, err
 	} else if ok || corrupt {
-		if _, err := p.teardown(ctx, daemon, store, old, undoFor(old, conf, args, false)); err != nil {
+		undoOld := p.teardown
+		if !ok {
+			undoOld = p.teardownUnrecorded
+		}
+		if _, err := undoOld(ctx, daemon, store, old, undoFor(old, conf, args, false)); err != nil {
 			return nil, fmt.Errorf("clean up the previous attachment: %w", err)
 		}
 	}
@@ -337,7 +342,7 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	op.lockHeld()
 	ctx := context.Background()
 	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
-	a, _, _, err := readRecord(store, args, conf)
+	a, ok, _, err := readRecord(store, args, conf)
 	if err != nil {
 		return err
 	}
@@ -345,7 +350,11 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	if err := u.check(); err != nil {
 		return err
 	}
-	withoutDaemon, err := p.teardown(ctx, p.Daemon(conf.Server), store, a, u)
+	undoIt := p.teardown
+	if !ok {
+		undoIt = p.teardownUnrecorded
+	}
+	withoutDaemon, err := undoIt(ctx, p.Daemon(conf.Server), store, a, u)
 	if withoutDaemon {
 		op.withoutDaemon()
 	}
@@ -467,6 +476,94 @@ func (p *Plugin) teardown(ctx context.Context, daemon Daemon, store *Store, a At
 		return false, err
 	}
 	return false, store.Delete(a.ContainerID, a.IfName)
+}
+
+// teardownUnrecorded undoes an attachment readRecord derived without a
+// record. With the derived host veth there, that is an ordinary teardown.
+// Without it, nothing of the attachment is left on the node but, perhaps,
+// its lease and vinberod's view of the gone veth: the ADD stopped before
+// it created the veth or undid it itself, or the pod's network namespace
+// went. teardownUnrecorded then releases the address, asks vinberod once
+// to forget the veth (forgetVeth), and succeeds whatever vinberod answers:
+// with no record, nothing would be left to retry from.
+// When it fails, it records the derived attachment, so the sweep finishes
+// it once the veth is gone even if the runtime never retries the DEL.
+func (p *Plugin) teardownUnrecorded(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) (bool, error) {
+	unreachable, err := p.undoUnrecorded(ctx, daemon, store, a, u)
+	if err != nil {
+		if perr := store.Put(a); perr != nil {
+			warnf("record container %s interface %s for the sweep: %v", a.ContainerID, a.IfName, perr)
+		}
+	}
+	return unreachable, err
+}
+
+func (p *Plugin) undoUnrecorded(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) (bool, error) {
+	links, err := p.Net.HostLinks()
+	if err != nil {
+		return p.teardown(ctx, daemon, store, a, u)
+	}
+	if _, ok := links[a.HostVeth]; ok {
+		return p.teardown(ctx, daemon, store, a, u)
+	}
+	if err := p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner); err != nil {
+		return false, err
+	}
+	unreachable := forgetVeth(ctx, daemon, store, a)
+	return unreachable, store.Delete(a.ContainerID, a.IfName)
+}
+
+// forgetVeth asks vinberod once, within one RPC timeout (or the outage's
+// deadline), to forget a host veth that is gone, in teardownL2's order, and
+// stops at the first call vinberod does not answer. vinberod forgets it by
+// itself anyway: it removes the AC of a veth that is gone
+// (remove_with_interface), drops the attachment and the circuit of a
+// deleted link, and a bridge port goes with its veth. A failure is only
+// warned about. Like an L3 teardown, an L3 attachment's try records or ends
+// the outage (unreachableSince, reachable). It reports whether vinberod did
+// not answer.
+func forgetVeth(ctx context.Context, daemon Daemon, store *Store, a Attachment) bool {
+	started := time.Now()
+	dctx, cancel := store.outageContext(ctx, started)
+	defer cancel()
+	if _, bounded := dctx.Deadline(); !bounded {
+		var cancelTry context.CancelFunc
+		dctx, cancelTry = context.WithTimeout(dctx, rpcTimeout)
+		defer cancelTry()
+	}
+	steps := []func() error{
+		func() error { return daemon.DetachDevice(dctx, a.HostVeth) },
+		func() error { return daemon.RemoveAC(dctx, a.VRF, a.HostVeth) },
+	}
+	if a.isL2() {
+		steps = []func() error{
+			func() error { return daemon.DeleteL2Circuit(dctx, a.HostVeth) },
+			steps[0], steps[1],
+			func() error { return daemon.RemoveBridgeMember(dctx, a.VRF, a.HostVeth) },
+		}
+	}
+	var errs []error
+	for _, step := range steps {
+		err := step()
+		errs = append(errs, err)
+		if daemonUnreachable(err) {
+			break
+		}
+	}
+	err := errors.Join(errs...)
+	if err != nil {
+		warnf("container %s interface %s has no record and no veth %s; its address is released, and vinberod forgets the veth by itself: %v",
+			a.ContainerID, a.IfName, a.HostVeth, err)
+	}
+	unreachable := slices.ContainsFunc(errs, daemonUnreachable)
+	switch {
+	case a.isL2():
+	case unreachable:
+		store.unreachableSince(started, time.Now())
+	default:
+		store.reachable(started)
+	}
+	return unreachable
 }
 
 // checkNotImplemented recognizes an IPAM plugin without CHECK support:

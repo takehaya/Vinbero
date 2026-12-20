@@ -5,6 +5,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/containernetworking/cni/pkg/skel"
 )
 
 // writeRecordFile replaces the record of {containerID, net1} with data, as a
@@ -208,4 +211,60 @@ func TestUndoReleasesWithRecordedIPAM(t *testing.T) {
 	if !slices.Contains(r.calls, "ipam-del "+recConf.IPAM.Type) {
 		t.Errorf("DEL did not release with the recorded plugin:\n%s", strings.Join(r.calls, "\n"))
 	}
+}
+
+// A DEL with neither a record nor the derived veth (an ADD killed after
+// IPAM ADD and before its record, or one that undid itself) has nothing
+// on the node to undo but the lease. It releases it, asks vinberod once,
+// and succeeds without waiting, whether vinberod answers or not, in both
+// modes.
+func TestDelWithoutRecordOrVeth(t *testing.T) {
+	shortWait(t, 5*time.Second)
+	for _, tc := range []struct {
+		name string
+		args *skel.CmdArgs
+		rpcs int
+	}{
+		{"l3", testArgs("c1", "tenant-a", 100, ""), 2},
+		{"l2", testArgsL2("c1", ""), 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, r, dir := newTestPlugin(t, "10.200.1.5/24")
+			if err := p.Del(tc.args); err != nil {
+				t.Fatalf("DEL with vinberod up: %v", err)
+			}
+			if !slices.Contains(r.calls, "ipam-del host-local") || countPrefix(r.calls, "rpc ") != tc.rpcs {
+				t.Errorf("DEL calls = %v, want IPAM DEL and %d RPCs", r.calls, tc.rpcs)
+			}
+			r.calls, r.down = nil, true
+			start := time.Now()
+			if err := p.Del(tc.args); err != nil {
+				t.Fatalf("DEL without vinberod: %v", err)
+			}
+			if took := time.Since(start); took > time.Second {
+				t.Errorf("DEL without vinberod took %v; want no wait", took)
+			}
+			if !slices.Contains(r.calls, "ipam-del host-local") || countPrefix(r.calls, "rpc ") != 1 {
+				t.Errorf("DEL calls without vinberod = %v, want IPAM DEL and one RPC", r.calls)
+			}
+			if entries, _ := os.ReadDir(dir); slices.ContainsFunc(entries, func(e os.DirEntry) bool { return strings.HasSuffix(e.Name(), ".json") }) {
+				t.Errorf("DEL left a record: %v", entries)
+			}
+			// IPAM DEL failing still fails the DEL: the runtime retries.
+			r.down, r.fail = false, "ipam-del"
+			if err := p.Del(tc.args); err == nil {
+				t.Error("DEL succeeded with IPAM DEL failing")
+			}
+		})
+	}
+}
+
+func countPrefix(calls []string, prefix string) int {
+	n := 0
+	for _, c := range calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
 }

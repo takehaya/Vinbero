@@ -109,6 +109,8 @@ type kernelNetops struct {
 	// the lookup.
 	linkByName  func(name string) (netlink.Link, error)
 	linkByIndex func(ifindex int) (netlink.Link, error)
+	// linkList dumps the host links; nil is netlink.LinkList.
+	linkList func() ([]netlink.Link, error)
 }
 
 // hostLink looks up the host link name.
@@ -552,8 +554,23 @@ func (kernelNetops) CheckHost(h HostConfig) error {
 	return nil
 }
 
-func (kernelNetops) HostLinks() (map[string]struct{}, error) {
-	links, err := netlink.LinkList()
+// linkDumpAttempts is how many times HostLinks dumps the links while the
+// kernel interrupts the dump (a link changed while it ran, as when pods
+// come and go).
+const linkDumpAttempts = 5
+
+func (k kernelNetops) HostLinks() (map[string]struct{}, error) {
+	list := netlink.LinkList
+	if k.linkList != nil {
+		list = k.linkList
+	}
+	var links []netlink.Link
+	var err error
+	for range linkDumpAttempts {
+		if links, err = list(); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list interfaces: %w", err)
 	}
