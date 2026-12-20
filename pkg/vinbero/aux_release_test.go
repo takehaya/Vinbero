@@ -73,6 +73,9 @@ func TestCloseKeepsTheGraceOfAnInPlaceChange(t *testing.T) {
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if v.stopAuxRelease != nil {
+		t.Fatal("Close left the release running")
+	}
 	if got := m.AuxIndexOwner(old); got != bpf.AuxOwnerBuiltin {
 		t.Fatalf("owner of the old index after Close = %q, want it kept for its grace period", got)
 	}
@@ -84,14 +87,17 @@ func TestCloseKeepsTheGraceOfAnInPlaceChange(t *testing.T) {
 func TestStartAfterAKilledRunHasItsAuxIndices(t *testing.T) {
 	const sids = 200 // of the 511 indices sid_aux_map has
 	for _, graceful := range []bool{false, true} {
-		for name, leave := range map[string]func(*testing.T, *bpf.MapOperations, string){
-			"removed": func(t *testing.T, m *bpf.MapOperations, prefix string) {
+		for name, tc := range map[string]struct {
+			leave func(*testing.T, *bpf.MapOperations, string)
+			kept  int // indices the SIDs left refer to
+		}{
+			"removed": {func(t *testing.T, m *bpf.MapOperations, prefix string) {
 				changedInPlace(t, m, prefix)
 				if err := m.DeleteSidFunction(prefix, releaseOwner); err != nil {
 					t.Fatal(err)
 				}
-			},
-			"changed in place": func(t *testing.T, m *bpf.MapOperations, prefix string) { changedInPlace(t, m, prefix) },
+			}, 0},
+			"changed in place": {func(t *testing.T, m *bpf.MapOperations, prefix string) { changedInPlace(t, m, prefix) }, sids},
 		} {
 			t.Run(fmt.Sprintf("graceful %v, %s", graceful, name), func(t *testing.T) {
 				objs, err := bpf.ReadCollection(nil, nil)
@@ -106,7 +112,7 @@ func TestStartAfterAKilledRunHasItsAuxIndices(t *testing.T) {
 					t.Fatal(err)
 				}
 				for i := range sids {
-					leave(t, m, fmt.Sprintf("fd00:1:a1c::%x/128", i+1))
+					tc.leave(t, m, fmt.Sprintf("fd00:1:a1c::%x/128", i+1))
 				}
 				_ = m.CloseSidIdentities() // killed: nothing else runs
 				next, _, err := recoverPinnedCollectionState(cfg, objs, zap.NewNop())
@@ -114,6 +120,9 @@ func TestStartAfterAKilledRunHasItsAuxIndices(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = next.CloseSidIdentities() })
+				if n := next.CountAuxByOwner(bpf.AuxOwnerBuiltin); n != tc.kept {
+					t.Fatalf("%d indices allocated after the start, want only the %d the SIDs left refer to", n, tc.kept)
+				}
 				for i := range sids {
 					if err := next.CreateSidFunctionAs(fmt.Sprintf("fd00:1:a1e::%x/128", i+1), &bpf.SidFunctionEntry{Action: 33},
 						bpf.NewSidAuxPluginRaw([]byte{1}), releaseOwner, "test:release"); err != nil {
