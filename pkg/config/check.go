@@ -51,7 +51,7 @@ func parseDocument(s string) (*yaml.Node, error) {
 }
 
 // checkDocument refuses what yaml.v3 would leave out of a Config without an
-// error. It reports everything it finds, each with its line and its path in
+// error. It reports each problem it finds with its line and its path in
 // the file. It runs apart from decoding rather than through
 // Decoder.KnownFields, which does not reach below a type with an
 // UnmarshalYAML of its own, has no room for ExtensionKeyPrefix and passes
@@ -60,7 +60,7 @@ func parseDocument(s string) (*yaml.Node, error) {
 func checkDocument(doc *yaml.Node) error {
 	c := checker{seen: map[visit]bool{}, reported: map[*yaml.Node]bool{}}
 	for _, root := range doc.Content {
-		c.value(root, configType, "")
+		c.value(root, configType, nil)
 	}
 	if len(c.errs) == 0 {
 		return nil
@@ -105,7 +105,7 @@ func (c *checker) report(n *yaml.Node, format string, args ...any) {
 
 // value checks n, found at path, against the type t it decodes into. A node
 // of another kind than t takes is left to the decoder, which reports it.
-func (c *checker) value(n *yaml.Node, t reflect.Type, path string) {
+func (c *checker) value(n *yaml.Node, t reflect.Type, path *nodePath) {
 	n = resolveAlias(n)
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
@@ -119,7 +119,7 @@ func (c *checker) value(n *yaml.Node, t reflect.Type, path string) {
 		c.mapping(&target{t: t, path: path, given: map[string]*yaml.Node{}, untyped: map[string]bool{}, merged: map[*yaml.Node]bool{}}, n)
 	case n.Kind == yaml.SequenceNode && t.Kind() == reflect.Slice:
 		for i, item := range n.Content {
-			at := fmt.Sprintf("%s[%d]", path, i)
+			at := &nodePath{parent: path, index: i}
 			if isNull(resolveAlias(item)) {
 				c.report(item, "%s has no value", at)
 				continue
@@ -229,7 +229,7 @@ func prefixedInteger(plain string) (*big.Rat, bool) {
 // merged into it.
 type target struct {
 	t    reflect.Type
-	path string
+	path *nodePath
 	// given has the key node that gave each key first. That one wins: a
 	// merged mapping does not replace it, so its value is not checked.
 	given map[string]*yaml.Node
@@ -296,11 +296,7 @@ func (c *checker) entry(to *target, k, v *yaml.Node, name string, earlier *yaml.
 	if to.t == configType && strings.HasPrefix(name, ExtensionKeyPrefix) {
 		return
 	}
-	label := name
-	if quoted := strconv.Quote(name); name == "" || strings.ContainsAny(name, ".[] ") || quoted[1:len(quoted)-1] != name {
-		label = quoted
-	}
-	path := strings.TrimPrefix(to.path+"."+label, ".")
+	path := &nodePath{parent: to.path, key: name, isKey: true}
 	if c.givenBefore(to, k, v, name, path, earlier) {
 		return
 	}
@@ -316,7 +312,7 @@ func (c *checker) entry(to *target, k, v *yaml.Node, name string, earlier *yaml.
 // givenBefore reports whether key k, called name, is given already and so
 // not read, and reports any value the decoder would lose for it. earlier is
 // as for entry.
-func (c *checker) givenBefore(to *target, k, v *yaml.Node, name, path string, earlier *yaml.Node) bool {
+func (c *checker) givenBefore(to *target, k, v *yaml.Node, name string, path *nodePath, earlier *yaml.Node) bool {
 	first := to.given[name]
 	switch {
 	case earlier != nil:
@@ -419,9 +415,50 @@ func resolveAlias(n *yaml.Node) *yaml.Node {
 	return n
 }
 
-func orTopLevel(path string) string {
-	if path == "" {
+func orTopLevel(path *nodePath) string {
+	if path == nil {
 		return "the top level"
 	}
-	return path
+	return path.String()
+}
+
+// nodePath is where a node sits in the file: a key of the mapping or an
+// item of the list at parent, which is nil at the top level. It is written
+// out only for an error, so that the walk does not build a string for
+// every node it passes.
+type nodePath struct {
+	parent *nodePath
+	key    string
+	index  int
+	isKey  bool
+}
+
+// String writes the path as bgp.peers[0].hold_time_sec. A key name with
+// . [ ] or a space, or anything strconv.Quote escapes, is quoted.
+func (p *nodePath) String() string {
+	var steps []*nodePath
+	for q := p; q != nil; q = q.parent {
+		steps = append(steps, q)
+	}
+	var b strings.Builder
+	for i := len(steps) - 1; i >= 0; i-- {
+		step := steps[i]
+		if !step.isKey {
+			fmt.Fprintf(&b, "[%d]", step.index)
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(keyLabel(step.key))
+	}
+	return b.String()
+}
+
+func keyLabel(name string) string {
+	quoted := strconv.Quote(name)
+	if name == "" || strings.ContainsAny(name, ".[] ") || quoted[1:len(quoted)-1] != name {
+		return quoted
+	}
+	return name
 }

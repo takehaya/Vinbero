@@ -84,6 +84,29 @@ func TestLoadNamesAtMostMaxReported(t *testing.T) {
 	}
 }
 
+// TestLoadCheckDoesNotCopyPaths checks that the check writes out a path
+// only for an error: a long family name over many list items must not be
+// copied once per item.
+func TestLoadCheckDoesNotCopyPaths(t *testing.T) {
+	allocated := func(name string) uint64 {
+		doc := "bgp:\n  global:\n    opaque_families:\n      - {name: &af " + name +
+			", afi: 1, safi: 220, fixed_len: 16, has_rd: true}\n  vrf_bindings:\n    - vrf_name: a\n      families:\n        *af : {route_targets: [" +
+			strings.TrimSuffix(strings.Repeat(`{rt: "65000:1"}, `, 1024), ", ") + "]}\n"
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if _, err := Load(doc); err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	short := allocated("a")
+	long := allocated(strings.Repeat("a", 16384))
+	if long > short+1<<20 {
+		t.Errorf("Load allocated %d bytes with a 16384 byte family name, %d with a 1 byte one", long, short)
+	}
+}
+
 // TestLoadRefusesFractionsForIntegers checks that a fraction given to an
 // integer field stops Load rather than being cut to a value the range checks
 // then accept.
