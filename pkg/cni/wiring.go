@@ -81,7 +81,7 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 	}
 	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
-	ctx := context.Background()
+	ctx := withHeldLock(context.Background(), lock)
 	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
 	daemon := p.Daemon(conf.Server)
 	u := undoFor(Attachment{}, conf, args, false)
@@ -165,6 +165,11 @@ func (p *Plugin) lease(ctx context.Context, store *Store, conf *NetConf, args *s
 		return Attachment{}, nil, nil, fmt.Errorf("record attachment: %w", err)
 	}
 	ipamRes, err := p.IPAM.Add(ctx, conf.IPAM.Type, args.StdinData)
+	if errors.Is(err, errIPAMKilled) {
+		// It may have written a lease: the record stays, and DEL or the
+		// sweep releases it.
+		return Attachment{}, nil, nil, fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
+	}
 	if err != nil {
 		p.dropLease(ctx, store, a, u, false)
 		return Attachment{}, nil, nil, fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
@@ -376,7 +381,7 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	}
 	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
-	ctx := context.Background()
+	ctx := withHeldLock(context.Background(), lock)
 	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
 	a, ok, _, err := readRecord(store, args, conf)
 	if err != nil {

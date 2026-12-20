@@ -79,7 +79,7 @@ binding の扱いは次のとおりです。
 
 ADD は次の順に進みます。
 
-1. attachment を、アドレス無しで `dataDir` に記録します。network configuration と `CNI_ARGS` を含むので、次の手順の途中で plugin や node が止まっても、DEL と掃除はこの記録で lease を解放できます。CNI の結果を保存していない sandbox に DEL を送らない runtime (containerd) でも、掃除が片付けます。IPAM ADD が失敗したときは、この記録を消してエラーを返します
+1. attachment を、アドレス無しで `dataDir` に記録します。network configuration と `CNI_ARGS` を含むので、次の手順の途中で plugin や node が止まっても、DEL と掃除はこの記録で lease を解放できます。CNI の結果を保存していない sandbox に DEL を送らない runtime (containerd) でも、掃除が片付けます。IPAM ADD がエラーを返したときは、この記録を消してエラーを返します。IPAM plugin が応答の前に止まったとき (2 分の期限切れや signal) は、lease を書いた後かもしれないので記録を残し、DEL か掃除が lease を解放します
 2. IPAM ADD で IPv4 アドレスを得て、記録に書き足します。以降で失敗したときは DEL と同じ手順で巻き戻します
 3. veth を作り、pod 側の TX checksum offload を切ってから (`txChecksumOffload: true` なら切りません)、pod 側を設定します。作った直後の確認で失敗したときは、作った veth を消し、IPAM の lease と記録だけを戻します。消す前に veth が消えていても、消えたものとして扱います
 4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます
@@ -135,7 +135,7 @@ CNI 1.1 の GC (`cni.dev/valid-attachments`) には対応しません。containe
 
 ### lock
 
-ADD / DEL / CHECK は、その attachment (container ID と interface 名) の lock を、始めから終わりまで持ちます。lock は `dataDir/locks/` の attachment ごとの file の flock で、同じ attachment の command は 1 つずつ進み、記録、veth、アドレス、vinberod の状態が混ざりません。別の attachment の command は、IPAM と vinberod の RPC を含めて並行に進みます。IPAM plugin はもともと並行する command に耐え (runtime は別の pod の CNI を同時に呼びます)、vinberod は RPC を自分で 1 つずつ処理します。
+ADD / DEL / CHECK は、その attachment (container ID と interface 名) の lock を、始めから終わりまで持ちます。lock は `dataDir/locks/` の attachment ごとの file の flock で、同じ attachment の command は 1 つずつ進み、記録、veth、アドレス、vinberod の状態が混ざりません。IPAM plugin の process もこの lock を引き継ぎます。runtime が期限切れで plugin だけを kill すると、kernel が IPAM の process も止め (`PR_SET_PDEATHSIG`)、lock はその process が終わった後に外れます。そのため、次の DEL が終わった後に、残った IPAM の process が lease を書くことはありません。別の attachment の command は、IPAM と vinberod の RPC を含めて並行に進みます。IPAM plugin はもともと並行する command に耐え (runtime は別の pod の CNI を同時に呼びます)、vinberod は RPC を自分で 1 つずつ処理します。
 
 複数の attachment が共有するものだけは、`dataDir` の lock (`dataDir/.node.lock`) を短く持って 1 つずつ行います。
 

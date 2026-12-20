@@ -397,7 +397,7 @@ func (p *Plugin) sweepOne(ctx context.Context, store *Store, containerID, ifName
 	if _, ok := links[a.HostVeth]; ok {
 		return false, nil
 	}
-	return true, p.undoOrphan(ctx, store, a)
+	return true, p.undoOrphan(withHeldLock(ctx, lock), store, a)
 }
 
 // undoOrphan undoes an attachment with the network configuration and
