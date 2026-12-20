@@ -977,14 +977,19 @@ func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 	return removed, err
 }
 
-// sidPrefixText writes a bare IPv6 address, which the maps take as a /128, as
-// that /128, so the steps that parse a prefix (the release of a locator's
-// function among them) read it too.
+// sidPrefixText writes an IPv6 prefix that only the maps' parser reads (a
+// bare address, which is a /128, or a length such as /0128) so that netip
+// reads it too, as the steps around the map write do (the release of a
+// locator's function among them). Other text is returned as it is.
 func sidPrefixText(prefix string) string {
-	if a, err := netip.ParseAddr(prefix); err == nil && a.Is6() && !a.Is4In6() {
-		return prefix + "/128"
+	if _, err := netip.ParsePrefix(prefix); err == nil {
+		return prefix
 	}
-	return prefix
+	ip, bits, err := bpf.ParseCIDR(prefix)
+	if err != nil || ip.To4() != nil {
+		return prefix
+	}
+	return fmt.Sprintf("%s/%d", ip, bits)
 }
 
 // deleteOneSidFunction is removeOneSidFunction for a caller that needs only
