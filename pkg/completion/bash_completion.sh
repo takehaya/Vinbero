@@ -61,9 +61,20 @@ __vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*
 
 # Matches a word that bash, when it completes a file name, would evaluate beyond
 # $name, ${name} and ${name[0]}: what quotes do not make literal, and, since bash
-# then evaluates it in single quotes too, what can run a substitution in the
-# value of a variable.
-__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))|\$(\[|\(\(|\{[^}]*[[@!:])'
+# evaluates the text after an open single quote too, $[...], $((...)) and a
+# closed ${...} with an operator or a subscript, which can run a substitution
+# in the value of a variable or in the word.
+__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))|\$(\[|\(\(|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^]0-9@*]|[0-9@*]+([^]0-9]|\][^}])))[^}]*\})'
+
+# __{{prog}}_literal_dir reports whether the word $1 is plain text with an open
+# single quote, and its directory exists as typed. bash then completes in that
+# directory and evaluates nothing.
+__{{prog}}_literal_dir() {
+    local before=${1%%"'"*} after=${1#*"'"}
+    [[ $1 == *"'"*/* && $before != *[\"\\\$\`~]* && $after != *"'"* ]] || return 1
+    before+=$after
+    [[ -d ${before%/*} ]]
+}
 
 __{{prog}}_append() {
     __vinbero_completion_args+=("$@")
@@ -140,7 +151,8 @@ __{{prog}}_bash_autocomplete() {
         COMPREPLY=()
         # Without candidates bash completes a file name, and _init_completion does
         # so for a redirection. bash 3.2 has no compopt.
-        if __{{prog}}_matches "${COMP_WORDS[COMP_CWORD]}" "$__vinbero_completion_unsafe_path"; then
+        if __{{prog}}_matches "${COMP_WORDS[COMP_CWORD]}" "$__vinbero_completion_unsafe_path" &&
+            ! __{{prog}}_literal_dir "${COMP_WORDS[COMP_CWORD]}"; then
             compopt +o bashdefault +o default 2>/dev/null
             __vinbero_completion_unsafe=1
         fi

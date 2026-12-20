@@ -160,7 +160,7 @@ TAB does not run the command line you are typing, so the words before the cursor
 - Quotes, backslashes, `~`, `$name`, `${name}`, `${name[@]}` and `{a,b}` are understood, and in bash also file name patterns.
 - In zsh, a variable that is unset, or that has the name of a local variable of zsh's completion system such as `line` or `state`, is taken as typed. Inside the completion function such a local hides your variable, and while unset it looks like an unset variable.
 - Anything else, such as `$(...)`, backticks, `$((...))`, `${name:-value}`, `$1` or bash's `$"..."`, is taken as typed. If such a word stands for a subcommand or for several words, the candidates after it are those of the wrong command. If it is in the path of `vinbero` itself, there are none. The same holds for an alias that bash expands in an argument, after an alias of `vinbero` that ends in a blank.
-- A word under the cursor that holds a substitution or arithmetic is not completed to a file name.
+- A word under the cursor that holds a substitution or arithmetic is not completed to a file name. In bash, neither is one with an open single quote followed by `${...}` that holds more than a name, since bash evaluates that too, unless its directory exists as typed.
 
 Three cases are outside the reach of the completion script:
 
