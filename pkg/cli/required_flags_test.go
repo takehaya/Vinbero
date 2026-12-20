@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"slices"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -20,8 +21,6 @@ func TestRequiredFlagsStopTheCommandBeforeTheRPC(t *testing.T) {
 		args    []string
 		wantErr string
 	}{
-		// --vrf is what vrfBgpBindFlags(true) makes required; bind and update
-		// both pass true.
 		{name: "vrf-bgp bind without vrf", rpc: &rpc[v1.VrfBgpBindRequest, v1.VrfBgpBindResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpBindProcedure},
 			args: []string{"vrf-bgp", "bind"}, wantErr: `"vrf"`},
 		{name: "vrf-bgp update without vrf", rpc: &rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure},
@@ -48,7 +47,7 @@ func TestRequiredFlagsStopTheCommandBeforeTheRPC(t *testing.T) {
 			args: []string{"sr-policy", "create", "--color", "1", "--segments", "fd00::1"}, wantErr: `"endpoint"`},
 		{name: "sr-policy delete without endpoint", rpc: &rpc[v1.SrPolicyDeleteRequest, v1.SrPolicyDeleteResponse]{procedure: vinberov1connect.SrPolicyServiceSrPolicyDeleteProcedure},
 			args: []string{"sr-policy", "delete", "--color", "1"}, wantErr: `"endpoint"`},
-		// Every plugin aux command addresses one (map-type, slot) owner.
+		// Every plugin aux command but list addresses one (map-type, slot) owner.
 		{name: "aux alloc without slot", rpc: &rpc[v1.PluginAuxAllocRequest, v1.PluginAuxAllocResponse]{procedure: vinberov1connect.PluginServicePluginAuxAllocProcedure},
 			args: []string{"plugin", "aux", "alloc", "--map-type", "endpoint", "--raw", "01"}, wantErr: `"slot"`},
 		{name: "aux update without slot", rpc: &rpc[v1.PluginAuxUpdateRequest, v1.PluginAuxUpdateResponse]{procedure: vinberov1connect.PluginServicePluginAuxUpdateProcedure},
@@ -73,39 +72,18 @@ func TestRequiredFlagsStopTheCommandBeforeTheRPC(t *testing.T) {
 	}
 }
 
-// vrfBgpBindFlags takes the requiredness of --vrf as its argument: bind and
-// update must refuse a missing VRF, while the same flag set can describe an
-// optional VRF for a caller that patches every binding. Other flags stay
-// optional in both forms.
-func TestVrfBgpBindFlagsVRFRequiredness(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		requireVRF bool
-		want       bool
-	}{
-		{name: "required", requireVRF: true, want: true},
-		{name: "optional", requireVRF: false, want: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var vrf *cli.StringFlag
-			for _, f := range vrfBgpBindFlags(tc.requireVRF) {
-				sf, ok := f.(*cli.StringFlag)
-				if !ok {
-					continue
-				}
-				if sf.Name == "vrf" {
-					vrf = sf
-					continue
-				}
-				if sf.Required {
-					t.Errorf("--%s is required, want only --vrf to follow requireVRF", sf.Name)
+// bind and update refuse a missing --vrf; every other flag may be left out.
+func TestVrfBgpBindAndUpdateRequireOnlyVRF(t *testing.T) {
+	for _, cmd := range []*cli.Command{vrfBgpBindCommand(), vrfBgpUpdateCommand()} {
+		t.Run(cmd.Name, func(t *testing.T) {
+			var required []string
+			for _, f := range cmd.Flags {
+				if rf, ok := f.(cli.RequiredFlag); ok && rf.IsRequired() {
+					required = append(required, f.Names()[0])
 				}
 			}
-			if vrf == nil {
-				t.Fatal("vrfBgpBindFlags has no --vrf flag")
-			}
-			if vrf.Required != tc.want {
-				t.Errorf("--vrf Required = %t, want %t for requireVRF=%t", vrf.Required, tc.want, tc.requireVRF)
+			if !slices.Equal(required, []string{"vrf"}) {
+				t.Errorf("required flags = %v, want only vrf", required)
 			}
 		})
 	}

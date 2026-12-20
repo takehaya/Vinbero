@@ -8,6 +8,61 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
+// Against the kernel, with the production checks: a reconcile skips a
+// config-declared AC whose VLAN interface was deleted, and fails for one that
+// was renamed.
+func TestVanishedConfigACKernel(t *testing.T) {
+	inScratchNetns(t, func() {
+		link := func(l netlink.Link) netlink.Link {
+			t.Helper()
+			if err := netlink.LinkAdd(l); err != nil {
+				t.Fatalf("add %s: %v", l.Attrs().Name, err)
+			}
+			got, err := netlink.LinkByName(l.Attrs().Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		parent := link(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ac-p0"}})
+		vlan := link(&netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "ac-p0.100", ParentIndex: parent.Attrs().Index}, VlanId: 100})
+		idx := uint32(vlan.Attrs().Index)
+		if ok, err := IfindexExists(idx); !ok || err != nil {
+			t.Fatalf("IfindexExists(%d) = %t, %v for a live interface", idx, ok, err)
+		}
+
+		m := NewManager()
+		m.CacheResolved(IfindexNamed)
+		for _, ac := range []AC{{"ac-p0", 0}, {"ac-p0.100", 0}} {
+			if _, err := m.AddAC("tenant", ac); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := m.Reconcile(ResolveByName, &fakeProg{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := netlink.LinkSetName(vlan, "ac-r0"); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Reconcile(ResolveByName, &fakeProg{}); err == nil {
+			t.Error("Reconcile left out the AC of a renamed interface")
+		}
+		if err := netlink.LinkDel(vlan); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := IfindexExists(idx); ok || err != nil {
+			t.Errorf("IfindexExists(%d) = %t, %v after the delete", idx, ok, err)
+		}
+		fp := &fakeProg{}
+		if err := m.Reconcile(ResolveByName, fp); err != nil {
+			t.Fatalf("Reconcile after the delete: %v", err)
+		}
+		if _, ok := fp.mapping[bpf.IngressACKey{Ifindex: uint32(parent.Attrs().Index)}]; !ok || len(fp.mapping) != 1 {
+			t.Errorf("mapping = %v, want only ac-p0", fp.mapping)
+		}
+	})
+}
+
 // Against the kernel: IfindexNamed confirms an index only while it carries
 // the name, and a reconcile with the production resolver and check maps a
 // dummy recreated under its name to its new index, asking the resolver only

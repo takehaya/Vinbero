@@ -321,7 +321,7 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 	// alongside the error lets warn-mode callers proceed with the same
 	// program ref the strict path would have produced.
 	if roMaps != nil {
-		if err := checkROWrites(target, spec.Types, roMaps); err != nil {
+		if err := checkROWrites(target, spec, roMaps); err != nil {
 			return target, err
 		}
 	}
@@ -483,7 +483,10 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 	if in.OpCode.JumpOp() != asm.Call {
 		return
 	}
-	written, listed := writtenArgs(in, c.types)
+	if r1 := st.regs[asm.R1]; !r1.unknown() && onlyQueries(in, c.coll, c.flow.mapNames(r1)) {
+		return
+	}
+	written, listed := writtenArgs(in, c.coll)
 	mutates := in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant))
 	for r := asm.R1; r <= asm.R5; r++ {
 		if !written.has(r) {
@@ -588,7 +591,7 @@ const maxListedViolations = 32
 // roCheck collects the violations of one program.
 type roCheck struct {
 	flow   *pluginFlow
-	types  *btf.Spec // the ELF's BTF, or nil
+	coll   *ebpf.CollectionSpec // the ELF, or nil
 	roMaps map[string]struct{}
 
 	violations []roViolation // the first maxListedViolations
@@ -625,7 +628,10 @@ func (c *roCheck) add(v roViolation) {
 // (it cannot be proven to miss an integrity map) but not inside a subprogram:
 // a packet is rewritten there, and a pointer a kfunc returned or a callback
 // was given is not known to the analysis.
-func checkROWrites(spec *ebpf.ProgramSpec, types *btf.Spec, roMaps map[string]struct{}) error {
+//
+// coll is the ELF the program is from, or nil. It tells the prototype of a
+// kfunc and which maps are Bloom filters.
+func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map[string]struct{}) error {
 	if len(roMaps) == 0 {
 		return nil
 	}
@@ -633,7 +639,7 @@ func checkROWrites(spec *ebpf.ProgramSpec, types *btf.Spec, roMaps map[string]st
 	if err != nil {
 		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
 	}
-	check := &roCheck{flow: flow, types: types, roMaps: roMaps}
+	check := &roCheck{flow: flow, coll: coll, roMaps: roMaps}
 	flow.visit(func(i int, in asm.Instruction, st *flowState, entryBody bool) {
 		check.checkStore(i, in, st, entryBody)
 		check.checkCall(i, in, st, entryBody)
