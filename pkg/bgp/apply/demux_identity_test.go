@@ -19,7 +19,7 @@ func TestDemuxSRPolicyWithdrawalPreservesOtherNLRI(t *testing.T) {
 	tbl, fm := newTestTable()
 	src := &identityRouteSource{}
 	d := demux.New(src, nil, nil)
-	_, err := d.RegisterBuiltin("applier", nil, func(ev bgp.RouteEvent) { tbl.apply(*ev.SRPolicy, ev.IsWithdraw) })
+	_, err := d.RegisterBuiltin("applier", nil, func(ev bgp.RouteEvent) { tbl.apply(*ev.SRPolicy, ev.Source, ev.IsWithdraw) })
 	if err != nil {
 		t.Fatal(err)
 	}
