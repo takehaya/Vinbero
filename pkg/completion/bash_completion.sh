@@ -10,7 +10,8 @@
 
 # The variables of the script all have this prefix, so that none of them hides
 # a variable of the user that a word uses, or fails where the user has made one
-# of that name read-only.
+# of that name read-only. The one exception is cur, which bash-completion reads
+# when it completes the name of a variable.
 
 # __{{prog}}_split sets __vinbero_completion_words to the words of the line up
 # to the cursor, the last of them being the word under the cursor, and leaves
@@ -293,19 +294,26 @@ __{{prog}}_unquote_cur() {
         __vinbero_completion_cur=${__vinbero_completion_args[0]}
     fi
 }
-# __{{prog}}_variables completes the name of a variable in the word $1 under
-# the cursor, as in ${name[1]}, where bash-completion is loaded, which reads the
-# word from cur.
+
+# __{{prog}}_variables completes the name of a variable or the index of an
+# array in the word under the cursor, as in ${name[1]}, where bash-completion 2
+# is loaded. As bash-completion itself does, it takes that word from the line
+# split also at the characters of COMP_WORDBREAKS other than "=", ":", "<", ">"
+# and "&", such as the "," of fc00::1,${SEGMENTS[1]}, and lets the helper read
+# it from cur.
 __{{prog}}_variables() {
-    [[ $1 == \$* ]] || return 1
-    local cur=$1 prev= 2>/dev/null || return 1
+    [[ $__vinbero_completion_typed_word == *\$* ]] || return 1
+    local __vinbero_completion_get __vinbero_completion_complete
     if declare -F _comp_compgen_variables >/dev/null; then
-        _comp_compgen_variables
+        __vinbero_completion_get=_comp_get_words __vinbero_completion_complete=_comp_compgen_variables
     elif declare -F _variables >/dev/null; then
-        _variables
+        __vinbero_completion_get=_get_comp_words_by_ref __vinbero_completion_complete=_variables
     else
         return 1
     fi
+    local cur 2>/dev/null || return 1
+    "$__vinbero_completion_get" -n "=:<>&" cur 2>/dev/null || return 1
+    [[ $cur == \$* ]] && "$__vinbero_completion_complete"
 }
 
 __{{prog}}_bash_autocomplete() {
@@ -318,6 +326,9 @@ __{{prog}}_bash_autocomplete() {
         fi
         COMPREPLY=()
         __{{prog}}_split || __vinbero_completion_split=1
+        if __{{prog}}_variables; then
+            return 0
+        fi
         # Without candidates bash completes a file name, also for a
         # redirection, from the text before the cursor. bash splits COMP_WORDS
         # also inside a substitution, so the whole word is checked. bash 3.2
@@ -343,9 +354,6 @@ __{{prog}}_bash_autocomplete() {
                     return 0
                 fi
             done
-        fi
-        if __{{prog}}_variables "$__vinbero_completion_cur"; then
-            return 0
         fi
         while read -r __vinbero_completion_line; do
             if [[ -n $__vinbero_completion_line ]]; then

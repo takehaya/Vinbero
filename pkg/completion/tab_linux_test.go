@@ -89,6 +89,9 @@ func typeTab(t *testing.T, sh interactiveShell, setup, keys string) string {
 	if _, err := os.Stat(filepath.Join(dir, "setup-failed")); err == nil {
 		t.Fatal("the shell has not loaded the completion script or the bash-completion package")
 	}
+	if _, err := os.Stat(filepath.Join(dir, "skip")); err == nil {
+		t.Skip("the shell lacks what the test needs")
+	}
 	line := term.tab(keys)
 	if ran, err := os.ReadFile(ranFile); err == nil {
 		t.Errorf("TAB in %q ran the command: %s", keys, ran)
@@ -209,20 +212,27 @@ func TestRealZshTabCompletes(t *testing.T) {
 	}
 }
 
-// bash-completion completes the names of variables and the indexes of arrays.
+// bash-completion 2 completes the names of variables and the indexes of
+// arrays, also as the target of a redirection and after a character that
+// COMP_WORDBREAKS holds.
 func TestRealBashTabCompletesVariables(t *testing.T) {
 	p := testProg
+	const arrays = "SERVERS=(a b)\n" + `[[ ${BASH_COMPLETION_VERSINFO-} ]] || : >"$HOME/skip"`
 	for _, sh := range interactiveShells() {
 		if !strings.Contains(sh.setup, bashCompletionPackage) {
 			continue
 		}
-		for _, tc := range []struct{ name, keys, want string }{
-			{"array index", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
-			{"array name", p + " --server ${SERVE\t", p + " --server ${SERVERS["},
-			{"variable name", p + " --server $SERVE\t", p + " --server $SERVERS"},
+		for _, tc := range []struct{ name, setup, keys, want string }{
+			{"array index", "", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
+			{"array name", "", p + " --server ${SERVE\t", p + " --server ${SERVERS["},
+			{"variable name", "", p + " --server $SERVE\t", p + " --server $SERVERS"},
+			{"array index as the target of a redirection", "", p + " sid > ${SERVERS[1\t", p + " sid > ${SERVERS[1]}"},
+			{"array name as the target of a redirection", "", p + " sid > ${SERVE\t", p + " sid > ${SERVERS["},
+			{"array index after a word break", "COMP_WORDBREAKS+=,", p + " --server a,${SERVERS[1\t", p + " --server a,${SERVERS[1]}"},
+			{"read-only prev", "readonly prev=1", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				if got := typeTab(t, sh, "SERVERS=(a b)", tc.keys); got != tc.want {
+				if got := typeTab(t, sh, arrays+"\n"+tc.setup, tc.keys); got != tc.want {
 					t.Errorf("TAB in %q left %q, want %q", tc.keys, got, tc.want)
 				}
 			})
