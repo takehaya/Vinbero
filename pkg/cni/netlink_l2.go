@@ -218,7 +218,9 @@ func (kernelNetops) AddStaticFDB(hostIf string, mac net.HardwareAddr) error {
 
 // DelStaticFDB removes the pod's static FDB entry. It goes with the port,
 // so a host veth that is gone, before or during the call, leaves nothing to
-// remove (linkGone).
+// remove (linkGone). A host veth that is not a bridge port (an ADD that
+// failed before it joined the bridge) has no entry either: the kernel
+// answers EOPNOTSUPP there.
 func (k kernelNetops) DelStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	n, _, err := fdbNeigh(k.hostLink, hostIf, mac)
 	if linkGone(err) {
@@ -227,7 +229,7 @@ func (k kernelNetops) DelStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	if err != nil {
 		return err
 	}
-	if err := netlink.NeighDel(n); err != nil && !errors.Is(err, unix.ENOENT) && !linkGone(err) {
+	if err := netlink.NeighDel(n); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.EOPNOTSUPP) && !linkGone(err) {
 		return fmt.Errorf("delete static fdb %s dev %s: %w", mac, hostIf, err)
 	}
 	return nil
