@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"bytes"
+	"cmp"
 	"debug/elf"
 	"encoding/binary"
 	"os"
@@ -15,7 +16,8 @@ import (
 )
 
 // testSection is one section of a crafted ELF. size overrides the size the
-// header declares; align defaults to 8.
+// header declares; align defaults to 8. symbol and symbols override the name
+// and the number of its symbols.
 type testSection struct {
 	name  string
 	typ   elf.SectionType
@@ -23,27 +25,35 @@ type testSection struct {
 	data  []byte
 	size  uint64
 	align uint64
+
+	symbol  string
+	symbols int
 }
 
 // buildELF writes a little-endian BPF ELF with the given sections, plus an
 // empty symbol table. Each section gets one global object symbol at offset 0
 // named "sym_<section>", because the parser skips data sections without one.
+// Equal names share one string.
 func buildELF(t *testing.T, sections ...testSection) []byte {
 	t.Helper()
 	strtab := []byte{0}
+	offsets := map[string]uint32{}
 	addString := func(s string) uint32 {
-		off := uint32(len(strtab))
+		if off, ok := offsets[s]; ok {
+			return off
+		}
+		offsets[s] = uint32(len(strtab))
 		strtab = append(append(strtab, s...), 0)
-		return off
+		return offsets[s]
 	}
 	symtab := make([]byte, elf.Sym64Size)
 	for i, s := range sections {
 		var buf bytes.Buffer
 		mustWrite(t, &buf, elf.Sym64{
-			Name: addString("sym_" + s.name), Shndx: uint16(i + 1),
+			Name: addString(cmp.Or(s.symbol, "sym_"+s.name)), Shndx: uint16(i + 1),
 			Info: elf.ST_INFO(elf.STB_GLOBAL, elf.STT_OBJECT),
 		})
-		symtab = append(symtab, buf.Bytes()...)
+		symtab = append(symtab, bytes.Repeat(buf.Bytes(), max(s.symbols, 1))...)
 	}
 	strIndex := uint32(len(sections) + 2)
 	sections = append(sections, testSection{name: ".symtab", typ: elf.SHT_SYMTAB, data: symtab},
@@ -117,11 +127,12 @@ func mapsDatasec(size uint32, vars ...btf.VarSecinfo) *btf.Datasec {
 }
 
 // lineInfoExt is a .BTF.ext with an empty func_info part and one line_info
-// block that declares count records and holds none.
-func lineInfoExt(t *testing.T, count uint32) testSection {
+// block that declares count records and holds held.
+func lineInfoExt(t *testing.T, count, held uint32) testSection {
 	t.Helper()
 	var buf bytes.Buffer
-	mustWrite(t, &buf, []uint32{0x0001eb9f, 24, 0, 4, 4, 12, 8, 16, 1, count})
+	mustWrite(t, &buf, []uint32{0x0001eb9f, 32, 0, 4, 4, 12 + 16*held, 0, 0, 8, 16, 1, count})
+	buf.Write(make([]byte, 16*held))
 	return testSection{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: buf.Bytes()}
 }
 
@@ -178,7 +189,7 @@ func TestLoadPluginCollectionSpec_RefusesDeclaredSizes(t *testing.T) {
 		{"map values past the definition", maps(progArray("m", huge, 64)), "values start at"},
 		{"inner map values past the definition", maps(nested), "values start at"},
 		{"map alignment", misaligned, "alignment"},
-		{"line info", []testSection{anyBTF, lineInfoExt(t, huge)}, "line info records"},
+		{"line info", []testSection{anyBTF, lineInfoExt(t, huge, 0)}, "line info records"},
 		{"kconfig", []testSection{btfSection(t, &btf.Datasec{Name: ".kconfig",
 			Vars: []btf.VarSecinfo{{Type: &btf.Var{Name: "CONFIG_X", Type: bigInt, Linkage: btf.ExternVar}}}})},
 			".kconfig variables declare"},
@@ -223,29 +234,62 @@ func TestLoadPluginCollectionSpec_FileSize(t *testing.T) {
 	}
 }
 
+// An ELF of a few hundred KiB can refer to one long string, or call one long
+// function, thousands of times, and each reference is a copy.
+func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
+	long := strings.Repeat("a", 32<<10)
+	sameName := make([]testSection, 9000)
+	for i := range sameName {
+		sameName[i] = testSection{name: long, typ: elf.SHT_PROGBITS, symbol: "s"}
+	}
+	members := make([]btf.Member, 9000)
+	for i := range members {
+		members[i] = btf.Member{Name: long, Type: &btf.Int{Name: "u32", Size: 4}}
+	}
+	for _, c := range []struct {
+		want     string
+		sections []testSection
+	}{
+		{"section names", sameName},
+		{"symbol names", []testSection{{name: ".data.x", typ: elf.SHT_PROGBITS, symbol: long, symbols: 9000}}},
+		{"type names", []testSection{btfSection(t, &btf.Struct{Name: "s", Members: members})}},
+		{"CO-RE access strings", []testSection{btfSection(t, &btf.Int{Name: long, Size: 4}),
+			{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: make([]byte, 64<<10)}}},
+		{"functions and variables", []testSection{{name: "xdp", typ: elf.SHT_PROGBITS, flags: elf.SHF_EXECINSTR,
+			data: make([]byte, 1<<20), symbols: 300}}},
+	} {
+		t.Run(c.want, func(t *testing.T) {
+			raw := buildELF(t, c.sections...)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := LoadPluginCollectionSpec(raw)
+			runtime.ReadMemStats(&after)
+			if err == nil || !strings.HasPrefix(err.Error(), c.want+": ") {
+				t.Fatalf("got error %.200v, want one about %s", err, c.want)
+			}
+			if got := after.TotalAlloc - before.TotalAlloc; got > 32<<20 {
+				t.Errorf("refusing a %d byte ELF allocated %d bytes", len(raw), got)
+			}
+		})
+	}
+}
+
 // What a plugin may declare still parses: .bss, a PROG_ARRAY with empty
-// .values slots and line info that is there.
+// .values slots, line info that is there and compressed debug information.
 func TestLoadPluginCollectionSpec_Accepts(t *testing.T) {
-	ext := lineInfoExt(t, 1)
-	ext.data = append(ext.data, make([]byte, 16)...)
-	binary.LittleEndian.PutUint32(ext.data[20:], 12+16)
 	raw := buildELF(t,
 		btfSection(t, mapsDatasec(64, progArray("m", 8, 64))),
+		lineInfoExt(t, 2, 2),
 		testSection{name: ".maps", typ: elf.SHT_PROGBITS, data: make([]byte, 64)},
-		testSection{name: ".bss", typ: elf.SHT_NOBITS, size: 1 << 20})
+		testSection{name: ".bss", typ: elf.SHT_NOBITS, size: 1 << 20},
+		testSection{name: ".debug_str", typ: elf.SHT_PROGBITS, flags: elf.SHF_COMPRESSED, data: make([]byte, 24)},
+		testSection{name: ".zdebug_str", typ: elf.SHT_PROGBITS, data: []byte("ZLIB\x7f\xff\xff\xff\xff\xff\xff\xff")})
 	spec, err := LoadPluginCollectionSpec(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if spec.Maps["m"] == nil || spec.Maps[".bss"] == nil || spec.Maps[".bss"].ValueSize != 1<<20 {
 		t.Errorf("maps: %v", spec.Maps)
-	}
-	f, err := elf.NewFile(bytes.NewReader(buildELF(t, ext)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := checkPluginLineInfo(f); err != nil {
-		t.Errorf("line info that is there: %v", err)
 	}
 }
 

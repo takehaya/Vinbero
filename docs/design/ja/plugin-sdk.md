@@ -126,7 +126,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 | `.BTF` | 512 KiB |
 | `.maps` | 1 MiB |
 
-map の定義が `.maps` に収まらない ELF、実際より多い line info を宣言する ELF、圧縮したプログラム section を持つ ELF も拒否します。付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満です。
+map の定義が `.maps` に収まらない ELF、実際より多い line info を宣言する ELF、debug 情報以外の section を圧縮した ELF、64 bit でない ELF も拒否します。parser が参照のたびに複製するもの (section・symbol・型の名前、program が呼ぶ関数、変数の型) は、参照の数と大きさの積を 256 MiB までとします。付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満です。
 
 ### 利用可能な共有マップ
 
@@ -248,7 +248,7 @@ SDK は次の well-known typedef/struct を提供しており、encoder はこ�
 | `vinbero_ipv6_t` | `"fc00::1"` | `[16]u8` (network order) |
 | `struct vinbero_ipv4_prefix_t` | `"10.0.0.0/24"` | `{prefix_len u8, _pad[3], addr [4]u8}` |
 | `struct vinbero_ipv6_prefix_t` | `"fc00::/48"` | `{prefix_len u8, _pad[7], addr [16]u8}` |
-| プレーン整数 | `42` または `"42"` / `"0x2a"` (field の範囲を超える値は拒否) | native endian |
+| プレーン整数 | `42` または `"42"` / `"0x2a"` (field の範囲を超える値は拒否。`__u64` の負の値だけは 2 の補数のまま入る) | native endian |
 | `__u8[N]` 配列 | `"aabbccdd..."` (hex 短縮) or `[0xaa, 0xbb, ...]` | そのままバイト列 |
 
 prefix 型には `{"prefix_len": 24, "addr": "10.0.0.0"}` の形も使えます。両方の field が必須で、`prefix_len` は IPv4 で 32、IPv6 で 128 までです。
@@ -259,7 +259,7 @@ JSON の payload は 1 つの object です。`null` と、object の後ろに�
 
 - 型の入れ子が 32 段を超えるか、型が自分自身を含む。struct、配列、typedef、`const` / `volatile` をそれぞれ 1 段と数えます。
 - member が、それを含む構造体の範囲に収まらない。
-- 上の表の well-known 型と同じ名前の型を、SDK と違う大きさや形で定義している。encoder は名前で型を判別し、アドレス全体を書き込みます。
+- 上の表の well-known 型と同じ名前の型を、SDK と違う形で定義している。MAC とアドレスの型は同じ長さの `__u8` の配列、prefix の型は `__u8` の `prefix_len` と、アドレスの長さの `__u8` の配列 `addr` が必要です (`addr` の位置と padding は問いません)。encoder は名前で型を判別し、アドレス全体を書き込みます。
 
 BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使えます。`plugin_aux_raw` / `plugin_aux_json` / `plugin_aux_index` は 3-way mutually exclusive。
 

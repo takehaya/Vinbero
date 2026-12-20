@@ -31,6 +31,12 @@ const (
 	// maxPluginMapsSize bounds .maps. The parser allocates 32 bytes for each
 	// aligned slot of a .values array.
 	maxPluginMapsSize = 1 << 20
+	// maxPluginCopiedSize bounds what the parser copies once per reference:
+	// a name for each section, symbol or type that points to it, the called
+	// functions for each program, the types of a variable for each variable.
+	// Without it an ELF within the other limits costs the square of its size.
+	// The samples stay below 2 MiB, the vinbero data plane at 211 MiB.
+	maxPluginCopiedSize = 256 << 20
 )
 
 // LoadPluginCollectionSpec parses a plugin ELF the caller does not trust. An
@@ -53,11 +59,17 @@ func checkPluginELF(raw []byte) error {
 	if len(raw) > MaxPluginELFSize {
 		return fmt.Errorf("ELF is %d bytes, the limit is %d", len(raw), MaxPluginELFSize)
 	}
+	if err := checkPluginSectionNames(raw); err != nil {
+		return err
+	}
 	f, err := elf.NewFile(bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
 	if err := checkPluginSections(f); err != nil {
+		return err
+	}
+	if err := checkPluginCopies(f); err != nil {
 		return err
 	}
 	if err := checkPluginLineInfo(f); err != nil {
@@ -76,6 +88,132 @@ func checkPluginELF(raw []byte) error {
 	return checkPluginKconfig(types)
 }
 
+// checkCopied refuses count copies of size bytes of what.
+func checkCopied(what string, count, size int) error {
+	if size != 0 && count > maxPluginCopiedSize/size {
+		return fmt.Errorf("%s: %d references to %d bytes, the limit is %d bytes in all", what, count, size, maxPluginCopiedSize)
+	}
+	return nil
+}
+
+// longestString returns the length of the longest string in a table of
+// NUL-terminated strings.
+func longestString(table []byte) int {
+	longest := 0
+	for s := range bytes.SplitSeq(table, []byte{0}) {
+		longest = max(longest, len(s))
+	}
+	return longest
+}
+
+// checkPluginSectionNames bounds the section names. debug/elf copies one per
+// section when it opens the file, so the headers are read by hand here. What
+// is out of range is left for debug/elf to report.
+func checkPluginSectionNames(raw []byte) error {
+	if !bytes.HasPrefix(raw, []byte(elf.ELFMAG)) || len(raw) < elf.EI_NIDENT {
+		return nil
+	}
+	if elf.Class(raw[elf.EI_CLASS]) != elf.ELFCLASS64 {
+		return fmt.Errorf("not a 64-bit ELF")
+	}
+	var order binary.ByteOrder = binary.LittleEndian
+	if elf.Data(raw[elf.EI_DATA]) == elf.ELFDATA2MSB {
+		order = binary.BigEndian
+	}
+	var hdr elf.Header64
+	if _, err := binary.Decode(raw, order, &hdr); err != nil {
+		return nil
+	}
+	if hdr.Shoff != 0 && hdr.Shnum == 0 {
+		return fmt.Errorf("the section count is missing or above 65279")
+	}
+	at := hdr.Shoff + uint64(hdr.Shstrndx)*uint64(hdr.Shentsize)
+	var names elf.Section64
+	if _, err := binary.Decode(raw[min(at, uint64(len(raw))):], order, &names); err != nil {
+		return nil
+	}
+	if elf.SectionFlag(names.Flags)&elf.SHF_COMPRESSED != 0 {
+		return fmt.Errorf("the section names are compressed, which is not supported")
+	}
+	table := raw[min(names.Off, uint64(len(raw))):]
+	table = table[:min(names.Size, uint64(len(table)))]
+	return checkCopied("section names", int(hdr.Shnum), longestString(table))
+}
+
+// checkPluginCopies bounds the names of symbols and types, and the code and
+// types the parser copies for each function and variable.
+func checkPluginCopies(f *elf.File) error {
+	symtab := f.SectionByType(elf.SHT_SYMTAB)
+	if symtab == nil {
+		return nil // the parser refuses the ELF
+	}
+	if int(symtab.Link) >= len(f.Sections) || f.Sections[symtab.Link].Type != elf.SHT_STRTAB {
+		return fmt.Errorf("the symbol table has no string table")
+	}
+	names, err := f.Sections[symtab.Link].Data()
+	if err != nil {
+		return fmt.Errorf("read the symbol names: %w", err)
+	}
+	if err := checkCopied("symbol names", int(symtab.Size/elf.Sym64Size), longestString(names)); err != nil {
+		return err
+	}
+	symbols, err := f.Symbols()
+	if err != nil {
+		return fmt.Errorf("read the symbols: %w", err)
+	}
+	named := 0
+	for _, sym := range symbols {
+		if definesCodeOrData(sym) {
+			named++
+		}
+	}
+	copied := 0
+	for _, sec := range f.Sections {
+		if sec.Flags&elf.SHF_EXECINSTR != 0 {
+			copied += int(sec.Size)
+		}
+		if sec.Name != ".BTF" {
+			continue
+		}
+		copied += int(sec.Size)
+		if err := checkPluginTypeNames(f, sec); err != nil {
+			return err
+		}
+	}
+	return checkCopied("functions and variables", named, copied)
+}
+
+// checkPluginTypeNames bounds the strings of .BTF, which the types and the
+// CO-RE relocations in .BTF.ext refer to. A type, member or enum value takes
+// 8 bytes or more. A relocation takes 16, and its access string grows up to
+// four times when it is parsed.
+func checkPluginTypeNames(f *elf.File, sec *elf.Section) error {
+	types, err := sec.Data()
+	if err != nil {
+		return fmt.Errorf("read .BTF: %w", err)
+	}
+	longest := longestString(types)
+	if err := checkCopied("type names", len(types)/8, longest); err != nil {
+		return err
+	}
+	if ext := f.Section(".BTF.ext"); ext != nil {
+		return checkCopied("CO-RE access strings", int(ext.Size/4), longest)
+	}
+	return nil
+}
+
+// definesCodeOrData reports whether the parser may make a program or a
+// variable of sym. It skips the labels clang leaves at basic blocks.
+func definesCodeOrData(sym elf.Symbol) bool {
+	switch elf.ST_TYPE(sym.Info) {
+	case elf.STT_SECTION, elf.STT_FILE:
+		return false
+	case elf.STT_NOTYPE:
+		return elf.ST_BIND(sym.Info) != elf.STB_LOCAL || !strings.HasPrefix(sym.Name, "LBB")
+	}
+	return true
+}
+
 // checkPluginSections bounds the sizes the section headers declare.
 func checkPluginSections(f *elf.File) error {
 	var total uint64
@@ -92,11 +230,12 @@ func checkPluginSections(f *elf.File) error {
 		if sec.Name == ".maps" && sec.Size > maxPluginMapsSize {
 			return fmt.Errorf("section .maps is %d bytes, the limit is %d", sec.Size, maxPluginMapsSize)
 		}
-		// The size of these is not the one counted above: code is
-		// decompressed to the end of the stream whatever size is declared,
+		// The size counted above is not the one that matters for these: code
+		// is decompressed to the end of the stream whatever size is declared,
 		// and the size of a .zdebug section is only read when it is opened.
-		compressedCode := sec.Flags&elf.SHF_COMPRESSED != 0 && sec.Flags&elf.SHF_EXECINSTR != 0
-		if compressedCode || strings.HasPrefix(sec.Name, ".zdebug") {
+		// The parser never opens compressed debug information.
+		compressed := sec.Flags&elf.SHF_COMPRESSED != 0 || strings.HasPrefix(sec.Name, ".zdebug")
+		if compressed && (sec.Type != elf.SHT_PROGBITS || sec.Flags&elf.SHF_EXECINSTR != 0) {
 			return fmt.Errorf("section %q is compressed, which is not supported", sec.Name)
 		}
 	}
