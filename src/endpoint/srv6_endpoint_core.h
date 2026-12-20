@@ -207,6 +207,8 @@ static __always_inline int endpoint_strip_srh(struct endpoint_ctx *ectx)
     __u8 inner_nexthdr = ectx->srh->nexthdr;
     int srh_len = 8 + (ectx->srh->hdrlen * 8);
 
+    if (bpf_ntohs(saved_ip6h.payload_len) < srh_len)
+        return -1; // the packet ends inside the SRH
     if (bpf_xdp_adjust_head(ectx->ctx, srh_len))
         return -1;
 
@@ -465,6 +467,29 @@ static __always_inline int endpoint_handle_usp(
     return XDP_PASS;
 }
 
+// Hand the packet to the slot of another local SID, next. Does not return
+// when the tail call succeeds; returns on failure (empty slot, tail-call
+// limit, no context), and the caller drops the packet.
+//
+// The tail call skips the running slot's epilogue, which counts the slot's
+// invocation, and the context it reads describes next from here on: count
+// the running slot first. After a failure the epilogue does run and records
+// the final action, but next's slot did not run and is not counted.
+static __always_inline void endpoint_handoff(
+    struct xdp_md *ctx, struct sid_function_entry *next, __u16 l3_offset,
+    __u8 dispatch_type, __u8 inner_proto)
+{
+    struct tailcall_ctx *tctx = tailcall_ctx_read();
+    if (!tctx)
+        return;
+    slot_stats_inc(&slot_stats_endpoint, tctx->slot & (SLOT_STATS_ENDPOINT_MAX - 1),
+                   (void *)(long)ctx->data_end - (void *)(long)ctx->data);
+    __u8 slot = next->action;
+    if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type, inner_proto, slot) == 0)
+        bpf_tail_call(ctx, &sid_endpoint_progs, slot);
+    tctx->dispatch_type = DISPATCH_HANDOFF_FAILED;
+}
+
 // The DA an advance produced (End, End.T, End.AN, REPLACE-CSID) can be a
 // local SID of this node: the segment list names two SIDs of the same node
 // in a row, e.g. [End, End.DT4]. XDP cannot reach it by forwarding to
@@ -516,11 +541,8 @@ static __always_inline int endpoint_local_redispatch(
             return 1;
         }
     }
-    tailcall_count_endpoint_handoff(ctx);
-    if (tailcall_ctx_write_sid(next, l3_offset, dispatch,
-                               inner, next->action) == 0)
-        bpf_tail_call(ctx, &sid_endpoint_progs, next->action);
-    return 1; // empty slot or ctx write failure: fail closed
+    endpoint_handoff(ctx, next, l3_offset, dispatch, inner);
+    return 1; // the hand-off failed: fail closed
 }
 
 // ========================================================================
