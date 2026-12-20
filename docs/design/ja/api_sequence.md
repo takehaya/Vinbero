@@ -393,7 +393,7 @@ sequenceDiagram
 
 **Flavor一覧:**
 - PSP (Penultimate Segment Pop): SL=1の時にSRHを除去して転送
-- USP (Ultimate Segment Pop): SL=0の時にSRHを除去して転送
+- USP (Ultimate Segment Pop): SL=0の時にSRHを除去し、次のヘッダの処理をkernelに任せる
 - USD (Ultimate Segment Decapsulation): SL=0の時に外部ヘッダごと除去
 
 ---

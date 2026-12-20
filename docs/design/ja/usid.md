@@ -330,5 +330,5 @@ end-ua の router2 は terminal SID への経路を持たないので、uA が�
 - NEXT-C-SID は 32 bit uSID と F3216 以外の SID 構造に対応していません。shift の offset がコンパイル時定数なので、`usid_block_len` を緩めるだけでは足りず `src/endpoint/srv6_endpoint_usid.h` の定数も同時に変える必要があります (REPLACE-C-SID は block 可変・C-SID 32/16 に対応済みです)
 - SR Policy の transport list を container へ自動 packing する処理はありません
 - flavor は単一値のみで、PSP+USP のような組合せは classic と同じく未対応です
-- End.X 系の USP は classic 実装と同じく pop 後を DA ベースの FIB で転送します。RFC の厳密な読みでは adjacency 転送であり、ここは既知の差分です
+- USP は End.X 系も classic 実装も、SRH を pop した後のパケットを kernel に渡し、次のヘッダの処理を任せます (RFC 8986 Sec.4.16.2 S03.4)。DA はまだこのノードの SID なので、FIB では引きません
 - SRH なし終端の USD は nexthdr が直接 IPIP / IPv6 の場合だけ decap します。Hop-by-Hop や Destination Options を挟むパケットは既存 dispatcher 全体の方針どおり extension header 非対応で、kernel への local delivery に fall through します (DA は自ノードの SID なので情報漏洩にはなりません)

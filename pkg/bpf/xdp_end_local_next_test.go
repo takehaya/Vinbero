@@ -75,3 +75,27 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		verifyDecapsulated(t, out, innerSrc, innerDst, false)
 	})
 }
+
+// USP at SL=0 strips the SRH and leaves the next header to the kernel. It
+// used to look the SID itself up in the FIB, which in End.T's VRF has no
+// route and dropped the packet.
+func TestXDPProgEndTUSPPassesToKernel(t *testing.T) {
+	h := newXDPTestHelper(t)
+	sid := net.ParseIP("fd00:1:100::7")
+	entry := &SidFunctionEntry{Action: actionEndT, Flavor: flavorUSP}
+	if err := h.mapOps.CreateSidFunction(sid.String()+"/128", entry, NewSidAuxL3Vrf(999), OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	pkt, err := buildSRv6Packet(net.ParseIP("fd00:1:1::1"), sid, []net.IP{sid}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ret, out := h.run(pkt)
+	if ret != XDP_PASS {
+		t.Fatalf("expected XDP_PASS, got %d", ret)
+	}
+	verifySRHAbsent(t, out)
+	if got := outPktDA(t, out); !got.Equal(sid) {
+		t.Errorf("DA = %v, want %v", got, sid)
+	}
+}

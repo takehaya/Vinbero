@@ -327,8 +327,9 @@ func TestXDPProgPluginDecapVRFSelection(t *testing.T) {
 
 // The endpoint behaviours bound to a table (End.T, uT, End.T with
 // REPLACE-CSID) forward in the VRF of their aux on every path that ends in
-// a FIB lookup: the SRH step, the SL=0 USD and USP flavors, the uSID shift,
-// the no-SRH USD decapsulation and each REPLACE-CSID advance. Each row is
+// a FIB lookup: the SRH step, the SL=0 USD flavor, the uSID shift, the
+// no-SRH USD decapsulation and each REPLACE-CSID advance. (The USP flavor
+// makes no lookup: it hands the packet to the kernel.) Each row is
 // sent bound to VRF A, to VRF B and to no VRF (the ingress context, the
 // main table here); the looked-up address has a different next hop in each
 // table.
@@ -348,8 +349,7 @@ func TestXDPProgEndpointVRFSelection(t *testing.T) {
 			t.Fatalf("create SID %s: %v", prefix, err)
 		}
 	}
-	// endT installs End.T SID fd00:5e:1<n>::1 (inside a routed prefix, for
-	// USP) and returns it.
+	// endT installs End.T SID fd00:5e:1<n>::1 and returns it.
 	endT := func(t *testing.T, n int, flavor uint8, vrf uint32) net.IP {
 		sid := net.ParseIP(fmt.Sprintf("fd00:5e:1%02x::1", n))
 		sidFn(t, sid.String()+"/128", actionEndT, flavor, NewSidAuxL3Vrf(vrf))
@@ -394,10 +394,6 @@ func TestXDPProgEndpointVRFSelection(t *testing.T) {
 			sid := endT(t, n, flavorUSD, vrf)
 			return encap(sid, []net.IP{sid}, false)
 		}},
-		{"End.T USP", func(t *testing.T, n int, vrf uint32) ([]byte, error) {
-			sid := endT(t, n, flavorUSP, vrf)
-			return buildSRv6Packet(src, sid, []net.IP{sid}, 0)
-		}},
 		{"uT shift", func(t *testing.T, n int, vrf uint32) ([]byte, error) {
 			da := append(net.IP{}, uT(t, n, 0, vrf)...)
 			da[6], da[7] = 0x01, 0x01 // next uSID 0x0101: shifts to fd00:5e:101::
@@ -433,10 +429,6 @@ func TestXDPProgEndpointVRFSelection(t *testing.T) {
 		}},
 		{"End.T(REP) USD IPv6 inner", func(t *testing.T, n int, vrf uint32) ([]byte, error) {
 			return encap(replDA(tRep(t, n, flavorUSD, vrf), 0), []net.IP{zero}, false)
-		}},
-		{"End.T(REP) USP", func(t *testing.T, n int, vrf uint32) ([]byte, error) {
-			csid := tRep(t, n, flavorUSP, vrf)
-			return buildSRv6Packet(src, replDA(csid, 0), []net.IP{zero}, 0)
 		}},
 		{"End.T(REP) USD no SRH IPv4 inner", func(t *testing.T, n int, vrf uint32) ([]byte, error) {
 			return encap(replDA(tRep(t, n, flavorUSD, vrf), 0), nil, true)

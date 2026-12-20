@@ -222,14 +222,10 @@ static __always_inline int replace_handle_terminal(
                                               l3_offset);
         return 1;
     }
-    // USP strips the SRH and FIB-forwards the exposed DA: like
-    // classic End.T, the bound VRF is the lookup context for
-    // End.T(REP) (zero leading aux word falls back to ingress).
+    // USP strips the SRH and hands the packet to the kernel, as
+    // classic End does.
     if (entry->flavor == SRV6_LOCAL_FLAVOR_USP) {
-        *out_action = endpoint_handle_usp(ctx, ip6h, srh, entry,
-                                          is_endx ? ctx->ingress_ifindex
-                                                  : aux_vrf_or_ingress_ifindex(aux, ctx),
-                                          l3_offset);
+        *out_action = endpoint_handle_usp(ctx, ip6h, srh, entry, l3_offset);
         return 1;
     }
     *out_action = XDP_PASS;

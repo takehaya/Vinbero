@@ -441,30 +441,23 @@ static __always_inline int endpoint_handle_usd_nexthop(
     return endpoint_adj_hand_over(ctx, &adj);
 }
 
-// Handle USP flavor: strip SRH at SL=0 and perform FIB lookup
-// Called when SL=0 and USP flavor is set
+// Handle USP flavor: strip the SRH at SL=0 and hand the packet to the
+// kernel, which processes the next header (RFC 8986 Sec.4.16.2 S03.4).
+// The DA is still this node's SID, so a FIB lookup on it would at best
+// answer "local" and at worst forward the packet out of the node or drop
+// it for want of a route in End.T's VRF.
 static __always_inline int endpoint_handle_usp(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
     struct ipv6_sr_hdr *srh,
     struct sid_function_entry *entry,
-    __u32 fib_ifindex,
     __u16 l3_offset)
 {
     if (endpoint_strip_srh_at(ctx, ip6h, srh, entry, l3_offset) != 0) {
         DEBUG_PRINT("USP: Failed to strip SRH\n");
         return XDP_DROP;
     }
-
-    DEBUG_PRINT("USP: Stripped SRH, FIB lookup on DA\n");
-    struct endpoint_ctx ectx;
-    ectx.ctx = ctx;
-    ectx.ip6h = ip6h;
-    ectx.srh = srh;
-    ectx.entry = entry;
-    ectx.data_end = (void *)(long)ctx->data_end;
-    ectx.l3_offset = l3_offset;
-    return endpoint_fib_redirect(&ectx, fib_ifindex);
+    return XDP_PASS;
 }
 
 // The DA an advance produced (End, End.T, End.AN, REPLACE-CSID) can be a
@@ -515,7 +508,7 @@ static __always_inline int endpoint_local_redispatch(
 // Returns >= 0: final XDP action (packet handled by SL=0 flavor or error).
 // Returns -1:   caller should perform variant-specific FIB redirect.
 //
-// sl0_fib_ifindex: FIB ifindex for the SL=0 flavors USD and USP
+// sl0_fib_ifindex: FIB ifindex for the USD flavor at SL=0
 // (End/End.X: ingress, End.T/uT: the bound VRF).
 // usd_nexthop: non-NULL for the End.X family, whose USD forwards the
 // exposed packet via the adjacency instead of by a FIB lookup.
@@ -539,7 +532,7 @@ static __always_inline int endpoint_common_processing(
             return endpoint_handle_usd(ctx, ip6h, srh, entry, sl0_fib_ifindex, l3_offset);
         }
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USP)
-            return endpoint_handle_usp(ctx, ip6h, srh, entry, sl0_fib_ifindex, l3_offset);
+            return endpoint_handle_usp(ctx, ip6h, srh, entry, l3_offset);
         return XDP_PASS;
     }
     if (ret == -2)
