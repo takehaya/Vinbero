@@ -35,11 +35,16 @@ type retainedState struct {
 }
 
 // retainedInventory is what the applier reads at boot to find the VPN
-// triggers an earlier run wrote. *bpf.MapOperations satisfies it.
+// triggers an earlier run wrote, and the groups they name.
+// *bpf.MapOperations satisfies it.
 type retainedInventory interface {
 	ListHeadendV4OwnerIDs() (map[bpf.HeadendID]bpf.OwnerTag, error)
 	ListHeadendV6OwnerIDs() (map[bpf.HeadendID]bpf.OwnerTag, error)
+	ListHeadendV4IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error)
+	ListHeadendV6IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error)
 }
+
+var _ retainedInventory = (*bpf.MapOperations)(nil)
 
 // WithGracefulRestart keeps the forwarding state of the GracefulRestartFamilies
 // an earlier run left: the VPN trigger entries and ECMP groups its applier
@@ -76,11 +81,12 @@ func (a *Applier) retainEarlierRun(dp dataPlane) {
 	}
 	owner := bpf.OwnerBGPVPN(a.localASN, "")
 	for _, f := range []struct {
-		family bgp.Family
-		list   func() (map[bpf.HeadendID]bpf.OwnerTag, error)
+		family  bgp.Family
+		list    func() (map[bpf.HeadendID]bpf.OwnerTag, error)
+		entries func() (map[bpf.HeadendID]*bpf.HeadendEntry, error)
 	}{
-		{bgp.FamilyVPNv4, inv.ListHeadendV4OwnerIDs},
-		{bgp.FamilyVPNv6, inv.ListHeadendV6OwnerIDs},
+		{bgp.FamilyVPNv4, inv.ListHeadendV4OwnerIDs, inv.ListHeadendV4IDs},
+		{bgp.FamilyVPNv6, inv.ListHeadendV6OwnerIDs, inv.ListHeadendV6IDs},
 	} {
 		owners, err := f.list()
 		if err != nil {
@@ -91,6 +97,17 @@ func (a *Applier) retainEarlierRun(dp dataPlane) {
 		for id, o := range owners {
 			if o == owner {
 				a.retained.triggers[vpnDestKey{vrf: id.VRF, family: f.family, prefix: canonicalPrefix(id.Prefix)}] = struct{}{}
+			}
+		}
+		entries, err := f.entries()
+		if err != nil {
+			a.logger.Error("graceful restart: list the ECMP groups the VPN triggers of an earlier run name; a new group may take the id of one that is gone",
+				zap.String("family", string(f.family)), zap.Error(err))
+			continue
+		}
+		for id, e := range entries {
+			if owners[id] == owner {
+				a.vpnGroups.reserveID(e.GroupId)
 			}
 		}
 	}

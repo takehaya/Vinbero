@@ -52,6 +52,14 @@ func (d *inventoryDP) ListHeadendV6OwnerIDs() (map[bpf.HeadendID]bpf.OwnerTag, e
 	return nil, nil
 }
 
+func (d *inventoryDP) ListHeadendV4IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error) {
+	return nil, nil
+}
+
+func (d *inventoryDP) ListHeadendV6IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error) {
+	return nil, nil
+}
+
 // The unreceived pieces of applyUnicast are the decisions around the kernel
 // write: a route the peer sent with an unusable prefix or next hop must not
 // reach the FIB at all, and a route with no next hop is a connected route,

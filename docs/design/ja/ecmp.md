@@ -101,7 +101,7 @@ program する member は SID で dedupe して SID 順に並べ、8 本で打�
 
 trigger エントリには group_id に加えて先頭 member の segments も入れます。data plane は group を解決できないとき trigger 自身の segments に fallback するので、reconcile の途中の窓で drop でなく単一 path 転送に degrade します。前回の起動の trigger は、pin した map に残っていても起動時に消します ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。
 
-group id は再起動を跨げません。owner tag は 64 バイトに収まる必要があり、prefix を入れると IPv6 で溢れるため、どの group がどの prefix のものだったかを記録できないからです。そこで起動時に自分が owner の group を sweep して世代ごとの orphan が積み上がるのを防ぎ、他の owner が持つ group と衝突しないよう、残っている id の上から採番を再開します。
+group id は再起動を跨げません。owner tag は 64 バイトに収まる必要があり、prefix を入れると IPv6 で溢れるため、どの group がどの prefix のものだったかを記録できないからです。そこで起動時に自分が owner の group を sweep して世代ごとの orphan が積み上がるのを防ぎ、他の owner が持つ group と衝突しないよう、残っている id の上から採番を再開します。graceful restart では、前回の trigger が指す id の上からにします。掃除で group が先に消え、trigger だけが残っていることがあり、その id を別の prefix に割り当てると、trigger の通信がその prefix の SID に送られるためです。
 
 ## kernel FIB の multipath
 

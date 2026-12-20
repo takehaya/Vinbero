@@ -55,6 +55,22 @@ func (r *restartHeadend) ListHeadendV6OwnerIDs() (map[bpf.HeadendID]bpf.OwnerTag
 	return r.inventory(r.v6owners), nil
 }
 
+func (r *restartHeadend) entries(created map[string]*bpf.HeadendEntry) map[bpf.HeadendID]*bpf.HeadendEntry {
+	out := map[bpf.HeadendID]*bpf.HeadendEntry{}
+	for k, e := range created {
+		out[parseFakeKey(k)] = e
+	}
+	return out
+}
+
+func (r *restartHeadend) ListHeadendV4IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error) {
+	return r.entries(r.v4created), nil
+}
+
+func (r *restartHeadend) ListHeadendV6IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error) {
+	return r.entries(r.v6created), nil
+}
+
 func (r *restartHeadend) DeleteHeadendV4In(v uint32, p string, requester bpf.OwnerTag) error {
 	if r.failDelete[fakeHeadendKey(v, p)] {
 		return errors.New("map busy")
@@ -584,5 +600,37 @@ func TestGracefulRestart_RetirementOfTheLastEarlierTriggerAsksForThePass(t *test
 	defer a.vpnMu.Unlock()
 	if a.retained != nil {
 		t.Error("the retained state outlived the last entry")
+	}
+}
+
+// The sweep can leave an earlier trigger naming a group it removed: the
+// prefix was delivered again, but its write still fails. A restart at that
+// point must not give the group's id to another prefix, whose segments the
+// trigger would then forward over.
+func TestGracefulRestart_IDOfARemovedGroupATriggerNamesIsNotReused(t *testing.T) {
+	fh := earlierRun()
+	delete(fh.ecmpGroups, 9) // no other group holds the ids up
+	delete(fh.ecmpOwners, 9)
+	restart := func() *Applier {
+		return NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	}
+	a := restart()
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
+	fh.putEcmpErr = nil
+	if _, err := a.SweepRetained(); err != nil {
+		t.Fatalf("SweepRetained = %v", err)
+	}
+	waiting := fh.v4created["10.0.0.0/24"].GroupId
+	if len(fh.ecmpGroups[waiting]) != 0 {
+		t.Fatalf("group %d is still in place; the scenario needs it gone", waiting)
+	}
+
+	a = restart()
+	for _, p := range []string{"10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24", "10.4.0.0/24"} {
+		a.Apply(vpnRoute(p, "fd00:2:2:b::"))
+		if got := fh.v4created[p].GroupId; got == waiting {
+			t.Fatalf("%s was given group id %d, which the trigger of 10.0.0.0/24 still names", p, got)
+		}
 	}
 }
