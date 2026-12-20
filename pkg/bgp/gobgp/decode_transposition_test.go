@@ -152,3 +152,76 @@ func TestDecodeVPN_LabelWithBottomOfStackClear(t *testing.T) {
 		t.Errorf("SRv6SID = %q, want fd00:1:1:8000::", got)
 	}
 }
+
+// A transposition needs a label field to carry the bits taken out of the
+// SID. A route without one cannot rebuild the SID, and RFC 9252 Sec. 7 makes
+// such a SID invalid; reading the missing field as label 0 would hand out
+// the bare locator fd00:1:1:: as a usable SID.
+func TestDecodeTranspositionWithoutLabelFieldIsInvalid(t *testing.T) {
+	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
+	esi := gobgppkt.EthernetSegmentIdentifier{Type: gobgppkt.ESI_ARBITRARY, Value: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}}
+
+	t.Run("MUP DSD", func(t *testing.T) {
+		nlri := gobgppkt.NewMUPDirectSegmentDiscoveryRoute(rd, netip.MustParseAddr("192.0.2.1"))
+		got := decodeMUPRoute(mupPath(nlri, mupServiceSID("fd00:1:1::", gobgppkt.END_DT4,
+			gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 16, 48))))
+		if got == nil {
+			t.Fatal("decodeMUPRoute returned nil")
+		}
+		if got.SRv6SID != "" || got.EndpointBehavior != 0 {
+			t.Errorf("SRv6SID/behavior = %q/%#x, want none", got.SRv6SID, got.EndpointBehavior)
+		}
+	})
+	t.Run("RT3 without a PMSI Tunnel attribute", func(t *testing.T) {
+		p := &apiutil.Path{
+			Family: gobgppkt.RF_EVPN,
+			Nlri: gobgppkt.NewEVPNNLRI(gobgppkt.EVPN_INCLUSIVE_MULTICAST_ETHERNET_TAG,
+				&gobgppkt.EVPNMulticastEthernetTagRoute{RD: rd, IPAddressLength: 128, IPAddress: netip.MustParseAddr("2001:db8::1")}),
+			Attrs: transposedL2Attrs(16, 48),
+		}
+		if got := decodeEVPNRoute(p); got.SRv6SID != "" || got.RemoteSrc != "" {
+			t.Errorf("SRv6SID/RemoteSrc = %q/%q, want none", got.SRv6SID, got.RemoteSrc)
+		}
+	})
+	t.Run("per-ES RT1 without an ESI Label", func(t *testing.T) {
+		p := &apiutil.Path{
+			Family: gobgppkt.RF_EVPN,
+			Nlri:   gobgppkt.NewEVPNEthernetAutoDiscoveryRoute(rd, esi, bgp.EVPNMaxEthernetTag, 0),
+			Attrs:  transposedL2Attrs(16, 48),
+		}
+		if got := decodeEVPNRoute(p); got.SRv6SID != "" {
+			t.Errorf("SRv6SID = %q, want none", got.SRv6SID)
+		}
+	})
+	t.Run("RT3 whose PMSI label is 0 still rebuilds function 0", func(t *testing.T) {
+		tid, err := gobgppkt.NewIngressReplTunnelID(netip.MustParseAddr("2001:db8::1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &apiutil.Path{
+			Family: gobgppkt.RF_EVPN,
+			Nlri: gobgppkt.NewEVPNNLRI(gobgppkt.EVPN_INCLUSIVE_MULTICAST_ETHERNET_TAG,
+				&gobgppkt.EVPNMulticastEthernetTagRoute{RD: rd, IPAddressLength: 128, IPAddress: netip.MustParseAddr("2001:db8::1")}),
+			Attrs: transposedL2Attrs(16, 48,
+				gobgppkt.NewPathAttributePmsiTunnel(gobgppkt.PMSI_TUNNEL_TYPE_INGRESS_REPL, false, 0, tid)),
+		}
+		if got := decodeEVPNRoute(p); got.SRv6SID != "fd00:1:1::" {
+			t.Errorf("SRv6SID = %q, want fd00:1:1::", got.SRv6SID)
+		}
+	})
+}
+
+// The route event's endpoint behavior and custom Sub-Sub-TLVs come from the
+// same SID as the route view, so a transposed EVPN SID needs the EVPN label
+// there too, not only in the EVPN decoder.
+func TestPathToRouteEvent_TransposedEVPNKeepsBehavior(t *testing.T) {
+	p := rt2TransposedPath(t, 0xe00100, 16, 48)
+	p.PeerAddress = netip.MustParseAddr("2001:db8::2")
+	ev, ok := pathToRouteEvent(p)
+	if !ok || ev.EVPN == nil {
+		t.Fatalf("pathToRouteEvent = %+v, %v", ev, ok)
+	}
+	if ev.EVPN.SRv6SID != "fd00:1:1:e001::" || ev.EndpointBehavior != uint16(gobgppkt.END_DT2U) {
+		t.Errorf("SID/behavior = %q/%#x, want fd00:1:1:e001::/%#x", ev.EVPN.SRv6SID, ev.EndpointBehavior, uint16(gobgppkt.END_DT2U))
+	}
+}

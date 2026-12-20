@@ -132,7 +132,7 @@ service SID は RFC 9252 §4 の transposition で運ばれ、SID の一部が M
 - VPNv4 / VPNv6: NLRI の 20 bit の label。
 - EVPN: 24 bit のフィールド全体。RT2 と per-EVI の RT1 は NLRI の MPLS Label、RT3 は PMSI Tunnel attribute の label、per-ES の RT1 は ESI Label extended community の label を使います。
 
-transposition length がこの幅を超える SID は無効として使いません。
+transposition length がこの幅を超える SID は無効として使いません。label フィールドの無い経路 (MUP と opaque の NLRI、PMSI Tunnel attribute の無い RT3、ESI Label の無い per-ES の RT1) では、transposition を示す SID を無効とします。転置された bit を運ぶ場所が無く、SID を組み立てられないためです (RFC 9252 §7)。
 
 ### 広報と取り消し
 

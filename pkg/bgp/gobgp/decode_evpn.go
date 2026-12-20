@@ -182,32 +182,39 @@ func evpnPathLabel(attrs []gobgppkt.PathAttributeInterface, nlri *gobgppkt.EVPNN
 	switch rt := nlri.RouteTypeData.(type) {
 	case *gobgppkt.EVPNMacIPAdvertisementRoute:
 		if len(rt.Labels) == 0 {
-			return evpnServiceLabel(0)
+			return serviceLabel{}
 		}
 		return evpnServiceLabel(rt.Labels[0])
 	case *gobgppkt.EVPNEthernetAutoDiscoveryRoute:
 		if rt.ETag != bgp.EVPNMaxEthernetTag {
 			return evpnServiceLabel(rt.Label)
 		}
-		esiLabel, _, _ := decodeESILabel(attrs)
+		esiLabel, _, ok := decodeESILabel(attrs)
+		if !ok {
+			return serviceLabel{}
+		}
 		return evpnServiceLabel(esiLabel)
 	case *gobgppkt.EVPNMulticastEthernetTagRoute:
-		return evpnServiceLabel(pmsiLabel(attrs))
+		label, ok := pmsiLabel(attrs)
+		if !ok {
+			return serviceLabel{}
+		}
+		return evpnServiceLabel(label)
 	default:
-		return evpnServiceLabel(0)
+		return serviceLabel{}
 	}
 }
 
 // pmsiLabel returns the label of the PMSI Tunnel attribute (Ingress
-// Replication), or 0 when absent. RFC 9252 §6.3 places the RT3
-// transposition here, mirroring RT2's NLRI label.
-func pmsiLabel(attrs []gobgppkt.PathAttributeInterface) uint32 {
+// Replication) and whether the attribute is there. RFC 9252 §6.3 places the
+// RT3 transposition here, mirroring RT2's NLRI label.
+func pmsiLabel(attrs []gobgppkt.PathAttributeInterface) (uint32, bool) {
 	for _, a := range attrs {
 		if p, ok := a.(*gobgppkt.PathAttributePmsiTunnel); ok {
-			return p.Label
+			return p.Label, true
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // esiToArray renders a gobgp ESI as the RFC 7432 10-byte identifier:

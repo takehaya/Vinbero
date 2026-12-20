@@ -87,11 +87,12 @@ func decodeMUPRoute(p *apiutil.Path) *bgp.MUPRoute {
 // decodeMUPServiceSID returns the segment SID, its SID Structure and its
 // endpoint behavior. All three come from one Information Sub-TLV of the SRv6
 // L3 Service TLV, as in decodeVPNRoute, so the structure and behavior always
-// describe the SID returned with them. MUP NLRIs carry no MPLS label, so the
-// label input is 0. All three are zero when the path has no usable SID,
-// including one whose SID Structure fails validation.
+// describe the SID returned with them. MUP NLRIs carry no label field, so a
+// SID that signals a transposition cannot be rebuilt and is not usable. All
+// three are zero when the path has no usable SID, including one whose SID
+// Structure fails validation.
 func decodeMUPServiceSID(attrs []gobgppkt.PathAttributeInterface) (string, bgp.SIDStructure, uint16) {
-	sid, st, behavior, ok := srv6ServiceSID(attrs, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service)
+	sid, st, behavior, ok := srv6ServiceSID(attrs, serviceLabel{}, gobgppkt.TLVTypeSRv6L3Service)
 	if !ok {
 		return "", bgp.SIDStructure{}, 0
 	}

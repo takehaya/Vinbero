@@ -78,7 +78,12 @@ const (
 // serviceLabel is the label field that carries the bits an RFC 9252
 // transposition takes out of a service SID: value holds the field
 // right-aligned in its bits low-order bits, and the transposed bits sit at
-// the top of the field.
+// the top of the field. The zero value (bits 0) is a route with no such
+// field -- a MUP or opaque NLRI, an RT3 without a PMSI Tunnel attribute, a
+// per-ES RT1 without an ESI Label -- on which a transposition cannot be
+// carried, so a SID that signals one is invalid (RFC 9252 Sec. 7). Reading
+// a missing field as label 0 would instead hand out the bare locator as a
+// usable SID.
 type serviceLabel struct {
 	value uint32
 	bits  uint8
@@ -116,13 +121,13 @@ func pathServiceLabel(p *apiutil.Path) serviceLabel {
 	switch n := p.Nlri.(type) {
 	case *gobgppkt.LabeledVPNIPAddrPrefix:
 		if len(n.Labels.Labels) == 0 {
-			return vpnServiceLabel(0)
+			return serviceLabel{}
 		}
 		return vpnServiceLabel(n.Labels.Labels[0])
 	case *gobgppkt.EVPNNLRI:
 		return evpnPathLabel(p.Attrs, n)
 	default:
-		return vpnServiceLabel(0)
+		return serviceLabel{}
 	}
 }
 
@@ -342,8 +347,8 @@ func decodeRemoteSrc(attrs []gobgppkt.PathAttributeInterface, label serviceLabel
 // significant bit. RFC 9252 §4 requires the on-wire SID to have that bit
 // range zeroed, so OR-folding is sufficient -- and a range that is NOT zero
 // is a malformed advertisement whose real SID cannot be known, not something
-// to merge bits into. A length longer than the label field makes the SID
-// invalid (RFC 9252 §7). It returns false, leaving sid untouched, when the
+// to merge bits into. A length longer than the label field -- any length
+// when the route has no label field -- makes the SID invalid (RFC 9252 §7). It returns false, leaving sid untouched, when the
 // parameters or the SID bits -- all attacker-controlled off the wire --
 // cannot describe a valid transposition.
 func foldTransposedLabel(sid []byte, label serviceLabel, length, offset uint8) bool {
