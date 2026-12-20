@@ -98,6 +98,7 @@ func TestAddL2RollbackEachStep(t *testing.T) {
 		"pod-txcsum-off ",
 		"harden br-l2",
 		"rpc bridge-member-add",
+		"link-up",
 		"rpc ac-add",
 		"rpc hl2-create",
 		"rpc device-attach",
@@ -141,6 +142,7 @@ func TestDelL2Idempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
+		"link-down " + host,
 		"fdb-del " + host + " " + podMAC.String(),
 		"rpc hl2-delete " + host,
 		"rpc device-detach " + host,
@@ -167,24 +169,34 @@ func TestDelL2Idempotent(t *testing.T) {
 	}
 }
 
-// DEL keeps the record and the veth and lease when the AC cannot be removed.
+// DEL keeps the record, the veth and the lease when the AC cannot be
+// removed or the port cannot be taken down, and leaves the port in its
+// bridge: the bridge's settings keep the pod out of the node's stack.
 func TestDelL2KeepsRecordOnError(t *testing.T) {
-	p, r, dir := newTestPlugin(t, "10.200.1.5/24")
-	args := testArgsL2("c1", "")
-	if _, err := p.Add(args); err != nil {
-		t.Fatal(err)
-	}
-	r.fail = "rpc ac-remove"
-	if err := p.Del(args); err == nil {
-		t.Fatal("DEL with an unreachable daemon succeeded")
-	}
-	for _, c := range r.calls {
-		if strings.HasPrefix(c, "veth-del") || strings.HasPrefix(c, "ipam-del") {
-			t.Errorf("%q ran although the AC could not be removed: %v", c, r.calls)
-		}
-	}
-	if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); !ok {
-		t.Error("record dropped although DEL failed")
+	for _, step := range []string{"rpc ac-remove", "link-down"} {
+		t.Run(step, func(t *testing.T) {
+			p, r, dir := newTestPlugin(t, "10.200.1.5/24")
+			args := testArgsL2("c1", "")
+			if _, err := p.Add(args); err != nil {
+				t.Fatal(err)
+			}
+			r.fail = step
+			if err := p.Del(args); err == nil {
+				t.Fatalf("DEL with %q failing succeeded", step)
+			}
+			for _, c := range r.calls {
+				if strings.HasPrefix(c, "veth-del") || strings.HasPrefix(c, "ipam-del") || strings.HasPrefix(c, "rpc bridge-member-remove") {
+					t.Errorf("%q ran although %q failed: %v", c, step, r.calls)
+				}
+			}
+			if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); !ok {
+				t.Error("record dropped although DEL failed")
+			}
+			r.fail = ""
+			if err := p.Del(args); err != nil {
+				t.Fatalf("retried DEL: %v", err)
+			}
+		})
 	}
 }
 

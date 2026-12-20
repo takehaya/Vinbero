@@ -93,14 +93,18 @@ func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, store
 	return p.Net.HardenBridge(conf.Bridge)
 }
 
-// teardownL2 undoes an L2 attachment in reverse. Forwarding is stopped before
-// the port is released: the static FDB, the circuit and the device go first,
+// teardownL2 undoes an L2 attachment in reverse. The host veth goes down
+// first: from the moment vinberod detaches the data plane and releases the
+// port, a pod that still runs (its interface is detached alone) would
+// otherwise reach the node's IP stack through a plain interface. Forwarding
+// is stopped before the port is released: the static FDB, the circuit and the device go first,
 // then the AC and the bridge membership. The veth and the lease are freed only
 // once the AC and the membership are gone, so a retried DEL finishes them;
 // that holds while vinberod does not answer too, and once the pod's network
 // namespace is gone the sweep (sweepOrphans) retries.
 func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) error {
-	var errs []error
+	downErr := p.Net.LinkDown(a.HostVeth)
+	errs := []error{downErr}
 	if a.PodMAC != "" {
 		if mac, err := net.ParseMAC(a.PodMAC); err == nil {
 			errs = append(errs, p.Net.DelStaticFDB(a.HostVeth, mac))
@@ -112,10 +116,14 @@ func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, a 
 	errs = append(errs, daemon.DetachDevice(dctx, a.HostVeth))
 	acErr := daemon.RemoveAC(dctx, a.VRF, a.HostVeth)
 	errs = append(errs, acErr)
-	memErr := daemon.RemoveBridgeMember(dctx, a.VRF, a.HostVeth)
-	errs = append(errs, memErr)
-	if acErr == nil && memErr == nil {
-		errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
+	// The port stays in the bridge while its AC, or the port itself, stays
+	// up: out of it, none of the bridge's settings hold for the pod.
+	if acErr == nil && downErr == nil {
+		memErr := daemon.RemoveBridgeMember(dctx, a.VRF, a.HostVeth)
+		errs = append(errs, memErr)
+		if memErr == nil {
+			errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
+		}
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err

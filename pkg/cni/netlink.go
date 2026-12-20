@@ -73,6 +73,8 @@ type Netops interface {
 	// --- L2 mode ---
 	// LinkUp brings a host interface up; a missing one is an error.
 	LinkUp(ifname string) error
+	// LinkDown takes a host interface down; a missing one succeeds.
+	LinkDown(ifname string) error
 	// ConfigurePodL2 puts the pod address on the pod interface on-link (the
 	// whole prefix, no /32, no gateway) and brings it up. IPv6 and ARP ride
 	// the bridge domain, so no neighbour entry is written.

@@ -150,7 +150,8 @@ func (f fakeNet) CheckPod(p PodConfig) error {
 }
 func (f fakeNet) CheckHost(h HostConfig) error { return f.r.do("check-host %s %s", h.Veth, h.PodIP) }
 
-func (f fakeNet) LinkUp(ifname string) error { return f.r.do("link-up %s", ifname) }
+func (f fakeNet) LinkUp(ifname string) error   { return f.r.do("link-up %s", ifname) }
+func (f fakeNet) LinkDown(ifname string) error { return f.r.do("link-down %s", ifname) }
 func (f fakeNet) ConfigurePodL2(p PodL2Config) error {
 	return f.r.do("pod-l2 %s %s", p.IfName, p.Address)
 }

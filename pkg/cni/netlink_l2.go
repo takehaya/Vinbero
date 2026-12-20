@@ -115,6 +115,19 @@ func (kernelNetops) LinkUp(ifname string) error {
 	return netlink.LinkSetUp(l)
 }
 
+// LinkDown takes the host veth down, so nothing the pod sends is received
+// any more. One that is gone is down.
+func (k kernelNetops) LinkDown(ifname string) error {
+	l, err := k.hostLink(ifname)
+	if err == nil {
+		err = netlink.LinkSetDown(l)
+	}
+	if err != nil && !linkGone(err) {
+		return fmt.Errorf("set %s down: %w", ifname, err)
+	}
+	return nil
+}
+
 func (kernelNetops) ConfigurePodL2(p PodL2Config) error {
 	pod, closeNS, err := openNetns(p.Netns)
 	if err != nil {
