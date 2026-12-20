@@ -1056,8 +1056,9 @@ RO map と違って `ro_enforce=warn` でも downgrade せず常に fatal にし
 body だけでなく到達する subprogram も走査し、map pointer への定数・register 加算でも
 map identity を保つので、offset や noinline helper で書き込みを隠せません。map を書くのは
 store 命令だけではないので、helper の呼び出しも、helper が書き込む引数 (`bpf_map_update_elem`
-の map、`bpf_xdp_load_bytes` の出力先など) の map provenance で検査します。entry body で解決できない書き込みは
-integrity map でないと証明できないため fail-closed で fatal にします。
+の map、`bpf_xdp_load_bytes` の出力先など) の map provenance で検査します。entry body で書き込み先を
+解決できない store と helper の出力先は、integrity map でないと証明できないため fail-closed で
+fatal にします。
 
 ここで plugin ELF の trust model を明示します。plugin ELF は operator が install し
 review する semi-trusted な artifact として扱い、`checkROWrites` は accidental な誤用の
