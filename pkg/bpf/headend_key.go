@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync"
 
 	"github.com/cilium/ebpf"
 )
@@ -341,9 +342,11 @@ func eachKey[K any](m *ebpf.Map, fn func(*K) bool) error {
 // pruneUnlistedHeadend removes what owner holds under the keys no listing
 // can name, a malformed prefix length: the entry and its owner record, or
 // an owner record left without its entry. Every well-formed key of any VRF
-// is in ListHeadendV4OwnerIDs and is the inventory's to prune. The caller
-// holds headendLifecycle.
-func pruneUnlistedHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryOwnerMap, owner OwnerTag, family string) (int, error) {
+// is in ListHeadendV4OwnerIDs and is the inventory's to prune. The owner
+// map is scanned without lifecycle, so a full reconcile does not hold up
+// the writers of other producers; each removal takes it and checks the
+// owner again.
+func pruneUnlistedHeadend[K comparable, PK headendKey[K]](lifecycle *sync.Mutex, main *ebpf.Map, owners *entryOwnerMap, owner OwnerTag, family string) (int, error) {
 	if owner == "" {
 		return 0, ErrEmptyOwner
 	}
@@ -359,7 +362,10 @@ func pruneUnlistedHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners
 		if _, ok := PK(&key).prefix(); ok {
 			continue
 		}
-		if _, err := deleteHeadendKey(main, owners, &key, owner, false, family); err != nil {
+		lifecycle.Lock()
+		_, err := deleteHeadendKey(main, owners, &key, owner, false, family)
+		lifecycle.Unlock()
+		if err != nil {
 			return pruned, fmt.Errorf("prune headend_%s owner %q: vrf %d: %w", family, owner, PK(&key).vrf(), err)
 		}
 		pruned++
@@ -372,16 +378,12 @@ func pruneUnlistedHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners
 // cleanup (headend.PruneOwner) runs it after removing the owner's listed
 // entries, so an owner leaves nothing behind.
 func (m *MapOperations) PruneUnlistedHeadendV4(owner OwnerTag) (int, error) {
-	m.headendLifecycle.Lock()
-	defer m.headendLifecycle.Unlock()
-	return pruneUnlistedHeadend[HeadendV4Key](m.objs.HeadendV4Map, m.headendV4Owners, owner, "v4")
+	return pruneUnlistedHeadend[HeadendV4Key](&m.headendLifecycle, m.objs.HeadendV4Map, m.headendV4Owners, owner, "v4")
 }
 
 // PruneUnlistedHeadendV6 is the IPv6 counterpart of PruneUnlistedHeadendV4.
 func (m *MapOperations) PruneUnlistedHeadendV6(owner OwnerTag) (int, error) {
-	m.headendLifecycle.Lock()
-	defer m.headendLifecycle.Unlock()
-	return pruneUnlistedHeadend[HeadendV6Key](m.objs.HeadendV6Map, m.headendV6Owners, owner, "v6")
+	return pruneUnlistedHeadend[HeadendV6Key](&m.headendLifecycle, m.objs.HeadendV6Map, m.headendV6Owners, owner, "v6")
 }
 
 // listHeadend reads one headend map, every VRF. A malformed key is skipped;

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 )
@@ -160,5 +161,36 @@ func TestHeadendDeleteExistedWithForeignOwnerRecord(t *testing.T) {
 	}
 	if owner, ok, err := m.GetHeadendV6Owner(narrow); err != nil || !ok || owner != foreignOwner {
 		t.Errorf("foreign record after the delete = %q, %v, %v; want it kept", owner, ok, err)
+	}
+}
+
+// The prune a full plugin reconcile runs scans the owner maps. It used to
+// scan under headendLifecycle, so every reconcile held up the writes of
+// other producers (BGP) for the whole scan. With nothing to remove it now
+// does not take the lock at all.
+func TestHeadendPruneUnlistedScansWithoutTheLock(t *testing.T) {
+	m := headendTestOps(t)
+	if err := m.CreateHeadendV4("10.0.0.0/8", &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
+		t.Fatal(err)
+	}
+	m.headendLifecycle.Lock() // a writer of another producer
+	done := make(chan error, 2)
+	go func() {
+		_, err4 := m.PruneUnlistedHeadendV4(foreignOwner)
+		_, err6 := m.PruneUnlistedHeadendV6(foreignOwner)
+		done <- errors.Join(err4, err6)
+	}()
+	select {
+	case err := <-done:
+		m.headendLifecycle.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		m.headendLifecycle.Unlock()
+		if err := <-done; err != nil {
+			t.Log(err)
+		}
+		t.Fatal("the prune waited for headendLifecycle with nothing to remove")
 	}
 }
