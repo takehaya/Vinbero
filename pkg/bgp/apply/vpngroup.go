@@ -81,8 +81,8 @@ type vpnPath struct {
 	// a replace that failed and may have written some of its members, or the
 	// trigger as last written mirrors its route (vpnDest.triggerKey). A new
 	// version of a stamped path is stamped too, and so is a path whose route
-	// waits for its removal from the destination (vpnGroupTable.stuck): the
-	// version it replaced may still be written.
+	// waits for the removal from the destination of a version the data plane
+	// may hold (vpnGroupTable.stuck): that version may still be written.
 	stamped bool
 }
 
@@ -172,8 +172,10 @@ type vpnGroupTable struct {
 	// it, in ascending order. stuck indexes the records kept only because
 	// the path's removal from that destination failed: once the destination
 	// is written without the path, or retired, they are dropped (settled).
+	// Its value is whether the data plane may hold the path (it was stamped);
+	// a path never written is kept only to retry a failed retirement.
 	placed map[vpnRouteKey][]uint32
-	stuck  map[vpnDestKey]map[vpnRouteKey]struct{}
+	stuck  map[vpnDestKey]map[vpnRouteKey]bool
 	ecmp   ecmpOps
 	logger *zap.Logger
 
@@ -237,7 +239,7 @@ func newVPNGroupTable(ecmp ecmpOps, localASN uint32, logger *zap.Logger) *vpnGro
 	return &vpnGroupTable{
 		dests:    make(map[vpnDestKey]*vpnDest),
 		placed:   make(map[vpnRouteKey][]uint32),
-		stuck:    make(map[vpnDestKey]map[vpnRouteKey]struct{}),
+		stuck:    make(map[vpnDestKey]map[vpnRouteKey]bool),
 		refused:  make(map[bgp.Family]struct{}),
 		replay:   make(map[bgp.Family]struct{}),
 		ecmp:     ecmp,
@@ -261,12 +263,26 @@ func (t *vpnGroupTable) isStuck(dk vpnDestKey, rk vpnRouteKey) bool {
 	return ok
 }
 
-// stick records that rk stays placed in dk only to retry its removal.
-func (t *vpnGroupTable) stick(dk vpnDestKey, rk vpnRouteKey) {
+// stuckHeld reports whether rk stays placed in dk to retry the removal of a
+// path the data plane may hold.
+func (t *vpnGroupTable) stuckHeld(dk vpnDestKey, rk vpnRouteKey) bool {
+	return t.stuck[dk][rk]
+}
+
+// stick records that rk stays placed in dk only to retry its removal, and
+// whether the data plane may hold the path (held), which an earlier record
+// of a held path keeps true.
+func (t *vpnGroupTable) stick(dk vpnDestKey, rk vpnRouteKey, held bool) {
 	if t.stuck[dk] == nil {
-		t.stuck[dk] = map[vpnRouteKey]struct{}{}
+		t.stuck[dk] = map[vpnRouteKey]bool{}
 	}
-	t.stuck[dk][rk] = struct{}{}
+	t.stuck[dk][rk] = t.stuck[dk][rk] || held
+}
+
+// stamped reports whether dk holds pk's path and the data plane may hold it.
+func (t *vpnGroupTable) stamped(dk vpnDestKey, pk vpnPathKey) bool {
+	d := t.dests[dk]
+	return d != nil && d.paths[pk] != nil && d.paths[pk].stamped
 }
 
 // unstick forgets that: rk's removal from dk succeeded, or rk was placed

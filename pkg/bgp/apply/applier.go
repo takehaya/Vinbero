@@ -470,15 +470,18 @@ func (a *Applier) removeVPNPath(dk vpnDestKey, pk vpnPathKey) bool {
 func (a *Applier) removeVPNRoute(rk vpnRouteKey, keep []uint32) []uint32 {
 	var left []uint32
 	for _, v := range a.vpnGroups.placed[rk] {
-		switch {
-		case slices.Contains(keep, v):
+		if slices.Contains(keep, v) {
 			left = append(left, v)
-		case a.removeVPNPath(rk.dest(v), rk.path):
-			a.vpnGroups.unstick(rk.dest(v), rk)
-		default:
-			left = append(left, v)
-			a.vpnGroups.stick(rk.dest(v), rk)
+			continue
 		}
+		dk := rk.dest(v)
+		held := a.vpnGroups.stamped(dk, rk.path)
+		if a.removeVPNPath(dk, rk.path) {
+			a.vpnGroups.unstick(dk, rk)
+			continue
+		}
+		left = append(left, v)
+		a.vpnGroups.stick(dk, rk, held)
 	}
 	a.vpnGroups.setPlaced(rk, left)
 	return left
@@ -616,7 +619,7 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	// The data plane may still hold the version this one replaces, or one
 	// whose removal is still to be retried.
 	rk := vpnRouteKey{family: dk.family, prefix: dk.prefix, path: pk}
-	path.stamped = (old != nil && old.stamped) || a.vpnGroups.isStuck(dk, rk)
+	path.stamped = (old != nil && old.stamped) || a.vpnGroups.stuckHeld(dk, rk)
 	d, evicted, ok := a.vpnGroups.upsert(dk, pk, path)
 	if !ok {
 		// Refused by a bound. The reference just taken would otherwise pin
@@ -649,7 +652,7 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 func (a *Applier) evictVPNPath(dk vpnDestKey, pk vpnPathKey, gone bool) {
 	rk := vpnRouteKey{family: dk.family, prefix: dk.prefix, path: pk}
 	if !gone {
-		a.vpnGroups.stick(dk, rk)
+		a.vpnGroups.stick(dk, rk, true)
 		return
 	}
 	a.vpnGroups.setPlaced(rk, slices.DeleteFunc(slices.Clone(a.vpnGroups.placed[rk]), func(v uint32) bool { return v == dk.vrf }))

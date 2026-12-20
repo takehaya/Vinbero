@@ -11,6 +11,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -759,6 +760,43 @@ func TestVPNGroup_PolicyTheDataPlaneCannotNameIsNotHeld(t *testing.T) {
 	recolor(a)
 	if n := len(a.srPolicy.byKey); n != 1 {
 		t.Errorf("policies held for a path that never was a member = %d, want 1", n)
+	}
+}
+
+// A path withdrawn from a prefix never written, whose retirement then failed,
+// stays recorded to retry the retirement, but the data plane holds nothing of
+// it: advertised again, it holds only its current policy as it changes color.
+func TestVPNGroup_ReadvertisedUnwrittenPathHoldsNoPolicy(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	for name, unwritable := range map[string]func(*fakeHeadend) *Applier{
+		"map full": func(fh *fakeHeadend) *Applier {
+			fh.putEcmpErr = errors.New("ecmp_group_map full")
+			return NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+		},
+		"no source locator": func(fh *fakeHeadend) *Applier {
+			return NewApplier(fh, locator.NewManager(), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := unwritable(fh)
+			ev := vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false)
+			ev.VPN.Color = 1
+			a.Apply(ev)
+			fh.deleteErr = errors.New("map busy")
+			a.Apply(vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", true))
+			if len(a.vpnGroups.stuck) != 1 {
+				t.Fatalf("%d stuck records, want the withdrawn path's", len(a.vpnGroups.stuck))
+			}
+			for color := range 50 {
+				ev := vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false)
+				ev.VPN.Color = uint32(color + 2)
+				a.Apply(ev)
+			}
+			if n := len(a.srPolicy.byKey); n != 1 {
+				t.Errorf("policies held for a prefix never written = %d, want 1", n)
+			}
+		})
 	}
 }
 
