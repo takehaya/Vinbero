@@ -1373,9 +1373,11 @@ func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
 	if len(errs) > 0 {
 		k.recheck = true
 	}
-	for dev := range relink { // only where the re-probe may not have run
+	for dev := range relink { // again only where the re-probe may not have run
 		if _, failed := failedDevs[dev]; failed {
 			k.reprobe[dev] = struct{}{}
+		} else {
+			delete(k.reprobe, dev)
 		}
 	}
 	return errors.Join(errs...)

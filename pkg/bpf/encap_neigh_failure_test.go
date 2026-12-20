@@ -456,4 +456,29 @@ func TestEncapNeighKeeperRetriesOnlyFailedReprobes(t *testing.T) {
 	if !slices.Equal(nt.sets, []string{b}) {
 		t.Errorf("the retry marked %v, want only %s, whose device could not be listed", nt.sets, b)
 	}
+
+	// A re-probe left to the retry that another carrier event runs first is
+	// not run again by the retry.
+	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
+		if ifindex == 3 {
+			return nil, unix.ENOBUFS
+		}
+		return list(ifindex, family)
+	}
+	k.carrierUp(3)
+	if err := k.pass(); !errors.Is(err, unix.ENOBUFS) {
+		t.Fatalf("pass whose list failed: %v, want ENOBUFS", err)
+	}
+	k.neigh.list = list
+	k.carrierUp(3)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	nt.sets = nil
+	if err := k.retryPass(); err != nil {
+		t.Fatal(err)
+	}
+	if len(nt.sets) != 0 {
+		t.Errorf("the retry marked %v, which a later pass had re-probed already", nt.sets)
+	}
 }
