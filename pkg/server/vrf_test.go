@@ -750,6 +750,9 @@ func TestVrfServer_Create(t *testing.T) {
 type portMovingDeviceOps struct {
 	*fakeVrfDeviceOps
 	members map[string][]string
+	// unsaved names a VRF whose create moves its ports and then fails to
+	// persist, returning its ifindex with the error.
+	unsaved string
 }
 
 func (o *portMovingDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev *bool, noUnreachable bool) (uint32, error) {
@@ -757,7 +760,11 @@ func (o *portMovingDeviceOps) CreateVrf(name string, tableID uint32, members []s
 		o.members[dev] = slices.DeleteFunc(o.members[dev], func(n string) bool { return slices.Contains(members, n) })
 	}
 	o.members[name] = append(o.members[name], members...)
-	return o.fakeVrfDeviceOps.CreateVrf(name, tableID, members, l3mdev, noUnreachable)
+	ifindex, err := o.fakeVrfDeviceOps.CreateVrf(name, tableID, members, l3mdev, noUnreachable)
+	if err == nil && name == o.unsaved {
+		return ifindex, errors.New("persist state after creating VRF " + name + ": no space left on device")
+	}
+	return ifindex, err
 }
 
 func (o *portMovingDeviceOps) RecordedMembers() (vrfs, bridges map[string][]string) {
@@ -783,6 +790,29 @@ func TestVrfServer_CreateListsAMovedPortOnce(t *testing.T) {
 		if got := resp.Msg.Created[i]; !slices.Equal(got.GetMembers(), want) {
 			t.Errorf("%s members = %v, want %v", got.GetName(), got.GetMembers(), want)
 		}
+	}
+}
+
+// A VRF whose device took a port but whose record was not saved is in the
+// answer, with the port, and in its errors.
+func TestVrfServer_CreateListsAnUnsavedVRF(t *testing.T) {
+	s, _, dev := newTestVrfServerFull()
+	s.dev = &portMovingDeviceOps{fakeVrfDeviceOps: dev, members: map[string][]string{}, unsaved: "vrf-b"}
+	resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-a", TableId: 100, Members: []string{"eth1"}}, {Name: "vrf-b", TableId: 200, Members: []string{"eth1"}}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errs := resp.Msg.Errors; len(errs) != 1 || errs[0].GetTriggerPrefix() != "vrf-b" || !strings.Contains(errs[0].GetReason(), "not written") {
+		t.Errorf("errors = %+v, want vrf-b not saved", errs)
+	}
+	got := map[string][]string{}
+	for _, v := range resp.Msg.Created {
+		got[v.GetName()] = v.GetMembers()
+	}
+	if len(got) != 2 || len(got["vrf-a"]) != 0 || !slices.Equal(got["vrf-b"], []string{"eth1"}) {
+		t.Errorf("created = %v, want vrf-a without members and vrf-b with [eth1]", got)
 	}
 }
 

@@ -1043,10 +1043,11 @@ func (m *Manager) SetDevice(name string, d Device) (VRF, error) {
 // any identity is allocated and outside m.mu (the same rule as Reconcile's
 // resolve: netlink can block and must not stall other mutations), so a failed
 // create allocates no identity; one that only could not save its record
-// attaches the facet all the same. The facet lists the members the device's
-// record has (MemberRecorder), not only the requested ones. Callers serialize
-// concurrent device mutations (VrfServer.mu); the manager lock alone does not
-// order two CreateDevice calls' netlink phases.
+// attaches the facet all the same and returns the VRF together with the
+// error, so a caller can report it as created. The facet lists the members
+// the device's record has (MemberRecorder), not only the requested ones.
+// Callers serialize concurrent device mutations (VrfServer.mu); the manager
+// lock alone does not order two CreateDevice calls' netlink phases.
 func (m *Manager) CreateDevice(name string, d Device, ops DeviceOps) (VRF, error) {
 	if err := validateDeviceName(name); err != nil {
 		return VRF{}, err
@@ -1072,7 +1073,9 @@ func (m *Manager) CreateDevice(name string, d Device, ops DeviceOps) (VRF, error
 			// is attached all the same, so the table it closes counts as
 			// closed and its members are checked.
 			d.Ifindex = ifindex
-			_, _ = m.SetDevice(name, d)
+			if _, serr := m.SetDevice(name, d); serr == nil {
+				return m.synced(name, ops), fmt.Errorf("vrf %q: create device: %w", name, err)
+			}
 		}
 		m.syncMembers(ops)
 		return VRF{}, fmt.Errorf("vrf %q: create device: %w", name, err)

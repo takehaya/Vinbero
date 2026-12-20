@@ -404,6 +404,20 @@ func TestManager_CreateDevice_OpsErrorLeavesNoIdentity(t *testing.T) {
 	}
 }
 
+// A create whose device is in place but whose record was not saved returns
+// the VRF with its facet together with the error.
+func TestManager_CreateDevice_UnsavedReturnsTheVRF(t *testing.T) {
+	m := NewManager()
+	ops := &fakeDeviceOps{ifindexes: map[string]uint32{"vrf-a": 42}, unsaved: true}
+	v, err := m.CreateDevice("vrf-a", Device{TableID: 100, Members: []string{"eth1"}}, ops)
+	if err == nil {
+		t.Fatal("want the persist error")
+	}
+	if v.Name != "vrf-a" || v.ID == 0 || v.Device == nil || v.Device.Ifindex != 42 || !slices.Equal(v.Device.Members, []string{"eth1"}) {
+		t.Errorf("CreateDevice = %+v, want vrf-a with its facet (ifindex 42, [eth1])", v)
+	}
+}
+
 // SetDevice attaches the facet without netlink (boot seeding); an existing
 // ingress-only VRF keeps its id, and the facet appears in Get/List clones
 // without aliasing the stored Members.
