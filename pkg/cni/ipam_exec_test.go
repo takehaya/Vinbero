@@ -180,7 +180,7 @@ func TestFailedIPAMAddReleasesTheLease(t *testing.T) {
 		{"result does not decode, DEL fails", `echo '{"cniVersion":"1.0.0","ips":['`, `echo '` + fail + `'; exit 1`, 1, true},
 		{"error after the lease", `echo '` + fail + `'; exit 1`, ``, 1, false},
 		{"error from both", `echo '` + fail + `'; exit 1`, `echo '` + fail + `'; exit 1`, 1, false},
-		{"error, then DEL to be retried", `echo '` + retry + `'; exit 1`, `echo '` + retry + `'; exit 1`, 1, true},
+		{"error, then DEL to be retried", `echo '` + fail + `'; exit 1`, `echo '` + retry + `'; exit 1`, 1, true},
 		{"error, then DEL killed", `echo '` + fail + `'; exit 1`, `kill -9 $$`, 1, true},
 		{"killed", `kill -9 $$`, ``, 0, true},
 	} {
