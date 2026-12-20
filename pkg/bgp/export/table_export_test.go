@@ -233,3 +233,28 @@ func TestWatcherSinkDropsARouteOfAReplacedRegistration(t *testing.T) {
 		t.Errorf("advertised %v, want nothing the current registration did not deliver", prefixesOf(got))
 	}
 }
+
+// A refill the advertiser refuses stops there, so a failing session is not
+// tried once per waiting prefix, and the retry timer fills the place.
+func TestBuiltinVRFRetriesARefusedRefill(t *testing.T) {
+	arms := captureClaimedRetryTimer(t)
+	e, adv, _ := newTestExporter(t)
+	b := testBinding()
+	b.MaxPrefixes = 1
+	if _, err := e.EnableVRF(b); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+	for _, p := range []string{"10.0.0.0/24", "10.0.2.0/24", "10.0.1.0/24"} {
+		e.OnRoute(testTable, netip.MustParsePrefix(p), true)
+	}
+	adv.setAdvErr(errors.New("refused"))
+	e.OnRoute(testTable, netip.MustParsePrefix("10.0.0.0/24"), false)
+	if got := arms.take(); len(got) != 1 {
+		t.Fatalf("retry armed %d times after the refused refill, want once", len(got))
+	}
+	adv.setAdvErr(nil)
+	arms.fire(t)
+	if got := prefixesOf(adv.advertisedRoutes()); !slices.Equal(got, []string{"10.0.0.0/24", "10.0.1.0/24"}) {
+		t.Errorf("advertised %v, want the retry to fill the place with 10.0.1.0/24 only", got)
+	}
+}

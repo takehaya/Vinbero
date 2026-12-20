@@ -62,6 +62,9 @@ type bdState struct {
 	// binding.
 	local      map[bgp.EVPNMACKey]struct{}
 	advertised map[bgp.EVPNMACKey]struct{}
+	// waiting are the MACs of local the cap held back, so a withdraw finds
+	// the next one without walking the bridge domain.
+	waiting map[bgp.EVPNMACKey]struct{}
 	// atLimit is set once the BD crosses into the MaxPrefixes-capped state, so the
 	// cap-reached warning fires once per crossing rather than per flooded MAC.
 	atLimit bool
@@ -329,6 +332,7 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 		remoteSrc:     remoteSrc,
 		local:         make(map[bgp.EVPNMACKey]struct{}),
 		advertised:    make(map[bgp.EVPNMACKey]struct{}),
+		waiting:       make(map[bgp.EVPNMACKey]struct{}),
 	}
 	e.bds[bdID] = st
 	e.pushRT3Locked(bdID, st)
@@ -456,22 +460,49 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 	key := bgp.EVPNMACKey{RD: st.binding.RD, EthernetTag: 0, MAC: mac.String()}
 	if added {
 		st.local[key] = struct{}{}
-		e.advertiseMACLocked(bdID, st, key)
+		_ = e.advertiseMACLocked(bdID, st, key)
 		return
 	}
 	delete(st.local, key)
+	delete(st.waiting, key)
 	if _, ok := st.advertised[key]; !ok {
 		// Never advertised (a failed push, or a MAC we did not originate): skip
 		// the withdraw so we do not touch another owner's same-NLRI path.
 		return
 	}
-	capped := st.atLimit
-	if err := e.withdrawMACLocked(bdID, st, key); err != nil || !capped {
+	if err := e.withdrawMACLocked(bdID, st, key); err != nil {
 		return
 	}
-	// The withdraw freed a place under the cap: the MACs it held back take
-	// it, in MAC order.
-	e.reconcileMACsLocked(bdID, st)
+	e.refillMACsLocked(bdID, st)
+}
+
+// refillMACsLocked advertises the MACs the cap held back, in MAC order,
+// while there is room. It stops at a failed push: the next reconcile goes
+// through the rest. The caller holds e.mu.
+func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
+	limit := st.binding.MaxPrefixes
+	for len(st.waiting) > 0 && (limit == 0 || uint32(len(st.advertised)) < limit) {
+		next := minKey(st.waiting, compareMACKeys)
+		delete(st.waiting, next)
+		if err := e.advertiseMACLocked(bdID, st, next); err != nil {
+			return
+		}
+	}
+	if len(st.waiting) > 0 {
+		e.warnMACLimitLocked(bdID, st)
+	}
+}
+
+// warnMACLimitLocked logs the crossing into the cap, once per crossing so a
+// flood of MACs does not also flood the log; atLimit clears when a withdraw
+// frees headroom. The caller holds e.mu.
+func (e *EVPNExporter) warnMACLimitLocked(bdID uint16, st *bdState) {
+	if st.atLimit {
+		return
+	}
+	e.logger.Warn("bridge domain MAC limit reached; capping EVPN RT2 auto-advertise",
+		zap.Uint16("bd_id", bdID), zap.Uint32("max", st.binding.MaxPrefixes))
+	st.atLimit = true
 }
 
 // reconcileMACsLocked makes the RT2s of st match the MACs the bridge holds:
@@ -495,30 +526,26 @@ func (e *EVPNExporter) reconcileMACsLocked(bdID uint16, st *bdState) {
 		}
 	}
 	for _, key := range slices.SortedFunc(maps.Keys(st.local), compareMACKeys) {
-		e.advertiseMACLocked(bdID, st, key)
+		_ = e.advertiseMACLocked(bdID, st, key)
 	}
 }
 
 // advertiseMACLocked pushes the RT2 of a MAC the bridge holds, unless it is
 // advertised already or the BD's cap is reached. A MAC whose push fails
 // stays in local for the next reconcile. The caller holds e.mu.
-func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey) {
+func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey) error {
 	if _, dup := st.advertised[key]; dup {
-		return
+		return nil
 	}
 	if st.binding.MaxPrefixes > 0 && uint32(len(st.advertised)) >= st.binding.MaxPrefixes {
 		// Per-BD MAC cap reached: stop originating RT2 so a local-MAC flood into
 		// a bound bridge cannot amplify into unbounded off-box advertisements
 		// (the same blast-radius bound the L3VPN path applies). Which MACs land
 		// under the cap follows FDB event/dump order, not a deterministic
-		// selection. Warn once per crossing so the flood does not also flood the
-		// log; atLimit clears when a withdraw frees headroom.
-		if !st.atLimit {
-			e.logger.Warn("bridge domain MAC limit reached; capping EVPN RT2 auto-advertise",
-				zap.Uint16("bd_id", bdID), zap.Uint32("max", st.binding.MaxPrefixes))
-			st.atLimit = true
-		}
-		return
+		// selection.
+		st.waiting[key] = struct{}{}
+		e.warnMACLimitLocked(bdID, st)
+		return nil
 	}
 	r := bgp.EVPNRoute{
 		Type: bgp.EVPNRouteTypeMACIP,
@@ -536,11 +563,13 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 	if err := e.evpn.PushEVPNMac(context.Background(), r); err != nil {
 		e.logger.Error("advertise RT2 for local MAC",
 			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.Error(err))
-		return
+		return err
 	}
 	st.advertised[key] = struct{}{}
+	delete(st.waiting, key)
 	e.logger.Info("auto-advertised local MAC as EVPN RT2",
 		zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("sid", r.SRv6SID))
+	return nil
 }
 
 // withdrawMACLocked withdraws an advertised RT2. One whose withdraw fails

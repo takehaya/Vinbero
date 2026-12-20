@@ -20,6 +20,10 @@ import (
 type prefixExport struct {
 	local      map[netip.Prefix]struct{}
 	advertised map[bgp.RouteKey]struct{}
+	// waiting are the prefixes of local the cap held back, so a withdraw
+	// finds the next one without walking the table. A claimed-behavior VRF
+	// does not keep it (claimed.go).
+	waiting map[netip.Prefix]struct{}
 	// atLimit is set once the table crosses into the max_prefixes-capped
 	// state, so the cap-reached warning logs once per crossing instead of
 	// once per prefix held back. A withdraw that frees a place clears it.
@@ -30,6 +34,7 @@ func newPrefixExport() prefixExport {
 	return prefixExport{
 		local:      make(map[netip.Prefix]struct{}),
 		advertised: make(map[bgp.RouteKey]struct{}),
+		waiting:    make(map[netip.Prefix]struct{}),
 	}
 }
 
@@ -73,6 +78,7 @@ func (e *Exporter) exportAddLocked(t exportTarget, p netip.Prefix) (failed bool)
 // withdraws it. The caller holds e.mu.
 func (e *Exporter) exportRemoveLocked(t exportTarget, p netip.Prefix) (failed bool) {
 	delete(t.set.local, p)
+	delete(t.set.waiting, p)
 	r, _ := t.route(p)
 	if _, ok := t.set.advertised[r.key]; !ok {
 		// Never advertised (held back by the cap, refused, or without an
@@ -80,14 +86,42 @@ func (e *Exporter) exportRemoveLocked(t exportTarget, p netip.Prefix) (failed bo
 		// same NLRI.
 		return false
 	}
-	capped := t.set.atLimit
 	if err := e.exportWithdrawLocked(t, r.key); err != nil {
 		return true
 	}
-	if capped {
-		return e.exportReconcileLocked(t)
+	return e.exportRefillLocked(t)
+}
+
+// exportRefillLocked advertises the prefixes the cap held back, in prefix
+// order, while there is room. It stops at a failed advertise and reports it:
+// the retry goes through the rest. The caller holds e.mu.
+func (e *Exporter) exportRefillLocked(t exportTarget) (failed bool) {
+	for len(t.set.waiting) > 0 && (t.max == 0 || uint32(len(t.set.advertised)) < t.max) {
+		next := minKey(t.set.waiting, comparePrefixes)
+		delete(t.set.waiting, next)
+		if e.exportAdvertiseLocked(t, next) {
+			return true
+		}
+	}
+	if len(t.set.waiting) > 0 && !t.set.atLimit {
+		t.capped()
+		t.set.atLimit = true
 	}
 	return false
+}
+
+// minKey returns the smallest key of m, which is not empty.
+func minKey[K comparable](m map[K]struct{}, compare func(a, b K) int) K {
+	var (
+		smallest K
+		found    bool
+	)
+	for k := range m {
+		if !found || compare(k, smallest) < 0 {
+			smallest, found = k, true
+		}
+	}
+	return smallest
 }
 
 // exportReconcileLocked makes what is advertised from the table match what
@@ -135,7 +169,8 @@ func (e *Exporter) exportAdvertiseLocked(t exportTarget, p netip.Prefix) (failed
 	}
 	if t.max > 0 && uint32(len(t.set.advertised)) >= t.max {
 		// max_prefixes bounds the blast radius of a flood of local routes.
-		// The prefix waits in local for a place.
+		// The prefix waits for a place.
+		t.set.waiting[p] = struct{}{}
 		if !t.set.atLimit {
 			t.capped()
 			t.set.atLimit = true
@@ -151,6 +186,7 @@ func (e *Exporter) exportAdvertiseLocked(t exportTarget, p netip.Prefix) (failed
 	// pending; this advertisement supersedes it.
 	e.deletePendingWithdrawLocked(r.key)
 	t.set.advertised[r.key] = struct{}{}
+	delete(t.set.waiting, p)
 	e.logger.Info("auto-advertised "+t.kind+" prefix",
 		append(slices.Clone(r.fields), zap.String("prefix", r.key.Prefix))...)
 	return false
