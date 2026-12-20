@@ -837,3 +837,94 @@ func TestEVPNWithdrawalOfAnUnwrittenLatestRouteHandsTheMacOn(t *testing.T) {
 		})
 	}
 }
+
+// PE1's route is announced for bd 200 and its peer cannot be written at once.
+// PE2's and PE3's routes are announced for bd 100 and then for bd 200 by
+// neighbor B alone, so in bd 200 they only fell back there; PE2's has the MAC
+// meanwhile. PE3's route is announced again (a new target, or another next hop
+// first) and cannot write its entry, then PE1's is written and PE3's goes. PE1's
+// is the one announced for bd 200, so it gets the MAC, not the fallback that
+// held it: the holder no longer stands for the latest route once PE1's place is
+// in bd 200 and its own is not.
+func TestEVPNRouteOfTheBDTakesTheMacFromAFallback(t *testing.T) {
+	const rtA, rtB = "65000:100", "65000:200"
+	for _, newNextHop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("new next hop=%v", newNextHop), func(t *testing.T) {
+			a, fh, _ := evpnTwoBDApplier(t, testLocatorManager(t))
+			pe1, pe2, pe3 := claimHost(1, rtB), claimHost(2, rtB), claimHost(3, rtB)
+			fh.FailBdPeerWrites(1)
+			a.Apply(evpnFrom(evpnPeerA, pe1))
+			for _, r := range []*bgp.EVPNRoute{pe2, pe3} {
+				inA := *r
+				inA.RTs = []string{rtA}
+				a.Apply(evpnFrom(evpnPeerA, &inA))
+				a.Apply(evpnFrom(evpnPeerB, r))
+				a.Apply(evpnWithdrawFrom(evpnPeerA, &inA))
+			}
+			if newNextHop {
+				viaPE9 := *pe3
+				viaPE9.NextHop = "fd00::9"
+				fh.FailBdPeerWrites(1)
+				a.Apply(evpnFrom(evpnPeerB, &viaPE9))
+			}
+			again := *pe3
+			again.RTs = []string{rtB, "65000:299"}
+			fh.fdbErr = errors.New("busy")
+			a.Apply(evpnFrom(evpnPeerB, &again))
+			fh.fdbErr = nil
+			a.Apply(evpnFrom(evpnPeerB, pe1))
+			a.Apply(evpnWithdrawFrom(evpnPeerB, &again))
+			reconcileTracked(t, a)
+			if got := macSIDIn(fh, 200); got != pe1.SRv6SID {
+				t.Errorf("MAC of bd 200 forwards to %s, want PE1's route, announced for it", got)
+			}
+		})
+	}
+}
+
+// PE1's route is announced for bd 200; PE2's and PE3's are announced for bd 100
+// by neighbor A and for bd 200 by B. A then announces PE3's route for bd 200
+// while the FDB cannot be written. B withdraws its copy, before PE1's route is
+// delivered once more or after it, and the FDB cannot be written then either.
+// A's copy goes too. The MAC of bd 200 is PE1's: a holder that only fell back
+// there does not keep it from the route that was announced there.
+func TestEVPNFallbackHolderYieldsAfterTheLatestGoes(t *testing.T) {
+	const rtA, rtB = "65000:100", "65000:200"
+	for _, bLeavesLate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("B withdraws after PE1=%v", bLeavesLate), func(t *testing.T) {
+			a, fh, _ := evpnTwoBDApplier(t, testLocatorManager(t))
+			pe1, pe2, pe3 := claimHost(1, rtB), claimHost(2, rtB), claimHost(3, rtB)
+			fillUnicast(a, fh, 0)
+			fh.FailBdPeerWrites(1)
+			a.Apply(evpnFrom(evpnPeerA, pe1))
+			for _, r := range []*bgp.EVPNRoute{pe2, pe3} {
+				inA := *r
+				inA.RTs = []string{rtA}
+				a.Apply(evpnFrom(evpnPeerA, &inA))
+				a.Apply(evpnFrom(evpnPeerB, r))
+			}
+			bLeaves := func() {
+				fh.fdbErr = errors.New("busy")
+				a.Apply(evpnWithdrawFrom(evpnPeerB, pe3))
+				fh.fdbErr = nil
+			}
+			fh.fdbErr = errors.New("busy")
+			a.Apply(evpnFrom(evpnPeerA, pe3))
+			fh.fdbErr = nil
+			if !bLeavesLate {
+				bLeaves()
+			}
+			a.Apply(evpnFrom(evpnPeerB, pe1))
+			if bLeavesLate {
+				bLeaves()
+			}
+			a.Apply(evpnWithdrawFrom(evpnPeerA, pe3))
+			for range 3 {
+				reconcileTracked(t, a)
+			}
+			if got := macSIDIn(fh, 200); got != pe1.SRv6SID {
+				t.Errorf("MAC of bd 200 forwards to %s, want PE1's route, announced for it", got)
+			}
+		})
+	}
+}
