@@ -21,6 +21,7 @@ func TestFdbCreateRefusesMissingOif(t *testing.T) {
 	}{
 		{"oif omitted", 0, connect.CodeInvalidArgument},
 		{"no such interface", 4242, connect.CodeInvalidArgument},
+		{"past the kernel's ifindex", math.MaxInt32 + 1, connect.CodeInvalidArgument},
 		{"failed lookup", 4243, connect.CodeInternal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

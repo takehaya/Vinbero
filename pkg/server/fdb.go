@@ -44,6 +44,9 @@ func (s *FdbServer) checkStaticOif(oif uint32) error {
 	if oif == 0 {
 		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("oif is required: the ifindex of the port the MAC is behind"))
 	}
+	if oif > math.MaxInt32 { // the kernel's ifindex is a signed int
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("oif %d: %w", oif, errLinkNotFound))
+	}
 	err := s.linkExists(oif)
 	if errors.Is(err, errLinkNotFound) {
 		return connect.NewError(connect.CodeInvalidArgument, err)
