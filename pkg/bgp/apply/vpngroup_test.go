@@ -346,6 +346,33 @@ func TestVPNGroup_FreedGroupAsksForTheWaitingWrite(t *testing.T) {
 	}
 }
 
+// A prefix whose group write failed for want of room and that then waits for
+// the source locator does not wait for room any more: freeing a group asks
+// for nothing until the locator is back.
+func TestVPNGroup_PrefixWaitingForTheSourceAsksForNoRoom(t *testing.T) {
+	fh := newFakeHeadend()
+	locs := testLocatorManager(t)
+	a := NewApplier(fh, locs, vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	asked := 0
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnEvent("10.2.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.putEcmpErr = nil
+	if err := locs.Delete("LOC1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v, want the prefix left to wait for the locator", err)
+	}
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if asked != 0 {
+		t.Errorf("capacity retry asked for %d times while the waiting prefix needs the locator, not room, want 0", asked)
+	}
+}
+
 // fillPathBound advertises maxPathsPerDest paths for prefix, from as many
 // PEs, with SIDs fd00:1:1:100:: upwards (which sort in that order).
 func fillPathBound(a *Applier, prefix string) {

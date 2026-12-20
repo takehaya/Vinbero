@@ -124,9 +124,9 @@ type vpnDest struct {
 	// refused records that a path was left out at maxPathsPerDest (refused
 	// or evicted) since the destination last had room.
 	refused bool
-	// writeFailed records that the last write of the group or the trigger
-	// failed: the destination waits for a retry, which room freed in the
-	// data plane may let succeed (vpnGroupTable.freed).
+	// writeFailed records that the last reconcile failed to write the group
+	// or the trigger: the destination waits for a retry, which room freed in
+	// the data plane may let succeed (vpnGroupTable.freed).
 	writeFailed bool
 	// groupWritten and triggerWritten record that a write of the group or
 	// the trigger succeeded and the entry has not been removed since, so
@@ -648,6 +648,10 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	if len(ms) == 0 {
 		return a.retireVPNGroup(dk, d)
 	}
+	// Only a write this reconcile makes and fails waits for room: one that
+	// waits for the source locator, or whose entries cannot be built, waits
+	// for something freed room does not bring.
+	d.writeFailed = false
 	// One source for the whole write, so the fingerprint records the
 	// source the entries actually carry.
 	src, err := a.encapSource()
