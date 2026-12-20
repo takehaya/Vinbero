@@ -45,7 +45,6 @@ type retainedInventory interface {
 func WithGracefulRestart() Option {
 	return func(a *Applier) {
 		a.retained = &retainedState{triggers: make(map[vpnDestKey]struct{})}
-		a.unicast.installed = make(map[netip.Prefix]struct{})
 		a.vpnGroups.retain = true
 	}
 }
@@ -114,10 +113,11 @@ type RetainedSweep struct {
 // SweepRetained removes the forwarding state the earlier run left that this
 // run has not written again: the VPN triggers of destinations it does not
 // track, then the earlier run's ECMP groups, then the kernel routes of
-// prefixes it has not installed. The triggers go first: a trigger still in
-// place forwards over its group, and over its own fallback segments once the
-// group is gone. A kernel route it cannot remove stays pending removal, for
-// the tracked pass to retry. Call it once the peers have delivered their
+// prefixes no peer has announced to it. The triggers go first: a trigger still
+// in place forwards over its group, and over its own fallback segments once
+// the group is gone. A kernel route it cannot remove stays pending, for the
+// tracked pass to retry, and so does one of an announced prefix this run could
+// not install. Call it once the peers have delivered their
 // routes again (their End-of-RIB markers) or the restart time ran out. It runs
 // once; later calls, and calls on an applier without WithGracefulRestart, do
 // nothing.
@@ -138,38 +138,50 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 }
 
 // sweepRetainedUnicast removes the kernel routes of the earlier run's
-// prefixes this run has not installed. One whose install is pending is left
-// to the tracked pass. One it cannot remove is pending removal, and the
-// tracked pass is asked for. Prefixes only this run wrote are not touched.
+// prefixes no peer has announced to this run. One it cannot remove is pending,
+// and so is an announced one this run could not install; the tracked pass is
+// asked for them. Prefixes only this run wrote are not touched.
 func (a *Applier) sweepRetainedUnicast(r *retainedState, out *RetainedSweep, errs *[]error) {
-	failed := false
+	again := false
 	for _, p := range r.unicast {
-		removed, err := a.sweepUnicastPrefix(p)
+		swept := a.sweepUnicastPrefix(p)
+		again = again || swept.again
 		switch {
-		case err != nil:
-			failed = true
+		case swept.err != nil:
 			out.Failed++
-			*errs = append(*errs, fmt.Errorf("unicast route %s: %w", p, err))
-		case removed:
+			*errs = append(*errs, fmt.Errorf("unicast route %s: %w", p, swept.err))
+		case swept.removed:
 			out.Unicast++
 		}
 	}
-	a.flushTrackedFailure(&failed)
+	a.flushTrackedFailure(&again)
 }
 
-// sweepUnicastPrefix removes the earlier run's route for p, unless this run
-// installed p or is still to install it.
-func (a *Applier) sweepUnicastPrefix(p netip.Prefix) (removed bool, err error) {
+// unicastSweep is what sweepUnicastPrefix did: removed the route, or failed
+// to with err. again asks for a tracked pass.
+type unicastSweep struct {
+	removed, again bool
+	err            error
+}
+
+// sweepUnicastPrefix removes the earlier run's route for p, unless a peer
+// announces p. An announced prefix whose install failed keeps the earlier
+// run's route until the tracked pass has replaced it.
+func (a *Applier) sweepUnicastPrefix(p netip.Prefix) unicastSweep {
 	u := a.unicast
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if _, held := u.installed[p]; held || u.pending[p].install != nil {
-		return false, nil
+	if len(u.paths[p]) > 0 {
+		if _, ok := u.installed[p]; ok {
+			return unicastSweep{}
+		}
+		u.pending[p] = struct{}{}
+		return unicastSweep{again: true}
 	}
 	if err := a.removeUnicastLocked(p); err != nil {
-		return false, err
+		return unicastSweep{again: true, err: err}
 	}
-	return true, nil
+	return unicastSweep{removed: true}
 }
 
 // sweepRetainedVPNLocked removes the earlier run's triggers this run does not
