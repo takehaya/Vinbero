@@ -188,6 +188,7 @@ func TestEncapNeighKeeperCarrierFlap(t *testing.T) {
 				}
 			}
 			k := NewEncapNeighKeeper(h.mapOps, zap.NewNop())
+			k.releaseGrace = 0 // what is given back, not when (TestEncapNeighKeeperWaitsBeforeARelease)
 			set := k.neigh.setManaged
 			k.neigh.setManaged = func(ifindex uint32, ip net.IP, how neighMark) error {
 				err := set(ifindex, ip, how)

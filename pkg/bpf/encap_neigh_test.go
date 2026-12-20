@@ -298,6 +298,8 @@ func TestEncapNeighKeeperResolvesTenantNexthop(t *testing.T) {
 	}
 
 	k := NewEncapNeighKeeper(h.mapOps, zap.NewNop())
+
+	k.releaseGrace = 0 // what is given back, not when (TestEncapNeighKeeperWaitsBeforeARelease)
 	targets, err := k.Sweep()
 	if err != nil {
 		t.Fatalf("Sweep: %v", err)
@@ -366,6 +368,7 @@ func TestEncapNeighKeeperMainAndRuleNexthops(t *testing.T) {
 	}
 	core, logs := observer.New(zap.WarnLevel)
 	k := NewEncapNeighKeeper(h.mapOps, zap.New(core))
+	k.releaseGrace = 0 // what is given back, not when (TestEncapNeighKeeperWaitsBeforeARelease)
 	targets, err := k.Sweep()
 	if err != nil {
 		t.Fatalf("Sweep: %v", err)
@@ -461,6 +464,7 @@ func newFakeKeeper(t *testing.T, main *[]netlink.Route, walk *[]netip.Addr, nt *
 	t.Helper()
 	ruleGets := 0
 	k := NewEncapNeighKeeper(nil, lg)
+	k.releaseGrace = 0 // what is given back, not when (TestEncapNeighKeeperWaitsBeforeARelease)
 	k.walk = func() ([]netip.Addr, error) { return slices.Clone(*walk), nil }
 	k.res = resolver{
 		dumpMain: func() ([]netlink.Route, error) { return *main, nil },
@@ -537,6 +541,61 @@ func TestEncapNeighKeeperIncremental(t *testing.T) {
 		if _, ok := nt.entries[keep]; !ok {
 			t.Errorf("%s was removed", keep)
 		}
+	}
+}
+
+// A next hop that leaves the routes for a moment keeps its entry: it is
+// given back only once no destination has used it for releaseGrace, counted
+// again from its last use. A deleted entry would be made again unresolved,
+// and a hash-threshold multipath route leaves an unresolved gateway out
+// until the kernel resolves it.
+func TestEncapNeighKeeperWaitsBeforeARelease(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	clock := time.Unix(1000, 0)
+	k.now = func() time.Time { return clock }
+	k.releaseGrace = encapNeighReleaseGrace
+	gw1 := neighKey(2, net.ParseIP("fe80::1"))
+
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	reroute := func(gw string, after time.Duration) {
+		t.Helper()
+		main = []netlink.Route{route("fc00:1::/32", gw, 2)}
+		clock = clock.Add(after)
+		k.setFlag(true, false)
+		if err := k.pass(); err != nil {
+			t.Fatalf("pass: %v", err)
+		}
+	}
+
+	reroute("fe80::2", time.Second) // the gateway leaves the route
+	reroute("fe80::1", 5*time.Second)
+	if len(nt.dels) != 0 {
+		t.Fatalf("released %v for a next hop unused for 5 s, want it kept", nt.dels)
+	}
+	if n := slices.Index(nt.sets, gw1); n != 0 || slices.Index(nt.sets[1:], gw1) >= 0 {
+		t.Errorf("sets = %v, want %s made managed once", nt.sets, gw1)
+	}
+
+	// Unused again: the wait starts over from here.
+	reroute("fe80::2", encapNeighReleaseGrace)
+	clock = clock.Add(encapNeighReleaseGrace - time.Nanosecond)
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(nt.dels) != 0 {
+		t.Fatalf("released %v before the grace ended", nt.dels)
+	}
+	clock = clock.Add(time.Nanosecond)
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if !slices.Equal(nt.dels, []string{gw1}) {
+		t.Errorf("released = %v, want %s once unused for the grace", nt.dels, gw1)
 	}
 }
 
@@ -713,6 +772,7 @@ func TestEncapSweepScale(t *testing.T) {
 	}
 	inNewNetns(t)
 	k := NewEncapNeighKeeper(m, zap.NewNop())
+	k.releaseGrace = 0 // what is given back, not when (TestEncapNeighKeeperWaitsBeforeARelease)
 	start = time.Now()
 	if _, err := k.Sweep(); err != nil {
 		t.Logf("Sweep: %v", err)
