@@ -478,7 +478,7 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 ## 一括削除 (`vinbero ... flush`)
 
-pin 有効で運用すると「全部一旦クリアしたい」場面が出ます。各 service に `flush` サブコマンドがあり、**`--yes` フラグ必須**で全エントリ一掃できます (`--yes=false` は何も削除せずエラー終了)。`--yes false --bd-id 100` のようにフラグ以外の余分な語がある場合も、何も削除せずエラー終了します:
+pin 有効で運用すると「全部一旦クリアしたい」場面が出ます。次の 7 つのコマンドには `flush` サブコマンドがあり、**`--yes` フラグ必須**でエントリをまとめて削除できます (`--yes=false` は何も削除せずエラー終了)。`vrf` など、ほかのコマンドにはありません。`sid` / `hv4` / `hv6` の flush は、BGP や plugin が書いたエントリを残します。`--yes false --bd-id 100` のようにフラグ以外の余分な語がある場合も、何も削除せずエラー終了します:
 
 ```bash
 vinbero sid flush --yes              # SID function + aux

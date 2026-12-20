@@ -167,11 +167,14 @@ eval "$(vinbero completion zsh)"
 | `plugin` | | Register / unregister BPF plugins; manage control-plane plugins with `plugin cplane` |
 | `completion` | | Shell completion scripts |
 
-Each resource command carries a `flush` subcommand (requires `--yes`) that
-clears the underlying BPF map in one call; useful together with
-`settings.pin_maps.enabled` for resetting persistent state without
-removing the pin directory. With `--yes=false` it deletes nothing and exits
-with an error.
+Seven commands have a `flush` subcommand (requires `--yes`) that deletes their
+entries in one call: `sid-function`, `headend-v4`, `headend-v6`, `headend-l2`,
+`bd-peer`, `fdb` and `vlan-table`. The others, such as `vrf`, have none.
+`sid-function`, `headend-v4` and `headend-v6` keep the entries that BGP or a
+plugin wrote, and the last two cover only the global VRF unless given `--vrf` or
+`--all-vrfs`. Flush is useful together with `settings.pin_maps.enabled` for
+resetting persistent state without removing the pin directory. With
+`--yes=false` it deletes nothing and exits with an error.
 
 Only `headend-group get <group-id>` and `sid-function hold release PREFIX...`
 take positional arguments. Every other command exits with an error when it is
