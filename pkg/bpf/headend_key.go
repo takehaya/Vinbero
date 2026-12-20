@@ -482,6 +482,7 @@ func listHeadend[K comparable, PK headendKey[K]](lifecycle *sync.Mutex, main *eb
 	// The iterator bounds its restarts when a key is deleted under it.
 	iter := main.Iterate()
 	for iter.Next(&key, &ignored) {
+		headendListStepHook()
 		if _, ok := PK(&key).prefix(); ok {
 			keys = append(keys, key)
 		}
@@ -492,6 +493,7 @@ func listHeadend[K comparable, PK headendKey[K]](lifecycle *sync.Mutex, main *eb
 	result := make(map[HeadendID]*HeadendEntry, len(keys))
 	for i := range keys {
 		key := &keys[i]
+		headendListStepHook()
 		lifecycle.Lock()
 		entry, err := lookupHeadendExact(main, key, family)
 		lifecycle.Unlock()
@@ -505,6 +507,17 @@ func listHeadend[K comparable, PK headendKey[K]](lifecycle *sync.Mutex, main *eb
 		result[HeadendID{VRF: PK(key).vrf(), Prefix: prefix}] = entry
 	}
 	return result, nil
+}
+
+// headendListStep, set only by tests, runs after each key of a listing's
+// walk and before each entry's read, where the listing does not hold
+// headendLifecycle.
+var headendListStep func()
+
+func headendListStepHook() {
+	if headendListStep != nil {
+		headendListStep()
+	}
 }
 
 // listHeadendLocked reads one headend map, every VRF, in one walk. The

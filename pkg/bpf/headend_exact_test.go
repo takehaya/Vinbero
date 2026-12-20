@@ -409,100 +409,34 @@ func TestHeadendListingWithoutExactNextKey(t *testing.T) {
 
 // A listing walks the map without headendLifecycle and takes it per entry,
 // so a writer of another producer waits for one entry, not for the walk.
+// The lock must be free after each key of the walk and between entries.
 func TestHeadendListingLetsWritersIn(t *testing.T) {
 	if !lpmNextKeyExact() {
 		t.Skip("NextKey of this kernel is not exact: the listing holds the lock for its walk")
 	}
 	const n = 4000
 	m := headendV4TestOps(t, n)
-	// listing is odd while a listing runs and counts the listings. The
-	// writer keeps the longest of the writes it began during the current
-	// listing, so a delay before or between listings does not count.
-	var (
-		stop    atomic.Bool
-		listing atomic.Int64
-		maxWait atomic.Int64
-		writes  atomic.Int64
-	)
-	done := make(chan error, 1)
-	go func() {
-		for !stop.Load() {
-			seq := listing.Load()
-			start := time.Now()
-			err := m.CreateHeadendV6("2001:db8::/32", &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner)
-			if err == nil {
-				err = m.DeleteHeadendV6("2001:db8::/32", foreignOwner)
-			}
-			if err != nil {
-				done <- err
-				return
-			}
-			if d := int64(time.Since(start)); seq%2 == 1 && d > maxWait.Load() {
-				maxWait.Store(d)
-			}
-			writes.Add(1)
+	steps, held := 0, 0
+	headendListStep = func() {
+		steps++
+		if !m.headendLifecycle.TryLock() {
+			held++
+			return
 		}
-		done <- nil
-	}()
-	// waitWrites waits for the writer to finish a write it began after the
-	// call, so that a write it began before has finished too, and stops the
-	// test on the writer's error rather than hang.
-	waitWrites := func() {
-		t.Helper()
-		after := writes.Load() + 1
-		deadline := time.After(30 * time.Second)
-		for writes.Load() <= after {
-			select {
-			case werr := <-done:
-				t.Fatalf("the writer stopped: %v", werr)
-			case <-deadline:
-				stop.Store(true)
-				t.Fatal("the writer made no write in 30s")
-			case <-time.After(time.Millisecond):
-			}
-		}
+		m.headendLifecycle.Unlock()
 	}
-	waitWrites()
-	// A listing that holds the lock for its walk makes a write wait for the
-	// whole walk, which the longest write shows. That check proves nothing
-	// if the writer did not run during the listing, so the writes that
-	// finish during it are counted too; a listing in which the writer was
-	// not scheduled is repeated.
-	const minWrites = 10
-	var (
-		all    map[HeadendID]*HeadendEntry
-		err    error
-		took   time.Duration
-		during int64
-		wait   time.Duration
-	)
-	for attempt := 0; attempt < 5 && err == nil && during < minWrites; attempt++ {
-		maxWait.Store(0)
-		before := writes.Load()
-		listing.Add(1)
-		start := time.Now()
-		all, err = m.ListHeadendV4IDs()
-		took = time.Since(start)
-		listing.Add(1)
-		during = writes.Load() - before
-		waitWrites() // the write begun during the listing has finished
-		wait = time.Duration(maxWait.Load())
-	}
-	stop.Store(true)
-	if werr := <-done; werr != nil {
-		t.Fatal(werr)
-	}
+	t.Cleanup(func() { headendListStep = nil })
+	all, err := m.ListHeadendV4IDs()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(all) != n {
 		t.Fatalf("listed %d entries, want %d", len(all), n)
 	}
-	if during < minWrites {
-		t.Errorf("%d writes finished during a listing that took %v, want at least %d", during, took, minWrites)
+	if steps < 2*n {
+		t.Fatalf("%d listing steps, want at least %d", steps, 2*n)
 	}
-	t.Logf("listing %v, %d writes during it, longest write begun during it %v", took, during, wait)
-	if wait > took/2 {
-		t.Errorf("a write waited %v during a listing that took %v", wait, took)
+	if held != 0 {
+		t.Errorf("the lock was held at %d of %d listing steps", held, steps)
 	}
 }
