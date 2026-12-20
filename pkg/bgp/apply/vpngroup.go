@@ -134,9 +134,12 @@ type vpnDest struct {
 	groupWritten, triggerWritten bool
 	// groupDeleteAsked and triggerDeleteAsked record that a failed delete of
 	// the group or the trigger as last written already counted as room that
-	// may be freed (vpnGroupTable.deleteFailed): another failed attempt at the
-	// same entry frees nothing that attempt, and the pass it asked for, did
-	// not already use. A write of the entry clears them.
+	// may be freed (vpnGroupTable.deleteFailed). Another failed attempt at the
+	// same entry does not count again: it may free what the first did not
+	// (the first can fail before it removes anything), but asking at every
+	// attempt of a delete that keeps failing would run pass after pass, and a
+	// write still waiting is retried with the failure's own series anyway. A
+	// write of the entry clears them.
 	groupDeleteAsked, triggerDeleteAsked bool
 	// triggerKey is the path the trigger as last written mirrors, and
 	// triggerSteer the SR Policy that path steered onto (nil while
