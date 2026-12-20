@@ -198,6 +198,59 @@ func TestTabDoesNotEvaluateTheLine(t *testing.T) {
 	}
 }
 
+// The word that names the program is still resolved the way the shell does it,
+// also when the program is not on PATH.
+func TestTabResolvesTheProgram(t *testing.T) {
+	const offPath = "PATH=/usr/bin:/bin\n"
+	bash, zsh := testShells()[0], testShells()[1]
+	function := testProg + `() { "$HOME/bin/` + testProg + `" "$@"; }`
+	for _, tc := range []struct {
+		name  string
+		sh    testShell
+		setup string
+		prog  string
+	}{
+		{"tilde", bash, "", "~/bin/" + testProg},
+		{"variable", bash, "", "$HOME/bin/" + testProg},
+		{"quoted variable", bash, "", `"${HOME}"/bin/` + testProg},
+		{"alias", bash, `alias ` + testProg + `="$HOME/bin/` + testProg + `"`, testProg},
+		// "cat" is also a file on PATH; the alias wins, as in the shell.
+		{"alias named like a file", bash, `alias cat="$HOME/bin/` + testProg + `"`, "cat"},
+		{"function", bash, function, testProg},
+		{"function in zsh", zsh, function, testProg},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.sh.setup = offPath + tc.setup
+			if got := pressTab(t, tc.sh, tc.prog, "sid", ""); !slices.Contains(got, "delete") {
+				t.Errorf("TAB after %q sid offered %q, want delete among them", tc.prog, got)
+			}
+		})
+	}
+}
+
+// A substitution in the program word does not run on TAB either.
+func TestBashTabDoesNotEvaluateASubstitutionInTheProgram(t *testing.T) {
+	for _, prog := range []string{
+		"$(touch side-effect)/" + testProg,
+		"`touch side-effect`/" + testProg,
+		"${ touch side-effect; }/" + testProg,
+		"${X:-<(touch side-effect)}/" + testProg,
+	} {
+		t.Run(prog, func(t *testing.T) {
+			pressTab(t, testShells()[0], prog, "sid", "")
+		})
+	}
+}
+
+// Older bash versions take an empty array for an unset variable.
+func TestBashTabWithNounset(t *testing.T) {
+	sh := testShells()[0]
+	sh.setup = "set -u"
+	if got := pressTab(t, sh, testProg, ""); !slices.Contains(got, "sid") {
+		t.Errorf("TAB offered %q, want sid among them", got)
+	}
+}
+
 // A wrapper may put its own arguments after the completion flag.
 func TestTabThroughAWrapperDoesNotRunTheCommand(t *testing.T) {
 	body := `"$HOME/bin/` + testProg + `" "$@" --vrf=a`

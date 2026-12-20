@@ -27,22 +27,23 @@ __{{prog}}_bash_autocomplete() {
                 return 0
             fi
         done
-        # The words are passed as typed, never evaluated: evaluating them would
-        # run their command substitutions, and a comment or an escape would
+        # The arguments are passed as typed, never evaluated: evaluating them
+        # would run their command substitutions, and a comment or an escape would
         # hide the completion flag from the program, which then runs the command.
-        prog="${words[0]}"
-        if [[ "$prog" == "~/"* ]]; then
-            prog="$HOME/${prog:2}"
-        fi
-        # An alias, a quoted name or a path with a variable is not a file name.
-        type -P "$prog" >/dev/null || prog="{{prog}}"
         args=("${words[@]:1}")
         if [[ "$cur" == "--" ]]; then
             args+=("-") # lists every flag; compgen keeps the long ones
         elif [[ "$cur" == "-"* ]]; then
             args+=("$cur")
         fi
-        opts=$("$prog" "${args[@]}" --generate-bash-completion 2>/dev/null)
+        args+=("--generate-bash-completion")
+        # The program word is evaluated, so that an alias, "~/" and a variable
+        # resolve as in the shell, unless it holds more than a plain path.
+        prog="${words[0]}"
+        if [[ "$prog" == *[!A-Za-z0-9_./~\$\{\}\"\'\\@%+-]* ]]; then
+            prog="{{prog}}"
+        fi
+        opts=$(eval "$prog \"\${args[@]}\"" 2>/dev/null)
         COMPREPLY=($(compgen -W "${opts}" -- ${cur}))
         return 0
     fi
