@@ -332,9 +332,10 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	// routes carry comes from the one the SIDs were cut from.
 	if locPrefix, err = e.sidsLocatorPrefix(b, dt2uSID, dt2mSID); err != nil {
 		// As for the End.DT2M rollback above, a SID whose delete fails is
-		// named in the error: it may be stranded in sid_function_map.
+		// named in the error (removeL2SID names it): it may be stranded in
+		// sid_function_map. One that was removed is not named.
 		if rbErr := errors.Join(e.removeL2SID(dt2uSID), e.removeL2SID(dt2mSID)); rbErr != nil {
-			return false, fmt.Errorf("%w; rolling back its SIDs failed (%v): they may be stranded in sid_function_map", err, rbErr)
+			return false, fmt.Errorf("%w; rolling back its SIDs failed (%v): the SIDs named there may be stranded in sid_function_map", err, rbErr)
 		}
 		return false, err
 	}
@@ -697,8 +698,8 @@ func (e *EVPNExporter) installL2SID(ref sidhold.VRFRef, prior *bdState, locatorN
 }
 
 // removeL2SID deletes an L2 endpoint SID and returns its function to the pool,
-// returning the delete error so a caller doing a rollback can surface a stranded
-// SID. The caller holds e.mu. On a delete failure the SID is NOT released: the
+// returning the delete error, which names the SID, so a caller doing a
+// rollback can surface a stranded SID. The caller holds e.mu. On a delete failure the SID is NOT released: the
 // sid_function_map entry may still be present, and releasing the SID would let a
 // later AllocateSID hand out the same SID, whose CreateSidFunction would then hit
 // an owner conflict on the stuck entry. Leaking the SID is the safer outcome.
@@ -708,7 +709,7 @@ func (e *EVPNExporter) removeL2SID(sid netip.Addr) error {
 		if !removedDespiteError(e.sidOps, sid) {
 			e.logger.Warn("delete L2 endpoint SID; keeping it allocated to avoid reuse",
 				zap.String("sid", sid.String()), zap.Error(err))
-			return err
+			return fmt.Errorf("delete SID %s: %w", prefix, err)
 		}
 		e.logger.Warn("delete L2 endpoint SID failed after the entry was removed; releasing its function",
 			zap.String("sid", sid.String()), zap.Error(err))

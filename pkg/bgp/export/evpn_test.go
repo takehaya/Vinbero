@@ -184,8 +184,8 @@ func TestEnableBDRollbackFailureSurfacesStrandedSID(t *testing.T) {
 	if err == nil {
 		t.Fatal("EnableBD should fail when both the DT2M install and the DT2U rollback fail")
 	}
-	if !strings.Contains(err.Error(), "stranded") {
-		t.Errorf("error should surface the stranded DT2U SID, got: %v", err)
+	if !strings.Contains(err.Error(), "stranded") || !strings.Contains(err.Error(), sid.created[0].prefix) {
+		t.Errorf("error should name the stranded DT2U SID %s, got: %v", sid.created[0].prefix, err)
 	}
 }
 

@@ -519,8 +519,53 @@ func TestApplyBDNamesAStrandedSIDOfALocatorReplacedMeanwhile(t *testing.T) {
 	sid.deleteErr = errors.New("delete failed")
 	_, err := e.ApplyBD(evpnTestBinding(), 100, 10)
 	if err == nil || !strings.Contains(err.Error(), "stranded") {
-		t.Errorf("ApplyBD = %v, want an error that names the SIDs it could not remove", err)
+		t.Fatalf("ApplyBD = %v, want an error that names the SIDs it could not remove", err)
 	}
+	if len(sid.created) != 2 {
+		t.Fatalf("installed %d SIDs, want 2", len(sid.created))
+	}
+	for _, c := range sid.created {
+		if !strings.Contains(err.Error(), c.prefix) {
+			t.Errorf("ApplyBD error does not name the SID %s it could not remove: %v", c.prefix, err)
+		}
+	}
+}
+
+// When only one of the two deletes fails, the error names that SID and not
+// the one that was removed.
+func TestApplyBDNamesOnlyTheSIDItCouldNotRemove(t *testing.T) {
+	e, _, sid := newTestEVPNExporter(t)
+	moved := locator.Locator{
+		Name: "LOC1", Prefix: netip.MustParsePrefix("fd00:9:9::/48"),
+		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
+	}
+	ops := &hookSidOps{fakeSidOps: sid, onCreate: func() { replaceLocator(t, e, &moved) }}
+	e.sidOps = &failFirstDelete{hookSidOps: ops}
+	_, err := e.ApplyBD(evpnTestBinding(), 100, 10)
+	if err == nil || len(sid.created) != 2 || len(sid.deleted) != 1 {
+		t.Fatalf("ApplyBD = %v with %d SIDs installed and %v removed; want an error, 2 and 1", err, len(sid.created), sid.deleted)
+	}
+	if kept := sid.created[0].prefix; !strings.Contains(err.Error(), kept) {
+		t.Errorf("ApplyBD error does not name the SID %s it could not remove: %v", kept, err)
+	}
+	if gone := sid.deleted[0]; strings.Contains(err.Error(), gone) {
+		t.Errorf("ApplyBD error names the SID %s it removed: %v", gone, err)
+	}
+}
+
+// failFirstDelete fails the first SID delete and passes the others on.
+type failFirstDelete struct {
+	*hookSidOps
+	failed bool
+}
+
+func (f *failFirstDelete) DeleteSidFunction(prefix string, owner bpf.OwnerTag) error {
+	if !f.failed {
+		f.failed = true
+		return errors.New("delete failed")
+	}
+	return f.hookSidOps.DeleteSidFunction(prefix, owner)
 }
 
 // replaceLocator deletes the locator moved names, in use or not, and
