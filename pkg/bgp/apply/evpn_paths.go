@@ -208,11 +208,11 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 
 // isNews reports whether r, about to be recorded for the RT2 k, says something
 // new about where the host is, if it is the path that counts. Another copy of
-// what is known does not. Nor does the advertisement that gave k its place, when
-// it is delivered again because its import moved to bridge domain bdID.
+// what is known does not. Nor does one with the target that gave k its place,
+// when it is delivered again because its import moved to bridge domain bdID.
 func (a *Applier) isNews(k evpnRouteKey, r *bgp.EVPNRoute, bdID uint16) bool {
 	place, placed := a.evpn.places[k]
-	if placed && place.bdID != bdID && sameL2Target(place.route, r) && slices.Equal(place.route.RTs, r.RTs) {
+	if placed && place.bdID != bdID && sameL2Target(place.route, r) {
 		place.bdID = bdID
 		a.evpn.places[k] = place
 		return false

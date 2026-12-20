@@ -406,8 +406,8 @@ func TestEVPNFailedReplacementKeepsBackingTheMac(t *testing.T) {
 // delivers the routes.
 func TestEVPNOrderOfMovesSurvivesARebind(t *testing.T) {
 	const rt = "65000:300"
-	for _, lastFirst := range []bool{false, true} {
-		t.Run(fmt.Sprintf("last announced replayed first=%v", lastFirst), func(t *testing.T) {
+	for _, c := range []struct{ lastFirst, newRTs bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		t.Run(fmt.Sprintf("%+v", c), func(t *testing.T) {
 			a, fh, vm := evpnTwoBDApplier(t, testLocatorManager(t))
 			if err := vm.Bind(evpnBinding("evi-100", "65000:100", rt)); err != nil {
 				t.Fatal(err)
@@ -416,10 +416,17 @@ func TestEVPNOrderOfMovesSurvivesARebind(t *testing.T) {
 			for _, r := range routes {
 				a.Apply(evpnFrom(evpnPeerA, r))
 			}
+			if c.newRTs {
+				// The same target under one more route target is no move.
+				more := *routes[1]
+				more.RTs = []string{rt, "65000:999"}
+				routes[1] = &more
+				a.Apply(evpnFrom(evpnPeerA, &more))
+			}
 			if err := errors.Join(vm.Bind(evpnBinding("evi-100", "65000:100")), vm.Bind(evpnBinding("evi-200", "65000:200", rt))); err != nil {
 				t.Fatal(err)
 			}
-			if lastFirst {
+			if c.lastFirst {
 				slices.Reverse(routes)
 			}
 			for _, r := range routes {
