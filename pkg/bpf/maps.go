@@ -231,7 +231,8 @@ type MapOperations struct {
 	// headendLifecycle serializes the steps that span a headend_v4 or
 	// headend_v6 entry and its owner record (the owner check, the entry
 	// write or delete, the record write or delete), and the exact read and
-	// the listing, which take two lookups per entry. The operator RPCs and the BGP and plugin
+	// the listing, which take two lookups per entry and walk the map: a
+	// writer waits for that walk. The operator RPCs and the BGP and plugin
 	// reconcilers share no lock above this layer.
 	headendLifecycle sync.Mutex
 

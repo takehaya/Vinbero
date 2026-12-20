@@ -36,7 +36,7 @@ func TestHeadendExactReadDuringWithdrawals(t *testing.T) {
 		}
 		done <- nil
 	}()
-	present := 0
+	present, listed := 0, 0
 	for range 20000 {
 		e, err := m.GetHeadendV4Exact(0, narrow)
 		if err == nil {
@@ -55,6 +55,9 @@ func TestHeadendExactReadDuringWithdrawals(t *testing.T) {
 			t.Errorf("list: %v", err)
 			break
 		}
+		if all[narrow] != nil {
+			listed++
+		}
 		if e := all[narrow]; e != nil && e.NumSegments != 1 {
 			t.Errorf("the listing shows the entry of %s under %s", broad, narrow)
 			break
@@ -64,8 +67,8 @@ func TestHeadendExactReadDuringWithdrawals(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if !t.Failed() && (rounds.Load() < 100 || present == 0 || present == 20000) {
-		t.Errorf("the reads did not overlap the writes: %d write rounds, %d of 20000 reads saw the entry", rounds.Load(), present)
+	if !t.Failed() && (rounds.Load() < 100 || present == 0 || present == 20000 || listed == 0) {
+		t.Errorf("the reads did not overlap the writes: %d write rounds, %d of 20000 reads and %d listings saw the entry", rounds.Load(), present, listed)
 	}
 }
 
