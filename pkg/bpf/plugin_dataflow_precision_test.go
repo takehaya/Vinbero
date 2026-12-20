@@ -190,7 +190,9 @@ func TestPluginFlow_RingbufReservation(t *testing.T) {
 		})
 	}
 	wantAccepted(t, prog("plugin_ringbuf"))
-	wantRefused(t, prog("tailcall_ctx_map"), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+	// The reservation itself is refused for the map in R1; the store must be
+	// refused for the memory it returned as well.
+	wantRefused(t, prog("tailcall_ctx_map"), ErrPluginIntegrityMapWrite, `store into read-only map "tailcall_ctx_map"`)
 }
 
 // readValue is a callback of bpf_for_each_map_elem that only reads the value.
@@ -369,5 +371,166 @@ func TestPluginFlow_MixedPointerIsExplained(t *testing.T) {
 		asm.Instructions{asm.StoreImm(asm.R6, 0, 1, asm.Word)})), roSet())
 	if err == nil || strings.Contains(err.Error(), "elsewhere on another") {
 		t.Errorf("want a plain error for a pointer of one map, got: %v", err)
+	}
+}
+
+// A 64-bit literal is a number. One with a symbol is not: the loader puts the
+// symbol's address in its place.
+func TestPluginFlow_LiteralIsNumber(t *testing.T) {
+	prog := func(load asm.Instruction) *ebpf.ProgramSpec {
+		return plugin(concat(
+			asm.Instructions{
+				load,
+				asm.RSh.Imm(asm.R6, 32),
+				asm.JEq.Imm(asm.R6, 1, "out"),
+			},
+			lookupInto(asm.R7, "tailcall_ctx_map", "out"),
+			asm.Instructions{asm.StoreImm(asm.R7, 0, 1, asm.Word)},
+		))
+	}
+	wantAccepted(t, prog(asm.LoadImm(asm.R6, 1<<32, asm.DWord)))
+	wantRefused(t, prog(asm.LoadImm(asm.R6, 1<<32, asm.DWord).WithReference("bpf_prog_active")),
+		ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
+// validateWithMaps validates prog in an ELF that declares the maps of the given
+// types besides the shared ones.
+func validateWithMaps(prog *ebpf.ProgramSpec, kinds map[string]ebpf.MapType) error {
+	spec := &ebpf.CollectionSpec{
+		Maps:     map[string]*ebpf.MapSpec{"tailcall_ctx_map": {Name: "tailcall_ctx_map"}},
+		Programs: map[string]*ebpf.ProgramSpec{prog.Name: prog},
+	}
+	for name, kind := range kinds {
+		spec.Maps[name] = &ebpf.MapSpec{Name: name, Type: kind}
+	}
+	_, err := ValidatePluginCollection(spec, prog.Name, roSet())
+	return err
+}
+
+// A peek on one of two Bloom filters, chosen by a branch or by the caller of a
+// shared function, asks for a value of the tail-call context. A peek on a queue
+// writes its value argument instead.
+func TestPluginFlow_PeekOnEitherBloomFilter(t *testing.T) {
+	branch := plugin(concat(
+		lookupInto(asm.R6, "tailcall_ctx_map", "out"),
+		asm.Instructions{
+			asm.LoadMem(asm.R3, asm.R6, 0, asm.Byte),
+			asm.JEq.Imm(asm.R3, 0, "second"),
+			asm.LoadMapPtr(asm.R1, 0).WithReference("seen_a"),
+			asm.Ja.Label("peek"),
+			asm.LoadMapPtr(asm.R1, 0).WithReference("seen_b").WithSymbol("second"),
+			asm.Mov.Reg(asm.R2, asm.R6).WithSymbol("peek"),
+			asm.Add.Imm(asm.R2, 4),
+			asm.FnMapPeekElem.Call(),
+		}))
+	shared := plugin(concat(
+		lookupInto(asm.R6, "tailcall_ctx_map", "out"),
+		asm.Instructions{
+			asm.LoadMapPtr(asm.R1, 0).WithReference("seen_a"),
+			asm.Mov.Reg(asm.R2, asm.R6),
+			callToSymbol("has"),
+			asm.LoadMapPtr(asm.R1, 0).WithReference("seen_b"),
+			asm.Mov.Reg(asm.R2, asm.R6),
+			callToSymbol("has"),
+		}), asm.Instructions{
+		asm.Add.Imm(asm.R2, 4).WithSymbol("has"),
+		asm.FnMapPeekElem.Call(),
+		asm.Return(),
+	})
+	for name, prog := range map[string]*ebpf.ProgramSpec{"branch": branch, "shared function": shared} {
+		bloom := map[string]ebpf.MapType{"seen_a": ebpf.BloomFilter, "seen_b": ebpf.BloomFilter}
+		if err := validateWithMaps(prog, bloom); err != nil {
+			t.Errorf("%s, two Bloom filters: %v", name, err)
+		}
+		queue := map[string]ebpf.MapType{"seen_a": ebpf.BloomFilter, "seen_b": ebpf.Queue}
+		if err := validateWithMaps(prog, queue); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+			t.Errorf("%s, a Bloom filter and a queue: want the peek into tailcall_ctx_map refused, got %v", name, err)
+		}
+	}
+}
+
+// A pointer that is either 0 or a lookup's result in the plugin's own map is
+// that map's where it is not 0.
+func TestPluginFlow_ZeroOrLookupIsLookupAfterNullCheck(t *testing.T) {
+	prog := func(own string) *ebpf.ProgramSpec {
+		return plugin(concat(
+			lookupInto(asm.R6, "tailcall_ctx_map", "out"),
+			asm.Instructions{
+				asm.LoadMem(asm.R3, asm.R6, 0, asm.Byte),
+				asm.Mov.Imm(asm.R7, 0),
+				asm.JEq.Imm(asm.R3, 0, "join"),
+				clearSlot(-16),
+				asm.LoadMapPtr(asm.R1, 0).WithReference(own),
+				asm.Mov.Reg(asm.R2, asm.RFP),
+				asm.Add.Imm(asm.R2, -16),
+				asm.FnMapLookupElem.Call(),
+				asm.Mov.Reg(asm.R7, asm.R0),
+				asm.JEq.Imm(asm.R7, 0, "out").WithSymbol("join"),
+				asm.StoreImm(asm.R7, 0, 1, asm.Word),
+			}))
+	}
+	wantAccepted(t, prog("plugin_counter_map"))
+	wantRefused(t, prog("sid_aux_map"), ErrPluginROWrite, "sid_aux_map")
+}
+
+// A peek on a Bloom filter reads its value argument, so a number spilled next
+// to that argument on the stack stays known. A peek on a queue writes it, and
+// the stack above it may change.
+func TestPluginFlow_BloomPeekKeepsTheStack(t *testing.T) {
+	prog := plugin(concat(
+		lookupInto(asm.R6, "tailcall_ctx_map", "out"),
+		asm.Instructions{
+			asm.Mov.Imm(asm.R3, 1),
+			asm.StoreMem(asm.RFP, -8, asm.R3, asm.DWord),
+			clearSlot(-16),
+			asm.LoadMapPtr(asm.R1, 0).WithReference("seen"),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -16),
+			asm.FnMapPeekElem.Call(),
+			asm.LoadMem(asm.R3, asm.RFP, -8, asm.DWord),
+			asm.JEq.Imm(asm.R3, 1, "out"),
+			asm.StoreImm(asm.R6, 0, 1, asm.Word),
+		}))
+	if err := validateWithMaps(prog, map[string]ebpf.MapType{"seen": ebpf.BloomFilter}); err != nil {
+		t.Errorf("Bloom filter: %v", err)
+	}
+	if err := validateWithMaps(prog, map[string]ebpf.MapType{"seen": ebpf.Queue}); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("queue: want the store into tailcall_ctx_map refused, got %v", err)
+	}
+}
+
+// An integer __kconfig variable is a number in an ELF that declares the
+// variables, and a load of a map without a name is refused in one that does
+// not.
+func TestValidatePluginCollection_KconfigIsNumber(t *testing.T) {
+	i64 := &btf.Int{Name: "long", Size: 8, Encoding: btf.Signed}
+	v := &btf.Var{Name: "CONFIG_X86_L1_CACHE_SHIFT", Type: i64, Linkage: btf.GlobalVar}
+	ds := &btf.Datasec{Name: ".kconfig", Size: 8, Vars: []btf.VarSecinfo{{Type: v, Offset: 0, Size: 8}}}
+	prog := plugin(concat(
+		asm.Instructions{
+			asm.LoadMapValue(asm.R6, 0, 0),
+			asm.LoadMem(asm.R6, asm.R6, 0, asm.DWord),
+			asm.JGE.Imm(asm.R6, 8, "out"),
+		},
+		lookupKeyAt(asm.R7, "plugin_counter_map", "out", -8),
+		asm.Instructions{
+			asm.Add.Reg(asm.R7, asm.R6),
+			asm.StoreImm(asm.R7, 0, 1, asm.Byte),
+		}))
+	for _, declared := range []bool{true, false} {
+		spec := &ebpf.CollectionSpec{
+			Maps:     map[string]*ebpf.MapSpec{"plugin_counter_map": {Name: "plugin_counter_map"}},
+			Programs: map[string]*ebpf.ProgramSpec{"flow": prog},
+		}
+		if declared {
+			spec.Types = buildBTFSpec(t, []btf.Type{i64, v, ds})
+		}
+		_, err := ValidatePluginCollection(spec, "flow", roSet())
+		if declared && err != nil {
+			t.Errorf("with .kconfig declared: %v", err)
+		}
+		if !declared && (err == nil || !strings.Contains(err.Error(), "without naming it")) {
+			t.Errorf("without .kconfig: want the nameless load refused, got %v", err)
+		}
 	}
 }

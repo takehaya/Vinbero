@@ -615,6 +615,8 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 	case kind == 29 && r.Intn(2) == 0:
 		// A kfunc whose prototype in flowKfuncs returns an integer.
 		return asm.Instructions{kfuncCall("count_it")}
+	case kind == 29:
+		return asm.Instructions{asm.LoadImm(reg(), []int64{0, 1, 1 << 32, -1}[r.Intn(4)], asm.DWord)}
 	}
 	return asm.Instructions{clearSlot(off())}
 }
@@ -748,6 +750,20 @@ func runRandomly(f *pluginFlow, states []flowState, r *rand.Rand) (wrong string,
 	return m.wrong, m.steps
 }
 
+// sameFlowState reports whether a and b hold the same registers and stack
+// slots. A state without slots has none that hold anything.
+func sameFlowState(a, b flowState) bool {
+	var none [flowStackSlots]origin
+	as, bs := a.slots, b.slots
+	if as == nil {
+		as = &none
+	}
+	if bs == nil {
+		bs = &none
+	}
+	return a.regs == b.regs && *as == *bs
+}
+
 func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 	const programs = 3000
 	refused, steps, precise := 0, 0, 0
@@ -785,8 +801,9 @@ func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 			t.Fatalf("seed %d: %v", seed, err)
 		}
 		for i, st := range flowStates(f) {
-			if st.regs != states[i].regs {
-				t.Fatalf("seed %d: no fixed point at instruction #%d: %+v, then %+v", seed, i, states[i].regs, st.regs)
+			if !sameFlowState(st, states[i]) {
+				t.Fatalf("seed %d: no fixed point at instruction #%d: %+v %v, then %+v %v",
+					seed, i, states[i].regs, states[i].slots, st.regs, st.slots)
 			}
 		}
 		// Nor must a second analysis of the same program.
@@ -795,7 +812,7 @@ func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 			t.Fatalf("seed %d: the second analysis failed: %v", seed, err)
 		}
 		for i, st := range flowStates(again) {
-			if st.regs != states[i].regs {
+			if !sameFlowState(st, states[i]) {
 				t.Fatalf("seed %d: the second analysis differs at instruction #%d", seed, i)
 			}
 		}
@@ -820,25 +837,32 @@ func TestPluginFlow_FoldsNumbersAsTheKernel(t *testing.T) {
 	values := []int64{0, 1, 2, 3, 7, 31, 32, 33, 63, 64, -1, -2, -32, math.MaxInt32, math.MinInt32, 1 << 32, math.MaxInt64, math.MinInt64}
 	ops := []asm.ALUOp{asm.Add, asm.Sub, asm.Mul, asm.Or, asm.And, asm.Xor, asm.Neg,
 		asm.LSh, asm.RSh, asm.ArSh, asm.Div, asm.Mod}
-	folded := 0
 	for _, op := range ops {
 		for _, in := range []asm.Instruction{op.Reg(asm.R1, asm.R2), op.Reg32(asm.R1, asm.R2)} {
+			narrow := in.OpCode.Class() == asm.ALUClass
+			shift := op == asm.LSh || op == asm.RSh || op == asm.ArSh
 			for _, a := range values {
 				for _, b := range values {
 					got := foldNumbers(&in, a, b)
+					// Only a shift by the width or more has no result
+					// the kernel defines.
+					amount, width := uint64(b), uint64(64)
+					if narrow {
+						amount, width = uint64(uint32(b)), 32
+					}
+					defined := !shift || amount < width
 					if !got.isNumber() {
+						if defined {
+							t.Errorf("%v with %d and %d: not folded", in, a, b)
+						}
 						continue
 					}
-					folded++
 					if want := m.compute(&in, a, b); want.kind != flowScalar || want.num != int64(got.num) {
 						t.Errorf("%v with %d and %d: the analysis has %d, the interpreter %+v", in, a, b, got.num, want)
 					}
 				}
 			}
 		}
-	}
-	if folded < len(ops)*len(values)*len(values) {
-		t.Errorf("only %d results were numbers", folded)
 	}
 	// A signed division, as cilium/ebpf decodes it, is not folded.
 	for _, in := range []asm.Instruction{asm.SDiv.Reg(asm.R1, asm.R2), asm.SMod.Reg32(asm.R1, asm.R2)} {
@@ -1044,4 +1068,93 @@ func TestPluginFlow_ExactOnOnePath(t *testing.T) {
 		t.Errorf("only %d instructions were compared", compared)
 	}
 	t.Logf("%d instructions compared", compared)
+}
+
+// randomConstantProgram is a program of one function that computes only with
+// numbers it states: 32- and 64-bit immediates, 64-bit literals, operations on
+// two numbers that the kernel defines, copies and 8-byte spills.
+func randomConstantProgram(r *rand.Rand) asm.Instructions {
+	reg := func() asm.Register { return asm.Register(r.Intn(10)) }
+	off := func() int16 { return int16(-8 * (1 + r.Intn(3))) }
+	literals := []int64{0, 1, -1, 1 << 32, 1<<32 | 1, math.MaxInt64, math.MinInt64, math.MaxInt32, math.MinInt32}
+	ops := []asm.ALUOp{asm.Add, asm.Sub, asm.Mul, asm.Or, asm.And, asm.Xor, asm.Neg, asm.Div, asm.Mod}
+	shifts := []asm.ALUOp{asm.LSh, asm.RSh, asm.ArSh}
+	var out asm.Instructions
+	for dst := asm.R0; dst <= asm.R9; dst++ {
+		out = append(out, asm.Mov.Imm(dst, int32(r.Intn(5)-2)))
+	}
+	for slot := int16(-8); slot >= -24; slot -= 8 {
+		out = append(out, asm.StoreMem(asm.RFP, slot, reg(), asm.DWord))
+	}
+	for range 10 + r.Intn(30) {
+		var in asm.Instruction
+		switch k := r.Intn(10); {
+		case k == 0:
+			in = asm.LoadImm(reg(), literals[r.Intn(len(literals))], asm.DWord)
+		case k == 1:
+			in = asm.Mov.Imm32(reg(), int32(literals[r.Intn(len(literals))]))
+		case k == 2:
+			in = asm.Mov.Reg(reg(), reg())
+		case k == 3:
+			in = asm.StoreMem(asm.RFP, off(), reg(), asm.DWord)
+		case k == 4:
+			in = asm.LoadMem(reg(), asm.RFP, off(), asm.DWord)
+		case k == 5:
+			op := shifts[r.Intn(len(shifts))]
+			in = []asm.Instruction{op.Imm(reg(), int32(r.Intn(64))), op.Imm32(reg(), int32(r.Intn(32)))}[r.Intn(2)]
+		default:
+			op := ops[r.Intn(len(ops))]
+			in = []asm.Instruction{op.Reg(reg(), reg()), op.Reg32(reg(), reg()),
+				op.Imm(reg(), int32(literals[r.Intn(len(literals))])), op.Imm32(reg(), int32(r.Intn(9)-4))}[r.Intn(4)]
+		}
+		out = append(out, in)
+	}
+	return append(out, asm.Mov.Imm(asm.R0, 0), asm.Return())
+}
+
+// A program that computes only with the numbers it states has one value in
+// each register, and the analysis knows it: it keeps a branch between such
+// numbers to one side, which the check of the slot type of a plugin relies on.
+func TestPluginFlow_KnowsEveryConstant(t *testing.T) {
+	const programs = 2000
+	compared := 0
+	for seed := range int64(programs) {
+		r := rand.New(rand.NewSource(seed))
+		ins := randomConstantProgram(r)
+		f, err := analyzePluginFlow(ins, nil)
+		if err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		states := flowStates(f)
+		var trace []flowRecord
+		m := &flowMachine{flow: f, layout: newFlowLayout(ins), states: states, r: r, trace: &trace}
+		func() {
+			defer func() {
+				if e := recover(); e != nil {
+					if _, stopped := e.(flowStop); !stopped {
+						panic(e)
+					}
+				}
+			}()
+			m.run(0, flowValue{kind: flowCtx})
+		}()
+		if m.wrong != "" {
+			t.Fatalf("seed %d: %s", seed, m.wrong)
+		}
+		for _, rec := range trace {
+			for reg, v := range rec.regs {
+				if v.kind != flowScalar {
+					continue
+				}
+				compared++
+				if o := states[rec.pc].regs[reg]; !o.isNumber() || o.num != v.num {
+					t.Fatalf("seed %d: instruction #%d (%v): r%d is %d, the analysis has %+v\n%v",
+						seed, rec.pc, ins[rec.pc], reg, v.num, o, ins)
+				}
+			}
+		}
+	}
+	if compared < programs*100 {
+		t.Errorf("only %d values were compared", compared)
+	}
 }

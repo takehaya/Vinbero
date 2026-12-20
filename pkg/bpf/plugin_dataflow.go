@@ -1186,10 +1186,13 @@ func (f *pluginFlow) stepLoadImm(i int, st *flowState) {
 		st.regs[asm.R0] = otherValue
 		return
 	}
-	// A constant loaded this way is not taken for one: the loader puts the
-	// address of a kernel variable in its place in some cases.
+	// A constant with a symbol or a CO-RE relocation is not taken for one: the
+	// loader puts the address of a kernel variable, or the value of a type or
+	// an enum of the running kernel, in its place. One without is a literal.
 	o := otherValue
 	switch {
+	case in.IsConstantLoad(asm.DWord) && in.Reference() == "" && !relocated(in):
+		o = number(in.Constant)
 	case in.IsLoadFromMap():
 		o = unknownValue
 		if bit, ok := f.bits[loadedMap(in)]; ok {
@@ -1325,6 +1328,9 @@ func (f *pluginFlow) stepCall(i, fn int, st *flowState) {
 		}
 	} else {
 		written, _ := writtenArgs(*in, f.coll)
+		if r1 := st.regs[asm.R1]; !r1.unknown() && onlyQueries(*in, f.coll, f.mapNames(r1)) {
+			written = argsNone // a Bloom filter peek reads its value
+		}
 		for r := asm.R1; r <= asm.R5; r++ {
 			if written.has(r) && (st.regs[r].stack != noStack || st.regs[r].unknown()) {
 				f.overwrite(st, fn, st.regs[r])
