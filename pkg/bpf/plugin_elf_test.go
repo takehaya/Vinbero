@@ -123,6 +123,39 @@ func btfSection(t *testing.T, types ...btf.Type) testSection {
 	return testSection{name: ".BTF", typ: elf.SHT_PROGBITS, data: raw}
 }
 
+// appendBTFStrings appends strs to the string table of a .BTF section, which
+// the builder writes last, and returns their offsets.
+func appendBTFStrings(t *testing.T, sec testSection, strs ...string) (testSection, []uint32) {
+	t.Helper()
+	raw := bytes.Clone(sec.data)
+	hdrLen, strOff, strLen := binary.LittleEndian.Uint32(raw[4:]), binary.LittleEndian.Uint32(raw[16:]), binary.LittleEndian.Uint32(raw[20:])
+	if int(hdrLen+strOff+strLen) != len(raw) {
+		t.Fatal("the string table is not at the end of .BTF")
+	}
+	offsets := make([]uint32, len(strs))
+	for i, str := range strs {
+		offsets[i] = strLen
+		raw = append(append(raw, str...), 0)
+		strLen += uint32(len(str)) + 1
+	}
+	binary.LittleEndian.PutUint32(raw[20:], strLen)
+	sec.data = raw
+	return sec, offsets
+}
+
+// coreReloExt is a .BTF.ext with empty func_info and line_info parts and count
+// CO-RE relocations in the section named at secName, each with the access
+// string at access.
+func coreReloExt(t *testing.T, count int, secName, access uint32) testSection {
+	t.Helper()
+	var buf bytes.Buffer
+	mustWrite(t, &buf, []uint32{0x0001eb9f, 32, 0, 4, 4, 4, 8, uint32(12 + 16*count), 8, 16, 16, secName, uint32(count)})
+	for i := range count {
+		mustWrite(t, &buf, []uint32{uint32(8 * i), 1, access, 0})
+	}
+	return testSection{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: buf.Bytes()}
+}
+
 // progArray is the BTF of a PROG_ARRAY whose .values start at valuesAt and
 // whose variable takes size bytes.
 func progArray(name string, valuesAt, size uint32) btf.VarSecinfo {
@@ -313,6 +346,10 @@ func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
 	code := func(size, symbols int) testSection {
 		return testSection{name: "xdp", typ: elf.SHT_PROGBITS, flags: elf.SHF_EXECINSTR, data: make([]byte, size), symbols: symbols}
 	}
+	// Relocations said to run past the end of .BTF.ext.
+	unreadableRelos := append(coreReloExt(t, 1, 0, 0).data, make([]byte, 64<<10)...)
+	binary.LittleEndian.PutUint32(unreadableRelos[28:], 128<<10)
+	longAccess, accessOffsets := appendBTFStrings(t, btfSection(t, u32), "xdp", strings.Repeat("0:", 8<<10)+"0")
 	for _, c := range []struct {
 		name, want string
 		sections   []testSection
@@ -320,8 +357,10 @@ func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
 		{"section names", "section names: ", sameName},
 		{"symbol names", "symbol names: ", []testSection{{name: ".data.x", typ: elf.SHT_PROGBITS, symbol: long, symbols: 9000}}},
 		{"type names", "type names: ", []testSection{btfSection(t, &btf.Struct{Name: "s", Members: members(long)})}},
-		{"access strings", "CO-RE access strings: ", []testSection{btfSection(t, &btf.Int{Name: long[:16<<10], Size: 4}),
-			{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: make([]byte, 64<<10)}}},
+		{"access strings that cannot be read", "CO-RE access strings: ", []testSection{btfSection(t, &btf.Int{Name: long[:16<<10], Size: 4}),
+			{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: unreadableRelos}}},
+		{"access strings of relocations", "CO-RE access strings: ", []testSection{longAccess,
+			coreReloExt(t, 1000, accessOffsets[0], accessOffsets[1])}},
 		{"programs", "programs: ", []testSection{code(1<<20, 50)}},
 		{"variables", "variables: ", []testSection{btfSection(t, datasec),
 			{name: ".data", typ: elf.SHT_PROGBITS, data: make([]byte, 4), symbol: "v", symbolSize: 4}}},
@@ -342,6 +381,26 @@ func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
 				t.Errorf("refusing a %d byte ELF allocated %d bytes", len(raw), got)
 			}
 		})
+	}
+}
+
+// The string table of .BTF also holds the source lines of the line info, which
+// the parser copies once each. Only the strings the types and the CO-RE
+// relocations refer to are counted for each reference.
+func TestLoadPluginCollectionSpec_CountsReferredStrings(t *testing.T) {
+	u32 := &btf.Int{Name: "u32", Size: 4}
+	members := slices.Repeat([]btf.Member{{Name: "m", Type: u32}}, 9000)
+	types, offsets := appendBTFStrings(t, btfSection(t, &btf.Struct{Name: "s", Size: 4, Members: members}),
+		"xdp", "0:1", "// "+strings.Repeat("a", 64<<10))
+	if _, err := LoadPluginCollectionSpec(buildELF(t, types)); err != nil {
+		t.Fatal(err)
+	}
+	f, err := elf.NewFile(bytes.NewReader(buildELF(t, types, coreReloExt(t, 1000, offsets[0], offsets[1]))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkPluginTypes(f, &copyBudget{left: maxPluginCopiedSize}); err != nil {
+		t.Error(err)
 	}
 }
 

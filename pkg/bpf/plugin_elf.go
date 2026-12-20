@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -51,6 +52,10 @@ const (
 	// The ELF is opened, and its symbols are read, twice by the checks here
 	// and twice by the parser.
 	elfNameCopies = 4
+	// A CO-RE access string such as "0:1:2" is copied, split, and parsed
+	// into an int per index: up to 13 bytes for each byte of it, rounded up
+	// by the allocator.
+	accessStringFactor = 20
 	// The types are decoded once by the checks and once by the parser.
 	btfDecodes = 2
 	// An 8 byte instruction takes 24 bytes.
@@ -303,8 +308,8 @@ func countVariables(vars *btf.Datasec, names map[string]bool) int {
 
 // checkPluginTypes bounds the types in .BTF and the strings they and the CO-RE
 // relocations in .BTF.ext refer to, and returns the size of the decoded types.
-// A type, member or enum value takes 8 bytes or more. A relocation takes 16,
-// and its access string grows up to four times when it is parsed.
+// The strings are counted where they are referred to: the string table also
+// holds the source lines of the line info, which the parser copies once each.
 func checkPluginTypes(f *elf.File, copies *copyBudget) (int, error) {
 	sec := f.Section(".BTF")
 	if sec == nil {
@@ -314,50 +319,98 @@ func checkPluginTypes(f *elf.File, copies *copyBudget) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("read .BTF: %w", err)
 	}
-	size, err := decodedTypesSize(raw, f.ByteOrder)
+	decoded, err := decodedTypesSize(raw, f.ByteOrder)
 	if err != nil {
 		return 0, fmt.Errorf("malformed .BTF: %w", err)
 	}
-	if err := copies.take("types", btfDecodes, size); err != nil {
+	if err := copies.take("types", btfDecodes, decoded.size); err != nil {
 		return 0, err
 	}
-	longest := longestString(raw)
-	if err := copies.take("type names", btfDecodes*(len(raw)/8), longest); err != nil {
+	if err := copies.take("type names", btfDecodes, decoded.names); err != nil {
 		return 0, err
 	}
 	if ext := f.Section(".BTF.ext"); ext != nil {
-		return size, copies.take("CO-RE access strings", int(ext.Size/4), longest)
+		return decoded.size, copies.take("CO-RE access strings", 1, accessStringsSize(ext, f.ByteOrder, decoded.strings))
 	}
-	return size, nil
+	return decoded.size, nil
+}
+
+// btfTypes is what decoding the types of a .BTF section takes, roughly, in
+// memory: the types themselves and the names they refer to. strings is the
+// string table.
+type btfTypes struct {
+	size, names int
+	strings     btfStrings
+}
+
+// btfStrings holds, for each offset into a BTF string table, the length of the
+// string that starts there.
+type btfStrings []uint32
+
+func newBTFStrings(table []byte) btfStrings {
+	lengths := make(btfStrings, len(table)+1)
+	for i := len(table) - 1; i >= 0; i-- {
+		if table[i] != 0 {
+			lengths[i] = lengths[i+1] + 1
+		}
+	}
+	return lengths
+}
+
+// length returns the length of the string at off, 0 for an offset out of
+// range, which the decoder refuses.
+func (s btfStrings) length(off uint32) int {
+	if uint64(off) >= uint64(len(s)) {
+		return 0
+	}
+	return int(s[off])
+}
+
+// copied returns what a copy of the string at off takes: the allocator rounds
+// it up by at most half and 16 bytes. An empty string is not allocated.
+func (s btfStrings) copied(off uint32) int {
+	n := s.length(off)
+	if n == 0 {
+		return 0
+	}
+	return n + n/2 + 16
+}
+
+// longest returns the length of the longest string.
+func (s btfStrings) longest() int {
+	return int(slices.Max(s))
 }
 
 // decodedTypesSize returns roughly the memory the types of a .BTF section take
 // once they are decoded. It reads the wire format by hand, because the BTF
 // library only tells by decoding them: a function with tags gets a slot for
-// each parameter of its prototype, which many functions can share.
-func decodedTypesSize(raw []byte, order binary.ByteOrder) (int, error) {
+// each parameter of its prototype, which many functions can share, and each
+// type, member, parameter and enum value gets a copy of its name.
+func decodedTypesSize(raw []byte, order binary.ByteOrder) (btfTypes, error) {
 	var hdr struct {
-		Magic          uint16
-		Version, Flags uint8
-		HdrLen         uint32
-		TypeOff        uint32
-		TypeLen        uint32
+		Magic            uint16
+		Version, Flags   uint8
+		HdrLen           uint32
+		TypeOff, TypeLen uint32
+		StrOff, StrLen   uint32
 	}
 	if _, err := binary.Decode(raw, order, &hdr); err != nil {
-		return 0, err
+		return btfTypes{}, err
 	}
 	start := uint64(hdr.HdrLen) + uint64(hdr.TypeOff)
 	end := start + uint64(hdr.TypeLen)
-	if hdr.Magic != 0xeb9f || end > uint64(len(raw)) {
-		return 0, fmt.Errorf("bad header")
+	strStart := uint64(hdr.HdrLen) + uint64(hdr.StrOff)
+	strEnd := strStart + uint64(hdr.StrLen)
+	if hdr.Magic != 0xeb9f || end > uint64(len(raw)) || strEnd > uint64(len(raw)) {
+		return btfTypes{}, fmt.Errorf("bad header")
 	}
+	decoded := btfTypes{strings: newBTFStrings(raw[strStart:strEnd])}
 	types := raw[start:end]
-	size := 0
 	params := []int{0}      // by type ID, 0 for what is not a prototype
 	var prototypes []uint32 // of each function
 	for len(types) > 0 {
 		if len(types) < 12 {
-			return 0, io.ErrUnexpectedEOF
+			return btfTypes{}, io.ErrUnexpectedEOF
 		}
 		info, ref := order.Uint32(types[4:]), order.Uint32(types[8:])
 		kind, count := info>>24&0x1f, int(info&0xffff)
@@ -367,10 +420,14 @@ func decodedTypesSize(raw []byte, order binary.ByteOrder) (int, error) {
 		}
 		length := 12 + fixed + count*perMember
 		if length > len(types) {
-			return 0, io.ErrUnexpectedEOF
+			return btfTypes{}, io.ErrUnexpectedEOF
+		}
+		decoded.names += decoded.strings.copied(order.Uint32(types))
+		if kind != btfKindDatasec {
+			decoded.names += memberNames(types[12+fixed:length], perMember, order, decoded.strings)
 		}
 		types = types[length:]
-		size += parsedTypeSize + count*parsedMemberSize
+		decoded.size += parsedTypeSize + count*parsedMemberSize
 		params = append(params, 0)
 		switch kind {
 		case btfKindFunc:
@@ -381,10 +438,77 @@ func decodedTypesSize(raw []byte, order binary.ByteOrder) (int, error) {
 	}
 	for _, id := range prototypes {
 		if uint64(id) < uint64(len(params)) {
-			size += params[id] * parsedParamTagsSize
+			decoded.size += params[id] * parsedParamTagsSize
 		}
 	}
-	return size, nil
+	return decoded, nil
+}
+
+// memberNames returns what the copies of the names of the members, the
+// parameters or the enum values in data take. Each record starts with the
+// offset of its name.
+func memberNames(data []byte, recordSize int, order binary.ByteOrder, table btfStrings) int {
+	names := 0
+	for ; recordSize > 0 && len(data) >= recordSize; data = data[recordSize:] {
+		names += table.copied(order.Uint32(data))
+	}
+	return names
+}
+
+// accessStringsSize returns what the CO-RE access strings in .BTF.ext take once
+// they are parsed. The records are read as the parser reads them: the CO-RE
+// header follows the 24 bytes of the first header whatever length that
+// declares. When they cannot be read, every 16 bytes of the section count as a
+// relocation with the longest string.
+func accessStringsSize(sec *elf.Section, order binary.ByteOrder, table btfStrings) int {
+	ext, err := io.ReadAll(io.NewSectionReader(sec.ReaderAt, 0, int64(sec.Size)))
+	if size, ok := coreAccessStrings(ext, order, table); err == nil && ok {
+		return size
+	}
+	return int(sec.Size/16) * accessStringFactor * (table.longest() + 1)
+}
+
+func coreAccessStrings(ext []byte, order binary.ByteOrder, table btfStrings) (int, bool) {
+	var hdr struct {
+		Magic                    uint16
+		Version, Flags           uint8
+		HdrLen                   uint32
+		FuncInfoOff, FuncInfoLen uint32
+		LineInfoOff, LineInfoLen uint32
+		COREReloOff, COREReloLen uint32
+	}
+	if _, err := binary.Decode(ext, order, &hdr); err != nil {
+		return 0, false
+	}
+	// The parser adds these as uint32 too.
+	start := uint64(hdr.HdrLen + hdr.COREReloOff)
+	if hdr.COREReloLen == 0 {
+		return 0, true
+	}
+	if start > uint64(len(ext)) || uint64(hdr.COREReloLen) > uint64(len(ext))-start {
+		return 0, false
+	}
+	relos := ext[start : start+uint64(hdr.COREReloLen)]
+	const recordSize = 16
+	if len(relos) < 4 || order.Uint32(relos) != recordSize {
+		return 0, false
+	}
+	size := 0
+	for relos = relos[4:]; len(relos) > 0; {
+		if len(relos) < 8 {
+			return 0, false
+		}
+		count := uint64(order.Uint32(relos[4:]))
+		relos = relos[8:]
+		if count*recordSize > uint64(len(relos)) {
+			return 0, false
+		}
+		for range count {
+			size += accessStringFactor * (table.length(order.Uint32(relos[8:])) + 1)
+			relos = relos[recordSize:]
+		}
+	}
+	return size, true
 }
 
 // BTF kinds, from include/uapi/linux/btf.h.
