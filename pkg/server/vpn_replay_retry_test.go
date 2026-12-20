@@ -624,10 +624,10 @@ func TestVPNReplayerFreedRoomPassDoesTheWaitingRetry(t *testing.T) {
 	}
 	f := &fakeVPNReplay{seen: make(chan struct{}, 8)}
 	r = newVPNReplayer(f.replay, tracked, nil)
-	r.retryMin, r.retryMax = time.Millisecond, 2*time.Millisecond
+	// Only the freed room can run the second pass within the test.
+	r.retryMin, r.retryMax = time.Hour, time.Hour
+	defer r.stop()
 	r.requestTrackedAfterFailure()
-	waitReplayerIdle(t, r)
-	time.Sleep(20 * time.Millisecond)
 	waitReplayerIdle(t, r)
 	if n := calls.Load(); n != 2 {
 		t.Errorf("tracked passes = %d, want 2", n)
@@ -855,5 +855,47 @@ func TestVPNReplayerFreedRoomPassTakesTheWaitingFamilies(t *testing.T) {
 	}
 	if n := tr.calls.Load(); n != 0 {
 		t.Errorf("tracked-only passes = %d, want none: the replay runs the pass", n)
+	}
+}
+
+// The applier forgets that it refused routes once it asks for their replay,
+// so a replay that keeps failing is not dropped with its series: it runs again
+// when the cool-down ends, or with the pass freed room asks for before that.
+// Once it succeeded nothing is left to run.
+func TestVPNReplayerFreedRoomReplaySurvivesTheGiveUp(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cooldown time.Duration
+		next     func(*vpnReplayer)
+	}{
+		"cool-down ends": {200 * time.Millisecond, func(*vpnReplayer) {}},
+		"room freed":     {time.Hour, func(r *vpnReplayer) { r.requestAfterFree(nil) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			errs := make([]error, vpnReplayMaxRetries+1)
+			for i := range errs {
+				errs[i] = errors.New("list failed")
+			}
+			f := &fakeVPNReplay{errs: errs, seen: make(chan struct{}, 16)}
+			r := newRetryTestReplayer(f, newScriptedTracked(), nil)
+			r.cooldown = tc.cooldown
+			defer r.stop()
+			r.requestAfterFree([]bgp.Family{bgp.FamilyVPNv4})
+			for range vpnReplayMaxRetries + 1 {
+				waitReplay(t, f)
+			}
+			waitReplayerIdle(t, r)
+			tc.next(r)
+			waitReplay(t, f)
+			waitReplayerIdle(t, r)
+			got := f.snapshot()
+			if len(got) != vpnReplayMaxRetries+2 || !slices.Equal(got[len(got)-1], []bgp.Family{bgp.FamilyVPNv4}) {
+				t.Errorf("replays = %v, want one of vpnv4 beyond the series", got)
+			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if len(r.owed) != 0 || r.cooldownEnd != nil {
+				t.Errorf("after the replay succeeded: owed %v, waiting for the cool-down %v; want neither", r.owed, r.cooldownEnd != nil)
+			}
+		})
 	}
 }
