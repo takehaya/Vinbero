@@ -71,7 +71,7 @@ __{{prog}}_visible() {
 # with sh_word_split, through a variable outside quotes, and through
 # ${name[*]}. The completion system hides the user's IFS behind a local.
 __{{prog}}_ifs() {
-	[[ $1 == *\[\*\]* ]] ||
+	[[ $1 == *\$\{[A-Za-z_]*\[\*\]\}* ]] ||
 		[[ ${_comp_caller_options[shwordsplit]-} == on && $__vinbero_completion_bare == *\$[A-Za-z_\{]* ]]
 }
 

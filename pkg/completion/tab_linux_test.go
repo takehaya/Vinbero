@@ -288,6 +288,7 @@ func TestRealTabResolvesTheProgram(t *testing.T) {
 			{"dollar before a blank", link("$HOME/US$ tools"), `"$HOME/US$ tools"/` + p, false},
 			{"dollar before an escape", link("$HOME/US$ tools"), `~/US$\ tools/` + p, false},
 			{"dollar after a bracket", link("$HOME/a]$"), `~/a]$/` + p, false},
+			{"star in brackets", link("$HOME/a[*]"), `~/"a[*]"/` + p, false},
 			{"dollar before a bracket", link("$HOME/a$]"), `~/a$]/` + p, false},
 			{"dollar before a wide character", link("$HOME/a$€—"), `~/a$€—/` + p, false},
 			{"quoted dollar before an ampersand", link("$HOME/a$&"), `"$HOME/a$&"/` + p, false},
