@@ -42,7 +42,8 @@ BD の中で重ねない。
 
 HL2 回線 (`hl2 create`) の mode は `H_ENCAPS_L2` か `H_ENCAPS_L2_RED` だけを受け付け、
 スロット値は拒否する。dispatcher はこの 2 つ以外の mode の回線を回線なしとして扱い、
-フレームを encap せずに先へ渡し、BUM の複製もしないためである。`bd_id` が 0 の回線
+そのフレームをこの回線では encap せずに L3 の処理へ渡し (回線だけが使う VLAN では捨て)、
+BUM の複製もしないためである。`bd_id` が 0 の回線
 (BD を使わない encap) では plugin は呼ばれない。
 
 ### 観測

@@ -336,9 +336,10 @@ func (s *HeadendL2Server) HeadendL2Get(
 // H_ENCAPS_L2. Otherwise the mode must have a program in headend_l2_progs:
 // H_ENCAPS_L2, H_ENCAPS_L2_RED or, with allowPlugin, a plugin slot.
 //
-// A circuit takes the two built-in modes only. The dispatcher looks a
-// circuit up by its mode and treats any other mode as no circuit, so the
-// frames would go on unencapsulated and no BUM copy would leave. A
+// A circuit takes the two built-in modes only. The dispatcher treats a
+// circuit with any other mode as no circuit: its frames would not be
+// encapsulated for it but go on to the L3 path (or be dropped on a VLAN
+// that only circuits take), and no BUM copy would leave. A
 // headend_l2 plugin runs from the mode of the BD peer the dispatcher
 // encapsulates towards, which is why a peer may name a slot.
 func l2HeadendMode(mode v1.Srv6HeadendBehavior, allowPlugin bool) (uint8, error) {
