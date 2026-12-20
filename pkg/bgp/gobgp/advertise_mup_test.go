@@ -17,8 +17,8 @@ func sidEqual(t *testing.T, got, want string) bool {
 	return netip.MustParseAddr(got) == netip.MustParseAddr(want)
 }
 
-// All four route types finish in one place, which takes the next hop the other
-// SRv6 routes take.
+// All four route types finish in one place, which checks the next hop as the
+// VPN and unicast encoders do.
 func TestEncodeMUPRefusesUnusableNextHop(t *testing.T) {
 	encoders := map[string]struct {
 		encode func(bgp.MUPRoute) (*apiutil.Path, error)
@@ -35,8 +35,11 @@ func TestEncodeMUPRefusesUnusableNextHop(t *testing.T) {
 			for nh, wantErr := range map[string]string{
 				"fd00:1::1": "",
 				"":          "next hop is required",
-				"10.1.1.1":  "must be a routable IPv6 address",
-				"::":        "must be a routable IPv6 address",
+				"10.1.1.1":  "",
+				"fe80::1":   "",
+				"::":        "not a unicast address a peer can forward to",
+				"0.0.0.0":   "not a unicast address a peer can forward to",
+				"224.0.0.1": "not a unicast address a peer can forward to",
 			} {
 				tc.route.NextHop = nh
 				_, err := tc.encode(tc.route)

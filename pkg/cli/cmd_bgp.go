@@ -26,7 +26,7 @@ func bgpCommand() *cli.Command {
 					&cli.StringFlag{Name: "rd", Required: true, Usage: "Route distinguisher, e.g. 65000:100"},
 					&cli.StringFlag{Name: "rts", Usage: "Route targets (comma-separated)"},
 					&cli.StringFlag{Name: "sid", Required: true, Usage: "SRv6 service SID (IPv6)"},
-					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (IPv6)"},
+					&cli.StringFlag{Name: "next-hop", Required: true},
 					&cli.UintFlag{Name: "color", Usage: "Color Extended Community for SR Policy steering (0 = none)"},
 				},
 				Action: func(c *cli.Context) error {
@@ -57,7 +57,7 @@ func bgpCommand() *cli.Command {
 				Usage: "Advertise an IPv6 unicast route",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "prefix", Required: true, Usage: "IPv6 prefix CIDR"},
-					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (IPv6)"},
+					&cli.StringFlag{Name: "next-hop", Required: true},
 				},
 				Action: func(c *cli.Context) error {
 					r := &v1.BgpUnicastRoute{
