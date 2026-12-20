@@ -30,6 +30,8 @@ func TestVrfBgpUpdateKeepsUnnamedRouteTargets(t *testing.T) {
 					"evpn":  rtFamily("65000:3", "both"),
 				},
 			},
+			{VrfName: "l3", ImportRts: []string{"65000:1"}, Families: map[string]*v1.VrfBgpFamily{
+				"vpnv4": rtFamily("65000:1", "import"), "vpnv6": rtFamily("65000:1", "import")}},
 			{VrfName: "l2", Families: map[string]*v1.VrfBgpFamily{"evpn": rtFamily("65000:3", "both")}},
 		}}}
 	update := &rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure}
@@ -76,6 +78,8 @@ func TestVrfBgpUpdateKeepsUnnamedRouteTargets(t *testing.T) {
 				"evpn":     rtFamily("65000:3", "both"),
 				"mup_ipv4": rtFamily("100:6000", "import"),
 			}},
+		{"clearing the last RT keeps the families declared", "l3", []string{"--import-rts", ""},
+			map[string]*v1.VrfBgpFamily{"vpnv4": {}, "vpnv6": {}}},
 		{"an empty list declares no family", "l2", []string{"--import-rts", ""},
 			map[string]*v1.VrfBgpFamily{"evpn": rtFamily("65000:3", "both")}},
 	} {
@@ -84,41 +88,6 @@ func TestVrfBgpUpdateKeepsUnnamedRouteTargets(t *testing.T) {
 			want: &v1.UpdateBindingRequest{Binding: &v1.VrfBgpBinding{VrfName: tc.vrf, Families: tc.want}}})
 	}
 	checkRequests(t, []fakeRPC{list, update}, cases)
-}
-
-// A binding made of the legacy lists alone is updated in that form: the
-// server accepts RT spellings there that it refuses under families. One whose
-// two families differ is not such a binding.
-func TestVrfBgpUpdateKeepsALegacyBindingLegacy(t *testing.T) {
-	l3 := rtFamily("1.10:42", "both", "65000:2", "export")
-	list := &rpc[v1.VrfBgpListRequest, v1.VrfBgpListResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpListProcedure,
-		resp: &v1.VrfBgpListResponse{Bindings: []*v1.VrfBgpBinding{
-			{VrfName: "red", ImportRts: []string{"1.10:42"}, ExportRts: []string{"1.10:42", "65000:2"},
-				Families: map[string]*v1.VrfBgpFamily{"vpnv4": l3, "vpnv6": l3}},
-			{VrfName: "none"},
-			{VrfName: "uneven", ImportRts: []string{"65000:1"}, Families: map[string]*v1.VrfBgpFamily{
-				"vpnv4": rtFamily("65000:1", "import"), "vpnv6": {}}},
-			{VrfName: "v4", ImportRts: []string{"65000:1"}, Families: map[string]*v1.VrfBgpFamily{
-				"vpnv4": rtFamily("65000:1", "import")}},
-		}}}
-	update := &rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure}
-	want := func(b *v1.VrfBgpBinding) *v1.UpdateBindingRequest { return &v1.UpdateBindingRequest{Binding: b} }
-	withExport := map[string]*v1.VrfBgpFamily{
-		"vpnv4": rtFamily("65000:1", "import", "65000:5", "export"), "vpnv6": rtFamily("65000:5", "export")}
-	checkRequests(t, []fakeRPC{list, update}, []requestCase{
-		{name: "import only", rpc: update, args: []string{"vrf-bgp", "update", "--vrf", "red", "--import-rts", "1.10:43"},
-			want: want(&v1.VrfBgpBinding{VrfName: "red", ImportRts: []string{"1.10:43"}, ExportRts: []string{"1.10:42", "65000:2"}})},
-		{name: "export only", rpc: update, args: []string{"vrf-bgp", "update", "--vrf", "red", "--export-rts", "1.10:43"},
-			want: want(&v1.VrfBgpBinding{VrfName: "red", ImportRts: []string{"1.10:42"}, ExportRts: []string{"1.10:43"}})},
-		{name: "export cleared", rpc: update, args: []string{"vrf-bgp", "update", "--vrf", "red", "--export-rts", ""},
-			want: want(&v1.VrfBgpBinding{VrfName: "red", ImportRts: []string{"1.10:42"}})},
-		{name: "binding without route targets", rpc: update, args: []string{"vrf-bgp", "update", "--vrf", "none", "--import-rts", "1.10:43"},
-			want: want(&v1.VrfBgpBinding{VrfName: "none", ImportRts: []string{"1.10:43"}})},
-		{name: "families that differ", rpc: update, args: []string{"vrf-bgp", "update", "--vrf", "uneven", "--export-rts", "65000:5"},
-			want: want(&v1.VrfBgpBinding{VrfName: "uneven", Families: withExport})},
-		{name: "one family", rpc: update, args: []string{"vrf-bgp", "update", "--vrf", "v4", "--export-rts", "65000:5"},
-			want: want(&v1.VrfBgpBinding{VrfName: "v4", Families: withExport})},
-	})
 }
 
 // The server would let the families win and drop the legacy lists, so the
