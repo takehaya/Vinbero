@@ -277,8 +277,11 @@ func (e *EVPNExporter) checkBD(b vrfbgp.Binding, bdID uint16) (netip.Prefix, err
 // facet, needed for the L2 aux entry and the exporter's per-BD keying. A zero
 // bdID, or a binding without an RD or a default locator, is rejected. It is
 // idempotent: a re-enable whose advertisement-affecting fields are unchanged
-// leaves the SIDs and what is advertised in place, and only pushes again the
-// RT3 and the RT2s whose push failed; any real change installs the new SIDs,
+// keeps the SIDs and the RT3, pushes the RT3 again if its push failed, and
+// brings the RT2s in line with the MACs the bridge holds (refreshBDLocked):
+// it withdraws those of MACs no longer local, pushes again those whose push
+// failed, and fills or trims to a changed max_prefixes. Any real change
+// installs the new SIDs,
 // then replaces the prior enablement. enabled reports a (re-)enable: the
 // bridge's FDB must then be replayed through OnLocalMAC, as the RT2s went
 // with the prior enablement. An error, a SID that cannot be installed
@@ -395,7 +398,8 @@ func (e *EVPNExporter) pushRT3Locked(bdID uint16, st *bdState) {
 // refreshBDLocked brings an enabled bridge domain whose binding b did not
 // change what it advertises up to date: it takes b's RT2 cap (max_prefixes),
 // pushes the RT3 again if its push failed, withdraws the RT2 of a MAC that
-// left the bridge whose withdraw failed, withdraws the RT2s over a lowered
+// left the bridge (its withdraw failed, or it is no longer a local entry of
+// fdb_map), withdraws the RT2s over a lowered
 // cap, and pushes the RT2 of every MAC the bridge holds that is not
 // advertised yet while the cap leaves room. The caller holds e.mu.
 func (e *EVPNExporter) refreshBDLocked(bdID uint16, st *bdState, b vrfbgp.Binding) {
