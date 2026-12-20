@@ -585,8 +585,10 @@ func (a *Applier) placeVPNRoute(rk vpnRouteKey, path *vpnPath, vrfs []uint32) {
 		p := *path
 		if a.upsertVPNPath(rk.dest(v), rk.path, &p) {
 			placed = append(placed, v)
+			a.vpnGroups.unstick(rk.dest(v), rk)
+		} else if a.vpnGroups.isStuck(rk.dest(v), rk) {
+			placed = append(placed, v) // pushed out before; its removal is still to be retried
 		}
-		a.vpnGroups.unstick(rk.dest(v), rk)
 	}
 	a.vpnGroups.setPlaced(rk, placed)
 }
@@ -623,17 +625,19 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	}
 	written := a.reconcileVPNGroup(dk, d)
 	if evicted != nil {
-		a.evictVPNPath(dk, evicted.key, written)
+		// Only a path the group may still hold has a removal to retry.
+		a.evictVPNPath(dk, evicted.key, written || !evicted.path.stamped)
 	}
 	return true
 }
 
 // evictVPNPath drops the placement in dk's VRF of a path upsert pushed out of
-// dk. While the group could not be written without it, the record stays, as for
-// a withdrawn path, so that its withdraw retries the write. Callers hold vpnMu.
-func (a *Applier) evictVPNPath(dk vpnDestKey, pk vpnPathKey, written bool) {
+// dk. While the group may still hold the path (gone is false), the record stays,
+// as for a withdrawn path, so that its withdraw retries the write. Callers hold
+// vpnMu.
+func (a *Applier) evictVPNPath(dk vpnDestKey, pk vpnPathKey, gone bool) {
 	rk := vpnRouteKey{family: dk.family, prefix: dk.prefix, path: pk}
-	if !written {
+	if !gone {
 		a.vpnGroups.stick(dk, rk)
 		return
 	}

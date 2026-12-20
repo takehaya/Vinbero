@@ -80,8 +80,9 @@ type vpnReplayer struct {
 	// owed are the families requestAfterFree asked to replay whose replay has
 	// not succeeded yet. The applier recorded only that it refused routes of
 	// them, and forgot that when it asked, so a series that gives up does not
-	// drop them: they run again when the cool-down ends.
-	owed map[bgp.Family]struct{}
+	// drop them: they run again when the cool-down ends. The value is whether
+	// a replay taken since the family was asked for covers it.
+	owed map[bgp.Family]bool
 	// attempts counts the failed attempts of the current series, and series
 	// changes with every request, so the worker restarts its delay.
 	attempts int
@@ -113,7 +114,7 @@ func newVPNReplayer(replay func([]bgp.Family) error, tracked func() error, logge
 		now:        time.Now,
 		dirty:      make(map[bgp.Family]struct{}),
 		retry:      make(map[bgp.Family]struct{}),
-		owed:       make(map[bgp.Family]struct{}),
+		owed:       make(map[bgp.Family]bool),
 		wake:       make(chan struct{}, 1),
 	}
 }
@@ -162,6 +163,12 @@ func (r *vpnReplayer) requestTrackedLocked() {
 		return
 	}
 	if r.running {
+		if !r.gaveUpAt.IsZero() {
+			// The cool-down ended while the one attempt allowed within it
+			// runs: what follows is a new series with its own budget.
+			r.gaveUpAt = time.Time{}
+			r.attempts = 0
+		}
 		r.retryTracked = true
 		return
 	}
@@ -200,7 +207,7 @@ func (r *vpnReplayer) requestAfterFree(families []bgp.Family) {
 	if len(families) > 0 {
 		for _, fam := range families {
 			r.dirty[fam] = struct{}{}
-			r.owed[fam] = struct{}{}
+			r.owed[fam] = false
 		}
 		r.gaveUpAt = time.Time{}
 		r.startLocked()
@@ -305,7 +312,7 @@ func (r *vpnReplayer) replayed(families, again []bgp.Family) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, fam := range families {
-		if _, due := r.dirty[fam]; !due && !slices.Contains(again, fam) {
+		if r.owed[fam] && !slices.Contains(again, fam) {
 			delete(r.owed, fam)
 		}
 	}
@@ -443,6 +450,9 @@ func (r *vpnReplayer) takeDirtyLocked() ([]bgp.Family, bool) {
 	families := make([]bgp.Family, 0, len(r.dirty))
 	for fam := range r.dirty {
 		families = append(families, fam)
+		if _, owed := r.owed[fam]; owed {
+			r.owed[fam] = true
+		}
 		delete(r.retry, fam)
 	}
 	clear(r.dirty)

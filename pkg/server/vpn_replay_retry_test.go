@@ -988,3 +988,64 @@ func TestVPNReplayerCooldownEndsDuringAnOwedReplay(t *testing.T) {
 		})
 	}
 }
+
+// The one attempt allowed within the cool-down can outlast it. A failure
+// reported meanwhile then gets a series with a budget of its own, not the one
+// attempt's.
+func TestVPNReplayerCooldownEndsDuringItsOneAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const first = vpnReplayMaxRetries + 1 // passes of the series that gives up
+		var r *vpnReplayer
+		var calls atomic.Int32
+		tracked := func() error {
+			n := calls.Add(1)
+			if n == first+1 {
+				r.requestTrackedAfterFailure() // a live write fails
+				time.Sleep(2 * time.Second)    // past the end of the cool-down
+				return nil
+			}
+			return &apply.TrackedWriteError{VPN: 1}
+		}
+		r = newVPNReplayer(func([]bgp.Family) error { return nil }, tracked, nil)
+		defer r.stop()
+		r.requestTrackedAfterFailure()
+		time.Sleep(61 * time.Second)
+		synctest.Wait()
+		r.mu.Lock()
+		end := r.gaveUpAt.Add(r.cooldown)
+		r.mu.Unlock()
+		time.Sleep(time.Until(end) - time.Second)
+		r.requestAfterFree(nil)
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if n, want := calls.Load(), int32(first+1+vpnReplayMaxRetries); n < want {
+			t.Errorf("tracked passes = %d, want at least %d: the failure gets a series", n, want)
+		}
+	})
+}
+
+// A replay asked for by a binding change while an owed one runs is not owed:
+// the owed one succeeding settles it, and the other is dropped when its series
+// gives up.
+func TestVPNReplayerRequestDuringAnOwedReplayIsNotOwed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r *vpnReplayer
+		var calls atomic.Int32
+		families := []bgp.Family{bgp.FamilyVPNv4}
+		replay := func([]bgp.Family) error {
+			if calls.Add(1) == 1 {
+				r.request(families)
+				return nil
+			}
+			return errors.New("list failed")
+		}
+		r = newVPNReplayer(replay, func() error { return nil }, nil)
+		defer r.stop()
+		r.requestAfterFree(families)
+		time.Sleep(3 * r.cooldown)
+		synctest.Wait()
+		if n := calls.Load(); n != vpnReplayMaxRetries+2 {
+			t.Errorf("replays = %d, want the owed one and one series", n)
+		}
+	})
+}

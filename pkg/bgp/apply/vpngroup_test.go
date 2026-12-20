@@ -295,6 +295,17 @@ func TestVPNGroup_FailedTriggerWriteThenRevertRewritesGroup(t *testing.T) {
 	}
 }
 
+// countTrackedOnly counts the capacity retries asked for, each of which must be
+// for the tracked pass alone.
+func countTrackedOnly(t *testing.T, asked *int) func([]bgp.Family) {
+	return func(replay []bgp.Family) {
+		*asked++
+		if len(replay) != 0 {
+			t.Errorf("asked for a replay of %v, want the tracked pass alone", replay)
+		}
+	}
+}
+
 // A prefix whose group write failed (ecmp_group_map full) waits for room.
 // Removing another prefix's group frees that room, so the applier asks for
 // the tracked pass at once, and the pass writes the waiting prefix. A removal
@@ -303,7 +314,7 @@ func TestVPNGroup_FreedGroupAsksForTheWaitingWrite(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	asked := 0
-	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
 
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
@@ -440,7 +451,7 @@ func TestVPNGroup_FreedTriggerAsksForTheWaitingWrite(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	asked := 0
-	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	fh.createErr = errors.New("headend map full")
 	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
@@ -459,7 +470,7 @@ func TestVPNGroup_RetiringAnUnwrittenPrefixAsksForNothing(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	asked := 0
-	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
 	fh.putEcmpErr = errors.New("ecmp_group_map full")
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
@@ -518,7 +529,7 @@ func TestVPNGroup_FreedGroupAloneAsksForTheWaitingWrite(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	asked := 0
-	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
 	fh.createErr = errors.New("headend map full")
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	fh.createErr = nil
@@ -675,6 +686,9 @@ func TestVPNGroup_PolicyIDIsHeldUntilTheTriggerIsWrittenWithoutIt(t *testing.T) 
 	if got := a.srPolicy.idOf(100, endpoint); got != 0 {
 		t.Errorf("policy id %d is still held after the trigger was written without it", got)
 	}
+	if got := fh.v4created[prefix].PolicyId; got != 0 {
+		t.Errorf("trigger still names policy id %d", got)
+	}
 }
 
 // Policies the data plane cannot name are not held: a path that keeps changing
@@ -722,6 +736,8 @@ func TestVPNGroup_WithdrawOfAnEvictedPathRetriesTheWrite(t *testing.T) {
 	a.Apply(vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false))
 	fh.putEcmpErr = errors.New("map busy")
 	a.Apply(vpnEvent(prefix, "65000:900", "fd00:1:1:0::", "fd00::900", false))
+	// Advertised again, it still comes last and is refused.
+	a.Apply(vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false))
 	fh.putEcmpErr = nil
 	a.Apply(vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", true))
 	if sids := groupSIDs(t, fh, fh.v4created[prefix].GroupId); slices.Contains(sids, "fd00:1:1:f00::") {
@@ -729,5 +745,65 @@ func TestVPNGroup_WithdrawOfAnEvictedPathRetriesTheWrite(t *testing.T) {
 	}
 	if len(a.vpnGroups.stuck) != 0 || len(a.vpnGroups.placed) != maxPathsPerDest {
 		t.Errorf("%d stuck and %d placed records, want 0 and %d", len(a.vpnGroups.stuck), len(a.vpnGroups.placed), maxPathsPerDest)
+	}
+}
+
+// Paths pushed out of a prefix that was never written leave no record: there
+// is nothing of them in the data plane to remove.
+func TestVPNGroup_EvictionsOfAnUnwrittenPrefixLeaveNoRecord(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	for i := range 4 * maxPathsPerDest { // each comes before the ones already there
+		a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", i), fmt.Sprintf("fd00:1:1:%x::", 0xfff-i), fmt.Sprintf("fd00::%x", i+1), false))
+	}
+	if len(a.vpnGroups.placed) != maxPathsPerDest || len(a.vpnGroups.stuck) != 0 {
+		t.Errorf("%d placed and %d stuck records, want %d and 0", len(a.vpnGroups.placed), len(a.vpnGroups.stuck), maxPathsPerDest)
+	}
+}
+
+// A path that was a member until paths before it took its place is not in the
+// group as last written, so its policy is not held when it leaves.
+func TestVPNGroup_PolicyOfAFormerMemberIsNotHeld(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	steered := vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false)
+	steered.VPN.Color = 100
+	a.Apply(steered)
+	for i := range bpf.EcmpMaxPaths {
+		a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", i), fmt.Sprintf("fd00:1:1:1%02x::", i), fmt.Sprintf("fd00::%x", i+1), false))
+	}
+	fh.putEcmpErr = errors.New("map busy")
+	a.Apply(vpnEvent(prefix, "65000:900", "fd00:1:1:0::", "fd00::900", false))
+	a.Apply(vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", true))
+	if id := a.srPolicy.idOf(100, netip.MustParseAddr("fd00::800")); id != 0 {
+		t.Errorf("policy id %d is held although the group does not name it", id)
+	}
+}
+
+// A replace of the group that failed may have written some of its members, so
+// the policy of a path that only that replace had is held when the path leaves.
+func TestVPNGroup_PolicyOfAFailedReplaceIsHeld(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.putEcmpErr = errors.New("ecmp_path_map full")
+	steered := vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false)
+	steered.VPN.Color = 100
+	a.Apply(steered)
+	a.Apply(vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", true))
+	endpoint := netip.MustParseAddr("fd00::800")
+	if a.srPolicy.idOf(100, endpoint) == 0 {
+		t.Error("the policy was released although the failed replace may have written its id")
+	}
+	fh.putEcmpErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if id := a.srPolicy.idOf(100, endpoint); id != 0 {
+		t.Errorf("policy id %d is still held after the group was written without it", id)
 	}
 }

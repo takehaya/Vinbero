@@ -75,8 +75,9 @@ type vpnPath struct {
 	// nh is the advertising PE's BGP next hop, the destination the
 	// liveness prober terminates this path's probe at.
 	nh string
-	// stamped records that a reconcile had this path among the members, so
-	// the group, if written, may name the policy of steer.
+	// stamped records that the group may hold this path, and so name the
+	// policy of steer: it is a member of the group as last written, or of a
+	// replace that failed and may have written some of its members.
 	stamped bool
 }
 
@@ -221,6 +222,12 @@ func (t *vpnGroupTable) setPlaced(rk vpnRouteKey, vrfs []uint32) {
 		return
 	}
 	t.placed[rk] = slices.Sorted(slices.Values(vrfs))
+}
+
+// isStuck reports whether rk stays placed in dk only to retry its removal.
+func (t *vpnGroupTable) isStuck(dk vpnDestKey, rk vpnRouteKey) bool {
+	_, ok := t.stuck[dk][rk]
+	return ok
 }
 
 // stick records that rk stays placed in dk only to retry its removal.
@@ -459,6 +466,17 @@ func (t *vpnGroupTable) remove(dk vpnDestKey, pk vpnPathKey) (*vpnDest, *vpnPath
 	return d, old
 }
 
+// stampOnly records that the group and the trigger are written with ms and no
+// other path.
+func (d *vpnDest) stampOnly(ms []*vpnPath) {
+	for _, p := range d.paths {
+		p.stamped = false
+	}
+	for _, m := range ms {
+		m.stamped = true
+	}
+}
+
 func (d *vpnDest) members() []*vpnPath {
 	return selectVPNMembers(d.paths)
 }
@@ -480,11 +498,6 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	ms := d.members()
 	if len(ms) == 0 {
 		return a.retireVPNGroup(dk, d)
-	}
-	// Before the check for an unchanged set: a path advertised again without a
-	// change is a member of the group as it stands.
-	for _, m := range ms {
-		m.stamped = true
 	}
 	// One source for the whole write, so the fingerprint records the
 	// source the entries actually carry.
@@ -514,6 +527,8 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// write or an SR Policy change it could not follow unregisters it, and
 	// only a rewrite registers it again.
 	if slices.Equal(fingerprint, d.installed) && d.probed {
+		// The members may be new records of paths advertised again unchanged.
+		d.stampOnly(ms)
 		a.releaseHeldPolicies(d)
 		return true
 	}
@@ -544,6 +559,11 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// fingerprint again, so a later reconcile back to the old member set
 	// rewrites the group instead of taking it for unchanged.
 	d.installed = nil
+	if d.groupWritten {
+		for _, m := range ms {
+			m.stamped = true // a failed replace may leave it written
+		}
+	}
 	if err := a.vpnGroups.ecmp.PutEcmpGroup(d.groupID, paths, owner); err != nil {
 		a.logger.Error("install ECMP group",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID), zap.Error(err))
@@ -569,6 +589,9 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	a.prober.Register(d.groupID, a.probeTargets(paths, dsts))
 	d.probed = true
 	d.groupWritten = true
+	for _, m := range ms {
+		m.stamped = true
+	}
 	d.src, d.hasSrc = src, true
 
 	// The trigger mirrors the first member so the fallback forwards the same
@@ -592,6 +615,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	d.installed = fingerprint
 	d.writeFailed = false
 	d.triggerWritten = true
+	d.stampOnly(ms)
 	a.releaseHeldPolicies(d)
 	a.vpnGroups.settled(dk)
 	a.dropRetainedTriggerLocked(dk)
@@ -716,15 +740,14 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 
 // holdPolicy takes over the reference p, a path that left d, had on the policy
 // it steered onto, until the data plane names that policy no more. It releases
-// the reference at once when the data plane cannot name the policy: p never was
-// a member, or no write of the group succeeded (PutEcmpGroup takes a
-// failed first write back). Callers hold vpnMu and reconcile d next.
+// the reference at once when the data plane cannot name the policy. Callers hold
+// vpnMu and reconcile d next.
 func (a *Applier) holdPolicy(d *vpnDest, p *vpnPath) {
 	if p.steer == nil {
 		return
 	}
 	k := *p.steer
-	if _, held := d.heldPolicies[k]; held || !p.stamped || !d.groupWritten {
+	if _, held := d.heldPolicies[k]; held || !p.stamped {
 		a.srPolicy.unref(k.color, k.endpoint) // one held reference is enough
 		return
 	}

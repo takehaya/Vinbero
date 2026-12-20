@@ -418,7 +418,7 @@ func TestGracefulRestart_SweepAsksForTheWaitingWrite(t *testing.T) {
 	fh := earlierRun()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
 	asked := 0
-	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
 	// Delivered again, so the sweep removes no trigger: only the groups
 	// it removes make the room.
 	a.Apply(vpnRoute("10.9.0.0/24", "fd00:2:2:b::"))
@@ -491,7 +491,7 @@ func TestGracefulRestart_RemovingAnEarlierTriggerAsksForTheWaitingWrite(t *testi
 	fh := earlierRun()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
 	asked := 0
-	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
 	fh.putEcmpErr = errors.New("ecmp_group_map full")
 	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
 	a.Apply(vpnRoute("10.7.0.0/24", "fd00:2:2:a::"))
