@@ -265,7 +265,7 @@ func checkTailCalls(flow *pluginFlow, allowed []string) (foreign, targets []stri
 				targets = append(targets, name)
 			}
 		}
-		if target.maps == 0 || target.flags != 0 {
+		if target.maps == 0 || target.stack != noStack || target.unknown() {
 			foreign = append(foreign, "(dynamic)")
 		}
 	})
@@ -493,7 +493,7 @@ func (c *roCheck) checkStore(idx int, in asm.Instruction, st *flowState, entryBo
 	if c.addROMaps(roViolation{insIdx: idx}, target) || !entryBody {
 		return
 	}
-	if target == (origin{}) || target.is(originUnknown) {
+	if target == (origin{}) || target.unknown() {
 		c.violations = append(c.violations, roViolation{insIdx: idx, fatal: true})
 	}
 }
@@ -519,7 +519,7 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 		if c.addROMaps(at, target) || !entryBody || !listed {
 			continue
 		}
-		if target.is(originUnknown) || at.changesMap && target.maps == 0 {
+		if target.unknown() || at.changesMap && target.maps == 0 {
 			at.fatal = true
 			c.violations = append(c.violations, at)
 		}

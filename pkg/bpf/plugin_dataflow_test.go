@@ -242,6 +242,77 @@ func TestPluginFlow_StackSpill(t *testing.T) {
 	), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
 }
 
+// storeThrough is a function that loads a pointer from the struct it is given
+// and stores through it.
+func storeThrough(name string, off int16) asm.Instructions {
+	return asm.Instructions{
+		asm.LoadMem(asm.R2, asm.R1, off, asm.DWord).WithSymbol(name),
+		asm.StoreImm(asm.R2, 0, 1, asm.Byte),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Return(),
+	}
+}
+
+// stackStruct puts the tail-call context, the plugin's own map value and a
+// packet pointer into a struct on the stack and passes it to a function.
+func stackStruct(callee string) asm.Instructions {
+	return concat(
+		asm.Instructions{asm.LoadMem(asm.R9, asm.R1, 0, asm.Word)},
+		lookupInto(asm.R6, "tailcall_ctx_map", "out"),
+		lookupInto(asm.R7, "plugin_counter_map", "out"),
+		asm.Instructions{
+			asm.StoreMem(asm.RFP, -40, asm.R6, asm.DWord),
+			asm.StoreMem(asm.RFP, -32, asm.R7, asm.DWord),
+			asm.StoreMem(asm.RFP, -24, asm.R9, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.RFP),
+			asm.Add.Imm(asm.R1, -40),
+			callToSymbol(callee),
+		})
+}
+
+// Each field of a struct on the stack is followed on its own, also in a
+// function the struct is passed to, so a plugin can keep the context, its own
+// state and the packet in one struct.
+func TestPluginFlow_StructOnStack(t *testing.T) {
+	wantRefused(t, plugin(stackStruct("put"), storeThrough("put", 0)), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+	wantAccepted(t, plugin(stackStruct("put"), storeThrough("put", 8)))
+	wantAccepted(t, plugin(stackStruct("put"), storeThrough("put", 16)))
+
+	// Through a pointer that is one of two fields, it is either of them.
+	either := concat(stackStruct("put"))
+	either = append(either[:len(either)-1],
+		asm.JEq.Imm(asm.R9, 0, "same"),
+		asm.Add.Imm(asm.R1, 8),
+		callToSymbol("put").WithSymbol("same"),
+	)
+	wantRefused(t, plugin(either, storeThrough("put", 0)), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+	wantAccepted(t, plugin(either, storeThrough("put", 8)))
+
+	// At an offset the analysis does not know, it is any of them.
+	variable := concat(stackStruct("put"))
+	variable = append(variable[:len(variable)-1], asm.Add.Reg(asm.R1, asm.R9), callToSymbol("put"))
+	wantRefused(t, plugin(variable, storeThrough("put", 8)), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
+// A second caller whose argument is not known must not hide what the first
+// one passes.
+func TestPluginFlow_UnknownCallerKeepsKnownOne(t *testing.T) {
+	entry := concat(stackStruct("put"), asm.Instructions{
+		asm.Mov.Imm(asm.R1, 1),
+		loadFuncPtr(asm.R2, "each"),
+		asm.Mov.Imm(asm.R3, 0),
+		asm.Mov.Imm(asm.R4, 0),
+		asm.FnLoop.Call(),
+	})
+	callback := asm.Instructions{
+		asm.Mov.Reg(asm.R1, asm.R2).WithSymbol("each"),
+		callToSymbol("put"),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Return(),
+	}
+	wantRefused(t, plugin(entry, callback, storeThrough("put", 0)), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
 // A pointer that a function returns is followed into the caller and from
 // there into another function.
 func TestPluginFlow_ReturnedPointer(t *testing.T) {
@@ -336,6 +407,12 @@ func TestPluginFlow_UnfollowableControlFlow(t *testing.T) {
 			asm.Return(),
 		},
 	), nil, "two functions")
+
+	var blocks asm.Instructions
+	for range maxFlowBlocks + 1 {
+		blocks = append(blocks, asm.JEq.Imm(asm.R1, 1, "out"))
+	}
+	wantRefused(t, plugin(blocks), nil, "basic blocks")
 
 	var maps asm.Instructions
 	for i := range maxFlowMaps + 1 {
