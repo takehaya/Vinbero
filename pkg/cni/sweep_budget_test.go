@@ -129,6 +129,9 @@ func TestSweepEndsAHungIPAMDel(t *testing.T) {
 	if hung.Load() != 1 {
 		t.Errorf("%d IPAM DELs hung, want the one that used up the time", hung.Load())
 	}
+	if hasMarker(dir) {
+		t.Error("a hung IPAM DEL was recorded as a vinberod outage")
+	}
 
 	// Nor does an RPC that the sweep's end cuts off say anything about
 	// vinberod.
