@@ -1284,6 +1284,8 @@ exporter が使う SID は、次をすべて満たすものです。
 - `decap_vrf` が binding の VRF である
 - argument を持たない (`argument_len` が 0)。argument 付きの SID は、headend が
   argument を埋めてから使う形なので、そのまま service SID にはしません
+- global scope の IPv6 unicast address である。locator から link-local、loopback、
+  multicast の SID ができても、peer はそこへ送れず、経路の encoder が拒否するので使いません
 - data plane への install が済んでいる。再起動の直後で plugin がまだ宣言し直して
   いない SID ([local SID と daemon 再起動](#local-sid-と-daemon-再起動)) は使いません
 - SID の dispatch 先の endpoint slot に、plugin の XDP program が入っている

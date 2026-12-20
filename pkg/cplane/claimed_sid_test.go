@@ -88,6 +88,55 @@ func TestDecapSID(t *testing.T) {
 	}
 }
 
+// A SID that no peer can send to is never the answer: the route encoder
+// refuses it on every attempt, so the exporter would fail and retry instead
+// of waiting for the plugin's SID to change. It does not make a usable SID
+// of the same VRF ambiguous either.
+func TestDecapSIDRefusesASIDNoPeerCanUse(t *testing.T) {
+	owner := bpf.OwnerTag("plugin:demo")
+	for _, base := range []string{"fe80:1:1::", "ff0e:1:1::", "::"} {
+		t.Run(base, func(t *testing.T) {
+			sids, grants := newFakeSIDOps(), newFakeGrantOps()
+			sids.grants = grants
+			set := NewLocalSIDSet(&fakeAllocator{base: base}, sids, grants, byIfindex(decapResolver))
+			out, _, err := set.Apply(owner, []LocalSID{{Name: "a", Locator: "main", Slot: 32, DecapVRF: "tenant-a"}}, unlimited)
+			if err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if sid, _, ok := set.DecapSID(owner, "tenant-a"); ok {
+				t.Fatalf("DecapSID answered %s, allocated as %s", sid, out[0].SID)
+			}
+		})
+	}
+
+	sids, grants := newFakeSIDOps(), newFakeGrantOps()
+	sids.grants = grants
+	alloc := &fakeAllocator{base: "fe80:1:1::"}
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(decapResolver))
+	if _, _, err := set.Apply(owner, []LocalSID{{Name: "a", Locator: "main", Slot: 32, DecapVRF: "tenant-a"}}, unlimited); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	alloc.mu.Lock()
+	alloc.base = ""
+	alloc.mu.Unlock()
+	out, _, err := set.Apply(owner, []LocalSID{
+		{Name: "a", Locator: "main", Slot: 32, DecapVRF: "tenant-a"},
+		{Name: "b", Locator: "main", Slot: 33, DecapVRF: "tenant-a"},
+	}, unlimited)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	var want netip.Addr
+	for _, got := range out {
+		if got.Name == "b" {
+			want = got.SID
+		}
+	}
+	if sid, _, ok := set.DecapSID(owner, "tenant-a"); !ok || sid != want {
+		t.Fatalf("DecapSID = %s, %v; want the usable SID %s", sid, ok, want)
+	}
+}
+
 // A SID that takes an argument is not a complete address, so it never
 // answers; the structure of one that does answer is the one it was installed
 // with.
