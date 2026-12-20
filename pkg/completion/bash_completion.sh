@@ -317,7 +317,9 @@ __{{prog}}_bash_autocomplete() {
         fi
         __vinbero_completion_word=$((${#__vinbero_completion_words[@]} - 1))
         __vinbero_completion_cur=${__vinbero_completion_words[__vinbero_completion_word]}
-        __vinbero_completion_words=("${__vinbero_completion_words[@]:0:__vinbero_completion_word}")
+        # bash 3.2 joins the words of a slice of an array where IFS holds no
+        # space, and IFS may be read-only.
+        unset -v "__vinbero_completion_words[$__vinbero_completion_word]"
         # it is a blank when the cursor is between two
         __vinbero_completion_cur=${__vinbero_completion_cur#"${__vinbero_completion_cur%%[!$' \t\n']*}"}
         # The rest of a line from a word that starts with "#" is a comment.
