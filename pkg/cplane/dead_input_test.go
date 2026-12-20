@@ -248,6 +248,9 @@ func TestLateDropStopsAtTheFlushOfAChangedRegistration(t *testing.T) {
 	if err := m.Register(context.Background(), reg); err != nil {
 		t.Fatal(err)
 	}
+	if b.ops.hasStrictInputFault() {
+		t.Fatal("setup: b left work undone, so the registration flushed for that")
+	}
 	c := current(m)
 	waitDelivered(t, m, c.name)
 	if !installed(ops, "10.1.0.0/24") || installed(ops, "10.1.9.0/24") {
