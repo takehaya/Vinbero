@@ -51,8 +51,8 @@ func TestConfigurePodL2RefusesARoutedSubnet(t *testing.T) {
 	if err := pod.RouteAdd(&netlink.Route{Dst: mustCIDR("10.202.0.0/16"), Type: unix.RTN_BLACKHOLE}); err != nil {
 		t.Fatal(err)
 	}
-	if err := add("net5", "10.202.1.5/16"); err == nil {
-		t.Error("network behind a blackhole with metric 0 accepted")
+	if err := add("net5", "10.202.1.5/16"); err == nil || !strings.Contains(err.Error(), "metric 0 that drops 10.202.0.0/16") {
+		t.Errorf("network behind a blackhole with metric 0 = %v", err)
 	}
 	// Another subnet, one inside the first included, is fine.
 	if err := add("net3", "10.200.7.5/24"); err != nil {
