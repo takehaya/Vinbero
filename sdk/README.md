@@ -27,11 +27,15 @@ See [plugin-sdk.md](../docs/design/ja/plugin-sdk.md#headend-map-の-key) for a l
 
 ## Slot ranges
 
-| Map              | Builtin | Reserved | Plugin     |
-|------------------|---------|----------|------------|
-| `sid_endpoint_progs` | 0-21   | 22-31    | **32-63**  |
-| `headend_v4_progs`   | 0-7    | 8-15     | **16-31**  |
-| `headend_v6_progs`   | 0-7    | 8-15     | **16-31**  |
+Indices below the plugin range hold the built-in behaviors (at the index of
+their enum value) and room for more; plugins cannot be registered there.
+
+| Map                  | `--type`     | Built-in and reserved | Plugin    |
+|----------------------|--------------|-----------------------|-----------|
+| `sid_endpoint_progs` | `endpoint`   | 0-31                  | **32-63** |
+| `headend_v4_progs`   | `headend_v4` | 0-15                  | **16-31** |
+| `headend_v6_progs`   | `headend_v6` | 0-15                  | **16-31** |
+| `headend_l2_progs`   | `headend_l2` | 0-15                  | **16-31** |
 
 ## Return contract
 

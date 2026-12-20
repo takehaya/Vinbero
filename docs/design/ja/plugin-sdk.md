@@ -6,13 +6,14 @@ Vinberoのtail callベースのプラガブルアーキテクチャを利用し�
 
 ## アーキテクチャと PROG_ARRAY スロット
 
-Vinbero は XDP メインから各処理ステージの PROG_ARRAY へ `bpf_tail_call` でディスパッチします。プラグインは組み込みと予約を避けた範囲の空きスロットに登録します。
+Vinbero は XDP メインから各処理ステージの PROG_ARRAY へ `bpf_tail_call` でディスパッチします。プラグインはプラグイン用の範囲の空きスロットに登録します。それより下の index は組み込みの behavior (enum の値と同じ index) とその予約で、登録できません。
 
-| PROG_ARRAY | ディスパッチ元 | 組み込み | RFC予約 | プラグイン |
+| PROG_ARRAY | `--type` | ディスパッチ元 | 組み込みと予約 | プラグイン |
 |---|---|---|---|---|
-| `sid_endpoint_progs` | localsid + nosrh | 0-21 | 22-31 | **32-63** |
-| `headend_v4_progs`   | headend IPv4    | 0-7  | 8-15  | **16-31** |
-| `headend_v6_progs`   | headend IPv6    | 0-7  | 8-15  | **16-31** |
+| `sid_endpoint_progs` | `endpoint`   | localsid + nosrh | 0-31 | **32-63** |
+| `headend_v4_progs`   | `headend_v4` | headend IPv4     | 0-15 | **16-31** |
+| `headend_v6_progs`   | `headend_v6` | headend IPv6     | 0-15 | **16-31** |
+| `headend_l2_progs`   | `headend_l2` | headend L2       | 0-15 | **16-31** |
 
 ## SDK ヘッダ
 
@@ -119,9 +120,9 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 - `bpf_redirect`、`bpf_redirect_map`、`bpf_redirect_neigh`、`bpf_redirect_peer`、`bpf_xdp_output`
 - `bpf_xdp_adjust_meta`。同じ port の tc ingress の program は、XDP の metadata に書かれた出口の device と next hop へパケットを送ります ([forwarding_model.md](forwarding_model.md#decap-後の転送))。plugin が metadata を書けると、grant の無い VRF の interface にも送れてしまいます。plugin から tc の program へ値を渡す用途にも使えません
 
-プログラムは `SEC("xdp")` でなければなりません。`SEC("tc")` などのほかの型と、`SEC("xdp/devmap")`、`SEC("xdp/cpumap")`、`SEC("xdp.frags")` は拒否します。ELF が宣言するマップの型も、XDP の program が使えるもの (`HASH`、`ARRAY`、`LPM_TRIE`、`RINGBUF` などと、それらの per-CPU 版や LRU 版、map-in-map) に限ります。`STRUCT_OPS`、`SK_STORAGE`、`CGROUP_ARRAY` などは、使っていなくても拒否します。map-in-map の内側のマップも同じです。
+プログラムは `SEC("xdp")` でなければなりません。型を示さない section 名 (`SEC("plugin")` など) の program は、XDP として検査し load します。`SEC("tc")` などのほかの型と、`SEC("xdp/devmap")`、`SEC("xdp/cpumap")`、`SEC("xdp.frags")` は拒否します。ELF が宣言するマップの型も、XDP の program が使えるもの (`HASH`、`ARRAY`、`LPM_TRIE`、`RINGBUF` などと、それらの per-CPU 版や LRU 版、map-in-map) に限ります。`STRUCT_OPS`、`SK_STORAGE`、`CGROUP_ARRAY` などは、使っていなくても拒否します。map-in-map の内側のマップも同じです。
 
-`tailcall_epilogue` を通らない return の検査は簡易なものです。exit 命令の手前 64 命令以内に `tailcall_epilogue` か `bpf_tail_call` の呼び出しがあるかどうかだけを、命令の並び順で見ます。別の経路の呼び出しの近くにある素の return や、`bpf_tail_call` が失敗した後の素の return は通ってしまい、その経路のパケットは統計に数えられません。確実に数えるには `VINBERO_PLUGIN` を使ってください。
+`tailcall_epilogue` を通らない return の検査は簡易なものです。entry の関数の exit 命令の手前 64 命令以内に `tailcall_epilogue` か `bpf_tail_call` の呼び出しがあるかどうかだけを、命令の並び順で見ます。別の経路の呼び出しの近くにある素の return や、`bpf_tail_call` が失敗した後の素の return は通ってしまい、その経路のパケットは統計に数えられません。逆に、`tailcall_epilogue` を呼ぶ `__noinline` の関数を通して return する entry (`return finish(ctx, action);`) は、どの経路も epilogue を通るとしても拒否します。検査は entry の関数の中の呼び出ししか見ないためです。そのような関数は `__always_inline` にするか、entry で `return tailcall_epilogue(ctx, finish(ctx, action));` と書いてください。確実に数えるには `VINBERO_PLUGIN` を使ってください。
 
 CLI で事前チェック可能:
 
@@ -162,7 +163,7 @@ ELF が共有マップ (RO と RW の両方) に `.values` などで中身を宣
 
 プラグイン独自の map-in-map (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) の `.values` に共有マップを入れた ELF も、同じく拒否します。静的検査は内側のマップへの書き込みを外側のマップへの書き込みとみなすので、共有マップへの書き込みを見落とすためです。プラグイン独自のマップは入れられます。
 
-1 つの ELF に複数の program を入れて、別々の slot に名前で登録できます。kernel に load するのは `--program` で指定した 1 本だけで、検査もその program に対して行います。プラグイン独自の PROG_ARRAY に、指定した program 以外の program を `.values` で入れた ELF は、その program を load しないので拒否します。
+1 つの ELF に複数の program を入れて、別々の slot に名前で登録できます。kernel に load するのは `--program` で指定した 1 本だけで、検査もその program に対して行います。program どうしが同じ `__noinline` の関数を使い、引数で tail call 先の PROG_ARRAY を選ぶ場合、引数が定数なら、検査は program ごとに選ばれる側だけを見ます。パケットなど実行時に決まる値で選ぶと、どちらの PROG_ARRAY にも tail call し得るものとして、どの種類の slot でも拒否します。プラグイン独自の PROG_ARRAY に、指定した program 以外の program を `.values` で入れた ELF は、その program を load しないので拒否します。
 
 以前の版で登録し、記録が残っているプラグインも、起動時に同じ検査を受けます。拒否されたプラグインの slot は空のままになり、その理由が warn のログに出ます。
 
