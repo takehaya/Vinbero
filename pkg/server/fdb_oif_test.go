@@ -47,8 +47,10 @@ func TestFdbCreateRefusesMissingOif(t *testing.T) {
 	}
 }
 
-// The real lookup: ifindex 1 is the loopback device, and one past the
-// largest ifindex of this host names no interface.
+// The real lookup: ifindex 1 is the loopback device, and the largest
+// ifindex this host does not use names no interface. The kernel hands out
+// ifindexes upward from the last one it gave, so an interface created while
+// the test runs does not take that one.
 func TestInterfaceExists(t *testing.T) {
 	if err := interfaceExists(1); err != nil {
 		t.Errorf("ifindex 1: %v", err)
@@ -57,14 +59,14 @@ func TestInterfaceExists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unused := 0
+	used := make(map[int]bool, len(links))
 	for _, l := range links {
-		unused = max(unused, l.Index)
+		used[l.Index] = true
 	}
-	if unused == math.MaxInt32 {
-		t.Skip("this host uses the largest ifindex")
+	unused := math.MaxInt32
+	for used[unused] {
+		unused--
 	}
-	unused++
 	if err := interfaceExists(uint32(unused)); !errors.Is(err, errLinkNotFound) {
 		t.Errorf("ifindex %d: %v, want errLinkNotFound", unused, err)
 	}
