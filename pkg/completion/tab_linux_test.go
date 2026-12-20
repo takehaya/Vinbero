@@ -103,6 +103,8 @@ func TestRealTabCompletes(t *testing.T) {
 				p + " sid delete --trigger-prefix fc00::1/128"},
 			{"cursor before a flag", "", p + " sid delete --v fc00::1/128 --trigger-prefix" + left(29) + "\t",
 				p + " sid delete --vrf fc00::1/128 --trigger-prefix"},
+			// The words after the cursor must not reach the program.
+			{"cursor before --help", "", p + " sid de --help" + left(7) + "\t", p + " sid delete --help"},
 			{"array", "list=(--server x)", p + ` "${list[@]}" sid de` + "\t", p + ` "${list[@]}" sid delete`},
 			{"value with colons", "", p + " --server=http://[::1]:80 sid de\t", p + " --server=http://[::1]:80 sid delete"},
 			{"quoted value with a colon", "", p + ` --server "a b":c sid de` + "\t", p + ` --server "a b":c sid delete`},
@@ -158,7 +160,7 @@ func TestRealZshTabCompletes(t *testing.T) {
 			continue
 		}
 		for _, tc := range []struct{ name, setup, keys, want string }{
-			{"cursor in a flag", "setopt complete_in_word", p + " sid delete --tr-prefix x -" + left(11) + "\t", p + " sid delete --trigger-prefix x -"},
+			{"cursor in a flag", "setopt complete_in_word", p + " sid delete --tr-prefix x --help" + left(16) + "\t", p + " sid delete --trigger-prefix x --help"},
 			{"braces with ignore_braces", `setopt ignore_braces; mkdir 'a{b,c}' && ln -s "$HOME/bin/` + p + `" 'a{b,c}/'`,
 				"./a{b,c}/" + p + " sid de\t", "./a{b,c}/" + p + " sid delete"},
 			{"variable split into words", "setopt sh_word_split; list='--server x sid'", p + " $list de\t", p + " $list delete"},

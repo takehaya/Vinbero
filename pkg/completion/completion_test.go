@@ -135,8 +135,9 @@ func pressTab(t *testing.T, sh testShell, line ...string) []string {
 
 // tabEnvironment returns a home directory for a shell, its environment and
 // the file the test program writes when it runs its command. The program is on
-// PATH as testProg. Variables of the test's own environment that the scripts
-// or the test program read are left out.
+// PATH as testProg. Of the test's own environment only what the test binary
+// needs is passed on: any other variable, such as SHELLOPTS or FIGNORE, could
+// change what the shells complete.
 func tabEnvironment(t *testing.T) (dir string, env []string, ranFile string) {
 	t.Helper()
 	self, err := os.Executable()
@@ -152,15 +153,10 @@ func tabEnvironment(t *testing.T) (dir string, env []string, ranFile string) {
 		t.Fatal(err)
 	}
 	ranFile = filepath.Join(dir, "ran")
-	for _, kv := range os.Environ() {
-		name, _, _ := strings.Cut(kv, "=")
-		switch {
-		case name == "0", name == "BASH_ENV", name == "ENV", name == "ZDOTDIR", name == "SHELL",
-			name == "INPUTRC", name == "EDITOR", name == "VISUAL", // set the editing mode
-			strings.HasPrefix(name, "COMPLETION_TEST_"), strings.HasPrefix(name, "VINBERO_"):
-			continue
+	for _, name := range []string{"TMPDIR", "GOCOVERDIR", "LANG", "LC_ALL", "LC_CTYPE"} {
+		if value, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+value)
 		}
-		env = append(env, kv)
 	}
 	env = append(env,
 		"HOME="+dir,
