@@ -1275,6 +1275,11 @@ func (k *EncapNeighKeeper) runEvents(retry bool) error {
 // says dsts are the whole set, so unused next hops may be given back.
 func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace, whole bool, relink map[uint32]struct{}) error {
 	k.watchResolving(dsts)
+	if slices.ContainsFunc(dsts, func(d netip.Addr) bool { _, known := k.dests[d]; return !known }) {
+		// A new destination may have used any next hop until a route moved
+		// it away before this lookup: the waits start again.
+		clear(k.idleSince)
+	}
 	res, rerr := k.res.resolve(dsts)
 	if res.undecoded != nil {
 		k.warnOnce("undecoded", "the netlink library cannot decode a route of the main table; "+
@@ -1498,6 +1503,10 @@ func (k *EncapNeighKeeper) releaseUnusedLocked(wanted map[string]NeighTarget, re
 	var errs []error
 	for _, t := range idle {
 		if !k.usersKnownLocked() {
+			// Held back (a BUM rebuild in progress, a rescue): the retry
+			// takes the releases up, as nothing else may until the next
+			// sweep, which may meet the next BUM rebuild again.
+			errs = append(errs, errReleaseHeld)
 			break
 		}
 		if err := k.releaseLocked(t, usedBy[t.key()]); err != nil {
@@ -1506,6 +1515,10 @@ func (k *EncapNeighKeeper) releaseUnusedLocked(wanted map[string]NeighTarget, re
 	}
 	return errs
 }
+
+// errReleaseHeld says that a release waits for the keeper to know every
+// user again; the retry takes it up.
+var errReleaseHeld = errors.New("a release waits until every user of the next hop is known")
 
 // idleLocked records when each owned next hop not in wanted was first found
 // so, forgets the others, and returns those unused for releaseGrace. While a
@@ -1648,11 +1661,12 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 		delete(k.owned, key) // the BUM flood slots hold it now, and it stays when they give it up
 		return nil
 	}
-	if moved := k.bumUnknown() != k.bumUnknownSeen; moved || !k.bumKnown() {
-		if moved {
-			clear(k.idleSince) // unsure since the marks were checked
-		}
-		return nil // given up just now, while another slot may use it
+	if k.bumUnknown() != k.bumUnknownSeen {
+		clear(k.idleSince) // unsure since the marks were checked
+		return nil
+	}
+	if !k.bumKnown() {
+		return errReleaseHeld // given up just now, while another slot may use it
 	}
 	if err != nil {
 		return fmt.Errorf("read the neighbour %s on %d: %w", t.IP, t.Ifindex, err) // still owned: retried later

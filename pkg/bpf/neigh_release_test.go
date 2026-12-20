@@ -545,6 +545,7 @@ func TestEncapNeighKeeperHoldsReleasesForUnknownUsers(t *testing.T) {
 		k, nt, _, _ := setup(t)
 		known := false
 		k.bumKnown = func() bool { return known }
+		k.bumSettled = func() bool { return known }
 		sweep(t, k)
 		held(t, nt)
 		known = true
@@ -562,7 +563,9 @@ func TestEncapNeighKeeperHoldsReleasesForUnknownUsers(t *testing.T) {
 			}
 			return get(ifindex, ip)
 		}
-		sweep(t, k)
+		if _, err := k.Sweep(); !errors.Is(err, errReleaseHeld) {
+			t.Fatalf("Sweep: %v, want the release held back for the retry", err)
+		}
 		held(t, nt)
 	})
 	t.Run("a destination written since the walk", func(t *testing.T) {

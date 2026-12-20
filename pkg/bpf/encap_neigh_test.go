@@ -843,8 +843,8 @@ func TestEncapNeighKeeperStopsReleasesOnceTheBUMSyncWasUnsure(t *testing.T) {
 }
 
 // A BUM rebuild in progress holds a release back but does not start the
-// wait again: a sync that rebuilds every 30 s, in step with the sweeps,
-// would otherwise keep every next hop forever.
+// wait again, and the retry takes the release up: a sync that rebuilds every
+// 30 s, in step with the sweeps, would otherwise keep every next hop forever.
 func TestEncapNeighKeeperKeepsWaitingThroughABUMRebuild(t *testing.T) {
 	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
 	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
@@ -865,16 +865,16 @@ func TestEncapNeighKeeperKeepsWaitingThroughABUMRebuild(t *testing.T) {
 	}
 	clock = clock.Add(encapNeighReleaseGrace)
 	rebuilding = true
-	if _, err := k.Sweep(); err != nil {
-		t.Fatalf("Sweep: %v", err)
+	if _, err := k.Sweep(); !errors.Is(err, errReleaseHeld) {
+		t.Fatalf("Sweep: %v, want the release held back for the retry", err)
 	}
 	if len(nt.dels) != 0 {
 		t.Fatalf("released %v while the BUM sync rebuilt", nt.dels)
 	}
 	rebuilding = false
 	clock = clock.Add(time.Second)
-	if _, err := k.Sweep(); err != nil {
-		t.Fatalf("Sweep: %v", err)
+	if err := k.retryPass(); err != nil {
+		t.Fatalf("retryPass: %v", err)
 	}
 	if !slices.Equal(nt.dels, []string{neighKey(2, net.ParseIP("fe80::1"))}) {
 		t.Errorf("released %v after the rebuild, want fe80::1", nt.dels)
@@ -920,6 +920,35 @@ func TestEncapNeighKeeperWaitsAgainForADestinationQueuedDuringAPass(t *testing.T
 	}
 	if len(nt.dels) != 0 {
 		t.Errorf("released %v right after a destination that used it was queued", nt.dels)
+	}
+}
+
+// A destination new to the set starts the waits again: until a route moved
+// it away before its lookup, it may have used any next hop.
+func TestEncapNeighKeeperWaitsAgainForANewDestination(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	clock := time.Unix(1000, 0)
+	k.now = func() time.Time { return clock }
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2), route("fc00:2::/32", "fe80::2", 2)}
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	clock = clock.Add(encapNeighReleaseGrace)
+	k.Notify([]netip.Addr{netip.MustParseAddr("fc00:2::1")})
+	k.setFlag(true, false) // a rule change moved it before the pass
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	if len(nt.dels) != 0 {
+		t.Errorf("released %v in the pass that resolved a new destination", nt.dels)
 	}
 }
 
