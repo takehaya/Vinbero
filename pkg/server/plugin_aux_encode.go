@@ -46,7 +46,8 @@ func EncodePluginAux(t *btf.Struct, payload map[string]any) ([]byte, error) {
 	if t == nil {
 		return nil, fmt.Errorf("plugin aux type is nil")
 	}
-	// Registration checks this too; the functions below rely on it to end.
+	// Registration checks this too; the functions below rely on it to end and
+	// to keep each field's bytes out of the next.
 	if err := bpf.ValidatePluginAuxLayout(t); err != nil {
 		return nil, fmt.Errorf("plugin aux type %s: %w", t.Name, err)
 	}
@@ -157,44 +158,43 @@ func encodeType(buf []byte, off uint32, t btf.Type, val any) error {
 	return fmt.Errorf("unsupported BTF type %T", t)
 }
 
-func encodeInt(buf []byte, off uint32, t *btf.Int, val any) error {
-	if off+t.Size > uint32(len(buf)) {
-		return fmt.Errorf("int write past buffer end")
+// putField copies a field's bytes into the aux buffer. Every write goes
+// through it.
+func putField(buf []byte, off uint32, data []byte) error {
+	if uint64(off)+uint64(len(data)) > uint64(len(buf)) {
+		return fmt.Errorf("%d bytes at offset %d do not fit in the %d-byte aux struct", len(data), off, len(buf))
 	}
+	copy(buf[off:], data)
+	return nil
+}
+
+func encodeInt(buf []byte, off uint32, t *btf.Int, val any) error {
+	signed := t.Encoding == btf.Signed
 	if t.Size == 8 {
-		bits, err := int64FieldBits(val, t.Encoding == btf.Signed)
+		bits, err := int64FieldBits(val, signed)
 		if err != nil {
 			return err
 		}
-		binary.NativeEndian.PutUint64(buf[off:off+8], bits)
-		return nil
+		return putField(buf, off, binary.NativeEndian.AppendUint64(nil, bits))
 	}
 	u, _, err := toInt64(val)
 	if err != nil {
 		return err
 	}
-	dst := buf[off : off+t.Size]
-	signed := t.Encoding == btf.Signed
-	switch t.Size {
-	case 1:
-		if err := checkIntRange(u, 8, signed); err != nil {
-			return err
-		}
-		dst[0] = byte(u)
-	case 2:
-		if err := checkIntRange(u, 16, signed); err != nil {
-			return err
-		}
-		binary.NativeEndian.PutUint16(dst, uint16(u))
-	case 4:
-		if err := checkIntRange(u, 32, signed); err != nil {
-			return err
-		}
-		binary.NativeEndian.PutUint32(dst, uint32(u))
-	default:
+	if t.Size != 1 && t.Size != 2 && t.Size != 4 {
 		return fmt.Errorf("unsupported int size %d", t.Size)
 	}
-	return nil
+	if err := checkIntRange(u, uint(t.Size)*8, signed); err != nil {
+		return err
+	}
+	switch t.Size {
+	case 1:
+		return putField(buf, off, []byte{byte(u)})
+	case 2:
+		return putField(buf, off, binary.NativeEndian.AppendUint16(nil, uint16(u)))
+	default:
+		return putField(buf, off, binary.NativeEndian.AppendUint32(nil, uint32(u)))
+	}
 }
 
 // checkIntRange returns an error when u is outside the range of a bits-wide
@@ -304,8 +304,7 @@ func encodeU8ArrayFromString(buf []byte, off, nelems uint32, s string) error {
 	if uint32(len(raw)) != nelems {
 		return fmt.Errorf("hex string decodes to %d bytes, want %d", len(raw), nelems)
 	}
-	copy(buf[off:off+nelems], raw)
-	return nil
+	return putField(buf, off, raw)
 }
 
 // encodeMAC writes 6 bytes from a MAC string like "aa:bb:cc:dd:ee:ff".
@@ -330,8 +329,7 @@ func encodeMAC(buf []byte, off uint32, underlying btf.Type, val any) error {
 	if len(hw) != 6 {
 		return fmt.Errorf("MAC %q has %d bytes, expected 6", s, len(hw))
 	}
-	copy(buf[off:off+6], hw)
-	return nil
+	return putField(buf, off, hw)
 }
 
 func encodeIPv4(buf []byte, off uint32, underlying btf.Type, val any) error {
@@ -350,8 +348,7 @@ func encodeIPv4(buf []byte, off uint32, underlying btf.Type, val any) error {
 	if v4 == nil {
 		return fmt.Errorf("not an IPv4 address: %q", s)
 	}
-	copy(buf[off:off+4], v4)
-	return nil
+	return putField(buf, off, v4)
 }
 
 func encodeIPv6(buf []byte, off uint32, underlying btf.Type, val any) error {
@@ -376,8 +373,7 @@ func encodeIPv6(buf []byte, off uint32, underlying btf.Type, val any) error {
 	if ip.To4() != nil && !strings.Contains(s, ":") {
 		return fmt.Errorf("address %q is IPv4, not IPv6", s)
 	}
-	copy(buf[off:off+16], v6)
-	return nil
+	return putField(buf, off, v6)
 }
 
 // encodeIPv4PrefixString / encodeIPv6PrefixString parse a CIDR string
@@ -436,9 +432,10 @@ func writePrefixFields(buf []byte, base uint32, s *btf.Struct, prefixLen uint8, 
 	if !haveLen || !haveAddr {
 		return fmt.Errorf("struct %q missing prefix_len or addr member", s.Name)
 	}
-	buf[plenOff] = prefixLen
-	copy(buf[addrOff:addrOff+uint32(len(addr))], addr)
-	return nil
+	if err := putField(buf, plenOff, []byte{prefixLen}); err != nil {
+		return err
+	}
+	return putField(buf, addrOff, addr)
 }
 
 // encodePrefixStructObject handles the object form {"prefix_len": ..,

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"math"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf/btf"
@@ -87,12 +89,21 @@ func TestEncodeIntRanges(t *testing.T) {
 	}
 }
 
-// TestEncodeIntRejectsBeforeConverting pins the checks that run before the
-// size switch: the buffer bound first, then the value conversion.
-func TestEncodeIntRejectsBeforeConverting(t *testing.T) {
+// TestEncodeIntRejectsBeforeWriting pins that a field past the end of the
+// buffer writes nothing, at every size, and that the value is converted before
+// the size is checked.
+func TestEncodeIntRejectsBeforeWriting(t *testing.T) {
 	buf := make([]byte, 4)
-	if err := encodeInt(buf, 1, &btf.Int{Size: 4}, "not a number"); err == nil || err.Error() != "int write past buffer end" {
-		t.Fatalf("past end: %v", err)
+	for _, size := range []uint32{1, 2, 4, 8} {
+		for _, off := range []uint32{5 - min(size, 4), math.MaxUint32} {
+			err := encodeInt(buf, off, &btf.Int{Size: size}, json.Number("1"))
+			if err == nil || !strings.Contains(err.Error(), "do not fit in the 4-byte aux struct") {
+				t.Fatalf("size %d at %d: %v", size, off, err)
+			}
+			if !bytes.Equal(buf, make([]byte, 4)) {
+				t.Fatalf("size %d at %d wrote %x", size, off, buf)
+			}
+		}
 	}
 	if err := encodeInt(buf, 0, &btf.Int{Size: 3}, "not a number"); err == nil || err.Error() != `invalid integer "not a number"` {
 		t.Fatalf("conversion error before size check: %v", err)

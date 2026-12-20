@@ -436,3 +436,45 @@ func TestEncode_SelfReferringType(t *testing.T) {
 		t.Error("accepted a typedef of itself")
 	}
 }
+
+// A struct named like the SDK's prefix but with a shorter addr is refused. The
+// encoder writes a whole address, which would run over the next field.
+func TestEncode_PrefixStructOfAnotherShape(t *testing.T) {
+	short := &btf.Struct{Name: "vinbero_ipv6_prefix_t", Size: 16, Members: []btf.Member{
+		{Name: "prefix_len", Type: u8Type()},
+		{Name: "addr", Type: &btf.Array{Type: u8Type(), Nelems: 8}, Offset: 64},
+	}}
+	s := &btf.Struct{Name: "p_aux", Size: 24, Members: []btf.Member{
+		{Name: "net", Type: short},
+		{Name: "limit", Type: u64Type(), Offset: 128},
+	}}
+	if buf, err := EncodePluginAux(s, parseJSON(t, `{"net": "fc00::1/128"}`)); err == nil {
+		t.Errorf("encoded %x; the address runs over limit", buf)
+	}
+}
+
+// Every kind of field reports a member past the end of the buffer instead of
+// panicking.
+func TestEncodeTypePastTheEnd(t *testing.T) {
+	for name, c := range map[string]struct {
+		t   btf.Type
+		val any
+	}{
+		"int":         {u32Type(), json.Number("1")},
+		"u8 array":    {&btf.Array{Type: u8Type(), Nelems: 4}, "01020304"},
+		"mac":         {macTypedef(), "aa:bb:cc:dd:ee:ff"},
+		"mac hex":     {macTypedef(), "aabbccddeeff"},
+		"ipv4":        {ipv4Typedef(), "10.0.0.1"},
+		"ipv6":        {ipv6Typedef(), "fc00::1"},
+		"ipv4 prefix": {ipv4PrefixStruct(), "10.0.0.0/8"},
+		"ipv6 prefix": {ipv6PrefixStruct(), "fc00::/7"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, off := range []uint32{30, 1 << 20} {
+				if err := encodeType(make([]byte, 32), off, c.t, c.val); err == nil {
+					t.Errorf("offset %d: no error", off)
+				}
+			}
+		})
+	}
+}
