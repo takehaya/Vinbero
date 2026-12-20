@@ -438,6 +438,12 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 				t.Fatal("the plugin left although the store still holds it")
 			}
 			withheld("after a removal the store refused")
+			r.m.mu.Lock()
+			refusal := r.m.refusals[reg.Name]
+			r.m.mu.Unlock()
+			if refusal == nil || !r.m.isFlushPending(reg.Name) {
+				t.Fatalf("after a removal the store refused: refusal %v, flush pending %v", refusal, r.m.isFlushPending(reg.Name))
+			}
 			unblock()
 
 			if err := tc.leave(r.m, reg.Name); err != nil {
@@ -454,7 +460,7 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 				t.Fatalf("still held: unrestored %+v, claims %#x", un, held)
 			}
 			r.m.mu.Lock()
-			refusal := r.m.refusals[reg.Name]
+			refusal = r.m.refusals[reg.Name]
 			r.m.mu.Unlock()
 			if refusal != nil || r.m.isFlushPending(reg.Name) {
 				t.Fatalf("still remembered: refusal %v, flush pending %v", refusal, r.m.isFlushPending(reg.Name))
