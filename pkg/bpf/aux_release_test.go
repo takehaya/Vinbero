@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -32,11 +33,23 @@ func releaseOps(t *testing.T, prefix string) (*MapOperations, uint32, func(time.
 
 var releaseOwner = OwnerPluginBundle("release")
 
-// granted reports whether idx still has the grant releaseOps wrote.
+// granted reports whether idx still has the grant releaseOps wrote. A
+// failed read, or a grant for another VRF, fails the test: neither is the
+// grant gone.
 func granted(t *testing.T, m *MapOperations, idx uint32) bool {
 	t.Helper()
 	var g BpfPluginEndtVrf
-	return m.objs.PluginEndtVrfMap.Lookup(idx, &g) == nil && g.VrfIfindex == 7
+	err := m.objs.PluginEndtVrfMap.Lookup(idx, &g)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return false
+	}
+	if err != nil {
+		t.Fatalf("read the grant of index %d: %v", idx, err)
+	}
+	if g.VrfIfindex != 7 {
+		t.Fatalf("grant of index %d names VRF ifindex %d, want 7", idx, g.VrfIfindex)
+	}
+	return true
 }
 
 // The index an in-place change switched away from keeps its aux, its owner

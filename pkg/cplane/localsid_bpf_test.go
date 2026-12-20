@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -336,8 +337,8 @@ func TestRestartDoesNotAdoptOntoASharedIndexBPF(t *testing.T) {
 				t.Fatalf("the decap SID was adopted on index %d, which another SID refers to", shared)
 			}
 			var grant bpf.BpfPluginEndtVrf
-			if err := objs.PluginEndtVrfMap.Lookup(shared, &grant); err == nil {
-				t.Fatalf("the shared index %d has a grant: %+v", shared, grant)
+			if err := objs.PluginEndtVrfMap.Lookup(shared, &grant); !errors.Is(err, ebpf.ErrKeyNotExist) {
+				t.Fatalf("the shared index %d has a grant: %+v (%v)", shared, grant, err)
 			}
 			if err := objs.PluginEndtVrfMap.Lookup(got[0].auxIndex, &grant); err != nil || grant.VrfIfindex != 7 {
 				t.Fatalf("grant of the new index %d = %+v, %v", got[0].auxIndex, grant, err)
