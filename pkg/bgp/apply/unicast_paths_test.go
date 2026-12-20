@@ -1,0 +1,455 @@
+package apply
+
+import (
+	"net/netip"
+	"testing"
+
+	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/demux"
+	"github.com/takehaya/vinbero/pkg/fib"
+)
+
+// Two peers that announce the same prefix, each with its own next hop. The
+// path of fromA is preferred: its address is the lower one, though not in
+// string order.
+var (
+	fromA = bgp.PathSource{Peer: netip.MustParseAddr("2001:db8:ff::9")}
+	fromB = bgp.PathSource{Peer: netip.MustParseAddr("2001:db8:ff::10")}
+	hopA  = netip.MustParseAddr("fd00:1::a")
+	hopB  = netip.MustParseAddr("fd00:1::b")
+	hopC  = netip.MustParseAddr("fd00:1::c")
+
+	sharedPrefix = netip.MustParsePrefix("2001:db8:9::/64")
+)
+
+func unicastFrom(src bgp.PathSource, p netip.Prefix, nextHop netip.Addr) bgp.RouteEvent {
+	return bgp.RouteEvent{
+		Family:  bgp.FamilyIPv6Unicast,
+		Source:  src,
+		Unicast: &bgp.UnicastRoute{Prefix: p.String(), NextHop: nextHop.String()},
+	}
+}
+
+func unicastWithdrawFrom(src bgp.PathSource, p netip.Prefix) bgp.RouteEvent {
+	return bgp.RouteEvent{
+		Family:     bgp.FamilyIPv6Unicast,
+		Source:     src,
+		IsWithdraw: true,
+		Unicast:    &bgp.UnicastRoute{Prefix: p.String()},
+	}
+}
+
+// refusingFib is a kernelFib that refuses routes over the next hops in refuse,
+// as the kernel does with a gateway it cannot reach, and counts the writes.
+type refusingFib struct {
+	*kernelFib
+	refuse map[netip.Addr]bool
+	writes int
+}
+
+func newRefusingFib(earlier ...netip.Prefix) *refusingFib {
+	f := &refusingFib{kernelFib: newKernelFib(earlier...), refuse: map[netip.Addr]bool{}}
+	f.onWrite = func() { f.writes++ }
+	return f
+}
+
+func (f *refusingFib) Add(r fib.Route) error {
+	if len(r.NextHops) == 1 && f.refuse[r.NextHops[0].Gw] {
+		f.writes++
+		return errAddFailed
+	}
+	return f.kernelFib.Add(r)
+}
+
+func wantGateway(t *testing.T, f *refusingFib, want netip.Addr) {
+	t.Helper()
+	if got := f.gateway(sharedPrefix); !f.has(sharedPrefix) || got != want {
+		t.Fatalf("kernel route present %v via %v, want via %v", f.has(sharedPrefix), got, want)
+	}
+}
+
+// A prefix two peers announce keeps a route while either still does: a
+// withdraw moves it to the path that is left, and the last one removes it.
+// Which path is used does not depend on the order they arrived in.
+func TestUnicastTwoPeersWithdraw(t *testing.T) {
+	announce := map[bgp.PathSource]netip.Addr{fromA: hopA, fromB: hopB}
+	for _, m := range unicastModes {
+		for _, order := range [][2]bgp.PathSource{{fromA, fromB}, {fromB, fromA}} {
+			for _, first := range []bgp.PathSource{fromA, fromB} {
+				t.Run(m.name+", "+order[0].String()+" first, withdraw "+first.String(), func(t *testing.T) {
+					kf := newRefusingFib()
+					a := newUnicastApplier(t, kf, m.gr, zap.NewNop())
+					for _, src := range order {
+						a.Apply(unicastFrom(src, sharedPrefix, announce[src]))
+					}
+					wantGateway(t, kf, hopA)
+
+					last, before := fromB, kf.writes
+					if first == fromB {
+						last = fromA
+					}
+					a.Apply(unicastWithdrawFrom(first, sharedPrefix))
+					wantGateway(t, kf, announce[last])
+					if n := kf.deleteCount(); n != 0 {
+						t.Errorf("%d deletes of a prefix %s still announces, want none", n, last)
+					}
+					if first == fromB && kf.writes != before {
+						t.Errorf("the withdraw of a path the route does not use wrote %d times", kf.writes-before)
+					}
+
+					a.Apply(unicastWithdrawFrom(last, sharedPrefix))
+					if kf.has(sharedPrefix) {
+						t.Error("the route is still in the kernel after the last withdraw")
+					}
+					if len(a.unicast.paths) != 0 || len(a.unicast.installed) != 0 {
+						t.Errorf("still recorded: paths %v, installed %v", a.unicast.paths, a.unicast.installed)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A prefix is the same one however its host bits are spelled.
+func TestUnicastPrefixIsMasked(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	a.Apply(unicastFrom(fromA, netip.MustParsePrefix("2001:db8:9::7/64"), hopA))
+	wantGateway(t, kf, hopA)
+	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+	if kf.has(sharedPrefix) || len(a.unicast.paths) != 0 {
+		t.Errorf("route left %v, paths %v; want neither", kf.has(sharedPrefix), a.unicast.paths)
+	}
+}
+
+// Two ADD-PATH paths of one peer are two paths.
+func TestUnicastAddPathWithdraw(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	one, two := bgp.PathSource{Peer: fromA.Peer, PathID: 1}, bgp.PathSource{Peer: fromA.Peer, PathID: 2}
+	a.Apply(unicastFrom(two, sharedPrefix, hopB))
+	a.Apply(unicastFrom(one, sharedPrefix, hopA))
+	wantGateway(t, kf, hopA)
+	a.Apply(unicastWithdrawFrom(one, sharedPrefix))
+	wantGateway(t, kf, hopB)
+}
+
+// An UPDATE replaces the path its peer sent before, also when its next hop
+// cannot be used.
+func TestUnicastUpdateReplacesPeersPath(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopC))
+	wantGateway(t, kf, hopC)
+	bad := unicastFrom(fromA, sharedPrefix, hopA)
+	bad.Unicast.NextHop = "fd00:1::zz"
+	a.Apply(bad)
+	wantGateway(t, kf, hopB)
+}
+
+// A preferred path the kernel refuses does not keep the prefix from the other
+// peer's, whichever arrives first.
+func TestUnicastRefusedNextHopUsesOtherPeer(t *testing.T) {
+	for name, order := range map[string][2]bgp.RouteEvent{
+		"refused first": {unicastFrom(fromA, sharedPrefix, hopA), unicastFrom(fromB, sharedPrefix, hopB)},
+		"refused last":  {unicastFrom(fromB, sharedPrefix, hopB), unicastFrom(fromA, sharedPrefix, hopA)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kf := newRefusingFib()
+			kf.refuse[hopA] = true
+			a := newUnicastApplier(t, kf, false, zap.NewNop())
+			requests := countRetryRequests(a)
+			a.Apply(order[0])
+			a.Apply(order[1])
+			wantGateway(t, kf, hopB)
+			if n := requests.Load(); n != 0 {
+				t.Errorf("tracked retry requests = %d, want none: the prefix has a route", n)
+			}
+		})
+	}
+}
+
+// When the path that is left cannot be installed, the prefix is pending: the
+// tracked pass installs it, over the path that is left by then, and never
+// deletes the prefix.
+func TestUnicastFailedMoveToOtherPeerIsRetried(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	requests := countRetryRequests(a)
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	kf.refuse[hopB] = true
+	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+	if pending, _ := unicastState(a, sharedPrefix); !pending || requests.Load() != 1 {
+		t.Fatalf("pending %v, requests %d; want pending and 1 request", pending, requests.Load())
+	}
+	if err := a.ReconcileTracked(); err == nil {
+		t.Fatal("ReconcileTracked = nil with the next hop still refused")
+	}
+	// The path that is left changes while it waits.
+	kf.refuse[hopC] = true
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopC))
+	clear(kf.refuse)
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	wantGateway(t, kf, hopC)
+	if n := kf.deleteCount(); n != 0 {
+		t.Errorf("%d deletes of an announced prefix, want none", n)
+	}
+}
+
+// Two peers withdraw in turn and the removal fails each time, with a failed
+// install in between: the tracked pass removes the route.
+func TestUnicastPendingRemovalFollowsPaths(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	kf.set(func(f *kernelFib) { f.failDeletes = 1 })
+	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+	kf.refuse[hopB] = true
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	kf.set(func(f *kernelFib) { f.failDeletes = 1 })
+	a.Apply(unicastWithdrawFrom(fromB, sharedPrefix))
+	if pending, _ := unicastState(a, sharedPrefix); !pending || !kf.has(sharedPrefix) {
+		t.Fatalf("pending %v, route left %v; want the removal pending", pending, kf.has(sharedPrefix))
+	}
+	kf.refuse[hopB] = false
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if kf.has(sharedPrefix) {
+		t.Error("the withdrawn route is in the kernel after the tracked pass")
+	}
+}
+
+// The peers that are left are chosen among by the same order when one of them
+// shares the withdrawn path's next hop.
+func TestUnicastSharedNextHopKeepsOrder(t *testing.T) {
+	fromC := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8:ff::11")}
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	a.Apply(unicastFrom(fromC, sharedPrefix, hopA))
+	wantGateway(t, kf, hopA)
+	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+	wantGateway(t, kf, hopB)
+	a.Apply(unicastWithdrawFrom(fromB, sharedPrefix))
+	wantGateway(t, kf, hopA)
+}
+
+// With two next hops announced and every write failing, which of them the
+// kernel holds is not certain, so the prefix is pending, and a withdraw of the
+// one tried first writes the other again.
+func TestUnicastAllWritesRefusedIsPending(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	kf.refuse[hopA], kf.refuse[hopB] = true, true
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	if pending, _ := unicastState(a, sharedPrefix); !pending {
+		t.Error("not pending after every write failed")
+	}
+	clear(kf.refuse)
+	before := kf.writes
+	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+	if kf.writes != before+1 {
+		t.Errorf("the withdraw wrote %d times, want 1", kf.writes-before)
+	}
+	wantGateway(t, kf, hopB)
+}
+
+// A failed write of the route the kernel already holds leaves nothing to
+// retry.
+func TestUnicastFailedRewriteIsNotPending(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	requests := countRetryRequests(a)
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	kf.refuse[hopA], kf.refuse[hopC] = true, true
+	before := kf.writes
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	if kf.writes != before+1 {
+		t.Errorf("the repeated announce wrote %d times, want 1", kf.writes-before)
+	}
+	if pending, installed := unicastState(a, sharedPrefix); pending || !installed || requests.Load() != 0 {
+		t.Errorf("pending %v, installed %v, requests %d; want installed only", pending, installed, requests.Load())
+	}
+	// Moving to hopC fails and is pending, and stays so when moving back fails
+	// too: the kernel may have taken hopC.
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopC))
+	if pending, _ := unicastState(a, sharedPrefix); !pending || requests.Load() != 1 {
+		t.Errorf("pending %v, requests %d; want the route over a next hop nobody announces retried",
+			pending, requests.Load())
+	}
+	before = kf.writes
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	if pending, _ := unicastState(a, sharedPrefix); !pending || kf.writes != before+1 {
+		t.Errorf("pending %v after %d writes, want still pending after one that failed", pending, kf.writes-before)
+	}
+	clear(kf.refuse)
+	before = kf.writes
+	if err := a.ReconcileTracked(); err != nil || kf.writes != before+1 {
+		t.Errorf("ReconcileTracked = %v with %d writes, want hopA written once", err, kf.writes-before)
+	}
+	wantGateway(t, kf, hopA)
+}
+
+// The sweep keeps the earlier run's route of a prefix a peer announces again:
+// one this run installed as it is, also after another peer withdrew it, and
+// one whose install failed until the tracked pass has replaced it. A prefix
+// every peer withdrew again is not kept.
+func TestUnicastSweepKeepsAnnounced(t *testing.T) {
+	t.Run("one of two peers withdrew", func(t *testing.T) {
+		kf := newRefusingFib(sharedPrefix)
+		a := newUnicastApplier(t, kf, true, zap.NewNop())
+		a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+		a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+		a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+		if swept, err := a.SweepRetained(); err != nil || swept.Unicast != 0 {
+			t.Fatalf("SweepRetained = %+v, %v; want nothing removed", swept, err)
+		}
+		wantGateway(t, kf, hopB)
+	})
+	t.Run("the install failed", func(t *testing.T) {
+		kf := newRefusingFib(sharedPrefix)
+		a := newUnicastApplier(t, kf, true, zap.NewNop())
+		requests := countRetryRequests(a)
+		kf.refuse[hopA] = true
+		a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+		if swept, err := a.SweepRetained(); err != nil || swept.Unicast != 0 || !kf.has(sharedPrefix) {
+			t.Fatalf("SweepRetained = %+v, %v, route kept %v; want it kept", swept, err, kf.has(sharedPrefix))
+		}
+		if n := requests.Load(); n != 1 {
+			t.Errorf("tracked retry requests after the sweep = %d, want 1", n)
+		}
+		kf.refuse[hopA] = false
+		if err := a.ReconcileTracked(); err != nil {
+			t.Fatalf("ReconcileTracked = %v", err)
+		}
+		wantGateway(t, kf, hopA)
+	})
+	t.Run("the install failed and the peer withdrew", func(t *testing.T) {
+		kf := newRefusingFib(sharedPrefix)
+		a := newUnicastApplier(t, kf, true, zap.NewNop())
+		kf.refuse[hopA] = true
+		a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+		kf.set(func(f *kernelFib) { f.failDeletes = 1 })
+		a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+		if !kf.has(sharedPrefix) {
+			t.Fatal("setup: the failed delete removed the route")
+		}
+		if _, err := a.SweepRetained(); err != nil || kf.has(sharedPrefix) {
+			t.Fatalf("SweepRetained = %v, route kept %v; want it removed", err, kf.has(sharedPrefix))
+		}
+	})
+}
+
+// A withdraw that arrives after CleanupFIB does not install the other peer's
+// path.
+func TestCleanupFIBForgetsPaths(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	if err := a.CleanupFIB(); err != nil {
+		t.Fatalf("CleanupFIB = %v", err)
+	}
+	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+	if kf.has(sharedPrefix) {
+		t.Error("a withdraw installed a route after CleanupFIB")
+	}
+}
+
+// unicastDemux puts an applier behind a demux in which a plugin claims
+// pluginBehavior, as the daemon does.
+func unicastDemux(t *testing.T, f fib.Injector) *identityRouteSource {
+	t.Helper()
+	a := newUnicastApplier(t, f, false, zap.NewNop())
+	src := &identityRouteSource{}
+	d := demux.New(src, nil, nil)
+	claims := demux.NewClaimRegistry(nil)
+	if err := claims.Claim("custom", []uint16{pluginBehavior}); err != nil {
+		t.Fatal(err)
+	}
+	d.SetClaimRegistry(claims)
+	d.SetVPNImportResolver(a.ImportVRFs)
+	if _, err := d.RegisterBuiltin("applier", nil, a.Apply); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Stop)
+	return src
+}
+
+// The demux delivers the withdraw of one peer's path and does not deliver the
+// other peer's again, so the applier has to keep the prefix itself.
+func TestDemuxUnicastWithdrawKeepsOtherPeer(t *testing.T) {
+	for _, gone := range []bgp.PathSource{fromA, fromB} {
+		t.Run("withdraw "+gone.String(), func(t *testing.T) {
+			kf := newRefusingFib()
+			src := unicastDemux(t, kf)
+			src.handler(unicastFrom(fromA, sharedPrefix, hopA))
+			src.handler(unicastFrom(fromB, sharedPrefix, hopB))
+			src.handler(unicastWithdrawFrom(gone, sharedPrefix))
+			want, last := hopB, fromB
+			if gone == fromB {
+				want, last = hopA, fromA
+			}
+			wantGateway(t, kf, want)
+			src.handler(unicastWithdrawFrom(last, sharedPrefix))
+			if kf.has(sharedPrefix) {
+				t.Error("the route is still in the kernel after the last withdraw")
+			}
+		})
+	}
+}
+
+// A path a plugin claims takes the whole unicast prefix from the applier, the
+// other peer's path included. When the claimed path goes away the other one is
+// installed again.
+func TestDemuxUnicastClaimWithholdsPrefix(t *testing.T) {
+	kf := newRefusingFib()
+	src := unicastDemux(t, kf)
+	src.handler(unicastFrom(fromA, sharedPrefix, hopA))
+	claimed := unicastFrom(fromB, sharedPrefix, hopB)
+	claimed.EndpointBehavior = pluginBehavior
+	src.handler(claimed)
+	if kf.has(sharedPrefix) {
+		t.Fatal("the applier kept a route for a prefix a plugin claimed")
+	}
+	src.handler(unicastWithdrawFrom(fromB, sharedPrefix))
+	wantGateway(t, kf, hopA)
+}
+
+// The same with both paths delivered before the plugin claims either: the
+// demux withdraws them one by one, and no route is left.
+func TestDemuxUnicastClaimAfterBothDelivered(t *testing.T) {
+	for _, taken := range []bgp.PathSource{fromA, fromB} {
+		t.Run("claim "+taken.String(), func(t *testing.T) {
+			kf := newRefusingFib()
+			src := unicastDemux(t, kf)
+			src.handler(unicastFrom(fromA, sharedPrefix, hopA))
+			src.handler(unicastFrom(fromB, sharedPrefix, hopB))
+			claimed := unicastFrom(taken, sharedPrefix, hopC)
+			claimed.EndpointBehavior = pluginBehavior
+			src.handler(claimed)
+			if kf.has(sharedPrefix) {
+				t.Fatal("the applier kept a route for a prefix a plugin claimed")
+			}
+			src.handler(unicastWithdrawFrom(taken, sharedPrefix))
+			want := hopA
+			if taken == fromA {
+				want = hopB
+			}
+			wantGateway(t, kf, want)
+		})
+	}
+}
