@@ -1718,10 +1718,8 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	// delete re-enters this path. Deleting the entry first and failing here
 	// would strand the grant and the index forever, because hasEntry would then
 	// be false on every retry.
-	if auxIndex != 0 {
-		if err := m.DeleteEndtVRFGrant(uint32(auxIndex)); err != nil {
-			return false, fmt.Errorf("withdraw decap-VRF grant for aux %d: %w", auxIndex, err)
-		}
+	if err := m.withdrawGrant(key, cur); err != nil {
+		return false, fmt.Errorf("withdraw decap-VRF grant for aux %d: %w", auxIndex, err)
 	}
 
 	existed, err := deleteMapKeyExisted(m.objs.SidFunctionMap, key)

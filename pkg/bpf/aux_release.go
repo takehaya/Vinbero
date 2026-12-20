@@ -116,6 +116,31 @@ func (m *MapOperations) releaseQueuedAux(take func(auxRelease) bool) (freed int)
 	return freed
 }
 
+// withdrawGrant deletes the decap-VRF grant of entry, which is being removed
+// from key. A plugin-range entry of a version that freed plugin aux under
+// its SIDs can share its index with a SID that got the index later and has
+// its grant there: the grant then stays until the last of them goes. The
+// caller holds sidLifecycle.
+func (m *MapOperations) withdrawGrant(key *LpmKeyV6, entry SidFunctionEntry) error {
+	if entry.AuxIndex == 0 {
+		return nil
+	}
+	if uint32(entry.Action) >= EndpointPluginBase {
+		var k LpmKeyV6
+		var e SidFunctionEntry
+		iter := m.objs.SidFunctionMap.Iterate()
+		for iter.Next(&k, &e) {
+			if e.AuxIndex == entry.AuxIndex && k != *key {
+				return nil
+			}
+		}
+		if err := iter.Err(); err != nil {
+			return fmt.Errorf("scan the SID function map for aux references: %w", err)
+		}
+	}
+	return m.DeleteEndtVRFGrant(uint32(entry.AuxIndex))
+}
+
 // releaseAux frees an unreferenced builtin index, its decap-VRF grant first:
 // an index is never free with a grant.
 func (m *MapOperations) releaseAux(idx uint32) error {

@@ -267,3 +267,33 @@ func TestAuxRelease_FailedUpsert(t *testing.T) {
 		})
 	}
 }
+
+// A SID that an older version left sharing an index does not take the grant
+// of the SID that got the index later, and the grant goes with the last one.
+func TestAuxRelease_SharedIndexKeepsItsGrant(t *testing.T) {
+	const stale, decap = "fd00:1:a18::a/128", "fd00:1:a18::b/128"
+	for _, hold := range []time.Duration{0, holdTime} {
+		m := holdOps(t, hold, 0)
+		entry := &SidFunctionEntry{Action: 34}
+		if err := m.CreateSidFunction(decap, entry, NewSidAuxPluginRaw(nil), OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.PutEndtVRFGrant(uint32(entry.AuxIndex), 7); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.CreateSidFunction(stale, &SidFunctionEntry{Action: 33, AuxIndex: entry.AuxIndex}, nil, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []struct {
+			remove  string
+			granted bool
+		}{{stale, true}, {decap, false}} {
+			if err := m.DeleteSidFunction(step.remove, OwnerRPC); err != nil {
+				t.Fatal(err)
+			}
+			if _, granted, err := m.EndtVRFGrantReferences(7); err != nil || granted != step.granted {
+				t.Errorf("hold %v: after removing %s: granted %v (%v), want %v", hold, step.remove, granted, err, step.granted)
+			}
+		}
+	}
+}

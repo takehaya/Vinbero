@@ -517,7 +517,7 @@ func (m *MapOperations) holdSidLocked(key *LpmKeyV6, cur SidFunctionEntry) error
 	m.sidHolds[*key] = m.sidNow().Add(m.sidHoldTime)
 	errs := []error{m.sidFunctionOwners.Delete(key)}
 	if cur.AuxIndex != 0 {
-		errs = append(errs, m.DeleteEndtVRFGrant(uint32(cur.AuxIndex)))
+		errs = append(errs, m.withdrawGrant(key, cur))
 		m.releaseAuxLater(key, uint32(cur.AuxIndex), false)
 	}
 	if err := errors.Join(errs...); err != nil {
