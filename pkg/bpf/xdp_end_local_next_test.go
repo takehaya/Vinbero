@@ -1,6 +1,8 @@
 package bpf
 
 import (
+	"bytes"
+	"encoding/binary"
 	"net"
 	"testing"
 
@@ -115,7 +117,8 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		if err := h.mapOps.ResetSlotStats(MapTypeEndpoint); err != nil {
 			t.Fatal(err)
 		}
-		h.run(pkt)
+		_, out := h.run(pkt)
+		verifyDecapsulated(t, out, net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2"), false)
 		stats, err := h.mapOps.ReadSlotStats(MapTypeEndpoint)
 		if err != nil {
 			t.Fatal(err)
@@ -181,6 +184,47 @@ func TestXDPProgUSPIgnoresRouteToSID(t *testing.T) {
 				t.Fatalf("expected XDP_PASS, got %d", ret)
 			}
 			verifySRHAbsent(t, out)
+		})
+	}
+}
+
+// A pop leaves the upper-layer payload whatever its size: an empty UDP
+// datagram (8 bytes) is shorter than an Ethernet header, the least
+// bpf_xdp_adjust_head leaves of a frame.
+func TestXDPProgPopSRHShortPayload(t *testing.T) {
+	src, sid, next := net.ParseIP("fd00:1:1::1"), net.ParseIP("fd00:1:100::7"), net.ParseIP("fd00:1:200::9")
+	for _, c := range []struct {
+		name   string
+		flavor uint8
+		sl     uint8
+		wantDA net.IP
+	}{{"PSP", flavorPSP, 1, next}, {"USP", flavorUSP, 0, sid}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newXDPTestHelper(t)
+			h.createSidFunctionWithFlavor(sid.String()+"/128", actionEnd, c.flavor)
+			pkt, err := buildSRv6Packet(src, sid, []net.IP{next, sid}, c.sl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srhLen := srhBaseLen + 2*ipv6AddrLen
+			udp := []byte{0x13, 0x88, 0x13, 0x89, 0, 8, 0, 0}
+			l4 := ethHeaderLen + ipv6HeaderLen + srhLen
+			pkt = append(pkt[:l4], udp...)
+			pkt[ethHeaderLen+ipv6HeaderLen] = 17
+			binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], uint16(srhLen+len(udp)))
+			ret, out := h.run(pkt)
+			if ret != XDP_PASS {
+				t.Fatalf("expected XDP_PASS, got %d", ret)
+			}
+			if got := outPktDA(t, out); !got.Equal(c.wantDA) {
+				t.Errorf("DA = %v, want %v", got, c.wantDA)
+			}
+			if nh, plen := out[ethHeaderLen+6], binary.BigEndian.Uint16(out[ethHeaderLen+4:]); nh != 17 || plen != 8 {
+				t.Errorf("next header %d, payload length %d, want 17 and 8", nh, plen)
+			}
+			if end := ethHeaderLen + ipv6HeaderLen; !bytes.Equal(out[end:end+len(udp)], udp) {
+				t.Errorf("payload = % x, want % x", out[end:end+len(udp)], udp)
+			}
 		})
 	}
 }

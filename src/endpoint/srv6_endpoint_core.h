@@ -165,11 +165,12 @@ static __always_inline int endpoint_fib_redirect_nexthop(struct endpoint_ctx *ec
 // ========================================================================
 
 // Strip SRH from packet, preserving Ethernet + IPv6 headers
-// Uses the same adjust_head pattern as srv6_decap():
 //   1. Save Eth + IPv6 header to stack
-//   2. Strip all (Eth + IPv6 + SRH) via adjust_head(+)
-//   3. Re-expand Eth + IPv6 via adjust_head(-)
-//   4. Restore saved headers with updated nexthdr/payload_len
+//   2. Shorten the frame by the SRH's length via adjust_head(+)
+//   3. Write the saved headers back, with updated nexthdr/payload_len
+// The frame is never shortened by more than the SRH: bpf_xdp_adjust_head
+// refuses to leave less than an Ethernet header, which a short upper-layer
+// payload (an 8-byte UDP header) alone would be.
 //
 // Before: [Eth(14)][IPv6(40)][SRH][Upper Layer]
 // After:  [Eth(14)][IPv6(40)][Upper Layer]
@@ -206,13 +207,7 @@ static __always_inline int endpoint_strip_srh(struct endpoint_ctx *ectx)
     __u8 inner_nexthdr = ectx->srh->nexthdr;
     int srh_len = 8 + (ectx->srh->hdrlen * 8);
 
-    // Strip L2 + IPv6 + SRH (includes VLAN tag if present)
-    int total_strip = l3_off + sizeof(struct ipv6hdr) + srh_len;
-    if (bpf_xdp_adjust_head(ectx->ctx, total_strip))
-        return -1;
-
-    // Re-expand for L2 + IPv6 header (VLAN preserved)
-    if (bpf_xdp_adjust_head(ectx->ctx, -(int)(l3_off + sizeof(struct ipv6hdr))))
+    if (bpf_xdp_adjust_head(ectx->ctx, srh_len))
         return -1;
 
     // Re-fetch pointers
@@ -451,7 +446,8 @@ static __always_inline int endpoint_handle_usd_nexthop(
 }
 
 // Handle USP flavor: strip the SRH at SL=0 and hand the packet to the
-// kernel, which processes the next header (RFC 8986 Sec.4.16.2 S03.4).
+// kernel, which processes the next header (RFC 8986 Sec.4.16.2 S03.4) when
+// the SID is one of the node's addresses, and routes the packet otherwise.
 // The DA is still this node's SID, so a FIB lookup on it would at best
 // answer "local" and at worst forward the packet out of the node or drop
 // it for want of a route in End.T's VRF.
