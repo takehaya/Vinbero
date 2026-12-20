@@ -201,7 +201,19 @@ func (p *PluginOps) dieAsHolderLocked(fault string) {
 	if fault != "" {
 		p.inputFault = fault
 	}
-	p.moveLocked(genDeadRemoving)
+	p.oweRemovalLocked()
+}
+
+// oweRemovalLocked moves the generation to genDeadRemoving, where the
+// removal of the owner's state is owed. It shows as cleanup pending from
+// then on, which also keeps the sweeper from releasing a restored local SID
+// ahead of the headends. The caller holds applyMu and p.mu.
+func (p *PluginOps) oweRemovalLocked() bool {
+	if !p.moveLocked(genDeadRemoving) {
+		return false
+	}
+	p.inputCleanupPending = true
+	return true
 }
 
 // beginHandover starts the registration's handover into these ops, unless
@@ -275,7 +287,7 @@ func (p *PluginOps) owesRemoval() bool {
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.moveLocked(genDeadRemoving)
+	return p.oweRemovalLocked()
 }
 
 // handOver takes the owner over into p once its predecessor is retired:

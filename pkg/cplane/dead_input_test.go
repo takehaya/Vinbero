@@ -336,3 +336,29 @@ func TestCleanupDecidedBeforeTheDeathEndsTheRemoval(t *testing.T) {
 		})
 	}
 }
+
+// The cleanup shows as pending from the moment the removal is owed, not
+// only once an attempt failed.
+func TestCleanupIsPendingFromTheDeathOn(t *testing.T) {
+	for name, stop := range map[string]func(*PluginOps){
+		"holder": func(p *PluginOps) { p.die("injected failure") },
+		"died taking over": func(p *PluginOps) {
+			forceGeneration(p, genDiedTakingOver)
+			p.owesRemoval()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, _ := compositionOps(t)
+			stop(p)
+			if _, _, pending := p.InputState(); !pending || p.generation() != genDeadRemoving {
+				t.Fatalf("after the stop: state %d, cleanup pending %t", p.generation(), pending)
+			}
+			if err := p.cleanupDead(); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, pending := p.InputState(); pending || p.generation() != genDeadRemoved {
+				t.Fatalf("after the removal: state %d, cleanup pending %t", p.generation(), pending)
+			}
+		})
+	}
+}
