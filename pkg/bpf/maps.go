@@ -1461,28 +1461,52 @@ func (m *MapOperations) exactSidFunctionEntry(key *LpmKeyV6) (SidFunctionEntry, 
 // replace that entry and strand its aux and its rows, which are kept under
 // the bytes it was installed with. Caller holds sidLifecycle.
 func (m *MapOperations) refuseSidAlias(key *LpmKeyV6) error {
-	if key.Prefixlen > 8*IPv4AddrLen {
-		return nil // an IPv4 prefix is never longer
+	k, e, found, err := m.sidAlias(key)
+	if err != nil || !found {
+		return err
 	}
+	if e == heldSidEntry { // deleted already: the hold has to end
+		return m.heldSidAliasError(&k)
+	}
+	return fmt.Errorf("the SID installed as %s occupies %s: delete it first", lpmKeyV6ToString(&k), lpmKeyV6ToString(key))
+}
+
+// refuseHeldSidAlias is refuseSidAlias for a held entry only.
+func (m *MapOperations) refuseHeldSidAlias(key *LpmKeyV6) error {
+	k, e, found, err := m.sidAlias(key)
+	if err != nil || !found || e != heldSidEntry {
+		return err
+	}
+	return m.heldSidAliasError(&k)
+}
+
+// heldSidAliasError is the SIDHeldError of the held alias at k.
+func (m *MapOperations) heldSidAliasError(k *LpmKeyV6) error {
+	row, hasRow, err := m.sidIdentRow(k)
+	if err != nil {
+		return err
+	}
+	return m.heldError(k, row, hasRow)
+}
+
+// sidAlias finds the entry the trie holds for key's prefix under other
+// address bytes. Caller holds sidLifecycle.
+func (m *MapOperations) sidAlias(key *LpmKeyV6) (LpmKeyV6, SidFunctionEntry, bool, error) {
 	var k LpmKeyV6
 	var e SidFunctionEntry
+	if key.Prefixlen > 8*IPv4AddrLen {
+		return k, e, false, nil // an IPv4 prefix is never longer
+	}
 	iter := m.objs.SidFunctionMap.Iterate()
 	for iter.Next(&k, &e) {
 		if k.Prefixlen == key.Prefixlen && k != *key && lpmKeyCovers(&k, key) {
-			if e == heldSidEntry { // deleted already: the hold has to end
-				row, hasRow, err := m.sidIdentRow(&k)
-				if err != nil {
-					return err
-				}
-				return m.heldError(&k, row, hasRow)
-			}
-			return fmt.Errorf("the SID installed as %s occupies %s: delete it first", lpmKeyV6ToString(&k), lpmKeyV6ToString(key))
+			return k, e, true, nil
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("scan SID function map: %w", err)
+		return k, e, false, fmt.Errorf("scan SID function map: %w", err)
 	}
-	return nil
+	return k, e, false, nil
 }
 
 // releaseSupersededBuiltinAux frees the aux index an upsert left behind.

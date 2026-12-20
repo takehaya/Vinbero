@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 func TestValidateSIDPrefix(t *testing.T) {
@@ -121,6 +123,9 @@ func TestSidFunctionIPv4SpellingOfAnIPv6Prefix(t *testing.T) {
 		}
 		if err := m.CreateSidFunction(tc.v6, &SidFunctionEntry{Action: 1}, nil, OwnerRPC); !errors.Is(err, ErrSIDHeld) {
 			t.Errorf("create %s over the held address %s: %v, want ErrSIDHeld", tc.v6, tc.v4, err)
+		}
+		if _, err := m.SidHeldForInstall(tc.v6, OwnerRPC, sidhold.Anonymous); !errors.Is(err, ErrSIDHeld) {
+			t.Errorf("SidHeldForInstall %s over the held address %s: %v, want ErrSIDHeld", tc.v6, tc.v4, err)
 		}
 		if err := m.objs.SidFunctionMap.Put(legacy, &SidFunctionEntry{Action: 1}); err != nil {
 			t.Fatal(err)
