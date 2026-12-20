@@ -1068,8 +1068,9 @@ func (s *SidFunctionServer) SidFunctionFlush(
 // flushSidFunctionsLocked removes the RPC-owned SIDs among entries and
 // returns how many it removed. A SID that cannot be removed does not stop
 // the others: the error names each failed prefix (the first few) and how
-// many SIDs were removed. A held address, or a SID another writer removed
-// after the list, is not counted. Caller holds s.mu.
+// many SIDs were removed, counting one that is gone although a later cleanup
+// step failed. A held address, or a SID another writer removed after the
+// list, is not counted. Caller holds s.mu.
 func (s *SidFunctionServer) flushSidFunctionsLocked(entries map[string]*bpf.SidFunctionEntry) (uint32, error) {
 	const shown = 5
 	var count uint32
@@ -1091,7 +1092,7 @@ func (s *SidFunctionServer) flushSidFunctionsLocked(entries map[string]*bpf.SidF
 	if failed == 0 {
 		return count, nil
 	}
-	return count, fmt.Errorf("flush removed %d SIDs and could not remove %d (the first %d follow): %w",
+	return count, fmt.Errorf("flush removed %d SIDs and reports an error for %d (the first %d follow): %w",
 		count, failed, min(failed, shown), first)
 }
 

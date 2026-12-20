@@ -40,7 +40,7 @@ func TestSidFunctionFlushKeepsGoingPastAFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("flush succeeded with every owner-row delete failing")
 	}
-	if !strings.Contains(err.Error(), "removed 3 SIDs and could not remove 3") {
+	if !strings.Contains(err.Error(), "removed 3 SIDs and reports an error for 3") {
 		t.Errorf("flush error = %v, want the removed count and the failed count", err)
 	}
 	for _, p := range prefixes {
