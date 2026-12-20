@@ -499,8 +499,8 @@ func knownSubprogNames(ins asm.Instructions) map[string]struct{} {
 
 // roViolation describes one disallowed map write detected during static
 // analysis. Aggregated across the program so a single error message can
-// list every offender; mapName == "" means the store target could not be
-// resolved to a static map reference.
+// list every offender; mapName == "" means the target, of a store or of a
+// helper's argument, could not be resolved to a static map reference.
 type roViolation struct {
 	insIdx  int
 	mapName string
@@ -572,7 +572,7 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 func (c *roCheck) addROMaps(at roViolation, target origin) bool {
 	found := false
 	names := c.flow.mapNames(target)
-	at.mixed = len(names) > 1 || target.stack != noStack
+	at.mixed = len(names) > 1 || target.stack != noStack || target.flags&originOther != 0
 	for _, name := range names {
 		if _, ro := c.roMaps[name]; !ro {
 			continue

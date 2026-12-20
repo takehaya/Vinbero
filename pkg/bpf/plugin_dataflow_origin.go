@@ -31,7 +31,7 @@ type originID int32
 // kernel lets no program read, or a slot of a table that nothing was stored to.
 type origin struct {
 	maps  uint64
-	code  uint64 // by the bit numbers of pluginFlow.taken
+	code  uint64 // by the bits of pluginFlow.codeBits
 	stack stackSet
 	id    originID
 	num   int64
@@ -59,9 +59,10 @@ func (o origin) points() bool {
 }
 
 // resolved reports whether memory written through the value is known to be a
-// map or the stack.
+// map or the stack. A value that may also be the packet, the context or a
+// number is not.
 func (o origin) resolved() bool {
-	return !o.unknown() && (o.maps != 0 || o.stack != noStack)
+	return o.flags&originOther == 0 && (o.maps != 0 || o.stack != noStack)
 }
 
 func (o origin) unknown() bool { return o.flags&originUnknown != 0 }
