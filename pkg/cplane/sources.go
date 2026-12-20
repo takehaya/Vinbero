@@ -385,6 +385,10 @@ func (t *sourceTracker) handOver(next *sourceTracker) {
 		next.mu.Lock()
 		next.paths, next.gen, next.replayStart, next.overflowed = t.paths, t.gen, t.replayStart, t.overflowed
 		next.traps = slices.Clone(t.traps)
+		// A copy of the named groups is enough: while a replay is
+		// unpublished, the input is not ready (beginInputReplay), so no
+		// apply names or moves a sourced group on this tracker
+		// (groupsLiveLocked).
 		if next.unpublished = t.unpublished; t.unpublished {
 			next.inherited, next.takenOut = make(map[uint64]map[string]string, len(t.named)), nil
 			for h, named := range t.named {
