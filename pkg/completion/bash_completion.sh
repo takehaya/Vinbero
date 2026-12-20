@@ -14,7 +14,8 @@
 
 # __{{prog}}_split sets __vinbero_completion_words to the words of the line up
 # to the cursor, the last of them being the word under the cursor, and leaves
-# redirections out. bash splits COMP_WORDS also at the characters of
+# redirections out. It sets __vinbero_completion_typed_word to the
+# blank-separated word under the cursor, up to the cursor. bash splits COMP_WORDS also at the characters of
 # COMP_WORDBREAKS, such as "@" in a URL or "<": the pieces are joined where no
 # blank separates them, and the words then split at redirections. It fails when
 # the cursor is on a redirection.
@@ -39,6 +40,7 @@ __{{prog}}_split() {
             __vinbero_completion_blank[${#__vinbero_completion_blank[@]} - 1]+=$__vinbero_completion_piece
         fi
     done
+    __vinbero_completion_typed_word=${__vinbero_completion_blank[${#__vinbero_completion_blank[@]} - 1]}
     __vinbero_completion_words=()
     for __vinbero_completion_piece in "${__vinbero_completion_blank[@]}"; do
         __{{prog}}_scan "$__vinbero_completion_piece"
@@ -189,14 +191,15 @@ __vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*
 # substitution in the value of a variable or in the word.
 __vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))|^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*'\''[^'\'']*\$(\[|\(\(|\{[A-Za-z0-9_]*(\[([^]0-9@*]|[0-9@*]+([^]0-9]|\][^}]))|[^][A-Za-z0-9_}][^}]*\}))[^'\'']*$|^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*\$'\''([^'\''\\]|\\.)*\$(\[|\(\(|\{[A-Za-z0-9_]*(\[([^]0-9@*]|[0-9@*]+([^]0-9]|\][^}]))|[^][A-Za-z0-9_}][^}]*\}))([^'\''\\]|\\.)*\\?$'
 
-# __{{prog}}_literal_dir reports whether the word $1 is plain text with an open
-# single quote, and its directory exists as typed. bash then completes in that
-# directory and evaluates nothing.
+# __{{prog}}_literal_dir reports whether the word $1 ends in an open single
+# quote, and the directory of the text after that quote exists as it is. bash
+# completes that text alone, and then evaluates nothing. Before the quote may
+# stand plain text and closed single quotes, also $'...' without a backslash.
 __{{prog}}_literal_dir() {
-    local __vinbero_completion_before=${1%%"'"*} __vinbero_completion_after=${1#*"'"}
-    [[ $1 == *"'"*/* && $__vinbero_completion_before != *[\"\\\$\`~]* && $__vinbero_completion_after != *"'"* ]] || return 1
-    __vinbero_completion_before+=$__vinbero_completion_after
-    [[ -d ${__vinbero_completion_before%/*} ]]
+    local __vinbero_completion_open=${1##*"'"}
+    [[ $__vinbero_completion_open == */* && $__vinbero_completion_open != *\\* ]] || return 1
+    __{{prog}}_matches "${1%"'"*}" '^([^'\''"\\$`]|'\''[^'\'']*'\''|\$'\''[^'\''\\]*'\'')*\$?$' &&
+        [[ -d ${__vinbero_completion_open%/*} ]]
 }
 
 # __{{prog}}_ifs_readonly reports whether IFS is read-only, so that it can be
@@ -294,18 +297,24 @@ __{{prog}}_variables() {
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
         local __vinbero_completion_cur __vinbero_completion_line __vinbero_completion_word
+        local __vinbero_completion_typed_word __vinbero_completion_split=0
         local -a __vinbero_completion_words
         if ! __{{prog}}_ifs_readonly; then
             local IFS=$' \t\n'
         fi
         COMPREPLY=()
+        __{{prog}}_split || __vinbero_completion_split=1
         # Without candidates bash completes a file name, also for a
-        # redirection. bash 3.2 has no compopt.
-        if __{{prog}}_matches "${COMP_WORDS[COMP_CWORD]}" "$__vinbero_completion_unsafe_path" &&
-            ! __{{prog}}_literal_dir "${COMP_WORDS[COMP_CWORD]}"; then
+        # redirection, from the text before the cursor. bash splits COMP_WORDS
+        # also inside a substitution, so the whole word is checked. bash 3.2
+        # has no compopt.
+        if __{{prog}}_matches "$__vinbero_completion_typed_word" "$__vinbero_completion_unsafe_path" &&
+            ! __{{prog}}_literal_dir "$__vinbero_completion_typed_word"; then
             compopt +o bashdefault +o default 2>/dev/null
         fi
-        __{{prog}}_split || return
+        if [[ $__vinbero_completion_split -ne 0 ]]; then
+            return 1
+        fi
         __vinbero_completion_word=$((${#__vinbero_completion_words[@]} - 1))
         __vinbero_completion_cur=${__vinbero_completion_words[__vinbero_completion_word]}
         __vinbero_completion_words=("${__vinbero_completion_words[@]:0:__vinbero_completion_word}")

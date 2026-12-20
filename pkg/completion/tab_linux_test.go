@@ -255,6 +255,10 @@ func TestRealTabRunsNoSubstitution(t *testing.T) {
 			"-- " + sub + "/", `-- "` + sub + `/`, "-- ${y:-" + sub + "}/", "-- $a[x]/", "-- ${a[x]}/", "-- $[x]/", "-- ${x@P}/", "-- `touch side-effect`/",
 			">$[x]/", "-- #$[x]/", "-- '$[x]/", "-- $'" + sub + "/", "-- '${a[x]}/", "-- '${x@P}/", "-- '${y-" + sub + "}/", "-- 'a${y/b/" + sub + "}/", "-- '${y#" + sub + "}/", "-- '${a[" + sub + "]/", `-- "it's ` + sub + "/", "-- 'a'" + sub + "/", `-- $'a\'b'` + sub + "/", `-- "a"'b'"` + sub + "/",
 			"-- '$[x]'/", "-- '${a[x]}'/", "-- '${y-" + sub + "}'/", `-- \$[x]/`, `-- \${a[x]}/`, `-- "\${a[x]}"/`, "-- $'${a[x]}/", "-- $'\\'${a[x]}/",
+			// Closed quotes, and the cursor inside them: the shells complete the
+			// text before the cursor.
+			`-- "` + sub + `/x"`, `-- "` + sub + `/x"` + left(2), "-- '${y-" + sub + "}/x'" + left(2), "-- '${a[x]}/x'" + left(2),
+			"-- " + sub + "/x" + left(1), `-- a"` + sub + `"/x`,
 		} {
 			if words[0] == '>' && sh.binary() == "zsh" {
 				continue // zsh completes a redirection without the script
@@ -266,15 +270,16 @@ func TestRealTabRunsNoSubstitution(t *testing.T) {
 	}
 }
 
-// Without candidates the shells complete a file name.
+// Without candidates the shells complete a file name. bash completes the text
+// after an open quote.
 func TestRealTabCompletesFileNames(t *testing.T) {
 	const setup = "mkdir dir '${a-b}'; touch dir/unique-name '${a-b}/unique-name'; bindkey '^I' complete-word 2>/dev/null"
 	for _, sh := range interactiveShells() {
-		for _, dir := range []string{"dir", "~/dir", "$HOME/dir", "${HOME}/dir", "'${a-b}", "'${a-b}'", `\${a-b}`, `"\${a-b}"`} {
+		for _, dir := range []string{"dir", "~/dir", "$HOME/dir", "${HOME}/dir", "'${a-b}", "'${a-b}'", `\${a-b}`, `"\${a-b}"`, "$'${a-b}", "'.'/'${a-b}"} {
 			t.Run(sh.name+"/"+dir, func(t *testing.T) {
 				line := testProg + " sid delete -- " + dir + "/uniq"
 				want := line + "ue-name"
-				if strings.Count(dir, "'") == 1 {
+				if strings.Count(dir, "'")%2 == 1 {
 					want += "'"
 				}
 				// The shells quote the name in their own ways, so compare the
@@ -302,6 +307,18 @@ func expandWords(t *testing.T, sh interactiveShell, line string) string {
 		t.Fatalf("expanding %q: %v", line, err)
 	}
 	return string(out)
+}
+
+// bash checks only the text after an open quote for a directory. A directory
+// named like the whole word must not keep it from being evaluated.
+func TestRealTabRunsNoSubstitutionNextToADirectory(t *testing.T) {
+	const word = "${y-$(touch side-effect)}"
+	for _, sh := range interactiveShells() {
+		t.Run(sh.name, func(t *testing.T) {
+			typeTab(t, sh, "mkdir 'a"+word+"'; bindkey '^I' complete-word 2>/dev/null",
+				testProg+" sid delete -- a'"+word+"/\t\t")
+		})
+	}
 }
 
 // The word that names the program resolves as in the shell, also when the
