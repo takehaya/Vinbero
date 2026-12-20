@@ -711,17 +711,16 @@ func TestDroppedEventWithoutIdentityIsStrict(t *testing.T) {
 	p.worker.onDrop(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{
 		Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Sequence: m.seq.Add(1), Route: &v1.PluginRoute{Family: "vpnv4"},
 	}}})
-	p.ops.mu.Lock()
-	strict := p.ops.inputCleanupStrict
-	p.ops.mu.Unlock()
-	if !strict {
-		t.Fatal("the loss is not strict")
-	}
+	// The drop arms the sweeper, whose cleanup may run before or after
+	// this point and clears the strict flag once it succeeds: judge the
+	// loss by what a cleanup leaves. A sparing one keeps "x", which names
+	// a source.
+	p.input.sweeper.waitIdle()
 	if err := p.ops.cleanupInput(); err != nil {
 		t.Fatal(err)
 	}
 	if got := v4(ops); len(got) != 0 {
-		t.Fatalf("a strict cleanup kept %v", got)
+		t.Fatalf("the loss is not strict: the cleanup kept %v", got)
 	}
 }
 
