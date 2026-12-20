@@ -120,7 +120,8 @@ func TestDecodeEVPN_RT3(t *testing.T) {
 }
 
 // An RT3 with no PMSI Tunnel attribute still decodes: the End.DT2M SID comes
-// from the L2 Service TLV and the transposition label defaults to 0. This is
+// from the L2 Service TLV, whose SID signals no transposition and so needs no
+// label field. This is
 // untrusted wire input (a peer may omit or vary the PMSI), so it must not panic
 // or drop the SID.
 func TestDecodeEVPN_RT3NoPmsi(t *testing.T) {

@@ -63,8 +63,7 @@ func TestDecodeSRv6SID_Transposition(t *testing.T) {
 		t.Errorf("decodeSRv6SID with transposition = %q, want %q", got, want)
 	}
 
-	// Without the label the bare locator must come back unchanged, so a
-	// non-transposing peer is unaffected.
+	// A label that is present and 0 rebuilds function 0.
 	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != "fd00:200::" {
 		t.Errorf("decodeSRv6SID transposition with zero label = %q, want fd00:200::", got)
 	}

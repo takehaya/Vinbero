@@ -132,7 +132,7 @@ service SID は RFC 9252 §4 の transposition で運ばれ、SID の一部が M
 - VPNv4 / VPNv6: NLRI の 20 bit の label。
 - EVPN: 24 bit のフィールド全体。RT2 と per-EVI の RT1 は NLRI の MPLS Label、RT3 は PMSI Tunnel attribute の label、per-ES の RT1 は ESI Label extended community の label を使います。
 
-transposition length がこの幅を超える SID と、転置が locator (block と node) の中から始まる SID は無効として使いません。転置されるのは function か argument で、locator の中を書き換える転置は、EVPN では受信側が導く送信元まで変えてしまうためです。label フィールドの無い経路 (MUP と opaque の NLRI、PMSI Tunnel attribute の無い RT3、ESI Label の無い per-ES の RT1) では、transposition を示す SID を無効とします。転置された bit を運ぶ場所が無く、SID を組み立てられないためです (RFC 9252 §7)。
+transposition length がこの幅を超える SID と、転置が locator (block と node) の中から始まる SID は無効として使いません。転置されるのは function か argument で、locator の中を書き換える転置は、EVPN では受信側が導く送信元まで変えてしまうためです。label フィールドの無い経路 (MUP と opaque の NLRI、PMSI Tunnel attribute の無い RT3、ESI Label の無い per-ES の RT1) では、transposition を示す SID を無効とします。転置された bit を運ぶ場所が無く、SID を組み立てられないためです (RFC 9252 §7)。SID Structure に locator の長さが無い EVPN の SID は、送信元を導くときと同じく locator を /48 とみなして判定します。MUP の ISD だけは、届いたままの SID と SID Structure を残します。セッションの install には使わず、より短い ISD への切り替えを止めるためです (後述)。
 
 Prefix-SID attribute に経路の種類の Service TLV (VPN と MUP は L3、EVPN は L2) が複数あるときは、最初の 1 つだけを見ます (RFC 9252 §7)。最初の TLV に使える SID が無ければ、後の TLV の SID は使わず、その経路は SID を持たないものとして扱います。endpoint behavior と custom の Sub-Sub-TLV も、SID と同じ Information Sub-TLV から取ります。
 
@@ -265,7 +265,7 @@ flowchart LR
     RT4["RT4 Ethernet Segment"] --> ESI["esi_map に DF を書く<br/>(service SID なし)"]
 ```
 
-受信側は、RT2 の SID から広報した PE の outer source を導き、remote MAC の学習 (`bd_peer_reverse_map`) の鍵にします。outer source は SID を locator の長さで切ったアドレスで、長さは SID Structure Sub-Sub-TLV の locator block と locator node から取り、SID Structure が無ければ /48 とします。そのため Vinbero は RT2 の SID に SID Structure を付けて広報します。SID を運ぶ RT1 (per-EVI) と RT3 にも同じ SID Structure を付けます。Vinbero の受信側はこの 2 つから outer source を導きませんが、SID の構造は経路の種類によらず同じだからです。auto-advertise では binding の `default_locator` の、`vbctl bgp` の RPC による広報では SID を含む登録済みの locator の block、node、function の長さを載せ、argument 長は End.DT2U と End.DT2M が argument を使わないので 0 にします。Vinbero が実際に送る outer source は `bgp.global.source_locator` の prefix なので、その prefix のアドレスが `default_locator` の locator 部分と異なると、受信側の導く送信元と一致しません。この場合 bridge domain を有効にするときに warning を出します。
+受信側は、RT2 の SID から広報した PE の outer source を導き、remote MAC の学習 (`bd_peer_reverse_map`) の鍵にします。outer source は SID を locator の長さで切ったアドレスで、長さは SID Structure Sub-Sub-TLV の locator block と locator node から取り、SID Structure が無ければ /48 とします。そのため Vinbero は RT2 の SID に SID Structure を付けて広報します。SID を運ぶ RT1 (per-EVI) と RT3 にも同じ SID Structure を付けます。Vinbero の受信側がこの鍵に使うのは RT2 の outer source だけですが、SID の構造は経路の種類によらず同じだからです。auto-advertise では binding の `default_locator` の、`vbctl bgp` の RPC による広報では SID を払い出した locator (払い出しの記録が無ければ、SID を含む登録済みの locator のうち最も長いもの) の block、node、function の長さを載せ、argument 長は End.DT2U と End.DT2M が argument を使わないので 0 にします。Vinbero が実際に送る outer source は `bgp.global.source_locator` の prefix なので、その prefix のアドレスが `default_locator` の locator 部分と異なると、受信側の導く送信元と一致しません。この場合 bridge domain を有効にするときに warning を出します。
 
 ### 受信経路のインストール (RT2 / RT3)
 
@@ -385,7 +385,7 @@ MUP は経路の種類で役割が分かれ、方向ごとにペアになりま�
 
 ペアは downlink が T1ST + ISD、uplink が T2ST + DSD です。T1ST は TEID を exact 値で運びますが、T2ST は TEID を可変長 prefix で運び (EndpointAddressLength が endpoint と TEID の有効ビットを覆う)、1 経路で TEID 範囲を集約できます。これが uplink の data plane の選択を決めます。
 
-TEID が 0 の T1ST は、MUP draft が malformed として treat-as-withdraw を求めるので、セッションとして扱いません。applier はその UE prefix ({RD, prefix}) のセッションを TEID によらず撤去し、何も install しません。
+TEID が 0 の T1ST は、MUP draft が malformed として treat-as-withdraw を求めるので、セッションとして扱いません。applier は何も install せず、同じ path (peer と path ID) が前に広報した {RD, prefix} のセッションを TEID によらず撤去します。NLRI の鍵に TEID は入らず、新しい広報が前の広報を置き換えるためです。import RT がどの VRF にも一致しなくなった T1ST の再広報も同じ扱いです。別の peer の path から入れたセッションは、TEID が一致するときだけ撤去します。SDK の MUP controller も TEID が 0 の T1ST を使いません。
 
 ```mermaid
 flowchart LR

@@ -120,8 +120,9 @@ func TestDecodeSRv6SID_WrongServiceTLVTypeIgnored(t *testing.T) {
 // An L3 transposition offset inside the locator (TO < LBL+LNL) would let
 // the VPN label rewrite the locator itself; such a structure is invalid.
 func TestDecodeSRv6SID_L3TranspositionIntoLocatorSkipsTLV(t *testing.T) {
-	st := gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 16, 0)
-	sid := netip.MustParseAddr("fd00:aaaa:b002::")
+	// Bits 32-47 are zero, so only the locator check can refuse this one.
+	st := gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 16, 32)
+	sid := netip.MustParseAddr("fd00:aaaa::")
 	info := gobgppkt.NewSRv6InformationSubTLV(sid, gobgppkt.END_DT4, st)
 	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributePrefixSID(
 		gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, info))}
