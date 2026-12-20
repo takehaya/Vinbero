@@ -634,3 +634,20 @@ func TestGracefulRestart_IDOfARemovedGroupATriggerNamesIsNotReused(t *testing.T)
 		}
 	}
 }
+
+// A trigger the sweep could not remove that another owner holds by now is
+// dropped from the record also while this run has paths for its prefix.
+func TestGracefulRestart_TriggerOfAnotherOwnerIsForgottenWhileThePrefixHasPaths(t *testing.T) {
+	fh := earlierRun()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	fh.v4owners["10.0.0.0/24"] = bpf.OwnerRPC
+	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
+	if _, err := a.SweepRetained(); err != nil {
+		t.Fatalf("SweepRetained = %v", err)
+	}
+	a.vpnMu.Lock()
+	defer a.vpnMu.Unlock()
+	if a.retained != nil {
+		t.Errorf("retained triggers = %v, want none: another owner holds the entry", a.retained.triggers)
+	}
+}

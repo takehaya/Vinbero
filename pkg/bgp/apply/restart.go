@@ -321,13 +321,13 @@ func (a *Applier) sweepRetainedTriggerLocked(r *retainedState, dk vpnDestKey, d 
 	case d != nil && d.triggerWritten:
 		delete(r.triggers, dk)
 		return triggerDone
-	case d != nil && len(d.paths) > 0:
-		return triggerPending
-	case d != nil && a.triggerStillOursLocked(dk):
-		return triggerRetiring
-	case d != nil:
+	case d != nil && !a.triggerStillOursLocked(dk):
 		delete(r.triggers, dk)
 		return triggerDone
+	case d != nil && len(d.paths) > 0:
+		return triggerPending
+	case d != nil:
+		return triggerRetiring
 	}
 	err := a.deleteTrigger(dk.vrf, dk.family, dk.prefix)
 	if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
