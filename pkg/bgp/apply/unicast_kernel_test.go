@@ -161,8 +161,8 @@ type failingList struct{ *refusingFib }
 
 func (failingList) List() ([]fib.Route, error) { return nil, netlink.ErrDumpInterrupted }
 
-// Without a listing, only a pending prefix with a next hop in a connected
-// network is written; the error asks for another call, and that one, which
+// Without a listing, a route the kernel may still hold is not written again, and
+// a pending prefix only when its next hop is in a connected network; the error asks for another call, and that one, which
 // connects nothing, leaves the pending prefixes to their own retries.
 func TestUnicastKernelChangesWithoutListing(t *testing.T) {
 	kf := newRefusingFib()
@@ -188,6 +188,34 @@ func TestUnicastKernelChangesWithoutListing(t *testing.T) {
 		}
 	}
 	wantGateway(t, kf, hopA)
+}
+
+// dropOnList is a refusingFib that loses a route, and refuses its next hop from
+// then on, just before its routes are listed.
+type dropOnList struct {
+	*refusingFib
+	lose netip.Prefix
+	via  netip.Addr
+}
+
+func (f dropOnList) List() ([]fib.Route, error) {
+	f.refuse[f.via] = true
+	f.removeOutside(f.lose)
+	return f.refusingFib.List()
+}
+
+// A route written again for its removal, and lost unreported right after, is
+// restored by the listing that shows it missing.
+func TestUnicastKernelRouteLostAgain(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, dropOnList{kf, sharedPrefix, hopA}, false, zap.NewNop())
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	kf.removeOutside(sharedPrefix)
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Gone: []netip.Prefix{sharedPrefix}, Missed: true}); err != nil {
+		t.Fatalf("kernelRoutesChanged = %v", err)
+	}
+	wantGateway(t, kf, hopB)
 }
 
 // One interface can carry many prefixes: its loss is one log line, and each
