@@ -283,8 +283,9 @@ plugin が headend を書く VRF は plugin の設定で決まり、claimed path
 plugin が停止・復元失敗していても claim を保持している間は built-in に切り替えません。
 
 unregister と forget の Refresh では behavior claim を保持し、その claim に該当する保持経路の再広告を防ぎます。
-Refresh は NLRI ごと (VPN では prefix ごと) に、扱いの変わった path を到着した順に渡し、最も新しい
-path は claim されていなければ配送済みでも渡し直します。宛先ごとに最後の広告だけを残す applier に、最も新しい path を残すためです。
+Refresh は扱いの変わらない path も渡し直すので、forget は委譲を持っていた plugin のときだけ Refresh します。
+Refresh は NLRI ごと (VPN では prefix ごと) に、配送をやめる path を source の順に withdraw し、
+配送を始める path を到着した順に渡し、最も新しい path は claim されていなければ配送済みでも渡し直します。宛先ごとに最後の広告だけを残す applier に、最も新しい path を残すためです。
 claim の解放そのものでは replay しません。
 解放後の live 更新、Refresh、RIB replay は現在の claim と delegation に従うため、保持中の独自 behavior の path も built-in に再配送され得ます。
 独自 path 自身の再広告は必要ありません。
@@ -1611,8 +1612,10 @@ module の変更だけで同じ設定の意味が変わる場合まで、観測�
   管理情報を保持します。
   削除は manifest、module、directory の sync の順に進むので、どの段階で
   失敗したかで結果が分かれます。manifest の unlink 前なら restart が
-  plugin を持ち帰り (状態は flush 済みなので空から再開するだけです)、
-  unlink 後なら restart には既に見えません。
+  manifest を読み直します。running だった plugin は flush 済みの空の状態から
+  再開し、unrestored だった plugin は restore をやり直します。ipv4_unicast を
+  挙げる manifest のように原因が残っていれば再び unrestored になり、claim と
+  委譲をまた予約します。unlink 後なら restart には既に見えません。
 - forget は store を消してから claim と委譲を解放します。store 削除が失敗すると
   error を返し、claim、委譲、unrestored の記録、slot / locator の予約、map の状態は
   すべて残るので、retry できます。store 側は失敗の段階次第で、manifest の
@@ -1689,9 +1692,11 @@ stateDiagram-v2
   結末です。pinned state だけが残り、claim が予約されないのでその codepoint の
   経路は built-in へ流れます。不変条件の表の persist 失敗の行が対処です。
 - flush 済み manifest 残存は、unregister の flush が成功した後に store 削除
-  だけ失敗し、かつ manifest の unlink 前だった状態です。plugin は dead として
-  registry に残り、unregister を retry できます。restart は空の
-  state で plugin を持ち帰ります。unlink 後の失敗なら manifest は無いので
+  だけ失敗し、かつ manifest の unlink 前だった状態です。running だった plugin は
+  dead として registry に残り、unrestored だった plugin は unrestored のまま
+  残ります。どちらも unregister を retry できます。restart は manifest を
+  読み直し、running だった plugin は空の state で再開し、unrestored だった
+  plugin は restore をやり直します。unlink 後の失敗なら manifest は無いので
   未登録と同じです。
 
 restore 中に publish 後の persist 失敗が起きたときの二重表示は、instance が
