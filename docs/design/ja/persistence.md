@@ -486,18 +486,19 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 ## 一括削除 (`vinbero ... flush`)
 
-pin 有効で運用すると「全部一旦クリアしたい」場面が出ます。各 service に `flush` サブコマンドがあり、**`--yes` フラグ必須**で全エントリ一掃できます (`--yes=false` は何も削除せずエラー終了)。`--yes false --bd-id 100` のようにフラグ以外の余分な語がある場合も、何も削除せずエラー終了します:
+pin 有効で運用すると「全部一旦クリアしたい」場面が出ます。次の 7 つのコマンドには `flush` サブコマンドがあり、**`--yes` フラグ必須**でエントリをまとめて削除できます (`--yes=false` は何も削除せずエラー終了)。`vrf` など、ほかのコマンドにはありません。`hl2` と `vt` 以外の flush は、BGP や plugin が書いたエントリを残します (`hl2` と `vt` のエントリには owner の記録がありません)。`--yes false --bd-id 100` のようにフラグ以外の余分な語がある場合も、何も削除せずエラー終了します:
 
 ```bash
 vinbero sid flush --yes              # SID function + aux
-vinbero hv4 / hv6 flush --yes --all-vrfs  # L3 Headend (省略すると global VRF だけ)
+vinbero hv4 flush --yes --all-vrfs   # L3 Headend v4 (--all-vrfs を省略すると global VRF だけ)
+vinbero hv6 flush --yes --all-vrfs   # L3 Headend v6 (同上)
 vinbero hl2 flush --yes              # L2 Headend
 vinbero peer flush --yes --bd-id 100 # 部分フラッシュ (BD 単位)
 vinbero fdb flush --yes --keep-static # 動的学習だけ消す
 vinbero vt flush --yes --table-id 5  # 部分フラッシュ (table 単位)
 ```
 
-Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete` + aux 解放という流れ。`pin_maps: true` の場合、削除結果は kernel map に即反映されるので **次回起動時にも空のまま** です。rm -rf で pin dir を吹き飛ばすより、schema を保ったまま state だけクリアしたいときに使えます。
+Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete` + aux 解放という流れ。`pin_maps: true` の場合、削除結果は kernel map に即反映されるので、**消したエントリは pin した map からは戻りません**。ただし動的学習の FDB エントリは、Linux bridge に MAC が残っていれば、次回起動時に bridge から学習し直すことがあります。rm -rf で pin dir を吹き飛ばすより、schema を保ったまま state だけクリアしたいときに使えます。
 
 ### `BPF_F_RDONLY_PROG` への移行
 

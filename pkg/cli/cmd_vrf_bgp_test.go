@@ -105,6 +105,15 @@ func TestRenderFamilies(t *testing.T) {
 	if got != want {
 		t.Errorf("renderFamilies mismatch\n got: %s\nwant: %s", got, want)
 	}
+	// A map is walked in an order that changes from call to call, so families
+	// can come out sorted by luck. Repeat with more of them.
+	many := map[string]*v1.VrfBgpFamily{"vpnv6": {}, "vpnv4": {}, "mup_ipv6": {}, "mup_ipv4": {}, "evpn": {}}
+	want = "evpn=[]; mup_ipv4=[]; mup_ipv6=[]; vpnv4=[]; vpnv6=[]"
+	for i := range 64 {
+		if got := renderFamilies(many); got != want {
+			t.Fatalf("call %d: families are not in alphabetical order\n got: %s\nwant: %s", i, got, want)
+		}
+	}
 	if renderFamilies(nil) != "-" {
 		t.Errorf("nil families should render as %q", "-")
 	}
