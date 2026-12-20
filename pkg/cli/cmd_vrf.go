@@ -37,7 +37,7 @@ func vrfCommand() *cli.Command {
 				Usage: "Create (or adopt) a kernel VRF device; allocates the VRF's vrf_id",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "name", Required: true, Usage: "VRF name"},
-					&cli.UintFlag{Name: "table-id", Required: true, Usage: "Routing table ID"},
+					&cli.UintFlag{Name: "table-id", Required: true, Usage: "Routing table ID (not 253, 254 or 255, which the kernel reserves)"},
 					&cli.StringFlag{Name: "members", Usage: "Member interfaces (comma-separated)"},
 					&cli.BoolFlag{Name: "enable-l3mdev-rule", Usage: "Add the l3mdev ip rule if it is missing (the default while the VRF has ACs); =false opts out"},
 					&cli.BoolFlag{Name: "no-unreachable-default", Usage: "Do not add the unreachable default routes to the table (a miss then goes on to the main table)"},
