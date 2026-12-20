@@ -249,6 +249,7 @@ func TestRealTabResolvesTheProgram(t *testing.T) {
 			{"variables in braces", link("$HOME/alt") + "dir=alt", `"${HOME}/${dir}"/` + p, false},
 			{"number sign and dollar", link("$HOME/a#1/b$"), "~/a#1/b$/" + p, false},
 			{"dollar before a dot", link("$HOME/a$.1"), "~/a$.1/" + p, false},
+			{"dollar before a plus or a brace", link("$HOME/a$+/b$}"), "~/a$+/b$}/" + p, false},
 			{"wide blank", link("$HOME/会議　資料"), "~/会議　資料/" + p, false},
 			{"braces around one word", link("$HOME/a{b}"), "~/a{b}/" + p, false},
 			{"quoted dollar", link("$HOME/b$"), `"$HOME/b$"/` + p, false},

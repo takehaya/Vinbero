@@ -56,8 +56,8 @@ __{{prog}}_split() {
 # Matches a word whose expansion runs nothing: plain characters, which may form
 # braces or a file name pattern, backslash escapes, quotes, and $name, ${name}
 # or ${name[@]} outside single quotes. A "~" at its start expands too. A "$" is
-# itself before one of "/.,:%" and at the end of the word or of the quotes.
-__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[/.,:%])*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[/.,:%])+\$?$'
+# itself before one of "]/.,:%+~=^}" and at the end of the word or of the quotes.
+__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[]/.,:%+~=^}])*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[]/.,:%+~=^}])+\$?$'
 
 # Matches a word that bash, when it completes a file name, would evaluate beyond
 # $name, ${name} and ${name[0]}: what quotes do not make literal, and, since bash
