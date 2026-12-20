@@ -70,9 +70,10 @@ func unicastEvent(peer string) bgp.RouteEvent {
 	return ev
 }
 
-// The unicast and MUP appliers keep the last advertisement of a destination and
-// drop the destination when that path is withdrawn. A refresh leaves them with
-// the newest path, whatever claim ended, and does not pass through an older one.
+// An applier may keep only the last advertisement of a destination, as the MUP
+// one does for a session, and drop the destination when that path is withdrawn.
+// A refresh leaves it with the newest path, whatever claim ended, and does not
+// pass through an older one.
 func TestRefreshBuiltinClaimsLeavesTheNewestPathInPlace(t *testing.T) {
 	const a, b = "2001:db8::9", "2001:db8::5" // sorted against their arrival
 	for _, tc := range []struct {
