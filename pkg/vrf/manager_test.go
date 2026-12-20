@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type fakeProg struct {
@@ -400,8 +402,8 @@ func TestManager_Reconcile(t *testing.T) {
 }
 
 // A runtime AC whose interface is gone is skipped so it cannot block other
-// ACs; an AC that was never marked runtime (config-declared) stays fatal, as
-// does a resolve failure that says nothing about the interface.
+// ACs; a config-declared AC that has never resolved stays fatal, as does a
+// resolve failure that says nothing about the interface.
 func TestManager_Reconcile_SkipsVanishedRuntimeAC(t *testing.T) {
 	gone := func(names map[string]uint32) func(string) (uint32, error) {
 		return func(n string) (uint32, error) {
@@ -429,12 +431,101 @@ func TestManager_Reconcile_SkipsVanishedRuntimeAC(t *testing.T) {
 
 	_, _ = m.AddAC("a", AC{"cfg0", 0})
 	if err := m.Reconcile(gone(map[string]uint32{"vb0": 20, "vb1": 21}), &fakeProg{}); err == nil {
-		t.Error("an unmarked (config-declared) AC with a missing interface must stay fatal")
+		t.Error("a config-declared AC that never resolved must stay fatal")
 	}
 
 	m.RemoveAC("a", AC{"vb0", 0})
 	if m.IsRuntimeAC("a", AC{"vb0", 0}) {
 		t.Error("RemoveAC kept the runtime mark")
+	}
+}
+
+// A config-declared AC whose interface is deleted after a reconcile programmed
+// it is skipped, with one warning, so it does not fail the changes of the
+// other ACs; it takes effect again once the interface is back.
+func TestManager_Reconcile_SkipsVanishedConfigAC(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"eth1.100": 31, "eth2": 32}}
+	core, logs := observer.New(zap.WarnLevel)
+	m := NewManager()
+	m.SetLogger(zap.New(core))
+	m.ifindexExists = k.exists
+	cfg, other := AC{"eth1.100", 0}, AC{"eth2", 0}
+	for name, ac := range map[string]AC{"a": cfg, "b": other} {
+		if _, err := m.AddAC(name, ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idA, _ := m.IDForName("a")
+	idB, _ := m.IDForName("b")
+	reconcile := func(when string, want map[bpf.IngressACKey]uint32) {
+		t.Helper()
+		fp := &fakeProg{}
+		if err := m.Reconcile(k.resolve, fp); err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+		if !maps.Equal(fp.mapping, want) || !fp.enabled {
+			t.Errorf("%s: mapping = %v, enabled %t, want %v, true", when, fp.mapping, fp.enabled, want)
+		}
+	}
+	both := map[bpf.IngressACKey]uint32{{Ifindex: 31}: idA, {Ifindex: 32}: idB}
+	reconcile("start", both)
+
+	delete(k.links, "eth1.100")
+	reconcile("deleted", map[bpf.IngressACKey]uint32{{Ifindex: 32}: idB})
+	// The kernel may give the old ifindex to another interface: the AC's is
+	// gone all the same.
+	k.links["eth9"] = 31
+	reconcile("still deleted", map[bpf.IngressACKey]uint32{{Ifindex: 32}: idB})
+	if n := logs.FilterMessageSnippet("Skipping AC of the config").Len(); n != 1 {
+		t.Errorf("%d warnings for one disappearance, want 1: %v", n, logs.All())
+	}
+	if v, _ := m.Get("a"); !slices.Equal(v.ACs, []AC{cfg}) || m.IsRuntimeAC("a", cfg) {
+		t.Errorf("ACs = %v, runtime %t, want the config AC kept as one of the config", v.ACs, m.IsRuntimeAC("a", cfg))
+	}
+
+	k.links["eth1.100"] = 33
+	reconcile("back", map[bpf.IngressACKey]uint32{{Ifindex: 33}: idA, {Ifindex: 32}: idB})
+
+	// Once removed, the AC has no past: adding it again needs the interface.
+	delete(k.links, "eth1.100")
+	m.RemoveAC("a", cfg)
+	reconcile("removed", map[bpf.IngressACKey]uint32{{Ifindex: 32}: idB})
+	if _, err := m.AddAC("a", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
+		t.Errorf("re-added without its interface: %v, want ErrInterfaceGone", err)
+	}
+}
+
+// A config-declared AC whose interface still exists under another name, or
+// may, is not skipped: the port keeps receiving packets, which without its
+// entry would be classified into the global VRF.
+func TestManager_Reconcile_RenamedConfigACIsFatal(t *testing.T) {
+	busy := errors.New("EMFILE")
+	for name, exists := range map[string]func(uint32) (bool, error){
+		"renamed": func(idx uint32) (bool, error) { return idx == 31, nil },
+		"unknown": func(uint32) (bool, error) { return false, busy },
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := &kernelNames{links: map[string]uint32{"eth1": 31}}
+			m := NewManager()
+			m.ifindexExists = exists
+			if _, err := m.AddAC("a", AC{"eth1", 0}); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+				t.Fatal(err)
+			}
+			k.links = map[string]uint32{"lan1": 31}
+			fp := &fakeProg{}
+			if err := m.Reconcile(k.resolve, fp); !errors.Is(err, ErrInterfaceGone) {
+				t.Errorf("Reconcile = %v, want ErrInterfaceGone", err)
+			}
+			if fp.mapping != nil {
+				t.Errorf("the data plane was rewritten to %v", fp.mapping)
+			}
+		})
 	}
 }
 
