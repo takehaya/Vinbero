@@ -3,8 +3,6 @@ package config
 import (
 	"errors"
 	"fmt"
-	"io"
-	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -116,88 +114,6 @@ type Config struct {
 	Configpath string `yaml:"-"`
 }
 
-// ExtensionKeyPrefix marks a top-level key Load leaves alone, so a file can
-// hold YAML anchors under it (x-anchors: {...}) and refer to them below.
-const ExtensionKeyPrefix = "x-"
-
-// UnmarshalYAML decodes the top level, where a key that starts with
-// ExtensionKeyPrefix is skipped and any other unknown key is refused as
-// Load's decoder refuses one below it. Like VRFsConfig's, it takes the
-// unmarshal function so the fields decode with Load's decoder.
-func (c *Config) UnmarshalYAML(unmarshal func(any) error) error {
-	type config Config
-	var p struct {
-		config `yaml:",inline"`
-		Rest   map[string]yaml.Node `yaml:",inline"`
-	}
-	p.config = config(*c)
-	// A *yaml.TypeError lists what is wrong below the top level; the
-	// unknown keys at the top level are added to it, so one run names
-	// every unknown key.
-	err := unmarshal(&p)
-	var below *yaml.TypeError
-	if err != nil && !errors.As(err, &below) {
-		return err
-	}
-	*c = Config(p.config)
-	var root nodeOf
-	if err := unmarshal(&root); err != nil {
-		return err
-	}
-	errs := unknownTopLevelKeys(root.n, p.Rest)
-	if below != nil {
-		errs = append(errs, below.Errors...)
-	}
-	if len(errs) == 0 {
-		return nil
-	}
-	slices.SortStableFunc(errs, func(a, b string) int { return errorLine(a) - errorLine(b) })
-	return &yaml.TypeError{Errors: errs}
-}
-
-// errorLine is the line a yaml.TypeError entry starts with ("line N: ..."),
-// or 0.
-func errorLine(e string) int {
-	var line int
-	if _, err := fmt.Sscanf(e, "line %d:", &line); err != nil {
-		return 0
-	}
-	return line
-}
-
-// nodeOf keeps the node it is decoded from: unmarshal fills a yaml.Node
-// field, but not a *yaml.Node it is handed.
-type nodeOf struct{ n *yaml.Node }
-
-func (o *nodeOf) UnmarshalYAML(n *yaml.Node) error {
-	o.n = n
-	return nil
-}
-
-// unknownTopLevelKeys reports each key of rest, the keys no field took,
-// that is not an extension, at the line root has it on (at root's own line
-// for one it takes through a merge).
-func unknownTopLevelKeys(root *yaml.Node, rest map[string]yaml.Node) []string {
-	var errs []string
-	report := func(line int, key string) {
-		if !strings.HasPrefix(key, ExtensionKeyPrefix) {
-			errs = append(errs, fmt.Sprintf("line %d: field %s not found in type config.Config", line, key))
-		}
-		delete(rest, key)
-	}
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		if k := root.Content[i]; k.Value != "<<" {
-			if _, ok := rest[k.Value]; ok {
-				report(k.Line, k.Value)
-			}
-		}
-	}
-	for _, key := range slices.Sorted(maps.Keys(rest)) {
-		report(root.Line, key)
-	}
-	return errs
-}
-
 // ProberConfig tunes the SRv6 liveness prober for ECMP path groups. The
 // prober needs the BGP applier (--bgp-enabled) and a resolvable encap
 // source; enabling it without either logs a warning and stays off.
@@ -228,14 +144,11 @@ type VRFsConfig struct {
 }
 
 // UnmarshalYAML records whether the file states the policy, whatever value
-// it gives it. It takes the unmarshal function rather than the yaml.Node:
-// Node.Decode starts a decoder of its own, which would accept the unknown
-// keys Load refuses everywhere else, while unmarshal decodes with Load's.
-func (c *VRFsConfig) UnmarshalYAML(unmarshal func(any) error) error {
-	// Named for the section, which unknown-key errors print as its type.
-	type vrfs VRFsConfig
-	p := vrfs(*c)
-	if err := unmarshal(&p); err != nil {
+// it gives it.
+func (c *VRFsConfig) UnmarshalYAML(n *yaml.Node) error {
+	type plain VRFsConfig
+	p := plain(*c)
+	if err := n.Decode(&p); err != nil {
 		return err
 	}
 	*c = VRFsConfig(p)
@@ -243,7 +156,7 @@ func (c *VRFsConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	// alias, or with an empty value, counts the same as one written in
 	// place.
 	var keys map[string]any
-	if err := unmarshal(&keys); err != nil {
+	if err := n.Decode(&keys); err != nil {
 		return err
 	}
 	_, deny := keys["default_deny"]
@@ -798,18 +711,20 @@ func LoadFile(filename string) (*Config, error) {
 	return cfg, nil
 }
 
-// Load parses the YAML input s into a Config. It refuses a key no field
-// takes, naming the key and its line: a misspelled key would otherwise
-// leave its setting at the default without a word.
+// Load parses the YAML input s into a Config. What the decoder would drop
+// without a word, such as a misspelled key, is refused (see checkDocument).
 func Load(s string) (*Config, error) {
 	cfg := Config{}
 	defaults.SetDefaults(&cfg)
 
-	dec := yaml.NewDecoder(strings.NewReader(s))
-	dec.KnownFields(true)
-	// io.EOF is a file with no document, which yaml.Unmarshal took as an
-	// empty config.
-	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+	doc, err := parseDocument(s)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkDocument(doc); err != nil {
+		return nil, err
+	}
+	if err := doc.Decode(&cfg); err != nil {
 		return nil, err
 	}
 	// bgp.peers[] elements do not exist during the pre-unmarshal

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,7 +9,7 @@ import (
 )
 
 // TestLoadRefusesUnknownKeys checks that a key no field takes stops Load
-// with its name and line, at the top level, in each section, under vrfs
+// with its path and line, at the top level, in each section, under vrfs
 // (which decodes through its own UnmarshalYAML) and through a merge, and
 // that a top-level x- key is left alone so it can hold anchors.
 func TestLoadRefusesUnknownKeys(t *testing.T) {
@@ -23,31 +24,39 @@ func TestLoadRefusesUnknownKeys(t *testing.T) {
 		{name: "top-level extension holding anchors", doc: "x-acs: &acs [{interface: eth1}]\nvrfs:\n  entries:\n    - name: a\n      acs: *acs\n"},
 
 		{name: "misspelled default_deny", doc: "vrfs:\n  default_denny: true\n",
-			wantErr: []string{"line 2: field default_denny not found"}},
+			wantErr: []string{"line 2: unknown key vrfs.default_denny"}},
 		{name: "misspelled graceful restart switch", doc: "settings:\n  pin_maps: {enabled: true}\n  graceful_restart:\n    enable: true\n",
-			wantErr: []string{"line 4: field enable not found in type config.GracefulRestartConfig"}},
+			wantErr: []string{"line 4: unknown key settings.graceful_restart.enable"}},
 		{name: "misspelled section", doc: "internal:\n  devices: [eth0]\nvrf:\n  default_deny: true\n",
-			wantErr: []string{"line 3: field vrf not found in type config.Config"}},
+			wantErr: []string{"line 3: unknown key vrf"}},
 		{name: "unknown key under a VRF's AC", doc: "vrfs:\n  entries:\n    - name: a\n      acs:\n        - interface: eth1\n          vlan_id: 10\n",
-			wantErr: []string{"line 6: field vlan_id not found in type config.VRFACConfig"}},
+			wantErr: []string{"line 6: unknown key vrfs.entries[0].acs[0].vlan_id"}},
 		{name: "unknown key under a VRF's bridge", doc: "vrfs:\n  entries:\n    - name: a\n      bridge: {name: br0, bdid: 10}\n",
-			wantErr: []string{"line 4: field bdid not found in type config.VRFBridgeConfig"}},
+			wantErr: []string{"line 4: unknown key vrfs.entries[0].bridge.bdid"}},
 		{name: "unknown key merged into vrfs", doc: "vrfs:\n  <<: {default_denny: true}\n",
-			wantErr: []string{"field default_denny not found"}},
-		{name: "unknown key merged into the top level", doc: "<<: {vrf: {default_deny: true}}\n",
-			wantErr: []string{"line 1: field vrf not found in type config.Config"}},
+			wantErr: []string{"line 2: unknown key vrfs.default_denny"}},
+		{name: "unknown key merged into the top level", doc: "internal: {}\n<<:\n  vrf: {default_deny: true}\n",
+			wantErr: []string{"line 3: unknown key vrf"}},
 		{name: "extension below the top level", doc: "vrfs:\n  x-note: 1\n",
-			wantErr: []string{"line 2: field x-note not found"}},
+			wantErr: []string{"line 2: unknown key vrfs.x-note"}},
 		{name: "unknown key under a peer", doc: "bgp:\n  peers:\n    - neighbor: 192.0.2.1\n      peer_as: 65001\n",
-			wantErr: []string{"line 4: field peer_as not found in type config.BGPPeerConfig"}},
+			wantErr: []string{"line 4: unknown key bgp.peers[0].peer_as"}},
 		{name: "unknown key under a binding family", doc: "bgp:\n  vrf_bindings:\n    - vrf_name: a\n      families:\n        vpnv4:\n          route_target: [{rt: \"65000:1\"}]\n",
-			wantErr: []string{"line 6: field route_target not found in type config.FamilyConfig"}},
+			wantErr: []string{"line 6: unknown key bgp.vrf_bindings[0].families.vpnv4.route_target"}},
 		{name: "field set by the daemon, not the file", doc: "internal:\n  bpf:\n    fiblookuptbidoff: true\n",
-			wantErr: []string{"line 3: field fiblookuptbidoff not found"}},
+			wantErr: []string{"line 3: unknown key internal.bpf.fiblookuptbidoff"}},
 		{name: "fields set by Load", doc: "original: x\nconfigpath: /etc/x.yml\n",
-			wantErr: []string{"line 1: field original not found", "line 2: field configpath not found"}},
+			wantErr: []string{"line 1: unknown key original", "line 2: unknown key configpath"}},
+		{name: "unknown key in an anchor used under vrfs", doc: "x-v: &v\n  default_denny: true\nvrfs: *v\n",
+			wantErr: []string{"line 2: unknown key vrfs.default_denny"}},
+		{name: "quoted merge key", doc: "vrfs:\n  <<: {\"<<\": true}\n",
+			wantErr: []string{"line 2: unknown key vrfs.<<"}},
+		{name: "null key", doc: "vrfs:\n  null: true\nbgp:\n  peers:\n    - ~: 3\n",
+			wantErr: []string{"line 2: a key under vrfs is not a string", "line 5: a key under bgp.peers[0] is not a string"}},
+		{name: "list as a key beside a merge", doc: "? [a]\n: 1\n<<: {settings: {enable_stats: true}}\n",
+			wantErr: []string{"line 1: a key under the top level is not a string"}},
 		{name: "every unknown key at once", doc: "vrf: {}\nsettings:\n  enable_stat: true\nvrfs:\n  default_denny: true\n",
-			wantErr: []string{"line 1: field vrf not found", "line 3: field enable_stat not found", "line 5: field default_denny not found"}},
+			wantErr: []string{"line 1: unknown key vrf", "line 3: unknown key settings.enable_stat", "line 5: unknown key vrfs.default_denny"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,7 +86,32 @@ func TestLoadFileNamesTheFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := LoadFile(path)
-	if err == nil || !strings.HasPrefix(err.Error(), path+": ") || !strings.Contains(err.Error(), "line 2: field default_denny") {
+	if err == nil || !strings.HasPrefix(err.Error(), path+": ") || !strings.Contains(err.Error(), "line 2: unknown key vrfs.default_denny") {
 		t.Fatalf("LoadFile = %v, want an error naming %s and the key's line", err, path)
+	}
+}
+
+// TestLoadKeepsAnchorsAndMerges checks that YAML the key check walks still
+// decodes as it did: a section that is one large alias, and a merge whose
+// value carries a null tag.
+func TestLoadKeepsAnchorsAndMerges(t *testing.T) {
+	doc := "x-v: &v\n  entries:\n"
+	for i := range 200 {
+		doc += fmt.Sprintf("    - name: v%d\n", i)
+	}
+	cfg, err := Load(doc + "vrfs: *v\n")
+	if err != nil {
+		t.Fatalf("aliased vrfs: %v", err)
+	}
+	if got := len(cfg.VRFs.Entries); got != 200 {
+		t.Errorf("aliased vrfs: %d entries, want 200", got)
+	}
+
+	cfg, err = Load("<<: !!null {settings: {enable_stats: true}}\n")
+	if err != nil {
+		t.Fatalf("merge with a null tag: %v", err)
+	}
+	if !cfg.Setting.EnableStats {
+		t.Error("merge with a null tag: enable_stats is off, want it on")
 	}
 }

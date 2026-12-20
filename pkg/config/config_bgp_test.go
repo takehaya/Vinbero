@@ -492,7 +492,7 @@ func TestLoad_VrfBindingEndpointBehaviorForms(t *testing.T) {
 		{name: "opaque", doc: value("0xFFFF"), wantErr: outOfRange},
 		{name: "above 16 bits", doc: value("0x10000"), wantErr: outOfRange},
 
-		{name: "unknown key with a sequence as a map key", doc: binding("      x-costs: { [edge, core]: 10 }\n"), wantErr: "field x-costs not found in type config.VrfBindingConfig"},
+		{name: "unknown key with a sequence as a map key", doc: binding("      x-costs: { [edge, core]: 10 }\n"), wantErr: "unknown key bgp.vrf_bindings[0].x-costs"},
 
 		{name: "duplicate key", doc: binding("      endpoint_behavior: null\n      endpoint_behavior: 0x8001\n"), wantErr: "already defined"},
 	}

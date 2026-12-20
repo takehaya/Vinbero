@@ -1,0 +1,168 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// ExtensionKeyPrefix marks a top-level key Load leaves alone, so a file can
+// hold YAML anchors under it (x-anchors: {...}) and refer to them below.
+const ExtensionKeyPrefix = "x-"
+
+var (
+	configType = reflect.TypeFor[Config]()
+	nodeType   = reflect.TypeFor[yaml.Node]()
+)
+
+// parseDocument parses the YAML document in s. An input without one is an
+// empty document.
+func parseDocument(s string) (*yaml.Node, error) {
+	var doc yaml.Node
+	if err := yaml.NewDecoder(strings.NewReader(s)).Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return &doc, nil
+}
+
+// checkDocument refuses what yaml.v3 would leave out of a Config without an
+// error. It reports everything it finds, each with its line and its path in
+// the file. It runs apart from decoding rather than through
+// Decoder.KnownFields, which does not reach below a type with an
+// UnmarshalYAML of its own, has no room for ExtensionKeyPrefix and passes
+// over null keys.
+func checkDocument(doc *yaml.Node) error {
+	c := checker{seen: map[visit]bool{}}
+	for _, root := range doc.Content {
+		c.value(root, configType, "")
+	}
+	if len(c.errs) == 0 {
+		return nil
+	}
+	return errors.New("invalid config:\n  " + strings.Join(c.errs, "\n  "))
+}
+
+// visit is one node read as one type. Aliases can bring the walk to the same
+// one any number of times; it is checked once.
+type visit struct {
+	n *yaml.Node
+	t reflect.Type
+}
+
+type checker struct {
+	seen map[visit]bool
+	errs []string
+}
+
+func (c *checker) report(n *yaml.Node, format string, args ...any) {
+	c.errs = append(c.errs, fmt.Sprintf("line %d: ", n.Line)+fmt.Sprintf(format, args...))
+}
+
+// value checks n, found at path, against the type t it decodes into. A node
+// of another kind than t takes is left to the decoder, which reports it.
+func (c *checker) value(n *yaml.Node, t reflect.Type, path string) {
+	n = resolveAlias(n)
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nodeType || c.seen[visit{n, t}] {
+		return
+	}
+	c.seen[visit{n, t}] = true
+	switch {
+	case n.Kind == yaml.MappingNode && (t.Kind() == reflect.Struct || t.Kind() == reflect.Map):
+		c.mapping(n, t, path)
+	case n.Kind == yaml.SequenceNode && t.Kind() == reflect.Slice:
+		for i, item := range n.Content {
+			c.value(item, t.Elem(), fmt.Sprintf("%s[%d]", path, i))
+		}
+	}
+}
+
+func (c *checker) mapping(n *yaml.Node, t reflect.Type, path string) {
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i], n.Content[i+1]
+		if isMergeKey(k) {
+			c.merge(v, t, path)
+			continue
+		}
+		key := resolveAlias(k)
+		var name string
+		if isNull(key) || key.Kind != yaml.ScalarNode || key.Decode(&name) != nil {
+			c.report(k, "a key under %s is not a string", orTopLevel(path))
+			continue
+		}
+		if t == configType && strings.HasPrefix(name, ExtensionKeyPrefix) {
+			continue
+		}
+		below := strings.TrimPrefix(path+"."+name, ".")
+		vt, ok := keyType(t, name)
+		if !ok {
+			c.report(k, "unknown key %s", below)
+			continue
+		}
+		c.value(v, vt, below)
+	}
+}
+
+// merge checks the mapping, or the list of them, a merge key brings into a
+// mapping that decodes into t.
+func (c *checker) merge(v *yaml.Node, t reflect.Type, path string) {
+	if v.Kind != yaml.SequenceNode {
+		c.value(v, t, path)
+		return
+	}
+	for _, m := range v.Content {
+		c.value(m, t, path)
+	}
+}
+
+// keyType is the type the value under key name decodes into in a t, a struct
+// or a map. It names fields as yaml.v3 does.
+func keyType(t reflect.Type, name string) (reflect.Type, bool) {
+	if t.Kind() == reflect.Map {
+		return t.Elem(), true
+	}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		tag := f.Tag.Get("yaml")
+		if !f.IsExported() || tag == "-" {
+			continue
+		}
+		key, _, _ := strings.Cut(tag, ",")
+		if key == "" {
+			key = strings.ToLower(f.Name)
+		}
+		if key == name {
+			return f.Type, true
+		}
+	}
+	return nil, false
+}
+
+// isMergeKey reports whether k is YAML's merge key rather than a quoted "<<".
+func isMergeKey(k *yaml.Node) bool {
+	return k.Kind == yaml.ScalarNode && k.Value == "<<" && k.ShortTag() == "!!merge"
+}
+
+func isNull(n *yaml.Node) bool {
+	return n.Kind == yaml.ScalarNode && n.ShortTag() == "!!null"
+}
+
+func resolveAlias(n *yaml.Node) *yaml.Node {
+	for n.Kind == yaml.AliasNode && n.Alias != nil {
+		n = n.Alias
+	}
+	return n
+}
+
+func orTopLevel(path string) string {
+	if path == "" {
+		return "the top level"
+	}
+	return path
+}
