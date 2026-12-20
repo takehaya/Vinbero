@@ -458,7 +458,7 @@ func (c *roCheck) checkStore(idx int, in asm.Instruction, st *flowState, entryBo
 	if c.addROMaps(roViolation{insIdx: idx}, target) || !entryBody {
 		return
 	}
-	if target == (origin{}) || target.unknown() {
+	if !target.resolved() {
 		c.violations = append(c.violations, roViolation{insIdx: idx, fatal: true})
 	}
 }

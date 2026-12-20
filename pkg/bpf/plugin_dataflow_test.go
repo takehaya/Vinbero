@@ -294,6 +294,72 @@ func TestPluginFlow_StructOnStack(t *testing.T) {
 	wantRefused(t, plugin(variable, storeThrough("put", 8)), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
 }
 
+// A store through a pointer that is the stack on one path only leaves the old
+// value of the slot in place on the other.
+func TestPluginFlow_StoreThroughMaybeStackPointer(t *testing.T) {
+	prog := func(other asm.Instruction) *ebpf.ProgramSpec {
+		return plugin(concat(
+			asm.Instructions{asm.LoadMem(asm.R9, asm.R1, 0, asm.Word)},
+			lookupInto(asm.R6, "tailcall_ctx_map", "out"),
+			lookupInto(asm.R7, "plugin_counter_map", "out"),
+			asm.Instructions{
+				asm.StoreMem(asm.RFP, -24, asm.R6, asm.DWord),
+				asm.Mov.Reg(asm.R1, asm.RFP),
+				asm.Add.Imm(asm.R1, -24),
+				asm.JEq.Imm(asm.R9, 0, "store"),
+				other,
+				asm.StoreMem(asm.R1, 0, asm.R7, asm.DWord).WithSymbol("store"),
+				asm.LoadMem(asm.R3, asm.RFP, -24, asm.DWord),
+				asm.StoreImm(asm.R3, 0, 1, asm.Word),
+			}))
+	}
+	for name, other := range map[string]asm.Instruction{
+		"map value":  asm.Mov.Reg(asm.R1, asm.R7),
+		"packet":     asm.Mov.Reg(asm.R1, asm.R9),
+		"other slot": asm.Add.Imm(asm.R1, -8),
+	} {
+		t.Run(name, func(t *testing.T) {
+			wantRefused(t, prog(other), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+		})
+	}
+}
+
+// What a function reads from its caller's frame is what the frame held at the
+// call, not what the caller keeps there for another function. clang gives the
+// same slots to structs that do not live at the same time.
+func TestPluginFlow_ReusedStackSlot(t *testing.T) {
+	pass := func(value asm.Register, callee string) asm.Instructions {
+		return asm.Instructions{
+			asm.StoreMem(asm.RFP, -24, value, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.RFP),
+			asm.Add.Imm(asm.R1, -24),
+			callToSymbol(callee),
+		}
+	}
+	read := asm.Instructions{
+		asm.LoadMem(asm.R2, asm.R1, 0, asm.DWord).WithSymbol("read"),
+		asm.LoadMem(asm.R0, asm.R2, 0, asm.Word),
+		asm.Return(),
+	}
+	// The struct reaches the function that uses it through another one.
+	forward := func(name, callee string) asm.Instructions {
+		return asm.Instructions{callToSymbol(callee).WithSymbol(name), asm.Return()}
+	}
+	prog := func(reader, writer string, between ...asm.Instructions) *ebpf.ProgramSpec {
+		return plugin(concat(
+			lookupInto(asm.R6, "tailcall_ctx_map", "out"),
+			lookupInto(asm.R7, "plugin_counter_map", "out"),
+			pass(asm.R6, reader),
+			pass(asm.R7, writer),
+		), append(between, read, storeThrough("put", 0))...)
+	}
+	forwards := []asm.Instructions{forward("forward_read", "read"), forward("forward_put", "put")}
+	wantAccepted(t, prog("read", "put"))
+	wantAccepted(t, prog("forward_read", "forward_put", forwards...))
+	wantRefused(t, prog("put", "read"), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+	wantRefused(t, prog("forward_put", "forward_read", forwards...), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
 // A second caller whose argument is not known must not hide what the first
 // one passes.
 func TestPluginFlow_UnknownCallerKeepsKnownOne(t *testing.T) {
@@ -338,26 +404,43 @@ func TestPluginFlow_ReturnedPointer(t *testing.T) {
 	wantAccepted(t, prog("plugin_counter_map"))
 }
 
-// bpf_for_each_map_elem gives its callback a pointer to the value.
-func TestPluginFlow_ForEachCallback(t *testing.T) {
-	prog := func(mapName string) *ebpf.ProgramSpec {
-		return plugin(
-			asm.Instructions{
-				loadFuncPtr(asm.R2, "each"),
-				asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
-				asm.Mov.Imm(asm.R3, 0),
-				asm.Mov.Imm(asm.R4, 0),
-				asm.FnForEachMapElem.Call(),
-			},
-			asm.Instructions{
-				asm.StoreImm(asm.R3, 0, 1, asm.Word).WithSymbol("each"),
-				asm.Mov.Imm(asm.R0, 0),
-				asm.Return(),
-			},
-		)
+// forEach iterates over mapName with the function callback.
+func forEach(mapName, callback string) asm.Instructions {
+	return asm.Instructions{
+		loadFuncPtr(asm.R2, callback),
+		asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
+		asm.Mov.Imm(asm.R3, 0),
+		asm.Mov.Imm(asm.R4, 0),
+		asm.FnForEachMapElem.Call(),
 	}
-	wantRefused(t, prog("fdb_map"), ErrPluginIntegrityMapWrite, "fdb_map")
-	wantAccepted(t, prog("plugin_counter_map"))
+}
+
+// bpf_for_each_map_elem gives its callback pointers to the key and the value.
+func TestPluginFlow_ForEachCallback(t *testing.T) {
+	ret := asm.Instructions{asm.Mov.Imm(asm.R0, 0), asm.Return()}
+	store := concat(asm.Instructions{asm.StoreImm(asm.R3, 0, 1, asm.Word).WithSymbol("write")}, ret)
+	load := concat(asm.Instructions{asm.LoadMem(asm.R0, asm.R3, 0, asm.Word).WithSymbol("read")}, ret)
+	// The kernel refuses a store to a key, but not a helper it takes for a
+	// reader.
+	print := concat(asm.Instructions{
+		asm.Mov.Reg(asm.R1, asm.R2).WithSymbol("print"),
+		asm.Mov.Imm(asm.R2, 8),
+		asm.FnSnprintf.Call(),
+	}, ret)
+
+	wantRefused(t, plugin(forEach("fdb_map", "write"), store), ErrPluginIntegrityMapWrite, "fdb_map")
+	wantRefused(t, plugin(forEach("fdb_map", "print"), print), ErrPluginIntegrityMapWrite, "fdb_map")
+	wantAccepted(t, plugin(forEach("plugin_counter_map", "write"), store))
+	// Each callback has the map it is used with.
+	wantAccepted(t, plugin(concat(forEach("fdb_map", "read"), forEach("plugin_counter_map", "write")), load, store))
+
+	// When the callback is one of two, it can be either.
+	either := concat(asm.Instructions{
+		loadFuncPtr(asm.R2, "read"),
+		asm.JEq.Imm(asm.R9, 0, "each"),
+	}, forEach("fdb_map", "write"))
+	either[3] = either[3].WithSymbol("each")
+	wantRefused(t, plugin(either, load, store), ErrPluginIntegrityMapWrite, "fdb_map")
 }
 
 // A helper's output argument in the entry body must resolve, as a store must.
@@ -419,6 +502,48 @@ func TestPluginFlow_UnfollowableControlFlow(t *testing.T) {
 		maps = append(maps, asm.LoadMapPtr(asm.R1, 0).WithReference(fmt.Sprintf("map_%d", i)))
 	}
 	wantRefused(t, plugin(maps), nil, "more than 64 maps")
+}
+
+// The step limit counts what a join costs, so that a small program cannot keep
+// the daemon busy. Here tens of thousands of blocks join 64 slots that each
+// hold a different set of places.
+func TestPluginFlow_WorkIsBounded(t *testing.T) {
+	anyOf := func(dst asm.Register, places int, tag string) asm.Instructions {
+		out := asm.Instructions{asm.Mov.Reg(dst, asm.RFP)}
+		for i := 1; i < places; i++ {
+			label := fmt.Sprintf("%s_%d", tag, i)
+			out = append(out,
+				asm.JEq.Imm(asm.R9, int32(i), label),
+				asm.Add.Imm(dst, -8),
+				asm.Mov.Reg(asm.R0, asm.R0).WithSymbol(label))
+		}
+		return out
+	}
+	fill := func(value asm.Register) asm.Instructions {
+		var out asm.Instructions
+		for slot := 1; slot <= flowStackSlots; slot++ {
+			out = append(out, asm.StoreMem(asm.RFP, int16(-8*slot), value, asm.DWord))
+		}
+		return out
+	}
+	const blocks = 30_000
+	entry := concat(anyOf(asm.R6, 8, "few"), anyOf(asm.R7, 16, "many"),
+		asm.Instructions{asm.JEq.Imm(asm.R9, 0, "many_filled")}, fill(asm.R6))
+	for i := range blocks {
+		jump := asm.JNE.Imm(asm.R8, 1, "")
+		jump.Offset = int16(blocks - i - 1)
+		entry = append(entry, jump)
+	}
+	entry = append(entry, asm.Ja.Label("out").WithSymbol("hub"))
+	filled := fill(asm.R7)
+	filled[0] = filled[0].WithSymbol("many_filled")
+	entry = append(concat(entry, filled), asm.Ja.Label("hub"))
+
+	start := time.Now()
+	err := ValidatePluginProgram(plugin(entry), roSet())
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Errorf("the validation took %v (%v)", elapsed, err)
+	}
 }
 
 // Code no path reaches is checked as if every register were unknown.

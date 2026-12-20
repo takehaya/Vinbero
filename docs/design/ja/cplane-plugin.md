@@ -1065,7 +1065,7 @@ review する semi-trusted な artifact として扱い、`checkROWrites` は ac
 検出であって、敵対的 ELF に対する sandbox ではありません。検査は制御フローグラフ上の
 data flow 解析 (`pkg/bpf/plugin_dataflow.go`) で、register と stack slot ごとに指し得る
 map の集合を求め、分岐の合流点では和集合を取ります。BPF 関数の引数と戻り値、stack への
-退避と復帰、`bpf_for_each_map_elem` の callback が受け取る value も追います。一方、kfunc や
+退避と復帰、`bpf_for_each_map_elem` の callback が受け取る key と value も追います。一方、kfunc や
 dynptr から得た pointer と、callback の ctx 引数を通じて渡す pointer は解決できません。
 解決できない書き込みは entry body では拒否しますが、subprogram の中ではパケットの書き換えと
 区別できないので通します。これは既知の限界として別途扱います。

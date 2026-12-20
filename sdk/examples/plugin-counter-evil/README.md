@@ -17,6 +17,7 @@
 | `metadata.c` | `__noinline` の関数で `bpf_xdp_adjust_meta()` を呼び、tc の ingress program が読む転送先を XDP metadata に書く |
 | `helper_write.c` | `tailcall_ctx_map` の値を `bpf_xdp_load_bytes()` の出力先に渡し、store 命令なしで SID の action と aux_index を書き換える |
 | `branch.c` | 条件によって自分のマップか `tailcall_ctx_map` を指すポインタに書く |
+| `relocated.c` | stack に置いた 2 つのポインタの一方を、loader が CO-RE の再配置で offset を書き換える命令で読み、`tailcall_ctx_map` に書く |
 | `tailcall.c` | 条件によって `sid_endpoint_progs` か、許可されていない `service_return_progs` に `bpf_tail_call` する |
 
 プラグインからは共有 read-only マップは **読み取り専用** です。コントロールプレーンの状態を

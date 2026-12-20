@@ -39,12 +39,15 @@ const (
 	// maxStackSets bounds the memory a crafted program can make the
 	// analysis spend on sets.
 	maxStackSets = 1 << 14
+	// stackSetWork is what numbering a set costs, in steps.
+	stackSetWork = 64
 )
 
 // stackSets numbers the sets of one analysis.
 type stackSets struct {
 	sets [][]stackPlace // sorted, without duplicates
 	ids  map[string]stackSet
+	work int // counts towards maxFlowSteps
 }
 
 func newStackSets() *stackSets {
@@ -53,6 +56,7 @@ func newStackSets() *stackSets {
 
 // of returns the number of the set of places, which it takes over.
 func (s *stackSets) of(places []stackPlace) stackSet {
+	s.work += stackSetWork
 	slices.SortFunc(places, func(a, b stackPlace) int {
 		return cmp.Or(cmp.Compare(a.frame, b.frame), cmp.Compare(a.off, b.off))
 	})
