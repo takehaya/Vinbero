@@ -95,3 +95,43 @@ func TestXDPProgHeadendLeavesLinkTrafficToKernel(t *testing.T) {
 	t.Run("IPv6 ::/0", func(t *testing.T) { run(t, "::/0", false, v6) })
 	t.Run("IPv4 0.0.0.0/0", func(t *testing.T) { run(t, "0.0.0.0/0", true, v4) })
 }
+
+// TestXDPProgServiceReturnPassesUnicastND: on an IPv6 service-proxy circuit,
+// a Neighbor Solicitation or Advertisement to the gateway's global address
+// (neighbour reachability confirmation) reaches the kernel like a
+// multicast one, instead of entering the proxy chain.
+func TestXDPProgServiceReturnPassesUnicastND(t *testing.T) {
+	srcAddr, _ := ParseIPv6("fc00:2::100")
+	segments, numSegments, _ := ParseSegments([]string{"fc00:3::3"})
+	h := newXDPTestHelper(t)
+	if _, err := h.mapOps.CreateServiceIngress(1, 0, &ServiceIngressEntry{
+		Behavior:      SvcRetAS,
+		InnerTypeMask: SvcInnerIPv6,
+		Encap: HeadendEntry{
+			Mode:        modeHEncaps,
+			NumSegments: numSegments,
+			SrcAddr:     srcAddr,
+			Segments:    segments,
+		},
+	}); err != nil {
+		t.Fatalf("create service ingress: %v", err)
+	}
+	t.Cleanup(func() { _ = h.mapOps.DeleteServiceIngress(1, 0) })
+	for _, typ := range []uint8{icmp6NeighSol, icmp6NeighAdv} {
+		pkt := buildICMPv6To(t, "fc00:99::1", typ)
+		ret, out := h.runOnIfindex(pkt, 1)
+		if ret != XDP_PASS {
+			t.Fatalf("ICMPv6 type %d: expected XDP_PASS, got %d", typ, ret)
+		}
+		if !bytes.Equal(out[:len(pkt)], pkt) {
+			t.Fatalf("ICMPv6 type %d: the frame was modified", typ)
+		}
+	}
+	// An echo to the same address is the circuit's payload and enters the
+	// chain (the AS return re-encapsulates, then fails closed on the FIB
+	// miss of the test namespace).
+	pkt := buildICMPv6To(t, "fc00:99::1", icmp6EchoRequest)
+	if ret, _ := h.runOnIfindex(pkt, 1); ret != XDP_DROP {
+		t.Fatalf("echo: expected XDP_DROP from the AS return, got %d", ret)
+	}
+}

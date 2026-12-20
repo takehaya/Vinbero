@@ -15,8 +15,9 @@
 // broadcast address. The node's own unicast addresses and an IPv4 subnet's
 // directed broadcast are not recognized here.
 //
-// The headend lookup (process_headend_v4/v6) hands these packets to the
-// kernel. ip6h must be bounds-checked for a struct ipv6hdr.
+// The headend lookup (process_headend_v4/v6) and the service-proxy return
+// front door (try_service_return) both hand these packets to the kernel.
+// ip6h must be bounds-checked for a struct ipv6hdr.
 static __always_inline int l3_for_kernel_v6(struct ipv6hdr *ip6h, void *data_end)
 {
     __u8 d0 = ip6h->daddr.s6_addr[0];
