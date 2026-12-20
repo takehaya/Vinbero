@@ -612,6 +612,47 @@ func TestPluginFlow_ReenteredUnknownCallback(t *testing.T) {
 	}
 }
 
+// Functions on different branches of the call tree may share one that writes
+// through its argument. That is no recursion.
+func TestPluginFlow_SharedWriterIsNotRecursion(t *testing.T) {
+	pass := func(name string, callees ...string) asm.Instructions {
+		out := asm.Instructions{asm.Mov.Imm(asm.R0, 0).WithSymbol(name)}
+		for _, callee := range callees {
+			out = append(out, asm.Mov.Reg(asm.R1, asm.RFP), asm.Add.Imm(asm.R1, -8), callToSymbol(callee))
+		}
+		return append(out, asm.Return())
+	}
+	clearArg := asm.Instructions{
+		asm.Mov.Imm(asm.R2, 0).WithSymbol("clear"),
+		asm.StoreMem(asm.R1, 0, asm.R2, asm.DWord),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Return(),
+	}
+	entry := pass("", "clear", "middle")
+	wantAccepted(t, plugin(entry[1:len(entry)-1], pass("middle", "inner"), pass("inner", "clear"), clearArg))
+}
+
+// A helper call that can reach any callback costs a step for each of them.
+func TestPluginFlow_CallbackWorkIsBounded(t *testing.T) {
+	var entry asm.Instructions
+	var callbacks []asm.Instructions
+	for i := range 250 {
+		name := fmt.Sprintf("callback_%d", i)
+		entry = append(entry, loadFuncPtr(asm.R2, name))
+		callbacks = append(callbacks, asm.Instructions{asm.Mov.Imm(asm.R0, 0).WithSymbol(name), asm.Return()})
+	}
+	const calls = 100_000
+	entry = append(entry, asm.Mov.Imm(asm.R2, 0))
+	for range calls {
+		entry = append(entry, asm.FnLoop.Call())
+	}
+	start := time.Now()
+	wantRefused(t, plugin(entry, callbacks...), nil, "too complex")
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Errorf("the validation took %v", elapsed)
+	}
+}
+
 // A pointer that a function returns is followed into the caller and from
 // there into another function.
 func TestPluginFlow_ReturnedPointer(t *testing.T) {
