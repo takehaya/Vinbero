@@ -48,7 +48,8 @@ type Manager struct {
 	// checking holds the SIDs that AllocateUsableSID and
 	// AllocateUsableReservedSID have bound but not yet kept or freed, each
 	// with the token of the allocation that bound it. LocatorOfSID does not
-	// take a locator from them.
+	// take a locator from them. An entry goes with its binding, whoever
+	// removes that.
 	checking  map[netip.Addr]uint64
 	nextCheck uint64
 }
@@ -143,6 +144,7 @@ func (m *Manager) DeleteAndCommit(name string, force bool, commit func() error) 
 	for _, sid := range used {
 		if _, reserved := m.reservedSIDs[sid]; !reserved {
 			m.bindings.Forget(sid)
+			delete(m.checking, sid)
 		}
 	}
 	delete(m.entries, name)
@@ -290,6 +292,7 @@ func (m *Manager) releaseSIDLocked(sid netip.Addr) {
 	if !ok {
 		return
 	}
+	delete(m.checking, sid)
 	e := m.entries[b.LocatorName]
 	if e != nil {
 		e.alloc.Release(b.Function)

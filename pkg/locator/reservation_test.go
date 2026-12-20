@@ -232,3 +232,60 @@ func TestLocatorOfSID_PassesOverAFunctionBeingChecked(t *testing.T) {
 		}
 	}
 }
+
+// A forced delete takes the binding of a function being checked with it.
+// Whatever binds the address next decides LocatorOfSID, while the check
+// still runs and after it: a new allocation from the re-added locator, or a
+// restored reservation of a locator not yet registered again.
+func TestLocatorOfSID_ForcedDeleteDuringCheck(t *testing.T) {
+	mk := func(name, prefix string, block, node, arg uint8) Locator {
+		return Locator{Name: name, Prefix: netip.MustParsePrefix(prefix), BlockLen: block, NodeLen: node, FunctionLen: 16,
+			ArgumentLen: arg, Behavior: BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe}
+	}
+	sid := netip.MustParseAddr("fd00:1:2:10::")
+	fn := uint32(0x10)
+	for name, rebind := range map[string]func(*Manager, Locator) (string, bool){
+		"reallocated": func(m *Manager, a Locator) (string, bool) {
+			if err := m.Add(&a); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := m.AllocateSID("A", &fn); err != nil {
+				t.Fatal(err)
+			}
+			return "A", true
+		},
+		"restored reservation": func(m *Manager, a Locator) (string, bool) {
+			if err := m.RestoreSIDReservations([]SIDReservation{{Key: "k", Locator: a, Function: fn}}); err != nil {
+				t.Fatal(err)
+			}
+			return "", false
+		},
+	} {
+		m := NewManager()
+		a, b := mk("A", "fd00:1:2::/48", 32, 16, 64), mk("B", "fd00:1:2:10::/64", 48, 16, 48)
+		if err := m.Add(&a); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Add(&b); err != nil {
+			t.Fatal(err)
+		}
+		var wantName string
+		var wantOK bool
+		usable := func(netip.Prefix) error {
+			if err := m.Delete("A", true); err != nil {
+				t.Fatal(err)
+			}
+			wantName, wantOK = rebind(m, a)
+			if got, ok := m.LocatorOfSID(sid); got.Name != wantName || ok != wantOK {
+				t.Errorf("%s: LocatorOfSID during the check = %q, %v; want %q, %v", name, got.Name, ok, wantName, wantOK)
+			}
+			return nil
+		}
+		if _, _, err := m.AllocateUsableSID("A", nil, usable); !errors.Is(err, ErrLocatorNotFound) {
+			t.Errorf("%s: AllocateUsableSID = %v, want ErrLocatorNotFound", name, err)
+		}
+		if got, ok := m.LocatorOfSID(sid); got.Name != wantName || ok != wantOK {
+			t.Errorf("%s: LocatorOfSID after the check = %q, %v; want %q, %v", name, got.Name, ok, wantName, wantOK)
+		}
+	}
+}
