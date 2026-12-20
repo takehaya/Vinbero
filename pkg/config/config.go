@@ -470,10 +470,10 @@ const (
 
 // setTimers checks the Hold Time and fills a KEEPALIVE interval left out
 // with a third of it, the maximum RFC 4271 Section 4.4 calls reasonable. A
-// fixed default would
-// outlast a short Hold Time: the session negotiates this end's Hold Time
-// when it is the shorter one, and a neighbor that hears no KEEPALIVE within
-// it closes the session.
+// fixed default would outlast a short Hold Time: the session negotiates this
+// end's Hold Time when it is the shorter one, and a neighbor that receives
+// no message within it, as on a session with no UPDATE to send, closes the
+// session.
 func (p *BGPPeerConfig) setTimers() error {
 	if p.HoldTimeSec < MinHoldTimeSec || p.HoldTimeSec > MaxHoldTimeSec {
 		return fmt.Errorf("neighbor %s: hold_time_sec %d out of range (%d..%d)", p.Neighbor, p.HoldTimeSec, MinHoldTimeSec, MaxHoldTimeSec)
