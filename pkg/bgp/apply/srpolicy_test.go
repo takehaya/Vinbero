@@ -158,8 +158,14 @@ func TestSRPolicyTable_OriginatorTiebreak(t *testing.T) {
 		{"lower AS number", []bgp.CandidatePath{
 			from(65001, "192.0.2.9", 1, "fd00:1::"), from(65002, "192.0.2.1", 2, "fd00:2::"),
 		}},
+		{"lower AS number and higher distinguisher", []bgp.CandidatePath{
+			from(65001, "192.0.2.9", 2, "fd00:1::"), from(65002, "192.0.2.1", 1, "fd00:2::"),
+		}},
 		{"lower node address", []bgp.CandidatePath{
 			from(65001, "192.0.2.9", 1, "fd00:1::"), from(65001, "192.0.2.10", 2, "fd00:2::"),
+		}},
+		{"lower node address and higher distinguisher", []bgp.CandidatePath{
+			from(65001, "192.0.2.9", 2, "fd00:1::"), from(65001, "192.0.2.10", 1, "fd00:2::"),
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

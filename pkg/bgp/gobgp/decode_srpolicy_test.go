@@ -387,6 +387,7 @@ func TestDecodeSRPolicy_Originator(t *testing.T) {
 		return gobgppkt.NewPathAttributeAsPath(segments)
 	}
 	seq := gobgppkt.NewAs4PathParam(gobgppkt.BGP_ASPATH_ATTR_TYPE_SEQ, []uint32{65010, 4200000001})
+	set := gobgppkt.NewAs4PathParam(gobgppkt.BGP_ASPATH_ATTR_TYPE_SET, []uint32{65030, 65020, 65040})
 	confed := gobgppkt.NewAs4PathParam(gobgppkt.BGP_ASPATH_ATTR_TYPE_CONFED_SEQ, []uint32{64600})
 
 	for _, tc := range []struct {
@@ -403,6 +404,13 @@ func TestDecodeSRPolicy_Originator(t *testing.T) {
 			bgp.Originator{ASN: 65001, Node: netip.MustParseAddr("192.0.2.1")}},
 		{"confederation segment ahead of the AS_PATH", []gobgppkt.PathAttributeInterface{asPath(confed, seq)},
 			bgp.Originator{ASN: 4200000001, Node: netip.MustParseAddr("192.0.2.1")}},
+		{"AS_SET at the end of the AS_PATH", []gobgppkt.PathAttributeInterface{asPath(seq, set)},
+			bgp.Originator{ASN: 65020, Node: netip.MustParseAddr("192.0.2.1")}},
+		{"several Route Origins", []gobgppkt.PathAttributeInterface{communities(
+			community(gobgppkt.EC_SUBTYPE_ROUTE_ORIGIN, "192.0.2.5", true),
+			community(gobgppkt.EC_SUBTYPE_ROUTE_ORIGIN, "192.0.2.4", true),
+			community(gobgppkt.EC_SUBTYPE_ROUTE_ORIGIN, "192.0.2.6", true))},
+			bgp.Originator{ASN: 65001, Node: netip.MustParseAddr("192.0.2.4")}},
 		{"ORIGINATOR_ID", []gobgppkt.PathAttributeInterface{originatorID},
 			bgp.Originator{ASN: 65001, Node: netip.MustParseAddr("192.0.2.2")}},
 		{"Route Origin over ORIGINATOR_ID", []gobgppkt.PathAttributeInterface{

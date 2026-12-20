@@ -551,7 +551,8 @@ type Originator struct {
 }
 
 // Compare orders originators as the RFC's 160-bit number does: by AS number,
-// then by node address. A node address from BGP is always a 4-octet Router ID.
+// then by node address. A node address from BGP is always a 4-octet Router ID;
+// among mixed ones an IPv4 address goes before any IPv6 address.
 func (o Originator) Compare(p Originator) int {
 	return cmp.Or(cmp.Compare(o.ASN, p.ASN), o.Node.Compare(p.Node))
 }

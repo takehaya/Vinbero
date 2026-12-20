@@ -2,6 +2,7 @@ package gobgp
 
 import (
 	"net/netip"
+	"slices"
 
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
@@ -18,8 +19,9 @@ import (
 // Returns nil when the path is not a well-formed IPv6 SR Policy. On a
 // withdrawal the path carries the NLRI but no attributes, so the
 // returned candidate has the default preference and an empty segment
-// list -- the applier keys the removal off {Color, Endpoint,
-// Distinguisher} and ignores the rest.
+// list; one gobgp makes when a session is lost can keep the attributes of
+// the path. The applier keys the removal off {Color, Endpoint,
+// Distinguisher} and the event's Source, and ignores the rest.
 func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 	nlri, ok := p.Nlri.(*gobgppkt.SRPolicyNLRI)
 	if !ok {
@@ -81,21 +83,27 @@ func srPolicyOriginator(p *apiutil.Path) bgp.Originator {
 	return o
 }
 
-// routeOriginAddr returns the address of the first Route Origin community (RFC
-// 4360 Section 5) that carries one, or the zero Addr.
+// routeOriginAddr returns the address a Route Origin community (RFC 4360
+// Section 5) carries, or the zero Addr. The communities of a path have no
+// order, so of several the lowest address is taken.
 func routeOriginAddr(communities []gobgppkt.ExtendedCommunityInterface) netip.Addr {
+	var lowest netip.Addr
 	for _, c := range communities {
 		ip4, ok := c.(*gobgppkt.IPv4AddressSpecificExtended)
-		if ok && ip4.IsTransitive && ip4.SubType == gobgppkt.EC_SUBTYPE_ROUTE_ORIGIN {
-			return ip4.IPv4
+		if !ok || !ip4.IsTransitive || ip4.SubType != gobgppkt.EC_SUBTYPE_ROUTE_ORIGIN {
+			continue
+		}
+		if !lowest.IsValid() || ip4.IPv4.Less(lowest) {
+			lowest = ip4.IPv4
 		}
 	}
-	return netip.Addr{}
+	return lowest
 }
 
-// originAS returns the AS that originated p: the last one of its AS_PATH. A
-// path without one was originated in the peer's own AS. Confederation segments
-// name member ASes, not the origin.
+// originAS returns the AS that originated p: the last one of its AS_PATH, or
+// the lowest one of an AS_SET there, which has no order. A path without one was
+// originated in the peer's own AS. Confederation segments name member ASes, not
+// the origin.
 func originAS(p *apiutil.Path) uint32 {
 	origin := p.PeerASN
 	for _, a := range p.Attrs {
@@ -104,12 +112,15 @@ func originAS(p *apiutil.Path) uint32 {
 			continue
 		}
 		for _, segment := range asPath.Value {
-			switch segment.GetType() {
-			case gobgppkt.BGP_ASPATH_ATTR_TYPE_CONFED_SEQ, gobgppkt.BGP_ASPATH_ATTR_TYPE_CONFED_SET:
+			ases := segment.GetAS()
+			if len(ases) == 0 {
 				continue
 			}
-			if ases := segment.GetAS(); len(ases) > 0 {
+			switch segment.GetType() {
+			case gobgppkt.BGP_ASPATH_ATTR_TYPE_SEQ:
 				origin = ases[len(ases)-1]
+			case gobgppkt.BGP_ASPATH_ATTR_TYPE_SET:
+				origin = slices.Min(ases)
 			}
 		}
 	}
