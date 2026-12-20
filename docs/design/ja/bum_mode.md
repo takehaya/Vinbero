@@ -153,7 +153,7 @@ kernel の multipath は、送信元、宛先、flowinfo、L4 ポートのハッ
 - 出力の `fib_params.ifindex` が uplink、`ipv6_dst` が next hop です（経路に gateway がなければ宛先のままです）。`BPF_FIB_LKUP_RET_NO_NEIGH` でもこの 2 つは分かるので、そのまま使います。managed の neighbor エントリーは、この next hop に対して作ります。同じ ECMP の別の next hop を選んだ peer が増えれば、その peer の分のエントリーが増えます。
 - 同じ BD に AC が複数あれば、AC ごとに引きます。ハッシュは入力デバイスを使いませんが、table の選択（AC への iif の ip rule や VRF）は AC に依存します。tenant VRF の AC は main table を直接引くので、ip rule には左右されません。AC によって答えが割れる BD（一部の AC だけ経路がない場合を含みます）は 1 つの devmap では表せないので、VLAN ID が揃わない BD などと同じく devmap を作らず、tc モードの経路で動かします（警告と `BUM_XDP_FALLBACK`）。tc モードの経路では、フレームごとにその AC で FIB を引くので、AC ごとの table どおりに送れます。tc モードの経路も neighbor が未解決のコピーは破棄するので、このような BD でも、すべての AC が選んだ next hop の neighbor エントリーを管理します。組み立て直しで AC の答えが揃えば、xdp モードに戻ります。AC のデバイスが消えているときは、その AC は無視します。AC ごとに同じ uplink の別の next hop を選ぶ場合は、それぞれの next hop の neighbor エントリーを管理します。
 
-経路が変わったときは、次の契機で全 BD の devmap を組み立て直します（200 ms の debounce を挟みます）。
+経路が変わったときは、次の契機で全 BD の devmap を組み立て直します（購読を始めたときはすぐに、それ以外は 200 ms の debounce を挟みます）。
 
 - route の通知と、nexthop object（`RTNLGRP_NEXTHOP`）、IPv6 の ip rule（`RTNLGRP_IPV6_RULE`）の通知。group の member の削除や `nexthop_compat_mode=0` のように、route の通知が出ない変更があるためです。
 - これらの通知の購読を始めたとき（起動時）。起動時の組み立てから購読を始めるまでの変化には、受け取る通知がないためです。
