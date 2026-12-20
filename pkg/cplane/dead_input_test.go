@@ -362,3 +362,40 @@ func TestCleanupIsPendingFromTheDeathOn(t *testing.T) {
 		})
 	}
 }
+
+// A replacement that does not hold the owner yet, or died before it did,
+// releases no restored local SID when its bound passes: the predecessor's
+// headends may still lead to it. The holder does.
+func TestOnlyTheHolderExpiresRestoredSIDs(t *testing.T) {
+	r := newSIDRestartRig(t, customGroupsSIDConfig, 1)
+	m1 := r.firstRun(t)
+	reg := current(m1).reg
+	m1.Close(context.Background())
+	reg.Config = []byte(customGroupsConfig)
+	if err := r.store.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+	m2 := r.manager(t, true)
+	if err := m2.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p := current(m2)
+	waitDelivered(t, m2, p.name)
+	p.input.sweeper.close()
+	p.ops.applyMu.Lock()
+	p.ops.restoredHoldOverride = time.Millisecond
+	p.ops.applyMu.Unlock()
+	p.ops.mu.Lock()
+	p.ops.decideRestoredLocked(time.Now().Add(-time.Second))
+	p.ops.mu.Unlock()
+	for _, state := range []generationState{genTakingOver, genHandingOver, genDiedTakingOver, genDiedHandingOver} {
+		forceGeneration(p.ops, state)
+		if wait := p.ops.expireRestored(); wait != restoredRetryEvery || !p.ops.hasUnadoptedSIDs() {
+			t.Errorf("state %d: next try in %v, SID kept %t; want it kept and tried again", state, wait, p.ops.hasUnadoptedSIDs())
+		}
+	}
+	forceGeneration(p.ops, genHolds)
+	if wait := p.ops.expireRestored(); wait != 0 || p.ops.hasUnadoptedSIDs() {
+		t.Fatalf("the holder: next try in %v, SID kept %t", wait, p.ops.hasUnadoptedSIDs())
+	}
+}
