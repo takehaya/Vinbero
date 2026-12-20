@@ -363,12 +363,37 @@ func TestHeadendListingLetsWritersIn(t *testing.T) {
 		}
 		done <- nil
 	}()
+	// Wait for the writer to run, and stop on its error rather than hang.
+	deadline := time.After(30 * time.Second)
 	for writes.Load() == 0 {
-		time.Sleep(time.Millisecond)
+		select {
+		case werr := <-done:
+			t.Fatalf("the writer stopped before the listing: %v", werr)
+		case <-deadline:
+			stop.Store(true)
+			t.Fatal("the writer made no write in 30s")
+		case <-time.After(time.Millisecond):
+		}
 	}
-	start := time.Now()
-	all, err := m.ListHeadendV4()
-	took := time.Since(start)
+	// A listing that holds the lock for its walk makes a write wait for the
+	// whole walk, which the longest write shows. That check proves nothing
+	// if the writer did not run during the listing, so the writes that
+	// finish during it are counted too; a listing in which the writer was
+	// not scheduled is repeated.
+	const minWrites = 10
+	var (
+		all    map[HeadendID]*HeadendEntry
+		err    error
+		took   time.Duration
+		during int64
+	)
+	for attempt := 0; attempt < 5 && err == nil && during < minWrites; attempt++ {
+		before := writes.Load()
+		start := time.Now()
+		all, err = m.ListHeadendV4IDs()
+		took = time.Since(start)
+		during = writes.Load() - before
+	}
 	stop.Store(true)
 	if werr := <-done; werr != nil {
 		t.Fatal(werr)
@@ -379,7 +404,10 @@ func TestHeadendListingLetsWritersIn(t *testing.T) {
 	if len(all) != n {
 		t.Fatalf("listed %d entries, want %d", len(all), n)
 	}
-	t.Logf("listing %v, longest write %v, %d writes", took, time.Duration(maxWait.Load()), writes.Load())
+	if during < minWrites {
+		t.Errorf("%d writes finished during a listing that took %v, want at least %d", during, took, minWrites)
+	}
+	t.Logf("listing %v, %d writes during it, longest write %v", took, during, time.Duration(maxWait.Load()))
 	if wait := time.Duration(maxWait.Load()); wait > took/2 {
 		t.Errorf("a write waited %v during a listing that took %v", wait, took)
 	}
