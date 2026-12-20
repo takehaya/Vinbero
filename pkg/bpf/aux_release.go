@@ -21,8 +21,19 @@ type auxRelease struct {
 	idx    uint32
 	key    *LpmKeyV6 // the SID that referred to it (nil: not known)
 	due    time.Time
-	logged string // the failure last logged ("": none)
+	logged releaseStep // the step whose failure was last logged
 }
+
+// releaseStep is the step of a release that failed. A release is logged
+// again only when it fails at another step: its error text can change
+// from one try to the next while the cause stays the same.
+type releaseStep int
+
+const (
+	_                    releaseStep = iota // nothing logged yet
+	releaseStepScan                         // reading sid_function_map
+	releaseStepGrantDrop                    // withdrawing the decap-VRF grant
+)
 
 // releaseAuxAt queues idx, which the entry at key referred to, for
 // ReleaseDueAux once due has come. Only builtin indices are queued: a
@@ -101,7 +112,7 @@ func (m *MapOperations) releaseQueuedAux(take func(auxRelease) bool) int {
 	for _, r := range taken {
 		switch {
 		case err != nil:
-			m.logFailedRelease(&r, err)
+			m.logFailedRelease(&r, releaseStepScan, err)
 		case refs[r.idx] > 0:
 			continue
 		case m.tryReleaseAux(&r):
@@ -118,21 +129,21 @@ func (m *MapOperations) releaseQueuedAux(take func(auxRelease) bool) int {
 // it: an index is never free with a grant. It reports whether that worked.
 func (m *MapOperations) tryReleaseAux(r *auxRelease) bool {
 	if err := m.DeleteEndtVRFGrant(r.idx); err != nil {
-		m.logFailedRelease(r, err)
+		m.logFailedRelease(r, releaseStepGrantDrop, err)
 		return false
 	}
 	m.freeBuiltinAux(r.idx)
 	return true
 }
 
-// logFailedRelease logs a failure to release r unless it is the one last
-// logged for r: a retry that keeps failing the same way logs once, and one
-// that fails at another step logs that.
-func (m *MapOperations) logFailedRelease(r *auxRelease, err error) {
-	if err.Error() == r.logged {
+// logFailedRelease logs a failure of r at step unless r last logged a
+// failure at that step: a retry that keeps failing at one step logs once,
+// whatever its errors say, and one that fails at another step logs that.
+func (m *MapOperations) logFailedRelease(r *auxRelease, step releaseStep, err error) {
+	if step == r.logged {
 		return
 	}
-	r.logged = err.Error()
+	r.logged = step
 	prefix := ""
 	if r.key != nil {
 		prefix = lpmKeyV6ToString(r.key)

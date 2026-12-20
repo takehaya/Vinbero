@@ -63,10 +63,10 @@ func TestInPlaceChange_KeepsTheOldIndexForTheGracePeriod(t *testing.T) {
 }
 
 // A release whose grant cannot be withdrawn keeps the index, is logged once
-// with the index and the SID, and is tried again until it succeeds. A lost
-// one would leave a grant that makes VrfDelete refuse until the next start.
-// That holds for the old index of an in-place change and for the index of
-// a held SID alike.
+// with the index and the SID, also when each try fails with another error,
+// and is tried again until it succeeds. A lost one would leave a grant that
+// makes VrfDelete refuse until the next start. That holds for the old index
+// of an in-place change and for the index of a held SID alike.
 func TestAuxRelease_RetriesAFailedRelease(t *testing.T) {
 	const prefix = "fd00:1:a14::2/128"
 	for name, change := range map[string]func(*MapOperations) error{
@@ -85,7 +85,11 @@ func TestAuxRelease_RetriesAFailedRelease(t *testing.T) {
 			m.SetSidHoldTime(time.Hour)
 			core, logs := observer.New(zap.WarnLevel)
 			m.sidLogger = zap.New(core)
-			m.grantDeleteFault = func(uint32) error { return errors.New("injected") }
+			tries := 0
+			m.grantDeleteFault = func(uint32) error {
+				tries++
+				return fmt.Errorf("injected, try %d", tries)
+			}
 			if err := change(m); err != nil {
 				t.Fatal(err)
 			}
