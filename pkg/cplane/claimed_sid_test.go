@@ -14,6 +14,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	"github.com/takehaya/vinbero/pkg/locator"
 )
 
 func decapResolver(name string) (uint32, error) {
@@ -103,8 +104,8 @@ func TestDecapSIDRefusesASIDNoPeerCanUse(t *testing.T) {
 			if err != nil {
 				t.Fatalf("apply: %v", err)
 			}
-			if sid, _, ok := set.DecapSID(owner, "tenant-a"); ok {
-				t.Fatalf("DecapSID answered %s, allocated as %s", sid, out[0].SID)
+			if sid, _, ok, err := set.DecapSIDChecked(owner, "tenant-a"); ok || err != nil {
+				t.Fatalf("DecapSIDChecked = %s, %v, %v; allocated as %s, want a clean no", sid, ok, err, out[0].SID)
 			}
 		})
 	}
@@ -132,8 +133,53 @@ func TestDecapSIDRefusesASIDNoPeerCanUse(t *testing.T) {
 			want = got.SID
 		}
 	}
-	if sid, _, ok := set.DecapSID(owner, "tenant-a"); !ok || sid != want {
-		t.Fatalf("DecapSID = %s, %v; want the usable SID %s", sid, ok, want)
+	if sid, _, ok, err := set.DecapSIDChecked(owner, "tenant-a"); !ok || err != nil || sid != want {
+		t.Fatalf("DecapSIDChecked = %s, %v, %v; want the usable SID %s", sid, ok, err, want)
+	}
+}
+
+// A held drain of a SID no peer can send to does not answer either, and does
+// not make a usable SID of the same VRF ambiguous.
+func TestDecapSIDRefusesAHeldSIDNoPeerCanUse(t *testing.T) {
+	usable := LocalSID{Name: "usable", Locator: "main", Slot: 34, DecapVRF: "tenant-a"}
+	for _, tc := range []struct {
+		name   string
+		others []LocalSID
+	}{
+		{name: "alone"},
+		{name: "next to a usable SID", others: []LocalSID{usable}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHandoverFixture(t)
+			linkLocal := locator.Locator{Name: "link-local", Prefix: netip.MustParsePrefix("fe80:1:3::/48"),
+				BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64, Behavior: locator.BehaviorClassic,
+				FunctionAutoStart: 1, FunctionAutoEnd: 16,
+			}
+			if err := f.allocator().Add(&linkLocal); err != nil {
+				t.Fatal(err)
+			}
+			var held AllocatedSID
+			for _, got := range f.apply(append([]LocalSID{decapSelf("link-local", 33)}, tc.others...)) {
+				if got.Name == "self" {
+					held = got
+				}
+			}
+			f.store.sids.write = scriptedInventoryWrites("fail")
+			if _, err := f.tryApply(append([]LocalSID{decapSelf("main", 33)}, tc.others...)...); err == nil {
+				t.Fatal("write failure hidden")
+			}
+			f.store.sids.write = writeFileAtomic
+			if d := f.set.drainsOf(ownerA); len(d) != 1 || d[0].SID != held.SID || !d[0].drain.phase.answers() {
+				t.Fatalf("drains %+v, want %s held", d, held.SID)
+			}
+			f.set.mu.Lock()
+			want, live := f.set.live[ownerA][usable.Name]
+			f.set.mu.Unlock()
+			sid, _, ok, err := f.set.DecapSIDChecked(ownerA, "tenant-a")
+			if err != nil || ok != live || (live && sid != want.SID) {
+				t.Fatalf("DecapSIDChecked = %s, %v, %v next to the held %s; usable SID %s (%v)", sid, ok, err, held.SID, want.SID, live)
+			}
+		})
 	}
 }
 
