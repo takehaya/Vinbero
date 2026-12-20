@@ -378,7 +378,8 @@ func (s *PluginServer) PluginRegister(
 // slot changes and completed after; a failure in between writes the slot's
 // previous record back, and so does a panic of the loader, which net/http
 // recovers from while the daemon goes on. After a panic from the change of the
-// slot on, the slot may hold either program, and the record stays incomplete.
+// slot on, the slot may hold either program: the record stays incomplete and
+// the slot's entry in the registry is dropped.
 // The caller holds slotMu.
 func (s *PluginServer) registerRecorded(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
 	previous, err := s.records.peek(msg.MapType, msg.Index)
@@ -392,8 +393,13 @@ func (s *PluginServer) registerRecorded(msg *v1.PluginRegisterRequest, spec *ebp
 			return
 		}
 		if panicked && s.slotWritten {
+			// Neither the old entry nor the new one is known to describe the
+			// slot: list nothing for it and encode its aux as raw bytes.
+			s.mu.Lock()
+			delete(s.registry, pluginSlotKey{MapType: msg.MapType, Slot: msg.Index})
+			s.mu.Unlock()
 			s.logger.Error("registering a plugin panicked while it changed the slot; "+
-				"the next start leaves the slot empty",
+				"the slot is not listed until it is registered again, and the next start leaves it empty",
 				zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index))
 			return
 		}

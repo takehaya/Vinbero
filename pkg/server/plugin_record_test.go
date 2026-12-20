@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -309,7 +310,11 @@ func TestPluginRegisterPanicKeepsTheInvariant(t *testing.T) {
 		t.Fatal(err)
 	}
 	const slot = 32
+	// A is in the slot, and registering B panics. B is A's ELF with a byte
+	// more, which the parser ignores, so that the two have other digests.
 	req := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end", BpfElf: elf}
+	reqB := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end",
+		BpfElf: append(slices.Clip(elf), 0)}
 	for _, tc := range []struct {
 		name        string
 		slotWritten bool
@@ -337,13 +342,19 @@ func TestPluginRegisterPanicKeepsTheInvariant(t *testing.T) {
 						t.Error("the panic was swallowed")
 					}
 				}()
-				_, _ = s.PluginRegister(context.Background(), connect.NewRequest(req))
+				_, _ = s.PluginRegister(context.Background(), connect.NewRequest(reqB))
 			}()
 
 			loads := 0
 			next := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
 			next.SetRecordDir(dir)
-			next.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { loads++; return nil }
+			next.loadFn = func(msg *v1.PluginRegisterRequest, _ *ebpf.CollectionSpec) error {
+				loads++
+				if !bytes.Equal(msg.BpfElf, req.BpfElf) {
+					t.Error("the next start loads B, which never was in the slot")
+				}
+				return nil
+			}
 			next.RestoreRecorded()
 			if loads != tc.wantLoads {
 				t.Errorf("the next start loads %d programs, want %d", loads, tc.wantLoads)
@@ -387,14 +398,23 @@ func TestPluginRegisterPanicAfterSlotChangeBPF(t *testing.T) {
 	}
 
 	mapOps.SetEndpointSlotHooks(func(uint32) { panic("hook") }, nil)
+	reqB := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end",
+		BpfElf: append(slices.Clip(elf), 0)}
 	func() {
 		defer func() {
 			if recover() == nil {
 				t.Error("the hook did not run")
 			}
 		}()
-		_, _ = s.PluginRegister(context.Background(), connect.NewRequest(req))
+		_, _ = s.PluginRegister(context.Background(), connect.NewRequest(reqB))
 	}()
+	// The slot holds B, which the registry never described: it must not go
+	// on listing A, nor encode the slot's aux with A's type.
+	for _, e := range s.SnapshotEntries(bpf.MapTypeEndpoint) {
+		if e.Slot == slot {
+			t.Errorf("the slot is still listed as %q after the panic", e.Program)
+		}
+	}
 
 	next := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
 	next.SetRecordDir(dir)
