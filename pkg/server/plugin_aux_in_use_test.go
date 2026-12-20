@@ -117,3 +117,27 @@ func TestPluginAuxPurge_WaitsForARegister(t *testing.T) {
 		t.Errorf("%d aux indices left to the registered plugin, want 1", n)
 	}
 }
+
+// An allocation reserves its index and then writes the payload. A purge
+// cannot run in between: it and the allocation take the same lock.
+func TestPluginAuxAlloc_WaitsForThePurgeLock(t *testing.T) {
+	m := headendRPCMapOps(t)
+	s := NewPluginServer(m, nil, bpf.ROEnforceWarn, zap.NewNop())
+	const slot = bpf.EndpointPluginBase
+	owner := bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, slot)
+	s.slotMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.PluginAuxAlloc(context.Background(), connect.NewRequest(&v1.PluginAuxAllocRequest{
+			MapType: bpf.MapTypeEndpoint, Slot: slot, Payload: &v1.PluginAuxAllocRequest_Raw{Raw: []byte{1}}}))
+		done <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if n := m.CountAuxByOwner(owner); n != 0 {
+		t.Errorf("%d indices allocated under a running purge, want 0", n)
+	}
+	s.slotMu.Unlock()
+	if err := <-done; err != nil || m.CountAuxByOwner(owner) != 1 {
+		t.Fatalf("allocation after the purge: %v, %d indices", err, m.CountAuxByOwner(owner))
+	}
+}

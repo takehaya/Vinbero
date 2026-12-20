@@ -90,6 +90,10 @@ func (s *PluginServer) PluginAuxAlloc(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	// A purge between the two steps would free the index, and another
+	// allocation could get it before this one writes its payload.
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
 	idx, err := s.mapOps.AllocPluginAux(owner)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeResourceExhausted, err)
