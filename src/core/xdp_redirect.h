@@ -95,12 +95,14 @@ static __always_inline int xdp_pop_vlan_tags(struct xdp_md *ctx, __u16 l3_off)
 }
 
 // xdp_redirect_dev for a frame whose L3 header is at l3_off: the ingress
-// VLAN tags are popped first (xdp_pop_vlan_tags).
-static __always_inline long xdp_redirect_dev_l3(struct xdp_md *ctx, __u32 ifindex, __u16 l3_off)
+// VLAN tags are popped first (xdp_pop_vlan_tags). The result is one of two
+// constants, so neither the compiler nor the verifier follows a caller's
+// path for a packet that was not redirected with l3_off past a pop.
+static __always_inline int xdp_redirect_dev_l3(struct xdp_md *ctx, __u32 ifindex, __u16 l3_off)
 {
     if (xdp_pop_vlan_tags(ctx, l3_off) != 0)
         return XDP_DROP;
-    return xdp_redirect_dev(ifindex);
+    return xdp_redirect_dev(ifindex) == XDP_REDIRECT ? XDP_REDIRECT : XDP_DROP;
 }
 
 // Drop the metadata a frame arrived with. A frame redirected in from

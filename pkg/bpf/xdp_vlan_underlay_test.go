@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net"
 	"testing"
@@ -148,11 +149,17 @@ func TestXDPProgTransitPopsIngressVlan(t *testing.T) {
 			t.Fatal(err)
 		}
 		ret, out := h.run(tagFrame(pkt, 100))
-		if ret == XDP_REDIRECT {
-			t.Fatalf("an unrouted next segment was redirected")
+		if ret != XDP_PASS {
+			t.Fatalf("expected XDP_PASS for an unrouted next segment, got %d", ret)
 		}
-		if et := etherTypeOf(out); et != 0x8100 {
-			t.Fatalf("EtherType = %#04x, want the tag (0x8100) kept for the kernel", et)
+		// The whole tagged frame as it came, but for the DA and the Segments
+		// Left that End advanced (the hop limit is the kernel's to spend).
+		want := tagFrame(pkt, 100)
+		ip6 := ethHeaderLen + 4
+		copy(want[ip6+24:ip6+40], unrouted.To16())
+		want[ip6+ipv6HeaderLen+3] = 0
+		if !bytes.Equal(out[:len(want)], want) {
+			t.Fatalf("frame = % x\nwant    % x", out[:len(want)], want)
 		}
 	})
 }
