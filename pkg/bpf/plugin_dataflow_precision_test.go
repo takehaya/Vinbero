@@ -248,6 +248,45 @@ func TestPluginFlow_ReturnedCallback(t *testing.T) {
 		ErrPluginROWrite, "sid_aux_map")
 }
 
+// A constant argument goes on being one through what clang does to it: here
+// the zero-extension of a 32-bit int that clang 18 writes as two shifts. The
+// function only writes the read-only map for the argument 1.
+func TestPluginFlow_ConstantThroughShifts(t *testing.T) {
+	prog := func(arg int32) *ebpf.ProgramSpec {
+		return plugin(asm.Instructions{asm.Mov.Imm(asm.R2, arg), callToSymbol("pick")},
+			concat(
+				asm.Instructions{
+					asm.Mov.Reg(asm.R6, asm.R2).WithSymbol("pick"),
+					asm.LSh.Imm(asm.R6, 32),
+					asm.RSh.Imm(asm.R6, 32),
+				},
+				lookupInto(asm.R7, "tailcall_ctx_map", "pick_out"),
+				asm.Instructions{
+					asm.JEq.Imm(asm.R6, 0, "pick_out"),
+					asm.StoreImm(asm.R7, 0, 1, asm.Word),
+					asm.Mov.Imm(asm.R0, 0).WithSymbol("pick_out"),
+					asm.Return(),
+				}))
+	}
+	wantAccepted(t, prog(0))
+	wantRefused(t, prog(1), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
+// A sign-extending mov makes 0xff the 32-bit -1, so the branch below may go
+// either way for all the analysis knows of such a mov: both sides are checked.
+func TestPluginFlow_SignExtensionIsNoZeroExtension(t *testing.T) {
+	movsx := asm.Mov.Reg32(asm.R6, asm.R2)
+	movsx.Offset = 8
+	wantRefused(t, plugin(concat(
+		lookupInto(asm.R7, "tailcall_ctx_map", "out"),
+		asm.Instructions{
+			asm.Mov.Imm(asm.R2, 0xff),
+			movsx,
+			asm.JEq.Imm(asm.R6, 0xff, "out"),
+			asm.StoreImm(asm.R7, 0, 1, asm.Word),
+		})), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
 // The same program gets the same verdict every time. Here two functions are
 // only known by their addresses, and one calls the other with the map it
 // tail-calls into: which one the analysis enters first must not matter.

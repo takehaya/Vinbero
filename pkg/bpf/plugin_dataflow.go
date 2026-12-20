@@ -1272,20 +1272,24 @@ func (f *pluginFlow) stepALU(in *asm.Instruction, st *flowState) {
 		src = otherValue // the loader replaces the constant
 	}
 	op := in.OpCode.ALUOp()
+	dst := st.reg(in.Dst)
 	out := otherValue
 	switch {
+	case op != asm.Mov && dst.isNumber() && src.isNumber():
+		out = foldNumbers(in, int64(dst.num), int64(src.num))
 	case in.OpCode.Class() == asm.ALUClass:
-		if op == asm.Mov && src.isNumber() {
+		// A mov with an offset extends the sign of the low bits.
+		if op == asm.Mov && in.Offset == 0 && src.isNumber() {
 			out = number(int64(uint32(src.num)))
 		}
 	case op == asm.Mov && in.Offset != 0:
-		out = unknownValue // a cast between address spaces
+		out = unknownValue // a cast between address spaces, or a sign extension
 	case op == asm.Mov:
 		out = src
 	case op == asm.Add:
-		out = f.add(st.reg(in.Dst), src)
+		out = f.add(dst, src)
 	case op == asm.Sub:
-		out = f.sub(st.reg(in.Dst), src)
+		out = f.sub(dst, src)
 	}
 	st.setReg(in.Dst, out)
 }
