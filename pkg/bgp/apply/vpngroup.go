@@ -321,9 +321,9 @@ func (t *vpnGroupTable) reset() {
 	}
 }
 
-// reserveID keeps allocID off id, which a trigger of the earlier run names.
-// The group itself may be gone (the sweep removes the earlier groups while a
-// prefix delivered again still waits for its write): given to another prefix,
+// reserveID keeps allocID off id, which a trigger left in place names. The
+// group itself may be gone (the restart sweep removes the earlier groups while
+// a prefix delivered again still waits for its write): given to another prefix,
 // the id would send the trigger's traffic there. Like reset it runs before any
 // id is allocated.
 func (t *vpnGroupTable) reserveID(id uint32) {

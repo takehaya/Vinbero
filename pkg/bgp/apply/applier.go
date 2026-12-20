@@ -202,6 +202,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 	a.resetMUPOwned()
 	a.resetEVPNGroups()
 	a.vpnGroups.reset()
+	a.reserveTriggerGroups(dp)
 	if a.retained != nil {
 		a.retainEarlierRun(dp)
 	}

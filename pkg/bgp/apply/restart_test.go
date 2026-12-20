@@ -635,6 +635,27 @@ func TestGracefulRestart_IDOfARemovedGroupATriggerNamesIsNotReused(t *testing.T)
 	}
 }
 
+// The data plane resolves a trigger's group by its id alone, so the id stays
+// taken whoever owns the trigger, and without graceful restart too.
+func TestNewGroupAvoidsAnIDAnyTriggerNames(t *testing.T) {
+	for name, opts := range map[string][]Option{"graceful restart": {WithGracefulRestart()}, "plain": nil} {
+		for _, owner := range []bpf.OwnerTag{"", bpf.OwnerBGPVPN(65001, "")} {
+			t.Run(name+" "+string(owner), func(t *testing.T) {
+				fh := &restartHeadend{fakeHeadend: newFakeHeadend()}
+				fh.v4created["10.0.0.0/24"] = &bpf.HeadendEntry{GroupId: 1} // the group is gone
+				if owner != "" {
+					fh.v4owners["10.0.0.0/24"] = owner
+				}
+				a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), opts...)
+				a.Apply(vpnRoute("10.1.0.0/24", "fd00:2:2:b::"))
+				if id := fh.v4created["10.1.0.0/24"].GroupId; id <= 1 {
+					t.Errorf("new group has id %d, which the trigger left in place names", id)
+				}
+			})
+		}
+	}
+}
+
 // A trigger the sweep could not remove that another owner holds by now is
 // dropped from the record also while this run has paths for its prefix.
 func TestGracefulRestart_TriggerOfAnotherOwnerIsForgottenWhileThePrefixHasPaths(t *testing.T) {
