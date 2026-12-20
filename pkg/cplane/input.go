@@ -348,7 +348,7 @@ func parseInputPolicy(raw *v1.CplaneInputPolicy, families []bgp.Family) (*inputP
 	names := map[string]bool{}
 	for _, c := range spec.Contexts {
 		if c == nil || c.Name == "" || len(c.Name) > 63 || names[c.Name] || len(c.Grants) == 0 || len(c.Grants) > 64 {
-			return nil, fmt.Errorf("input: invalid/duplicate context or grant count")
+			return nil, fmt.Errorf("input %q: invalid/duplicate context or grant count", c.GetName())
 		}
 		names[c.Name] = true
 		ctx, err := parseInputContext(c, families)
@@ -841,7 +841,9 @@ func storedDelegation(raw *v1.CplaneInputPolicy) *inputPolicy {
 func storedGrant(g *v1.CplaneInputGrant) inputGrant {
 	grant := inputGrant{families: map[string]bool{}}
 	for _, f := range g.GetFamilies() {
-		grant.families[f] = true
+		if f != "" {
+			grant.families[f] = true
+		}
 	}
 	if len(grant.families) == 0 {
 		grant.families = map[string]bool{"mup_ipv4": true, "mup_ipv6": true, "evpn": true}

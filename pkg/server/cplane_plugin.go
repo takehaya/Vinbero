@@ -320,8 +320,8 @@ func cplaneRPCError(err error) error {
 		errors.Is(err, bpf.ErrBundleNameTooLong):
 		// The request itself is wrong, or the module or the codepoint in
 		// it, and the caller is holding all of them. A registration's name
-		// is checked as part of the request; the store checks the name of
-		// any other call.
+		// is checked as part of the request; the bundle name errors are the
+		// store's, refusing to remove a plugin held under such a name.
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	case errors.Is(err, cplane.ErrLeaseHeld),
 		errors.Is(err, cplane.ErrGrantHeld),

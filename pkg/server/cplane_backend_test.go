@@ -158,7 +158,7 @@ func TestCplaneRegisterRefusalCodes(t *testing.T) {
 			}
 		})
 	}
-	// The store refuses the name of an unregistration the same way.
+	// The store's own refusal of a name is the caller's to fix too.
 	if code := connect.CodeOf(cplaneRPCError(bpf.ValidatePluginBundleName("a b"))); code != connect.CodeInvalidArgument {
 		t.Errorf("a name that cannot be stored maps to %v", code)
 	}

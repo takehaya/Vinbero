@@ -84,6 +84,13 @@ func TestStoredPolicyThatNoLongerParsesKeepsItsDelegation(t *testing.T) {
 				g.RouteTargets = []string{"65000:8"}
 				r.Input.Contexts[0].Grants = []*v1.CplaneInputGrant{g, lost}
 			}, reason: "invalid grant bounds"},
+		{name: "one of two grants has an empty family name",
+			change: func(r *Registration) {
+				g := r.Input.Contexts[0].Grants[0]
+				lost := &v1.CplaneInputGrant{Families: []string{""}, RouteTargets: g.RouteTargets}
+				g.RouteTargets = []string{"65000:8"}
+				r.Input.Contexts[0].Grants = []*v1.CplaneInputGrant{g, lost}
+			}, reason: `input "mobile"`},
 		{name: "a limit that is now too high",
 			change: func(r *Registration) { r.Input.MaxPaths = 1 << 30 }, reason: "max_paths exceeds"},
 		{name: "a version this daemon does not know",
