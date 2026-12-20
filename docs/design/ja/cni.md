@@ -79,8 +79,8 @@ binding の扱いは次のとおりです。
 
 ADD は次の順に進みます。
 
-1. IPAM ADD で IPv4 アドレスを得ます
-2. attachment を `dataDir` に記録します。以降で失敗したときは DEL と同じ手順で巻き戻します
+1. attachment を、アドレス無しで `dataDir` に記録します。network configuration と `CNI_ARGS` を含むので、次の手順の途中で plugin や node が止まっても、DEL と掃除はこの記録で lease を解放できます。CNI の結果を保存していない sandbox に DEL を送らない runtime (containerd) でも、掃除が片付けます。IPAM ADD が失敗したときは、この記録を消してエラーを返します
+2. IPAM ADD で IPv4 アドレスを得て、記録に書き足します。以降で失敗したときは DEL と同じ手順で巻き戻します
 3. veth を作り、pod 側の TX checksum offload を切ってから (`txChecksumOffload: true` なら切りません)、pod 側を設定します。作った直後の確認で失敗したときは、作った veth を消し、IPAM の lease と記録だけを戻します。消す前に veth が消えていても、消えたものとして扱います
 4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます
 5. host veth を VRF に enslave し、`VrfAcAdd`、`DeviceAttach` を呼びます。AC には、veth が消えたら vinberod が外す印 (`remove_with_interface`) を付けます
@@ -88,7 +88,7 @@ ADD は次の順に進みます。
 
 DEL は記録を読み、逆順に /32 と neighbour の削除 (withdraw)、`DeviceDetach`、`VrfAcRemove`、veth の削除、IPAM DEL を行います。どの手順も「既に無い」を成功として扱います。pod の netns を消すと、kernel は veth の対を少し遅れて消します。そのため、DEL が見つけた host veth が、その直後に消えることもあります。この場合も、veth と一緒に消える /32 と neighbour、veth 自身は消えたものとして扱います。記録が無い場合 (ADD が途中で止まった、DEL の再実行) も、veth の名前は導出できるので data plane 側は片付きます。途中の手順が失敗すると記録を残してエラーを返します。`VrfAcRemove` が失敗した場合は veth の削除と IPAM DEL を行いません。veth を消せなかった場合は IPAM DEL を行いません (pod がまだそのアドレスを使えるためです。L2 mode と、vinberod に届かないときも同じです)。vinberod に届かない場合は [vinberod に届かないとき](#vinberod-に届かないとき) のとおりです。
 
-記録も導出した名前の host veth も無い場合 (IPAM ADD の後、記録の前に ADD が kill された、ADD が自分で片付けた、DEL の再実行) は、node に残るものは lease だけです。この場合は IPAM DEL を行い、veth の attach と AC を外すよう vinberod に 1 度だけ頼み (RPC の timeout 1 回分か、停止の締切まで)、応答が無くても、エラーが返っても、成功を返します。vinberod は消えた veth の AC、attach、L2 回線を自分で外すからです。L2 mode でも同じです。IPAM DEL が失敗した場合はエラーを返し、runtime の再実行を待ちます。記録の無い DEL (記録が decode できない場合を含みます) が失敗したときは、導出した内容と command の network configuration、`CNI_ARGS` を記録に書きます。runtime が DEL を再実行しなくても、veth が消えた後に掃除がその記録を片付けます。
+記録も導出した名前の host veth も無い場合 (ADD が自分で片付けた、DEL の再実行) と、veth を作る前に止まった ADD の記録 (veth の MAC を持たない記録) で host veth が無い場合は、node に残るものは lease だけです。この場合は IPAM DEL を行い、veth の attach と AC を外すよう vinberod に 1 度だけ頼み (RPC の timeout 1 回分か、停止の締切まで)、応答が無くても、エラーが返っても、成功を返します。vinberod は消えた veth の AC、attach、L2 回線を自分で外すからです。L2 mode でも同じです。IPAM DEL が失敗した場合はエラーを返し、runtime の再実行を待ちます。記録の無い DEL (記録が decode できない場合を含みます) が失敗したときは、導出した内容と command の network configuration、`CNI_ARGS` を記録に書きます。runtime が DEL を再実行しなくても、veth が消えた後に掃除がその記録を片付けます。
 
 IPAM DEL は、記録に残した ADD の network configuration と `CNI_ARGS` で行います。lease は ADD の `ipam` の節が指す pool と保存先にあるので、その後に `ipam` の節を書き換えた設定で DEL が来ても、元の lease を解放します。ADD が前の attachment を片付けるときも同じです。記録が無い場合と、記録に network configuration が無い場合 (前の版の plugin の記録) は、command の network configuration と `CNI_ARGS` を使います。
 
@@ -123,7 +123,7 @@ L3 mode の ADD の途中で vinberod に届かなかった場合も、veth、IP
 
 ### pod が DEL なしに消えたとき
 
-runtime の crash や node の再起動では、DEL が一度も来ないまま pod の netns が消えることがあります。veth の対は netns と一緒に消えるので、host veth の無い記録の pod はもう interface を持ちません。ADD と DEL は、前の掃除から 10 秒以上経っていれば、自分の処理の後に `dataDir` の記録を調べ、host veth が無いものを DEL と同じ手順で片付けます。IPAM DEL は、記録に残した ADD の network configuration と `CNI_ARGS` で、その pod の container ID と interface 名に対して実行します。vinberod には待たずに 1 回だけ頼みます。L3 mode の記録は、届かなくても lease と記録を片付けます (AC は上と同じく vinberod が外します)。L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録は、DEL と同じく vinberod に届くまで lease と記録を残し、次の掃除でやり直します。片付けた数は op log の `swept` に出ます。前の掃除の時刻は `dataDir` の `.swept` の mtime です。
+runtime の crash や node の再起動では、DEL が一度も来ないまま pod の netns が消えることがあります。veth の対は netns と一緒に消えるので、host veth の無い記録の pod はもう interface を持ちません。ADD と DEL は、前の掃除から 10 秒以上経っていれば、自分の処理の後に `dataDir` の記録を調べ、host veth が無いものを DEL と同じ手順で片付けます。IPAM DEL は、記録に残した ADD の network configuration と `CNI_ARGS` で、その pod の container ID と interface 名に対して実行します。vinberod には待たずに 1 回だけ頼みます。L3 mode の記録は、届かなくても lease と記録を片付けます (AC は上と同じく vinberod が外します)。L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録は、DEL と同じく vinberod に届くまで lease と記録を残し、次の掃除でやり直します。veth の MAC を持たない記録 (veth を作る前に止まった ADD の記録) は、mode によらず lease を解放して記録を消します ([ADD / DEL / CHECK](#add--del--check))。片付けた数は op log の `swept` に出ます。前の掃除の時刻は `dataDir` の `.swept` の mtime です。
 
 pod の netns と一緒に kernel が消した /32 は、vinberod が link の削除を見て VRF table を読み直し、広告を取り下げます ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。DEL が netns より後に来た場合も同じです。
 
@@ -386,7 +386,7 @@ vinberod を通さず operator が `headend-l2` などで bridge domain を組�
 
 ADD は次の順です。VRF 0 への露出を避けるため、pod 側は最後まで down に保ちます。
 
-1. IPAM ADD で IPv4 アドレスを得て、attachment を記録します
+1. attachment をアドレス無しで記録してから IPAM ADD で IPv4 アドレスを得て、記録に書き足します (L3 mode と同じです)
 2. config の bridge facet (と、binding を書いていれば binding) を確認します
 3. bridge を hardening します
 4. veth を作り、pod 側の TX checksum offload を切ります (pod 側は down。`txChecksumOffload: true` なら切りません)

@@ -148,8 +148,7 @@ func TestAddRollbackEachStep(t *testing.T) {
 			if !slices.Contains(r.calls, "ipam-del host-local") {
 				t.Errorf("address not released: %v", r.calls)
 			}
-			if slices.ContainsFunc(r.calls, func(c string) bool { return strings.HasPrefix(c, "veth ") }) &&
-				!slices.Contains(r.calls, "veth-del "+host) {
+			if r.links[host] {
 				t.Errorf("veth created but not deleted: %v", r.calls)
 			}
 			if slices.Contains(r.calls, "rpc ac-add tenant-a "+host) &&
