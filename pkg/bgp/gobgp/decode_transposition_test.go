@@ -294,7 +294,7 @@ func TestDecodeMUP_ISDKeepsTransposedSID(t *testing.T) {
 	}
 	transposed := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:a::"), gobgppkt.ENDM_GTP4E,
 		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 24, 40, 24, 48), custom)
-	linkLocal := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fe80::1"), gobgppkt.ENDM_GTP4E)
+	linkLocal := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fe80::1"), gobgppkt.ENDM_GTP6E)
 
 	for name, subs := range map[string][]gobgppkt.PrefixSIDTLVInterface{
 		"only Sub-TLV":           {transposed},

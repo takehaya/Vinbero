@@ -152,7 +152,7 @@ transposition の取り出し元も 2 形式で違います。per-EVI は RT2 �
 
 ### advertise
 
-送出側は `EVPNController` の `PushEVPNEthernetAD` / `WithdrawEVPNEthernetAD` で、RT2/RT3/RT4 と同じ operator-explicit の流儀です (`BgpRouteService` の `BgpAdvertiseEvpnAd`、`vbctl bgp advertise-evpn-ad`)。Ethernet Tag が形式を選び、MAX-ET なら per-ES として ESI Label extended community (Single-Active bit は `--single-active`) を付け、それ以外なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。受信側が aliasing を組むには同一 PE から両形式が要るので、all-active の PE は 2 本を対で広告します。transposition は使わず label 0 + フル 128bit SID で出します (RT2/RT3 と同じ判断)。SID が登録済みの locator に入っていれば、その locator の SID Structure を付けます。ローカル ES 状態からの自動送出は per-EVI に「この ESI がどの bd に属するか」の対応が要るため後続で、exporter にはまだ載せていません。
+送出側は `EVPNController` の `PushEVPNEthernetAD` / `WithdrawEVPNEthernetAD` で、RT2/RT3/RT4 と同じ operator-explicit の流儀です (`BgpRouteService` の `BgpAdvertiseEvpnAd`、`vbctl bgp advertise-evpn-ad`)。Ethernet Tag が形式を選び、MAX-ET なら per-ES として ESI Label extended community (Single-Active bit は `--single-active`) を付け、それ以外なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。受信側が aliasing を組むには同一 PE から両形式が要るので、all-active の PE は 2 本を対で広告します。transposition は使わず label 0 + フル 128bit SID で出します (RT2/RT3 と同じ判断)。SID を払い出した locator (記録が無ければ SID を含む最も長い登録済みの locator) の SID Structure を付けます。払い出した locator がまだ登録されていなければ付けません。ローカル ES 状態からの自動送出は per-EVI に「この ESI がどの bd に属するか」の対応が要るため後続で、exporter にはまだ載せていません。
 
 ### aliasing
 
