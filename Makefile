@@ -126,7 +126,7 @@ SDK_ALL_DIRS := $(patsubst %/Makefile,%,$(SDK_EXAMPLES))
 # purpose. They MUST be excluded from sdk-build / sdk-test (which assume
 # every example passes `vbctl plugin validate`) and instead run through
 # sdk-test-negative, which expects validate to fail.
-SDK_NEGATIVE_DIRS := sdk/examples/plugin-counter-evil
+SDK_NEGATIVE_DIRS := sdk/examples/plugin-counter-evil sdk/examples/plugin-slot-evil
 SDK_EXAMPLE_DIRS := $(filter-out $(SDK_NEGATIVE_DIRS),$(SDK_ALL_DIRS))
 
 .PHONY: install-sdk sdk-build sdk-test sdk-test-negative sdk-clean

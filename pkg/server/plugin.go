@@ -232,7 +232,9 @@ func validatePluginRegisterRequest(msg *v1.PluginRegisterRequest) error {
 // from before a map gained BPF_F_RDONLY_PROG still links to it (and the
 // kernel then refuses any store the plugin makes into it). Devmaps are left
 // as declared: the kernel adds BPF_F_RDONLY_PROG to every devmap, and the
-// loader already accepts that difference.
+// loader already accepts that difference. Declared contents are dropped: the
+// loader would write them into the live map. ValidatePluginCollection refuses
+// such an ELF before it gets here.
 func adoptLiveMapShape(ms *ebpf.MapSpec, m *ebpf.Map) {
 	if info, err := m.Info(); err == nil {
 		ms.MaxEntries = info.MaxEntries
@@ -240,6 +242,7 @@ func adoptLiveMapShape(ms *ebpf.MapSpec, m *ebpf.Map) {
 	if ms.Type != ebpf.DevMap && ms.Type != ebpf.DevMapHash {
 		ms.Flags = m.Flags()
 	}
+	ms.Contents = nil
 }
 
 func (s *PluginServer) buildPluginMapReplacements(
