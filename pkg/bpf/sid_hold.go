@@ -460,6 +460,9 @@ func (m *MapOperations) writeOwnerAndEntry(p *sidInstall, entry *SidFunctionEntr
 		}
 		if err := m.sidFunctionOwners.Put(p.key, p.owner); err != nil {
 			if rerr := m.putSidEntry(p.key, &p.old); rerr != nil {
+				// The old entry's builtin aux index, if any, is no longer
+				// referred to; ReleaseDueAux frees it.
+				m.auxCollectPending = true
 				m.sidLog().Error("SID entry not put back after a failed owner row; the new entry stays, without an owner row",
 					zap.String("prefix", lpmKeyV6ToString(p.key)), zap.Error(rerr))
 				err = fmt.Errorf("%w (the new entry stays without an owner row: put-back failed: %v)", err, rerr)

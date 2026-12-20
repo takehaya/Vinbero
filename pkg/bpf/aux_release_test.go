@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -249,6 +250,16 @@ func TestReleaseDueAux_CollectsAfterAFailedStartScan(t *testing.T) {
 	if _, err := m.CollectUnreferencedBuiltinAux(); err == nil || m.AuxIndexOwner(idx) != AuxOwnerBuiltin {
 		t.Fatalf("collection with a failing scan = %v, owner %q; want an error and the index kept", err, m.AuxIndexOwner(idx))
 	}
+	core, logs := observer.New(zap.WarnLevel)
+	m.sidLogger = zap.New(core)
+	for range 3 {
+		if n := m.ReleaseDueAux(); n != 0 {
+			t.Fatalf("released %d while the scan fails", n)
+		}
+	}
+	if n := logs.FilterMessage("aux indices no SID refers to not collected; trying again").Len(); n != 1 {
+		t.Fatalf("%d warnings for a scan that keeps failing, want 1", n)
+	}
 	m.sidReadFault = nil
 	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(idx) != "" || granted(t, m, idx) {
 		t.Fatalf("retry: released %d, owner %q, granted %v; want the index free without its grant", n, m.AuxIndexOwner(idx), granted(t, m, idx))
@@ -287,5 +298,43 @@ func TestReleaseDueAux_CollectsAnIndexAFailedReadKept(t *testing.T) {
 	advance(AuxReleaseGrace)
 	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(waiting) != "" {
 		t.Fatalf("released %d after the grace period, owner %q; want the old index free", n, m.AuxIndexOwner(waiting))
+	}
+}
+
+// A create over a live entry with no owner row writes its entry, cannot
+// write the owner row, and cannot put the old entry back. The new entry
+// stays; ReleaseDueAux frees the old entry's index, which nothing refers to
+// any more.
+func TestReleaseDueAux_FreesTheIndexOfAnEntryNotPutBack(t *testing.T) {
+	const capacity = 32
+	m := holdOps(t, 0, capacity)
+	for i := 1; i <= capacity; i++ { // the owner map is full
+		if err := m.sidFunctionOwners.Put(mustKey(t, fmt.Sprintf("fd00:1:14::%x/128", i)), OwnerBuiltin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldIdx, err := m.auxAlloc.AllocOwner(AuxOwnerBuiltin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const p = "fd00:1:100::a/128"
+	old := SidFunctionEntry{Action: actionEndX, AuxIndex: uint16(oldIdx)}
+	if err := m.objs.SidFunctionMap.Put(mustKey(t, p), &old); err != nil { // no owner row
+		t.Fatal(err)
+	}
+	m.sidPutFault = func(e *SidFunctionEntry) error {
+		if *e == old {
+			return errors.New("injected put-back failure")
+		}
+		return nil
+	}
+	entry := &SidFunctionEntry{Action: actionEndX}
+	if err := m.CreateSidFunctionAs(p, entry, NewSidAuxNexthop(nexthopBytes(t, "fd00:1:1::99")), OwnerRPC, idA); err == nil {
+		t.Fatal("create succeeded, want the owner row to fail")
+	}
+	m.sidPutFault = nil
+	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(oldIdx) != "" || m.AuxIndexOwner(uint32(entry.AuxIndex)) != AuxOwnerBuiltin {
+		t.Fatalf("released %d, owner of the old index %q, of the new %q; want only the old one free",
+			n, m.AuxIndexOwner(oldIdx), m.AuxIndexOwner(uint32(entry.AuxIndex)))
 	}
 }

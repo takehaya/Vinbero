@@ -64,8 +64,14 @@ func (m *MapOperations) ReleaseDueAux() int {
 	now := m.sidNow()
 	n := m.releaseQueuedAux(func(r auxRelease) bool { return !r.due.After(now) })
 	if m.auxCollectPending {
-		if k, err := m.collectUnreferencedAuxLocked(); err == nil {
+		k, err := m.collectUnreferencedAuxLocked()
+		switch {
+		case err == nil:
 			n += k
+			m.auxCollectLogged = false
+		case !m.auxCollectLogged:
+			m.auxCollectLogged = true
+			m.sidLog().Warn("aux indices no SID refers to not collected; trying again", zap.Error(err))
 		}
 	}
 	return n

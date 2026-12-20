@@ -243,6 +243,10 @@ type MapOperations struct {
 	// index may be left that no entry refers to and auxReleases does not
 	// hold; ReleaseDueAux looks for such indices. Guarded by sidLifecycle.
 	auxCollectPending bool
+	// auxCollectLogged: a collection that auxCollectPending asked for
+	// failed and was logged; the next failure is not. Guarded by
+	// sidLifecycle.
+	auxCollectLogged bool
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
@@ -822,10 +826,7 @@ func (m *MapOperations) RecoverAuxIndices() error {
 			inMem[idx] = AuxOwnerPluginTag(mt, slot)
 		}
 	}
-	if err := m.checkBuiltinAuxOwned(inMem); err != nil {
-		return err
-	}
-	refs, err := m.auxReferenceCounts()
+	refs, err := m.checkBuiltinAuxOwned(inMem)
 	if err != nil {
 		return err
 	}
@@ -881,25 +882,35 @@ func (m *MapOperations) auxReferrer(idx uint32) (LpmKeyV6, bool, error) {
 
 // checkBuiltinAuxOwned returns ErrAuxOwnersMissing when an entry of
 // sid_function_map with a builtin action refers to an aux index that owners
-// does not tag builtin.
-func (m *MapOperations) checkBuiltinAuxOwned(owners map[uint32]string) error {
+// does not tag builtin. In the same scan it counts, as auxReferenceCounts
+// does, the entries that refer to each aux index.
+func (m *MapOperations) checkBuiltinAuxOwned(owners map[uint32]string) (map[uint32]int, error) {
+	if m.sidReadFault != nil {
+		if err := m.sidReadFault(); err != nil {
+			return nil, err
+		}
+	}
 	var key LpmKeyV6
 	var entry SidFunctionEntry
+	refs := make(map[uint32]int)
 	missing := 0
 	iter := m.objs.SidFunctionMap.Iterate()
 	for iter.Next(&key, &entry) {
-		if entry.AuxIndex != 0 && uint32(entry.Action) < EndpointPluginBase &&
-			owners[uint32(entry.AuxIndex)] != AuxOwnerBuiltin {
+		if entry.AuxIndex == 0 {
+			continue
+		}
+		refs[uint32(entry.AuxIndex)]++
+		if uint32(entry.Action) < EndpointPluginBase && owners[uint32(entry.AuxIndex)] != AuxOwnerBuiltin {
 			missing++
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("scan the SID function map for aux references: %w", err)
+		return nil, fmt.Errorf("scan the SID function map for aux references: %w", err)
 	}
 	if missing > 0 {
-		return fmt.Errorf("%w (%d entries)", ErrAuxOwnersMissing, missing)
+		return nil, fmt.Errorf("%w (%d entries)", ErrAuxOwnersMissing, missing)
 	}
-	return nil
+	return refs, nil
 }
 
 // FreeAllByOwner releases every index whose owner tag equals ownerTag,
