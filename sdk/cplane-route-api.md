@@ -61,6 +61,7 @@ This host setting is preserved in input policy and stats and does not alter the 
 A selector projects a packet into a comparable value containing every field the output builder reads.
 A field accessor returns Present, Missing, Invalid, or Ambiguous; a missing Direct Segment community is distinct from a present zero-valued community.
 Typed left and right references prevent accidentally comparing two fields from the same side.
+`Register` refuses a condition over a field without a name or a getter, and a rank that has no name or getter itself; `LongestPrefix` over such a field returns a rank without a name.
 
 ```go
 engine, err := resolve.NewEngine(view, resolve.Limits{})
@@ -76,7 +77,7 @@ down, err := resolve.Register(engine, resolve.Rule[mup.ST1, mup.ISD]{
 `Equal`, `Contains`, and `All` express the join independently of MUP or EVPN.
 Rules use equality or prefix indexes and enforce rule, work, and diagnostic budgets.
 Right-side supporters of the same canonical destination collapse only when their complete projections agree.
-Different right destinations, conflicting projections, and equal-ranked ties remain ambiguous.
+Right candidates with different destinations or conflicting projections stay distinct; a tie between them at the highest rank is ambiguous, and without a `Rank` every matching candidate ties.
 Each left path is an independent query; writing callers must coalesce identical outputs and suppress conflicts at the actual forwarding key, which can be shared even by different BGP destinations.
 No map iteration order chooses a winner, and these rules do not implement BGP best-path selection.
 The generic VPN service-SID to IPv6-unicast longest-prefix example is exercised in `go/cplane/resolve/rule_test.go`.

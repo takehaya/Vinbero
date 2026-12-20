@@ -1,7 +1,10 @@
 package resolve_test
 
 import (
+	"fmt"
 	"net/netip"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
@@ -12,23 +15,96 @@ import (
 	"github.com/takehaya/vinbero/sdk/go/cplane/routes"
 )
 
-// The EVPN controller pairs an RT2 with the RT3 of the same remote peer and
-// Ethernet tag; Equal carries that key, so this mirrors the shipped caller.
+// evpnPeerKey and evpnRule are copied from the rule of evpncontroller, which
+// pairs an RT2 with the RT3 of the same remote peer and Ethernet tag. They give
+// Equal a realistic composite key; they do not check the controller's own rule.
 type evpnPeerKey struct {
 	Remote netip.Addr
 	Tag    uint32
 }
 
+func evpnLeft() resolve.Field[evpn.RT2, evpnPeerKey] {
+	return resolve.Field[evpn.RT2, evpnPeerKey]{Name: "RT2 peer", Get: func(r evpn.RT2) resolve.Value[evpnPeerKey] {
+		return resolve.Known(evpnPeerKey{r.Remote, r.EthernetTag})
+	}}
+}
+
+func evpnRight() resolve.Field[evpn.RT3, evpnPeerKey] {
+	return resolve.Field[evpn.RT3, evpnPeerKey]{Name: "RT3 peer", Get: func(r evpn.RT3) resolve.Value[evpnPeerKey] {
+		return resolve.Known(evpnPeerKey{r.Remote, r.EthernetTag})
+	}}
+}
+
 func evpnRule() resolve.Rule[evpn.RT2, evpn.RT3] {
-	left := resolve.Field[evpn.RT2, evpnPeerKey]{Name: "RT2 peer", Get: func(r evpn.RT2) resolve.Value[evpnPeerKey] {
-		return resolve.Known(evpnPeerKey{r.Remote, r.EthernetTag})
-	}}
-	right := resolve.Field[evpn.RT3, evpnPeerKey]{Name: "RT3 peer", Get: func(r evpn.RT3) resolve.Value[evpnPeerKey] {
-		return resolve.Known(evpnPeerKey{r.Remote, r.EthernetTag})
-	}}
 	return resolve.Rule[evpn.RT2, evpn.RT3]{Name: "imet-gated-mac", Context: "tenant",
 		Left: evpn.RT2Selector(), Right: evpn.RT3Selector(),
-		Match: resolve.Equal(resolve.Left(left), resolve.Right(right)), Choose: resolve.Unique}
+		Match: resolve.Equal(resolve.Left(evpnLeft()), resolve.Right(evpnRight())), Choose: resolve.Unique}
+}
+
+// unusable replaces every value a projection produces with an Invalid one and
+// leaves the routes it skips alone.
+func unusable[T comparable](project func(routes.Entry) resolve.Value[T], reason string) func(routes.Entry) resolve.Value[T] {
+	return func(entry routes.Entry) resolve.Value[T] {
+		if x := project(entry); x.State != resolve.Present {
+			return x
+		}
+		return resolve.Bad[T](reason)
+	}
+}
+
+// failingOn returns get, except that its nth call reports an Invalid value.
+func failingOn[T, V comparable](n int, get func(T) resolve.Value[V], reason string) func(T) resolve.Value[V] {
+	calls := 0
+	return func(v T) resolve.Value[V] {
+		calls++
+		if calls == n {
+			return resolve.Bad[V](reason)
+		}
+		return get(v)
+	}
+}
+
+// wantIssue describes one diagnostic. The reason need only contain the given
+// text, because the engine may add which field and state it came from.
+type wantIssue struct {
+	code, reason string
+	route        cplane.Event
+}
+
+func pathKeys(t *testing.T, events ...cplane.Event) []cplane.BGPPathKey {
+	t.Helper()
+	var keys []cplane.BGPPathKey
+	for _, event := range events {
+		key, ok := event.Route.BGPKey()
+		if !ok {
+			t.Fatalf("fixture route has no key: %+v", event.Route)
+		}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func requireIssues(t *testing.T, e *resolve.Engine, want ...wantIssue) {
+	t.Helper()
+	got := e.Status().Issues
+	if len(got) != len(want) {
+		t.Fatalf("got %d issues, want %d: got %+v, want %+v", len(got), len(want), got, want)
+	}
+	for i, w := range want {
+		key := pathKeys(t, w.route)[0]
+		if got[i].Rule != "imet-gated-mac" || got[i].Code != w.code || got[i].Key != key || !strings.Contains(got[i].Reason, w.reason) {
+			t.Fatalf("issue %d: got %+v, want code %q, reason containing %q, key %+v", i, got[i], w.code, w.reason, key)
+		}
+	}
+}
+
+// deliver replays routes the view must accept. A quarantined fixture would leave
+// the engine without the route and could pass for a rule that did not match.
+func deliver(t *testing.T, e *resolve.Engine, events ...cplane.Event) {
+	t.Helper()
+	if results := e.Update(replay(events...)); len(results) != 0 || !e.Status().Ready {
+		t.Fatalf("fixture routes were not accepted: results=%+v status=%+v", results, e.Status())
+	}
 }
 
 func evpnEngine(t *testing.T, rule resolve.Rule[evpn.RT2, evpn.RT3], limits resolve.Limits) (*resolve.Engine, *resolve.Plan[evpn.RT2, evpn.RT3]) {
@@ -56,47 +132,44 @@ func evpnRoute(t *testing.T, n *bgp.EVPNNLRI, attrs []bgp.PathAttributeInterface
 		t.Fatal(err)
 	}
 	path.RouteKey = []byte(n.String())
-	return cplane.Event{Kind: cplane.EventRoute, Route: cplane.Route{Family: "evpn", Peer: peer, Contexts: []string{"tenant"}, BGPPath: path}}
+	return cplane.Event{Kind: cplane.EventRoute, Route: cplane.Route{Family: "evpn", Peer: peer, PathID: 5, Contexts: []string{"tenant"}, BGPPath: path}}
 }
 
-// evpnAttrs supplies the MP_REACH next hop every projection reads and, when
-// requested, the one service SID its service type requires.
-func evpnAttrs(t *testing.T, n *bgp.EVPNNLRI, remote string, behavior bgp.SRBehavior, withSID bool) []bgp.PathAttributeInterface {
+// evpnAttrs supplies the MP_REACH next hop every projection reads and the one
+// service SID its service type requires.
+func evpnAttrs(t *testing.T, n *bgp.EVPNNLRI, remote string, behavior bgp.SRBehavior) []bgp.PathAttributeInterface {
 	t.Helper()
 	mp, err := bgp.NewPathAttributeMpReachNLRI(bgp.RF_EVPN, []bgp.PathNLRI{{NLRI: n}}, netip.MustParseAddr(remote))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if !withSID {
-		return []bgp.PathAttributeInterface{mp}
 	}
 	sid := bgp.NewPathAttributePrefixSID(bgp.NewSRv6ServiceTLV(bgp.TLVTypeSRv6L2Service,
 		bgp.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:2::1"), behavior)))
 	return []bgp.PathAttributeInterface{mp, sid}
 }
 
-func evpnRT2(t *testing.T, rd uint32, remote string, tag uint32, withSID bool) cplane.Event {
+func evpnRT2(t *testing.T, rd uint32, remote string, tag uint32) cplane.Event {
 	t.Helper()
 	n, err := bgp.NewEVPNMacIPAdvertisementRoute(bgp.NewRouteDistinguisherTwoOctetAS(65000, rd),
 		bgp.EthernetSegmentIdentifier{}, tag, "02:00:00:00:00:01", netip.Addr{}, []uint32{0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return evpnRoute(t, n, evpnAttrs(t, n, remote, bgp.END_DT2U, withSID), "192.0.2.1")
+	return evpnRoute(t, n, evpnAttrs(t, n, remote, bgp.END_DT2U), "192.0.2.1")
 }
 
-func evpnRT3(t *testing.T, rd uint32, remote string, tag uint32, withSID bool) cplane.Event {
+func evpnRT3(t *testing.T, rd uint32, remote string, tag uint32) cplane.Event {
 	t.Helper()
-	return evpnRT3From(t, rd, remote, "192.0.2.1", tag, withSID)
+	return evpnRT3From(t, rd, remote, "192.0.2.1", tag)
 }
 
-func evpnRT3From(t *testing.T, rd uint32, remote, originator string, tag uint32, withSID bool) cplane.Event {
+func evpnRT3From(t *testing.T, rd uint32, remote, originator string, tag uint32) cplane.Event {
 	t.Helper()
 	n, err := bgp.NewEVPNMulticastEthernetTagRoute(bgp.NewRouteDistinguisherTwoOctetAS(65000, rd), tag, netip.MustParseAddr(originator))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return evpnRoute(t, n, evpnAttrs(t, n, remote, bgp.END_DT2M, withSID), "192.0.2.1")
+	return evpnRoute(t, n, evpnAttrs(t, n, remote, bgp.END_DT2M), "192.0.2.1")
 }
 
 func TestEqualRulePairsByRemoteAndTag(t *testing.T) {
@@ -108,40 +181,51 @@ func TestEqualRulePairsByRemoteAndTag(t *testing.T) {
 	}{
 		"same remote and tag": {
 			events: func(t *testing.T) []cplane.Event {
-				return []cplane.Event{evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 0, true)}
+				return []cplane.Event{evpnRT2(t, 7, remote, 0), evpnRT3(t, 8, remote, 0)}
 			},
 			pairs: 1,
 		},
 		"different remote": {
 			events: func(t *testing.T) []cplane.Event {
-				return []cplane.Event{evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, "2001:db8::2", 0, true)}
+				return []cplane.Event{evpnRT2(t, 7, remote, 0), evpnRT3(t, 8, "2001:db8::2", 0)}
 			},
 			issueCode: "unresolved",
 		},
-		"different tag": {
+		"different tag on the right": {
 			events: func(t *testing.T) []cplane.Event {
-				return []cplane.Event{evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 1, true)}
+				return []cplane.Event{evpnRT2(t, 7, remote, 0), evpnRT3(t, 8, remote, 1)}
+			},
+			issueCode: "unresolved",
+		},
+		"different tag on the left": {
+			events: func(t *testing.T) []cplane.Event {
+				return []cplane.Event{evpnRT2(t, 7, remote, 1), evpnRT3(t, 8, remote, 0)}
 			},
 			issueCode: "unresolved",
 		},
 		"only a route the left selector skips": {
 			events: func(t *testing.T) []cplane.Event {
-				return []cplane.Event{evpnRT3(t, 8, remote, 0, true)}
+				return []cplane.Event{evpnRT3(t, 8, remote, 0)}
 			},
 		},
 		"only a route the right selector skips": {
 			events: func(t *testing.T) []cplane.Event {
-				return []cplane.Event{evpnRT2(t, 7, remote, 0, true)}
+				return []cplane.Event{evpnRT2(t, 7, remote, 0)}
 			},
 			issueCode: "unresolved",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e, p := evpnEngine(t, evpnRule(), resolve.Limits{})
-			e.Update(replay(tc.events(t)...))
+			deliver(t, e, tc.events(t)...)
 			pairs := p.Results()
 			if !e.Status().Ready || len(pairs) != tc.pairs {
-				t.Fatalf("pairs=%+v status=%+v", pairs, e.Status())
+				t.Fatalf("got %d pairs, want %d: pairs=%+v status=%+v", len(pairs), tc.pairs, pairs, e.Status())
+			}
+			for _, pair := range pairs {
+				if pair.Context != "tenant" {
+					t.Fatalf("got context %q, want the rule's context \"tenant\"", pair.Context)
+				}
 			}
 			if tc.issueCode == "" {
 				if len(e.Status().Issues) != 0 {
@@ -156,222 +240,272 @@ func TestEqualRulePairsByRemoteAndTag(t *testing.T) {
 	}
 }
 
-func TestEqualRuleKeepsSupportersButRejectsDistinctKeys(t *testing.T) {
+func TestEqualRuleSelectsAmongCandidates(t *testing.T) {
 	const remote = "2001:db8::1"
 	t.Run("identical right routes support one pair", func(t *testing.T) {
 		e, p := evpnEngine(t, evpnRule(), resolve.Limits{})
-		supporter := evpnRT3(t, 8, remote, 0, true)
+		left, right, supporter := evpnRT2(t, 7, remote, 0), evpnRT3(t, 8, remote, 0), evpnRT3(t, 8, remote, 0)
 		supporter.Route.Peer = "192.0.2.9"
-		e.Update(replay(evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 0, true), supporter))
+		deliver(t, e, left, right, supporter)
 		pairs := p.Results()
-		if len(pairs) != 1 || len(pairs[0].RightPaths) != 2 || len(pairs[0].LeftPaths) != 1 {
-			t.Fatalf("supporters: %+v", pairs)
+		if len(pairs) != 1 || !slices.Equal(pairs[0].LeftPaths, pathKeys(t, left)) || !slices.Equal(pairs[0].RightPaths, pathKeys(t, right, supporter)) {
+			t.Fatalf("want one pair supported by both right routes: %+v", pairs)
 		}
 	})
-	t.Run("distinct left keys are ambiguous", func(t *testing.T) {
+	t.Run("unranked distinct right candidates under one key are ambiguous", func(t *testing.T) {
 		// Two RT3s with different RDs stay distinct candidates under one
-		// remote/tag key, so no single winner exists.
+		// remote/tag key, and without a rank they tie.
 		e, p := evpnEngine(t, evpnRule(), resolve.Limits{})
-		e.Update(replay(evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 0, true), evpnRT3(t, 9, remote, 0, true)))
-		if len(p.Results()) != 0 || !issue(e, "ambiguous") {
-			t.Fatalf("pairs=%+v status=%+v", p.Results(), e.Status())
+		left := evpnRT2(t, 7, remote, 0)
+		deliver(t, e, left, evpnRT3(t, 8, remote, 0), evpnRT3(t, 9, remote, 0))
+		if len(p.Results()) != 0 {
+			t.Fatalf("want no pair: %+v", p.Results())
 		}
+		requireIssues(t, e, wantIssue{"ambiguous", "multiple distinct", left})
 	})
-	t.Run("the highest rank wins", func(t *testing.T) {
+	t.Run("equal projections of different destinations stay distinct", func(t *testing.T) {
 		rule := evpnRule()
-		rank := resolve.Field[evpn.RT3, int]{Name: "originator byte", Get: func(r evpn.RT3) resolve.Value[int] {
-			b := r.Originator.As16()
-			return resolve.Known(int(b[15]))
-		}}
-		rule.Rank = &rank
-		e, p := evpnEngine(t, rule, resolve.Limits{})
-		e.Update(replay(evpnRT2(t, 7, remote, 0, true),
-			evpnRT3From(t, 8, remote, "192.0.2.1", 0, true),
-			evpnRT3From(t, 9, remote, "192.0.2.2", 0, true)))
-		pairs := p.Results()
-		if len(pairs) != 1 || pairs[0].Right.Originator != netip.MustParseAddr("192.0.2.2") {
-			t.Fatalf("pairs=%+v status=%+v", pairs, e.Status())
+		project := rule.Right.Project
+		rule.Right.Project = func(entry routes.Entry) resolve.Value[evpn.RT3] {
+			x := project(entry)
+			x.Value.RD = ""
+			return x
 		}
+		e, p := evpnEngine(t, rule, resolve.Limits{})
+		left := evpnRT2(t, 7, remote, 0)
+		deliver(t, e, left, evpnRT3(t, 8, remote, 0), evpnRT3(t, 9, remote, 0))
+		if len(p.Results()) != 0 {
+			t.Fatalf("want no pair: %+v", p.Results())
+		}
+		requireIssues(t, e, wantIssue{"ambiguous", "multiple distinct", left})
 	})
-}
-
-func TestIssueLimitBoundsReportedProblems(t *testing.T) {
-	const remote = "2001:db8::1"
-	// Both projections fail, which would report two issues without a cap.
-	e, p := evpnEngine(t, evpnRule(), resolve.Limits{MaxIssues: 1})
-	e.Update(replay(evpnRT2(t, 7, remote, 0, false), evpnRT3(t, 8, remote, 0, false)))
-	if len(p.Results()) != 0 || len(e.Status().Issues) != 1 || !e.Status().Ready {
-		t.Fatalf("pairs=%+v status=%+v", p.Results(), e.Status())
+	// Candidates are visited in RD order. Trying the higher rank in both
+	// positions separates "highest" from "first" and from "last".
+	for name, originators := range map[string][2]string{
+		"the highest rank wins when visited last":  {"192.0.2.1", "192.0.2.2"},
+		"the highest rank wins when visited first": {"192.0.2.2", "192.0.2.1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rule := evpnRule()
+			rule.Rank = &resolve.Field[evpn.RT3, int]{Name: "originator byte", Get: func(r evpn.RT3) resolve.Value[int] {
+				b := r.Originator.As16()
+				return resolve.Known(int(b[15]))
+			}}
+			e, p := evpnEngine(t, rule, resolve.Limits{})
+			rights := []cplane.Event{evpnRT3From(t, 8, remote, originators[0], 0), evpnRT3From(t, 9, remote, originators[1], 0)}
+			deliver(t, e, evpnRT2(t, 7, remote, 0), rights[0], rights[1])
+			winner := rights[slices.Index(originators[:], "192.0.2.2")]
+			pairs := p.Results()
+			if len(pairs) != 1 || pairs[0].Right.Originator != netip.MustParseAddr("192.0.2.2") || !slices.Equal(pairs[0].RightPaths, pathKeys(t, winner)) {
+				t.Fatalf("want one pair with originator 192.0.2.2 and its path: pairs=%+v status=%+v", pairs, e.Status())
+			}
+		})
 	}
 }
 
-func TestEqualRuleReportsUnusableRoutes(t *testing.T) {
+func TestIssueLimitKeepsTheFirstProblems(t *testing.T) {
 	const remote = "2001:db8::1"
+	rule := evpnRule()
+	rule.Left.Project = unusable(rule.Left.Project, "unusable left")
+	rule.Right.Project = unusable(rule.Right.Project, "unusable right")
+	left, right := evpnRT2(t, 7, remote, 0), evpnRT3(t, 8, remote, 0)
+	// The right routes are read first, so their problem is reported first.
+	first := wantIssue{"invalid_right", "unusable right", right}
+	second := wantIssue{"invalid_left", "unusable left", left}
 	for name, tc := range map[string]struct {
-		events func(t *testing.T) []cplane.Event
-		code   string
+		maxIssues int
+		want      []wantIssue
+	}{
+		"default limit reports both":     {want: []wantIssue{first, second}},
+		"a limit of one drops the later": {maxIssues: 1, want: []wantIssue{first}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, p := evpnEngine(t, rule, resolve.Limits{MaxIssues: tc.maxIssues})
+			deliver(t, e, left, right)
+			if len(p.Results()) != 0 {
+				t.Fatalf("want no pair: pairs=%+v status=%+v", p.Results(), e.Status())
+			}
+			requireIssues(t, e, tc.want...)
+		})
+	}
+}
+
+func TestFullIssueListDoesNotStopMatching(t *testing.T) {
+	const remote = "2001:db8::1"
+	rule := evpnRule()
+	right := evpnRight()
+	get := right.Get
+	usable := netip.MustParseAddr("192.0.2.9")
+	right.Get = func(r evpn.RT3) resolve.Value[evpnPeerKey] {
+		if r.Originator != usable {
+			return resolve.Bad[evpnPeerKey]("unusable key")
+		}
+		return get(r)
+	}
+	rule.Match = resolve.Equal(resolve.Left(evpnLeft()), resolve.Right(right))
+	e, p := evpnEngine(t, rule, resolve.Limits{MaxIssues: 1})
+	// The first broken route fills the issue list and the second overflows it.
+	// Routes are visited in RD order, so the usable one comes after both.
+	broken := evpnRT3(t, 1, remote, 0)
+	deliver(t, e, evpnRT2(t, 7, remote, 0), broken, evpnRT3(t, 2, remote, 0), evpnRT3From(t, 3, remote, usable.String(), 0))
+	if len(p.Results()) != 1 {
+		t.Fatalf("want the usable right route to pair: pairs=%+v status=%+v", p.Results(), e.Status())
+	}
+	requireIssues(t, e, wantIssue{"invalid_right_field", "unusable key", broken})
+}
+
+// The view accepts an EVPN route without a service SID, and the selectors report
+// it instead of skipping it.
+func TestRoutesWithoutAServiceSIDAreReported(t *testing.T) {
+	const remote = "2001:db8::1"
+	const reason = "missing_service_sid"
+	left, right := evpnRT2(t, 7, remote, 0), evpnRT3(t, 8, remote, 0)
+	for _, event := range []cplane.Event{left, right} {
+		// evpnAttrs puts the SID last, after the MP_REACH next hop.
+		event.Route.BGPPath.Attributes = event.Route.BGPPath.Attributes[:1]
+	}
+	e, p := evpnEngine(t, evpnRule(), resolve.Limits{})
+	deliver(t, e, left, right)
+	if len(p.Results()) != 0 {
+		t.Fatalf("want no pair: %+v", p.Results())
+	}
+	requireIssues(t, e, wantIssue{"invalid_right", reason, right}, wantIssue{"invalid_left", reason, left})
+}
+
+// Every failure names the route it concerns and carries the accessor's reason,
+// and a left route that loses its only candidate is also reported unresolved.
+func TestEqualRuleReportsFailures(t *testing.T) {
+	const remote = "2001:db8::1"
+	left, right := evpnRT2(t, 7, remote, 0), evpnRT3(t, 8, remote, 0)
+	unresolved := wantIssue{"unresolved", "no matching candidate", left}
+	for name, tc := range map[string]struct {
+		breakRule func(*resolve.Rule[evpn.RT2, evpn.RT3])
+		want      []wantIssue
 	}{
 		"left projection fails": {
-			events: func(t *testing.T) []cplane.Event {
-				return []cplane.Event{evpnRT2(t, 7, remote, 0, false), evpnRT3(t, 8, remote, 0, true)}
+			breakRule: func(r *resolve.Rule[evpn.RT2, evpn.RT3]) {
+				r.Left.Project = unusable(r.Left.Project, "unusable route")
 			},
-			code: "invalid_left",
+			want: []wantIssue{{"invalid_left", "unusable route", left}},
 		},
 		"right projection fails": {
-			events: func(t *testing.T) []cplane.Event {
-				return []cplane.Event{evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 0, false)}
+			breakRule: func(r *resolve.Rule[evpn.RT2, evpn.RT3]) {
+				r.Right.Project = unusable(r.Right.Project, "unusable route")
 			},
-			code: "invalid_right",
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			e, p := evpnEngine(t, evpnRule(), resolve.Limits{})
-			e.Update(replay(tc.events(t)...))
-			if len(p.Results()) != 0 || !issue(e, tc.code) {
-				t.Fatalf("pairs=%+v status=%+v", p.Results(), e.Status())
-			}
-		})
-	}
-}
-
-func TestEqualRuleReportsFieldReadsAndRanks(t *testing.T) {
-	const remote = "2001:db8::1"
-	normal := func() resolve.Field[evpn.RT3, evpnPeerKey] {
-		return resolve.Field[evpn.RT3, evpnPeerKey]{Name: "RT3 key", Get: func(r evpn.RT3) resolve.Value[evpnPeerKey] {
-			return resolve.Known(evpnPeerKey{r.Remote, r.EthernetTag})
-		}}
-	}
-	withRightField := func(rule resolve.Rule[evpn.RT2, evpn.RT3], f resolve.Field[evpn.RT3, evpnPeerKey]) resolve.Rule[evpn.RT2, evpn.RT3] {
-		left := resolve.Field[evpn.RT2, evpnPeerKey]{Name: "RT2 key", Get: func(r evpn.RT2) resolve.Value[evpnPeerKey] {
-			return resolve.Known(evpnPeerKey{r.Remote, r.EthernetTag})
-		}}
-		rule.Match = resolve.Equal(resolve.Left(left), resolve.Right(f))
-		return rule
-	}
-	for name, tc := range map[string]struct {
-		rule   func() resolve.Rule[evpn.RT2, evpn.RT3]
-		events func(t *testing.T) []cplane.Event
-		code   string
-	}{
-		"right key read fails": {
-			rule: func() resolve.Rule[evpn.RT2, evpn.RT3] {
-				return withRightField(evpnRule(), resolve.Field[evpn.RT3, evpnPeerKey]{Name: "RT3 key",
-					Get: func(evpn.RT3) resolve.Value[evpnPeerKey] { return resolve.Bad[evpnPeerKey]("unusable key") }})
-			},
-			events: func(t *testing.T) []cplane.Event {
-				return []cplane.Event{evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 0, true)}
-			},
-			code: "invalid_right_field",
+			want: []wantIssue{{"invalid_right", "unusable route", right}, unresolved},
 		},
 		"left key read fails": {
-			rule: func() resolve.Rule[evpn.RT2, evpn.RT3] {
-				rule := evpnRule()
-				left := resolve.Field[evpn.RT2, evpnPeerKey]{Name: "RT2 key",
-					Get: func(evpn.RT2) resolve.Value[evpnPeerKey] { return resolve.Bad[evpnPeerKey]("unusable key") }}
-				right := normal()
-				rule.Match = resolve.Equal(resolve.Left(left), resolve.Right(right))
-				return rule
+			breakRule: func(r *resolve.Rule[evpn.RT2, evpn.RT3]) {
+				f := evpnLeft()
+				f.Get = failingOn(1, f.Get, "unusable key")
+				r.Match = resolve.Equal(resolve.Left(f), resolve.Right(evpnRight()))
 			},
-			events: func(t *testing.T) []cplane.Event {
-				return []cplane.Event{evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 0, true)}
+			want: []wantIssue{{"invalid_left_field", "unusable key", left}},
+		},
+		"right key read fails": {
+			breakRule: func(r *resolve.Rule[evpn.RT2, evpn.RT3]) {
+				f := evpnRight()
+				f.Get = failingOn(1, f.Get, "unusable key")
+				r.Match = resolve.Equal(resolve.Left(evpnLeft()), resolve.Right(f))
 			},
-			code: "invalid_left_field",
+			want: []wantIssue{{"invalid_right_field", "unusable key", right}, unresolved},
+		},
+		// The next two accessors succeed while the right index is built or the
+		// left key is read, then fail when Equal reads the same field again to
+		// match. That must surface as an issue instead of a silent non-match.
+		"left field fails during match": {
+			breakRule: func(r *resolve.Rule[evpn.RT2, evpn.RT3]) {
+				f := evpnLeft()
+				f.Get = failingOn(2, f.Get, "match read failed")
+				r.Match = resolve.Equal(resolve.Left(f), resolve.Right(evpnRight()))
+			},
+			want: []wantIssue{{"invalid_match", "match read failed", left}, unresolved},
+		},
+		"right field fails during match": {
+			breakRule: func(r *resolve.Rule[evpn.RT2, evpn.RT3]) {
+				f := evpnRight()
+				f.Get = failingOn(2, f.Get, "match read failed")
+				r.Match = resolve.Equal(resolve.Left(evpnLeft()), resolve.Right(f))
+			},
+			want: []wantIssue{{"invalid_match", "match read failed", left}, unresolved},
+		},
+		// The read for the left key succeeds, so only the match that All runs
+		// for its first condition can report this one.
+		"first condition of an all fails during match": {
+			breakRule: func(r *resolve.Rule[evpn.RT2, evpn.RT3]) {
+				f := evpnLeft()
+				f.Get = failingOn(2, f.Get, "match read failed")
+				r.Match = resolve.All(resolve.Equal(resolve.Left(f), resolve.Right(evpnRight())), r.Match)
+			},
+			want: []wantIssue{{"invalid_match", "match read failed", left}, unresolved},
 		},
 		"rank read fails": {
-			rule: func() resolve.Rule[evpn.RT2, evpn.RT3] {
-				rule := evpnRule()
-				rule.Rank = &resolve.Field[evpn.RT3, int]{Name: "rank",
+			breakRule: func(r *resolve.Rule[evpn.RT2, evpn.RT3]) {
+				r.Rank = &resolve.Field[evpn.RT3, int]{Name: "rank",
 					Get: func(evpn.RT3) resolve.Value[int] { return resolve.Bad[int]("unusable rank") }}
-				return rule
 			},
-			events: func(t *testing.T) []cplane.Event {
-				return []cplane.Event{evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 0, true)}
-			},
-			code: "invalid_rank",
+			want: []wantIssue{{"invalid_rank", "unusable rank", left}, unresolved},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e, p := evpnEngine(t, tc.rule(), resolve.Limits{})
-			e.Update(replay(tc.events(t)...))
-			if len(p.Results()) != 0 || !issue(e, tc.code) {
-				t.Fatalf("pairs=%+v status=%+v", p.Results(), e.Status())
-			}
-		})
-	}
-}
-
-func TestEqualRuleReportsMatchingAccessorFailures(t *testing.T) {
-	const remote = "2001:db8::1"
-	// Each accessor succeeds while the right index is built or the left key is
-	// read, then fails when Equal reads the same field again to match. The
-	// failure must surface as an issue instead of a silent non-match.
-	for name, tc := range map[string]struct {
-		rule resolve.Rule[evpn.RT2, evpn.RT3]
-	}{
-		"left field fails during match": {rule: func() resolve.Rule[evpn.RT2, evpn.RT3] {
-			calls, failAt := 0, 2
-			left := resolve.Field[evpn.RT2, evpnPeerKey]{Name: "RT2 key", Get: func(r evpn.RT2) resolve.Value[evpnPeerKey] {
-				calls++
-				if calls == failAt {
-					return resolve.Bad[evpnPeerKey]("match read failed")
-				}
-				return resolve.Known(evpnPeerKey{r.Remote, r.EthernetTag})
-			}}
-			right := resolve.Field[evpn.RT3, evpnPeerKey]{Name: "RT3 key", Get: func(r evpn.RT3) resolve.Value[evpnPeerKey] {
-				return resolve.Known(evpnPeerKey{r.Remote, r.EthernetTag})
-			}}
 			rule := evpnRule()
-			rule.Match = resolve.Equal(resolve.Left(left), resolve.Right(right))
-			return rule
-		}()},
-		"right field fails during match": {rule: func() resolve.Rule[evpn.RT2, evpn.RT3] {
-			calls, failAt := 0, 2
-			right := resolve.Field[evpn.RT3, evpnPeerKey]{Name: "RT3 key", Get: func(r evpn.RT3) resolve.Value[evpnPeerKey] {
-				calls++
-				if calls == failAt {
-					return resolve.Bad[evpnPeerKey]("match read failed")
-				}
-				return resolve.Known(evpnPeerKey{r.Remote, r.EthernetTag})
-			}}
-			left := resolve.Field[evpn.RT2, evpnPeerKey]{Name: "RT2 key", Get: func(r evpn.RT2) resolve.Value[evpnPeerKey] {
-				return resolve.Known(evpnPeerKey{r.Remote, r.EthernetTag})
-			}}
-			rule := evpnRule()
-			rule.Match = resolve.Equal(resolve.Left(left), resolve.Right(right))
-			return rule
-		}()},
-	} {
-		t.Run(name, func(t *testing.T) {
-			e, p := evpnEngine(t, tc.rule, resolve.Limits{})
-			e.Update(replay(evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 0, true)))
-			if len(p.Results()) != 0 || !issue(e, "invalid_match") {
-				t.Fatalf("pairs=%+v status=%+v", p.Results(), e.Status())
+			tc.breakRule(&rule)
+			e, p := evpnEngine(t, rule, resolve.Limits{})
+			deliver(t, e, left, right)
+			if len(p.Results()) != 0 {
+				t.Fatalf("want no pair: pairs=%+v status=%+v", p.Results(), e.Status())
 			}
+			requireIssues(t, e, tc.want...)
 		})
 	}
 }
 
 func TestEqualRuleWorkBudgetStopsMatching(t *testing.T) {
 	const remote = "2001:db8::1"
-	events := func(t *testing.T) []cplane.Event {
-		return replay(evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 0, true))
+	// Two right scans, one left route with its single probe, one candidate match
+	// and one skipped left route spend six units in total, so each smaller
+	// budget stops at a different one of these steps. Each scan runs one
+	// projection, and the left field is read for the key and again for the
+	// match, so their counts show that none of these callbacks ran behind an
+	// exhausted budget.
+	// The RT2 is visited before the RT3: at five the pair already exists when
+	// the skipped RT3 exhausts the budget, and the engine has to discard it.
+	for _, tc := range []struct{ work, rights, lefts, leftReads int }{{1, 1, 0, 0}, {2, 2, 0, 0}, {3, 2, 1, 1}, {4, 2, 1, 1}, {5, 2, 1, 2}, {6, 2, 2, 2}} {
+		t.Run(fmt.Sprintf("budget %d of 6", tc.work), func(t *testing.T) {
+			rights, lefts, reads := 0, 0, 0
+			left := evpnLeft()
+			get := left.Get
+			left.Get = func(r evpn.RT2) resolve.Value[evpnPeerKey] {
+				reads++
+				return get(r)
+			}
+			rule := evpnRule()
+			rule.Match = resolve.Equal(resolve.Left(left), resolve.Right(evpnRight()))
+			projectLeft, projectRight := rule.Left.Project, rule.Right.Project
+			rule.Left.Project = func(entry routes.Entry) resolve.Value[evpn.RT2] {
+				lefts++
+				return projectLeft(entry)
+			}
+			rule.Right.Project = func(entry routes.Entry) resolve.Value[evpn.RT3] {
+				rights++
+				return projectRight(entry)
+			}
+			e, p := evpnEngine(t, rule, resolve.Limits{MaxWork: tc.work})
+			results := e.Update(replay(evpnRT2(t, 7, remote, 0), evpnRT3(t, 8, remote, 0)))
+			if rights != tc.rights || lefts != tc.lefts || reads != tc.leftReads {
+				t.Fatalf("got %d right projections, %d left projections and %d left reads, want %+v", rights, lefts, reads, tc)
+			}
+			if tc.work == 6 {
+				if len(results) != 0 || !e.Status().Ready || len(p.Results()) != 1 {
+					t.Fatalf("want one pair and no incomplete input: results=%+v status=%+v pairs=%+v", results, e.Status(), p.Results())
+				}
+				return
+			}
+			if e.Status().Ready || len(p.Results()) != 0 || len(results) != 1 || results[0].Disposition != cplane.InputIncomplete {
+				t.Fatalf("want only an incomplete input: results=%+v status=%+v pairs=%+v", results, e.Status(), p.Results())
+			}
+		})
 	}
-	// Two right scans, one left key read with its single probe, one candidate
-	// match and one skipped left route spend six units in total. Four runs out
-	// inside the candidate match; six completes.
-	t.Run("exhausted inside the candidate match", func(t *testing.T) {
-		e, p := evpnEngine(t, evpnRule(), resolve.Limits{MaxWork: 4})
-		results := e.Update(events(t))
-		if e.Status().Ready || len(p.Results()) != 0 || len(results) != 1 || results[0].Disposition != cplane.InputIncomplete {
-			t.Fatalf("results=%+v status=%+v pairs=%+v", results, e.Status(), p.Results())
-		}
-	})
-	t.Run("exact budget completes", func(t *testing.T) {
-		e, p := evpnEngine(t, evpnRule(), resolve.Limits{MaxWork: 6})
-		if results := e.Update(events(t)); len(results) != 0 || !e.Status().Ready || len(p.Results()) != 1 {
-			t.Fatalf("results=%+v status=%+v pairs=%+v", results, e.Status(), p.Results())
-		}
-	})
 }
 
 func TestAllRequiresEveryCondition(t *testing.T) {
@@ -397,17 +531,24 @@ func TestAllRequiresEveryCondition(t *testing.T) {
 	)
 	t.Run("both conditions hold", func(t *testing.T) {
 		e, p := evpnEngine(t, rule, resolve.Limits{})
-		e.Update(replay(evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 0, true), evpnRT3(t, 9, remote, 1, true)))
+		deliver(t, e, evpnRT2(t, 7, remote, 0), evpnRT3(t, 8, remote, 0), evpnRT3(t, 9, remote, 1))
 		pairs := p.Results()
 		if len(pairs) != 1 || pairs[0].Right.EthernetTag != 0 {
-			t.Fatalf("pairs=%+v status=%+v", pairs, e.Status())
+			t.Fatalf("want one pair with tag 0: pairs=%+v status=%+v", pairs, e.Status())
 		}
 	})
-	t.Run("tag condition rejects the indexed candidate", func(t *testing.T) {
-		e, p := evpnEngine(t, rule, resolve.Limits{})
-		e.Update(replay(evpnRT2(t, 7, remote, 0, true), evpnRT3(t, 8, remote, 1, true)))
-		if len(p.Results()) != 0 || !issue(e, "unresolved") {
-			t.Fatalf("pairs=%+v status=%+v", p.Results(), e.Status())
-		}
-	})
+	for name, right := range map[string]cplane.Event{
+		"only the remote holds": evpnRT3(t, 8, remote, 1),
+		"only the tag holds":    evpnRT3(t, 8, "2001:db8::2", 0),
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, p := evpnEngine(t, rule, resolve.Limits{})
+			left := evpnRT2(t, 7, remote, 0)
+			deliver(t, e, left, right)
+			if len(p.Results()) != 0 {
+				t.Fatalf("want no pair: %+v", p.Results())
+			}
+			requireIssues(t, e, wantIssue{"unresolved", "no matching candidate", left})
+		})
+	}
 }
