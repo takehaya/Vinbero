@@ -61,6 +61,8 @@ func TestHeadendL3EntryChecks(t *testing.T) {
 		{"v4 multicast src", false, hEncaps, segs("fc00::1"), "ff02::1", false},
 		{"v4 IPv4 src", false, hEncaps, segs("fc00::1"), "192.0.2.1", false},
 		{"v6 H.Insert", true, hInsert, segs("fc00::1"), "", true},
+		{"v6 H.Insert ignores its source", true, hInsert, segs("fc00::1"), "::1", true},
+		{"v6 H.Encaps with a loopback source", true, hEncaps, segs("fc00::1"), "::1", false},
 		{"v6 H.Insert with 10 segments", true, hInsert, segs(tenSegments), "", false},
 		{"v6 H.Encaps with 10 segments", true, hEncaps, segs(tenSegments), "", true},
 		{"v6 F-TEID without segments", true, hGtp6Teid, nil, "", true},
