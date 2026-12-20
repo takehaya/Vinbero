@@ -277,9 +277,13 @@ func sidStructureOf(info *gobgppkt.SRv6InformationSubTLV, l3 bool) (bgp.SIDStruc
 		// Node: a transposition offset inside the locator would let the
 		// label rewrite the locator itself, and with it the outer source an
 		// EVPN receiver derives. FRR's real offsets (48 for usid-f3216, 64
-		// for classic) both satisfy this.
-		if st.TranspositionLength != 0 && int(st.TranspositionOffset) <
-			int(st.LocatorBlockLength)+int(st.LocatorNodeLength) {
+		// for classic) both satisfy this. An EVPN structure without locator
+		// lengths is bounded by the length remoteSrcOf assumes for it.
+		locLen := int(st.LocatorBlockLength) + int(st.LocatorNodeLength)
+		if locLen == 0 && !l3 {
+			locLen = int(defaultLocatorPrefixLen)
+		}
+		if st.TranspositionLength != 0 && int(st.TranspositionOffset) < locLen {
 			return bgp.SIDStructure{}, false
 		}
 		return bgp.SIDStructure{
@@ -345,9 +349,10 @@ func remoteSrcOf(sid netip.Addr, structure bgp.SIDStructure, fallbackLen uint8) 
 // range zeroed, so OR-folding is sufficient -- and a range that is NOT zero
 // is a malformed advertisement whose real SID cannot be known, not something
 // to merge bits into. A length longer than the label field -- any length
-// when the route has no label field -- makes the SID invalid (RFC 9252 §7). It returns false, leaving sid untouched, when the
-// parameters or the SID bits -- all attacker-controlled off the wire --
-// cannot describe a valid transposition.
+// when the route has no label field -- makes the SID invalid (RFC 9252 §7).
+// It returns false, leaving sid untouched, when the parameters or the SID
+// bits -- all attacker-controlled off the wire -- cannot describe a valid
+// transposition.
 func foldTransposedLabel(sid []byte, label serviceLabel, length, offset uint8) bool {
 	if length == 0 || length > label.bits || int(offset)+int(length) > 8*len(sid) {
 		return false

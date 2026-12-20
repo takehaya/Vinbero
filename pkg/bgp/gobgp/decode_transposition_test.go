@@ -263,6 +263,25 @@ func TestDecodeEVPN_TranspositionInsideTheLocatorIsInvalid(t *testing.T) {
 	}
 }
 
+// A structure with zero locator lengths makes remoteSrcOf assume a /48, so a
+// transposition that starts before bit 48 would change the outer source too.
+func TestDecodeEVPN_TranspositionBeforeTheAssumedLocatorIsInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		offset uint8
+		want   string
+	}{{32, ""}, {48, "fd00:1:0:e001::"}} {
+		info := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1::"), gobgppkt.END_DT2U,
+			gobgppkt.NewSRv6SIDStructureSubSubTLV(0, 0, 64, 0, 16, tc.offset))
+		p := rt2TransposedPath(t, 0xe00100, 16, 48)
+		p.Attrs = []gobgppkt.PathAttributeInterface{
+			gobgppkt.NewPathAttributePrefixSID(gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, info)),
+		}
+		if got := decodeEVPNRoute(p); got.SRv6SID != tc.want {
+			t.Errorf("offset %d: SRv6SID = %q, want %q", tc.offset, got.SRv6SID, tc.want)
+		}
+	}
+}
+
 // An ISD keeps a transposed SID as sent, with its structure: the downlink
 // layout refuses it, and the refused ISD must keep blocking a shorter one.
 // A usable SID later in the same Service TLV is still preferred.
