@@ -546,6 +546,11 @@ func TestVrfServer_VanishedConfigACDoesNotBlockOthers(t *testing.T) {
 	if err := add("does-not-exist"); connect.CodeOf(err) != connect.CodeInternal {
 		t.Errorf("fresh add of a missing interface: %v, want Internal", err)
 	}
+	if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+		Name: "tenant-cfg", Ac: &v1.VrfAc{InterfaceName: cfg.Interface},
+	})); connect.CodeOf(err) != connect.CodeInternal {
+		t.Errorf("add of the vanished config AC: %v, want Internal", err)
+	}
 
 	resolve := s.resolve
 	s.resolve = func(string) (uint32, error) { return 0, errors.New("netlink busy") }

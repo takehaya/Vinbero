@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -17,8 +18,9 @@ type fakeProg struct {
 	enabled     bool
 	defaultDeny bool
 	denyAction  uint8
-	// err fails SetIngressVrf.
-	err error
+	// err fails SetIngressVrf, policyErr SetIngressPolicy.
+	err       error
+	policyErr error
 }
 
 func (f *fakeProg) SetIngressVrf(m map[bpf.IngressACKey]uint32) error {
@@ -29,6 +31,9 @@ func (f *fakeProg) SetIngressVrf(m map[bpf.IngressACKey]uint32) error {
 	return nil
 }
 func (f *fakeProg) SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8) error {
+	if f.policyErr != nil {
+		return f.policyErr
+	}
 	f.enabled, f.defaultDeny, f.denyAction = enabled, defaultDeny, denyAction
 	return nil
 }
@@ -503,14 +508,17 @@ func TestManager_Reconcile_SkipsVanishedConfigAC(t *testing.T) {
 // entry would be classified into the global VRF.
 func TestManager_Reconcile_RenamedConfigACIsFatal(t *testing.T) {
 	busy := errors.New("EMFILE")
-	for name, exists := range map[string]func(uint32) (bool, error){
-		"renamed": func(idx uint32) (bool, error) { return idx == 31, nil },
-		"unknown": func(uint32) (bool, error) { return false, busy },
+	for name, tc := range map[string]struct {
+		exists func(uint32) (bool, error)
+		want   string
+	}{
+		"renamed": {func(idx uint32) (bool, error) { return idx == 31, nil }, "ifindex 31, which it had, still exists under another name"},
+		"unknown": {func(uint32) (bool, error) { return false, busy }, busy.Error()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			k := &kernelNames{links: map[string]uint32{"eth1": 31}}
 			m := NewManager()
-			m.ifindexExists = exists
+			m.ifindexExists = tc.exists
 			if _, err := m.AddAC("a", AC{"eth1", 0}); err != nil {
 				t.Fatal(err)
 			}
@@ -519,13 +527,121 @@ func TestManager_Reconcile_RenamedConfigACIsFatal(t *testing.T) {
 			}
 			k.links = map[string]uint32{"lan1": 31}
 			fp := &fakeProg{}
-			if err := m.Reconcile(k.resolve, fp); !errors.Is(err, ErrInterfaceGone) {
-				t.Errorf("Reconcile = %v, want ErrInterfaceGone", err)
+			if err := m.Reconcile(k.resolve, fp); !errors.Is(err, ErrInterfaceGone) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Reconcile = %v, want ErrInterfaceGone with %q", err, tc.want)
 			}
 			if fp.mapping != nil {
 				t.Errorf("the data plane was rewritten to %v", fp.mapping)
 			}
 		})
+	}
+}
+
+// A removal that fails after the map was written is rolled back by adding the
+// AC again: it is still one whose interface was there once, so it is skipped
+// and does not fail every reconcile from then on.
+func TestManager_Reconcile_FailedPolicyWriteKeepsVanishedConfigAC(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"eth1": 31, "eth2": 32}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	cfg := AC{"eth1", 0}
+	for name, ac := range map[string]AC{"a": cfg, "b": {"eth2", 0}} {
+		if _, err := m.AddAC(name, ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile := func(when string) {
+		t.Helper()
+		if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+			t.Errorf("%s: %v", when, err)
+		}
+	}
+	reconcile("start")
+	delete(k.links, "eth1")
+	reconcile("deleted")
+
+	failing := &fakeProg{policyErr: errors.New("map write")}
+	m.RemoveAC("a", cfg)
+	if err := m.Reconcile(k.resolve, failing); err == nil {
+		t.Fatal("Reconcile succeeded without the policy write")
+	}
+	if _, err := m.AddAC("a", cfg); err != nil {
+		t.Fatal(err)
+	}
+	reconcile("rolled back")
+
+	// The other way round: an AC that such a reconcile added is not taken
+	// for an earlier one when it is added again.
+	k.links["eth3"] = 33
+	fresh := AC{"eth3", 0}
+	if _, err := m.AddAC("b", fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, failing); err == nil {
+		t.Fatal("Reconcile succeeded without the policy write")
+	}
+	delete(k.links, "eth3")
+	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
+		t.Errorf("Reconcile with a new AC without an interface = %v, want ErrInterfaceGone", err)
+	}
+}
+
+// An AC that went with its interface is a new one when it is added again: it
+// needs its interface.
+func TestManager_Reconcile_ACGoneWithInterfaceIsForgotten(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"vb0": 31}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	ac := AC{"vb0", 0}
+	if _, err := m.AddAC("a", ac); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	m.MarkRuntimeAC("a", ac, true)
+	delete(k.links, "vb0")
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := m.Get("a"); len(v.ACs) != 0 {
+		t.Fatalf("ACs = %v, want none", v.ACs)
+	}
+	if _, err := m.AddAC("a", ac); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
+		t.Errorf("added again without its interface: %v, want ErrInterfaceGone", err)
+	}
+}
+
+// An interface recreated while a reconcile runs is gone for all of its VLAN
+// ACs or for none: with only some of them in the map, the others' packets
+// would be classified into the global VRF.
+func TestManager_Reconcile_InterfaceRecreatedMidway(t *testing.T) {
+	m := NewManager()
+	m.ifindexExists = func(uint32) (bool, error) { return false, nil }
+	for name, vlan := range map[string]uint16{"a": 100, "b": 200} {
+		if _, err := m.AddAC(name, AC{"eth1", vlan}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Reconcile(resolver(map[string]uint32{"eth1": 31}), &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	fp := &fakeProg{}
+	if err := m.Reconcile(func(n string) (uint32, error) {
+		asked++
+		if asked == 1 {
+			return 0, fmt.Errorf("%w: %s", ErrInterfaceGone, n)
+		}
+		return 32, nil
+	}, fp); err != nil {
+		t.Fatal(err)
+	}
+	if len(fp.mapping) != 0 {
+		t.Errorf("mapping = %v, want neither VLAN of eth1", fp.mapping)
 	}
 }
 

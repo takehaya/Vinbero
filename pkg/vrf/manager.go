@@ -1412,10 +1412,11 @@ func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Prog
 	if err := prog.SetIngressVrf(res.mapping); err != nil {
 		return done, err
 	}
-	m.setProgrammed(res.programmed)
 	if err := prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction); err != nil {
+		m.updateProgrammed(res.programmed)
 		return done, err
 	}
+	m.setProgrammed(res.programmed)
 	m.keepL3mdevRule(snaps, res.mapping)
 	if len(res.gone) > 0 && m.dropGoneACs(res.gone) {
 		return m.SaveLater(), nil
@@ -1499,7 +1500,8 @@ type resolvedACs struct {
 	mapping map[bpf.IngressACKey]uint32
 	// gone are the runtime ACs to remove with their interface.
 	gone []runtimeACKey
-	// programmed is the Manager's programmed once mapping is written.
+	// programmed is the Manager's programmed once mapping is written. The
+	// ACs in gone are not in it: added again, each is a new one.
 	programmed map[runtimeACKey]uint32
 }
 
@@ -1509,7 +1511,7 @@ type resolvedACs struct {
 func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error)) (resolvedACs, error) {
 	res := resolvedACs{mapping: map[bpf.IngressACKey]uint32{}, programmed: map[runtimeACKey]uint32{}}
 	prev, confirm := m.lastResolved()
-	r := &acResolver{resolve: resolve, prev: prev, confirm: confirm, next: map[string]uint32{}}
+	r := &acResolver{resolve: resolve, prev: prev, confirm: confirm, next: map[string]uint32{}, gone: map[string]error{}}
 	for _, s := range snaps {
 		for _, ac := range s.acs {
 			key := runtimeACKey{s.name, ac}
@@ -1517,10 +1519,10 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 			if errors.Is(err, ErrInterfaceGone) {
 				err = m.mayBeGone(s, ac, err)
 				if err == nil {
-					res.programmed[key] = 0
 					if s.withIf[ac] {
 						res.gone = append(res.gone, key)
 					} else {
+						res.programmed[key] = 0
 						m.warnGone(key, s.runtime[ac])
 					}
 					continue
@@ -1566,10 +1568,10 @@ func (m *Manager) mayBeGone(s acSnapshot, ac AC, goneErr error) error {
 	}
 	exists, err := m.ifindexExists(last)
 	if err != nil {
-		return fmt.Errorf("%w; check whether ifindex %d was renamed: %w", goneErr, last, err)
+		return fmt.Errorf("%w; check whether ifindex %d, which it had, still exists: %w", goneErr, last, err)
 	}
 	if exists {
-		return fmt.Errorf("%w; its interface, ifindex %d, was renamed", goneErr, last)
+		return fmt.Errorf("%w; ifindex %d, which it had, still exists under another name", goneErr, last)
 	}
 	return nil
 }
@@ -1587,11 +1589,25 @@ func (m *Manager) warnGone(key runtimeACKey, runtime bool) {
 	m.logger.Warn(msg, zap.String("vrf", key.vrf), zap.String("interface", key.ac.Interface), zap.Uint16("vlan", key.ac.VLAN))
 }
 
-// setProgrammed records the ACs the data plane holds now.
+// setProgrammed records the ACs of a reconcile that succeeded, and forgets
+// the ones no VRF had then.
 func (m *Manager) setProgrammed(programmed map[runtimeACKey]uint32) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.programmed = programmed
+}
+
+// updateProgrammed records the ACs of a reconcile that wrote the mapping and
+// then failed. The caller may roll back: an AC it removed comes back, so its
+// entry stays, and one it added goes, so it gets none.
+func (m *Manager) updateProgrammed(programmed map[runtimeACKey]uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key := range m.programmed {
+		if idx, ok := programmed[key]; ok {
+			m.programmed[key] = idx
+		}
+	}
 }
 
 // dropGoneACs removes the ACs that went with their interface and reports
@@ -1663,15 +1679,26 @@ func (m *Manager) setResolved(next map[string]uint32) {
 // mapped keeps its ifindex when confirm says the interface is still named
 // so, which costs no rtnl_lock; any other name goes to resolve. Names are
 // unique in a namespace, so a confirmed ifindex is what resolve would
-// return now.
+// return now. Each name is looked up once: an interface recreated meanwhile
+// is either there for all of its VLAN ACs or gone for all of them, never
+// with only some of its VLANs classified.
 type acResolver struct {
 	resolve func(string) (uint32, error)
 	prev    map[string]uint32
 	confirm func(uint32, string) bool
 	next    map[string]uint32
+	// gone are the names this reconcile found no interface for, with the
+	// resolver's error.
+	gone map[string]error
 }
 
 func (r *acResolver) ifindex(name string) (uint32, error) {
+	if idx, ok := r.next[name]; ok {
+		return idx, nil
+	}
+	if err, ok := r.gone[name]; ok {
+		return 0, err
+	}
 	if idx, ok := r.prev[name]; ok && r.confirm != nil && r.confirm(idx, name) {
 		r.next[name] = idx
 		return idx, nil
@@ -1679,6 +1706,8 @@ func (r *acResolver) ifindex(name string) (uint32, error) {
 	idx, err := r.resolve(name)
 	if err == nil {
 		r.next[name] = idx
+	} else if errors.Is(err, ErrInterfaceGone) {
+		r.gone[name] = err
 	}
 	return idx, err
 }
