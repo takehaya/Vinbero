@@ -236,6 +236,9 @@ func TestLateDropStopsAtASuccessfulUnregistration(t *testing.T) {
 func TestLateDropStopsAtTheFlushOfAChangedRegistration(t *testing.T) {
 	m, src, ops, deliver, emitted := lateDropAfterReplacement(t)
 	b := current(m)
+	// Work b still held at its teardown would make its handoff unclean, and
+	// the registration would flush for that instead.
+	waitFor(t, "b's worker to catch up", b.worker.caughtUp)
 	src.mu.Lock()
 	src.snapshotErr = nil
 	src.mu.Unlock()

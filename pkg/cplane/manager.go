@@ -2431,7 +2431,8 @@ func (m *Manager) ownerFlushed(name string) {
 // decision it marks the current generation strictly lost and follows any
 // further replacement. A flush of the owner state since p was replaced
 // (an unregistration, say) removed what p handed on, so nothing is marked:
-// a registration after it inherits nothing of p.
+// a registration after it inherits nothing of p. The count is read once,
+// so a flush that lands after the read does not stop the mark.
 func (m *Manager) replacedUnhandled(p *plugin) {
 	if p.reg.Input == nil || !p.ops.markUnclean() {
 		return
