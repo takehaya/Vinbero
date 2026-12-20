@@ -175,6 +175,11 @@ func TestRealBashTabCompletes(t *testing.T) {
 			{"number sign without comments", "shopt -u interactive_comments", p + " sid delete --vrf #x --tri\t", p + " sid delete --vrf #x --trigger-prefix"},
 			// The candidates are "help" and "h".
 			{"cursor between two blanks", "", p + " sid delete  fc00::1/128" + left(12) + "\t", p + " sid delete h fc00::1/128"},
+			// bash replaces only the text after the last word break.
+			{"hyphen as a word break", `COMP_WORDBREAKS="$COMP_WORDBREAKS-"`, p + " sid delete --trigger-p\t", p + " sid delete --trigger-prefix"},
+			{"hyphen as a word break before a flag", `COMP_WORDBREAKS="$COMP_WORDBREAKS-"`, p + " --ser\t", p + " --server"},
+			{"read-only IFS with a hyphen", `readonly IFS=$'\n-'`, p + " --ser\t", p + " --server"},
+			{"read-only IFS without a newline", "readonly IFS=:", p + " sid delete --tr\t", p + " sid delete --trigger-prefix"},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {

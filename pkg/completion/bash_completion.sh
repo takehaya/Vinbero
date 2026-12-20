@@ -19,7 +19,8 @@
 # blank-separated word under the cursor, up to the cursor. bash splits COMP_WORDS also at the characters of
 # COMP_WORDBREAKS, such as "@" in a URL or "<": the pieces are joined where no
 # blank separates them, and the words then split at redirections. It fails when
-# the cursor is on a redirection.
+# the cursor is on a redirection. bash replaces only the piece under the cursor,
+# and __vinbero_completion_before_piece is set to the text of the word before it.
 __{{prog}}_split() {
     local __vinbero_completion_i __vinbero_completion_piece __vinbero_completion_gap __vinbero_completion_typed
     local __vinbero_completion_rest=${COMP_LINE#*"${COMP_WORDS[0]}"} __vinbero_completion_target= __vinbero_completion_last
@@ -42,6 +43,7 @@ __{{prog}}_split() {
         fi
     done
     __vinbero_completion_typed_word=${__vinbero_completion_blank[${#__vinbero_completion_blank[@]} - 1]}
+    __vinbero_completion_before_piece=${__vinbero_completion_typed_word%"$__vinbero_completion_piece"}
     __vinbero_completion_words=()
     for __vinbero_completion_piece in "${__vinbero_completion_blank[@]}"; do
         __{{prog}}_scan "$__vinbero_completion_piece"
@@ -265,7 +267,7 @@ __{{prog}}_candidates() {
     done
     __{{prog}}_unquote_cur
     if [[ $__vinbero_completion_cur == "--" ]]; then
-        __vinbero_completion_args+=("-") # lists every flag; compgen keeps the long ones
+        __vinbero_completion_args+=("-") # lists every flag; the filter below keeps the long ones
     elif [[ $__vinbero_completion_cur == "-"* ]]; then
         __vinbero_completion_args+=("$__vinbero_completion_cur")
     fi
@@ -277,9 +279,28 @@ __{{prog}}_candidates() {
     else
         __vinbero_completion_opts=$("$__vinbero_completion_prog" "${__vinbero_completion_args[@]}")
     fi
-    # Single quotes: compgen expands its word list, and would run a
-    # substitution in the text of the candidates.
-    compgen -W '$__vinbero_completion_opts' -- "$__vinbero_completion_cur"
+    # What the program prints is text, no shell code. bash replaces only the
+    # piece of the word after its last word break, so the text before that
+    # piece comes off the candidates. Where it is quoted or holds an expansion,
+    # it cannot be matched with them.
+    [[ $__vinbero_completion_before_piece != *[\'\"\\\$\`]* ]] || return 0
+    __vinbero_completion_lines=()
+    __{{prog}}_lines "$__vinbero_completion_opts" "$__vinbero_completion_cur" "$__vinbero_completion_before_piece"
+    printf '%s\n' ${__vinbero_completion_lines[@]+"${__vinbero_completion_lines[@]}"}
+}
+
+# __{{prog}}_lines appends to __vinbero_completion_lines each line of $1 that
+# is not empty and starts with $2 and with $3, without $3. It splits $1 at
+# newlines, whatever IFS holds, which may be read-only.
+__{{prog}}_lines() {
+    local __vinbero_completion_text=$1$'\n' __vinbero_completion_line
+    while [[ -n $__vinbero_completion_text ]]; do
+        __vinbero_completion_line=${__vinbero_completion_text%%$'\n'*}
+        __vinbero_completion_text=${__vinbero_completion_text#*$'\n'}
+        if [[ -n $__vinbero_completion_line && $__vinbero_completion_line == "$2"* && $__vinbero_completion_line == "$3"* ]]; then
+            __vinbero_completion_lines+=("${__vinbero_completion_line#"$3"}")
+        fi
+    done
 }
 
 # __{{prog}}_unquote_cur sets __vinbero_completion_cur to the one field the
@@ -323,9 +344,9 @@ __{{prog}}_variables() {
 
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
-        local __vinbero_completion_cur __vinbero_completion_line __vinbero_completion_word
-        local __vinbero_completion_typed_word __vinbero_completion_split=0
-        local -a __vinbero_completion_words
+        local __vinbero_completion_cur __vinbero_completion_word
+        local __vinbero_completion_typed_word __vinbero_completion_before_piece __vinbero_completion_split=0
+        local -a __vinbero_completion_words __vinbero_completion_lines
         if ! __{{prog}}_ifs_readonly; then
             local IFS=$' \t\n'
         fi
@@ -360,11 +381,9 @@ __{{prog}}_bash_autocomplete() {
                 fi
             done
         fi
-        while read -r __vinbero_completion_line; do
-            if [[ -n $__vinbero_completion_line ]]; then
-                COMPREPLY+=("$__vinbero_completion_line")
-            fi
-        done <<<"$(__{{prog}}_candidates "$__vinbero_completion_cur" ${__vinbero_completion_words[@]+"${__vinbero_completion_words[@]}"} 2>/dev/null)"
+        __vinbero_completion_lines=()
+        __{{prog}}_lines "$(__{{prog}}_candidates "$__vinbero_completion_cur" ${__vinbero_completion_words[@]+"${__vinbero_completion_words[@]}"} 2>/dev/null)" "" ""
+        COMPREPLY=(${__vinbero_completion_lines[@]+"${__vinbero_completion_lines[@]}"})
         return 0
     fi
 }
