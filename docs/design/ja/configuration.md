@@ -71,22 +71,22 @@ API には認証がありません。API に接続できれば、誰でも XDP p
 
 loopback 以外のアドレスを指定すると、vinberod は起動時に warning を出します。動作は変わりません。別のホストから使う場合は、次のどちらかにします。
 
-- `bind` は既定のままにして、SSH の port forwarding を使う (`ssh -L 8080:127.0.0.1:8080 <host>`)。
+- `bind` は既定のままにして、SSH の port forwarding を使う (`ssh -L 8080:127.0.0.1:8080 <host>`)。vinberod が SSH の接続先と同じ network namespace で動いている場合に限ります。コンテナや別の namespace の loopback には届きません。
 - `bind` に管理用 interface のアドレスを指定し、firewall で接続元を制限する。
 
 **移行**: 以前の既定は `0.0.0.0:8080` でした。`bind` を書かずに、別のホスト、別の network namespace、コンテナの公開 port から API を使っていた場合は、上のどちらかの設定が必要です。以前と同じ待受に戻すには `bind: "0.0.0.0:8080"` と書きます。`bind` を書いてある設定の動作は変わりません。
 
-1 つの要求の大きさは、展開後で 16 MiB までです。plugin を登録する `PluginService` だけは 64 MiB までで、`settings.cplane_plugins.limits.max_module_bytes` を 48 MiB より大きくすると、その値に 16 MiB を足した大きさまで受け付けます。超えた要求は `resource_exhausted` で失敗します。多数の entry を一度に送る client は、要求を分けてください。
+1 つの要求の大きさは、展開後で 16 MiB までです。plugin を登録する `PluginService` だけは 64 MiB までで、`settings.cplane_plugins.limits` に書いた `max_module_bytes` と `max_buffer_bytes` の合計の 2 倍が 64 MiB を超えるときは、その大きさまで受け付けます。超えた要求は `resource_exhausted` で失敗します。多数の entry を一度に送る client は、要求を分けてください。
 
-要求を送り切らない接続は、次の時間で閉じます。handler の実行時間は制限しません。
+client が送信を止めた要求は、次の時間で打ち切ります。handler の実行時間と、client が応答を読む時間は制限しません。
 
 | 対象 | 時間 |
 |---|---|
-| header の受信 | 10 秒 |
+| header の受信 (HTTP/1.1) | 10 秒 |
 | 要求全体 (body を含む) の受信 | 5 分 |
 | 次の要求を待つ接続 | 2 分 |
 
-HTTP/2 では、header が途中で止まった接続も 2 分で閉じます。
+HTTP/2 では、header が途中で止まった接続も、ほかに処理中の要求が無くなってから 2 分で閉じます。body の受信が 5 分を超えたときは、その要求だけが失敗し、接続は残ります。
 
 ### `internal.logger.*`
 

@@ -91,9 +91,10 @@ hosts can reach.
 > **Migration:** the default used to be `0.0.0.0:8080`. If `internal.server.bind`
 > is not set and the API is used from another host, from another network
 > namespace or through a published container port, set it to an address those
-> clients can reach and let only them reach the port (firewall), or keep the
-> default and use an SSH tunnel
-> (`ssh -L 8080:127.0.0.1:8080 <host>`). An explicit `bind` works as before.
+> clients can reach and let only them reach the port (firewall). For another
+> host, an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 <host>`) also works with the
+> default, unless `vinberod` runs in a container or network namespace of its
+> own. An explicit `bind` works as before.
 
 See [`docs/design/ja/configuration.md`](./docs/design/ja/configuration.md) for
 the full field reference and [`docs/design/ja/persistence.md`](./docs/design/ja/persistence.md)

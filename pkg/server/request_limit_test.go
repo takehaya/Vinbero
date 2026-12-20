@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
 	"io"
 	"math"
 	"net/http"
@@ -23,9 +22,9 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-func newLimitTestServer(t *testing.T) *httptest.Server {
+func newLimitTestServer(t *testing.T, cfg *config.Config) *httptest.Server {
 	t.Helper()
-	s := NewServer(&config.Config{}, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, zap.NewNop())
+	s := NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, zap.NewNop())
 	s.Setup()
 	ts := httptest.NewServer(s.Mux())
 	t.Cleanup(ts.Close)
@@ -36,7 +35,10 @@ func newLimitTestServer(t *testing.T) *httptest.Server {
 func gzipZeros(t *testing.T, n int64) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	w := gzip.NewWriter(&buf)
+	w, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := io.CopyN(w, zeros{}, n); err != nil {
 		t.Fatal(err)
 	}
@@ -57,14 +59,22 @@ func (zeros) Read(p []byte) (int, error) {
 // the limit once decompressed. The services come from the API definition, so
 // one mounted without a limit fails here.
 func TestEveryServiceBoundsRequestSize(t *testing.T) {
-	ts := newLimitTestServer(t)
+	ts := newLimitTestServer(t, &config.Config{})
 	over := gzipZeros(t, requestMaxBytes+1)
 	overPlugin := gzipZeros(t, int64(pluginRequestMaxBytes(&config.Config{}))+1)
-	services := 0
+	var services []protoreflect.ServiceDescriptor
 	protoregistry.GlobalFiles.RangeFilesByPackage("vinbero.v1", func(fd protoreflect.FileDescriptor) bool {
 		for i := range fd.Services().Len() {
-			services++
-			svc := fd.Services().Get(i)
+			services = append(services, fd.Services().Get(i))
+		}
+		return true
+	})
+	if len(services) == 0 {
+		t.Fatal("no service found in the API definition")
+	}
+	for _, svc := range services {
+		t.Run(string(svc.Name()), func(t *testing.T) {
+			t.Parallel()
 			body := over
 			if svc.FullName() == vinberov1connect.PluginServiceName {
 				body = overPlugin
@@ -80,45 +90,58 @@ func TestEveryServiceBoundsRequestSize(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer func() { _ = resp.Body.Close() }()
 			msg, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
 			if !strings.Contains(string(msg), connect.CodeResourceExhausted.String()) {
 				t.Errorf("%s: %d %s, want %v", path, resp.StatusCode, msg, connect.CodeResourceExhausted)
 			}
-		}
-		return true
-	})
-	if services == 0 {
-		t.Fatal("no service found in the API definition")
+		})
 	}
 }
 
-// A plugin larger than the limit of the other services reaches the handler,
-// which refuses this one for what it holds.
+// A program larger than the limit of the other services reaches the handler,
+// which refuses this one because it is no ELF; so does one over 64 MiB where
+// the config admits modules of that size.
 func TestPluginServiceTakesLargePrograms(t *testing.T) {
-	ts := newLimitTestServer(t)
-	client := vinberov1connect.NewPluginServiceClient(ts.Client(), ts.URL)
-	_, err := client.PluginRegister(context.Background(), connect.NewRequest(&v1.PluginRegisterRequest{
-		MapType: "endpoint", Index: 32, Program: "p", BpfElf: make([]byte, 2*requestMaxBytes),
-	}))
-	if got := connect.CodeOf(err); err == nil || got == connect.CodeResourceExhausted {
-		t.Errorf("a %d byte program = %v, want the handler's own error", 2*requestMaxBytes, err)
+	raised := &config.Config{}
+	raised.Setting.CplanePlugins.Limits.MaxModuleBytes = 40 << 20
+	for name, tc := range map[string]struct {
+		cfg  *config.Config
+		size int
+	}{
+		"default":             {&config.Config{}, 2 * requestMaxBytes},
+		"raised module limit": {raised, 65 << 20},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ts := newLimitTestServer(t, tc.cfg)
+			client := vinberov1connect.NewPluginServiceClient(ts.Client(), ts.URL)
+			_, err := client.PluginRegister(t.Context(), connect.NewRequest(&v1.PluginRegisterRequest{
+				MapType: "endpoint", Index: 32, Program: "p", BpfElf: make([]byte, tc.size),
+			}))
+			if connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), "parse BPF ELF") {
+				t.Errorf("a %d byte program = %v, want the handler's ELF error", tc.size, err)
+			}
+		})
 	}
 }
 
-// The plugin limit follows a raised max_module_bytes, so a module the config
-// admits still fits in a request.
-func TestPluginRequestLimitFollowsModuleLimit(t *testing.T) {
-	for module, want := range map[int]int{
-		0:           64 << 20,
-		32 << 20:    64 << 20,
-		100 << 20:   116 << 20,
-		math.MaxInt: math.MaxInt,
+// The plugin limit follows raised module and configuration limits, with room
+// for both in base64, so what the config admits fits in a JSON request.
+func TestPluginRequestLimitFollowsConfig(t *testing.T) {
+	for _, tc := range []struct{ module, blob, want int }{
+		{0, 0, 64 << 20},
+		{16 << 20, 4 << 20, 64 << 20},
+		{48 << 20, 0, 96 << 20},
+		{48 << 20, 16 << 20, 128 << 20},
+		{math.MaxInt, 0, math.MaxInt},
+		{1, math.MaxInt, math.MaxInt},
+		{-1, -1, 64 << 20},
 	} {
 		cfg := &config.Config{}
-		cfg.Setting.CplanePlugins.Limits.MaxModuleBytes = module
-		if got := pluginRequestMaxBytes(cfg); got != want {
-			t.Errorf("max_module_bytes %d: limit = %d, want %d", module, got, want)
+		cfg.Setting.CplanePlugins.Limits.MaxModuleBytes = tc.module
+		cfg.Setting.CplanePlugins.Limits.MaxBufferBytes = tc.blob
+		if got := pluginRequestMaxBytes(cfg); got != tc.want {
+			t.Errorf("module %d, buffer %d: limit = %d, want %d", tc.module, tc.blob, got, tc.want)
 		}
 	}
 }

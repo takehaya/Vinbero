@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-// startShortTimeouts serves h with the timeouts of newHTTPServer scaled down
-// to tenths of a second. One that is not set stays off.
+// startShortTimeouts serves h with the timeouts of newHTTPServer, which must
+// all be set, scaled down to tenths of a second.
 func startShortTimeouts(t *testing.T, h http.Handler) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -20,6 +20,9 @@ func startShortTimeouts(t *testing.T, h http.Handler) string {
 		t.Fatal(err)
 	}
 	srv := newHTTPServer(ln.Addr().String(), h)
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.IdleTimeout <= 0 {
+		t.Fatalf("timeouts = %v, %v, %v, want all set", srv.ReadHeaderTimeout, srv.ReadTimeout, srv.IdleTimeout)
+	}
 	srv.ReadHeaderTimeout /= 50 // 200ms
 	srv.ReadTimeout /= 600      // 500ms
 	srv.IdleTimeout /= 400      // 300ms
@@ -38,6 +41,8 @@ func TestStalledConnectionsAreClosed(t *testing.T) {
 		"HTTP/1.1 idle":               "GET /read HTTP/1.1\r\nHost: x\r\n\r\n",
 		"HTTP/2 preface unfinished":   preface[:10],
 		"HTTP/2 idle":                 preface,
+		// HEADERS of a POST on stream 1 without END_STREAM, and no DATA.
+		"HTTP/2 body unfinished": preface + "\x00\x00\x06\x01\x04\x00\x00\x00\x01\x83\x86\x84\x41\x01x",
 		// HEADERS on stream 1 without END_HEADERS.
 		"HTTP/2 headers unfinished": preface + "\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82",
 	} {

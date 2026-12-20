@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -214,11 +215,17 @@ func NewPluginServerFromConfig(cfg *config.Config, mapOps *bpf.MapOperations, lo
 const requestMaxBytes = 16 << 20
 
 // pluginRequestMaxBytes is the limit for PluginService, whose requests carry a
-// BPF object or a WASM module: the largest module the config admits, and at
-// least 48 MiB, plus room for the rest of the request.
+// BPF object, or a WASM module with its configuration: 64 MiB, or twice what
+// the config admits for the latter two (max_module_bytes and
+// max_buffer_bytes) when that is more. A JSON request carries them in base64,
+// a third larger.
 func pluginRequestMaxBytes(cfg *config.Config) int {
-	program := max(48<<20, cfg.Setting.CplanePlugins.Limits.MaxModuleBytes)
-	return min(program, math.MaxInt-requestMaxBytes) + requestMaxBytes
+	limits := cfg.Setting.CplanePlugins.Limits
+	module, blob := max(limits.MaxModuleBytes, 0), max(limits.MaxBufferBytes, 0)
+	if module > math.MaxInt/4 || blob > math.MaxInt/4 {
+		return math.MaxInt
+	}
+	return max(64<<20, 2*(module+blob))
 }
 
 // Setup registers all service handlers
@@ -458,15 +465,16 @@ func (s *Server) Start() error {
 	return s.server.ListenAndServe()
 }
 
-// A client that does not finish sending, or sends nothing more, does not hold
-// its connection for ever. None of these bounds how long a handler runs.
+// A client that stops sending does not hold its connection for ever. These
+// bound neither how long a handler runs nor how long a client takes to read
+// the answer.
 const (
 	readHeaderTimeout = 10 * time.Second
-	// readTimeout covers the body too: the largest request in 5 minutes
-	// needs less than 2 Mbit/s.
+	// readTimeout covers the body too: 64 MiB, the default limit of
+	// PluginService, in 5 minutes needs 1.8 Mbit/s.
 	readTimeout = 5 * time.Minute
 	// idleTimeout also ends an HTTP/2 connection whose request headers never
-	// complete. Go's default HTTP client drops an idle connection after 90
+	// complete, once no other request runs on it. Go's default HTTP client drops an idle connection after 90
 	// seconds; waiting longer keeps it from reusing one being closed here.
 	idleTimeout = 2 * time.Minute
 )
@@ -477,12 +485,21 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
-	return &http.Server{
+	srv := &http.Server{
 		Addr: addr, Handler: h, Protocols: protocols,
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
 		IdleTimeout:       idleTimeout,
 	}
+	// Go before 1.26 waits without a deadline for the first bytes, which tell
+	// HTTP/2 from HTTP/1.1. net/http replaces or clears this deadline by the
+	// time it has read a request's headers.
+	srv.ConnState = func(c net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			_ = c.SetReadDeadline(time.Now().Add(srv.ReadHeaderTimeout))
+		}
+	}
+	return srv
 }
 
 // Shutdown gracefully shuts down the server, and ends the retries of failed
