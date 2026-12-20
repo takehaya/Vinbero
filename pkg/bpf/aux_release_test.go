@@ -16,6 +16,7 @@ func releaseOps(t *testing.T) (*MapOperations, func(time.Duration)) {
 	m := auxTestOps(t)
 	now := time.Unix(1000, 0)
 	m.sidClock = func() time.Time { return now }
+	m.ReleaseDueAux() // the daemon has started its release
 	return m, func(d time.Duration) { now = now.Add(d) }
 }
 
@@ -325,29 +326,80 @@ func sharedIndex(t *testing.T, m *MapOperations, stale, decap string, owner Owne
 }
 
 // On a shared index the grant belongs to the control-plane plugin's SID: it
-// stays when the operator's SID goes and is withdrawn when its own SID goes,
+// stays when the other SID goes and is withdrawn when its own SID goes,
 // whichever is first.
 func TestAuxRelease_SharedIndexGrantGoesWithItsSID(t *testing.T) {
 	const stale, decap = "fd00:1:a18::a/128", "fd00:1:a18::b/128"
 	owner := OwnerPluginBundle("release")
-	for _, hold := range []time.Duration{0, holdTime} {
+	for _, staleOwner := range []OwnerTag{OwnerRPC, OwnerBuiltin, ""} { // "": no owner row
 		for _, order := range [][]string{{stale, decap}, {decap, stale}} {
-			m := holdOps(t, hold, 0)
+			m := holdOps(t, 0, 0)
+			if staleOwner == OwnerBuiltin {
+				m.sidHoldTime = holdTime // the hold path as well
+			}
 			sharedIndex(t, m, stale, decap, owner)
+			var err error
+			if staleOwner == "" {
+				err = m.sidFunctionOwners.Delete(mustKey(t, stale))
+			} else {
+				err = m.sidFunctionOwners.Put(mustKey(t, stale), staleOwner)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
 			granted := true
 			for _, p := range order {
-				by := OwnerRPC
 				if p == decap {
-					by, granted = owner, false
+					granted = false
 				}
-				if err := m.DeleteSidFunction(p, by); err != nil {
+				if err := m.ForceDeleteSidFunction(p); err != nil {
 					t.Fatal(err)
 				}
 				if _, got, err := m.EndtVRFGrantReferences(7); err != nil || got != granted {
-					t.Errorf("hold %v, order %v: after removing %s: granted %v (%v), want %v", hold, order, p, got, err, granted)
+					t.Errorf("stale owner %q, order %v: after removing %s: granted %v (%v), want %v", staleOwner, order, p, got, err, granted)
 				}
 			}
 		}
+	}
+}
+
+// The SID moved off a shared index by an in-place change takes its grant with
+// it once the grace period is over, although the other SID keeps the index.
+func TestAuxRelease_SharedIndexLosesTheGrantOfAMovedSID(t *testing.T) {
+	const stale, decap = "fd00:1:a18::e/128", "fd00:1:a18::f/128"
+	owner := OwnerPluginBundle("release")
+	m, advance := releaseOps(t)
+	idx := sharedIndex(t, m, stale, decap, owner)
+	if _, err := m.UpdateSidFunctionInPlace(decap, owner, 34, NewSidAuxPluginRaw([]byte{2}), 8); err != nil {
+		t.Fatal(err)
+	}
+	for _, granted := range []bool{true, false} {
+		if _, got, err := m.EndtVRFGrantReferences(7); err != nil || got != granted {
+			t.Errorf("old grant there: %v (%v), want %v", got, err, granted)
+		}
+		advance(AuxReleaseGrace)
+		m.ReleaseDueAux()
+	}
+	if m.AuxIndexOwner(idx) != AuxOwnerBuiltin {
+		t.Errorf("index %d was freed under %s", idx, stale)
+	}
+}
+
+// Before the daemon releases anything, a graceful restart may not have taken
+// over: a full pool then fails a create rather than reuse an index.
+func TestAuxRelease_MakesNoRoomBeforeTheReleaseStarts(t *testing.T) {
+	m := auxTestOps(t)
+	m.auxAlloc.maxIndex = 2 // index 1
+	owner := AuxOwnerPluginTag(MapTypeEndpoint, 33)
+	if err := m.FreePluginAux(boundPluginAux(t, m, owner, "", 1), owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AllocPluginAux(owner); err == nil {
+		t.Fatal("an index was reused before the release started")
+	}
+	m.ReleaseDueAux()
+	if _, err := m.AllocPluginAux(owner); err != nil {
+		t.Fatalf("allocation once the release started: %v", err)
 	}
 }
 

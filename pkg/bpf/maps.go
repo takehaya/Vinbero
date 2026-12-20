@@ -234,6 +234,8 @@ type MapOperations struct {
 	// auxReleases are the builtin aux indices no entry refers to any more,
 	// oldest first, until ReleaseDueAux frees them. Guarded by sidLifecycle.
 	auxReleases []auxRelease
+	// auxReleasing is set by the first ReleaseDueAux. Guarded by sidLifecycle.
+	auxReleasing bool
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
@@ -825,9 +827,13 @@ func (m *MapOperations) RecoverAuxIndices() error {
 		return err
 	}
 	for idx := range refs {
-		if _, tagged := inMem[idx]; !tagged {
-			inMem[idx] = AuxOwnerBuiltin
+		if _, tagged := inMem[idx]; tagged {
+			continue
 		}
+		if err := m.auxAlloc.ownerMap.Put(idx, AuxOwnerBuiltin); err != nil {
+			return fmt.Errorf("persist aux owner tag: %w", err)
+		}
+		inMem[idx] = AuxOwnerBuiltin
 	}
 	m.auxAlloc.RecoverWithOwners(inMem)
 	return nil

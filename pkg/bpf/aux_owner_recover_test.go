@@ -165,6 +165,9 @@ func TestRecoverAuxIndices_KeepsAnUntaggedIndexASIDRefersTo(t *testing.T) {
 	if err := fresh.RecoverAuxIndices(); err != nil {
 		t.Fatalf("RecoverAuxIndices = %v, want nil", err)
 	}
+	if tags, err := fresh.auxAlloc.ownerMap.Iterate(); err != nil || tags[idx] != AuxOwnerBuiltin {
+		t.Errorf("persisted tag of index %d: %q (%v), want %q for the next start", idx, tags[idx], err, AuxOwnerBuiltin)
+	}
 	if err := fresh.CreateSidFunction(c, &SidFunctionEntry{Action: actionEndX},
 		NewSidAuxNexthop(nexthopBytes(t, "fe80::9")), OwnerRPC); err != nil {
 		t.Fatal(err)

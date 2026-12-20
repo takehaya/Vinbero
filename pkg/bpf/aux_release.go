@@ -19,7 +19,7 @@ var AuxReleaseGrace = time.Second
 // until then; a plugin's index is handed over when the plugin frees it.
 type auxRelease struct {
 	idx     uint32
-	prefix  string // the SID that referred to it, for the log ("": unknown)
+	key     *LpmKeyV6 // the SID that referred to it (nil: unknown)
 	due     time.Time
 	inPlace bool // its SID was changed in place: never released early
 	failed  bool // a try failed and was logged
@@ -35,7 +35,7 @@ func (m *MapOperations) releaseAuxLater(key *LpmKeyV6, idx uint32, inPlace bool)
 		return
 	}
 	m.queueAuxRelease(auxRelease{
-		idx: idx, prefix: lpmKeyV6ToString(key), due: m.sidNow().Add(AuxReleaseGrace), inPlace: inPlace})
+		idx: idx, key: key, due: m.sidNow().Add(AuxReleaseGrace), inPlace: inPlace})
 }
 
 // queueAuxRelease queues r, in place of an earlier release of the same index.
@@ -64,6 +64,7 @@ func (m *MapOperations) discardAux(key *LpmKeyV6, idx uint32) {
 func (m *MapOperations) ReleaseDueAux() int {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
+	m.auxReleasing = true
 	now := m.sidNow()
 	return m.releaseQueuedAux(func(r auxRelease) bool { return !r.due.After(now) })
 }
@@ -72,10 +73,11 @@ func (m *MapOperations) ReleaseDueAux() int {
 // when no index is free, so that SIDs replaced or removed a moment ago do
 // not make a create fail. The index of a SID changed in place always gets
 // its time: that SID promises to lose no packet. An in-place change does not
-// use this: it fails and keeps the old binding. The caller holds
-// sidLifecycle.
+// use this: it fails and keeps the old binding. Nothing is released before
+// the first ReleaseDueAux either: a graceful restart has not taken over yet,
+// and the create is tried again. The caller holds sidLifecycle.
 func (m *MapOperations) makeAuxRoom() {
-	for m.auxAlloc.full() {
+	for m.auxReleasing && m.auxAlloc.full() {
 		taken := false
 		m.releaseQueuedAux(func(r auxRelease) bool {
 			take := !taken && !r.inPlace && !r.failed
@@ -108,17 +110,21 @@ func (m *MapOperations) releaseQueuedAux(take func(auxRelease) bool) (freed int)
 		err := scanErr
 		if err == nil {
 			if _, used := refs[r.idx]; used {
-				continue // the removal of that entry queues it again
+				err = m.releaseSharedAux(r)
+			} else if err = m.releaseAux(r.idx); err == nil {
+				freed++
 			}
-			err = m.releaseAux(r.idx)
 		}
 		if err == nil {
-			freed++
 			continue
 		}
 		if !r.failed {
+			prefix := ""
+			if r.key != nil {
+				prefix = lpmKeyV6ToString(r.key)
+			}
 			m.sidLog().Warn("aux index of a changed or removed SID not released; trying again",
-				zap.Uint32("aux_index", r.idx), zap.String("prefix", r.prefix), zap.Error(err))
+				zap.Uint32("aux_index", r.idx), zap.String("prefix", prefix), zap.Error(err))
 			r.failed = true
 		}
 		failed = append(failed, r)
@@ -128,20 +134,34 @@ func (m *MapOperations) releaseQueuedAux(take func(auxRelease) bool) (freed int)
 }
 
 // withdrawGrant deletes the decap-VRF grant of entry, which is being removed
-// from key; its owner row is still there. The SID of an operator has no
-// grant, but in pinned maps of a version that freed plugin aux under its
-// SIDs it can share its index with a SID that has one: that grant is not
-// touched. The caller holds sidLifecycle.
+// from key; its owner row is still there. Only the SIDs of control-plane
+// plugins have one. In pinned maps of a version that freed plugin aux under
+// its SIDs another SID can share the index with one of them: that grant is
+// not touched here. releaseAux deletes whatever grant is left. The caller
+// holds sidLifecycle.
 func (m *MapOperations) withdrawGrant(key *LpmKeyV6, entry SidFunctionEntry) error {
 	if entry.AuxIndex == 0 {
 		return nil
 	}
-	if owner, owned, err := m.sidFunctionOwners.Lookup(key); err != nil {
+	owner, _, err := m.sidFunctionOwners.Lookup(key)
+	if err != nil {
 		return err
-	} else if owned && owner == OwnerRPC {
+	}
+	if plugin, ok, _ := ParsePluginOwnerTag(string(owner)); !ok || !plugin.IsBundle() {
 		return nil
 	}
 	return m.DeleteEndtVRFGrant(uint32(entry.AuxIndex))
+}
+
+// releaseSharedAux handles a due index that an entry still refers to: the
+// index stays, and the removal of that entry queues it again. When it was
+// queued by an in-place change and another SID is on it, the grant goes: it
+// was that of the SID that moved away.
+func (m *MapOperations) releaseSharedAux(r auxRelease) error {
+	if !r.inPlace || m.auxReferencedAt(r.key, r.idx) {
+		return nil
+	}
+	return m.DeleteEndtVRFGrant(r.idx)
 }
 
 // releaseAux frees an unreferenced builtin index, its decap-VRF grant first:
