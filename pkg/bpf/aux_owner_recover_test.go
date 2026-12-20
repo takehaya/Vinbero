@@ -172,6 +172,15 @@ func TestRecoverAuxIndices_KeepsAnUntaggedIndexASIDRefersTo(t *testing.T) {
 	if got := auxIndexOf(t, fresh, c); got == idx {
 		t.Fatalf("index %d went to a new SID while two SIDs refer to it", idx)
 	}
+	for i, p := range []string{a, b} {
+		if err := fresh.DeleteSidFunction(p, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+		releaseAllAux(t, fresh)
+		if free := fresh.AuxIndexOwner(idx) == ""; free != (i == 1) {
+			t.Errorf("index %d free = %v after removing %s, want it freed with the last SID", idx, free, p)
+		}
+	}
 }
 
 // No entry referring to aux (a new pin, or pin_maps off) is a normal start.

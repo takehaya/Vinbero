@@ -3,15 +3,7 @@ package bpf
 import (
 	"errors"
 	"fmt"
-	"time"
 )
-
-// AuxReleaseGrace is how long a SID's superseded aux index stays allocated,
-// with its aux and grant intact, after UpdateSidFunctionInPlace switched the
-// dispatch entry away from it. A packet copies the entry when it is
-// dispatched and reads the aux and the grant through the copied index later
-// in the same XDP run; the index must not be freed or reused under it.
-var AuxReleaseGrace = time.Second
 
 // ErrNotInPlace reports that UpdateSidFunctionInPlace found no entry it may
 // change in place: the prefix has no exact entry, or the entry has no owner
@@ -28,19 +20,14 @@ type inPlaceSteps interface {
 	newAux(entry *SidFunctionEntry, aux *SidAuxEntry) error
 	putGrant(idx, ifindex uint32) error
 	putEntry(entry *SidFunctionEntry) error
-	deleteGrant(idx uint32) error
-	// referenced reads the live entry: does it refer to idx? A failed
-	// read counts as yes.
-	referenced(idx uint32) bool
-	freeAux(idx uint32)
-	after(d time.Duration, fn func())
+	// release queues an index for its release with its grant.
+	release(idx uint32)
 }
 
 // changeInPlace makes the in-place change of UpdateSidFunctionInPlace in
 // order: new aux, its grant, the entry switch, then the release of the old
-// index after AuxReleaseGrace. Before the switch, a failure undoes what was
-// written; an index whose grant cannot be deleted stays allocated (and
-// unreferenced) rather than be handed out with a stale grant.
+// index. Before the switch, a failure releases the new index instead. The
+// release keeps an index the live entry refers to after all (H15).
 func changeInPlace(s inPlaceSteps, oldIdx uint32, slot uint8, aux *SidAuxEntry, grantIfindex uint32) (uint32, error) {
 	entry := &SidFunctionEntry{Action: slot}
 	if aux != nil {
@@ -51,31 +38,18 @@ func changeInPlace(s inPlaceSteps, oldIdx uint32, slot uint8, aux *SidAuxEntry, 
 	newIdx := uint32(entry.AuxIndex)
 	if grantIfindex != 0 {
 		if err := s.putGrant(newIdx, grantIfindex); err != nil {
-			undoInPlaceAux(s, newIdx, false)
+			s.release(newIdx)
 			return 0, err
 		}
 	}
 	if err := s.putEntry(entry); err != nil {
-		undoInPlaceAux(s, newIdx, grantIfindex != 0)
+		s.release(newIdx)
 		return 0, fmt.Errorf("failed to put SID function entry: %w", err)
 	}
-	if oldIdx != 0 && oldIdx != newIdx {
-		s.after(AuxReleaseGrace, func() { undoInPlaceAux(s, oldIdx, true) })
+	if oldIdx != newIdx {
+		s.release(oldIdx)
 	}
 	return newIdx, nil
-}
-
-// undoInPlaceAux releases an aux index that no entry refers to any more:
-// its grant first (granted), then the index. The live entry is read first
-// (H15): an index it still refers to is kept.
-func undoInPlaceAux(s inPlaceSteps, idx uint32, granted bool) {
-	if idx == 0 || s.referenced(idx) {
-		return
-	}
-	if granted && s.deleteGrant(idx) != nil {
-		return
-	}
-	s.freeAux(idx)
 }
 
 // UpdateSidFunctionInPlace gives an existing SID a new slot and aux without
@@ -84,7 +58,7 @@ func undoInPlaceAux(s inPlaceSteps, idx uint32, granted bool) {
 // and, for a decap SID (grantIfindex non-zero), the grant for that index is
 // written next; only then is the dispatch entry replaced under the same key,
 // which readers see as one change. The old index is released after
-// AuxReleaseGrace. An index left allocated by a failure or a stop is freed
+// AuxReleaseGrace (ReleaseDueAux). An index left allocated by a stop is freed
 // by CollectUnreferencedBuiltinAux at the next start. It returns the new aux
 // index (0 when aux is nil).
 func (m *MapOperations) UpdateSidFunctionInPlace(triggerPrefix string, owner OwnerTag, slot uint8, aux *SidAuxEntry, grantIfindex uint32) (uint32, error) {
@@ -125,14 +99,11 @@ func (s mapInPlaceSteps) putEntry(entry *SidFunctionEntry) error {
 	return s.m.objs.SidFunctionMap.Put(s.key, entry)
 }
 
-func (s mapInPlaceSteps) deleteGrant(idx uint32) error { return s.m.DeleteEndtVRFGrant(idx) }
+func (s mapInPlaceSteps) release(idx uint32) { s.m.releaseAuxLater(s.key, idx) }
 
-func (s mapInPlaceSteps) referenced(idx uint32) bool { return s.m.auxReferencedAt(s.key, idx) }
-
-func (s mapInPlaceSteps) freeAux(idx uint32) { s.m.freeBuiltinAux(idx) }
-
-func (s mapInPlaceSteps) after(d time.Duration, fn func()) { time.AfterFunc(d, fn) }
-
+// freeBuiltinAux zeroes sid_aux_map[idx] and frees the index, in one
+// critical section of the allocator. The caller has checked that no entry
+// refers to it and that it has no grant (releaseAux).
 func (m *MapOperations) freeBuiltinAux(idx uint32) {
 	_ = m.auxAlloc.WithOwnerLocked(idx, AuxOwnerBuiltin, func() error {
 		var zero SidAuxEntry
@@ -145,35 +116,26 @@ func (m *MapOperations) freeBuiltinAux(idx uint32) {
 // CollectUnreferencedBuiltinAux frees the builtin-owned aux indices that no
 // sid_function_map entry refers to, and returns how many it freed. Only
 // CreateSidFunction and UpdateSidFunctionInPlace allocate them, always for
-// an entry, so an unreferenced one is left over from a stop or a failure
-// between allocating it and switching or releasing it. Plugin-owned indices
+// an entry, so an unreferenced one is left over from a stop between
+// allocating it and releasing it. Plugin-owned indices
 // (PluginAuxAlloc) are left alone: they may be held without an entry. An
 // index whose grant cannot be deleted stays allocated. Call it at start,
 // after RecoverAuxIndices and before anything writes a SID.
 func (m *MapOperations) CollectUnreferencedBuiltinAux() (int, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	referenced := make(map[uint32]bool)
-	var key LpmKeyV6
-	var entry SidFunctionEntry
-	iter := m.objs.SidFunctionMap.Iterate()
-	for iter.Next(&key, &entry) {
-		referenced[uint32(entry.AuxIndex)] = true
-	}
-	if err := iter.Err(); err != nil {
-		return 0, fmt.Errorf("scan SID function map: %w", err)
+	referenced, err := m.auxReferences()
+	if err != nil {
+		return 0, err
 	}
 	freed := 0
 	for _, info := range m.ListAuxByOwner("", 0, false) {
-		if info.Owner != AuxOwnerBuiltin || referenced[info.Index] {
+		if _, used := referenced[info.Index]; used || info.Owner != AuxOwnerBuiltin {
 			continue
 		}
-		// Grant first, as everywhere: an index is never free with a grant.
-		if m.DeleteEndtVRFGrant(info.Index) != nil {
-			continue
+		if m.releaseAux(info.Index) == nil {
+			freed++
 		}
-		m.freeBuiltinAux(info.Index)
-		freed++
 	}
 	return freed, nil
 }

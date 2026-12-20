@@ -31,6 +31,17 @@ func nexthopBytes(t *testing.T, addr string) [16]byte {
 	return out
 }
 
+// releaseAllAux releases the queued aux indices as if their grace period had
+// passed.
+func releaseAllAux(t *testing.T, m *MapOperations) {
+	t.Helper()
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	if m.releaseQueuedAux(len(m.auxReleases)); len(m.auxReleases) != 0 {
+		t.Fatalf("%d aux indices not released", len(m.auxReleases))
+	}
+}
+
 func auxIndexOf(t *testing.T, m *MapOperations, prefix string) uint16 {
 	t.Helper()
 	entry, err := m.GetSidFunction(prefix)
@@ -62,6 +73,7 @@ func TestCreateSidFunction_UpsertFreesTheSupersededAux(t *testing.T) {
 		t.Fatalf("re-create: %v", err)
 	}
 	second := auxIndexOf(t, m, prefix)
+	releaseAllAux(t, m)
 
 	if got := m.auxAlloc.countByOwner(AuxOwnerBuiltin); got != before {
 		t.Errorf("builtin aux slots in use = %d, want %d (the re-create leaked one)", got, before)
@@ -135,6 +147,7 @@ func TestCreateSidFunction_UpsertFreesTheAuxOfAnUnownedEntry(t *testing.T) {
 		t.Fatalf("upsert over the legacy entry: %v", err)
 	}
 
+	releaseAllAux(t, m)
 	if owner := m.auxAlloc.OwnerOf(legacyAux); owner != "" {
 		t.Errorf("legacy aux index %d owner = %q, want it freed", legacyAux, owner)
 	}
@@ -181,6 +194,7 @@ func TestSidFunctionAuxLifecycle_ConcurrentUpserts(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
+	releaseAllAux(t, m)
 
 	if got, want := m.auxAlloc.countByOwner(AuxOwnerBuiltin), before+len(prefixes); got != want {
 		t.Errorf("builtin aux slots in use = %d, want %d", got, want)

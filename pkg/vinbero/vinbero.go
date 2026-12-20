@@ -22,6 +22,9 @@ import (
 type Vinbero struct {
 	// stopSweep stops the SID hold sweep and waits for it (nil: none runs).
 	stopSweep func()
+	// stopAuxRelease does the same for the aux index release.
+	stopAuxRelease func()
+
 	cfg       *config.Config
 	obj       *bpf.BpfObjects
 	mapOps    *bpf.MapOperations
@@ -368,7 +371,7 @@ func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 	if hold == 0 {
 		return nil
 	}
-	v.stopSweep = runSidHoldSweep(ctx, sidHoldSweepInterval(hold), func() {
+	v.stopSweep = runSweep(ctx, sidHoldSweepInterval(hold), func() {
 		if n, err := v.mapOps.EndExpiredSidHolds(); err != nil {
 			v.logger.Warn("SID holds not all ended cleanly; a hold still held is tried again at the next sweep, a leftover identity row goes before the next create at its key or at the next start", zap.Int("ended", n), zap.Error(err))
 		} else if n > 0 {
@@ -378,9 +381,15 @@ func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 	return nil
 }
 
-// runSidHoldSweep calls sweep every interval until ctx is done or the
+// StartAuxRelease frees the aux indices of changed and removed SIDs, each
+// once bpf.AuxReleaseGrace has passed, until ctx is done or Close stops it.
+func (v *Vinbero) StartAuxRelease(ctx context.Context) {
+	v.stopAuxRelease = runSweep(ctx, bpf.AuxReleaseGrace, func() { v.mapOps.ReleaseDueAux() })
+}
+
+// runSweep calls sweep every interval until ctx is done or the
 // returned stop is called. stop returns only once no sweep runs or will.
-func runSidHoldSweep(ctx context.Context, interval time.Duration, sweep func()) (stop func()) {
+func runSweep(ctx context.Context, interval time.Duration, sweep func()) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	t := time.NewTicker(interval)
@@ -610,6 +619,10 @@ func (v *Vinbero) Close() error {
 	if v.stopSweep != nil {
 		v.stopSweep()
 		v.stopSweep = nil
+	}
+	if v.stopAuxRelease != nil {
+		v.stopAuxRelease()
+		v.stopAuxRelease = nil
 	}
 
 	if v.fdbWatcher != nil {

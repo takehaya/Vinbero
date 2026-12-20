@@ -752,8 +752,9 @@ sequenceDiagram
     V->>BPF: ListSidFunctions → keys[]
     loop 各 key
         V->>BPF: DeleteSidFunction(key)
-        V-->>V: auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+        V-->>V: aux index を解放待ちに入れる
     end
+    V-->>V: 1 秒以上後: aux を 0 にして index を解放
     V-->>Op: {deleted_count: N}
 ```
 

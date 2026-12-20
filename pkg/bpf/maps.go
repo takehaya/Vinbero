@@ -228,6 +228,13 @@ type MapOperations struct {
 	// SID removal after its entry is deleted.
 	ownerDeleteFault func() error
 
+	// grantDeleteFault, set only by tests, fails DeleteEndtVRFGrant before
+	// the map is touched.
+	grantDeleteFault func(auxIndex uint32) error
+	// auxReleases are the builtin aux indices no entry refers to any more,
+	// oldest first, until ReleaseDueAux frees them. Guarded by sidLifecycle.
+	auxReleases []auxRelease
+
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
 	headendL2Lifecycle sync.Mutex
@@ -614,6 +621,13 @@ func (a *indexAllocator) allocLocked() (uint32, error) {
 	idx := a.nextNew
 	a.nextNew++
 	return idx, nil
+}
+
+// full reports whether no index is free.
+func (a *indexAllocator) full() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.freeList) == 0 && a.nextNew >= a.maxIndex
 }
 
 // AllocOwner hands out the next free aux index and records owner as the
@@ -1416,6 +1430,7 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 		return err
 	}
 	if aux != nil {
+		m.makeAuxRoom()
 		if err := m.allocAndPutBuiltinAux(key, entry, aux); err != nil {
 			return err
 		}
@@ -1428,7 +1443,9 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 		}
 		return err
 	}
-	m.releaseSupersededBuiltinAux(plan.superseded, entry.AuxIndex)
+	if plan.superseded != entry.AuxIndex {
+		m.releaseAuxLater(key, uint32(plan.superseded))
+	}
 	return nil
 }
 
@@ -1474,23 +1491,6 @@ func (m *MapOperations) exactSidFunctionEntry(key *LpmKeyV6) (SidFunctionEntry, 
 		return SidFunctionEntry{}, false, fmt.Errorf("scan SID function map: %w", err)
 	}
 	return SidFunctionEntry{}, false, nil
-}
-
-// releaseSupersededBuiltinAux frees the aux index an upsert left behind.
-// Plugin-owned indices are left alone: the owner check inside
-// WithOwnerLocked fails for them, and their lifecycle belongs to the
-// PluginAux RPCs. newIdx guards the case where nothing actually changed.
-func (m *MapOperations) releaseSupersededBuiltinAux(oldIdx, newIdx uint16) {
-	if oldIdx == 0 || oldIdx == newIdx {
-		return
-	}
-	idx := uint32(oldIdx)
-	_ = m.auxAlloc.WithOwnerLocked(idx, AuxOwnerBuiltin, func() error {
-		var zero SidAuxEntry
-		_ = m.objs.SidAuxMap.Put(idx, &zero)
-		m.auxAlloc.freeOwnerLocked(idx)
-		return nil
-	})
 }
 
 // CreateSidFunctionWithAuxIndex binds a SID function entry to an aux index
@@ -1544,7 +1544,9 @@ func (m *MapOperations) createSidFunctionWithAuxIndex(triggerPrefix string, entr
 	}); err != nil {
 		return err
 	}
-	m.releaseSupersededBuiltinAux(plan.superseded, entry.AuxIndex)
+	if plan.superseded != entry.AuxIndex {
+		m.releaseAuxLater(key, uint32(plan.superseded))
+	}
 	return nil
 }
 
@@ -1553,6 +1555,9 @@ func (m *MapOperations) createSidFunctionWithAuxIndex(triggerPrefix string, entr
 // PutPluginAux; allocating and writing are split so a JSON-encode error
 // leaves no half-populated entry behind.
 func (m *MapOperations) AllocPluginAux(owner string) (uint32, error) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	m.makeAuxRoom()
 	idx, err := m.auxAlloc.AllocOwner(owner)
 	if err != nil {
 		return 0, err
@@ -1721,15 +1726,11 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 		return false, fmt.Errorf("failed to delete SID function entry: %w", err)
 	}
 
-	// Plugin-owned aux is NOT freed here — the plugin path (PluginAuxFree
+	// Plugin-owned aux is NOT released here — the plugin path (PluginAuxFree
 	// RPC) owns that lifecycle, so SID delete just unbinds the reference.
-	// Builtin aux is freed in lockstep with the zero-write so a racing
-	// PluginAuxFree → PluginAuxAlloc cannot reassign idx between the
-	// owner check and the map op. Under the SID lock, the delete that just
-	// succeeded is the read of the entry H15 asks for: the key no longer
-	// refers to idx.
-	if existed && auxIndex != 0 {
-		m.freeBuiltinAux(uint32(auxIndex))
+	// Builtin aux is released after AuxReleaseGrace.
+	if existed {
+		m.releaseAuxLater(key, uint32(auxIndex))
 	}
 	// Cleanup follows the successful main-map deletion even if removing its
 	// owner row fails. A retry can no longer recover the removed aux index.
@@ -1849,6 +1850,11 @@ func (m *MapOperations) EndtVRFGrantReferences(vrfIfindex uint32) (uint32, bool,
 // error: the caller deletes the grant before it frees the aux index, so a
 // re-run over a set that never carried a grant is a no-op.
 func (m *MapOperations) DeleteEndtVRFGrant(auxIndex uint32) error {
+	if m.grantDeleteFault != nil {
+		if err := m.grantDeleteFault(auxIndex); err != nil {
+			return err
+		}
+	}
 	if err := m.objs.PluginEndtVrfMap.Delete(auxIndex); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			return nil

@@ -130,6 +130,7 @@ func TestSidHold_RemovalLeavesTheHeldMarker(t *testing.T) {
 			t.Errorf("%s: held until %v", prefix, until)
 		}
 	}
+	releaseAllAux(t, m)
 	if m.auxAlloc.OwnerOf(uint32(aux)) != "" {
 		t.Errorf("aux %d still allocated after the removal", aux)
 	}
