@@ -1139,15 +1139,16 @@ func TestRemoveFamily_EVPNDisablesBridgeDomain(t *testing.T) {
 }
 
 // A per-RT mutation on a non-EVPN family (vpnv4 RT add) on a BDID-bound
-// binding must NOT re-fire EnableBD. Without the EVPN-fields change check
-// the coordinator would re-run replayFDB on every unrelated edit and emit
-// an O(N-MACs) RT2 storm.
+// binding must NOT re-enable the bridge domain: the exporter gets every bind
+// and finds nothing changed, so the FDB is not replayed on an unrelated edit
+// (an O(N-MACs) RT2 storm).
 func TestAddRouteTarget_OnVPNv4FamilyDoesNotReFireEVPN(t *testing.T) {
 	hook := &fakeEvpnBridge{}
 	mgr := newEvpnTestMgr(t, map[string]vrf.Bridge{
 		"evi-mixed": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
-	coord := newEvpnCoordForTest(hook, mgr)
+	replays := 0
+	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(int) error { replays++; return nil }, zap.NewNop())
 	s := NewVrfBgpServer(mgr, nil, coord, nil, nil, nil)
 	if _, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
 		Bindings: []*v1.VrfBgpBinding{{
@@ -1167,8 +1168,8 @@ func TestAddRouteTarget_OnVPNv4FamilyDoesNotReFireEVPN(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("AddRouteTarget: %v", err)
 	}
-	if hook.enableCnt != priorEnable {
-		t.Errorf("vpnv4 RT add must NOT re-drive EnableBD on a BDID-bound binding (would replay FDB); enableCnt %d -> %d", priorEnable, hook.enableCnt)
+	if hook.enableCnt != priorEnable || replays != 1 {
+		t.Errorf("vpnv4 RT add must NOT re-enable the bridge domain or replay its FDB; enableCnt %d -> %d, %d replays, want 1", priorEnable, hook.enableCnt, replays)
 	}
 }
 

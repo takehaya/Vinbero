@@ -761,8 +761,8 @@ func (w *RouteWatcher) sendRouteAs(table uint32, gen uint64, prefix netip.Prefix
 	}
 }
 
-// Holds reports whether prefix was delivered as added under the table's
-// current registration and not removed since. A change is recorded before the
+// Holds reports whether prefix was delivered as added and not removed since.
+// UnregisterTable forgets what a table held. A change is recorded before the
 // sinks get it and outside the watcher's lock, so a sink can receive one
 // whose registration was replaced on the way. A sink that replaces
 // registrations asks this under the lock it replaces them with: the change is

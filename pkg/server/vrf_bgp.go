@@ -252,8 +252,8 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 // A binding the config file does not declare is saved to the state file
 // before the manager holds it. A success means the binding is applied and
 // saved; an error means the bindings in the manager and in the state file
-// are unchanged, and so is the exporter unless the error says restoring it
-// failed. The EVPN auto-advertise of the VRF's bridge domain stays as the
+// are unchanged, and so is the exporter, unless the error says restoring one
+// of them failed. The EVPN auto-advertise of the VRF's bridge domain stays as the
 // previous binding had it.
 //
 // The VRF object is ensured and saved first, so the exporter installs the
@@ -570,8 +570,8 @@ func (s *VrfBgpServer) VrfBgpList(
 
 // UpdateBinding atomically replaces the named binding with the supplied one.
 // It is the recommended primitive for multi-field edits because the
-// exporter / EVPN reconciler runs once after the replacement, instead of
-// once per field as with the route-target-level RPCs.
+// exporters take the new binding once, instead of once per field as with the
+// route-target-level RPCs.
 func (s *VrfBgpServer) UpdateBinding(
 	_ context.Context,
 	req *connect.Request[v1.UpdateBindingRequest],
