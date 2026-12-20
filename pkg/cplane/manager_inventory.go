@@ -57,6 +57,6 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	if err := m.store.Remove(name); err != nil {
 		return err
 	}
-	m.releaseReservations(name)
+	m.releaseReservations(name, true)
 	return nil
 }

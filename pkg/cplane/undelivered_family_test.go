@@ -472,6 +472,36 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 	}
 }
 
+// Forgetting a stored plugin that kept no route away from the built-in appliers
+// sends them nothing: a refresh would also repeat routes that did not change.
+func TestForgetWithoutDelegationLeavesTheBuiltinsAlone(t *testing.T) {
+	store := newTestStore(t)
+	reg := delegatingRegistration(t)
+	reg.Families = []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyIPv4Unicast}
+	reg.Input = nil
+	if err := store.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+	r := startDelegationDaemon(t, store)
+	if err := r.m.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.m.Unrestored()) != 1 {
+		t.Fatalf("unrestored = %+v", r.m.Unrestored())
+	}
+	r.feed.emit(mupFixture(t)[2])
+	if r.installed != 1 {
+		t.Fatalf("setup: the built-in received the route %d times, want 1", r.installed)
+	}
+	if err := r.m.Forget(reg.Name); err != nil {
+		t.Fatal(err)
+	}
+	if r.installed != 1 || len(r.m.Unrestored()) != 0 || len(r.claims.Claims(reg.Name)) != 0 {
+		t.Fatalf("after forget: the built-in received the route %d times, unrestored %+v, claims %#x",
+			r.installed, r.m.Unrestored(), r.claims.Claims(reg.Name))
+	}
+}
+
 // A plugin whose registration could not be saved runs and keeps the record of
 // its failed restore. Unregistering it ends the record too: it reserves the
 // plugin's input policy and grants, and would refuse them to the next one.

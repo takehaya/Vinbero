@@ -1434,7 +1434,7 @@ func (m *Manager) Forget(name string) error {
 	defer m.registerMu.Unlock()
 
 	m.unrestoredMu.Lock()
-	_, held := m.unrestored[name]
+	record, held := m.unrestored[name]
 	m.unrestoredMu.Unlock()
 	if !held {
 		return fmt.Errorf("cplane: %w: %q is not one that failed to restore",
@@ -1465,7 +1465,9 @@ func (m *Manager) Forget(name string) error {
 	if err := m.store.Remove(name); err != nil {
 		return fmt.Errorf("cplane: remove plugin %q from the store: %w", name, err)
 	}
-	m.releaseReservations(name)
+	// A refresh sends routes that did not change again too, so there is none
+	// for a plugin that kept no route away from the built-in appliers.
+	m.releaseReservations(name, slices.ContainsFunc(record.input.GetContexts(), contextDelegates))
 	// Belt and suspenders: a plugin recorded as unrestored should not also be
 	// in the running registry (the guard above refuses that), and failPrune
 	// removes the dead entry before recording. This delete covers any residual
@@ -1685,7 +1687,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: remove plugin %q from store: %w", name, err)
 	}
-	m.releaseReservations(name)
+	m.releaseReservations(name, true)
 	m.logger.Info("control-plane plugin unregistered", zap.String("plugin", name))
 	return nil
 }
@@ -1694,13 +1696,15 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 // delegation, its behavior claims, what is remembered of its refused outputs
 // and of a flush it still owed, and the record of a failed restore, which
 // reserves its grants and input policy. A running plugin still has that record
-// when the registration that started it could not be saved. Every way a plugin leaves ends
-// here, once the store has dropped it, so a restart reserves nothing either.
-func (m *Manager) releaseReservations(name string) {
+// when the registration that started it could not be saved. Every way a plugin
+// leaves ends here, once the store has dropped it, so a restart reserves
+// nothing either. With refresh, the built-in appliers get back what the
+// delegation kept from them.
+func (m *Manager) releaseReservations(name string, refresh bool) {
 	if ds, ok := m.source.(delegationSource); ok {
 		ds.SetDelegation(name, nil)
-		if refresh, ok := m.source.(BuiltinClaimRefresher); ok {
-			refresh.RefreshBuiltinClaims()
+		if source, ok := m.source.(BuiltinClaimRefresher); ok && refresh {
+			source.RefreshBuiltinClaims()
 		}
 	}
 	if m.claims != nil {
