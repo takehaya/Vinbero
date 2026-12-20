@@ -2039,9 +2039,14 @@ func (s *SidFunctionServer) entryToProto(prefix string, entry *bpf.SidFunctionEn
 		Flavor:        v1.Srv6LocalFlavor(entry.Flavor),
 	}
 
-	// For plugin actions, surface the aux_index so the caller can tell
-	// which PluginAuxAlloc-allocated slot is wired to this SID.
-	if entry.AuxIndex != 0 && uint32(entry.Action) >= bpf.EndpointPluginBase {
+	// aux_index reports the index whoever owns it. plugin_aux_index is the
+	// create field, so it is reported only for an index the SID's plugin
+	// slot owns, the one case a create accepts it; a daemon-allocated
+	// index (plugin_aux_raw / plugin_aux_json, a control-plane plugin's)
+	// would fail that create's owner check.
+	sf.AuxIndex = uint32(entry.AuxIndex)
+	if entry.AuxIndex != 0 && isPluginAction(sf.Action) &&
+		s.mapOps.AuxIndexOwner(uint32(entry.AuxIndex)) == bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, uint32(entry.Action)) {
 		sf.PluginAuxIndex = uint32(entry.AuxIndex)
 	}
 

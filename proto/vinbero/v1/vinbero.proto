@@ -61,7 +61,7 @@ message SidFunction {
   uint32 table_id = 17; // VLAN table ID (End.DX2V: VLAN cross-connect scope)
   bytes plugin_aux_raw = 18; // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1).
   string plugin_aux_json = 19; // Plugin-defined auxiliary payload as JSON; server encodes via plugin BTF. Mutually exclusive with plugin_aux_raw. Requires a plugin action, like plugin_aux_raw.
-  uint32 plugin_aux_index = 20; // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw / plugin_aux_json. Requires action >= EndpointPluginBase.
+  uint32 plugin_aux_index = 20; // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw / plugin_aux_json. Requires action >= EndpointPluginBase. Get / List report it only for an index the SID's plugin slot owns (see aux_index).
 
   // Allocate the SID from a registered locator pool. Mutually exclusive
   // with trigger_prefix: requests that set both fields are rejected with
@@ -134,6 +134,14 @@ message SidFunction {
   // block must leave room for the Argument (NEXT) or C-SID and index
   // (REPLACE). Rejected on every other action.
   optional string target_block = 31;
+
+  // Output only (Get / List): the sid_aux_map index of this SID's aux,
+  // whoever owns it, 0 when it has none. plugin_aux_index is reported
+  // only for an index the SID's plugin slot owns (one PluginAuxAlloc
+  // returned), so a Get result can be created again; an index the daemon
+  // allocated (plugin_aux_raw / plugin_aux_json, a built-in aux, a
+  // control-plane plugin's aux) shows here alone. Ignored on create.
+  uint32 aux_index = 32;
 }
 
 message SidFunctionCreateRequest {
