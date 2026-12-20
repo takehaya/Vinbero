@@ -437,6 +437,9 @@ type roViolation struct {
 	// names what is called. arg is R0 for a store instruction.
 	arg  asm.Register
 	call string
+	// changesMap marks the map argument of a helper such as
+	// bpf_map_update_elem.
+	changesMap bool
 	// fatal marks a violation that must never be warn-downgraded: an
 	// integrity-map write, or a main-body store whose target could not be
 	// resolved (fail-closed, since a lost provenance cannot be proven to
@@ -452,7 +455,7 @@ func (c *roCheck) checkStore(idx int, in asm.Instruction, st *flowState, entryBo
 		return
 	}
 	target := st.reg(in.Dst)
-	if c.addROMaps(idx, target, asm.R0, "") || !entryBody {
+	if c.addROMaps(roViolation{insIdx: idx}, target) || !entryBody {
 		return
 	}
 	if target == (origin{}) || target.is(originUnknown) {
@@ -471,32 +474,34 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 		return
 	}
 	written, listed := writtenArgs(in)
+	mutates := in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant))
 	for r := asm.R1; r <= asm.R5; r++ {
 		if !written.has(r) {
 			continue
 		}
 		target := st.regs[r]
-		if c.addROMaps(idx, target, r, callName(in)) || !entryBody || !listed {
+		at := roViolation{insIdx: idx, arg: r, call: callName(in), changesMap: mutates && r == asm.R1}
+		if c.addROMaps(at, target) || !entryBody || !listed {
 			continue
 		}
-		mapArg := r == asm.R1 && isMapMutateHelper(asm.BuiltinFunc(in.Constant))
-		if target.is(originUnknown) || mapArg && target.maps == 0 {
-			c.violations = append(c.violations, roViolation{insIdx: idx, arg: r, call: callName(in), fatal: true})
+		if target.is(originUnknown) || at.changesMap && target.maps == 0 {
+			at.fatal = true
+			c.violations = append(c.violations, at)
 		}
 	}
 }
 
-// addROMaps adds a violation for every read-only map target may point into.
-func (c *roCheck) addROMaps(idx int, target origin, arg asm.Register, call string) bool {
+// addROMaps adds the violation at for every read-only map target may point
+// into, and reports whether there is one.
+func (c *roCheck) addROMaps(at roViolation, target origin) bool {
 	found := false
 	for _, name := range c.flow.mapNames(target) {
 		if _, ro := c.roMaps[name]; !ro {
 			continue
 		}
-		_, integrity := integrityMapNames[name]
-		c.violations = append(c.violations, roViolation{
-			insIdx: idx, mapName: name, arg: arg, call: call, fatal: integrity,
-		})
+		at.mapName = name
+		_, at.fatal = integrityMapNames[name]
+		c.violations = append(c.violations, at)
 		found = true
 	}
 	return found
@@ -524,15 +529,18 @@ func (v roViolation) String() string {
 				"fail-closed rather than assumed safe", v.insIdx)
 	case v.mapName == "":
 		return fmt.Sprintf(
-			"instruction #%d: the map %s changes (argument %s) could not be "+
+			"instruction #%d: what %s writes through argument %s could not be "+
 				"resolved, which in the entry body is refused fail-closed "+
 				"rather than assumed safe", v.insIdx, v.call, v.arg)
 	case v.arg == asm.R0:
 		return fmt.Sprintf("instruction #%d: store into read-only map %q", v.insIdx, v.mapName)
+	case v.changesMap:
+		return fmt.Sprintf("instruction #%d: %s changes read-only map %q (argument %s)",
+			v.insIdx, v.call, v.mapName, v.arg)
 	default:
 		return fmt.Sprintf(
 			"instruction #%d: %s may write through argument %s, which points into read-only map %q; "+
-				"pass a stack variable and copy what you need",
+				"give it memory of your own and copy what you need",
 			v.insIdx, v.call, v.arg, v.mapName)
 	}
 }
