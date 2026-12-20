@@ -10,10 +10,12 @@ import (
 )
 
 // CreateBridge creates (or idempotently adopts) the kernel bridge and
-// persists it. On a persist failure the kernel device and the in-memory
-// record are NOT rolled back: the error is returned so the caller sees the
-// divergence, a retry re-adopts and converges, and the next successful
-// persist writes the whole state anyway.
+// persists it. A tracked bridge gets the members its record lists along with
+// the requested ones (planRecorded), also when its device is gone and this
+// call makes a new one. On a persist failure the kernel device and the
+// in-memory record are NOT rolled back: the error is returned so the caller
+// sees the divergence, a retry re-adopts and converges, and the next
+// successful persist writes the whole state anyway.
 //
 // A create or adopt that fails before that gives every member it moved back
 // to the master it had, and removes the bridge it made.
@@ -22,45 +24,52 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 	if err != nil {
 		return 0, err
 	}
-	if existing, err := netlink.LinkByName(name); err == nil {
-		// bd_id and the owning VRF are not kernel attributes, so identity is
-		// verified against the state entry: a tracked bridge cannot silently
-		// change bd_id (the data-plane FDB scope) or move to another VRF.
-		if tracked, ok := m.GetBridgeByName(name); ok {
-			if tracked.BdID != bdID {
-				return 0, fmt.Errorf("bridge %s is tracked with bd_id %d, requested %d (detach it first to change bd_id)", name, tracked.BdID, bdID)
-			}
-			if tracked.VRF != "" && ownerVRF != "" && tracked.VRF != ownerVRF {
-				return 0, fmt.Errorf("bridge %s is owned by vrf %q, requested %q", name, tracked.VRF, ownerVRF)
-			}
+	existing, self := existingDevice(name)
+	// bd_id and the owning VRF are not kernel attributes, so identity is
+	// verified against the state entry: a tracked bridge cannot silently
+	// change bd_id (the data-plane FDB scope) or move to another VRF. That
+	// holds for one whose device is gone too, since its members come along.
+	tracked, known := m.GetBridgeByName(name)
+	if known {
+		if tracked.BdID != bdID {
+			return 0, fmt.Errorf("bridge %s is tracked with bd_id %d, requested %d (detach it first to change bd_id)", name, tracked.BdID, bdID)
 		}
-		ifindex, err := m.adoptBridgeDevice(existing, name, plan)
-		if err != nil {
-			return 0, err
+		if tracked.VRF != "" && ownerVRF != "" && tracked.VRF != ownerVRF {
+			return 0, fmt.Errorf("bridge %s is owned by vrf %q, requested %q", name, tracked.VRF, ownerVRF)
 		}
-		g := m.ensureBridgeInState(name, bdID, members, ifindex, ownerVRF)
-		if err := m.waitDurable(g); err != nil {
-			return 0, fmt.Errorf("persist state after adopting bridge %s: %w", name, err)
+		if err := m.planRecorded(&plan, name, self, tracked.Members); err != nil {
+			return 0, fmt.Errorf("bridge %s: %w", name, err)
 		}
-		return ifindex, nil
 	}
 
-	ifindex, err := m.createBridgeNetlink(name, plan)
+	var ifindex uint32
+	done := "adopting"
+	if existing != nil {
+		ifindex, err = m.adoptBridgeDevice(existing, name, plan)
+	} else {
+		done = "creating"
+		ifindex, err = m.createBridgeNetlink(name, plan)
+	}
 	if err != nil {
 		return 0, err
 	}
-
-	// A fresh create cannot collide with an existing name (createBridgeNetlink
-	// would have failed on LinkAdd), so the upsert takes its append branch.
-	g := m.ensureBridgeInState(name, bdID, members, ifindex, ownerVRF)
-
-	if err := m.waitDurable(g); err != nil {
-		return 0, fmt.Errorf("persist state after creating bridge %s: %w", name, err)
+	// The runtime members come last, as in Reconcile and by its rules: none
+	// of them fails the call.
+	kept := m.enslaveRuntimeMembers(name, ifindex, tracked.RuntimeMembers)
+	for _, r := range tracked.RuntimeMembers {
+		if !slices.Contains(kept, r) {
+			plan.lost = append(plan.lost, r)
+		}
 	}
-
-	m.logger.Info("Created bridge",
-		zap.String("name", name), zap.Uint16("bd_id", bdID), zap.Uint32("ifindex", ifindex),
-		zap.String("vrf", ownerVRF))
+	g := m.ensureBridgeInState(name, bdID, plan, ifindex, ownerVRF)
+	if err := m.waitDurable(g); err != nil {
+		return 0, fmt.Errorf("persist state after %s bridge %s: %w", done, name, err)
+	}
+	if existing == nil {
+		m.logger.Info("Created bridge",
+			zap.String("name", name), zap.Uint16("bd_id", bdID), zap.Uint32("ifindex", ifindex),
+			zap.String("vrf", ownerVRF))
+	}
 	return ifindex, nil
 }
 
@@ -152,10 +161,11 @@ func (m *ResourceManager) ListBridges() []ManagedBridge {
 // MERGED into the existing entry (member union, owner filled when empty): the
 // runtime only ever converges a bridge upward (enslave missing members, never
 // unenslave), so the state must record the union or an adopt with unspecified
-// members would silently weaken what Reconcile recreates after a reboot.
-// Shrinking a bridge is a detach + re-attach. The caller has already verified
-// bd_id / owner identity against the tracked entry.
-func (m *ResourceManager) ensureBridgeInState(name string, bdID uint16, members []string, ifindex uint32, ownerVRF string) (staged uint64) {
+// members would silently weaken what Reconcile recreates after a reboot. Only
+// the members lost to another master leave it (planRecorded). Shrinking a
+// bridge is a detach + re-attach. The caller has already verified bd_id /
+// owner identity against the tracked entry.
+func (m *ResourceManager) ensureBridgeInState(name string, bdID uint16, plan memberPlan, ifindex uint32, ownerVRF string) (staged uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer func() { staged = m.stageLocked() }()
@@ -169,19 +179,15 @@ func (m *ResourceManager) ensureBridgeInState(name string, bdID uint16, members 
 		if e.VRF == "" {
 			e.VRF = ownerVRF
 		}
-		for _, member := range members {
-			if !slices.Contains(e.Members, member) {
-				e.Members = append(e.Members, member)
-			}
-		}
+		e.Members = mergeMembers(e.Members, plan)
 		// A runtime member now declared at attach time is a plain member.
 		e.RuntimeMembers = slices.DeleteFunc(e.RuntimeMembers, func(r string) bool {
-			return slices.Contains(e.Members, r)
+			return slices.Contains(e.Members, r) || slices.Contains(plan.lost, r)
 		})
 		return
 	}
 	m.state.Bridges = append(m.state.Bridges, ManagedBridge{
-		Name: name, BdID: bdID, Members: slices.Clone(members),
+		Name: name, BdID: bdID, Members: slices.Clone(plan.requested),
 		Ifindex: ifindex, VRF: ownerVRF,
 	})
 	return

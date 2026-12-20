@@ -181,6 +181,33 @@ type fakeDeviceOps struct {
 	deleted   []string
 	// noUnreachable is the noUnreachableDefault each create passed, by name.
 	noUnreachable map[string]bool
+	// members is the record RecordedMembers reports, by device.
+	members map[string][]string
+}
+
+func (f *fakeDeviceOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	return cloneMembers(f.members), nil
+}
+
+// recordMembers adds members to a fake's record of device, as the mechanics
+// layer merges a request into it.
+func recordMembers(rec *map[string][]string, device string, members ...string) {
+	if *rec == nil {
+		*rec = map[string][]string{}
+	}
+	for _, mb := range members {
+		if !slices.Contains((*rec)[device], mb) {
+			(*rec)[device] = append((*rec)[device], mb)
+		}
+	}
+}
+
+func cloneMembers(rec map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(rec))
+	for device, members := range rec {
+		out[device] = slices.Clone(members)
+	}
+	return out
 }
 
 func (f *fakeDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev *bool, noUnreachable bool) (uint32, error) {
@@ -192,6 +219,7 @@ func (f *fakeDeviceOps) CreateVrf(name string, tableID uint32, members []string,
 		f.noUnreachable = map[string]bool{}
 	}
 	f.noUnreachable[name] = noUnreachable
+	recordMembers(&f.members, name, members...)
 	if f.unsaved {
 		return f.ifindexes[name], errors.New("persist state: no space left on device")
 	}
@@ -234,6 +262,36 @@ func TestManager_CreateDevice(t *testing.T) {
 	}
 	if len(ops.created) != 1 {
 		t.Errorf("rejected creates still hit ops: %v", ops.created)
+	}
+}
+
+// The facets list what the mechanics layer recorded: a create or attach
+// without members keeps those the device already had, and a member the record
+// lost is gone from the facet too.
+func TestManager_FacetsListRecordedMembers(t *testing.T) {
+	m := NewManager()
+	dev := &fakeDeviceOps{ifindexes: map[string]uint32{"vrf-a": 42}, members: map[string][]string{"vrf-a": {"eth1"}}}
+	v, err := m.CreateDevice("vrf-a", Device{TableID: 100, Members: []string{"eth2"}}, dev)
+	if err != nil {
+		t.Fatalf("CreateDevice: %v", err)
+	}
+	if got := v.Device.Members; !slices.Equal(got, []string{"eth1", "eth2"}) {
+		t.Errorf("device members = %v, want the record's [eth1 eth2]", got)
+	}
+
+	br := &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}, members: map[string][]string{"br100": {"eth3", "eth4"}}}
+	if v, err = m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100}, br); err != nil {
+		t.Fatalf("AttachBridge: %v", err)
+	}
+	if got := v.Bridge.Members; !slices.Equal(got, []string{"eth3", "eth4"}) {
+		t.Errorf("bridge members = %v, want the record's [eth3 eth4]", got)
+	}
+	br.members["br100"] = []string{"eth4"}
+	if v, err = m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100}, br); err != nil {
+		t.Fatalf("AttachBridge: %v", err)
+	}
+	if got := v.Bridge.Members; !slices.Equal(got, []string{"eth4"}) {
+		t.Errorf("bridge members = %v, want [eth4]: the record lost eth3", got)
 	}
 }
 
@@ -477,6 +535,12 @@ type fakeBridgeOps struct {
 	deleted   []string
 	memberErr error
 	memberOps []string
+	// members is the record RecordedMembers reports, by bridge.
+	members map[string][]string
+}
+
+func (f *fakeBridgeOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	return nil, cloneMembers(f.members)
 }
 
 func (f *fakeBridgeOps) CreateBridge(name string, bdID uint16, members []string, ownerVRF string) (uint32, error) {
@@ -488,6 +552,7 @@ func (f *fakeBridgeOps) CreateBridge(name string, bdID uint16, members []string,
 		f.owners = map[string]string{}
 	}
 	f.owners[name] = ownerVRF
+	recordMembers(&f.members, name, members...)
 	return f.ifindexes[name], nil
 }
 
@@ -501,6 +566,7 @@ func (f *fakeBridgeOps) AddBridgeMember(bridge, member string) error {
 		return f.memberErr
 	}
 	f.memberOps = append(f.memberOps, "add:"+bridge+":"+member)
+	recordMembers(&f.members, bridge, member)
 	return nil
 }
 
@@ -509,6 +575,7 @@ func (f *fakeBridgeOps) RemoveBridgeMember(bridge, member string) error {
 		return f.memberErr
 	}
 	f.memberOps = append(f.memberOps, "remove:"+bridge+":"+member)
+	f.members[bridge] = slices.DeleteFunc(f.members[bridge], func(n string) bool { return n == member })
 	return nil
 }
 

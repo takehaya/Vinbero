@@ -16,6 +16,11 @@ import (
 // there, a retry re-adopts and converges, and the next successful persist
 // writes the whole state anyway.
 //
+// A tracked VRF gets the members its record lists along with the requested
+// ones (planRecorded), also when its device is gone and this call makes a new
+// one. That one is on the recorded table: another table is refused, as it is
+// for a device that is there.
+//
 // Unless noUnreachableDefault is set, the VRF's table gets an unreachable
 // default for IPv4 and IPv6 (see ensureUnreachableDefault), on a fresh create
 // and on an adopt alike. The setting of a tracked VRF is not changed here: a
@@ -34,35 +39,37 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 	if err != nil {
 		return 0, err
 	}
-	records := m.ListVrfs()
-	if existing, err := netlink.LinkByName(name); err == nil {
-		ifindex, added, err := m.adoptVrfDevice(records, existing, name, tableID, plan, enableL3mdevRule, noUnreachableDefault)
-		if err != nil {
-			return 0, err
+	existing, self := existingDevice(name)
+	if tracked, ok := m.GetVrfByName(name); ok {
+		if existing == nil && tracked.TableID != tableID {
+			return 0, fmt.Errorf("VRF %s is tracked with table %d, requested %d (delete it first to change tables)", name, tracked.TableID, tableID)
 		}
-		g := m.ensureVrfInState(name, tableID, members, l3mdevRule, noUnreachableDefault, added, ifindex)
-		if err := m.waitDurable(g); err != nil {
-			return ifindex, fmt.Errorf("persist state after adopting VRF %s: %w", name, err)
+		if err := m.planRecorded(&plan, name, self, tracked.Members); err != nil {
+			return 0, fmt.Errorf("VRF %s: %w", name, err)
 		}
-		m.warnSharedOptOut(name)
-		return ifindex, nil
 	}
 
-	ifindex, added, err := m.createVrfNetlink(records, name, tableID, plan, enableL3mdevRule, noUnreachableDefault)
+	records := m.ListVrfs()
+	var ifindex uint32
+	var added []string
+	done := "adopting"
+	if existing != nil {
+		ifindex, added, err = m.adoptVrfDevice(records, existing, name, tableID, plan, enableL3mdevRule, noUnreachableDefault)
+	} else {
+		done = "creating"
+		ifindex, added, err = m.createVrfNetlink(records, name, tableID, plan, enableL3mdevRule, noUnreachableDefault)
+	}
 	if err != nil {
 		return 0, err
 	}
-
-	// A fresh create cannot collide with an existing name (createVrfNetlink
-	// would have failed on LinkAdd), so the upsert takes its append branch.
-	g := m.ensureVrfInState(name, tableID, members, l3mdevRule, noUnreachableDefault, added, ifindex)
-
+	g := m.ensureVrfInState(name, tableID, plan, l3mdevRule, noUnreachableDefault, added, ifindex)
 	if err := m.waitDurable(g); err != nil {
-		return ifindex, fmt.Errorf("persist state after creating VRF %s: %w", name, err)
+		return ifindex, fmt.Errorf("persist state after %s VRF %s: %w", done, name, err)
 	}
-
-	m.logger.Info("Created VRF",
-		zap.String("name", name), zap.Uint32("table_id", tableID), zap.Uint32("ifindex", ifindex))
+	if existing == nil {
+		m.logger.Info("Created VRF",
+			zap.String("name", name), zap.Uint32("table_id", tableID), zap.Uint32("ifindex", ifindex))
+	}
 	m.warnSharedOptOut(name)
 	return ifindex, nil
 }
@@ -197,10 +204,11 @@ func (m *ResourceManager) ListVrfs() []ManagedVrf {
 // rule — never unenslave or remove), so the state must record the union or an
 // adopt with unspecified members/l3mdev (the CLI defaults) would silently
 // weaken what Reconcile recreates after a reboot. Shrinking a device is a
-// delete + recreate, same as changing its table. The unreachable-default
+// delete + recreate, same as changing its table; only the members lost to
+// another master leave the record (planRecorded). The unreachable-default
 // setting is recorded as given (CreateVrf refuses one that differs from a
 // tracked VRF's), and added joins the families whose route Vinbero added.
-func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, members []string, l3mdevRule *bool, noUnreachableDefault bool, added []string, ifindex uint32) (staged uint64) {
+func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, plan memberPlan, l3mdevRule *bool, noUnreachableDefault bool, added []string, ifindex uint32) (staged uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer func() { staged = m.stageLocked() }()
@@ -209,23 +217,19 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, members 
 			continue
 		}
 		e := &m.state.VRFs[i]
-		e.TableID = tableID // verified against the live device by the adopt check
+		e.TableID = tableID // verified against the live device or the record by the caller
 		e.Ifindex = ifindex
 		if l3mdevRule != nil {
 			e.EnableL3mdevRule, e.L3mdevRuleOptOut = *l3mdevRule, !*l3mdevRule
 		}
 		e.setNoUnreachableDefault(noUnreachableDefault)
 		e.addUnreachableFamilies(added)
-		for _, member := range members {
-			if !slices.Contains(e.Members, member) {
-				e.Members = append(e.Members, member)
-			}
-		}
+		e.Members = mergeMembers(e.Members, plan)
 		m.openHeldTablesLocked()
 		return
 	}
 	v := ManagedVrf{
-		Name: name, TableID: tableID, Members: slices.Clone(members),
+		Name: name, TableID: tableID, Members: slices.Clone(plan.requested),
 		EnableL3mdevRule: l3mdevRule != nil && *l3mdevRule,
 		L3mdevRuleOptOut: l3mdevRule != nil && !*l3mdevRule,
 		Ifindex:          ifindex,

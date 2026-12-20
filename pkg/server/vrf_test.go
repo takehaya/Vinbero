@@ -81,6 +81,9 @@ func (f *fakeVrfDeviceOps) CreateVrf(name string, tableID uint32, members []stri
 	return 99 + f.next, nil
 }
 
+// RecordedMembers reports no record, so the facets list the requested members.
+func (f *fakeVrfDeviceOps) RecordedMembers() (vrfs, bridges map[string][]string) { return nil, nil }
+
 func (f *fakeVrfDeviceOps) DeleteVrf(name string) error {
 	if f.deleteHook != nil {
 		f.deleteHook()
@@ -220,6 +223,9 @@ func (f *fakeServerBridgeOps) CreateBridge(name string, bdID uint16, members []s
 	*f.events = append(*f.events, "create:"+name)
 	return f.ifindexes[name], nil
 }
+
+// RecordedMembers reports no record, so the facets list the requested members.
+func (f *fakeServerBridgeOps) RecordedMembers() (vrfs, bridges map[string][]string) { return nil, nil }
 
 func (f *fakeServerBridgeOps) DeleteBridge(name string) error {
 	if f.deleteErr != nil {

@@ -257,6 +257,7 @@ End.DT4/DT6/DT46 は decap 後に `bpf_fib_lookup(ifindex=VRF device)` で per-V
 - 削除では、device を消したあとで、その VRF が足した経路を外します。device を使わない経路は device と一緒には消えないためです。ただし同じ table を、opt-out していない別の管理 VRF が使っていれば経路は残し、その VRF の記録に移します。Vinbero が管理していない VRF device が同じ table を使っていても経路は残します (その device が経路に頼っているかを Vinbero は知りえないため)。opt-out した VRF しか残らない table からは外します。opt-out した VRF が、経路を持つ VRF と table を共有すると、table には経路が残るので warning を出します
 - member の名前は、何かを変える前にすべて引きます。存在しない member があれば、port を 1 つも動かさずに失敗します。作成がそれより後で失敗した場合 (kernel が member を拒否したなど) は、その呼び出しで動かした port を元の master に戻し (master の無かった port は外し)、足した経路を外し、新しく作った device も消します。adopt の失敗では device を残し、port と経路だけを戻します
 - state への記録はマージです。members は union です。`enable_l3mdev_rule` は、指定した要求だけが記録を置き換えます。runtime は device を上方収束しかしない (enslave/add のみ) ため、未指定フィールドで記録が弱まることはありません。device を縮めたいときは delete して作り直します (table 変更と同じ)。
+- 記録のある VRF に対する `VrfCreate` は、要求の member に加えて、記録にある member も enslave します。device が Vinbero の外で消えた後や、空で作り直された後に `VrfCreate` をやり直すと、記録の port が device に戻ります。要求が名指ししていない port なので、取るのは master の無い port だけです。既に別の master にある port は動かさず、warning を出して記録から外します。host に無い port は warning を出して記録に残し、port が戻った後の作成か起動で enslave します。device が消えていても、記録と違う table の要求は拒否します (先に delete します)。応答と `VrfShow` の `members` は、この記録を返します
 - l3mdev rule は本物の `from all lookup [l3mdev-table]` rule を prio 1000 に入れます (FRA_L3MDEV を raw rtnetlink で構築)。いつ入れるかは次の [l3mdev rule](#l3mdev-rule) のとおりです。
 
 data plane の lookup キーはあくまで ifindex です (kernel FIB の要求)。vrf_id と ifindex の両方を 1 つの VRF が持つことで、operator からは 1 つのオブジェクトに見えます。
@@ -289,6 +290,7 @@ EVPN / L2VPN の bridge domain も VRF オブジェクトの facet です。End.
 - 一意性は attach 時に強制されます。1 つの VRF が持てる bridge は 1 つ、1 つの bridge device / 1 つの bd_id が属せる VRF も 1 つです。
 - facet が bridge domain の唯一の出所です。BGP binding は bd を持たず、受信した EVPN route (RT2/RT3) は RT が一致した binding の VRF が持つ facet の bd に install されます。facet の無い VRF の binding は EVPN route を import しません (fail-closed)。import 面 (binding + facet) がそろっていない間に届いた route は drop されますが、attach または bind で面が広がった時点で gobgp loc-rib の snapshot を受信経路に再適用して救済します (install は冪等なので重複適用は無害)。bridge-attach を vrf-bgp bind より先に行う順序は引き続き推奨で、replay はその安全網です。
 - adopt のセマンティクスは device facet と同じです。link が本当に bridge であること、state 上の bd_id / owner と矛盾しないことを検証し、up + 不足 member の enslave で収束します。途中で失敗したときも device facet と同じで、動かした port を元の master に戻し、その呼び出しで作った bridge を消します。
+- bridge が Vinbero の外で消えた後や、空で作り直された後に attach をやり直すと、記録にある member も device facet と同じ規則で戻します。`runtime_members` の port は起動時と同じ扱いで、消えているか別の device に enslave されていれば、warning を出して記録から外します。bridge が消えていても、記録と違う bd_id や owner の要求は拒否します (先に detach します)。
 - port の増減は `VrfService/VrfBridgeMemberAdd` / `VrfBridgeMemberRemove` (CLI は `vbctl vrf bridge-member-add|bridge-member-remove --vrf X --interface I`) で 1 つずつ行えます。追加した port は state の `runtime_members` に記録され、再起動時に消えていれば起動を止めずに捨てます。詳細は [device_attach.md](device_attach.md#bridge-member-の実行時追加) を参照してください。
 - detach (`vbctl vrf bridge-detach --vrf X`) は End.DT2/DT2M の SID が bridge を参照している間は拒否します (EVPN auto-advertise が自分で入れた lifecycle SID は除外)。device の削除に成功してから FDBWatcher を解除し、EVPN auto-advertise を disable し、最後に facet を消します。削除失敗時は facet も watcher も無傷で retry できます。
 

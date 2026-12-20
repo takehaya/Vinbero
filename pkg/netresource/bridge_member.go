@@ -126,20 +126,21 @@ func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
 	return nil
 }
 
-// enslaveRuntimeMembers re-enslaves a reconciled bridge's runtime members
-// and returns the ones to keep. A runtime member that is gone, or whose name
-// now belongs to a port enslaved elsewhere, is dropped with a warning: its
-// workload went away while the daemon was down, and that must not block the
-// boot. A member that fails for another reason (a lookup or enslave error)
-// is kept with a warning, so a transient failure does not forget it; the
-// next start tries again. Called by Reconcile with m.mu held.
+// enslaveRuntimeMembers re-enslaves the runtime members of a bridge that was
+// just reconciled, created or adopted, and returns the ones to keep. A
+// runtime member that is gone, or whose name now belongs to a port enslaved
+// elsewhere, is dropped with a warning: its workload went away while the
+// daemon was down or the bridge was gone, and that must not block the boot
+// or the attach. A member that fails for another reason (a lookup or enslave
+// error) is kept with a warning, so a transient failure does not forget it;
+// the next start or attach tries again.
 func (m *ResourceManager) enslaveRuntimeMembers(bridge string, ifindex uint32, members []string) []string {
 	if len(members) == 0 {
 		return members
 	}
 	br, err := netlink.LinkByIndex(int(ifindex))
 	if err != nil {
-		m.logger.Warn("Reconcile: bridge lookup failed; keeping its runtime members unenslaved",
+		m.logger.Warn("bridge lookup failed; keeping its runtime members unenslaved",
 			zap.String("bridge", bridge), zap.Error(err))
 		return members
 	}
@@ -147,7 +148,7 @@ func (m *ResourceManager) enslaveRuntimeMembers(bridge string, ifindex uint32, m
 	for _, member := range members {
 		port, err := netlink.LinkByName(member)
 		if errors.As(err, &netlink.LinkNotFoundError{}) {
-			m.logger.Warn("Reconcile: dropping vanished bridge member",
+			m.logger.Warn("dropping vanished bridge member",
 				zap.String("bridge", bridge), zap.String("member", member))
 			continue
 		}
@@ -157,11 +158,11 @@ func (m *ResourceManager) enslaveRuntimeMembers(bridge string, ifindex uint32, m
 		switch {
 		case err == nil:
 		case errors.Is(err, ErrEnslavedElsewhere):
-			m.logger.Warn("Reconcile: dropping bridge member",
+			m.logger.Warn("dropping bridge member",
 				zap.String("bridge", bridge), zap.String("member", member), zap.Error(err))
 			continue
 		default:
-			m.logger.Warn("Reconcile: bridge member not enslaved; keeping it for the next start",
+			m.logger.Warn("bridge member not enslaved; keeping it for the next start",
 				zap.String("bridge", bridge), zap.String("member", member), zap.Error(err))
 		}
 		kept = append(kept, member)
