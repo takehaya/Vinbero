@@ -221,7 +221,8 @@ func TestTabResolvesTheProgram(t *testing.T) {
 	}{
 		{"tilde", bash, "", "~/bin/" + testProg},
 		{"variable", bash, "", `"$HOME"/bin/` + testProg},
-		{"variable in braces", bash, "", `"${HOME}/bin/` + testProg + `"`},
+		{"variable in braces", bash, "", `"${HOME}/bin"/` + testProg},
+		{"variable named like a local of the script", bash, `prog="$HOME/bin"`, "$prog/" + testProg},
 		{"special characters", bash, `ln -s bin "$HOME/my tools, 道具"`, `~/my\ tools,\ 道具/` + testProg},
 		{"alias", bash, `alias ` + testProg + `='"$HOME/bin/` + testProg + `"'`, testProg},
 		// "cat" is also a file on PATH; the alias wins, as in the shell.

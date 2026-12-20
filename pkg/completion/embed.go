@@ -28,7 +28,7 @@ func RenderZsh(prog string) string {
 const completionFlag = "--generate-bash-completion"
 
 // Run runs app with os.Args. With the completion flag anywhere among them it
-// only lists candidates and never runs a command. urfave/cli by itself runs the
+// only completes and never runs a command. urfave/cli by itself runs the
 // command when the flag is not the last argument, or when one of them is "--".
 func Run(app *cli.App) error {
 	args, ok := completionArguments(os.Args)

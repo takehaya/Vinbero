@@ -11,7 +11,7 @@ __{{prog}}_init_completion() {
 
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
-        local args cur opts prog word words
+        local __args cur opts __prog word words
         local IFS=$' \t\n'
         COMPREPLY=()
         cur="${COMP_WORDS[COMP_CWORD]}"
@@ -31,21 +31,21 @@ __{{prog}}_bash_autocomplete() {
         # The arguments are passed as typed, never evaluated: evaluating them
         # would run their command substitutions, and a comment or an escape would
         # hide the completion flag from the program, which then runs the command.
-        args=("${words[@]:1}")
+        __args=("${words[@]:1}")
         if [[ "$cur" == "--" ]]; then
-            args+=("-") # lists every flag; compgen keeps the long ones
+            __args+=("-") # lists every flag; compgen keeps the long ones
         elif [[ "$cur" == "-"* ]]; then
-            args+=("$cur")
+            __args+=("$cur")
         fi
-        args+=("--generate-bash-completion")
+        __args+=("--generate-bash-completion")
         # The program word is evaluated, so that an alias, "~/" and a variable
-        # resolve as in the shell, unless it may run something or is more than a
-        # path with plain variables.
-        prog="${words[0]}"
-        case "$prog" in
-            *[\`\(\;\&\|\<\>]* | *$'\n'* | *'$['* | *'${'*[!A-Za-z0-9_]*'}'*) prog="{{prog}}" ;;
+        # resolve as in the shell, unless it holds a substitution or an operator.
+        # The "__" keeps these locals from hiding a variable that it uses.
+        __prog="${words[0]}"
+        case "$__prog" in
+            *[\`\(\;\&\|\<\>]* | *$'\n'* | *'$['* | *'${'*[!A-Za-z0-9_]*'}'*) __prog="{{prog}}" ;;
         esac
-        opts=$(eval "$prog \"\${args[@]}\"" 2>/dev/null)
+        opts=$(eval "$__prog \"\${__args[@]}\"" 2>/dev/null)
         # Single quotes: compgen expands its word list, and would run a
         # substitution in the text of $opts.
         COMPREPLY=($(compgen -W '$opts' -- ${cur}))
