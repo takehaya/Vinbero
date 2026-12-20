@@ -78,7 +78,12 @@ func (c *checker) value(n *yaml.Node, t reflect.Type, path string) {
 		c.mapping(n, t, path)
 	case n.Kind == yaml.SequenceNode && t.Kind() == reflect.Slice:
 		for i, item := range n.Content {
-			c.value(item, t.Elem(), fmt.Sprintf("%s[%d]", path, i))
+			at := fmt.Sprintf("%s[%d]", path, i)
+			if isNull(resolveAlias(item)) {
+				c.report(item, "%s has no value", at)
+				continue
+			}
+			c.value(item, t.Elem(), at)
 		}
 	}
 }
