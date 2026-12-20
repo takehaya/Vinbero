@@ -274,4 +274,18 @@ func TestBridgeMember_EnslavedRuntimeMembers(t *testing.T) {
 	if got, _ := m.GetBridgeByName("br-rt"); slices.Contains(got.RuntimeMembers, "mem-r0") {
 		t.Errorf("runtime members after the remove = %v", got.RuntimeMembers)
 	}
+	// A detach that deleted the bridge but could not save that leaves the
+	// VRF naming a bridge that is not managed any more.
+	if err := m.DeleteBridge("br-rt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RemoveBridgeMember("br-rt", "mem-r0"); err != nil {
+		t.Errorf("RemoveBridgeMember of a bridge neither managed nor there: %v", err)
+	}
+	if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-rt"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RemoveBridgeMember("br-rt", "mem-r0"); err == nil {
+		t.Error("RemoveBridgeMember of a bridge that is there but not managed succeeded")
+	}
 }
