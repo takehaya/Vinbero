@@ -4994,6 +4994,8 @@ type VrfBridgeDetachRequest struct {
 	// the bridge; the End.DT2U/DT2M SIDs the EVPN auto-advertise exporter
 	// installed for this bd are excluded from that check — the detach itself
 	// tears them down (route withdraw + SID removal) after the bridge delete.
+	// Fails with FAILED_PRECONDITION while a port added at runtime
+	// (VrfBridgeMemberAdd, e.g. a pod's veth) is still enslaved to the bridge.
 	VrfName string `protobuf:"bytes,1,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`
 }
 
@@ -5182,9 +5184,10 @@ func (x *VrfBridgeMemberAddResponse) GetVrf() *Vrf {
 }
 
 // VrfBridgeMemberRemoveRequest releases a port from the VRF's attached
-// bridge and forgets it. A port that is gone, or not a member, succeeds. A
-// port declared in the config file (vrfs.entries[].bridge.members) is
-// refused with FAILED_PRECONDITION: the config enslaves it again on start.
+// bridge and forgets it. A port that is gone, or not a member, succeeds,
+// and so does a port of a VRF without a bridge facet. A port declared in the
+// config file (vrfs.entries[].bridge.members) is refused with
+// FAILED_PRECONDITION: the config enslaves it again on start.
 type VrfBridgeMemberRemoveRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache

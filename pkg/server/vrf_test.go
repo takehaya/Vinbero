@@ -214,6 +214,13 @@ type fakeServerBridgeOps struct {
 	deleteErr error
 	memberErr error
 	events    *[]string
+	// runtime and runtimeErr answer EnslavedRuntimeMembers.
+	runtime    map[string][]string
+	runtimeErr error
+}
+
+func (f *fakeServerBridgeOps) EnslavedRuntimeMembers(bridge string) ([]string, error) {
+	return f.runtime[bridge], f.runtimeErr
 }
 
 func (f *fakeServerBridgeOps) CreateBridge(name string, bdID uint16, members []string, ownerVRF string) (uint32, error) {

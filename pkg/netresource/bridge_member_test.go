@@ -225,3 +225,53 @@ func TestReconcile_RuntimeMembers(t *testing.T) {
 		t.Errorf("persisted runtime members = %v", got.RuntimeMembers)
 	}
 }
+
+// EnslavedRuntimeMembers lists the runtime members that are still ports of
+// the bridge, so a detach is refused only while a workload's port is on it.
+// A bridge device that is gone has no ports: removing a member then only
+// forgets it.
+func TestBridgeMember_EnslavedRuntimeMembers(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	addDummy(t, "mem-d0")
+	addDummy(t, "mem-r0")
+	addDummy(t, "mem-r1")
+	if _, err := m.CreateBridge("br-rt", 603, []string{"mem-d0"}, "evi-rt"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if got, err := m.EnslavedRuntimeMembers("br-rt"); err != nil || len(got) != 0 {
+		t.Fatalf("EnslavedRuntimeMembers with only a declared member = %v, %v", got, err)
+	}
+	for _, member := range []string{"mem-r0", "mem-r1"} {
+		if err := m.AddBridgeMember("br-rt", member); err != nil {
+			t.Fatalf("AddBridgeMember(%s): %v", member, err)
+		}
+	}
+	if got, err := m.EnslavedRuntimeMembers("br-rt"); err != nil || !slices.Equal(got, []string{"mem-r0", "mem-r1"}) {
+		t.Fatalf("EnslavedRuntimeMembers = %v, %v; want [mem-r0 mem-r1]", got, err)
+	}
+	r1, _ := netlink.LinkByName("mem-r1")
+	if err := netlink.LinkDel(r1); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.EnslavedRuntimeMembers("br-rt"); err != nil || !slices.Equal(got, []string{"mem-r0"}) {
+		t.Fatalf("EnslavedRuntimeMembers with mem-r1 gone = %v, %v; want [mem-r0]", got, err)
+	}
+	if got, err := m.EnslavedRuntimeMembers("br-unmanaged"); err != nil || len(got) != 0 {
+		t.Errorf("EnslavedRuntimeMembers of an unmanaged bridge = %v, %v", got, err)
+	}
+
+	br, _ := netlink.LinkByName("br-rt")
+	if err := netlink.LinkDel(br); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.EnslavedRuntimeMembers("br-rt"); err != nil || len(got) != 0 {
+		t.Errorf("EnslavedRuntimeMembers with the bridge gone = %v, %v", got, err)
+	}
+	if err := m.RemoveBridgeMember("br-rt", "mem-r0"); err != nil {
+		t.Fatalf("RemoveBridgeMember with the bridge gone: %v", err)
+	}
+	if got, _ := m.GetBridgeByName("br-rt"); slices.Contains(got.RuntimeMembers, "mem-r0") {
+		t.Errorf("runtime members after the remove = %v", got.RuntimeMembers)
+	}
+}
