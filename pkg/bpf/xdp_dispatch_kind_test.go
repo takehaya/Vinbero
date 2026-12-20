@@ -129,13 +129,15 @@ func TestXDPProgEndpointRefusesHeadendContext(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if dispatch == dispatchLocalSID {
+		// Both endpoint dispatches are processed; End finds the SRH in
+		// the packet either way.
+		if dispatch == dispatchLocalSID || dispatch == dispatchNoSRH {
 			if got := outerDA(out, ethHeaderLen); !got.Equal(net.ParseIP(nextSeg)) {
-				t.Errorf("an endpoint dispatch must be processed: DA = %s, want %s", got, nextSeg)
+				t.Errorf("endpoint dispatch %d must be processed: ret = %d, DA = %s, want %s", dispatch, ret, got, nextSeg)
 			}
 			continue
 		}
-		if dispatch != dispatchNoSRH && (ret != XDP_DROP || !bytes.Equal(out, pkt)) {
+		if ret != XDP_DROP || !bytes.Equal(out, pkt) {
 			t.Errorf("dispatch %d: ret = %d (DA %s), want an untouched XDP_DROP", dispatch, ret, outerDA(out, ethHeaderLen))
 		}
 	}

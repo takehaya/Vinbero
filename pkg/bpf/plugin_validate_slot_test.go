@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 )
 
@@ -25,8 +26,9 @@ func TestValidatePluginForSlot_TailCallKind(t *testing.T) {
 			if want := slices.Contains(slots, slot); (err == nil) != want {
 				t.Errorf("%s from a slot of type %s: accepted = %v, want %v (%v)", target, slot, err == nil, want, err)
 			}
-			if err != nil && (!strings.Contains(err.Error(), target) || !strings.Contains(err.Error(), slot)) {
-				t.Errorf("error should name %s and %s, got: %v", target, slot, err)
+			if err != nil && (!strings.Contains(err.Error(), "["+target+"]") ||
+				!strings.Contains(err.Error(), "a plugin in a slot of type "+slot+" may only")) {
+				t.Errorf("error should name %s and the slot type %s, got: %v", target, slot, err)
 			}
 		}
 	}
@@ -64,5 +66,45 @@ func TestValidatePluginROWrites_AdviceIsNotStatsMap(t *testing.T) {
 	}), roSet())
 	if err == nil || strings.Contains(err.Error(), "stats_map") || !strings.Contains(err.Error(), "declares itself") {
 		t.Fatalf("got: %v", err)
+	}
+}
+
+// Two programs of one ELF share a function that picks the array by its
+// argument, each with a constant, which clang 18 zero-extends with two shifts.
+// Each program reaches only the array of its own slot.
+func TestValidatePluginForSlot_SharedFunctionPicksByConstant(t *testing.T) {
+	entry := func(headend int32) asm.Instructions {
+		return asm.Instructions{asm.Mov.Imm(asm.R2, headend), callToSymbol("handoff")}
+	}
+	handoff := concat(
+		asm.Instructions{
+			asm.LSh.Imm(asm.R2, 32).WithSymbol("handoff"),
+			asm.RSh.Imm(asm.R2, 32),
+			asm.JEq.Imm(asm.R2, 0, "handoff_endpoint"),
+		},
+		tailCallTo(MapNameHeadendV4Progs, 2),
+		asm.Instructions{asm.Ja.Label("handoff_out")},
+		tailCallTo(MapNameSidEndpointProgs, 1),
+		asm.Instructions{asm.Mov.Imm(asm.R0, 1).WithSymbol("handoff_out"), asm.Return()},
+	)
+	handoff[len(handoff)-6] = handoff[len(handoff)-6].WithSymbol("handoff_endpoint")
+	spec := dispatchTo(MapNameSidEndpointProgs, MapNameHeadendV4Progs)
+	spec.Programs = map[string]*ebpf.ProgramSpec{
+		"to_endpoint": plugin(entry(0), handoff),
+		"to_headend":  plugin(entry(1), handoff),
+	}
+	for _, tc := range []struct{ program, slot, foreign string }{
+		{"to_endpoint", MapTypeEndpoint, ""},
+		{"to_headend", MapTypeHeadendV4, ""},
+		{"to_endpoint", MapTypeHeadendV4, MapNameSidEndpointProgs},
+		{"to_headend", MapTypeEndpoint, MapNameHeadendV4Progs},
+	} {
+		_, err := ValidatePluginForSlot(spec, tc.program, tc.slot, roSet())
+		if tc.foreign == "" && err != nil {
+			t.Errorf("%s in a slot of type %s: %v", tc.program, tc.slot, err)
+		}
+		if tc.foreign != "" && (err == nil || !strings.Contains(err.Error(), "unauthorized map(s) ["+tc.foreign+"]")) {
+			t.Errorf("%s in a slot of type %s: want %s refused, got %v", tc.program, tc.slot, tc.foreign, err)
+		}
 	}
 }
