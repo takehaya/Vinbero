@@ -597,13 +597,14 @@ static __always_inline int endpoint_common_processing(
 // endpoint_settle_hop_limit reconciles the decrement made while advancing
 // the segment list with what actually happened to the packet.
 //
-// A redirect leaves this node for good, so the hop stands. Anything else
-// hands the packet to the kernel, whose IPv6 forwarding decrements again --
+// A redirect leaves this node for good, so the hop stands. XDP_PASS hands
+// the packet to the kernel, whose IPv6 forwarding decrements again --
 // keeping our decrement too would spend two hop limits on one hop. Give it
-// back and let the kernel account for it.
+// back and let the kernel account for it. A dropped packet is left alone;
+// after a failed redirect its L3 header may have moved (xdp_redirect_dev_l3).
 static __always_inline int endpoint_settle_hop_limit(struct endpoint_ctx *ectx, int action)
 {
-    if (action == XDP_REDIRECT)
+    if (action != XDP_PASS)
         return action;
 
     void *data = (void *)(long)ectx->ctx->data;

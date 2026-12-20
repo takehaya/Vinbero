@@ -69,8 +69,9 @@ func TestXDPProgDecapOnTaggedUnderlaySetsEtherType(t *testing.T) {
 func etherTypeOf(pkt []byte) uint16 { return binary.BigEndian.Uint16(pkt[12:14]) }
 
 // expectUntaggedRedirect checks that a forwarded frame left untagged: the
-// Ethernet header is followed by the IPv6 header whose destination is da.
-func expectUntaggedRedirect(t *testing.T, ret uint32, out []byte, da net.IP) {
+// Ethernet header, with the next hop's MACs dmac and smac, is followed by
+// the IPv6 header whose destination is da.
+func expectUntaggedRedirect(t *testing.T, ret uint32, out []byte, da net.IP, dmac, smac string) {
 	t.Helper()
 	if ret != XDP_REDIRECT {
 		t.Fatalf("expected XDP_REDIRECT, got %d", ret)
@@ -81,7 +82,16 @@ func expectUntaggedRedirect(t *testing.T, ret uint32, out []byte, da net.IP) {
 	if got := outPktDA(t, out); !got.Equal(da) {
 		t.Fatalf("DA at offset 14 = %v, want %v", got, da)
 	}
+	if d, s := net.HardwareAddr(out[0:6]).String(), net.HardwareAddr(out[6:12]).String(); d != dmac || s != smac {
+		t.Fatalf("MACs %s <- %s, want %s <- %s", d, s, dmac, smac)
+	}
 }
+
+// The MACs of the adjacencyEnv next hop and of the port towards it.
+const (
+	adjPeerMAC = "02:11:22:33:44:55"
+	adjPortMAC = "02:ad:00:00:00:0a"
+)
 
 // Transit behaviors forward the packet they received without a new outer
 // header. Received on a VLAN of the uplink, the frame leaves without that
@@ -113,7 +123,7 @@ func TestXDPProgTransitPopsIngressVlan(t *testing.T) {
 			t.Fatal(err)
 		}
 		ret, out := h.run(tagFrame(pkt, 100))
-		expectUntaggedRedirect(t, ret, out, nexthop)
+		expectUntaggedRedirect(t, ret, out, nexthop, adjPeerMAC, adjPortMAC)
 	})
 	t.Run("End under two tags", func(t *testing.T) {
 		pkt, err := buildSRv6Packet(src, endSID, []net.IP{nexthop, endSID}, 1)
@@ -123,7 +133,7 @@ func TestXDPProgTransitPopsIngressVlan(t *testing.T) {
 		qinq := tagFrame(tagFrame(pkt, 100), 200)
 		qinq[12], qinq[13] = 0x88, 0xa8 // outer tag 802.1ad
 		ret, out := h.run(qinq)
-		expectUntaggedRedirect(t, ret, out, nexthop)
+		expectUntaggedRedirect(t, ret, out, nexthop, adjPeerMAC, adjPortMAC)
 	})
 	t.Run("End.X", func(t *testing.T) {
 		next := net.ParseIP("fd00:1:200::1")
@@ -132,7 +142,7 @@ func TestXDPProgTransitPopsIngressVlan(t *testing.T) {
 			t.Fatal(err)
 		}
 		ret, out := h.run(tagFrame(pkt, 100))
-		expectUntaggedRedirect(t, ret, out, next)
+		expectUntaggedRedirect(t, ret, out, next, adjPeerMAC, adjPortMAC)
 	})
 	t.Run("uN shift", func(t *testing.T) {
 		pkt, err := buildUsidIPv6Packet(src, net.ParseIP("fd00:ad:1:2::"), 64)
@@ -140,7 +150,7 @@ func TestXDPProgTransitPopsIngressVlan(t *testing.T) {
 			t.Fatal(err)
 		}
 		ret, out := h.run(tagFrame(pkt, 100))
-		expectUntaggedRedirect(t, ret, out, net.ParseIP("fd00:ad:2::"))
+		expectUntaggedRedirect(t, ret, out, net.ParseIP("fd00:ad:2::"), adjPeerMAC, adjPortMAC)
 	})
 	t.Run("handed to the kernel keeps its tag", func(t *testing.T) {
 		unrouted := net.ParseIP("fd00:1:300::1")
@@ -183,7 +193,7 @@ func TestXDPProgEndAMForwardPopsIngressVlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	ret, out := h.run(tagFrame(pkt, 100))
-	expectUntaggedRedirect(t, ret, out, final)
+	expectUntaggedRedirect(t, ret, out, final, "02:00:00:00:00:21", "02:00:00:00:00:22")
 }
 
 // H.Insert and End.B6 (insert) keep the packet's own IPv6 header and put
@@ -203,7 +213,7 @@ func TestXDPProgInsertPopsIngressVlan(t *testing.T) {
 			t.Fatal(err)
 		}
 		ret, out := h.run(tagFrame(pkt, 100))
-		expectUntaggedRedirect(t, ret, out, nexthop)
+		expectUntaggedRedirect(t, ret, out, nexthop, adjPeerMAC, adjPortMAC)
 		if nh := out[ethHeaderLen+6]; nh != 43 {
 			t.Fatalf("next header = %d, want 43 (the inserted SRH)", nh)
 		}
@@ -217,7 +227,7 @@ func TestXDPProgInsertPopsIngressVlan(t *testing.T) {
 			t.Fatal(err)
 		}
 		ret, out := h.run(tagFrame(pkt, 100))
-		expectUntaggedRedirect(t, ret, out, nexthop)
+		expectUntaggedRedirect(t, ret, out, nexthop, adjPeerMAC, adjPortMAC)
 	})
 }
 
@@ -243,7 +253,7 @@ func TestXDPProgEndAMReturnPopsCircuitVlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	ret, out := h.runOnIfindex(tagFrame(pkt, 7), 1)
-	expectUntaggedRedirect(t, ret, out, nexthop)
+	expectUntaggedRedirect(t, ret, out, nexthop, adjPeerMAC, adjPortMAC)
 }
 
 // An unresolved adjacency neighbour hands the packet to tc, which sends it
