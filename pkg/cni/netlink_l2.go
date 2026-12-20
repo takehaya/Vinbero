@@ -152,6 +152,9 @@ func refuseRoutedPrefix(pod *netlink.Handle, link netlink.Link, prefix netip.Pre
 		if r.LinkIndex == link.Attrs().Index || fallback {
 			continue
 		}
+		if r.Type != unix.RTN_UNICAST {
+			return fmt.Errorf("the pod has a route with metric 0 that drops %s (%s); it would stay ahead of the network's own", prefix, r)
+		}
 		dev := fmt.Sprintf("ifindex %d", r.LinkIndex)
 		if l, err := pod.LinkByIndex(r.LinkIndex); err == nil {
 			dev = l.Attrs().Name
