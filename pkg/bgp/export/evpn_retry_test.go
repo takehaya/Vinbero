@@ -149,37 +149,37 @@ func TestApplyBDTakesANewMaxPrefixesInPlace(t *testing.T) {
 	if err := e.EnableBD(b, 100, 10); err != nil {
 		t.Fatalf("EnableBD: %v", err)
 	}
-	a := net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}
-	c := net.HardwareAddr{0xaa, 0, 0, 0, 0, 3}
+	a, m2, m3 := macOf(1), macOf(2), macOf(3)
 	e.OnLocalMAC(100, a, true)
-	e.OnLocalMAC(100, c, true)
+	e.OnLocalMAC(100, m3, true)
+	e.OnLocalMAC(100, m2, true)
 	if got := pushedMACs(adv.pushed); !slices.Equal(got, []string{a.String()}) {
 		t.Fatalf("RT2 pushed %v, want only the first MAC under max_prefixes 1", got)
 	}
-	b.MaxPrefixes = 2
+	b.MaxPrefixes = 3
 	if enabled, err := e.ApplyBD(b, 100, 10); err != nil || enabled {
 		t.Fatalf("ApplyBD raising max_prefixes = %v, %v; want no re-enable", enabled, err)
 	}
-	if got := pushedMACs(adv.pushed); !slices.Equal(got, []string{a.String(), c.String()}) {
-		t.Fatalf("RT2 pushed %v after raising max_prefixes, want the held-back MAC too", got)
+	if got := pushedMACs(adv.pushed[1:]); !slices.Equal(got, []string{m2.String(), m3.String()}) {
+		t.Fatalf("RT2 pushed %v after raising max_prefixes, want the held-back MACs in MAC order", got)
 	}
 	b.MaxPrefixes = 1
 	if _, err := e.ApplyBD(b, 100, 10); err != nil {
 		t.Fatalf("ApplyBD lowering max_prefixes: %v", err)
 	}
-	if got := withdrawnMACs(adv.withdrawn); !slices.Equal(got, []string{c.String()}) {
-		t.Fatalf("RT2 withdrawn %v after lowering max_prefixes, want the MAC over it", got)
+	if got := withdrawnMACs(adv.withdrawn); !slices.Equal(got, []string{m3.String(), m2.String()}) {
+		t.Fatalf("RT2 withdrawn %v after lowering max_prefixes, want those over it, the last in MAC order first", got)
 	}
 	// A MAC learned now waits as well.
-	e.OnLocalMAC(100, net.HardwareAddr{0xaa, 0, 0, 0, 0, 2}, true)
-	if len(adv.pushed) != 2 {
+	e.OnLocalMAC(100, macOf(4), true)
+	if len(adv.pushed) != 3 {
 		t.Fatalf("RT2 pushed %v, want nothing over the lowered max_prefixes", pushedMACs(adv.pushed))
 	}
 	b.MaxPrefixes = 0
 	if _, err := e.ApplyBD(b, 100, 10); err != nil {
 		t.Fatalf("ApplyBD removing max_prefixes: %v", err)
 	}
-	if got := pushedMACs(adv.pushed[2:]); !slices.Equal(got, []string{"aa:00:00:00:00:02", c.String()}) {
+	if got := pushedMACs(adv.pushed[3:]); !slices.Equal(got, []string{m2.String(), m3.String(), macOf(4).String()}) {
 		t.Errorf("RT2 pushed %v after removing max_prefixes, want every waiting MAC in MAC order", got)
 	}
 	if len(sid.created) != 2 || len(sid.deleted) != 0 || len(adv.pushedMcast) != 1 || len(adv.withdrawnMcast) != 0 {

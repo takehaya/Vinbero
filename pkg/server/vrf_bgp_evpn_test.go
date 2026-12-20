@@ -179,8 +179,9 @@ func TestVrfBgpBindChecksEVPNBeforeTheL3VPNExporter(t *testing.T) {
 	}
 }
 
-// A bind whose state file cannot be written does not reach the EVPN
-// exporter: what it advertises, and which MACs max_prefixes admits, stay.
+// A bind whose state file cannot be written changes nothing in the EVPN
+// exporter: it is checked (CheckBD) but neither applied nor disabled, so
+// what it advertises, and which MACs max_prefixes admits, stay.
 func TestVrfBgpBindNotSavedLeavesEVPNAlone(t *testing.T) {
 	s, _, store, _, hook := newEvpnPersistServer(t)
 	store.setErr(errors.New("no space left on device"))

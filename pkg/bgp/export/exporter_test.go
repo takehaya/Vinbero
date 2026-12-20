@@ -413,9 +413,12 @@ func TestOnRouteMaxPrefixesLogsOncePerCrossing(t *testing.T) {
 	// prefix takes the place at once and another still waits, which is the
 	// second crossing; a further prefix logs nothing.
 	e.OnRoute(testTable, netip.MustParsePrefix("10.0.0.0/24"), false)
-	e.OnRoute(testTable, netip.MustParsePrefix("10.0.3.0/24"), true)
 	if n := logs.FilterMessage(msg).Len(); n != 2 {
 		t.Errorf("a fresh crossing after freeing headroom must log again, got %d total", n)
+	}
+	e.OnRoute(testTable, netip.MustParsePrefix("10.0.3.0/24"), true)
+	if n := logs.FilterMessage(msg).Len(); n != 2 {
+		t.Errorf("a prefix held back while capped must not log again, got %d total", n)
 	}
 }
 
