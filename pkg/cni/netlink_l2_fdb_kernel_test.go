@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -147,7 +148,14 @@ func TestStaticFDBStaysOnPodPort(t *testing.T) {
 	if err := netlink.NeighSet(plain); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; onlyOn(fdbPorts(t, br, plainMAC), pod.Attrs().Index); i++ {
+	otherPort, err := netlink.LinkByName("vbother")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fdbPorts(t, br, plainMAC); !onlyOn(got, pod.Attrs().Index) {
+		t.Fatalf("entries that are not sticky are on ifindexes %v before any frame", got)
+	}
+	for i := 0; !slices.Contains(fdbPorts(t, br, plainMAC), otherPort.Attrs().Index); i++ {
 		if i == 200 {
 			t.Fatal("frames from another port never moved an entry that is not sticky")
 		}

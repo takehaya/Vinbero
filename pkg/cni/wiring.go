@@ -158,13 +158,8 @@ func (p *Plugin) lease(ctx context.Context, store *Store, conf *NetConf, args *s
 		return Attachment{}, nil, nil, fmt.Errorf("record attachment: %w", err)
 	}
 	ipamRes, err := p.IPAM.Add(ctx, conf.IPAM.Type, args.StdinData)
-	if errors.Is(err, errIPAMKilled) {
-		// It may have written a lease: the record stays, and DEL or the
-		// sweep releases it.
-		return Attachment{}, nil, nil, fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
-	}
 	if err != nil {
-		p.dropLease(ctx, store, a, u, false)
+		p.undoFailedIPAM(ctx, store, a, u, err)
 		return Attachment{}, nil, nil, fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
 	}
 	var routes []netip.Prefix
@@ -184,6 +179,31 @@ func (p *Plugin) lease(ctx context.Context, store *Store, conf *NetConf, args *s
 		return Attachment{}, nil, nil, fmt.Errorf("record attachment: %w", err)
 	}
 	return a, routes, ipamRes, nil
+}
+
+// undoFailedIPAM undoes lease after IPAM ADD failed with addErr. The plugin
+// may have written a lease before it failed, or have succeeded with a result
+// that does not decode, so IPAM DEL runs unless the plugin never ran. The
+// record stays, for DEL and the sweep, when the lease may still be there: the
+// plugin was killed (it may hang again, so IPAM DEL is left to them too), or
+// IPAM DEL failed as well. When the plugin itself answered both with an
+// error, the record goes: a configuration it refuses would fail every later
+// IPAM DEL alike.
+func (p *Plugin) undoFailedIPAM(ctx context.Context, store *Store, a Attachment, u undo, addErr error) {
+	switch {
+	case errors.Is(addErr, errIPAMKilled):
+		return
+	case errors.Is(addErr, errIPAMNotRun):
+	default:
+		err := p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner)
+		if err != nil {
+			warnf("release the address of container %s interface %s after the failed IPAM ADD: %v", a.ContainerID, a.IfName, err)
+		}
+		if err != nil && (!ipamAnswered(addErr) || !ipamAnswered(err)) {
+			return
+		}
+	}
+	p.dropLease(ctx, store, a, u, false)
 }
 
 // dropLease undoes lease after a failure: it releases the address if
@@ -475,6 +495,10 @@ type undo struct {
 	ask time.Duration
 }
 
+// asks reports whether vinberod is asked at all. Without that, its silence
+// says nothing about an outage.
+func (u undo) asks() bool { return u.ask >= 0 }
+
 // askContext bounds ctx by u.ask.
 func (u undo) askContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if u.ask == 0 {
@@ -589,12 +613,13 @@ func (p *Plugin) teardownUnrecorded(ctx context.Context, daemon Daemon, store *S
 	return unreachable, err
 }
 
-// neverWired reports whether the record, which this plugin wrote, has no
-// veth MACs: ADD stopped (or failed) before it created the veth, so nothing
-// of the attachment but, perhaps, its lease was made on the node, unless the
-// veth is there after all (ADD killed between creating it and recording its
-// MACs). An attachment readRecord derived without a record has none either.
-func (a Attachment) neverWired() bool { return len(a.Conf) > 0 && a.HostMAC == "" }
+// neverWired reports whether the record has no veth MACs: ADD stopped (or
+// failed) before it created the veth, so nothing of the attachment but,
+// perhaps, its lease was made on the node, unless the veth is there after
+// all (ADD killed between creating it and recording its MACs). Older plugins
+// recorded the MACs at the same point. An attachment readRecord derived
+// without a record has none either.
+func (a Attachment) neverWired() bool { return a.HostMAC == "" && a.PodMAC == "" }
 
 // releaseUnwired undoes an attachment that was never wired (neverWired)
 // and whose host veth is not there: the ADD stopped before it created the
@@ -666,7 +691,7 @@ func forgetVeth(ctx context.Context, daemon Daemon, store *Store, a Attachment, 
 	}
 	unreachable := slices.ContainsFunc(errs, daemonUnreachable)
 	switch {
-	case a.isL2():
+	case a.isL2(), !u.asks():
 	case unreachable:
 		store.unreachableSince(started, time.Now())
 	default:
@@ -703,21 +728,21 @@ func (p *Plugin) check(args *skel.CmdArgs, op *opRecorder) error {
 	}
 	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
+	ctx := withHeldLock(context.Background(), lock)
 	a, ok, err := store.Get(args.ContainerID, args.IfName)
 	if err != nil {
 		return err
 	}
-	if !ok {
+	if !ok || a.Derived {
 		return fmt.Errorf("no attachment recorded for container %s interface %s", args.ContainerID, args.IfName)
 	}
 	if a.isL2() {
-		return p.checkL2(context.Background(), p.Daemon(conf.Server), conf, args, a)
+		return p.checkL2(ctx, p.Daemon(conf.Server), conf, args, a)
 	}
 	if a.VRF != conf.VRF || a.TableID != conf.TableID {
 		return fmt.Errorf("attachment is in vrf %s table %d, the network configuration says vrf %s table %d",
 			a.VRF, a.TableID, conf.VRF, conf.TableID)
 	}
-	ctx := context.Background()
 	if err := p.IPAM.Check(ctx, conf.IPAM.Type, args.StdinData); err != nil && !checkNotImplemented(err) {
 		return fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
 	}

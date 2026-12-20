@@ -288,4 +288,37 @@ func TestBridgeMember_EnslavedRuntimeMembers(t *testing.T) {
 	if err := m.RemoveBridgeMember("br-rt", "mem-r0"); err == nil {
 		t.Error("RemoveBridgeMember of a bridge that is there but not managed succeeded")
 	}
+	// A link of another type that took the name is no bridge: its ports are
+	// not the bridge's.
+	br, _ = netlink.LinkByName("br-rt")
+	if err := netlink.LinkDel(br); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateBridge("br-rt", 603, nil, "evi-rt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AddBridgeMember("br-rt", "mem-r0"); err != nil {
+		t.Fatal(err)
+	}
+	br, _ = netlink.LinkByName("br-rt")
+	if err := netlink.LinkDel(br); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "br-rt"}, Table: 603}); err != nil {
+		t.Skipf("no VRF support: %v", err)
+	}
+	taker, _ := netlink.LinkByName("br-rt")
+	port, _ := netlink.LinkByName("mem-r0")
+	if err := netlink.LinkSetMaster(port, taker); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.EnslavedRuntimeMembers("br-rt"); err != nil || len(got) != 0 {
+		t.Errorf("EnslavedRuntimeMembers with a VRF of the bridge's name = %v, %v", got, err)
+	}
+	if err := m.RemoveBridgeMember("br-rt", "mem-r0"); err != nil {
+		t.Errorf("RemoveBridgeMember with a VRF of the bridge's name: %v", err)
+	}
+	if masterOf(t, "mem-r0") != taker.Attrs().Index {
+		t.Error("RemoveBridgeMember took the port out of the VRF")
+	}
 }

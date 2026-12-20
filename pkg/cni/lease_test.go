@@ -80,6 +80,9 @@ func TestSweepReleasesLeaseOfKilledADD(t *testing.T) {
 			if _, ok, _ := s.Get("killed", "net1"); ok {
 				t.Errorf("the sweep left the record of the killed ADD:\n%s", strings.Join(r.calls, "\n"))
 			}
+			if !slices.Contains(r.ipamDelConfs, string(tc.conf)) {
+				t.Errorf("IPAM DEL read %v, want the recorded configuration", r.ipamDelConfs)
+			}
 			want := Owner{ContainerID: "killed", IfName: "net1", Args: "K8S_POD_NAMESPACE=ns1;K8S_POD_NAME=pod-killed"}
 			if !slices.Contains(r.ipamDels, want) {
 				t.Errorf("IPAM DEL owners = %+v, want %+v", r.ipamDels, want)

@@ -7,9 +7,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/containernetworking/cni/pkg/skel"
+	current "github.com/containernetworking/cni/pkg/types/100"
 )
 
 // installIPAM puts a shell script into a CNI_PATH of its own as the
@@ -155,5 +159,111 @@ func TestIPAMExecResultAndErrors(t *testing.T) {
 				t.Errorf("result = %+v, %v", res, err)
 			}
 		})
+	}
+}
+
+// An IPAM plugin that fails may have written its lease, and one whose result
+// does not decode has: ADD runs IPAM DEL, and keeps its record when that
+// leaves a doubt.
+func TestFailedIPAMAddReleasesTheLease(t *testing.T) {
+	const fail = `{"code":11,"msg":"no"}`
+	for _, tc := range []struct {
+		name, add, del string
+		dels           int
+		record         bool
+	}{
+		{"result does not decode", `echo '{"cniVersion":"1.0.0","ips":['`, ``, 1, false},
+		{"result does not decode, DEL fails", `echo '{"cniVersion":"1.0.0","ips":['`, `echo '` + fail + `'; exit 1`, 1, true},
+		{"error after the lease", `echo '` + fail + `'; exit 1`, ``, 1, false},
+		{"error from both", `echo '` + fail + `'; exit 1`, `echo '` + fail + `'; exit 1`, 1, false},
+		{"error, then DEL killed", `echo '` + fail + `'; exit 1`, `kill -9 $$`, 1, true},
+		{"killed", `kill -9 $$`, ``, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := installIPAM(t, `cd "${0%/*}"
+if [ "$CNI_COMMAND" = ADD ]; then
+`+tc.add+`
+else
+echo DEL >> log
+`+tc.del+`
+fi
+`)
+			p, _, storeDir := newTestPlugin(t, "")
+			p.IPAM = execIPAM{}
+			_ = captureStderr(t, func() {
+				if _, err := p.Add(testArgs("c1", "tenant-a", 100, "")); err == nil {
+					t.Error("ADD succeeded")
+				}
+			})
+			log, _ := os.ReadFile(filepath.Join(dir, "log"))
+			if got := strings.Count(string(log), "DEL"); got != tc.dels {
+				t.Errorf("%d IPAM DELs, want %d", got, tc.dels)
+			}
+			if _, ok, _ := (&Store{Dir: storeDir}).Get("c1", "net1"); ok != tc.record {
+				t.Errorf("record kept = %v, want %v", ok, tc.record)
+			}
+		})
+	}
+	t.Run("not installed", func(t *testing.T) {
+		t.Setenv("CNI_PATH", t.TempDir())
+		p, _, storeDir := newTestPlugin(t, "")
+		p.IPAM = execIPAM{}
+		if _, err := p.Add(testArgs("c1", "tenant-a", 100, "")); !errors.Is(err, errIPAMNotRun) {
+			t.Errorf("ADD = %v, want %v", err, errIPAMNotRun)
+		}
+		if _, ok, _ := (&Store{Dir: storeDir}).Get("c1", "net1"); ok {
+			t.Error("a plugin that is not there left a record")
+		}
+	})
+}
+
+// lockIPAM reports the calls whose context does not carry the attachment
+// lock for the IPAM plugin to inherit.
+type lockIPAM struct {
+	fakeIPAM
+	t *testing.T
+}
+
+func (f lockIPAM) held(ctx context.Context, call string) {
+	if l, ok := ctx.Value(heldLockKey{}).(*os.File); !ok || l == nil {
+		f.t.Errorf("IPAM %s runs without the attachment lock", call)
+	}
+}
+
+func (f lockIPAM) Add(ctx context.Context, typ string, conf []byte) (*current.Result, error) {
+	f.held(ctx, "ADD")
+	return f.fakeIPAM.Add(ctx, typ, conf)
+}
+
+func (f lockIPAM) Del(ctx context.Context, typ string, conf []byte, o Owner) error {
+	f.held(ctx, "DEL of "+o.ContainerID)
+	return f.fakeIPAM.Del(ctx, typ, conf, o)
+}
+
+func (f lockIPAM) Check(ctx context.Context, typ string, conf []byte) error {
+	f.held(ctx, "CHECK")
+	return f.fakeIPAM.Check(ctx, typ, conf)
+}
+
+// Every command, and the sweep, passes its attachment lock on to the IPAM
+// plugin.
+func TestIPAMRunsUnderTheAttachmentLock(t *testing.T) {
+	sweepEvery(t, 0)
+	p, r, _ := newTestPlugin(t, "10.100.1.5/24")
+	p.IPAM = lockIPAM{fakeIPAM{r: r, ip: "10.100.1.5/24"}, t}
+	addGone(t, p, r, ModeL3, 1)
+	for _, args := range []*skel.CmdArgs{testArgs("c1", "tenant-a", 100, ""), testArgsL2("c2", "")} {
+		if _, err := p.Add(args); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Check(args); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Del(args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.ContainsFunc(r.ipamDels, func(o Owner) bool { return strings.HasPrefix(o.ContainerID, "gone") }) {
+		t.Error("the sweep did not run")
 	}
 }

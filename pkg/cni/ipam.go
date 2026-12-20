@@ -39,6 +39,17 @@ var ipamTimeout = 2 * time.Minute
 // nor clean up.
 var errIPAMKilled = errors.New("killed before it answered")
 
+// errIPAMNotRun is the error of an IPAM plugin that is not in CNI_PATH or
+// could not be started: it handed out nothing.
+var errIPAMNotRun = errors.New("IPAM plugin did not run")
+
+// ipamAnswered reports whether err is the IPAM plugin's own error, rather
+// than one of running it or of reading its result.
+func ipamAnswered(err error) bool {
+	var answer *types.Error
+	return errors.As(err, &answer)
+}
+
 // execIPAM runs the IPAM plugin binary from CNI_PATH with the network
 // configuration on stdin, as the CNI spec delegates IPAM.
 type execIPAM struct{}
@@ -67,6 +78,14 @@ func newIPAMExec() *ipamExec {
 	return &ipamExec{&invoke.DefaultExec{RawExec: &invoke.RawExec{Stderr: os.Stderr}}}
 }
 
+func (e *ipamExec) FindInPath(plugin string, paths []string) (string, error) {
+	p, err := e.DefaultExec.FindInPath(plugin, paths)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", errIPAMNotRun, err)
+	}
+	return p, nil
+}
+
 func (e *ipamExec) ExecPlugin(ctx context.Context, pluginPath string, stdinData []byte, environ []string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, ipamTimeout)
 	defer cancel()
@@ -87,7 +106,10 @@ func (e *ipamExec) ExecPlugin(ctx context.Context, pluginPath string, stdinData 
 	runtime.LockOSThread()
 	err := c.Run()
 	runtime.UnlockOSThread()
-	if c.ProcessState != nil && c.ProcessState.ExitCode() == -1 {
+	if c.ProcessState == nil {
+		return nil, fmt.Errorf("%w: %w", errIPAMNotRun, err)
+	}
+	if c.ProcessState.ExitCode() == -1 {
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
