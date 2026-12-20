@@ -134,7 +134,7 @@ func TestSweepDueRecordsWithoutWarning(t *testing.T) {
 	}
 }
 
-// A sweep another command recorded while this command waited for the node
+// A sweep another command recorded while this command waited for the marker
 // lock is not repeated.
 func TestSweepDueDoesNotRepeatASweepRecordedWhileWaiting(t *testing.T) {
 	s := &Store{Dir: t.TempDir()}

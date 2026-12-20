@@ -125,7 +125,7 @@ L3 mode の ADD の途中で vinberod に届かなかった場合も、veth、IP
 
 runtime の crash や node の再起動では、DEL が一度も来ないまま pod の netns が消えることがあります。veth の対は netns と一緒に消えるので、host veth の無い記録の pod はもう interface を持ちません。ADD と DEL は、前の掃除から 10 秒以上経っていれば、自分の処理の後に `dataDir` の記録を調べ、host veth が無いものを DEL と同じ手順で片付けます。IPAM DEL は、記録に残した ADD の network configuration と `CNI_ARGS` で、その pod の container ID と interface 名に対して実行します。vinberod には待たずに 1 回だけ頼みます。L3 mode の記録は、届かなくても lease と記録を片付けます (AC は上と同じく vinberod が外します)。L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録は、DEL と同じく vinberod に届くまで lease と記録を残し、次の掃除でやり直します。veth の MAC を持たない記録 (veth を作る前に止まった ADD の記録) は、mode によらず lease を解放して記録を消します ([ADD / DEL / CHECK](#add--del--check))。片付けた数は op log の `swept` に出ます。前の掃除の時刻は `dataDir` の `.swept` の mtime です。
 
-掃除は 1 回につき 5 秒で打ち切り、残りは次の掃除に回します。掃除は command の結果を返す前に走るので、node の再起動後に記録が多く残っていても、pod の ADD が runtime の期限を超えないようにするためです。期限は IPAM DEL と vinberod の RPC にも効き、期限が来ると IPAM plugin の process も止めて記録を残します。vinberod には記録 1 つにつき 2 秒まで頼みます。応答が無ければ、その回の掃除では以後 vinberod に頼まず、応答の要る記録 (L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録) を次の掃除に回し、残りの L3 mode の記録だけを片付けます。片付ける順は毎回変えるので、いつも期限まで終わらない記録があっても、ほかの記録の片付けは進みます。
+掃除は 1 回につき 5 秒で打ち切り、残りは次の掃除に回します。掃除は command の結果を返す前に走るので、node の再起動後に記録が多く残っていても、pod の ADD が runtime の期限を超えないようにするためです。期限は IPAM DEL と vinberod の RPC にも効き、期限が来ると IPAM plugin の process も止めて記録を残します。vinberod には記録 1 つにつき 2 秒まで頼みます。応答が無ければ、その回の掃除では以後 vinberod に頼まず、応答の要る記録 (L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録) を次の掃除に回し、応答の要らない記録だけを片付けます。片付ける順は毎回変えるので、いつも期限まで終わらない記録があっても、ほかの記録の片付けは進みます。
 
 pod の netns と一緒に kernel が消した /32 は、vinberod が link の削除を見て VRF table を読み直し、広告を取り下げます ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。DEL が netns より後に来た場合も同じです。
 

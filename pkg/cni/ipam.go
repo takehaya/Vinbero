@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"syscall"
 	"time"
 
@@ -50,16 +51,35 @@ func ipamAnswered(err error) bool {
 	return errors.As(err, &answer)
 }
 
+// ipamSaysRetry reports whether the IPAM plugin's answer is that the failure
+// is transient.
+func ipamSaysRetry(err error) bool {
+	var answer *types.Error
+	return errors.As(err, &answer) && answer.Code == types.ErrTryAgainLater
+}
+
 // execIPAM runs the IPAM plugin binary from CNI_PATH with the network
 // configuration on stdin, as the CNI spec delegates IPAM.
 type execIPAM struct{}
 
-type heldLockKey struct{}
+type heldLocksKey struct{}
+
+// heldLocks returns the lock files withHeldLock put into ctx.
+func heldLocks(ctx context.Context) []*os.File {
+	files, _ := ctx.Value(heldLocksKey{}).([]*os.File)
+	return files
+}
 
 // withHeldLock returns a context whose IPAM plugin runs inherit the
-// attachment lock, so it stays held until they ended (ipamExec).
+// attachment lock, and the shared .lock under it that keeps an older
+// plugin's commands out, so both stay held until they ended (ipamExec).
+// The sweep adds the lock of the attachment it undoes to the command's own.
 func withHeldLock(ctx context.Context, l *attachmentLock) context.Context {
-	return context.WithValue(ctx, heldLockKey{}, l.f)
+	files := append(slices.Clone(heldLocks(ctx)), l.f)
+	if l.compat != nil {
+		files = append(files, l.compat)
+	}
+	return context.WithValue(ctx, heldLocksKey{}, files)
 }
 
 // ipamExec runs an IPAM plugin as a child that never outlives the
@@ -68,7 +88,7 @@ func withHeldLock(ctx context.Context, l *attachmentLock) context.Context {
 // runtime's DEL found nothing to release, or release a lease a later ADD
 // took. So the kernel kills the child when the plugin dies
 // (PR_SET_PDEATHSIG), and until the child is gone, a system call it was in
-// included, its copy of the lock's file descriptor keeps the attachment
+// included, its copies of the locks' file descriptors keep the attachment
 // locked: a flock lasts until every copy is closed.
 type ipamExec struct {
 	*invoke.DefaultExec
@@ -97,9 +117,7 @@ func (e *ipamExec) ExecPlugin(ctx context.Context, pluginPath string, stdinData 
 	// Do not wait for a process the killed plugin left with its output.
 	c.WaitDelay = time.Second
 	c.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	if f, ok := ctx.Value(heldLockKey{}).(*os.File); ok {
-		c.ExtraFiles = []*os.File{f}
-	}
+	c.ExtraFiles = heldLocks(ctx)
 	// The kernel sends the signal when the thread that forked the child
 	// ends, not the process: keep this goroutine on its thread until the
 	// child is done, so no Go runtime thread exit kills it early.
