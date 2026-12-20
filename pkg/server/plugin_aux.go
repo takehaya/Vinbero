@@ -60,13 +60,16 @@ func ownerFor(mapType string, slot, idx uint32, requireIdx bool) (string, error)
 // toRPCError maps a MapOperations error to a connect code. Owner-mismatch
 // surfaces as PermissionDenied so clients can distinguish it from transport
 // or verification failures; payload-too-large is the caller's mistake and
-// surfaces as InvalidArgument; everything else is Internal.
+// surfaces as InvalidArgument; an index a SID still refers to surfaces as
+// FailedPrecondition; everything else is Internal.
 func toRPCError(err error) error {
 	switch {
 	case errors.Is(err, bpf.ErrOwnerMismatch):
 		return connect.NewError(connect.CodePermissionDenied, err)
 	case errors.Is(err, bpf.ErrAuxPayloadTooLarge):
 		return connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, bpf.ErrAuxInUse):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
 	default:
 		return connect.NewError(connect.CodeInternal, err)
 	}
@@ -153,7 +156,8 @@ func (s *PluginServer) PluginAuxGet(
 }
 
 // PluginAuxFree zeroes the entry at idx and releases the index back to
-// the allocator. Cross-tenant frees surface as PermissionDenied.
+// the allocator. Cross-tenant frees surface as PermissionDenied, and an
+// index a SID still refers to as FailedPrecondition: delete the SID first.
 func (s *PluginServer) PluginAuxFree(
 	ctx context.Context,
 	req *connect.Request[v1.PluginAuxFreeRequest],
@@ -174,6 +178,8 @@ func (s *PluginServer) PluginAuxFree(
 // what leaks) -> PluginAuxPurge. We deliberately keep this separate from
 // PluginUnregister so a re-register does not surprise the new tenant
 // with the previous tenant's residual state -- callers must opt in.
+// An index a SID still refers to is kept and reported in in_use_indices;
+// purge again once those SIDs are deleted.
 func (s *PluginServer) PluginAuxPurge(
 	ctx context.Context,
 	req *connect.Request[v1.PluginAuxPurgeRequest],
@@ -206,8 +212,12 @@ func (s *PluginServer) PluginAuxPurge(
 		)
 	}
 	ownerTag := bpf.AuxOwnerPluginTag(msg.MapType, msg.Slot)
-	n := s.mapOps.FreeAllByOwner(ownerTag)
-	return connect.NewResponse(&v1.PluginAuxPurgeResponse{PurgedCount: uint32(n)}), nil
+	n, inUse, err := s.mapOps.FreeAllByOwner(ownerTag)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal,
+			fmt.Errorf("purged %d aux indices of %s/%d, not all: %w", n, msg.MapType, msg.Slot, err))
+	}
+	return connect.NewResponse(&v1.PluginAuxPurgeResponse{PurgedCount: uint32(n), InUseIndices: inUse}), nil
 }
 
 // PluginAuxList enumerates live aux indices for an operator-friendly

@@ -373,6 +373,10 @@ func pluginAuxCommand() *cli.Command {
 					}
 					fmt.Printf("Purged %d plugin_aux entries from %s/%d\n",
 						resp.Msg.PurgedCount, req.MapType, req.Slot)
+					if kept := resp.Msg.InUseIndices; len(kept) > 0 {
+						fmt.Printf("Kept %d plugin_aux entries that SIDs still use: %v; delete those SIDs and purge again\n",
+							len(kept), kept)
+					}
 					return nil
 				},
 			},

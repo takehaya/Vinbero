@@ -249,7 +249,7 @@ BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使え�
 Cplane が `LocalSID.AuxRaw` で作成した aux は host 管理であり、この独立 aux コマンドでは更新できません。
 Cplane プラグインの設定を変更し、同名で再登録して反映します。
 
-`--plugin-aux-index` で SID から参照される aux は `sid_aux_map` 上で所有者タグ (`plugin:<mapType>:<slot>` 形式) により保護されており、払い出したスロットからしか書き換え / 解放できません。別スロット経由で触ろうとすると `PermissionDenied` が返ります。
+`--plugin-aux-index` で SID から参照される aux は `sid_aux_map` 上で所有者タグ (`plugin:<mapType>:<slot>` 形式) により保護されており、払い出したスロットからしか書き換え / 解放できません。別スロット経由で触ろうとすると `PermissionDenied` が返ります。SID が参照している間は解放できず、`free` は `FailedPrecondition` を返し、`purge` はその index を残して知らせます。
 
 ```bash
 # alloc: スロット 32 の owner タグで aux を 1 件払い出し
@@ -263,7 +263,7 @@ vinbero plugin aux update --map-type endpoint --slot 32 --index "$IDX" \
 # get: raw bytes を hex ダンプ + owner / has_aux_type を表示
 vinbero plugin aux get --map-type endpoint --slot 32 --index "$IDX"
 
-# free: 参照している SID が無い (または削除済み) 状態で解放
+# free: 参照している SID をすべて削除してから解放 (残っていれば拒否)
 vinbero plugin aux free --map-type endpoint --slot 32 --index "$IDX"
 ```
 

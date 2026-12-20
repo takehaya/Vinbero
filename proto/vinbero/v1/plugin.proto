@@ -23,11 +23,13 @@ service PluginService {
   // Read the on-wire bytes stored at an index. Caller decodes via its own
   // BTF / Go struct layout; the server returns raw bytes + the owner tag.
   rpc PluginAuxGet(PluginAuxGetRequest) returns (PluginAuxGetResponse);
-  // Zero the entry and release the index back to the allocator.
+  // Zero the entry and release the index back to the allocator. Refused
+  // with FailedPrecondition while a SID refers to the index.
   rpc PluginAuxFree(PluginAuxFreeRequest) returns (PluginAuxFreeResponse);
   // Free every aux index owned by (map_type, slot). Use after
   // PluginUnregister to release indices that were not freed by
-  // PluginAuxFree before the slot was retired.
+  // PluginAuxFree before the slot was retired. An index a SID still refers
+  // to is kept and reported.
   rpc PluginAuxPurge(PluginAuxPurgeRequest) returns (PluginAuxPurgeResponse);
   // Enumerate aux indices currently owned by the given filter. Empty
   // filter returns all live indices.
@@ -147,6 +149,9 @@ message PluginAuxPurgeRequest {
 }
 message PluginAuxPurgeResponse {
   uint32 purged_count = 1;
+  // Indices kept because a SID refers to them. Delete those SIDs and purge
+  // again.
+  repeated uint32 in_use_indices = 2;
 }
 
 message PluginAuxListRequest {

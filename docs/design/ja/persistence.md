@@ -398,7 +398,9 @@ Phase 2 で `aux_owner_map` (BPF ARRAY map) を `sid_aux_map` と同じ keyspace
 
 builtin の action を持つ entry の aux は必ず vinberod が割り当て、割り当てる前に `aux_owner_map` に owner タグを書きます。タグが無いのは `aux_owner_map` からタグが失われたときだけです。
 
-plugin の範囲の action を持つ entry は確かめません。action からは aux の owner が分からないためです。control-plane plugin の local SID は plugin の slot を action に持ちますが、その aux は vinberod が割り当てます。一方、`vbctl plugin aux free` や、`PluginUnregister` の後の `vbctl plugin aux purge` で plugin の aux を解放した後も、その aux を参照する SID は残ります。plugin の aux を解放した後のこの状態では、動作中の daemon でもその index は空きなので、再起動後も空きのまま起動します。
+plugin の範囲の action を持つ entry は確かめません。action からは aux の owner が分からないためです。control-plane plugin の local SID は plugin の slot を action に持ちますが、その aux は vinberod が割り当てます。
+
+plugin の範囲の entry が、タグの無い index を参照していることがあります。SID が参照している plugin の aux を解放できた以前の版が残した状態です。この index を空きに戻すと別の SID に渡り、元の SID を削除したときにその SID の aux が消えます。そのため `builtin` の所有として復元し、参照する SID がすべて無くなったときに解放します。
 
 以前は `aux_owner_map` が空のとき、action が plugin の範囲なら plugin の owner と推して再構築していました。これでは control-plane plugin の local SID の aux に plugin の owner タグが付き、`vbctl plugin aux free` や `vbctl plugin aux purge` がその SID の aux を 0 で上書きして index を解放します。また、`RecoverAuxIndices` が失敗しても空の allocator で起動していたので、entry が参照している index を別の SID に払い出すことがありました。いまは owner を推さず、`aux_owner_map` を読めないときも起動を止めます。
 
@@ -430,6 +432,8 @@ Phase 1d までは `vbctl plugin aux alloc` で払い出した「独立 aux」(S
 
 - `vbctl plugin aux list --map-type <mt> --slot <n> --match-slot`: 取り残し index を列挙
 - `vbctl plugin aux purge --map-type <mt> --slot <n>`: 取り残し index をまとめて解放
+
+SID が参照している index は、どちらの経路でも解放できません。`vbctl plugin aux free` は参照している SID の prefix を示して `FailedPrecondition` を返します。`vbctl plugin aux purge` はその index を残し、ほかを解放して、残した index を応答の `in_use_indices` で知らせます。その SID を削除してから、もう一度実行してください。
 
 `PluginAuxPurge` は `sid_aux_map` の zero-write と allocator slot 解放、`aux_owner_map` のクリアを 1 RPC で行います。Phase 1d までは daemon 再起動まで回収されない問題がありましたが、Phase 2 ではオンライン回収が可能です。
 

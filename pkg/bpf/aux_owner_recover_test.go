@@ -147,29 +147,30 @@ func TestRecoverAuxIndices_RefusesUnparsableTag(t *testing.T) {
 	}
 }
 
-// A plugin-range SID whose plugin aux was freed (PluginAuxFree, or the purge
-// after PluginUnregister) while the SID stayed is a state the running daemon
-// accepts; a restart accepts it too, with the index free as before.
-func TestRecoverAuxIndices_StartsWithFreedPluginAuxStillBound(t *testing.T) {
+// A pin dir of a version that freed plugin aux under its SIDs holds a
+// plugin-range entry that refers to an untagged index. The start accepts it,
+// but hands the index to nobody else: whoever got it would lose its aux when
+// the SID is removed. The index is free once no SID refers to it.
+func TestRecoverAuxIndices_KeepsAnUntaggedIndexASIDRefersTo(t *testing.T) {
 	h := newXDPTestHelper(t)
-	owner := AuxOwnerPluginTag("endpoint", EndpointPluginBase)
-	idx, err := h.mapOps.AllocPluginAux(owner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := h.mapOps.CreateSidFunction("fc00:9::1/128",
-		&SidFunctionEntry{Action: uint8(EndpointPluginBase), AuxIndex: uint16(idx)}, nil, OwnerRPC); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.mapOps.FreePluginAux(idx, owner); err != nil {
-		t.Fatal(err)
+	const a, b, c = "fc00:9::1/128", "fc00:9::2/128", "fc00:9::3/128"
+	const idx = 1 // the first index an allocator hands out
+	for _, p := range []string{a, b} {
+		if err := h.mapOps.CreateSidFunction(p,
+			&SidFunctionEntry{Action: uint8(EndpointPluginBase), AuxIndex: idx}, nil, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
 	}
 	fresh := NewMapOperations(h.objs)
 	if err := fresh.RecoverAuxIndices(); err != nil {
 		t.Fatalf("RecoverAuxIndices = %v, want nil", err)
 	}
-	if got := fresh.AuxIndexOwner(idx); got != "" {
-		t.Errorf("owner of freed %d = %q, want free", idx, got)
+	if err := fresh.CreateSidFunction(c, &SidFunctionEntry{Action: actionEndX},
+		NewSidAuxNexthop(nexthopBytes(t, "fe80::9")), OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if got := auxIndexOf(t, fresh, c); got == idx {
+		t.Fatalf("index %d went to a new SID while two SIDs refer to it", idx)
 	}
 }
 
