@@ -116,3 +116,98 @@ func TestApplyBDRefusesABindingBeforeTouchingThePriorOne(t *testing.T) {
 		t.Errorf("RT2 pushed %v, want the prior binding's RT", adv.pushed)
 	}
 }
+
+func pushedMACs(routes []bgp.EVPNRoute) []string {
+	out := make([]string, 0, len(routes))
+	for _, r := range routes {
+		out = append(out, r.MAC)
+	}
+	return out
+}
+
+func withdrawnMACs(keys []bgp.EVPNMACKey) []string {
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k.MAC)
+	}
+	return out
+}
+
+// A new max_prefixes reaches an enabled bridge domain without a re-enable:
+// raised, the MACs it held back are advertised; lowered, the RT2s over it
+// are withdrawn, the last in MAC order first; and neither touches the SIDs
+// or the RT3.
+func TestApplyBDTakesANewMaxPrefixesInPlace(t *testing.T) {
+	e, adv, sid := newTestEVPNExporter(t)
+	b := evpnTestBinding()
+	b.MaxPrefixes = 1
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	a := net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}
+	c := net.HardwareAddr{0xaa, 0, 0, 0, 0, 3}
+	e.OnLocalMAC(100, a, true)
+	e.OnLocalMAC(100, c, true)
+	if got := pushedMACs(adv.pushed); !slices.Equal(got, []string{a.String()}) {
+		t.Fatalf("RT2 pushed %v, want only the first MAC under max_prefixes 1", got)
+	}
+	b.MaxPrefixes = 2
+	if enabled, err := e.ApplyBD(b, 100, 10); err != nil || enabled {
+		t.Fatalf("ApplyBD raising max_prefixes = %v, %v; want no re-enable", enabled, err)
+	}
+	if got := pushedMACs(adv.pushed); !slices.Equal(got, []string{a.String(), c.String()}) {
+		t.Fatalf("RT2 pushed %v after raising max_prefixes, want the held-back MAC too", got)
+	}
+	b.MaxPrefixes = 1
+	if _, err := e.ApplyBD(b, 100, 10); err != nil {
+		t.Fatalf("ApplyBD lowering max_prefixes: %v", err)
+	}
+	if got := withdrawnMACs(adv.withdrawn); !slices.Equal(got, []string{c.String()}) {
+		t.Fatalf("RT2 withdrawn %v after lowering max_prefixes, want the MAC over it", got)
+	}
+	// A MAC learned now waits as well.
+	e.OnLocalMAC(100, net.HardwareAddr{0xaa, 0, 0, 0, 0, 2}, true)
+	if len(adv.pushed) != 2 {
+		t.Fatalf("RT2 pushed %v, want nothing over the lowered max_prefixes", pushedMACs(adv.pushed))
+	}
+	b.MaxPrefixes = 0
+	if _, err := e.ApplyBD(b, 100, 10); err != nil {
+		t.Fatalf("ApplyBD removing max_prefixes: %v", err)
+	}
+	if got := pushedMACs(adv.pushed[2:]); !slices.Equal(got, []string{"aa:00:00:00:00:02", c.String()}) {
+		t.Errorf("RT2 pushed %v after removing max_prefixes, want every waiting MAC in MAC order", got)
+	}
+	if len(sid.created) != 2 || len(sid.deleted) != 0 || len(adv.pushedMcast) != 1 || len(adv.withdrawnMcast) != 0 {
+		t.Errorf("a max_prefixes change re-enabled the BD: created %d deleted %d RT3 pushed %d withdrawn %d",
+			len(sid.created), len(sid.deleted), len(adv.pushedMcast), len(adv.withdrawnMcast))
+	}
+}
+
+// When a MAC leaves a bridge domain at its max_prefixes cap, a MAC the cap
+// held back takes the place, the smallest first.
+func TestOnLocalMACFillsThePlaceAWithdrawFrees(t *testing.T) {
+	e, adv, _ := newTestEVPNExporter(t)
+	b := evpnTestBinding()
+	b.MaxPrefixes = 1
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	a := net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}
+	m2 := net.HardwareAddr{0xaa, 0, 0, 0, 0, 2}
+	m3 := net.HardwareAddr{0xaa, 0, 0, 0, 0, 3}
+	for _, m := range []net.HardwareAddr{a, m3, m2} {
+		e.OnLocalMAC(100, m, true)
+	}
+	// A held-back MAC that leaves frees nothing.
+	e.OnLocalMAC(100, m3, false)
+	if len(adv.pushed) != 1 || len(adv.withdrawn) != 0 {
+		t.Fatalf("a held-back MAC leaving changed the RT2s: pushed %v withdrawn %v", pushedMACs(adv.pushed), withdrawnMACs(adv.withdrawn))
+	}
+	e.OnLocalMAC(100, a, false)
+	if got := withdrawnMACs(adv.withdrawn); !slices.Equal(got, []string{a.String()}) {
+		t.Fatalf("RT2 withdrawn %v, want the MAC that left", got)
+	}
+	if got := pushedMACs(adv.pushed); !slices.Equal(got, []string{a.String(), m2.String()}) {
+		t.Errorf("RT2 pushed %v, want the held-back %s to take the freed place", got, m2)
+	}
+}

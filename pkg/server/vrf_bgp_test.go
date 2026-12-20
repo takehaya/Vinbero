@@ -23,12 +23,12 @@ import (
 // Like the exporter, it (re-)enables a bridge domain only when the binding
 // changes what is advertised (RD, default locator, EVPN export RTs).
 type fakeEvpnBridge struct {
-	enabled    map[uint16]bool           // bd_ids currently enabled
-	bindings   map[uint16]vrfbgp.Binding // the binding each bd_id last got
-	disabled   []uint16                  // each DisableBD's bd_id, in order
-	enableCnt  int                       // ApplyBD calls that (re-)enabled, so the FDB is replayed
-	applyCnt   int                       // every ApplyBD call
-	disableCnt int                       // total DisableBD calls
+	enabled    map[uint16]bool            // bd_ids currently enabled
+	bindings   map[uint16]vrfbgp.Binding  // the binding each bd_id last got
+	disabled   []uint16                   // each DisableBD's bd_id, in order
+	enableCnt  int                        // ApplyBD calls that (re-)enabled, so the FDB is replayed
+	applyCnt   int                        // every ApplyBD call
+	disableCnt int                        // total DisableBD calls
 	refuse     func(vrfbgp.Binding) error // when set, a binding it refuses fails ApplyBD and changes nothing
 }
 
@@ -1221,10 +1221,10 @@ func TestVrfBgpBind_FacetWithoutEvpnFamilySkipsEnable(t *testing.T) {
 	}
 }
 
-// V7 regression: MaxPrefixes is an L3VPN-axis cap; an update that only
-// changes --max-prefixes on an EVPN binding must NOT re-drive EnableBD (and
-// therefore replayFDB), so a benign cap tweak does not trigger an O(N MACs)
-// RT2 origination storm.
+// V7 regression: an update that only changes --max-prefixes on an EVPN
+// binding reaches the exporter, which applies the new RT2 cap in place, but
+// must NOT re-enable the bridge domain (and therefore replayFDB), so a cap
+// tweak does not trigger an O(N MACs) RT2 origination storm.
 func TestUpdateBinding_MaxPrefixesAloneSkipsEVPNReFire(t *testing.T) {
 	hook := &fakeEvpnBridge{}
 	mgr := newEvpnTestMgr(t, map[string]vrf.Bridge{
@@ -1254,7 +1254,10 @@ func TestUpdateBinding_MaxPrefixesAloneSkipsEVPNReFire(t *testing.T) {
 		t.Fatalf("UpdateBinding: %v", err)
 	}
 	if hook.enableCnt != priorEnable {
-		t.Errorf("update changing only MaxPrefixes must NOT re-fire EnableBD; enableCnt %d -> %d", priorEnable, hook.enableCnt)
+		t.Errorf("update changing only MaxPrefixes must NOT re-enable the BD; enableCnt %d -> %d", priorEnable, hook.enableCnt)
+	}
+	if got := hook.bindings[100].MaxPrefixes; got != 5000 {
+		t.Errorf("the exporter holds max_prefixes %d, want the updated 5000", got)
 	}
 }
 

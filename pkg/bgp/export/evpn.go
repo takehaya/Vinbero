@@ -198,17 +198,17 @@ func (e *EVPNExporter) disableESLocked(esi [bpf.ESILen]byte) {
 // current state st, so EnableBD can skip a needless disable + SID re-mint + RT3
 // re-advertise. It compares only the fields that shape what this exporter
 // originates: the RD and export RTs scoped to FamilyEVPN (RT2/RT3 keys +
-// attributes), the default locator (SID minting + RemoteSrc), the bridge ifindex
-// (the End.DT2 L2 aux), and the RT2 MaxPrefixes cap. Per-family scoping keeps a
-// vpnv4-only RT mutation from flapping RT3 + replayFDB. Receive-only fields
-// (import RTs, redistribute) do not affect origination, so changing them alone
-// is a no-op here.
+// attributes), the default locator (SID minting + RemoteSrc) and the bridge
+// ifindex (the End.DT2 L2 aux). Per-family scoping keeps a vpnv4-only RT
+// mutation from flapping RT3 + replayFDB. Receive-only fields (import RTs,
+// redistribute) do not affect origination, so changing them alone is a no-op
+// here. The RT2 MaxPrefixes cap is not compared: refreshBDLocked applies a
+// new one to the enabled bridge domain without touching its SIDs or RT3.
 func bdAdvertiseUnchanged(st *bdState, b vrfbgp.Binding, bridgeIfindex uint32) bool {
 	return st.bridgeIfindex == bridgeIfindex &&
 		st.binding.RD == b.RD &&
 		st.binding.VRFID == b.VRFID && // the SIDs name the VRF object
 		st.binding.DefaultLocator == b.DefaultLocator &&
-		st.binding.MaxPrefixes == b.MaxPrefixes &&
 		sameStringSet(st.binding.ExportRTsForFamily(bgp.FamilyEVPN), b.ExportRTsForFamily(bgp.FamilyEVPN))
 }
 
@@ -281,7 +281,7 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	// re-bind would withdraw and re-originate RT3 + every RT2 and rewrite
 	// sid_function_map each time.
 	if st, ok := e.bds[bdID]; ok && bdAdvertiseUnchanged(st, b, bridgeIfindex) {
-		e.refreshBDLocked(bdID, st)
+		e.refreshBDLocked(bdID, st, b)
 		return false, nil
 	}
 	// Replace any existing enablement so a re-enable updates cleanly.
@@ -344,12 +344,19 @@ func (e *EVPNExporter) pushRT3Locked(bdID uint16, st *bdState) {
 	st.rt3Advertised = true
 }
 
-// refreshBDLocked brings an enabled bridge domain whose binding did not
-// change what it advertises up to date: it pushes the RT3 again if its push
-// failed, withdraws the RT2 of a MAC that left the bridge whose withdraw
-// failed, and pushes the RT2 of every MAC the bridge holds that is not
-// advertised yet. The caller holds e.mu.
-func (e *EVPNExporter) refreshBDLocked(bdID uint16, st *bdState) {
+// refreshBDLocked brings an enabled bridge domain whose binding b did not
+// change what it advertises up to date: it takes b's RT2 cap (max_prefixes),
+// pushes the RT3 again if its push failed, withdraws the RT2 of a MAC that
+// left the bridge whose withdraw failed, withdraws the RT2s over a lowered
+// cap, and pushes the RT2 of every MAC the bridge holds that is not
+// advertised yet while the cap leaves room. The caller holds e.mu.
+func (e *EVPNExporter) refreshBDLocked(bdID uint16, st *bdState, b vrfbgp.Binding) {
+	if st.binding.MaxPrefixes != b.MaxPrefixes {
+		e.logger.Info("bridge domain MAC limit changed",
+			zap.Uint16("bd_id", bdID), zap.Uint32("old_max", st.binding.MaxPrefixes), zap.Uint32("max", b.MaxPrefixes))
+		st.atLimit = false
+	}
+	st.binding = b
 	if !st.rt3Advertised {
 		e.pushRT3Locked(bdID, st)
 	}
@@ -441,16 +448,32 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 		// the withdraw so we do not touch another owner's same-NLRI path.
 		return
 	}
-	_ = e.withdrawMACLocked(bdID, st, key)
+	capped := st.atLimit
+	if err := e.withdrawMACLocked(bdID, st, key); err != nil || !capped {
+		return
+	}
+	// The withdraw freed a place under the cap: the MACs it held back take
+	// it, in MAC order.
+	e.reconcileMACsLocked(bdID, st)
 }
 
 // reconcileMACsLocked makes the RT2s of st match the MACs the bridge holds:
 // it withdraws the RT2 of a MAC that left the bridge (whose withdraw failed
-// before), then pushes, in MAC order, the RT2 of every MAC not advertised
-// yet. The caller holds e.mu.
+// before), then those over the cap (one lowered since), the last in MAC
+// order first, then pushes, in MAC order, the RT2 of every MAC not
+// advertised yet while the cap leaves room. The caller holds e.mu.
 func (e *EVPNExporter) reconcileMACsLocked(bdID uint16, st *bdState) {
 	for _, key := range slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys) {
 		if _, held := st.local[key]; !held {
+			_ = e.withdrawMACLocked(bdID, st, key)
+		}
+	}
+	if limit := st.binding.MaxPrefixes; limit > 0 && uint32(len(st.advertised)) > limit {
+		keys := slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys)
+		for _, key := range slices.Backward(keys) {
+			if uint32(len(st.advertised)) <= limit {
+				break
+			}
 			_ = e.withdrawMACLocked(bdID, st, key)
 		}
 	}
