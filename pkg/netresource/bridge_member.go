@@ -77,6 +77,45 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 	return nil
 }
 
+// bridgeLink returns the bridge device of the name, or nil when there is
+// none: no link has the name, or one that is no bridge took it after the
+// bridge was deleted (DeleteBridge leaves that one alone too).
+func bridgeLink(name string) (netlink.Link, error) {
+	l, err := netlink.LinkByName(name)
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("bridge %s lookup: %w", name, err)
+	}
+	if _, ok := l.(*netlink.Bridge); !ok {
+		return nil, nil
+	}
+	return l, nil
+}
+
+// releasePort takes member out of br, if it is there and a port of br.
+func (m *ResourceManager) releasePort(br netlink.Link, member string) error {
+	lookup := netlink.LinkByName
+	if m.memberByName != nil {
+		lookup = m.memberByName
+	}
+	port, err := lookup(member)
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("member %s lookup: %w", member, err)
+	}
+	if port.Attrs().MasterIndex != br.Attrs().Index {
+		return nil
+	}
+	if err := netlink.LinkSetNoMaster(port); err != nil && !errors.Is(err, unix.ENODEV) {
+		return fmt.Errorf("release %s from %s: %w", member, br.Attrs().Name, err)
+	}
+	return nil
+}
+
 // RemoveBridgeMember releases a port from a managed bridge and drops it from
 // the bridge's members, whether it was declared at attach time or added at
 // runtime. A port that is gone, or no longer enslaved to this bridge, only
@@ -89,30 +128,17 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 // managed any more while its VRF still names it.
 func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
 	_, managed := m.GetBridgeByName(bridge)
-	br, err := netlink.LinkByName(bridge)
-	switch {
-	case errors.As(err, &netlink.LinkNotFoundError{}):
-		br = nil
-	case err != nil:
-		return fmt.Errorf("bridge %s lookup: %w", bridge, err)
-	case !managed:
-		return fmt.Errorf("bridge %s is not managed", bridge)
+	br, err := bridgeLink(bridge)
+	if err != nil {
+		return err
 	}
-	lookup := netlink.LinkByName
-	if m.memberByName != nil {
-		lookup = m.memberByName
-	}
-	port, err := lookup(member)
-	switch {
-	case err == nil:
-		if br != nil && port.Attrs().MasterIndex == br.Attrs().Index {
-			if err := netlink.LinkSetNoMaster(port); err != nil && !errors.Is(err, unix.ENODEV) {
-				return fmt.Errorf("release %s from %s: %w", member, bridge, err)
-			}
+	if br != nil {
+		if !managed {
+			return fmt.Errorf("bridge %s is not managed", bridge)
 		}
-	case errors.As(err, &netlink.LinkNotFoundError{}):
-	default:
-		return fmt.Errorf("member %s lookup: %w", member, err)
+		if err := m.releasePort(br, member); err != nil {
+			return err
+		}
 	}
 	isMember := func(n string) bool { return n == member }
 	m.mu.Lock()
@@ -141,12 +167,9 @@ func (m *ResourceManager) EnslavedRuntimeMembers(bridge string) ([]string, error
 	if !ok || len(mb.RuntimeMembers) == 0 {
 		return nil, nil
 	}
-	br, err := netlink.LinkByName(bridge)
-	if errors.As(err, &netlink.LinkNotFoundError{}) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("bridge %s lookup: %w", bridge, err)
+	br, err := bridgeLink(bridge)
+	if err != nil || br == nil {
+		return nil, err
 	}
 	var out []string
 	for _, member := range mb.RuntimeMembers {

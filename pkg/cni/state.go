@@ -74,12 +74,26 @@ func checkKey(containerID, ifName string) error {
 	return nil
 }
 
+// checkNames refuses a record of another attachment under this one's name
+// (copied by hand), or with a host veth that is not this one's: undoing it
+// would take that attachment's veth and lease, or miss the veth that is
+// there. Every plugin version derived the name of the veth (vethNames).
+func (a Attachment) checkNames(containerID, ifName string) error {
+	if a.ContainerID != containerID || a.IfName != ifName {
+		return fmt.Errorf("records container %s interface %s", a.ContainerID, a.IfName)
+	}
+	if host, _ := vethNames(containerID, ifName); a.HostVeth != host {
+		return fmt.Errorf("records host veth %q, not %s", a.HostVeth, host)
+	}
+	return nil
+}
+
 // errCorruptRecord is the error of a record file that does not decode: an
 // empty or partial file a crash left behind.
 var errCorruptRecord = errors.New("attachment record does not decode")
 
 // Get returns the record, or ok=false when there is none. A file that does
-// not decode, or records another attachment, is an error that wraps
+// not decode, or records another attachment (checkNames), is an error that wraps
 // errCorruptRecord.
 func (s *Store) Get(containerID, ifName string) (Attachment, bool, error) {
 	if err := checkKey(containerID, ifName); err != nil {
@@ -96,11 +110,8 @@ func (s *Store) Get(containerID, ifName string) (Attachment, bool, error) {
 	if err := json.Unmarshal(data, &a); err != nil {
 		return Attachment{}, false, fmt.Errorf("%w: %s: %v", errCorruptRecord, s.path(containerID, ifName), err)
 	}
-	// A record of another attachment under this name (copied by hand) would
-	// undo that attachment's veth and lease: read it as one that does not
-	// decode.
-	if a.ContainerID != containerID || a.IfName != ifName {
-		return Attachment{}, false, fmt.Errorf("%w: %s records container %s interface %s", errCorruptRecord, s.path(containerID, ifName), a.ContainerID, a.IfName)
+	if err := a.checkNames(containerID, ifName); err != nil {
+		return Attachment{}, false, fmt.Errorf("%w: %s %w", errCorruptRecord, s.path(containerID, ifName), err)
 	}
 	return a, true, nil
 }
