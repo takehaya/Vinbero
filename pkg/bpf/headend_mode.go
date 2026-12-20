@@ -97,9 +97,11 @@ func MaxHeadendSegments(mode uint32) int {
 }
 
 // IsSRv6NodeAddr reports whether a can be a segment or the source of an
-// outer header: a unicast IPv6 address. ::ffff:a.b.c.d, ::, a multicast
-// address and one with a zone (which the 16 stored bytes lose) parse as
-// IPv6 but name no SRv6 node.
+// outer header: a unicast IPv6 address another node can be reached at.
+// ::ffff:a.b.c.d, ::, ::1, multicast and link-local addresses, and one with
+// a zone (which the 16 stored bytes lose) parse as IPv6 but name no SRv6
+// node.
 func IsSRv6NodeAddr(a netip.Addr) bool {
-	return a.Is6() && !a.Is4In6() && a.Zone() == "" && !a.IsUnspecified() && !a.IsMulticast()
+	return a.Is6() && !a.Is4In6() && a.Zone() == "" && !a.IsUnspecified() &&
+		!a.IsMulticast() && !a.IsLoopback() && !a.IsLinkLocalUnicast()
 }

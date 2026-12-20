@@ -30,7 +30,7 @@ func parseSRv6Addr(field, s string) ([bpf.IPv6AddrLen]uint8, error) {
 	}
 	a, err := netip.ParseAddr(s)
 	if err != nil || (!bpf.IsSRv6NodeAddr(a) && a != netip.IPv6Unspecified()) {
-		return out, fmt.Errorf("%s %q is not an IPv6 unicast address", field, s)
+		return out, fmt.Errorf("%s %q is not an IPv6 address of an SRv6 node", field, s)
 	}
 	return a.As16(), nil
 }
