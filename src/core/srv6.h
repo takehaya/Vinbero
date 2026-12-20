@@ -99,15 +99,6 @@ struct ipv6_sr_hdr {
     struct in6_addr segments[0]; // Segment list (variable length)
 } __attribute__((packed));
 
-// Whether an SRH (a Routing header of type 4) directly follows ip6h, which
-// must be bounds-checked for a struct ipv6hdr.
-static __always_inline int ipv6_srh_follows(const struct ipv6hdr *ip6h, const void *data_end)
-{
-    const struct ipv6_sr_hdr *srh = (const struct ipv6_sr_hdr *)(ip6h + 1);
-    return ip6h->nexthdr == IPPROTO_ROUTING && (const void *)(srh + 1) <= data_end &&
-           srh->type == IPV6_SRCRT_TYPE_4;
-}
-
 // Whether Segment List[idx] lies inside the SRH: idx is at most Last Entry,
 // and the segment list that Last Entry declares fits in Hdr Ext Len (8-octet
 // units, 16 bytes per segment). Without this, bytes of the payload behind a
