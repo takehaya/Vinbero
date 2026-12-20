@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -46,12 +47,15 @@ func TestMainRouteChange(t *testing.T) {
 		"another table":           {route(unix.RTM_NEWROUTE, unix.RTPROT_KERNEL, func(r *netlink.Route) { r.Table = 100 }), ""},
 		"IPv4":                    {route(unix.RTM_NEWROUTE, unix.RTPROT_KERNEL, func(r *netlink.Route) { r.Family = unix.AF_INET }), ""},
 	} {
-		c := mainRouteChange(tc.u)
-		if got := slices.Equal(c.Gone, []netip.Prefix{p}); got != (tc.want == gone) {
-			t.Errorf("%s: gone = %v, want %v", name, c.Gone, tc.want == gone)
+		var want MainRouteChanges
+		switch tc.want {
+		case gone:
+			want.Gone = []netip.Prefix{p}
+		case connected:
+			want.Connected = []netip.Prefix{p}
 		}
-		if got := slices.Equal(c.Connected, []netip.Prefix{p}); got != (tc.want == connected) {
-			t.Errorf("%s: connected = %v, want %v", name, c.Connected, tc.want == connected)
+		if got := mainRouteChange(tc.u); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: change = %+v, want %+v", name, got, want)
 		}
 	}
 }

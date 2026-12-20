@@ -24,31 +24,15 @@ func (a *Applier) WatchKernelRoutes(ctx context.Context) (stop func(), err error
 // kernelRoutesChanged writes the routes that c says are gone, and those that c
 // may have made possible or have hidden the loss of (unicastAffected). Of the
 // latter it leaves alone what the kernel still holds, so a change that is
-// reported again, as after a lost subscription, causes no write. It returns an
-// error when the kernel's routes could not be listed; the routes known to be
-// wrong are written all the same.
+// reported again, as after a lost subscription, causes no write. When the
+// kernel's routes cannot be listed it returns the error, and writes only what
+// is known to be wrong in a network c connected: the rest of the pending
+// prefixes have their own retries. One log line tells the outcome, since one
+// interface can carry many prefixes.
 func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
-	for _, p := range c.Gone {
-		a.kernelRouteGone(p)
-	}
-	prefixes := a.unicastAffected(c)
-	if len(prefixes) == 0 {
-		return nil
-	}
-	routes, err := a.fib.List()
-	var held map[kernelRoute]struct{}
-	if err == nil {
-		held = make(map[kernelRoute]struct{}, len(routes))
-		for _, r := range routes {
-			for _, nh := range r.NextHops {
-				held[kernelRoute{r.Prefix, nh.Gw}] = struct{}{}
-			}
-		}
-	}
 	written, failed := 0, 0
 	var example error
-	for _, p := range prefixes {
-		wrote, err := a.restoreUnicast(p, held)
+	count := func(p netip.Prefix, wrote bool, err error) {
 		if err != nil {
 			failed++
 			example = fmt.Errorf("%s: %w", p, err)
@@ -56,11 +40,45 @@ func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 			written++
 		}
 	}
-	if written+failed > 0 {
-		a.logger.Info("wrote unicast routes again after a change of the kernel's routes",
-			zap.Int("written", written), zap.Int("failed", failed), zap.NamedError("last_error", example))
+	for _, p := range c.Gone {
+		wrote, err := a.kernelRouteGone(p)
+		count(p, wrote, err)
 	}
-	return err
+	var listErr error
+	if prefixes := a.unicastAffected(c); len(prefixes) > 0 {
+		var held map[kernelRoute]struct{}
+		held, listErr = a.heldUnicast()
+		if listErr != nil && len(c.Connected) == 0 {
+			prefixes = nil
+		}
+		for _, p := range prefixes {
+			wrote, err := a.restoreUnicast(p, held)
+			count(p, wrote, err)
+		}
+	}
+	const msg = "wrote unicast routes again after a change of the kernel's routes"
+	switch {
+	case failed > 0:
+		a.logger.Warn(msg, zap.Int("written", written), zap.Int("failed", failed), zap.NamedError("last_error", example))
+	case written > 0:
+		a.logger.Info(msg, zap.Int("written", written))
+	}
+	return listErr
+}
+
+// heldUnicast are the routes the kernel holds, by each next hop.
+func (a *Applier) heldUnicast() (map[kernelRoute]struct{}, error) {
+	routes, err := a.fib.List()
+	if err != nil {
+		return nil, err
+	}
+	held := make(map[kernelRoute]struct{}, len(routes))
+	for _, r := range routes {
+		for _, nh := range r.NextHops {
+			held[kernelRoute{r.Prefix, nh.Gw}] = struct{}{}
+		}
+	}
+	return held, nil
 }
 
 // kernelRoute is a route as restoreUnicast looks for it in the kernel.
@@ -122,9 +140,10 @@ func (a *Applier) restoreUnicast(p netip.Prefix, held map[kernelRoute]struct{}) 
 
 // moveToPreferredLocked moves p's route to a path p prefers to the one over nh,
 // which the route uses, and reports whether it did. A next hop the kernel
-// refuses as unreachable leaves the route as it is, so it is not written again.
-// Callers hold a.unicast.mu.
+// refuses leaves the route as it is, so it is not written again. Callers hold
+// a.unicast.mu.
 func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, error) {
+	var refused []error
 	for _, hop := range a.unicast.nextHops(p) {
 		if hop == nh {
 			break
@@ -132,9 +151,10 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 		err := a.fib.Add(unicastRoute(p, hop))
 		switch {
 		case err == nil:
-			a.unicast.installed[p] = hop
+			a.unicastInstalledLocked(p, hop, refused)
 			return true, nil
-		case errors.Is(err, unix.EHOSTUNREACH), errors.Is(err, unix.ENETUNREACH), errors.Is(err, unix.ENETDOWN):
+		case gatewayRefused(err):
+			refused = append(refused, fmt.Errorf("next hop %s: %w", hop, err))
 		default: // what the kernel holds is not known any more
 			err = a.writeUnicastLocked(p)
 			return err == nil, err
@@ -143,22 +163,26 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 	return false, nil
 }
 
+// gatewayRefused reports whether err is the kernel's answer to a gateway it
+// does not take, which leaves its routes as they were: one that is not
+// reachable, or is an address of this node (EINVAL).
+func gatewayRefused(err error) bool {
+	return slices.ContainsFunc([]error{unix.EHOSTUNREACH, unix.ENETUNREACH, unix.ENETDOWN, unix.EINVAL},
+		func(target error) bool { return errors.Is(err, target) })
+}
+
 // kernelRouteGone writes p's route again after the kernel reported it removed,
-// over another path's next hop if the first is not reachable any more. After a
-// removal this applier made, p has no path. When p was installed again since,
-// the same route is written once more.
-func (a *Applier) kernelRouteGone(p netip.Prefix) {
+// over another path's next hop if the first is not reachable any more, and
+// reports whether it did. After a removal this applier made, p has no path.
+// When p was installed again since, the same route is written once more.
+func (a *Applier) kernelRouteGone(p netip.Prefix) (bool, error) {
 	u := a.unicast
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if len(u.paths[p]) == 0 {
-		return
+		return false, nil
 	}
 	delete(u.installed, p)
-	prefix := zap.String("prefix", p.String())
-	if err := a.writeUnicastLocked(p); err != nil {
-		a.logger.Warn("the kernel dropped a unicast route, and it cannot be installed again yet", prefix, zap.Error(err))
-		return
-	}
-	a.logger.Info("unicast route the kernel dropped installed again", prefix, zap.Stringer("nexthop", u.installed[p]))
+	err := a.writeUnicastLocked(p)
+	return err == nil, err
 }

@@ -140,25 +140,29 @@ func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
 // prefix without one for longer than the failure lasts. Callers hold
 // a.unicast.mu.
 func (a *Applier) installUnicastLocked(p netip.Prefix) error {
-	u := a.unicast
-	prefix := zap.String("prefix", p.String())
-	hops := u.nextHops(p)
 	var refused []error
-	for _, nh := range hops {
+	for _, nh := range a.unicast.nextHops(p) {
 		if err := a.fib.Add(unicastRoute(p, nh)); err != nil {
 			refused = append(refused, fmt.Errorf("next hop %s: %w", nh, err))
 			continue
 		}
-		if len(refused) > 0 {
-			a.logger.Warn("unicast route installed over a less preferred path",
-				prefix, zap.Stringer("nexthop", nh), zap.Error(errors.Join(refused...)))
-		}
-		delete(u.pending, p)
-		u.installed[p] = nh
+		a.unicastInstalledLocked(p, nh, refused)
 		return nil
 	}
 	a.unicastPendingLocked(p)
 	return errors.Join(refused...)
+}
+
+// unicastInstalledLocked records that the kernel took p's route over nh, after
+// it refused the next hops p prefers with the errors refused. Callers hold
+// a.unicast.mu.
+func (a *Applier) unicastInstalledLocked(p netip.Prefix, nh netip.Addr, refused []error) {
+	if len(refused) > 0 {
+		a.logger.Warn("unicast route installed over a less preferred path", zap.String("prefix", p.String()),
+			zap.Stringer("nexthop", nh), zap.Error(errors.Join(refused...)))
+	}
+	delete(a.unicast.pending, p)
+	a.unicast.installed[p] = nh
 }
 
 // unicastRoute is the kernel route for p over nextHop, or a connected route

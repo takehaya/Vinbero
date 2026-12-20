@@ -2,6 +2,7 @@ package apply
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"runtime"
@@ -11,6 +12,8 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/fib"
@@ -24,12 +27,18 @@ func TestUnicastKernelRouteGone(t *testing.T) {
 	kf := newRefusingFib()
 	a := newUnicastApplier(t, kf, false, zap.NewNop())
 	requests := countRetryRequests(a)
+	gone := func(p netip.Prefix) {
+		t.Helper()
+		if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Gone: []netip.Prefix{p}}); err != nil {
+			t.Fatalf("kernelRoutesChanged = %v", err)
+		}
+	}
 	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
 	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
 
 	kf.refuse[hopA] = true
 	kf.removeOutside(sharedPrefix)
-	a.kernelRouteGone(sharedPrefix)
+	gone(sharedPrefix)
 	wantGateway(t, kf, hopB)
 	if n := requests.Load(); n != 0 {
 		t.Errorf("unicast retry requests = %d, want none: the other path went in", n)
@@ -37,7 +46,7 @@ func TestUnicastKernelRouteGone(t *testing.T) {
 
 	kf.refuse[hopB] = true
 	kf.removeOutside(sharedPrefix)
-	a.kernelRouteGone(sharedPrefix)
+	gone(sharedPrefix)
 	if pending, installed := unicastState(a, sharedPrefix); !pending || installed || requests.Load() != 1 {
 		t.Errorf("pending %v, installed %v, requests %d; want pending and one request", pending, installed, requests.Load())
 	}
@@ -45,14 +54,14 @@ func TestUnicastKernelRouteGone(t *testing.T) {
 	// A prefix that is not installed by this run, but whose earlier route is
 	// gone now, is written at once too.
 	clear(kf.refuse)
-	a.kernelRouteGone(sharedPrefix)
+	gone(sharedPrefix)
 	wantGateway(t, kf, hopA)
 
 	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
 	a.Apply(unicastWithdrawFrom(fromB, sharedPrefix))
 	before := kf.writes
-	a.kernelRouteGone(sharedPrefix)
-	a.kernelRouteGone(netip.MustParsePrefix("2001:db8:77::/64"))
+	gone(sharedPrefix)
+	gone(netip.MustParsePrefix("2001:db8:77::/64"))
 	if kf.writes != before || kf.has(sharedPrefix) {
 		t.Errorf("%d writes for routes that are not installed, want none", kf.writes-before)
 	}
@@ -152,8 +161,9 @@ type failingList struct{ *refusingFib }
 
 func (failingList) List() ([]fib.Route, error) { return nil, netlink.ErrDumpInterrupted }
 
-// Without a listing, the prefixes known to be wrong are written, the others are
-// left alone, and the error asks for another call.
+// Without a listing, only a pending prefix with a next hop in a connected
+// network is written; the error asks for another call, and that one, which
+// connects nothing, leaves the pending prefixes to their own retries.
 func TestUnicastKernelChangesWithoutListing(t *testing.T) {
 	kf := newRefusingFib()
 	a := newUnicastApplier(t, failingList{kf}, false, zap.NewNop())
@@ -161,13 +171,54 @@ func TestUnicastKernelChangesWithoutListing(t *testing.T) {
 	kf.refuse[hopA] = true
 	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
 	clear(kf.refuse)
-	before := kf.writes
-	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Missed: true}); !errors.Is(err, netlink.ErrDumpInterrupted) {
-		t.Errorf("kernelRoutesChanged = %v, want the listing's error", err)
+	for _, tc := range []struct {
+		c      netlinkwatch.MainRouteChanges
+		writes int
+	}{
+		{netlinkwatch.MainRouteChanges{Missed: true}, 0},
+		{netlinkwatch.MainRouteChanges{Connected: []netip.Prefix{netip.MustParsePrefix("fd00:1::/64")}}, 1},
+	} {
+		before := kf.writes
+		if err := a.kernelRoutesChanged(tc.c); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			t.Errorf("kernelRoutesChanged = %v, want the listing's error", err)
+		}
+		if n := kf.writes - before; n != tc.writes {
+			t.Errorf("writes after %+v = %d, want %d", tc.c, n, tc.writes)
+		}
 	}
 	wantGateway(t, kf, hopA)
-	if n := kf.writes - before; n != 1 {
-		t.Errorf("writes = %d, want the pending prefix only", n)
+}
+
+// One interface can carry many prefixes: its loss is one log line.
+func TestUnicastKernelChangesLogOnce(t *testing.T) {
+	core, logs := observer.New(zapcore.InfoLevel)
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.New(core))
+	prefixes := []netip.Prefix{sharedPrefix, netip.MustParsePrefix("2001:db8:a::/64"), netip.MustParsePrefix("2001:db8:b::/64")}
+	for _, p := range prefixes {
+		a.Apply(unicastFrom(fromA, p, hopA))
+		kf.removeOutside(p)
+	}
+	kf.refuse[hopA] = true
+	logs.TakeAll()
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Gone: prefixes}); err != nil {
+		t.Fatalf("kernelRoutesChanged = %v", err)
+	}
+	lines := logs.TakeAll()
+	if len(lines) != 1 || lines[0].Level != zapcore.WarnLevel || lines[0].ContextMap()["failed"] != int64(len(prefixes)) {
+		t.Errorf("log lines = %+v, want one warning with %d failures", lines, len(prefixes))
+	}
+}
+
+// Refusals that leave the kernel's routes as they were, as fib wraps them.
+func TestGatewayRefused(t *testing.T) {
+	for err, want := range map[error]bool{
+		unix.EHOSTUNREACH: true, unix.ENETUNREACH: true, unix.ENETDOWN: true, unix.EINVAL: true,
+		unix.ENOBUFS: false, errAddFailed: false,
+	} {
+		if got := gatewayRefused(fmt.Errorf("fib: add route: %w", err)); got != want {
+			t.Errorf("gatewayRefused(%v) = %v, want %v", err, got, want)
+		}
 	}
 }
 
