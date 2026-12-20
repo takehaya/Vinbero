@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"sync"
 
+	"connectrpc.com/connect"
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
@@ -204,6 +206,20 @@ func NewPluginServerFromConfig(cfg *config.Config, mapOps *bpf.MapOperations, lo
 	return NewPluginServer(mapOps, cfg.BpfConstants(), roEnforce, logger)
 }
 
+// requestMaxBytes bounds one request message, before and after decompression.
+// connect reads a message into memory before it calls the handler, so without
+// a limit a small compressed request could exhaust the daemon's memory. It
+// leaves room for a batch of tens of thousands of entries.
+const requestMaxBytes = 16 << 20
+
+// pluginRequestMaxBytes is the limit for PluginService, whose requests carry a
+// BPF object or a WASM module: the largest module the config admits, and at
+// least 48 MiB, plus room for the rest of the request.
+func pluginRequestMaxBytes(cfg *config.Config) int {
+	program := max(48<<20, cfg.Setting.CplanePlugins.Limits.MaxModuleBytes)
+	return min(program, math.MaxInt-requestMaxBytes) + requestMaxBytes
+}
+
 // Setup registers all service handlers
 func (s *Server) Setup() {
 	// Plugin service is constructed first so SidFunctionServer can resolve
@@ -215,6 +231,9 @@ func (s *Server) Setup() {
 	// Installed before the handler is mounted so the RPCs never see a
 	// half-built server.
 	pluginServer.SetCplaneManager(s.cplaneMgr)
+
+	// Every handler takes a limit; PluginService has its own below.
+	limit := connect.WithReadMaxBytes(requestMaxBytes)
 
 	// VrfBgp service (VRF <-> BGP route-target bindings).
 	// One mutation mutex shared by VrfBgpService and VrfService: their
@@ -241,7 +260,7 @@ func (s *Server) Setup() {
 		s.vrfBgpMgr.SetImportFilterHook(vpnImportFilterHook(requestReplay, s.logger))
 	}
 	vrfBgpServer.SetCplaneManager(s.cplaneMgr)
-	vrfBgpPath, vrfBgpHandler := vinberov1connect.NewVrfBgpServiceHandler(vrfBgpServer)
+	vrfBgpPath, vrfBgpHandler := vinberov1connect.NewVrfBgpServiceHandler(vrfBgpServer, limit)
 	s.mux.Handle(vrfBgpPath, vrfBgpHandler)
 	s.logger.Info("Registered VrfBgpService", zap.String("path", vrfBgpPath))
 
@@ -254,7 +273,7 @@ func (s *Server) Setup() {
 	if s.mapOps != nil {
 		bgpRouteServer.SetSidFunctionReader(s.mapOps, s.logger.Named("bgp_route"))
 	}
-	bgpRoutePath, bgpRouteHandler := vinberov1connect.NewBgpRouteServiceHandler(bgpRouteServer)
+	bgpRoutePath, bgpRouteHandler := vinberov1connect.NewBgpRouteServiceHandler(bgpRouteServer, limit)
 	s.mux.Handle(bgpRoutePath, bgpRouteHandler)
 	s.logger.Info("Registered BgpRouteService", zap.String("path", bgpRoutePath))
 
@@ -263,7 +282,7 @@ func (s *Server) Setup() {
 	// in which case the RPCs return FailedPrecondition. srPolicyAdv +
 	// next_hop let a local policy with advertise=true originate into SAFI 73.
 	srPolicyServer := NewSrPolicyServer(s.srPolicyCtrl, s.srPolicyAdv, s.cfg.BGP.Global.NextHop, s.cfg.BGP.Global.SrPolicyMaxPolicies)
-	srPolicyPath, srPolicyHandler := vinberov1connect.NewSrPolicyServiceHandler(srPolicyServer)
+	srPolicyPath, srPolicyHandler := vinberov1connect.NewSrPolicyServiceHandler(srPolicyServer, limit)
 	s.mux.Handle(srPolicyPath, srPolicyHandler)
 	s.logger.Info("Registered SrPolicyService", zap.String("path", srPolicyPath))
 
@@ -276,11 +295,11 @@ func (s *Server) Setup() {
 		mupServer.SetSidFunctionReader(s.mapOps, s.logger.Named("mup"))
 	}
 	proberServer := NewProberServer(s.proberSrc, s.proberIntervalMs, s.proberMultiplier)
-	proberPath, proberHandler := vinberov1connect.NewProberServiceHandler(proberServer)
+	proberPath, proberHandler := vinberov1connect.NewProberServiceHandler(proberServer, limit)
 	s.mux.Handle(proberPath, proberHandler)
 	s.logger.Info("Registered ProberService", zap.String("path", proberPath))
 
-	mupPath, mupHandler := vinberov1connect.NewMupServiceHandler(mupServer)
+	mupPath, mupHandler := vinberov1connect.NewMupServiceHandler(mupServer, limit)
 	s.mux.Handle(mupPath, mupHandler)
 	s.logger.Info("Registered MupService", zap.String("path", mupPath))
 
@@ -302,29 +321,29 @@ func (s *Server) Setup() {
 
 	addLocator, delLocator := s.sourceLocatorHooks(sidFunctionServer.AddLocatorAndClaim, sidFunctionServer.DeleteLocatorGuarded, requestReplay)
 	locatorServer := NewLocatorServer(s.locatorMgr, addLocator, delLocator)
-	path, handler := vinberov1connect.NewLocatorServiceHandler(locatorServer)
+	path, handler := vinberov1connect.NewLocatorServiceHandler(locatorServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered LocatorService", zap.String("path", path))
 
-	path, handler = vinberov1connect.NewSidFunctionServiceHandler(sidFunctionServer)
+	path, handler = vinberov1connect.NewSidFunctionServiceHandler(sidFunctionServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered SidFunctionService", zap.String("path", path))
 
 	// Headendv4 service
 	headendv4Server := NewHeadendv4Server(s.mapOps, s.vrfBgpMgr.VRF())
-	path, handler = vinberov1connect.NewHeadendv4ServiceHandler(headendv4Server)
+	path, handler = vinberov1connect.NewHeadendv4ServiceHandler(headendv4Server, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered Headendv4Service", zap.String("path", path))
 
 	// Headendv6 service
 	headendv6Server := NewHeadendv6Server(s.mapOps, s.vrfBgpMgr.VRF())
-	path, handler = vinberov1connect.NewHeadendv6ServiceHandler(headendv6Server)
+	path, handler = vinberov1connect.NewHeadendv6ServiceHandler(headendv6Server, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered Headendv6Service", zap.String("path", path))
 
 	// HeadendGroup service (read-only view of the ECMP path groups)
 	headendGroupServer := NewHeadendGroupServer(s.mapOps, s.vrfBgpMgr.VRF().NameOf)
-	path, handler = vinberov1connect.NewHeadendGroupServiceHandler(headendGroupServer)
+	path, handler = vinberov1connect.NewHeadendGroupServiceHandler(headendGroupServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered HeadendGroupService", zap.String("path", path))
 
@@ -341,13 +360,13 @@ func (s *Server) Setup() {
 		name, closed := s.vrfBgpMgr.VRF().ClosedVRFOfPort(links, ifindex)
 		return name, closed, nil
 	}, vrfMu)
-	path, handler = vinberov1connect.NewHeadendL2ServiceHandler(headendL2Server)
+	path, handler = vinberov1connect.NewHeadendL2ServiceHandler(headendL2Server, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered HeadendL2Service", zap.String("path", path))
 
 	// BdPeer service (for P2MP BUM flooding)
 	bdPeerServer := NewBdPeerServer(s.mapOps)
-	path, handler = vinberov1connect.NewBdPeerServiceHandler(bdPeerServer)
+	path, handler = vinberov1connect.NewBdPeerServiceHandler(bdPeerServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered BdPeerService", zap.String("path", path))
 
@@ -356,19 +375,19 @@ func (s *Server) Setup() {
 	if s.segments != nil {
 		esServer.SetSegments(s.segments)
 	}
-	path, handler = vinberov1connect.NewEthernetSegmentServiceHandler(esServer)
+	path, handler = vinberov1connect.NewEthernetSegmentServiceHandler(esServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered EthernetSegmentService", zap.String("path", path))
 
 	// FDB service (list, create/delete static entries)
 	fdbServer := NewFdbServer(s.mapOps)
-	path, handler = vinberov1connect.NewFdbServiceHandler(fdbServer)
+	path, handler = vinberov1connect.NewFdbServiceHandler(fdbServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered FdbService", zap.String("path", path))
 
 	// VlanTable service (VLAN cross-connect for End.DX2V)
 	vlanTableServer := NewVlanTableServer(s.mapOps)
-	path, handler = vinberov1connect.NewVlanTableServiceHandler(vlanTableServer)
+	path, handler = vinberov1connect.NewVlanTableServiceHandler(vlanTableServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered VlanTableService", zap.String("path", path))
 
@@ -399,26 +418,26 @@ func (s *Server) Setup() {
 	if s.vrfPolicyStore != nil {
 		vrfServer.SetPolicyStore(s.vrfPolicyStore)
 	}
-	path, handler = vinberov1connect.NewVrfServiceHandler(vrfServer)
+	path, handler = vinberov1connect.NewVrfServiceHandler(vrfServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered VrfService", zap.String("path", path))
 
 	// Device service (attach interfaces to the data plane at runtime)
-	path, handler = vinberov1connect.NewDeviceServiceHandler(NewDeviceServer(s.devices))
+	path, handler = vinberov1connect.NewDeviceServiceHandler(NewDeviceServer(s.devices), limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered DeviceService", zap.String("path", path))
 
 	// Plugin service (dynamic BPF plugin registration). pluginServer was
 	// created at the top of Setup() so SidFunctionServer could hold a
 	// reference for plugin_aux_json encoding.
-	path, handler = vinberov1connect.NewPluginServiceHandler(pluginServer)
+	path, handler = vinberov1connect.NewPluginServiceHandler(pluginServer, connect.WithReadMaxBytes(pluginRequestMaxBytes(s.cfg)))
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered PluginService", zap.String("path", path))
 
 	// Stats service (read-only, for observability). Depends on pluginServer
 	// for resolving per-slot stat labels to plugin program names.
 	statsServer := NewStatsServer(s.mapOps, pluginServer)
-	path, handler = vinberov1connect.NewStatsServiceHandler(statsServer)
+	path, handler = vinberov1connect.NewStatsServiceHandler(statsServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered StatsService", zap.String("path", path))
 

@@ -76,6 +76,8 @@ loopback 以外のアドレスを指定すると、vinberod は起動時に warn
 
 **移行**: 以前の既定は `0.0.0.0:8080` でした。`bind` を書かずに、別のホスト、別の network namespace、コンテナの公開 port から API を使っていた場合は、上のどちらかの設定が必要です。以前と同じ待受に戻すには `bind: "0.0.0.0:8080"` と書きます。`bind` を書いてある設定の動作は変わりません。
 
+1 つの要求の大きさは、展開後で 16 MiB までです。plugin を登録する `PluginService` だけは 64 MiB までで、`settings.cplane_plugins.limits.max_module_bytes` を 48 MiB より大きくすると、その値に 16 MiB を足した大きさまで受け付けます。超えた要求は `resource_exhausted` で失敗します。多数の entry を一度に送る client は、要求を分けてください。
+
 ### `internal.logger.*`
 
 | キー | 型 | デフォルト | 説明 |
