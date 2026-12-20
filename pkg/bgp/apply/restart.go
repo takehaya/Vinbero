@@ -380,6 +380,16 @@ func (a *Applier) triggerStillOursLocked(dk vpnDestKey) bool {
 	return ok && owner == bpf.OwnerBGPVPN(a.localASN, "")
 }
 
+// hasRetainedTriggerLocked reports whether the earlier run's trigger at dk is
+// still recorded. Callers hold vpnMu.
+func (a *Applier) hasRetainedTriggerLocked(dk vpnDestKey) bool {
+	if a.retained == nil {
+		return false
+	}
+	_, ok := a.retained.triggers[vpnDestKey{vrf: dk.vrf, family: dk.family, prefix: canonicalPrefix(dk.prefix)}]
+	return ok
+}
+
 // dropRetainedTriggerLocked records that the trigger at dk is gone or this
 // run's own, removed or written by this run, and reports whether it was a
 // trigger of the earlier run. When that was the last thing the sweep waited

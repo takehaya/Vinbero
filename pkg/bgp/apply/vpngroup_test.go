@@ -457,7 +457,9 @@ func TestVPNGroup_FreedTriggerAsksForTheWaitingWrite(t *testing.T) {
 	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	fh.createErr = nil
 
-	fh.delEcmpErr = errors.New("map busy")
+	// A group delete refused for another owner removes nothing: the trigger
+	// alone freed room.
+	fh.delEcmpErr = bpf.ErrEntryOwnerMismatch
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
 	if asked != 1 {
 		t.Fatalf("capacity retry asked for %d times after a trigger was removed, want 1", asked)

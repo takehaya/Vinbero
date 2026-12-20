@@ -508,6 +508,27 @@ func TestGracefulRestart_RemovingAnEarlierTriggerAsksForTheWaitingWrite(t *testi
 	}
 }
 
+// A removal of the earlier run's trigger that fails may have removed the
+// entry before it failed, so it asks for the pass for a write that waits for
+// room, as one of a trigger this run wrote does.
+func TestGracefulRestart_FailedRemovalOfAnEarlierTriggerAsksForTheWaitingWrite(t *testing.T) {
+	fh := earlierRun()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	asked := 0
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
+	a.Apply(vpnRoute("10.7.0.0/24", "fd00:2:2:a::"))
+	fh.putEcmpErr = nil
+	fh.failDelete = map[string]bool{"10.0.0.0/24": true}
+	withdraw := vpnRoute("10.0.0.0/24", "")
+	withdraw.IsWithdraw = true
+	a.Apply(withdraw)
+	if asked != 1 {
+		t.Errorf("capacity retry asked for %d times after the earlier trigger's removal failed, want 1", asked)
+	}
+}
+
 // A group of the earlier run that could not be removed stays recorded, and
 // the tracked pass removes it.
 func TestGracefulRestart_TrackedPassRetriesAGroupTheSweepLeft(t *testing.T) {
