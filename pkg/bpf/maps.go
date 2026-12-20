@@ -1436,15 +1436,17 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 		}
 	}
 	if err := m.writeSidInstall(plan, entry); err != nil {
-		// H15: the live entry decides, not the path. A failed put-back
-		// leaves the new entry, and its aux index, live.
-		if aux != nil && !m.auxReferencedAt(key, uint32(entry.AuxIndex)) {
-			_ = m.auxAlloc.FreeOwner(uint32(entry.AuxIndex), AuxOwnerBuiltin)
+		// H15: the live entry decides, not the path. The new entry may have
+		// been live for a moment, and a failed put-back leaves it live: the
+		// release keeps the index of whichever entry is there now.
+		if aux != nil {
+			m.releaseAuxLater(key, uint32(entry.AuxIndex), false)
 		}
+		m.releaseAuxLater(key, uint32(plan.superseded), false)
 		return err
 	}
 	if plan.superseded != entry.AuxIndex {
-		m.releaseAuxLater(key, uint32(plan.superseded))
+		m.releaseAuxLater(key, uint32(plan.superseded), false)
 	}
 	return nil
 }
@@ -1542,10 +1544,11 @@ func (m *MapOperations) createSidFunctionWithAuxIndex(triggerPrefix string, entr
 	if err := m.auxAlloc.WithOwnerLocked(uint32(entry.AuxIndex), expectedAuxOwner, func() error {
 		return m.writeSidInstall(plan, entry)
 	}); err != nil {
+		m.releaseAuxLater(key, uint32(plan.superseded), false) // as in createSidFunction
 		return err
 	}
 	if plan.superseded != entry.AuxIndex {
-		m.releaseAuxLater(key, uint32(plan.superseded))
+		m.releaseAuxLater(key, uint32(plan.superseded), false)
 	}
 	return nil
 }
@@ -1730,7 +1733,7 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	// RPC) owns that lifecycle, so SID delete just unbinds the reference.
 	// Builtin aux is released after AuxReleaseGrace.
 	if existed {
-		m.releaseAuxLater(key, uint32(auxIndex))
+		m.releaseAuxLater(key, uint32(auxIndex), false)
 	}
 	// Cleanup follows the successful main-map deletion even if removing its
 	// owner row fails. A retry can no longer recover the removed aux index.

@@ -33,9 +33,8 @@ func (f *fakeInPlaceSteps) newAux(entry *SidFunctionEntry, _ *SidAuxEntry) error
 }
 func (f *fakeInPlaceSteps) putGrant(uint32, uint32) error    { return f.step("grant") }
 func (f *fakeInPlaceSteps) putEntry(*SidFunctionEntry) error { return f.step("entry") }
-func (f *fakeInPlaceSteps) release(idx uint32) {
-	f.log = append(f.log, map[bool]string{true: "release-new", false: "release-old"}[idx == uint32(f.nextIdx)])
-}
+func (f *fakeInPlaceSteps) release(idx uint32)               { f.log = append(f.log, fmt.Sprint("release ", idx)) }
+func (f *fakeInPlaceSteps) discard(idx uint32)               { f.log = append(f.log, fmt.Sprint("discard ", idx)) }
 
 // Every row of the in-place change's failure table at the map layer: what
 // is written, in which order, and which index is released: the old one (5)
@@ -49,13 +48,13 @@ func TestChangeInPlaceFailureTable(t *testing.T) {
 		wantIdx uint32 // with no failure
 		wantLog []string
 	}{
-		{"decap SID, success", true, true, "", 9, []string{"aux", "grant", "entry", "release-old"}},
-		{"aux only, success", true, false, "", 9, []string{"aux", "entry", "release-old"}},
-		{"no aux any more", false, false, "", 0, []string{"entry", "release-old"}},
+		{"decap SID, success", true, true, "", 9, []string{"aux", "grant", "entry", "release 5"}},
+		{"aux only, success", true, false, "", 9, []string{"aux", "entry", "release 5"}},
+		{"no aux any more", false, false, "", 0, []string{"entry", "release 5"}},
 		{"aux allocation or write fails", true, true, "aux", 0, []string{"aux"}},
-		{"grant write fails", true, true, "grant", 0, []string{"aux", "grant", "release-new"}},
-		{"entry switch fails", true, true, "entry", 0, []string{"aux", "grant", "entry", "release-new"}},
-		{"entry switch fails, no grant", true, false, "entry", 0, []string{"aux", "entry", "release-new"}},
+		{"grant write fails", true, true, "grant", 0, []string{"aux", "grant", "discard 9"}},
+		{"entry switch fails", true, true, "entry", 0, []string{"aux", "grant", "entry", "discard 9"}},
+		{"entry switch fails, no grant", true, false, "entry", 0, []string{"aux", "entry", "discard 9"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeInPlaceSteps{fail: map[string]bool{tc.fail: true}, nextIdx: 9}

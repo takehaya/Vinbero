@@ -37,7 +37,7 @@ func releaseAllAux(t *testing.T, m *MapOperations) {
 	t.Helper()
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	if m.releaseQueuedAux(len(m.auxReleases)); len(m.auxReleases) != 0 {
+	if m.releaseQueuedAux(func(auxRelease) bool { return true }); len(m.auxReleases) != 0 {
 		t.Fatalf("%d aux indices not released", len(m.auxReleases))
 	}
 }

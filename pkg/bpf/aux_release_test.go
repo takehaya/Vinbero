@@ -176,3 +176,94 @@ func TestAuxRelease_MakesRoomWhenThePoolIsFull(t *testing.T) {
 		t.Fatalf("plugin aux after a removal: %v", err)
 	}
 }
+
+// Making room never takes the index of a SID changed in place within its
+// grace period: the create fails, as it did before anything was queued.
+func TestAuxRelease_MakingRoomLeavesAnInPlaceChangeAlone(t *testing.T) {
+	m, _ := releaseOps(t)
+	m.auxAlloc.maxIndex = 3 // indices 1 and 2
+	const prefix = "fd00:1:a16::1/128"
+	owner := OwnerPluginBundle("release")
+	entry := &SidFunctionEntry{Action: 33}
+	if err := m.CreateSidFunction(prefix, entry, NewSidAuxPluginRaw([]byte{1}), owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.UpdateSidFunctionInPlace(prefix, owner, 33, NewSidAuxPluginRaw([]byte{2}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AllocPluginAux(AuxOwnerPluginTag(MapTypeEndpoint, 33)); err == nil {
+		t.Fatal("an allocation took the index a packet of the old binding may still read")
+	}
+	if aux, err := m.GetSidAux(uint32(entry.AuxIndex)); err != nil || !SidAuxPluginRawEqual(aux, []byte{1}) {
+		t.Fatalf("aux of the old binding: %v, %v; want it unchanged", aux, err)
+	}
+}
+
+// A new index the entry was never switched to is free again at once, so the
+// next try does not run out of indices.
+func TestAuxRelease_FailedInPlaceChangeReturnsItsIndex(t *testing.T) {
+	m, _ := releaseOps(t)
+	m.auxAlloc.maxIndex = 3 // indices 1 and 2
+	key := mustKey(t, "fd00:1:a16::2/128")
+	idx, err := m.auxAlloc.AllocOwner(AuxOwnerBuiltin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapInPlaceSteps{m: m, key: key}.discard(idx)
+	if got := m.AuxIndexOwner(idx); got != "" || len(m.auxReleases) != 0 {
+		t.Fatalf("owner %q, %d waiting; want the index free", got, len(m.auxReleases))
+	}
+}
+
+// An upsert over an entry without an owner row writes its entry before the
+// owner row. When the owner row fails, a packet may already have copied the
+// new entry: its index gets the grace period too. When the put-back fails as
+// well the new entry stays, and the index of the old one is released.
+func TestAuxRelease_FailedUpsert(t *testing.T) {
+	const prefix = "fd00:1:a17::100/128"
+	for _, putBackFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("put-back fails=%v", putBackFails), func(t *testing.T) {
+			const capacity = 8
+			m := holdOps(t, 0, capacity)
+			now := time.Unix(1000, 0)
+			m.sidClock = func() time.Time { return now }
+			if err := m.CreateSidFunction(prefix, &SidFunctionEntry{Action: actionEndX},
+				NewSidAuxNexthop(nexthopBytes(t, "fe80::1")), OwnerRPC); err != nil {
+				t.Fatal(err)
+			}
+			oldIdx := uint32(auxIndexOf(t, m, prefix))
+			if err := m.sidFunctionOwners.Delete(mustKey(t, prefix)); err != nil {
+				t.Fatal(err)
+			}
+			for i := 1; i <= capacity; i++ { // no room for the owner row
+				if err := m.sidFunctionOwners.Put(mustKey(t, fmt.Sprintf("fd00:1:a17::%x/128", i)), OwnerBuiltin); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.sidPutFault = func(e *SidFunctionEntry) error {
+				if putBackFails && uint32(e.AuxIndex) == oldIdx {
+					return errors.New("injected")
+				}
+				return nil
+			}
+			entry := &SidFunctionEntry{Action: actionEndX}
+			if err := m.CreateSidFunction(prefix, entry, NewSidAuxNexthop(nexthopBytes(t, "fe80::2")), OwnerRPC); err == nil {
+				t.Fatal("the upsert succeeded without an owner row")
+			}
+			newIdx := uint32(entry.AuxIndex)
+			live, gone := oldIdx, newIdx
+			if putBackFails {
+				live, gone = newIdx, oldIdx
+			}
+			if m.ReleaseDueAux(); m.AuxIndexOwner(gone) != AuxOwnerBuiltin {
+				t.Errorf("index %d was released within the grace period", gone)
+			}
+			now = now.Add(AuxReleaseGrace)
+			m.ReleaseDueAux()
+			if m.AuxIndexOwner(gone) != "" || m.AuxIndexOwner(live) != AuxOwnerBuiltin {
+				t.Errorf("owners after the grace period: %q for the index no entry uses, %q for the live one",
+					m.AuxIndexOwner(gone), m.AuxIndexOwner(live))
+			}
+		})
+	}
+}

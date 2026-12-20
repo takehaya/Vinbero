@@ -754,8 +754,8 @@ sequenceDiagram
         V->>BPF: DeleteSidFunction(key)
         V-->>V: aux index を解放待ちに入れる
     end
-    V-->>V: 1 秒以上後: aux を 0 にして index を解放
     V-->>Op: {deleted_count: N}
+    V-->>V: 1 秒以上後: aux を 0 にして index を解放
 ```
 
 partial flush 対応: `FdbFlush` は `bd_id` / `keep_static` で、`BdPeerFlush` は `bd_id` で、`VlanTableFlush` は `table_id` で範囲を絞れる。CLI では `--yes` 必須 (`vinbero sid flush --yes`)。

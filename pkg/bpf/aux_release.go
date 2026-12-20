@@ -17,22 +17,32 @@ var AuxReleaseGrace = time.Second
 
 // auxRelease is a builtin aux index waiting for its release.
 type auxRelease struct {
-	idx    uint32
-	prefix string // the SID that referred to it, for the log
-	due    time.Time
-	failed bool // a try failed and was logged
+	idx     uint32
+	prefix  string // the SID that referred to it, for the log
+	due     time.Time
+	inPlace bool // its SID was changed in place: never released early
+	failed  bool // a try failed and was logged
 }
 
 // releaseAuxLater queues idx, which the entry at key no longer refers to,
 // for ReleaseDueAux. Plugin-owned indices are left alone: their lifecycle
-// belongs to the PluginAux RPCs. The caller holds sidLifecycle.
-func (m *MapOperations) releaseAuxLater(key *LpmKeyV6, idx uint32) {
+// belongs to the PluginAux RPCs. The release reads the entries first, so an
+// index that one still refers to may be queued too and is kept (H15). The
+// caller holds sidLifecycle.
+func (m *MapOperations) releaseAuxLater(key *LpmKeyV6, idx uint32, inPlace bool) {
 	if idx == 0 || m.auxAlloc.OwnerOf(idx) != AuxOwnerBuiltin {
 		return
 	}
 	m.auxReleases = slices.DeleteFunc(m.auxReleases, func(r auxRelease) bool { return r.idx == idx })
-	m.auxReleases = append(m.auxReleases,
-		auxRelease{idx: idx, prefix: lpmKeyV6ToString(key), due: m.sidNow().Add(AuxReleaseGrace)})
+	m.auxReleases = append(m.auxReleases, auxRelease{
+		idx: idx, prefix: lpmKeyV6ToString(key), due: m.sidNow().Add(AuxReleaseGrace), inPlace: inPlace})
+}
+
+// discardAux releases idx, which no packet was dispatched with, at once. A
+// failure leaves it queued. The caller holds sidLifecycle.
+func (m *MapOperations) discardAux(key *LpmKeyV6, idx uint32) {
+	m.releaseAuxLater(key, idx, false)
+	m.releaseQueuedAux(func(r auxRelease) bool { return r.idx == idx })
 }
 
 // ReleaseDueAux releases the queued aux indices whose grace period has
@@ -44,35 +54,46 @@ func (m *MapOperations) ReleaseDueAux() int {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 	now := m.sidNow()
-	due := 0
-	for due < len(m.auxReleases) && !m.auxReleases[due].due.After(now) { // queued in order of due
-		due++
-	}
-	return m.releaseQueuedAux(due)
+	return m.releaseQueuedAux(func(r auxRelease) bool { return !r.due.After(now) })
 }
 
 // makeAuxRoom releases the index that has waited longest before its time
-// when no index is free, so that SIDs removed a moment ago do not make a
-// create fail. An in-place change does not use it: it fails and keeps the old
-// binding. The caller holds sidLifecycle.
+// when no index is free, so that SIDs replaced or removed a moment ago do
+// not make a create fail. The index of a SID changed in place always gets
+// its time: that SID promises to lose no packet. An in-place change does not
+// use this: it fails and keeps the old binding. The caller holds
+// sidLifecycle.
 func (m *MapOperations) makeAuxRoom() {
-	for len(m.auxReleases) > 0 && m.auxAlloc.full() {
-		waiting := len(m.auxReleases)
-		if m.releaseQueuedAux(1); len(m.auxReleases) == waiting {
-			return // it cannot be released now
+	for m.auxAlloc.full() {
+		waiting, taken := len(m.auxReleases), false
+		m.releaseQueuedAux(func(r auxRelease) bool {
+			take := !taken && !r.inPlace
+			taken = taken || take
+			return take
+		})
+		if len(m.auxReleases) == waiting {
+			return // nothing to release, or not now
 		}
 	}
 }
 
-// releaseQueuedAux tries to release the first n queued indices. Those that
-// fail keep their place in the queue.
-func (m *MapOperations) releaseQueuedAux(n int) (freed int) {
-	if n == 0 {
+// releaseQueuedAux tries to release the queued indices take selects. Those
+// that fail keep their place in the queue.
+func (m *MapOperations) releaseQueuedAux(take func(auxRelease) bool) (freed int) {
+	var kept, taken []auxRelease
+	for _, r := range m.auxReleases {
+		if take(r) {
+			taken = append(taken, r)
+		} else {
+			kept = append(kept, r)
+		}
+	}
+	if len(taken) == 0 {
 		return 0
 	}
 	refs, scanErr := m.auxReferences()
-	var kept []auxRelease
-	for _, r := range m.auxReleases[:n] {
+	var failed []auxRelease
+	for _, r := range taken {
 		err := scanErr
 		if err == nil {
 			if _, used := refs[r.idx]; used {
@@ -89,9 +110,9 @@ func (m *MapOperations) releaseQueuedAux(n int) (freed int) {
 				zap.Uint32("aux_index", r.idx), zap.String("prefix", r.prefix), zap.Error(err))
 			r.failed = true
 		}
-		kept = append(kept, r)
+		failed = append(failed, r)
 	}
-	m.auxReleases = append(kept, m.auxReleases[n:]...)
+	m.auxReleases = append(failed, kept...)
 	return freed
 }
 

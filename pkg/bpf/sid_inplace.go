@@ -20,14 +20,16 @@ type inPlaceSteps interface {
 	newAux(entry *SidFunctionEntry, aux *SidAuxEntry) error
 	putGrant(idx, ifindex uint32) error
 	putEntry(entry *SidFunctionEntry) error
-	// release queues an index for its release with its grant.
+	// release queues the old index for its release with its grant; discard
+	// releases a new index the entry was not switched to.
 	release(idx uint32)
+	discard(idx uint32)
 }
 
 // changeInPlace makes the in-place change of UpdateSidFunctionInPlace in
 // order: new aux, its grant, the entry switch, then the release of the old
-// index. Before the switch, a failure releases the new index instead. The
-// release keeps an index the live entry refers to after all (H15).
+// index. Before the switch, a failure releases the new index instead, at
+// once. Both keep an index the live entry refers to after all (H15).
 func changeInPlace(s inPlaceSteps, oldIdx uint32, slot uint8, aux *SidAuxEntry, grantIfindex uint32) (uint32, error) {
 	entry := &SidFunctionEntry{Action: slot}
 	if aux != nil {
@@ -38,12 +40,12 @@ func changeInPlace(s inPlaceSteps, oldIdx uint32, slot uint8, aux *SidAuxEntry, 
 	newIdx := uint32(entry.AuxIndex)
 	if grantIfindex != 0 {
 		if err := s.putGrant(newIdx, grantIfindex); err != nil {
-			s.release(newIdx)
+			s.discard(newIdx)
 			return 0, err
 		}
 	}
 	if err := s.putEntry(entry); err != nil {
-		s.release(newIdx)
+		s.discard(newIdx)
 		return 0, fmt.Errorf("failed to put SID function entry: %w", err)
 	}
 	if oldIdx != newIdx {
@@ -99,7 +101,9 @@ func (s mapInPlaceSteps) putEntry(entry *SidFunctionEntry) error {
 	return s.m.objs.SidFunctionMap.Put(s.key, entry)
 }
 
-func (s mapInPlaceSteps) release(idx uint32) { s.m.releaseAuxLater(s.key, idx) }
+func (s mapInPlaceSteps) release(idx uint32) { s.m.releaseAuxLater(s.key, idx, true) }
+
+func (s mapInPlaceSteps) discard(idx uint32) { s.m.discardAux(s.key, idx) }
 
 // freeBuiltinAux zeroes sid_aux_map[idx] and frees the index, in one
 // critical section of the allocator. The caller has checked that no entry
