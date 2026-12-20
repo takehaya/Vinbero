@@ -273,6 +273,7 @@ func TestOldRecordReadsAsL3(t *testing.T) {
 	if err := (&Store{Dir: dir}).Put(Attachment{
 		ContainerID: "c1", IfName: "net1", VRF: "tenant-a", TableID: 100,
 		HostVeth: host, Address: netip.MustParsePrefix("10.100.1.5/16"),
+		PodMAC: podMAC.String(), HostMAC: hostMAC.String(),
 	}); err != nil {
 		t.Fatal(err)
 	}

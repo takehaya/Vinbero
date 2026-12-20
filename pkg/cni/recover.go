@@ -300,13 +300,18 @@ func releaseDaemon(ctx context.Context, daemon Daemon, a Attachment) (detachErr,
 // record stays for a retry, as for any failed step. errs are the errors of
 // the steps before. It reports whether vinberod never answered.
 func (p *Plugin) teardownWithoutDaemon(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo, started time.Time, daemonErr error, errs []error) (bool, error) {
-	since := store.unreachableSince(started, time.Now())
+	since := started
+	if u.asks() {
+		since = store.unreachableSince(started, time.Now())
+	}
 	errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
 	if err := errors.Join(errs...); err != nil {
 		// The outage goes on for the commands after this one, however
 		// long the deletions took.
-		store.stillUnreachable(time.Now())
-		return false, err
+		if u.asks() {
+			store.stillUnreachable(time.Now())
+		}
+		return false, errors.Join(err, daemonErr)
 	}
 	err, tried := daemonErr, started
 	if u.wait {
@@ -319,7 +324,9 @@ func (p *Plugin) teardownWithoutDaemon(ctx context.Context, daemon Daemon, store
 		store.reachable(tried) // vinberod answered: the outage is over
 		return false, err
 	default:
-		store.stillUnreachable(time.Now())
+		if u.asks() {
+			store.stillUnreachable(time.Now())
+		}
 		warnf("vinberod did not answer; container %s interface %s is undone without it, and vinberod removes the AC of %s once it finds the veth gone: %v",
 			a.ContainerID, a.IfName, a.HostVeth, err)
 	}
@@ -363,6 +370,8 @@ func waitForDaemon(ctx context.Context, daemon Daemon, a Attachment, deadline ti
 // every time does not keep the others from being undone. It returns how
 // many it undid.
 func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf string) int {
+	ctx, cancel := context.WithTimeout(ctx, sweepBudget)
+	defer cancel()
 	if !store.sweepDue(time.Now(), sweepInterval) {
 		return 0
 	}
@@ -376,8 +385,6 @@ func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf 
 		warnf("sweep %s: %v", store.Dir, err)
 		return 0
 	}
-	ctx, cancel := context.WithTimeout(ctx, sweepBudget)
-	defer cancel()
 	rand.Shuffle(len(recs), func(i, j int) { recs[i], recs[j] = recs[j], recs[i] })
 	n, ask := 0, sweepAsk
 	for _, a := range recs {

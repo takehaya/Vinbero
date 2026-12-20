@@ -37,8 +37,15 @@ func TestConfigurePodL2RefusesARoutedSubnet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if addrs, _ := pod.AddrList(l, unix.AF_INET); len(addrs) != 0 {
-		t.Errorf("refused interface has addresses %v", addrs)
+	if addrs, err := pod.AddrList(l, unix.AF_INET); err != nil || len(addrs) != 0 {
+		t.Errorf("refused interface has addresses %v, %v", addrs, err)
+	}
+	// A fallback route that gives way to the connected one is no conflict.
+	if err := pod.RouteAdd(&netlink.Route{Dst: mustCIDR("10.201.0.0/16"), Type: unix.RTN_BLACKHOLE, Priority: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := add("net4", "10.201.1.5/16"); err != nil {
+		t.Errorf("network with a blackhole fallback: %v", err)
 	}
 	// Another subnet, one inside the first included, is fine.
 	if err := add("net3", "10.200.7.5/24"); err != nil {
@@ -82,4 +89,53 @@ func TestEnslaveHostNamesAVRFChangedOutsideVinbero(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("not a VRF on table 100")
+}
+
+func TestCheckVRFAndHasPorts(t *testing.T) {
+	podNS := withHostAndPodNetns(t)
+	k := kernelNetops{}
+	add := func() uint32 {
+		t.Helper()
+		if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "tenant-a"}, Table: 100}); err != nil {
+			t.Skipf("no VRF support: %v", err)
+		}
+		l, err := netlink.LinkByName("tenant-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return uint32(l.Attrs().Index)
+	}
+	old := add()
+	for _, ifindex := range []uint32{0, old} {
+		if err := k.CheckVRF("tenant-a", 100, ifindex); err != nil {
+			t.Errorf("CheckVRF with ifindex %d: %v", ifindex, err)
+		}
+	}
+	if err := k.CheckVRF("tenant-a", 200, old); err == nil {
+		t.Error("CheckVRF passed a VRF on another table")
+	}
+	if used, err := k.HasPorts("tenant-a"); err != nil || used {
+		t.Errorf("HasPorts of an empty VRF = %v, %v", used, err)
+	}
+	host, tmp := vethNames("c1", "net1")
+	if _, err := k.CreateVeth(podNS, "net1", host, tmp, 1436); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.EnslaveHost(host, "tenant-a", 100); err != nil {
+		t.Fatal(err)
+	}
+	if used, err := k.HasPorts("tenant-a"); err != nil || !used {
+		t.Errorf("HasPorts with a port = %v, %v", used, err)
+	}
+	l, err := netlink.LinkByName("tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkDel(l); err != nil {
+		t.Fatal(err)
+	}
+	add()
+	if err := k.CheckVRF("tenant-a", 100, old); err == nil || !strings.Contains(err.Error(), "made again outside Vinbero") {
+		t.Errorf("CheckVRF of a device made again = %v", err)
+	}
 }

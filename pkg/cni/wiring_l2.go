@@ -77,7 +77,7 @@ func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf 
 // check, and fixed settings that ADDs at once write alike.
 func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
 	// The bridge domain is declared in the node's vinberod config. Fail the
-	// ADD if the facet or binding is not there: the plugin never creates one.
+	// ADD if the facet is not there: the plugin never creates one.
 	if err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID); err != nil {
 		return err
 	}

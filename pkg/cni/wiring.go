@@ -158,13 +158,8 @@ func (p *Plugin) lease(ctx context.Context, store *Store, conf *NetConf, args *s
 		return Attachment{}, nil, nil, fmt.Errorf("record attachment: %w", err)
 	}
 	ipamRes, err := p.IPAM.Add(ctx, conf.IPAM.Type, args.StdinData)
-	if errors.Is(err, errIPAMKilled) {
-		// It may have written a lease: the record stays, and DEL or the
-		// sweep releases it.
-		return Attachment{}, nil, nil, fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
-	}
 	if err != nil {
-		p.dropLease(ctx, store, a, u, false)
+		p.undoFailedIPAM(ctx, store, a, u, err)
 		return Attachment{}, nil, nil, fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
 	}
 	var routes []netip.Prefix
@@ -184,6 +179,31 @@ func (p *Plugin) lease(ctx context.Context, store *Store, conf *NetConf, args *s
 		return Attachment{}, nil, nil, fmt.Errorf("record attachment: %w", err)
 	}
 	return a, routes, ipamRes, nil
+}
+
+// undoFailedIPAM undoes lease after IPAM ADD failed with addErr. The plugin
+// may have written a lease before it failed, or have succeeded with a result
+// that does not decode, so IPAM DEL runs unless the plugin never ran. The
+// record stays, for DEL and the sweep, when the lease may still be there: the
+// plugin was killed (it may hang again, so IPAM DEL is left to them too), or
+// IPAM DEL failed as well. When the plugin itself answered both with an
+// error, the record goes: a configuration it refuses would fail every later
+// IPAM DEL alike.
+func (p *Plugin) undoFailedIPAM(ctx context.Context, store *Store, a Attachment, u undo, addErr error) {
+	switch {
+	case errors.Is(addErr, errIPAMKilled):
+		return
+	case errors.Is(addErr, errIPAMNotRun):
+	default:
+		err := p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner)
+		if err != nil {
+			warnf("release the address of container %s interface %s after the failed IPAM ADD: %v", a.ContainerID, a.IfName, err)
+		}
+		if err != nil && (!ipamAnswered(addErr) || !ipamAnswered(err)) {
+			return
+		}
+	}
+	p.dropLease(ctx, store, a, u, false)
 }
 
 // dropLease undoes lease after a failure: it releases the address if
@@ -260,7 +280,7 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 		return nil, err
 	}
 
-	if err := provisionVRF(ctx, daemon, store, conf); err != nil {
+	if err := p.provisionVRF(ctx, daemon, store, conf); err != nil {
 		return nil, err
 	}
 	if err := p.Net.EnslaveHost(a.HostVeth, conf.VRF, conf.TableID); err != nil {
@@ -311,36 +331,68 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 // carries one, its BGP binding. Every pod of the VRF shares them, and all
 // but the first find them in place: that is checked without a lock, so ADDs
 // that find vinberod hung wait for it at once, not one after the other.
-// What is missing is checked again and made under the node lock, so a
-// second first pod checks the binding the first one made instead of binding
-// again (VrfBgpBind replaces an existing binding). A VRF made here whose
-// binding vinberod refuses is deleted again: it would keep the tableId of a
-// configuration that never worked, and refuse the corrected one.
-func provisionVRF(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
+// What is missing is checked again and made under the node lock (makeVRF),
+// so a second first pod checks the binding the first one made instead of
+// binding again (VrfBgpBind replaces an existing binding). vinberod answers
+// from its records, so the device is checked before anything is bound to it:
+// a binding advertises the routes of whatever table the device has.
+func (p *Plugin) provisionVRF(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
 	b := conf.binding()
-	ready, err := daemon.VRFReady(ctx, conf.VRF, conf.TableID)
+	ifindex, err := daemon.VRFReady(ctx, conf.VRF, conf.TableID)
 	if err != nil {
 		return err
 	}
-	if ready && b != nil {
-		ready, err = daemon.BindingReady(ctx, *b)
-	}
-	if err != nil || ready {
-		return err
-	}
-	return store.withNodeLock(ctx, func() error {
-		created, err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID)
-		if err != nil || b == nil {
+	if ifindex != 0 {
+		if err := p.Net.CheckVRF(conf.VRF, conf.TableID, ifindex); err != nil || b == nil {
 			return err
 		}
-		err = daemon.EnsureBinding(ctx, *b)
-		if err != nil && created && !daemonUnreachable(err) {
-			if derr := daemon.DeleteVRF(ctx, conf.VRF); derr != nil {
-				warnf("vrf %s, created for a binding vinberod refused, stays: %v", conf.VRF, derr)
-			}
+		if bound, err := daemon.BindingReady(ctx, *b); err != nil || bound {
+			return err
 		}
+	}
+	return store.withNodeLock(ctx, func() error { return p.makeVRF(ctx, daemon, conf, b) })
+}
+
+// makeVRF creates the VRF and binds it (b may be nil), as far as they are
+// missing. A VRF made here whose binding vinberod refuses is deleted again:
+// it would keep the tableId of a configuration that never worked, and refuse
+// the corrected one.
+func (p *Plugin) makeVRF(ctx context.Context, daemon Daemon, conf *NetConf, b *Binding) error {
+	// VrfCreate adopts a kernel VRF of the name: that one is not ours to
+	// delete.
+	hadDevice, err := p.Net.HasHostLink(conf.VRF)
+	if err != nil {
 		return err
-	})
+	}
+	created, err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID)
+	if err != nil || b == nil {
+		return err
+	}
+	if err := p.Net.CheckVRF(conf.VRF, conf.TableID, 0); err != nil {
+		return err
+	}
+	err = daemon.EnsureBinding(ctx, *b)
+	if err != nil && created && !hadDevice && !daemonUnreachable(err) {
+		// vinberod just answered: what is left of ctx does not matter.
+		if derr := p.deleteUnusedVRF(context.WithoutCancel(ctx), daemon, conf.VRF); derr != nil {
+			warnf("vrf %s, created for a binding vinberod refused, stays: %v", conf.VRF, derr)
+		}
+	}
+	return err
+}
+
+// deleteUnusedVRF deletes a VRF without ports. An ADD of another pod whose
+// network has no binding may have put its veth there meanwhile; vinberod
+// does not know the port before its AC.
+func (p *Plugin) deleteUnusedVRF(ctx context.Context, daemon Daemon, vrf string) error {
+	used, err := p.Net.HasPorts(vrf)
+	if err != nil {
+		return err
+	}
+	if used {
+		return fmt.Errorf("it has ports")
+	}
+	return daemon.DeleteVRF(ctx, vrf)
 }
 
 // podAddress picks the IPv4 address from the IPAM result and the routes
@@ -475,6 +527,10 @@ type undo struct {
 	ask time.Duration
 }
 
+// asks reports whether vinberod is asked at all. Without that, its silence
+// says nothing about an outage.
+func (u undo) asks() bool { return u.ask >= 0 }
+
 // askContext bounds ctx by u.ask.
 func (u undo) askContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if u.ask == 0 {
@@ -589,12 +645,13 @@ func (p *Plugin) teardownUnrecorded(ctx context.Context, daemon Daemon, store *S
 	return unreachable, err
 }
 
-// neverWired reports whether the record, which this plugin wrote, has no
-// veth MACs: ADD stopped (or failed) before it created the veth, so nothing
-// of the attachment but, perhaps, its lease was made on the node, unless the
-// veth is there after all (ADD killed between creating it and recording its
-// MACs). An attachment readRecord derived without a record has none either.
-func (a Attachment) neverWired() bool { return len(a.Conf) > 0 && a.HostMAC == "" }
+// neverWired reports whether the record has no veth MACs: ADD stopped (or
+// failed) before it created the veth, so nothing of the attachment but,
+// perhaps, its lease was made on the node, unless the veth is there after
+// all (ADD killed between creating it and recording its MACs). Older plugins
+// recorded the MACs at the same point. An attachment readRecord derived
+// without a record has none either.
+func (a Attachment) neverWired() bool { return a.HostMAC == "" && a.PodMAC == "" }
 
 // releaseUnwired undoes an attachment that was never wired (neverWired)
 // and whose host veth is not there: the ADD stopped before it created the
@@ -666,7 +723,7 @@ func forgetVeth(ctx context.Context, daemon Daemon, store *Store, a Attachment, 
 	}
 	unreachable := slices.ContainsFunc(errs, daemonUnreachable)
 	switch {
-	case a.isL2():
+	case a.isL2(), !u.asks():
 	case unreachable:
 		store.unreachableSince(started, time.Now())
 	default:
@@ -703,21 +760,21 @@ func (p *Plugin) check(args *skel.CmdArgs, op *opRecorder) error {
 	}
 	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
+	ctx := withHeldLock(context.Background(), lock)
 	a, ok, err := store.Get(args.ContainerID, args.IfName)
 	if err != nil {
 		return err
 	}
-	if !ok {
+	if !ok || a.Derived {
 		return fmt.Errorf("no attachment recorded for container %s interface %s", args.ContainerID, args.IfName)
 	}
 	if a.isL2() {
-		return p.checkL2(context.Background(), p.Daemon(conf.Server), conf, args, a)
+		return p.checkL2(ctx, p.Daemon(conf.Server), conf, args, a)
 	}
 	if a.VRF != conf.VRF || a.TableID != conf.TableID {
 		return fmt.Errorf("attachment is in vrf %s table %d, the network configuration says vrf %s table %d",
 			a.VRF, a.TableID, conf.VRF, conf.TableID)
 	}
-	ctx := context.Background()
 	if err := p.IPAM.Check(ctx, conf.IPAM.Type, args.StdinData); err != nil && !checkNotImplemented(err) {
 		return fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
 	}
