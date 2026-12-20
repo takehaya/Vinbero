@@ -411,6 +411,17 @@ const AuxOwnerVersion = "v1"
 // in-memory comparisons and for persistence in aux_owner_map.
 const AuxOwnerBuiltin = "builtin:" + AuxOwnerVersion
 
+// AuxOwnerReserved is the in-memory owner of an aux index that SID entries
+// refer to but that no one may own: RecoverAuxIndices gives it to an index
+// with no tag and to a builtin one that more than one entry refers to. Both
+// are left by versions that freed plugin aux under the SIDs that referred
+// to it. Such an index goes to no other SID, is freed by no SID removal and
+// no PluginAux RPC, and gets no decap-VRF grant (only AuxOwnerBuiltin is
+// adopted after a restart). It is never written to aux_owner_map: each
+// start works it out again from the entries, and frees it once none refers
+// to it.
+const AuxOwnerReserved = "reserved"
+
 // AuxOwnerPluginTag returns the persisted plugin owner tag. Format is
 // "plugin:<version>:<mapType>:<slot>". ParseAuxOwnerTag also accepts the
 // unversioned legacy form "plugin:<mapType>:<slot>" so older pins
@@ -792,11 +803,14 @@ var ErrAuxOwnersMissing = errors.New("aux_owner_map lacks the builtin owner tag 
 // local SID carries a plugin slot and host-owned aux). It is checked
 // instead that every aux index a builtin-action entry refers to is tagged
 // builtin; if not, it returns ErrAuxOwnersMissing, since an allocator
-// started without those owners would hand the indices out again. A
-// plugin-range entry may refer to an index with no tag: versions before
-// ErrAuxInUse freed a plugin's aux under the SIDs that referred to it. Such
-// an index is not free either. It is recovered as builtin, so that nobody
-// else gets it and it is released when the last SID referring to it goes.
+// started without those owners would hand the indices out again.
+//
+// Versions before ErrAuxInUse freed a plugin's aux under the SIDs that
+// referred to it, so pinned maps can hold a plugin-range entry on an index
+// with no tag, or on a builtin index that another SID got afterwards. Such
+// an index is recovered as AuxOwnerReserved: it is not free (whoever got it
+// would lose its aux when the old SID is removed), and a control-plane SID
+// on it is not adopted with a grant the other SID could use.
 func (m *MapOperations) RecoverAuxIndices() error {
 	owners, err := m.auxAlloc.ownerMap.Iterate()
 	if err != nil {
@@ -822,21 +836,36 @@ func (m *MapOperations) RecoverAuxIndices() error {
 	if err := m.checkBuiltinAuxOwned(inMem); err != nil {
 		return err
 	}
-	refs, err := m.auxReferences()
+	refs, err := m.auxReferenceCounts()
 	if err != nil {
 		return err
 	}
-	for idx := range refs {
-		if _, tagged := inMem[idx]; tagged {
-			continue
+	for idx, n := range refs {
+		if owner, tagged := inMem[idx]; !tagged || (owner == AuxOwnerBuiltin && n > 1) {
+			inMem[idx] = AuxOwnerReserved
 		}
-		if err := m.auxAlloc.ownerMap.Put(idx, AuxOwnerBuiltin); err != nil {
-			return fmt.Errorf("persist aux owner tag: %w", err)
-		}
-		inMem[idx] = AuxOwnerBuiltin
 	}
 	m.auxAlloc.RecoverWithOwners(inMem)
 	return nil
+}
+
+// auxReferenceCounts returns how many entries of sid_function_map refer to
+// each aux index. Callers that act on the answer hold sidLifecycle, under
+// which every entry is written, or run before anything writes one.
+func (m *MapOperations) auxReferenceCounts() (map[uint32]int, error) {
+	refs := make(map[uint32]int)
+	var key LpmKeyV6
+	var entry SidFunctionEntry
+	iter := m.objs.SidFunctionMap.Iterate()
+	for iter.Next(&key, &entry) {
+		if entry.AuxIndex != 0 {
+			refs[uint32(entry.AuxIndex)]++
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("scan the SID function map for aux references: %w", err)
+	}
+	return refs, nil
 }
 
 // auxReferences returns the aux indices that entries of sid_function_map

@@ -282,3 +282,66 @@ func TestHandoverDrainKeepsTheVRFGrantBPF(t *testing.T) {
 		t.Fatalf("grant references after the drain went: %v %v", found, err)
 	}
 }
+
+// TestRestartDoesNotAdoptOntoASharedIndexBPF: pinned maps of a version that
+// freed plugin aux under its SIDs can hold an operator's SID on the aux
+// index of a decap SID, with the index's tag left or lost. Adopting the
+// decap SID there would write its grant for the index, and the operator's
+// SID, whose plugin may hand packets to the built-in decapsulation, would
+// decapsulate into that VRF too. The redeclaration installs the decap SID on
+// a new index, and the shared one gets no grant.
+func TestRestartDoesNotAdoptOntoASharedIndexBPF(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root for BPF maps")
+	}
+	const pluginSlot uint32 = 33
+	resolve := func(string) (uint32, error) { return 7, nil }
+	want := []LocalSID{{Name: "decap", Locator: "main", Slot: pluginSlot, AuxRaw: []byte{1, 2, 3}, DecapVRF: "tenant-a"}}
+	for name, untag := range map[string]bool{"tagged": false, "untagged": true} {
+		t.Run(name, func(t *testing.T) {
+			objs, err := bpf.ReadCollection(nil, nil)
+			if err != nil {
+				t.Fatalf("ReadCollection: %v", err)
+			}
+			t.Cleanup(func() { _ = objs.Close() })
+			store := newTestStore(t)
+			firstOps := bpf.NewMapOperations(objs)
+			out, _, err := persistentSet(t, store, inventoryAllocator(t), firstOps, firstOps, resolve).Apply(ownerA, want, unlimited)
+			if err != nil {
+				t.Fatalf("first run: %v", err)
+			}
+			shared := out[0].auxIndex
+			if err := firstOps.DeleteEndtVRFGrant(shared); err != nil { // the grant map is not pinned
+				t.Fatal(err)
+			}
+			operator := bpf.LpmKeyV6{Prefixlen: 128, Addr: netip.MustParseAddr("fd00:9::1").As16()}
+			if err := objs.SidFunctionMap.Put(&operator, &bpf.SidFunctionEntry{Action: uint8(pluginSlot + 1), AuxIndex: uint16(shared)}); err != nil {
+				t.Fatal(err)
+			}
+			if untag {
+				if err := objs.AuxOwnerMap.Put(shared, bpf.BpfAuxOwner{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			nextOps := bpf.NewMapOperations(objs)
+			if err := nextOps.RecoverAuxIndices(); err != nil {
+				t.Fatalf("recover aux: %v", err)
+			}
+			got, _, err := persistentSet(t, reopenInventory(t, store), inventoryAllocator(t), nextOps, nextOps, resolve).Apply(ownerA, want, unlimited)
+			if err != nil {
+				t.Fatalf("redeclaration: %v", err)
+			}
+			if got[0].auxIndex == shared {
+				t.Fatalf("the decap SID was adopted on index %d, which another SID refers to", shared)
+			}
+			var grant bpf.BpfPluginEndtVrf
+			if err := objs.PluginEndtVrfMap.Lookup(shared, &grant); err == nil {
+				t.Fatalf("the shared index %d has a grant: %+v", shared, grant)
+			}
+			if err := objs.PluginEndtVrfMap.Lookup(got[0].auxIndex, &grant); err != nil || grant.VrfIfindex != 7 {
+				t.Fatalf("grant of the new index %d = %+v, %v", got[0].auxIndex, grant, err)
+			}
+		})
+	}
+}
