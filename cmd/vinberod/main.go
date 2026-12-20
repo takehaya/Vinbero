@@ -132,7 +132,6 @@ func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *v
 	if err := vin.StartSidHoldSweep(ctx); err != nil {
 		return fmt.Errorf("start the SID hold sweep: %w", err)
 	}
-	vin.StartAuxRelease(ctx)
 	// internal.bpf.fib_lookup_global "auto": the global VRF's lookups take
 	// the direct lookup while the namespace allows it.
 	if err := vin.StartFibLookupMode(ctx); err != nil {
@@ -758,6 +757,7 @@ func run(cliCtx *cli.Context) error {
 	if err := vin.TakeOverPrograms(); err != nil {
 		lg.Error("graceful restart: taking over the devices", zap.Error(err))
 	}
+	vin.StartAuxRelease(ctx) // not before the take-over
 
 	// Start the RPC server only after the exporter is watching, so a
 	// VrfBgpBind that arrives drives an already-running auto-advertise path

@@ -117,29 +117,27 @@ func (m *MapOperations) freeBuiltinAux(idx uint32) {
 	})
 }
 
-// CollectUnreferencedBuiltinAux frees the builtin-owned aux indices that no
-// sid_function_map entry refers to, and returns how many it freed. Only
+// CollectUnreferencedBuiltinAux queues the builtin-owned aux indices that no
+// sid_function_map entry refers to, and returns how many it queued. Only
 // CreateSidFunction and UpdateSidFunctionInPlace allocate them, always for
 // an entry, so an unreferenced one is left over from a stop between
-// allocating it and releasing it. Plugin-owned indices
-// (PluginAuxAlloc) are left alone: they may be held without an entry. An
-// index whose grant cannot be deleted stays allocated. Call it at start,
-// after RecoverAuxIndices and before anything writes a SID.
+// allocating it and releasing it. Plugin-owned indices (PluginAuxAlloc) are
+// left alone: they may be held without an entry. ReleaseDueAux frees the
+// queued ones, not this: under graceful restart the programs of the earlier
+// process may still hold their grants. When the entries cannot be read,
+// every builtin index is queued and the release sorts them out. Call it at
+// start, after RecoverAuxIndices and before anything writes a SID.
 func (m *MapOperations) CollectUnreferencedBuiltinAux() (int, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	referenced, err := m.auxReferences()
-	if err != nil {
-		return 0, err
-	}
-	freed := 0
+	refs, err := m.auxReferences()
+	queued := 0
 	for _, info := range m.ListAuxByOwner("", 0, false) {
-		if _, used := referenced[info.Index]; used || info.Owner != AuxOwnerBuiltin {
+		if _, used := refs[info.Index]; used || info.Owner != AuxOwnerBuiltin {
 			continue
 		}
-		if m.releaseAux(info.Index) == nil {
-			freed++
-		}
+		m.queueAuxRelease(auxRelease{idx: info.Index, due: m.sidNow()})
+		queued++
 	}
-	return freed, nil
+	return queued, err
 }

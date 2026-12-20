@@ -185,7 +185,7 @@ func TestUpdateSidFunctionInPlaceRefusesWhatItDoesNotOwn(t *testing.T) {
 	}
 }
 
-// The start-time collection frees builtin aux indices no entry refers to
+// The start-time collection releases builtin aux indices no entry refers to
 // (left by a stop between allocating and switching, or before a release)
 // and keeps referenced ones and plugin-owned ones.
 func TestCollectUnreferencedBuiltinAux(t *testing.T) {
@@ -212,9 +212,21 @@ func TestCollectUnreferencedBuiltinAux(t *testing.T) {
 	if _, err := m.AllocPluginAux(pluginTag); err != nil {
 		t.Fatal(err)
 	}
-	freed, err := m.CollectUnreferencedBuiltinAux()
-	if err != nil || freed != 1 {
-		t.Fatalf("freed %d, %v; want 1", freed, err)
+	if n, err := m.CollectUnreferencedBuiltinAux(); err != nil || n != 1 {
+		t.Fatalf("queued %d, %v; want 1", n, err)
+	}
+	// Programs of an earlier process may still run: nothing is free before
+	// the release, and a failed release is tried again.
+	if m.AuxIndexOwner(uint32(orphan.AuxIndex)) != AuxOwnerBuiltin {
+		t.Fatal("the orphaned index was freed at once")
+	}
+	m.grantDeleteFault = func(uint32) error { return errors.New("injected") }
+	if n := m.ReleaseDueAux(); n != 0 {
+		t.Fatalf("released %d with a failing grant delete", n)
+	}
+	m.grantDeleteFault = nil
+	if n := m.ReleaseDueAux(); n != 1 {
+		t.Fatalf("released %d, want 1", n)
 	}
 	if m.CountAuxByOwner(AuxOwnerBuiltin) != 1 || m.CountAuxByOwner(pluginTag) != 1 {
 		t.Fatalf("after the collection: builtin %d, plugin %d; want 1 and 1",
