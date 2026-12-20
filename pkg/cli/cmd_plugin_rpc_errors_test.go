@@ -27,8 +27,7 @@ func TestPluginCommandsFailWhenTheServerDoes(t *testing.T) {
 	aux := func(op string, args ...string) []string {
 		return append(append(append([]string{}, owner...), op, "--map-type", "endpoint", "--slot", "32"), args...)
 	}
-	run := vinberoCLI(t, rpcs...)
-	for _, args := range [][]string{
+	checkFails(t, vinberoCLI(t, rpcs...), err, [][]string{
 		{"plugin", "register", "--type", "endpoint", "--index", "32", "--prog", elf, "--program", "p"},
 		{"plugin", "unregister", "--type", "endpoint", "--index", "32"},
 		{"plugin", "list"},
@@ -38,11 +37,7 @@ func TestPluginCommandsFailWhenTheServerDoes(t *testing.T) {
 		aux("free", "--index", "7"),
 		aux("purge"),
 		aux("list"),
-	} {
-		if _, _, err := run(args...); err == nil {
-			t.Errorf("%v exited 0 after the RPC failed", args)
-		}
-	}
+	})
 }
 
 // A slot or index wider than the request field is refused before the RPC.
