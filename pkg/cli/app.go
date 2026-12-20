@@ -40,9 +40,6 @@ func NewApp() *cli.App {
 			},
 		},
 		Before: func(c *cli.Context) error {
-			if err := cliargs.Stray(c); err != nil {
-				return err
-			}
 			clients := NewClients(c.String("server"))
 			c.App.Metadata[clientsKey] = clients
 			return nil
@@ -70,7 +67,7 @@ func NewApp() *cli.App {
 			completion.Command(),
 		},
 	}
-	refuseStrayArguments(app.Commands)
+	cliargs.RefuseStray(app)
 	return app
 }
 

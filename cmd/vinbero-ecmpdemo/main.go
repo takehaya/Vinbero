@@ -20,6 +20,7 @@ import (
 
 	"github.com/takehaya/vinbero/bench/rq1/daemonmap"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cliargs"
 )
 
 const (
@@ -208,7 +209,7 @@ func liveClear(c *cli.Context) error {
 	return nil
 }
 
-func main() {
+func newApp() *cli.App {
 	pidFlag := &cli.IntFlag{Name: "pid", Usage: "pid of the target vinberod", Required: true}
 	groupFlag := &cli.UintFlag{Name: "group-id", Usage: "ECMP group id (non-zero)", Required: true}
 
@@ -247,7 +248,12 @@ func main() {
 			},
 		},
 	}
-	if err := app.Run(os.Args); err != nil {
+	cliargs.RefuseStray(app)
+	return app
+}
+
+func main() {
+	if err := newApp().Run(os.Args); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}

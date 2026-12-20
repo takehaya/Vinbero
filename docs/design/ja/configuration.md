@@ -373,6 +373,8 @@ settings:
 sudo ./out/bin/vinberod -c vinbero.yml
 ```
 
-vinberod は位置引数を取りません。フラグ以外の余分な語があると、起動せずエラーで終了します。余分な語より後ろのフラグは読まれないため、そのまま起動すると `vinberod --bgp-enabled true -c vinbero.yml` が既定のパスの設定を使ってしまうからです。
+vinberod は位置引数を取りません。フラグ以外の余分な語があると、起動せずエラーで終了します。余分な語より後ろのフラグは読まれないため、そのまま起動すると `vinberod --bgp-enabled false -c vinbero.yml` が BGP を有効にし、既定のパスの設定を使ってしまうからです。真偽値のフラグの値は `--bgp-enabled=false` のように `=` でつなぎます。
+
+以前の版は、余分な語があっても誤った設定のまま起動していました。unit file や起動スクリプトに余分な語が残っていると、この版からは daemon が起動しなくなります。エラーに出る語を取り除き、それが真偽値のフラグの値なら `=` でつないでください (`--bgp-enabled false` から `false` だけを消すと BGP が有効になります)。
 
 YAML に書かない動的設定 (SID function / Headend / Bridge / VRF / FDB / plugin 等) は [`vinbero` CLI](getting_started.md) もしくは Connect RPC で daemon に投入します。

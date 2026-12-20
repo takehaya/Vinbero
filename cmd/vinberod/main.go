@@ -56,7 +56,7 @@ func main() {
 }
 
 func newApp() *cli.App {
-	return &cli.App{
+	app := &cli.App{
 		Name:    "vinberod",
 		Version: fmt.Sprintf("%s, %s, %s, %s", version, commit, date, builtBy),
 		Usage:   "High Performance SRv6 Function Subset",
@@ -72,13 +72,12 @@ func newApp() *cli.App {
 				Usage: "Enable BGP EVPN control plane",
 			},
 		},
-		// The daemon would otherwise start with the default config when a
-		// stray word precedes -c.
-		Before:                 cliargs.Stray,
 		Action:                 run,
 		EnableBashCompletion:   true,
 		UseShortOptionHandling: true,
 	}
+	cliargs.RefuseStray(app)
+	return app
 }
 
 // bgpComponents holds the BGP control-plane objects constructed before the RPC

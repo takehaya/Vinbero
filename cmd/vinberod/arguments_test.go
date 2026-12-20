@@ -9,7 +9,7 @@ import (
 )
 
 // Flags after a positional argument are not read, so the daemon must not
-// start: it would run with the default config or without BGP.
+// start: it would run with the default config, or with BGP the wrong way round.
 func TestDaemonRefusesStrayArguments(t *testing.T) {
 	start := func(args ...string) (started *cli.Context, err error) {
 		app := newApp()
@@ -22,13 +22,15 @@ func TestDaemonRefusesStrayArguments(t *testing.T) {
 
 	for word, args := range map[string][]string{
 		"true":   {"--bgp-enabled", "true", "-c", "/x.yaml"},
+		"false":  {"--bgp-enabled", "false", "-c", "/x.yaml"},
 		"run":    {"run", "--bgp-enabled", "-c", "/x.yaml"},
 		"status": {"status"},
 		"":       {"", "-c", "/x.yaml"},
 	} {
 		started, err := start(args...)
-		if started != nil || err == nil || !strings.Contains(err.Error(), `unexpected argument "`+word+`"`) {
-			t.Errorf("%q: started = %t, err = %v; want an error naming %q", args, started != nil, err, word)
+		if started != nil || err == nil || !strings.Contains(err.Error(), `unexpected argument "`+word+`"`) ||
+			!strings.Contains(err.Error(), "flags after it were not read") {
+			t.Errorf("%q: started = %t, err = %v; want an error naming %q and the unread flags", args, started != nil, err, word)
 		}
 	}
 

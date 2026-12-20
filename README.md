@@ -181,7 +181,10 @@ Write the value of a boolean flag with `=`, as in `--yes=false`. `help`,
 `--help` and `--version` only print their text and run no command.
 
 `vinberod` takes no positional arguments either and does not start when given
-one: in `vinberod --bgp-enabled true -c vinbero.yml`, `-c` would not be read.
+one: in `vinberod --bgp-enabled false -c vinbero.yml`, BGP would be on and `-c`
+would not be read. A unit file or script with a stray word, which used to start
+the daemon with the wrong settings, now fails to start it; the error names the
+word.
 
 ## Supported SRv6 Functions
 
