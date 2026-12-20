@@ -287,6 +287,9 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 	if err := resolveProgramType(target); err != nil {
 		return nil, err
 	}
+	if err := validatePluginMapKinds(spec); err != nil {
+		return nil, err
+	}
 
 	// Run mandatory (always-fatal) checks first so the warn-eligible
 	// RO-write check below runs LAST. Otherwise a caller that swallows

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -293,6 +294,49 @@ func TestPluginRegisterFailurePointsKeepTheInvariant(t *testing.T) {
 				t.Fatalf("the next start loads %q, want %s", loaded, sum(tc.wantNext))
 			}
 		})
+	}
+}
+
+// net/http recovers from a panic in a handler, so a loader that panics must
+// leave the record as it was, like one that returns an error.
+func TestPluginRegisterPanicKeepsRecord(t *testing.T) {
+	const slot = 32
+	elf, err := os.ReadFile(recordFixture)
+	if err != nil {
+		t.Skipf("plugin object not built: %v", err)
+	}
+	progA := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end", BpfElf: elf}
+	s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+	s.SetRecordDir(t.TempDir())
+	s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { return nil }
+	if _, err := s.PluginRegister(context.Background(), connect.NewRequest(progA)); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.records.peek(bpf.MapTypeEndpoint, slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { panic("loader") }
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the panic was swallowed")
+			}
+		}()
+		_, _ = s.PluginRegister(context.Background(), connect.NewRequest(progA))
+	}()
+	after, err := s.records.peek(bpf.MapTypeEndpoint, slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("the record was left as the failed registration wrote it")
+	}
+	// The slot lock was released too.
+	s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { return nil }
+	if _, err := s.PluginRegister(context.Background(), connect.NewRequest(progA)); err != nil {
+		t.Errorf("register after the panic: %v", err)
 	}
 }
 

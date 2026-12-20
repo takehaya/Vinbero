@@ -2,6 +2,8 @@ package bpf
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/cilium/ebpf"
 )
@@ -21,6 +23,37 @@ func resolveProgramType(spec *ebpf.ProgramSpec) error {
 	if spec.AttachType != ebpf.AttachNone && spec.AttachType != ebpf.AttachXDP {
 		return fmt.Errorf("plugin program %q must be SEC(\"xdp\") (section %q attaches it as %s)",
 			spec.Name, spec.SectionName, spec.AttachType)
+	}
+	return nil
+}
+
+// pluginMapKinds are the map types a plugin ELF may declare: those an XDP
+// program can use. The loader does more than create a map for some other types.
+// It reads the contents of a struct_ops map without checking that there are
+// any, and panics.
+//
+// The redirect maps are of no use to a plugin, whose program may not call
+// bpf_redirect_map, but an ELF built with src/core/xdp_redirect.h has one.
+// UnspecifiedMap is left to the loader, which refuses it.
+var pluginMapKinds = []ebpf.MapType{
+	ebpf.UnspecifiedMap,
+	ebpf.Hash, ebpf.PerCPUHash, ebpf.LRUHash, ebpf.LRUCPUHash,
+	ebpf.Array, ebpf.PerCPUArray, ebpf.LPMTrie, ebpf.BloomFilter,
+	ebpf.Queue, ebpf.Stack, ebpf.RingBuf, ebpf.UserRingbuf,
+	ebpf.PerfEventArray, ebpf.StackTrace,
+	ebpf.ProgramArray, ebpf.ArrayOfMaps, ebpf.HashOfMaps,
+	ebpf.DevMap, ebpf.DevMapHash, ebpf.CPUMap, ebpf.XSKMap,
+	ebpf.TaskStorage, ebpf.CgroupStorage, ebpf.Arena,
+}
+
+// validatePluginMapKinds refuses an ELF that declares a map of another type,
+// whether the program uses it or not: the loader creates them all.
+func validatePluginMapKinds(spec *ebpf.CollectionSpec) error {
+	for _, name := range slices.Sorted(maps.Keys(spec.Maps)) {
+		ms := spec.Maps[name]
+		if ms != nil && !slices.Contains(pluginMapKinds, ms.Type) {
+			return fmt.Errorf("plugin map %q has type %s, which a plugin may not declare", name, ms.Type)
+		}
 	}
 	return nil
 }

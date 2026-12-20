@@ -370,28 +370,32 @@ func (s *PluginServer) PluginRegister(
 // returns, or loads nothing into the slot and says so (RestoreRecorded
 // skips an incomplete record). The record is written incomplete before the
 // slot changes and completed after; a failure in between writes the slot's
-// previous record back. The caller holds slotMu.
+// previous record back, and so does a panic of the loader, which net/http
+// recovers from while the daemon goes on. The caller holds slotMu.
 func (s *PluginServer) registerRecorded(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
 	previous, err := s.records.peek(msg.MapType, msg.Index)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("read the slot's record: %w", err))
 	}
-	rollback := func() {
+	loaded := false
+	defer func() {
+		if loaded {
+			return
+		}
 		if rerr := s.records.restore(msg.MapType, msg.Index, previous); rerr != nil {
 			s.logger.Error("could not put back the record of a slot whose registration failed; "+
 				"the next start leaves the slot empty",
 				zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index), zap.Error(rerr))
 		}
-	}
+	}()
 	if err := s.records.save(msg, false); err != nil {
-		rollback()
 		return connect.NewError(connect.CodeInternal, fmt.Errorf(
 			"record the plugin, so that a restart loads it again: %w", err))
 	}
 	if err := s.loadFn(msg, spec); err != nil {
-		rollback()
 		return err
 	}
+	loaded = true
 	if err := s.records.save(msg, true); err != nil {
 		// The completed record may or may not be on disk (the rename can
 		// succeed and its directory sync fail): the next start loads this

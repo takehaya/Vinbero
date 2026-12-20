@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -53,5 +54,38 @@ func TestValidatePluginCollection_ProgramType(t *testing.T) {
 				t.Fatalf("want an error with %q, got: %v", tc.want, err)
 			}
 		})
+	}
+}
+
+// The loader creates every map of the ELF, also one the program never uses.
+func TestValidatePluginCollection_MapKinds(t *testing.T) {
+	for typ, ok := range map[ebpf.MapType]bool{
+		ebpf.Hash: true, ebpf.PerCPUArray: true, ebpf.LPMTrie: true, ebpf.RingBuf: true, ebpf.ArrayOfMaps: true,
+		ebpf.DevMapHash:   true,
+		ebpf.StructOpsMap: false, ebpf.SockMap: false, ebpf.SkStorage: false, ebpf.CGroupStorage: false,
+	} {
+		spec := dispatchTo(MapNameSidEndpointProgs)
+		spec.Maps["extra"] = &ebpf.MapSpec{Name: "extra", Type: typ}
+		_, err := ValidatePluginCollection(spec, "flow", roSet())
+		if (err == nil) != ok {
+			t.Errorf("%s: accepted = %v, want %v (%v)", typ, err == nil, ok, err)
+		}
+		if err != nil && (!strings.Contains(err.Error(), `"extra"`) || !strings.Contains(err.Error(), typ.String())) {
+			t.Errorf("error should name the map and its type, got: %v", err)
+		}
+	}
+}
+
+// Every map a header declares ends up in the ELF that includes it, and plugins
+// include the headers vinbero's own programs are built from.
+func TestPluginMapKinds_CoverBuiltinMaps(t *testing.T) {
+	spec, err := LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, ms := range spec.Maps {
+		if !slices.Contains(pluginMapKinds, ms.Type) {
+			t.Errorf("%s has type %s, which the validator refuses", name, ms.Type)
+		}
 	}
 }
