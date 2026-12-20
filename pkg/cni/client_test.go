@@ -100,9 +100,9 @@ func TestEnsureVRF(t *testing.T) {
 				t.Errorf("creates = %d, created %v, want %d, %v", vrf.creates, created, tc.creates, tc.created)
 			}
 			// The check without the lock agrees.
-			ready, rerr := d.VRFReady(context.Background(), "tenant-a", 100)
-			if (rerr != nil) != (tc.wantErr != "") || ready != (err == nil && tc.creates == 0) {
-				t.Errorf("VRFReady = %v, %v", ready, rerr)
+			ifindex, rerr := d.VRFReady(context.Background(), "tenant-a", 100)
+			if (rerr != nil) != (tc.wantErr != "") || (ifindex == 7) != (err == nil && tc.creates == 0) {
+				t.Errorf("VRFReady = %v, %v", ifindex, rerr)
 			}
 		})
 	}

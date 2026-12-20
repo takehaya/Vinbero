@@ -280,7 +280,7 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 		return nil, err
 	}
 
-	if err := provisionVRF(ctx, daemon, store, conf); err != nil {
+	if err := p.provisionVRF(ctx, daemon, store, conf); err != nil {
 		return nil, err
 	}
 	if err := p.Net.EnslaveHost(a.HostVeth, conf.VRF, conf.TableID); err != nil {
@@ -331,36 +331,68 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 // carries one, its BGP binding. Every pod of the VRF shares them, and all
 // but the first find them in place: that is checked without a lock, so ADDs
 // that find vinberod hung wait for it at once, not one after the other.
-// What is missing is checked again and made under the node lock, so a
-// second first pod checks the binding the first one made instead of binding
-// again (VrfBgpBind replaces an existing binding). A VRF made here whose
-// binding vinberod refuses is deleted again: it would keep the tableId of a
-// configuration that never worked, and refuse the corrected one.
-func provisionVRF(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
+// What is missing is checked again and made under the node lock (makeVRF),
+// so a second first pod checks the binding the first one made instead of
+// binding again (VrfBgpBind replaces an existing binding). vinberod answers
+// from its records, so the device is checked before anything is bound to it:
+// a binding advertises the routes of whatever table the device has.
+func (p *Plugin) provisionVRF(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
 	b := conf.binding()
-	ready, err := daemon.VRFReady(ctx, conf.VRF, conf.TableID)
+	ifindex, err := daemon.VRFReady(ctx, conf.VRF, conf.TableID)
 	if err != nil {
 		return err
 	}
-	if ready && b != nil {
-		ready, err = daemon.BindingReady(ctx, *b)
-	}
-	if err != nil || ready {
-		return err
-	}
-	return store.withNodeLock(ctx, func() error {
-		created, err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID)
-		if err != nil || b == nil {
+	if ifindex != 0 {
+		if err := p.Net.CheckVRF(conf.VRF, conf.TableID, ifindex); err != nil || b == nil {
 			return err
 		}
-		err = daemon.EnsureBinding(ctx, *b)
-		if err != nil && created && !daemonUnreachable(err) {
-			if derr := daemon.DeleteVRF(ctx, conf.VRF); derr != nil {
-				warnf("vrf %s, created for a binding vinberod refused, stays: %v", conf.VRF, derr)
-			}
+		if bound, err := daemon.BindingReady(ctx, *b); err != nil || bound {
+			return err
 		}
+	}
+	return store.withNodeLock(ctx, func() error { return p.makeVRF(ctx, daemon, conf, b) })
+}
+
+// makeVRF creates the VRF and binds it (b may be nil), as far as they are
+// missing. A VRF made here whose binding vinberod refuses is deleted again:
+// it would keep the tableId of a configuration that never worked, and refuse
+// the corrected one.
+func (p *Plugin) makeVRF(ctx context.Context, daemon Daemon, conf *NetConf, b *Binding) error {
+	// VrfCreate adopts a kernel VRF of the name: that one is not ours to
+	// delete.
+	hadDevice, err := p.Net.HasHostLink(conf.VRF)
+	if err != nil {
 		return err
-	})
+	}
+	created, err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID)
+	if err != nil || b == nil {
+		return err
+	}
+	if err := p.Net.CheckVRF(conf.VRF, conf.TableID, 0); err != nil {
+		return err
+	}
+	err = daemon.EnsureBinding(ctx, *b)
+	if err != nil && created && !hadDevice && !daemonUnreachable(err) {
+		// vinberod just answered: what is left of ctx does not matter.
+		if derr := p.deleteUnusedVRF(context.WithoutCancel(ctx), daemon, conf.VRF); derr != nil {
+			warnf("vrf %s, created for a binding vinberod refused, stays: %v", conf.VRF, derr)
+		}
+	}
+	return err
+}
+
+// deleteUnusedVRF deletes a VRF without ports. An ADD of another pod whose
+// network has no binding may have put its veth there meanwhile; vinberod
+// does not know the port before its AC.
+func (p *Plugin) deleteUnusedVRF(ctx context.Context, daemon Daemon, vrf string) error {
+	used, err := p.Net.HasPorts(vrf)
+	if err != nil {
+		return err
+	}
+	if used {
+		return fmt.Errorf("it has ports")
+	}
+	return daemon.DeleteVRF(ctx, vrf)
 }
 
 // podAddress picks the IPv4 address from the IPAM result and the routes

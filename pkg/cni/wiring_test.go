@@ -45,6 +45,10 @@ type recorder struct {
 	// links are the host veths the fake netlink has (CreateVeth adds,
 	// DeleteVeth removes).
 	links map[string]bool
+	// vrfErr is what checking the VRF's device finds, and vrfPorts whether
+	// the VRF has ports.
+	vrfErr   error
+	vrfPorts bool
 	// ipamDels are the owners IPAM DEL released, in order, and
 	// ipamDelConfs the network configurations it read.
 	ipamDels     []Owner
@@ -119,6 +123,16 @@ func (f fakeNet) ConfigurePod(p PodConfig) error {
 }
 func (f fakeNet) EnslaveHost(hostIf, vrf string, _ uint32) error {
 	return f.r.do("enslave %s %s", hostIf, vrf)
+}
+
+// CheckVRF and HasPorts are not logged: most tests do not care.
+func (f fakeNet) CheckVRF(string, uint32, uint32) (err error) {
+	f.r.locked(func() { err = f.r.vrfErr })
+	return err
+}
+func (f fakeNet) HasPorts(string) (used bool, err error) {
+	f.r.locked(func() { used = f.r.vrfPorts })
+	return used, nil
 }
 func (f fakeNet) AddHostRoute(h HostConfig) error {
 	return f.r.do("route-add %s table=%d %s lladdr=%s", h.Veth, h.TableID, h.PodIP, h.PodMAC)
@@ -227,15 +241,21 @@ type fakeDaemon struct {
 	// ready: the VRF and its binding are there; known: the VRF is, without
 	// a device.
 	ready, known bool
+	// bindErr, when set, is EnsureBinding's answer.
+	bindErr error
 }
 
 // VRFReady and BindingReady find nothing, unless ready is set, so ADDs go on
 // to EnsureVRF and EnsureBinding.
-func (f *fakeDaemon) VRFReady(ctx context.Context, name string, _ uint32) (bool, error) {
+func (f *fakeDaemon) VRFReady(ctx context.Context, name string, _ uint32) (uint32, error) {
 	if err := f.r.hang(ctx, "vrf-show"); err != nil {
-		return false, err
+		return 0, err
 	}
-	return f.ready, f.r.do("rpc vrf-show %s", name)
+	var ifindex uint32
+	if f.ready {
+		ifindex = 7
+	}
+	return ifindex, f.r.do("rpc vrf-show %s", name)
 }
 func (f *fakeDaemon) BindingReady(_ context.Context, b Binding) (bool, error) {
 	return f.ready, f.r.do("rpc vrf-bgp-list %s", b.VRF)
@@ -250,6 +270,9 @@ func (f *fakeDaemon) DeleteVRF(_ context.Context, name string) error {
 	return f.r.do("rpc vrf-delete %s", name)
 }
 func (f *fakeDaemon) EnsureBinding(_ context.Context, b Binding) error {
+	if f.bindErr != nil {
+		return f.bindErr
+	}
 	return f.r.do("rpc vrf-bgp-bind %s %s %s", b.VRF, b.RD, b.Locator)
 }
 func (f *fakeDaemon) AddAC(_ context.Context, vrf, ifname string) (bool, error) {

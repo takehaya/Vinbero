@@ -61,7 +61,7 @@ pod から別 node の pod への packet は host veth の XDP で、pod の VRF
 | `rd` / `rts` / `locator` | 省略可 | BGP binding。3 つそろえて書きます。`rts[].family` は `vpnv4` / `vpnv6`、`direction` は `import` / `export` / `both` (省略時 `both`) |
 | `maxPrefixes` | 0 (無制限) | binding を作るときの広告数の上限 |
 | `deviceMode` | `generic` | host veth の XDP attach mode。`generic` / `driver` |
-| `mtu` | 1436 | veth 両端の MTU (1280..65535)。1280 未満の interface には kernel が IPv6 の状態を作らず、host veth を入口にした外側 IPv6 の経路の lookup が失敗するので、ADD は拒否します |
+| `mtu` | 1436 | veth 両端の MTU (1280..65535、0 は既定値)。1280 未満の interface には kernel が IPv6 の状態を作らず、host veth を入口にした外側 IPv6 の経路の lookup が失敗するので、ADD は拒否します |
 | `txChecksumOffload` | `false` | `true` にすると pod 側 interface の TX checksum offload を残します。既定では ADD が切ります ([pod の TX checksum offload](#pod-の-tx-checksum-offload)) |
 | `dataDir` | `/var/lib/vinbero/cni` | attachment の記録を置く directory。記録は container ID と interface 名ごとの file で、DEL と CHECK が読みます。ADD の network configuration と `CNI_ARGS` も記録し、DEL の来ない pod の片付けに使います ([pod が DEL なしに消えたとき](#pod-が-del-なしに消えたとき)) |
 | `opLog` | 無し | ADD / DEL / CHECK の 1 回ごとに JSON を 1 行追記する file の絶対 path ([操作の記録](#操作の記録)) |
@@ -82,7 +82,7 @@ ADD は次の順に進みます。
 1. attachment を、アドレス無しで `dataDir` に記録します。network configuration と `CNI_ARGS` を含むので、次の手順の途中で plugin や node が止まっても、DEL と掃除はこの記録で lease を解放できます。CNI の結果を保存していない sandbox に DEL を送らない runtime (containerd) でも、掃除が片付けます。IPAM ADD が失敗したときは、lease を書いた後に失敗したのかもしれないので、IPAM DEL を行い、記録を消してエラーを返します (IPAM plugin が無く、起動できなかったときは IPAM DEL を行いません)。IPAM plugin が応答の前に止まったとき (2 分の期限切れや signal) と、結果を読めず IPAM DEL も失敗したときは、lease が残っているかもしれないので記録を残し、DEL か掃除が lease を解放します
 2. IPAM ADD で IPv4 アドレスを得て、記録に書き足します。以降で失敗したときは DEL と同じ手順で巻き戻します
 3. veth を作り、pod 側の TX checksum offload を切ってから (`txChecksumOffload: true` なら切りません)、pod 側を設定します。作った直後の確認で失敗したときは、作った veth を消し、IPAM の lease と記録だけを戻します。消す前に veth が消えていても、消えたものとして扱います
-4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます。この ADD が VRF を作り、その後の bind を vinberod が拒否したときは、作った VRF を消します。誤った `tableId` の VRF が残ると、直した設定の ADD が失敗し続けるためです。vinberod は VRF の有無を自分の記録で答えます。device が Vinbero の外で消された場合や別の table で作り直された場合は、次の手順で ADD がその旨のエラーを返します。vinberod を再起動すると、記録にある device を作り直し、その VRF を指す SID も直します
+4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます。この ADD が VRF を作り、その後の bind を vinberod が拒否したときは、作った VRF を消します。誤った `tableId` の VRF が残ると、直した設定の ADD が失敗し続けるためです。ADD の前から kernel にあった VRF (`VrfCreate` は同じ名前の device を引き取ります) と、ほかの interface が入っている VRF は消しません。vinberod は VRF の有無を自分の記録で答えるので、ADD は bind の前に device を確かめます。device が Vinbero の外で消された、別の table で作り直された、同じ table で作り直された (ifindex が記録と違う) のどれかなら、その旨のエラーを返します。直すには vinberod を再起動します。再起動は、消えた device を作り直し、その VRF を指す SID も直します。同じ名前の device が VRF でないか別の table にある場合は、先にその device を消してください。残っていると vinberod は起動しません
 5. VRF の device が `tableId` の table を持つ VRF として host にあることを確かめ、host veth を enslave し、`VrfAcAdd`、`DeviceAttach` を呼びます。AC には、veth が消えたら vinberod が外す印 (`remove_with_interface`) を付けます
 6. 最後に VRF table へ /32 と neighbour を入れます。veth が data plane に載ってから広告が出ます
 
