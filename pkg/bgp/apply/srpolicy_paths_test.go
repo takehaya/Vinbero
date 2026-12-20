@@ -111,6 +111,31 @@ func TestSRPolicyTable_PathOfOneCandidatePrefersLowerOriginator(t *testing.T) {
 	}
 }
 
+// An NLRI is stood for by the path of its lowest Originator, whatever the
+// preferences of its paths; only then do candidates compare by preference.
+func TestSRPolicyTable_PreferenceComparesCandidatesNotPaths(t *testing.T) {
+	path := func(node string, dist, pref uint32, sid string) bgp.SRPolicy {
+		c := bgpCand(dist, pref, sid)
+		c.Originator = bgp.Originator{ASN: 65001, Node: netip.MustParseAddr(node)}
+		return policy(100, "2001:db8::2", c)
+	}
+	tbl, fm := newTestTable()
+	expect := func(step, segment string) {
+		t.Helper()
+		if got := installedTransport(tbl, fm); !slices.Equal(got, segs(segment)) {
+			t.Errorf("%s: transport = %v, want %s", step, got, segment)
+		}
+	}
+	tbl.apply(path("192.0.2.1", 1, 400, "fd00:a::"), srcA, false)
+	tbl.apply(path("192.0.2.2", 1, 300, "fd00:b::"), srcB, false)
+	tbl.apply(path("192.0.2.3", 2, 200, "fd00:c::"), srcB, false)
+	expect("all announced", "fd00:a::")
+	tbl.apply(path("192.0.2.1", 1, 100, "fd00:a::"), srcA, false)
+	expect("the first candidate's path at preference 100", "fd00:c::")
+	tbl.apply(path("192.0.2.1", 1, 100, "fd00:a::"), srcA, true)
+	expect("the first candidate over its other path", "fd00:b::")
+}
+
 // A path that cannot be installed does not stand in for one of the same NLRI
 // that can.
 func TestSRPolicyTable_UninstallablePathYieldsToOtherPeers(t *testing.T) {
@@ -148,7 +173,9 @@ func TestApplier_SRPolicySurvivesUntilLastPathIsWithdrawn(t *testing.T) {
 	event := func(src bgp.PathSource, withdraw bool) bgp.RouteEvent {
 		return bgp.RouteEvent{Family: bgp.FamilySRPolicyIPv6, Source: src, SRPolicy: &p, IsWithdraw: withdraw}
 	}
-	sources := []bgp.PathSource{srcA, srcB, srcB2}
+	// In this order each withdraw leaves a path that shares the peer address or
+	// the ADD-PATH identifier of the one withdrawn.
+	sources := []bgp.PathSource{srcB2, {Peer: srcA.Peer}, srcB}
 	for _, src := range sources {
 		a.Apply(event(src, false))
 	}
