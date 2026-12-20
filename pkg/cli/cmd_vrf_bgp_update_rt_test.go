@@ -57,6 +57,12 @@ func TestVrfBgpUpdateKeepsUnnamedRouteTargets(t *testing.T) {
 				"vpnv6": rtFamily("65000:1", "both", "65000:2", "export"),
 				"evpn":  rtFamily("65000:3", "both"),
 			}},
+		{"rt given once per direction replaces both", "blue", []string{"--rt", "evpn:65000:5:export", "--rt", "evpn:65000:6:import"},
+			map[string]*v1.VrfBgpFamily{
+				"vpnv4": rtFamily("65000:1", "both", "65000:2", "export"),
+				"vpnv6": rtFamily("65000:1", "both", "65000:2", "export"),
+				"evpn":  rtFamily("65000:5", "export", "65000:6", "import"),
+			}},
 		{"rt without a direction replaces the family", "blue", []string{"--rt", "evpn:65000:5", "--rt", "evpn:65000:6"},
 			map[string]*v1.VrfBgpFamily{
 				"vpnv4": rtFamily("65000:1", "both", "65000:2", "export"),
