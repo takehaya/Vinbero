@@ -138,6 +138,9 @@ func pathToRouteEventWithMetadata(p *apiutil.Path, bestKnown bool) (bgp.RouteEve
 	}
 	label := pathServiceLabel(p)
 	ev.EndpointBehavior = decodeEndpointBehavior(p.Attrs, label, tlvType)
+	if ev.MUP != nil {
+		ev.EndpointBehavior = ev.MUP.EndpointBehavior // an ISD may keep a transposed SID
+	}
 	ev.UnknownAttrs = decodeUnknownAttrs(p.Attrs)
 	ev.PrefixSIDSubSubTLVs = decodePrefixSIDSubSubTLVs(p.Attrs, label, tlvType)
 	ev.LargeCommunities = decodeLargeCommunities(p.Attrs)

@@ -35,6 +35,9 @@ func decodeMUPRoute(p *apiutil.Path) *bgp.MUPRoute {
 	switch rt := nlri.RouteTypeData.(type) {
 	case *gobgppkt.MUPInterworkSegmentDiscoveryRoute:
 		r.Type = bgp.MUPRouteTypeISD
+		if r.SRv6SID == "" {
+			r.SRv6SID, r.SIDStructure, r.EndpointBehavior = transposedMUPSID(p.Attrs)
+		}
 		r.RD = rdString(rt.RD)
 		r.Prefix = rt.Prefix.String()
 	case *gobgppkt.MUPDirectSegmentDiscoveryRoute:
@@ -88,9 +91,10 @@ func decodeMUPRoute(p *apiutil.Path) *bgp.MUPRoute {
 // endpoint behavior. All three come from one Information Sub-TLV of the SRv6
 // L3 Service TLV, as in decodeVPNRoute, so the structure and behavior always
 // describe the SID returned with them. MUP NLRIs carry no label field, so a
-// SID that signals a transposition cannot be rebuilt and is not usable. All
-// three are zero when the path has no usable SID, including one whose SID
-// Structure fails validation.
+// SID that signals a transposition cannot be rebuilt and is not usable
+// (transposedMUPSID tells what an ISD does with one). All three are zero when
+// the path has no usable SID, including one whose SID Structure fails
+// validation.
 func decodeMUPServiceSID(attrs []gobgppkt.PathAttributeInterface) (string, bgp.SIDStructure, uint16) {
 	sid, st, behavior, ok := srv6ServiceSID(attrs, serviceLabel{}, gobgppkt.TLVTypeSRv6L3Service)
 	if !ok {
@@ -101,6 +105,33 @@ func decodeMUPServiceSID(attrs []gobgppkt.PathAttributeInterface) (string, bgp.S
 		return "", bgp.SIDStructure{}, 0
 	}
 	return addr.String(), st, behavior
+}
+
+// transposedMUPSID returns the first SID of the path whose SID Structure
+// signals a transposition, as sent: without the transposed bits, which no
+// field of a MUP route carries. An ISD keeps it with its structure, because
+// the downlink layout refuses a transposition and an ISD refused there keeps
+// blocking a shorter ISD; dropping the SID here would send the sessions of
+// this ISD's prefix to the shorter one's gateway instead.
+func transposedMUPSID(attrs []gobgppkt.PathAttributeInterface) (string, bgp.SIDStructure, uint16) {
+	svc := firstServiceTLV(attrs, gobgppkt.TLVTypeSRv6L3Service)
+	if svc == nil {
+		return "", bgp.SIDStructure{}, 0
+	}
+	for _, sub := range svc.SubTLVs {
+		info, ok := sub.(*gobgppkt.SRv6InformationSubTLV)
+		if !ok {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(info.SID)
+		if !ok || !addr.Is6() {
+			continue
+		}
+		if st, ok := sidStructureOf(info, true); ok && st.TranspositionLen != 0 {
+			return addr.String(), st, info.EndpointBehavior
+		}
+	}
+	return "", bgp.SIDStructure{}, 0
 }
 
 // rdString renders a route distinguisher, tolerating a nil interface value.

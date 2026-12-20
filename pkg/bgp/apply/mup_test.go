@@ -1373,3 +1373,22 @@ func TestApplyMUP_T1ST_ZeroTEIDWithUnimportedRTRemovesSession(t *testing.T) {
 		t.Errorf("%d sessions tracked after a TEID 0 re-advertisement, want none", n)
 	}
 }
+
+// An ISD refused for its transposition keeps blocking a shorter ISD: the
+// sessions of its prefix must not move to the shorter one's gateway.
+func TestApplyMUP_TransposedISDBlocksShorterISD(t *testing.T) {
+	const (
+		rd  = "65100:1"
+		ue  = "10.1.0.1/32"
+		gnb = "172.16.0.1"
+	)
+	fh := newFakeHeadend()
+	a := newMUPApplier(t, fh)
+	a.Apply(mupISD(rd, "172.16.0.0/16", "fd00:b:0:1::", bgp.SIDStructure{}))
+	transposed := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 72, TranspositionLen: 8, TranspositionOffset: 48}
+	a.Apply(mupISD(rd, "172.16.0.0/24", "fd00:a::", transposed))
+	a.Apply(mupT1ST(rd, ue, gnb, 0x100, 9, ""))
+	if h, ok := fh.v4created[ue]; ok {
+		t.Errorf("downlink installed toward the shorter ISD: %+v", h)
+	}
+}
