@@ -471,10 +471,17 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 		if st.route.TEID != r.TEID {
 			return
 		}
-		if st.installedSID != "" {
-			a.uninstallMUPT1ST(st)
-		}
-		delete(a.mupT1ST, key)
+		a.removeMUPT1ST(key)
+		return
+	}
+	if r.TEID == 0 {
+		// The MUP draft makes a T1ST whose TEID is 0 malformed and asks for
+		// treat-as-withdraw (RFC 7606). Its NLRI's key is {RD, prefix}, and
+		// like any advertisement it replaces what the key held, so it
+		// removes the session whatever TEID that had, and installs nothing.
+		a.logger.Warn("MUP T1ST with TEID 0 is malformed; removing any previous session",
+			zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
+		a.removeMUPT1ST(key)
 		return
 	}
 	// Validate the parseable fields once here so a re-reconcile triggered by an
@@ -512,6 +519,19 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 	st.fam = fam
 	st.ownLayout = a.mupT1STOwnLayout(r, endpoint)
 	a.reconcileMUPT1ST(key)
+}
+
+// removeMUPT1ST uninstalls and forgets the session under key, if any. The
+// caller holds mupMu.
+func (a *Applier) removeMUPT1ST(key mupT1STKey) {
+	st, ok := a.mupT1ST[key]
+	if !ok {
+		return
+	}
+	if st.installedSID != "" {
+		a.uninstallMUPT1ST(st)
+	}
+	delete(a.mupT1ST, key)
 }
 
 // mupT1STOwnLayout derives the downlink argument layout of a T1ST's own SID

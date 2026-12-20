@@ -378,6 +378,8 @@ MUP は経路の種類で役割が分かれ、方向ごとにペアになりま�
 
 ペアは downlink が T1ST + ISD、uplink が T2ST + DSD です。T1ST は TEID を exact 値で運びますが、T2ST は TEID を可変長 prefix で運び (EndpointAddressLength が endpoint と TEID の有効ビットを覆う)、1 経路で TEID 範囲を集約できます。これが uplink の data plane の選択を決めます。
 
+TEID が 0 の T1ST は、MUP draft が malformed として treat-as-withdraw を求めるので、セッションとして扱いません。applier はその UE prefix ({RD, prefix}) のセッションを TEID によらず撤去し、何も install しません。
+
 ```mermaid
 flowchart LR
     T1ST["T1ST (downlink)"] --> ISD["ISD (MUP-GW 広報)<br/>endpoint で SID 解決"]

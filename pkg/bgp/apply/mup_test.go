@@ -1302,3 +1302,37 @@ func TestApplyMUP_T1ST_OwnSIDArgsOffset(t *testing.T) {
 		s.assertNoDownlink(t, fh)
 	})
 }
+
+// draft-mpmz-bess-mup-safi: a T1ST whose TEID is 0 is malformed and handled
+// as treat-as-withdraw. It installs no session, and an advertisement of the
+// UE prefix in that form removes the session an earlier one installed.
+func TestApplyMUP_T1ST_ZeroTEIDIsTreatedAsWithdraw(t *testing.T) {
+	const (
+		rd   = "65100:1"
+		ue   = "10.1.0.1/32"
+		ue2  = "10.1.0.2/32"
+		gnb  = "172.16.0.1"
+		isdP = "172.16.0.0/24"
+		isid = "fd00:a:0:1::"
+	)
+	fh := newFakeHeadend()
+	a := newMUPApplier(t, fh)
+	a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
+
+	a.Apply(mupT1ST(rd, ue2, gnb, 0, 9, ""))
+	if _, ok := fh.v4created[ue2]; ok {
+		t.Error("a T1ST with TEID 0 installed a downlink")
+	}
+
+	a.Apply(mupT1ST(rd, ue, gnb, 0x100, 9, ""))
+	if _, ok := fh.v4created[ue]; !ok {
+		t.Fatal("downlink not installed")
+	}
+	a.Apply(mupT1ST(rd, ue, gnb, 0, 9, ""))
+	if len(fh.v4deleted) != 1 || fh.v4deleted[0] != ue {
+		t.Errorf("a TEID 0 re-advertisement left the session; deleted=%v", fh.v4deleted)
+	}
+	if n := len(a.mupT1ST); n != 0 {
+		t.Errorf("%d sessions tracked, want none", n)
+	}
+}
