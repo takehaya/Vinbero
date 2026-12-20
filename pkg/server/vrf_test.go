@@ -488,6 +488,123 @@ func TestVrfServer_VanishedRuntimeACDoesNotBlockOthers(t *testing.T) {
 	}
 }
 
+// The interface of an AC the config declares vanishing while vinberod runs
+// must not fail the AC and policy operations of other VRFs, nor the removal of
+// that AC; a removal that fails puts it back as it was.
+func TestVrfServer_VanishedConfigACDoesNotBlockOthers(t *testing.T) {
+	s, prog := newTestVrfServer()
+	// Indexes no interface of the host has: the server asks the kernel
+	// whether the vanished one is still there under another name.
+	const base = 1 << 30
+	present := map[string]uint32{"eth1.100": base + 1, "veth-a": base + 2, "veth-b": base + 3}
+	s.resolve = func(n string) (uint32, error) {
+		if i, ok := present[n]; ok {
+			return i, nil
+		}
+		return 0, fmt.Errorf("%w: %s", vrf.ErrInterfaceGone, n)
+	}
+	// As the boot does: the config's AC, without a runtime mark.
+	cfg := vrf.AC{Interface: "eth1.100"}
+	if _, err := s.mgr.AddAC("tenant-cfg", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.mgr.Reconcile(s.resolve, prog); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	add := func(name string) error {
+		_, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+			Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: name, RemoveWithInterface: true},
+		}))
+		return err
+	}
+	remove := func(vrfName, name string) error {
+		_, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{
+			Name: vrfName, Ac: &v1.VrfAc{InterfaceName: name},
+		}))
+		return err
+	}
+	if err := add("veth-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	delete(present, "eth1.100")
+	if err := add("veth-b"); err != nil {
+		t.Errorf("add with a vanished config AC present: %v", err)
+	}
+	if err := remove("tenant-a", "veth-a"); err != nil {
+		t.Errorf("remove with a vanished config AC present: %v", err)
+	}
+	if _, err := s.VrfSetPolicy(ctx, connect.NewRequest(&v1.VrfSetPolicyRequest{
+		Policy: &v1.VrfPolicy{DefaultDeny: true},
+	})); err != nil {
+		t.Errorf("policy change with a vanished config AC present: %v", err)
+	}
+	if len(prog.mapping) != 1 || prog.mapping[bpf.IngressACKey{Ifindex: base + 3}] == 0 {
+		t.Errorf("mapping = %v, want only veth-b", prog.mapping)
+	}
+	if err := add("does-not-exist"); connect.CodeOf(err) != connect.CodeInternal {
+		t.Errorf("fresh add of a missing interface: %v, want Internal", err)
+	}
+	if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+		Name: "tenant-cfg", Ac: &v1.VrfAc{InterfaceName: cfg.Interface},
+	})); connect.CodeOf(err) != connect.CodeInternal {
+		t.Errorf("add of the vanished config AC: %v, want Internal", err)
+	}
+
+	resolve := s.resolve
+	s.resolve = func(string) (uint32, error) { return 0, errors.New("netlink busy") }
+	if err := remove("tenant-cfg", cfg.Interface); err == nil {
+		t.Error("remove succeeded without a reconcile")
+	}
+	s.resolve = resolve
+	if v, _ := s.mgr.Get("tenant-cfg"); !slices.Equal(v.ACs, []vrf.AC{cfg}) {
+		t.Errorf("ACs after the failed remove = %v, want the config AC back", v.ACs)
+	}
+	if err := add("veth-b"); err != nil {
+		t.Errorf("add after the failed remove: %v", err)
+	}
+	if err := remove("tenant-cfg", cfg.Interface); err != nil {
+		t.Errorf("remove of the vanished config AC: %v", err)
+	}
+}
+
+// The refused add of a vanished config AC still saves the removal of an AC
+// gone with its interface that its reconcile made.
+func TestVrfServer_RefusedConfigACAddSavesGoneACs(t *testing.T) {
+	s, prog := newTestVrfServer()
+	store := &lazyVrfStore{}
+	s.mgr.SetStore(store)
+	const base = 1 << 30
+	present := map[string]uint32{"eth1.100": base + 1, "vb-a": base + 2}
+	s.resolve = func(n string) (uint32, error) {
+		if i, ok := present[n]; ok {
+			return i, nil
+		}
+		return 0, fmt.Errorf("%w: %s", vrf.ErrInterfaceGone, n)
+	}
+	if _, err := s.mgr.AddAC("tenant-a", vrf.AC{Interface: "eth1.100"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.mgr.Reconcile(s.resolve, prog); err != nil {
+		t.Fatal(err)
+	}
+	add := func(ac *v1.VrfAc) error {
+		_, err := s.VrfAcAdd(context.Background(), connect.NewRequest(&v1.VrfAcAddRequest{Name: "tenant-a", Ac: ac}))
+		return err
+	}
+	if err := add(&v1.VrfAc{InterfaceName: "vb-a", RemoveWithInterface: true}); err != nil {
+		t.Fatal(err)
+	}
+	clear(present)
+	if err := add(&v1.VrfAc{InterfaceName: "eth1.100"}); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("add of the vanished config AC: %v, want Internal", err)
+	}
+	if last := store.saved[len(store.saved)-1].VRFs[0]; len(last.RuntimeACs) != 0 {
+		t.Errorf("saved %v, want vb-a removed", last.RuntimeACs)
+	}
+}
+
 // An unresolvable AC interface fails the reconcile (Internal); the failed add
 // is rolled back so the bad AC does not linger and poison every later
 // reconcile, and a subsequent valid add still succeeds.
