@@ -762,9 +762,9 @@ func testRuntimeACsGo(t *testing.T, configSkipped bool) {
 			t.Fatal(err)
 		}
 	}
-	goes := 2 * resolveTries
+	goes := 20
 	if configSkipped {
-		goes = resolveTries - 1
+		goes = 9 // a tenth run gives what the ninth gave
 	}
 	var names []string
 	for i := range goes {
@@ -790,6 +790,9 @@ func testRuntimeACsGo(t *testing.T, configSkipped bool) {
 		return k.resolve(n)
 	}, &fakeProg{}); err != nil {
 		t.Errorf("Reconcile while pods go: %v", err)
+	}
+	if v, _ := m.Get("a"); configSkipped && len(v.ACs) != 0 {
+		t.Errorf("ACs = %v, want none: the runs that count saw every pod gone", v.ACs)
 	}
 }
 
@@ -855,8 +858,8 @@ func TestManager_Reconcile_RuntimePortChangesInTheSecondRun(t *testing.T) {
 				return k.resolve(n)
 			}, fp)
 			if tc.want < 0 {
-				if !errors.Is(err, ErrInterfaceGone) {
-					t.Errorf("Reconcile = %v, programmed %v, want ErrInterfaceGone", err, fp.mapping)
+				if !errors.Is(err, ErrInterfaceGone) || !strings.Contains(err.Error(), `resolve "p"`) {
+					t.Errorf("Reconcile = %v, programmed %v, want ErrInterfaceGone for p", err, fp.mapping)
 				}
 				return
 			}
