@@ -518,20 +518,29 @@ func loadMapInto(r asm.Register, name string) asm.Instructions {
 }
 
 // What two paths bring into one block is joined: a value the analysis cannot
-// resolve on one of them, here what a kfunc returns, stays unresolved beside a
-// map of the other, and of two read-only maps the integrity map decides how bad
-// the write is.
+// resolve on one of them, here what a kfunc returns or the packet, stays
+// unresolved beside a map or the stack of the other, and of two read-only maps
+// the integrity map decides how bad the write is.
 func TestValidatePluginROWrites_JoinKeepsTheWorst(t *testing.T) {
 	store := asm.Instructions{asm.StoreImm(asm.R3, 0, 1, asm.Word)}
-	unresolved := asm.Instructions{kfuncCall("some_kfunc"), asm.Mov.Reg(asm.R3, asm.R0)}
-	for _, viaJump := range []bool{true, false} {
-		err := ValidatePluginProgram(joinAt(loadMapInto(asm.R3, "plugin_counter_map"), unresolved, viaJump, store), roSet())
-		if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "could not be resolved") {
-			t.Errorf("jump %v: a store through a pointer the scan could not resolve on one path: %v", viaJump, err)
-		}
-		err = ValidatePluginProgram(joinAt(unresolved, loadMapInto(asm.R3, "plugin_counter_map"), viaJump, store), roSet())
-		if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "could not be resolved") {
-			t.Errorf("jump %v, the other order: %v", viaJump, err)
+	kfunc := asm.Instructions{kfuncCall("some_kfunc"), asm.Mov.Reg(asm.R3, asm.R0)}
+	packet := asm.Instructions{asm.LoadMem(asm.R3, asm.R9, 0, asm.Word)}
+	stack := asm.Instructions{asm.Mov.Reg(asm.R3, asm.RFP), asm.Add.Imm(asm.R3, -8)}
+	for _, other := range []struct {
+		name string
+		ins  asm.Instructions
+	}{{"kfunc", kfunc}, {"packet", packet}} {
+		for _, known := range []asm.Instructions{loadMapInto(asm.R3, "plugin_counter_map"), stack} {
+			for _, viaJump := range []bool{true, false} {
+				err := ValidatePluginProgram(joinAt(known, other.ins, viaJump, store), roSet())
+				if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "could not be resolved") {
+					t.Errorf("%v or %s, jump %v: want the store refused as unresolved, got %v", known[0], other.name, viaJump, err)
+				}
+				err = ValidatePluginProgram(joinAt(other.ins, known, viaJump, store), roSet())
+				if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "could not be resolved") {
+					t.Errorf("%s or %v, jump %v: want the store refused as unresolved, got %v", other.name, known[0], viaJump, err)
+				}
+			}
 		}
 	}
 
