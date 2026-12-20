@@ -276,6 +276,21 @@ __{{prog}}_candidates() {
     compgen -W '$__vinbero_completion_opts' -- "$__vinbero_completion_cur"
 }
 
+# __{{prog}}_variables completes the name of a variable in the word $1 under
+# the cursor, as in ${name[1]}, where bash-completion is loaded, which reads the
+# word from cur.
+__{{prog}}_variables() {
+    [[ $1 == \$* ]] || return 1
+    local cur=$1 prev= 2>/dev/null || return 1
+    if declare -F _comp_compgen_variables >/dev/null; then
+        _comp_compgen_variables
+    elif declare -F _variables >/dev/null; then
+        _variables
+    else
+        return 1
+    fi
+}
+
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
         local __vinbero_completion_cur __vinbero_completion_line __vinbero_completion_word
@@ -303,6 +318,9 @@ __{{prog}}_bash_autocomplete() {
                     return 0
                 fi
             done
+        fi
+        if __{{prog}}_variables "$__vinbero_completion_cur"; then
+            return 0
         fi
         while read -r __vinbero_completion_line; do
             if [[ -n $__vinbero_completion_line ]]; then

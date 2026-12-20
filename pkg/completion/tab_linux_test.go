@@ -207,6 +207,27 @@ func TestRealZshTabCompletes(t *testing.T) {
 	}
 }
 
+// bash-completion completes the names of variables and the indexes of arrays.
+func TestRealBashTabCompletesVariables(t *testing.T) {
+	p := testProg
+	for _, sh := range interactiveShells() {
+		if !strings.Contains(sh.setup, bashCompletionPackage) {
+			continue
+		}
+		for _, tc := range []struct{ name, keys, want string }{
+			{"array index", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
+			{"array name", p + " --server ${SERVE\t", p + " --server ${SERVERS["},
+			{"variable name", p + " --server $SERVE\t", p + " --server $SERVERS"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := typeTab(t, sh, "SERVERS=(a b)", tc.keys); got != tc.want {
+					t.Errorf("TAB in %q left %q, want %q", tc.keys, got, tc.want)
+				}
+			})
+		}
+	}
+}
+
 // A word may use the shell's last regular expression match, and TAB keeps it.
 // bash-completion 2 itself overwrites it.
 func TestRealBashTabKeepsTheLastMatch(t *testing.T) {
