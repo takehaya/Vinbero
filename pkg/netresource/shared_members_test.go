@@ -3,6 +3,7 @@ package netresource
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -485,8 +486,11 @@ func TestReservedTableVrfLeavesMembers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := m2.Reconcile(); err == nil {
-				t.Fatal("Reconcile with vrf-res on the main table: want it refused")
+			// The repair the error names takes the VRF's ports out of the
+			// other records: with no master after the device is deleted, a
+			// port two records list may go to the other one.
+			if err := m2.Reconcile(); err == nil || !strings.Contains(err.Error(), "take the noted ports out of the other entries") {
+				t.Fatalf("Reconcile with vrf-res on the main table = %v, want it refused with the repair for its ports", err)
 			}
 			wantUnreachable(t, unix.RT_TABLE_MAIN, 0)
 			wantNoLink(t, "vrf-res")

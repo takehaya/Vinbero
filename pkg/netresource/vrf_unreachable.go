@@ -436,7 +436,7 @@ func (m *ResourceManager) refuseReservedTables() error {
 		if rerr := cleared[v.TableID]; rerr != nil {
 			err = fmt.Errorf("%w; a route Vinbero added to it is still there, remove it by hand: %w", err, rerr)
 		}
-		errs = append(errs, fmt.Errorf("reconcile vrf %s from state %s: %w (delete the VRF device, give the entry another table_id in the state file, and in the config if it declares one, or remove it, then restart)",
+		errs = append(errs, fmt.Errorf("reconcile vrf %s from state %s: %w (note the VRF device's ports and delete the device; give the entry another table_id in the state file, and in the config if it declares one, and take the noted ports out of the other entries and config members that list them, or remove the entry; then restart)",
 			v.Name, m.statePath, err))
 	}
 	m.mu.Unlock()
