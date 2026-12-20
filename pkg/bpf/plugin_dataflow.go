@@ -46,8 +46,9 @@ const (
 	// maxFlowFunctions is the kernel's limit on the functions of one program
 	// (BPF_MAX_SUBPROGS).
 	maxFlowFunctions = 256
-	// maxFlowBlocks bounds the memory: every block keeps a state, with an
-	// array of the stack slots (2 KiB) once the function stored to one.
+	// maxFlowBlocks bounds the memory: every block keeps a state of the
+	// registers (440 bytes) and, once the function stored to a slot, an array
+	// of the 64 stack slots (2.5 KiB), so at most about 200 MiB.
 	maxFlowBlocks = 1 << 16
 	// maxNamedCallbacks is how many functions that the program takes the
 	// address of are told apart. anyCode stands for the others.
