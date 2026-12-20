@@ -322,6 +322,18 @@ func headendV4TestOps(t *testing.T, n int) *MapOperations {
 	return m
 }
 
+// fastestOf3 runs f three times and returns its shortest run, so that a
+// timing comparison does not hang on one run the scheduler delayed.
+func fastestOf3(f func()) time.Duration {
+	best := time.Duration(1<<63 - 1)
+	for range 3 {
+		start := time.Now()
+		f()
+		best = min(best, time.Since(start))
+	}
+	return best
+}
+
 // The exact read checks its key in a few lookups. It used to walk the keys
 // from the first one, so a Delete of many prefixes another producer owns,
 // each of which takes an exact read, grew with the square of the map.
@@ -333,13 +345,13 @@ func TestHeadendExactReadDoesNotWalkTheMap(t *testing.T) {
 	m := headendV4TestOps(t, n)
 	var entry HeadendEntry
 	timeOf := func(read func(prefix string) error) time.Duration {
-		start := time.Now()
-		for i := 0; i < n; i += 10 {
-			if err := read(fmt.Sprintf("10.%d.%d.0/24", i/256, i%256)); err != nil {
-				t.Fatal(err)
+		return fastestOf3(func() {
+			for i := 0; i < n; i += 10 {
+				if err := read(fmt.Sprintf("10.%d.%d.0/24", i/256, i%256)); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		return time.Since(start)
+		})
 	}
 	lookups := timeOf(func(p string) error {
 		key, err := BuildHeadendV4Key(0, p)
@@ -368,27 +380,28 @@ func TestHeadendListingWithoutExactNextKey(t *testing.T) {
 	lpmNextKeyExact = func() bool { return false }
 	t.Cleanup(func() { lpmNextKeyExact = exact })
 
-	start := time.Now()
-	var (
-		key   HeadendV4Key
-		entry HeadendEntry
-		count int
-	)
-	iter := m.objs.HeadendV4Map.Iterate()
-	for iter.Next(&key, &entry) {
-		count++
-	}
-	if err := iter.Err(); err != nil {
-		t.Fatal(err)
-	}
-	walk := time.Since(start)
-
-	start = time.Now()
-	all, err := m.ListHeadendV4IDs()
-	if err != nil {
-		t.Fatal(err)
-	}
-	took := time.Since(start)
+	var count int
+	walk := fastestOf3(func() {
+		var (
+			key   HeadendV4Key
+			entry HeadendEntry
+		)
+		count = 0
+		iter := m.objs.HeadendV4Map.Iterate()
+		for iter.Next(&key, &entry) {
+			count++
+		}
+		if err := iter.Err(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	var all map[HeadendID]*HeadendEntry
+	took := fastestOf3(func() {
+		var err error
+		if all, err = m.ListHeadendV4IDs(); err != nil {
+			t.Fatal(err)
+		}
+	})
 	t.Logf("listing %v, one walk of %d keys %v", took, count, walk)
 	if len(all) != n {
 		t.Fatalf("listed %d entries, want %d", len(all), n)
