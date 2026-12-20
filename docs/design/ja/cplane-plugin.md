@@ -869,8 +869,8 @@ locator に閉じ込めたのは、SID が別 VRF の decap の裏へ逃げて s
 跨げるからで、next hop にはその跨ぎがありません。
 
 自由なのはどの address を指すかで、値の形は検査します。VPN 経路と IPv6 unicast 経路の
-next hop は global scope の IPv6 unicast address に限り、IPv4、link-local、`::` などは
-宣言の時点で拒否します。
+next hop は global scope の IPv6 unicast address に限り、IPv4、link-local、`::`、
+zone 付きの address などは宣言の時点で拒否します。
 prefix と SID の条件も含めて、operator の RPC と同じ規則です
 ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。
 

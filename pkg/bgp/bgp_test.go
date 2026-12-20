@@ -81,6 +81,8 @@ func TestValidateIPv6NextHop(t *testing.T) {
 		{in: "::ffff:192.0.2.1", wantErr: true}, // v4-in-6
 		{in: "::", wantErr: true},               // unspecified
 		{in: "::1", wantErr: true},              // loopback
+		{in: "127.0.0.1", wantErr: true},        // IPv4 loopback
+		{in: "0.0.0.0", wantErr: true},          // IPv4 unspecified
 		{in: "fe80::1", wantErr: true},          // link-local
 		{in: "ff02::1", wantErr: true},          // multicast
 		{in: "fd00:1::1%eth0", wantErr: true},   // zone, not on the wire

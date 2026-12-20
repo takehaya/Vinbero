@@ -26,7 +26,7 @@ func bgpCommand() *cli.Command {
 					&cli.StringFlag{Name: "rd", Required: true, Usage: "Route distinguisher, e.g. 65000:100"},
 					&cli.StringFlag{Name: "rts", Usage: "Route targets (comma-separated)"},
 					&cli.StringFlag{Name: "sid", Required: true, Usage: "SRv6 service SID (IPv6)"},
-					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (IPv6)"},
+					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (global-scope IPv6, no zone)"},
 					&cli.UintFlag{Name: "color", Usage: "Color Extended Community for SR Policy steering (0 = none)"},
 				},
 				Action: func(c *cli.Context) error {
@@ -57,7 +57,7 @@ func bgpCommand() *cli.Command {
 				Usage: "Advertise an IPv6 unicast route",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "prefix", Required: true, Usage: "IPv6 prefix CIDR"},
-					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (IPv6)"},
+					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (global-scope IPv6, no zone)"},
 				},
 				Action: func(c *cli.Context) error {
 					r := &v1.BgpUnicastRoute{
@@ -105,7 +105,7 @@ func bgpCommand() *cli.Command {
 					&cli.StringFlag{Name: "segments", Required: true, Usage: "Transport SID list (comma-separated IPv6)"},
 					&cli.UintFlag{Name: "preference", Usage: "Candidate path preference (0 = RFC default)"},
 					&cli.UintFlag{Name: "distinguisher", Usage: "Candidate path distinguisher"},
-					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (IPv6)"},
+					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (global-scope IPv6, no zone)"},
 				},
 				Action: func(c *cli.Context) error {
 					color, err := uint32Flag(c, "color")
@@ -447,9 +447,9 @@ func bgpCommand() *cli.Command {
 // command (next hop mandatory) and false for `mup create/update`, where an
 // omitted next hop defaults to bgp.global.next_hop server-side.
 func mupRouteFlags(requireNextHop bool) []cli.Flag {
-	nextHopUsage := "BGP next hop (IPv6)"
+	nextHopUsage := "BGP next hop (global-scope IPv6, no zone)"
 	if !requireNextHop {
-		nextHopUsage = "BGP next hop (IPv6); defaults to bgp.global.next_hop"
+		nextHopUsage = "BGP next hop (global-scope IPv6, no zone); defaults to bgp.global.next_hop"
 	}
 	return []cli.Flag{
 		&cli.StringFlag{Name: "route-type", Required: true, Usage: "isd | dsd | t1st | t2st"},
