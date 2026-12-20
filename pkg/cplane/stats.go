@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/ownership"
@@ -80,6 +82,9 @@ func limitOf(n int) (int, bool) {
 // that has nothing to do. These counters are what tell those apart, which
 // is the whole reason a sandboxed component needs them: nothing else about
 // it is observable.
+//
+// It is the caller's own copy: nothing in it shares memory with the running
+// registration, so editing it changes nothing about the plugin.
 type PluginStats struct {
 	Backend                                 string
 	NativeID, NativeVersion, NativeIdentity string
@@ -242,6 +247,11 @@ func (m *Manager) statsFor(p *plugin) PluginStats {
 	memory := instanceMemory(p.inst)
 	idle := !dead && !p.snapshotting && p.pendingSnapshots == 0 && !p.ops.inputRecoveryPending() && p.worker.idle()
 	m.mu.Unlock()
+	// What is returned must not reach the running registration. Its input
+	// policy decides what the plugin is delivered and delegated, and is what
+	// a later registration is compared with.
+	ownRegistrationAuthority(&reg)
+	reg.Input = proto.Clone(reg.Input).(*v1.CplaneInputPolicy)
 	families := make([]string, 0, len(reg.Families))
 	for _, family := range reg.Families {
 		families = append(families, string(family))
