@@ -68,7 +68,7 @@ static __noinline int plugin_end_process(struct xdp_md *ctx,
                                          struct sid_function_entry *entry,
                                          __u16 l3_offset)
 {
-    if (entry->flavor != 0)
+    if (entry->flavor > SRV6_LOCAL_FLAVOR_NONE) // neither unspecified nor NONE
         return XDP_DROP;
 
     void *data = (void *)(long)ctx->data;
