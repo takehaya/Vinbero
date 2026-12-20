@@ -16,9 +16,9 @@ compdef _{{prog}} {{prog}}
 
 # Matches a word whose expansion runs nothing: plain characters, backslash
 # escapes, quotes, and $name, ${name} or ${name[@]} outside single quotes. A "~"
-# at its start expands too. No "[" may stand in a word with a "$", other than in
-# ${name[1]} or ${name[@]}: zsh evaluates a subscript, which can run a
-# substitution in the value of a variable. A "$" is
+# at its start expands too. No "[" may stand in a word with a "$" unless it is
+# escaped or in single quotes, or in ${name[1]} or ${name[@]}: zsh evaluates a
+# subscript, which can run a substitution in the value of a variable. A "$" is
 # itself before a character that starts no expansion, also with a "+" between,
 # and at the end of the word or of the quotes. "$~", "$=" and "$^" are flags.
 __vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|"([^"\\$`]|\\.)*")+$|^([^['$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(["@*#?!$`\\~=^+-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(['\''"@*#?!$`\\~=^+'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
