@@ -330,13 +330,29 @@ func routeTargetString(rt gobgppkt.ExtendedCommunityInterface) string {
 	return rt.String()
 }
 
+// isRouteTarget reports whether c is a route target: sub-type 2 of the
+// transitive AS and IPv4 address types (RFC 4360 §4, RFC 5668 §3). Under other
+// types sub-type 2 is something else that can print like a route target, such
+// as the non-transitive types and the Direct Segment identifier of the BGP MUP
+// Extended Community, and would be matched against import route targets.
+func isRouteTarget(c gobgppkt.ExtendedCommunityInterface) bool {
+	typ, sub := c.GetTypes()
+	if sub != gobgppkt.EC_SUBTYPE_ROUTE_TARGET {
+		return false
+	}
+	switch typ {
+	case gobgppkt.EC_TYPE_TRANSITIVE_TWO_OCTET_AS_SPECIFIC,
+		gobgppkt.EC_TYPE_TRANSITIVE_IP4_SPECIFIC,
+		gobgppkt.EC_TYPE_TRANSITIVE_FOUR_OCTET_AS_SPECIFIC:
+		return true
+	}
+	return false
+}
+
 // decodeRouteTargets returns every route-target extended community on
 // the path, each in the canonical form of vpnid.ID, which is the one bindings
 // hold (e.g. "65000:100", "70000:100"). Non-RT
-// communities (Site-of-Origin etc.) share the same wire types and are
-// distinguished by sub-type. The BGP MUP Extended Community uses sub-type 2
-// for a Direct Segment identifier with a 4-octet AS, which prints like a
-// 4-octet AS route target, so its type is excluded.
+// communities (Site-of-Origin etc.) are left out, see isRouteTarget.
 func decodeRouteTargets(attrs []gobgppkt.PathAttributeInterface) []string {
 	var rts []string
 	for _, a := range attrs {
@@ -345,7 +361,7 @@ func decodeRouteTargets(attrs []gobgppkt.PathAttributeInterface) []string {
 			continue
 		}
 		for _, c := range ec.Value {
-			if typ, sub := c.GetTypes(); sub == gobgppkt.EC_SUBTYPE_ROUTE_TARGET && typ != gobgppkt.EC_TYPE_MUP {
+			if isRouteTarget(c) {
 				rts = append(rts, routeTargetString(c))
 			}
 		}

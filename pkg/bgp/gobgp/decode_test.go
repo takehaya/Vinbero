@@ -129,6 +129,23 @@ func TestDecodeRouteTargets_SkipsMUPFourOctetAS(t *testing.T) {
 	}
 }
 
+// A non-transitive community with sub-type 2 prints like a route target and is
+// none, so it must not place a route in a VRF.
+func TestDecodeRouteTargets_SkipsNonTransitive(t *testing.T) {
+	v4, err := gobgppkt.NewIPv4AddressSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, netip.MustParseAddr("192.0.2.1"), 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ec := &gobgppkt.PathAttributeExtendedCommunities{Value: []gobgppkt.ExtendedCommunityInterface{
+		gobgppkt.NewTwoOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 65000, 100, false),
+		gobgppkt.NewFourOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 70000, 100, false),
+		v4,
+	}}
+	if got := decodeRouteTargets([]gobgppkt.PathAttributeInterface{ec}); got != nil {
+		t.Errorf("decodeRouteTargets = %v, want none", got)
+	}
+}
+
 func TestDecodeRouteTargets_None(t *testing.T) {
 	if got := decodeRouteTargets(nil); got != nil {
 		t.Errorf("decodeRouteTargets(nil) = %v, want nil", got)
