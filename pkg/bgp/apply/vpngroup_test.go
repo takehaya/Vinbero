@@ -2,7 +2,9 @@ package apply
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"go.uber.org/zap"
@@ -290,5 +292,274 @@ func TestVPNGroup_FailedTriggerWriteThenRevertRewritesGroup(t *testing.T) {
 	}
 	if sids := groupSIDs(t, fh, groupID); len(sids) != 1 || sids[0] != "fd00:1:1:a::" {
 		t.Fatalf("group after the tracked pass = %v, want only fd00:1:1:a::", sids)
+	}
+}
+
+// A prefix whose group write failed (ecmp_group_map full) waits for room.
+// Removing another prefix's group frees that room, so the applier asks for
+// the tracked pass at once, and the pass writes the waiting prefix. A removal
+// while no prefix waits asks for nothing.
+func TestVPNGroup_FreedGroupAsksForTheWaitingWrite(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	asked := 0
+	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if asked != 0 {
+		t.Fatalf("capacity retry asked for %d times with no write waiting, want 0", asked)
+	}
+
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnEvent("10.2.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	if _, ok := fh.v4created["10.2.0.0/24"]; ok {
+		t.Fatal("prefix written although its group write failed")
+	}
+	fh.putEcmpErr = nil
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if asked != 1 {
+		t.Fatalf("capacity retry asked for %d times after a group was freed, want 1", asked)
+	}
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if _, ok := fh.v4created["10.2.0.0/24"]; !ok {
+		t.Fatal("the tracked pass did not write the waiting prefix")
+	}
+	a.Apply(vpnEvent("10.2.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if asked != 1 {
+		t.Errorf("capacity retry asked for %d times once nothing waits, want 1", asked)
+	}
+}
+
+// fillPathBound advertises maxPathsPerDest paths for prefix, from as many
+// PEs, with SIDs fd00:1:1:100:: upwards (which sort in that order).
+func fillPathBound(a *Applier, prefix string) {
+	for i := range maxPathsPerDest {
+		a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", i), fmt.Sprintf("fd00:1:1:1%02x::", i),
+			fmt.Sprintf("fd00::%x", i+1), false))
+	}
+}
+
+// At maxPathsPerDest a prefix keeps the paths that come first in the member
+// order, not the ones that arrived first: a path that comes before the last
+// one pushes that one out, and is programmed if it is among the members.
+func TestVPNGroup_PathBoundKeepsThePathsInMemberOrder(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	fillPathBound(a, "10.0.0.0/24")
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:900", "fd00:1:1:0::", "fd00::900", false))
+
+	trigger := fh.v4created["10.0.0.0/24"]
+	sids := groupSIDs(t, fh, trigger.GroupId)
+	if sids[0] != "fd00:1:1::" {
+		t.Fatalf("members = %v, want the path that comes first, fd00:1:1::, among them", sids)
+	}
+	dk := vpnDestKey{family: bgp.FamilyVPNv4, prefix: "10.0.0.0/24"}
+	d := a.vpnGroups.dests[dk]
+	if len(d.paths) != maxPathsPerDest {
+		t.Fatalf("tracked paths = %d, want %d", len(d.paths), maxPathsPerDest)
+	}
+	last := vpnPathKey{rd: fmt.Sprintf("65000:%d", maxPathsPerDest-1),
+		source: bgp.PathSource{Peer: netip.MustParseAddr(fmt.Sprintf("fd00::%x", maxPathsPerDest))}}
+	if _, ok := d.paths[last]; ok {
+		t.Error("the path that comes last was kept")
+	}
+	if p := a.vpnGroups.placed[vpnRouteKey{family: bgp.FamilyVPNv4, prefix: "10.0.0.0/24", path: last}]; len(p) != 0 {
+		t.Errorf("the pushed-out path is still recorded as placed in %v", p)
+	}
+}
+
+// A path left out at maxPathsPerDest is not recorded. Once a withdraw makes
+// room the applier asks for a replay of its family, which delivers it again,
+// and the prefix takes it.
+func TestVPNGroup_PathLeftOutIsReplayedWhenRoomFrees(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	var asked [][]bgp.Family
+	a.SetCapacityRetry(func(f []bgp.Family) { asked = append(asked, f) })
+	fillPathBound(a, "10.0.0.0/24")
+	late := vpnEvent("10.0.0.0/24", "65000:900", "fd00:1:1:f00::", "fd00::900", false)
+	a.Apply(late)
+	dk := vpnDestKey{family: bgp.FamilyVPNv4, prefix: "10.0.0.0/24"}
+	lateKey := vpnPathKey{rd: "65000:900", source: late.Source}
+	if _, ok := a.vpnGroups.dests[dk].paths[lateKey]; ok {
+		t.Fatal("a path beyond the bound that comes last was kept")
+	}
+	if len(asked) != 0 {
+		t.Fatalf("asked for %v before there was room", asked)
+	}
+
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:0", "fd00:1:1:100::", "fd00::1", true))
+	if len(asked) != 1 || !slices.Equal(asked[0], []bgp.Family{bgp.FamilyVPNv4}) {
+		t.Fatalf("asked for %v after the withdraw made room, want a replay of vpnv4", asked)
+	}
+	a.Apply(late) // what the replay delivers again
+	if _, ok := a.vpnGroups.dests[dk].paths[lateKey]; !ok {
+		t.Fatal("the path delivered again by the replay was not taken")
+	}
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:101::", "fd00::2", true))
+	if len(asked) != 1 {
+		t.Errorf("asked again (%v) although no path was left out since", asked)
+	}
+}
+
+// A prefix refused at maxTrackedVPNDests is not recorded. Once a prefix is
+// retired the applier asks for a replay of the refused family, which
+// delivers the prefix again, and it is written.
+func TestVPNGroup_PrefixRefusedIsReplayedWhenRoomFrees(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	var asked [][]bgp.Family
+	a.SetCapacityRetry(func(f []bgp.Family) { asked = append(asked, f) })
+	for i := range maxTrackedVPNDests {
+		a.Apply(vpnEvent(fmt.Sprintf("10.%d.%d.0/24", i/256, i%256), "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	}
+	refused := vpnEvent("11.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false)
+	a.Apply(refused)
+	if _, ok := fh.v4created["11.0.0.0/24"]; ok {
+		t.Fatal("a prefix beyond the bound was written")
+	}
+
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if len(asked) != 1 || !slices.Equal(asked[0], []bgp.Family{bgp.FamilyVPNv4}) {
+		t.Fatalf("asked for %v after a prefix was retired, want a replay of vpnv4", asked)
+	}
+	a.Apply(refused) // what the replay delivers again
+	if _, ok := fh.v4created["11.0.0.0/24"]; !ok {
+		t.Fatal("the prefix delivered again by the replay was not written")
+	}
+}
+
+// Removing a trigger that was written makes room in the trigger map even when
+// the group removal after it fails, and a prefix whose trigger write failed
+// waits for that room.
+func TestVPNGroup_FreedTriggerAsksForTheWaitingWrite(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	asked := 0
+	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.createErr = errors.New("headend map full")
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.createErr = nil
+
+	fh.delEcmpErr = errors.New("map busy")
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if asked != 1 {
+		t.Fatalf("capacity retry asked for %d times after a trigger was removed, want 1", asked)
+	}
+}
+
+// Retiring a prefix that never wrote its group or trigger frees no room, so
+// it does not ask for a pass for another prefix that waits for room.
+func TestVPNGroup_RetiringAnUnwrittenPrefixAsksForNothing(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	asked := 0
+	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if asked != 0 {
+		t.Errorf("capacity retry asked for %d times although nothing was in the data plane, want 0", asked)
+	}
+}
+
+// Room freed before the retry is installed is handed to it when it is: the
+// daemon starts BGP before the RPC server that installs it.
+func TestVPNGroup_RoomFreedBeforeTheRetryIsSetIsHandedOver(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	fillPathBound(a, "10.0.0.0/24")
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:900", "fd00:1:1:f00::", "fd00::900", false))
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:0", "fd00:1:1:100::", "fd00::1", true))
+
+	var asked [][]bgp.Family
+	a.SetCapacityRetry(func(f []bgp.Family) { asked = append(asked, f) })
+	if len(asked) != 1 || !slices.Equal(asked[0], []bgp.Family{bgp.FamilyVPNv4}) {
+		t.Fatalf("asked for %v when the retry was set, want a replay of vpnv4", asked)
+	}
+}
+
+// A path at the bound updated to a SID that comes after a path left out
+// could break the member order: the applier asks for a replay, and the path
+// left out pushes the updated one out.
+func TestVPNGroup_PathMovedPastALeftOutOneAsksForReplay(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	var asked [][]bgp.Family
+	a.SetCapacityRetry(func(f []bgp.Family) { asked = append(asked, f) })
+	fillPathBound(a, "10.0.0.0/24")
+	leftOut := vpnEvent("10.0.0.0/24", "65000:900", "fd00:1:1:1ff::", "fd00::900", false)
+	a.Apply(leftOut)
+
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:0", "fd00:1:1:2ff::", "fd00::1", false))
+	if len(asked) != 1 || !slices.Equal(asked[0], []bgp.Family{bgp.FamilyVPNv4}) {
+		t.Fatalf("asked for %v after the update, want a replay of vpnv4", asked)
+	}
+	a.Apply(leftOut) // what the replay delivers again
+	d := a.vpnGroups.dests[vpnDestKey{family: bgp.FamilyVPNv4, prefix: "10.0.0.0/24"}]
+	if _, ok := d.paths[vpnPathKey{rd: "65000:900", source: leftOut.Source}]; !ok {
+		t.Error("the path left out was not taken back")
+	}
+	moved := vpnPathKey{rd: "65000:0", source: bgp.PathSource{Peer: netip.MustParseAddr("fd00::1")}}
+	if _, ok := d.paths[moved]; ok {
+		t.Error("the updated path that comes last was kept")
+	}
+}
+
+// Removing a group that was written makes room in ecmp_group_map even when
+// the prefix's trigger was never written.
+func TestVPNGroup_FreedGroupAloneAsksForTheWaitingWrite(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	asked := 0
+	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+	fh.createErr = errors.New("headend map full")
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.createErr = nil
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.putEcmpErr = nil
+	if asked != 0 {
+		t.Fatalf("capacity retry asked for %d times before anything was removed", asked)
+	}
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if asked != 1 {
+		t.Errorf("capacity retry asked for %d times after the group was removed, want 1", asked)
+	}
+}
+
+// A steered path pushed out at the bound releases its SR Policy reference,
+// and a replay that delivers it again while it still comes last leaves it out.
+func TestVPNGroup_EvictedPathReleasesItsPolicy(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	for i := range maxPathsPerDest - 1 {
+		a.Apply(vpnEvent("10.0.0.0/24", fmt.Sprintf("65000:%d", i), fmt.Sprintf("fd00:1:1:1%02x::", i),
+			fmt.Sprintf("fd00::%x", i+1), false))
+	}
+	steered := vpnEvent("10.0.0.0/24", "65000:800", "fd00:1:1:f00::", "fd00::800", false)
+	steered.VPN.Color = 100
+	a.Apply(steered)
+	key := policyKey{color: 100, endpoint: netip.MustParseAddr("fd00::800")}
+	if st := a.srPolicy.byKey[key]; st == nil || st.refs != 1 {
+		t.Fatalf("policy state before the eviction = %+v, want one reference", st)
+	}
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:900", "fd00:1:1:0::", "fd00::900", false))
+	if st := a.srPolicy.byKey[key]; st != nil && st.refs != 0 {
+		t.Errorf("the pushed-out path still holds %d references", st.refs)
+	}
+	a.Apply(steered) // a replay delivers it again
+	d := a.vpnGroups.dests[vpnDestKey{family: bgp.FamilyVPNv4, prefix: "10.0.0.0/24"}]
+	if _, ok := d.paths[vpnPathKey{rd: "65000:800", source: steered.Source}]; ok {
+		t.Error("the path that still comes last was taken back")
+	}
+	if st := a.srPolicy.byKey[key]; st != nil && st.refs != 0 {
+		t.Errorf("the path left out again holds %d references", st.refs)
 	}
 }

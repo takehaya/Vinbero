@@ -54,6 +54,13 @@ type trackedRetrySetter interface {
 	SetTrackedRetry(func())
 }
 
+// capacityRetrySetter is the part of *apply.Applier that reports room freed
+// while a failed write or a refused route waits for it, so the replayer runs
+// the tracked pass, or replays the refused routes' families, at once.
+type capacityRetrySetter interface {
+	SetCapacityRetry(func([]bgp.Family))
+}
+
 // sourceLocatorHooks wraps the locator add and delete with what the BGP
 // source locator (bgp.global.source_locator) needs. Every headend entry the
 // applier writes takes its encapsulation source from that locator, and the

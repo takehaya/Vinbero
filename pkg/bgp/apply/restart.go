@@ -139,8 +139,13 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	a.sweepRetainedVPNLocked(r, &out, &errs)
 	left := out.Failed > 0
 	a.flushTrackedFailure(&left)
+	// The earlier run's groups share ecmp_group_map with this run's: a
+	// destination whose group did not fit beside them fits now.
+	a.flushVPNFreedLocked()
 	a.vpnMu.Unlock()
 	a.sweepRetainedUnicast(r, &out, &errs)
+	// What failed of these is pending in the unicast state now.
+	r.unicast = nil
 	return out, errors.Join(errs...)
 }
 
@@ -214,49 +219,39 @@ func (a *Applier) sweepUnicastPrefix(p netip.Prefix) unicastSweep {
 
 // sweepRetainedVPNLocked removes the earlier run's triggers this run does not
 // track, then its groups, and keeps in r and retainedIDs what it could not
-// remove. A trigger of a destination this run tracks with a path is this
-// run's from then on and is dropped from r; one whose last path went away is
-// removed like the others. A group whose trigger could not be removed stays,
-// so the trigger keeps forwarding over it. An entry another owner holds by
-// now is not the earlier run's any more and is dropped from r. With nothing
-// left, the retained state is dropped. Callers hold vpnMu.
+// remove (see sweepRetainedTriggerLocked for the triggers of destinations
+// this run tracks). A group stays while a trigger of the earlier run may
+// still name it and cannot be removed yet, so the trigger keeps forwarding
+// over it. An entry another owner holds by now is not the earlier run's any
+// more and is dropped from r. With nothing left, the retained state is
+// dropped. Callers hold vpnMu.
 func (a *Applier) sweepRetainedVPNLocked(r *retainedState, out *RetainedSweep, errs *[]error) {
-	held := make(map[vpnDestKey]struct{}, len(a.vpnGroups.dests))
+	dests := make(map[vpnDestKey]*vpnDest, len(a.vpnGroups.dests))
 	inUse := make(map[uint32]struct{}, len(a.vpnGroups.dests))
 	for dk, d := range a.vpnGroups.dests {
 		inUse[d.groupID] = struct{}{}
-		if len(d.paths) > 0 {
-			held[vpnDestKey{vrf: dk.vrf, family: dk.family, prefix: canonicalPrefix(dk.prefix)}] = struct{}{}
-		}
+		dests[vpnDestKey{vrf: dk.vrf, family: dk.family, prefix: canonicalPrefix(dk.prefix)}] = d
 	}
+	stuck, waiting := false, false
 	for dk := range r.triggers {
-		if _, ok := held[dk]; ok {
-			delete(r.triggers, dk)
-			continue
+		switch a.sweepRetainedTriggerLocked(r, dk, dests[dk], out, errs) {
+		case triggerStuck:
+			stuck = true
+		case triggerRetiring:
+			waiting = true
 		}
-		err := a.deleteTrigger(dk.vrf, dk.family, dk.prefix)
-		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
-			a.logger.Warn("graceful restart: a VPN trigger of the earlier run has another owner by now; leaving it",
-				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
-			delete(r.triggers, dk)
-			continue
-		}
-		if err != nil {
-			out.Failed++
-			*errs = append(*errs, fmt.Errorf("VPN trigger vrf %d %s: %w", dk.vrf, dk.prefix, err))
-			continue
-		}
-		delete(r.triggers, dk)
-		out.Triggers++
 	}
-	if len(r.triggers) > 0 {
+	if stuck || waiting {
 		// Which group a trigger names is not recorded, so a trigger that
 		// stayed keeps every group: removing the wrong one would send its
 		// traffic to the fallback, removing the right one is all it saves.
-		a.logger.Warn("graceful restart: some VPN triggers of the earlier run could not be removed; keeping its ECMP groups")
-		out.Failed += len(a.vpnGroups.retainedIDs)
+		a.logger.Warn("graceful restart: some VPN triggers of the earlier run could not be removed yet; keeping its ECMP groups")
+		if stuck {
+			out.Failed += len(a.vpnGroups.retainedIDs)
+		}
 		return
 	}
+
 	owner := a.vpnGroups.groupOwner()
 	var kept []uint32
 	for _, id := range a.vpnGroups.retainedIDs {
@@ -276,9 +271,102 @@ func (a *Applier) sweepRetainedVPNLocked(r *retainedState, out *RetainedSweep, e
 			continue
 		}
 		out.Groups++
+		a.vpnGroups.freed = true
 	}
 	a.vpnGroups.retainedIDs = kept
-	if len(kept) == 0 {
+	if len(kept) == 0 && len(r.triggers) == 0 {
 		a.retained = nil
 	}
+}
+
+// retainedTriggerState is what sweepRetainedTriggerLocked found for one
+// trigger of the earlier run.
+type retainedTriggerState int
+
+const (
+	triggerDone     retainedTriggerState = iota // removed, or not the earlier run's any more
+	triggerStuck                                // its removal failed
+	triggerRetiring                             // its destination's retirement removes it
+	triggerPending                              // its destination writes it again
+)
+
+// sweepRetainedTriggerLocked handles the earlier run's trigger at dk, whose
+// destination this run tracks as d (nil when it does not). A trigger this
+// run wrote again is this run's and is dropped from r. One of a destination
+// with paths that has not written it yet stays recorded but holds no group
+// back: its new group may not fit beside the earlier ones, and until it is
+// written the trigger forwards over its own fallback segments. One of a
+// destination whose last path went away is left to the retirement, which
+// removes it, and holds the groups back meanwhile. The others are removed.
+// Callers hold vpnMu.
+func (a *Applier) sweepRetainedTriggerLocked(r *retainedState, dk vpnDestKey, d *vpnDest, out *RetainedSweep, errs *[]error) retainedTriggerState {
+	switch {
+	case d != nil && d.triggerWritten:
+		delete(r.triggers, dk)
+		return triggerDone
+	case d != nil && len(d.paths) > 0:
+		return triggerPending
+	case d != nil && a.triggerStillOursLocked(dk):
+		return triggerRetiring
+	case d != nil:
+		delete(r.triggers, dk)
+		return triggerDone
+	}
+	err := a.deleteTrigger(dk.vrf, dk.family, dk.prefix)
+	if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+		a.logger.Warn("graceful restart: a VPN trigger of the earlier run has another owner by now; leaving it",
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
+		delete(r.triggers, dk)
+		return triggerDone
+	}
+	if err != nil {
+		out.Failed++
+		*errs = append(*errs, fmt.Errorf("VPN trigger vrf %d %s: %w", dk.vrf, dk.prefix, err))
+		return triggerStuck
+	}
+	delete(r.triggers, dk)
+	out.Triggers++
+	a.vpnGroups.freed = true
+	return triggerDone
+}
+
+// triggerStillOursLocked reports whether the trigger at dk is in place under
+// this applier's owner, or may be (the owner could not be read). One that is
+// gone, or that another owner holds by now, is no earlier run's trigger, and
+// no retirement removes it. Callers hold vpnMu.
+func (a *Applier) triggerStillOursLocked(dk vpnDestKey) bool {
+	get := a.headend.GetHeadendV4OwnerIn
+	if dk.family == bgp.FamilyVPNv6 {
+		get = a.headend.GetHeadendV6OwnerIn
+	}
+	owner, ok, err := get(dk.vrf, dk.prefix)
+	if err != nil {
+		return true
+	}
+	return ok && owner == bpf.OwnerBGPVPN(a.localASN, "")
+}
+
+// dropRetainedTriggerLocked records that the trigger at dk is gone or this
+// run's own, removed or written by this run, and reports whether it was a
+// trigger of the earlier run. When that was the last thing the sweep waited
+// for, the retained state is dropped, or the tracked pass is asked for to
+// remove the earlier groups it held back. Callers hold vpnMu.
+func (a *Applier) dropRetainedTriggerLocked(dk vpnDestKey) bool {
+	r := a.retained
+	if r == nil {
+		return false
+	}
+	k := vpnDestKey{vrf: dk.vrf, family: dk.family, prefix: canonicalPrefix(dk.prefix)}
+	if _, ok := r.triggers[k]; !ok {
+		return false
+	}
+	delete(r.triggers, k)
+	switch {
+	case !r.swept || len(r.triggers) > 0:
+	case len(a.vpnGroups.retainedIDs) == 0:
+		a.retained = nil
+	default:
+		a.vpnWriteFailed = true
+	}
+	return true
 }

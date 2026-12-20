@@ -237,6 +237,9 @@ func (s *Server) Setup() {
 		if r, ok := s.tracked.(trackedRetrySetter); ok {
 			r.SetTrackedRetry(s.replayer.requestTrackedAfterFailure)
 		}
+		if r, ok := s.tracked.(capacityRetrySetter); ok {
+			r.SetCapacityRetry(s.replayer.requestAfterFree)
+		}
 		// An EVPN route whose bridge domain had no free peer index left in
 		// the range it needs is not retried on its own: freeing an index of
 		// that range replays the EVPN routes, which installs it.

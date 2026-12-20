@@ -11,6 +11,7 @@ package apply
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"sync"
@@ -136,6 +137,10 @@ type Applier struct {
 	onTrackedFailure atomic.Pointer[func()]
 	// missedTrackedFailure records a failure from before SetTrackedRetry.
 	missedTrackedFailure atomic.Bool
+	// onCapacityFreed asks for a tracked pass, or a replay of VPN families,
+	// at once and outside the retry's cool-down, when room a failed write or
+	// a refused route waits for was freed (see SetCapacityRetry).
+	onCapacityFreed atomic.Pointer[func([]bgp.Family)]
 	// replaying is set while ReplayAndReconcile delivers its replay. The
 	// tracked pass that follows the replay reports what failed, so those
 	// deliveries do not ask for a retry of their own.
@@ -352,6 +357,47 @@ func (a *Applier) SetTrackedRetry(f func()) {
 	}
 }
 
+// SetCapacityRetry installs what the applier calls when it freed room that
+// something waits for. It removed an ECMP group or a VPN trigger while a VPN
+// prefix waits for a write that failed: the failure may have been for want of
+// that room (a full ecmp_group_map, a graceful restart whose earlier groups
+// took the room), so f is called with no family and asks for the tracked
+// pass. Or a removal made room for VPN routes a bound refused, which are not
+// tracked: f is called with their families and asks for a replay of those,
+// which runs the tracked pass after it. Either way the work runs now, not at
+// the end of a retry cool-down. f must not block or call back into the
+// applier. What was freed before it is set is handed to f when it is set.
+func (a *Applier) SetCapacityRetry(f func(replay []bgp.Family)) {
+	a.onCapacityFreed.Store(&f)
+	a.vpnMu.Lock()
+	defer a.vpnMu.Unlock()
+	a.flushVPNFreedLocked()
+}
+
+// flushVPNFreedLocked hands what the holder of vpnMu freed to the capacity
+// retry: the families with refused routes that have room now, and the
+// tracked pass when a group or trigger was removed (vpnGroupTable.freed)
+// while a destination waits for a write that failed. During a replay it
+// leaves the record for the tracked pass that follows the replay. Callers
+// hold vpnMu.
+func (a *Applier) flushVPNFreedLocked() {
+	t := a.vpnGroups
+	if a.replaying.Load() {
+		return
+	}
+	f := a.onCapacityFreed.Load()
+	if f == nil {
+		return
+	}
+	tracked := t.freed && t.writeWaiting()
+	t.freed = false
+	families := slices.Sorted(maps.Keys(t.replay))
+	clear(t.replay)
+	if len(families) > 0 || tracked {
+		(*f)(families)
+	}
+}
+
 // flushTrackedFailure hands a recorded failure to the retry, and clears it.
 // The caller holds the lock that guards *failed, if one does. Deliveries of a
 // replay do not ask: the tracked pass after the replay reports what is still
@@ -403,7 +449,9 @@ func (a *Applier) removeVPNPath(dk vpnDestKey, pk vpnPathKey) bool {
 	if d == nil {
 		return true
 	}
-	return a.reconcileVPNGroup(dk, d) || a.vpnGroups.dests[dk] == nil
+	ok := a.reconcileVPNGroup(dk, d) || a.vpnGroups.dests[dk] == nil
+	a.vpnGroups.roomAfterRemoval(dk)
+	return ok
 }
 
 // removeVPNRoute takes one received path out of every VRF it is placed in
@@ -464,6 +512,7 @@ func (a *Applier) applyVPN(vr *bgp.VPNRoute, src bgp.PathSource, withdraw bool, 
 	a.vpnMu.Lock()
 	defer a.vpnMu.Unlock()
 	defer a.flushTrackedFailure(&a.vpnWriteFailed)
+	defer a.flushVPNFreedLocked()
 	// The VRF ids resolved below stay valid until the writes are done: a VRF
 	// cannot start its deletion meanwhile (vrf.Manager.HoldIDs).
 	release := a.vrfBindings.VRF().HoldIDs()
@@ -552,6 +601,10 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	// remove is only for the reference the previous advertisement of THIS
 	// path held; upsert below re-adds it, so the destination it returns is
 	// deliberately ignored.
+	var old *vpnPath
+	if d := a.vpnGroups.dests[dk]; d != nil {
+		old = d.paths[pk]
+	}
 	_, replaced := a.vpnGroups.remove(dk, pk)
 	if want != nil {
 		a.srPolicy.ref(want.color, want.endpoint)
@@ -559,20 +612,36 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	if replaced != nil {
 		a.srPolicy.unref(replaced.color, replaced.endpoint)
 	}
-	d, ok := a.vpnGroups.upsert(dk, pk, path)
+	d, evicted, ok := a.vpnGroups.upsert(dk, pk, path)
 	if !ok {
 		// Refused by a bound. The reference just taken would otherwise pin
 		// a policy no path holds.
 		if want != nil {
 			a.srPolicy.unref(want.color, want.endpoint)
 		}
-		if d != nil {
-			a.reconcileVPNGroup(dk, d)
-		}
 		return false
+	}
+	if evicted != nil {
+		a.evictVPNPath(dk, evicted)
+	}
+	if old != nil && compareVPNPaths(pk, path, pk, old) > 0 {
+		// A path left out may come before this one now.
+		a.vpnGroups.roomAfterMove(dk)
 	}
 	a.reconcileVPNGroup(dk, d)
 	return true
+}
+
+// evictVPNPath forgets a path upsert pushed out of dk: the policy reference
+// it held and its placement in dk's VRF. The reconcile of the path that took
+// its place writes the group without it. Callers hold vpnMu.
+func (a *Applier) evictVPNPath(dk vpnDestKey, ev *vpnEvicted) {
+	if s := ev.path.steer; s != nil {
+		a.srPolicy.unref(s.color, s.endpoint)
+	}
+	rk := vpnRouteKey{family: dk.family, prefix: dk.prefix, path: ev.key}
+	a.vpnGroups.setPlaced(rk, slices.DeleteFunc(slices.Clone(a.vpnGroups.placed[rk]), func(v uint32) bool { return v == dk.vrf }))
+	a.vpnGroups.unstick(dk, rk)
 }
 
 // applyUnicast records or forgets the path src sent for a unicast prefix and

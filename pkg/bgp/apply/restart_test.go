@@ -21,6 +21,8 @@ import (
 type restartHeadend struct {
 	*fakeHeadend
 	removals []string
+	// failDelete fails the removal of the triggers it names (fake keys).
+	failDelete map[string]bool
 }
 
 // parseFakeKey turns a fakeHeadendKey back into a HeadendID.
@@ -54,6 +56,9 @@ func (r *restartHeadend) ListHeadendV6OwnerIDs() (map[bpf.HeadendID]bpf.OwnerTag
 }
 
 func (r *restartHeadend) DeleteHeadendV4In(v uint32, p string, requester bpf.OwnerTag) error {
+	if r.failDelete[fakeHeadendKey(v, p)] {
+		return errors.New("map busy")
+	}
 	if err := r.fakeHeadend.DeleteHeadendV4In(v, p, requester); err != nil {
 		return err
 	}
@@ -386,5 +391,198 @@ func TestGracefulRestart_RetryLeavesATriggerAnotherOwnerHolds(t *testing.T) {
 		if _, ok := fh.ecmpGroups[id]; ok {
 			t.Errorf("group %d of the earlier run is still in place", id)
 		}
+	}
+}
+
+// After a graceful restart the earlier run's groups can take the room a
+// delivered prefix's new group needs. The sweep removes them, and so asks
+// for the tracked pass at once: the prefix's trigger otherwise forwards over
+// its own fallback segments until something else runs the pass.
+func TestGracefulRestart_SweepAsksForTheWaitingWrite(t *testing.T) {
+	fh := earlierRun()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	asked := 0
+	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+	// Delivered again, so the sweep removes no trigger: only the groups
+	// it removes make the room.
+	a.Apply(vpnRoute("10.9.0.0/24", "fd00:2:2:b::"))
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
+	fh.putEcmpErr = nil
+
+	if _, err := a.SweepRetained(); err != nil {
+		t.Fatalf("SweepRetained = %v", err)
+	}
+	if asked != 1 {
+		t.Fatalf("capacity retry asked for %d times after the sweep freed groups, want 1", asked)
+	}
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	trigger := fh.v4created["10.0.0.0/24"]
+	if trigger == nil || trigger.GroupId <= 9 {
+		t.Fatalf("trigger after the tracked pass = %+v, want it over this run's group", trigger)
+	}
+	if _, ok := fh.ecmpGroups[trigger.GroupId]; !ok {
+		t.Error("the delivered prefix's group was not written")
+	}
+}
+
+// A prefix delivered again whose new group could not be written keeps the
+// earlier run's trigger. When it is withdrawn and that trigger resists
+// removal, the earlier groups stay while it does, even once every trigger the
+// sweep itself removes is gone.
+func TestGracefulRestart_RetryKeepsGroupsWhileAnUnwrittenPrefixTriggerStays(t *testing.T) {
+	fh := earlierRun()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
+	fh.putEcmpErr = nil
+	fh.failDelete = map[string]bool{"10.9.0.0/24": true}
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("sweep reported no error although a trigger could not be removed")
+	}
+
+	fh.failDelete = map[string]bool{"10.0.0.0/24": true}
+	withdraw := vpnRoute("10.0.0.0/24", "")
+	withdraw.IsWithdraw = true
+	a.Apply(withdraw)
+	_ = a.ReconcileTracked()
+	if fh.v4owners["10.9.0.0/24"] != "" {
+		t.Fatal("the trigger no route wrote again was not removed")
+	}
+	for _, id := range []uint32{3, 7} {
+		if _, ok := fh.ecmpGroups[id]; !ok {
+			t.Errorf("group %d removed while the withdrawn prefix's earlier trigger stays", id)
+		}
+	}
+
+	fh.failDelete = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("tracked pass = %v", err)
+	}
+	for _, id := range []uint32{3, 7} {
+		if _, ok := fh.ecmpGroups[id]; ok {
+			t.Errorf("group %d of the earlier run is still in place", id)
+		}
+	}
+}
+
+// Removing the earlier run's trigger of a prefix withdrawn before the sweep
+// makes room like removing one this run wrote, and the sweep does not count
+// it again.
+func TestGracefulRestart_RemovingAnEarlierTriggerAsksForTheWaitingWrite(t *testing.T) {
+	fh := earlierRun()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	asked := 0
+	a.SetCapacityRetry(func([]bgp.Family) { asked++ })
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
+	a.Apply(vpnRoute("10.7.0.0/24", "fd00:2:2:a::"))
+	fh.putEcmpErr = nil
+	withdraw := vpnRoute("10.0.0.0/24", "")
+	withdraw.IsWithdraw = true
+	a.Apply(withdraw)
+	if asked != 1 {
+		t.Fatalf("capacity retry asked for %d times after the earlier trigger was removed, want 1", asked)
+	}
+	got, err := a.SweepRetained()
+	if err != nil || got.Triggers != 1 {
+		t.Errorf("sweep = %+v, %v; want only the trigger of 10.9.0.0/24 counted", got, err)
+	}
+}
+
+// A group of the earlier run that could not be removed stays recorded, and
+// the tracked pass removes it.
+func TestGracefulRestart_TrackedPassRetriesAGroupTheSweepLeft(t *testing.T) {
+	fh := earlierRun()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	fh.delEcmpErr = errors.New("map busy")
+	got, err := a.SweepRetained()
+	if err == nil || got.Triggers != 2 || got.Groups != 0 {
+		t.Fatalf("sweep = %+v, %v; want both triggers removed and the groups failing", got, err)
+	}
+	fh.delEcmpErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("tracked pass = %v", err)
+	}
+	for _, id := range []uint32{3, 7} {
+		if _, ok := fh.ecmpGroups[id]; ok {
+			t.Errorf("group %d of the earlier run is still in place", id)
+		}
+	}
+}
+
+// An earlier trigger that another owner took over while its prefix retires
+// is not the earlier run's any more, and no retirement removes it: it holds
+// the earlier groups back no longer.
+func TestGracefulRestart_RetiringTriggerOfAnotherOwnerHoldsNothing(t *testing.T) {
+	fh := earlierRun()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	fh.failDelete = map[string]bool{"10.0.0.0/24": true, "10.9.0.0/24": true}
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("sweep reported no error although no trigger could be removed")
+	}
+	fh.failDelete = nil
+	fh.v4owners["10.0.0.0/24"] = bpf.OwnerRPC
+	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
+	withdraw := vpnRoute("10.0.0.0/24", "")
+	withdraw.IsWithdraw = true
+	a.Apply(withdraw)
+
+	_ = a.ReconcileTracked()
+	for _, id := range []uint32{3, 7} {
+		if _, ok := fh.ecmpGroups[id]; ok {
+			t.Errorf("group %d of the earlier run is held back by a trigger another owner holds", id)
+		}
+	}
+	if fh.v4owners["10.0.0.0/24"] != bpf.OwnerRPC {
+		t.Error("the entry another owner holds was touched")
+	}
+}
+
+// When a retirement removes the last earlier trigger the sweep waited for,
+// the tracked pass is asked for and removes the earlier groups, and the
+// retained state goes with them.
+func TestGracefulRestart_RetirementOfTheLastEarlierTriggerAsksForThePass(t *testing.T) {
+	fh := earlierRun()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	asked := 0
+	a.SetTrackedRetry(func() { asked++ })
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
+	fh.putEcmpErr = nil
+	fh.failDelete = map[string]bool{"10.0.0.0/24": true}
+	withdraw := vpnRoute("10.0.0.0/24", "")
+	withdraw.IsWithdraw = true
+	a.Apply(withdraw)
+	if _, err := a.SweepRetained(); err != nil {
+		t.Fatalf("SweepRetained = %v", err)
+	}
+	if _, ok := fh.ecmpGroups[3]; !ok {
+		t.Fatal("the earlier groups went while the withdrawn prefix's trigger stays")
+	}
+
+	fh.failDelete = nil
+	asked = 0
+	a.Apply(withdraw) // the next withdraw retries the removal
+	if fh.v4owners["10.0.0.0/24"] != "" {
+		t.Fatal("the retirement did not remove the trigger")
+	}
+	if asked == 0 {
+		t.Fatal("no tracked pass asked for although the earlier groups wait for one")
+	}
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	for _, id := range []uint32{3, 7} {
+		if _, ok := fh.ecmpGroups[id]; ok {
+			t.Errorf("group %d of the earlier run is still in place", id)
+		}
+	}
+	a.vpnMu.Lock()
+	defer a.vpnMu.Unlock()
+	if a.retained != nil {
+		t.Error("the retained state outlived the last entry")
 	}
 }

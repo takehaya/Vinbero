@@ -16,6 +16,11 @@ import (
 // runners-up means a withdraw promotes one instead of leaving the prefix a
 // path short until the next advertisement. Both are caps against a peer
 // that floods paths, in the same spirit as maxTrackedESIs.
+//
+// A destination at maxPathsPerDest keeps the paths that come first in the
+// member order (compareVPNPaths), whatever order they arrived in. A path a
+// bound left out is not recorded; once a removal makes room the applier asks
+// for a replay of its family (vpnGroupTable.replay), which delivers it again.
 const (
 	maxTrackedVPNDests = 4096
 	maxPathsPerDest    = 32
@@ -101,6 +106,17 @@ type vpnDest struct {
 	// `installed` alone only says a write once succeeded, and re-imposing
 	// a bitmap over a group whose last write failed would break fail-open.
 	probed bool
+	// refused records that a path was left out at maxPathsPerDest (refused
+	// or evicted) since the destination last had room.
+	refused bool
+	// writeFailed records that the last write of the group or the trigger
+	// failed: the destination waits for a retry, which room freed in the
+	// data plane may let succeed (vpnGroupTable.freed).
+	writeFailed bool
+	// groupWritten and triggerWritten record that a write of the group or
+	// the trigger succeeded and the entry has not been removed since, so
+	// removing it frees room in the data plane.
+	groupWritten, triggerWritten bool
 }
 
 // ecmpOps is the subset of bpf.MapOperations the VPN group path needs.
@@ -144,6 +160,36 @@ type vpnGroupTable struct {
 	// Applier.SweepRetained.
 	retain      bool
 	retainedIDs []uint32
+	// freed records that a group or trigger was removed since the holder of
+	// vpnMu last looked (Applier.flushVPNFreedLocked): a destination whose
+	// write failed for want of room may now be written.
+	freed bool
+	// refused are the families of the routes a new destination was refused
+	// for (maxTrackedVPNDests, or no group id left) since a destination was
+	// last retired. replay are the families whose refused routes have room
+	// now: a replay of their loc-rib delivers those routes again.
+	refused map[bgp.Family]struct{}
+	replay  map[bgp.Family]struct{}
+}
+
+// vpnEvicted is a path upsert pushed out of a destination at maxPathsPerDest
+// to make room for one that comes before it.
+type vpnEvicted struct {
+	key  vpnPathKey
+	path *vpnPath
+}
+
+// writeWaiting reports whether some destination waits for a write that
+// failed.
+func (t *vpnGroupTable) writeWaiting() bool {
+	for _, d := range t.dests {
+		// One whose last path went away waits for its retirement, which
+		// the tracked pass retries anyway, not for room.
+		if d.writeFailed && len(d.paths) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func newVPNGroupTable(ecmp ecmpOps, localASN uint32, logger *zap.Logger) *vpnGroupTable {
@@ -151,6 +197,8 @@ func newVPNGroupTable(ecmp ecmpOps, localASN uint32, logger *zap.Logger) *vpnGro
 		dests:    make(map[vpnDestKey]*vpnDest),
 		placed:   make(map[vpnRouteKey][]uint32),
 		stuck:    make(map[vpnDestKey]map[vpnRouteKey]struct{}),
+		refused:  make(map[bgp.Family]struct{}),
+		replay:   make(map[bgp.Family]struct{}),
 		ecmp:     ecmp,
 		logger:   logger.Named("vpngroup"),
 		localASN: localASN,
@@ -283,33 +331,99 @@ func (t *vpnGroupTable) allocID() (uint32, error) {
 }
 
 // upsert records one path for a prefix and returns the destination to
-// reconcile. ok is false when the path was refused by a bound.
-func (t *vpnGroupTable) upsert(dk vpnDestKey, pk vpnPathKey, p *vpnPath) (*vpnDest, bool) {
+// reconcile, and the path it evicted to make room, if any. ok is false when
+// the path was refused by a bound.
+func (t *vpnGroupTable) upsert(dk vpnDestKey, pk vpnPathKey, p *vpnPath) (*vpnDest, *vpnEvicted, bool) {
 	d, ok := t.dests[dk]
 	if !ok {
-		if len(t.dests) >= maxTrackedVPNDests {
-			t.logger.Warn("VPN destination table full; dropping prefix",
-				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix),
-				zap.Int("limit", maxTrackedVPNDests))
-			return nil, false
+		if d = t.newDest(dk); d == nil {
+			t.refused[dk.family] = struct{}{}
+			return nil, nil, false
 		}
-		id, err := t.allocID()
-		if err != nil {
-			t.logger.Error("allocate ecmp group id",
-				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
-			return nil, false
-		}
-		d = &vpnDest{groupID: id, paths: make(map[vpnPathKey]*vpnPath)}
-		t.dests[dk] = d
 	}
+	var evicted *vpnEvicted
 	if _, exists := d.paths[pk]; !exists && len(d.paths) >= maxPathsPerDest {
-		t.logger.Warn("path table full for prefix; dropping path",
-			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("source", pk.source.String()),
-			zap.Int("limit", maxPathsPerDest))
-		return nil, false
+		d.refused = true
+		lastKey, last := d.lastPath()
+		if compareVPNPaths(pk, p, lastKey, last) > 0 {
+			t.logger.Warn("path table full for prefix; dropping path",
+				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("source", pk.source.String()),
+				zap.String("sid", p.sid), zap.Int("limit", maxPathsPerDest))
+			return nil, nil, false
+		}
+		t.logger.Warn("path table full for prefix; dropping the path that comes last",
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("source", lastKey.source.String()),
+			zap.String("sid", last.sid), zap.Int("limit", maxPathsPerDest))
+		delete(d.paths, lastKey)
+		evicted = &vpnEvicted{key: lastKey, path: last}
 	}
 	d.paths[pk] = p
-	return d, true
+	return d, evicted, true
+}
+
+// newDest starts tracking dk, or returns nil when a bound refuses it.
+func (t *vpnGroupTable) newDest(dk vpnDestKey) *vpnDest {
+	if len(t.dests) >= maxTrackedVPNDests {
+		t.logger.Warn("VPN destination table full; dropping prefix",
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix),
+			zap.Int("limit", maxTrackedVPNDests))
+		return nil
+	}
+	id, err := t.allocID()
+	if err != nil {
+		t.logger.Error("allocate ecmp group id",
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
+		return nil
+	}
+	d := &vpnDest{groupID: id, paths: make(map[vpnPathKey]*vpnPath)}
+	t.dests[dk] = d
+	return d
+}
+
+// lastPath is the path of d that comes last in the member order.
+func (d *vpnDest) lastPath() (vpnPathKey, *vpnPath) {
+	var lastKey vpnPathKey
+	var last *vpnPath
+	for k, p := range d.paths {
+		if last == nil || compareVPNPaths(k, p, lastKey, last) > 0 {
+			lastKey, last = k, p
+		}
+	}
+	return lastKey, last
+}
+
+// roomAfterRemoval records, after a path was removed from dk, the family to
+// replay when a path was left out of dk and dk has room now. Callers hold
+// vpnMu.
+func (t *vpnGroupTable) roomAfterRemoval(dk vpnDestKey) {
+	d := t.dests[dk]
+	if d == nil || !d.refused || len(d.paths) >= maxPathsPerDest {
+		return
+	}
+	d.refused = false
+	t.replay[dk.family] = struct{}{}
+}
+
+// roomAfterMove records, after a path of dk was replaced by one that comes
+// later in the member order, the family to replay when a path was left out
+// of dk: the one left out may come before the new one and must push it out.
+// Callers hold vpnMu.
+func (t *vpnGroupTable) roomAfterMove(dk vpnDestKey) {
+	d := t.dests[dk]
+	if d == nil || !d.refused {
+		return
+	}
+	d.refused = false
+	t.replay[dk.family] = struct{}{}
+}
+
+// roomAfterRetire records, after a destination was retired, the families
+// whose routes were refused a destination: there is a free slot and id now.
+func (t *vpnGroupTable) roomAfterRetire() {
+	for f := range t.refused {
+		t.replay[f] = struct{}{}
+	}
+	clear(t.refused)
 }
 
 // remove drops one path. It returns the destination when one still exists,
@@ -418,6 +532,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		// and returns the group to fail-open until a retry rebuilds it.
 		a.prober.Unregister(d.groupID)
 		d.probed = false
+		d.writeFailed = true
 		return a.vpnFailed()
 	}
 	// Registered immediately after the group write: PutEcmpGroup resets the
@@ -431,6 +546,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	}
 	a.prober.Register(d.groupID, a.probeTargets(paths, dsts))
 	d.probed = true
+	d.groupWritten = true
 	d.src, d.hasSrc = src, true
 
 	// The trigger mirrors the first member so the fallback forwards the same
@@ -448,9 +564,13 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	if err := a.createTrigger(dk.vrf, dk.family, dk.prefix, trigger); err != nil {
 		a.logger.Error("install ECMP trigger",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
+		d.writeFailed = true
 		return a.vpnFailed()
 	}
 	d.installed = fingerprint
+	d.writeFailed = false
+	d.triggerWritten = true
+	a.dropRetainedTriggerLocked(dk)
 	a.logger.Info("VPN prefix programmed",
 		zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Int("paths", len(ms)),
 		zap.Uint32("group_id", d.groupID))
@@ -490,8 +610,10 @@ func (a *Applier) ReconcileTracked() error {
 		}
 	}
 	vpnFailed += a.retrySweepRetainedLocked()
-	// Reported by the return value; nothing for flushTrackedFailure.
+	// Reported by the return value; nothing for flushTrackedFailure. A
+	// destination visited before this pass freed room asks for another.
 	a.vpnWriteFailed = false
+	a.flushVPNFreedLocked()
 	release()
 	a.vpnMu.Unlock()
 
@@ -540,6 +662,10 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		// reusing its ID for another prefix would redirect the old traffic.
 		return a.vpnFailed()
 	}
+	if earlier := a.dropRetainedTriggerLocked(dk); d.triggerWritten || earlier {
+		d.triggerWritten = false
+		a.vpnGroups.freed = true
+	}
 	// The trigger goes first: while the group still exists a stale trigger
 	// forwards correctly, whereas deleting the group first would leave the
 	// trigger resolving to its fallback segments for no reason. The prober
@@ -554,6 +680,10 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	delete(a.vpnGroups.dests, dk)
 	a.vpnGroups.retired(dk)
 	a.vpnGroups.freeIDs = append(a.vpnGroups.freeIDs, d.groupID)
+	if d.groupWritten {
+		a.vpnGroups.freed = true
+	}
+	a.vpnGroups.roomAfterRetire()
 	a.logger.Info("VPN prefix withdrawn",
 		zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID))
 	return true

@@ -13,6 +13,9 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"github.com/takehaya/vinbero/pkg/config"
+	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // scriptedTracked counts tracked-only passes and returns scripted errors, then
@@ -510,5 +513,347 @@ func TestVPNReplayerFailureDuringCooldownWaits(t *testing.T) {
 	waitReplayerIdle(t, r)
 	if waiting(r) {
 		t.Error("the request left the wait for the cool-down in place")
+	}
+}
+
+// Room freed for a write that failed runs the tracked pass at once, also
+// within the cool-down after a series gave up, where a failure-caused request
+// waits. Within the cool-down it is one pass: if that fails, the cool-down
+// starts again.
+func TestVPNReplayerFreedRoomSkipsCooldown(t *testing.T) {
+	tr := newScriptedTracked()
+	for range vpnReplayMaxRetries + 2 {
+		tr.errs <- &apply.TrackedWriteError{VPN: 1}
+	}
+	f := &fakeVPNReplay{seen: make(chan struct{}, 8)}
+	r := newRetryTestReplayer(f, tr, nil)
+	r.cooldown = time.Hour
+	r.requestTrackedAfterFailure()
+	for range vpnReplayMaxRetries + 1 {
+		waitTracked(t, tr)
+	}
+	waitReplayerIdle(t, r)
+
+	r.requestTrackedAfterFailure()
+	r.requestAfterFree(nil)
+	waitTracked(t, tr)
+	waitReplayerIdle(t, r)
+	if n := tr.calls.Load(); n != vpnReplayMaxRetries+2 {
+		t.Fatalf("tracked passes = %d, want one more than the series", n)
+	}
+	r.mu.Lock()
+	waiting := r.cooldownEnd != nil
+	r.mu.Unlock()
+	if !waiting {
+		t.Error("the failed pass did not leave the tracked pass waiting for the cool-down")
+	}
+
+	r.requestAfterFree(nil)
+	waitTracked(t, tr)
+	waitReplayerIdle(t, r)
+	if n := tr.calls.Load(); n != vpnReplayMaxRetries+3 {
+		t.Errorf("tracked passes = %d, want the freed room to run one more", n)
+	}
+}
+
+// Room freed for routes a bound refused replays their family at once, also
+// within the cool-down, and the replay is not a tracked pass of its own.
+func TestVPNReplayerFreedRoomReplaysFamily(t *testing.T) {
+	tr := newScriptedTracked()
+	for range vpnReplayMaxRetries + 1 {
+		tr.errs <- &apply.TrackedWriteError{VPN: 1}
+	}
+	f := &fakeVPNReplay{seen: make(chan struct{}, 8)}
+	r := newRetryTestReplayer(f, tr, nil)
+	r.cooldown = time.Hour
+	r.requestTrackedAfterFailure()
+	for range vpnReplayMaxRetries + 1 {
+		waitTracked(t, tr)
+	}
+	waitReplayerIdle(t, r)
+
+	r.requestAfterFree([]bgp.Family{bgp.FamilyVPNv6})
+	waitReplay(t, f)
+	waitReplayerIdle(t, r)
+	if got := f.snapshot(); len(got) != 1 || !slices.Equal(got[0], []bgp.Family{bgp.FamilyVPNv6}) {
+		t.Errorf("replays = %v, want one of vpnv6", got)
+	}
+	if n := tr.calls.Load(); n != vpnReplayMaxRetries+1 {
+		t.Errorf("tracked passes = %d, want none beyond the series (the replay runs it)", n)
+	}
+}
+
+// A replay asked for during the last attempt of a series, because room was
+// freed, still runs: it starts a series of its own.
+func TestVPNReplayerFreedRoomDuringTheLastAttemptRuns(t *testing.T) {
+	errs := make([]error, vpnReplayMaxRetries+1)
+	for i := range errs {
+		errs[i] = errors.New("list failed")
+	}
+	f := &fakeVPNReplay{errs: errs, seen: make(chan struct{}, 1), gate: make(chan struct{})}
+	r := newRetryTestReplayer(f, newScriptedTracked(), nil)
+	r.cooldown = time.Hour
+	r.request([]bgp.Family{bgp.FamilyEVPN})
+	for i := range vpnReplayMaxRetries + 1 {
+		waitReplay(t, f)
+		if i == vpnReplayMaxRetries {
+			r.requestAfterFree([]bgp.Family{bgp.FamilyVPNv4})
+		}
+		f.gate <- struct{}{}
+	}
+	waitReplay(t, f)
+	f.gate <- struct{}{}
+	waitReplayerIdle(t, r)
+	got := f.snapshot()
+	if last := got[len(got)-1]; !slices.Contains(last, bgp.FamilyVPNv4) {
+		t.Errorf("last replay = %v, want the vpnv4 replay asked for during the last attempt", last)
+	}
+}
+
+// A pass asked for because room was freed during a failing pass does the
+// retry that failure left: once it succeeds, no further pass runs.
+func TestVPNReplayerFreedRoomPassDoesTheWaitingRetry(t *testing.T) {
+	var r *vpnReplayer
+	var calls atomic.Int32
+	tracked := func() error {
+		if calls.Add(1) == 1 {
+			r.requestAfterFree(nil)
+			return &apply.TrackedWriteError{VPN: 1}
+		}
+		return nil
+	}
+	f := &fakeVPNReplay{seen: make(chan struct{}, 8)}
+	r = newVPNReplayer(f.replay, tracked, nil)
+	r.retryMin, r.retryMax = time.Millisecond, 2*time.Millisecond
+	r.requestTrackedAfterFailure()
+	waitReplayerIdle(t, r)
+	time.Sleep(20 * time.Millisecond)
+	waitReplayerIdle(t, r)
+	if n := calls.Load(); n != 2 {
+		t.Errorf("tracked passes = %d, want 2", n)
+	}
+}
+
+// capacityRecorder stands in for the applier: it keeps what Setup installs as
+// the capacity retry.
+type capacityRecorder struct {
+	retry   func([]bgp.Family)
+	tracked chan struct{}
+}
+
+func (c *capacityRecorder) ReconcileTracked() error {
+	select {
+	case c.tracked <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (c *capacityRecorder) SetCapacityRetry(f func([]bgp.Family)) { c.retry = f }
+
+// Setup installs the replayer as the applier's capacity retry, so room the
+// applier frees replays the families of the routes it refused.
+func TestSetupInstallsTheCapacityRetry(t *testing.T) {
+	replayed := make(chan []bgp.Family, 1)
+	cfg := &config.Config{}
+	cfg.InternalConfig.Server.BindAddress = lifecycleAddr
+	s := NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		func(f []bgp.Family) error { replayed <- f; return nil }, zap.NewNop())
+	rec := &capacityRecorder{tracked: make(chan struct{}, 1)}
+	s.tracked = rec
+	s.replayer = newVPNReplayer(s.vpnReplay, rec.ReconcileTracked, zap.NewNop())
+	s.Setup()
+	defer s.replayer.stop()
+	if rec.retry == nil {
+		t.Fatal("Setup did not install the capacity retry")
+	}
+	rec.retry([]bgp.Family{bgp.FamilyVPNv4})
+	select {
+	case got := <-replayed:
+		if !slices.Equal(got, []bgp.Family{bgp.FamilyVPNv4}) {
+			t.Errorf("replayed %v, want vpnv4", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the capacity retry replayed nothing")
+	}
+	waitReplayerIdle(t, s.replayer)
+	rec.retry(nil)
+	select {
+	case <-rec.tracked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the capacity retry without a family ran no tracked pass")
+	}
+}
+
+// giveUpTracked runs a series of failing tracked passes until it gives up,
+// with a long cool-down.
+func giveUpTracked(t *testing.T) (*vpnReplayer, *fakeVPNReplay, *scriptedTracked) {
+	t.Helper()
+	tr := newScriptedTracked()
+	for range vpnReplayMaxRetries + 1 {
+		tr.errs <- &apply.TrackedWriteError{VPN: 1}
+	}
+	f := &fakeVPNReplay{seen: make(chan struct{}, 8)}
+	r := newRetryTestReplayer(f, tr, nil)
+	r.cooldown = time.Hour
+	r.requestTrackedAfterFailure()
+	for range vpnReplayMaxRetries + 1 {
+		waitTracked(t, tr)
+	}
+	waitReplayerIdle(t, r)
+	return r, f, tr
+}
+
+// A replay asked for because room was freed gets a series of its own, also
+// within the cool-down: the routes it delivers again are delivered by
+// nothing else.
+func TestVPNReplayerFreedRoomReplayIsRetried(t *testing.T) {
+	r, f, _ := giveUpTracked(t)
+	f.errs = []error{errors.New("list failed")}
+	r.requestAfterFree([]bgp.Family{bgp.FamilyVPNv4})
+	waitReplay(t, f)
+	waitReplay(t, f)
+	waitReplayerIdle(t, r)
+	if n := len(f.snapshot()); n != 2 {
+		t.Errorf("replays = %d, want the failed one retried", n)
+	}
+}
+
+// A failure while the worker runs within the cool-down, for work freed room
+// asked for, waits for the end of the cool-down like any other.
+func TestVPNReplayerFailureDuringFreedRoomPassWaits(t *testing.T) {
+	r, _, tr := giveUpTracked(t)
+	before := tr.calls.Load()
+	r.mu.Lock()
+	r.tracked = func() error {
+		r.requestTrackedAfterFailure()
+		return tr.run()
+	}
+	r.mu.Unlock()
+	r.requestAfterFree(nil)
+	waitTracked(t, tr)
+	waitReplayerIdle(t, r)
+	time.Sleep(20 * time.Millisecond)
+	if n := tr.calls.Load() - before; n != 1 {
+		t.Errorf("tracked passes after the freed room = %d, want 1", n)
+	}
+	r.mu.Lock()
+	waiting := r.cooldownEnd != nil
+	r.mu.Unlock()
+	if !waiting {
+		t.Error("the failure did not wait for the end of the cool-down")
+	}
+}
+
+// When a series gives up while a pass freed room asked for is pending, that
+// pass runs; once it succeeds nothing waits for the end of the cool-down, and
+// no retry of the given-up series is left behind.
+func TestVPNReplayerFreedRoomAtGiveUpLeavesNothing(t *testing.T) {
+	var r *vpnReplayer
+	var calls atomic.Int32
+	tracked := func() error {
+		n := calls.Add(1)
+		if n == vpnReplayMaxRetries+1 {
+			r.requestAfterFree(nil)
+		}
+		if n <= vpnReplayMaxRetries+1 {
+			return &apply.TrackedWriteError{VPN: 1}
+		}
+		return nil
+	}
+	f := &fakeVPNReplay{seen: make(chan struct{}, 8)}
+	r = newVPNReplayer(f.replay, tracked, nil)
+	r.retryMin, r.retryMax, r.cooldown = time.Millisecond, 2*time.Millisecond, time.Hour
+	r.requestTrackedAfterFailure()
+	deadline := time.Now().Add(5 * time.Second)
+	for calls.Load() < vpnReplayMaxRetries+2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	waitReplayerIdle(t, r)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n := calls.Load(); n != vpnReplayMaxRetries+2 {
+		t.Errorf("tracked passes = %d, want the series and the freed room's pass", n)
+	}
+	if r.cooldownEnd != nil {
+		t.Error("a pass waits for the end of the cool-down although the last one succeeded")
+	}
+	if len(r.retry) != 0 || r.retryTracked {
+		t.Errorf("retries left behind: %v, tracked %v", r.retry, r.retryTracked)
+	}
+}
+
+// Freed room wakes a worker that waits out a long backoff.
+func TestVPNReplayerFreedRoomWakesTheBackoff(t *testing.T) {
+	tr := newScriptedTracked()
+	tr.errs <- &apply.TrackedWriteError{VPN: 1}
+	f := &fakeVPNReplay{seen: make(chan struct{}, 8)}
+	r := newRetryTestReplayer(f, tr, nil)
+	r.retryMin, r.retryMax = time.Hour, time.Hour
+	defer r.stop()
+	r.requestTrackedAfterFailure()
+	waitTracked(t, tr)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.mu.Lock()
+		backingOff := r.retryTracked && !r.dirtyTracked
+		r.mu.Unlock()
+		if backingOff {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the worker did not wait for its backoff")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(10 * time.Millisecond)
+	r.requestAfterFree(nil)
+	waitTracked(t, tr)
+}
+
+// A replay asked for because room was freed while a series runs out its
+// budget starts a series of its own, so a failed attempt is retried.
+func TestVPNReplayerFreedRoomReplayDuringASeriesHasItsBudget(t *testing.T) {
+	var r *vpnReplayer
+	var calls atomic.Int32
+	tracked := func() error {
+		if calls.Add(1) == vpnReplayMaxRetries+1 {
+			r.requestAfterFree([]bgp.Family{bgp.FamilyVPNv4})
+		}
+		return &apply.TrackedWriteError{VPN: 1}
+	}
+	f := &fakeVPNReplay{errs: []error{errors.New("list failed")}, seen: make(chan struct{}, 8)}
+	r = newVPNReplayer(f.replay, tracked, nil)
+	r.retryMin, r.retryMax, r.cooldown = time.Millisecond, 2*time.Millisecond, time.Hour
+	defer r.stop()
+	r.requestTrackedAfterFailure()
+	waitReplay(t, f)
+	waitReplay(t, f)
+	if got := f.snapshot(); len(got) != 2 || !slices.Equal(got[1], []bgp.Family{bgp.FamilyVPNv4}) {
+		t.Errorf("replays = %v, want the failed vpnv4 replay retried", got)
+	}
+}
+
+// A tracked pass that runs at once because room was freed takes along the
+// families waiting for a retry, instead of spending their budget without
+// them.
+func TestVPNReplayerFreedRoomPassTakesTheWaitingFamilies(t *testing.T) {
+	f := &fakeVPNReplay{errs: []error{errors.New("list failed")}, seen: make(chan struct{}, 8), gate: make(chan struct{})}
+	tr := newScriptedTracked()
+	r := newRetryTestReplayer(f, tr, nil)
+	r.retryMin, r.retryMax = time.Hour, time.Hour
+	defer r.stop()
+	r.request([]bgp.Family{bgp.FamilyEVPN})
+	waitReplay(t, f)
+	r.requestAfterFree(nil)
+	f.gate <- struct{}{}
+	waitReplay(t, f)
+	f.gate <- struct{}{}
+	waitReplayerIdle(t, r)
+	if got := f.snapshot(); len(got) != 2 || !slices.Equal(got[1], []bgp.Family{bgp.FamilyEVPN}) {
+		t.Errorf("replays = %v, want the failed evpn replay run with the freed room's pass", got)
+	}
+	if n := tr.calls.Load(); n != 0 {
+		t.Errorf("tracked-only passes = %d, want none: the replay runs the pass", n)
 	}
 }
