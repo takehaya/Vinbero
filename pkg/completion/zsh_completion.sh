@@ -36,13 +36,24 @@ __{{prog}}_matches() {
 	( [[ $1 =~ $2 ]] )
 }
 
-# __{{prog}}_visible reports whether each variable that the word $1 names is
-# the user's: set, and no local. The completion system and this script have
-# locals, such as line or state, that hide the user's variables of the same
-# name, and an unset local looks like an unset variable.
+# __{{prog}}_unquote sets __vinbero_completion_text to the word $1 with a blank
+# for each escape and single-quoted part and the text of each double-quoted part
+# between blanks. The locals keep the user's match, which a word may use.
+__{{prog}}_unquote() {
+	setopt localoptions extendedglob
+	local -a match mbegin mend
+	local __vinbero_completion_token='(\\?|'\''[^'\'']#'\''|$'\''([^'\''\\]|\\?)#'\''|"(([^"\\]|\\?)#)")'
+	__vinbero_completion_text=${1//(#b)${~__vinbero_completion_token}/ $match[3] }
+}
+
+# __{{prog}}_visible reports whether each variable that the text
+# __vinbero_completion_text names is the user's: set, and no local. The
+# completion system and this script have locals, such as line or state, that
+# hide the user's variables of the same name, and an unset local looks like an
+# unset variable.
 __{{prog}}_visible() {
 	local __vinbero_completion_name
-	for __vinbero_completion_name in ${(s: :)${${1//[^A-Za-z0-9_\$\{]/ }//\$/ \$}}; do
+	for __vinbero_completion_name in ${(s: :)${${__vinbero_completion_text//[^A-Za-z0-9_\$\{]/ }//\$/ \$}}; do
 		if [[ $__vinbero_completion_name != \$[A-Za-z_]* && $__vinbero_completion_name != \$\{[A-Za-z_]* ]]; then
 			continue
 		fi
@@ -57,7 +68,8 @@ __{{prog}}_visible() {
 # or the word as typed when its expansion could run something or fails.
 __{{prog}}_expand() {
 	setopt localoptions noglob
-	local __vinbero_completion_option
+	local __vinbero_completion_option __vinbero_completion_text
+	__{{prog}}_unquote "$1"
 	# The completion system has set these options its own way. Expand as the
 	# user's shell would.
 	for __vinbero_completion_option in cshjunkiequotes ignorebraces ignoreclosebraces ksharrays \
@@ -69,7 +81,7 @@ __{{prog}}_expand() {
 	done
 	# "~[name]" calls a function of the user.
 	if [[ $1 != "#"* && $1 != "~["* ]] && __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" &&
-		__{{prog}}_visible "$1" && eval "__{{prog}}_append $1" 2>/dev/null; then
+		__{{prog}}_visible && eval "__{{prog}}_append $1" 2>/dev/null; then
 		return
 	fi
 	__vinbero_completion_args+=("$1")

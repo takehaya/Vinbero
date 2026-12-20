@@ -278,6 +278,8 @@ func TestRealTabResolvesTheProgram(t *testing.T) {
 			{"dollar before a blank", link("$HOME/US$ tools"), `"$HOME/US$ tools"/` + p, false},
 			{"dollar before an escape", link("$HOME/US$ tools"), `~/US$\ tools/` + p, false},
 			{"dollar after a bracket", link("$HOME/a]$"), `~/a]$/` + p, false},
+			{"variable name in single quotes", `mkdir ~/'$cache' && ln -s "$HOME/bin/` + p + `" ~/'$cache'/` + "\nunset cache",
+				`~/'$cache'/` + p, false},
 			{"variable named like a local of the script", link("alt") + "word=./alt cur=./alt", "$word/../$cur/" + p, false},
 			{"variables named like completion words", link("alt") + "words=./alt cword=./alt prev=./alt", "$words/../$cword/../$prev/" + p, true},
 		} {
