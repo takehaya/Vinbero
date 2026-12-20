@@ -337,8 +337,8 @@ func srv6SIDLocatorLen(st bgp.SIDStructure) uint8 {
 //
 // This assumes the remote PE's outer encap source equals its SID's locator
 // base. A Vinbero PE sources from its bgp.global.source_locator and mints
-// EVPN SIDs from the VRF's default_locator, so the two must be one locator;
-// a third-party PE that sources packets from an address outside the SID
+// EVPN SIDs from the VRF's default_locator, so the two must have the
+// same locator address; a third-party PE that sources packets from an address outside the SID
 // locator (e.g. a loopback) would not match the data plane's full-outer-src
 // reverse-map key.
 func remoteSrcOf(sid netip.Addr, structure bgp.SIDStructure, fallbackLen uint8) string {

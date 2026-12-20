@@ -177,7 +177,8 @@ type mupSessionState struct {
 	ownLayout mupArgsLayout
 	// source is the path the session's route came from, so that a path which
 	// replaces its own earlier advertisement removes the session and one from
-	// another peer does not (dropReplacedMUPT1ST). T1ST only.
+	// another path does so only with the same TEID (dropReplacedMUPT1ST). T1ST
+	// only.
 	source bgp.PathSource
 }
 

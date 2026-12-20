@@ -125,7 +125,7 @@ IPv6 unicast の経路は kernel の FIB に入れます。経路は peer ごと
 
 ### service SID の運び方 (transposition)
 
-service SID は RFC 9252 §4 の transposition で運ばれ、SID の一部が MPLS label フィールドに転置されます。Vinbero は受信時に transposition を戻し、full SID を組み立ててから install します。これにより、egress PE がどんな割り当てで service SID を出しても、ingress 側は正しい full SID へ encap できます。
+service SID は RFC 9252 §4 の transposition で届くことがあり、そのときは SID の一部が MPLS label フィールドに転置されています。Vinbero 自身は転置せず、label 0 と 128 bit の SID をそのまま広報します。Vinbero は受信時に transposition を戻し、full SID を組み立ててから install します。これにより、egress PE がどんな割り当てで service SID を出しても、ingress 側は正しい full SID へ encap できます。
 
 転置された bit は label フィールドの上位 bit に入ります。label フィールドの幅は経路の種類で違います (RFC 9252 §3.2.1、§5、§6)。
 
@@ -247,7 +247,7 @@ flowchart LR
 
 EVPN (RFC 7432) は、複数拠点の L2 セグメントを 1 つの broadcast domain として束ねる L2VPN です。Vinbero は EVPN を SRv6 で運び (RFC 9252 §6)、顧客の MAC を BGP で配って拠点間のフレームを SRv6 でブリッジします。コントローラも別の signaling もなく、PE 同士が iBGP で MAC と flood 宛先と Ethernet Segment を交換します。
 
-L3VPN と同じく RD で経路を一意にし、RT で取り込み先を決めます。違いは取り込み先が VRF でなく bridge domain (bd) であることだけです。AFI/SAFI は L2VPN-EVPN (25/70) を使い、service SID は L3VPN と同じく Prefix-SID の L2 Service TLV に載せ、transposition で運びます。
+L3VPN と同じく RD で経路を一意にし、RT で取り込み先を決めます。違いは取り込み先が VRF でなく bridge domain (bd) であることだけです。AFI/SAFI は L2VPN-EVPN (25/70) を使い、service SID は L3VPN と同じく Prefix-SID の L2 Service TLV に載せます。受信時は transposition を戻します。
 
 ### route type と service SID
 
@@ -415,7 +415,7 @@ BGP は到着順を保証しないので、discovery 経路が後から届いた
 
 ### 広報の wire format
 
-ISD/DSD を広報するとき、Prefix-SID には SID とともに endpoint behavior を載せます。ISD なら End.M.GTP4.E / End.M.GTP6.E、DSD なら End.DT4 / End.DT6 です。T1ST が自身の SID を載せるときは、UE prefix ではなく gNB endpoint の family に合わせて End.M.GTP4.E / End.M.GTP6.E を載せます。behavior を見て downlink の合成可否を決める受信実装があるためです。SID が登録済みの locator に属するときは、その locator の構成から SID Structure sub-sub-TLV (RFC 9252) を導いて合わせて載せます。SID の locator block で next hop tracking する受信実装が、構造の分からない SID を unreachable と扱うためです。複数の locator prefix が同じ SID を含むときは longest-match の locator から導き、locator に属さない SID では省略します。
+ISD/DSD を広報するとき、Prefix-SID には SID とともに endpoint behavior を載せます。ISD なら End.M.GTP4.E / End.M.GTP6.E、DSD なら End.DT4 / End.DT6 です。T1ST が自身の SID を載せるときは、UE prefix ではなく gNB endpoint の family に合わせて End.M.GTP4.E / End.M.GTP6.E を載せます。behavior を見て downlink の合成可否を決める受信実装があるためです。SID が登録済みの locator に属するときは、その locator の構成から SID Structure sub-sub-TLV (RFC 9252) を導いて合わせて載せます。SID の locator block で next hop tracking する受信実装が、構造の分からない SID を unreachable と扱うためです。複数の locator prefix が同じ SID を含むときは SID を払い出した locator から、払い出しの記録が無ければ longest-match の locator から導き、locator に属さない SID では省略します。
 
 ISD では、function と argument の長さを locator ではなく、SID を実行する End.M.GTP4.E / End.M.GTP6.E から導きます。argument はその SID function の args_offset の位置から始まり、locator の function 長と一致するとは限らないためです。SID を longest-match で覆う SID function を引き、locator block と locator node の長さは locator から、function 長は args_offset×8 から locator の長さを引いた値、argument 長は End.M.GTP4.E なら 72 (IPv4 DA と Args.Mob.Session)、End.M.GTP6.E なら 40 (Args.Mob.Session) とします。たとえば locator が 32/16/16/64 で End.M.GTP4.E の args_offset が 7 なら、ISD は 32/16/8/72 を広告します。SID function が無いとき、その behavior が ISD の behavior (IPv4 prefix なら End.M.GTP4.E、IPv6 prefix なら End.M.GTP6.E) と違うとき、function 長が 0 以下になるとき (argument が locator の中か直後から始まる)、argument が SID の 128 bit からはみ出すときは、locator 由来の構造のまま広告し、SID を示した warning を log に出します。function 長 0 を除くのは、SID Structure から引数の位置を導く受信側がその構造を拒否するためです。DSD、T1ST、T2ST は常に locator 由来の構造です。構造は広告のときに一度だけ導くので、後から SID function を変えたときは ISD を MupUpdate で広告し直します。
 
