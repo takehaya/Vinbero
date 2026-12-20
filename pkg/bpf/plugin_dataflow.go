@@ -32,6 +32,9 @@ const (
 	// maxFlowInstructions is the kernel's limit on the length of a program
 	// (BPF_COMPLEXITY_LIMIT_INSNS).
 	maxFlowInstructions = 1_000_000
+	// maxFlowFunctions is the kernel's limit on the functions of one program
+	// (BPF_MAX_SUBPROGS).
+	maxFlowFunctions = 256
 	// maxFlowBlocks bounds the memory: every block keeps a state, with an
 	// array of the stack slots (1.5 KiB) when it holds spilled pointers.
 	maxFlowBlocks = 1 << 16
@@ -194,6 +197,7 @@ type pluginFlow struct {
 	queue  []int
 	queued []bool
 	steps  int
+	refuse error // set when the program turns out to be one to refuse
 
 	stacks *stackSets
 	// spilled is everything ever stored as 8 bytes to any stack frame, and
@@ -365,6 +369,9 @@ func (f *pluginFlow) relative(i int, delta int64) (int, error) {
 func (f *pluginFlow) function(target int) *flowFunc {
 	fn := f.funcs[target]
 	if fn == nil {
+		if len(f.funcs) == maxFlowFunctions {
+			f.refuse = fmt.Errorf("it has more than %d functions, which the kernel does not load", maxFlowFunctions)
+		}
 		fn = &flowFunc{
 			callers: make(map[int]struct{}),
 			outer:   make(map[int]*[flowStackSlots]origin),
@@ -448,7 +455,7 @@ func (f *pluginFlow) run() error {
 			return err
 		}
 	}
-	return nil
+	return f.refuse
 }
 
 // runUnreached analyses the instructions no path reached as functions of their
@@ -456,12 +463,13 @@ func (f *pluginFlow) run() error {
 // but never seen to reach a helper is one that something unknown may call.
 func (f *pluginFlow) runUnreached() error {
 	for target := range f.callbacks {
-		if f.owner[target] < 0 {
-			f.enterDetached(target, unknownArgs())
+		if f.owner[target] >= 0 {
+			continue
 		}
-	}
-	if err := f.run(); err != nil {
-		return err
+		f.enterDetached(target, unknownArgs())
+		if err := f.run(); err != nil {
+			return err
+		}
 	}
 	for i := range f.ins {
 		if f.owner[i] >= 0 {
@@ -494,6 +502,9 @@ func (f *pluginFlow) runBlock(block int) error {
 	for i := block; i < len(f.ins); i++ {
 		if i > block && f.leader[i] {
 			return f.follow(i, fn, &st)
+		}
+		if f.refuse != nil {
+			return f.refuse
 		}
 		if f.steps++; f.steps+f.stacks.work > maxFlowSteps {
 			return fmt.Errorf("its control flow is too complex to analyse (more than %d steps)", maxFlowSteps)
@@ -664,8 +675,15 @@ func (f *pluginFlow) outerSlot(fn, frame, slot int) origin {
 }
 
 // passFrames tells the function callee what the frame of its caller fn holds
-// at the call, and what fn knows about the frames below.
+// at the call, and what fn knows about the frames below. A function that gets a
+// frame of its own this way is running twice, and a place in its frame no longer
+// says which of the two it is in, so the program is refused. The kernel does not
+// load recursive functions either, but it may miss a call through a callback.
 func (f *pluginFlow) passFrames(callee, fn int, st *flowState) {
+	if _, running := f.funcs[fn].outer[callee]; running || callee == fn {
+		f.refuse = fmt.Errorf("the function at instruction #%d calls itself with a pointer into its own stack frame", callee)
+		return
+	}
 	grew := false
 	to, from := f.function(callee), f.funcs[fn]
 	pass := func(frame int, slots *[flowStackSlots]origin) {

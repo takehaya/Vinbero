@@ -239,8 +239,8 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 	stackArg := func(dst asm.Register) asm.Instructions {
 		return asm.Instructions{asm.Mov.Reg(dst, asm.RFP), asm.Add.Imm(dst, int32(off()))}
 	}
-	kind := r.Intn(22)
-	if kind >= 18 && fn+1 < funcs {
+	kind := r.Intn(24)
+	if kind >= 18 && kind < 22 && fn+1 < funcs {
 		callee := fmt.Sprintf("f%d_0", fn+1+r.Intn(funcs-fn-1))
 		switch kind {
 		case 20:
@@ -275,7 +275,7 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 	case kind == 17:
 		return asm.Instructions{asm.JNE.Imm(reg(), int32(r.Intn(2)), label(r.Intn(steps)))}
 	}
-	return asm.Instructions{asm.StoreImm(asm.RFP, off(), 0, asm.DWord)}
+	return asm.Instructions{clearSlot(off())}
 }
 
 func randomFlowProgram(r *rand.Rand) asm.Instructions {

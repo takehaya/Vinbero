@@ -739,8 +739,8 @@ func subprogramStoreSpec(name, mapName string, nested bool) *ebpf.ProgramSpec {
 
 func subprogramMapHelperSpec(name, mapName string) *ebpf.ProgramSpec {
 	main := asm.Instructions{
-		asm.StoreImm(asm.RFP, -8, 0, asm.DWord),
-		asm.StoreImm(asm.RFP, -16, 1, asm.DWord),
+		clearSlot(-8),
+		clearSlot(-16),
 		asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
 		asm.Mov.Reg(asm.R2, asm.RFP),
 		asm.Add.Imm(asm.R2, -8),
@@ -972,8 +972,7 @@ func TestValidatePluginROWrites_JumpTargetsUseRawOffsets(t *testing.T) {
 	}
 }
 
-func TestValidatePluginROWrites_DeepSubprogramChainIsBounded(t *testing.T) {
-	const functions = 4000
+func deepChain(functions int) *ebpf.ProgramSpec {
 	main := lookupAndCall("sid_function_map", "forward_0000", "deep_lookup_done")
 	main = append(main, callToSymbol(SymTailcallEpilogue), asm.Return())
 	ins := append(asm.Instructions{}, main...)
@@ -986,10 +985,18 @@ func TestValidatePluginROWrites_DeepSubprogramChainIsBounded(t *testing.T) {
 		body = append(body, asm.Return())
 		ins = append(ins, body...)
 	}
+	return buildSpec("deep_chain", ebpf.XDP, ins)
+}
 
+func TestValidatePluginROWrites_DeepSubprogramChainIsBounded(t *testing.T) {
 	start := time.Now()
-	if err := ValidatePluginProgram(buildSpec("deep_chain", ebpf.XDP, ins), roSet()); err != nil {
-		t.Fatalf("deep malformed chain should remain validation-safe: %v", err)
+	if err := ValidatePluginProgram(deepChain(maxFlowFunctions-1), roSet()); err != nil {
+		t.Fatalf("a deep chain that writes nothing was rejected: %v", err)
+	}
+	// More functions than the kernel loads are refused without following them.
+	err := ValidatePluginProgram(deepChain(50_000), roSet())
+	if err == nil || !strings.Contains(err.Error(), "more than 256 functions") {
+		t.Fatalf("got: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("validation took %v; the propagation rounds are not bounded", elapsed)
@@ -1099,7 +1106,7 @@ func TestValidatePluginROWrites_StackStoreIgnored(t *testing.T) {
 	lead := asm.Instructions{
 		// `*(R10 - 8) = 0;` — clang's typical stack-zero before key
 		// construction. Should be silently ignored.
-		asm.StoreImm(asm.RFP, -8, 0, asm.DWord),
+		clearSlot(-8),
 		// And a register store to the stack as well, to cover both
 		// StClass (immediate) and StXClass (register) opcodes.
 		asm.Mov.Imm(asm.R1, 42),

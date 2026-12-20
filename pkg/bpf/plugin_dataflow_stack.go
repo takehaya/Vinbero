@@ -7,8 +7,8 @@ import (
 )
 
 // stackPlace is a place in the stack frame of a function: off is relative to
-// the frame's R10. The kernel does not load a recursive program, so a function
-// has one frame at a time.
+// the frame's R10. The function has one frame at a time as far as pointers into
+// it go (passFrames).
 type stackPlace struct {
 	frame, off int
 }
