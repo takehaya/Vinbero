@@ -40,8 +40,8 @@ const (
 	// them for each instruction that refers to one.
 	maxPluginKconfigVars = 1024
 	// maxPluginCopiedSize bounds, in bytes of memory, what the parser copies
-	// once per reference: a name for each section, symbol or type that points
-	// to it, the called functions for each program, the types of a variable
+	// once per reference: a name for each section, symbol, type or .BTF.ext
+	// header that points to it, the called functions for each program, the types of a variable
 	// for each variable. Without it an ELF within the other limits costs the
 	// square of its size. The samples need less than 2 MiB.
 	maxPluginCopiedSize = 128 << 20
@@ -330,9 +330,63 @@ func checkPluginTypes(f *elf.File, copies *copyBudget) (int, error) {
 		return 0, err
 	}
 	if ext := f.Section(".BTF.ext"); ext != nil {
-		return decoded.size, copies.take("CO-RE access strings", 1, accessStringsSize(ext, f.ByteOrder, decoded.strings))
+		if err := copies.take("CO-RE access strings", 1, accessStringsSize(ext, f.ByteOrder, decoded.strings)); err != nil {
+			return 0, err
+		}
+		return decoded.size, copies.take("ext info section names", 1, extInfoNamesSize(ext, f.ByteOrder, decoded.strings))
 	}
 	return decoded.size, nil
+}
+
+// extInfoNamesSize returns what the parser's copies of the section names in
+// .BTF.ext take. Each of the func_info, line_info and CO-RE relocation parts
+// is a list of headers, each naming a section and followed by its records,
+// and the parser copies the name of every header, however many name the same
+// section. It reads all three parts, as the checks here do, and stops at the
+// first header whose records the part does not hold.
+func extInfoNamesSize(sec *elf.Section, order binary.ByteOrder, table btfStrings) int {
+	if sec.ReaderAt == nil {
+		return 0
+	}
+	ext, err := io.ReadAll(io.NewSectionReader(sec.ReaderAt, 0, int64(sec.Size)))
+	if err != nil {
+		return 0 // checkPluginLineInfo refuses it
+	}
+	var hdr struct {
+		Magic                    uint16
+		Version, Flags           uint8
+		HdrLen                   uint32
+		FuncInfoOff, FuncInfoLen uint32
+		LineInfoOff, LineInfoLen uint32
+		COREReloOff, COREReloLen uint32
+	}
+	if _, err := binary.Decode(ext, order, &hdr); err != nil {
+		return 0
+	}
+	// The parser adds the offsets as uint32 too.
+	return extInfoPartNamesSize(ext, hdr.HdrLen+hdr.FuncInfoOff, hdr.FuncInfoLen, order, table) +
+		extInfoPartNamesSize(ext, hdr.HdrLen+hdr.LineInfoOff, hdr.LineInfoLen, order, table) +
+		extInfoPartNamesSize(ext, hdr.HdrLen+hdr.COREReloOff, hdr.COREReloLen, order, table)
+}
+
+func extInfoPartNamesSize(ext []byte, off, length uint32, order binary.ByteOrder, table btfStrings) int {
+	part := ext[min(uint64(off), uint64(len(ext))):]
+	part = part[:min(uint64(length), uint64(len(part)))]
+	if len(part) < 4 {
+		return 0
+	}
+	recordSize := uint64(order.Uint32(part))
+	size := 0
+	for part = part[4:]; len(part) >= 8; {
+		size += table.copied(order.Uint32(part))
+		records := uint64(order.Uint32(part[4:])) * recordSize
+		part = part[8:]
+		if records > uint64(len(part)) {
+			break
+		}
+		part = part[records:]
+	}
+	return size
 }
 
 // btfTypes is what decoding the types of a .BTF section takes, roughly, in

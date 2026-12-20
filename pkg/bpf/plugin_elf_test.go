@@ -156,6 +156,20 @@ func coreReloExt(t *testing.T, count int, secName, access uint32) testSection {
 	return testSection{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: buf.Bytes()}
 }
 
+// funcInfoExt is a .BTF.ext whose func_info part has count headers, each
+// naming the section at secName and followed by one record.
+func funcInfoExt(t *testing.T, count int, secName uint32) testSection {
+	t.Helper()
+	var buf bytes.Buffer
+	funcInfos := uint32(4 + 16*count)
+	mustWrite(t, &buf, []uint32{0x0001eb9f, 32, 0, funcInfos, funcInfos, 4, funcInfos + 4, 0, 8})
+	for range count {
+		mustWrite(t, &buf, []uint32{secName, 1, 0, 1})
+	}
+	mustWrite(t, &buf, []uint32{16})
+	return testSection{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: buf.Bytes()}
+}
+
 // progArray is the BTF of a PROG_ARRAY whose .values start at valuesAt and
 // whose variable takes size bytes.
 func progArray(name string, valuesAt, size uint32) btf.VarSecinfo {
@@ -355,6 +369,7 @@ func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
 	unreadableRelos := append(coreReloExt(t, 1, 0, 0).data, make([]byte, 64<<10)...)
 	binary.LittleEndian.PutUint32(unreadableRelos[28:], 128<<10)
 	longAccess, accessOffsets := appendBTFStrings(t, btfSection(t, u32), "xdp", strings.Repeat("0:", 8<<10)+"0")
+	longSecName, secNameOffsets := appendBTFStrings(t, btfSection(t, u32), long)
 	for _, c := range []struct {
 		name, want string
 		sections   []testSection
@@ -366,6 +381,8 @@ func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
 			{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: unreadableRelos}}},
 		{"access strings of relocations", "CO-RE access strings: ", []testSection{longAccess,
 			coreReloExt(t, 1000, accessOffsets[0], accessOffsets[1])}},
+		{"section names of func info", "ext info section names: ", []testSection{longSecName,
+			funcInfoExt(t, 4000, secNameOffsets[0])}},
 		{"programs", "programs: ", []testSection{code(1<<20, 50)}},
 		{"variables", "variables: ", []testSection{btfSection(t, datasec),
 			{name: ".data", typ: elf.SHT_PROGBITS, data: make([]byte, 4), symbol: "v", symbolSize: 4}}},
