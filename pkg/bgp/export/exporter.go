@@ -695,7 +695,8 @@ type watcherSink struct{ e *Exporter }
 // call; the new registration may not redistribute the route's protocol, and
 // would then never report its removal. A re-bind drops the registration
 // between disabling the old VRF and enabling the new one, both under e.mu, so
-// a change the watcher does not hold any more belongs to neither.
+// a route the watcher does not hold any more belongs to neither. A removal
+// overtaken the same way passes, and finds nothing to remove.
 func (s watcherSink) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 	s.e.mu.Lock()
 	defer s.e.mu.Unlock()

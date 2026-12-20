@@ -180,6 +180,9 @@ func TestDisabledBuiltinVRFRetriesAFailedWithdraw(t *testing.T) {
 	e.OnRoute(testTable, netip.MustParsePrefix("10.0.0.0/24"), true)
 	wf.setFail(true)
 	e.DisableVRF("vrf1")
+	if got := arms.take(); len(got) != 1 {
+		t.Fatalf("retry armed %d times by the failed withdraw, want once", len(got))
+	}
 	// The route names no plugin's SID, so it holds back no SID removal.
 	if err := e.ReconcileClaimedVRFsFor("", nil); err != nil {
 		t.Errorf("a built-in VRF's pending withdraw failed the claimed VRFs' reconcile: %v", err)

@@ -1161,12 +1161,15 @@ func TestAddRouteTarget_OnVPNv4FamilyDoesNotReFireEVPN(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("VrfBgpBind: %v", err)
 	}
-	priorEnable := hook.enableCnt
+	priorEnable, priorApply := hook.enableCnt, hook.applyCnt
 	if _, err := s.AddRouteTarget(context.Background(), connect.NewRequest(&v1.AddRouteTargetRequest{
 		VrfName: "evi-mixed", Family: "vpnv4",
 		RouteTarget: &v1.VrfBgpRouteTarget{Rt: "65000:999", Direction: "export"},
 	})); err != nil {
 		t.Fatalf("AddRouteTarget: %v", err)
+	}
+	if hook.applyCnt != priorApply+1 {
+		t.Errorf("the edit reached the exporter %d times, want once: it pushes again what failed", hook.applyCnt-priorApply)
 	}
 	if hook.enableCnt != priorEnable || replays != 1 {
 		t.Errorf("vpnv4 RT add must NOT re-enable the bridge domain or replay its FDB; enableCnt %d -> %d, %d replays, want 1", priorEnable, hook.enableCnt, replays)
