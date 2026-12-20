@@ -215,6 +215,7 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
             if (dispatch_type == DISPATCH_NOSRH &&
                 !nosrh_dispatchable(next->action, inner_proto))
                 return 2;
+            tailcall_count_endpoint_handoff(ctx);
             if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type,
                                        inner_proto, next->action) == 0)
                 bpf_tail_call(ctx, &sid_endpoint_progs, next->action);

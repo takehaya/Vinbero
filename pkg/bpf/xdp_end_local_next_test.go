@@ -94,6 +94,41 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		if got := outPktDA(t, out); !got.Equal(second) {
 			t.Errorf("DA = %v, want %v", got, second)
 		}
+		// A FIB lookup that misses also passes the packet, but gives the
+		// hop limit back for the kernel's forwarding.
+		if hl, want := out[ethHeaderLen+7], pkt[ethHeaderLen+7]-1; hl != want {
+			t.Errorf("hop limit = %d, want %d (End's hop is spent)", hl, want)
+		}
+	})
+
+	// Both behaviors ran, so both slots count an invocation.
+	t.Run("End.AN then End.DT6 counts both slots", func(t *testing.T) {
+		const endAN = uint8(vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AN)
+		h := newXDPTestHelperWithStats(t)
+		h.createSidFunction(first.String()+"/128", endAN)
+		h.createSidFunctionWithVRF(second.String()+"/128", actionEndDT6, 0)
+		pkt, err := buildEncapsulatedPacket(src, first, []net.IP{second, first}, 1,
+			net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2"), innerTypeIPv6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.mapOps.ResetSlotStats(MapTypeEndpoint); err != nil {
+			t.Fatal(err)
+		}
+		h.run(pkt)
+		stats, err := h.mapOps.ReadSlotStats(MapTypeEndpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[uint32]uint64{}
+		for _, s := range stats {
+			if s.Packets != 0 {
+				got[s.Slot] = s.Packets
+			}
+		}
+		if len(got) != 2 || got[uint32(endAN)] != 1 || got[uint32(actionEndDT6)] != 1 {
+			t.Errorf("slot counts = %v, want 1 for End.AN (%d) and 1 for End.DT6 (%d)", got, endAN, actionEndDT6)
+		}
 	})
 }
 
@@ -118,5 +153,34 @@ func TestXDPProgEndTUSPPassesToKernel(t *testing.T) {
 	verifySRHAbsent(t, out)
 	if got := outPktDA(t, out); !got.Equal(sid) {
 		t.Errorf("DA = %v, want %v", got, sid)
+	}
+}
+
+// USP makes no lookup even when the SID's own address has a route with a
+// resolved next hop, which used to redirect the packet out of the node.
+func TestXDPProgUSPIgnoresRouteToSID(t *testing.T) {
+	h := newXDPTestHelper(t)
+	newVrfSelectEnv(t) // the main table routes both SIDs below
+	src := net.ParseIP("fd00:1:1::1")
+	endSID := net.ParseIP("fd00:5e:1f0::1")
+	h.createSidFunctionWithFlavor(endSID.String()+"/128", actionEnd, flavorUSP)
+	repSID := replDA(0x5e0001f0, 0)
+	h.createSidFunctionReplace(repSID.String()+"/80", actionEndReplace, flavorUSP, [16]byte{}, 4)
+	for _, c := range []struct {
+		name string
+		sid  net.IP
+		seg  net.IP
+	}{{"End", endSID, endSID}, {"End(REP)", repSID, mkContainer32(0, 0, 0, 0)}} {
+		t.Run(c.name, func(t *testing.T) {
+			pkt, err := buildSRv6Packet(src, c.sid, []net.IP{c.seg}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ret, out := h.run(pkt)
+			if ret != XDP_PASS {
+				t.Fatalf("expected XDP_PASS, got %d", ret)
+			}
+			verifySRHAbsent(t, out)
+		})
 	}
 }

@@ -70,7 +70,7 @@ static __always_inline int endpoint_init(
     ectx->new_sl = ectx->segments_left - 1;
 
     // Verify bounds
-    if (ectx->new_sl > srh->first_segment || ectx->new_sl > 9) {
+    if (!srh_has_segment(srh, ectx->new_sl) || ectx->new_sl > 9) {
         return -2;
     }
 
@@ -470,10 +470,10 @@ static __always_inline int endpoint_handle_usp(
 // the path.
 //
 // The caller applies its own PSP first, so the dispatch shape follows the
-// packet: DISPATCH_LOCALSID while a Routing header follows the IPv6 header
-// (the SRH, or after a pop another SRH that an End.B6.Insert upstream had
-// put behind it), DISPATCH_NOSRH with the packet's nexthdr otherwise, under
-// the front door's rule for such packets (nosrh_dispatchable). Pointers are
+// packet: DISPATCH_LOCALSID while an SRH follows the IPv6 header (this one,
+// or after a pop another one that an End.B6.Insert upstream had put behind
+// it), DISPATCH_NOSRH with the packet's nexthdr otherwise, under the front
+// door's rule for such packets (nosrh_dispatchable). Pointers are
 // re-derived here because a pop moves the packet.
 //
 // Each re-dispatch costs one tail call, so a chain of local SIDs longer
@@ -503,7 +503,7 @@ static __always_inline int endpoint_local_redispatch(
         return 1;
     __u8 dispatch = DISPATCH_LOCALSID;
     __u8 inner = 0;
-    if (ip6h->nexthdr != IPPROTO_ROUTING) {
+    if (!ipv6_srh_follows(ip6h, data_end)) {
         dispatch = DISPATCH_NOSRH;
         inner = ip6h->nexthdr;
         if (!nosrh_dispatchable(next->action, inner)) {
@@ -511,6 +511,7 @@ static __always_inline int endpoint_local_redispatch(
             return 1;
         }
     }
+    tailcall_count_endpoint_handoff(ctx);
     if (tailcall_ctx_write_sid(next, l3_offset, dispatch,
                                inner, next->action) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, next->action);
