@@ -332,9 +332,8 @@ func TestUnicastAnnounceEndsPendingRemoval(t *testing.T) {
 			kf.set(func(f *kernelFib) { f.failDeletes = 1 })
 			withdrawUnicast(a, p)
 			announceUnicast(a, p)
-			if pending, installed := unicastState(a, p); pending || installed != m.gr {
-				t.Errorf("after the re-announce: pending %v, installed %v; want not pending, installed %v",
-					pending, installed, m.gr)
+			if pending, installed := unicastState(a, p); pending || !installed {
+				t.Errorf("after the re-announce: pending %v, installed %v; want installed only", pending, installed)
 			}
 			before := kf.deleteCount()
 			if err := a.ReconcileTracked(); err != nil {
@@ -387,8 +386,8 @@ func TestUnicastFailedReinstallIsInstalledNotRemoved(t *testing.T) {
 				if got, want := kf.gateway(p), netip.MustParseAddr(nextHop); got != want {
 					t.Errorf("kernel route via %v, want %v", got, want)
 				}
-				if pending, installed := unicastState(a, p); pending || installed != m.gr {
-					t.Errorf("after the pass: pending %v, installed %v; want not pending, installed %v", pending, installed, m.gr)
+				if pending, installed := unicastState(a, p); pending || !installed {
+					t.Errorf("after the pass: pending %v, installed %v; want installed only", pending, installed)
 				}
 			})
 		}
@@ -414,7 +413,7 @@ func TestUnicastWithdrawEndsPendingInstall(t *testing.T) {
 	}
 }
 
-// A failed install of a prefix with no failed removal is not pending.
+// A failed install of a prefix that has no kernel route is not pending.
 func TestUnicastFailedInstallAloneIsNotPending(t *testing.T) {
 	p := netip.MustParsePrefix("2001:db8:9::/64")
 	kf := newKernelFib()

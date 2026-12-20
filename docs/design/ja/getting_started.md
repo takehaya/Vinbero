@@ -245,6 +245,8 @@ vinbero fdb flush --yes [--bd-id N] [--keep-static]
 vinbero vt flush --yes [--table-id N]
 ```
 
+フラグ以外の余分な語があると、flush は何も削除せずエラーで終了します。余分な語より後ろのフラグは読まれないため、そのまま実行すると `peer flush --yes false --bd-id 100` が全 BD の peer を消してしまうからです。真偽値のフラグの値は `--yes=false` のように `=` でつなぎます。位置引数を取る `headend-group get <group-id>` と `sid hold release PREFIX...` を除き、ほかのコマンドも同じように拒否します (`help`、`--help`、`--version` は表示だけで終わり、コマンドを実行しません)。
+
 `pin_maps: true` との併用で安全な使い方:
 - デモ / test 環境の reset: `sid flush --yes && hv4 flush --yes --all-vrfs && ...` で pin 済 map を空にしてから再投入
 - FDB の再学習: `fdb flush --yes --keep-static` で動的学習エントリだけ消す

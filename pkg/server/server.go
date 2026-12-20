@@ -3,7 +3,7 @@ package server
 import (
 	"cmp"
 	"context"
-	"fmt"
+	"errors"
 	"math"
 	"net"
 	"net/http"
@@ -55,11 +55,17 @@ type Server struct {
 	vpnReplay    func([]bgp.Family) error   // loc-rib replay (VPN import filter changed, EVPN after the source locator); nil when BGP is off
 	logger       *zap.Logger
 	mux          *http.ServeMux
-	server       *http.Server
+
+	// lifecycleMu makes starting to listen and Shutdown exclude each other:
+	// it guards the three fields below.
+	lifecycleMu sync.Mutex
+	server      *http.Server // nil until the server listens
+	listener    net.Listener
+	stopped     bool // Shutdown was called; the server must not listen any more
 
 	// replayer runs vpnReplay and the retries; nil when BGP is off.
-	// NewServer makes it, so a Shutdown that comes before Setup (which runs
-	// on its own goroutine under StartAsync) stops it too.
+	// NewServer makes it, so a Shutdown that comes before or during Setup
+	// stops it too.
 	replayer *vpnReplayer
 
 	// Prober status surface (nil when the prober is disabled) and its
@@ -459,13 +465,61 @@ func (s *Server) Setup() {
 	})
 }
 
-// Start starts the HTTP server
+// Start listens and serves until Shutdown, after a Setup by the caller. Like http.Server.ListenAndServe it
+// always returns an error, http.ErrServerClosed after Shutdown. After any other
+// error Shutdown still has to end the retries Setup wired.
 func (s *Server) Start() error {
-	addr := s.cfg.InternalConfig.Server.BindAddress
-	s.server = newHTTPServer(addr, s.mux)
+	srv, ln, err := s.listen()
+	if err != nil {
+		return err
+	}
+	return srv.Serve(ln)
+}
 
-	s.logger.Info("Starting Connect RPC server", zap.String("address", addr))
-	return s.server.ListenAndServe()
+// listen opens the listener, unless Shutdown came first
+// (http.ErrServerClosed) or the server was started before.
+func (s *Server) listen() (*http.Server, net.Listener, error) {
+	srv, ln, err := s.openListener()
+	if err != nil {
+		return nil, nil, err
+	}
+	s.logger.Info("Connect RPC server is listening", zap.Stringer("address", ln.Addr()))
+	return srv, ln, nil
+}
+
+func (s *Server) openListener() (*http.Server, net.Listener, error) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.stopped {
+		return nil, nil, http.ErrServerClosed
+	}
+	if s.server != nil {
+		return nil, nil, errors.New("the RPC server was already started")
+	}
+	addr := s.cfg.InternalConfig.Server.BindAddress
+	if addr == "" {
+		addr = ":http" // as http.Server does; net.Listen would pick a port
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.server, s.listener = newHTTPServer(addr, s.mux), &onceCloseListener{Listener: ln}
+	return s.server, s.listener, nil
+}
+
+// onceCloseListener makes every Close wait until the socket is closed. A
+// second Close of a net.Listener returns at once, also while the first is
+// still closing it.
+type onceCloseListener struct {
+	net.Listener
+	once sync.Once
+	err  error
+}
+
+func (l *onceCloseListener) Close() error {
+	l.once.Do(func() { l.err = l.Listener.Close() })
+	return l.err
 }
 
 // A client that stops sending does not hold its connection for ever. These
@@ -477,8 +531,9 @@ const (
 	// PluginService, in 5 minutes needs 1.8 Mbit/s.
 	readTimeout = 5 * time.Minute
 	// idleTimeout also ends an HTTP/2 connection whose request headers never
-	// complete, once no other request runs on it. Go's default HTTP client drops an idle connection after 90
-	// seconds; waiting longer keeps it from reusing one being closed here.
+	// complete, once no other request runs on it. Go's default HTTP client
+	// drops an idle connection after 90 seconds; waiting longer keeps it from
+	// reusing one being closed here.
 	idleTimeout = 2 * time.Minute
 )
 
@@ -512,22 +567,41 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 }
 
 // Shutdown gracefully shuts down the server, and ends the retries of failed
-// writes.
+// writes. Once it returns, also with an error, the server does not listen, and
+// a start that has not reached its listen yet fails with http.ErrServerClosed.
+// Connections still open when ctx ends are closed, so no new call arrives on
+// them; a call already running is not waited for.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if s.replayer != nil {
 		s.replayer.stop()
 	}
-	if s.server == nil {
+	s.lifecycleMu.Lock()
+	s.stopped = true
+	srv, ln := s.server, s.listener
+	s.lifecycleMu.Unlock()
+	if srv == nil {
 		return nil
 	}
 	s.logger.Info("Shutting down Connect RPC server")
-	return s.server.Shutdown(ctx)
+	err := srv.Shutdown(ctx)
+	// srv closes only a listener that Serve has taken over. Serve refuses
+	// one it gets from now on, but until then it would stay open.
+	_ = ln.Close()
+	if err != nil {
+		_ = srv.Close()
+	}
+	return err
 }
 
-// ListenAndServe is a convenience method that sets up and starts the server
+// ListenAndServe listens, sets the server up and serves until Shutdown. Its
+// error is that of Start.
 func (s *Server) ListenAndServe() error {
+	srv, ln, err := s.listen()
+	if err != nil {
+		return err
+	}
 	s.Setup()
-	return s.Start()
+	return srv.Serve(ln)
 }
 
 // Mux returns the underlying http.ServeMux for custom handler registration
@@ -535,24 +609,23 @@ func (s *Server) Mux() *http.ServeMux {
 	return s.mux
 }
 
-// StartAsync starts the server in a goroutine and returns any startup errors via channel
+// StartAsync listens, sets the server up, and serves in the background. It
+// listens first, so when it returns an error (the address cannot be listened
+// on, or http.ErrServerClosed after Shutdown) Setup has wired nothing that
+// would have to be undone. Connections that arrive during Setup wait for it. A
+// server that stops serving later for any reason but Shutdown logs the error.
 func (s *Server) StartAsync() error {
-	errCh := make(chan error, 1)
-	go func() {
-		s.Setup()
-		if err := s.Start(); err != nil && err != http.ErrServerClosed {
-			errCh <- fmt.Errorf("server error: %w", err)
-		}
-		close(errCh)
-	}()
-
-	// Give the server a moment to start and check for immediate errors
-	select {
-	case err := <-errCh:
+	srv, ln, err := s.listen()
+	if err != nil {
 		return err
-	default:
-		return nil
 	}
+	s.Setup()
+	go func() {
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Error("Connect RPC server stopped serving; it accepts no new connection until the daemon restarts", zap.Error(err))
+		}
+	}()
+	return nil
 }
 
 // vrfPortCheck returns the check a SID add runs: one read of the links,
