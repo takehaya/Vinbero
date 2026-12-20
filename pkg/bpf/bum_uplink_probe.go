@@ -48,12 +48,15 @@ func ProbeUplinkResolver(prog *ebpf.Program) UplinkResolver {
 		if fib == -int32(unix.ENODEV) { // the helper's answer for a device that is gone
 			return BumUplink{}, fmt.Errorf("resolve an uplink for AC %d: %w", q.AC, unix.ENODEV)
 		}
+		if fib < 0 {
+			return BumUplink{}, fmt.Errorf("look up %s for AC %d: %w", net.IP(q.Dst[:]), q.AC, unix.Errno(-fib))
+		}
 		if fib != unix.BPF_FIB_LKUP_RET_SUCCESS && fib != unix.BPF_FIB_LKUP_RET_NO_NEIGH {
-			return BumUplink{}, fmt.Errorf("no usable route to %s (bpf_fib_lookup returned %d)", net.IP(q.Dst[:]), fib)
+			return BumUplink{}, fmt.Errorf("%w to %s (bpf_fib_lookup returned %d)", errNoUsableRoute, net.IP(q.Dst[:]), fib)
 		}
 		ifindex := binary.NativeEndian.Uint32(out[2*IPv6AddrLen:])
 		if ifindex == 0 {
-			return BumUplink{}, fmt.Errorf("no route to %s", net.IP(q.Dst[:]))
+			return BumUplink{}, fmt.Errorf("%w to %s", errNoUsableRoute, net.IP(q.Dst[:]))
 		}
 		nexthop := make(net.IP, IPv6AddrLen)
 		copy(nexthop, out[IPv6AddrLen:2*IPv6AddrLen])

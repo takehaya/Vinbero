@@ -410,3 +410,73 @@ func TestBumClaimDuringARelease(t *testing.T) {
 		t.Errorf("the claimed next hop's entry after the release: %+v found %v, %v; want it managed", n, ok, err)
 	}
 }
+
+// A lookup that fails gives no next hop back: neither that of a slot it
+// leaves out, nor that of one AC of a slot another AC still resolves, in xdp
+// mode and in a BD of mixed VLANs, which takes the tc path. The watch looks
+// again. The answer that there is no route does give it back.
+func TestBumFailedLookupReleasesNothing(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumfl-up")
+	ifA, ifB := dummyIfindex(t, "bumfl-a"), dummyIfindex(t, "bumfl-b")
+	shared, own := neighKey(up, net.ParseIP("fd00::1")), neighKey(up, net.ParseIP("fd00::2"))
+	for _, c := range []struct {
+		what        string
+		vlanB       uint16
+		failA       bool // ifA's lookup fails with ifB's
+		wantRelease []string
+	}{
+		{"one AC of two", 100, false, []string{own}},
+		{"every AC", 100, true, []string{shared, own}},
+		{"every AC, mixed VLANs", 200, true, []string{shared, own}},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			var fail error
+			s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(q UplinkQuery) (BumUplink, error) {
+				if fail != nil && (q.AC == ifB || c.failA) {
+					return BumUplink{}, fail
+				}
+				if q.AC == ifB { // its own gateway, as an iif rule gives
+					return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::2")}, nil
+				}
+				return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+			}, zap.NewNop())
+			var released []string
+			s.SetNeighKeeper(func(uint32, net.IP) error { return nil })
+			s.SetNeighRelease(func(ifindex uint32, ip net.IP) { released = append(released, neighKey(ifindex, ip)) })
+			src, _ := ParseIPv6("fc00::1")
+			segs, n, _ := ParseSegments([]string{"fc00::200"})
+			h.createHeadendL2Entry(ifA, 100, src, segs, n, bumTestBD)
+			h.createHeadendL2Entry(ifB, c.vlanB, src, segs, n, bumTestBD)
+			createFloodPeer(t, h, 0)
+			t.Cleanup(func() {
+				_ = h.objs.HeadendL2Map.Delete(&HeadendL2Key{Ifindex: ifA, VlanId: 100})
+				_ = h.objs.HeadendL2Map.Delete(&HeadendL2Key{Ifindex: ifB, VlanId: c.vlanB})
+				_ = h.objs.BdPeerMap.Delete(&BdPeerKey{BdId: bumTestBD, Index: 0})
+			})
+			if err := s.SyncBD(bumTestBD); err != nil {
+				t.Fatal(err)
+			}
+			fail = unix.ENOMEM
+			for range 2 { // what a failed pass kept outlasts the next one too
+				if err := s.SyncBD(bumTestBD); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(released) != 0 {
+				t.Errorf("released %v after a failed lookup", released)
+			}
+			if !s.retryPending() {
+				t.Error("a failed lookup is not retried")
+			}
+			fail = errNoUsableRoute
+			if err := s.SyncBD(bumTestBD); err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(released)
+			if !slices.Equal(released, c.wantRelease) {
+				t.Errorf("released %v once there is no route, want %v", released, c.wantRelease)
+			}
+		})
+	}
+}

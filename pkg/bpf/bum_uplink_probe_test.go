@@ -789,7 +789,7 @@ func TestBumRebuildDedupesNexthops(t *testing.T) {
 func TestBumUnservableBDIsNotRetried(t *testing.T) {
 	h := newXDPBumHelper(t)
 	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP },
-		func(UplinkQuery) (BumUplink, error) { return BumUplink{}, errors.New("bpf_fib_lookup returned 5") }, zap.NewNop())
+		func(UplinkQuery) (BumUplink, error) { return BumUplink{}, errNoUsableRoute }, zap.NewNop())
 	src, _ := ParseIPv6("fc00::1")
 	segs, n, _ := ParseSegments([]string{"fc00::200"})
 	h.createHeadendL2Entry(1, 100, src, segs, n, bumTestBD)
@@ -998,30 +998,58 @@ func TestBumSubscribesToNexthops(t *testing.T) {
 }
 
 // WatchRoutes rebuilds once it is subscribed: an uplink that changed after
-// the first build, before the watch could see an event for it, is followed
-// before WatchRoutes returns.
+// the first build is followed although no event says so, and one that changes
+// while that rebuild runs sends its event to the subscription.
 func TestBumWatchRoutesRebuildsAtStart(t *testing.T) {
 	h := newXDPBumHelper(t)
-	upA, upB := dummyIfindex(t, "bumw-up1"), dummyIfindex(t, "bumw-up2")
+	upA, upB, upC := dummyIfindex(t, "bumw-up1"), dummyIfindex(t, "bumw-up2"), dummyIfindex(t, "bumw-up3")
+	l, err := netlink.LinkByIndex(int(upC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(l); err != nil {
+		t.Fatal(err)
+	}
 	var cur atomic.Uint32
+	var during atomic.Bool
 	cur.Store(upA)
 	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
-		return BumUplink{Ifindex: cur.Load(), Nexthop: net.ParseIP("fd00::1")}, nil
+		up := cur.Load()
+		if during.CompareAndSwap(true, false) { // the route moves right after this lookup
+			cur.Store(upC)
+			_, dst, _ := net.ParseCIDR("fd00:77::/64")
+			if err := netlink.RouteAdd(&netlink.Route{LinkIndex: int(upC), Dst: dst}); err != nil {
+				t.Error(err)
+			}
+		}
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
 	}, zap.NewNop())
 	h.bumAC(1)
 	createFloodPeer(t, h, 0)
 	if err := s.SyncAll(); err != nil {
 		t.Fatal(err)
 	}
+	uplink := func() uint32 {
+		return devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex
+	}
 	cur.Store(upB) // no event announces it
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	if err := s.WatchRoutes(ctx, time.Hour); err != nil {
+	if err := s.WatchRoutes(ctx, time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex; got != upB {
+	if got := uplink(); got != upB {
 		t.Errorf("slot uplink = %d once the watch started, want %d", got, upB)
 	}
+
+	during.Store(true)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	t.Cleanup(cancel2)
+	cancel() // a second watch, whose first rebuild the change overtakes
+	if err := s.WatchRoutes(ctx2, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "a route change during the first rebuild was missed", func() bool { return uplink() == upC })
 }
 
 // A build that fails leaves no devmap of the BD's old members behind: the
@@ -1036,6 +1064,8 @@ func TestBumFailedBuildClearsAndRetries(t *testing.T) {
 		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
 	}, zap.New(core))
 	s.retryPoll = 5 * time.Millisecond
+	var kept []string
+	s.SetNeighKeeper(func(ifindex uint32, ip net.IP) error { kept = append(kept, neighKey(ifindex, ip)); return nil })
 	h.bumAC(ifA)
 	h.bumAC(ifB)
 	createFloodPeer(t, h, 0)
@@ -1051,8 +1081,12 @@ func TestBumFailedBuildClearsAndRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.innerSpec.KeySize = 0
+	kept = nil
 	if err := s.SyncBD(bumTestBD); err == nil {
 		t.Fatal("a build whose devmap cannot be made reported no error")
+	}
+	if want := []string{neighKey(up, net.ParseIP("fd00::1"))}; !slices.Equal(kept, want) {
+		t.Errorf("kept %v resolved for the tc path after the build failed, want %v", kept, want)
 	}
 	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD); got != nil {
 		t.Errorf("the devmap of the old members is still in after the build failed: %v", got)
@@ -1073,5 +1107,46 @@ func TestBumFailedBuildClearsAndRetries(t *testing.T) {
 	got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)
 	if _, ok := got[ifA]; !ok || len(got) != 2 || got[BumSlotKeyBase].Ifindex != up {
 		t.Errorf("flood devmap after the retry = %v, want %d and the slot", got, ifA)
+	}
+}
+
+// A devmap that refuses an entry for a device that exists fails the build,
+// and the watch retries it: left out, the AC would get no BUM and nothing
+// would say so. Only a device that is gone is left out.
+func TestBumRefusedEntryFailsTheBuild(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bume-up")
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.bumAC(1)
+	flags := s.innerSpec.Flags
+	s.innerSpec.Flags |= unix.BPF_F_RDONLY // user space may not write the map
+	if err := s.SyncBD(bumTestBD); !errors.Is(err, unix.EPERM) {
+		t.Fatalf("a build whose only AC is refused: %v, want EPERM", err)
+	}
+	createFloodPeer(t, h, 0)
+	if err := s.SyncBD(bumTestBD); !errors.Is(err, unix.EPERM) {
+		t.Fatalf("a build whose entries are refused: %v, want EPERM", err)
+	}
+	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD); got != nil {
+		t.Errorf("a devmap without its entries is in: %v", got)
+	}
+	if !s.retryPending() {
+		t.Error("the build is not retried")
+	}
+	s.innerSpec.Flags = flags
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD); len(got) != 2 {
+		t.Errorf("flood devmap after the retry = %v, want the AC and the slot", got)
+	}
+	if s.retryPending() {
+		t.Error("still retrying after the build succeeded")
+	}
+
+	if deviceGone(unix.ENOMEM, 1<<30) || deviceGone(unix.EINVAL, up) || !deviceGone(unix.EINVAL, 1<<30) {
+		t.Error("only EINVAL for a missing device means the device is gone")
 	}
 }
