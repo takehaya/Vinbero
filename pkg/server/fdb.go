@@ -38,8 +38,9 @@ func interfaceExists(ifindex uint32) error {
 }
 
 // checkStaticOif refuses the oif of a static entry that names no
-// interface. Learning never replaces a static entry, so frames to its MAC
-// would be redirected to that ifindex, and dropped, until it is deleted.
+// interface. Learning never replaces a static entry, so until it is
+// deleted the frames to its MAC that End.DT2 decapsulates, and in xdp mode
+// those from a local port, would be redirected to that ifindex and dropped.
 func (s *FdbServer) checkStaticOif(oif uint32) error {
 	if oif == 0 {
 		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("oif is required: the ifindex of the port the MAC is behind"))
