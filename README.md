@@ -151,6 +151,8 @@ eval "$(vinbero completion bash)"
 eval "$(vinbero completion zsh)"
 ```
 
+If you keep the output in a file instead, write it again after an upgrade.
+
 ### Available Commands
 
 | Command | Alias | Description |
