@@ -8,9 +8,11 @@ import (
 // plugin may not claim.
 //
 // It is every behavior with a standardized codepoint, not just the ones
-// Vinbero advertises. The receive path is behavior-agnostic: applyVPN and
-// its siblings install a headend entry from whatever service SID the route
-// carries, without consulting the codepoint at all. So a peer advertising
+// Vinbero advertises. The receive path is mostly behavior-agnostic: applyVPN
+// and its siblings install a headend entry from whatever service SID the
+// route carries, and consult the codepoint only when the SID has argument
+// bits, where a behavior outside this list makes the applier ignore the SID
+// (RFC 9252 Sec. 3.2.1). So a peer advertising
 // End.DT46 or End.DX4 is handled correctly today even though Vinbero never
 // originates one, and letting a plugin claim those codepoints would divert
 // real L3VPN routes away from the built-in applier -- which is exactly the
