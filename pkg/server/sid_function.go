@@ -2129,7 +2129,11 @@ func (s *SidFunctionServer) DeleteLocatorGuarded(name string, force bool) error 
 			want := loc.Prefix.Masked()
 			for prefix := range entries {
 				if p, perr := netip.ParsePrefix(prefix); perr == nil && p.Masked() == want {
-					return fmt.Errorf("locator %q is the trigger of SID entry %s; delete the entry first (or force)", name, prefix)
+					also := s.locatorMgr.DescribeBindings(name)
+					if also != "" {
+						also = "; it also has " + also
+					}
+					return fmt.Errorf("locator %q is the trigger of SID entry %s; delete the entry first (or force)%s", name, prefix, also)
 				}
 			}
 		}

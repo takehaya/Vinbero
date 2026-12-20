@@ -122,7 +122,7 @@ func (m *Manager) DeleteAndCommit(name string, force bool, commit func() error) 
 	}
 	used := m.bindings.ListByLocator(name)
 	if !force && len(used) > 0 {
-		return fmt.Errorf("%w: %q has %d active bindings: %s", ErrLocatorInUse, name, len(used), listSIDs(used))
+		return fmt.Errorf("%w: %q has %s", ErrLocatorInUse, name, describeBindings(used))
 	}
 	if commit != nil {
 		if err := commit(); err != nil {
@@ -271,6 +271,22 @@ func (m *Manager) BindingOf(sid netip.Addr) (Binding, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.bindings.Lookup(sid)
+}
+
+// DescribeBindings says how many SIDs are bound to the named locator and
+// lists the first few; "" when there is none.
+func (m *Manager) DescribeBindings(name string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	used := m.bindings.ListByLocator(name)
+	if len(used) == 0 {
+		return ""
+	}
+	return describeBindings(used)
+}
+
+func describeBindings(sids []netip.Addr) string {
+	return fmt.Sprintf("%d active bindings: %s", len(sids), listSIDs(sids))
 }
 
 // listSIDs names the first few of sids in address order, and how many more
