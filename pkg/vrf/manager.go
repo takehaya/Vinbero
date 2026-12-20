@@ -589,6 +589,15 @@ func (m *Manager) IsRuntimeAC(name string, ac AC) bool {
 	return ok
 }
 
+// SkippedAC reports whether the last reconcile left the AC out of the data
+// plane because its interface was gone.
+func (m *Manager) SkippedAC(name string, ac AC) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	idx, ok := m.programmed[runtimeACKey{name, ac}]
+	return ok && idx == 0
+}
+
 // Delete removes a VRF. A no-op when absent. Its id is not used again.
 func (m *Manager) Delete(name string) {
 	m.mu.Lock()
@@ -620,6 +629,7 @@ func (m *Manager) deleteLocked(name string, v *VRF) {
 	delete(m.deleting, name)
 	for _, ac := range v.ACs {
 		delete(m.runtimeACs, runtimeACKey{name, ac})
+		delete(m.programmed, runtimeACKey{name, ac})
 	}
 	delete(m.configOrigin, name)
 	m.deleteSeq++

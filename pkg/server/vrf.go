@@ -833,14 +833,6 @@ func (s *VrfServer) acAddLocked(req *connect.Request[v1.VrfAcAddRequest]) (*conn
 	if err != nil {
 		return nil, nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	if !added && !s.mgr.IsRuntimeAC(name, acVal) {
-		// A reconcile skips an AC of the config whose interface is gone, but
-		// a request that names it must not be answered as if it were in
-		// effect.
-		if _, err := s.resolve(acVal.Interface); errors.Is(err, vrf.ErrInterfaceGone) {
-			return nil, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("vrf %q: resolve %q: %w", name, acVal.Interface, err))
-		}
-	}
 	// Roll back only what this call changed: if the AC was already present
 	// (added == false), a reconcile failure must not remove the pre-existing
 	// AC, only put its mark back. A VRF this call created goes again; its id
@@ -861,6 +853,12 @@ func (s *VrfServer) acAddLocked(req *connect.Request[v1.VrfAcAddRequest]) (*conn
 			err = fmt.Errorf("%w; the state file was not written either: %v", err, serr)
 		}
 		return nil, nil, connect.NewError(connect.CodeInternal, err)
+	}
+	// The reconcile skips an AC of the config whose interface is gone, but a
+	// request that names it must not be answered as if it were in effect.
+	if !added && !s.mgr.IsRuntimeAC(name, acVal) && s.mgr.SkippedAC(name, acVal) {
+		return nil, nil, connect.NewError(connect.CodeInternal,
+			fmt.Errorf("vrf %q: the config declares the ac, but it is not in effect: %w: %s", name, vrf.ErrInterfaceGone, acVal.Interface))
 	}
 	if added {
 		s.mgr.MarkRuntimeAC(name, acVal, ac.GetRemoveWithInterface())

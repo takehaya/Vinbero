@@ -586,6 +586,97 @@ func TestManager_Reconcile_FailedPolicyWriteKeepsVanishedConfigAC(t *testing.T) 
 	}
 }
 
+// A reconcile that moves an AC to its recreated interface and then fails on
+// the policy has changed the map: the AC's interface is the new one, so its
+// rename is seen as one.
+func TestManager_Reconcile_FailedPolicyWriteKeepsTheNewIfindex(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"eth1": 31}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	if _, err := m.AddAC("a", AC{"eth1", 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	k.links = map[string]uint32{"eth1": 32}
+	if err := m.Reconcile(k.resolve, &fakeProg{policyErr: errors.New("map write")}); err == nil {
+		t.Fatal("Reconcile succeeded without the policy write")
+	}
+	k.links = map[string]uint32{"lan1": 32}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
+		t.Errorf("Reconcile after the rename = %v, want ErrInterfaceGone", err)
+	}
+}
+
+// A deleted VRF takes the record of its ACs along: the AC of a new VRF of the
+// same name needs its interface.
+func TestManager_DeleteForgetsProgrammedACs(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"eth1": 31}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	add := func() {
+		t.Helper()
+		if _, err := m.AddAC("a", AC{"eth1", 0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add()
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	delete(k.links, "eth1")
+	m.Delete("a")
+	add()
+	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
+		t.Errorf("Reconcile with the new VRF's AC = %v, want ErrInterfaceGone", err)
+	}
+}
+
+// A port recreated under the name of a skipped AC is reported as one without
+// an AC until a reconcile programs it, for an AC of the config and of the API.
+func TestSIDPortsWithoutAC_SkippedACDoesNotCover(t *testing.T) {
+	for name, runtime := range map[string]bool{"config": false, "runtime": true} {
+		t.Run(name, func(t *testing.T) {
+			k := &kernelNames{links: map[string]uint32{"eth1": 31}}
+			m := NewManager()
+			m.ifindexExists = k.exists
+			m.CacheResolved(k.confirm)
+			ac := AC{"eth1", 0}
+			if _, err := m.AddAC("a", ac); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.SetDevice("a", Device{TableID: 100}); err != nil {
+				t.Fatal(err)
+			}
+			reconcile := func() {
+				t.Helper()
+				if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reconcile()
+			if runtime {
+				m.MarkRuntimeAC("a", ac, false)
+			}
+			delete(k.links, "eth1")
+			reconcile()
+			k.links["eth1"] = 32
+			links := Links{
+				5:  {Name: "a", IsVrf: true, VrfTable: 100},
+				32: {Name: "eth1", Master: 5, XDP: true},
+			}
+			if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth1" {
+				t.Errorf("ports before the reconcile = %v, want eth1", got)
+			}
+			reconcile()
+			if got := m.SIDPortsWithoutAC(links); len(got) != 0 {
+				t.Errorf("ports after the reconcile = %v, want none", got)
+			}
+		})
+	}
+}
+
 // An AC that went with its interface is a new one when it is added again: it
 // needs its interface.
 func TestManager_Reconcile_ACGoneWithInterfaceIsForgotten(t *testing.T) {

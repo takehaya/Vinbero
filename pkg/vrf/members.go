@@ -462,7 +462,8 @@ func vrfDevices(vrfs []VRF, links Links) map[uint32]VRF {
 }
 
 // acsByIfindex maps each port's ifindex to its ACs' VLANs and the IDs of the
-// VRFs that own them.
+// VRFs that own them. An AC the last reconcile skipped has no port, also when
+// an interface has its name again: the data plane gets it at the next one.
 func (m *Manager) acsByIfindex(vrfs []VRF, links Links) map[uint32]map[uint16]uint32 {
 	resolved, _ := m.lastResolved()
 	byName := make(map[string]uint32, len(links))
@@ -472,6 +473,9 @@ func (m *Manager) acsByIfindex(vrfs []VRF, links Links) map[uint32]map[uint16]ui
 	out := map[uint32]map[uint16]uint32{}
 	for _, v := range vrfs {
 		for _, ac := range v.ACs {
+			if m.SkippedAC(v.Name, ac) {
+				continue
+			}
 			i, ok := resolved[ac.Interface]
 			if !ok {
 				i, ok = byName[ac.Interface]
