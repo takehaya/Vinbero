@@ -2,9 +2,11 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.uber.org/zap"
@@ -896,6 +898,93 @@ func TestVPNReplayerFreedRoomReplaySurvivesTheGiveUp(t *testing.T) {
 			if len(r.owed) != 0 || r.cooldownEnd != nil {
 				t.Errorf("after the replay succeeded: owed %v, waiting for the cool-down %v; want neither", r.owed, r.cooldownEnd != nil)
 			}
+		})
+	}
+}
+
+// Room freed while a replay of the same family runs needs a replay of its
+// own: the running one succeeding does not settle it, so it still runs again
+// at the end of the cool-down when its series gives up.
+func TestVPNReplayerFreedRoomDuringAReplayStaysOwed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r *vpnReplayer
+		var calls atomic.Int32
+		families := []bgp.Family{bgp.FamilyVPNv4}
+		replay := func([]bgp.Family) error {
+			switch n := calls.Add(1); {
+			case n == 1:
+				r.requestAfterFree(families)
+				return nil
+			case n <= vpnReplayMaxRetries+2:
+				return errors.New("list failed")
+			}
+			return nil
+		}
+		r = newVPNReplayer(replay, func() error { return nil }, nil)
+		defer r.stop()
+		r.requestAfterFree(families)
+		time.Sleep(2 * time.Minute) // longer than a series
+		synctest.Wait()
+		if n := calls.Load(); n != vpnReplayMaxRetries+2 {
+			t.Fatalf("replays = %d, want the first one and a series of its own for the second", n)
+		}
+		time.Sleep(r.cooldown)
+		synctest.Wait()
+		if n := calls.Load(); n != vpnReplayMaxRetries+3 {
+			t.Errorf("replays = %d after the cool-down, want one more", n)
+		}
+	})
+}
+
+// The end of a cool-down can come while a replay asked for within it runs, or
+// after that replay gave up and started the cool-down again. A failure
+// reported meanwhile still gets its tracked pass, and the new cool-down is
+// waited out.
+func TestVPNReplayerCooldownEndsDuringAnOwedReplay(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replay fails %v", fails), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var r *vpnReplayer
+				var replays, tracked atomic.Int32
+				replay := func([]bgp.Family) error {
+					n := replays.Add(1)
+					if n <= vpnReplayMaxRetries+1 {
+						return errors.New("list failed")
+					}
+					if n > vpnReplayMaxRetries+2 {
+						return nil
+					}
+					r.requestTrackedAfterFailure() // a live write fails after the pass
+					if fails {
+						return errors.New("list failed")
+					}
+					time.Sleep(2 * time.Second) // past the end of the cool-down
+					return nil
+				}
+				r = newVPNReplayer(replay, func() error { tracked.Add(1); return nil }, nil)
+				defer r.stop()
+				r.requestAfterFree([]bgp.Family{bgp.FamilyVPNv4})
+				time.Sleep(61 * time.Second) // the series gives up
+				synctest.Wait()
+				r.mu.Lock()
+				end := r.gaveUpAt.Add(r.cooldown)
+				r.mu.Unlock()
+				time.Sleep(time.Until(end) - time.Second)
+				r.requestAfterFree(nil)
+				time.Sleep(r.cooldown - 2*time.Second)
+				synctest.Wait()
+				if n := replays.Load(); n != vpnReplayMaxRetries+2 {
+					t.Errorf("replays before the new cool-down ended = %d, want %d", n, vpnReplayMaxRetries+2)
+				}
+				if n := tracked.Load(); !fails && n == 0 {
+					t.Error("no tracked pass for the failure reported during the replay")
+				}
+				time.Sleep(10 * time.Second)
+				synctest.Wait()
+				if n := replays.Load(); fails && n != vpnReplayMaxRetries+3 {
+					t.Errorf("replays after the new cool-down = %d, want the owed one run", n)
+				}
+			})
 		})
 	}
 }

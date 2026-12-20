@@ -233,11 +233,9 @@ func (r *vpnReplayer) resumeAfterCooldownLocked() {
 		defer r.mu.Unlock()
 		if r.cooldownEnd == t {
 			r.cooldownEnd = nil
-			if len(r.owed) > 0 && !r.stopped {
-				r.gaveUpAt = time.Time{}
-				r.startLocked() // runs the owed replays, and the tracked pass after them
-				return
-			}
+			// Waits again if a later attempt started the cool-down again,
+			// joins a running series, or starts one, which runs the owed
+			// replays too.
 			r.requestTrackedLocked()
 		}
 	})
