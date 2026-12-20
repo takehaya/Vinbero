@@ -797,6 +797,14 @@ func TestVPNGroup_EvictionsOfAnUnwrittenPrefixLeaveNoRecord(t *testing.T) {
 	if len(a.vpnGroups.placed) != maxPathsPerDest || len(a.vpnGroups.stuck) != 0 {
 		t.Errorf("%d placed and %d stuck records, want %d and 0", len(a.vpnGroups.placed), len(a.vpnGroups.stuck), maxPathsPerDest)
 	}
+	// The paths kept are the ones that come first: the last ones to arrive.
+	d := a.vpnGroups.dests[vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}]
+	for i := range 4 * maxPathsPerDest {
+		key := vpnPathKey{rd: fmt.Sprintf("65000:%d", i), source: bgp.PathSource{Peer: netip.MustParseAddr(fmt.Sprintf("fd00::%x", i+1))}}
+		if _, kept := d.paths[key]; kept != (i >= 3*maxPathsPerDest) {
+			t.Errorf("path %d kept = %t, want only the last %d to arrive", i, kept, maxPathsPerDest)
+		}
+	}
 }
 
 // While the trigger cannot be written, a group written without a path holds
