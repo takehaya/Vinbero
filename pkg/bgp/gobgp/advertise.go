@@ -292,7 +292,15 @@ func vpnEndpointBehavior(r bgp.VPNRoute) gobgppkt.SRBehavior {
 
 // encodeVPNPath builds the gobgp Path for a VPNv4 / VPNv6 advertisement.
 // It is the inverse of decodeVPNRoute.
+//
+// Any other family is refused. gobgp files a path under the family it names
+// without looking at the NLRI: a VPN NLRI in the EVPN table panics in gobgp's
+// own goroutine, and in another table it goes out as a route of that family.
 func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
+	if r.Family != bgp.FamilyVPNv4 && r.Family != bgp.FamilyVPNv6 {
+		return nil, fmt.Errorf("unsupported BGP family %q for a VPN route (want %s or %s)",
+			r.Family, bgp.FamilyVPNv4, bgp.FamilyVPNv6)
+	}
 	family, err := vinberoFamilyToAPI(r.Family)
 	if err != nil {
 		return nil, err

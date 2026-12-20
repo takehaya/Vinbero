@@ -3,11 +3,15 @@ package server
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
+	"go.uber.org/zap"
+
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 )
 
 // fakeAdvertiser records RouteAdvertiser calls instead of touching gobgp.
@@ -580,6 +584,38 @@ func TestBgpRoute_AdvertiseVpn_BadFamilyIsPerItemError(t *testing.T) {
 	}
 	if len(fa.vpn) != 0 {
 		t.Errorf("a rejected route must not reach the advertiser")
+	}
+}
+
+// The handler leaves the family of a route to the session, so this runs the
+// real one: naming a known family that is not a VPN family is an error of
+// that route only.
+func TestBgpRoute_AdvertiseVpn_NonVPNFamilyIsPerItemError(t *testing.T) {
+	ctx := context.Background()
+	session := gobgp.NewSession(zap.NewNop())
+	if err := session.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: "10.255.0.1", ListenPort: -1}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Stop(ctx) })
+	s := NewBgpRouteServer(session.AsProducer(gobgp.ProducerOperator), nil, nil, nil, nil, nil)
+
+	route := func(family string) *v1.BgpVpnRoute {
+		return &v1.BgpVpnRoute{
+			Family: family, Prefix: "10.0.0.0/24", Rd: "65000:1",
+			Srv6Sid: "fd00::1", NextHop: "2001:db8::1",
+		}
+	}
+	resp, err := s.BgpAdvertiseVpn(ctx, connect.NewRequest(&v1.BgpAdvertiseVpnRequest{
+		Routes: []*v1.BgpVpnRoute{route("evpn"), route("vpnv4")},
+	}))
+	if err != nil {
+		t.Fatalf("BgpAdvertiseVpn: %v", err)
+	}
+	if len(resp.Msg.Errors) != 1 || !strings.Contains(resp.Msg.Errors[0].Reason, "unsupported BGP family") {
+		t.Errorf("errors = %v, want one that names the family", resp.Msg.Errors)
+	}
+	if len(resp.Msg.Advertised) != 1 || resp.Msg.Advertised[0].GetFamily() != "vpnv4" {
+		t.Errorf("advertised = %v, want the vpnv4 route only", resp.Msg.Advertised)
 	}
 }
 

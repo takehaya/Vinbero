@@ -12,6 +12,31 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
+// A path is filed under the family it names, whatever its NLRI is, so a VPN
+// route that names another family must not reach gobgp: in the EVPN table it
+// panics in gobgp's goroutine and ends the process.
+func TestAdvertiseRefusesNonVPNFamily(t *testing.T) {
+	s := newTestSession(t)
+	startTestSession(t, s)
+	operator := s.AsProducer(ProducerOperator)
+
+	opaque := bgp.Family("test_opaque_vpn_route")
+	registerOpaqueTestFamily(t, opaqueTestSpec(opaque))
+
+	for _, fam := range []bgp.Family{
+		bgp.FamilyEVPN, bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast,
+		bgp.FamilySRPolicyIPv6, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, opaque,
+	} {
+		t.Run(string(fam), func(t *testing.T) {
+			err := operator.Advertise(context.Background(), bgp.VPNRoute{
+				Family: fam, Prefix: "10.0.0.0/24", RD: "65000:1",
+				SRv6SID: "fd00::1", NextHop: "2001:db8::1",
+			})
+			checkValidateError(t, "Advertise", err, "unsupported BGP family")
+		})
+	}
+}
+
 // Validation runs the encoder without installing anything, so it reports the
 // same verdict Advertise would reach from its own encoder.
 func TestValidateVPNRoute(t *testing.T) {
