@@ -1,6 +1,7 @@
 package vrf
 
 import (
+	"errors"
 	"math"
 	"os"
 	"strconv"
@@ -16,20 +17,38 @@ import (
 // SIOCGIFINDEX, which tries to autoload a module for a missing name. Any
 // failure reports false, so the caller asks the resolver.
 func IfindexNamed(ifindex uint32, name string) bool {
+	got, err := ifindexName(ifindex)
+	return err == nil && got == name
+}
+
+// IfindexExists reports whether the calling thread's network namespace has an
+// interface ifindex now, whatever its name. Like IfindexNamed it takes no
+// rtnl_lock.
+func IfindexExists(ifindex uint32) (bool, error) {
+	_, err := ifindexName(ifindex)
+	if errors.Is(err, unix.ENODEV) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// ifindexName asks for the name of interface ifindex with SIOCGIFNAME, which
+// fails with ENODEV when there is none.
+func ifindexName(ifindex uint32) (string, error) {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
-		return false
+		return "", err
 	}
 	defer func() { _ = unix.Close(fd) }()
 	ifr, err := unix.NewIfreq("")
 	if err != nil {
-		return false
+		return "", err
 	}
 	ifr.SetUint32(ifindex)
 	if err := unix.IoctlIfreq(fd, unix.SIOCGIFNAME, ifr); err != nil {
-		return false
+		return "", err
 	}
-	return ifr.Name() == name
+	return ifr.Name(), nil
 }
 
 // ResolveIfindexByName resolves a primary interface name to its ifindex
