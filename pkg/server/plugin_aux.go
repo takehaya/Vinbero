@@ -100,10 +100,11 @@ func (s *PluginServer) PluginAuxAlloc(
 	}
 	if err := s.mapOps.PutPluginAux(idx, raw, owner); err != nil {
 		// Roll back the alloc so a Put failure doesn't leak the index.
-		// FreePluginAux should always succeed here because we just
-		// minted idx with the same owner tag, but log unexpected
-		// failures so a leaked allocator slot stays observable rather
-		// than disappearing into _ assignment.
+		// Besides a map error, FreePluginAux refuses when a SID was bound
+		// to idx in the meantime (SidFunctionCreate does not take
+		// slotMu): the index then stays the slot's, to be freed once
+		// that SID is deleted. Log the failure so the kept index stays
+		// observable.
 		if freeErr := s.mapOps.FreePluginAux(idx, owner); freeErr != nil {
 			s.logger.Warn("PluginAuxAlloc rollback failed",
 				zap.Uint32("index", idx),
