@@ -1002,9 +1002,13 @@ func (s *SidFunctionServer) SidFunctionGet(
 	ctx context.Context,
 	req *connect.Request[v1.SidFunctionGetRequest],
 ) (*connect.Response[v1.SidFunctionGetResponse], error) {
-	entry, err := s.mapOps.GetSidFunction(req.Msg.TriggerPrefix)
+	entry, ok, err := s.exactSidFunction(req.Msg.TriggerPrefix)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, err)
+	}
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound,
+			fmt.Errorf("no SID function at %s", req.Msg.TriggerPrefix))
 	}
 
 	resp := &v1.SidFunctionGetResponse{
@@ -1012,6 +1016,17 @@ func (s *SidFunctionServer) SidFunctionGet(
 	}
 
 	return connect.NewResponse(resp), nil
+}
+
+// exactSidFunction returns the SID installed at exactly prefix.
+// sid_function_map is an LPM trie, so GetSidFunction answers with a
+// covering entry, which is another SID; a held address is no SID.
+func (s *SidFunctionServer) exactSidFunction(prefix string) (*bpf.SidFunctionEntry, bool, error) {
+	entry, ok, err := s.mapOps.GetSidFunctionExact(prefix)
+	if err != nil || !ok || bpf.IsHeldSidEntry(entry) {
+		return nil, false, err
+	}
+	return entry, true, nil
 }
 
 // SidFunctionFlush removes every SID function entry and releases aux.

@@ -158,6 +158,8 @@ message SidFunctionListResponse {
 }
 
 message SidFunctionGetRequest {
+  // The SID installed at exactly this prefix; a SID that only covers it,
+  // or a held address, is NotFound.
   string trigger_prefix = 1;
 }
 message SidFunctionGetResponse {

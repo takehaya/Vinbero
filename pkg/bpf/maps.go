@@ -1414,6 +1414,11 @@ func (m *MapOperations) GetSidFunctionExact(triggerPrefix string) (*SidFunctionE
 	return &entry, true, nil
 }
 
+// IsHeldSidEntry reports the value of a held SID address: it serves no SID.
+func IsHeldSidEntry(e *SidFunctionEntry) bool {
+	return e != nil && *e == heldSidEntry
+}
+
 // exactSidFunctionEntry returns the entry stored under exactly key.
 //
 // sid_function_map is an LPM trie, so Lookup may return a covering entry.

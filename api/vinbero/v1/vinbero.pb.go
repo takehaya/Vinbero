@@ -726,6 +726,8 @@ type SidFunctionGetRequest struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
+	// The SID installed at exactly this prefix; a SID that only covers it,
+	// or a held address, is NotFound.
 	TriggerPrefix string `protobuf:"bytes,1,opt,name=trigger_prefix,json=triggerPrefix,proto3" json:"trigger_prefix,omitempty"`
 }
 
