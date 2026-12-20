@@ -189,8 +189,8 @@ func TestEncapNeighKeeperCarrierFlap(t *testing.T) {
 			}
 			k := NewEncapNeighKeeper(h.mapOps, zap.NewNop())
 			set := k.neigh.setManaged
-			k.neigh.setManaged = func(ifindex uint32, ip net.IP, mine bool) error {
-				err := set(ifindex, ip, mine)
+			k.neigh.setManaged = func(ifindex uint32, ip net.IP, how neighMark) error {
+				err := set(ifindex, ip, how)
 				tl.add("keeper marks %s managed: %v", ip, err)
 				return err
 			}
@@ -258,8 +258,8 @@ func TestEncapNeighKeeperWatchFlushAndCarrier(t *testing.T) {
 	}
 	sets := make(chan string, 16)
 	set := k.neigh.setManaged
-	k.neigh.setManaged = func(ifindex uint32, ip net.IP, mine bool) error {
-		err := set(ifindex, ip, mine)
+	k.neigh.setManaged = func(ifindex uint32, ip net.IP, how neighMark) error {
+		err := set(ifindex, ip, how)
 		sets <- neighKey(ifindex, ip)
 		return err
 	}

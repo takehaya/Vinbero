@@ -5,8 +5,10 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os/exec"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -199,19 +201,25 @@ func TestNeighManagedProtocol(t *testing.T) {
 		t.Fatalf("no entry for %s", ip)
 		return 0, false
 	}
-	if err := setNeighManaged(ifindex, net.ParseIP("fe80::1"), true); err != nil {
+	if err := setNeighManaged(ifindex, net.ParseIP("fe80::1"), neighNew); err != nil {
 		t.Fatal(err)
 	}
 	if p, m := proto("fe80::1"); p != neighProtocol || !m {
 		t.Errorf("vinberod's entry: protocol %d managed %v, want %d and managed", p, m, neighProtocol)
 	}
-	if err := setNeighManaged(ifindex, net.ParseIP("fe80::1"), false); err != nil {
+	if err := setNeighManaged(ifindex, net.ParseIP("fe80::1"), neighNew); !errors.Is(err, unix.EEXIST) {
+		t.Errorf("making an entry that exists: %v, want EEXIST", err)
+	}
+	if err := setNeighManaged(ifindex, net.ParseIP("fe80::4"), neighTake); !errors.Is(err, unix.ENOENT) {
+		t.Errorf("taking a missing entry: %v, want ENOENT", err)
+	}
+	if err := setNeighManaged(ifindex, net.ParseIP("fe80::1"), neighAgain); err != nil {
 		t.Fatal(err)
 	}
 	if p, _ := proto("fe80::1"); p != neighProtocol {
 		t.Errorf("marked again: protocol %d, want %d kept", p, neighProtocol)
 	}
-	if err := setNeighManaged(ifindex, net.ParseIP("fe80::2"), false); !errors.Is(err, unix.ENOENT) {
+	if err := setNeighManaged(ifindex, net.ParseIP("fe80::2"), neighAgain); !errors.Is(err, unix.ENOENT) {
 		t.Errorf("marking a missing entry again: %v, want ENOENT and no entry", err)
 	}
 	if _, ok, err := getNeighbour(ifindex, net.ParseIP("fe80::2")); ok || err != nil {
@@ -223,7 +231,7 @@ func TestNeighManagedProtocol(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := setNeighManaged(ifindex, net.ParseIP("fe80::2"), false); err != nil {
+	if err := setNeighManaged(ifindex, net.ParseIP("fe80::2"), neighAgain); err != nil {
 		t.Fatal(err)
 	}
 	if p, m := proto("fe80::2"); p != 0 || !m {
@@ -376,7 +384,7 @@ func TestBumClaimDuringARelease(t *testing.T) {
 	t.Cleanup(func() { _ = ns.Close() })
 	ip := net.ParseIP("fe80::9")
 	t.Cleanup(func() { bumNeighClaims.Delete(neighKey(ifindex, ip)) })
-	if err := setNeighManaged(ifindex, ip, true); err != nil {
+	if err := setNeighManaged(ifindex, ip, neighNew); err != nil {
 		t.Fatal(err)
 	}
 	main, walk := []netlink.Route{}, []netip.Addr{}
@@ -478,5 +486,248 @@ func TestBumFailedLookupReleasesNothing(t *testing.T) {
 				t.Errorf("released %v once there is no route, want %v", released, c.wantRelease)
 			}
 		})
+	}
+}
+
+// An entry of vinberod's on a device without ARP, which the kernel starts in
+// NUD_NOARP, is given back like any other.
+func TestEncapNeighKeeperGivesBackANoarpEntry(t *testing.T) {
+	inNewNetns(t)
+	ifindex := dummyIfindex(t, "nnoarp0")
+	l, err := netlink.LinkByIndex(int(ifindex))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(l); err != nil {
+		t.Fatal(err)
+	}
+	ip := net.ParseIP("fe80::9")
+	if err := setNeighManaged(ifindex, ip, neighNew); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok, err := getNeighbour(ifindex, ip); err != nil || !ok || n.State&netlink.NUD_NOARP == 0 {
+		t.Skipf("the entry is not NUD_NOARP here: %+v, %v, %v", n, ok, err)
+	}
+	main, walk := []netlink.Route{}, []netip.Addr{}
+	k, _ := newFakeKeeper(t, &main, &walk, &fakeNeighTable{}, zap.NewNop())
+	k.neigh = kernelNeighOps()
+	k.unadopted = []int{netlink.FAMILY_V6}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok, err := getNeighbour(ifindex, ip); ok || err != nil {
+		t.Errorf("the entry is still there: %+v, %v", n, err)
+	}
+}
+
+// An entry someone else makes managed after the pass listed its device is
+// neither marked vinberod's nor taken over.
+func TestEncapNeighKeeperLeavesAnEntryMadeSinceTheList(t *testing.T) {
+	const key = "5/fe80::1"
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 5)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	list := k.neigh.list
+	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
+		out, err := list(ifindex, family)
+		nt.entries[key] = managedNeigh(5, "fe80::1")
+		return out, err
+	}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	if _, owned := k.owned[key]; owned || len(nt.sets) != 0 || nt.ours[key] {
+		t.Errorf("owned %v, marked %v, vinberod's %v; want someone else's entry left alone", owned, nt.sets, nt.ours[key])
+	}
+}
+
+// The keeper gives back nothing while a user of it may be unknown for
+// another reason than a failed lookup of its own: the BUM sync is unsure, a
+// destination written since the walk is not resolved yet, one put back into
+// the set was not read, or a route's next hops cannot be read.
+func TestEncapNeighKeeperHoldsReleasesForUnknownUsers(t *testing.T) {
+	const gw = "5/fe80::9"
+	a, b := netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1")
+	setup := func(t *testing.T) (*EncapNeighKeeper, *fakeNeighTable, *[]netlink.Route, *[]netip.Addr) {
+		main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 2)}
+		walk := []netip.Addr{a}
+		nt := &fakeNeighTable{entries: map[string]netlink.Neigh{gw: managedNeigh(5, "fe80::9")}, ours: map[string]bool{gw: true}}
+		k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+		k.unadopted = []int{netlink.FAMILY_V6}
+		return k, nt, &main, &walk
+	}
+	sweep := func(t *testing.T, k *EncapNeighKeeper) {
+		t.Helper()
+		if _, err := k.Sweep(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := func(t *testing.T, nt *fakeNeighTable) {
+		t.Helper()
+		if _, ok := nt.entries[gw]; !ok {
+			t.Errorf("%s was given back", gw)
+		}
+	}
+	gone := func(t *testing.T, nt *fakeNeighTable) {
+		t.Helper()
+		if _, ok := nt.entries[gw]; ok {
+			t.Errorf("%s was not given back once every user was known", gw)
+		}
+	}
+	viaGw := func(net.IP) ([]netlink.Route, error) { return []netlink.Route{route("fc00:2::/32", "fe80::9", 5)}, nil }
+
+	t.Run("the BUM sync is unsure", func(t *testing.T) {
+		k, nt, _, _ := setup(t)
+		known := false
+		k.bumKnown = func() bool { return known }
+		sweep(t, k)
+		held(t, nt)
+		known = true
+		sweep(t, k)
+		gone(t, nt)
+	})
+	t.Run("a destination written since the walk", func(t *testing.T) {
+		k, nt, main, _ := setup(t)
+		k.res.dumpMain = func() ([]netlink.Route, error) {
+			k.Notify([]netip.Addr{b})
+			return *main, nil
+		}
+		sweep(t, k)
+		held(t, nt)
+		rule := k.res.ruleGet
+		k.res.ruleGet = func(dst net.IP) ([]netlink.Route, error) {
+			if dst.Equal(net.IP(b.AsSlice())) {
+				return viaGw(dst)
+			}
+			return rule(dst)
+		}
+		if err := k.pass(); err != nil {
+			t.Fatal(err)
+		}
+		held(t, nt)
+	})
+	t.Run("a destination put back into the set", func(t *testing.T) {
+		k, nt, main, walk := setup(t)
+		*walk = []netip.Addr{a, b}
+		rule := k.res.ruleGet
+		ok := false
+		k.res.ruleGet = func(dst net.IP) ([]netlink.Route, error) {
+			if !dst.Equal(net.IP(b.AsSlice())) {
+				return rule(dst)
+			}
+			if !ok {
+				return nil, unix.ENOBUFS // its gateway is not known
+			}
+			return viaGw(dst)
+		}
+		_, _ = k.Sweep()
+		*walk = []netip.Addr{a}
+		_, _ = k.Sweep() // the first miss
+		k.res.dumpMain = func() ([]netlink.Route, error) {
+			k.Notify([]netip.Addr{b})
+			return *main, nil
+		}
+		sweep(t, k) // the second, with a write
+		held(t, nt)
+		ok = true
+		if err := k.pass(); err != nil {
+			t.Fatal(err)
+		}
+		held(t, nt)
+		if _, owned := k.wanted[gw]; !owned {
+			t.Errorf("wanted = %v after the next pass, want the gateway %s of the destination put back", k.wanted, gw)
+		}
+	})
+	t.Run("a route whose next hops cannot be read", func(t *testing.T) {
+		k, nt, main, _ := setup(t)
+		nh := route("fc00:1::/32", "", 0) // a nexthop object's ID only
+		*main = []netlink.Route{nh}
+		sweep(t, k)
+		held(t, nt)
+		*main = []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+		sweep(t, k)
+		gone(t, nt)
+	})
+}
+
+// The BUM sync says that it knows its next hops only once every bridge
+// domain was read and every lookup answered, and a next hop it cannot keep
+// resolved is tried again.
+func TestBumKnowsItsNexthops(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumkn-up")
+	var lookup, keep error
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, lookup
+	}, zap.NewNop())
+	s.SetNeighKeeper(func(uint32, net.IP) error { return keep })
+	h.mapOps.SetBumDevmapSync(s)
+	t.Cleanup(func() { h.mapOps.SetBumDevmapSync(nil) })
+	h.bumAC(1) // builds this BD alone
+	if h.mapOps.bumNeighsKnown() {
+		t.Error("known before every BD was read")
+	}
+	lookup = unix.ENOMEM
+	createFloodPeer(t, h, 0)
+	for _, c := range []struct {
+		what         string
+		lookup, keep error
+		known, retry bool
+	}{
+		{"a lookup failed", unix.ENOMEM, nil, false, true},
+		{"there is no route", errNoUsableRoute, nil, true, true},
+		{"the next hop cannot be set", nil, unix.ENOBUFS, true, true},
+		{"all is well", nil, nil, true, false},
+	} {
+		lookup, keep = c.lookup, c.keep
+		if err := s.SyncAll(); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.mapOps.bumNeighsKnown(); got != c.known {
+			t.Errorf("%s: known %v, want %v", c.what, got, c.known)
+		}
+		if got := s.retryPending(); got != c.retry {
+			t.Errorf("%s: retry %v, want %v", c.what, got, c.retry)
+		}
+	}
+	if !linkGone(1<<30) || linkGone(up) {
+		t.Error("linkGone is wrong about a missing or an existing device")
+	}
+}
+
+// A route message the netlink library cannot decode still says that a route
+// changed.
+func TestRouteSubReportsAnUndecodableRoute(t *testing.T) {
+	inNewNetns(t)
+	linkUp(t, "skip-up", "fd00:c::1/64")
+	s := &BumDevmapSync{logger: zap.NewNop()}
+	sub, err := s.subscribeRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { close(sub.done); go drain(sub.routes) })
+	for _, c := range []struct{ in, args string }{
+		{"secret\n", "sr hmac set 7 sha256"},
+		{"", "-6 route add fd00:d::/64 encap seg6 mode encap segs fc00::1 hmac 7 via fd00:c::2 dev skip-up"},
+	} {
+		cmd := exec.Command("ip", strings.Fields(c.args)...)
+		cmd.Stdin = strings.NewReader(c.in)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Skipf("ip %s: %v: %s", c.args, err, out)
+		}
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case <-sub.skipped:
+			return
+		case u := <-sub.routes:
+			if u.Dst != nil && u.Dst.String() == "fd00:d::/64" {
+				t.Skip("the netlink library decodes a seg6 HMAC route now")
+			}
+		case <-deadline:
+			t.Fatal("nothing said that the route changed")
+		}
 	}
 }

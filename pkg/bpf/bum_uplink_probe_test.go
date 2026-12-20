@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -435,7 +436,7 @@ func TestBumACWithoutRouteFallsBackToTC(t *testing.T) {
 	var noRoute uint32
 	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(q UplinkQuery) (BumUplink, error) {
 		if q.AC == noRoute {
-			return BumUplink{}, errors.New("no usable route")
+			return BumUplink{}, errNoUsableRoute
 		}
 		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
 	}, zap.New(core))
@@ -515,7 +516,7 @@ func TestBumRetriesExcludedSlot(t *testing.T) {
 	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
 		calls.Add(1)
 		if failing.Load() {
-			return BumUplink{}, errors.New("bpf_fib_lookup returned 5")
+			return BumUplink{}, errNoUsableRoute
 		}
 		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
 	}, zap.New(core))
@@ -894,6 +895,7 @@ func watchRebuilds(t *testing.T, s *BumDevmapSync, resolved chan struct{}) (sub 
 	sub = &routeSub{
 		routes:   make(chan netlink.RouteUpdate, 1),
 		nexthops: make(chan struct{}, 1),
+		skipped:  make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -944,6 +946,8 @@ func TestBumWatchRebuilds(t *testing.T) {
 	wait("a route update")
 	sub.nexthops <- struct{}{}
 	wait("a nexthop update")
+	sub.skipped <- struct{}{}
+	wait("a route message the library passed over")
 
 	raise := func(n uint64) {
 		t.Helper()
@@ -1136,6 +1140,18 @@ func TestBumRefusedEntryFailsTheBuild(t *testing.T) {
 		t.Error("the build is not retried")
 	}
 	s.innerSpec.Flags = flags
+
+	// The AC goes in and only the slot is refused: its egress program is
+	// not one a devmap takes.
+	egress := s.egress
+	s.egress = h.objs.VinberoMain
+	if err := s.SyncBD(bumTestBD); !errors.Is(err, unix.EINVAL) || !strings.Contains(err.Error(), "flood slot") {
+		t.Fatalf("a build whose slot is refused: %v, want EINVAL for the flood slot", err)
+	}
+	if !s.retryPending() {
+		t.Error("the build whose slot is refused is not retried")
+	}
+	s.egress = egress
 	if err := s.SyncAll(); err != nil {
 		t.Fatal(err)
 	}

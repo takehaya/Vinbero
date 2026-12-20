@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -114,20 +115,7 @@ func KeepNeighResolved(ifindex uint32, ip net.IP) error {
 	bumNeighMu.Lock()
 	defer bumNeighMu.Unlock()
 	bumNeighClaims.Store(neighKey(ifindex, ip), struct{}{})
-	neighs, err := listNeighbours(int(ifindex), ipFamily(ip))
-	if err != nil {
-		return fmt.Errorf("list neighbours of %d: %w", ifindex, err)
-	}
-	for _, n := range neighs {
-		if !n.IP.Equal(ip) {
-			continue
-		}
-		if neighStatic(n.Neigh) || neighManaged(n.Neigh) {
-			return nil
-		}
-		break
-	}
-	if err := setNeighManaged(ifindex, ip, true); err != nil {
+	if _, err := makeNeighManaged(kernelNeighOps(), ifindex, ip); err != nil {
 		return fmt.Errorf("make neighbour %s on %d managed: %w", ip, ifindex, err)
 	}
 	return nil
@@ -170,11 +158,19 @@ type BumDevmapSync struct {
 	// is not known, so the slot's earlier ones are kept (keepNeighsLocked)
 	// and the watch looks again.
 	unsure map[bdSlot]struct{}
+	// unread holds the BDs whose peers or ACs the last build could not read,
+	// and neighFailed those with a next hop it could not keep resolved.
+	unread, neighFailed map[uint16]struct{}
+	// neighsKnown says the slots' claims (KeepNeighResolved) cover every
+	// next hop they use: every BD was read, and no lookup is unsure. The
+	// next-hop keeper gives nothing back before (bumNeighsKnown).
+	neighsKnown atomic.Bool
 	// failed holds the BDs whose last build failed (failBDLocked), and
 	// scanFailed says the last SyncAll could not read the maps it builds
 	// from: the watch retries both (retryPending).
 	failed     map[uint16]struct{}
 	scanFailed bool
+	scanned    bool // a SyncAll read every BD since the last failed scan
 	// built holds what each BD's installed devmaps were built from: a
 	// rebuild that would produce the same ones leaves them alone.
 	// gen numbers the builds; each build's slot keys carry its number.
@@ -235,6 +231,10 @@ func NewBumDevmapSync(objs *BpfObjects, modeOf func(uint16) uint8, uplink Uplink
 		unserved: map[uint16]string{},
 		excluded: map[bdSlot]string{},
 		failed:   map[uint16]struct{}{},
+		unread:   map[uint16]struct{}{},
+
+		neighFailed: map[uint16]struct{}{},
+
 		unsure:   map[bdSlot]struct{}{},
 		neighsOf: map[uint16]map[uint16][]BumUplink{},
 		kept:     map[string]BumUplink{},
@@ -313,6 +313,7 @@ func (s *BumDevmapSync) releaseUnusedNeighsLocked() {
 		}
 	}
 	s.kept = now
+	s.neighsKnown.Store(s.scanned && !s.scanFailed && len(s.unread) == 0 && len(s.unsure) == 0)
 }
 
 // devmapVal is struct bpf_devmap_val as written from userspace.
@@ -331,6 +332,7 @@ func (s *BumDevmapSync) SyncBD(bdID uint16) error {
 	defer s.releaseUnusedNeighsLocked()
 	acs, err := s.scanACs()
 	if err != nil {
+		s.unread[bdID] = struct{}{}
 		return s.failBDLocked(bdID, err)
 	}
 	seen := map[string]struct{}{}
@@ -646,7 +648,7 @@ func (s *BumDevmapSync) populateBDDevmapsLocked(bdID uint16, ifindexes []uint32,
 // deviceGone reports whether a devmap refused an entry because its device
 // does not exist: the kernel says EINVAL for that, among others.
 func deviceGone(err error, ifindex uint32) bool {
-	return errors.Is(err, unix.EINVAL) && !linkExists(ifindex)
+	return errors.Is(err, unix.EINVAL) && linkGone(ifindex)
 }
 
 // buildBDLocked builds the devmaps of one BD. A BD that gets no devmap is
@@ -669,8 +671,10 @@ func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, seen map[string]
 
 	slots, split, err := s.resolveBDSlotsLocked(bdID, probed)
 	if err != nil {
+		s.unread[bdID] = struct{}{}
 		return nil, s.failBDLocked(bdID, err)
 	}
+	delete(s.unread, bdID)
 	reason := unservable(acs, ifindexes, slots)
 	if reason == "" && split {
 		reason = splitACsReason
@@ -729,12 +733,12 @@ func (s *BumDevmapSync) devmapsCurrentLocked(bdID uint16, want devmapKey) bool {
 	}
 	// A device left out because it was gone may be back.
 	for _, ac := range want.acs {
-		if !slices.Contains(cur.placed.acs, ac) && linkExists(ac) {
+		if !slices.Contains(cur.placed.acs, ac) && !linkGone(ac) {
 			return false
 		}
 	}
 	for _, sl := range want.slots {
-		if !slices.Contains(cur.placed.slots, sl) && linkExists(sl.uplink) {
+		if !slices.Contains(cur.placed.slots, sl) && !linkGone(sl.uplink) {
 			return false
 		}
 	}
@@ -787,9 +791,12 @@ func (s *BumDevmapSync) devmapHolds(outer *ebpf.Map, bdID uint16, want map[uint3
 	return true
 }
 
-func linkExists(ifindex uint32) bool {
+// linkGone reports whether the kernel says there is no such device; a query
+// that failed otherwise does not say so.
+func linkGone(ifindex uint32) bool {
 	_, err := netlink.LinkByIndex(int(ifindex))
-	return err == nil
+	var notFound netlink.LinkNotFoundError
+	return errors.As(err, &notFound) || errors.Is(err, unix.ENODEV)
 }
 
 // installLocked swaps the builds' devmaps in. In native XDP every device
@@ -887,6 +894,7 @@ func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[st
 	if s.keepNeigh == nil {
 		return
 	}
+	delete(s.neighFailed, bd)
 	now := map[uint16][]BumUplink{}
 	for _, sl := range slots {
 		now[sl.index] = append([]BumUplink{{Ifindex: sl.uplink, Nexthop: sl.nexthop}}, sl.others...)
@@ -918,6 +926,7 @@ func (s *BumDevmapSync) keepOneNeigh(bd, index uint16, up BumUplink, seen map[st
 	}
 	seen[key] = struct{}{}
 	if err := s.keepNeigh(up.Ifindex, up.Nexthop); err != nil {
+		s.neighFailed[bd] = struct{}{} // the watch tries again (retryPending)
 		s.logger.Debug("xdp BUM: cannot keep a flood slot's next hop resolved",
 			zap.Uint16("bd_id", bd), zap.Uint16("index", index), zap.Error(err))
 	}
@@ -940,6 +949,8 @@ func (s *BumDevmapSync) clearBDLocked(bdID uint16, reason string) error {
 	delete(s.built, bdID)
 	if reason == "" { // no xdp-mode BD left to retry the slots of
 		delete(s.neighsOf, bdID) // nor to keep the next hops of
+		delete(s.neighFailed, bdID)
+		delete(s.unread, bdID)
 		for key := range s.excluded {
 			if key.bd == bdID {
 				delete(s.excluded, key)
@@ -1052,7 +1063,7 @@ func (s *BumDevmapSync) SyncAll() error {
 			return fmt.Errorf("scan BUM devmaps: %w", err)
 		}
 	}
-	s.scanFailed = false
+	s.scanFailed, s.scanned = false, true
 
 	var (
 		errs   []error
@@ -1093,10 +1104,13 @@ func (s *BumDevmapSync) WatchRoutes(ctx context.Context, debounce time.Duration)
 
 // routeSub is the route, nexthop-object and ip-rule subscription. nexthops
 // carries a value per batch of nexthop and rule messages. Either channel
-// closes when its subscription ends; done stops both.
+// closes when its subscription ends; done stops both. skipped has a value
+// after the library passed over a route message, one it cannot decode (a seg6
+// encapsulation with an HMAC TLV) among them: some route changed.
 type routeSub struct {
 	routes   chan netlink.RouteUpdate
 	nexthops chan struct{}
+	skipped  chan struct{}
 	done     chan struct{}
 }
 
@@ -1114,10 +1128,17 @@ func subscribeRouteEvents(st *netlinksub.State) (*routeSub, error) {
 	r := &routeSub{
 		routes:   make(chan netlink.RouteUpdate, 256),
 		nexthops: make(chan struct{}, 1),
+		skipped:  make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
 	err := netlink.RouteSubscribeWithOptions(r.routes, r.done, netlink.RouteSubscribeOptions{
-		ErrorCallback:     st.OnError,
+		ErrorCallback: func(err error) {
+			st.OnError(err)
+			select {
+			case r.skipped <- struct{}{}:
+			default: // a resync is already on its way
+			}
+		},
 		ReceiveBufferSize: 1 << 20, // a full table load must not overflow it
 	})
 	if err != nil {
@@ -1202,8 +1223,8 @@ func (s *BumDevmapSync) uplinkResyncRose() bool {
 const bumExcludedRetry = 30 * time.Second
 
 // retryPending reports whether a rebuild could bring something back: a
-// build, a lookup or a scan of the maps that failed, a slot left out, a BD
-// whose ACs disagree. A BD that xdp mode cannot serve for its configuration cannot:
+// build, a lookup or a scan of the maps that failed, a next hop that could not
+// be kept resolved, a slot left out, a BD whose ACs disagree. A BD that xdp mode cannot serve for its configuration cannot:
 // its slots stay recorded, so they warn once, but only a BD that may return
 // counts.
 func (s *BumDevmapSync) retryPending() bool {
@@ -1212,7 +1233,7 @@ func (s *BumDevmapSync) retryPending() bool {
 	if s.released {
 		return false // nothing is built any more
 	}
-	if s.scanFailed || len(s.failed) > 0 || len(s.unsure) > 0 {
+	if s.scanFailed || len(s.failed) > 0 || len(s.unsure) > 0 || len(s.neighFailed) > 0 {
 		return true
 	}
 	for key := range s.excluded {
@@ -1277,9 +1298,10 @@ func (s *BumDevmapSync) watchRoutes(ctx context.Context, sub *routeSub, debounce
 		var (
 			routesC   <-chan netlink.RouteUpdate
 			nexthopsC <-chan struct{}
+			skippedC  <-chan struct{}
 		)
 		if sub != nil {
-			routesC, nexthopsC = sub.routes, sub.nexthops
+			routesC, nexthopsC, skippedC = sub.routes, sub.nexthops, sub.skipped
 		}
 		select {
 		case <-ctx.Done():
@@ -1295,6 +1317,8 @@ func (s *BumDevmapSync) watchRoutes(ctx context.Context, sub *routeSub, debounce
 				ended()
 				continue
 			}
+			pending()
+		case <-skippedC:
 			pending()
 		case <-again:
 			again = nil
@@ -1337,6 +1361,18 @@ func (m *MapOperations) SetBumDevmapSync(s *BumDevmapSync) {
 	m.bumMu.Lock()
 	m.bum = s
 	m.bumMu.Unlock()
+}
+
+// bumNeighsKnown reports whether the BUM devmap sync, if there is one, knows
+// every next hop its flood slots use (neighsKnown).
+func (m *MapOperations) bumNeighsKnown() bool {
+	if m == nil {
+		return true
+	}
+	m.bumMu.Lock()
+	s := m.bum
+	m.bumMu.Unlock()
+	return s == nil || s.neighsKnown.Load()
 }
 
 // resyncBum rebuilds a BD's devmaps after a mutation. Errors are logged by

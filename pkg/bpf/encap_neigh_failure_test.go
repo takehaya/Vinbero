@@ -127,7 +127,7 @@ func TestEncapNeighKeeperRetriesAFailedPass(t *testing.T) {
 		return main, nil
 	}
 	set := k.neigh.setManaged
-	k.neigh.setManaged = func(ifindex uint32, ip net.IP, mine bool) error {
+	k.neigh.setManaged = func(ifindex uint32, ip net.IP, how neighMark) error {
 		mu.Lock()
 		fail := setFails > 0
 		if fail {
@@ -137,7 +137,7 @@ func TestEncapNeighKeeperRetriesAFailedPass(t *testing.T) {
 		if fail {
 			return unix.ENOMEM
 		}
-		return set(ifindex, ip, mine)
+		return set(ifindex, ip, how)
 	}
 	if _, err := k.Sweep(); err != nil {
 		t.Fatal(err)
@@ -291,7 +291,7 @@ func TestEncapNeighKeeperReprobeFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	set := k.neigh.setManaged
-	k.neigh.setManaged = func(uint32, net.IP, bool) error { return unix.ENOBUFS }
+	k.neigh.setManaged = func(uint32, net.IP, neighMark) error { return unix.ENOBUFS }
 	k.carrierUp(2)
 	if err := k.pass(); !errors.Is(err, unix.ENOBUFS) {
 		t.Fatalf("pass whose re-probe failed: %v, want ENOBUFS", err)

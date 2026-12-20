@@ -419,14 +419,16 @@ func (f *fakeNeighTable) ops() neighOps {
 			}
 			return e, ok, nil
 		},
-		setManaged: func(ifindex uint32, ip net.IP, mine bool) error {
+		setManaged: func(ifindex uint32, ip net.IP, how neighMark) error {
 			key := neighKey(ifindex, ip)
-			if _, ok := f.entries[key]; !ok && !mine {
+			if _, ok := f.entries[key]; !ok && how != neighNew {
 				return unix.ENOENT
+			} else if ok && how == neighNew {
+				return unix.EEXIST
 			}
 			f.sets = append(f.sets, key)
 			f.entries[key] = netlink.Neigh{LinkIndex: int(ifindex), IP: ip, FlagsExt: netlink.NTF_EXT_MANAGED, Flags: netlink.NTF_EXT_LEARNED}
-			if mine {
+			if how != neighAgain {
 				if f.ours == nil {
 					f.ours = map[string]bool{}
 				}
@@ -825,7 +827,9 @@ func TestEncapNeighKeeperReroutesOnlyForReachedTables(t *testing.T) {
 	if _, err := k.Sweep(); err != nil {
 		t.Fatal(err)
 	}
-	sub := &routeSub{routes: make(chan netlink.RouteUpdate), nexthops: make(chan struct{}), done: make(chan struct{})}
+	sub := &routeSub{
+		routes: make(chan netlink.RouteUpdate), nexthops: make(chan struct{}), skipped: make(chan struct{}), done: make(chan struct{}),
+	}
 	neighs := &neighSub{updates: make(chan netlink.NeighUpdate), done: make(chan struct{})}
 	links := &linkSub{updates: make(chan netlink.LinkUpdate), done: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -856,6 +860,7 @@ func TestEncapNeighKeeperReroutesOnlyForReachedTables(t *testing.T) {
 		t.Fatalf("an IPv4 change and an IPv6 change in a table no rule names resolved the set again (%d lookups)", got-base)
 	}
 	resolvedAfter("IPv6 change in main", change(unix.AF_INET6, unix.RT_TABLE_MAIN))
+	resolvedAfter("a route message the library passed over", func() { sub.skipped <- struct{}{} })
 
 	locked(func() { named[100] = struct{}{} })
 	resolvedAfter("rule change", func() { sub.nexthops <- struct{}{} })
