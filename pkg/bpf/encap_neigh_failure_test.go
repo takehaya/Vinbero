@@ -482,3 +482,38 @@ func TestEncapNeighKeeperRetriesOnlyFailedReprobes(t *testing.T) {
 		t.Errorf("the retry marked %v, which a later pass had re-probed already", nt.sets)
 	}
 }
+
+// A carrier re-probe reads the entry again right before it marks it: one
+// that someone replaced since the list with a managed entry without
+// extern_learn (the kernel keeps the protocol of the entry it replaces) is
+// left as it is, so it does not become vinberod's again and is not deleted.
+func TestEncapNeighKeeperReprobeRereadsTheEntry(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	nt := &fakeNeighTable{
+		entries: map[string]netlink.Neigh{key: {
+			LinkIndex: 2, IP: net.ParseIP("fe80::1"), State: netlink.NUD_FAILED,
+			Flags: netlink.NTF_EXT_LEARNED, FlagsExt: netlink.NTF_EXT_MANAGED,
+		}},
+		ours: map[string]bool{key: true},
+	}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	list := k.neigh.list
+	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
+		out, err := list(ifindex, family)
+		nt.entries[key] = netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1"), FlagsExt: netlink.NTF_EXT_MANAGED}
+		return out, err
+	}
+	k.carrierUp(2)
+	nt.sets = nil
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if len(nt.sets) != 0 || nt.entries[key].Flags&netlink.NTF_EXT_LEARNED != 0 {
+		t.Errorf("marked %v, entry %+v; want the replaced entry left as it is", nt.sets, nt.entries[key])
+	}
+}

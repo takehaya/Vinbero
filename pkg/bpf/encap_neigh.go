@@ -1299,11 +1299,11 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 			if _, up := relink[t.Ifindex]; !up || !remarkAfterCarrier(n.Neigh) {
 				continue
 			}
-			err := k.neigh.setManaged(t.Ifindex, t.IP, neighAgain)
-			if err != nil && !errors.Is(err, unix.ENOENT) {
-				errs = append(errs, fmt.Errorf("re-probe %s on %d: %w", t.IP, t.Ifindex, err))
+			gone, err := k.remark(t)
+			if err != nil {
+				errs = append(errs, err)
 			}
-			if !errors.Is(err, unix.ENOENT) {
+			if !gone {
 				continue
 			}
 			// Flushed since the list: made below.
@@ -1376,6 +1376,31 @@ func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// remark marks the managed entry of t managed again after its device got
+// its carrier back, so that the kernel probes it at once. It reads the entry
+// alone right before, and leaves one that someone changed since the list
+// (remarkAfterCarrier): a mark would make it look vinberod's again. It
+// reports whether the entry is gone, to be made again.
+func (k *EncapNeighKeeper) remark(t NeighTarget) (bool, error) {
+	n, exists, err := k.neigh.get(t.Ifindex, t.IP)
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("read the neighbour %s on %d: %w", t.IP, t.Ifindex, err)
+	case !exists:
+		return true, nil
+	case !remarkAfterCarrier(n.Neigh):
+		return false, nil
+	}
+	err = k.neigh.setManaged(t.Ifindex, t.IP, neighAgain)
+	if errors.Is(err, unix.ENOENT) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("re-probe %s on %d: %w", t.IP, t.Ifindex, err)
+	}
+	return false, nil
 }
 
 // usersKnownLocked reports whether the keeper knows every user of an owned
