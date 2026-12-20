@@ -3478,14 +3478,23 @@ func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() err
 		}
 		return firstErr
 	}
+	// Collected before any is deleted: deleting the entry the iteration
+	// stands on restarts it from the first one, and a restart in a map more
+	// than half full can exceed the iterator's limit and fail the drain.
+	var matching []drained
 	var rKey BdPeerReverseKey
 	var rVal BdPeerReverseVal
 	iter := m.objs.BdPeerReverseMap.Iterate()
 	for iter.Next(&rKey, &rVal) {
-		if rKey.BdId != bdID || rVal.Index != index {
-			continue
+		if rKey.BdId == bdID && rVal.Index == index {
+			matching = append(matching, drained{key: rKey, val: rVal})
 		}
-		k := rKey
+	}
+	if serr := iter.Err(); serr != nil {
+		return nil, fmt.Errorf("scan bd peer reverse map for {bd %d, index %d}: %w", bdID, index, serr)
+	}
+	for _, d := range matching {
+		k := d.key
 		if derr := m.objs.BdPeerReverseMap.Delete(&k); derr != nil && !errors.Is(derr, ebpf.ErrKeyNotExist) {
 			derr = fmt.Errorf("delete bd peer reverse entry for {bd %d, index %d}: %w", bdID, index, derr)
 			if rerr := restoreReverse(); rerr != nil {
@@ -3493,14 +3502,7 @@ func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() err
 			}
 			return nil, derr
 		}
-		removed = append(removed, drained{key: rKey, val: rVal})
-	}
-	if serr := iter.Err(); serr != nil {
-		serr = fmt.Errorf("scan bd peer reverse map for {bd %d, index %d}: %w", bdID, index, serr)
-		if rerr := restoreReverse(); rerr != nil {
-			serr = fmt.Errorf("%w (restoring drained reverse entries also failed: %v)", serr, rerr)
-		}
-		return nil, serr
+		removed = append(removed, d)
 	}
 	return restoreReverse, nil
 }
