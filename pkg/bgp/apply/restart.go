@@ -297,6 +297,7 @@ func (a *Applier) sweepRetainedVPNLocked(r *retainedState, out *RetainedSweep, e
 			continue
 		}
 		if err != nil {
+			a.vpnGroups.deleteFailed(err)
 			kept = append(kept, id)
 			out.Failed++
 			*errs = append(*errs, fmt.Errorf("ECMP group %d: %w", id, err))
@@ -352,6 +353,7 @@ func (a *Applier) sweepRetainedTriggerLocked(r *retainedState, dk vpnDestKey, d 
 		return triggerDone
 	}
 	if err != nil {
+		a.vpnGroups.deleteFailed(err)
 		out.Failed++
 		*errs = append(*errs, fmt.Errorf("VPN trigger vrf %d %s: %w", dk.vrf, dk.prefix, err))
 		return triggerStuck

@@ -464,6 +464,42 @@ func TestVPNGroup_FreedTriggerAsksForTheWaitingWrite(t *testing.T) {
 	}
 }
 
+// A group delete that fails may have removed the group before it failed, so
+// it asks for the pass for a prefix waiting for room, once: within the tracked
+// pass, whose retry covers it, the same failure asks for nothing.
+func TestVPNGroup_FailedGroupDeleteAsksForTheWaitingWrite(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	asked := 0
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
+	fh.createErr = errors.New("headend map full") // the group alone is written
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.createErr = nil
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.putEcmpErr = nil
+
+	fh.delEcmpErr = errors.New("delete ecmp_path_map[1,0]: busy")
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if asked != 1 {
+		t.Fatalf("capacity retry asked for %d times after a failed group delete, want 1", asked)
+	}
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	if err := a.ReconcileTracked(); err == nil {
+		t.Fatal("ReconcileTracked succeeded although the group delete fails")
+	}
+	if asked != 1 {
+		t.Errorf("capacity retry asked for %d times after a tracked pass, want still 1", asked)
+	}
+	fh.putEcmpErr = nil
+	if err := a.ReconcileTracked(); err == nil {
+		t.Fatal("ReconcileTracked succeeded although the group delete fails")
+	}
+	if _, ok := fh.v4created["10.1.0.0/24"]; !ok {
+		t.Error("the tracked pass did not write the waiting prefix")
+	}
+}
+
 // Retiring a prefix that never wrote its group or trigger frees no room, so
 // it does not ask for a pass for another prefix that waits for room.
 func TestVPNGroup_RetiringAnUnwrittenPrefixAsksForNothing(t *testing.T) {
