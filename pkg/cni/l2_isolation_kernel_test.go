@@ -3,13 +3,17 @@ package cni
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
@@ -262,6 +266,16 @@ func TestL2PodDoesNotReachTheNode(t *testing.T) {
 	if err := k.CheckBridgeHardening("br-l2"); err != nil {
 		t.Error(err)
 	}
+	// The filter alone is missing.
+	if err := netlink.QdiscDel(&netlink.Clsact{QdiscAttrs: netlink.QdiscAttrs{
+		LinkIndex: e.br.Attrs().Index, Parent: netlink.HANDLE_CLSACT, Handle: netlink.MakeHandle(0xffff, 0),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.CheckBridgeHardening("br-l2"); err == nil || !strings.Contains(err.Error(), inputDropName) {
+		t.Errorf("CheckBridgeHardening without the filter = %v", err)
+	}
+	runAllLocked(t, 4, func() error { return kernelNetops{}.HardenBridge("br-l2") })
 	if filters, err := netlink.FilterList(e.br, netlink.HANDLE_MIN_INGRESS); err != nil || len(filters) != 1 {
 		t.Errorf("filters on the bridge = %v, %v; want one", filters, err)
 	}
@@ -344,8 +358,26 @@ func receives(t *testing.T, fd int, want string, wait time.Duration) bool {
 	}
 }
 
-// A port that DEL has taken down hands nothing to the node any more, also
-// once it is out of its bridge.
+// runAllLocked runs fn n times at once in the calling thread's namespace.
+func runAllLocked(t *testing.T, n int, fn func() error) {
+	t.Helper()
+	ns := fmt.Sprintf("/proc/self/task/%d/ns/net", unix.Gettid())
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			_, err := inNetns(ns, func() (struct{}, error) { return struct{}{}, fn() })
+			errs <- err
+		}()
+	}
+	for range n {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// A port that DEL takes down in its bridge hands nothing to the node any
+// more, also once it has left the bridge.
 func TestL2PortDownDuringTeardown(t *testing.T) {
 	e := newIsolationEnv(t)
 	k := kernelNetops{}
@@ -353,20 +385,101 @@ func TestL2PortDownDuringTeardown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := netlink.LinkSetNoMaster(port); err != nil {
-		t.Fatal(err)
+	release := func() {
+		t.Helper()
+		if err := netlink.LinkSetNoMaster(port); err != nil {
+			t.Fatal(err)
+		}
 	}
 	toPort := podFrame{"to the port's MAC", port.Attrs().HardwareAddr, netip.MustParseAddr("10.200.1.5"), e.nodeIP, false}
+	release()
 	if !e.reaches(t, toPort, 2*time.Second) {
 		t.Error("control: a port that is up and out of its bridge does not hand the frame to the node")
+	}
+	if err := netlink.LinkSetMaster(port, e.br); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.ForwardReservedGroups(e.ports[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.CheckL2Host(e.ports[0], "br-l2"); err != nil {
+		t.Error(err)
 	}
 	if err := k.LinkDown(e.ports[0]); err != nil {
 		t.Fatal(err)
 	}
-	if e.reaches(t, toPort, 200*time.Millisecond) {
-		t.Error("a port that is down hands the frame to the node")
+	if err := k.CheckL2Host(e.ports[0], "br-l2"); err == nil || !strings.Contains(err.Error(), "is down") {
+		t.Errorf("CheckL2Host of a port that is down = %v", err)
+	}
+	for _, where := range []string{"in its bridge", "out of its bridge"} {
+		for _, f := range append(e.frames(), toPort) {
+			if e.reaches(t, f, 50*time.Millisecond) {
+				t.Errorf("%s reaches the node from a port that is down %s", f.name, where)
+			}
+		}
+		release()
 	}
 	if err := k.LinkDown("vbnosuchlink"); err != nil {
 		t.Errorf("LinkDown of a missing interface: %v", err)
+	}
+}
+
+// Devices that are not what their name says are left alone.
+func TestL2LeavesOtherDevicesAlone(t *testing.T) {
+	_ = withHostAndPodNetns(t)
+	k := kernelNetops{}
+	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "taken"}}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := netlink.LinkByName("taken")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(l); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.HardenBridge("taken"); err == nil || !strings.Contains(err.Error(), "not a bridge") {
+		t.Errorf("HardenBridge of a dummy = %v", err)
+	}
+	if dropped, err := bridgeInputDropped(l); err != nil || dropped {
+		t.Errorf("filter on a device that is no bridge: %v, %v", dropped, err)
+	}
+	if err := k.LinkDown("taken"); err != nil {
+		t.Error(err)
+	}
+	if l, err = netlink.LinkByName("taken"); err != nil || l.Attrs().Flags&net.FlagUp == 0 {
+		t.Errorf("LinkDown took a device down that is no veth: %v", err)
+	}
+
+	// A filter of somebody else in the same place stays, and ADD fails.
+	if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-l2"}}); err != nil {
+		t.Fatal(err)
+	}
+	br, err := netlink.LinkByName("br-l2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dropBridgeInput(br); err != nil {
+		t.Fatal(err)
+	}
+	filters, err := netlink.FilterList(br, netlink.HANDLE_MIN_INGRESS)
+	if err != nil || len(filters) != 1 {
+		t.Fatalf("filters = %v, %v", filters, err)
+	}
+	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{Type: ebpf.SchedCLS, Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 0), asm.Return()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = prog.Close() }()
+	other := *filters[0].(*netlink.BpfFilter)
+	other.Fd, other.Name = prog.FD(), "somebody_else"
+	if err := netlink.FilterReplace(&other); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.HardenBridge("br-l2"); !errors.Is(err, unix.EEXIST) {
+		t.Errorf("HardenBridge over another filter = %v, want EEXIST", err)
+	}
+	if filters, err = netlink.FilterList(br, netlink.HANDLE_MIN_INGRESS); err != nil || len(filters) != 1 || filters[0].(*netlink.BpfFilter).Name != "somebody_else" {
+		t.Errorf("filters after it = %v, %v", filters, err)
 	}
 }

@@ -22,13 +22,14 @@ import (
 // MUP headend. bridgeHardening closes that path for both families, but for
 // what the kernel accepts without a valid source: that, and everything else
 // the bridge would hand to the stack, is dropped before it (dropBridgeInput).
-// None of these settings touch the L2 data path: the host veth's XDP program runs
-// before the stack, the decap redirect is L2 transmit (not IP input), and
-// FDB learning is L2, so pod-to-pod forwarding is unaffected.
+// None of these settings touch the L2 data path: the host veth's XDP program
+// runs before the stack, the decap redirect is L2 transmit (not IP input),
+// and FDB learning is L2, so pod-to-pod forwarding is unaffected.
 //
-// Each setting is the interface-scoped value; where the kernel takes the
-// maximum of conf/all and conf/<bridge> (rp_filter, arp_ignore), setting the
-// interface value is enough regardless of conf/all.
+// Each setting is the interface-scoped value. For rp_filter and arp_ignore
+// the kernel takes the maximum of conf/all and conf/<bridge>: conf/all
+// rp_filter=2 (a common default) makes the check loose whatever is set here,
+// and the drop is what holds.
 type sysctlSetting struct {
 	// path is the /proc/sys path with one %s for the bridge name.
 	path string
@@ -68,10 +69,24 @@ func readSysctl(path string) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-func (kernelNetops) HardenBridge(bridge string) error {
-	br, err := netlink.LinkByName(bridge)
+// bridgeDevice returns the bridge of the name. vinberod answers for it from
+// its records, so another device may have taken the name: hardening that one
+// would cut it off.
+func bridgeDevice(name string) (netlink.Link, error) {
+	l, err := netlink.LinkByName(name)
 	if err != nil {
-		return fmt.Errorf("bridge %s: %w", bridge, err)
+		return nil, fmt.Errorf("bridge %s: %w", name, err)
+	}
+	if _, ok := l.(*netlink.Bridge); !ok {
+		return nil, fmt.Errorf("bridge %s: the device of that name is a %s, not a bridge", name, l.Type())
+	}
+	return l, nil
+}
+
+func (kernelNetops) HardenBridge(bridge string) error {
+	br, err := bridgeDevice(bridge)
+	if err != nil {
+		return err
 	}
 	if err := dropBridgeInput(br); err != nil {
 		return fmt.Errorf("harden bridge %s (drop what it hands to the node's stack): %w", bridge, err)
@@ -91,9 +106,9 @@ func (kernelNetops) HardenBridge(bridge string) error {
 }
 
 func (kernelNetops) CheckBridgeHardening(bridge string) error {
-	br, err := netlink.LinkByName(bridge)
+	br, err := bridgeDevice(bridge)
 	if err != nil {
-		return fmt.Errorf("bridge %s: %w", bridge, err)
+		return err
 	}
 	if dropped, err := bridgeInputDropped(br); err != nil {
 		return err
@@ -128,10 +143,14 @@ func (kernelNetops) LinkUp(ifname string) error {
 }
 
 // LinkDown takes the host veth down, so nothing the pod sends is received
-// any more. One that is gone is down.
+// any more. One that is gone is down, and a device that is no veth is not the
+// one ADD created (DeleteVeth).
 func (k kernelNetops) LinkDown(ifname string) error {
 	l, err := k.hostLink(ifname)
 	if err == nil {
+		if _, ok := l.(*netlink.Veth); !ok {
+			return nil
+		}
 		err = netlink.LinkSetDown(l)
 	}
 	if err != nil && !linkGone(err) {
@@ -231,6 +250,9 @@ func (kernelNetops) CheckL2Host(hostIf, bridge string) error {
 	}
 	if host.Attrs().MasterIndex != br.Attrs().Index {
 		return fmt.Errorf("host veth %s is not a member of bridge %s", hostIf, bridge)
+	}
+	if host.Attrs().Flags&net.FlagUp == 0 {
+		return fmt.Errorf("host veth %s is down", hostIf)
 	}
 	mask, err := groupFwdMask(host)
 	if err != nil {

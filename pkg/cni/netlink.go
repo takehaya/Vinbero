@@ -79,7 +79,7 @@ type Netops interface {
 	// --- L2 mode ---
 	// LinkUp brings a host interface up; a missing one is an error.
 	LinkUp(ifname string) error
-	// LinkDown takes a host interface down; a missing one succeeds.
+	// LinkDown takes a host veth down; a missing one succeeds.
 	LinkDown(ifname string) error
 	// ForwardReservedGroups makes the bridge of a pod port forward its
 	// frames to reserved group addresses instead of handing them to the
@@ -102,7 +102,7 @@ type Netops interface {
 	DelStaticFDB(hostIf string, mac net.HardwareAddr) error
 	CheckPodL2(p PodL2Config) error
 	// CheckL2Host verifies the host veth is a member of the bridge domain's
-	// bridge and ForwardReservedGroups is in effect.
+	// bridge, up, and ForwardReservedGroups is in effect.
 	CheckL2Host(hostIf, bridge string) error
 }
 

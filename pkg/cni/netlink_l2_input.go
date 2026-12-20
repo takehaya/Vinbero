@@ -55,14 +55,22 @@ func dropBridgeInput(br netlink.Link) error {
 		return fmt.Errorf("load the drop program: %w", err)
 	}
 	defer func() { _ = prog.Close() }()
-	if err := netlink.FilterReplace(&netlink.BpfFilter{
+	// Add, not replace: the place may hold a filter of somebody else.
+	err = netlink.FilterAdd(&netlink.BpfFilter{
 		FilterAttrs: netlink.FilterAttrs{
 			LinkIndex: br.Attrs().Index, Parent: netlink.HANDLE_MIN_INGRESS,
 			Handle: 1, Priority: 1, Protocol: unix.ETH_P_ALL,
 		},
 		Fd: prog.FD(), Name: inputDropName, DirectAction: true,
-	}); err != nil {
-		return fmt.Errorf("add the drop filter: %w", err)
+	})
+	if errors.Is(err, unix.EEXIST) {
+		// Another ADD may have been first.
+		if there, lerr := bridgeInputDropped(br); lerr != nil || there {
+			return lerr
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("add the drop filter at priority 1: %w", err)
 	}
 	return nil
 }
