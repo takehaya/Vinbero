@@ -263,9 +263,6 @@ __{{prog}}_candidates() {
             return 0
         fi
     done
-    # The word under the cursor counts as one word with its quotes removed, as
-    # in --"ser". It is incomplete, so it names no file yet.
-    set -f
     __{{prog}}_unquote_cur
     if [[ $__vinbero_completion_cur == "--" ]]; then
         __vinbero_completion_args+=("-") # lists every flag; compgen keeps the long ones
@@ -286,11 +283,18 @@ __{{prog}}_candidates() {
 }
 
 # __{{prog}}_unquote_cur sets __vinbero_completion_cur to the one field the
-# word under the cursor expands to, and leaves it as typed where it expands to
-# none or several.
+# word under the cursor expands to, as in --"ser", and leaves it as typed where
+# it expands to none or several. The word is incomplete, so it names no file
+# yet: file name patterns stay off while it is expanded, and only then.
 __{{prog}}_unquote_cur() {
     local -a __vinbero_completion_args=()
-    __{{prog}}_expand "$__vinbero_completion_cur"
+    if [[ $- == *f* ]]; then
+        __{{prog}}_expand "$__vinbero_completion_cur"
+    else
+        set -f
+        __{{prog}}_expand "$__vinbero_completion_cur"
+        set +f
+    fi
     if [[ ${#__vinbero_completion_args[@]} -eq 1 ]]; then
         __vinbero_completion_cur=${__vinbero_completion_args[0]}
     fi

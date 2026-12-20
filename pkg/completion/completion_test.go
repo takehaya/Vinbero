@@ -290,6 +290,10 @@ func TestTabResolvesTheProgram(t *testing.T) {
 		// "cat" is also a file on PATH; the alias wins, as in the shell.
 		{"alias named like a file", bash, `alias cat='"$HOME/bin/` + testProg + `"'`, "cat"},
 		{"function", bash, function, testProg},
+		// The word under the cursor is expanded without file name patterns,
+		// and the program word with them, as in the shell.
+		{"alias with a file name pattern", bash, `alias ` + testProg + `='"$HOME"/b?n/` + testProg + `'`, testProg},
+		{"function with a file name pattern", bash, testProg + `() { "$HOME"/b?n/` + testProg + ` "$@"; }`, testProg},
 		{"function in zsh", zsh, function, testProg},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
