@@ -120,7 +120,7 @@ func isInteger(k reflect.Kind) bool {
 func losesValue(n *yaml.Node) bool {
 	var f float64
 	return n.Kind == yaml.ScalarNode && n.ShortTag() == "!!float" && n.Decode(&f) == nil &&
-		(f != math.Trunc(f) || math.Abs(f) >= 1<<63)
+		(f != math.Trunc(f) || f >= 1<<63 || f < -(1<<63))
 }
 
 // target is a struct or a map being filled, by its own mapping and by those

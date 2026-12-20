@@ -69,6 +69,7 @@ func TestLoadRefusesFractionsForIntegers(t *testing.T) {
 		{name: "fraction a merge brings in but the peer overrides", doc: "x-p: &p {hold_time_sec: 0.5}\nbgp:\n  peers:\n    - {<<: *p, hold_time_sec: 90}\n"},
 		{name: "fraction one of two peers overrides", doc: "x-p: &p {hold_time_sec: 0.5}\nbgp:\n  peers:\n    - {<<: *p, hold_time_sec: 90}\n    - {<<: *p}\n",
 			wantErr: []string{"line 1: bgp.peers[1].hold_time_sec: 0.5"}},
+		{name: "smallest int64 as a float", doc: "settings:\n  cplane_plugins:\n    limits: {call_timeout_ms: -9223372036854775808.0}\n"},
 		{name: "fraction for keepalive", doc: "bgp:\n  peers:\n    - {hold_time_sec: 9, keepalive_sec: 0.5}\n",
 			wantErr: []string{"keepalive_sec: 0.5 is not an integer it can hold"}},
 	})
