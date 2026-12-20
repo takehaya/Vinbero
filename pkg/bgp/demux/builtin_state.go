@@ -102,18 +102,24 @@ func (s *builtinDeliveryState) keys() []string {
 }
 
 // refresh re-evaluates every group from current retained paths after a claim or
-// a delegation ended. It withdraws what is claimed now and delivers what no
-// longer is, in the order the paths arrived: an applier may keep only the last
-// advertisement of a destination, and only the applier knows which paths share
-// one. So what it already has of the same family is sent again when it arrived
-// after a path delivered here, and nothing else is. The VPN applier keeps every
-// path of a prefix and needs no such repetition. The EVPN applier ignores the
-// repetition of a MAC route it holds: a MAC several PEs advertise goes to the
-// path delivered here even when a newer one was held.
+// a delegation ended. It withdraws what is claimed now, then delivers what is
+// not, in the order the paths arrived.
+//
+// The VPN applier keeps every path of a prefix, so it gets only the paths it
+// does not have. The others may keep only the last advertisement of a
+// destination, and only they know which paths share one. A path delivered
+// earlier may since have lost its destination to a path that was withdrawn, so
+// they get every path again, and the newest ends up in place. The EVPN applier
+// ignores the repetition of a MAC route it holds: a MAC several PEs advertise
+// goes to the path first delivered here even when a newer one was held.
 func (s *builtinDeliveryState) refresh(isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
+	type delivery struct {
+		group    *builtinGroup
+		path     routePath
+		excluded []uint32
+	}
 	var actions []bgp.RouteEvent
-	var deliveries []builtinArrival
-	oldest := make(map[bgp.Family]uint64)
+	var deliveries []delivery
 	for _, key := range s.keys() {
 		g := s.groups[key]
 		for _, route := range g.routes {
@@ -122,37 +128,20 @@ func (s *builtinDeliveryState) refresh(isClaimed func(bgp.RouteEvent) bool) []bg
 		plan, _ := s.plan(g, isClaimed)
 		actions = append(actions, g.withdrawUnplanned(plan)...)
 		for path, want := range plan {
-			if !want.deliver {
+			if !want.deliver || g.routes[path].VPN != nil && g.holds(path, want) {
 				continue
 			}
-			d := builtinArrival{group: g, path: path, at: g.arrived[path], excluded: want.excluded, held: g.holds(path, want)}
-			family := g.routes[path].Family
-			if first, ok := oldest[family]; !d.held && (!ok || d.at < first) {
-				oldest[family] = d.at
-			}
-			deliveries = append(deliveries, d)
+			deliveries = append(deliveries, delivery{g, path, want.excluded})
 		}
 	}
-	sort.Slice(deliveries, func(i, j int) bool { return deliveries[i].at < deliveries[j].at })
+	sort.Slice(deliveries, func(i, j int) bool {
+		a, b := deliveries[i], deliveries[j]
+		return a.group.arrived[a.path] < b.group.arrived[b.path]
+	})
 	for _, d := range deliveries {
-		route := d.group.routes[d.path]
-		first, ok := oldest[route.Family]
-		if d.held && (!ok || d.at < first || route.VPN != nil) {
-			continue
-		}
 		actions = append(actions, d.group.deliver(d.path, d.excluded))
 	}
 	return actions
-}
-
-// builtinArrival is a path a refresh may deliver. held says that the applier
-// already has it in this form.
-type builtinArrival struct {
-	group    *builtinGroup
-	path     routePath
-	at       uint64
-	excluded []uint32
-	held     bool
 }
 
 // holds reports whether the applier has the path in the form want describes.
