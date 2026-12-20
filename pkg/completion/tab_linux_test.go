@@ -382,6 +382,8 @@ func TestRealTabResolvesTheProgram(t *testing.T) {
 			{"variable name in single quotes", `mkdir ~/'$cache' && ln -s "$HOME/bin/` + p + `" ~/'$cache'/` + "\nunset cache",
 				`~/'$cache'/` + p, false},
 			{"variable named like a local of the script", link("alt") + "word=./alt cur=./alt", "$word/../$cur/" + p, false},
+			{"array in single quotes", `mkdir ~/'${name[*]}' && ln -s "$HOME/bin/` + p + `" ~/'${name[*]}'/` + "\nunset name",
+				`~/'${name[*]}'/` + p, false},
 			{"variables named like completion words", link("alt") + "words=./alt cword=./alt prev=./alt", "$words/../$cword/../$prev/" + p, true},
 		} {
 			if tc.bashOnly && sh.binary() != "bash" {

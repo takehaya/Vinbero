@@ -70,11 +70,12 @@ __{{prog}}_visible() {
 	done
 }
 
-# __{{prog}}_ifs reports whether the expansion of the word $1 depends on IFS:
-# with sh_word_split, through a variable outside quotes, and through
-# ${name[*]}. The completion system hides the user's IFS behind a local.
+# __{{prog}}_ifs reports whether the expansion of the word that
+# __{{prog}}_unquote has taken apart depends on IFS: with sh_word_split, through
+# a variable outside quotes, and through ${name[*]} outside single quotes. The
+# completion system hides the user's IFS behind a local.
 __{{prog}}_ifs() {
-	[[ $1 == *\$\{[A-Za-z_]*\[\*\]\}* ]] ||
+	[[ $__vinbero_completion_text == *\$\{[A-Za-z_]*\[\*\]\}* ]] ||
 		[[ ${_comp_caller_options[shwordsplit]-} == on && $__vinbero_completion_bare == *\$[A-Za-z_\{]* ]]
 }
 
@@ -95,7 +96,7 @@ __{{prog}}_expand() {
 	done
 	# "~[name]" calls a function of the user.
 	if [[ $1 != "#"* && $1 != "~["* ]] && __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" &&
-		__{{prog}}_visible && ! __{{prog}}_ifs "$1" && eval "__{{prog}}_append $1" 2>/dev/null; then
+		__{{prog}}_visible && ! __{{prog}}_ifs && eval "__{{prog}}_append $1" 2>/dev/null; then
 		return
 	fi
 	__vinbero_completion_args+=("$1")
