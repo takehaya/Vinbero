@@ -11,9 +11,9 @@ import (
 // foreignOwner is a producer other than the operator RPCs.
 const foreignOwner OwnerTag = "bgp:test"
 
-// The exact read takes two lookups. A withdrawal of the prefix between
-// them made the second one answer with the covering entry, so the read
-// returned another prefix's entry as this one's.
+// The exact read and the listing take two lookups per entry. A withdrawal
+// of the prefix between them made the second one answer with the covering
+// entry, so another prefix's entry was returned as this one's.
 func TestHeadendExactReadDuringWithdrawals(t *testing.T) {
 	m := headendTestOps(t)
 	const broad, narrow = "10.0.0.0/8", "10.1.0.0/16"
@@ -43,6 +43,15 @@ func TestHeadendExactReadDuringWithdrawals(t *testing.T) {
 		}
 		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			t.Errorf("exact read: %v", err)
+			break
+		}
+		all, err := m.ListHeadendV4()
+		if err != nil {
+			t.Errorf("list: %v", err)
+			break
+		}
+		if e := all[narrow]; e != nil && e.NumSegments != 1 {
+			t.Errorf("the listing shows the entry of %s under %s", broad, narrow)
 			break
 		}
 	}
@@ -105,6 +114,16 @@ func TestHeadendDeleteExistedWithForeignOwnerRecord(t *testing.T) {
 	}
 	if err := m.objs.HeadendV6Map.Delete(key); err != nil {
 		t.Fatal(err)
+	}
+	// A map that cannot be read is neither a missing entry nor a conflict.
+	closed, err := m.objs.HeadendV6Map.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closed.Close()
+	if _, err := deleteHeadendExact(closed, m.headendV6Owners, key, OwnerRPC, "v6"); err == nil ||
+		errors.Is(err, ErrEntryOwnerMismatch) || errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("delete on a closed map = %v, want the read error", err)
 	}
 	if existed, err := m.DeleteHeadendV6Existed(0, narrow, OwnerRPC); existed || err != nil {
 		t.Errorf("delete with only a foreign record left = %v, %v; want false, nil", existed, err)

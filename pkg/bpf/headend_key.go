@@ -175,10 +175,14 @@ func deleteHeadendExact[K comparable](main *ebpf.Map, owners *entryOwnerMap, key
 	if !errors.Is(err, ErrEntryOwnerMismatch) {
 		return existed, err
 	}
-	if _, lookupErr := lookupHeadendExact(main, key, family); errors.Is(lookupErr, ebpf.ErrKeyNotExist) {
+	_, lookupErr := lookupHeadendExact(main, key, family)
+	switch {
+	case lookupErr == nil:
+		return false, err
+	case errors.Is(lookupErr, ebpf.ErrKeyNotExist):
 		return false, nil
 	}
-	return false, err
+	return false, lookupErr
 }
 
 // lookupHeadendExact reads the entry stored under key itself. A lookup in
@@ -381,7 +385,9 @@ func (m *MapOperations) PruneUnlistedHeadendV6(owner OwnerTag) (int, error) {
 }
 
 // listHeadend reads one headend map, every VRF. A malformed key is skipped;
-// the flushes report it.
+// the flushes report it. The caller holds headendLifecycle: the iterator
+// reads a key and then looks it up, and a withdrawal in between would put
+// the covering entry under that key.
 func listHeadend[K any, PK headendKey[K]](main *ebpf.Map, family string) (map[HeadendID]*HeadendEntry, error) {
 	result := make(map[HeadendID]*HeadendEntry)
 	var (
