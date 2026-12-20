@@ -255,15 +255,15 @@ func TestL2PodDoesNotReachTheNode(t *testing.T) {
 			t.Errorf("control: %s does not reach the node without the isolation", f.name)
 		}
 	}
-	if err := k.CheckBridgeHardening("br-l2"); err == nil {
+	if err := k.CheckBridgeHardening("br-l2", 0); err == nil {
 		t.Error("CheckBridgeHardening passed before HardenBridge")
 	}
 	for range 2 { // every ADD hardens the bridge again
-		if err := k.HardenBridge("br-l2"); err != nil {
+		if err := k.HardenBridge("br-l2", 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := k.CheckBridgeHardening("br-l2"); err != nil {
+	if err := k.CheckBridgeHardening("br-l2", 0); err != nil {
 		t.Error(err)
 	}
 	// The filter alone is missing.
@@ -272,10 +272,10 @@ func TestL2PodDoesNotReachTheNode(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.CheckBridgeHardening("br-l2"); err == nil || !strings.Contains(err.Error(), inputDropName) {
+	if err := k.CheckBridgeHardening("br-l2", 0); err == nil || !strings.Contains(err.Error(), inputDropName) {
 		t.Errorf("CheckBridgeHardening without the filter = %v", err)
 	}
-	runAllLocked(t, 4, func() error { return kernelNetops{}.HardenBridge("br-l2") })
+	runAllLocked(t, 4, func() error { return kernelNetops{}.HardenBridge("br-l2", 0) })
 	if filters, err := netlink.FilterList(e.br, netlink.HANDLE_MIN_INGRESS); err != nil || len(filters) != 1 {
 		t.Errorf("filters on the bridge = %v, %v; want one", filters, err)
 	}
@@ -438,7 +438,7 @@ func TestL2LeavesOtherDevicesAlone(t *testing.T) {
 	if err := netlink.LinkSetUp(l); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.HardenBridge("taken"); err == nil || !strings.Contains(err.Error(), "not a bridge") {
+	if err := k.HardenBridge("taken", 0); err == nil || !strings.Contains(err.Error(), "not a bridge") {
 		t.Errorf("HardenBridge of a dummy = %v", err)
 	}
 	if dropped, err := bridgeInputDropped(l); err != nil || dropped {
@@ -451,12 +451,49 @@ func TestL2LeavesOtherDevicesAlone(t *testing.T) {
 		t.Errorf("LinkDown took a device down that is no veth: %v", err)
 	}
 
-	// A filter of somebody else in the same place stays, and ADD fails.
+	// A bridge made again under the name of the one vinberod has is left
+	// alone too: vinberod still watches and redirects to the old ifindex.
 	if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-l2"}}); err != nil {
 		t.Fatal(err)
 	}
 	br, err := netlink.LinkByName("br-l2")
 	if err != nil {
+		t.Fatal(err)
+	}
+	old := uint32(br.Attrs().Index)
+	if err := netlink.LinkDel(br); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-l2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if br, err = netlink.LinkByName("br-l2"); err != nil || uint32(br.Attrs().Index) == old {
+		t.Fatalf("bridge made again: %v, ifindex %d", err, old)
+	}
+	if err := k.HardenBridge("br-l2", old); err == nil || !strings.Contains(err.Error(), "made again outside Vinbero") {
+		t.Errorf("HardenBridge of a bridge made again = %v", err)
+	}
+	if dropped, err := bridgeInputDropped(br); err != nil || dropped {
+		t.Errorf("filter on a bridge made again: %v, %v", dropped, err)
+	}
+	if err := k.CheckBridgeHardening("br-l2", old); err == nil || !strings.Contains(err.Error(), "made again outside Vinbero") {
+		t.Errorf("CheckBridgeHardening of a bridge made again = %v", err)
+	}
+	if err := k.HardenBridge("br-l2", uint32(br.Attrs().Index)); err != nil {
+		t.Fatalf("HardenBridge of the bridge vinberod has: %v", err)
+	}
+	if err := k.CheckBridgeHardening("br-l2", uint32(br.Attrs().Index)); err != nil {
+		t.Errorf("CheckBridgeHardening of the bridge vinberod has: %v", err)
+	}
+	if err := netlink.LinkDel(br); err != nil {
+		t.Fatal(err)
+	}
+
+	// A filter of somebody else in the same place stays, and ADD fails.
+	if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-l2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if br, err = netlink.LinkByName("br-l2"); err != nil {
 		t.Fatal(err)
 	}
 	if err := dropBridgeInput(br); err != nil {
@@ -476,7 +513,7 @@ func TestL2LeavesOtherDevicesAlone(t *testing.T) {
 	if err := netlink.FilterReplace(&other); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.HardenBridge("br-l2"); !errors.Is(err, unix.EEXIST) {
+	if err := k.HardenBridge("br-l2", 0); !errors.Is(err, unix.EEXIST) {
 		t.Errorf("HardenBridge over another filter = %v, want EEXIST", err)
 	}
 	if filters, err = netlink.FilterList(br, netlink.HANDLE_MIN_INGRESS); err != nil || len(filters) != 1 || filters[0].(*netlink.BpfFilter).Name != "somebody_else" {

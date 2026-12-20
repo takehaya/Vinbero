@@ -71,8 +71,11 @@ func readSysctl(path string) (string, error) {
 
 // bridgeDevice returns the bridge of the name. vinberod answers for it from
 // its records, so another device may have taken the name: hardening that one
-// would cut it off.
-func bridgeDevice(name string) (netlink.Link, error) {
+// would cut it off. A bridge made again under the name (another ifindex than
+// vinberod's, unless that is 0) is refused too: vinberod's FDB watch and the
+// End.DT2U/DT2M SIDs still point to the old one, so the pod's MAC would not
+// be advertised and frames from other nodes would not reach it.
+func bridgeDevice(name string, ifindex uint32) (netlink.Link, error) {
 	l, err := netlink.LinkByName(name)
 	if err != nil {
 		return nil, fmt.Errorf("bridge %s: %w", name, err)
@@ -80,11 +83,14 @@ func bridgeDevice(name string) (netlink.Link, error) {
 	if _, ok := l.(*netlink.Bridge); !ok {
 		return nil, fmt.Errorf("bridge %s: the device of that name is a %s, not a bridge", name, l.Type())
 	}
+	if ifindex != 0 && uint32(l.Attrs().Index) != ifindex {
+		return nil, fmt.Errorf("bridge %s: it was made again outside Vinbero (ifindex %d, vinberod has %d); restart vinberod, which still watches and redirects to the old one", name, l.Attrs().Index, ifindex)
+	}
 	return l, nil
 }
 
-func (kernelNetops) HardenBridge(bridge string) error {
-	br, err := bridgeDevice(bridge)
+func (kernelNetops) HardenBridge(bridge string, ifindex uint32) error {
+	br, err := bridgeDevice(bridge, ifindex)
 	if err != nil {
 		return err
 	}
@@ -105,8 +111,8 @@ func (kernelNetops) HardenBridge(bridge string) error {
 	return nil
 }
 
-func (kernelNetops) CheckBridgeHardening(bridge string) error {
-	br, err := bridgeDevice(bridge)
+func (kernelNetops) CheckBridgeHardening(bridge string, ifindex uint32) error {
+	br, err := bridgeDevice(bridge, ifindex)
 	if err != nil {
 		return err
 	}

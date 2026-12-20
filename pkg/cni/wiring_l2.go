@@ -78,7 +78,8 @@ func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf 
 func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
 	// The bridge domain is declared in the node's vinberod config. Fail the
 	// ADD if the facet is not there: the plugin never creates one.
-	if err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID); err != nil {
+	ifindex, err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID)
+	if err != nil {
 		return err
 	}
 	if b := conf.binding(); b != nil {
@@ -93,8 +94,9 @@ func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, store
 		}
 	}
 	// Close the bridge's path into the host stack before any pod port joins
-	// it (idempotent; the bridge may already carry other pods).
-	return p.Net.HardenBridge(conf.Bridge)
+	// it (idempotent; the bridge may already carry other pods). It refuses
+	// a device that is not the bridge vinberod has.
+	return p.Net.HardenBridge(conf.Bridge, ifindex)
 }
 
 // teardownL2 undoes an L2 attachment in reverse. The host veth goes down
@@ -142,7 +144,8 @@ func (p *Plugin) checkL2(ctx context.Context, daemon Daemon, conf *NetConf, args
 		return fmt.Errorf("attachment is in vrf %s bridge %s bd %d, the network configuration says vrf %s bridge %s bd %d",
 			a.VRF, a.Bridge, a.BdID, conf.VRF, conf.Bridge, conf.BdID)
 	}
-	if err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID); err != nil {
+	ifindex, err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID)
+	if err != nil {
 		return err
 	}
 	if err := p.IPAM.Check(ctx, conf.IPAM.Type, args.StdinData); err != nil && !checkNotImplemented(err) {
@@ -153,7 +156,7 @@ func (p *Plugin) checkL2(ctx context.Context, daemon Daemon, conf *NetConf, args
 	}); err != nil {
 		return err
 	}
-	if err := p.Net.CheckBridgeHardening(conf.Bridge); err != nil {
+	if err := p.Net.CheckBridgeHardening(conf.Bridge, ifindex); err != nil {
 		return err
 	}
 	if err := p.Net.CheckL2Host(a.HostVeth, conf.Bridge); err != nil {

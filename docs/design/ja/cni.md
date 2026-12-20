@@ -395,7 +395,7 @@ ADD は次の順です。VRF 0 への露出を避けるため、pod 側は最後
 
 1. attachment をアドレス無しで記録してから IPAM ADD で IPv4 アドレスを得て、記録に書き足します (L3 mode と同じです)
 2. config の bridge facet (と、binding を書いていれば binding) を確認します
-3. bridge を hardening します
+3. bridge を hardening します。vinberod は bridge の有無を自分の記録で答えるので、その名前の device が bridge でないとき、および Vinbero の外で作り直された bridge で ifindex が vinberod の記録と違うときは、何も変えずに ADD を失敗させます。vinberod の FDB の監視と End.DT2U/DT2M の SID は古い bridge を指したままで、pod の MAC が広告されず、ほかの node からのフレームも届かないためです。直すには vinberod を再起動します。CHECK も同じことを確かめます
 4. veth を作り、pod 側の TX checksum offload を切ります (pod 側は down。`txChecksumOffload: true` なら切りません)
 5. host veth を bridge の member にし、予約 group address のフレームを bridge が転送するように port を設定してから (`group_fwd_mask`)、up にします
 6. `VrfAcAdd`、`HeadendL2Create` (`bd_id`)、`DeviceAttach` で front door を用意します

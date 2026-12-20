@@ -150,7 +150,7 @@ func TestEnsureChecksDoNotDumpLinks(t *testing.T) {
 	if _, _, err := d.EnsureVRF(ctx, "tenant-a", 100); err != nil || vrf.creates != 0 {
 		t.Fatalf("EnsureVRF = %v, creates %d", err, vrf.creates)
 	}
-	if err := d.EnsureBridgeDomain(ctx, "tenant-a", "br-a", 10); err != nil {
+	if _, err := d.EnsureBridgeDomain(ctx, "tenant-a", "br-a", 10); err != nil {
 		t.Fatalf("EnsureBridgeDomain = %v", err)
 	}
 	if vrf.dumps != 0 {

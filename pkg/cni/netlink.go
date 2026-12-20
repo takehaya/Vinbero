@@ -91,9 +91,11 @@ type Netops interface {
 	ConfigurePodL2(p PodL2Config) error
 	// HardenBridge closes every path from a pod port into the host stack
 	// through the bridge-domain bridge (see bridgeHardening). Idempotent.
-	HardenBridge(bridge string) error
+	// ifindex is the bridge vinberod has (0: not known); a bridge of the
+	// name with another ifindex is refused.
+	HardenBridge(bridge string, ifindex uint32) error
 	// CheckBridgeHardening verifies HardenBridge is in effect.
-	CheckBridgeHardening(bridge string) error
+	CheckBridgeHardening(bridge string, ifindex uint32) error
 	// AddStaticFDB adds a static (non-aging, forwarding) FDB entry for the pod MAC on the
 	// host veth, so the pod's MAC is advertised as an EVPN RT2 even before
 	// the pod sends a frame. Idempotent.

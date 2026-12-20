@@ -79,6 +79,25 @@ func TestAddL2WiresInOrder(t *testing.T) {
 	}
 }
 
+// ADD and CHECK harden and check the bridge vinberod has, by its ifindex,
+// not whatever device has its name now.
+func TestL2HardensTheBridgeVinberodHas(t *testing.T) {
+	p, r, _ := newTestPlugin(t, "10.200.1.5/24")
+	p.Daemon(defaultServer).(*fakeDaemon).bridgeIfindex = 9
+	args := testArgsL2("c1", "")
+	if _, err := p.Add(args); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Check(args); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	for _, c := range []string{"harden br-l2 ifindex 9", "check-harden br-l2 ifindex 9"} {
+		if !slices.Contains(r.calls, c) {
+			t.Errorf("no %q: %v", c, r.calls)
+		}
+	}
+}
+
 func TestAddL2Minimal(t *testing.T) {
 	// No binding: the bridge domain and its binding come from the daemon config.
 	p, r, _ := newTestPlugin(t, "10.200.1.5/24")

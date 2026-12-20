@@ -195,15 +195,15 @@ func TestKernelNetopsL2Lifecycle(t *testing.T) {
 	}
 
 	k := kernelNetops{}
-	if err := k.CheckBridgeHardening("br-l2"); err == nil {
+	if err := k.CheckBridgeHardening("br-l2", 0); err == nil {
 		t.Error("CheckBridgeHardening before HardenBridge succeeded")
 	}
 	for range 2 {
-		if err := k.HardenBridge("br-l2"); err != nil {
+		if err := k.HardenBridge("br-l2", 0); err != nil {
 			t.Fatalf("HardenBridge: %v", err)
 		}
 	}
-	if err := k.CheckBridgeHardening("br-l2"); err != nil {
+	if err := k.CheckBridgeHardening("br-l2", 0); err != nil {
 		t.Errorf("CheckBridgeHardening: %v", err)
 	}
 
