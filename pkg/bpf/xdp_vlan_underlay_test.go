@@ -5,6 +5,7 @@ import (
 	"net"
 	"testing"
 
+	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/vishvananda/netlink"
 )
 
@@ -176,4 +177,39 @@ func TestXDPProgEndAMForwardPopsIngressVlan(t *testing.T) {
 	}
 	ret, out := h.run(tagFrame(pkt, 100))
 	expectUntaggedRedirect(t, ret, out, final)
+}
+
+// H.Insert and End.B6 (insert) keep the packet's own IPv6 header and put
+// its Ethernet header and tags back for the kernel; redirected to the
+// uplink, the frame leaves without the customer's tag, as an H.Encaps does.
+func TestXDPProgInsertPopsIngressVlan(t *testing.T) {
+	h := newXDPTestHelper(t)
+	nexthop, _ := adjacencyEnv(t)
+	src, _ := ParseIPv6("fc00::1")
+	segments, n, _ := ParseSegments([]string{nexthop.String()})
+
+	t.Run("H.Insert", func(t *testing.T) {
+		h.createHeadendEntryWithMode("2001:db8:99::/64", src, [16]byte{}, segments, n, false,
+			vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT)
+		pkt, err := buildSimpleIPv6Packet(net.ParseIP("2001:db8:1::1"), net.ParseIP("2001:db8:99::1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ret, out := h.run(tagFrame(pkt, 100))
+		expectUntaggedRedirect(t, ret, out, nexthop)
+		if nh := out[ethHeaderLen+6]; nh != 43 {
+			t.Fatalf("next header = %d, want 43 (the inserted SRH)", nh)
+		}
+	})
+	t.Run("End.B6", func(t *testing.T) {
+		sid := net.ParseIP("fd00:1:100::b6")
+		h.createSidFunctionB6(sid.String()+"/128", actionEndB6,
+			uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT), src, segments, n)
+		pkt, err := buildSRv6Packet(net.ParseIP("fd00:1:1::1"), sid, []net.IP{net.ParseIP("fd00:1:200::1"), sid}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ret, out := h.run(tagFrame(pkt, 100))
+		expectUntaggedRedirect(t, ret, out, nexthop)
+	})
 }

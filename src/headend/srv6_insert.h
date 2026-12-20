@@ -95,10 +95,12 @@ static __always_inline int do_h_insert_impl(
     if (ret != 0)
         return XDP_DROP;
 
-    // FIB lookup and redirect
+    // FIB lookup and redirect. The customer's VLAN tags were put back
+    // for the kernel; a redirect to the uplink leaves without them, as an
+    // H.Encaps does.
     __u32 ifindex;
     int fib_result = srv6_fib_lookup_encap(ctx, new_ip6h, new_eth, &ifindex, vrf_id);
-    return fib_result_to_xdp_action(fib_result, ifindex);
+    return fib_result_to_xdp_action_l3(ctx, fib_result, ifindex, l3_offset);
 }
 
 // H.Insert (non-reduced)
