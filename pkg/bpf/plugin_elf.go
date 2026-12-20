@@ -17,7 +17,9 @@ import (
 // declare before anything else looks at the plugin, and a refused allocation
 // ends the process, so the declared sizes are checked first. The sample
 // plugins are below 100 KiB with 18 KiB of BTF; the whole vinbero data plane
-// is 3 MiB with 90 KiB of BTF.
+// is 3 MiB with 90 KiB of BTF (it is no plugin, and its 47 programs are over
+// maxPluginCopiedSize). Parsing an ELF within the limits takes up to about half
+// a GiB, with the stack and the tables that grow with the size of the file.
 const (
 	// MaxPluginELFSize bounds the ELF file itself.
 	MaxPluginELFSize = 4 << 20
@@ -33,6 +35,9 @@ const (
 	maxPluginMapsSize = 1 << 20
 	// maxPluginSections bounds the number of sections.
 	maxPluginSections = 512
+	// maxPluginKconfigVars bounds the variables in .kconfig. The parser walks
+	// them for each instruction that refers to one.
+	maxPluginKconfigVars = 1024
 	// maxPluginCopiedSize bounds, in bytes of memory, what the parser copies
 	// once per reference: a name for each section, symbol or type that points
 	// to it, the called functions for each program, the types of a variable
@@ -553,6 +558,9 @@ func checkPluginKconfig(types *btf.Spec) error {
 	}
 	if kconfig.Size > maxPluginDeclaredSize {
 		return fmt.Errorf(".kconfig variables declare %d bytes, the limit is %d", kconfig.Size, maxPluginDeclaredSize)
+	}
+	if len(kconfig.Vars) > maxPluginKconfigVars {
+		return fmt.Errorf(".kconfig has %d variables, the limit is %d", len(kconfig.Vars), maxPluginKconfigVars)
 	}
 	for _, v := range kconfig.Vars {
 		size, err := btf.Sizeof(v.Type.(*btf.Var).Type)

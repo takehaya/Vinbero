@@ -142,7 +142,8 @@ func lineInfoExt(t *testing.T, count, held uint32) testSection {
 	return testSection{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: buf.Bytes()}
 }
 
-// typedefChain returns a raw .BTF of n typedefs, each naming the next.
+// typedefChain returns a raw .BTF of n typedefs, each of the next. They are
+// named .kconfig, which the loader looks up and thereby decodes.
 func typedefChain(t *testing.T, n int) testSection {
 	t.Helper()
 	const kindInt, kindTypedef = 1 << 24, 8 << 24
@@ -153,9 +154,9 @@ func typedefChain(t *testing.T, n int) testSection {
 	types = append(types, 1, kindInt, 4, 32)
 	size := uint32(4 * len(types))
 	var buf bytes.Buffer
-	mustWrite(t, &buf, []uint32{0x0001eb9f, 24, 0, size, size, 3})
+	mustWrite(t, &buf, []uint32{0x0001eb9f, 24, 0, size, size, 10})
 	mustWrite(t, &buf, types)
-	buf.WriteString("\x00a\x00")
+	buf.WriteString("\x00.kconfig\x00")
 	return testSection{name: ".BTF", typ: elf.SHT_PROGBITS, data: buf.Bytes()}
 }
 
@@ -206,6 +207,9 @@ func TestLoadPluginCollectionSpec_RefusesDeclaredSizes(t *testing.T) {
 		{"kconfig", []testSection{btfSection(t, &btf.Datasec{Name: ".kconfig",
 			Vars: []btf.VarSecinfo{{Type: &btf.Var{Name: "CONFIG_X", Type: bigInt, Linkage: btf.ExternVar}}}})},
 			".kconfig variables declare"},
+		{"many kconfig variables", []testSection{btfSection(t, &btf.Datasec{Name: ".kconfig",
+			Vars: slices.Repeat([]btf.VarSecinfo{{Type: &btf.Var{Name: "C", Type: u8, Linkage: btf.ExternVar}}}, maxPluginKconfigVars+1)})},
+			".kconfig has 1025 variables"},
 		{"kconfig sizes that wrap", []testSection{btfSection(t, &btf.Datasec{Name: ".kconfig",
 			Vars: []btf.VarSecinfo{half, half}})}, "does not fit in the 0 bytes of .kconfig"},
 		{"variable past its section", []testSection{{name: ".data", typ: elf.SHT_PROGBITS, data: make([]byte, 8),
@@ -216,7 +220,7 @@ func TestLoadPluginCollectionSpec_RefusesDeclaredSizes(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			raw := buildELF(t, c.sections...)
-			if len(raw) > 4096 {
+			if len(raw) > 16<<10 {
 				t.Fatalf("the crafted ELF is %d bytes; it is meant to be small", len(raw))
 			}
 			var before, after runtime.MemStats

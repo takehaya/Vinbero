@@ -126,6 +126,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 | `.BTF` | 512 KiB |
 | `.maps` | 1 MiB |
 | section の数 | 512 |
+| `.kconfig` の変数の数 | 1024 |
 | parser が参照のたびに複製するものの合計 (展開後の大きさ) | 128 MiB |
 
 複製されるのは、section・symbol・型の名前、program ごとのコード、グローバル変数ごとの型です。名前は最も長いもの、コードと型は ELF 全体の大きさで見積もります。このため、BTF の大きい ELF ほど置けるグローバル変数は減ります (`.BTF` が 18 KB なら 1 個あたり 60 KB 前後)。
@@ -138,7 +139,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 - `.BTF`、`.BTF.ext`、`.maps` のどれかが 2 つ以上ある。
 - 64 bit の ELF でない。
 
-付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満、複製の合計が 2 MiB 未満です。
+付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満、複製の合計が 2 MiB 未満です。上限いっぱいの ELF では、parse に 0.5 GiB 前後のメモリを使います。サーバーは登録を 1 件ずつ処理します。
 
 ### 利用可能な共有マップ
 
