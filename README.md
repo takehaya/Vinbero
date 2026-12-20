@@ -165,7 +165,7 @@ TAB does not run the command line you are typing, so the words before the cursor
 Three cases are outside the reach of the completion script:
 
 - zsh itself evaluates the word under the cursor, with any program: its default TAB widget expands the word before it asks for completions, and the option `auto_param_slash` looks up a word that ends in `$name`. A command substitution in that word, as in `vinbero plugin validate --program $(cmd)`, then runs on TAB. `bindkey '^I' complete-word` and `unsetopt auto_param_slash` turn this off, except for the file name of a redirection such as `>$(cmd)/`.
-- bash 3.2 evaluates an array subscript and `$[...]` in the word under the cursor when it completes a file name, with any program. A variable used there can hold a command substitution, which then runs.
+- bash 3.2 evaluates parts of the word under the cursor when it completes a file name, with any program, and has no way to turn this off for one call: an array subscript and `$[...]`, and after an open single quote also `${...}` with an operator, as in `'${v-$(cmd)}/`. A command substitution there, or in a variable used there, runs.
 - A wrapper around `vinbero` that clears the environment, as `sudo` does, and also drops the last argument or adds one after it, can make TAB run the command.
 
 ### Available Commands
