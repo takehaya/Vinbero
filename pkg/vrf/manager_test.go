@@ -662,9 +662,10 @@ func TestManager_Reconcile_RenamedMidway(t *testing.T) {
 	}
 }
 
-// When an interface changes between the lookups of two of its VLAN ACs, the
-// reconcile resolves all ACs again, so it programs what is there now for
-// both, config-declared or runtime; one that keeps changing fails it.
+// An interface that comes or goes between the lookups of two of its VLAN ACs
+// is programmed as it is in the end for both, config-declared or runtime, and
+// nothing is warned about that is not skipped; one that keeps changing fails
+// the reconcile.
 func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 	for name, tc := range map[string]struct {
 		// answers are the ifindexes of the lookups in turn, 0 for none; the
@@ -676,12 +677,14 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 	}{
 		"came":     {answers: []uint32{0, 41}, want: 41},
 		"went":     {answers: []uint32{41, 0}},
-		"replaced": {answers: []uint32{41, 42}, want: 42},
-		"unstable": {answers: []uint32{41, 0, 41, 0, 41, 0}, wantErr: true},
+		"settles":  {answers: []uint32{41, 0, 0, 41, 0, 0}},
+		"unstable": {answers: []uint32{41, 0, 0, 41, 41, 0, 0, 41}, wantErr: true},
 	} {
 		for kind, runtime := range map[string]bool{"config": false, "runtime": true} {
 			t.Run(name+"/"+kind, func(t *testing.T) {
+				core, logs := observer.New(zap.WarnLevel)
 				m := NewManager()
+				m.SetLogger(zap.New(core))
 				m.ifindexExists = func(uint32) (bool, error) { return false, nil }
 				for vrfName, ac := range map[string]AC{"a": {"p", 100}, "c": {"p", 200}} {
 					if _, err := m.AddAC(vrfName, ac); err != nil {
@@ -707,23 +710,82 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 					return idx, nil
 				}, fp)
 				if tc.wantErr {
-					if err == nil || fp.mapping != nil {
-						t.Errorf("Reconcile = %v, programmed %v, want an error and no write", err, fp.mapping)
+					if err == nil || fp.mapping != nil || logs.Len() != 0 {
+						t.Errorf("Reconcile = %v, programmed %v, warned %v, want an error only", err, fp.mapping, logs.All())
 					}
 					return
 				}
-				want := map[bpf.IngressACKey]uint32{}
+				want, warnings := map[bpf.IngressACKey]uint32{}, 2
 				if tc.want != 0 {
 					idA, _ := m.IDForName("a")
 					idC, _ := m.IDForName("c")
 					want[bpf.IngressACKey{Ifindex: tc.want, VlanId: 100}] = idA
 					want[bpf.IngressACKey{Ifindex: tc.want, VlanId: 200}] = idC
+					warnings = 0
 				}
-				if err != nil || !maps.Equal(fp.mapping, want) {
+				if err != nil || fp.mapping == nil || !maps.Equal(fp.mapping, want) {
 					t.Errorf("Reconcile = %v, programmed %v, want %v", err, fp.mapping, want)
+				}
+				if logs.Len() != warnings {
+					t.Errorf("warnings = %v, want %d", logs.All(), warnings)
 				}
 			})
 		}
+	}
+}
+
+// A name that moves to a live port after it was found gone is not skipped:
+// the port it moved to is in the map, or the two names of one port fail the
+// reconcile.
+func TestManager_Reconcile_NameMovesAfterItWasGone(t *testing.T) {
+	for name, tc := range map[string]struct {
+		vrfOfQ string
+		// moved are the names once p was looked up.
+		moved map[string]uint32
+		want  []uint32
+	}{
+		"q renamed to p, another to q": {vrfOfQ: "a", moved: map[string]uint32{"p": 32, "q": 33}, want: []uint32{32, 33}},
+		"q gets the altname p":         {vrfOfQ: "b", moved: map[string]uint32{"p": 32, "q": 32}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := &kernelNames{links: map[string]uint32{"p": 31, "q": 32}}
+			m := NewManager()
+			m.ifindexExists = k.exists
+			for _, e := range []struct {
+				vrf string
+				ac  AC
+			}{{"a", AC{"p", 0}}, {tc.vrfOfQ, AC{"q", 0}}} {
+				if _, err := m.AddAC(e.vrf, e.ac); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+				t.Fatal(err)
+			}
+			delete(k.links, "p")
+			fp := &fakeProg{}
+			err := m.Reconcile(func(n string) (uint32, error) {
+				idx, err := k.resolve(n)
+				if n == "p" {
+					k.links = tc.moved
+				}
+				return idx, err
+			}, fp)
+			if tc.want == nil {
+				if err == nil {
+					t.Errorf("Reconcile programmed %v for one port in two VRFs", fp.mapping)
+				}
+				return
+			}
+			if err != nil || len(fp.mapping) != len(tc.want) {
+				t.Fatalf("Reconcile = %v, programmed %v, want ifindexes %v", err, fp.mapping, tc.want)
+			}
+			for _, idx := range tc.want {
+				if _, ok := fp.mapping[bpf.IngressACKey{Ifindex: idx}]; !ok {
+					t.Errorf("programmed %v, want ifindexes %v", fp.mapping, tc.want)
+				}
+			}
+		})
 	}
 }
 
