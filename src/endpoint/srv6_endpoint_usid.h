@@ -280,8 +280,13 @@ static __always_inline int usid_forward(struct xdp_md *ctx, void *dst,
     if (r == FIB_RESULT_REDIRECT)
         return xdp_redirect_dev_l3(ctx, out_ifindex, l3_offset);
     if (dst) {
-        if (r == FIB_RESULT_NO_NEIGH)
+        // tc sends the packet out of the adjacency's device like a
+        // redirect, so it leaves without the ingress VLAN tags too.
+        if (r == FIB_RESULT_NO_NEIGH) {
+            if (xdp_pop_vlan_tags(ctx, l3_offset) != 0)
+                return XDP_DROP;
             return endpoint_adj_hand_over(ctx, &p);
+        }
         STATS_INC(STATS_ADJ_DROP, data_end - data);
         return XDP_DROP;
     }

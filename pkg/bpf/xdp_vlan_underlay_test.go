@@ -238,3 +238,35 @@ func TestXDPProgEndAMReturnPopsCircuitVlan(t *testing.T) {
 	ret, out := h.runOnIfindex(tagFrame(pkt, 7), 1)
 	expectUntaggedRedirect(t, ret, out, nexthop)
 }
+
+// An unresolved adjacency neighbour hands the packet to tc, which sends it
+// out of the adjacency's device: it must leave without the ingress tag,
+// as a redirect does. uA and End.X(REP) rewrite the packet in place; the
+// decapsulating paths drop the tag with the outer headers.
+func TestXDPProgAdjacencyHandOverPopsIngressVlan(t *testing.T) {
+	requireScratchNetns(t)
+	adjacencyEnv(t)
+	var nh [16]byte
+	copy(nh[:], net.ParseIP(adjUnresolved).To16())
+	for _, p := range adjPaths() {
+		t.Run(p.name, func(t *testing.T) {
+			h := newXDPTestHelper(t)
+			p.install(h, nh)
+			pkt, err := p.build()
+			must(t, "build", err)
+			ret, out := h.run(tagFrame(pkt, 100))
+			if ret != XDP_PASS {
+				t.Fatalf("got %d, want XDP_PASS with the hand-over", ret)
+			}
+			_, frame := splitDecapMeta(t, out, decapKindAdj)
+			want := uint16(0x86dd)
+			if p.inner4 {
+				want = 0x0800
+			}
+			if got := etherTypeOf(frame); got != want {
+				t.Fatalf("EtherType = %#04x, want %#04x (ingress tag removed)", got, want)
+			}
+			p.checkLeaving(t, frame)
+		})
+	}
+}
