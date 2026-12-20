@@ -119,6 +119,14 @@ func TestValidatePluginForSlot_SharedFunctionPicksByConstant(t *testing.T) {
 		"to_headend":       plugin(entry(1), handoff),
 		"to_endpoint_wide": plugin(entry(1<<32), handoff),
 		"to_headend_wide":  plugin(entry(1<<32|1), handoff),
+		// One program that gives the function 0 on one path and 1 on the other.
+		"to_either": plugin(asm.Instructions{
+			asm.LoadMem(asm.R3, asm.R1, 0, asm.Word),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.JEq.Imm(asm.R3, 0, "either_call"),
+			asm.Mov.Imm(asm.R2, 1),
+			callToSymbol("handoff").WithSymbol("either_call"),
+		}, handoff),
 	}
 	for _, tc := range []struct{ program, slot, foreign string }{
 		{"to_endpoint", MapTypeEndpoint, ""},
@@ -128,6 +136,8 @@ func TestValidatePluginForSlot_SharedFunctionPicksByConstant(t *testing.T) {
 		{"to_headend_wide", MapTypeEndpoint, MapNameHeadendV4Progs},
 		{"to_endpoint", MapTypeHeadendV4, MapNameSidEndpointProgs},
 		{"to_headend", MapTypeEndpoint, MapNameHeadendV4Progs},
+		{"to_either", MapTypeEndpoint, MapNameHeadendV4Progs},
+		{"to_either", MapTypeHeadendV4, MapNameSidEndpointProgs},
 	} {
 		_, err := ValidatePluginForSlot(spec, tc.program, tc.slot, roSet())
 		if tc.foreign == "" && err != nil {
