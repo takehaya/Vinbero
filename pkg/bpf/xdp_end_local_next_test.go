@@ -37,7 +37,10 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, out := h.run(pkt)
+			ret, out := h.run(pkt)
+			if ret != XDP_PASS {
+				t.Fatalf("expected XDP_PASS (no route to the last segment on lo), got %d", ret)
+			}
 			if got := outPktDA(t, out); !got.Equal(last) {
 				t.Fatalf("DA = %v, want %v (both local SIDs processed)", got, last)
 			}
@@ -58,7 +61,10 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, out := h.run(pkt)
+		ret, out := h.run(pkt)
+		if ret != XDP_PASS {
+			t.Fatalf("expected XDP_PASS (no route to the inner destination on lo), got %d", ret)
+		}
 		verifyDecapsulated(t, out, innerSrc, innerDst, false)
 	})
 
@@ -73,7 +79,10 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, out := h.run(pkt)
+		ret, out := h.run(pkt)
+		if ret != XDP_PASS {
+			t.Fatalf("expected XDP_PASS (no route to the inner destination on lo), got %d", ret)
+		}
 		verifyDecapsulated(t, out, innerSrc, innerDst, false)
 	})
 
@@ -103,6 +112,28 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		}
 	})
 
+	// The next SID's slot holds no program: the packet drops, and only the
+	// slot that ran is counted.
+	t.Run("End then an empty slot drops and counts End only", func(t *testing.T) {
+		const emptySlot = uint8(63)
+		h := newXDPTestHelperWithStats(t)
+		h.createSidFunction(first.String()+"/128", actionEnd)
+		h.createSidFunction(second.String()+"/128", emptySlot)
+		pkt, err := buildSRv6Packet(src, first, []net.IP{last, second, first}, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.mapOps.ResetSlotStats(MapTypeEndpoint); err != nil {
+			t.Fatal(err)
+		}
+		if ret, _ := h.run(pkt); ret != XDP_DROP {
+			t.Fatalf("expected XDP_DROP, got %d", ret)
+		}
+		if got := endpointSlotCounts(t, h); len(got) != 1 || got[uint32(actionEnd)] != 1 {
+			t.Errorf("slot counts = %v, want 1 for End (%d) only", got, actionEnd)
+		}
+	})
+
 	// Both behaviors ran, so both slots count an invocation.
 	t.Run("End.AN then End.DT6 counts both slots", func(t *testing.T) {
 		const endAN = uint8(vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AN)
@@ -119,16 +150,7 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		}
 		_, out := h.run(pkt)
 		verifyDecapsulated(t, out, net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2"), false)
-		stats, err := h.mapOps.ReadSlotStats(MapTypeEndpoint)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := map[uint32]uint64{}
-		for _, s := range stats {
-			if s.Packets != 0 {
-				got[s.Slot] = s.Packets
-			}
-		}
+		got := endpointSlotCounts(t, h)
 		if len(got) != 2 || got[uint32(endAN)] != 1 || got[uint32(actionEndDT6)] != 1 {
 			t.Errorf("slot counts = %v, want 1 for End.AN (%d) and 1 for End.DT6 (%d)", got, endAN, actionEndDT6)
 		}
@@ -227,4 +249,42 @@ func TestXDPProgPopSRHShortPayload(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A pop that would leave a negative payload length drops the packet.
+func TestXDPProgPopSRHRefusesShortPayloadLength(t *testing.T) {
+	sid, next := net.ParseIP("fd00:1:100::7"), net.ParseIP("fd00:1:200::9")
+	h := newXDPTestHelper(t)
+	h.createSidFunctionWithFlavor(sid.String()+"/128", actionEnd, flavorPSP)
+	pkt, err := buildSRv6Packet(net.ParseIP("fd00:1:1::1"), sid, []net.IP{next, sid}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srhLen := srhBaseLen + 2*ipv6AddrLen
+	for _, c := range []struct {
+		plen int
+		want uint32
+	}{{srhLen, XDP_PASS}, {srhLen - 8, XDP_DROP}} {
+		binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], uint16(c.plen))
+		if ret, _ := h.run(pkt); ret != c.want {
+			t.Errorf("payload length %d: ret = %d, want %d", c.plen, ret, c.want)
+		}
+	}
+}
+
+// endpointSlotCounts returns the non-zero packet counts of the endpoint
+// slots by slot number.
+func endpointSlotCounts(t *testing.T, h *xdpTestHelper) map[uint32]uint64 {
+	t.Helper()
+	stats, err := h.mapOps.ReadSlotStats(MapTypeEndpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[uint32]uint64{}
+	for _, s := range stats {
+		if s.Packets != 0 {
+			got[s.Slot] = s.Packets
+		}
+	}
+	return got
 }

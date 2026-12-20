@@ -111,19 +111,6 @@ static __always_inline struct tailcall_ctx *tailcall_ctx_read_endpoint(void)
     return tctx;
 }
 
-// Count an invocation of the endpoint slot that is running, for a slot that
-// hands its packet to another SID's slot: the tail call skips the epilogue,
-// and the context it reads is about to describe the next slot. The final
-// action is counted once, by the last slot. Call it before
-// tailcall_ctx_write_sid.
-static __always_inline void tailcall_count_endpoint_handoff(struct xdp_md *ctx)
-{
-    struct tailcall_ctx *tctx = tailcall_ctx_read();
-    if (tctx)
-        slot_stats_inc(&slot_stats_endpoint, tctx->slot & (SLOT_STATS_ENDPOINT_MAX - 1),
-                       (void *)(long)ctx->data_end - (void *)(long)ctx->data);
-}
-
 // ========== Tail Call Epilogue ==========
 //
 // bpf_tail_call does not return, so vinbero_main's stats epilogue is never
