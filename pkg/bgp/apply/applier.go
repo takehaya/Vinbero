@@ -578,8 +578,8 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 // applyUnicast records or forgets the path src sent for a unicast prefix and
 // brings the prefix's kernel route in line: one route, over a path some peer
 // still announces (unicastHeld.nextHops has the order), removed with the last
-// path. A withdraw that leaves the preferred path in use writes nothing. A
-// withdraw of a prefix no path is recorded for still removes its route, which
+// path. A withdraw that leaves the preferred path in use writes nothing, unless
+// the prefix is pending. A withdraw of a prefix no path is recorded for still removes its route, which
 // an earlier run may have left.
 func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdraw bool) {
 	prefix, err := netip.ParsePrefix(ur.Prefix)
@@ -588,6 +588,7 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdra
 			zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
+	prefix = prefix.Masked() // as the kernel keys it
 	u := a.unicast
 	u.mu.Lock()
 	defer u.mu.Unlock()

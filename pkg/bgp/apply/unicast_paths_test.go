@@ -112,6 +112,18 @@ func TestUnicastTwoPeersWithdraw(t *testing.T) {
 	}
 }
 
+// A prefix is the same one however its host bits are spelled.
+func TestUnicastPrefixIsMasked(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	a.Apply(unicastFrom(fromA, netip.MustParsePrefix("2001:db8:9::7/64"), hopA))
+	wantGateway(t, kf, hopA)
+	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+	if kf.has(sharedPrefix) || len(a.unicast.paths) != 0 {
+		t.Errorf("route left %v, paths %v; want neither", kf.has(sharedPrefix), a.unicast.paths)
+	}
+}
+
 // Two ADD-PATH paths of one peer are two paths.
 func TestUnicastAddPathWithdraw(t *testing.T) {
 	kf := newRefusingFib()
@@ -260,22 +272,28 @@ func TestUnicastFailedRewriteIsNotPending(t *testing.T) {
 	requests := countRetryRequests(a)
 	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
 	kf.refuse[hopA], kf.refuse[hopC] = true, true
+	before := kf.writes
 	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	if kf.writes != before+1 {
+		t.Errorf("the repeated announce wrote %d times, want 1", kf.writes-before)
+	}
 	if pending, installed := unicastState(a, sharedPrefix); pending || !installed || requests.Load() != 0 {
 		t.Errorf("pending %v, installed %v, requests %d; want installed only", pending, installed, requests.Load())
 	}
 	// Moving to hopC fails and is pending, and stays so when moving back fails
 	// too: the kernel may have taken hopC.
 	a.Apply(unicastFrom(fromA, sharedPrefix, hopC))
-	if pending, _ := unicastState(a, sharedPrefix); !pending {
-		t.Error("not pending with a route over a next hop nobody announces")
+	if pending, _ := unicastState(a, sharedPrefix); !pending || requests.Load() != 1 {
+		t.Errorf("pending %v, requests %d; want the route over a next hop nobody announces retried",
+			pending, requests.Load())
 	}
+	before = kf.writes
 	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
-	if pending, _ := unicastState(a, sharedPrefix); !pending {
-		t.Error("a failed write ended the pending one")
+	if pending, _ := unicastState(a, sharedPrefix); !pending || kf.writes != before+1 {
+		t.Errorf("pending %v after %d writes, want still pending after one that failed", pending, kf.writes-before)
 	}
 	clear(kf.refuse)
-	before := kf.writes
+	before = kf.writes
 	if err := a.ReconcileTracked(); err != nil || kf.writes != before+1 {
 		t.Errorf("ReconcileTracked = %v with %d writes, want hopA written once", err, kf.writes-before)
 	}
