@@ -159,6 +159,8 @@ func TestRealBashTabCompletes(t *testing.T) {
 			{"braces", "", p + " s{id,} de\t", p + " s{id,} delete"},
 			// zsh passes a pattern as typed.
 			{"file name pattern", "touch sid", p + " s?d de\t", p + " s?d delete"},
+			// zsh's own completion system fails with a read-only IFS.
+			{"read-only IFS", "readonly IFS", p + " sid de\t", p + " sid delete"},
 			{"number sign without comments", "shopt -u interactive_comments", p + " sid delete --vrf #x --tri\t", p + " sid delete --vrf #x --trigger-prefix"},
 			// The candidates are "help" and "h".
 			{"cursor between two blanks", "", p + " sid delete  fc00::1/128" + left(12) + "\t", p + " sid delete h fc00::1/128"},

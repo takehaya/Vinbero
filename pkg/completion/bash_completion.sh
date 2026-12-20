@@ -78,6 +78,15 @@ __{{prog}}_literal_dir() {
     [[ -d ${before%/*} ]]
 }
 
+# __{{prog}}_ifs_readonly reports whether IFS is read-only, so that it can be
+# neither set nor unset.
+__{{prog}}_ifs_readonly() {
+    local __vinbero_completion_flags
+    __vinbero_completion_flags=$(declare -p IFS 2>/dev/null)
+    __vinbero_completion_flags=${__vinbero_completion_flags#declare -}
+    [[ ${__vinbero_completion_flags%% *} == *r* ]]
+}
+
 __{{prog}}_append() {
     __vinbero_completion_args+=("$@")
 }
@@ -104,7 +113,8 @@ __{{prog}}_candidates() {
     # The locals of the completion function would hide the user's variables of
     # the same names from the words. Unset here, they show them again.
     shopt -u localvar_unset 2>/dev/null
-    unset -v cur prev words cword IFS __vinbero_completion_line __vinbero_completion_word
+    unset -v cur prev words cword __vinbero_completion_line __vinbero_completion_word
+    __{{prog}}_ifs_readonly || unset -v IFS
     __vinbero_completion_cur=$1
     __vinbero_completion_raw=$2
     shift 2
@@ -134,7 +144,7 @@ __{{prog}}_candidates() {
         __vinbero_completion_args+=("$__vinbero_completion_cur")
     fi
     __vinbero_completion_args+=("--generate-bash-completion")
-    IFS=$' \t\n'
+    __{{prog}}_ifs_readonly || IFS=$' \t\n'
     export VINBERO_COMPLETION_REQUEST=1
     if [[ $__vinbero_completion_prog == "$__vinbero_completion_raw" ]]; then
         __vinbero_completion_opts=$(eval "$__vinbero_completion_raw \"\${__vinbero_completion_args[@]}\"")
@@ -149,7 +159,9 @@ __{{prog}}_candidates() {
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
         local cur prev words cword __vinbero_completion_line __vinbero_completion_word
-        local IFS=$' \t\n'
+        if ! __{{prog}}_ifs_readonly; then
+            local IFS=$' \t\n'
+        fi
         COMPREPLY=()
         # Without candidates bash completes a file name, also for a
         # redirection. bash 3.2 has no compopt.
@@ -170,7 +182,7 @@ __{{prog}}_bash_autocomplete() {
                 fi
             done
         fi
-        while IFS= read -r __vinbero_completion_line; do
+        while read -r __vinbero_completion_line; do
             if [[ -n $__vinbero_completion_line ]]; then
                 COMPREPLY+=("$__vinbero_completion_line")
             fi
