@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"strings"
 	"testing"
@@ -359,6 +360,8 @@ func (m *flowMachine) arithmetic(in *asm.Instruction, regs *[flowRegisters]flowV
 	}
 	dst := regs[in.Dst]
 	switch {
+	case op != asm.Mov && dst.kind == flowScalar && src.kind == flowScalar:
+		dst = m.compute(in, dst.num, src.num)
 	case in.OpCode.Class() == asm.ALUClass:
 		dst = m.anyNumber()
 		if op == asm.Mov && src.kind == flowScalar {
@@ -376,6 +379,89 @@ func (m *flowMachine) arithmetic(in *asm.Instruction, regs *[flowRegisters]flowV
 		dst = m.anyNumber()
 	}
 	regs[in.Dst] = dst
+}
+
+// compute returns what the ALU instruction in makes of the numbers dst and src.
+// A 32-bit instruction works on 32-bit numbers and zero-extends the result.
+func (m *flowMachine) compute(in *asm.Instruction, dst, src int64) flowValue {
+	if in.OpCode.Class() == asm.ALUClass {
+		a, b := uint32(dst), uint32(src)
+		var r uint32
+		switch in.OpCode.ALUOp() {
+		case asm.Add:
+			r = a + b
+		case asm.Sub:
+			r = a - b
+		case asm.Mul:
+			r = a * b
+		case asm.Or:
+			r = a | b
+		case asm.And:
+			r = a & b
+		case asm.Xor:
+			r = a ^ b
+		case asm.Neg:
+			r = -a
+		case asm.LSh, asm.RSh, asm.ArSh:
+			if b > 31 {
+				return m.anyNumber()
+			}
+			r = [...]uint32{a << b, a >> b, uint32(int32(a) >> b)}[shiftKind(in.OpCode.ALUOp())]
+		case asm.Div:
+			if b != 0 {
+				r = a / b
+			}
+		case asm.Mod:
+			r = a
+			if b != 0 {
+				r = a % b
+			}
+		default:
+			return m.anyNumber()
+		}
+		return scalar(int64(r))
+	}
+	a, b := uint64(dst), uint64(src)
+	var r uint64
+	switch in.OpCode.ALUOp() {
+	case asm.Add:
+		r = a + b
+	case asm.Sub:
+		r = a - b
+	case asm.Mul:
+		r = a * b
+	case asm.Or:
+		r = a | b
+	case asm.And:
+		r = a & b
+	case asm.Xor:
+		r = a ^ b
+	case asm.Neg:
+		r = -a
+	case asm.LSh, asm.RSh, asm.ArSh:
+		if b > 63 {
+			return m.anyNumber()
+		}
+		r = [...]uint64{a << b, a >> b, uint64(int64(a) >> b)}[shiftKind(in.OpCode.ALUOp())]
+	case asm.Div:
+		if b != 0 {
+			r = a / b
+		}
+	case asm.Mod:
+		r = a
+		if b != 0 {
+			r = a % b
+		}
+	default:
+		return m.anyNumber()
+	}
+	return scalar(int64(r))
+}
+
+// shiftKind is 0 for a left shift, 1 for a logical right shift and 2 for an
+// arithmetic one.
+func shiftKind(op asm.ALUOp) int {
+	return map[asm.ALUOp]int{asm.LSh: 0, asm.RSh: 1, asm.ArSh: 2}[op]
 }
 
 // add returns a + sign*b. The kernel does not add two pointers, nor to the
@@ -431,6 +517,9 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 		return asm.Instructions{asm.Mov.Reg(dst, asm.RFP), asm.Add.Imm(dst, int32(off()))}
 	}
 	jumpOps := []asm.JumpOp{asm.JEq, asm.JNE, asm.JGT, asm.JSLT, asm.JSet}
+	if r.Intn(12) == 0 {
+		return asm.Instructions{randomALU(r, reg())}
+	}
 	kind := r.Intn(36)
 	if kind >= 30 && fn+1 < funcs {
 		switch kind {
@@ -500,6 +589,26 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 		return asm.Instructions{skip, asm.Mov.Reg(asm.R0, reg()), asm.Return()}
 	}
 	return asm.Instructions{clearSlot(off())}
+}
+
+// randomALU is an operation on dst of 32 or 64 bits with a constant or a
+// register, which may be one that only gives numbers.
+func randomALU(r *rand.Rand, dst asm.Register) asm.Instruction {
+	ops := []asm.ALUOp{asm.Mul, asm.Or, asm.And, asm.Xor, asm.LSh, asm.RSh, asm.ArSh, asm.Div, asm.Mod, asm.Neg, asm.Add, asm.Sub}
+	op := ops[r.Intn(len(ops))]
+	imm := []int32{0, 1, 2, 3, 31, 32, 63, -1, 0x7fffffff}[r.Intn(9)]
+	var in asm.Instruction
+	switch r.Intn(4) {
+	case 0:
+		in = op.Imm(dst, imm)
+	case 1:
+		in = op.Imm32(dst, imm)
+	case 2:
+		in = op.Reg(dst, asm.Register(r.Intn(10)))
+	default:
+		in = op.Reg32(dst, asm.Register(r.Intn(10)))
+	}
+	return in
 }
 
 // passArgs gives the argument registers of a call values from those that a
@@ -664,4 +773,49 @@ func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 		t.Errorf("only %d programs were checked for values the analysis gave up on", precise)
 	}
 	t.Logf("%d of %d programs refused, %d steps run, %d checked for lost values", refused, programs, steps, precise)
+}
+
+// The analysis computes an operation on two numbers as the interpreter does,
+// for every operation and pairs of numbers at the edges of 32 and 64 bits.
+func TestPluginFlow_FoldsNumbersAsTheKernel(t *testing.T) {
+	m := &flowMachine{r: rand.New(rand.NewSource(1))}
+	values := []int64{0, 1, 2, 3, 7, 31, 32, 33, 63, 64, -1, -2, -32, math.MaxInt32, math.MinInt32}
+	ops := []asm.ALUOp{asm.Add, asm.Sub, asm.Mul, asm.Or, asm.And, asm.Xor, asm.Neg,
+		asm.LSh, asm.RSh, asm.ArSh, asm.Div, asm.Mod}
+	folded := 0
+	for _, op := range ops {
+		for _, in := range []asm.Instruction{op.Reg(asm.R1, asm.R2), op.Reg32(asm.R1, asm.R2)} {
+			for _, a := range values {
+				for _, b := range values {
+					got := foldNumbers(&in, a, b)
+					if !got.isNumber() {
+						continue
+					}
+					folded++
+					if want := m.compute(&in, a, b); want.kind != flowScalar || want.num != int64(got.num) {
+						t.Errorf("%v with %d and %d: the analysis has %d, the interpreter %+v", in, a, b, got.num, want)
+					}
+				}
+			}
+		}
+	}
+	if folded < len(ops)*len(values)*len(values) {
+		t.Errorf("only %d results were numbers", folded)
+	}
+	// A sign extension or a signed division is not folded.
+	for _, in := range []asm.Instruction{asm.Div.Reg(asm.R1, asm.R2), asm.Mod.Reg32(asm.R1, asm.R2)} {
+		in.Offset = 1
+		if foldNumbers(&in, -4, 2).isNumber() {
+			t.Errorf("%v was folded as an unsigned operation", in)
+		}
+	}
+	st := flowState{}
+	f := &pluginFlow{}
+	st.regs[asm.R2] = number(0xff)
+	movsx := asm.Mov.Reg32(asm.R1, asm.R2)
+	movsx.Offset = 8
+	f.stepALU(&movsx, &st)
+	if st.regs[asm.R1].isNumber() {
+		t.Errorf("a sign-extending mov of 0xff gives %d", st.regs[asm.R1].num)
+	}
 }

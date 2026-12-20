@@ -246,3 +246,73 @@ func compareNumbers(in *asm.Instruction, a, b int32) (taken, ok bool) {
 	}
 	return false, false
 }
+
+// foldNumbers returns the result of the ALU instruction in on the numbers a
+// (the destination) and b, as the kernel computes it: a 32-bit operation works
+// on the low halves and clears the high one, a division by 0 gives 0 and a
+// modulo by 0 keeps a. A shift by the width or more, and the signed division
+// and modulo, give a number that is not known.
+func foldNumbers(in *asm.Instruction, a, b int64) origin {
+	narrow := in.OpCode.Class() == asm.ALUClass
+	x, y, width := uint64(a), uint64(b), uint64(64)
+	if narrow {
+		x, y, width = uint64(uint32(a)), uint64(uint32(b)), 32
+	}
+	var r uint64
+	switch op := in.OpCode.ALUOp(); op {
+	case asm.Add:
+		r = x + y
+	case asm.Sub:
+		r = x - y
+	case asm.Mul:
+		r = x * y
+	case asm.Or:
+		r = x | y
+	case asm.And:
+		r = x & y
+	case asm.Xor:
+		r = x ^ y
+	case asm.Neg:
+		r = -x
+	case asm.LSh, asm.RSh, asm.ArSh:
+		if y >= width {
+			return otherValue
+		}
+		r = shiftNumber(op, x, y, narrow)
+	case asm.Div, asm.Mod:
+		if in.Offset != 0 {
+			return otherValue
+		}
+		r = divideNumber(op, x, y)
+	default:
+		return otherValue
+	}
+	if narrow {
+		r = uint64(uint32(r))
+	}
+	return number(int64(r))
+}
+
+func shiftNumber(op asm.ALUOp, x, y uint64, narrow bool) uint64 {
+	switch {
+	case op == asm.LSh:
+		return x << y
+	case op == asm.RSh:
+		return x >> y
+	case narrow:
+		return uint64(uint32(int32(uint32(x)) >> y))
+	}
+	return uint64(int64(x) >> y)
+}
+
+func divideNumber(op asm.ALUOp, x, y uint64) uint64 {
+	switch {
+	case y == 0 && op == asm.Div:
+		return 0
+	case y == 0:
+		return x
+	case op == asm.Div:
+		return x / y
+	}
+	return x % y
+}
