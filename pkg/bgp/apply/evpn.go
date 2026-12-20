@@ -3,6 +3,7 @@ package apply
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -88,7 +89,11 @@ type evpnFdbKey struct {
 
 type evpnPeerState struct {
 	index uint16
-	refs  int
+	// refs counts the ledger entries behind the peer. 0 is a peer whose
+	// removal failed: it keeps its index until the tracked pass has removed
+	// it, and a route that names it again writes it anew, since the failed
+	// removal may have taken parts of it.
+	refs int
 	// src is the encapsulation source the bd_peer entry was last written
 	// with, and esi the ESI its side entry was written with, so
 	// reconcileEVPNSource can rewrite the entry in place when the source
@@ -184,8 +189,9 @@ type evpnTable struct {
 	eviAD        map[evpnEviADKey]eviADState
 	esDests      map[esDestKey]*esDest
 	macContribs  map[macDPKey]map[evpnFdbKey]struct{}
-	// fdbFrom names the contribution each shared FDB entry was last written
-	// from, so the withdrawal of another one leaves the entry alone.
+	// fdbFrom names the contribution each FDB entry was last written from, so
+	// the withdrawal of another one leaves the entry alone. A MAC that is not
+	// in it has no entry.
 	fdbFrom map[macDPKey]evpnFdbKey
 	// rt2ByES indexes the RT2s that have a path over each {ESI, PE}, whether
 	// it is the installed one or not (macsByES has the installed ones).
@@ -204,8 +210,12 @@ type evpnTable struct {
 	esPending  map[esDestKey]struct{}
 	esSrc      [bpf.IPv6AddrLen]byte
 	esSrcValid bool
-	// writeFailed records that a write of tracked EVPN state (a segment)
-	// failed while evpnMu was held; see Applier.flushTrackedFailure.
+	// routePending holds the RT2s and RT3s the next ReconcileTracked syncs
+	// again: what they had installed could not be removed, or the path that was
+	// to take over could not be installed.
+	routePending map[evpnRouteKey]struct{}
+	// writeFailed records that a write of tracked EVPN state (a segment, a
+	// route in routePending or the removal of a bd_peer) failed while evpnMu was held; see Applier.flushTrackedFailure.
 	writeFailed bool
 	// replayUnwritten is set while ReplayAndReconcile delivers a replay, and
 	// counts the routes that delivery could not write (see evpnUnwritten).
@@ -235,22 +245,9 @@ func newEVPNTable() *evpnTable {
 		fdbFrom:     make(map[macDPKey]evpnFdbKey),
 		esWithdrawn: make(map[esMemberKey]struct{}),
 		esPending:   make(map[esDestKey]struct{}),
-	}
-}
 
-// releaseIndex drops one reference to key's peer and reports whether the peer
-// is now unreferenced (so the caller deletes the bd_peer).
-func (t *evpnTable) releaseIndex(key evpnPeerKey) (uint16, bool) {
-	st, ok := t.peers[key]
-	if !ok {
-		return 0, false
+		routePending: make(map[evpnRouteKey]struct{}),
 	}
-	st.refs--
-	if st.refs > 0 {
-		return st.index, false
-	}
-	delete(t.peers, key)
-	return st.index, true
 }
 
 // remoteSrcOrLocal renders the advertising PE's source (derived from the SID
@@ -352,14 +349,14 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 }
 
 // installEVPNMacIP installs RT2 r, the preferred path of fk, in bridge domain
-// bdID, and reports whether it is installed. Without announced (see
+// bdID. Without announced (see
 // syncEVPNRoute) an FDB entry from another RT2 stays as it is, and r only
 // stands behind it.
-func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16, announced bool) bool {
+func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16, announced bool) esOutcome {
 	mac, err := net.ParseMAC(r.MAC)
 	if err != nil {
 		a.logger.Error("parse EVPN MAC", zap.String("mac", r.MAC), zap.Error(err))
-		return false
+		return esWaiting
 	}
 	pk := evpnPeerKey{bdID: bdID, sid: r.SRv6SID}
 
@@ -376,29 +373,37 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16,
 	writeFdb := announced || !a.fdbFromOther(mk, fk) // as it is before prev goes
 	if prev, ok := a.evpn.fdb[fk]; ok {
 		if prev.peer == pk && prev.bdID == bdID && prev.esi == r.ESI && prev.pe == r.NextHop {
-			return true
+			if _, written := a.evpn.fdbFrom[mk]; written || a.installEVPNFdb(fk, st) {
+				return esDone
+			}
+			a.evpnUnwritten()
+			return esFailed
 		}
-		a.withdrawEVPNMac(fk, prev)
+		if !a.withdrawEVPNMac(fk, prev) {
+			// Going on would overwrite the ledger of what is still installed.
+			a.evpnUnwritten()
+			return esFailed
+		}
 	}
 
 	src, ok := a.resolveEVPNMacIPSource(pk, r)
 	if !ok {
-		return false
+		return esWaiting
 	}
 	entry, err := buildL2HeadendEntryFrom(src, r.SRv6SID, bdID, true)
 	if err != nil {
 		a.logger.Error("build EVPN headend entry",
 			zap.String("mac", r.MAC), zap.Error(err))
-		return false
+		return esWaiting
 	}
 	rsrc := remoteSrcOrLocal(r.RemoteSrc, entry.SrcAddr)
-	if !a.acquireEVPNPeer(bdID, pk, r, entry, rsrc) {
-		return false
+	if out := a.acquireEVPNPeer(bdID, pk, r, entry, rsrc); out != esDone {
+		return out
 	}
 	if writeFdb && !a.installEVPNFdb(fk, st) {
 		a.evpnUnwritten()
-		a.rollbackEVPNPeerOnFDBError(bdID, pk)
-		return false
+		a.releaseEVPNPeer(a.evpn.peers, pk)
+		return esFailed
 	}
 	a.evpn.fdb[fk] = st
 	a.indexMACByES(fk, st)
@@ -408,7 +413,7 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16,
 	a.evpn.macContribs[mk][fk] = struct{}{}
 	a.logger.Info("EVPN MAC installed",
 		zap.String("mac", r.MAC), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
-	return true
+	return esDone
 }
 
 // installEVPNFdb writes the FDB entry of contribution fk. A MAC behind an
@@ -446,7 +451,7 @@ func (a *Applier) resolveEVPNMacIPSource(pk evpnPeerKey, r *bgp.EVPNRoute) ([bpf
 	return st.src, true
 }
 
-func (a *Applier) acquireEVPNPeer(bdID uint16, pk evpnPeerKey, r *bgp.EVPNRoute, entry *bpf.HeadendEntry, rsrc [bpf.IPv6AddrLen]byte) bool {
+func (a *Applier) acquireEVPNPeer(bdID uint16, pk evpnPeerKey, r *bgp.EVPNRoute, entry *bpf.HeadendEntry, rsrc [bpf.IPv6AddrLen]byte) esOutcome {
 	if st, tracked := a.evpn.peers[pk]; tracked {
 		// The PE already has a peer in this BD: refresh it in place and bump
 		// the reference count.
@@ -454,11 +459,11 @@ func (a *Applier) acquireEVPNPeer(bdID uint16, pk evpnPeerKey, r *bgp.EVPNRoute,
 			a.evpnUnwritten()
 			a.logger.Error("install EVPN bd_peer",
 				zap.Uint16("bd_id", bdID), zap.Error(err))
-			return false
+			return esFailed
 		}
 		st.refs++
 		st.src, st.esi = entry.SrcAddr, r.ESI
-		return true
+		return esDone
 	}
 	// Probe-and-create runs inside one critical section: probing here and
 	// creating later would race another writer (a plugin) onto the same free
@@ -466,29 +471,44 @@ func (a *Applier) acquireEVPNPeer(bdID uint16, pk evpnPeerKey, r *bgp.EVPNRoute,
 	// range, not a flood slot.
 	newIdx, err := a.fdbBd.CreateBdPeerAtFreeIndexOwned(bdID, entry, r.ESI, rsrc, true, bpf.OwnerBGPEVPN(a.localASN))
 	if err != nil {
-		a.evpnPeerNotWritten(bdID, r, err)
-		return false
+		return a.evpnPeerNotWritten(bdID, r, err)
 	}
 	a.evpn.peers[pk] = &evpnPeerState{index: newIdx, refs: 1, src: entry.SrcAddr, esi: r.ESI}
-	return true
+	return esDone
 }
 
-func (a *Applier) rollbackEVPNPeerOnFDBError(bdID uint16, pk evpnPeerKey) {
-	rIdx, gone := a.evpn.releaseIndex(pk)
-	if !gone {
+// releaseEVPNPeer drops one reference to pk's bd_peer in peers (evpnTable.peers
+// or floods) and removes the bd_peer with the last one.
+func (a *Applier) releaseEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPeerKey) {
+	st, ok := peers[pk]
+	if !ok {
 		return
 	}
-	if existed, derr := a.fdbBd.DeleteBdPeerOwned(bdID, rIdx, bpf.OwnerBGPEVPN(a.localASN)); derr != nil && existed {
-		// Same recovery contract as withdrawEVPNMac: the peer entry survived
-		// the failed rollback, so re-pin the index (refs 0) -- releasing it
-		// would orphan the slot and a re-learn would allocate a duplicate.
-		a.evpn.peers[pk] = &evpnPeerState{index: rIdx, refs: 0}
-		a.logger.Error("roll back EVPN bd_peer",
-			zap.Uint16("bd_id", bdID), zap.Uint16("index", rIdx), zap.Error(derr))
-	} else if derr != nil {
-		a.logger.Error("roll back EVPN bd_peer (slot already free)",
-			zap.Uint16("bd_id", bdID), zap.Uint16("index", rIdx), zap.Error(derr))
+	if st.refs--; st.refs > 0 {
+		return
 	}
+	if !a.removeEVPNPeer(peers, pk, st) {
+		st.refs = 0
+		a.evpn.writeFailed = true
+	}
+}
+
+// removeEVPNPeer removes pk's bd_peer and its record, and reports whether it is
+// gone. While it is still in the map the record stays (see evpnPeerState.refs):
+// without it the slot would leak and nothing would stop a flood peer from
+// replicating. An already-free slot is the opposite: the record must go, or it
+// would collide with the next peer the index is handed to.
+func (a *Applier) removeEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPeerKey, st *evpnPeerState) bool {
+	existed, err := a.fdbBd.DeleteBdPeerOwned(pk.bdID, st.index, bpf.OwnerBGPEVPN(a.localASN))
+	if err != nil {
+		a.logger.Error("delete EVPN bd_peer",
+			zap.Uint16("bd_id", pk.bdID), zap.Uint16("index", st.index), zap.Bool("still_installed", existed), zap.Error(err))
+		if existed {
+			return false
+		}
+	}
+	delete(peers, pk)
+	return true
 }
 
 // indexMACByES records that one PE taught this MAC on a multi-homed segment,
@@ -562,7 +582,7 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 		if idx, resolvable := a.fdbTargetIndex(sst); resolvable {
 			if err := a.writeEVPNFdb(sfk, sst, idx); err != nil {
 				// The FDB entry still points at the withdrawn contribution's
-				// target. Keep every ledger so a later retry can hand off.
+				// target. Keep every ledger so the tracked pass can hand off.
 				a.logger.Error("hand EVPN MAC to surviving PE",
 					zap.String("mac", st.mac.String()), zap.Error(err))
 				return false
@@ -575,40 +595,24 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 				zap.String("mac", st.mac.String()), zap.String("rd", sfk.rd))
 		}
 	} else if err := a.fdbBd.DeleteFdbOwned(st.bdID, st.mac, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
-		// The FDB entry is still in the map. Keep the reverse index so a
-		// later retry can find and remove it; dropping it here would orphan
+		// The FDB entry is still in the map. Keep the reverse index so the
+		// tracked pass can find and remove it; dropping it here would orphan
 		// the map entry and the peer reference it holds.
 		a.logger.Error("withdraw EVPN MAC",
 			zap.String("mac", st.mac.String()), zap.Error(err))
 		return false
+	} else {
+		delete(a.evpn.fdbFrom, mk)
 	}
 	delete(a.evpn.fdb, fk)
 	if contribs := a.evpn.macContribs[mk]; contribs != nil {
 		delete(contribs, fk)
 		if len(contribs) == 0 {
 			delete(a.evpn.macContribs, mk)
-			delete(a.evpn.fdbFrom, mk)
 		}
 	}
 	a.unindexMACByES(fk, st)
-	if idx, gone := a.evpn.releaseIndex(st.peer); gone {
-		if existed, err := a.fdbBd.DeleteBdPeerOwned(st.bdID, idx, bpf.OwnerBGPEVPN(a.localASN)); err != nil && existed {
-			// The bd_peer is still in the map but releaseIndex already
-			// dropped it from the ledger. Re-pin the index (refs 0) so a
-			// re-learn of this PE reuses the surviving entry instead of
-			// allocating a duplicate and leaking the slot -- note the
-			// recovery is event-driven (nothing retries on its own; the
-			// next route for this PE does). An already-free slot is the
-			// opposite situation: re-pinning it would collide with the
-			// next peer FindFreeBdPeerIndex hands the index to.
-			a.evpn.peers[st.peer] = &evpnPeerState{index: idx, refs: 0}
-			a.logger.Error("delete EVPN bd_peer",
-				zap.Uint16("bd_id", st.bdID), zap.Uint16("index", idx), zap.Error(err))
-		} else if err != nil {
-			a.logger.Error("delete EVPN bd_peer (slot already free)",
-				zap.Uint16("bd_id", st.bdID), zap.Uint16("index", idx), zap.Error(err))
-		}
-	}
+	a.releaseEVPNPeer(a.evpn.peers, st.peer)
 	return true
 }
 
@@ -616,45 +620,38 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 // bd_peer toward the advertising PE's End.DT2M SID. The data-plane flood loop
 // (tc_dispatch_bum_clones) replicates BUM frames to every bd_peer in the
 // bridge domain, so adding the End.DT2M entry here is all the control plane
-// has to do. RT3s with one SID share the flood bd_peer (evpnTable.floods). It
-// reports whether r stands behind its flood peer.
-func (a *Applier) installEVPNMcast(mk evpnMcastKey, r *bgp.EVPNRoute, bdID uint16) bool {
-	// Re-advertise: if nothing changed, leave the installed bd_peer untouched.
-	// If the BD or SID moved, tear the old flood peer down before rebuilding
-	// -- and only rebuild if the teardown actually freed the slot, or the
-	// old peer would keep replicating with nothing tracking it.
+// has to do. RT3s with one SID share the flood bd_peer (evpnTable.floods).
+func (a *Applier) installEVPNMcast(mk evpnMcastKey, r *bgp.EVPNRoute, bdID uint16) esOutcome {
+	// If nothing changed, leave the installed bd_peer untouched.
 	pk := evpnPeerKey{bdID: bdID, sid: r.SRv6SID}
 	if prev, ok := a.evpn.mcast[mk]; ok {
 		if prev == pk {
-			return true
+			return esDone
 		}
-		if !a.withdrawEVPNMcast(mk, prev) {
-			a.evpnUnwritten()
-			return false
-		}
+		a.withdrawEVPNMcast(mk, prev)
 	}
-
-	if !a.acquireEVPNFloodPeer(pk, r) {
-		return false
+	if out := a.acquireEVPNFloodPeer(pk, r); out != esDone {
+		return out
 	}
 	a.evpn.mcast[mk] = pk
 	a.logger.Info("EVPN inclusive multicast (BUM) peer installed",
 		zap.String("rd", r.RD), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
-	return true
+	return esDone
 }
 
 // acquireEVPNFloodPeer takes a reference to pk's flood bd_peer, installing it
-// for the first RT3 that names it, and reports whether r stands behind it now.
-func (a *Applier) acquireEVPNFloodPeer(pk evpnPeerKey, r *bgp.EVPNRoute) bool {
-	if st, installed := a.evpn.floods[pk]; installed {
+// for the first RT3 that names it.
+func (a *Applier) acquireEVPNFloodPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
+	st, tracked := a.evpn.floods[pk]
+	if tracked && st.refs > 0 {
 		st.refs++
-		return true
+		return esDone
 	}
 	entry, err := a.buildL2HeadendEntry(r.SRv6SID, pk.bdID, false)
 	if err != nil {
 		a.logger.Error("build EVPN RT3 headend entry",
 			zap.String("rd", r.RD), zap.Error(err))
-		return false
+		return esWaiting
 	}
 	// The RT3 BUM peer does NOT write bd_peer_reverse_map (writeReverse=false):
 	// that index-less map identifies the remote PE for the End.DT2 RX path
@@ -664,44 +661,30 @@ func (a *Applier) acquireEVPNFloodPeer(pk evpnPeerKey, r *bgp.EVPNRoute) bool {
 	// same reason as RT2; the flood slots are shared with the operator's
 	// peers.
 	var noRemoteSrc [bpf.IPv6AddrLen]byte
-	idx, err := a.fdbBd.CreateBdPeerAtFreeIndexOwned(pk.bdID, entry, r.ESI, noRemoteSrc, false, bpf.OwnerBGPEVPN(a.localASN))
+	owner := bpf.OwnerBGPEVPN(a.localASN)
+	if tracked {
+		// Its removal failed; write it anew at the index it holds.
+		if err := a.fdbBd.CreateBdPeerOwned(pk.bdID, st.index, entry, r.ESI, noRemoteSrc, false, owner); err != nil {
+			a.evpnUnwritten()
+			a.logger.Error("install EVPN BUM bd_peer",
+				zap.Uint16("bd_id", pk.bdID), zap.Uint16("index", st.index), zap.Error(err))
+			return esFailed
+		}
+		st.refs, st.src, st.esi = 1, entry.SrcAddr, r.ESI
+		return esDone
+	}
+	idx, err := a.fdbBd.CreateBdPeerAtFreeIndexOwned(pk.bdID, entry, r.ESI, noRemoteSrc, false, owner)
 	if err != nil {
-		a.evpnPeerNotWritten(pk.bdID, r, err)
-		return false
+		return a.evpnPeerNotWritten(pk.bdID, r, err)
 	}
 	a.evpn.floods[pk] = &evpnPeerState{index: idx, refs: 1, src: entry.SrcAddr, esi: r.ESI}
-	return true
+	return esDone
 }
 
-// withdrawEVPNMcast drops mk's reference to its BUM flood bd_peer, removes
-// the bd_peer with the last one, and reports whether the ledger entry is gone.
-// On a delete failure with the entry still installed the ledger is kept
-// (false) so a retry can still remove it -- the retry is event-driven (a replacing RT3 or withdraw for
-// the same NLRI; nothing fires on its own, so a permanently departed PE
-// can leave the flood peer until then), and a replacing caller MUST abort
-// on false: overwriting the kept ledger would leave the old forward peer
-// replicating BUM traffic with nothing tracking it. An already-free slot
-// must NOT keep the ledger: that would wedge it forever (every retry
-// keeps failing the same way) until the slot is reused, when the retry
-// would delete an unrelated peer.
-func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, pk evpnPeerKey) bool {
-	flood := a.evpn.floods[pk]
-	if flood.refs > 1 {
-		flood.refs--
-		delete(a.evpn.mcast, mk)
-		return true
-	}
-	if existed, err := a.fdbBd.DeleteBdPeerOwned(pk.bdID, flood.index, bpf.OwnerBGPEVPN(a.localASN)); err != nil && existed {
-		a.logger.Error("delete EVPN BUM bd_peer",
-			zap.Uint16("bd_id", pk.bdID), zap.Uint16("index", flood.index), zap.Error(err))
-		return false
-	} else if err != nil {
-		a.logger.Error("delete EVPN BUM bd_peer (slot already free)",
-			zap.Uint16("bd_id", pk.bdID), zap.Uint16("index", flood.index), zap.Error(err))
-	}
-	delete(a.evpn.floods, pk)
+// withdrawEVPNMcast drops mk's reference to its BUM flood bd_peer.
+func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, pk evpnPeerKey) {
 	delete(a.evpn.mcast, mk)
-	return true
+	a.releaseEVPNPeer(a.evpn.floods, pk)
 }
 
 // ReelectDF re-runs DF election for an ESI from the membership already learned
@@ -804,13 +787,13 @@ func buildL2HeadendEntryFrom(src [bpf.IPv6AddrLen]byte, sid string, bdID uint16,
 	return e, nil
 }
 
-// evpnUnwritten records that a received EVPN route could not be written. Its
-// path is recorded but no ledger entry is, and the tracked pass does not look
-// at paths, so only another event for the same NLRI can write it.
-// Inside a replay (Applier.ReplayAndReconcile) it is counted for that replay
-// to report; on the live path there is nothing to retry from. Only failures
-// another delivery of the same route can fix are recorded: an install, or
-// the teardown a replacing route has to do first. Caller holds evpnMu.
+// evpnUnwritten records that a received EVPN route could not be written. Inside
+// a replay (Applier.ReplayAndReconcile) it is counted for that replay to
+// report. On the live path a first install that fails is not retried: only
+// another event for the same NLRI writes it (syncEVPNRoute has the cases the
+// tracked pass retries). Only failures another delivery of the same route can
+// fix are recorded: an install, or the teardown a replacing route has to do
+// first. Caller holds evpnMu.
 func (a *Applier) evpnUnwritten() {
 	if a.evpn.replayUnwritten != nil {
 		*a.evpn.replayUnwritten++
@@ -823,15 +806,36 @@ func (a *Applier) evpnUnwritten() {
 // is freed, and the daemon replays the EVPN routes then (see
 // bpf.MapOperations.SetBdPeerFreedHook), so it is not counted as unwritten.
 // Any other failure is. Caller holds evpnMu.
-func (a *Applier) evpnPeerNotWritten(bdID uint16, r *bgp.EVPNRoute, err error) {
+func (a *Applier) evpnPeerNotWritten(bdID uint16, r *bgp.EVPNRoute, err error) esOutcome {
 	if errors.Is(err, bpf.ErrBdPeerRangeFull) {
 		a.logger.Warn("EVPN route not installed: the bridge domain has no free peer index; it is installed when one is freed",
 			zap.Uint16("bd_id", bdID), zap.String("rd", r.RD), zap.String("next_hop", r.NextHop), zap.Error(err))
-		return
+		return esWaiting
 	}
 	a.evpnUnwritten()
 	a.logger.Error("install EVPN bd_peer",
 		zap.Uint16("bd_id", bdID), zap.String("rd", r.RD), zap.String("sid", r.SRv6SID), zap.Error(err))
+	return esFailed
+}
+
+// retryEVPNRoutes retries the removals of bd_peers that failed and syncs the
+// routes in routePending again. It returns how many are still failing. Caller
+// holds evpnMu.
+func (a *Applier) retryEVPNRoutes() int {
+	failed := 0
+	for _, k := range slices.Collect(maps.Keys(a.evpn.routePending)) {
+		if a.syncEVPNRoute(k, false) == esFailed {
+			failed++
+		}
+	}
+	for _, peers := range []map[evpnPeerKey]*evpnPeerState{a.evpn.peers, a.evpn.floods} {
+		for pk, st := range peers {
+			if st.refs == 0 && !a.removeEVPNPeer(peers, pk, st) {
+				failed++
+			}
+		}
+	}
+	return failed
 }
 
 // reconcileEVPNSource rewrites the EVPN entries written with an
@@ -882,7 +886,7 @@ func (a *Applier) rewriteEVPNPeers(src [bpf.IPv6AddrLen]byte) int {
 	failed := 0
 	collect := func(peers map[evpnPeerKey]*evpnPeerState, floodExclude bool) {
 		for pk, st := range peers {
-			// refs 0 is a slot kept after a failed delete, not a live peer.
+			// refs 0 is a peer to be removed, not a live one.
 			if st.refs == 0 || st.src == src {
 				continue
 			}

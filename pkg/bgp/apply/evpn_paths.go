@@ -251,9 +251,25 @@ func (a *Applier) preferredEVPNPath(k evpnRouteKey) (*bgp.EVPNRoute, uint16) {
 // has none. announced says that an advertisement led here: a MAC it changes
 // moves to it, as the latest word on where the host is. A path that only takes
 // over from another one of its NLRI moves no MAC that was installed from a
-// different NLRI since. It reports whether the state is as it should be.
-// Caller holds evpnMu.
-func (a *Applier) syncEVPNRoute(k evpnRouteKey, announced bool) bool {
+// different NLRI since.
+//
+// When the removal of what is installed fails, or the install of a path that
+// takes over, nothing more will come from BGP: the route goes to routePending
+// for the tracked pass. Caller holds evpnMu.
+func (a *Applier) syncEVPNRoute(k evpnRouteKey, announced bool) esOutcome {
+	out := a.writeEVPNRoute(k, announced)
+	if out != esFailed {
+		delete(a.evpn.routePending, k)
+		return out
+	}
+	if _, held := a.evpn.fdb[k.fdb()]; !announced || held && k.typ == bgp.EVPNRouteTypeMACIP {
+		a.evpn.routePending[k] = struct{}{}
+		a.evpn.writeFailed = true
+	}
+	return out
+}
+
+func (a *Applier) writeEVPNRoute(k evpnRouteKey, announced bool) esOutcome {
 	r, bdID := a.preferredEVPNPath(k)
 	if r == nil {
 		return a.removeEVPNRoute(k)
@@ -265,26 +281,36 @@ func (a *Applier) syncEVPNRoute(k evpnRouteKey, announced bool) bool {
 		return a.installEVPNMcast(k.mcast(), r, bdID)
 	default:
 		a.installEVPNPerEVIAD(k.eviAD(), r, bdID)
-		return true
+		return esDone
 	}
 }
 
-// removeEVPNRoute removes what the ledgers hold for k, and reports whether
-// nothing is left. A withdrawal may carry no attributes (MP_UNREACH has the
-// NLRI only), so everything comes from the ledgers; an NLRI they do not hold is
-// a no-op.
-func (a *Applier) removeEVPNRoute(k evpnRouteKey) bool {
+// removeEVPNRoute removes what the ledgers hold for k. A withdrawal may carry
+// no attributes (MP_UNREACH has the NLRI only), so everything comes from the
+// ledgers; an NLRI they do not hold is a no-op.
+func (a *Applier) removeEVPNRoute(k evpnRouteKey) esOutcome {
 	switch k.typ {
 	case bgp.EVPNRouteTypeMACIP:
-		st, ok := a.evpn.fdb[k.fdb()]
-		return !ok || a.withdrawEVPNMac(k.fdb(), st)
+		if st, ok := a.evpn.fdb[k.fdb()]; ok && !a.withdrawEVPNMac(k.fdb(), st) {
+			return esFailed
+		}
 	case bgp.EVPNRouteTypeInclusiveMulticast:
-		pk, ok := a.evpn.mcast[k.mcast()]
-		return !ok || a.withdrawEVPNMcast(k.mcast(), pk)
+		if pk, ok := a.evpn.mcast[k.mcast()]; ok {
+			a.withdrawEVPNMcast(k.mcast(), pk)
+		}
 	default:
 		a.withdrawEVPNPerEVIAD(k.eviAD())
-		return true
 	}
+	return esDone
+}
+
+// backed reports whether contribution fk is in the ledger and is what its
+// route asks for. One in routePending is there only because it could not be
+// removed or replaced, and must not keep a MAC for other routes.
+func (t *evpnTable) backed(fk evpnFdbKey) bool {
+	_, held := t.fdb[fk]
+	_, pending := t.routePending[fk.route()]
+	return held && !pending
 }
 
 // syncEVPNPerES brings a segment in line after src's path for the per-ES

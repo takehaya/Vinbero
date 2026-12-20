@@ -3,6 +3,7 @@ package apply
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -74,19 +75,25 @@ func TestApplier_EVPNRT3DeleteMissingKeyDropsLedger(t *testing.T) {
 	}
 }
 
-func TestApplier_EVPNRT3DeleteErrorKeepsLedgerForRetry(t *testing.T) {
+// A failed removal can have taken the forward entry and left its owner record
+// (DeleteBdPeerOwned reports existed=true then). An RT3 that names the SID
+// again must write the peer anew, not count on what is left of it.
+func TestApplier_EVPNRT3RewritesPeerAfterFailedDelete(t *testing.T) {
 	a, fh := evpnApplier(t)
-	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt3("fd00:2:2:24::")})
+	first, second := rt3From("65000:1", "fd00::2", "fd00:2:2:24::"), rt3From("65000:2", "fd00::2", "fd00:2:2:24::")
+	a.Apply(first)
 
-	fh.bdPeerDelErr = errors.New("map is wedged")
-	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt3("fd00:2:2:24::")})
-	if len(a.evpn.mcast) != 1 {
-		t.Fatalf("mcast ledger dropped despite a failed delete: %v", a.evpn.mcast)
-	}
+	fh.bdPeerDelErr = errors.New("owner record not removed")
+	a.Apply(withdrawn(first))
 	fh.bdPeerDelErr = nil
-	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt3("fd00:2:2:24::")})
-	if len(a.evpn.mcast) != 0 || len(fh.bdPeers) != 0 {
-		t.Errorf("retry did not finish the withdraw: ledger=%v peers=%v", a.evpn.mcast, fh.bdPeers)
+	clear(fh.bdPeers) // the forward entry went before the failure
+	a.Apply(second)
+	if got := floodSIDs(fh); len(got) != 1 {
+		t.Fatalf("flood peers = %v, want the second RT3's written again", got)
+	}
+	a.Apply(withdrawn(second))
+	if len(a.evpn.floods) != 0 || len(fh.bdPeers) != 0 {
+		t.Errorf("after the last withdrawal: records=%v peers=%v, want none", a.evpn.floods, fh.bdPeers)
 	}
 }
 
@@ -112,37 +119,128 @@ func TestApplier_EVPNRT2FdbRollbackDeleteErrorRepinsIndex(t *testing.T) {
 	}
 }
 
-// An RT3 SID move whose teardown fails must abort the replacement: the
-// old forward peer is still installed, and overwriting the kept ledger
-// would leave it replicating BUM traffic with nothing tracking it.
-func TestApplier_EVPNRT3SIDMoveAbortsOnDeleteError(t *testing.T) {
+// An RT3 SID move whose teardown fails installs the new peer and keeps the
+// record of the old one, which is still replicating, for the tracked pass.
+func TestApplier_EVPNRT3SIDMoveRetriesOldPeer(t *testing.T) {
 	a, fh := evpnApplier(t)
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt3("fd00:2:2:24::")})
 
 	fh.bdPeerDelErr = errors.New("map is wedged")
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt3("fd00:2:2:25::")})
-	if len(a.evpn.mcast) != 1 {
-		t.Fatalf("mcast ledger entries = %d, want 1 (old entry kept)", len(a.evpn.mcast))
-	}
-	for _, st := range a.evpn.mcast {
-		if st.sid != "fd00:2:2:24::" {
-			t.Errorf("ledger sid = %s, want the OLD sid kept for retry", st.sid)
-		}
-	}
-	if len(fh.bdPeers) != 1 {
-		t.Errorf("bd_peer count = %d, want 1 (no second peer installed)", len(fh.bdPeers))
+	if got, want := floodSIDs(fh), []string{"fd00:2:2:24::", "fd00:2:2:25::"}; !slices.Equal(got, want) {
+		t.Fatalf("flood peers = %v, want the new one and the one that could not be removed", got)
 	}
 
-	// The retry (the same replacing RT3 after the map recovers) finishes
-	// the move.
 	fh.bdPeerDelErr = nil
-	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt3("fd00:2:2:25::")})
-	if len(a.evpn.mcast) != 1 || len(fh.bdPeers) != 1 {
-		t.Fatalf("after retry: ledger=%d peers=%d, want 1/1", len(a.evpn.mcast), len(fh.bdPeers))
+	reconcileTracked(t, a)
+	if got, want := floodSIDs(fh), []string{"fd00:2:2:25::"}; !slices.Equal(got, want) {
+		t.Errorf("flood peers after the retry = %v, want %v", got, want)
 	}
-	for _, st := range a.evpn.mcast {
-		if st.sid != "fd00:2:2:25::" {
-			t.Errorf("ledger sid after retry = %s, want the new sid", st.sid)
-		}
+}
+
+// The MAC-only RT2 is withdrawn and its FDB entry cannot be removed. It must
+// not back the MAC for the MAC+IP route that comes and goes after it, and the
+// tracked pass removes what is left of it.
+func TestApplier_EVPNRT2FailedWithdrawDoesNotBackTheMac(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := evpnApplier(t)
+	macOnly := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2IP("65000:100", mac, "", "fd00:2:2:d2::", "fd00::2")}
+	macIP := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2IP("65000:100", mac, "10.0.0.5", "fd00:2:2:d2::", "fd00::2")}
+	requests := 0
+	a.SetTrackedRetry(func() { requests++ })
+	a.Apply(macOnly)
+	fh.fdbDelErr = errors.New("busy")
+	a.Apply(withdrawn(macOnly))
+	fh.fdbDelErr = nil
+	if requests != 1 {
+		t.Errorf("retry requests after a failed withdrawal = %d, want 1", requests)
+	}
+	a.Apply(macIP)
+	a.Apply(withdrawn(macIP))
+	if fh.HasFdb(100, mac) {
+		t.Error("a withdrawn route kept the MAC")
+	}
+	reconcileTracked(t, a)
+	if len(a.evpn.fdb) != 0 || len(fh.bdPeers) != 0 {
+		t.Errorf("after the tracked pass: ledger=%v peers=%v, want none", a.evpn.fdb, fh.bdPeers)
+	}
+}
+
+// A MAC moves from PE2 to PE3 and the removal of the old entry fails. The
+// ledger keeps what is installed, the tracked pass finishes the move, and
+// PE2 leaving the segment later does not take the MAC away.
+func TestApplier_EVPNRT2MoveResumesAfterFailedDelete(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	pe2, pe3 := segPE{2}, segPE{3}
+	a, fh := evpnApplier(t)
+	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
+	a.Apply(evpnFrom(evpnPeerA, pe2.host("65000:100", mac)))
+	fh.fdbDelErr = errors.New("busy")
+	a.Apply(evpnFrom(evpnPeerA, pe3.host("65000:100", mac)))
+	fh.fdbDelErr = nil
+	if got := macSID(t, fh, mac).String(); got != pe2.sid() {
+		t.Fatalf("MAC forwards to %s, want the entry that could not be removed", got)
+	}
+	reconcileTracked(t, a)
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.perES()))
+	if got := macSID(t, fh, mac).String(); got != pe3.sid() {
+		t.Fatalf("MAC forwards to %s after the retry, want PE3", got)
+	}
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe3.host("65000:100", mac)))
+	if len(fh.fdb) != 0 || len(fh.bdPeers) != 0 {
+		t.Errorf("after the withdrawal: fdb=%v peers=%v, want none", fh.fdb, fh.bdPeers)
+	}
+}
+
+// The replacement of a route fails, so it stops backing the MAC, and the MAC
+// goes with the other route that did. Then the replacement is withdrawn: the
+// first route is the one in the ledger, but its FDB entry has to come back.
+func TestApplier_EVPNRT2EntryReturnsWithTheOldPath(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := evpnApplier(t)
+	other := rt2IP("65000:2", mac, "", "fd00:3:3:d2::", "fd00::3")
+	kept := rt2IP("65000:1", mac, "", "fd00:2:2:d2::", "fd00::2")
+	better := rt2IP("65000:1", mac, "", "fd00:2:2:d3::", "fd00::2")
+	a.Apply(evpnFrom(evpnPeerB, other))
+	a.Apply(evpnFrom(evpnPeerB, kept))
+	fh.fdbErr = errors.New("busy")
+	a.Apply(evpnFrom(evpnPeerA, better))
+	fh.fdbErr = nil
+	a.Apply(evpnWithdrawFrom(evpnPeerB, other))
+	a.Apply(evpnWithdrawFrom(evpnPeerA, better))
+	if got := macSID(t, fh, mac).String(); got != "fd00:2:2:d2::" {
+		t.Errorf("MAC forwards to %s, want the route that is still announced", got)
+	}
+}
+
+// The path in use is withdrawn and the one that takes over cannot be written.
+// BGP sends nothing more, so the tracked pass installs it.
+func TestApplier_EVPNFailedTakeoverIsRetried(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	for name, build := range map[string]func(sid, pe string) *bgp.EVPNRoute{
+		"RT2": func(sid, pe string) *bgp.EVPNRoute { return rt2IP("65000:100", mac, "", sid, pe) },
+		"RT3": func(sid, pe string) *bgp.EVPNRoute {
+			r := rt3From("65000:100", "fd00::2", sid).EVPN
+			r.NextHop = pe
+			return r
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, fh := evpnApplier(t)
+			requests := 0
+			a.SetTrackedRetry(func() { requests++ })
+			inUse := build("fd00:2:2:1::", "fd00::2")
+			a.Apply(evpnFrom(evpnPeerA, inUse))
+			a.Apply(evpnFrom(evpnPeerB, build("fd00:3:3:1::", "fd00::3")))
+			fh.FailBdPeerWrites(1)
+			a.Apply(evpnWithdrawFrom(evpnPeerA, inUse))
+			if len(fh.bdPeers) != 0 || requests != 1 {
+				t.Fatalf("after the failed takeover: peers=%v retry requests=%d, want none and 1", fh.bdPeers, requests)
+			}
+			reconcileTracked(t, a)
+			if len(fh.bdPeers) != 1 {
+				t.Errorf("peers after the tracked pass = %v, want the other path's", fh.bdPeers)
+			}
+		})
 	}
 }

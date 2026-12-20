@@ -10,7 +10,7 @@ import (
 // that ReconcileTracked could not make. The state is kept, so another
 // ReconcileTracked pass retries them; no loc-rib replay is needed.
 type TrackedWriteError struct {
-	VPN, MUP, EVPN int // VPN prefixes, MUP sessions, EVPN peers and segments
+	VPN, MUP, EVPN int // VPN prefixes, MUP sessions, EVPN routes, peers and segments
 	Unicast        int // unicast prefixes whose kernel route is pending (removal or install)
 }
 

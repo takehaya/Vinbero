@@ -3,6 +3,7 @@ package apply
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -488,12 +489,13 @@ func (a *Applier) reconcileESDestsForESI(esi [bpf.ESILen]byte) {
 	}
 }
 
-// esOutcome is how one segment reconcile ended.
+// esOutcome is how the reconcile of one segment, or the sync of one route,
+// ended.
 type esOutcome int
 
 const (
 	esDone    esOutcome = iota // in line with the member set, or not to be aliased
-	esWaiting                  // cannot be formed until the source locator is registered
+	esWaiting                  // waits for the source locator or a free peer index, whose arrival leads back here
 	esFailed                   // a write or teardown failed
 )
 
@@ -589,17 +591,31 @@ func (a *Applier) reconcileESKeyOnce(dk esDestKey) esOutcome {
 		d.active = true
 		// A MAC whose repoint failed still forwards through its per-PE
 		// peer, so nothing is broken -- but remember the debt and clear
-		// the fingerprint, so the next event for this key re-runs the
-		// repoint instead of early-returning on an unchanged member set.
+		// the fingerprint, so the tracked pass re-runs the repoint instead
+		// of early-returning on an unchanged member set.
 		d.needRepoint = !a.pointSegmentMacs(dk)
 		if d.needRepoint {
 			d.installed = nil
+			return esFailed
 		}
+		a.adoptDepartedMacs(dk.esi)
 	}
 	a.logger.Info("EVPN segment aliased",
 		zap.Uint16("bd_id", dk.bdID), zap.Uint32("group_id", d.groupID),
 		zap.Int("members", len(members)))
 	return esDone
+}
+
+// adoptDepartedMacs installs, over the group that just formed, the MACs of the
+// segment whose own PE withdrew its attachment and whose RT2s are still there.
+// They are the MACs the group would have kept, had it formed before the mass
+// withdraw.
+func (a *Applier) adoptDepartedMacs(esi [bpf.ESILen]byte) {
+	for _, m := range slices.Collect(maps.Keys(a.evpn.esWithdrawn)) {
+		if m.esi == esi {
+			a.syncRT2sOver(m)
+		}
+	}
 }
 
 // resolveESEncapSource picks one encap source for the whole ES write, falling
@@ -811,7 +827,7 @@ func (a *Applier) pointSegmentMacs(dk esDestKey) bool {
 func (a *Applier) sweepSegmentMacs(dk esDestKey) bool {
 	ok := true
 	for _, fk := range a.segmentMacs(dk) {
-		if a.syncEVPNRoute(fk.route(), false) {
+		if a.syncEVPNRoute(fk.route(), false) != esFailed {
 			continue
 		}
 		if _, held := a.evpn.fdb[fk]; held {
@@ -868,7 +884,7 @@ func (a *Applier) pickContrib(mk macDPKey, skip func(evpnFdbKey, evpnFdbState) b
 	)
 	for fk := range a.evpn.macContribs[mk] {
 		st, ok := a.evpn.fdb[fk]
-		if !ok || skip(fk, st) {
+		if !ok || !a.evpn.backed(fk) || skip(fk, st) {
 			continue
 		}
 		if !found || cmp.Or(cmp.Compare(fk.rd, best.rd), cmp.Compare(fk.etag, best.etag), cmp.Compare(fk.ip, best.ip)) < 0 {
@@ -890,14 +906,10 @@ func (a *Applier) survivingContrib(mk macDPKey, fk evpnFdbKey, st evpnFdbState) 
 }
 
 // fdbFromOther reports whether the FDB entry of mk was last written from a
-// contribution that is still in the ledger and is not fk.
+// contribution other than fk that still backs it.
 func (a *Applier) fdbFromOther(mk macDPKey, fk evpnFdbKey) bool {
 	from, written := a.evpn.fdbFrom[mk]
-	if !written || from == fk {
-		return false
-	}
-	_, held := a.evpn.fdb[from]
-	return held
+	return written && from != fk && a.evpn.backed(from)
 }
 
 // fdbTargetIndex resolves where a contribution's FDB entry should point: the

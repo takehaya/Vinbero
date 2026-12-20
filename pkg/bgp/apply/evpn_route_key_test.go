@@ -1,7 +1,6 @@
 package apply
 
 import (
-	"errors"
 	"net/netip"
 	"slices"
 	"testing"
@@ -131,8 +130,7 @@ func TestEVPNRT3sOfTwoPEsUnderOneRD(t *testing.T) {
 }
 
 // RT3s that name one SID share one flood peer, or that PE would receive each
-// BUM frame once per route. The peer goes with the last of them, and one
-// whose removal failed is removed by the next withdrawal.
+// BUM frame once per route. The peer goes with the last of them.
 func TestEVPNRT3sWithOneSIDShareTheFloodPeer(t *testing.T) {
 	a, fh := evpnApplier(t)
 	first, second := rt3From("65000:100", "fd00::2", "fd00:2:2:24::"), rt3From("65000:100", "fd00::22", "fd00:2:2:24::")
@@ -145,9 +143,6 @@ func TestEVPNRT3sWithOneSIDShareTheFloodPeer(t *testing.T) {
 	if got := floodSIDs(fh); len(got) != 1 {
 		t.Fatalf("flood peers = %v, want the one the second RT3 still names", got)
 	}
-	fh.bdPeerDelErr = errors.New("busy")
-	a.Apply(withdrawn(second))
-	fh.bdPeerDelErr = nil
 	a.Apply(withdrawn(second))
 	if len(fh.bdPeers) != 0 || len(a.evpn.floods) != 0 {
 		t.Errorf("after the last withdrawal: peers=%v floods=%v, want none", fh.bdPeers, a.evpn.floods)

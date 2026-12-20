@@ -10,9 +10,7 @@ import (
 // decodeEVPNRoute builds Vinbero's EVPNRoute view of a received EVPN NLRI
 // (AFI 25 / SAFI 70). RT1 (Ethernet A-D), RT2 (MAC/IP), RT3 (Inclusive
 // Multicast) and RT4 (Ethernet Segment) are decoded; RT5 (IP Prefix) is not,
-// and returns nil, which the Applier treats as a no-op. Decoding a type is
-// not the same as acting on it: RT1 currently reaches the Applier and falls
-// through, since aliasing and mass withdraw are not implemented yet.
+// and returns nil, which the Applier treats as a no-op.
 func decodeEVPNRoute(p *apiutil.Path) *bgp.EVPNRoute {
 	nlri, ok := p.Nlri.(*gobgppkt.EVPNNLRI)
 	if !ok {
@@ -159,8 +157,8 @@ func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) 
 // decodeEVPNMulticast decodes an RT3 Inclusive Multicast Ethernet Tag route
 // (RFC 7432 §7.3). The End.DT2M flood SID rides in the Prefix-SID L2 Service
 // TLV (RFC 9252 §6.3); any transposition offset is carried in the PMSI Tunnel
-// label rather than an NLRI label. RD / Ethernet Tag identify the flood peer;
-// the originating router IP arrives as the next hop.
+// label rather than an NLRI label. RD, Ethernet Tag and originating router IP
+// (IPAddr) identify the route.
 func decodeEVPNMulticast(p *apiutil.Path, rt *gobgppkt.EVPNMulticastEthernetTagRoute) *bgp.EVPNRoute {
 	r := &bgp.EVPNRoute{
 		Type:        bgp.EVPNRouteTypeInclusiveMulticast,

@@ -407,22 +407,28 @@ func TestApplier_EVPNRT3InvalidSIDOrNoBindingSkipped(t *testing.T) {
 	}
 }
 
-// A DeleteBdPeer failure on RT3 withdraw must keep the reverse index so a retry
-// can still remove the flood peer (mirrors the RT2 withdraw error path).
-func TestApplier_EVPNRT3WithdrawDeleteErrorKeepsLedger(t *testing.T) {
+// A DeleteBdPeer failure on RT3 withdraw must keep the peer's record and ask
+// for a retry: BGP sends nothing more, and the peer would replicate BUM frames
+// to a PE that left for good.
+func TestApplier_EVPNRT3WithdrawDeleteErrorIsRetried(t *testing.T) {
 	a, fh := evpnApplier(t)
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt3("fd00:2:2:24::")})
+	requests := 0
+	a.SetTrackedRetry(func() { requests++ })
 
 	fh.bdPeerDelErr = errors.New("boom")
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt3("fd00:2:2:24::")})
-	if len(a.evpn.mcast) != 1 || len(fh.bdPeers) != 1 {
-		t.Fatalf("failed DeleteBdPeer must keep ledger and peer; mcast=%d peers=%v", len(a.evpn.mcast), fh.bdPeers)
+	if len(a.evpn.floods) != 1 || len(fh.bdPeers) != 1 || requests != 1 {
+		t.Fatalf("after a failed DeleteBdPeer: records=%d peers=%v retry requests=%d, want 1 each", len(a.evpn.floods), fh.bdPeers, requests)
+	}
+	if err := a.ReconcileTracked(); err == nil {
+		t.Error("the tracked pass reported success with the peer still installed")
 	}
 
 	fh.bdPeerDelErr = nil
-	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt3("fd00:2:2:24::")})
-	if len(a.evpn.mcast) != 0 || len(fh.bdPeers) != 0 {
-		t.Errorf("retry withdraw must clear all state; mcast=%d peers=%v", len(a.evpn.mcast), fh.bdPeers)
+	reconcileTracked(t, a)
+	if len(a.evpn.floods) != 0 || len(fh.bdPeers) != 0 {
+		t.Errorf("the retry must clear all state; records=%d peers=%v", len(a.evpn.floods), fh.bdPeers)
 	}
 }
 

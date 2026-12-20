@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"testing"
@@ -451,6 +452,29 @@ func TestEVPNReplayDoesNotUndoMassWithdraw(t *testing.T) {
 	a.Apply(evpnWithdrawFrom(evpnPeerA, host.EVPN))
 	if len(fh.fdb) != 0 || len(a.evpn.rt2ByES) != 0 {
 		t.Errorf("left after the withdrawal: fdb=%v index=%v", fh.fdb, a.evpn.rt2ByES)
+	}
+}
+
+// The FDB write that moves a MAC onto a forming group fails. Nothing more
+// comes from BGP, so the tracked pass has to finish the move.
+func TestEVPNFailedRepointIsRetried(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	pe2 := segPE{2}
+	a, fh := evpnApplier(t)
+	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
+	a.Apply(evpnFrom(evpnPeerA, pe2.host(pe2.rd(), mac)))
+	reconcileTracked(t, a) // settles the source, which would visit the segment too
+	requests := 0
+	a.SetTrackedRetry(func() { requests++ })
+	fh.fdbErr = errors.New("busy")
+	a.Apply(evpnFrom(evpnPeerA, pe2.perEVI()))
+	fh.fdbErr = nil
+	if requests != 1 {
+		t.Errorf("retry requests after the failed repoint = %d, want 1", requests)
+	}
+	reconcileTracked(t, a)
+	if idx, _ := esPeerOf(t, fh); fh.fdb[fdbKey{100, mac}].PeerIndex != idx {
+		t.Errorf("the MAC points at index %d after the tracked pass, want the ES peer %d", fh.fdb[fdbKey{100, mac}].PeerIndex, idx)
 	}
 }
 
