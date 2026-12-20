@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -61,12 +62,28 @@ func TestJSONShapes(t *testing.T) {
 			}
 		})
 	}
+	for raw, want := range map[string]string{"": `"plugin_aux_raw": ""`, "ab": `"plugin_aux_raw": "YWI="`} {
+		out, err := captureStdout(t, func() error { return printJSON(&v1.SidFunction{PluginAuxRaw: []byte(raw)}) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantLines(t, out, want)
+	}
+	out, err := captureStdout(t, func() error { return printJSON(&v1.SidFunction{}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLines(t, out, `"plugin_aux_raw": ""`)
+	if strings.Contains(out, "null") {
+		t.Errorf("an empty message prints null:\n%s", out)
+	}
+
 	if err := printJSON("text"); err == nil {
 		t.Error("printJSON accepted a string")
 	}
 
 	families := &v1.VrfBgpBinding{Families: map[string]*v1.VrfBgpFamily{"evpn": {}}}
-	out, err := captureStdout(t, func() error { return printJSON(families) })
+	out, err = captureStdout(t, func() error { return printJSON(families) })
 	if err != nil {
 		t.Fatal(err)
 	}

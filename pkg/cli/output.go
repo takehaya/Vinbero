@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -120,11 +121,16 @@ func fieldJSON(fd protoreflect.FieldDescriptor, v protoreflect.Value) any {
 	}
 }
 
-// singularJSON converts one value. An EnumNumber encodes as a number, and
-// bytes as base64, the way encoding/json does it.
+// singularJSON converts one value. An EnumNumber encodes as a number. Bytes
+// are base64, as encoding/json prints them, except that it has null for the
+// nil slice an unset field holds.
 func singularJSON(v protoreflect.Value) any {
-	if m, ok := v.Interface().(protoreflect.Message); ok {
-		return messageJSON(m)
+	switch x := v.Interface().(type) {
+	case protoreflect.Message:
+		return messageJSON(x)
+	case []byte:
+		return base64.StdEncoding.EncodeToString(x)
+	default:
+		return x
 	}
-	return v.Interface()
 }
