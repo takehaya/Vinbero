@@ -369,7 +369,7 @@ func TestPrintCplanePluginInputs(t *testing.T) {
 			// No input policy: nothing to report.
 			{Name: "plain"},
 			{Name: "p1", Input: &v1.CplaneInputPolicy{}, InputReady: true, AppliedRevision: 3, DesiredRevision: 3},
-			{Name: "p2", Input: &v1.CplaneInputPolicy{}, InputFault: "unknown VRF", OutputFailure: "write failed", CleanupPending: true},
+			{Name: "p2", Input: &v1.CplaneInputPolicy{}, AppliedRevision: 3, DesiredRevision: 4, InputFault: "unknown VRF", OutputFailure: "write failed", CleanupPending: true},
 		})
 		return nil
 	})
@@ -377,7 +377,7 @@ func TestPrintCplanePluginInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "p1 input_ready=true revision=3/3 cleanup_pending=false\n" +
-		"p2 input_ready=false revision=0/0 cleanup_pending=true\n" +
+		"p2 input_ready=false revision=3/4 cleanup_pending=true\n" +
 		"  input: unknown VRF\n  output: write failed\n"
 	if out != want {
 		t.Errorf("inputs output:\n%q\nwant:\n%q", out, want)

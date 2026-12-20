@@ -246,7 +246,7 @@ func TestHeadendCommandsFailWhenTheServerDoes(t *testing.T) {
 }
 
 // Numeric flags whose value does not survive the narrowing to the request
-// field are refused before the command runs.
+// field are refused before the request is sent.
 func TestHeadendRejectsOutOfRangeFlags(t *testing.T) {
 	rpcs := []fakeRPC{
 		&rpc[v1.Headendv4CreateRequest, v1.Headendv4CreateResponse]{procedure: vinberov1connect.Headendv4ServiceHeadendv4CreateProcedure},

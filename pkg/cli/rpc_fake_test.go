@@ -165,8 +165,8 @@ func checkRejected(t *testing.T, r fakeRPC, cases []rejectCase) {
 
 // checkFails runs each command line and checks that it fails with the error
 // the server returned and prints nothing on stdout, where it would report
-// success. An error from anywhere else, such as a flag the command no longer
-// has, means the RPC was never reached and fails the check.
+// success. Any other error fails the check: it may come from before the RPC,
+// for example from a flag the command no longer has.
 func checkFails(t *testing.T, run runner, serverErr error, cmds [][]string) {
 	t.Helper()
 	for _, args := range cmds {

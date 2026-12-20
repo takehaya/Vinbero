@@ -120,7 +120,8 @@ func TestVrfBgpListTable(t *testing.T) {
 }
 
 // update is a patch: a flag the caller passed wins, an empty or zero value
-// included, and every flag the caller did not pass keeps the stored value. The
+// included (--rt has no empty form), and every flag the caller did not pass
+// keeps the stored value. The
 // RT inputs are one group, so touching any of them replaces the stored families
 // and legacy lists instead of merging with them.
 func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
