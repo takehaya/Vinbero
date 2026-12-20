@@ -1167,6 +1167,42 @@ func TestBumRefusedEntryFailsTheBuild(t *testing.T) {
 	}
 }
 
+// While a rebuild runs, the BUM sync does not say that it knows its next
+// hops: one of its lookups may fail for a next hop no slot claimed yet, and
+// the keeper must not give that one back meanwhile.
+func TestBumUnknownWhileItRebuilds(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumur-up")
+	var during []bool
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		during = append(during, h.mapOps.bumNeighsKnown())
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	s.SetNeighKeeper(func(uint32, net.IP) error { return nil })
+	h.mapOps.SetBumDevmapSync(s)
+	t.Cleanup(func() { h.mapOps.SetBumDevmapSync(nil) })
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	for name, sync := range map[string]func() error{
+		"SyncAll": s.SyncAll,
+		"SyncBD":  func() error { return s.SyncBD(bumTestBD) },
+	} {
+		if err := s.SyncAll(); err != nil {
+			t.Fatal(err)
+		}
+		if !h.mapOps.bumNeighsKnown() {
+			t.Fatal("not known after a rebuild that read everything")
+		}
+		during = nil
+		if err := sync(); err != nil {
+			t.Fatal(err)
+		}
+		if len(during) == 0 || slices.Contains(during, true) {
+			t.Errorf("%s: known during its lookups: %v, want false each time", name, during)
+		}
+	}
+}
+
 // A SyncAll that cannot read the maps it builds from removes every installed
 // devmap, as any of them may be stale, and the watch retries it.
 func TestBumFailedScanClearsTheDevmaps(t *testing.T) {
