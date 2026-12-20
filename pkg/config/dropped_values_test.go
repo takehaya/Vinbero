@@ -84,6 +84,9 @@ func TestLoadRefusesFractionsForIntegers(t *testing.T) {
 			wantErr: []string{"hold_time_sec: -9.0 is not an integer it can hold"}},
 		{name: "fraction float64 cannot hold", doc: "bgp:\n  peers:\n    - hold_time_sec: 1e-400\n",
 			wantErr: []string{"hold_time_sec: 1e-400 is not an integer it can hold"}},
+		{name: "fraction too small for float64 to read exactly", doc: "settings: {fdb_aging_seconds: 1e-1000001}\n",
+			wantErr: []string{"line 1: settings.fdb_aging_seconds: 1e-1000001 is not an integer it can hold"}},
+		{name: "octal with a float tag", doc: "settings: {fdb_aging_seconds: !!float 010}\n"},
 		{name: "fraction for keepalive", doc: "bgp:\n  peers:\n    - {hold_time_sec: 9, keepalive_sec: 0.5}\n",
 			wantErr: []string{"keepalive_sec: 0.5 is not an integer it can hold"}},
 	})

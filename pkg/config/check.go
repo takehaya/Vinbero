@@ -127,8 +127,8 @@ func isInteger(k reflect.Kind) bool {
 // float64 it parses: it cuts a fraction off, so hold_time_sec: 0.5 would be
 // 0, the default; it rounds a number float64 does not hold, such as
 // -9223372036854775809, which YAML reads as a float once it is beyond
-// int64; and it wraps one beyond the range of the kind. A whole float such
-// as 1e3 loses nothing.
+// int64, or 1e-1000001, which becomes 0; and it wraps one beyond the range
+// of the kind. A whole float such as 1e3 loses nothing.
 func losesValue(n *yaml.Node, k reflect.Kind) bool {
 	var f float64
 	if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!float" || n.Decode(&f) != nil {
@@ -137,17 +137,28 @@ func losesValue(n *yaml.Node, k reflect.Kind) bool {
 	if math.IsInf(f, 0) || math.IsNaN(f) {
 		return true
 	}
-	parsed := new(big.Rat).SetFloat64(f)
-	if written, ok := new(big.Rat).SetString(strings.ReplaceAll(n.Value, "_", "")); ok && written.Cmp(parsed) != 0 {
-		return true
-	}
-	if !parsed.IsInt() {
+	written, ok := writtenNumber(n.Value)
+	if !ok || written.Cmp(new(big.Rat).SetFloat64(f)) != 0 || !written.IsInt() {
 		return true
 	}
 	if k >= reflect.Uint {
-		return !parsed.Num().IsUint64()
+		return !written.Num().IsUint64()
 	}
-	return !parsed.Num().IsInt64()
+	return !written.Num().IsInt64()
+}
+
+// writtenNumber is the exact number YAML reads in s, the text of a float: an
+// integer in any base YAML takes (!!float 010 is 8), or a decimal. It is
+// false for a number too large to hold exactly.
+func writtenNumber(s string) (*big.Rat, bool) {
+	plain := strings.ReplaceAll(s, "_", "")
+	if i, err := strconv.ParseInt(plain, 0, 64); err == nil {
+		return new(big.Rat).SetInt64(i), true
+	}
+	if u, err := strconv.ParseUint(plain, 0, 64); err == nil {
+		return new(big.Rat).SetUint64(u), true
+	}
+	return new(big.Rat).SetString(plain)
 }
 
 // target is a struct or a map being filled, by its own mapping and by those
