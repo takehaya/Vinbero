@@ -241,3 +241,29 @@ func TestApplyBDKeepsThePriorEnablementWhenASIDFails(t *testing.T) {
 		}
 	}
 }
+
+// A locator removed and registered again does not know the SIDs cut from it
+// before, so it could hand them out again. A re-enable does not take the SIDs
+// it is about to remove.
+func TestApplyBDDoesNotReuseThePriorSIDsOfAReplacedLocator(t *testing.T) {
+	e, _, sid := newTestEVPNExporter(t)
+	b := evpnTestBinding()
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	before := e.SIDsForBD(100)
+	fresh, _, _ := newTestEVPNExporter(t)
+	e.locators = fresh.locators
+	b.RD = "65000:101"
+	if enabled, err := e.ApplyBD(b, 100, 10); err != nil || !enabled {
+		t.Fatalf("ApplyBD = %v, %v; want a re-enable", enabled, err)
+	}
+	if !slices.Equal(sid.deleted, before) {
+		t.Errorf("deleted %v, want the prior SIDs %v", sid.deleted, before)
+	}
+	for _, p := range e.SIDsForBD(100) {
+		if slices.Contains(sid.deleted, p) {
+			t.Errorf("the SID %s in use was deleted", p)
+		}
+	}
+}

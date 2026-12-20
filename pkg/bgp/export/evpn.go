@@ -305,12 +305,13 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	}
 	// Install the new SIDs before the prior enablement goes, so a failure
 	// leaves it working.
+	prior := e.bds[bdID]
 	ref := bindingVRF(b)
-	dt2uSID, err := e.installL2SID(ref, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2U)
+	dt2uSID, err := e.installL2SID(ref, prior, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2U)
 	if err != nil {
 		return false, fmt.Errorf("vrf %q: install End.DT2U SID: %w", b.VRFName, err)
 	}
-	dt2mSID, err := e.installL2SID(ref, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2M)
+	dt2mSID, err := e.installL2SID(ref, prior, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2M)
 	if err != nil {
 		// Roll the DT2U SID back so a half-enabled BD leaves no orphan. If the
 		// rollback delete itself fails, surface it: the DT2U SID is then stranded
@@ -590,13 +591,36 @@ func compareMACKeys(a, b bgp.EVPNMACKey) int {
 	return cmp.Or(strings.Compare(a.RD, b.RD), cmp.Compare(a.EthernetTag, b.EthernetTag), strings.Compare(a.MAC, b.MAC))
 }
 
+// notIn is the allocation check usable (nil for none) that also refuses a
+// function range holding one of sids.
+func notIn(usable func(netip.Prefix) error, sids ...netip.Addr) func(netip.Prefix) error {
+	return func(fn netip.Prefix) error {
+		for _, sid := range sids {
+			if fn.Contains(sid) {
+				return fmt.Errorf("SID %s is still installed", sid)
+			}
+		}
+		if usable == nil {
+			return nil
+		}
+		return usable(fn)
+	}
+}
+
 // installL2SID mints a function from locatorName and installs an L2 bridge-domain
 // endpoint SID for the given action (End.DT2U for RT2, End.DT2M for RT3) into
 // sid_function_map, owned by Vinbero and installed for the bridge domain of
-// the VRF object ref. On failure the function is returned to the pool. The caller holds e.mu.
-func (e *EVPNExporter) installL2SID(ref sidhold.VRFRef, locatorName string, bdID uint16, bridgeIfindex uint32, action uint8) (netip.Addr, error) {
+// the VRF object ref. On failure the function is returned to the pool. The SIDs
+// of prior, the enablement being replaced (nil for none), are passed over: they
+// are still in sid_function_map, and a locator made again since does not know
+// them. The caller holds e.mu.
+func (e *EVPNExporter) installL2SID(ref sidhold.VRFRef, prior *bdState, locatorName string, bdID uint16, bridgeIfindex uint32, action uint8) (netip.Addr, error) {
 	id := sidhold.EVPN(ref, bdID, action)
-	sid, _, err := e.locators.AllocateUsableSID(locatorName, nil, usableFor(e.sidOps, bpf.OwnerBuiltin, id))
+	usable := usableFor(e.sidOps, bpf.OwnerBuiltin, id)
+	if prior != nil {
+		usable = notIn(usable, prior.sid, prior.dt2mSID)
+	}
+	sid, _, err := e.locators.AllocateUsableSID(locatorName, nil, usable)
 	if err != nil {
 		return netip.Addr{}, err
 	}
