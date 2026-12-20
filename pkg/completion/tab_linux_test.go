@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -64,15 +65,31 @@ func typeTab(t *testing.T, sh interactiveShell, setup, keys string) string {
 			t.Skip("the bash-completion package is not installed")
 		}
 	}
+	dir, env, ranFile := tabEnvironment(t)
 	if sh.binary() == "bash" {
 		// bind -x sets READLINE_LINE since bash 4.0.
-		if out, err := exec.Command(path, "-c", `echo "${BASH_VERSINFO[0]}"`).Output(); err != nil || string(out) < "4" {
-			t.Skipf("bash %s cannot show its line buffer", strings.TrimSpace(string(out)))
+		probe := exec.Command(path, "--norc", "--noprofile", "-c", `echo "${BASH_VERSINFO[0]}"`)
+		probe.Env = env
+		out, err := probe.Output()
+		if major, convErr := strconv.Atoi(strings.TrimSpace(string(out))); err != nil || convErr != nil || major < 4 {
+			t.Skipf("bash %q cannot show its line buffer", out)
 		}
 	}
-	dir, env, ranFile := tabEnvironment(t)
 	env = append(env, "TERM=xterm", "LC_ALL=C.UTF-8", "COMPLETION_TEST_SCRIPT="+sh.script())
-	term := startTerminal(t, dir, env, sh.setup+`eval "$COMPLETION_TEST_SCRIPT"`+"\n"+setup, path, sh.args...)
+	// A setup that leaves the script or the package unloaded would test the
+	// shell's own completion instead.
+	loaded := `complete -p ` + testProg + ` >/dev/null`
+	if strings.Contains(sh.setup, bashCompletionPackage) {
+		loaded += ` && declare -F _init_completion >/dev/null`
+	}
+	if sh.binary() == "zsh" {
+		loaded = `(( $+functions[_` + testProg + `] ))`
+	}
+	term := startTerminal(t, dir, env, sh.setup+`eval "$COMPLETION_TEST_SCRIPT"`+"\n"+setup+"\n"+
+		loaded+` || : >"$HOME/setup-failed"`+"\n", path, sh.args...)
+	if _, err := os.Stat(filepath.Join(dir, "setup-failed")); err == nil {
+		t.Fatal("the shell has not loaded the completion script or the bash-completion package")
+	}
 	line := term.tab(keys)
 	if ran, err := os.ReadFile(ranFile); err == nil {
 		t.Errorf("TAB in %q ran the command: %s", keys, ran)
