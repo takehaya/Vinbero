@@ -347,6 +347,17 @@ func vrfTableOnlyBehaviors(h *xdpTestHelper, dst4, dst6 string) []vrfTableOnlyBe
 		{"End.T USD IPv6 inner", func(t *testing.T, n int, vrf uint32) ([]byte, bool) {
 			return encap(t, endT(t, n, flavorUSD, vrf), true, false), true
 		}},
+		{"End then a local End.DT4", func(t *testing.T, n int, vrf uint32) ([]byte, bool) {
+			end, dt4 := net.ParseIP(fmt.Sprintf("fd00:5e:6%02x::1", n)), net.ParseIP(fmt.Sprintf("fd00:5e:6%02x::4", n))
+			install(t, end.String()+"/128", &SidFunctionEntry{Action: actionEnd}, nil)
+			install(t, dt4.String()+"/128", &SidFunctionEntry{Action: actionEndDT4}, SidAuxMarkVrfDevice(NewSidAuxL3Vrf(vrf)))
+			s, d, typ := inner(true)
+			pkt, err := buildEncapsulatedPacket(src, end, []net.IP{dt4, end}, 1, s, d, typ)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return pkt, true
+		}},
 		{"End.T USD no SRH IPv4 inner", func(t *testing.T, n int, vrf uint32) ([]byte, bool) {
 			return encap(t, endT(t, n, flavorUSD, vrf), false, true), true
 		}},
