@@ -97,8 +97,8 @@ func checkSDKArray(td *btf.Typedef) error {
 }
 
 // checkSDKPrefix checks a struct the encoder fills from a CIDR string: it
-// writes one byte to prefix_len and a whole address to addr. The padding is
-// free.
+// writes one byte to prefix_len and a whole address to addr, each from the
+// byte its member starts at. The padding is free.
 func checkSDKPrefix(s *btf.Struct) error {
 	n, ok := sdkAuxPrefixes[s.Name]
 	if !ok {
@@ -110,16 +110,21 @@ func checkSDKPrefix(s *btf.Struct) error {
 		switch m.Name {
 		case "prefix_len":
 			lens++
-			shaped = shaped && m.BitfieldSize == 0 && isU8(m.Type)
+			shaped = shaped && wholeBytes(m) && isU8(m.Type)
 		case "addr":
 			addrs++
-			shaped = shaped && m.BitfieldSize == 0 && isU8Array(m.Type, n)
+			shaped = shaped && wholeBytes(m) && isU8Array(m.Type, n)
 		}
 	}
 	if !shaped || lens != 1 || addrs != 1 {
-		return fmt.Errorf("struct %s must have one __u8 prefix_len and one __u8 addr[%d] as in the SDK", s.Name, n)
+		return fmt.Errorf("struct %s must have one __u8 prefix_len and one __u8 addr[%d], each starting at a byte, as in the SDK", s.Name, n)
 	}
 	return nil
+}
+
+// wholeBytes reports whether m is not a bitfield and starts at a byte.
+func wholeBytes(m btf.Member) bool {
+	return m.BitfieldSize == 0 && m.Offset%8 == 0
 }
 
 func isU8(t btf.Type) bool {

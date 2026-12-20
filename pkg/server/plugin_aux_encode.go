@@ -105,23 +105,33 @@ func encodeStruct(buf []byte, base uint32, s *btf.Struct, payload map[string]any
 	}
 
 	for _, m := range s.Members {
-		if m.BitfieldSize != 0 {
-			return fmt.Errorf("field %q: bitfields are not supported", m.Name)
+		off, err := memberOffset(base, m)
+		if err != nil {
+			return err
 		}
-		if m.Offset%8 != 0 {
-			return fmt.Errorf("field %q: non-byte-aligned offset", m.Name)
-		}
-		fieldOff := base + uint32(m.Offset/8)
 		val, present := payload[m.Name]
 		if !present {
 			// Leave zero — matches C {0} initialisation.
 			continue
 		}
-		if err := encodeType(buf, fieldOff, m.Type, val); err != nil {
+		if err := encodeType(buf, off, m.Type, val); err != nil {
 			return fmt.Errorf("field %q: %w", m.Name, err)
 		}
 	}
 	return nil
+}
+
+// memberOffset returns the byte at which m starts in a struct at base. Every
+// write to a member goes from there, so a bitfield or a member that starts
+// inside a byte is refused rather than written from the byte before it.
+func memberOffset(base uint32, m btf.Member) (uint32, error) {
+	if m.BitfieldSize != 0 {
+		return 0, fmt.Errorf("field %q: bitfields are not supported", m.Name)
+	}
+	if m.Offset%8 != 0 {
+		return 0, fmt.Errorf("field %q: non-byte-aligned offset", m.Name)
+	}
+	return base + uint32(m.Offset/8), nil
 }
 
 // encodeType dispatches on the BTF type kind.
@@ -482,13 +492,17 @@ func writePrefixFields(buf []byte, base uint32, s *btf.Struct, prefixLen uint8, 
 	var plenOff, addrOff uint32
 	var haveLen, haveAddr bool
 	for _, m := range s.Members {
+		var err error
 		switch m.Name {
 		case "prefix_len":
-			plenOff = base + uint32(m.Offset/8)
+			plenOff, err = memberOffset(base, m)
 			haveLen = true
 		case "addr":
-			addrOff = base + uint32(m.Offset/8)
+			addrOff, err = memberOffset(base, m)
 			haveAddr = true
+		}
+		if err != nil {
+			return err
 		}
 	}
 	if !haveLen || !haveAddr {
@@ -533,7 +547,11 @@ func encodePrefixStructObject(buf []byte, base uint32, s *btf.Struct, payload ma
 		if !ok {
 			continue // padding
 		}
-		if err := encodeType(buf, base+uint32(m.Offset/8), m.Type, val); err != nil {
+		off, err := memberOffset(base, m)
+		if err != nil {
+			return err
+		}
+		if err := encodeType(buf, off, m.Type, val); err != nil {
 			return fmt.Errorf("field %q: %w", m.Name, err)
 		}
 	}

@@ -169,6 +169,10 @@ func TestValidatePluginAuxType_SDKTypes(t *testing.T) {
 		{"prefix_len as a bitfield", &btf.Struct{Name: "vinbero_ipv6_prefix_t", Size: 24, Members: []btf.Member{
 			{Name: "prefix_len", Type: u8, BitfieldSize: 4}, auxMember("addr", bytesOf(16), 8)}}, "one __u8 prefix_len"},
 		{"prefix without members", &btf.Struct{Name: "vinbero_ipv6_prefix_t", Size: 24}, "one __u8 prefix_len"},
+		{"addr inside a byte", &btf.Struct{Name: "vinbero_ipv4_prefix_t", Size: 8, Members: []btf.Member{
+			auxMember("prefix_len", u8, 0), {Name: "addr", Type: bytesOf(4), Offset: 4}}}, "one __u8 addr[4]"},
+		{"prefix_len inside a byte", &btf.Struct{Name: "vinbero_ipv4_prefix_t", Size: 8, Members: []btf.Member{
+			{Name: "prefix_len", Type: u8, Offset: 4}, auxMember("addr", bytesOf(4), 4)}}, "one __u8 prefix_len"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			checkAuxError(t, validateAux(t, &btf.Struct{Size: 24, Members: []btf.Member{auxMember("f", c.t, 0)}}), c.want)

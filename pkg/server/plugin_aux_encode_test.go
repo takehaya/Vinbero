@@ -493,6 +493,31 @@ func TestEncode_PrefixStructOfAnotherShape(t *testing.T) {
 	}
 }
 
+// A prefix member that starts inside a byte is refused. Written from the
+// byte before it, addr at bit 4 overwrote prefix_len.
+func TestEncode_PrefixMemberInsideAByte(t *testing.T) {
+	for _, js := range []string{`{"net": "10.1.2.3/24"}`, `{"net": {"prefix_len": 24, "addr": "0a010203"}}`} {
+		for name, members := range map[string][]btf.Member{
+			"addr": {{Name: "prefix_len", Type: u8Type()},
+				{Name: "addr", Type: &btf.Array{Type: u8Type(), Nelems: 4}, Offset: 4}},
+			"prefix_len": {{Name: "prefix_len", Type: u8Type(), Offset: 4},
+				{Name: "addr", Type: &btf.Array{Type: u8Type(), Nelems: 4}, Offset: 32}},
+		} {
+			prefix := &btf.Struct{Name: "vinbero_ipv4_prefix_t", Size: 8, Members: members}
+			s := &btf.Struct{Name: "p_aux", Size: 8, Members: []btf.Member{{Name: "net", Type: prefix}}}
+			payload := parseJSON(t, js)
+			if buf, err := EncodePluginAux(s, payload); err == nil {
+				t.Errorf("%s inside a byte, %s: encoded %x", name, js, buf)
+			}
+			// The encoder refuses it as well, without the registration check.
+			buf := make([]byte, 8)
+			if err := encodeType(buf, 0, prefix, payload["net"]); err == nil {
+				t.Errorf("%s inside a byte, %s: encodeType wrote %x", name, js, buf)
+			}
+		}
+	}
+}
+
 // Every kind of field reports a member past the end of the buffer instead of
 // panicking.
 func TestEncodeTypePastTheEnd(t *testing.T) {
