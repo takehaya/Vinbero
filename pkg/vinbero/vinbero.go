@@ -386,8 +386,11 @@ func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 // of an in-place change is freed once its grace period has passed, and a
 // failed release is tried again. Close leaves what is queued to the next
 // start, so that an in-place change keeps its grace period while the
-// programs stay attached.
+// programs stay attached. A second call replaces the release it started.
 func (v *Vinbero) StartAuxRelease(ctx context.Context) {
+	if v.stopAuxRelease != nil {
+		v.stopAuxRelease()
+	}
 	v.stopAuxRelease = runSweep(ctx, bpf.AuxReleaseTick(), func() { v.mapOps.ReleaseDueAux() })
 }
 

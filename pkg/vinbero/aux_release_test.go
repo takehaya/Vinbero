@@ -29,7 +29,8 @@ func changedInPlace(t *testing.T, m *bpf.MapOperations, prefix string) uint32 {
 }
 
 // StartAuxRelease frees the old aux index of an in-place change once its
-// grace period has passed, and frees nothing after it is stopped.
+// grace period has passed, and frees nothing after it is stopped, also when
+// it was started twice: the second start replaces the first.
 func TestStartAuxRelease(t *testing.T) {
 	grace := bpf.AuxReleaseGrace
 	bpf.AuxReleaseGrace = 20 * time.Millisecond
@@ -41,6 +42,7 @@ func TestStartAuxRelease(t *testing.T) {
 	t.Cleanup(func() { _ = objs.Close() })
 	m := bpf.NewMapOperations(objs)
 	v := &Vinbero{mapOps: m, logger: zap.NewNop()}
+	v.StartAuxRelease(context.Background())
 	v.StartAuxRelease(context.Background())
 	old := changedInPlace(t, m, "fd00:1:a19::1/128")
 	for deadline := time.Now().Add(10 * time.Second); m.AuxIndexOwner(old) != ""; time.Sleep(5 * time.Millisecond) {
@@ -98,18 +100,28 @@ func TestCloseKeepsTheGraceOfAnInPlaceChange(t *testing.T) {
 		t.Skipf("BPF collection load failed (needs sudo): %v", err)
 	}
 	t.Cleanup(func() { _ = objs.Close() })
+	// Close closes v.obj; the maps stay open in objs, so that a release
+	// still running after Close would show by freeing an index.
+	closed, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	m := bpf.NewMapOperations(objs)
-	old := changedInPlace(t, m, "fd00:1:a1d::1/128")
-	v := &Vinbero{cfg: &config.Config{}, obj: objs, mapOps: m, logger: zap.NewNop()}
+	before := changedInPlace(t, m, "fd00:1:a1d::1/128") // due in a second, after Close
+	grace := bpf.AuxReleaseGrace
+	bpf.AuxReleaseGrace = 100 * time.Millisecond
+	t.Cleanup(func() { bpf.AuxReleaseGrace = grace })
+	v := &Vinbero{cfg: &config.Config{}, obj: closed, mapOps: m, logger: zap.NewNop()}
 	v.StartAuxRelease(context.Background())
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if v.stopAuxRelease != nil {
-		t.Fatal("Close left the release running")
-	}
-	if got := m.AuxIndexOwner(old); got != bpf.AuxOwnerBuiltin {
-		t.Fatalf("owner of the old index after Close = %q, want it kept for its grace period", got)
+	after := changedInPlace(t, m, "fd00:1:a1d::2/128")
+	time.Sleep(15 * bpf.AuxReleaseGrace) // both due well before the end
+	for _, idx := range []uint32{before, after} {
+		if got := m.AuxIndexOwner(idx); got != bpf.AuxOwnerBuiltin {
+			t.Fatalf("owner of old index %d after Close = %q, want it kept to the next start", idx, got)
+		}
 	}
 }
 
