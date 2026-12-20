@@ -46,6 +46,7 @@ func sidHoldCommand() *cli.Command {
 			{
 				Name:      "release",
 				Usage:     "End the holds of the given addresses now",
+				Args:      true,
 				ArgsUsage: "PREFIX...",
 				Action: func(c *cli.Context) error {
 					if c.NArg() == 0 {
