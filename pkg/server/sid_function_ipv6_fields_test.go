@@ -20,12 +20,21 @@ func TestProtoToEntryRefusesNonIPv6Addresses(t *testing.T) {
 	b6 := func(segs ...string) *v1.SidFunction {
 		return &v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6, TriggerPrefix: p, Segments: segs}
 	}
+	b6Src := func(src string) *v1.SidFunction {
+		sf := b6("fc00::a")
+		sf.SrcAddr = src
+		return sf
+	}
 	endX := func(nh string) *v1.SidFunction {
 		return &v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X, TriggerPrefix: p, Nexthop: nh}
 	}
 	for name, sf := range map[string]*v1.SidFunction{
 		"End.X without nexthop":      endX(""),
 		"End.X IPv4 nexthop":         endX("192.0.2.1"),
+		"End.X zoned :: nexthop":     endX("::%lo"),
+		"End.X zoned nexthop":        endX("fe80::1%lo"),
+		"End.B6 IPv4 src_addr":       b6Src("192.0.2.1"),
+		"End.B6 mapped src_addr":     b6Src("::ffff:192.0.2.1"),
 		"GTP6.E without dst_addr":    gtp6e("fc00:3::3", ""),
 		"GTP6.E unspecified dst":     gtp6e("fc00:3::3", "::"),
 		"GTP6.E IPv4 dst":            gtp6e("fc00:3::3", "192.0.2.1"),
@@ -42,7 +51,9 @@ func TestProtoToEntryRefusesNonIPv6Addresses(t *testing.T) {
 		"End.X":  endX("fc00:23::1"),
 		"GTP6.E": gtp6e("fc00:3::3", "fc00:100::1"),
 		// An empty End.B6 src_addr stays accepted: Get reports it as "::".
-		"End.B6": b6("fc00::a", "fc00::b"),
+		"End.B6":               b6("fc00::a", "fc00::b"),
+		"End.B6 src_addr ::":   b6Src("::"),
+		"End.B6 IPv6 src_addr": b6Src("fc00::1"),
 	} {
 		if _, _, err := s.protoToEntry(sf); err != nil {
 			t.Errorf("%s: %v", name, err)

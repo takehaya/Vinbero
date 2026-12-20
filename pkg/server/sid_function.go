@@ -690,15 +690,14 @@ func parseTargetBlock(raw string, base v1.Srv6LocalAction, sidFunc *v1.SidFuncti
 }
 
 // parseIPv6Nexthop validates a nexthop that feeds an AF_INET6
-// bpf_fib_lookup: the empty string (zero address) and IPv4 literals
-// (which net.ParseIP would map to ::ffff:0:0/96) are both rejected, so a
-// create-time error never becomes a per-packet NO_NEIGH failure.
+// bpf_fib_lookup, as parseIPv6Address does, so a create-time error never
+// becomes a per-packet NO_NEIGH failure.
 func parseIPv6Nexthop(who, raw string) ([16]uint8, error) {
-	nh, err := netip.ParseAddr(raw)
-	if err != nil || !nh.Is6() || nh.Is4In6() || nh.IsUnspecified() {
-		return [16]uint8{}, fmt.Errorf("%s requires an IPv6 nexthop, got %q", who, raw)
+	nh, err := parseIPv6Address(who, raw)
+	if err != nil {
+		return nh, fmt.Errorf("%s requires an IPv6 nexthop, got %q", who, raw)
 	}
-	return nh.As16(), nil
+	return nh, nil
 }
 
 // parseIPv6Address parses an address the data plane writes into a packet
@@ -2072,9 +2071,13 @@ func (s *SidFunctionServer) entryToProto(prefix string, entry *bpf.SidFunctionEn
 
 // buildPolicyEntry creates a HeadendEntry for the End.B6 policy map
 func (s *SidFunctionServer) buildPolicyEntry(sidFunc *v1.SidFunction) (*bpf.HeadendEntry, error) {
-	srcAddr, err := bpf.ParseIPv6(sidFunc.SrcAddr)
-	if err != nil {
-		return nil, err
+	// An End.B6 policy may leave src_addr out, and Get reports that as "::".
+	var srcAddr [bpf.IPv6AddrLen]uint8
+	var err error
+	if sidFunc.SrcAddr != "" && sidFunc.SrcAddr != "::" {
+		if srcAddr, err = parseIPv6Address("src_addr", sidFunc.SrcAddr); err != nil {
+			return nil, err
+		}
 	}
 
 	segments, numSegments, err := parseSIDSegments(sidFunc.Segments)
