@@ -1276,7 +1276,7 @@ func (f *pluginFlow) stepALU(in *asm.Instruction, st *flowState) {
 	out := otherValue
 	switch {
 	case op != asm.Mov && dst.isNumber() && src.isNumber():
-		out = foldNumbers(in, int64(dst.num), int64(src.num))
+		out = foldNumbers(in, dst.num, src.num)
 	case in.OpCode.Class() == asm.ALUClass:
 		// A mov with an offset extends the sign of the low bits.
 		if op == asm.Mov && in.Offset == 0 && src.isNumber() {

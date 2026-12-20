@@ -249,10 +249,11 @@ func TestPluginFlow_ReturnedCallback(t *testing.T) {
 }
 
 // A constant argument goes on being one through what clang does to it: here
-// the zero-extension of a 32-bit int that clang 18 writes as two shifts. The
-// function only writes the read-only map for the argument 1.
+// the zero-extension of a 32-bit int that clang 18 writes as two shifts, which
+// takes 1 through 1 << 32. The function writes the read-only map only for the
+// argument that it does not skip.
 func TestPluginFlow_ConstantThroughShifts(t *testing.T) {
-	prog := func(arg int32) *ebpf.ProgramSpec {
+	prog := func(arg int32, skip asm.JumpOp) *ebpf.ProgramSpec {
 		return plugin(asm.Instructions{asm.Mov.Imm(asm.R2, arg), callToSymbol("pick")},
 			concat(
 				asm.Instructions{
@@ -262,14 +263,16 @@ func TestPluginFlow_ConstantThroughShifts(t *testing.T) {
 				},
 				lookupInto(asm.R7, "tailcall_ctx_map", "pick_out"),
 				asm.Instructions{
-					asm.JEq.Imm(asm.R6, 0, "pick_out"),
+					skip.Imm(asm.R6, 0, "pick_out"),
 					asm.StoreImm(asm.R7, 0, 1, asm.Word),
 					asm.Mov.Imm(asm.R0, 0).WithSymbol("pick_out"),
 					asm.Return(),
 				}))
 	}
-	wantAccepted(t, prog(0))
-	wantRefused(t, prog(1), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+	wantAccepted(t, prog(0, asm.JEq))
+	wantAccepted(t, prog(1, asm.JNE))
+	wantRefused(t, prog(1, asm.JEq), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+	wantRefused(t, prog(0, asm.JNE), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
 }
 
 // A sign-extending mov makes 0xff the 32-bit -1, so the branch below may go

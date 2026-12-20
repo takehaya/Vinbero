@@ -779,7 +779,7 @@ func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 // for every operation and pairs of numbers at the edges of 32 and 64 bits.
 func TestPluginFlow_FoldsNumbersAsTheKernel(t *testing.T) {
 	m := &flowMachine{r: rand.New(rand.NewSource(1))}
-	values := []int64{0, 1, 2, 3, 7, 31, 32, 33, 63, 64, -1, -2, -32, math.MaxInt32, math.MinInt32}
+	values := []int64{0, 1, 2, 3, 7, 31, 32, 33, 63, 64, -1, -2, -32, math.MaxInt32, math.MinInt32, 1 << 32, math.MaxInt64, math.MinInt64}
 	ops := []asm.ALUOp{asm.Add, asm.Sub, asm.Mul, asm.Or, asm.And, asm.Xor, asm.Neg,
 		asm.LSh, asm.RSh, asm.ArSh, asm.Div, asm.Mod}
 	folded := 0
