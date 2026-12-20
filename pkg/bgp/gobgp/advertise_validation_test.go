@@ -97,11 +97,11 @@ func TestValidateVPNRoute(t *testing.T) {
 		{"IPv4 next hop", func(r *bgp.VPNRoute) { r.NextHop = "10.1.1.1" }, ""},
 		{"IPv4-mapped next hop", func(r *bgp.VPNRoute) { r.NextHop = "::ffff:10.1.1.1" }, ""},
 		{"link-local next hop", func(r *bgp.VPNRoute) { r.NextHop = "fe80::1" }, ""},
-		{"unspecified next hop", func(r *bgp.VPNRoute) { r.NextHop = "::" }, "not a unicast address a peer can forward to"},
-		{"unspecified next hop with a zone", func(r *bgp.VPNRoute) { r.NextHop = "::%eth0" }, "not a unicast address a peer can forward to"},
-		{"unspecified IPv4 next hop", func(r *bgp.VPNRoute) { r.NextHop = "0.0.0.0" }, "not a unicast address a peer can forward to"},
-		{"multicast next hop", func(r *bgp.VPNRoute) { r.NextHop = "ff02::1" }, "not a unicast address a peer can forward to"},
-		{"class E next hop", func(r *bgp.VPNRoute) { r.NextHop = "240.0.0.1" }, "not a unicast address a peer can forward to"},
+		{"session address as next hop", func(r *bgp.VPNRoute) { r.NextHop = "::" }, ""},
+		{"session address as IPv4 next hop", func(r *bgp.VPNRoute) { r.NextHop = "0.0.0.0" }, ""},
+		{"unspecified next hop with a zone", func(r *bgp.VPNRoute) { r.NextHop = "::%eth0" }, "is not a next hop a peer accepts"},
+		{"multicast next hop", func(r *bgp.VPNRoute) { r.NextHop = "ff02::1" }, "is not a next hop a peer accepts"},
+		{"class E next hop", func(r *bgp.VPNRoute) { r.NextHop = "240.0.0.1" }, "is not a next hop a peer accepts"},
 	}
 
 	s := newTestSession(t)
@@ -138,11 +138,11 @@ func TestValidateUnicastRoute(t *testing.T) {
 		{"IPv4 next hop", func(r *bgp.UnicastRoute) { r.NextHop = "10.1.1.1" }, ""},
 		{"IPv4-mapped next hop", func(r *bgp.UnicastRoute) { r.NextHop = "::ffff:10.1.1.1" }, ""},
 		{"link-local next hop", func(r *bgp.UnicastRoute) { r.NextHop = "fe80::1" }, ""},
-		{"unspecified next hop", func(r *bgp.UnicastRoute) { r.NextHop = "::" }, "not a unicast address a peer can forward to"},
-		{"unspecified next hop with a zone", func(r *bgp.UnicastRoute) { r.NextHop = "::%eth0" }, "not a unicast address a peer can forward to"},
-		{"unspecified IPv4 next hop", func(r *bgp.UnicastRoute) { r.NextHop = "0.0.0.0" }, "not a unicast address a peer can forward to"},
-		{"multicast next hop", func(r *bgp.UnicastRoute) { r.NextHop = "ff02::1" }, "not a unicast address a peer can forward to"},
-		{"class E next hop", func(r *bgp.UnicastRoute) { r.NextHop = "240.0.0.1" }, "not a unicast address a peer can forward to"},
+		{"session address as next hop", func(r *bgp.UnicastRoute) { r.NextHop = "::" }, ""},
+		{"session address as IPv4 next hop", func(r *bgp.UnicastRoute) { r.NextHop = "0.0.0.0" }, ""},
+		{"unspecified next hop with a zone", func(r *bgp.UnicastRoute) { r.NextHop = "::%eth0" }, "is not a next hop a peer accepts"},
+		{"multicast next hop", func(r *bgp.UnicastRoute) { r.NextHop = "ff02::1" }, "is not a next hop a peer accepts"},
+		{"class E next hop", func(r *bgp.UnicastRoute) { r.NextHop = "240.0.0.1" }, "is not a next hop a peer accepts"},
 		{"duplicate large community", func(r *bgp.UnicastRoute) {
 			r.LargeCommunities = []bgp.LargeCommunity{{GlobalAdmin: 1, LocalData1: 2, LocalData2: 3}, {GlobalAdmin: 1, LocalData1: 2, LocalData2: 3}}
 		}, "duplicate large community 1:2:3"},

@@ -37,9 +37,10 @@ func TestEncodeMUPRefusesUnusableNextHop(t *testing.T) {
 				"":          "next hop is required",
 				"10.1.1.1":  "",
 				"fe80::1":   "",
-				"::":        "not a unicast address a peer can forward to",
-				"0.0.0.0":   "not a unicast address a peer can forward to",
-				"224.0.0.1": "not a unicast address a peer can forward to",
+				"::":        "",
+				"0.0.0.0":   "",
+				"::%eth0":   "is not a next hop a peer accepts",
+				"224.0.0.1": "is not a next hop a peer accepts",
 			} {
 				tc.route.NextHop = nh
 				_, err := tc.encode(tc.route)

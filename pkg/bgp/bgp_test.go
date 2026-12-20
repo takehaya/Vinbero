@@ -75,6 +75,7 @@ func TestValidateIPv6NextHop(t *testing.T) {
 	}{
 		{in: "2001:db8:ff::1"},                  // routable IPv6 -> ok
 		{in: "fd00:1::1"},                       // ULA -> ok
+		{in: "fd00:1::1%eth0"},                  // the zone is not on the wire -> ok
 		{in: "", wantErr: true},                 // empty
 		{in: "not-an-ip", wantErr: true},        // garbage
 		{in: "192.0.2.1", wantErr: true},        // IPv4
@@ -101,8 +102,8 @@ func TestValidateIPv6NextHop(t *testing.T) {
 	}
 }
 
-// The next hop a caller names may be of either family; only values no session
-// can use are refused.
+// The next hop a caller names may be of either family; only values no peer
+// keeps are refused. :: and 0.0.0.0 ask GoBGP for the session's address.
 func TestValidateNextHop(t *testing.T) {
 	tests := []struct {
 		in      string
@@ -116,12 +117,12 @@ func TestValidateNextHop(t *testing.T) {
 		{in: "fe80::1%eth0"},
 		{in: "::1"},
 		{in: "127.0.0.1"},
+		{in: "::"},
+		{in: "0.0.0.0"},
 		{in: "", wantErr: true},
 		{in: "not-an-ip", wantErr: true},
-		{in: "::", wantErr: true},
-		{in: "::%eth0", wantErr: true},
-		{in: "0.0.0.0", wantErr: true},
-		{in: "::ffff:0.0.0.0", wantErr: true},
+		{in: "::%eth0", wantErr: true},        // not replaced, sent as ::
+		{in: "::ffff:0.0.0.0", wantErr: true}, // not replaced either
 		{in: "0.1.2.3", wantErr: true},
 		{in: "224.0.0.1", wantErr: true},
 		{in: "::ffff:224.0.0.1", wantErr: true},
