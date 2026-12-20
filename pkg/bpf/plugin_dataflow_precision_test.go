@@ -1,7 +1,10 @@
 package bpf
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -280,6 +283,36 @@ func TestPluginFlow_SameVerdictEveryTime(t *testing.T) {
 	// What calls them is not known, so neither is the map.
 	if first == nil || !strings.Contains(first.Error(), "(dynamic)") {
 		t.Errorf("want the tail call into an unknown map refused, got %v", first)
+	}
+}
+
+// The same object parsed again gets the same verdict. detached.o is the shape
+// above as clang lays it out; it skips when the fixture has not been built.
+func TestPluginFlow_SameVerdictForOneELF(t *testing.T) {
+	const object = "../../sdk/examples/plugin-counter-evil/detached.o"
+	data, err := os.ReadFile(object)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the fixture: make -C sdk/examples/plugin-counter-evil")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	verdict := func() string {
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = ValidatePluginCollection(spec, "detached_evil", SharedReadOnlyMapNamesSet())
+		return fmt.Sprint(err)
+	}
+	first := verdict()
+	for range 100 {
+		if again := verdict(); again != first {
+			t.Fatalf("one parse says %s, another %s", first, again)
+		}
+	}
+	if !strings.Contains(first, "(dynamic)") {
+		t.Errorf("want the tail call into an unknown map refused, got %s", first)
 	}
 }
 

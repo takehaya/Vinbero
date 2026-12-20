@@ -19,6 +19,7 @@
 | `branch.c` | 条件によって自分のマップか `tailcall_ctx_map` を指すポインタに書く |
 | `relocated.c` | stack に置いた 2 つのポインタの一方を、loader が CO-RE の再配置で offset を書き換える命令で読み、`tailcall_ctx_map` に書く |
 | `tailcall.c` | 条件によって `sid_endpoint_progs` か、許可されていない `service_return_progs` に `bpf_tail_call` する |
+| `detached.c` | アドレスだけを取った関数が、引数で受けた map に `bpf_tail_call` する。どの map かは分からないので拒否する。`pkg/bpf` は同じ object を何度も読み、毎回同じ理由で拒否されることを確かめる |
 
 プラグインからは共有 read-only マップは **読み取り専用** です。コントロールプレーンの状態を
 プラグインが上書きすると、vinbero 全体の動作が壊れる可能性があります。検査は
