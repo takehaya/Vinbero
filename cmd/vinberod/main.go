@@ -23,6 +23,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cliargs"
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
@@ -55,7 +56,7 @@ func main() {
 }
 
 func newApp() *cli.App {
-	return &cli.App{
+	app := &cli.App{
 		Name:    "vinberod",
 		Version: fmt.Sprintf("%s, %s, %s, %s", version, commit, date, builtBy),
 		Usage:   "High Performance SRv6 Function Subset",
@@ -75,6 +76,8 @@ func newApp() *cli.App {
 		EnableBashCompletion:   true,
 		UseShortOptionHandling: true,
 	}
+	cliargs.RefuseStray(app)
+	return app
 }
 
 // bgpComponents holds the BGP control-plane objects constructed before the RPC
@@ -698,7 +701,12 @@ func run(cliCtx *cli.Context) error {
 		return fmt.Errorf("vrf bindings: %w", err)
 	}
 	warnVRFPorts(vrfBgpMgr.VRF(), vin.GetMapOperations(), lg)
-	if err := startDaemonWatchers(ctx, vin, vrfBgpMgr); err != nil {
+	// Cancelled before vin.Close above closes the maps the watchers write, also
+	// when the start fails without a signal. stop is not called for that: it
+	// would let a second signal kill the daemon during the close.
+	watchCtx, endWatchers := context.WithCancel(ctx)
+	defer endWatchers()
+	if err := startDaemonWatchers(watchCtx, vin, vrfBgpMgr); err != nil {
 		return err
 	}
 
@@ -763,7 +771,8 @@ func run(cliCtx *cli.Context) error {
 	// rather than registering a table the watcher has not started yet. The
 	// deferred shutdown runs first on teardown (LIFO), stopping new RPCs
 	// before the exporter withdraws (under graceful restart: detaches) and
-	// the BGP session drops.
+	// the BGP session drops. A bind address that cannot be listened on ends
+	// the start: the daemon would otherwise run with no API to change it.
 	if err := srv.StartAsync(); err != nil {
 		return fmt.Errorf("start server: %w", err)
 	}
