@@ -1517,7 +1517,7 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 		}
 	}
 	if _, bum := bumNeighClaims.Load(key); bum {
-		delete(k.owned, key) // the BUM flood slots hold it now
+		delete(k.owned, key) // the BUM flood slots hold it now, and it stays when they give it up
 		return nil
 	}
 	if !k.bumKnown() {

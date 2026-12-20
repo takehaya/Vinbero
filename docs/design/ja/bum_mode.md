@@ -160,7 +160,7 @@ kernel の multipath は、送信元、宛先、flowinfo、L4 ポートのハッ
 - front door の分類（`ingress_vrf_map` と `ingress_policy_map`）が変わったとき。AC の vrf_id が変わると、その AC からのコピーの引き方が変わるためです。
 - egress program が `BUM_UPLINK_MISMATCH` か `BUM_EGRESS_NO_NEIGH` を数えたとき、または FIB lookup が成功しなかったコピーを `BUM_EGRESS_DROP` に数えたとき（どれも 1 秒ごとに確認します）。通知なしで peer の next hop が変わる場合があるためです。`fib_multipath_hash_policy` 3 の hash field やハッシュの seed の変更、hash-threshold の nexthop group で gateway の neighbor が FAILED や INCOMPLETE になったとき（その next hop は選ばれなくなり、戻ると元に戻ります）、carrier の変化、device を落としたときの nexthop の削除などです。組み立て直しで uplink と next hop を引き直し、neighbor エントリーも作り直します。neighbor が flush された場合（carrier の変化など）もここで回復します。BD の peer は encap の next hop の keeper の宛先でもあるので、encap の宛先と同じ next hop の entry は、keeper も flush の約 200 ms 後に作り直し、carrier が戻るとすぐに解決し直します（[vrf.md](vrf.md#encap-の-next-hop-の-neighbour)）。これらの数え上げは `enable_stats` に関係なく働きます（`bum_uplink_resync`）。
 
-- 30 秒ごとの再試行。uplink を引けずに外れたスロット、AC の答えが割れて tc モードで動いている BD、組み立てが失敗した BD、lookup が答えを返さずに失敗したスロット、managed にできなかった next hop があるときだけ行います。これらはコピーを出さないのでカウンタでは分からず、原因の解消（AC の forwarding sysctl など）に通知が出ないこともあるためです。外れたスロットのログは、外れたときと原因が変わったときに警告を 1 回出し、再試行の間は debug レベルです。
+- 30 秒ごとの再試行。uplink を引けずに外れたスロット、AC の答えが割れて tc モードで動いている BD、組み立てが失敗した BD、lookup が答えを返さずに失敗したスロット、managed にできなかった next hop があるときだけ行います。managed にできなかった next hop 以外はコピーを出さないのでカウンタでは分からず、原因の解消（AC の forwarding sysctl など）に通知が出ないこともあるためです。managed にできなかった next hop のスロットはコピーを出すので、`BUM_EGRESS_NO_NEIGH` からも組み立て直しますが、BUM の通信がない間も再試行します。外れたスロットのログは、外れたときと原因が変わったときに警告を 1 回出し、再試行の間は debug レベルです。
 
 組み立て直しても devmap の中身が変わらず、実際の devmap にもエントリーが残っている BD は、map を差し替えず、neighbor エントリーの維持だけを行います（デバイスを登録解除すると kernel はそのエントリーを devmap から消すので、確認します）。原因の解消しない破棄（応答しない gateway など）が続いても、毎秒の組み立て直しの負荷はこの程度に収まります。外れたスロットの再試行も同じです。
 
