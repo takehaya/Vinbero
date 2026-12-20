@@ -119,7 +119,7 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 - `bpf_redirect`、`bpf_redirect_map`、`bpf_redirect_neigh`、`bpf_redirect_peer`、`bpf_xdp_output`
 - `bpf_xdp_adjust_meta`。同じ port の tc ingress の program は、XDP の metadata に書かれた出口の device と next hop へパケットを送ります ([forwarding_model.md](forwarding_model.md#decap-後の転送))。plugin が metadata を書けると、grant の無い VRF の interface にも送れてしまいます。plugin から tc の program へ値を渡す用途にも使えません
 
-プログラムは `SEC("xdp")` でなければなりません。`SEC("tc")` などのほかの型と、`SEC("xdp/devmap")`、`SEC("xdp/cpumap")`、`SEC("xdp.frags")` は拒否します。ELF が宣言するマップの型も、XDP の program が使えるもの (`HASH`、`ARRAY`、`LPM_TRIE`、`RINGBUF` などと、それらの per-CPU 版や LRU 版、map-in-map) に限ります。`STRUCT_OPS`、`SOCKMAP`、`SK_STORAGE` などは、使っていなくても拒否します。
+プログラムは `SEC("xdp")` でなければなりません。`SEC("tc")` などのほかの型と、`SEC("xdp/devmap")`、`SEC("xdp/cpumap")`、`SEC("xdp.frags")` は拒否します。ELF が宣言するマップの型も、XDP の program が使えるもの (`HASH`、`ARRAY`、`LPM_TRIE`、`RINGBUF` などと、それらの per-CPU 版や LRU 版、map-in-map) に限ります。`STRUCT_OPS`、`SK_STORAGE`、`CGROUP_ARRAY` などは、使っていなくても拒否します。map-in-map の内側のマップも同じです。
 
 `tailcall_epilogue` を通らない return の検査は簡易なものです。exit 命令の手前 64 命令以内に `tailcall_epilogue` か `bpf_tail_call` の呼び出しがあるかどうかだけを、命令の並び順で見ます。別の経路の呼び出しの近くにある素の return や、`bpf_tail_call` が失敗した後の素の return は通ってしまい、その経路のパケットは統計に数えられません。確実に数えるには `VINBERO_PLUGIN` を使ってください。
 
@@ -169,7 +169,7 @@ RO の 24 本のうち、vinbero 自身の program が書かない 21 本は `BP
 
 **起動時の load**: 登録の記録から load し直すときも、登録と同じ検査をします。以前の版で登録できた plugin でも、この節と「戻りの契約」の規則に反するもの (RO マップへの書き込み、種類をまたぐ tail call、`SEC("xdp")` 以外の program など) は起動時に拒否され、slot は空のままになります。理由は log に warning で出ます。更新の前に `vinbero plugin validate --type <種類>` で確かめてください。
 
-**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、aux の判別が読みます)、`fdb_map`、`headend_l2_ext_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer、callback の ctx 引数から読んだ pointer を通じた書き込みは止まりません。閉じるには構造の変更が要ります (たとえば plugin から戻った後の built-in が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
+**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、aux の判別が読みます)、`fdb_map`、`headend_l2_ext_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。閉じるには構造の変更が要ります (たとえば plugin から戻った後の built-in が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
 
 ### headend map の key
 

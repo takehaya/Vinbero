@@ -32,9 +32,13 @@ const (
 	// maxFlowInstructions is the kernel's limit on the length of a program
 	// (BPF_COMPLEXITY_LIMIT_INSNS).
 	maxFlowInstructions = 1_000_000
-	// maxFlowBlocks bounds the memory: every block keeps a state, of about a
-	// kilobyte when it holds spilled pointers.
+	// maxFlowBlocks bounds the memory: every block keeps a state, with an
+	// array of the stack slots (1.5 KiB) when it holds spilled pointers.
 	maxFlowBlocks = 1 << 16
+	// outerFrameWork is what remembering another function's frame costs, in
+	// steps. It is an array of the stack slots too, so this bounds how many
+	// there can be.
+	outerFrameWork = 1 << 10
 )
 
 type originFlags uint8
@@ -168,12 +172,10 @@ type flowFunc struct {
 	// outer is what the frames of the functions below this one on the call
 	// stack held when they called towards it, by the function of the frame.
 	outer map[int]*[flowStackSlots]origin
-	// detached marks a function that a helper may call, or one called from
-	// such a function. What outer says about a frame is then not complete.
+	// detached marks a function that may be called from a place that is not
+	// known, or one called from such a function. What outer says about a frame
+	// is then not complete.
 	detached bool
-	// iterated is what bpf_for_each_map_elem iterates over with this function
-	// as its callback.
-	iterated origin
 }
 
 // pluginFlow is the analysis of one program.
@@ -197,11 +199,12 @@ type pluginFlow struct {
 	// spilled is everything ever stored as 8 bytes to any stack frame, and
 	// stray the part stored where the slot is not known, which can be any.
 	spilled, stray origin
-	// callbackMaps is what a bpf_for_each_map_elem iterates over whose callback
-	// is not known: any of callbacks. The callback gets the map in R1 and
-	// pointers to a key and a value in it in R2 and R3.
-	callbackMaps origin
-	callbacks    map[int]struct{}
+	// callbacks are the functions whose address the program takes. anyArgs is
+	// what a helper may pass to one of them when it is not known to which;
+	// anyCalled says that there is such a call.
+	callbacks map[int]struct{}
+	anyArgs   flowState
+	anyCalled bool
 }
 
 // analyzePluginFlow runs the analysis to its fixed point. An error means that
@@ -388,21 +391,22 @@ func (f *pluginFlow) frame(fn int) origin {
 	return origin{stack: f.stacks.of([]stackPlace{{frame: fn}})}
 }
 
-// enterCallback enters a function whose address the program takes. The helper
-// that calls it passes the arguments, so they can be anything.
-func (f *pluginFlow) enterCallback(target int) {
-	f.callbacks[target] = struct{}{}
-	fn := f.function(target)
-	fn.detached = true
-	iterated := f.union(fn.iterated, f.callbackMaps)
-	st := flowState{}
+// enterDetached enters a function that is called from a place that is not known.
+func (f *pluginFlow) enterDetached(target int, args flowState) {
+	if fn := f.function(target); !fn.detached {
+		fn.detached = true
+		f.enqueueAll()
+	}
+	f.enterFunction(target, args)
+}
+
+// unknownArgs are the arguments of a call about which nothing is known.
+func unknownArgs() flowState {
+	var st flowState
 	for r := asm.R1; r <= asm.R5; r++ {
 		st.regs[r] = origin{flags: originUnknown}
 	}
-	for r := asm.R1; r <= asm.R3; r++ {
-		st.regs[r] = f.union(st.regs[r], iterated)
-	}
-	f.enterFunction(target, st)
+	return st
 }
 
 // flowTo joins st into the state before block and queues it when that grew.
@@ -448,8 +452,17 @@ func (f *pluginFlow) run() error {
 }
 
 // runUnreached analyses the instructions no path reached as functions of their
-// own, knowing nothing about their registers.
+// own, knowing nothing about their registers. A function whose address is taken
+// but never seen to reach a helper is one that something unknown may call.
 func (f *pluginFlow) runUnreached() error {
+	for target := range f.callbacks {
+		if f.owner[target] < 0 {
+			f.enterDetached(target, unknownArgs())
+		}
+	}
+	if err := f.run(); err != nil {
+		return err
+	}
 	for i := range f.ins {
 		if f.owner[i] >= 0 {
 			continue
@@ -659,6 +672,7 @@ func (f *pluginFlow) passFrames(callee, fn int, st *flowState) {
 		f.steps += flowStackSlots / 4
 		held := to.outer[frame]
 		if held == nil {
+			f.steps += outerFrameWork
 			held = new([flowStackSlots]origin)
 			to.outer[frame] = held
 			grew = true
@@ -694,32 +708,85 @@ func passesStack(st *flowState) bool {
 	return false
 }
 
-// enterForEach gives the callback of a bpf_for_each_map_elem the map in R1.
-func (f *pluginFlow) enterForEach(st *flowState) {
-	callback := st.regs[asm.R2]
+// callBack enters the function whose address is callback with args, as a helper
+// called by fn does while the frame of fn holds what st says.
+func (f *pluginFlow) callBack(callback origin, args flowState, fn int, st *flowState) {
 	if callback.code > 0 && !callback.unknown() {
 		target := int(callback.code) - 1
-		if f.grow(&f.function(target).iterated, st.regs[asm.R1]) {
-			f.enterCallback(target)
+		if passesStack(&args) {
+			f.passFrames(target, fn, st)
 		}
+		f.enterFunction(target, args)
 		return
 	}
-	if f.grow(&f.callbackMaps, st.regs[asm.R1]) {
+	// It can be any function the program takes the address of, also one that
+	// is only seen later (takeAddress).
+	if grew := f.join(&f.anyArgs, &args); grew || !f.anyCalled {
+		f.anyCalled = true
 		for target := range f.callbacks {
-			f.enterCallback(target)
+			f.enterDetached(target, f.anyArgs)
 		}
 	}
 }
 
-// enterCallee passes the arguments of a call to the BPF function it calls, and
-// registers the callbacks a program hands to helpers.
+// takeAddress records that the program takes the address of the function at
+// target.
+func (f *pluginFlow) takeAddress(target int) {
+	if _, known := f.callbacks[target]; known {
+		return
+	}
+	f.callbacks[target] = struct{}{}
+	if f.anyCalled {
+		f.enterDetached(target, f.anyArgs)
+	}
+}
+
+// enterCallbacks enters the callback that a helper or kfunc is given, with the
+// arguments it will get.
+func (f *pluginFlow) enterCallbacks(in *asm.Instruction, fn int, st *flowState) {
+	if in.IsBuiltinCall() {
+		args := flowState{}
+		switch asm.BuiltinFunc(in.Constant) {
+		case asm.FnLoop:
+			// callback(index, ctx)
+			args.regs[asm.R2] = st.regs[asm.R3]
+			f.callBack(st.regs[asm.R2], args, fn, st)
+			return
+		case asm.FnForEachMapElem:
+			// callback(map, key, value, ctx), with pointers into the map
+			for r := asm.R1; r <= asm.R3; r++ {
+				args.regs[r] = st.regs[asm.R1]
+			}
+			args.regs[asm.R4] = st.regs[asm.R3]
+			f.callBack(st.regs[asm.R2], args, fn, st)
+			return
+		case asm.FnTimerSetCallback:
+			// callback(map, key, value) of the map that holds the timer
+			for r := asm.R1; r <= asm.R3; r++ {
+				args.regs[r] = st.regs[asm.R1]
+			}
+			f.callBack(st.regs[asm.R2], args, fn, st)
+			return
+		}
+	}
+	for r := asm.R1; r <= asm.R5; r++ {
+		switch code := st.regs[r].code; {
+		case code > 0:
+			f.enterDetached(int(code)-1, unknownArgs())
+		case code == anyCode:
+			f.callBack(st.regs[r], unknownArgs(), fn, st)
+		}
+	}
+}
+
+// enterCallee passes the arguments of a call to the BPF function it calls or to
+// the callback it hands to a helper.
 func (f *pluginFlow) enterCallee(i, block, fn int, st *flowState) error {
 	in := &f.ins[i]
-	if in.IsBuiltinCall() && asm.BuiltinFunc(in.Constant) == asm.FnForEachMapElem {
-		f.enterForEach(st)
-		return nil
-	}
 	if !in.IsFunctionReference() {
+		if in.OpCode.JumpOp() == asm.Call {
+			f.enterCallbacks(in, fn, st)
+		}
 		return nil
 	}
 	target, ok, err := f.functionTarget(i)
@@ -727,7 +794,7 @@ func (f *pluginFlow) enterCallee(i, block, fn int, st *flowState) error {
 		return err
 	}
 	if in.IsLoadOfFunctionPointer() {
-		f.enterCallback(target)
+		f.takeAddress(target)
 		return nil
 	}
 	if passesStack(st) {
