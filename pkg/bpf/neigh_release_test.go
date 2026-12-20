@@ -349,7 +349,7 @@ func TestBumClaimDuringARelease(t *testing.T) {
 	}
 	main, walk := []netlink.Route{}, []netip.Addr{}
 	k, _ := newFakeKeeper(t, &main, &walk, &fakeNeighTable{}, zap.NewNop())
-	k.neigh = kernelNeighOps(neighProtocol)
+	useKernelNeighs(k)
 	k.unadopted = []int{netlink.FAMILY_V6}
 	claimed := make(chan error, 1)
 	k.beforeReleaseDel = func(NeighTarget) {
@@ -474,7 +474,7 @@ func TestEncapNeighKeeperGivesBackANoarpEntry(t *testing.T) {
 	}
 	main, walk := []netlink.Route{}, []netip.Addr{}
 	k, _ := newFakeKeeper(t, &main, &walk, &fakeNeighTable{}, zap.NewNop())
-	k.neigh = kernelNeighOps(neighProtocol)
+	useKernelNeighs(k)
 	k.unadopted = []int{netlink.FAMILY_V6}
 	if _, err := k.Sweep(); err != nil {
 		t.Fatal(err)
@@ -896,7 +896,7 @@ func TestEncapNeighKeeperLeavesWhatTheBUMSlotsRelease(t *testing.T) {
 	ReleaseNeighResolved(ifindex, bum)
 	main, walk := []netlink.Route{}, []netip.Addr{}
 	k, _ := newFakeKeeper(t, &main, &walk, &fakeNeighTable{}, zap.NewNop())
-	k.neigh = kernelNeighOps(neighProtocol)
+	useKernelNeighs(k)
 	runFakeKeeper(t, k)
 	if err := k.pass(); err != nil {
 		t.Fatal(err)
@@ -920,7 +920,7 @@ func TestEncapNeighKeeperDoesNotOwnABUMEntryMadeSinceTheList(t *testing.T) {
 	main := []netlink.Route{route("fc00:1::/32", "fe80::1", int(ifindex))}
 	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
 	k, _ := newFakeKeeper(t, &main, &walk, &fakeNeighTable{}, zap.NewNop())
-	k.neigh = kernelNeighOps(neighProtocol)
+	useKernelNeighs(k)
 	list := k.neigh.list
 	claimed := false
 	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
@@ -960,7 +960,7 @@ func TestEncapNeighKeeperHandsAnEntryToTheBUMSlots(t *testing.T) {
 	main := []netlink.Route{route("fc00:1::/32", "fe80::1", int(ifindex))}
 	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
 	k, _ := newFakeKeeper(t, &main, &walk, &fakeNeighTable{}, zap.NewNop())
-	k.neigh = kernelNeighOps(neighProtocol)
+	useKernelNeighs(k)
 	if _, err := k.Sweep(); err != nil {
 		t.Fatal(err)
 	}
@@ -1013,5 +1013,43 @@ func TestBumForgetsItsNexthopsWithoutANeighbourHook(t *testing.T) {
 	}
 	if want := []string{neighKey(up, nexthop)}; !slices.Equal(released, want) {
 		t.Errorf("released %v with the neighbour hook off, want %v", released, want)
+	}
+}
+
+// An entry a flood slot claims that the keeper makes again after a flush
+// carries bumNeighProtocol and is not the keeper's: it stays managed after
+// the slot gives it up and the keeper's destination moves away.
+func TestEncapNeighKeeperRemakesAClaimedEntryForTheBUMSlots(t *testing.T) {
+	inNewNetns(t)
+	ifindex := arpDummy(t, "nbumflush0")
+	gw := net.ParseIP("fe80::1")
+	t.Cleanup(func() { bumNeighClaims.Delete(neighKey(ifindex, gw)) })
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", int(ifindex))}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	k, _ := newFakeKeeper(t, &main, &walk, &fakeNeighTable{}, zap.NewNop())
+	useKernelNeighs(k)
+	if err := KeepNeighResolved(ifindex, gw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.NeighDel(&netlink.Neigh{LinkIndex: int(ifindex), Family: netlink.FAMILY_V6, IP: gw}); err != nil {
+		t.Fatal(err)
+	}
+	k.setFlag(false, true)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok, err := getNeighbour(ifindex, gw); err != nil || !ok || n.Protocol != bumNeighProtocol {
+		t.Fatalf("the entry made again: %+v found %v, %v; want protocol %d", n, ok, err, bumNeighProtocol)
+	}
+	ReleaseNeighResolved(ifindex, gw)
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", int(ifindex))}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok, err := getNeighbour(ifindex, gw); err != nil || !ok || !neighManaged(n.Neigh) {
+		t.Errorf("the entry after the slot gave it up and the destination moved: %+v found %v, %v; want it kept", n, ok, err)
 	}
 }

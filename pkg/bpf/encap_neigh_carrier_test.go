@@ -230,8 +230,8 @@ func TestEncapNeighKeeperCarrierFlap(t *testing.T) {
 }
 
 // A deleted entry of a next hop in the set is made again whoever made it
-// managed first; the keeper then owns it, but never removes one the BUM
-// flood slots hold. A deletion of an unrelated entry asks for no pass. When
+// managed first; the keeper then owns it, unless the BUM flood slots hold
+// it. A deletion of an unrelated entry asks for no pass. When
 // a device with next hops gets its carrier back, the unresolved managed
 // entries on it are marked again, and only those: not a resolved one, not
 // one without extern_learn (someone else's flags), not one on another
@@ -374,15 +374,15 @@ func TestEncapNeighKeeperWatchFlushAndCarrier(t *testing.T) {
 	failedNow(2, "fe80::1")
 	expect("a failure after the carrier went down again")
 	stop()
-	if _, mine := k.owned[bum]; !mine {
-		t.Errorf("the keeper does not own the BUM next hop it made again")
+	if _, mine := k.owned[bum]; mine {
+		t.Errorf("the keeper owns the BUM next hop it made again for the slots")
 	}
 	if _, mine := k.owned["2/fe80::4"]; mine {
 		t.Errorf("the keeper owns an entry someone else made")
 	}
 
-	// No destination uses the BUM next hop any more: the keeper stops
-	// owning it and leaves the entry.
+	// No destination uses the BUM next hop any more: the keeper leaves the
+	// entry.
 	walk = []netip.Addr{netip.MustParseAddr("fc00:1::1")}
 	for range sweepsBeforeRelease {
 		if _, err := k.Sweep(); err != nil {

@@ -474,7 +474,19 @@ func newFakeKeeper(t *testing.T, main *[]netlink.Route, walk *[]netip.Addr, nt *
 		},
 	}
 	k.neigh = nt.ops()
+	k.claim = func(ifindex uint32, ip net.IP) error { // the fake table has one protocol
+		_, err := makeNeighManaged(k.neigh, ifindex, ip)
+		return err
+	}
 	return k, &ruleGets
+}
+
+// useKernelNeighs has k keep the kernel's neighbour table.
+func useKernelNeighs(k *EncapNeighKeeper) {
+	k.neigh = kernelNeighOps(neighProtocol)
+	k.claim = func(ifindex uint32, ip net.IP) error {
+		return claimNeigh(kernelNeighOps(bumNeighProtocol), ifindex, ip)
+	}
 }
 
 // A write resolves only its new destinations; the neighbour table is listed

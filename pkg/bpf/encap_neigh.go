@@ -631,8 +631,11 @@ var bumNeighClaims sync.Map
 // bumNeighMu makes a claim with the read of its entry (KeepNeighResolved),
 // and the keeper's check of the claims with its delete (releaseLocked), one
 // step each: otherwise a slot could claim an entry, find it managed, and lose
-// it to a delete decided before the claim. It is taken inside the BUM sync's
-// mutex and the keeper's mu, and outside the keeper's pmu.
+// it to a delete decided before the claim. The keeper's check of the claims
+// with its change of an entry (makeManaged) is one step too. It is taken
+// inside the BUM sync's mutex and the keeper's mu, and outside the keeper's
+// pmu.
+
 var bumNeighMu sync.Mutex
 
 // ReleaseNeighResolved forgets the claim of a next hop KeepNeighResolved
@@ -774,6 +777,9 @@ type EncapNeighKeeper struct {
 	// bumKnown says the BUM devmap sync knows every next hop its flood
 	// slots use; before that an entry may be one a slot has not claimed yet.
 	bumKnown func() bool
+	// claim makes an entry a BUM flood slot claims the slots' (claimNeigh);
+	// tests replace it.
+	claim func(ifindex uint32, ip net.IP) error
 	// recheck and reprobe are what is left of a check of the neighbour
 	// entries that failed: every kept entry is to be checked again, and the
 	// unresolved ones on the devices in reprobe marked again.
@@ -1014,7 +1020,10 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 
 		unresolved: map[netip.Addr]bool{},
 		bumKnown:   mapOps.bumNeighsKnown,
-		reprobe:    map[uint32]struct{}{},
+		claim: func(ifindex uint32, ip net.IP) error {
+			return claimNeigh(kernelNeighOps(bumNeighProtocol), ifindex, ip)
+		},
+		reprobe: map[uint32]struct{}{},
 	}
 	k.routeSt = netlinksub.New(k.logger, "encap next hops: routes")
 	k.neighSt = netlinksub.New(k.logger, "encap next hops: neighbours")
@@ -1336,7 +1345,7 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 			}
 			// Flushed since the list: made below.
 		}
-		mine, err := makeNeighManaged(k.neigh, t.Ifindex, t.IP)
+		mine, err := k.makeManaged(t)
 		if err != nil {
 			k.warnOnce("keep "+key, "cannot keep an encapsulation next hop resolved", err,
 				zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
@@ -1355,6 +1364,20 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 		k.owned[key] = t
 	}
 	return errs
+}
+
+// makeManaged makes the entry of t managed (makeNeighManaged) and reports
+// whether it is the keeper's. One a BUM flood slot claims is made the
+// slots' (claimNeigh) and is not: made again after a flush with the
+// keeper's protocol, it would be deleted once the slot gave it up.
+// bumNeighMu keeps a claim from landing between the check and the change.
+func (k *EncapNeighKeeper) makeManaged(t NeighTarget) (bool, error) {
+	bumNeighMu.Lock()
+	defer bumNeighMu.Unlock()
+	if _, bum := bumNeighClaims.Load(t.key()); bum {
+		return false, k.claim(t.Ifindex, t.IP)
+	}
+	return makeNeighManaged(k.neigh, t.Ifindex, t.IP)
 }
 
 // applyLocked makes every next hop of the set managed, reading each device's
