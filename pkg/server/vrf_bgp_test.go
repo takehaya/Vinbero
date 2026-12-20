@@ -29,15 +29,24 @@ type fakeEvpnBridge struct {
 	enableCnt  int                        // ApplyBD calls that (re-)enabled, so the FDB is replayed
 	applyCnt   int                        // every ApplyBD call
 	disableCnt int                        // total DisableBD calls
-	refuse     func(vrfbgp.Binding) error // when set, a binding it refuses fails ApplyBD and changes nothing
+	refuse     func(vrfbgp.Binding) error // when set, a binding it refuses fails CheckBD and ApplyBD and changes nothing
+	applyErr   error                      // when set, ApplyBD fails with it and changes nothing (a SID that cannot be installed)
+}
+
+func (f *fakeEvpnBridge) CheckBD(b vrfbgp.Binding, _ uint16) error {
+	if f.refuse != nil {
+		return f.refuse(b)
+	}
+	return nil
 }
 
 func (f *fakeEvpnBridge) ApplyBD(b vrfbgp.Binding, bdID uint16, _ uint32) (bool, error) {
 	f.applyCnt++
-	if f.refuse != nil {
-		if err := f.refuse(b); err != nil {
-			return false, err
-		}
+	if err := f.CheckBD(b, bdID); err != nil {
+		return false, err
+	}
+	if f.applyErr != nil {
+		return false, f.applyErr
 	}
 	if f.enabled == nil {
 		f.enabled = make(map[uint16]bool)
@@ -1230,7 +1239,8 @@ func TestUpdateBinding_MaxPrefixesAloneSkipsEVPNReFire(t *testing.T) {
 	mgr := newEvpnTestMgr(t, map[string]vrf.Bridge{
 		"evi": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
-	coord := newEvpnCoordForTest(hook, mgr)
+	replays := 0
+	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(int) error { replays++; return nil }, zap.NewNop())
 	s := NewVrfBgpServer(mgr, nil, coord, nil, nil, nil)
 	if _, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
 		Bindings: []*v1.VrfBgpBinding{{
@@ -1241,6 +1251,9 @@ func TestUpdateBinding_MaxPrefixesAloneSkipsEVPNReFire(t *testing.T) {
 		}},
 	})); err != nil {
 		t.Fatalf("VrfBgpBind: %v", err)
+	}
+	if replays != 1 {
+		t.Fatalf("FDB replayed %d times by the first bind, want 1", replays)
 	}
 	priorEnable := hook.enableCnt
 	if _, err := s.UpdateBinding(context.Background(), connect.NewRequest(&v1.UpdateBindingRequest{
@@ -1255,6 +1268,9 @@ func TestUpdateBinding_MaxPrefixesAloneSkipsEVPNReFire(t *testing.T) {
 	}
 	if hook.enableCnt != priorEnable {
 		t.Errorf("update changing only MaxPrefixes must NOT re-enable the BD; enableCnt %d -> %d", priorEnable, hook.enableCnt)
+	}
+	if replays != 1 {
+		t.Errorf("update changing only MaxPrefixes replayed the FDB (%d replays, want 1)", replays)
 	}
 	if got := hook.bindings[100].MaxPrefixes; got != 5000 {
 		t.Errorf("the exporter holds max_prefixes %d, want the updated 5000", got)

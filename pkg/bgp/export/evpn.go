@@ -234,6 +234,35 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 	return err
 }
 
+// CheckBD reports why ApplyBD would refuse b for the bridge domain before it
+// installs anything, or nil. It changes nothing.
+func (e *EVPNExporter) CheckBD(b vrfbgp.Binding, bdID uint16) error {
+	_, err := e.checkBD(b.Normalize(), bdID)
+	return err
+}
+
+// checkBD is CheckBD for a normalized binding. It returns the base of
+// the binding's default locator.
+func (e *EVPNExporter) checkBD(b vrfbgp.Binding, bdID uint16) (remoteSrc string, err error) {
+	if _, err := bgp.ValidateIPv6NextHop(e.nextHop); err != nil {
+		return "", fmt.Errorf("vrf %q: bgp.global.next_hop %w", b.VRFName, err)
+	}
+	if bdID == 0 {
+		return "", fmt.Errorf("vrf %q: bd_id is required for EVPN auto advertise", b.VRFName)
+	}
+	if b.RD == "" {
+		return "", fmt.Errorf("vrf %q: rd is required for EVPN auto advertise", b.VRFName)
+	}
+	if b.DefaultLocator == "" {
+		return "", fmt.Errorf("vrf %q: default_locator is required for EVPN auto advertise", b.VRFName)
+	}
+	loc, ok := e.locators.Get(b.DefaultLocator)
+	if !ok {
+		return "", fmt.Errorf("vrf %q: unknown locator %q", b.VRFName, b.DefaultLocator)
+	}
+	return loc.Prefix.Masked().Addr().String(), nil
+}
+
 // ApplyBD makes a bridge domain eligible for EVPN auto-advertise: it mints the
 // End.DT2U (RT2 unicast) and End.DT2M (RT3 BUM flood) service SIDs from the
 // binding's default locator, installs them into sid_function_map keyed to the
@@ -244,33 +273,20 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 // bdID, or a binding without an RD or a default locator, is rejected. It is
 // idempotent: a re-enable whose advertisement-affecting fields are unchanged
 // leaves the SIDs and what is advertised in place, and only pushes again the
-// RT3 and the RT2s whose push failed; any real change re-enables cleanly (the
-// prior enablement is torn down first). enabled reports a (re-)enable: the
+// RT3 and the RT2s whose push failed; any real change installs the new SIDs,
+// then replaces the prior enablement. enabled reports a (re-)enable: the
 // bridge's FDB must then be replayed through OnLocalMAC, as the RT2s went
-// with the prior enablement. A binding that cannot be enabled is refused
-// before the prior enablement is touched.
+// with the prior enablement. An error, a SID that cannot be installed
+// included, leaves the prior enablement as it was.
 func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint32) (enabled bool, err error) {
 	// Normalize so the per-AF ExportRTsForFamily(FamilyEVPN) on b returns
 	// the synthesized EVPN RT list when a unit-test or legacy caller hands
 	// a binding whose Families map has not been populated.
 	b = b.Normalize()
-	if _, err := bgp.ValidateIPv6NextHop(e.nextHop); err != nil {
-		return false, fmt.Errorf("vrf %q: bgp.global.next_hop %w", b.VRFName, err)
+	remoteSrc, err := e.checkBD(b, bdID)
+	if err != nil {
+		return false, err
 	}
-	if bdID == 0 {
-		return false, fmt.Errorf("vrf %q: bd_id is required for EVPN auto advertise", b.VRFName)
-	}
-	if b.RD == "" {
-		return false, fmt.Errorf("vrf %q: rd is required for EVPN auto advertise", b.VRFName)
-	}
-	if b.DefaultLocator == "" {
-		return false, fmt.Errorf("vrf %q: default_locator is required for EVPN auto advertise", b.VRFName)
-	}
-	loc, ok := e.locators.Get(b.DefaultLocator)
-	if !ok {
-		return false, fmt.Errorf("vrf %q: unknown locator %q", b.VRFName, b.DefaultLocator)
-	}
-	remoteSrc := loc.Prefix.Masked().Addr().String()
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -284,9 +300,8 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 		e.refreshBDLocked(bdID, st, b)
 		return false, nil
 	}
-	// Replace any existing enablement so a re-enable updates cleanly.
-	e.disableBDLocked(bdID)
-
+	// Install the new SIDs before the prior enablement goes, so a failure
+	// leaves it working.
 	ref := bindingVRF(b)
 	dt2uSID, err := e.installL2SID(ref, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2U)
 	if err != nil {
@@ -302,6 +317,8 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 		}
 		return false, fmt.Errorf("vrf %q: install End.DT2M SID: %w", b.VRFName, err)
 	}
+	// Replace any existing enablement.
+	e.disableBDLocked(bdID)
 	st := &bdState{
 		binding:       b,
 		bridgeIfindex: bridgeIfindex,

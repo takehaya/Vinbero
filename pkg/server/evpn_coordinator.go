@@ -12,9 +12,12 @@ import (
 // *pkg/bgp/export.EVPNExporter satisfies it; it is nil unless EVPN
 // auto-advertise is on.
 type EvpnBridgeHook interface {
+	// CheckBD reports why ApplyBD would refuse b before it installs
+	// anything, or nil. It changes nothing.
+	CheckBD(b vrfbgp.Binding, bdID uint16) error
 	// ApplyBD enables the bridge domain, or brings an enabled one up to
 	// date with b; enabled reports a (re-)enable, after which the bridge's
-	// FDB must be replayed.
+	// FDB must be replayed. An error leaves the bridge domain as it was.
 	ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint32) (enabled bool, err error)
 	DisableBD(bdID uint16)
 	// SIDsForBD returns the sid_function_map keys the exporter installed for the
@@ -59,14 +62,25 @@ func NewEvpnCoordinator(exporter EvpnBridgeHook, facet func(vrfName string) (vrf
 	}
 }
 
+// Check reports why Enable would refuse the binding before it installs
+// anything (no RD, an unknown locator), or nil. A VRF without a bridge facet
+// has nothing to check.
+func (c *EvpnCoordinator) Check(b vrfbgp.Binding) error {
+	br, ok := c.facet(b.VRFName)
+	if !ok {
+		return nil
+	}
+	return c.exporter.CheckBD(b, br.BdID)
+}
+
 // Enable turns on EVPN auto-advertise for the binding's bridge domain, or
 // brings it up to date with the binding, and replays the bridge's existing
 // FDB as RT2 when the exporter (re-)enabled it. The bridge domain (bd_id +
 // ifindex) comes from the VRF's bridge facet; when the VRF has no facet yet it
 // is a no-op -- VrfBridgeAttach calls Enable again when the bridge arrives.
-// The exporter's error is returned: one that refuses the binding (no RD, an
-// unknown locator) leaves the bridge domain as it was. A replay failure is
-// only logged: live FDB events still cover what is learned afterwards.
+// The exporter's error is returned, and leaves the bridge domain as it was. A
+// replay failure is only logged: live FDB events still cover what is learned
+// afterwards.
 func (c *EvpnCoordinator) Enable(b vrfbgp.Binding) error {
 	br, ok := c.facet(b.VRFName)
 	if !ok {
@@ -95,12 +109,23 @@ func (c *EvpnCoordinator) Enable(b vrfbgp.Binding) error {
 }
 
 // EnableOrWarn is Enable for a caller that has no request to fail: the boot
-// pass, VrfBridgeAttach (the bridge is usable without auto-advertise), and
-// the restore of a binding a refused bind replaced. A failure is logged.
+// pass and VrfBridgeAttach (the bridge is usable without auto-advertise). A
+// failure is logged.
 func (c *EvpnCoordinator) EnableOrWarn(b vrfbgp.Binding) {
 	if err := c.Enable(b); err != nil {
 		c.logger.Warn("enable EVPN auto-advertise for bridge domain",
 			zap.String("vrf", b.VRFName), zap.Error(err))
+	}
+}
+
+// Restore enables prev again after the binding that replaced it was refused.
+// When prev cannot be enabled (its locator is gone), the bridge domain is
+// disabled instead of left advertising the refused binding.
+func (c *EvpnCoordinator) Restore(prev vrfbgp.Binding) {
+	if err := c.Enable(prev); err != nil {
+		c.logger.Warn("restore EVPN auto-advertise of the earlier binding; the bridge domain stays without it",
+			zap.String("vrf", prev.VRFName), zap.Error(err))
+		c.DisableVRF(prev.VRFName)
 	}
 }
 

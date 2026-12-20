@@ -195,7 +195,7 @@ func TestOnLocalMACFillsThePlaceAWithdrawFrees(t *testing.T) {
 	a := net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}
 	m2 := net.HardwareAddr{0xaa, 0, 0, 0, 0, 2}
 	m3 := net.HardwareAddr{0xaa, 0, 0, 0, 0, 3}
-	for _, m := range []net.HardwareAddr{a, m3, m2} {
+	for _, m := range []net.HardwareAddr{a, m3, {0xaa, 0, 0, 0, 0, 6}, {0xaa, 0, 0, 0, 0, 5}, {0xaa, 0, 0, 0, 0, 4}, m2} {
 		e.OnLocalMAC(100, m, true)
 	}
 	// A held-back MAC that leaves frees nothing.
@@ -209,5 +209,35 @@ func TestOnLocalMACFillsThePlaceAWithdrawFrees(t *testing.T) {
 	}
 	if got := pushedMACs(adv.pushed); !slices.Equal(got, []string{a.String(), m2.String()}) {
 		t.Errorf("RT2 pushed %v, want the held-back %s to take the freed place", got, m2)
+	}
+}
+
+// A re-enable whose SIDs cannot be installed leaves the prior enablement
+// working: its SIDs, its RT3 and its RT2s.
+func TestApplyBDKeepsThePriorEnablementWhenASIDFails(t *testing.T) {
+	for _, call := range []int{3, 4} { // the End.DT2U, then the End.DT2M of the re-enable
+		e, adv, sid := newTestEVPNExporter(t)
+		b := evpnTestBinding()
+		if err := e.EnableBD(b, 100, 10); err != nil {
+			t.Fatalf("EnableBD: %v", err)
+		}
+		e.OnLocalMAC(100, net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}, true)
+		before := e.SIDsForBD(100)
+		b.RD = "65000:101"
+		sid.failOnCall = call
+		if enabled, err := e.ApplyBD(b, 100, 10); err == nil || enabled {
+			t.Fatalf("ApplyBD = %v, %v; want the install failure", enabled, err)
+		}
+		if len(adv.withdrawnMcast) != 0 || len(adv.withdrawn) != 0 {
+			t.Errorf("call %d: withdrawn RT3 %d RT2 %d, want none", call, len(adv.withdrawnMcast), len(adv.withdrawn))
+		}
+		if got := e.SIDsForBD(100); !slices.Equal(got, before) {
+			t.Errorf("call %d: SIDs %v, want the prior %v", call, got, before)
+		}
+		for _, p := range before {
+			if slices.Contains(sid.deleted, p) {
+				t.Errorf("call %d: the prior SID %s was deleted", call, p)
+			}
+		}
 	}
 }

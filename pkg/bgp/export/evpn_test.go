@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -614,7 +615,7 @@ func TestRDForESI(t *testing.T) {
 }
 
 // MaxPrefixes bounds how many local MACs a bridge domain originates as RT2; a
-// withdraw frees headroom for a later MAC.
+// withdraw frees a place for a MAC that waits.
 func TestOnLocalMACMaxPrefixesCap(t *testing.T) {
 	e, adv, _ := newTestEVPNExporter(t)
 	b := evpnTestBinding()
@@ -631,10 +632,10 @@ func TestOnLocalMACMaxPrefixesCap(t *testing.T) {
 	if len(adv.pushed) != 2 {
 		t.Fatalf("MaxPrefixes=2 must cap RT2 at 2, got %d", len(adv.pushed))
 	}
-	// Withdraw one (frees headroom), then a new MAC advertises again.
+	// Withdrawing one lets the waiting MAC in; a new MAC then waits.
 	e.OnLocalMAC(100, macs[0], false)
 	e.OnLocalMAC(100, net.HardwareAddr{0xaa, 0, 0, 0, 0, 4}, true)
-	if len(adv.pushed) != 3 {
-		t.Errorf("freeing headroom must let a new MAC advertise; total pushed=%d, want 3", len(adv.pushed))
+	if got, want := pushedMACs(adv.pushed[2:]), []string{macs[2].String()}; !slices.Equal(got, want) {
+		t.Errorf("RT2 pushed %v after a withdraw, want the waiting %v", got, want)
 	}
 }

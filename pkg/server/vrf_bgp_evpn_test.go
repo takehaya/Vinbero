@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -26,27 +27,31 @@ func evpnBindRequest(vrfName, rt, loc string) *connect.Request[v1.VrfBgpBindRequ
 	})
 }
 
-// A bridge domain whose EVPN auto-advertise could not be enabled (its
-// locator was registered afterwards) is enabled by binding the same binding
-// again: the exporter, not the binding diff, decides what changed.
+// A binding restored at boot without EVPN auto-advertise (its locator was
+// registered afterwards) is stored and unchanged when the same binding is
+// bound again, which enables it: the exporter, not the binding diff, decides
+// what changed.
 func TestVrfBgpBindAgainEnablesEVPNAfterAFailedEnable(t *testing.T) {
-	locatorMissing := true
-	hook := &fakeEvpnBridge{refuse: func(b vrfbgp.Binding) error {
-		if locatorMissing {
-			return fmt.Errorf("unknown locator %q", b.DefaultLocator)
-		}
-		return nil
-	}}
+	hook := &fakeEvpnBridge{refuse: refuseLocator("LOC1")}
 	mgr := newEvpnTestMgr(t, map[string]vrf.Bridge{
 		"evi": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
-	s := NewVrfBgpServer(mgr, nil, newEvpnCoordForTest(hook, mgr), nil, nil, nil)
-	_, _ = s.VrfBgpBind(context.Background(), evpnBindRequest("evi", "65000:100", "LOC1"))
+	coord := newEvpnCoordForTest(hook, mgr)
+	s := NewVrfBgpServer(mgr, nil, coord, nil, nil, nil)
+	req := evpnBindRequest("evi", "65000:100", "LOC1")
+	restored, err := protoToBinding(req.Msg.GetBindings()[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Bind(restored); err != nil {
+		t.Fatal(err)
+	}
+	coord.EnableOrWarn(restored)
 	if hook.enabled[100] {
 		t.Fatal("the failing enable enabled the bridge domain")
 	}
-	locatorMissing = false
-	resp, err := s.VrfBgpBind(context.Background(), evpnBindRequest("evi", "65000:100", "LOC1"))
+	hook.refuse = nil
+	resp, err := s.VrfBgpBind(context.Background(), req)
 	if err != nil || len(resp.Msg.GetErrors()) != 0 {
 		t.Fatalf("VrfBgpBind: %v %v", err, resp.Msg.GetErrors())
 	}
@@ -133,5 +138,97 @@ func TestVrfBgpBindWithoutAFacetDoesNotReachTheExporter(t *testing.T) {
 	}
 	if hook.applyCnt != 0 {
 		t.Errorf("ApplyBD called %d times for a VRF without a bridge facet", hook.applyCnt)
+	}
+}
+
+// newEvpnPersistServer is a server over an L3VPN exporter, an EVPN exporter
+// and a state file, whose VRF "evi" has a bridge and is bound with the EVPN
+// route target 65000:100.
+func newEvpnPersistServer(t *testing.T) (*VrfBgpServer, *vrfbgp.Manager, *fakeBindingStore, *fakeVrfExporter, *fakeEvpnBridge) {
+	t.Helper()
+	hook := &fakeEvpnBridge{}
+	mgr := newEvpnTestMgr(t, map[string]vrf.Bridge{
+		"evi": {Name: "br100", BdID: 100, Ifindex: 5},
+	})
+	store := &fakeBindingStore{}
+	mgr.SetStore(store)
+	exp := &fakeVrfExporter{}
+	s := NewVrfBgpServer(mgr, exp, newEvpnCoordForTest(hook, mgr), nil, nil, nil)
+	if resp, err := s.VrfBgpBind(context.Background(), evpnBindRequest("evi", "65000:100", "LOC1")); err != nil || len(resp.Msg.GetErrors()) != 0 {
+		t.Fatalf("VrfBgpBind: %v %v", err, resp.Msg.GetErrors())
+	}
+	return s, mgr, store, exp, hook
+}
+
+func evpnExportRTs(b vrfbgp.Binding) []string { return b.ExportRTsForFamily(bgp.FamilyEVPN) }
+
+// What EVPN auto-advertise refuses is found before the L3VPN exporter gets
+// the binding, so a refused bind does not withdraw and advertise again the
+// VRF's VPN routes.
+func TestVrfBgpBindChecksEVPNBeforeTheL3VPNExporter(t *testing.T) {
+	s, _, _, exp, hook := newEvpnPersistServer(t)
+	hook.refuse = refuseLocator("LOCX")
+	added := len(exp.added)
+	resp, err := s.VrfBgpBind(context.Background(), evpnBindRequest("evi", "65000:200", "LOCX"))
+	if err != nil || len(resp.Msg.GetErrors()) != 1 {
+		t.Fatalf("VrfBgpBind: %v %v, want one error", err, resp.Msg.GetErrors())
+	}
+	if len(exp.added) != added || len(exp.removed) != 0 {
+		t.Errorf("the refused bind reached the L3VPN exporter: added %v removed %v", exp.added[added:], exp.removed)
+	}
+}
+
+// A bind whose state file cannot be written does not reach the EVPN
+// exporter: what it advertises, and which MACs max_prefixes admits, stay.
+func TestVrfBgpBindNotSavedLeavesEVPNAlone(t *testing.T) {
+	s, _, store, _, hook := newEvpnPersistServer(t)
+	store.setErr(errors.New("no space left on device"))
+	applied := hook.applyCnt
+	resp, err := s.VrfBgpBind(context.Background(), evpnBindRequest("evi", "65000:200", "LOC1"))
+	if err != nil || len(resp.Msg.GetErrors()) != 1 {
+		t.Fatalf("VrfBgpBind: %v %v, want one error", err, resp.Msg.GetErrors())
+	}
+	if hook.applyCnt != applied || hook.disableCnt != 0 {
+		t.Errorf("the bind that was not saved reached the EVPN exporter: %d applies, %d disables", hook.applyCnt-applied, hook.disableCnt)
+	}
+}
+
+// An enable that fails after the check (a SID that cannot be installed)
+// refuses the bind, and the state file, the L3VPN exporter and the manager
+// keep the earlier binding.
+func TestVrfBgpBindRestoresEverythingWhenTheEVPNEnableFails(t *testing.T) {
+	s, mgr, store, exp, hook := newEvpnPersistServer(t)
+	hook.applyErr = errors.New("install End.DT2U SID")
+	resp, err := s.VrfBgpBind(context.Background(), evpnBindRequest("evi", "65000:200", "LOC1"))
+	if err != nil || len(resp.Msg.GetErrors()) != 1 {
+		t.Fatalf("VrfBgpBind: %v %v, want one error", err, resp.Msg.GetErrors())
+	}
+	want := []string{"65000:100"}
+	if b, _ := mgr.Get("evi"); !slices.Equal(evpnExportRTs(b), want) {
+		t.Errorf("manager holds %v, want %v", evpnExportRTs(b), want)
+	}
+	if got := evpnExportRTs(exp.enabled["evi"]); !slices.Equal(got, want) {
+		t.Errorf("L3VPN exporter holds %v, want %v", got, want)
+	}
+	if got := evpnExportRTs(hook.bindings[100]); !slices.Equal(got, want) || !hook.enabled[100] {
+		t.Errorf("EVPN exporter holds %v (enabled %v), want %v", got, hook.enabled[100], want)
+	}
+	requireSavedMatches(t, store, mgr, "refused bind")
+}
+
+// Restoring a binding that cannot be enabled any more disables the bridge
+// domain, instead of leaving it advertising the binding that was refused.
+func TestEvpnCoordinatorRestoreDoesNotKeepTheRefusedBinding(t *testing.T) {
+	s, mgr, _, _, hook := newEvpnPersistServer(t)
+	prev, _ := mgr.Get("evi")
+	refused := prev
+	refused.RD, refused.DefaultLocator = "65100:200", "LOC2"
+	if err := s.evpn.Enable(refused); err != nil {
+		t.Fatal(err)
+	}
+	hook.refuse = refuseLocator("LOC1")
+	s.evpn.Restore(prev)
+	if hook.enabled[100] {
+		t.Errorf("the bridge domain still advertises %+v", hook.bindings[100])
 	}
 }

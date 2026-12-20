@@ -1150,8 +1150,8 @@ func startBGPExporters(
 		// EVPN auto-advertise for boot-provisioned bridge domains: the runtime
 		// paths (VrfBridgeAttach / commitBinding) never ran for facets that
 		// came from the state file or the config, so enable them here. This
-		// must run after startBGPSpeaker (the RT3 push needs a started session
-		// -- it is not retried on failure) and after SetMACSink above (the FDB
+		// must run after startBGPSpeaker (the RT3 push needs a started session;
+		// one that fails waits for the next bind) and after SetMACSink above (the FDB
 		// replay reaches the exporter only once the sink is wired).
 		for _, b := range vrfBgpMgr.List() {
 			if len(b.ExportRTsForFamily(bgp.FamilyEVPN)) > 0 {

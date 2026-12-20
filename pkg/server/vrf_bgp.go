@@ -253,8 +253,8 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 // before the manager holds it. A success means the binding is applied and
 // saved; an error means the bindings in the manager and in the state file
 // are unchanged, and so is the exporter unless the error says restoring it
-// failed. The EVPN auto-advertise of the VRF's bridge domain is put back as
-// the previous binding had it (a failure to is logged).
+// failed. The EVPN auto-advertise of the VRF's bridge domain stays as the
+// previous binding had it.
 //
 // The VRF object is ensured and saved first, so the exporter installs the
 // binding's SIDs for that object (Binding.VRFID) with its vrf_id on disk. A
@@ -317,57 +317,59 @@ func (s *VrfBgpServer) dropRefusedVRF(v vrf.VRF) {
 	mgr.TrySave()
 }
 
-// applyBinding hands updated to the exporter and the EVPN coordinator, saves
-// it and binds it, undoing both when a later step fails.
+// applyBinding hands updated to the exporter, saves it, hands it to the EVPN
+// coordinator and binds it, undoing the earlier steps when a later one fails.
+// What EVPN auto-advertise would refuse is checked first, so it does not
+// cost the VRF the routes it advertises now. EVPN comes after the save: its
+// failures leave the bridge domain as it was, so neither a state file that
+// cannot be written nor a refused enable touches the RT2s and RT3.
+//
+// A binding with EVPN export RTs reaches the coordinator on every bind,
+// changed or not: the exporter compares it with what it advertises, so
+// binding the same binding again enables one whose enable failed (a locator
+// registered afterwards) and pushes again an RT3 or RT2 whose push failed. A
+// binding without them is left to notifyBindingCommit, which disables the
+// bridge domain once the binding is committed.
 func (s *VrfBgpServer) applyBinding(updated, prev vrfbgp.Binding, existed bool) error {
+	evpn := s.evpn != nil && len(updated.ExportRTsForFamily(bgp.FamilyEVPN)) > 0
+	if evpn {
+		if err := s.evpn.Check(updated); err != nil {
+			return fmt.Errorf("EVPN auto advertise: %w", err)
+		}
+	}
 	undoExporter, err := s.applyExporterBinding(updated, prev, existed)
 	if err != nil {
 		return err
 	}
-	if err := s.applyEvpnBinding(updated); err != nil {
-		s.restoreEvpnBinding(updated, prev, existed)
-		return undoExporter(fmt.Errorf("EVPN auto advertise: %w", err))
-	}
-	undo := func(err error) error {
-		s.restoreEvpnBinding(updated, prev, existed)
-		return undoExporter(err)
-	}
 	if err := s.mgr.SaveWith(updated); err != nil {
-		return undo(fmt.Errorf("binding of vrf %q not changed: %w: %v", updated.VRFName, errBindingNotSaved, err))
+		return undoExporter(fmt.Errorf("binding of vrf %q not changed: %w: %v", updated.VRFName, errBindingNotSaved, err))
 	}
-	if err := s.mgr.Bind(updated); err != nil {
+	undoSave := func(err error) error {
 		if serr := s.mgr.Save(); serr != nil {
 			err = fmt.Errorf("%w; the state file still holds the rejected binding: %v", err, serr)
 		}
-		return undo(err)
+		return undoExporter(err)
+	}
+	if evpn {
+		if err := s.evpn.Enable(updated); err != nil {
+			return undoSave(fmt.Errorf("EVPN auto advertise: %w", err))
+		}
+	}
+	if err := s.mgr.Bind(updated); err != nil {
+		if evpn {
+			s.restoreEvpnBinding(updated, prev, existed)
+		}
+		return undoSave(err)
 	}
 	return nil
 }
 
-// applyEvpnBinding hands a binding with EVPN export RTs to the EVPN
-// coordinator, on every bind, changed or not: the exporter compares it with
-// what it advertises, so binding the same binding again enables one whose
-// enable failed (a locator registered afterwards) and pushes again an RT3
-// or RT2 whose push failed. Its error refuses the bind. A binding without
-// EVPN export RTs is left to notifyBindingCommit, which disables the bridge
-// domain once the binding is committed.
-func (s *VrfBgpServer) applyEvpnBinding(updated vrfbgp.Binding) error {
-	if s.evpn == nil || len(updated.ExportRTsForFamily(bgp.FamilyEVPN)) == 0 {
-		return nil
-	}
-	return s.evpn.Enable(updated)
-}
-
 // restoreEvpnBinding puts the bridge domain back as prev had it, after
-// updated was refused: prev's EVPN auto-advertise again, or none. An enable
-// refused before it touched anything leaves prev's in place, which this
-// then finds unchanged.
+// updated was enabled and then refused: prev's EVPN auto-advertise again, or
+// none.
 func (s *VrfBgpServer) restoreEvpnBinding(updated, prev vrfbgp.Binding, existed bool) {
-	if s.evpn == nil || len(updated.ExportRTsForFamily(bgp.FamilyEVPN)) == 0 {
-		return
-	}
 	if existed && len(prev.ExportRTsForFamily(bgp.FamilyEVPN)) > 0 {
-		s.evpn.EnableOrWarn(prev)
+		s.evpn.Restore(prev)
 		return
 	}
 	s.evpn.DisableVRF(updated.VRFName)
