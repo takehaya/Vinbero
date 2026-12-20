@@ -12,7 +12,10 @@ import (
 // *pkg/bgp/export.EVPNExporter satisfies it; it is nil unless EVPN
 // auto-advertise is on.
 type EvpnBridgeHook interface {
-	EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint32) error
+	// ApplyBD enables the bridge domain, or brings an enabled one up to
+	// date with b; enabled reports a (re-)enable, after which the bridge's
+	// FDB must be replayed.
+	ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint32) (enabled bool, err error)
 	DisableBD(bdID uint16)
 	// SIDsForBD returns the sid_function_map keys the exporter installed for the
 	// bd (End.DT2U + End.DT2M), so VrfBridgeDetach can exclude these
@@ -26,7 +29,9 @@ type EvpnBridgeHook interface {
 // bridge facet and a binding with EVPN export RTs, so every mutation that can
 // change either side (VrfBridgeAttach / VrfBridgeDetach, VrfBgpBind /
 // VrfBgpUnbind, RT mutations through commitBinding, and the boot pass) calls
-// Enable or Disable here. Centralizing the enable (EnableBD + FDB replay)
+// Enable or Disable here. Every bind of a binding with EVPN export RTs calls
+// Enable, changed or not: the exporter decides what changed, and a bind of
+// the same binding pushes again what failed to go out before. Centralizing the enable (EnableBD + FDB replay)
 // sequence in one place keeps the replay ordering and the teardown symmetric
 // regardless of which side of the VRF changed.
 //
@@ -54,8 +59,9 @@ func NewEvpnCoordinator(exporter EvpnBridgeHook, facet func(vrfName string) (vrf
 	}
 }
 
-// Enable turns on EVPN auto-advertise for the binding's bridge domain and
-// replays the bridge's existing FDB as RT2. The bridge domain (bd_id +
+// Enable turns on EVPN auto-advertise for the binding's bridge domain, or
+// brings it up to date with the binding, and replays the bridge's existing
+// FDB as RT2 when the exporter (re-)enabled it. The bridge domain (bd_id +
 // ifindex) comes from the VRF's bridge facet; when the VRF has no facet yet it
 // is a no-op -- VrfBridgeAttach calls Enable again when the bridge arrives.
 // Both steps are non-fatal: the bridge is usable regardless, it just won't
@@ -71,9 +77,15 @@ func (c *EvpnCoordinator) Enable(b vrfbgp.Binding) {
 		zap.String("vrf", b.VRFName), zap.Uint16("bd_id", br.BdID),
 		zap.String("bridge", br.Name),
 	}
-	if err := c.exporter.EnableBD(b, br.BdID, br.Ifindex); err != nil {
+	enabled, err := c.exporter.ApplyBD(b, br.BdID, br.Ifindex)
+	if err != nil {
 		c.logger.Warn("enable EVPN auto-advertise for bridge domain",
 			append(fields, zap.Error(err))...)
+		return
+	}
+	if !enabled {
+		// Already enabled with the same advertisements: its RT2s are the
+		// MACs the exporter follows, so no replay (O(MACs) per bind).
 		return
 	}
 	if err := c.replayFDB(int(br.Ifindex)); err != nil {

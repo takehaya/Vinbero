@@ -26,6 +26,7 @@ type fakeEVPNAdv struct {
 	pushedES       []bgp.EVPNRoute
 	withdrawnES    []bgp.EVPNESKey
 	pushErr        error
+	mcastErr       error // fails the RT3 pushes only
 }
 
 func (f *fakeEVPNAdv) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
@@ -44,6 +45,9 @@ func (f *fakeEVPNAdv) WithdrawEVPNMac(_ context.Context, key bgp.EVPNMACKey) err
 func (f *fakeEVPNAdv) PushEVPNInclusiveMulticast(_ context.Context, r bgp.EVPNRoute) error {
 	if f.pushErr != nil {
 		return f.pushErr
+	}
+	if f.mcastErr != nil {
+		return f.mcastErr
 	}
 	f.pushedMcast = append(f.pushedMcast, r)
 	return nil

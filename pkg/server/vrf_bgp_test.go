@@ -20,24 +20,48 @@ import (
 
 // fakeEvpnBridge records the EVPN coordinator's exporter calls so the
 // binding-axis tests can assert which bridge domains were enabled / disabled.
+// Like the exporter, it (re-)enables a bridge domain only when the binding
+// changes what is advertised (RD, default locator, EVPN export RTs).
 type fakeEvpnBridge struct {
-	enabled    map[uint16]bool // bd_ids currently enabled
-	disabled   []uint16        // each DisableBD's bd_id, in order
-	enableCnt  int             // total EnableBD calls (for replay-storm tests)
-	disableCnt int             // total DisableBD calls
+	enabled    map[uint16]bool           // bd_ids currently enabled
+	bindings   map[uint16]vrfbgp.Binding // the binding each bd_id last got
+	disabled   []uint16                  // each DisableBD's bd_id, in order
+	enableCnt  int                       // ApplyBD calls that (re-)enabled, so the FDB is replayed
+	applyCnt   int                       // every ApplyBD call
+	disableCnt int                       // total DisableBD calls
+	err        error                     // when set, ApplyBD fails and changes nothing
 }
 
-func (f *fakeEvpnBridge) EnableBD(_ vrfbgp.Binding, bdID uint16, _ uint32) error {
+func (f *fakeEvpnBridge) ApplyBD(b vrfbgp.Binding, bdID uint16, _ uint32) (bool, error) {
+	f.applyCnt++
+	if f.err != nil {
+		return false, f.err
+	}
 	if f.enabled == nil {
 		f.enabled = make(map[uint16]bool)
+		f.bindings = make(map[uint16]vrfbgp.Binding)
+	}
+	prev, had := f.bindings[bdID]
+	f.bindings[bdID] = b
+	if had && f.enabled[bdID] && prev.RD == b.RD && prev.DefaultLocator == b.DefaultLocator &&
+		sameSet(prev.ExportRTsForFamily(bgp.FamilyEVPN), b.ExportRTsForFamily(bgp.FamilyEVPN)) {
+		return false, nil
 	}
 	f.enabled[bdID] = true
 	f.enableCnt++
-	return nil
+	return true, nil
+}
+
+func sameSet(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }
 
 func (f *fakeEvpnBridge) DisableBD(bdID uint16) {
 	delete(f.enabled, bdID)
+	delete(f.bindings, bdID)
 	f.disabled = append(f.disabled, bdID)
 	f.disableCnt++
 }
@@ -1190,8 +1214,8 @@ func TestVrfBgpBind_FacetWithoutEvpnFamilySkipsEnable(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("VrfBgpBind: %v", err)
 	}
-	if hook.enableCnt != 0 || hook.enabled[100] {
-		t.Errorf("bind on a facet-carrying VRF without FamilyEVPN must NOT call EnableBD (would push empty-RT RT3); enableCnt=%d enabled=%v", hook.enableCnt, hook.enabled)
+	if hook.applyCnt != 0 || hook.enabled[100] {
+		t.Errorf("bind on a facet-carrying VRF without FamilyEVPN must NOT call ApplyBD (would push empty-RT RT3); applyCnt=%d enabled=%v", hook.applyCnt, hook.enabled)
 	}
 }
 
@@ -1229,37 +1253,6 @@ func TestUpdateBinding_MaxPrefixesAloneSkipsEVPNReFire(t *testing.T) {
 	}
 	if hook.enableCnt != priorEnable {
 		t.Errorf("update changing only MaxPrefixes must NOT re-fire EnableBD; enableCnt %d -> %d", priorEnable, hook.enableCnt)
-	}
-}
-
-// V8 regression: sameRouteTargets compares RouteTargets as a set so a
-// reorder (proto map iteration is unspecified across reconcile cycles) does
-// not trip evpnFieldsChanged and trigger replayFDB on every reconcile.
-func TestSameRouteTargets_OrderInsensitive(t *testing.T) {
-	a := []vrfbgp.RouteTarget{
-		{RT: "65000:100", Direction: vrfbgp.DirectionImport},
-		{RT: "65000:200", Direction: vrfbgp.DirectionExport},
-	}
-	b := []vrfbgp.RouteTarget{
-		{RT: "65000:200", Direction: vrfbgp.DirectionExport},
-		{RT: "65000:100", Direction: vrfbgp.DirectionImport},
-	}
-	if !sameRouteTargets(a, b) {
-		t.Error("sameRouteTargets must treat a reorder of the same RT set as equal")
-	}
-	c := []vrfbgp.RouteTarget{
-		{RT: "65000:100", Direction: vrfbgp.DirectionImport},
-		{RT: "65000:201", Direction: vrfbgp.DirectionExport}, // different RT
-	}
-	if sameRouteTargets(a, c) {
-		t.Error("sameRouteTargets must distinguish different RT sets")
-	}
-	d := []vrfbgp.RouteTarget{
-		{RT: "65000:100", Direction: vrfbgp.DirectionImport},
-		{RT: "65000:200", Direction: vrfbgp.DirectionImport}, // different direction
-	}
-	if sameRouteTargets(a, d) {
-		t.Error("sameRouteTargets must distinguish RTs with different directions")
 	}
 }
 

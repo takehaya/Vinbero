@@ -300,6 +300,8 @@ EVPN / L2VPN の bridge domain も VRF オブジェクトの facet です。End.
 
 EVPN auto-advertise が有効な場合、bridge facet と EVPN export RT 付きの binding が両方そろった時点で RT3 広告と FDB replay (RT2) が走ります。coordinator は binding の VRF 名から facet を引いて bd_id と bridge ifindex を得るので、bd の数値 join はどこにもありません。
 
+EVPN export RT 付きの binding の bind は、内容が前と同じでも毎回 exporter に渡します。RD、`default_locator`、EVPN の export RT、bridge が前と同じなら、SID も広告も作り直さず、送れていない RT3 と RT2 (MAC) だけを送り直します。locator が無くて有効にできなかった binding は、locator を登録してから同じ内容で bind すれば広告を始めます。FDB replay は exporter が有効にし直したときだけ走ります。
+
 ## lifecycle
 
 ### 作成

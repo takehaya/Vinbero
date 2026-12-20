@@ -223,7 +223,11 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 				s.evpn.Disable(v.Bridge.BdID)
 			}
 		}
-		if hasEvpn && !evpnRemoved && evpnFieldsChanged(existed, prev, updated) {
+		if hasEvpn {
+			// Every bind, changed or not: the exporter compares with what it
+			// advertises, so a binding whose enable failed (a locator made
+			// afterwards) or whose RT3 push failed is retried by binding it
+			// again.
 			s.evpn.Enable(updated)
 		}
 	}
@@ -406,9 +410,8 @@ func mupUplinkFieldsChanged(prev, updated vrfbgp.Binding) bool {
 
 // mupGTP4SrcFieldsChanged reports whether a binding mutation affects the MUP
 // GTP4 downlink source embed, so an unrelated edit (a vpnv4 RT add, a
-// max_prefixes change) does not walk the T1ST table. Unlike
-// evpnFieldsChanged this guards noise, not a replay storm: the walk is local
-// no-op-compare reconciliation with no BGP origination. A binding whose RD
+// max_prefixes change) does not walk the T1ST table. This guards noise: the
+// walk is local no-op-compare reconciliation with no BGP origination. A binding whose RD
 // duplicates another's can still flip the embed off without tripping this
 // predicate (BindingByRD turns ambiguous); that corner self-heals on the
 // next MUP route event and RD duplication is already documented misuse.
@@ -421,61 +424,6 @@ func mupGTP4SrcFieldsChanged(existed bool, prev, updated vrfbgp.Binding) bool {
 	}
 	// An RD move carries the prefix to a different session set.
 	return updated.MupGTP4SourcePrefix.IsValid() && prev.RD != updated.RD
-}
-
-// evpnFieldsChanged reports whether any EVPN-origination field differs
-// between prev and updated, so an unrelated mutation (e.g. AddRouteTarget
-// on vpnv4) does not re-drive Enable and trigger an FDB replay.
-// MaxPrefixes is excluded: it caps RT2 origination per-event but does not
-// alter the BD's RT3 or the SIDs, so a cap-only update would only flap
-// O(N MACs) for no advertisement change. A first-bind (existed=false)
-// always counts as changed.
-func evpnFieldsChanged(existed bool, prev, updated vrfbgp.Binding) bool {
-	if !existed {
-		return true
-	}
-	if prev.RD != updated.RD ||
-		prev.DefaultLocator != updated.DefaultLocator {
-		return true
-	}
-	return !sameRouteTargets(prev.Families[bgp.FamilyEVPN].RouteTargets, updated.Families[bgp.FamilyEVPN].RouteTargets)
-}
-
-// sameRouteTargets compares two RT lists as sets (RT + Direction). Each list
-// is first DedupeRouteTargets'd so a duplicate RT with split direction bits
-// (e.g. one wire payload carrying "65000:1 import" + "65000:1 export") does
-// not show as a length mismatch against a canonical "65000:1 both"; then the
-// canonical lists are sorted so proto map iteration reorders do not trip
-// EVPN re-enable (replayFDB → RT2 storm).
-func sameRouteTargets(a, b []vrfbgp.RouteTarget) bool {
-	ac := vrfbgp.DedupeRouteTargets(append([]vrfbgp.RouteTarget(nil), a...))
-	bc := vrfbgp.DedupeRouteTargets(append([]vrfbgp.RouteTarget(nil), b...))
-	if len(ac) != len(bc) {
-		return false
-	}
-	less := func(x, y vrfbgp.RouteTarget) int {
-		if x.RT != y.RT {
-			if x.RT < y.RT {
-				return -1
-			}
-			return 1
-		}
-		if x.Direction != y.Direction {
-			if x.Direction < y.Direction {
-				return -1
-			}
-			return 1
-		}
-		return 0
-	}
-	slices.SortFunc(ac, less)
-	slices.SortFunc(bc, less)
-	for i := range ac {
-		if ac[i] != bc[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *VrfBgpServer) VrfBgpBind(
