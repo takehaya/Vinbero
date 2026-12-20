@@ -806,13 +806,8 @@ func bringUpDaemonDataPlane(
 		if err := restoreVRFs(cfg.VRFs, bindingVRFs, bgpEnabled, vrfBgpMgr.VRF(), vin.GetMapOperations(), vin.GetMapOperations(), vin.GetResourceManager(), lg); err != nil {
 			return err
 		}
-		if bgpEnabled {
-			if err := purgeBGPHeadends(vin.GetMapOperations(), cfg.BGP.Global.LocalASN, cfg.Setting.GracefulRestart.Enabled, lg); err != nil {
-				return err
-			}
-			if err := purgeBGPEVPN(vin.GetMapOperations(), cfg.BGP.Global.LocalASN, lg); err != nil {
-				return err
-			}
+		if err := purgeEarlierBGPState(vin.GetMapOperations(), bgpEnabled, cfg.BGP.Global.LocalASN, cfg.Setting.GracefulRestart.Enabled, lg); err != nil {
+			return err
 		}
 		// After the EVPN sweep, which removes what the applier wrote under
 		// the earlier peer index layout: what is left there stops the start.
@@ -1547,6 +1542,51 @@ func finalizeRestoredVRFs(declared, held []string, mgr *vrf.Manager, prog vrf.Pr
 		return fmt.Errorf("vrf: %w", err)
 	}
 	lg.Info("VRF ingress classification programmed", zap.Int("vrfs", len(mgr.List())))
+	return nil
+}
+
+// purgeEarlierBGPState removes, before the data plane is attached, what an
+// earlier run's BGP applier left in the pinned maps. First the entries of
+// every other ASN a BGP applier's owner records (purgeOtherBGPASNs): with
+// local_asn changed, no applier of this run sweeps them, and they would keep
+// forwarding and refuse this run's writes and removals for the same prefix,
+// MAC or peer. Then those of localASN (purgeBGPHeadends, purgeBGPEVPN).
+// Only when BGP is enabled.
+func purgeEarlierBGPState(ops apply.PurgeOps, bgpEnabled bool, localASN uint32, gracefulRestart bool, lg *zap.Logger) error {
+	if !bgpEnabled {
+		return nil
+	}
+	if err := purgeOtherBGPASNs(ops, localASN, lg); err != nil {
+		return err
+	}
+	if err := purgeBGPHeadends(ops, localASN, gracefulRestart, lg); err != nil {
+		return err
+	}
+	return purgeBGPEVPN(ops, localASN, lg)
+}
+
+// purgeOtherBGPASNs removes everything the BGP applier of each ASN other
+// than localASN wrote (apply.PurgeBuiltinASN), and logs each ASN it removed
+// entries of. Without graceful restart's exception: no applier of this run
+// would sweep what is not delivered again. A failure is fatal.
+func purgeOtherBGPASNs(ops apply.PurgeOps, localASN uint32, lg *zap.Logger) error {
+	asns, err := apply.BuiltinOwnerASNs(ops)
+	if err != nil {
+		return fmt.Errorf("find the entries of an earlier run's BGP applier: %w", err)
+	}
+	for _, asn := range asns {
+		if asn == localASN {
+			continue
+		}
+		n, err := apply.PurgeBuiltinASN(ops, asn, lg)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			lg.Info("removed the entries an earlier run's BGP applier wrote under another ASN; BGP installs them again as routes arrive",
+				zap.Uint32("earlier_asn", asn), zap.Uint32("local_asn", localASN), zap.Int("entries", n))
+		}
+	}
 	return nil
 }
 
