@@ -48,7 +48,7 @@ func mustBootPolicy(t *testing.T, path string, cfg config.VRFsConfig) *policyNod
 
 func (n *policyNode) set(deny bool, action string) error {
 	_, err := n.srv.VrfSetPolicy(context.Background(), connect.NewRequest(&v1.VrfSetPolicyRequest{
-		Policy: &v1.VrfPolicy{DefaultDeny: deny, DenyAction: action}}))
+		Policy: &v1.VrfPolicy{DefaultDeny: &deny, DenyAction: action}}))
 	return err
 }
 

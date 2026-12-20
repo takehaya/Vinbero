@@ -875,7 +875,10 @@ message VrfAc {
 // deny_action) a packet whose AC is unmapped instead of falling into the
 // global/default VRF (vrf_id 0).
 message VrfPolicy {
-  bool default_deny = 1;
+  // Required in VrfSetPolicy, which replaces the whole policy: a request
+  // without it is refused, so leaving it out never turns default-deny off.
+  // Always set in a response.
+  optional bool default_deny = 1;
   string deny_action = 2; // "drop" (default) | "pass"
 }
 
@@ -896,7 +899,7 @@ message VrfAcRemoveRequest {
 message VrfAcRemoveResponse {}
 
 message VrfSetPolicyRequest {
-  VrfPolicy policy = 1;
+  VrfPolicy policy = 1; // required
 }
 message VrfSetPolicyResponse {
   VrfPolicy policy = 1;
