@@ -1933,6 +1933,16 @@ func (s *SidFunctionServer) encodePluginAuxJSON(sidFunc *v1.SidFunction) ([]byte
 	return EncodePluginAux(auxType, payload)
 }
 
+// sidIfindexToName names the device a SID refers to (a test replaces it).
+var sidIfindexToName = ifindexToName
+
+// sidDeviceName reports the device a SID refers to in valid UTF-8. Linux
+// takes any byte in a device name but '/', ':' and white space, and a name
+// that is not UTF-8 would make the whole Get or List response unencodable.
+func sidDeviceName(ifindex uint32) string {
+	return strings.ToValidUTF8(sidIfindexToName(ifindex), "\uFFFD")
+}
+
 func populateUsidProto(sf *v1.SidFunction, action v1.Srv6LocalAction, aux *bpf.SidAuxEntry) {
 	nexthop, blockLenBytes := bpf.SidAuxUsidData(aux)
 	blockLen := uint32(blockLenBytes) * 8
@@ -1941,7 +1951,7 @@ func populateUsidProto(sf *v1.SidFunction, action v1.Srv6LocalAction, aux *bpf.S
 		sf.Nexthop = bpf.FormatIPv6(nexthop)
 	}
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT {
-		sf.VrfName = ifindexToName(bpf.SidAuxL3VrfData(aux))
+		sf.VrfName = sidDeviceName(bpf.SidAuxL3VrfData(aux))
 	}
 	if tgt, tgtLen := bpf.SidAuxUsidTargetData(aux); tgtLen != 0 {
 		reportLbs(sf, action, tgt, tgtLen)
@@ -1958,7 +1968,7 @@ func populateReplaceProto(sf *v1.SidFunction, action v1.Srv6LocalAction, aux *bp
 		sf.Nexthop = bpf.FormatIPv6(nexthop)
 	} else if vrfIfindex := bpf.SidAuxL3VrfData(aux); vrfIfindex != 0 {
 		sf.Action = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE
-		sf.VrfName = ifindexToName(vrfIfindex)
+		sf.VrfName = sidDeviceName(vrfIfindex)
 	}
 	if tgt, tgtLen := bpf.SidAuxUsidTargetData(aux); tgtLen != 0 {
 		reportLbs(sf, action, tgt, tgtLen)
@@ -2023,7 +2033,7 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46:
-		sf.VrfName = ifindexToName(bpf.SidAuxL3VrfData(aux))
+		sf.VrfName = sidDeviceName(bpf.SidAuxL3VrfData(aux))
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X:
 		sf.Nexthop = bpf.FormatIPv6(aux.Nexthop.Nexthop)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
@@ -2041,7 +2051,7 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M:
 		bdID, bridgeIfindex := bpf.SidAuxL2Data(aux)
 		sf.BdId = uint32(bdID)
-		sf.BridgeName = ifindexToName(bridgeIfindex)
+		sf.BridgeName = sidDeviceName(bridgeIfindex)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP4_E:
 		argsOffset, gtpV4Src, fromOuter, srcPos := bpf.SidAuxGtp4eData(aux)
 		sf.ArgsOffset = uint32(argsOffset)
