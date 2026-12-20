@@ -503,7 +503,9 @@ func roJoin(a, b roRegisterIdentity, roMaps map[string]struct{}) roRegisterIdent
 	}
 	w.others = a.others || b.others || a.mapName != b.mapName
 	w.unresolved = a.unresolved || b.unresolved || a.mapName == "" || b.mapName == ""
-	w.seeded = a.seeded || b.seeded
+	// A seed stops at a jump target in a function (roClearSeededAtTarget).
+	// What another path brought must not stop with it.
+	w.seeded = a.seeded && b.seeded
 	return w
 }
 
@@ -626,6 +628,10 @@ type roJumps struct {
 	roMaps  map[string]struct{}
 	// ended says that the previous instruction does not continue to the next.
 	ended bool
+	// unreached says that no path reaches the instruction, so far: it is
+	// below a jump or an exit, and no jump to it was seen yet. Its registers
+	// are not ones that cannot be resolved, and it brings nothing to a jump.
+	unreached bool
 	// grew says that a jump brought something new in this pass.
 	grew bool
 }
@@ -640,11 +646,14 @@ const maxROPasses = 16
 // about this one; until the jumps to it were seen, nothing reaches it.
 func (f *roJumps) enter(offset asm.RawInstructionOffset, regs *[roRegisterCount]roRegisterIdentity) {
 	held := f.regs[offset]
+	fromBefore := !f.ended && !f.unreached
 	switch {
-	case held == nil && f.ended:
+	case held == nil && !fromBefore:
+		f.unreached = true
 		*regs = [roRegisterCount]roRegisterIdentity{}
 	case held == nil:
-	case f.ended:
+	case !fromBefore:
+		f.unreached = false
 		*regs = *held
 	default:
 		for r := range regs {
@@ -661,7 +670,7 @@ func (f *roJumps) leave(
 	op := in.OpCode.JumpOp()
 	f.ended = in.OpCode.Class().IsJump() && (op == asm.Ja || op == asm.Exit)
 	target, ok := jumpTargetOffset(in, offset, f.symbols)
-	if !ok {
+	if !ok || f.unreached {
 		return
 	}
 	held := f.regs[target]
@@ -993,11 +1002,17 @@ func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map
 			i := iter.Index
 			in := *iter.Ins
 			jumps.enter(iter.Offset, &regs)
+			if roStartsSubprogram(i, in, subprogs) {
+				// A call reaches it.
+				jumps.unreached = false
+			}
 			mainBody = roEnterSubprogram(i, in, subprogs, entries, &regs, mainBody)
 			if !mainBody {
 				roClearSeededAtTarget(iter.Offset, targets, &regs)
 			}
-			violations = append(violations, checkROInstruction(in, i, &regs, mainBody, coll, roMaps)...)
+			if !jumps.unreached {
+				violations = append(violations, checkROInstruction(in, i, &regs, mainBody, coll, roMaps)...)
+			}
 			jumps.leave(iter.Ins, iter.Offset, &regs)
 			stepRORegisters(in, &regs)
 		}
@@ -1040,18 +1055,21 @@ func roEnterSubprogram(
 	regs *[roRegisterCount]roRegisterIdentity,
 	mainBody bool,
 ) bool {
-	if idx == 0 {
+	if !roStartsSubprogram(idx, in, subprogs) {
 		return mainBody
 	}
-	sym := in.Symbol()
-	if sym == "" {
-		return mainBody
-	}
-	if _, ok := subprogs[sym]; !ok {
-		return mainBody
-	}
-	*regs = entries[sym]
+	*regs = entries[in.Symbol()]
 	return false
+}
+
+// roStartsSubprogram reports whether the instruction at idx is the first of a
+// subprogram (roEnterSubprogram).
+func roStartsSubprogram(idx int, in asm.Instruction, subprogs map[string]struct{}) bool {
+	if idx == 0 || in.Symbol() == "" {
+		return false
+	}
+	_, ok := subprogs[in.Symbol()]
+	return ok
 }
 
 // roClearSeededAtTarget drops call-site-seeded identities once control

@@ -562,3 +562,61 @@ func TestCheckROWrites_BuiltinJumpsSettle(t *testing.T) {
 		}
 	}
 }
+
+// A loop whose test clang puts after its body: the body is reached only by the
+// jump back from the test. Before that jump is seen the body is not reached at
+// all, which is not a value that cannot be resolved.
+func TestValidatePluginROWrites_LoopBodyBelowItsTest(t *testing.T) {
+	for _, store := range []asm.Instructions{
+		{asm.StoreImm(asm.R6, 0, 1, asm.Word)},
+		{asm.Mov.Reg(asm.R3, asm.R6), asm.Mov.Reg(asm.R1, asm.R9), asm.Mov.Imm(asm.R2, 0), asm.Mov.Imm(asm.R4, 4), asm.FnXdpLoadBytes.Call()},
+	} {
+		body := slices.Clone(store)
+		body[0] = body[0].WithSymbol("body")
+		prog := roSpec("loop", joinedIns(asm.Instructions{
+			asm.Mov.Reg(asm.R9, asm.R1),
+			asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+			asm.LoadMapPtr(asm.R1, 0).WithReference("plugin_counter_map"),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -4),
+			asm.FnMapLookupElem.Call(),
+			asm.JEq.Imm(asm.R0, 0, "done"),
+			asm.Mov.Reg(asm.R6, asm.R0),
+			asm.Mov.Imm(asm.R7, 0),
+			asm.Ja.Label("cond"),
+		}, body, asm.Instructions{
+			asm.Add.Imm(asm.R7, 1),
+			asm.JLT.Imm(asm.R7, 10, "body").WithSymbol("cond"),
+			asm.StoreImm(asm.R6, 0, 2, asm.Word),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("done"),
+		}))
+		if err := ValidatePluginProgram(prog, roSet()); err != nil {
+			t.Errorf("%v: a write into the plugin's own map in a loop: %v", store[len(store)-1], err)
+		}
+	}
+}
+
+// In a function, a register that one path into a block got from the call site
+// and another from a lookup of an integrity map holds a pointer into it.
+func TestValidatePluginROWrites_SeedJoinedWithIntegrityMap(t *testing.T) {
+	main := lookupAndCall("plugin_counter_map", "sub", "sub_done")
+	main = append(main, callToSymbol(SymTailcallEpilogue), asm.Return())
+	sub := asm.Instructions{
+		asm.Mov.Reg(asm.R6, asm.R1).WithSymbol("sub"),
+		asm.JEq.Imm(asm.R2, 0, "write"),
+		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -4),
+		asm.FnMapLookupElem.Call(),
+		asm.JEq.Imm(asm.R0, 0, "out"),
+		asm.Mov.Reg(asm.R6, asm.R0),
+		asm.StoreImm(asm.R6, 0, 7, asm.Word).WithSymbol("write"),
+		asm.Mov.Imm(asm.R0, 0).WithSymbol("out"),
+		asm.Return(),
+	}
+	err := ValidatePluginProgram(buildSpec("seed_join", ebpf.XDP, append(main, sub...)), roSet())
+	if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "tailcall_ctx_map") {
+		t.Fatalf("want the write into tailcall_ctx_map refused, got: %v", err)
+	}
+}
