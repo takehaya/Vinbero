@@ -229,6 +229,8 @@ JSON で取りたいときは `--json` を足します (スクリプト向き):
 vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 ```
 
+値が `false`、`0`、空文字列の項目も省かずに出し、空の一覧は `[]` になります。たとえば落ちている path は `vinbero --json prober status | jq '.paths[] | select(.up == false)'` で選べます。項目名は `.proto` の field 名で、enum と 64 ビット整数は数値です。出力に無い項目は、daemon が値を設定していない message か `optional` の field です (エージングしない FDB エントリの `age_ns` など)。
+
 ## 一括削除 (flush)
 
 各リソース種別に `flush` サブコマンドがあり、そのマップ配下を一掃できます。誤操作防止のため **`--yes` 必須**。`--yes=false` を渡した場合は何も削除せず、エラーで終了します。
