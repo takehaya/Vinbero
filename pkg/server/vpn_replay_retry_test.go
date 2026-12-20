@@ -786,6 +786,38 @@ func TestVPNReplayerFreedRoomAtGiveUpLeavesNothing(t *testing.T) {
 	}
 }
 
+// When a series gives up while a pass freed room asked for is pending, that
+// pass runs once: it does not start a series of its own, so when it fails too
+// the failure waits for the end of the cool-down.
+func TestVPNReplayerFreedRoomAtGiveUpRunsOnce(t *testing.T) {
+	var r *vpnReplayer
+	var calls atomic.Int32
+	tracked := func() error {
+		if calls.Add(1) == vpnReplayMaxRetries+1 {
+			r.requestAfterFree(nil)
+		}
+		return &apply.TrackedWriteError{VPN: 1}
+	}
+	f := &fakeVPNReplay{seen: make(chan struct{}, 8)}
+	r = newVPNReplayer(f.replay, tracked, nil)
+	r.retryMin, r.retryMax, r.cooldown = time.Millisecond, 2*time.Millisecond, time.Hour
+	r.requestTrackedAfterFailure()
+	deadline := time.Now().Add(5 * time.Second)
+	for calls.Load() < vpnReplayMaxRetries+2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	waitReplayerIdle(t, r)
+	time.Sleep(20 * time.Millisecond)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n := calls.Load(); n != vpnReplayMaxRetries+2 {
+		t.Errorf("tracked passes = %d, want the series and one pass for the freed room", n)
+	}
+	if r.cooldownEnd == nil {
+		t.Error("the freed room's failed pass does not wait for the end of the cool-down")
+	}
+}
+
 // Freed room wakes a worker that waits out a long backoff.
 func TestVPNReplayerFreedRoomWakesTheBackoff(t *testing.T) {
 	tr := newScriptedTracked()
