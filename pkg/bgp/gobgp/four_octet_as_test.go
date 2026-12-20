@@ -246,6 +246,23 @@ func TestWithdraw_RDSpellings(t *testing.T) {
 	}
 }
 
+// The RD an opaque family carries in its NLRI prints like any other.
+func TestDecodeOpaqueRoute_FourOctetASRD(t *testing.T) {
+	name := bgp.Family("test_opaque_as4")
+	registerOpaqueTestFamily(t, opaqueTestSpec(name))
+	rd, err := gobgppkt.NewRouteDistinguisherFourOctetAS(70000, 100).Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := encodeOpaquePath(bgp.OpaqueRoute{Family: name, NLRI: append(rd, 0, 0, 0, 0x2a), RD: "70000:100", NextHop: "2001:db8::1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeOpaqueRoute(p, name).RD; got != "70000:100" {
+		t.Errorf("RD = %q, want 70000:100", got)
+	}
+}
+
 func countLocalPaths(t *testing.T, s *Session) int {
 	t.Helper()
 	n := 0

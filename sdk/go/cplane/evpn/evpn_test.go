@@ -78,6 +78,20 @@ func TestStaticMACAndFloodBuilders(t *testing.T) {
 	}
 }
 
+// Both projections render a 4-octet AS RD as the host does in Route.RD.
+func TestSelectorsRenderFourOctetASRD(t *testing.T) {
+	as4 := bgp.NewRouteDistinguisherFourOctetAS(70000, 7)
+	mac, flood := fixture(t, false), fixture(t, true)
+	mac.Path.NLRI.(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute).RD = as4
+	flood.Path.NLRI.(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMulticastEthernetTagRoute).RD = as4
+	if got := RT2Selector().Project(mac).Value.RD; got != "70000:7" {
+		t.Errorf("RT2 RD = %q, want 70000:7", got)
+	}
+	if got := RT3Selector().Project(flood).Value.RD; got != "70000:7" {
+		t.Errorf("RT3 RD = %q, want 70000:7", got)
+	}
+}
+
 func TestUnsupportedEVPNProfiles(t *testing.T) {
 	base := RT2Selector().Project(fixture(t, false)).Value
 	source := netip.MustParseAddr("fd00:feed::1")

@@ -46,7 +46,7 @@ type ID struct {
 //   - A.B.C.D:value, an IPv4 address with a 16-bit value.
 //
 // A number that does not fit is refused, never cut to the field it goes in.
-// Leading zeros are accepted: String drops them.
+// Leading zeros of an AS number or a value are accepted: String drops them.
 func Parse(s string) (ID, error) {
 	i := strings.LastIndexByte(s, ':')
 	if i < 0 {
