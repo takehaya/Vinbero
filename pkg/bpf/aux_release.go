@@ -52,14 +52,23 @@ func (m *MapOperations) releaseAux(key *LpmKeyV6, idx uint32) {
 // returns how many it released. An index an entry refers to after all
 // (H15) is left to that entry, whose removal frees it. One that cannot be
 // released is logged once, with the SID that referred to it, and tried
-// again by the next call. vinberod calls it every AuxReleaseGrace until it
-// stops; what a stop leaves is freed by CollectUnreferencedBuiltinAux at
-// the next start.
+// again by the next call. After a read of sid_function_map failed, it also
+// frees the builtin indices that no entry refers to and none of this queue
+// holds (CollectUnreferencedBuiltinAux): the failed read may have kept one
+// that nothing else would free. vinberod calls it every AuxReleaseGrace
+// until it stops; what a stop leaves is freed by
+// CollectUnreferencedBuiltinAux at the next start.
 func (m *MapOperations) ReleaseDueAux() int {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 	now := m.sidNow()
-	return m.releaseQueuedAux(func(r auxRelease) bool { return !r.due.After(now) })
+	n := m.releaseQueuedAux(func(r auxRelease) bool { return !r.due.After(now) })
+	if m.auxCollectPending {
+		if k, err := m.collectUnreferencedAuxLocked(); err == nil {
+			n += k
+		}
+	}
+	return n
 }
 
 // releaseQueuedAux tries to release the queued indices take selects and

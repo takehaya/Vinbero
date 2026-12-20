@@ -128,18 +128,33 @@ func (m *MapOperations) freeBuiltinAux(idx uint32) {
 // in-place change waits for its grace period in memory only. Plugin-owned
 // indices (PluginAuxAlloc) are left alone: they may be held without an
 // entry; so are reserved ones. An index whose grant cannot be deleted is
-// logged and queued for ReleaseDueAux. Call it at start, after
-// RecoverAuxIndices and before anything writes a SID.
+// logged and queued for ReleaseDueAux, and a scan that fails is made again
+// by ReleaseDueAux. Call it at start, after RecoverAuxIndices and before
+// anything writes a SID.
 func (m *MapOperations) CollectUnreferencedBuiltinAux() (int, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
+	return m.collectUnreferencedAuxLocked()
+}
+
+// collectUnreferencedAuxLocked is CollectUnreferencedBuiltinAux. It skips
+// the indices already queued, such as the old index of an in-place change
+// still in its grace period. If the scan fails, auxCollectPending makes
+// ReleaseDueAux try again. The caller holds sidLifecycle.
+func (m *MapOperations) collectUnreferencedAuxLocked() (int, error) {
 	refs, err := m.auxReferenceCounts()
 	if err != nil {
+		m.auxCollectPending = true
 		return 0, err
+	}
+	m.auxCollectPending = false
+	queued := make(map[uint32]bool, len(m.auxReleases))
+	for _, r := range m.auxReleases {
+		queued[r.idx] = true
 	}
 	freed := 0
 	for _, info := range m.ListAuxByOwner("", 0, false) {
-		if info.Owner != AuxOwnerBuiltin || refs[info.Index] > 0 {
+		if info.Owner != AuxOwnerBuiltin || refs[info.Index] > 0 || queued[info.Index] {
 			continue
 		}
 		// Grant first, as everywhere: an index is never free with a grant.

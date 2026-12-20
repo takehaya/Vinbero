@@ -491,11 +491,15 @@ func (m *MapOperations) putSidEntry(key *LpmKeyV6, e *SidFunctionEntry) error {
 
 // auxReferencedAt reads the entry now at key and reports whether it refers
 // to aux index idx. A failed read counts as yes (H15): the index stays
-// allocated, and CollectUnreferencedBuiltinAux frees it at a start where
-// no entry refers to it.
+// allocated, and ReleaseDueAux frees it once a scan finds no entry that
+// refers to it. The caller holds sidLifecycle.
 func (m *MapOperations) auxReferencedAt(key *LpmKeyV6, idx uint32) bool {
 	cur, exists, err := m.exactSidFunctionEntry(key)
-	return err != nil || (exists && uint32(cur.AuxIndex) == idx)
+	if err != nil {
+		m.auxCollectPending = true
+		return true
+	}
+	return exists && uint32(cur.AuxIndex) == idx
 }
 
 // sidWriteError is a failed write; writeSidInstall turns it into a

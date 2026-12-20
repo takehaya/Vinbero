@@ -236,6 +236,10 @@ type MapOperations struct {
 	// auxReleases are the builtin aux indices waiting for ReleaseDueAux.
 	// Guarded by sidLifecycle.
 	auxReleases []auxRelease
+	// auxCollectPending: a read of sid_function_map failed, so a builtin
+	// index may be left that no entry refers to and auxReleases does not
+	// hold; ReleaseDueAux looks for such indices. Guarded by sidLifecycle.
+	auxCollectPending bool
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
