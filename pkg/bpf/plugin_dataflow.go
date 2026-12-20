@@ -735,13 +735,17 @@ func (f *pluginFlow) passFrames(callee, fn int, st *flowState) {
 }
 
 // applyWrites brings what the function callee stored to other frames into the
-// state of its caller fn after the call.
+// state of its caller fn after the call. callee may have other callers, whose
+// frames are not on the stack here.
 func (f *pluginFlow) applyWrites(callee, fn int, st *flowState) {
+	f.steps++
 	to, from := f.funcs[fn], f.function(callee)
 	grew := false
 	for frame, slots := range from.wrote {
 		if frame != fn {
-			grew = f.growFrame(to.wrote, frame, slots) || grew
+			if _, below := to.outer[frame]; below || to.detached {
+				grew = f.growFrame(to.wrote, frame, slots) || grew
+			}
 			continue
 		}
 		f.steps += flowStackSlots / 4
