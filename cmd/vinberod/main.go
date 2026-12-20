@@ -623,6 +623,16 @@ func run(cliCtx *cli.Context) error {
 		}
 	}()
 
+	// Before anything reads or changes what the state file and the pin
+	// directory hold: a second vinberod given the same paths stops here
+	// instead of detaching, purging and restoring what the running one owns.
+	// Released last, after the data plane is closed.
+	lock, err := vinbero.LockInstance(cfg)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+
 	// Whether an earlier run left its forwarding state for a graceful restart
 	// to keep. Read before NewVinbero, which pins the maps it creates.
 	restarted := cfg.Setting.GracefulRestart.Enabled && bpf.PinnedStateExists(cfg)

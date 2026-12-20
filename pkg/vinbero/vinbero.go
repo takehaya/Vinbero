@@ -460,12 +460,7 @@ func configVrfDevices(cfg *config.Config) []netresource.ConfigVrfDevice {
 
 // InitResourceManager initializes the resource manager and reconciles state.
 func (v *Vinbero) InitResourceManager() error {
-	statePath := v.cfg.Setting.StatePath
-	if statePath == "" {
-		statePath = defaultStatePath
-	}
-
-	resMgr, err := netresource.NewResourceManager(statePath, v.logger)
+	resMgr, err := netresource.NewResourceManager(StatePath(v.cfg), v.logger)
 	if err != nil {
 		return fmt.Errorf("init resource manager: %w", err)
 	}
