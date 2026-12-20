@@ -132,6 +132,8 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 
 ELF が共有マップ (RO と RW の両方) に `.values` などで中身を宣言していると、`ro_enforce` の設定に関係なく登録を拒否します。中身を書き込むのは program ではなく loader で、書き込み先は差し替えた実マップになります。PROG_ARRAY なら、登録した slot とは別の slot にある組み込みの program まで置き換わります。`<vinbero/maps.h>` の宣言は中身を持たないので、この header を使うプラグインには影響しません。
 
+プラグイン独自の map-in-map (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) の `.values` に共有マップを入れた ELF も、同じく拒否します。静的検査は内側のマップへの書き込みを外側のマップへの書き込みとみなすので、共有マップへの書き込みを見落とすためです。プラグイン独自のマップは入れられます。
+
 1 つの ELF に複数の program を入れて、別々の slot に名前で登録できます。kernel に load するのは `--program` で指定した 1 本だけで、検査もその program に対して行います。プラグイン独自の PROG_ARRAY に `.values` で program を入れた ELF は、その program を load しないので拒否します。
 
 以前の版で登録し、記録が残っているプラグインも、起動時に同じ検査を受けます。拒否されたプラグインの slot は空のままになり、その理由が warn のログに出ます。

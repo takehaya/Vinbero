@@ -77,3 +77,30 @@ func TestValidatePluginCollection_RefusesOwnedProgArrayContents(t *testing.T) {
 		t.Fatalf("err = %v, want a refusal naming my_progs", err)
 	}
 }
+
+// A shared map reached through a map-in-map of the plugin's own would have
+// its writes attributed to the outer map, so it may not be put in one. Maps
+// of the plugin's own may.
+func TestValidatePluginCollection_RefusesSharedMapInsideOwnedMap(t *testing.T) {
+	for _, outer := range []ebpf.MapType{ebpf.ArrayOfMaps, ebpf.HashOfMaps} {
+		for _, name := range append(SharedReadOnlyMapNames(), SharedReadWriteMapNames()...) {
+			t.Run(outer.String()+"/"+name, func(t *testing.T) {
+				inner := &ebpf.MapSpec{Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 8, MaxEntries: 1}
+				ms := &ebpf.MapSpec{Name: "outer", Type: outer, KeySize: 4, ValueSize: 4, MaxEntries: 2, InnerMap: inner,
+					Contents: []ebpf.MapKV{{Key: uint32(0), Value: "mine"}}}
+				spec := collectionWithMaps(map[string]*ebpf.MapSpec{"outer": ms, "mine": inner, name: inner})
+				if _, err := ValidatePluginCollection(spec, "xdp_entry", roSet()); err != nil {
+					t.Fatalf("a map-in-map of the plugin's own maps is refused: %v", err)
+				}
+				ms.Contents = append(ms.Contents, ebpf.MapKV{Key: uint32(1), Value: name})
+				_, err := ValidatePluginCollection(spec, "xdp_entry", roSet())
+				if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "outer") {
+					t.Fatalf("err = %v, want a refusal naming %s and outer", err, name)
+				}
+				if errors.Is(err, ErrPluginROWrite) {
+					t.Fatalf("warn mode would let the refusal through: %v", err)
+				}
+			})
+		}
+	}
+}
