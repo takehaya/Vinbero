@@ -30,8 +30,9 @@ func TestCommandsRefuseStrayArguments(t *testing.T) {
 	refused := func(args ...string) {
 		t.Helper()
 		ran, err := run(args...)
-		if ran || err == nil || !strings.Contains(err.Error(), `unexpected argument "stray"`) {
-			t.Errorf("%q: ran = %t, err = %v; want only an error naming the stray word", args, ran, err)
+		if ran || err == nil || strings.Count(err.Error(), `unexpected argument "stray"`) != 1 ||
+			!strings.Contains(err.Error(), "flags after it were not read") {
+			t.Errorf("%q: ran = %t, err = %v; want only an error naming the stray word once and the unread flags", args, ran, err)
 		}
 	}
 

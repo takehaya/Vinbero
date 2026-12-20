@@ -56,15 +56,22 @@ func TestRefuseStrayNamesWordBeforeRequiredFlag(t *testing.T) {
 	}
 }
 
-// A command that declares positional arguments gets them all.
+// An app or command that declares positional arguments gets them all.
 func TestRefuseStrayLeavesDeclaredArguments(t *testing.T) {
 	var got []string
-	app := &cli.App{Name: "app", Commands: []*cli.Command{{
-		Name: "c", Args: true,
-		Action: func(c *cli.Context) error { got = c.Args().Slice(); return nil },
-	}}}
-	RefuseStray(app)
-	if err := app.Run([]string{"app", "c", "x", "y"}); err != nil || !slices.Equal(got, []string{"x", "y"}) {
-		t.Errorf("arguments = %v, err = %v; want [x y]", got, err)
+	action := func(c *cli.Context) error { got = c.Args().Slice(); return nil }
+	for name, tc := range map[string]struct {
+		app  *cli.App
+		args []string
+	}{
+		"app":     {&cli.App{Args: true, Action: action}, nil},
+		"command": {&cli.App{Commands: []*cli.Command{{Name: "c", Args: true, Action: action}}}, []string{"c"}},
+	} {
+		got = nil
+		RefuseStray(tc.app)
+		err := tc.app.Run(slices.Concat([]string{"app"}, tc.args, []string{"x", "y"}))
+		if err != nil || !slices.Equal(got, []string{"x", "y"}) {
+			t.Errorf("%s: arguments = %v, err = %v; want [x y]", name, got, err)
+		}
 	}
 }

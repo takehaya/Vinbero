@@ -24,7 +24,9 @@ import (
 // In an app or command group with subcommands the stray word is one that names
 // none of them.
 func RefuseStray(app *cli.App) {
-	app.Before, app.After = refuse(app.Before, app.After)
+	if !app.Args {
+		app.Before, app.After = refuse(app.Before, app.After)
+	}
 	refuseIn(app.Commands)
 }
 
