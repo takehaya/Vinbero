@@ -68,7 +68,8 @@ func TestRPCTimeoutIsPerCall(t *testing.T) {
 }
 
 // An existing VRF is left alone (VrfCreate would replace its device facet);
-// another table is refused; a missing or deviceless VRF is created, and
+// another table is refused, and so is the table of another VRF, whether the
+// VRF itself is there or not; a missing or deviceless VRF is created, and
 // only the missing one counts as created here.
 func TestEnsureVRF(t *testing.T) {
 	a := &v1.Vrf{Name: "tenant-a", TableId: 100, Ifindex: 7}
@@ -84,6 +85,8 @@ func TestEnsureVRF(t *testing.T) {
 		{"same table", []*v1.Vrf{a}, 0, false, ""},
 		{"other table", []*v1.Vrf{{Name: "tenant-a", TableId: 200, Ifindex: 7}}, 0, false, "exists with table 200"},
 		{"other vrf", []*v1.Vrf{{Name: "tenant-b", TableId: 200, Ifindex: 7}}, 1, true, ""},
+		{"other vrf on the table", []*v1.Vrf{{Name: "tenant-b", TableId: 100, Ifindex: 7}}, 0, false, "already the table of vrf tenant-b"},
+		{"both on the table", []*v1.Vrf{a, {Name: "tenant-b", TableId: 100, Ifindex: 8}}, 0, false, "already the table of vrf tenant-b"},
 		{"bridge domain without a device", []*v1.Vrf{{Name: "tenant-b", TableId: 100}}, 1, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

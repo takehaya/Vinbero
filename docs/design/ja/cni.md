@@ -57,7 +57,7 @@ pod から別 node の pod への packet は host veth の XDP で、pod の VRF
 |---|---|---|
 | `server` | `127.0.0.1:8080` | vinberod の RPC address (`internal.server.bind`)。`host:port` か URL |
 | `mode` | `l3` | `l3` または `l2` ([L2 mode](#l2-mode)) |
-| `vrf` / `tableId` | 必須 | VRF 名と kernel の table。無ければ作り、あれば同じ table か検証します。`global` と table 0 / 253-255 は使えません。`tableId` は L2 mode では使いません |
+| `vrf` / `tableId` | 必須 | VRF 名と kernel の table。無ければ作り、あれば同じ table か検証します。別の VRF の device がすでに使う table を書くと、ADD は失敗します (2 つの tenant の経路が 1 つの table に混ざるためです)。`global` と table 0 / 253-255 は使えません。`tableId` は L2 mode では使いません |
 | `rd` / `rts` / `locator` | 省略可 | BGP binding。3 つそろえて書きます。`rts[].family` は `vpnv4` / `vpnv6`、`direction` は `import` / `export` / `both` (省略時 `both`) |
 | `maxPrefixes` | 0 (無制限) | binding を作るときの広告数の上限 |
 | `deviceMode` | `generic` | host veth の XDP attach mode。`generic` / `driver` |

@@ -34,7 +34,8 @@ type Binding struct {
 // idempotent, so a retried ADD or DEL converges.
 type Daemon interface {
 	// VRFReady reports whether vinberod has the VRF on the table, so
-	// EnsureVRF would change nothing. Another table is an error.
+	// EnsureVRF would change nothing. Another table is an error, and so is
+	// another VRF on the table: both VRFs' pods would share its routes.
 	VRFReady(ctx context.Context, name string, tableID uint32) (bool, error)
 	// EnsureVRF creates the kernel VRF unless vinberod already has it
 	// (VRFReady). created reports that vinberod had no VRF of the name.
@@ -147,7 +148,9 @@ func (d *rpcDaemon) findVRF(ctx context.Context, name string, tableID uint32) (r
 		hasDevice := v.GetIfindex() != 0
 		switch {
 		case v.GetName() != name:
-			continue
+			if hasDevice && v.GetTableId() == tableID {
+				return false, false, fmt.Errorf("table %d is already the table of vrf %s; give vrf %s a tableId of its own", tableID, v.GetName(), name)
+			}
 		case !hasDevice:
 			known = true
 		case v.GetTableId() != tableID:
