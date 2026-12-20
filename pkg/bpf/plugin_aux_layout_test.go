@@ -138,6 +138,11 @@ func TestValidatePluginAuxType_SDKTypes(t *testing.T) {
 		return &btf.Struct{Name: name, Size: 24, Members: []btf.Member{
 			auxMember("prefix_len", plen, 0), auxMember("addr", addr, 8)}}
 	}
+	// withMember is a sound IPv6 prefix with one more member.
+	withMember := func(m btf.Member) btf.Type {
+		return &btf.Struct{Name: "vinbero_ipv6_prefix_t", Size: 24, Members: []btf.Member{
+			auxMember("prefix_len", u8, 0), auxMember("addr", bytesOf(16), 4), m}}
+	}
 	for _, c := range []struct {
 		name string
 		t    btf.Type
@@ -155,9 +160,15 @@ func TestValidatePluginAuxType_SDKTypes(t *testing.T) {
 		{"ipv6 of 8 bytes", typedef("vinbero_ipv6_t", 8), "must be __u8[16]"},
 		{"ipv6 prefix with half an address", prefix("vinbero_ipv6_prefix_t", u8, bytesOf(8)), "addr[16]"},
 		{"ipv4 prefix with an ipv6 address", prefix("vinbero_ipv4_prefix_t", u8, bytesOf(16)), "addr[4]"},
-		{"prefix_len of 4 bytes", prefix("vinbero_ipv6_prefix_t", u32, bytesOf(16)), "__u8 prefix_len"},
-		{"signed prefix_len", prefix("vinbero_ipv6_prefix_t", s8, bytesOf(16)), "__u8 prefix_len"},
-		{"prefix without members", &btf.Struct{Name: "vinbero_ipv6_prefix_t", Size: 24}, "__u8 prefix_len"},
+		{"prefix_len of 4 bytes", prefix("vinbero_ipv6_prefix_t", u32, bytesOf(16)), "one __u8 prefix_len"},
+		{"signed prefix_len", prefix("vinbero_ipv6_prefix_t", s8, bytesOf(16)), "one __u8 prefix_len"},
+		{"two addr members", withMember(btf.Member{Name: "addr", Type: u32, Offset: 20 * 8}), "one __u8 addr[16]"},
+		{"two prefix_len members", withMember(btf.Member{Name: "prefix_len", Type: &btf.Struct{Name: "empty"}, Offset: 24 * 8}), "one __u8 prefix_len"},
+		{"addr as a bitfield", &btf.Struct{Name: "vinbero_ipv6_prefix_t", Size: 24, Members: []btf.Member{
+			auxMember("prefix_len", u8, 0), {Name: "addr", Type: bytesOf(16), Offset: 23 * 8, BitfieldSize: 1}}}, "one __u8 addr[16]"},
+		{"prefix_len as a bitfield", &btf.Struct{Name: "vinbero_ipv6_prefix_t", Size: 24, Members: []btf.Member{
+			{Name: "prefix_len", Type: u8, BitfieldSize: 4}, auxMember("addr", bytesOf(16), 8)}}, "one __u8 prefix_len"},
+		{"prefix without members", &btf.Struct{Name: "vinbero_ipv6_prefix_t", Size: 24}, "one __u8 prefix_len"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			checkAuxError(t, validateAux(t, &btf.Struct{Size: 24, Members: []btf.Member{auxMember("f", c.t, 0)}}), c.want)

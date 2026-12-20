@@ -105,16 +105,19 @@ func checkSDKPrefix(s *btf.Struct) error {
 		return nil
 	}
 	var lens, addrs int
+	shaped := true
 	for _, m := range s.Members {
-		if m.Name == "prefix_len" && m.BitfieldSize == 0 && isU8(m.Type) {
+		switch m.Name {
+		case "prefix_len":
 			lens++
-		}
-		if m.Name == "addr" && isU8Array(m.Type, n) {
+			shaped = shaped && m.BitfieldSize == 0 && isU8(m.Type)
+		case "addr":
 			addrs++
+			shaped = shaped && m.BitfieldSize == 0 && isU8Array(m.Type, n)
 		}
 	}
-	if lens != 1 || addrs != 1 {
-		return fmt.Errorf("struct %s must have __u8 prefix_len and __u8 addr[%d] as in the SDK", s.Name, n)
+	if !shaped || lens != 1 || addrs != 1 {
+		return fmt.Errorf("struct %s must have one __u8 prefix_len and one __u8 addr[%d] as in the SDK", s.Name, n)
 	}
 	return nil
 }
