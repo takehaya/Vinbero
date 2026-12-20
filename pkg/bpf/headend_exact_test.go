@@ -21,9 +21,10 @@ func TestHeadendExactReadDuringWithdrawals(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stop atomic.Bool
+	var rounds atomic.Int64
 	done := make(chan error, 1)
 	go func() {
-		for !stop.Load() {
+		for ; !stop.Load(); rounds.Add(1) {
 			if err := m.CreateHeadendV4(narrow, &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
 				done <- err
 				return
@@ -35,8 +36,12 @@ func TestHeadendExactReadDuringWithdrawals(t *testing.T) {
 		}
 		done <- nil
 	}()
+	present := 0
 	for range 20000 {
 		e, err := m.GetHeadendV4Exact(0, narrow)
+		if err == nil {
+			present++
+		}
 		if err == nil && e.NumSegments != 1 {
 			t.Errorf("exact read of %s returned the entry of %s", narrow, broad)
 			break
@@ -59,6 +64,9 @@ func TestHeadendExactReadDuringWithdrawals(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	if !t.Failed() && (rounds.Load() < 100 || present == 0 || present == 20000) {
+		t.Errorf("the reads did not overlap the writes: %d write rounds, %d of 20000 reads saw the entry", rounds.Load(), present)
+	}
 }
 
 // A delete by another producer must not take a live entry's owner record
@@ -68,14 +76,33 @@ func TestHeadendForeignDeleteKeepsOwnerRecord(t *testing.T) {
 	m := headendTestOps(t)
 	const prefix = "10.1.0.0/16"
 	var stop atomic.Bool
+	refused, absent := 0, 0
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for !stop.Load() {
-			_, _ = m.DeleteHeadendV4Existed(0, prefix, OwnerRPC)
+			existed, err := m.DeleteHeadendV4Existed(0, prefix, OwnerRPC)
+			switch {
+			case errors.Is(err, ErrEntryOwnerMismatch):
+				refused++
+			case err != nil:
+				t.Errorf("foreign delete: %v", err)
+				return
+			case existed:
+				t.Error("a foreign delete removed the entry")
+				return
+			default:
+				absent++
+			}
 		}
 	}()
-	defer func() { stop.Store(true); <-done }()
+	defer func() {
+		stop.Store(true)
+		<-done
+		if !t.Failed() && (refused == 0 || absent == 0) {
+			t.Errorf("the deletes did not overlap the writes: %d refused, %d found no entry", refused, absent)
+		}
+	}()
 	for range 20000 {
 		if err := m.CreateHeadendV4(prefix, &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
 			t.Fatal(err)
