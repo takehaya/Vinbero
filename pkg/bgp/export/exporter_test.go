@@ -61,6 +61,9 @@ func (f *fakeAdvertiser) Advertise(_ context.Context, r bgp.VPNRoute) error {
 func (f *fakeAdvertiser) AdvertiseUnicast(_ context.Context, r bgp.UnicastRoute) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.advErr != nil {
+		return f.advErr
+	}
 	f.unicast = append(f.unicast, r)
 	return nil
 }

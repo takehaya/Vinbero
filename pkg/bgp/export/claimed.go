@@ -18,9 +18,10 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-// claimedRetryInterval is the delay before the first retry of a
-// claimed-behavior VRF whose advertise or withdraw failed (or whose SID could
-// not be checked), and of a withdrawal DisableVRF could not complete. Each
+// claimedRetryInterval is the delay before the first retry of a VRF or the
+// underlay whose advertise or withdraw failed, of a claimed-behavior VRF
+// whose SID could not be checked, and of a withdrawal DisableVRF could not
+// complete. Each
 // retry that leaves work behind doubles the delay, up to
 // claimedRetryMaxInterval; once nothing is left, the timer stops and the
 // delay starts over.
@@ -185,22 +186,33 @@ func (e *Exporter) deletePendingWithdrawLocked(key bgp.RouteKey) {
 	e.scheduleRetryLocked()
 }
 
-// setClaimedDirtyLocked marks vrfName for the retry timer, or clears it.
+// setDirtyLocked marks vrfName for the retry timer, or clears it.
 // The caller holds e.mu.
-func (e *Exporter) setClaimedDirtyLocked(vrfName string, dirty bool) {
+func (e *Exporter) setDirtyLocked(vrfName string, dirty bool) {
 	if !dirty {
-		if _, ok := e.dirtyClaimed[vrfName]; ok {
-			delete(e.dirtyClaimed, vrfName)
+		if _, ok := e.dirtyVRFs[vrfName]; ok {
+			delete(e.dirtyVRFs, vrfName)
 			e.scheduleRetryLocked()
 		}
 		return
 	}
-	e.dirtyClaimed[vrfName] = struct{}{}
+	e.dirtyVRFs[vrfName] = struct{}{}
+	e.scheduleRetryLocked()
+}
+
+// setUnderlayDirtyLocked marks the underlay for the retry timer, or clears
+// it. The caller holds e.mu.
+func (e *Exporter) setUnderlayDirtyLocked(dirty bool) {
+	if e.underlay == nil || e.underlay.dirty == dirty {
+		return
+	}
+	e.underlay.dirty = dirty
 	e.scheduleRetryLocked()
 }
 
 func (e *Exporter) hasRetryWorkLocked() bool {
-	return len(e.dirtyClaimed) > 0 || len(e.pendingWithdraw) > 0
+	return len(e.dirtyVRFs) > 0 || len(e.pendingWithdraw) > 0 ||
+		(e.underlay != nil && e.underlay.dirty)
 }
 
 // scheduleRetryLocked keeps the retry timer in step with the work left: it
@@ -237,8 +249,8 @@ func (e *Exporter) stopRetryTimerLocked() {
 	e.retryGen++
 }
 
-// runRetryTimer retries every pending withdrawal and reconciles every
-// claimed-behavior VRF marked dirty, then arms the next retry with a doubled
+// runRetryTimer retries every pending withdrawal and reconciles every VRF
+// marked dirty and the underlay, then arms the next retry with a doubled
 // delay if anything is left. gen is the arm it belongs to.
 func (e *Exporter) runRetryTimer(gen uint64) {
 	e.mu.Lock()
@@ -249,13 +261,19 @@ func (e *Exporter) runRetryTimer(gen uint64) {
 	e.retryTimer = nil
 	e.retrying = true
 	_ = e.retryPendingWithdrawsLocked("", nil)
-	for _, name := range slices.Sorted(maps.Keys(e.dirtyClaimed)) {
+	for _, name := range slices.Sorted(maps.Keys(e.dirtyVRFs)) {
 		st, ok := e.vrfs[name]
-		if !ok || st.claimed == nil {
-			delete(e.dirtyClaimed, name)
-			continue
+		switch {
+		case !ok:
+			delete(e.dirtyVRFs, name)
+		case st.claimed != nil:
+			_ = e.syncClaimedLocked(st)
+		default:
+			e.setDirtyLocked(name, e.exportReconcileLocked(e.builtinTarget(st)))
 		}
-		_ = e.syncClaimedLocked(st)
+	}
+	if e.underlay != nil && e.underlay.dirty {
+		e.underlay.dirty = e.exportReconcileLocked(e.underlayTarget())
 	}
 	e.retrying = false
 	if e.hasRetryWorkLocked() {
@@ -397,7 +415,7 @@ func (e *Exporter) reconcileClaimedLocked(st *vrfState, path claimedPath, ok, re
 		}
 		c.current = claimedPath{}
 		err := e.withdrawClaimedKeysLocked(st, slices.Collect(maps.Keys(st.advertised)))
-		e.setClaimedDirtyLocked(vrf, err != nil || readErr)
+		e.setDirtyLocked(vrf, err != nil || readErr)
 		return err
 	}
 	if c.current != path {
@@ -428,7 +446,7 @@ func (e *Exporter) reconcileClaimedLocked(st *vrfState, path claimedPath, ok, re
 			firstErr = err
 		}
 	}
-	e.setClaimedDirtyLocked(vrf, failed)
+	e.setDirtyLocked(vrf, failed)
 	return firstErr
 }
 
@@ -449,7 +467,7 @@ func (e *Exporter) onClaimedRoute(st *vrfState, prefix netip.Prefix, added bool)
 		// Already withdrawn, or the withdrawals failed and the retry timer
 		// owns them; the prefix is remembered for when a SID appears.
 		if readErr {
-			e.setClaimedDirtyLocked(st.binding.VRFName, true)
+			e.setDirtyLocked(st.binding.VRFName, true)
 		}
 		return
 	}
@@ -461,13 +479,13 @@ func (e *Exporter) onClaimedRoute(st *vrfState, prefix netip.Prefix, added bool)
 	}
 	if added {
 		if _, failed := e.advertiseClaimedLocked(st, prefix); failed {
-			e.setClaimedDirtyLocked(st.binding.VRFName, true)
+			e.setDirtyLocked(st.binding.VRFName, true)
 		}
 		return
 	}
 	capped := st.atLimit
 	if err := e.withdrawClaimedLocked(st, e.buildVPNRoute(st, prefix).Key()); err != nil {
-		e.setClaimedDirtyLocked(st.binding.VRFName, true)
+		e.setDirtyLocked(st.binding.VRFName, true)
 	}
 	if capped && !st.atLimit {
 		// The withdraw freed a place under max_prefixes: a prefix the cap

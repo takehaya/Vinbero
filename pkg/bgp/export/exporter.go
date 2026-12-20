@@ -115,6 +115,9 @@ type vrfState struct {
 // table holds and those advertised from it.
 type underlayState struct {
 	prefixExport
+	// dirty is set while an advertise or withdraw failed, for the retry
+	// timer.
+	dirty bool
 }
 
 func newUnderlayState() *underlayState {
@@ -180,13 +183,13 @@ type Exporter struct {
 	// stay advertised on purpose and are not withdrawn.
 	stopping bool
 	detached bool
-	// dirtyClaimed holds the claimed-behavior VRFs whose last reconcile had
-	// a failed advertise or withdraw, or could not check the plugin's SID.
-	// pendingWithdraw holds the routes of claimed-behavior VRFs whose
-	// withdrawal failed in DisableVRF or Close, keyed by wire identity. The
-	// retry timer works through both; retrying is set while it runs.
-	// Guarded by mu.
-	dirtyClaimed    map[string]struct{}
+	// dirtyVRFs holds the VRFs whose last advertise or withdraw failed, and
+	// the claimed-behavior VRFs that could not check the plugin's SID; the
+	// underlay keeps the same mark (underlayState.dirty). pendingWithdraw
+	// holds the routes of claimed-behavior VRFs whose withdrawal failed in
+	// DisableVRF or Close, keyed by wire identity. The retry timer works
+	// through them; retrying is set while it runs. Guarded by mu.
+	dirtyVRFs    map[string]struct{}
 	pendingWithdraw map[bgp.RouteKey]pendingClaimedWithdraw
 	retryTimer      *time.Timer
 	retryGen        uint64
@@ -229,7 +232,7 @@ func New(advertiser bgp.RouteAdvertiser, sidOps SidOps, locators *locator.Manage
 		vrfs:        make(map[string]*vrfState),
 		byTable:     make(map[uint32]*vrfState),
 		// For VRFs bound to a claimed endpoint behavior (claimed.go).
-		dirtyClaimed:    make(map[string]struct{}),
+		dirtyVRFs:    make(map[string]struct{}),
 		pendingWithdraw: make(map[bgp.RouteKey]pendingClaimedWithdraw),
 	}
 	// Nest the watcher's logger under bgp.export so its lines are attributable.
@@ -372,7 +375,7 @@ func (e *Exporter) halt(detached bool) {
 	e.opMu.Lock()
 	e.stopped = true
 	e.opMu.Unlock()
-	// Claimed-behavior VRFs stop originating now, and their retries stop.
+	// Claimed-behavior VRFs stop originating now, and the retries stop.
 	// Built-in VRFs and the underlay keep processing the route events still
 	// in flight until the watcher has stopped.
 	e.mu.Lock()
@@ -504,7 +507,7 @@ func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 	if !ok {
 		return 0, false
 	}
-	e.setClaimedDirtyLocked(vrfName, false)
+	e.setDirtyLocked(vrfName, false)
 	for key := range st.advertised {
 		if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
 			e.logger.Warn("withdraw on disable",
@@ -532,7 +535,7 @@ func (e *Exporter) forgetVRF(vrfName string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if st, ok := e.vrfs[vrfName]; ok {
-		e.setClaimedDirtyLocked(vrfName, false)
+		e.setDirtyLocked(vrfName, false)
 		delete(e.byTable, st.table)
 		delete(e.vrfs, vrfName)
 	}
@@ -735,7 +738,9 @@ func (e *Exporter) onBuiltinRoute(st *vrfState, prefix netip.Prefix, added bool)
 	prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits())
 	t := e.builtinTarget(st)
 	if !added {
-		e.exportRemoveLocked(t, prefix)
+		if e.exportRemoveLocked(t, prefix) {
+			e.setDirtyLocked(st.binding.VRFName, true)
+		}
 		return
 	}
 	if r, ok := t.route(prefix); !ok {
@@ -749,8 +754,11 @@ func (e *Exporter) onBuiltinRoute(st *vrfState, prefix netip.Prefix, added bool)
 	}
 	// max_prefixes is a nondeterministic admission cap, not a deterministic
 	// selection: which prefixes land under it follows dump/event order. One
-	// held back is advertised when a withdraw frees a place.
-	e.exportAddLocked(t, prefix)
+	// held back is advertised when a withdraw frees a place, and one the
+	// advertiser refused by the retry timer.
+	if e.exportAddLocked(t, prefix) {
+		e.setDirtyLocked(st.binding.VRFName, true)
+	}
 }
 
 // applyUnderlay advertises or withdraws a main-table prefix as an IPv6 unicast
@@ -767,11 +775,15 @@ func (e *Exporter) applyUnderlay(prefix netip.Prefix, added bool) {
 		return
 	}
 	t := e.underlayTarget()
+	var failed bool
 	if added {
-		e.exportAddLocked(t, prefix)
-		return
+		failed = e.exportAddLocked(t, prefix)
+	} else {
+		failed = e.exportRemoveLocked(t, prefix)
 	}
-	e.exportRemoveLocked(t, prefix)
+	if failed {
+		e.setUnderlayDirtyLocked(true)
+	}
 }
 
 // buildVPNRoute composes the VPNv4 / VPNv6 advertisement for a VRF-local
