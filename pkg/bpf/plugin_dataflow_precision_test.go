@@ -277,9 +277,9 @@ func TestPluginFlow_ConstantThroughShifts(t *testing.T) {
 
 // A sign-extending mov makes 0xff the 32-bit -1, so the branch below may go
 // either way for all the analysis knows of such a mov: both sides are checked.
+// cilium/ebpf decodes it as asm.MovSX8.
 func TestPluginFlow_SignExtensionIsNoZeroExtension(t *testing.T) {
-	movsx := asm.Mov.Reg32(asm.R6, asm.R2)
-	movsx.Offset = 8
+	movsx := asm.MovSX8.Reg32(asm.R6, asm.R2)
 	wantRefused(t, plugin(concat(
 		lookupInto(asm.R7, "tailcall_ctx_map", "out"),
 		asm.Instructions{

@@ -217,8 +217,10 @@ var xdpHelpers = []asm.BuiltinFunc{
 	asm.FnXdpStoreBytes,
 }
 
-// helperOutputs are the arguments that the helpers write through, by their
-// prototypes in the kernel. A helper that is not here writes through none.
+// helperOutputs are the arguments that the helpers write through, by what each
+// helper does in the kernel's source, not by the argument type its prototype
+// declares. A helper that is not here writes through none. What the callback
+// of bpf_for_each_map_elem writes is checked in the callback.
 var helperOutputs = map[asm.BuiltinFunc][]asm.Register{
 	asm.FnMapUpdateElem:        {asm.R1},
 	asm.FnMapDeleteElem:        {asm.R1},
@@ -416,5 +418,153 @@ func TestValidatePluginROWrites_JumpFromBelow(t *testing.T) {
 	}
 	if err := ValidatePluginProgram(prog(asm.R6, asm.R7), roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
 		t.Errorf("the buffer of another path was taken for the context: %v", err)
+	}
+}
+
+// joinedIns is the instructions of parts in turn.
+func joinedIns(parts ...asm.Instructions) asm.Instructions {
+	var out asm.Instructions
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+
+// joinAt is a program whose block "join" is reached from two paths, the first
+// setting R3 by first and the second by second. viaJump says whether the
+// second path jumps to the block too or falls through into it. The block runs
+// use.
+func joinAt(first, second asm.Instructions, viaJump bool, use asm.Instructions) *ebpf.ProgramSpec {
+	first, second, use = slices.Clone(first), slices.Clone(second), slices.Clone(use)
+	body := joinedIns(
+		asm.Instructions{asm.Mov.Reg(asm.R9, asm.R1), asm.JEq.Imm(asm.R9, 0, "second")},
+		first,
+		asm.Instructions{asm.Ja.Label("join")},
+	)
+	second[0] = second[0].WithSymbol("second")
+	body = joinedIns(body, second)
+	if viaJump {
+		body = append(body, asm.Ja.Label("join"))
+	}
+	use[0] = use[0].WithSymbol("join")
+	return roSpec("join", joinedIns(body, use, asm.Instructions{asm.Mov.Imm(asm.R0, 0)}))
+}
+
+func loadMapInto(r asm.Register, name string) asm.Instructions {
+	return asm.Instructions{asm.LoadMapPtr(r, 0).WithReference(name)}
+}
+
+// What two paths bring into one block is joined: a value the analysis cannot
+// resolve on one of them, here what a kfunc returns, stays unresolved beside a
+// map of the other, and of two read-only maps the integrity map decides how bad
+// the write is.
+func TestValidatePluginROWrites_JoinKeepsTheWorst(t *testing.T) {
+	store := asm.Instructions{asm.StoreImm(asm.R3, 0, 1, asm.Word)}
+	unresolved := asm.Instructions{kfuncCall("some_kfunc"), asm.Mov.Reg(asm.R3, asm.R0)}
+	for _, viaJump := range []bool{true, false} {
+		err := ValidatePluginProgram(joinAt(loadMapInto(asm.R3, "plugin_counter_map"), unresolved, viaJump, store), roSet())
+		if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "could not be resolved") {
+			t.Errorf("jump %v: a store through a pointer the scan could not resolve on one path: %v", viaJump, err)
+		}
+		err = ValidatePluginProgram(joinAt(unresolved, loadMapInto(asm.R3, "plugin_counter_map"), viaJump, store), roSet())
+		if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "could not be resolved") {
+			t.Errorf("jump %v, the other order: %v", viaJump, err)
+		}
+	}
+
+	load := asm.Instructions{asm.Mov.Reg(asm.R1, asm.R9), asm.Mov.Imm(asm.R2, 0), asm.Mov.Imm(asm.R4, 4), asm.FnXdpLoadBytes.Call()}
+	for _, order := range [][2]string{{"headend_l2_ext_map", "tailcall_ctx_map"}, {"tailcall_ctx_map", "headend_l2_ext_map"}} {
+		for _, viaJump := range []bool{true, false} {
+			err := ValidatePluginProgram(joinAt(loadMapInto(asm.R3, order[0]), loadMapInto(asm.R3, order[1]), viaJump, load), roSet())
+			if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "tailcall_ctx_map") {
+				t.Errorf("%v, jump %v: want the write into the integrity map fatal, got: %v", order, viaJump, err)
+			}
+		}
+	}
+}
+
+// A block that both a jump and the instruction before it lead to starts with
+// what both bring.
+func TestValidatePluginROWrites_JumpAndFallThroughJoin(t *testing.T) {
+	load := asm.Instructions{asm.Mov.Reg(asm.R1, asm.R9), asm.Mov.Imm(asm.R2, 0), asm.Mov.Imm(asm.R4, 4), asm.FnXdpLoadBytes.Call()}
+	stack := asm.Instructions{asm.Mov.Reg(asm.R3, asm.RFP), asm.Add.Imm(asm.R3, -16)}
+	for _, tc := range []struct {
+		name          string
+		first, second asm.Instructions
+	}{
+		{"context by the jump", loadMapInto(asm.R3, "tailcall_ctx_map"), stack},
+		{"context by falling through", stack, loadMapInto(asm.R3, "tailcall_ctx_map")},
+	} {
+		err := ValidatePluginProgram(joinAt(tc.first, tc.second, false, load), roSet())
+		if !errors.Is(err, ErrPluginIntegrityMapWrite) {
+			t.Errorf("%s: want the write into tailcall_ctx_map refused, got: %v", tc.name, err)
+		}
+	}
+	err := ValidatePluginProgram(joinAt(stack, joinedIns(stack, asm.Instructions{asm.Add.Imm(asm.R3, -8)}), false, load), roSet())
+	if err != nil {
+		t.Errorf("two stack buffers: %v", err)
+	}
+}
+
+// A peek on a Bloom filter on one path and on a queue on another may write the
+// value: R2 is checked.
+func TestValidatePluginCollection_PeekOnJoinedMaps(t *testing.T) {
+	peek := joinedIns(loadMapInto(asm.R2, "tailcall_ctx_map"), asm.Instructions{asm.FnMapPeekElem.Call()})
+	for _, viaJump := range []bool{true, false} {
+		for _, order := range [][2]string{{"seen", "queue"}, {"queue", "seen"}} {
+			prog := joinAt(loadMapInto(asm.R1, order[0]), loadMapInto(asm.R1, order[1]), viaJump, peek)
+			spec := &ebpf.CollectionSpec{
+				Maps: map[string]*ebpf.MapSpec{
+					"seen":             {Name: "seen", Type: ebpf.BloomFilter},
+					"queue":            {Name: "queue", Type: ebpf.Queue},
+					"tailcall_ctx_map": {Name: "tailcall_ctx_map", Type: ebpf.PerCPUArray},
+				},
+				Programs: map[string]*ebpf.ProgramSpec{"join": prog},
+			}
+			if _, err := ValidatePluginCollection(spec, "join", roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+				t.Errorf("%v, jump %v: want the queue's peek into tailcall_ctx_map refused, got: %v", order, viaJump, err)
+			}
+		}
+	}
+}
+
+// The callback of bpf_for_each_map_elem gets a writable pointer to each value:
+// a callback that reads it is accepted, one that writes it is refused.
+func TestValidatePluginROWrites_ForEachOverReadOnlyMap(t *testing.T) {
+	prog := func(callback asm.Instructions) *ebpf.ProgramSpec {
+		return roSpec("each", joinedIns(asm.Instructions{
+			asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+			loadFuncPtr(asm.R2, "cb"),
+			asm.Mov.Imm(asm.R3, 0),
+			asm.Mov.Imm(asm.R4, 0),
+			asm.FnForEachMapElem.Call(),
+			asm.Ja.Label("out"),
+		}, callback, asm.Instructions{
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("out"),
+		}))
+	}
+	read := asm.Instructions{asm.LoadMem(asm.R4, asm.R3, 0, asm.Word).WithSymbol("cb")}
+	if err := ValidatePluginProgram(prog(read), roSet()); err != nil {
+		t.Errorf("a callback that reads each value: %v", err)
+	}
+	write := asm.Instructions{asm.StoreImm(asm.R3, 0, 1, asm.Word).WithSymbol("cb")}
+	if err := ValidatePluginProgram(prog(write), roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("want a callback that writes each value of tailcall_ctx_map refused, got: %v", err)
+	}
+}
+
+// The jumps of every built-in program, which clang emitted, are followed in
+// fewer passes than the scan allows.
+func TestCheckROWrites_BuiltinJumpsSettle(t *testing.T) {
+	spec, err := LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, prog := range spec.Programs {
+		if err := checkROWrites(prog, spec, roSet()); err != nil && strings.Contains(err.Error(), "cannot be checked") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

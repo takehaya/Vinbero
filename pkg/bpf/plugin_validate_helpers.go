@@ -51,8 +51,10 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnMapPushElem:         argR1,
 	asm.FnMapPopElem:          argR1 | argR2,
 	asm.FnMapPeekElem:         argR2,
-	asm.FnForEachMapElem:      argsNone,
-	asm.FnTailCall:            argsNone,
+	// The callback gets a pointer to each value of the map in R1, and the
+	// analysis checks what it writes through it (callbackCall).
+	asm.FnForEachMapElem: argsNone,
+	asm.FnTailCall:       argsNone,
 
 	asm.FnXdpAdjustHead:  argsNone,
 	asm.FnXdpAdjustTail:  argsNone,
