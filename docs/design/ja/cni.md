@@ -353,6 +353,7 @@ pod netns                               node (host netns)
 - pod 側には IPAM の prefix をそのまま on-link で付けます。疑似 gateway も permanent neighbour も使いません。IPAM が外部経路や default route を返すと ADD は失敗します (L2 は直結 subnet だけを運びます)。IPv6 IPAM は範囲外です (IPAM が IPv6 を返すと失敗します)。Ethernet としての IPv6/ND は運べます
 - host 側 veth は bridge の member にし (`VrfBridgeMemberAdd`)、tenant の AC (`{veth, VLAN 0}`) にし (`VrfAcAdd`)、`bd_id` 付きの `headend_l2` 回線にし (`HeadendL2Create`)、`DeviceAttach` で XDP に載せます
 - tc BUM mode では、ADD で pod の MAC を bridge の static FDB に登録します。pod がまだ 1 フレームも送っていなくても RT2 を広告でき、無言の pod にも別 node から届きます
+- この static FDB は sticky にします。別の port がこの MAC を送信元にしてフレームを送っても、kernel は entry をその port に移しません。移ると、DEL は pod の port に entry を見つけられず、entry と RT2 の広告が残ります
 
 pod が net1 に送ったフレームは host veth の XDP で処理します。宛先 MAC が bridge domain で既知 (RT2 で学習済み) なら End.DT2U で SRv6 encap して相手 node へ送り、未知 unicast と broadcast/multicast は BUM として RT3 の相手へ flood します。相手 node では End.DT2U/DT2M が decap し、bridge domain の FDB で local の pod へ届けます。
 
