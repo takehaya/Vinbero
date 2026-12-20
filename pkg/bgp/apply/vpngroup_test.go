@@ -1282,6 +1282,36 @@ func TestVPNGroup_PathTheTriggerAloneHoldsLeavingWhileTheGroupFails(t *testing.T
 	}
 }
 
+// A path only the trigger mirrors names in the data plane only the policy the
+// trigger was written with. A new version of it steered onto another policy,
+// leaving while the group write fails, holds no reference to that policy:
+// neither the group nor the trigger ever named it.
+func TestVPNGroup_TriggerOnlyPathHoldsOnlyThePolicyTheTriggerNames(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	dk := vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	pathA := func(color uint32, withdraw bool) bgp.RouteEvent {
+		ev := vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", withdraw)
+		ev.VPN.Color = color
+		return ev
+	}
+	a.Apply(pathA(0, false))
+	fh.createErr = errors.New("headend map busy")
+	// The same SID under an RD that comes first: the group holds B alone, the
+	// trigger still mirrors A as first written, steered onto no policy.
+	a.Apply(vpnEvent(prefix, "65000:0", "fd00:1:1:a::", "fd00::2", false))
+	a.Apply(pathA(42, false))
+	if d := a.vpnGroups.dests[dk]; d.triggerSteer != nil {
+		t.Fatalf("the trigger names policy %v, want none: its writes failed", *d.triggerSteer)
+	}
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(pathA(42, true))
+	if held := a.vpnGroups.dests[dk].heldPolicies; len(held) != 0 {
+		t.Errorf("held policies %v, want none: no entry was written with A's policy", held)
+	}
+}
+
 // A withdraw of a path whose record the retirement it runs drops (the trigger
 // that alone held the path is removed) is done: it does not record the path
 // again.

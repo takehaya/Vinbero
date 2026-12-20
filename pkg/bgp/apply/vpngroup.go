@@ -915,7 +915,10 @@ func (a *Applier) holdPolicy(d *vpnDest, p *vpnPath) {
 		return
 	}
 	k := *p.steer
-	if _, held := d.heldPolicies[k]; held || !p.stamped {
+	// A path the group may hold can name its policy there; one only the
+	// trigger mirrors names only the policy the trigger was written with.
+	named := p.grouped || (p.stamped && d.triggerSteer != nil && *d.triggerSteer == k)
+	if _, held := d.heldPolicies[k]; held || !named {
 		a.srPolicy.unref(k.color, k.endpoint) // one held reference is enough
 		return
 	}
