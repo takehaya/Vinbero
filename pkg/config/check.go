@@ -159,6 +159,10 @@ func (c *checker) mapping(to *target, n *yaml.Node) {
 		k, v := n.Content[i], n.Content[i+1]
 		if isMergeKey(k) {
 			merges = append(merges, v)
+			if own["<<"] == nil {
+				own["<<"] = k
+			}
+			c.hideMergedName(to, k, outermost)
 			continue
 		}
 		key := resolveAlias(k)
@@ -177,6 +181,15 @@ func (c *checker) mapping(to *target, n *yaml.Node) {
 	}
 	for _, v := range merges {
 		c.merge(to, v)
+	}
+}
+
+// hideMergedName records merge key k of the target's own mapping as a key
+// named "<<". The decoder counts it among the keys a merge must not replace,
+// so a key "<<" a merged mapping gives is never read.
+func (c *checker) hideMergedName(to *target, k *yaml.Node, outermost bool) {
+	if outermost && to.given["<<"] == nil {
+		to.given["<<"] = k
 	}
 }
 
@@ -213,6 +226,8 @@ func (c *checker) givenBefore(to *target, k, v *yaml.Node, name, path string, ea
 		c.report(k, "key %s is already defined at line %d", path, earlier.Line)
 	case first == nil:
 		return false
+	case isMergeKey(first):
+		c.report(k, "key %s is not read: the merge key at line %d hides it", path, first.Line)
 	case !to.untyped[name]:
 	case isNull(resolveAlias(v)) && !nullReplaces(to.t, name):
 		// It leaves the value in place but takes the name, so that a
