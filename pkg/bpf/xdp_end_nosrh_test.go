@@ -2,8 +2,12 @@ package bpf
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"testing"
+
+	"github.com/cilium/ebpf"
+	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
 
 // The no-SRH dispatcher hands a tunnel payload (IPv4 or IPv6 behind the
@@ -59,6 +63,16 @@ func TestXDPProgEndNoSRH(t *testing.T) {
 		verifyDecapsulated(t, out, in6s, in6d, false)
 	})
 
+	t.Run("End.AN USD decapsulates an IPv4 payload", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionWithFlavor("fc00:e::a/128", uint8(vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AN), flavorUSD)
+		ret, out := h.run(build(t, "fc00:e::a", innerTypeIPv4))
+		if ret != XDP_PASS && ret != XDP_REDIRECT {
+			t.Fatalf("expected XDP_PASS or XDP_REDIRECT (lookup on the ingress device), got %d", ret)
+		}
+		verifyDecapsulated(t, out, in4s, in4d, true)
+	})
+
 	t.Run("End without USD passes an IPv4 payload to the kernel", func(t *testing.T) {
 		h := newXDPTestHelper(t)
 		h.createSidFunction("fc00:e::1/128", actionEnd)
@@ -90,7 +104,8 @@ func TestXDPProgEndNoSRH(t *testing.T) {
 		src, _ := ParseIPv6("fc00::1")
 		segs, n, _ := ParseSegments([]string{"fc00:9::1"})
 		h.createSidFunctionB6("fc00:e::b6/128", actionEndB6Encaps, modeHEncaps, src, segs, n)
-		expectUntouchedPass(t, h, build(t, "fc00:e::b6", innerTypeIPv6))
+		// An IPv4 payload: read as an SRH, 45 00 00 xx is Segments Left xx.
+		expectUntouchedPass(t, h, build(t, "fc00:e::b6", innerTypeIPv4))
 	})
 }
 
@@ -122,4 +137,87 @@ func TestXDPProgEndReplacePSPThenClassicEnd(t *testing.T) {
 	if nh := out[ethHeaderLen+6]; nh != 58 {
 		t.Errorf("next header = %d, want 58 (ICMPv6 after the pop)", nh)
 	}
+}
+
+// End.B6.Insert can put a second SRH in front of the one a packet carries.
+// When a REPLACE-CSID PSP later pops the outer SRH, the packet it
+// re-dispatches to the next local SID still has an SRH, and that SID must
+// process it as one.
+func TestXDPProgEndReplacePSPExposesAnotherSRH(t *testing.T) {
+	h := newXDPTestHelper(t)
+	h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndReplace, flavorPSP, [16]byte{}, 4)
+	endSID := replDA(0x33334444, 0)
+	h.createSidFunction(endSID.String()+"/128", actionEnd)
+	last := net.ParseIP("fd00:1:200::9")
+
+	segs := []net.IP{mkContainer32(0x33334444, 0, 0, 0)}
+	outer, err := buildSRv6Packet(net.ParseIP("fd00:1:1::1"), replDA(0x11112222, 1), segs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The inner SRH: [last, endSID], Segments Left 1, then the ICMPv6.
+	inner := []byte{58, 4, 4, 1, 1, 0, 0, 0}
+	inner = append(inner, last.To16()...)
+	inner = append(inner, endSID.To16()...)
+	srh1 := ethHeaderLen + ipv6HeaderLen
+	srh1End := srh1 + srhBaseLen + len(segs)*ipv6AddrLen
+	pkt := append([]byte{}, outer[:srh1End]...)
+	pkt = append(pkt, inner...)
+	pkt = append(pkt, outer[srh1End:]...)
+	pkt[srh1] = 43 // the outer SRH is followed by the inner one
+	plen := binary.BigEndian.Uint16(pkt[ethHeaderLen+4:])
+	binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], plen+uint16(len(inner)))
+
+	_, out := h.run(pkt)
+	if got := outPktDA(t, out); !got.Equal(last) {
+		t.Fatalf("DA = %v, want %v (End advanced the inner SRH)", got, last)
+	}
+	if nh := out[ethHeaderLen+6]; nh != 43 {
+		t.Fatalf("next header = %d, want 43 (the inner SRH)", nh)
+	}
+	if sl := out[ethHeaderLen+ipv6HeaderLen+3]; sl != 0 {
+		t.Errorf("inner SRH segments left = %d, want 0", sl)
+	}
+}
+
+// A plugin SID that hands a packet without an SRH to the built-in End.T
+// with the USD flavor decapsulates into the VRF of its grant, never into
+// the VRF its raw aux bytes name nor the ingress context; without a grant
+// the packet drops.
+func TestXDPProgPluginEndTNoSRHUSD(t *testing.T) {
+	const pluginSlot = uint32(32) // an endpoint plugin slot (>= ENDPOINT_PLUGIN_BASE)
+	h := newXDPTestHelper(t)
+	e := newVrfSelectEnv(t)
+	if err := h.objs.SidEndpointProgs.Update(pluginSlot, h.objs.TailcallEndpointEndT, ebpf.UpdateAny); err != nil {
+		t.Fatalf("load End.T into the plugin slot: %v", err)
+	}
+	t.Cleanup(func() { _ = h.objs.SidEndpointProgs.Delete(pluginSlot) })
+	install := func(t *testing.T, n int, grant uint32) net.IP {
+		t.Helper()
+		sid := vrfSelSID(n)
+		entry := &SidFunctionEntry{Action: uint8(pluginSlot), Flavor: flavorUSD}
+		if err := h.mapOps.CreateSidFunction(sid.String()+"/128", entry, NewSidAuxL3Vrf(e.vrfB), OwnerRPC); err != nil {
+			t.Fatalf("create plugin SID: %v", err)
+		}
+		if grant != 0 {
+			h.grantPluginEndtVrf(uint32(entry.AuxIndex), grant)
+		}
+		return sid
+	}
+	t.Run("granted VRF A", func(t *testing.T) {
+		for i, inner4 := range []bool{true, false} {
+			pkt, innerSrc, innerDst := decapPacket(t, install(t, 1+i, e.vrfA), inner4, true)
+			ret, out := h.run(pkt)
+			if got := e.table(ret, out); got != "VRF A" {
+				t.Errorf("inner IPv4 %v: ret %d, next hop from %s, want XDP_REDIRECT to the VRF A next hop", inner4, ret, got)
+			}
+			verifyDecapsulated(t, out, innerSrc, innerDst, inner4)
+		}
+	})
+	t.Run("no grant", func(t *testing.T) {
+		pkt, _, _ := decapPacket(t, install(t, 3, 0), true, true)
+		if ret, _ := h.run(pkt); ret != XDP_DROP {
+			t.Errorf("ret %d, want XDP_DROP", ret)
+		}
+	})
 }

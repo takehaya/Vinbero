@@ -30,6 +30,21 @@ static __always_inline int tailcall_ctx_write_sid(
     return 0;
 }
 
+// Whether a packet without an SRH (DISPATCH_NOSRH) whose IPv6 Next Header
+// is nh runs the behavior `action`. NEXT-C-SID and REPLACE-CSID process any
+// upper-layer protocol without an SRH (RFC 9800 Sec.4.1); every other
+// behavior only a tunnel payload it may decapsulate. A packet this refuses
+// is the SID's upper-layer header and belongs to the kernel.
+static __always_inline int nosrh_dispatchable(__u8 action, __u8 nh)
+{
+    return action == SRV6_LOCAL_ACTION_END_UN ||
+           action == SRV6_LOCAL_ACTION_END_UA ||
+           action == SRV6_LOCAL_ACTION_END_UT ||
+           action == SRV6_LOCAL_ACTION_END_REPLACE ||
+           action == SRV6_LOCAL_ACTION_END_X_REPLACE ||
+           nh == IPPROTO_IPIP || nh == IPPROTO_IPV6 || nh == IPPROTO_ETHERNET;
+}
+
 // Write headend context. Caller must pass DISPATCH_HEADEND_V4/V6/L2 so the
 // epilogue can select the right stats map. `slot` is the tail-call index
 // (= entry->mode). `flow_hash` is the inner flow hash for outer flow-label
