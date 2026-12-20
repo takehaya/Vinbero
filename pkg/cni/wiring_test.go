@@ -39,6 +39,9 @@ type recorder struct {
 	// hangOnly, when set, limits hangFor to the RPCs it names
 	// ("vrf-show", "vrf-create", "bd-verify", "device-detach", "ac-remove").
 	hangOnly map[string]bool
+	// hangs counts the RPCs that hung; one whose context had ended before
+	// it started did not.
+	hangs int
 	// links are the host veths the fake netlink has (CreateVeth adds,
 	// DeleteVeth removes).
 	links map[string]bool
@@ -259,6 +262,9 @@ func (f *fakeDaemon) RemoveAC(ctx context.Context, vrf, ifname string) error {
 func (r *recorder) hang(ctx context.Context, rpc string) error {
 	if r.hangFor == 0 || (r.hangOnly != nil && !r.hangOnly[rpc]) {
 		return nil
+	}
+	if ctx.Err() == nil {
+		r.locked(func() { r.hangs++ })
 	}
 	select {
 	case <-ctx.Done():

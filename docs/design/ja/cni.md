@@ -79,7 +79,7 @@ binding の扱いは次のとおりです。
 
 ADD は次の順に進みます。
 
-1. attachment を、アドレス無しで `dataDir` に記録します。network configuration と `CNI_ARGS` を含むので、次の手順の途中で plugin や node が止まっても、DEL と掃除はこの記録で lease を解放できます。CNI の結果を保存していない sandbox に DEL を送らない runtime (containerd) でも、掃除が片付けます。IPAM ADD がエラーを返したときは、この記録を消してエラーを返します。IPAM plugin が応答の前に止まったとき (2 分の期限切れや signal) は、lease を書いた後かもしれないので記録を残し、DEL か掃除が lease を解放します
+1. attachment を、アドレス無しで `dataDir` に記録します。network configuration と `CNI_ARGS` を含むので、次の手順の途中で plugin や node が止まっても、DEL と掃除はこの記録で lease を解放できます。CNI の結果を保存していない sandbox に DEL を送らない runtime (containerd) でも、掃除が片付けます。IPAM ADD が失敗したときは、lease を書いた後に失敗したのかもしれないので、IPAM DEL を行い、記録を消してエラーを返します (IPAM plugin が無く、起動できなかったときは IPAM DEL を行いません)。IPAM plugin が応答の前に止まったとき (2 分の期限切れや signal) と、結果を読めず IPAM DEL も失敗したときは、lease が残っているかもしれないので記録を残し、DEL か掃除が lease を解放します
 2. IPAM ADD で IPv4 アドレスを得て、記録に書き足します。以降で失敗したときは DEL と同じ手順で巻き戻します
 3. veth を作り、pod 側の TX checksum offload を切ってから (`txChecksumOffload: true` なら切りません)、pod 側を設定します。作った直後の確認で失敗したときは、作った veth を消し、IPAM の lease と記録だけを戻します。消す前に veth が消えていても、消えたものとして扱います
 4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます
@@ -146,7 +146,7 @@ ADD / DEL / CHECK は、その attachment (container ID と interface 名) の l
 
 L2 mode の bridge domain の確認と bridge の hardening は lock を取りません。hardening は決まった値を書くだけなので、同時に行っても結果は同じです。
 
-attachment の lock を持ったまま `dataDir` の lock を取ることはありますが、逆はありません。`dataDir` の 2 つの lock を同時に持つこともありません。掃除は別の attachment の lock を待たずに取るので、lock どうしが待ち合うことはありません。どの lock も、待つのは 1 分までです (ADD の `VrfCreate` の前の lock は、停止中なら配線の締切まで)。取れなければ、command は待った lock の path を含むエラーで失敗します。attachment の記録が無くなった command は、lock を離す前に lock の file を消します。同じ file で待っていた command は、lock を取った後に file が消えていれば開き直すので、1 つの attachment の lock を 2 つの command が同時に持つことはありません。
+attachment の lock を持ったまま `dataDir` の lock を取ることはありますが、逆はありません。`dataDir` の 2 つの lock を同時に持つこともありません。掃除は別の attachment の lock を待たずに取るので、lock どうしが待ち合うことはありません。lock を待つ時間には上限があります。attachment の lock と `.node.lock` は 1 分までで (ADD の `VrfCreate` の前の `.node.lock` は、停止中なら配線の締切まで)、取れなければ、command は待った lock の path を含むエラーで失敗します。`.marker.lock` は 1 秒までで、取れなければ warning を出し、印を読み書きせずに進みます。attachment の記録が無くなった command は、lock を離す前に lock の file を消します。同じ file で待っていた command は、lock を取った後に file が消えていれば開き直すので、1 つの attachment の lock を 2 つの command が同時に持つことはありません。
 
 前の版の plugin は、command の全体で `dataDir/.lock` を排他で持ちます。この版の command は `.lock` を共有で全体に持つので、この版どうしは並行に進み、upgrade の途中で前の版の command と同時に動くことはありません。
 

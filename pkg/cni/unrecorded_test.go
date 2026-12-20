@@ -172,8 +172,23 @@ func TestAddUndoesARecordItCouldNotSync(t *testing.T) {
 	if _, ok, err := (&Store{Dir: dir}).Get("c2", "net1"); ok || err != nil {
 		t.Errorf("record of the failed ADD stayed: %v, %v", ok, err)
 	}
-	if adds := countPrefix(r.calls, "ipam-add"); adds != len(r.ipamDels) {
-		t.Errorf("%d IPAM ADDs, %d IPAM DELs", adds, len(r.ipamDels))
+	if len(r.calls) != 0 {
+		t.Errorf("ADD went on without its first record: %v", r.calls)
+	}
+
+	// The same for the second record, once there is a lease.
+	_ = os.Chmod(dir, 0o700)
+	p.IPAM = probeIPAM{fakeIPAM{r: r, ip: "10.100.1.5/24"}, func() { _ = os.Chmod(dir, 0o300) }}
+	_ = captureStderr(t, func() {
+		if _, err := p.Add(testArgs("c3", "tenant-a", 100, "")); err == nil {
+			t.Error("ADD succeeded without its second record on the disk")
+		}
+	})
+	if _, ok, err := (&Store{Dir: dir}).Get("c3", "net1"); ok || err != nil {
+		t.Errorf("record of the failed ADD stayed: %v, %v", ok, err)
+	}
+	if len(r.ipamDels) != 1 || r.ipamDels[0].ContainerID != "c3" {
+		t.Errorf("IPAM DEL owners = %+v, want c3's", r.ipamDels)
 	}
 }
 

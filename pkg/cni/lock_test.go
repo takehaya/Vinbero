@@ -200,6 +200,27 @@ func TestLockWaitEnds(t *testing.T) {
 	}
 	s.releaseAttachment(lock, "c1", "net1")
 
+	// The wait covers both locks of a command together.
+	lockWait = 400 * time.Millisecond
+	compat, err := s.flockFile(context.Background(), compatLockFile, unix.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := s.tryLockAttachment("c1", "net1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(300*time.Millisecond, func() { _ = compat.Close() })
+	start := time.Now()
+	if err := p.Del(args); !errors.Is(err, errLockBusy) {
+		t.Errorf("DEL of a locked attachment = %v", err)
+	}
+	if took := time.Since(start); took > 600*time.Millisecond {
+		t.Errorf("DEL waited %v, want one wait of %v for both locks", took, lockWait)
+	}
+	s.releaseAttachment(held, "c1", "net1")
+	lockWait = 50 * time.Millisecond
+
 	err = s.withNodeLock(context.Background(), func() error {
 		_, err := p.Add(args)
 		return err

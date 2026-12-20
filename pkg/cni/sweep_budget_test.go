@@ -3,10 +3,15 @@ package cni
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func shortSweep(t *testing.T, budget, ask time.Duration) {
@@ -132,12 +137,23 @@ func TestSweepAsksAHungDaemonOnce(t *testing.T) {
 	sweepInterval = 0
 	r.hangFor = 10 * time.Second
 	r.hangOnly = map[string]bool{"device-detach": true, "ac-remove": true}
-	start := time.Now()
+
+	// Also when the records cannot be finished for another reason.
+	r.fail = "ipam-del"
 	if _, err := p.Add(testArgs("new", "tenant-a", 100, "")); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 2*sweepAsk {
-		t.Errorf("ADD took %v behind a sweep against a hung vinberod", took)
+	if r.hangs != 1 {
+		t.Errorf("the sweep asked a hung vinberod %d times with IPAM DEL failing, want once", r.hangs)
+	}
+
+	r.fail, r.hangs = "", 0
+	start := time.Now()
+	if _, err := p.Add(testArgs("new2", "tenant-a", 100, "")); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); r.hangs != 1 || took > 5*sweepAsk {
+		t.Errorf("the sweep asked a hung vinberod %d times, want once; ADD took %v", r.hangs, took)
 	}
 	if left := goneLeft(t, dir, ModeL3); left != 0 {
 		t.Errorf("%d of %d L3 records left", left, n)
@@ -147,7 +163,7 @@ func TestSweepAsksAHungDaemonOnce(t *testing.T) {
 	}
 
 	r.hangFor, r.ipamDels = 0, nil
-	if _, err := p.Add(testArgs("new2", "tenant-a", 100, "")); err != nil {
+	if _, err := p.Add(testArgs("new3", "tenant-a", 100, "")); err != nil {
 		t.Fatal(err)
 	}
 	if left := goneLeft(t, dir, ModeL2); left != 0 {
@@ -155,5 +171,62 @@ func TestSweepAsksAHungDaemonOnce(t *testing.T) {
 	}
 	if !slices.ContainsFunc(r.ipamDels, func(o Owner) bool { return strings.HasPrefix(o.ContainerID, "gone-l2") }) {
 		t.Error("no L2 lease released")
+	}
+}
+
+// recoveringIPAM ends the outage during the first IPAM DEL, as another
+// command that vinberod answered does.
+type recoveringIPAM struct {
+	fakeIPAM
+	dir  string
+	once *sync.Once
+}
+
+func (f recoveringIPAM) Del(ctx context.Context, typ string, conf []byte, o Owner) error {
+	f.once.Do(func() { _ = os.Remove(filepath.Join(f.dir, unreachableMarker)) })
+	return f.fakeIPAM.Del(ctx, typ, conf, o)
+}
+
+// The records a sweep undoes without asking vinberod say nothing about an
+// outage that ended meanwhile.
+func TestSweepDoesNotRenewAnOutageItDidNotSee(t *testing.T) {
+	sweepEvery(t, time.Hour)
+	p, r, dir := newTestPlugin(t, "10.100.1.5/24")
+	p.IPAM = recoveringIPAM{fakeIPAM{r: r, ip: "10.100.1.5/24"}, dir, &sync.Once{}}
+	addGone(t, p, r, ModeL3, 3)
+	shortSweep(t, 10*time.Second, 50*time.Millisecond)
+	sweepInterval = 0
+	r.hangFor = 10 * time.Second
+	r.hangOnly = map[string]bool{"device-detach": true, "ac-remove": true}
+	if _, err := p.Add(testArgs("new", "tenant-a", 100, "")); err != nil {
+		t.Fatal(err)
+	}
+	if left := goneLeft(t, dir, ModeL3); left != 0 {
+		t.Errorf("%d records left", left)
+	}
+	if hasMarker(dir) {
+		t.Error("the sweep recorded an outage again without asking vinberod")
+	}
+}
+
+// Markers another command holds do not keep a command from its result.
+func TestSweepDoesNotWaitLongForTheMarkers(t *testing.T) {
+	old := markerWait
+	markerWait = 50 * time.Millisecond
+	t.Cleanup(func() { markerWait = old })
+	sweepEvery(t, 0)
+	p, _, dir := newTestPlugin(t, "10.100.1.5/24")
+	s := &Store{Dir: dir}
+	f, err := s.flockFile(context.Background(), markerLockFile, unix.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	start := time.Now()
+	if _, err := p.Add(testArgs("new", "tenant-a", 100, "")); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("ADD waited %v for the marker lock", took)
 	}
 }

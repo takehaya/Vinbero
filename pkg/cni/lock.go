@@ -29,7 +29,8 @@ import (
 // takes them only while it holds its attachment lock, never the other way
 // round, and never one while it holds the other. The sweep takes other
 // attachments' locks without waiting (tryLockAttachment), so it cannot
-// deadlock with them. Waiting for any lock ends after lockWait.
+// deadlock with them. Waiting for a lock ends after lockWait with an error,
+// and for the marker lock after markerWait with a warning.
 //
 // An older plugin holds the directory's .lock exclusively for its whole
 // command and knows nothing of attachment locks. A command holds .lock
@@ -49,6 +50,11 @@ const (
 // than the kubelet waits for a sandbox, so the command still reports what it
 // waited for. Tests shorten it.
 var lockWait = time.Minute
+
+// markerWait is how long a command waits for the marker lock, whose holder
+// only reads and writes small files, before it goes on without the markers.
+// Tests shorten it.
+var markerWait = time.Second
 
 // attachmentLock is a held attachment lock and the shared .lock under it.
 type attachmentLock struct {
@@ -71,7 +77,8 @@ func (s *Store) LockAttachment(containerID, ifName string) (*attachmentLock, err
 	if err := checkKey(containerID, ifName); err != nil {
 		return nil, err
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), lockWait)
+	defer cancel()
 	compat, err := s.flockFile(ctx, compatLockFile, unix.LOCK_SH)
 	if err != nil {
 		return nil, err
@@ -152,7 +159,9 @@ func (s *Store) withNodeLock(ctx context.Context, fn func() error) error {
 
 // withMarkerLock runs fn holding the directory's marker lock.
 func (s *Store) withMarkerLock(fn func() error) error {
-	return s.withLock(context.Background(), markerLockFile, fn)
+	ctx, cancel := context.WithTimeout(context.Background(), markerWait)
+	defer cancel()
+	return s.withLock(ctx, markerLockFile, fn)
 }
 
 func (s *Store) withLock(ctx context.Context, name string, fn func() error) error {
