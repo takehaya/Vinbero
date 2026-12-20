@@ -285,12 +285,21 @@ func TestHelperWrittenArgs_AreTheOutputs(t *testing.T) {
 }
 
 // bpf_map_peek_elem on a Bloom filter asks whether the filter has the value, so
-// the value may be one in a read-only map.
+// the value may be one in a read-only map. So does one on the Bloom filter a map
+// of them gives, which goes by the outer map's name.
 func TestValidatePluginCollection_BloomFilterQuery(t *testing.T) {
+	bloom, queue := &ebpf.MapSpec{Type: ebpf.BloomFilter}, &ebpf.MapSpec{Type: ebpf.Queue}
 	for _, tc := range []struct {
-		kind ebpf.MapType
-		ok   bool
-	}{{ebpf.BloomFilter, true}, {ebpf.Queue, false}} {
+		kind  ebpf.MapType
+		inner *ebpf.MapSpec
+		ok    bool
+	}{
+		{ebpf.BloomFilter, nil, true},
+		{ebpf.Queue, nil, false},
+		{ebpf.ArrayOfMaps, bloom, true},
+		{ebpf.HashOfMaps, bloom, true},
+		{ebpf.ArrayOfMaps, queue, false},
+	} {
 		prog := helperArgSpec("tailcall_ctx_map", asm.FnMapPeekElem.Call(), asm.R2)
 		call := slices.IndexFunc(prog.Instructions, func(in asm.Instruction) bool {
 			return in.IsBuiltinCall() && in.Constant == int64(asm.FnMapPeekElem)
@@ -299,7 +308,7 @@ func TestValidatePluginCollection_BloomFilterQuery(t *testing.T) {
 		spec := &ebpf.CollectionSpec{
 			Maps: map[string]*ebpf.MapSpec{
 				"tailcall_ctx_map": {Name: "tailcall_ctx_map"},
-				"seen":             {Name: "seen", Type: tc.kind},
+				"seen":             {Name: "seen", Type: tc.kind, InnerMap: tc.inner},
 			},
 			Programs: map[string]*ebpf.ProgramSpec{"p": prog},
 		}
@@ -370,5 +379,42 @@ func TestValidatePluginROWrites_JumpsToOneBlock(t *testing.T) {
 	})
 	if err := ValidatePluginProgram(prog, roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
 		t.Errorf("want ErrPluginIntegrityMapWrite, got: %v", err)
+	}
+}
+
+// A block that only a jump from further down leads to starts with what the
+// registers hold at that jump, not with what the block before it left.
+func TestValidatePluginROWrites_JumpFromBelow(t *testing.T) {
+	prog := func(output, other asm.Register) *ebpf.ProgramSpec {
+		return roSpec("from_below", asm.Instructions{
+			asm.Mov.Reg(asm.R9, asm.R1),
+			asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+			asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -4),
+			asm.FnMapLookupElem.Call(),
+			asm.JEq.Imm(asm.R0, 0, "done"),
+			asm.Mov.Reg(asm.R6, asm.R0),
+			asm.Mov.Reg(asm.R7, asm.RFP),
+			asm.Add.Imm(asm.R7, -16),
+			asm.Mov.Reg(asm.R3, other),
+			asm.LoadMem(asm.R2, asm.R6, 4, asm.Byte),
+			asm.JEq.Imm(asm.R2, 32, "pick"),
+			asm.Ja.Label("done"),
+			asm.Mov.Reg(asm.R1, asm.R9).WithSymbol("load"),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Imm(asm.R4, 4),
+			asm.FnXdpLoadBytes.Call(),
+			asm.Ja.Label("done"),
+			asm.Mov.Reg(asm.R3, output).WithSymbol("pick"),
+			asm.Ja.Label("load"),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("done"),
+		})
+	}
+	if err := ValidatePluginProgram(prog(asm.R7, asm.R6), roSet()); err != nil {
+		t.Errorf("the context of another path was taken for the buffer: %v", err)
+	}
+	if err := ValidatePluginProgram(prog(asm.R6, asm.R7), roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("the buffer of another path was taken for the context: %v", err)
 	}
 }

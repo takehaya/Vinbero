@@ -183,11 +183,21 @@ func onlyQueries(in asm.Instruction, coll *ebpf.CollectionSpec, mapNames []strin
 		return false
 	}
 	for _, name := range mapNames {
-		if spec := coll.Maps[name]; spec == nil || spec.Type != ebpf.BloomFilter {
+		if !isBloomFilter(coll.Maps[name]) {
 			return false
 		}
 	}
 	return len(mapNames) > 0
+}
+
+// isBloomFilter reports whether spec is a Bloom filter or a map of them, whose
+// lookup returns one under the outer map's name. The kernel refuses a peek on
+// the outer map itself.
+func isBloomFilter(spec *ebpf.MapSpec) bool {
+	if spec != nil && (spec.Type == ebpf.ArrayOfMaps || spec.Type == ebpf.HashOfMaps) {
+		spec = spec.InnerMap
+	}
+	return spec != nil && spec.Type == ebpf.BloomFilter
 }
 
 // kfuncPrototype returns the prototype of the kfunc name in the plugin's BTF,
