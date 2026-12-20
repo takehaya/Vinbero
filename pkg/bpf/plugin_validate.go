@@ -151,6 +151,11 @@ const ExitProximityWindow = 64
 //  6. Stores into vinbero shared read-only maps are rejected (the
 //     RO-enforce). roMaps == nil disables the check; production callers
 //     pass SharedReadOnlyMapNamesSet().
+//
+// Without the collection it cannot tell a Bloom filter or how many arguments
+// a kfunc has, so it refuses a bpf_map_peek_elem whose value is in a read-only
+// map, and a kfunc call while any of R1-R5 points into one, an argument or
+// not. ValidatePluginCollection knows both.
 func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
 	return validatePluginProgram(spec, nil, roMaps)
 }
