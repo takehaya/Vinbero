@@ -27,6 +27,11 @@ type retainedState struct {
 	triggers map[vpnDestKey]struct{}
 	// unicast are the kernel routes tagged RTPROT_BGP.
 	unicast []netip.Prefix
+	// swept records that SweepRetained ran. The triggers and groups it could
+	// not remove stay in triggers and vpnGroupTable.retainedIDs, and the
+	// tracked pass removes them (retrySweepRetainedLocked). The state is
+	// dropped once nothing is left.
+	swept bool
 }
 
 // retainedInventory is what the applier reads at boot to find the VPN
@@ -115,26 +120,49 @@ type RetainedSweep struct {
 // track, then the earlier run's ECMP groups, then the kernel routes of
 // prefixes no peer has announced to it. The triggers go first: a trigger still
 // in place forwards over its group, and over its own fallback segments once
-// the group is gone. A kernel route it cannot remove stays pending, for the
-// tracked pass to retry, and so does one of an announced prefix this run could
-// not install. Call it once the peers have delivered their
-// routes again (their End-of-RIB markers) or the restart time ran out. It runs
-// once; later calls, and calls on an applier without WithGracefulRestart, do
-// nothing.
+// the group is gone. A trigger or group it cannot remove stays recorded, and
+// so does a kernel route (pending); the tracked pass is asked for and removes
+// them. So is an announced prefix this run could not install. Call it once
+// the peers have delivered their routes again (their End-of-RIB markers) or
+// the restart time ran out. It runs once; later calls, and calls on an
+// applier without WithGracefulRestart, do nothing.
 func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	a.vpnMu.Lock()
 	r := a.retained
-	a.retained = nil
-	if r == nil {
+	if r == nil || r.swept {
 		a.vpnMu.Unlock()
 		return RetainedSweep{}, nil
+	}
+	r.swept = true
+	var out RetainedSweep
+	var errs []error
+	a.sweepRetainedVPNLocked(r, &out, &errs)
+	left := out.Failed > 0
+	a.flushTrackedFailure(&left)
+	a.vpnMu.Unlock()
+	a.sweepRetainedUnicast(r, &out, &errs)
+	return out, errors.Join(errs...)
+}
+
+// retrySweepRetainedLocked removes, from the tracked pass, the earlier run's
+// triggers and groups SweepRetained could not, and reports how many are still
+// failing. Before SweepRetained has run it does nothing. Callers hold vpnMu.
+func (a *Applier) retrySweepRetainedLocked() int {
+	r := a.retained
+	if r == nil || !r.swept {
+		return 0
 	}
 	var out RetainedSweep
 	var errs []error
 	a.sweepRetainedVPNLocked(r, &out, &errs)
-	a.vpnMu.Unlock()
-	a.sweepRetainedUnicast(r, &out, &errs)
-	return out, errors.Join(errs...)
+	if out.Triggers+out.Groups > 0 {
+		a.logger.Info("graceful restart: removed VPN state of the earlier run that the sweep could not",
+			zap.Int("vpn_triggers", out.Triggers), zap.Int("vpn_groups", out.Groups), zap.Int("failed", out.Failed))
+	}
+	if err := errors.Join(errs...); err != nil {
+		a.logger.Warn("graceful restart: VPN state of the earlier run still could not be removed", zap.Error(err))
+	}
+	return out.Failed
 }
 
 // sweepRetainedUnicast removes the kernel routes of the earlier run's
@@ -185,29 +213,43 @@ func (a *Applier) sweepUnicastPrefix(p netip.Prefix) unicastSweep {
 }
 
 // sweepRetainedVPNLocked removes the earlier run's triggers this run does not
-// track, then its groups. A group whose trigger could not be removed stays,
-// so the trigger keeps forwarding over it. Callers hold vpnMu.
+// track, then its groups, and keeps in r and retainedIDs what it could not
+// remove. A trigger of a destination this run tracks with a path is this
+// run's from then on and is dropped from r; one whose last path went away is
+// removed like the others. A group whose trigger could not be removed stays,
+// so the trigger keeps forwarding over it. An entry another owner holds by
+// now is not the earlier run's any more and is dropped from r. With nothing
+// left, the retained state is dropped. Callers hold vpnMu.
 func (a *Applier) sweepRetainedVPNLocked(r *retainedState, out *RetainedSweep, errs *[]error) {
 	held := make(map[vpnDestKey]struct{}, len(a.vpnGroups.dests))
 	inUse := make(map[uint32]struct{}, len(a.vpnGroups.dests))
 	for dk, d := range a.vpnGroups.dests {
-		held[vpnDestKey{vrf: dk.vrf, family: dk.family, prefix: canonicalPrefix(dk.prefix)}] = struct{}{}
 		inUse[d.groupID] = struct{}{}
+		if len(d.paths) > 0 {
+			held[vpnDestKey{vrf: dk.vrf, family: dk.family, prefix: canonicalPrefix(dk.prefix)}] = struct{}{}
+		}
 	}
-	stuck := false
 	for dk := range r.triggers {
 		if _, ok := held[dk]; ok {
+			delete(r.triggers, dk)
 			continue
 		}
-		if err := a.deleteTrigger(dk.vrf, dk.family, dk.prefix); err != nil {
-			stuck = true
+		err := a.deleteTrigger(dk.vrf, dk.family, dk.prefix)
+		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+			a.logger.Warn("graceful restart: a VPN trigger of the earlier run has another owner by now; leaving it",
+				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
+			delete(r.triggers, dk)
+			continue
+		}
+		if err != nil {
 			out.Failed++
 			*errs = append(*errs, fmt.Errorf("VPN trigger vrf %d %s: %w", dk.vrf, dk.prefix, err))
 			continue
 		}
+		delete(r.triggers, dk)
 		out.Triggers++
 	}
-	if stuck {
+	if len(r.triggers) > 0 {
 		// Which group a trigger names is not recorded, so a trigger that
 		// stayed keeps every group: removing the wrong one would send its
 		// traffic to the fallback, removing the right one is all it saves.
@@ -216,16 +258,27 @@ func (a *Applier) sweepRetainedVPNLocked(r *retainedState, out *RetainedSweep, e
 		return
 	}
 	owner := a.vpnGroups.groupOwner()
+	var kept []uint32
 	for _, id := range a.vpnGroups.retainedIDs {
 		if _, ok := inUse[id]; ok {
 			continue
 		}
-		if err := a.vpnGroups.ecmp.DeleteEcmpGroup(id, owner); err != nil {
+		err := a.vpnGroups.ecmp.DeleteEcmpGroup(id, owner)
+		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+			a.logger.Warn("graceful restart: an ECMP group of the earlier run has another owner by now; leaving it",
+				zap.Uint32("group_id", id), zap.Error(err))
+			continue
+		}
+		if err != nil {
+			kept = append(kept, id)
 			out.Failed++
 			*errs = append(*errs, fmt.Errorf("ECMP group %d: %w", id, err))
 			continue
 		}
 		out.Groups++
 	}
-	a.vpnGroups.retainedIDs = nil
+	a.vpnGroups.retainedIDs = kept
+	if len(kept) == 0 {
+		a.retained = nil
+	}
 }

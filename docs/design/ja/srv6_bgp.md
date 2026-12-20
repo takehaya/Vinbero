@@ -102,7 +102,7 @@ binding の変更による評価し直しは、RPC とは別の goroutine で非
 
 受け取り直し、locator の登録、受信経路の処理で data plane への書き込みや撤去に失敗した場合は、同じ goroutine が再試行します。再試行の中身は、失敗に必要なものだけです。
 
-- applier が追跡している状態 (L3VPN の ECMP group、MUP のセッション、EVPN の bd_peer の書き換えと aliasing の segment) の書き込みや撤去の失敗は、追跡している状態を書き直す処理だけをもう一度行います。loc-rib は読み直しません。受信経路の処理で起きた失敗も、ここに入ります。
+- applier が追跡している状態 (L3VPN の ECMP group、MUP のセッション、EVPN の bd_peer の書き換えと aliasing の segment) の書き込みや撤去の失敗は、追跡している状態を書き直す処理だけをもう一度行います。loc-rib は読み直しません。受信経路の処理で起きた失敗も、ここに入ります。graceful restart の掃除で消せなかった前回の VPN の trigger と ECMP group の撤去も、ここでやり直します。
 - IPv6 unicast の prefix は、kernel への書き込みや撤去に失敗して kernel の経路が受信した経路と合わなくなると、書き直し待ちとして覚え、追跡している状態を書き直す処理の中で書き直します。書き直す時点で、どこかの peer が経路を広告していればその経路を書き込み、どの peer も広告していなければ撤去します。書き直し待ちになるのは次の 3 つです。
   - 最後の経路が withdraw されたのに、kernel の経路を撤去できなかった場合 (graceful restart の掃除で撤去できなかった場合も同じです)。
   - kernel に経路がある prefix の経路が変わり (使っていた経路の withdraw、next hop の変更、別の peer の経路の追加)、広告されている経路をどれも書き込めなかった場合。gobgp は変わらない経路を送り直さないので、撤去すると、広告されている prefix の経路が無いままになりえます。そのため撤去はせず、書き込めるまで kernel には前の経路が残ります。
