@@ -124,8 +124,11 @@ func Contains[L comparable, R comparable](r RightRef[R, netip.Prefix], l LeftRef
 }
 func All[L comparable, R comparable](first Condition[L, R], rest ...Condition[L, R]) Condition[L, R] {
 	out := first
+	// The copy keeps the conditions whose validity is recorded below, even if
+	// the caller reuses the slice it passed as rest.
+	conditions := append([]Condition[L, R]{first}, rest...)
 	out.match = func(l L, r R) (bool, string) {
-		for _, c := range append([]Condition[L, R]{first}, rest...) {
+		for _, c := range conditions {
 			if c.match == nil {
 				return false, "invalid predicate"
 			}
@@ -141,10 +144,21 @@ func All[L comparable, R comparable](first Condition[L, R], rest ...Condition[L,
 	}
 	return out
 }
+
+// LongestPrefix ranks candidates by prefix length. Over a field without a name
+// or a getter the rank has no name either, so Register refuses it. If the caller
+// names that rank anyway, every matching candidate reports invalid_rank.
 func LongestPrefix[R comparable](r RightRef[R, netip.Prefix]) Field[R, int] {
-	return Field[R, int]{Name: "longest(" + r.field.Name + ")", Get: func(v R) Value[int] {
+	name := ""
+	if r.field.Name != "" && r.field.Get != nil {
+		name = "longest(" + r.field.Name + ")"
+	}
+	return Field[R, int]{Name: name, Get: func(v R) Value[int] {
 		p, e := read(r.field, v)
-		if e != "" || !p.IsValid() {
+		if e == "" && !p.IsValid() {
+			e = "invalid prefix"
+		}
+		if e != "" {
 			return Bad[int](e)
 		}
 		return Known(p.Bits())
