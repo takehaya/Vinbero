@@ -575,16 +575,11 @@ owner の出力を全部消します。registry が新しい instance に切り�
 group を消します。
 
 前の instance の replay が途中か、失敗したままで公開されていないときも、group を
-引き継ぎます。その replay がまだ渡していない path は、replay が始まる前の記録で
-移します。取り下げられたかどうかは、replay を公開するまで分からないためです。
-次のどれかに当たる path を挙げる group は、引き継ぐ前に消します。
-
-- その replay が group の context の外で渡した path
-- replay が始まった後に別の内容で渡し、続く replay がまだ渡し直していない path
-- 記録する path が上限に達していて、記録を移せない path
-
-その replay が path を別の内容で渡していたときは、group がどちらの内容から作られたか
-分からないので、次に渡すまでは、どの event を捨てても入力の喪失として扱います。
+引き継ぎます。この間は、渡した記録に path が無くても取り下げられたとは限りません。
+そこで、instance が替わらないときと同じく、記録に無いことを理由には group を
+消さず、新しい instance の replay を公開するときに消します。公開までに消すのは、
+demux が受けた event が source を context から外した group と、入力の喪失や trap の
+影響を受けた group です。
 
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が
