@@ -120,9 +120,11 @@ var deliverableBuiltinFamilies = [...]Family{
 // consumer receives its routes, live or in a snapshot.
 //
 // The opaque part is read when called, but a BGP session creates its table
-// for an opaque family only when it starts. Opaque families are therefore
-// registered before the session starts and stay registered while it runs: one
-// added later would be listed here and fail every full snapshot.
+// for an opaque family only when it starts, and only for the families GoBGP
+// knows then. Opaque families are therefore registered through
+// GlobalConfig.OpaqueFamilies or gobgp.RegisterOpaqueFamily before the session
+// starts, and stay registered while it runs: one known to this package only,
+// or added later, would be listed here and fail every full snapshot.
 func DeliverableFamilies() []Family {
 	opaque := RegisteredOpaqueFamilies()
 	out := make([]Family, 0, len(deliverableBuiltinFamilies)+len(opaque))
