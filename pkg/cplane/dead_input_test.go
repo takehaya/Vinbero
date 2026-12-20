@@ -276,8 +276,10 @@ func TestConcurrentRetriesEndTheDeadCleanupOnce(t *testing.T) {
 	}
 	// The plugin's own sweeper must not retry first.
 	p.input.sweeper.close()
-	clearDeleteFailure(ops.fakeHeadendOps)
+	// From here on every retry waits for the lock, the worker's own timer's
+	// too, so the first removal that succeeds is counted.
 	m.applyMu.Lock()
+	clearDeleteFailure(ops.fakeHeadendOps)
 	ops.armed.Store(true)
 	var retries sync.WaitGroup
 	retries.Go(p.ops.RetryPending)      // the worker's timer
