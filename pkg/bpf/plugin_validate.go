@@ -207,8 +207,9 @@ func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, ma
 			"plugin program %q calls bpf_tail_call with unauthorized map(s) %v "+
 				"(a plugin%s may only tail-call into: %s); "+
 				"use a static reference such as `&%s`, or return via tailcall_epilogue. "+
-				"\"(dynamic)\" means R2 is not a known map on every path to the call",
+				"\"(dynamic)\" means R2 is not a known map on every path to the call%s",
 			spec.Name, foreignTailCalls, inSlotOf(mapType), strings.Join(allowed, ", "), ownTailCallMap(mapType, allowed),
+			sharedPickHint(foreignTailCalls),
 		)
 	}
 	if err := checkOneTailCallKind(spec, targets); err != nil {

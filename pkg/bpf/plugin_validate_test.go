@@ -254,7 +254,11 @@ func TestValidatePluginProgram_ExitWithoutEpilogueNearby(t *testing.T) {
 }
 
 // The window is ExitProximityWindow instructions before the exit, and no more.
+// plugin.h and plugin-sdk.md give it as 64.
 func TestValidatePluginProgram_ExitProximityWindowEdge(t *testing.T) {
+	if ExitProximityWindow != 64 {
+		t.Fatalf("ExitProximityWindow is %d; plugin.h and plugin-sdk.md say 64", ExitProximityWindow)
+	}
 	prog := func(distance int) *ebpf.ProgramSpec {
 		ins := asm.Instructions{asm.Mov.Imm(asm.R0, 2), callToSymbol(SymTailcallEpilogue)}
 		for range distance - 1 {

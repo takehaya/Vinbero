@@ -39,6 +39,18 @@ func tailCallMapsFor(mapType string) ([]string, error) {
 		mapType, strings.Join(PluginRegistrableMapTypes, ", "))
 }
 
+// sharedPickHint is what an error about a tail call into a vinbero PROG_ARRAY
+// of the other kind adds. The check follows a constant that a function shared
+// by programs picks the array by, but not one stored in a stack variable of
+// fewer than 8 bytes, nor two constants that meet where paths join.
+func sharedPickHint(foreign []string) string {
+	if !slices.ContainsFunc(foreign, func(name string) bool { return slices.Contains(ValidTailCallMaps, name) }) {
+		return ""
+	}
+	return "; if a function that programs share picks the array by an argument, give it the same " +
+		"constant on every path of one program, and do not keep it in a variable of fewer than 8 bytes (plugin-sdk.md)"
+}
+
 // checkOneTailCallKind refuses a program that no slot accepts, because it
 // tail-calls into endpoint and headend PROG_ARRAYs both. It matters when the
 // slot is not known.
@@ -49,8 +61,8 @@ func checkOneTailCallKind(spec *ebpf.ProgramSpec, targets []string) error {
 		return fmt.Errorf(
 			"plugin program %q tail-calls into endpoint and headend PROG_ARRAYs %v; a plugin "+
 				"may only tail-call into the kind of array it is registered in, because the "+
-				"two read the tail-call context differently",
-			spec.Name, targets)
+				"two read the tail-call context differently%s",
+			spec.Name, targets, sharedPickHint(targets))
 	}
 	return nil
 }

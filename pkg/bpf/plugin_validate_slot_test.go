@@ -92,10 +92,14 @@ func TestValidatePluginROWrites_AdviceIsNotStatsMap(t *testing.T) {
 
 // Two programs of one ELF share a function that picks the array by its
 // argument, each with a constant, which clang 18 zero-extends with two shifts.
-// Each program reaches only the array of its own slot.
+// Each program reaches only the array of its own slot, also where the constant
+// is a 64-bit literal.
 func TestValidatePluginForSlot_SharedFunctionPicksByConstant(t *testing.T) {
-	entry := func(headend int32) asm.Instructions {
-		return asm.Instructions{asm.Mov.Imm(asm.R2, headend), callToSymbol("handoff")}
+	entry := func(headend int64) asm.Instructions {
+		if headend != int64(int32(headend)) {
+			return asm.Instructions{asm.LoadImm(asm.R2, headend, asm.DWord), callToSymbol("handoff")}
+		}
+		return asm.Instructions{asm.Mov.Imm(asm.R2, int32(headend)), callToSymbol("handoff")}
 	}
 	handoff := concat(
 		asm.Instructions{
@@ -111,12 +115,17 @@ func TestValidatePluginForSlot_SharedFunctionPicksByConstant(t *testing.T) {
 	handoff[len(handoff)-6] = handoff[len(handoff)-6].WithSymbol("handoff_endpoint")
 	spec := dispatchTo(MapNameSidEndpointProgs, MapNameHeadendV4Progs)
 	spec.Programs = map[string]*ebpf.ProgramSpec{
-		"to_endpoint": plugin(entry(0), handoff),
-		"to_headend":  plugin(entry(1), handoff),
+		"to_endpoint":      plugin(entry(0), handoff),
+		"to_headend":       plugin(entry(1), handoff),
+		"to_endpoint_wide": plugin(entry(1<<32), handoff),
+		"to_headend_wide":  plugin(entry(1<<32|1), handoff),
 	}
 	for _, tc := range []struct{ program, slot, foreign string }{
 		{"to_endpoint", MapTypeEndpoint, ""},
 		{"to_headend", MapTypeHeadendV4, ""},
+		{"to_endpoint_wide", MapTypeEndpoint, ""},
+		{"to_headend_wide", MapTypeHeadendV4, ""},
+		{"to_headend_wide", MapTypeEndpoint, MapNameHeadendV4Progs},
 		{"to_endpoint", MapTypeHeadendV4, MapNameSidEndpointProgs},
 		{"to_headend", MapTypeEndpoint, MapNameHeadendV4Progs},
 	} {
@@ -124,8 +133,10 @@ func TestValidatePluginForSlot_SharedFunctionPicksByConstant(t *testing.T) {
 		if tc.foreign == "" && err != nil {
 			t.Errorf("%s in a slot of type %s: %v", tc.program, tc.slot, err)
 		}
-		if tc.foreign != "" && (err == nil || !strings.Contains(err.Error(), "unauthorized map(s) ["+tc.foreign+"]")) {
-			t.Errorf("%s in a slot of type %s: want %s refused, got %v", tc.program, tc.slot, tc.foreign, err)
+		if tc.foreign != "" && (err == nil || !strings.Contains(err.Error(), "unauthorized map(s) ["+tc.foreign+"]") ||
+			!strings.Contains(err.Error(), "same constant on every path")) {
+			t.Errorf("%s in a slot of type %s: want %s refused with the hint on shared functions, got %v",
+				tc.program, tc.slot, tc.foreign, err)
 		}
 	}
 }
