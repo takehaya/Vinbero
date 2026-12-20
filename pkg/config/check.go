@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"strings"
 
@@ -85,7 +86,21 @@ func (c *checker) value(n *yaml.Node, t reflect.Type, path string) {
 			}
 			c.value(item, t.Elem(), at)
 		}
+	case isInteger(t.Kind()) && isFraction(n):
+		c.report(n, "%s: %s is not an integer", path, n.Value)
 	}
+}
+
+func isInteger(k reflect.Kind) bool {
+	return k >= reflect.Int && k <= reflect.Uint64
+}
+
+// isFraction reports whether n is a number with a fractional part, which the
+// decoder cuts off for an integer field: hold_time_sec: 0.5 would be 0, the
+// default. A float that is whole, such as 1e3, loses nothing.
+func isFraction(n *yaml.Node) bool {
+	var f float64
+	return n.Kind == yaml.ScalarNode && n.ShortTag() == "!!float" && n.Decode(&f) == nil && f != math.Trunc(f)
 }
 
 func (c *checker) mapping(n *yaml.Node, t reflect.Type, path string) {

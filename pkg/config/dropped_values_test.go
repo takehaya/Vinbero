@@ -53,3 +53,19 @@ func TestLoadRefusesEmptyListItems(t *testing.T) {
 			wantErr: []string{"line 3: bgp.peers[0] has no value"}},
 	})
 }
+
+// TestLoadRefusesFractionsForIntegers checks that a fraction given to an
+// integer field stops Load rather than being cut to a value the range checks
+// then accept.
+func TestLoadRefusesFractionsForIntegers(t *testing.T) {
+	checkLoad(t, []loadCase{
+		{name: "whole float", doc: "bgp:\n  peers:\n    - hold_time_sec: 1e3\n"},
+		{name: "number for a string", doc: "bgp:\n  peers:\n    - neighbor: 1.5\n"},
+		{name: "fraction below one", doc: "bgp:\n  peers:\n    - hold_time_sec: 0.5\n",
+			wantErr: []string{"line 3: bgp.peers[0].hold_time_sec: 0.5 is not an integer"}},
+		{name: "fraction above the range", doc: "bgp:\n  peers:\n    - hold_time_sec: 65535.5\n",
+			wantErr: []string{"hold_time_sec: 65535.5 is not an integer"}},
+		{name: "fraction for keepalive", doc: "bgp:\n  peers:\n    - {hold_time_sec: 9, keepalive_sec: 0.5}\n",
+			wantErr: []string{"keepalive_sec: 0.5 is not an integer"}},
+	})
+}
