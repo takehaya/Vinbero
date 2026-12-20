@@ -184,7 +184,8 @@ func (s *PluginServer) PluginAuxFree(
 // with the previous tenant's residual state -- callers must opt in.
 // An index a SID still refers to is kept and reported in in_use_indices;
 // purge again once those SIDs are deleted. A kept index stays the slot's,
-// so a plugin registered again on that slot inherits it and its SIDs.
+// so a plugin registered again on that slot inherits it, and the SIDs that
+// dispatch to that slot run the new plugin with it.
 func (s *PluginServer) PluginAuxPurge(
 	ctx context.Context,
 	req *connect.Request[v1.PluginAuxPurgeRequest],

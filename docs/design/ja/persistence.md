@@ -433,7 +433,7 @@ Phase 1d までは `vbctl plugin aux alloc` で払い出した「独立 aux」(S
 - `vbctl plugin aux list --map-type <mt> --slot <n> --match-slot`: 取り残し index を列挙
 - `vbctl plugin aux purge --map-type <mt> --slot <n>`: 取り残し index をまとめて解放
 
-SID が参照している index は、どちらの経路でも解放できません。`vbctl plugin aux free` は参照している SID の prefix を示して `FailedPrecondition` を返します。`vbctl plugin aux purge` はその index を残し、ほかを解放して、残した index を応答の `in_use_indices` で知らせます。その SID を削除してから、もう一度実行してください。残した index は元の slot の所有のままなので、その slot に plugin を登録し直すと、新しい plugin がその aux を読み書きでき、その SID もその aux のまま新しい plugin で動きます。
+SID が参照している index は、どちらの経路でも解放できません。`vbctl plugin aux free` は参照している SID の prefix を示して `FailedPrecondition` を返します。`vbctl plugin aux purge` はその index を残し、ほかを解放して、残した index を応答の `in_use_indices` で知らせます。その SID を削除してから、もう一度実行してください。残した index は元の slot の所有のままなので、その slot に plugin を登録し直すと、新しい plugin がその aux を読み書きでき、その slot を action に持つ SID もその aux のまま新しい plugin で動きます。
 
 `PluginAuxPurge` は `sid_aux_map` の zero-write と allocator slot 解放、`aux_owner_map` のクリアを 1 RPC で行います。Phase 1d までは daemon 再起動まで回収されない問題がありましたが、Phase 2 ではオンライン回収が可能です。
 
