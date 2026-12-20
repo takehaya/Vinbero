@@ -179,7 +179,16 @@ func onlyQueries(in asm.Instruction, coll *ebpf.CollectionSpec, mapName string) 
 	if coll == nil || !in.IsBuiltinCall() || asm.BuiltinFunc(in.Constant) != asm.FnMapPeekElem {
 		return false
 	}
-	spec := coll.Maps[mapName]
+	return isBloomFilter(coll.Maps[mapName])
+}
+
+// isBloomFilter reports whether spec is a Bloom filter or a map of them, whose
+// lookup returns one under the outer map's name. The kernel refuses a peek on
+// the outer map itself.
+func isBloomFilter(spec *ebpf.MapSpec) bool {
+	if spec != nil && (spec.Type == ebpf.ArrayOfMaps || spec.Type == ebpf.HashOfMaps) {
+		spec = spec.InnerMap
+	}
 	return spec != nil && spec.Type == ebpf.BloomFilter
 }
 

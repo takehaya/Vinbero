@@ -285,12 +285,21 @@ func TestHelperWrittenArgs_AreTheOutputs(t *testing.T) {
 }
 
 // bpf_map_peek_elem on a Bloom filter asks whether the filter has the value, so
-// the value may be one in a read-only map.
+// the value may be one in a read-only map. So does one on the Bloom filter a map
+// of them gives, which goes by the outer map's name.
 func TestValidatePluginCollection_BloomFilterQuery(t *testing.T) {
+	bloom, queue := &ebpf.MapSpec{Type: ebpf.BloomFilter}, &ebpf.MapSpec{Type: ebpf.Queue}
 	for _, tc := range []struct {
-		kind ebpf.MapType
-		ok   bool
-	}{{ebpf.BloomFilter, true}, {ebpf.Queue, false}} {
+		kind  ebpf.MapType
+		inner *ebpf.MapSpec
+		ok    bool
+	}{
+		{ebpf.BloomFilter, nil, true},
+		{ebpf.Queue, nil, false},
+		{ebpf.ArrayOfMaps, bloom, true},
+		{ebpf.HashOfMaps, bloom, true},
+		{ebpf.ArrayOfMaps, queue, false},
+	} {
 		prog := helperArgSpec("tailcall_ctx_map", asm.FnMapPeekElem.Call(), asm.R2)
 		call := slices.IndexFunc(prog.Instructions, func(in asm.Instruction) bool {
 			return in.IsBuiltinCall() && in.Constant == int64(asm.FnMapPeekElem)
@@ -299,7 +308,7 @@ func TestValidatePluginCollection_BloomFilterQuery(t *testing.T) {
 		spec := &ebpf.CollectionSpec{
 			Maps: map[string]*ebpf.MapSpec{
 				"tailcall_ctx_map": {Name: "tailcall_ctx_map"},
-				"seen":             {Name: "seen", Type: tc.kind},
+				"seen":             {Name: "seen", Type: tc.kind, InnerMap: tc.inner},
 			},
 			Programs: map[string]*ebpf.ProgramSpec{"p": prog},
 		}
