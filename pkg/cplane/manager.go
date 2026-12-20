@@ -212,6 +212,11 @@ type Manager struct {
 	// m.plugins). A retry with old == nil must finish Flush before entering
 	// any SID preservation path. Guarded by mu.
 	flushPending map[string]bool
+	// ownerFlushes counts the successful flushes of each name's owner
+	// state. A loss a replaced generation reports late escalates only while
+	// none ran since it was replaced: a flush removed all it handed on
+	// (replacedUnhandled). Guarded by mu.
+	ownerFlushes map[string]uint64
 	// routelessFrom is when a drain may first advance without routes:
 	// ManagerConfig.PeerRoutesHeldUntil.
 	routelessFrom time.Time
@@ -230,8 +235,8 @@ type Manager struct {
 	// off. Guarded by mu.
 	restartDecided bool
 	// beforeLateLoss, when set, runs in the late escalation before the
-	// successor it read is marked lost. Tests only.
-	beforeLateLoss func(next *plugin)
+	// generation it read as current is marked lost. Tests only.
+	beforeLateLoss func(current *plugin)
 
 	// drainStop ends the loop that advances draining local SIDs
 	// (drainLoop); drainDone is closed when it has returned. Both are nil
@@ -294,11 +299,9 @@ type plugin struct {
 	resyncTimer   *time.Timer
 	resyncStopped bool
 	resyncWholeAt time.Time
-	// successor is the generation the registration that replaced this one
-	// installed. Only that registration can keep this generation's outputs,
-	// so a loss reported after it kept them is the successor's
-	// (replacedUnhandled). Guarded by Manager.mu.
-	successor *plugin
+	// flushesAtReplace is Manager.ownerFlushes for the name when a
+	// registration replaced this generation. Guarded by Manager.mu.
+	flushesAtReplace uint64
 }
 
 // ManagerConfig builds a Manager.
@@ -467,6 +470,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		plugins:          make(map[string]*plugin),
 		ran:              make(map[string]bool),
 		flushPending:     make(map[string]bool),
+		ownerFlushes:     make(map[string]uint64),
 		routelessFrom:    cfg.PeerRoutesHeldUntil,
 		unrestored:       make(map[string]UnrestoredPlugin),
 	}
@@ -947,7 +951,7 @@ func (m *Manager) installPluginGeneration(
 	m.shareRefusalLocked(reg.Name, p.ops)
 	m.plugins[reg.Name] = p
 	if existed {
-		old.successor = p
+		old.flushesAtReplace = m.ownerFlushes[reg.Name]
 	}
 	p.firstStart = !m.ran[reg.Name]
 	m.ran[reg.Name] = true
@@ -1183,6 +1187,7 @@ func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *pl
 	if err := p.ops.Flush(); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
+	m.ownerFlushed(reg.Name)
 	m.setFlushPending(reg.Name, false)
 	return nil
 }
@@ -1677,6 +1682,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: flush plugin %q: %w", name, err)
 	}
+	m.ownerFlushed(name)
 
 	if err := m.store.Remove(name); err != nil {
 		// Keep a stopped registration and its claims until the durable
@@ -2409,34 +2415,42 @@ func (m *Manager) replaced(p *plugin) bool {
 	return m.plugins[p.name] != p
 }
 
+// ownerFlushed records a successful flush of the name's owner state.
+func (m *Manager) ownerFlushed(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ownerFlushes[name]++
+}
+
 // replacedUnhandled handles an event, drop, trap or accepted delivery that
 // a replaced generation did not process: before the handoff decision it
 // makes the handoff unclean so the successor flushes; after a clean
-// decision it marks the successor that kept the outputs strictly lost and
-// follows any further replacement that kept them in turn. It follows the
-// successor, not the name: a registration after an unregistration, which
-// removed what was handed over, inherits nothing of p.
+// decision it marks the current generation strictly lost and follows any
+// further replacement. A flush of the owner state since p was replaced
+// (an unregistration, say) removed what p handed on, so nothing is marked:
+// a registration after it inherits nothing of p.
 func (m *Manager) replacedUnhandled(p *plugin) {
 	if p.reg.Input == nil || !p.ops.markUnclean() {
 		return
 	}
 	m.mu.Lock()
-	next := p.successor
+	current := m.plugins[p.name]
+	flushed := m.ownerFlushes[p.name] != p.flushesAtReplace
 	hook := m.beforeLateLoss
 	m.mu.Unlock()
-	if next == nil || next == p || next.reg.Input == nil {
+	if flushed || current == nil || current == p || current.reg.Input == nil {
 		return
 	}
 	if hook != nil {
-		hook(next)
+		hook(current)
 	}
-	next.ops.noteStrictInputLoss()
-	if m.replaced(next) {
-		m.replacedUnhandled(next)
+	current.ops.noteStrictInputLoss()
+	if m.replaced(current) {
+		m.replacedUnhandled(current)
 		return
 	}
-	next.worker.owe()
-	m.repaySnapshotDebt(next)
+	current.worker.owe()
+	m.repaySnapshotDebt(current)
 }
 
 // WaitIdle blocks until every event accepted for the named plugin has been
