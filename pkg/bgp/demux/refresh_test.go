@@ -2,6 +2,8 @@ package demux
 
 import (
 	"testing"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
 // RefreshBuiltinClaims restores the built-in view once a tentative claim has
@@ -56,5 +58,38 @@ func TestRefreshBuiltinClaimsAfterRollback(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A refresh sends the applier only what a released claim changed. The unicast
+// applier keeps the last advertisement of a prefix, so sending an earlier one
+// again would move the prefix to another next hop.
+func TestRefreshBuiltinClaimsLeavesOtherPathsAlone(t *testing.T) {
+	src := &fakeSource{}
+	d := claimedDemux(t, src)
+	var got collector
+	if _, err := d.RegisterBuiltin("applier", nil, got.handle); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+
+	for _, peer := range []string{"2001:db8::1", "2001:db8::2"} {
+		ev := peerEvent(bgp.FamilyIPv6Unicast, peer)
+		ev.Unicast = &bgp.UnicastRoute{Prefix: "2001:db8:1::/48", NextHop: peer}
+		src.emit(ev)
+	}
+	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x8001))
+	before := got.len()
+	d.RefreshBuiltinClaims()
+	if got.len() != before {
+		t.Fatalf("a refresh that changes nothing delivered %+v", got.got[before:])
+	}
+	d.claims.Release("acl-prefix")
+	d.RefreshBuiltinClaims()
+	if got.len() != before+1 || got.got[before].VPN == nil {
+		t.Fatalf("refresh delivered %+v, want only the path whose claim ended", got.got[before:])
 	}
 }
