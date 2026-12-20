@@ -1068,17 +1068,30 @@ func (s *SidFunctionServer) SidFunctionFlush(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	count, err := s.flushSidFunctionsLocked(entries)
+	resp, err := s.flushAndReleaseLocked(entries, req.Msg.ReleaseHolds)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	resp := &v1.SidFunctionFlushResponse{DeletedCount: count}
-	if req.Msg.ReleaseHolds {
-		if resp.ReleasedHoldCount, err = s.releaseOperatorHolds(); err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err)
-		}
-	}
 	return connect.NewResponse(resp), nil
+}
+
+// flushAndReleaseLocked removes the RPC-owned SIDs among entries and, when
+// asked, ends the operator's holds. A SID that cannot be removed does not
+// keep the holds from being released: the error then says how many were.
+// Caller holds s.mu.
+func (s *SidFunctionServer) flushAndReleaseLocked(entries map[string]*bpf.SidFunctionEntry, releaseHolds bool) (*v1.SidFunctionFlushResponse, error) {
+	count, flushErr := s.flushSidFunctionsLocked(entries)
+	if !releaseHolds {
+		return &v1.SidFunctionFlushResponse{DeletedCount: count}, flushErr
+	}
+	released, err := s.releaseOperatorHolds()
+	if err != nil {
+		return nil, errors.Join(flushErr, fmt.Errorf("released %d holds, then: %w", released, err))
+	}
+	if flushErr != nil {
+		return nil, fmt.Errorf("%w; released %d holds", flushErr, released)
+	}
+	return &v1.SidFunctionFlushResponse{DeletedCount: count, ReleasedHoldCount: released}, nil
 }
 
 // flushSidFunctionsLocked removes the RPC-owned SIDs among entries and

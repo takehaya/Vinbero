@@ -841,7 +841,9 @@ type SidFunctionFlushRequest struct {
 	unknownFields protoimpl.UnknownFields
 
 	// release_holds also ends the hold of every address an operator SID left
-	// (the flushed ones and any removed before), as SidHoldRelease does.
+	// (the flushed ones and any removed before), as SidHoldRelease does. It
+	// does so even when a SID cannot be removed; the error then gives how many
+	// holds were released.
 	ReleaseHolds bool `protobuf:"varint,1,opt,name=release_holds,json=releaseHolds,proto3" json:"release_holds,omitempty"`
 }
 

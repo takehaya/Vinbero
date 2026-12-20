@@ -180,7 +180,9 @@ message SidFunctionGetResponse {
 
 message SidFunctionFlushRequest {
   // release_holds also ends the hold of every address an operator SID left
-  // (the flushed ones and any removed before), as SidHoldRelease does.
+  // (the flushed ones and any removed before), as SidHoldRelease does. It
+  // does so even when a SID cannot be removed; the error then gives how many
+  // holds were released.
   bool release_holds = 1;
 }
 message SidFunctionFlushResponse {
