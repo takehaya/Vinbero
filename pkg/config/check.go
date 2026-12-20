@@ -241,8 +241,8 @@ func (c *checker) entry(to *target, k, v *yaml.Node, name string, earlier *yaml.
 		return
 	}
 	label := name
-	if name == "" || strings.ContainsAny(name, ".[]\" ") {
-		label = strconv.Quote(name)
+	if quoted := strconv.Quote(name); name == "" || strings.ContainsAny(name, ".[] ") || quoted[1:len(quoted)-1] != name {
+		label = quoted
 	}
 	path := strings.TrimPrefix(to.path+"."+label, ".")
 	if c.givenBefore(to, k, v, name, path, earlier) {

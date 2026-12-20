@@ -66,6 +66,8 @@ func TestLoadRefusesUnknownKeys(t *testing.T) {
 			wantErr: []string{"line 1: unknown key \"\""}},
 		{name: "key that reads as a path", doc: "vrfs.default_deny: true\nvrfs:\n  \"a]\": 1\n",
 			wantErr: []string{"line 1: unknown key \"vrfs.default_deny\"", "line 3: unknown key vrfs.\"a]\""}},
+		{name: "key with a newline", doc: "vrfs: {\"default_deny\\n\": true}\n",
+			wantErr: []string{"line 1: unknown key vrfs.\"default_deny\\n\""}},
 		{name: "family given again through an alias", doc: "bgp:\n  vrf_bindings:\n    - vrf_name: a\n      families:\n        &af vpnv4: {route_targets: [{rt: \"65000:1\"}]}\n        *af : {}\n",
 			wantErr: []string{"line 6: key bgp.vrf_bindings[0].families.vpnv4 is already defined at line 5"}},
 		{name: "key given again in a merged mapping", doc: "x-v: &v\n  &k default_deny: false\n  *k : true\nvrfs: {<<: *v, default_deny: false}\n",
