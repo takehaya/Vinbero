@@ -30,9 +30,10 @@ func (a helperArgs) has(r asm.Register) bool {
 // only reads, so a pointer into a read-only map may stand there.
 //
 // The positions come from what the helper does, not from the argument type the
-// verifier checks: up to Linux 6.18 bpf_fib_lookup declares its params as
-// memory it reads, although it writes the answer into them, so the kernel does
-// not refuse a value of a BPF_F_RDONLY_PROG map there.
+// verifier checks. Up to Linux 6.18 bpf_fib_lookup, bpf_snprintf and
+// bpf_snprintf_btf declare the memory they write as memory they read, and so do
+// bpf_check_mtu, bpf_strtol and bpf_strtoul on 6.6, so the kernel does not
+// refuse a value of a BPF_F_RDONLY_PROG map there.
 //
 // bpf_map_peek_elem only reads its value argument when the map is a Bloom
 // filter. The type of the map is not looked at here, so such a query needs a
@@ -66,6 +67,13 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnSkLookupUdp:              argsNone,
 	asm.FnSkcLookupTcp:             argsNone,
 	asm.FnSkRelease:                argsNone,
+	asm.FnSkcToTcp6Sock:            argsNone,
+	asm.FnSkcToTcpSock:             argsNone,
+	asm.FnSkcToTcpTimewaitSock:     argsNone,
+	asm.FnSkcToTcpRequestSock:      argsNone,
+	asm.FnSkcToUdp6Sock:            argsNone,
+	asm.FnSkcToUnixSock:            argsNone,
+	asm.FnSkcToMptcpSock:           argsNone,
 	asm.FnTcpCheckSyncookie:        argsNone,
 	asm.FnTcpGenSyncookie:          argsNone,
 	asm.FnTcpRawGenSyncookieIpv4:   argsNone,

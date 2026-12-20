@@ -141,11 +141,20 @@ helper の呼び出しは、helper が書き込む引数ごとに検査します
 
 RO の 24 本のうち、vinbero 自身の program が書かない 21 本は `BPF_F_RDONLY_PROG` 付きで作ります。この flag の map には、どの BPF program も書けません。verifier が map の値への store と atomic、値を書く helper の引数、`bpf_map_update_elem` / `bpf_map_delete_elem` を拒否します (`write into map forbidden`)。pointer の出どころは verifier が subprogram の呼び出しと戻り値、stack への退避まで正確に追うので、上の静的検査が追えない書き方 (subprogram が返した pointer を別の subprogram で書くなど) でも止まります。control plane の syscall からの書き込みは今までどおりできます。
 
-例外が 1 つあります。Linux 6.18 までの `bpf_fib_lookup` は、結果を書き込む `params` を読み取りの引数として宣言しているので、kernel はこの flag の map の値が渡されても拒否しません。lookup が成り立つ値 (アドレスファミリや ifindex が正しいもの) なら、helper が map の値に結果を書きます。これを止めるのは上の静的検査で、`bpf_fib_lookup` の `params` に RO の 24 本のどれかの値を渡す plugin を拒否します。integrity map でない map については、ほかの書き込みと同じく `ro_enforce=warn` では log に残すだけです。
+例外があります。結果を書き込む引数を、読み取りの引数として宣言している helper です。kernel はこの引数に上の flag の map の値が渡されても拒否せず、helper が map の値に書きます。
+
+| helper | 書き込む引数 | 読み取りと宣言している kernel |
+|---|---|---|
+| `bpf_fib_lookup` | `params` (lookup が成り立つ値のとき) | 6.18 まで |
+| `bpf_snprintf`、`bpf_snprintf_btf` | `str` | 6.18 まで |
+| `bpf_check_mtu` | `mtu_len` | 6.6 |
+| `bpf_strtol`、`bpf_strtoul` | `res` | 6.6 |
+
+これを止めるのは上の静的検査で、RO の 24 本のどれかの値をこれらの引数に渡す plugin を拒否します。integrity map でない map については、ほかの書き込みと同じく `ro_enforce=warn` では log に残すだけです。
 
 残る 3 本 (`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`) は vinbero 自身の program が書くので flag を付けられず、plugin の書き込みを止めるのは静的検査だけです。
 
-**破壊的な変更**: 21 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 3 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上で述べた `bpf_fib_lookup` による書き込みだけになります。out-of-tree の plugin は次のように直します。
+**破壊的な変更**: 21 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 3 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
 
 - 21 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (登録時に新規作成されます) か `scratch_map` に置きます。
 - control plane に変えてほしい状態は、cplane plugin の宣言や RPC で control plane に渡します。
