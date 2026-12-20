@@ -406,3 +406,50 @@ func TestEncapNeighKeeperRescuesWithoutReleases(t *testing.T) {
 		t.Errorf("%s was given back", gw)
 	}
 }
+
+// A carrier re-probe that ran on one device is not repeated because another
+// device's entries could not be listed: only that device's re-probe is left
+// to the retry.
+func TestEncapNeighKeeperRetriesOnlyFailedReprobes(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:3::/32", "fe80::3", 3)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:3::1")}
+	a, b := neighKey(2, net.ParseIP("fe80::1")), neighKey(3, net.ParseIP("fe80::3"))
+	failed := func(ifindex int, ip string) netlink.Neigh {
+		return netlink.Neigh{
+			LinkIndex: ifindex, IP: net.ParseIP(ip), State: netlink.NUD_FAILED,
+			Flags: netlink.NTF_EXT_LEARNED, FlagsExt: netlink.NTF_EXT_MANAGED,
+		}
+	}
+	nt := &fakeNeighTable{
+		entries: map[string]netlink.Neigh{a: failed(2, "fe80::1"), b: failed(3, "fe80::3")},
+		ours:    map[string]bool{a: true, b: true},
+	}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	list := k.neigh.list
+	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
+		if ifindex == 3 {
+			return nil, unix.ENOBUFS
+		}
+		return list(ifindex, family)
+	}
+	k.carrierUp(2)
+	k.carrierUp(3)
+	nt.sets = nil
+	if err := k.pass(); !errors.Is(err, unix.ENOBUFS) {
+		t.Fatalf("pass whose list failed: %v, want ENOBUFS", err)
+	}
+	if !slices.Equal(nt.sets, []string{a}) {
+		t.Fatalf("the pass marked %v, want %s", nt.sets, a)
+	}
+	k.neigh.list = list
+	nt.sets = nil
+	if err := k.retryPass(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(nt.sets, []string{b}) {
+		t.Errorf("the retry marked %v, want only %s, whose device could not be listed", nt.sets, b)
+	}
+}

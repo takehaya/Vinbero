@@ -1336,7 +1336,8 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 // neighbours once, and gives back the owned ones no destination uses, unless
 // the keeper may not know every user (usersKnownLocked). On the devices in
 // relink, whose carrier came back, it marks the unresolved managed entries
-// managed again (remarkAfterCarrier).
+// managed again (remarkAfterCarrier); a device whose entries could not all be
+// listed or kept has them marked again by the retry.
 func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
 	k.adoptReleasedLocked()
 	wanted := map[string]NeighTarget{}
@@ -1355,17 +1356,26 @@ func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
 		byDev[g] = append(byDev[g], t)
 	}
 	dumps, errs := k.dumpDeviceNeighbours(byDev)
+	failedDevs := map[uint32]struct{}{}
 	for g, ts := range byDev {
 		dump, ok := dumps[g]
-		if !ok {
-			continue
+		if ok {
+			gerrs := k.ensureGroupNeighboursLocked(ts, dump, relink)
+			errs = append(errs, gerrs...)
+			ok = len(gerrs) == 0
 		}
-		errs = append(errs, k.ensureGroupNeighboursLocked(ts, dump, relink)...)
+		if !ok {
+			failedDevs[uint32(g.ifindex)] = struct{}{}
+		}
 	}
 	errs = append(errs, k.releaseUnusedLocked(wanted)...)
 	if len(errs) > 0 {
 		k.recheck = true
-		maps.Copy(k.reprobe, relink)
+	}
+	for dev := range relink { // only where the re-probe may not have run
+		if _, failed := failedDevs[dev]; failed {
+			k.reprobe[dev] = struct{}{}
+		}
 	}
 	return errors.Join(errs...)
 }
