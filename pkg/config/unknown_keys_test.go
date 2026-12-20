@@ -126,6 +126,23 @@ func TestLoadReportsASharedKeyOnce(t *testing.T) {
 	}
 }
 
+// TestLoadKeepsANumberKeyBesideAMergedNull checks that a family written as
+// a number loads with its own value when a merge gives the same name a null
+// and then a value: the null leaves the family in place and keeps the later
+// merge from replacing it.
+func TestLoadKeepsANumberKeyBesideAMergedNull(t *testing.T) {
+	cfg, err := Load("bgp:\n  global:\n    opaque_families:\n      - {name: \"220\", afi: 1, safi: 220, fixed_len: 16, has_rd: true}\n" +
+		"  vrf_bindings:\n    - vrf_name: a\n      families:\n        220: {route_targets: [{rt: \"65000:1\"}]}\n" +
+		"        <<: [{220: null}, {220: {route_targets: [{rt: \"65000:2\"}]}}]\n")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	rts := cfg.BGP.VrfBindings[0].Families["220"].RouteTargets
+	if len(rts) != 1 || rts[0].RT != "65000:1" {
+		t.Fatalf("families.220.route_targets = %+v, want 65000:1 alone", rts)
+	}
+}
+
 // TestLoadKeepsAnchorsAndMerges checks that YAML the key check walks still
 // decodes as it did: a section that is one large alias, and a merge whose
 // value carries a null tag.
