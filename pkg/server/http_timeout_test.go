@@ -1,0 +1,95 @@
+package server
+
+import (
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+// startShortTimeouts serves h with the timeouts of newHTTPServer scaled down
+// to tenths of a second. One that is not set stays off.
+func startShortTimeouts(t *testing.T, h http.Handler) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newHTTPServer(ln.Addr().String(), h)
+	srv.ReadHeaderTimeout /= 50 // 200ms
+	srv.ReadTimeout /= 600      // 500ms
+	srv.IdleTimeout /= 400      // 300ms
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return ln.Addr().String()
+}
+
+// A connection whose client stops sending is closed, wherever it stops.
+func TestStalledConnectionsAreClosed(t *testing.T) {
+	const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x00\x04\x00\x00\x00\x00\x00" // and an empty SETTINGS
+	for name, sent := range map[string]string{
+		"nothing sent":                "",
+		"HTTP/1.1 headers unfinished": "POST /read HTTP/1.1\r\nHost: x\r\n",
+		"HTTP/1.1 body unfinished":    "POST /read HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc",
+		"HTTP/1.1 idle":               "GET /read HTTP/1.1\r\nHost: x\r\n\r\n",
+		"HTTP/2 preface unfinished":   preface[:10],
+		"HTTP/2 idle":                 preface,
+		// HEADERS on stream 1 without END_HEADERS.
+		"HTTP/2 headers unfinished": preface + "\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			addr := startShortTimeouts(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+			}))
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			if _, err := io.WriteString(conn, sent); err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if _, err := io.Copy(io.Discard, conn); errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Error("the server still holds the connection")
+			}
+		})
+	}
+}
+
+// The timeouts bound how long a request takes to arrive, not the handler: one
+// that runs past all of them keeps its context, and the client its answer.
+func TestTimeoutsLeaveRunningHandlersAlone(t *testing.T) {
+	for name, set := range map[string]func(*http.Protocols){
+		"HTTP/1.1": func(p *http.Protocols) { p.SetHTTP1(true) },
+		"HTTP/2":   func(p *http.Protocols) { p.SetUnencryptedHTTP2(true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			addr := startShortTimeouts(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case <-r.Context().Done():
+				case <-time.After(1500 * time.Millisecond):
+					_, _ = io.WriteString(w, "done")
+				}
+			}))
+			protocols := new(http.Protocols)
+			set(protocols)
+			client := &http.Client{Transport: &http.Transport{Protocols: protocols}, Timeout: 30 * time.Second}
+			resp, err := client.Post("http://"+addr+"/", "application/proto", strings.NewReader("request"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if body, err := io.ReadAll(resp.Body); string(body) != "done" || err != nil {
+				t.Errorf("answer = %q, %v, want %q", body, err, "done")
+			}
+		})
+	}
+}

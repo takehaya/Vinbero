@@ -78,6 +78,16 @@ loopback 以外のアドレスを指定すると、vinberod は起動時に warn
 
 1 つの要求の大きさは、展開後で 16 MiB までです。plugin を登録する `PluginService` だけは 64 MiB までで、`settings.cplane_plugins.limits.max_module_bytes` を 48 MiB より大きくすると、その値に 16 MiB を足した大きさまで受け付けます。超えた要求は `resource_exhausted` で失敗します。多数の entry を一度に送る client は、要求を分けてください。
 
+要求を送り切らない接続は、次の時間で閉じます。handler の実行時間は制限しません。
+
+| 対象 | 時間 |
+|---|---|
+| header の受信 | 10 秒 |
+| 要求全体 (body を含む) の受信 | 5 分 |
+| 次の要求を待つ接続 | 2 分 |
+
+HTTP/2 では、header が途中で止まった接続も 2 分で閉じます。
+
 ### `internal.logger.*`
 
 | キー | 型 | デフォルト | 説明 |

@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"sync"
+	"time"
 
 	"connectrpc.com/connect"
 	"go.uber.org/zap"
@@ -457,13 +458,31 @@ func (s *Server) Start() error {
 	return s.server.ListenAndServe()
 }
 
+// A client that does not finish sending, or sends nothing more, does not hold
+// its connection for ever. None of these bounds how long a handler runs.
+const (
+	readHeaderTimeout = 10 * time.Second
+	// readTimeout covers the body too: the largest request in 5 minutes
+	// needs less than 2 Mbit/s.
+	readTimeout = 5 * time.Minute
+	// idleTimeout also ends an HTTP/2 connection whose request headers never
+	// complete. Go's default HTTP client drops an idle connection after 90
+	// seconds; waiting longer keeps it from reusing one being closed here.
+	idleTimeout = 2 * time.Minute
+)
+
 // newHTTPServer serves HTTP/1.1 and HTTP/2 without TLS. gRPC clients use
 // HTTP/2 with prior knowledge; Connect clients may use either.
 func newHTTPServer(addr string, h http.Handler) *http.Server {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
-	return &http.Server{Addr: addr, Handler: h, Protocols: protocols}
+	return &http.Server{
+		Addr: addr, Handler: h, Protocols: protocols,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		IdleTimeout:       idleTimeout,
+	}
 }
 
 // Shutdown gracefully shuts down the server, and ends the retries of failed
