@@ -478,7 +478,8 @@ func (m *MapOperations) writeOwnerAndEntry(p *sidInstall, entry *SidFunctionEntr
 	return nil
 }
 
-// putSidEntry writes an install's entry (sidPutFault lets tests fail it).
+// putSidEntry writes the entry of an install or an in-place change
+// (sidPutFault lets tests fail it).
 func (m *MapOperations) putSidEntry(key *LpmKeyV6, e *SidFunctionEntry) error {
 	if m.sidPutFault != nil {
 		if err := m.sidPutFault(e); err != nil {

@@ -15,33 +15,37 @@ var AuxReleaseGrace = time.Second
 
 // auxRelease is a builtin aux index waiting for ReleaseDueAux: the old index
 // of an in-place change until AuxReleaseGrace has passed, or an index whose
-// release failed. It stays allocated until then.
+// release failed. It stays allocated, and so cannot go to another SID, until
+// it is released.
 type auxRelease struct {
 	idx    uint32
-	key    LpmKeyV6 // the SID that referred to it
+	key    *LpmKeyV6 // the SID that referred to it (nil: not known)
 	due    time.Time
 	failed bool // a try failed and was logged
 }
 
 // releaseAuxAt queues idx, which the entry at key referred to, for
-// ReleaseDueAux once due has come. The caller holds sidLifecycle.
+// ReleaseDueAux once due has come. Only builtin indices are queued: a
+// plugin's index is released by PluginAuxFree, a reserved one by a start,
+// and neither has a grant. The caller holds sidLifecycle.
 func (m *MapOperations) releaseAuxAt(key *LpmKeyV6, idx uint32, due time.Time) {
-	if idx != 0 {
-		m.auxReleases = append(m.auxReleases, auxRelease{idx: idx, key: *key, due: due})
-	}
-}
-
-// releaseAux releases idx, which the entry at key referred to and no entry
-// refers to now. One that cannot be released is logged and queued for
-// ReleaseDueAux to try again. The caller holds sidLifecycle.
-func (m *MapOperations) releaseAux(key *LpmKeyV6, idx uint32) {
-	if idx == 0 {
+	if idx == 0 || m.auxAlloc.OwnerOf(idx) != AuxOwnerBuiltin {
 		return
 	}
-	r := auxRelease{idx: idx, key: *key}
-	if !m.tryReleaseAux(&r) {
-		m.auxReleases = append(m.auxReleases, r)
+	var k *LpmKeyV6
+	if key != nil {
+		copied := *key
+		k = &copied
 	}
+	m.auxReleases = append(m.auxReleases, auxRelease{idx: idx, key: k, due: due})
+}
+
+// releaseAux releases idx, which the entry at key referred to, at once if
+// no entry refers to it now. One that cannot be released is logged and
+// stays queued for ReleaseDueAux. The caller holds sidLifecycle.
+func (m *MapOperations) releaseAux(key *LpmKeyV6, idx uint32) {
+	m.releaseAuxAt(key, idx, m.sidNow())
+	m.releaseQueuedAux(func(r auxRelease) bool { return r.idx == idx })
 }
 
 // ReleaseDueAux releases the queued aux indices whose time has come and
@@ -55,20 +59,26 @@ func (m *MapOperations) ReleaseDueAux() int {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 	now := m.sidNow()
-	var due, kept []auxRelease
+	return m.releaseQueuedAux(func(r auxRelease) bool { return !r.due.After(now) })
+}
+
+// releaseQueuedAux tries to release the queued indices take selects and
+// returns how many it released. The caller holds sidLifecycle.
+func (m *MapOperations) releaseQueuedAux(take func(auxRelease) bool) int {
+	var taken, kept []auxRelease
 	for _, r := range m.auxReleases {
-		if r.due.After(now) {
-			kept = append(kept, r)
+		if take(r) {
+			taken = append(taken, r)
 		} else {
-			due = append(due, r)
+			kept = append(kept, r)
 		}
 	}
-	if len(due) == 0 {
+	if len(taken) == 0 {
 		return 0
 	}
 	refs, err := m.auxReferenceCounts()
 	released := 0
-	for _, r := range due {
+	for _, r := range taken {
 		switch {
 		case err != nil:
 			m.logFailedRelease(&r, err)
@@ -101,6 +111,10 @@ func (m *MapOperations) logFailedRelease(r *auxRelease, err error) {
 		return
 	}
 	r.failed = true
+	prefix := ""
+	if r.key != nil {
+		prefix = lpmKeyV6ToString(r.key)
+	}
 	m.sidLog().Warn("aux index of a changed or removed SID not released; trying again",
-		zap.Uint32("aux_index", r.idx), zap.String("prefix", lpmKeyV6ToString(&r.key)), zap.Error(err))
+		zap.Uint32("aux_index", r.idx), zap.String("prefix", prefix), zap.Error(err))
 }

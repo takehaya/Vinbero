@@ -22,8 +22,8 @@ type inPlaceSteps interface {
 	putEntry(entry *SidFunctionEntry) error
 	// release queues the old index for its release, grant first, after
 	// AuxReleaseGrace; discard releases a new index the entry was not
-	// switched to at once. Both keep an index the live entry refers to
-	// after all (H15), and retry a release that fails.
+	// switched to at once. Both keep an index an entry refers to after all
+	// (H15), and keep trying a release that fails.
 	release(idx uint32)
 	discard(idx uint32)
 }
@@ -99,18 +99,14 @@ func (s mapInPlaceSteps) putGrant(idx, ifindex uint32) error {
 }
 
 func (s mapInPlaceSteps) putEntry(entry *SidFunctionEntry) error {
-	return s.m.objs.SidFunctionMap.Put(s.key, entry)
+	return s.m.putSidEntry(s.key, entry)
 }
 
 func (s mapInPlaceSteps) release(idx uint32) {
 	s.m.releaseAuxAt(s.key, idx, s.m.sidNow().Add(AuxReleaseGrace))
 }
 
-func (s mapInPlaceSteps) discard(idx uint32) {
-	if !s.m.auxReferencedAt(s.key, idx) {
-		s.m.releaseAux(s.key, idx)
-	}
-}
+func (s mapInPlaceSteps) discard(idx uint32) { s.m.releaseAux(s.key, idx) }
 
 // freeBuiltinAux zeroes sid_aux_map[idx] and frees the index, in one
 // critical section of the allocator, if it is builtin. The caller has
@@ -131,9 +127,9 @@ func (m *MapOperations) freeBuiltinAux(idx uint32) {
 // between allocating it and switching or releasing it: the old index of an
 // in-place change waits for its grace period in memory only. Plugin-owned
 // indices (PluginAuxAlloc) are left alone: they may be held without an
-// entry; so are reserved ones. An index whose grant cannot be deleted stays
-// allocated. Call it at start, after RecoverAuxIndices and before anything
-// writes a SID.
+// entry; so are reserved ones. An index whose grant cannot be deleted is
+// logged and queued for ReleaseDueAux. Call it at start, after
+// RecoverAuxIndices and before anything writes a SID.
 func (m *MapOperations) CollectUnreferencedBuiltinAux() (int, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
@@ -147,10 +143,11 @@ func (m *MapOperations) CollectUnreferencedBuiltinAux() (int, error) {
 			continue
 		}
 		// Grant first, as everywhere: an index is never free with a grant.
-		if m.DeleteEndtVRFGrant(info.Index) != nil {
+		r := auxRelease{idx: info.Index}
+		if !m.tryReleaseAux(&r) {
+			m.auxReleases = append(m.auxReleases, r)
 			continue
 		}
-		m.freeBuiltinAux(info.Index)
 		freed++
 	}
 	return freed, nil

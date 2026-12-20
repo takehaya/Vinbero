@@ -219,7 +219,7 @@ type MapOperations struct {
 	sidLogger   *zap.Logger
 	sidClock    func() time.Time
 	// sidPutFault, set only by tests, fails a sid_function_map write of an
-	// install (putSidEntry) before it is made.
+	// install or an in-place change (putSidEntry) before it is made.
 	sidPutFault func(*SidFunctionEntry) error
 	// auxPutFault, set only by tests, fails the sid_aux_map write of
 	// allocAndPutBuiltinAux before it is made.
@@ -230,6 +230,9 @@ type MapOperations struct {
 	// grantDeleteFault, set only by tests, fails DeleteEndtVRFGrant before
 	// the map is touched.
 	grantDeleteFault func(auxIndex uint32) error
+	// sidReadFault, set only by tests, fails the reads of sid_function_map
+	// that exactSidFunctionEntry and auxReferenceCounts make.
+	sidReadFault func() error
 	// auxReleases are the builtin aux indices waiting for ReleaseDueAux.
 	// Guarded by sidLifecycle.
 	auxReleases []auxRelease
@@ -832,6 +835,11 @@ func (m *MapOperations) RecoverAuxIndices() error {
 // each aux index. Callers that act on the answer hold sidLifecycle, under
 // which every entry is written, or run before anything writes one.
 func (m *MapOperations) auxReferenceCounts() (map[uint32]int, error) {
+	if m.sidReadFault != nil {
+		if err := m.sidReadFault(); err != nil {
+			return nil, err
+		}
+	}
 	refs := make(map[uint32]int)
 	var key LpmKeyV6
 	var entry SidFunctionEntry
@@ -1492,6 +1500,11 @@ func (m *MapOperations) GetSidFunctionExact(triggerPrefix string) (*SidFunctionE
 // can leave only the owner behind. A hit therefore needs an exact-key scan,
 // both when deleting and when finding the aux superseded by an upsert.
 func (m *MapOperations) exactSidFunctionEntry(key *LpmKeyV6) (SidFunctionEntry, bool, error) {
+	if m.sidReadFault != nil {
+		if err := m.sidReadFault(); err != nil {
+			return SidFunctionEntry{}, false, err
+		}
+	}
 	var covering SidFunctionEntry
 	if err := m.objs.SidFunctionMap.Lookup(key, &covering); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {

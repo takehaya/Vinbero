@@ -135,3 +135,99 @@ func TestAuxRelease_LeavesAnIndexAnEntryRefersTo(t *testing.T) {
 			n, m.AuxIndexOwner(idx), granted(t, m, idx), len(m.auxReleases))
 	}
 }
+
+// Only the host's indices wait for a retry. A plugin's index that a held SID
+// referred to can be freed by its plugin and go to another SID at once; a
+// retry left queued for it would then free that SID's index under it.
+func TestAuxRelease_QueuesOnlyTheHostsIndices(t *testing.T) {
+	const a, b = "fd00:1:a14::5/128", "fd00:1:a14::6/128"
+	m, _, advance := releaseOps(t, "fd00:1:a14::7/128")
+	if err := m.OpenSidIdentities("", zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.CloseSidIdentities() })
+	m.SetSidHoldTime(time.Hour)
+	tag := AuxOwnerPluginTag(MapTypeEndpoint, EndpointPluginBase)
+	idx := boundPluginAux(t, m, tag, a, 1)
+	m.grantDeleteFault = func(uint32) error { return errors.New("injected") }
+	if err := m.DeleteSidFunction(a, OwnerRPC); err != nil { // held
+		t.Fatal(err)
+	}
+	m.grantDeleteFault = nil
+	if err := m.FreePluginAux(idx, tag); err != nil {
+		t.Fatal(err)
+	}
+	entry := &SidFunctionEntry{Action: 33}
+	if err := m.CreateSidFunction(b, entry, NewSidAuxPluginRaw([]byte{1}), releaseOwner); err != nil {
+		t.Fatal(err)
+	}
+	if uint32(entry.AuxIndex) != idx {
+		t.Fatalf("%s got index %d, want the freed %d", b, entry.AuxIndex, idx)
+	}
+	if err := m.PutEndtVRFGrant(idx, 7); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.UpdateSidFunctionInPlace(b, releaseOwner, 33, NewSidAuxPluginRaw([]byte{2}), 7); err != nil {
+		t.Fatal(err)
+	}
+	advance(AuxReleaseGrace / 2)
+	m.ReleaseDueAux()
+	if m.AuxIndexOwner(idx) != AuxOwnerBuiltin || !granted(t, m, idx) {
+		t.Fatalf("index %d within the grace period of %s: owner %q, granted %v; want both kept",
+			idx, b, m.AuxIndexOwner(idx), granted(t, m, idx))
+	}
+}
+
+// A failed in-place switch releases the new index and its grant, also when
+// the entry cannot be read right then: the release is tried again.
+func TestAuxRelease_FailedInPlaceSwitchReleasesTheNewIndex(t *testing.T) {
+	const prefix = "fd00:1:a14::8/128"
+	m, old, _ := releaseOps(t, prefix)
+	m.sidPutFault = func(*SidFunctionEntry) error {
+		m.sidReadFault = func() error { return errors.New("injected read") }
+		return errors.New("injected write")
+	}
+	if _, err := m.UpdateSidFunctionInPlace(prefix, releaseOwner, 33, NewSidAuxPluginRaw([]byte{2}), 7); err == nil {
+		t.Fatal("the in-place change succeeded with a failing entry write")
+	}
+	m.sidPutFault, m.sidReadFault = nil, nil
+	var fresh uint32
+	for _, info := range m.ListAuxByOwner("", 0, false) {
+		if info.Index != old {
+			fresh = info.Index
+		}
+	}
+	if fresh == 0 {
+		t.Fatal("the failed change allocated no index, or freed it already")
+	}
+	m.ReleaseDueAux()
+	if m.AuxIndexOwner(fresh) != "" || granted(t, m, fresh) {
+		t.Fatalf("new index %d after the retry: owner %q, granted %v; want it free without its grant",
+			fresh, m.AuxIndexOwner(fresh), granted(t, m, fresh))
+	}
+	if m.AuxIndexOwner(old) != AuxOwnerBuiltin || !granted(t, m, old) {
+		t.Fatalf("the SID's own index %d: owner %q, granted %v; want both kept", old, m.AuxIndexOwner(old), granted(t, m, old))
+	}
+}
+
+// An index a start cannot free, as its grant cannot be withdrawn, is tried
+// again: that start has nothing else that would free it.
+func TestCollectUnreferencedBuiltinAux_RetriesAFailedRelease(t *testing.T) {
+	const prefix = "fd00:1:a14::9/128"
+	m, idx, _ := releaseOps(t, prefix)
+	key, err := buildLpmKeyV6(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.objs.SidFunctionMap.Delete(key); err != nil { // as a killed run leaves it
+		t.Fatal(err)
+	}
+	m.grantDeleteFault = func(uint32) error { return errors.New("injected") }
+	if n, err := m.CollectUnreferencedBuiltinAux(); n != 0 || err != nil || m.AuxIndexOwner(idx) != AuxOwnerBuiltin {
+		t.Fatalf("collection with a failing grant delete = %d, %v, owner %q; want the index kept", n, err, m.AuxIndexOwner(idx))
+	}
+	m.grantDeleteFault = nil
+	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(idx) != "" || granted(t, m, idx) {
+		t.Fatalf("retry: released %d, owner %q, granted %v; want the index free without its grant", n, m.AuxIndexOwner(idx), granted(t, m, idx))
+	}
+}
