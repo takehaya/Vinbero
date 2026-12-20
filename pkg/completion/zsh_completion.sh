@@ -17,14 +17,12 @@ _{{prog}}() {
 	if [[ "$current" == "--" ]]; then
 		current="-" # lists every flag; _describe keeps the long ones
 	fi
-	# "command" skips a wrapper function, which may add its own arguments and
-	# so hide the completion flag from the program.
 	if [[ "$current" == "-"* ]]; then
 		# Current word starts with a hyphen, so complete flags/options
-		opts=("${(@f)$(command ${words[@]:0:#words[@]-1} ${current} --generate-bash-completion)}")
+		opts=("${(@f)$(${words[@]:0:#words[@]-1} ${current} --generate-bash-completion)}")
 	else
 		# Current word does not start with a hyphen, so complete subcommands
-		opts=("${(@f)$(command ${words[@]:0:#words[@]-1} --generate-bash-completion)}")
+		opts=("${(@f)$(${words[@]:0:#words[@]-1} --generate-bash-completion)}")
 	fi
 
 	if [[ "${opts[1]}" != "" ]]; then

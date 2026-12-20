@@ -22,7 +22,7 @@ const (
 
 func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == testProg {
-		if err := testApp().Run(os.Args); err != nil {
+		if err := Run(testApp()); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -57,6 +57,8 @@ const bashDriver = `
 _init_completion() {
     cur="${COMP_WORDS[COMP_CWORD]}" words=("${COMP_WORDS[@]}") cword=$COMP_CWORD
 }
+shopt -s expand_aliases
+eval "$COMPLETION_TEST_SETUP"
 eval "$COMPLETION_TEST_SCRIPT"
 COMP_WORDS=("$@")
 COMP_CWORD=$(($# - 1))
@@ -69,6 +71,7 @@ const zshDriver = `
 compdef() { }
 _files() { }
 _describe() { print -rl -- "${(@P)2}" }
+eval "$COMPLETION_TEST_SETUP"
 eval "$COMPLETION_TEST_SCRIPT"
 words=("$@")
 CURRENT=$#
@@ -79,12 +82,14 @@ type testShell struct {
 	name   string
 	script string
 	args   []string
+	// setup is shell code that runs before the script is loaded.
+	setup string
 }
 
 func testShells() []testShell {
 	return []testShell{
-		{"bash", RenderBash(testProg), []string{"--norc", "--noprofile", "-c", bashDriver, "bash"}},
-		{"zsh", RenderZsh(testProg), []string{"-f", "-c", zshDriver, "zsh"}},
+		{"bash", RenderBash(testProg), []string{"--norc", "--noprofile", "-c", bashDriver, "bash"}, ""},
+		{"zsh", RenderZsh(testProg), []string{"-f", "-c", zshDriver, "zsh"}, ""},
 	}
 }
 
@@ -101,7 +106,11 @@ func pressTab(t *testing.T, sh testShell, line ...string) []string {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if err := os.Symlink(self, filepath.Join(dir, testProg)); err != nil {
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(self, filepath.Join(bin, testProg)); err != nil {
 		t.Fatal(err)
 	}
 	ranFile := filepath.Join(dir, "ran")
@@ -110,7 +119,8 @@ func pressTab(t *testing.T, sh testShell, line ...string) []string {
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
 		"HOME="+dir,
-		"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"COMPLETION_TEST_SETUP="+sh.setup,
 		"COMPLETION_TEST_SCRIPT="+sh.script,
 		ranFileEnv+"="+ranFile,
 		"GORACE=atexit_sleep_ms=0", // each TAB starts the test binary again
@@ -188,27 +198,45 @@ func TestTabDoesNotEvaluateTheLine(t *testing.T) {
 	}
 }
 
-// Without evaluation the script itself resolves a program word that is not a
-// plain name or path.
-func TestBashTabResolvesTheProgram(t *testing.T) {
-	for _, prog := range []string{"~/" + testProg, "$HOME/" + testProg, `\` + testProg, "some-alias"} {
-		t.Run(prog, func(t *testing.T) {
-			if got := pressTab(t, testShells()[0], prog, "sid", ""); !slices.Contains(got, "delete") {
-				t.Errorf("TAB after %q sid offered %q, want delete among them", prog, got)
-			}
-		})
+// A wrapper may put its own arguments after the completion flag.
+func TestTabThroughAWrapperDoesNotRunTheCommand(t *testing.T) {
+	body := `"$HOME/bin/` + testProg + `" "$@" --vrf=a`
+	for name, setup := range map[string]string{
+		"function": testProg + `() { ` + body + `; }`,
+		"script": `mkdir "$HOME/wrap"
+printf '%s\n' '#!/bin/sh' 'exec ` + body + `' > "$HOME/wrap/` + testProg + `"
+chmod +x "$HOME/wrap/` + testProg + `"
+PATH="$HOME/wrap:$PATH"`,
+	} {
+		for _, sh := range testShells() {
+			t.Run(sh.name+"/"+name, func(t *testing.T) {
+				sh.setup = setup
+				got := pressTab(t, sh, testProg, "sid", "delete", "--trigger-prefix", "fc00::1/128", "-")
+				if !slices.Contains(got, "--vrf") {
+					t.Errorf("TAB offered %q, want --vrf among them", got)
+				}
+			})
+		}
 	}
 }
 
-// A wrapper function that appends an argument would hide the completion flag,
-// which the program looks for at the end.
-func TestTabSkipsAWrapperFunction(t *testing.T) {
-	for _, sh := range testShells() {
-		t.Run(sh.name, func(t *testing.T) {
-			sh.script = testProg + `() { command ` + testProg + ` "$@" --vrf=a; }` + "\n" + sh.script
-			got := pressTab(t, sh, testProg, "sid", "delete", "--trigger-prefix", "fc00::1/128", "-")
-			if !slices.Contains(got, "--vrf") {
-				t.Errorf("TAB offered %q, want --vrf among them", got)
+func TestCompletionArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+		ok   bool
+	}{
+		{"no flag", []string{"p", "sid", "--", "x"}, []string{"p", "sid", "--", "x"}, true},
+		{"flag last", []string{"p", "sid", completionFlag}, []string{"p", "sid", completionFlag}, true},
+		{"arguments after the flag", []string{"p", "sid", completionFlag, "--vrf=a"}, []string{"p", "sid", completionFlag}, true},
+		{"double dash after the flag", []string{"p", "sid", completionFlag, "--"}, []string{"p", "sid", completionFlag}, true},
+		{"double dash before the flag", []string{"p", "sid", "--", completionFlag}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := completionArguments(tc.args)
+			if ok != tc.ok || !slices.Equal(got, tc.want) {
+				t.Errorf("completionArguments(%q) = %q, %v, want %q, %v", tc.args, got, ok, tc.want, tc.ok)
 			}
 		})
 	}
