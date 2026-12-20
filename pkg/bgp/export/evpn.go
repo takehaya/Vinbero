@@ -288,13 +288,14 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	// the synthesized EVPN RT list when a unit-test or legacy caller hands
 	// a binding whose Families map has not been populated.
 	b = b.Normalize()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	// Read the locator under e.mu, so the comparison below is with the
+	// prefix current when the previous ApplyBD released it.
 	locPrefix, err := e.checkBD(b, bdID)
 	if err != nil {
 		return false, err
 	}
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	// Idempotent re-enable: if the BD is already enabled and nothing that affects
 	// its advertisements changed, skip the disable + SID re-mint + RT3 re-advertise
 	// that would otherwise flap the bridge domain's routes for no change. A
@@ -323,6 +324,13 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 		}
 		return false, fmt.Errorf("vrf %q: install End.DT2M SID: %w", b.VRFName, err)
 	}
+	// The locator may have been registered again since it was read: what the
+	// routes carry comes from the one the SIDs were cut from.
+	if locPrefix, err = e.sidsLocatorPrefix(b, dt2uSID, dt2mSID); err != nil {
+		_ = e.removeL2SID(dt2uSID)
+		_ = e.removeL2SID(dt2mSID)
+		return false, err
+	}
 	// Replace any existing enablement.
 	e.disableBDLocked(bdID)
 	st := &bdState{
@@ -344,6 +352,21 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 		zap.String("vrf", b.VRFName), zap.Uint16("bd_id", bdID), zap.String("rd", b.RD),
 		zap.String("dt2u_sid", st.sidStr), zap.String("dt2m_sid", st.dt2mSIDStr))
 	return true, nil
+}
+
+// sidsLocatorPrefix returns the prefix of b's default locator as it is now,
+// and an error unless it holds both SIDs: the locator was then registered
+// again, under another prefix, while they were allocated. The caller holds
+// e.mu.
+func (e *EVPNExporter) sidsLocatorPrefix(b vrfbgp.Binding, sids ...netip.Addr) (netip.Prefix, error) {
+	loc, ok := e.locators.Get(b.DefaultLocator)
+	if ok {
+		prefix := loc.Prefix.Masked()
+		if !slices.ContainsFunc(sids, func(sid netip.Addr) bool { return !prefix.Contains(sid) }) {
+			return prefix, nil
+		}
+	}
+	return netip.Prefix{}, fmt.Errorf("vrf %q: locator %q was registered again while its SIDs were allocated; bind again", b.VRFName, b.DefaultLocator)
 }
 
 // pushRT3Locked advertises the bridge domain's RT3 (Inclusive Multicast) so
