@@ -4065,6 +4065,13 @@ func ParseSegments(segments []string) ([MaxSegments][IPv6AddrLen]uint8, uint8, e
 	}
 
 	for i, seg := range segments {
+		// ParseIPv6 reads "" as the zero address, which an optional field
+		// wants; an empty element of a list ("fc00::1," or "") is a mistake.
+		// "::" itself stays readable: a stored record writes the zero
+		// address that way.
+		if seg == "" {
+			return result, 0, fmt.Errorf("invalid segment %d: empty", i)
+		}
 		addr, err := ParseIPv6(seg)
 		if err != nil {
 			return result, 0, fmt.Errorf("invalid segment %d: %w", i, err)
