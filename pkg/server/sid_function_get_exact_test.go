@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 func getSid(s *SidFunctionServer, prefix string) (*v1.SidFunction, error) {
@@ -45,5 +46,22 @@ func TestSidFunctionGetIsExact(t *testing.T) {
 	}
 	if got, err := getSid(s, held); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Errorf("Get of a held address: %v, %v, want NotFound", got, err)
+	}
+}
+
+// NotFound means that no SID is there, so a Get that could not tell does not
+// answer it.
+func TestSidFunctionGetFailureIsNotNotFound(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	s := NewSidFunctionServer(bpf.NewMapOperations(objs), nil, nil, nil)
+	if _, err := getSid(s, "nope"); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("Get of a malformed prefix: %v, want InvalidArgument", err)
+	}
+	_ = objs.Close() // every map read fails from here on
+	if _, err := getSid(s, "fd00::1/128"); connect.CodeOf(err) != connect.CodeInternal {
+		t.Errorf("Get with unreadable maps: %v, want Internal", err)
 	}
 }

@@ -1020,9 +1020,13 @@ func (s *SidFunctionServer) SidFunctionGet(
 ) (*connect.Response[v1.SidFunctionGetResponse], error) {
 	// Only the SID at exactly this prefix: the map is an LPM trie, and a
 	// covering SID is another SID.
+	if _, _, err := bpf.ParseCIDR(req.Msg.TriggerPrefix); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	snap, ok, err := s.mapOps.GetSidSnapshot(req.Msg.TriggerPrefix)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeNotFound, err)
+		// Not NotFound: whether a SID is there is unknown.
+		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound,
