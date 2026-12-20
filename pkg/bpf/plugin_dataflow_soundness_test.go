@@ -802,20 +802,22 @@ func TestPluginFlow_FoldsNumbersAsTheKernel(t *testing.T) {
 	if folded < len(ops)*len(values)*len(values) {
 		t.Errorf("only %d results were numbers", folded)
 	}
-	// A sign extension or a signed division is not folded.
-	for _, in := range []asm.Instruction{asm.Div.Reg(asm.R1, asm.R2), asm.Mod.Reg32(asm.R1, asm.R2)} {
-		in.Offset = 1
+	// A signed division, as cilium/ebpf decodes it, is not folded.
+	for _, in := range []asm.Instruction{asm.SDiv.Reg(asm.R1, asm.R2), asm.SMod.Reg32(asm.R1, asm.R2)} {
 		if foldNumbers(&in, -4, 2).isNumber() {
 			t.Errorf("%v was folded as an unsigned operation", in)
 		}
 	}
-	st := flowState{}
-	f := &pluginFlow{}
-	st.regs[asm.R2] = number(0xff)
-	movsx := asm.Mov.Reg32(asm.R1, asm.R2)
-	movsx.Offset = 8
-	f.stepALU(&movsx, &st)
-	if st.regs[asm.R1].isNumber() {
-		t.Errorf("a sign-extending mov of 0xff gives %d", st.regs[asm.R1].num)
+	// Nor a sign-extending mov, in the decoded form or the raw one.
+	raw := asm.Mov.Reg32(asm.R1, asm.R2)
+	raw.Offset = 8
+	for _, movsx := range []asm.Instruction{asm.MovSX8.Reg32(asm.R1, asm.R2), asm.MovSX8.Reg(asm.R1, asm.R2), raw} {
+		st := flowState{}
+		f := &pluginFlow{}
+		st.regs[asm.R2] = number(0xff)
+		f.stepALU(&movsx, &st)
+		if st.regs[asm.R1].isNumber() {
+			t.Errorf("%v of 0xff gives %d", movsx, st.regs[asm.R1].num)
+		}
 	}
 }

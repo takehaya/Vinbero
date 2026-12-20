@@ -248,8 +248,10 @@ func compareNumbers(in *asm.Instruction, a, b int64) (taken, ok bool) {
 // foldNumbers returns the result of the ALU instruction in on the numbers a
 // (the destination) and b, as the kernel computes it: a 32-bit operation works
 // on the low halves and clears the high one, a division by 0 gives 0 and a
-// modulo by 0 keeps a. A shift by the width or more, and the signed division
-// and modulo, give a number that is not known.
+// modulo by 0 keeps a. A shift by the width or more gives a number that is not
+// known, and so does an operation not listed: the signed division and modulo
+// and the sign-extending movs, which cilium/ebpf decodes as asm.SDiv, asm.SMod
+// and asm.MovSX8/16/32, and a byte swap.
 func foldNumbers(in *asm.Instruction, a, b int64) origin {
 	narrow := in.OpCode.Class() == asm.ALUClass
 	x, y, width := uint64(a), uint64(b), uint64(64)

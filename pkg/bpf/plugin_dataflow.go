@@ -1278,7 +1278,8 @@ func (f *pluginFlow) stepALU(in *asm.Instruction, st *flowState) {
 	case op != asm.Mov && dst.isNumber() && src.isNumber():
 		out = foldNumbers(in, dst.num, src.num)
 	case in.OpCode.Class() == asm.ALUClass:
-		// A mov with an offset extends the sign of the low bits.
+		// cilium/ebpf decodes a sign-extending mov as asm.MovSX8, MovSX16 or
+		// MovSX32, which are no asm.Mov; the offset check covers the raw form.
 		if op == asm.Mov && in.Offset == 0 && src.isNumber() {
 			out = number(int64(uint32(src.num)))
 		}
