@@ -146,6 +146,9 @@ func tabEnvironment(t *testing.T) (dir string, env []string, ranFile string) {
 	}
 	dir = t.TempDir()
 	bin := filepath.Join(dir, "bin")
+	if strings.ContainsRune(bin, os.PathListSeparator) {
+		t.Skipf("the temporary directory %q cannot stand in PATH", dir)
+	}
 	if err := os.Mkdir(bin, 0o700); err != nil {
 		t.Fatal(err)
 	}

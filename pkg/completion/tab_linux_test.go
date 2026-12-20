@@ -277,14 +277,31 @@ func TestRealTabCompletesFileNames(t *testing.T) {
 				if strings.Count(dir, "'") == 1 {
 					want += "'"
 				}
-				// The shells quote the name in their own ways.
-				unquote := strings.NewReplacer(`\`, "", `'`, "", `"`, "").Replace
-				if got := typeTab(t, sh, setup, line+"\t"); unquote(got) != unquote(want) {
+				// The shells quote the name in their own ways, so compare the
+				// words they stand for.
+				got := typeTab(t, sh, setup, line+"\t")
+				if expandWords(t, sh, got) != expandWords(t, sh, want) {
 					t.Errorf("TAB in %q left %q, want %q", line, got, want)
 				}
 			})
 		}
 	}
+}
+
+// expandWords returns the words that line stands for in sh, one per line. The
+// line must run nothing when it is expanded.
+func expandWords(t *testing.T, sh interactiveShell, line string) string {
+	t.Helper()
+	cmd := exec.Command(sh.binary(), "-c", `eval "set -- $1"; printf '%s\n' "$@"`, "sh", line)
+	cmd.Env = []string{"HOME=/home-of-the-test", "PATH=/usr/bin:/bin"}
+	if sh.binary() == "zsh" {
+		cmd.Args = []string{sh.binary(), "-f", "-c", `eval "set -- $1"; printf '%s\n' "$@"`, line}
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("expanding %q: %v", line, err)
+	}
+	return string(out)
 }
 
 // The word that names the program resolves as in the shell, also when the
