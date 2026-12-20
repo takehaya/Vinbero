@@ -643,6 +643,9 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 		}
 		return false
 	}
+	// A record of a path the data plane cannot hold is kept only while d
+	// waits for its retirement, which a path back in d ends.
+	a.vpnGroups.dropUnheld(dk)
 	if evicted != nil {
 		a.holdPolicy(d, evicted.path)
 	}

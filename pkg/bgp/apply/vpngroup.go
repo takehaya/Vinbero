@@ -286,6 +286,18 @@ func (t *vpnGroupTable) stick(dk vpnDestKey, rk vpnRouteKey, held bool) {
 	t.stuck[dk][rk] = t.stuck[dk][rk] || held
 }
 
+// dropUnheld drops the records of dk kept only to retry its retirement, those
+// of paths the data plane cannot hold, now that dk has a path again.
+func (t *vpnGroupTable) dropUnheld(dk vpnDestKey) {
+	for rk, held := range t.stuck[dk] {
+		if held {
+			continue
+		}
+		t.setPlaced(rk, slices.DeleteFunc(slices.Clone(t.placed[rk]), func(v uint32) bool { return v == dk.vrf }))
+		t.unstick(dk, rk)
+	}
+}
+
 // stamped reports whether dk holds pk's path and the data plane may hold it.
 func (t *vpnGroupTable) stamped(dk vpnDestKey, pk vpnPathKey) bool {
 	d := t.dests[dk]

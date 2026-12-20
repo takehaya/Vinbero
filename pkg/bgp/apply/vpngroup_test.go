@@ -855,6 +855,32 @@ func TestVPNGroup_RefusedUpdateOfAnEvictedPathRetriesTheWrite(t *testing.T) {
 	}
 }
 
+// A path withdrawn last from a prefix never written stays recorded only to
+// retry the failed retirement. Once another path brings the prefix back there
+// is no retirement to retry, so the records go and do not pile up.
+func TestVPNGroup_RetirementRecordGoesWhenThePrefixComesBack(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.deleteErr = errors.New("headend map busy")
+	for i := range 20 {
+		rd := fmt.Sprintf("65000:%d", i)
+		a.Apply(vpnEvent(prefix, rd, "fd00:1:1:a::", "fd00::1", false))
+		a.Apply(vpnEvent(prefix, rd, "fd00:1:1:a::", "fd00::1", true))
+	}
+	dk := vpnDestKey{family: bgp.FamilyVPNv4, prefix: prefix}
+	if len(a.vpnGroups.stuck[dk]) != 1 || len(a.vpnGroups.placed) != 1 {
+		t.Fatalf("%d stuck and %d placed records with the retirement failing, want 1 and 1",
+			len(a.vpnGroups.stuck[dk]), len(a.vpnGroups.placed))
+	}
+	a.Apply(vpnEvent(prefix, "65000:100", "fd00:1:1:a::", "fd00::1", false))
+	if len(a.vpnGroups.stuck) != 0 || len(a.vpnGroups.placed) != 1 {
+		t.Errorf("%d stuck and %d placed records after the prefix came back, want 0 and 1",
+			len(a.vpnGroups.stuck), len(a.vpnGroups.placed))
+	}
+}
+
 // A path pushed out at the bound stays a member while the group cannot be
 // written without it, so its withdraw retries that write.
 func TestVPNGroup_WithdrawOfAnEvictedPathRetriesTheWrite(t *testing.T) {
