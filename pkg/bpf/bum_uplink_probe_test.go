@@ -996,3 +996,30 @@ func TestBumSubscribesToNexthops(t *testing.T) {
 		t.Fatal("no event on the nexthop subscription")
 	}
 }
+
+// WatchRoutes rebuilds once it is subscribed: an uplink that changed after
+// the first build, before the watch could see an event for it, is followed
+// before WatchRoutes returns.
+func TestBumWatchRoutesRebuildsAtStart(t *testing.T) {
+	h := newXDPBumHelper(t)
+	upA, upB := dummyIfindex(t, "bumw-up1"), dummyIfindex(t, "bumw-up2")
+	var cur atomic.Uint32
+	cur.Store(upA)
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: cur.Load(), Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	cur.Store(upB) // no event announces it
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := s.WatchRoutes(ctx, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex; got != upB {
+		t.Errorf("slot uplink = %d once the watch started, want %d", got, upB)
+	}
+}

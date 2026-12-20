@@ -932,14 +932,18 @@ func (s *BumDevmapSync) SyncAll() error {
 // WatchRoutes rebuilds every BD (debounced) when the routing table or a
 // nexthop object changes, or when the egress program drops copies whose
 // uplink no longer matches the devmap, so a flood slot follows its peer's
-// uplink and a slot whose route appears late joins. It returns when ctx is
-// done.
+// uplink and a slot whose route appears late joins. Once subscribed it
+// rebuilds every BD before it returns: a change since the devmaps were
+// first built sent its event to no one. The watch runs until ctx is done.
 func (s *BumDevmapSync) WatchRoutes(ctx context.Context, debounce time.Duration) error {
 	sub, err := s.subscribeRoutes()
 	if err != nil {
 		return fmt.Errorf("subscribe to route updates: %w", err)
 	}
-	s.uplinkResyncRose() // copies dropped so far are not this watch's business
+	s.uplinkResyncRose() // the rebuild below covers the copies dropped so far
+	if err := s.SyncAll(); err != nil {
+		s.logger.Warn("xdp BUM: devmap rebuild at the start of the route watch failed", zap.Error(err))
+	}
 	go s.watchRoutes(ctx, sub, debounce)
 	return nil
 }
