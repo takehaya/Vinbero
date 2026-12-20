@@ -1612,10 +1612,11 @@ module の変更だけで同じ設定の意味が変わる場合まで、観測�
   管理情報を保持します。
   削除は manifest、module、directory の sync の順に進むので、どの段階で
   失敗したかで結果が分かれます。manifest の unlink 前なら restart が
-  manifest を読み直します。running だった plugin は flush 済みの空の状態から
-  再開し、unrestored だった plugin は restore をやり直します。ipv4_unicast を
-  挙げる manifest のように原因が残っていれば再び unrestored になり、claim と
-  委譲をまた予約します。unlink 後なら restart には既に見えません。
+  manifest を読み直して restore をやり直します。状態は flush 済みなので plugin は
+  空の状態から始まります。ただし `ipv4_unicast` を挙げる manifest や、保存に
+  失敗した再登録より前の manifest のように restore できないものは再び
+  unrestored になり、claim と委譲をまた予約します。unlink 後なら restart には
+  既に見えません。
 - forget は store を消してから claim と委譲を解放します。store 削除が失敗すると
   error を返し、claim、委譲、unrestored の記録、slot / locator の予約、map の状態は
   すべて残るので、retry できます。store 側は失敗の段階次第で、manifest の
@@ -1674,6 +1675,7 @@ stateDiagram-v2
     RunningUnrestored --> Absent: unregister。unrestored の記録も消す
 
     FlushedStored --> Running: 次回起動の restore。空の state から再開
+    FlushedStored --> Unrestored: 次回起動の restore が manifest を拒否。claim と委譲を再び予約
     FlushedStored --> Absent: unregister の retry 成功
 
     VolatileRunning --> Running: 登録の retry で manifest を揃える
@@ -1694,10 +1696,9 @@ stateDiagram-v2
 - flush 済み manifest 残存は、unregister の flush が成功した後に store 削除
   だけ失敗し、かつ manifest の unlink 前だった状態です。running だった plugin は
   dead として registry に残り、unrestored だった plugin は unrestored のまま
-  残ります。どちらも unregister を retry できます。restart は manifest を
-  読み直し、running だった plugin は空の state で再開し、unrestored だった
-  plugin は restore をやり直します。unlink 後の失敗なら manifest は無いので
-  未登録と同じです。
+  残ります。どちらも unregister を retry できます。restart は残った manifest で
+  restore をやり直し、その結果は上の unregister の flush の項と同じです。
+  unlink 後の失敗なら manifest は無いので未登録と同じです。
 
 restore 中に publish 後の persist 失敗が起きたときの二重表示は、instance が
 動いたまま restore 側が一律に失敗を記録するためです。実害は表示の混乱に
