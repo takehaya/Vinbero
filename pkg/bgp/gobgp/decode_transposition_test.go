@@ -124,3 +124,31 @@ func TestDecodeVPN_TranspositionLengthBoundIsTwentyBits(t *testing.T) {
 		t.Errorf("TL 21 on a VPN label: SRv6SID = %q, want none", got)
 	}
 }
+
+// GoBGP returns the VPN label octets 80 00 00 unshifted, as the RFC 8277
+// withdraw value 0x800000. On an advertisement they are label 0x80000 with
+// the bottom-of-stack bit clear, which a receiver must ignore, so function
+// 0x8000 transposed into them has to survive.
+func TestDecodeVPN_LabelWithBottomOfStackClear(t *testing.T) {
+	var stack gobgppkt.MPLSLabelStack
+	if err := stack.DecodeFromBytes([]byte{0x80, 0x00, 0x00}); err != nil {
+		t.Fatalf("decode label stack: %v", err)
+	}
+	info := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1:1::"), gobgppkt.END_DT6,
+		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 16, 48))
+	nlri, err := gobgppkt.NewLabeledVPNIPAddrPrefix(netip.MustParsePrefix("2001:db8::/64"), stack,
+		gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &apiutil.Path{
+		Family: gobgppkt.RF_IPv6_VPN,
+		Nlri:   nlri,
+		Attrs: []gobgppkt.PathAttributeInterface{
+			gobgppkt.NewPathAttributePrefixSID(gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, info)),
+		},
+	}
+	if got := decodeVPNRoute(p, bgp.FamilyVPNv6).SRv6SID; got != "fd00:1:1:8000::" {
+		t.Errorf("SRv6SID = %q, want fd00:1:1:8000::", got)
+	}
+}

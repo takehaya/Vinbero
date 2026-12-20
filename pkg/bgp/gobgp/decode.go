@@ -84,9 +84,20 @@ type serviceLabel struct {
 	bits  uint8
 }
 
+// gobgpRawWithdrawLabel is what GoBGP returns, unshifted, for a VPN label
+// whose three octets are 80 00 00: the RFC 8277 withdraw value. On an
+// advertisement those octets are label 0x80000 with the bottom-of-stack bit
+// clear, which RFC 8277 Sec. 2.2 says a receiver ignores, so a peer that
+// transposes function 0x8000 may send exactly them.
+const gobgpRawWithdrawLabel = 0x800000
+
 // vpnServiceLabel wraps a label from an RFC 8277 VPN NLRI, which GoBGP
-// returns as the 20-bit label value with the TC and S bits shifted out.
+// returns as the 20-bit label value with the TC and S bits shifted out --
+// except the withdraw value, which it returns as the raw three octets.
 func vpnServiceLabel(label uint32) serviceLabel {
+	if label == gobgpRawWithdrawLabel {
+		label >>= 4
+	}
 	return serviceLabel{value: label & (1<<vpnLabelBits - 1), bits: vpnLabelBits}
 }
 
