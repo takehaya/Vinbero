@@ -256,7 +256,7 @@ removed the entries an earlier run's BGP applier wrote: BGP is disabled, so noth
   earlier_asn=65000 entries=12
 ```
 
-`settings.graceful_restart.enabled` のときは、VPN の trigger と ECMP group は消さずに残し、経路を受け直すまでそのまま転送します。受け直さなかった分は、全 neighbor の End-of-RIB の後 (か `restart_time_sec` の後) に消します。binding が停止中に変わった場合、そこまでは前の binding のまま転送します。MUP と EVPN の entry は上のとおり消します ([srv6_bgp.md](srv6_bgp.md#graceful-restart))。前回の ASN の VPN の trigger と ECMP group は、後で消すものが無いので、graceful restart でも起動時に消します。
+`--bgp-enabled` の起動で `settings.graceful_restart.enabled` のときは、VPN の trigger と ECMP group は消さずに残し、経路を受け直すまでそのまま転送します。受け直さなかった分は、全 neighbor の End-of-RIB の後 (か `restart_time_sec` の後) に消します。binding が停止中に変わった場合、そこまでは前の binding のまま転送します。MUP と EVPN の entry は上のとおり消します ([srv6_bgp.md](srv6_bgp.md#graceful-restart))。前回の ASN の VPN の trigger と ECMP group は、後で消すものが無いので、graceful restart でも起動時に消します。
 
 ## kernel device facet
 
