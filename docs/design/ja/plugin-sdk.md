@@ -110,7 +110,14 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 `VINBERO_PLUGIN` を使う場合は `return XDP_DROP;` のように素の return で OK — ラッパーが必ず `tailcall_epilogue` を通します。`TAILCALL_PARSE_SRH` など直書きしたい高度なケースでは `SEC("xdp") int name(...)` を自分で書き、手動で `tailcall_epilogue` を呼んでください。
 
-サーバーは登録時に静的検証を行い、上記契約を満たさない ELF と vinbero 管理外の PROG_ARRAY を指す `bpf_tail_call` は拒否します。CLI で事前チェック可能:
+サーバーは登録時に静的検証を行い、上記契約を満たさない ELF と vinbero 管理外の PROG_ARRAY を指す `bpf_tail_call` は拒否します。
+
+次の helper を呼ぶ ELF も拒否します。パケットの送り先は、`tailcall_epilogue` か vinbero の PROG_ARRAY を通じてだけ決められます。
+
+- `bpf_redirect`、`bpf_redirect_map`、`bpf_redirect_neigh`、`bpf_redirect_peer`、`bpf_xdp_output`
+- `bpf_xdp_adjust_meta`。同じ port の tc ingress の program は、XDP の metadata に書かれた出口の device と next hop へパケットを送ります ([forwarding_model.md](forwarding_model.md#decap-後の転送))。plugin が metadata を書けると、grant の無い VRF の interface にも送れてしまいます。plugin から tc の program へ値を渡す用途にも使えません
+
+CLI で事前チェック可能:
 
 ```bash
 vinbero plugin validate --prog plugin.o --program my_plugin

@@ -111,12 +111,18 @@ var ValidTailCallMaps = []string{
 // ForbiddenHelpers names BPF helpers whose direct use from a plugin would
 // bypass vinbero's dispatch/stats/ownership invariants. Packet-level redirect
 // decisions must flow through the epilogue or a vinbero PROG_ARRAY.
+// bpf_xdp_adjust_meta belongs here because XDP metadata is a redirect decision
+// too: the tc ingress program of the port sends a packet where its metadata
+// says (src/core/decap_meta.h, src/l2vpn/bum_meta.h), and the front door clears
+// what a frame arrives with before a plugin runs, so a plugin that could make
+// room for metadata could write that decision itself.
 var ForbiddenHelpers = map[asm.BuiltinFunc]string{
 	asm.FnRedirect:      "bpf_redirect (go through tailcall_epilogue)",
 	asm.FnRedirectMap:   "bpf_redirect_map (plugins cannot own redirect maps)",
 	asm.FnRedirectNeigh: "bpf_redirect_neigh",
 	asm.FnRedirectPeer:  "bpf_redirect_peer",
 	asm.FnXdpOutput:     "bpf_xdp_output",
+	asm.FnXdpAdjustMeta: "bpf_xdp_adjust_meta (the tc ingress program redirects by XDP metadata)",
 }
 
 // ExitProximityWindow is how many instructions validator will scan backwards

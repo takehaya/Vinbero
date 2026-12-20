@@ -1,0 +1,43 @@
+#!/bin/sh
+# Contract enforcement regression check for the plugin validator.
+#
+# Usage: sdk_test_negative.sh <vinbero binary> <dir>...
+#
+# Every *.c in a given directory is a plugin that violates the contract in one
+# way and was built to the *.o next to it. Its "// expect-reject:" line holds a
+# text the error of `vinbero plugin validate` must contain. A plugin that
+# passes, or fails for another reason, means the validator regressed.
+set -eu
+
+vinbero=$1
+shift
+
+check_source() {
+	src=$1
+	obj="${src%.c}.o"
+	name=$(sed -n 's/^VINBERO_PLUGIN(\([A-Za-z0-9_]*\)).*/\1/p' "$src")
+	want=$(sed -n 's,^// expect-reject: ,,p' "$src")
+	if [ -z "$name" ] || [ -z "$want" ]; then
+		echo "FAIL: $src needs one VINBERO_PLUGIN(name) and an expect-reject: line"
+		return 1
+	fi
+	if out=$("$vinbero" plugin validate --prog "$obj" --program "$name" 2>&1); then
+		echo "FAIL: $obj passed validate but should be rejected"
+		return 1
+	fi
+	case "$out" in
+	*"$want"*)
+		echo "OK: $obj rejected: $want"
+		;;
+	*)
+		echo "FAIL: $obj was not rejected for \"$want\": $out"
+		return 1
+		;;
+	esac
+}
+
+for dir in "$@"; do
+	for src in "$dir"/*.c; do
+		check_source "$src"
+	done
+done
