@@ -18,10 +18,9 @@ compdef _{{prog}} {{prog}}
 # escapes, quotes, and $name, ${name} or ${name[@]} outside single quotes. A "~"
 # at its start expands too. No "[" may stand in a word with a "$": zsh evaluates the
 # subscript, which can run a substitution in the value of a variable. A "$" is
-# itself before a backslash, before one of "/.,:%}", also with a "+" between,
-# before a blank in double quotes, and at the end of the word or of the quotes.
-# "$~", "$=" and "$^" are flags.
-__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|"([^"\\$`]|\\.)*")+$|^([^['$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[/.,:%}'$' \t'']|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[/.,:%}]|\$\\.)+\$?$'
+# itself before a character that starts no expansion, also with a "+" between,
+# and at the end of the word or of the quotes. "$~", "$=" and "$^" are flags.
+__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|"([^"\\$`]|\\.)*")+$|^([^['$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(['\''"@*#?!$`\\~=^+-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(['\''"@*#?!$`\\~=^+'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
 
 # Matches a word that _files would evaluate beyond $name, ${name} and
 # ${name[1]}: what quotes do not make literal.
