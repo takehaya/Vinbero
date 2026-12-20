@@ -1,6 +1,7 @@
 package vinbero
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,21 +65,101 @@ func TestLockInstanceRefusesASecondDaemonOnTheSamePaths(t *testing.T) {
 	again.Release()
 }
 
-// With pin_maps off and no pin directory, nothing there is read or changed:
-// the start takes the state file's lock only and does not create the
-// directory.
-func TestLockInstanceWithoutAPinDirectory(t *testing.T) {
+// Two configurations that name the same state file or pin directory
+// through a symbolic link or ".." take the same lock: the state file is
+// loaded through its links, and the maps are pinned under the cleaned path.
+// A lock file that is a symbolic link is refused rather than followed.
+func TestLockInstanceResolvesTheSamePaths(t *testing.T) {
 	dir := t.TempDir()
-	pin := filepath.Join(dir, "absent")
-	l, err := LockInstance(lockConfig(filepath.Join(dir, "state.json"), pin, false))
+	for _, d := range []string{"real", "inner/child", "inner/pin", "pin"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := filepath.Join(dir, "real", "state.json")
+	if err := os.WriteFile(state, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(state, filepath.Join(dir, "linked-state.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "real"), filepath.Join(dir, "linked-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "inner", "child"), filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	pin := filepath.Join(dir, "pin")
+	first, err := LockInstance(lockConfig(state, pin, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Release()
+
+	for _, c := range []struct {
+		name string
+		cfg  *config.Config
+	}{
+		{"state file through a link to it", lockConfig(filepath.Join(dir, "linked-state.json"), filepath.Join(dir, "pin-b"), true)},
+		{"state file through a linked directory", lockConfig(filepath.Join(dir, "linked-dir", "state.json"), filepath.Join(dir, "pin-c"), true)},
+		// Not filepath.Join, which would clean the path: the kernel resolves
+		// it to inner/pin, the map loader to pin.
+		{"pin directory through a link and ..", lockConfig(filepath.Join(dir, "d", "state.json"), dir+"/alias/../pin", true)},
+	} {
+		if l, err := LockInstance(c.cfg); err == nil {
+			l.Release()
+			t.Errorf("%s: a second daemon was let in", c.name)
+		}
+	}
+
+	other := filepath.Join(dir, "e", "state.json")
+	if err := os.MkdirAll(filepath.Dir(other), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, other+".lock"); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := LockInstance(lockConfig(other, filepath.Join(dir, "pin-e"), true)); err == nil {
+		l.Release()
+		t.Error("a lock file that is a symbolic link was followed")
+	}
+}
+
+// With pin_maps off the pin directory is still created and locked: every
+// start reads the links an earlier run left there, and a daemon that
+// skipped the lock would race one that creates the directory meanwhile. If
+// it cannot be created (no bpffs), the start goes on with the state file's
+// lock only.
+func TestLockInstanceWithPinMapsOff(t *testing.T) {
+	dir := t.TempDir()
+	pin := filepath.Join(dir, "pin")
+	l, err := LockInstance(lockConfig(filepath.Join(dir, "a", "state.json"), pin, false))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Release()
-	if len(l.files) != 1 {
-		t.Errorf("locks held = %d, want the state file's only", len(l.files))
+	if len(l.files) != 2 {
+		t.Errorf("locks held = %d, want the state file's and the pin directory's", len(l.files))
 	}
-	if matches, _ := filepath.Glob(pin); len(matches) != 0 {
-		t.Errorf("the pin directory was created")
+	if second, err := LockInstance(lockConfig(filepath.Join(dir, "b", "state.json"), pin, true)); err == nil {
+		second.Release()
+		t.Error("a daemon creating the pin directory was let in")
+	}
+
+	file := filepath.Join(dir, "not-a-directory")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	none, err := LockInstance(lockConfig(filepath.Join(dir, "c", "state.json"), filepath.Join(file, "pin"), false))
+	if err != nil {
+		t.Fatalf("a pin directory that cannot be created, with pin_maps off: %v", err)
+	}
+	defer none.Release()
+	if len(none.files) != 1 {
+		t.Errorf("locks held = %d, want the state file's only", len(none.files))
+	}
+	if l, err := LockInstance(lockConfig(filepath.Join(dir, "d", "state.json"), filepath.Join(file, "pin"), true)); err == nil {
+		l.Release()
+		t.Error("a pin directory that cannot be created, with pin_maps on, was let through")
 	}
 }

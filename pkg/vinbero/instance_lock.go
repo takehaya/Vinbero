@@ -39,7 +39,7 @@ func (l *InstanceLock) Release() {
 }
 
 // LockInstance takes an exclusive lock on the state file (through
-// "<state_path>.lock" beside it, since the state file itself is replaced by
+// "<state file>.lock" beside it, since the state file itself is replaced by
 // a rename on every save) and on the pin directory (settings.pin_maps.path),
 // and fails if another process holds either. Call it before NewVinbero: a
 // second vinberod given the same paths would otherwise detach the links the
@@ -48,38 +48,55 @@ func (l *InstanceLock) Release() {
 // their own paths each take their own locks, so several of them still run on
 // one host.
 //
-// The pin directory is created when pin_maps is enabled, as the load would.
-// Otherwise it is locked only if it exists: then the start reads nothing
-// else in it than the links an earlier run left (NewVinbero).
+// Both locks are taken on the paths the daemon ends up using, so two
+// configurations that name the same file or directory differently (through
+// a symbolic link, or "..") take the same lock: the state file with its
+// symbolic links resolved, and the pin directory as the map loader joins
+// paths under it (filepath.Clean). The pin directory is created first,
+// whether or not pin_maps is enabled, since every start reads the links an
+// earlier run left there (NewVinbero); if it cannot be created with pin_maps
+// disabled (no bpffs), there is nothing there for anyone, and only the state
+// file is locked.
 func LockInstance(cfg *config.Config) (*InstanceLock, error) {
 	l := &InstanceLock{}
 	statePath := StatePath(cfg)
 	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
 		return nil, fmt.Errorf("create the state directory: %w", err)
 	}
-	f, err := lockPath(statePath+".lock", os.O_RDWR|os.O_CREATE, "state file", statePath, "settings.state_path")
+	f, err := lockPath(stateLockPath(statePath), os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, "state file", statePath, "settings.state_path")
 	if err != nil {
 		return nil, err
 	}
 	l.files = append(l.files, f)
 
-	pinPath := bpf.PinPath(cfg)
-	if cfg.Setting.PinMaps.Enabled {
-		if err := os.MkdirAll(pinPath, 0o755); err != nil {
-			l.Release()
-			return nil, fmt.Errorf("create the pin directory %q: %w", pinPath, err)
+	pinPath := filepath.Clean(bpf.PinPath(cfg))
+	if err := os.MkdirAll(pinPath, 0o755); err != nil {
+		if !cfg.Setting.PinMaps.Enabled {
+			return l, nil
 		}
+		l.Release()
+		return nil, fmt.Errorf("create the pin directory %q: %w", pinPath, err)
 	}
 	f, err = lockPath(pinPath, os.O_RDONLY|unix.O_DIRECTORY, "pin directory", pinPath, "settings.pin_maps.path")
-	if errors.Is(err, os.ErrNotExist) && !cfg.Setting.PinMaps.Enabled {
-		return l, nil
-	}
 	if err != nil {
 		l.Release()
 		return nil, err
 	}
 	l.files = append(l.files, f)
 	return l, nil
+}
+
+// stateLockPath is the lock file of the state file statePath: beside the
+// file its symbolic links lead to, or, before the first save, beside it in
+// its directory with that directory's symbolic links resolved.
+func stateLockPath(statePath string) string {
+	if real, err := filepath.EvalSymlinks(statePath); err == nil {
+		return real + ".lock"
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(statePath)); err == nil {
+		return filepath.Join(dir, filepath.Base(statePath)) + ".lock"
+	}
+	return statePath + ".lock"
 }
 
 // lockPath opens path with flags and takes an exclusive flock on it without
