@@ -482,8 +482,7 @@ static __always_inline void endpoint_handoff(
     struct tailcall_ctx *tctx = tailcall_ctx_read();
     if (!tctx)
         return;
-    slot_stats_inc(&slot_stats_endpoint, tctx->slot & (SLOT_STATS_ENDPOINT_MAX - 1),
-                   (void *)(long)ctx->data_end - (void *)(long)ctx->data);
+    tailcall_count_slot(tctx, (void *)(long)ctx->data_end - (void *)(long)ctx->data);
     __u8 slot = next->action;
     if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type, inner_proto, slot) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, slot);
@@ -553,7 +552,9 @@ static __always_inline int endpoint_local_redispatch(
 //   init → SL=0 flavor handling (USD/USP) → DA update → PSP strip
 //
 // Returns >= 0: final XDP action (packet handled by SL=0 flavor or error).
-// Returns -1:   caller should perform variant-specific FIB redirect.
+// Returns -1:   the segment list advanced; the caller re-dispatches to a
+//               local next SID (End, End.T) and otherwise performs its
+//               variant-specific FIB redirect.
 //
 // sl0_fib_ifindex: FIB ifindex for the USD flavor at SL=0
 // (End/End.X: ingress, End.T/uT: the bound VRF).
@@ -599,9 +600,10 @@ static __always_inline int endpoint_common_processing(
     // endpoint_init, so a packet that is both malformed and out of hop
     // limit is dropped for the former; both outcomes are a drop either way.
     //
-    // The decrement is undone when the packet ends up going to the kernel
-    // rather than out of an interface, because the kernel's own forwarding
-    // spends one. See endpoint_settle_hop_limit.
+    // The decrement is undone when the FIB redirect hands the packet to the
+    // kernel, because the kernel's own forwarding spends one. See
+    // endpoint_settle_hop_limit. It stands when the next segment is a local
+    // SID (endpoint_local_redispatch).
     if (ip6h->hop_limit <= 1)
         return XDP_DROP;
     ip6h->hop_limit--;

@@ -33,8 +33,9 @@ static __always_inline int tailcall_ctx_write_sid(
 // Whether a packet without an SRH (DISPATCH_NOSRH) whose IPv6 Next Header
 // is nh runs the behavior `action`. NEXT-C-SID and REPLACE-CSID process any
 // upper-layer protocol without an SRH (RFC 9800 Sec.4.1); every other
-// behavior only a tunnel payload it may decapsulate. A packet this refuses
-// is the SID's upper-layer header and belongs to the kernel.
+// behavior only a tunnel payload, which the behavior decapsulates or drops.
+// A packet this refuses carries the SID's upper-layer header and is not the
+// SID's to process.
 static __always_inline int nosrh_dispatchable(__u8 action, __u8 nh)
 {
     return action == SRV6_LOCAL_ACTION_END_UN ||
@@ -111,6 +112,35 @@ static __always_inline struct tailcall_ctx *tailcall_ctx_read_endpoint(void)
     return tctx;
 }
 
+// Count an invocation of the slot tctx describes, in the map of its dispatch
+// type. Gated inside slot_stats_inc (same enable_stats pattern as stats_inc).
+// Masks bound slot to each map's range so the verifier can prove the lookup
+// key is in-range.
+static __always_inline void tailcall_count_slot(const struct tailcall_ctx *tctx, __u64 pkt_len)
+{
+    __u32 slot = tctx->slot;
+    switch (tctx->dispatch_type) {
+    case DISPATCH_LOCALSID:
+    case DISPATCH_NOSRH:
+        slot_stats_inc(&slot_stats_endpoint, slot & (SLOT_STATS_ENDPOINT_MAX - 1), pkt_len);
+        break;
+    case DISPATCH_HEADEND_V4:
+        slot_stats_inc(&slot_stats_headend_v4, slot & (SLOT_STATS_HEADEND_MAX - 1), pkt_len);
+        break;
+    case DISPATCH_HEADEND_V6:
+        slot_stats_inc(&slot_stats_headend_v6, slot & (SLOT_STATS_HEADEND_MAX - 1), pkt_len);
+        break;
+    case DISPATCH_HEADEND_L2:
+        slot_stats_inc(&slot_stats_headend_l2, slot & (SLOT_STATS_HEADEND_MAX - 1), pkt_len);
+        break;
+    case DISPATCH_SERVICE_RETURN:
+        slot_stats_inc(&slot_stats_service_return, slot & (SLOT_STATS_SVC_RETURN_MAX - 1), pkt_len);
+        break;
+    default:
+        break;
+    }
+}
+
 // ========== Tail Call Epilogue ==========
 //
 // bpf_tail_call does not return, so vinbero_main's stats epilogue is never
@@ -130,33 +160,10 @@ int tailcall_epilogue(struct xdp_md *ctx, int action)
 
     stats_action_inc(action, pkt_len);
 
-    // Per-slot invocation counter. Gated inside slot_stats_inc (same
-    // enable_stats pattern as stats_inc above). Masks bound slot to each
-    // map's range so the verifier can prove the lookup key is in-range.
+    // Per-slot invocation counter.
     struct tailcall_ctx *tctx = tailcall_ctx_read();
-    if (tctx) {
-        __u32 slot = tctx->slot;
-        switch (tctx->dispatch_type) {
-        case DISPATCH_LOCALSID:
-        case DISPATCH_NOSRH:
-            slot_stats_inc(&slot_stats_endpoint, slot & (SLOT_STATS_ENDPOINT_MAX - 1), pkt_len);
-            break;
-        case DISPATCH_HEADEND_V4:
-            slot_stats_inc(&slot_stats_headend_v4, slot & (SLOT_STATS_HEADEND_MAX - 1), pkt_len);
-            break;
-        case DISPATCH_HEADEND_V6:
-            slot_stats_inc(&slot_stats_headend_v6, slot & (SLOT_STATS_HEADEND_MAX - 1), pkt_len);
-            break;
-        case DISPATCH_HEADEND_L2:
-            slot_stats_inc(&slot_stats_headend_l2, slot & (SLOT_STATS_HEADEND_MAX - 1), pkt_len);
-            break;
-        case DISPATCH_SERVICE_RETURN:
-            slot_stats_inc(&slot_stats_service_return, slot & (SLOT_STATS_SVC_RETURN_MAX - 1), pkt_len);
-            break;
-        default:
-            break;
-        }
-    }
+    if (tctx)
+        tailcall_count_slot(tctx, pkt_len);
 
     return action;
 }

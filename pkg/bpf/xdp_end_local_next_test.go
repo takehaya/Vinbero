@@ -6,6 +6,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
 
@@ -87,8 +88,7 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 	})
 
 	// After the pop the upper-layer header is not a tunnel payload, so the
-	// next SID has nothing to decapsulate: the packet is the kernel's, as
-	// when it arrives without an SRH from the wire.
+	// next SID has nothing to decapsulate: the packet goes to the kernel.
 	t.Run("PSP End then End.DT6 leaves an ICMPv6 payload to the kernel", func(t *testing.T) {
 		h := newXDPTestHelper(t)
 		h.createSidFunctionWithFlavor(first.String()+"/128", actionEnd, flavorPSP)
@@ -112,6 +112,40 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		}
 	})
 
+	// A headend plugin can tail-call the built-in End. The hand-off then
+	// counts the headend slot that ran, not the endpoint slot of that number.
+	t.Run("End run from a headend slot counts the headend slot", func(t *testing.T) {
+		const slot = uint32(25) // a headend plugin slot; as an endpoint slot, End.AN
+		h := newXDPTestHelperWithStats(t)
+		if err := h.objs.HeadendV6Progs.Update(slot, h.objs.TailcallEndpointEnd, ebpf.UpdateAny); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.objs.HeadendV6Progs.Delete(slot) })
+		hsrc, _ := ParseIPv6("fc00::1")
+		hsegs, n, _ := ParseSegments([]string{"fc00::200"})
+		h.createHeadendEntryWithMode(first.String()+"/128", hsrc, [16]byte{}, hsegs, n, false, vinberov1.Srv6HeadendBehavior(slot))
+		h.createSidFunctionWithVRF(second.String()+"/128", actionEndDT6, 0)
+		pkt, err := buildEncapsulatedPacket(src, first, []net.IP{second, first}, 1,
+			net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2"), innerTypeIPv6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range []string{MapTypeEndpoint, MapTypeHeadendV6} {
+			if err := h.mapOps.ResetSlotStats(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// A frame with an SRH that is no local SID goes to the headend.
+		_, out := h.run(pkt)
+		verifyDecapsulated(t, out, net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2"), false)
+		if got := slotCounts(t, h, MapTypeHeadendV6); len(got) != 1 || got[slot] != 1 {
+			t.Errorf("headend slot counts = %v, want 1 for slot %d only", got, slot)
+		}
+		if got := slotCounts(t, h, MapTypeEndpoint); len(got) != 1 || got[uint32(actionEndDT6)] != 1 {
+			t.Errorf("endpoint slot counts = %v, want 1 for End.DT6 (%d) only", got, actionEndDT6)
+		}
+	})
+
 	// The next SID's slot holds no program: the packet drops, and only the
 	// slot that ran is counted.
 	t.Run("End then an empty slot drops and counts End only", func(t *testing.T) {
@@ -129,7 +163,7 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		if ret, _ := h.run(pkt); ret != XDP_DROP {
 			t.Fatalf("expected XDP_DROP, got %d", ret)
 		}
-		if got := endpointSlotCounts(t, h); len(got) != 1 || got[uint32(actionEnd)] != 1 {
+		if got := slotCounts(t, h, MapTypeEndpoint); len(got) != 1 || got[uint32(actionEnd)] != 1 {
 			t.Errorf("slot counts = %v, want 1 for End (%d) only", got, actionEnd)
 		}
 	})
@@ -150,7 +184,7 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		}
 		_, out := h.run(pkt)
 		verifyDecapsulated(t, out, net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2"), false)
-		got := endpointSlotCounts(t, h)
+		got := slotCounts(t, h, MapTypeEndpoint)
 		if len(got) != 2 || got[uint32(endAN)] != 1 || got[uint32(actionEndDT6)] != 1 {
 			t.Errorf("slot counts = %v, want 1 for End.AN (%d) and 1 for End.DT6 (%d)", got, endAN, actionEndDT6)
 		}
@@ -272,11 +306,11 @@ func TestXDPProgPopSRHRefusesShortPayloadLength(t *testing.T) {
 	}
 }
 
-// endpointSlotCounts returns the non-zero packet counts of the endpoint
-// slots by slot number.
-func endpointSlotCounts(t *testing.T, h *xdpTestHelper) map[uint32]uint64 {
+// slotCounts returns the non-zero packet counts of the slots of mapType by
+// slot number.
+func slotCounts(t *testing.T, h *xdpTestHelper, mapType string) map[uint32]uint64 {
 	t.Helper()
-	stats, err := h.mapOps.ReadSlotStats(MapTypeEndpoint)
+	stats, err := h.mapOps.ReadSlotStats(mapType)
 	if err != nil {
 		t.Fatal(err)
 	}
