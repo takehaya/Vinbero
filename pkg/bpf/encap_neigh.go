@@ -635,7 +635,6 @@ var bumNeighClaims sync.Map
 // with its change of an entry (makeManaged) is one step too. It is taken
 // inside the BUM sync's mutex and the keeper's mu, and outside the keeper's
 // pmu.
-
 var bumNeighMu sync.Mutex
 
 // ReleaseNeighResolved forgets the claim of a next hop KeepNeighResolved
@@ -933,12 +932,13 @@ const encapNeighResweep = 30 * time.Second
 // interval later, a hash-threshold multipath route leaves that gateway out,
 // so what is looked up meanwhile (the BUM flood slots' uplinks) moves to the
 // other gateways. Only a resolution of the whole set gives a next hop back
-// (a sweep, or a pass after a route change): another pass may hold routes
-// that changed while the route subscription was down. A next hop a route
-// change left is given back 15 to 45 s later; one only a destination that
-// left the maps used, 60 to 90 s after it left (sweepsBeforeRelease). Half
-// the resweep interval, so that the sweep after the one that found it unused
-// is late enough.
+// (a sweep, a pass after a route change, or a retry after a failed check):
+// another pass may hold routes that changed while the route subscription was
+// down. A next hop a route change left is given back 15 to 45 s later; one
+// only a destination that left the maps used, at least 15 s after
+// sweepsBeforeRelease sweeps missed it in a row (60 to 90 s after it left
+// with sweeps alone). Half the resweep interval, so that the sweep after the
+// one that found it unused is late enough.
 const encapNeighReleaseGrace = encapNeighResweep / 2
 
 // encapNeighDebounce coalesces a burst of writes or route changes into one
@@ -1232,7 +1232,9 @@ func (k *EncapNeighKeeper) runEvents(retry bool) error {
 				want[d] = struct{}{}
 			}
 		}
-		ev.rekeep = ev.rekeep || k.recheck
+		// A check that failed may have been a release: only a resolution
+		// of the whole set gives one back.
+		ev.reroute = ev.reroute || k.recheck
 		ev.relink = k.takeLeftLocked(ev.relink)
 	}
 	if ev.reroute {
@@ -1247,11 +1249,11 @@ func (k *EncapNeighKeeper) runEvents(retry bool) error {
 		}
 	}
 	dsts := slices.Collect(maps.Keys(want))
-	if len(dsts) == 0 && !ev.rekeep && len(ev.relink) == 0 {
+	if len(dsts) == 0 && !ev.rekeep && !ev.reroute && len(ev.relink) == 0 {
 		return nil
 	}
 	if len(dsts) == 0 {
-		return k.applyLocked(false, ev.relink)
+		return k.applyLocked(ev.reroute, ev.relink)
 	}
 	return k.resolveLocked(dsts, false, ev.reroute, ev.relink)
 }

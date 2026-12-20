@@ -692,6 +692,32 @@ func TestEncapNeighKeeperWaitsOnlyWhileItKnowsTheUsers(t *testing.T) {
 	}
 }
 
+// The scheduled retry of a release that failed gives the next hop back,
+// with no route change in between: it resolves the whole set again.
+func TestEncapNeighKeeperRetryGivesBackAfterAFailedRelease(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	del := k.neigh.del
+	k.neigh.del = func(netlink.Neigh) error { return unix.EBUSY }
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2)}
+	k.setFlag(true, false)
+	if err := k.pass(); err == nil {
+		t.Fatal("a pass whose release failed reports no error")
+	}
+	k.neigh.del = del
+	if err := k.retryPass(); err != nil {
+		t.Fatalf("retryPass: %v", err)
+	}
+	if !slices.Equal(nt.dels, []string{neighKey(2, net.ParseIP("fe80::1"))}) {
+		t.Errorf("released %v after the retry, want fe80::1", nt.dels)
+	}
+}
+
 // A BUM rebuild that ended unsure between two passes starts the wait before
 // a release again: a flood slot may have used the next hop meanwhile.
 func TestEncapNeighKeeperWaitsAgainAfterTheBUMSyncWasUnsure(t *testing.T) {
