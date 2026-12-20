@@ -50,9 +50,10 @@ func (l *InstanceLock) Release() {
 //
 // Both locks are taken on the paths the daemon ends up using, so two
 // configurations that name the same file or directory differently (through
-// a symbolic link, or "..") take the same lock: the state file with its
-// symbolic links resolved, and the pin directory as the map loader joins
-// paths under it (filepath.Clean). The pin directory is created first,
+// a symbolic link, or "..") take the same lock: the state file as the
+// directory entry every save renames onto (its directory with symbolic links
+// resolved), and the pin directory as the map loader joins paths under it
+// (filepath.Clean). The pin directory is created first,
 // whether or not pin_maps is enabled, since every start reads the links an
 // earlier run left there (NewVinbero); if it cannot be created with pin_maps
 // disabled (no bpffs), there is nothing there for anyone, and only the state
@@ -86,15 +87,22 @@ func LockInstance(cfg *config.Config) (*InstanceLock, error) {
 	return l, nil
 }
 
-// stateLockPath is the lock file of the state file statePath: beside the
-// file its symbolic links lead to, or, before the first save, beside it in
-// its directory with that directory's symbolic links resolved.
+// stateLockPath is the lock file of the state file statePath: beside it in
+// its directory, with that directory's symbolic links resolved. The state
+// file itself is not resolved: every save renames a new file onto that
+// directory entry (replacing a symbolic link there), so the entry, not what
+// it may point at before the first save, is the file the daemon keeps.
+//
+// The directory is split off without cleaning the path, as the kernel
+// resolves it: a ".." after a symbolic link leaves the link's target, not
+// the link (filepath.Dir would clean it away first).
 func stateLockPath(statePath string) string {
-	if real, err := filepath.EvalSymlinks(statePath); err == nil {
-		return real + ".lock"
+	dir, file := filepath.Split(statePath)
+	if dir == "" {
+		dir = "."
 	}
-	if dir, err := filepath.EvalSymlinks(filepath.Dir(statePath)); err == nil {
-		return filepath.Join(dir, filepath.Base(statePath)) + ".lock"
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(real, file) + ".lock"
 	}
 	return statePath + ".lock"
 }

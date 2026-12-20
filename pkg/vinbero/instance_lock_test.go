@@ -67,8 +67,9 @@ func TestLockInstanceRefusesASecondDaemonOnTheSamePaths(t *testing.T) {
 
 // Two configurations that name the same state file or pin directory
 // through a symbolic link or ".." take the same lock: the state file is
-// loaded through its links, and the maps are pinned under the cleaned path.
-// A lock file that is a symbolic link is refused rather than followed.
+// saved into its directory through that directory's links, and the maps are
+// pinned under the cleaned path. A lock file that is a symbolic link is
+// refused rather than followed.
 func TestLockInstanceResolvesTheSamePaths(t *testing.T) {
 	dir := t.TempDir()
 	for _, d := range []string{"real", "inner/child", "inner/pin", "pin"} {
@@ -78,9 +79,6 @@ func TestLockInstanceResolvesTheSamePaths(t *testing.T) {
 	}
 	state := filepath.Join(dir, "real", "state.json")
 	if err := os.WriteFile(state, []byte("{}"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(state, filepath.Join(dir, "linked-state.json")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(dir, "real"), filepath.Join(dir, "linked-dir")); err != nil {
@@ -100,8 +98,10 @@ func TestLockInstanceResolvesTheSamePaths(t *testing.T) {
 		name string
 		cfg  *config.Config
 	}{
-		{"state file through a link to it", lockConfig(filepath.Join(dir, "linked-state.json"), filepath.Join(dir, "pin-b"), true)},
 		{"state file through a linked directory", lockConfig(filepath.Join(dir, "linked-dir", "state.json"), filepath.Join(dir, "pin-c"), true)},
+		// Not filepath.Join: the kernel resolves the path to real/state.json,
+		// lexical cleaning to a directory beside dir.
+		{"state file through a link and ..", lockConfig(dir+"/alias/../../real/state.json", filepath.Join(dir, "pin-b"), true)},
 		// Not filepath.Join, which would clean the path: the kernel resolves
 		// it to inner/pin, the map loader to pin.
 		{"pin directory through a link and ..", lockConfig(filepath.Join(dir, "d", "state.json"), dir+"/alias/../pin", true)},
