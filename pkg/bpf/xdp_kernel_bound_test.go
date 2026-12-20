@@ -35,20 +35,43 @@ func buildICMPv6To(t *testing.T, dst string, typ uint8) []byte {
 	return pkt
 }
 
-// buildICMPv6BehindExt is buildICMPv6To with an 8-byte extension header of
-// type ext (Hop-by-Hop or Destination Options, carrying one PadN option)
-// between the IPv6 and the ICMPv6 headers.
-func buildICMPv6BehindExt(t *testing.T, dst string, typ, ext uint8) []byte {
+// extHdr is an IPv6 extension header of type typ and size bytes (a
+// multiple of 8), filled with one PadN option.
+type extHdr struct {
+	typ  uint8
+	size int
+}
+
+// buildICMPv6BehindExts is buildICMPv6To with the extension headers exts
+// between the IPv6 and the ICMPv6 headers, in that order.
+func buildICMPv6BehindExts(t *testing.T, dst string, typ uint8, exts ...extHdr) []byte {
 	t.Helper()
 	pkt := buildICMPv6To(t, dst, typ)
 	l4 := ethHeaderLen + ipv6HeaderLen
 	out := append([]byte{}, pkt[:l4]...)
-	out = append(out, 58, 0, 1, 4, 0, 0, 0, 0) // next header ICMPv6, PadN
+	nexthdr := &out[ethHeaderLen+6]
+	total := 0
+	for _, e := range exts {
+		*nexthdr = e.typ
+		hdr := make([]byte, e.size)
+		hdr[1] = uint8(e.size/8 - 1)
+		hdr[2], hdr[3] = 1, uint8(e.size-4) // PadN over the rest
+		out = append(out, hdr...)
+		nexthdr = &out[len(out)-e.size]
+		total += e.size
+	}
+	*nexthdr = 58 // ICMPv6
 	out = append(out, pkt[l4:]...)
-	out[ethHeaderLen+6] = ext
 	plen := binary.BigEndian.Uint16(out[ethHeaderLen+4:])
-	binary.BigEndian.PutUint16(out[ethHeaderLen+4:], plen+8)
+	binary.BigEndian.PutUint16(out[ethHeaderLen+4:], plen+uint16(total))
 	return out
+}
+
+// buildICMPv6BehindExt puts one 8-byte extension header of type ext in
+// front of the ICMPv6 header.
+func buildICMPv6BehindExt(t *testing.T, dst string, typ, ext uint8) []byte {
+	t.Helper()
+	return buildICMPv6BehindExts(t, dst, typ, extHdr{ext, 8})
 }
 
 // buildICMPv6NoPayload is buildICMPv6To with an IPv6 payload length of
@@ -105,6 +128,19 @@ func TestXDPProgHeadendLeavesLinkTrafficToKernel(t *testing.T) {
 		}, false},
 		{"NA type byte past the payload length", func(t *testing.T) []byte {
 			return buildICMPv6NoPayload(t, "2001:db8:99::1", icmp6NeighAdv)
+		}, false},
+		{"unicast NS behind 16-byte Hop-by-Hop and Destination Options", func(t *testing.T) []byte {
+			return buildICMPv6BehindExts(t, "2001:db8:99::1", icmp6NeighSol, extHdr{ip6HopByHop, 16}, extHdr{ip6DstOpts, 8})
+		}, true},
+		{"NA type byte past the payload length behind Destination Options", func(t *testing.T) []byte {
+			pkt := buildICMPv6BehindExt(t, "2001:db8:99::1", icmp6NeighAdv, ip6DstOpts)
+			binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], 8) // the options header only
+			return pkt
+		}, false},
+		{"UDP whose first byte reads as type 135", func(t *testing.T) []byte {
+			pkt := buildICMPv6To(t, "2001:db8:99::1", icmp6NeighSol)
+			pkt[ethHeaderLen+6] = 17 // UDP, source port 0x87xx
+			return pkt
 		}, false},
 	}
 	v4pkt := func(dst string) func(t *testing.T) []byte {
