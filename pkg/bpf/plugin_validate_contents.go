@@ -13,9 +13,9 @@ import (
 // acts on them, so no check of the program's instructions sees what they do.
 // The refusal is fatal under every ro_enforce setting. Refused are:
 //
-//   - contents for a shared map. For a PROG_ARRAY the loader would write them
-//     into the live map, over the built-in program in a slot; for a map that
-//     holds neither programs nor maps it would ignore them without a word
+//   - contents for a shared map: what it holds is the daemon's. For a
+//     PROG_ARRAY the loader would write them into the live map, over the
+//     built-in program in a slot
 //   - a program other than the registered one in a PROG_ARRAY of the plugin's
 //     own: only the registered program is checked and loaded
 //   - a shared map inside a map of the plugin's own (map-in-map). checkROWrites

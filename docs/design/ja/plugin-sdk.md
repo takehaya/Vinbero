@@ -130,7 +130,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 
 #### 共有マップの中身は宣言できない
 
-ELF が共有マップ (RO と RW の両方) に `.values` などで中身を宣言していると、`ro_enforce` の設定に関係なく登録を拒否します。PROG_ARRAY の中身は、program ではなく loader が差し替え後の実マップに書き込むので、登録した slot とは別の slot にある組み込みの program まで置き換わります。それ以外の共有マップの中身は、書き込まれずに無視されます。`<vinbero/maps.h>` の宣言は中身を持たないので、この header を使うプラグインには影響しません。
+ELF が共有マップ (RO と RW の両方) に `.values` などで中身を宣言していると、`ro_enforce` の設定に関係なく登録を拒否します。PROG_ARRAY の中身は、program ではなく loader が差し替え後の実マップに書き込むので、登録した slot とは別の slot にある組み込みの program まで置き換わります。それ以外の共有マップも、中身は vinbero が管理するので宣言できません。`<vinbero/maps.h>` の宣言は中身を持たないので、この header を使うプラグインには影響しません。
 
 プラグイン独自の map-in-map (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) の `.values` に共有マップを入れた ELF も、同じく拒否します。静的検査は内側のマップへの書き込みを外側のマップへの書き込みとみなすので、共有マップへの書き込みを見落とすためです。プラグイン独自のマップは入れられます。
 

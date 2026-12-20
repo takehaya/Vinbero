@@ -246,7 +246,8 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 //  5. checkROWrites          — only step that may be warn-downgraded
 //
 // Steps 1-4 always fatal. Step 5 returns ErrPluginROWrite, which a caller
-// running under ro_enforce=warn may choose to log instead of reject; the
+// running under ro_enforce=warn may choose to log instead of reject, unless
+// the error is an ErrPluginIntegrityMapWrite as well; the
 // returned ProgramSpec is non-nil in that case so the caller can proceed
 // with the same target the strict path would have produced.
 //
