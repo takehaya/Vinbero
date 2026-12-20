@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
@@ -32,7 +33,7 @@ func pluginCommand() *cli.Command {
 			{
 				Name:  "validate",
 				Usage: "Validate a plugin ELF locally (no server contact)",
-				Description: "Exit codes: 0=OK, 1=validation failure, 2=file/parse error.\n" +
+				Description: "Exit codes: 0=OK, 1=validation failure, 2=file/parse error or an unknown --type.\n" +
 					"Use in CI to catch contract violations before upload.",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "prog", Required: true, Usage: "Path to compiled BPF ELF object file"},
@@ -42,6 +43,9 @@ func pluginCommand() *cli.Command {
 				Action: func(c *cli.Context) error {
 					elfPath := c.String("prog")
 					programName := c.String("program")
+					if t := c.String("type"); t != "" && !slices.Contains(bpf.PluginRegistrableMapTypes, t) {
+						return cli.Exit(fmt.Errorf("unknown --type %q (expected one of %s)", t, pluginMapTypesCSV()), 2)
+					}
 
 					spec, err := ebpf.LoadCollectionSpec(elfPath)
 					if err != nil {

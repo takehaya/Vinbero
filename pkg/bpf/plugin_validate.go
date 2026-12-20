@@ -135,7 +135,9 @@ const ExitProximityWindow = 64
 
 // ValidatePluginProgram enforces the plugin contract:
 //
-//  1. The program must be SEC("xdp").
+//  1. The program type must be XDP. The section it comes from (no
+//     xdp.frags, xdp/devmap or xdp/cpumap) is checked by
+//     ValidatePluginForSlot (resolveProgramType), not here.
 //  2. The program either references tailcall_epilogue (leaf) or
 //     bpf_tail_calls into one of ValidTailCallMaps (handoff). Programs
 //     that do neither are rejected.
@@ -171,6 +173,10 @@ func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, ma
 			spec.Name, spec.Type,
 		)
 	}
+	allowed, err := tailCallMapsFor(mapType)
+	if err != nil {
+		return err
+	}
 
 	hasEpilogue := slices.Contains(spec.Instructions.FunctionReferences(), SymTailcallEpilogue)
 
@@ -194,10 +200,6 @@ func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, ma
 	if err != nil {
 		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
 	}
-	allowed, err := tailCallMapsFor(mapType)
-	if err != nil {
-		return err
-	}
 	foreignTailCalls, targets := checkTailCalls(flow, allowed)
 	if len(foreignTailCalls) > 0 {
 		return fmt.Errorf(
@@ -205,7 +207,7 @@ func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, ma
 				"(a plugin%s may only tail-call into: %s); "+
 				"use a static reference such as `&%s`, or return via tailcall_epilogue. "+
 				"\"(dynamic)\" means R2 is not a known map on every path to the call",
-			spec.Name, foreignTailCalls, inSlotOf(mapType), strings.Join(allowed, ", "), allowed[0],
+			spec.Name, foreignTailCalls, inSlotOf(mapType), strings.Join(allowed, ", "), ownTailCallMap(mapType, allowed),
 		)
 	}
 	if err := checkOneTailCallKind(spec, targets); err != nil {
@@ -242,6 +244,15 @@ func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, ma
 }
 
 // inSlotOf names the slot kind for an error message.
+// ownTailCallMap is the PROG_ARRAY the error suggests to a plugin of a slot of
+// mapType: the slot's own, which reads the packet the way the plugin got it.
+func ownTailCallMap(mapType string, allowed []string) string {
+	if own := mapType + "_progs"; slices.Contains(allowed, own) {
+		return own
+	}
+	return allowed[0]
+}
+
 func inSlotOf(mapType string) string {
 	if mapType == "" {
 		return ""
@@ -316,6 +327,9 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 func ValidatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, roMaps map[string]struct{}) (*ebpf.ProgramSpec, error) {
 	if spec == nil {
 		return nil, fmt.Errorf("plugin CollectionSpec is nil")
+	}
+	if _, err := tailCallMapsFor(mapType); err != nil {
+		return nil, err
 	}
 	target, ok := spec.Programs[program]
 	if !ok {

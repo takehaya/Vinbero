@@ -34,10 +34,31 @@ func TestValidatePluginForSlot_TailCallKind(t *testing.T) {
 	}
 }
 
+// A slot type that does not exist is the error, before anything else about the
+// program: here the program is missing too.
 func TestValidatePluginForSlot_UnknownSlotType(t *testing.T) {
 	_, err := ValidatePluginForSlot(dispatchTo(MapNameSidEndpointProgs), "flow", "service_return", roSet())
 	if err == nil || !strings.Contains(err.Error(), "service_return") {
 		t.Fatalf("got: %v", err)
+	}
+	_, err = ValidatePluginForSlot(dispatchTo(MapNameSidEndpointProgs), "missing", "headend", roSet())
+	if err == nil || !strings.Contains(err.Error(), `map_type "headend"`) {
+		t.Fatalf("want the slot type refused first, got: %v", err)
+	}
+}
+
+// The error for a refused tail call suggests the slot's own array.
+func TestValidatePluginForSlot_SuggestsOwnArray(t *testing.T) {
+	for slot, own := range map[string]string{
+		MapTypeEndpoint:  MapNameSidEndpointProgs,
+		MapTypeHeadendV4: MapNameHeadendV4Progs,
+		MapTypeHeadendV6: MapNameHeadendV6Progs,
+		MapTypeHeadendL2: MapNameHeadendL2Progs,
+	} {
+		_, err := ValidatePluginForSlot(dispatchTo(MapNameServiceReturnProgs), "flow", slot, roSet())
+		if err == nil || !strings.Contains(err.Error(), "such as `&"+own+"`") {
+			t.Errorf("%s: want &%s suggested, got: %v", slot, own, err)
+		}
 	}
 }
 
