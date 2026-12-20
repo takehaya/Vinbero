@@ -49,6 +49,7 @@ func headendGroupCommand() *cli.Command {
 			{
 				Name:      "get",
 				Usage:     "Show one group's members",
+				Args:      true,
 				ArgsUsage: "<group-id>",
 				Action: func(c *cli.Context) error {
 					if c.NArg() != 1 {

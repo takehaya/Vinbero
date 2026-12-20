@@ -2,6 +2,7 @@ package resolve_test
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane/resolve"
@@ -18,26 +19,28 @@ func TestLongestPrefixExposesBitsOnlyForUsablePrefixes(t *testing.T) {
 		field  resolve.Field[prefixValue, netip.Prefix]
 		state  resolve.State
 		value  int
-		reason bool
+		reason string
 	}{
 		"ipv6 prefix":    {field: resolve.Field[prefixValue, netip.Prefix]{Name: "prefix", Get: known(netip.MustParsePrefix("2001:db8::/32"))}, state: resolve.Present, value: 32},
 		"ipv4 prefix":    {field: resolve.Field[prefixValue, netip.Prefix]{Name: "prefix", Get: known(netip.MustParsePrefix("192.0.2.0/24"))}, state: resolve.Present, value: 24},
 		"host prefix":    {field: resolve.Field[prefixValue, netip.Prefix]{Name: "prefix", Get: known(netip.MustParsePrefix("2001:db8::1/128"))}, state: resolve.Present, value: 128},
-		"invalid prefix": {field: resolve.Field[prefixValue, netip.Prefix]{Name: "prefix", Get: known(netip.Prefix{})}, state: resolve.Invalid},
+		"invalid prefix": {field: resolve.Field[prefixValue, netip.Prefix]{Name: "prefix", Get: known(netip.Prefix{})}, state: resolve.Invalid, reason: "invalid prefix"},
 		"absent": {field: resolve.Field[prefixValue, netip.Prefix]{Name: "prefix", Get: func(prefixValue) resolve.Value[netip.Prefix] {
 			return resolve.Absent[netip.Prefix]("no prefix")
-		}}, state: resolve.Invalid, reason: true},
+		}}, state: resolve.Invalid, reason: "no prefix"},
 		"bad": {field: resolve.Field[prefixValue, netip.Prefix]{Name: "prefix", Get: func(prefixValue) resolve.Value[netip.Prefix] {
 			return resolve.Bad[netip.Prefix]("unreadable")
-		}}, state: resolve.Invalid, reason: true},
-		"nil accessor": {field: resolve.Field[prefixValue, netip.Prefix]{Name: "prefix"}, state: resolve.Invalid, reason: true},
-		"empty name":   {field: resolve.Field[prefixValue, netip.Prefix]{Get: known(netip.MustParsePrefix("2001:db8::/32"))}, state: resolve.Invalid, reason: true},
+		}}, state: resolve.Invalid, reason: "unreadable"},
+		"nil accessor": {field: resolve.Field[prefixValue, netip.Prefix]{Name: "prefix"}, state: resolve.Invalid, reason: "invalid field accessor"},
+		"empty name":   {field: resolve.Field[prefixValue, netip.Prefix]{Get: known(netip.MustParsePrefix("2001:db8::/32"))}, state: resolve.Invalid, reason: "invalid field accessor"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rank := resolve.LongestPrefix(resolve.Right(tc.field))
 			got := rank.Get(prefixValue{})
-			if got.State != tc.state || got.Value != tc.value || (got.Reason != "") != tc.reason {
-				t.Fatalf("got %+v, want state=%d value=%d reason=%t", got, tc.state, tc.value, tc.reason)
+			// The engine copies the reason into the issue it reports, so an
+			// unusable prefix has to say why, in the accessor's words if any.
+			if got.State != tc.state || got.Value != tc.value || !strings.Contains(got.Reason, tc.reason) || (got.Reason == "") != (tc.reason == "") {
+				t.Fatalf("got %+v, want state=%d value=%d reason containing %q", got, tc.state, tc.value, tc.reason)
 			}
 		})
 	}
