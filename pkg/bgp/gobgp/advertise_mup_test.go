@@ -266,3 +266,11 @@ func TestEncodeMUPDSD_NoStructureSubSubTLV(t *testing.T) {
 		}
 	}
 }
+
+// A MUP route takes the service SIDs the other SRv6 routes take.
+func TestMUPPrefixSIDRefusesUnusableSID(t *testing.T) {
+	for _, sid := range []string{"10.1.1.1", "::ffff:10.1.1.1", "::", "::1", "fe80::1", "ff02::1"} {
+		_, err := mupPrefixSID(sid, gobgppkt.END_DT4, bgp.SIDStructure{})
+		checkValidateError(t, "mupPrefixSID "+sid, err, "not a usable IPv6 address")
+	}
+}

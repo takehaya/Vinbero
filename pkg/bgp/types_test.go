@@ -438,6 +438,17 @@ func TestRouteEventUnknownAttr(t *testing.T) {
 	}
 }
 
+func TestValidateSRv6SID(t *testing.T) {
+	if got, err := bgp.ValidateSRv6SID("fd00:1:0:0::"); err != nil || got != netip.MustParseAddr("fd00:1::") {
+		t.Errorf("ValidateSRv6SID of an IPv6 SID = (%v, %v), want (fd00:1::, nil)", got, err)
+	}
+	for _, in := range []string{"", "not-a-sid", "10.1.1.1", "::ffff:10.1.1.1", "::", "::%eth0", "::1", "fe80::1", "ff02::1", "fd00::1%eth0"} {
+		if got, err := bgp.ValidateSRv6SID(in); err == nil || got.IsValid() {
+			t.Errorf("ValidateSRv6SID(%q) = (%v, %v), want an error", in, got, err)
+		}
+	}
+}
+
 // Callers prefix the source of the value ("next_hop ...", "bgp.global.next_hop
 // ..."), so the messages must read after that prefix and must not name the
 // field themselves.

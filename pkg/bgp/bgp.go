@@ -54,6 +54,24 @@ func ValidateIPv6NextHop(nextHop string) (netip.Addr, error) {
 	return a, nil
 }
 
+// ValidateSRv6SID validates the SRv6 service SID of an advertised route and
+// returns the parsed address. The SID field of the Prefix-SID attribute is 16
+// bytes with nothing that gives its length, so an IPv4 address there moves the
+// fields after it and a peer reads another SID. The other addresses refused
+// here are ones a peer cannot send to: IPv4-mapped, ::, loopback, link-local
+// and multicast. The wire carries no zone, so an address that names one is
+// refused too.
+func ValidateSRv6SID(sid string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(sid)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("parse SRv6 SID %q: %w", sid, err)
+	}
+	if !a.Is6() || a.Is4In6() || a.Zone() != "" || !a.IsGlobalUnicast() {
+		return netip.Addr{}, fmt.Errorf("SRv6 SID %q is not a usable IPv6 address", sid)
+	}
+	return a, nil
+}
+
 // Session lifecycle errors. Exposed as sentinels so callers can branch
 // with errors.Is rather than string-matching.
 var (

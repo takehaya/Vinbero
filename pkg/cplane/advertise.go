@@ -535,9 +535,9 @@ func normalizeAdvertisedVPN(r *AdvertisedRoute) error {
 			r.Family, r.Prefix, len(r.RouteTargets), maxRouteTargets)
 	}
 	if r.SRv6SID != "" {
-		sid, err := netip.ParseAddr(r.SRv6SID)
-		if err != nil || !sid.Is6() {
-			return fmt.Errorf("advertise: %s %s SRv6 SID %q is not an IPv6 address", r.Family, r.Prefix, r.SRv6SID)
+		sid, err := bgp.ValidateSRv6SID(r.SRv6SID)
+		if err != nil {
+			return fmt.Errorf("advertise: %s %s: %w", r.Family, r.Prefix, err)
 		}
 		r.SRv6SID = sid.String()
 	}
@@ -657,9 +657,9 @@ func normalizeAdvertisedOpaque(r AdvertisedRoute, spec bgp.OpaqueFamilySpec) (Ad
 
 func normalizeAdvertisedOpaqueSID(r *AdvertisedRoute) error {
 	if r.SRv6SID != "" {
-		sid, err := netip.ParseAddr(r.SRv6SID)
-		if err != nil || !sid.Is6() {
-			return fmt.Errorf("advertise: %s SRv6 SID %q is not an IPv6 address", r.Family, r.SRv6SID)
+		sid, err := bgp.ValidateSRv6SID(r.SRv6SID)
+		if err != nil {
+			return fmt.Errorf("advertise: %s: %w", r.Family, err)
 		}
 		r.SRv6SID = sid.String()
 	}

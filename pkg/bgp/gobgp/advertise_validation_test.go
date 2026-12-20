@@ -71,6 +71,9 @@ func TestValidateVPNRoute(t *testing.T) {
 			r.PrefixSIDSubSubTLVs = []bgp.PrefixSIDSubSubTLV{{Type: 5, Value: []byte{1}}}
 		}, "require an SRv6 SID"},
 		{"unparsable SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "not-a-sid" }, "parse SRv6 SID"},
+		{"IPv4 SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "10.1.1.1" }, "not a usable IPv6 address"},
+		{"IPv4-mapped SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "::ffff:10.1.1.1" }, "not a usable IPv6 address"},
+		{"unspecified SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "::" }, "not a usable IPv6 address"},
 		{"transposed SID structure", func(r *bgp.VPNRoute) {
 			r.SIDStructure = bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, TranspositionLen: 16, TranspositionOffset: 64}
 		}, "transposition"},

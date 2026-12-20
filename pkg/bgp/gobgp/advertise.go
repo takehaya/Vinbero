@@ -358,9 +358,9 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 		return nil, fmt.Errorf("Prefix-SID Sub-Sub-TLVs require an SRv6 SID")
 	}
 	if r.SRv6SID != "" {
-		sid, err := netip.ParseAddr(r.SRv6SID)
+		sid, err := bgp.ValidateSRv6SID(r.SRv6SID)
 		if err != nil {
-			return nil, fmt.Errorf("parse SRv6 SID %q: %w", r.SRv6SID, err)
+			return nil, err
 		}
 		var subSubs []gobgppkt.PrefixSIDTLVInterface
 		if st := r.SIDStructure; !st.IsZero() {
