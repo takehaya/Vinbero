@@ -74,6 +74,32 @@ func (b *VrfBindingConfig) ValidateWithOpaque(opaqueNames []string) error {
 	return nil
 }
 
+// validateVrfBindings checks each binding and that every one names a VRF of
+// its own. The runtime keeps one binding per VRF and a second Bind replaces
+// the first, so two entries for one VRF (one for vpnv4 and one for evpn, say)
+// would keep only the last one's route targets; an entry without a name is
+// refused at boot by vrfbgp.Manager.Bind, and only when BGP is enabled.
+func validateVrfBindings(bindings []VrfBindingConfig, opaqueNames []string) error {
+	seen := make(map[string]int, len(bindings))
+	for i := range bindings {
+		b := &bindings[i]
+		if b.VRFName == "" {
+			return fmt.Errorf("bgp.vrf_bindings[%d]: vrf_name is required", i)
+		}
+		if first, dup := seen[b.VRFName]; dup {
+			return fmt.Errorf("bgp.vrf_bindings[%d]: vrf %q is already bound by bgp.vrf_bindings[%d]; declare every family of a VRF in one binding", i, b.VRFName, first)
+		}
+		seen[b.VRFName] = i
+		if err := b.decodeEndpointBehavior(); err != nil {
+			return err
+		}
+		if err := b.ValidateWithOpaque(opaqueNames); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Config is the top-level configuration
 type Config struct {
 	InternalConfig InternalConfig `yaml:"internal,omitempty"`
@@ -675,13 +701,8 @@ func Load(s string) (*Config, error) {
 			opaqueNames = append(opaqueNames, f.Name)
 		}
 	}
-	for i := range cfg.BGP.VrfBindings {
-		if err := cfg.BGP.VrfBindings[i].decodeEndpointBehavior(); err != nil {
-			return nil, err
-		}
-		if err := cfg.BGP.VrfBindings[i].ValidateWithOpaque(opaqueNames); err != nil {
-			return nil, err
-		}
+	if err := validateVrfBindings(cfg.BGP.VrfBindings, opaqueNames); err != nil {
+		return nil, err
 	}
 	if err := cfg.Setting.L2.Validate(cfg.InternalConfig.BpfOptions.DeviceMode); err != nil {
 		return nil, err

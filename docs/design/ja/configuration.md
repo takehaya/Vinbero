@@ -272,6 +272,10 @@ WASM の plugin が使っている memory は `vinbero plugin cplane stats` の 
 
 既定の 64 MiB はこの controller の 8,192 session 分の memory に当たります。それだけの session を持つには、input policy の `max_paths` (既定 4096) を session の数に ISD などの経路を足した数以上に、`quotas.max_headend_entries` (既定 4096) を下りの entry と上りの entry の合計以上に上げます (共有される MUP の gate は数えません)。16,384 session では replay の終わりの評価が `call_timeout_ms` の既定 (2 秒) を超えることがあるので、memory と合わせて call timeout も見直します。controller や build の toolchain で値は変わるので、実際の値は harness の `MemoryStats` と `MEM_PAGES` で確かめ、余裕を足して決めます。
 
+### `bgp.vrf_bindings[]`
+
+VRF と route target の binding を、BGP session が経路を受け取り始める前に作ります。1 つの VRF の binding は 1 つです。vpnv4 と evpn のように複数の family を使う VRF は、1 つの entry の `families` にまとめて書きます。`vrf_name` が空の entry と、同じ `vrf_name` の entry が 2 つある設定は、BGP を有効にしていなくても読み込みで止まります。同じ VRF の 2 つ目の entry は 1 つ目を置き換えてしまい、1 つ目の route target が警告なしに失われるからです。
+
 ### `vrfs.*`
 
 VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md) を参照)。runtime の変更は `vbctl vrf` / `VrfService` で行い、この section は加算的です。entry を消しても作成済みの kernel device は消えません (削除は明示的な `vbctl vrf delete`)。
