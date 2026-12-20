@@ -434,6 +434,9 @@ func TestVPNGroup_PrefixRefusedIsReplayedWhenRoomFrees(t *testing.T) {
 	if _, ok := fh.v4created["11.0.0.0/24"]; ok {
 		t.Fatal("a prefix beyond the bound was written")
 	}
+	if len(asked) != 0 {
+		t.Fatalf("asked for %v before any room freed, want nothing", asked)
+	}
 
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
 	if len(asked) != 1 || !slices.Equal(asked[0], []bgp.Family{bgp.FamilyVPNv4}) {
@@ -1103,6 +1106,12 @@ func TestVPNGroup_MemberLeavingWhileTheTriggerFailsKeepsNoRecord(t *testing.T) {
 		t.Fatalf("members = %v, want the last path among them", sids)
 	}
 	a.Apply(vpnEvent(prefix, "65000:900", "fd00:1:1:200::", "fd00::900", false)) // pushes it out
+	if sids := groupSIDs(t, fh, groupID); slices.Contains(sids, "fd00:1:1:f00::") {
+		t.Fatalf("members = %v, want the group written without the path pushed out", sids)
+	}
+	if len(a.vpnGroups.stuck) != 0 || len(a.vpnGroups.placed) != maxPathsPerDest {
+		t.Fatalf("%d stuck and %d placed records after the eviction, want 0 and %d", len(a.vpnGroups.stuck), len(a.vpnGroups.placed), maxPathsPerDest)
+	}
 	a.Apply(vpnEvent(prefix, "65000:900", "fd00:1:1:200::", "fd00::900", true))
 	if sids := groupSIDs(t, fh, groupID); len(sids) != 1 {
 		t.Fatalf("members = %v, want the group written without the paths that left", sids)
