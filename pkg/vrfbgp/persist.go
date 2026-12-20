@@ -108,7 +108,6 @@ func (m *Manager) Restore(bindings []Binding) error {
 // restorable checks one saved binding and returns it as Bind would have
 // stored it.
 func restorable(b Binding) (Binding, error) {
-	b = b.canonical()
 	if _, err := ParseEndpointBehavior(uint32(b.EndpointBehavior)); err != nil {
 		return Binding{}, err
 	}
@@ -122,6 +121,9 @@ func restorable(b Binding) (Binding, error) {
 			}
 		}
 	}
+	// After the directions are checked: merging two spellings of one route
+	// target would hide an invalid one.
+	b = b.canonical()
 	n := b.Normalize()
 	if b.Families == nil {
 		// Families derived from the legacy lists, as for any Bind of them.
