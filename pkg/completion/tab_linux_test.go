@@ -222,6 +222,7 @@ func TestRealTabRunsNoSubstitution(t *testing.T) {
 			`"$a[x]" de`, "$a[x] de", "${a[x]} de", "<(touch side-effect) de",
 			"-- " + sub + "/", `-- "` + sub + `/`, "-- ${y:-" + sub + "}/", "-- $a[x]/", "-- ${a[x]}/", "-- $[x]/", "-- ${x@P}/", "-- `touch side-effect`/",
 			">$[x]/", "-- #$[x]/", "-- '$[x]/", "-- $'" + sub + "/", "-- '${a[x]}/", "-- '${x@P}/", "-- '${y-" + sub + "}/", "-- 'a${y/b/" + sub + "}/", "-- '${y#" + sub + "}/", "-- '${a[" + sub + "]/", `-- "it's ` + sub + "/", "-- 'a'" + sub + "/", `-- $'a\'b'` + sub + "/", `-- "a"'b'"` + sub + "/",
+			"-- '$[x]'/", "-- '${a[x]}'/", "-- '${y-" + sub + "}'/", `-- \$[x]/`, `-- \${a[x]}/`, `-- "\${a[x]}"/`, "-- $'${a[x]}/", "-- $'\\'${a[x]}/",
 		} {
 			if words[0] == '>' && sh.binary() == "zsh" {
 				continue // zsh completes a redirection without the script
@@ -237,14 +238,16 @@ func TestRealTabRunsNoSubstitution(t *testing.T) {
 func TestRealTabCompletesFileNames(t *testing.T) {
 	const setup = "mkdir dir '${a-b}'; touch dir/unique-name '${a-b}/unique-name'; bindkey '^I' complete-word 2>/dev/null"
 	for _, sh := range interactiveShells() {
-		for _, dir := range []string{"dir", "~/dir", "$HOME/dir", "${HOME}/dir", "'${a-b}"} {
+		for _, dir := range []string{"dir", "~/dir", "$HOME/dir", "${HOME}/dir", "'${a-b}", "'${a-b}'", `\${a-b}`, `"\${a-b}"`} {
 			t.Run(sh.name+"/"+dir, func(t *testing.T) {
 				line := testProg + " sid delete -- " + dir + "/uniq"
 				want := line + "ue-name"
-				if strings.HasPrefix(dir, "'") {
+				if strings.Count(dir, "'") == 1 {
 					want += "'"
 				}
-				if got := typeTab(t, sh, setup, line+"\t"); got != want {
+				// The shells quote the name in their own ways.
+				unquote := strings.NewReplacer(`\`, "", `'`, "", `"`, "").Replace
+				if got := typeTab(t, sh, setup, line+"\t"); unquote(got) != unquote(want) {
 					t.Errorf("TAB in %q left %q, want %q", line, got, want)
 				}
 			})
