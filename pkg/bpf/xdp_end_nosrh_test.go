@@ -213,15 +213,21 @@ func TestXDPProgEndReplacePSPExposesRoutingHeader(t *testing.T) {
 // dropped: the missing segments would be read from the payload.
 func TestXDPProgEndRefusesSegmentsPastSRH(t *testing.T) {
 	src, sid, inPayload := net.ParseIP("fd00:1:1::1"), net.ParseIP("fc00:e::1"), net.ParseIP("fd00:1:200::9")
+	one, two := []net.IP{inPayload}, []net.IP{inPayload, sid}
 	for _, c := range []struct {
 		name   string
+		segs   []net.IP
 		hdrlen uint8
 		want   uint32
-	}{{"list inside the SRH", 2, XDP_PASS}, {"list past the SRH", 0, XDP_DROP}} {
+	}{
+		{"list inside the SRH", one, 2, XDP_PASS},
+		{"next segment past the SRH", one, 0, XDP_DROP},
+		{"next segment inside, the last one past the SRH", two, 2, XDP_DROP},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newXDPTestHelper(t)
 			h.createSidFunction(sid.String()+"/128", actionEnd)
-			pkt, err := buildSRv6Packet(src, sid, []net.IP{inPayload}, 1)
+			pkt, err := buildSRv6Packet(src, sid, c.segs, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
