@@ -230,10 +230,12 @@ type MapOperations struct {
 
 	// headendLifecycle serializes the steps that span a headend_v4 or
 	// headend_v6 entry and its owner record (the owner check, the entry
-	// write or delete, the record write or delete), and the exact read and
-	// the listing, which take two lookups per entry and walk the map: a
-	// writer waits for that walk. The operator RPCs and the BGP and plugin
-	// reconcilers share no lock above this layer.
+	// write or delete, the record write or delete), and the exact read of
+	// an entry, which takes a few lookups. The listing and the prune walk
+	// the map without it and take it per entry, so a writer waits for one
+	// entry, not a walk; only the flushes and the VRF purge hold it for a
+	// whole map. The operator RPCs and the BGP and plugin reconcilers
+	// share no lock above this layer.
 	headendLifecycle sync.Mutex
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
@@ -2069,9 +2071,7 @@ func (m *MapOperations) ListHeadendV4() (map[string]*HeadendEntry, error) {
 
 // ListHeadendV4IDs returns the headend v4 entries of every VRF.
 func (m *MapOperations) ListHeadendV4IDs() (map[HeadendID]*HeadendEntry, error) {
-	m.headendLifecycle.Lock()
-	defer m.headendLifecycle.Unlock()
-	return listHeadend[HeadendV4Key](m.objs.HeadendV4Map, "v4")
+	return listHeadend[HeadendV4Key](&m.headendLifecycle, m.objs.HeadendV4Map, "v4")
 }
 
 // ===== MUP Uplink V4 Map Operations (BGP MUP T2ST / F-TEID) =====
@@ -2343,9 +2343,7 @@ func (m *MapOperations) ListHeadendV6() (map[string]*HeadendEntry, error) {
 
 // ListHeadendV6IDs returns the headend v6 entries of every VRF.
 func (m *MapOperations) ListHeadendV6IDs() (map[HeadendID]*HeadendEntry, error) {
-	m.headendLifecycle.Lock()
-	defer m.headendLifecycle.Unlock()
-	return listHeadend[HeadendV6Key](m.objs.HeadendV6Map, "v6")
+	return listHeadend[HeadendV6Key](&m.headendLifecycle, m.objs.HeadendV6Map, "v6")
 }
 
 // ===== SR Policy Map Operations =====

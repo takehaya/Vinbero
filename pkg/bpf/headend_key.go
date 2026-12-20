@@ -188,25 +188,45 @@ func deleteHeadendExact[K comparable](main *ebpf.Map, owners *entryOwnerMap, key
 
 // lookupHeadendExact reads the entry stored under key itself. A lookup in
 // the LPM trie answers with the longest prefix that covers the key, which
-// may be a broader one, so a hit is checked against the stored keys. A key
+// may be a broader one, so a hit is checked with headendKeyPresent. A key
 // without an entry of its own is ebpf.ErrKeyNotExist. The caller holds
-// headendLifecycle: the two reads must see the same entries.
+// headendLifecycle: the reads must see the same entries.
 func lookupHeadendExact[K comparable](main *ebpf.Map, key *K, family string) (*HeadendEntry, error) {
 	var entry HeadendEntry
 	if err := main.Lookup(key, &entry); err != nil {
 		return nil, fmt.Errorf("failed to lookup headend %s entry: %w", family, err)
 	}
-	found := false
-	if err := eachKey(main, func(k *K) bool {
-		found = *k == *key
-		return !found
-	}); err != nil {
+	present, err := headendKeyPresent(main, key)
+	if err != nil {
 		return nil, fmt.Errorf("failed to read headend %s keys: %w", family, err)
 	}
-	if !found {
+	if !present {
 		return nil, fmt.Errorf("no headend %s entry for exactly this prefix: %w", family, ebpf.ErrKeyNotExist)
 	}
 	return &entry, nil
+}
+
+// headendKeyPresent reports whether key itself is stored in the LPM trie
+// main, in a few lookups whatever the size of the trie. Unlike a lookup,
+// NextKey matches the key exactly: from a stored key it returns the key
+// after it in the trie's order, or ErrKeyNotExist after the last one, and
+// from any other key it returns the first key, which follows no key.
+func headendKeyPresent[K comparable](main *ebpf.Map, key *K) (bool, error) {
+	var next, first K
+	nextErr := main.NextKey(key, &next)
+	if nextErr != nil && !errors.Is(nextErr, ebpf.ErrKeyNotExist) {
+		return false, nextErr
+	}
+	if err := main.NextKey(nil, &first); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil // an empty trie
+		}
+		return false, err
+	}
+	if nextErr != nil {
+		return true, nil // the last key
+	}
+	return next != first, nil
 }
 
 // GetHeadendV4Exact returns the entry of exactly triggerPrefix in VRF
@@ -387,26 +407,41 @@ func (m *MapOperations) PruneUnlistedHeadendV6(owner OwnerTag) (int, error) {
 }
 
 // listHeadend reads one headend map, every VRF. A malformed key is skipped;
-// the flushes report it. The caller holds headendLifecycle: the iterator
-// reads a key and then looks it up, and a withdrawal in between would put
-// the covering entry under that key.
-func listHeadend[K any, PK headendKey[K]](main *ebpf.Map, family string) (map[HeadendID]*HeadendEntry, error) {
-	result := make(map[HeadendID]*HeadendEntry)
+// the flushes report it. The keys are collected without lifecycle, so a
+// listing does not hold up the writers of other producers for its walk.
+// Each entry is then read under lifecycle with lookupHeadendExact, so a
+// key withdrawn meanwhile is left out rather than listed with the entry
+// of a broader prefix that covers it.
+func listHeadend[K comparable, PK headendKey[K]](lifecycle *sync.Mutex, main *ebpf.Map, family string) (map[HeadendID]*HeadendEntry, error) {
 	var (
-		key   K
-		entry HeadendEntry
+		keys    []K
+		key     K
+		ignored HeadendEntry
 	)
+	// The iterator bounds its restarts when a key is deleted under it.
 	iter := main.Iterate()
-	for iter.Next(&key, &entry) {
-		prefix, ok := PK(&key).prefix()
-		if !ok {
-			continue
+	for iter.Next(&key, &ignored) {
+		if _, ok := PK(&key).prefix(); ok {
+			keys = append(keys, key)
 		}
-		entryCopy := entry
-		result[HeadendID{VRF: PK(&key).vrf(), Prefix: prefix}] = &entryCopy
 	}
 	if err := iter.Err(); err != nil {
 		return nil, fmt.Errorf("failed to iterate headend %s map: %w", family, err)
+	}
+	result := make(map[HeadendID]*HeadendEntry, len(keys))
+	for i := range keys {
+		key := &keys[i]
+		lifecycle.Lock()
+		entry, err := lookupHeadendExact(main, key, family)
+		lifecycle.Unlock()
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		prefix, _ := PK(key).prefix()
+		result[HeadendID{VRF: PK(key).vrf(), Prefix: prefix}] = entry
 	}
 	return result, nil
 }

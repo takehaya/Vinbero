@@ -2,11 +2,13 @@ package bpf
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/takehaya/vinbero/pkg/config"
 )
 
 // foreignOwner is a producer other than the operator RPCs.
@@ -192,5 +194,151 @@ func TestHeadendPruneUnlistedScansWithoutTheLock(t *testing.T) {
 			t.Log(err)
 		}
 		t.Fatal("the prune waited for headendLifecycle with nothing to remove")
+	}
+}
+
+// headendKeyPresent matches a key exactly, as a walk of the keys would:
+// the first and the last key of the trie, a key between them, a key that
+// only a broader one covers, and a key of an empty trie.
+func TestHeadendKeyPresent(t *testing.T) {
+	m := headendTestOps(t)
+	present := func(prefix string) bool {
+		t.Helper()
+		key, err := BuildHeadendV4Key(0, prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, err := headendKeyPresent(m.objs.HeadendV4Map, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if present("10.0.0.0/8") {
+		t.Error("a key of an empty trie is present")
+	}
+	stored := []string{"10.0.0.0/8", "10.1.0.0/16", "10.1.2.0/24", "192.168.0.0/24", "0.0.0.0/0"}
+	for _, p := range stored {
+		if err := m.CreateHeadendV4(p, &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range stored {
+		if !present(p) {
+			t.Errorf("%s is stored but not present", p)
+		}
+	}
+	for _, p := range []string{"10.2.0.0/16", "10.1.3.0/24", "11.0.0.0/8", "192.168.0.0/25", "192.168.0.0/23"} {
+		if present(p) {
+			t.Errorf("%s is not stored but present", p)
+		}
+	}
+}
+
+// headendV4TestOps is headendTestOps with room for n headend v4 entries
+// of foreignOwner, which it stores: n /24 prefixes.
+func headendV4TestOps(t *testing.T, n int) *MapOperations {
+	t.Helper()
+	cfg := &config.Config{}
+	cfg.Setting.Entries.Headendv4.Capacity = n + 1024
+	objs, err := ReadCollection(nil, cfg)
+	if err != nil {
+		if canRunBPF() {
+			t.Fatalf("load the BPF collection: %v", err)
+		}
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	m := NewMapOperations(objs)
+	for i := range n {
+		p := fmt.Sprintf("10.%d.%d.0/24", i/256, i%256)
+		if err := m.CreateHeadendV4(p, &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return m
+}
+
+// The exact read checks its key in a few lookups. It used to walk the keys
+// from the first one, so a Delete of many prefixes another producer owns,
+// each of which takes an exact read, grew with the square of the map.
+func TestHeadendExactReadDoesNotWalkTheMap(t *testing.T) {
+	const n = 4000
+	m := headendV4TestOps(t, n)
+	var entry HeadendEntry
+	timeOf := func(read func(prefix string) error) time.Duration {
+		start := time.Now()
+		for i := 0; i < n; i += 10 {
+			if err := read(fmt.Sprintf("10.%d.%d.0/24", i/256, i%256)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return time.Since(start)
+	}
+	lookups := timeOf(func(p string) error {
+		key, err := BuildHeadendV4Key(0, p)
+		if err != nil {
+			return err
+		}
+		return m.objs.HeadendV4Map.Lookup(key, &entry)
+	})
+	exact := timeOf(func(p string) error {
+		_, err := m.GetHeadendV4Exact(0, p)
+		return err
+	})
+	t.Logf("%d exact reads %v, plain lookups %v", n/10, exact, lookups)
+	if exact > 20*lookups {
+		t.Errorf("%d exact reads in a map of %d took %v, %d plain lookups %v", n/10, n, exact, n/10, lookups)
+	}
+}
+
+// A listing walks the map without headendLifecycle and takes it per entry,
+// so a writer of another producer waits for one entry, not for the walk.
+func TestHeadendListingLetsWritersIn(t *testing.T) {
+	const n = 4000
+	m := headendV4TestOps(t, n)
+	var (
+		stop    atomic.Bool
+		maxWait atomic.Int64
+		writes  atomic.Int64
+	)
+	done := make(chan error, 1)
+	go func() {
+		for !stop.Load() {
+			start := time.Now()
+			err := m.CreateHeadendV6("2001:db8::/32", &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner)
+			if err == nil {
+				err = m.DeleteHeadendV6("2001:db8::/32", foreignOwner)
+			}
+			if err != nil {
+				done <- err
+				return
+			}
+			if d := int64(time.Since(start)); d > maxWait.Load() {
+				maxWait.Store(d)
+			}
+			writes.Add(1)
+		}
+		done <- nil
+	}()
+	for writes.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	start := time.Now()
+	all, err := m.ListHeadendV4()
+	took := time.Since(start)
+	stop.Store(true)
+	if werr := <-done; werr != nil {
+		t.Fatal(werr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != n {
+		t.Fatalf("listed %d entries, want %d", len(all), n)
+	}
+	t.Logf("listing %v, longest write %v, %d writes", took, time.Duration(maxWait.Load()), writes.Load())
+	if wait := time.Duration(maxWait.Load()); wait > took/2 {
+		t.Errorf("a write waited %v during a listing that took %v", wait, took)
 	}
 }
