@@ -39,6 +39,11 @@ const (
 	// maxPluginKconfigVars bounds the variables in .kconfig. The parser walks
 	// them for each instruction that refers to one.
 	maxPluginKconfigVars = 1024
+	// maxPluginKconfigName bounds the name of each variable in .kconfig, as
+	// the kernel bounds a symbol name (KSYM_NAME_LEN). For each instruction
+	// that loads an undefined global symbol, the parser compares its name
+	// with the name of every variable there.
+	maxPluginKconfigName = 512
 	// maxPluginCopiedSize bounds, in bytes of memory, what the parser copies
 	// once per reference: a name for each section, symbol, type or .BTF.ext
 	// header that points to it, the called functions for each program, the types of a variable
@@ -773,6 +778,9 @@ func checkPluginKconfig(types *btf.Spec) error {
 		return fmt.Errorf(".kconfig has %d variables, the limit is %d", len(kconfig.Vars), maxPluginKconfigVars)
 	}
 	for _, v := range kconfig.Vars {
+		if name := v.Type.TypeName(); len(name) > maxPluginKconfigName {
+			return fmt.Errorf(".kconfig variable %.32s... has a name of %d bytes, the limit is %d", name, len(name), maxPluginKconfigName)
+		}
 		size, err := btf.Sizeof(v.Type.(*btf.Var).Type)
 		if err != nil {
 			return fmt.Errorf("size of a .kconfig variable: %w", err)
