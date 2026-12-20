@@ -297,3 +297,29 @@ func TestConcurrentRetriesEndTheDeadCleanupOnce(t *testing.T) {
 	}
 	wantStopped(t, m, p.name, "injected failure")
 }
+
+// A cleanup whose caller read the plugin as running can run after the
+// death. It then ends the removal the death owes, like any retry of it, so
+// the worker's timer does not remove again.
+func TestCleanupDecidedBeforeTheDeathEndsTheRemoval(t *testing.T) {
+	for name, cleanup := range map[string]func(*PluginOps){
+		"input cleanup":     func(p *PluginOps) { _ = p.cleanupInput() },
+		"the sweeper's one": func(p *PluginOps) { p.retryInputCleanup() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, _, ops, sids, p := deadSetup(t, BackendNative)
+			ops.failDelete("10.1.0.0/24")
+			kill(t, m, p)
+			p.input.sweeper.close()
+			clearDeleteFailure(ops)
+			cleanup(p.ops)
+			if got := p.ops.generation(); got != genDeadRemoved {
+				t.Fatalf("after the cleanup: state %d, want removed", got)
+			}
+			wantStopped(t, m, p.name, "injected failure")
+			if ops.countV4() != 0 || sids.count() != 0 {
+				t.Fatalf("left after the cleanup: entries %v, %d local SIDs", sortedV4(ops), sids.count())
+			}
+		})
+	}
+}

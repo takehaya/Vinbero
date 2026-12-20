@@ -170,9 +170,14 @@ func (p *PluginOps) failInputAs(reason string, strict bool) error {
 	return p.cleanupInput()
 }
 
+// cleanupInput runs the owed input cleanup. A plugin that died since the
+// caller saw it running owes the removal of everything instead.
 func (p *PluginOps) cleanupInput() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	if p.generation() == genDeadRemoving {
+		return p.cleanupDeadLocked()
+	}
 	return p.cleanupInputLocked()
 }
 
@@ -180,14 +185,14 @@ func (p *PluginOps) cleanupInput() error {
 // succeeded on another goroutine since is not run again, as its replay may
 // be applying by now.
 func (p *PluginOps) retryInputCleanup() {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
 	if p.generation() == genDeadRemoving {
 		// The dead plugin's cleanup, which ends the dead generation once
 		// it succeeded.
-		_ = p.cleanupDead()
+		_ = p.cleanupDeadLocked()
 		return
 	}
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
 	cleanupToken := p.groups.sources.cleanupToken()
 	p.mu.Lock()
 	owed := p.inputCleanupPending

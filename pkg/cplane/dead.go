@@ -19,12 +19,18 @@ import "go.uber.org/zap"
 
 // cleanupDead removes what a dead plugin's owner holds, if that is still
 // owed. A failure is logged once and shown as cleanup pending until a
-// retry succeeds. The worker and the sweeper both retry, so applyMu is
-// held until the success is recorded: a second removal in between could
-// fail and leave cleanup pending on a plugin whose removal is over.
+// retry succeeds.
 func (p *PluginOps) cleanupDead() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	return p.cleanupDeadLocked()
+}
+
+// cleanupDeadLocked is cleanupDead for a caller that holds applyMu. The
+// worker and the sweeper both retry, so the state is read and the success
+// recorded under one hold of it: a second removal after one that succeeded
+// could fail and leave cleanup pending on a plugin whose removal is over.
+func (p *PluginOps) cleanupDeadLocked() error {
 	if p.generation() != genDeadRemoving {
 		return nil
 	}
