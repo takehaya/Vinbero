@@ -1284,8 +1284,7 @@ func (m *Manager) ReserveClaims() error {
 }
 
 // ReserveStoredClaims is ReserveClaims for a daemon that has not built its
-// manager yet, which is the ordering that matters: the reservation has to
-// happen before the demux starts, and the manager is built after it.
+// manager yet. The reservation has to happen before the demux starts.
 func ReserveStoredClaims(store *Store, claims BehaviorClaims, logger *zap.Logger) error {
 	if store == nil || claims == nil {
 		return nil
@@ -1507,7 +1506,6 @@ func (m *Manager) Forget(name string) error {
 	if err := m.store.Remove(name); err != nil {
 		return fmt.Errorf("cplane: remove plugin %q from the store: %w", name, err)
 	}
-	m.setFlushPending(name, false)
 	m.releaseReservations(name)
 	// Belt and suspenders: a plugin recorded as unrestored should not also be
 	// in the running registry (the guard above refuses that), and failPrune
@@ -1685,11 +1683,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	delete(m.plugins, name)
 	m.mu.Unlock()
 	if !ok {
-		if err := m.unregisterUnrestored(name); err != nil {
-			return err
-		}
-		m.dropRefusal(name)
-		return nil
+		return m.unregisterUnrestored(name)
 	}
 
 	// Order matters. Delivery stops first so nothing new is declared, then
@@ -1732,15 +1726,14 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: remove plugin %q from store: %w", name, err)
 	}
-	m.dropRefusal(name)
-
 	m.releaseReservations(name)
 	m.logger.Info("control-plane plugin unregistered", zap.String("plugin", name))
 	return nil
 }
 
 // releaseReservations gives up what is held for a plugin that is gone: its
-// delegation, its behavior claims, and the record of a failed restore, which
+// delegation, its behavior claims, what is remembered of its refused outputs
+// and of a flush it still owed, and the record of a failed restore, which
 // reserves its grants and input policy. A running plugin still has that record
 // when the registration that started it could not be saved. Every way a plugin leaves ends
 // here, once the store has dropped it, so a restart reserves nothing either.
@@ -1758,6 +1751,8 @@ func (m *Manager) releaseReservations(name string) {
 		// delegation; they may deliver those paths with built-in semantics.
 		m.claims.Release(name)
 	}
+	m.dropRefusal(name)
+	m.setFlushPending(name, false)
 	m.clearUnrestored(name)
 }
 

@@ -1,6 +1,7 @@
 package demux
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -91,5 +92,66 @@ func TestRefreshBuiltinClaimsLeavesOtherPathsAlone(t *testing.T) {
 	d.RefreshBuiltinClaims()
 	if got.len() != before+1 || got.got[before].VPN == nil {
 		t.Fatalf("refresh delivered %+v, want only the path whose claim ended", got.got[before:])
+	}
+}
+
+// The MUP applier keeps the last session of a UE prefix, and sessions that
+// differ in the TEID are different NLRIs. A refresh therefore delivers in
+// arrival order across NLRIs, and a newer session the applier already had still
+// comes after an older one it now gets.
+func TestRefreshBuiltinClaimsDeliversInArrivalOrder(t *testing.T) {
+	session := func(peer string, teid uint32) bgp.RouteEvent {
+		ev := peerEvent(bgp.FamilyMUPIPv4, peer)
+		ev.MUP = &bgp.MUPRoute{Type: bgp.MUPRouteTypeT1ST, RD: "65000:1", Prefix: "10.0.0.1/32", TEID: teid}
+		return ev
+	}
+	for _, tc := range []struct {
+		name    string
+		claimed []uint32
+		teids   []uint32 // in arrival order
+		want    []uint32 // after the claim ends
+	}{
+		{"both withheld", []uint32{256, 512}, []uint32{512, 256}, []uint32{512, 256}},
+		{"the older withheld", []uint32{512}, []uint32{512, 256}, []uint32{512, 256}},
+		{"the newer withheld", []uint32{256}, []uint32{512, 256}, []uint32{256}},
+		{"advertised again", []uint32{256, 512}, []uint32{512, 256, 512}, []uint32{256, 512}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &fakeSource{}
+			d := New(src, src, nil)
+			d.SetDelegation("p", func(ev bgp.RouteEvent) bool { return ev.MUP != nil && slices.Contains(tc.claimed, ev.MUP.TEID) })
+			var got collector
+			if _, err := d.RegisterBuiltin("applier", nil, got.handle); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer d.Stop()
+			rib := map[uint32]bgp.RouteEvent{}
+			for i, teid := range tc.teids {
+				// The peers sort against the arrival order.
+				rib[teid] = session([]string{"192.0.2.9", "192.0.2.5", "192.0.2.9"}[i], teid)
+				src.emit(rib[teid])
+			}
+			// A walk of the RIB, which lists the paths in its own order, is
+			// not an arrival.
+			src.rib = map[bgp.Family][]bgp.RouteEvent{bgp.FamilyMUPIPv4: {rib[256], rib[512]}}
+			d.RetractClaimedFromBuiltins()
+
+			before := got.len()
+			d.SetDelegation("p", nil)
+			d.RefreshBuiltinClaims()
+			var teids []uint32
+			for _, ev := range got.got[before:] {
+				if ev.IsWithdraw {
+					t.Fatalf("refresh withdrew TEID %d", ev.MUP.TEID)
+				}
+				teids = append(teids, ev.MUP.TEID)
+			}
+			if !slices.Equal(teids, tc.want) {
+				t.Fatalf("delivered TEIDs %v, want %v", teids, tc.want)
+			}
+		})
 	}
 }

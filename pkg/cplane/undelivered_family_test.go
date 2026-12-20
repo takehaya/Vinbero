@@ -427,6 +427,12 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 				}
 			}
 
+			// A refused output and a flush it still owes are remembered by name.
+			r.m.setFlushPending(reg.Name, true)
+			r.m.mu.Lock()
+			r.m.refusals = map[string]*groupRefusal{reg.Name: {}}
+			r.m.mu.Unlock()
+
 			unblock := blockManifestRemoval(t, store, reg.Name)
 			if err := tc.leave(r.m, reg.Name); err == nil {
 				t.Fatal("the plugin left although the store still holds it")
@@ -446,6 +452,12 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 			}
 			if un, held := r.m.Unrestored(), r.claims.Claims(reg.Name); len(un) != 0 || len(held) != 0 {
 				t.Fatalf("still held: unrestored %+v, claims %#x", un, held)
+			}
+			r.m.mu.Lock()
+			refusal := r.m.refusals[reg.Name]
+			r.m.mu.Unlock()
+			if refusal != nil || r.m.isFlushPending(reg.Name) {
+				t.Fatalf("still remembered: refusal %v, flush pending %v", refusal, r.m.isFlushPending(reg.Name))
 			}
 
 			next := startDelegationDaemon(t, store)
