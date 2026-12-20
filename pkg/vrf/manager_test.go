@@ -669,7 +669,7 @@ func TestManager_Reconcile_RenamedMidway(t *testing.T) {
 func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 	for name, tc := range map[string]struct {
 		// answers are the ifindexes of the lookups in turn, 0 for none; the
-		// last one stays.
+		// last one stays, or with wantErr they start over.
 		answers []uint32
 		// want is the ifindex both ACs get, 0 for none.
 		want    uint32
@@ -679,7 +679,7 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 		"went":     {answers: []uint32{41, 0}},
 		"replaced": {answers: []uint32{0, 0, 41, 42}, want: 42},
 		"settles":  {answers: []uint32{41, 0, 0, 41, 0, 0}},
-		"unstable": {answers: []uint32{41, 0, 0, 41, 41, 0, 0, 41}, wantErr: true},
+		"unstable": {answers: []uint32{41, 0, 0, 41}, wantErr: true},
 	} {
 		for before, skipped := range map[string]bool{"programmed": false, "skipped": true} {
 			t.Run(name+"/"+before, func(t *testing.T) {
@@ -707,7 +707,9 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 				fp := &fakeProg{}
 				err := m.Reconcile(func(n string) (uint32, error) {
 					idx := answers[0]
-					if len(answers) > 1 {
+					if tc.wantErr {
+						answers = append(answers[1:len(answers):len(answers)], idx)
+					} else if len(answers) > 1 {
 						answers = answers[1:]
 					}
 					if idx == 0 {
@@ -716,7 +718,7 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 					return idx, nil
 				}, fp)
 				if tc.wantErr {
-					if err == nil || fp.mapping != nil || logs.Len() != 0 {
+					if err == nil || !strings.Contains(err.Error(), "keep changing") || fp.mapping != nil || logs.Len() != 0 {
 						t.Errorf("Reconcile = %v, programmed %v, warned %v, want an error only", err, fp.mapping, logs.All())
 					}
 					return
@@ -744,7 +746,8 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 }
 
 // Runtime ACs whose interfaces go one after another while a reconcile runs
-// do not fail it, also when an AC of the config is skipped.
+// do not fail it. While an AC of the config is skipped, it waits for two runs
+// without one.
 func TestManager_Reconcile_RuntimeACsGoOneByOne(t *testing.T) {
 	t.Run("alone", func(t *testing.T) { testRuntimeACsGo(t, false) })
 	t.Run("with a skipped config AC", func(t *testing.T) { testRuntimeACsGo(t, true) })
@@ -759,8 +762,12 @@ func testRuntimeACsGo(t *testing.T, configSkipped bool) {
 			t.Fatal(err)
 		}
 	}
+	goes := 2 * resolveTries
+	if configSkipped {
+		goes = resolveTries - 1
+	}
 	var names []string
-	for i := range 2 * resolveTries {
+	for i := range goes {
 		name := fmt.Sprintf("vb%d", i)
 		names = append(names, name)
 		k.links[name] = uint32(100 + i)
@@ -783,6 +790,80 @@ func testRuntimeACsGo(t *testing.T, configSkipped bool) {
 		return k.resolve(n)
 	}, &fakeProg{}); err != nil {
 		t.Errorf("Reconcile while pods go: %v", err)
+	}
+}
+
+// A runtime port that goes, or goes and comes back, during the second run of
+// a reconcile that skips an AC of the config has all of its ACs in the map or
+// none, and an AC the API adds on it needs it to be there in the end.
+func TestManager_Reconcile_RuntimePortChangesInTheSecondRun(t *testing.T) {
+	for name, tc := range map[string]struct {
+		// answers are the ifindexes of p's lookups in turn, 0 for none; the
+		// last one stays.
+		answers []uint32
+		fresh   bool
+		want    int
+	}{
+		"recreated":       {answers: []uint32{3, 3, 0, 3}, want: 2},
+		"gone":            {answers: []uint32{3, 3, 3, 0}, want: 0},
+		"gone, new on it": {answers: []uint32{3, 3, 3, 0}, fresh: true, want: -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := &kernelNames{links: map[string]uint32{"cfg0": 31, "p": 3}}
+			m := NewManager()
+			m.ifindexExists = k.exists
+			old, other := AC{"p", 100}, AC{"p", 0}
+			for _, e := range []struct {
+				vrf string
+				ac  AC
+			}{{"cfg", AC{"cfg0", 0}}, {"z", old}} {
+				if _, err := m.AddAC(e.vrf, e.ac); err != nil {
+					t.Fatal(err)
+				}
+			}
+			add := func() {
+				t.Helper()
+				if _, err := m.AddAC("a", other); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.fresh {
+				add()
+			}
+			if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+				t.Fatal(err)
+			}
+			m.MarkRuntimeAC("z", old, false)
+			if tc.fresh {
+				add()
+			} else {
+				m.MarkRuntimeAC("a", other, false)
+			}
+			delete(k.links, "cfg0")
+			answers := tc.answers
+			fp := &fakeProg{}
+			err := m.Reconcile(func(n string) (uint32, error) {
+				if n == "p" {
+					delete(k.links, "p")
+					if answers[0] != 0 {
+						k.links["p"] = answers[0]
+					}
+					if len(answers) > 1 {
+						answers = answers[1:]
+					}
+				}
+				return k.resolve(n)
+			}, fp)
+			if tc.want < 0 {
+				if !errors.Is(err, ErrInterfaceGone) {
+					t.Errorf("Reconcile = %v, programmed %v, want ErrInterfaceGone", err, fp.mapping)
+				}
+				return
+			}
+			if err != nil || len(fp.mapping) != tc.want {
+				t.Errorf("Reconcile = %v, programmed %v, want %d ACs", err, fp.mapping, tc.want)
+			}
+		})
 	}
 }
 
@@ -835,8 +916,8 @@ func testNameMoves(t *testing.T, skipped bool) {
 				return idx, err
 			}, fp)
 			if tc.want == nil {
-				if err == nil {
-					t.Errorf("Reconcile programmed %v for one port in two VRFs", fp.mapping)
+				if err == nil || !strings.Contains(err.Error(), "already claimed") {
+					t.Errorf("Reconcile = %v, programmed %v, want one port in two VRFs refused", err, fp.mapping)
 				}
 				return
 			}
