@@ -588,6 +588,15 @@ event と入力の喪失は、引き継いだときに instance が替わらな�
 喪失は、REMOVE ならすぐに、KEEP なら T_stale で消します。引き継がずに終わった
 instance は、これらの記録を捨てます。
 
+前の instance は、切り替えの前に取り出した event を切り替えの後に渡し終えたり、
+replay を始めたりすることがあります。これが新しい instance の記録より前か後かは、
+sequence からは決められません（replay の間、live event は後回しにされます）。
+そこで新しい instance は記録をそのままにし、自分の replay を始めるまでは、path
+の最新の event を落とせば、渡した値と同じでも入力の喪失として扱います。それまで
+に同じ値として落とした event も喪失にします。この扱いが続くのは、前の instance
+が止まり、新しい instance が自分の replay を始めるまでの間です。この間は、
+instance が替わらないときより多く消すことがあります。
+
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が
 `max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が
@@ -615,7 +624,8 @@ queue があふれて live event を捨てたときは、`on_input_loss` の指�
   すぐに消します。`stale_seconds` に 0 より大きい値を指定すると登録を拒否します。
 
 `KEEP` と `REMOVE` では、渡した内容と同じ event や、より新しい event に
-追い越された event では何も変わりません。影響を受けた path は、その path について
+追い越された event では何も変わりません（登録の更新の直後に、前の instance が
+遅れて渡した event があるときを除きます）。影響を受けた path は、その path について
 受けた最新の live event か、event を捨てた後に始まった replay の写しを plugin に
 渡すまで有効でなく、それを挙げる宣言は適用しません。それより前に始まった replay
 の写しは、捨てた event より古いことがあるためです。

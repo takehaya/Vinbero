@@ -1723,6 +1723,8 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 			// what these ops installed.
 			p.ops.markUnclean()
 		}
+		// No late hand can follow it to a successor any more.
+		p.input.tracker().detach()
 	}
 	if p.input != nil && p.input.sweeper != nil {
 		// No delivery will return any more: every condemned group goes

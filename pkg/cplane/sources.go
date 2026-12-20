@@ -98,8 +98,16 @@ type sourceTracker struct {
 	traps []lossMark
 	// closed is set when the registry switched to the plugin's successor:
 	// an event that reaches the tracker afterwards belongs to the successor,
-	// and the tracker holds no path and judges no group.
-	closed bool
+	// and the tracker holds no path and judges no group. successor is the
+	// tracker its paths moved to, if any, which a late hand goes to, until
+	// the worker stopped (detach).
+	closed    bool
+	successor *sourceTracker
+	// unordered is set when a predecessor's worker handed an event or began
+	// a replay after the registry switched (late). What it handed cannot be
+	// ordered against this tracker's record, so until this tracker's own
+	// worker begins a replay, a drop of a path's newest event is a loss.
+	unordered bool
 	// handedLost is set when handOver moved a path still lost (or an
 	// overflowed tracker) to a successor: teardown's handoff check must see
 	// it after the paths are gone.
@@ -385,6 +393,7 @@ func (t *sourceTracker) handOver(next *sourceTracker) {
 	if next != nil {
 		next.mu.Lock()
 		next.paths, next.gen, next.replayStart, next.overflowed = t.paths, t.gen, t.replayStart, t.overflowed
+		next.unordered = t.unordered
 		next.traps = slices.Clone(t.traps)
 		// A copy of the named groups is enough: while a replay is
 		// unpublished, the input is not ready (beginInputReplay), so no
@@ -398,7 +407,17 @@ func (t *sourceTracker) handOver(next *sourceTracker) {
 		}
 		next.mu.Unlock()
 	}
-	t.closed, t.paths = true, map[uint64]*sourcePath{}
+	t.closed, t.paths, t.successor = true, map[uint64]*sourcePath{}, next
+}
+
+// detach forgets the successor once the worker stopped, so a retired
+// tracker kept alive does not keep later generations' too.
+func (t *sourceTracker) detach() {
+	if t != nil {
+		t.mu.Lock()
+		t.successor = nil
+		t.mu.Unlock()
+	}
 }
 
 // lossAffects reports whether input-loss state is live: a path still lost
@@ -544,7 +563,7 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 		found = t.dueLocked(seq)
 	}
 	if path != nil && !t.closed && t.policy.perGroup {
-		if path.differs(seq) {
+		if path.differs(seq) || t.unordered && path.seen != nil && path.seen.seq == seq {
 			wasLost := path.lostSeq != 0
 			path.lostSeq = seq
 			path.equalDrop = nil
@@ -818,20 +837,49 @@ func (t *sourceTracker) dueLocked(seqs ...uint64) bool {
 }
 
 // hand records what the worker hands to the plugin for a path: the
-// contexts it is shown in, none when it is not shown.
+// contexts it is shown in, none when it is not shown. A closed tracker's
+// worker can still hand an event it took before the registry switched; that
+// goes to the successor that has the paths (lateLocked).
 func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, contextKey string, digest [32]byte) {
 	if t == nil {
 		return
 	}
-	h := t.handle(key)
-	wake := false
 	t.mu.Lock()
 	t.handing = append(t.handing, seq)
+	t, late := t.followLocked()
+	var wake bool
+	if late {
+		wake = t.lateLocked(&key)
+	} else {
+		wake = t.handLocked(key, seq, contexts, contextKey, digest)
+	}
+	t.mu.Unlock()
+	if wake {
+		t.wake()
+	}
+}
+
+// followLocked returns the tracker that has t's paths, locked in place of
+// t: t itself, or the successor of a closed t, then late is set. It holds
+// one tracker's mutex at a time. The caller holds t.mu.
+func (t *sourceTracker) followLocked() (_ *sourceTracker, late bool) {
+	for t.closed && t.successor != nil {
+		next := t.successor
+		t.mu.Unlock()
+		t, late = next, true
+		t.mu.Lock()
+	}
+	return t, late
+}
+
+// handLocked records a handed event for its path, and reports whether it
+// made the path lost. The caller holds t.mu.
+func (t *sourceTracker) handLocked(key sdk.BGPPathKey, seq uint64, contexts []string, contextKey string, digest [32]byte) (wake bool) {
+	h := t.handle(key)
 	path := t.paths[h]
 	if path == nil {
 		if t.overflowed || len(contexts) == 0 || t.closed {
-			t.mu.Unlock()
-			return
+			return false
 		}
 		path = t.newPathLocked(h, key)
 	}
@@ -847,20 +895,54 @@ func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, 
 		if seq >= ed.seq && (t.replayStart > ed.seq || path.seen != nil && path.seen.seq == seq) {
 			path.equalDrop = nil
 		} else if !t.closed && t.policy.perGroup && ed.differsFrom(contexts, contextKey, digest) {
-			wasLost := path.lostSeq != 0
-			path.lostSeq = ed.seq
-			path.equalDrop = nil
-			wake = t.lostLocked(h, path, ed.at, wasLost)
+			wake = t.lostEqualDropLocked(h, path)
 		}
 	}
 	if path.seen != nil && path.seen.seq == seq {
 		path.seen = nil
 	}
 	t.forgetLocked(h, path)
-	t.mu.Unlock()
-	if wake {
-		t.wake()
+	return wake
+}
+
+// lateLocked notes what a predecessor's worker did after the registry
+// switched: it handed an event for key, or began a replay (no key). A
+// replay holds live events back, so sequences cannot order it against what
+// t recorded since, and t keeps its record as it is. Instead the tracker is
+// unordered, and an equal drop already recorded is a loss. The caller holds
+// t.mu.
+func (t *sourceTracker) lateLocked(key *sdk.BGPPathKey) (wake bool) {
+	if t.closed {
+		return false
 	}
+	if key != nil {
+		if path := t.paths[t.handle(*key)]; path != nil {
+			t.collideLocked(path, *key)
+		}
+	}
+	if t.unordered {
+		return false
+	}
+	t.unordered = true
+	if !t.policy.perGroup {
+		return false
+	}
+	for h, path := range t.paths {
+		if path.equalDrop != nil {
+			wake = t.lostEqualDropLocked(h, path) || wake
+		}
+	}
+	return wake
+}
+
+// lostEqualDropLocked makes the path lost as of its equal drop, which an
+// event handed after it differs from. The caller holds t.mu.
+func (t *sourceTracker) lostEqualDropLocked(h uint64, path *sourcePath) bool {
+	ed := path.equalDrop
+	wasLost := path.lostSeq != 0
+	path.lostSeq = ed.seq
+	path.equalDrop = nil
+	return t.lostLocked(h, path, ed.at, wasLost)
 }
 
 // markLeft records gen in marks for each of the contexts a path left.
@@ -883,15 +965,26 @@ func (t *sourceTracker) forgetLocked(h uint64, path *sourcePath) {
 }
 
 // beginReplay runs when the worker hands the plugin a replay's start: what
-// was handed before is shown again by the replay or is gone.
+// was handed before is shown again by the replay or is gone. A closed
+// tracker's worker can still begin one after the registry switched; that is
+// late for the successor (lateLocked).
 func (t *sourceTracker) beginReplay(seq uint64) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
+	t, late := t.followLocked()
+	if late {
+		wake := t.lateLocked(nil)
+		t.mu.Unlock()
+		if wake {
+			t.wake()
+		}
+		return
+	}
 	defer t.mu.Unlock()
 	t.replayStart, t.overflowed = seq, false
-	t.unpublished = true
+	t.unpublished, t.unordered = true, false
 	for h, path := range t.paths {
 		path.handed, path.handedKey = nil, ""
 		t.forgetLocked(h, path)
@@ -910,7 +1003,7 @@ func (t *sourceTracker) published(groups map[string]*outputGroup) (unshown []str
 	if t.closed {
 		return nil, 0, false
 	}
-	t.unpublished, t.inherited, t.takenOut = false, nil, nil
+	t.unpublished, t.inherited, t.takenOut, t.unordered = false, nil, nil, false
 	for h, path := range t.paths {
 		if path.seen != nil && path.seen.seq < t.replayStart {
 			path.seen = nil

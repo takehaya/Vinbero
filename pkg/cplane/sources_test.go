@@ -1365,6 +1365,213 @@ func TestSourcesEventBeforeTheGroupsArriveFollowsItsDelivery(t *testing.T) {
 	})
 }
 
+// What the predecessor's worker hands, or a replay it begins, after the
+// registry switched, from a delivery it took before, cannot be ordered
+// against what the successor recorded since. It removes no less than the
+// same events with no handoff: until the successor begins its own replay, a
+// drop of a path's newest event is a loss, also an equal drop recorded
+// before it. Its record is left as it is, so it does not bring back a path
+// the successor forgot.
+func TestSourcesLateHandCountsForTheSuccessor(t *testing.T) {
+	adv := EncodeRouteEvent(customInputRoute(t, "10.1.0.0/24", "fd00:2::1", "65000:1", false))
+	changed := EncodeRouteEvent(customInputRoute(t, "10.1.0.0/24", "fd00:2::2", "65000:1", false))
+	wd := EncodeRouteEvent(customInputRoute(t, "10.1.0.0/24", "fd00:2::1", "65000:1", true))
+	key, _ := inputSDKRoute(adv).BGPKey()
+	deliver := func(tr *sourceTracker, r *v1.PluginRoute, seq uint64, contexts ...string) {
+		tr.hand(key, seq, contexts, routeContextKey(r), routeDigest(r))
+		tr.delivered()
+	}
+	// A step runs on the successor, or with late on the predecessor; with
+	// no handoff both are the one tracker.
+	type step struct {
+		late bool
+		do   func(tr *sourceTracker)
+	}
+	see := func(r *v1.PluginRoute, seq uint64) step {
+		return step{do: func(tr *sourceTracker) { tr.see(r, seq) }}
+	}
+	drop := func(r *v1.PluginRoute, seq uint64) step {
+		return step{do: func(tr *sourceTracker) { tr.dropped(r, seq) }}
+	}
+	hand := func(r *v1.PluginRoute, seq uint64, contexts ...string) step {
+		return step{do: func(tr *sourceTracker) { deliver(tr, r, seq, contexts...) }}
+	}
+	replay := func(seq uint64) step { return step{do: func(tr *sourceTracker) { tr.beginReplay(seq) }} }
+	late := func(s step) step {
+		s.late = true
+		return s
+	}
+	for _, policy := range []v1.CplaneInputLoss{v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE} {
+		spec := customInputPolicy(1, 0)
+		spec.OnInputLoss = policy
+		parsed, err := parseInputPolicy(spec, []bgp.Family{bgp.FamilyVPNv4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		loss := map[bool]string{false: "at T_stale", true: "removed"}[parsed.removeOnLoss]
+		for _, tc := range []struct {
+			name      string
+			published bool   // the predecessor's replay, before the switch
+			before    []step // on the predecessor, before the switch
+			steps     []step // after the switch
+			alone     []step // the steps with no handoff, when steps cannot be its order
+			publish   bool   // the steps' replay, after them
+			want      []string
+			handoff   []string // what a handoff does instead of want, when it cannot tell
+			forgotten bool     // no record of the path is left
+		}{
+			{name: "the old value dropped after", steps: []step{late(hand(changed, 5, "vpn")), see(adv, 6), drop(adv, 6)}, want: []string{loss}},
+			{name: "the old value dropped before", steps: []step{see(adv, 6), drop(adv, 6), late(hand(changed, 5, "vpn"))}, want: []string{loss}},
+			{name: "the change dropped after", steps: []step{late(hand(changed, 5, "vpn")), see(changed, 6), drop(changed, 6)}, handoff: []string{loss}},
+			{
+				// A replay holds the live change back until after its own copy.
+				name:   "held behind a replay copy",
+				before: []step{hand(adv, 6, "vpn")},
+				steps:  []step{late(hand(changed, 5, "vpn")), see(adv, 7), drop(adv, 7)},
+				want:   []string{loss},
+			},
+			{
+				name:    "a newer value handed first",
+				steps:   []step{see(adv, 6), hand(adv, 6, "vpn"), late(hand(changed, 5, "vpn")), see(adv, 7), drop(adv, 7)},
+				alone:   []step{hand(changed, 5, "vpn"), see(adv, 6), hand(adv, 6, "vpn"), see(adv, 7), drop(adv, 7)},
+				handoff: []string{loss},
+			},
+			{
+				name:  "an equal drop after the successor's replay",
+				steps: []step{late(hand(changed, 5, "vpn")), replay(6), see(adv, 7), hand(adv, 7, "vpn"), see(adv, 8), drop(adv, 8)},
+			},
+			{
+				name:    "a replay begun after",
+				steps:   []step{replay(6), late(hand(changed, 5, "vpn"))},
+				alone:   []step{hand(changed, 5, "vpn"), replay(6)},
+				publish: true,
+				want:    []string{"unshown"},
+			},
+			{
+				name:      "withdrawn and handed by the successor first",
+				steps:     []step{see(wd, 6), hand(wd, 6), late(hand(changed, 5, "vpn"))},
+				alone:     []step{hand(changed, 5, "vpn"), see(wd, 6), hand(wd, 6)},
+				want:      []string{"removed"},
+				forgotten: true,
+			},
+			{
+				// The old instance starts another replay after the switch
+				// and shows the path out of the group's context.
+				name:      "a replay the old instance begins late",
+				published: true,
+				steps:     []step{late(replay(6)), late(hand(adv, 7))},
+			},
+			{
+				name:  "an equal drop after a replay the old instance begins late",
+				steps: []step{late(replay(6)), see(adv, 7), drop(adv, 7)},
+				want:  []string{loss},
+			},
+		} {
+			for _, handoff := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/handoff=%t", policy, tc.name, handoff), func(t *testing.T) {
+					tr := newSourceTracker(parsed, zap.NewNop())
+					g := &outputGroup{context: "vpn", sources: []uint64{tr.handle(key)}}
+					groups := map[string]*outputGroup{"g": g}
+					deliver(tr, adv, 1, "vpn")
+					tr.name("g", g, true)
+					tr.beginReplay(3)
+					deliver(tr, adv, 4, "vpn")
+					if tc.published {
+						if unshown, _, _ := tr.published(groups); len(unshown) != 0 {
+							t.Fatalf("unshown: %v", unshown)
+						}
+					}
+					tr.see(changed, 5)
+					for _, s := range tc.before {
+						s.do(tr)
+					}
+					old, steps, want := tr, tc.steps, tc.want
+					if handoff {
+						tr = newSourceTracker(parsed, zap.NewNop())
+						old.handOver(tr)
+						if tc.handoff != nil {
+							want = tc.handoff
+						}
+					} else if tc.alone != nil {
+						steps = tc.alone
+					}
+					for _, s := range steps {
+						if s.late {
+							s.do(old)
+						} else {
+							s.do(tr)
+						}
+					}
+					if handoff {
+						tr.adopt(groups)
+					}
+					set := map[string]bool{}
+					for _, c := range append(slices.Clone(tr.condemned), slices.Collect(maps.Values(tr.lossCondemned))...) {
+						switch {
+						case c.key != "g" || c.gen <= g.gen:
+						case c.due:
+							set["removed"] = true
+						case c.loss:
+							set["at T_stale"] = true
+						default:
+							set["at delivery"] = true
+						}
+					}
+					if unshown, _, _ := tr.published(groups); tc.publish && len(unshown) != 0 {
+						set["unshown"] = true
+					}
+					if got := slices.Sorted(maps.Keys(set)); !slices.Equal(got, want) {
+						t.Fatalf("the group is %v, want %v", got, want)
+					}
+					if _, kept := tr.paths[tr.handle(key)]; tc.forgotten && kept {
+						t.Fatal("the path's record came back")
+					}
+				})
+			}
+		}
+	}
+}
+
+// A late hand from the first of two replacements in a row reaches the last
+// successor, before or after the second switch, and a drop there is a loss
+// (at T_stale under KEEP). Register stops the old worker before the next
+// registration, so the tracker is checked on its own for the latter.
+func TestSourcesLateHandAcrossTwoReplacements(t *testing.T) {
+	adv := EncodeRouteEvent(customInputRoute(t, "10.1.0.0/24", "fd00:2::1", "65000:1", false))
+	changed := EncodeRouteEvent(customInputRoute(t, "10.1.0.0/24", "fd00:2::2", "65000:1", false))
+	key, _ := inputSDKRoute(adv).BGPKey()
+	parsed, err := parseInputPolicy(customInputPolicy(1, 0), []bgp.Family{bgp.FamilyVPNv4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, afterSecond := range []bool{false, true} {
+		t.Run(fmt.Sprintf("after the second switch=%t", afterSecond), func(t *testing.T) {
+			first, second, last := newSourceTracker(parsed, zap.NewNop()), newSourceTracker(parsed, zap.NewNop()), newSourceTracker(parsed, zap.NewNop())
+			g := &outputGroup{context: "vpn", sources: []uint64{first.handle(key)}}
+			first.hand(key, 1, []string{"vpn"}, routeContextKey(adv), routeDigest(adv))
+			first.name("g", g, true)
+			first.beginReplay(3)
+			first.hand(key, 4, []string{"vpn"}, routeContextKey(adv), routeDigest(adv))
+			first.see(changed, 5)
+			first.handOver(second)
+			lateHand := func() { first.hand(key, 5, []string{"vpn"}, routeContextKey(changed), routeDigest(changed)) }
+			if !afterSecond {
+				lateHand()
+			}
+			second.handOver(last)
+			if afterSecond {
+				lateHand()
+			}
+			last.see(adv, 6)
+			last.dropped(adv, 6)
+			last.adopt(map[string]*outputGroup{"g": g})
+			if c, ok := last.lossCondemned["g"]; !ok || !c.loss || c.gen <= g.gen {
+				t.Fatalf("the drop was no loss: %+v", last.lossCondemned)
+			}
+		})
+	}
+}
+
 // A published replay that took one path out of a context leaves the groups
 // of the paths it showed unchanged to a later successor.
 func TestSourcesReplayLeavesOtherPathsGenerations(t *testing.T) {
@@ -1590,14 +1797,25 @@ func TestSourcesHandoffReroutesALateHandler(t *testing.T) {
 	reached := next.worker.submitted - before
 	next.worker.mu.Unlock()
 	p.input.sources.mu.Lock()
-	kept := len(p.input.sources.paths)
+	kept, successor := len(p.input.sources.paths), p.input.sources.successor
 	p.input.sources.mu.Unlock()
 	if reached != 1 || kept != 0 {
 		t.Fatalf("the late event reached the successor %d times; the old tracker holds %d paths", reached, kept)
 	}
+	if successor != next.input.sources {
+		t.Fatal("a late hand of the delivery under way would not reach the successor")
+	}
 	release()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+	// Once the old worker stopped, the retired tracker keeps no successor
+	// alive.
+	p.input.sources.mu.Lock()
+	successor = p.input.sources.successor
+	p.input.sources.mu.Unlock()
+	if successor != nil {
+		t.Fatal("the retired tracker still points at its successor")
 	}
 	waitFor(t, "the group of the withdrawn source to go", func() bool { return !installed(ops, "10.1.9.0/24") })
 }
