@@ -116,6 +116,7 @@ func TestRealTabCompletes(t *testing.T) {
 			// The completion system of zsh has locals of these names.
 			{"variable named like a local of the shell", "line=http://x", p + " --server $line sid de\t", p + " --server $line sid delete"},
 			{"variable in braces named like a local of the shell", "state=http://x", p + " --server ${state} sid de\t", p + " --server ${state} sid delete"},
+			{"empty array in quotes", "extras=()", p + ` --server "http://x${extras[@]}" sid de` + "\t", p + ` --server "http://x${extras[@]}" sid delete`},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
@@ -157,6 +158,8 @@ func TestRealZshTabCompletes(t *testing.T) {
 		}
 		for _, tc := range []struct{ name, setup, keys, want string }{
 			{"cursor in a flag", "setopt complete_in_word", p + " sid delete --tr-prefix x -" + left(11) + "\t", p + " sid delete --trigger-prefix x -"},
+			{"braces with ignore_braces", `setopt ignore_braces; mkdir 'a{b,c}' && ln -s "$HOME/bin/` + p + `" 'a{b,c}/'`,
+				"./a{b,c}/" + p + " sid de\t", "./a{b,c}/" + p + " sid delete"},
 			{"variable split into words", "setopt sh_word_split; list='--server x sid'", p + " $list de\t", p + " $list delete"},
 			{"brackets in the path", `ln -s bin 'a[1]'`, "./a[1]/" + p + " sid de\t", "./a[1]/" + p + " sid delete"},
 		} {

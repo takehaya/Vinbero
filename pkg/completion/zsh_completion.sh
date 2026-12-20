@@ -55,10 +55,16 @@ __{{prog}}_visible() {
 # or the word as typed when its expansion could run something or fails.
 __{{prog}}_expand() {
 	setopt localoptions noglob
-	# The completion system has turned this option of the user off.
-	if [[ ${_comp_caller_options[shwordsplit]-} == on ]]; then
-		setopt shwordsplit
-	fi
+	local __vinbero_completion_option
+	# The completion system has set these options its own way. Expand as the
+	# user's shell would.
+	for __vinbero_completion_option in cshjunkiequotes ignorebraces ignoreclosebraces ksharrays \
+		posixidentifiers rcexpandparam rcquotes shwordsplit unset; do
+		case ${_comp_caller_options[$__vinbero_completion_option]-} in
+		(on) setopt $__vinbero_completion_option ;;
+		(off) unsetopt $__vinbero_completion_option ;;
+		esac
+	done
 	# "~[name]" calls a function of the user.
 	if [[ $1 != ("#"|"~[")* ]] && __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" &&
 		__{{prog}}_visible "$1" && eval "__{{prog}}_append $1" 2>/dev/null; then
