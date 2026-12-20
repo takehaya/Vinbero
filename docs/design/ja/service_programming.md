@@ -89,7 +89,12 @@ inner はサービス由来で信頼境界の外側です。この変更前は l
 
 FIB miss の扱いは AS / AD と AM で分けます。AS と AD は復路で新しい outer encapsulation を組み立てるため、FIB miss を XDP_DROP に統一します。組み立て済みの SR パケットを service 側の kernel stack に渡すのは意図した経路ではないためです。AM は service 由来の well-formed な SRv6 パケットの DA を書き換えるだけで新規に組み立てないため、FIB miss 時に kernel へ渡して routing させるのは妥当です。
 
-front door は、circuit の payload 型に合わないフレーム (IPv4 circuit の ARP など) を kernel に渡します。L3 circuit では、payload 型に合っていても、Neighbor Discovery のメッセージ (ICMPv6 の type 133 から 137。gateway の global アドレスへの unicast の Neighbor Solicitation も含みます)、multicast と link-local 宛て、IPv4 の limited broadcast 宛てを kernel に渡します。これらを drop したり proxy へ encap したりすると、circuit の neighbour 状態を維持できないためです。判定は headend の lookup と同じです ([forwarding_model.md](forwarding_model.md))。proxy に入るのは circuit の payload 型に一致した unicast だけです。
+front door は、circuit の payload 型に合わないフレーム (IPv4 circuit の ARP など) を kernel に渡します。L3 circuit では、payload 型に合っていても次のパケットを kernel に渡します。これらを drop したり proxy へ encap したりすると、circuit の neighbour 状態を維持できないためです。
+
+- IPv6: Neighbor Discovery のメッセージ (ICMPv6 の type 133 から 137。gateway の global アドレスへの unicast の Neighbor Solicitation も含みます)、multicast (ff00::/8) と link-local (fe80::/10) 宛て。判定は headend の lookup と同じです ([forwarding_model.md](forwarding_model.md))
+- IPv4: 224.0.0.0 以上の宛て (multicast、予約済みの 240.0.0.0/4、limited broadcast)
+
+IPv4 の link-local (169.254.0.0/16) 宛てと subnet の directed broadcast 宛ては、ほかの unicast と同じく proxy に入ります。
 
 ## 信頼境界
 

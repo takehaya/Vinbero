@@ -167,7 +167,8 @@ func TestXDPProgHeadendLeavesLinkTrafficToKernel(t *testing.T) {
 // TestXDPProgServiceReturnPassesUnicastND: on an IPv6 service-proxy circuit,
 // a Neighbor Solicitation or Advertisement to the gateway's global address
 // (neighbour reachability confirmation) reaches the kernel like a
-// multicast one, instead of entering the proxy chain.
+// multicast one, instead of entering the proxy chain. An IPv4 circuit keeps
+// passing every destination from 224.0.0.0 up.
 func TestXDPProgServiceReturnPassesUnicastND(t *testing.T) {
 	srcAddr, _ := ParseIPv6("fc00:2::100")
 	segments, numSegments, _ := ParseSegments([]string{"fc00:3::3"})
@@ -220,5 +221,19 @@ func TestXDPProgServiceReturnPassesUnicastND(t *testing.T) {
 		expectPass(t, h, "NS behind Destination Options",
 			buildICMPv6BehindExt(t, "fc00:99::1", icmp6NeighSol, ip6DstOpts))
 		expectChain(t, h, "echo", buildICMPv6To(t, "fc00:99::1", icmp6EchoRequest))
+	})
+	t.Run("IPv4", func(t *testing.T) {
+		h := circuit(t, SvcInnerIPv4)
+		v4 := func(dst string) []byte {
+			pkt, err := buildSimpleIPv4Packet(net.ParseIP("10.0.0.9").To4(), net.ParseIP(dst).To4())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return pkt
+		}
+		for _, dst := range []string{"224.0.0.5", "240.0.0.1", "255.255.255.255"} {
+			expectPass(t, h, dst, v4(dst))
+		}
+		expectChain(t, h, "172.0.2.1", v4("172.0.2.1"))
 	})
 }
