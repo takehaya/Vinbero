@@ -142,7 +142,7 @@ func statsAliasManager(t *testing.T) (*Manager, *delegationRecorder, *serviceFak
 	reg.Input.Contexts[0].Grants[0].Peers = []string{"0.0.0.0/0", "::/0"}
 	reg.Input.Contexts[0].Grants[0].Prefixes = []string{"0.0.0.0/0"}
 	reg.Families = []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, bgp.FamilyEVPN}
-	reg.Behaviors = []uint16{0x8001}
+	reg.Behaviors = []uint16{0x8002, 0x8001}
 	reg.Scope.Locators = []string{"main"}
 	reg.Scope.VRFs = []string{"tenant"}
 	reg.Scope.HeadendV4Slots = []uint32{16}
@@ -274,6 +274,9 @@ func TestStatsReadersMayEditConcurrently(t *testing.T) {
 // later registration with.
 func TestEditingTheUnrestoredListLeavesTheHeldRecordAlone(t *testing.T) {
 	d := newDrainManager(t)
+	if st, ok := d.m.StatsFor("hp"); !ok || st.Input != nil {
+		t.Fatalf("running %t with input policy %v, want a plugin without one", ok, st.Input)
+	}
 	d.adv.mu.Lock()
 	d.adv.failWithdraw = d.routeOn
 	d.adv.mu.Unlock()
