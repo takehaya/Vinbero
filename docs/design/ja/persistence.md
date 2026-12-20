@@ -48,6 +48,7 @@ aux index は pin した entry から読み、VRF ifindex はその時点で求�
 
 `pkg/netresource/manager.go` の ResourceManager が:
 1. 起動時に `state.json` を読み込み、記録されていた Bridge / VRF デバイスを netlink で確認
+   - table が 253〜255 の VRF の記録があれば、最初に起動を止めます ([vrf.md](vrf.md#kernel-device-facet))。そのときは次の項目の決定もせず、記録の member は変えません
    - 2 つの device の記録が同じ port を持つ場合 (port の移動で元の記録を直さなかった版が書いた state) は、先に 1 つに決めて warning を出します。今その port を持つ device に残し、ほかの記録から外します。host の再起動の後のように、どの device も持っていなければ、新しい記録を見分ける手掛かりが無いので、port を member として宣言する最後の記録 (bridge、VRF の順に数えます) に残します。宣言した記録が無く `runtime_members` だけなら、最初の記録に残します。warning には残した device と外した device が出るので、逆であれば正しい device に port を指定して作成か attach をやり直します
 2. 欠けていれば再作成 (`ip link add` 相当)
 3. 存在するものは Create と同じ検証と収束で adopt する (link 種別の確認、up、不足 member の enslave、VRF table の unreachable default、ifindex の更新)

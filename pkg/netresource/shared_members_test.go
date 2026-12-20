@@ -433,3 +433,87 @@ func TestRemovedMemberStaysRemovedByAnyName(t *testing.T) {
 		t.Errorf("br-a still records %v", got.Members)
 	}
 }
+
+// A VRF on a table the kernel reserves takes no port: a create naming a
+// port of another managed device is refused before the port moves, and a
+// state file that records such a VRF fails the boot with the records of the
+// ports as they were, also after it removed the VRF's leftover routes and
+// saved. The start after the repair settles them as any other.
+func TestReservedTableVrfLeavesMembers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shared bool // vrf-res lists the port too, as a file written before the move updated the old record
+	}{
+		{name: "moved away from another VRF"},
+		{name: "listed by the refused VRF too", shared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withTestNetns(t)
+			mainRoutes(t)
+			m := newTestManager(t)
+			addDummy(t, "rv-0")
+			if _, err := m.CreateVrf("vrf-a", 100, []string{"rv-0"}, nil, false); errors.Is(err, unix.EOPNOTSUPP) {
+				t.Skipf("kernel lacks the vrf module: %v", err)
+			} else if err != nil {
+				t.Fatalf("CreateVrf: %v", err)
+			}
+			if _, err := m.CreateBridge("br-b", 200, []string{"rv-0"}, "evi-b"); err != nil {
+				t.Fatalf("CreateBridge: %v", err)
+			}
+			if _, err := m.CreateVrf("vrf-r", unix.RT_TABLE_MAIN, []string{"rv-0"}, nil, false); err == nil {
+				t.Fatal("CreateVrf on the main table: want it refused")
+			}
+			wantNoLink(t, "vrf-r")
+			wantOnlyIn(t, m, "rv-0", "br-b")
+
+			// An earlier version recorded vrf-res and added its routes.
+			res := ManagedVrf{Name: "vrf-res", TableID: unix.RT_TABLE_MAIN, UnreachableDefaultAdded: []string{familyIPv4, familyIPv6}}
+			if tc.shared {
+				res.Members = []string{"rv-0"}
+			}
+			m.state.VRFs = append(m.state.VRFs, res)
+			if err := m.persist(); err != nil {
+				t.Fatal(err)
+			}
+			for _, family := range []string{familyIPv4, familyIPv6} {
+				if err := netlink.RouteAdd(unreachableDefault(unix.RT_TABLE_MAIN, family)); err != nil {
+					t.Fatalf("add the %s route of the earlier run: %v", family, err)
+				}
+			}
+
+			m2, err := NewResourceManager(m.statePath, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m2.Reconcile(); err == nil {
+				t.Fatal("Reconcile with vrf-res on the main table: want it refused")
+			}
+			wantUnreachable(t, unix.RT_TABLE_MAIN, 0)
+			wantNoLink(t, "vrf-res")
+			saved, err := NewResourceManager(m.statePath, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			vrfs, bridges := saved.RecordedMembers()
+			var wantRes []string
+			if tc.shared {
+				wantRes = []string{"rv-0"}
+			}
+			if !slices.Equal(bridges["br-b"], []string{"rv-0"}) || len(vrfs["vrf-a"]) != 0 || !slices.Equal(vrfs["vrf-res"], wantRes) {
+				t.Errorf("saved members: vrfs %v, bridges %v; want rv-0 in br-b, none in vrf-a, %v in vrf-res", vrfs, bridges, wantRes)
+			}
+			if br, err := netlink.LinkByName("br-b"); err != nil || masterOf(t, "rv-0") != br.Attrs().Index {
+				t.Errorf("rv-0 is not in br-b (%v)", err)
+			}
+
+			// The repair the error asks for: another table_id.
+			saved.state.VRFs[len(saved.state.VRFs)-1].TableID = 300
+			if err := saved.persist(); err != nil {
+				t.Fatal(err)
+			}
+			m3 := restarted(t, saved)
+			wantOnlyIn(t, m3, "rv-0", "br-b")
+			wantOnlyIn(t, restarted(t, m3), "rv-0", "br-b")
+		})
+	}
+}
