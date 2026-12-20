@@ -118,7 +118,7 @@ container に自ノードの uSID が連続して並ぶことがあります。�
 
 - 同じ entry に再ヒットした場合は loop 内で続けて shift します。上限は 5 回で、F3216 の container が最大 6 uSID を持つことから導かれます
 - 別の local entry にヒットした場合は、その entry の action と aux で tailcall context を書き直し、対応する slot へ tail call します。別の uN でも、terminal behavior でも同じ扱いです。slot が空か context の書き込みに失敗した場合は fail-closed で drop します
-- ただし SRH の無いパケットには例外があります。ヒットした entry が uN / uA / uT / REPLACE-C-SID のいずれでもなく、inner protocol が IPIP / IPv6 / Ethernet のいずれでもない場合は tail call せず kernel に渡します。これは no-SRH dispatcher と同じ条件です。tail call した先の組み込みの slot も、SRH の無いパケットの upper-layer ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor で inner が IPIP / IPv6 なら decap し、それ以外は kernel に渡します。ほかの組み込みの slot は SRH の有無で処理を分けるか、IPv6 の Next Header が type 4 の Routing header (SRH) でなければ drop します。plugin の slot にも SRH の無いパケットが届くので、plugin が dispatch type (`DISPATCH_NOSRH`) か Next Header で見分ける必要があります。SDK の `TAILCALL_PARSE_SRH` は SRH でなければ drop します
+- ただし SRH の無いパケットには例外があります。ヒットした entry が uN / uA / uT / REPLACE-C-SID のいずれでもなく、inner protocol が IPIP / IPv6 / Ethernet のいずれでもない場合は tail call せず kernel に渡します。これは no-SRH dispatcher と同じ条件です。tail call した先の組み込みの slot も、SRH の無いパケットの upper-layer ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor で inner が IPIP / IPv6 なら decap し、それ以外は kernel に渡します。ほかの組み込みの slot は SRH の有無で処理を分けるか、IPv6 の Next Header が type 4 の Routing header (SRH) でなければ drop します。plugin の slot にも SRH の無いパケットが届くので、plugin が dispatch type (`DISPATCH_NOSRH`) で見分けるか、Next Header と Routing Type の両方を調べる必要があります。SDK の `TAILCALL_PARSE_SRH` は SRH でなければ drop します
 - 自ノードのどの SID でもない場合は転送します
 
 uA はこの loop を持ちません。uA は adjacency へ転送する behavior なので、RFC 9800 Sec.4.1.2 のとおり、同じ uA が container に 2 回現れるなら adjacency も 2 回通るのが正しい挙動です。
@@ -147,7 +147,7 @@ uT (RFC 9800 Sec.4.1.3) は uN と同じ /48・同じ 16 bit shift・同じ loop
 
 aux に新しい variant は増やしていません。uT は nexthop を持たないので、usid variant の先頭 4 byte (uA なら nexthop の先頭) に VRF ifindex を書き、data plane は l3vrf view で読みます。uN は先頭が全ゼロなので `aux_vrf_or_ingress_ifindex` の ingress fallback と両立します。uA が nexthop variant と layout を揃えているのと同じ view aliasing です。
 
-Argument がゼロになったときの fall-through は `process_end_t` で、classic End.T として VRF table を引きます。
+Argument がゼロになったときの fall-through は `process_end_t` で、classic End.T として SRH の次の segment へ進み、VRF table を引きます。次の segment が自ノードの local SID なら、classic End.T と同じく table を引かずにその SID の behavior へ渡します。
 
 RFC 9800 Sec.4.1.3 は shift 後の lookup を table T で行うと定めていますが、shift 後の DA が自ノードの local SID に一致した場合だけは、uN と同じく loop 内で直接消費または re-dispatch し、table T を引きません。これは意図した設計です。XDP は自分宛の FIB 転送で自プログラムに再入できないため、loop 内消費が動作する唯一の形であることに加え、宛先が自ノードの local SID なら送信者は uT を経由せず /128 に直接パケットを当てられるので、この短絡が VRF 分離の迂回になることはありません。
 
