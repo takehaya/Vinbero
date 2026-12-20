@@ -14,6 +14,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/cilium/ebpf/btf"
+	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 
 	"google.golang.org/protobuf/proto"
@@ -1356,14 +1357,24 @@ func buildEndAnAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
 	return bpf.NewSidAuxServiceName(name), nil
 }
 
-// markIfVrfDevice marks aux as bound to a VRF device when name is one. The
-// data plane then looks the SID's packets up in that VRF's table only; on
-// any other device it keeps the lookup through the ip rules.
-func markIfVrfDevice(aux *bpf.SidAuxEntry, name string) *bpf.SidAuxEntry {
-	if requireVrfDevice(name) == nil {
+// linkByIndex reads a link; tests replace it to fail the read.
+var linkByIndex = netlink.LinkByIndex
+
+// markIfVrfDevice marks aux as bound to a VRF device when the device at
+// ifindex (resolved from name) is one. The data plane then looks the SID's
+// packets up in that VRF's table only; on any other device it keeps the
+// lookup through the ip rules. A device that cannot be read is an error,
+// not "no VRF": the SID would otherwise follow the ip rules, possibly into
+// another table, without a word.
+func markIfVrfDevice(aux *bpf.SidAuxEntry, name string, ifindex uint32) (*bpf.SidAuxEntry, error) {
+	link, err := linkByIndex(int(ifindex))
+	if err != nil {
+		return nil, fmt.Errorf("vrf %q: read the device: %w", name, err)
+	}
+	if _, ok := link.(*netlink.Vrf); ok {
 		bpf.SidAuxMarkVrfDevice(aux)
 	}
-	return aux
+	return aux, nil
 }
 
 func (s *SidFunctionServer) buildActionAux(
@@ -1378,7 +1389,7 @@ func (s *SidFunctionServer) buildActionAux(
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46:
 		if vrfIfindex != 0 {
-			return markIfVrfDevice(bpf.NewSidAuxL3Vrf(vrfIfindex), sidFunc.VrfName), nil
+			return markIfVrfDevice(bpf.NewSidAuxL3Vrf(vrfIfindex), sidFunc.VrfName, vrfIfindex)
 		}
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X:
 		nexthop, err := parseIPv6Nexthop("END_X", sidFunc.Nexthop)
