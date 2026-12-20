@@ -135,7 +135,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 
 プラグイン ELF が RO カテゴリのマップに write 命令 (`BPF_ST` / `BPF_STX` / `BPF_ATOMIC`) か、マップに書く helper の呼び出しを含んでいると、Phase 2 の asm レベル静的検証 (`pkg/bpf/plugin_validate.go::checkROWrites`) が **load 前に検出**します。検査は `bpf_map_lookup_elem` の戻り値と register 間の移動に加え、BPF-to-BPF の helper 関数へ register 引数として直接渡した pointer を callee の straight-line code 内で追跡し、分岐先で追跡を止めます。entry body で書き込み先レジスタを解決できない場合は保守的に reject しますが、subprogram 内で未解決の書き込みは対象外です。パケットへの書き込みも entry body では解決できない書き込みになるため、パケットを書き換える処理は `__noinline` の subprogram に置きます (`sdk/examples/plugin-end/` の `plugin_end_process`)。CLI (`vbctl plugin validate`) は常に enforce で動き、サーバー側は段階導入のため `settings.validate.ro_enforce` で `warn` (audit ログのみ、デフォルト) と `enforce` (RPC 拒否) を切替できます。BPF stack (`R10` = frame pointer) への書き込みはローカル変数のためのもので map 書込ではないので除外されます。
 
-helper の呼び出しは、helper が書き込む引数ごとに検査します (`pkg/bpf/plugin_validate_helpers.go` の一覧)。`bpf_map_update_elem` などが変えるマップだけでなく、`bpf_xdp_load_bytes` の出力先、`bpf_fib_lookup` の `params`、`bpf_check_mtu` の `mtu_len` のような memory 引数に RO マップの値の pointer を渡すと拒否します。読むだけの引数 (lookup の key、`bpf_xdp_store_bytes` の入力など) には渡せます。一覧に無い helper と kfunc は、どの引数にも書き込むものとして扱います。RO マップの値を書き込む引数に使いたいときは、stack の変数か plugin 自身のマップに写してから渡します。
+helper の呼び出しは、helper が書き込む引数ごとに検査します (`pkg/bpf/plugin_validate_helpers.go` の一覧)。`bpf_map_update_elem` などが変えるマップだけでなく、`bpf_xdp_load_bytes` の出力先、`bpf_fib_lookup` の `params`、`bpf_check_mtu` の `mtu_len` のような memory 引数に RO マップの値の pointer を渡すと拒否します。読むだけの引数 (lookup の key、`bpf_xdp_store_bytes` の入力など) には渡せます。一覧に無い helper と kfunc は、どの引数にも書き込むものとして扱います。kfunc の引数の数は、ELF の BTF にある宣言で決めます。RO マップの値を書き込む引数に使いたいときは、stack の変数か plugin 自身のマップに写してから渡します。
 
 #### kernel が拒否する RO マップ
 

@@ -229,7 +229,7 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 	// (notably tests under pkg/bpf that exercise the asm-level enforcer
 	// without going through ValidatePluginCollection).
 	if roMaps != nil {
-		if err := checkROWrites(spec, roMaps); err != nil {
+		if err := checkROWrites(spec, nil, roMaps); err != nil {
 			return err
 		}
 	}
@@ -292,7 +292,7 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 	// alongside the error lets warn-mode callers proceed with the same
 	// program ref the strict path would have produced.
 	if roMaps != nil {
-		if err := checkROWrites(target, roMaps); err != nil {
+		if err := checkROWrites(target, spec.Types, roMaps); err != nil {
 			return target, err
 		}
 	}
@@ -705,12 +705,13 @@ func checkStoreInstruction(
 	return roViolation{}, false
 }
 
-// checkCallWrites reports the maps a call writes through its arguments
-// (writtenArgs): any read-only map, and a map helper in the entry body whose
+// checkCallWrites reports the maps a call writes through the arguments in
+// written (writtenArgs): any read-only map, and a map helper in the entry body whose
 // map cannot be resolved. Another argument that cannot be resolved is not
 // reported, because it is the stack buffer most helpers are called with.
 func checkCallWrites(
 	in asm.Instruction,
+	written helperArgs,
 	idx int,
 	regs *[roRegisterCount]roRegisterIdentity,
 	mainBody bool,
@@ -720,7 +721,6 @@ func checkCallWrites(
 		return nil
 	}
 	var out []roViolation
-	written := writtenArgs(in)
 	mutates := in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant))
 	for r := asm.R1; r <= asm.R5; r++ {
 		if !written.has(r) {
@@ -839,7 +839,7 @@ func formatROViolations(specName string, violations []roViolation) error {
 // is now avoided by not flagging unresolved stores inside a subprogram, rather
 // than by stopping at the first one -- so a resolved integrity-map write in a
 // helper is no longer invisible.
-func checkROWrites(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
+func checkROWrites(spec *ebpf.ProgramSpec, types *btf.Spec, roMaps map[string]struct{}) error {
 	if len(roMaps) == 0 {
 		return nil
 	}
@@ -861,7 +861,7 @@ func checkROWrites(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
 		if v, bad := checkStoreInstruction(in, i, &regs, mainBody, roMaps); bad {
 			violations = append(violations, v)
 		}
-		violations = append(violations, checkCallWrites(in, i, &regs, mainBody, roMaps)...)
+		violations = append(violations, checkCallWrites(in, writtenArgs(in, types), i, &regs, mainBody, roMaps)...)
 		stepRORegisters(in, &regs)
 	}
 	if len(violations) == 0 {

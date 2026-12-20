@@ -7,6 +7,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 )
 
 // The tc ingress program redirects by XDP metadata, so a plugin must not be
@@ -149,5 +150,41 @@ func TestValidatePluginROWrites_MapHelperErrorNamesTheChange(t *testing.T) {
 	err := ValidatePluginProgram(subprogramMapHelperSpec("update", "headend_l2_map"), roSet())
 	if err == nil || !strings.Contains(err.Error(), `changes read-only map "headend_l2_map"`) {
 		t.Fatalf("got: %v", err)
+	}
+}
+
+// A register that holds no argument of a kfunc says nothing about the call.
+// clang leaves a subprogram's own arguments there, such as the pointer into the
+// tail-call context that the SDK examples pass around.
+func TestValidatePluginCollection_KfuncArgumentsByPrototype(t *testing.T) {
+	u32 := &btf.Int{Name: "u32", Size: 4}
+	ptr := &btf.Pointer{Target: u32}
+	kfunc := func(name string, params ...btf.Type) *btf.Func {
+		proto := &btf.FuncProto{Return: u32}
+		for _, p := range params {
+			proto.Params = append(proto.Params, btf.FuncParam{Name: "arg", Type: p})
+		}
+		return &btf.Func{Name: name, Type: proto, Linkage: btf.ExternFunc}
+	}
+	types := buildBTFSpec(t, []btf.Type{kfunc("no_args"), kfunc("two_args", ptr, ptr)})
+	for _, tc := range []struct {
+		kfunc string
+		arg   asm.Register
+		ok    bool
+	}{
+		{"no_args", asm.R1, true},
+		{"two_args", asm.R2, false},
+		{"two_args", asm.R3, true},
+		{"not_in_btf", asm.R5, false},
+	} {
+		spec := &ebpf.CollectionSpec{
+			Maps:     map[string]*ebpf.MapSpec{"tailcall_ctx_map": {Name: "tailcall_ctx_map"}},
+			Programs: map[string]*ebpf.ProgramSpec{"p": helperArgSpec("tailcall_ctx_map", kfuncCall(tc.kfunc), tc.arg)},
+			Types:    types,
+		}
+		_, err := ValidatePluginCollection(spec, "p", roSet())
+		if (err == nil) != tc.ok {
+			t.Errorf("%s with the context in %s: accepted = %v, want %v (%v)", tc.kfunc, tc.arg, err == nil, tc.ok, err)
+		}
 	}
 }
