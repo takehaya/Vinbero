@@ -473,10 +473,13 @@ service BdPeerService {
 // BdPeer represents a remote PE that participates in a Bridge Domain.
 // Each peer has a segment list describing the SRv6 path to reach it.
 message BdPeer {
-  uint32 bd_id = 1; // Bridge Domain ID this peer belongs to
+  uint32 bd_id = 1; // Bridge Domain ID this peer belongs to, 1-65535
   string src_addr = 2; // Outer IPv6 source address for SRv6 encap
-  repeated string segments = 3; // Segment list to reach this PE
-  Srv6HeadendBehavior mode = 4; // Headend mode (default: H_ENCAPS_L2, or H_ENCAPS_L2_RED for Reduced SRH)
+  repeated string segments = 3; // Segment list to reach this PE: 1-10 IPv6 addresses
+  // Headend mode: H_ENCAPS_L2 (also when UNSPECIFIED), H_ENCAPS_L2_RED, or
+  // a headend_l2 plugin slot (16-31), which unicast frames to this peer
+  // are sent through. BUM copies to the peer are encapsulated by vinbero.
+  Srv6HeadendBehavior mode = 4;
   string esi = 5; // RFC 7432 Ethernet Segment Identifier this peer attaches to (empty=single-homing)
 }
 
@@ -714,12 +717,17 @@ service HeadendL2Service {
 // When bd_id is 0, all frames are encapsulated directly (P2P mode, no MAC learning).
 // When bd_id > 0, MAC learning and FDB-based forwarding are enabled (P2MP mode).
 message HeadendL2 {
-  uint32 vlan_id = 1; // VLAN ID to match (0 for untagged traffic)
+  uint32 vlan_id = 1; // VLAN ID to match, 0-4095 (0 for untagged traffic)
   string src_addr = 2; // Outer IPv6 source address for SRv6 encap
-  repeated string segments = 3; // SRv6 segment list
-  uint32 bd_id = 4; // Bridge Domain ID; 0 = direct encap (no BD), >0 = MAC learning enabled
+  // SRv6 segment list, at most 10 IPv6 addresses. Required when bd_id is
+  // 0; a circuit in a bridge domain sends with its BD peers' segments.
+  repeated string segments = 3;
+  uint32 bd_id = 4; // Bridge Domain ID, 0-65535; 0 = direct encap (no BD), >0 = MAC learning enabled
   string interface_name = 5; // Customer-facing interface name (resolved to ifindex internally)
-  Srv6HeadendBehavior mode = 6; // Headend mode (default: H_ENCAPS_L2, or H_ENCAPS_L2_RED for Reduced SRH)
+  // Headend mode: H_ENCAPS_L2 (also when UNSPECIFIED) or H_ENCAPS_L2_RED.
+  // Other modes, plugin slots included, are refused; a headend_l2 plugin
+  // is selected by the mode of a BdPeer.
+  Srv6HeadendBehavior mode = 6;
   string esi = 7; // RFC 7432 Ethernet Segment Identifier of the local AC (empty=single-homing)
 }
 

@@ -29,18 +29,7 @@ func (s *BdPeerServer) BdPeerCreate(
 	}
 
 	for _, peer := range req.Msg.Peers {
-		// Range-check before the uint16 cast: a wrapped bd_id would install
-		// the peer into a different bridge domain than the caller asked for.
-		if peer.BdId > math.MaxUint16 {
-			resp.Errors = append(resp.Errors, &v1.OperationError{
-				TriggerPrefix: fmt.Sprintf("bd_%d", peer.BdId),
-				Reason:        fmt.Sprintf("bd_id %d out of range (max %d)", peer.BdId, math.MaxUint16),
-			})
-			continue
-		}
-		bdID := uint16(peer.BdId)
-
-		entry, err := s.protoToEntry(peer)
+		entry, err := bdPeerEntry(peer)
 		if err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
 				TriggerPrefix: fmt.Sprintf("bd_%d", peer.BdId),
@@ -48,6 +37,7 @@ func (s *BdPeerServer) BdPeerCreate(
 			})
 			continue
 		}
+		bdID := entry.BdId
 
 		esi, err := bpf.ParseValidESI(peer.Esi)
 		if err != nil {
@@ -181,6 +171,18 @@ func bdPeerFreedReplay(request func([]bgp.Family)) func() {
 	return func() { request([]bgp.Family{bgp.FamilyEVPN}) }
 }
 
-func (s *BdPeerServer) protoToEntry(peer *v1.BdPeer) (*bpf.HeadendEntry, error) {
-	return buildL2HeadendEntry(peer.SrcAddr, peer.Segments, peer.Mode, peer.BdId)
+// bdPeerEntry builds the entry of a BD peer. Bridge domain 0 is the
+// circuits without one, which never look a peer up, so a peer there is
+// refused. The data plane sends unicast to the peer with its mode
+// (H_ENCAPS_L2, H_ENCAPS_L2_RED or a headend_l2 plugin slot) and each BUM
+// copy with its segments, so a peer needs at least one.
+func bdPeerEntry(peer *v1.BdPeer) (*bpf.HeadendEntry, error) {
+	if peer.BdId == 0 {
+		return nil, fmt.Errorf("bd_id 0 is the circuits without a bridge domain, which use no peer: use 1..%d", maxBdID)
+	}
+	m, err := l2HeadendMode(peer.Mode, true)
+	if err != nil {
+		return nil, err
+	}
+	return buildL2HeadendEntry(peer.SrcAddr, peer.Segments, m, peer.BdId, 1)
 }

@@ -332,27 +332,44 @@ func (s *HeadendL2Server) HeadendL2Get(
 	return connect.NewResponse(resp), nil
 }
 
-// buildL2HeadendEntry builds a HeadendEntry from L2 headend parameters.
-// Shared by HeadendL2Server and BdPeerServer.
-func buildL2HeadendEntry(srcAddrStr string, segments []string, mode v1.Srv6HeadendBehavior, bdID uint32) (*bpf.HeadendEntry, error) {
+// l2HeadendMode is the mode an L2 entry stores. UNSPECIFIED is
+// H_ENCAPS_L2. Otherwise the mode must have a program in headend_l2_progs:
+// H_ENCAPS_L2, H_ENCAPS_L2_RED or, with allowPlugin, a plugin slot.
+//
+// A circuit takes the two built-in modes only. The dispatcher looks a
+// circuit up by its mode and treats any other mode as no circuit, so the
+// frames would go on unencapsulated and no BUM copy would leave. A
+// headend_l2 plugin runs from the mode of the BD peer the dispatcher
+// encapsulates towards, which is why a peer may name a slot.
+func l2HeadendMode(mode v1.Srv6HeadendBehavior, allowPlugin bool) (uint8, error) {
+	if mode == v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_UNSPECIFIED {
+		return uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), nil
+	}
+	m, err := headendMode(bpf.MapTypeHeadendL2, mode)
+	if err != nil {
+		return 0, err
+	}
+	if isHeadendPluginSlot(m) && !allowPlugin {
+		return 0, fmt.Errorf("mode %d is a plugin slot: a circuit takes H_ENCAPS_L2 or H_ENCAPS_L2_RED, "+
+			"and a headend_l2 plugin runs from the mode of a BD peer", m)
+	}
+	return m, nil
+}
+
+// buildL2HeadendEntry builds an L2 entry with mode m, bridge domain bdID
+// and at least minSegments segments.
+func buildL2HeadendEntry(srcAddrStr string, segments []string, m uint8, bdID uint32, minSegments int) (*bpf.HeadendEntry, error) {
 	if bdID > maxBdID {
 		return nil, fmt.Errorf("bd_id %d out of range (max %d)", bdID, maxBdID)
 	}
-	srcAddr, err := bpf.ParseIPv6(srcAddrStr)
+	srcAddr, err := parseSRv6Addr("src_addr", srcAddrStr)
 	if err != nil {
 		return nil, err
 	}
-
-	segs, numSegments, err := bpf.ParseSegments(segments)
+	segs, numSegments, err := parseSRv6Segments(segments, minSegments)
 	if err != nil {
 		return nil, err
 	}
-
-	m := uint8(mode)
-	if mode == v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_UNSPECIFIED {
-		m = uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
-	}
-
 	return &bpf.HeadendEntry{
 		Mode:        m,
 		NumSegments: numSegments,
@@ -362,12 +379,28 @@ func buildL2HeadendEntry(srcAddrStr string, segments []string, mode v1.Srv6Heade
 	}, nil
 }
 
-// protoToEntry converts a protobuf HeadendL2 to a BPF map entry
-func (s *HeadendL2Server) protoToEntry(headend *v1.HeadendL2) (*bpf.HeadendEntry, error) {
+// circuitEntry builds the entry of an L2 circuit. A circuit without a
+// bridge domain encapsulates every frame with its own segments, so it
+// needs one. A circuit in a bridge domain sends with the segments of the
+// BD peers, and may have none.
+func circuitEntry(headend *v1.HeadendL2) (*bpf.HeadendEntry, error) {
 	if headend.VlanId > maxVLANID {
 		return nil, fmt.Errorf("vlan_id %d out of range (0..%d)", headend.VlanId, maxVLANID)
 	}
-	return buildL2HeadendEntry(headend.SrcAddr, headend.Segments, headend.Mode, headend.BdId)
+	m, err := l2HeadendMode(headend.Mode, false)
+	if err != nil {
+		return nil, err
+	}
+	minSegments := 0
+	if headend.BdId == 0 {
+		minSegments = 1
+	}
+	return buildL2HeadendEntry(headend.SrcAddr, headend.Segments, m, headend.BdId, minSegments)
+}
+
+// protoToEntry converts a protobuf HeadendL2 to a BPF map entry
+func (s *HeadendL2Server) protoToEntry(headend *v1.HeadendL2) (*bpf.HeadendEntry, error) {
+	return circuitEntry(headend)
 }
 
 // entryToProto converts a BPF map entry to a protobuf HeadendL2
