@@ -982,3 +982,36 @@ func TestEncapNeighKeeperHandsAnEntryToTheBUMSlots(t *testing.T) {
 		t.Errorf("the entry after the slot gave it up and the destination moved: %+v found %v, %v; want it kept", n, ok, err)
 	}
 }
+
+// With its neighbour hook turned off, the BUM sync keeps nothing resolved:
+// it gives up what the slots kept, and a next hop it failed to keep
+// resolved before asks for no more retries.
+func TestBumForgetsItsNexthopsWithoutANeighbourHook(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumnohook")
+	nexthop := net.ParseIP("fd00::1")
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: up, Nexthop: nexthop}, nil
+	}, zap.NewNop())
+	var released []string
+	s.SetNeighKeeper(func(uint32, net.IP) error { return unix.ENOBUFS })
+	s.SetNeighRelease(func(ifindex uint32, ip net.IP) { released = append(released, neighKey(ifindex, ip)) })
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncBD(bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+	if !s.retryPending() {
+		t.Fatal("a next hop that could not be kept resolved is not retried")
+	}
+	s.SetNeighKeeper(nil)
+	if err := s.SyncBD(bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+	if s.retryPending() {
+		t.Error("a retry is pending with the neighbour hook off")
+	}
+	if want := []string{neighKey(up, nexthop)}; !slices.Equal(released, want) {
+		t.Errorf("released %v with the neighbour hook off, want %v", released, want)
+	}
+}

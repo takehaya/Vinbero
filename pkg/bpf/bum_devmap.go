@@ -930,10 +930,11 @@ func (s *BumDevmapSync) failBDLocked(bdID uint16, err error) error {
 // ones as well. seen dedupes the (device, next hop) pairs of one rebuild: each
 // is a dump of the device's neighbours.
 func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[string]error) {
+	delete(s.neighFailed, bd)
 	if s.keepNeigh == nil {
+		delete(s.neighsOf, bd) // nothing kept: given up (releaseUnusedNeighsLocked)
 		return
 	}
-	delete(s.neighFailed, bd)
 	now := map[uint16][]BumUplink{}
 	for _, sl := range slots {
 		now[sl.index] = append([]BumUplink{{Ifindex: sl.uplink, Nexthop: sl.nexthop}}, sl.others...)
