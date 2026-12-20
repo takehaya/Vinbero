@@ -137,9 +137,8 @@ type Exporter struct {
 	// (server.VrfBgpServer serializes that). mu guards the in-memory maps for the
 	// brief windows EnableVRF / OnRoute hold it; opMu spans a whole runtime mutate.
 	opMu sync.Mutex
-	// stopped is set under opMu when Stop begins, so AddVRF stops launching replay
-	// dumps. Without it a VrfBgpBind racing shutdown could dumpWG.Go (Add from a
-	// zero counter) after Stop's dumpWG.Wait -- a sync.WaitGroup misuse.
+	// stopped is set under opMu when Stop begins, so AddVRF refuses to enable
+	// a VRF (install its SIDs) that Close would no longer see.
 	stopped     bool
 	advertiser  bgp.RouteAdvertiser
 	sidOps      SidOps
@@ -159,11 +158,6 @@ type Exporter struct {
 	vrfs        map[string]*vrfState
 	byTable     map[uint32]*vrfState
 	underlay    *underlayState // non-nil once Start enables underlay advertise
-	// dumpWG tracks in-flight asynchronous replay dumps: AddVRF kicks DumpTable
-	// on a goroutine so the RPC handler does not block on a large table walk, and
-	// Stop waits on this before withdrawing so a late dump cannot re-advertise
-	// after Close.
-	dumpWG sync.WaitGroup
 	// retained holds the service SIDs an earlier run installed, under a
 	// graceful restart (SetRetainedSIDs); nil otherwise. With it, EnableVRF
 	// takes a VRF's earlier SIDs back, and a failed start leaves what it
@@ -189,7 +183,7 @@ type Exporter struct {
 	// holds the routes of claimed-behavior VRFs whose withdrawal failed in
 	// DisableVRF or Close, keyed by wire identity. The retry timer works
 	// through them; retrying is set while it runs. Guarded by mu.
-	dirtyVRFs    map[string]struct{}
+	dirtyVRFs       map[string]struct{}
 	pendingWithdraw map[bgp.RouteKey]pendingClaimedWithdraw
 	retryTimer      *time.Timer
 	retryGen        uint64
@@ -232,7 +226,7 @@ func New(advertiser bgp.RouteAdvertiser, sidOps SidOps, locators *locator.Manage
 		vrfs:        make(map[string]*vrfState),
 		byTable:     make(map[uint32]*vrfState),
 		// For VRFs bound to a claimed endpoint behavior (claimed.go).
-		dirtyVRFs:    make(map[string]struct{}),
+		dirtyVRFs:       make(map[string]struct{}),
 		pendingWithdraw: make(map[bgp.RouteKey]pendingClaimedWithdraw),
 	}
 	// Nest the watcher's logger under bgp.export so its lines are attributable.
@@ -365,13 +359,11 @@ func (e *Exporter) Detach() {
 	e.halt(true)
 }
 
-// halt stops the route watcher and waits for the replay dumps in flight, so
-// nothing advertises after it returns. detached is true for Detach.
+// halt stops the route watcher, which lists the tables AddVRF registers,
+// so nothing advertises after it returns. detached is true for Detach.
 func (e *Exporter) halt(detached bool) {
-	// Flip stopped under opMu first so no AddVRF can launch a new replay dump
-	// after this point: every dumpWG.Go runs while opMu is held, and AddVRF
-	// rechecks stopped under the same opMu, so dumpWG.Wait below cannot race a
-	// dumpWG.Go.
+	// Flip stopped under opMu first so no AddVRF enables a VRF after this
+	// point: AddVRF checks stopped under the same opMu.
 	e.opMu.Lock()
 	e.stopped = true
 	e.opMu.Unlock()
@@ -383,10 +375,10 @@ func (e *Exporter) halt(detached bool) {
 	e.detached = detached
 	e.stopRetryTimerLocked()
 	e.mu.Unlock()
+	// The watcher's goroutine also lists the tables registered at runtime
+	// (SyncTable), so once it has stopped no listing re-advertises a prefix
+	// after Close drains it.
 	e.watcher.Stop()
-	// Wait for any in-flight runtime replay dumps to finish before withdrawing,
-	// so a late DumpTable cannot re-advertise a prefix after Close drains it.
-	e.dumpWG.Wait()
 }
 
 // EnableVRF makes b's local prefixes eligible for auto advertise and
@@ -579,7 +571,7 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
 	if e.stopped {
-		// Stop has begun; refuse new enablement so no dumpWG.Go races dumpWG.Wait.
+		// Stop has begun; refuse new enablement, which Close would not undo.
 		return fmt.Errorf("exporter is shutting down")
 	}
 	// Idempotent re-bind: if the VRF is already enabled and nothing that affects its
@@ -654,9 +646,9 @@ func (e *Exporter) vrfAdvertiseUnchanged(b vrfbgp.Binding) bool {
 
 // enableAndWatch enables one VRF binding and registers its table with the
 // watcher, disabling the VRF on a RegisterTable failure so no SID leaks. With
-// replay=true it also dumps the table's existing routes -- needed for a runtime
-// add, where the watcher's replay of the existing routes (which only runs at
-// Start) did not cover a table registered now. The boot path (Start) passes
+// replay=true it also has the watcher list the table's existing routes --
+// needed for a runtime add, where the watcher's listing at Start did not
+// cover a table registered now. The boot path (Start) passes
 // replay=false: that replay already covers every table registered before Start.
 func (e *Exporter) enableAndWatch(b vrfbgp.Binding, replay bool) error {
 	table, err := e.EnableVRF(b)
@@ -668,23 +660,12 @@ func (e *Exporter) enableAndWatch(b vrfbgp.Binding, replay bool) error {
 		return err
 	}
 	if replay {
-		// Replay the table's existing routes on a goroutine so a VrfBgpBind
-		// RPC returns without blocking on a full table walk. The live watch
-		// covers anything that changes after RegisterTable, so the dump only
-		// backfills pre-existing routes. A dump failure is non-fatal; Stop
-		// waits on dumpWG so a late dump cannot outlive Close.
-		//
-		// Narrow remaining window: a route in the snapshot but deleted before
-		// the dump delivers it can be re-advertised stale if the live
-		// RTM_DELROUTE processed before the replay add. OnRoute's dedup stops
-		// the obvious double-advertise; closing the rare stale case fully
-		// would need per-route generation tracking.
-		e.dumpWG.Go(func() {
-			if err := e.watcher.DumpTable(table); err != nil {
-				e.logger.Warn("dump existing routes for runtime VRF",
-					zap.String("vrf", b.VRFName), zap.Uint32("table", table), zap.Error(err))
-			}
-		})
+		// Have the watcher list the table's existing routes. It does so on
+		// its own goroutine, so a VrfBgpBind RPC returns without waiting for
+		// a full table walk, between two route events, under this
+		// registration: a listing that a re-bind overtakes delivers nothing.
+		// A listing that fails is retried.
+		e.watcher.SyncTable(table)
 	}
 	return nil
 }
