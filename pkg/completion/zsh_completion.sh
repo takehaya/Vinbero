@@ -9,7 +9,9 @@ compdef _{{prog}} {{prog}}
 # being evaluated: quotes, backslashes, a leading "~", braces, $name, ${name}
 # and ${name[@]} take effect as in the shell; a word with anything else, such as
 # $(...), or with a variable that is unset or that a local of the completion
-# system hides, is passed to the program as typed. The README says where zsh
+# system hides, is passed to the program as typed. So is a word that IFS would
+# split or join, since IFS is such a local: with sh_word_split one with a
+# variable outside quotes, and one with ${name[*]}. The README says where zsh
 # itself evaluates the word under the cursor.
 
 # Matches a word whose expansion runs nothing: plain characters, backslash
@@ -38,12 +40,14 @@ __{{prog}}_matches() {
 
 # __{{prog}}_unquote sets __vinbero_completion_text to the word $1 with a blank
 # for each escape and single-quoted part and the text of each double-quoted part
-# between blanks. The locals keep the user's match, which a word may use.
+# between blanks, and __vinbero_completion_bare to the word with a blank for
+# each of them. The locals keep the user's match, which a word may use.
 __{{prog}}_unquote() {
 	setopt localoptions extendedglob
 	local -a match mbegin mend
 	local __vinbero_completion_token='(\\?|'\''[^'\'']#'\''|$'\''([^'\''\\]|\\?)#'\''|"(([^"\\]|\\?)#)")'
 	__vinbero_completion_text=${1//(#b)${~__vinbero_completion_token}/ $match[3] }
+	__vinbero_completion_bare=${1//${~__vinbero_completion_token}/ }
 }
 
 # __{{prog}}_visible reports whether each variable that the text
@@ -64,11 +68,19 @@ __{{prog}}_visible() {
 	done
 }
 
+# __{{prog}}_ifs reports whether the expansion of the word $1 depends on IFS:
+# with sh_word_split, through a variable outside quotes, and through
+# ${name[*]}. The completion system hides the user's IFS behind a local.
+__{{prog}}_ifs() {
+	[[ $1 == *\[\*\]* ]] ||
+		[[ ${_comp_caller_options[shwordsplit]-} == on && $__vinbero_completion_bare == *\$[A-Za-z_\{]* ]]
+}
+
 # __{{prog}}_expand appends the fields of the word $1 to __vinbero_completion_args,
 # or the word as typed when its expansion could run something or fails.
 __{{prog}}_expand() {
 	setopt localoptions noglob
-	local __vinbero_completion_option __vinbero_completion_text
+	local __vinbero_completion_option __vinbero_completion_text __vinbero_completion_bare
 	__{{prog}}_unquote "$1"
 	# The completion system has set these options its own way. Expand as the
 	# user's shell would.
@@ -81,7 +93,7 @@ __{{prog}}_expand() {
 	done
 	# "~[name]" calls a function of the user.
 	if [[ $1 != "#"* && $1 != "~["* ]] && __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" &&
-		__{{prog}}_visible && eval "__{{prog}}_append $1" 2>/dev/null; then
+		__{{prog}}_visible && ! __{{prog}}_ifs "$1" && eval "__{{prog}}_append $1" 2>/dev/null; then
 		return
 	fi
 	__vinbero_completion_args+=("$1")
