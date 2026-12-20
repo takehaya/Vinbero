@@ -464,8 +464,8 @@ func groupFingerprint(ms []*vpnPath, src [16]byte) []string {
 // earlier takes the locator's new prefix if it changed, and so do the EVPN
 // peers and aliasing groups (an EVPN route that could not be written is not
 // tracked, so the caller replays the EVPN loc-rib for those); a write or
-// removal that failed is retried, including the kernel routes of pending
-// unicast prefixes (unicastHeld). Without the source locator the work that
+// removal that failed is retried, except those of kernel routes
+// (ReconcileUnicast). Without the source locator the work that
 // needs no source still runs: removals, dissolves, GTP4-embed downlinks and
 // membership changes of entries already written (with the source they
 // carry). It returns a *TrackedWriteError when some write still failed, so
@@ -506,9 +506,8 @@ func (a *Applier) ReconcileTracked() error {
 	a.evpn.writeFailed = false
 	a.evpnMu.Unlock()
 
-	unicastFailed := a.retryPendingUnicast()
-	if vpnFailed+mupFailed+evpnFailed+unicastFailed > 0 {
-		return &TrackedWriteError{VPN: vpnFailed, MUP: mupFailed, EVPN: evpnFailed, Unicast: unicastFailed}
+	if vpnFailed+mupFailed+evpnFailed > 0 {
+		return &TrackedWriteError{VPN: vpnFailed, MUP: mupFailed, EVPN: evpnFailed}
 	}
 	return nil
 }

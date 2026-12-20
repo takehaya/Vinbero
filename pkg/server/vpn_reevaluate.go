@@ -54,6 +54,41 @@ type trackedRetrySetter interface {
 	SetTrackedRetry(func())
 }
 
+// unicastRetrier is the part of *apply.Applier that writes the kernel routes
+// of unicast prefixes again after a failure, and reports such failures.
+type unicastRetrier interface {
+	ReconcileUnicast() error
+	SetUnicastRetry(func())
+}
+
+// buildReplayers builds the replayer of the loc-rib and the tracked state, and
+// the one of the kernel routes, when BGP is on.
+func (s *Server) buildReplayers() {
+	if s.vpnReplay == nil {
+		return
+	}
+	var tracked func() error
+	if s.tracked != nil {
+		tracked = s.tracked.ReconcileTracked
+	}
+	s.replayer = newVPNReplayer(s.vpnReplay, tracked, s.logger)
+	if u, ok := s.tracked.(unicastRetrier); ok {
+		// It is never asked for a replay, only for its tracked pass.
+		s.unicastReplayer = newVPNReplayer(nil, u.ReconcileUnicast, s.logger.Named("unicast"))
+	}
+}
+
+// wireRetries has the applier ask the replayers for a pass when a write fails
+// outside one.
+func (s *Server) wireRetries() {
+	if r, ok := s.tracked.(trackedRetrySetter); ok && s.replayer != nil {
+		r.SetTrackedRetry(s.replayer.requestTrackedAfterFailure)
+	}
+	if u, ok := s.tracked.(unicastRetrier); ok && s.unicastReplayer != nil {
+		u.SetUnicastRetry(s.unicastReplayer.requestTrackedAfterFailure)
+	}
+}
+
 // sourceLocatorHooks wraps the locator add and delete with what the BGP
 // source locator (bgp.global.source_locator) needs. Every headend entry the
 // applier writes takes its encapsulation source from that locator, and the

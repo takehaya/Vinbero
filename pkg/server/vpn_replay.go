@@ -54,6 +54,11 @@ const (
 // backoff wait, and starts a fresh series; a request caused by a failed write
 // does not (see requestTrackedAfterFailure). Requests made while a pass runs
 // are merged into the next one.
+//
+// Everything one replayer retries shares its series and its cool-down, so
+// failures that can last go to a replayer of their own: the server has one for
+// the kernel routes of unicast prefixes, whose tracked pass is
+// apply.Applier.ReconcileUnicast, and which is asked for no replay.
 type vpnReplayer struct {
 	replay func([]bgp.Family) error // runs the tracked pass after the replay
 	// tracked runs the tracked pass alone; nil turns tracked-only retries
