@@ -118,7 +118,7 @@ func savedLocators(res *netresource.ResourceManager) ([]locator.Locator, error) 
 // restores the functions a plugin holds) and the config's locators. The
 // config wins: a saved locator with the name of one in bgp.locators, or the
 // prefix of one the config registered, is not restored and is removed from
-// the state file. So is one with an IPv4-mapped prefix, which an earlier
+// the state file. So is one that mints IPv4-mapped SIDs, which an earlier
 // version registered. Any other refusal stops the start: a create over the API
 // would have been refused the same way, so the state file needs repair. The
 // locators are restored whether BGP is enabled or not, as LocatorService
@@ -143,9 +143,10 @@ func restoreLocators(mgr *locator.Manager, saved []locator.Locator, configNames 
 			dropped++
 			continue
 		}
-		if loc.Prefix.Addr().Is4In6() {
-			lg.Warn("the locator saved from the API has an IPv4-mapped prefix, whose SIDs cannot be installed; it is not restored and is removed from the state file",
-				zap.String("locator", loc.Name), zap.String("prefix", loc.Prefix.String()))
+		// Its structure was checked when the state file was read.
+		if err := loc.Validate(); err != nil {
+			lg.Warn("SIDs of the locator saved from the API cannot be installed; it is not restored and is removed from the state file",
+				zap.String("locator", loc.Name), zap.Error(err))
 			dropped++
 			continue
 		}

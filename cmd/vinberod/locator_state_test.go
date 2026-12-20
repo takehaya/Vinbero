@@ -230,8 +230,9 @@ func TestLocatorRestart_DropsAnIPv4MappedLocator(t *testing.T) {
 		t.Fatal(err)
 	}
 	mapped := netresource.ManagedLocator{Name: "MAPPED", Prefix: "::ffff:10.0.0.0/112", BlockLen: 96, NodeLen: 16, FunctionLen: 16, Behavior: "classic", FunctionAutoStart: 1, FunctionAutoEnd: 9}
+	covering := netresource.ManagedLocator{Name: "COVERING", Prefix: "::/80", BlockLen: 64, NodeLen: 16, FunctionLen: 16, ArgumentLen: 32, Behavior: "classic", FunctionAutoStart: 1, FunctionAutoEnd: 9}
 	good := netresource.ManagedLocator{Name: "GOOD", Prefix: "fd00:1::/48", BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64, Behavior: "classic", FunctionAutoStart: 1, FunctionAutoEnd: 9}
-	if err := res.SaveRuntimeLocators([]netresource.ManagedLocator{mapped, good}); err != nil {
+	if err := res.SaveRuntimeLocators([]netresource.ManagedLocator{mapped, covering, good}); err != nil {
 		t.Fatal(err)
 	}
 	loc, err := recordToLocator(mapped)
