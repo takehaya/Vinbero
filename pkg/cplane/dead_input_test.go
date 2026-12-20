@@ -229,6 +229,61 @@ func TestLateDropStopsAtASuccessfulUnregistration(t *testing.T) {
 	}
 }
 
+// A registration with another configuration does not keep its
+// predecessor's outputs: with no persistent local SID to keep, its prune
+// flushes the owner state, and a drop a generation before it reports late
+// reaches nothing.
+func TestLateDropStopsAtTheFlushOfAChangedRegistration(t *testing.T) {
+	m, src, ops, deliver, emitted := lateDropAfterReplacement(t)
+	b := current(m)
+	src.mu.Lock()
+	src.snapshotErr = nil
+	src.mu.Unlock()
+	reg := b.reg
+	// The same settings in other bytes: not the configuration b ran with.
+	reg.Config = []byte(customGroupsConfig + " ")
+	if err := m.Register(context.Background(), reg); err != nil {
+		t.Fatal(err)
+	}
+	c := current(m)
+	waitDelivered(t, m, c.name)
+	if !installed(ops, "10.1.0.0/24") || installed(ops, "10.1.9.0/24") {
+		t.Fatalf("setup: the changed registration did not start afresh: %v", v4(ops))
+	}
+	var marked atomic.Bool
+	m.mu.Lock()
+	m.beforeLateLoss = func(next *plugin) { marked.Store(marked.Load() || next == c) }
+	m.mu.Unlock()
+	deliver()
+	<-emitted
+	if marked.Load() {
+		t.Fatal("the late loss was marked on the changed registration")
+	}
+	if !installed(ops, "10.1.0.0/24") {
+		t.Fatalf("the late loss removed the changed registration's group: %v", v4(ops))
+	}
+	if _, fault, pending := c.ops.InputState(); fault != "" || pending {
+		t.Fatalf("the late loss left fault %q, cleanup pending %t", fault, pending)
+	}
+}
+
+// A flush that removed all of the owner's state leaves no cleanup pending:
+// an unregistration whose store removal fails after it keeps the plugin
+// without one.
+func TestFlushEndsThePendingCleanup(t *testing.T) {
+	p, _ := compositionOps(t)
+	p.die("injected failure")
+	if _, _, pending := p.InputState(); !pending {
+		t.Fatal("setup: the stop left no cleanup pending")
+	}
+	if err := p.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, fault, pending := p.InputState(); pending || fault != "injected failure" {
+		t.Fatalf("after the flush: fault %q, cleanup pending %t", fault, pending)
+	}
+}
+
 // A loss that lands while the host is stopping the plugin, which waits for
 // a host operation holding the apply lock, does not replace the cause.
 func TestLossWhileThePluginDiesKeepsTheCause(t *testing.T) {

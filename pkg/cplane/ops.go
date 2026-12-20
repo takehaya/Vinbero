@@ -1755,6 +1755,13 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 	return removed + drained, false, err
 }
 
+// pruneFlushesOwner reports whether PruneOutOfScope removes all of the
+// owner's state (Flush): a plugin with an input policy and no persistent
+// local SIDs to keep.
+func (p *PluginOps) pruneFlushesOwner() bool {
+	return p.strictInputs && (p.localSIDs == nil || p.localSIDs.inventory == nil)
+}
+
 // PruneOutOfScope removes state this owner's capabilities or scope no longer
 // cover, and reports how much it removed. Revoking a capability must retract its
 // state here: the replacement guest cannot declare even an empty set of that kind.
@@ -1772,7 +1779,7 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 // declared is pruned.
 func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	if p.strictInputs {
-		if p.localSIDs != nil && p.localSIDs.inventory != nil {
+		if !p.pruneFlushesOwner() {
 			return p.pruneStrictPreservingPersistentLocalSIDs(ctx)
 		}
 		if err := p.Flush(); err != nil {
@@ -2149,9 +2156,13 @@ func (p *PluginOps) Flush() error {
 	if firstErr == nil {
 		// Only now is nothing left that the groups states describe; a
 		// failed flush keeps them, as what they describe may still be
-		// installed.
+		// installed. Nor is an input cleanup owed any more: an
+		// unregistration whose store removal fails after this keeps the
+		// plugin without showing a cleanup pending.
 		p.mu.Lock()
 		p.endGroupStateLocked()
+		p.inputCleanupPending = false
+		p.inputCleanupStrict = false
 		p.mu.Unlock()
 	}
 	return firstErr
