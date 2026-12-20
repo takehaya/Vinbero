@@ -212,9 +212,9 @@ func TestLossWhileThePluginDiesKeepsTheCause(t *testing.T) {
 	}
 }
 
-// A loss that reaches a plugin whose unregistration could not remove its
-// state, having read it as running before, leaves its stats alone, and the
-// next registration still flushes what is left.
+// A drop reported after an unregistration that could not remove the
+// plugin's state leaves its stats alone, and the next registration still
+// flushes what is left.
 func TestLossAfterAFailedUnregistrationMakesTheTakeoverFlush(t *testing.T) {
 	m, _, ops, _, p := deadSetup(t, BackendNative)
 	ops.failDelete("10.1.0.0/24")
@@ -224,7 +224,7 @@ func TestLossAfterAFailedUnregistrationMakesTheTakeoverFlush(t *testing.T) {
 	if p.ops.hasStrictInputFault() {
 		t.Fatal("setup: the takeover flushes without a loss")
 	}
-	p.ops.noteInputLoss()
+	p.worker.onDrop(m.routeBatch(vpnPath(t, "10.1.0.0/24", "fd00:2::99")))
 	if _, fault, pending := p.ops.InputState(); fault != "" || pending {
 		t.Fatalf("the loss left fault %q, cleanup pending %t", fault, pending)
 	}
@@ -286,7 +286,8 @@ func TestConcurrentRetriesEndTheDeadCleanupOnce(t *testing.T) {
 	retries.Go(p.ops.retryInputCleanup) // the sweeper
 	// Both wait for the lock now. Taken again after they waited a while, it
 	// goes to them in turn, so the second retry gets it as soon as the
-	// first lets go of it.
+	// first lets go of it. One that starts late misses the race, which
+	// cannot fail the test.
 	time.Sleep(5 * time.Millisecond)
 	m.applyMu.Unlock()
 	m.applyMu.Lock()
@@ -321,7 +322,8 @@ func TestCleanupDecidedBeforeTheDeathEndsTheRemoval(t *testing.T) {
 				defer close(done)
 				cleanup(p.ops)
 			}()
-			// Let it read the state and reach the lock.
+			// Let it read the state and reach the lock. A late start misses
+			// the race, which cannot fail the test.
 			time.Sleep(10 * time.Millisecond)
 			p.ops.mu.Lock()
 			p.ops.dieAsHolderLocked("injected failure")

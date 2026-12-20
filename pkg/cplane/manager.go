@@ -2375,9 +2375,8 @@ func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
 		m.replacedUnhandled(p)
 		return
 	}
-	if p.isDead() {
-		return
-	}
+	// A dead plugin's input state does not change, but the loss still makes
+	// a takeover unclean (failedAfterStopLocked).
 	switch {
 	case p.reg.Input == nil:
 	case unidentified:
@@ -2415,7 +2414,7 @@ func (m *Manager) replacedUnhandled(p *plugin) {
 	current := m.plugins[p.name]
 	hook := m.beforeLateLoss
 	m.mu.Unlock()
-	if current == nil || current == p || current.reg.Input == nil || current.isDead() {
+	if current == nil || current == p || current.reg.Input == nil {
 		return
 	}
 	if hook != nil {

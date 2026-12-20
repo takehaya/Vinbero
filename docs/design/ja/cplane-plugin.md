@@ -1446,7 +1446,7 @@ capability が何であれ観測と log だけをする plugin として起動�
   広告、service entry、headend (group を含む)、local SID を消し、lease も返します。
   この plugin の出力は入力から導いたもので、入力を読む plugin が居なくなると古くなる一方だからです。
   止めた時点で host は plugin の宣言を受け付けなくなるので、止めた instance の宣言は、その前に始めた transaction も含めて適用しません。
-  削除が失敗したら、成功するまで worker の 15 秒の timer で再試行します。stats の `cleanup_pending` は、止めた時点から削除が成功するまで true です。
+  削除が失敗したら、成功するまで worker の 15 秒の timer で再試行します。stats の `cleanup_pending` は、止めた時点から削除が成功するまで true です (登録の更新で引継ぎを終える前に止まったときは、引継ぎが終わる時点から)。
   止めた後に届いた入力の喪失、不正な入力、queue に残っていた replay は、記録した入力障害 (`input_fault`) を変えず、新しい cleanup も発生させません。
   local SID は、ほかの削除がすべて成功してから解放します。入力を失ったときと同じ順序です。
   消し終えると、出力の状態に残っていた group の状態の表示も消えます。

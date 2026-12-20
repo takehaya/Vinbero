@@ -1665,6 +1665,7 @@ func (p *PluginOps) removalFailed() {
 func (p *PluginOps) fenceLocked() {
 	p.inputEpoch++
 	p.inputReady = false
+	p.inputReplaying = false
 	p.published = false
 	p.compositionValid = false
 	p.latestComposition = nil
