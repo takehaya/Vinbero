@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/vishvananda/netlink"
 )
 
 type FdbServer struct {
@@ -21,10 +23,16 @@ func NewFdbServer(mapOps *bpf.MapOperations) *FdbServer {
 	return &FdbServer{mapOps: mapOps, linkExists: interfaceExists}
 }
 
-// interfaceExists reports an ifindex no interface of this host has.
+// interfaceExists reports an ifindex no interface of this host has, as
+// errLinkNotFound, or a lookup that failed.
 func interfaceExists(ifindex uint32) error {
-	if _, err := net.InterfaceByIndex(int(ifindex)); err != nil {
-		return fmt.Errorf("oif %d: %w", ifindex, err)
+	_, err := netlink.LinkByIndex(int(ifindex))
+	var nf netlink.LinkNotFoundError
+	if errors.As(err, &nf) {
+		return fmt.Errorf("oif %d: %w", ifindex, errLinkNotFound)
+	}
+	if err != nil {
+		return fmt.Errorf("look up oif %d: %w", ifindex, err)
 	}
 	return nil
 }
@@ -36,8 +44,12 @@ func (s *FdbServer) checkStaticOif(oif uint32) error {
 	if oif == 0 {
 		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("oif is required: the ifindex of the port the MAC is behind"))
 	}
-	if err := s.linkExists(oif); err != nil {
+	err := s.linkExists(oif)
+	if errors.Is(err, errLinkNotFound) {
 		return connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if err != nil {
+		return connect.NewError(connect.CodeInternal, err)
 	}
 	return nil
 }

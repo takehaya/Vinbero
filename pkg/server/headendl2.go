@@ -321,7 +321,7 @@ func (s *HeadendL2Server) HeadendL2Get(
 
 	entry, err := s.mapOps.GetHeadendL2(ifindex, uint16(req.Msg.VlanId))
 	if err != nil {
-		return nil, connect.NewError(connect.CodeNotFound, err)
+		return nil, headendGetError(err)
 	}
 
 	key := bpf.HeadendL2Key{Ifindex: ifindex, VlanId: uint16(req.Msg.VlanId)}
