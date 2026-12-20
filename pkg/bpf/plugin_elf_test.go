@@ -487,6 +487,23 @@ func TestLoadPluginCollectionSpec_SkippedVariablesCostNothing(t *testing.T) {
 	}
 }
 
+// A data section whose Datasec the BTF library cannot look up is loaded
+// without BTF by the parser, and so is taken here.
+func TestLoadPluginCollectionSpec_DatasecNotLookedUp(t *testing.T) {
+	u32 := &btf.Int{Name: "u32", Size: 4}
+	v := btf.VarSecinfo{Size: 4, Type: &btf.Var{Name: "v", Type: u32, Linkage: btf.GlobalVar}}
+	twice := btfSection(t, &btf.Datasec{Name: ".data", Size: 4, Vars: []btf.VarSecinfo{v}},
+		&btf.Datasec{Name: ".data", Size: 4, Vars: []btf.VarSecinfo{v}})
+	data := testSection{name: ".data", typ: elf.SHT_PROGBITS, data: make([]byte, 4), symbol: "v", symbolSize: 4}
+	raw := buildELF(t, twice, data)
+	if _, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(raw)); err != nil {
+		t.Fatalf("the parser refuses the ELF: %v", err)
+	}
+	if _, err := LoadPluginCollectionSpec(raw); err != nil {
+		t.Error(err)
+	}
+}
+
 // Each half of "two kinds together" passes on its own.
 func TestLoadPluginCollectionSpec_CopiesWithinBudget(t *testing.T) {
 	for _, sec := range []testSection{

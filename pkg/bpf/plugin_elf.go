@@ -286,7 +286,8 @@ func isPluginDataSection(name string) bool {
 // BTF lists in a data section under the name of a variable symbol (names);
 // the parser skips the others. The list is walked again for each section of
 // that name. typesSize, the size of all types, stands for those a variable
-// refers to.
+// refers to. Like the parser, it takes a section whose Datasec cannot be
+// looked up as one without BTF, which makes no variables.
 func checkPluginVariables(f *elf.File, types *btf.Spec, names map[string]bool, typesSize int, copies *copyBudget) error {
 	perSection := map[string]int{}
 	variables := 0
@@ -297,11 +298,7 @@ func checkPluginVariables(f *elf.File, types *btf.Spec, names map[string]bool, t
 		count, seen := perSection[sec.Name]
 		if !seen {
 			var vars *btf.Datasec
-			err := types.TypeByName(sec.Name, &vars)
-			if err != nil && !errors.Is(err, btf.ErrNotFound) {
-				return fmt.Errorf("find %s in BTF: %w", sec.Name, err)
-			}
-			if err == nil {
+			if types.TypeByName(sec.Name, &vars) == nil {
 				count = countVariables(vars, names)
 			}
 			perSection[sec.Name] = count
