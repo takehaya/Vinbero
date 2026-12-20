@@ -80,7 +80,8 @@ type PluginServer struct {
 	records *pluginRecords
 	// slotMu serializes what changes a slot's program together with its
 	// record (register, unregister, the start's reload), so two RPCs on one
-	// slot cannot leave a record that disagrees with the slot.
+	// slot cannot leave a record that disagrees with the slot. PluginAuxPurge
+	// takes it too, so it never sees a slot filled but not yet registered.
 	slotMu sync.Mutex
 	// loadFn is load; tests replace it to fail or to stand in for the kernel.
 	loadFn func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error

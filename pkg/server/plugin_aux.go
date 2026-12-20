@@ -193,17 +193,17 @@ func (s *PluginServer) PluginAuxPurge(
 	// against an active slot would nuke the running plugin's working
 	// state with no audit trail.
 	//
-	// RLock is held through FreeAllByOwner — not just across the
-	// registry probe — to close the TOCTOU window between the live
-	// check and the actual zero-write. A concurrent PluginRegister
-	// takes s.mu.Lock() and so blocks until purge completes, keeping
-	// "registry says slot X is empty" and "purge runs on slot X"
-	// indistinguishable from atomic for the duration. Purge is not a
-	// hot-path RPC; stalling Register/Unregister during a multi-ms BPF
-	// map walk is acceptable.
+	// slotMu is held from the check through FreeAllByOwner. A register puts
+	// the program into its slot before it adds it to the registry, so s.mu
+	// alone would let a purge run in between and zero the aux of a plugin
+	// that is already in its slot. Purge is not a hot-path RPC: it may wait
+	// for a register, and a register for it.
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if _, live := s.registry[pluginSlotKey{MapType: msg.MapType, Slot: msg.Slot}]; live {
+	_, live := s.registry[pluginSlotKey{MapType: msg.MapType, Slot: msg.Slot}]
+	s.mu.RUnlock()
+	if live {
 		return nil, connect.NewError(
 			connect.CodeFailedPrecondition,
 			fmt.Errorf("plugin slot %s/%d is still registered; "+

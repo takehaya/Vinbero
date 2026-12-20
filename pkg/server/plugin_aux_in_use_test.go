@@ -2,10 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
+	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
+	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -50,5 +54,66 @@ func TestPluginAux_FreeAndPurgeKeepAnIndexInUse(t *testing.T) {
 	}
 	if err := free(); err != nil {
 		t.Fatalf("free once the SID is gone: %v", err)
+	}
+}
+
+// A register puts the program into its slot and only then adds it to the
+// registry. A purge of that slot in between waits for the register and then
+// refuses, instead of zeroing the aux of the plugin that just went in.
+func TestPluginAuxPurge_WaitsForARegister(t *testing.T) {
+	elf, err := os.ReadFile(recordFixture)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the plugin fixture: make -C sdk/examples/plugin-end")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	m := headendRPCMapOps(t)
+	s := NewPluginServer(m, nil, bpf.ROEnforceWarn, zap.NewNop())
+	const slot = bpf.EndpointPluginBase
+	owner := bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, slot)
+	if _, err := m.AllocPluginAux(owner); err != nil {
+		t.Fatal(err)
+	}
+	inSlot, finish := make(chan struct{}), make(chan struct{})
+	s.loadFn = func(msg *v1.PluginRegisterRequest, _ *ebpf.CollectionSpec) error {
+		close(inSlot) // the program is in its slot, the registry does not say so yet
+		<-finish
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.registry[pluginSlotKey{MapType: msg.MapType, Slot: msg.Index}] = &pluginEntry{program: msg.Program}
+		return nil
+	}
+	registered, purged := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := s.PluginRegister(ctx, connect.NewRequest(&v1.PluginRegisterRequest{
+			MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end", BpfElf: elf}))
+		registered <- err
+	}()
+	select {
+	case <-inSlot:
+	case err := <-registered:
+		t.Fatalf("register did not reach its load: %v", err)
+	}
+	go func() {
+		_, err := s.PluginAuxPurge(ctx, connect.NewRequest(&v1.PluginAuxPurgeRequest{MapType: bpf.MapTypeEndpoint, Slot: slot}))
+		purged <- err
+	}()
+	select {
+	case err := <-purged:
+		t.Errorf("the purge ran while the register was between slot and registry: %v", err)
+		purged <- err
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(finish)
+	if err := <-registered; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-purged; connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Errorf("purge after the register: %v, want FailedPrecondition", err)
+	}
+	if n := m.CountAuxByOwner(owner); n != 1 {
+		t.Errorf("%d aux indices left to the registered plugin, want 1", n)
 	}
 }
