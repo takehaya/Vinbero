@@ -1,6 +1,7 @@
 package completion
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -21,6 +22,8 @@ const (
 	// guardedEnv makes the program run through Run, as vinbero does. By default
 	// it is a plain urfave/cli program, so the scripts are tested on their own.
 	guardedEnv = "COMPLETION_TEST_GUARDED"
+	// bashCompletionPackage is where the bash-completion package is installed.
+	bashCompletionPackage = "/usr/share/bash-completion/bash_completion"
 )
 
 func TestMain(m *testing.M) {
@@ -61,9 +64,16 @@ func testApp() *cli.App {
 }
 
 // bashDriver presses TAB on the last of its arguments, which are the words of
-// the line as typed, separated by a blank.
+// the line as typed, separated by a blank. It fails when the completion
+// function does, as where it calls a function that is not defined: such a
+// script would not complete anything, and so pass every test that wants no
+// command to run.
 const bashDriver = `
 shopt -s expand_aliases
+if [[ -n $COMPLETION_TEST_PACKAGE ]]; then
+	. "$COMPLETION_TEST_PACKAGE" 2>/dev/null
+	declare -F _get_comp_words_by_ref >/dev/null || exit 77 # not for this bash
+fi
 eval "$COMPLETION_TEST_SETUP"
 eval "$COMPLETION_TEST_SCRIPT"
 COMP_WORDS=("$@")
@@ -72,6 +82,11 @@ printf -v COMP_LINE '%s ' "$@"
 COMP_LINE=${COMP_LINE% }
 COMP_POINT=${#COMP_LINE}
 __` + testProg + `_bash_autocomplete
+status=$?
+if [[ $status -gt 1 ]]; then
+	echo "the completion function failed with status $status" >&2
+	exit "$status"
+fi
 printf '%s\n' "${COMPREPLY[@]}"
 `
 
@@ -94,12 +109,23 @@ type testShell struct {
 	args   []string
 	// setup is shell code that runs before the script is loaded.
 	setup string
+	// pkg is the file of a completion package that the shell loads first.
+	pkg string
 }
 
+// binary returns the name of the shell's program.
+func (sh testShell) binary() string {
+	return strings.Fields(sh.name)[0]
+}
+
+// testShells returns bash without the bash-completion package, zsh, and bash
+// with the package.
 func testShells() []testShell {
+	bash := []string{"--norc", "--noprofile", "-c", bashDriver, "bash"}
 	return []testShell{
-		{"bash", RenderBash(testProg), []string{"--norc", "--noprofile", "-c", bashDriver, "bash"}, ""},
-		{"zsh", RenderZsh(testProg), []string{"-f", "-c", zshDriver, "zsh"}, ""},
+		{"bash", RenderBash(testProg), bash, "", ""},
+		{"zsh", RenderZsh(testProg), []string{"-f", "-c", zshDriver, "zsh"}, "", ""},
+		{"bash with bash-completion", RenderBash(testProg), bash, "", bashCompletionPackage},
 	}
 }
 
@@ -107,9 +133,14 @@ func testShells() []testShell {
 // the test when the program ran the command instead of completing it.
 func pressTab(t *testing.T, sh testShell, line ...string) []string {
 	t.Helper()
-	path, err := exec.LookPath(sh.name)
+	path, err := exec.LookPath(sh.binary())
 	if err != nil {
-		t.Skipf("%s is not installed", sh.name)
+		t.Skipf("%s is not installed", sh.binary())
+	}
+	if sh.pkg != "" {
+		if _, err := os.Stat(sh.pkg); err != nil {
+			t.Skipf("%s is not installed", sh.pkg)
+		}
 	}
 	dir, env, ranFile := tabEnvironment(t)
 	cmd := exec.Command(path, append(slices.Clone(sh.args), line...)...)
@@ -117,10 +148,14 @@ func pressTab(t *testing.T, sh testShell, line ...string) []string {
 	cmd.Env = append(env,
 		"COMPLETION_TEST_SETUP="+sh.setup,
 		"COMPLETION_TEST_SCRIPT="+sh.script,
+		"COMPLETION_TEST_PACKAGE="+sh.pkg,
 	)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	if exitErr := (*exec.ExitError)(nil); errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
+		t.Skipf("%s does not load %s", sh.binary(), sh.pkg)
+	}
 	if err != nil {
 		t.Fatalf("%s: %v\n%s", sh.name, err, stderr.String())
 	}

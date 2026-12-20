@@ -18,8 +18,6 @@ type interactiveShell struct {
 	setup string
 }
 
-var bashCompletionPackage = "/usr/share/bash-completion/bash_completion"
-
 func interactiveShells() []interactiveShell {
 	bash := `PS1='$ '
 set -o emacs
