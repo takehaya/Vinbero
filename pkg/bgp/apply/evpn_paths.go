@@ -188,7 +188,7 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 			zap.String("next_hop", r.NextHop), zap.Stringer("source", ev.Source), zap.Error(err))
 		r = nil
 	}
-	before, beforeBD := a.announcedEVPNPath(k)
+	isNews := k.typ == bgp.EVPNRouteTypeMACIP && r != nil && a.isNews(k, r, bdID)
 	old := a.evpn.replacePath(k, ev.Source, r)
 	switch {
 	case k.perES():
@@ -196,16 +196,29 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 	case k.typ == bgp.EVPNRouteTypeEthernetAD:
 		a.syncEVPNPerEVI(evpnEviADKey{rd: k.rd, esi: k.esi, etag: k.etag, source: ev.Source}, r, bdID)
 	default:
-		if k.typ == bgp.EVPNRouteTypeMACIP && r != nil && !(before != nil && beforeBD == bdID && sameL2Target(before, r)) {
+		if isNews {
 			if now, _ := a.announcedEVPNPath(k); now == r {
-				// News of where the host is. Another copy of what is known
-				// is not, nor is a path that is not used.
 				a.evpn.lastPlace++
-				a.evpn.places[k] = macPlace{seq: a.evpn.lastPlace, bdID: bdID}
+				a.evpn.places[k] = macPlace{seq: a.evpn.lastPlace, bdID: bdID, route: r}
 			}
 		}
 		a.syncEVPNRoute(k)
 	}
+}
+
+// isNews reports whether r, about to be recorded for the RT2 k, says something
+// new about where the host is, if it is the path that counts. Another copy of
+// what is known does not. Nor does the advertisement that gave k its place, when
+// it is delivered again because its import moved to bridge domain bdID.
+func (a *Applier) isNews(k evpnRouteKey, r *bgp.EVPNRoute, bdID uint16) bool {
+	place, placed := a.evpn.places[k]
+	if placed && place.bdID != bdID && sameL2Target(place.route, r) && slices.Equal(place.route.RTs, r.RTs) {
+		place.bdID = bdID
+		a.evpn.places[k] = place
+		return false
+	}
+	before, beforeBD := a.announcedEVPNPath(k)
+	return before == nil || beforeBD != bdID || !sameL2Target(before, r)
 }
 
 // sameL2Target reports whether two RT2s send their MAC to the same place.

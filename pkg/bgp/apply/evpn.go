@@ -124,6 +124,9 @@ type evpnFdbState struct {
 type macPlace struct {
 	seq  uint64
 	bdID uint16
+	// route is the advertisement the place was given to. When its import moves
+	// to another bridge domain the place goes with it.
+	route *bgp.EVPNRoute
 }
 
 // dpKey is the FDB entry the contribution stands behind.

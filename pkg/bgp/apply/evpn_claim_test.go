@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -398,6 +399,69 @@ func TestEVPNFailedReplacementKeepsBackingTheMac(t *testing.T) {
 	if got := macSID(t, fh, mac).String(); got != "fd00:2:2:d2::" {
 		t.Errorf("MAC forwards to %s after the tracked pass, want it kept without a free index", got)
 	}
+}
+
+// The import moves to another bridge domain and the routes are replayed. The
+// host is still where it was announced last, in whatever order the replay
+// delivers the routes.
+func TestEVPNOrderOfMovesSurvivesARebind(t *testing.T) {
+	const rt = "65000:300"
+	for _, lastFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("last announced replayed first=%v", lastFirst), func(t *testing.T) {
+			a, fh, vm := evpnTwoBDApplier(t, testLocatorManager(t))
+			if err := vm.Bind(evpnBinding("evi-100", "65000:100", rt)); err != nil {
+				t.Fatal(err)
+			}
+			routes := []*bgp.EVPNRoute{claimHost(2, rt), claimHost(3, rt)}
+			for _, r := range routes {
+				a.Apply(evpnFrom(evpnPeerA, r))
+			}
+			if err := errors.Join(vm.Bind(evpnBinding("evi-100", "65000:100")), vm.Bind(evpnBinding("evi-200", "65000:200", rt))); err != nil {
+				t.Fatal(err)
+			}
+			if lastFirst {
+				slices.Reverse(routes)
+			}
+			for _, r := range routes {
+				again := *r // the loc-rib is decoded anew
+				a.Apply(evpnFrom(evpnPeerA, &again))
+			}
+			if got := macSIDIn(fh, 200); got != "fd00:3:3:d2::" {
+				t.Errorf("MAC in bd 200 forwards to %s, want PE3, where it was announced last", got)
+			}
+			if got := macSIDIn(fh, 100); got != "nowhere" {
+				t.Errorf("MAC still in bd 100, towards %s", got)
+			}
+		})
+	}
+}
+
+// The range is full, and the only route of a peer moves to another PE. The index
+// it frees itself is the one its new peer gets.
+func TestEVPNMoveWithinAFullRange(t *testing.T) {
+	t.Run("RT2", func(t *testing.T) {
+		a, fh := evpnApplier(t)
+		a.Apply(evpnFrom(evpnPeerA, claimHost(2, "65000:100")))
+		fillUnicast(a, fh, 0)
+		moved := claimHost(3, "65000:100")
+		moved.RD = claimHost(2, "65000:100").RD
+		a.Apply(evpnFrom(evpnPeerA, moved))
+		if got := macSIDIn(fh, 100); got != moved.SRv6SID {
+			t.Errorf("MAC forwards to %s, want the new PE", got)
+		}
+	})
+	t.Run("RT3", func(t *testing.T) {
+		a, fh := evpnApplier(t)
+		for n := 1; n <= bpf.MaxBumNexthops; n++ {
+			a.Apply(peRT3(n))
+		}
+		moved := peRT3(1)
+		moved.EVPN.SRv6SID = "fd00:9:9:24::"
+		a.Apply(moved)
+		if got := floodSIDs(fh); len(got) != bpf.MaxBumNexthops || !slices.Contains(got, "fd00:9:9:24::") {
+			t.Errorf("flood peers = %v, want the new SID in the slot of the old one", got)
+		}
+	})
 }
 
 // A route whose import was taken back is not what a MAC falls back to.

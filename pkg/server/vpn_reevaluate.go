@@ -63,8 +63,8 @@ type trackedRetrySetter interface {
 //   - Registering it writes the routes the applier tracks within the RPC:
 //     those received while it was missing, and those already written whose
 //     source moved with the locator's prefix. It then requests a replay of
-//     the EVPN loc-rib, since an EVPN route that could not be written is not
-//     tracked. That replay runs the tracked pass again, and the replayer
+//     the EVPN loc-rib, since the tracked pass does not install EVPN routes
+//     that waited for the locator. That replay runs the tracked pass again, and the replayer
 //     retries what still fails (see vpnReplayer), so a write that fails
 //     here converges. The locator stays registered and the RPC succeeds
 //     either way.
