@@ -511,6 +511,7 @@ static __always_inline int endpoint_local_redispatch(
             return 1;
         }
     }
+    tailcall_count_endpoint_handoff(ctx);
     if (tailcall_ctx_write_sid(next, l3_offset, dispatch,
                                inner, next->action) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, next->action);
