@@ -210,9 +210,10 @@ type VRFACConfig struct {
 	VLAN      uint16 `yaml:"vlan,omitempty"`
 }
 
-// BGPConfig is the optional in-process BGP speaker configuration. It is
-// only consulted when vinberod is started with --bgp-enabled; an empty
-// section leaves BGP off.
+// BGPConfig is the optional in-process BGP speaker configuration. The
+// speaker runs only when vinberod is started with --bgp-enabled, but Load
+// checks the section's keys, peer timers and vrf_bindings either way; an
+// empty section leaves BGP off.
 type BGPConfig struct {
 	Global      BGPGlobalConfig    `yaml:"global,omitempty"`
 	Peers       []BGPPeerConfig    `yaml:"peers,omitempty"`
