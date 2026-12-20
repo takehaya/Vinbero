@@ -125,12 +125,37 @@ func (kernelNetops) ConfigurePodL2(p PodL2Config) error {
 	if err != nil {
 		return err
 	}
+	if err := refuseRoutedPrefix(pod, link, p.Address.Masked()); err != nil {
+		return err
+	}
 	// The whole prefix on-link: pods of the bridge domain reach each other
 	// with ordinary ARP/ND, no gateway.
 	if err := pod.AddrReplace(link, &netlink.Addr{IPNet: prefixToIPNet(p.Address)}); err != nil {
 		return fmt.Errorf("address %s on %s: %w", p.Address, p.IfName, err)
 	}
 	return pod.LinkSetUp(link)
+}
+
+// refuseRoutedPrefix refuses an on-link prefix the pod already reaches over
+// another interface. The kernel would add a second connected route behind
+// the first, and the pod's traffic for this network would leave through the
+// other one.
+func refuseRoutedPrefix(pod *netlink.Handle, link netlink.Link, prefix netip.Prefix) error {
+	routes, err := pod.RouteListFiltered(unix.AF_INET, &netlink.Route{Dst: prefixToIPNet(prefix)}, netlink.RT_FILTER_DST)
+	if err != nil {
+		return fmt.Errorf("list the pod's routes to %s: %w", prefix, err)
+	}
+	for _, r := range routes {
+		if r.LinkIndex == link.Attrs().Index {
+			continue
+		}
+		dev := fmt.Sprintf("ifindex %d", r.LinkIndex)
+		if l, err := pod.LinkByIndex(r.LinkIndex); err == nil {
+			dev = l.Attrs().Name
+		}
+		return fmt.Errorf("the pod already routes %s through %s; a pod cannot join two networks with the same subnet", prefix, dev)
+	}
+	return nil
 }
 
 func (kernelNetops) CheckPodL2(p PodL2Config) error {
