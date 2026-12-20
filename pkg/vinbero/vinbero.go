@@ -386,7 +386,9 @@ func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 // of an in-place change is freed once its grace period has passed, and a
 // failed release is tried again. Close leaves what is queued to the next
 // start, so that an in-place change keeps its grace period while the
-// programs stay attached. A second call replaces the release it started.
+// programs stay attached. A second call replaces the release it started,
+// with ctx in place of the first call's. The caller does not run it
+// concurrently with itself or with Close, as with StartSidHoldSweep.
 func (v *Vinbero) StartAuxRelease(ctx context.Context) {
 	if v.stopAuxRelease != nil {
 		v.stopAuxRelease()

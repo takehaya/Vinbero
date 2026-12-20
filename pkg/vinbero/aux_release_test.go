@@ -30,7 +30,8 @@ func changedInPlace(t *testing.T, m *bpf.MapOperations, prefix string) uint32 {
 
 // StartAuxRelease frees the old aux index of an in-place change once its
 // grace period has passed, and frees nothing after it is stopped, also when
-// it was started twice: the second start replaces the first.
+// it was started twice: the second start replaces the first, and runs
+// until its own context is done, not the first one's.
 func TestStartAuxRelease(t *testing.T) {
 	grace := bpf.AuxReleaseGrace
 	bpf.AuxReleaseGrace = 20 * time.Millisecond
@@ -42,8 +43,10 @@ func TestStartAuxRelease(t *testing.T) {
 	t.Cleanup(func() { _ = objs.Close() })
 	m := bpf.NewMapOperations(objs)
 	v := &Vinbero{mapOps: m, logger: zap.NewNop()}
+	first, endFirst := context.WithCancel(context.Background())
+	v.StartAuxRelease(first)
 	v.StartAuxRelease(context.Background())
-	v.StartAuxRelease(context.Background())
+	endFirst()
 	old := changedInPlace(t, m, "fd00:1:a19::1/128")
 	for deadline := time.Now().Add(10 * time.Second); m.AuxIndexOwner(old) != ""; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
