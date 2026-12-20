@@ -75,6 +75,9 @@ type vpnPath struct {
 	// nh is the advertising PE's BGP next hop, the destination the
 	// liveness prober terminates this path's probe at.
 	nh string
+	// stamped records that a reconcile had this path among the members, so
+	// the group, if written, may name the policy of steer.
+	stamped bool
 }
 
 type vpnDest struct {
@@ -444,20 +447,16 @@ func (t *vpnGroupTable) roomAfterRetire() {
 }
 
 // remove drops one path. It returns the destination when one still exists,
-// along with the steering reference the removed path held so the caller can
-// release it.
-func (t *vpnGroupTable) remove(dk vpnDestKey, pk vpnPathKey) (*vpnDest, *policyKey) {
+// along with the path removed, if any, so the caller can release the steering
+// reference it held.
+func (t *vpnGroupTable) remove(dk vpnDestKey, pk vpnPathKey) (*vpnDest, *vpnPath) {
 	d, ok := t.dests[dk]
 	if !ok {
 		return nil, nil
 	}
 	old := d.paths[pk]
 	delete(d.paths, pk)
-	var released *policyKey
-	if old != nil {
-		released = old.steer
-	}
-	return d, released
+	return d, old
 }
 
 func (d *vpnDest) members() []*vpnPath {
@@ -482,6 +481,11 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	if len(ms) == 0 {
 		return a.retireVPNGroup(dk, d)
 	}
+	// Before the check for an unchanged set: a path advertised again without a
+	// change is a member of the group as it stands.
+	for _, m := range ms {
+		m.stamped = true
+	}
 	// One source for the whole write, so the fingerprint records the
 	// source the entries actually carry.
 	src, err := a.encapSource()
@@ -501,9 +505,6 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 			d.awaitingSource = true
 			a.logger.Warn("VPN prefix not installed until the source locator is registered",
 				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
-		}
-		if !d.writeFailed {
-			a.releaseHeldPolicies(d) // no write was tried
 		}
 		return true
 	}
@@ -713,12 +714,18 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	return true
 }
 
-// holdPolicy takes over the reference a path that left d had on the policy it
-// steered onto, until the data plane names that policy no more. Callers hold
-// vpnMu and reconcile d next.
-func (a *Applier) holdPolicy(d *vpnDest, k policyKey) {
-	if _, held := d.heldPolicies[k]; held {
-		a.srPolicy.unref(k.color, k.endpoint) // one reference is enough
+// holdPolicy takes over the reference p, a path that left d, had on the policy
+// it steered onto, until the data plane names that policy no more. It releases
+// the reference at once when the data plane cannot name the policy: p never was
+// a member, or no write of the group succeeded (PutEcmpGroup takes a
+// failed first write back). Callers hold vpnMu and reconcile d next.
+func (a *Applier) holdPolicy(d *vpnDest, p *vpnPath) {
+	if p.steer == nil {
+		return
+	}
+	k := *p.steer
+	if _, held := d.heldPolicies[k]; held || !p.stamped || !d.groupWritten {
+		a.srPolicy.unref(k.color, k.endpoint) // one held reference is enough
 		return
 	}
 	if d.heldPolicies == nil {

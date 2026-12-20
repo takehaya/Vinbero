@@ -592,6 +592,7 @@ func TestVPNGroup_PolicyIDIsHeldUntilTheGroupIsWrittenWithoutIt(t *testing.T) {
 				a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", i), "fd00:1:1:100::", fmt.Sprintf("fd00::%x", i+1), false))
 			}
 			a.Apply(steered)
+			a.Apply(steered) // advertised again unchanged: nothing is written
 			key := policyKey{color: 100, endpoint: netip.MustParseAddr("fd00::800")}
 			id := a.srPolicy.idOf(key.color, key.endpoint)
 			members := fh.ecmpGroups[fh.v4created[prefix].GroupId]
@@ -639,5 +640,94 @@ func TestVPNGroup_FailedRemovalIsForgottenOnceWritten(t *testing.T) {
 	}
 	if len(a.vpnGroups.placed) != 1 || len(a.vpnGroups.stuck) != 0 {
 		t.Errorf("after the tracked pass: %d placed, %d stuck; want 1 and 0", len(a.vpnGroups.placed), len(a.vpnGroups.stuck))
+	}
+}
+
+// The trigger names the first member's policy too, so a group written without
+// the path does not release the policy while the trigger write still fails.
+func TestVPNGroup_PolicyIDIsHeldUntilTheTriggerIsWrittenWithoutIt(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	steered := vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false)
+	steered.VPN.Color = 100
+	a.Apply(steered)
+	a.Apply(vpnEvent(prefix, "65000:2", "fd00:1:1:b::", "fd00::2", false))
+	endpoint := netip.MustParseAddr("fd00::1")
+	id := a.srPolicy.idOf(100, endpoint)
+	if id == 0 || fh.v4created[prefix].PolicyId != id {
+		t.Fatalf("policy id %d is not stamped on the trigger", id)
+	}
+
+	fh.createErr = errors.New("trigger map busy")
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if sids := groupSIDs(t, fh, fh.v4created[prefix].GroupId); len(sids) != 1 {
+		t.Fatalf("members = %v, want the group written without the withdrawn path", sids)
+	}
+	if got := a.srPolicy.idOf(100, endpoint); got != id {
+		t.Fatalf("policy id %d was released while the trigger still names it", id)
+	}
+
+	fh.createErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if got := a.srPolicy.idOf(100, endpoint); got != 0 {
+		t.Errorf("policy id %d is still held after the trigger was written without it", got)
+	}
+}
+
+// Policies the data plane cannot name are not held: a path that keeps changing
+// its color while its prefix cannot be written holds only the current one, and
+// so does one that never was a member of the group.
+func TestVPNGroup_PolicyTheDataPlaneCannotNameIsNotHeld(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	recolor := func(a *Applier) {
+		for color := range 50 {
+			ev := vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false)
+			ev.VPN.Color = uint32(color + 1)
+			a.Apply(ev)
+		}
+	}
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	recolor(a)
+	if n := len(a.srPolicy.byKey); n != 1 {
+		t.Errorf("policies held for a prefix never written = %d, want 1", n)
+	}
+
+	fh = newFakeHeadend()
+	a = NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	for i := range maxPathsPerDest - 1 { // more than the group takes, all before the recolored one
+		a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", i), fmt.Sprintf("fd00:1:1:1%02x::", i), fmt.Sprintf("fd00::%x", i+1), false))
+	}
+	fh.putEcmpErr = errors.New("map busy")
+	a.Apply(vpnEvent(prefix, "65000:0", "fd00:1:1:100::", "fd00::1", true))
+	recolor(a)
+	if n := len(a.srPolicy.byKey); n != 1 {
+		t.Errorf("policies held for a path that never was a member = %d, want 1", n)
+	}
+}
+
+// A path pushed out at the bound stays a member while the group cannot be
+// written without it, so its withdraw retries that write.
+func TestVPNGroup_WithdrawOfAnEvictedPathRetriesTheWrite(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	for i := range maxPathsPerDest - 1 {
+		a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", i), "fd00:1:1:100::", fmt.Sprintf("fd00::%x", i+1), false))
+	}
+	a.Apply(vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false))
+	fh.putEcmpErr = errors.New("map busy")
+	a.Apply(vpnEvent(prefix, "65000:900", "fd00:1:1:0::", "fd00::900", false))
+	fh.putEcmpErr = nil
+	a.Apply(vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", true))
+	if sids := groupSIDs(t, fh, fh.v4created[prefix].GroupId); slices.Contains(sids, "fd00:1:1:f00::") {
+		t.Errorf("members = %v, want the withdrawn path gone", sids)
+	}
+	if len(a.vpnGroups.stuck) != 0 || len(a.vpnGroups.placed) != maxPathsPerDest {
+		t.Errorf("%d stuck and %d placed records, want 0 and %d", len(a.vpnGroups.stuck), len(a.vpnGroups.placed), maxPathsPerDest)
 	}
 }
