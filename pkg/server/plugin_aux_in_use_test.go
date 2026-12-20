@@ -171,4 +171,18 @@ func TestPluginAuxPurge_FailureNamesTheIndicesInUse(t *testing.T) {
 		!strings.Contains(err.Error(), fmt.Sprintf("entry %d:", idx[2])) {
 		t.Fatalf("purge with a failing zero-write = %v; want Internal naming kept index %d and failed index %d", err, idx[0], idx[2])
 	}
+	owner := bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, slot)
+	for _, i := range []uint32{idx[0], idx[2]} {
+		if aux, err := m.GetSidAux(i); m.AuxIndexOwner(i) != owner || err != nil || !bpf.SidAuxPluginRawEqual(aux, []byte{1}) {
+			t.Fatalf("index %d after the failed purge: owner %q, aux %v (%v); want it kept with its aux", i, m.AuxIndexOwner(i), aux, err)
+		}
+	}
+	if got := m.AuxIndexOwner(idx[1]); got != "" {
+		t.Fatalf("index %d after the failed purge: owner %q, want it free", idx[1], got)
+	}
+	m.FailPluginAuxZeroForTest(nil, nil)
+	resp, err := s.PluginAuxPurge(ctx, connect.NewRequest(&v1.PluginAuxPurgeRequest{MapType: bpf.MapTypeEndpoint, Slot: slot}))
+	if err != nil || resp.Msg.PurgedCount != 1 || !slices.Equal(resp.Msg.InUseIndices, idx[:1]) || m.AuxIndexOwner(idx[2]) != "" {
+		t.Fatalf("purge again = %v, %v, owner of %d %q; want it freed and %d kept", resp, err, idx[2], m.AuxIndexOwner(idx[2]), idx[0])
+	}
 }
