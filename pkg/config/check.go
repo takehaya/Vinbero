@@ -20,14 +20,32 @@ var (
 	nodeType   = reflect.TypeFor[yaml.Node]()
 )
 
-// parseDocument parses the YAML document in s. An input without one is an
-// empty document.
+// parseDocument parses the one YAML document s holds. An input without one
+// is an empty document. Another document that holds something is refused, as
+// it would not be read; one without content, as after a closing "---", is not.
 func parseDocument(s string) (*yaml.Node, error) {
-	var doc yaml.Node
-	if err := yaml.NewDecoder(strings.NewReader(s)).Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+	var first yaml.Node
+	dec := yaml.NewDecoder(strings.NewReader(s))
+	if err := dec.Decode(&first); err != nil {
+		if errors.Is(err, io.EOF) {
+			return &first, nil
+		}
 		return nil, err
 	}
-	return &doc, nil
+	for {
+		var next yaml.Node
+		if err := dec.Decode(&next); err != nil {
+			if errors.Is(err, io.EOF) {
+				return &first, nil
+			}
+			return nil, err
+		}
+		for _, root := range next.Content {
+			if !isNull(root) {
+				return nil, fmt.Errorf("line %d: the file holds another YAML document; only the first would be read", root.Line)
+			}
+		}
+	}
 }
 
 // checkDocument refuses what yaml.v3 would leave out of a Config without an

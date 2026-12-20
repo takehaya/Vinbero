@@ -69,3 +69,17 @@ func TestLoadRefusesFractionsForIntegers(t *testing.T) {
 			wantErr: []string{"keepalive_sec: 0.5 is not an integer"}},
 	})
 }
+
+// TestLoadRefusesFurtherDocuments checks that content after the first YAML
+// document stops Load, which would not read it.
+func TestLoadRefusesFurtherDocuments(t *testing.T) {
+	checkLoad(t, []loadCase{
+		{name: "one document between markers", doc: "---\nvrfs: {default_deny: true}\n---\n"},
+		{name: "second document", doc: "internal: {devices: [eth0]}\n---\nvrfs: {default_deny: true}\n",
+			wantErr: []string{"line 3: the file holds another YAML document"}},
+		{name: "content after an empty document", doc: "---\n---\nvrfs: {default_deny: true}\n",
+			wantErr: []string{"line 3: the file holds another YAML document"}},
+		{name: "third document", doc: "internal: {}\n---\n---\nvrfs: {}\n",
+			wantErr: []string{"line 4: the file holds another YAML document"}},
+	})
+}
