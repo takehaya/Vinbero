@@ -215,6 +215,10 @@ func TestListTableRoutesWithAnUndecodableRoute(t *testing.T) {
 			}
 			before[family] = nextHopStrings(routes)
 		}
+		every, err := ListTableRoutes(unix.AF_INET6, unix.RT_TABLE_UNSPEC)
+		if err != nil {
+			t.Fatal(err)
+		}
 		ip("secret\n", "sr hmac set 7 sha256")
 		hmac := func(dst, tb string) {
 			ip("", "-6 route add "+dst+" encap seg6 mode encap segs fc00::1 hmac 7 via fe80::6 dev d0 table "+tb)
@@ -244,6 +248,19 @@ func TestListTableRoutesWithAnUndecodableRoute(t *testing.T) {
 		}
 		check(unix.AF_INET6, 0)
 		check(unix.AF_UNSPEC, 0)
+
+		// Table 0 is every table, as it is for the library.
+		got, err := ListTableRoutes(unix.AF_INET6, unix.RT_TABLE_UNSPEC)
+		var undecoded *RoutesUndecodedError
+		if !errors.As(err, &undecoded) || undecoded.LeftOut != 0 {
+			t.Fatalf("every table: error %v, want a RoutesUndecodedError with none left out", err)
+		}
+		got = slices.DeleteFunc(got, func(r netlink.Route) bool {
+			return r.Dst != nil && (r.Dst.String() == "fc00:5::/64" || r.Dst.String() == "fc00:6::/64")
+		})
+		if g, want := nextHopStrings(got), nextHopStrings(every); !slices.Equal(g, want) {
+			t.Errorf("every table: decoded %v besides the HMAC routes, the library decoded %v before them", g, want)
+		}
 		ip("", "route add 10.99.0.0/24 via inet6 fe80::7 dev d0 table 300")
 		check(unix.AF_UNSPEC, 1)
 

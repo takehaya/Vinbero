@@ -11,7 +11,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ListTableRoutes lists the routes of one routing table, of family
+// ListTableRoutes lists the routes of one routing table (every table for
+// unix.RT_TABLE_UNSPEC), of family
 // (unix.AF_UNSPEC for every family), in the calling thread's network
 // namespace.
 //
@@ -118,7 +119,7 @@ func listTableRoutesWithoutEncap(family int, table uint32, libErr error) ([]netl
 		if family != unix.AF_UNSPEC && int(msg.Family) != family || msg.Flags&unix.RTM_F_CLONED != 0 {
 			continue
 		}
-		if routeTable(m) != table {
+		if table != unix.RT_TABLE_UNSPEC && routeTable(m) != table {
 			continue
 		}
 		if r, ok := decodeRoute(m); ok {
