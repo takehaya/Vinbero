@@ -137,8 +137,13 @@ func TestReplayWritesFailedEVPNRoutes(t *testing.T) {
 	a, fh := evpnApplier(t)
 	live := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2("aa:bb:cc:00:00:01", "fd00:2:2:d2::")}
 	replayed := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2("aa:bb:cc:00:00:02", "fd00:3:3:d2::")}
+	requests := 0
+	a.SetTrackedRetry(func() { requests++ })
 	fh.FailBdPeerWrites(1)
 	a.Apply(live)
+	if requests != 1 {
+		t.Fatalf("the failed live write asked for %d tracked passes, want 1", requests)
+	}
 	err := a.ReplayAndReconcile(func(scope ReplayScope) error {
 		return scope(func() error {
 			fh.FailBdPeerWrites(1)
@@ -148,6 +153,9 @@ func TestReplayWritesFailedEVPNRoutes(t *testing.T) {
 	})
 	if err != nil {
 		t.Errorf("replay = %v, want nil", err)
+	}
+	if requests != 1 {
+		t.Errorf("the replay asked for %d more tracked passes, want none", requests-1)
 	}
 	for _, ev := range []bgp.RouteEvent{live, replayed} {
 		if !fh.HasFdb(100, ev.EVPN.MAC) {
