@@ -1,11 +1,14 @@
 package bpf
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
@@ -99,5 +102,125 @@ func TestEncapNeighKeeperResolvesWithoutTheMainTable(t *testing.T) {
 	}
 	if want := neighKey(2, net.ParseIP("fe80::1")); !slices.Contains(nt.sets, want) {
 		t.Errorf("managed %v, want the main table's %s from a dump that left out one route", nt.sets, want)
+	}
+}
+
+// A pass that fails does not lose what it was asked: a destination written
+// while the main table cannot be read, and a next hop whose entry cannot be
+// set, are tried again after a wait, without another event and long before
+// the resweep. Unprivileged: the subscriptions are fakes.
+func TestEncapNeighKeeperRetriesAFailedPass(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 3)}
+	walk := []netip.Addr{}
+	lt := &lockedNeighTable{nt: &fakeNeighTable{entries: map[string]netlink.Neigh{}}}
+	k, _ := newFakeKeeper(t, &main, &walk, lt.nt, zap.NewNop())
+	k.neigh = lt.ops()
+	var mu sync.Mutex
+	dumpFails, setFails := 0, 0
+	k.res.dumpMain = func() ([]netlink.Route, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if dumpFails > 0 {
+			dumpFails--
+			return nil, unix.ENOBUFS
+		}
+		return main, nil
+	}
+	set := k.neigh.setManaged
+	k.neigh.setManaged = func(ifindex uint32, ip net.IP) error {
+		mu.Lock()
+		fail := setFails > 0
+		if fail {
+			setFails--
+		}
+		mu.Unlock()
+		if fail {
+			return unix.ENOMEM
+		}
+		return set(ifindex, ip)
+	}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	sub := &routeSub{routes: make(chan netlink.RouteUpdate), nexthops: make(chan struct{}), done: make(chan struct{})}
+	neighs := &neighSub{updates: make(chan netlink.NeighUpdate), done: make(chan struct{})}
+	links := &linkSub{updates: make(chan netlink.LinkUpdate), done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go k.watch(ctx, sub, neighs, links)
+
+	managed := func(key string) bool {
+		var ok bool
+		lt.do(func(nt *fakeNeighTable) { _, ok = nt.entries[key] })
+		return ok
+	}
+	for _, c := range []struct {
+		what string
+		dst  string
+		key  string
+		fail func()
+	}{
+		{"the main table cannot be read", "fc00:1::1", neighKey(2, net.ParseIP("fe80::1")), func() { dumpFails = 1 }},
+		{"the entry cannot be set", "fc00:2::1", neighKey(3, net.ParseIP("fe80::2")), func() { setFails = 1 }},
+	} {
+		mu.Lock()
+		c.fail()
+		mu.Unlock()
+		k.Notify([]netip.Addr{netip.MustParseAddr(c.dst)})
+		deadline := time.Now().Add(5 * encapNeighRetryMin)
+		for !managed(c.key) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: %s not managed %v after the failed pass", c.what, c.key, 5*encapNeighRetryMin)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+// A sweep whose walk of the maps failed, the first one included, is run
+// again after a wait instead of at the next resweep.
+func TestEncapNeighKeeperRetriesAFailedWalk(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	lt := &lockedNeighTable{nt: &fakeNeighTable{entries: map[string]netlink.Neigh{}}}
+	k, _ := newFakeKeeper(t, &main, &walk, lt.nt, zap.NewNop())
+	k.neigh = lt.ops()
+	var mu sync.Mutex
+	walks := 0
+	k.walk = func() ([]netip.Addr, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		walks++
+		if walks == 1 {
+			return nil, errors.New("iterate headend_v6_map: interrupted")
+		}
+		return slices.Clone(walk), nil
+	}
+	k.subRoutes = func() (*routeSub, error) {
+		return &routeSub{routes: make(chan netlink.RouteUpdate), nexthops: make(chan struct{}), done: make(chan struct{})}, nil
+	}
+	k.subNeighs = func() (*neighSub, error) {
+		return &neighSub{updates: make(chan netlink.NeighUpdate), done: make(chan struct{})}, nil
+	}
+	k.subLinks = func() (*linkSub, error) {
+		return &linkSub{updates: make(chan netlink.LinkUpdate), done: make(chan struct{})}, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := k.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	deadline := time.Now().Add(5 * encapNeighRetryMin)
+	for {
+		var ok bool
+		lt.do(func(nt *fakeNeighTable) { _, ok = nt.entries[key] })
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s not managed %v after the first walk failed", key, 5*encapNeighRetryMin)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

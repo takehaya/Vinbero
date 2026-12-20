@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -537,6 +538,9 @@ type EncapNeighKeeper struct {
 	reroute bool                    // routes changed: re-resolve the set
 	rekeep  bool                    // a kept entry was deleted
 	relink  map[uint32]struct{}     // devices whose carrier came back
+	// redo are destinations of the set to resolve again: a lookup of
+	// theirs failed (requeue).
+	redo map[netip.Addr]struct{}
 	// walkNotified collects what is written while a sweep runs, from the
 	// start of its walk to the end of its releases (nil when no sweep
 	// runs): the sweep keeps it whatever the walk saw.
@@ -700,6 +704,48 @@ const encapNeighResweep = 30 * time.Second
 // pass.
 const encapNeighDebounce = 200 * time.Millisecond
 
+// encapNeighRetryMin and encapNeighRetryMax bound the wait before a pass or
+// sweep that failed is run again (keeperRetry); it doubles with each failure
+// in a row.
+const (
+	encapNeighRetryMin = time.Second
+	encapNeighRetryMax = encapNeighResweep
+)
+
+// keeperRetry runs again a pass or sweep that failed. What a pass could not
+// finish is queued again (requeue), so the retry of a pass is a pass; a
+// sweep whose walk failed is retried as a sweep. The wait doubles with each
+// failure in a row, from encapNeighRetryMin to encapNeighRetryMax, and a
+// success resets it. Only the watch goroutine uses it.
+type keeperRetry struct {
+	c     <-chan time.Time // fires the retry; nil when none is due
+	wait  time.Duration
+	sweep bool // the retry is a sweep
+}
+
+// done records how a pass (sweep false) or a sweep ended.
+func (r *keeperRetry) done(err error, sweep bool) {
+	if err == nil {
+		if sweep || !r.sweep {
+			*r = keeperRetry{}
+		}
+		return
+	}
+	r.sweep = r.sweep || errors.Is(err, errEncapWalk)
+	if r.c == nil {
+		r.wait = min(max(2*r.wait, encapNeighRetryMin), encapNeighRetryMax)
+		r.c = time.After(r.wait)
+	}
+}
+
+// fired takes the retry that came due and reports whether it is a sweep.
+func (r *keeperRetry) fired() bool {
+	r.c = nil
+	sweep := r.sweep
+	r.sweep = false
+	return sweep
+}
+
 // encapNeighCarrierWindow is how long after a carrier came back the first
 // failure of a kept entry on the device makes the keeper mark the device's
 // unresolved entries once more. An entry whose last solicitation went out
@@ -723,6 +769,7 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 		pending: map[netip.Addr]struct{}{},
 		watched: map[netip.Addr]struct{}{},
 		relink:  map[uint32]struct{}{},
+		redo:    map[netip.Addr]struct{}{},
 		dests:   map[netip.Addr][]NeighTarget{},
 		missed:  map[netip.Addr]int{},
 		owned:   map[string]NeighTarget{},
@@ -754,7 +801,7 @@ func (k *EncapNeighKeeper) Notify(dsts []netip.Addr) {
 
 // keeperEvents is what the events since the last pass asked for.
 type keeperEvents struct {
-	pending         map[netip.Addr]struct{}
+	pending, redo   map[netip.Addr]struct{}
 	reroute, rekeep bool
 	relink          map[uint32]struct{}
 }
@@ -764,8 +811,9 @@ type keeperEvents struct {
 func (k *EncapNeighKeeper) takeEvents() keeperEvents {
 	k.pmu.Lock()
 	defer k.pmu.Unlock()
-	ev := keeperEvents{pending: k.pending, reroute: k.reroute, rekeep: k.rekeep, relink: k.relink}
+	ev := keeperEvents{pending: k.pending, redo: k.redo, reroute: k.reroute, rekeep: k.rekeep, relink: k.relink}
 	k.pending = map[netip.Addr]struct{}{}
+	k.redo = map[netip.Addr]struct{}{}
 	k.relink = map[uint32]struct{}{}
 	k.reroute, k.rekeep = false, false
 	return ev
@@ -776,6 +824,24 @@ func (k *EncapNeighKeeper) carrierUp(ifindex uint32) {
 	k.pmu.Lock()
 	k.relink[ifindex] = struct{}{}
 	k.pmu.Unlock()
+}
+
+// requeue asks again for what a pass or sweep could not finish: the
+// resolution of the destinations in redo, and, after a failed neighbour
+// list, set or delete, a check of every kept entry with the re-probe of the
+// devices in relink. The watch runs it after a wait (keeperRetry).
+func (k *EncapNeighKeeper) requeue(redo map[netip.Addr]struct{}, rekeep bool, relink map[uint32]struct{}) {
+	k.pmu.Lock()
+	defer k.pmu.Unlock()
+	for d := range redo {
+		k.redo[d] = struct{}{}
+	}
+	k.rekeep = k.rekeep || rekeep
+	if rekeep {
+		for dev := range relink {
+			k.relink[dev] = struct{}{}
+		}
+	}
 }
 
 func (k *EncapNeighKeeper) setFlag(reroute, rekeep bool) {
@@ -864,7 +930,7 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 	if werr != nil {
 		// Incomplete: add and re-resolve what was seen, keep the rest.
 		err := k.resolveLocked(list, false, relink)
-		return k.targetsLocked(), errors.Join(werr, err)
+		return k.targetsLocked(), errors.Join(fmt.Errorf("%w: %w", errEncapWalk, werr), err)
 	}
 	for d := range k.dests {
 		if _, ok := seen[d]; ok {
@@ -885,24 +951,35 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 	return k.targetsLocked(), err
 }
 
-// pass runs what the events since the last pass asked for.
+// errEncapWalk marks a sweep whose walk of the maps failed: only another
+// sweep finishes it.
+var errEncapWalk = errors.New("walk the encapsulation maps")
+
+// pass runs what the events since the last pass asked for. What it could
+// not finish is asked for again (requeue), and its error says so.
 func (k *EncapNeighKeeper) pass() error {
 	ev := k.takeEvents()
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	defer k.syncWatchedLocked()
-	var dsts []netip.Addr
+	want := map[netip.Addr]struct{}{}
 	if ev.reroute {
 		for d := range k.dests {
-			dsts = append(dsts, d)
+			want[d] = struct{}{}
+		}
+	}
+	for d := range ev.redo {
+		if _, known := k.dests[d]; known { // not dropped by a sweep since
+			want[d] = struct{}{}
 		}
 	}
 	for d := range ev.pending {
 		delete(k.missed, d) // written again: in use
 		if _, known := k.dests[d]; !known {
-			dsts = append(dsts, d)
+			want[d] = struct{}{}
 		}
 	}
+	dsts := slices.Collect(maps.Keys(want))
 	if len(dsts) == 0 && !ev.rekeep && len(ev.relink) == 0 {
 		return nil
 	}
@@ -948,6 +1025,7 @@ func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink
 		next[d] = ts
 	}
 	k.dests = next
+	k.requeue(res.partial, false, nil)
 	return errors.Join(rerr, k.applyLocked(relink))
 }
 
@@ -1054,6 +1132,9 @@ func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
 		if err := k.releaseLocked(t, usedBy[t.key()], dumps); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if len(errs) > 0 {
+		k.requeue(nil, true, relink)
 	}
 	return errors.Join(errs...)
 }
@@ -1181,16 +1262,18 @@ func (k *EncapNeighKeeper) hasNexthopsOn(ifindex int) bool {
 
 // Run sweeps once and then follows writes, route changes, deleted entries,
 // carrier changes and the resweep until ctx ends. It returns after the first
-// sweep; the watch runs in the background.
+// sweep; the watch runs in the background, and retries the sweep if it
+// failed.
 func (k *EncapNeighKeeper) Run(ctx context.Context) error {
-	if _, err := k.Sweep(); err != nil {
-		k.logger.Warn("initial encapsulation next-hop sweep incomplete", zap.Error(err))
+	_, serr := k.Sweep()
+	if serr != nil {
+		k.logger.Warn("initial encapsulation next-hop sweep incomplete", zap.Error(serr))
 	}
 	routes, neighs, links, err := k.subscribe()
 	if err != nil {
 		return err
 	}
-	go k.watch(ctx, routes, neighs, links)
+	go k.watchFrom(ctx, routes, neighs, links, serr)
 	return nil
 }
 
@@ -1352,13 +1435,38 @@ func (k *EncapNeighKeeper) retryLinkSub(rearm map[int32]time.Time, pending func(
 	return sub, carrier, nil
 }
 
-// watch follows the subscriptions until ctx ends. A subscription that ends
+// sweep runs a sweep from the watch and records how it ended.
+func (k *EncapNeighKeeper) sweep(retry *keeperRetry) {
+	_, err := k.Sweep()
+	if err != nil {
+		k.logger.Debug("encapsulation next-hop sweep incomplete", zap.Error(err))
+	}
+	retry.done(err, true)
+}
+
+// runPass runs a pass from the watch and records how it ended.
+func (k *EncapNeighKeeper) runPass(retry *keeperRetry) {
+	err := k.pass()
+	if err != nil {
+		k.logger.Debug("encapsulation next-hop pass incomplete", zap.Error(err))
+	}
+	retry.done(err, false)
+}
+
+// watch is watchFrom after a sweep that succeeded.
+func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *neighSub, links *linkSub) {
+	k.watchFrom(ctx, routes, neighs, links, nil)
+}
+
+// watchFrom follows the subscriptions until ctx ends; startErr is how the
+// sweep before it ended. A pass or sweep that fails is run again
+// (keeperRetry), while the rest of the watch goes on. A subscription that ends
 // is subscribed again after a wait that grows with each failed attempt
 // (netlinksub), while the rest of the watch, the resweep included, goes on.
 // One that comes back resyncs what its events cover: the set is re-resolved
 // (routes), every kept entry is checked (neighbours), or every device up
 // with its carrier counts as having got it back (links).
-func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *neighSub, links *linkSub) {
+func (k *EncapNeighKeeper) watchFrom(ctx context.Context, routes *routeSub, neighs *neighSub, links *linkSub, startErr error) {
 	defer func() {
 		if routes != nil {
 			close(routes.done)
@@ -1396,6 +1504,8 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 		reroute()
 	}
 	var routeRetry, neighRetry, linkRetry <-chan time.Time
+	var retry keeperRetry
+	retry.done(startErr, true)
 	routesDown := func() {
 		close(routes.done)
 		go drain(routes.routes)
@@ -1451,14 +1561,16 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 		case <-k.wake:
 			pending()
 		case <-resweep.C:
-			if _, err := k.Sweep(); err != nil {
-				k.logger.Debug("encapsulation next-hop sweep incomplete", zap.Error(err))
+			k.sweep(&retry)
+		case <-retry.c:
+			if retry.fired() {
+				k.sweep(&retry)
+			} else {
+				pending()
 			}
 		case <-fire:
 			fire = nil
-			if err := k.pass(); err != nil {
-				k.logger.Debug("encapsulation next-hop pass incomplete", zap.Error(err))
-			}
+			k.runPass(&retry)
 		}
 	}
 }
