@@ -318,7 +318,7 @@ func (c *checker) givenBefore(to *target, k, v *yaml.Node, name, path string, ea
 		// later merge of it is skipped.
 		delete(to.untyped, name)
 	default:
-		c.report(first, "key %s would be replaced by the merged one at line %d; quote it", path, k.Line)
+		c.report(first, "key %s would be replaced by the merged one at line %d; write it as a quoted string without a tag", path, k.Line)
 	}
 	return true
 }
