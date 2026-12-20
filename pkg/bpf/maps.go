@@ -234,8 +234,10 @@ type MapOperations struct {
 	// an entry, which takes a few lookups. The listing and the prune walk
 	// the map without it and take it per entry, so a writer waits for one
 	// entry, not a walk; only the flushes and the VRF purge hold it for a
-	// whole map. The operator RPCs and the BGP and plugin reconcilers
-	// share no lock above this layer.
+	// whole map. On a kernel whose LPM NextKey is not exact
+	// (lpmNextKeyExact) the exact read walks the keys and the listing
+	// holds it for one walk. The operator RPCs and the BGP and plugin
+	// reconcilers share no lock above this layer.
 	headendLifecycle sync.Mutex
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
