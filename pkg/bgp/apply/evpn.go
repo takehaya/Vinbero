@@ -344,7 +344,7 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 		if ev.Family != bgp.FamilyEVPN || ev.EVPN == nil || ev.IsWithdraw {
 			return
 		}
-		a.applyEVPNLocked(ev)
+		a.applyEVPNLocked(a.ignoreArgumentSIDOfUnknownBehavior(ev))
 		n++
 	})
 	// An empty replay still retries a failed final membership deletion.

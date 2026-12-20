@@ -125,3 +125,20 @@ func TestApplier_UnknownBehaviorISDStillBlocksAShorterISD(t *testing.T) {
 		t.Errorf("the shorter ISD installed the downlink: %v", fh.v4created)
 	}
 }
+
+// ReplayEVPN delivers rib paths to the EVPN applier without going through
+// Apply, so it applies the same rule: an RT2 whose SID has an argument and
+// an unknown behavior installs nothing.
+func TestReplayEVPN_IgnoresArgumentSIDOfUnknownBehavior(t *testing.T) {
+	a, fh := evpnApplier(t)
+	WithBuiltinEndpointBehaviors([]uint16{testEndDT4})(a)
+	ev := peRT2(1)
+	ev.EndpointBehavior = testUnknownBehav
+	ev.EVPN.SIDStructure = bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 16}
+	if err := a.ReplayEVPN(func(h bgp.RouteHandler) error { h(ev); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if fh.HasFdb(100, ev.EVPN.MAC) {
+		t.Error("the replay installed the MAC")
+	}
+}
