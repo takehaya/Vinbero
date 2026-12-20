@@ -284,7 +284,8 @@ plugin が停止・復元失敗していても claim を保持している間は
 
 unregister と forget の Refresh では behavior claim を保持し、その claim に該当する保持経路の再広告を防ぎます。
 Refresh は扱いの変わらない path も渡し直すので、forget は委譲を持っていた plugin のときだけ Refresh します。
-Refresh は NLRI ごと (VPN では prefix ごと) に、source の順で最初の path を配送済みでも渡し直し、配送を始める path も source の順に渡します。
+Refresh は NLRI ごと (VPN では prefix ごと) にまとめた path を NLRI、source の順に並べ、先頭の path を配送済みでも渡し直し、取り下げる path と配送を始める path もこの順に渡します。
+VPN では prefix が同じでも RD が違えば NLRI が違うので、先頭は source ではなく NLRI で決まります。
 宛先ごとに最後の広告だけを残す applier (unicast と MUP) には、最後に届いた広告と違う path が残ることがあります。
 claim の解放そのものでは replay しません。
 解放後の live 更新、Refresh、RIB replay は現在の claim と delegation に従うため、保持中の独自 behavior の path も built-in に再配送され得ます。
@@ -1209,8 +1210,9 @@ service SID として自分の owner で install します。plugin が同じ pr
   この起動後に一度動いた plugin の drain には時刻がなく、plugin が動くか
   unregister されるまで残ります)。起動時にも同じ一覧を Info で 1 行出します。
   戻ってこないと判断したら `vinbero plugin cplane forget` で claim、委譲、store の
-  登録を落とせます。map に残った state には触れません。それが何のための
-  ものかを daemon は知らないためです。
+  登録を落とせます。local SID や転送 state の inventory が残る plugin の forget は
+  拒否するので、その場合は unregister を使います。forget は map に残った state には
+  触れません。それが何のためのものかを daemon は知らないためです。
 
 - claim を取った時点で、rib の中にその behavior を持つ経路があれば、
   built-in applier に withdraw として配り直します。claim は本来これから
@@ -1757,6 +1759,7 @@ capability と scope はどちらも省略できますが、片方でも欠け�
 plugin には両方を与えます。`stats` は動いている plugin と、restore に失敗して
 claim だけ残っている plugin の両方を出し、scope は本体の表とは別の block に
 出します。後者は `vinbero plugin cplane forget --name <plugin>` で落とせます。
+local SID や転送 state の inventory が残る plugin は forget を拒否するので、`unregister` を使います。
 
 `stats` の `MEM_PAGES` は WASM の plugin の linear memory を `現在/最大/上限` の
 64 KiB page 数で表示し、RPC では `memory_pages`、`memory_peak_pages`、`memory_max_pages` です。
