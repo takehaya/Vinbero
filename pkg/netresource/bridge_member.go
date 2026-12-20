@@ -45,9 +45,12 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 	if _, ok := m.GetBridgeByName(bridge); !ok {
 		return fmt.Errorf("bridge %s is not managed", bridge)
 	}
-	br, err := netlink.LinkByName(bridge)
+	br, err := bridgeLink(bridge)
 	if err != nil {
-		return fmt.Errorf("bridge %s lookup: %w", bridge, err)
+		return err
+	}
+	if br == nil {
+		return fmt.Errorf("bridge %s: there is no bridge device of that name", bridge)
 	}
 	port, err := netlink.LinkByName(member)
 	if errors.As(err, &netlink.LinkNotFoundError{}) {
