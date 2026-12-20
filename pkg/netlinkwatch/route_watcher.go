@@ -27,7 +27,7 @@ type RouteSink interface {
 // protocolNames maps the operator-facing redistribute keywords to the kernel
 // route protocols they cover. The set is an allowlist: only the listed
 // protocols are redistributed, so routes Vinbero installs itself (RTPROT_BGP)
-// can never match and a received route is never advertised back out. "static"
+// can never match (only RegisterProtocols takes them) and a received route is never advertised back out. "static"
 // covers RTPROT_STATIC only (controller-authored static routes); RTPROT_BOOT,
 // the default protocol for an unqualified `ip route add`, is intentionally
 // excluded so a casually-added route does not leak into the VPN.
@@ -167,14 +167,28 @@ func (w *RouteWatcher) RegisterTable(table uint32, protocols []string) error {
 	if len(set) == 0 {
 		return fmt.Errorf("table %d: redistribute list is empty", table)
 	}
-	w.mu.Lock()
-	w.watched[table] = set
-	w.nextGen++
-	w.regGen[table] = w.nextGen
-	w.mu.Unlock()
+	w.register(table, set)
 	w.logger.Info("registered VRF table for route redistribution",
 		zap.Uint32("table", table), zap.Strings("protocols", protocols))
 	return nil
+}
+
+// RegisterProtocols is RegisterTable for a sink that does not redistribute: it
+// takes kernel protocol numbers (RTPROT_*), BGP's own included.
+func (w *RouteWatcher) RegisterProtocols(table uint32, protocols ...int) {
+	set := make(map[int]struct{}, len(protocols))
+	for _, p := range protocols {
+		set[p] = struct{}{}
+	}
+	w.register(table, set)
+}
+
+func (w *RouteWatcher) register(table uint32, protocols map[int]struct{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.watched[table] = protocols
+	w.nextGen++
+	w.regGen[table] = w.nextGen
 }
 
 // UnregisterTable stops forwarding routes for a table.

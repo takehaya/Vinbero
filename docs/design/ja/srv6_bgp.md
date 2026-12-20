@@ -121,6 +121,17 @@ IPv6 unicast の経路は kernel の FIB に入れます。経路は peer ごと
 - 使っている経路が withdraw されると、残りの経路へ切り替えます。kernel の経路を消すのは、最後の経路が withdraw されたときだけです。withdraw の後も、いちばん優先する経路を使ったままなら、kernel には書き込みません (書き直し待ちの prefix は書き直します)。
 - plugin が経路の 1 つを claim すると、同じ prefix のほかの peer の経路も applier には渡らず、kernel の経路は消えます。claim された経路が無くなると、残りの経路を書き込みます。
 
+### IPv6 unicast の next hop と kernel の経路
+
+BGP の next hop は、そのまま kernel の経路の gateway にします。kernel は直結の network にある gateway だけを受け付けるので、next hop が別の経路の先にある経路 (router を挟んだ iBGP の peer の loopback など) は書き込めません。next hop を直結の gateway まで解決する処理はありません。
+
+interface が down になると、kernel はその interface を通る経路を消します。BGP の session が別の interface で続いていれば peer は経路を送り直さないので、vinberod が main table の変化を見て書き直します。`ipv6_unicast` を設定した neighbor が 1 つも無ければ、監視しません。
+
+- kernel から経路が消えると、すぐに書き直します。ほかの peer の経路に届く next hop があれば、その経路に切り替わります。どれも書き込めなければ、書き直し待ちになります。ほかのプログラムが消した場合も同じです。
+- 直結の network (address、RA、operator が足した経路) が main table に加わると、その中に next hop がある prefix をすべて書き直します。5 分の待ちの間でも、すぐに書き込みます。別の経路に切り替わっていた prefix は、優先する経路に戻ります。
+- `net.ipv6.route.skip_notify_on_dev_down` が 1 だと、interface が down になって消えた経路を kernel が知らせません。この場合、別の peer の経路へは切り替わらず、network が直結に戻ったときに書き直します。
+- carrier だけが落ちた場合は、kernel は経路を消しません。
+
 ### service SID の運び方 (transposition)
 
 service SID は RFC 9252 §4 の transposition で運ばれ、SID の一部が MPLS label フィールドに転置されます。Vinbero は受信時に transposition を戻し、full SID を組み立ててから install します。これにより、egress PE がどんな割り当てで service SID を出しても、ingress 側は正しい full SID へ encap できます。

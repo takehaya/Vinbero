@@ -933,6 +933,18 @@ func startBGPRuntime(
 		})
 	}
 
+	// Writes a unicast route again when the kernel dropped it. Started before
+	// the first route arrives, and only where one can: the watch follows every
+	// BGP route of the main table, other daemons' included. Stopped before
+	// CleanupFIB above.
+	if receivesUnicast(peers) {
+		stopWatch, err := bc.applier.WatchKernelRoutes(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("start BGP: %w", err)
+		}
+		cleanups = append(cleanups, stopWatch)
+	}
+
 	// One subscription per daemon, fanned out by the demux. The applier is
 	// consumer zero; later consumers (plugins) register with the same demux
 	// rather than opening their own watch. The demux drops local-origin paths
@@ -1351,6 +1363,14 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 		})
 	}
 	return peers, nil
+}
+
+// receivesUnicast reports whether a neighbor is configured with ipv6_unicast,
+// the family whose routes go to the kernel.
+func receivesUnicast(peers []bgp.PeerConfig) bool {
+	return slices.ContainsFunc(peers, func(p bgp.PeerConfig) bool {
+		return slices.Contains(p.Families, bgp.FamilyIPv6Unicast)
+	})
 }
 
 // peerListener is the part of the speaker addBGPPeersThenListen drives.
