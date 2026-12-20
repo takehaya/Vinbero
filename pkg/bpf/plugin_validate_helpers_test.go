@@ -111,7 +111,10 @@ func TestValidatePluginROWrites_HelperInputFromROMapAllowed(t *testing.T) {
 		{"xdp_store_bytes", "headend_v6_map", asm.FnXdpStoreBytes.Call(), asm.R3},
 		{"csum_diff", "headend_v6_map", asm.FnCsumDiff.Call(), asm.R3},
 		{"ringbuf_output", "tailcall_ctx_map", asm.FnRingbufOutput.Call(), asm.R2},
+		{"strtol_input", "sid_aux_map", asm.FnStrtol.Call(), asm.R1},
+		{"storage_initial_value", "tailcall_ctx_map", asm.FnTaskStorageGet.Call(), asm.R3},
 		{"stale_register", "tailcall_ctx_map", asm.FnGetPrandomU32.Call(), asm.R3},
+		{"stale_register_current", "tailcall_ctx_map", asm.FnGetCurrentPidTgid.Call(), asm.R1},
 		{"owned_load_bytes", "plugin_counter_map", asm.FnXdpLoadBytes.Call(), asm.R3},
 		{"scratch_fib_lookup", "scratch_map", asm.FnFibLookup.Call(), asm.R2},
 	} {
@@ -137,5 +140,14 @@ func TestValidatePluginROWrites_HelperOutputInSubprogramRejected(t *testing.T) {
 	err := ValidatePluginProgram(buildSpec("sub_fill", ebpf.XDP, append(main, sub...)), roSet())
 	if !errors.Is(err, ErrPluginIntegrityMapWrite) {
 		t.Fatalf("want ErrPluginIntegrityMapWrite, got: %v", err)
+	}
+}
+
+// A map helper changes the map itself, so the error must not suggest passing
+// other memory in its place.
+func TestValidatePluginROWrites_MapHelperErrorNamesTheChange(t *testing.T) {
+	err := ValidatePluginProgram(subprogramMapHelperSpec("update", "headend_l2_map"), roSet())
+	if err == nil || !strings.Contains(err.Error(), `changes read-only map "headend_l2_map"`) {
+		t.Fatalf("got: %v", err)
 	}
 }

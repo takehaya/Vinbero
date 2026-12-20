@@ -34,8 +34,12 @@ func (a helperArgs) has(r asm.Register) bool {
 // memory it reads, although it writes the answer into them, so the kernel does
 // not refuse a value of a BPF_F_RDONLY_PROG map there.
 //
+// bpf_map_peek_elem only reads its value argument when the map is a Bloom
+// filter. The type of the map is not looked at here, so such a query needs a
+// copy of the value on the stack.
+//
 // A helper that is not listed counts as writing through all five
-// (helperWrites), so a helper added to the kernel stays refused with a pointer
+// (writtenArgs), so a helper added to the kernel stays refused with a pointer
 // into a read-only map until it is listed here.
 var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnMapLookupElem:       argsNone,
@@ -69,17 +73,28 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnTcpRawCheckSyncookieIpv4: argsNone,
 	asm.FnTcpRawCheckSyncookieIpv6: argsNone,
 
-	asm.FnKtimeGetNs:        argsNone,
-	asm.FnKtimeGetBootNs:    argsNone,
-	asm.FnKtimeGetCoarseNs:  argsNone,
-	asm.FnKtimeGetTaiNs:     argsNone,
-	asm.FnJiffies64:         argsNone,
-	asm.FnGetPrandomU32:     argsNone,
-	asm.FnGetSmpProcessorId: argsNone,
-	asm.FnGetNumaNodeId:     argsNone,
-	asm.FnPerCpuPtr:         argsNone,
-	asm.FnThisCpuPtr:        argsNone,
-	asm.FnLoop:              argsNone,
+	asm.FnKtimeGetNs:                 argsNone,
+	asm.FnKtimeGetBootNs:             argsNone,
+	asm.FnKtimeGetCoarseNs:           argsNone,
+	asm.FnKtimeGetTaiNs:              argsNone,
+	asm.FnJiffies64:                  argsNone,
+	asm.FnGetPrandomU32:              argsNone,
+	asm.FnGetSmpProcessorId:          argsNone,
+	asm.FnGetNumaNodeId:              argsNone,
+	asm.FnGetCurrentPidTgid:          argsNone,
+	asm.FnGetCurrentUidGid:           argsNone,
+	asm.FnGetCurrentCgroupId:         argsNone,
+	asm.FnGetCurrentAncestorCgroupId: argsNone,
+	asm.FnGetCurrentTask:             argsNone,
+	asm.FnGetCurrentTaskBtf:          argsNone,
+	asm.FnTaskPtRegs:                 argsNone,
+	asm.FnTaskStorageGet:             argsNone,
+	asm.FnTaskStorageDelete:          argsNone,
+	asm.FnCgrpStorageGet:             argsNone,
+	asm.FnCgrpStorageDelete:          argsNone,
+	asm.FnPerCpuPtr:                  argsNone,
+	asm.FnThisCpuPtr:                 argsNone,
+	asm.FnLoop:                       argsNone,
 
 	asm.FnTracePrintk:        argsNone,
 	asm.FnTraceVprintk:       argsNone,
@@ -92,6 +107,7 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnProbeReadKernelStr: argR1,
 
 	asm.FnPerfEventOutput:      argsNone,
+	asm.FnPerfEventReadValue:   argR3,
 	asm.FnRingbufOutput:        argsNone,
 	asm.FnRingbufReserve:       argsNone,
 	asm.FnRingbufSubmit:        argsNone,

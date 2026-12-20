@@ -448,6 +448,9 @@ type roViolation struct {
 	// names what is called. arg is R0 for a store instruction.
 	arg  asm.Register
 	call string
+	// changesMap marks the map argument of a helper such as
+	// bpf_map_update_elem.
+	changesMap bool
 	// fatal marks a violation that must never be warn-downgraded: an
 	// integrity-map write, or a main-body store whose target could not be
 	// resolved (fail-closed, since a lost provenance cannot be proven to
@@ -718,20 +721,24 @@ func checkCallWrites(
 	}
 	var out []roViolation
 	written := writtenArgs(in)
+	mutates := in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant))
 	for r := asm.R1; r <= asm.R5; r++ {
 		if !written.has(r) {
 			continue
 		}
 		mapName := regs[r].mapName
 		if mapName == "" {
-			if mainBody && r == asm.R1 && in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant)) {
+			if mainBody && r == asm.R1 && mutates {
 				out = append(out, roViolation{insIdx: idx, arg: r, call: callName(in), fatal: true})
 			}
 			continue
 		}
 		if _, ro := roMaps[mapName]; ro {
 			_, integrity := integrityMapNames[mapName]
-			out = append(out, roViolation{insIdx: idx, mapName: mapName, arg: r, call: callName(in), fatal: integrity})
+			out = append(out, roViolation{
+				insIdx: idx, mapName: mapName, arg: r, call: callName(in),
+				changesMap: r == asm.R1 && mutates, fatal: integrity,
+			})
 		}
 	}
 	return out
@@ -764,10 +771,13 @@ func (v roViolation) String() string {
 				"rather than assumed safe", v.insIdx, v.call, v.arg)
 	case v.arg == asm.R0:
 		return fmt.Sprintf("instruction #%d: store into read-only map %q", v.insIdx, v.mapName)
+	case v.changesMap:
+		return fmt.Sprintf("instruction #%d: %s changes read-only map %q (argument %s)",
+			v.insIdx, v.call, v.mapName, v.arg)
 	default:
 		return fmt.Sprintf(
 			"instruction #%d: %s may write through argument %s, which points into read-only map %q; "+
-				"pass a stack variable and copy what you need",
+				"give it memory of your own and copy what you need",
 			v.insIdx, v.call, v.arg, v.mapName)
 	}
 }
