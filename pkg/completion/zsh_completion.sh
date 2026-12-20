@@ -42,7 +42,7 @@ __{{prog}}_matches() {
 __{{prog}}_visible() {
 	local __vinbero_completion_name
 	for __vinbero_completion_name in ${(s: :)${${1//[^A-Za-z0-9_\$\{]/ }//\$/ \$}}; do
-		if [[ $__vinbero_completion_name != \$(\{|)[A-Za-z_]* ]]; then
+		if [[ $__vinbero_completion_name != \$[A-Za-z_]* && $__vinbero_completion_name != \$\{[A-Za-z_]* ]]; then
 			continue
 		fi
 		__vinbero_completion_name=${${__vinbero_completion_name#\$}#\{}
@@ -67,7 +67,7 @@ __{{prog}}_expand() {
 		esac
 	done
 	# "~[name]" calls a function of the user.
-	if [[ $1 != ("#"|"~[")* ]] && __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" &&
+	if [[ $1 != "#"* && $1 != "~["* ]] && __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" &&
 		__{{prog}}_visible "$1" && eval "__{{prog}}_append $1" 2>/dev/null; then
 		return
 	fi
