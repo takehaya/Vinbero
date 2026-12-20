@@ -36,7 +36,9 @@ func resolveProgramType(spec *ebpf.ProgramSpec) error {
 const xdpHasFrags = 1 << 5
 
 // pluginMapKinds are the map types a plugin ELF may declare: those an XDP
-// program can use. The loader does more than create a map for some other types.
+// program can use, and StackTrace, which only bpf_get_stackid of the tracing
+// programs uses: the loader only creates it. The loader does more than create
+// a map for some other types.
 // It reads the contents of a struct_ops map without checking that there are
 // any, and panics.
 //

@@ -250,7 +250,6 @@ func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, ma
 	return nil
 }
 
-// inSlotOf names the slot kind for an error message.
 // ownTailCallMap is the PROG_ARRAY the error suggests to a plugin of a slot of
 // mapType: the slot's own, which reads the packet the way the plugin got it.
 func ownTailCallMap(mapType string, allowed []string) string {
@@ -260,6 +259,7 @@ func ownTailCallMap(mapType string, allowed []string) string {
 	return allowed[0]
 }
 
+// inSlotOf names the slot kind for an error message.
 func inSlotOf(mapType string) string {
 	if mapType == "" {
 		return ""
@@ -310,7 +310,8 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 // Used by the server, the CLI, and the SDK to keep the lookup/validation flow
 // consistent.
 //
-// Check order is intentional:
+// Check order is intentional. Before the steps, mapType must be "" or a
+// registrable map type and the ELF must have the program. Then:
 //  1. resolveProgramType     — the ELF declares a plain XDP program
 //  2. validatePluginMapKinds — the ELF's maps are of types plugins may use
 //  3. validatePluginMapContents — no `.values` for a shared map, and none
@@ -741,7 +742,8 @@ func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map
 // flow, so a direct return close to another path's call passes. Only the
 // counters lose by it: the packets of that return are not counted. It does
 // not follow calls either: an entry that returns what a __noinline function
-// calling tailcall_epilogue returns is refused, as plugin-sdk.md says.
+// calling tailcall_epilogue returns is refused, as plugin-sdk.md says, unless
+// another path's epilogue call or tail call is within the window before it.
 func checkExitProximity(spec *ebpf.ProgramSpec) error {
 	ins := spec.Instructions
 	subprogs := knownSubprogNames(ins)
