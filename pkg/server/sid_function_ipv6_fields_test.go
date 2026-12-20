@@ -61,10 +61,12 @@ func TestProtoToEntryRefusesNonIPv6Addresses(t *testing.T) {
 		"GTP6.E": gtp6e("fc00:3::3", "fc00:100::1"),
 		// An empty End.B6 src_addr stays accepted: Get reports it as "::",
 		// and the insert program does not read it.
-		"End.B6":               b6("fc00::a", "fc00::b"),
-		"End.B6 src_addr ::":   b6Src("::"),
-		"End.B6 IPv6 src_addr": b6Src("fc00::1"),
-		"End.B6.Encaps":        b6Encaps("fc00::1"),
+		"End.B6":                          b6("fc00::a", "fc00::b"),
+		"End.B6 src_addr ::":              b6Src("::"),
+		"End.B6 src_addr ::0":             b6Src("::0"),
+		"End.B6 src_addr 0:0:0:0:0:0:0:0": b6Src("0:0:0:0:0:0:0:0"),
+		"End.B6 IPv6 src_addr":            b6Src("fc00::1"),
+		"End.B6.Encaps":                   b6Encaps("fc00::1"),
 	} {
 		if _, _, err := s.protoToEntry(sf); err != nil {
 			t.Errorf("%s: %v", name, err)

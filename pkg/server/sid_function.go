@@ -2114,11 +2114,20 @@ func (s *SidFunctionServer) snapshotToProto(prefix string, snap bpf.SidSnapshot)
 // address. The insert program of End.B6 never reads it: it may be left out,
 // and Get reports that as "::".
 func policySrcAddr(sidFunc *v1.SidFunction) ([bpf.IPv6AddrLen]uint8, error) {
-	if sidFunc.Action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS &&
-		(sidFunc.SrcAddr == "" || sidFunc.SrcAddr == "::") {
+	if sidFunc.Action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS && srcAddrOmitted(sidFunc.SrcAddr) {
 		return [bpf.IPv6AddrLen]uint8{}, nil
 	}
 	return parseIPv6Address("src_addr", sidFunc.SrcAddr)
+}
+
+// srcAddrOmitted reports whether an End.B6 src_addr is left out: empty, or
+// any spelling of :: (Get reports an omitted one as "::").
+func srcAddrOmitted(addr string) bool {
+	if addr == "" {
+		return true
+	}
+	ip, err := netip.ParseAddr(addr)
+	return err == nil && ip == netip.IPv6Unspecified()
 }
 
 // buildPolicyEntry creates a HeadendEntry for the End.B6 policy map
