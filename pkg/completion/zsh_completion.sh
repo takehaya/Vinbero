@@ -8,8 +8,9 @@ compdef _{{prog}} {{prog}}
 # command substitution in it. The words before the cursor are expanded without
 # being evaluated: quotes, backslashes, a leading "~", braces, $name, ${name}
 # and ${name[@]} take effect as in the shell; a word with anything else, such as
-# $(...), is passed to the program as typed. The README says
-# where zsh itself evaluates the word under the cursor.
+# $(...), or with a variable that is unset or that a local of the completion
+# system hides, is passed to the program as typed. The README says where zsh
+# itself evaluates the word under the cursor.
 
 # Matches a word whose expansion runs nothing: plain characters, backslash
 # escapes, quotes, and $name, ${name} or ${name[@]} outside single quotes. A "~"
@@ -33,6 +34,23 @@ __{{prog}}_matches() {
 	( [[ $1 =~ $2 ]] )
 }
 
+# __{{prog}}_visible reports whether each variable that the word $1 names is
+# the user's: set, and no local. The completion system and this script have
+# locals, such as line or state, that hide the user's variables of the same
+# name, and an unset local looks like an unset variable.
+__{{prog}}_visible() {
+	local __vinbero_completion_name
+	for __vinbero_completion_name in ${(s: :)${${1//[^A-Za-z0-9_\$\{]/ }//\$/ \$}}; do
+		if [[ $__vinbero_completion_name != \$(\{|)[A-Za-z_]* ]]; then
+			continue
+		fi
+		__vinbero_completion_name=${${__vinbero_completion_name#\$}#\{}
+		case ${(tP)__vinbero_completion_name} in
+		("" | *-local*) return 1 ;;
+		esac
+	done
+}
+
 # __{{prog}}_expand appends the fields of the word $1 to __vinbero_completion_args,
 # or the word as typed when its expansion could run something or fails.
 __{{prog}}_expand() {
@@ -43,7 +61,7 @@ __{{prog}}_expand() {
 	fi
 	# "~[name]" calls a function of the user.
 	if [[ $1 != ("#"|"~[")* ]] && __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" &&
-		eval "__{{prog}}_append $1" 2>/dev/null; then
+		__{{prog}}_visible "$1" && eval "__{{prog}}_append $1" 2>/dev/null; then
 		return
 	fi
 	__vinbero_completion_args+=("$1")
