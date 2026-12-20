@@ -13,10 +13,33 @@ import (
 
 type FdbServer struct {
 	mapOps *bpf.MapOperations
+	// linkExists checks the oif of a static entry; tests replace it.
+	linkExists func(ifindex uint32) error
 }
 
 func NewFdbServer(mapOps *bpf.MapOperations) *FdbServer {
-	return &FdbServer{mapOps: mapOps}
+	return &FdbServer{mapOps: mapOps, linkExists: interfaceExists}
+}
+
+// interfaceExists reports an ifindex no interface of this host has.
+func interfaceExists(ifindex uint32) error {
+	if _, err := net.InterfaceByIndex(int(ifindex)); err != nil {
+		return fmt.Errorf("oif %d: %w", ifindex, err)
+	}
+	return nil
+}
+
+// checkStaticOif refuses the oif of a static entry that names no
+// interface. Learning never replaces a static entry, so frames to its MAC
+// would be redirected to that ifindex, and dropped, until it is deleted.
+func (s *FdbServer) checkStaticOif(oif uint32) error {
+	if oif == 0 {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("oif is required: the ifindex of the port the MAC is behind"))
+	}
+	if err := s.linkExists(oif); err != nil {
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	return nil
 }
 
 func (s *FdbServer) FdbList(
@@ -88,6 +111,9 @@ func (s *FdbServer) FdbCreate(
 	mac, err := net.ParseMAC(req.Msg.Mac)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid MAC: %w", err))
+	}
+	if err := s.checkStaticOif(req.Msg.Oif); err != nil {
+		return nil, err
 	}
 	entry := &bpf.FdbEntry{
 		Oif:      req.Msg.Oif,

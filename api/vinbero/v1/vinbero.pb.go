@@ -2668,7 +2668,7 @@ type FdbCreateRequest struct {
 
 	BdId uint32 `protobuf:"varint,1,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`
 	Mac  string `protobuf:"bytes,2,opt,name=mac,proto3" json:"mac,omitempty"`  // MAC address (e.g., "aa:bb:cc:dd:ee:ff")
-	Oif  uint32 `protobuf:"varint,3,opt,name=oif,proto3" json:"oif,omitempty"` // Output interface index
+	Oif  uint32 `protobuf:"varint,3,opt,name=oif,proto3" json:"oif,omitempty"` // Output interface index; must name an interface of this host
 }
 
 func (x *FdbCreateRequest) Reset() {

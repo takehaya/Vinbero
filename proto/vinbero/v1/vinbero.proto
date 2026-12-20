@@ -394,7 +394,7 @@ message FdbListResponse {
 message FdbCreateRequest {
   uint32 bd_id = 1;
   string mac = 2; // MAC address (e.g., "aa:bb:cc:dd:ee:ff")
-  uint32 oif = 3; // Output interface index
+  uint32 oif = 3; // Output interface index; must name an interface of this host
 }
 message FdbCreateResponse {}
 

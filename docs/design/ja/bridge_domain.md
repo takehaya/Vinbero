@@ -108,6 +108,8 @@ BD 100にリモートPEを追加します。BUM trafficが発生すると、こ�
 - `segments` は 1 個以上の IPv6 アドレスです。BUM のコピーはこの segment で encap します。
 - `mode` は H.Encaps.L2 (省略時)、H.Encaps.L2.Red、または headend_l2 の plugin のスロット (16-31) です。スロットを指定すると、この peer への unicast は plugin を通ります。BUM のコピーは H.Encaps.L2 で encap します。
 
+`FdbCreate` で静的な entry を作るときの `oif` は、このホストの interface の ifindex でなければなりません。静的な entry は学習で置き換わらないので、存在しない ifindex を書くと、その MAC 宛てのフレームは削除するまで捨てられます。BD 0 の静的な entry は、`bd_id` 0 の End.DT2 が引くので作れます。
+
 ## Linux bridgeとの関係
 
 BD自体はFDBスコーピング用のIDであり、概念としてはLinux bridgeを必要としません。ただし実用上、End.DT2（decap側）ではLinux bridgeが必要になります。
