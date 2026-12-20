@@ -21,6 +21,7 @@ const (
 	sidFieldOif           protoreflect.FieldNumber = 9
 	sidFieldLocatorRef    protoreflect.FieldNumber = 21
 	sidFieldIfaceIn       protoreflect.FieldNumber = 23
+	sidFieldAuxIndex      protoreflect.FieldNumber = 32
 )
 
 // interfaceName names the device with ifindex idx; a test replaces it.
@@ -34,10 +35,11 @@ var interfaceName = func(idx uint32) (string, bool) {
 
 // operatorIdentity is the identity a SidFunctionCreate request installs its
 // SID for: a digest of the request's field values, without the fields that
-// choose the address (trigger_prefix, locator_ref) and with the devices named
-// by ifindex (oif, iface_in) named by their device name instead, so that a
-// device made again under the same name, or a VRF named by vrf_name, does not
-// change it. An ifindex that no device has (End.DX2 and the proxies accept
+// choose the address (trigger_prefix, locator_ref) or only report (aux_index,
+// which a create ignores), and with the devices named by ifindex (oif,
+// iface_in) named by their device name instead, so that a device made again
+// under the same name, or a VRF named by vrf_name, does not change it. An
+// ifindex that no device has (End.DX2 and the proxies accept
 // one) has no name and stays a number. The same request made again, at the
 // same or another address and after a restart, is the same identity; one
 // that differs in any other field value is another. A field without presence
@@ -58,8 +60,8 @@ func operatorIdentity(sidFunc *v1.SidFunction) (sidhold.Identity, error) {
 
 // canonicalMessage writes every set field of m in field-number order as
 // number=value, each followed by ';'. Unknown fields are left out. top marks
-// the SidFunction itself, whose address fields are left out and whose
-// ifindex fields are written as device names.
+// the SidFunction itself, whose address and output-only fields are left out
+// and whose ifindex fields are written as device names.
 func canonicalMessage(m protoreflect.Message, top bool) (string, error) {
 	fields := m.Descriptor().Fields()
 	nums := make([]protoreflect.FieldNumber, 0, fields.Len())
@@ -76,7 +78,7 @@ func canonicalMessage(m protoreflect.Message, top bool) (string, error) {
 		var v string
 		var err error
 		switch {
-		case top && (n == sidFieldTriggerPrefix || n == sidFieldLocatorRef):
+		case top && (n == sidFieldTriggerPrefix || n == sidFieldLocatorRef || n == sidFieldAuxIndex):
 			continue
 		case top && (n == sidFieldOif || n == sidFieldIfaceIn):
 			v = canonicalDevice(uint32(m.Get(fd).Uint()))

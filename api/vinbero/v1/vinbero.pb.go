@@ -111,7 +111,7 @@ type SidFunction struct {
 	ArgsOffset     uint32              `protobuf:"varint,15,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"`                                        // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions)
 	GtpV4SrcAddr   string              `protobuf:"bytes,16,opt,name=gtp_v4_src_addr,json=gtpV4SrcAddr,proto3" json:"gtp_v4_src_addr,omitempty"`                               // GTP4 outer IPv4 source address (End.M.GTP4.E)
 	TableId        uint32              `protobuf:"varint,17,opt,name=table_id,json=tableId,proto3" json:"table_id,omitempty"`                                                 // VLAN table ID (End.DX2V: VLAN cross-connect scope)
-	PluginAuxRaw   []byte              `protobuf:"bytes,18,opt,name=plugin_aux_raw,json=pluginAuxRaw,proto3" json:"plugin_aux_raw,omitempty"`                                 // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1).
+	PluginAuxRaw   []byte              `protobuf:"bytes,18,opt,name=plugin_aux_raw,json=pluginAuxRaw,proto3" json:"plugin_aux_raw,omitempty"`                                 // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report the bytes of an aux the daemon allocated, whichever field they came in, without trailing zero bytes (one byte is kept).
 	PluginAuxJson  string              `protobuf:"bytes,19,opt,name=plugin_aux_json,json=pluginAuxJson,proto3" json:"plugin_aux_json,omitempty"`                              // Plugin-defined auxiliary payload as JSON; server encodes via plugin BTF. Mutually exclusive with plugin_aux_raw. Requires a plugin action, like plugin_aux_raw.
 	PluginAuxIndex uint32              `protobuf:"varint,20,opt,name=plugin_aux_index,json=pluginAuxIndex,proto3" json:"plugin_aux_index,omitempty"`                          // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw / plugin_aux_json. Requires action >= EndpointPluginBase. Get / List report it only for an index the SID's plugin slot owns (see aux_index).
 	// Allocate the SID from a registered locator pool. Mutually exclusive
@@ -184,9 +184,10 @@ type SidFunction struct {
 	// Output only (Get / List): the sid_aux_map index of this SID's aux,
 	// whoever owns it, 0 when it has none. plugin_aux_index is reported
 	// only for an index the SID's plugin slot owns (one PluginAuxAlloc
-	// returned), so a Get result can be created again; an index the daemon
-	// allocated (plugin_aux_raw / plugin_aux_json, a built-in aux, a
-	// control-plane plugin's aux) shows here alone. Ignored on create.
+	// returned); an index the daemon allocated (plugin_aux_raw /
+	// plugin_aux_json, a built-in aux, a control-plane plugin's aux) shows
+	// here alone, and a plugin SID's bytes in plugin_aux_raw. A Get result
+	// can be created again either way. Ignored on create.
 	AuxIndex uint32 `protobuf:"varint,32,opt,name=aux_index,json=auxIndex,proto3" json:"aux_index,omitempty"`
 }
 

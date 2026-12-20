@@ -2043,20 +2043,28 @@ func (s *SidFunctionServer) entryToProto(prefix string, entry *bpf.SidFunctionEn
 		Flavor:        v1.Srv6LocalFlavor(entry.Flavor),
 	}
 
-	// aux_index reports the index whoever owns it. plugin_aux_index is the
-	// create field, so it is reported only for an index the SID's plugin
-	// slot owns, the one case a create accepts it; a daemon-allocated
-	// index (plugin_aux_raw / plugin_aux_json, a control-plane plugin's)
-	// would fail that create's owner check.
+	// aux_index reports the index whoever owns it. A plugin SID's aux comes
+	// back in the field a create takes it in: plugin_aux_index for an index
+	// the plugin slot owns, and the bytes as plugin_aux_raw for one the
+	// daemon allocated (plugin_aux_raw / plugin_aux_json, a control-plane
+	// plugin's), whose index would fail that create's owner check.
 	sf.AuxIndex = uint32(entry.AuxIndex)
-	if entry.AuxIndex != 0 && isPluginAction(sf.Action) &&
-		s.mapOps.AuxIndexOwner(uint32(entry.AuxIndex)) == bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, uint32(entry.Action)) {
-		sf.PluginAuxIndex = uint32(entry.AuxIndex)
+	daemonPluginAux := false
+	if entry.AuxIndex != 0 && isPluginAction(sf.Action) {
+		switch s.mapOps.AuxIndexOwner(uint32(entry.AuxIndex)) {
+		case bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, uint32(entry.Action)):
+			sf.PluginAuxIndex = uint32(entry.AuxIndex)
+		case bpf.AuxOwnerBuiltin:
+			daemonPluginAux = true
+		}
 	}
 
 	if entry.AuxIndex != 0 {
 		if aux, err := s.mapOps.GetSidAux(uint32(entry.AuxIndex)); err == nil && aux != nil {
 			s.populateSidProtoFromAux(sf, prefix, v1.Srv6LocalAction(entry.Action), aux)
+			if daemonPluginAux {
+				sf.PluginAuxRaw = bpf.SidAuxPluginRawData(aux)
+			}
 		}
 	}
 	return sf

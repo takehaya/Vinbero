@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1075,6 +1076,25 @@ func TestAbortedEndpointUnregisterNotifiesSlotChange(t *testing.T) {
 
 // SidAuxPluginRawEqual compares the whole plugin_raw union, padding
 // included: a payload that differs only in its tail is not equal.
+// The payload reads back without its trailing zeros, and writing it again
+// gives the same entry.
+func TestSidAuxPluginRawData(t *testing.T) {
+	full := make([]byte, SidAuxPluginRawMax)
+	full[SidAuxPluginRawMax-1] = 9
+	for _, tc := range []struct{ in, want []byte }{
+		{[]byte{1, 2}, []byte{1, 2}},
+		{[]byte{1, 0, 2, 0, 0}, []byte{1, 0, 2}},
+		{[]byte{0, 0}, []byte{0}},
+		{full, full},
+	} {
+		entry := NewSidAuxPluginRaw(tc.in)
+		got := SidAuxPluginRawData(entry)
+		if !bytes.Equal(got, tc.want) || !SidAuxPluginRawEqual(entry, got) {
+			t.Errorf("payload %x reads back as %x, want %x", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestSidAuxPluginRawEqual(t *testing.T) {
 	entry := NewSidAuxPluginRaw([]byte{1, 2, 3})
 	if !SidAuxPluginRawEqual(entry, []byte{1, 2, 3}) {

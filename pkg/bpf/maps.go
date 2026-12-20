@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1075,6 +1076,18 @@ func NewSidAuxPluginRaw(raw []byte) *SidAuxEntry {
 	dst := (*[SidAuxPluginRawMax]byte)(unsafe.Pointer(entry))[:]
 	copy(dst, raw)
 	return entry
+}
+
+// SidAuxPluginRawData returns the plugin payload of entry without its
+// trailing zero bytes (at least one byte is kept): NewSidAuxPluginRaw of the
+// result is entry again. How long the payload was written is not recorded.
+func SidAuxPluginRawData(entry *SidAuxEntry) []byte {
+	raw := (*[SidAuxPluginRawMax]byte)(unsafe.Pointer(entry))[:]
+	n := len(raw)
+	for n > 1 && raw[n-1] == 0 {
+		n--
+	}
+	return bytes.Clone(raw[:n])
 }
 
 // SidAuxPluginRawEqual reports whether entry holds exactly what

@@ -86,6 +86,7 @@ func TestOperatorIdentityCanonicalForm(t *testing.T) {
 		Segments:      []string{"fd00::2", "fd00::3"},
 		PluginAuxRaw:  []byte{0xde, 0xad},
 		LocatorRef:    &v1.LocatorRef{Name: "LOC1"},
+		AuxIndex:      7, // output only: a Get result keeps the identity
 		IfaceIn:       proto.Uint32(9),
 		VlanIn:        proto.Uint32(0),
 	}
