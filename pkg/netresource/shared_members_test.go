@@ -489,7 +489,7 @@ func TestReservedTableVrfLeavesMembers(t *testing.T) {
 			// The repair the error names takes the VRF's ports out of the
 			// other records: with no master after the device is deleted, a
 			// port two records list may go to the other one.
-			if err := m2.Reconcile(); err == nil || !strings.Contains(err.Error(), "take the noted ports out of the other entries") {
+			if err := m2.Reconcile(); err == nil || !strings.Contains(err.Error(), "take them out of every other entry and config members list") {
 				t.Fatalf("Reconcile with vrf-res on the main table = %v, want it refused with the repair for its ports", err)
 			}
 			wantUnreachable(t, unix.RT_TABLE_MAIN, 0)
