@@ -284,7 +284,7 @@ plugin が停止・復元失敗していても claim を保持している間は
 
 unregister と forget の Refresh では behavior claim を保持し、その claim に該当する保持経路の再広告を防ぎます。
 Refresh は扱いの変わらない path も渡し直すので、forget は委譲を持っていた plugin のときだけ Refresh します。
-Refresh は NLRI ごと (VPN では prefix ごと) にまとめた path を NLRI、source の順に並べ、先頭の path を配送済みでも渡し直し、取り下げる path と配送を始める path もこの順に渡します。
+Refresh は NLRI ごと (VPN では prefix ごと) にまとめた path を NLRI、source の順に並べ、先頭の path を配送済みでも渡し直し、配送を始める path もこの順に渡します。
 VPN では prefix が同じでも RD が違えば NLRI が違うので、先頭は source ではなく NLRI で決まります。
 宛先ごとに最後の広告だけを残す applier (unicast と MUP) には、最後に届いた広告と違う path が残ることがあります。
 claim の解放そのものでは replay しません。
@@ -1451,7 +1451,8 @@ behavior の claim、built-in からの委譲、pinned state、manifest は残�
 再起動しても予約は戻りません。
 ただし、委譲していた経路と同じ NLRI に claim していた behavior の path も残っていると、
 Refresh はその NLRI の path をまとめて渡さず、claim の解放では渡し直しません。その経路は
-次の更新か RIB replay まで built-in に届きません。
+次の更新、RIB replay、または別の plugin の `unregister` などによる次の Refresh まで
+built-in に届きません。
 `forget` は map の状態を残すので、転送状態の inventory を持つ plugin では拒否します。
 
 ## lifecycle
