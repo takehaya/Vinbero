@@ -94,7 +94,8 @@ func (c *EvpnCoordinator) Enable(b vrfbgp.Binding) error {
 	}
 	if !enabled {
 		// Already enabled with the same advertisements: its RT2s are the
-		// MACs the exporter follows, so no replay (O(MACs) per bind).
+		// MACs the exporter follows, so no FDB replay. ApplyBD has still
+		// looked each remembered MAC up in fdb_map.
 		return nil
 	}
 	if err := c.replayFDB(int(br.Ifindex)); err != nil {

@@ -225,7 +225,7 @@ func New(advertiser bgp.RouteAdvertiser, sidOps SidOps, locators *locator.Manage
 		logger:      logger.Named("bgp.export"),
 		vrfs:        make(map[string]*vrfState),
 		byTable:     make(map[uint32]*vrfState),
-		// For VRFs bound to a claimed endpoint behavior (claimed.go).
+		// Worked through by the retry timer (claimed.go runRetryTimer).
 		dirtyVRFs:       make(map[string]struct{}),
 		pendingWithdraw: make(map[bgp.RouteKey]pendingWithdrawal),
 	}

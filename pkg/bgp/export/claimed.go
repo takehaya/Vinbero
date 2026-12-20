@@ -316,8 +316,9 @@ func (e *Exporter) RefreshClaimedVRFs() {
 //
 // After Detach (graceful restart) it originates nothing and returns
 // ErrExporterDetached whenever matching claimed routes remain advertised or
-// pending. During or after Stop it originates nothing, retries matching pending
-// withdrawals, and returns any withdrawal error or ErrExporterStopping while
+// pending. During or after Stop it originates nothing, retries every pending
+// withdrawal (those of VRFs with the built-in SIDs too), and returns a
+// withdrawal error in the requested scope, or ErrExporterStopping while
 // matching claimed routes remain advertised.
 func (e *Exporter) ReconcileClaimedVRFsFor(vrfName string, behaviors []uint16) error {
 	e.mu.Lock()
