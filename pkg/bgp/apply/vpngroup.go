@@ -78,7 +78,9 @@ type vpnPath struct {
 	// stamped records that the data plane may hold this path, and so name
 	// the policy of steer: it is a member of the group as last written, or of
 	// a replace that failed and may have written some of its members, or the
-	// trigger as last written mirrors its route (vpnDest.triggerKey).
+	// trigger as last written mirrors its route (vpnDest.triggerKey). A new
+	// version of a stamped path is stamped too: the version it replaced may
+	// still be written.
 	stamped bool
 }
 

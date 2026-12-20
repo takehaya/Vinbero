@@ -609,6 +609,8 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	}
 	if old != nil {
 		a.holdPolicy(was, old)
+		// The data plane may still hold the version this one replaces.
+		path.stamped = old.stamped
 	}
 	d, evicted, ok := a.vpnGroups.upsert(dk, pk, path)
 	if !ok {

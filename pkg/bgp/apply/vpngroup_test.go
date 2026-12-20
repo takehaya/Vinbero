@@ -816,6 +816,32 @@ func TestVPNGroup_FailingTriggerKeepsOnlyItsOwnPathsRecord(t *testing.T) {
 	}
 }
 
+// A path updated while the group cannot be written may still be in the group
+// as the version it replaced. Pushed out at the bound, its route keeps the
+// record that lets its withdraw rewrite the group without it.
+func TestVPNGroup_EvictedUpdateOfAWrittenPathKeepsItsRecord(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	fillPathBound(a, prefix) // 65000:0 is the first member, fd00:1:1:100::
+	groupID := fh.v4created[prefix].GroupId
+	fh.putEcmpErr = errors.New("map busy")
+	// Updated to a SID that comes last, then pushed out by one that comes first.
+	a.Apply(vpnEvent(prefix, "65000:0", "fd00:1:1:fff::", "fd00::1", false))
+	a.Apply(vpnEvent(prefix, "65000:900", "fd00:1:1:0::", "fd00::900", false))
+	if sids := groupSIDs(t, fh, groupID); !slices.Contains(sids, "fd00:1:1:100::") {
+		t.Fatalf("members = %v, want the failed writes to leave the old version", sids)
+	}
+	fh.putEcmpErr = nil
+	a.Apply(vpnEvent(prefix, "65000:0", "fd00:1:1:fff::", "fd00::1", true))
+	if sids := groupSIDs(t, fh, groupID); slices.Contains(sids, "fd00:1:1:100::") || slices.Contains(sids, "fd00:1:1:fff::") {
+		t.Errorf("members after the withdraw = %v, want no version of the withdrawn path", sids)
+	}
+	if len(a.vpnGroups.stuck) != 0 || len(a.vpnGroups.placed) != maxPathsPerDest {
+		t.Errorf("%d stuck and %d placed records, want 0 and %d", len(a.vpnGroups.stuck), len(a.vpnGroups.placed), maxPathsPerDest)
+	}
+}
+
 // A path that was a member until paths before it took its place is not in the
 // group as last written, so its policy is not held when it leaves.
 func TestVPNGroup_PolicyOfAFormerMemberIsNotHeld(t *testing.T) {
