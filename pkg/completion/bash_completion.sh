@@ -261,6 +261,10 @@ __{{prog}}_candidates() {
             return 0
         fi
     done
+    # The word under the cursor counts as one word with its quotes removed, as
+    # in --"ser". It is incomplete, so it names no file yet.
+    set -f
+    __{{prog}}_unquote_cur
     if [[ $__vinbero_completion_cur == "--" ]]; then
         __vinbero_completion_args+=("-") # lists every flag; compgen keeps the long ones
     elif [[ $__vinbero_completion_cur == "-"* ]]; then
@@ -279,6 +283,16 @@ __{{prog}}_candidates() {
     compgen -W '$__vinbero_completion_opts' -- "$__vinbero_completion_cur"
 }
 
+# __{{prog}}_unquote_cur sets __vinbero_completion_cur to the one field the
+# word under the cursor expands to, and leaves it as typed where it expands to
+# none or several.
+__{{prog}}_unquote_cur() {
+    local -a __vinbero_completion_args=()
+    __{{prog}}_expand "$__vinbero_completion_cur"
+    if [[ ${#__vinbero_completion_args[@]} -eq 1 ]]; then
+        __vinbero_completion_cur=${__vinbero_completion_args[0]}
+    fi
+}
 # __{{prog}}_variables completes the name of a variable in the word $1 under
 # the cursor, as in ${name[1]}, where bash-completion is loaded, which reads the
 # word from cur.
