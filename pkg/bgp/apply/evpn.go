@@ -547,15 +547,19 @@ func (t *evpnTable) later(x, y evpnFdbKey, bdID uint16) bool {
 }
 
 // asksFor reports whether a path of fk still asks for st, the preferred one or
-// not.
+// not. The departure is checked first: it is the same for every path, and a
+// mass withdraw asks this of every other route of each MAC it removes.
 func (a *Applier) asksFor(fk evpnFdbKey, st evpnFdbState) bool {
+	if a.departing(st) {
+		return false
+	}
 	k := fk.route()
 	return slices.ContainsFunc(a.evpn.paths[k], func(p evpnPath) bool {
 		if p.route.SRv6SID != st.peer.sid || p.route.ESI != st.esi || p.route.NextHop != st.pe {
 			return false
 		}
 		bdID, err := a.resolveEVPNRoute(k, p.route)
-		return err == nil && bdID == st.bdID && !a.departing(st)
+		return err == nil && bdID == st.bdID
 	})
 }
 
