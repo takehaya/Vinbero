@@ -191,6 +191,8 @@ static __always_inline int process_end_m_gtp6_d(
 
     // Compute next segment BEFORE any mutation (for fallback safety)
     __u8 new_sl = srh->segments_left - 1;
+    if (!srh_has_segment(srh, new_sl))
+        return XDP_DROP;
     void *seg_base = (void *)srh + 8;
     void *next_seg = seg_base + ((__u32)new_sl * 16);
     if (next_seg + 16 > data_end)
