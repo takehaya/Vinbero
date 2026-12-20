@@ -75,7 +75,6 @@ func TestValidateIPv6NextHop(t *testing.T) {
 	}{
 		{in: "2001:db8:ff::1"},                  // routable IPv6 -> ok
 		{in: "fd00:1::1"},                       // ULA -> ok
-		{in: "fd00:1::1%eth0"},                  // the zone is not on the wire -> ok
 		{in: "", wantErr: true},                 // empty
 		{in: "not-an-ip", wantErr: true},        // garbage
 		{in: "192.0.2.1", wantErr: true},        // IPv4
@@ -84,6 +83,7 @@ func TestValidateIPv6NextHop(t *testing.T) {
 		{in: "::1", wantErr: true},              // loopback
 		{in: "fe80::1", wantErr: true},          // link-local
 		{in: "ff02::1", wantErr: true},          // multicast
+		{in: "fd00:1::1%eth0", wantErr: true},   // zone, not on the wire
 		{in: "::%eth0", wantErr: true},          // :: on the wire
 	}
 	for _, tc := range tests {
@@ -97,53 +97,6 @@ func TestValidateIPv6NextHop(t *testing.T) {
 			}
 			if err != nil {
 				t.Errorf("ValidateIPv6NextHop(%q): unexpected error %v", tc.in, err)
-			}
-		})
-	}
-}
-
-// The next hop a caller names may be of either family; only values no peer
-// keeps are refused. :: and 0.0.0.0 ask GoBGP for the session's address.
-func TestValidateNextHop(t *testing.T) {
-	tests := []struct {
-		in      string
-		wantErr bool
-	}{
-		{in: "2001:db8:ff::1"},
-		{in: "fd00:1::1%eth0"}, // the zone is not on the wire
-		{in: "192.0.2.1"},
-		{in: "::ffff:192.0.2.1"},
-		{in: "fe80::1"},
-		{in: "fe80::1%eth0"},
-		{in: "::1"},
-		{in: "127.0.0.1"},
-		{in: "::"},
-		{in: "0.0.0.0"},
-		{in: "", wantErr: true},
-		{in: "not-an-ip", wantErr: true},
-		{in: "::%eth0", wantErr: true},        // not replaced, sent as ::
-		{in: "::ffff:0.0.0.0", wantErr: true}, // not replaced either
-		{in: "0.1.2.3", wantErr: true},
-		{in: "224.0.0.1", wantErr: true},
-		{in: "::ffff:224.0.0.1", wantErr: true},
-		{in: "240.0.0.1", wantErr: true},
-		{in: "255.255.255.255", wantErr: true},
-		{in: "ff02::1", wantErr: true},
-		{in: "ff0e::1%eth0", wantErr: true},
-	}
-	for _, tc := range tests {
-		t.Run(tc.in, func(t *testing.T) {
-			addr, err := ValidateNextHop(tc.in)
-			if tc.wantErr {
-				if err == nil {
-					t.Errorf("ValidateNextHop(%q) = %v, want error", tc.in, addr)
-				}
-				return
-			}
-			if err != nil {
-				t.Errorf("ValidateNextHop(%q): unexpected error %v", tc.in, err)
-			} else if addr != netip.MustParseAddr(tc.in) {
-				t.Errorf("ValidateNextHop(%q) = %v, want the address as parsed", tc.in, addr)
 			}
 		})
 	}

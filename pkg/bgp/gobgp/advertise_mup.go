@@ -174,7 +174,7 @@ func mupFinishPath(nlri *gobgppkt.MUPNLRI, r bgp.MUPRoute, withSegmentID bool, s
 		}
 		attrs = append(attrs, psid)
 	}
-	nh, err := bgp.ValidateNextHop(r.NextHop)
+	nh, err := bgp.ValidateIPv6NextHop(r.NextHop)
 	if err != nil {
 		return nil, fmt.Errorf("next hop %w", err)
 	}

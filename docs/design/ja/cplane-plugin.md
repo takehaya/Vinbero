@@ -868,8 +868,9 @@ BGP transport とは限らず、daemon に妥当な推測がありません。ne
 locator に閉じ込めたのは、SID が別 VRF の decap の裏へ逃げて scope の VRF grant を
 跨げるからで、next hop にはその跨ぎがありません。
 
-自由なのはどの address を指すかで、受信側が受け取らない値は宣言の時点で拒否します。
-VPN 経路と IPv6 unicast 経路の next hop では、multicast や zone 付きの `::` などです。
+自由なのはどの address を指すかで、値の形は検査します。VPN 経路と IPv6 unicast 経路の
+next hop は global scope の IPv6 unicast address に限り、IPv4、link-local、`::` などは
+宣言の時点で拒否します。
 prefix と SID の条件も含めて、operator の RPC と同じ規則です
 ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。
 

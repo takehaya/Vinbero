@@ -225,7 +225,7 @@ func TestLiveRouteReplacements(t *testing.T) {
 		if version > 0 {
 			teid = nextTEID(0, version-1)
 		}
-		route := st1Route("10.0.2.2/32", teid, version, "127.0.0.1")
+		route := st1Route("10.0.2.2/32", teid, version, "fd00::1")
 		if route.RTs[0] != "65000:7" || version > 0 && (len(route.RTs) != 2 || route.RTs[1] != fmt.Sprintf("65000:%d", 1000+(version-1)%2)) {
 			t.Fatalf("wrong RTs: %v", route.RTs)
 		}
@@ -252,7 +252,7 @@ func TestLiveRouteReplacements(t *testing.T) {
 		if version%2 == 1 {
 			sid = "fd00:b::100"
 		}
-		if err := source.Advertise(ctx, sentinelRoute(sid, "127.0.0.1")); err != nil {
+		if err := source.Advertise(ctx, sentinelRoute(sid, "fd00::1")); err != nil {
 			t.Fatal(err)
 		}
 		wait(fmt.Sprintf("sentinel SID version %d", version), func() bool {
@@ -486,7 +486,7 @@ func TestVPNv4LoadOverRealSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer logFile.Close()
-	g := &generator{c: config{family: familyVPNv4, nextHop: "127.0.0.1", rate: 200, prefixes: 8, behavior: 0,
+	g := &generator{c: config{family: familyVPNv4, nextHop: "fd00::1", rate: 200, prefixes: 8, behavior: 0,
 		sentinel: true, sentinelPrefix: "10.0.2.0/24", logUpdates: false,
 		fixedPrefix: "10.0.3.0/24", triggerPrefix: "10.99.200.0/24", triggerBehavior: 0x80FA, triggerAfter: 500 * time.Millisecond},
 		speaker: source, record: &recorder{enc: json.NewEncoder(logFile)}}

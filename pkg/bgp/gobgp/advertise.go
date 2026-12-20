@@ -392,7 +392,7 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 	} else if lcAttr != nil {
 		attrs = append(attrs, lcAttr)
 	}
-	nh, err := bgp.ValidateNextHop(r.NextHop)
+	nh, err := bgp.ValidateIPv6NextHop(r.NextHop)
 	if err != nil {
 		return nil, fmt.Errorf("next hop %w", err)
 	}
@@ -415,7 +415,7 @@ func encodeUnicastPath(r bgp.UnicastRoute) (*apiutil.Path, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build IPv6 NLRI: %w", err)
 	}
-	nh, err := bgp.ValidateNextHop(r.NextHop)
+	nh, err := bgp.ValidateIPv6NextHop(r.NextHop)
 	if err != nil {
 		return nil, fmt.Errorf("next hop %w", err)
 	}

@@ -136,7 +136,7 @@ VPN 経路と IPv6 unicast 経路は、BGP に渡す前に値を検査します�
 - VPN 経路の family は `vpnv4` か `vpnv6` だけです。
 - prefix は family と同じ address family で書きます。VPNv4 は IPv4、VPNv6 と IPv6 unicast は IPv6 で、IPv4-mapped 表記 (`::ffff:10.0.0.0/120` など) は受け付けません。NLRI には address family を示す情報がないので、食い違った prefix は peer で別の prefix として読まれるか、UPDATE の解釈に失敗して session が切れます。取り消しの鍵の prefix も同じように検査し、合わなければエラーにします。
 - 経路に付ける service SID は global scope の IPv6 unicast address です。IPv4、IPv4-mapped 表記、`::`、loopback、link-local、multicast は受け付けません。zone は wire に載らないので、zone を除いて検査します。MUP の経路と opaque family の経路の SID にも同じ検査をします。
-- next hop は、受信側が受け取らない値だけを拒否します。空、multicast、`0.0.0.0` 以外の `0.0.0.0/8` と `240.0.0.0/4` の IPv4 address (受信側が不正な next hop として経路を捨てます)、zone 付きの `::` と `::ffff:0.0.0.0` (GoBGP は session の address に置き換えず、未指定 address のまま送ります) です。IPv4-mapped 表記は IPv4 address として検査し、zone は wire に載らないので除いて検査します。IPv4、loopback、link-local の next hop は受け付けます。`::` と `0.0.0.0` は、GoBGP が session ごとにその local address に置き換えます。MUP の経路にも同じ検査をします。auto-advertise、`MupService`、SR Policy の next hop は、これまでどおり global scope の IPv6 unicast address に限ります。
+- next hop は global scope の IPv6 unicast address です。SRv6 の transport は IPv6 だけだからです。IPv4、IPv4-mapped 表記、`::` と `0.0.0.0`、loopback、link-local、multicast、zone 付きの address は受け付けません。MUP の経路、auto-advertise、`MupService`、SR Policy の next hop も同じです。
 
 広報は VRF ごとに行います。auto-advertise は binding の VRF の kernel table を見て、その VRF の RD、export RT、その VRF の End.DT4/DT6 の SID で経路を出します。2 つの VRF が同じ prefix を持っていても、RD が違えば別の経路として広報され、受信側では RT で別々の VRF に入ります。同じ RD を 2 つの VRF に付けると、同じ prefix の経路は BGP で 1 つになるので、VRF ごとに別の RD を使います。
 
