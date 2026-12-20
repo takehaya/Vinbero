@@ -4,6 +4,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+	"slices"
 )
 
 // helperArgs is a set of helper argument positions; bit n-1 is argument Rn.
@@ -194,6 +195,15 @@ func onlyQueries(in asm.Instruction, coll *ebpf.CollectionSpec, mapNames []strin
 		}
 	}
 	return len(mapNames) > 0
+}
+
+// peeksSomeBloomFilter reports whether the call in is a bpf_map_peek_elem whose
+// map, one of mapNames, may be a Bloom filter.
+func peeksSomeBloomFilter(in asm.Instruction, coll *ebpf.CollectionSpec, mapNames []string) bool {
+	if coll == nil || !in.IsBuiltinCall() || asm.BuiltinFunc(in.Constant) != asm.FnMapPeekElem {
+		return false
+	}
+	return slices.ContainsFunc(mapNames, func(name string) bool { return isBloomFilter(coll.Maps[name]) })
 }
 
 // isBloomFilter reports whether spec is a Bloom filter or a map of them, whose

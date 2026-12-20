@@ -449,6 +449,37 @@ func TestPluginFlow_PeekOnEitherBloomFilter(t *testing.T) {
 	}
 }
 
+// One peek reached with a Bloom filter and a value of the tail-call context on
+// one path, and with a queue and a buffer of the stack on another, is refused:
+// the analysis keeps each register on its own and does not pair them. The error
+// says to peek on each path. With a Bloom filter on both, the peek only asks.
+func TestPluginFlow_PeekPairsAreNotTracked(t *testing.T) {
+	prog := plugin(concat(
+		lookupInto(asm.R6, "tailcall_ctx_map", "out"),
+		asm.Instructions{
+			asm.LoadMem(asm.R3, asm.R6, 0, asm.Byte),
+			asm.JEq.Imm(asm.R3, 0, "second"),
+			asm.LoadMapPtr(asm.R1, 0).WithReference("seen"),
+			asm.Mov.Reg(asm.R2, asm.R6),
+			asm.Ja.Label("peek"),
+			asm.LoadMapPtr(asm.R1, 0).WithReference("other").WithSymbol("second"),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -16),
+			asm.FnMapPeekElem.Call().WithSymbol("peek"),
+		}))
+	err := validateWithMaps(prog, map[string]ebpf.MapType{"seen": ebpf.BloomFilter, "other": ebpf.Queue})
+	if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "call bpf_map_peek_elem on each path") {
+		t.Errorf("a Bloom filter or a queue: want the peek refused with the advice, got %v", err)
+	}
+	if err := validateWithMaps(prog, map[string]ebpf.MapType{"seen": ebpf.BloomFilter, "other": ebpf.BloomFilter}); err != nil {
+		t.Errorf("two Bloom filters: %v", err)
+	}
+	err = validateWithMaps(prog, map[string]ebpf.MapType{"seen": ebpf.Queue, "other": ebpf.Queue})
+	if !errors.Is(err, ErrPluginIntegrityMapWrite) || strings.Contains(err.Error(), "on each path") {
+		t.Errorf("two queues: want the peek refused without the advice on Bloom filters, got %v", err)
+	}
+}
+
 // A pointer that is either 0 or a lookup's result in the plugin's own map is
 // that map's where it is not 0.
 func TestPluginFlow_ZeroOrLookupIsLookupAfterNullCheck(t *testing.T) {

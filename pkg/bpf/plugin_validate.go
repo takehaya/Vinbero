@@ -514,6 +514,9 @@ type roViolation struct {
 	changesMap bool
 	// mixed marks a target that may also be memory other than the map.
 	mixed bool
+	// someBloom marks the value of a bpf_map_peek_elem whose map may be a
+	// Bloom filter on one path and another map on another.
+	someBloom bool
 	// fatal marks a violation that must never be warn-downgraded: an
 	// integrity-map write, or a main-body store whose target could not be
 	// resolved (fail-closed, since a lost provenance cannot be proven to
@@ -547,9 +550,11 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 	if in.OpCode.JumpOp() != asm.Call {
 		return
 	}
-	if r1 := st.regs[asm.R1]; !r1.unknown() && onlyQueries(in, c.coll, c.flow.mapNames(r1)) {
+	r1 := st.regs[asm.R1]
+	if !r1.unknown() && onlyQueries(in, c.coll, c.flow.mapNames(r1)) {
 		return
 	}
+	someBloom := peeksSomeBloomFilter(in, c.coll, c.flow.mapNames(r1))
 	written, listed := writtenArgs(in, c.coll)
 	mutates := in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant))
 	for r := asm.R1; r <= asm.R5; r++ {
@@ -557,7 +562,8 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 			continue
 		}
 		target := st.regs[r]
-		at := roViolation{insIdx: idx, arg: r, call: callName(in), changesMap: mutates && r == asm.R1}
+		at := roViolation{insIdx: idx, arg: r, call: callName(in), changesMap: mutates && r == asm.R1,
+			someBloom: someBloom && r == asm.R2}
 		if c.addROMaps(at, target) || !entryBody || !listed {
 			continue
 		}
@@ -603,12 +609,22 @@ const mixedHint = "; the pointer may point there on one path or from one caller 
 	"which the check does not tell apart: keep pointers into read-only maps in variables and " +
 	"__noinline functions of their own (plugin-sdk.md)"
 
+// someBloomHint is what the error says about the value of a bpf_map_peek_elem
+// whose map may be a Bloom filter or another map.
+const someBloomHint = "; its map may be a Bloom filter on one path and a map whose peek writes the value on another, " +
+	"and the check does not pair the map with the value of each path: call bpf_map_peek_elem on each path " +
+	"with its own map (plugin-sdk.md)"
+
 // String describes the violation for the error the plugin author reads.
 func (v roViolation) String() string {
+	s := v.describe()
 	if v.mixed {
-		return v.describe() + mixedHint
+		s += mixedHint
 	}
-	return v.describe()
+	if v.someBloom {
+		s += someBloomHint
+	}
+	return s
 }
 
 func (v roViolation) describe() string {
