@@ -245,7 +245,7 @@ sequenceDiagram
     Note over VB: headend → policy_id → sr_policy_map<br/>→ transport ++ service を H.Encaps
 ```
 
-受信時の best-path 選定は RFC 9256 §2.9 に従います。Preference が高い候補、次に protocol-origin (local > BGP > PCEP)、最後に distinguisher の小さい候補が active になります。operator 定義 (origin local) と BGP 学習 (origin BGP) は同一の {color, endpoint} テーブルで競合し、同じ規則で選定されます。
+受信時の best-path 選定は RFC 9256 §2.9 に従います。Preference が高い候補、次に protocol-origin (local > BGP > PCEP)、次に originator (AS 番号とアドレス) の小さい候補、最後に distinguisher の大きい候補が active になります。operator 定義 (origin local) と BGP 学習 (origin BGP) は同一の {color, endpoint} テーブルで競合し、同じ規則で選定されます。
 
 ---
 

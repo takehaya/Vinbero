@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 )
@@ -37,8 +38,7 @@ func (a helperArgs) has(r asm.Register) bool {
 // refuse a value of a BPF_F_RDONLY_PROG map there.
 //
 // bpf_map_peek_elem only reads its value argument when the map is a Bloom
-// filter. The type of the map is not looked at here, so such a query needs a
-// copy of the value on the stack.
+// filter (onlyQueries).
 //
 // A helper that is not listed counts as writing through all five
 // (writtenArgs), so a helper added to the kernel stays refused with a pointer
@@ -96,6 +96,15 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnGetCurrentAncestorCgroupId: argsNone,
 	asm.FnGetCurrentTask:             argsNone,
 	asm.FnGetCurrentTaskBtf:          argsNone,
+	asm.FnGetCurrentComm:             argR1,
+	asm.FnGetNsCurrentPidTgid:        argR3,
+	asm.FnGetCgroupClassid:           argsNone,
+	asm.FnCurrentTaskUnderCgroup:     argsNone,
+	asm.FnGetTaskStack:               argR2,
+	asm.FnGetBranchSnapshot:          argR1,
+	asm.FnFindVma:                    argsNone,
+	asm.FnSendSignal:                 argsNone,
+	asm.FnSendSignalThread:           argsNone,
 	asm.FnTaskPtRegs:                 argsNone,
 	asm.FnTaskStorageGet:             argsNone,
 	asm.FnTaskStorageDelete:          argsNone,
@@ -114,8 +123,11 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnStrtoul:            argR4,
 	asm.FnProbeReadKernel:    argR1,
 	asm.FnProbeReadKernelStr: argR1,
+	asm.FnProbeReadUser:      argR1,
+	asm.FnProbeReadUserStr:   argR1,
 
 	asm.FnPerfEventOutput:      argsNone,
+	asm.FnPerfEventRead:        argsNone,
 	asm.FnPerfEventReadValue:   argR3,
 	asm.FnRingbufOutput:        argsNone,
 	asm.FnRingbufReserve:       argsNone,
@@ -146,13 +158,14 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 // writtenArgs returns the arguments through which the call in may write.
 // A call to another BPF function writes nothing by itself: its body is
 // scanned. A kfunc can write through any argument it has (kfuncArgs). listed is
-// false for a kfunc and for a helper that is not in helperWrittenArgs.
-func writtenArgs(in asm.Instruction, types *btf.Spec) (args helperArgs, listed bool) {
+// false for a kfunc and for a helper that is not in helperWrittenArgs. coll is
+// the ELF the program is from, or nil.
+func writtenArgs(in asm.Instruction, coll *ebpf.CollectionSpec) (args helperArgs, listed bool) {
 	if in.IsFunctionCall() {
 		return argsNone, true
 	}
 	if in.IsKfuncCall() {
-		return kfuncArgs(in.Reference(), types), false
+		return kfuncArgs(in.Reference(), coll), false
 	}
 	if in.IsBuiltinCall() {
 		if args, ok := helperWrittenArgs[asm.BuiltinFunc(in.Constant)]; ok {
@@ -162,21 +175,66 @@ func writtenArgs(in asm.Instruction, types *btf.Spec) (args helperArgs, listed b
 	return argsAll, false
 }
 
-// kfuncArgs returns the registers that hold the arguments of the kfunc name, by
-// the prototype in the plugin's BTF, which the loader compares with the
-// kernel's. The others hold whatever the program last had there: clang leaves
-// a function's own arguments in place until it needs the registers. Without a
-// prototype all five count.
-func kfuncArgs(name string, types *btf.Spec) helperArgs {
-	if types == nil || name == "" {
-		return argsAll
+// onlyQueries reports whether the call in is a bpf_map_peek_elem on a Bloom
+// filter, which reads the value it is given and looks for it. mapNames are the
+// maps that R1 may be.
+func onlyQueries(in asm.Instruction, coll *ebpf.CollectionSpec, mapNames []string) bool {
+	if coll == nil || !in.IsBuiltinCall() || asm.BuiltinFunc(in.Constant) != asm.FnMapPeekElem {
+		return false
+	}
+	for _, name := range mapNames {
+		if !isBloomFilter(coll.Maps[name]) {
+			return false
+		}
+	}
+	return len(mapNames) > 0
+}
+
+// isBloomFilter reports whether spec is a Bloom filter or a map of them, whose
+// lookup returns one under the outer map's name. The kernel refuses a peek on
+// the outer map itself.
+func isBloomFilter(spec *ebpf.MapSpec) bool {
+	if spec != nil && (spec.Type == ebpf.ArrayOfMaps || spec.Type == ebpf.HashOfMaps) {
+		spec = spec.InnerMap
+	}
+	return spec != nil && spec.Type == ebpf.BloomFilter
+}
+
+// kfuncPrototype returns the prototype of the kfunc name in the plugin's BTF,
+// which the loader compares with the kernel's, or nil when there is none.
+func kfuncPrototype(name string, coll *ebpf.CollectionSpec) *btf.FuncProto {
+	if coll == nil || coll.Types == nil || name == "" {
+		return nil
 	}
 	var fn *btf.Func
-	if err := types.TypeByName(name, &fn); err != nil {
-		return argsAll
+	if err := coll.Types.TypeByName(name, &fn); err != nil {
+		return nil
 	}
-	proto, ok := fn.Type.(*btf.FuncProto)
-	if !ok {
+	proto, _ := fn.Type.(*btf.FuncProto)
+	return proto
+}
+
+// kfuncReturnsNumber reports whether the kfunc name returns a number or
+// nothing, and not a pointer.
+func kfuncReturnsNumber(name string, coll *ebpf.CollectionSpec) bool {
+	proto := kfuncPrototype(name, coll)
+	if proto == nil {
+		return false
+	}
+	switch btf.UnderlyingType(proto.Return).(type) {
+	case *btf.Int, *btf.Enum, *btf.Void:
+		return true
+	}
+	return false
+}
+
+// kfuncArgs returns the registers that hold the arguments of the kfunc name, by
+// its prototype. The others hold whatever the program last had there: clang
+// leaves a function's own arguments in place until it needs the registers.
+// Without a prototype all five count.
+func kfuncArgs(name string, coll *ebpf.CollectionSpec) helperArgs {
+	proto := kfuncPrototype(name, coll)
+	if proto == nil {
 		return argsAll
 	}
 	args, next := argsNone, asm.R1

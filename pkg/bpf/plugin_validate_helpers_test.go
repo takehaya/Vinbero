@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -186,5 +187,234 @@ func TestValidatePluginCollection_KfuncArgumentsByPrototype(t *testing.T) {
 		if (err == nil) != tc.ok {
 			t.Errorf("%s with the context in %s: accepted = %v, want %v (%v)", tc.kfunc, tc.arg, err == nil, tc.ok, err)
 		}
+	}
+}
+
+// xdpHelpers are the helpers the kernel offers to an XDP program.
+var xdpHelpers = []asm.BuiltinFunc{
+	asm.FnCgrpStorageDelete, asm.FnCgrpStorageGet, asm.FnCheckMtu, asm.FnCsumDiff,
+	asm.FnCurrentTaskUnderCgroup, asm.FnDynptrData, asm.FnDynptrFromMem, asm.FnDynptrRead,
+	asm.FnDynptrWrite, asm.FnFibLookup, asm.FnFindVma, asm.FnForEachMapElem, asm.FnGetBranchSnapshot,
+	asm.FnGetCgroupClassid, asm.FnGetCurrentAncestorCgroupId, asm.FnGetCurrentCgroupId,
+	asm.FnGetCurrentComm, asm.FnGetCurrentPidTgid, asm.FnGetCurrentTask, asm.FnGetCurrentTaskBtf,
+	asm.FnGetCurrentUidGid, asm.FnGetNsCurrentPidTgid, asm.FnGetNumaNodeId, asm.FnGetPrandomU32,
+	asm.FnGetSmpProcessorId, asm.FnGetTaskStack, asm.FnJiffies64, asm.FnKptrXchg, asm.FnKtimeGetBootNs,
+	asm.FnKtimeGetNs, asm.FnKtimeGetTaiNs, asm.FnLoop, asm.FnMapDeleteElem, asm.FnMapLookupElem,
+	asm.FnMapLookupPercpuElem, asm.FnMapPeekElem, asm.FnMapPopElem, asm.FnMapPushElem,
+	asm.FnMapUpdateElem, asm.FnPerCpuPtr, asm.FnPerfEventOutput, asm.FnPerfEventRead,
+	asm.FnPerfEventReadValue, asm.FnProbeReadKernel, asm.FnProbeReadKernelStr, asm.FnProbeReadUser,
+	asm.FnProbeReadUserStr, asm.FnRedirect, asm.FnRedirectMap, asm.FnRingbufDiscard,
+	asm.FnRingbufDiscardDynptr, asm.FnRingbufOutput, asm.FnRingbufQuery, asm.FnRingbufReserve,
+	asm.FnRingbufReserveDynptr, asm.FnRingbufSubmit, asm.FnRingbufSubmitDynptr, asm.FnSendSignal,
+	asm.FnSendSignalThread, asm.FnSkLookupTcp, asm.FnSkLookupUdp, asm.FnSkRelease, asm.FnSkcLookupTcp,
+	asm.FnSnprintf, asm.FnSnprintfBtf, asm.FnSpinLock, asm.FnSpinUnlock, asm.FnStrncmp, asm.FnStrtol,
+	asm.FnStrtoul, asm.FnTailCall, asm.FnTaskPtRegs, asm.FnTaskStorageDelete, asm.FnTaskStorageGet,
+	asm.FnTcpCheckSyncookie, asm.FnTcpGenSyncookie, asm.FnTcpRawCheckSyncookieIpv4,
+	asm.FnTcpRawCheckSyncookieIpv6, asm.FnTcpRawGenSyncookieIpv4, asm.FnTcpRawGenSyncookieIpv6,
+	asm.FnThisCpuPtr, asm.FnTimerCancel, asm.FnTimerInit, asm.FnTimerSetCallback, asm.FnTimerStart,
+	asm.FnTracePrintk, asm.FnTraceVprintk, asm.FnUserRingbufDrain, asm.FnXdpAdjustHead,
+	asm.FnXdpAdjustMeta, asm.FnXdpAdjustTail, asm.FnXdpGetBuffLen, asm.FnXdpLoadBytes,
+	asm.FnXdpStoreBytes,
+}
+
+// helperOutputs are the arguments that the helpers write through, by their
+// prototypes in the kernel. A helper that is not here writes through none.
+var helperOutputs = map[asm.BuiltinFunc][]asm.Register{
+	asm.FnMapUpdateElem:        {asm.R1},
+	asm.FnMapDeleteElem:        {asm.R1},
+	asm.FnMapPushElem:          {asm.R1},
+	asm.FnMapPopElem:           {asm.R1, asm.R2},
+	asm.FnMapPeekElem:          {asm.R2},
+	asm.FnXdpLoadBytes:         {asm.R3},
+	asm.FnFibLookup:            {asm.R2},
+	asm.FnCheckMtu:             {asm.R3},
+	asm.FnGetCurrentComm:       {asm.R1},
+	asm.FnGetNsCurrentPidTgid:  {asm.R3},
+	asm.FnGetTaskStack:         {asm.R2},
+	asm.FnGetBranchSnapshot:    {asm.R1},
+	asm.FnSnprintf:             {asm.R1},
+	asm.FnSnprintfBtf:          {asm.R1},
+	asm.FnStrtol:               {asm.R4},
+	asm.FnStrtoul:              {asm.R4},
+	asm.FnProbeReadKernel:      {asm.R1},
+	asm.FnProbeReadKernelStr:   {asm.R1},
+	asm.FnProbeReadUser:        {asm.R1},
+	asm.FnProbeReadUserStr:     {asm.R1},
+	asm.FnPerfEventReadValue:   {asm.R3},
+	asm.FnRingbufReserveDynptr: {asm.R4},
+	asm.FnRingbufSubmitDynptr:  {asm.R1},
+	asm.FnRingbufDiscardDynptr: {asm.R1},
+	asm.FnDynptrFromMem:        {asm.R1, asm.R4},
+	asm.FnDynptrRead:           {asm.R1},
+	asm.FnTimerInit:            {asm.R1},
+	asm.FnTimerSetCallback:     {asm.R1},
+	asm.FnTimerStart:           {asm.R1},
+	asm.FnTimerCancel:          {asm.R1},
+	asm.FnSpinLock:             {asm.R1},
+	asm.FnSpinUnlock:           {asm.R1},
+	asm.FnKptrXchg:             {asm.R1},
+}
+
+// For a helper of the table, a pointer into a read-only map is refused in the
+// arguments the helper writes through and in no other. A helper that the table
+// lacks would be refused in all five, also in registers that are no argument of
+// it.
+func TestHelperWrittenArgs_AreTheOutputs(t *testing.T) {
+	for _, fn := range xdpHelpers {
+		_, listed := helperWrittenArgs[fn]
+		if _, forbidden := ForbiddenHelpers[fn]; !listed && !forbidden {
+			t.Errorf("%s is neither in helperWrittenArgs nor forbidden", fn)
+		}
+	}
+	for fn := range helperOutputs {
+		if _, listed := helperWrittenArgs[fn]; !listed {
+			t.Errorf("%s is not in helperWrittenArgs", fn)
+		}
+	}
+	for fn := range helperWrittenArgs {
+		for r := asm.R1; r <= asm.R5; r++ {
+			want := slices.Contains(helperOutputs[fn], r)
+			err := checkROWrites(helperArgSpec("tailcall_ctx_map", fn.Call(), r), nil, roSet())
+			// A map helper without a map in R1 is refused as well, for that.
+			got := err != nil && strings.Contains(err.Error(), `"tailcall_ctx_map"`)
+			if got != want {
+				t.Errorf("%s with the context in %s: refused = %v, want %v (%v)", fn, r, got, want, err)
+			}
+		}
+	}
+}
+
+// bpf_map_peek_elem on a Bloom filter asks whether the filter has the value, so
+// the value may be one in a read-only map. So does one on the Bloom filter a map
+// of them gives, which goes by the outer map's name.
+func TestValidatePluginCollection_BloomFilterQuery(t *testing.T) {
+	bloom, queue := &ebpf.MapSpec{Type: ebpf.BloomFilter}, &ebpf.MapSpec{Type: ebpf.Queue}
+	for _, tc := range []struct {
+		kind  ebpf.MapType
+		inner *ebpf.MapSpec
+		ok    bool
+	}{
+		{ebpf.BloomFilter, nil, true},
+		{ebpf.Queue, nil, false},
+		{ebpf.ArrayOfMaps, bloom, true},
+		{ebpf.HashOfMaps, bloom, true},
+		{ebpf.ArrayOfMaps, queue, false},
+	} {
+		prog := helperArgSpec("tailcall_ctx_map", asm.FnMapPeekElem.Call(), asm.R2)
+		call := slices.IndexFunc(prog.Instructions, func(in asm.Instruction) bool {
+			return in.IsBuiltinCall() && in.Constant == int64(asm.FnMapPeekElem)
+		})
+		prog.Instructions = slices.Insert(prog.Instructions, call, asm.LoadMapPtr(asm.R1, 0).WithReference("seen"))
+		spec := &ebpf.CollectionSpec{
+			Maps: map[string]*ebpf.MapSpec{
+				"tailcall_ctx_map": {Name: "tailcall_ctx_map"},
+				"seen":             {Name: "seen", Type: tc.kind, InnerMap: tc.inner},
+			},
+			Programs: map[string]*ebpf.ProgramSpec{"p": prog},
+		}
+		_, err := ValidatePluginCollection(spec, "p", roSet())
+		if (err == nil) != tc.ok {
+			t.Errorf("peek on a %s: accepted = %v, want %v (%v)", tc.kind, err == nil, tc.ok, err)
+		}
+	}
+}
+
+// loadBytesAtBranch calls bpf_xdp_load_bytes in a block that only a conditional
+// jump leads to, with output in R3 at that jump and other in R3 at the end of
+// the block laid out before it.
+func loadBytesAtBranch(output, other asm.Instruction) *ebpf.ProgramSpec {
+	return roSpec("branch", asm.Instructions{
+		asm.Mov.Reg(asm.R9, asm.R1),
+		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -4),
+		asm.FnMapLookupElem.Call(),
+		asm.JEq.Imm(asm.R0, 0, "done"),
+		asm.Mov.Reg(asm.R6, asm.R0),
+		output,
+		asm.LoadMem(asm.R7, asm.R9, 0, asm.Word),
+		asm.JEq.Imm(asm.R7, 0, "load"),
+		other,
+		asm.LoadMem(asm.R7, asm.R3, 0, asm.Byte),
+		asm.Ja.Label("done"),
+		asm.Mov.Reg(asm.R1, asm.R9).WithSymbol("load"),
+		asm.Mov.Imm(asm.R2, 0),
+		asm.Mov.Imm(asm.R4, 4),
+		asm.FnXdpLoadBytes.Call(),
+		asm.Mov.Imm(asm.R0, 0).WithSymbol("done"),
+	})
+}
+
+// What a block assigned before an unconditional jump does not reach the block
+// laid out after it.
+func TestValidatePluginROWrites_JumpEndsThePath(t *testing.T) {
+	stack, context := asm.Mov.Reg(asm.R3, asm.RFP), asm.Mov.Reg(asm.R3, asm.R6)
+	if err := ValidatePluginProgram(loadBytesAtBranch(stack, context), roSet()); err != nil {
+		t.Errorf("a stack buffer was taken for the context of another path: %v", err)
+	}
+	if err := ValidatePluginProgram(loadBytesAtBranch(context, stack), roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("the context at the jump was taken for a stack buffer of another path: %v", err)
+	}
+}
+
+// Of several jumps to a block, one that brings a read-only map is enough.
+func TestValidatePluginROWrites_JumpsToOneBlock(t *testing.T) {
+	prog := roSpec("two_jumps", asm.Instructions{
+		asm.Mov.Reg(asm.R9, asm.R1),
+		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -4),
+		asm.FnMapLookupElem.Call(),
+		asm.JEq.Imm(asm.R0, 0, "done"),
+		asm.Mov.Reg(asm.R3, asm.RFP),
+		asm.JEq.Imm(asm.R9, 1, "load"),
+		asm.Mov.Reg(asm.R3, asm.R0),
+		asm.JEq.Imm(asm.R9, 2, "load"),
+		asm.Ja.Label("done"),
+		asm.Mov.Imm(asm.R2, 0).WithSymbol("load"),
+		asm.FnXdpLoadBytes.Call(),
+		asm.Mov.Imm(asm.R0, 0).WithSymbol("done"),
+	})
+	if err := ValidatePluginProgram(prog, roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("want ErrPluginIntegrityMapWrite, got: %v", err)
+	}
+}
+
+// A block that only a jump from further down leads to starts with what the
+// registers hold at that jump, not with what the block before it left.
+func TestValidatePluginROWrites_JumpFromBelow(t *testing.T) {
+	prog := func(output, other asm.Register) *ebpf.ProgramSpec {
+		return roSpec("from_below", asm.Instructions{
+			asm.Mov.Reg(asm.R9, asm.R1),
+			asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+			asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -4),
+			asm.FnMapLookupElem.Call(),
+			asm.JEq.Imm(asm.R0, 0, "done"),
+			asm.Mov.Reg(asm.R6, asm.R0),
+			asm.Mov.Reg(asm.R7, asm.RFP),
+			asm.Add.Imm(asm.R7, -16),
+			asm.Mov.Reg(asm.R3, other),
+			asm.LoadMem(asm.R2, asm.R6, 4, asm.Byte),
+			asm.JEq.Imm(asm.R2, 32, "pick"),
+			asm.Ja.Label("done"),
+			asm.Mov.Reg(asm.R1, asm.R9).WithSymbol("load"),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Imm(asm.R4, 4),
+			asm.FnXdpLoadBytes.Call(),
+			asm.Ja.Label("done"),
+			asm.Mov.Reg(asm.R3, output).WithSymbol("pick"),
+			asm.Ja.Label("load"),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("done"),
+		})
+	}
+	if err := ValidatePluginProgram(prog(asm.R7, asm.R6), roSet()); err != nil {
+		t.Errorf("the context of another path was taken for the buffer: %v", err)
+	}
+	if err := ValidatePluginProgram(prog(asm.R6, asm.R7), roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("the buffer of another path was taken for the context: %v", err)
 	}
 }

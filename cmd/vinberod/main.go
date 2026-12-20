@@ -23,6 +23,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cliargs"
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
@@ -55,7 +56,7 @@ func main() {
 }
 
 func newApp() *cli.App {
-	return &cli.App{
+	app := &cli.App{
 		Name:    "vinberod",
 		Version: fmt.Sprintf("%s, %s, %s, %s", version, commit, date, builtBy),
 		Usage:   "High Performance SRv6 Function Subset",
@@ -75,6 +76,8 @@ func newApp() *cli.App {
 		EnableBashCompletion:   true,
 		UseShortOptionHandling: true,
 	}
+	cliargs.RefuseStray(app)
+	return app
 }
 
 // bgpComponents holds the BGP control-plane objects constructed before the RPC

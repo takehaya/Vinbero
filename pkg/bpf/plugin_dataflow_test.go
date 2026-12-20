@@ -607,9 +607,7 @@ func TestPluginFlow_ReenteredUnknownCallback(t *testing.T) {
 			asm.Return(),
 		})
 	two := asm.Instructions{asm.Mov.Imm(asm.R0, 0).WithSymbol("two"), asm.Return()}
-	if err := ValidatePluginProgram(plugin(entry, one, two), roSet()); err == nil {
-		t.Fatal("accepted")
-	}
+	wantRefused(t, plugin(entry, one, two), nil, "the function at instruction #14 calls itself")
 }
 
 // Functions on different branches of the call tree may share one that writes
@@ -641,10 +639,12 @@ func TestPluginFlow_CallbackWorkIsBounded(t *testing.T) {
 		entry = append(entry, loadFuncPtr(asm.R2, name))
 		callbacks = append(callbacks, asm.Instructions{asm.Mov.Imm(asm.R0, 0).WithSymbol(name), asm.Return()})
 	}
+	// Past the 63 functions that are told apart, the address of one stands for
+	// any of them.
+	last := fmt.Sprintf("callback_%d", 249)
 	const calls = 100_000
-	entry = append(entry, asm.Mov.Imm(asm.R2, 0))
 	for range calls {
-		entry = append(entry, asm.FnLoop.Call())
+		entry = append(entry, loadFuncPtr(asm.R2, last), asm.FnLoop.Call())
 	}
 	start := time.Now()
 	wantRefused(t, plugin(entry, callbacks...), nil, "too complex")
@@ -840,6 +840,9 @@ func TestPluginFlow_WorkIsBounded(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 20*time.Second {
 		t.Errorf("the validation took %v (%v)", elapsed, err)
 	}
+	if err == nil || !strings.Contains(err.Error(), "too complex to analyse") {
+		t.Errorf("want the program refused for the work it takes, got: %v", err)
+	}
 }
 
 // The error lists some violations and counts them all. One that is not listed
@@ -882,7 +885,7 @@ func TestPluginFlow_FollowsBuiltinPrograms(t *testing.T) {
 	}
 	start := time.Now()
 	for name, prog := range spec.Programs {
-		flow, err := analyzePluginFlow(prog.Instructions)
+		flow, err := analyzePluginFlow(prog.Instructions, spec)
 		if err != nil {
 			t.Errorf("%s: %v", name, err)
 			continue

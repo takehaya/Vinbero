@@ -25,8 +25,11 @@ check_source() {
 		return 1
 	fi
 	slot_type=$(sed -n 's,^// slot-type: ,,p' "$src")
-	if out=$("$vinbero" plugin validate --prog "$obj" --program "$name" --type "$slot_type" 2>&1); then
-		echo "FAIL: $obj passed validate but should be rejected"
+	# 1 is a contract violation, 2 a file that cannot be read.
+	rc=0
+	out=$("$vinbero" plugin validate --prog "$obj" --program "$name" --type "$slot_type" 2>&1) || rc=$?
+	if [ "$rc" -ne 1 ]; then
+		echo "FAIL: validate exited $rc for $obj, want 1: $out"
 		return 1
 	fi
 	case "$out" in

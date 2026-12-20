@@ -2,7 +2,10 @@ package bpf
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 )
@@ -12,11 +15,19 @@ import (
 // the arguments a helper writes through, and the map of every bpf_tail_call.
 //
 // It is a forward dataflow analysis over the program's control flow graph.
-// Each register and stack slot holds the set of maps it may point into. Where
-// two paths meet, the sets are united, so an instruction sees every map that
-// any path can bring to it, whatever order the compiler laid the paths out in.
-// Calls between BPF functions carry the sets into the callee's arguments and
-// back through its return value.
+// Each register and stack slot holds the set of things its value may be
+// (origin): pointers into maps, places on the stack, functions, a constant.
+// Where two paths meet, the sets are united, so an instruction sees every map
+// that any path can bring to it, whatever order the compiler laid the paths out
+// in. Calls between BPF functions carry the sets into the callee's arguments
+// and back through its return value. A branch whose condition compares two
+// constants continues on one side only, as the kernel follows it, so that a
+// function can be told by a constant argument what to do.
+//
+// The result is the least fixed point of monotone equations, and everything
+// that could depend on an order (which function is entered first, which limit
+// is reached) goes by instruction number. The same program therefore always
+// gets the same result.
 
 const (
 	flowRegisters  = 11      // R0..R10
@@ -36,58 +47,22 @@ const (
 	// (BPF_MAX_SUBPROGS).
 	maxFlowFunctions = 256
 	// maxFlowBlocks bounds the memory: every block keeps a state, with an
-	// array of the stack slots (1.5 KiB) when it holds spilled pointers.
+	// array of the stack slots (2 KiB) once the function stored to one.
 	maxFlowBlocks = 1 << 16
+	// maxNamedCallbacks is how many functions that the program takes the
+	// address of are told apart. anyCode stands for the others.
+	maxNamedCallbacks = 63
+	anyCode           = 1 << maxNamedCallbacks
 	// outerFrameWork is what remembering another function's frame costs, in
 	// steps. It is an array of the stack slots too, so this bounds how many
 	// there can be.
 	outerFrameWork = 1 << 10
 )
 
-type originFlags uint8
-
-// codeRef is the function whose address a value may be: 0 for none, n+1 for the
-// one starting at instruction n, and anyCode for one of several.
-type codeRef int32
-
-const anyCode codeRef = -1
-
-func (c codeRef) union(d codeRef) codeRef {
-	switch {
-	case c == d || d == 0:
-		return c
-	case c == 0:
-		return d
-	}
-	return anyCode
-}
-
-// originUnknown: the value may point anywhere, a map's value included.
-const originUnknown originFlags = 1
-
-// origin is what a value may point into: the maps in the bit set (the map
-// itself or one of its values), the places in stack frames, and anything at all
-// when the flags say so. The zero origin is a value that is known not to point
-// into a map or a stack frame: a scalar, the context, a packet pointer, or a
-// kernel object.
-type origin struct {
-	maps  uint64
-	stack stackSet
-	code  codeRef
-	flags originFlags
-}
-
-// resolved reports whether memory written through the value is known to be a
-// map or the stack.
-func (o origin) resolved() bool {
-	return !o.unknown() && (o.maps != 0 || o.stack != noStack)
-}
-
-func (o origin) unknown() bool { return o.flags&originUnknown != 0 }
-
 // flowState is the origin of every register and stack slot before one
-// instruction. slots is shared between states and copied on write; nil means
-// that no slot holds a pointer of interest.
+// instruction. slots is shared between states and copied on write; nil stands
+// for a frame nothing was stored to. The kernel lets a program read such a slot
+// and takes what it finds for a number.
 type flowState struct {
 	regs  [flowRegisters]origin
 	slots *[flowStackSlots]origin
@@ -102,43 +77,55 @@ func (f *pluginFlow) join(st, s *flowState) bool {
 			grew = true
 		}
 	}
-	if s.slots == nil || s.slots == st.slots {
+	if s.slots == st.slots {
 		return grew
 	}
-	f.steps += flowStackSlots / 4
-	for i := range s.slots {
-		if u := f.union(st.slot(i), s.slots[i]); u != st.slot(i) {
-			st.setSlot(i, u)
-			grew = true
-		}
-	}
-	return grew
+	return f.updateSlots(st, 0, func(i int, o origin) origin { return f.union(o, s.slot(i)) }) || grew
 }
 
-func (f *pluginFlow) union(o, p origin) origin {
-	return origin{
-		maps:  o.maps | p.maps,
-		stack: f.stacks.union(o.stack, p.stack),
-		code:  o.code.union(p.code),
-		flags: o.flags | p.flags,
+// updateSlots changes the slots of st from the one numbered first on, and
+// reports whether any of them is another one now.
+func (f *pluginFlow) updateSlots(st *flowState, first int, change func(i int, o origin) origin) bool {
+	f.steps += flowStackSlots / 4
+	var next *[flowStackSlots]origin
+	for i := first; i < flowStackSlots; i++ {
+		old := st.slot(i)
+		o := change(i, old)
+		if o == old {
+			continue
+		}
+		if next == nil {
+			next = st.copySlots()
+		}
+		next[i] = o
 	}
+	if next == nil {
+		return false
+	}
+	st.slots = next
+	return true
 }
 
 func (st *flowState) slot(i int) origin {
 	if st.slots == nil {
-		return origin{}
+		return otherValue
 	}
 	return st.slots[i]
+}
+
+func (st *flowState) copySlots() *[flowStackSlots]origin {
+	next := new([flowStackSlots]origin)
+	for i := range next {
+		next[i] = st.slot(i)
+	}
+	return next
 }
 
 func (st *flowState) setSlot(i int, o origin) {
 	if st.slot(i) == o {
 		return
 	}
-	next := new([flowStackSlots]origin)
-	if st.slots != nil {
-		*next = *st.slots
-	}
+	next := st.copySlots()
 	next[i] = o
 	st.slots = next
 }
@@ -147,7 +134,7 @@ func (st *flowState) setSlot(i int, o origin) {
 // counts as unknown.
 func (st *flowState) reg(r asm.Register) origin {
 	if int(r) >= len(st.regs) {
-		return origin{flags: originUnknown}
+		return unknownValue
 	}
 	return st.regs[r]
 }
@@ -162,6 +149,10 @@ func (st *flowState) setReg(r asm.Register, o origin) {
 type flowFunc struct {
 	ret     origin           // union of R0 at every exit
 	callers map[int]struct{} // blocks that call the function
+	// returned is set once an exit was seen. What follows a call is not looked
+	// at before that: a return value that is not known yet is not one that can
+	// be anything.
+	returned bool
 	// root marks code that no analysed path reaches from the entry. The
 	// kernel refuses unreachable code, so this is code it reaches in a way
 	// the analysis does not know. It is checked as strictly as the entry body.
@@ -169,6 +160,8 @@ type flowFunc struct {
 
 	// spilled is what any function ever stored to each slot of this one's
 	// frame, and foreign the part that detached functions stored there.
+	// Only the pointers in spilled count, because what is read by it can always
+	// be a number.
 	spilled, foreign [flowStackSlots]origin
 
 	// outer is what the frames of the functions below this one on the call
@@ -184,6 +177,7 @@ type flowFunc struct {
 // pluginFlow is the analysis of one program.
 type pluginFlow struct {
 	ins     asm.Instructions
+	coll    *ebpf.CollectionSpec             // the ELF, or nil
 	offsets []asm.RawInstructionOffset       // raw offset of each instruction
 	byRaw   map[asm.RawInstructionOffset]int // and back
 	symbols map[string]int                   // instruction carrying each symbol
@@ -193,6 +187,7 @@ type pluginFlow struct {
 	leader []bool       // instruction starts a basic block
 	in     []*flowState // state before a block, by its first instruction
 	owner  []int        // function each visited instruction belongs to, or -1
+	dead   []bool       // instruction that only a constant condition leads to, the wrong way
 	funcs  map[int]*flowFunc
 	queue  []int
 	queued []bool
@@ -200,36 +195,46 @@ type pluginFlow struct {
 	refuse error // set when the program turns out to be one to refuse
 
 	stacks *stackSets
-	// spilled is everything ever stored as 8 bytes to any stack frame, and
-	// stray the part stored where the slot is not known, which can be any.
+	// spilled is every pointer ever stored to any stack frame, and stray what
+	// was stored where the slot is not known, which can be any.
 	spilled, stray origin
-	// callbacks are the functions whose address the program takes. anyArgs is
-	// what a helper may pass to one of them when it is not known to which;
-	// anyCalled says that there is such a call.
-	callbacks map[int]struct{}
+	// callbacks are the functions whose address the program has an instruction
+	// to take, in the order of those instructions, and codeBits the bit of
+	// each in origin.code. taken says which of the instructions were reached.
+	// anyArgs is what a helper may pass to one of the functions when it is not
+	// known to which; anyCalled says that there is such a call.
+	callbacks []int
+	codeBits  map[int]uint64
+	taken     map[int]bool
 	anyArgs   flowState
 	anyCalled bool
+	// unseenReturns counts the functions that returnFromAll let return.
+	unseenReturns int
 }
 
 // analyzePluginFlow runs the analysis to its fixed point. An error means that
-// the control flow cannot be followed, and the program must be refused.
-func analyzePluginFlow(ins asm.Instructions) (*pluginFlow, error) {
+// the control flow cannot be followed, and the program must be refused. coll is
+// the ELF the program is from, or nil. It has the prototypes of the kfuncs.
+func analyzePluginFlow(ins asm.Instructions, coll *ebpf.CollectionSpec) (*pluginFlow, error) {
 	if len(ins) > maxFlowInstructions {
 		return nil, fmt.Errorf("it has more than %d instructions, which the kernel does not load", maxFlowInstructions)
 	}
 	f := &pluginFlow{
-		ins:       ins,
-		offsets:   make([]asm.RawInstructionOffset, len(ins)),
-		byRaw:     make(map[asm.RawInstructionOffset]int, len(ins)),
-		symbols:   make(map[string]int),
-		bits:      make(map[string]int),
-		leader:    make([]bool, len(ins)),
-		in:        make([]*flowState, len(ins)),
-		owner:     make([]int, len(ins)),
-		queued:    make([]bool, len(ins)),
-		funcs:     make(map[int]*flowFunc),
-		callbacks: make(map[int]struct{}),
-		stacks:    newStackSets(),
+		ins:      ins,
+		coll:     coll,
+		offsets:  make([]asm.RawInstructionOffset, len(ins)),
+		byRaw:    make(map[asm.RawInstructionOffset]int, len(ins)),
+		symbols:  make(map[string]int),
+		bits:     make(map[string]int),
+		leader:   make([]bool, len(ins)),
+		in:       make([]*flowState, len(ins)),
+		owner:    make([]int, len(ins)),
+		queued:   make([]bool, len(ins)),
+		funcs:    make(map[int]*flowFunc),
+		dead:     make([]bool, len(ins)),
+		codeBits: make(map[int]uint64),
+		taken:    make(map[int]bool),
+		stacks:   newStackSets(),
 	}
 	if len(ins) == 0 {
 		return f, nil
@@ -240,9 +245,10 @@ func analyzePluginFlow(ins asm.Instructions) (*pluginFlow, error) {
 	if err := f.markLeaders(); err != nil {
 		return nil, err
 	}
-	// R1 is the context, whose origin is the zero one.
-	f.enterFunction(0, flowState{})
-	if err := f.run(); err != nil {
+	args := flowState{}
+	args.regs[asm.R1] = otherValue // the context
+	f.enterFunction(0, args)
+	if err := f.settle(); err != nil {
 		return nil, err
 	}
 	return f, f.runUnreached()
@@ -261,19 +267,34 @@ func (f *pluginFlow) index() error {
 				f.symbols[sym] = i
 			}
 		}
-		if !in.IsLoadFromMap() || in.Reference() == "" {
-			continue
-		}
-		if _, ok := f.bits[in.Reference()]; ok {
+		name := loadedMap(in)
+		if _, known := f.bits[name]; known || name == "" {
 			continue
 		}
 		if len(f.names) == maxFlowMaps {
 			return fmt.Errorf("it uses more than %d maps, which the kernel does not load", maxFlowMaps)
 		}
-		f.bits[in.Reference()] = len(f.names)
-		f.names = append(f.names, in.Reference())
+		f.bits[name] = len(f.names)
+		f.names = append(f.names, name)
 	}
 	return nil
+}
+
+// kconfigMap is the name of the read-only map the loader makes for the extern
+// __kconfig variables of an ELF.
+const kconfigMap = ".kconfig"
+
+// loadedMap returns the name of the map whose address, or that of its value,
+// the instruction loads, and "" when it loads none or does not say which. An
+// __kconfig variable is the one that has no name here (checkMapReference).
+func loadedMap(in *asm.Instruction) string {
+	switch {
+	case !in.IsLoadFromMap():
+		return ""
+	case in.Reference() == "" && in.Src == asm.PseudoMapValue && int32(in.Constant) == 0:
+		return kconfigMap
+	}
+	return in.Reference()
 }
 
 // markLeaders finds the first instruction of every basic block.
@@ -288,6 +309,9 @@ func (f *pluginFlow) markLeaders() error {
 			}
 			if ok {
 				f.leader[target] = true
+				if in.IsLoadOfFunctionPointer() {
+					f.addCallback(target)
+				}
 			}
 			continue
 		}
@@ -317,6 +341,19 @@ func (f *pluginFlow) markLeaders() error {
 		return fmt.Errorf("its control flow is too complex to analyse (more than %d basic blocks)", maxFlowBlocks)
 	}
 	return nil
+}
+
+// addCallback gives the function at target, whose address the program takes, a
+// bit in origin.code.
+func (f *pluginFlow) addCallback(target int) {
+	if _, known := f.codeBits[target]; known {
+		return
+	}
+	f.codeBits[target] = anyCode
+	if len(f.callbacks) < maxNamedCallbacks {
+		f.codeBits[target] = 1 << len(f.callbacks)
+	}
+	f.callbacks = append(f.callbacks, target)
 }
 
 // jumpTarget returns the instruction a jump goes to, resolved as the loader
@@ -388,7 +425,11 @@ func (f *pluginFlow) enterFunction(target int, st flowState) *flowFunc {
 	fn := f.function(target)
 	// A function starts with its arguments and a frame of its own.
 	start := flowState{}
-	copy(start.regs[asm.R1:asm.R6], st.regs[asm.R1:asm.R6])
+	for r := asm.R1; r <= asm.R5; r++ {
+		if start.regs[r] = st.regs[r].unnamed(); start.regs[r] != (origin{}) {
+			start.regs[r].id = -originID(r)
+		}
+	}
 	start.regs[asm.R10] = f.frame(target)
 	f.flowTo(target, &start)
 	return fn
@@ -412,7 +453,7 @@ func (f *pluginFlow) enterDetached(target int, args flowState) {
 func unknownArgs() flowState {
 	var st flowState
 	for r := asm.R1; r <= asm.R5; r++ {
-		st.regs[r] = origin{flags: originUnknown}
+		st.regs[r] = unknownValue
 	}
 	return st
 }
@@ -459,37 +500,124 @@ func (f *pluginFlow) run() error {
 	return f.refuse
 }
 
-// runUnreached analyses the instructions no path reached as functions of their
-// own, knowing nothing about their registers. A function whose address is taken
-// but never seen to reach a helper is one that something unknown may call.
-func (f *pluginFlow) runUnreached() error {
-	for target := range f.callbacks {
-		if f.owner[target] >= 0 {
-			continue
-		}
-		f.enterDetached(target, unknownArgs())
+// settle runs the analysis until nothing is left that only more than the known
+// calls can lead to: the code after a call of a function that was not seen to
+// return, and the functions whose address is taken but was not seen to reach a
+// helper, which something unknown may call. All of one kind start together, so
+// that what one of them passes to another does not depend on an order.
+func (f *pluginFlow) settle() error {
+	for {
 		if err := f.run(); err != nil {
 			return err
 		}
+		if !f.returnFromAll() && !f.enterTaken() {
+			return nil
+		}
 	}
+}
+
+// returnFromAll lets the functions return that are called and were not seen to.
+func (f *pluginFlow) returnFromAll() bool {
+	found := false
+	for _, target := range slices.Sorted(maps.Keys(f.funcs)) {
+		if fn := f.funcs[target]; len(fn.callers) > 0 && !fn.returned {
+			f.returnFrom(target, unknownValue)
+			f.unseenReturns++
+			found = true
+		}
+	}
+	return found
+}
+
+// enterTaken enters the functions whose address is taken that were not entered.
+func (f *pluginFlow) enterTaken() bool {
+	found := false
+	for _, target := range f.callbacks {
+		if f.taken[target] && f.in[target] == nil {
+			f.enterDetached(target, unknownArgs())
+			found = true
+		}
+	}
+	return found
+}
+
+// runUnreached analyses the instructions no path reached as functions of their
+// own, knowing nothing about their registers. Code behind a constant condition
+// is left out: nothing runs it, and the kernel does not look at it either.
+func (f *pluginFlow) runUnreached() error {
+	f.markDead()
 	for i := range f.ins {
-		if f.owner[i] >= 0 {
+		if f.owner[i] >= 0 || f.dead[i] {
 			continue
 		}
 		f.leader[i] = true
 		st := flowState{}
 		for r := range st.regs {
-			st.regs[r] = origin{flags: originUnknown}
+			st.regs[r] = unknownValue
 		}
 		st.regs[asm.R10] = f.frame(i)
 		fn := f.function(i)
 		fn.root, fn.detached = true, true
 		f.flowTo(i, &st)
-		if err := f.run(); err != nil {
+		if err := f.settle(); err != nil {
 			return err
 		}
+		f.markDead()
 	}
 	return nil
+}
+
+// markDead marks the instructions that can be reached only over the side of a
+// branch that its constant condition never takes.
+func (f *pluginFlow) markDead() {
+	f.steps += len(f.ins)/8 + 1
+	var work []int
+	visit := func(from int) {
+		for _, next := range f.successors(from) {
+			if f.owner[next] < 0 && !f.dead[next] {
+				f.dead[next] = true
+				work = append(work, next)
+			}
+		}
+	}
+	for i := range f.ins {
+		op := f.ins[i].OpCode.JumpOp()
+		if f.owner[i] >= 0 && f.ins[i].OpCode.Class().IsJump() && op != asm.Call && op != asm.Exit {
+			visit(i)
+		}
+	}
+	for len(work) > 0 {
+		from := work[len(work)-1]
+		work = work[:len(work)-1]
+		visit(from)
+	}
+}
+
+// successors lists the instructions that the kernel takes to follow i, with
+// the function i refers to.
+func (f *pluginFlow) successors(i int) []int {
+	in := &f.ins[i]
+	out := make([]int, 0, 2)
+	op := in.OpCode.JumpOp()
+	switch {
+	case in.IsFunctionReference():
+		if target, ok, err := f.functionTarget(i); err == nil && ok {
+			out = append(out, target)
+		}
+	case op == asm.Exit:
+		return nil
+	case in.OpCode.Class().IsJump() && op != asm.Call:
+		if target, err := f.jumpTarget(i); err == nil {
+			out = append(out, target)
+		}
+		if op == asm.Ja {
+			return out
+		}
+	}
+	if i+1 < len(f.ins) {
+		out = append(out, i+1)
+	}
+	return out
 }
 
 // runBlock applies the block's instructions to its state and passes the result
@@ -523,7 +651,7 @@ func (f *pluginFlow) runBlock(block int) error {
 		if in.OpCode.Class().IsJump() && in.OpCode.JumpOp() != asm.Call {
 			return f.branch(i, fn, &st)
 		}
-		if err := f.enterCallee(i, block, fn, &st); err != nil {
+		if returns, err := f.enterCallee(i, block, fn, &st); err != nil || !returns {
 			return err
 		}
 		f.step(i, fn, &st)
@@ -552,75 +680,178 @@ func (f *pluginFlow) branch(i, fn int, st *flowState) error {
 	if op == asm.Ja {
 		return f.follow(target, fn, st)
 	}
-	taken, next := *st, *st
-	// A register that compares equal to 0 holds no pointer on that path.
-	if in.OpCode.Class() == asm.JumpClass && in.OpCode.Source() == asm.ImmSource && in.Constant == 0 {
-		switch op {
-		case asm.JEq:
-			taken.setReg(in.Dst, origin{})
-		case asm.JNE:
-			next.setReg(in.Dst, origin{})
+	taken, next := f.condition(in, st)
+	if taken != nil {
+		if err := f.follow(target, fn, taken); err != nil {
+			return err
 		}
 	}
-	if err := f.follow(target, fn, &taken); err != nil {
-		return err
-	}
-	if i+1 < len(f.ins) {
-		return f.follow(i+1, fn, &next)
+	if next != nil && i+1 < len(f.ins) {
+		return f.follow(i+1, fn, next)
 	}
 	return nil
+}
+
+// condition returns st as it is where the conditional jump in is taken and
+// where it is not, and nil for a side that is never reached.
+func (f *pluginFlow) condition(in *asm.Instruction, st *flowState) (taken, next *flowState) {
+	yes, no := *st, *st
+	dst, src := st.reg(in.Dst), number(int64(int32(in.Constant)))
+	if in.OpCode.Source() == asm.RegSource {
+		src = st.reg(in.Src)
+	}
+	if relocated(in) || !src.isNumber() {
+		return &yes, &no
+	}
+	if dst.isNumber() {
+		if holds, ok := compareNumbers(in, dst.num, src.num); ok && holds {
+			return &yes, nil
+		} else if ok {
+			return nil, &no
+		}
+		return &yes, &no
+	}
+	if in.OpCode.Class() != asm.JumpClass {
+		return &yes, &no
+	}
+	equal, different := &yes, &no
+	switch in.OpCode.JumpOp() {
+	case asm.JEq:
+	case asm.JNE:
+		equal, different = &no, &yes
+	default:
+		return &yes, &no
+	}
+	f.refine(equal, in.Dst, func(o origin) origin { return o.equalTo(src.num) })
+	f.refine(different, in.Dst, func(o origin) origin { return o.differentFrom(src.num) })
+	return &yes, &no
+}
+
+// refine applies what a condition says about the value in r to it and to every
+// place that holds the same value.
+func (f *pluginFlow) refine(st *flowState, r asm.Register, learn func(origin) origin) {
+	id := st.reg(r).id
+	st.setReg(r, learn(st.reg(r)))
+	if id != 0 {
+		f.eachNamed(st, id, learn)
+	}
+}
+
+// eachNamed changes every register and slot that holds the value named id.
+func (f *pluginFlow) eachNamed(st *flowState, id originID, change func(origin) origin) {
+	for r := range st.regs {
+		if st.regs[r].id == id {
+			st.regs[r] = change(st.regs[r])
+		}
+	}
+	if st.slots == nil {
+		return
+	}
+	f.updateSlots(st, 0, func(_ int, o origin) origin {
+		if o.id != id {
+			return o
+		}
+		return change(o)
+	})
+}
+
+// define puts the value that the instruction i makes into R0, under the name
+// of the instruction. What the instruction made when it ran before loses it.
+func (f *pluginFlow) define(i int, st *flowState, value origin) {
+	id := originID(i + 1)
+	f.eachNamed(st, id, origin.unnamed)
+	value.id = id
+	st.regs[asm.R0] = value
 }
 
 // returnFrom records what the function fn may return.
 func (f *pluginFlow) returnFrom(fn int, ret origin) {
 	callee := f.funcs[fn]
-	if u := f.union(callee.ret, ret); u != callee.ret {
-		callee.ret = u
-		for block := range callee.callers {
-			f.enqueue(block)
-		}
+	if ret == (origin{}) {
+		ret = otherValue
+	}
+	if grew := f.grow(&callee.ret, ret.unnamed()); !grew && callee.returned {
+		return
+	}
+	callee.returned = true
+	for _, block := range slices.Sorted(maps.Keys(callee.callers)) {
+		f.enqueue(block)
 	}
 }
 
-// storeStack records the 8-byte value that in stores through in.Dst in the
-// function fn. Only an aligned 8-byte store keeps a pointer usable: the kernel
-// reads anything else back as a scalar.
+// storeStack records what the store in of the function fn writes to the stack.
+// Only an aligned 8-byte store keeps a pointer usable. The kernel reads a slot
+// that anything else was stored to back as a number, and value is otherValue.
 func (f *pluginFlow) storeStack(st *flowState, fn int, in *asm.Instruction, value origin) {
 	base := f.address(st, in.Dst, in)
 	if base.stack == noStack && !base.unknown() {
 		return
 	}
-	spilled, stray, grew := f.union(f.spilled, value), f.stray, false
+	if in.OpCode.Size() != asm.DWord || value == (origin{}) {
+		value = otherValue
+	}
 	places, known := f.stacks.places(base.stack)
+	grew := false
 	if !known || base.unknown() {
-		stray = f.union(stray, value)
+		grew = f.grow(&f.stray, value.unnamed())
+	}
+	// The slot loses what it held when the store cannot go anywhere else.
+	replaces := base.onlyStack() && len(places) == 1
+	for _, p := range places {
+		slot, aligned, ok := p.slot(in.Offset)
+		switch {
+		case !ok || !aligned && in.OpCode.Size() == asm.DWord:
+			grew = f.grow(&f.stray, value.unnamed()) || grew
+		case p.frame == fn && replaces:
+			st.setSlot(slot, value)
+		case p.frame == fn:
+			st.setSlot(slot, f.union(st.slot(slot), value))
+		default:
+			grew = f.storeOuter(fn, p.frame, slot, value) || grew
+		}
+		if ok {
+			grew = f.grow(&f.funcs[p.frame].spilled[slot], value.pointers()) || grew
+		}
+	}
+	if f.grow(&f.spilled, value.pointers()) || grew {
+		f.enqueueAll()
+	}
+}
+
+// storeOuter records that fn stored value to a slot of the frame of another
+// function, and reports whether that is new.
+func (f *pluginFlow) storeOuter(fn, frame, slot int, value origin) bool {
+	held, added := f.frameOf(f.funcs[fn].wrote, frame)
+	grew := f.grow(&held[slot], value.unnamed())
+	if f.funcs[fn].detached {
+		grew = f.grow(&f.funcs[frame].foreign[slot], value.unnamed()) || grew
+	}
+	return grew || added
+}
+
+// overwrite records that a call may write numbers to the stack from base on. It
+// does not know how many.
+func (f *pluginFlow) overwrite(st *flowState, fn int, base origin) {
+	places, known := f.stacks.places(base.stack)
+	grew := false
+	if !known || base.unknown() {
+		grew = f.grow(&f.stray, otherValue)
 	}
 	for _, p := range places {
-		slot, ok := p.slot(in.Offset)
+		first, _, ok := p.slot(0)
 		if !ok {
-			stray = f.union(stray, value)
 			continue
 		}
-		owner := f.funcs[p.frame]
-		grew = f.grow(&owner.spilled[slot], value) || grew
-		switch {
-		case p.frame != fn:
-			wrote := f.funcs[fn].wrote
-			grew = f.growFrame(wrote, p.frame, nil) || grew
-			grew = f.grow(&wrote[p.frame][slot], value) || grew
-			if f.funcs[fn].detached {
-				grew = f.grow(&owner.foreign[slot], value) || grew
-			}
-		case in.Dst == asm.R10:
-			st.setSlot(slot, value)
-		default:
-			// The pointer may be something else than this slot on another
-			// path, so what the slot held stays possible.
-			st.setSlot(slot, f.union(st.slot(slot), value))
+		if p.frame == fn {
+			f.updateSlots(st, first, func(_ int, o origin) origin { return f.union(o, otherValue) })
+			continue
+		}
+		f.steps += flowStackSlots / 4
+		for slot := first; slot < flowStackSlots; slot++ {
+			grew = f.storeOuter(fn, p.frame, slot, otherValue) || grew
 		}
 	}
-	if grew || spilled != f.spilled || stray != f.stray {
-		f.spilled, f.stray = spilled, stray
+	if grew {
 		f.enqueueAll()
 	}
 }
@@ -628,33 +859,27 @@ func (f *pluginFlow) storeStack(st *flowState, fn int, in *asm.Instruction, valu
 // frameTable holds the stack slots of functions' frames, by function.
 type frameTable map[int]*[flowStackSlots]origin
 
-// growFrame unites slots, which may be nil, into what table has for frame. It
-// reports whether that changed the table. That the frame is there at all counts
-// too: passFrames goes by it.
-func (f *pluginFlow) growFrame(table frameTable, frame int, slots *[flowStackSlots]origin) bool {
-	held, known := table[frame]
+// frameOf returns the slots that table has for frame, and whether it adds them.
+// That the frame is there at all counts too: passFrames goes by it.
+func (f *pluginFlow) frameOf(table frameTable, frame int) (slots *[flowStackSlots]origin, added bool) {
+	slots, known := table[frame]
 	if !known {
 		f.steps += outerFrameWork
-		held = new([flowStackSlots]origin)
-		table[frame] = held
+		slots = new([flowStackSlots]origin)
+		table[frame] = slots
 	}
-	if slots == nil {
-		return !known
-	}
-	f.steps += flowStackSlots / 4
-	grew := !known
-	for i := range slots {
-		grew = f.grow(&held[i], slots[i]) || grew
-	}
-	return grew
+	return slots, !known
 }
 
-// grow unites value into o and reports whether that changed it.
-func (f *pluginFlow) grow(o *origin, value origin) bool {
-	u := f.union(*o, value)
-	changed := u != *o
-	*o = u
-	return changed
+// growFrame unites the slots into what table has for frame. It reports whether
+// that changed the table.
+func (f *pluginFlow) growFrame(table frameTable, frame int, slot func(i int) origin) bool {
+	held, grew := f.frameOf(table, frame)
+	f.steps += flowStackSlots / 4
+	for i := range held {
+		grew = f.grow(&held[i], slot(i).unnamed()) || grew
+	}
+	return grew
 }
 
 // address returns the origin of the register that in reads or writes memory
@@ -676,20 +901,19 @@ func relocated(in *asm.Instruction) bool {
 func (f *pluginFlow) loadStack(st *flowState, fn int, base stackSet, off int16) origin {
 	places, known := f.stacks.places(base)
 	if !known {
-		return f.spilled
+		return f.union(f.spilled, otherValue)
 	}
-	out := origin{}
+	out := f.stray
 	for _, p := range places {
-		slot, ok := p.slot(off)
+		slot, aligned, ok := p.slot(off)
 		switch {
-		case !ok:
-			out = f.union(out, f.spilled)
+		case !ok || !aligned:
+			out = f.union(out, f.union(f.spilled, otherValue))
 		case p.frame == fn:
 			out = f.union(out, f.union(st.slot(slot), f.funcs[fn].foreign[slot]))
 		default:
 			out = f.union(out, f.outerSlot(fn, p.frame, slot))
 		}
-		out = f.union(out, f.stray)
 	}
 	return out
 }
@@ -705,7 +929,7 @@ func (f *pluginFlow) outerSlot(fn, frame, slot int) origin {
 		}
 		return o
 	}
-	return owner.spilled[slot]
+	return f.union(owner.spilled[slot], otherValue)
 }
 
 // passFrames tells the function callee what the frame of its caller fn holds
@@ -719,10 +943,11 @@ func (f *pluginFlow) passFrames(callee, fn int, st *flowState) {
 		return
 	}
 	to, from := f.function(callee), f.funcs[fn]
-	grew := f.growFrame(to.outer, fn, st.slots)
+	grew := f.growFrame(to.outer, fn, st.slot)
 	for _, table := range []frameTable{from.outer, from.wrote} {
-		for frame, slots := range table {
-			grew = f.growFrame(to.outer, frame, slots) || grew
+		for _, frame := range slices.Sorted(maps.Keys(table)) {
+			slots := table[frame]
+			grew = f.growFrame(to.outer, frame, func(i int) origin { return slots[i] }) || grew
 		}
 	}
 	if from.detached && !to.detached {
@@ -741,17 +966,15 @@ func (f *pluginFlow) applyWrites(callee, fn int, st *flowState) {
 	f.steps++
 	to, from := f.funcs[fn], f.function(callee)
 	grew := false
-	for frame, slots := range from.wrote {
+	for _, frame := range slices.Sorted(maps.Keys(from.wrote)) {
+		slots := from.wrote[frame]
 		if frame != fn {
 			if _, below := to.outer[frame]; below || to.detached {
-				grew = f.growFrame(to.wrote, frame, slots) || grew
+				grew = f.growFrame(to.wrote, frame, func(i int) origin { return slots[i] }) || grew
 			}
 			continue
 		}
-		f.steps += flowStackSlots / 4
-		for i := range slots {
-			st.setSlot(i, f.union(st.slot(i), slots[i]))
-		}
+		f.updateSlots(st, 0, func(i int, o origin) origin { return f.union(o, slots[i]) })
 	}
 	if grew {
 		f.enqueueAll()
@@ -779,39 +1002,68 @@ func passesPlace(st *flowState) bool {
 	return false
 }
 
-// callBack enters the function whose address is callback with args, as a helper
-// called by fn does while the frame of fn holds what st says.
-func (f *pluginFlow) callBack(callback origin, args flowState, fn int, st *flowState) {
-	if callback.code > 0 && !callback.unknown() {
-		target := int(callback.code) - 1
-		if passesStack(&args) {
-			f.passFrames(target, fn, st)
+// codeTargets returns the functions whose address the value may be. known is
+// false when it can be any the program takes the address of.
+func (f *pluginFlow) codeTargets(o origin) (targets []int, known bool) {
+	if o.unknown() || o.code&anyCode != 0 {
+		return nil, false
+	}
+	for bit, target := range f.callbacks {
+		if bit < maxNamedCallbacks && o.code&(1<<bit) != 0 {
+			targets = append(targets, target)
 		}
-		f.enterFunction(target, args)
+	}
+	return targets, true
+}
+
+// callBack enters the function whose address is callback with args, as a helper
+// called by fn does while the frame of fn holds what st says. A value that is
+// no function is left to the kernel, which refuses the call.
+func (f *pluginFlow) callBack(callback origin, args flowState, fn int, st *flowState) {
+	if targets, known := f.codeTargets(callback); known {
+		for _, target := range targets {
+			if passesStack(&args) {
+				f.passFrames(target, fn, st)
+			}
+			f.enterFunction(target, args)
+		}
 		return
 	}
 	// It can be any function the program takes the address of, also one that
 	// is only seen later (takeAddress), which brings the analysis back here.
+	targets := f.takenCallbacks()
 	if passesPlace(&args) {
-		for target := range f.callbacks {
+		for _, target := range targets {
 			f.passFrames(target, fn, st)
 		}
 	}
 	if grew := f.join(&f.anyArgs, &args); grew || !f.anyCalled {
 		f.anyCalled = true
-		for target := range f.callbacks {
+		for _, target := range targets {
 			f.enterDetached(target, f.anyArgs)
 		}
 	}
 }
 
+// takenCallbacks lists the functions whose address was taken so far.
+func (f *pluginFlow) takenCallbacks() []int {
+	f.steps += len(f.taken)
+	out := make([]int, 0, len(f.taken))
+	for _, target := range f.callbacks {
+		if f.taken[target] {
+			out = append(out, target)
+		}
+	}
+	return out
+}
+
 // takeAddress records that the program takes the address of the function at
 // target.
 func (f *pluginFlow) takeAddress(target int) {
-	if _, known := f.callbacks[target]; known {
+	if f.taken[target] {
 		return
 	}
-	f.callbacks[target] = struct{}{}
+	f.taken[target] = true
 	if f.anyCalled {
 		f.enterDetached(target, f.anyArgs)
 		// The calls that can reach any callback can now reach this one too.
@@ -819,73 +1071,94 @@ func (f *pluginFlow) takeAddress(target int) {
 	}
 }
 
+// callbackCall returns the arguments of the callback that the helper call in
+// runs, and the register with its address. ok is false for any other call.
+func callbackCall(in *asm.Instruction, st *flowState) (callback asm.Register, args flowState, ok bool) {
+	if !in.IsBuiltinCall() {
+		return 0, args, false
+	}
+	switch asm.BuiltinFunc(in.Constant) {
+	case asm.FnLoop:
+		// callback(index, ctx)
+		args.regs[asm.R1] = otherValue
+		args.regs[asm.R2] = st.regs[asm.R3]
+	case asm.FnUserRingbufDrain:
+		// callback(dynptr, ctx)
+		args.regs[asm.R1] = unknownValue
+		args.regs[asm.R2] = st.regs[asm.R3]
+	case asm.FnFindVma:
+		// callback(task, vma, ctx)
+		args.regs[asm.R1], args.regs[asm.R2] = otherValue, otherValue
+		args.regs[asm.R3] = st.regs[asm.R4]
+		return asm.R3, args, true
+	case asm.FnForEachMapElem:
+		// callback(map, key, value, ctx), with pointers into the map
+		for r := asm.R1; r <= asm.R3; r++ {
+			args.regs[r] = st.regs[asm.R1]
+		}
+		args.regs[asm.R4] = st.regs[asm.R3]
+	default:
+		return 0, args, false
+	}
+	return asm.R2, args, true
+}
+
 // enterCallbacks enters the callback that a helper or kfunc is given, with the
 // arguments it will get.
 func (f *pluginFlow) enterCallbacks(in *asm.Instruction, fn int, st *flowState) {
-	if in.IsBuiltinCall() {
+	if callback, args, ok := callbackCall(in, st); ok {
+		f.callBack(st.regs[callback], args, fn, st)
+		return
+	}
+	if in.IsBuiltinCall() && asm.BuiltinFunc(in.Constant) == asm.FnTimerSetCallback {
+		// callback(map, key, value) of the map that holds the timer. It runs
+		// later, not during the call.
 		args := flowState{}
-		switch asm.BuiltinFunc(in.Constant) {
-		case asm.FnLoop:
-			// callback(index, ctx)
-			args.regs[asm.R2] = st.regs[asm.R3]
-			f.callBack(st.regs[asm.R2], args, fn, st)
-			return
-		case asm.FnUserRingbufDrain:
-			// callback(dynptr, ctx)
-			args.regs[asm.R1] = origin{flags: originUnknown}
-			args.regs[asm.R2] = st.regs[asm.R3]
-			f.callBack(st.regs[asm.R2], args, fn, st)
-			return
-		case asm.FnForEachMapElem:
-			// callback(map, key, value, ctx), with pointers into the map
-			for r := asm.R1; r <= asm.R3; r++ {
-				args.regs[r] = st.regs[asm.R1]
-			}
-			args.regs[asm.R4] = st.regs[asm.R3]
-			f.callBack(st.regs[asm.R2], args, fn, st)
-			return
-		case asm.FnTimerSetCallback:
-			// callback(map, key, value) of the map that holds the timer
-			for r := asm.R1; r <= asm.R3; r++ {
-				args.regs[r] = st.regs[asm.R1]
-			}
-			f.callBack(st.regs[asm.R2], args, fn, st)
-			return
+		for r := asm.R1; r <= asm.R3; r++ {
+			args.regs[r] = st.regs[asm.R1]
 		}
+		f.callBack(st.regs[asm.R2], args, fn, st)
+		return
 	}
 	for r := asm.R1; r <= asm.R5; r++ {
-		switch code := st.regs[r].code; {
-		case code > 0:
-			f.enterDetached(int(code)-1, unknownArgs())
-		case code == anyCode:
+		if st.regs[r].code == 0 {
+			continue
+		}
+		targets, known := f.codeTargets(st.regs[r])
+		if !known {
 			f.callBack(st.regs[r], unknownArgs(), fn, st)
+		}
+		for _, target := range targets {
+			f.enterDetached(target, unknownArgs())
 		}
 	}
 }
 
 // enterCallee passes the arguments of a call to the BPF function it calls or to
-// the callback it hands to a helper.
-func (f *pluginFlow) enterCallee(i, block, fn int, st *flowState) error {
+// the callback it hands to a helper. returns is false while the function called
+// was not seen to return.
+func (f *pluginFlow) enterCallee(i, block, fn int, st *flowState) (returns bool, err error) {
 	in := &f.ins[i]
 	if !in.IsFunctionReference() {
 		if in.OpCode.JumpOp() == asm.Call {
 			f.enterCallbacks(in, fn, st)
 		}
-		return nil
+		return true, nil
 	}
 	target, ok, err := f.functionTarget(i)
 	if err != nil || !ok {
-		return err
+		return true, err
 	}
 	if in.IsLoadOfFunctionPointer() {
 		f.takeAddress(target)
-		return nil
+		return true, nil
 	}
 	if passesStack(st) {
 		f.passFrames(target, fn, st)
 	}
-	f.enterFunction(target, *st).callers[block] = struct{}{}
-	return nil
+	callee := f.enterFunction(target, *st)
+	callee.callers[block] = struct{}{}
+	return callee.returned, nil
 }
 
 // step applies one instruction of the function fn that is not a jump to st.
@@ -909,22 +1182,23 @@ func (f *pluginFlow) stepLoadImm(i int, st *flowState) {
 	in := &f.ins[i]
 	if !in.OpCode.IsDWordLoad() {
 		// The legacy packet loads return in R0 and clobber R1..R5.
-		for r := asm.R0; r <= asm.R5; r++ {
-			st.regs[r] = origin{}
-		}
+		clear(st.regs[asm.R0:asm.R6])
+		st.regs[asm.R0] = otherValue
 		return
 	}
-	o := origin{}
+	// A constant loaded this way is not taken for one: the loader puts the
+	// address of a kernel variable in its place in some cases.
+	o := otherValue
 	switch {
 	case in.IsLoadFromMap():
-		o.flags = originUnknown
-		if bit, ok := f.bits[in.Reference()]; ok {
+		o = unknownValue
+		if bit, ok := f.bits[loadedMap(in)]; ok {
 			o = origin{maps: 1 << bit}
 		}
 	case in.IsLoadOfFunctionPointer():
-		o.code = anyCode
+		o = origin{code: anyCode}
 		if target, ok, err := f.functionTarget(i); err == nil && ok {
-			o.code = codeRef(target + 1)
+			o.code = f.codeBits[target]
 		}
 	}
 	st.setReg(in.Dst, o)
@@ -935,12 +1209,18 @@ func (f *pluginFlow) stepLoadImm(i int, st *flowState) {
 // a kernel object holds is not one the kernel lets a program write through.
 func (f *pluginFlow) load(st *flowState, fn int, base asm.Register, in *asm.Instruction) origin {
 	if in.OpCode.Size() != asm.DWord {
-		return origin{}
+		return otherValue
 	}
 	from := f.address(st, base, in)
-	out := f.loadStack(st, fn, from.stack, in.Offset)
+	out := origin{}
+	if from.stack != noStack {
+		out = f.loadStack(st, fn, from.stack, in.Offset)
+	}
 	if from.unknown() {
-		out.flags |= originUnknown
+		return f.union(out, unknownValue)
+	}
+	if !from.onlyStack() {
+		out = f.union(out, otherValue)
 	}
 	return out
 }
@@ -950,82 +1230,77 @@ func (f *pluginFlow) stepStore(in *asm.Instruction, fn int, st *flowState) {
 		f.stepAtomic(in, fn, st)
 		return
 	}
-	if in.OpCode.Size() != asm.DWord {
-		return
-	}
-	value := origin{}
-	if in.OpCode.Class() == asm.StXClass {
+	value := otherValue
+	if in.OpCode.Class() == asm.StClass && !relocated(in) {
+		value = number(int64(int32(in.Constant)))
+	} else if in.OpCode.Class() == asm.StXClass {
 		value = st.reg(in.Src)
 	}
 	f.storeStack(st, fn, in, value)
 }
 
-// stepAtomic handles the atomics that read memory into a register, and
-// store-release, which is a store.
+// stepAtomic handles the atomics: those that read memory into a register, and
+// those that write it. What an atomic leaves in a stack slot is a number to the
+// kernel, except for store-release, which is a store.
 func (f *pluginFlow) stepAtomic(in *asm.Instruction, fn int, st *flowState) {
 	op := in.OpCode.AtomicOp()
-	switch {
-	case op == loadAcqAtomicOp:
+	switch op {
+	case loadAcqAtomicOp:
 		st.setReg(in.Dst, f.load(st, fn, in.Src, in))
-	case op == storeRelAtomicOp:
-		if in.OpCode.Size() == asm.DWord {
-			f.storeStack(st, fn, in, st.reg(in.Src))
-		}
-	case op == asm.CmpXchg:
-		st.regs[asm.R0] = f.load(st, fn, in.Dst, in)
-	case op&(asm.FetchAdd&^asm.AddAtomic) != 0:
-		st.setReg(in.Src, f.load(st, fn, in.Dst, in))
+		return
+	case storeRelAtomicOp:
+		f.storeStack(st, fn, in, st.reg(in.Src))
+		return
+	}
+	old := f.load(st, fn, in.Dst, in)
+	f.storeStack(st, fn, in, otherValue)
+	if op == asm.CmpXchg {
+		st.regs[asm.R0] = old
+	} else if op&(asm.FetchAdd&^asm.AddAtomic) != 0 {
+		st.setReg(in.Src, old)
 	}
 }
 
 // stepALU follows moves and pointer arithmetic. The kernel allows a pointer
 // only 64-bit moves, additions and subtractions; the result of anything else
-// is a scalar.
+// is a number.
 func (f *pluginFlow) stepALU(in *asm.Instruction, st *flowState) {
-	fromReg := in.OpCode.Source() == asm.RegSource
+	src := number(int64(int32(in.Constant)))
+	if in.OpCode.Source() == asm.RegSource {
+		src = st.reg(in.Src)
+	} else if relocated(in) {
+		src = otherValue // the loader replaces the constant
+	}
 	op := in.OpCode.ALUOp()
+	out := otherValue
 	switch {
 	case in.OpCode.Class() == asm.ALUClass:
-		st.setReg(in.Dst, origin{})
-	case op == asm.Mov && fromReg:
-		st.setReg(in.Dst, st.reg(in.Src))
-	case op == asm.Add && fromReg:
-		// Either side can be the pointer. A failed lookup leaves a map's
-		// register as the scalar 0, and 0 plus a pointer is that pointer.
-		sum := f.union(st.reg(in.Dst), st.reg(in.Src))
-		sum.stack = f.stacks.blur(sum.stack)
-		st.setReg(in.Dst, sum)
-	case op == asm.Add, op == asm.Sub:
-		// A pointer minus a scalar is still that pointer, and a pointer
-		// minus a pointer is a scalar.
-		moved := st.reg(in.Dst)
-		switch {
-		case fromReg || relocated(in):
-			moved.stack = f.stacks.blur(moved.stack)
-		case op == asm.Add:
-			moved.stack = f.stacks.shift(moved.stack, in.Constant)
-		default:
-			moved.stack = f.stacks.shift(moved.stack, -in.Constant)
+		if op == asm.Mov && src.isNumber() {
+			out = number(int64(uint32(src.num)))
 		}
-		st.setReg(in.Dst, moved)
-	default:
-		st.setReg(in.Dst, origin{})
+	case op == asm.Mov && in.Offset != 0:
+		out = unknownValue // a cast between address spaces
+	case op == asm.Mov:
+		out = src
+	case op == asm.Add:
+		out = f.add(st.reg(in.Dst), src)
+	case op == asm.Sub:
+		out = f.sub(st.reg(in.Dst), src)
 	}
+	st.setReg(in.Dst, out)
 }
 
 // applyCallbackWrites is applyWrites for the callback of a helper call.
 func (f *pluginFlow) applyCallbackWrites(in *asm.Instruction, fn int, st *flowState) {
-	switch asm.BuiltinFunc(in.Constant) {
-	case asm.FnLoop, asm.FnForEachMapElem, asm.FnUserRingbufDrain:
-	default:
+	callback, _, ok := callbackCall(in, st)
+	if !ok {
 		return
 	}
-	callback := st.regs[asm.R2]
-	if callback.code > 0 && !callback.unknown() {
-		f.applyWrites(int(callback.code)-1, fn, st)
-		return
+	targets, known := f.codeTargets(st.regs[callback])
+	if !known {
+		targets = f.takenCallbacks()
 	}
-	for target := range f.callbacks {
+	for _, target := range targets {
 		f.applyWrites(target, fn, st)
 	}
 }
@@ -1037,35 +1312,53 @@ func (f *pluginFlow) stepCall(i, fn int, st *flowState) {
 	if in.OpCode.JumpOp() != asm.Call {
 		return
 	}
-	ret := origin{flags: originUnknown}
-	switch {
-	case in.IsBuiltinCall():
-		ret = helperReturn(asm.BuiltinFunc(in.Constant), st)
-		f.applyCallbackWrites(in, fn, st)
-	case in.IsFunctionCall():
+	ret := unknownValue
+	if in.IsFunctionCall() {
 		if target, ok, err := f.functionTarget(i); err == nil && ok {
 			ret = f.funcs[target].ret
 			f.applyWrites(target, fn, st)
 		}
+	} else {
+		written, _ := writtenArgs(*in, f.coll)
+		for r := asm.R1; r <= asm.R5; r++ {
+			if written.has(r) && (st.regs[r].stack != noStack || st.regs[r].unknown()) {
+				f.overwrite(st, fn, st.regs[r])
+			}
+		}
+		f.applyCallbackWrites(in, fn, st)
+		ret = callReturn(in, f.coll, st)
 	}
-	st.regs[asm.R0] = ret
-	for r := asm.R1; r <= asm.R5; r++ {
-		st.regs[r] = origin{}
-	}
+	f.define(i, st, ret)
+	clear(st.regs[asm.R1:asm.R6])
 }
 
-// helperReturn returns the origin of a helper's return value.
-func helperReturn(fn asm.BuiltinFunc, st *flowState) origin {
+// callReturn returns the origin of the return value of a helper or a kfunc.
+func callReturn(in *asm.Instruction, coll *ebpf.CollectionSpec, st *flowState) origin {
+	if in.IsKfuncCall() {
+		if kfuncReturnsNumber(in.Reference(), coll) {
+			return otherValue
+		}
+		return unknownValue
+	}
+	if !in.IsBuiltinCall() {
+		return unknownValue
+	}
+	fn := asm.BuiltinFunc(in.Constant)
 	switch fn {
-	case asm.FnMapLookupElem, asm.FnMapLookupPercpuElem:
-		return st.regs[asm.R1]
+	case asm.FnMapLookupElem, asm.FnMapLookupPercpuElem, asm.FnRingbufReserve:
+		// A pointer into the map, or 0.
+		from := st.regs[asm.R1]
+		if from.unknown() || from.maps == 0 {
+			return unknownValue
+		}
+		return origin{maps: from.maps, flags: originNumber}
 	case asm.FnDynptrData:
-		return origin{flags: originUnknown} // the memory behind the dynptr
+		return unknownValue // the memory behind the dynptr
 	}
 	if _, listed := helperWrittenArgs[fn]; listed {
-		return origin{}
+		return otherValue
 	}
-	return origin{flags: originUnknown}
+	return unknownValue
 }
 
 // storeRelAtomicOp is the AtomicOp of BPF_STORE_REL, as loadAcqAtomicOp.
@@ -1073,14 +1366,18 @@ var storeRelAtomicOp = asm.StoreRelease(asm.R0, asm.R0, asm.DWord, 0).OpCode.Ato
 
 // visit calls fn for every instruction in program order, with the state before
 // it and whether it is in the entry body rather than in a function it calls.
+// Instructions behind a constant condition that never run are left out.
 func (f *pluginFlow) visit(fn func(i int, in asm.Instruction, st *flowState, entryBody bool)) {
 	var st flowState
+	live := false
 	for i := range f.ins {
 		if f.leader[i] {
-			if f.in[i] == nil {
-				continue
+			if live = f.in[i] != nil; live {
+				st = *f.in[i]
 			}
-			st = *f.in[i]
+		}
+		if !live {
+			continue
 		}
 		owner := f.owner[i]
 		fn(i, f.ins[i], &st, owner == 0 || f.funcs[owner].root)

@@ -154,12 +154,13 @@ const ExitProximityWindow = 64
 //     RO-enforce). roMaps == nil disables the check; production callers
 //     pass SharedReadOnlyMapNamesSet().
 func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
-	return validatePluginProgram(spec, "", roMaps)
+	return validatePluginProgram(spec, nil, "", roMaps)
 }
 
-// validatePluginProgram is ValidatePluginProgram for a slot of mapType; ""
-// means that the slot is not known.
-func validatePluginProgram(spec *ebpf.ProgramSpec, mapType string, roMaps map[string]struct{}) error {
+// validatePluginProgram is ValidatePluginProgram for a program of the ELF coll,
+// which can be nil, registered into a slot of mapType; "" means that the slot
+// is not known.
+func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, mapType string, roMaps map[string]struct{}) error {
 	if spec == nil {
 		return fmt.Errorf("plugin ProgramSpec is nil")
 	}
@@ -188,7 +189,7 @@ func validatePluginProgram(spec *ebpf.ProgramSpec, mapType string, roMaps map[st
 		)
 	}
 
-	flow, err := analyzePluginFlow(spec.Instructions)
+	flow, err := analyzePluginFlow(spec.Instructions, coll)
 	if err != nil {
 		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
 	}
@@ -231,7 +232,7 @@ func validatePluginProgram(spec *ebpf.ProgramSpec, mapType string, roMaps map[st
 	// (notably tests under pkg/bpf that exercise the asm-level enforcer
 	// without going through ValidatePluginCollection).
 	if roMaps != nil {
-		if err := checkROWrites(spec, nil, roMaps); err != nil {
+		if err := checkROWrites(spec, coll, roMaps); err != nil {
 			return err
 		}
 	}
@@ -348,7 +349,7 @@ func ValidatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, r
 	if err := checkMapReferences(spec, target); err != nil {
 		return nil, err
 	}
-	if err := validatePluginProgram(target, mapType, nil); err != nil {
+	if err := validatePluginProgram(target, spec, mapType, nil); err != nil {
 		return nil, err
 	}
 
@@ -358,7 +359,7 @@ func ValidatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, r
 	// alongside the error lets warn-mode callers proceed with the same
 	// program ref the strict path would have produced.
 	if roMaps != nil {
-		if err := checkROWrites(target, spec.Types, roMaps); err != nil {
+		if err := checkROWrites(target, spec, roMaps); err != nil {
 			return target, err
 		}
 	}
@@ -487,6 +488,8 @@ type roViolation struct {
 	// changesMap marks the map argument of a helper such as
 	// bpf_map_update_elem.
 	changesMap bool
+	// mixed marks a target that may also be memory other than the map.
+	mixed bool
 	// fatal marks a violation that must never be warn-downgraded: an
 	// integrity-map write, or a main-body store whose target could not be
 	// resolved (fail-closed, since a lost provenance cannot be proven to
@@ -520,7 +523,10 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 	if in.OpCode.JumpOp() != asm.Call {
 		return
 	}
-	written, listed := writtenArgs(in, c.types)
+	if r1 := st.regs[asm.R1]; !r1.unknown() && onlyQueries(in, c.coll, c.flow.mapNames(r1)) {
+		return
+	}
+	written, listed := writtenArgs(in, c.coll)
 	mutates := in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant))
 	for r := asm.R1; r <= asm.R5; r++ {
 		if !written.has(r) {
@@ -542,7 +548,9 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 // into, and reports whether there is one.
 func (c *roCheck) addROMaps(at roViolation, target origin) bool {
 	found := false
-	for _, name := range c.flow.mapNames(target) {
+	names := c.flow.mapNames(target)
+	at.mixed = len(names) > 1 || target.stack != noStack
+	for _, name := range names {
 		if _, ro := c.roMaps[name]; !ro {
 			continue
 		}
@@ -565,8 +573,21 @@ func callName(in asm.Instruction) string {
 	return "a kfunc"
 }
 
+// mixedHint is what the error says about a pointer that may point into a
+// read-only map or into other memory.
+const mixedHint = "; the pointer may point there on one path or from one caller and elsewhere on another, " +
+	"which the check does not tell apart: keep pointers into read-only maps in variables and " +
+	"__noinline functions of their own (plugin-sdk.md)"
+
 // String describes the violation for the error the plugin author reads.
 func (v roViolation) String() string {
+	if v.mixed {
+		return v.describe() + mixedHint
+	}
+	return v.describe()
+}
+
+func (v roViolation) describe() string {
 	switch {
 	case v.mapName == "" && v.arg == asm.R0:
 		return fmt.Sprintf(
@@ -625,7 +646,7 @@ const maxListedViolations = 32
 // roCheck collects the violations of one program.
 type roCheck struct {
 	flow   *pluginFlow
-	types  *btf.Spec // the ELF's BTF, or nil
+	coll   *ebpf.CollectionSpec // the ELF, or nil
 	roMaps map[string]struct{}
 
 	violations []roViolation // the first maxListedViolations
@@ -662,15 +683,18 @@ func (c *roCheck) add(v roViolation) {
 // (it cannot be proven to miss an integrity map) but not inside a subprogram:
 // a packet is rewritten there, and a pointer a kfunc returned or a callback
 // was given is not known to the analysis.
-func checkROWrites(spec *ebpf.ProgramSpec, types *btf.Spec, roMaps map[string]struct{}) error {
+//
+// coll is the ELF the program is from, or nil. It tells the prototype of a
+// kfunc and which maps are Bloom filters.
+func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map[string]struct{}) error {
 	if len(roMaps) == 0 {
 		return nil
 	}
-	flow, err := analyzePluginFlow(spec.Instructions)
+	flow, err := analyzePluginFlow(spec.Instructions, coll)
 	if err != nil {
 		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
 	}
-	check := &roCheck{flow: flow, types: types, roMaps: roMaps}
+	check := &roCheck{flow: flow, coll: coll, roMaps: roMaps}
 	flow.visit(func(i int, in asm.Instruction, st *flowState, entryBody bool) {
 		check.checkStore(i, in, st, entryBody)
 		check.checkCall(i, in, st, entryBody)
