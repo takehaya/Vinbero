@@ -12,6 +12,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"github.com/urfave/cli/v2"
+	"google.golang.org/protobuf/proto"
 	"gopkg.in/yaml.v3"
 )
 
@@ -279,12 +280,23 @@ func preservePriorBindingFields(c *cli.Context, b *v1.VrfBgpBinding, clients *Cl
 // direction, and an --rt entry its own family and direction (both without
 // one). An empty --import-rts or --export-rts clears what it names. The
 // result goes out as families only, so the server has no legacy lists to
-// reconcile with them.
+// reconcile with them. A binding the legacy lists describe fully stays in
+// that form when only they change: the server takes RT spellings there, such
+// as the 1.10:42 of a four-octet AS, that it refuses under families.
 func patchRouteTargets(c *cli.Context, b, prev *v1.VrfBgpBinding) error {
 	if !c.IsSet("rt") && !c.IsSet("import-rts") && !c.IsSet("export-rts") {
 		b.Families = prev.GetFamilies()
 		b.ImportRts = prev.GetImportRts()
 		b.ExportRts = prev.GetExportRts()
+		return nil
+	}
+	if !c.IsSet("rt") && isLegacyBinding(prev) {
+		if !c.IsSet("import-rts") {
+			b.ImportRts = prev.GetImportRts()
+		}
+		if !c.IsSet("export-rts") {
+			b.ExportRts = prev.GetExportRts()
+		}
 		return nil
 	}
 	named := map[string]vrfbgp.Direction{}
@@ -335,6 +347,25 @@ func patchRouteTargets(c *cli.Context, b, prev *v1.VrfBgpBinding) error {
 	}
 	b.Families, b.ImportRts, b.ExportRts = families, nil, nil
 	return nil
+}
+
+// isLegacyBinding reports whether b's legacy lists say all that its families
+// do: it has the families the lists stand for and no other, and they hold the
+// same route targets. A binding without families is one too.
+func isLegacyBinding(b *v1.VrfBgpBinding) bool {
+	families := b.GetFamilies()
+	if len(families) == 0 {
+		return true
+	}
+	legacy := vrfbgp.LegacyFamilies()
+	first := families[string(legacy[0])]
+	for _, fam := range legacy {
+		policy, ok := families[string(fam)]
+		if !ok || !proto.Equal(policy, first) {
+			return false
+		}
+	}
+	return len(families) == len(legacy)
 }
 
 // routeTargetsWithout returns rts with the direction bits in dir taken away,
