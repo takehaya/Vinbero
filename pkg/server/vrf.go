@@ -127,9 +127,9 @@ type VrfServer struct {
 	// be written for an ifindex a delete is freeing: the delete either sees the
 	// grant and refuses, or the install's resolve fails because the device is
 	// gone. It is the cplane manager's lock, shared here; nil when control-
-	// plane plugins are disabled -- pinned grants from an earlier run can
-	// still exist then, but no install can race the delete, and the reference
-	// check below still refuses while one is live. It is a leaf lock, always
+	// plane plugins are disabled -- no install can race the delete then, and
+	// the reference check below still refuses while a grant in this run's map
+	// is live (the grant map is not pinned). It is a leaf lock, always
 	// taken under s.mu and releasing nothing else, so it cannot deadlock with
 	// applyMu (which the delete never takes).
 	grantLease *sync.Mutex
