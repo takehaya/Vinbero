@@ -5,6 +5,7 @@ import (
 	"os"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/cliargs"
 	"github.com/takehaya/vinbero/pkg/completion"
 	"github.com/urfave/cli/v2"
 )
@@ -20,7 +21,7 @@ func SetVersion(v string) {
 }
 
 func NewApp() *cli.App {
-	return &cli.App{
+	app := &cli.App{
 		Name:                 "vinbero",
 		Version:              version,
 		Usage:                "Vinbero CLI - SRv6 control plane client",
@@ -66,6 +67,8 @@ func NewApp() *cli.App {
 			completion.Command(),
 		},
 	}
+	cliargs.RefuseStray(app)
+	return app
 }
 
 func clientsFromContext(c *cli.Context) *Clients {
