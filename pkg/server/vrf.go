@@ -298,15 +298,16 @@ func (s *VrfServer) createOne(in *v1.Vrf) (*vrf.VRF, *v1.OperationError) {
 		L3mdevRuleOptOut:     in.EnableL3MdevRule != nil && !*in.EnableL3MdevRule,
 		NoUnreachableDefault: in.GetNoUnreachableDefault(),
 	}, s.dev)
-	if err != nil && created.Device != nil {
-		// The device is in place and holds its ports; only its record
-		// was not written.
-		return &created, &v1.OperationError{TriggerPrefix: in.GetName(), Reason: notSaved("created", err).Error()}
-	}
-	if err != nil {
+	if err != nil && created.Device == nil {
 		return fail(err.Error())
 	}
-	if err := s.mgr.Save(); err != nil {
+	// Also when only the device's record was not written (the device is in
+	// place and holds its ports): the VRF's id is then recorded with the
+	// store, so the next write that succeeds has it.
+	if serr := s.mgr.Save(); err == nil {
+		err = serr
+	}
+	if err != nil {
 		return &created, &v1.OperationError{TriggerPrefix: in.GetName(), Reason: notSaved("created", err).Error()}
 	}
 	return &created, nil

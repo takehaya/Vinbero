@@ -794,9 +794,12 @@ func TestVrfServer_CreateListsAMovedPortOnce(t *testing.T) {
 }
 
 // A VRF whose device took a port but whose record was not saved is in the
-// answer, with the port, and in its errors.
+// answer, with the port, and in its errors. Its id is recorded with the
+// store, so the next write that succeeds has it.
 func TestVrfServer_CreateListsAnUnsavedVRF(t *testing.T) {
 	s, _, dev := newTestVrfServerFull()
+	store := &fakeVrfStore{}
+	s.mgr.SetStore(store)
 	s.dev = &portMovingDeviceOps{fakeVrfDeviceOps: dev, members: map[string][]string{}, unsaved: "vrf-b"}
 	resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
 		Vrfs: []*v1.Vrf{{Name: "vrf-a", TableId: 100, Members: []string{"eth1"}}, {Name: "vrf-b", TableId: 200, Members: []string{"eth1"}}},
@@ -807,12 +810,15 @@ func TestVrfServer_CreateListsAnUnsavedVRF(t *testing.T) {
 	if errs := resp.Msg.Errors; len(errs) != 1 || errs[0].GetTriggerPrefix() != "vrf-b" || !strings.Contains(errs[0].GetReason(), "not written") {
 		t.Errorf("errors = %+v, want vrf-b not saved", errs)
 	}
-	got := map[string][]string{}
-	for _, v := range resp.Msg.Created {
-		got[v.GetName()] = v.GetMembers()
+	created := resp.Msg.Created
+	if len(created) != 2 || created[0].GetName() != "vrf-a" || len(created[0].GetMembers()) != 0 ||
+		created[1].GetName() != "vrf-b" || !slices.Equal(created[1].GetMembers(), []string{"eth1"}) {
+		t.Errorf("created = %v, want vrf-a without members and vrf-b with [eth1]", created)
 	}
-	if len(got) != 2 || len(got["vrf-a"]) != 0 || !slices.Equal(got["vrf-b"], []string{"eth1"}) {
-		t.Errorf("created = %v, want vrf-a without members and vrf-b with [eth1]", got)
+	if len(created) == 2 && (len(store.saved) == 0 || !slices.ContainsFunc(store.saved[len(store.saved)-1].VRFs, func(v vrf.PersistedVRF) bool {
+		return v.Name == "vrf-b" && v.ID != 0 && v.ID == created[1].GetVrfId()
+	})) {
+		t.Errorf("recorded with the store: %+v, want vrf-b with vrf_id %d", store.saved, created[1].GetVrfId())
 	}
 }
 
