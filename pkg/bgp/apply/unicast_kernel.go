@@ -26,8 +26,9 @@ func (a *Applier) WatchKernelRoutes(ctx context.Context) (stop func(), err error
 // latter it writes a pending prefix again, and leaves alone any other whose
 // route the kernel still holds, so a change that is reported again, as after a
 // lost subscription, causes no write for those. When the kernel's routes cannot
-// be listed it returns the error, and writes only pending prefixes in a network
-// c connected: the others have their own retries.
+// be listed it returns the error, and writes only where c connected a network:
+// pending prefixes, and those that can move to a path they prefer. The other
+// pending prefixes have their own retries.
 //
 // One log line sums up the outcome, since one interface can carry many
 // prefixes; a prefix that is gone and whose network is connected again can be
