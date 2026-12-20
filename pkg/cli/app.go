@@ -5,6 +5,7 @@ import (
 	"os"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/cliargs"
 	"github.com/takehaya/vinbero/pkg/completion"
 	"github.com/urfave/cli/v2"
 )
@@ -39,7 +40,7 @@ func NewApp() *cli.App {
 			},
 		},
 		Before: func(c *cli.Context) error {
-			if err := strayArgumentError(c); err != nil {
+			if err := cliargs.Stray(c); err != nil {
 				return err
 			}
 			clients := NewClients(c.String("server"))

@@ -180,6 +180,9 @@ given one, and sends no request: flags after a stray word are not read, so
 Write the value of a boolean flag with `=`, as in `--yes=false`. `help`,
 `--help` and `--version` only print their text and run no command.
 
+`vinberod` takes no positional arguments either and does not start when given
+one: in `vinberod --bgp-enabled true -c vinbero.yml`, `-c` would not be read.
+
 ## Supported SRv6 Functions
 
 See [docs/loadmap.md](./docs/loadmap.md) for supported functions and roadmap.
