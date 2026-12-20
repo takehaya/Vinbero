@@ -22,6 +22,8 @@ func TestVrfPolicyKeepsDefaultDeny(t *testing.T) {
 		}
 		checkRequests(t, r.all(), []requestCase{
 			{name: "deny-action alone", rpc: r.policy, args: []string{"vrf", "policy", "--deny-action", "drop"}, want: set(current, "drop")},
+			{name: "deny-action pass", rpc: r.policy, args: []string{"vrf", "policy", "--deny-action", "pass"}, want: set(current, "pass")},
+			{name: "both flags", rpc: r.policy, args: []string{"vrf", "policy", "--default-deny", "--deny-action", "pass"}, want: set(true, "pass")},
 			{name: "turned on", rpc: r.policy, args: []string{"vrf", "policy", "--default-deny"}, want: set(true, "drop")},
 			{name: "turned off", rpc: r.policy, args: []string{"vrf", "policy", "--default-deny=false"}, want: set(false, "drop")},
 		})

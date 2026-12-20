@@ -196,7 +196,7 @@ func vrfBgpListCommand() *cli.Command {
 func vrfBgpUpdateCommand() *cli.Command {
 	return &cli.Command{
 		Name:        "update",
-		Usage:       "Change a VRF binding in one request (omitted flags preserve prior values; a route-target flag replaces only the families and directions it names)",
+		Usage:       "Change a VRF binding (omitted flags preserve prior values; a route-target flag replaces only the families and directions it names)",
 		Description: vpnImportRemovalNote,
 		Flags:       vrfBgpBindFlags(true),
 		Action: func(c *cli.Context) error {
