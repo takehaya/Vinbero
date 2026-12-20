@@ -1444,6 +1444,7 @@ behavior の claim、built-in からの委譲、pinned state、manifest は残�
   委譲していた経路は built-in が自身の規則で適用します。claim していた behavior の
   経路は `unregister` の中では built-in に渡しませんが、その後は保証しません。経路の
   更新のほか、別の plugin の `unregister` や RIB replay でも渡ります。
+  購読の family にも書いていた場合は、登録し直すときにそちらも外します。
 
 戻さないと決めた plugin は `unregister` か `forget` で除きます。どちらも store から
 削除できた後に claim と委譲を解放し、委譲していた経路を built-in に渡します。daemon を
