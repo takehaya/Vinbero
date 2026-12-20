@@ -101,6 +101,15 @@ func TestLoadFileNamesTheFile(t *testing.T) {
 	}
 }
 
+// TestLoadReportsASharedKeyOnce checks that an unknown key many mappings
+// merge in is named once, not once for each.
+func TestLoadReportsASharedKeyOnce(t *testing.T) {
+	_, err := Load("x-p: &p {a: 1}\nbgp:\n  peers: [{<<: *p}, {<<: *p}]\n")
+	if err == nil || strings.Count(err.Error(), "unknown key") != 1 {
+		t.Fatalf("Load = %v, want one unknown key", err)
+	}
+}
+
 // TestLoadKeepsAnchorsAndMerges checks that YAML the key check walks still
 // decodes as it did: a section that is one large alias, and a merge whose
 // value carries a null tag.

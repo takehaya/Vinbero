@@ -55,7 +55,7 @@ func parseDocument(s string) (*yaml.Node, error) {
 // UnmarshalYAML of its own, has no room for ExtensionKeyPrefix and passes
 // over null keys.
 func checkDocument(doc *yaml.Node) error {
-	c := checker{seen: map[visit]bool{}}
+	c := checker{seen: map[visit]bool{}, reported: map[*yaml.Node]bool{}}
 	for _, root := range doc.Content {
 		c.value(root, configType, "")
 	}
@@ -74,10 +74,17 @@ type visit struct {
 
 type checker struct {
 	seen map[visit]bool
-	errs []string
+	// reported has the nodes errs has an entry for: one that many mappings
+	// merge in is named once.
+	reported map[*yaml.Node]bool
+	errs     []string
 }
 
 func (c *checker) report(n *yaml.Node, format string, args ...any) {
+	if c.reported[n] {
+		return
+	}
+	c.reported[n] = true
 	c.errs = append(c.errs, fmt.Sprintf("line %d: ", n.Line)+fmt.Sprintf(format, args...))
 }
 
