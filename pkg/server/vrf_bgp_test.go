@@ -29,13 +29,15 @@ type fakeEvpnBridge struct {
 	enableCnt  int                       // ApplyBD calls that (re-)enabled, so the FDB is replayed
 	applyCnt   int                       // every ApplyBD call
 	disableCnt int                       // total DisableBD calls
-	err        error                     // when set, ApplyBD fails and changes nothing
+	refuse     func(vrfbgp.Binding) error // when set, a binding it refuses fails ApplyBD and changes nothing
 }
 
 func (f *fakeEvpnBridge) ApplyBD(b vrfbgp.Binding, bdID uint16, _ uint32) (bool, error) {
 	f.applyCnt++
-	if f.err != nil {
-		return false, f.err
+	if f.refuse != nil {
+		if err := f.refuse(b); err != nil {
+			return false, err
+		}
 	}
 	if f.enabled == nil {
 		f.enabled = make(map[uint16]bool)

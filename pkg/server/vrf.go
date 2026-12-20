@@ -622,7 +622,7 @@ func (s *VrfServer) VrfBridgeAttach(
 	// just-attached facet by VRF name, so the facet IS this bridge.
 	if s.evpn != nil {
 		if b, bound := s.bindings.Get(vrfName); bound && len(b.ExportRTsForFamily(bgp.FamilyEVPN)) > 0 {
-			s.evpn.Enable(b)
+			s.evpn.EnableOrWarn(b)
 		}
 	}
 	// Receive side: the attach completed the import surface (binding with

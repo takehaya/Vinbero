@@ -3,7 +3,11 @@ package export
 import (
 	"errors"
 	"net"
+	"slices"
 	"testing"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // ApplyBD reports a (re-)enable, after which the caller replays the
@@ -84,5 +88,31 @@ func TestApplyBDPushesAgainAnRT2ThatFailed(t *testing.T) {
 	}
 	if len(adv.pushed) != 1 {
 		t.Errorf("RT2 pushed %v, want nothing for a MAC that left the bridge", adv.pushed)
+	}
+}
+
+// A binding ApplyBD refuses (here an unknown locator, with a new export RT)
+// leaves the prior enablement as it was: its SIDs, its RT3, and the RTs its
+// RT2s go out with.
+func TestApplyBDRefusesABindingBeforeTouchingThePriorOne(t *testing.T) {
+	e, adv, sid := newTestEVPNExporter(t)
+	b := evpnTestBinding()
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	bad := evpnTestBinding()
+	bad.DefaultLocator = "LOC9"
+	bad.Families[bgp.FamilyEVPN] = vrfbgp.FamilyPolicy{RouteTargets: []vrfbgp.RouteTarget{
+		{RT: "65000:200", Direction: vrfbgp.DirectionExport},
+	}}
+	if _, err := e.ApplyBD(bad, 100, 10); err == nil {
+		t.Fatal("ApplyBD accepted an unknown locator")
+	}
+	if len(sid.deleted) != 0 || len(adv.withdrawnMcast) != 0 {
+		t.Fatalf("the refused binding tore the prior one down: deleted %d, withdrawn RT3 %d", len(sid.deleted), len(adv.withdrawnMcast))
+	}
+	e.OnLocalMAC(100, net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}, true)
+	if len(adv.pushed) != 1 || !slices.Equal(adv.pushed[0].RTs, []string{"65000:100"}) {
+		t.Errorf("RT2 pushed %v, want the prior binding's RT", adv.pushed)
 	}
 }

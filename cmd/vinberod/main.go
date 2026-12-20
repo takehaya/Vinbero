@@ -1155,7 +1155,7 @@ func startBGPExporters(
 		// replay reaches the exporter only once the sink is wired).
 		for _, b := range vrfBgpMgr.List() {
 			if len(b.ExportRTsForFamily(bgp.FamilyEVPN)) > 0 {
-				bc.evpnCoord.Enable(b)
+				bc.evpnCoord.EnableOrWarn(b)
 			}
 		}
 	}

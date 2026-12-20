@@ -302,6 +302,8 @@ EVPN auto-advertise が有効な場合、bridge facet と EVPN export RT 付き�
 
 EVPN export RT 付きの binding の bind は、内容が前と同じでも毎回 exporter に渡します。RD、`default_locator`、EVPN の export RT、bridge が前と同じなら、SID も広告も作り直さず、送れていない RT3 と RT2 (MAC) だけを送り直します。locator が無くて有効にできなかった binding は、locator を登録してから同じ内容で bind すれば広告を始めます。FDB replay は exporter が有効にし直したときだけ走ります。
 
+bridge facet のある VRF の bind は、exporter が EVPN auto-advertise を有効にできないと失敗します (RD や `default_locator` が無い、`default_locator` の locator が登録されていない、SID を確保できない、など)。binding は前のままで、広告も前の binding のまま続きます。新しい binding だった場合は何も bind しません。facet の無い VRF の bind ではこの確認をせず、bridge-attach のときに有効にできなければ warning を出して attach は成功させます。起動時に state file や config から戻した binding も、有効にできなければ warning を出して起動を続けます。
+
 ## lifecycle
 
 ### 作成
