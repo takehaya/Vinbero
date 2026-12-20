@@ -607,9 +607,7 @@ func TestPluginFlow_ReenteredUnknownCallback(t *testing.T) {
 			asm.Return(),
 		})
 	two := asm.Instructions{asm.Mov.Imm(asm.R0, 0).WithSymbol("two"), asm.Return()}
-	if err := ValidatePluginProgram(plugin(entry, one, two), roSet()); err == nil {
-		t.Fatal("accepted")
-	}
+	wantRefused(t, plugin(entry, one, two), nil, "the function at instruction #14 calls itself")
 }
 
 // Functions on different branches of the call tree may share one that writes
@@ -841,6 +839,9 @@ func TestPluginFlow_WorkIsBounded(t *testing.T) {
 	err := ValidatePluginProgram(plugin(entry), roSet())
 	if elapsed := time.Since(start); elapsed > 20*time.Second {
 		t.Errorf("the validation took %v (%v)", elapsed, err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "too complex to analyse") {
+		t.Errorf("want the program refused for the work it takes, got: %v", err)
 	}
 }
 

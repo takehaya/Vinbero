@@ -1198,22 +1198,22 @@ func TestValidatePluginCollection_RWWriteDoesNotMaskFatalErrors(t *testing.T) {
 // caller can recognize it and downgrade to a log.
 func TestValidatePluginCollection_PureROWriteIsWarnEligible(t *testing.T) {
 	prog := buildSpec("xdp_entry", ebpf.XDP, asm.Instructions{
-		asm.LoadMapPtr(asm.R1, 0).WithReference("sid_function_map"),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("headend_l2_map"),
 		asm.StoreImm(asm.R1, 0, 99, asm.Word),
 		asm.Mov.Imm(asm.R0, 2),
 		callToSymbol(SymTailcallEpilogue),
 		asm.Return(),
 	})
 	spec := &ebpf.CollectionSpec{
-		Maps:     map[string]*ebpf.MapSpec{"sid_function_map": {Name: "sid_function_map"}},
+		Maps:     map[string]*ebpf.MapSpec{"headend_l2_map": {Name: "headend_l2_map"}},
 		Programs: map[string]*ebpf.ProgramSpec{"xdp_entry": prog},
 	}
 	target, err := ValidatePluginCollection(spec, "xdp_entry", roSet())
 	if err == nil {
 		t.Fatal("expected RO write to be flagged")
 	}
-	if !errors.Is(err, ErrPluginROWrite) {
-		t.Errorf("expected ErrPluginROWrite (warn-eligible), got: %v", err)
+	if !errors.Is(err, ErrPluginROWrite) || errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("expected ErrPluginROWrite (warn-eligible) alone, got: %v", err)
 	}
 	if target == nil {
 		t.Errorf("ValidatePluginCollection must return a non-nil target on " +
