@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 )
 
 // helperArgs is a set of helper argument positions; bit n-1 is argument Rn.
@@ -144,12 +145,14 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 
 // writtenArgs returns the arguments through which the call in may write.
 // A call to another BPF function writes nothing by itself: its body is
-// scanned. A kfunc can write through any of its arguments, and its prototype
-// is not known here, so all five count. listed is false for a kfunc and for a
-// helper that is not in helperWrittenArgs.
-func writtenArgs(in asm.Instruction) (args helperArgs, listed bool) {
+// scanned. A kfunc can write through any argument it has (kfuncArgs). listed is
+// false for a kfunc and for a helper that is not in helperWrittenArgs.
+func writtenArgs(in asm.Instruction, types *btf.Spec) (args helperArgs, listed bool) {
 	if in.IsFunctionCall() {
 		return argsNone, true
+	}
+	if in.IsKfuncCall() {
+		return kfuncArgs(in.Reference(), types), false
 	}
 	if in.IsBuiltinCall() {
 		if args, ok := helperWrittenArgs[asm.BuiltinFunc(in.Constant)]; ok {
@@ -157,4 +160,33 @@ func writtenArgs(in asm.Instruction) (args helperArgs, listed bool) {
 		}
 	}
 	return argsAll, false
+}
+
+// kfuncArgs returns the registers that hold the arguments of the kfunc name, by
+// the prototype in the plugin's BTF, which the loader compares with the
+// kernel's. The others hold whatever the program last had there: clang leaves
+// a function's own arguments in place until it needs the registers. Without a
+// prototype all five count.
+func kfuncArgs(name string, types *btf.Spec) helperArgs {
+	if types == nil || name == "" {
+		return argsAll
+	}
+	var fn *btf.Func
+	if err := types.TypeByName(name, &fn); err != nil {
+		return argsAll
+	}
+	proto, ok := fn.Type.(*btf.FuncProto)
+	if !ok {
+		return argsAll
+	}
+	args, next := argsNone, asm.R1
+	for _, param := range proto.Params {
+		size, err := btf.Sizeof(param.Type)
+		if err != nil || size > 8 || next > asm.R5 {
+			return argsAll
+		}
+		args |= 1 << (next - asm.R1)
+		next++
+	}
+	return args
 }

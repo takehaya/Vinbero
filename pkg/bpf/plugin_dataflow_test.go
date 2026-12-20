@@ -404,6 +404,12 @@ func TestPluginFlow_CallbackContext(t *testing.T) {
 	wantRefused(t, plugin(concat(spillBoth, loopOver("each", -40)), put), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
 	wantAccepted(t, plugin(concat(spillBoth, loopOver("each", -32)), put))
 
+	// bpf_user_ringbuf_drain passes ctx in the same place.
+	drain := loopOver("each", -40)
+	drain[0] = asm.LoadMapPtr(asm.R1, 0).WithReference("plugin_ringbuf")
+	drain[len(drain)-1] = asm.FnUserRingbufDrain.Call()
+	wantRefused(t, plugin(concat(spillBoth, drain), put), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+
 	// What the callback stores there does not touch the other slots.
 	sum := asm.Instructions{
 		asm.LoadMem(asm.R3, asm.R2, 0, asm.DWord).WithSymbol("sum"),
@@ -699,6 +705,27 @@ func TestPluginFlow_WorkIsBounded(t *testing.T) {
 	err := ValidatePluginProgram(plugin(entry), roSet())
 	if elapsed := time.Since(start); elapsed > 20*time.Second {
 		t.Errorf("the validation took %v (%v)", elapsed, err)
+	}
+}
+
+// The error lists some violations and counts them all. One that is not listed
+// still makes the error fatal.
+func TestPluginFlow_ViolationListIsBounded(t *testing.T) {
+	lead := concat(lookupInto(asm.R6, "headend_l2_map", "out"), lookupInto(asm.R7, "tailcall_ctx_map", "out"))
+	const stores = 50_000
+	for range stores {
+		lead = append(lead, asm.StoreImm(asm.R6, 0, 1, asm.Word))
+	}
+	err := ValidatePluginProgram(plugin(lead), roSet())
+	if !errors.Is(err, ErrPluginROWrite) || errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Fatalf("writes to headend_l2_map only are not fatal, got: %.300v", err)
+	}
+	if !strings.Contains(err.Error(), "50000 disallowed") || len(err.Error()) > 8192 {
+		t.Errorf("want the number of violations and a short list, got %d bytes", len(err.Error()))
+	}
+	err = ValidatePluginProgram(plugin(append(lead, asm.StoreImm(asm.R7, 0, 1, asm.Word))), roSet())
+	if !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("the last write is to an integrity map, got: %.300v", err)
 	}
 }
 
