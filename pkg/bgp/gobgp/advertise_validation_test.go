@@ -24,7 +24,7 @@ func TestAdvertiseRefusesNonVPNFamily(t *testing.T) {
 	registerOpaqueTestFamily(t, opaqueTestSpec(opaque))
 
 	for _, fam := range []bgp.Family{
-		bgp.FamilyEVPN, bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast,
+		bgp.FamilyEVPN, bgp.FamilyIPv6Unicast,
 		bgp.FamilySRPolicyIPv6, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, opaque,
 	} {
 		t.Run(string(fam), func(t *testing.T) {

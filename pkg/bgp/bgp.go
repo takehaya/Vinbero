@@ -62,9 +62,9 @@ func ValidateIPv6NextHop(nextHop string) (netip.Addr, error) {
 // address of each session in its place. Refused are an empty or unparsable
 // value, the addresses a receiver drops as an invalid next hop (RFC 4271 6.3,
 // as GoBGP applies it): multicast, and IPv4 in 0.0.0.0/8 or 240.0.0.0/4 other
-// than 0.0.0.0 itself, and :: with a zone, which GoBGP does not replace and
-// sends as ::. An IPv4-mapped address is checked as the IPv4 address that is
-// sent.
+// than 0.0.0.0 itself, and :: with a zone and ::ffff:0.0.0.0, which GoBGP
+// does not replace and sends as unspecified. An IPv4-mapped address is checked
+// as the IPv4 address that is sent.
 func ValidateNextHop(nextHop string) (netip.Addr, error) {
 	if nextHop == "" {
 		return netip.Addr{}, errors.New("is required")
