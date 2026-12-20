@@ -270,3 +270,22 @@ func TestDirectRuleUsesTypedSegmentAndUniqueDestination(t *testing.T) {
 		t.Fatal("missing Direct was treated as zero")
 	}
 }
+
+// The MUP draft makes a T1ST with TEID 0 malformed, to be treated as
+// withdrawn: it must not pair with an ISD, nor leave the pair of the
+// advertisement it replaces.
+func TestST1ZeroTEIDIsTreatedAsWithdraw(t *testing.T) {
+	e, p := engine(t)
+	st1 := func(v uint32) cplane.Event {
+		return event(t, bgp.NewMUPType1SessionTransformedRoute(rd(), prefix("10.0.0.1/32"), teid(v), 9, addr("172.16.0.1"), nil), "192.0.2.1")
+	}
+	isd := event(t, bgp.NewMUPInterworkSegmentDiscoveryRoute(rd(), prefix("172.16.0.0/24")), "192.0.2.2", sidAttribute(bgp.ENDM_GTP4E))
+	e.Update([]cplane.Event{{Kind: cplane.EventStartOfReplay, ReplaySource: cplane.BGPSource}, st1(256), isd, {Kind: cplane.EventEndOfReplay, ReplaySource: cplane.BGPSource}})
+	if n := len(p.Results()); n != 1 {
+		t.Fatalf("%d pairs for TEID 256, want 1", n)
+	}
+	e.Update([]cplane.Event{st1(0)})
+	if got := p.Results(); len(got) != 0 {
+		t.Errorf("pairs after TEID 0 = %v, want none", got)
+	}
+}
