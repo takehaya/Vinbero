@@ -2,12 +2,17 @@ package server
 
 import (
 	"context"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
+	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/netresource"
+	"github.com/takehaya/vinbero/pkg/vinbero"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -98,5 +103,57 @@ func TestMupServer_RDSpellings(t *testing.T) {
 	}
 	if got := mupListRoutes(t, s); len(got) != 0 {
 		t.Errorf("the deleted route is still listed: %v", got)
+	}
+}
+
+// Every RPC that takes a whole binding checks its RD and its legacy
+// route-target lists, as it checks the route targets of its families.
+func TestBindAndUpdate_RefuseUnencodableRDAndRouteTargets(t *testing.T) {
+	mgr := vrfbgp.NewManager()
+	s := NewVrfBgpServer(mgr, nil, nil, nil, nil, nil)
+	if err := mgr.Bind(vrfbgp.Binding{VRFName: "a", RD: "65000:1"}); err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string]*v1.VrfBgpBinding{
+		"rd":         {VrfName: "a", Rd: "70000:65536"},
+		"import_rts": {VrfName: "a", ImportRts: []string{"65000:01"}},
+		"export_rts": {VrfName: "a", ExportRts: []string{"2001:db8::1:100"}},
+	} {
+		resp, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{b}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Msg.GetErrors()) != 1 {
+			t.Errorf("%s: bind errors = %v, want one", name, resp.Msg.GetErrors())
+		}
+		if _, err := s.UpdateBinding(context.Background(), connect.NewRequest(&v1.UpdateBindingRequest{Binding: b})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Errorf("%s: update = %v, want InvalidArgument", name, err)
+		}
+	}
+	if got, _ := mgr.Get("a"); got.RD != "65000:1" || len(got.ImportRTs)+len(got.ExportRTs) != 0 {
+		t.Errorf("a refused request changed the binding: %+v", got)
+	}
+}
+
+// The RT4 of an Ethernet Segment goes out under its RD, so one that cannot be
+// encoded is refused before the segment is created and saved.
+func TestEsCreate_RefusesUnencodableRD(t *testing.T) {
+	m := memEsiMap{}
+	hook := &recordingES{}
+	s := NewEthernetSegmentServer(nil, nil, hook, zap.NewNop())
+	res, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetSegments(vinbero.NewEthernetSegments(m, res, zap.NewNop()))
+	resp, err := s.EsCreate(context.Background(), connect.NewRequest(&v1.EsCreateRequest{Entries: []*v1.EthernetSegment{{
+		Esi: "00:01:02:03:04:05:06:07:08:09", LocalAttached: true, LocalPeSrcAddr: "fc00:1::1",
+		RedundancyMode: v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE, Rd: "70000:65536",
+	}}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Msg.Errors) != 1 || !strings.Contains(resp.Msg.Errors[0].Reason, "70000:65536") || len(m) != 0 || hook.enabled != 0 {
+		t.Fatalf("errors=%v map=%d enabled=%d", resp.Msg.Errors, len(m), hook.enabled)
 	}
 }

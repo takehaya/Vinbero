@@ -10,6 +10,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/vinbero"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
 )
 
@@ -147,6 +148,10 @@ func (s *EthernetSegmentServer) EsCreate(
 		}
 		cfg, err := protoToEsiCfg(e)
 		if err != nil {
+			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: e.Esi, Reason: err.Error()})
+			continue
+		}
+		if err := vrfbgp.ValidateRD(e.GetRd()); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: e.Esi, Reason: err.Error()})
 			continue
 		}

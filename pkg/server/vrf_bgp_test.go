@@ -208,17 +208,17 @@ func TestVrfBgpBind_RebindFailureRestoresPrior(t *testing.T) {
 func TestVrfBgpBind_ConcurrentSameVRFStaysConsistent(t *testing.T) {
 	for i := range 300 {
 		mgr := vrfbgp.NewManager()
-		exp := &fakeVrfExporter{failOnRD: "fail"}
+		exp := &fakeVrfExporter{failOnRD: "65000:2"}
 		s := NewVrfBgpServer(mgr, exp, nil, nil, nil, nil)
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, _ = s.bindOne(&v1.VrfBgpBinding{VrfName: "vrf1", Rd: "ok", DefaultLocator: "LOC1", Redistribute: []string{"static"}})
+			_, _ = s.bindOne(&v1.VrfBgpBinding{VrfName: "vrf1", Rd: "65000:1", DefaultLocator: "LOC1", Redistribute: []string{"static"}})
 		}()
 		go func() {
 			defer wg.Done()
-			_, _ = s.bindOne(&v1.VrfBgpBinding{VrfName: "vrf1", Rd: "fail", DefaultLocator: "LOC1", Redistribute: []string{"static"}})
+			_, _ = s.bindOne(&v1.VrfBgpBinding{VrfName: "vrf1", Rd: "65000:2", DefaultLocator: "LOC1", Redistribute: []string{"static"}})
 		}()
 		wg.Wait()
 

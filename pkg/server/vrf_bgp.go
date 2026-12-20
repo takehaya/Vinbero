@@ -98,9 +98,18 @@ func (s *VrfBgpServer) SetCplaneManager(m CplaneManager) { s.cplane = m }
 
 // protoToBinding converts a wire VrfBgpBinding into the runtime Binding.
 // Families on the wire are translated to the typed runtime form; an unknown
-// family name or direction string yields an error so an InvalidArgument is
+// family name or direction string, or an RD or route target that cannot be
+// encoded, yields an error so an InvalidArgument is
 // returned at the RPC boundary rather than a silent drop.
 func protoToBinding(b *v1.VrfBgpBinding) (vrfbgp.Binding, error) {
+	if err := vrfbgp.ValidateRD(b.GetRd()); err != nil {
+		return vrfbgp.Binding{}, err
+	}
+	for _, rt := range slices.Concat(b.GetImportRts(), b.GetExportRts()) {
+		if err := vrfbgp.ValidateRouteTarget(rt); err != nil {
+			return vrfbgp.Binding{}, err
+		}
+	}
 	families, err := protoFamiliesToBinding(b.GetFamilies())
 	if err != nil {
 		return vrfbgp.Binding{}, err

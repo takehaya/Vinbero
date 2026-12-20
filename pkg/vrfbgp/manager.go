@@ -98,6 +98,18 @@ func ValidateRouteTarget(rt string) error {
 	return nil
 }
 
+// ValidateRD rejects an RD the BGP layer cannot encode. An empty one is a
+// receive-only binding. Leading zeros are accepted, and Normalize drops them.
+func ValidateRD(rd string) error {
+	if rd == "" {
+		return nil
+	}
+	if _, err := vpnid.Parse(rd); err != nil {
+		return fmt.Errorf("rd %w", err)
+	}
+	return nil
+}
+
 // ValidateFamily reports whether fam may appear in a binding's Families map.
 // Returns an error naming the typo so callers can surface InvalidArgument.
 func ValidateFamily(fam string) error {
