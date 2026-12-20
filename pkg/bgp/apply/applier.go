@@ -440,14 +440,14 @@ func (a *Applier) mupFailed() bool {
 // the destination is still tracked. Callers hold vpnMu.
 func (a *Applier) removeVPNPath(dk vpnDestKey, pk vpnPathKey) bool {
 	d, released := a.vpnGroups.remove(dk, pk)
+	if d == nil {
+		return true
+	}
 	if released != nil {
 		// The removal event carries no color or next hop, so the reference
 		// recorded against the path is the only way to know which policy
 		// to release.
-		a.srPolicy.unref(released.color, released.endpoint)
-	}
-	if d == nil {
-		return true
+		a.holdPolicy(d, *released)
 	}
 	ok := a.reconcileVPNGroup(dk, d) || a.vpnGroups.dests[dk] == nil
 	a.vpnGroups.roomAfterRemoval(dk)
@@ -595,9 +595,8 @@ func (a *Applier) placeVPNRoute(rk vpnRouteKey, path *vpnPath, vrfs []uint32) {
 // of that VRF. Callers hold vpnMu.
 func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) bool {
 	want := path.steer
-	// Take the new reference before releasing the old one so a re-advertise
-	// that keeps the same target never drops the refcount to zero and lets
-	// the policy be garbage-collected between the two calls.
+	// The reference the path replaced had is held until the reconcile below
+	// has written the group without it.
 	// remove is only for the reference the previous advertisement of THIS
 	// path held; upsert below re-adds it, so the destination it returns is
 	// deliberately ignored.
@@ -605,12 +604,12 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	if d := a.vpnGroups.dests[dk]; d != nil {
 		old = d.paths[pk]
 	}
-	_, replaced := a.vpnGroups.remove(dk, pk)
+	was, replaced := a.vpnGroups.remove(dk, pk)
 	if want != nil {
 		a.srPolicy.ref(want.color, want.endpoint)
 	}
 	if replaced != nil {
-		a.srPolicy.unref(replaced.color, replaced.endpoint)
+		a.holdPolicy(was, *replaced)
 	}
 	d, evicted, ok := a.vpnGroups.upsert(dk, pk, path)
 	if !ok {
@@ -622,7 +621,7 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 		return false
 	}
 	if evicted != nil {
-		a.evictVPNPath(dk, evicted)
+		a.evictVPNPath(dk, d, evicted)
 	}
 	if old != nil && compareVPNPaths(pk, path, pk, old) > 0 {
 		// A path left out may come before this one now.
@@ -635,9 +634,9 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 // evictVPNPath forgets a path upsert pushed out of dk: the policy reference
 // it held and its placement in dk's VRF. The reconcile of the path that took
 // its place writes the group without it. Callers hold vpnMu.
-func (a *Applier) evictVPNPath(dk vpnDestKey, ev *vpnEvicted) {
+func (a *Applier) evictVPNPath(dk vpnDestKey, d *vpnDest, ev *vpnEvicted) {
 	if s := ev.path.steer; s != nil {
-		a.srPolicy.unref(s.color, s.endpoint)
+		a.holdPolicy(d, *s)
 	}
 	rk := vpnRouteKey{family: dk.family, prefix: dk.prefix, path: ev.key}
 	a.vpnGroups.setPlaced(rk, slices.DeleteFunc(slices.Clone(a.vpnGroups.placed[rk]), func(v uint32) bool { return v == dk.vrf }))

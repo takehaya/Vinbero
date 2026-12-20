@@ -117,6 +117,12 @@ type vpnDest struct {
 	// the trigger succeeded and the entry has not been removed since, so
 	// removing it frees room in the data plane.
 	groupWritten, triggerWritten bool
+	// heldPolicies are SR Policies that paths no longer in paths steered
+	// onto, each with one reference of those paths. The group or the trigger
+	// may name their ids until a write (or the retirement) completes, so an
+	// id is not released for another policy before that
+	// (Applier.releaseHeldPolicies).
+	heldPolicies map[policyKey]struct{}
 }
 
 // ecmpOps is the subset of bpf.MapOperations the VPN group path needs.
@@ -485,6 +491,9 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 			a.logger.Warn("VPN prefix not installed until the source locator is registered",
 				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
 		}
+		if !d.writeFailed {
+			a.releaseHeldPolicies(d) // no write was tried
+		}
 		return true
 	}
 	d.awaitingSource = false
@@ -493,6 +502,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// write or an SR Policy change it could not follow unregisters it, and
 	// only a rewrite registers it again.
 	if slices.Equal(fingerprint, d.installed) && d.probed {
+		a.releaseHeldPolicies(d)
 		return true
 	}
 
@@ -570,6 +580,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	d.installed = fingerprint
 	d.writeFailed = false
 	d.triggerWritten = true
+	a.releaseHeldPolicies(d)
 	a.dropRetainedTriggerLocked(dk)
 	a.logger.Info("VPN prefix programmed",
 		zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Int("paths", len(ms)),
@@ -677,6 +688,7 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		return a.vpnFailed()
 	}
 	a.prober.Unregister(d.groupID)
+	a.releaseHeldPolicies(d)
 	delete(a.vpnGroups.dests, dk)
 	a.vpnGroups.retired(dk)
 	a.vpnGroups.freeIDs = append(a.vpnGroups.freeIDs, d.groupID)
@@ -687,6 +699,30 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	a.logger.Info("VPN prefix withdrawn",
 		zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID))
 	return true
+}
+
+// holdPolicy takes over the reference a path that left d had on the policy it
+// steered onto, until the data plane names that policy no more. Callers hold
+// vpnMu and reconcile d next.
+func (a *Applier) holdPolicy(d *vpnDest, k policyKey) {
+	if _, held := d.heldPolicies[k]; held {
+		a.srPolicy.unref(k.color, k.endpoint) // one reference is enough
+		return
+	}
+	if d.heldPolicies == nil {
+		d.heldPolicies = make(map[policyKey]struct{})
+	}
+	d.heldPolicies[k] = struct{}{}
+}
+
+// releaseHeldPolicies gives up the references holdPolicy kept, now that d's
+// group and trigger are written without the paths that had them, or are gone.
+// Callers hold vpnMu.
+func (a *Applier) releaseHeldPolicies(d *vpnDest) {
+	for k := range d.heldPolicies {
+		a.srPolicy.unref(k.color, k.endpoint)
+	}
+	clear(d.heldPolicies)
 }
 
 // createTrigger writes the trigger entry of vrfID.

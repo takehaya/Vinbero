@@ -563,3 +563,60 @@ func TestVPNGroup_EvictedPathReleasesItsPolicy(t *testing.T) {
 		t.Errorf("the path left out again holds %d references", st.refs)
 	}
 }
+
+// A path that leaves a prefix gives up its SR Policy only once the group is
+// written without it. While that write fails the data plane still names the
+// policy's id, and an id released meanwhile would go to the next policy, whose
+// transport the path's traffic would then take.
+func TestVPNGroup_PolicyIDIsHeldUntilTheGroupIsWrittenWithoutIt(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	steered := vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false)
+	steered.VPN.Color = 100
+	uncolored := vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false)
+	for name, tc := range map[string]struct {
+		others int
+		leave  bgp.RouteEvent
+	}{
+		"withdraw": {1, vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", true)},
+		"update":   {1, uncolored},
+		// The others share one SID, so the steered path that comes last is
+		// a member although the prefix is at its path bound.
+		"eviction":        {maxPathsPerDest - 1, vpnEvent(prefix, "65000:900", "fd00:1:1:0::", "fd00::900", false)},
+		"last withdraw":   {0, vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", true)},
+		"update, no peer": {0, uncolored},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			for i := range tc.others {
+				a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", i), "fd00:1:1:100::", fmt.Sprintf("fd00::%x", i+1), false))
+			}
+			a.Apply(steered)
+			key := policyKey{color: 100, endpoint: netip.MustParseAddr("fd00::800")}
+			id := a.srPolicy.idOf(key.color, key.endpoint)
+			members := fh.ecmpGroups[fh.v4created[prefix].GroupId]
+			if id == 0 || members[len(members)-1].Entry.PolicyId != id {
+				t.Fatalf("policy id %d is not stamped on the last member", id)
+			}
+
+			fh.putEcmpErr = errors.New("map busy")
+			fh.delEcmpErr = errors.New("map busy")
+			a.Apply(tc.leave)
+			if got := a.srPolicy.idOf(key.color, key.endpoint); got != id {
+				t.Fatalf("policy id %d was released while the group still names it", id)
+			}
+			other := a.srPolicy.reserveID(200, key.endpoint)
+			if other == id {
+				t.Fatalf("policy id %d was given to another policy while the group still names it", id)
+			}
+
+			fh.putEcmpErr, fh.delEcmpErr = nil, nil
+			if err := a.ReconcileTracked(); err != nil {
+				t.Fatalf("ReconcileTracked = %v", err)
+			}
+			if got := a.srPolicy.idOf(key.color, key.endpoint); got != 0 {
+				t.Errorf("policy id %d is still held after the group was written without it", got)
+			}
+		})
+	}
+}
