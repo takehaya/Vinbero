@@ -542,28 +542,22 @@ func encodePrefixStructObject(buf []byte, base uint32, s *btf.Struct, payload ma
 
 // ---- helpers ---------------------------------------------------------
 
-// isU8 reports whether t is an unsigned 1-byte integer.
+// isU8 reports whether t is an unsigned 1-byte integer. Like the check at
+// registration (bpf.ValidatePluginAuxLayout), these helpers see through every
+// typedef and qualifier, so that a type it accepts is also encoded.
 func isU8(t btf.Type) bool {
-	if td, ok := t.(*btf.Typedef); ok {
-		t = td.Type
-	}
-	i, ok := t.(*btf.Int)
+	i, ok := btf.UnderlyingType(t).(*btf.Int)
 	return ok && i.Size == 1 && i.Encoding != btf.Signed
 }
 
 func isByteArrayOfLen(t btf.Type, n uint32) bool {
-	a, ok := t.(*btf.Array)
-	if !ok {
-		return false
-	}
-	return a.Nelems == n && isU8(a.Type)
+	a := mustArray(t)
+	return a != nil && a.Nelems == n && isU8(a.Type)
 }
 
 func mustArray(t btf.Type) *btf.Array {
-	if a, ok := t.(*btf.Array); ok {
-		return a
-	}
-	return nil
+	a, _ := btf.UnderlyingType(t).(*btf.Array)
+	return a
 }
 
 func sizeOf(t btf.Type) (uint32, error) {

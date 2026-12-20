@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf/btf"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // parseJSON decodes s as JSON into a map, using json.Number so integer
@@ -322,6 +325,42 @@ func TestEncode_IPv4Typedef(t *testing.T) {
 	for i, b := range want {
 		if buf[i] != b {
 			t.Errorf("byte %d got %d want %d", i, buf[i], b)
+		}
+	}
+}
+
+// A plugin may reach the SDK's byte arrays through more typedefs and
+// qualifiers. Registration accepts them, and the encoder takes the same
+// strings for them as for the SDK's own types.
+func TestEncode_SDKTypesThroughTypedefs(t *testing.T) {
+	octet := &btf.Typedef{Name: "octet", Type: &btf.Const{Type: &btf.Typedef{Name: "__u8", Type: u8Type()}}}
+	chain := func(name string, n uint32) *btf.Typedef {
+		return &btf.Typedef{Name: name, Type: &btf.Typedef{Name: "raw", Type: &btf.Array{Type: octet, Nelems: n}}}
+	}
+	prefix := &btf.Struct{Name: "vinbero_ipv4_prefix_t", Size: 8, Members: []btf.Member{
+		{Name: "prefix_len", Type: octet},
+		{Name: "addr", Type: chain("vinbero_ipv4_t", 4), Offset: 32},
+	}}
+	s := &btf.Struct{Name: "aux", Size: 24, Members: []btf.Member{
+		{Name: "src", Type: chain("vinbero_ipv4_t", 4)},
+		{Name: "mac", Type: chain("vinbero_mac_t", 6), Offset: 32},
+		{Name: "net", Type: prefix, Offset: 96},
+		{Name: "key", Type: &btf.Array{Type: octet, Nelems: 2}, Offset: 160},
+	}}
+	if err := bpf.ValidatePluginAuxLayout(s); err != nil {
+		t.Fatalf("registration refuses the layout: %v", err)
+	}
+	want := []byte{10, 0, 0, 1, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0, 0, 24, 0, 0, 0, 10, 1, 2, 0, 0xbe, 0xef, 0, 0}
+	for _, js := range []string{
+		`{"src":"10.0.0.1","mac":"aa:bb:cc:dd:ee:ff","net":"10.1.2.0/24","key":"beef"}`,
+		`{"src":[10,0,0,1],"mac":"aabbccddeeff","net":{"prefix_len":24,"addr":"10.1.2.0"},"key":[190,239]}`,
+	} {
+		buf, err := EncodePluginAux(s, parseJSON(t, js))
+		if err != nil {
+			t.Fatalf("%s: %v", js, err)
+		}
+		if !slices.Equal(buf, want) {
+			t.Errorf("%s: got %x, want %x", js, buf, want)
 		}
 	}
 }
