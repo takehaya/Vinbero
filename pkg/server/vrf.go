@@ -438,8 +438,8 @@ func (s *VrfServer) deleteOne(name string) (deleted bool, opErr *v1.OperationErr
 	// unresolvable: the install either wrote the grant before this check (which
 	// then refuses) or resolves after the device is gone (and fails). It is a
 	// leaf held only here; nil when control-plane plugins are off, where no
-	// install exists to race (the reference check below still guards pinned
-	// grants a previous run left behind).
+	// install exists to race (the reference check below still guards any
+	// grant in the map).
 	if s.grantLease != nil {
 		s.grantLease.Lock()
 		defer s.grantLease.Unlock()

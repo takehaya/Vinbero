@@ -58,8 +58,8 @@ func TestStartAuxRelease(t *testing.T) {
 }
 
 // The release frees an index soon after its grace period, whenever in the
-// release's own period the change was made: at most AuxReleaseTick late,
-// not up to a whole grace period, during which a full pool refuses changes.
+// release's own period the change was made: well before a whole grace
+// period late, during which a full pool refuses changes.
 func TestStartAuxReleaseFreesSoonAfterTheGrace(t *testing.T) {
 	grace := bpf.AuxReleaseGrace
 	bpf.AuxReleaseGrace = 200 * time.Millisecond
