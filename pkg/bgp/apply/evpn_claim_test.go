@@ -216,6 +216,70 @@ func TestEVPNMoveToFullBDKeepsTheInstalledPath(t *testing.T) {
 	}
 }
 
+// A's path is preferred and cannot be installed, so B's is in use. B changes its
+// path to a PE that can be had. That is what has to be installed then, not
+// nothing: without a free index, without the source locator, and when the
+// preferred one fails.
+func TestEVPNNextPathWhileThePreferredOneCannotBeHad(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	build := map[string]func(sid string) *bgp.EVPNRoute{
+		"RT2": func(sid string) *bgp.EVPNRoute { return rt2IP("65000:1", mac, "", sid, "fd00::1") },
+		"RT3": func(sid string) *bgp.EVPNRoute { return rt3From("65000:1", "fd00::1", sid).EVPN },
+	}
+	used := map[string]func(t *testing.T, fh *fakeHeadend) string{
+		"RT2": func(t *testing.T, fh *fakeHeadend) string { return macSID(t, fh, mac).String() },
+		"RT3": func(_ *testing.T, fh *fakeHeadend) string {
+			for _, sid := range floodSIDs(fh) {
+				if sid != "fd00:5:5::" {
+					return sid
+				}
+			}
+			return "fd00:5:5::" // only the shared peer: this RT3 stands behind it
+		},
+	}
+	for _, typ := range []string{"RT2", "RT3"} {
+		for _, why := range []string{"no source locator", "write fails"} {
+			t.Run(typ+", "+why, func(t *testing.T) {
+				locs := locator.NewManager()
+				addTestLocator(t, locs, "fd00:1:1::/48")
+				a, fh := evpnApplierOn(t, locs)
+				// PE5's peer is there already, through another route.
+				other := build[typ]("fd00:5:5::")
+				other.RD = "65000:5"
+				if typ == "RT2" {
+					other.MAC = "aa:bb:cc:00:00:05"
+				}
+				a.Apply(evpnFrom(evpnPeerA, other))
+				a.Apply(evpnFrom(evpnPeerB, build[typ]("fd00:2:2::")))
+				if why == "no source locator" {
+					if err := locs.Delete("LOC1", false); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					fh.FailBdPeerWrites(1)
+				}
+				a.Apply(evpnFrom(evpnPeerA, build[typ]("fd00:3:3::")))
+				if got := used[typ](t, fh); got != "fd00:2:2::" {
+					t.Fatalf("forwards to %s, want the path B announces", got)
+				}
+				if why == "write fails" {
+					fh.FailBdPeerWrites(1)
+				}
+				a.Apply(evpnFrom(evpnPeerB, build[typ]("fd00:5:5::")))
+				if got := used[typ](t, fh); got != "fd00:5:5::" {
+					t.Errorf("forwards to %s, want B's new path", got)
+				}
+				if why == "write fails" {
+					reconcileTracked(t, a)
+					if got := used[typ](t, fh); got != "fd00:3:3::" {
+						t.Errorf("forwards to %s after the tracked pass, want the preferred path", got)
+					}
+				}
+			})
+		}
+	}
+}
+
 // The import of PE3's per-EVI route was taken back. When PE3 attaches to the
 // segment it forms no group there, and brings back no MAC of a PE that left.
 func TestEVPNGroupNeedsTheImportOfItsMembers(t *testing.T) {

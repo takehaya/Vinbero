@@ -265,24 +265,33 @@ func (a *Applier) announcedEVPNPath(k evpnRouteKey) (*bgp.EVPNRoute, uint16) {
 	return departed, departedBD
 }
 
-// preferredEVPNPath picks the path of k to install: the announced one, unless
-// its PE withdrew the attachment. Then it is the first one whose segment still
-// has an aliasing group that forwards for the MAC, if there is one.
-func (a *Applier) preferredEVPNPath(k evpnRouteKey) (*bgp.EVPNRoute, uint16) {
-	r, bdID := a.announcedEVPNPath(k)
-	if r == nil || !a.evpn.departed(r) {
-		return r, bdID
-	}
-	for _, p := range a.evpn.paths[k] {
-		if bdID, err := a.resolveEVPNRoute(k, p.route); err == nil && a.esGroupCovers(esDestKey{bdID: bdID, esi: p.route.ESI}) {
-			return p.route, bdID
-		}
-	}
-	return nil, 0
+// evpnTarget is a path that can be acted on and the bridge domain it is for.
+type evpnTarget struct {
+	route *bgp.EVPNRoute
+	bdID  uint16
 }
 
-// syncEVPNRoute installs the preferred path of the RT2 or RT3 k, or removes k's
-// state when it has none.
+// installableEVPNPaths lists the paths of k to install, the preferred one first
+// (see announcedEVPNPath). One over an attachment its PE withdrew is in it only
+// if the segment's aliasing group still forwards for the MAC, after all others.
+func (a *Applier) installableEVPNPaths(k evpnRouteKey) []evpnTarget {
+	var usable, covered []evpnTarget
+	for _, p := range a.evpn.paths[k] {
+		bdID, err := a.resolveEVPNRoute(k, p.route)
+		switch {
+		case err != nil:
+		case !a.evpn.departed(p.route):
+			usable = append(usable, evpnTarget{p.route, bdID})
+		case a.esGroupCovers(esDestKey{bdID: bdID, esi: p.route.ESI}):
+			covered = append(covered, evpnTarget{p.route, bdID})
+		}
+	}
+	return append(usable, covered...)
+}
+
+// syncEVPNRoute installs the preferred path of the RT2 or RT3 k, or the next one
+// in order while that one cannot be (there is no free peer index, say), and
+// removes k's state when it has none.
 //
 // BGP sends nothing more when a write fails here, so the route goes to
 // routePending for the tracked pass. Caller holds evpnMu.
@@ -298,14 +307,14 @@ func (a *Applier) syncEVPNRoute(k evpnRouteKey) esOutcome {
 }
 
 func (a *Applier) writeEVPNRoute(k evpnRouteKey) esOutcome {
-	r, bdID := a.preferredEVPNPath(k)
+	paths := a.installableEVPNPaths(k)
 	switch {
-	case r == nil:
+	case len(paths) == 0:
 		return a.removeEVPNRoute(k)
 	case k.typ == bgp.EVPNRouteTypeMACIP:
-		return a.installEVPNMacIP(k.fdb(), r, bdID)
+		return a.installEVPNMacIP(k.fdb(), paths)
 	default:
-		return a.installEVPNMcast(k.mcast(), r, bdID)
+		return a.installEVPNMcast(k.mcast(), paths)
 	}
 }
 

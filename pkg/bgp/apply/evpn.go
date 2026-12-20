@@ -131,6 +131,14 @@ func (st evpnFdbState) dpKey() macDPKey {
 	return macDPKey{bdID: st.bdID, mac: st.mac.String()}
 }
 
+// same reports whether x installs what st does. The ESI and the PE are part of
+// it: an RT2 re-advertised with a different ESI is how a host joins or leaves a
+// multi-homed segment (the ESI is not in the route key), and skipping it would
+// leave the MAC in the wrong segment index.
+func (st evpnFdbState) same(x evpnFdbState) bool {
+	return st.peer == x.peer && st.esi == x.esi && st.pe == x.pe
+}
+
 // esMemberKey identifies one PE's contribution to one Ethernet Segment.
 type esMemberKey struct {
 	esi [bpf.ESILen]byte
@@ -214,7 +222,7 @@ type evpnTable struct {
 	rt2ByES map[esMemberKey]map[evpnRouteKey]struct{}
 	// esWithdrawn marks a {ESI, PE} whose last per-ES A-D was withdrawn. No MAC
 	// is installed from an RT2 over it, except behind an aliasing group that
-	// covers it (see preferredEVPNPath). Cleared when the PE advertises a
+	// covers it (see installableEVPNPaths). Cleared when the PE advertises a
 	// per-ES route again, and not before: RT2s that are still in BGP are
 	// delivered again by a replay or when a plugin releases a claim.
 	esWithdrawn map[esMemberKey]struct{}
@@ -362,60 +370,85 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 	return nil
 }
 
-// installEVPNMacIP installs RT2 r, the preferred path of fk, in bridge domain
-// bdID. Its MAC moves to r if no other RT2 with a later place has it.
+// installEVPNMacIP installs, for RT2 fk, the first of its paths that can be had.
+// Its MAC moves there if no other RT2 with a later place has it.
 //
 // What fk had installed is replaced, not removed first: the new bd_peer is
 // taken, the FDB entry rewritten, and only then the old peer released, so the
-// MAC does not leave the map in between. If the new peer cannot be had, the old
-// state stays for as long as a path still asks for it.
-func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16) esOutcome {
-	mac, err := net.ParseMAC(r.MAC)
+// MAC does not leave the map in between. The old state goes first only when none
+// of the paths can be had, which then do not include it: the index it frees may
+// be what one of them waits for.
+func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome {
+	mac, err := net.ParseMAC(fk.mac)
 	if err != nil {
-		a.logger.Error("parse EVPN MAC", zap.String("mac", r.MAC), zap.Error(err))
+		a.logger.Error("parse EVPN MAC", zap.String("mac", fk.mac), zap.Error(err))
 		return esWaiting
 	}
-	pk := evpnPeerKey{bdID: bdID, sid: r.SRv6SID}
-	st := evpnFdbState{bdID: bdID, mac: mac, peer: pk, esi: r.ESI, pe: r.NextHop}
-	mk := st.dpKey()
 	prev, replaces := a.evpn.fdb[fk]
-	// An unchanged route takes no second reference. The ESI and the PE are part
-	// of the comparison: an RT2 re-advertised with a different ESI is how a host
-	// joins or leaves a multi-homed segment (the ESI is not in the route key),
-	// and skipping it would leave the MAC in the wrong segment index.
-	if replaces && prev.peer == pk && prev.esi == st.esi && prev.pe == st.pe {
-		return a.claimMac(fk, st)
-	}
-
-	out := a.acquireEVPNPeer(pk, r)
-	if replaces && out != esDone && !a.asksFor(fk, prev) {
-		// Nothing asks for the old state any more, so it goes first, and may
-		// free the index the new peer waits for.
+	st, out := a.acquireFirstMacIP(mac, paths, prev, replaces)
+	if out != esDone && st.mac == nil && replaces {
 		if !a.withdrawEVPNMac(fk, prev) {
 			return esFailed
 		}
 		replaces = false
 		if out == esWaiting {
-			out = a.acquireEVPNPeer(pk, r)
+			st, out = a.acquireFirstMacIP(mac, paths, prev, false)
 		}
 	}
-	if out != esDone {
-		if replaces && a.claimMac(fk, prev) == esFailed {
-			return esFailed
-		}
+	if st.mac == nil {
 		return out
 	}
+	if !replaces || !st.same(prev) {
+		if !a.replaceEVPNMac(fk, st, prev, replaces) {
+			return esFailed
+		}
+	}
+	if a.claimMac(fk, st) == esFailed {
+		return esFailed
+	}
+	return out
+}
+
+// acquireFirstMacIP takes the bd_peer of the first of paths it can be had for,
+// and returns the state to install; its mac is nil without one. The state prev,
+// if installed, needs no second reference. The outcome is esFailed if a path
+// before the one that was taken failed, so the caller tries again.
+func (a *Applier) acquireFirstMacIP(mac net.HardwareAddr, paths []evpnTarget, prev evpnFdbState, installed bool) (evpnFdbState, esOutcome) {
+	out := esWaiting
+	for _, p := range paths {
+		pk := evpnPeerKey{bdID: p.bdID, sid: p.route.SRv6SID}
+		st := evpnFdbState{bdID: p.bdID, mac: mac, peer: pk, esi: p.route.ESI, pe: p.route.NextHop}
+		got := esDone
+		if !installed || !st.same(prev) {
+			got = a.acquireEVPNPeer(pk, p.route)
+		}
+		switch {
+		case got == esDone && out == esFailed:
+			return st, esFailed
+		case got == esDone:
+			return st, esDone
+		case got == esFailed:
+			out = esFailed
+		}
+	}
+	return evpnFdbState{}, out
+}
+
+// replaceEVPNMac puts st, whose bd_peer is taken, in the place of prev (if
+// replaces) as the contribution of fk. On failure prev stays.
+func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces bool) bool {
+	mk := st.dpKey()
 	if replaces && prev.dpKey() != mk {
 		// Another bridge domain, so another MAC entry.
 		if !a.withdrawEVPNMac(fk, prev) {
-			a.releaseEVPNPeer(a.evpn.peers, pk)
-			return esFailed
+			a.releaseEVPNPeer(a.evpn.peers, st.peer)
+			return false
 		}
 		replaces = false
 	}
-	if from, written := a.evpn.fdbFrom[mk]; (written && from == fk || a.takesMac(fk, mk)) && !a.installEVPNFdb(fk, st) {
-		a.releaseEVPNPeer(a.evpn.peers, pk)
-		return esFailed
+	if holder, held := a.evpn.fdbFrom[mk]; (held && holder == fk || a.takesMac(fk, mk)) && !a.installEVPNFdb(fk, st) {
+		a.releaseEVPNPeer(a.evpn.peers, st.peer)
+		return false
 	}
 	if replaces {
 		a.forgetEVPNMac(fk, prev)
@@ -427,8 +460,8 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16)
 	}
 	a.evpn.macContribs[mk][fk] = struct{}{}
 	a.logger.Info("EVPN MAC installed",
-		zap.String("mac", r.MAC), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
-	return a.claimMac(fk, st)
+		zap.String("mac", fk.mac), zap.Uint16("bd_id", st.bdID), zap.String("sid", st.peer.sid))
+	return true
 }
 
 // claimMac settles who has the FDB entry of the installed contribution fk: fk
@@ -706,29 +739,24 @@ func (a *Applier) forgetEVPNMac(fk evpnFdbKey, st evpnFdbState) {
 	a.releaseEVPNPeer(a.evpn.peers, st.peer)
 }
 
-// installEVPNMcast installs RT3 r, the preferred path of mk, as a BUM flood
-// bd_peer toward the advertising PE's End.DT2M SID. The data-plane flood loop
-// (tc_dispatch_bum_clones) replicates BUM frames to every bd_peer in the
-// bridge domain, so adding the End.DT2M entry here is all the control plane
-// has to do. RT3s with one SID share the flood bd_peer (evpnTable.floods).
-func (a *Applier) installEVPNMcast(mk evpnMcastKey, r *bgp.EVPNRoute, bdID uint16) esOutcome {
-	// If nothing changed, leave the installed bd_peer untouched.
-	pk := evpnPeerKey{bdID: bdID, sid: r.SRv6SID}
+// installEVPNMcast installs, for RT3 mk, the first of its paths that can be had,
+// as a BUM flood bd_peer toward the advertising PE's End.DT2M SID. The
+// data-plane flood loop (tc_dispatch_bum_clones) replicates BUM frames to every
+// bd_peer in the bridge domain, so adding the End.DT2M entry here is all the
+// control plane has to do. RT3s with one SID share the flood bd_peer
+// (evpnTable.floods). As for an RT2, the new peer is taken before the old one
+// goes, unless none of the paths can be had.
+func (a *Applier) installEVPNMcast(mk evpnMcastKey, paths []evpnTarget) esOutcome {
 	prev, replaces := a.evpn.mcast[mk]
-	if replaces && prev == pk {
-		return esDone
-	}
-	// As for an RT2, the new peer first: the old one goes before it only if
-	// the new one cannot be had and no path asks for the old one any more.
-	out := a.acquireEVPNFloodPeer(pk, r)
-	if out != esDone && replaces && !a.asksForFlood(mk, prev) {
+	pk, out := a.acquireFirstFlood(paths, prev, replaces)
+	if out != esDone && pk.sid == "" && replaces {
 		a.withdrawEVPNMcast(mk, prev)
 		replaces = false
 		if out == esWaiting {
-			out = a.acquireEVPNFloodPeer(pk, r) // the slot it waited for may be free now
+			pk, out = a.acquireFirstFlood(paths, prev, false)
 		}
 	}
-	if out != esDone {
+	if pk.sid == "" || replaces && pk == prev {
 		return out
 	}
 	if replaces {
@@ -736,17 +764,30 @@ func (a *Applier) installEVPNMcast(mk evpnMcastKey, r *bgp.EVPNRoute, bdID uint1
 	}
 	a.evpn.mcast[mk] = pk
 	a.logger.Info("EVPN inclusive multicast (BUM) peer installed",
-		zap.String("rd", r.RD), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
-	return esDone
+		zap.String("rd", mk.rd), zap.Uint16("bd_id", pk.bdID), zap.String("sid", pk.sid))
+	return out
 }
 
-// asksForFlood reports whether a path of mk still asks for the flood peer pk.
-func (a *Applier) asksForFlood(mk evpnMcastKey, pk evpnPeerKey) bool {
-	k := evpnRouteKey{typ: bgp.EVPNRouteTypeInclusiveMulticast, rd: mk.rd, etag: mk.etag, ip: mk.origin}
-	return slices.ContainsFunc(a.evpn.paths[k], func(p evpnPath) bool {
-		bdID, err := a.resolveEVPNRoute(k, p.route)
-		return err == nil && pk == evpnPeerKey{bdID: bdID, sid: p.route.SRv6SID}
-	})
+// acquireFirstFlood is acquireFirstMacIP for an RT3: it returns the flood peer
+// taken, with an empty SID without one.
+func (a *Applier) acquireFirstFlood(paths []evpnTarget, prev evpnPeerKey, installed bool) (evpnPeerKey, esOutcome) {
+	out := esWaiting
+	for _, p := range paths {
+		pk := evpnPeerKey{bdID: p.bdID, sid: p.route.SRv6SID}
+		got := esDone
+		if !installed || pk != prev {
+			got = a.acquireEVPNFloodPeer(pk, p.route)
+		}
+		switch {
+		case got == esDone && out == esFailed:
+			return pk, esFailed
+		case got == esDone:
+			return pk, esDone
+		case got == esFailed:
+			out = esFailed
+		}
+	}
+	return evpnPeerKey{}, out
 }
 
 // acquireEVPNFloodPeer takes a reference to pk's flood bd_peer, installing it
