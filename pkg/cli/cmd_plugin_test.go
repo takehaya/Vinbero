@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -172,6 +173,46 @@ func TestPluginValidateExitCodes(t *testing.T) {
 				t.Errorf("a failed validation printed OK:\n%s", out)
 			}
 		})
+	}
+}
+
+// validate stops reading a file past the size the daemon accepts, so a pipe
+// or a device given as --prog is not read without end.
+func TestPluginValidateStopsReadingPastTheLimit(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "plugin.o")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	const offered = 16 * bpf.MaxPluginELFSize
+	written := make(chan int, 1)
+	go func() {
+		w, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+		if err != nil {
+			written <- -1
+			return
+		}
+		defer func() { _ = w.Close() }()
+		chunk := make([]byte, 64<<10)
+		n := 0
+		for n < offered {
+			m, err := w.Write(chunk)
+			n += m
+			if err != nil {
+				break
+			}
+		}
+		written <- n
+	}()
+	app := NewApp()
+	app.ExitErrHandler = func(*cli.Context, error) {}
+	err := app.Run([]string{"vinbero", "plugin", "validate", "--prog", fifo, "--program", "p"})
+	var exit cli.ExitCoder
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(err.Error(), "larger than the limit") {
+		t.Errorf("err = %v, want exit code 2 for a file past the limit", err)
+	}
+	// What the pipe holds besides what was read is at most its buffer.
+	if n := <-written; n < 0 || n >= offered {
+		t.Errorf("validate read %d bytes of the %d offered", n, offered)
 	}
 }
 

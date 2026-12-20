@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -13,6 +14,25 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/urfave/cli/v2"
 )
+
+// readPluginELF reads a plugin ELF, stopping one byte past the size the
+// daemon accepts, so that a device or a pipe given as the file is not read
+// without end.
+func readPluginELF(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read BPF ELF file %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, bpf.MaxPluginELFSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read BPF ELF file %s: %w", path, err)
+	}
+	if len(raw) > bpf.MaxPluginELFSize {
+		return nil, fmt.Errorf("BPF ELF file %s is larger than the limit of %d bytes", path, bpf.MaxPluginELFSize)
+	}
+	return raw, nil
+}
 
 // pluginMapTypesCSV joins bpf.PluginRegistrableMapTypes with ", " so --type
 // help strings stay in sync with the set of PROG_ARRAYs a plugin may
@@ -41,9 +61,9 @@ func pluginCommand() *cli.Command {
 					elfPath := c.String("prog")
 					programName := c.String("program")
 
-					elfBytes, err := os.ReadFile(elfPath)
+					elfBytes, err := readPluginELF(elfPath)
 					if err != nil {
-						return cli.Exit(fmt.Errorf("failed to read BPF ELF file %s: %w", elfPath, err), 2)
+						return cli.Exit(err, 2)
 					}
 					spec, err := bpf.LoadPluginCollectionSpec(elfBytes)
 					if err != nil {
@@ -74,9 +94,9 @@ func pluginCommand() *cli.Command {
 					clients := clientsFromContext(c)
 
 					elfPath := c.String("prog")
-					elfBytes, err := os.ReadFile(elfPath)
+					elfBytes, err := readPluginELF(elfPath)
 					if err != nil {
-						return fmt.Errorf("failed to read BPF ELF file %s: %w", elfPath, err)
+						return err
 					}
 
 					index, err := uint32Flag(c, "index")
