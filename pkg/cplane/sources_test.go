@@ -1312,6 +1312,12 @@ func TestSourcesEventBeforeTheGroupsArriveFollowsItsDelivery(t *testing.T) {
 		old.handOver(next)
 		return next
 	}
+	records := func(tr *sourceTracker) (n int) {
+		for _, kept := range tr.takenOut {
+			n += len(kept)
+		}
+		return n
+	}
 	t.Run("bounded", func(t *testing.T) {
 		next := handedOver()
 		for i := range uint64(8) {
@@ -1322,8 +1328,31 @@ func TestSourcesEventBeforeTheGroupsArriveFollowsItsDelivery(t *testing.T) {
 			next.see(changed, 30+i)
 			next.dropped(changed, 30+i)
 		}
-		if len(next.takenOut) != 2 {
-			t.Fatalf("kept %d records for two groups: %v", len(next.takenOut), next.takenOut)
+		if n := records(next); n != 2 {
+			t.Fatalf("kept %d records for two groups: %v", n, next.takenOut)
+		}
+	})
+	t.Run("refused", func(t *testing.T) {
+		// An event the worker refuses (max_paths) is neither delivered nor
+		// dropped. It fails the input strictly, and the cleanup that owes
+		// removes every group the successor takes over.
+		next := handedOver()
+		p, _ := compositionOps(t)
+		p.groups.sources = next
+		for i := range uint64(8) {
+			next.see(wd, 10+i)
+		}
+		if n := records(next); n != 16 {
+			t.Fatalf("kept %d records for 8 events in flight and two groups", n)
+		}
+		if err := p.failInput("input: max_paths exceeded"); err != nil {
+			t.Fatal(err)
+		}
+		for i := range uint64(8) {
+			next.see(wd, 20+i)
+		}
+		if next.inherited != nil || next.takenOut != nil {
+			t.Fatalf("kept %v and %v after a strict failure", next.inherited, next.takenOut)
 		}
 	})
 	t.Run("not taken over", func(t *testing.T) {

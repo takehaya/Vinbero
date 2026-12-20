@@ -84,10 +84,11 @@ type sourceTracker struct {
 	// inherited is, from a handoff during such a replay to the adoption, the
 	// predecessor's named, and takenOut the condemnations of the groups in it
 	// that an event seen meanwhile took a source from, or an input loss
-	// affected. They follow their events as condemned and lossCondemned do,
-	// and the adoption stamps them into those.
+	// affected, by group. They follow their events as condemned and
+	// lossCondemned do, and the adoption stamps them into those. A strict
+	// input failure before the adoption drops both (inputFailedStrictly).
 	inherited map[uint64]map[string]string
-	takenOut  []condemnation
+	takenOut  map[string][]condemnation
 	// overflowed is set when the tracker went over its bound: no source is
 	// live until the next replay starts.
 	overflowed bool
@@ -597,12 +598,14 @@ func (t *sourceTracker) lostLocked(h uint64, path *sourcePath, at time.Time, was
 
 // takeOutLocked keeps c for the adoption. A group a due record removes
 // needs no other, and its losses coalesce as in lossCondemned, so a group's
-// records are bounded by its events in flight. The caller holds t.mu.
+// records are bounded by its events in flight: an event the worker refuses
+// is neither delivered nor dropped, but fails the input strictly, which
+// drops them all. The caller holds t.mu.
 func (t *sourceTracker) takeOutLocked(c condemnation) {
-	for i := range t.takenOut {
-		o := &t.takenOut[i]
+	kept := t.takenOut[c.key]
+	for i := range kept {
+		o := &kept[i]
 		switch {
-		case o.key != c.key:
 		case o.due:
 			return
 		case o.loss && c.loss:
@@ -610,26 +613,41 @@ func (t *sourceTracker) takeOutLocked(c condemnation) {
 			return
 		}
 	}
-	t.takenOut = append(t.takenOut, c)
+	if t.takenOut == nil {
+		t.takenOut = map[string][]condemnation{}
+	}
+	t.takenOut[c.key] = append(kept, c)
 }
 
 // takenOutDueLocked makes the records of events seqs due, and keeps one
 // record of each group a due record removes. The caller holds t.mu.
 func (t *sourceTracker) takenOutDueLocked(seqs []uint64) {
-	removed := map[string]bool{}
-	for i := range t.takenOut {
-		c := &t.takenOut[i]
-		c.due = c.due || c.seq != 0 && slices.Contains(seqs, c.seq)
-		removed[c.key] = removed[c.key] || c.due
-	}
-	kept := map[string]bool{}
-	t.takenOut = slices.DeleteFunc(t.takenOut, func(c condemnation) bool {
-		if !removed[c.key] || c.due && !kept[c.key] {
-			kept[c.key] = kept[c.key] || c.due
-			return false
+	for key, kept := range t.takenOut {
+		first := -1
+		for i := range kept {
+			c := &kept[i]
+			c.due = c.due || c.seq != 0 && slices.Contains(seqs, c.seq)
+			if c.due && first < 0 {
+				first = i
+			}
 		}
-		return true
-	})
+		if first >= 0 {
+			t.takenOut[key] = []condemnation{kept[first]}
+		}
+	}
+}
+
+// inputFailedStrictly runs when the input failed strictly. Before the
+// adoption, the cleanup that failure owes to the handover's end removes
+// every group the successor takes over, or its death does, so nothing is
+// kept for their adoption any more.
+func (t *sourceTracker) inputFailedStrictly() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.inherited, t.takenOut = nil, nil
+	t.mu.Unlock()
 }
 
 func minTime(a, b time.Time) time.Time {
@@ -765,7 +783,13 @@ func (t *sourceTracker) cleanupDue(now time.Time) bool {
 func (t *sourceTracker) discardLocked(seq uint64) {
 	ofSeq := func(c condemnation) bool { return c.seq == seq }
 	t.condemned = slices.DeleteFunc(t.condemned, ofSeq)
-	t.takenOut = slices.DeleteFunc(t.takenOut, ofSeq)
+	for key, kept := range t.takenOut {
+		if kept = slices.DeleteFunc(kept, ofSeq); len(kept) > 0 {
+			t.takenOut[key] = kept
+		} else {
+			delete(t.takenOut, key)
+		}
+	}
 }
 
 // delivered makes the handed events' condemnations due: their delivery returned.
@@ -1086,11 +1110,14 @@ func (t *sourceTracker) adopt(groups map[string]*outputGroup) {
 			condemned = t.lostSinceLocked(key, g) || condemned
 		}
 	}
-	for _, c := range t.takenOut {
-		if g := groups[c.key]; g != nil && len(g.sources) > 0 {
+	for key, kept := range t.takenOut {
+		if g := groups[key]; g == nil || len(g.sources) == 0 {
+			continue
+		}
+		for _, c := range kept {
 			t.gen++
 			if c.loss {
-				t.putLossCondemnationLocked(c.key, t.gen, c.at, c.due)
+				t.putLossCondemnationLocked(key, t.gen, c.at, c.due)
 			} else {
 				c.gen = t.gen
 				t.condemned = append(t.condemned, c)
