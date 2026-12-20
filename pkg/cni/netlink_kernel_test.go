@@ -86,7 +86,7 @@ func TestKernelNetopsLifecycle(t *testing.T) {
 	if err := k.CheckHost(hc); err == nil {
 		t.Error("CheckHost before setup succeeded")
 	}
-	if err := k.EnslaveHost(host, "tenant-a"); err != nil {
+	if err := k.EnslaveHost(host, "tenant-a", 100); err != nil {
 		t.Fatalf("EnslaveHost: %v", err)
 	}
 	for range 2 {
@@ -391,7 +391,7 @@ func TestCreateVethHostMACSurvivesUdevPolicy(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ConfigurePod: %v", err)
 	}
-	if err := k.EnslaveHost(hostIf, "tenant-a"); err != nil {
+	if err := k.EnslaveHost(hostIf, "tenant-a", 100); err != nil {
 		t.Fatalf("EnslaveHost: %v", err)
 	}
 	if err := k.AddHostRoute(HostConfig{

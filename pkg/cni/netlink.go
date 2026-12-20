@@ -51,7 +51,7 @@ type Netops interface {
 	DisablePodTxChecksum(netnsPath, podIf string) error
 	ConfigurePod(p PodConfig) error
 	// EnslaveHost puts the host veth into the VRF and brings it up.
-	EnslaveHost(hostIf, vrf string) error
+	EnslaveHost(hostIf, vrf string, tableID uint32) error
 	// AddHostRoute installs the pod's /32 into the VRF table as a static
 	// route (what vinberod advertises) and its permanent neighbour entry.
 	AddHostRoute(h HostConfig) error
@@ -408,14 +408,23 @@ func (kernelNetops) ConfigurePod(p PodConfig) error {
 	return nil
 }
 
-func (kernelNetops) EnslaveHost(hostIf, vrf string) error {
+// EnslaveHost puts the host veth into the VRF and up. vinberod answers for
+// the VRF from its records, so a device deleted, or made again on another
+// table, behind its back is found here.
+func (kernelNetops) EnslaveHost(hostIf, vrf string, tableID uint32) error {
 	host, err := netlink.LinkByName(hostIf)
 	if err != nil {
 		return err
 	}
 	dev, err := netlink.LinkByName(vrf)
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return fmt.Errorf("vrf %s: vinberod has it, but its device is gone (deleted outside Vinbero); restart vinberod to make it again: %w", vrf, err)
+	}
 	if err != nil {
 		return fmt.Errorf("vrf %s: %w", vrf, err)
+	}
+	if v, ok := dev.(*netlink.Vrf); !ok || v.Table != tableID {
+		return fmt.Errorf("vrf %s: the device of that name is not a VRF on table %d (made outside Vinbero); delete it and restart vinberod", vrf, tableID)
 	}
 	if host.Attrs().MasterIndex != dev.Attrs().Index {
 		if err := netlink.LinkSetMaster(host, dev); err != nil {

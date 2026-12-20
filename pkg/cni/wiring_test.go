@@ -114,7 +114,9 @@ func (f fakeNet) DisablePodTxChecksum(ns, podIf string) error {
 func (f fakeNet) ConfigurePod(p PodConfig) error {
 	return f.r.do("pod %s %s routes=%v gw=%s", p.IfName, p.Address, p.Routes, p.GwMAC)
 }
-func (f fakeNet) EnslaveHost(hostIf, vrf string) error { return f.r.do("enslave %s %s", hostIf, vrf) }
+func (f fakeNet) EnslaveHost(hostIf, vrf string, _ uint32) error {
+	return f.r.do("enslave %s %s", hostIf, vrf)
+}
 func (f fakeNet) AddHostRoute(h HostConfig) error {
 	return f.r.do("route-add %s table=%d %s lladdr=%s", h.Veth, h.TableID, h.PodIP, h.PodMAC)
 }

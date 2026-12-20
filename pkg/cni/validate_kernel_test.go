@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -43,4 +44,42 @@ func TestConfigurePodL2RefusesARoutedSubnet(t *testing.T) {
 	if err := add("net3", "10.200.7.5/24"); err != nil {
 		t.Errorf("network with another prefix: %v", err)
 	}
+}
+
+// vinberod reports a VRF from its records. When the device is gone, or a
+// device made outside Vinbero has its name, ADD says so instead of wiring
+// the pod into it.
+func TestEnslaveHostNamesAVRFChangedOutsideVinbero(t *testing.T) {
+	podNS := withHostAndPodNetns(t)
+	k := kernelNetops{}
+	host, tmp := vethNames("c1", "net1")
+	if _, err := k.CreateVeth(podNS, "net1", host, tmp, 1436); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string) {
+		t.Helper()
+		if err := k.EnslaveHost(host, "tenant-a", 100); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("EnslaveHost = %v, want an error with %q", err, want)
+		}
+		l, err := netlink.LinkByName(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Attrs().MasterIndex != 0 {
+			t.Error("the veth was enslaved")
+		}
+	}
+	check("its device is gone")
+	dev := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "tenant-a"}, Table: 200}
+	if err := netlink.LinkAdd(dev); err != nil {
+		t.Skipf("no VRF support: %v", err)
+	}
+	check("not a VRF on table 100")
+	if err := netlink.LinkDel(dev); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "tenant-a"}}); err != nil {
+		t.Fatal(err)
+	}
+	check("not a VRF on table 100")
 }

@@ -254,7 +254,7 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 	if err := provisionVRF(ctx, daemon, store, conf); err != nil {
 		return nil, err
 	}
-	if err := p.Net.EnslaveHost(a.HostVeth, conf.VRF); err != nil {
+	if err := p.Net.EnslaveHost(a.HostVeth, conf.VRF, conf.TableID); err != nil {
 		return nil, err
 	}
 	removedWithVeth, err := daemon.AddAC(ctx, conf.VRF, a.HostVeth)
