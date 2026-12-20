@@ -89,7 +89,7 @@ struct tailcall_ctx {
 プラグインは以下のいずれかで終わる必要があります:
 
 1. **リーフ**: `tailcall_epilogue(ctx, action)` を経由して return
-2. **ディスパッチャへの戻し**: `sid_endpoint_progs` / `headend_v4_progs` / `headend_v6_progs` のいずれかへ `bpf_tail_call`
+2. **ディスパッチャへの戻し**: `sid_endpoint_progs` / `headend_v4_progs` / `headend_v6_progs` / `headend_l2_progs` のいずれかへ `bpf_tail_call` (`service_return_progs` へは不可)
 
 ```c
 /* OK — リーフ */
