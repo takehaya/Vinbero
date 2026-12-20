@@ -286,7 +286,7 @@ unregister と forget の Refresh では behavior claim を保持し、その cl
 Refresh は扱いの変わらない path も渡し直すので、forget は委譲を持っていた plugin のときだけ Refresh します。
 Refresh は NLRI ごと (VPN では prefix ごと) にまとめた path を NLRI、source の順に並べ、先頭の path を配送済みでも渡し直し、配送を始める path もこの順に渡します。
 VPN では prefix が同じでも RD が違えば NLRI が違うので、先頭は source ではなく NLRI で決まります。
-宛先ごとに最後の広告だけを残す applier (unicast と MUP) には、最後に届いた広告と違う path が残ることがあります。
+宛先ごとに最後の広告だけを残す applier (MUP) には、最後に届いた広告と違う path が残ることがあります。
 claim の解放そのものでは replay しません。
 解放後の live 更新、Refresh、RIB replay は現在の claim と delegation に従うため、保持中の独自 behavior の path も built-in に再配送され得ます。
 独自 path 自身の再広告は必要ありません。
