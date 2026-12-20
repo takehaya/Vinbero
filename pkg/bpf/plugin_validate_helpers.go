@@ -140,7 +140,7 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnRingbufSubmit:        argsNone,
 	asm.FnRingbufDiscard:       argsNone,
 	asm.FnRingbufQuery:         argsNone,
-	asm.FnRingbufReserveDynptr: argR4,
+	asm.FnRingbufReserveDynptr: argR1 | argR4,
 	asm.FnRingbufSubmitDynptr:  argR1,
 	asm.FnRingbufDiscardDynptr: argR1,
 	asm.FnUserRingbufDrain:     argR1,

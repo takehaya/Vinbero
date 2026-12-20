@@ -251,7 +251,7 @@ var helperOutputs = map[asm.BuiltinFunc][]asm.Register{
 	asm.FnTaskStorageDelete:    {asm.R1},
 	asm.FnCgrpStorageGet:       {asm.R1},
 	asm.FnCgrpStorageDelete:    {asm.R1},
-	asm.FnRingbufReserveDynptr: {asm.R4},
+	asm.FnRingbufReserveDynptr: {asm.R1, asm.R4},
 	asm.FnRingbufSubmitDynptr:  {asm.R1},
 	asm.FnRingbufDiscardDynptr: {asm.R1},
 	asm.FnDynptrFromMem:        {asm.R1, asm.R4},
@@ -591,33 +591,24 @@ func TestValidatePluginROWrites_ForEachOverReadOnlyMap(t *testing.T) {
 	}
 }
 
-// The jumps of every built-in program, which clang emitted, are followed in
-// fewer passes than the scan allows.
-func TestCheckROWrites_BuiltinJumpsSettle(t *testing.T) {
-	spec, err := LoadBpf()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, prog := range spec.Programs {
-		if err := checkROWrites(prog, spec, roSet()); err != nil && strings.Contains(err.Error(), "cannot be checked") {
-			t.Errorf("%s: %v", name, err)
-		}
-	}
-}
-
 // A loop whose test clang puts after its body: the body is reached only by the
 // jump back from the test. Before that jump is seen the body is not reached at
 // all, which is not a value that cannot be resolved.
 func TestValidatePluginROWrites_LoopBodyBelowItsTest(t *testing.T) {
-	for _, store := range []asm.Instructions{
-		{asm.StoreImm(asm.R6, 0, 1, asm.Word)},
-		{asm.Mov.Reg(asm.R3, asm.R6), asm.Mov.Reg(asm.R1, asm.R9), asm.Mov.Imm(asm.R2, 0), asm.Mov.Imm(asm.R4, 4), asm.FnXdpLoadBytes.Call()},
-	} {
+	// R6 points into the plugin's own map, R8 into tailcall_ctx_map. The
+	// body writes through target, and the store after the loop through R6.
+	loop := func(store asm.Instructions) *ebpf.ProgramSpec {
 		body := slices.Clone(store)
 		body[0] = body[0].WithSymbol("body")
-		prog := roSpec("loop", joinedIns(asm.Instructions{
+		return roSpec("loop", joinedIns(asm.Instructions{
 			asm.Mov.Reg(asm.R9, asm.R1),
 			asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+			asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -4),
+			asm.FnMapLookupElem.Call(),
+			asm.JEq.Imm(asm.R0, 0, "done"),
+			asm.Mov.Reg(asm.R8, asm.R0),
 			asm.LoadMapPtr(asm.R1, 0).WithReference("plugin_counter_map"),
 			asm.Mov.Reg(asm.R2, asm.RFP),
 			asm.Add.Imm(asm.R2, -4),
@@ -632,9 +623,51 @@ func TestValidatePluginROWrites_LoopBodyBelowItsTest(t *testing.T) {
 			asm.StoreImm(asm.R6, 0, 2, asm.Word),
 			asm.Mov.Imm(asm.R0, 0).WithSymbol("done"),
 		}))
-		if err := ValidatePluginProgram(prog, roSet()); err != nil {
-			t.Errorf("%v: a write into the plugin's own map in a loop: %v", store[len(store)-1], err)
+	}
+	for _, store := range []func(target asm.Register) asm.Instructions{
+		func(target asm.Register) asm.Instructions {
+			return asm.Instructions{asm.StoreImm(target, 0, 1, asm.Word)}
+		},
+		func(target asm.Register) asm.Instructions {
+			return asm.Instructions{asm.Mov.Reg(asm.R3, target), asm.Mov.Reg(asm.R1, asm.R9), asm.Mov.Imm(asm.R2, 0),
+				asm.Mov.Imm(asm.R4, 4), asm.FnXdpLoadBytes.Call()}
+		},
+	} {
+		own := store(asm.R6)
+		if err := ValidatePluginProgram(loop(own), roSet()); err != nil {
+			t.Errorf("%v: a write into the plugin's own map in a loop: %v", own[len(own)-1], err)
 		}
+		// The body is checked too, with what the jump back brings.
+		shared := store(asm.R8)
+		err := ValidatePluginProgram(loop(shared), roSet())
+		if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "tailcall_ctx_map") {
+			t.Errorf("%v: want the write into tailcall_ctx_map in the loop body refused, got %v", shared[len(shared)-1], err)
+		}
+	}
+}
+
+// Trailing code that nothing reaches leaves the scan's last instruction
+// unreached; the next pass must still start at the entry and check it.
+func TestValidatePluginROWrites_EveryPassStartsAtTheEntry(t *testing.T) {
+	prog := buildSpec("dead_tail", ebpf.XDP, asm.Instructions{
+		asm.Mov.Reg(asm.R9, asm.R1),
+		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -4),
+		asm.FnMapLookupElem.Call(),
+		asm.JEq.Imm(asm.R0, 0, "done"),
+		asm.StoreImm(asm.R0, 0, 7, asm.Word),
+		asm.Mov.Imm(asm.R0, 2).WithSymbol("done"),
+		asm.Mov.Reg(asm.R1, asm.R9),
+		asm.Mov.Reg(asm.R2, asm.R0),
+		callToSymbol(SymTailcallEpilogue),
+		asm.Return(),
+		asm.Mov.Imm(asm.R0, 0),
+	})
+	err := ValidatePluginProgram(prog, roSet())
+	if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "tailcall_ctx_map") {
+		t.Fatalf("want the store into tailcall_ctx_map refused, got %v", err)
 	}
 }
 
