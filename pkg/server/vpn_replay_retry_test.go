@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1125,4 +1126,53 @@ func TestVPNReplayerRequestDuringAnOwedReplayIsNotOwed(t *testing.T) {
 			t.Errorf("replays = %d, want the owed one and one series", n)
 		}
 	})
+}
+
+// A family still owed when its series gives up rides along with the one
+// attempt freed room asked for during the last failure: nothing else would
+// replay it, since no pass then waits for the end of the cool-down.
+func TestVPNReplayerOwedReplayRunsWithTheFreedRoomPassAtGiveUp(t *testing.T) {
+	var r *vpnReplayer
+	var mu sync.Mutex
+	var replays [][]bgp.Family
+	replay := func(fams []bgp.Family) error {
+		mu.Lock()
+		replays = append(replays, slices.Clone(fams))
+		n := len(replays)
+		mu.Unlock()
+		if n > vpnReplayMaxRetries+1 {
+			return nil
+		}
+		if n == vpnReplayMaxRetries+1 {
+			r.requestAfterFree(nil)
+		}
+		return errors.New("list failed")
+	}
+	tr := newScriptedTracked()
+	r = newVPNReplayer(replay, tr.run, nil)
+	r.retryMin, r.retryMax, r.cooldown = time.Millisecond, 2*time.Millisecond, time.Hour
+	defer r.stop()
+	r.requestAfterFree([]bgp.Family{bgp.FamilyVPNv4})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		n := len(replays)
+		mu.Unlock()
+		if n > vpnReplayMaxRetries+1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	waitReplayerIdle(t, r)
+	mu.Lock()
+	got := slices.Clone(replays)
+	mu.Unlock()
+	if len(got) != vpnReplayMaxRetries+2 || !slices.Equal(got[len(got)-1], []bgp.Family{bgp.FamilyVPNv4}) {
+		t.Errorf("replays = %v, want the owed vpnv4 replayed with the freed room's pass", got)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.owed) != 0 {
+		t.Errorf("owed %v after the replay succeeded, want none", r.owed)
+	}
 }
