@@ -103,7 +103,7 @@ func (s *builtinDeliveryState) keys() []string {
 
 // refresh re-evaluates one group from current retained paths after a claim
 // rollback or release. The view dispatches each group's actions before evaluating
-// the next. The newest path is sent even if it was delivered before: an applier
+// the next. The newest path, unless claimed, is sent even if it was delivered before: an applier
 // that keeps the last advertisement of a destination drops the destination when
 // that path is withdrawn, and gets the remaining one back here. Sending an older
 // path would replace the newest.
