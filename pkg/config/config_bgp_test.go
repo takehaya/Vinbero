@@ -459,7 +459,6 @@ func TestLoad_VrfBindingEndpointBehaviorForms(t *testing.T) {
 		{name: "flow mapping", doc: anchors + "bgp:\n  vrf_bindings: [{vrf_name: tenant-a, rd: \"65000:100\", endpoint_behavior: 0x8001}]\n", want: 0x8001},
 		{name: "null-tagged binding with a code", doc: anchors + "bgp:\n  vrf_bindings:\n    - !!null {vrf_name: tenant-a, rd: \"65000:100\", endpoint_behavior: 0x8001}\n", want: 0x8001},
 		{name: "null-tagged binding without the key", doc: anchors + "bgp:\n  vrf_bindings:\n    - !!null {vrf_name: tenant-a, rd: \"65000:100\"}\n"},
-		{name: "unknown key with a sequence as a map key", doc: binding("      x-costs: { [edge, core]: 10 }\n")},
 
 		{name: "null", doc: value("null"), wantErr: noValue},
 		{name: "tilde", doc: value("~"), wantErr: noValue},
@@ -492,6 +491,8 @@ func TestLoad_VrfBindingEndpointBehaviorForms(t *testing.T) {
 		{name: "below the range", doc: value("0x7FFF"), wantErr: outOfRange},
 		{name: "opaque", doc: value("0xFFFF"), wantErr: outOfRange},
 		{name: "above 16 bits", doc: value("0x10000"), wantErr: outOfRange},
+
+		{name: "unknown key with a sequence as a map key", doc: binding("      x-costs: { [edge, core]: 10 }\n"), wantErr: "field x-costs not found in type config.VrfBindingConfig"},
 
 		{name: "duplicate key", doc: binding("      endpoint_behavior: null\n      endpoint_behavior: 0x8001\n"), wantErr: "already defined"},
 	}

@@ -19,6 +19,18 @@ prober:      # ECMP path group の liveness prober
   ...
 ```
 
+この一覧にないキーがあると、vinberod は起動せずエラーで終了します。エラーはファイル名と、キーの名前と行を示します (`vinbero.yml: yaml: unmarshal errors: line 2: field default_denny not found in type config.vrfs` など)。以前の版は知らないキーを黙って読み飛ばしていたため、`default_denny` や `graceful_restart.enable` のような綴りの誤りがあると、その設定は既定値のまま起動していました。この版からは、そうしたキーが残っていると daemon が起動しなくなります。エラーに出たキーを直すか、消してください。
+
+トップレベルの `x-` で始まるキーだけは読み飛ばします。YAML の anchor を置いておき、下で参照するために使えます。
+
+```yaml
+x-uplink: &uplink {interface: eth1}
+vrfs:
+  entries:
+    - name: vrf-a
+      acs: [*uplink]
+```
+
 ## 全フィールド一覧
 
 ### `internal.devices` (必須)
