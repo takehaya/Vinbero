@@ -247,6 +247,22 @@ func TestListTableRoutesWithAnUndecodableRoute(t *testing.T) {
 		ip("", "route add 10.99.0.0/24 via inet6 fe80::7 dev d0 table 300")
 		check(unix.AF_UNSPEC, 1)
 
+		// A lookup that matches such a route gives its next hop too; one that
+		// matches none keeps its errno.
+		hmac("fc00:a::/64", "254")
+		dst := net.ParseIP("fc00:a::1")
+		if _, err := netlink.RouteGetWithOptions(dst, &netlink.RouteGetOptions{FIBMatch: true}); err == nil {
+			t.Error("the netlink library decodes the lookup's answer: the test shows nothing")
+		}
+		matched, err := MatchedRoute(dst)
+		if err != nil || len(matched) != 1 || !matched[0].Gw.Equal(net.ParseIP("fe80::6")) || matched[0].LinkIndex == 0 ||
+			matched[0].Dst == nil || matched[0].Dst.String() != "fc00:a::/64" {
+			t.Errorf("lookup that matches the HMAC route: %v, %v; want fc00:a::/64 via fe80::6", matched, err)
+		}
+		if _, err := MatchedRoute(net.ParseIP("fc00:b::1")); !errors.Is(err, unix.ENETUNREACH) {
+			t.Errorf("lookup without a route: %v, want ENETUNREACH", err)
+		}
+
 		// The kernel sends the one table, as it does for the library.
 		msgs, err := dumpTable(unix.AF_INET6, table)
 		if err != nil {

@@ -337,7 +337,7 @@ func defaultResolver() resolver {
 			return netlinksub.ListTableRoutes(netlink.FAMILY_V6, mainTableID)
 		},
 		ruleGet: func(dst net.IP) ([]netlink.Route, error) {
-			return netlink.RouteGetWithOptions(dst, &netlink.RouteGetOptions{FIBMatch: true})
+			return netlinksub.MatchedRoute(dst)
 		},
 	}
 }

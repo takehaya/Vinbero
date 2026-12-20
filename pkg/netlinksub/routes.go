@@ -62,6 +62,40 @@ func (e *RoutesUndecodedError) Error() string {
 
 func (e *RoutesUndecodedError) Unwrap() error { return e.Err }
 
+// MatchedRoute looks dst up as a host-originated packet meets the ip rules,
+// and returns the route that matched, with every next hop of a multipath one
+// (RTM_F_FIB_MATCH). Like ListTableRoutes it reads a route the netlink
+// library cannot decode without its encapsulation; that is no error here, as
+// the route is the answer either way.
+func MatchedRoute(dst net.IP) ([]netlink.Route, error) {
+	routes, err := netlink.RouteGetWithOptions(dst, &netlink.RouteGetOptions{FIBMatch: true})
+	if err == nil || !undecoded(err) {
+		return routes, err
+	}
+	family, addr := unix.AF_INET6, dst.To16()
+	if v4 := dst.To4(); v4 != nil {
+		family, addr = unix.AF_INET, v4
+	}
+	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_REQUEST)
+	req.AddData(&nl.RtMsg{RtMsg: unix.RtMsg{
+		Family: uint8(family), Dst_len: uint8(8 * len(addr)), Flags: unix.RTM_F_LOOKUP_TABLE | unix.RTM_F_FIB_MATCH,
+	}})
+	req.AddData(nl.NewRtAttr(unix.RTA_DST, addr))
+	msgs, gerr := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
+	if gerr != nil {
+		return nil, gerr
+	}
+	routes = nil
+	for _, m := range msgs {
+		r, ok := decodeRoute(m)
+		if !ok {
+			return nil, err
+		}
+		routes = append(routes, r)
+	}
+	return routes, nil
+}
+
 // undecoded reports whether a dump failed in the library's decoding rather
 // than on the socket: a socket error is an errno, and an interrupted dump
 // comes with its routes.
