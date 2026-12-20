@@ -72,7 +72,7 @@ const bashDriver = `
 shopt -s expand_aliases
 if [[ -n $COMPLETION_TEST_PACKAGE ]]; then
 	. "$COMPLETION_TEST_PACKAGE" 2>/dev/null
-	declare -F _get_comp_words_by_ref >/dev/null || exit 77 # not for this bash
+	{ declare -F _get_comp_words_by_ref || declare -F _comp_initialize; } >/dev/null || exit 77 # not for this bash
 fi
 eval "$COMPLETION_TEST_SETUP"
 eval "$COMPLETION_TEST_SCRIPT"
