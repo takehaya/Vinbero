@@ -144,6 +144,10 @@ func (s *SidFunctionServer) createSidFunctions(sidFuncs []*v1.SidFunction) (*v1.
 	defer s.mu.Unlock()
 
 	for _, sidFunc := range sidFuncs {
+		// Named before resolveLocatorRef writes the allocated address in: a
+		// failed locator_ref create is known by its locator, not by an
+		// address it has already given back.
+		ident := sidFunctionErrorIdentifier(sidFunc)
 		if err := s.createOneSidFunction(sidFunc); err != nil {
 			// A connect.Error means the request itself is malformed at
 			// the server-config level (e.g. locator_ref given but
@@ -155,7 +159,7 @@ func (s *SidFunctionServer) createSidFunctions(sidFuncs []*v1.SidFunction) (*v1.
 				return nil, cerr
 			}
 			resp.Errors = append(resp.Errors, &v1.OperationError{
-				TriggerPrefix: sidFunctionErrorIdentifier(sidFunc),
+				TriggerPrefix: ident,
 				Reason:        err.Error(),
 			})
 			continue
