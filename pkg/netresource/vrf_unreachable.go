@@ -418,6 +418,7 @@ func (m *ResourceManager) removeAddedUnreachableLocked(table uint32) error {
 func (m *ResourceManager) refuseReservedTables() error {
 	var errs []error
 	changed := false
+	cleared := map[uint32]error{} // the removal's outcome, once per table
 	m.mu.Lock()
 	for i := range m.state.VRFs {
 		v := &m.state.VRFs[i]
@@ -425,11 +426,14 @@ func (m *ResourceManager) refuseReservedTables() error {
 		if err == nil {
 			continue
 		}
-		// The removal covers every record on the table, this one or a later.
-		changed = changed || slices.ContainsFunc(m.state.VRFs, func(o ManagedVrf) bool {
-			return o.TableID == v.TableID && len(o.UnreachableDefaultAdded) > 0
-		})
-		if rerr := m.removeAddedUnreachableLocked(v.TableID); rerr != nil {
+		if _, done := cleared[v.TableID]; !done {
+			// The removal covers every record on the table, also a later one.
+			changed = changed || slices.ContainsFunc(m.state.VRFs, func(o ManagedVrf) bool {
+				return o.TableID == v.TableID && len(o.UnreachableDefaultAdded) > 0
+			})
+			cleared[v.TableID] = m.removeAddedUnreachableLocked(v.TableID)
+		}
+		if rerr := cleared[v.TableID]; rerr != nil {
 			err = fmt.Errorf("%w; a route Vinbero added to it is still there, remove it by hand: %w", err, rerr)
 		}
 		errs = append(errs, fmt.Errorf("reconcile vrf %s from state %s: %w (remove the entry from the state file and the VRF device, then restart)",
