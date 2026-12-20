@@ -188,7 +188,10 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 			zap.String("next_hop", r.NextHop), zap.Stringer("source", ev.Source), zap.Error(err))
 		r = nil
 	}
-	isNews := k.typ == bgp.EVPNRouteTypeMACIP && r != nil && a.isNews(k, r, bdID)
+	change := placeKept
+	if k.typ == bgp.EVPNRouteTypeMACIP && r != nil {
+		change = a.placeChange(k, r, bdID)
+	}
 	old := a.evpn.replacePath(k, ev.Source, r)
 	switch {
 	case k.perES():
@@ -196,29 +199,53 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 	case k.typ == bgp.EVPNRouteTypeEthernetAD:
 		a.syncEVPNPerEVI(evpnEviADKey{rd: k.rd, esi: k.esi, etag: k.etag, source: ev.Source}, r, bdID)
 	default:
-		if isNews {
-			if now, _ := a.announcedEVPNPath(k); now == r {
-				a.evpn.lastPlace++
-				a.evpn.places[k] = macPlace{seq: a.evpn.lastPlace, bdID: bdID, route: r}
-			}
+		if change != placeKept {
+			a.changePlace(k, r, bdID, change)
 		}
 		a.syncEVPNRoute(k)
 	}
 }
 
-// isNews reports whether r, about to be recorded for the RT2 k, says something
-// new about where the host is, if it is the path that counts. Another copy of
-// what is known does not. Nor does one with the target that gave k its place,
-// when it is delivered again because its import moved to bridge domain bdID.
-func (a *Applier) isNews(k evpnRouteKey, r *bgp.EVPNRoute, bdID uint16) bool {
-	place, placed := a.evpn.places[k]
-	if placed && place.bdID != bdID && sameL2Target(place.route, r) {
-		place.bdID = bdID
-		a.evpn.places[k] = place
-		return false
+// placeChange is what r, about to be recorded for the RT2 k, does to k's place
+// if it becomes the path that counts. A copy of what is known keeps the place.
+// One with the target that gave k its place moves the place to bridge domain
+// bdID when it is delivered again because its import moved there. Anything
+// else is news of where the host is.
+func (a *Applier) placeChange(k evpnRouteKey, r *bgp.EVPNRoute, bdID uint16) placeChangeKind {
+	if place, placed := a.evpn.places[k]; placed && place.bdID != bdID && sameL2Target(place.route, r) {
+		return placeMoved
 	}
 	before, beforeBD := a.announcedEVPNPath(k)
-	return before == nil || beforeBD != bdID || !sameL2Target(before, r)
+	if before == nil || beforeBD != bdID || !sameL2Target(before, r) {
+		return placeNews
+	}
+	return placeKept
+}
+
+// placeChangeKind is what an RT2 path does to the place of its route.
+type placeChangeKind uint8
+
+const (
+	placeKept placeChangeKind = iota
+	placeMoved
+	placeNews
+)
+
+// changePlace applies change, the effect placeChange gave r on k's place, if
+// r is the path of k that counts now. Another source's copy, which is not
+// installed, neither moves the place nor is news.
+func (a *Applier) changePlace(k evpnRouteKey, r *bgp.EVPNRoute, bdID uint16, change placeChangeKind) {
+	if now, _ := a.announcedEVPNPath(k); now != r {
+		return
+	}
+	if change == placeMoved {
+		place := a.evpn.places[k]
+		place.bdID = bdID
+		a.evpn.places[k] = place
+		return
+	}
+	a.evpn.lastPlace++
+	a.evpn.places[k] = macPlace{seq: a.evpn.lastPlace, bdID: bdID, route: r}
 }
 
 // sameL2Target reports whether two RT2s send their MAC to the same place.

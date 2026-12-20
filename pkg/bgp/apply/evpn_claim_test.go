@@ -443,6 +443,65 @@ func TestEVPNOrderOfMovesSurvivesARebind(t *testing.T) {
 	}
 }
 
+// Neighbors A and B announce PE3's RT2 after PE2's in bd 100, and A's path is
+// the one installed. B alone then sends PE3's RT2 with a target bd 200 imports,
+// first only that and then again after A's copy is delivered once more (a
+// replay). A's path still announces the MAC in bd 100, where PE3's RT2 came
+// last, so the MAC stays at PE3 there whatever B sends.
+func TestEVPNPathThatIsNotUsedMovesNoMac(t *testing.T) {
+	for _, replay := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replay=%v", replay), func(t *testing.T) {
+			a, fh, _ := evpnTwoBDApplier(t, testLocatorManager(t))
+			pe2, pe3 := claimHost(2, "65000:100"), claimHost(3, "65000:100")
+			a.Apply(evpnFrom(evpnPeerA, pe2))
+			a.Apply(evpnFrom(evpnPeerA, pe3))
+			a.Apply(evpnFrom(evpnPeerB, pe3))
+			viaB := *pe3
+			viaB.RTs = []string{"65000:200"}
+			a.Apply(evpnFrom(evpnPeerB, &viaB))
+			if replay {
+				again, againB := *pe3, viaB
+				a.Apply(evpnFrom(evpnPeerA, &again))
+				a.Apply(evpnFrom(evpnPeerB, &againB))
+			}
+			if got := macSIDIn(fh, 100); got != pe3.SRv6SID {
+				t.Errorf("MAC in bd 100 forwards to %s, want PE3 (%s)", got, pe3.SRv6SID)
+			}
+		})
+	}
+}
+
+// Both neighbors announce the routes of TestEVPNOrderOfMovesSurvivesARebind.
+// When the import moves, the copy of the neighbor whose path is not used is
+// delivered first. The order of the moves still holds in the new bridge domain.
+func TestEVPNOrderOfMovesSurvivesARebindFromTwoNeighbors(t *testing.T) {
+	const rt = "65000:300"
+	a, fh, vm := evpnTwoBDApplier(t, testLocatorManager(t))
+	if err := vm.Bind(evpnBinding("evi-100", "65000:100", rt)); err != nil {
+		t.Fatal(err)
+	}
+	routes := []*bgp.EVPNRoute{claimHost(2, rt), claimHost(3, rt)}
+	for _, r := range routes {
+		a.Apply(evpnFrom(evpnPeerA, r))
+		a.Apply(evpnFrom(evpnPeerB, r))
+	}
+	if err := errors.Join(vm.Bind(evpnBinding("evi-100", "65000:100")), vm.Bind(evpnBinding("evi-200", "65000:200", rt))); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []*bgp.EVPNRoute{routes[1], routes[0]} {
+		for _, src := range []bgp.PathSource{evpnPeerB, evpnPeerA} {
+			again := *r
+			a.Apply(evpnFrom(src, &again))
+		}
+	}
+	if got := macSIDIn(fh, 200); got != "fd00:3:3:d2::" {
+		t.Errorf("MAC in bd 200 forwards to %s, want PE3, where it was announced last", got)
+	}
+	if got := macSIDIn(fh, 100); got != "nowhere" {
+		t.Errorf("MAC still in bd 100, towards %s", got)
+	}
+}
+
 // The range is full, and the only route of a peer moves to another PE. The index
 // it frees itself is the one its new peer gets.
 func TestEVPNMoveWithinAFullRange(t *testing.T) {

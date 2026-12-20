@@ -296,7 +296,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 - 選ぶ順は、neighbor のアドレスの小さい順、同じ neighbor なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
 - 選んだ経路が withdraw されると、残りの経路へ切り替えます。切り替えでは、新しい bd_peer を用意し、RT2 なら FDB エントリを書き換えてから、古い bd_peer を外します。bd_peer の index が満杯のときなど、選んだ経路の bd_peer を用意できない間は、次の順の経路を使います。どの経路も用意できなければ、古い bd_peer を外して index を空けてからもう一度試します。FDB エントリ、flood 用 bd_peer、aliasing の member を撤去するのは、最後の経路が withdraw されたときだけです。gobgp は残った経路を送り直さないので、applier が覚えておきます。
 - 使えない内容 (RT がどの binding にも一致しない、SID が使えないなど) の経路は覚えません。その neighbor から受けた前の経路も捨てます。import 面が広がったときは、loc-rib の snapshot からすべての経路を受け直します。
-- 同じ MAC の RT2 が複数の NLRI にあるときの順番は、広告が届いた順で決まり、書き込めた順や、失敗してやり直した順では変わりません。import の変更で bridge domain が変わっても、順番は引き継ぎます。MAC Mobility の sequence number は見ません。選び直しただけのときや、同じ内容の経路が別の neighbor から届いただけのときは、別の NLRI の経路が書いた `fdb_map[bd, MAC]` を書き換えません。host が別の PE へ移った後に、移動元の PE の経路が neighbor の間で切り替わっても、MAC は移動先を指したままです。
+- 同じ MAC の RT2 が複数の NLRI にあるときの順番は、広告が届いた順で決まり、書き込めた順や、失敗してやり直した順では変わりません。import の変更で bridge domain が変わっても、順番は引き継ぎます。MAC Mobility の sequence number は見ません。選び直しただけのときや、同じ内容の経路が別の neighbor から届いただけのときは、別の NLRI の経路が書いた `fdb_map[bd, MAC]` を書き換えません。選ばれていない neighbor の経路は、RT が変わって別の bridge domain を指しても、順番も bridge domain も変えません。host が別の PE へ移った後に、移動元の PE の経路が neighbor の間で切り替わっても、MAC は移動先を指したままです。
 - per-ES A-D の mass withdraw は、その PE と segment を指す per-ES の経路が、RD と neighbor を問わず 1 本も無くなったときに働きます。PE が戻るまで、その PE と segment を指す RT2 の経路は、選ばれていなかったものも含めて使いません。詳細は [ecmp.md](./ecmp.md) の mass withdraw の節を参照してください。
 
 ### multi-homing (RT4 / DF election / split-horizon)
