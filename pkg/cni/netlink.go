@@ -428,8 +428,11 @@ func vrfDevice(vrf string, tableID uint32) (netlink.Link, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vrf %s: %w", vrf, err)
 	}
-	if v, ok := dev.(*netlink.Vrf); !ok || v.Table != tableID {
-		return nil, fmt.Errorf("vrf %s: the device of that name is not a VRF on table %d (made outside Vinbero); delete it and restart vinberod", vrf, tableID)
+	switch v, ok := dev.(*netlink.Vrf); {
+	case !ok:
+		return nil, fmt.Errorf("vrf %s: the device of that name is a %s (made outside Vinbero); delete it and restart vinberod", vrf, dev.Type())
+	case v.Table != tableID:
+		return nil, fmt.Errorf("vrf %s: its device is on table %d, not %d (made again outside Vinbero); delete it and restart vinberod", vrf, v.Table, tableID)
 	}
 	return dev, nil
 }
@@ -445,14 +448,14 @@ func (kernelNetops) CheckVRF(vrf string, tableID, ifindex uint32) error {
 	return nil
 }
 
-func (kernelNetops) HasPorts(dev string) (bool, error) {
+func (k kernelNetops) HasPorts(dev string) (bool, error) {
 	l, err := netlink.LinkByName(dev)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", dev, err)
 	}
-	links, err := netlink.LinkList()
+	links, err := k.dumpLinks()
 	if err != nil {
-		return false, fmt.Errorf("list interfaces: %w", err)
+		return false, err
 	}
 	return slices.ContainsFunc(links, func(p netlink.Link) bool { return p.Attrs().MasterIndex == l.Attrs().Index }), nil
 }
@@ -603,7 +606,7 @@ func (kernelNetops) CheckHost(h HostConfig) error {
 	return nil
 }
 
-// linkDumpAttempts is how many times HostLinks dumps the links while the
+// linkDumpAttempts is how many times dumpLinks dumps the links while the
 // kernel interrupts the dump (a link changed while it ran, as when pods
 // come and go).
 const linkDumpAttempts = 5
@@ -616,7 +619,9 @@ func (k kernelNetops) HasHostLink(name string) (bool, error) {
 	return err == nil, err
 }
 
-func (k kernelNetops) HostLinks() (map[string]struct{}, error) {
+// dumpLinks lists the interfaces, again while the kernel interrupts the
+// dump (linkDumpAttempts).
+func (k kernelNetops) dumpLinks() ([]netlink.Link, error) {
 	list := netlink.LinkList
 	if k.linkList != nil {
 		list = k.linkList
@@ -630,6 +635,14 @@ func (k kernelNetops) HostLinks() (map[string]struct{}, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list interfaces: %w", err)
+	}
+	return links, nil
+}
+
+func (k kernelNetops) HostLinks() (map[string]struct{}, error) {
+	links, err := k.dumpLinks()
+	if err != nil {
+		return nil, err
 	}
 	out := make(map[string]struct{}, len(links))
 	for _, l := range links {

@@ -47,6 +47,13 @@ func TestConfigurePodL2RefusesARoutedSubnet(t *testing.T) {
 	if err := add("net4", "10.201.1.5/16"); err != nil {
 		t.Errorf("network with a blackhole fallback: %v", err)
 	}
+	// One with metric 0 stays first.
+	if err := pod.RouteAdd(&netlink.Route{Dst: mustCIDR("10.202.0.0/16"), Type: unix.RTN_BLACKHOLE}); err != nil {
+		t.Fatal(err)
+	}
+	if err := add("net5", "10.202.1.5/16"); err == nil {
+		t.Error("network behind a blackhole with metric 0 accepted")
+	}
 	// Another subnet, one inside the first included, is fine.
 	if err := add("net3", "10.200.7.5/24"); err != nil {
 		t.Errorf("network with another prefix: %v", err)
@@ -81,14 +88,14 @@ func TestEnslaveHostNamesAVRFChangedOutsideVinbero(t *testing.T) {
 	if err := netlink.LinkAdd(dev); err != nil {
 		t.Skipf("no VRF support: %v", err)
 	}
-	check("not a VRF on table 100")
+	check("is on table 200, not 100")
 	if err := netlink.LinkDel(dev); err != nil {
 		t.Fatal(err)
 	}
 	if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "tenant-a"}}); err != nil {
 		t.Fatal(err)
 	}
-	check("not a VRF on table 100")
+	check("is a bridge")
 }
 
 func TestCheckVRFAndHasPorts(t *testing.T) {

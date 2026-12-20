@@ -365,35 +365,38 @@ func (p *Plugin) makeVRF(ctx context.Context, daemon Daemon, conf *NetConf, b *B
 	if err != nil {
 		return err
 	}
-	created, err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID)
-	if err != nil || b == nil {
+	ifindex, created, err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID)
+	if err != nil {
 		return err
 	}
-	if err := p.Net.CheckVRF(conf.VRF, conf.TableID, 0); err != nil {
+	if err := p.Net.CheckVRF(conf.VRF, conf.TableID, ifindex); err != nil || b == nil {
 		return err
 	}
 	err = daemon.EnsureBinding(ctx, *b)
 	if err != nil && created && !hadDevice && !daemonUnreachable(err) {
 		// vinberod just answered: what is left of ctx does not matter.
-		if derr := p.deleteUnusedVRF(context.WithoutCancel(ctx), daemon, conf.VRF); derr != nil {
+		if derr := p.deleteUnusedVRF(context.WithoutCancel(ctx), daemon, conf, ifindex); derr != nil {
 			warnf("vrf %s, created for a binding vinberod refused, stays: %v", conf.VRF, derr)
 		}
 	}
 	return err
 }
 
-// deleteUnusedVRF deletes a VRF without ports. An ADD of another pod whose
-// network has no binding may have put its veth there meanwhile; vinberod
-// does not know the port before its AC.
-func (p *Plugin) deleteUnusedVRF(ctx context.Context, daemon Daemon, vrf string) error {
-	used, err := p.Net.HasPorts(vrf)
+// deleteUnusedVRF deletes the VRF made with ifindex if it has no ports. An
+// ADD of another pod whose network has no binding may have put its veth
+// there meanwhile; vinberod does not know the port before its AC.
+func (p *Plugin) deleteUnusedVRF(ctx context.Context, daemon Daemon, conf *NetConf, ifindex uint32) error {
+	if err := p.Net.CheckVRF(conf.VRF, conf.TableID, ifindex); err != nil {
+		return err
+	}
+	used, err := p.Net.HasPorts(conf.VRF)
 	if err != nil {
 		return err
 	}
 	if used {
 		return fmt.Errorf("it has ports")
 	}
-	return daemon.DeleteVRF(ctx, vrf)
+	return daemon.DeleteVRF(ctx, conf.VRF)
 }
 
 // podAddress picks the IPv4 address from the IPAM result and the routes
