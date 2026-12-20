@@ -1198,6 +1198,7 @@ func TestValidatePluginCollection_PureROWriteIsWarnEligible(t *testing.T) {
 		asm.Return(),
 	})
 	spec := &ebpf.CollectionSpec{
+		Maps:     map[string]*ebpf.MapSpec{"sid_function_map": {Name: "sid_function_map"}},
 		Programs: map[string]*ebpf.ProgramSpec{"xdp_entry": prog},
 	}
 	target, err := ValidatePluginCollection(spec, "xdp_entry", roSet())

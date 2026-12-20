@@ -258,17 +258,19 @@ func checkTailCalls(flow *pluginFlow) (foreign []string, valid bool) {
 // Check order is intentional:
 //  1. validatePluginMapTypes — BTF map types match shared-map declarations
 //  2. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax
-//  3. ValidatePluginProgram  — XDP class, epilogue/tail-call, forbidden
+//  3. checkMapReferences     — maps are loaded by name, from the ELF's own
+//     declarations
+//  4. ValidatePluginProgram  — XDP class, epilogue/tail-call, forbidden
 //     helpers, exit proximity (called with roMaps==nil so RO-write runs
 //     separately below)
-//  4. checkROWrites          — only step that may be warn-downgraded
+//  5. checkROWrites          — only step that may be warn-downgraded
 //
-// Steps 1-3 always fatal. Step 4 returns ErrPluginROWrite, which a caller
+// Steps 1-4 always fatal. Step 5 returns ErrPluginROWrite, which a caller
 // running under ro_enforce=warn may choose to log instead of reject; the
 // returned ProgramSpec is non-nil in that case so the caller can proceed
 // with the same target the strict path would have produced.
 //
-// roMaps == nil skips step 4 entirely (used by tests / callers that have
+// roMaps == nil skips step 5 entirely (used by tests / callers that have
 // no shared-map context). Production callers pass SharedReadOnlyMapNamesSet().
 func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps map[string]struct{}) (*ebpf.ProgramSpec, error) {
 	if spec == nil {
@@ -294,6 +296,9 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 		return nil, err
 	}
 	if err := validatePluginAuxType(spec, program); err != nil {
+		return nil, err
+	}
+	if err := checkMapReferences(spec, target); err != nil {
 		return nil, err
 	}
 	if err := ValidatePluginProgram(target, nil); err != nil {

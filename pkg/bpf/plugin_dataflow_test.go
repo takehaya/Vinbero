@@ -374,3 +374,61 @@ func TestPluginFlow_FollowsBuiltinPrograms(t *testing.T) {
 	}
 	t.Logf("%d programs in %v", len(spec.Programs), time.Since(start))
 }
+
+// rawMapLoad is a map load that holds a file descriptor instead of a name.
+func rawMapLoad(src asm.Register, fd int64) asm.Instruction {
+	in := asm.LoadImm(asm.R1, fd, asm.DWord)
+	in.Src = src
+	return in
+}
+
+// The kernel looks a file descriptor in the program up in the daemon's table,
+// so only a map the ELF declares, by name, may be loaded.
+func TestValidatePluginCollection_MapReferences(t *testing.T) {
+	withFD := rawMapLoad(asm.PseudoMapFD, 57).WithReference("plugin_counter_map")
+	for _, tc := range []struct {
+		name string
+		load asm.Instruction
+		want string
+	}{
+		{"fd", rawMapLoad(asm.PseudoMapFD, 57), "file descriptor 57"},
+		{"value_of_fd", rawMapLoad(asm.PseudoMapValue, 8<<32|57), "file descriptor 57"},
+		{"fd_beside_name", withFD, "file descriptor 57"},
+		{"fd_zero", rawMapLoad(asm.PseudoMapFD, 0), "without naming it"},
+		{"value_of_fd_zero", rawMapLoad(asm.PseudoMapValue, 0), "without naming it"},
+		{"fd_array_index", rawMapLoad(asm.R5, 1), "unknown kind"},
+		{"undeclared", asm.LoadMapPtr(asm.R1, 0).WithReference("sr_policy_map"), "does not declare"},
+		{"declared", asm.LoadMapPtr(asm.R1, 0).WithReference("plugin_counter_map"), ""},
+		{"constant", asm.LoadImm(asm.R1, 57, asm.DWord), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// In a subprogram, where an unresolved write is let through.
+			prog := plugin(asm.Instructions{callToSymbol("write")}, asm.Instructions{
+				asm.Mov.Imm(asm.R0, 0).WithSymbol("write"),
+				tc.load,
+				asm.Mov.Reg(asm.R2, asm.RFP),
+				asm.Mov.Reg(asm.R3, asm.RFP),
+				asm.Mov.Imm(asm.R4, 0),
+				asm.FnMapUpdateElem.Call(),
+				asm.Return(),
+			})
+			spec := &ebpf.CollectionSpec{
+				Maps:     map[string]*ebpf.MapSpec{"plugin_counter_map": {Name: "plugin_counter_map"}},
+				Programs: map[string]*ebpf.ProgramSpec{"flow": prog},
+			}
+			_, err := ValidatePluginCollection(spec, "flow", roSet())
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("rejected: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want an error with %q, got: %v", tc.want, err)
+			}
+			if errors.Is(err, ErrPluginROWrite) {
+				t.Errorf("ro_enforce=warn must not let it through: %v", err)
+			}
+		})
+	}
+}

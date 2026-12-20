@@ -110,7 +110,7 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 `VINBERO_PLUGIN` を使う場合は `return XDP_DROP;` のように素の return で OK — ラッパーが必ず `tailcall_epilogue` を通します。`TAILCALL_PARSE_SRH` など直書きしたい高度なケースでは `SEC("xdp") int name(...)` を自分で書き、手動で `tailcall_epilogue` を呼んでください。
 
-サーバーは登録時に静的検証を行い、上記契約を満たさない ELF と、上の PROG_ARRAY 以外を指し得る `bpf_tail_call` は拒否します。条件によって呼び出し先のマップが変わる場合は、どの経路のマップも許可されたものでなければなりません。service の復路の `service_return_progs` には tail call できません。間接ジャンプのように制御フローを追えない命令を含む ELF も拒否します。
+サーバーは登録時に静的検証を行い、上記契約を満たさない ELF と、上の PROG_ARRAY 以外を指し得る `bpf_tail_call` は拒否します。条件によって呼び出し先のマップが変わる場合は、どの経路のマップも許可されたものでなければなりません。service の復路の `service_return_progs` には tail call できません。ELF が宣言していないマップを使う命令 (map の fd 番号を直接書いたものなど) と、間接ジャンプのように制御フローを追えない命令を含む ELF も拒否します。
 
 次の helper を呼ぶ ELF も拒否します。パケットの送り先は、`tailcall_epilogue` か vinbero の PROG_ARRAY を通じてだけ決められます。
 
