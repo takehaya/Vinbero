@@ -221,9 +221,12 @@ func (s *PluginServer) PluginAuxPurge(
 	if err != nil {
 		// The error carries no response: name the kept indices here, so that
 		// they can be told apart from those whose cleanup failed.
+		kept := ""
+		if len(inUse) > 0 {
+			kept = fmt.Sprintf("; kept %v as SIDs refer to them", inUse)
+		}
 		return nil, connect.NewError(connect.CodeInternal,
-			fmt.Errorf("purged %d aux indices of %s/%d, not all; kept %v as SIDs refer to them: %w",
-				n, msg.MapType, msg.Slot, inUse, err))
+			fmt.Errorf("purged %d aux indices of %s/%d, not all%s: %w", n, msg.MapType, msg.Slot, kept, err))
 	}
 	return connect.NewResponse(&v1.PluginAuxPurgeResponse{PurgedCount: uint32(n), InUseIndices: inUse}), nil
 }

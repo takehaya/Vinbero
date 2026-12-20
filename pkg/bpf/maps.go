@@ -1703,12 +1703,12 @@ func (m *MapOperations) freePluginAuxLocked(idx uint32, owner string) error {
 	return m.auxAlloc.WithOwnerLocked(idx, owner, func() error {
 		if m.auxZeroFault != nil {
 			if err := m.auxZeroFault(idx); err != nil {
-				return fmt.Errorf("failed to zero plugin aux entry: %w", err)
+				return fmt.Errorf("failed to zero plugin aux entry %d: %w", idx, err)
 			}
 		}
 		var zero SidAuxEntry
 		if err := m.objs.SidAuxMap.Put(idx, &zero); err != nil {
-			return fmt.Errorf("failed to zero plugin aux entry: %w", err)
+			return fmt.Errorf("failed to zero plugin aux entry %d: %w", idx, err)
 		}
 		m.auxAlloc.freeOwnerLocked(idx)
 		return nil
@@ -4809,20 +4809,20 @@ func (m *MapOperations) FreeAllByOwner(ownerTag string) (freed int, inUse []uint
 	if err != nil {
 		return 0, nil, err
 	}
-	var errs error
+	var errs []error
 	for _, idx := range m.auxAlloc.snapshotByOwner(ownerTag) {
 		if refs[idx] > 0 {
 			inUse = append(inUse, idx)
 			continue
 		}
 		if err := m.freePluginAuxLocked(idx, ownerTag); err != nil {
-			errs = errors.Join(errs, err)
+			errs = append(errs, err)
 			continue
 		}
 		freed++
 	}
 	slices.Sort(inUse)
-	return freed, inUse, errs
+	return freed, inUse, errors.Join(errs...)
 }
 
 // snapshotByOwner returns a copy of every index currently tagged with

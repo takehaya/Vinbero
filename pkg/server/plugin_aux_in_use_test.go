@@ -167,7 +167,8 @@ func TestPluginAuxPurge_FailureNamesTheIndicesInUse(t *testing.T) {
 	m.FailPluginAuxZeroForTest(errors.New("injected"), func(i uint32) bool { return i == idx[2] })
 	t.Cleanup(func() { m.FailPluginAuxZeroForTest(nil, nil) })
 	_, err := s.PluginAuxPurge(ctx, connect.NewRequest(&v1.PluginAuxPurgeRequest{MapType: bpf.MapTypeEndpoint, Slot: slot}))
-	if connect.CodeOf(err) != connect.CodeInternal || !strings.Contains(err.Error(), fmt.Sprintf("kept [%d]", idx[0])) {
-		t.Fatalf("purge with a failing zero-write = %v; want Internal naming kept index %d", err, idx[0])
+	if connect.CodeOf(err) != connect.CodeInternal || !strings.Contains(err.Error(), fmt.Sprintf("kept [%d]", idx[0])) ||
+		!strings.Contains(err.Error(), fmt.Sprintf("entry %d:", idx[2])) {
+		t.Fatalf("purge with a failing zero-write = %v; want Internal naming kept index %d and failed index %d", err, idx[0], idx[2])
 	}
 }
