@@ -1056,8 +1056,14 @@ func (s *BumDevmapSync) scanFailedLocked(err error) error {
 // rebuildingLocked says, before a rebuild looks anything up, that the slots'
 // claims may not cover what they use: a lookup of the rebuild may fail for a
 // next hop no slot claimed yet. The rebuild says what holds once it ends
-// (releaseUnusedNeighsLocked).
-func (s *BumDevmapSync) rebuildingLocked() { s.neighsKnown.Store(false) }
+// (releaseUnusedNeighsLocked). bumNeighMu orders the change with a release
+// of the keeper, which checks and deletes under it: the release either ends
+// before the rebuild starts or sees it.
+func (s *BumDevmapSync) rebuildingLocked() {
+	bumNeighMu.Lock()
+	s.neighsKnown.Store(false)
+	bumNeighMu.Unlock()
+}
 
 // SyncAll rebuilds every BD the maps know about, or whose last build
 // failed, and drops devmaps of BDs that no longer exist. A failed read of

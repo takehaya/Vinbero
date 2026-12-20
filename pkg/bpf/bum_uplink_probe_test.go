@@ -1247,3 +1247,49 @@ func TestBumFailedScanClearsTheDevmaps(t *testing.T) {
 		t.Error("still retrying after the scan succeeded")
 	}
 }
+
+// A rebuild cannot say that the slots' next hops may be unknown while the
+// keeper checks and deletes one: the keeper does both under bumNeighMu, and
+// the rebuild says so under it too, so a release ends before the rebuild
+// starts or sees it.
+func TestBumRebuildWaitsForARelease(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumrw-up")
+	var gate chan struct{} // set: a lookup says it began, then waits for it
+	began := make(chan struct{}, 1)
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		if gate != nil {
+			select {
+			case began <- struct{}{}:
+			default:
+			}
+			<-gate
+		}
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	s.SetNeighKeeper(func(uint32, net.IP) error { return nil })
+	h.mapOps.SetBumDevmapSync(s)
+	t.Cleanup(func() { h.mapOps.SetBumDevmapSync(nil) })
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	gate = make(chan struct{})
+	bumNeighMu.Lock() // a release between its check and its delete
+	done := make(chan error, 1)
+	go func() { done <- s.SyncAll() }()
+	select {
+	case <-began: // the rebuild got past its start
+	case <-time.After(100 * time.Millisecond):
+	}
+	known := h.mapOps.bumNeighsKnown()
+	bumNeighMu.Unlock()
+	close(gate)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !known {
+		t.Error("a rebuild withdrew what the sync knows while a release was deleting")
+	}
+}
