@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -277,6 +278,9 @@ func TestRealTabCompletesFileNames(t *testing.T) {
 	const setup = "mkdir dir '${a-b}'; touch dir/unique-name '${a-b}/unique-name'; bindkey '^I' complete-word 2>/dev/null"
 	for _, sh := range interactiveShells() {
 		for _, dir := range []string{"dir", "~/dir", "$HOME/dir", "${HOME}/dir", "'${a-b}", "'${a-b}'", `\${a-b}`, `"\${a-b}"`, "$'${a-b}", "'.'/'${a-b}"} {
+			if dir == "$'${a-b}" && sh.binary() == "zsh" {
+				continue // _files evaluates the text after "$'", as it did before
+			}
 			t.Run(sh.name+"/"+dir, func(t *testing.T) {
 				line := testProg + " sid delete -- " + dir + "/uniq"
 				want := line + "ue-name"
@@ -298,10 +302,11 @@ func TestRealTabCompletesFileNames(t *testing.T) {
 // line must run nothing when it is expanded.
 func expandWords(t *testing.T, sh interactiveShell, line string) string {
 	t.Helper()
+	// The argument after the script is $0, so line is $1.
 	cmd := exec.Command(sh.binary(), "-c", `eval "set -- $1"; printf '%s\n' "$@"`, "sh", line)
 	cmd.Env = []string{"HOME=/home-of-the-test", "PATH=/usr/bin:/bin"}
 	if sh.binary() == "zsh" {
-		cmd.Args = []string{sh.binary(), "-f", "-c", `eval "set -- $1"; printf '%s\n' "$@"`, line}
+		cmd.Args = slices.Insert(cmd.Args, 1, "-f")
 	}
 	out, err := cmd.Output()
 	if err != nil {
