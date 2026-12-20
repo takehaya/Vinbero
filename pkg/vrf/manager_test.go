@@ -663,9 +663,9 @@ func TestManager_Reconcile_RenamedMidway(t *testing.T) {
 }
 
 // An interface that comes or goes between the lookups of two of its VLAN ACs
-// is programmed as it is in the end for both, config-declared or runtime, and
-// nothing is warned about that is not skipped; one that keeps changing fails
-// the reconcile.
+// of the config is programmed as it is in the end for both, whether they were
+// programmed or skipped before, and nothing is warned about that is not newly
+// skipped; one that keeps changing fails the reconcile.
 func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 	for name, tc := range map[string]struct {
 		// answers are the ifindexes of the lookups in turn, 0 for none; the
@@ -680,8 +680,8 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 		"settles":  {answers: []uint32{41, 0, 0, 41, 0, 0}},
 		"unstable": {answers: []uint32{41, 0, 0, 41, 41, 0, 0, 41}, wantErr: true},
 	} {
-		for kind, runtime := range map[string]bool{"config": false, "runtime": true} {
-			t.Run(name+"/"+kind, func(t *testing.T) {
+		for before, skipped := range map[string]bool{"programmed": false, "skipped": true} {
+			t.Run(name+"/"+before, func(t *testing.T) {
 				core, logs := observer.New(zap.WarnLevel)
 				m := NewManager()
 				m.SetLogger(zap.New(core))
@@ -690,12 +690,17 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 					if _, err := m.AddAC(vrfName, ac); err != nil {
 						t.Fatal(err)
 					}
-					if runtime {
-						m.MarkRuntimeAC(vrfName, ac, false)
-					}
 				}
-				if err := m.Reconcile(resolver(map[string]uint32{"p": 31}), &fakeProg{}); err != nil {
+				k := &kernelNames{links: map[string]uint32{"p": 31}}
+				if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
 					t.Fatal(err)
+				}
+				if skipped {
+					delete(k.links, "p")
+					if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+						t.Fatal(err)
+					}
+					logs.TakeAll()
 				}
 				answers := tc.answers
 				fp := &fakeProg{}
@@ -723,6 +728,9 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 					want[bpf.IngressACKey{Ifindex: tc.want, VlanId: 200}] = idC
 					warnings = 0
 				}
+				if skipped {
+					warnings = 0
+				}
 				if err != nil || fp.mapping == nil || !maps.Equal(fp.mapping, want) {
 					t.Errorf("Reconcile = %v, programmed %v, want %v", err, fp.mapping, want)
 				}
@@ -734,10 +742,47 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 	}
 }
 
+// Runtime ACs whose interfaces go one after another while a reconcile runs
+// do not fail it: it takes the first answers, and the next has the rest.
+func TestManager_Reconcile_RuntimeACsGoOneByOne(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{}}
+	m := NewManager()
+	var names []string
+	for i := range 2 * resolveTries {
+		name := fmt.Sprintf("vb%d", i)
+		names = append(names, name)
+		k.links[name] = uint32(100 + i)
+		if _, err := m.AddAC("a", AC{name, 0}); err != nil {
+			t.Fatal(err)
+		}
+		m.MarkRuntimeAC("a", AC{name, 0}, true)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	delete(k.links, names[0])
+	gone := 0
+	if err := m.Reconcile(func(n string) (uint32, error) {
+		if n == names[0] && gone+1 < len(names) {
+			gone++
+			defer delete(k.links, names[gone])
+		}
+		return k.resolve(n)
+	}, &fakeProg{}); err != nil {
+		t.Errorf("Reconcile while pods go: %v", err)
+	}
+}
+
 // A name that moves to a live port after it was found gone is not skipped:
 // the port it moved to is in the map, or the two names of one port fail the
 // reconcile.
 func TestManager_Reconcile_NameMovesAfterItWasGone(t *testing.T) {
+	t.Run("programmed", func(t *testing.T) { testNameMoves(t, false) })
+	t.Run("skipped", func(t *testing.T) { testNameMoves(t, true) })
+}
+
+// testNameMoves starts from p programmed, or already skipped.
+func testNameMoves(t *testing.T, skipped bool) {
 	for name, tc := range map[string]struct {
 		vrfOfQ string
 		// moved are the names once p was looked up.
@@ -763,6 +808,11 @@ func TestManager_Reconcile_NameMovesAfterItWasGone(t *testing.T) {
 				t.Fatal(err)
 			}
 			delete(k.links, "p")
+			if skipped {
+				if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			fp := &fakeProg{}
 			err := m.Reconcile(func(n string) (uint32, error) {
 				idx, err := k.resolve(n)
@@ -790,15 +840,16 @@ func TestManager_Reconcile_NameMovesAfterItWasGone(t *testing.T) {
 }
 
 // The port checks follow the map, not the names: a port renamed to the name
-// of a skipped AC is covered by its own AC, and one whose AC a removal took
-// out of the map is not, also when that removal was rolled back in memory.
+// of another VRF's skipped AC is covered by its own AC, and one whose AC a
+// removal took out of the map is not, also when that removal was rolled back
+// in memory.
 func TestPortChecksFollowTheMap(t *testing.T) {
 	k := &kernelNames{links: map[string]uint32{"p": 31, "q": 32}}
 	m := NewManager()
 	m.ifindexExists = k.exists
 	m.SetTablesClosed(true)
-	for _, ac := range []AC{{"p", 0}, {"q", 0}} {
-		if _, err := m.AddAC("a", ac); err != nil {
+	for name, ac := range map[string]AC{"b": {"p", 0}, "a": {"q", 0}} {
+		if _, err := m.AddAC(name, ac); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -822,7 +873,7 @@ func TestPortChecksFollowTheMap(t *testing.T) {
 	}
 
 	m.RemoveAC("a", AC{"q", 0})
-	m.RemoveAC("a", AC{"p", 0})
+	m.RemoveAC("b", AC{"p", 0})
 	if err := m.Reconcile(k.resolve, &fakeProg{policyErr: errors.New("map write")}); err == nil {
 		t.Fatal("Reconcile succeeded without the policy write")
 	}
@@ -832,6 +883,7 @@ func TestPortChecksFollowTheMap(t *testing.T) {
 	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
 		t.Fatalf("Reconcile with q renamed = %v, want ErrInterfaceGone", err)
 	}
+	links[32] = LinkInfo{Name: "q", Master: 5, XDP: true} // renamed back since
 	if got := m.SIDPortsWithoutAC(links); len(got) != 1 {
 		t.Errorf("ports = %v, want the one no longer in the map", got)
 	}

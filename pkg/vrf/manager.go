@@ -1510,8 +1510,8 @@ type resolvedACs struct {
 	// programmed is the Manager's programmed once mapping is written. The
 	// ACs in gone are not in it: added again, each is a new one.
 	programmed map[runtimeACKey]uint32
-	// newlyGone: an AC is left out that the last reconcile did not leave out.
-	newlyGone bool
+	// configSkipped: an AC of the config is left out.
+	configSkipped bool
 }
 
 func (r resolvedACs) equal(o resolvedACs) bool {
@@ -1525,8 +1525,10 @@ const resolveTries = 4
 // whose interface is gone is left out of the mapping (mayBeGone) or fails the
 // whole reconcile. The names are looked up one after another, so while
 // interfaces come, go or swap names an AC can look gone next to others that
-// resolved to what is there later. So a result that newly leaves out an AC
-// counts only once resolving all of them again gives the same.
+// resolved to what is there later. So a result that leaves out an AC of the
+// config counts only once resolving all of them again gives the same. One
+// that leaves out runtime ACs only counts at once: their veths come and go
+// with the pods, and the next reconcile has the rest.
 func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error)) (resolvedACs, error) {
 	prev, confirm := m.lastResolved()
 	var last *resolvedACs
@@ -1536,7 +1538,7 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 		if err != nil {
 			return resolvedACs{}, err
 		}
-		if !res.newlyGone || last != nil && res.equal(*last) {
+		if !res.configSkipped || last != nil && res.equal(*last) {
 			m.setResolved(r.next)
 			m.noteSkipped(snaps, res.programmed)
 			return res, nil
@@ -1555,9 +1557,7 @@ func (m *Manager) resolveACsOnce(snaps []acSnapshot, r *acResolver) (resolvedACs
 			if errors.Is(err, ErrInterfaceGone) {
 				err = m.mayBeGone(s, ac, err)
 				if err == nil {
-					if was, ok := s.programmed[ac]; !ok || was != 0 {
-						res.newlyGone = true
-					}
+					res.configSkipped = res.configSkipped || !s.runtime[ac]
 					if s.withIf[ac] {
 						res.gone = append(res.gone, key)
 					} else {
