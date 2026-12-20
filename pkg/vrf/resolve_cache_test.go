@@ -29,6 +29,15 @@ func (k *kernelNames) confirm(idx uint32, n string) bool {
 	return ok && got == idx
 }
 
+func (k *kernelNames) exists(idx uint32) (bool, error) {
+	for _, got := range k.links {
+		if got == idx {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (k *kernelNames) take() []string {
 	asked := k.asked
 	k.asked = nil
