@@ -333,7 +333,7 @@ func TestBashTabDoesNotEvaluateASubstitutionInTheProgram(t *testing.T) {
 // Bash before 4.4 takes an empty array for an unset variable, and bash 3.2
 // joins a slice of an array when IFS holds no space.
 func TestBashTabWithShellSettings(t *testing.T) {
-	for _, setup := range []string{"set -u", `IFS=$'\n'`, `readonly IFS=$'\n'`} {
+	for _, setup := range []string{"set -u", `IFS=$'\n'`, `readonly IFS=$'\n'`, "set -k"} {
 		t.Run(setup, func(t *testing.T) {
 			sh := testShells()[0]
 			sh.setup = setup

@@ -406,7 +406,21 @@ __{{prog}}_point() {
     fi
 }
 
+# With set -k, local would take no assignment and list the variables instead,
+# so the option is off while the script completes.
 __{{prog}}_bash_autocomplete() {
+    if [[ $- != *k* ]]; then
+        __{{prog}}_bash_complete
+        return
+    fi
+    set +k
+    __{{prog}}_bash_complete
+    set -- "$?"
+    set -k
+    return "$1"
+}
+
+__{{prog}}_bash_complete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
         local __vinbero_completion_cur __vinbero_completion_word __vinbero_completion_point
         local __vinbero_completion_typed_word __vinbero_completion_before __vinbero_completion_split=0

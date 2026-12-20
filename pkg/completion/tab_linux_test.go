@@ -190,6 +190,9 @@ func TestRealBashTabCompletes(t *testing.T) {
 			{"hyphen as a word break at the cursor", `COMP_WORDBREAKS="$COMP_WORDBREAKS-"`, p + " sid delete --trigger-\t", p + " sid delete --trigger-prefix"},
 			{"read-only IFS with a hyphen", `readonly IFS=$'\n-'`, p + " --ser\t", p + " --server"},
 			{"read-only IFS without a newline", "readonly IFS=:", p + " sid delete --tr\t", p + " sid delete --trigger-prefix"},
+			// With set -k, local takes no assignment.
+			{"keyword option", "set -k", p + " --ser\t", p + " --server"},
+			{"keyword option and a file name", "set -k; touch unique-name", p + " sid > uni\t", p + " sid > unique-name"},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
