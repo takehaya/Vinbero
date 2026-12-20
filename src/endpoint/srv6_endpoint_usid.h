@@ -209,19 +209,11 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
             return -1; // a held SID address: drop, never the kernel
         if (next->action != entry->action ||
             next->aux_index != entry->aux_index) {
-            // Carry over the no-SRH dispatcher's eligibility rule. Most
-            // endpoint slots parse whatever follows the IPv6 header as an
-            // SRH, so re-dispatching an SRH-less packet into one of them
-            // would read the upper-layer header as a Routing header. Only
-            // uN/uA and the decap behaviours are safe there; anything else
-            // is a local SID whose packet the kernel should deliver.
+            // The no-SRH dispatcher's eligibility rule: a packet without
+            // an SRH whose payload is not a tunnel's is the kernel's to
+            // deliver, unless the SID processes any upper-layer protocol.
             if (dispatch_type == DISPATCH_NOSRH &&
-                next->action != SRV6_LOCAL_ACTION_END_UN &&
-                next->action != SRV6_LOCAL_ACTION_END_UA &&
-                next->action != SRV6_LOCAL_ACTION_END_UT &&
-                inner_proto != IPPROTO_IPIP &&
-                inner_proto != IPPROTO_IPV6 &&
-                inner_proto != IPPROTO_ETHERNET)
+                !nosrh_dispatchable(next->action, inner_proto))
                 return 2;
             if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type,
                                        inner_proto, next->action) == 0)
@@ -331,8 +323,8 @@ static __always_inline int process_end_un_core(
                             is_ut ? aux_vrf_or_ingress_ifindex(aux, ctx)
                                   : ctx->ingress_ifindex);
     if (r == 2) {
-        // The shifted DA is a local SID that needs an SRH this packet does
-        // not have. The kernel owns that address, so let it decide.
+        // The shifted DA is a local SID with nothing to do for this
+        // packet's upper-layer header (nosrh_dispatchable): the kernel's.
         return XDP_PASS;
     }
 
