@@ -478,7 +478,9 @@ message BdPeer {
   repeated string segments = 3; // Segment list to reach this PE: 1-10 IPv6 addresses
   // Headend mode: H_ENCAPS_L2 (also when UNSPECIFIED), H_ENCAPS_L2_RED, or
   // a headend_l2 plugin slot (16-31), which unicast frames to this peer
-  // are sent through. BUM copies to the peer are encapsulated by vinbero.
+  // are sent through. The slot is not checked for a plugin: until one is
+  // registered there, unicast frames to this peer are dropped. BUM copies
+  // to the peer are encapsulated by vinbero.
   Srv6HeadendBehavior mode = 4;
   string esi = 5; // RFC 7432 Ethernet Segment Identifier this peer attaches to (empty=single-homing)
 }

@@ -3424,7 +3424,9 @@ type BdPeer struct {
 	Segments []string `protobuf:"bytes,3,rep,name=segments,proto3" json:"segments,omitempty"`              // Segment list to reach this PE: 1-10 IPv6 addresses
 	// Headend mode: H_ENCAPS_L2 (also when UNSPECIFIED), H_ENCAPS_L2_RED, or
 	// a headend_l2 plugin slot (16-31), which unicast frames to this peer
-	// are sent through. BUM copies to the peer are encapsulated by vinbero.
+	// are sent through. The slot is not checked for a plugin: until one is
+	// registered there, unicast frames to this peer are dropped. BUM copies
+	// to the peer are encapsulated by vinbero.
 	Mode Srv6HeadendBehavior `protobuf:"varint,4,opt,name=mode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"mode,omitempty"`
 	Esi  string              `protobuf:"bytes,5,opt,name=esi,proto3" json:"esi,omitempty"` // RFC 7432 Ethernet Segment Identifier this peer attaches to (empty=single-homing)
 }
