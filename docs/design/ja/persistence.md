@@ -478,18 +478,19 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 ## 一括削除 (`vinbero ... flush`)
 
-pin 有効で運用すると「全部一旦クリアしたい」場面が出ます。各 service に `flush` サブコマンドがあり、**`--yes` フラグ必須**で全エントリ一掃できます (`--yes=false` は何も削除せずエラー終了)。`--yes false --bd-id 100` のようにフラグ以外の余分な語がある場合も、何も削除せずエラー終了します:
+pin 有効で運用すると「全部一旦クリアしたい」場面が出ます。次の 7 つのコマンドには `flush` サブコマンドがあり、**`--yes` フラグ必須**でエントリをまとめて削除できます (`--yes=false` は何も削除せずエラー終了)。`vrf` など、ほかのコマンドにはありません。`hl2` と `vt` 以外の flush は、BGP や plugin が書いたエントリを残します (`hl2` と `vt` のエントリには owner の記録がありません)。`--yes false --bd-id 100` のようにフラグ以外の余分な語がある場合も、何も削除せずエラー終了します:
 
 ```bash
 vinbero sid flush --yes              # SID function + aux
-vinbero hv4 / hv6 flush --yes --all-vrfs  # L3 Headend (省略すると global VRF だけ)
+vinbero hv4 flush --yes --all-vrfs   # L3 Headend v4 (--all-vrfs を省略すると global VRF だけ)
+vinbero hv6 flush --yes --all-vrfs   # L3 Headend v6 (同上)
 vinbero hl2 flush --yes              # L2 Headend
 vinbero peer flush --yes --bd-id 100 # 部分フラッシュ (BD 単位)
 vinbero fdb flush --yes --keep-static # 動的学習だけ消す
 vinbero vt flush --yes --table-id 5  # 部分フラッシュ (table 単位)
 ```
 
-Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete` + aux 解放という流れ。`pin_maps: true` の場合、削除結果は kernel map に即反映されるので **次回起動時にも空のまま** です。rm -rf で pin dir を吹き飛ばすより、schema を保ったまま state だけクリアしたいときに使えます。
+Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete` + aux 解放という流れ。`pin_maps: true` の場合、削除結果は kernel map に即反映されるので、**消したエントリは pin した map からは戻りません**。ただし動的学習の FDB エントリは、Linux bridge に MAC が残っていれば、次回起動時に bridge から学習し直すことがあります。rm -rf で pin dir を吹き飛ばすより、schema を保ったまま state だけクリアしたいときに使えます。
 
 ### `BPF_F_RDONLY_PROG` への移行
 
@@ -506,7 +507,7 @@ downgrade (flag の無い build に戻す) では、古い build がこの flag 
 - **data plane**: XDP / TC の link を pin するので、停止 (crash を含む) の後も program は attach したまま、前回の map で転送を続けます。次の daemon が link を引き継ぎ、起動を終えてから自分の program に差し替えます ([XDP program の attach](#xdp-program-の-attach))。
 - **停止**: auto-advertise の経路を withdraw せず、End.DT4 / DT6 の SID も消しません。BGP の kernel の経路 (`ipv6_unicast`) も消しません。session は NOTIFICATION を送らずに閉じるので、相手は経路を stale として保ちます。crash (SIGKILL) でも TCP が閉じるだけなので、相手は同じように保ちます。
 - **起動**: 前回の BGP applier が書いた VPN の trigger と ECMP group、BGP の kernel の経路を消さずに残し、「前回の状態」として覚えます。auto-advertise は、前回の End.DT4 / DT6 の SID のうち、記録の VRF の名前、device、behavior が同じものを引き継ぎます ([auto-advertise の service SID](#auto-advertise-の-service-sid))。新しく割り当てると、相手の stale の経路が指す SID が別の VRF に decap されうるためです。前回の SID の function は、locator の登録の直後に予約するので、plugin などに割り当てられることはありません。locator が無くなった SID は予約できず、引き継ぎもしませんが、掃除で消します。起動が途中で失敗したときは、withdraw も SID の削除もしません (次の起動が引き継ぐか消します)。
-- **前回の状態の掃除**: config の全 neighbor から、`vpnv4` / `vpnv6` / `ipv6_unicast` のうちその neighbor に設定した family の End-of-RIB が届くか、起動が終わってから (neighbor を足し、auto-advertise が SID を引き継いだ後から) `restart_time_sec` が過ぎると、前回の状態のうち、この起動で経路を受け直さなかったものを消します。trigger を先に、ECMP group を後に消し、どの VRF も引き継がなかった SID も消します (`auto_advertise` を無効にして再起動した場合も同じです)。掃除で消せなかった BGP の kernel の経路は、[書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) で消し直します。log に `graceful restart: removed the forwarding state of the earlier run` を 1 行出し、`after` が起動 (BGP の起動) からの時間です。
+- **前回の状態の掃除**: config の全 neighbor から、`vpnv4` / `vpnv6` / `ipv6_unicast` のうちその neighbor に設定した family の End-of-RIB が届くか、起動が終わってから (neighbor を足し、auto-advertise が SID を引き継いだ後から) `restart_time_sec` が過ぎると、前回の状態のうち、この起動で経路を受け直さなかったものを消します。trigger を先に、ECMP group を後に消し、どの VRF も引き継がなかった SID も消します (`auto_advertise` を無効にして再起動した場合も同じです)。受け直したのに kernel に書き込めなかった IPv6 unicast の経路は、前回の経路を消さずに残します。この経路の書き込みと、掃除で消せなかった BGP の kernel の経路の撤去は、[書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) でやり直します。log に `graceful restart: removed the forwarding state of the earlier run` を 1 行出し、`after` が起動 (BGP の起動) からの時間です。
 - **消せなかった SID**: 掃除で消せなかった前回の SID は、消せるまで残り、前回の device に decap し続けます。その device がもう別の VRF のものでも同じです。掃除の log の `service_sids_pending` がその数です。消し直すたびに `graceful restart: earlier-run SIDs could not be removed; they keep decapsulating until removed, retrying` の warning を出し、`pending` に残りの数、`retry_in` に次に消し直すまでの時間を載せます。消し直しは 1 秒後から間隔を倍にし、1 分ごとまで延ばして続けます。すべて消せると `graceful restart: removed the earlier-run SIDs left by the sweep` を出して終わります。entry が前回のものから替わった SID は、その entry に触れずに消し直しの対象から外します。daemon を止めると消し直しも止まり、残った SID は pin した map に残るので、次の起動が扱います。
 - **前回の状態があったか**: pin dir に前回の map が残っていたときだけ、相手に「転送の状態を保った」と伝えます (Capability の Restart State bit と Forwarding State bit)。host の再起動の後など、pin dir が空のときは伝えません。
 

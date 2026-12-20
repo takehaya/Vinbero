@@ -102,6 +102,9 @@ func TestApplyUnicast_Translation(t *testing.T) {
 			if len(ff.added) != tc.wantAdds {
 				t.Fatalf("fib.Add calls = %d, want %d (added %v)", len(ff.added), tc.wantAdds, ff.added)
 			}
+			if len(ff.deleted) != 0 {
+				t.Fatalf("fib.Delete calls = %v, want none", ff.deleted)
+			}
 			if tc.wantAdds == 0 {
 				return
 			}
@@ -160,44 +163,4 @@ func TestApplyUnicast_Withdraw(t *testing.T) {
 			t.Fatalf("fib.Delete calls = %v, want none", ff.deleted)
 		}
 	})
-}
-
-// Under graceful restart a prefix this run installs is kept; one whose install
-// failed is not, so the sweep removes the earlier run's route instead of
-// leaving a stale kernel entry behind.
-func TestApplyUnicast_GracefulRestartSweep(t *testing.T) {
-	prefix := netip.MustParsePrefix("2001:db8:77::/64")
-	cases := []struct {
-		name        string
-		addErr      error
-		wantDeleted []netip.Prefix
-	}{
-		{name: "an installed prefix is kept by the sweep"},
-		{
-			name:        "a prefix whose install failed is swept",
-			addErr:      errors.New("netlink add failed"),
-			wantDeleted: []netip.Prefix{prefix},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ff := &unicastFib{listed: []fib.Route{{Prefix: prefix}}, addErr: tc.addErr}
-			a := NewApplier(&inventoryDP{fakeHeadend: newFakeHeadend()}, testLocatorManager(t),
-				vrfbgp.NewManager(), ff, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
-			a.Apply(bgp.RouteEvent{
-				Family:  bgp.FamilyIPv6Unicast,
-				Unicast: &bgp.UnicastRoute{Prefix: prefix.String()},
-			})
-			swept, err := a.SweepRetained()
-			if err != nil {
-				t.Fatalf("SweepRetained: %v", err)
-			}
-			if !slices.Equal(ff.deleted, tc.wantDeleted) {
-				t.Fatalf("swept prefixes = %v, want %v", ff.deleted, tc.wantDeleted)
-			}
-			if want := len(tc.wantDeleted); swept.Unicast != want {
-				t.Errorf("sweep removed %d unicast routes, want %d", swept.Unicast, want)
-			}
-		})
-	}
 }
