@@ -1074,8 +1074,6 @@ func TestAbortedEndpointUnregisterNotifiesSlotChange(t *testing.T) {
 	}
 }
 
-// SidAuxPluginRawEqual compares the whole plugin_raw union, padding
-// included: a payload that differs only in its tail is not equal.
 // The payload reads back without its trailing zeros, and writing it again
 // gives the same entry.
 func TestSidAuxPluginRawData(t *testing.T) {
@@ -1095,6 +1093,8 @@ func TestSidAuxPluginRawData(t *testing.T) {
 	}
 }
 
+// SidAuxPluginRawEqual compares the whole plugin_raw union, padding
+// included: a payload that differs only in its tail is not equal.
 func TestSidAuxPluginRawEqual(t *testing.T) {
 	entry := NewSidAuxPluginRaw([]byte{1, 2, 3})
 	if !SidAuxPluginRawEqual(entry, []byte{1, 2, 3}) {

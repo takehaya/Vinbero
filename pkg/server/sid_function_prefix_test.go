@@ -67,8 +67,13 @@ func TestSidFunctionFlushGoesPastEntriesThatStay(t *testing.T) {
 		entries[p], entries[fmt.Sprintf("stuck-%d", i)] = nil, nil
 	}
 	count, err := s.flushSidFunctionsLocked(entries)
-	if err == nil || !strings.Contains(err.Error(), "removed 7 SIDs and reports an error for 7 (the first 5 follow)") ||
-		strings.Count(err.Error(), "stuck-") < 5 {
+	named := 0
+	for i := range 7 {
+		if err != nil && strings.Contains(err.Error(), fmt.Sprintf("stuck-%d: ", i)) {
+			named++
+		}
+	}
+	if err == nil || named != 5 || !strings.Contains(err.Error(), "removed 7 SIDs and reports an error for 7 (the first 5 follow)") {
 		t.Errorf("flush error = %v, want both counts and five of the failed prefixes", err)
 	}
 	left, lerr := mapOps.ListSidFunctions()
