@@ -123,34 +123,29 @@ type esMemberKey struct {
 }
 
 // evpnMcastKey is the stable identity of an RT3 Inclusive Multicast NLRI
-// ({RD, EthernetTag}). A withdrawal -- whose route targets may be absent --
-// recovers the bridge domain and bd_peer index from this reverse index.
+// ({RD, EthernetTag, originating router IP}); PEs that use one RD differ in
+// origin only. A withdrawal -- whose route targets may be absent -- recovers
+// the flood bd_peer from this reverse index.
 type evpnMcastKey struct {
-	rd   string
-	etag uint32
+	rd     string
+	etag   uint32
+	origin string
 }
 
-// evpnMcastState records the BUM flood bd_peer an RT3 installed. Unlike a
-// unicast peer it carries no reference count: one RT3 per remote PE maps to
-// exactly one flood bd_peer.
+// evpnMcastState records the BUM flood bd_peer an RT3 stands behind: the
+// bridge domain and End.DT2M SID it resolved to, the key of evpnTable.floods.
 type evpnMcastState struct {
-	bdID  uint16
-	index uint16
-	sid   string
-	// src and esi are what the flood bd_peer was written with (see
-	// evpnPeerState.src).
-	src [bpf.IPv6AddrLen]byte
-	esi [bpf.ESILen]byte
+	evpnPeerKey
 	// pe is the advertising PE (the route's next hop), recorded so an
 	// unusable re-advertisement tears the flood peer down only when it
 	// comes from the same PE.
 	pe string
 }
 
-// evpnTable holds the EVPN applier's in-memory bookkeeping. peers/fdb/mcast
-// are touched from the GoBGP RouteHandler goroutine (applyEVPN) and from the
-// RPC-driven ReplayEVPN; both take Applier.evpnMu, and any new accessor must
-// too. esMembers and DF election have their own lock: the operator path
+// evpnTable holds the EVPN applier's in-memory bookkeeping. peers, fdb, mcast
+// and floods are touched from the GoBGP RouteHandler goroutine (applyEVPN) and
+// from the RPC-driven ReplayEVPN; both take Applier.evpnMu, and any new
+// accessor must too. esMembers and DF election have their own lock: the operator path
 // (es create -> ReelectDF) re-runs election from the RPC goroutine, so esMu
 // serializes esMembers access and electDF (esMu nests inside evpnMu on the
 // applyEVPN path and is taken alone by ReelectDF -- one direction only).
@@ -158,6 +153,10 @@ type evpnTable struct {
 	peers map[evpnPeerKey]*evpnPeerState
 	fdb   map[evpnFdbKey]evpnFdbState
 	mcast map[evpnMcastKey]evpnMcastState
+	// floods holds the BUM flood bd_peers. RT3s that name one End.DT2M SID in
+	// one bridge domain share one: a PE that advertises its SID under a second
+	// RD or originating router IP must not get every BUM frame twice.
+	floods map[evpnPeerKey]*evpnPeerState
 	// esMembers maps an ESI to the set of member PE source IPs learned from
 	// RT4 (Ethernet Segment routes), the candidate set for DF election.
 	// All four membership ledgers are guarded by esMu; esApplied records
@@ -220,6 +219,7 @@ func newEVPNTable() *evpnTable {
 		peers:       make(map[evpnPeerKey]*evpnPeerState),
 		fdb:         make(map[evpnFdbKey]evpnFdbState),
 		mcast:       make(map[evpnMcastKey]evpnMcastState),
+		floods:      make(map[evpnPeerKey]*evpnPeerState),
 		macsByES:    make(map[esMemberKey]map[evpnFdbKey]struct{}),
 		esMembers:   make(map[[bpf.ESILen]byte]map[string]struct{}),
 		esPaths:     make(map[esPathKey]esPeerKey),
@@ -670,10 +670,10 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) {
 // Multicast route as a BUM flood bd_peer toward the advertising PE's End.DT2M
 // SID. The data-plane flood loop (tc_dispatch_bum_clones) replicates BUM
 // frames to every bd_peer in the bridge domain, so adding the End.DT2M entry
-// here is all the control plane has to do. One RT3 per PE maps to one
-// flood bd_peer; no MAC/refcount bookkeeping is needed.
+// here is all the control plane has to do. RT3s with one SID share the flood
+// bd_peer (evpnTable.floods).
 func (a *Applier) applyEVPNInclusiveMulticast(r *bgp.EVPNRoute, withdraw bool) {
-	mk := evpnMcastKey{rd: r.RD, etag: r.EthernetTag}
+	mk := evpnMcastKey{rd: r.RD, etag: r.EthernetTag, origin: r.IPAddr}
 
 	if withdraw {
 		// A withdrawal may carry no route targets, so the bridge domain and
@@ -717,8 +717,9 @@ func (a *Applier) applyEVPNInclusiveMulticast(r *bgp.EVPNRoute, withdraw bool) {
 	// If the BD or SID moved, tear the old flood peer down before rebuilding
 	// -- and only rebuild if the teardown actually freed the slot, or the
 	// old peer would keep replicating with nothing tracking it.
+	pk := evpnPeerKey{bdID: bdID, sid: r.SRv6SID}
 	if prev, ok := a.evpn.mcast[mk]; ok {
-		if prev.bdID == bdID && prev.sid == r.SRv6SID {
+		if prev.evpnPeerKey == pk {
 			// The forwarding state is unchanged, but the advertising PE may
 			// have moved (a next-hop change with the same SID); refresh the
 			// ledger so a later unusable UPDATE from the current PE still
@@ -735,11 +736,26 @@ func (a *Applier) applyEVPNInclusiveMulticast(r *bgp.EVPNRoute, withdraw bool) {
 		}
 	}
 
-	entry, err := a.buildL2HeadendEntry(r.SRv6SID, bdID, false)
+	if !a.acquireEVPNFloodPeer(pk, r) {
+		return
+	}
+	a.evpn.mcast[mk] = evpnMcastState{evpnPeerKey: pk, pe: r.NextHop}
+	a.logger.Info("EVPN inclusive multicast (BUM) peer installed",
+		zap.String("rd", r.RD), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
+}
+
+// acquireEVPNFloodPeer takes a reference to pk's flood bd_peer, installing it
+// for the first RT3 that names it, and reports whether r stands behind it now.
+func (a *Applier) acquireEVPNFloodPeer(pk evpnPeerKey, r *bgp.EVPNRoute) bool {
+	if st, installed := a.evpn.floods[pk]; installed {
+		st.refs++
+		return true
+	}
+	entry, err := a.buildL2HeadendEntry(r.SRv6SID, pk.bdID, false)
 	if err != nil {
 		a.logger.Error("build EVPN RT3 headend entry",
 			zap.String("rd", r.RD), zap.Error(err))
-		return
+		return false
 	}
 	// The RT3 BUM peer does NOT write bd_peer_reverse_map (writeReverse=false):
 	// that index-less map identifies the remote PE for the End.DT2 RX path
@@ -749,20 +765,19 @@ func (a *Applier) applyEVPNInclusiveMulticast(r *bgp.EVPNRoute, withdraw bool) {
 	// same reason as RT2; the flood slots are shared with the operator's
 	// peers.
 	var noRemoteSrc [bpf.IPv6AddrLen]byte
-	idx, err := a.fdbBd.CreateBdPeerAtFreeIndexOwned(bdID, entry, r.ESI, noRemoteSrc, false, bpf.OwnerBGPEVPN(a.localASN))
+	idx, err := a.fdbBd.CreateBdPeerAtFreeIndexOwned(pk.bdID, entry, r.ESI, noRemoteSrc, false, bpf.OwnerBGPEVPN(a.localASN))
 	if err != nil {
-		a.evpnPeerNotWritten(bdID, r, err)
-		return
+		a.evpnPeerNotWritten(pk.bdID, r, err)
+		return false
 	}
-	a.evpn.mcast[mk] = evpnMcastState{bdID: bdID, index: idx, sid: r.SRv6SID, src: entry.SrcAddr, esi: r.ESI, pe: r.NextHop}
-	a.logger.Info("EVPN inclusive multicast (BUM) peer installed",
-		zap.String("rd", r.RD), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
+	a.evpn.floods[pk] = &evpnPeerState{index: idx, refs: 1, src: entry.SrcAddr, esi: r.ESI}
+	return true
 }
 
-// withdrawEVPNMcast removes the BUM flood bd_peer recorded for mk and
-// reports whether the ledger entry is gone. On a delete failure with the
-// entry still installed the ledger is kept (false) so a retry can still
-// remove it -- the retry is event-driven (a replacing RT3 or withdraw for
+// withdrawEVPNMcast drops mk's reference to its BUM flood bd_peer, removes
+// the bd_peer with the last one, and reports whether the ledger entry is gone.
+// On a delete failure with the entry still installed the ledger is kept
+// (false) so a retry can still remove it -- the retry is event-driven (a replacing RT3 or withdraw for
 // the same NLRI; nothing fires on its own, so a permanently departed PE
 // can leave the flood peer until then), and a replacing caller MUST abort
 // on false: overwriting the kept ledger would leave the old forward peer
@@ -771,14 +786,21 @@ func (a *Applier) applyEVPNInclusiveMulticast(r *bgp.EVPNRoute, withdraw bool) {
 // keeps failing the same way) until the slot is reused, when the retry
 // would delete an unrelated peer.
 func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, st evpnMcastState) bool {
-	if existed, err := a.fdbBd.DeleteBdPeerOwned(st.bdID, st.index, bpf.OwnerBGPEVPN(a.localASN)); err != nil && existed {
+	flood := a.evpn.floods[st.evpnPeerKey]
+	if flood.refs > 1 {
+		flood.refs--
+		delete(a.evpn.mcast, mk)
+		return true
+	}
+	if existed, err := a.fdbBd.DeleteBdPeerOwned(st.bdID, flood.index, bpf.OwnerBGPEVPN(a.localASN)); err != nil && existed {
 		a.logger.Error("delete EVPN BUM bd_peer",
-			zap.Uint16("bd_id", st.bdID), zap.Uint16("index", st.index), zap.Error(err))
+			zap.Uint16("bd_id", st.bdID), zap.Uint16("index", flood.index), zap.Error(err))
 		return false
 	} else if err != nil {
 		a.logger.Error("delete EVPN BUM bd_peer (slot already free)",
-			zap.Uint16("bd_id", st.bdID), zap.Uint16("index", st.index), zap.Error(err))
+			zap.Uint16("bd_id", st.bdID), zap.Uint16("index", flood.index), zap.Error(err))
 	}
+	delete(a.evpn.floods, st.evpnPeerKey)
 	delete(a.evpn.mcast, mk)
 	return true
 }
@@ -955,51 +977,32 @@ func (a *Applier) reconcileEVPNSource() int {
 // flood peers whose entry carries a source other than src, and returns how
 // many could not be rewritten. Caller holds evpnMu.
 func (a *Applier) rewriteEVPNPeers(src [bpf.IPv6AddrLen]byte) int {
-	type unicast struct {
-		key evpnPeerKey
-		st  *evpnPeerState
-	}
-	type flood struct {
-		key evpnMcastKey
-		st  evpnMcastState
-	}
 	byBD := map[uint16][]bpf.BdPeerUpdate{}
-	unicastByBD := map[uint16][]unicast{}
-	floodByBD := map[uint16][]flood{}
+	peersByBD := map[uint16][]*evpnPeerState{}
 	failed := 0
-	for pk, st := range a.evpn.peers {
-		// refs 0 is a slot kept after a failed delete, not a live peer.
-		if st.refs == 0 || st.src == src {
-			continue
+	collect := func(peers map[evpnPeerKey]*evpnPeerState, floodExclude bool) {
+		for pk, st := range peers {
+			// refs 0 is a slot kept after a failed delete, not a live peer.
+			if st.refs == 0 || st.src == src {
+				continue
+			}
+			entry, err := buildL2HeadendEntryFrom(src, pk.sid, pk.bdID, floodExclude)
+			if err != nil {
+				a.logger.Error("build EVPN bd_peer for the new encap source",
+					zap.Uint16("bd_id", pk.bdID), zap.String("sid", pk.sid), zap.Error(err))
+				continue
+			}
+			byBD[pk.bdID] = append(byBD[pk.bdID], bpf.BdPeerUpdate{Index: st.index, Entry: entry, ESI: st.esi})
+			peersByBD[pk.bdID] = append(peersByBD[pk.bdID], st)
 		}
-		entry, err := buildL2HeadendEntryFrom(src, pk.sid, pk.bdID, true)
-		if err != nil {
-			a.logger.Error("build EVPN bd_peer for the new encap source",
-				zap.Uint16("bd_id", pk.bdID), zap.String("sid", pk.sid), zap.Error(err))
-			continue
-		}
-		byBD[pk.bdID] = append(byBD[pk.bdID], bpf.BdPeerUpdate{Index: st.index, Entry: entry, ESI: st.esi})
-		unicastByBD[pk.bdID] = append(unicastByBD[pk.bdID], unicast{pk, st})
 	}
-	for mk, st := range a.evpn.mcast {
-		if st.src == src {
-			continue
-		}
-		entry, err := buildL2HeadendEntryFrom(src, st.sid, st.bdID, false)
-		if err != nil {
-			a.logger.Error("build EVPN BUM bd_peer for the new encap source",
-				zap.Uint16("bd_id", st.bdID), zap.String("sid", st.sid), zap.Error(err))
-			continue
-		}
-		byBD[st.bdID] = append(byBD[st.bdID], bpf.BdPeerUpdate{Index: st.index, Entry: entry, ESI: st.esi})
-		floodByBD[st.bdID] = append(floodByBD[st.bdID], flood{mk, st})
-	}
+	collect(a.evpn.peers, true)
+	collect(a.evpn.floods, false)
 	owner := bpf.OwnerBGPEVPN(a.localASN)
 	for bdID, updates := range byBD {
 		// One call per bridge domain: the BD's BUM flood state is rebuilt
 		// once for all of its peers.
 		errs := a.fdbBd.UpdateBdPeersOwned(bdID, updates, owner)
-		n := len(unicastByBD[bdID])
 		for i, err := range errs {
 			if err != nil {
 				a.logger.Error("rewrite EVPN bd_peer with the new encap source",
@@ -1007,13 +1010,7 @@ func (a *Applier) rewriteEVPNPeers(src [bpf.IPv6AddrLen]byte) int {
 				failed++
 				continue
 			}
-			if i < n {
-				unicastByBD[bdID][i].st.src = src
-				continue
-			}
-			f := floodByBD[bdID][i-n]
-			f.st.src = src
-			a.evpn.mcast[f.key] = f.st
+			peersByBD[bdID][i].src = src
 		}
 	}
 	return failed

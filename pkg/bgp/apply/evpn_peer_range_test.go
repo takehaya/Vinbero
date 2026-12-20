@@ -112,9 +112,9 @@ func TestEVPNRT3ReplayedAfterFloodSlotFreed(t *testing.T) {
 	if err := a.ReplayEVPN(snapshot); err != nil {
 		t.Fatal(err)
 	}
-	st, ok := a.evpn.mcast[evpnMcastKey{rd: ninth.EVPN.RD}]
-	if !ok || !bpf.FloodPeerRange.Contains(st.index) {
-		t.Fatalf("after a freed slot the replay did not install the ninth RT3: %+v %v", st, ok)
+	idx, ok := floodSlot(a, ninth.EVPN.RD)
+	if !ok || !bpf.FloodPeerRange.Contains(idx) {
+		t.Fatalf("after a freed slot the replay did not install the ninth RT3: %d %v", idx, ok)
 	}
 	if len(fh.bdPeers) != bpf.MaxBumNexthops {
 		t.Errorf("flood peers = %d, want %d", len(fh.bdPeers), bpf.MaxBumNexthops)
@@ -153,7 +153,7 @@ func TestEVPNWithdrawReleasesOwnRangeOnly(t *testing.T) {
 	a, fh := evpnApplier(t)
 	a.Apply(peRT3(1))
 	a.Apply(peRT2(1))
-	slot := a.evpn.mcast[evpnMcastKey{rd: "65000:1"}].index
+	slot, _ := floodSlot(a, "65000:1")
 	uni := fh.fdb[fdbKey{100, peRT2(1).EVPN.MAC}].PeerIndex
 	if !bpf.FloodPeerRange.Contains(slot) || !bpf.UnicastPeerRange.Contains(uni) {
 		t.Fatalf("RT3 at %d, RT2 at %d: want a flood slot and a unicast index", slot, uni)

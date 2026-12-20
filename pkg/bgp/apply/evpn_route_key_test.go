@@ -1,7 +1,9 @@
 package apply
 
 import (
+	"errors"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -85,5 +87,69 @@ func TestEVPNMacMoveNotUndoneByPartialWithdraw(t *testing.T) {
 				t.Errorf("MAC forwards to %v, want the new PE %v", got, want)
 			}
 		})
+	}
+}
+
+// rt3From is an RT3 of bd 100 as the PE with originating router IP origin
+// sends it.
+func rt3From(rd, origin, sid string) bgp.RouteEvent {
+	r := rt3(sid)
+	r.RD, r.IPAddr, r.NextHop = rd, origin, origin
+	return bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r}
+}
+
+// floodSIDs lists the End.DT2M SIDs of the flood bd_peers, one per slot.
+func floodSIDs(fh *fakeHeadend) []string {
+	var out []string
+	for _, e := range fh.bdPeers {
+		if e.FloodExclude == 0 {
+			out = append(out, netip.AddrFrom16(e.Segments[0]).String())
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Two PEs use one RD. Their RT3s differ in the originating router only, and
+// each has its own flood peer until it is withdrawn.
+func TestEVPNRT3sOfTwoPEsUnderOneRD(t *testing.T) {
+	a, fh := evpnApplier(t)
+	pe2, pe3 := rt3From("65000:100", "fd00::2", "fd00:2:2:24::"), rt3From("65000:100", "fd00::3", "fd00:3:3:24::")
+	a.Apply(pe2)
+	a.Apply(pe3)
+	if got, want := floodSIDs(fh), []string{"fd00:2:2:24::", "fd00:3:3:24::"}; !slices.Equal(got, want) {
+		t.Fatalf("flood peers = %v, want %v", got, want)
+	}
+	a.Apply(withdrawn(pe3))
+	if got, want := floodSIDs(fh), []string{"fd00:2:2:24::"}; !slices.Equal(got, want) {
+		t.Fatalf("flood peers after PE3's withdrawal = %v, want %v", got, want)
+	}
+	a.Apply(withdrawn(pe2))
+	if len(fh.bdPeers) != 0 {
+		t.Errorf("peers left after both withdrawals: %v", fh.bdPeers)
+	}
+}
+
+// RT3s that name one SID share one flood peer, or that PE would receive each
+// BUM frame once per route. The peer goes with the last of them, and one
+// whose removal failed is removed by the next withdrawal.
+func TestEVPNRT3sWithOneSIDShareTheFloodPeer(t *testing.T) {
+	a, fh := evpnApplier(t)
+	first, second := rt3From("65000:100", "fd00::2", "fd00:2:2:24::"), rt3From("65000:100", "fd00::22", "fd00:2:2:24::")
+	a.Apply(first)
+	a.Apply(second)
+	if got := floodSIDs(fh); len(got) != 1 {
+		t.Fatalf("flood peers = %v, want one for the SID", got)
+	}
+	a.Apply(withdrawn(first))
+	if got := floodSIDs(fh); len(got) != 1 {
+		t.Fatalf("flood peers = %v, want the one the second RT3 still names", got)
+	}
+	fh.bdPeerDelErr = errors.New("busy")
+	a.Apply(withdrawn(second))
+	fh.bdPeerDelErr = nil
+	a.Apply(withdrawn(second))
+	if len(fh.bdPeers) != 0 || len(a.evpn.floods) != 0 {
+		t.Errorf("after the last withdrawal: peers=%v floods=%v, want none", fh.bdPeers, a.evpn.floods)
 	}
 }

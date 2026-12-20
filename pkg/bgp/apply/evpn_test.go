@@ -220,8 +220,8 @@ func TestApplier_EVPNRT2BdFull(t *testing.T) {
 		t.Error("BD-full must not write an FDB entry for the rejected MAC")
 	}
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt3("fd00:2:2:d3::")})
-	if st, ok := a.evpn.mcast[evpnMcastKey{rd: "65000:100"}]; !ok || !bpf.FloodPeerRange.Contains(st.index) {
-		t.Errorf("RT3 with the unicast range full: ledger %+v installed=%v, want a flood slot", st, ok)
+	if idx, ok := floodSlot(a, "65000:100"); !ok || !bpf.FloodPeerRange.Contains(idx) {
+		t.Errorf("RT3 with the unicast range full: index %d installed=%v, want a flood slot", idx, ok)
 	}
 }
 
@@ -319,6 +319,16 @@ func rt3(sid string) *bgp.EVPNRoute {
 		RTs:     []string{"65000:100"},
 		SRv6SID: sid,
 	}
+}
+
+// floodSlot is the index of the flood bd_peer behind the RT3 of rd (Ethernet
+// Tag 0, no originating router IP).
+func floodSlot(a *Applier, rd string) (uint16, bool) {
+	st, ok := a.evpn.mcast[evpnMcastKey{rd: rd}]
+	if !ok {
+		return 0, false
+	}
+	return a.evpn.floods[st.evpnPeerKey].index, true
 }
 
 // An RT3 installs a BUM flood bd_peer (End.DT2M) without touching the FDB.
