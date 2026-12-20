@@ -161,6 +161,13 @@ func TestRealBashTabCompletes(t *testing.T) {
 			{"file name pattern", "touch sid", p + " s?d de\t", p + " s?d delete"},
 			// zsh's own completion system fails with a read-only IFS.
 			{"read-only IFS", "readonly IFS", p + " sid de\t", p + " sid delete"},
+			{"read-only variables named like locals of the script", "readonly i=1 n=1 piece=1 typed=1 gap=1 rest=1 redirection=1 before=1 after=1 cur=1 prev=1 words=1 cword=1",
+				p + " sid de\t", p + " sid delete"},
+			{"redirection to a descriptor variable", "", p + " {fd}</dev/null sid de\t", p + " {fd}</dev/null sid delete"},
+			{"redirections without word breaks", "COMP_WORDBREAKS=${COMP_WORDBREAKS//[<>]}",
+				p + " </dev/null 2>/dev/null sid</dev/null de\t", p + " </dev/null 2>/dev/null sid</dev/null delete"},
+			// bash itself calls no completion function after a "&", also in "2>&1".
+			{"appending redirections and a here-string", "", p + " >>out 2>>err <<<x sid de\t", p + " >>out 2>>err <<<x sid delete"},
 			{"number sign without comments", "shopt -u interactive_comments", p + " sid delete --vrf #x --tri\t", p + " sid delete --vrf #x --trigger-prefix"},
 			// The candidates are "help" and "h".
 			{"cursor between two blanks", "", p + " sid delete  fc00::1/128" + left(12) + "\t", p + " sid delete h fc00::1/128"},

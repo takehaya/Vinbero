@@ -8,50 +8,171 @@
 # $name, ${name} and ${name[@]} take effect as in the shell; a word with
 # anything else, such as $(...), is passed to the program as typed.
 
-# __{{prog}}_split sets words to the words of the line up to the cursor, the last
-# of them being the word under the cursor, and leaves redirections out, also one
-# attached to a word, as in "sid</dev/null", which _init_completion of
-# bash-completion keeps in the word. It joins what bash itself splits at "=",
-# ":", "@" and the other characters of COMP_WORDBREAKS. It fails when the cursor
-# is on a redirection.
+# The variables of the script all have this prefix, so that none of them hides
+# a variable of the user that a word uses, or fails where the user has made one
+# of that name read-only.
+
+# __{{prog}}_split sets __vinbero_completion_words to the words of the line up
+# to the cursor, the last of them being the word under the cursor, and leaves
+# redirections out. bash splits COMP_WORDS also at the characters of
+# COMP_WORDBREAKS, such as "@" in a URL or "<": the pieces are joined where no
+# blank separates them, and the words then split at redirections. It fails when
+# the cursor is on a redirection.
 __{{prog}}_split() {
-    local i piece typed gap n=0 redirection= rest=${COMP_LINE#*"${COMP_WORDS[0]}"}
-    words=("${COMP_WORDS[0]}")
-    for ((i = 1; i <= COMP_CWORD; i++)); do
-        piece=${COMP_WORDS[i]}
-        gap=${rest%%[!$' \t\n']*}
-        rest=${rest#"$gap"}
-        if [[ $i -eq $COMP_CWORD ]]; then
+    local __vinbero_completion_i __vinbero_completion_piece __vinbero_completion_gap __vinbero_completion_typed
+    local __vinbero_completion_rest=${COMP_LINE#*"${COMP_WORDS[0]}"} __vinbero_completion_target= __vinbero_completion_last
+    local -a __vinbero_completion_blank=("${COMP_WORDS[0]}")
+    for ((__vinbero_completion_i = 1; __vinbero_completion_i <= COMP_CWORD; __vinbero_completion_i++)); do
+        __vinbero_completion_piece=${COMP_WORDS[__vinbero_completion_i]}
+        __vinbero_completion_gap=${__vinbero_completion_rest%%[!$' \t\n']*}
+        __vinbero_completion_rest=${__vinbero_completion_rest#"$__vinbero_completion_gap"}
+        if [[ $__vinbero_completion_i -eq $COMP_CWORD ]]; then
             # bash 3.2 gives the next word when the cursor is in front of it.
-            typed=$((COMP_POINT - ${#COMP_LINE} + ${#rest}))
-            if [[ $typed -lt 0 ]]; then typed=0; fi
-            piece=${piece:0:$typed}
+            __vinbero_completion_typed=$((COMP_POINT - ${#COMP_LINE} + ${#__vinbero_completion_rest}))
+            if [[ $__vinbero_completion_typed -lt 0 ]]; then __vinbero_completion_typed=0; fi
+            __vinbero_completion_piece=${__vinbero_completion_piece:0:$__vinbero_completion_typed}
         fi
-        rest=${rest#"$piece"}
-        if [[ $piece == [\<\>]* ]]; then
-            # The number in "2>" belongs to the redirection. The next word takes
-            # the place of a redirection before this one.
-            if [[ -z $redirection && ( -n $gap || $n -eq 0 || ${words[n]} == *[!0-9]* ) ]]; then
-                n=$((n + 1))
-            fi
-            words[n]=
-            redirection=operator
-        elif [[ $redirection == operator ]]; then
-            words[n]=$piece
-            redirection=target
-        elif [[ -z $gap ]]; then
-            # bash splits a word also at the characters of COMP_WORDBREAKS,
-            # such as "@" in a URL.
-            words[n]+=$piece
+        __vinbero_completion_rest=${__vinbero_completion_rest#"$__vinbero_completion_piece"}
+        if [[ -n $__vinbero_completion_gap ]]; then
+            __vinbero_completion_blank+=("$__vinbero_completion_piece")
         else
-            if [[ -z $redirection ]]; then
-                n=$((n + 1))
-            fi
-            words[n]=$piece
-            redirection=
+            __vinbero_completion_blank[${#__vinbero_completion_blank[@]} - 1]+=$__vinbero_completion_piece
         fi
     done
-    [[ -z $redirection ]]
+    __vinbero_completion_words=()
+    for __vinbero_completion_piece in "${__vinbero_completion_blank[@]}"; do
+        __{{prog}}_scan "$__vinbero_completion_piece"
+    done
+    # The word under the cursor is the last, and no redirection.
+    [[ -z $__vinbero_completion_target && $__vinbero_completion_last == word ]]
+}
+
+# __{{prog}}_scan appends the parts of the blank-separated word $1 that are no
+# redirection to __vinbero_completion_words, and sets __vinbero_completion_last
+# to what its end is: word, operator or target. __vinbero_completion_target is
+# set while the target of an operator is still to come. A redirection starts at
+# "<", ">" or "&>" outside quotes, substitutions and braces, and takes a number
+# or, from bash 4.1, a {name} at the start of the word with it.
+__{{prog}}_scan() {
+    local __vinbero_completion_c __vinbero_completion_nest= __vinbero_completion_at=0 __vinbero_completion_j=0
+    local __vinbero_completion_op
+    while [[ $__vinbero_completion_j -lt ${#1} ]]; do
+        __vinbero_completion_c=${1:__vinbero_completion_j:1}
+        __vinbero_completion_op=
+        case $__vinbero_completion_nest in
+        *\") # in double quotes
+            case $__vinbero_completion_c in
+            \") __vinbero_completion_nest=${__vinbero_completion_nest%?} ;;
+            \\) __vinbero_completion_j=$((__vinbero_completion_j + 1)) ;;
+            \$) __{{prog}}_scan_dollar "$1" ;;
+            \`) __vinbero_completion_nest+=\` ;;
+            esac ;;
+        *\`)
+            case $__vinbero_completion_c in
+            \`) __vinbero_completion_nest=${__vinbero_completion_nest%?} ;;
+            \\) __vinbero_completion_j=$((__vinbero_completion_j + 1)) ;;
+            esac ;;
+        *)
+            case $__vinbero_completion_c in
+            \') __vinbero_completion_j=$(__{{prog}}_quote_end "$1" "$__vinbero_completion_j" "'") ;;
+            \"|\`) __vinbero_completion_nest+=$__vinbero_completion_c ;;
+            \\) __vinbero_completion_j=$((__vinbero_completion_j + 1)) ;;
+            \$) __{{prog}}_scan_dollar "$1" ;;
+            \() __vinbero_completion_nest+='(' ;;
+            \)) if [[ $__vinbero_completion_nest == *\( ]]; then __vinbero_completion_nest=${__vinbero_completion_nest%?}; fi ;;
+            \}) if [[ $__vinbero_completion_nest == *\{ ]]; then __vinbero_completion_nest=${__vinbero_completion_nest%?}; fi ;;
+            [\<\>\&]) if [[ -z $__vinbero_completion_nest ]]; then __{{prog}}_scan_operator "$1"; fi ;;
+            esac ;;
+        esac
+        if [[ -z $__vinbero_completion_op ]]; then
+            __vinbero_completion_j=$((__vinbero_completion_j + 1))
+            continue
+        fi
+        __{{prog}}_scan_part "${1:__vinbero_completion_at:__vinbero_completion_j-__vinbero_completion_at}"
+        __vinbero_completion_j=$((__vinbero_completion_j + ${#__vinbero_completion_op}))
+        __vinbero_completion_at=$__vinbero_completion_j
+        __vinbero_completion_target=1
+        __vinbero_completion_last=operator
+    done
+    __vinbero_completion_op=
+    __{{prog}}_scan_part "${1:__vinbero_completion_at}"
+}
+
+# __{{prog}}_scan_operator sets __vinbero_completion_op to the redirection
+# operator at __vinbero_completion_j in the word $1, if there is one there. A
+# "<(" or ">(" is a substitution.
+__{{prog}}_scan_operator() {
+    local __vinbero_completion_o
+    case ${1:__vinbero_completion_j:2} in
+    '<('|'>(')
+        __vinbero_completion_nest+='('
+        __vinbero_completion_j=$((__vinbero_completion_j + 1))
+        return 0 ;;
+    \&\>) ;;
+    \&*) return 0 ;; # a "&" that is no redirection ends the command
+    esac
+    for __vinbero_completion_o in '<<<' '<<-' '&>>' '<<' '<>' '<&' '>>' '>&' '>|' '&>' '<' '>'; do
+        if [[ ${1:__vinbero_completion_j:${#__vinbero_completion_o}} == "$__vinbero_completion_o" ]]; then
+            __vinbero_completion_op=$__vinbero_completion_o
+            return 0
+        fi
+    done
+}
+
+# __{{prog}}_scan_dollar steps over what a "$" at __vinbero_completion_j in the
+# word $1 opens.
+__{{prog}}_scan_dollar() {
+    case ${1:__vinbero_completion_j+1:1} in
+    \() __vinbero_completion_nest+='(' __vinbero_completion_j=$((__vinbero_completion_j + 1)) ;;
+    \{) __vinbero_completion_nest+='{' __vinbero_completion_j=$((__vinbero_completion_j + 1)) ;;
+    \') if [[ $__vinbero_completion_nest != *\" ]]; then
+        __vinbero_completion_j=$(__{{prog}}_quote_end "$1" $((__vinbero_completion_j + 1)) "\\'")
+    fi ;;
+    esac
+}
+
+# __{{prog}}_quote_end prints the index of the quote that closes the one at $2
+# in the word $1, or the length of the word. With $3 "\'" a backslash escapes.
+__{{prog}}_quote_end() {
+    local __vinbero_completion_k
+    for ((__vinbero_completion_k = $2 + 1; __vinbero_completion_k < ${#1}; __vinbero_completion_k++)); do
+        case ${1:__vinbero_completion_k:1} in
+        \') break ;;
+        \\) if [[ $3 == "\\'" ]]; then __vinbero_completion_k=$((__vinbero_completion_k + 1)); fi ;;
+        esac
+    done
+    echo "$__vinbero_completion_k"
+}
+
+# __{{prog}}_scan_part takes the part $1 of a word that ends at the operator
+# __vinbero_completion_op, or at the end of the word where that is empty.
+__{{prog}}_scan_part() {
+    if [[ -n $__vinbero_completion_target ]]; then
+        # A blank may stand between an operator and its target.
+        if [[ -n $1 || ( $__vinbero_completion_at -eq 0 && -z $__vinbero_completion_op ) ]]; then
+            __vinbero_completion_target=
+            __vinbero_completion_last=target
+        fi
+        return 0
+    fi
+    if [[ $__vinbero_completion_at -eq 0 && -n $__vinbero_completion_op && $__vinbero_completion_op != \&* ]] &&
+        __{{prog}}_descriptor "$1"; then
+        return 0
+    fi
+    if [[ -n $1 || ( $__vinbero_completion_at -eq 0 && -z $__vinbero_completion_op ) ]]; then
+        __vinbero_completion_words+=("$1")
+        __vinbero_completion_last=word
+    fi
+}
+
+# __{{prog}}_descriptor reports whether $1, written before a redirection
+# operator, names the descriptor: a number or, from bash 4.1, a {name}.
+__{{prog}}_descriptor() {
+    if [[ -n $1 && $1 != *[!0-9]* ]]; then
+        return 0
+    fi
+    [[ $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1])) -ge 401 && $1 == \{[A-Za-z_]*\} &&
+        ${1:1:${#1}-2} != *[!A-Za-z0-9_]* ]]
 }
 
 # Matches a word whose expansion runs nothing: plain characters, which may form
@@ -72,10 +193,10 @@ __vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\'
 # single quote, and its directory exists as typed. bash then completes in that
 # directory and evaluates nothing.
 __{{prog}}_literal_dir() {
-    local before=${1%%"'"*} after=${1#*"'"}
-    [[ $1 == *"'"*/* && $before != *[\"\\\$\`~]* && $after != *"'"* ]] || return 1
-    before+=$after
-    [[ -d ${before%/*} ]]
+    local __vinbero_completion_before=${1%%"'"*} __vinbero_completion_after=${1#*"'"}
+    [[ $1 == *"'"*/* && $__vinbero_completion_before != *[\"\\\$\`~]* && $__vinbero_completion_after != *"'"* ]] || return 1
+    __vinbero_completion_before+=$__vinbero_completion_after
+    [[ -d ${__vinbero_completion_before%/*} ]]
 }
 
 # __{{prog}}_ifs_readonly reports whether IFS is read-only, so that it can be
@@ -110,10 +231,9 @@ __{{prog}}_expand() {
 # __{{prog}}_candidates prints the candidates for the word $1 under the cursor,
 # with the words before it from $2 on. It runs in a subshell.
 __{{prog}}_candidates() {
-    # The locals of the completion function would hide the user's variables of
-    # the same names from the words. Unset here, they show them again.
+    # The local IFS of the completion function would hide the user's IFS from
+    # the words. Unset here, it shows it again.
     shopt -u localvar_unset 2>/dev/null
-    unset -v cur prev words cword __vinbero_completion_line __vinbero_completion_word
     __{{prog}}_ifs_readonly || unset -v IFS
     __vinbero_completion_cur=$1
     __vinbero_completion_raw=$2
@@ -158,7 +278,8 @@ __{{prog}}_candidates() {
 
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
-        local cur prev words cword __vinbero_completion_line __vinbero_completion_word
+        local __vinbero_completion_cur __vinbero_completion_line __vinbero_completion_word
+        local -a __vinbero_completion_words
         if ! __{{prog}}_ifs_readonly; then
             local IFS=$' \t\n'
         fi
@@ -170,13 +291,14 @@ __{{prog}}_bash_autocomplete() {
             compopt +o bashdefault +o default 2>/dev/null
         fi
         __{{prog}}_split || return
-        cword=$((${#words[@]} - 1))
-        cur=${words[cword]}
-        words=("${words[@]:0:$cword}")
-        cur=${cur#"${cur%%[!$' \t\n']*}"} # it is a blank when the cursor is between two
+        __vinbero_completion_word=$((${#__vinbero_completion_words[@]} - 1))
+        __vinbero_completion_cur=${__vinbero_completion_words[__vinbero_completion_word]}
+        __vinbero_completion_words=("${__vinbero_completion_words[@]:0:__vinbero_completion_word}")
+        # it is a blank when the cursor is between two
+        __vinbero_completion_cur=${__vinbero_completion_cur#"${__vinbero_completion_cur%%[!$' \t\n']*}"}
         # The rest of a line from a word that starts with "#" is a comment.
         if shopt -q interactive_comments; then
-            for __vinbero_completion_word in "${words[@]}" "$cur"; do
+            for __vinbero_completion_word in ${__vinbero_completion_words[@]+"${__vinbero_completion_words[@]}"} "$__vinbero_completion_cur"; do
                 if [[ $__vinbero_completion_word == "#"* ]]; then
                     return 0
                 fi
@@ -186,7 +308,7 @@ __{{prog}}_bash_autocomplete() {
             if [[ -n $__vinbero_completion_line ]]; then
                 COMPREPLY+=("$__vinbero_completion_line")
             fi
-        done <<<"$(__{{prog}}_candidates "$cur" "${words[@]}" 2>/dev/null)"
+        done <<<"$(__{{prog}}_candidates "$__vinbero_completion_cur" ${__vinbero_completion_words[@]+"${__vinbero_completion_words[@]}"} 2>/dev/null)"
         return 0
     fi
 }
