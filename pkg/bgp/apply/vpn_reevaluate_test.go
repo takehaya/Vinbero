@@ -565,4 +565,9 @@ func TestEVPNSourceLocatorWriteFailureConverges(t *testing.T) {
 	l.dp.FailBdPeerWrites(1)
 	l.createLocator("fd00:200::/48")
 	l.eventually("RT2 written after the retry", func() bool { return l.dp.HasFdb(100, "aa:bb:cc:00:00:01") })
+	select {
+	case <-l.rib.done:
+		t.Error("a failed EVPN write replayed the loc-rib")
+	default:
+	}
 }

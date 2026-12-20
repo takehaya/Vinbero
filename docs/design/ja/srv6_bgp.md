@@ -255,7 +255,7 @@ flowchart LR
 2. RT で取り込み先の VRF を決め、その VRF の bridge facet から bd を得る。経路の RT が binding の import RT に一致し、かつ binding の VRF に bridge facet が付いているときだけ取り込みます (facet の無い binding は fail-closed で match しません)。
 3. service SID へ向ける install にする。RT2 なら相手の End.DT2U SID を segment に持つ bd_peer を作り、`fdb_map[bd, MAC]` をその peer へ向けます。以後その MAC 宛ての L2 フレームは XDP headend が SID へ H.Encaps.L2 します。RT3 なら相手の End.DT2M SID への flood 用 bd_peer を作り、BUM をそこへ複製します。
 
-RT2 の台帳の鍵は NLRI の鍵と同じ `{RD, Ethernet Tag, MAC, IP}` です。MAC だけの RT2 と、同じ MAC に host の IP を付けた RT2 は別の経路として数え、片方が withdraw されても、もう片方があれば `fdb_map[bd, MAC]` を残します。`fdb_map[bd, MAC]` を書いた経路とは別の経路が withdraw されたときは、エントリを書き換えません。書いた経路が withdraw されたときは、同じ bd_peer を使う経路、残りの経路の順に選んで書き直します。
+RT2 の台帳の鍵は NLRI の鍵と同じ `{RD, Ethernet Tag, MAC, IP}` です。MAC だけの RT2 と、同じ MAC に host の IP を付けた RT2 は別の経路として数え、片方が withdraw されても、もう片方があれば `fdb_map[bd, MAC]` を残します。`fdb_map[bd, MAC]` は、その MAC の行き先を変える広告が最後に届いた経路のものです。別の経路が withdraw されても、エントリは書き換えません。その経路が withdraw されたときは、残りの経路のうち、広告が最後に届いたもので書き直します。
 
 RT3 の台帳の鍵は `{RD, Ethernet Tag, originating router の IP}` です。複数の PE が同じ RD を使っていても、flood 用 bd_peer は PE ごとに持ちます。同じ bd で同じ End.DT2M SID を指す RT3 が複数あるときは、1 つの flood 用 bd_peer を共有し、最後の RT3 が消えたときに撤去します。PE が originating router の IP を変えて広告し直し、前の経路が残っていても、BUM は 1 部だけ複製します。
 
@@ -289,7 +289,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 - 選ぶ順は、neighbor のアドレスの小さい順、同じ neighbor なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
 - 選んだ経路が withdraw されると、残りの経路へ切り替えます。切り替えでは、新しい bd_peer を用意し、RT2 なら FDB エントリを書き換えてから、古い bd_peer を外します。bd_peer の index が満杯のときなど、新しい bd_peer を用意できない間は、前の経路を広告している neighbor が残っていればそれを使い続けます。残っていなければ、古い bd_peer を外して index を空けてからもう一度試します。FDB エントリ、flood 用 bd_peer、aliasing の member を撤去するのは、最後の経路が withdraw されたときだけです。gobgp は残った経路を送り直さないので、applier が覚えておきます。
 - 使えない内容 (RT がどの binding にも一致しない、SID が使えないなど) の経路は覚えません。その neighbor から受けた前の経路も捨てます。import 面が広がったときは、loc-rib の snapshot からすべての経路を受け直します。
-- 同じ MAC の RT2 が複数の NLRI にあるときは、行き先を変える広告が最後に届いた NLRI の経路を使います。書き込みに失敗して後からやり直した経路も、広告が届いた順で扱います。選び直しただけのときや、同じ内容の経路が別の neighbor から届いただけのときは、別の NLRI の経路が書いた `fdb_map[bd, MAC]` を書き換えません。host が別の PE へ移った後に、移動元の PE の経路が neighbor の間で切り替わっても、MAC は移動先を指したままです。
+- 同じ MAC の RT2 が複数の NLRI にあるときの順番は、広告が届いた順で決まり、書き込めた順や、失敗してやり直した順では変わりません。MAC Mobility の sequence number は見ません。選び直しただけのときや、同じ内容の経路が別の neighbor から届いただけのときは、別の NLRI の経路が書いた `fdb_map[bd, MAC]` を書き換えません。host が別の PE へ移った後に、移動元の PE の経路が neighbor の間で切り替わっても、MAC は移動先を指したままです。
 - per-ES A-D の mass withdraw は、その PE と segment を指す per-ES の経路が、RD と neighbor を問わず 1 本も無くなったときに働きます。PE が戻るまで、その PE と segment を指す RT2 の経路は、選ばれていなかったものも含めて使いません。詳細は [ecmp.md](./ecmp.md) の mass withdraw の節を参照してください。
 
 ### multi-homing (RT4 / DF election / split-horizon)

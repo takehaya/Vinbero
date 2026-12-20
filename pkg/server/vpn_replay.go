@@ -44,10 +44,9 @@ const (
 // The binding is already committed when a replay is requested, and the routes
 // it rescues are never re-delivered, so the RPC cannot usefully report a
 // failure. What a failure needs decides the retry (see
-// apply.Applier.ReplayAndReconcile): a failed write of tracked state is
-// retried with the tracked pass alone, a route a replay could not write and
-// does not track by another replay of its family, and a replay that could
-// not read the rib by the whole replay. Retries back off and are bounded: a
+// apply.Applier.ReplayAndReconcile): a failed write is retried with the
+// tracked pass alone, and a replay that could not read the rib by the whole
+// replay. Retries back off and are bounded: a
 // series that still fails after vpnReplayMaxRetries retries is logged once
 // and dropped, except that the tracked pass is tried again when the cool-down
 // (vpnReplayFailureCooldown) ends. A new request runs at once, ends any

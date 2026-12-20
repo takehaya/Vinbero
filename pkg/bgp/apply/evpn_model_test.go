@@ -49,16 +49,24 @@ func (m evpnModel) preferred(k evpnRouteKey, ok func(*bgp.EVPNRoute) bool) *bgp.
 
 func anyRoute(*bgp.EVPNRoute) bool { return true }
 
-// members are the aliasing SIDs of segment esi: those of every per-EVI path
-// whose PE is attached.
-func (m evpnModel) members(esi [bpf.ESILen]byte) []string {
+// modelBD is the bridge domain that imports r.
+func modelBD(r *bgp.EVPNRoute) uint16 {
+	if r.RTs[0] == "65000:200" {
+		return 200
+	}
+	return 100
+}
+
+// members are the aliasing SIDs of segment esi in bridge domain bd: those of
+// every per-EVI path whose PE is attached.
+func (m evpnModel) members(bd uint16, esi [bpf.ESILen]byte) []string {
 	var out []string
 	for k, paths := range m {
 		if k.typ != bgp.EVPNRouteTypeEthernetAD || k.perES() || k.esi != esi {
 			continue
 		}
 		for _, r := range paths {
-			if _, ok := m.attached(esMemberKey{esi: esi, pe: r.NextHop}); ok {
+			if _, ok := m.attached(esMemberKey{esi: esi, pe: r.NextHop}); ok && modelBD(r) == bd {
 				out = append(out, netip.MustParseAddr(r.SRv6SID).String())
 			}
 		}
@@ -68,59 +76,68 @@ func (m evpnModel) members(esi [bpf.ESILen]byte) []string {
 }
 
 // macTargets says where each MAC goes: its ESI, and the SID or "group".
-func macTargets(fh *fakeHeadend) map[string]string {
-	out := map[string]string{}
+func macTargets(fh *fakeHeadend) map[fdbKey]string {
+	out := map[fdbKey]string{}
 	for k, e := range fh.fdb {
 		to := "nowhere"
-		if peer := fh.bdPeers[bdPeerKey{100, e.PeerIndex}]; peer != nil && peer.GroupId != 0 {
+		if peer := fh.bdPeers[bdPeerKey{k.bdID, e.PeerIndex}]; peer != nil && peer.GroupId != 0 {
 			to = "group"
 		} else if peer != nil {
 			to = netip.AddrFrom16(peer.Segments[0]).String()
 		}
-		out[k.mac] = fmt.Sprintf("%x %s", e.Esi, to)
+		out[k] = fmt.Sprintf("%x %s", e.Esi, to)
 	}
 	return out
 }
 
 // check compares the data plane with the model. departed holds the {ESI, PE}
 // whose per-ES routes were all withdrawn.
-func (m evpnModel) check(t *testing.T, a *Applier, fh *fakeHeadend, departed map[esMemberKey]bool) {
+func (m evpnModel) check(t *testing.T, fh *fakeHeadend, departed map[esMemberKey]bool) {
 	t.Helper()
-	var floods []string
-	macs := map[string][]*bgp.EVPNRoute{}
+	floods, macs := map[string]bool{}, map[fdbKey][]*bgp.EVPNRoute{}
 	for k := range m {
 		switch k.typ {
 		case bgp.EVPNRouteTypeInclusiveMulticast:
-			floods = append(floods, netip.MustParseAddr(m.preferred(k, anyRoute).SRv6SID).String())
+			r := m.preferred(k, anyRoute)
+			floods[fmt.Sprint(modelBD(r), " ", netip.MustParseAddr(r.SRv6SID))] = true
 		case bgp.EVPNRouteTypeMACIP:
 			r := m.preferred(k, func(r *bgp.EVPNRoute) bool { return !departed[esMemberKey{esi: r.ESI, pe: r.NextHop}] })
 			if r == nil {
-				r = m.preferred(k, func(r *bgp.EVPNRoute) bool { return len(m.members(r.ESI)) > 0 })
+				r = m.preferred(k, func(r *bgp.EVPNRoute) bool { return len(m.members(modelBD(r), r.ESI)) > 0 })
 			}
 			if r != nil {
-				macs[k.mac] = append(macs[k.mac], r)
+				mac := fdbKey{modelBD(r), k.mac}
+				macs[mac] = append(macs[mac], r)
 			}
 		}
 	}
-	slices.Sort(floods)
-	if got, want := floodSIDs(fh), slices.Compact(floods); !slices.Equal(got, want) {
-		t.Fatalf("flood peers = %v, want %v", got, want)
+	got := map[string]bool{}
+	for k, e := range fh.bdPeers {
+		if sid := fmt.Sprint(k.bdID, " ", netip.AddrFrom16(e.Segments[0])); e.FloodExclude == 0 {
+			if got[sid] {
+				t.Fatalf("two flood peers for %s", sid)
+			}
+			got[sid] = true
+		}
+	}
+	if !maps.Equal(got, floods) {
+		t.Fatalf("flood peers = %v, want %v", got, floods)
 	}
 	if len(fh.fdb) != len(macs) {
-		t.Fatalf("FDB has %d MACs, want %d: %v", len(fh.fdb), len(macs), fh.fdb)
+		t.Fatalf("FDB has %d MACs, want %d: %v", len(fh.fdb), len(macs), macTargets(fh))
 	}
 	for mac, routes := range macs {
-		e := fh.fdb[fdbKey{100, mac}]
+		e := fh.fdb[mac]
 		if e == nil {
-			t.Fatalf("MAC %s is not installed", mac)
+			t.Fatalf("MAC %v is not installed", mac)
 		}
-		peer := fh.bdPeers[bdPeerKey{100, e.PeerIndex}]
+		peer := fh.bdPeers[bdPeerKey{mac.bdID, e.PeerIndex}]
 		if peer == nil {
-			t.Fatalf("MAC %s points at index %d, which holds no peer", mac, e.PeerIndex)
+			t.Fatalf("MAC %v points at index %d, which holds no peer", mac, e.PeerIndex)
 		}
-		members := m.members(e.Esi)
+		members := m.members(mac.bdID, e.Esi)
 		if (len(members) > 0) != (peer.GroupId != 0) {
-			t.Fatalf("MAC %s on a group = %v, but its segment has members %v", mac, peer.GroupId != 0, members)
+			t.Fatalf("MAC %v on a group = %v, but its segment has members %v", mac, peer.GroupId != 0, members)
 		}
 		if len(members) > 0 {
 			var got []string
@@ -135,22 +152,26 @@ func (m evpnModel) check(t *testing.T, a *Applier, fh *fakeHeadend, departed map
 		if !slices.ContainsFunc(routes, func(r *bgp.EVPNRoute) bool {
 			return r.ESI == e.Esi && (peer.GroupId != 0 || netip.MustParseAddr(r.SRv6SID).As16() == peer.Segments[0])
 		}) {
-			t.Fatalf("MAC %s forwards to %v on ESI %x, which none of its routes asks for", mac, netip.AddrFrom16(peer.Segments[0]), e.Esi)
+			t.Fatalf("MAC %v forwards to %v on ESI %x, which none of its routes asks for", mac, netip.AddrFrom16(peer.Segments[0]), e.Esi)
 		}
 	}
 }
 
 // randomEVPNRoute picks from a small world, so routes meet often: three PEs,
-// two segments (none if singleHomed), two RDs and two MACs in one bridge domain.
-func randomEVPNRoute(rng *rand.Rand, singleHomed bool) *bgp.EVPNRoute {
+// two segments, two RDs, two MACs, and two bridge domains.
+func randomEVPNRoute(rng *rand.Rand) *bgp.EVPNRoute {
+	r := randomEVPNRouteInBD100(rng)
+	if rng.IntN(4) == 0 {
+		r.RTs = []string{"65000:200"}
+	}
+	return r
+}
+
+func randomEVPNRouteInBD100(rng *rand.Rand) *bgp.EVPNRoute {
 	n := 2 + rng.IntN(3)
 	pe, rd := fmt.Sprintf("fd00::%d", n), fmt.Sprintf("65000:%d", 1+rng.IntN(2))
 	esi := [bpf.ESILen]byte{0, byte(1 + rng.IntN(2))}
-	kind := rng.IntN(5)
-	if singleHomed {
-		kind = 2 + rng.IntN(3)
-	}
-	switch kind {
+	switch rng.IntN(5) {
 	case 0:
 		r := perESAD(pe, esi, rng.IntN(6) == 0).EVPN
 		r.RD = rd
@@ -160,7 +181,7 @@ func randomEVPNRoute(rng *rand.Rand, singleHomed bool) *bgp.EVPNRoute {
 	case 2:
 		return rt3From(rd, fmt.Sprintf("fd00::%d", 2+rng.IntN(3)), fmt.Sprintf("fd00:%d:%d:24::", n, n)).EVPN
 	default:
-		if singleHomed || rng.IntN(4) == 0 {
+		if rng.IntN(4) == 0 {
 			esi = [bpf.ESILen]byte{}
 		}
 		r := rt2From(rd, fmt.Sprintf("aa:bb:cc:00:00:%02d", 1+rng.IntN(2)), fmt.Sprintf("fd00:%d:%d:d%d::", n, n, rng.IntN(2)), pe, esi)
@@ -174,28 +195,25 @@ func randomEVPNRoute(rng *rand.Rand, singleHomed bool) *bgp.EVPNRoute {
 // all withdrawn, also when map writes fail and the tracked pass makes up for it.
 //
 // Where several routes back a MAC, the order of the events decides between
-// them. With twin a second applier gets the same events without failures, and
-// the MACs must go to the same places: they may not depend on the order a map
-// is walked in, nor may a failed write undo a move. Failures on segments are
-// left out of that: a segment event takes the MACs of many routes at once, and
-// a write that fails then decides which of the remaining routes is next.
+// them, so a second applier gets the same events without failures and the MACs
+// must go to the same places: they may not depend on the order a map is walked
+// in, nor on which writes failed.
 func TestEVPNRandomRoutesMatchTheDataPlane(t *testing.T) {
 	sources := []bgp.PathSource{evpnPeerA, evpnPeerB, {Peer: evpnPeerA.Peer, PathID: 7}}
 	for _, mode := range []struct {
-		name                        string
-		failures, singleHomed, twin bool
-		settle                      int // settle after one event in this many
+		name     string
+		failures bool
+		settle   int // settle after one event in this many
 	}{
-		{name: "no failures", twin: true, settle: 1},
-		{name: "single-homed, failures", failures: true, singleHomed: true, twin: true, settle: 1},
+		{name: "no failures", settle: 1},
 		{name: "failures", failures: true, settle: 1},
 		{name: "failures pile up", failures: true, settle: 4},
 	} {
 		for seed := range uint64(40) {
 			t.Run(fmt.Sprintf("%s/%d", mode.name, seed), func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(seed, 1))
-				a, fh := evpnApplier(t)
-				twin, twinFH := evpnApplier(t)
+				a, fh, _ := evpnTwoBDApplier(t, testLocatorManager(t))
+				twin, twinFH, _ := evpnTwoBDApplier(t, testLocatorManager(t))
 				m, departed := evpnModel{}, map[esMemberKey]bool{}
 				heal := func() {
 					fh.fdbErr, fh.fdbDelErr, fh.bdPeerDelErr = nil, nil, nil
@@ -252,8 +270,8 @@ func TestEVPNRandomRoutesMatchTheDataPlane(t *testing.T) {
 					}
 					heal()
 					reconcileTracked(t, a)
-					m.check(t, a, fh, departed)
-					if got, want := macTargets(fh), macTargets(twinFH); mode.twin && !maps.Equal(got, want) {
+					m.check(t, fh, departed)
+					if got, want := macTargets(fh), macTargets(twinFH); !maps.Equal(got, want) {
 						t.Fatalf("MACs go to %v, and to %v on the second applier", got, want)
 					}
 				}
@@ -275,7 +293,7 @@ func TestEVPNRandomRoutesMatchTheDataPlane(t *testing.T) {
 						step(evpnWithdrawFrom(ev.Source, ev.EVPN))
 						continue
 					}
-					step(evpnFrom(sources[rng.IntN(len(sources))], randomEVPNRoute(rng, mode.singleHomed)))
+					step(evpnFrom(sources[rng.IntN(len(sources))], randomEVPNRoute(rng)))
 				}
 				for _, ev := range live() {
 					step(evpnWithdrawFrom(ev.Source, ev.EVPN))
@@ -290,7 +308,7 @@ func TestEVPNRandomRoutesMatchTheDataPlane(t *testing.T) {
 					"paths": len(e.paths), "peers": len(e.peers), "fdb": len(e.fdb), "mcast": len(e.mcast), "floods": len(e.floods),
 					"macsByES": len(e.macsByES), "rt2ByES": len(e.rt2ByES), "esAD": len(e.esAD), "eviAD": len(e.eviAD), "esDests": len(e.esDests),
 					"macContribs": len(e.macContribs), "fdbFrom": len(e.fdbFrom), "esPending": len(e.esPending),
-					"routePending": len(e.routePending), "owed": len(e.owed), "perESRoutes": e.perESRoutes, "perEVIRoutes": e.perEVIRoutes,
+					"routePending": len(e.routePending), "places": len(e.places), "fdbUnknown": len(e.fdbUnknown), "perESRoutes": e.perESRoutes, "perEVIRoutes": e.perEVIRoutes,
 				} {
 					if n != 0 {
 						t.Errorf("%s holds %d entries after every route was withdrawn", name, n)

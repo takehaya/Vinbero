@@ -109,6 +109,7 @@ type eviADState struct {
 	bdID uint16
 	pe   string
 	sid  string
+	rts  []string
 }
 
 // macDPKey is the data-plane identity of an FDB entry: {bd, MAC}. Several
@@ -412,7 +413,7 @@ func (a *Applier) syncEVPNPerEVI(ak evpnEviADKey, r *bgp.EVPNRoute, bdID uint16)
 	if old, known := a.evpn.eviAD[ak]; known && old.bdID != bdID {
 		a.withdrawEVPNPerEVIAD(ak)
 	}
-	a.evpn.eviAD[ak] = eviADState{bdID: bdID, pe: r.NextHop, sid: r.SRv6SID}
+	a.evpn.eviAD[ak] = eviADState{bdID: bdID, pe: r.NextHop, sid: r.SRv6SID, rts: r.RTs}
 	a.reconcileESKey(esDestKey{bdID: bdID, esi: r.ESI})
 }
 
@@ -438,12 +439,22 @@ func (a *Applier) collectESMembers(dk esDestKey) []esMember {
 	// A PE can hold several per-EVI ADs for one {bd, ESI} (one per RD and
 	// source); the lowest SID represents it, deterministically.
 	perPE := make(map[string]string)
+	aliasable := make(map[string]bool)
 	for ak, st := range a.evpn.eviAD {
 		if ak.esi != dk.esi || st.bdID != dk.bdID {
 			continue
 		}
-		if !a.evpn.aliasable(esMemberKey{esi: ak.esi, pe: st.pe}) {
+		// Once per PE: it can have many routes of both kinds.
+		ok, seen := aliasable[st.pe]
+		if !seen {
+			ok = a.evpn.aliasable(esMemberKey{esi: ak.esi, pe: st.pe})
+			aliasable[st.pe] = ok
+		}
+		if !ok {
 			continue
+		}
+		if bdID, imported := a.matchEVPNBD(st.rts); !imported || bdID != dk.bdID {
+			continue // its import was taken back since
 		}
 		if cur, ok := perPE[st.pe]; !ok || st.sid < cur {
 			perPE[st.pe] = st.sid
@@ -807,8 +818,7 @@ func (a *Applier) pointSegmentMacs(dk esDestKey) bool {
 	ok := true
 	for _, fk := range a.segmentMacs(dk) {
 		st := a.evpn.fdb[fk]
-		claim := a.evpn.fdbFrom[st.dpKey()]
-		if claim.from != fk || a.departing(st) {
+		if a.evpn.fdbFrom[st.dpKey()] != fk || a.departing(st) {
 			continue // not from here, or still to be removed: not towards a PE that left
 		}
 		idx, resolvable := a.fdbTargetIndex(st)
@@ -820,7 +830,7 @@ func (a *Applier) pointSegmentMacs(dk esDestKey) bool {
 			ok = false
 			continue
 		}
-		if err := a.writeEVPNFdb(fk, st, idx, claim.seq); err != nil {
+		if err := a.writeEVPNFdb(fk, st, idx); err != nil {
 			a.logger.Error("repoint EVPN MAC of a segment",
 				zap.String("mac", st.mac.String()), zap.Error(err))
 			ok = false
@@ -884,45 +894,18 @@ func (a *Applier) freeESPeerIndex(bdID uint16) uint16 {
 	return bpf.EsPeerIndexBase + bpf.MaxEsPeersPerBd
 }
 
-// pickContrib selects a contribution of the shared {bd, MAC} data-plane
-// key, deterministically (lowest {rd, etag, ip}) so every caller converges on
-// the same one regardless of map iteration order. Contributions that
-// no path asks for any more, and those for which skip returns true, are not
-// considered.
-func (a *Applier) pickContrib(mk macDPKey, skip func(evpnFdbKey, evpnFdbState) bool) (evpnFdbKey, evpnFdbState, bool) {
-	var (
-		best   evpnFdbKey
-		bestSt evpnFdbState
-		found  bool
-	)
+// survivingContrib picks the contribution that takes over the shared {bd, MAC}
+// FDB entry mk when contribution gone withdraws: of those a path still asks
+// for, the one with the latest place.
+func (a *Applier) survivingContrib(mk macDPKey, gone evpnFdbKey) (evpnFdbKey, evpnFdbState, bool) {
+	var best evpnFdbKey
+	found := false
 	for fk := range a.evpn.macContribs[mk] {
-		st, ok := a.evpn.fdb[fk]
-		if !ok || !a.backed(fk) || skip(fk, st) {
-			continue
-		}
-		if !found || cmp.Or(cmp.Compare(fk.rd, best.rd), cmp.Compare(fk.etag, best.etag), cmp.Compare(fk.ip, best.ip)) < 0 {
-			best, bestSt, found = fk, st, true
+		if fk != gone && (!found || a.evpn.later(fk, best, mk.bdID)) && a.backed(fk) {
+			best, found = fk, true
 		}
 	}
-	return best, bestSt, found
-}
-
-// survivingContrib picks the contribution that re-installs a shared {bd,
-// MAC} FDB entry after contribution fk withdraws. One behind the same bd_peer
-// comes first: a PE that withdraws the MAC with one host address and still
-// advertises it otherwise keeps it.
-func (a *Applier) survivingContrib(mk macDPKey, fk evpnFdbKey, st evpnFdbState) (evpnFdbKey, evpnFdbState, bool) {
-	if sfk, sst, ok := a.pickContrib(mk, func(k evpnFdbKey, s evpnFdbState) bool { return k == fk || s.peer != st.peer }); ok {
-		return sfk, sst, true
-	}
-	return a.pickContrib(mk, func(k evpnFdbKey, _ evpnFdbState) bool { return k == fk })
-}
-
-// fdbFromOther reports whether the FDB entry of mk was last written from a
-// contribution other than fk that still backs it.
-func (a *Applier) fdbFromOther(mk macDPKey, fk evpnFdbKey) bool {
-	claim, written := a.evpn.fdbFrom[mk]
-	return written && claim.from != fk && a.backed(claim.from)
+	return best, a.evpn.fdb[best], found
 }
 
 // fdbTargetIndex resolves where a contribution's FDB entry should point: the

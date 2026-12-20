@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -115,22 +116,12 @@ type evpnFdbState struct {
 	pe  string
 }
 
-// fdbClaim is the contribution an FDB entry is from, and the place of the
-// advertisement that moved the MAC there among all that did: a later one takes
-// the MAC, an earlier one that is written late does not. seq is 0 for a
-// contribution that inherited the entry from one that went, and inheritedSeq
-// for an heir that could not be rewritten at once and comes back to it.
-type fdbClaim struct {
-	from evpnFdbKey
-	seq  uint64
-}
-
-// inheritedSeq is after 0 and before the place of any advertisement.
-const inheritedSeq = 1
-
-// owedClaim is the place of an RT2 that is still to be installed, in the
-// bridge domain it was for.
-type owedClaim struct {
+// macPlace is the place, among all advertisements, of the last one that changed
+// where an RT2 sends its MAC, and the bridge domain that was in. Where several
+// RT2s back one MAC the latest is the last word on where the host is. It stays
+// while the RT2 has a path, so a route that is installed late, or comes back,
+// takes the MAC from older ones only.
+type macPlace struct {
 	seq  uint64
 	bdID uint16
 }
@@ -208,15 +199,16 @@ type evpnTable struct {
 	eviAD        map[evpnEviADKey]eviADState
 	esDests      map[esDestKey]*esDest
 	macContribs  map[macDPKey]map[evpnFdbKey]struct{}
-	// fdbFrom names the contribution each FDB entry was last written from, so
-	// the withdrawal of another one leaves the entry alone. A MAC that is not
-	// in it has no entry.
-	fdbFrom map[macDPKey]fdbClaim
-	// claims counts the advertisements that moved a MAC, for fdbClaim.seq.
-	claims uint64
-	// owed holds the claim of each RT2 that could not be installed yet, for
-	// when it is.
-	owed map[evpnRouteKey]owedClaim
+	// fdbFrom names the contribution each FDB entry is from: of those a path
+	// still asks for, the one with the latest place. A MAC that is not in it has
+	// no entry, unless fdbUnknown has it: the delete of its entry failed, and
+	// may have got as far as the entry itself.
+	fdbFrom    map[macDPKey]evpnFdbKey
+	fdbUnknown map[macDPKey]struct{}
+	// places holds the place of each RT2 with a path, and lastPlace the last
+	// one given.
+	places    map[evpnRouteKey]macPlace
+	lastPlace uint64
 	// rt2ByES indexes the RT2s that have a path over each {ESI, PE}, whether
 	// it is the installed one or not (macsByES has the installed ones).
 	rt2ByES map[esMemberKey]map[evpnRouteKey]struct{}
@@ -262,9 +254,9 @@ func newEVPNTable() *evpnTable {
 		eviAD:       make(map[evpnEviADKey]eviADState),
 		esDests:     make(map[esDestKey]*esDest),
 		macContribs: make(map[macDPKey]map[evpnFdbKey]struct{}),
-		fdbFrom:     make(map[macDPKey]fdbClaim),
-		claims:      inheritedSeq,
-		owed:        make(map[evpnRouteKey]owedClaim),
+		fdbFrom:     make(map[macDPKey]evpnFdbKey),
+		fdbUnknown:  make(map[macDPKey]struct{}),
+		places:      make(map[evpnRouteKey]macPlace),
 		esWithdrawn: make(map[esMemberKey]struct{}),
 		esPending:   make(map[esDestKey]struct{}),
 
@@ -371,9 +363,7 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 }
 
 // installEVPNMacIP installs RT2 r, the preferred path of fk, in bridge domain
-// bdID. The MAC moves to r if its FDB entry is from fk already, from no route
-// that still asks for it, or from an advertisement before r's (fdbClaim).
-// Otherwise r only stands behind the entry.
+// bdID. Its MAC moves to r if no other RT2 with a later place has it.
 //
 // What fk had installed is replaced, not removed first: the new bd_peer is
 // taken, the FDB entry rewritten, and only then the old peer released, so the
@@ -389,48 +379,41 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16)
 	st := evpnFdbState{bdID: bdID, mac: mac, peer: pk, esi: r.ESI, pe: r.NextHop}
 	mk := st.dpKey()
 	prev, replaces := a.evpn.fdb[fk]
-	// An unchanged route returns early, so a second install does not take
-	// another reference. The ESI and the PE are part of the comparison: an RT2
-	// re-advertised with a different ESI is how a host joins or leaves a
-	// multi-homed segment (the ESI is not in the route key), and skipping it
-	// would leave the MAC in the wrong segment index.
+	// An unchanged route takes no second reference. The ESI and the PE are part
+	// of the comparison: an RT2 re-advertised with a different ESI is how a host
+	// joins or leaves a multi-homed segment (the ESI is not in the route key),
+	// and skipping it would leave the MAC in the wrong segment index.
 	if replaces && prev.peer == pk && prev.esi == st.esi && prev.pe == st.pe {
-		if _, written := a.evpn.fdbFrom[mk]; written || a.installEVPNFdb(fk, st, 0) {
-			return esDone
-		}
-		return esFailed
+		return a.claimMac(fk, st)
 	}
-	claim, owed := a.evpn.fdbFrom[mk], a.evpn.owed[fk.route()]
-	if owed.bdID != bdID {
-		owed = owedClaim{bdID: bdID}
-	}
-	if claim.from == fk {
-		// It keeps its place even if the entry goes to another route before r
-		// can be installed.
-		owed.seq = max(owed.seq, claim.seq, inheritedSeq)
-	}
-	a.evpn.owed[fk.route()] = owed
-	takes := owed.seq > claim.seq || !a.fdbFromOther(mk, fk)
 
 	out := a.acquireEVPNPeer(pk, r)
-	if replaces && (prev.dpKey() != mk || out != esDone && !a.asksFor(fk, prev)) {
-		// It is another MAC entry (the bridge domain changed), or nothing asks
-		// for it any more.
+	if replaces && out != esDone && !a.asksFor(fk, prev) {
+		// Nothing asks for the old state any more, so it goes first, and may
+		// free the index the new peer waits for.
 		if !a.withdrawEVPNMac(fk, prev) {
-			if out == esDone {
-				a.releaseEVPNPeer(a.evpn.peers, pk)
-			}
 			return esFailed
 		}
 		replaces = false
 		if out == esWaiting {
-			out = a.acquireEVPNPeer(pk, r) // the index it waited for may be free now
+			out = a.acquireEVPNPeer(pk, r)
 		}
 	}
 	if out != esDone {
+		if replaces && a.claimMac(fk, prev) == esFailed {
+			return esFailed
+		}
 		return out
 	}
-	if takes && !a.installEVPNFdb(fk, st, owed.seq) {
+	if replaces && prev.dpKey() != mk {
+		// Another bridge domain, so another MAC entry.
+		if !a.withdrawEVPNMac(fk, prev) {
+			a.releaseEVPNPeer(a.evpn.peers, pk)
+			return esFailed
+		}
+		replaces = false
+	}
+	if from, written := a.evpn.fdbFrom[mk]; (written && from == fk || a.takesMac(fk, mk)) && !a.installEVPNFdb(fk, st) {
 		a.releaseEVPNPeer(a.evpn.peers, pk)
 		return esFailed
 	}
@@ -445,7 +428,51 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16)
 	a.evpn.macContribs[mk][fk] = struct{}{}
 	a.logger.Info("EVPN MAC installed",
 		zap.String("mac", r.MAC), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
+	return a.claimMac(fk, st)
+}
+
+// claimMac settles who has the FDB entry of the installed contribution fk: fk
+// takes it if it should have it, and gives it up if it was last announced for
+// another bridge domain and only fell back to this one.
+func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState) esOutcome {
+	mk := st.dpKey()
+	to, toSt, ok := fk, st, a.takesMac(fk, mk)
+	if a.evpn.fdbFrom[mk] == fk && a.evpn.places[fk.route()].bdID != mk.bdID {
+		to, toSt, ok = a.survivingContrib(mk, fk)
+		ok = ok && a.evpn.later(to, fk, mk.bdID)
+	}
+	if ok && !a.installEVPNFdb(to, toSt) {
+		return esFailed
+	}
 	return esDone
+}
+
+// takesMac reports whether the FDB entry of mk is not from fk and should be,
+// because no other installed RT2 that a path still asks for has a later place.
+// An entry from one that no path asks for is on its way to the latest of them
+// (handOffMac), not to whoever comes first.
+func (a *Applier) takesMac(fk evpnFdbKey, mk macDPKey) bool {
+	holder, held := a.evpn.fdbFrom[mk]
+	if held && holder == fk {
+		return false
+	}
+	if !held || !a.backed(holder) {
+		holder, _, held = a.survivingContrib(mk, fk)
+	}
+	return !held || a.evpn.later(fk, holder, mk.bdID)
+}
+
+// later reports whether x has a later place than y for a MAC of bridge domain
+// bdID. A route whose place is from another bridge domain (its path changed)
+// comes before all others, and the key decides between two of those.
+func (t *evpnTable) later(x, y evpnFdbKey, bdID uint16) bool {
+	seq := func(k evpnFdbKey) uint64 {
+		if p := t.places[k.route()]; p.bdID == bdID {
+			return p.seq
+		}
+		return 0
+	}
+	return cmp.Or(cmp.Compare(seq(x), seq(y)), cmp.Compare(y.rd, x.rd), cmp.Compare(y.etag, x.etag), cmp.Compare(y.ip, x.ip)) > 0
 }
 
 // asksFor reports whether a path of fk still asks for st, the preferred one or
@@ -466,13 +493,13 @@ func (a *Applier) asksFor(fk evpnFdbKey, st evpnFdbState) bool {
 // forwards for it; otherwise at the advertising PE's own peer. The per-PE peer
 // is there either way: the RX path needs its reverse-map entry, and it is the
 // fallback target when aliasing dissolves.
-func (a *Applier) installEVPNFdb(fk evpnFdbKey, st evpnFdbState, seq uint64) bool {
+func (a *Applier) installEVPNFdb(fk evpnFdbKey, st evpnFdbState) bool {
 	idx, ok := a.fdbTargetIndex(st)
 	if !ok {
 		a.logger.Error("EVPN MAC has no peer to point at", zap.String("mac", st.mac.String()))
 		return false
 	}
-	if err := a.writeEVPNFdb(fk, st, idx, seq); err != nil {
+	if err := a.writeEVPNFdb(fk, st, idx); err != nil {
 		a.logger.Error("install EVPN FDB", zap.String("mac", st.mac.String()), zap.Error(err))
 		return false
 	}
@@ -610,12 +637,13 @@ func (a *Applier) unindexMACByES(fk evpnFdbKey, st evpnFdbState) {
 
 // writeEVPNFdb writes the FDB entry of contribution fk, pointing at bd_peer
 // idx, and records that the entry is from it. Caller holds evpnMu.
-func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16, seq uint64) error {
+func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16) error {
 	fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: idx, BdId: st.bdID, Esi: st.esi}
 	if err := a.fdbBd.CreateFdbOwned(st.bdID, st.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
 		return err
 	}
-	a.evpn.fdbFrom[st.dpKey()] = fdbClaim{from: fk, seq: seq}
+	a.evpn.fdbFrom[st.dpKey()] = fk
+	delete(a.evpn.fdbUnknown, st.dpKey())
 	return nil
 }
 
@@ -627,44 +655,40 @@ func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16, seq u
 // attached PE advertises the MAC under its own RD, and one PE may advertise
 // it alone and with each host address, so several fdb-ledger entries stand
 // behind one FDB entry. The entry is deleted only with the last contribution.
-// While others survive it stays as it is if it was written from one of them,
-// and is re-installed from one of them otherwise, so a single withdrawal can
-// not tear down a MAC the remaining routes still back. It reports whether the
+// While others survive it stays as it is if it is from one of them, and goes to
+// the one with the latest place otherwise, so a single withdrawal can not tear
+// down a MAC the remaining routes still back. It reports whether the
 // contribution is gone. Caller holds evpnMu.
 func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 	mk := st.dpKey()
-	if a.fdbFromOther(mk, fk) {
-		// Nothing to write.
-	} else if sfk, sst, ok := a.survivingContrib(mk, fk, st); ok {
-		if idx, resolvable := a.fdbTargetIndex(sst); resolvable {
-			if err := a.writeEVPNFdb(sfk, sst, idx, 0); err != nil {
-				// The FDB entry still points at the withdrawn contribution's
-				// target. Keep every ledger so the tracked pass can hand off.
-				a.logger.Error("hand EVPN MAC to surviving PE",
-					zap.String("mac", st.mac.String()), zap.Error(err))
-				return false
-			}
-		} else {
-			// The ledgers disagree (no peer to point at); leave the entry as
-			// is rather than black-hole it, and still drop this
-			// contribution.
-			a.logger.Error("EVPN MAC survivor has no resolvable peer",
-				zap.String("mac", st.mac.String()), zap.String("rd", sfk.rd))
+	from, written := a.evpn.fdbFrom[mk]
+	_, unknown := a.evpn.fdbUnknown[mk]
+	if written && (from == fk || !a.backed(from)) || unknown {
+		if !a.handOffMac(fk, mk, st.mac) {
+			// The FDB entry is still there. Keep the ledgers so the tracked
+			// pass can find it; dropping them here would orphan the map entry
+			// and the peer reference it holds.
+			return false
 		}
-	} else if err := a.fdbBd.DeleteFdbOwned(st.bdID, st.mac, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
-		// The FDB entry is still in the map. Keep the reverse index so the
-		// tracked pass can find and remove it; dropping it here would orphan
-		// the map entry and the peer reference it holds.
-		// The delete may have got as far as the entry itself, so whatever
-		// still wants the MAC has to write it.
-		delete(a.evpn.fdbFrom, mk)
-		a.logger.Error("withdraw EVPN MAC",
-			zap.String("mac", st.mac.String()), zap.Error(err))
-		return false
-	} else {
-		delete(a.evpn.fdbFrom, mk)
 	}
 	a.forgetEVPNMac(fk, st)
+	return true
+}
+
+// handOffMac gives the FDB entry of mk to the latest contribution other than
+// gone, or removes it without one.
+func (a *Applier) handOffMac(gone evpnFdbKey, mk macDPKey, mac net.HardwareAddr) bool {
+	if fk, st, ok := a.survivingContrib(mk, gone); ok {
+		return a.installEVPNFdb(fk, st)
+	}
+	err := a.fdbBd.DeleteFdbOwned(mk.bdID, mac, bpf.OwnerBGPEVPN(a.localASN))
+	delete(a.evpn.fdbFrom, mk)
+	if err != nil {
+		a.evpn.fdbUnknown[mk] = struct{}{}
+		a.logger.Error("withdraw EVPN MAC", zap.String("mac", mac.String()), zap.Error(err))
+		return false
+	}
+	delete(a.evpn.fdbUnknown, mk)
 	return true
 }
 
