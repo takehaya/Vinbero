@@ -72,9 +72,13 @@ func TestEveryServiceBoundsRequestSize(t *testing.T) {
 	if len(services) == 0 {
 		t.Fatal("no service found in the API definition")
 	}
+	// The server holds each request in memory: not all at once.
+	slots := make(chan struct{}, 4)
 	for _, svc := range services {
 		t.Run(string(svc.Name()), func(t *testing.T) {
 			t.Parallel()
+			slots <- struct{}{}
+			defer func() { <-slots }()
 			body := over
 			if svc.FullName() == vinberov1connect.PluginServiceName {
 				body = overPlugin
@@ -131,7 +135,8 @@ func TestPluginRequestLimitFollowsConfig(t *testing.T) {
 	for _, tc := range []struct{ module, blob, want int }{
 		{0, 0, 64 << 20},
 		{16 << 20, 4 << 20, 64 << 20},
-		{48 << 20, 0, 96 << 20},
+		{48 << 20, 0, 104 << 20}, // the default buffer is 4 MiB
+		{0, 32 << 20, 96 << 20},  // the default module is 16 MiB
 		{48 << 20, 16 << 20, 128 << 20},
 		{math.MaxInt, 0, math.MaxInt},
 		{1, math.MaxInt, math.MaxInt},

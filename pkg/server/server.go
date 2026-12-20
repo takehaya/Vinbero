@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -17,6 +18,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/config"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	"github.com/takehaya/vinbero/pkg/netresource"
@@ -216,12 +218,13 @@ const requestMaxBytes = 16 << 20
 
 // pluginRequestMaxBytes is the limit for PluginService, whose requests carry a
 // BPF object, or a WASM module with its configuration: 64 MiB, or twice what
-// the config admits for the latter two (max_module_bytes and
-// max_buffer_bytes) when that is more. A JSON request carries them in base64,
-// a third larger.
+// the daemon admits for the latter two (max_module_bytes and
+// max_buffer_bytes, set or default) when that is more. A JSON request carries
+// them in base64, a third larger.
 func pluginRequestMaxBytes(cfg *config.Config) int {
-	limits := cfg.Setting.CplanePlugins.Limits
-	module, blob := max(limits.MaxModuleBytes, 0), max(limits.MaxBufferBytes, 0)
+	limits, defaults := cfg.Setting.CplanePlugins.Limits, wasm.DefaultLimits()
+	module := cmp.Or(max(limits.MaxModuleBytes, 0), defaults.MaxModuleBytes)
+	blob := cmp.Or(max(limits.MaxBufferBytes, 0), defaults.MaxBufferBytes)
 	if module > math.MaxInt/4 || blob > math.MaxInt/4 {
 		return math.MaxInt
 	}
@@ -491,12 +494,17 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		ReadTimeout:       readTimeout,
 		IdleTimeout:       idleTimeout,
 	}
-	// Go before 1.26 waits without a deadline for the first bytes, which tell
-	// HTTP/2 from HTTP/1.1. net/http replaces or clears this deadline by the
-	// time it has read a request's headers.
+	// Older Go versions (1.25 among them) wait without a deadline for the first
+	// bytes, which tell HTTP/2 from HTTP/1.1, and leave one set here on an
+	// HTTP/2 connection until its first request. The connection is idle once
+	// the HTTP/2 preface is read, and IdleTimeout takes over; an idle HTTP/1.1
+	// connection gets its deadline after this call.
 	srv.ConnState = func(c net.Conn, state http.ConnState) {
-		if state == http.StateNew {
+		switch state {
+		case http.StateNew:
 			_ = c.SetReadDeadline(time.Now().Add(srv.ReadHeaderTimeout))
+		case http.StateIdle:
+			_ = c.SetReadDeadline(time.Time{})
 		}
 	}
 	return srv

@@ -20,6 +20,9 @@ func startShortTimeouts(t *testing.T, h http.Handler) string {
 		t.Fatal(err)
 	}
 	srv := newHTTPServer(ln.Addr().String(), h)
+	if srv.WriteTimeout != 0 {
+		t.Fatalf("WriteTimeout = %v, which bounds how long a handler runs", srv.WriteTimeout)
+	}
 	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.IdleTimeout <= 0 {
 		t.Fatalf("timeouts = %v, %v, %v, want all set", srv.ReadHeaderTimeout, srv.ReadTimeout, srv.IdleTimeout)
 	}
@@ -31,9 +34,36 @@ func startShortTimeouts(t *testing.T, h http.Handler) string {
 	return ln.Addr().String()
 }
 
+// preface opens an HTTP/2 connection, with an empty SETTINGS frame.
+const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+
+// An HTTP/2 connection may wait for its first request as long as any idle
+// connection, not only as long as headers may take.
+func TestHTTP2MayWaitBeforeFirstRequest(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newHTTPServer(ln.Addr().String(), http.NotFoundHandler())
+	srv.ReadHeaderTimeout = 200 * time.Millisecond
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := io.WriteString(conn, preface); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.Copy(io.Discard, conn); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("the server closed the connection: %v", err)
+	}
+}
+
 // A connection whose client stops sending is closed, wherever it stops.
 func TestStalledConnectionsAreClosed(t *testing.T) {
-	const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x00\x04\x00\x00\x00\x00\x00" // and an empty SETTINGS
 	for name, sent := range map[string]string{
 		"nothing sent":                "",
 		"HTTP/1.1 headers unfinished": "POST /read HTTP/1.1\r\nHost: x\r\n",
