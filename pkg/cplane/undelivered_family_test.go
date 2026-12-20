@@ -441,8 +441,9 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 
 			// A refused output and a flush it still owes are remembered by name.
 			r.m.setFlushPending(reg.Name, true)
+			seeded := &groupRefusal{reason: "refused before the plugin left"}
 			r.m.mu.Lock()
-			r.m.refusals = map[string]*groupRefusal{reg.Name: {}}
+			r.m.refusals = map[string]*groupRefusal{reg.Name: seeded}
 			r.m.mu.Unlock()
 
 			unblock := blockManifestRemoval(t, store, reg.Name)
@@ -453,8 +454,8 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 			r.m.mu.Lock()
 			refusal := r.m.refusals[reg.Name]
 			r.m.mu.Unlock()
-			if refusal == nil || !r.m.isFlushPending(reg.Name) {
-				t.Fatalf("after a removal the store refused: refusal %v, flush pending %v", refusal, r.m.isFlushPending(reg.Name))
+			if refusal != seeded || !r.m.isFlushPending(reg.Name) {
+				t.Fatalf("after a removal the store refused: refusal kept %v, flush pending %v", refusal == seeded, r.m.isFlushPending(reg.Name))
 			}
 			unblock()
 
@@ -499,7 +500,7 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 func TestForgetWithoutDelegationLeavesTheBuiltinsAlone(t *testing.T) {
 	store := newTestStore(t)
 	reg := delegatingRegistration(t)
-	reg.Families = []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyIPv4Unicast}
+	reg.Families = []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, bgp.FamilyEVPN, bgp.FamilyIPv4Unicast}
 	reg.Input.Contexts[0].DelegateMupTypes, reg.Input.Contexts[0].DelegateEvpn = nil, false
 	if err := store.Save(reg); err != nil {
 		t.Fatal(err)
@@ -508,8 +509,8 @@ func TestForgetWithoutDelegationLeavesTheBuiltinsAlone(t *testing.T) {
 	if err := r.m.Restore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.m.Unrestored()) != 1 {
-		t.Fatalf("unrestored = %+v", r.m.Unrestored())
+	if un := r.m.Unrestored(); len(un) != 1 || !strings.Contains(un[0].Reason, `"ipv4_unicast" is not delivered`) {
+		t.Fatalf("unrestored = %+v", un)
 	}
 	r.feed.emit(mupFixture(t)[2])
 	if r.installed != 1 {
