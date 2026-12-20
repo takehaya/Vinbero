@@ -236,3 +236,38 @@ func TestBuiltinVRFRetriesARefusedRefill(t *testing.T) {
 		t.Errorf("advertised %v, want the retry to fill the place with 10.0.1.0/24 only", got)
 	}
 }
+
+// A refill whose waiting entries are passed over (a MAC that aged with the
+// one withdrawn) walks them in order, without a walk of waiting for each.
+func TestRefillWaitingPassesOverEntriesInOneSort(t *testing.T) {
+	const n = 2000
+	waiting := make(map[int]struct{}, n)
+	for i := range n {
+		waiting[i] = struct{}{}
+	}
+	compares := 0
+	compare := func(a, b int) int { compares++; return a - b }
+	var handed []int
+	passOver := func(k int) bool { handed = append(handed, k); return false }
+	if refillWaiting(waiting, compare, func() bool { return true }, passOver) {
+		t.Fatal("refillWaiting reported a failure")
+	}
+	if len(handed) != n || !slices.IsSorted(handed) || len(waiting) != 0 {
+		t.Fatalf("handed %d entries (sorted %v), %d left waiting; want all %d in order", len(handed), slices.IsSorted(handed), len(waiting), n)
+	}
+	if compares > 40*n {
+		t.Errorf("%d comparisons for %d entries passed over; want no walk of waiting per entry", compares, n)
+	}
+
+	// One freed place takes the smallest entry and sorts nothing.
+	for i := range n {
+		waiting[i] = struct{}{}
+	}
+	compares, handed = 0, nil
+	places := 1
+	take := func(k int) bool { handed = append(handed, k); places--; return false }
+	refillWaiting(waiting, compare, func() bool { return places > 0 }, take)
+	if !slices.Equal(handed, []int{0}) || compares > n {
+		t.Errorf("handed %v with %d comparisons; want [0] in one walk of %d", handed, compares, n)
+	}
+}

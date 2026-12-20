@@ -485,12 +485,10 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 // through the rest. The caller holds e.mu.
 func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
 	limit := st.binding.MaxPrefixes
-	for len(st.waiting) > 0 && (limit == 0 || uint32(len(st.advertised)) < limit) {
-		next := minKey(st.waiting, compareMACKeys)
-		delete(st.waiting, next)
-		if err := e.advertiseMACLocked(bdID, st, next); err != nil {
-			return
-		}
+	room := func() bool { return limit == 0 || uint32(len(st.advertised)) < limit }
+	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseMACLocked(bdID, st, key) != nil }
+	if refillWaiting(st.waiting, compareMACKeys, room, advertise) {
+		return
 	}
 	if len(st.waiting) > 0 {
 		e.warnMACLimitLocked(bdID, st)

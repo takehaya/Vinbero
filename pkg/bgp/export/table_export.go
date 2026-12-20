@@ -96,16 +96,48 @@ func (e *Exporter) exportRemoveLocked(t exportTarget, p netip.Prefix) (failed bo
 // order, while there is room. It stops at a failed advertise and reports it:
 // the retry goes through the rest. The caller holds e.mu.
 func (e *Exporter) exportRefillLocked(t exportTarget) (failed bool) {
-	for len(t.set.waiting) > 0 && (t.max == 0 || uint32(len(t.set.advertised)) < t.max) {
-		next := minKey(t.set.waiting, comparePrefixes)
-		delete(t.set.waiting, next)
-		if e.exportAdvertiseLocked(t, next) {
-			return true
-		}
+	room := func() bool { return t.max == 0 || uint32(len(t.set.advertised)) < t.max }
+	advertise := func(p netip.Prefix) bool { return e.exportAdvertiseLocked(t, p) }
+	if refillWaiting(t.set.waiting, comparePrefixes, room, advertise) {
+		return true
 	}
 	if len(t.set.waiting) > 0 && !t.set.atLimit {
 		t.capped()
 		t.set.atLimit = true
+	}
+	return false
+}
+
+// refillWaiting hands the entries of waiting to advertise, smallest first,
+// while room reports a free place, and stops at the first that advertise
+// reports failed. An entry leaves waiting before advertise gets it. One freed
+// place, the common case, takes the smallest entry without sorting. Only
+// when places remain after it (advertise passed an entry over, or more
+// places are free) are the rest sorted, once, so that entries passed over
+// cost no extra walk of waiting each.
+func refillWaiting[K comparable](waiting map[K]struct{}, compare func(a, b K) int, room func() bool, advertise func(K) (failed bool)) (failed bool) {
+	if len(waiting) == 0 || !room() {
+		return false
+	}
+	next := minKey(waiting, compare)
+	delete(waiting, next)
+	if advertise(next) {
+		return true
+	}
+	if len(waiting) == 0 || !room() {
+		return false
+	}
+	for _, next := range slices.SortedFunc(maps.Keys(waiting), compare) {
+		if !room() {
+			return false
+		}
+		if _, ok := waiting[next]; !ok {
+			continue
+		}
+		delete(waiting, next)
+		if advertise(next) {
+			return true
+		}
 	}
 	return false
 }
