@@ -455,6 +455,90 @@ func TestEVPNReplayDoesNotUndoMassWithdraw(t *testing.T) {
 	}
 }
 
+// PE2 and PE3 alias a segment and both announce one RT2, PE2's preferred. PE2
+// leaves while every unicast peer index is taken, so PE3's own peer cannot be
+// installed. The group still forwards for the MAC, and it must stay there.
+func TestEVPNMassWithdrawKeepsCoveredMacWithoutFreeIndex(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := evpnApplier(t)
+	pe2, pe3 := segPE{2}, segPE{3}
+	for _, p := range []segPE{pe2, pe3} {
+		a.Apply(evpnFrom(evpnPeerA, p.perES()))
+		a.Apply(evpnFrom(evpnPeerA, p.perEVI()))
+	}
+	a.Apply(evpnFrom(evpnPeerA, pe2.host("65000:100", mac)))
+	a.Apply(evpnFrom(evpnPeerB, pe3.host("65000:100", mac)))
+	for n := range bpf.MaxUnicastPeersPerBd {
+		a.Apply(evpnFrom(evpnPeerA, rt2IP("65000:9", fmt.Sprintf("aa:bb:cc:00:01:%02x", n), "", fmt.Sprintf("fd00:9:%x:d2::", n), "fd00::9")))
+	}
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.perES()))
+	idx, _ := esPeerOf(t, fh)
+	if e := fh.fdb[fdbKey{100, mac}]; e == nil || e.PeerIndex != idx {
+		t.Errorf("FDB entry = %+v, want it on the group's ES peer %d", e, idx)
+	}
+}
+
+// The group that covered a MAC of the departed PE2 dissolves and the MAC cannot
+// be removed. It must not be pointed back at PE2 meanwhile.
+func TestEVPNFailedDissolveDoesNotPointAtDepartedPE(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := evpnApplier(t)
+	pe2, pe3 := segPE{2}, segPE{3}
+	for _, r := range []*bgp.EVPNRoute{pe3.perES(), pe3.perEVI(), pe2.perES(), pe2.host(pe2.rd(), mac)} {
+		a.Apply(evpnFrom(evpnPeerA, r))
+	}
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.perES()))
+	idx, _ := esPeerOf(t, fh)
+	fh.fdbDelErr = errors.New("busy")
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe3.perEVI()))
+	if e := fh.fdb[fdbKey{100, mac}]; e == nil || e.PeerIndex != idx {
+		t.Errorf("FDB entry = %+v, want it left on the ES peer %d", e, idx)
+	}
+	fh.fdbDelErr = nil
+	reconcileTracked(t, a)
+	if len(fh.fdb) != 0 || len(fh.bdPeers) != 0 || len(fh.ecmpGroups) != 0 {
+		t.Errorf("after the tracked pass: fdb=%v peers=%v groups=%v, want none", fh.fdb, fh.bdPeers, fh.ecmpGroups)
+	}
+}
+
+// Two sources send one per-EVI NLRI, for PE2 and for PE3, and both are
+// attached. PE2 leaving must not hide PE3's path behind its own.
+func TestEVPNPerEVIPathOfAttachedPECounts(t *testing.T) {
+	a, fh := evpnApplier(t)
+	pe2, pe3 := segPE{2}, segPE{3}
+	same := pe3.perEVI()
+	same.RD = pe2.rd()
+	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
+	a.Apply(evpnFrom(evpnPeerA, pe3.perES()))
+	a.Apply(evpnFrom(evpnPeerA, pe2.perEVI()))
+	a.Apply(evpnFrom(evpnPeerB, same))
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.perES()))
+	if n := esGroupSize(fh); n != 1 {
+		t.Errorf("group of %d after PE2 left, want PE3", n)
+	}
+}
+
+// A plugin claims the RT2 of a PE that left the segment and lets it go again:
+// the demux withdraws the route and delivers it once more. The PE is not back.
+func TestEVPNMassWithdrawOutlivesTheRT2(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := evpnApplier(t)
+	pe2 := segPE{2}
+	host := evpnFrom(evpnPeerA, pe2.host(pe2.rd(), mac))
+	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
+	a.Apply(host)
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.perES()))
+	a.Apply(withdrawn(host))
+	a.Apply(host)
+	if fh.HasFdb(100, mac) {
+		t.Error("the MAC was installed over a PE that left the segment")
+	}
+	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
+	if !fh.HasFdb(100, mac) {
+		t.Error("the MAC did not come back with the PE")
+	}
+}
+
 // The FDB write that moves a MAC onto a forming group fails. Nothing more
 // comes from BGP, so the tracked pass has to finish the move.
 func TestEVPNFailedRepointIsRetried(t *testing.T) {

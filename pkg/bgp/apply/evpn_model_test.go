@@ -3,9 +3,11 @@ package apply
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -47,24 +49,41 @@ func (m evpnModel) preferred(k evpnRouteKey, ok func(*bgp.EVPNRoute) bool) *bgp.
 
 func anyRoute(*bgp.EVPNRoute) bool { return true }
 
-// members are the aliasing SIDs of segment esi.
+// members are the aliasing SIDs of segment esi: those of every per-EVI path
+// whose PE is attached.
 func (m evpnModel) members(esi [bpf.ESILen]byte) []string {
 	var out []string
-	for k := range m {
+	for k, paths := range m {
 		if k.typ != bgp.EVPNRouteTypeEthernetAD || k.perES() || k.esi != esi {
 			continue
 		}
-		r := m.preferred(k, anyRoute)
-		if _, ok := m.attached(esMemberKey{esi: esi, pe: r.NextHop}); ok {
-			out = append(out, netip.MustParseAddr(r.SRv6SID).String())
+		for _, r := range paths {
+			if _, ok := m.attached(esMemberKey{esi: esi, pe: r.NextHop}); ok {
+				out = append(out, netip.MustParseAddr(r.SRv6SID).String())
+			}
 		}
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
 }
 
+// macTargets says where each MAC goes: its ESI, and the SID or "group".
+func macTargets(fh *fakeHeadend) map[string]string {
+	out := map[string]string{}
+	for k, e := range fh.fdb {
+		to := "nowhere"
+		if peer := fh.bdPeers[bdPeerKey{100, e.PeerIndex}]; peer != nil && peer.GroupId != 0 {
+			to = "group"
+		} else if peer != nil {
+			to = netip.AddrFrom16(peer.Segments[0]).String()
+		}
+		out[k.mac] = fmt.Sprintf("%x %s", e.Esi, to)
+	}
+	return out
+}
+
 // check compares the data plane with the model. departed holds the {ESI, PE}
-// whose per-ES routes were all withdrawn while an RT2 over it was there.
+// whose per-ES routes were all withdrawn.
 func (m evpnModel) check(t *testing.T, a *Applier, fh *fakeHeadend, departed map[esMemberKey]bool) {
 	t.Helper()
 	var floods []string
@@ -122,12 +141,16 @@ func (m evpnModel) check(t *testing.T, a *Applier, fh *fakeHeadend, departed map
 }
 
 // randomEVPNRoute picks from a small world, so routes meet often: three PEs,
-// two segments, two RDs and two MACs in one bridge domain.
-func randomEVPNRoute(rng *rand.Rand) *bgp.EVPNRoute {
+// two segments (none if singleHomed), two RDs and two MACs in one bridge domain.
+func randomEVPNRoute(rng *rand.Rand, singleHomed bool) *bgp.EVPNRoute {
 	n := 2 + rng.IntN(3)
 	pe, rd := fmt.Sprintf("fd00::%d", n), fmt.Sprintf("65000:%d", 1+rng.IntN(2))
 	esi := [bpf.ESILen]byte{0, byte(1 + rng.IntN(2))}
-	switch rng.IntN(5) {
+	kind := rng.IntN(5)
+	if singleHomed {
+		kind = 2 + rng.IntN(3)
+	}
+	switch kind {
 	case 0:
 		r := perESAD(pe, esi, rng.IntN(6) == 0).EVPN
 		r.RD = rd
@@ -137,7 +160,7 @@ func randomEVPNRoute(rng *rand.Rand) *bgp.EVPNRoute {
 	case 2:
 		return rt3From(rd, fmt.Sprintf("fd00::%d", 2+rng.IntN(3)), fmt.Sprintf("fd00:%d:%d:24::", n, n)).EVPN
 	default:
-		if rng.IntN(4) == 0 {
+		if singleHomed || rng.IntN(4) == 0 {
 			esi = [bpf.ESILen]byte{}
 		}
 		r := rt2From(rd, fmt.Sprintf("aa:bb:cc:00:00:%02d", 1+rng.IntN(2)), fmt.Sprintf("fd00:%d:%d:d%d::", n, n, rng.IntN(2)), pe, esi)
@@ -148,31 +171,53 @@ func randomEVPNRoute(rng *rand.Rand) *bgp.EVPNRoute {
 
 // Random announcements, changes and withdrawals by three sources. After each
 // the data plane is what the routes ask for, and nothing is left once they are
-// all withdrawn. With failures, map writes fail at random, and the state must
-// be right after a replay and the tracked pass that follow.
+// all withdrawn, also when map writes fail and the tracked pass makes up for it.
+//
+// Where several routes back a MAC, the order of the events decides between
+// them. With twin a second applier gets the same events without failures, and
+// the MACs must go to the same places: they may not depend on the order a map
+// is walked in, nor may a failed write undo a move. Failures on segments are
+// left out of that: a segment event takes the MACs of many routes at once, and
+// a write that fails then decides which of the remaining routes is next.
 func TestEVPNRandomRoutesMatchTheDataPlane(t *testing.T) {
 	sources := []bgp.PathSource{evpnPeerA, evpnPeerB, {Peer: evpnPeerA.Peer, PathID: 7}}
-	for _, failures := range []bool{false, true} {
-		for seed := range uint64(100) {
-			t.Run(fmt.Sprintf("failures=%v/%d", failures, seed), func(t *testing.T) {
+	for _, mode := range []struct {
+		name                        string
+		failures, singleHomed, twin bool
+		settle                      int // settle after one event in this many
+	}{
+		{name: "no failures", twin: true, settle: 1},
+		{name: "single-homed, failures", failures: true, singleHomed: true, twin: true, settle: 1},
+		{name: "failures", failures: true, settle: 1},
+		{name: "failures pile up", failures: true, settle: 4},
+	} {
+		for seed := range uint64(40) {
+			t.Run(fmt.Sprintf("%s/%d", mode.name, seed), func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(seed, 1))
 				a, fh := evpnApplier(t)
+				twin, twinFH := evpnApplier(t)
 				m, departed := evpnModel{}, map[esMemberKey]bool{}
-				live := func() []bgp.RouteEvent {
-					var out []bgp.RouteEvent
-					for _, paths := range m {
-						for src, r := range paths {
-							out = append(out, evpnFrom(src, r))
-						}
+				heal := func() {
+					fh.fdbErr, fh.fdbDelErr, fh.bdPeerDelErr = nil, nil, nil
+					fh.FailBdPeerWrites(0)
+					fh.FailEcmpWrites(0)
+				}
+				fail := func() {
+					busy := errors.New("busy")
+					switch rng.IntN(8) {
+					case 0:
+						fh.fdbErr = busy
+					case 1:
+						fh.fdbDelErr = busy
+					case 2:
+						fh.bdPeerDelErr = busy
+					case 3:
+						fh.FailBdPeerWrites(1)
+					case 4:
+						fh.FailEcmpWrites(1)
 					}
-					return out
 				}
-				overRT2 := func(mk esMemberKey) bool {
-					return slices.ContainsFunc(live(), func(ev bgp.RouteEvent) bool {
-						return ev.EVPN.Type == bgp.EVPNRouteTypeMACIP && ev.EVPN.ESI == mk.esi && ev.EVPN.NextHop == mk.pe
-					})
-				}
-				apply := func(ev bgp.RouteEvent) {
+				record := func(ev bgp.RouteEvent) {
 					k := evpnRouteKeyOf(ev.EVPN)
 					old := m[k][ev.Source]
 					if m[k] == nil {
@@ -186,82 +231,65 @@ func TestEVPNRandomRoutesMatchTheDataPlane(t *testing.T) {
 						}
 					}
 					if old != nil && k.perES() {
-						mk := esMemberKey{esi: old.ESI, pe: old.NextHop}
-						if on, _ := m.attached(mk); !on && overRT2(mk) {
-							departed[mk] = true
-						}
+						departed[esMemberKey{esi: old.ESI, pe: old.NextHop}] = true
 					}
 					for mk := range departed {
-						if on, _ := m.attached(mk); on || !overRT2(mk) {
+						if on, _ := m.attached(mk); on {
 							delete(departed, mk)
 						}
 					}
-					a.Apply(ev)
-				}
-				heal := func() {
-					fh.fdbErr, fh.fdbDelErr, fh.bdPeerDelErr = nil, nil, nil
-					fh.FailBdPeerWrites(0)
-				}
-				settle := func() {
-					heal()
-					if err := a.ReplayEVPN(func(h bgp.RouteHandler) error {
-						for _, ev := range live() {
-							h(ev)
-						}
-						return nil
-					}); err != nil {
-						t.Fatal(err)
-					}
-					reconcileTracked(t, a)
 				}
 				step := func(ev bgp.RouteEvent) {
-					if failures {
-						busy := errors.New("busy")
+					record(ev)
+					if mode.failures {
 						heal()
-						switch rng.IntN(6) {
-						case 0:
-							fh.fdbErr = busy
-						case 1:
-							fh.fdbDelErr = busy
-						case 2:
-							fh.bdPeerDelErr = busy
-						case 3:
-							fh.FailBdPeerWrites(1)
+						fail()
+					}
+					a.Apply(ev)
+					twin.Apply(ev)
+					if rng.IntN(mode.settle) != 0 {
+						return
+					}
+					heal()
+					reconcileTracked(t, a)
+					m.check(t, a, fh, departed)
+					if got, want := macTargets(fh), macTargets(twinFH); mode.twin && !maps.Equal(got, want) {
+						t.Fatalf("MACs go to %v, and to %v on the second applier", got, want)
+					}
+				}
+				live := func() []bgp.RouteEvent {
+					var out []bgp.RouteEvent
+					for _, paths := range m {
+						for src, r := range paths {
+							out = append(out, evpnFrom(src, r))
 						}
 					}
-					apply(ev)
-					if failures && rng.IntN(4) != 0 {
-						return // let some failures pile up
-					}
-					if failures {
-						settle()
-					}
-					m.check(t, a, fh, departed)
+					slices.SortFunc(out, func(x, y bgp.RouteEvent) int {
+						return strings.Compare(fmt.Sprint(x.Source, *x.EVPN), fmt.Sprint(y.Source, *y.EVPN))
+					})
+					return out
 				}
 				for range 40 {
-					routes := live()
-					if len(routes) > 0 && rng.IntN(5) < 2 {
-						slices.SortFunc(routes, func(x, y bgp.RouteEvent) int {
-							return slices.Compare([]byte(fmt.Sprint(x.Source, *x.EVPN)), []byte(fmt.Sprint(y.Source, *y.EVPN)))
-						})
+					if routes := live(); len(routes) > 0 && rng.IntN(5) < 2 {
 						ev := routes[rng.IntN(len(routes))]
 						step(evpnWithdrawFrom(ev.Source, ev.EVPN))
 						continue
 					}
-					step(evpnFrom(sources[rng.IntN(len(sources))], randomEVPNRoute(rng)))
+					step(evpnFrom(sources[rng.IntN(len(sources))], randomEVPNRoute(rng, mode.singleHomed)))
 				}
 				for _, ev := range live() {
 					step(evpnWithdrawFrom(ev.Source, ev.EVPN))
 				}
-				settle()
-				e := a.evpn
+				heal()
+				reconcileTracked(t, a)
 				if n := len(fh.fdb) + len(fh.bdPeers) + len(fh.ecmpGroups); n != 0 {
 					t.Fatalf("left in the data plane: fdb=%v peers=%v groups=%v", fh.fdb, fh.bdPeers, fh.ecmpGroups)
 				}
+				e := a.evpn
 				for name, n := range map[string]int{
 					"paths": len(e.paths), "peers": len(e.peers), "fdb": len(e.fdb), "mcast": len(e.mcast), "floods": len(e.floods),
 					"macsByES": len(e.macsByES), "rt2ByES": len(e.rt2ByES), "esAD": len(e.esAD), "eviAD": len(e.eviAD), "esDests": len(e.esDests),
-					"macContribs": len(e.macContribs), "fdbFrom": len(e.fdbFrom), "esWithdrawn": len(e.esWithdrawn), "esPending": len(e.esPending),
+					"macContribs": len(e.macContribs), "fdbFrom": len(e.fdbFrom), "esPending": len(e.esPending),
 					"routePending": len(e.routePending), "perESRoutes": e.perESRoutes, "perEVIRoutes": e.perEVIRoutes,
 				} {
 					if n != 0 {

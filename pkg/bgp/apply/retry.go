@@ -22,9 +22,9 @@ func (e *TrackedWriteError) Error() string {
 		e.VPN, e.MUP, e.EVPN, e.Unicast)
 }
 
-// UnwrittenRoutesError reports routes a replay delivered but could not
-// write, and that the applier does not track until they are written (EVPN
-// routes). Only another replay of Family delivers them again.
+// UnwrittenRoutesError reports routes a replay delivered but could not write at
+// once (EVPN routes). It asks for another replay of Family. The tracked pass
+// retries the same routes, so some may be written by the time it is returned.
 type UnwrittenRoutesError struct {
 	Family bgp.Family
 	Routes int

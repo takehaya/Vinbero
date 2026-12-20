@@ -3,6 +3,7 @@ package apply
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"testing"
 
@@ -166,20 +167,20 @@ func TestApplier_EVPNRT2FailedWithdrawDoesNotBackTheMac(t *testing.T) {
 	}
 }
 
-// A MAC moves from PE2 to PE3 and the removal of the old entry fails. The
-// ledger keeps what is installed, the tracked pass finishes the move, and
-// PE2 leaving the segment later does not take the MAC away.
-func TestApplier_EVPNRT2MoveResumesAfterFailedDelete(t *testing.T) {
+// A MAC moves from PE2 to PE3 and the write of its FDB entry fails. The ledger
+// keeps what is installed, the tracked pass finishes the move, and PE2 leaving
+// the segment later does not take the MAC away.
+func TestApplier_EVPNRT2MoveResumesAfterFailedWrite(t *testing.T) {
 	const mac = "aa:bb:cc:00:00:01"
 	pe2, pe3 := segPE{2}, segPE{3}
 	a, fh := evpnApplier(t)
 	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
 	a.Apply(evpnFrom(evpnPeerA, pe2.host("65000:100", mac)))
-	fh.fdbDelErr = errors.New("busy")
+	fh.fdbErr = errors.New("busy")
 	a.Apply(evpnFrom(evpnPeerA, pe3.host("65000:100", mac)))
-	fh.fdbDelErr = nil
+	fh.fdbErr = nil
 	if got := macSID(t, fh, mac).String(); got != pe2.sid() {
-		t.Fatalf("MAC forwards to %s, want the entry that could not be removed", got)
+		t.Fatalf("MAC forwards to %s, want the entry that could not be rewritten", got)
 	}
 	reconcileTracked(t, a)
 	a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.perES()))
@@ -239,8 +240,79 @@ func TestApplier_EVPNFailedTakeoverIsRetried(t *testing.T) {
 			}
 			reconcileTracked(t, a)
 			if len(fh.bdPeers) != 1 {
-				t.Errorf("peers after the tracked pass = %v, want the other path's", fh.bdPeers)
+				t.Fatalf("peers after the tracked pass = %v, want the other path's", fh.bdPeers)
+			}
+			for _, e := range fh.bdPeers {
+				if got := netip.AddrFrom16(e.Segments[0]).String(); got != "fd00:3:3:1::" {
+					t.Errorf("forwards to %s after the tracked pass, want the other path's SID", got)
+				}
+			}
+			if name == "RT2" && macSID(t, fh, mac).String() != "fd00:3:3:1::" {
+				t.Error("the tracked pass did not write the MAC")
 			}
 		})
+	}
+}
+
+// The delete of an FDB entry takes the entry and then fails (its owner record
+// is not removed). The same route comes back before the retry, and has to write
+// the entry again although it is the one in the ledger.
+func TestApplier_EVPNRT2EntryRewrittenAfterPartialDelete(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := evpnApplier(t)
+	host := evpnFrom(evpnPeerA, rt2IP("65000:1", mac, "", "fd00:2:2:d2::", "fd00::2"))
+	a.Apply(host)
+	fh.fdbDelErr = errors.New("owner record not removed")
+	a.Apply(evpnWithdrawFrom(evpnPeerA, host.EVPN))
+	fh.fdbDelErr = nil
+	clear(fh.fdb)
+	a.Apply(host)
+	if !fh.HasFdb(100, mac) {
+		t.Error("the route did not write its FDB entry again")
+	}
+}
+
+// The host moved from PE2 to PE3, whose route two neighbors send with different
+// SIDs. The preferred one goes and the other cannot be written at first. The
+// MAC must end up with PE3 again, and with PE4 if the host moved on meanwhile.
+func TestApplier_EVPNFailedTakeoverKeepsTheMove(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	for _, movedOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("moved on=%v", movedOn), func(t *testing.T) {
+			a, fh := evpnApplier(t)
+			inUse := rt2IP("65000:3", mac, "", "fd00:3:3:d2::", "fd00::3")
+			a.Apply(evpnFrom(evpnPeerA, rt2IP("65000:2", mac, "", "fd00:2:2:d2::", "fd00::2")))
+			a.Apply(evpnFrom(evpnPeerA, inUse))
+			a.Apply(evpnFrom(evpnPeerB, rt2IP("65000:3", mac, "", "fd00:3:3:d3::", "fd00::3")))
+			fh.FailBdPeerWrites(1)
+			a.Apply(evpnWithdrawFrom(evpnPeerA, inUse))
+			want := "fd00:3:3:d3::"
+			if movedOn {
+				want = "fd00:4:4:d2::"
+				a.Apply(evpnFrom(evpnPeerA, rt2IP("65000:4", mac, "", want, "fd00::4")))
+			}
+			reconcileTracked(t, a)
+			if got := macSID(t, fh, mac).String(); got != want {
+				t.Errorf("MAC forwards to %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// An UPDATE that changes a route, or that moves it off its preferred path, and
+// cannot be written is retried like a takeover. So is a first install.
+func TestApplier_EVPNFailedUpdateIsRetried(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := evpnApplier(t)
+	for _, sid := range []string{"fd00:2:2:d2::", "fd00:2:2:d3::"} {
+		fh.FailBdPeerWrites(1)
+		a.Apply(evpnFrom(evpnPeerA, rt2IP("65000:1", mac, "", sid, "fd00::2")))
+		if got := macSID(t, fh, mac).String(); got == sid {
+			t.Fatalf("setup: the write of %s did not fail", sid)
+		}
+		reconcileTracked(t, a)
+		if got := macSID(t, fh, mac).String(); got != sid {
+			t.Errorf("MAC forwards to %s after the tracked pass, want %s", got, sid)
+		}
 	}
 }

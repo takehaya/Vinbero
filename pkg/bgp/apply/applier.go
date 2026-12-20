@@ -304,10 +304,8 @@ type ReplayScope func(deliver func() error) error
 //
 // The error says what a retry needs. A *TrackedWriteError (from
 // ReconcileTracked) needs only another tracked pass. An
-// *UnwrittenRoutesError needs another replay of its family: an EVPN route
-// is tracked only once it is written, so one whose first write failed in
-// this replay is delivered again by nothing else. Any other error is the
-// replay's own (reading the loc-rib failed) and needs the whole replay.
+// *UnwrittenRoutesError asks for another replay of its family. Any other error
+// is the replay's own (reading the loc-rib failed) and needs the whole replay.
 func (a *Applier) ReplayAndReconcile(replay func(scope ReplayScope) error) error {
 	unwritten := 0
 	scope := func(deliver func() error) error {

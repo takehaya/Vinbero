@@ -149,10 +149,14 @@ func TestReplayCountsOnlyItsOwnEVPNFailures(t *testing.T) {
 		t.Errorf("replay = %v, want nil: the failed EVPN write was not the replay's", err)
 	}
 
+	if !fh.HasFdb(100, failing.EVPN.MAC) {
+		t.Error("the tracked pass after the replay did not write the live route")
+	}
+
 	fh.FailBdPeerWrites(1)
 	err = a.ReplayAndReconcile(func(scope ReplayScope) error {
 		return scope(func() error {
-			a.Apply(failing)
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2("aa:bb:cc:00:00:02", "fd00:3:3:d2::")})
 			return nil
 		})
 	})

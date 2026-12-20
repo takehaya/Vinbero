@@ -3,7 +3,6 @@ package apply
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -196,11 +195,11 @@ type evpnTable struct {
 	// rt2ByES indexes the RT2s that have a path over each {ESI, PE}, whether
 	// it is the installed one or not (macsByES has the installed ones).
 	rt2ByES map[esMemberKey]map[evpnRouteKey]struct{}
-	// esWithdrawn marks a {ESI, PE} whose last per-ES A-D was withdrawn while
-	// RT2 paths over it are recorded. No MAC is installed over them, except
-	// behind an aliasing group that covers it (see preferredEVPNPath).
-	// Cleared when the PE re-advertises a per-ES route or the last of those
-	// paths goes.
+	// esWithdrawn marks a {ESI, PE} whose last per-ES A-D was withdrawn. No MAC
+	// is installed from an RT2 over it, except behind an aliasing group that
+	// covers it (see preferredEVPNPath). Cleared when the PE advertises a
+	// per-ES route again, and not before: RT2s that are still in BGP are
+	// delivered again by a replay or when a plugin releases a claim.
 	esWithdrawn map[esMemberKey]struct{}
 	// esPending holds the segments the next ReconcileTracked looks at again:
 	// a write or teardown for them failed, or they could not be formed for
@@ -210,10 +209,10 @@ type evpnTable struct {
 	esPending  map[esDestKey]struct{}
 	esSrc      [bpf.IPv6AddrLen]byte
 	esSrcValid bool
-	// routePending holds the RT2s and RT3s the next ReconcileTracked syncs
-	// again: what they had installed could not be removed, or the path that was
-	// to take over could not be installed.
-	routePending map[evpnRouteKey]struct{}
+	// routePending holds the RT2s and RT3s a write failed for, for the next
+	// ReconcileTracked to sync again. The value says that the MAC is to move to
+	// the route when that succeeds (see syncEVPNRoute).
+	routePending map[evpnRouteKey]bool
 	// writeFailed records that a write of tracked EVPN state (a segment, a
 	// route in routePending or the removal of a bd_peer) failed while evpnMu was held; see Applier.flushTrackedFailure.
 	writeFailed bool
@@ -246,7 +245,7 @@ func newEVPNTable() *evpnTable {
 		esWithdrawn: make(map[esMemberKey]struct{}),
 		esPending:   make(map[esDestKey]struct{}),
 
-		routePending: make(map[evpnRouteKey]struct{}),
+		routePending: make(map[evpnRouteKey]bool),
 	}
 }
 
@@ -349,61 +348,63 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 }
 
 // installEVPNMacIP installs RT2 r, the preferred path of fk, in bridge domain
-// bdID. Without announced (see
-// syncEVPNRoute) an FDB entry from another RT2 stays as it is, and r only
-// stands behind it.
-func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16, announced bool) esOutcome {
+// bdID. takes says that the MAC moves to r even if its FDB entry is from
+// another RT2 (see syncEVPNRoute); otherwise r only stands behind that entry.
+//
+// What fk had installed is replaced, not removed first: the new bd_peer is
+// taken, the FDB entry rewritten, and only then the old peer released, so the
+// MAC does not leave the map in between. If the new peer cannot be had, the old
+// state stays for as long as a path still asks for it.
+func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16, takes bool) esOutcome {
 	mac, err := net.ParseMAC(r.MAC)
 	if err != nil {
 		a.logger.Error("parse EVPN MAC", zap.String("mac", r.MAC), zap.Error(err))
 		return esWaiting
 	}
 	pk := evpnPeerKey{bdID: bdID, sid: r.SRv6SID}
-
-	// Re-advertise / MAC move: an unchanged NLRI returns early so a second
-	// install would not bump refs and leak the bd_peer slot. Any changed
-	// dimension tears the old mapping down first so its peer ref, FDB entry
-	// and segment index release before the new install. ESI and PE are part
-	// of the comparison: an RT2 re-advertised with a different ESI is how a
-	// host joins or leaves a multi-homed segment (the ESI is not in the
-	// route key), and skipping it would leave the MAC in the wrong segment
-	// index -- missed by that segment's mass withdraw, kept in one it left.
 	st := evpnFdbState{bdID: bdID, mac: mac, peer: pk, esi: r.ESI, pe: r.NextHop}
 	mk := st.dpKey()
-	writeFdb := announced || !a.fdbFromOther(mk, fk) // as it is before prev goes
-	if prev, ok := a.evpn.fdb[fk]; ok {
-		if prev.peer == pk && prev.bdID == bdID && prev.esi == r.ESI && prev.pe == r.NextHop {
-			if _, written := a.evpn.fdbFrom[mk]; written || a.installEVPNFdb(fk, st) {
-				return esDone
+	prev, replaces := a.evpn.fdb[fk]
+	// An unchanged route returns early, so a second install does not take
+	// another reference. The ESI and the PE are part of the comparison: an RT2
+	// re-advertised with a different ESI is how a host joins or leaves a
+	// multi-homed segment (the ESI is not in the route key), and skipping it
+	// would leave the MAC in the wrong segment index.
+	if replaces && prev.peer == pk && prev.esi == st.esi && prev.pe == st.pe {
+		if _, written := a.evpn.fdbFrom[mk]; written || a.installEVPNFdb(fk, st) {
+			return esDone
+		}
+		a.evpnUnwritten()
+		return esFailed
+	}
+	takes = takes || !a.fdbFromOther(mk, fk)
+
+	out := a.acquireEVPNPeer(pk, r)
+	if replaces && (prev.dpKey() != mk || out != esDone && !a.asksFor(fk, prev)) {
+		// It is another MAC entry (the bridge domain changed), or nothing asks
+		// for it any more.
+		if !a.withdrawEVPNMac(fk, prev) {
+			if out == esDone {
+				a.releaseEVPNPeer(a.evpn.peers, pk)
 			}
 			a.evpnUnwritten()
 			return esFailed
 		}
-		if !a.withdrawEVPNMac(fk, prev) {
-			// Going on would overwrite the ledger of what is still installed.
-			a.evpnUnwritten()
-			return esFailed
+		replaces = false
+		if out == esWaiting {
+			out = a.acquireEVPNPeer(pk, r) // the index it waited for may be free now
 		}
 	}
-
-	src, ok := a.resolveEVPNMacIPSource(pk, r)
-	if !ok {
-		return esWaiting
-	}
-	entry, err := buildL2HeadendEntryFrom(src, r.SRv6SID, bdID, true)
-	if err != nil {
-		a.logger.Error("build EVPN headend entry",
-			zap.String("mac", r.MAC), zap.Error(err))
-		return esWaiting
-	}
-	rsrc := remoteSrcOrLocal(r.RemoteSrc, entry.SrcAddr)
-	if out := a.acquireEVPNPeer(bdID, pk, r, entry, rsrc); out != esDone {
+	if out != esDone {
 		return out
 	}
-	if writeFdb && !a.installEVPNFdb(fk, st) {
+	if takes && !a.installEVPNFdb(fk, st) {
 		a.evpnUnwritten()
 		a.releaseEVPNPeer(a.evpn.peers, pk)
 		return esFailed
+	}
+	if replaces {
+		a.forgetEVPNMac(fk, prev)
 	}
 	a.evpn.fdb[fk] = st
 	a.indexMACByES(fk, st)
@@ -414,6 +415,19 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16,
 	a.logger.Info("EVPN MAC installed",
 		zap.String("mac", r.MAC), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
 	return esDone
+}
+
+// asksFor reports whether a path of fk still asks for st, the preferred one or
+// not.
+func (a *Applier) asksFor(fk evpnFdbKey, st evpnFdbState) bool {
+	k := fk.route()
+	return slices.ContainsFunc(a.evpn.paths[k], func(p evpnPath) bool {
+		if p.route.SRv6SID != st.peer.sid || p.route.ESI != st.esi || p.route.NextHop != st.pe {
+			return false
+		}
+		bdID, err := a.resolveEVPNRoute(k, p.route)
+		return err == nil && bdID == st.bdID && !a.departing(st)
+	})
 }
 
 // installEVPNFdb writes the FDB entry of contribution fk. A MAC behind an
@@ -451,7 +465,20 @@ func (a *Applier) resolveEVPNMacIPSource(pk evpnPeerKey, r *bgp.EVPNRoute) ([bpf
 	return st.src, true
 }
 
-func (a *Applier) acquireEVPNPeer(bdID uint16, pk evpnPeerKey, r *bgp.EVPNRoute, entry *bpf.HeadendEntry, rsrc [bpf.IPv6AddrLen]byte) esOutcome {
+// acquireEVPNPeer takes a reference to pk's bd_peer for RT2 r, writing it.
+func (a *Applier) acquireEVPNPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
+	src, ok := a.resolveEVPNMacIPSource(pk, r)
+	if !ok {
+		return esWaiting
+	}
+	bdID := pk.bdID
+	entry, err := buildL2HeadendEntryFrom(src, r.SRv6SID, bdID, true)
+	if err != nil {
+		a.logger.Error("build EVPN headend entry",
+			zap.String("mac", r.MAC), zap.Error(err))
+		return esWaiting
+	}
+	rsrc := remoteSrcOrLocal(r.RemoteSrc, entry.SrcAddr)
 	if st, tracked := a.evpn.peers[pk]; tracked {
 		// The PE already has a peer in this BD: refresh it in place and bump
 		// the reference count.
@@ -598,12 +625,22 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 		// The FDB entry is still in the map. Keep the reverse index so the
 		// tracked pass can find and remove it; dropping it here would orphan
 		// the map entry and the peer reference it holds.
+		// The delete may have got as far as the entry itself, so whatever
+		// still wants the MAC has to write it.
+		delete(a.evpn.fdbFrom, mk)
 		a.logger.Error("withdraw EVPN MAC",
 			zap.String("mac", st.mac.String()), zap.Error(err))
 		return false
 	} else {
 		delete(a.evpn.fdbFrom, mk)
 	}
+	a.forgetEVPNMac(fk, st)
+	return true
+}
+
+// forgetEVPNMac drops a contribution from the ledgers and releases its peer.
+func (a *Applier) forgetEVPNMac(fk evpnFdbKey, st evpnFdbState) {
+	mk := st.dpKey()
 	delete(a.evpn.fdb, fk)
 	if contribs := a.evpn.macContribs[mk]; contribs != nil {
 		delete(contribs, fk)
@@ -613,7 +650,6 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 	}
 	a.unindexMACByES(fk, st)
 	a.releaseEVPNPeer(a.evpn.peers, st.peer)
-	return true
 }
 
 // installEVPNMcast installs RT3 r, the preferred path of mk, as a BUM flood
@@ -789,11 +825,9 @@ func buildL2HeadendEntryFrom(src [bpf.IPv6AddrLen]byte, sid string, bdID uint16,
 
 // evpnUnwritten records that a received EVPN route could not be written. Inside
 // a replay (Applier.ReplayAndReconcile) it is counted for that replay to
-// report. On the live path a first install that fails is not retried: only
-// another event for the same NLRI writes it (syncEVPNRoute has the cases the
-// tracked pass retries). Only failures another delivery of the same route can
-// fix are recorded: an install, or the teardown a replacing route has to do
-// first. Caller holds evpnMu.
+// report. The tracked pass retries the route either way (syncEVPNRoute). Only
+// failures another delivery of the same route can fix are recorded: an install,
+// or the teardown a replacing route has to do first. Caller holds evpnMu.
 func (a *Applier) evpnUnwritten() {
 	if a.evpn.replayUnwritten != nil {
 		*a.evpn.replayUnwritten++
@@ -818,12 +852,13 @@ func (a *Applier) evpnPeerNotWritten(bdID uint16, r *bgp.EVPNRoute, err error) e
 	return esFailed
 }
 
-// retryEVPNRoutes retries the removals of bd_peers that failed and syncs the
-// routes in routePending again. It returns how many are still failing. Caller
+// retryEVPNRoutes syncs the routes in routePending again and retries the
+// removals of bd_peers that failed. It returns how many are still failing. It
+// runs after reconcileEVPNSource, whose segments can leave more of both. Caller
 // holds evpnMu.
 func (a *Applier) retryEVPNRoutes() int {
 	failed := 0
-	for _, k := range slices.Collect(maps.Keys(a.evpn.routePending)) {
+	for _, k := range sortedRouteKeys(a.evpn.routePending) {
 		if a.syncEVPNRoute(k, false) == esFailed {
 			failed++
 		}

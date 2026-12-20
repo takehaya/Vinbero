@@ -94,13 +94,14 @@ type esADPath struct {
 	source bgp.PathSource
 }
 
-// evpnEviADKey is the stable identity of a per-EVI Ethernet A-D NLRI
-// ({RD, ESI, EthernetTag}), the reverse index a withdrawal -- which may
+// evpnEviADKey identifies one path of a per-EVI Ethernet A-D route ({RD, ESI,
+// EthernetTag} and its source), the reverse index a withdrawal -- which may
 // carry no route targets -- recovers the bridge domain from.
 type evpnEviADKey struct {
-	rd   string
-	esi  [bpf.ESILen]byte
-	etag uint32
+	rd     string
+	esi    [bpf.ESILen]byte
+	etag   uint32
+	source bgp.PathSource
 }
 
 // eviADState records what one per-EVI A-D advertisement contributed.
@@ -383,7 +384,7 @@ func (a *Applier) seedEVPNGroupIDs() {
 	}
 }
 
-// withdrawEVPNPerEVIAD takes a per-EVI Ethernet A-D route's contribution out of
+// withdrawEVPNPerEVIAD takes a per-EVI Ethernet A-D path's contribution out of
 // its segment's group. Caller holds evpnMu.
 func (a *Applier) withdrawEVPNPerEVIAD(ak evpnEviADKey) {
 	st, ok := a.evpn.eviAD[ak]
@@ -394,10 +395,16 @@ func (a *Applier) withdrawEVPNPerEVIAD(ak evpnEviADKey) {
 	a.reconcileESKey(esDestKey{bdID: st.bdID, esi: ak.esi})
 }
 
-// installEVPNPerEVIAD tracks per-EVI Ethernet A-D r, the preferred path of ak
-// and the carrier of the aliasing SID (RFC 7432 §8.4), in bridge domain bdID.
-// Caller holds evpnMu.
-func (a *Applier) installEVPNPerEVIAD(ak evpnEviADKey, r *bgp.EVPNRoute, bdID uint16) {
+// syncEVPNPerEVI tracks a path of a per-EVI Ethernet A-D route, the carrier of
+// the aliasing SID (RFC 7432 §8.4), in bridge domain bdID; r is nil when the
+// path is gone. Every path contributes the PE it names, as with the per-ES
+// routes: preferring one would hide the PE of another when only that one is
+// still attached. Caller holds evpnMu.
+func (a *Applier) syncEVPNPerEVI(ak evpnEviADKey, r *bgp.EVPNRoute, bdID uint16) {
+	if r == nil {
+		a.withdrawEVPNPerEVIAD(ak)
+		return
+	}
 	// The import surface can move an NLRI to another bridge domain (an RT
 	// rebind replayed, or a re-advertisement under new RTs). That arrives
 	// as an implicit replace with no withdraw for the old bd, so take the
@@ -428,8 +435,8 @@ func (t *evpnTable) aliasable(m esMemberKey) bool {
 // capped at what the data plane programs -- the same reasoning as
 // vpnDest.members.
 func (a *Applier) collectESMembers(dk esDestKey) []esMember {
-	// A PE can hold several per-EVI ADs for one {bd, ESI} (one per RD); the
-	// lowest SID represents it, deterministically.
+	// A PE can hold several per-EVI ADs for one {bd, ESI} (one per RD and
+	// source); the lowest SID represents it, deterministically.
 	perPE := make(map[string]string)
 	for ak, st := range a.evpn.eviAD {
 		if ak.esi != dk.esi || st.bdID != dk.bdID {
@@ -796,8 +803,8 @@ func (a *Applier) pointSegmentMacs(dk esDestKey) bool {
 	ok := true
 	for _, fk := range a.segmentMacs(dk) {
 		st := a.evpn.fdb[fk]
-		if a.evpn.fdbFrom[st.dpKey()] != fk {
-			continue
+		if a.evpn.fdbFrom[st.dpKey()] != fk || a.departing(st) {
+			continue // not from here, or still to be removed: not towards a PE that left
 		}
 		idx, resolvable := a.fdbTargetIndex(st)
 		if !resolvable {
@@ -874,8 +881,8 @@ func (a *Applier) freeESPeerIndex(bdID uint16) uint16 {
 
 // pickContrib selects a contribution of the shared {bd, MAC} data-plane
 // key, deterministically (lowest {rd, etag, ip}) so every caller converges on
-// the same one regardless of map iteration order. Contributions for which
-// skip returns true are not considered.
+// the same one regardless of map iteration order. Contributions that are on
+// their way out, and those for which skip returns true, are not considered.
 func (a *Applier) pickContrib(mk macDPKey, skip func(evpnFdbKey, evpnFdbState) bool) (evpnFdbKey, evpnFdbState, bool) {
 	var (
 		best   evpnFdbKey
@@ -884,7 +891,7 @@ func (a *Applier) pickContrib(mk macDPKey, skip func(evpnFdbKey, evpnFdbState) b
 	)
 	for fk := range a.evpn.macContribs[mk] {
 		st, ok := a.evpn.fdb[fk]
-		if !ok || !a.evpn.backed(fk) || skip(fk, st) {
+		if !ok || !a.evpn.backed(fk) || a.departing(st) || skip(fk, st) {
 			continue
 		}
 		if !found || cmp.Or(cmp.Compare(fk.rd, best.rd), cmp.Compare(fk.etag, best.etag), cmp.Compare(fk.ip, best.ip)) < 0 {
@@ -927,7 +934,7 @@ func (a *Applier) fdbTargetIndex(st evpnFdbState) (uint16, bool) {
 }
 
 // segmentMacs lists the fdb-ledger MACs learned on {bd, ESI}, across all the
-// PEs that taught them. It is a copy: what the callers do with a MAC can add
+// PEs that taught them, in a fixed order. It is a copy: what the callers do with a MAC can add
 // and remove others in the index.
 func (a *Applier) segmentMacs(dk esDestKey) []evpnFdbKey {
 	var out []evpnFdbKey
@@ -941,5 +948,8 @@ func (a *Applier) segmentMacs(dk esDestKey) []evpnFdbKey {
 			}
 		}
 	}
+	slices.SortFunc(out, func(x, y evpnFdbKey) int {
+		return cmp.Or(cmp.Compare(x.rd, y.rd), cmp.Compare(x.etag, y.etag), cmp.Compare(x.mac, y.mac), cmp.Compare(x.ip, y.ip))
+	})
 	return out
 }
