@@ -103,11 +103,25 @@ binding の変更による評価し直しは、RPC とは別の goroutine で非
 受け取り直し、locator の登録、受信経路の処理で data plane への書き込みや撤去に失敗した場合は、同じ goroutine が再試行します。再試行の中身は、失敗に必要なものだけです。
 
 - applier が追跡している状態 (L3VPN の ECMP group、MUP のセッション、EVPN の bd_peer の書き換えと aliasing の segment) の書き込みや撤去の失敗は、追跡している状態を書き直す処理だけをもう一度行います。loc-rib は読み直しません。受信経路の処理で起きた失敗も、ここに入ります。
-- IPv6 unicast の withdraw で kernel の経路を撤去できなかった場合は、その経路を撤去待ちとして覚え、追跡している状態を書き直す処理の中で撤去し直します。同じ prefix の経路がまた届いて kernel に書き込めると、撤去待ちは終わり、その経路は撤去しません。撤去待ちの間に届いた経路の書き込みにも失敗した場合は、撤去をやめ、届いた経路の書き込みを再試行します。kernel に残っている経路が届いた経路と同じこともあり、gobgp は変わらない経路を送り直さないので、撤去すると経路が無いままになるためです。書き込めるまで、kernel には前の経路が残ります。再試行の log に出す失敗の数には、撤去待ちと書き込み待ちの経路も入ります。撤去待ちでも書き込み待ちでもない prefix の書き込みの失敗は、再試行しません。
+- IPv6 unicast の prefix は、kernel への書き込みや撤去に失敗して kernel の経路が受信した経路と合わなくなると、書き直し待ちとして覚え、追跡している状態を書き直す処理の中で書き直します。書き直す時点で、どこかの peer が経路を広告していればその経路を書き込み、どの peer も広告していなければ撤去します。書き直し待ちになるのは次の 3 つです。
+  - 最後の経路が withdraw されたのに、kernel の経路を撤去できなかった場合 (graceful restart の掃除で撤去できなかった場合も同じです)。
+  - kernel に経路がある prefix の経路が変わり (使っていた経路の withdraw、next hop の変更、別の peer の経路の追加)、広告されている経路をどれも書き込めなかった場合。gobgp は変わらない経路を送り直さないので、撤去すると、広告されている prefix の経路が無いままになりえます。そのため撤去はせず、書き込めるまで kernel には前の経路が残ります。
+  - graceful restart で、前回の起動が経路を残した prefix を受け直したものの、掃除の時点までに書き込めていなかった場合。
+
+  書き直し待ちは、書き込みか撤去が成功するまで続きます。再試行の log に出す失敗の数には、書き直し待ちの prefix も入ります。書き直し待ちでない prefix で、kernel に経路が無いときの書き込みや、kernel に書き込み済みの経路と next hop が同じ経路の書き込みに失敗しても、再試行しません。次にその prefix の経路が届いたときに書き込みます。
 - EVPN の経路は書き込めるまで追跡しないので、受け取り直しの中で最初の書き込みに失敗した EVPN の経路は、EVPN の loc-rib の受け取り直しをもう一度行います。数えるのは、その受け取り直しが配った経路の失敗だけです。受け取り直しの間は受信経路の配送を止めているので、受信経路の失敗や別の処理の失敗は混ざらず、VPN だけの受け取り直しが EVPN の失敗で繰り返されることもありません。受け取り直しの外で最初の書き込みに失敗した EVPN の経路は、再試行しません。
 - loc-rib を読めなかった場合は、その受け取り直し全体をもう一度行います。
 
 再試行の間隔は 1 秒から倍々に延ばし、最大 30 秒です。再試行は 1 回の失敗につき 6 回まで (1、2、4、8、16、30 秒後で、合わせて約 1 分) で、受信経路の処理で失敗した書き込みや撤去は、その前に待たずに 1 回やり直します。それでも失敗する場合は、まだ失敗している書き込みの数を error で 1 行だけ log に出して、いったん止めます。flood の list が上限に達した bridge domain、別の owner が持つエントリ、満杯の map のように、待っても直らない失敗で loc-rib を読み続けないためです。新しい要求 (binding の変更、locator の登録) は、再試行の待ち時間を待たずにすぐ実行し、待っていた再試行もそこに含め、回数と間隔を最初から数え直します。受信経路の処理で書き込みに失敗したことによる要求は、数え直しません。再試行が続いている間はその次の再試行に含め、待ち時間と回数はそのまま数えます。再試行が止まった後は 5 分間、失敗による要求をすぐには実行しません。失敗し続ける書き込みが、受信経路の更新のたびに再試行をやり直すことがないようにするためです。追跡している状態の失敗が残っているか、この 5 分の間に新しく失敗したときは、5 分たった時点で、追跡している状態を書き直す処理を再試行します。withdraw された経路のように、次の更新が届かないものも、ここで撤去し直します。binding の変更や locator の登録があれば、5 分を待たずに再試行します。
+
+### IPv6 unicast の経路を複数の peer から受けた場合
+
+IPv6 unicast の経路は kernel の FIB に入れます。経路は peer ごと (ADD-PATH では path ごと) に覚え、prefix ごとに 1 本を選んで書き込みます。複数の peer の経路を multipath にはしません。
+
+- 選ぶ順は、peer のアドレスの小さい順、同じ peer なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
+- 選んだ経路の next hop を kernel が受け付けなければ、次の経路を試します。次の経路を書き込めたときは warning を出します。
+- 使っている経路が withdraw されると、残りの経路へ切り替えます。kernel の経路を消すのは、最後の経路が withdraw されたときだけです。withdraw の後も、いちばん優先する経路を使ったままなら、kernel には書き込みません (書き直し待ちの prefix は書き直します)。
+- plugin が経路の 1 つを claim すると、同じ prefix のほかの peer の経路も applier には渡らず、kernel の経路は消えます。claim された経路が無くなると、残りの経路を書き込みます。
 
 ### service SID の運び方 (transposition)
 
@@ -434,6 +448,7 @@ Vinbero は経路や SR Policy を受け取るだけでなく、広報もでき�
   - `passive: true` の neighbor には、再起動の後もこの node から接続しないので、session が戻るには相手が接続してくる必要があります。graceful restart の family (上の Capability にある `vpnv4`、`vpnv6`、`ipv6_unicast`) をその neighbor に設定していると、相手は helper としてこの node の再起動を待ちます。helper の中には、待つ間 (この node が伝えた Restart Time の間) は自分から接続しないものがあります。FRR 10.2.1 がこの状態で接続しないことを確かめています。FRR は待つ間 (`PEER_STATUS_NSF_WAIT`) は、passive の neighbor と同じく connect timer を止めます ([bgpd/bgp_fsm.c の `bgp_timer_set`、`case Active`](https://github.com/FRRouting/frr/blob/frr-10.2.1/bgpd/bgp_fsm.c#L358-L379))。そうした相手との session は Restart Time が過ぎるまで戻りません。`restart_time_sec` を変えずに再起動したなら、それはこの node の `restart_time_sec` が過ぎるのとほぼ同じ頃です。経路がそれより後に届くと、前回の applier がその neighbor の経路から書いた entry が先に消え、経路を受け直すまで転送が止まります。graceful restart を使うときは、そうした相手との間では `passive` をこの node ではなく相手の側に付けてください。vinberod は、graceful restart が有効なとき、そうした `passive` の neighbor ごとに、起動のたびに warning を 1 行出します。
 - **受信した経路**: 前回の applier が書いた entry は、起動時に消さずに残します。新しい session で経路が届くと同じ entry を書き直し、全 neighbor の End-of-RIB が届くか、起動が終わってから `restart_time_sec` が過ぎると、届かなかった分を消します。End-of-RIB は経路と同じ購読で届き、その前の経路を applier が書いた後に数えます。このため neighbor は、demux が購読した後に足します (GoBGP は購読の時点で受けていた End-of-RIB を、その前の経路の再送より先に渡すためです)。
 - **helper として**: 相手が graceful restart を交換していれば、相手の再起動の間、相手の経路を stale として保ちます。この node の applier には withdraw が届かないので、entry もそのまま残ります。相手が戻って End-of-RIB を送ると、GoBGP が受け直さなかった経路を withdraw し、applier が entry を消します。FRR は既定で helper として動くので、FRR の側に設定は要りません。
+  - 相手が戻るときに両側が同時に接続すると、この node から張った接続で session が確立した後に、相手からの接続も届くことがあります。GoBGP はこの接続を最大 5 秒保留し、その間に相手が閉じれば、接続の衝突 (RFC 4271 Section 6.8) とみなして session と stale の経路を保ちます。相手が閉じなければ、前の TCP が切れたことに気付かないまま相手が再起動したとみなし (RFC 4724 Section 4.2)、session を新しい接続に切り替えます。前の再起動から stale のまま残っている経路は、このとき消えます。
 
 上がらない neighbor があると、その neighbor の End-of-RIB を `restart_time_sec` まで待ちます。その間、他の neighbor への新しい経路の広告も遅れます (前回の経路は相手が保っています)。
 
