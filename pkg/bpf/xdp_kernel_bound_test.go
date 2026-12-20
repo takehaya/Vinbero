@@ -147,6 +147,11 @@ func TestXDPProgHeadendLeavesLinkTrafficToKernel(t *testing.T) {
 			binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], 25) // and the type byte
 			return pkt
 		}, true},
+		{"NS type byte at the end of the frame behind two headers", func(t *testing.T) []byte {
+			pkt := buildICMPv6BehindExts(t, "2001:db8:99::1", icmp6NeighSol, extHdr{ip6HopByHop, 16}, extHdr{ip6DstOpts, 8})
+			binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], 25) // both headers and the type byte
+			return pkt[:ethHeaderLen+ipv6HeaderLen+25]
+		}, true},
 		{"UDP from source port 0x8700 (first byte 135)", func(t *testing.T) []byte {
 			pkt, err := buildUDPIPv6Packet(net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8:99::1"), 0x8700, 53)
 			if err != nil {
