@@ -1102,3 +1102,36 @@ func TestBumKeepsAClaimItCouldNotSettle(t *testing.T) {
 		t.Error("the claim whose entry was not settled was forgotten")
 	}
 }
+
+// A claim made while its entry is flushed or replaced by a dynamic one
+// makes it again, managed, rather than leave it.
+func TestClaimNeighMakesAnEntryThatWentMeanwhile(t *testing.T) {
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	for _, c := range []struct {
+		what   string
+		change func(nt *fakeNeighTable)
+	}{
+		{"flushed", func(nt *fakeNeighTable) { delete(nt.entries, key) }},
+		{"replaced", func(nt *fakeNeighTable) {
+			nt.entries[key] = netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1"), State: netlink.NUD_REACHABLE}
+		}},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			nt := &fakeNeighTable{entries: map[string]netlink.Neigh{key: managedNeigh(2, "fe80::1")}}
+			ops := nt.ops()
+			get, reads := ops.get, 0
+			ops.get = func(ifindex uint32, ip net.IP) (neighEntry, bool, error) {
+				if reads++; reads == 2 { // after makeNeighManaged found it managed
+					c.change(nt)
+				}
+				return get(ifindex, ip)
+			}
+			if err := claimNeigh(ops, 2, net.ParseIP("fe80::1")); err != nil {
+				t.Fatal(err)
+			}
+			if n, ok := nt.entries[key]; !ok || !neighManaged(n) {
+				t.Errorf("the entry after the claim: %+v found %v; want it managed", n, ok)
+			}
+		})
+	}
+}

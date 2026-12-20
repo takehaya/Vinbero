@@ -147,8 +147,11 @@ func claimNeigh(ops neighOps, ifindex uint32, ip net.IP) error {
 		if err != nil {
 			return fmt.Errorf("read the neighbour %s on %d: %w", ip, ifindex, err)
 		}
+		if exists && !n.ours() && (neighStatic(n.Neigh) || neighManaged(n.Neigh)) {
+			return nil // ops' own, or someone else's
+		}
 		if !exists || !n.ours() {
-			return nil // ops' own, someone else's, or gone: made at the next rebuild
+			continue // gone or replaced since: made again
 		}
 		if err := ops.setManaged(ifindex, ip, neighTake); !errors.Is(err, unix.ENOENT) {
 			return err
