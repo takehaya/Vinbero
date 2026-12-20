@@ -113,6 +113,7 @@ func pressTab(t *testing.T, sh testShell, line ...string) []string {
 		"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"COMPLETION_TEST_SCRIPT="+sh.script,
 		ranFileEnv+"="+ranFile,
+		"GORACE=atexit_sleep_ms=0", // each TAB starts the test binary again
 	)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
