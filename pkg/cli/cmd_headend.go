@@ -384,7 +384,9 @@ func formatHeadendVRF(name string, id uint32) string {
 
 // splitSegments splits a comma-separated segment list; an omitted or empty
 // one is no segments, which the server takes or refuses by the mode. An
-// empty element of a longer list is kept, so the server refuses it.
+// empty element of a longer list is kept, and the server refuses it
+// wherever it sends with the segments (not for a circuit in a bridge
+// domain, which sends with its BD peers').
 func splitSegments(s string) []string {
 	if s == "" {
 		return nil

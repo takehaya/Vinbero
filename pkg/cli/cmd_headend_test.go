@@ -93,8 +93,8 @@ func TestHeadendDeleteReportsErrors(t *testing.T) {
 
 // The create commands send no segments when --segments is omitted or
 // empty, which the F-TEID modes, the plugin slots and a circuit in a
-// bridge domain take. An empty element of a list is sent as it is, for the
-// server to refuse.
+// bridge domain take. An empty element of a list is sent as it is; the
+// server decides whether the mode reads it. This tests what is sent.
 func TestHeadendCreateSegments(t *testing.T) {
 	hv4 := &rpc[v1.Headendv4CreateRequest, v1.Headendv4CreateResponse]{procedure: vinberov1connect.Headendv4ServiceHeadendv4CreateProcedure}
 	hv6 := &rpc[v1.Headendv6CreateRequest, v1.Headendv6CreateResponse]{procedure: vinberov1connect.Headendv6ServiceHeadendv6CreateProcedure}
