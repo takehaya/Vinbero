@@ -142,6 +142,8 @@ func keyOf(key any) any {
 // longer exist, and the end of a VRF delete. It returns how many entries
 // and records it removed per vrf_id.
 func (m *MapOperations) PurgeHeadendVRFs(keep func(vrfID uint32) bool) (map[uint32]int, error) {
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
 	removed := map[uint32]int{}
 	for _, f := range []struct {
 		family string
@@ -187,7 +189,7 @@ func purgeHeadendVRFs[K comparable, PK headendKey[K]](main *ebpf.Map, owners *en
 	}
 	removed := map[uint32]int{}
 	for key := range doomed {
-		if err := deleteHeadendKey(main, owners, &key, "", true, ""); err != nil {
+		if _, err := deleteHeadendKey(main, owners, &key, "", true, ""); err != nil {
 			return removed, err
 		}
 		removed[PK(&key).vrf()]++

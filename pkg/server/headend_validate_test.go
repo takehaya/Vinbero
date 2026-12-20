@@ -2,11 +2,15 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/cilium/ebpf"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 const (
@@ -88,5 +92,22 @@ func TestHeadendCreateReportsRefusedMode(t *testing.T) {
 	if len(resp.Msg.Created) != 0 || len(resp.Msg.Errors) != 1 ||
 		!strings.Contains(resp.Msg.Errors[0].Reason, "SRV6_HEADEND_BEHAVIOR_H_INSERT") {
 		t.Errorf("got %+v, want one error naming H_INSERT", resp.Msg)
+	}
+}
+
+// Only a prefix without an entry is NotFound. A failed map read is not: a
+// caller checking before a create would take it for a missing entry.
+func TestHeadendGetErrorCodes(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want connect.Code
+	}{
+		{bpf.ErrInvalidHeadendPrefix, connect.CodeInvalidArgument},
+		{ebpf.ErrKeyNotExist, connect.CodeNotFound},
+		{errors.New("bad file descriptor"), connect.CodeInternal},
+	} {
+		if got := connect.CodeOf(headendGetError(fmt.Errorf("get: %w", tc.err))); got != tc.want {
+			t.Errorf("%v: code %v, want %v", tc.err, got, tc.want)
+		}
 	}
 }

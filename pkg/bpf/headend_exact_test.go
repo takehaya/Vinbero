@@ -1,0 +1,115 @@
+package bpf
+
+import (
+	"errors"
+	"sync/atomic"
+	"testing"
+
+	"github.com/cilium/ebpf"
+)
+
+// foreignOwner is a producer other than the operator RPCs.
+const foreignOwner OwnerTag = "bgp:test"
+
+// The exact read takes two lookups. A withdrawal of the prefix between
+// them made the second one answer with the covering entry, so the read
+// returned another prefix's entry as this one's.
+func TestHeadendExactReadDuringWithdrawals(t *testing.T) {
+	m := headendTestOps(t)
+	const broad, narrow = "10.0.0.0/8", "10.1.0.0/16"
+	if err := m.CreateHeadendV4(broad, &HeadendEntry{Mode: 2, NumSegments: 8}, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	var stop atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		for !stop.Load() {
+			if err := m.CreateHeadendV4(narrow, &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
+				done <- err
+				return
+			}
+			if err := m.DeleteHeadendV4(narrow, foreignOwner); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for range 20000 {
+		e, err := m.GetHeadendV4Exact(0, narrow)
+		if err == nil && e.NumSegments != 1 {
+			t.Errorf("exact read of %s returned the entry of %s", narrow, broad)
+			break
+		}
+		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			t.Errorf("exact read: %v", err)
+			break
+		}
+	}
+	stop.Store(true)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A delete by another producer must not take a live entry's owner record
+// with it: the record is written after the entry, and the delete looked at
+// both without a lock.
+func TestHeadendForeignDeleteKeepsOwnerRecord(t *testing.T) {
+	m := headendTestOps(t)
+	const prefix = "10.1.0.0/16"
+	var stop atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			_, _ = m.DeleteHeadendV4Existed(0, prefix, OwnerRPC)
+		}
+	}()
+	defer func() { stop.Store(true); <-done }()
+	for range 20000 {
+		if err := m.CreateHeadendV4(prefix, &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
+			t.Fatal(err)
+		}
+		owner, ok, err := m.GetHeadendV4Owner(prefix)
+		if err != nil || !ok || owner != foreignOwner {
+			t.Fatalf("owner after create = %q, %v, %v; want %q", owner, ok, err, foreignOwner)
+		}
+		if _, err := m.GetHeadendV4Exact(0, prefix); err != nil {
+			t.Fatalf("a foreign delete removed the entry: %v", err)
+		}
+		if err := m.DeleteHeadendV4(prefix, foreignOwner); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// An owner record without an entry, left by an interrupted delete of
+// another producer, is a missing entry and not a conflict. The record
+// stays; with the entry there, the conflict is reported.
+func TestHeadendDeleteExistedWithForeignOwnerRecord(t *testing.T) {
+	m := headendTestOps(t)
+	const broad, narrow = "2001:db8::/32", "2001:db8:1::/48"
+	entry := &HeadendEntry{Mode: 2, NumSegments: 1}
+	for _, p := range []string{broad, narrow} {
+		if err := m.CreateHeadendV6(p, entry, foreignOwner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.DeleteHeadendV6Existed(0, narrow, OwnerRPC); !errors.Is(err, ErrEntryOwnerMismatch) {
+		t.Errorf("delete of another producer's entry: %v, want ErrEntryOwnerMismatch", err)
+	}
+	key, err := BuildHeadendV6Key(0, narrow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.objs.HeadendV6Map.Delete(key); err != nil {
+		t.Fatal(err)
+	}
+	if existed, err := m.DeleteHeadendV6Existed(0, narrow, OwnerRPC); existed || err != nil {
+		t.Errorf("delete with only a foreign record left = %v, %v; want false, nil", existed, err)
+	}
+	if owner, ok, err := m.GetHeadendV6Owner(narrow); err != nil || !ok || owner != foreignOwner {
+		t.Errorf("foreign record after the delete = %q, %v, %v; want it kept", owner, ok, err)
+	}
+}

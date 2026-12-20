@@ -1,10 +1,13 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/netip"
 
+	"connectrpc.com/connect"
+	"github.com/cilium/ebpf"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
@@ -126,4 +129,17 @@ func buildL3HeadendEntry(mapType string, mode v1.Srv6HeadendBehavior, src, dst s
 		DstAddr:     dstAddr,
 		Segments:    segs,
 	}, nil
+}
+
+// headendGetError maps a failed exact read to its code: only a prefix with
+// no entry is NotFound. A caller that creates what is missing must not take
+// a failed map read for that.
+func headendGetError(err error) error {
+	switch {
+	case errors.Is(err, bpf.ErrInvalidHeadendPrefix):
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, ebpf.ErrKeyNotExist):
+		return connect.NewError(connect.CodeNotFound, err)
+	}
+	return connect.NewError(connect.CodeInternal, err)
 }

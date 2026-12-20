@@ -275,7 +275,7 @@ sequenceDiagram
     V-->>Op: [{mode: H.Encaps, prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, prefix: "10.1.0.0/24"}]
 ```
 
-`mode` は、その map の PROG_ARRAY に program のある値だけを受け付けます。Headendv4 は H.Encaps、H.Encaps.Red、H.M.GTP4.D、H.M.GTP4.D (F-TEID) と plugin のスロット (16-31)、Headendv6 はこれに H.Insert と H.Insert.Red を加え、GTP は H.M.GTP6.D とその F-TEID 版です。UNSPECIFIED、IPv4 の H.Insert、L2 の mode などを書くと、tail call が失敗してパケットは encap されずに kernel へ進むので、作成の時点で拒否します。`segments` と `src_addr` は IPv6 アドレスに限り、IPv4 アドレスや空の segment も拒否します。built-in の mode は segment を 1 個以上必要とし、例外は session の segment を使う F-TEID の mode です。plugin のスロットは segment なしでも作れます (CLI では `--segments` を省略します)。H.Insert は SRH に元の宛先も入るので 9 個までです。
+`mode` は、その map の PROG_ARRAY に program のある値だけを受け付けます。Headendv4 は H.Encaps、H.Encaps.Red、H.M.GTP4.D、H.M.GTP4.D (F-TEID) と plugin のスロット (16-31)、Headendv6 はこれに H.Insert と H.Insert.Red を加え、GTP は H.M.GTP6.D とその F-TEID 版です。UNSPECIFIED、IPv4 の H.Insert、L2 の mode などを書くと、tail call が失敗してパケットは encap されずに kernel へ進むので、作成の時点で拒否します。`segments` と `src_addr` は IPv6 アドレスに限り、IPv4 アドレスや空の segment も拒否します。built-in の mode は segment を 1 個以上必要とし、例外は session の segment を使う F-TEID の mode です。plugin のスロットは segment なしでも作れます (CLI では `--segments` を省略します)。H.Insert は SRH に元の宛先も入るので 9 個までです。Get は指定した prefix そのものの entry を返し、それを含む広い prefix の entry しか無ければ NotFound を返します。Delete も、その prefix の entry が無ければ `not found` で始まる error を返します。
 
 headend の entry は `{vrf_id, prefix}` で区別されます。`vrf_name` を省略した要求は、List と Flush を含めて global VRF (vrf_id 0) の entry を扱い、全 VRF は `all_vrfs` で指定します。名前を指定するとその VRF の entry になり、存在しない VRF は拒否します (VRF は作りません)。data plane はパケットを入口の AC の VRF の entry で引きます ([vrf.md](vrf.md#headend-entry-の-vrf))。
 

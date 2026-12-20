@@ -1397,6 +1397,8 @@ func (x *Headendv4CreateResponse) GetErrors() []*OperationError {
 	return nil
 }
 
+// A prefix without an entry of its own comes back in errors with a reason
+// that starts with "not found", even when a broader prefix covers it.
 type Headendv4DeleteRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -1609,6 +1611,8 @@ func (x *Headendv4ListResponse) GetHeadendv4S() []*Headendv4 {
 	return nil
 }
 
+// Get answers with the entry of exactly trigger_prefix, or NotFound; an
+// entry of a broader prefix that covers it does not answer.
 type Headendv4GetRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -2034,6 +2038,8 @@ func (x *Headendv6CreateResponse) GetErrors() []*OperationError {
 	return nil
 }
 
+// A prefix without an entry of its own comes back in errors with a reason
+// that starts with "not found", even when a broader prefix covers it.
 type Headendv6DeleteRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -2246,6 +2252,8 @@ func (x *Headendv6ListResponse) GetHeadendv6S() []*Headendv6 {
 	return nil
 }
 
+// Get answers with the entry of exactly trigger_prefix, or NotFound; an
+// entry of a broader prefix that covers it does not answer.
 type Headendv6GetRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache

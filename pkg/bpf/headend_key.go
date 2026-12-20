@@ -145,20 +145,110 @@ type headendKey[K any] interface {
 }
 
 // deleteHeadendKey removes one headend entry and its owner record by key,
-// after checking that requester owns it unless force is set.
-func deleteHeadendKey(main *ebpf.Map, owners *entryOwnerMap, key any, requester OwnerTag, force bool, family string) error {
+// after checking that requester owns it unless force is set, and reports
+// whether the entry was there. The delete is exact on the LPM trie, so an
+// entry of a broader prefix that covers key is neither removed nor
+// counted. The caller holds headendLifecycle.
+func deleteHeadendKey(main *ebpf.Map, owners *entryOwnerMap, key any, requester OwnerTag, force bool, family string) (bool, error) {
 	if !force {
 		if _, err := checkEntryOwner(owners, key, requester); err != nil {
-			return err
+			return false, err
 		}
 	}
-	if err := deleteMapKey(main, key); err != nil {
-		return fmt.Errorf("failed to delete headend %s entry: %w", family, err)
+	existed, err := deleteMapKeyExisted(main, key)
+	if err != nil {
+		return false, fmt.Errorf("failed to delete headend %s entry: %w", family, err)
 	}
 	if err := owners.Delete(key); err != nil {
-		return fmt.Errorf("failed to delete headend %s owner: %w", family, err)
+		return existed, fmt.Errorf("failed to delete headend %s owner: %w", family, err)
 	}
-	return nil
+	return existed, nil
+}
+
+// deleteHeadendExact is deleteHeadendKey for a caller that tells a missing
+// entry from a deleted one. An owner record of another producer without an
+// entry (what an interrupted delete leaves) is a missing entry too, not an
+// ownership conflict; the record stays for its owner. The caller holds
+// headendLifecycle.
+func deleteHeadendExact[K comparable](main *ebpf.Map, owners *entryOwnerMap, key *K, requester OwnerTag, family string) (bool, error) {
+	existed, err := deleteHeadendKey(main, owners, key, requester, false, family)
+	if !errors.Is(err, ErrEntryOwnerMismatch) {
+		return existed, err
+	}
+	if _, lookupErr := lookupHeadendExact(main, key, family); errors.Is(lookupErr, ebpf.ErrKeyNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+// lookupHeadendExact reads the entry stored under key itself. A lookup in
+// the LPM trie answers with the longest prefix that covers the key, which
+// may be a broader one, so a hit is checked against the stored keys. A key
+// without an entry of its own is ebpf.ErrKeyNotExist. The caller holds
+// headendLifecycle: the two reads must see the same entries.
+func lookupHeadendExact[K comparable](main *ebpf.Map, key *K, family string) (*HeadendEntry, error) {
+	var entry HeadendEntry
+	if err := main.Lookup(key, &entry); err != nil {
+		return nil, fmt.Errorf("failed to lookup headend %s entry: %w", family, err)
+	}
+	found := false
+	if err := eachKey(main, func(k *K) bool {
+		found = *k == *key
+		return !found
+	}); err != nil {
+		return nil, fmt.Errorf("failed to read headend %s keys: %w", family, err)
+	}
+	if !found {
+		return nil, fmt.Errorf("no headend %s entry for exactly this prefix: %w", family, ebpf.ErrKeyNotExist)
+	}
+	return &entry, nil
+}
+
+// GetHeadendV4Exact returns the entry of exactly triggerPrefix in VRF
+// vrfID, not one of a broader prefix that covers it (GetHeadendV4In).
+func (m *MapOperations) GetHeadendV4Exact(vrfID uint32, triggerPrefix string) (*HeadendEntry, error) {
+	key, err := BuildHeadendV4Key(vrfID, triggerPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build LPM key: %w", err)
+	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	return lookupHeadendExact(m.objs.HeadendV4Map, key, "v4")
+}
+
+// GetHeadendV6Exact is the IPv6 counterpart of GetHeadendV4Exact.
+func (m *MapOperations) GetHeadendV6Exact(vrfID uint32, triggerPrefix string) (*HeadendEntry, error) {
+	key, err := BuildHeadendV6Key(vrfID, triggerPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build LPM key: %w", err)
+	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	return lookupHeadendExact(m.objs.HeadendV6Map, key, "v6")
+}
+
+// DeleteHeadendV4Existed is DeleteHeadendV4In that also reports whether
+// triggerPrefix had an entry in VRF vrfID. DeleteHeadendV4In treats a
+// missing entry as deleted, as a repeated withdraw needs.
+func (m *MapOperations) DeleteHeadendV4Existed(vrfID uint32, triggerPrefix string, requester OwnerTag) (bool, error) {
+	key, err := BuildHeadendV4Key(vrfID, triggerPrefix)
+	if err != nil {
+		return false, fmt.Errorf("failed to build LPM key: %w", err)
+	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	return deleteHeadendExact(m.objs.HeadendV4Map, m.headendV4Owners, key, requester, "v4")
+}
+
+// DeleteHeadendV6Existed is the IPv6 counterpart of DeleteHeadendV4Existed.
+func (m *MapOperations) DeleteHeadendV6Existed(vrfID uint32, triggerPrefix string, requester OwnerTag) (bool, error) {
+	key, err := BuildHeadendV6Key(vrfID, triggerPrefix)
+	if err != nil {
+		return false, fmt.Errorf("failed to build LPM key: %w", err)
+	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	return deleteHeadendExact(m.objs.HeadendV6Map, m.headendV6Owners, key, requester, "v6")
 }
 
 // flushHeadend empties one headend map of every VRF, or of *vrfID alone
@@ -166,7 +256,7 @@ func deleteHeadendKey(main *ebpf.Map, owners *entryOwnerMap, key any, requester 
 // recorded), or every entry when force is set, and the owner records of
 // scope (every one when force is set) whose entry is already gone. Each
 // removed entry or record counts once. A malformed key is left in place
-// and reported after the rest is done.
+// and reported after the rest is done. The caller holds headendLifecycle.
 func flushHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryOwnerMap, vrfID *uint32, scope OwnerTag, force bool, family string) (uint32, error) {
 	var (
 		keys      []K
@@ -205,7 +295,7 @@ func flushHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryO
 	}
 	var count uint32
 	for i := range keys {
-		err := deleteHeadendKey(main, owners, &keys[i], scope, force, family)
+		_, err := deleteHeadendKey(main, owners, &keys[i], scope, force, family)
 		if errors.Is(err, ErrEntryOwnerMismatch) {
 			continue
 		}
@@ -247,7 +337,8 @@ func eachKey[K any](m *ebpf.Map, fn func(*K) bool) error {
 // pruneUnlistedHeadend removes what owner holds under the keys no listing
 // can name, a malformed prefix length: the entry and its owner record, or
 // an owner record left without its entry. Every well-formed key of any VRF
-// is in ListHeadendV4OwnerIDs and is the inventory's to prune.
+// is in ListHeadendV4OwnerIDs and is the inventory's to prune. The caller
+// holds headendLifecycle.
 func pruneUnlistedHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryOwnerMap, owner OwnerTag, family string) (int, error) {
 	if owner == "" {
 		return 0, ErrEmptyOwner
@@ -264,7 +355,7 @@ func pruneUnlistedHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners
 		if _, ok := PK(&key).prefix(); ok {
 			continue
 		}
-		if err := deleteHeadendKey(main, owners, &key, owner, false, family); err != nil {
+		if _, err := deleteHeadendKey(main, owners, &key, owner, false, family); err != nil {
 			return pruned, fmt.Errorf("prune headend_%s owner %q: vrf %d: %w", family, owner, PK(&key).vrf(), err)
 		}
 		pruned++
@@ -277,11 +368,15 @@ func pruneUnlistedHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners
 // cleanup (headend.PruneOwner) runs it after removing the owner's listed
 // entries, so an owner leaves nothing behind.
 func (m *MapOperations) PruneUnlistedHeadendV4(owner OwnerTag) (int, error) {
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
 	return pruneUnlistedHeadend[HeadendV4Key](m.objs.HeadendV4Map, m.headendV4Owners, owner, "v4")
 }
 
 // PruneUnlistedHeadendV6 is the IPv6 counterpart of PruneUnlistedHeadendV4.
 func (m *MapOperations) PruneUnlistedHeadendV6(owner OwnerTag) (int, error) {
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
 	return pruneUnlistedHeadend[HeadendV6Key](m.objs.HeadendV6Map, m.headendV6Owners, owner, "v6")
 }
 

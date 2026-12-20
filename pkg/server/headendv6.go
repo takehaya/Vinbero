@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"connectrpc.com/connect"
@@ -104,7 +103,13 @@ func (s *Headendv6Server) Headendv6Delete(
 	}
 
 	for _, prefix := range req.Msg.TriggerPrefixes {
-		if err := s.mapOps.DeleteHeadendV6In(vrfID, prefix, bpf.OwnerRPC); err != nil {
+		// A prefix without an entry of its own is reported, not counted as
+		// deleted: a broader prefix that covers it stays and still matches.
+		existed, err := s.mapOps.DeleteHeadendV6Existed(vrfID, prefix, bpf.OwnerRPC)
+		if err == nil && !existed {
+			err = fmt.Errorf("%s: no headend v6 entry for %s", v1.ReasonNotFound, prefix)
+		}
+		if err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
 				TriggerPrefix: prefix,
 				Reason:        err.Error(),
@@ -181,12 +186,11 @@ func (s *Headendv6Server) Headendv6Get(
 	if err != nil {
 		return nil, headendVRFError(err)
 	}
-	entry, err := s.mapOps.GetHeadendV6In(vrfID, req.Msg.TriggerPrefix)
+	// Exactly the prefix asked for: the LPM lookup would answer with an
+	// entry of a broader prefix covering it.
+	entry, err := s.mapOps.GetHeadendV6Exact(vrfID, req.Msg.TriggerPrefix)
 	if err != nil {
-		if errors.Is(err, bpf.ErrInvalidHeadendPrefix) {
-			return nil, connect.NewError(connect.CodeInvalidArgument, err)
-		}
-		return nil, connect.NewError(connect.CodeNotFound, err)
+		return nil, headendGetError(err)
 	}
 
 	resp := &v1.Headendv6GetResponse{

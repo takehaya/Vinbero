@@ -238,6 +238,8 @@ message Headendv4CreateResponse {
   repeated OperationError errors = 2;
 }
 
+// A prefix without an entry of its own comes back in errors with a reason
+// that starts with "not found", even when a broader prefix covers it.
 message Headendv4DeleteRequest {
   repeated string trigger_prefixes = 1;
   string vrf_name = 2; // VRF of every prefix above; empty or "global" = the global VRF
@@ -255,6 +257,8 @@ message Headendv4ListResponse {
   repeated Headendv4 headendv4s = 1;
 }
 
+// Get answers with the entry of exactly trigger_prefix, or NotFound; an
+// entry of a broader prefix that covers it does not answer.
 message Headendv4GetRequest {
   string trigger_prefix = 1;
   string vrf_name = 2; // empty or "global" = the global VRF
@@ -315,6 +319,8 @@ message Headendv6CreateResponse {
   repeated OperationError errors = 2;
 }
 
+// A prefix without an entry of its own comes back in errors with a reason
+// that starts with "not found", even when a broader prefix covers it.
 message Headendv6DeleteRequest {
   repeated string trigger_prefixes = 1;
   string vrf_name = 2; // VRF of every prefix above; empty or "global" = the global VRF
@@ -332,6 +338,8 @@ message Headendv6ListResponse {
   repeated Headendv6 headendv6s = 1;
 }
 
+// Get answers with the entry of exactly trigger_prefix, or NotFound; an
+// entry of a broader prefix that covers it does not answer.
 message Headendv6GetRequest {
   string trigger_prefix = 1;
   string vrf_name = 2; // empty or "global" = the global VRF
