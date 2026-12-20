@@ -13,6 +13,7 @@ import (
 	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
@@ -196,15 +197,15 @@ func parseInputGrant(ctxName string, g *v1.CplaneInputGrant, families []bgp.Fami
 		familySet[f] = true
 	}
 	for _, raw := range g.RouteTargets {
-		rt, e := gp.ParseRouteTarget(raw)
+		// Every form Parse accepts has an 8-byte encoding. The 20-byte IPv6
+		// Address Specific one (RFC 5701) travels in another attribute, which
+		// pathRouteTargets does not read: granted, it would match no route.
+		rt, e := vpnid.Parse(raw)
 		if e != nil {
-			return inputGrant{}, e
+			return inputGrant{}, fmt.Errorf("input %q: route target %w", ctxName, e)
 		}
-		data, e := rt.Serialize()
-		if e != nil {
-			return inputGrant{}, e
-		}
-		grant.rts[string(data)] = true
+		data := rt.RouteTarget()
+		grant.rts[string(data[:])] = true
 	}
 	for _, raw := range g.Prefixes {
 		p, e := inputPrefix(raw, false)

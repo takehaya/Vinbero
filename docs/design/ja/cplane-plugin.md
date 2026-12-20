@@ -1135,6 +1135,11 @@ MUP と EVPN の context input envelope には grants を入れていません�
 grants は context 登録の plugin も同じ関数で読めるので、envelope の形式は
 変えずに済みます。
 
+context の grant の `route_targets` は、binding の RT と[同じ形](srv6_bgp.md#rd-と-rt-の書き方)で
+書きます。host は、経路の extended communities 属性にある 8 byte の値と比べます。IPv6 address を
+管理者にする route target (RFC 5701) は別の属性で運ばれ、どの経路にも一致しません。範囲に
+収まらない番号と同じく、登録時に拒否します。
+
 SDK の `routes.View` と `resolve.Engine` は、制限を指定しないと envelope の
 `max_paths` に合わせて保持する path の数、byte 数 (1 path あたり 2 KiB、最小 8 MiB)、
 評価の work (1 path あたり 256、最小 2^20) を決めます。MUP と EVPN の controller は
