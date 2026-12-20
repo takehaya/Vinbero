@@ -83,7 +83,7 @@ COMP_CWORD=$(($# - 1))
 printf -v COMP_LINE '%s ' "$@"
 COMP_LINE=${COMP_LINE% }
 COMP_POINT=${#COMP_LINE}
-if ((BASH_VERSINFO[0] < 4)); then
+if ((BASH_VERSINFO[0] < 4)) && (LC_ALL=C) 2>/dev/null; then
 	COMP_POINT=$(LC_ALL=C; echo "${#COMP_LINE}")
 fi
 if [[ -n ${completion_test_after-} ]]; then
@@ -333,7 +333,7 @@ func TestBashTabDoesNotEvaluateASubstitutionInTheProgram(t *testing.T) {
 // Bash before 4.4 takes an empty array for an unset variable, and bash 3.2
 // joins a slice of an array when IFS holds no space.
 func TestBashTabWithShellSettings(t *testing.T) {
-	for _, setup := range []string{"set -u", `IFS=$'\n'`, `readonly IFS=$'\n'`, "set -k"} {
+	for _, setup := range []string{"set -u", `IFS=$'\n'`, `readonly IFS=$'\n'`, "set -k", "readonly LC_ALL=C"} {
 		t.Run(setup, func(t *testing.T) {
 			sh := testShells()[0]
 			sh.setup = setup
