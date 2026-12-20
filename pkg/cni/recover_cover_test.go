@@ -141,7 +141,7 @@ func TestSweepDueDoesNotRepeatASweepRecordedWhileWaiting(t *testing.T) {
 	t0 := time.Now()
 	locked, release, holding := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
-		_ = s.withNodeLock(func() error {
+		_ = s.withMarkerLock(func() error {
 			close(locked)
 			<-release
 			return nil

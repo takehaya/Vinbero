@@ -2,9 +2,11 @@ package cni
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -90,6 +92,8 @@ type bindingDaemon struct {
 	inside inside
 }
 
+func (d *bindingDaemon) BindingReady(context.Context, Binding) (bool, error) { return false, nil }
+
 func (d *bindingDaemon) EnsureBinding(ctx context.Context, b Binding) error {
 	d.inside.enter()
 	defer d.inside.leave()
@@ -130,36 +134,87 @@ func TestFirstPodsOfAVRFBindOnce(t *testing.T) {
 	}
 }
 
-// bridgeNet counts the callers inside HardenBridge at once.
-type bridgeNet struct {
-	fakeNet
-	inside *inside
-}
-
-func (n bridgeNet) HardenBridge(bridge string) error {
-	n.inside.enter()
-	defer n.inside.leave()
-	time.Sleep(20 * time.Millisecond)
-	return n.fakeNet.HardenBridge(bridge)
-}
-
-// The bridge of an L2 bridge domain is hardened by one ADD at a time.
-func TestL2BridgeHardenedOneAtATime(t *testing.T) {
-	p, r, _ := newTestPlugin(t, "10.200.1.5/24")
-	in := &inside{}
-	p.Net = bridgeNet{fakeNet: fakeNet{r: r}, inside: in}
-	fns := make([]func(), 6)
-	for i := range fns {
-		a := testArgsL2(fmt.Sprintf("c%d", i), "")
-		fns[i] = func() {
-			if _, err := p.Add(a); err != nil {
-				t.Errorf("ADD %s: %v", a.ContainerID, err)
+// A vinberod that accepts connections and answers nothing holds each ADD for
+// its own RPC timeout, not one after the other, and another pod's DEL and
+// the outage marker wait for none of them.
+func TestHungDaemonHoldsADDsAtOnce(t *testing.T) {
+	for _, mode := range []string{ModeL3, ModeL2} {
+		t.Run(mode, func(t *testing.T) {
+			p, r, dir := newTestPlugin(t, "10.100.1.5/24")
+			gone := testArgs("gone", "tenant-a", 100, "")
+			if _, err := p.Add(gone); err != nil {
+				t.Fatal(err)
 			}
-		}
+			const n = 8
+			r.hangFor = 300 * time.Millisecond
+			r.hangOnly = map[string]bool{"vrf-show": true, "bd-verify": true}
+			var delTook time.Duration
+			fns := []func(){func() {
+				time.Sleep(50 * time.Millisecond) // while the ADDs wait
+				t0 := time.Now()
+				if err := p.Del(gone); err != nil {
+					t.Errorf("DEL: %v", err)
+				}
+				(&Store{Dir: dir}).unreachableSince(t0, t0)
+				delTook = time.Since(t0)
+			}}
+			for i := range n {
+				a := testArgs(fmt.Sprintf("c%d", i), "tenant-a", 100, "")
+				if mode == ModeL2 {
+					a = testArgsL2(a.ContainerID, "")
+				}
+				fns = append(fns, func() {
+					if _, err := p.Add(a); !daemonUnreachable(err) {
+						t.Errorf("ADD against a hung vinberod = %v", err)
+					}
+				})
+			}
+			start := time.Now()
+			runAll(fns...)
+			if took := time.Since(start); took > n*r.hangFor/2 {
+				t.Errorf("%d ADDs took %v; one after the other would take %v", n, took, n*r.hangFor)
+			}
+			if delTook > r.hangFor/2 {
+				t.Errorf("another pod's DEL and the outage marker took %v while the ADDs waited", delTook)
+			}
+		})
 	}
-	runAll(fns...)
-	if in.most.Load() != 1 {
-		t.Errorf("%d ADDs hardened the bridge at once", in.most.Load())
+}
+
+// A command that cannot get a lock fails after lockWait and says which lock
+// it waited for.
+func TestLockWaitEnds(t *testing.T) {
+	old := lockWait
+	lockWait = 50 * time.Millisecond
+	t.Cleanup(func() { lockWait = old })
+	p, _, dir := newTestPlugin(t, "10.100.1.5/24")
+	s := &Store{Dir: dir}
+	args := testArgs("c1", "tenant-a", 100, "")
+
+	lock, err := s.LockAttachment("c1", "net1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Del(args); !errors.Is(err, errLockBusy) || !strings.Contains(err.Error(), s.lockPath("c1", "net1")) {
+		t.Errorf("DEL of a locked attachment = %v", err)
+	}
+	s.releaseAttachment(lock, "c1", "net1")
+
+	err = s.withNodeLock(context.Background(), func() error {
+		_, err := p.Add(args)
+		return err
+	})
+	if !errors.Is(err, errLockBusy) || !strings.Contains(err.Error(), nodeLockFile) {
+		t.Errorf("ADD of a missing VRF while the node lock is held = %v", err)
+	}
+	// A VRF that is there takes no node lock.
+	p.Daemon("").(*fakeDaemon).ready = true
+	err = s.withNodeLock(context.Background(), func() error {
+		_, err := p.Add(args)
+		return err
+	})
+	if err != nil {
+		t.Errorf("ADD of an existing VRF while the node lock is held: %v", err)
 	}
 }
 
@@ -357,7 +412,7 @@ func TestOlderPluginCommandExcludesNewOnes(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Store{Dir: dir}
-	old, err := s.flockFile(compatLockFile, unix.LOCK_EX)
+	old, err := s.flockFile(context.Background(), compatLockFile, unix.LOCK_EX)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +458,7 @@ func TestLateAnswerKeepsANewerOutage(t *testing.T) {
 	s := &Store{Dir: t.TempDir()}
 	asked := time.Now()
 	failed := asked.Add(100 * time.Millisecond)
-	if err := s.withNodeLock(func() error { s.writeOutage(failed, failed); return nil }); err != nil {
+	if err := s.withMarkerLock(func() error { s.writeOutage(failed, failed); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	s.reachable(asked)

@@ -251,7 +251,7 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 		return nil, err
 	}
 
-	if err := store.withNodeLock(func() error { return provisionVRF(ctx, daemon, conf) }); err != nil {
+	if err := provisionVRF(ctx, daemon, store, conf); err != nil {
 		return nil, err
 	}
 	if err := p.Net.EnslaveHost(a.HostVeth, conf.VRF); err != nil {
@@ -299,20 +299,29 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 }
 
 // provisionVRF makes sure of the VRF and, when the network configuration
-// carries one, its BGP binding. Both are a check, then a create or a bind,
-// shared by every pod of the VRF: run it under the node lock, so a second
-// first pod checks the binding the first one made instead of binding again
-// (VrfBgpBind replaces an existing binding).
-func provisionVRF(ctx context.Context, daemon Daemon, conf *NetConf) error {
-	if err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID); err != nil {
+// carries one, its BGP binding. Every pod of the VRF shares them, and all
+// but the first find them in place: that is checked without a lock, so ADDs
+// that find vinberod hung wait for it at once, not one after the other.
+// What is missing is checked again and made under the node lock, so a
+// second first pod checks the binding the first one made instead of binding
+// again (VrfBgpBind replaces an existing binding).
+func provisionVRF(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
+	b := conf.binding()
+	ready, err := daemon.VRFReady(ctx, conf.VRF, conf.TableID)
+	if err != nil {
 		return err
 	}
-	if !conf.WantsBinding() {
-		return nil
+	if ready && b != nil {
+		ready, err = daemon.BindingReady(ctx, *b)
 	}
-	return daemon.EnsureBinding(ctx, Binding{
-		VRF: conf.VRF, RD: conf.RD, RTs: conf.RTs, Locator: conf.Locator,
-		MaxPrefixes: conf.MaxPrefixes, Redistribute: []string{"static"},
+	if err != nil || ready {
+		return err
+	}
+	return store.withNodeLock(ctx, func() error {
+		if err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID); err != nil || b == nil {
+			return err
+		}
+		return daemon.EnsureBinding(ctx, *b)
 	})
 }
 

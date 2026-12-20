@@ -137,13 +137,14 @@ CNI 1.1 の GC (`cni.dev/valid-attachments`) には対応しません。containe
 
 ADD / DEL / CHECK は、その attachment (container ID と interface 名) の lock を、始めから終わりまで持ちます。lock は `dataDir/locks/` の attachment ごとの file の flock で、同じ attachment の command は 1 つずつ進み、記録、veth、アドレス、vinberod の状態が混ざりません。IPAM plugin の process もこの lock を引き継ぎます。runtime が期限切れで plugin だけを kill すると、kernel が IPAM の process も止め (`PR_SET_PDEATHSIG`)、lock はその process が終わった後に外れます。そのため、次の DEL が終わった後に、残った IPAM の process が lease を書くことはありません。別の attachment の command は、IPAM と vinberod の RPC を含めて並行に進みます。IPAM plugin はもともと並行する command に耐え (runtime は別の pod の CNI を同時に呼びます)、vinberod は RPC を自分で 1 つずつ処理します。
 
-複数の attachment が共有するものだけは、`dataDir` の lock (`dataDir/.node.lock`) を短く持って 1 つずつ行います。
+複数の attachment が共有するものは、`dataDir` の 2 つの lock で守ります。
 
-- VRF と binding の確認と作成 (`VrfShow` と `VrfCreate`、`VrfBgpList` と `VrfBgpBind`)。`VrfShow` には `skip_member_check` を付け、vinberod に host の interface をすべて読ませません ([vrf.md](vrf.md))。同じ VRF の最初の pod が同時に来ても、bind するのは 1 つで、残りは既存の binding を確かめます (`VrfBgpBind` は既存の binding を置き換えるためです)
-- L2 mode の bridge domain の確認、binding、bridge の hardening
-- 停止の印 (`.daemon-unreachable`) と掃除の印 (`.swept`) の読み書き
+- `.node.lock` は、VRF と binding の作成 (`VrfCreate` と `VrfBgpBind`) を 1 つずつ行うための lock です。ADD は先に lock を取らずに `VrfShow` と `VrfBgpList` で確かめ、足りないものがあるときだけ lock を取り、確かめ直してから作ります。同じ VRF の最初の pod が同時に来ても、bind するのは 1 つで、残りは既存の binding を確かめます (`VrfBgpBind` は既存の binding を置き換えるためです)。確認は lock の外なので、応答しない vinberod に同時に来た ADD は、それぞれの timeout だけ待ち、1 つずつ順に待つことはありません。`VrfShow` には `skip_member_check` を付け、vinberod に host の interface をすべて読ませません ([vrf.md](vrf.md))
+- `.marker.lock` は、停止の印 (`.daemon-unreachable`) と掃除の印 (`.swept`) を読み書きするための lock です。持つのは file を読み書きする間だけで、RPC をまたぎません。そのため、attachment を片付ける command が、別の command の RPC を待つことはありません
 
-attachment の lock を持ったまま `dataDir` の lock を取ることはありますが、逆はありません。掃除は別の attachment の lock を待たずに取るので、lock どうしが待ち合うことはありません。attachment の記録が無くなった command は、lock を離す前に lock の file を消します。同じ file で待っていた command は、lock を取った後に file が消えていれば開き直すので、1 つの attachment の lock を 2 つの command が同時に持つことはありません。
+L2 mode の bridge domain の確認と bridge の hardening は lock を取りません。hardening は決まった値を書くだけなので、同時に行っても結果は同じです。
+
+attachment の lock を持ったまま `dataDir` の lock を取ることはありますが、逆はありません。`dataDir` の 2 つの lock を同時に持つこともありません。掃除は別の attachment の lock を待たずに取るので、lock どうしが待ち合うことはありません。どの lock も、待つのは 1 分までです (ADD の `VrfCreate` の前の lock は、停止中なら配線の締切まで)。取れなければ、command は待った lock の path を含むエラーで失敗します。attachment の記録が無くなった command は、lock を離す前に lock の file を消します。同じ file で待っていた command は、lock を取った後に file が消えていれば開き直すので、1 つの attachment の lock を 2 つの command が同時に持つことはありません。
 
 前の版の plugin は、command の全体で `dataDir/.lock` を排他で持ちます。この版の command は `.lock` を共有で全体に持つので、この版どうしは並行に進み、upgrade の途中で前の版の command と同時に動くことはありません。
 

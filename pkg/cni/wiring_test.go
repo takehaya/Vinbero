@@ -30,14 +30,14 @@ type recorder struct {
 	fail string
 	// down makes every vinberod RPC fail as an unreachable vinberod does;
 	// upAfter, when set, ends that after so many more RPCs. hangFor makes
-	// EnsureVRF, EnsureBridgeDomain, DeviceDetach and VrfAcRemove hang that
+	// VRFReady, EnsureVRF, EnsureBridgeDomain, DeviceDetach and VrfAcRemove hang that
 	// long (vinberod's RPC timeout), or until their context ends, and fail
 	// with DeadlineExceeded.
 	down    bool
 	upAfter int
 	hangFor time.Duration
 	// hangOnly, when set, limits hangFor to the RPCs it names
-	// ("vrf-create", "bd-verify", "device-detach", "ac-remove").
+	// ("vrf-show", "vrf-create", "bd-verify", "device-detach", "ac-remove").
 	hangOnly map[string]bool
 	// links are the host veths the fake netlink has (CreateVeth adds,
 	// DeleteVeth removes).
@@ -215,8 +215,21 @@ type fakeDaemon struct {
 	circuits map[string]uint32
 	// keepsAC answers VrfAcAdd as a vinberod without remove_with_interface.
 	keepsAC bool
+	// ready: the VRF and its binding are there.
+	ready bool
 }
 
+// VRFReady and BindingReady find nothing, unless ready is set, so ADDs go on
+// to EnsureVRF and EnsureBinding.
+func (f *fakeDaemon) VRFReady(ctx context.Context, name string, _ uint32) (bool, error) {
+	if err := f.r.hang(ctx, "vrf-show"); err != nil {
+		return false, err
+	}
+	return f.ready, f.r.do("rpc vrf-show %s", name)
+}
+func (f *fakeDaemon) BindingReady(_ context.Context, b Binding) (bool, error) {
+	return f.ready, f.r.do("rpc vrf-bgp-list %s", b.VRF)
+}
 func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) error {
 	if err := f.r.hang(ctx, "vrf-create"); err != nil {
 		return err
@@ -341,6 +354,7 @@ func TestAddWiresInOrder(t *testing.T) {
 		"veth /var/run/netns/c1 net1 " + host + " mtu=1436",
 		"pod-txcsum-off /var/run/netns/c1 net1",
 		"pod net1 10.100.1.5 routes=[10.100.0.0/16] gw=02:00:00:00:00:01",
+		"rpc vrf-show tenant-a",
 		"rpc vrf-create tenant-a 100",
 		"rpc vrf-bgp-bind tenant-a 65000:100 LOC1",
 		"enslave " + host + " tenant-a",

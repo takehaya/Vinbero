@@ -1,6 +1,7 @@
 package cni
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -18,14 +19,17 @@ import (
 // concurrent commands (runtimes call CNI for different pods at once), and
 // vinberod serializes its RPCs.
 //
-// What several attachments share is guarded by the directory's node lock,
-// held only around it (withNodeLock): making sure of the VRF and its
-// binding (a check, then a create or a bind that would otherwise race),
-// the L2 bridge domain and its hardening, and the outage and sweep markers.
-// A command takes the node lock only while it holds its attachment lock,
-// never the other way round, and never takes the node lock twice. The sweep
-// takes other attachments' locks without waiting (tryLockAttachment), so it
-// cannot deadlock with them.
+// What several attachments share is guarded by two locks of the directory,
+// held only around it. The node lock (withNodeLock) is for making a VRF or
+// a binding that a check without a lock found missing: a check, then a
+// create or a bind that would otherwise race. Its holder may wait for
+// vinberod. The marker lock (withMarkerLock) is for the outage and sweep
+// markers; its holder only reads and writes small files, so a command that
+// undoes an attachment never waits behind another command's RPC. A command
+// takes them only while it holds its attachment lock, never the other way
+// round, and never one while it holds the other. The sweep takes other
+// attachments' locks without waiting (tryLockAttachment), so it cannot
+// deadlock with them. Waiting for any lock ends after lockWait.
 //
 // An older plugin holds the directory's .lock exclusively for its whole
 // command and knows nothing of attachment locks. A command holds .lock
@@ -38,7 +42,13 @@ import (
 const (
 	compatLockFile = ".lock"
 	nodeLockFile   = ".node.lock"
+	markerLockFile = ".marker.lock"
 )
+
+// lockWait is how long a command waits for a lock before it fails: less
+// than the kubelet waits for a sandbox, so the command still reports what it
+// waited for. Tests shorten it.
+var lockWait = time.Minute
 
 // attachmentLock is a held attachment lock and the shared .lock under it.
 type attachmentLock struct {
@@ -47,25 +57,26 @@ type attachmentLock struct {
 	compat *os.File
 }
 
-// errLockBusy: another command holds the attachment lock.
-var errLockBusy = errors.New("attachment lock is held")
+// errLockBusy: another command holds the lock.
+var errLockBusy = errors.New("held by another command")
 
 func (s *Store) lockPath(containerID, ifName string) string {
 	return filepath.Join(s.Dir, "locks", containerID+"_"+ifName+".lock")
 }
 
 // LockAttachment takes .lock shared and then the attachment's lock, waiting
-// while an older plugin's command or another command of the attachment
-// holds them, and records when the command began (lockedAt).
+// (lockWait) while an older plugin's command or another command of the
+// attachment holds them, and records when the command began (lockedAt).
 func (s *Store) LockAttachment(containerID, ifName string) (*attachmentLock, error) {
 	if err := checkKey(containerID, ifName); err != nil {
 		return nil, err
 	}
-	compat, err := s.flockFile(compatLockFile, unix.LOCK_SH)
+	ctx := context.Background()
+	compat, err := s.flockFile(ctx, compatLockFile, unix.LOCK_SH)
 	if err != nil {
 		return nil, err
 	}
-	l, err := s.lockAttachment(containerID, ifName, true)
+	l, err := s.lockAttachment(ctx, containerID, ifName, unix.LOCK_EX)
 	if err != nil {
 		_ = compat.Close()
 		return nil, err
@@ -78,10 +89,10 @@ func (s *Store) LockAttachment(containerID, ifName string) (*attachmentLock, err
 // tryLockAttachment takes the attachment's lock if no command holds it;
 // errLockBusy otherwise.
 func (s *Store) tryLockAttachment(containerID, ifName string) (*attachmentLock, error) {
-	return s.lockAttachment(containerID, ifName, false)
+	return s.lockAttachment(context.Background(), containerID, ifName, unix.LOCK_EX|unix.LOCK_NB)
 }
 
-func (s *Store) lockAttachment(containerID, ifName string, wait bool) (*attachmentLock, error) {
+func (s *Store) lockAttachment(ctx context.Context, containerID, ifName string, how int) (*attachmentLock, error) {
 	if err := checkKey(containerID, ifName); err != nil {
 		return nil, err
 	}
@@ -89,21 +100,13 @@ func (s *Store) lockAttachment(containerID, ifName string, wait bool) (*attachme
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create %s: %w", filepath.Dir(path), err)
 	}
-	how := unix.LOCK_EX
-	if !wait {
-		how |= unix.LOCK_NB
-	}
 	for {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			return nil, err
 		}
-		if err := unix.Flock(int(f.Fd()), how); err != nil {
-			_ = f.Close()
-			if errors.Is(err, unix.EWOULDBLOCK) {
-				return nil, errLockBusy
-			}
-			return nil, fmt.Errorf("lock %s: %w", path, err)
+		if err := flock(ctx, f, how); err != nil {
+			return nil, err
 		}
 		// A command that is done with an attachment removes its lock file
 		// before it lets go (releaseAttachment). A lock taken on the
@@ -141,9 +144,19 @@ func (s *Store) releaseAttachment(l *attachmentLock, containerID, ifName string)
 	}
 }
 
-// withNodeLock runs fn holding the directory's node lock.
-func (s *Store) withNodeLock(fn func() error) error {
-	f, err := s.flockFile(nodeLockFile, unix.LOCK_EX)
+// withNodeLock runs fn holding the directory's node lock. It waits for the
+// lock until ctx ends, if that is before lockWait.
+func (s *Store) withNodeLock(ctx context.Context, fn func() error) error {
+	return s.withLock(ctx, nodeLockFile, fn)
+}
+
+// withMarkerLock runs fn holding the directory's marker lock.
+func (s *Store) withMarkerLock(fn func() error) error {
+	return s.withLock(context.Background(), markerLockFile, fn)
+}
+
+func (s *Store) withLock(ctx context.Context, name string, fn func() error) error {
+	f, err := s.flockFile(ctx, name, unix.LOCK_EX)
 	if err != nil {
 		return err
 	}
@@ -152,7 +165,7 @@ func (s *Store) withNodeLock(fn func() error) error {
 }
 
 // flockFile opens a lock file of the directory and flocks it (how).
-func (s *Store) flockFile(name string, how int) (*os.File, error) {
+func (s *Store) flockFile(ctx context.Context, name string, how int) (*os.File, error) {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create %s: %w", s.Dir, err)
 	}
@@ -160,9 +173,37 @@ func (s *Store) flockFile(name string, how int) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := unix.Flock(int(f.Fd()), how); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("lock %s: %w", f.Name(), err)
+	if err := flock(ctx, f, how); err != nil {
+		return nil, err
 	}
 	return f, nil
+}
+
+// flock locks f (how), waiting until ctx ends but at most lockWait. On an
+// error it closes f: errLockBusy for a lock held by another command, when
+// how has LOCK_NB or the wait is over.
+func flock(ctx context.Context, f *os.File, how int) error {
+	ctx, cancel := context.WithTimeout(ctx, lockWait)
+	defer cancel()
+	start := time.Now()
+	for delay := time.Millisecond; ; delay = min(2*delay, 50*time.Millisecond) {
+		err := unix.Flock(int(f.Fd()), how|unix.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			_ = f.Close()
+			return fmt.Errorf("lock %s: %w", f.Name(), err)
+		}
+		if how&unix.LOCK_NB != 0 {
+			_ = f.Close()
+			return errLockBusy
+		}
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			_ = f.Close()
+			return fmt.Errorf("lock %s: %w after waiting %v", f.Name(), errLockBusy, time.Since(start).Round(time.Millisecond))
+		}
+	}
 }

@@ -62,7 +62,7 @@ func warnf(format string, args ...any) {
 // ADD, an RPC that hung) must not end the outage.
 func (s *Store) unreachableSince(tried, now time.Time) time.Time {
 	start := tried
-	err := s.withNodeLock(func() error {
+	err := s.withMarkerLock(func() error {
 		if ongoing, ok := s.ongoingOutage(now); ok {
 			start = ongoing
 		}
@@ -108,7 +108,7 @@ func (s *Store) outageContext(ctx context.Context, t time.Time) (context.Context
 // stillUnreachable records that vinberod was unreachable at t, in the
 // outage unreachableSince began.
 func (s *Store) stillUnreachable(t time.Time) {
-	err := s.withNodeLock(func() error {
+	err := s.withMarkerLock(func() error {
 		if start, _, ok := s.readOutage(); ok && !start.After(t) {
 			s.writeOutage(start, t)
 		}
@@ -132,8 +132,8 @@ func (s *Store) readOutage() (start, last time.Time, ok bool) {
 }
 
 // writeOutage replaces the marker in one rename, so a command reading it
-// without the node lock (ongoingOutage) sees the old or the new content.
-// Callers hold the node lock.
+// without the marker lock (ongoingOutage) sees the old or the new content.
+// Callers hold the marker lock.
 func (s *Store) writeOutage(start, last time.Time) {
 	p := filepath.Join(s.Dir, unreachableMarker)
 	tmp := p + ".tmp"
@@ -155,7 +155,7 @@ func (s *Store) reachable(since time.Time) {
 	if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	err := s.withNodeLock(func() error {
+	err := s.withMarkerLock(func() error {
 		if _, last, ok := s.readOutage(); ok && last.After(since) {
 			return nil
 		}
@@ -171,7 +171,7 @@ func (s *Store) reachable(since time.Time) {
 
 // sweepDue reports whether the last sweep is interval or more before t (or
 // after t: the clock was set back), and if so records t as this sweep's
-// time. Concurrent commands agree under the node lock, so one of them
+// time. Concurrent commands agree under the marker lock, so one of them
 // sweeps. Without a due sweep (the common case) it takes no lock.
 func (s *Store) sweepDue(t time.Time, interval time.Duration) bool {
 	p := filepath.Join(s.Dir, sweptMarker)
@@ -183,7 +183,7 @@ func (s *Store) sweepDue(t time.Time, interval time.Duration) bool {
 		return false
 	}
 	due := false
-	err := s.withNodeLock(func() error {
+	err := s.withMarkerLock(func() error {
 		if recent() {
 			return nil
 		}

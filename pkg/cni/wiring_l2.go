@@ -16,7 +16,7 @@ import (
 // tenant and on the data plane, so a pod frame is never classified as global
 // (vrf 0) or forwarded before the bridge domain owns it.
 func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf *NetConf, args *skel.CmdArgs, a *Attachment, tmpIf string) (*current.Result, error) {
-	if err := store.withNodeLock(func() error { return p.provisionBridgeDomain(ctx, daemon, conf) }); err != nil {
+	if err := p.provisionBridgeDomain(ctx, daemon, store, conf); err != nil {
 		return nil, vethNotCreatedError{err}
 	}
 
@@ -68,19 +68,24 @@ func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf 
 }
 
 // provisionBridgeDomain makes sure of the bridge domain, its binding and
-// the bridge's hardening, which every pod of the bridge domain shares: run
-// it under the node lock (see provisionVRF).
-func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, conf *NetConf) error {
+// the bridge's hardening, which every pod of the bridge domain shares. Only
+// making the binding takes the node lock (see provisionVRF): the rest is a
+// check, and fixed settings that ADDs at once write alike.
+func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
 	// The bridge domain is declared in the node's vinberod config. Fail the
 	// ADD if the facet or binding is not there: the plugin never creates one.
 	if err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID); err != nil {
 		return err
 	}
-	if conf.WantsBinding() {
-		if err := daemon.EnsureBinding(ctx, Binding{
-			VRF: conf.VRF, RD: conf.RD, RTs: conf.RTs, Locator: conf.Locator, MaxPrefixes: conf.MaxPrefixes,
-		}); err != nil {
+	if b := conf.binding(); b != nil {
+		ready, err := daemon.BindingReady(ctx, *b)
+		if err != nil {
 			return err
+		}
+		if !ready {
+			if err := store.withNodeLock(ctx, func() error { return daemon.EnsureBinding(ctx, *b) }); err != nil {
+				return err
+			}
 		}
 	}
 	// Close the bridge's path into the host stack before any pod port joins
