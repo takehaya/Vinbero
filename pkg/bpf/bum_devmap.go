@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"sync"
@@ -106,15 +107,12 @@ type UplinkResolver func(q UplinkQuery) (BumUplink, error)
 // unresolved next hop to the kernel the way the main program's XDP_PASS
 // does, so without this a peer that only gets BUM would wait for other
 // traffic to resolve its uplink's next hop. Static entries (permanent,
-// noarp) and managed ones are left as they are.
+// noarp) and managed ones are left as they are; an entry made managed here
+// is marked vinberod's (neighProtocol). ReleaseNeighResolved gives it up.
 func KeepNeighResolved(ifindex uint32, ip net.IP) error {
 	// The encapsulation next-hop keeper never gives back a BUM next hop.
 	bumNeighClaims.Store(neighKey(ifindex, ip), struct{}{})
-	family := netlink.FAMILY_V6
-	if ip.To4() != nil {
-		family = netlink.FAMILY_V4
-	}
-	neighs, err := netlink.NeighList(int(ifindex), family)
+	neighs, err := listNeighbours(int(ifindex), ipFamily(ip))
 	if err != nil {
 		return fmt.Errorf("list neighbours of %d: %w", ifindex, err)
 	}
@@ -122,15 +120,12 @@ func KeepNeighResolved(ifindex uint32, ip net.IP) error {
 		if !n.IP.Equal(ip) {
 			continue
 		}
-		if n.State&(netlink.NUD_PERMANENT|netlink.NUD_NOARP) != 0 || n.FlagsExt&netlink.NTF_EXT_MANAGED != 0 {
+		if neighStatic(n.Neigh) || neighManaged(n.Neigh) {
 			return nil
 		}
 		break
 	}
-	if err := netlink.NeighSet(&netlink.Neigh{
-		LinkIndex: int(ifindex), Family: family, IP: ip,
-		State: netlink.NUD_NONE, Flags: netlink.NTF_EXT_LEARNED, FlagsExt: netlink.NTF_EXT_MANAGED,
-	}); err != nil {
+	if err := setNeighManaged(ifindex, ip, true); err != nil {
 		return fmt.Errorf("make neighbour %s on %d managed: %w", ip, ifindex, err)
 	}
 	return nil
@@ -154,7 +149,14 @@ type BumDevmapSync struct {
 	logger    *zap.Logger
 	// keepNeigh, when set, keeps each flood slot's next hop resolved
 	// (KeepNeighResolved): the next hop the probe chose, so per ECMP member.
-	keepNeigh func(ifindex uint32, nexthop net.IP) error
+	// releaseNeigh, when set, gives up one no slot uses any more
+	// (ReleaseNeighResolved). neighsOf holds the next hops each BD's slots
+	// keep, and kept their union as of the last release
+	// (releaseUnusedNeighsLocked).
+	keepNeigh    func(ifindex uint32, nexthop net.IP) error
+	releaseNeigh func(ifindex uint32, nexthop net.IP)
+	neighsOf     map[uint16]map[string]BumUplink
+	kept         map[string]BumUplink
 	// unserved holds the xdp-mode BDs the sync leaves on the tc path,
 	// with the reason (unservable), so the change is logged once.
 	unserved map[uint16]string
@@ -226,6 +228,8 @@ func NewBumDevmapSync(objs *BpfObjects, modeOf func(uint16) uint8, uplink Uplink
 		unserved: map[uint16]string{},
 		excluded: map[bdSlot]string{},
 		failed:   map[uint16]struct{}{},
+		neighsOf: map[uint16]map[string]BumUplink{},
+		kept:     map[string]BumUplink{},
 		built:    map[uint16]builtDevmaps{},
 
 		resyncPoll: bumUplinkResyncPoll,
@@ -273,6 +277,32 @@ func (s *BumDevmapSync) SetNeighKeeper(keep func(ifindex uint32, nexthop net.IP)
 	s.mu.Unlock()
 }
 
+// SetNeighRelease installs the hook that gives up a next hop no flood slot
+// keeps resolved any more (ReleaseNeighResolved); nil disables it.
+func (s *BumDevmapSync) SetNeighRelease(release func(ifindex uint32, nexthop net.IP)) {
+	s.mu.Lock()
+	s.releaseNeigh = release
+	s.mu.Unlock()
+}
+
+// releaseUnusedNeighsLocked gives up the next hops the slots kept resolved
+// at the last call and keep no more. A rebuild that fails leaves what its
+// BD keeps as it was.
+func (s *BumDevmapSync) releaseUnusedNeighsLocked() {
+	now := map[string]BumUplink{}
+	for _, ups := range s.neighsOf {
+		maps.Copy(now, ups)
+	}
+	if s.releaseNeigh != nil {
+		for key, up := range s.kept {
+			if _, still := now[key]; !still {
+				s.releaseNeigh(up.Ifindex, up.Nexthop)
+			}
+		}
+	}
+	s.kept = now
+}
+
 // devmapVal is struct bpf_devmap_val as written from userspace.
 type devmapVal struct {
 	Ifindex uint32
@@ -286,6 +316,7 @@ func (s *BumDevmapSync) SyncBD(bdID uint16) error {
 	if bdID == 0 {
 		return nil
 	}
+	defer s.releaseUnusedNeighsLocked()
 	acs, err := s.scanACs()
 	if err != nil {
 		return s.failBDLocked(bdID, err)
@@ -805,12 +836,15 @@ func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[st
 	if s.keepNeigh == nil {
 		return
 	}
+	ups := map[string]BumUplink{}
+	s.neighsOf[bd] = ups
 	for _, sl := range slots {
 		for _, up := range append([]BumUplink{{Ifindex: sl.uplink, Nexthop: sl.nexthop}}, sl.others...) {
 			if up.Nexthop == nil {
 				continue
 			}
-			key := fmt.Sprintf("%d/%s", up.Ifindex, up.Nexthop)
+			key := neighKey(up.Ifindex, up.Nexthop)
+			ups[key] = up
 			if _, dup := seen[key]; dup {
 				continue
 			}
@@ -839,6 +873,7 @@ func (s *BumDevmapSync) clearBDLocked(bdID uint16, reason string) error {
 	s.noteServedLocked(bdID, reason)
 	delete(s.built, bdID)
 	if reason == "" { // no xdp-mode BD left to retry the slots of
+		delete(s.neighsOf, bdID) // nor to keep the next hops of
 		for key := range s.excluded {
 			if key.bd == bdID {
 				delete(s.excluded, key)
@@ -921,6 +956,7 @@ func (s *BumDevmapSync) scanACs() (map[uint16][]bumAC, error) {
 func (s *BumDevmapSync) SyncAll() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.releaseUnusedNeighsLocked()
 
 	acs, err := s.scanACs()
 	if err != nil {
@@ -932,6 +968,9 @@ func (s *BumDevmapSync) SyncAll() error {
 		bds[bd] = struct{}{}
 	}
 	for bd := range s.failed { // one whose ACs are gone still needs clearing
+		bds[bd] = struct{}{}
+	}
+	for bd := range s.neighsOf { // and one whose next hops are still kept
 		bds[bd] = struct{}{}
 	}
 	var outerKey uint32

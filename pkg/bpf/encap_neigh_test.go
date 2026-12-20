@@ -387,33 +387,46 @@ func TestEncapNeighKeeperMainAndRuleNexthops(t *testing.T) {
 
 type fakeNeighTable struct {
 	entries map[string]netlink.Neigh // "ifindex/ip"
-	lists   int
-	sets    []string
-	dels    []string
+	// ours are the entries marked vinberod's (neighProtocol).
+	ours  map[string]bool
+	lists int
+	sets  []string
+	dels  []string
 }
 
 func (f *fakeNeighTable) ops() neighOps {
 	return neighOps{
-		list: func(ifindex, family int) ([]netlink.Neigh, error) {
+		list: func(ifindex, family int) ([]neighEntry, error) {
 			f.lists++
-			var out []netlink.Neigh
-			for _, n := range f.entries {
-				if n.LinkIndex == ifindex {
-					out = append(out, n)
+			var out []neighEntry
+			for key, n := range f.entries {
+				if ifindex == 0 || n.LinkIndex == ifindex {
+					e := neighEntry{Neigh: n}
+					if f.ours[key] {
+						e.Protocol = neighProtocol
+					}
+					out = append(out, e)
 				}
 			}
 			return out, nil
 		},
-		setManaged: func(ifindex uint32, ip net.IP) error {
+		setManaged: func(ifindex uint32, ip net.IP, mine bool) error {
 			key := neighKey(ifindex, ip)
 			f.sets = append(f.sets, key)
 			f.entries[key] = netlink.Neigh{LinkIndex: int(ifindex), IP: ip, FlagsExt: netlink.NTF_EXT_MANAGED, Flags: netlink.NTF_EXT_LEARNED}
+			if mine {
+				if f.ours == nil {
+					f.ours = map[string]bool{}
+				}
+				f.ours[key] = true
+			}
 			return nil
 		},
 		del: func(n netlink.Neigh) error {
 			key := neighKey(uint32(n.LinkIndex), n.IP)
 			f.dels = append(f.dels, key)
 			delete(f.entries, key)
+			delete(f.ours, key)
 			return nil
 		},
 	}
@@ -1088,7 +1101,7 @@ func TestEncapNeighKeeperRetriesRelease(t *testing.T) {
 	oldKey := neighKey(2, net.ParseIP("fe80::1"))
 	ops := nt.ops()
 	failList, failDel := true, true
-	k.neigh.list = func(ifindex, family int) ([]netlink.Neigh, error) {
+	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
 		if failList && ifindex == 2 {
 			return nil, errors.New("dump interrupted")
 		}

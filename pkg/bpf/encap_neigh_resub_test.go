@@ -36,15 +36,15 @@ type lockedNeighTable struct {
 func (l *lockedNeighTable) ops() neighOps {
 	in := l.nt.ops()
 	return neighOps{
-		list: func(ifindex, family int) ([]netlink.Neigh, error) {
+		list: func(ifindex, family int) ([]neighEntry, error) {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			return in.list(ifindex, family)
 		},
-		setManaged: func(ifindex uint32, ip net.IP) error {
+		setManaged: func(ifindex uint32, ip net.IP, mine bool) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()
-			return in.setManaged(ifindex, ip)
+			return in.setManaged(ifindex, ip, mine)
 		},
 		del: func(n netlink.Neigh) error {
 			l.mu.Lock()

@@ -232,6 +232,7 @@ func setupBumXDP(obj *bpf.BpfObjects, mapOps *bpf.MapOperations, l2 *config.L2Co
 	}
 	bs := bpf.NewBumDevmapSync(obj, l2.EffectiveBumMode, nil, logger)
 	bs.SetNeighKeeper(bpf.KeepNeighResolved)
+	bs.SetNeighRelease(bpf.ReleaseNeighResolved)
 	bs.SetNativeXDP(native)
 	mapOps.SetBumDevmapSync(bs)
 	logger.Info("BUM replication in XDP enabled",

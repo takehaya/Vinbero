@@ -127,7 +127,7 @@ func TestEncapNeighKeeperRetriesAFailedPass(t *testing.T) {
 		return main, nil
 	}
 	set := k.neigh.setManaged
-	k.neigh.setManaged = func(ifindex uint32, ip net.IP) error {
+	k.neigh.setManaged = func(ifindex uint32, ip net.IP, mine bool) error {
 		mu.Lock()
 		fail := setFails > 0
 		if fail {
@@ -137,7 +137,7 @@ func TestEncapNeighKeeperRetriesAFailedPass(t *testing.T) {
 		if fail {
 			return unix.ENOMEM
 		}
-		return set(ifindex, ip)
+		return set(ifindex, ip, mine)
 	}
 	if _, err := k.Sweep(); err != nil {
 		t.Fatal(err)
