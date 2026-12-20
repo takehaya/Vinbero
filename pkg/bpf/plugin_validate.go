@@ -444,6 +444,10 @@ func knownSubprogNames(ins asm.Instructions) map[string]struct{} {
 type roViolation struct {
 	insIdx  int
 	mapName string
+	// arg is the argument register a call writes the map through, and call
+	// names what is called. arg is R0 for a store instruction.
+	arg  asm.Register
+	call string
 	// fatal marks a violation that must never be warn-downgraded: an
 	// integrity-map write, or a main-body store whose target could not be
 	// resolved (fail-closed, since a lost provenance cannot be proven to
@@ -458,12 +462,7 @@ type roRegisterIdentity struct {
 	seeded  bool
 }
 
-type roStepResult struct {
-	mutatesMap bool
-	mapName    string
-}
-
-func stepROStore(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) roStepResult {
+func stepROStore(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) {
 	cls := in.OpCode.Class()
 	isLoadAcquire := cls == asm.StXClass && in.OpCode.Mode() == asm.AtomicMode &&
 		in.OpCode.AtomicOp() == loadAcqAtomicOp
@@ -473,37 +472,32 @@ func stepROStore(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) 
 			regs[dst] = roRegisterIdentity{}
 		}
 	}
-	return roStepResult{}
 }
 
-func stepROCall(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) roStepResult {
-	r1 := regs[1]
-	result := roStepResult{mapName: r1.mapName}
+func stepROCall(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) {
+	ret := roRegisterIdentity{}
 	if in.IsBuiltinCall() {
 		fn := asm.BuiltinFunc(in.Constant)
-		result.mutatesMap = isMapMutateHelper(fn)
 		if fn == asm.FnMapLookupElem || fn == asm.FnMapLookupPercpuElem {
-			regs[0] = r1
-		} else {
-			regs[0] = roRegisterIdentity{}
+			ret = regs[1]
 		}
-	} else {
-		regs[0] = roRegisterIdentity{}
 	}
+	regs[0] = ret
 	for r := 1; r <= 5; r++ {
 		regs[r] = roRegisterIdentity{}
 	}
-	return result
 }
 
 // stepRORegisters applies one instruction's register transfer rules.
-func stepRORegisters(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) roStepResult {
+func stepRORegisters(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) {
 	cls := in.OpCode.Class()
 	if cls == asm.StClass || cls == asm.StXClass {
-		return stepROStore(in, regs)
+		stepROStore(in, regs)
+		return
 	}
 	if in.OpCode.JumpOp() == asm.Call {
-		return stepROCall(in, regs)
+		stepROCall(in, regs)
+		return
 	}
 	op := in.OpCode
 	if (cls == asm.ALU64Class || cls == asm.ALUClass) &&
@@ -511,15 +505,15 @@ func stepRORegisters(in asm.Instruction, regs *[roRegisterCount]roRegisterIdenti
 		src, dst := int(in.Src), int(in.Dst)
 		if dst >= 0 && dst < len(regs) && src >= 0 && src < len(regs) {
 			regs[dst] = regs[src]
-			return roStepResult{}
+			return
 		}
 	}
 	if cls != asm.LdClass && cls != asm.LdXClass && cls != asm.ALUClass && cls != asm.ALU64Class {
-		return roStepResult{}
+		return
 	}
 	dst := int(in.Dst)
 	if dst < 0 || dst >= len(regs) {
-		return roStepResult{}
+		return
 	}
 	if in.IsLoadFromMap() {
 		regs[dst] = roRegisterIdentity{mapName: in.Reference()}
@@ -527,7 +521,6 @@ func stepRORegisters(in asm.Instruction, regs *[roRegisterCount]roRegisterIdenti
 		(in.OpCode.ALUOp() != asm.Add && in.OpCode.ALUOp() != asm.Sub) {
 		regs[dst] = roRegisterIdentity{}
 	}
-	return roStepResult{}
 }
 
 // jumpTargetOffsets returns branch targets in raw BPF instruction units.
@@ -709,21 +702,74 @@ func checkStoreInstruction(
 	return roViolation{}, false
 }
 
-func checkCallMutation(step roStepResult, idx int, mainBody bool, roMaps map[string]struct{}) (roViolation, bool) {
-	if !step.mutatesMap {
-		return roViolation{}, false
+// checkCallWrites reports the maps a call writes through its arguments
+// (writtenArgs): any read-only map, and a map helper in the entry body whose
+// map cannot be resolved. Another argument that cannot be resolved is not
+// reported, because it is the stack buffer most helpers are called with.
+func checkCallWrites(
+	in asm.Instruction,
+	idx int,
+	regs *[roRegisterCount]roRegisterIdentity,
+	mainBody bool,
+	roMaps map[string]struct{},
+) []roViolation {
+	if in.OpCode.JumpOp() != asm.Call {
+		return nil
 	}
-	if step.mapName == "" {
-		if mainBody {
-			return roViolation{insIdx: idx, fatal: true}, true
+	var out []roViolation
+	written := writtenArgs(in)
+	for r := asm.R1; r <= asm.R5; r++ {
+		if !written.has(r) {
+			continue
 		}
-		return roViolation{}, false
+		mapName := regs[r].mapName
+		if mapName == "" {
+			if mainBody && r == asm.R1 && in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant)) {
+				out = append(out, roViolation{insIdx: idx, arg: r, call: callName(in), fatal: true})
+			}
+			continue
+		}
+		if _, ro := roMaps[mapName]; ro {
+			_, integrity := integrityMapNames[mapName]
+			out = append(out, roViolation{insIdx: idx, mapName: mapName, arg: r, call: callName(in), fatal: integrity})
+		}
 	}
-	if _, ro := roMaps[step.mapName]; ro {
-		_, integrity := integrityMapNames[step.mapName]
-		return roViolation{insIdx: idx, mapName: step.mapName, fatal: integrity}, true
+	return out
+}
+
+// callName names the callee of a helper or kfunc call for an error message.
+func callName(in asm.Instruction) string {
+	if in.IsBuiltinCall() {
+		return asm.BuiltinFunc(in.Constant).String()
 	}
-	return roViolation{}, false
+	if ref := in.Reference(); ref != "" {
+		return "kfunc " + ref
+	}
+	return "a kfunc"
+}
+
+// String describes the violation for the error the plugin author reads.
+func (v roViolation) String() string {
+	switch {
+	case v.mapName == "" && v.arg == asm.R0:
+		return fmt.Sprintf(
+			"instruction #%d: store target could not be resolved to a "+
+				"known map; a plugin-owned RW map write resolves to its "+
+				"map, so an unresolved store in the entry body is refused "+
+				"fail-closed rather than assumed safe", v.insIdx)
+	case v.mapName == "":
+		return fmt.Sprintf(
+			"instruction #%d: the map %s changes (argument %s) could not be "+
+				"resolved, which in the entry body is refused fail-closed "+
+				"rather than assumed safe", v.insIdx, v.call, v.arg)
+	case v.arg == asm.R0:
+		return fmt.Sprintf("instruction #%d: store into read-only map %q", v.insIdx, v.mapName)
+	default:
+		return fmt.Sprintf(
+			"instruction #%d: %s may write through argument %s, which points into read-only map %q; "+
+				"pass a stack variable and copy what you need",
+			v.insIdx, v.call, v.arg, v.mapName)
+	}
 }
 
 func formatROViolations(specName string, violations []roViolation) error {
@@ -733,17 +779,7 @@ func formatROViolations(specName string, violations []roViolation) error {
 		if v.fatal {
 			integrity = true
 		}
-		if v.mapName == "" {
-			details = append(details, fmt.Sprintf(
-				"instruction #%d: store target could not be resolved to a "+
-					"known map; a plugin-owned RW map write resolves to its "+
-					"map, so an unresolved store in the entry body is refused "+
-					"fail-closed rather than assumed safe", v.insIdx))
-		} else {
-			details = append(details, fmt.Sprintf(
-				"instruction #%d: store into read-only map %q",
-				v.insIdx, v.mapName))
-		}
+		details = append(details, v.String())
 	}
 	if integrity {
 		return fmt.Errorf(
@@ -774,6 +810,10 @@ func formatROViolations(specName string, violations []roViolation) error {
 // R1..R5 start with direct call-site map names; an RO map wins disagreements.
 // Seed-derived identities stop at branch targets, and nested calls propagate
 // for at most the kernel's eight call frames.
+//
+// A write is a store instruction or a call that writes through one of its
+// arguments (writtenArgs): bpf_map_update_elem on the map itself, and as well
+// bpf_xdp_load_bytes or bpf_fib_lookup with a pointer into a map's value.
 //
 // A resolved write to an RO map is flagged anywhere it occurs, so an
 // integrity-map write hidden in a noinline helper is caught, not only one in
@@ -811,10 +851,8 @@ func checkROWrites(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
 		if v, bad := checkStoreInstruction(in, i, &regs, mainBody, roMaps); bad {
 			violations = append(violations, v)
 		}
-		step := stepRORegisters(in, &regs)
-		if v, bad := checkCallMutation(step, i, mainBody, roMaps); bad {
-			violations = append(violations, v)
-		}
+		violations = append(violations, checkCallWrites(in, i, &regs, mainBody, roMaps)...)
+		stepRORegisters(in, &regs)
 	}
 	if len(violations) == 0 {
 		return nil

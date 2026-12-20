@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -22,5 +23,119 @@ func TestValidatePluginProgram_ForbiddenHelper_XdpAdjustMeta(t *testing.T) {
 	err := ValidatePluginProgram(prog, nil)
 	if err == nil || !strings.Contains(err.Error(), "bpf_xdp_adjust_meta") {
 		t.Fatalf("a subprogram calling bpf_xdp_adjust_meta must be refused by name, got: %v", err)
+	}
+}
+
+// helperArgSpec looks mapName up and calls fn with the value pointer (moved a
+// few bytes in) in argument register arg, and stack pointers in the others.
+func helperArgSpec(mapName string, call asm.Instruction, arg asm.Register) *ebpf.ProgramSpec {
+	lead := asm.Instructions{
+		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+		asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -4),
+		asm.FnMapLookupElem.Call(),
+		asm.JEq.Imm(asm.R0, 0, "done"),
+		asm.Mov.Reg(asm.R6, asm.R0),
+	}
+	for r := asm.R1; r <= asm.R5; r++ {
+		if r == arg {
+			lead = append(lead, asm.Mov.Reg(r, asm.R6), asm.Add.Imm(r, 4))
+			continue
+		}
+		lead = append(lead, asm.Mov.Reg(r, asm.RFP), asm.Add.Imm(r, -64))
+	}
+	lead = append(lead, call, asm.Mov.Imm(asm.R0, 0).WithSymbol("done"))
+	return roSpec("helper_arg", lead)
+}
+
+func kfuncCall(name string) asm.Instruction {
+	return asm.Instruction{
+		OpCode:   asm.OpCode(asm.JumpClass).SetJumpOp(asm.Call),
+		Src:      asm.PseudoKfuncCall,
+		Constant: -1,
+	}.WithReference(name)
+}
+
+// A helper that writes through a pointer argument writes the map the pointer
+// points into, as a store would. The argument is named in the error.
+func TestValidatePluginROWrites_HelperOutputIntoROMapRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call asm.Instruction
+		arg  asm.Register
+	}{
+		{"xdp_load_bytes", asm.FnXdpLoadBytes.Call(), asm.R3},
+		{"fib_lookup", asm.FnFibLookup.Call(), asm.R2},
+		{"check_mtu", asm.FnCheckMtu.Call(), asm.R3},
+		{"map_peek_elem", asm.FnMapPeekElem.Call(), asm.R2},
+		{"snprintf", asm.FnSnprintf.Call(), asm.R1},
+		{"strtol", asm.FnStrtol.Call(), asm.R4},
+		{"probe_read_kernel", asm.FnProbeReadKernel.Call(), asm.R1},
+		{"dynptr_from_mem", asm.FnDynptrFromMem.Call(), asm.R1},
+		{"dynptr_read", asm.FnDynptrRead.Call(), asm.R1},
+		{"unlisted_helper", asm.FnGetStack.Call(), asm.R2},
+		{"kfunc", kfuncCall("bpf_dynptr_slice"), asm.R3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Every read-only map, integrity map or not: fdb_map and
+			// tailcall_ctx_map have no BPF_F_RDONLY_PROG at all, and on
+			// kernels up to 6.18 bpf_fib_lookup writes the others too.
+			for mapName := range roSet() {
+				err := ValidatePluginProgram(helperArgSpec(mapName, tc.call, tc.arg), roSet())
+				if !errors.Is(err, ErrPluginROWrite) {
+					t.Fatalf("%s: want ErrPluginROWrite, got: %v", mapName, err)
+				}
+				if !strings.Contains(err.Error(), mapName) || !strings.Contains(err.Error(), "argument "+tc.arg.String()) {
+					t.Errorf("error should name %s and argument %s, got: %v", mapName, tc.arg, err)
+				}
+				_, integrity := integrityMapNames[mapName]
+				if got := errors.Is(err, ErrPluginIntegrityMapWrite); got != integrity {
+					t.Errorf("%s: fatal under ro_enforce=warn = %v, want %v", mapName, got, integrity)
+				}
+			}
+		})
+	}
+}
+
+// The same helpers with the pointer where they only read, and with a
+// plugin-owned map, must pass.
+func TestValidatePluginROWrites_HelperInputFromROMapAllowed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mapName string
+		call    asm.Instruction
+		arg     asm.Register
+	}{
+		{"lookup_key", "sid_aux_map", asm.FnMapLookupElem.Call(), asm.R2},
+		{"xdp_store_bytes", "headend_v6_map", asm.FnXdpStoreBytes.Call(), asm.R3},
+		{"csum_diff", "headend_v6_map", asm.FnCsumDiff.Call(), asm.R3},
+		{"ringbuf_output", "tailcall_ctx_map", asm.FnRingbufOutput.Call(), asm.R2},
+		{"stale_register", "tailcall_ctx_map", asm.FnGetPrandomU32.Call(), asm.R3},
+		{"owned_load_bytes", "plugin_counter_map", asm.FnXdpLoadBytes.Call(), asm.R3},
+		{"scratch_fib_lookup", "scratch_map", asm.FnFibLookup.Call(), asm.R2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidatePluginProgram(helperArgSpec(tc.mapName, tc.call, tc.arg), roSet()); err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+		})
+	}
+}
+
+// The pointer may also reach the helper as an argument of a subprogram.
+func TestValidatePluginROWrites_HelperOutputInSubprogramRejected(t *testing.T) {
+	main := lookupAndCall("tailcall_ctx_map", "fill", "fill_done")
+	main = append(main, callToSymbol(SymTailcallEpilogue), asm.Return())
+	sub := asm.Instructions{
+		asm.Mov.Reg(asm.R3, asm.R1).WithSymbol("fill"),
+		asm.Mov.Imm(asm.R2, 0),
+		asm.Mov.Imm(asm.R4, 4),
+		asm.FnXdpLoadBytes.Call(),
+		asm.Return(),
+	}
+	err := ValidatePluginProgram(buildSpec("sub_fill", ebpf.XDP, append(main, sub...)), roSet())
+	if !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Fatalf("want ErrPluginIntegrityMapWrite, got: %v", err)
 	}
 }

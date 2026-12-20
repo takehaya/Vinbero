@@ -1,0 +1,136 @@
+package bpf
+
+import (
+	"github.com/cilium/ebpf/asm"
+)
+
+// helperArgs is a set of helper argument positions; bit n-1 is argument Rn.
+type helperArgs uint8
+
+const (
+	argR1 helperArgs = 1 << iota
+	argR2
+	argR3
+	argR4
+	argR5
+
+	argsNone helperArgs = 0
+	argsAll             = argR1 | argR2 | argR3 | argR4 | argR5
+)
+
+// has reports whether the set contains argument register r (R1..R5).
+func (a helperArgs) has(r asm.Register) bool {
+	return r >= asm.R1 && r <= asm.R5 && a&(1<<(r-asm.R1)) != 0
+}
+
+// helperWrittenArgs lists, for the helpers an XDP program can call, the
+// arguments through which the helper writes: an output buffer, an object it
+// changes in place (a timer, a lock), or the map a map helper mutates. The
+// other positions are scalars, the context, callbacks, and memory the helper
+// only reads, so a pointer into a read-only map may stand there.
+//
+// The positions come from what the helper does, not from the argument type the
+// verifier checks: up to Linux 6.18 bpf_fib_lookup declares its params as
+// memory it reads, although it writes the answer into them, so the kernel does
+// not refuse a value of a BPF_F_RDONLY_PROG map there.
+//
+// A helper that is not listed counts as writing through all five
+// (helperWrites), so a helper added to the kernel stays refused with a pointer
+// into a read-only map until it is listed here.
+var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
+	asm.FnMapLookupElem:       argsNone,
+	asm.FnMapLookupPercpuElem: argsNone,
+	asm.FnMapUpdateElem:       argR1,
+	asm.FnMapDeleteElem:       argR1,
+	asm.FnMapPushElem:         argR1,
+	asm.FnMapPopElem:          argR1 | argR2,
+	asm.FnMapPeekElem:         argR2,
+	asm.FnForEachMapElem:      argsNone,
+	asm.FnTailCall:            argsNone,
+
+	asm.FnXdpAdjustHead:  argsNone,
+	asm.FnXdpAdjustTail:  argsNone,
+	asm.FnXdpGetBuffLen:  argsNone,
+	asm.FnXdpLoadBytes:   argR3,
+	asm.FnXdpStoreBytes:  argsNone,
+	asm.FnFibLookup:      argR2,
+	asm.FnCheckMtu:       argR3,
+	asm.FnCsumDiff:       argsNone,
+	asm.FnGetNetnsCookie: argsNone,
+
+	asm.FnSkLookupTcp:              argsNone,
+	asm.FnSkLookupUdp:              argsNone,
+	asm.FnSkcLookupTcp:             argsNone,
+	asm.FnSkRelease:                argsNone,
+	asm.FnTcpCheckSyncookie:        argsNone,
+	asm.FnTcpGenSyncookie:          argsNone,
+	asm.FnTcpRawGenSyncookieIpv4:   argsNone,
+	asm.FnTcpRawGenSyncookieIpv6:   argsNone,
+	asm.FnTcpRawCheckSyncookieIpv4: argsNone,
+	asm.FnTcpRawCheckSyncookieIpv6: argsNone,
+
+	asm.FnKtimeGetNs:        argsNone,
+	asm.FnKtimeGetBootNs:    argsNone,
+	asm.FnKtimeGetCoarseNs:  argsNone,
+	asm.FnKtimeGetTaiNs:     argsNone,
+	asm.FnJiffies64:         argsNone,
+	asm.FnGetPrandomU32:     argsNone,
+	asm.FnGetSmpProcessorId: argsNone,
+	asm.FnGetNumaNodeId:     argsNone,
+	asm.FnPerCpuPtr:         argsNone,
+	asm.FnThisCpuPtr:        argsNone,
+	asm.FnLoop:              argsNone,
+
+	asm.FnTracePrintk:        argsNone,
+	asm.FnTraceVprintk:       argsNone,
+	asm.FnSnprintf:           argR1,
+	asm.FnSnprintfBtf:        argR1,
+	asm.FnStrncmp:            argsNone,
+	asm.FnStrtol:             argR4,
+	asm.FnStrtoul:            argR4,
+	asm.FnProbeReadKernel:    argR1,
+	asm.FnProbeReadKernelStr: argR1,
+
+	asm.FnPerfEventOutput:      argsNone,
+	asm.FnRingbufOutput:        argsNone,
+	asm.FnRingbufReserve:       argsNone,
+	asm.FnRingbufSubmit:        argsNone,
+	asm.FnRingbufDiscard:       argsNone,
+	asm.FnRingbufQuery:         argsNone,
+	asm.FnRingbufReserveDynptr: argR4,
+	asm.FnRingbufSubmitDynptr:  argR1,
+	asm.FnRingbufDiscardDynptr: argR1,
+	asm.FnUserRingbufDrain:     argsNone,
+
+	// A dynptr over a map value is a second way to write that value, so the
+	// memory behind it counts as written.
+	asm.FnDynptrFromMem: argR1 | argR4,
+	asm.FnDynptrRead:    argR1,
+	asm.FnDynptrWrite:   argsNone,
+	asm.FnDynptrData:    argsNone,
+
+	asm.FnTimerInit:        argR1,
+	asm.FnTimerSetCallback: argR1,
+	asm.FnTimerStart:       argR1,
+	asm.FnTimerCancel:      argR1,
+	asm.FnSpinLock:         argR1,
+	asm.FnSpinUnlock:       argR1,
+	asm.FnKptrXchg:         argR1,
+}
+
+// writtenArgs returns the arguments through which the call in may write.
+// A call to another BPF function writes nothing by itself: its body is
+// scanned. A kfunc can write through any of its arguments, and its prototype
+// is not known here, so all five count.
+func writtenArgs(in asm.Instruction) helperArgs {
+	if in.IsFunctionCall() {
+		return argsNone
+	}
+	if !in.IsBuiltinCall() {
+		return argsAll
+	}
+	if args, ok := helperWrittenArgs[asm.BuiltinFunc(in.Constant)]; ok {
+		return args
+	}
+	return argsAll
+}

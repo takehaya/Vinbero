@@ -15,6 +15,7 @@
 |---|---|
 | `plugin.c` | 共有 read-only マップ `sid_function_map` の値を `bpf_map_lookup_elem()` で取得し、`action` フィールドを書き換える |
 | `metadata.c` | `__noinline` の関数で `bpf_xdp_adjust_meta()` を呼び、tc の ingress program が読む転送先を XDP metadata に書く |
+| `helper_write.c` | `tailcall_ctx_map` の値を `bpf_xdp_load_bytes()` の出力先に渡し、store 命令なしで SID の action と aux_index を書き換える |
 
 プラグインからは共有 read-only マップは **読み取り専用** です。コントロールプレーンの状態を
 プラグインが上書きすると、vinbero 全体の動作が壊れる可能性があります。検査は
