@@ -11,7 +11,7 @@ __{{prog}}_init_completion() {
 
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
-        local cur opts word words
+        local args cur opts prog word words
         COMPREPLY=()
         cur="${COMP_WORDS[COMP_CWORD]}"
         if declare -F _init_completion >/dev/null 2>&1; then
@@ -27,16 +27,22 @@ __{{prog}}_bash_autocomplete() {
                 return 0
             fi
         done
-        if [[ "$cur" == "-"* ]]; then
-            word="$cur"
-            if [[ "$word" == "--" ]]; then
-                word="-" # lists every flag; compgen keeps the long ones
-            fi
-            requestComp="${words[*]} ${word} --generate-bash-completion"
-        else
-            requestComp="${words[*]} --generate-bash-completion"
+        # The words are passed as typed, never evaluated: evaluating them would
+        # run their command substitutions, and a comment or an escape would
+        # hide the completion flag from the program, which then runs the command.
+        prog="${words[0]}"
+        if [[ "$prog" == "~/"* ]]; then
+            prog="$HOME/${prog:2}"
         fi
-        opts=$(eval "${requestComp}" 2>/dev/null)
+        # An alias, a quoted name or a path with a variable is not a file name.
+        type -P "$prog" >/dev/null || prog="{{prog}}"
+        args=("${words[@]:1}")
+        if [[ "$cur" == "--" ]]; then
+            args+=("-") # lists every flag; compgen keeps the long ones
+        elif [[ "$cur" == "-"* ]]; then
+            args+=("$cur")
+        fi
+        opts=$("$prog" "${args[@]}" --generate-bash-completion 2>/dev/null)
         COMPREPLY=($(compgen -W "${opts}" -- ${cur}))
         return 0
     fi

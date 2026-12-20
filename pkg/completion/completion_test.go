@@ -165,3 +165,36 @@ func TestTabAfterDoubleDashDoesNotRunTheCommand(t *testing.T) {
 		}
 	}
 }
+
+// The words of the line are data: no comment, substitution, quoting or escape
+// in them may take effect on TAB.
+func TestTabDoesNotEvaluateTheLine(t *testing.T) {
+	for _, sh := range testShells() {
+		for _, rest := range [][]string{
+			{"#", ""},
+			{"#", "note", "-"},
+			{`"--"`, ""},
+			{`\--`, "--"},
+			{"--vrf", "$(touch side-effect)", ""},
+			{"--vrf", "`touch side-effect`", "--"},
+			{`--vrf=a\`},
+		} {
+			line := append([]string{testProg, "sid", "delete", "--trigger-prefix", "fc00::1/128"}, rest...)
+			t.Run(fmt.Sprintf("%s/%s", sh.name, strings.Join(rest, " ")), func(t *testing.T) {
+				pressTab(t, sh, line...)
+			})
+		}
+	}
+}
+
+// Without evaluation the script itself resolves a program word that is not a
+// plain name or path.
+func TestBashTabResolvesTheProgram(t *testing.T) {
+	for _, prog := range []string{"~/" + testProg, "$HOME/" + testProg, `\` + testProg, "some-alias"} {
+		t.Run(prog, func(t *testing.T) {
+			if got := pressTab(t, testShells()[0], prog, "sid", ""); !slices.Contains(got, "delete") {
+				t.Errorf("TAB after %q sid offered %q, want delete among them", prog, got)
+			}
+		})
+	}
+}
