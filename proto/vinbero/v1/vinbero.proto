@@ -37,7 +37,8 @@ service SidFunctionService {
 //   - End.DX2V: table_id (VLAN cross-connect table scope)
 //   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding; End.B6 takes
 //     1 to 9 segments and H_INSERT or H_INSERT_RED, End.B6.Encaps 1 to 10 segments and
-//     H_ENCAPS or H_ENCAPS_RED; UNSPECIFIED runs H_INSERT or H_ENCAPS)
+//     H_ENCAPS or H_ENCAPS_RED; UNSPECIFIED runs H_INSERT or H_ENCAPS; End.B6.Encaps
+//     requires src_addr, the IPv6 source of the outer header, which End.B6 does not use)
 //   - End.X: nexthop (required, an IPv6 address)
 //   - End.M.GTP6.E: src_addr + dst_addr (required, IPv6 addresses of the outer header)
 //   - End/End.T: basic SRv6 transit, no extra fields needed

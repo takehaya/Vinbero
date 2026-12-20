@@ -2096,15 +2096,23 @@ func (s *SidFunctionServer) snapshotToProto(prefix string, snap bpf.SidSnapshot)
 	return sf
 }
 
+// policySrcAddr parses the src_addr of an End.B6 policy. End.B6.Encaps
+// writes it into the outer header it builds, so it must be an IPv6
+// address. The insert program of End.B6 never reads it: it may be left out,
+// and Get reports that as "::".
+func policySrcAddr(sidFunc *v1.SidFunction) ([bpf.IPv6AddrLen]uint8, error) {
+	if sidFunc.Action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS &&
+		(sidFunc.SrcAddr == "" || sidFunc.SrcAddr == "::") {
+		return [bpf.IPv6AddrLen]uint8{}, nil
+	}
+	return parseIPv6Address("src_addr", sidFunc.SrcAddr)
+}
+
 // buildPolicyEntry creates a HeadendEntry for the End.B6 policy map
 func (s *SidFunctionServer) buildPolicyEntry(sidFunc *v1.SidFunction) (*bpf.HeadendEntry, error) {
-	// An End.B6 policy may leave src_addr out, and Get reports that as "::".
-	var srcAddr [bpf.IPv6AddrLen]uint8
-	var err error
-	if sidFunc.SrcAddr != "" && sidFunc.SrcAddr != "::" {
-		if srcAddr, err = parseIPv6Address("src_addr", sidFunc.SrcAddr); err != nil {
-			return nil, err
-		}
+	srcAddr, err := policySrcAddr(sidFunc)
+	if err != nil {
+		return nil, err
 	}
 
 	segments, numSegments, err := parseSIDSegments(sidFunc.Segments)

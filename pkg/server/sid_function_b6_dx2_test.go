@@ -30,7 +30,7 @@ func TestProtoToEntryRefusesInoperableB6AndDX2(t *testing.T) {
 		encL2  = v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2
 	)
 	policy := func(a v1.Srv6LocalAction, n int, mode v1.Srv6HeadendBehavior) *v1.SidFunction {
-		return &v1.SidFunction{Action: a, TriggerPrefix: "fc00:1::1/128", Segments: b6Segments(n), HeadendMode: mode}
+		return &v1.SidFunction{Action: a, TriggerPrefix: "fc00:1::1/128", SrcAddr: "fc00:1::2", Segments: b6Segments(n), HeadendMode: mode}
 	}
 	for _, tc := range []struct {
 		sf *v1.SidFunction
