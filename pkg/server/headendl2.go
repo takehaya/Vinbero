@@ -356,8 +356,8 @@ func l2HeadendMode(mode v1.Srv6HeadendBehavior, allowPlugin bool) (uint8, error)
 // buildL2HeadendEntry builds an L2 entry with mode m and bridge domain
 // bdID. With encaps the data plane puts the entry's own source and segments
 // into the packets it sends, so they must name SRv6 nodes and there must be
-// a segment. Without it nothing reads them, and any value an earlier
-// version took still passes.
+// a segment. Without it no packet is sent with them, and any value an
+// earlier version took still passes.
 func buildL2HeadendEntry(srcAddrStr string, segments []string, m uint8, bdID uint32, encaps bool) (*bpf.HeadendEntry, error) {
 	if bdID > maxBdID {
 		return nil, fmt.Errorf("bd_id %d out of range (max %d)", bdID, maxBdID)
@@ -389,7 +389,7 @@ func buildL2HeadendEntry(srcAddrStr string, segments []string, m uint8, bdID uin
 // circuitEntry builds the entry of an L2 circuit. A circuit without a
 // bridge domain encapsulates every frame with its own source and segments.
 // A circuit in a bridge domain sends with those of the BD peers, so its
-// own are not read and may be left out.
+// own are not used for encapsulation and may be left out.
 func circuitEntry(headend *v1.HeadendL2) (*bpf.HeadendEntry, error) {
 	if headend.VlanId > maxVLANID {
 		return nil, fmt.Errorf("vlan_id %d out of range (0..%d)", headend.VlanId, maxVLANID)
