@@ -167,3 +167,23 @@ func TestLoadKeepsAnchorsAndMerges(t *testing.T) {
 		t.Error("merge with a null tag: enable_stats is off, want it on")
 	}
 }
+
+// TestLoadKeepsTheKeyBesideAMerge checks that a key the mapping gives itself,
+// which the checker accepts, keeps its value over a merged one.
+func TestLoadKeepsTheKeyBesideAMerge(t *testing.T) {
+	cfg, err := Load("vrfs:\n  <<: {default_deny: true}\n  !key \"default_deny\": false\n")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.VRFs.DefaultDeny || !cfg.VRFs.PolicyDeclared() {
+		t.Errorf("default_deny %v, policy declared %v; want false and true", cfg.VRFs.DefaultDeny, cfg.VRFs.PolicyDeclared())
+	}
+	cfg, err = Load("bgp:\n  global:\n    opaque_families:\n      - {name: &af \"<<\", afi: 1, safi: 220, fixed_len: 16, has_rd: true}\n  vrf_bindings:\n    - vrf_name: a\n      families:\n        <<: {vpnv4: {}}\n        *af : {route_targets: [{rt: \"65000:1\"}]}\n")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	fams := cfg.BGP.VrfBindings[0].Families
+	if _, ok := fams["vpnv4"]; !ok || len(fams["<<"].RouteTargets) != 1 {
+		t.Errorf("families = %+v, want vpnv4 and << with one route target", fams)
+	}
+}
