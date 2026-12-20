@@ -105,3 +105,27 @@ func TestDecodeSRv6SID_SkipsOtherAttributes(t *testing.T) {
 		t.Errorf("decodeSRv6SID = %q, want fd00:1:1::100", got)
 	}
 }
+
+// RFC 9252 Sec. 7: when a path carries several SRv6 L3 Service TLVs, all but
+// the first MUST be ignored. A first TLV with no usable SID leaves the path
+// without one; the second TLV must not supply the SID, the behavior or the
+// custom Sub-Sub-TLVs.
+func TestDecodeSRv6SID_IgnoresServiceTLVsAfterTheFirst(t *testing.T) {
+	second := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1:1::200"), gobgppkt.END_DT6,
+		&gobgppkt.PrefixSIDUnknownTLV{TLV: gobgppkt.TLV{Type: 2, Length: 1}, Value: []byte{7}})
+	psid := prefixSID(
+		l3ServiceTLV(&gobgppkt.SRv6InformationSubTLV{SID: []byte{1, 2, 3}}),
+		l3ServiceTLV(second),
+	)
+	attrs := []gobgppkt.PathAttributeInterface{psid}
+	label := vpnServiceLabel(0)
+	if got := decodeSRv6SID(attrs, label, gobgppkt.TLVTypeSRv6L3Service); got != "" {
+		t.Errorf("decodeSRv6SID = %q, want none", got)
+	}
+	if got := decodeEndpointBehavior(attrs, label, gobgppkt.TLVTypeSRv6L3Service); got != 0 {
+		t.Errorf("decodeEndpointBehavior = %#x, want 0", got)
+	}
+	if got := decodePrefixSIDSubSubTLVs(attrs, label, gobgppkt.TLVTypeSRv6L3Service); got != nil {
+		t.Errorf("decodePrefixSIDSubSubTLVs = %v, want nil", got)
+	}
+}
