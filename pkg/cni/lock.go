@@ -118,20 +118,28 @@ func (s *Store) lockAttachment(ctx context.Context, containerID, ifName string, 
 		// A command that is done with an attachment removes its lock file
 		// before it lets go (releaseAttachment). A lock taken on the
 		// removed file guards nothing: open the path again.
-		if sameFile(f, path) {
+		same, err := sameFile(f, path)
+		if same {
 			return &attachmentLock{f: f, path: path}, nil
 		}
 		_ = f.Close()
+		if err != nil {
+			return nil, fmt.Errorf("lock %s: %w", path, err)
+		}
 	}
 }
 
-func sameFile(f *os.File, path string) bool {
+// sameFile reports whether path still names the open file f.
+func sameFile(f *os.File, path string) (bool, error) {
 	fi, err := f.Stat()
 	if err != nil {
-		return false
+		return false, err
 	}
 	pi, err := os.Stat(path)
-	return err == nil && os.SameFile(fi, pi)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil && os.SameFile(fi, pi), err
 }
 
 // releaseAttachment lets go of the attachment's lock. When the attachment

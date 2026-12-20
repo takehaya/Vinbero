@@ -62,7 +62,7 @@ func TestSweepReleasesLeaseOfKilledADD(t *testing.T) {
 		rec  Attachment
 		conf []byte
 	}{
-		{"l3", Attachment{VRF: "tenant-a", TableID: 100}, testArgs("killed", "tenant-a", 100, "").StdinData},
+		{"l3", Attachment{VRF: "tenant-a", TableID: 100}, testArgs("killed", "tenant-a", 100, `,"mtu":1400`).StdinData},
 		{"l2", Attachment{Mode: ModeL2, VRF: "tenant-l2", Bridge: "br-l2", BdID: 100}, testArgsL2("killed", "").StdinData},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

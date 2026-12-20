@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -87,12 +88,16 @@ func TestSweepEndsWithItsBudget(t *testing.T) {
 }
 
 // hungIPAM answers no DEL of a gone pod until its context ends.
-type hungIPAM struct{ fakeIPAM }
+type hungIPAM struct {
+	fakeIPAM
+	hung *atomic.Int32
+}
 
 func (f hungIPAM) Del(ctx context.Context, typ string, conf []byte, o Owner) error {
 	if !strings.HasPrefix(o.ContainerID, "gone") {
 		return f.fakeIPAM.Del(ctx, typ, conf, o)
 	}
+	f.hung.Add(1)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -106,7 +111,8 @@ func (f hungIPAM) Del(ctx context.Context, typ string, conf []byte, o Owner) err
 func TestSweepEndsAHungIPAMDel(t *testing.T) {
 	sweepEvery(t, time.Hour)
 	p, r, dir := newTestPlugin(t, "10.100.1.5/24")
-	p.IPAM = hungIPAM{fakeIPAM{r: r, ip: "10.100.1.5/24"}}
+	var hung atomic.Int32
+	p.IPAM = hungIPAM{fakeIPAM{r: r, ip: "10.100.1.5/24"}, &hung}
 	addGone(t, p, r, ModeL3, 3)
 	shortSweep(t, 200*time.Millisecond, time.Second)
 	sweepInterval = 0
@@ -119,6 +125,21 @@ func TestSweepEndsAHungIPAMDel(t *testing.T) {
 	}
 	if left := goneLeft(t, dir, ModeL3); left != 3 {
 		t.Errorf("%d of 3 records left", left)
+	}
+	if hung.Load() != 1 {
+		t.Errorf("%d IPAM DELs hung, want the one that used up the time", hung.Load())
+	}
+
+	// Nor does an RPC that the sweep's end cuts off say anything about
+	// vinberod.
+	sweepBudget, sweepAsk = 100*time.Millisecond, 10*time.Second
+	r.hangFor = 10 * time.Second
+	r.hangOnly = map[string]bool{"device-detach": true, "ac-remove": true}
+	if _, err := p.Add(testArgs("new2", "tenant-a", 100, "")); err != nil {
+		t.Fatal(err)
+	}
+	if r.hangs != 1 {
+		t.Errorf("%d RPCs hung, want one", r.hangs)
 	}
 	if hasMarker(dir) {
 		t.Error("the sweep's own deadline was recorded as a vinberod outage")

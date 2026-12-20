@@ -187,8 +187,9 @@ func (p *Plugin) lease(ctx context.Context, store *Store, conf *NetConf, args *s
 // record stays, for DEL and the sweep, when the lease may still be there: the
 // plugin was killed (it may hang again, so IPAM DEL is left to them too), or
 // IPAM DEL failed as well. When the plugin itself answered both with an
-// error, the record goes: a configuration it refuses would fail every later
-// IPAM DEL alike.
+// error, and does not call the second transient, the record goes: a
+// configuration it refuses would fail every later IPAM DEL alike, and each
+// retry of the pod would leave one more record.
 func (p *Plugin) undoFailedIPAM(ctx context.Context, store *Store, a Attachment, u undo, addErr error) {
 	switch {
 	case errors.Is(addErr, errIPAMKilled):
@@ -199,7 +200,7 @@ func (p *Plugin) undoFailedIPAM(ctx context.Context, store *Store, a Attachment,
 		if err != nil {
 			warnf("release the address of container %s interface %s after the failed IPAM ADD: %v", a.ContainerID, a.IfName, err)
 		}
-		if err != nil && (!ipamAnswered(addErr) || !ipamAnswered(err)) {
+		if err != nil && (!ipamAnswered(addErr) || !ipamAnswered(err) || ipamSaysRetry(err)) {
 			return
 		}
 	}

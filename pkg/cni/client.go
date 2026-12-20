@@ -106,10 +106,13 @@ func NewDaemon(serverURL string) Daemon {
 
 // daemonUnreachable reports an error that says vinberod did not answer: no
 // connection (it is stopped or restarting) or no reply in time. Any other
-// error is vinberod's answer.
+// error is vinberod's answer. Of joined errors, one is enough.
 func daemonUnreachable(err error) bool {
 	if err == nil {
 		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		return slices.ContainsFunc(joined.Unwrap(), daemonUnreachable)
 	}
 	switch connect.CodeOf(err) {
 	case connect.CodeUnavailable, connect.CodeDeadlineExceeded:
