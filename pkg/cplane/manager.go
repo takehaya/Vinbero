@@ -230,8 +230,8 @@ type Manager struct {
 	// off. Guarded by mu.
 	restartDecided bool
 	// beforeLateLoss, when set, runs in the late escalation before the
-	// generation it read as current is marked lost. Tests only.
-	beforeLateLoss func(current *plugin)
+	// successor it read is marked lost. Tests only.
+	beforeLateLoss func(next *plugin)
 
 	// drainStop ends the loop that advances draining local SIDs
 	// (drainLoop); drainDone is closed when it has returned. Both are nil
@@ -294,6 +294,11 @@ type plugin struct {
 	resyncTimer   *time.Timer
 	resyncStopped bool
 	resyncWholeAt time.Time
+	// successor is the generation the registration that replaced this one
+	// installed. Only that registration can keep this generation's outputs,
+	// so a loss reported after it kept them is the successor's
+	// (replacedUnhandled). Guarded by Manager.mu.
+	successor *plugin
 }
 
 // ManagerConfig builds a Manager.
@@ -941,6 +946,9 @@ func (m *Manager) installPluginGeneration(
 	// stats sees this generation without a refusal its predecessor shows.
 	m.shareRefusalLocked(reg.Name, p.ops)
 	m.plugins[reg.Name] = p
+	if existed {
+		old.successor = p
+	}
 	p.firstStart = !m.ran[reg.Name]
 	m.ran[reg.Name] = true
 	p.cancel = cancel
@@ -2404,29 +2412,31 @@ func (m *Manager) replaced(p *plugin) bool {
 // replacedUnhandled handles an event, drop, trap or accepted delivery that
 // a replaced generation did not process: before the handoff decision it
 // makes the handoff unclean so the successor flushes; after a clean
-// decision it marks the current generation strictly lost and follows any
-// further replacement.
+// decision it marks the successor that kept the outputs strictly lost and
+// follows any further replacement that kept them in turn. It follows the
+// successor, not the name: a registration after an unregistration, which
+// removed what was handed over, inherits nothing of p.
 func (m *Manager) replacedUnhandled(p *plugin) {
 	if p.reg.Input == nil || !p.ops.markUnclean() {
 		return
 	}
 	m.mu.Lock()
-	current := m.plugins[p.name]
+	next := p.successor
 	hook := m.beforeLateLoss
 	m.mu.Unlock()
-	if current == nil || current == p || current.reg.Input == nil {
+	if next == nil || next == p || next.reg.Input == nil {
 		return
 	}
 	if hook != nil {
-		hook(current)
+		hook(next)
 	}
-	current.ops.noteStrictInputLoss()
-	if m.replaced(current) {
-		m.replacedUnhandled(current)
+	next.ops.noteStrictInputLoss()
+	if m.replaced(next) {
+		m.replacedUnhandled(next)
 		return
 	}
-	current.worker.owe()
-	m.repaySnapshotDebt(current)
+	next.worker.owe()
+	m.repaySnapshotDebt(next)
 }
 
 // WaitIdle blocks until every event accepted for the named plugin has been

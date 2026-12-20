@@ -178,6 +178,57 @@ func TestLateDropOnASuccessorThatDied(t *testing.T) {
 	}
 }
 
+// A drop reported late by the generation before an unregistration is no
+// loss of a later registration under the name: the unregistration removed
+// what that generation handed over, and the later one inherits nothing of
+// it, whether it runs or an unregistration of it failed in turn.
+func TestLateDropStopsAtASuccessfulUnregistration(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed_unregistration=%t", failed), func(t *testing.T) {
+			m, src, ops, deliver, emitted := lateDropAfterReplacement(t)
+			b := current(m)
+			if err := m.Unregister(context.Background(), b.name); err != nil {
+				t.Fatal(err)
+			}
+			src.mu.Lock()
+			src.snapshotErr = nil
+			src.mu.Unlock()
+			if err := m.Register(context.Background(), b.reg); err != nil {
+				t.Fatal(err)
+			}
+			c := current(m)
+			waitDelivered(t, m, c.name)
+			if !installed(ops, "10.1.0.0/24") {
+				t.Fatalf("setup: the new registration did not install its group: %v", v4(ops))
+			}
+			if failed {
+				ops.failDelete("10.1.0.0/24")
+				if err := m.Unregister(context.Background(), c.name); err == nil {
+					t.Fatal("setup: an unregistration whose flush failed succeeded")
+				}
+			}
+			var marked atomic.Bool
+			m.mu.Lock()
+			m.beforeLateLoss = func(next *plugin) { marked.Store(marked.Load() || next == c) }
+			m.mu.Unlock()
+			deliver()
+			<-emitted
+			if marked.Load() {
+				t.Fatal("the late loss was marked on the new registration")
+			}
+			if !installed(ops, "10.1.0.0/24") {
+				t.Fatalf("the late loss removed the new registration's group: %v", v4(ops))
+			}
+			if _, fault, pending := c.ops.InputState(); fault != "" || pending {
+				t.Fatalf("the late loss left fault %q, cleanup pending %t", fault, pending)
+			}
+			if c.ops.hasStrictInputFault() {
+				t.Fatal("the next registration would flush over the late loss")
+			}
+		})
+	}
+}
+
 // A loss that lands while the host is stopping the plugin, which waits for
 // a host operation holding the apply lock, does not replace the cause.
 func TestLossWhileThePluginDiesKeepsTheCause(t *testing.T) {
