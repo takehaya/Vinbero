@@ -18,11 +18,18 @@ const (
 	testProg = "completiontestprog"
 	// ranFileEnv names the file testApp writes when a command really runs.
 	ranFileEnv = "COMPLETION_TEST_RAN_FILE"
+	// guardedEnv makes the program run through Run, as vinbero does. By default
+	// it is a plain urfave/cli program, so the scripts are tested on their own.
+	guardedEnv = "COMPLETION_TEST_GUARDED"
 )
 
 func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == testProg {
-		if err := Run(testApp()); err != nil {
+		run := func(app *cli.App) error { return app.Run(os.Args) }
+		if os.Getenv(guardedEnv) != "" {
+			run = Run
+		}
+		if err := run(testApp()); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -36,7 +43,8 @@ func testApp() *cli.App {
 		EnableBashCompletion: true,
 		Flags:                []cli.Flag{&cli.StringFlag{Name: "server"}},
 		Commands: []*cli.Command{{
-			Name: "sid",
+			Name:  "sid",
+			Usage: "see `touch side-effect`",
 			Subcommands: []*cli.Command{{
 				Name: "delete",
 				Flags: []cli.Flag{
@@ -123,6 +131,7 @@ func pressTab(t *testing.T, sh testShell, line ...string) []string {
 		"COMPLETION_TEST_SETUP="+sh.setup,
 		"COMPLETION_TEST_SCRIPT="+sh.script,
 		ranFileEnv+"="+ranFile,
+		"BASH_ENV=",
 		"GORACE=atexit_sleep_ms=0", // each TAB starts the test binary again
 	)
 	var stderr strings.Builder
@@ -211,11 +220,12 @@ func TestTabResolvesTheProgram(t *testing.T) {
 		prog  string
 	}{
 		{"tilde", bash, "", "~/bin/" + testProg},
-		{"variable", bash, "", "$HOME/bin/" + testProg},
-		{"quoted variable", bash, "", `"${HOME}"/bin/` + testProg},
-		{"alias", bash, `alias ` + testProg + `="$HOME/bin/` + testProg + `"`, testProg},
+		{"variable", bash, "", `"$HOME"/bin/` + testProg},
+		{"variable in braces", bash, "", `"${HOME}/bin/` + testProg + `"`},
+		{"special characters", bash, `ln -s bin "$HOME/my tools, 道具"`, `~/my\ tools,\ 道具/` + testProg},
+		{"alias", bash, `alias ` + testProg + `='"$HOME/bin/` + testProg + `"'`, testProg},
 		// "cat" is also a file on PATH; the alias wins, as in the shell.
-		{"alias named like a file", bash, `alias cat="$HOME/bin/` + testProg + `"`, "cat"},
+		{"alias named like a file", bash, `alias cat='"$HOME/bin/` + testProg + `"'`, "cat"},
 		{"function", bash, function, testProg},
 		{"function in zsh", zsh, function, testProg},
 	} {
@@ -234,20 +244,40 @@ func TestBashTabDoesNotEvaluateASubstitutionInTheProgram(t *testing.T) {
 		"$(touch side-effect)/" + testProg,
 		"`touch side-effect`/" + testProg,
 		"${ touch side-effect; }/" + testProg,
-		"${X:-<(touch side-effect)}/" + testProg,
+		"${x@P}/" + testProg, // expands the value of x as a prompt
 	} {
 		t.Run(prog, func(t *testing.T) {
-			pressTab(t, testShells()[0], prog, "sid", "")
+			sh := testShells()[0]
+			sh.setup = `x='$(touch side-effect)'`
+			pressTab(t, sh, prog, "sid", "")
 		})
 	}
 }
 
-// Older bash versions take an empty array for an unset variable.
-func TestBashTabWithNounset(t *testing.T) {
-	sh := testShells()[0]
-	sh.setup = "set -u"
-	if got := pressTab(t, sh, testProg, ""); !slices.Contains(got, "sid") {
-		t.Errorf("TAB offered %q, want sid among them", got)
+// Bash before 4.4 takes an empty array for an unset variable, and bash 3.2
+// joins a slice of an array when IFS holds no space.
+func TestBashTabWithShellSettings(t *testing.T) {
+	for _, setup := range []string{"set -u", `IFS=$'\n'`} {
+		t.Run(setup, func(t *testing.T) {
+			sh := testShells()[0]
+			sh.setup = setup
+			if got := pressTab(t, sh, testProg, ""); !slices.Contains(got, "sid") {
+				t.Errorf("TAB offered %q, want sid among them", got)
+			}
+			if got := pressTab(t, sh, testProg, "sid", ""); !slices.Contains(got, "delete") {
+				t.Errorf("TAB after sid offered %q, want delete among them", got)
+			}
+		})
+	}
+}
+
+// With --help before the last word the program prints its help, and the usage
+// texts in it are no shell code.
+func TestTabDoesNotEvaluateTheHelpText(t *testing.T) {
+	for _, sh := range testShells() {
+		t.Run(sh.name, func(t *testing.T) {
+			pressTab(t, sh, testProg, "--help", "sid", "")
+		})
 	}
 }
 
@@ -263,7 +293,7 @@ PATH="$HOME/wrap:$PATH"`,
 	} {
 		for _, sh := range testShells() {
 			t.Run(sh.name+"/"+name, func(t *testing.T) {
-				sh.setup = setup
+				sh.setup = "export " + guardedEnv + "=1\n" + setup
 				got := pressTab(t, sh, testProg, "sid", "delete", "--trigger-prefix", "fc00::1/128", "-")
 				if !slices.Contains(got, "--vrf") {
 					t.Errorf("TAB offered %q, want --vrf among them", got)

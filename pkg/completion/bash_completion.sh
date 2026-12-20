@@ -12,6 +12,7 @@ __{{prog}}_init_completion() {
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
         local args cur opts prog word words
+        local IFS=$' \t\n'
         COMPREPLY=()
         cur="${COMP_WORDS[COMP_CWORD]}"
         if declare -F _init_completion >/dev/null 2>&1; then
@@ -20,8 +21,8 @@ __{{prog}}_bash_autocomplete() {
             __{{prog}}_init_completion -n "=:" || return
         fi
         words=("${words[@]:0:$cword}")
-        # The program completes only without a bare "--" among its arguments:
-        # with one it runs the command. Never call it with one.
+        # With a bare "--" among the arguments urfave/cli runs the command
+        # instead of completing it. Never pass one.
         for word in "${words[@]}"; do
             if [[ "$word" == "--" ]]; then
                 return 0
@@ -38,13 +39,16 @@ __{{prog}}_bash_autocomplete() {
         fi
         args+=("--generate-bash-completion")
         # The program word is evaluated, so that an alias, "~/" and a variable
-        # resolve as in the shell, unless it holds more than a plain path.
+        # resolve as in the shell, unless it may run something or is more than a
+        # path with plain variables.
         prog="${words[0]}"
-        if [[ "$prog" == *[!A-Za-z0-9_./~\$\{\}\"\'\\@%+-]* ]]; then
-            prog="{{prog}}"
-        fi
+        case "$prog" in
+            *[\`\(\;\&\|\<\>]* | *$'\n'* | *'$['* | *'${'*[!A-Za-z0-9_]*'}'*) prog="{{prog}}" ;;
+        esac
         opts=$(eval "$prog \"\${args[@]}\"" 2>/dev/null)
-        COMPREPLY=($(compgen -W "${opts}" -- ${cur}))
+        # Single quotes: compgen expands its word list, and would run a
+        # substitution in the text of $opts.
+        COMPREPLY=($(compgen -W '$opts' -- ${cur}))
         return 0
     fi
 }

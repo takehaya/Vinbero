@@ -8,8 +8,8 @@ _{{prog}}() {
 	local -a opts # Declare a local array
 	local current
 	current=${words[-1]} # -1 means "the last element"
-	# The program completes only without a bare "--" among its arguments: with
-	# one it runs the command. Never call it with one.
+	# With a bare "--" among the arguments urfave/cli runs the command instead of
+	# completing it. Never pass one.
 	if (( ${words[(ie)--]} < ${#words} )); then
 		_files
 		return
