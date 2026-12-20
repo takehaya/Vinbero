@@ -55,7 +55,8 @@ func parseDocument(s string) (*yaml.Node, error) {
 // the file. It runs apart from decoding rather than through
 // Decoder.KnownFields, which does not reach below a type with an
 // UnmarshalYAML of its own, has no room for ExtensionKeyPrefix and passes
-// over null keys.
+// over null keys. It names at most maxReported of them and counts the rest,
+// so the error stays small however many a file holds.
 func checkDocument(doc *yaml.Node) error {
 	c := checker{seen: map[visit]bool{}, reported: map[*yaml.Node]bool{}}
 	for _, root := range doc.Content {
@@ -64,8 +65,14 @@ func checkDocument(doc *yaml.Node) error {
 	if len(c.errs) == 0 {
 		return nil
 	}
+	if c.omitted > 0 {
+		c.errs = append(c.errs, fmt.Sprintf("and %d more", c.omitted))
+	}
 	return errors.New("invalid config:\n  " + strings.Join(c.errs, "\n  "))
 }
+
+// maxReported is the number of problems checkDocument names in its error.
+const maxReported = 20
 
 // visit is one node read as one type. Aliases can bring the walk to the same
 // one any number of times; it is checked once.
@@ -80,6 +87,8 @@ type checker struct {
 	// merge in is named once.
 	reported map[*yaml.Node]bool
 	errs     []string
+	// omitted counts the problems found after errs held maxReported.
+	omitted int
 }
 
 func (c *checker) report(n *yaml.Node, format string, args ...any) {
@@ -87,6 +96,10 @@ func (c *checker) report(n *yaml.Node, format string, args ...any) {
 		return
 	}
 	c.reported[n] = true
+	if len(c.errs) == maxReported {
+		c.omitted++
+		return
+	}
 	c.errs = append(c.errs, fmt.Sprintf("line %d: ", n.Line)+fmt.Sprintf(format, args...))
 }
 

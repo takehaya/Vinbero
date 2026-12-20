@@ -55,6 +55,30 @@ func TestLoadRefusesEmptyListItems(t *testing.T) {
 	})
 }
 
+// TestLoadNamesAtMostMaxReported checks that the error names the first
+// maxReported problems and counts the rest, so a file with many of them,
+// each under a long path, does not build an error far larger than itself.
+func TestLoadNamesAtMostMaxReported(t *testing.T) {
+	name := strings.Repeat("a", 4096)
+	doc := "bgp:\n  global:\n    opaque_families:\n      - {name: &af " + name +
+		", afi: 1, safi: 220, fixed_len: 16, has_rd: true}\n  vrf_bindings:\n    - vrf_name: a\n      families:\n        *af : {route_targets: [" +
+		strings.TrimSuffix(strings.Repeat("~, ", 256), ", ") + "]}\n"
+	_, err := Load(doc)
+	if err == nil {
+		t.Fatal("Load = nil, want an error")
+	}
+	msg := err.Error()
+	if got := strings.Count(msg, "has no value"); got != maxReported {
+		t.Errorf("Load names %d items, want %d", got, maxReported)
+	}
+	if want := "route_targets[19] has no value\n  and 236 more"; !strings.Contains(msg, want) {
+		t.Errorf("Load = %.200q..., want it to end with %q", msg, want)
+	}
+	if limit := (maxReported + 1) * (len(name) + 100); len(msg) > limit {
+		t.Errorf("error is %d bytes, want at most %d", len(msg), limit)
+	}
+}
+
 // TestLoadRefusesFractionsForIntegers checks that a fraction given to an
 // integer field stops Load rather than being cut to a value the range checks
 // then accept.
