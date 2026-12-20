@@ -521,7 +521,7 @@ func (d *Demux) ReplayBuiltinScoped(name string, families []bgp.Family, scope fu
 	deliver := func() error {
 		return d.SnapshotTo(families, func(ev bgp.RouteEvent) {
 			if !ev.IsWithdraw && target.wants(ev.Family) {
-				target.view.replayLocked(ev)
+				target.view.handleLocked(ev, false)
 			}
 		})
 	}
@@ -576,7 +576,7 @@ func (d *Demux) replay(c *consumer, families []bgp.Family) {
 	if c.view != nil {
 		c.view.mu.Lock()
 		defer c.view.mu.Unlock()
-		handler = c.view.replayLocked
+		handler = func(ev bgp.RouteEvent) { c.view.handleLocked(ev, false) }
 	}
 	want := families
 	if len(want) == 0 {
