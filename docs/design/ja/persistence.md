@@ -490,7 +490,7 @@ vinbero fdb flush --yes --keep-static # 動的学習だけ消す
 vinbero vt flush --yes --table-id 5  # 部分フラッシュ (table 単位)
 ```
 
-Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete` + aux 解放という流れ。`pin_maps: true` の場合、削除結果は kernel map に即反映されるので、**消したエントリは次回起動時にも戻りません**。rm -rf で pin dir を吹き飛ばすより、schema を保ったまま state だけクリアしたいときに使えます。
+Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete` + aux 解放という流れ。`pin_maps: true` の場合、削除結果は kernel map に即反映されるので、**消したエントリは pin した map からは戻りません**。ただし動的学習の FDB エントリは、Linux bridge に MAC が残っていれば、次回起動時に bridge から学習し直します。rm -rf で pin dir を吹き飛ばすより、schema を保ったまま state だけクリアしたいときに使えます。
 
 ### `BPF_F_RDONLY_PROG` への移行
 
