@@ -2032,7 +2032,9 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
 		s.populateServiceProto(sf, prefix, action, aux)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AN:
-		if name := bpf.SidAuxServiceNameData(aux); name != "" {
+		// An earlier version stored plugin_aux_raw bytes here, and one
+		// string that is not UTF-8 makes the whole response unencodable.
+		if name := strings.ToValidUTF8(bpf.SidAuxServiceNameData(aux), "\uFFFD"); name != "" {
 			sf.ServiceName = &name
 		}
 	}
