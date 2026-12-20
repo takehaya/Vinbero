@@ -395,6 +395,39 @@ func TestPrefixIsNormalizedBeforeLeasing(t *testing.T) {
 	}
 }
 
+// The tracker withdraws before it advertises, and the conformance harness has
+// no encoder to ask, so what the encoder refuses is refused here too.
+func TestNormalizeRefusesWhatTheEncoderRefuses(t *testing.T) {
+	vpnv6 := vpnRoute("2001:db8:1::/48", "fd00:2::1")
+	vpnv6.Family = bgp.FamilyVPNv6
+	unicast := AdvertisedRoute{Family: bgp.FamilyIPv6Unicast, Prefix: "2001:db8:1::/48", NextHop: "2001:db8::1"}
+
+	tests := []struct {
+		name    string
+		route   AdvertisedRoute
+		mutate  func(*AdvertisedRoute)
+		wantErr string
+	}{
+		{"VPNv4", vpnRoute("10.0.1.0/24", "fd00:2::1"), func(*AdvertisedRoute) {}, ""},
+		{"VPNv6", vpnv6, func(*AdvertisedRoute) {}, ""},
+		{"IPv6 unicast", unicast, func(*AdvertisedRoute) {}, ""},
+		{"IPv4-mapped VPNv6 prefix", vpnv6, func(r *AdvertisedRoute) { r.Prefix = "::ffff:10.0.0.0/120" }, "is not IPv6"},
+		{"IPv4-mapped unicast prefix", unicast, func(r *AdvertisedRoute) { r.Prefix = "::ffff:10.0.0.0/24" }, "prefix ::ffff:10.0.0.0/24 is not IPv6"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.mutate(&tc.route)
+			_, err := normalizeAdvertised(tc.route)
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("normalizeAdvertised: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("error = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // An endpoint behavior travels in the SID TLV, and the encoder builds that
 // TLV only when there is a SID. Accepting the pair silently drops the
 // codepoint the plugin asked for.

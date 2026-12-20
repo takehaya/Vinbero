@@ -58,6 +58,13 @@ func TestValidateVPNRoute(t *testing.T) {
 		{"unsupported family", func(r *bgp.VPNRoute) { r.Family = "test_unknown_family" }, "unsupported BGP family"},
 		{"unparsable RD", func(r *bgp.VPNRoute) { r.RD = "not-an-rd" }, "parse RD"},
 		{"unparsable prefix", func(r *bgp.VPNRoute) { r.Prefix = "not-a-prefix" }, "parse prefix"},
+		{"VPNv6 prefix", func(r *bgp.VPNRoute) { r.Family = bgp.FamilyVPNv6; r.Prefix = "2001:db8::/64" }, ""},
+		{"VPNv6 default route", func(r *bgp.VPNRoute) { r.Family = bgp.FamilyVPNv6; r.Prefix = "::/0" }, ""},
+		{"IPv6 prefix in VPNv4", func(r *bgp.VPNRoute) { r.Prefix = "2001:db8::/64" }, "is not IPv4"},
+		{"IPv6 default route in VPNv4", func(r *bgp.VPNRoute) { r.Prefix = "::/0" }, "is not IPv4"},
+		{"IPv4-mapped prefix in VPNv4", func(r *bgp.VPNRoute) { r.Prefix = "::ffff:10.0.0.0/120" }, "is not IPv4"},
+		{"IPv4 prefix in VPNv6", func(r *bgp.VPNRoute) { r.Family = bgp.FamilyVPNv6 }, "is not IPv6"},
+		{"IPv4-mapped prefix in VPNv6", func(r *bgp.VPNRoute) { r.Family = bgp.FamilyVPNv6; r.Prefix = "::ffff:10.0.0.0/120" }, "is not IPv6"},
 		{"unparsable route target", func(r *bgp.VPNRoute) { r.RTs = []string{"not-a-rt"} }, "parse RT"},
 		{"sub-sub-TLVs need a SID", func(r *bgp.VPNRoute) {
 			r.SRv6SID = ""
@@ -111,6 +118,9 @@ func TestValidateUnicastRoute(t *testing.T) {
 	}{
 		{"valid", func(*bgp.UnicastRoute) {}, ""},
 		{"unparsable prefix", func(r *bgp.UnicastRoute) { r.Prefix = "not-a-prefix" }, "parse prefix"},
+		{"IPv4 prefix", func(r *bgp.UnicastRoute) { r.Prefix = "10.0.0.0/24" }, "is not IPv6"},
+		{"IPv4 default route", func(r *bgp.UnicastRoute) { r.Prefix = "0.0.0.0/0" }, "is not IPv6"},
+		{"IPv4-mapped prefix", func(r *bgp.UnicastRoute) { r.Prefix = "::ffff:10.0.0.0/120" }, "is not IPv6"},
 		{"unparsable next hop", func(r *bgp.UnicastRoute) { r.NextHop = "not-an-address" }, "parse nexthop"},
 		{"duplicate large community", func(r *bgp.UnicastRoute) {
 			r.LargeCommunities = []bgp.LargeCommunity{{GlobalAdmin: 1, LocalData1: 2, LocalData2: 3}, {GlobalAdmin: 1, LocalData1: 2, LocalData2: 3}}

@@ -693,21 +693,21 @@ func normalizeAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	switch r.Family {
 	case bgp.FamilyVPNv4:
 		if !pfx.Addr().Is4() {
-			return r, fmt.Errorf("advertise: %s prefix %s is not IPv4", r.Family, r.Prefix)
+			return r, fmt.Errorf("advertise: %s prefix %s is not IPv4", r.Family, pfx)
 		}
 		if err := normalizeAdvertisedVPN(&r); err != nil {
 			return r, err
 		}
 	case bgp.FamilyVPNv6:
-		if pfx.Addr().Is4() {
-			return r, fmt.Errorf("advertise: %s prefix %s is not IPv6", r.Family, r.Prefix)
+		if pfx.Addr().Is4() || pfx.Addr().Is4In6() {
+			return r, fmt.Errorf("advertise: %s prefix %s is not IPv6", r.Family, pfx)
 		}
 		if err := normalizeAdvertisedVPN(&r); err != nil {
 			return r, err
 		}
 	case bgp.FamilyIPv6Unicast:
-		if pfx.Addr().Is4() {
-			return r, fmt.Errorf("advertise: %s prefix %s is not IPv6", r.Family, r.Prefix)
+		if pfx.Addr().Is4() || pfx.Addr().Is4In6() {
+			return r, fmt.Errorf("advertise: %s prefix %s is not IPv6", r.Family, pfx)
 		}
 		if err := normalizeAdvertisedIPv6Unicast(r); err != nil {
 			return r, err

@@ -290,6 +290,29 @@ func vpnEndpointBehavior(r bgp.VPNRoute) gobgppkt.SRBehavior {
 	return gobgppkt.END_DT4
 }
 
+// parseNLRIPrefix parses the prefix of a VPNv4, VPNv6 or IPv6 unicast route
+// and checks that it is of the family's address family.
+//
+// An NLRI is a length and that many bits, so nothing on the wire says which
+// address family it was written in. A peer reads 10.0.0.0/24 in an IPv6
+// family as a00::/24, and ends the session over an IPv6 prefix longer than 32
+// bits in VPNv4. An IPv4-mapped prefix belongs to neither: it is an IPv4 one
+// in IPv6 spelling.
+func parseNLRIPrefix(f bgp.Family, s string) (netip.Prefix, error) {
+	prefix, err := netip.ParsePrefix(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("parse prefix %q: %w", s, err)
+	}
+	want := "IPv6"
+	if f == bgp.FamilyVPNv4 {
+		want = "IPv4"
+	}
+	if prefix.Addr().Is4In6() || prefix.Addr().Is4() != (f == bgp.FamilyVPNv4) {
+		return netip.Prefix{}, fmt.Errorf("%s prefix %q is not %s", f, s, want)
+	}
+	return prefix, nil
+}
+
 // encodeVPNPath builds the gobgp Path for a VPNv4 / VPNv6 advertisement.
 // It is the inverse of decodeVPNRoute.
 //
@@ -309,9 +332,9 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse RD %q: %w", r.RD, err)
 	}
-	prefix, err := netip.ParsePrefix(r.Prefix)
+	prefix, err := parseNLRIPrefix(r.Family, r.Prefix)
 	if err != nil {
-		return nil, fmt.Errorf("parse prefix %q: %w", r.Prefix, err)
+		return nil, err
 	}
 	nlri, err := gobgppkt.NewLabeledVPNIPAddrPrefix(prefix.Masked(), *gobgppkt.NewMPLSLabelStack(0), rd)
 	if err != nil {
@@ -382,9 +405,9 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 // encodeUnicastPath builds the gobgp Path for an IPv6 unicast
 // advertisement.
 func encodeUnicastPath(r bgp.UnicastRoute) (*apiutil.Path, error) {
-	prefix, err := netip.ParsePrefix(r.Prefix)
+	prefix, err := parseNLRIPrefix(bgp.FamilyIPv6Unicast, r.Prefix)
 	if err != nil {
-		return nil, fmt.Errorf("parse prefix %q: %w", r.Prefix, err)
+		return nil, err
 	}
 	nlri, err := gobgppkt.NewIPAddrPrefix(prefix.Masked())
 	if err != nil {
