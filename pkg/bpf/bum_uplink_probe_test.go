@@ -1002,11 +1002,37 @@ func TestBumSubscribesToNexthops(t *testing.T) {
 }
 
 // WatchRoutes rebuilds once it is subscribed: an uplink that changed after
-// the first build is followed although no event says so, and one that changes
-// while that rebuild runs sends its event to the subscription.
+// the first build is followed although no event says so.
 func TestBumWatchRoutesRebuildsAtStart(t *testing.T) {
 	h := newXDPBumHelper(t)
-	upA, upB, upC := dummyIfindex(t, "bumw-up1"), dummyIfindex(t, "bumw-up2"), dummyIfindex(t, "bumw-up3")
+	upA, upB := dummyIfindex(t, "bumw-up1"), dummyIfindex(t, "bumw-up2")
+	var cur atomic.Uint32
+	cur.Store(upA)
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: cur.Load(), Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	cur.Store(upB) // no event announces it
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := s.WatchRoutes(ctx, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if got := bumSlotUplink(t, s, h); got != upB {
+		t.Errorf("slot uplink = %d once the watch started, want %d", got, upB)
+	}
+}
+
+// WatchRoutes subscribes before its first rebuild: an uplink that changes
+// while that rebuild runs sends its event to the subscription. The change is
+// made by the rebuild's own lookup, the only lookup once the watch starts.
+func TestBumWatchRoutesSubscribesBeforeItRebuilds(t *testing.T) {
+	h := newXDPBumHelper(t)
+	upA, upC := dummyIfindex(t, "bumw-up4"), dummyIfindex(t, "bumw-up5")
 	l, err := netlink.LinkByIndex(int(upC))
 	if err != nil {
 		t.Fatal(err)
@@ -1033,30 +1059,25 @@ func TestBumWatchRoutesRebuildsAtStart(t *testing.T) {
 	if err := s.SyncAll(); err != nil {
 		t.Fatal(err)
 	}
-	uplink := func() uint32 {
-		// Under the rebuild's lock: no swap frees the devmap being read.
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex
-	}
-	cur.Store(upB) // no event announces it
+	during.Store(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	if err := s.WatchRoutes(ctx, time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	if got := uplink(); got != upB {
-		t.Errorf("slot uplink = %d once the watch started, want %d", got, upB)
+	if during.Load() {
+		t.Fatal("the watch's first rebuild made no lookup")
 	}
+	waitUntil(t, "a route change during the first rebuild was missed", func() bool { return bumSlotUplink(t, s, h) == upC })
+}
 
-	during.Store(true)
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	t.Cleanup(cancel2)
-	cancel() // a second watch, whose first rebuild the change overtakes
-	if err := s.WatchRoutes(ctx2, time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
-	waitUntil(t, "a route change during the first rebuild was missed", func() bool { return uplink() == upC })
+// bumSlotUplink is the uplink of the test BD's first flood slot, read under
+// the rebuild's lock: no swap frees the devmap being read.
+func bumSlotUplink(t *testing.T, s *BumDevmapSync, h *xdpTestHelper) uint32 {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex
 }
 
 // A build that fails leaves no devmap of the BD's old members behind: the
