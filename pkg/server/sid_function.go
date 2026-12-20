@@ -254,6 +254,9 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 	if err != nil {
 		return err
 	}
+	// Output only: the response echoes the request, whose index (a Get result
+	// created again) is not the one this create allocates.
+	sidFunc.AuxIndex = 0
 	releaseLocatorSID, err := s.resolveLocatorRefFor(sidFunc, s.usableFor(id))
 	if err != nil {
 		return err

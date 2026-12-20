@@ -186,8 +186,10 @@ type SidFunction struct {
 	// only for an index the SID's plugin slot owns (one PluginAuxAlloc
 	// returned); an index the daemon allocated (plugin_aux_raw /
 	// plugin_aux_json, a built-in aux, a control-plane plugin's aux) shows
-	// here alone, and a plugin SID's bytes in plugin_aux_raw. A Get result
-	// can be created again either way. Ignored on create.
+	// here alone, and a plugin SID's bytes in plugin_aux_raw. So a Get
+	// result of a SID made over this API can be created again; at a held
+	// address it counts as another request than the original when that gave
+	// the aux as JSON or with trailing zero bytes. Ignored on create.
 	AuxIndex uint32 `protobuf:"varint,32,opt,name=aux_index,json=auxIndex,proto3" json:"aux_index,omitempty"`
 }
 

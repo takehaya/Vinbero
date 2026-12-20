@@ -35,6 +35,9 @@ func TestSidFunctionGetReportsPluginAuxIndexOnlyForThePluginsOwn(t *testing.T) {
 	}
 	// The Get result goes back in as a create, and keeps the payload.
 	createSid(t, s, got)
+	if got.AuxIndex != 0 {
+		t.Errorf("the create echoes aux_index %d, an index it released", got.AuxIndex)
+	}
 	if again, err := getSid(s, hostIdx); err != nil || !bytes.Equal(again.PluginAuxRaw, []byte{1, 2}) {
 		t.Fatalf("after creating the Get result again: %v, %v", again, err)
 	}
