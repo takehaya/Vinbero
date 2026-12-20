@@ -787,6 +787,9 @@ type EncapNeighKeeper struct {
 	// again.
 	bumUnknown     func() uint64
 	bumUnknownSeen uint64
+	// bumSettled says the BUM sync's last rebuild that ended knew every
+	// next hop; one in progress does not stop a wait.
+	bumSettled func() bool
 	// claim makes an entry a BUM flood slot claims the slots' (claimNeigh);
 	// tests replace it.
 	claim func(ifindex uint32, ip net.IP) error
@@ -1032,6 +1035,7 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 		unresolved: map[netip.Addr]bool{},
 		bumKnown:   mapOps.bumNeighsKnown,
 		bumUnknown: mapOps.bumNeighsUnknown,
+		bumSettled: mapOps.bumNeighsSettled,
 		claim: func(ifindex uint32, ip net.IP) error {
 			return claimNeigh(kernelNeighOps(bumNeighProtocol), ifindex, ip)
 		},
@@ -1505,12 +1509,15 @@ func (k *EncapNeighKeeper) releaseUnusedLocked(wanted map[string]NeighTarget, re
 
 // idleLocked records when each owned next hop not in wanted was first found
 // so, forgets the others, and returns those unused for releaseGrace. While a
-// user may not be known (usersKnownLocked), and after a BUM rebuild that
-// ended unsure since the last call, nothing counts as unused: the wait
-// starts once the keeper knows them all.
+// user may not be known (the last walk incomplete, a destination unresolved
+// or queued and new, the BUM sync's last rebuild unsure), and after a BUM
+// rebuild that ended unsure since the last call, nothing counts as unused:
+// the wait starts once the keeper knows them all. A BUM rebuild in progress
+// only holds the releases back (usersKnownLocked): a sync that rebuilds
+// often would otherwise keep every wait from ending.
 func (k *EncapNeighKeeper) idleLocked(wanted map[string]NeighTarget) []NeighTarget {
 	unknown := k.bumUnknown()
-	if !k.usersKnownLocked() {
+	if !k.walked || len(k.unresolved) > 0 || !k.bumSettled() || k.queuedNewLocked() {
 		clear(k.idleSince)
 		k.bumUnknownSeen = unknown
 		return nil
@@ -1540,6 +1547,19 @@ func (k *EncapNeighKeeper) idleLocked(wanted map[string]NeighTarget) []NeighTarg
 		}
 	}
 	return idle
+}
+
+// queuedNewLocked reports whether a destination not in the set is queued:
+// it may use any next hop. Callers hold mu.
+func (k *EncapNeighKeeper) queuedNewLocked() bool {
+	k.pmu.Lock()
+	defer k.pmu.Unlock()
+	for d := range k.pending {
+		if _, known := k.dests[d]; !known {
+			return true
+		}
+	}
+	return false
 }
 
 // adoptable reports whether the keeper takes the entry n of key over: a
@@ -1616,8 +1636,7 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 	defer k.pmu.Unlock()
 	key := t.key()
 	if k.rescuePLocked(droppedUsers) {
-		clear(k.idleSince) // the rescued destinations' next hops were in use
-		return nil         // written again since the walk: still in use
+		return nil // written again since the walk: still in use
 	}
 	for d := range k.pending {
 		if _, known := k.dests[d]; !known {
@@ -1629,9 +1648,11 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 		delete(k.owned, key) // the BUM flood slots hold it now, and it stays when they give it up
 		return nil
 	}
-	if !k.bumKnown() || k.bumUnknown() != k.bumUnknownSeen {
-		clear(k.idleSince) // unsure since the marks were checked
-		return nil         // given up just now, while another slot may use it
+	if moved := k.bumUnknown() != k.bumUnknownSeen; moved || !k.bumKnown() {
+		if moved {
+			clear(k.idleSince) // unsure since the marks were checked
+		}
+		return nil // given up just now, while another slot may use it
 	}
 	if err != nil {
 		return fmt.Errorf("read the neighbour %s on %d: %w", t.IP, t.Ifindex, err) // still owned: retried later
@@ -1677,6 +1698,7 @@ func (k *EncapNeighKeeper) rescuePLocked(dsts []netip.Addr) bool {
 		}
 	}
 	if rescued {
+		clear(k.idleSince) // their next hops were in use: the waits start again
 		k.reroute = true
 		k.poke() // never blocks
 	}

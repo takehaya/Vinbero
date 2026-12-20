@@ -209,6 +209,10 @@ type BumDevmapSync struct {
 	// the keeper starts the wait before a release again after one
 	// (bumNeighsUnknown), as a slot may have used a next hop meanwhile.
 	neighsUnknown atomic.Uint64
+	// neighsSettled says the last rebuild that ended knew every next hop
+	// (neighsKnown without the rebuild in progress): the keeper counts a
+	// next hop's wait while it holds (bumNeighsSettled).
+	neighsSettled atomic.Bool
 	// failed holds the BDs whose last build failed (failBDLocked), and
 	// scanFailed says the last SyncAll could not read the maps it builds
 	// from: the watch retries both (retryPending).
@@ -360,6 +364,7 @@ func (s *BumDevmapSync) releaseUnusedNeighsLocked() {
 	if !known {
 		s.neighsUnknown.Add(1)
 	}
+	s.neighsSettled.Store(known)
 	s.neighsKnown.Store(known)
 	if s.releaseNeigh != nil {
 		for key, up := range s.kept {
@@ -1478,6 +1483,18 @@ func (m *MapOperations) bumNeighsKnown() bool {
 	s := m.bum
 	m.bumMu.Unlock()
 	return s == nil || s.neighsKnown.Load()
+}
+
+// bumNeighsSettled reports whether the last rebuild of the BUM devmap sync
+// that ended, if there is one, knew every next hop (neighsSettled).
+func (m *MapOperations) bumNeighsSettled() bool {
+	if m == nil {
+		return true
+	}
+	m.bumMu.Lock()
+	s := m.bum
+	m.bumMu.Unlock()
+	return s == nil || s.neighsSettled.Load()
 }
 
 // bumNeighsUnknown is how many rebuilds of the BUM devmap sync, if there is

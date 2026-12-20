@@ -842,6 +842,87 @@ func TestEncapNeighKeeperStopsReleasesOnceTheBUMSyncWasUnsure(t *testing.T) {
 	}
 }
 
+// A BUM rebuild in progress holds a release back but does not start the
+// wait again: a sync that rebuilds every 30 s, in step with the sweeps,
+// would otherwise keep every next hop forever.
+func TestEncapNeighKeeperKeepsWaitingThroughABUMRebuild(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	clock := time.Unix(1000, 0)
+	k.now = func() time.Time { return clock }
+	k.releaseGrace = encapNeighReleaseGrace
+	rebuilding := false
+	k.bumKnown = func() bool { return !rebuilding }
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2)}
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	clock = clock.Add(encapNeighReleaseGrace)
+	rebuilding = true
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(nt.dels) != 0 {
+		t.Fatalf("released %v while the BUM sync rebuilt", nt.dels)
+	}
+	rebuilding = false
+	clock = clock.Add(time.Second)
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if !slices.Equal(nt.dels, []string{neighKey(2, net.ParseIP("fe80::1"))}) {
+		t.Errorf("released %v after the rebuild, want fe80::1", nt.dels)
+	}
+}
+
+// A new destination queued during a pass that gives nothing back starts
+// the wait again too: it may use the next hop until a route moves it away.
+func TestEncapNeighKeeperWaitsAgainForADestinationQueuedDuringAPass(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	clock := time.Unix(1000, 0)
+	k.now = func() time.Time { return clock }
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2), route("fc00:2::/32", "fe80::1", 2)}
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	clock = clock.Add(encapNeighReleaseGrace - time.Second)
+	list, queued := k.neigh.list, false
+	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
+		if !queued {
+			queued = true
+			k.Notify([]netip.Addr{netip.MustParseAddr("fc00:2::1")})
+		}
+		return list(ifindex, family)
+	}
+	k.setFlag(false, true) // a neighbour event
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2), route("fc00:2::/32", "fe80::2", 2)}
+	clock = clock.Add(time.Second)
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	if len(nt.dels) != 0 {
+		t.Errorf("released %v right after a destination that used it was queued", nt.dels)
+	}
+}
+
 // The main table index picks the longest prefix and, among equal prefixes,
 // the lowest metric. A reject route and a nexthop-object route have no next
 // hop; the latter is warned about once, however many passes see it, and a
