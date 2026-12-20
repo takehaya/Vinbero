@@ -4117,9 +4117,12 @@ func FormatIPv4Optional(addr [IPv4AddrLen]uint8) string {
 }
 
 // FormatSegments formats the segments array as a string slice
+// numSegments comes from map data, which a writer outside the API can set
+// beyond MaxSegments; only the segments the array holds are listed.
 func FormatSegments(segments [MaxSegments][IPv6AddrLen]uint8, numSegments uint8) []string {
-	result := make([]string, 0, numSegments)
-	for i := uint8(0); i < numSegments; i++ {
+	n := min(int(numSegments), MaxSegments)
+	result := make([]string, 0, n)
+	for i := range n {
 		result = append(result, FormatIPv6(segments[i]))
 	}
 	return result

@@ -1118,7 +1118,19 @@ func validateSidActionFields(sidFunc *v1.SidFunction) error {
 	if exclusives > 1 {
 		return fmt.Errorf("plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive")
 	}
+	// A built-in program reads its aux in its own layout, so plugin bytes
+	// there would bypass the checks its fields get (an End.B6 policy of 200
+	// segments, an End.DT4 VRF that was never resolved).
+	if (len(sidFunc.PluginAuxRaw) > 0 || sidFunc.PluginAuxJson != "") && !isPluginAction(action) {
+		return fmt.Errorf("plugin_aux_raw / plugin_aux_json require an action in [%d, %d) (endpoint plugin range), got %d",
+			bpf.EndpointPluginBase, bpf.EndpointProgMax, action)
+	}
 	return nil
+}
+
+// isPluginAction reports an action in the endpoint plugin slot range.
+func isPluginAction(action v1.Srv6LocalAction) bool {
+	return uint32(action) >= bpf.EndpointPluginBase && uint32(action) < bpf.EndpointProgMax
 }
 
 func buildUsidAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex uint32) (*bpf.SidAuxEntry, error) {

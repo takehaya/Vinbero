@@ -243,24 +243,16 @@ func TestProtoToEntry_ActionUint8Range(t *testing.T) {
 		}
 	})
 
-	// action=255 is in uint8 range; pair it with the raw aux path so we
-	// exercise the range check independently of the plugin index range.
-	// 255 is outside [EndpointPluginBase, EndpointProgMax) so the plugin
-	// index branch would reject it for an unrelated reason.
-	t.Run("action 255 with raw payload accepted", func(t *testing.T) {
+	// action=255 is in uint8 range: it passes that check and is refused
+	// for carrying plugin bytes outside the plugin action range.
+	t.Run("action 255 passes the uint8 check", func(t *testing.T) {
 		sf := &v1.SidFunction{
 			Action:       v1.Srv6LocalAction(255),
 			PluginAuxRaw: []byte{0xab},
 		}
-		entry, _, err := s.protoToEntry(sf)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if entry == nil {
-			t.Fatalf("expected non-nil entry")
-		}
-		if entry.Action != 255 {
-			t.Fatalf("expected entry.Action=255, got %d", entry.Action)
+		_, _, err := s.protoToEntry(sf)
+		if err == nil || strings.Contains(err.Error(), "uint8") {
+			t.Fatalf("err = %v, want a refusal that is not the uint8 range", err)
 		}
 	})
 }
