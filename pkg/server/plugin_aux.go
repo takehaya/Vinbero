@@ -177,11 +177,12 @@ func (s *PluginServer) PluginAuxFree(
 	return connect.NewResponse(&v1.PluginAuxFreeResponse{}), nil
 }
 
-// PluginAuxPurge releases every aux index owned by (map_type, slot). The
-// typical operator flow is PluginUnregister -> PluginAuxList (to confirm
-// what leaks) -> PluginAuxPurge. We deliberately keep this separate from
-// PluginUnregister so a re-register does not surprise the new tenant
-// with the previous tenant's residual state -- callers must opt in.
+// PluginAuxPurge releases every aux index owned by (map_type, slot) that
+// no SID refers to. The typical operator flow is PluginUnregister ->
+// PluginAuxList (to confirm what leaks) -> PluginAuxPurge. It is separate
+// from PluginUnregister so that the operator decides what happens to the
+// unregistered plugin's aux: until a purge, a plugin registered again on
+// the slot inherits it.
 // An index a SID still refers to is kept and reported in in_use_indices;
 // purge again once those SIDs are deleted. A kept index stays the slot's,
 // so a plugin registered again on that slot inherits it, and the SIDs that
