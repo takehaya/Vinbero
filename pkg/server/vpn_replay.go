@@ -225,6 +225,11 @@ func (r *vpnReplayer) requestAfterFree(families []bgp.Family) {
 		return
 	}
 	once := r.coolingLocked()
+	if !once {
+		// The cool-down is over, though its end may not have run yet: this
+		// is a series like any other, which a failure joins.
+		r.gaveUpAt = time.Time{}
+	}
 	r.startLocked()
 	if once {
 		r.attempts = r.maxRetries
