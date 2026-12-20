@@ -250,6 +250,12 @@ func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 	defer a.mupMu.Unlock()
 	defer a.flushTrackedFailure(&a.mupWriteFailed)
 	a.retryMUPOwnedCleanup()
+	if !withdraw && r.Type == bgp.MUPRouteTypeT1ST && r.TEID == 0 {
+		// Before the import filter: it would turn this advertisement into a
+		// withdraw for TEID 0, which the TEID check of a withdraw ignores.
+		a.treatZeroTEIDT1STAsWithdraw(r)
+		return
+	}
 	sessionRoute := r.Type == bgp.MUPRouteTypeT1ST || r.Type == bgp.MUPRouteTypeT2ST
 	if !withdraw && sessionRoute && !a.mupDefaultAllow && !a.vrfBindings.EmptyForFamily(fam) {
 		if _, _, ok := a.vrfBindings.MatchImportForFamily(r.RTs, fam); !ok {
@@ -474,16 +480,6 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 		a.removeMUPT1ST(key)
 		return
 	}
-	if r.TEID == 0 {
-		// The MUP draft makes a T1ST whose TEID is 0 malformed and asks for
-		// treat-as-withdraw (RFC 7606). Its NLRI's key is {RD, prefix}, and
-		// like any advertisement it replaces what the key held, so it
-		// removes the session whatever TEID that had, and installs nothing.
-		a.logger.Warn("MUP T1ST with TEID 0 is malformed; removing any previous session",
-			zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
-		a.removeMUPT1ST(key)
-		return
-	}
 	// Validate the parseable fields once here so a re-reconcile triggered by an
 	// unrelated ISD does not re-log the same parse error.
 	if _, err := netip.ParsePrefix(r.Prefix); err != nil {
@@ -519,6 +515,17 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 	st.fam = fam
 	st.ownLayout = a.mupT1STOwnLayout(r, endpoint)
 	a.reconcileMUPT1ST(key)
+}
+
+// treatZeroTEIDT1STAsWithdraw handles an advertised T1ST whose TEID is 0,
+// which the MUP draft makes malformed and asks to treat as a withdraw (RFC
+// 7606). Its NLRI's key is {RD, prefix}, and like any advertisement it
+// replaces what the key held, so it removes the session whatever TEID that
+// had, and installs nothing. The caller holds mupMu.
+func (a *Applier) treatZeroTEIDT1STAsWithdraw(r *bgp.MUPRoute) {
+	a.logger.Warn("MUP T1ST with TEID 0 is malformed; removing any previous session",
+		zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
+	a.removeMUPT1ST(mupT1STKey{rd: r.RD, prefix: r.Prefix})
 }
 
 // removeMUPT1ST uninstalls and forgets the session under key, if any. The

@@ -1336,3 +1336,40 @@ func TestApplyMUP_T1ST_ZeroTEIDIsTreatedAsWithdraw(t *testing.T) {
 		t.Errorf("%d sessions tracked, want none", n)
 	}
 }
+
+// A TEID 0 re-advertisement whose RT no binding imports still removes the
+// session: the import filter would otherwise turn it into a withdraw for
+// TEID 0, which the superseded-withdraw check ignores.
+func TestApplyMUP_T1ST_ZeroTEIDWithUnimportedRTRemovesSession(t *testing.T) {
+	const (
+		rd   = "65100:1"
+		ue   = "10.1.0.1/32"
+		gnb  = "172.16.0.1"
+		isdP = "172.16.0.0/24"
+		isid = "fd00:a:0:1::"
+	)
+	fh := newFakeHeadend()
+	vm := vrfbgp.NewManager()
+	if err := vm.Bind(vrfbgp.Binding{
+		VRFName: "vrf-mup",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyMUPIPv4: {RouteTargets: []vrfbgp.RouteTarget{
+				{RT: testRTInterwork, Direction: vrfbgp.DirectionImport},
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
+	a.Apply(mupT1ST(rd, ue, gnb, 0x100, 9, ""))
+	if len(a.mupT1ST) != 1 {
+		t.Fatalf("session not tracked: %v", a.mupT1ST)
+	}
+	zero := mupT1ST(rd, ue, gnb, 0, 9, "")
+	zero.MUP.RTs = []string{testRTDirect}
+	a.Apply(zero)
+	if n := len(a.mupT1ST); n != 0 {
+		t.Errorf("%d sessions tracked after a TEID 0 re-advertisement, want none", n)
+	}
+}
