@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -469,39 +470,67 @@ func (h *hookSidOps) CreateSidFunctionAs(prefix string, entry *bpf.SidFunctionEn
 	return h.fakeSidOps.CreateSidFunctionAs(prefix, entry, aux, owner, id)
 }
 
-// A locator registered again under another prefix while an enable allocates
-// its SIDs does not leave the bridge domain with SIDs of two prefixes, or
-// with the prefix it was read with: the enable is refused, undone, and the
-// next one takes the new prefix.
+// A locator deleted and registered again while an enable allocates its SIDs
+// does not leave the bridge domain with SIDs of two prefixes, with the
+// prefix it was read with, or with SIDs the locator no longer counts as
+// allocated (a new prefix that covers them): the enable is refused, undone,
+// and the next one takes the new locator.
 func TestApplyBDRefusesSIDsOfALocatorReplacedMeanwhile(t *testing.T) {
+	for _, moved := range []locator.Locator{
+		{Prefix: netip.MustParsePrefix("fd00:9:9::/48"), BlockLen: 32, NodeLen: 16, ArgumentLen: 64},
+		{Prefix: netip.MustParsePrefix("fd00:1::/32"), BlockLen: 16, NodeLen: 16, ArgumentLen: 80},
+	} {
+		t.Run(moved.Prefix.String(), func(t *testing.T) {
+			e, _, sid := newTestEVPNExporter(t)
+			moved.Name, moved.FunctionLen = "LOC1", 16
+			moved.Behavior, moved.FunctionAutoStart, moved.FunctionAutoEnd = locator.BehaviorClassic, 0x10, 0xfffe
+			e.sidOps = &hookSidOps{fakeSidOps: sid, onCreate: func() { replaceLocator(t, e, &moved) }}
+			b := evpnTestBinding()
+			if _, err := e.ApplyBD(b, 100, 10); err == nil {
+				t.Fatalf("ApplyBD succeeded with SIDs %v", e.SIDsForBD(100))
+			}
+			if _, ok := e.bds[100]; ok || len(sid.deleted) != 2 {
+				t.Fatalf("bridge domain enabled %v, %d SIDs removed; want nothing enabled and both SIDs removed", ok, len(sid.deleted))
+			}
+			if enabled, err := e.ApplyBD(b, 100, 10); err != nil || !enabled {
+				t.Fatalf("ApplyBD again = %v, %v; want an enable", enabled, err)
+			}
+			if got := e.bds[100].locPrefix; got != moved.Prefix {
+				t.Errorf("enabled with locator prefix %v, want %v", got, moved.Prefix)
+			}
+			for _, p := range e.SIDsForBD(100) {
+				if bound, ok := e.locators.BindingOf(netip.MustParsePrefix(p).Addr()); !ok || bound.LocatorName != "LOC1" {
+					t.Errorf("SID %s is not allocated from LOC1: %+v, %v", p, bound, ok)
+				}
+			}
+		})
+	}
+}
+
+// A SID of such an enable that cannot be removed is named in the error.
+func TestApplyBDNamesAStrandedSIDOfALocatorReplacedMeanwhile(t *testing.T) {
 	e, _, sid := newTestEVPNExporter(t)
 	moved := locator.Locator{
 		Name: "LOC1", Prefix: netip.MustParsePrefix("fd00:9:9::/48"),
 		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
 		Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
 	}
-	hook := &hookSidOps{fakeSidOps: sid}
-	hook.onCreate = func() {
-		// The End.DT2U SID is allocated and about to be installed.
-		if err := e.locators.Delete("LOC1", true); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.locators.Add(&moved); err != nil {
-			t.Fatal(err)
-		}
+	e.sidOps = &hookSidOps{fakeSidOps: sid, onCreate: func() { replaceLocator(t, e, &moved) }}
+	sid.deleteErr = errors.New("delete failed")
+	_, err := e.ApplyBD(evpnTestBinding(), 100, 10)
+	if err == nil || !strings.Contains(err.Error(), "stranded") {
+		t.Errorf("ApplyBD = %v, want an error that names the SIDs it could not remove", err)
 	}
-	e.sidOps = hook
-	b := evpnTestBinding()
-	if _, err := e.ApplyBD(b, 100, 10); err == nil {
-		t.Fatalf("ApplyBD succeeded with SIDs %v cut from two prefixes", e.SIDsForBD(100))
+}
+
+// replaceLocator deletes the locator moved names, in use or not, and
+// registers moved in its place.
+func replaceLocator(t *testing.T, e *EVPNExporter, moved *locator.Locator) {
+	t.Helper()
+	if err := e.locators.Delete(moved.Name, true); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := e.bds[100]; ok || len(sid.deleted) != 2 {
-		t.Fatalf("bridge domain enabled %v, %d SIDs removed; want nothing enabled and both SIDs removed", ok, len(sid.deleted))
-	}
-	if enabled, err := e.ApplyBD(b, 100, 10); err != nil || !enabled {
-		t.Fatalf("ApplyBD again = %v, %v; want an enable", enabled, err)
-	}
-	if got := e.bds[100].locPrefix; got != moved.Prefix {
-		t.Errorf("enabled with locator prefix %v, want %v", got, moved.Prefix)
+	if err := e.locators.Add(moved); err != nil {
+		t.Fatal(err)
 	}
 }

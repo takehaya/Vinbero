@@ -3,6 +3,7 @@ package export
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -330,8 +331,11 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	// The locator may have been registered again since it was read: what the
 	// routes carry comes from the one the SIDs were cut from.
 	if locPrefix, err = e.sidsLocatorPrefix(b, dt2uSID, dt2mSID); err != nil {
-		_ = e.removeL2SID(dt2uSID)
-		_ = e.removeL2SID(dt2mSID)
+		// As for the End.DT2M rollback above, a SID whose delete fails is
+		// named in the error: it may be stranded in sid_function_map.
+		if rbErr := errors.Join(e.removeL2SID(dt2uSID), e.removeL2SID(dt2mSID)); rbErr != nil {
+			return false, fmt.Errorf("%w; rolling back its SIDs failed (%v): they may be stranded in sid_function_map", err, rbErr)
+		}
 		return false, err
 	}
 	// Replace any existing enablement.
@@ -358,18 +362,23 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 }
 
 // sidsLocatorPrefix returns the prefix of b's default locator as it is now,
-// and an error unless it holds both SIDs: the locator was then registered
-// again, under another prefix, while they were allocated. The caller holds
-// e.mu.
+// and an error unless every SID is still allocated from it: the locator was
+// then deleted, and maybe registered again, while they were allocated. A
+// locator registered again under the same name and a prefix that covers the
+// SIDs does not count: its deletion dropped their allocations. The caller
+// holds e.mu.
 func (e *EVPNExporter) sidsLocatorPrefix(b vrfbgp.Binding, sids ...netip.Addr) (netip.Prefix, error) {
 	loc, ok := e.locators.Get(b.DefaultLocator)
 	if ok {
 		prefix := loc.Prefix.Masked()
-		if !slices.ContainsFunc(sids, func(sid netip.Addr) bool { return !prefix.Contains(sid) }) {
+		if !slices.ContainsFunc(sids, func(sid netip.Addr) bool {
+			bound, ok := e.locators.BindingOf(sid)
+			return !ok || bound.LocatorName != b.DefaultLocator || !prefix.Contains(sid)
+		}) {
 			return prefix, nil
 		}
 	}
-	return netip.Prefix{}, fmt.Errorf("vrf %q: locator %q was registered again while its SIDs were allocated; bind again", b.VRFName, b.DefaultLocator)
+	return netip.Prefix{}, fmt.Errorf("vrf %q: locator %q was deleted while its SIDs were allocated; bind again", b.VRFName, b.DefaultLocator)
 }
 
 // pushRT3Locked advertises the bridge domain's RT3 (Inclusive Multicast) so
