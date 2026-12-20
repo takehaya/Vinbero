@@ -739,3 +739,27 @@ func TestEVPNAdoptionDoesNotDependOnMapOrder(t *testing.T) {
 		t.Errorf("the same events led to %v", outcomes)
 	}
 }
+
+// Three routes of one MAC are in bridge domain 200, and the latest moves to
+// bridge domain 100 without handing its entry over: the write fails. An older
+// route delivered again meanwhile (by a replay, say) is later than the moving
+// one there, but not than the third: the entry goes to the third.
+func TestEVPNEntryOfAMovingRouteGoesToTheLatestLeft(t *testing.T) {
+	const rt100, rt200 = "65000:100", "65000:200"
+	a, fh, _ := evpnTwoBDApplier(t, testLocatorManager(t))
+	older, latest, moving := claimHost(2, rt200), claimHost(4, rt200), claimHost(3, rt200)
+	for _, r := range []*bgp.EVPNRoute{older, latest, moving} {
+		a.Apply(evpnFrom(evpnPeerB, r))
+	}
+	fh.fdbErr = errors.New("busy")
+	a.Apply(evpnFrom(evpnPeerA, claimHost(3, rt100)))
+	fh.fdbErr = nil
+	a.Apply(evpnFrom(evpnPeerB, older))
+	reconcileTracked(t, a)
+	if got := macSIDIn(fh, 200); got != latest.SRv6SID {
+		t.Errorf("MAC of bridge domain 200 forwards to %s, want the latest route left there (%s)", got, latest.SRv6SID)
+	}
+	if got := macSIDIn(fh, 100); got != moving.SRv6SID {
+		t.Errorf("MAC of bridge domain 100 forwards to %s, want the route that moved there", got)
+	}
+}

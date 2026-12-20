@@ -485,14 +485,17 @@ func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState) esOutcome {
 
 // takesMac reports whether the FDB entry of mk is not from fk and should be,
 // because no other installed RT2 that a path still asks for has a later place.
-// An entry from one that no path asks for is on its way to the latest of them
-// (handOffMac), not to whoever comes first.
+// The one the entry is from is the latest of them while a path asks for it and
+// its place is in mk's bridge domain, so fk is compared with it alone. Otherwise
+// (no path asks for it, or its import moved to another bridge domain and the
+// move waits for a retry) the entry is on its way to the latest of the others
+// (handOffMac), and fk is compared with that one.
 func (a *Applier) takesMac(fk evpnFdbKey, mk macDPKey) bool {
 	holder, held := a.evpn.fdbFrom[mk]
 	if held && holder == fk {
 		return false
 	}
-	if !held || !a.backed(holder) {
+	if !held || !a.backed(holder) || a.evpn.places[holder.route()].bdID != mk.bdID {
 		holder, _, held = a.survivingContrib(mk, fk)
 	}
 	return !held || a.evpn.later(fk, holder, mk.bdID)
