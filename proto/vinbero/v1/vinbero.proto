@@ -33,9 +33,11 @@ service SidFunctionService {
 //   - uT (END_UT): trigger_prefix (/48) + vrf_name (required; shift-and-forward in the VRF table)
 //   - End.T(REP) (END_T_REPLACE): trigger_prefix (block + C-SID) + usid_block_len + vrf_name (required; REPLACE walk in the VRF table)
 //   - End.DT2: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
-//   - End.DX2: oif (direct L2 output to specific interface)
+//   - End.DX2: oif (required; direct L2 output to specific interface)
 //   - End.DX2V: table_id (VLAN cross-connect table scope)
-//   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding)
+//   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding; End.B6 takes
+//     1 to 9 segments and H_INSERT or H_INSERT_RED, End.B6.Encaps 1 to 10 segments and
+//     H_ENCAPS or H_ENCAPS_RED; UNSPECIFIED runs H_INSERT or H_ENCAPS)
 //   - End.X: nexthop (required, an IPv6 address)
 //   - End.M.GTP6.E: src_addr + dst_addr (required, IPv6 addresses of the outer header)
 //   - End/End.T: basic SRv6 transit, no extra fields needed
@@ -48,12 +50,12 @@ message SidFunction {
   Srv6LocalFlavor flavor = 6; // SRv6 flavor: PSP, USP, USD
   uint32 arg_src_offset = 7; // Bit offset for source in SID Args
   uint32 arg_dst_offset = 8; // Bit offset for destination in SID Args
-  uint32 oif = 9; // Output interface index (End.DX2: direct L2 output)
+  uint32 oif = 9; // Output interface index (End.DX2: direct L2 output, required)
   string vrf_name = 10; // VRF device name, resolved to an ifindex for the FIB lookup (End.T/DT4/DT6/DT46: optional; uT and END_T_REPLACE: required)
   uint32 bd_id = 11; // Bridge Domain ID (End.DT2: FDB scope for MAC learning)
   string bridge_name = 12; // Bridge device name (End.DT2: redirect target on FDB miss)
   repeated string segments = 13; // Policy segment list (End.B6/End.B6.Encaps), IPv6 addresses other than ::
-  Srv6HeadendBehavior headend_mode = 14; // Policy mode: H_INSERT, H_ENCAPS, etc. (End.B6)
+  Srv6HeadendBehavior headend_mode = 14; // Policy mode: H_INSERT or H_INSERT_RED (End.B6), H_ENCAPS or H_ENCAPS_RED (End.B6.Encaps)
   uint32 args_offset = 15; // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions)
   string gtp_v4_src_addr = 16; // GTP4 outer IPv4 source address (End.M.GTP4.E)
   uint32 table_id = 17; // VLAN table ID (End.DX2V: VLAN cross-connect scope)

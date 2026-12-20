@@ -81,9 +81,11 @@ func (EsiRedundancyMode) EnumDescriptor() ([]byte, []int) {
 //   - uT (END_UT): trigger_prefix (/48) + vrf_name (required; shift-and-forward in the VRF table)
 //   - End.T(REP) (END_T_REPLACE): trigger_prefix (block + C-SID) + usid_block_len + vrf_name (required; REPLACE walk in the VRF table)
 //   - End.DT2: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
-//   - End.DX2: oif (direct L2 output to specific interface)
+//   - End.DX2: oif (required; direct L2 output to specific interface)
 //   - End.DX2V: table_id (VLAN cross-connect table scope)
-//   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding)
+//   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding; End.B6 takes
+//     1 to 9 segments and H_INSERT or H_INSERT_RED, End.B6.Encaps 1 to 10 segments and
+//     H_ENCAPS or H_ENCAPS_RED; UNSPECIFIED runs H_INSERT or H_ENCAPS)
 //   - End.X: nexthop (required, an IPv6 address)
 //   - End.M.GTP6.E: src_addr + dst_addr (required, IPv6 addresses of the outer header)
 //   - End/End.T: basic SRv6 transit, no extra fields needed
@@ -100,12 +102,12 @@ type SidFunction struct {
 	Flavor         Srv6LocalFlavor     `protobuf:"varint,6,opt,name=flavor,proto3,enum=vinbero.v1.Srv6LocalFlavor" json:"flavor,omitempty"`                                   // SRv6 flavor: PSP, USP, USD
 	ArgSrcOffset   uint32              `protobuf:"varint,7,opt,name=arg_src_offset,json=argSrcOffset,proto3" json:"arg_src_offset,omitempty"`                                 // Bit offset for source in SID Args
 	ArgDstOffset   uint32              `protobuf:"varint,8,opt,name=arg_dst_offset,json=argDstOffset,proto3" json:"arg_dst_offset,omitempty"`                                 // Bit offset for destination in SID Args
-	Oif            uint32              `protobuf:"varint,9,opt,name=oif,proto3" json:"oif,omitempty"`                                                                         // Output interface index (End.DX2: direct L2 output)
+	Oif            uint32              `protobuf:"varint,9,opt,name=oif,proto3" json:"oif,omitempty"`                                                                         // Output interface index (End.DX2: direct L2 output, required)
 	VrfName        string              `protobuf:"bytes,10,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`                                                  // VRF device name, resolved to an ifindex for the FIB lookup (End.T/DT4/DT6/DT46: optional; uT and END_T_REPLACE: required)
 	BdId           uint32              `protobuf:"varint,11,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`                                                          // Bridge Domain ID (End.DT2: FDB scope for MAC learning)
 	BridgeName     string              `protobuf:"bytes,12,opt,name=bridge_name,json=bridgeName,proto3" json:"bridge_name,omitempty"`                                         // Bridge device name (End.DT2: redirect target on FDB miss)
 	Segments       []string            `protobuf:"bytes,13,rep,name=segments,proto3" json:"segments,omitempty"`                                                               // Policy segment list (End.B6/End.B6.Encaps), IPv6 addresses other than ::
-	HeadendMode    Srv6HeadendBehavior `protobuf:"varint,14,opt,name=headend_mode,json=headendMode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"headend_mode,omitempty"` // Policy mode: H_INSERT, H_ENCAPS, etc. (End.B6)
+	HeadendMode    Srv6HeadendBehavior `protobuf:"varint,14,opt,name=headend_mode,json=headendMode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"headend_mode,omitempty"` // Policy mode: H_INSERT or H_INSERT_RED (End.B6), H_ENCAPS or H_ENCAPS_RED (End.B6.Encaps)
 	ArgsOffset     uint32              `protobuf:"varint,15,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"`                                        // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions)
 	GtpV4SrcAddr   string              `protobuf:"bytes,16,opt,name=gtp_v4_src_addr,json=gtpV4SrcAddr,proto3" json:"gtp_v4_src_addr,omitempty"`                               // GTP4 outer IPv4 source address (End.M.GTP4.E)
 	TableId        uint32              `protobuf:"varint,17,opt,name=table_id,json=tableId,proto3" json:"table_id,omitempty"`                                                 // VLAN table ID (End.DX2V: VLAN cross-connect scope)

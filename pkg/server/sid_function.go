@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 
@@ -1384,6 +1385,10 @@ func (s *SidFunctionServer) buildActionAux(
 		entry.Action = storedAction
 		return aux, nil
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2:
+		if sidFunc.Oif == 0 {
+			// The program drops every frame of an End.DX2 without one.
+			return nil, fmt.Errorf("END_DX2 requires oif")
+		}
 		aux := &bpf.SidAuxEntry{}
 		binary.NativeEndian.PutUint32(aux.Nexthop.Nexthop[:4], sidFunc.Oif)
 		return aux, nil
@@ -1453,9 +1458,47 @@ func buildGtp6eAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
 	return bpf.NewSidAuxGtp6e(argsOffset, srcAddr, dstAddr), nil
 }
 
+// b6Shape is what one End.B6 action can carry out: the segment counts its
+// program takes and the policy modes it runs. UNSPECIFIED runs the plain
+// variant.
+type b6Shape struct {
+	maxSegments int
+	modes       []v1.Srv6HeadendBehavior
+}
+
+var b6Shapes = map[v1.Srv6LocalAction]b6Shape{
+	// H.Insert adds the packet's own destination to the SRH as one more
+	// segment, so the End.B6 program takes one fewer than the array holds.
+	v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6: {bpf.MaxSegments - 1, []v1.Srv6HeadendBehavior{
+		v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_UNSPECIFIED,
+		v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT,
+		v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT_RED,
+	}},
+	v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS: {bpf.MaxSegments, []v1.Srv6HeadendBehavior{
+		v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_UNSPECIFIED,
+		v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS,
+		v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_RED,
+	}},
+}
+
+// validateB6Policy refuses an End.B6 policy its program would drop every
+// packet of (no segments, too many) or run in another mode than the one
+// asked for.
+func validateB6Policy(sidFunc *v1.SidFunction) error {
+	action := v1.Srv6LocalAction(sidFunc.Action)
+	shape := b6Shapes[action]
+	if n := len(sidFunc.Segments); n < 1 || n > shape.maxSegments {
+		return fmt.Errorf("%s takes 1 to %d segments, got %d", action, shape.maxSegments, n)
+	}
+	if !slices.Contains(shape.modes, sidFunc.HeadendMode) {
+		return fmt.Errorf("%s runs headend_mode %v, got %s", action, shape.modes[1:], sidFunc.HeadendMode)
+	}
+	return nil
+}
+
 func (s *SidFunctionServer) buildB6Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
-	if len(sidFunc.Segments) == 0 {
-		return nil, nil
+	if err := validateB6Policy(sidFunc); err != nil {
+		return nil, err
 	}
 	policyEntry, err := s.buildPolicyEntry(sidFunc)
 	if err != nil {
