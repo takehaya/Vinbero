@@ -55,7 +55,8 @@ var (
 
 // reserveTriggerGroups keeps new groups off the ids the triggers left in place
 // name, whoever owns them: the data plane resolves a trigger's group by its id
-// alone. It runs from NewApplier, before any route arrives.
+// alone. An id in the EVPN segment groups' range is kept off their allocator.
+// It runs from NewApplier, after the EVPN sweep and before any route arrives.
 func (a *Applier) reserveTriggerGroups(dp dataPlane) {
 	inv, ok := dp.(triggerInventory)
 	if !ok {
@@ -68,6 +69,10 @@ func (a *Applier) reserveTriggerGroups(dp dataPlane) {
 			continue
 		}
 		for _, e := range entries {
+			if e.GroupId >= esGroupIDBase {
+				a.evpn.nextGroupID = max(a.evpn.nextGroupID, e.GroupId)
+				continue
+			}
 			a.vpnGroups.reserveID(e.GroupId)
 		}
 	}

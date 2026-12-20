@@ -677,6 +677,25 @@ func TestNewGroupAvoidsAnIDAnyTriggerNames(t *testing.T) {
 	}
 }
 
+// A trigger left in place may name an id in the EVPN segment groups' range
+// too, so the segment group allocator also starts above it.
+func TestNewSegmentGroupAvoidsAnIDAnyTriggerNames(t *testing.T) {
+	fh := &restartHeadend{fakeHeadend: newFakeHeadend()}
+	fh.v4created["10.0.0.0/24"] = &bpf.HeadendEntry{GroupId: esGroupIDBase + 1} // the group is gone
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.evpnMu.Lock()
+	defer a.evpnMu.Unlock()
+	for range 3 {
+		id, err := a.evpn.allocESGroupID()
+		if err != nil {
+			t.Fatalf("allocESGroupID: %v", err)
+		}
+		if id <= esGroupIDBase+1 {
+			t.Fatalf("new segment group has id %#x, at or below the id %#x the trigger left in place names", id, esGroupIDBase+1)
+		}
+	}
+}
+
 // A trigger the sweep could not remove that another owner holds by now is
 // dropped from the record also while this run has paths for its prefix.
 func TestGracefulRestart_TriggerOfAnotherOwnerIsForgottenWhileThePrefixHasPaths(t *testing.T) {
