@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -114,6 +115,15 @@ func TestSidFunctionIPv4SpellingOfAnIPv6Prefix(t *testing.T) {
 		}
 		if err := m.CreateSidFunction(tc.v6, &SidFunctionEntry{Action: 1}, nil, OwnerRPC); err == nil || !strings.Contains(err.Error(), tc.v4) {
 			t.Errorf("create %s over the entry of %s: %v, want a refusal naming it", tc.v6, tc.v4, err)
+		}
+		if err := m.objs.SidFunctionMap.Put(legacy, &heldSidEntry); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.CreateSidFunction(tc.v6, &SidFunctionEntry{Action: 1}, nil, OwnerRPC); !errors.Is(err, ErrSIDHeld) {
+			t.Errorf("create %s over the held address %s: %v, want ErrSIDHeld", tc.v6, tc.v4, err)
+		}
+		if err := m.objs.SidFunctionMap.Put(legacy, &SidFunctionEntry{Action: 1}); err != nil {
+			t.Fatal(err)
 		}
 		if removed, err := m.RemoveSidFunction(tc.v4, OwnerRPC); err != nil || !removed {
 			t.Errorf("remove the old entry %s: removed=%v err=%v", tc.v4, removed, err)

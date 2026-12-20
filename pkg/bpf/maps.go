@@ -1469,6 +1469,13 @@ func (m *MapOperations) refuseSidAlias(key *LpmKeyV6) error {
 	iter := m.objs.SidFunctionMap.Iterate()
 	for iter.Next(&k, &e) {
 		if k.Prefixlen == key.Prefixlen && k != *key && lpmKeyCovers(&k, key) {
+			if e == heldSidEntry { // deleted already: the hold has to end
+				row, hasRow, err := m.sidIdentRow(&k)
+				if err != nil {
+					return err
+				}
+				return m.heldError(&k, row, hasRow)
+			}
 			return fmt.Errorf("the SID installed as %s occupies %s: delete it first", lpmKeyV6ToString(&k), lpmKeyV6ToString(key))
 		}
 	}
