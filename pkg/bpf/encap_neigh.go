@@ -700,8 +700,9 @@ func neighManaged(n netlink.Neigh) bool { return n.FlagsExt&netlink.NTF_EXT_MANA
 // keeper also gives back, unless the BUM flood slots hold them, the entries
 // an earlier vinberod made (adoptEarlierLocked) and those the BUM flood slots
 // gave up (ReleaseNeighResolved). An entry the keeper made again after a
-// flush is its own, unless the BUM flood slots hold it. Each pass reads the
-// neighbour table once per device and family.
+// flush is its own, unless the BUM flood slots hold it. Each pass lists the
+// neighbour table once per device and family, and reads an entry alone again
+// right before it marks or deletes it.
 type EncapNeighKeeper struct {
 	walk    func() ([]netip.Addr, error)
 	res     resolver

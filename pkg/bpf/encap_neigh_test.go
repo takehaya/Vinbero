@@ -473,7 +473,7 @@ func newFakeKeeper(t *testing.T, main *[]netlink.Route, walk *[]netip.Addr, nt *
 	return k, &ruleGets
 }
 
-// A write resolves only its new destinations; the neighbour table is read
+// A write resolves only its new destinations; the neighbour table is listed
 // once per device and family per pass however many next hops it holds; a
 // next hop no destination uses any more is given back, and only if the
 // keeper made it: static entries, entries already managed by someone else
