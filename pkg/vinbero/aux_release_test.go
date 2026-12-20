@@ -32,6 +32,7 @@ func changedInPlace(t *testing.T, m *bpf.MapOperations, prefix string) uint32 {
 // grace period has passed, and frees nothing after it is stopped, also when
 // it was started twice: the second start stops the first, whose context is
 // still live, and runs until its own context is done, not the first one's.
+// The end of a start's context stops its release as a stop does.
 func TestStartAuxRelease(t *testing.T) {
 	grace := bpf.AuxReleaseGrace
 	bpf.AuxReleaseGrace = 20 * time.Millisecond
@@ -70,14 +71,17 @@ func TestStartAuxRelease(t *testing.T) {
 	v.stopAuxRelease()
 	kept(changedInPlace(t, m, "fd00:1:a19::2/128"))
 
-	// The end of the first start's context does not end the second's.
+	// The end of the first start's context does not end the second's; the
+	// end of the second's does.
 	again, endAgain := context.WithCancel(context.Background())
+	second, endSecond := context.WithCancel(context.Background())
 	v.StartAuxRelease(again)
-	v.StartAuxRelease(context.Background())
+	v.StartAuxRelease(second)
 	endAgain()
 	released(changedInPlace(t, m, "fd00:1:a19::3/128"))
-	v.stopAuxRelease()
+	endSecond()
 	kept(changedInPlace(t, m, "fd00:1:a19::4/128"))
+	v.stopAuxRelease()
 }
 
 // The release frees an index soon after its grace period, whenever in the
