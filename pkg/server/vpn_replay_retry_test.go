@@ -993,6 +993,14 @@ func TestVPNReplayerCooldownEndsDuringAnOwedReplay(t *testing.T) {
 // reported meanwhile then gets a series with a budget of its own, not the one
 // attempt's.
 func TestVPNReplayerCooldownEndsDuringItsOneAttempt(t *testing.T) {
+	for _, attemptFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("attempt fails %t", attemptFails), func(t *testing.T) {
+			testCooldownEndsDuringItsOneAttempt(t, attemptFails)
+		})
+	}
+}
+
+func testCooldownEndsDuringItsOneAttempt(t *testing.T, attemptFails bool) {
 	synctest.Test(t, func(t *testing.T) {
 		const first = vpnReplayMaxRetries + 1 // passes of the series that gives up
 		var r *vpnReplayer
@@ -1002,7 +1010,9 @@ func TestVPNReplayerCooldownEndsDuringItsOneAttempt(t *testing.T) {
 			if n == first+1 {
 				r.requestTrackedAfterFailure() // a live write fails
 				time.Sleep(2 * time.Second)    // past the end of the cool-down
-				return nil
+				if !attemptFails {
+					return nil
+				}
 			}
 			return &apply.TrackedWriteError{VPN: 1}
 		}
@@ -1018,8 +1028,9 @@ func TestVPNReplayerCooldownEndsDuringItsOneAttempt(t *testing.T) {
 		r.requestAfterFree(nil)
 		time.Sleep(2 * time.Minute)
 		synctest.Wait()
-		if n, want := calls.Load(), int32(first+1+vpnReplayMaxRetries); n < want {
-			t.Errorf("tracked passes = %d, want at least %d: the failure gets a series", n, want)
+		// The one attempt, then a whole series for the failure.
+		if n, want := calls.Load(), int32(first+1+1+vpnReplayMaxRetries); n != want {
+			t.Errorf("tracked passes = %d, want %d: the failure gets a series of its own", n, want)
 		}
 	})
 }

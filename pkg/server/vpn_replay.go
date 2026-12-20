@@ -165,9 +165,12 @@ func (r *vpnReplayer) requestTrackedLocked() {
 	if r.running {
 		if !r.gaveUpAt.IsZero() {
 			// The cool-down ended while the one attempt allowed within it
-			// runs: what follows is a new series with its own budget.
+			// runs: what follows is a new series with its own budget, which
+			// a failure of that attempt does not spend (recordFailure hands
+			// it to the new series).
 			r.gaveUpAt = time.Time{}
 			r.attempts = 0
+			r.series++
 		}
 		r.retryTracked = true
 		return
