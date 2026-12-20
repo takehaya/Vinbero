@@ -409,6 +409,38 @@ func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
 	}
 }
 
+// For each relocation the parser looks up the name of its symbol, and for a
+// load of an undefined symbol compares it with every .kconfig name. Long names
+// and many relocations held it for minutes.
+func TestLoadPluginCollectionSpec_RefusesRelocatedNames(t *testing.T) {
+	u8 := &btf.Int{Name: "u8", Size: 1}
+	// Room for 65536 relocations; the checks do not read them.
+	relocations := testSection{name: ".rel.xdp", typ: elf.SHT_REL, data: make([]byte, 1<<20)}
+	kconfig := btfSection(t, &btf.Datasec{Name: ".kconfig", Vars: slices.Repeat([]btf.VarSecinfo{{Type: &btf.Var{
+		Name: strings.Repeat("C", maxPluginKconfigName), Type: u8, Linkage: btf.ExternVar}}}, maxPluginKconfigVars)})
+	longSymbol := testSection{name: ".data.x", typ: elf.SHT_PROGBITS, symbol: strings.Repeat("s", 80<<10)}
+	for _, c := range []struct {
+		name, want string
+		sections   []testSection
+	}{
+		{"kconfig names", ".kconfig variable names: 65536 relocations", []testSection{kconfig, relocations}},
+		{"symbol names", "symbol names: 65536 relocations", []testSection{longSymbol, relocations}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := LoadPluginCollectionSpec(buildELF(t, c.sections...))
+			if err == nil || !strings.HasPrefix(err.Error(), c.want) {
+				t.Fatalf("got error %.200v, want one starting with %q", err, c.want)
+			}
+		})
+	}
+	// The same names with few relocations are taken.
+	for _, sections := range [][]testSection{{kconfig}, {longSymbol}} {
+		if err := checkPluginELF(buildELF(t, sections...)); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 // The string table of .BTF also holds the source lines of the line info, which
 // the parser copies once each. Only the strings the types and the CO-RE
 // relocations refer to are counted for each reference.
@@ -465,7 +497,7 @@ func TestLoadPluginCollectionSpec_CopiesWithinBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := checkPluginSymbols(f, &copyBudget{left: maxPluginCopiedSize}); err != nil {
+		if _, err := checkPluginSymbols(f, &copyBudget{left: maxPluginCopiedSize}, 0); err != nil {
 			t.Error(err)
 		}
 	}

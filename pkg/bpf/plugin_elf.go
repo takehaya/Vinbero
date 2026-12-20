@@ -50,6 +50,12 @@ const (
 	// for each variable. Without it an ELF within the other limits costs the
 	// square of its size. The samples need less than 2 MiB.
 	maxPluginCopiedSize = 128 << 20
+	// maxPluginRelocatedNames bounds the bytes of names the parser hashes or
+	// compares as it relocates: for each relocation it looks up the name of
+	// the symbol, and for each load of an undefined symbol it compares that
+	// name with the name of every .kconfig variable. 4 GiB of them take about
+	// a tenth of a second; the samples take less than 1 MiB.
+	maxPluginRelocatedNames = 4 << 30
 )
 
 // How the parser's copies relate to what the file holds.
@@ -101,7 +107,8 @@ func checkPluginELF(raw []byte) error {
 	if err := checkPluginSections(f); err != nil {
 		return err
 	}
-	variableNames, err := checkPluginSymbols(f, &copies)
+	relocations := pluginRelocations(f)
+	variableNames, err := checkPluginSymbols(f, &copies, relocations)
 	if err != nil {
 		return err
 	}
@@ -127,7 +134,7 @@ func checkPluginELF(raw []byte) error {
 	if err := checkPluginMapDefs(f, types); err != nil {
 		return err
 	}
-	return checkPluginKconfig(types)
+	return checkPluginKconfig(types, relocations)
 }
 
 // copyBudget is what is left of maxPluginCopiedSize.
@@ -192,7 +199,7 @@ func checkPluginSectionNames(raw []byte, copies *copyBudget) error {
 // for each program, and checks that variables lie inside their section: the
 // daemon writes its constants to where the symbol says. It returns the names
 // the parser may make variables of.
-func checkPluginSymbols(f *elf.File, copies *copyBudget) (map[string]bool, error) {
+func checkPluginSymbols(f *elf.File, copies *copyBudget, relocations int) (map[string]bool, error) {
 	symtab := f.SectionByType(elf.SHT_SYMTAB)
 	if symtab == nil {
 		return nil, nil // the parser refuses the ELF
@@ -204,7 +211,11 @@ func checkPluginSymbols(f *elf.File, copies *copyBudget) (map[string]bool, error
 	if err != nil {
 		return nil, fmt.Errorf("read the symbol names: %w", err)
 	}
-	if err := copies.take("symbol names", elfNameCopies*int(symtab.Size/elf.Sym64Size), longestString(names)); err != nil {
+	longest := longestString(names)
+	if err := copies.take("symbol names", elfNameCopies*int(symtab.Size/elf.Sym64Size), longest); err != nil {
+		return nil, err
+	}
+	if err := checkRelocatedNames("symbol names", relocations, longest); err != nil {
 		return nil, err
 	}
 	symbols, err := f.Symbols()
@@ -759,10 +770,32 @@ func valuesMapDef(t btf.Type) *btf.Struct {
 	return def
 }
 
+// pluginRelocations returns how many relocations the parser may apply at
+// most: it refuses an entry of less than 16 bytes.
+func pluginRelocations(f *elf.File) int {
+	n := 0
+	for _, sec := range f.Sections {
+		if sec.Type == elf.SHT_REL {
+			n += int(sec.Size / 16)
+		}
+	}
+	return n
+}
+
+// checkRelocatedNames checks that names bytes of what for each of relocations
+// stay within maxPluginRelocatedNames.
+func checkRelocatedNames(what string, relocations, names int) error {
+	if names != 0 && relocations > maxPluginRelocatedNames/names {
+		return fmt.Errorf("%s: %d relocations each looking up %d bytes exceed the %d bytes the parser may look up in all",
+			what, relocations, names, maxPluginRelocatedNames)
+	}
+	return nil
+}
+
 // checkPluginKconfig bounds .kconfig. It has no section: the BTF library lays
 // the variables out from their types, and the loader allocates the result. The
 // layout is computed in 32 bits, so each variable must also end inside it.
-func checkPluginKconfig(types *btf.Spec) error {
+func checkPluginKconfig(types *btf.Spec, relocations int) error {
 	var kconfig *btf.Datasec
 	err := types.TypeByName(".kconfig", &kconfig)
 	if errors.Is(err, btf.ErrNotFound) {
@@ -777,7 +810,9 @@ func checkPluginKconfig(types *btf.Spec) error {
 	if len(kconfig.Vars) > maxPluginKconfigVars {
 		return fmt.Errorf(".kconfig has %d variables, the limit is %d", len(kconfig.Vars), maxPluginKconfigVars)
 	}
+	names := 0
 	for _, v := range kconfig.Vars {
+		names += len(v.Type.TypeName())
 		if name := v.Type.TypeName(); len(name) > maxPluginKconfigName {
 			return fmt.Errorf(".kconfig variable %.32s... has a name of %d bytes, the limit is %d", name, len(name), maxPluginKconfigName)
 		}
@@ -789,5 +824,5 @@ func checkPluginKconfig(types *btf.Spec) error {
 			return fmt.Errorf(".kconfig variable %s does not fit in the %d bytes of .kconfig", v.Type.TypeName(), kconfig.Size)
 		}
 	}
-	return nil
+	return checkRelocatedNames(".kconfig variable names", relocations, names)
 }
