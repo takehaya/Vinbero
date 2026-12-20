@@ -80,10 +80,11 @@ type candidatePaths map[bgp.PathSource]bgp.CandidatePath
 
 // selected is the path that stands for the candidate: RFC 9256 Section 2.5
 // has BGP supply one path per NLRI. An installable path goes before one that
-// is not, then the order is by peer address and ADD-PATH identifier. It does
-// not depend on which path arrived last, so nodes and runs with the same paths
-// choose alike. BGP's own preference (LOCAL_PREF, AS path, MED) is not looked
-// at: a received SR Policy does not carry it.
+// is not, then the order is by Originator (the lower one, as between
+// candidates), peer address and ADD-PATH identifier. It does not depend on
+// which path arrived last, so nodes and runs with the same paths choose alike.
+// BGP's own preference (LOCAL_PREF, AS path, MED) is not looked at: a received
+// SR Policy does not carry it.
 func (c candidatePaths) selected() bgp.CandidatePath {
 	var best bgp.CandidatePath
 	var bestSrc bgp.PathSource
@@ -102,7 +103,11 @@ func betterSource(aSrc bgp.PathSource, a bgp.CandidatePath, bSrc bgp.PathSource,
 	if installable(a) != installable(b) {
 		return installable(a)
 	}
-	return cmp.Or(aSrc.Peer.Compare(bSrc.Peer), cmp.Compare(aSrc.PathID, bSrc.PathID)) < 0
+	return cmp.Or(
+		a.Originator.Compare(b.Originator),
+		aSrc.Peer.Compare(bSrc.Peer),
+		cmp.Compare(aSrc.PathID, bSrc.PathID),
+	) < 0
 }
 
 type policyState struct {
@@ -470,8 +475,9 @@ func installable(c bgp.CandidatePath) bool {
 }
 
 // betterCandidate reports whether a should win over b: higher Preference,
-// then higher Origin (local > BGP > PCEP, RFC 9256 §2.4 protocol-origin),
-// then lower Distinguisher. Candidate identity ({origin, distinguisher})
+// then higher Origin (local > BGP > PCEP, RFC 9256 §2.3 protocol-origin),
+// then lower Originator, then higher Distinguisher (RFC 9256 §2.9, whose
+// optional rule to keep the installed path is not offered). Candidate identity ({origin, distinguisher})
 // is unique within a policy, so this is a strict total order and the
 // result is independent of map iteration order.
 func betterCandidate(a, b bgp.CandidatePath) bool {
@@ -481,7 +487,10 @@ func betterCandidate(a, b bgp.CandidatePath) bool {
 	if a.Origin != b.Origin {
 		return a.Origin > b.Origin
 	}
-	return a.Distinguisher < b.Distinguisher
+	if c := a.Originator.Compare(b.Originator); c != 0 {
+		return c < 0
+	}
+	return a.Distinguisher > b.Distinguisher
 }
 
 // SRPolicySnapshot is a read-only view of one {color, endpoint} policy,

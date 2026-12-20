@@ -95,6 +95,20 @@ func TestSRPolicyTable_PathOfOneCandidateIgnoresArrivalOrder(t *testing.T) {
 	}
 }
 
+// Two controllers announce the same NLRI: the lower Originator is preferred, as
+// it is between two candidates, whichever peer address its path came over.
+func TestSRPolicyTable_PathOfOneCandidatePrefersLowerOriginator(t *testing.T) {
+	high, low := bgpCand(1, 100, "fd00:a::"), bgpCand(1, 100, "fd00:b::")
+	high.Originator = bgp.Originator{ASN: 65001, Node: netip.MustParseAddr("192.0.2.2")}
+	low.Originator = bgp.Originator{ASN: 65001, Node: netip.MustParseAddr("192.0.2.1")}
+	tbl, fm := newTestTable()
+	tbl.apply(policy(100, "2001:db8::2", low), srcB, false)
+	tbl.apply(policy(100, "2001:db8::2", high), srcA, false)
+	if got := installedTransport(tbl, fm); !slices.Equal(got, segs("fd00:b::")) {
+		t.Errorf("transport = %v, want the lower originator's fd00:b::", got)
+	}
+}
+
 // A path that cannot be installed does not stand in for one of the same NLRI
 // that can.
 func TestSRPolicyTable_UninstallablePathYieldsToOtherPeers(t *testing.T) {

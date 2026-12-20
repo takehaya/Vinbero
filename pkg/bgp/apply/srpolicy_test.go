@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"go.uber.org/zap"
@@ -128,16 +129,48 @@ func TestSRPolicyTable_LocalBeatsBGPOnTie(t *testing.T) {
 	}
 }
 
-// Equal preference and origin -> lowest distinguisher wins, deterministically.
+// Equal preference, origin and originator -> highest distinguisher wins (RFC
+// 9256 §2.9), whichever arrived last.
 func TestSRPolicyTable_DistinguisherTiebreak(t *testing.T) {
 	tbl, fm := newTestTable()
 	tbl.apply(policy(100, "2001:db8::2", bgpCand(5, 100, "fd00:5::")), testSource, false)
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 100, "fd00:2::")), testSource, false)
 	tbl.apply(policy(100, "2001:db8::2", bgpCand(9, 100, "fd00:9::")), testSource, false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 100, "fd00:2::")), testSource, false)
 
 	id := tbl.idOf(100, netip.MustParseAddr("2001:db8::2"))
-	if got := fm.current[id]; len(got) != 1 || got[0] != netip.MustParseAddr("fd00:2::") {
-		t.Errorf("active = %v, want lowest-distinguisher fd00:2::", got)
+	if got := fm.current[id]; len(got) != 1 || got[0] != netip.MustParseAddr("fd00:9::") {
+		t.Errorf("active = %v, want highest-distinguisher fd00:9::", got)
+	}
+}
+
+// On equal preference and origin the lower Originator wins before the
+// distinguisher is looked at: by AS number first, then by node address.
+func TestSRPolicyTable_OriginatorTiebreak(t *testing.T) {
+	from := func(asn uint32, node string, dist uint32, sid string) bgp.CandidatePath {
+		c := bgpCand(dist, 100, sid)
+		c.Originator = bgp.Originator{ASN: asn, Node: netip.MustParseAddr(node)}
+		return c
+	}
+	for _, tc := range []struct {
+		name  string
+		cands []bgp.CandidatePath
+	}{
+		{"lower AS number", []bgp.CandidatePath{
+			from(65001, "192.0.2.9", 1, "fd00:1::"), from(65002, "192.0.2.1", 2, "fd00:2::"),
+		}},
+		{"lower node address", []bgp.CandidatePath{
+			from(65001, "192.0.2.9", 1, "fd00:1::"), from(65001, "192.0.2.10", 2, "fd00:2::"),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl, fm := newTestTable()
+			for _, c := range tc.cands {
+				tbl.apply(policy(100, "2001:db8::2", c), testSource, false)
+			}
+			if got := installedTransport(tbl, fm); !slices.Equal(got, segs("fd00:1::")) {
+				t.Errorf("active = %v, want the lower originator's fd00:1::", got)
+			}
+		})
 	}
 }
 

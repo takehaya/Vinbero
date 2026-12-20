@@ -17,6 +17,7 @@
 package bgp
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -541,6 +542,20 @@ func (o Origin) String() string {
 	}
 }
 
+// Originator is the node that provisioned or signaled a candidate path (RFC
+// 9256 Section 2.4): its AS number and node address. It is the zero value for
+// a path from local configuration, the RFC's default there.
+type Originator struct {
+	ASN  uint32
+	Node netip.Addr
+}
+
+// Compare orders originators as the RFC's 160-bit number does: by AS number,
+// then by node address. A node address from BGP is always a 4-octet Router ID.
+func (o Originator) Compare(p Originator) int {
+	return cmp.Or(cmp.Compare(o.ASN, p.ASN), o.Node.Compare(p.Node))
+}
+
 // SRPolicy is an SR Policy identified by {Color, Endpoint} (RFC 9256
 // §2.1). It aggregates the candidate paths advertised for that key; a
 // single received BGP SR Policy NLRI (or one local definition) maps to
@@ -573,9 +588,10 @@ type WeightedSegmentList struct {
 
 // CandidatePath is one segment-list option for an SRPolicy. The active
 // path is chosen per RFC 9256 §2.9: highest Preference, then highest
-// Origin, then lowest Distinguisher.
+// Origin, then lowest Originator, then highest Distinguisher.
 type CandidatePath struct {
 	Origin        Origin
+	Originator    Originator
 	Distinguisher uint32
 	Preference    uint32
 	// SegmentList is the transport SID list actually programmed: the first

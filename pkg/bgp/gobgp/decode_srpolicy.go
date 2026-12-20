@@ -39,6 +39,7 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 	preference, lists := decodeSRPolicyTunnel(p.Attrs)
 	cand := bgp.CandidatePath{
 		Origin:        bgp.OriginBGP,
+		Originator:    srPolicyOriginator(p),
 		Distinguisher: nlri.Distinguisher,
 		Preference:    preference,
 		SegmentLists:  lists,
@@ -54,6 +55,65 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 		Endpoint:   endpoint,
 		Candidates: []bgp.CandidatePath{cand},
 	}
+}
+
+// srPolicyOriginator returns the originator BGP gives an SR Policy path (RFC
+// 9830 Section 2.1). Its AS number is the AS that originated the route. Its
+// node address is the IP address of a Route Origin community, else the
+// ORIGINATOR_ID, else the Router ID of the peer the path came from.
+func srPolicyOriginator(p *apiutil.Path) bgp.Originator {
+	var routeOrigin, originatorID netip.Addr
+	for _, a := range p.Attrs {
+		switch attr := a.(type) {
+		case *gobgppkt.PathAttributeExtendedCommunities:
+			routeOrigin = routeOriginAddr(attr.Value)
+		case *gobgppkt.PathAttributeOriginatorId:
+			originatorID = attr.Value
+		}
+	}
+	o := bgp.Originator{ASN: originAS(p), Node: p.PeerID}
+	switch {
+	case routeOrigin.IsValid():
+		o.Node = routeOrigin
+	case originatorID.IsValid():
+		o.Node = originatorID
+	}
+	return o
+}
+
+// routeOriginAddr returns the address of the first Route Origin community (RFC
+// 4360 Section 5) that carries one, or the zero Addr.
+func routeOriginAddr(communities []gobgppkt.ExtendedCommunityInterface) netip.Addr {
+	for _, c := range communities {
+		ip4, ok := c.(*gobgppkt.IPv4AddressSpecificExtended)
+		if ok && ip4.IsTransitive && ip4.SubType == gobgppkt.EC_SUBTYPE_ROUTE_ORIGIN {
+			return ip4.IPv4
+		}
+	}
+	return netip.Addr{}
+}
+
+// originAS returns the AS that originated p: the last one of its AS_PATH. A
+// path without one was originated in the peer's own AS. Confederation segments
+// name member ASes, not the origin.
+func originAS(p *apiutil.Path) uint32 {
+	origin := p.PeerASN
+	for _, a := range p.Attrs {
+		asPath, ok := a.(*gobgppkt.PathAttributeAsPath)
+		if !ok {
+			continue
+		}
+		for _, segment := range asPath.Value {
+			switch segment.GetType() {
+			case gobgppkt.BGP_ASPATH_ATTR_TYPE_CONFED_SEQ, gobgppkt.BGP_ASPATH_ATTR_TYPE_CONFED_SET:
+				continue
+			}
+			if ases := segment.GetAS(); len(ases) > 0 {
+				origin = ases[len(ases)-1]
+			}
+		}
+	}
+	return origin
 }
 
 // decodeSRPolicyTunnel walks the SR Policy tunnel sub-TLVs once and returns
