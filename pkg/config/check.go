@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"reflect"
 	"strings"
 
@@ -111,7 +112,7 @@ func (c *checker) value(n *yaml.Node, t reflect.Type, path string) {
 			}
 			c.value(item, t.Elem(), at)
 		}
-	case isInteger(t.Kind()) && losesValue(n):
+	case isInteger(t.Kind()) && losesValue(n, t.Kind()):
 		c.report(n, "%s: %s is not an integer it can hold", path, n.Value)
 	}
 }
@@ -120,14 +121,32 @@ func isInteger(k reflect.Kind) bool {
 	return k >= reflect.Int && k <= reflect.Uint64
 }
 
-// losesValue reports whether n is a float the decoder would turn into
-// another integer: it cuts a fraction off, so hold_time_sec: 0.5 would be 0,
-// the default, and wraps 2^63 to a negative number. A whole float such as 1e3
-// loses nothing.
-func losesValue(n *yaml.Node) bool {
+// losesValue reports whether n is a float the decoder would not turn into
+// the integer written, for a field of kind k. The decoder converts the
+// float64 it parses: it cuts a fraction off, so hold_time_sec: 0.5 would be
+// 0, the default; it rounds a number float64 does not hold, such as
+// -9223372036854775809, which YAML reads as a float once it is beyond
+// int64; and it wraps one beyond the range of the kind. A whole float such
+// as 1e3 loses nothing.
+func losesValue(n *yaml.Node, k reflect.Kind) bool {
 	var f float64
-	return n.Kind == yaml.ScalarNode && n.ShortTag() == "!!float" && n.Decode(&f) == nil &&
-		(f != math.Trunc(f) || f >= 1<<63 || f < -(1<<63))
+	if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!float" || n.Decode(&f) != nil {
+		return false
+	}
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return true
+	}
+	parsed := new(big.Rat).SetFloat64(f)
+	if written, ok := new(big.Rat).SetString(strings.ReplaceAll(n.Value, "_", "")); ok && written.Cmp(parsed) != 0 {
+		return true
+	}
+	if !parsed.IsInt() {
+		return true
+	}
+	if k >= reflect.Uint {
+		return !parsed.Num().IsUint64()
+	}
+	return !parsed.Num().IsInt64()
 }
 
 // target is a struct or a map being filled, by its own mapping and by those
