@@ -91,7 +91,7 @@ func decodeMUPRoute(p *apiutil.Path) *bgp.MUPRoute {
 // label input is 0. All three are zero when the path has no usable SID,
 // including one whose SID Structure fails validation.
 func decodeMUPServiceSID(attrs []gobgppkt.PathAttributeInterface) (string, bgp.SIDStructure, uint16) {
-	sid, st, behavior, ok := srv6ServiceSID(attrs, 0, gobgppkt.TLVTypeSRv6L3Service)
+	sid, st, behavior, ok := srv6ServiceSID(attrs, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service)
 	if !ok {
 		return "", bgp.SIDStructure{}, 0
 	}

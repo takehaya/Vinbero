@@ -127,6 +127,13 @@ IPv6 unicast の経路は kernel の FIB に入れます。経路は peer ごと
 
 service SID は RFC 9252 §4 の transposition で運ばれ、SID の一部が MPLS label フィールドに転置されます。Vinbero は受信時に transposition を戻し、full SID を組み立ててから install します。これにより、egress PE がどんな割り当てで service SID を出しても、ingress 側は正しい full SID へ encap できます。
 
+転置された bit は label フィールドの上位 bit に入ります。label フィールドの幅は経路の種類で違います (RFC 9252 §3.2.1、§5、§6)。
+
+- VPNv4 / VPNv6: NLRI の 20 bit の label。
+- EVPN: 24 bit のフィールド全体。RT2 と per-EVI の RT1 は NLRI の MPLS Label、RT3 は PMSI Tunnel attribute の label、per-ES の RT1 は ESI Label extended community の label を使います。
+
+transposition length がこの幅を超える SID は無効として使いません。
+
 ### 広報と取り消し
 
 逆方向に、Vinbero はローカルの顧客 prefix を service SID 付きの VPN 経路として広報できます。広報した経路は family・prefix・RD の組で識別し、取り消し (withdraw) もこの識別で行います。VPNv4 と VPNv6 は family が違うだけで、同じ仕組みです。

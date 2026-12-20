@@ -15,16 +15,13 @@ import (
 // communities, and the next hop from MP_REACH_NLRI.
 func decodeVPNRoute(p *apiutil.Path, fam bgp.Family) *bgp.VPNRoute {
 	vr := &bgp.VPNRoute{Family: fam}
-	var label uint32
+	// RFC 9252 transposition may carry part of the SRv6 SID in the VPN
+	// label; srv6ServiceSIDBytes folds it back into the SID.
+	label := pathServiceLabel(p)
 	if vpn, ok := p.Nlri.(*gobgppkt.LabeledVPNIPAddrPrefix); ok {
 		vr.Prefix = vpn.Prefix.String()
 		if vpn.RD != nil {
 			vr.RD = vpn.RD.String()
-		}
-		// RFC 9252 transposition may carry part of the SRv6 SID in the
-		// VPN label; decodeSRv6SID folds it back into the SID.
-		if len(vpn.Labels.Labels) > 0 {
-			label = vpn.Labels.Labels[0]
 		}
 	} else if p.Nlri != nil {
 		// Unexpected NLRI shape: keep the generic rendering rather than
@@ -68,12 +65,62 @@ func decodeColor(attrs []gobgppkt.PathAttributeInterface) uint32 {
 	return color
 }
 
+// Widths of the label fields an RFC 9252 transposition uses (Sec. 3.2.1):
+// the 20-bit Label of an RFC 8277 VPN NLRI, and the whole 24-bit label field
+// of an EVPN route -- the NLRI's MPLS Label of RT1 and RT2, the PMSI Tunnel
+// attribute's label of RT3, and the ESI Label extended community of a per-ES
+// RT1 (Sec. 6.1 to 6.3).
+const (
+	vpnLabelBits  = 20
+	evpnLabelBits = 24
+)
+
+// serviceLabel is the label field that carries the bits an RFC 9252
+// transposition takes out of a service SID: value holds the field
+// right-aligned in its bits low-order bits, and the transposed bits sit at
+// the top of the field.
+type serviceLabel struct {
+	value uint32
+	bits  uint8
+}
+
+// vpnServiceLabel wraps a label from an RFC 8277 VPN NLRI, which GoBGP
+// returns as the 20-bit label value with the TC and S bits shifted out.
+func vpnServiceLabel(label uint32) serviceLabel {
+	return serviceLabel{value: label & (1<<vpnLabelBits - 1), bits: vpnLabelBits}
+}
+
+// evpnServiceLabel wraps an EVPN label field, which GoBGP returns as the raw
+// 24 bits.
+func evpnServiceLabel(label uint32) serviceLabel {
+	return serviceLabel{value: label & (1<<evpnLabelBits - 1), bits: evpnLabelBits}
+}
+
+// pathServiceLabel returns the label field that carries a path's transposed
+// SID bits: the first label of a VPN NLRI, or the field RFC 9252 Sec. 6
+// names for the EVPN route type. Every consumer of the path's service SID --
+// the route view, the endpoint behavior, the custom Sub-Sub-TLVs -- reads
+// the SID through this one label, so they all describe the same SID.
+func pathServiceLabel(p *apiutil.Path) serviceLabel {
+	switch n := p.Nlri.(type) {
+	case *gobgppkt.LabeledVPNIPAddrPrefix:
+		if len(n.Labels.Labels) == 0 {
+			return vpnServiceLabel(0)
+		}
+		return vpnServiceLabel(n.Labels.Labels[0])
+	case *gobgppkt.EVPNNLRI:
+		return evpnPathLabel(p.Attrs, n)
+	default:
+		return vpnServiceLabel(0)
+	}
+}
+
 // decodeSRv6SID walks the BGP Prefix-SID attribute (RFC 9252) and
 // returns the first SRv6 service SID as an IPv6 string. When the SID
 // Structure Sub-Sub-TLV signals transposition, the transposed bits are
-// folded back in from the VPN label (RFC 9252 §4); label is the route's
-// MPLS label. An empty result means the path carried no SRv6 SID.
-func decodeSRv6SID(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) string {
+// folded back in from label, the route's label field (RFC 9252 §4). An
+// empty result means the path carried no SRv6 SID.
+func decodeSRv6SID(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) string {
 	sid, _, ok := srv6ServiceSIDBytes(attrs, label, tlvType)
 	if !ok {
 		return ""
@@ -94,14 +141,14 @@ func decodeSRv6SID(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvTyp
 // usable SID is found. A Sub-TLV whose structure fails semantic validation
 // is skipped entirely (RFC 9252 Sec.7 treats a path without valid SID
 // information as ineligible).
-func srv6ServiceSIDBytes(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, bool) {
+func srv6ServiceSIDBytes(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, bool) {
 	sid, structure, _, ok := srv6ServiceSID(attrs, label, tlvType)
 	return sid, structure, ok
 }
 
 // srv6ServiceSID selects the SID, structure and behavior together so every
 // consumer uses the same valid Information Sub-TLV of the route's service type.
-func srv6ServiceSID(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
+func srv6ServiceSID(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
 	for _, a := range attrs {
 		psid, ok := a.(*gobgppkt.PathAttributePrefixSID)
 		if !ok {
@@ -118,7 +165,7 @@ func srv6ServiceSID(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvTy
 // Prefix-SID TLVs. Only Service TLVs of tlvType are considered -- RFC 9252
 // ties the TLV type to the route type -- and a Service TLV with no usable
 // Information Sub-TLV falls through to the next one.
-func srv6ServiceSIDInTLVs(tlvs []gobgppkt.PrefixSIDTLVInterface, label uint32, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
+func srv6ServiceSIDInTLVs(tlvs []gobgppkt.PrefixSIDTLVInterface, label serviceLabel, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
 	for _, tlv := range tlvs {
 		svc, ok := tlv.(*gobgppkt.SRv6ServiceTLV)
 		if !ok || svc.Type != tlvType {
@@ -133,7 +180,7 @@ func srv6ServiceSIDInTLVs(tlvs []gobgppkt.PrefixSIDTLVInterface, label uint32, t
 
 // srv6ServiceSIDInSubTLVs returns the SID of the first Information Sub-TLV
 // that resolves to a usable SID, skipping the ones that do not.
-func srv6ServiceSIDInSubTLVs(subTLVs []gobgppkt.PrefixSIDTLVInterface, label uint32, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
+func srv6ServiceSIDInSubTLVs(subTLVs []gobgppkt.PrefixSIDTLVInterface, label serviceLabel, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
 	l3 := tlvType == gobgppkt.TLVTypeSRv6L3Service
 	for _, st := range subTLVs {
 		info, ok := st.(*gobgppkt.SRv6InformationSubTLV)
@@ -153,7 +200,7 @@ func srv6ServiceSIDInSubTLVs(subTLVs []gobgppkt.PrefixSIDTLVInterface, label uin
 // describe a valid SID -- wrong width, invalid structure, or a malformed
 // transposition whose real SID cannot be rebuilt -- so the caller can try the
 // next one rather than use a wrong target.
-func srv6InformationSID(info *gobgppkt.SRv6InformationSubTLV, label uint32, l3 bool) ([]byte, bgp.SIDStructure, uint16, bool) {
+func srv6InformationSID(info *gobgppkt.SRv6InformationSubTLV, label serviceLabel, l3 bool) ([]byte, bgp.SIDStructure, uint16, bool) {
 	if len(info.SID) != 16 {
 		return nil, bgp.SIDStructure{}, 0, false
 	}
@@ -231,7 +278,7 @@ func sidStructureOf(info *gobgppkt.SRv6InformationSubTLV, l3 bool) (bgp.SIDStruc
 // Sec.3.2.1) accompanying the path's service SID, or the zero value when
 // the peer did not signal one.
 func decodeSIDStructure(attrs []gobgppkt.PathAttributeInterface) bgp.SIDStructure {
-	_, st, _ := srv6ServiceSIDBytes(attrs, 0, gobgppkt.TLVTypeSRv6L3Service)
+	_, st, _ := srv6ServiceSIDBytes(attrs, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service)
 	return st
 }
 
@@ -258,7 +305,7 @@ func srv6SIDLocatorLen(st bgp.SIDStructure) uint8 {
 // prefix). A third-party PE that sources packets from an address outside the
 // SID locator (e.g. a loopback) would not match the data plane's full-outer-src
 // reverse-map key; third-party interop is future work.
-func decodeRemoteSrc(attrs []gobgppkt.PathAttributeInterface, label uint32, fallbackLen uint8) string {
+func decodeRemoteSrc(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, fallbackLen uint8) string {
 	sid, structure, ok := srv6ServiceSIDBytes(attrs, label, gobgppkt.TLVTypeSRv6L2Service)
 	if !ok {
 		return ""
@@ -278,19 +325,18 @@ func decodeRemoteSrc(attrs []gobgppkt.PathAttributeInterface, label uint32, fall
 	return prefix.Addr().String()
 }
 
-// foldTransposedLabel reconstructs an SRv6 SID whose bits were
-// transposed into the VPN MPLS label (RFC 9252 §4): the high-order
-// `length` bits of the 20-bit label are OR-ed into sid at bit `offset`
-// counted from the SID's most significant bit. RFC 9252 §4 requires the
-// on-wire SID to have that bit range zeroed, so OR-folding is sufficient
-// -- and a range that is NOT zero is a malformed advertisement whose
-// real SID cannot be known, not something to merge bits into. It returns
-// false, leaving sid untouched, when the parameters or the SID bits --
-// all attacker-controlled off the wire -- cannot describe a valid
-// transposition.
-func foldTransposedLabel(sid []byte, label uint32, length, offset uint8) bool {
-	const mplsLabelBits = 20
-	if length == 0 || length > mplsLabelBits || int(offset)+int(length) > 8*len(sid) {
+// foldTransposedLabel reconstructs an SRv6 SID whose bits were transposed
+// into a label field (RFC 9252 §4): the high-order `length` bits of the
+// label field are OR-ed into sid at bit `offset` counted from the SID's most
+// significant bit. RFC 9252 §4 requires the on-wire SID to have that bit
+// range zeroed, so OR-folding is sufficient -- and a range that is NOT zero
+// is a malformed advertisement whose real SID cannot be known, not something
+// to merge bits into. A length longer than the label field makes the SID
+// invalid (RFC 9252 §7). It returns false, leaving sid untouched, when the
+// parameters or the SID bits -- all attacker-controlled off the wire --
+// cannot describe a valid transposition.
+func foldTransposedLabel(sid []byte, label serviceLabel, length, offset uint8) bool {
+	if length == 0 || length > label.bits || int(offset)+int(length) > 8*len(sid) {
 		return false
 	}
 	for i := 0; i < int(length); i++ {
@@ -299,7 +345,7 @@ func foldTransposedLabel(sid []byte, label uint32, length, offset uint8) bool {
 			return false
 		}
 	}
-	val := (label & (1<<mplsLabelBits - 1)) >> (mplsLabelBits - length)
+	val := label.value >> (label.bits - length)
 	for i := 0; i < int(length); i++ {
 		if (val>>uint(int(length)-1-i))&1 == 0 {
 			continue

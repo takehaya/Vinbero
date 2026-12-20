@@ -205,11 +205,11 @@ func TestDecodeEVPN_RT4(t *testing.T) {
 // sub-sub-TLV, so this exercises the configurable fallback length.
 func TestDecodeRemoteSrc_Fallback(t *testing.T) {
 	p := rt2Path(t, "aa:bb:cc:00:00:01", "fd00:200:0:2::")
-	if got := decodeRemoteSrc(p.Attrs, 0, 48); got != "fd00:200::" {
+	if got := decodeRemoteSrc(p.Attrs, evpnServiceLabel(0), 48); got != "fd00:200::" {
 		t.Errorf("remote src (/48) = %q, want fd00:200::", got)
 	}
 	// A different fallback length changes the mask.
-	if got := decodeRemoteSrc(p.Attrs, 0, 64); got != "fd00:200:0:2::" {
+	if got := decodeRemoteSrc(p.Attrs, evpnServiceLabel(0), 64); got != "fd00:200:0:2::" {
 		t.Errorf("remote src (/64) = %q, want fd00:200:0:2::", got)
 	}
 }

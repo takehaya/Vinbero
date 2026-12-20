@@ -31,7 +31,7 @@ func TestEncodeVPNPath_SIDStructureRoundTrip(t *testing.T) {
 		t.Errorf("32/16/16/0 must classify as uSID")
 	}
 	// The SID itself survives (no transposition is signalled).
-	if sid := decodeSRv6SID(path.Attrs, 0, gobgppkt.TLVTypeSRv6L3Service); sid != r.SRv6SID {
+	if sid := decodeSRv6SID(path.Attrs, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); sid != r.SRv6SID {
 		t.Errorf("decoded SID = %q, want %q", sid, r.SRv6SID)
 	}
 }
@@ -62,7 +62,7 @@ func TestDecodeSIDStructure_InvalidStructureSkipsTLV(t *testing.T) {
 	info := gobgppkt.NewSRv6InformationSubTLV(sid, gobgppkt.END_DT4, bad)
 	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributePrefixSID(
 		gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, info))}
-	if got := decodeSRv6SID(attrs, 0, gobgppkt.TLVTypeSRv6L3Service); got != "" {
+	if got := decodeSRv6SID(attrs, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != "" {
 		t.Errorf("decoded SID = %q from an invalid structure, want none", got)
 	}
 	if got := decodeSIDStructure(attrs); !got.IsZero() {
@@ -82,7 +82,7 @@ func TestDecodeSRv6SID_NonZeroTransposedRangeSkipsTLV(t *testing.T) {
 	info := gobgppkt.NewSRv6InformationSubTLV(sid, gobgppkt.END_DT4, st)
 	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributePrefixSID(
 		gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, info))}
-	if got := decodeSRv6SID(attrs, 0xd004<<4, gobgppkt.TLVTypeSRv6L3Service); got != "" {
+	if got := decodeSRv6SID(attrs, vpnServiceLabel(0xd004<<4), gobgppkt.TLVTypeSRv6L3Service); got != "" {
 		t.Errorf("decoded SID = %q from a non-zeroed transposed range, want none", got)
 	}
 }
@@ -97,7 +97,7 @@ func TestDecodeSRv6SID_L3TranspositionWiderThanFunctionSkipsTLV(t *testing.T) {
 	info := gobgppkt.NewSRv6InformationSubTLV(sid, gobgppkt.END_DT4, st)
 	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributePrefixSID(
 		gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, info))}
-	if got := decodeSRv6SID(attrs, 0x11110, gobgppkt.TLVTypeSRv6L3Service); got != "" {
+	if got := decodeSRv6SID(attrs, vpnServiceLabel(0x11110), gobgppkt.TLVTypeSRv6L3Service); got != "" {
 		t.Errorf("decoded SID = %q from an L3 TLV with TL > FL, want none", got)
 	}
 }
@@ -109,10 +109,10 @@ func TestDecodeSRv6SID_WrongServiceTLVTypeIgnored(t *testing.T) {
 	info := gobgppkt.NewSRv6InformationSubTLV(sid, gobgppkt.END_DT2U)
 	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributePrefixSID(
 		gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, info))}
-	if got := decodeSRv6SID(attrs, 0, gobgppkt.TLVTypeSRv6L3Service); got != "" {
+	if got := decodeSRv6SID(attrs, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != "" {
 		t.Errorf("L3 decode took the SID from an L2 Service TLV: %q", got)
 	}
-	if got := decodeSRv6SID(attrs, 0, gobgppkt.TLVTypeSRv6L2Service); got == "" {
+	if got := decodeSRv6SID(attrs, evpnServiceLabel(0), gobgppkt.TLVTypeSRv6L2Service); got == "" {
 		t.Error("L2 decode must still find the L2 Service TLV's SID")
 	}
 }
@@ -125,7 +125,7 @@ func TestDecodeSRv6SID_L3TranspositionIntoLocatorSkipsTLV(t *testing.T) {
 	info := gobgppkt.NewSRv6InformationSubTLV(sid, gobgppkt.END_DT4, st)
 	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributePrefixSID(
 		gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, info))}
-	if got := decodeSRv6SID(attrs, 0xd004<<4, gobgppkt.TLVTypeSRv6L3Service); got != "" {
+	if got := decodeSRv6SID(attrs, vpnServiceLabel(0xd004<<4), gobgppkt.TLVTypeSRv6L3Service); got != "" {
 		t.Errorf("decoded SID = %q from a transposition into the locator, want none", got)
 	}
 }

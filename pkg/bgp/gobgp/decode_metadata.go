@@ -9,7 +9,7 @@ import (
 // decodePrefixSIDSubSubTLVs extracts custom SRv6 Information Sub-Sub-TLVs
 // (types 2..254, kept by GoBGP as PrefixSIDUnknownTLV per RFC 9252 §2) from
 // the first valid SRv6 Information Sub-TLV matching tlvType.
-func decodePrefixSIDSubSubTLVs(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) []bgp.PrefixSIDSubSubTLV {
+func decodePrefixSIDSubSubTLVs(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) []bgp.PrefixSIDSubSubTLV {
 	info := firstValidSRv6InfoSubTLV(attrs, label, tlvType)
 	if info == nil {
 		return nil
@@ -32,7 +32,7 @@ func decodePrefixSIDSubSubTLVs(attrs []gobgppkt.PathAttributeInterface, label ui
 	return out
 }
 
-func firstValidSRv6InfoSubTLV(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) *gobgppkt.SRv6InformationSubTLV {
+func firstValidSRv6InfoSubTLV(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) *gobgppkt.SRv6InformationSubTLV {
 	for _, a := range attrs {
 		psid, ok := a.(*gobgppkt.PathAttributePrefixSID)
 		if !ok {
@@ -45,7 +45,7 @@ func firstValidSRv6InfoSubTLV(attrs []gobgppkt.PathAttributeInterface, label uin
 	return nil
 }
 
-func validInfoFromPrefixSID(psid *gobgppkt.PathAttributePrefixSID, label uint32, tlvType gobgppkt.TLVType) *gobgppkt.SRv6InformationSubTLV {
+func validInfoFromPrefixSID(psid *gobgppkt.PathAttributePrefixSID, label serviceLabel, tlvType gobgppkt.TLVType) *gobgppkt.SRv6InformationSubTLV {
 	l3 := tlvType == gobgppkt.TLVTypeSRv6L3Service
 	for _, tlv := range psid.TLVs {
 		svc, ok := tlv.(*gobgppkt.SRv6ServiceTLV)
@@ -63,7 +63,7 @@ func validInfoFromPrefixSID(psid *gobgppkt.PathAttributePrefixSID, label uint32,
 	return nil
 }
 
-func isValidSRv6InfoSubTLV(info *gobgppkt.SRv6InformationSubTLV, label uint32, l3 bool) bool {
+func isValidSRv6InfoSubTLV(info *gobgppkt.SRv6InformationSubTLV, label serviceLabel, l3 bool) bool {
 	if len(info.SID) != 16 {
 		return false
 	}

@@ -136,22 +136,12 @@ func pathToRouteEventWithMetadata(p *apiutil.Path, bestKnown bool) (bgp.RouteEve
 	if fam == bgp.FamilyEVPN {
 		tlvType = gobgppkt.TLVTypeSRv6L2Service
 	}
-	label := vpnLabel(p)
+	label := pathServiceLabel(p)
 	ev.EndpointBehavior = decodeEndpointBehavior(p.Attrs, label, tlvType)
 	ev.UnknownAttrs = decodeUnknownAttrs(p.Attrs)
 	ev.PrefixSIDSubSubTLVs = decodePrefixSIDSubSubTLVs(p.Attrs, label, tlvType)
 	ev.LargeCommunities = decodeLargeCommunities(p.Attrs)
 	return ev, true
-}
-
-// vpnLabel returns the path's first MPLS label, or 0 when the NLRI carries
-// none. Only the transposition check needs it.
-func vpnLabel(p *apiutil.Path) uint32 {
-	vpn, ok := p.Nlri.(*gobgppkt.LabeledVPNIPAddrPrefix)
-	if !ok || len(vpn.Labels.Labels) == 0 {
-		return 0
-	}
-	return vpn.Labels.Labels[0]
 }
 
 // decodeEndpointBehavior returns the SRv6 Endpoint Behavior codepoint of
@@ -165,7 +155,7 @@ func vpnLabel(p *apiutil.Path) uint32 {
 //
 // SID reconstruction and behavior selection share one decoder, including
 // service type filtering and malformed-transposition rejection.
-func decodeEndpointBehavior(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) uint16 {
+func decodeEndpointBehavior(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) uint16 {
 	_, _, behavior, _ := srv6ServiceSID(attrs, label, tlvType)
 	return behavior
 }

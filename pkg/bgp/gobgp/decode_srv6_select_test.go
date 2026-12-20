@@ -29,7 +29,7 @@ func TestDecodeSRv6SID_SkipsInvalidInformationSubTLV(t *testing.T) {
 		&gobgppkt.SRv6InformationSubTLV{SID: []byte{1, 2, 3}},
 		informationSubTLV("fd00:1:1::200"),
 	))
-	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, 0, gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::200" {
+	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::200" {
 		t.Errorf("decodeSRv6SID = %q, want the valid second Sub-TLV", got)
 	}
 }
@@ -44,7 +44,7 @@ func TestDecodeSRv6SID_SkipsInvalidStructureThenContinues(t *testing.T) {
 		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 20, 120),
 	}
 	psid := prefixSID(l3ServiceTLV(bad, informationSubTLV("fd00:1:1::200")))
-	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, 0, gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::200" {
+	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::200" {
 		t.Errorf("decodeSRv6SID = %q, want the valid second Sub-TLV", got)
 	}
 }
@@ -57,7 +57,7 @@ func TestDecodeSRv6SID_SkipsNonStructureSubSubTLV(t *testing.T) {
 		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 16, 64),
 	}
 	psid := prefixSID(l3ServiceTLV(info))
-	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, 0, gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::100" {
+	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::100" {
 		t.Errorf("decodeSRv6SID = %q, want fd00:1:1::100", got)
 	}
 }
@@ -69,7 +69,7 @@ func TestDecodeSRv6SID_SkipsNonInformationSubTLV(t *testing.T) {
 		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 0, 0),
 		informationSubTLV("fd00:1:1::100"),
 	))
-	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, 0, gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::100" {
+	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::100" {
 		t.Errorf("decodeSRv6SID = %q, want fd00:1:1::100", got)
 	}
 }
@@ -80,7 +80,7 @@ func TestDecodeSRv6SID_FirstValidInformationSubTLVWins(t *testing.T) {
 		informationSubTLV("fd00:1:1::100"),
 		informationSubTLV("fd00:1:1::200"),
 	))
-	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, 0, gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::100" {
+	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::100" {
 		t.Errorf("decodeSRv6SID = %q, want the first valid Sub-TLV", got)
 	}
 }
@@ -92,7 +92,7 @@ func TestDecodeSRv6SID_IgnoresOtherServiceTLVType(t *testing.T) {
 		SubTLVs: []gobgppkt.PrefixSIDTLVInterface{informationSubTLV("fd00:2:2::200")},
 	}
 	psid := prefixSID(l2, l3ServiceTLV(informationSubTLV("fd00:1:1::100")))
-	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, 0, gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::100" {
+	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{psid}, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::100" {
 		t.Errorf("decodeSRv6SID = %q, want the L3 Service TLV's SID", got)
 	}
 }
@@ -101,7 +101,7 @@ func TestDecodeSRv6SID_IgnoresOtherServiceTLVType(t *testing.T) {
 func TestDecodeSRv6SID_SkipsOtherAttributes(t *testing.T) {
 	nh := &gobgppkt.PathAttributeNextHop{Value: netip.MustParseAddr("10.0.0.1")}
 	psid := prefixSID(l3ServiceTLV(informationSubTLV("fd00:1:1::100")))
-	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{nh, psid}, 0, gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::100" {
+	if got := decodeSRv6SID([]gobgppkt.PathAttributeInterface{nh, psid}, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != "fd00:1:1::100" {
 		t.Errorf("decodeSRv6SID = %q, want fd00:1:1::100", got)
 	}
 }

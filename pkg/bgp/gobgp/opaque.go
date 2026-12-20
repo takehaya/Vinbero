@@ -178,14 +178,14 @@ func decodeOpaqueRoute(p *apiutil.Path, fam bgp.Family) *bgp.OpaqueRoute {
 			or.RD = gobgppkt.GetRouteDistinguisher(or.NLRI[spec.RDOffset : spec.RDOffset+8]).String()
 		}
 	}
-	if sid, st, ok := srv6ServiceSIDBytes(p.Attrs, 0, gobgppkt.TLVTypeSRv6L3Service); ok {
+	if sid, st, ok := srv6ServiceSIDBytes(p.Attrs, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); ok {
 		if addr, ok := netip.AddrFromSlice(sid); ok {
 			or.SRv6SID = addr.String()
 			or.SIDStructure = st
 		}
 	}
-	or.EndpointBehavior = decodeEndpointBehavior(p.Attrs, 0, gobgppkt.TLVTypeSRv6L3Service)
-	or.PrefixSIDSubSubTLVs = decodePrefixSIDSubSubTLVs(p.Attrs, 0, gobgppkt.TLVTypeSRv6L3Service)
+	or.EndpointBehavior = decodeEndpointBehavior(p.Attrs, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service)
+	or.PrefixSIDSubSubTLVs = decodePrefixSIDSubSubTLVs(p.Attrs, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service)
 	or.RTs = decodeRouteTargets(p.Attrs)
 	or.NextHop = decodeNextHop(p.Attrs)
 	or.Color = decodeColor(p.Attrs)
