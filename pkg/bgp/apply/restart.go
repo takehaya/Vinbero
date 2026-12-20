@@ -23,8 +23,11 @@ var GracefulRestartFamilies = []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp
 // pinned maps and the kernel FIB, kept until SweepRetained.
 type retainedState struct {
 	// triggers are the VPN trigger entries owned by OwnerBGPVPN(localASN),
-	// by destination. Their groups are vpnGroupTable.retainedIDs.
-	triggers map[vpnDestKey]struct{}
+	// by destination. Their groups are vpnGroupTable.retainedIDs. The value
+	// records that a failed removal of the trigger already counted as room that
+	// may be freed (vpnGroupTable.deleteFailed), as vpnDest.triggerDeleteAsked
+	// does for a trigger this run wrote.
+	triggers map[vpnDestKey]bool
 	// unicast are the kernel routes tagged RTPROT_BGP.
 	unicast []netip.Prefix
 	// swept records that SweepRetained ran. The triggers and groups it could
@@ -86,7 +89,7 @@ func (a *Applier) reserveTriggerGroups(dp dataPlane) {
 // overwrite what they find; SweepRetained removes the rest.
 func WithGracefulRestart() Option {
 	return func(a *Applier) {
-		a.retained = &retainedState{triggers: make(map[vpnDestKey]struct{})}
+		a.retained = &retainedState{triggers: make(map[vpnDestKey]bool)}
 		a.vpnGroups.retain = true
 	}
 }
@@ -127,7 +130,7 @@ func (a *Applier) retainEarlierRun(dp dataPlane) {
 		}
 		for id, o := range owners {
 			if o == owner {
-				a.retained.triggers[vpnDestKey{vrf: id.VRF, family: f.family, prefix: canonicalPrefix(id.Prefix)}] = struct{}{}
+				a.retained.triggers[vpnDestKey{vrf: id.VRF, family: f.family, prefix: canonicalPrefix(id.Prefix)}] = false
 			}
 		}
 	}
@@ -358,7 +361,9 @@ func (a *Applier) sweepRetainedTriggerLocked(r *retainedState, dk vpnDestKey, d 
 		return triggerDone
 	}
 	if err != nil {
-		a.vpnGroups.deleteFailed(err)
+		if !r.triggers[dk] {
+			r.triggers[dk] = a.vpnGroups.deleteFailed(err)
+		}
 		out.Failed++
 		*errs = append(*errs, fmt.Errorf("VPN trigger vrf %d %s: %w", dk.vrf, dk.prefix, err))
 		return triggerStuck
@@ -385,14 +390,15 @@ func (a *Applier) triggerStillOursLocked(dk vpnDestKey) bool {
 	return ok && owner == bpf.OwnerBGPVPN(a.localASN, "")
 }
 
-// hasRetainedTriggerLocked reports whether the earlier run's trigger at dk is
-// still recorded. Callers hold vpnMu.
-func (a *Applier) hasRetainedTriggerLocked(dk vpnDestKey) bool {
+// retainedTriggerUnaskedLocked reports whether the earlier run's trigger at dk
+// is still recorded and no failed removal of it has counted as room that may
+// be freed yet. Callers hold vpnMu.
+func (a *Applier) retainedTriggerUnaskedLocked(dk vpnDestKey) bool {
 	if a.retained == nil {
 		return false
 	}
-	_, ok := a.retained.triggers[vpnDestKey{vrf: dk.vrf, family: dk.family, prefix: canonicalPrefix(dk.prefix)}]
-	return ok
+	asked, ok := a.retained.triggers[vpnDestKey{vrf: dk.vrf, family: dk.family, prefix: canonicalPrefix(dk.prefix)}]
+	return ok && !asked
 }
 
 // dropRetainedTriggerLocked records that the trigger at dk is gone or this

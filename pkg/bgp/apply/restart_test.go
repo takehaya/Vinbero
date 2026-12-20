@@ -712,3 +712,29 @@ func TestGracefulRestart_TriggerOfAnotherOwnerIsForgottenWhileThePrefixHasPaths(
 		t.Errorf("retained triggers = %v, want none: another owner holds the entry", a.retained.triggers)
 	}
 }
+
+// A removal of an earlier trigger that keeps failing asks for the pass for a
+// write that waits for room once, whether the sweep or the retirement of a
+// prefix delivered again after the sweep makes the attempt.
+func TestGracefulRestart_EarlierTriggerThatKeepsFailingAsksOnce(t *testing.T) {
+	fh := earlierRun()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	asked := 0
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnRoute("10.7.0.0/24", "fd00:2:2:a::")) // waits for room
+	fh.failDelete = map[string]bool{"10.9.0.0/24": true}
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("SweepRetained succeeded although an earlier trigger stays")
+	}
+	if asked != 1 {
+		t.Fatalf("capacity retry asked for %d times after the sweep failed to remove the trigger, want 1", asked)
+	}
+	a.Apply(vpnRoute("10.9.0.0/24", "fd00:2:2:b::")) // its group write fails too
+	withdraw := vpnRoute("10.9.0.0/24", "")
+	withdraw.IsWithdraw = true
+	a.Apply(withdraw)
+	if asked != 1 {
+		t.Errorf("capacity retry asked for %d times after the retirement failed to remove the same trigger, want 1", asked)
+	}
+}

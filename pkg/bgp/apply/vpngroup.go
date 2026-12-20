@@ -856,7 +856,7 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		// The old trigger still may reference this ID. Keep the group and
 		// its tracking until a later withdrawal or replacement can retry;
 		// reusing its ID for another prefix would redirect the old traffic.
-		if (d.triggerWritten || a.hasRetainedTriggerLocked(dk)) && !d.triggerDeleteAsked {
+		if (d.triggerWritten || a.retainedTriggerUnaskedLocked(dk)) && !d.triggerDeleteAsked {
 			d.triggerDeleteAsked = a.vpnGroups.deleteFailed(err)
 		}
 		return a.vpnFailed()
