@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -46,13 +47,25 @@ func TestFdbCreateRefusesMissingOif(t *testing.T) {
 	}
 }
 
-// The real lookup: ifindex 1 is the loopback device, and no host has the
-// largest ifindex.
+// The real lookup: ifindex 1 is the loopback device, and one past the
+// largest ifindex of this host names no interface.
 func TestInterfaceExists(t *testing.T) {
 	if err := interfaceExists(1); err != nil {
 		t.Errorf("ifindex 1: %v", err)
 	}
-	if err := interfaceExists(math.MaxInt32); !errors.Is(err, errLinkNotFound) {
-		t.Errorf("ifindex %d: %v, want errLinkNotFound", math.MaxInt32, err)
+	links, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unused := 0
+	for _, l := range links {
+		unused = max(unused, l.Index)
+	}
+	if unused == math.MaxInt32 {
+		t.Skip("this host uses the largest ifindex")
+	}
+	unused++
+	if err := interfaceExists(uint32(unused)); !errors.Is(err, errLinkNotFound) {
+		t.Errorf("ifindex %d: %v, want errLinkNotFound", unused, err)
 	}
 }
