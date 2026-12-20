@@ -46,7 +46,8 @@ settings:
   #       bum_mode: xdp
 
 # In-process BGP speaker. It runs only when vinberod starts with
-# --bgp-enabled; the section is checked at start either way.
+# --bgp-enabled; its keys, peer timers and vrf_bindings are checked at
+# start either way.
 # bgp:
 #   global:
 #     local_asn: 65000
