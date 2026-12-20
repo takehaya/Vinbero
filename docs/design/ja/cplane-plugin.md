@@ -1448,8 +1448,11 @@ behavior の claim、built-in からの委譲、pinned state、manifest は残�
 
 戻さないと決めた plugin は `unregister` か `forget` で除きます。どちらも store から
 削除できた後に claim と委譲を解放し、委譲していた経路を built-in に渡します。daemon を
-再起動しても予約は戻りません。`forget` は map の状態を残すので、転送状態の inventory を
-持つ plugin では拒否します。
+再起動しても予約は戻りません。
+ただし、委譲していた経路と同じ NLRI に claim していた behavior の path も残っていると、
+Refresh はその NLRI の path をまとめて渡さず、claim の解放では渡し直しません。その経路は
+次の更新か RIB replay まで built-in に届きません。
+`forget` は map の状態を残すので、転送状態の inventory を持つ plugin では拒否します。
 
 ## lifecycle
 
