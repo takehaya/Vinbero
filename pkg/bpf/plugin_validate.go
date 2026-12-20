@@ -298,7 +298,7 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 	// alongside the error lets warn-mode callers proceed with the same
 	// program ref the strict path would have produced.
 	if roMaps != nil {
-		if err := checkROWrites(target, spec.Types, roMaps); err != nil {
+		if err := checkROWrites(target, spec, roMaps); err != nil {
 			return target, err
 		}
 	}
@@ -906,7 +906,10 @@ func formatROViolations(specName string, violations []roViolation) error {
 // is now avoided by not flagging unresolved stores inside a subprogram, rather
 // than by stopping at the first one -- so a resolved integrity-map write in a
 // helper is no longer invisible.
-func checkROWrites(spec *ebpf.ProgramSpec, types *btf.Spec, roMaps map[string]struct{}) error {
+//
+// coll is the ELF the program is from, or nil. It tells how many arguments a
+// kfunc has and which maps are Bloom filters.
+func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map[string]struct{}) error {
 	if len(roMaps) == 0 {
 		return nil
 	}
@@ -934,7 +937,9 @@ func checkROWrites(spec *ebpf.ProgramSpec, types *btf.Spec, roMaps map[string]st
 		if v, bad := checkStoreInstruction(in, i, &regs, mainBody, roMaps); bad {
 			violations = append(violations, v)
 		}
-		violations = append(violations, checkCallWrites(in, writtenArgs(in, types), i, &regs, mainBody, roMaps)...)
+		if !onlyQueries(in, coll, regs[asm.R1].mapName) {
+			violations = append(violations, checkCallWrites(in, writtenArgs(in, coll), i, &regs, mainBody, roMaps)...)
+		}
 		jumps.leave(iter.Ins, iter.Offset, &regs)
 		stepRORegisters(in, &regs)
 	}
