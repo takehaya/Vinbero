@@ -662,6 +662,92 @@ func TestManager_Reconcile_RenamedMidway(t *testing.T) {
 	}
 }
 
+// An interface that is there for one VLAN AC and gone, or another one, for
+// the next fails the reconcile: the first would stay on a port that is not
+// the AC's.
+func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
+	for name, second := range map[string]func() (uint32, error){
+		"gone":    func() (uint32, error) { return 0, fmt.Errorf("%w: p", ErrInterfaceGone) },
+		"another": func() (uint32, error) { return 42, nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := NewManager()
+			m.ifindexExists = func(uint32) (bool, error) { return false, nil }
+			for vrfName, vlan := range map[string]uint16{"a": 100, "c": 200} {
+				if _, err := m.AddAC(vrfName, AC{"p", vlan}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Reconcile(resolver(map[string]uint32{"p": 31}), &fakeProg{}); err != nil {
+				t.Fatal(err)
+			}
+			asked := 0
+			fp := &fakeProg{}
+			err := m.Reconcile(func(string) (uint32, error) {
+				asked++
+				if asked == 1 {
+					return 41, nil
+				}
+				return second()
+			}, fp)
+			if err == nil || fp.mapping != nil {
+				t.Errorf("Reconcile = %v, programmed %v, want an error and no write", err, fp.mapping)
+			}
+		})
+	}
+}
+
+// The port checks follow the map, not the names: a port renamed to the name
+// of a skipped AC is covered by its own AC, and one whose AC a removal took
+// out of the map is not, also when that removal was rolled back in memory.
+func TestPortChecksFollowTheMap(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"p": 31, "q": 32}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	m.SetTablesClosed(true)
+	for _, ac := range []AC{{"p", 0}, {"q", 0}} {
+		if _, err := m.AddAC("a", ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.SetDevice("a", Device{TableID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	delete(k.links, "p")
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	k.links = map[string]uint32{"p": 32}
+	links := Links{
+		5:  {Name: "a", IsVrf: true, VrfTable: 100},
+		32: {Name: "p", Master: 5, XDP: true},
+	}
+	if got := m.MembersWithoutAC(links, ""); len(got) != 0 {
+		t.Errorf("members = %v, want none: ifindex 32 is in the map", got)
+	}
+
+	m.RemoveAC("a", AC{"q", 0})
+	m.RemoveAC("a", AC{"p", 0})
+	if err := m.Reconcile(k.resolve, &fakeProg{policyErr: errors.New("map write")}); err == nil {
+		t.Fatal("Reconcile succeeded without the policy write")
+	}
+	if _, err := m.AddAC("a", AC{"q", 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
+		t.Fatalf("Reconcile with q renamed = %v, want ErrInterfaceGone", err)
+	}
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 {
+		t.Errorf("ports = %v, want the one no longer in the map", got)
+	}
+	if got := m.MembersWithoutAC(links, ""); len(got) != 1 {
+		t.Errorf("members = %v, want the one no longer in the map", got)
+	}
+}
+
 // A reconcile that fails to write the map leaves the AC on the port it had:
 // the one recreated under its name is not covered.
 func TestSIDPortsWithoutAC_AfterAFailedMapWrite(t *testing.T) {
@@ -679,8 +765,12 @@ func TestSIDPortsWithoutAC_AfterAFailedMapWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(k.links, "eth1")
-	if err := m.Reconcile(k.resolve, &fakeProg{err: errors.New("map write")}); err == nil {
-		t.Fatal("Reconcile succeeded without the map write")
+	failed := errors.New("map write")
+	if err := m.Reconcile(k.resolve, &fakeProg{err: failed}); !errors.Is(err, failed) {
+		t.Fatalf("Reconcile = %v, want the failed map write", err)
+	}
+	if _, kept := m.ingressMapping()[bpf.IngressACKey{Ifindex: 31}]; !kept {
+		t.Error("the mapping of before the failed write was dropped")
 	}
 	got := m.SIDPortsWithoutAC(Links{
 		5:  {Name: "a", IsVrf: true, VrfTable: 100},

@@ -317,12 +317,14 @@ type MemberWithoutAC struct {
 // packets are in the global VRF, so their encapsulation looks the outer
 // header up on the port, which goes to the VRF table and stops at the
 // unreachable default. Members XDP never sees (a dummy, a bridge, an SVI)
-// are not reported. An AC the last reconcile skipped covers no port, also
-// when an interface has its name again: the data plane gets it at the next
-// reconcile. only, when set, limits the check to that VRF.
+// are not reported. An AC covers the port whose ifindex ingress_vrf_map has
+// for it (acsByIfindex), so one the last reconcile skipped covers none, also
+// when an interface has its name again. only, when set, limits the check to
+// that VRF.
 func (m *Manager) MembersWithoutAC(links Links, only string) []MemberWithoutAC {
 	var out []MemberWithoutAC
 	closed := m.closedVRFs(links)
+	acs := m.acsByIfindex(m.List(), links)
 	ifindexes := make([]uint32, 0, len(links))
 	for i := range links {
 		ifindexes = append(ifindexes, i)
@@ -335,15 +337,17 @@ func (m *Manager) MembersWithoutAC(links Links, only string) []MemberWithoutAC {
 			continue
 		}
 		var want AC
+		port := i
 		switch {
 		case l.XDP:
 			want = AC{Interface: l.Name}
 		case l.VLANOf != 0 && links[l.VLANOf].XDP:
+			port = l.VLANOf
 			want = AC{Interface: links[l.VLANOf].Name, VLAN: l.VLANID}
 		default:
 			continue
 		}
-		if !slices.Contains(v.ACs, want) || m.SkippedAC(v.Name, want) {
+		if id, ok := acs[port][want.VLAN]; !ok || id != v.ID {
 			out = append(out, MemberWithoutAC{VRF: v.Name, Interface: l.Name, AC: want})
 		}
 	}
@@ -405,8 +409,7 @@ type SIDPort struct {
 // so the lookup follows the l3mdev rule into the VRF's table, or goes to
 // main without the rule. A VLAN subinterface is not listed: XDP runs on its
 // parent, and the lookup uses the parent. ACs are matched to ports by
-// ifindex, as the data plane does: by the last reconcile's resolution when
-// there is one (an AC may name an altname), else by the port's name.
+// ifindex, as the data plane does (acsByIfindex).
 func (m *Manager) SIDPortsWithoutAC(links Links) []SIDPort {
 	m.mu.RLock()
 	closed := m.closedTablesLocked()
@@ -464,28 +467,31 @@ func vrfDevices(vrfs []VRF, links Links) map[uint32]VRF {
 }
 
 // acsByIfindex maps each port's ifindex to its ACs' VLANs and the IDs of the
-// VRFs that own them: the ifindex the data plane has for the AC, none for a
-// skipped one (SkippedAC, which 0 stands for), or that of the AC's name
-// before any reconcile.
+// VRFs that own them, as ingress_vrf_map has them (an AC may name an
+// altname), or, before the first reconcile, by the names of the ports.
 func (m *Manager) acsByIfindex(vrfs []VRF, links Links) map[uint32]map[uint16]uint32 {
+	out := map[uint32]map[uint16]uint32{}
+	add := func(ifindex uint32, vlan uint16, id uint32) {
+		if out[ifindex] == nil {
+			out[ifindex] = map[uint16]uint32{}
+		}
+		out[ifindex][vlan] = id
+	}
+	if mapping := m.ingressMapping(); mapping != nil {
+		for key, id := range mapping {
+			add(key.Ifindex, key.VlanId, id)
+		}
+		return out
+	}
 	byName := make(map[string]uint32, len(links))
 	for i, l := range links {
 		byName[l.Name] = i
 	}
-	out := map[uint32]map[uint16]uint32{}
 	for _, v := range vrfs {
 		for _, ac := range v.ACs {
-			i, ok := m.programmedIfindex(v.Name, ac)
-			if !ok {
-				i, ok = byName[ac.Interface]
+			if i, ok := byName[ac.Interface]; ok {
+				add(i, ac.VLAN, v.ID)
 			}
-			if !ok {
-				continue
-			}
-			if out[i] == nil {
-				out[i] = map[uint16]uint32{}
-			}
-			out[i][ac.VLAN] = v.ID
 		}
 	}
 	return out

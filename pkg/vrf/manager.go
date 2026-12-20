@@ -144,13 +144,13 @@ type VRF struct {
 type Manager struct {
 	mu           sync.RWMutex
 	l3mdevKeeper L3mdevRuleKeeper
-	// l3mdevMapping is the ingress mapping the last reconcile programmed,
-	// for KeepL3mdevRule between reconciles.
-	l3mdevMapping map[bpf.IngressACKey]uint32
-	byName        map[string]*VRF
-	byID          map[uint32]string
-	nextID        uint32
-	policy        Policy
+	// mapping is the content of ingress_vrf_map, nil before the first
+	// reconcile. It is replaced, never changed; guarded by mu.
+	mapping map[bpf.IngressACKey]uint32
+	byName  map[string]*VRF
+	byID    map[uint32]string
+	nextID  uint32
+	policy  Policy
 	// runtimeACs are the ACs added over the API that have resolved at least
 	// once (MarkRuntimeAC). Unlike a config-declared AC, one whose interface
 	// is already gone at start is skipped by Reconcile, and they are what
@@ -592,16 +592,10 @@ func (m *Manager) IsRuntimeAC(name string, ac AC) bool {
 // SkippedAC reports whether the last reconcile left the AC out of the data
 // plane because its interface was gone.
 func (m *Manager) SkippedAC(name string, ac AC) bool {
-	idx, ok := m.programmedIfindex(name, ac)
-	return ok && idx == 0
-}
-
-// programmedIfindex returns the AC's programmed entry.
-func (m *Manager) programmedIfindex(name string, ac AC) (uint32, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	idx, ok := m.programmed[runtimeACKey{name, ac}]
-	return idx, ok
+	return ok && idx == 0
 }
 
 // Delete removes a VRF. A no-op when absent. Its id is not used again.
@@ -1335,20 +1329,16 @@ func (m *Manager) SetL3mdevRuleKeeper(k L3mdevRuleKeeper) {
 // VRF now needs the l3mdev rule (or, opted out, its warning).
 func (m *Manager) KeepL3mdevRule() {
 	snaps, _ := m.reconcileSnapshot()
-	m.mu.RLock()
-	mapping := m.l3mdevMapping
-	m.mu.RUnlock()
-	m.keepL3mdevRule(snaps, mapping)
+	m.keepL3mdevRule(snaps, m.ingressMapping())
 }
 
 // keepL3mdevRule hands the keeper the VRFs with a kernel device, split as
 // L3mdevRuleKeeper says. An AC counts while it is in mapping (one whose
 // interface is gone does not).
 func (m *Manager) keepL3mdevRule(snaps []acSnapshot, mapping map[bpf.IngressACKey]uint32) {
-	m.mu.Lock()
+	m.mu.RLock()
 	k := m.l3mdevKeeper
-	m.l3mdevMapping = mapping
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	if k == nil {
 		return
 	}
@@ -1428,6 +1418,7 @@ func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Prog
 	if err := prog.SetIngressVrf(res.mapping); err != nil {
 		return done, err
 	}
+	m.setIngressMapping(res.mapping)
 	if err := prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction); err != nil {
 		m.updateProgrammed(res.programmed)
 		return done, err
@@ -1605,6 +1596,20 @@ func (m *Manager) warnGone(key runtimeACKey, runtime bool) {
 	m.logger.Warn(msg, zap.String("vrf", key.vrf), zap.String("interface", key.ac.Interface), zap.Uint16("vlan", key.ac.VLAN))
 }
 
+// ingressMapping returns the content of ingress_vrf_map, nil before the first
+// reconcile. The caller must not change it.
+func (m *Manager) ingressMapping() map[bpf.IngressACKey]uint32 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.mapping
+}
+
+func (m *Manager) setIngressMapping(mapping map[bpf.IngressACKey]uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mapping = mapping
+}
+
 // setProgrammed records the ACs of a reconcile that succeeded, and forgets
 // the ones no VRF had then.
 func (m *Manager) setProgrammed(programmed map[runtimeACKey]uint32) {
@@ -1695,9 +1700,9 @@ func (m *Manager) setResolved(next map[string]uint32) {
 // mapped keeps its ifindex when confirm says the interface is still named
 // so, which costs no rtnl_lock; any other name goes to resolve. Names are
 // unique in a namespace, so a confirmed ifindex is what resolve would
-// return now. A name found gone stays gone for the rest of the reconcile: an
-// interface recreated meanwhile never has only some of its VLAN ACs
-// classified.
+// return now. The VLAN ACs of one interface are never split: a name found
+// gone stays gone for the rest of the reconcile, and one that resolved and
+// then answers differently fails it.
 type acResolver struct {
 	resolve func(string) (uint32, error)
 	prev    map[string]uint32
@@ -1712,17 +1717,24 @@ func (r *acResolver) ifindex(name string) (uint32, error) {
 	if err, ok := r.gone[name]; ok {
 		return 0, err
 	}
-	if idx, ok := r.prev[name]; ok && r.confirm != nil && r.confirm(idx, name) {
+	idx, err := r.lookup(name)
+	seen, again := r.next[name]
+	switch {
+	case again && errors.Is(err, ErrInterfaceGone), again && err == nil && idx != seen:
+		return 0, fmt.Errorf("the interface (ifindex %d) changed during the reconcile", seen)
+	case err == nil:
 		r.next[name] = idx
-		return idx, nil
-	}
-	idx, err := r.resolve(name)
-	if err == nil {
-		r.next[name] = idx
-	} else if errors.Is(err, ErrInterfaceGone) {
+	case errors.Is(err, ErrInterfaceGone):
 		r.gone[name] = err
 	}
 	return idx, err
+}
+
+func (r *acResolver) lookup(name string) (uint32, error) {
+	if idx, ok := r.prev[name]; ok && r.confirm != nil && r.confirm(idx, name) {
+		return idx, nil
+	}
+	return r.resolve(name)
 }
 
 // ResolveByName is the production interface-name resolver: it resolves primary
