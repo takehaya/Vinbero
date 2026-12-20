@@ -103,7 +103,7 @@ group id は再起動を跨げません。owner tag は 64 バイトに収まる
 
 ## kernel FIB の multipath
 
-BGP で学習した IPv6 unicast 経路は `pkg/fib` から kernel FIB に注入します。`Route` は next hop を複数持てるようになり、2 本以上あるとき netlink の `MultiPath` として渡します。
+BGP で学習した IPv6 unicast 経路は `pkg/fib` から kernel FIB に注入します。`Route` は next hop を複数持てるようになり、2 本以上あるとき netlink の `MultiPath` として渡します。複数の peer が同じ prefix を広告しても、BGP の applier が書くのは 1 本です ([srv6_bgp.md](srv6_bgp.md#ipv6-unicast-の経路を複数の-peer-から受けた場合))。
 
 next hop が 1 本のときは multipath でなく通常の gateway 経路として書きます。kernel は要素 1 つの multipath を通常経路に正規化して返すので、multipath で書くと同じ経路が round trip 後に自分自身と一致しなくなるためです。
 

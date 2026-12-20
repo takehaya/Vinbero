@@ -126,7 +126,7 @@ SDK_ALL_DIRS := $(patsubst %/Makefile,%,$(SDK_EXAMPLES))
 # purpose. They MUST be excluded from sdk-build / sdk-test (which assume
 # every example passes `vbctl plugin validate`) and instead run through
 # sdk-test-negative, which expects validate to fail.
-SDK_NEGATIVE_DIRS := sdk/examples/plugin-counter-evil
+SDK_NEGATIVE_DIRS := sdk/examples/plugin-counter-evil sdk/examples/plugin-slot-evil
 SDK_EXAMPLE_DIRS := $(filter-out $(SDK_NEGATIVE_DIRS),$(SDK_ALL_DIRS))
 
 .PHONY: install-sdk sdk-build sdk-test sdk-test-negative sdk-clean
@@ -156,8 +156,10 @@ sdk-test: sdk-build build-targets ## Validate every built sample plugin via the 
 	done
 
 # RO-write enforcement regression check: every plugin under
-# SDK_NEGATIVE_DIRS is expected to fail `vbctl plugin validate`. If one
-# of them ever passes, the validator silently regressed — fail loudly.
+# SDK_NEGATIVE_DIRS is expected to fail `vbctl plugin validate` with exit
+# code 1, not 2 (an ELF it cannot parse), and for a program it found. The
+# refusal is printed so the log shows its reason. If one of them ever passes, the validator silently
+# regressed — fail loudly.
 sdk-test-negative: build-targets ## Confirm validator rejects intentionally-bad sample plugins
 	@for d in $(SDK_NEGATIVE_DIRS); do \
 		echo "[sdk-test-negative] build $$d"; \
@@ -165,8 +167,10 @@ sdk-test-negative: build-targets ## Confirm validator rejects intentionally-bad 
 		obj="$$d/plugin.o"; \
 		name=$$(basename $$d | tr '-' '_'); \
 		echo "[sdk-test-negative] expect-reject $$obj"; \
-		if ./out/bin/vinbero plugin validate --prog "$$obj" --program "$$name" >/dev/null 2>&1; then \
-			echo "FAIL: $$obj passed validate but should be rejected"; \
+		rc=0; out=$$(./out/bin/vinbero plugin validate --prog "$$obj" --program "$$name" 2>&1) || rc=$$?; \
+		echo "$$out"; \
+		if [ $$rc -ne 1 ] || echo "$$out" | grep -q 'not found in ELF'; then \
+			echo "FAIL: validate exited $$rc for $$obj, want 1 and a contract violation"; \
 			exit 1; \
 		else \
 			echo "OK: $$obj correctly rejected"; \
