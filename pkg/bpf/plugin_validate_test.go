@@ -253,6 +253,40 @@ func TestValidatePluginProgram_ExitWithoutEpilogueNearby(t *testing.T) {
 	}
 }
 
+// The window is ExitProximityWindow instructions before the exit, and no more.
+func TestValidatePluginProgram_ExitProximityWindowEdge(t *testing.T) {
+	prog := func(distance int) *ebpf.ProgramSpec {
+		ins := asm.Instructions{asm.Mov.Imm(asm.R0, 2), callToSymbol(SymTailcallEpilogue)}
+		for range distance - 1 {
+			ins = append(ins, asm.Mov.Imm(asm.R1, 0))
+		}
+		return buildSpec("p", ebpf.XDP, append(ins, asm.Return()))
+	}
+	if err := ValidatePluginProgram(prog(ExitProximityWindow), nil); err != nil {
+		t.Errorf("an exit %d instructions after the call: %v", ExitProximityWindow, err)
+	}
+	err := ValidatePluginProgram(prog(ExitProximityWindow+1), nil)
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("exit at instruction %d", ExitProximityWindow+2)) {
+		t.Errorf("an exit %d instructions after the call: want it refused, got %v", ExitProximityWindow+1, err)
+	}
+}
+
+// The epilogue called from a function that the entry returns through is not
+// followed; the error says so.
+func TestValidatePluginProgram_EpilogueInWrapperIsNotFollowed(t *testing.T) {
+	prog := buildSpec("p", ebpf.XDP, asm.Instructions{
+		callToSymbol("finish"),
+		asm.Return(),
+		asm.Mov.Imm(asm.R0, 2).WithSymbol("finish"),
+		callToSymbol(SymTailcallEpilogue),
+		asm.Return(),
+	})
+	err := ValidatePluginProgram(prog, nil)
+	if err == nil || !strings.Contains(err.Error(), "exit at instruction 1") || !strings.Contains(err.Error(), "__noinline") {
+		t.Errorf("want the exit of the entry refused, with the reason, got: %v", err)
+	}
+}
+
 // BTF: plugin declares sid_function_map with a value struct whose name does
 // not match the core expectation. Must be caught at collection validation.
 func TestValidatePluginCollection_BTF_MapValueTypeMismatch(t *testing.T) {

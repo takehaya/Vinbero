@@ -714,7 +714,9 @@ func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map
 // This catches hand-written plugins that forget the epilogue on a branch
 // far from any call. It goes by distance in the file and not by control
 // flow, so a direct return close to another path's call passes. Only the
-// counters lose by it: the packets of that return are not counted.
+// counters lose by it: the packets of that return are not counted. It does
+// not follow calls either: an entry that returns what a __noinline function
+// calling tailcall_epilogue returns is refused, as plugin-sdk.md says.
 func checkExitProximity(spec *ebpf.ProgramSpec) error {
 	ins := spec.Instructions
 	subprogs := knownSubprogNames(ins)
@@ -750,7 +752,8 @@ func checkExitProximity(spec *ebpf.ProgramSpec) error {
 				"plugin program %q has an exit at instruction %d with no "+
 					"%s call or bpf_tail_call in the previous %d instructions; "+
 					"wrap the program with VINBERO_PLUGIN or ensure every "+
-					"`return` goes through tailcall_epilogue",
+					"`return` goes through tailcall_epilogue, called in the entry "+
+					"function itself (a __noinline function that calls it is not followed)",
 				spec.Name, i, SymTailcallEpilogue, ExitProximityWindow,
 			)
 		}

@@ -85,7 +85,8 @@
  *       map; a write or tail call that reaches a map plugins may not use
  *       on any path; a map loaded by file descriptor; a tail call from an
  *       endpoint slot into headend_*_progs or the other way round; a
- *       program that is not plain SEC("xdp"); and map types an XDP
+ *       program of another type than XDP (a section name that says
+ *       nothing about the type is loaded as XDP); and map types an XDP
  *       program cannot use.
  *
  * Version bumps are additive unless a bump note above says BREAKING.
@@ -127,7 +128,9 @@
  * Authors that need direct control over the wrapper (e.g. advanced SRH
  * parsing macros that expand to TAILCALL_RETURN internally) can write a
  * raw `SEC("xdp") int name(struct xdp_md *ctx)` and call
- * tailcall_epilogue manually.
+ * tailcall_epilogue manually, in that function: the check looks for the
+ * call within the 64 instructions before each exit of the entry function,
+ * and does not look into a __noinline function that calls it.
  */
 #define VINBERO_PLUGIN(name)                                                   \
     static __always_inline int __vinbero_body_##name(                          \
