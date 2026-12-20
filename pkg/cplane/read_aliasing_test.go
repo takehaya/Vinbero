@@ -181,17 +181,18 @@ func TestEditingStatsLeavesTheRunningPluginAlone(t *testing.T) {
 	for name, read := range reads {
 		t.Run(name, func(t *testing.T) {
 			m, src, _, reg := statsAliasManager(t)
-			m.mu.Lock()
-			running := m.plugins[reg.Name].reg
-			m.mu.Unlock()
-			running.Module = nil
+			running := func() string {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				return asJSON(t, m.plugins[reg.Name].reg)
+			}
 			route := mupFixture(t)[0]
 			route.MUP.Type = bgp.MUPRouteTypeT1ST // as its NLRI says
 			if !src.delegates(route) {
 				t.Fatal("the fixture's route is not delegated")
 			}
 			// Taken before the first read, which must not change it either.
-			wantRunning := asJSON(t, running)
+			wantRunning := running()
 			first := read(t, m)
 			requireReports(t, first, reg)
 			requireFilled(t, "stats", reflect.ValueOf(first))
@@ -205,7 +206,7 @@ func TestEditingStatsLeavesTheRunningPluginAlone(t *testing.T) {
 			names := m.List()
 			scribble(reflect.ValueOf(&names))
 
-			if got := asJSON(t, running); got != wantRunning {
+			if got := running(); got != wantRunning {
 				t.Errorf("the running registration changed:\n got %s\nwant %s", got, wantRunning)
 			}
 			if got := asJSON(t, read(t, m)); got != wantStats {

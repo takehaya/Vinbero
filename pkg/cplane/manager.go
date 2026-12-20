@@ -1389,7 +1389,8 @@ func (m *Manager) clearUnrestored(name string) {
 
 // Unrestored lists the plugins recorded as not restored, sorted by name:
 // those that would not start or that a failed prune stopped, and those the
-// store or an inventory holds that have not been started yet. Each is the
+// store or an inventory holds that have not been started yet. One that runs
+// again stays listed until its registration is persisted. Each is the
 // caller's own copy, without the input policy and scope the manager keeps
 // reserved for the plugin.
 func (m *Manager) Unrestored() []UnrestoredPlugin {
