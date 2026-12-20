@@ -71,6 +71,7 @@ eth0 の VLAN 100 に入ってきたフレームを BD 100 として扱います
 
 - `bd_id: 100` を指定すると、MAC学習とFDB判定が有効になります。
 - `bd_id` を省略すると0となり、全フレームを直接encapします。
+- `bd_id` は 0-65535、`vlan_id` は 0-4095 です。範囲外の値は、切り詰めて別の BD や VLAN にせず拒否します。以前の版が 4095 を超える `vlan_id` で保存した回線は、`hl2 delete` で消せます。
 
 ### ② SidFunctionCreate でdecap後のBDを指定する
 
@@ -85,7 +86,7 @@ eth0 の VLAN 100 に入ってきたフレームを BD 100 として扱います
 
 SRv6パケットをdecapした後、BD 100のFDBで宛先を検索します。
 
-- `bd_id` は、inner frameのdst MACをどのFDBテーブルで引くかを指定します。
+- `bd_id` は、inner frameのdst MACをどのFDBテーブルで引くかを指定します。0-65535 で、範囲外の値は拒否します。
 - `bridge_name` は、FDBに載っていないMAC宛の場合にフレームをfloodするLinux bridgeデバイスです。
 
 ### ③ BdPeerCreate でBDに対向PEを登録する

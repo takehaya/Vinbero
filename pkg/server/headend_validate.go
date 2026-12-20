@@ -12,6 +12,13 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
+// maxVLANID is the largest VLAN ID a tag carries (12 bits). The data plane
+// keys a circuit by the tag's VID, so a larger vlan_id matches no frame.
+const maxVLANID = 4095
+
+// maxBdID is the largest bridge domain ID: the maps key it as a uint16.
+const maxBdID = math.MaxUint16
+
 // parseSRv6Addr parses an address an SRv6 header carries: an IPv6
 // address. Empty is the zero address, which the callers' fields take to
 // mean "not set". An IPv4 address, IPv4-mapped or not, or one with a zone
