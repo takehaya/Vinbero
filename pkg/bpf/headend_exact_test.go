@@ -339,14 +339,19 @@ func TestHeadendExactReadDoesNotWalkTheMap(t *testing.T) {
 func TestHeadendListingLetsWritersIn(t *testing.T) {
 	const n = 4000
 	m := headendV4TestOps(t, n)
+	// listing is odd while a listing runs and counts the listings. The
+	// writer keeps the longest of the writes it began during the current
+	// listing, so a delay before or between listings does not count.
 	var (
 		stop    atomic.Bool
+		listing atomic.Int64
 		maxWait atomic.Int64
 		writes  atomic.Int64
 	)
 	done := make(chan error, 1)
 	go func() {
 		for !stop.Load() {
+			seq := listing.Load()
 			start := time.Now()
 			err := m.CreateHeadendV6("2001:db8::/32", &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner)
 			if err == nil {
@@ -356,25 +361,32 @@ func TestHeadendListingLetsWritersIn(t *testing.T) {
 				done <- err
 				return
 			}
-			if d := int64(time.Since(start)); d > maxWait.Load() {
+			if d := int64(time.Since(start)); seq%2 == 1 && d > maxWait.Load() {
 				maxWait.Store(d)
 			}
 			writes.Add(1)
 		}
 		done <- nil
 	}()
-	// Wait for the writer to run, and stop on its error rather than hang.
-	deadline := time.After(30 * time.Second)
-	for writes.Load() == 0 {
-		select {
-		case werr := <-done:
-			t.Fatalf("the writer stopped before the listing: %v", werr)
-		case <-deadline:
-			stop.Store(true)
-			t.Fatal("the writer made no write in 30s")
-		case <-time.After(time.Millisecond):
+	// waitWrites waits for the writer to finish a write it began after the
+	// call, so that a write it began before has finished too, and stops the
+	// test on the writer's error rather than hang.
+	waitWrites := func() {
+		t.Helper()
+		after := writes.Load() + 1
+		deadline := time.After(30 * time.Second)
+		for writes.Load() <= after {
+			select {
+			case werr := <-done:
+				t.Fatalf("the writer stopped: %v", werr)
+			case <-deadline:
+				stop.Store(true)
+				t.Fatal("the writer made no write in 30s")
+			case <-time.After(time.Millisecond):
+			}
 		}
 	}
+	waitWrites()
 	// A listing that holds the lock for its walk makes a write wait for the
 	// whole walk, which the longest write shows. That check proves nothing
 	// if the writer did not run during the listing, so the writes that
@@ -386,13 +398,19 @@ func TestHeadendListingLetsWritersIn(t *testing.T) {
 		err    error
 		took   time.Duration
 		during int64
+		wait   time.Duration
 	)
 	for attempt := 0; attempt < 5 && err == nil && during < minWrites; attempt++ {
+		maxWait.Store(0)
 		before := writes.Load()
+		listing.Add(1)
 		start := time.Now()
 		all, err = m.ListHeadendV4IDs()
 		took = time.Since(start)
+		listing.Add(1)
 		during = writes.Load() - before
+		waitWrites() // the write begun during the listing has finished
+		wait = time.Duration(maxWait.Load())
 	}
 	stop.Store(true)
 	if werr := <-done; werr != nil {
@@ -407,8 +425,8 @@ func TestHeadendListingLetsWritersIn(t *testing.T) {
 	if during < minWrites {
 		t.Errorf("%d writes finished during a listing that took %v, want at least %d", during, took, minWrites)
 	}
-	t.Logf("listing %v, %d writes during it, longest write %v", took, during, time.Duration(maxWait.Load()))
-	if wait := time.Duration(maxWait.Load()); wait > took/2 {
+	t.Logf("listing %v, %d writes during it, longest write begun during it %v", took, during, wait)
+	if wait > took/2 {
 		t.Errorf("a write waited %v during a listing that took %v", wait, took)
 	}
 }
