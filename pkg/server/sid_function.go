@@ -1974,7 +1974,12 @@ func (s *SidFunctionServer) populateServiceProto(sf *v1.SidFunction, prefix stri
 			sf.HopLimitMargin = &margin
 		}
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS:
-		if ing, err := s.mapOps.GetServiceIngress(svc.IfaceIn, svc.VlanIn); err == nil {
+		ing, err := s.mapOps.GetServiceIngress(svc.IfaceIn, svc.VlanIn)
+		if err == nil && !circuitOf(ing, prefix) {
+			// The SID was removed after its aux was read.
+			err = errors.New("the circuit is bound to another SID")
+		}
+		if err == nil {
 			sf.Segments = bpf.FormatSegments(ing.Encap.Segments, ing.Encap.NumSegments)
 			sf.SrcAddr = bpf.FormatIPv6(ing.Encap.SrcAddr)
 		} else {
@@ -1984,6 +1989,13 @@ func (s *SidFunctionServer) populateServiceProto(sf *v1.SidFunction, prefix stri
 				zap.Error(err))
 		}
 	}
+}
+
+// circuitOf reports whether the return circuit ing is the one of the /128
+// proxy SID prefix.
+func circuitOf(ing *bpf.ServiceIngressEntry, prefix string) bool {
+	p, err := netip.ParsePrefix(prefix)
+	return err == nil && p.Addr() == netip.AddrFrom16(ing.Sid)
 }
 
 func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix string, action v1.Srv6LocalAction, aux *bpf.SidAuxEntry) {
