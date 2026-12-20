@@ -1392,3 +1392,59 @@ func TestApplyMUP_TransposedISDBlocksShorterISD(t *testing.T) {
 		t.Errorf("downlink installed toward the shorter ISD: %+v", h)
 	}
 }
+
+// A T1ST's NLRI key is {RD, prefix}, so an advertisement the applier does not
+// install (no VRF imports it, or its TEID is 0) replaces what the same path
+// advertised before, whatever TEID that had. A path from another peer does
+// not replace it.
+func TestApplyMUP_T1ST_RefusedReadvertisementReplacesOwnSessionOnly(t *testing.T) {
+	const (
+		rd  = "65100:1"
+		ue  = "10.1.0.1/32"
+		gnb = "172.16.0.1"
+	)
+	peer1 := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::1")}
+	peer2 := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::2")}
+	for _, tc := range []struct {
+		name string
+		teid uint32
+		rt   string
+		from bgp.PathSource
+		want int
+	}{
+		{"unimported with a new TEID, same path", 0x200, testRTDirect, peer1, 0},
+		{"unimported with a new TEID, other peer", 0x200, testRTDirect, peer2, 1},
+		{"TEID 0, same path", 0, testRTInterwork, peer1, 0},
+		{"TEID 0, other peer", 0, testRTInterwork, peer2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			vm := vrfbgp.NewManager()
+			if err := vm.Bind(vrfbgp.Binding{
+				VRFName: "vrf-mup",
+				Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+					bgp.FamilyMUPIPv4: {RouteTargets: []vrfbgp.RouteTarget{
+						{RT: testRTInterwork, Direction: vrfbgp.DirectionImport},
+					}},
+				},
+			}); err != nil {
+				t.Fatalf("Bind: %v", err)
+			}
+			a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			a.Apply(mupISD(rd, "172.16.0.0/24", "fd00:a:0:1::", bgp.SIDStructure{}))
+			first := mupT1ST(rd, ue, gnb, 0x100, 9, "")
+			first.Source = peer1
+			a.Apply(first)
+			if len(a.mupT1ST) != 1 {
+				t.Fatalf("session not tracked: %v", a.mupT1ST)
+			}
+			next := mupT1ST(rd, ue, gnb, tc.teid, 9, "")
+			next.Source = tc.from
+			next.MUP.RTs = []string{tc.rt}
+			a.Apply(next)
+			if n := len(a.mupT1ST); n != tc.want {
+				t.Errorf("%d sessions tracked, want %d", n, tc.want)
+			}
+		})
+	}
+}

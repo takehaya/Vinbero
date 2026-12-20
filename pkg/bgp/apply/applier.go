@@ -249,7 +249,7 @@ func (a *Applier) Apply(ev bgp.RouteEvent) {
 	case ev.EVPN != nil:
 		a.applyEVPN(ev)
 	case ev.MUP != nil:
-		a.applyMUP(ev.Family, ev.MUP, ev.IsWithdraw)
+		a.applyMUP(ev.Family, ev.MUP, ev.Source, ev.IsWithdraw)
 	}
 }
 

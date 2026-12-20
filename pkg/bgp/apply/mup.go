@@ -175,6 +175,10 @@ type mupSessionState struct {
 	// derived (and a rejection logged) once per advertisement. It applies
 	// when no ISD resolves the session. T1ST only.
 	ownLayout mupArgsLayout
+	// source is the path the session's route came from, so that a path which
+	// replaces its own earlier advertisement removes the session and one from
+	// another peer does not (dropReplacedMUPT1ST). T1ST only.
+	source bgp.PathSource
 }
 
 // mupUpsertSession returns the session state for key, creating it when absent.
@@ -245,15 +249,17 @@ func rtsIntersect(a, b []string) bool {
 // resolution. Withdraws also bypass it so a route accepted earlier is
 // always torn down. A Manager with no MUP-family binding keeps the
 // historical default-allow.
-func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
+func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, withdraw bool) {
 	a.mupMu.Lock()
 	defer a.mupMu.Unlock()
 	defer a.flushTrackedFailure(&a.mupWriteFailed)
 	a.retryMUPOwnedCleanup()
 	if !withdraw && r.Type == bgp.MUPRouteTypeT1ST && r.TEID == 0 {
-		// Before the import filter: it would turn this advertisement into a
-		// withdraw for TEID 0, which the TEID check of a withdraw ignores.
-		a.treatZeroTEIDT1STAsWithdraw(r)
+		// The MUP draft makes a T1ST with TEID 0 malformed and asks to treat
+		// it as a withdraw (RFC 7606).
+		a.logger.Warn("MUP T1ST with TEID 0 is malformed; removing any previous session",
+			zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
+		a.dropReplacedMUPT1ST(r, src)
 		return
 	}
 	sessionRoute := r.Type == bgp.MUPRouteTypeT1ST || r.Type == bgp.MUPRouteTypeT2ST
@@ -273,6 +279,10 @@ func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 			log("MUP route matches no VRF import RT; removing any previous session",
 				zap.String("type", r.Type.String()),
 				zap.String("rd", r.RD), zap.Strings("rts", r.RTs))
+			if r.Type == bgp.MUPRouteTypeT1ST {
+				a.dropReplacedMUPT1ST(r, src)
+				return
+			}
 			withdraw = true
 		}
 	}
@@ -282,7 +292,7 @@ func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 	case bgp.MUPRouteTypeDSD:
 		a.applyMUPDSD(r, withdraw)
 	case bgp.MUPRouteTypeT1ST:
-		a.applyMUPT1ST(fam, r, withdraw)
+		a.applyMUPT1ST(fam, r, src, withdraw)
 	case bgp.MUPRouteTypeT2ST:
 		a.applyMUPT2ST(fam, r, withdraw)
 	default:
@@ -463,7 +473,7 @@ func (a *Applier) resolveDirectSID(r *bgp.MUPRoute) string {
 // downlink transform per UE prefix (last advertise wins). The route's TEID
 // rides in the composed SID, so a re-advertise with a different TEID
 // replaces the install.
-func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
+func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, withdraw bool) {
 	key := mupT1STKey{rd: r.RD, prefix: r.Prefix}
 	if withdraw {
 		st, ok := a.mupT1ST[key]
@@ -513,19 +523,23 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 	}
 	st.route = *r
 	st.fam = fam
+	st.source = src
 	st.ownLayout = a.mupT1STOwnLayout(r, endpoint)
 	a.reconcileMUPT1ST(key)
 }
 
-// treatZeroTEIDT1STAsWithdraw handles an advertised T1ST whose TEID is 0,
-// which the MUP draft makes malformed and asks to treat as a withdraw (RFC
-// 7606). Its NLRI's key is {RD, prefix}, and like any advertisement it
-// replaces what the key held, so it removes the session whatever TEID that
-// had, and installs nothing. The caller holds mupMu.
-func (a *Applier) treatZeroTEIDT1STAsWithdraw(r *bgp.MUPRoute) {
-	a.logger.Warn("MUP T1ST with TEID 0 is malformed; removing any previous session",
-		zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
-	a.removeMUPT1ST(mupT1STKey{rd: r.RD, prefix: r.Prefix})
+// dropReplacedMUPT1ST removes the session that r, an advertised T1ST the
+// applier does not install, replaces. The TEID is not part of the NLRI's key
+// {RD, prefix}, so an advertisement replaces the one src sent before whatever
+// TEID that had. A session that came from another path stays unless it has
+// r's TEID, as for a withdraw. The caller holds mupMu.
+func (a *Applier) dropReplacedMUPT1ST(r *bgp.MUPRoute, src bgp.PathSource) {
+	key := mupT1STKey{rd: r.RD, prefix: r.Prefix}
+	st, ok := a.mupT1ST[key]
+	if !ok || (st.source != src && st.route.TEID != r.TEID) {
+		return
+	}
+	a.removeMUPT1ST(key)
 }
 
 // removeMUPT1ST uninstalls and forgets the session under key, if any. The
