@@ -10,6 +10,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/urfave/cli/v2"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -142,12 +143,20 @@ func TestPluginAuxCommands(t *testing.T) {
 // validate runs locally and documents its exit codes: 1 for a contract
 // failure, 2 for a file or parse error.
 func TestPluginValidateExitCodes(t *testing.T) {
+	// Padding past the last section changes nothing but the file size, which
+	// the server refuses too.
+	object, err := os.ReadFile(filepath.Join("..", "bpf", "bpf_bpfel.o"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized := string(object) + strings.Repeat("\x00", bpf.MaxPluginELFSize)
 	for _, tc := range []struct {
 		name, prog, program string
 		code                int
 	}{
 		{name: "missing file", prog: filepath.Join(t.TempDir(), "missing.o"), program: "plugin_counter", code: 2},
 		{name: "not an ELF", prog: writeTemp(t, "junk.o", "not an ELF"), program: "plugin_counter", code: 2},
+		{name: "larger than the server accepts", prog: writeTemp(t, "big.o", oversized), program: "no_such_program", code: 2},
 		{name: "program not in the ELF", prog: filepath.Join("..", "bpf", "bpf_bpfel.o"), program: "no_such_program", code: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

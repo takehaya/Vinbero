@@ -117,6 +117,17 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 # exit 0 = OK, 1 = 契約違反, 2 = ファイル/パースエラー
 ```
 
+サーバーと `plugin validate` は、ELF を parser に渡す前に大きさを調べます (`pkg/bpf/plugin_elf.go::LoadPluginCollectionSpec`)。parser は section header や BTF が宣言する大きさのとおりにメモリを確保するので、数 KB の ELF でも daemon を out of memory で終了させられるためです。次の上限を超える ELF は拒否します。
+
+| 対象 | 上限 |
+|---|---|
+| ELF ファイル | 4 MiB |
+| 全 section の宣言サイズの合計 (`.bss` を含む)、`.kconfig` の変数の合計 | 16 MiB |
+| `.BTF` | 512 KiB |
+| `.maps` | 1 MiB |
+
+map の定義が `.maps` に収まらない ELF、実際より多い line info を宣言する ELF、圧縮したプログラム section を持つ ELF も拒否します。付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満です。
+
 ### 利用可能な共有マップ
 
 プラグインが同名で宣言するとロード時に vinbero の実マップに差し替えられます。マップは **アクセス意図** で 2 カテゴリに分かれ、`vbctl plugin list -v` に分類が表示されます:

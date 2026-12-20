@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -427,7 +426,7 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(msg.BpfElf))
+	spec, err := bpf.LoadPluginCollectionSpec(msg.BpfElf)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to parse BPF ELF: %w", err))
 	}

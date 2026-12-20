@@ -9,7 +9,6 @@ import (
 	"text/tabwriter"
 
 	"connectrpc.com/connect"
-	"github.com/cilium/ebpf"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/urfave/cli/v2"
@@ -42,7 +41,11 @@ func pluginCommand() *cli.Command {
 					elfPath := c.String("prog")
 					programName := c.String("program")
 
-					spec, err := ebpf.LoadCollectionSpec(elfPath)
+					elfBytes, err := os.ReadFile(elfPath)
+					if err != nil {
+						return cli.Exit(fmt.Errorf("failed to read BPF ELF file %s: %w", elfPath, err), 2)
+					}
+					spec, err := bpf.LoadPluginCollectionSpec(elfBytes)
 					if err != nil {
 						return cli.Exit(fmt.Errorf("failed to parse BPF ELF %s: %w", elfPath, err), 2)
 					}
