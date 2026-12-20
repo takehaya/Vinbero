@@ -233,7 +233,9 @@ func validatePluginRegisterRequest(msg *v1.PluginRegisterRequest) error {
 // from before a map gained BPF_F_RDONLY_PROG still links to it (and the
 // kernel then refuses any store the plugin makes into it). Devmaps are left
 // as declared: the kernel adds BPF_F_RDONLY_PROG to every devmap, and the
-// loader already accepts that difference.
+// loader already accepts that difference. Declared contents are dropped: the
+// loader would write those of a PROG_ARRAY into the live map.
+// ValidatePluginCollection refuses such an ELF before it gets here.
 func adoptLiveMapShape(ms *ebpf.MapSpec, m *ebpf.Map) {
 	if info, err := m.Info(); err == nil {
 		ms.MaxEntries = info.MaxEntries
@@ -241,6 +243,7 @@ func adoptLiveMapShape(ms *ebpf.MapSpec, m *ebpf.Map) {
 	if ms.Type != ebpf.DevMap && ms.Type != ebpf.DevMapHash {
 		ms.Flags = m.Flags()
 	}
+	ms.Contents = nil
 }
 
 func (s *PluginServer) buildPluginMapReplacements(
@@ -463,8 +466,14 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 }
 
 // load links spec to the shared maps, loads it and puts the program into
-// its slot. It is the only step that changes the slot.
+// its slot. It is the only step that changes the slot. Of the ELF's programs
+// it loads msg.Program alone: the validator checked no other.
 func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
+	for name := range spec.Programs {
+		if name != msg.Program {
+			delete(spec.Programs, name)
+		}
+	}
 	replacements, usedRO, usedRW, ownedMaps := s.buildPluginMapReplacements(spec, msg)
 
 	// Load the collection with shared map references from vinbero.
