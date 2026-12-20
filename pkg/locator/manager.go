@@ -154,16 +154,18 @@ func (m *Manager) Get(name string) (Locator, bool) {
 }
 
 // FindByContaining returns the registered locator whose Prefix covers addr,
-// or ok=false when no locator owns it. Used at BGP advertise time to derive
-// the SRv6 SID Structure Sub-Sub-TLV (RFC 9252 §3.2.1.1) for a SID that
-// originated locally. When nested locator prefixes cover addr the longest
+// or ok=false when no locator owns it. When nested locator prefixes cover addr the longest
 // prefix wins, so the derived structure does not flap with map iteration
-// order across advertises; longest-match alone is deterministic because two
+// order; longest-match alone is deterministic because two
 // same-length prefixes containing the same addr would be the same prefix,
 // which Add rejects.
 func (m *Manager) FindByContaining(addr netip.Addr) (Locator, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.findByContainingLocked(addr)
+}
+
+func (m *Manager) findByContainingLocked(addr netip.Addr) (Locator, bool) {
 	var best *Locator
 	for _, e := range m.entries {
 		if !e.loc.Prefix.Contains(addr) {
@@ -177,6 +179,20 @@ func (m *Manager) FindByContaining(addr netip.Addr) (Locator, bool) {
 		return Locator{}, false
 	}
 	return *best, true
+}
+
+// LocatorOfSID returns the locator sid was allocated from, or the longest one
+// that contains it when no allocation is recorded. Nested locators may both
+// contain a SID, and only the record tells which one it belongs to.
+func (m *Manager) LocatorOfSID(sid netip.Addr) (Locator, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if b, ok := m.bindings.Lookup(sid); ok {
+		if e, ok := m.entries[b.LocatorName]; ok {
+			return *e.loc, true
+		}
+	}
+	return m.findByContainingLocked(sid)
 }
 
 // Occupy marks function in use in the locator named name without recording a

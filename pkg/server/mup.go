@@ -136,12 +136,9 @@ func sidStructureFromLocators(sidStr string, locators *locator.Manager) bgp.SIDS
 	if err != nil {
 		return bgp.SIDStructure{}
 	}
-	b, bound := locators.BindingOf(sid)
-	loc, ok := locators.Get(b.LocatorName)
-	if !bound || !ok {
-		if loc, ok = locators.FindByContaining(sid); !ok {
-			return bgp.SIDStructure{}
-		}
+	loc, ok := locators.LocatorOfSID(sid)
+	if !ok {
+		return bgp.SIDStructure{}
 	}
 	return bgp.SIDStructure{
 		LocatorBlockLen: loc.BlockLen,
