@@ -317,7 +317,9 @@ type MemberWithoutAC struct {
 // packets are in the global VRF, so their encapsulation looks the outer
 // header up on the port, which goes to the VRF table and stops at the
 // unreachable default. Members XDP never sees (a dummy, a bridge, an SVI)
-// are not reported. only, when set, limits the check to that VRF.
+// are not reported. An AC the last reconcile skipped covers no port, also
+// when an interface has its name again: the data plane gets it at the next
+// reconcile. only, when set, limits the check to that VRF.
 func (m *Manager) MembersWithoutAC(links Links, only string) []MemberWithoutAC {
 	var out []MemberWithoutAC
 	closed := m.closedVRFs(links)
@@ -341,7 +343,7 @@ func (m *Manager) MembersWithoutAC(links Links, only string) []MemberWithoutAC {
 		default:
 			continue
 		}
-		if !slices.Contains(v.ACs, want) {
+		if !slices.Contains(v.ACs, want) || m.SkippedAC(v.Name, want) {
 			out = append(out, MemberWithoutAC{VRF: v.Name, Interface: l.Name, AC: want})
 		}
 	}
@@ -462,10 +464,10 @@ func vrfDevices(vrfs []VRF, links Links) map[uint32]VRF {
 }
 
 // acsByIfindex maps each port's ifindex to its ACs' VLANs and the IDs of the
-// VRFs that own them. An AC the last reconcile skipped has no port, also when
-// an interface has its name again: the data plane gets it at the next one.
+// VRFs that own them: the ifindex the data plane has for the AC, none for a
+// skipped one (SkippedAC, which 0 stands for), or that of the AC's name
+// before any reconcile.
 func (m *Manager) acsByIfindex(vrfs []VRF, links Links) map[uint32]map[uint16]uint32 {
-	resolved, _ := m.lastResolved()
 	byName := make(map[string]uint32, len(links))
 	for i, l := range links {
 		byName[l.Name] = i
@@ -473,10 +475,7 @@ func (m *Manager) acsByIfindex(vrfs []VRF, links Links) map[uint32]map[uint16]ui
 	out := map[uint32]map[uint16]uint32{}
 	for _, v := range vrfs {
 		for _, ac := range v.ACs {
-			if m.SkippedAC(v.Name, ac) {
-				continue
-			}
-			i, ok := resolved[ac.Interface]
+			i, ok := m.programmedIfindex(v.Name, ac)
 			if !ok {
 				i, ok = byName[ac.Interface]
 			}

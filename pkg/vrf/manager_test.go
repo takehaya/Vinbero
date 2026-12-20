@@ -604,8 +604,8 @@ func TestManager_Reconcile_FailedPolicyWriteKeepsTheNewIfindex(t *testing.T) {
 		t.Fatal("Reconcile succeeded without the policy write")
 	}
 	k.links = map[string]uint32{"lan1": 32}
-	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
-		t.Errorf("Reconcile after the rename = %v, want ErrInterfaceGone", err)
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err == nil || !strings.Contains(err.Error(), "ifindex 32, which it had, still exists") {
+		t.Errorf("Reconcile after the rename = %v, want ifindex 32 found under another name", err)
 	}
 }
 
@@ -626,10 +626,106 @@ func TestManager_DeleteForgetsProgrammedACs(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(k.links, "eth1")
+	m.RemoveAC("a", AC{"eth1", 0})
 	m.Delete("a")
 	add()
 	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
 		t.Errorf("Reconcile with the new VRF's AC = %v, want ErrInterfaceGone", err)
+	}
+}
+
+// Ports renamed while a reconcile runs: an ifindex found for one AC is not
+// taken for the next AC of the same name without asking again, so the
+// reconcile fails as it would have with the new names from the start.
+func TestManager_Reconcile_RenamedMidway(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"p": 31, "q": 32}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	m.CacheResolved(k.confirm)
+	for name, ac := range map[string]AC{"a": {"p", 100}, "b": {"q", 0}, "c": {"p", 200}} {
+		if _, err := m.AddAC(name, ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	m.CacheResolved(func(idx uint32, n string) bool {
+		if n == "q" {
+			k.links = map[string]uint32{"q": 31, "r": 32}
+		}
+		return k.confirm(idx, n)
+	})
+	fp := &fakeProg{}
+	if err := m.Reconcile(k.resolve, fp); err == nil {
+		t.Errorf("Reconcile programmed %v over ports renamed meanwhile", fp.mapping)
+	}
+}
+
+// A reconcile that fails to write the map leaves the AC on the port it had:
+// the one recreated under its name is not covered.
+func TestSIDPortsWithoutAC_AfterAFailedMapWrite(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"eth1": 31}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	m.CacheResolved(k.confirm)
+	if _, err := m.AddAC("a", AC{"eth1", 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetDevice("a", Device{TableID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	delete(k.links, "eth1")
+	if err := m.Reconcile(k.resolve, &fakeProg{err: errors.New("map write")}); err == nil {
+		t.Fatal("Reconcile succeeded without the map write")
+	}
+	got := m.SIDPortsWithoutAC(Links{
+		5:  {Name: "a", IsVrf: true, VrfTable: 100},
+		32: {Name: "eth1", Master: 5, XDP: true},
+	})
+	if len(got) != 1 || got[0].Interface != "eth1" {
+		t.Errorf("ports = %v, want eth1", got)
+	}
+}
+
+// A VLAN member recreated under its trunk's name is reported until a
+// reconcile programs its skipped AC.
+func TestMembersWithoutAC_SkippedACDoesNotCover(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"trunk": 31}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	m.SetTablesClosed(true)
+	want := AC{"trunk", 100}
+	if _, err := m.AddAC("a", want); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetDevice("a", Device{TableID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile := func() {
+		t.Helper()
+		if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	delete(k.links, "trunk")
+	reconcile()
+	k.links["trunk"] = 32
+	links := Links{
+		5:  {Name: "a", IsVrf: true, VrfTable: 100},
+		32: {Name: "trunk", XDP: true},
+		33: {Name: "trunk.100", Master: 5, VLANOf: 32, VLANID: 100},
+	}
+	if got := m.MembersWithoutAC(links, ""); len(got) != 1 || got[0].AC != want {
+		t.Errorf("members before the reconcile = %v, want %v", got, want)
+	}
+	reconcile()
+	if got := m.MembersWithoutAC(links, ""); len(got) != 0 {
+		t.Errorf("members after the reconcile = %v, want none", got)
 	}
 }
 

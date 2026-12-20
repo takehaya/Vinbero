@@ -569,6 +569,42 @@ func TestVrfServer_VanishedConfigACDoesNotBlockOthers(t *testing.T) {
 	}
 }
 
+// The refused add of a vanished config AC still saves the removal of an AC
+// gone with its interface that its reconcile made.
+func TestVrfServer_RefusedConfigACAddSavesGoneACs(t *testing.T) {
+	s, prog := newTestVrfServer()
+	store := &lazyVrfStore{}
+	s.mgr.SetStore(store)
+	const base = 1 << 30
+	present := map[string]uint32{"eth1.100": base + 1, "vb-a": base + 2}
+	s.resolve = func(n string) (uint32, error) {
+		if i, ok := present[n]; ok {
+			return i, nil
+		}
+		return 0, fmt.Errorf("%w: %s", vrf.ErrInterfaceGone, n)
+	}
+	if _, err := s.mgr.AddAC("tenant-a", vrf.AC{Interface: "eth1.100"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.mgr.Reconcile(s.resolve, prog); err != nil {
+		t.Fatal(err)
+	}
+	add := func(ac *v1.VrfAc) error {
+		_, err := s.VrfAcAdd(context.Background(), connect.NewRequest(&v1.VrfAcAddRequest{Name: "tenant-a", Ac: ac}))
+		return err
+	}
+	if err := add(&v1.VrfAc{InterfaceName: "vb-a", RemoveWithInterface: true}); err != nil {
+		t.Fatal(err)
+	}
+	clear(present)
+	if err := add(&v1.VrfAc{InterfaceName: "eth1.100"}); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("add of the vanished config AC: %v, want Internal", err)
+	}
+	if last := store.saved[len(store.saved)-1].VRFs[0]; len(last.RuntimeACs) != 0 {
+		t.Errorf("saved %v, want vb-a removed", last.RuntimeACs)
+	}
+}
+
 // An unresolvable AC interface fails the reconcile (Internal); the failed add
 // is rolled back so the bad AC does not linger and poison every later
 // reconcile, and a subsequent valid add still succeeds.

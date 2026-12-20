@@ -592,10 +592,16 @@ func (m *Manager) IsRuntimeAC(name string, ac AC) bool {
 // SkippedAC reports whether the last reconcile left the AC out of the data
 // plane because its interface was gone.
 func (m *Manager) SkippedAC(name string, ac AC) bool {
+	idx, ok := m.programmedIfindex(name, ac)
+	return ok && idx == 0
+}
+
+// programmedIfindex returns the AC's programmed entry.
+func (m *Manager) programmedIfindex(name string, ac AC) (uint32, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	idx, ok := m.programmed[runtimeACKey{name, ac}]
-	return ok && idx == 0
+	return idx, ok
 }
 
 // Delete removes a VRF. A no-op when absent. Its id is not used again.
@@ -629,8 +635,8 @@ func (m *Manager) deleteLocked(name string, v *VRF) {
 	delete(m.deleting, name)
 	for _, ac := range v.ACs {
 		delete(m.runtimeACs, runtimeACKey{name, ac})
-		delete(m.programmed, runtimeACKey{name, ac})
 	}
+	maps.DeleteFunc(m.programmed, func(key runtimeACKey, _ uint32) bool { return key.vrf == name })
 	delete(m.configOrigin, name)
 	m.deleteSeq++
 	m.unsavedDeletes[name] = m.deleteSeq
@@ -1689,9 +1695,9 @@ func (m *Manager) setResolved(next map[string]uint32) {
 // mapped keeps its ifindex when confirm says the interface is still named
 // so, which costs no rtnl_lock; any other name goes to resolve. Names are
 // unique in a namespace, so a confirmed ifindex is what resolve would
-// return now. Each name is looked up once: an interface recreated meanwhile
-// is either there for all of its VLAN ACs or gone for all of them, never
-// with only some of its VLANs classified.
+// return now. A name found gone stays gone for the rest of the reconcile: an
+// interface recreated meanwhile never has only some of its VLAN ACs
+// classified.
 type acResolver struct {
 	resolve func(string) (uint32, error)
 	prev    map[string]uint32
@@ -1703,9 +1709,6 @@ type acResolver struct {
 }
 
 func (r *acResolver) ifindex(name string) (uint32, error) {
-	if idx, ok := r.next[name]; ok {
-		return idx, nil
-	}
 	if err, ok := r.gone[name]; ok {
 		return 0, err
 	}

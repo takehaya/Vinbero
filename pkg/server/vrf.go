@@ -857,6 +857,9 @@ func (s *VrfServer) acAddLocked(req *connect.Request[v1.VrfAcAddRequest]) (*conn
 	// The reconcile skips an AC of the config whose interface is gone, but a
 	// request that names it must not be answered as if it were in effect.
 	if !added && !s.mgr.IsRuntimeAC(name, acVal) && s.mgr.SkippedAC(name, acVal) {
+		// No save of the RPC follows: write a removal of ACs gone with
+		// their interface the reconcile made.
+		s.mgr.TrySave()
 		return nil, nil, connect.NewError(connect.CodeInternal,
 			fmt.Errorf("vrf %q: the config declares the ac, but it is not in effect: %w: %s", name, vrf.ErrInterfaceGone, acVal.Interface))
 	}
