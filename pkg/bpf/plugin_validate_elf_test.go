@@ -1,12 +1,14 @@
 package bpf
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 )
 
 // dispatchTo is a collection whose program "flow" tail-calls into mapNames.
@@ -79,6 +81,9 @@ func TestValidatePluginCollection_MapKinds(t *testing.T) {
 			if err != nil && (!strings.Contains(err.Error(), `"extra"`) || !strings.Contains(err.Error(), typ.String())) {
 				t.Errorf("error should name the map and its type, got: %v", err)
 			}
+			if inner := strings.Contains(fmt.Sprint(err), "the inner map of"); err != nil && inner != (where == "inner") {
+				t.Errorf("%s: error should say whether the inner map is refused, got: %v", where, err)
+			}
 		}
 	}
 }
@@ -93,6 +98,32 @@ func TestPluginMapKinds_CoverBuiltinMaps(t *testing.T) {
 	for name, ms := range spec.Maps {
 		if !slices.Contains(pluginMapKinds, ms.Type) {
 			t.Errorf("%s has type %s, which the validator refuses", name, ms.Type)
+		}
+	}
+}
+
+// An error names the same program or map every time: the names come from Go
+// maps, whose order changes from one range to the next.
+func TestValidatePluginCollection_DiagnosticsInNameOrder(t *testing.T) {
+	spec := dispatchTo(MapNameSidEndpointProgs)
+	for _, name := range []string{"zeta", "alpha", "mid"} {
+		spec.Programs[name] = spec.Programs["flow"]
+	}
+	for range 20 {
+		_, err := ValidatePluginCollection(spec, "missing", roSet())
+		if err == nil || !strings.Contains(err.Error(), "available: [alpha flow mid zeta]") {
+			t.Fatalf("want the programs in name order, got: %v", err)
+		}
+	}
+
+	stale := dispatchTo(MapNameSidEndpointProgs)
+	for name, key := range map[string]string{"headend_v4_map": "lpm_key_v4", "headend_v6_map": "lpm_key_v6"} {
+		stale.Maps[name] = &ebpf.MapSpec{Name: name, Type: ebpf.LPMTrie, Key: &btf.Struct{Name: key}}
+	}
+	for range 20 {
+		_, err := ValidatePluginCollection(stale, "flow", roSet())
+		if err == nil || !strings.Contains(err.Error(), "headend_v4_map") {
+			t.Fatalf("want the first stale map by name, headend_v4_map, got: %v", err)
 		}
 	}
 }

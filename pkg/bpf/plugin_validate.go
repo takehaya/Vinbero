@@ -3,6 +3,7 @@ package bpf
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -318,11 +319,8 @@ func ValidatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, r
 	}
 	target, ok := spec.Programs[program]
 	if !ok {
-		names := make([]string, 0, len(spec.Programs))
-		for n := range spec.Programs {
-			names = append(names, n)
-		}
-		return nil, fmt.Errorf("program %q not found in ELF; available: %v", program, names)
+		return nil, fmt.Errorf("program %q not found in ELF; available: %v",
+			program, slices.Sorted(maps.Keys(spec.Programs)))
 	}
 	if err := resolveProgramType(target); err != nil {
 		return nil, err

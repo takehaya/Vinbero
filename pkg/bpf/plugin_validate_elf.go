@@ -60,10 +60,12 @@ var pluginMapKinds = []ebpf.MapType{
 func validatePluginMapKinds(spec *ebpf.CollectionSpec) error {
 	for _, name := range slices.Sorted(maps.Keys(spec.Maps)) {
 		// The loader also creates the template of a map-in-map's inner maps.
+		what := fmt.Sprintf("plugin map %q", name)
 		for ms := spec.Maps[name]; ms != nil; ms = ms.InnerMap {
 			if !slices.Contains(pluginMapKinds, ms.Type) {
-				return fmt.Errorf("plugin map %q has type %s, which a plugin may not declare", name, ms.Type)
+				return fmt.Errorf("%s has type %s, which a plugin may not declare", what, ms.Type)
 			}
+			what = "the inner map of " + what
 		}
 	}
 	return nil
