@@ -136,3 +136,27 @@ func TestLoadWritesNoDeclaredContentsIntoSharedMaps(t *testing.T) {
 		t.Fatalf("slot 2 holds program %d, want none", got)
 	}
 }
+
+// An ELF may hold several programs, each registered by name. The validator
+// checks the named one, so that is the only one the kernel gets: a program
+// it would refuse does not stop the load.
+func TestLoadLoadsOnlyTheRegisteredProgram(t *testing.T) {
+	s, _, slotProgram := endpointSlots(t)
+	unchecked := xdpReturn(2)
+	unchecked.Instructions = asm.Instructions{asm.Return()} // R0 is not set
+	if prog, err := ebpf.NewProgram(unchecked); err == nil {
+		_ = prog.Close()
+		t.Fatal("the kernel accepts the program that must not be loaded")
+	}
+	spec := &ebpf.CollectionSpec{
+		Programs: map[string]*ebpf.ProgramSpec{"good": xdpReturn(2), "unchecked": unchecked},
+		Maps:     map[string]*ebpf.MapSpec{bpf.MapNameSidEndpointProgs: endpointProgsDeclaration()},
+	}
+	msg := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: 32, Program: "good"}
+	if err := s.load(msg, spec); err != nil {
+		t.Fatalf("a program that is not registered stopped the load: %v", err)
+	}
+	if slotProgram(32) == 0 {
+		t.Fatal("the plugin is not in its slot")
+	}
+}

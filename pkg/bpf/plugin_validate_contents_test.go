@@ -63,3 +63,17 @@ func TestValidatePluginCollection_AcceptsOwnedMapContents(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Only the registered program is checked and loaded, so a PROG_ARRAY of the
+// plugin's own that holds programs is refused before the load fails on them.
+func TestValidatePluginCollection_RefusesOwnedProgArrayContents(t *testing.T) {
+	ms := &ebpf.MapSpec{Name: "my_progs", Type: ebpf.ProgramArray, KeySize: 4, ValueSize: 4, MaxEntries: 1}
+	spec := collectionWithMaps(map[string]*ebpf.MapSpec{"my_progs": ms})
+	if _, err := ValidatePluginCollection(spec, "xdp_entry", roSet()); err != nil {
+		t.Fatalf("an empty PROG_ARRAY is refused: %v", err)
+	}
+	ms.Contents = []ebpf.MapKV{{Key: uint32(0), Value: "other"}}
+	if _, err := ValidatePluginCollection(spec, "xdp_entry", roSet()); err == nil || !strings.Contains(err.Error(), "my_progs") {
+		t.Fatalf("err = %v, want a refusal naming my_progs", err)
+	}
+}

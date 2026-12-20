@@ -16,6 +16,8 @@ import (
 //
 //   - contents for a shared map, which would replace what the daemon keeps
 //     there, such as the built-in program in a PROG_ARRAY slot
+//   - programs in a PROG_ARRAY of the plugin's own: only the registered
+//     program is checked and loaded, and it may not tail-call into that map
 func validatePluginMapContents(spec *ebpf.CollectionSpec) error {
 	shared := sharedMapNamesSet()
 	for _, name := range slices.Sorted(maps.Keys(spec.Maps)) {
@@ -27,6 +29,14 @@ func validatePluginMapContents(spec *ebpf.CollectionSpec) error {
 			return fmt.Errorf(
 				"plugin ELF declares contents for the shared map %q; vinbero owns what "+
 					"its shared maps hold, so remove the `.values` initializer",
+				name,
+			)
+		}
+		if ms.Type == ebpf.ProgramArray {
+			return fmt.Errorf(
+				"plugin ELF puts programs into its own PROG_ARRAY %q; only the registered "+
+					"program is loaded and it may only tail-call into vinbero PROG_ARRAYs, "+
+					"so remove the `.values` initializer",
 				name,
 			)
 		}

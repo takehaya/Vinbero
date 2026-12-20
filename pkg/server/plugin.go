@@ -465,8 +465,14 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 }
 
 // load links spec to the shared maps, loads it and puts the program into
-// its slot. It is the only step that changes the slot.
+// its slot. It is the only step that changes the slot. Of the ELF's programs
+// it loads msg.Program alone: the validator checked no other.
 func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
+	for name := range spec.Programs {
+		if name != msg.Program {
+			delete(spec.Programs, name)
+		}
+	}
 	replacements, usedRO, usedRW, ownedMaps := s.buildPluginMapReplacements(spec, msg)
 
 	// Load the collection with shared map references from vinbero.
