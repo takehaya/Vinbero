@@ -150,8 +150,11 @@ const (
 // die records the generation's death, once. One taking over is fenced and
 // removes nothing; one the handover runs into is recorded unfenced, without
 // waiting for applyMu, which the handover holds while it writes; a holder
-// is fenced if it has an input policy, and then owes the removal.
-func (p *PluginOps) die() deathOutcome {
+// is fenced if it has an input policy, and then owes the removal. fault,
+// unless empty, is the cause a holder with an input policy shows as its
+// input fault from then on. It is recorded in the same step, so that a loss
+// landing while the death waits for applyMu does not replace it.
+func (p *PluginOps) die(fault string) deathOutcome {
 	p.mu.Lock()
 	switch p.gen {
 	case genHandingOver:
@@ -178,20 +181,23 @@ func (p *PluginOps) die() deathOutcome {
 		p.moveLocked(genDiedHandingOver)
 		return deathRecorded
 	case genHolds:
-		p.dieAsHolderLocked()
+		p.dieAsHolderLocked(fault)
 		return deathOfHolder
 	}
 	return deathNone
 }
 
-// dieAsHolderLocked is the holder's death. The caller holds applyMu and
-// p.mu.
-func (p *PluginOps) dieAsHolderLocked() {
+// dieAsHolderLocked is the holder's death, of fault unless empty. The
+// caller holds applyMu and p.mu.
+func (p *PluginOps) dieAsHolderLocked(fault string) {
 	if !p.strictInputs {
 		p.moveLocked(genDeadKept)
 		return
 	}
 	p.fenceLocked()
+	if fault != "" {
+		p.inputFault = fault
+	}
 	p.moveLocked(genDeadRemoving)
 }
 
@@ -215,7 +221,7 @@ func (p *PluginOps) endHandover() deathOutcome {
 	case genHandingOver:
 		p.moveLocked(genHolds)
 	case genDiedHandingOver:
-		p.dieAsHolderLocked()
+		p.dieAsHolderLocked("")
 		return deathOfHolder
 	}
 	return deathNone

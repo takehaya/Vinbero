@@ -16,6 +16,10 @@ func (p *PluginOps) holdInputReplay() {
 		p.inputReplaying = true
 	}
 }
+
+// beginInputReplay starts a replay's input afresh. The worker of a dead
+// plugin still reaches a replay queued before the death: it changes
+// nothing (see markInputLost).
 func (p *PluginOps) beginInputReplay() {
 	if !p.strictInputs {
 		return
@@ -24,6 +28,9 @@ func (p *PluginOps) beginInputReplay() {
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.gen.dead() {
+		return
+	}
 	p.inputEpoch++
 	p.inputReady = false
 	p.inputReplaying = true
@@ -73,9 +80,14 @@ func (p *PluginOps) noteInputLoss() { p.markInputLost(false) }
 // group is removed.
 func (p *PluginOps) noteStrictInputLoss() { p.markInputLost(true) }
 
+// markInputLost marks the input lost, unless the plugin is dead. A dead
+// plugin's input state is final: the fault stays what it died of, and no
+// cleanup becomes owed, since the death removes everything and nothing
+// would pay one owed after that. The state is read under p.mu, which the
+// death takes too: a caller's own look at it (isDead) may be out of date.
 func (p *PluginOps) markInputLost(strict bool) {
 	p.mu.Lock()
-	if !p.strictInputs {
+	if !p.strictInputs || p.gen.dead() {
 		p.mu.Unlock()
 		return
 	}
@@ -98,20 +110,6 @@ func (p *PluginOps) markInputLost(strict bool) {
 	p.groups.sources.armCleanupNow()
 }
 
-// recordInputFault records the final failure cause on a plugin about to
-// die past its restart limit without running a sparing cleanup first.
-func (p *PluginOps) recordInputFault(reason string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.strictInputs {
-		return
-	}
-	p.inputReady = false
-	p.inputReplaying = false
-	p.latestComposition = nil
-	p.inputFault = reason
-}
-
 // failInput fails the input for a fault that means the host cannot present
 // a correct input (malformed input, INPUT_INCOMPLETE): every output is
 // removed.
@@ -131,12 +129,19 @@ func (p *PluginOps) failInputSparing(reason string) error {
 	return p.failInputAs(reason, false)
 }
 
+// failInputAs changes nothing on a dead plugin (see markInputLost), whose
+// worker still prepares and delivers what was queued before the death.
 func (p *PluginOps) failInputAs(reason string, strict bool) error {
 	if !p.strictInputs {
 		return nil
 	}
 	p.applyMu.Lock()
 	p.mu.Lock()
+	if p.gen.dead() {
+		p.mu.Unlock()
+		p.applyMu.Unlock()
+		return nil
+	}
 	p.inputCleanupStrict = p.inputCleanupStrict || strict
 	p.inputReady = false
 	p.inputReplaying = false

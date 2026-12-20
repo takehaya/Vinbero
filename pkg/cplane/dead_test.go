@@ -252,7 +252,7 @@ func TestDeadPluginCannotApply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.die()
+	p.die("")
 	if err := p.cleanupDead(); err != nil {
 		t.Fatal(err)
 	}

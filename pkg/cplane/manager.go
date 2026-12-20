@@ -1904,10 +1904,7 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 // continue restarting the instance.
 func (m *Manager) handleTrapInput(p *plugin, restarts int, cause error) bool {
 	if restarts > maxRestarts {
-		if p.reg.Input != nil {
-			p.ops.recordInputFault(cause.Error())
-		}
-		m.markPluginDead(p)
+		m.markPluginDeadOf(p, cause.Error())
 		m.logger.Error("control-plane plugin stopped after repeated failures; "+deadStateFate(p.reg),
 			zap.String("plugin", p.name),
 			zap.Int("restarts", restarts-1),
@@ -1919,7 +1916,7 @@ func (m *Manager) handleTrapInput(p *plugin, restarts int, cause error) bool {
 	}
 	if err := p.ops.failInputSparing(cause.Error()); err != nil {
 		if !p.ops.perGroup() {
-			m.markPluginDead(p)
+			m.markPluginDeadOf(p, cause.Error())
 			return false
 		}
 		m.logger.Warn("sparing input cleanup after a failed call could not finish; retrying",
