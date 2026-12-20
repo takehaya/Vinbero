@@ -274,9 +274,9 @@ func TestConcurrentRetriesEndTheDeadCleanupOnce(t *testing.T) {
 	if p.ops.generation() != genDeadRemoving {
 		t.Fatal("setup: the removal did not fail")
 	}
-	clearDeleteFailure(ops.fakeHeadendOps)
-	// Keep the plugin's own sweeper out of it.
+	// The plugin's own sweeper must not retry first.
 	p.input.sweeper.close()
+	clearDeleteFailure(ops.fakeHeadendOps)
 	m.applyMu.Lock()
 	ops.armed.Store(true)
 	var retries sync.WaitGroup
@@ -292,27 +292,40 @@ func TestConcurrentRetriesEndTheDeadCleanupOnce(t *testing.T) {
 	m.applyMu.Unlock()
 	retries.Wait()
 	ops.armed.Store(false)
+	if n := ops.calls.Load(); n != 1 {
+		t.Errorf("%d removals read the headends, want 1", n)
+	}
 	if p.ops.generation() != genDeadRemoved {
 		t.Fatalf("after the retries: state %d, want removed", p.ops.generation())
 	}
 	wantStopped(t, m, p.name, "injected failure")
 }
 
-// A cleanup whose caller read the plugin as running can run after the
-// death. It then ends the removal the death owes, like any retry of it, so
-// the worker's timer does not remove again.
+// A cleanup whose caller read the plugin as running gets the apply lock
+// after the death. It then ends the removal the death owes, like any retry
+// of it, so the worker's timer does not remove again.
 func TestCleanupDecidedBeforeTheDeathEndsTheRemoval(t *testing.T) {
 	for name, cleanup := range map[string]func(*PluginOps){
-		"input cleanup":     func(p *PluginOps) { _ = p.cleanupInput() },
-		"the sweeper's one": func(p *PluginOps) { p.retryInputCleanup() },
+		"input cleanup":   func(p *PluginOps) { _ = p.cleanupInput() },
+		"sweeper's retry": func(p *PluginOps) { p.retryInputCleanup() },
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, _, ops, sids, p := deadSetup(t, BackendNative)
-			ops.failDelete("10.1.0.0/24")
-			kill(t, m, p)
 			p.input.sweeper.close()
-			clearDeleteFailure(ops)
-			cleanup(p.ops)
+			m.applyMu.Lock()
+			p.ops.noteInputLoss()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				cleanup(p.ops)
+			}()
+			// Let it read the state and reach the lock.
+			time.Sleep(10 * time.Millisecond)
+			p.ops.mu.Lock()
+			p.ops.dieAsHolderLocked("injected failure")
+			p.ops.mu.Unlock()
+			m.applyMu.Unlock()
+			<-done
 			if got := p.ops.generation(); got != genDeadRemoved {
 				t.Fatalf("after the cleanup: state %d, want removed", got)
 			}
