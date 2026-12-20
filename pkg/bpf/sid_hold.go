@@ -267,6 +267,9 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 	if err != nil {
 		return nil, err
 	}
+	if err := m.refuseSidAlias(key); err != nil {
+		return nil, err
+	}
 	row, hasRow, err := m.sidIdentRow(key)
 	if err != nil {
 		return nil, err

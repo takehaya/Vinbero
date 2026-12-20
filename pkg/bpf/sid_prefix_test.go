@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -81,5 +82,47 @@ func TestCreateSidFunctionRefusesNonIPv6Prefix(t *testing.T) {
 	}
 	if err := m.CreateSidFunction("fc00:9::1/128", entry(), nil, OwnerRPC); err != nil {
 		t.Fatalf("CreateSidFunction(IPv6): %v", err)
+	}
+}
+
+// The trie compares only the prefix bits, so 0.0.0.0/0 and ::/0 are one
+// entry to it. Deleting the IPv4 spelling must not take the IPv6 SID away,
+// and the IPv6 create must not silently replace an entry an earlier version
+// installed from IPv4 text (its aux and owner row would be stranded).
+func TestSidFunctionIPv4SpellingOfAnIPv6Prefix(t *testing.T) {
+	m := auxTestOps(t)
+	for _, tc := range []struct{ v6, v4 string }{{"::/0", "0.0.0.0/0"}, {"::/24", "10.1.2.0/24"}} {
+		if err := m.CreateSidFunction(tc.v6, &SidFunctionEntry{Action: 1}, nil, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+		if removed, err := m.RemoveSidFunction(tc.v4, OwnerRPC); err != nil || removed {
+			t.Errorf("remove %s with only %s installed: removed=%v err=%v", tc.v4, tc.v6, removed, err)
+		}
+		if _, ok, err := m.GetSidFunctionExact(tc.v6); err != nil || !ok {
+			t.Errorf("%s after removing %s: ok=%v err=%v", tc.v6, tc.v4, ok, err)
+		}
+		if removed, err := m.RemoveSidFunction(tc.v6, OwnerRPC); err != nil || !removed {
+			t.Fatalf("remove %s: removed=%v err=%v", tc.v6, removed, err)
+		}
+
+		legacy, err := buildLpmKeyV6(tc.v4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.objs.SidFunctionMap.Put(legacy, &SidFunctionEntry{Action: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.CreateSidFunction(tc.v6, &SidFunctionEntry{Action: 1}, nil, OwnerRPC); err == nil || !strings.Contains(err.Error(), tc.v4) {
+			t.Errorf("create %s over the entry of %s: %v, want a refusal naming it", tc.v6, tc.v4, err)
+		}
+		if removed, err := m.RemoveSidFunction(tc.v4, OwnerRPC); err != nil || !removed {
+			t.Errorf("remove the old entry %s: removed=%v err=%v", tc.v4, removed, err)
+		}
+		if err := m.CreateSidFunction(tc.v6, &SidFunctionEntry{Action: 1}, nil, OwnerRPC); err != nil {
+			t.Errorf("create %s once %s is gone: %v", tc.v6, tc.v4, err)
+		}
+		if err := m.DeleteSidFunction(tc.v6, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

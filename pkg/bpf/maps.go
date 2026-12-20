@@ -1460,6 +1460,29 @@ func (m *MapOperations) exactSidFunctionEntry(key *LpmKeyV6) (SidFunctionEntry, 
 	return SidFunctionEntry{}, false, nil
 }
 
+// refuseSidAlias refuses an install at key while the trie holds the same
+// prefix under other address bytes, which only an entry an earlier version
+// installed from an IPv4 prefix has (0.0.0.0/0 under ::/0). The write would
+// replace that entry and strand its aux and its rows, which are kept under
+// the bytes it was installed with. Caller holds sidLifecycle.
+func (m *MapOperations) refuseSidAlias(key *LpmKeyV6) error {
+	if key.Prefixlen > 8*IPv4AddrLen {
+		return nil // an IPv4 prefix is never longer
+	}
+	var k LpmKeyV6
+	var e SidFunctionEntry
+	iter := m.objs.SidFunctionMap.Iterate()
+	for iter.Next(&k, &e) {
+		if k.Prefixlen == key.Prefixlen && k != *key && lpmKeyCovers(&k, key) {
+			return fmt.Errorf("the SID installed as %s occupies %s: delete it first", lpmKeyV6ToString(&k), lpmKeyV6ToString(key))
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("scan SID function map: %w", err)
+	}
+	return nil
+}
+
 // releaseSupersededBuiltinAux frees the aux index an upsert left behind.
 // Plugin-owned indices are left alone: the owner check inside
 // WithOwnerLocked fails for them, and their lifecycle belongs to the
@@ -1679,9 +1702,13 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 		}
 	}
 
-	existed, err := deleteMapKeyExisted(m.objs.SidFunctionMap, key)
-	if err != nil {
-		return false, fmt.Errorf("failed to delete SID function entry: %w", err)
+	// The trie compares only the first Prefixlen bits, so a delete of an
+	// absent key could remove another SID: 0.0.0.0/0 has the bits of ::/0.
+	existed := false
+	if exists {
+		if existed, err = deleteMapKeyExisted(m.objs.SidFunctionMap, key); err != nil {
+			return false, fmt.Errorf("failed to delete SID function entry: %w", err)
+		}
 	}
 
 	// Plugin-owned aux is NOT freed here — the plugin path (PluginAuxFree
