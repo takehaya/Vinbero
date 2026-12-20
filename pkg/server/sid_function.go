@@ -269,6 +269,7 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 	if err := bpf.ValidateSIDPrefix(sidFunc.TriggerPrefix); err != nil {
 		return err
 	}
+	sidFunc.TriggerPrefix = sidPrefixText(sidFunc.TriggerPrefix)
 
 	entry, aux, err := s.protoToEntry(sidFunc)
 	if err != nil {
@@ -920,6 +921,7 @@ func (s *SidFunctionServer) entryRemainsAt(addr netip.Addr) bool {
 // before the delete takes the SID lock, so another writer may remove the
 // SID in between: the circuit is unbound only when this call removed it.
 func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
+	prefix = sidPrefixText(prefix)
 	circuitIf, circuitVlan, hasCircuit := s.captureProxyCircuit(prefix)
 	if s.afterCircuitRead != nil {
 		s.afterCircuitRead(prefix)
@@ -970,6 +972,16 @@ func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 		}
 	}
 	return removed, err
+}
+
+// sidPrefixText writes a bare IPv6 address, which the maps take as a /128, as
+// that /128, so the steps that parse a prefix (the release of a locator's
+// function among them) read it too.
+func sidPrefixText(prefix string) string {
+	if a, err := netip.ParseAddr(prefix); err == nil && a.Is6() && !a.Is4In6() {
+		return prefix + "/128"
+	}
+	return prefix
 }
 
 // deleteOneSidFunction is removeOneSidFunction for a caller that needs only

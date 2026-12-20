@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -50,5 +51,25 @@ func TestSidFunctionFlushKeepsGoingPastAFailure(t *testing.T) {
 		if _, err := mapOps.GetSidFunction(p); err == nil {
 			t.Errorf("%s is still installed after the flush", p)
 		}
+	}
+}
+
+// A SID deleted by its bare address gives its function back to the locator,
+// as one deleted by its /128 does.
+func TestDeleteByBareAddressReleasesTheFunction(t *testing.T) {
+	_, mapOps := newLiveSidServer(t)
+	mgr := classicLocatorManager(t)
+	s := NewSidFunctionServer(mapOps, nil, mgr, nil)
+	sf := &v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, LocatorRef: &v1.LocatorRef{Name: "loc1"}}
+	createSid(t, s, sf)
+	addr := netip.MustParsePrefix(sf.TriggerPrefix).Addr()
+	if _, ok := mgr.BindingOf(addr); !ok {
+		t.Fatalf("%s has no binding after the create", addr)
+	}
+	if err := s.deleteOneSidFunction(addr.String()); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := mgr.BindingOf(addr); ok {
+		t.Errorf("%s still holds function %d after the delete", addr, b.Function)
 	}
 }
