@@ -677,6 +677,7 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 	}{
 		"came":     {answers: []uint32{0, 41}, want: 41},
 		"went":     {answers: []uint32{41, 0}},
+		"replaced": {answers: []uint32{0, 0, 41, 42}, want: 42},
 		"settles":  {answers: []uint32{41, 0, 0, 41, 0, 0}},
 		"unstable": {answers: []uint32{41, 0, 0, 41, 41, 0, 0, 41}, wantErr: true},
 	} {
@@ -743,10 +744,21 @@ func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
 }
 
 // Runtime ACs whose interfaces go one after another while a reconcile runs
-// do not fail it: it takes the first answers, and the next has the rest.
+// do not fail it, also when an AC of the config is skipped.
 func TestManager_Reconcile_RuntimeACsGoOneByOne(t *testing.T) {
-	k := &kernelNames{links: map[string]uint32{}}
+	t.Run("alone", func(t *testing.T) { testRuntimeACsGo(t, false) })
+	t.Run("with a skipped config AC", func(t *testing.T) { testRuntimeACsGo(t, true) })
+}
+
+func testRuntimeACsGo(t *testing.T, configSkipped bool) {
+	k := &kernelNames{links: map[string]uint32{"cfg0": 31}}
 	m := NewManager()
+	m.ifindexExists = k.exists
+	if configSkipped {
+		if _, err := m.AddAC("cfg", AC{"cfg0", 0}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var names []string
 	for i := range 2 * resolveTries {
 		name := fmt.Sprintf("vb%d", i)
@@ -760,6 +772,7 @@ func TestManager_Reconcile_RuntimeACsGoOneByOne(t *testing.T) {
 	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
 		t.Fatal(err)
 	}
+	delete(k.links, "cfg0")
 	delete(k.links, names[0])
 	gone := 0
 	if err := m.Reconcile(func(n string) (uint32, error) {

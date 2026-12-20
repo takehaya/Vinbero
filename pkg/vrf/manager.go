@@ -1514,8 +1514,23 @@ type resolvedACs struct {
 	configSkipped bool
 }
 
-func (r resolvedACs) equal(o resolvedACs) bool {
-	return maps.Equal(r.programmed, o.programmed) && slices.Equal(r.gone, o.gone)
+// agrees reports whether an earlier run gave the ACs the same interfaces. A
+// runtime AC whose interface is gone now does not count: the veths of pods go
+// at any time, and one that went since says nothing about the other ACs.
+func (r resolvedACs) agrees(snaps []acSnapshot, earlier resolvedACs) bool {
+	for _, s := range snaps {
+		for _, ac := range s.acs {
+			key := runtimeACKey{s.name, ac}
+			idx := r.programmed[key]
+			if idx == 0 && s.runtime[ac] {
+				continue
+			}
+			if earlier.programmed[key] != idx {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // resolveTries bounds how often resolveACs resolves the ACs.
@@ -1525,10 +1540,10 @@ const resolveTries = 4
 // whose interface is gone is left out of the mapping (mayBeGone) or fails the
 // whole reconcile. The names are looked up one after another, so while
 // interfaces come, go or swap names an AC can look gone next to others that
-// resolved to what is there later. So a result that leaves out an AC of the
-// config counts only once resolving all of them again gives the same. One
-// that leaves out runtime ACs only counts at once: their veths come and go
-// with the pods, and the next reconcile has the rest.
+// resolved to what is there later. So once a run leaves out an AC of the
+// config, a result counts only when the run before agrees with it. One that
+// leaves out runtime ACs only counts at once, and the next reconcile has the
+// rest.
 func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error)) (resolvedACs, error) {
 	prev, confirm := m.lastResolved()
 	var last *resolvedACs
@@ -1538,7 +1553,7 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 		if err != nil {
 			return resolvedACs{}, err
 		}
-		if !res.configSkipped || last != nil && res.equal(*last) {
+		if last == nil && !res.configSkipped || last != nil && res.agrees(snaps, *last) {
 			m.setResolved(r.next)
 			m.noteSkipped(snaps, res.programmed)
 			return res, nil
