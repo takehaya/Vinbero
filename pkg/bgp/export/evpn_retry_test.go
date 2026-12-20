@@ -267,3 +267,85 @@ func TestApplyBDDoesNotReuseThePriorSIDsOfAReplacedLocator(t *testing.T) {
 		}
 	}
 }
+
+// fdbSidOps is fakeSidOps with the local entries of fdb_map, as the map
+// operations have them.
+type fdbSidOps struct {
+	*fakeSidOps
+	local map[string]bool
+}
+
+func (f *fdbSidOps) LocalFdbSeen(_ uint16, mac net.HardwareAddr, _ uint64) bool {
+	return f.local[mac.String()]
+}
+
+// A MAC the cap held back that is no longer a local FDB entry (it moved to
+// another PE, was deleted, or aged with the one that left) is not advertised
+// when a place frees or the cap is raised; the next one that is takes it.
+func TestHeldBackMACGoneFromTheFDBIsNotAdvertised(t *testing.T) {
+	macs := []net.HardwareAddr{{0xaa, 0, 0, 0, 0, 1}, {0xaa, 0, 0, 0, 0, 2}, {0xaa, 0, 0, 0, 0, 3}}
+	for _, tc := range []struct {
+		name string
+		free func(e *EVPNExporter, b vrfbgp.Binding) error
+	}{
+		{"a withdraw frees a place", func(e *EVPNExporter, _ vrfbgp.Binding) error {
+			e.OnLocalMAC(100, macs[0], false)
+			return nil
+		}},
+		{"max_prefixes is raised", func(e *EVPNExporter, b vrfbgp.Binding) error {
+			b.MaxPrefixes = 2
+			return e.EnableBD(b, 100, 10)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, adv, sid := newTestEVPNExporter(t)
+			fdb := &fdbSidOps{fakeSidOps: sid, local: map[string]bool{}}
+			e.sidOps = fdb
+			b := evpnTestBinding()
+			b.MaxPrefixes = 1
+			if err := e.EnableBD(b, 100, 10); err != nil {
+				t.Fatalf("EnableBD: %v", err)
+			}
+			for _, m := range macs {
+				fdb.local[m.String()] = true
+				e.OnLocalMAC(100, m, true)
+			}
+			delete(fdb.local, macs[1].String())
+			if err := tc.free(e, b); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := pushedMACs(adv.pushed), []string{macs[0].String(), macs[2].String()}; !slices.Equal(got, want) {
+				t.Errorf("RT2 pushed %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// A lowered cap whose withdraw fails does not withdraw another MAC instead:
+// the next bind withdraws the one that failed.
+func TestLoweredMaxPrefixesRetriesTheSameMAC(t *testing.T) {
+	e, adv, _ := newTestEVPNExporter(t)
+	b := evpnTestBinding()
+	b.MaxPrefixes = 2
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	last := net.HardwareAddr{0xaa, 0, 0, 0, 0, 2}
+	e.OnLocalMAC(100, net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}, true)
+	e.OnLocalMAC(100, last, true)
+	b.MaxPrefixes = 1
+	adv.withdrawErr = errors.New("withdraw failed")
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	if got := len(e.bds[100].advertised); got != 2 {
+		t.Fatalf("%d MACs recorded as advertised after the failed withdraw, want 2", got)
+	}
+	adv.withdrawErr = nil
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	if got := withdrawnMACs(adv.withdrawn); !slices.Equal(got, []string{last.String()}) {
+		t.Errorf("RT2 withdrawn %v, want %v only", got, last)
+	}
+}

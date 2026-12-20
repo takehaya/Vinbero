@@ -485,6 +485,9 @@ func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
 	for len(st.waiting) > 0 && (limit == 0 || uint32(len(st.advertised)) < limit) {
 		next := minKey(st.waiting, compareMACKeys)
 		delete(st.waiting, next)
+		if e.forgetGoneMACLocked(bdID, st, next) {
+			continue
+		}
 		if err := e.advertiseMACLocked(bdID, st, next); err != nil {
 			return
 		}
@@ -492,6 +495,32 @@ func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
 	if len(st.waiting) > 0 {
 		e.warnMACLimitLocked(bdID, st)
 	}
+}
+
+// localMACChecker is the part of the map operations that tells whether a MAC
+// is a local entry of fdb_map; a SidOps without it vouches for every MAC.
+type localMACChecker interface {
+	LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool
+}
+
+// forgetGoneMACLocked forgets a MAC that is remembered but not advertised,
+// and no longer a local entry of fdb_map: it moved to another PE, or was
+// deleted or aged. The watcher does not report each of these, or reports it
+// after another MAC's removal, and an RT2 for it would draw traffic this PE
+// cannot deliver. A MAC that comes back is announced again. The caller holds
+// e.mu.
+func (e *EVPNExporter) forgetGoneMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey) bool {
+	c, ok := e.sidOps.(localMACChecker)
+	if !ok {
+		return false
+	}
+	mac, err := net.ParseMAC(key.MAC)
+	if err != nil || c.LocalFdbSeen(bdID, mac, 0) {
+		return false
+	}
+	delete(st.local, key)
+	delete(st.waiting, key)
+	return true
 }
 
 // warnMACLimitLocked logs the crossing into the cap, once per crossing so a
@@ -510,7 +539,9 @@ func (e *EVPNExporter) warnMACLimitLocked(bdID uint16, st *bdState) {
 // it withdraws the RT2 of a MAC that left the bridge (whose withdraw failed
 // before), then those over the cap (one lowered since), the last in MAC
 // order first, then pushes, in MAC order, the RT2 of every MAC not
-// advertised yet while the cap leaves room. The caller holds e.mu.
+// advertised yet while the cap leaves room. A failed withdraw is not made up
+// for by withdrawing another MAC: the next reconcile tries it again. The
+// caller holds e.mu.
 func (e *EVPNExporter) reconcileMACsLocked(bdID uint16, st *bdState) {
 	for _, key := range slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys) {
 		if _, held := st.local[key]; !held {
@@ -519,14 +550,14 @@ func (e *EVPNExporter) reconcileMACsLocked(bdID uint16, st *bdState) {
 	}
 	if limit := st.binding.MaxPrefixes; limit > 0 && uint32(len(st.advertised)) > limit {
 		keys := slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys)
-		for _, key := range slices.Backward(keys) {
-			if uint32(len(st.advertised)) <= limit {
-				break
-			}
+		for _, key := range slices.Backward(keys[limit:]) {
 			_ = e.withdrawMACLocked(bdID, st, key)
 		}
 	}
 	for _, key := range slices.SortedFunc(maps.Keys(st.local), compareMACKeys) {
+		if _, dup := st.advertised[key]; dup || e.forgetGoneMACLocked(bdID, st, key) {
+			continue
+		}
 		_ = e.advertiseMACLocked(bdID, st, key)
 	}
 }
