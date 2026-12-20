@@ -1,6 +1,7 @@
 package demux
 
 import (
+	"math"
 	"slices"
 	"sort"
 
@@ -15,9 +16,9 @@ type routePath struct {
 type builtinGroup struct {
 	routes map[routePath]bgp.RouteEvent
 	// arrived orders the routes by their last live advertisement. A walk of the
-	// RIB lists the paths in no particular order, so it adds only the paths
-	// not known yet.
-	arrived   map[routePath]uint64
+	// RIB lists the paths in no particular order, so it adds only the paths not
+	// known yet, below every live one: a newer one still comes as a live event.
+	arrived   map[routePath]int64
 	delivered map[routePath]bgp.RouteEvent
 }
 
@@ -37,7 +38,8 @@ type builtinDeliveryState struct {
 	groups map[string]*builtinGroup
 	key    func(bgp.RouteEvent) string
 	scans  map[*builtinScanState]struct{}
-	clock  uint64 // of the last arrival
+	clock  int64 // live advertisements so far
+	walked int64 // paths only a walk of the RIB found so far
 	vrfs   func(bgp.RouteEvent) ([]uint32, bool)
 }
 
@@ -103,10 +105,10 @@ func (s *builtinDeliveryState) keys() []string {
 
 // refresh re-evaluates one group from current retained paths after a claim
 // rollback or release. The view dispatches each group's actions before evaluating
-// the next. The newest path, unless claimed, is sent even if it was delivered before: an applier
-// that keeps the last advertisement of a destination drops the destination when
-// that path is withdrawn, and gets the remaining one back here. Sending an older
-// path would replace the newest.
+// the next. The newest path, unless claimed, is sent even if it was delivered
+// before: an applier that keeps the last advertisement of a destination drops the
+// destination when that path is withdrawn, and gets the remaining one back here.
+// Sending an older path would replace the newest.
 func (s *builtinDeliveryState) refresh(key string, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
 	g := s.groups[key]
 	paths := g.arrivedPaths()
@@ -132,19 +134,26 @@ func (g *builtinGroup) arrivedPaths() []routePath {
 	return paths
 }
 
+// group returns the group of key, which it creates if there is none.
+func (s *builtinDeliveryState) group(key string) *builtinGroup {
+	g := s.groups[key]
+	if g == nil {
+		g = &builtinGroup{routes: make(map[routePath]bgp.RouteEvent), arrived: make(map[routePath]int64), delivered: make(map[routePath]bgp.RouteEvent)}
+		s.groups[key] = g
+	}
+	return g
+}
+
 // handle takes a live event.
 func (s *builtinDeliveryState) handle(ev bgp.RouteEvent, claimedWithdraw bool, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
-	if g := s.groups[s.key(ev)]; g != nil {
-		path := routePath{nlriKey(ev), ev.Source}
-		if _, known := g.routes[path]; known {
-			s.arrive(g, path)
-		}
+	if key := s.key(ev); key != "" && !ev.IsWithdraw && !ev.Source.IsLocal() {
+		s.arrive(s.group(key), routePath{nlriKey(ev), ev.Source})
 	}
 	return s.replay(ev, claimedWithdraw, isClaimed)
 }
 
-// replay takes an event as handle does, without counting the advertisement of a
-// known path as an arrival. A walk of the RIB uses it.
+// replay takes an event as handle does, without counting an advertisement as an
+// arrival. A walk of the RIB uses it.
 func (s *builtinDeliveryState) replay(ev bgp.RouteEvent, claimedWithdraw bool, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
 	if ev.Source.IsLocal() {
 		return nil
@@ -165,11 +174,7 @@ func (s *builtinDeliveryState) update(ev bgp.RouteEvent, retract bool, key strin
 		return nil
 	}
 	var actions []bgp.RouteEvent
-	g := s.groups[key]
-	if g == nil {
-		g = &builtinGroup{routes: make(map[routePath]bgp.RouteEvent), arrived: make(map[routePath]uint64), delivered: make(map[routePath]bgp.RouteEvent)}
-		s.groups[key] = g
-	}
+	g := s.group(key)
 	path := routePath{nlriKey(ev), ev.Source}
 	_, known := g.routes[path]
 	if ev.IsWithdraw {
@@ -177,8 +182,9 @@ func (s *builtinDeliveryState) update(ev bgp.RouteEvent, retract bool, key strin
 		delete(g.arrived, path)
 	} else {
 		g.routes[path] = ev
-		if !known {
-			s.arrive(g, path)
+		if _, ok := g.arrived[path]; !ok {
+			s.walked++
+			g.arrived[path] = math.MinInt64 + s.walked
 		}
 	}
 	plan, whole := s.plan(g, isClaimed)

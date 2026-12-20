@@ -172,3 +172,19 @@ func TestWithdrawOfAClaimedPathDeliversItsSiblingsInArrivalOrder(t *testing.T) {
 		t.Fatalf("delivered next hops %v, want %v", hops, want)
 	}
 }
+
+// A built-in consumer can see a live advertisement before the walk of the RIB
+// that brings it the older paths. The walk does not make one of those newer
+// than the live one, so a refresh repeats the live path.
+func TestWalkOfTheRIBDoesNotOvertakeALiveAdvertisement(t *testing.T) {
+	const older, live = "2001:db8::9", "2001:db8::5"
+	state := newBuiltinDeliveryState(forwardingKey)
+	unclaimed := func(bgp.RouteEvent) bool { return false }
+	state.handle(unicastEvent(live), false, unclaimed)
+	state.replay(unicastEvent(older), false, unclaimed)
+	state.replay(unicastEvent(live), false, unclaimed)
+	sent := state.refresh(forwardingKey(unicastEvent(live)), unclaimed)
+	if len(sent) != 1 || sent[0].IsWithdraw || sent[0].Unicast.NextHop != live {
+		t.Fatalf("the refresh sent %+v, want only the live advertisement from %s", sent, live)
+	}
+}
