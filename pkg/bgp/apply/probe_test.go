@@ -233,6 +233,48 @@ func TestProberWiring_ReprobeSkipsGroupWhoseWriteFailed(t *testing.T) {
 	}
 }
 
+// A group written with the members it should hold, whose trigger write then
+// failed, is probed over that layout. A policy transport change re-registers
+// its targets instead of leaving it fail-open until the trigger is written.
+func TestProberWiring_ReprobeKeepsGroupWhoseTriggerWriteFailed(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	fp := newFakeProber()
+	a.SetProber(fp)
+
+	endpoint := netip.MustParseAddr("fd00::2")
+	a.Apply(coloredVPNEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::2", 100))
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:2", "fd00:1:1:b::", "fd00::3", false))
+	groupID := fh.v4created["10.0.0.0/24"].GroupId
+
+	fh.putEcmpErr = errors.New("ecmp_path_map busy")
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:3", "fd00:1:1:c::", "fd00::4", false))
+	fh.putEcmpErr = nil
+	fh.createErr = errors.New("headend map busy")
+	// Back to the two members: the group write succeeds, the trigger's fails.
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:3", "fd00:1:1:c::", "fd00::4", true))
+	if got := fp.registered[groupID]; len(got) != 2 {
+		t.Fatalf("registration after the group write = %+v, want both members", got)
+	}
+
+	transport := []netip.Addr{netip.MustParseAddr("fd00:ee::1"), netip.MustParseAddr("fd00:ee::2")}
+	a.Apply(bgp.RouteEvent{SRPolicy: &bgp.SRPolicy{
+		Color: 100, Endpoint: endpoint,
+		Candidates: []bgp.CandidatePath{{
+			Origin: bgp.OriginBGP, Distinguisher: 1,
+			Preference: bgp.SRPolicyDefaultPreference, SegmentList: transport,
+		}},
+	}})
+	got, ok := fp.registered[groupID]
+	if !ok {
+		t.Fatal("policy change unregistered a group written with the members it should hold")
+	}
+	steered := slices.IndexFunc(got, func(tg prober.Target) bool { return len(tg.Segments) > 0 })
+	if len(got) != 2 || steered < 0 || !slices.Equal(got[steered].Segments, transport[:1]) {
+		t.Errorf("registration after the policy change = %+v, want both members, one over %v", got, transport[:1])
+	}
+}
+
 func TestProberWiring_UnparseableNextHopIsUnprobeable(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())

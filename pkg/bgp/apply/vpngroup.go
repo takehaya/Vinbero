@@ -101,6 +101,12 @@ type vpnDest struct {
 	// until one completes, so a group that holds members the trigger write
 	// did not follow is never taken for unchanged.
 	installed []string
+	// groupLayout is the groupFingerprint the group was last written with:
+	// set when a group write succeeds, whether or not the trigger write after
+	// it does, and nil from the moment a group write starts or a retirement
+	// begins. reprobeVPNGroupLocked rebuilds the probe targets only while the
+	// desired members still match it.
+	groupLayout []string
 	// src is the encapsulation source the group's members carry, set when
 	// the group is written (hasSrc) and kept while the group may still be
 	// in the data plane, including after a failed trigger write or a failed
@@ -713,7 +719,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// Only a reconcile whose group and trigger writes both succeed records a
 	// fingerprint again, so a later reconcile back to the old member set
 	// rewrites the group instead of taking it for unchanged.
-	d.installed = nil
+	d.installed, d.groupLayout = nil, nil
 	if d.groupWritten {
 		for _, m := range ms {
 			m.stamped, m.grouped = true, true // a failed replace may leave it written
@@ -743,6 +749,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	}
 	a.prober.Register(d.groupID, a.probeTargets(paths, dsts))
 	d.probed = true
+	d.groupLayout = fingerprint
 	d.groupWritten = true
 	d.groupDeleteAsked = false
 	d.groupWrites++
@@ -862,7 +869,7 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// A failed retirement can remove the trigger or part of the group. An
 	// unchanged re-advertisement must rebuild both instead of taking the
 	// installed-fingerprint shortcut over that partially removed state.
-	d.installed = nil
+	d.installed, d.groupLayout = nil, nil
 	if err := a.deleteTrigger(dk.vrf, dk.family, dk.prefix); err != nil {
 		a.logger.Error("withdraw VPN trigger",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
