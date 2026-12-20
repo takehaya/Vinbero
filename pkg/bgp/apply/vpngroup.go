@@ -75,9 +75,12 @@ type vpnPath struct {
 type vpnDest struct {
 	groupID uint32
 	paths   map[vpnPathKey]*vpnPath
-	// installed is the member SID list last written, used to skip
-	// reconciles that would rewrite an unchanged group.
-	installed []string // groupFingerprint of the last write
+	// installed is the groupFingerprint of the last reconcile that wrote
+	// both the group and the trigger, used to skip reconciles that would
+	// rewrite an unchanged group. It is nil from the moment a write starts
+	// until one completes, so a group that holds members the trigger write
+	// did not follow is never taken for unchanged.
+	installed []string
 	// src is the encapsulation source the group's members carry, set when
 	// the group is written (hasSrc) and kept while the group may still be
 	// in the data plane, including after a failed trigger write or a failed
@@ -399,6 +402,12 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		paths = append(paths, bpf.EcmpPath{Entry: entry, Weight: 1})
 	}
 	owner := a.vpnGroups.groupOwner()
+	// From here the data plane no longer matches the last full write: the
+	// group may hold the new members while the trigger write below fails.
+	// Only a reconcile whose group and trigger writes both succeed records a
+	// fingerprint again, so a later reconcile back to the old member set
+	// rewrites the group instead of taking it for unchanged.
+	d.installed = nil
 	if err := a.vpnGroups.ecmp.PutEcmpGroup(d.groupID, paths, owner); err != nil {
 		a.logger.Error("install ECMP group",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID), zap.Error(err))

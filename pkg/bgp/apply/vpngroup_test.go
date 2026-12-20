@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -259,5 +260,35 @@ func TestVPNGroup_DedupeIsDeterministic(t *testing.T) {
 		if got := pick(); got != first {
 			t.Fatalf("dedupe survivor is not deterministic: %q then %q", first, got)
 		}
+	}
+}
+
+// A group written with a new member set whose trigger write then failed
+// holds members nothing recorded. When the member set goes back to what the
+// last full write held before a retry succeeds, the reconcile must still
+// rewrite the group: otherwise the withdrawn PE stays a member.
+func TestVPNGroup_FailedTriggerWriteThenRevertRewritesGroup(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	groupID := fh.v4created["10.0.0.0/24"].GroupId
+
+	fh.createErr = errors.New("trigger map busy")
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:2", "fd00:1:1:b::", "fd00::2", false))
+	if sids := groupSIDs(t, fh, groupID); len(sids) != 2 {
+		t.Fatalf("group after the failed trigger write = %v, want both PEs written", sids)
+	}
+	fh.createErr = nil
+
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:2", "fd00:1:1:b::", "fd00::2", true))
+	if sids := groupSIDs(t, fh, groupID); len(sids) != 1 || sids[0] != "fd00:1:1:a::" {
+		t.Fatalf("group after the withdraw = %v, want only fd00:1:1:a::", sids)
+	}
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if sids := groupSIDs(t, fh, groupID); len(sids) != 1 || sids[0] != "fd00:1:1:a::" {
+		t.Fatalf("group after the tracked pass = %v, want only fd00:1:1:a::", sids)
 	}
 }
