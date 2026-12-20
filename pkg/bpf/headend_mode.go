@@ -3,6 +3,7 @@ package bpf
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 
 	"github.com/cilium/ebpf"
@@ -93,4 +94,12 @@ func MaxHeadendSegments(mode uint32) int {
 		return MaxSegments - 1
 	}
 	return MaxSegments
+}
+
+// IsSRv6NodeAddr reports whether a can be a segment or the source of an
+// outer header: a unicast IPv6 address. ::ffff:a.b.c.d, ::, a multicast
+// address and one with a zone (which the 16 stored bytes lose) parse as
+// IPv6 but name no SRv6 node.
+func IsSRv6NodeAddr(a netip.Addr) bool {
+	return a.Is6() && !a.Is4In6() && a.Zone() == "" && !a.IsUnspecified() && !a.IsMulticast()
 }

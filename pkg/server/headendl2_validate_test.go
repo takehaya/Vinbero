@@ -52,8 +52,12 @@ func TestHeadendL2CreateChecks(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := len(resp.Msg.Created) == 1 && created == 1; got != tc.ok {
-				t.Errorf("created=%v (book writes %d, errors %v), want %v", got, created, resp.Msg.Errors, tc.ok)
+			want, wantErrs := 0, 1
+			if tc.ok {
+				want, wantErrs = 1, 0
+			}
+			if created != want || len(resp.Msg.Created) != want || len(resp.Msg.Errors) != wantErrs {
+				t.Errorf("book writes %d, created %v, errors %v; want ok=%v", created, resp.Msg.Created, resp.Msg.Errors, tc.ok)
 			}
 		})
 	}

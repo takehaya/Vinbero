@@ -20,21 +20,17 @@ const maxVLANID = 4095
 const maxBdID = math.MaxUint16
 
 // parseSRv6Addr parses an address an SRv6 header carries: an IPv6
-// address. Empty is the zero address, which the callers' fields take to
-// mean "not set". An IPv4 address, IPv4-mapped or not, or one with a zone
-// is refused: it would be written as ::ffff:a.b.c.d, an address no SRv6
-// node owns.
+// address that names a node (bpf.IsSRv6NodeAddr). Empty and "::" are the
+// zero address, which the callers' fields take to mean "not set". An IPv4
+// address is refused: it would be written as ::ffff:a.b.c.d.
 func parseSRv6Addr(field, s string) ([bpf.IPv6AddrLen]uint8, error) {
 	var out [bpf.IPv6AddrLen]uint8
 	if s == "" {
 		return out, nil
 	}
 	a, err := netip.ParseAddr(s)
-	if err != nil {
-		return out, fmt.Errorf("%s %q is not an IPv6 address", field, s)
-	}
-	if !a.Is6() || a.Is4In6() || a.Zone() != "" {
-		return out, fmt.Errorf("%s %q is not an IPv6 address", field, s)
+	if err != nil || (!bpf.IsSRv6NodeAddr(a) && a != netip.IPv6Unspecified()) {
+		return out, fmt.Errorf("%s %q is not an IPv6 unicast address", field, s)
 	}
 	return a.As16(), nil
 }

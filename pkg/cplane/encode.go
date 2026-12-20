@@ -226,8 +226,7 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 		if err != nil {
 			return "", nil, fmt.Errorf("segment %d of %q: %w", i, in.GetTriggerPrefix(), err)
 		}
-		// ::ffff:a.b.c.d and :: parse as IPv6 but name no SRv6 node.
-		if !addr.Is6() || addr.Is4In6() || addr.IsUnspecified() {
+		if !bpf.IsSRv6NodeAddr(addr) {
 			return "", nil, fmt.Errorf("segment %d of %q (%s) is not an IPv6 node address", i, in.GetTriggerPrefix(), s)
 		}
 		entry.Segments[i] = addr.As16()
@@ -252,7 +251,7 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 		return "", nil, fmt.Errorf("headend entry for %q has no source address and the daemon has no encap source to lend it",
 			in.GetTriggerPrefix())
 	}
-	if !src.Is6() || src.Is4In6() || src.IsUnspecified() {
+	if !bpf.IsSRv6NodeAddr(src) {
 		return "", nil, fmt.Errorf("source address of %q is not an IPv6 node address", in.GetTriggerPrefix())
 	}
 	entry.SrcAddr = src.As16()

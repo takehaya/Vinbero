@@ -89,7 +89,11 @@ func TestHeadendEntryAddressesMustBeUsable(t *testing.T) {
 		{"H.Insert with 10 segments", hInsert, ten, "fd00::99", false},
 		{"unspecified segment", 0, []string{"::"}, "fd00::99", false},
 		{"IPv4-mapped segment", 0, []string{"::ffff:192.0.2.1"}, "fd00::99", false},
+		{"unspecified segment with a zone", 0, []string{"::%eth0"}, "fd00::99", false},
+		{"multicast segment", 0, []string{"ff02::1"}, "fd00::99", false},
 		{"unspecified source", 0, ten[:1], "::", false},
+		{"unspecified source with a zone", 0, ten[:1], "::%eth0", false},
+		{"multicast source", 0, ten[:1], "ff02::1", false},
 		{"IPv4-mapped source", 0, ten[:1], "::ffff:192.0.2.1", false},
 	} {
 		_, _, err := DecodeHeadendEntry(&v1.PluginHeadendEntry{
