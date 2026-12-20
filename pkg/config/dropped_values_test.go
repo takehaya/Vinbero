@@ -7,11 +7,13 @@ import (
 )
 
 // loadCase is a document and the substrings of the error Load gives for it;
-// none means it loads.
+// none means it loads. wantCount, when set, is the number of problems the
+// error names.
 type loadCase struct {
-	name    string
-	doc     string
-	wantErr []string
+	name      string
+	doc       string
+	wantErr   []string
+	wantCount int
 }
 
 func checkLoad(t *testing.T, cases []loadCase) {
@@ -32,6 +34,9 @@ func checkLoad(t *testing.T, cases []loadCase) {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("Load = %v, want an error containing %q", err, want)
 				}
+			}
+			if got := strings.Count(err.Error(), "\n  "); tc.wantCount > 0 && got != tc.wantCount {
+				t.Errorf("Load = %v, want %d problems, not %d", err, tc.wantCount, got)
 			}
 		})
 	}
@@ -103,7 +108,7 @@ func TestLoadRefusesFractionsForIntegers(t *testing.T) {
 		{name: "float just beyond int64", doc: "settings:\n  cplane_plugins:\n    limits: {call_timeout_ms: 9223372036854775808.0}\n",
 			wantErr: []string{"line 3: settings.cplane_plugins.limits.call_timeout_ms: 9223372036854775808.0 is not an integer it can hold"}},
 		{name: "one fraction for a string and two integers", doc: "x-n: &n 9.5\ninternal: {devices: [*n]}\nsettings: {fdb_aging_seconds: *n}\nbgp: {peers: [{hold_time_sec: *n}]}\n",
-			wantErr: []string{"line 1: settings.fdb_aging_seconds: 9.5 is not an integer it can hold"}},
+			wantErr: []string{"line 1: settings.fdb_aging_seconds: 9.5 is not an integer it can hold"}, wantCount: 1},
 		{name: "integer a float rounds", doc: "settings:\n  cplane_plugins:\n    limits: {call_timeout_ms: 9007199254740993.0}\n",
 			wantErr: []string{"call_timeout_ms: 9007199254740993.0 is not an integer it can hold"}},
 		{name: "whole float with underscores", doc: "settings:\n  cplane_plugins:\n    limits: {call_timeout_ms: 1_000.0}\n"},
