@@ -295,9 +295,41 @@ func TestHelperWrittenArgs_AreTheOutputs(t *testing.T) {
 	}
 }
 
+// bloomPeek looks up the value of tailcall_ctx_map and passes a pointer into it
+// to bpf_map_peek_elem on the map "seen" or, with inner, on the map that a
+// lookup in "seen" returns.
+func bloomPeek(inner bool) *ebpf.ProgramSpec {
+	ins := asm.Instructions{
+		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -4),
+		asm.FnMapLookupElem.Call(),
+		asm.JEq.Imm(asm.R0, 0, "done"),
+		asm.Mov.Reg(asm.R6, asm.R0),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("seen"),
+	}
+	if inner {
+		ins = append(ins,
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -4),
+			asm.FnMapLookupElem.Call(),
+			asm.JEq.Imm(asm.R0, 0, "done"),
+			asm.Mov.Reg(asm.R1, asm.R0),
+		)
+	}
+	ins = append(ins,
+		asm.Mov.Reg(asm.R2, asm.R6),
+		asm.Add.Imm(asm.R2, 4),
+		asm.FnMapPeekElem.Call(),
+		asm.Mov.Imm(asm.R0, 0).WithSymbol("done"),
+	)
+	return roSpec("bloom_peek", ins)
+}
+
 // bpf_map_peek_elem on a Bloom filter asks whether the filter has the value, so
-// the value may be one in a read-only map. So does one on the Bloom filter a map
-// of them gives, which goes by the outer map's name.
+// the value may be one in a read-only map. So does one on the Bloom filter that
+// a lookup in a map of them returns, which goes by the outer map's name.
 func TestValidatePluginCollection_BloomFilterQuery(t *testing.T) {
 	bloom, queue := &ebpf.MapSpec{Type: ebpf.BloomFilter}, &ebpf.MapSpec{Type: ebpf.Queue}
 	for _, tc := range []struct {
@@ -311,11 +343,7 @@ func TestValidatePluginCollection_BloomFilterQuery(t *testing.T) {
 		{ebpf.HashOfMaps, bloom, true},
 		{ebpf.ArrayOfMaps, queue, false},
 	} {
-		prog := helperArgSpec("tailcall_ctx_map", asm.FnMapPeekElem.Call(), asm.R2)
-		call := slices.IndexFunc(prog.Instructions, func(in asm.Instruction) bool {
-			return in.IsBuiltinCall() && in.Constant == int64(asm.FnMapPeekElem)
-		})
-		prog.Instructions = slices.Insert(prog.Instructions, call, asm.LoadMapPtr(asm.R1, 0).WithReference("seen"))
+		prog := bloomPeek(tc.inner != nil)
 		spec := &ebpf.CollectionSpec{
 			Maps: map[string]*ebpf.MapSpec{
 				"tailcall_ctx_map": {Name: "tailcall_ctx_map"},

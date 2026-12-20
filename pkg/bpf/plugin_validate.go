@@ -256,7 +256,9 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 // running under ro_enforce=warn may choose to log instead of reject, unless
 // the error is an ErrPluginIntegrityMapWrite as well; the
 // returned ProgramSpec is non-nil in that case so the caller can proceed
-// with the same target the strict path would have produced.
+// with the same target the strict path would have produced. Step 5 can also
+// fail with an error that wraps neither, for a program whose jumps it cannot
+// follow within its pass limit; that error is fatal too.
 //
 // roMaps == nil skips step 5 entirely (used by tests / callers that have
 // no shared-map context). Production callers pass SharedReadOnlyMapNamesSet().
