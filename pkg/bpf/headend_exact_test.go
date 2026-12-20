@@ -305,6 +305,9 @@ func headendV4TestOps(t *testing.T, n int) *MapOperations {
 // from the first one, so a Delete of many prefixes another producer owns,
 // each of which takes an exact read, grew with the square of the map.
 func TestHeadendExactReadDoesNotWalkTheMap(t *testing.T) {
+	if !lpmNextKeyExact() {
+		t.Skip("NextKey of this kernel is not exact: the exact read walks the keys")
+	}
 	const n = 4000
 	m := headendV4TestOps(t, n)
 	var entry HeadendEntry
@@ -334,9 +337,57 @@ func TestHeadendExactReadDoesNotWalkTheMap(t *testing.T) {
 	}
 }
 
+// On a kernel whose NextKey is not exact, an exact read walks the keys.
+// A listing then reads its entries in one walk under headendLifecycle; it
+// used to take an exact read per entry, a walk per entry.
+func TestHeadendListingWithoutExactNextKey(t *testing.T) {
+	const n = 4000
+	m := headendV4TestOps(t, n)
+	exact := lpmNextKeyExact
+	lpmNextKeyExact = func() bool { return false }
+	t.Cleanup(func() { lpmNextKeyExact = exact })
+
+	start := time.Now()
+	var (
+		key   HeadendV4Key
+		entry HeadendEntry
+		count int
+	)
+	iter := m.objs.HeadendV4Map.Iterate()
+	for iter.Next(&key, &entry) {
+		count++
+	}
+	if err := iter.Err(); err != nil {
+		t.Fatal(err)
+	}
+	walk := time.Since(start)
+
+	start = time.Now()
+	all, err := m.ListHeadendV4IDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(start)
+	t.Logf("listing %v, one walk of %d keys %v", took, count, walk)
+	if len(all) != n {
+		t.Fatalf("listed %d entries, want %d", len(all), n)
+	}
+	for id, e := range all {
+		if e.Mode != 2 || e.NumSegments != 1 {
+			t.Fatalf("%v: entry %+v", id, e)
+		}
+	}
+	if took > 20*walk {
+		t.Errorf("listing %d entries took %v, one walk %v", n, took, walk)
+	}
+}
+
 // A listing walks the map without headendLifecycle and takes it per entry,
 // so a writer of another producer waits for one entry, not for the walk.
 func TestHeadendListingLetsWritersIn(t *testing.T) {
+	if !lpmNextKeyExact() {
+		t.Skip("NextKey of this kernel is not exact: the listing holds the lock for its walk")
+	}
 	const n = 4000
 	m := headendV4TestOps(t, n)
 	// listing is odd while a listing runs and counts the listings. The

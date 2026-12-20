@@ -461,8 +461,16 @@ func (m *MapOperations) PruneUnlistedHeadendV6(owner OwnerTag) (int, error) {
 // listing does not hold up the writers of other producers for its walk.
 // Each entry is then read under lifecycle with lookupHeadendExact, so a
 // key withdrawn meanwhile is left out rather than listed with the entry
-// of a broader prefix that covers it.
+// of a broader prefix that covers it. On a kernel whose NextKey is not
+// exact (lpmNextKeyExact) an exact read walks the keys, so the listing
+// instead holds lifecycle for one walk (listHeadendLocked) rather than
+// walking once per entry.
 func listHeadend[K comparable, PK headendKey[K]](lifecycle *sync.Mutex, main *ebpf.Map, family string) (map[HeadendID]*HeadendEntry, error) {
+	if !lpmNextKeyExact() {
+		lifecycle.Lock()
+		defer lifecycle.Unlock()
+		return listHeadendLocked[K, PK](main, family)
+	}
 	var (
 		keys    []K
 		key     K
@@ -492,6 +500,29 @@ func listHeadend[K comparable, PK headendKey[K]](lifecycle *sync.Mutex, main *eb
 		}
 		prefix, _ := PK(key).prefix()
 		result[HeadendID{VRF: PK(key).vrf(), Prefix: prefix}] = entry
+	}
+	return result, nil
+}
+
+// listHeadendLocked reads one headend map, every VRF, in one walk. The
+// caller holds lifecycle, so no key is deleted during the walk and the
+// entry read for each key the walk returns is that key's own. A malformed
+// key is skipped.
+func listHeadendLocked[K comparable, PK headendKey[K]](main *ebpf.Map, family string) (map[HeadendID]*HeadendEntry, error) {
+	result := make(map[HeadendID]*HeadendEntry)
+	var (
+		key   K
+		entry HeadendEntry
+	)
+	iter := main.Iterate()
+	for iter.Next(&key, &entry) {
+		if prefix, ok := PK(&key).prefix(); ok {
+			e := entry
+			result[HeadendID{VRF: PK(&key).vrf(), Prefix: prefix}] = &e
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate headend %s map: %w", family, err)
 	}
 	return result, nil
 }
