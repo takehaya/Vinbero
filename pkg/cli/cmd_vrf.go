@@ -242,7 +242,7 @@ func vrfCommand() *cli.Command {
 				Name:  "policy",
 				Usage: "Set the global ingress policy (default-deny); without --default-deny, default-deny stays as it is",
 				Flags: []cli.Flag{
-					&cli.BoolFlag{Name: "default-deny", Usage: "Drop unmapped ACs instead of falling into the global VRF (vrf 0); --default-deny=false turns it off"},
+					&cli.BoolFlag{Name: "default-deny", DefaultText: "the current setting", Usage: "Drop unmapped ACs instead of falling into the global VRF (vrf 0); --default-deny=false turns it off"},
 					&cli.StringFlag{Name: "deny-action", Value: "drop", Usage: "Action for unmapped ACs under default-deny: drop | pass"},
 				},
 				Action: func(c *cli.Context) error {

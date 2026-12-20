@@ -1189,10 +1189,13 @@ func (s *VrfServer) VrfShow(
 		}
 		out = append(out, pv)
 	}
-	return connect.NewResponse(&v1.VrfShowResponse{
-		Vrfs:   out,
-		Policy: policyToProto(s.mgr.Policy()),
-	}), nil
+	// Under s.mu, VrfSetPolicy is not halfway: a policy it has set but not
+	// saved yet may be rolled back, and a caller that writes back what it read
+	// here (vrf policy without --default-deny) would make it permanent.
+	s.mu.Lock()
+	policy := policyToProto(s.mgr.Policy())
+	s.mu.Unlock()
+	return connect.NewResponse(&v1.VrfShowResponse{Vrfs: out, Policy: policy}), nil
 }
 
 // membersWithoutAC lists, by VRF, the member ports no AC covers: those of a

@@ -11,16 +11,17 @@ import (
 )
 
 // VrfSetPolicy replaces the whole policy, so a command line without
-// --default-deny sends the setting the daemon has, whichever it is.
+// --default-deny sends the setting the daemon has, whichever it is. One
+// without --deny-action sends the documented default, not the stored action.
 func TestVrfPolicyKeepsDefaultDeny(t *testing.T) {
 	for _, current := range []bool{true, false} {
 		r := newVrfRPCs()
-		r.show.resp = &v1.VrfShowResponse{Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(current), DenyAction: "drop"}}
+		r.show.resp = &v1.VrfShowResponse{Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(current), DenyAction: "pass"}}
 		set := func(deny bool, action string) proto.Message {
 			return &v1.VrfSetPolicyRequest{Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(deny), DenyAction: action}}
 		}
 		checkRequests(t, r.all(), []requestCase{
-			{name: "deny-action alone", rpc: r.policy, args: []string{"vrf", "policy", "--deny-action", "pass"}, want: set(current, "pass")},
+			{name: "deny-action alone", rpc: r.policy, args: []string{"vrf", "policy", "--deny-action", "drop"}, want: set(current, "drop")},
 			{name: "turned on", rpc: r.policy, args: []string{"vrf", "policy", "--default-deny"}, want: set(true, "drop")},
 			{name: "turned off", rpc: r.policy, args: []string{"vrf", "policy", "--default-deny=false"}, want: set(false, "drop")},
 		})
