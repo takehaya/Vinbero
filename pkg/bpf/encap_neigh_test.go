@@ -692,6 +692,43 @@ func TestEncapNeighKeeperWaitsOnlyWhileItKnowsTheUsers(t *testing.T) {
 	}
 }
 
+// A BUM rebuild that ended unsure between two passes starts the wait before
+// a release again: a flood slot may have used the next hop meanwhile.
+func TestEncapNeighKeeperWaitsAgainAfterTheBUMSyncWasUnsure(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	clock := time.Unix(1000, 0)
+	k.now = func() time.Time { return clock }
+	k.releaseGrace = encapNeighReleaseGrace
+	var unknown uint64
+	k.bumUnknown = func() uint64 { return unknown }
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2)}
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	unknown++ // unsure, and sure again, between the keeper's passes
+	clock = clock.Add(encapNeighReleaseGrace)
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(nt.dels) != 0 {
+		t.Fatalf("released %v right after the BUM sync was unsure", nt.dels)
+	}
+	clock = clock.Add(encapNeighReleaseGrace)
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if !slices.Equal(nt.dels, []string{neighKey(2, net.ParseIP("fe80::1"))}) {
+		t.Errorf("released %v, want fe80::1 once unused for the grace since", nt.dels)
+	}
+}
+
 // The main table index picks the longest prefix and, among equal prefixes,
 // the lowest metric. A reject route and a nexthop-object route have no next
 // hop; the latter is warned about once, however many passes see it, and a

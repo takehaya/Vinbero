@@ -777,6 +777,12 @@ type EncapNeighKeeper struct {
 	// bumKnown says the BUM devmap sync knows every next hop its flood
 	// slots use; before that an entry may be one a slot has not claimed yet.
 	bumKnown func() bool
+	// bumUnknown counts the BUM sync's rebuilds that ended unsure, and
+	// bumUnknownSeen is its value when idleLocked last ran: a rebuild that
+	// ended unsure between two passes starts the wait before a release
+	// again.
+	bumUnknown     func() uint64
+	bumUnknownSeen uint64
 	// claim makes an entry a BUM flood slot claims the slots' (claimNeigh);
 	// tests replace it.
 	claim func(ifindex uint32, ip net.IP) error
@@ -1020,6 +1026,7 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 
 		unresolved: map[netip.Addr]bool{},
 		bumKnown:   mapOps.bumNeighsKnown,
+		bumUnknown: mapOps.bumNeighsUnknown,
 		claim: func(ifindex uint32, ip net.IP) error {
 			return claimNeigh(kernelNeighOps(bumNeighProtocol), ifindex, ip)
 		},
@@ -1491,12 +1498,19 @@ func (k *EncapNeighKeeper) releaseUnusedLocked(wanted map[string]NeighTarget, re
 
 // idleLocked records when each owned next hop not in wanted was first found
 // so, forgets the others, and returns those unused for releaseGrace. While a
-// user may not be known (usersKnownLocked) nothing counts as unused: the
-// wait starts once the keeper knows them all.
+// user may not be known (usersKnownLocked), and after a BUM rebuild that
+// ended unsure since the last call, nothing counts as unused: the wait
+// starts once the keeper knows them all.
 func (k *EncapNeighKeeper) idleLocked(wanted map[string]NeighTarget) []NeighTarget {
+	unknown := k.bumUnknown()
 	if !k.usersKnownLocked() {
 		clear(k.idleSince)
+		k.bumUnknownSeen = unknown
 		return nil
+	}
+	if unknown != k.bumUnknownSeen { // unsure for a while since the last pass
+		clear(k.idleSince)
+		k.bumUnknownSeen = unknown
 	}
 	now := k.now()
 	maps.DeleteFunc(k.idleSince, func(key string, _ time.Time) bool {
