@@ -71,6 +71,24 @@ static __always_inline int nosrh_decap_and_fib(struct xdp_md *ctx,
     return XDP_DROP;
 }
 
+// A Pattern A target reached without an SRH (DEFINE_ENDPOINT_LOCALSID):
+// RFC 8986 Sec.4.16.3 decapsulates an IPv4 or IPv6 payload for a USD SID
+// (when usd is 1, the behaviors whose SRH path honours USD), and every other
+// packet is the SID's upper-layer header, which the kernel processes or
+// refuses (Sec.4.1.1), as for classic End.X and uA without an SRH.
+static __always_inline int endpoint_nosrh_upper_layer(struct xdp_md *ctx,
+                                                      struct tailcall_ctx *tctx,
+                                                      struct sid_aux_entry *aux,
+                                                      __u16 l3_off, int usd)
+{
+    __u8 nh = tctx->inner_proto;
+    if (!usd || tctx->sid_entry.flavor != SRV6_LOCAL_FLAVOR_USD)
+        return XDP_PASS;
+    if (nh != IPPROTO_IPIP && nh != IPPROTO_IPV6)
+        return XDP_PASS;
+    return nosrh_decap_and_fib(ctx, aux, nh, l3_off);
+}
+
 // No-SRH USD decap towards an adjacency (End.X family): look the nexthop
 // up on the still-encapsulated packet (the MACs ride through the decap's
 // eth save/restore), strip the outer IPv6, and redirect out of the
@@ -138,16 +156,16 @@ static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
 
 // ========== Pattern A: localsid-only actions ==========
 
-DEFINE_ENDPOINT_LOCALSID(tailcall_endpoint_end, process_end)
-DEFINE_ENDPOINT_LOCALSID(tailcall_endpoint_end_m_gtp6_d_di, process_end_m_gtp6_d_di)
+DEFINE_ENDPOINT_LOCALSID(tailcall_endpoint_end, process_end, 1)
+DEFINE_ENDPOINT_LOCALSID(tailcall_endpoint_end_m_gtp6_d_di, process_end_m_gtp6_d_di, 0)
 // End.AN (service programming, SR-aware service): the packet processing
 // is exactly End — the co-located service understands the SRH itself.
 // The dedicated slot exists for per-SID accounting and as the anchor for
 // future service-liveness wiring; the aux carries catalog metadata the
 // data plane never reads.
-DEFINE_ENDPOINT_LOCALSID(tailcall_endpoint_end_an, process_end)
+DEFINE_ENDPOINT_LOCALSID(tailcall_endpoint_end_an, process_end, 1)
 
-DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_t, process_end_t)
+DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_t, process_end_t, 1)
 // End.X: handwritten dual body. The no-SRH dispatcher forwards tunnel
 // payloads to any slot, and the LOCALSID_AUX macro would parse the inner
 // header as an SRH; classic End.X with reduced encap and the USD flavor
@@ -180,9 +198,9 @@ int tailcall_endpoint_end_x(struct xdp_md *ctx)
     int action = CALL_WITH_CONST_L3(l3_off, process_end_x, ctx, ip6h, srh, &tctx->sid_entry, aux);
     TAILCALL_RETURN(ctx,action);
 }
-DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6, process_end_b6_insert)
-DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6_encaps, process_end_b6_encaps)
-DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_m_gtp6_d, process_end_m_gtp6_d)
+DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6, process_end_b6_insert, 0)
+DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6_encaps, process_end_b6_encaps, 0)
+DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_m_gtp6_d, process_end_m_gtp6_d, 0)
 
 // ========== Pattern B: localsid + aux + SRH/no-SRH dual-path ==========
 //
