@@ -108,18 +108,45 @@ type UplinkResolver func(q UplinkQuery) (BumUplink, error)
 // unresolved next hop to the kernel the way the main program's XDP_PASS
 // does, so without this a peer that only gets BUM would wait for other
 // traffic to resolve its uplink's next hop. Static entries (permanent,
-// noarp) and managed ones are left as they are; an entry made managed here
-// is marked the BUM flood slots' (bumNeighProtocol), and no vinberod deletes
-// it. ReleaseNeighResolved forgets the claim.
+// noarp) and entries someone else made managed are left as they are; an
+// entry made managed here, or one the encapsulation next-hop keeper made
+// (neighProtocol), is marked the BUM flood slots' (bumNeighProtocol), and no
+// vinberod deletes it. ReleaseNeighResolved forgets the claim.
 func KeepNeighResolved(ifindex uint32, ip net.IP) error {
 	// The encapsulation next-hop keeper never gives back a BUM next hop.
 	bumNeighMu.Lock()
 	defer bumNeighMu.Unlock()
 	bumNeighClaims.Store(neighKey(ifindex, ip), struct{}{})
-	if _, err := makeNeighManaged(kernelNeighOps(bumNeighProtocol), ifindex, ip); err != nil {
+	if err := claimNeigh(kernelNeighOps(bumNeighProtocol), ifindex, ip); err != nil {
 		return fmt.Errorf("make neighbour %s on %d managed: %w", ip, ifindex, err)
 	}
 	return nil
+}
+
+// claimNeigh makes the entry of ip on ifindex managed with ops' protocol
+// (makeNeighManaged), and gives an entry the keeper made (neighProtocol),
+// before or while that ran, that protocol too: once a flood slot uses it,
+// the keeper must not delete it after the slot gives it up, as the claim is
+// gone by then. The kernel keeps the state of a managed entry it marks, so a
+// resolved one stays resolved.
+func claimNeigh(ops neighOps, ifindex uint32, ip net.IP) error {
+	for range 3 {
+		if _, err := makeNeighManaged(ops, ifindex, ip); err != nil {
+			return err
+		}
+		n, exists, err := ops.get(ifindex, ip)
+		if err != nil {
+			return fmt.Errorf("read the neighbour %s on %d: %w", ip, ifindex, err)
+		}
+		if !exists || !n.ours() {
+			return nil // ops' own, someone else's, or gone: made at the next rebuild
+		}
+		if err := ops.setManaged(ifindex, ip, neighTake); !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+		// Gone since the read: made again.
+	}
+	return fmt.Errorf("the neighbour %s on %d keeps changing", ip, ifindex)
 }
 
 // BumDevmapSync keeps the xdp-mode devmaps (bum_flood_map, bum_local_map) in
