@@ -1,6 +1,7 @@
 package config
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -169,5 +170,26 @@ func TestLoadReadsSignedPrefixedFloats(t *testing.T) {
 	_, err := Load("bgp:\n  peers:\n    - hold_time_sec: !!float 0o-10\n")
 	if want := "line 3: bgp.peers[0].hold_time_sec: 0o-10 is not an integer it can hold"; err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("Load = %v, want an error containing %q", err, want)
+	}
+}
+
+// TestLoadRefusesAnUnderflowCheaply checks that a fraction whose exponent is
+// too small for float64 is refused without building the exact number, which
+// for 1e-1000000 takes megabytes and tens of milliseconds per value.
+func TestLoadRefusesAnUnderflowCheaply(t *testing.T) {
+	allocated := func(doc string) uint64 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := Load(doc)
+		runtime.ReadMemStats(&after)
+		if want := "is not an integer it can hold"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Load(%q) = %v, want an error containing %q", doc, err, want)
+		}
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	small := allocated("bgp:\n  peers:\n    - hold_time_sec: 0.5\n")
+	tiny := allocated("bgp:\n  peers:\n    - hold_time_sec: 1e-1000000\n")
+	if tiny > small+64<<10 {
+		t.Errorf("Load of 1e-1000000 allocated %d bytes, of 0.5 %d", tiny, small)
 	}
 }

@@ -135,7 +135,7 @@ func losesValue(n *yaml.Node, t reflect.Type) bool {
 	if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!float" || n.Decode(&f) != nil {
 		return false
 	}
-	if math.IsInf(f, 0) || math.IsNaN(f) {
+	if math.IsInf(f, 0) || math.IsNaN(f) || underflows(n.Value, f) {
 		return true
 	}
 	written, ok := writtenNumber(n.Value)
@@ -143,6 +143,18 @@ func losesValue(n *yaml.Node, t reflect.Type) bool {
 		return true
 	}
 	return !fits(written.Num(), t)
+}
+
+// underflows reports whether s, the text of a float, is a number other than
+// zero that float64 reads as f == 0, such as 1e-1000000. Such a number is
+// refused without reading it exactly, which for a large exponent takes
+// time and memory in proportion to the exponent, not to the text.
+func underflows(s string, f float64) bool {
+	if f != 0 {
+		return false
+	}
+	mantissa, _, _ := strings.Cut(strings.ToLower(s), "e")
+	return strings.ContainsAny(mantissa, "123456789")
 }
 
 // fits reports whether v is within the range of integer type t.
