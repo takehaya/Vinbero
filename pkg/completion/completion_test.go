@@ -373,26 +373,26 @@ func TestCompletionArguments(t *testing.T) {
 		requested bool
 		args      []string
 		want      []string
-		ok        bool
+		err       error
 	}{
-		{"no request", false, []string{"p", "sid", "--", "x"}, []string{"p", "sid", "--", "x"}, true},
-		{"flag last", false, []string{"p", "sid", flag}, []string{"p", "sid", flag}, true},
+		{"no request", false, []string{"p", "sid", "--", "x"}, []string{"p", "sid", "--", "x"}, nil},
+		{"flag last", false, []string{"p", "sid", flag}, []string{"p", "sid", flag}, nil},
 		// The value of --prog, not a request: the command runs as typed.
 		{"flag as a value", false, []string{"p", "validate", "--prog", flag, "--program", "x"},
-			[]string{"p", "validate", "--prog", flag, "--program", "x"}, true},
-		{"earlier script after a double dash", false, []string{"p", "sid", "--", flag}, nil, false},
-		{"request", true, []string{"p", "sid", flag}, []string{"p", "sid", flag}, true},
-		{"request with arguments after the flag", true, []string{"p", "sid", flag, "--vrf=a"}, []string{"p", "sid", flag}, true},
-		{"request with a double dash after the flag", true, []string{"p", "sid", flag, "--"}, []string{"p", "sid", flag}, true},
+			[]string{"p", "validate", "--prog", flag, "--program", "x"}, nil},
+		{"earlier script after a double dash", false, []string{"p", "sid", "--", flag}, nil, errEarlierScript},
+		{"request", true, []string{"p", "sid", flag}, []string{"p", "sid", flag}, nil},
+		{"request with arguments after the flag", true, []string{"p", "sid", flag, "--vrf=a"}, []string{"p", "sid", flag}, nil},
+		{"request with a double dash after the flag", true, []string{"p", "sid", flag, "--"}, []string{"p", "sid", flag}, nil},
 		{"request with the flag typed as a value", true, []string{"p", "validate", "--prog", flag, "--p", flag},
-			[]string{"p", "validate", "--prog", flag, "--p", flag}, true},
-		{"request with a double dash before the flag", true, []string{"p", "sid", "--", flag}, nil, false},
-		{"request without the flag", true, []string{"p", "sid", "list"}, nil, false},
+			[]string{"p", "validate", "--prog", flag, "--p", flag}, nil},
+		{"request with a double dash before the flag", true, []string{"p", "sid", "--", flag}, nil, nil},
+		{"request without the flag", true, []string{"p", "sid", "list"}, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := completionArguments(tc.args, tc.requested)
-			if ok != tc.ok || !slices.Equal(got, tc.want) {
-				t.Errorf("completionArguments(%q, %v) = %q, %v, want %q, %v", tc.args, tc.requested, got, ok, tc.want, tc.ok)
+			got, err := completionArguments(tc.args, tc.requested)
+			if err != tc.err || !slices.Equal(got, tc.want) {
+				t.Errorf("completionArguments(%q, %v) = %q, %v, want %q, %v", tc.args, tc.requested, got, err, tc.want, tc.err)
 			}
 		})
 	}

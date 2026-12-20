@@ -25,11 +25,17 @@ func TestCompletionRequestRunsNoCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, env := range []string{"", "VINBERO_COMPLETION_REQUEST=1"} {
+	for _, tc := range []struct {
+		env    string
+		failed bool // a script of an earlier version marks no request
+	}{
+		{"VINBERO_COMPLETION_REQUEST=1", false},
+		{"VINBERO_COMPLETION_REQUEST=", true},
+	} {
 		cmd := exec.Command(self, "completion", "bash", "--", "--generate-bash-completion")
-		cmd.Env = append(os.Environ(), runMainEnv+"=1", env)
-		if out, err := cmd.Output(); err != nil || len(out) != 0 {
-			t.Errorf("with %q: got error %v and output %q, want neither", env, err, out)
+		cmd.Env = append(os.Environ(), runMainEnv+"=1", tc.env)
+		if out, err := cmd.Output(); (err != nil) != tc.failed || len(out) != 0 {
+			t.Errorf("with %s: got error %v and output %q, want failure %v and no output", tc.env, err, out, tc.failed)
 		}
 	}
 }
