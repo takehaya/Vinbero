@@ -470,6 +470,7 @@ func newFakeKeeper(t *testing.T, main *[]netlink.Route, walk *[]netip.Addr, nt *
 		},
 	}
 	k.neigh = nt.ops()
+	k.rulesNotPlain = func() (string, error) { return "", nil }
 	return k, &ruleGets
 }
 

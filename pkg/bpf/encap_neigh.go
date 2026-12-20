@@ -14,6 +14,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/fibmode"
 	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
@@ -758,6 +759,15 @@ type EncapNeighKeeper struct {
 	// owned are the next hops whose managed entry this keeper made or took
 	// over (adoptEarlierLocked, adoptReleasedLocked).
 	owned map[string]NeighTarget
+	// adopted are the owned next hops the keeper took over rather than made
+	// for a destination of its own: a BUM flood slot, or an earlier vinberod,
+	// made them. Those were found by lookups the keeper does not make (from
+	// an AC, with a source), so one is given back only while the ip rules
+	// make its own lookups find the same (rulesNotPlain).
+	adopted map[string]struct{}
+	// rulesNotPlain says why the IPv6 ip rules are not all of the shape the
+	// kernel adds itself ("" when they are; fibmode.RulesNotPlain).
+	rulesNotPlain func() (string, error)
 	// unadopted are the families whose entries of an earlier vinberod are
 	// still to be taken over.
 	unadopted []int
@@ -988,6 +998,7 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 		dests:   map[netip.Addr][]NeighTarget{},
 		missed:  map[netip.Addr]int{},
 		owned:   map[string]NeighTarget{},
+		adopted: map[string]struct{}{},
 		warned:  map[string]string{},
 
 		unresolved: map[netip.Addr]bool{},
@@ -999,6 +1010,7 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 	k.linkSt = netlinksub.New(k.logger, "encap next hops: links")
 	k.subRoutes = func() (*routeSub, error) { return subscribeRouteEvents(k.routeSt) }
 	k.ruleTables = ipv6RuleTables
+	k.rulesNotPlain = func() (string, error) { return fibmode.RulesNotPlain(unix.AF_INET6) }
 	k.subNeighs = k.subscribeNeighs
 	k.subLinks = k.subscribeLinks
 	k.linkList = netlink.LinkList
@@ -1295,7 +1307,7 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 		key := t.key()
 		n, exists := dump[t.IP.String()]
 		if exists && k.adoptable(key, n) {
-			k.owned[key] = t // an earlier vinberod's
+			k.adoptLocked(key, t) // an earlier vinberod's
 		}
 		if exists && neighStatic(n.Neigh) {
 			continue
@@ -1329,6 +1341,7 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 				zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
 		}
 		k.owned[key] = t
+		delete(k.adopted, key) // made here for a destination of its own
 	}
 	return errs
 }
@@ -1401,6 +1414,7 @@ func (k *EncapNeighKeeper) releaseUnusedLocked(wanted map[string]NeighTarget) []
 		}
 	}
 	var errs []error
+	plain := k.rulesPlainOnce()
 	for key, t := range k.owned {
 		if !k.usersKnownLocked() {
 			break
@@ -1408,11 +1422,56 @@ func (k *EncapNeighKeeper) releaseUnusedLocked(wanted map[string]NeighTarget) []
 		if _, ok := wanted[key]; ok {
 			continue
 		}
+		if _, adopted := k.adopted[key]; adopted && !plain() {
+			continue
+		}
 		if err := k.releaseLocked(t, usedBy[key]); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errs
+}
+
+// rulesPlainOnce returns a check, made at most once, of whether the ip rules
+// let the keeper's lookups see every user of a next hop it took over
+// (adopted). A failed read of the rules says no.
+func (k *EncapNeighKeeper) rulesPlainOnce() func() bool {
+	checked, plain := false, false
+	return func() bool {
+		if checked {
+			return plain
+		}
+		checked = true
+		why, err := k.rulesNotPlain()
+		if err == nil && why == "" {
+			delete(k.warned, "rules")
+			plain = true
+			return true
+		}
+		if err != nil {
+			why = err.Error()
+		}
+		k.warnOnce("rules", "an IPv6 ip rule may send encapsulations or BUM copies to next hops vinberod's lookups "+
+			"do not see; the managed neighbours vinberod took over from the BUM flood slots or an earlier vinberod are kept",
+			nil, zap.String("rule", why))
+		return false
+	}
+}
+
+// adoptLocked takes the next hop t of key over (adopted), unless the keeper
+// owns it already. Callers hold mu.
+func (k *EncapNeighKeeper) adoptLocked(key string, t NeighTarget) {
+	if _, mine := k.owned[key]; mine {
+		return
+	}
+	k.owned[key] = t
+	k.adopted[key] = struct{}{}
+}
+
+// disownLocked forgets the next hop of key. Callers hold mu.
+func (k *EncapNeighKeeper) disownLocked(key string) {
+	delete(k.owned, key)
+	delete(k.adopted, key)
 }
 
 // adoptReleasedLocked takes over the next hops the BUM flood slots gave up
@@ -1423,7 +1482,7 @@ func (k *EncapNeighKeeper) adoptReleasedLocked() {
 	bumNeighReleased.Range(func(key, v any) bool {
 		bumNeighReleased.Delete(key)
 		if _, claimed := bumNeighClaims.Load(key); !claimed {
-			k.owned[key.(string)] = v.(NeighTarget)
+			k.adoptLocked(key.(string), v.(NeighTarget))
 		}
 		return true
 	})
@@ -1457,7 +1516,7 @@ func (k *EncapNeighKeeper) adoptEarlierLocked() error {
 		for _, n := range neighs {
 			t := NeighTarget{Ifindex: uint32(n.LinkIndex), IP: n.IP}
 			if k.adoptable(t.key(), n) {
-				k.owned[t.key()] = t
+				k.adoptLocked(t.key(), t)
 			}
 		}
 	}
@@ -1510,7 +1569,7 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 		}
 	}
 	if _, bum := bumNeighClaims.Load(key); bum {
-		delete(k.owned, key) // the BUM flood slots hold it now
+		k.disownLocked(key) // the BUM flood slots hold it now
 		return nil
 	}
 	if !k.bumKnown() {
@@ -1520,7 +1579,7 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 		return fmt.Errorf("read the neighbour %s on %d: %w", t.IP, t.Ifindex, err) // still owned: retried later
 	}
 	if !exists || !n.ours() {
-		delete(k.owned, key) // gone, or someone changed it since
+		k.disownLocked(key) // gone, or someone changed it since
 		return nil
 	}
 	if k.beforeReleaseDel != nil {
@@ -1531,7 +1590,7 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 			zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
 		return err // still owned: retried later
 	}
-	delete(k.owned, key)
+	k.disownLocked(key)
 	delete(k.warned, "release "+key)
 	k.logger.Info("encapsulation next hop no longer used; managed neighbour removed",
 		zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
