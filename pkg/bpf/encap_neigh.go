@@ -687,7 +687,8 @@ func neighManaged(n netlink.Neigh) bool { return n.FlagsExt&netlink.NTF_EXT_MANA
 //     any more, conservatively (see Sweep).
 //
 // A next hop no destination has used for encapNeighReleaseGrace is given
-// back: the managed entry the keeper made is deleted. Entries that were static (permanent, noarp),
+// back by the next resolution of the whole set: the managed entry the keeper
+// made is deleted. Entries that were static (permanent, noarp),
 // made managed by someone else, or kept for the BUM flood slots are left
 // alone. Every entry the keeper makes managed carries neighProtocol, so it
 // also gives back, unless the BUM flood slots hold them, the entries an
@@ -753,9 +754,9 @@ type EncapNeighKeeper struct {
 	// earlier vinberod's keeper made (adoptEarlierLocked).
 	owned map[string]NeighTarget
 	// idleSince holds when a pass or sweep first found an owned next hop
-	// used by no destination, since it was last used; releaseGrace is how
-	// long it stays so before it is given back, and now reads the clock
-	// (tests replace both).
+	// used by no destination, since it was last used or a user was last not
+	// known; releaseGrace is how long it stays so before it is given back,
+	// and now reads the clock (tests replace both).
 	idleSince    map[string]time.Time
 	releaseGrace time.Duration
 	now          func() time.Time
@@ -912,16 +913,21 @@ func ipv6RuleTables() (map[int]struct{}, error) {
 // encapNeighResweep is the interval of the full walk.
 const encapNeighResweep = 30 * time.Second
 
-// encapNeighReleaseGrace is how long a next hop stays unused before the
-// keeper gives it back. A next hop that leaves a route for a moment (a
-// member removed from a nexthop group and added back, an uplink that goes
-// down and up) keeps its resolved entry: a deleted one is made again
-// unresolved, and until the kernel resolves it, a retransmit interval
-// later, a hash-threshold multipath route leaves that gateway out, so
-// what is looked up meanwhile (the BUM flood slots' uplinks) moves to the
-// other gateways. Releases are checked at every pass and sweep, so an
-// unused next hop is given back 30 to 60 s after its last use.
-const encapNeighReleaseGrace = encapNeighResweep
+// encapNeighReleaseGrace is how long a next hop stays unused, with every
+// user known, before the keeper gives it back. A next hop that leaves a
+// route for a moment (a member removed from a nexthop group and added back,
+// an uplink that goes down and up) keeps its resolved entry: a deleted one
+// is made again unresolved, and until the kernel resolves it, a retransmit
+// interval later, a hash-threshold multipath route leaves that gateway out,
+// so what is looked up meanwhile (the BUM flood slots' uplinks) moves to the
+// other gateways. Only a resolution of the whole set gives a next hop back
+// (a sweep, or a pass after a route change): another pass may hold routes
+// that changed while the route subscription was down. A next hop a route
+// change left is given back 15 to 45 s later; one only a destination that
+// left the maps used, 60 to 90 s after it left (sweepsBeforeRelease). Half
+// the resweep interval, so that the sweep after the one that found it unused
+// is late enough.
+const encapNeighReleaseGrace = encapNeighResweep / 2
 
 // encapNeighDebounce coalesces a burst of writes or route changes into one
 // pass.
@@ -1169,7 +1175,7 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 		}
 		k.dropped[d] = k.dests[d]
 	}
-	err := k.resolveLocked(list, true, relink)
+	err := k.resolveLocked(list, true, true, relink)
 	k.rescueDroppedLocked() // before the next hops are returned
 	if werr != nil {
 		werr = fmt.Errorf("%w: walk the encapsulation maps: %w", errNeedsSweep, werr)
@@ -1229,17 +1235,18 @@ func (k *EncapNeighKeeper) runEvents(retry bool) error {
 		return nil
 	}
 	if len(dsts) == 0 {
-		return k.applyLocked(ev.relink)
+		return k.applyLocked(false, ev.relink)
 	}
-	return k.resolveLocked(dsts, false, ev.relink)
+	return k.resolveLocked(dsts, false, ev.reroute, ev.relink)
 }
 
 // resolveLocked resolves dsts and merges them into the set: replace makes
 // dsts the whole set (a destination not in it is dropped), otherwise they
 // are added. A destination whose lookup failed keeps the next hops it had
 // besides those found, so a failed lookup never gives one back. Then the
-// neighbour entries are brought in line (applyLocked, with relink).
-func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink map[uint32]struct{}) error {
+// neighbour entries are brought in line (applyLocked, with relink); whole
+// says dsts are the whole set, so unused next hops may be given back.
+func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace, whole bool, relink map[uint32]struct{}) error {
 	k.watchResolving(dsts)
 	res, rerr := k.res.resolve(dsts)
 	if res.undecoded != nil {
@@ -1280,7 +1287,7 @@ func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink
 		_, in := next[d]
 		return !in
 	})
-	return errors.Join(rerr, k.applyLocked(relink))
+	return errors.Join(rerr, k.applyLocked(whole, relink))
 }
 
 func (k *EncapNeighKeeper) dumpDeviceNeighbours(byDev map[neighGroup][]NeighTarget) (map[neighGroup]map[string]neighEntry, []error) {
@@ -1351,12 +1358,13 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 }
 
 // applyLocked makes every next hop of the set managed, reading each device's
-// neighbours once, and gives back the owned ones no destination uses, unless
-// the keeper may not know every user (usersKnownLocked). On the devices in
+// neighbours once, and with release gives back the owned ones no destination
+// has used for releaseGrace, unless the keeper may not know every user
+// (usersKnownLocked). On the devices in
 // relink, whose carrier came back, it marks the unresolved managed entries
 // managed again (remarkAfterCarrier); a device whose entries could not all be
 // listed or kept has them marked again by the retry.
-func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
+func (k *EncapNeighKeeper) applyLocked(release bool, relink map[uint32]struct{}) error {
 	wanted := map[string]NeighTarget{}
 	for _, ts := range k.dests {
 		for _, t := range ts {
@@ -1385,7 +1393,7 @@ func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
 			failedDevs[uint32(g.ifindex)] = struct{}{}
 		}
 	}
-	errs = append(errs, k.releaseUnusedLocked(wanted)...)
+	errs = append(errs, k.releaseUnusedLocked(wanted, release)...)
 	if len(errs) > 0 {
 		k.recheck = true
 	}
@@ -1431,12 +1439,15 @@ func (k *EncapNeighKeeper) usersKnownLocked() bool {
 	return k.walked && len(k.unresolved) == 0 && k.bumKnown()
 }
 
-// releaseUnusedLocked gives back the owned next hops that wanted has not
-// held for releaseGrace (idleLocked), as long as every user is known (a
-// rescue may end that part-way). What it leaves is given back by the retry
-// or a later pass or sweep.
-func (k *EncapNeighKeeper) releaseUnusedLocked(wanted map[string]NeighTarget) []error {
+// releaseUnusedLocked records which owned next hops wanted does not hold
+// (idleLocked) and, with release, gives back those it has not held for
+// releaseGrace, as long as every user is known (a rescue may end that
+// part-way). What it leaves is given back by a later sweep or pass.
+func (k *EncapNeighKeeper) releaseUnusedLocked(wanted map[string]NeighTarget, release bool) []error {
 	idle := k.idleLocked(wanted)
+	if !release {
+		return nil
+	}
 	usedBy := map[string][]netip.Addr{}
 	for d, ts := range k.dropped {
 		for _, t := range ts {
@@ -1456,8 +1467,14 @@ func (k *EncapNeighKeeper) releaseUnusedLocked(wanted map[string]NeighTarget) []
 }
 
 // idleLocked records when each owned next hop not in wanted was first found
-// so, forgets the others, and returns those unused for releaseGrace.
+// so, forgets the others, and returns those unused for releaseGrace. While a
+// user may not be known (usersKnownLocked) nothing counts as unused: the
+// wait starts once the keeper knows them all.
 func (k *EncapNeighKeeper) idleLocked(wanted map[string]NeighTarget) []NeighTarget {
+	if !k.usersKnownLocked() {
+		clear(k.idleSince)
+		return nil
+	}
 	now := k.now()
 	maps.DeleteFunc(k.idleSince, func(key string, _ time.Time) bool {
 		_, owned := k.owned[key]

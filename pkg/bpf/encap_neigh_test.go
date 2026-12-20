@@ -599,6 +599,87 @@ func TestEncapNeighKeeperWaitsBeforeARelease(t *testing.T) {
 	}
 }
 
+// Only a resolution of the whole set gives a next hop back. A pass for a
+// neighbour event uses the routes as last resolved, which may be stale
+// after the route subscription was down: a gateway that came back to the
+// route meanwhile stays, and the next sweep finds it in use.
+func TestEncapNeighKeeperReleasesOnlyAfterResolvingEveryDestination(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	clock := time.Unix(1000, 0)
+	k.now = func() time.Time { return clock }
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2)}
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	// Back on fe80::1 with no route event; a neighbour event comes later.
+	main = []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	clock = clock.Add(encapNeighReleaseGrace + time.Second)
+	k.setFlag(false, true)
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	if len(nt.dels) != 0 {
+		t.Fatalf("a pass for a neighbour event released %v", nt.dels)
+	}
+	for range 2 {
+		if _, err := k.Sweep(); err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
+		clock = clock.Add(encapNeighReleaseGrace)
+	}
+	if !slices.Equal(nt.dels, []string{neighKey(2, net.ParseIP("fe80::2"))}) {
+		t.Errorf("released %v, want only fe80::2, which the sweeps found unused", nt.dels)
+	}
+}
+
+// The wait before a release counts only while the keeper knows every user:
+// an earlier run's entry that sweeps whose walk failed could not see in use
+// is not given back at the first complete sweep that finds it unused.
+func TestEncapNeighKeeperWaitsOnlyWhileItKnowsTheUsers(t *testing.T) {
+	gw := neighKey(2, net.ParseIP("fe80::1"))
+	main := []netlink.Route{route("fc00:1::/32", "fe80::2", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{
+		entries: map[string]netlink.Neigh{gw: managedNeigh(2, "fe80::1")},
+		ours:    map[string]bool{gw: true},
+	}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.unadopted = []int{netlink.FAMILY_V6}
+	clock := time.Unix(1000, 0)
+	k.now = func() time.Time { return clock }
+	k.releaseGrace = encapNeighReleaseGrace
+	walkFn := k.walk
+	k.walk = func() ([]netip.Addr, error) { return nil, errors.New("interrupted") }
+	for range 2 {
+		if _, err := k.Sweep(); err == nil {
+			t.Fatal("a sweep whose walk failed reports no error")
+		}
+		clock = clock.Add(encapNeighResweep)
+	}
+	k.walk = walkFn
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(nt.dels) != 0 {
+		t.Fatalf("released %v at the first sweep that knew every user", nt.dels)
+	}
+	clock = clock.Add(encapNeighReleaseGrace)
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if !slices.Equal(nt.dels, []string{gw}) {
+		t.Errorf("released %v, want %s once unused for the grace with every user known", nt.dels, gw)
+	}
+}
+
 // The main table index picks the longest prefix and, among equal prefixes,
 // the lowest metric. A reject route and a nexthop-object route have no next
 // hop; the latter is warned about once, however many passes see it, and a

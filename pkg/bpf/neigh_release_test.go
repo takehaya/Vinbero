@@ -220,7 +220,8 @@ func managedNeigh(ifindex int, ip string) netlink.Neigh {
 // A keeper that does not know every user of its entries gives none back: at
 // start, with the walk of the maps, the dump of the main table or a rule
 // lookup failing, the entry of an earlier vinberod that an encapsulation
-// still uses stays. Once the retry succeeds, only the unused one goes.
+// still uses stays. Once the retry succeeds, the next resolution of the
+// whole set gives back only the unused one.
 func TestEncapNeighKeeperHoldsReleasesUntilItKnowsTheUsers(t *testing.T) {
 	const used, stale = "2/fe80::1", "5/fe80::9"
 	for _, c := range []struct {
@@ -258,6 +259,9 @@ func TestEncapNeighKeeperHoldsReleasesUntilItKnowsTheUsers(t *testing.T) {
 			}
 			k.walk, k.res = walkFn, res
 			if err := c.retry(k); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := k.Sweep(); err != nil {
 				t.Fatal(err)
 			}
 			if !slices.Equal(nt.dels, []string{stale}) {
