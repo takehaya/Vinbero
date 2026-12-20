@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/sdk/go/cplane/opaquecontroller"
 )
 
 // fakeAdvertiser records what was originated and withdrawn.
@@ -418,6 +420,7 @@ func TestNormalizeRefusesWhatTheEncoderRefuses(t *testing.T) {
 		{"session address as unicast next hop", unicast, func(r *AdvertisedRoute) { r.NextHop = "::" }, ""},
 		{"unspecified unicast next hop with a zone", unicast, func(r *AdvertisedRoute) { r.NextHop = "::%eth0" }, "is not a next hop a peer accepts"},
 		{"multicast VPN next hop", vpnv6, func(r *AdvertisedRoute) { r.NextHop = "ff02::1" }, "is not a next hop a peer accepts"},
+		{"zoned SID", vpnv6, func(r *AdvertisedRoute) { r.SRv6SID = "fd00:2::1%eth0" }, ""},
 		{"IPv4 SID", vpnv6, func(r *AdvertisedRoute) { r.SRv6SID = "10.1.1.1" }, "not a usable IPv6 address"},
 		{"IPv4-mapped SID", vpnv6, func(r *AdvertisedRoute) { r.SRv6SID = "::ffff:10.1.1.1" }, "not a usable IPv6 address"},
 		{"unspecified SID", vpnv6, func(r *AdvertisedRoute) { r.SRv6SID = "::" }, "not a usable IPv6 address"},
@@ -438,11 +441,24 @@ func TestNormalizeRefusesWhatTheEncoderRefuses(t *testing.T) {
 
 // An opaque family chooses its NLRI and its next hop, not what a SID is.
 func TestNormalizeRefusesUnusableOpaqueSID(t *testing.T) {
-	for _, sid := range []string{"10.1.1.1", "::ffff:10.1.1.1", "::", "::1", "fe80::1", "ff02::1"} {
-		err := normalizeAdvertisedOpaqueSID(&AdvertisedRoute{Family: "test_opaque", SRv6SID: sid})
+	spec := registerTestSliceSessionFamily(t)
+	nlri, err := opaquecontroller.EncodeSliceSessionNLRI(opaquecontroller.SliceSessionNLRI{
+		Prefix: netip.MustParsePrefix("10.200.1.0/24"), QFI: 5, SessionArg: 0x11112222,
+	})
+	if err != nil {
+		t.Fatalf("EncodeSliceSessionNLRI: %v", err)
+	}
+	route := AdvertisedRoute{Family: spec.Name, VRF: "vpn-a", NextHop: "fd00:1::1", OpaqueNLRI: nlri}
+	for _, sid := range []string{"10.1.1.1", "::ffff:10.1.1.1", "::", "::%eth0", "::1", "fe80::1", "ff02::1"} {
+		route.SRv6SID = sid
+		_, err := normalizeAdvertised(route)
 		if err == nil || !strings.Contains(err.Error(), "not a usable IPv6 address") {
 			t.Errorf("SID %s: error = %v, want it refused as unusable", sid, err)
 		}
+	}
+	route.SRv6SID = "fd00:1:1:1::"
+	if _, err := normalizeAdvertised(route); err != nil {
+		t.Errorf("usable SID: %v", err)
 	}
 }
 

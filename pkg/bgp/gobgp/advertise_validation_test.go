@@ -74,6 +74,7 @@ func TestValidateVPNRoute(t *testing.T) {
 		{"IPv4 SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "10.1.1.1" }, "not a usable IPv6 address"},
 		{"IPv4-mapped SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "::ffff:10.1.1.1" }, "not a usable IPv6 address"},
 		{"unspecified SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "::" }, "not a usable IPv6 address"},
+		{"zoned SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "fd00:1::1%eth0" }, ""},
 		{"transposed SID structure", func(r *bgp.VPNRoute) {
 			r.SIDStructure = bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, TranspositionLen: 16, TranspositionOffset: 64}
 		}, "transposition"},

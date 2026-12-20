@@ -442,7 +442,11 @@ func TestValidateSRv6SID(t *testing.T) {
 	if got, err := bgp.ValidateSRv6SID("fd00:1:0:0::"); err != nil || got != netip.MustParseAddr("fd00:1::") {
 		t.Errorf("ValidateSRv6SID of an IPv6 SID = (%v, %v), want (fd00:1::, nil)", got, err)
 	}
-	for _, in := range []string{"", "not-a-sid", "10.1.1.1", "::ffff:10.1.1.1", "::", "::%eth0", "::1", "fe80::1", "ff02::1", "fd00::1%eth0"} {
+	// The zone is not on the wire: the SID goes out as fd00::1.
+	if got, err := bgp.ValidateSRv6SID("fd00::1%eth0"); err != nil || got != netip.MustParseAddr("fd00::1%eth0") {
+		t.Errorf("ValidateSRv6SID of a zoned SID = (%v, %v), want it as parsed", got, err)
+	}
+	for _, in := range []string{"", "not-a-sid", "10.1.1.1", "::ffff:10.1.1.1", "::", "::%eth0", "::1", "fe80::1", "fe80::1%eth0", "ff02::1"} {
 		if got, err := bgp.ValidateSRv6SID(in); err == nil || got.IsValid() {
 			t.Errorf("ValidateSRv6SID(%q) = (%v, %v), want an error", in, got, err)
 		}
