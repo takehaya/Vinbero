@@ -515,9 +515,9 @@ func (m *MapOperations) holdSidLocked(key *LpmKeyV6, cur SidFunctionEntry) error
 		return fmt.Errorf("hold SID function entry: %w", err)
 	}
 	m.sidHolds[*key] = m.sidNow().Add(m.sidHoldTime)
-	err := errors.Join(m.withdrawGrant(key, cur), m.sidFunctionOwners.Delete(key))
+	err := m.withdrawGrant(key, cur)
 	m.releaseAuxLater(key, uint32(cur.AuxIndex), false)
-	if err != nil {
+	if err = errors.Join(err, m.sidFunctionOwners.Delete(key)); err != nil {
 		m.sidLog().Warn("SID held; cleanup incomplete", zap.String("prefix", lpmKeyV6ToString(key)), zap.Error(err))
 	}
 	return nil

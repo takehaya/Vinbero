@@ -2,12 +2,14 @@ package vinbero
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/config"
 )
 
 // StartAuxRelease frees the aux index of a removed SID once its grace period
@@ -46,5 +48,43 @@ func TestStartAuxRelease(t *testing.T) {
 	time.Sleep(5 * bpf.AuxReleaseGrace)
 	if m.CountAuxByOwner(bpf.AuxOwnerBuiltin) != 1 {
 		t.Fatal("an index was released after the stop")
+	}
+}
+
+// A start can install its SIDs whatever the runs before it removed at their
+// end: the aux indices of those SIDs do not pile up in the pinned maps.
+func TestAuxIndicesDoNotPileUpOverRestarts(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	const sids = 300 // of the 511 indices sid_aux_map has
+	prefix := func(i int) string { return fmt.Sprintf("fd00:1:a1c::%x/128", i+1) }
+	for _, closed := range []bool{true, false} { // false: the run was killed after its removals
+		for run := range 2 {
+			m, _, err := recoverPinnedCollectionState(&config.Config{}, objs, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range sids {
+				if err := m.CreateSidFunctionAs(prefix(i), &bpf.SidFunctionEntry{Action: 33}, bpf.NewSidAuxPluginRaw([]byte{1}),
+					bpf.OwnerBuiltin, "test:pile-up"); err != nil {
+					t.Fatalf("closed %v, run %d, SID %d: %v", closed, run, i, err)
+				}
+			}
+			for i := range sids {
+				if err := m.DeleteSidFunction(prefix(i), bpf.OwnerBuiltin); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if closed {
+				m.ReleaseAllAux() // as Close does
+				if n := m.CountAuxByOwner(bpf.AuxOwnerBuiltin); n != 0 {
+					t.Fatalf("%d indices left by a closed run", n)
+				}
+			}
+			_ = m.CloseSidIdentities()
+		}
 	}
 }

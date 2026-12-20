@@ -234,8 +234,8 @@ type MapOperations struct {
 	// auxReleases are the builtin aux indices no entry refers to any more,
 	// oldest first, until ReleaseDueAux frees them. Guarded by sidLifecycle.
 	auxReleases []auxRelease
-	// auxReleasing is set by the first ReleaseDueAux. Guarded by sidLifecycle.
-	auxReleasing bool
+	// withholdPluginAux: see WithholdPluginAux. Guarded by sidLifecycle.
+	withholdPluginAux bool
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
@@ -1375,6 +1375,7 @@ func ParseIPv6(addr string) ([IPv6AddrLen]uint8, error) {
 // owned by a plugin.
 func (m *MapOperations) allocAndPutBuiltinAux(key *LpmKeyV6, entry *SidFunctionEntry, aux *SidAuxEntry) error {
 	defer m.encapWrote(sidPolicyDst(entry, aux)...)
+	m.makeAuxRoom()
 	idx, err := m.auxAlloc.AllocOwner(AuxOwnerBuiltin)
 	if err != nil {
 		return fmt.Errorf("failed to allocate aux index: %w", err)
@@ -1447,7 +1448,6 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 		return err
 	}
 	if aux != nil {
-		m.makeAuxRoom()
 		if err := m.allocAndPutBuiltinAux(key, entry, aux); err != nil {
 			return err
 		}

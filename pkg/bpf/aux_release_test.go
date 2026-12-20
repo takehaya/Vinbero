@@ -16,7 +16,6 @@ func releaseOps(t *testing.T) (*MapOperations, func(time.Duration)) {
 	m := auxTestOps(t)
 	now := time.Unix(1000, 0)
 	m.sidClock = func() time.Time { return now }
-	m.ReleaseDueAux() // the daemon has started its release
 	return m, func(d time.Duration) { now = now.Add(d) }
 }
 
@@ -373,6 +372,10 @@ func TestAuxRelease_SharedIndexLosesTheGrantOfAMovedSID(t *testing.T) {
 	if _, err := m.UpdateSidFunctionInPlace(decap, owner, 34, NewSidAuxPluginRaw([]byte{2}), 8); err != nil {
 		t.Fatal(err)
 	}
+	m.sidPutFault = func(*SidFunctionEntry) error { return errors.New("injected") }
+	if err := m.CreateSidFunction(stale, &SidFunctionEntry{Action: 33}, nil, OwnerRPC); err == nil {
+		t.Fatal("the upsert succeeded") // it queues the index again for the other SID
+	}
 	for _, granted := range []bool{true, false} {
 		if _, got, err := m.EndtVRFGrantReferences(7); err != nil || got != granted {
 			t.Errorf("old grant there: %v (%v), want %v", got, err, granted)
@@ -385,21 +388,63 @@ func TestAuxRelease_SharedIndexLosesTheGrantOfAMovedSID(t *testing.T) {
 	}
 }
 
-// Before the daemon releases anything, a graceful restart may not have taken
-// over: a full pool then fails a create rather than reuse an index.
-func TestAuxRelease_MakesNoRoomBeforeTheReleaseStarts(t *testing.T) {
-	m := auxTestOps(t)
-	m.auxAlloc.maxIndex = 2 // index 1
-	owner := AuxOwnerPluginTag(MapTypeEndpoint, 33)
-	if err := m.FreePluginAux(boundPluginAux(t, m, owner, "", 1), owner); err != nil {
+// Until a graceful restart has taken over, the index of a plugin's SID goes
+// to nobody, not even when the pool is full: the earlier programs may hold a
+// grant for it. Every other index is released as always.
+func TestAuxRelease_WithholdsPluginAux(t *testing.T) {
+	const pluginSID, rpcSID = "fd00:1:a1a::1/128", "fd00:1:a1a::2/128"
+	owner := OwnerPluginBundle("release")
+	for _, hold := range []time.Duration{0, holdTime} {
+		m := holdOps(t, hold, 0)
+		now := holdNow
+		m.sidClock = func() time.Time { return now }
+		m.auxAlloc.maxIndex = 3 // indices 1 and 2
+		m.WithholdPluginAux(true)
+		for p, o := range map[string]OwnerTag{pluginSID: owner, rpcSID: OwnerRPC} {
+			if err := m.CreateSidFunction(p, &SidFunctionEntry{Action: 33}, NewSidAuxPluginRaw([]byte{1}), o); err != nil {
+				t.Fatal(err)
+			}
+		}
+		withheld, free := uint32(auxIndexOf(t, m, pluginSID)), uint32(auxIndexOf(t, m, rpcSID))
+		for _, p := range []string{pluginSID, rpcSID} {
+			if err := m.ForceDeleteSidFunction(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tag := AuxOwnerPluginTag(MapTypeEndpoint, 33)
+		if idx, err := m.AllocPluginAux(tag); err != nil || idx != free {
+			t.Fatalf("hold %v: allocation = %d, %v; want %d", hold, idx, err, free)
+		}
+		if idx, err := m.AllocPluginAux(tag); err == nil {
+			t.Fatalf("hold %v: index %d of a plugin's SID was reused before the take-over", hold, idx)
+		}
+		now = now.Add(AuxReleaseGrace)
+		if n := m.ReleaseDueAux() + m.ReleaseAllAux(); n != 0 || m.AuxIndexOwner(withheld) != AuxOwnerBuiltin {
+			t.Fatalf("hold %v: %d indices released before the take-over", hold, n)
+		}
+		m.WithholdPluginAux(false)
+		if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(withheld) != "" {
+			t.Fatalf("hold %v: released %d after the take-over, want 1", hold, n)
+		}
+	}
+}
+
+// An in-place change finds room too when a SID was removed just before it.
+func TestAuxRelease_MakesRoomForAnInPlaceChange(t *testing.T) {
+	m, _ := releaseOps(t)
+	m.auxAlloc.maxIndex = 3 // indices 1 and 2
+	owner := OwnerPluginBundle("release")
+	const a, b = "fd00:1:a1b::1/128", "fd00:1:a1b::2/128"
+	for _, p := range []string{a, b} {
+		if err := m.CreateSidFunction(p, &SidFunctionEntry{Action: 33}, NewSidAuxPluginRaw([]byte{1}), owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.DeleteSidFunction(a, owner); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.AllocPluginAux(owner); err == nil {
-		t.Fatal("an index was reused before the release started")
-	}
-	m.ReleaseDueAux()
-	if _, err := m.AllocPluginAux(owner); err != nil {
-		t.Fatalf("allocation once the release started: %v", err)
+	if _, err := m.UpdateSidFunctionInPlace(b, owner, 33, NewSidAuxPluginRaw([]byte{2}), 0); err != nil {
+		t.Fatalf("in-place change after a removal: %v", err)
 	}
 }
 

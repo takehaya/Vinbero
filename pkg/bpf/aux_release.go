@@ -22,37 +22,67 @@ type auxRelease struct {
 	key     *LpmKeyV6 // the SID that referred to it (nil: unknown)
 	due     time.Time
 	inPlace bool // its SID was changed in place: never released early
+	plugin  bool // the SID may have had a decap grant; see WithholdPluginAux
 	failed  bool // a try failed and was logged
+}
+
+// WithholdPluginAux keeps the indices of control-plane plugins' SIDs
+// allocated while on. Under graceful restart the programs of the earlier
+// process run until the take-over, reading the pinned SIDs but their own
+// decap-VRF grants: an index they hold a grant for must not go to another
+// SID before that. Other SIDs have no grants, so their indices are released
+// as always. vinberod turns it on before CollectUnreferencedBuiltinAux and
+// off after TakeOverPrograms.
+func (m *MapOperations) WithholdPluginAux(on bool) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	m.withholdPluginAux = on
 }
 
 // releaseAuxLater queues idx, which the entry at key no longer refers to,
 // for ReleaseDueAux. Plugin-owned indices are left alone: they wait for
 // PluginAuxFree or PluginAuxPurge. The release reads the entries first, so an
 // index that one still refers to may be queued too and is kept (H15). The
-// caller holds sidLifecycle.
+// owner row of key is still there. The caller holds sidLifecycle.
 func (m *MapOperations) releaseAuxLater(key *LpmKeyV6, idx uint32, inPlace bool) {
 	if idx == 0 || m.auxAlloc.OwnerOf(idx) != AuxOwnerBuiltin {
 		return
 	}
 	m.queueAuxRelease(auxRelease{
-		idx: idx, key: key, due: m.sidNow().Add(AuxReleaseGrace), inPlace: inPlace})
+		idx: idx, key: key, due: m.sidNow().Add(AuxReleaseGrace), inPlace: inPlace,
+		plugin: inPlace || m.ownedByPlugin(key)})
+}
+
+// ownedByPlugin reports whether the SID at key belongs to a control-plane
+// plugin. A failed read counts as yes.
+func (m *MapOperations) ownedByPlugin(key *LpmKeyV6) bool {
+	owner, _, err := m.sidFunctionOwners.Lookup(key)
+	if err != nil {
+		return true
+	}
+	plugin, ok, _ := ParsePluginOwnerTag(string(owner))
+	return ok && plugin.IsBundle()
 }
 
 // queueAuxRelease queues r, in place of an earlier release of the same index.
 func (m *MapOperations) queueAuxRelease(r auxRelease) {
 	m.auxReleases = slices.DeleteFunc(m.auxReleases, func(q auxRelease) bool {
 		if q.idx == r.idx {
-			r.inPlace = r.inPlace || q.inPlace
+			r.plugin = r.plugin || q.plugin
+			if q.inPlace { // its SID keeps the claim, and releaseSharedAux asks for it
+				r.inPlace, r.key = true, q.key
+			}
 		}
 		return q.idx == r.idx
 	})
 	m.auxReleases = append(m.auxReleases, r)
 }
 
-// discardAux releases idx, which no packet was dispatched with, at once. A
-// failure leaves it queued. The caller holds sidLifecycle.
+// discardAux releases idx, which was allocated for key but with which no
+// packet was dispatched, at once. A failure leaves it queued. The caller
+// holds sidLifecycle.
 func (m *MapOperations) discardAux(key *LpmKeyV6, idx uint32) {
-	m.releaseAuxLater(key, idx, false)
+	m.queueAuxRelease(auxRelease{idx: idx, key: key, due: m.sidNow()})
 	m.releaseQueuedAux(func(r auxRelease) bool { return r.idx == idx })
 }
 
@@ -64,20 +94,26 @@ func (m *MapOperations) discardAux(key *LpmKeyV6, idx uint32) {
 func (m *MapOperations) ReleaseDueAux() int {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	m.auxReleasing = true
 	now := m.sidNow()
 	return m.releaseQueuedAux(func(r auxRelease) bool { return !r.due.After(now) })
+}
+
+// ReleaseAllAux releases what is queued without waiting. vinberod calls it
+// when it closes, after the last change of a SID: an index left to the next
+// start could keep that start from installing its SIDs.
+func (m *MapOperations) ReleaseAllAux() int {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	return m.releaseQueuedAux(func(auxRelease) bool { return true })
 }
 
 // makeAuxRoom releases the index that has waited longest before its time
 // when no index is free, so that SIDs replaced or removed a moment ago do
 // not make a create fail. The index of a SID changed in place always gets
-// its time: that SID promises to lose no packet. An in-place change does not
-// use this: it fails and keeps the old binding. Nothing is released before
-// the first ReleaseDueAux either: a graceful restart has not taken over yet,
-// and the create is tried again. The caller holds sidLifecycle.
+// its time: that SID promises to lose no packet. The caller holds
+// sidLifecycle.
 func (m *MapOperations) makeAuxRoom() {
-	for m.auxReleasing && m.auxAlloc.full() {
+	for m.auxAlloc.full() {
 		taken := false
 		m.releaseQueuedAux(func(r auxRelease) bool {
 			take := !taken && !r.inPlace && !r.failed
@@ -90,12 +126,13 @@ func (m *MapOperations) makeAuxRoom() {
 	}
 }
 
-// releaseQueuedAux tries to release the queued indices take selects. Those
-// that fail keep their place in the queue.
+// releaseQueuedAux tries to release the queued indices take selects, except
+// those withheld (WithholdPluginAux). Those that fail keep their place in the
+// queue.
 func (m *MapOperations) releaseQueuedAux(take func(auxRelease) bool) (freed int) {
 	var kept, taken []auxRelease
 	for _, r := range m.auxReleases {
-		if take(r) {
+		if !(r.plugin && m.withholdPluginAux) && take(r) {
 			taken = append(taken, r)
 		} else {
 			kept = append(kept, r)
@@ -143,11 +180,7 @@ func (m *MapOperations) withdrawGrant(key *LpmKeyV6, entry SidFunctionEntry) err
 	if entry.AuxIndex == 0 {
 		return nil
 	}
-	owner, _, err := m.sidFunctionOwners.Lookup(key)
-	if err != nil {
-		return err
-	}
-	if plugin, ok, _ := ParsePluginOwnerTag(string(owner)); !ok || !plugin.IsBundle() {
+	if !m.ownedByPlugin(key) {
 		return nil
 	}
 	return m.DeleteEndtVRFGrant(uint32(entry.AuxIndex))

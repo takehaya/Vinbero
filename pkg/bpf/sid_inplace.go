@@ -3,6 +3,7 @@ package bpf
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // ErrNotInPlace reports that UpdateSidFunctionInPlace found no entry it may
@@ -117,27 +118,30 @@ func (m *MapOperations) freeBuiltinAux(idx uint32) {
 	})
 }
 
-// CollectUnreferencedBuiltinAux queues the builtin-owned aux indices that no
-// sid_function_map entry refers to, and returns how many it queued. Only
+// CollectUnreferencedBuiltinAux frees the builtin-owned aux indices that no
+// sid_function_map entry refers to, and returns how many it freed. Only
 // CreateSidFunction and UpdateSidFunctionInPlace allocate them, always for
 // an entry, so an unreferenced one is left over from a stop between
 // allocating it and releasing it. Plugin-owned indices (PluginAuxAlloc) are
-// left alone: they may be held without an entry. ReleaseDueAux frees the
-// queued ones, not this: under graceful restart the programs of the earlier
-// process may still hold their grants. When the entries cannot be read,
-// every builtin index is queued and the release sorts them out. Call it at
-// start, after RecoverAuxIndices and before anything writes a SID.
-func (m *MapOperations) CollectUnreferencedBuiltinAux() (int, error) {
+// left alone: they may be held without an entry. One that cannot be freed is
+// logged and queued for ReleaseDueAux; so is each of them while plugin aux
+// is withheld, since its SID is not known any more. Call it at start, after
+// RecoverAuxIndices and before anything writes a SID.
+func (m *MapOperations) CollectUnreferencedBuiltinAux() int {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	refs, err := m.auxReferences()
-	queued := 0
 	for _, info := range m.ListAuxByOwner("", 0, false) {
-		if _, used := refs[info.Index]; used || info.Owner != AuxOwnerBuiltin {
-			continue
+		if info.Owner == AuxOwnerBuiltin {
+			m.queueAuxRelease(auxRelease{idx: info.Index, due: m.sidNow(), plugin: true})
 		}
-		m.queueAuxRelease(auxRelease{idx: info.Index, due: m.sidNow()})
-		queued++
 	}
-	return queued, err
+	// The release keeps those an entry refers to. Withheld ones wait, so
+	// drop the referenced from the queue here.
+	if refs, err := m.auxReferences(); err == nil {
+		m.auxReleases = slices.DeleteFunc(m.auxReleases, func(r auxRelease) bool {
+			_, used := refs[r.idx]
+			return used
+		})
+	}
+	return m.releaseQueuedAux(func(auxRelease) bool { return true })
 }

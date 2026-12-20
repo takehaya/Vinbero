@@ -212,21 +212,21 @@ func TestCollectUnreferencedBuiltinAux(t *testing.T) {
 	if _, err := m.AllocPluginAux(pluginTag); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := m.CollectUnreferencedBuiltinAux(); err != nil || n != 1 {
-		t.Fatalf("queued %d, %v; want 1", n, err)
+	// Programs of an earlier process may still run: nothing is freed before
+	// the take-over.
+	m.WithholdPluginAux(true)
+	if n := m.CollectUnreferencedBuiltinAux(); n != 0 || len(m.auxReleases) != 1 {
+		t.Fatalf("freed %d with %d waiting before the take-over, want 0 and 1", n, len(m.auxReleases))
 	}
-	// Programs of an earlier process may still run: nothing is free before
-	// the release, and a failed release is tried again.
-	if m.AuxIndexOwner(uint32(orphan.AuxIndex)) != AuxOwnerBuiltin {
-		t.Fatal("the orphaned index was freed at once")
-	}
+	m.WithholdPluginAux(false)
+	// Without that the start frees it at once; a failure is tried again.
 	m.grantDeleteFault = func(uint32) error { return errors.New("injected") }
-	if n := m.ReleaseDueAux(); n != 0 {
-		t.Fatalf("released %d with a failing grant delete", n)
+	if n := m.CollectUnreferencedBuiltinAux(); n != 0 || len(m.auxReleases) != 1 {
+		t.Fatalf("freed %d with %d waiting on a failing grant delete, want 0 and 1", n, len(m.auxReleases))
 	}
 	m.grantDeleteFault = nil
-	if n := m.ReleaseDueAux(); n != 1 {
-		t.Fatalf("released %d, want 1", n)
+	if n := m.CollectUnreferencedBuiltinAux(); n != 1 {
+		t.Fatalf("freed %d, want 1", n)
 	}
 	if m.CountAuxByOwner(AuxOwnerBuiltin) != 1 || m.CountAuxByOwner(pluginTag) != 1 {
 		t.Fatalf("after the collection: builtin %d, plugin %d; want 1 and 1",

@@ -175,12 +175,9 @@ func recoverPinnedCollectionState(cfg *config.Config, obj *bpf.BpfObjects, logge
 	}
 	// A stop or a failure between allocating a SID's aux index and switching
 	// to it (or releasing the one it replaced) leaves an index nothing uses.
-	// StartAuxRelease frees them.
-	n, err := mapOps.CollectUnreferencedBuiltinAux()
-	if err != nil {
-		logger.Warn("collecting unreferenced SID aux indices", zap.Error(err))
-	} else if n > 0 {
-		logger.Info("releasing SID aux indices no entry refers to", zap.Int("aux_indices", n))
+	mapOps.WithholdPluginAux(cfg.Setting.GracefulRestart.Enabled)
+	if n := mapOps.CollectUnreferencedBuiltinAux(); n > 0 {
+		logger.Info("freed SID aux indices no entry refers to", zap.Int("aux_indices", n))
 	}
 	if err := mapOps.RecoverBdFloodSlots(); err != nil {
 		_ = mapOps.CloseSidIdentities()
@@ -385,9 +382,6 @@ func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 
 // StartAuxRelease frees the aux indices of changed and removed SIDs, each
 // once bpf.AuxReleaseGrace has passed, until ctx is done or Close stops it.
-// Call it after TakeOverPrograms: the programs of an earlier process read
-// the same SIDs but their own decap-VRF grants, so an index it granted a VRF
-// must not go to another SID while they run.
 func (v *Vinbero) StartAuxRelease(ctx context.Context) {
 	v.stopAuxRelease = runSweep(ctx, bpf.AuxReleaseGrace, func() { v.mapOps.ReleaseDueAux() })
 }
@@ -628,6 +622,9 @@ func (v *Vinbero) Close() error {
 	if v.stopAuxRelease != nil {
 		v.stopAuxRelease()
 		v.stopAuxRelease = nil
+	}
+	if v.mapOps != nil {
+		v.mapOps.ReleaseAllAux()
 	}
 
 	if v.fdbWatcher != nil {
