@@ -433,6 +433,16 @@ func TestNormalizeRefusesWhatTheEncoderRefuses(t *testing.T) {
 	}
 }
 
+// An opaque family chooses its NLRI and its next hop, not what a SID is.
+func TestNormalizeRefusesUnusableOpaqueSID(t *testing.T) {
+	for _, sid := range []string{"10.1.1.1", "::ffff:10.1.1.1", "::", "::1", "fe80::1", "ff02::1"} {
+		err := normalizeAdvertisedOpaqueSID(&AdvertisedRoute{Family: "test_opaque", SRv6SID: sid})
+		if err == nil || !strings.Contains(err.Error(), "not a usable IPv6 address") {
+			t.Errorf("SID %s: error = %v, want it refused as unusable", sid, err)
+		}
+	}
+}
+
 // An endpoint behavior travels in the SID TLV, and the encoder builds that
 // TLV only when there is a SID. Accepting the pair silently drops the
 // codepoint the plugin asked for.
