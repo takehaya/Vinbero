@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -27,8 +28,8 @@ type MainRouteChanges struct {
 	// address in one is directly connected, which the kernel asks of the
 	// gateway of a route.
 	Connected []netip.Prefix
-	// Missed is set when the subscription was down, so that other changes may
-	// have happened too.
+	// Missed is set when the subscription was down, or an earlier call failed,
+	// so that other changes may have happened too.
 	Missed bool
 }
 
@@ -51,8 +52,8 @@ type mainRouteWatch struct {
 // namespace: the changes that arrive while it runs, those its own writes cause
 // among them, are read meanwhile and merged for its next call, so a handle that
 // writes many routes does not overflow the subscription. When it returns an
-// error, it is called again after a wait with Connected and Missed as they
-// were.
+// error, it is called again after a wait, with Missed set in place of what it
+// was called with; other changes reach it meanwhile.
 func WatchMainRoutes(ctx context.Context, logger *zap.Logger, handle func(MainRouteChanges) error) (stop func(), err error) {
 	ns, err := netns.Get()
 	if err != nil {
@@ -66,13 +67,25 @@ func WatchMainRoutes(ctx context.Context, logger *zap.Logger, handle func(MainRo
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	wg.Go(func() { w.follow(ctx, updates, end) })
-	wg.Go(func() { w.run(ctx) })
-	return func() {
+	stop = func() {
 		cancel()
 		wg.Wait()
 		_ = ns.Close()
-	}, nil
+	}
+	wg.Go(func() { w.follow(ctx, updates, end) })
+	entered := make(chan error, 1)
+	wg.Go(func() {
+		err := enterNetns(ns)
+		entered <- err
+		if err == nil {
+			w.run(ctx)
+		}
+	})
+	if err := <-entered; err != nil {
+		stop()
+		return nil, fmt.Errorf("watch the main routing table: enter the network namespace: %w", err)
+	}
+	return stop, nil
 }
 
 func newMainRouteWatch(ns netns.NsHandle, logger *zap.Logger, handle func(MainRouteChanges) error) *mainRouteWatch {
@@ -165,14 +178,6 @@ func (w *mainRouteWatch) add(c MainRouteChanges) {
 	if len(c.Gone) == 0 && len(c.Connected) == 0 && !c.Missed {
 		return
 	}
-	w.merge(c)
-	select {
-	case w.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (w *mainRouteWatch) merge(c MainRouteChanges) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, p := range c.Gone {
@@ -182,6 +187,10 @@ func (w *mainRouteWatch) merge(c MainRouteChanges) {
 		w.connected[p] = struct{}{}
 	}
 	w.missed = w.missed || c.Missed
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (w *mainRouteWatch) take() MainRouteChanges {
@@ -198,26 +207,26 @@ func (w *mainRouteWatch) take() MainRouteChanges {
 	return c
 }
 
-// run calls handle with the recorded changes until ctx ends.
+// run calls handle with the recorded changes until ctx ends. The call that makes
+// up for a failed one keeps its time, whatever changes arrive before.
 func (w *mainRouteWatch) run(ctx context.Context) {
-	if err := enterNetns(w.ns); err != nil {
-		w.logger.Error("cannot enter the network namespace to watch; changes of the main routing table are not handled", zap.Error(err))
-		return
-	}
 	listing := netlinksub.NewListing(w.logger, "main table routes")
-	again := listing.Result(nil)
+	var again <-chan time.Time
 	for {
+		var c MainRouteChanges
 		select {
 		case <-ctx.Done():
 			return
 		case <-w.wake:
+			c = w.take()
 		case <-again:
+			again = nil
+			c.Missed = true
 		}
-		c := w.take()
-		err := w.handle(c)
-		if err != nil {
-			w.merge(MainRouteChanges{Connected: c.Connected, Missed: c.Missed})
+		if err := w.handle(c); err != nil && again == nil {
+			again = listing.Result(err)
+		} else if err == nil && c.Missed {
+			again = listing.Result(nil)
 		}
-		again = listing.Result(err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
@@ -58,7 +59,7 @@ func newRefusingFib(earlier ...netip.Prefix) *refusingFib {
 func (f *refusingFib) Add(r fib.Route) error {
 	if len(r.NextHops) == 1 && f.refuse[r.NextHops[0].Gw] {
 		f.writes++
-		return errAddFailed
+		return unix.EHOSTUNREACH
 	}
 	return f.kernelFib.Add(r)
 }
@@ -358,12 +359,14 @@ func TestCleanupFIBForgetsPaths(t *testing.T) {
 // pluginBehavior, as the daemon does.
 func unicastDemux(t *testing.T, f fib.Injector) *identityRouteSource {
 	t.Helper()
-	return unicastDemuxFor(t, newUnicastApplier(t, f, false, zap.NewNop()))
+	src, _ := unicastDemuxFor(t, newUnicastApplier(t, f, false, zap.NewNop()))
+	return src
 }
 
-func unicastDemuxFor(t *testing.T, a *Applier) *identityRouteSource {
+// unicastDemuxFor is unicastDemux for a, and returns what releases the claim.
+func unicastDemuxFor(t *testing.T, a *Applier) (src *identityRouteSource, release func()) {
 	t.Helper()
-	src := &identityRouteSource{}
+	src = &identityRouteSource{}
 	d := demux.New(src, nil, nil)
 	claims := demux.NewClaimRegistry(nil)
 	if err := claims.Claim("custom", []uint16{pluginBehavior}); err != nil {
@@ -378,7 +381,10 @@ func unicastDemuxFor(t *testing.T, a *Applier) *identityRouteSource {
 		t.Fatal(err)
 	}
 	t.Cleanup(d.Stop)
-	return src
+	return src, func() {
+		claims.Release("custom")
+		d.RefreshBuiltinClaims()
+	}
 }
 
 // The demux delivers the withdraw of one peer's path and does not deliver the
@@ -446,19 +452,19 @@ func TestDemuxUnicastClaimAfterBothDelivered(t *testing.T) {
 	}
 }
 
-// The install that follows the end of a claim is retried when it fails: the
-// demux delivers the other peer's path once.
+// The install that follows the release of a claim is retried when it fails: the
+// demux delivers the retained paths once.
 func TestDemuxUnicastInstallAfterClaimIsRetried(t *testing.T) {
 	kf := newRefusingFib()
 	a := newUnicastApplier(t, kf, false, zap.NewNop())
 	requests := countRetryRequests(a)
-	src := unicastDemuxFor(t, a)
+	src, release := unicastDemuxFor(t, a)
 	src.handler(unicastFrom(fromA, sharedPrefix, hopA))
 	claimed := unicastFrom(fromB, sharedPrefix, hopB)
 	claimed.EndpointBehavior = pluginBehavior
 	src.handler(claimed)
-	kf.refuse[hopA] = true
-	src.handler(unicastWithdrawFrom(fromB, sharedPrefix))
+	kf.refuse[hopA], kf.refuse[hopB] = true, true
+	release()
 	if kf.has(sharedPrefix) {
 		t.Fatal("setup: the refused install left a route")
 	}

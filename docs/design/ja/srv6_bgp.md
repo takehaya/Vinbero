@@ -125,7 +125,7 @@ IPv6 unicast の経路は kernel の FIB に入れます。経路は peer ごと
 
 BGP の next hop は、そのまま kernel の経路の gateway にします。kernel は直結の network にある gateway だけを受け付けるので、next hop が別の経路の先にある経路 (router を挟んだ iBGP の peer の loopback など) は書き込めません。next hop を直結の gateway まで解決する処理はありません。
 
-interface が down になると、kernel はその interface を通る経路を消します。BGP の session が別の interface で続いていれば peer は経路を送り直さないので、vinberod が main table の変化を見て書き直します。`ipv6_unicast` を設定した neighbor が 1 つも無ければ、監視しません。
+interface が down になると、kernel はその interface を通る経路を消します。BGP の session が別の interface で続いていれば peer は経路を送り直さないので、vinberod が main table の変化を見て書き直します。すべての neighbor の `families` に `ipv6_unicast` が無ければ、監視しません (`families` を省いた neighbor があれば監視します)。
 
 - kernel から経路が消えると、すぐに書き直します。ほかの peer の経路に届く next hop があれば、その経路に切り替わります。どれも書き込めなければ、書き直し待ちになります。ほかのプログラムが消した場合も同じです。
 - gateway を持たない経路 (address を付けたときの connected の経路など、protocol は問いません) が main table に加わると、その中に next hop がある prefix のうち、優先する経路が kernel に無いものを書き込みます。5 分の待ちの間でも、すぐに書き込みます。別の経路に切り替わっていた prefix は、優先する経路に戻ります。

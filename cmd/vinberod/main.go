@@ -1364,11 +1364,12 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 	return peers, nil
 }
 
-// receivesUnicast reports whether a neighbor is configured with ipv6_unicast,
-// the family whose routes go to the kernel.
+// receivesUnicast reports whether a neighbor can send ipv6_unicast, the family
+// whose routes go to the kernel. One without families may: gobgp then uses the
+// unicast family of its address.
 func receivesUnicast(peers []bgp.PeerConfig) bool {
 	return slices.ContainsFunc(peers, func(p bgp.PeerConfig) bool {
-		return slices.Contains(p.Families, bgp.FamilyIPv6Unicast)
+		return len(p.Families) == 0 || slices.Contains(p.Families, bgp.FamilyIPv6Unicast)
 	})
 }
 

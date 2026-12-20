@@ -17,4 +17,7 @@ func TestReceivesUnicast(t *testing.T) {
 	if !receivesUnicast([]bgp.PeerConfig{vpn, both}) {
 		t.Error("false with a neighbor that has ipv6_unicast")
 	}
+	if !receivesUnicast([]bgp.PeerConfig{vpn, {Neighbor: "fd00:1::2"}}) {
+		t.Error("false with a neighbor whose families gobgp chooses")
+	}
 }

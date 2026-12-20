@@ -506,8 +506,9 @@ func TestUnicastFailedWithdrawDuringReplay(t *testing.T) {
 			return nil
 		})
 	})
-	if err != nil || requests.Load() != 1 {
-		t.Errorf("replay = %v, unicast retry requests %d; want 1", err, requests.Load())
+	if err != nil || requests.Load() != 1 || !kf.has(p) {
+		t.Errorf("replay = %v, unicast retry requests %d, route left %v; want 1 request, and the route left to the unicast pass",
+			err, requests.Load(), kf.has(p))
 	}
 	if err := a.ReconcileUnicast(); err != nil || kf.has(p) {
 		t.Errorf("ReconcileUnicast = %v, route left %v; want it removed", err, kf.has(p))
@@ -526,6 +527,9 @@ func TestCleanupFIBEndsPending(t *testing.T) {
 	announceUnicast(a, p)
 	if err := a.CleanupFIB(); err != nil {
 		t.Fatalf("CleanupFIB = %v", err)
+	}
+	if pending, _ := unicastState(a, p); pending {
+		t.Error("still pending after CleanupFIB")
 	}
 	if err := a.ReconcileUnicast(); err != nil {
 		t.Fatalf("ReconcileUnicast = %v", err)

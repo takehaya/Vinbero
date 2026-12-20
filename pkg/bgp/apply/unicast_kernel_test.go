@@ -42,7 +42,12 @@ func TestUnicastKernelRouteGone(t *testing.T) {
 		t.Errorf("pending %v, installed %v, requests %d; want pending and one request", pending, installed, requests.Load())
 	}
 
+	// A prefix that is not installed by this run, but whose earlier route is
+	// gone now, is written at once too.
 	clear(kf.refuse)
+	a.kernelRouteGone(sharedPrefix)
+	wantGateway(t, kf, hopA)
+
 	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
 	a.Apply(unicastWithdrawFrom(fromB, sharedPrefix))
 	before := kf.writes
@@ -110,7 +115,8 @@ func TestUnicastNetworkConnected(t *testing.T) {
 
 // After changes were missed, every prefix is compared with the kernel: a route
 // it lost meanwhile is written, over the path that is left, and one it still
-// holds is not.
+// holds is not, on the preferred path or on another. The preferred path is
+// tried each time, and taken once the kernel takes it.
 func TestUnicastKernelChangesMissed(t *testing.T) {
 	kf := newRefusingFib()
 	a := newUnicastApplier(t, kf, false, zap.NewNop())
@@ -127,6 +133,18 @@ func TestUnicastKernelChangesMissed(t *testing.T) {
 	if n := kf.writes - before; n != 2 {
 		t.Errorf("writes = %d, want 2: the lost prefix over each of its next hops", n)
 	}
+
+	var routes []fib.Route
+	kf.onWrite = func() { routes = append(routes, fib.Route{}) } // writes the kernel takes
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Missed: true}); err != nil || len(routes) != 0 {
+		t.Errorf("kernelRoutesChanged = %v with %d routes written, want none: the kernel holds both", err, len(routes))
+	}
+	wantGateway(t, kf, hopB)
+	clear(kf.refuse)
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Missed: true}); err != nil {
+		t.Fatalf("kernelRoutesChanged = %v", err)
+	}
+	wantGateway(t, kf, hopA)
 }
 
 // failingList is a refusingFib whose routes cannot be listed.

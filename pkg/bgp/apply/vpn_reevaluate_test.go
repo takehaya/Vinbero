@@ -2,11 +2,13 @@ package apply_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/config"
+	"github.com/takehaya/vinbero/pkg/fib"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/server"
 	"github.com/takehaya/vinbero/pkg/vrf"
@@ -105,12 +108,17 @@ type vpnLab struct {
 
 func newVPNLab(t *testing.T) *vpnLab {
 	t.Helper()
+	return newVPNLabWithFib(t, apply.NewFakeFib())
+}
+
+func newVPNLabWithFib(t *testing.T, f fib.Injector) *vpnLab {
+	t.Helper()
 	dp := apply.NewFakeDataPlane()
 	locs := locator.NewManager()
 	bindings := vrfbgp.NewManager()
 	core, logs := observer.New(zapcore.InfoLevel)
 	logger := zap.New(core)
-	a := apply.NewApplier(dp, locs, bindings, apply.NewFakeFib(), sourceLocator, 65100, logger)
+	a := apply.NewApplier(dp, locs, bindings, f, sourceLocator, 65100, logger)
 	rib := &fakeRIB{a: a, routes: map[string]bgp.RouteEvent{}, done: make(chan struct{}, 16)}
 
 	cfg := &config.Config{}
@@ -568,5 +576,39 @@ func TestEVPNSourceLocatorWriteFailureConverges(t *testing.T) {
 	l.replayed()
 	if !l.dp.HasFdb(100, "aa:bb:cc:00:00:01") {
 		t.Fatal("RT2 not written after the retry")
+	}
+}
+
+// refuseOnceFib refuses the first route and hands over the ones it takes.
+type refuseOnceFib struct {
+	fib.Injector
+	refused atomic.Bool
+	taken   chan fib.Route
+}
+
+func (f *refuseOnceFib) Add(r fib.Route) error {
+	if f.refused.CompareAndSwap(false, true) {
+		return errors.New("no route to host")
+	}
+	f.taken <- r
+	return nil
+}
+
+// The server retries a unicast route whose first install failed, without
+// another event.
+func TestServerRetriesUnicastInstall(t *testing.T) {
+	f := &refuseOnceFib{Injector: apply.NewFakeFib(), taken: make(chan fib.Route, 1)}
+	lab := newVPNLabWithFib(t, f)
+	lab.rib.a.Apply(bgp.RouteEvent{
+		Family:  bgp.FamilyIPv6Unicast,
+		Unicast: &bgp.UnicastRoute{Prefix: "2001:db8:9::/64", NextHop: "fd00:1::2"},
+	})
+	select {
+	case r := <-f.taken:
+		if r.Prefix.String() != "2001:db8:9::/64" {
+			t.Errorf("route installed by the retry = %v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the failed install was not retried")
 	}
 }

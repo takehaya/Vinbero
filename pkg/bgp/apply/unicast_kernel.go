@@ -2,11 +2,13 @@ package apply
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
 
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 )
@@ -97,9 +99,10 @@ func (a *Applier) unicastAffected(c netlinkwatch.MainRouteChanges) []netip.Prefi
 	return prefixes
 }
 
-// restoreUnicast writes p's route unless it is the one p prefers and the kernel
-// holds it, and reports whether it did. held is nil when what the kernel holds
-// is not known; the preferred route then counts as held.
+// restoreUnicast writes p's route if it is missing or pending, or moves it to a
+// more preferred path the kernel takes now, and reports whether it wrote one.
+// held is nil when what the kernel holds is not known; the route last written
+// then counts as held.
 func (a *Applier) restoreUnicast(p netip.Prefix, held map[kernelRoute]struct{}) (wrote bool, err error) {
 	u := a.unicast
 	u.mu.Lock()
@@ -107,24 +110,48 @@ func (a *Applier) restoreUnicast(p netip.Prefix, held map[kernelRoute]struct{}) 
 	if len(u.paths[p]) == 0 {
 		return false, nil // withdrawn since the caller listed p
 	}
-	if u.routed(p) {
-		if _, ok := held[kernelRoute{p, u.installed[p]}]; ok || held == nil {
-			return false, nil
-		}
+	nh, installed := u.installed[p]
+	_, pending := u.pending[p]
+	_, has := held[kernelRoute{p, nh}]
+	if installed && !pending && (has || held == nil) {
+		return a.moveToPreferredLocked(p, nh)
 	}
 	err = a.writeUnicastLocked(p)
 	return err == nil, err
 }
 
+// moveToPreferredLocked moves p's route to a path p prefers to the one over nh,
+// which the route uses, and reports whether it did. A next hop the kernel
+// refuses as unreachable leaves the route as it is, so it is not written again.
+// Callers hold a.unicast.mu.
+func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, error) {
+	for _, hop := range a.unicast.nextHops(p) {
+		if hop == nh {
+			break
+		}
+		err := a.fib.Add(unicastRoute(p, hop))
+		switch {
+		case err == nil:
+			a.unicast.installed[p] = hop
+			return true, nil
+		case errors.Is(err, unix.EHOSTUNREACH), errors.Is(err, unix.ENETUNREACH), errors.Is(err, unix.ENETDOWN):
+		default: // what the kernel holds is not known any more
+			err = a.writeUnicastLocked(p)
+			return err == nil, err
+		}
+	}
+	return false, nil
+}
+
 // kernelRouteGone writes p's route again after the kernel reported it removed,
-// over another path's next hop if the first is not reachable any more. A
-// removal this applier made finds p not installed. One that p was installed
-// again since writes the same route once more.
+// over another path's next hop if the first is not reachable any more. After a
+// removal this applier made, p has no path. When p was installed again since,
+// the same route is written once more.
 func (a *Applier) kernelRouteGone(p netip.Prefix) {
 	u := a.unicast
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if _, ok := u.installed[p]; !ok {
+	if len(u.paths[p]) == 0 {
 		return
 	}
 	delete(u.installed, p)

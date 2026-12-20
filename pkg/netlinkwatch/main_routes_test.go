@@ -59,11 +59,11 @@ func TestMainRouteChange(t *testing.T) {
 func byAddr(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) }
 
 // What changes while handle runs is merged for its next call, and a call that
-// fails is repeated after a wait with what it got, except the removals.
+// fails is made up for after a wait.
 func TestWatchMainRoutesHandles(t *testing.T) {
 	inTestNetns(t)
 	defer func(d time.Duration) { netlinksub.MinDelay = d }(netlinksub.MinDelay)
-	netlinksub.MinDelay = 50 * time.Millisecond
+	netlinksub.MinDelay = 300 * time.Millisecond
 
 	calls, release := make(chan MainRouteChanges), make(chan error)
 	stop, err := WatchMainRoutes(t.Context(), zap.NewNop(), func(c MainRouteChanges) error {
@@ -92,12 +92,16 @@ func TestWatchMainRoutesHandles(t *testing.T) {
 	}
 	next() // the link-local network; handle is running from here on
 
-	var want []netip.Prefix
-	for _, s := range []string{"fd00:5::/64", "fd00:6::/64", "fd00:7::/64"} {
-		r := &netlink.Route{LinkIndex: dev.Index, Dst: mustIPNet(t, s), Protocol: unix.RTPROT_STATIC}
+	addConnected := func(prefix string) {
+		t.Helper()
+		r := &netlink.Route{LinkIndex: dev.Index, Dst: mustIPNet(t, prefix), Protocol: unix.RTPROT_STATIC}
 		if err := netlink.RouteAdd(r); err != nil {
 			t.Fatal(err)
 		}
+	}
+	var want []netip.Prefix
+	for _, s := range []string{"fd00:5::/64", "fd00:6::/64", "fd00:7::/64"} {
+		addConnected(s)
 		want = append(want, netip.MustParsePrefix(s))
 	}
 	bgp := &netlink.Route{LinkIndex: dev.Index, Dst: mustIPNet(t, "fd00:8::/64"), Protocol: unix.RTPROT_BGP}
@@ -115,11 +119,21 @@ func TestWatchMainRoutesHandles(t *testing.T) {
 	if !slices.Equal(c.Connected, want) || len(c.Gone) != 1 || c.Missed {
 		t.Errorf("changes during the first call = %+v, want %v connected and one gone", c, want)
 	}
+
+	// A change that arrives after a failed call does not bring forward the call
+	// that makes up for it.
+	failed := time.Now()
 	release <- errors.New("listing failed")
-	c = next()
-	slices.SortFunc(c.Connected, byAddr)
-	if !slices.Equal(c.Connected, want) || len(c.Gone) != 0 {
-		t.Errorf("changes of the repeated call = %+v, want %v connected and none gone", c, want)
+	addConnected("fd00:a::/64")
+	if c := next(); !slices.Equal(c.Connected, []netip.Prefix{netip.MustParsePrefix("fd00:a::/64")}) || c.Missed {
+		t.Errorf("changes after the failed call = %+v, want only the new network", c)
+	}
+	release <- nil
+	if c := next(); !c.Missed {
+		t.Errorf("changes of the repeated call = %+v, want missed ones", c)
+	}
+	if d := time.Since(failed); d < netlinksub.MinDelay {
+		t.Errorf("the failed call was repeated after %v, want at least %v", d, netlinksub.MinDelay)
 	}
 	close(release)
 	stop()
