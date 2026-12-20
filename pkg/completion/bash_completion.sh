@@ -180,7 +180,7 @@ __{{prog}}_descriptor() {
 # or ${name[@]} outside single quotes. A "~" at its start expands too. A "$" is
 # itself before a character that starts no expansion and at the end of the word
 # or of the quotes.
-__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(['\''"@*#?!$`\\-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(['\''"@*#?!$`\\'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
+__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(["@*#?!$`\\-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(['\''"@*#?!$`\\'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
 
 # Matches a word that bash, when it completes a file name, would evaluate beyond
 # $name, ${name} and ${name[0]}: what quotes do not make literal, and, since bash

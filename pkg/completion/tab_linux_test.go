@@ -319,6 +319,7 @@ func TestRealTabResolvesTheProgram(t *testing.T) {
 			{"star in brackets", link("$HOME/a[*]"), `~/"a[*]"/` + p, false},
 			{"dollar before a bracket", link("$HOME/a$]"), `~/a$]/` + p, false},
 			{"dollar before a wide character", link("$HOME/a$€—"), `~/a$€—/` + p, false},
+			{"quoted dollar before a quote", link("$HOME/apps$'xyz"), `"$HOME/apps$'xyz"/` + p, false},
 			{"quoted dollar before an ampersand", link("$HOME/a$&"), `"$HOME/a$&"/` + p, false},
 			{"variable name in single quotes", `mkdir ~/'$cache' && ln -s "$HOME/bin/` + p + `" ~/'$cache'/` + "\nunset cache",
 				`~/'$cache'/` + p, false},
