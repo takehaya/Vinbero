@@ -32,6 +32,9 @@ func TestEndASCacheOfAnotherSidIsNotReported(t *testing.T) {
 	if got := s.snapshotToProto(first, snap); len(got.Segments) != 1 || got.Segments[0] != "fc00:3::a" {
 		t.Errorf("segments of %s = %v, want its own", first, got.Segments)
 	}
+	if got, err := getSid(s, "fc00:2::1"); err != nil || len(got.Segments) != 1 || got.TriggerPrefix != first {
+		t.Errorf("Get by the bare address: %v, %v, want %s with its segment", got, err, first)
+	}
 	if err := s.deleteOneSidFunction(first); err != nil {
 		t.Fatal(err)
 	}

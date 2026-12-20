@@ -1031,18 +1031,19 @@ func (s *SidFunctionServer) SidFunctionGet(
 	if _, _, err := bpf.ParseCIDR(req.Msg.TriggerPrefix); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	snap, ok, err := s.mapOps.GetSidSnapshot(req.Msg.TriggerPrefix)
+	prefix := sidPrefixText(req.Msg.TriggerPrefix)
+	snap, ok, err := s.mapOps.GetSidSnapshot(prefix)
 	if err != nil {
 		// Not NotFound: whether a SID is there is unknown.
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound,
-			fmt.Errorf("no SID function at %s", req.Msg.TriggerPrefix))
+			fmt.Errorf("no SID function at %s", prefix))
 	}
 
 	resp := &v1.SidFunctionGetResponse{
-		SidFunction: s.snapshotToProto(req.Msg.TriggerPrefix, snap),
+		SidFunction: s.snapshotToProto(prefix, snap),
 	}
 
 	return connect.NewResponse(resp), nil
