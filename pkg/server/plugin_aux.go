@@ -183,7 +183,8 @@ func (s *PluginServer) PluginAuxFree(
 // PluginUnregister so a re-register does not surprise the new tenant
 // with the previous tenant's residual state -- callers must opt in.
 // An index a SID still refers to is kept and reported in in_use_indices;
-// purge again once those SIDs are deleted.
+// purge again once those SIDs are deleted. A kept index stays the slot's,
+// so a plugin registered again on that slot inherits it and its SIDs.
 func (s *PluginServer) PluginAuxPurge(
 	ctx context.Context,
 	req *connect.Request[v1.PluginAuxPurgeRequest],
@@ -232,7 +233,8 @@ func (s *PluginServer) PluginAuxPurge(
 // map_type narrows to plugin-owned indices for that map type, and
 // match_slot narrows further to one slot. The owner string carries the
 // version-stamped persisted form so external diff tools see a stable
-// representation independent of in-memory canonicalization.
+// representation independent of in-memory canonicalization, or
+// bpf.AuxOwnerReserved, which is never persisted.
 func (s *PluginServer) PluginAuxList(
 	ctx context.Context,
 	req *connect.Request[v1.PluginAuxListRequest],

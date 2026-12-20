@@ -924,7 +924,8 @@ func (a *indexAllocator) FreeAllByOwner(ownerTag string) int {
 
 // AuxIndexInfo is one entry returned by ListAuxByOwner. Owner uses the
 // persisted (version-stamped) form so callers can feed it straight back
-// into PluginAuxList responses without an extra rewrite step.
+// into PluginAuxList responses without an extra rewrite step;
+// AuxOwnerReserved, never persisted, is returned as it is.
 type AuxIndexInfo struct {
 	Index uint32
 	Owner string
