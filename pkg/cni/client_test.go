@@ -3,6 +3,8 @@ package cni
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +19,8 @@ type fakeVrfClient struct {
 	removeErr error // the context error VrfAcRemove saw
 	vrfs      []*v1.Vrf
 	creates   int
+	deletes   []string
+	deleteErr []*v1.OperationError
 }
 
 func (f *fakeVrfClient) VrfShow(context.Context, *connect.Request[v1.VrfShowRequest]) (*connect.Response[v1.VrfShowResponse], error) {
@@ -26,6 +30,11 @@ func (f *fakeVrfClient) VrfShow(context.Context, *connect.Request[v1.VrfShowRequ
 func (f *fakeVrfClient) VrfCreate(context.Context, *connect.Request[v1.VrfCreateRequest]) (*connect.Response[v1.VrfCreateResponse], error) {
 	f.creates++
 	return connect.NewResponse(&v1.VrfCreateResponse{}), nil
+}
+
+func (f *fakeVrfClient) VrfDelete(_ context.Context, req *connect.Request[v1.VrfDeleteRequest]) (*connect.Response[v1.VrfDeleteResponse], error) {
+	f.deletes = append(f.deletes, req.Msg.GetNames()...)
+	return connect.NewResponse(&v1.VrfDeleteResponse{Errors: f.deleteErr}), nil
 }
 
 func (f *fakeVrfClient) VrfAcRemove(ctx context.Context, _ *connect.Request[v1.VrfAcRemoveRequest]) (*connect.Response[v1.VrfAcRemoveResponse], error) {
@@ -59,28 +68,52 @@ func TestRPCTimeoutIsPerCall(t *testing.T) {
 }
 
 // An existing VRF is left alone (VrfCreate would replace its device facet);
-// another table is refused; a missing or deviceless VRF is created.
+// another table is refused; a missing or deviceless VRF is created, and
+// only the missing one counts as created here.
 func TestEnsureVRF(t *testing.T) {
+	a := &v1.Vrf{Name: "tenant-a", TableId: 100, Ifindex: 7}
 	for _, tc := range []struct {
 		name    string
 		vrfs    []*v1.Vrf
 		creates int
-		wantErr bool
+		created bool
+		wantErr string
 	}{
-		{"missing", nil, 1, false},
-		{"deviceless", []*v1.Vrf{{Name: "tenant-a"}}, 1, false},
-		{"same table", []*v1.Vrf{{Name: "tenant-a", TableId: 100, Ifindex: 7}}, 0, false},
-		{"other table", []*v1.Vrf{{Name: "tenant-a", TableId: 200, Ifindex: 7}}, 0, true},
-		{"other vrf", []*v1.Vrf{{Name: "tenant-b", TableId: 200, Ifindex: 7}}, 1, false},
+		{"missing", nil, 1, true, ""},
+		{"deviceless", []*v1.Vrf{{Name: "tenant-a"}}, 1, false, ""},
+		{"same table", []*v1.Vrf{a}, 0, false, ""},
+		{"other table", []*v1.Vrf{{Name: "tenant-a", TableId: 200, Ifindex: 7}}, 0, false, "exists with table 200"},
+		{"other vrf", []*v1.Vrf{{Name: "tenant-b", TableId: 200, Ifindex: 7}}, 1, true, ""},
+		{"bridge domain without a device", []*v1.Vrf{{Name: "tenant-b", TableId: 100}}, 1, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vrf := &fakeVrfClient{vrfs: tc.vrfs}
 			d := &rpcDaemon{vrf: vrf, timeout: time.Second}
-			err := d.EnsureVRF(context.Background(), "tenant-a", 100)
-			if (err != nil) != tc.wantErr || vrf.creates != tc.creates {
-				t.Errorf("err = %v, creates = %d, want creates %d", err, vrf.creates, tc.creates)
+			created, err := d.EnsureVRF(context.Background(), "tenant-a", 100)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("err = %v, want %q", err, tc.wantErr)
+			}
+			if vrf.creates != tc.creates || created != tc.created {
+				t.Errorf("creates = %d, created %v, want %d, %v", vrf.creates, created, tc.creates, tc.created)
+			}
+			// The check without the lock agrees.
+			ready, rerr := d.VRFReady(context.Background(), "tenant-a", 100)
+			if (rerr != nil) != (tc.wantErr != "") || ready != (err == nil && tc.creates == 0) {
+				t.Errorf("VRFReady = %v, %v", ready, rerr)
 			}
 		})
+	}
+}
+
+func TestDeleteVRF(t *testing.T) {
+	vrf := &fakeVrfClient{}
+	d := &rpcDaemon{vrf: vrf, timeout: time.Second}
+	if err := d.DeleteVRF(context.Background(), "tenant-a"); err != nil || !slices.Equal(vrf.deletes, []string{"tenant-a"}) {
+		t.Errorf("DeleteVRF = %v, deleted %v", err, vrf.deletes)
+	}
+	vrf.deleteErr = []*v1.OperationError{{TriggerPrefix: "tenant-a", Reason: "in use"}}
+	if err := d.DeleteVRF(context.Background(), "tenant-a"); err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Errorf("refused DeleteVRF = %v", err)
 	}
 }
 
@@ -108,7 +141,7 @@ func TestEnsureChecksDoNotDumpLinks(t *testing.T) {
 	}}}}
 	d := &rpcDaemon{vrf: vrf, timeout: time.Second}
 	ctx := context.Background()
-	if err := d.EnsureVRF(ctx, "tenant-a", 100); err != nil || vrf.creates != 0 {
+	if _, err := d.EnsureVRF(ctx, "tenant-a", 100); err != nil || vrf.creates != 0 {
 		t.Fatalf("EnsureVRF = %v, creates %d", err, vrf.creates)
 	}
 	if err := d.EnsureBridgeDomain(ctx, "tenant-a", "br-a", 10); err != nil {

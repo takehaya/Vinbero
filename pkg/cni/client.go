@@ -34,11 +34,13 @@ type Binding struct {
 // idempotent, so a retried ADD or DEL converges.
 type Daemon interface {
 	// VRFReady reports whether vinberod has the VRF on the table, so
-	// EnsureVRF would change nothing; another table is an error.
+	// EnsureVRF would change nothing. Another table is an error.
 	VRFReady(ctx context.Context, name string, tableID uint32) (bool, error)
 	// EnsureVRF creates the kernel VRF unless vinberod already has it
-	// (VRFReady).
-	EnsureVRF(ctx context.Context, name string, tableID uint32) error
+	// (VRFReady). created reports that vinberod had no VRF of the name.
+	EnsureVRF(ctx context.Context, name string, tableID uint32) (created bool, err error)
+	// DeleteVRF deletes a VRF nothing references.
+	DeleteVRF(ctx context.Context, name string) error
 	// BindingReady reports whether the VRF is bound already, so
 	// EnsureBinding would change nothing. An existing binding is kept; it
 	// must agree with b (checkBinding).
@@ -127,29 +129,42 @@ func opErrors(errs []*v1.OperationError) error {
 }
 
 func (d *rpcDaemon) VRFReady(ctx context.Context, name string, tableID uint32) (bool, error) {
+	ready, _, err := d.findVRF(ctx, name, tableID)
+	return ready, err
+}
+
+// findVRF reports whether vinberod has the VRF with a device on the table
+// (ready), and whether it has the VRF at all (known: a bridge domain or ACs
+// without a device).
+func (d *rpcDaemon) findVRF(ctx context.Context, name string, tableID uint32) (ready, known bool, err error) {
 	ctx, cancel := d.bound(ctx)
 	defer cancel()
 	show, err := d.vrf.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: true}))
 	if err != nil {
-		return false, fmt.Errorf("VrfShow: %w", err)
+		return false, false, fmt.Errorf("VrfShow: %w", err)
 	}
 	for _, v := range show.Msg.GetVrfs() {
-		if v.GetName() != name || v.GetIfindex() == 0 {
+		hasDevice := v.GetIfindex() != 0
+		switch {
+		case v.GetName() != name:
 			continue
+		case !hasDevice:
+			known = true
+		case v.GetTableId() != tableID:
+			return false, true, fmt.Errorf("vrf %s exists with table %d, the network configuration says %d", name, v.GetTableId(), tableID)
+		default:
+			ready, known = true, true
 		}
-		if v.GetTableId() != tableID {
-			return false, fmt.Errorf("vrf %s exists with table %d, the network configuration says %d", name, v.GetTableId(), tableID)
-		}
-		return true, nil
 	}
-	return false, nil
+	return ready, known, nil
 }
 
-func (d *rpcDaemon) EnsureVRF(ctx context.Context, name string, tableID uint32) error {
+func (d *rpcDaemon) EnsureVRF(ctx context.Context, name string, tableID uint32) (bool, error) {
 	// VrfCreate on an existing VRF replaces its device facet with the
 	// request's and writes the state file, so it only runs when needed.
-	if ready, err := d.VRFReady(ctx, name, tableID); err != nil || ready {
-		return err
+	ready, known, err := d.findVRF(ctx, name, tableID)
+	if err != nil || ready {
+		return false, err
 	}
 	ctx, cancel := d.bound(ctx)
 	defer cancel()
@@ -157,10 +172,23 @@ func (d *rpcDaemon) EnsureVRF(ctx context.Context, name string, tableID uint32) 
 		Vrfs: []*v1.Vrf{{Name: name, TableId: tableID}},
 	}))
 	if err != nil {
-		return fmt.Errorf("VrfCreate %s: %w", name, err)
+		return false, fmt.Errorf("VrfCreate %s: %w", name, err)
 	}
 	if err := opErrors(resp.Msg.GetErrors()); err != nil {
-		return fmt.Errorf("VrfCreate %s (table %d): %w", name, tableID, err)
+		return false, fmt.Errorf("VrfCreate %s (table %d): %w", name, tableID, err)
+	}
+	return !known, nil
+}
+
+func (d *rpcDaemon) DeleteVRF(ctx context.Context, name string) error {
+	ctx, cancel := d.bound(ctx)
+	defer cancel()
+	resp, err := d.vrf.VrfDelete(ctx, connect.NewRequest(&v1.VrfDeleteRequest{Names: []string{name}}))
+	if err != nil {
+		return fmt.Errorf("VrfDelete %s: %w", name, err)
+	}
+	if err := opErrors(resp.Msg.GetErrors()); err != nil {
+		return fmt.Errorf("VrfDelete %s: %w", name, err)
 	}
 	return nil
 }

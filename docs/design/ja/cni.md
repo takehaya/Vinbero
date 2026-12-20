@@ -82,7 +82,7 @@ ADD は次の順に進みます。
 1. attachment を、アドレス無しで `dataDir` に記録します。network configuration と `CNI_ARGS` を含むので、次の手順の途中で plugin や node が止まっても、DEL と掃除はこの記録で lease を解放できます。CNI の結果を保存していない sandbox に DEL を送らない runtime (containerd) でも、掃除が片付けます。IPAM ADD がエラーを返したときは、この記録を消してエラーを返します。IPAM plugin が応答の前に止まったとき (2 分の期限切れや signal) は、lease を書いた後かもしれないので記録を残し、DEL か掃除が lease を解放します
 2. IPAM ADD で IPv4 アドレスを得て、記録に書き足します。以降で失敗したときは DEL と同じ手順で巻き戻します
 3. veth を作り、pod 側の TX checksum offload を切ってから (`txChecksumOffload: true` なら切りません)、pod 側を設定します。作った直後の確認で失敗したときは、作った veth を消し、IPAM の lease と記録だけを戻します。消す前に veth が消えていても、消えたものとして扱います
-4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます。vinberod は VRF の有無を自分の記録で答えます。device が Vinbero の外で消された場合や別の table で作り直された場合は、次の手順で ADD がその旨のエラーを返します。vinberod を再起動すると、記録にある device を作り直し、その VRF を指す SID も直します
+4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます。この ADD が VRF を作り、その後の bind を vinberod が拒否したときは、作った VRF を消します。誤った `tableId` の VRF が残ると、直した設定の ADD が失敗し続けるためです。vinberod は VRF の有無を自分の記録で答えます。device が Vinbero の外で消された場合や別の table で作り直された場合は、次の手順で ADD がその旨のエラーを返します。vinberod を再起動すると、記録にある device を作り直し、その VRF を指す SID も直します
 5. VRF の device が `tableId` の table を持つ VRF として host にあることを確かめ、host veth を enslave し、`VrfAcAdd`、`DeviceAttach` を呼びます。AC には、veth が消えたら vinberod が外す印 (`remove_with_interface`) を付けます
 6. 最後に VRF table へ /32 と neighbour を入れます。veth が data plane に載ってから広告が出ます
 

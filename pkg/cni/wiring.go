@@ -304,7 +304,9 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 // that find vinberod hung wait for it at once, not one after the other.
 // What is missing is checked again and made under the node lock, so a
 // second first pod checks the binding the first one made instead of binding
-// again (VrfBgpBind replaces an existing binding).
+// again (VrfBgpBind replaces an existing binding). A VRF made here whose
+// binding vinberod refuses is deleted again: it would keep the tableId of a
+// configuration that never worked, and refuse the corrected one.
 func provisionVRF(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
 	b := conf.binding()
 	ready, err := daemon.VRFReady(ctx, conf.VRF, conf.TableID)
@@ -318,10 +320,17 @@ func provisionVRF(ctx context.Context, daemon Daemon, store *Store, conf *NetCon
 		return err
 	}
 	return store.withNodeLock(ctx, func() error {
-		if err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID); err != nil || b == nil {
+		created, err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID)
+		if err != nil || b == nil {
 			return err
 		}
-		return daemon.EnsureBinding(ctx, *b)
+		err = daemon.EnsureBinding(ctx, *b)
+		if err != nil && created && !daemonUnreachable(err) {
+			if derr := daemon.DeleteVRF(ctx, conf.VRF); derr != nil {
+				warnf("vrf %s, created for a binding vinberod refused, stays: %v", conf.VRF, derr)
+			}
+		}
+		return err
 	})
 }
 

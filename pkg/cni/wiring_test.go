@@ -217,8 +217,9 @@ type fakeDaemon struct {
 	circuits map[string]uint32
 	// keepsAC answers VrfAcAdd as a vinberod without remove_with_interface.
 	keepsAC bool
-	// ready: the VRF and its binding are there.
-	ready bool
+	// ready: the VRF and its binding are there; known: the VRF is, without
+	// a device.
+	ready, known bool
 }
 
 // VRFReady and BindingReady find nothing, unless ready is set, so ADDs go on
@@ -232,11 +233,14 @@ func (f *fakeDaemon) VRFReady(ctx context.Context, name string, _ uint32) (bool,
 func (f *fakeDaemon) BindingReady(_ context.Context, b Binding) (bool, error) {
 	return f.ready, f.r.do("rpc vrf-bgp-list %s", b.VRF)
 }
-func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) error {
+func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) (bool, error) {
 	if err := f.r.hang(ctx, "vrf-create"); err != nil {
-		return err
+		return false, err
 	}
-	return f.r.do("rpc vrf-create %s %d", name, table)
+	return !f.known, f.r.do("rpc vrf-create %s %d", name, table)
+}
+func (f *fakeDaemon) DeleteVRF(_ context.Context, name string) error {
+	return f.r.do("rpc vrf-delete %s", name)
 }
 func (f *fakeDaemon) EnsureBinding(_ context.Context, b Binding) error {
 	return f.r.do("rpc vrf-bgp-bind %s %s %s", b.VRF, b.RD, b.Locator)
