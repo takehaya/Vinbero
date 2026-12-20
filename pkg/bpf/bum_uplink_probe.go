@@ -51,6 +51,11 @@ func ProbeUplinkResolver(prog *ebpf.Program) UplinkResolver {
 		if fib < 0 {
 			return BumUplink{}, fmt.Errorf("look up %s for AC %d: %w", net.IP(q.Dst[:]), q.AC, unix.Errno(-fib))
 		}
+		if fib == unix.BPF_FIB_LKUP_RET_FWD_DISABLED {
+			// No answer about the route: the lookup ends before it looks at
+			// one, and no event says when the sysctl is back.
+			return BumUplink{}, fmt.Errorf("look up %s: forwarding is off on AC %d", net.IP(q.Dst[:]), q.AC)
+		}
 		if fib != unix.BPF_FIB_LKUP_RET_SUCCESS && fib != unix.BPF_FIB_LKUP_RET_NO_NEIGH {
 			return BumUplink{}, fmt.Errorf("%w to %s (bpf_fib_lookup returned %d)", errNoUsableRoute, net.IP(q.Dst[:]), fib)
 		}

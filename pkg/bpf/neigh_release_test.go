@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -393,6 +394,10 @@ func TestBumClaimDuringARelease(t *testing.T) {
 	k.unadopted = []int{netlink.FAMILY_V6}
 	claimed := make(chan error, 1)
 	k.beforeReleaseDel = func(NeighTarget) {
+		if bumNeighMu.TryLock() {
+			bumNeighMu.Unlock()
+			t.Error("a claim can get in between the check of the claims and the delete")
+		}
 		go func() {
 			runtime.LockOSThread() // never unlocked: the thread ends with the goroutine
 			if err := netns.Set(ns); err != nil {
@@ -587,6 +592,20 @@ func TestEncapNeighKeeperHoldsReleasesForUnknownUsers(t *testing.T) {
 		sweep(t, k)
 		gone(t, nt)
 	})
+	t.Run("a slot gives it up while another is unsure", func(t *testing.T) {
+		k, nt, _, _ := setup(t)
+		known := true
+		k.bumKnown = func() bool { return known }
+		get := k.neigh.get
+		k.neigh.get = func(ifindex uint32, ip net.IP) (neighEntry, bool, error) {
+			if ifindex == 5 { // the entry to delete: the pass has looked already
+				known = false
+			}
+			return get(ifindex, ip)
+		}
+		sweep(t, k)
+		held(t, nt)
+	})
 	t.Run("a destination written since the walk", func(t *testing.T) {
 		k, nt, main, _ := setup(t)
 		k.res.dumpMain = func() ([]netlink.Route, error) {
@@ -691,6 +710,20 @@ func TestBumKnowsItsNexthops(t *testing.T) {
 			t.Errorf("%s: retry %v, want %v", c.what, got, c.retry)
 		}
 	}
+
+	// The order the keeper relies on: unsure before anything is given up.
+	s.SetNeighRelease(func(uint32, net.IP) {
+		if h.mapOps.bumNeighsKnown() {
+			t.Error("a next hop is given up while the sync still says that it knows them all")
+		}
+	})
+	s.unsure[bdSlot{bd: 4000}] = struct{}{}
+	if err := h.objs.BdPeerMap.Delete(&BdPeerKey{BdId: bumTestBD, Index: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
 	if !linkGone(1<<30) || linkGone(up) {
 		t.Error("linkGone is wrong about a missing or an existing device")
 	}
@@ -729,5 +762,141 @@ func TestRouteSubReportsAnUndecodableRoute(t *testing.T) {
 		case <-deadline:
 			t.Fatal("nothing said that the route changed")
 		}
+	}
+}
+
+// Two bridge domains that share a next hop both record that it could not be
+// kept resolved, so the retry outlasts either one's slot.
+func TestBumSharedNexthopFailureIsEachBDs(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumsh-up")
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, nil, zap.NewNop())
+	calls := 0
+	s.SetNeighKeeper(func(uint32, net.IP) error { calls++; return unix.ENOBUFS })
+	slots := []bumSlot{{index: 0, uplink: up, nexthop: net.ParseIP("fd00::1")}}
+	seen := map[string]error{}
+	s.keepNeighsLocked(1, slots, seen)
+	s.keepNeighsLocked(2, slots, seen)
+	if _, ok := s.neighFailed[2]; !ok || len(s.neighFailed) != 2 || calls != 1 {
+		t.Errorf("failed BDs = %v after %d calls, want both after one", s.neighFailed, calls)
+	}
+}
+
+// A released sync builds no devmap, yet keeps its slots' next hops resolved:
+// its bridge domains replicate in tc.
+func TestBumReleasedSyncKeepsNexthops(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumrs-up")
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	var kept []string
+	var keep error = unix.ENOBUFS
+	s.SetNeighKeeper(func(ifindex uint32, ip net.IP) error { kept = append(kept, neighKey(ifindex, ip)); return keep })
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{neighKey(up, net.ParseIP("fd00::1"))}; !slices.Equal(kept, want) {
+		t.Errorf("kept %v, want %v", kept, want)
+	}
+	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD); got != nil {
+		t.Errorf("a released sync installed %v", got)
+	}
+	if !s.retryPending() {
+		t.Error("a next hop a released sync cannot keep resolved is not tried again")
+	}
+	keep = nil
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	if s.retryPending() {
+		t.Error("a released sync with nothing left to do keeps the retry going")
+	}
+}
+
+// An AC whose forwarding is off has no answer about the route, so it is not
+// taken for "no usable route".
+func TestProbeForwardingOffIsNoAnswer(t *testing.T) {
+	h := newXDPBumHelper(t)
+	inNewNetns(t)
+	linkUp(t, "pfwd-up", "fd00:c::1/64")
+	ac, err := netlink.LinkByName("pfwd-up")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, _ := ParseIPv6("fd00:c::1")
+	dst, _ := ParseIPv6("fd00:c::2")
+	other, _ := ParseIPv6("fd00:e::2")
+	probe := ProbeUplinkResolver(h.objs.BumUplinkProbe)
+	q := UplinkQuery{AC: uint32(ac.Attrs().Index), Src: src, Dst: other}
+	if _, err := probe(q); !errors.Is(err, errNoUsableRoute) {
+		t.Errorf("lookup without a route: %v, want errNoUsableRoute", err)
+	}
+	if err := os.WriteFile("/proc/sys/net/ipv6/conf/pfwd-up/forwarding", []byte("0"), 0); err != nil {
+		t.Skip(err)
+	}
+	if err := os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("0"), 0); err != nil {
+		t.Skip(err)
+	}
+	q.Dst = dst
+	if _, err := probe(q); err == nil || errors.Is(err, errNoUsableRoute) {
+		t.Errorf("lookup with forwarding off: %v, want an error that is not errNoUsableRoute", err)
+	}
+}
+
+// What says that an entry is still vinberod's: an entry replaced without
+// extern_learn keeps protocol 240 in the kernel, and is not. On an IPv6 tunnel
+// the address is the entry's, not the tunnel's remote.
+func TestNeighOwnershipAfterAReplacement(t *testing.T) {
+	inNewNetns(t)
+	ifindex := dummyIfindex(t, "nrepl0")
+	l, err := netlink.LinkByIndex(int(ifindex))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetARPOn(l); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(l); err != nil {
+		t.Fatal(err)
+	}
+	ip := net.ParseIP("fe80::1")
+	if err := setNeighManaged(ifindex, ip, neighNew); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := getNeighbour(ifindex, ip); err != nil || !n.ours() {
+		t.Fatalf("a new entry: %+v, %v; want vinberod's", n, err)
+	}
+	if err := netlink.NeighSet(&netlink.Neigh{
+		LinkIndex: int(ifindex), Family: netlink.FAMILY_V6, IP: ip, State: netlink.NUD_NONE, FlagsExt: netlink.NTF_EXT_MANAGED,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := getNeighbour(ifindex, ip); err != nil || n.ours() {
+		t.Errorf("an entry someone replaced: %+v, %v; want it not vinberod's", n, err)
+	}
+
+	tun := &netlink.Ip6tnl{LinkAttrs: netlink.LinkAttrs{Name: "nrepl1"}, Local: net.ParseIP("fd00::a"), Remote: net.ParseIP("fd00::b")}
+	if err := netlink.LinkAdd(tun); err != nil {
+		t.Skipf("no ip6tnl here: %v", err)
+	}
+	tl, err := netlink.LinkByName("nrepl1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(tl); err != nil {
+		t.Fatal(err)
+	}
+	dev := uint32(tl.Attrs().Index)
+	if err := setNeighManaged(dev, ip, neighNew); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok, err := getNeighbour(dev, ip); err != nil || !ok || !n.IP.Equal(ip) {
+		t.Errorf("an entry on an IPv6 tunnel: %+v found %v, %v; want address %s", n, ok, err, ip)
 	}
 }

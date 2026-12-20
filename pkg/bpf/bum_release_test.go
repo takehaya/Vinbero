@@ -117,7 +117,7 @@ func TestBumDevmapSyncReleaseStopsRebuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := &bdBuild{bd: bumTestBD, flood: flood, local: local}
-	if err := s.installLocked([]*bdBuild{b}, map[string]struct{}{}); err != nil {
+	if err := s.installLocked([]*bdBuild{b}, map[string]error{}); err != nil {
 		t.Fatalf("installLocked after Release: %v", err)
 	}
 	if got := devmapEntries(t, objs.BumFloodMap, bumTestBD); got != nil {

@@ -305,6 +305,10 @@ func (s *BumDevmapSync) releaseUnusedNeighsLocked() {
 			}
 		}
 	}
+	// Before any release: the keeper looks at this after it finds no claim,
+	// so it does not take a next hop released here for unused while another
+	// slot may still use it (releaseLocked).
+	s.neighsKnown.Store(s.scanned && !s.scanFailed && len(s.unread) == 0 && len(s.unsure) == 0)
 	if s.releaseNeigh != nil {
 		for key, up := range s.kept {
 			if _, still := now[key]; !still {
@@ -313,7 +317,6 @@ func (s *BumDevmapSync) releaseUnusedNeighsLocked() {
 		}
 	}
 	s.kept = now
-	s.neighsKnown.Store(s.scanned && !s.scanFailed && len(s.unread) == 0 && len(s.unsure) == 0)
 }
 
 // devmapVal is struct bpf_devmap_val as written from userspace.
@@ -335,7 +338,7 @@ func (s *BumDevmapSync) SyncBD(bdID uint16) error {
 		s.unread[bdID] = struct{}{}
 		return s.failBDLocked(bdID, err)
 	}
-	seen := map[string]struct{}{}
+	seen := map[string]error{}
 	b, err := s.buildBDLocked(bdID, acs[bdID], seen)
 	if err != nil || b == nil {
 		return err
@@ -653,7 +656,7 @@ func deviceGone(err error, ifindex uint32) bool {
 
 // buildBDLocked builds the devmaps of one BD. A BD that gets no devmap is
 // cleared right away, and the build is nil.
-func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, seen map[string]struct{}) (*bdBuild, error) {
+func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, seen map[string]error) (*bdBuild, error) {
 	if s.modeOf(bdID) != BumModeXDP || len(acs) == 0 {
 		return nil, s.clearBDLocked(bdID, "")
 	}
@@ -802,13 +805,16 @@ func linkGone(ifindex uint32) bool {
 // installLocked swaps the builds' devmaps in. In native XDP every device
 // they send to gets its bum_tx_map entry first (SetNativeXDP); a BD whose
 // device finds no room there runs in tc mode instead. Builds are closed.
-func (s *BumDevmapSync) installLocked(builds []*bdBuild, seen map[string]struct{}) error {
+func (s *BumDevmapSync) installLocked(builds []*bdBuild, seen map[string]error) error {
 	defer func() {
 		for _, b := range builds {
 			b.close()
 		}
 	}()
 	if s.released {
+		for _, b := range builds { // the tc path still uses them
+			s.keepNeighsLocked(b.bd, b.slots, seen)
+		}
 		return nil
 	}
 	failed := map[uint16]error{}
@@ -890,7 +896,7 @@ func (s *BumDevmapSync) failBDLocked(bdID uint16, err error) error {
 // one of whose lookups failed (unsure), left out or not, keeps its earlier
 // ones as well. seen dedupes the (device, next hop) pairs of one rebuild: each
 // is a dump of the device's neighbours.
-func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[string]struct{}) {
+func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[string]error) {
 	if s.keepNeigh == nil {
 		return
 	}
@@ -919,13 +925,14 @@ func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[st
 	s.neighsOf[bd] = now
 }
 
-func (s *BumDevmapSync) keepOneNeigh(bd, index uint16, up BumUplink, seen map[string]struct{}) {
+func (s *BumDevmapSync) keepOneNeigh(bd, index uint16, up BumUplink, seen map[string]error) {
 	key := neighKey(up.Ifindex, up.Nexthop)
-	if _, dup := seen[key]; dup {
-		return
+	err, dup := seen[key]
+	if !dup {
+		err = s.keepNeigh(up.Ifindex, up.Nexthop)
+		seen[key] = err // each BD that uses it records the failure
 	}
-	seen[key] = struct{}{}
-	if err := s.keepNeigh(up.Ifindex, up.Nexthop); err != nil {
+	if err != nil {
 		s.neighFailed[bd] = struct{}{} // the watch tries again (retryPending)
 		s.logger.Debug("xdp BUM: cannot keep a flood slot's next hop resolved",
 			zap.Uint16("bd_id", bd), zap.Uint16("index", index), zap.Error(err))
@@ -1068,7 +1075,7 @@ func (s *BumDevmapSync) SyncAll() error {
 	var (
 		errs   []error
 		builds []*bdBuild
-		seen   = map[string]struct{}{}
+		seen   = map[string]error{}
 	)
 	for bd := range bds {
 		b, err := s.buildBDLocked(bd, acs[bd], seen)
@@ -1223,17 +1230,20 @@ func (s *BumDevmapSync) uplinkResyncRose() bool {
 const bumExcludedRetry = 30 * time.Second
 
 // retryPending reports whether a rebuild could bring something back: a
-// build, a lookup or a scan of the maps that failed, a next hop that could not
-// be kept resolved, a slot left out, a BD whose ACs disagree. A BD that xdp mode cannot serve for its configuration cannot:
-// its slots stay recorded, so they warn once, but only a BD that may return
-// counts.
+// build, a lookup or a scan of the maps that failed, a next hop that could
+// not be kept resolved, a slot left out, a BD whose ACs disagree. A BD that
+// xdp mode cannot serve for its configuration cannot come back: its slots
+// stay recorded, so they warn once, but only a BD that may return counts.
 func (s *BumDevmapSync) retryPending() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.scanFailed || len(s.unread) > 0 || len(s.unsure) > 0 || len(s.neighFailed) > 0 {
+		return true // the next hops matter on the tc path too
+	}
 	if s.released {
 		return false // nothing is built any more
 	}
-	if s.scanFailed || len(s.failed) > 0 || len(s.unsure) > 0 || len(s.neighFailed) > 0 {
+	if len(s.failed) > 0 {
 		return true
 	}
 	for key := range s.excluded {

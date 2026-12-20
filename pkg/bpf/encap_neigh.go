@@ -467,9 +467,12 @@ type neighEntry struct {
 
 // ours reports whether the entry is still the managed one vinberod made
 // (neighProtocol). NUD_NOARP alone does not say otherwise: an entry on a
-// device without ARP starts in it. A permanent one was set by someone since.
+// device without ARP starts in it. A permanent one, and one that lost the
+// extern_learn vinberod sets, was replaced by someone since: the kernel keeps
+// the protocol of an entry when the new one names none.
 func (n neighEntry) ours() bool {
-	return n.Protocol == neighProtocol && neighManaged(n.Neigh) && n.State&netlink.NUD_PERMANENT == 0
+	return n.Protocol == neighProtocol && neighManaged(n.Neigh) && n.Flags&netlink.NTF_EXT_LEARNED != 0 &&
+		n.State&netlink.NUD_PERMANENT == 0
 }
 
 // listNeighbours lists the neighbour entries of family on ifindex (every
@@ -511,6 +514,9 @@ func getNeighbour(ifindex uint32, ip net.IP) (neighEntry, bool, error) {
 	return n, err == nil, err
 }
 
+// decodeNeighbour decodes a neighbour message. The address is NDA_DST's: on
+// an IPv6 tunnel device the library puts the link-layer address, the tunnel's
+// remote, in its place.
 func decodeNeighbour(m []byte) (neighEntry, error) {
 	n, err := netlink.NeighDeserialize(m)
 	if err != nil {
@@ -522,7 +528,10 @@ func decodeNeighbour(m []byte) (neighEntry, error) {
 		return neighEntry{}, err
 	}
 	for _, a := range attrs {
-		if a.Attr.Type == netlink.NDA_PROTOCOL && len(a.Value) >= 1 {
+		switch {
+		case a.Attr.Type == netlink.NDA_DST:
+			e.IP = net.IP(a.Value)
+		case a.Attr.Type == netlink.NDA_PROTOCOL && len(a.Value) >= 1:
 			e.Protocol = a.Value[0]
 		}
 	}
@@ -915,8 +924,9 @@ const (
 
 // keeperRetry runs again a pass or sweep that failed. What one could not
 // finish waits in the keeper (unresolved, recheck, reprobe) for the retry or
-// the next sweep; a pass an event asks for meanwhile does not resolve the
-// destinations again, though it checks every entry as each pass does. The retry of a pass is a pass (retryPass),
+// the next sweep; an event meanwhile does not end the wait. A pass resolves
+// the waiting destinations again only for a route change that has it resolve
+// the whole set. The retry of a pass is a pass (retryPass),
 // and a sweep that only a sweep can finish (errNeedsSweep) is retried as one.
 // The wait doubles with each failed retry, from encapNeighRetryMin to
 // encapNeighRetryMax, and a sweep or retry that succeeds resets it. Only the
@@ -1489,6 +1499,9 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 	if _, bum := bumNeighClaims.Load(key); bum {
 		delete(k.owned, key) // the BUM flood slots hold it now
 		return nil
+	}
+	if !k.bumKnown() {
+		return nil // given up just now, while another slot may use it
 	}
 	if err != nil {
 		return fmt.Errorf("read the neighbour %s on %d: %w", t.IP, t.Ifindex, err) // still owned: retried later
