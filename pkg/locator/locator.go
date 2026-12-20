@@ -80,10 +80,25 @@ var (
 // commit hundreds of megabytes.
 const maxFunctionLenBits = 24
 
-// Validate checks structural invariants before the locator is registered.
-// It does not check uniqueness or runtime conflicts -- the manager handles
-// those.
+// Validate checks a locator before it is registered: its structure, and that
+// its prefix is not IPv4-mapped. Such a prefix would mint SIDs that the SID
+// API refuses to install (bpf.ValidateSIDPrefix) and the data plane never
+// sees as destinations. It does not check uniqueness or runtime conflicts --
+// the manager handles those.
 func (l *Locator) Validate() error {
+	if err := l.ValidateStored(); err != nil {
+		return err
+	}
+	if l.Prefix.Addr().Is4In6() {
+		return fmt.Errorf("%w: prefix must not be IPv4-mapped", ErrInvalidLocator)
+	}
+	return nil
+}
+
+// ValidateStored checks the structural invariants alone, for a locator read
+// back from a state file: an earlier version registered IPv4-mapped prefixes,
+// and one of those must not stop the daemon from starting.
+func (l *Locator) ValidateStored() error {
 	if err := l.validateNameAndPrefix(); err != nil {
 		return err
 	}
@@ -106,12 +121,6 @@ func (l *Locator) validateNameAndPrefix() error {
 	}
 	if !l.Prefix.IsValid() || !l.Prefix.Addr().Is6() {
 		return fmt.Errorf("%w: prefix must be a valid IPv6 prefix", ErrInvalidLocator)
-	}
-	// An IPv4-mapped prefix would mint SIDs that the SID API refuses to
-	// install (bpf.ValidateSIDPrefix) and the data plane never sees as
-	// destinations.
-	if l.Prefix.Addr().Is4In6() {
-		return fmt.Errorf("%w: prefix must not be IPv4-mapped", ErrInvalidLocator)
 	}
 	return nil
 }
