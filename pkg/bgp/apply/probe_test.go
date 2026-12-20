@@ -273,6 +273,19 @@ func TestProberWiring_ReprobeKeepsGroupWhoseTriggerWriteFailed(t *testing.T) {
 	if len(got) != 2 || steered < 0 || !slices.Equal(got[steered].Segments, transport[:1]) {
 		t.Errorf("registration after the policy change = %+v, want both members, one over %v", got, transport[:1])
 	}
+
+	// A new member set: the group write succeeds, the trigger's still fails.
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:3", "fd00:1:1:c::", "fd00::4", false))
+	better := []netip.Addr{netip.MustParseAddr("fd00:ee::9"), netip.MustParseAddr("fd00:ee::a")}
+	a.ApplyLocalSRPolicy(LocalSRPolicy(100, endpoint, better, 300), false)
+	got, ok = fp.registered[groupID]
+	if !ok {
+		t.Fatal("policy change unregistered a group written with its new members")
+	}
+	steered = slices.IndexFunc(got, func(tg prober.Target) bool { return len(tg.Segments) > 0 })
+	if len(got) != 3 || steered < 0 || !slices.Equal(got[steered].Segments, better[:1]) {
+		t.Errorf("registration after the second policy change = %+v, want three members, one over %v", got, better[:1])
+	}
 }
 
 func TestProberWiring_UnparseableNextHopIsUnprobeable(t *testing.T) {

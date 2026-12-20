@@ -445,6 +445,37 @@ func TestVPNGroup_PathLeftOutIsReplayedWhenRoomFrees(t *testing.T) {
 	}
 }
 
+// A path pushed out at the bound by one that comes before it is left out like
+// one refused: once a withdraw makes room the applier asks for a replay, which
+// delivers it again.
+func TestVPNGroup_PathPushedOutIsReplayedWhenRoomFrees(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	var asked [][]bgp.Family
+	a.SetCapacityRetry(func(f []bgp.Family) { asked = append(asked, f) })
+	fillPathBound(a, "10.0.0.0/24")
+	last := maxPathsPerDest - 1
+	pushedOut := vpnEvent("10.0.0.0/24", fmt.Sprintf("65000:%d", last), fmt.Sprintf("fd00:1:1:1%02x::", last), fmt.Sprintf("fd00::%x", last+1), false)
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:900", "fd00:1:1:0::", "fd00::900", false))
+	dk := vpnDestKey{family: bgp.FamilyVPNv4, prefix: "10.0.0.0/24"}
+	pushedKey := vpnPathKey{rd: fmt.Sprintf("65000:%d", last), source: pushedOut.Source}
+	if _, ok := a.vpnGroups.dests[dk].paths[pushedKey]; ok {
+		t.Fatal("the path that comes last was not pushed out")
+	}
+	if len(asked) != 0 {
+		t.Fatalf("asked for %v before there was room", asked)
+	}
+
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:0", "fd00:1:1:100::", "fd00::1", true))
+	if len(asked) != 1 || !slices.Equal(asked[0], []bgp.Family{bgp.FamilyVPNv4}) {
+		t.Fatalf("asked for %v after the withdraw made room, want a replay of vpnv4", asked)
+	}
+	a.Apply(pushedOut) // what the replay delivers again
+	if _, ok := a.vpnGroups.dests[dk].paths[pushedKey]; !ok {
+		t.Fatal("the path delivered again by the replay was not taken")
+	}
+}
+
 // A prefix refused at maxTrackedVPNDests is not recorded. Once a prefix is
 // retired the applier asks for a replay of the refused family, which
 // delivers the prefix again, and it is written.
