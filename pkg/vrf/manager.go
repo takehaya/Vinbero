@@ -144,18 +144,27 @@ type VRF struct {
 type Manager struct {
 	mu           sync.RWMutex
 	l3mdevKeeper L3mdevRuleKeeper
-	// l3mdevMapping is the ingress mapping the last reconcile programmed,
-	// for KeepL3mdevRule between reconciles.
-	l3mdevMapping map[bpf.IngressACKey]uint32
-	byName        map[string]*VRF
-	byID          map[uint32]string
-	nextID        uint32
-	policy        Policy
+	// mapping is the content of ingress_vrf_map, nil before the first
+	// reconcile. It is replaced, never changed; guarded by mu.
+	mapping map[bpf.IngressACKey]uint32
+	byName  map[string]*VRF
+	byID    map[uint32]string
+	nextID  uint32
+	policy  Policy
 	// runtimeACs are the ACs added over the API that have resolved at least
-	// once (MarkRuntimeAC). Unlike config-declared ACs, one whose interface
-	// disappears is skipped by Reconcile, and they are what Save persists.
+	// once (MarkRuntimeAC). Unlike a config-declared AC, one whose interface
+	// is already gone at start is skipped by Reconcile, and they are what
+	// Save persists.
 	runtimeACs map[runtimeACKey]struct{}
-	logger     *zap.Logger
+	// programmed is the ifindex the data plane last got for each AC, of the
+	// config or the API, and 0 once Reconcile found that interface gone. An
+	// AC without an entry has never resolved, so a missing interface is an
+	// error for it. Reconcile replaces the map; guarded by mu.
+	programmed map[runtimeACKey]uint32
+	// ifindexExists tells a deleted interface from a renamed one
+	// (IfindexExists; tests replace it).
+	ifindexExists func(ifindex uint32) (bool, error)
+	logger        *zap.Logger
 	// store receives the persistent state on Save; nil until SetStore. dirty
 	// says the state changed since the last successful Save, guarded by mu.
 	// saveMu spans the snapshot and the write so an older snapshot cannot
@@ -183,7 +192,7 @@ type Manager struct {
 	// sets restoreDone. Guarded by mu.
 	restored    map[string]struct{}
 	restoreDone bool
-	// goneMu guards goneACs, the runtime ACs Reconcile has already warned
+	// goneMu guards goneACs, the ACs Reconcile has already warned
 	// about, so a stale AC is reported once rather than on every reconcile.
 	goneMu  sync.Mutex
 	goneACs map[runtimeACKey]struct{}
@@ -221,8 +230,9 @@ func NewManager() *Manager {
 		byID:   make(map[uint32]string),
 		nextID: 1,
 
-		runtimeACs: make(map[runtimeACKey]struct{}),
-		logger:     zap.NewNop(),
+		runtimeACs:    make(map[runtimeACKey]struct{}),
+		ifindexExists: IfindexExists,
+		logger:        zap.NewNop(),
 
 		unsavedDeletes: make(map[string]uint64),
 		configOrigin:   make(map[string]struct{}),
@@ -542,7 +552,8 @@ func (m *Manager) RemoveAC(name string, ac AC) (removed bool) {
 
 // MarkRuntimeAC records that an AC added over the API has resolved: a pod veth
 // behind such an AC can vanish before its owner removes the AC, and that must
-// not fail every other VRF's reconcile. Config-declared ACs are never marked.
+// not fail every other VRF's reconcile, the first one after a restart
+// included. Config-declared ACs are never marked.
 // removeWithInterface says whether Reconcile removes the AC once its
 // interface is gone (for an owner that adds the AC again whenever it creates
 // the interface) or skips it until it is removed; the last call decides.
@@ -578,6 +589,15 @@ func (m *Manager) IsRuntimeAC(name string, ac AC) bool {
 	return ok
 }
 
+// SkippedAC reports whether the last reconcile left the AC out of the data
+// plane because its interface was gone.
+func (m *Manager) SkippedAC(name string, ac AC) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	idx, ok := m.programmed[runtimeACKey{name, ac}]
+	return ok && idx == 0
+}
+
 // Delete removes a VRF. A no-op when absent. Its id is not used again.
 func (m *Manager) Delete(name string) {
 	m.mu.Lock()
@@ -610,6 +630,7 @@ func (m *Manager) deleteLocked(name string, v *VRF) {
 	for _, ac := range v.ACs {
 		delete(m.runtimeACs, runtimeACKey{name, ac})
 	}
+	maps.DeleteFunc(m.programmed, func(key runtimeACKey, _ uint32) bool { return key.vrf == name })
 	delete(m.configOrigin, name)
 	m.deleteSeq++
 	m.unsavedDeletes[name] = m.deleteSeq
@@ -904,8 +925,8 @@ func (m *Manager) RestoreDone() bool {
 // it, and reports that VRF. A record that names a VRF the manager no longer
 // has is dropped too, and reports nothing released: no VRF holds the AC.
 // The config uses it to take an AC over: from then on the AC is
-// config-declared, so an interface that does not resolve is an error again,
-// and it can move to the VRF the config names.
+// config-declared, so an interface missing at start is an error again, and it
+// can move to the VRF the config names.
 func (m *Manager) ReleaseRuntimeAC(ac AC) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1344,20 +1365,16 @@ func (m *Manager) SetL3mdevRuleKeeper(k L3mdevRuleKeeper) {
 // VRF now needs the l3mdev rule (or, opted out, its warning).
 func (m *Manager) KeepL3mdevRule() {
 	snaps, _ := m.reconcileSnapshot()
-	m.mu.RLock()
-	mapping := m.l3mdevMapping
-	m.mu.RUnlock()
-	m.keepL3mdevRule(snaps, mapping)
+	m.keepL3mdevRule(snaps, m.ingressMapping())
 }
 
 // keepL3mdevRule hands the keeper the VRFs with a kernel device, split as
 // L3mdevRuleKeeper says. An AC counts while it is in mapping (one whose
 // interface is gone does not).
 func (m *Manager) keepL3mdevRule(snaps []acSnapshot, mapping map[bpf.IngressACKey]uint32) {
-	m.mu.Lock()
+	m.mu.RLock()
 	k := m.l3mdevKeeper
-	m.l3mdevMapping = mapping
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	if k == nil {
 		return
 	}
@@ -1404,10 +1421,12 @@ func addTable(tables []uint32, t uint32) []uint32 {
 // single owner of ingress_vrf_map it does a full make-before-break replace
 // without colliding with other writers. An unresolvable interface is fatal so
 // a misconfigured AC surfaces rather than silently disappearing. The
-// exception is a runtime AC whose interface is gone: it is skipped with a
-// warning and kept until VrfAcRemove, or, if it goes with its interface
-// (MarkRuntimeAC), removed and the state saved once the data plane no longer
-// has it, so a failed map write removes nothing.
+// exception is an AC whose interface is gone after an earlier reconcile
+// programmed it, or at any time for a runtime AC: one such AC must not fail
+// the changes of all the others. It is skipped with a warning and kept, so it
+// takes effect again at the first reconcile after the interface is back, or,
+// if it goes with its interface (MarkRuntimeAC), removed and the state saved
+// once the data plane no longer has it, so a failed map write removes nothing.
 func (m *Manager) Reconcile(resolve func(string) (uint32, error), prog Programmer) error {
 	saved, err := m.ReconcileLater(resolve, prog)
 	if err != nil {
@@ -1427,19 +1446,22 @@ func (m *Manager) Reconcile(resolve func(string) (uint32, error), prog Programme
 func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Programmer) (saved func() error, err error) {
 	done := func() error { return nil }
 	snaps, pol := m.reconcileSnapshot()
-	mapping, gone, err := m.resolveACs(snaps, resolve)
+	res, err := m.resolveACs(snaps, resolve)
 	if err != nil {
 		return done, err
 	}
-	enabled := pol.DefaultDeny || keepsAnAC(snaps, gone)
-	if err := prog.SetIngressVrf(mapping); err != nil {
+	enabled := pol.DefaultDeny || keepsAnAC(snaps, res.gone)
+	if err := prog.SetIngressVrf(res.mapping); err != nil {
 		return done, err
 	}
+	m.setIngressMapping(res.mapping)
 	if err := prog.SetIngressPolicy(enabled, pol.DefaultDeny, pol.DenyAction); err != nil {
+		m.updateProgrammed(res.programmed)
 		return done, err
 	}
-	m.keepL3mdevRule(snaps, mapping)
-	if len(gone) > 0 && m.dropGoneACs(gone) {
+	m.setProgrammed(res.programmed)
+	m.keepL3mdevRule(snaps, res.mapping)
+	if len(res.gone) > 0 && m.dropGoneACs(res.gone) {
 		return m.SaveLater(), nil
 	}
 	return done, nil
@@ -1464,10 +1486,12 @@ type acSnapshot struct {
 	name string
 	id   uint32
 	acs  []AC
-	// runtime marks the ACs a vanished interface does not make fatal, and
-	// withIf those of them that go with their interface.
+	// runtime marks the runtime ACs, and withIf those of them that go with
+	// their interface.
 	runtime map[AC]bool
 	withIf  map[AC]bool
+	// programmed holds the Manager's programmed entries of the ACs.
+	programmed map[AC]uint32
 	// device is whether the VRF has a kernel device, table its table, and
 	// l3mdevOn and l3mdevOptOut whether it sets enable_l3mdev_rule to true
 	// or to false.
@@ -1494,7 +1518,7 @@ func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
 	snaps := make([]acSnapshot, 0, len(names))
 	for _, name := range names {
 		v := m.byName[name]
-		s := acSnapshot{name: v.Name, id: v.ID, acs: append([]AC(nil), v.ACs...), runtime: map[AC]bool{}, withIf: map[AC]bool{}}
+		s := acSnapshot{name: v.Name, id: v.ID, acs: append([]AC(nil), v.ACs...), runtime: map[AC]bool{}, withIf: map[AC]bool{}, programmed: map[AC]uint32{}}
 		if v.Device != nil {
 			s.device, s.table = true, v.Device.TableID
 			s.l3mdevOn, s.l3mdevOptOut = v.Device.EnableL3mdevRule, v.Device.L3mdevRuleOptOut
@@ -1504,52 +1528,190 @@ func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
 				s.runtime[ac] = true
 				s.withIf[ac] = slices.Contains(v.RemoveWithInterface, ac)
 			}
+			if idx, ok := m.programmed[runtimeACKey{v.Name, ac}]; ok {
+				s.programmed[ac] = idx
+			}
 		}
 		snaps = append(snaps, s)
 	}
 	return snaps, m.policy
 }
 
-// resolveACs maps every AC of the snapshot to its {ifindex, vlan} key. It
-// returns the runtime ACs whose interface is gone and that go with it apart;
-// the other runtime ACs whose interface is gone are skipped with a warning
-// the first time.
-func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error)) (map[bpf.IngressACKey]uint32, []runtimeACKey, error) {
-	mapping := make(map[bpf.IngressACKey]uint32)
-	var gone []runtimeACKey
+// resolvedACs is what resolveACs found.
+type resolvedACs struct {
+	// mapping is the content of ingress_vrf_map.
+	mapping map[bpf.IngressACKey]uint32
+	// gone are the runtime ACs to remove with their interface.
+	gone []runtimeACKey
+	// programmed is the Manager's programmed once mapping is written. The
+	// ACs in gone are not in it: added again, each is a new one.
+	programmed map[runtimeACKey]uint32
+	// configSkipped: an AC of the config is left out.
+	configSkipped bool
+}
+
+func (r resolvedACs) equal(o resolvedACs) bool {
+	return maps.Equal(r.programmed, o.programmed) && slices.Equal(r.gone, o.gone)
+}
+
+// resolveTries bounds how often resolveACs resolves the ACs. A run takes
+// milliseconds, so it is far more than the pods that come and go meanwhile
+// need.
+const resolveTries = 10
+
+// resolveACs maps every AC of the snapshot to its {ifindex, vlan} key. An AC
+// whose interface is gone is left out of the mapping (mayBeGone) or fails the
+// whole reconcile. The names are looked up one after another, so while
+// interfaces come, go or swap names an AC can look gone next to others that
+// resolved to what is there later. So once a run leaves out an AC of the
+// config, a result counts only when the run before gave the same. One that
+// leaves out runtime ACs only counts at once, and the next reconcile has the
+// rest.
+func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error)) (resolvedACs, error) {
 	prev, confirm := m.lastResolved()
-	r := &acResolver{resolve: resolve, prev: prev, confirm: confirm, next: map[string]uint32{}}
+	var last *resolvedACs
+	for range resolveTries {
+		r := &acResolver{resolve: resolve, prev: prev, confirm: confirm, next: map[string]uint32{}}
+		res, err := m.resolveACsOnce(snaps, r)
+		if err != nil {
+			return resolvedACs{}, err
+		}
+		if last == nil && !res.configSkipped || last != nil && res.equal(*last) {
+			m.setResolved(r.next)
+			m.noteSkipped(snaps, res.programmed)
+			return res, nil
+		}
+		last = &res
+	}
+	return resolvedACs{}, errors.New("vrf: the interfaces of the ACs keep changing")
+}
+
+func (m *Manager) resolveACsOnce(snaps []acSnapshot, r *acResolver) (resolvedACs, error) {
+	res := resolvedACs{mapping: map[bpf.IngressACKey]uint32{}, programmed: map[runtimeACKey]uint32{}}
 	for _, s := range snaps {
 		for _, ac := range s.acs {
 			key := runtimeACKey{s.name, ac}
 			idx, err := r.ifindex(ac.Interface)
-			if errors.Is(err, ErrInterfaceGone) && s.runtime[ac] {
-				if s.withIf[ac] {
-					gone = append(gone, key)
-				} else if m.noteGone(key, true) {
-					m.logger.Warn("Skipping AC whose interface is gone until it is removed (vbctl vrf ac-remove)",
-						zap.String("vrf", s.name), zap.String("interface", ac.Interface), zap.Uint16("vlan", ac.VLAN))
+			if errors.Is(err, ErrInterfaceGone) {
+				err = m.mayBeGone(s, ac, err)
+				if err == nil {
+					res.configSkipped = res.configSkipped || !s.runtime[ac]
+					if s.withIf[ac] {
+						res.gone = append(res.gone, key)
+					} else {
+						res.programmed[key] = 0
+					}
+					continue
 				}
-				continue
 			}
 			if err != nil {
-				return nil, nil, fmt.Errorf("vrf %q: resolve %q: %w", s.name, ac.Interface, err)
+				return resolvedACs{}, fmt.Errorf("vrf %q: resolve %q: %w", s.name, ac.Interface, err)
 			}
-			m.noteGone(key, false)
 			// AddAC blocks the same {interface, vlan} across VRFs, but two
 			// distinct interface names can still resolve to one ifindex; surface
 			// that as a fatal config error rather than letting classification
 			// depend on iteration order.
 			mk := bpf.IngressACKey{Ifindex: idx, VlanId: ac.VLAN}
-			if owner, dup := mapping[mk]; dup && owner != s.id {
-				return nil, nil, fmt.Errorf("vrf %q: ingress {ifindex %d, vlan %d} already claimed by vrf_id %d (two interfaces resolve to the same ifindex)",
+			if owner, dup := res.mapping[mk]; dup && owner != s.id {
+				return resolvedACs{}, fmt.Errorf("vrf %q: ingress {ifindex %d, vlan %d} already claimed by vrf_id %d (two interfaces resolve to the same ifindex)",
 					s.name, idx, ac.VLAN, owner)
 			}
-			mapping[mk] = s.id
+			res.mapping[mk] = s.id
+			res.programmed[key] = idx
 		}
 	}
-	m.setResolved(r.next)
-	return mapping, gone, nil
+	return res, nil
+}
+
+// noteSkipped warns about the ACs the reconcile skips, each once per
+// disappearance.
+func (m *Manager) noteSkipped(snaps []acSnapshot, programmed map[runtimeACKey]uint32) {
+	for _, s := range snaps {
+		for _, ac := range s.acs {
+			key := runtimeACKey{s.name, ac}
+			switch idx, ok := programmed[key]; {
+			case ok && idx == 0:
+				m.warnGone(key, s.runtime[ac])
+			case ok:
+				m.noteGone(key, false)
+			}
+		}
+	}
+}
+
+// mayBeGone returns nil when a reconcile may leave out ac, whose name no
+// interface has (goneErr), and otherwise the error that fails it: a
+// config-declared AC that never resolved, at start, or one the API is adding
+// is a mistake to report. So is a config-declared AC whose interface is still
+// there under another name: without its entry the port's packets would be
+// classified into the global VRF.
+func (m *Manager) mayBeGone(s acSnapshot, ac AC, goneErr error) error {
+	if s.runtime[ac] {
+		return nil
+	}
+	last, ok := s.programmed[ac]
+	if !ok {
+		return goneErr
+	}
+	if last == 0 {
+		return nil
+	}
+	exists, err := m.ifindexExists(last)
+	if err != nil {
+		return fmt.Errorf("%w; check whether ifindex %d, which it had, still exists: %w", goneErr, last, err)
+	}
+	if exists {
+		return fmt.Errorf("%w; ifindex %d, which it had, still exists under another name", goneErr, last)
+	}
+	return nil
+}
+
+// warnGone warns once per disappearance that the AC is skipped, and says what
+// ends that.
+func (m *Manager) warnGone(key runtimeACKey, runtime bool) {
+	if !m.noteGone(key, true) {
+		return
+	}
+	msg := "Skipping AC whose interface is gone until it is removed (vbctl vrf ac-remove)"
+	if !runtime {
+		msg = "Skipping AC of the config whose interface is gone; vinberod does not start again until the interface is back or the config no longer declares the AC"
+	}
+	m.logger.Warn(msg, zap.String("vrf", key.vrf), zap.String("interface", key.ac.Interface), zap.Uint16("vlan", key.ac.VLAN))
+}
+
+// ingressMapping returns the content of ingress_vrf_map, nil before the first
+// reconcile. The caller must not change it.
+func (m *Manager) ingressMapping() map[bpf.IngressACKey]uint32 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.mapping
+}
+
+func (m *Manager) setIngressMapping(mapping map[bpf.IngressACKey]uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mapping = mapping
+}
+
+// setProgrammed records the ACs of a reconcile that succeeded, and forgets
+// the ones no VRF had then.
+func (m *Manager) setProgrammed(programmed map[runtimeACKey]uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.programmed = programmed
+}
+
+// updateProgrammed records the ACs of a reconcile that wrote the mapping and
+// then failed. The caller may roll back: an AC it removed comes back, so its
+// entry stays, and one it added goes, so it gets none.
+func (m *Manager) updateProgrammed(programmed map[runtimeACKey]uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key := range m.programmed {
+		if idx, ok := programmed[key]; ok {
+			m.programmed[key] = idx
+		}
+	}
 }
 
 // dropGoneACs removes the ACs that went with their interface and reports
@@ -1577,7 +1739,7 @@ func (m *Manager) dropGoneACs(gone []runtimeACKey) (dropped bool) {
 	return dropped
 }
 
-// noteGone records whether a runtime AC's interface is gone and reports
+// noteGone records whether an AC's interface is gone and reports
 // whether that is news, so Reconcile warns once per disappearance.
 func (m *Manager) noteGone(key runtimeACKey, gone bool) bool {
 	m.goneMu.Lock()
