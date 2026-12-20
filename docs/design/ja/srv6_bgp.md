@@ -136,7 +136,7 @@ transposition length がこの幅を超える SID は無効として使いませ
 
 Prefix-SID attribute に経路の種類の Service TLV (VPN と MUP は L3、EVPN は L2) が複数あるときは、最初の 1 つだけを見ます (RFC 9252 §7)。最初の TLV に使える SID が無ければ、後の TLV の SID は使わず、その経路は SID を持たないものとして扱います。endpoint behavior と custom の Sub-Sub-TLV も、SID と同じ Information Sub-TLV から取ります。
 
-argument を持つ SID (SID Structure の argument 長が 0 でない) の endpoint behavior を Vinbero が知らないときは、その SID を使いません (RFC 9252 §3.2.1)。argument をどこに置き何を意味させるかが分からないためです。applier は SID の無い経路と同じに扱い、同じ経路が前に入れたものを取り除きます。知っている behavior は Vinbero 自身の behavior (plugin が claim できない codepoint) で、plugin が claim した behavior の経路は applier に届かず plugin へ渡ります。behavior が 0 (通知なし) と Opaque (0xFFFF) は behavior を伏せただけなので、この規則の対象にしません。argument の無い SID は、behavior を知らなくてもこれまでどおり使います。
+argument を持つ SID (SID Structure の argument 長が 0 でない) の endpoint behavior を Vinbero が知らないときは、その SID を使いません (RFC 9252 §3.2.1)。argument をどこに置き何を意味させるかが分からないためです。applier は SID の無い経路と同じに扱い、同じ経路が前に入れたものを取り除きます。知っている behavior は Vinbero 自身の behavior (plugin が claim できない codepoint) で、plugin が claim した behavior の経路は applier に届かず plugin へ渡ります。behavior が 0 (通知なし) と Opaque (0xFFFF) は behavior を伏せただけなので、この規則の対象にしません。argument の無い SID は、behavior を知らなくてもこれまでどおり使います。MUP の ISD と T1ST 自身の SID はこの規則の対象にしません。downlink の引数の位置を導くときに End.M.GTP4.E / End.M.GTP6.E (と 0、Opaque) 以外の behavior をすでに拒否しており、拒否した ISD はより短い ISD への切り替えも止めるためです (後述)。
 
 ### 広報と取り消し
 

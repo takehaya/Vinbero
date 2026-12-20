@@ -94,9 +94,34 @@ func TestIgnoreArgumentSIDOfUnknownBehavior_EVPNAndMUP(t *testing.T) {
 	}
 	mup := a.ignoreArgumentSIDOfUnknownBehavior(bgp.RouteEvent{
 		Family: bgp.FamilyMUPIPv4, EndpointBehavior: testUnknownBehav,
-		MUP: &bgp.MUPRoute{Type: bgp.MUPRouteTypeISD, SRv6SID: testVPNArgSID, SIDStructure: st, EndpointBehavior: testUnknownBehav},
+		MUP: &bgp.MUPRoute{Type: bgp.MUPRouteTypeDSD, SRv6SID: testVPNArgSID, SIDStructure: st, EndpointBehavior: testUnknownBehav},
 	})
 	if mup.MUP.SRv6SID != "" {
-		t.Errorf("MUP route = %+v, want no SID", mup.MUP)
+		t.Errorf("MUP DSD = %+v, want no SID", mup.MUP)
+	}
+}
+
+// The downlink layout already refuses an ISD whose behavior is not the
+// End.M.GTP4.E / End.M.GTP6.E it needs, and a refused ISD still blocks a
+// shorter one. The unknown-behavior rule must not turn that refusal into an
+// absent ISD and let the shorter one install the session.
+func TestApplier_UnknownBehaviorISDStillBlocksAShorterISD(t *testing.T) {
+	const (
+		rd  = "65100:1"
+		ue  = "10.1.0.1/32"
+		gnb = "172.16.0.1"
+	)
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(),
+		WithBuiltinEndpointBehaviors([]uint16{testEndDT4}))
+	st := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 72}
+	a.Apply(mupISD(rd, "172.16.0.0/16", "fd00:b:0:100::", st))
+	longer := mupISD(rd, "172.16.0.0/24", "fd00:a:0:100::", st)
+	longer.EndpointBehavior = testUnknownBehav
+	longer.MUP.EndpointBehavior = testUnknownBehav
+	a.Apply(longer)
+	a.Apply(mupT1ST(rd, ue, gnb, 0x100, 9, ""))
+	if _, ok := fh.v4created[ue]; ok {
+		t.Errorf("the shorter ISD installed the downlink: %v", fh.v4created)
 	}
 }

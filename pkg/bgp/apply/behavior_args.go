@@ -55,7 +55,7 @@ func (a *Applier) ignoreArgumentSIDOfUnknownBehavior(ev bgp.RouteEvent) bgp.Rout
 		a.logIgnoredArgumentSID(ev, r.SRv6SID, r.SIDStructure)
 		r.SRv6SID, r.SIDStructure, r.RemoteSrc = "", bgp.SIDStructure{}, ""
 		ev.EVPN = &r
-	case ev.MUP != nil && ev.MUP.SIDStructure.ArgumentLen != 0:
+	case ev.MUP != nil && ev.MUP.SIDStructure.ArgumentLen != 0 && !mupDownlinkSID(ev.MUP):
 		r := *ev.MUP
 		a.logIgnoredArgumentSID(ev, r.SRv6SID, r.SIDStructure)
 		r.SRv6SID, r.SIDStructure, r.EndpointBehavior = "", bgp.SIDStructure{}, 0
@@ -72,4 +72,13 @@ func (a *Applier) logIgnoredArgumentSID(ev bgp.RouteEvent, sid string, st bgp.SI
 	log("ignoring an SRv6 SID with an argument and an unrecognized endpoint behavior",
 		zap.String("family", string(ev.Family)), zap.String("sid", sid),
 		zap.Uint16("endpoint_behavior", ev.EndpointBehavior), zap.Uint8("argument_len", st.ArgumentLen))
+}
+
+// mupDownlinkSID reports whether r's SID is a downlink one: an ISD's, or a
+// T1ST's own. The downlink layout already refuses every behavior but the
+// End.M.GTP4.E / End.M.GTP6.E it needs (and 0 or opaque), and a refused ISD
+// keeps blocking a shorter one; removing its SID here would let the shorter
+// ISD take over instead.
+func mupDownlinkSID(r *bgp.MUPRoute) bool {
+	return r.Type == bgp.MUPRouteTypeISD || r.Type == bgp.MUPRouteTypeT1ST
 }
