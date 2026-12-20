@@ -3,9 +3,11 @@ package vinbero
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -58,17 +60,23 @@ func (l *InstanceLock) Release() {
 // earlier run left there (NewVinbero); if it cannot be created with pin_maps
 // disabled (no bpffs), there is nothing there for anyone, and only the state
 // file is locked.
-func LockInstance(cfg *config.Config) (*InstanceLock, error) {
+//
+// A state directory that cannot be written (read-only, or no permission)
+// does not stop the start, which works without one: if no lock file is
+// there to lock, it is logged and only the pin directory is locked. This
+// daemon cannot overwrite another's state file there.
+func LockInstance(cfg *config.Config, logger *zap.Logger) (*InstanceLock, error) {
 	l := &InstanceLock{}
-	statePath := StatePath(cfg)
-	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
-		return nil, fmt.Errorf("create the state directory: %w", err)
-	}
-	f, err := lockPath(stateLockPath(statePath), os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, "state file", statePath, "settings.state_path")
-	if err != nil {
+	f, err := lockStateFile(StatePath(cfg))
+	switch {
+	case err == nil:
+		l.files = append(l.files, f)
+	case isUnwritable(err):
+		logger.Warn("the state directory cannot be written, so the state file is not locked and changes to it will not be saved",
+			zap.Error(err))
+	default:
 		return nil, err
 	}
-	l.files = append(l.files, f)
 
 	pinPath := filepath.Clean(bpf.PinPath(cfg))
 	if err := os.MkdirAll(pinPath, 0o755); err != nil {
@@ -85,6 +93,31 @@ func LockInstance(cfg *config.Config) (*InstanceLock, error) {
 	}
 	l.files = append(l.files, f)
 	return l, nil
+}
+
+// lockStateFile creates the directory of the state file statePath and locks
+// its lock file. One that exists but cannot be written is still locked.
+func lockStateFile(statePath string) (*os.File, error) {
+	const what, setting = "state file", "settings.state_path"
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+		return nil, fmt.Errorf("create the state directory: %w", err)
+	}
+	path := stateLockPath(statePath)
+	f, err := lockPath(path, os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, what, statePath, setting)
+	if !isUnwritable(err) {
+		return f, err
+	}
+	f, rerr := lockPath(path, os.O_RDONLY|unix.O_NOFOLLOW, what, statePath, setting)
+	if errors.Is(rerr, fs.ErrNotExist) {
+		return nil, err
+	}
+	return f, rerr
+}
+
+// isUnwritable reports whether err says that a path is on a read-only file
+// system or not this process's to write.
+func isUnwritable(err error) bool {
+	return errors.Is(err, unix.EROFS) || errors.Is(err, fs.ErrPermission)
 }
 
 // stateLockPath is the lock file of the state file statePath: beside it in

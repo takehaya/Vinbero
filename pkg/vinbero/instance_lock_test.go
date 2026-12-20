@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.uber.org/zap"
+
 	"github.com/takehaya/vinbero/pkg/config"
 )
 
@@ -24,7 +26,7 @@ func lockConfig(state, pin string, pinMaps bool) *config.Config {
 func TestLockInstanceRefusesASecondDaemonOnTheSamePaths(t *testing.T) {
 	dir := t.TempDir()
 	state, pin := filepath.Join(dir, "a", "state.json"), filepath.Join(dir, "pin-a")
-	first, err := LockInstance(lockConfig(state, pin, true))
+	first, err := LockInstance(lockConfig(state, pin, true), zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +42,7 @@ func TestLockInstanceRefusesASecondDaemonOnTheSamePaths(t *testing.T) {
 		{"same pin directory", lockConfig(filepath.Join(dir, "b", "state.json"), pin, true), pin, "settings.pin_maps.path"},
 		{"same pin directory, pin_maps off", lockConfig(filepath.Join(dir, "c", "state.json"), pin, false), pin, "settings.pin_maps.path"},
 	} {
-		l, err := LockInstance(c.cfg)
+		l, err := LockInstance(c.cfg, zap.NewNop())
 		if err == nil {
 			l.Release()
 			t.Errorf("%s: a second daemon was let in", c.name)
@@ -51,14 +53,14 @@ func TestLockInstanceRefusesASecondDaemonOnTheSamePaths(t *testing.T) {
 		}
 	}
 
-	other, err := LockInstance(lockConfig(filepath.Join(dir, "d", "state.json"), filepath.Join(dir, "pin-d"), true))
+	other, err := LockInstance(lockConfig(filepath.Join(dir, "d", "state.json"), filepath.Join(dir, "pin-d"), true), zap.NewNop())
 	if err != nil {
 		t.Fatalf("a daemon with its own paths: %v", err)
 	}
 	other.Release()
 
 	first.Release()
-	again, err := LockInstance(lockConfig(state, pin, true))
+	again, err := LockInstance(lockConfig(state, pin, true), zap.NewNop())
 	if err != nil {
 		t.Fatalf("after the first daemon released its paths: %v", err)
 	}
@@ -88,7 +90,7 @@ func TestLockInstanceResolvesTheSamePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	pin := filepath.Join(dir, "pin")
-	first, err := LockInstance(lockConfig(state, pin, true))
+	first, err := LockInstance(lockConfig(state, pin, true), zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +108,7 @@ func TestLockInstanceResolvesTheSamePaths(t *testing.T) {
 		// it to inner/pin, the map loader to pin.
 		{"pin directory through a link and ..", lockConfig(filepath.Join(dir, "d", "state.json"), dir+"/alias/../pin", true)},
 	} {
-		if l, err := LockInstance(c.cfg); err == nil {
+		if l, err := LockInstance(c.cfg, zap.NewNop()); err == nil {
 			l.Release()
 			t.Errorf("%s: a second daemon was let in", c.name)
 		}
@@ -119,7 +121,7 @@ func TestLockInstanceResolvesTheSamePaths(t *testing.T) {
 	if err := os.Symlink(other, other+".lock"); err != nil {
 		t.Fatal(err)
 	}
-	if l, err := LockInstance(lockConfig(other, filepath.Join(dir, "pin-e"), true)); err == nil {
+	if l, err := LockInstance(lockConfig(other, filepath.Join(dir, "pin-e"), true), zap.NewNop()); err == nil {
 		l.Release()
 		t.Error("a lock file that is a symbolic link was followed")
 	}
@@ -133,7 +135,7 @@ func TestLockInstanceResolvesTheSamePaths(t *testing.T) {
 func TestLockInstanceWithPinMapsOff(t *testing.T) {
 	dir := t.TempDir()
 	pin := filepath.Join(dir, "pin")
-	l, err := LockInstance(lockConfig(filepath.Join(dir, "a", "state.json"), pin, false))
+	l, err := LockInstance(lockConfig(filepath.Join(dir, "a", "state.json"), pin, false), zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +143,7 @@ func TestLockInstanceWithPinMapsOff(t *testing.T) {
 	if len(l.files) != 2 {
 		t.Errorf("locks held = %d, want the state file's and the pin directory's", len(l.files))
 	}
-	if second, err := LockInstance(lockConfig(filepath.Join(dir, "b", "state.json"), pin, true)); err == nil {
+	if second, err := LockInstance(lockConfig(filepath.Join(dir, "b", "state.json"), pin, true), zap.NewNop()); err == nil {
 		second.Release()
 		t.Error("a daemon creating the pin directory was let in")
 	}
@@ -150,7 +152,7 @@ func TestLockInstanceWithPinMapsOff(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	none, err := LockInstance(lockConfig(filepath.Join(dir, "c", "state.json"), filepath.Join(file, "pin"), false))
+	none, err := LockInstance(lockConfig(filepath.Join(dir, "c", "state.json"), filepath.Join(file, "pin"), false), zap.NewNop())
 	if err != nil {
 		t.Fatalf("a pin directory that cannot be created, with pin_maps off: %v", err)
 	}
@@ -158,8 +160,53 @@ func TestLockInstanceWithPinMapsOff(t *testing.T) {
 	if len(none.files) != 1 {
 		t.Errorf("locks held = %d, want the state file's only", len(none.files))
 	}
-	if l, err := LockInstance(lockConfig(filepath.Join(dir, "d", "state.json"), filepath.Join(file, "pin"), true)); err == nil {
+	if l, err := LockInstance(lockConfig(filepath.Join(dir, "d", "state.json"), filepath.Join(file, "pin"), true), zap.NewNop()); err == nil {
 		l.Release()
 		t.Error("a pin directory that cannot be created, with pin_maps on, was let through")
+	}
+}
+
+// A state directory that cannot be written does not stop the start: vinberod
+// runs without saving (netresource.ResourceManager.Reconcile). The pin
+// directory is still locked, and so is a lock file that is already there.
+func TestLockInstanceWithUnwritableStateDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes to a directory without write permission")
+	}
+	dir := t.TempDir()
+	ro := filepath.Join(dir, "ro")
+	if err := os.Mkdir(ro, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	held := filepath.Join(ro, "held.json")
+	first, err := LockInstance(lockConfig(held, filepath.Join(dir, "pin-a"), true), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Release()
+	if err := os.Chmod(held+".lock", 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ro, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
+
+	for _, state := range []string{filepath.Join(ro, "state.json"), filepath.Join(ro, "missing", "state.json")} {
+		pin := filepath.Join(dir, "pin-b")
+		l, err := LockInstance(lockConfig(state, pin, true), zap.NewNop())
+		if err != nil {
+			t.Errorf("%s: %v", state, err)
+			continue
+		}
+		if second, err := LockInstance(lockConfig(state, pin, true), zap.NewNop()); err == nil {
+			second.Release()
+			t.Errorf("%s: a second daemon was let in on the same pin directory", state)
+		}
+		l.Release()
+	}
+	if l, err := LockInstance(lockConfig(held, filepath.Join(dir, "pin-c"), true), zap.NewNop()); err == nil {
+		l.Release()
+		t.Error("a second daemon was let in on a state file whose lock it can only read")
 	}
 }

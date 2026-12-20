@@ -630,7 +630,7 @@ func run(cliCtx *cli.Context) error {
 	// directory hold: a second vinberod given the same paths stops here
 	// instead of detaching, purging and restoring what the running one owns.
 	// Released last, after the data plane is closed.
-	lock, err := vinbero.LockInstance(cfg)
+	lock, err := vinbero.LockInstance(cfg, lg)
 	if err != nil {
 		return err
 	}
