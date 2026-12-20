@@ -917,6 +917,7 @@ func TestDeleteSidFunctionPreservesPluginAux(t *testing.T) {
 	if err := h.mapOps.FreePluginAux(idx, owner); err != nil {
 		t.Errorf("FreePluginAux: %v", err)
 	}
+	releaseAllAux(t, h.mapOps)
 	if got := h.mapOps.auxAlloc.OwnerOf(idx); got != "" {
 		t.Errorf("aux owner after FreePluginAux: got %q, want \"\"", got)
 	}

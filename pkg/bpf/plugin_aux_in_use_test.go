@@ -59,9 +59,21 @@ func TestFreePluginAux_RefusesAnIndexASIDRefersTo(t *testing.T) {
 		t.Fatalf("removing %s changed the aux of %s: %v, %v, owner %q", a, b, aux, err, m.AuxIndexOwner(bIdx))
 	}
 
-	// With its SID gone the index is the plugin's to free.
-	if err := m.FreePluginAux(idx, owner); err != nil || m.AuxIndexOwner(idx) != "" {
-		t.Fatalf("free of an unreferenced index: %v, owner %q", err, m.AuxIndexOwner(idx))
+	// With its SID gone the index is the plugin's to free. A packet the SID
+	// dispatched may still read the aux, so it stays for the grace period.
+	if err := m.FreePluginAux(idx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.PutPluginAux(idx, []byte{1}, owner); !errors.Is(err, ErrOwnerMismatch) {
+		t.Errorf("write to a freed index: %v, want ErrOwnerMismatch", err)
+	}
+	m.ReleaseDueAux()
+	if aux, err := m.GetSidAux(idx); err != nil || !SidAuxPluginRawEqual(aux, []byte{42}) || m.AuxIndexOwner(idx) == "" {
+		t.Errorf("within the grace period: aux %v (%v), owner %q; want the aux kept", aux, err, m.AuxIndexOwner(idx))
+	}
+	releaseAllAux(t, m)
+	if m.AuxIndexOwner(idx) != "" {
+		t.Errorf("owner after the grace period %q, want the index free", m.AuxIndexOwner(idx))
 	}
 }
 

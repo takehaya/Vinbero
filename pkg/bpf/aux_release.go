@@ -8,34 +8,45 @@ import (
 	"go.uber.org/zap"
 )
 
-// AuxReleaseGrace is how long a builtin aux index stays allocated, with its
-// aux intact, after the dispatch entry that referred to it was replaced,
-// held or removed. A packet copies the entry when it is dispatched and reads
+// AuxReleaseGrace is how long an aux index stays allocated, with its aux
+// intact, after the dispatch entry that referred to it was replaced, held or
+// removed, or after its plugin freed it. A packet copies the entry when it is dispatched and reads
 // the aux through the copied index later in the same XDP run; the index must
 // not be zeroed, freed or reused under it.
 var AuxReleaseGrace = time.Second
 
-// auxRelease is a builtin aux index waiting for its release.
+// auxRelease is an aux index waiting for its release. It is owned as builtin
+// until then; a plugin's index is handed over when the plugin frees it.
 type auxRelease struct {
 	idx     uint32
-	prefix  string // the SID that referred to it, for the log
+	prefix  string // the SID that referred to it, for the log ("": unknown)
 	due     time.Time
 	inPlace bool // its SID was changed in place: never released early
 	failed  bool // a try failed and was logged
 }
 
 // releaseAuxLater queues idx, which the entry at key no longer refers to,
-// for ReleaseDueAux. Plugin-owned indices are left alone: their lifecycle
-// belongs to the PluginAux RPCs. The release reads the entries first, so an
+// for ReleaseDueAux. Plugin-owned indices are left alone: they wait for
+// PluginAuxFree or PluginAuxPurge. The release reads the entries first, so an
 // index that one still refers to may be queued too and is kept (H15). The
 // caller holds sidLifecycle.
 func (m *MapOperations) releaseAuxLater(key *LpmKeyV6, idx uint32, inPlace bool) {
 	if idx == 0 || m.auxAlloc.OwnerOf(idx) != AuxOwnerBuiltin {
 		return
 	}
-	m.auxReleases = slices.DeleteFunc(m.auxReleases, func(r auxRelease) bool { return r.idx == idx })
-	m.auxReleases = append(m.auxReleases, auxRelease{
+	m.queueAuxRelease(auxRelease{
 		idx: idx, prefix: lpmKeyV6ToString(key), due: m.sidNow().Add(AuxReleaseGrace), inPlace: inPlace})
+}
+
+// queueAuxRelease queues r, in place of an earlier release of the same index.
+func (m *MapOperations) queueAuxRelease(r auxRelease) {
+	m.auxReleases = slices.DeleteFunc(m.auxReleases, func(q auxRelease) bool {
+		if q.idx == r.idx {
+			r.inPlace = r.inPlace || q.inPlace
+		}
+		return q.idx == r.idx
+	})
+	m.auxReleases = append(m.auxReleases, r)
 }
 
 // discardAux releases idx, which no packet was dispatched with, at once. A
@@ -48,8 +59,8 @@ func (m *MapOperations) discardAux(key *LpmKeyV6, idx uint32) {
 // ReleaseDueAux releases the queued aux indices whose grace period has
 // passed and returns how many it freed. One that cannot be released is
 // logged once and tried again by the next call. vinberod calls it every
-// AuxReleaseGrace; what a stop leaves is freed by
-// CollectUnreferencedBuiltinAux at the next start.
+// AuxReleaseGrace; what a stop leaves is queued
+// again by CollectUnreferencedBuiltinAux at the next start.
 func (m *MapOperations) ReleaseDueAux() int {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
@@ -65,14 +76,14 @@ func (m *MapOperations) ReleaseDueAux() int {
 // sidLifecycle.
 func (m *MapOperations) makeAuxRoom() {
 	for m.auxAlloc.full() {
-		waiting, taken := len(m.auxReleases), false
+		taken := false
 		m.releaseQueuedAux(func(r auxRelease) bool {
-			take := !taken && !r.inPlace
+			take := !taken && !r.inPlace && !r.failed
 			taken = taken || take
 			return take
 		})
-		if len(m.auxReleases) == waiting {
-			return // nothing to release, or not now
+		if !taken {
+			return
 		}
 	}
 }
@@ -117,26 +128,18 @@ func (m *MapOperations) releaseQueuedAux(take func(auxRelease) bool) (freed int)
 }
 
 // withdrawGrant deletes the decap-VRF grant of entry, which is being removed
-// from key. A plugin-range entry of a version that freed plugin aux under
-// its SIDs can share its index with a SID that got the index later and has
-// its grant there: the grant then stays until the last of them goes. The
-// caller holds sidLifecycle.
+// from key; its owner row is still there. The SID of an operator has no
+// grant, but in pinned maps of a version that freed plugin aux under its
+// SIDs it can share its index with a SID that has one: that grant is not
+// touched. The caller holds sidLifecycle.
 func (m *MapOperations) withdrawGrant(key *LpmKeyV6, entry SidFunctionEntry) error {
 	if entry.AuxIndex == 0 {
 		return nil
 	}
-	if uint32(entry.Action) >= EndpointPluginBase {
-		var k LpmKeyV6
-		var e SidFunctionEntry
-		iter := m.objs.SidFunctionMap.Iterate()
-		for iter.Next(&k, &e) {
-			if e.AuxIndex == entry.AuxIndex && k != *key {
-				return nil
-			}
-		}
-		if err := iter.Err(); err != nil {
-			return fmt.Errorf("scan the SID function map for aux references: %w", err)
-		}
+	if owner, owned, err := m.sidFunctionOwners.Lookup(key); err != nil {
+		return err
+	} else if owned && owner == OwnerRPC {
+		return nil
 	}
 	return m.DeleteEndtVRFGrant(uint32(entry.AuxIndex))
 }

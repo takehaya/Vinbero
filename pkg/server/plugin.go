@@ -559,8 +559,8 @@ func (s *PluginServer) PluginUnregister(
 
 	// Surface orphan aux indices owned by this slot. PluginUnregister does
 	// not free them — callers are expected to PluginAuxFree per index before
-	// retiring the slot, otherwise the indices leak in the in-memory
-	// allocator until daemon restart. Log only; do not fail the RPC because
+	// retiring the slot, or to PluginAuxPurge it; with pinned maps the
+	// indices outlive a restart too. Log only; do not fail the RPC because
 	// the registry / PROG_ARRAY removal already succeeded.
 	ownerTag := bpf.AuxOwnerPluginTag(msg.MapType, msg.Index)
 	if remaining := s.mapOps.CountAuxByOwner(ownerTag); remaining > 0 {

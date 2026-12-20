@@ -698,6 +698,17 @@ func (a *indexAllocator) FreeOwner(idx uint32, owner string) error {
 	return nil
 }
 
+// handOver gives idx from owner to another one.
+func (a *indexAllocator) handOver(idx uint32, owner, to string) error {
+	return a.WithOwnerLocked(idx, owner, func() error {
+		if err := a.ownerMap.Put(idx, to); err != nil {
+			return fmt.Errorf("persist aux owner tag: %w", err)
+		}
+		a.owners[idx] = to
+		return nil
+	})
+}
+
 // WithOwnerLocked verifies idx is owned by owner and runs fn while holding
 // the allocator lock so a concurrent Free / Alloc cannot reassign idx
 // underneath fn. fn should be short (typically one BPF map op) to avoid
@@ -1436,11 +1447,16 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 		}
 	}
 	if err := m.writeSidInstall(plan, entry); err != nil {
-		// H15: the live entry decides, not the path. The new entry may have
-		// been live for a moment, and a failed put-back leaves it live: the
-		// release keeps the index of whichever entry is there now.
-		if aux != nil {
+		// H15: the live entry decides, not the path. Over a live entry
+		// without an owner row the new one may have been live for a moment,
+		// and a failed put-back leaves it live: the release keeps the index
+		// of whichever entry is there now.
+		switch {
+		case aux == nil:
+		case plan.live && !plan.alreadyOwned:
 			m.releaseAuxLater(key, uint32(entry.AuxIndex), false)
+		default:
+			m.discardAux(key, uint32(entry.AuxIndex))
 		}
 		m.releaseAuxLater(key, uint32(plan.superseded), false)
 		return err
@@ -1613,10 +1629,11 @@ func (m *MapOperations) GetPluginAux(idx uint32, owner string) ([]byte, error) {
 	return raw, nil
 }
 
-// FreePluginAux zeroes sid_aux_map[idx] and releases the allocator slot in a
-// single critical section: the idx cannot be re-allocated between the zero-
-// write and the slot release. An index a SID refers to is kept (ErrAuxInUse);
-// sidLifecycle is held so that no SID is bound to it in between.
+// FreePluginAux takes idx from owner and queues it: ReleaseDueAux zeroes and
+// frees it after AuxReleaseGrace, since a packet dispatched by a SID removed
+// just before may still read it. An index a SID refers to is kept
+// (ErrAuxInUse); sidLifecycle is held so that no SID is bound to it in
+// between.
 func (m *MapOperations) FreePluginAux(idx uint32, owner string) error {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
@@ -1638,14 +1655,11 @@ func (m *MapOperations) FreePluginAux(idx uint32, owner string) error {
 // freePluginAuxLocked is FreePluginAux for an index known to be
 // unreferenced. The caller holds sidLifecycle.
 func (m *MapOperations) freePluginAuxLocked(idx uint32, owner string) error {
-	return m.auxAlloc.WithOwnerLocked(idx, owner, func() error {
-		var zero SidAuxEntry
-		if err := m.objs.SidAuxMap.Put(idx, &zero); err != nil {
-			return fmt.Errorf("failed to zero plugin aux entry: %w", err)
-		}
-		m.auxAlloc.freeOwnerLocked(idx)
-		return nil
-	})
+	if err := m.auxAlloc.handOver(idx, owner, AuxOwnerBuiltin); err != nil {
+		return err
+	}
+	m.queueAuxRelease(auxRelease{idx: idx, due: m.sidNow().Add(AuxReleaseGrace)})
+	return nil
 }
 
 // DeleteSidFunction removes a SID function entry after verifying that
@@ -4702,14 +4716,14 @@ func (m *MapOperations) CountAuxByOwner(ownerTag string) int {
 	return m.auxAlloc.countByOwner(ownerTag)
 }
 
-// FreeAllByOwner zero-writes sid_aux_map for every index owned by
-// ownerTag and releases those indices in the allocator. Used by
-// PluginAuxPurge after a slot has been retired with PluginUnregister to
+// FreeAllByOwner frees every index owned by ownerTag, as FreePluginAux
+// does. Used by PluginAuxPurge after a slot has been retired with PluginUnregister to
 // clean up indices that the plugin failed to release through PluginAuxFree.
 //
 // It returns how many indices it freed and, sorted, those it kept because a
-// SID refers to them (see ErrAuxInUse). An index whose zero-write fails
-// stays allocated and is in neither; the failures are returned joined.
+// SID refers to them (see ErrAuxInUse). An index whose owner tag cannot be
+// written stays with the plugin and is in neither; the failures are returned
+// joined.
 func (m *MapOperations) FreeAllByOwner(ownerTag string) (freed int, inUse []uint32, err error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()

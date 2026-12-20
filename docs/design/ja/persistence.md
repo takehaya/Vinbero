@@ -435,7 +435,7 @@ Phase 1d までは `vbctl plugin aux alloc` で払い出した「独立 aux」(S
 
 SID が参照している index は、どちらの経路でも解放できません。`vbctl plugin aux free` は参照している SID の prefix を示して `FailedPrecondition` を返します。`vbctl plugin aux purge` はその index を残し、ほかを解放して、残した index を応答の `in_use_indices` で知らせます。その SID を削除してから、もう一度実行してください。
 
-`PluginAuxPurge` は `sid_aux_map` の zero-write と allocator slot 解放、`aux_owner_map` のクリアを 1 RPC で行います。Phase 1d までは daemon 再起動まで回収されない問題がありましたが、Phase 2 ではオンライン回収が可能です。
+`PluginAuxFree` と `PluginAuxPurge` は index を plugin から取り上げて応答し、処理中のパケットが読み終わる 1 秒以上後に、`sid_aux_map` の zero-write と allocator slot の解放、`aux_owner_map` のクリアを行います。その間、`vbctl plugin aux list` では owner が `builtin:v1` になります。Phase 1d までは daemon 再起動まで回収されない問題がありましたが、Phase 2 ではオンライン回収が可能です。
 
 ## XDP program の attach
 

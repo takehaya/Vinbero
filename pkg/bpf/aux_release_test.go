@@ -67,6 +67,10 @@ func TestAuxRelease_KeepsTheAuxForTheGracePeriod(t *testing.T) {
 			if aux, err := m.GetSidAux(idx); err != nil || !SidAuxPluginRawEqual(aux, []byte{1}) || m.AuxIndexOwner(idx) != AuxOwnerBuiltin {
 				t.Fatalf("within the grace period: aux %v (%v), owner %q; want both unchanged", aux, err, m.AuxIndexOwner(idx))
 			}
+			var kept BpfPluginEndtVrf
+			if err := m.objs.PluginEndtVrfMap.Lookup(idx, &kept); name == "changed in place" && (err != nil || kept.VrfIfindex != 7) {
+				t.Fatalf("within the grace period of an in-place change: grant %v (%v), want it unchanged", kept, err)
+			}
 			advance(1)
 			if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(idx) != "" {
 				t.Fatalf("after the grace period: released %d, owner %q; want the index free", n, m.AuxIndexOwner(idx))
@@ -199,6 +203,41 @@ func TestAuxRelease_MakingRoomLeavesAnInPlaceChangeAlone(t *testing.T) {
 	}
 }
 
+// One index that cannot be released does not keep the others from making room.
+func TestAuxRelease_MakesRoomPastAFailingRelease(t *testing.T) {
+	m, _ := releaseOps(t)
+	m.auxAlloc.maxIndex = 3 // indices 1 and 2
+	m.grantDeleteFault = func(idx uint32) error {
+		if idx == 1 {
+			return errors.New("injected")
+		}
+		return nil
+	}
+	owner := AuxOwnerPluginTag(MapTypeEndpoint, 33)
+	for range 2 {
+		if err := m.FreePluginAux(boundPluginAux(t, m, owner, "", 1), owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if idx, err := m.AllocPluginAux(owner); err != nil || idx != 2 {
+		t.Fatalf("allocation = %d, %v; want index 2", idx, err)
+	}
+}
+
+// A create that fails before its entry is written gives its index back at
+// once: no packet can have seen it.
+func TestAuxRelease_FailedCreateReturnsItsIndex(t *testing.T) {
+	m, _ := releaseOps(t)
+	m.sidPutFault = func(*SidFunctionEntry) error { return errors.New("injected") }
+	entry := &SidFunctionEntry{Action: 33}
+	if err := m.CreateSidFunction("fd00:1:a16::3/128", entry, NewSidAuxPluginRaw([]byte{1}), OwnerRPC); err == nil {
+		t.Fatal("the create succeeded")
+	}
+	if got := m.AuxIndexOwner(uint32(entry.AuxIndex)); entry.AuxIndex == 0 || got != "" || len(m.auxReleases) != 0 {
+		t.Fatalf("index %d: owner %q, %d waiting; want it free", entry.AuxIndex, got, len(m.auxReleases))
+	}
+}
+
 // A new index the entry was never switched to is free again at once, so the
 // next try does not run out of indices.
 func TestAuxRelease_FailedInPlaceChangeReturnsItsIndex(t *testing.T) {
@@ -268,32 +307,69 @@ func TestAuxRelease_FailedUpsert(t *testing.T) {
 	}
 }
 
-// A SID that an older version left sharing an index does not take the grant
-// of the SID that got the index later, and the grant goes with the last one.
-func TestAuxRelease_SharedIndexKeepsItsGrant(t *testing.T) {
+// sharedIndex installs a decap SID of a control-plane plugin with a grant and,
+// on the same index, the SID of an operator that an older version left there.
+func sharedIndex(t *testing.T, m *MapOperations, stale, decap string, owner OwnerTag) uint32 {
+	t.Helper()
+	entry := &SidFunctionEntry{Action: 34}
+	if err := m.CreateSidFunction(decap, entry, NewSidAuxPluginRaw([]byte{1}), owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.PutEndtVRFGrant(uint32(entry.AuxIndex), 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateSidFunction(stale, &SidFunctionEntry{Action: 33, AuxIndex: entry.AuxIndex}, nil, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	return uint32(entry.AuxIndex)
+}
+
+// On a shared index the grant belongs to the control-plane plugin's SID: it
+// stays when the operator's SID goes and is withdrawn when its own SID goes,
+// whichever is first.
+func TestAuxRelease_SharedIndexGrantGoesWithItsSID(t *testing.T) {
 	const stale, decap = "fd00:1:a18::a/128", "fd00:1:a18::b/128"
+	owner := OwnerPluginBundle("release")
 	for _, hold := range []time.Duration{0, holdTime} {
-		m := holdOps(t, hold, 0)
-		entry := &SidFunctionEntry{Action: 34}
-		if err := m.CreateSidFunction(decap, entry, NewSidAuxPluginRaw(nil), OwnerRPC); err != nil {
-			t.Fatal(err)
-		}
-		if err := m.PutEndtVRFGrant(uint32(entry.AuxIndex), 7); err != nil {
-			t.Fatal(err)
-		}
-		if err := m.CreateSidFunction(stale, &SidFunctionEntry{Action: 33, AuxIndex: entry.AuxIndex}, nil, OwnerRPC); err != nil {
-			t.Fatal(err)
-		}
-		for _, step := range []struct {
-			remove  string
-			granted bool
-		}{{stale, true}, {decap, false}} {
-			if err := m.DeleteSidFunction(step.remove, OwnerRPC); err != nil {
-				t.Fatal(err)
-			}
-			if _, granted, err := m.EndtVRFGrantReferences(7); err != nil || granted != step.granted {
-				t.Errorf("hold %v: after removing %s: granted %v (%v), want %v", hold, step.remove, granted, err, step.granted)
+		for _, order := range [][]string{{stale, decap}, {decap, stale}} {
+			m := holdOps(t, hold, 0)
+			sharedIndex(t, m, stale, decap, owner)
+			granted := true
+			for _, p := range order {
+				by := OwnerRPC
+				if p == decap {
+					by, granted = owner, false
+				}
+				if err := m.DeleteSidFunction(p, by); err != nil {
+					t.Fatal(err)
+				}
+				if _, got, err := m.EndtVRFGrantReferences(7); err != nil || got != granted {
+					t.Errorf("hold %v, order %v: after removing %s: granted %v (%v), want %v", hold, order, p, got, err, granted)
+				}
 			}
 		}
+	}
+}
+
+// Removing the operator's SID on a shared index does not shorten what an
+// in-place change of the other SID promised.
+func TestAuxRelease_SharedIndexKeepsTheInPlaceGrace(t *testing.T) {
+	const stale, decap = "fd00:1:a18::c/128", "fd00:1:a18::d/128"
+	owner := OwnerPluginBundle("release")
+	m, _ := releaseOps(t)
+	m.auxAlloc.maxIndex = 3 // indices 1 and 2
+	idx := sharedIndex(t, m, stale, decap, owner)
+	if _, err := m.UpdateSidFunctionInPlace(decap, owner, 34, NewSidAuxPluginRaw([]byte{2}), 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteSidFunction(stale, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AllocPluginAux(AuxOwnerPluginTag(MapTypeEndpoint, 33)); err == nil {
+		t.Error("an allocation took the old index within its grace period")
+	}
+	var g BpfPluginEndtVrf
+	if err := m.objs.PluginEndtVrfMap.Lookup(idx, &g); err != nil || g.VrfIfindex != 7 {
+		t.Errorf("grant of the old binding: %v (%v), want it unchanged", g, err)
 	}
 }
