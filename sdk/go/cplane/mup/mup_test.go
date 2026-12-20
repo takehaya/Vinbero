@@ -115,6 +115,7 @@ func TestDownlinkRejectsUnsafeProfile(t *testing.T) {
 		"missing-source":    func(_ *resolve.Pair[ST1, ISD], c *DownlinkContext) { c.Source = netip.Addr{} },
 		"offset":            func(_ *resolve.Pair[ST1, ISD], c *DownlinkContext) { c.ArgsOffset = 8 },
 		"rqi":               func(_ *resolve.Pair[ST1, ISD], c *DownlinkContext) { c.RQI = 2 },
+		"teid-zero":         func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) { p.Left.TEID = 0 },
 		"qfi":               func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) { p.Left.QFI = 64 },
 		"gtp6":              func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) { p.Left.Endpoint = addr("2001:db8::1") },
 		"function-overlap":  func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) { p.Right.Service.Value.Structure.Function = 16 },
