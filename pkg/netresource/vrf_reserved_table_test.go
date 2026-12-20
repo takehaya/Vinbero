@@ -84,6 +84,7 @@ func TestReconcileRefusesReservedTables(t *testing.T) {
 			t.Run(strconv.Itoa(int(table))+"/leftover="+strconv.FormatBool(leftover), func(t *testing.T) {
 				withTestNetns(t)
 				mainRoutes(t)
+				addDummy(t, "port0")
 				id := strconv.Itoa(int(table))
 				added := ""
 				if leftover {
@@ -99,7 +100,7 @@ func TestReconcileRefusesReservedTables(t *testing.T) {
 				state := `{"bridges":[{"name":"br-ok","bd_id":10,"members":[],"ifindex":0}],"vrfs":[` +
 					`{"name":"vrf-shares","table_id":` + id + `,"members":[],"enable_l3mdev_rule":false,"ifindex":0,"no_unreachable_default":true},` +
 					`{"name":"vrf-ok","table_id":100,"members":[],"enable_l3mdev_rule":false,"ifindex":0},` +
-					`{"name":"vrf-res","table_id":` + id + `,"members":[],"enable_l3mdev_rule":false,"ifindex":0` + added + `}]}`
+					`{"name":"vrf-res","table_id":` + id + `,"members":["port0"],"enable_l3mdev_rule":false,"ifindex":0` + added + `}]}`
 				if err := os.WriteFile(path, []byte(state), 0o644); err != nil {
 					t.Fatal(err)
 				}
@@ -150,6 +151,9 @@ func TestReconcileRefusesReservedTables(t *testing.T) {
 				}
 				if got, ok := m3.GetVrfByName("vrf-res"); !ok || got.TableID != 200 || got.Ifindex == 0 {
 					t.Errorf("repaired record = %+v (found %t), want a device on table 200", got, ok)
+				}
+				if got, _ := m3.GetVrfByName("vrf-res"); masterOf(t, "port0") != int(got.Ifindex) {
+					t.Errorf("port0 is not in the recreated vrf-res")
 				}
 				wantUnreachable(t, 200, 1)
 				wantUnreachable(t, table, 0)
