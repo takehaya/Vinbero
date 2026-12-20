@@ -116,6 +116,10 @@ func (s *Store) Get(containerID, ifName string) (Attachment, bool, error) {
 	return a, true, nil
 }
 
+// syncFile flushes a file or directory to the disk. Tests replace it: how
+// long a shared disk takes is not theirs to measure.
+var syncFile = (*os.File).Sync
+
 // Put writes the record atomically and durably: the file reaches the disk
 // before the rename, and the rename before Put returns, so a crash leaves
 // the old record or the new one, never an empty file.
@@ -151,7 +155,7 @@ func writeSynced(path string, data []byte) error {
 		_ = f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := syncFile(f); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -164,7 +168,7 @@ func syncDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	err = d.Sync()
+	err = syncFile(d)
 	if cerr := d.Close(); err == nil {
 		err = cerr
 	}
