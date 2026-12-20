@@ -101,7 +101,7 @@ func (c *checker) value(n *yaml.Node, t reflect.Type, path string) {
 	c.seen[visit{n, t}] = true
 	switch {
 	case n.Kind == yaml.MappingNode && (t.Kind() == reflect.Struct || t.Kind() == reflect.Map):
-		c.mapping(&target{t: t, path: path, given: map[string]*yaml.Node{}, merged: map[*yaml.Node]bool{}}, n)
+		c.mapping(&target{t: t, path: path, given: map[string]*yaml.Node{}, untyped: map[string]bool{}, merged: map[*yaml.Node]bool{}}, n)
 	case n.Kind == yaml.SequenceNode && t.Kind() == reflect.Slice:
 		for i, item := range n.Content {
 			at := fmt.Sprintf("%s[%d]", path, i)
@@ -138,6 +138,11 @@ type target struct {
 	// given has the key node that gave each key first. That one wins: a
 	// merged mapping does not replace it, so its value is not checked.
 	given map[string]*yaml.Node
+	// untyped has the keys of the target's own mapping that YAML reads as
+	// something other than a string, such as 220. Decoding into a map with
+	// string keys converts them, but a merge compares the merged keys with
+	// them unconverted, so a merged key of the same name replaces them.
+	untyped map[string]bool
 	// merged has the mappings already merged, so that a merge that comes
 	// back to one, itself included, ends.
 	merged map[*yaml.Node]bool
@@ -145,6 +150,7 @@ type target struct {
 
 // mapping checks the keys n gives to, and then those n merges in.
 func (c *checker) mapping(to *target, n *yaml.Node) {
+	outermost := len(to.merged) == 0
 	to.merged[n] = true
 	own := map[string]*yaml.Node{}
 	var merges []*yaml.Node
@@ -163,6 +169,9 @@ func (c *checker) mapping(to *target, n *yaml.Node) {
 		c.entry(to, k, v, name, own[name])
 		if own[name] == nil {
 			own[name] = k
+		}
+		if outermost && key.ShortTag() != "!!str" {
+			to.untyped[name] = true
 		}
 	}
 	for _, v := range merges {
@@ -184,6 +193,9 @@ func (c *checker) entry(to *target, k, v *yaml.Node, name string, earlier *yaml.
 	switch first := to.given[name]; {
 	case earlier != nil:
 		c.report(k, "key %s is already defined at line %d", path, earlier.Line)
+		return
+	case first != nil && to.untyped[name]:
+		c.report(first, "key %s would be replaced by the merged one at line %d; quote it", path, k.Line)
 		return
 	case first != nil:
 		return
