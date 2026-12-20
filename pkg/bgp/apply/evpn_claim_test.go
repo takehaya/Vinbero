@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -238,6 +239,10 @@ func TestEVPNNextPathWhileThePreferredOneCannotBeHad(t *testing.T) {
 			return "fd00:5:5::" // only the shared peer: this RT3 stands behind it
 		},
 	}
+	only := map[string]func(t *testing.T, fh *fakeHeadend) string{
+		"RT2": used["RT2"],
+		"RT3": func(_ *testing.T, fh *fakeHeadend) string { return strings.Join(floodSIDs(fh), " ") },
+	}
 	for _, typ := range []string{"RT2", "RT3"} {
 		for _, why := range []string{"no source locator", "write fails"} {
 			t.Run(typ+", "+why, func(t *testing.T) {
@@ -270,9 +275,15 @@ func TestEVPNNextPathWhileThePreferredOneCannotBeHad(t *testing.T) {
 				if got := used[typ](t, fh); got != "fd00:5:5::" {
 					t.Errorf("forwards to %s, want B's new path", got)
 				}
+				// Without the other route only this one stands behind PE5's
+				// peer, and every flood peer left is this route's.
+				a.Apply(evpnWithdrawFrom(evpnPeerA, other))
+				if got := only[typ](t, fh); got != "fd00:5:5::" {
+					t.Errorf("forwards to %s once the other route is gone, want B's new path", got)
+				}
 				if why == "write fails" {
 					reconcileTracked(t, a)
-					if got := used[typ](t, fh); got != "fd00:3:3::" {
+					if got := only[typ](t, fh); got != "fd00:3:3::" {
 						t.Errorf("forwards to %s after the tracked pass, want the preferred path", got)
 					}
 				}
