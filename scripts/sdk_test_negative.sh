@@ -23,8 +23,11 @@ check_source() {
 		echo "FAIL: $src needs one program (VINBERO_PLUGIN or program:) and an expect-reject: line"
 		return 1
 	fi
-	if out=$("$vinbero" plugin validate --prog "$obj" --program "$name" 2>&1); then
-		echo "FAIL: $obj passed validate but should be rejected"
+	# 1 is a contract violation, 2 a file that cannot be read.
+	rc=0
+	out=$("$vinbero" plugin validate --prog "$obj" --program "$name" 2>&1) || rc=$?
+	if [ "$rc" -ne 1 ]; then
+		echo "FAIL: validate exited $rc for $obj, want 1: $out"
 		return 1
 	fi
 	case "$out" in
