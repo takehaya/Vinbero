@@ -12,6 +12,11 @@ import (
 
 func fixture(t *testing.T, flood bool) routes.Entry {
 	t.Helper()
+	return decoded(t, flood, true)
+}
+
+func decoded(t *testing.T, flood, withSID bool) routes.Entry {
+	t.Helper()
 	rd := bgp.NewRouteDistinguisherTwoOctetAS(65000, 7)
 	var n *bgp.EVPNNLRI
 	var err error
@@ -30,7 +35,11 @@ func fixture(t *testing.T, flood bool) routes.Entry {
 		t.Fatal(err)
 	}
 	sid := bgp.NewPathAttributePrefixSID(bgp.NewSRv6ServiceTLV(bgp.TLVTypeSRv6L2Service, bgp.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:2::1"), behavior)))
-	packet, err := gobgppath.Encode(bgp.RF_EVPN, n, []bgp.PathAttributeInterface{mp, sid})
+	attrs := []bgp.PathAttributeInterface{mp}
+	if withSID {
+		attrs = append(attrs, sid)
+	}
+	packet, err := gobgppath.Encode(bgp.RF_EVPN, n, attrs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,12 +99,15 @@ func TestUnsupportedEVPNProfiles(t *testing.T) {
 	if _, err := BuildStaticMAC(base, "", source); err == nil {
 		t.Fatal("missing context accepted")
 	}
-	entry := fixture(t, false)
-	entry.Path.Attributes = entry.Path.Attributes[:1]
-	if RT2Selector().Project(entry).State != resolve.Invalid {
-		t.Fatal("missing SID accepted")
+	// A route without a SID decodes, and its projection is Invalid, not Missing,
+	// so it is diagnosed instead of skipped like an unrelated one.
+	if got := RT2Selector().Project(decoded(t, false, false)); got.State != resolve.Invalid || got.Reason != gobgppath.ErrMissingSID.Error() {
+		t.Fatalf("RT2 without a SID: got %+v, want Invalid with reason %q", got, gobgppath.ErrMissingSID)
 	}
-	entry = fixture(t, false)
+	if got := RT3Selector().Project(decoded(t, true, false)); got.State != resolve.Invalid || got.Reason != gobgppath.ErrMissingSID.Error() {
+		t.Fatalf("RT3 without a SID: got %+v, want Invalid with reason %q", got, gobgppath.ErrMissingSID)
+	}
+	entry := fixture(t, false)
 	entry.Path.Attributes = append(entry.Path.Attributes, entry.Path.Attributes[0])
 	if RT2Selector().Project(entry).State != resolve.Invalid {
 		t.Fatal("duplicate next hop accepted")

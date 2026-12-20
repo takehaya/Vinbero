@@ -242,19 +242,22 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 // the CLI, and the SDK to keep the lookup/validation flow consistent.
 //
 // Check order is intentional:
-//  1. validatePluginMapTypes — BTF map types match shared-map declarations
-//  2. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax
-//  3. ValidatePluginProgram  — XDP class, epilogue/tail-call, forbidden
+//  1. validatePluginMapContents — no `.values` for a shared map, and none
+//     that refer to an unregistered program or a shared map
+//  2. validatePluginMapTypes — BTF map types match shared-map declarations
+//  3. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax
+//  4. ValidatePluginProgram  — XDP class, epilogue/tail-call, forbidden
 //     helpers, exit proximity (called with roMaps==nil so RO-write runs
 //     separately below)
-//  4. checkROWrites          — only step that may be warn-downgraded
+//  5. checkROWrites          — only step that may be warn-downgraded
 //
-// Steps 1-3 always fatal. Step 4 returns ErrPluginROWrite, which a caller
-// running under ro_enforce=warn may choose to log instead of reject; the
+// Steps 1-4 always fatal. Step 5 returns ErrPluginROWrite, which a caller
+// running under ro_enforce=warn may choose to log instead of reject, unless
+// the error is an ErrPluginIntegrityMapWrite as well; the
 // returned ProgramSpec is non-nil in that case so the caller can proceed
 // with the same target the strict path would have produced.
 //
-// roMaps == nil skips step 4 entirely (used by tests / callers that have
+// roMaps == nil skips step 5 entirely (used by tests / callers that have
 // no shared-map context). Production callers pass SharedReadOnlyMapNamesSet().
 func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps map[string]struct{}) (*ebpf.ProgramSpec, error) {
 	if spec == nil {
@@ -276,6 +279,9 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 	// any map-type or aux-size violation that came in alongside it,
 	// because the early return from ValidatePluginProgram would short-
 	// circuit the rest of the pipeline.
+	if err := validatePluginMapContents(spec, program); err != nil {
+		return nil, err
+	}
 	if err := validatePluginMapTypes(spec); err != nil {
 		return nil, err
 	}
