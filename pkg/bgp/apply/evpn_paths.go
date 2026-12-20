@@ -64,7 +64,7 @@ type evpnPath struct {
 // comparePathSources orders the paths of an NLRI by preference: by peer
 // address, then by ADD-PATH identifier. The order does not depend on which
 // path arrived last. BGP's own preference (LOCAL_PREF, AS path, MED) is not
-// looked at: a received EVPN route does not carry it.
+// looked at: a received EVPN or unicast route does not carry it.
 func comparePathSources(a, b bgp.PathSource) int {
 	return cmp.Or(a.Peer.Compare(b.Peer), cmp.Compare(a.PathID, b.PathID))
 }
