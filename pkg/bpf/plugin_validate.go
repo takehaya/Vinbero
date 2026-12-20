@@ -251,8 +251,8 @@ func checkTailCalls(flow *pluginFlow) (foreign []string, valid bool) {
 	return foreign, valid
 }
 
-// ValidatePluginCollection locates the named program in spec, forces its
-// type to XDP, and enforces the plugin contract on it. Used by the server,
+// ValidatePluginCollection locates the named program in spec, checks that it
+// is an XDP program, and enforces the plugin contract on it. Used by the server,
 // the CLI, and the SDK to keep the lookup/validation flow consistent.
 //
 // Check order is intentional:
@@ -284,7 +284,9 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 		}
 		return nil, fmt.Errorf("program %q not found in ELF; available: %v", program, names)
 	}
-	target.Type = ebpf.XDP
+	if err := resolveProgramType(target); err != nil {
+		return nil, err
+	}
 
 	// Run mandatory (always-fatal) checks first so the warn-eligible
 	// RO-write check below runs LAST. Otherwise a caller that swallows
