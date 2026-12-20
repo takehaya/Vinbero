@@ -636,7 +636,11 @@ func TestBumKnowsItsNexthops(t *testing.T) {
 	h := newXDPBumHelper(t)
 	up := dummyIfindex(t, "bumkn-up")
 	var lookup, keep error
-	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+	failing := ""
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(q UplinkQuery) (BumUplink, error) {
+		if net.IP(q.Dst[:]).String() == failing {
+			return BumUplink{}, unix.ENOMEM
+		}
 		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, lookup
 	}, zap.NewNop())
 	s.SetNeighKeeper(func(uint32, net.IP) error { return keep })
@@ -676,7 +680,8 @@ func TestBumKnowsItsNexthops(t *testing.T) {
 			t.Error("a next hop is given up while the sync still says that it knows them all")
 		}
 	})
-	s.unsure[bdSlot{bd: 4000}] = struct{}{}
+	failing = "fc00:100:2::1" // the slot a new peer takes is unsure
+	createFloodPeer(t, h, 1)
 	if err := h.objs.BdPeerMap.Delete(&BdPeerKey{BdId: bumTestBD, Index: 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -1051,5 +1056,32 @@ func TestEncapNeighKeeperRemakesAClaimedEntryForTheBUMSlots(t *testing.T) {
 	}
 	if n, ok, err := getNeighbour(ifindex, gw); err != nil || !ok || !neighManaged(n.Neigh) {
 		t.Errorf("the entry after the slot gave it up and the destination moved: %+v found %v, %v; want it kept", n, ok, err)
+	}
+}
+
+// A full rebuild also visits a BD it knows of only from a lookup it waits
+// for: one on the tc path whose ACs are gone leaves no retry pending.
+func TestBumSyncAllClearsAVanishedBDsUnsureSlots(t *testing.T) {
+	h := newXDPBumHelper(t)
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{}, unix.ENOBUFS
+	}, zap.NewNop())
+	src, _ := ParseIPv6("fc00::1")
+	segs, n, _ := ParseSegments([]string{"fc00::200"})
+	h.createHeadendL2Entry(1, 100, src, segs, n, bumTestBD)
+	h.createHeadendL2Entry(2, 200, src, segs, n, bumTestBD) // VLAN IDs differ: tc path
+	createFloodPeer(t, h, 0)
+	_ = s.SyncBD(bumTestBD)
+	if !s.retryPending() {
+		t.Fatal("a slot whose lookup failed is not retried")
+	}
+	for _, key := range []HeadendL2Key{{Ifindex: 1, VlanId: 100}, {Ifindex: 2, VlanId: 200}} {
+		if err := h.objs.HeadendL2Map.Delete(&key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = s.SyncAll()
+	if s.retryPending() {
+		t.Error("a retry is still pending for a BD whose ACs are gone")
 	}
 }

@@ -1108,7 +1108,8 @@ func (s *BumDevmapSync) rebuildingLocked() {
 }
 
 // SyncAll rebuilds every BD the maps know about, or whose last build
-// failed, and drops devmaps of BDs that no longer exist. A failed read of
+// failed or left something to retry, and drops devmaps of BDs that no longer
+// exist. A failed read of
 // those maps removes every installed devmap (scanFailedLocked).
 func (s *BumDevmapSync) SyncAll() error {
 	s.mu.Lock()
@@ -1129,6 +1130,14 @@ func (s *BumDevmapSync) SyncAll() error {
 	}
 	for bd := range s.neighsOf { // and one whose next hops are still kept
 		bds[bd] = struct{}{}
+	}
+	for key := range s.unsure { // or that waits for a lookup or a read
+		bds[key.bd] = struct{}{}
+	}
+	for _, m := range []map[uint16]struct{}{s.unread, s.neighFailed} {
+		for bd := range m {
+			bds[bd] = struct{}{}
+		}
 	}
 	var outerKey uint32
 	var innerID ebpf.MapID
