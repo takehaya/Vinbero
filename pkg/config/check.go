@@ -94,7 +94,7 @@ func (c *checker) value(n *yaml.Node, t reflect.Type, path string) {
 	c.seen[visit{n, t}] = true
 	switch {
 	case n.Kind == yaml.MappingNode && (t.Kind() == reflect.Struct || t.Kind() == reflect.Map):
-		c.mapping(&target{t: t, path: path, given: map[string]int{}, merged: map[*yaml.Node]bool{}}, n)
+		c.mapping(&target{t: t, path: path, given: map[string]*yaml.Node{}, merged: map[*yaml.Node]bool{}}, n)
 	case n.Kind == yaml.SequenceNode && t.Kind() == reflect.Slice:
 		for i, item := range n.Content {
 			at := fmt.Sprintf("%s[%d]", path, i)
@@ -128,9 +128,9 @@ func losesValue(n *yaml.Node) bool {
 type target struct {
 	t    reflect.Type
 	path string
-	// given has the line each key was first given on. That one wins: a
+	// given has the key node that gave each key first. That one wins: a
 	// merged mapping does not replace it, so its value is not checked.
-	given map[string]int
+	given map[string]*yaml.Node
 	// merged has the mappings already merged, so that a merge that comes
 	// back to one, itself included, ends.
 	merged map[*yaml.Node]bool
@@ -139,7 +139,7 @@ type target struct {
 // mapping checks the keys n gives to, and then those n merges in.
 func (c *checker) mapping(to *target, n *yaml.Node) {
 	to.merged[n] = true
-	own := map[string]bool{}
+	own := map[string]*yaml.Node{}
 	var merges []*yaml.Node
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], n.Content[i+1]
@@ -154,16 +154,18 @@ func (c *checker) mapping(to *target, n *yaml.Node) {
 			continue
 		}
 		c.entry(to, k, v, name, own[name])
-		own[name] = true
+		if own[name] == nil {
+			own[name] = k
+		}
 	}
 	for _, v := range merges {
 		c.merge(to, v)
 	}
 }
 
-// entry checks key k, called name, and its value v. repeated says the same
-// mapping has the key already.
-func (c *checker) entry(to *target, k, v *yaml.Node, name string, repeated bool) {
+// entry checks key k, called name, and its value v. earlier is the key of
+// that name the same mapping has already, if any.
+func (c *checker) entry(to *target, k, v *yaml.Node, name string, earlier *yaml.Node) {
 	if to.t == configType && strings.HasPrefix(name, ExtensionKeyPrefix) {
 		return
 	}
@@ -172,14 +174,14 @@ func (c *checker) entry(to *target, k, v *yaml.Node, name string, repeated bool)
 		label = `""`
 	}
 	path := strings.TrimPrefix(to.path+"."+label, ".")
-	line, given := to.given[name]
-	if given {
-		if repeated {
-			c.report(k, "key %s is already defined at line %d", path, line)
-		}
+	switch first := to.given[name]; {
+	case earlier != nil:
+		c.report(k, "key %s is already defined at line %d", path, earlier.Line)
+		return
+	case first != nil:
 		return
 	}
-	to.given[name] = k.Line
+	to.given[name] = k
 	vt, ok := keyType(to.t, name)
 	if !ok {
 		c.report(k, "unknown key %s", path)
