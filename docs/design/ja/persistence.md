@@ -285,7 +285,7 @@ daemon が止まっている間は、前回の program が前回の entry で転
 
 ### 1 つの host で複数の vinberod
 
-1 つの host で複数の vinberod を動かすときは、`settings.state_path` をそれぞれ別にします。`settings.pin_maps.path` も別にします。`pin_maps` を無効にしていても、起動時にこの path の下の `links/` に残った link を外すためです (`graceful_restart` が無効のとき)。同じ file を共有すると、ほかの daemon の回線を自分の interface と照合して消し、ほかの daemon の locator、Ethernet Segment、policy を自分のものとして戻します (examples は daemon ごとに別の file を使います)。
+1 つの host で複数の vinberod を動かすときは、`settings.state_path` をそれぞれ別にします。`settings.pin_maps.path` も別にします。`pin_maps` を無効にしていても、起動時にこの path の下の `links/` に残った link を外すためです (`graceful_restart` が無効のとき)。同じ file を共有すると、ほかの daemon の回線を自分の interface と照合して消し、ほかの daemon の locator、Ethernet Segment、policy を自分のものとして戻します (examples は daemon ごとに別の file を使います)。daemon はそれぞれ別の network namespace で動かします (examples も daemon ごとに netns を分けます)。neighbour table は network namespace ごとにしか分かれず、encap の next hop の keeper は protocol 240 の managed の entry を自分のものとして扱うので ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))、同じ namespace のほかの daemon の entry を、自分の宛先が使わなければ消します。
 
 ## BPF マップ: in-memory vs pinned
 
