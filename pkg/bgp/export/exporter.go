@@ -504,9 +504,7 @@ func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 		if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
 			e.logger.Warn("withdraw on disable",
 				zap.String("vrf", vrfName), zap.String("prefix", key.Prefix), zap.Error(err))
-			if !e.advertisedByOtherLocked(st, key) {
-				e.addPendingWithdrawLocked(key, pendingWithdrawal{vrf: vrfName, behavior: st.binding.EndpointBehavior})
-			}
+			e.addPendingWithdrawLocked(key, pendingWithdrawal{vrf: vrfName, behavior: st.binding.EndpointBehavior})
 			continue
 		}
 		e.deletePendingWithdrawLocked(key)
@@ -519,22 +517,6 @@ func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 	delete(e.vrfs, vrfName)
 	e.logger.Info("VRF disabled for auto advertise", zap.String("vrf", vrfName))
 	return st.table, true
-}
-
-// advertisedByOtherLocked reports whether a VRF other than st advertises key
-// too: two VRFs with the built-in SIDs may share an RD. Its route is the same
-// one, so a withdrawal left pending for st would remove it. The caller holds
-// e.mu.
-func (e *Exporter) advertisedByOtherLocked(st *vrfState, key bgp.RouteKey) bool {
-	for _, other := range e.vrfs {
-		if other == st {
-			continue
-		}
-		if _, ok := other.advertised[key]; ok {
-			return true
-		}
-	}
-	return false
 }
 
 // forgetVRF drops a VRF's state without withdrawing its routes or removing

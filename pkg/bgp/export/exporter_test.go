@@ -28,6 +28,13 @@ type fakeAdvertiser struct {
 	unicast    []bgp.UnicastRoute
 	withdrawn  []bgp.RouteKey
 	advErr     error
+	attempts   int // Advertise calls, refused ones included
+}
+
+func (f *fakeAdvertiser) attempted() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attempts
 }
 
 func (f *fakeAdvertiser) setAdvErr(err error) {
@@ -51,6 +58,7 @@ func (f *fakeAdvertiser) withdrawnKeys() []bgp.RouteKey {
 func (f *fakeAdvertiser) Advertise(_ context.Context, r bgp.VPNRoute) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.attempts++
 	if f.advErr != nil {
 		return f.advErr
 	}

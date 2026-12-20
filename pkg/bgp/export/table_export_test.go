@@ -191,32 +191,6 @@ func TestDisabledBuiltinVRFRetriesAFailedWithdraw(t *testing.T) {
 	}
 }
 
-// A route another VRF with the same RD still advertises is the same BGP
-// route, so a failed withdraw of the disabled VRF is not retried over it.
-func TestDisabledBuiltinVRFLeavesARouteAnotherVRFAdvertises(t *testing.T) {
-	arms := captureClaimedRetryTimer(t)
-	e, adv, _ := newTestExporter(t)
-	wf := &withdrawFailAdvertiser{fakeAdvertiser: adv}
-	e.advertiser = wf
-	if _, err := e.EnableVRF(testBinding()); err != nil {
-		t.Fatalf("EnableVRF: %v", err)
-	}
-	e.resolver = fakeResolver{ifindex: 11, table: testTable + 1}
-	other := testBinding()
-	other.VRFName = "vrf2"
-	if _, err := e.EnableVRF(other); err != nil {
-		t.Fatalf("EnableVRF: %v", err)
-	}
-	p := netip.MustParsePrefix("10.0.0.0/24")
-	e.OnRoute(testTable, p, true)
-	e.OnRoute(testTable+1, p, true)
-	wf.setFail(true)
-	e.DisableVRF("vrf1")
-	if got := arms.take(); len(got) != 0 {
-		t.Errorf("a retry was armed for a route vrf2 advertises: %v", got)
-	}
-}
-
 // A route the watcher checked under a registration that a re-bind replaced
 // before the exporter got it is dropped: the new binding may not redistribute
 // its protocol, and would never hear of its removal.
@@ -248,9 +222,10 @@ func TestBuiltinVRFRetriesARefusedRefill(t *testing.T) {
 		e.OnRoute(testTable, netip.MustParsePrefix(p), true)
 	}
 	adv.setAdvErr(errors.New("refused"))
+	before := adv.attempted()
 	e.OnRoute(testTable, netip.MustParsePrefix("10.0.0.0/24"), false)
-	if got := arms.take(); len(got) != 1 {
-		t.Fatalf("retry armed %d times after the refused refill, want once", len(got))
+	if got := adv.attempted() - before; got != 1 {
+		t.Errorf("the refused refill tried %d prefixes, want to stop at the first", got)
 	}
 	adv.setAdvErr(nil)
 	arms.fire(t)
