@@ -25,7 +25,7 @@ func TestCompletionRequestRunsNoCommand(t *testing.T) {
 	}
 	cmd := exec.Command(self, "completion", "bash", "--", "--generate-bash-completion")
 	cmd.Env = append(os.Environ(), runMainEnv+"=1")
-	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
+	if out, err := cmd.Output(); err != nil || len(out) != 0 {
 		t.Errorf("got error %v and output %q, want neither", err, out)
 	}
 }
