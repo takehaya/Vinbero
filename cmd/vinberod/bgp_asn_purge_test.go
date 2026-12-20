@@ -159,3 +159,29 @@ func TestPurgeEarlierBGPStateRemovesAnotherASNsEntries(t *testing.T) {
 		}
 	}
 }
+
+// A start with BGP disabled removes what an earlier run's BGP applier left,
+// of the configured ASN and any other: no session would update or withdraw
+// it, and the operator's headend and FDB commands do not remove another
+// owner's entries. The operator's stay.
+func TestPurgeEarlierBGPStateWithBGPDisabled(t *testing.T) {
+	m := earlierASNMaps(t, 65000, 65001)
+	if err := m.CreateHeadendV4In(0, "10.9.0.0/24", applierEntry(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS), bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := purgeEarlierBGPState(m, false, 65001, false, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	perASN, others := applierOwners(t, m)
+	if len(perASN) != 0 {
+		t.Errorf("entries of BGP appliers stay: %v", perASN)
+	}
+	if len(others) != 1 || others[0] != bpf.OwnerRPC {
+		t.Errorf("other owners left = %v, want the operator's only", others)
+	}
+	ids, err := m.ListHeadendV4IDs()
+	if err != nil || len(ids) != 1 {
+		t.Errorf("v4 entries left = %v %v, want the operator's only", ids, err)
+	}
+}
