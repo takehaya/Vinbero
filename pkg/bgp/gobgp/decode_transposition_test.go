@@ -293,7 +293,7 @@ func TestDecodeMUP_ISDKeepsTransposedSID(t *testing.T) {
 		Value: []byte{0xab},
 	}
 	transposed := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:a::"), gobgppkt.ENDM_GTP4E,
-		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 8, 72, 8, 48), custom)
+		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 24, 40, 24, 48), custom)
 	linkLocal := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fe80::1"), gobgppkt.ENDM_GTP4E)
 
 	for name, subs := range map[string][]gobgppkt.PrefixSIDTLVInterface{
@@ -306,7 +306,7 @@ func TestDecodeMUP_ISDKeepsTransposedSID(t *testing.T) {
 			if !ok || ev.MUP == nil {
 				t.Fatalf("pathToRouteEvent = %+v, %v", ev, ok)
 			}
-			if ev.MUP.SRv6SID != "fd00:a::" || ev.MUP.SIDStructure.TranspositionLen != 8 {
+			if ev.MUP.SRv6SID != "fd00:a::" || ev.MUP.SIDStructure.TranspositionLen != 24 {
 				t.Errorf("SID/structure = %q/%+v, want fd00:a:: with its transposition", ev.MUP.SRv6SID, ev.MUP.SIDStructure)
 			}
 			if want := uint16(gobgppkt.ENDM_GTP4E); ev.EndpointBehavior != want || ev.MUP.EndpointBehavior != want {
@@ -316,5 +316,17 @@ func TestDecodeMUP_ISDKeepsTransposedSID(t *testing.T) {
 				t.Errorf("PrefixSIDSubSubTLVs = %+v, want the custom one", ev.PrefixSIDSubSubTLVs)
 			}
 		})
+	}
+}
+
+// A transposition that ends past bit 128 makes the structure itself invalid,
+// also for an ISD, which otherwise keeps a transposed SID.
+func TestDecodeMUP_ISDDropsTranspositionPastTheSID(t *testing.T) {
+	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
+	nlri := gobgppkt.NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("172.16.0.0/24"))
+	got := decodeMUPRoute(mupPath(nlri, mupServiceSID("fd00:a::", gobgppkt.ENDM_GTP4E,
+		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 20, 0, 20, 120))))
+	if got == nil || got.SRv6SID != "" {
+		t.Errorf("decodeMUPRoute = %+v, want no SID", got)
 	}
 }
