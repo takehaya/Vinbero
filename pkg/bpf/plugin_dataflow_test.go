@@ -641,10 +641,12 @@ func TestPluginFlow_CallbackWorkIsBounded(t *testing.T) {
 		entry = append(entry, loadFuncPtr(asm.R2, name))
 		callbacks = append(callbacks, asm.Instructions{asm.Mov.Imm(asm.R0, 0).WithSymbol(name), asm.Return()})
 	}
+	// Past the 63 functions that are told apart, the address of one stands for
+	// any of them.
+	last := fmt.Sprintf("callback_%d", 249)
 	const calls = 100_000
-	entry = append(entry, asm.Mov.Imm(asm.R2, 0))
 	for range calls {
-		entry = append(entry, asm.FnLoop.Call())
+		entry = append(entry, loadFuncPtr(asm.R2, last), asm.FnLoop.Call())
 	}
 	start := time.Now()
 	wantRefused(t, plugin(entry, callbacks...), nil, "too complex")
@@ -882,7 +884,7 @@ func TestPluginFlow_FollowsBuiltinPrograms(t *testing.T) {
 	}
 	start := time.Now()
 	for name, prog := range spec.Programs {
-		flow, err := analyzePluginFlow(prog.Instructions)
+		flow, err := analyzePluginFlow(prog.Instructions, spec)
 		if err != nil {
 			t.Errorf("%s: %v", name, err)
 			continue

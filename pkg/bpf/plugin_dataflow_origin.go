@@ -1,0 +1,248 @@
+package bpf
+
+import (
+	"math"
+
+	"github.com/cilium/ebpf/asm"
+)
+
+type originFlags uint8
+
+const (
+	// originUnknown: the value may be anything, a pointer into a map included.
+	// It is never set without originOther.
+	originUnknown originFlags = 1 << iota
+	// originOther: the value may be one that the other fields do not list: a
+	// number, the context, a packet pointer, or a kernel object.
+	originOther
+	// originNumber: the value may be the number num. It is not set beside
+	// originOther, which covers it.
+	originNumber
+)
+
+// originID names the value a register or slot holds. Two places of one state
+// with the same name hold the same value: a copy keeps the name, and an
+// instruction that makes a new value under a name takes it from all others.
+// Names belong to one function. 0 is no name.
+type originID int32
+
+// origin is the set of things a value may be: a pointer into one of the maps in
+// the bit set (the map itself or one of its values), a place in a stack frame,
+// the address of one of the functions in code, and what flags say. The zero
+// origin is no value at all: a register that is not initialised, which the
+// kernel lets no program read, or a slot of a table that nothing was stored to.
+type origin struct {
+	maps  uint64
+	code  uint64 // by the bit numbers of pluginFlow.taken
+	stack stackSet
+	id    originID
+	num   int32
+	flags originFlags
+}
+
+var (
+	otherValue   = origin{flags: originOther}
+	unknownValue = origin{flags: originOther | originUnknown}
+)
+
+// number returns the origin of the constant n.
+func number(n int64) origin {
+	if n < math.MinInt32 || n > math.MaxInt32 {
+		return otherValue
+	}
+	return origin{flags: originNumber, num: int32(n)}
+}
+
+// isNumber reports whether the value is known to be the number o.num.
+func (o origin) isNumber() bool {
+	return o.flags == originNumber && !o.points()
+}
+
+// points reports whether the value may be one of the pointers listed.
+func (o origin) points() bool {
+	return o.maps != 0 || o.code != 0 || o.stack != noStack
+}
+
+// resolved reports whether memory written through the value is known to be a
+// map or the stack.
+func (o origin) resolved() bool {
+	return !o.unknown() && (o.maps != 0 || o.stack != noStack)
+}
+
+func (o origin) unknown() bool { return o.flags&originUnknown != 0 }
+
+// maybeScalar reports whether the value may be something else than a pointer
+// that is listed.
+func (o origin) maybeScalar() bool { return o.flags != 0 || !o.points() }
+
+// onlyStack reports whether memory written through the value can only be at one
+// of the places listed. A number is no address the kernel lets a program use.
+func (o origin) onlyStack() bool {
+	return o.stack != noStack && o.maps == 0 && o.code == 0 && o.flags&originOther == 0
+}
+
+// unnamed returns the value as another function or a table of slots sees it.
+func (o origin) unnamed() origin {
+	o.id = 0
+	return o
+}
+
+// pointers returns the part of the value that is a pointer, or may be one.
+func (o origin) pointers() origin {
+	return origin{maps: o.maps, code: o.code, stack: o.stack, flags: o.flags & originUnknown}
+}
+
+// equalTo returns what is left of the value where it compares equal to n. A
+// value that is 0 is no pointer.
+func (o origin) equalTo(n int32) origin {
+	switch {
+	case o == origin{}:
+	case n == 0:
+		o = origin{id: o.id, flags: originNumber}
+	case o.unknown():
+	case o.flags&originOther != 0:
+		o.flags, o.num = originNumber, n
+	case o.num != n:
+		return o.withoutNumber()
+	}
+	return o
+}
+
+// differentFrom returns what is left of the value where it is not n.
+func (o origin) differentFrom(n int32) origin {
+	if o.flags == originNumber && o.num == n {
+		return o.withoutNumber()
+	}
+	return o
+}
+
+func (o origin) withoutNumber() origin {
+	if !o.points() {
+		return origin{}
+	}
+	o.flags, o.num = 0, 0
+	return o
+}
+
+// union returns the origin of a value that is either o or p.
+func (f *pluginFlow) union(o, p origin) origin {
+	switch {
+	case o == p || p == origin{}:
+		return o
+	case o == origin{}:
+		return p
+	}
+	u := origin{
+		maps:  o.maps | p.maps,
+		code:  o.code | p.code,
+		stack: f.stacks.union(o.stack, p.stack),
+		flags: o.flags | p.flags,
+	}
+	if o.id == p.id {
+		u.id = o.id
+	}
+	if o.flags&p.flags&originNumber != 0 && o.num != p.num {
+		u.flags |= originOther
+	}
+	if u.flags&originOther != 0 {
+		u.flags &^= originNumber
+		return u
+	}
+	u.num = o.num | p.num // at most one of them has a number, or they are equal
+	return u
+}
+
+// grow unites value into o and reports whether that changed it.
+func (f *pluginFlow) grow(o *origin, value origin) bool {
+	u := f.union(*o, value)
+	changed := u != *o
+	*o = u
+	return changed
+}
+
+// shift returns the value o plus the constant delta.
+func (f *pluginFlow) shift(o origin, delta int64) origin {
+	if delta == 0 {
+		return o
+	}
+	o.id = 0
+	o.stack = f.stacks.shift(o.stack, delta)
+	if o.flags&originNumber != 0 {
+		sum := number(int64(o.num) + delta)
+		o.flags, o.num = sum.flags, sum.num
+	}
+	return o
+}
+
+// blur returns the value o plus a number that is not known.
+func (f *pluginFlow) blur(o origin) origin {
+	o = o.unnamed()
+	o.stack = f.stacks.blur(o.stack)
+	if o.flags != 0 {
+		o.flags, o.num = o.flags&originUnknown|originOther, 0
+	}
+	return o
+}
+
+// add returns the value o + p. Either can be the pointer. A failed lookup
+// leaves a map's register as the number 0, and 0 plus a pointer is that pointer.
+func (f *pluginFlow) add(o, p origin) origin {
+	switch {
+	case p.isNumber():
+		return f.shift(o, int64(p.num))
+	case o.isNumber():
+		return f.shift(p, int64(o.num))
+	}
+	sum := f.blur(f.union(o.pointers(), p.pointers()))
+	if o.maybeScalar() && p.maybeScalar() {
+		sum.flags |= originOther
+	}
+	return sum
+}
+
+// sub returns the value o - p. A pointer minus a number is still that pointer,
+// and a pointer minus a pointer is a number.
+func (f *pluginFlow) sub(o, p origin) origin {
+	switch {
+	case p.isNumber():
+		return f.shift(o, -int64(p.num))
+	case !p.maybeScalar():
+		return otherValue
+	}
+	return f.union(otherValue, f.blur(o))
+}
+
+// compareNumbers evaluates the condition of the jump in for the operands a and
+// b. ok is false when the operator is not known.
+func compareNumbers(in *asm.Instruction, a, b int32) (taken, ok bool) {
+	x, y := int64(a), int64(b)
+	ux, uy := uint64(x), uint64(y)
+	if in.OpCode.Class() == asm.Jump32Class {
+		ux, uy = uint64(uint32(a)), uint64(uint32(b))
+	}
+	switch in.OpCode.JumpOp() {
+	case asm.JEq:
+		return ux == uy, true
+	case asm.JNE:
+		return ux != uy, true
+	case asm.JGT:
+		return ux > uy, true
+	case asm.JGE:
+		return ux >= uy, true
+	case asm.JLT:
+		return ux < uy, true
+	case asm.JLE:
+		return ux <= uy, true
+	case asm.JSet:
+		return ux&uy != 0, true
+	case asm.JSGT:
+		return x > y, true
+	case asm.JSGE:
+		return x >= y, true
+	case asm.JSLT:
+		return x < y, true
+	case asm.JSLE:
+		return x <= y, true
+	}
+	return false, false
+}

@@ -11,23 +11,33 @@ import (
 
 // This file checks the plugin dataflow analysis against an interpreter: what a
 // register holds when a random program runs must be in the set the analysis
-// computed for it at that instruction.
+// computed for it at that instruction. The interpreter keeps every number it
+// computes and follows branches by them, as the kernel does, so a branch that
+// the analysis takes for one that is never taken shows. It resolves jumps and
+// calls on its own, so that a mistake in the analysis there shows too.
 
 type flowValueKind int
 
 const (
-	flowScalar flowValueKind = iota
-	flowMap
-	flowStack
-	flowCode
+	flowUninit flowValueKind = iota // not initialised: no program may read it
+	flowScalar                      // the number num
+	flowCtx                         // the context, a pointer the analysis does not follow
+	flowMap                         // a pointer into the map with bit n
+	flowStack                       // the frame at depth n, at off
+	flowCode                        // the function at instruction n
 )
 
 // flowValue is a register or stack slot at run time.
 type flowValue struct {
 	kind flowValueKind
-	n    int // the map's bit, the depth of the frame, or the function
-	off  int // offset into the frame
+	n    int
+	off  int
+	num  int64
 }
+
+func scalar(n int64) flowValue { return flowValue{kind: flowScalar, num: n} }
+
+func (v flowValue) pointer() bool { return v.kind > flowScalar }
 
 type flowFrame struct {
 	fn    int
@@ -37,8 +47,61 @@ type flowFrame struct {
 // flowStop ends a run that does what the kernel would refuse, or takes long.
 type flowStop struct{}
 
+func stop() { panic(flowStop{}) }
+
+// flowLayout finds the instructions that jumps and calls go to, apart from
+// pluginFlow.
+type flowLayout struct {
+	ins     asm.Instructions
+	raw     []int
+	byRaw   map[int]int
+	symbols map[string]int
+}
+
+func newFlowLayout(ins asm.Instructions) *flowLayout {
+	l := &flowLayout{ins: ins, raw: make([]int, len(ins)), byRaw: make(map[int]int), symbols: make(map[string]int)}
+	at := 0
+	for i := range ins {
+		l.raw[i], l.byRaw[at] = at, i
+		if sym := ins[i].Symbol(); sym != "" {
+			if _, dup := l.symbols[sym]; !dup {
+				l.symbols[sym] = i
+			}
+		}
+		at += int(ins[i].Size() / asm.InstructionSize)
+	}
+	return l
+}
+
+// target returns the instruction that the jump, call or function address at i
+// refers to: by its symbol while the offset is the -1 placeholder, else by
+// the offset from the instruction after i.
+func (l *flowLayout) target(i int) int {
+	in := &l.ins[i]
+	delta := int64(in.Offset)
+	switch {
+	case in.IsFunctionReference():
+		delta = in.Constant
+	case in.OpCode.JumpOp() == asm.Ja && in.OpCode.Class() == asm.Jump32Class:
+		delta = in.Constant
+	}
+	if in.Reference() != "" && delta == -1 {
+		target, ok := l.symbols[in.Reference()]
+		if !ok {
+			stop()
+		}
+		return target
+	}
+	target, ok := l.byRaw[l.raw[i]+1+int(delta)]
+	if !ok {
+		stop()
+	}
+	return target
+}
+
 type flowMachine struct {
 	flow   *pluginFlow
+	layout *flowLayout
 	states []flowState
 	r      *rand.Rand
 	frames []*flowFrame
@@ -46,12 +109,22 @@ type flowMachine struct {
 	wrong  string
 }
 
+// anyNumber is a number that the program got from somewhere the analysis does
+// not follow.
+func (m *flowMachine) anyNumber() flowValue {
+	return scalar([]int64{0, 1, 2, -1, 8, -8, -16, 1 << 32}[m.r.Intn(8)])
+}
+
 // covers reports whether the analysis allows for v where it computed o.
 func (m *flowMachine) covers(o origin, v flowValue) bool {
-	if v.kind == flowScalar || o.unknown() {
+	if v.kind == flowUninit || o.unknown() {
 		return true
 	}
 	switch v.kind {
+	case flowScalar:
+		return o.flags&originOther != 0 || o.flags&originNumber != 0 && int64(o.num) == v.num
+	case flowCtx:
+		return o.flags&originOther != 0
 	case flowMap:
 		return o.maps&(1<<v.n) != 0
 	case flowStack:
@@ -66,61 +139,72 @@ func (m *flowMachine) covers(o origin, v flowValue) bool {
 		}
 		return false
 	}
-	return o.code == anyCode || int(o.code) == v.n+1
+	return o.code&anyCode != 0 || o.code&m.flow.codeBits[v.n] != 0
 }
 
-func (m *flowMachine) slot(v flowValue, off int16) *flowValue {
+// slot returns the stack slot that the byte at v plus off is in.
+func (m *flowMachine) slot(v flowValue, off int16, size asm.Size) *flowValue {
 	if v.kind != flowStack || v.n >= len(m.frames) {
-		panic(flowStop{})
+		stop()
 	}
-	slot, ok := stackPlace{off: v.off}.slot(off)
-	if !ok {
-		panic(flowStop{})
+	at := v.off + int(off) + 8*flowStackSlots
+	if at < 0 || at+size.Sizeof() > 8*flowStackSlots || at/8 != (at+size.Sizeof()-1)/8 {
+		stop()
 	}
-	return &m.frames[v.n].slots[slot]
+	return &m.frames[v.n].slots[at/8]
 }
 
 func (m *flowMachine) check(pc int, regs *[flowRegisters]flowValue) {
 	for i, v := range regs {
 		if !m.covers(m.states[pc].regs[i], v) {
 			m.wrong = fmt.Sprintf("instruction #%d: r%d holds %+v, the analysis has %+v", pc, i, v, m.states[pc].regs[i])
-			panic(flowStop{})
+			stop()
 		}
 	}
+}
+
+func (m *flowMachine) read(v flowValue) flowValue {
+	if v.kind == flowUninit {
+		stop()
+	}
+	return v
 }
 
 // run executes the function at fn and returns its R0.
 func (m *flowMachine) run(fn int, args ...flowValue) flowValue {
 	if len(m.frames) == 8 {
-		panic(flowStop{})
+		stop()
 	}
 	depth := len(m.frames)
-	m.frames = append(m.frames, &flowFrame{fn: fn})
+	frame := &flowFrame{fn: fn}
+	for i := range frame.slots {
+		frame.slots[i] = m.anyNumber()
+	}
+	m.frames = append(m.frames, frame)
 	defer func() { m.frames = m.frames[:depth] }()
 	var regs [flowRegisters]flowValue
 	copy(regs[asm.R1:asm.R6], args)
 	regs[asm.R10] = flowValue{kind: flowStack, n: depth}
 
 	for pc := fn; ; pc++ {
-		if m.steps++; m.steps > 400 {
-			panic(flowStop{})
+		if m.steps++; m.steps > 400 || pc >= len(m.flow.ins) {
+			stop()
 		}
 		m.check(pc, &regs)
 		in := &m.flow.ins[pc]
 		switch {
 		case in.OpCode.JumpOp() == asm.Exit:
-			if regs[asm.R0].kind == flowStack {
-				panic(flowStop{})
+			if ret := m.read(regs[asm.R0]); ret.kind != flowStack {
+				return ret
 			}
-			return regs[asm.R0]
+			stop()
 		case in.OpCode.JumpOp() == asm.Call:
 			ret := m.call(pc, &regs)
-			regs[asm.R0] = ret
 			clear(regs[asm.R1:asm.R6])
+			regs[asm.R0] = ret
 		case in.OpCode.Class().IsJump():
 			if m.taken(in, &regs) {
-				target, _ := m.flow.jumpTarget(pc)
-				pc = target - 1
+				pc = m.layout.target(pc) - 1
 			}
 		default:
 			m.step(pc, &regs)
@@ -128,64 +212,93 @@ func (m *flowMachine) run(fn int, args ...flowValue) flowValue {
 	}
 }
 
+// taken decides a jump by the values it compares.
 func (m *flowMachine) taken(in *asm.Instruction, regs *[flowRegisters]flowValue) bool {
-	if in.Constant != 0 {
-		return m.r.Intn(2) == 0
+	op := in.OpCode.JumpOp()
+	if op == asm.Ja {
+		return true
 	}
-	zero := regs[in.Dst].kind == flowScalar && m.r.Intn(2) == 0
-	return zero == (in.OpCode.JumpOp() == asm.JEq)
+	a, b := m.read(regs[in.Dst]), scalar(int64(int32(in.Constant)))
+	if in.OpCode.Source() == asm.RegSource {
+		b = m.read(regs[in.Src])
+	}
+	if a.kind == flowScalar && b.kind == flowScalar {
+		return compareValues(op, in.OpCode.Class() == asm.Jump32Class, a.num, b.num)
+	}
+	// A pointer is a kernel address, which none of the numbers here is.
+	if (op == asm.JEq || op == asm.JNE) && a.pointer() != b.pointer() {
+		return op == asm.JNE
+	}
+	return m.r.Intn(2) == 0
+}
+
+func compareValues(op asm.JumpOp, narrow bool, x, y int64) bool {
+	if narrow {
+		x, y = int64(int32(x)), int64(int32(y))
+	}
+	ux, uy := uint64(x), uint64(y)
+	if narrow {
+		ux, uy = uint64(uint32(x)), uint64(uint32(y))
+	}
+	return map[asm.JumpOp]bool{
+		asm.JEq: ux == uy, asm.JNE: ux != uy, asm.JGT: ux > uy, asm.JGE: ux >= uy,
+		asm.JLT: ux < uy, asm.JLE: ux <= uy, asm.JSet: ux&uy != 0,
+		asm.JSGT: x > y, asm.JSGE: x >= y, asm.JSLT: x < y, asm.JSLE: x <= y,
+	}[op]
 }
 
 func (m *flowMachine) call(pc int, regs *[flowRegisters]flowValue) flowValue {
 	in := &m.flow.ins[pc]
 	if in.IsFunctionCall() {
-		target, _, _ := m.flow.functionTarget(pc)
-		return m.run(target, regs[asm.R1:asm.R6]...)
+		return m.run(m.layout.target(pc), regs[asm.R1:asm.R6]...)
 	}
 	mapArg, callback, ctx := regs[asm.R1], regs[asm.R2], regs[asm.R3]
 	switch asm.BuiltinFunc(in.Constant) {
-	case asm.FnMapLookupElem:
+	case asm.FnMapLookupElem, asm.FnRingbufReserve:
 		if mapArg.kind != flowMap {
-			panic(flowStop{})
+			stop()
 		}
 		if m.r.Intn(4) > 0 {
 			return mapArg
 		}
+		return scalar(0)
 	case asm.FnLoop:
 		if callback.kind != flowCode {
-			panic(flowStop{})
+			stop()
 		}
-		for range 2 {
-			m.run(callback.n, flowValue{}, ctx)
+		for i := range m.r.Intn(3) {
+			m.callback(callback.n, scalar(int64(i)), m.read(ctx))
 		}
 	case asm.FnForEachMapElem:
 		if callback.kind != flowCode || mapArg.kind != flowMap {
-			panic(flowStop{})
+			stop()
 		}
-		for range 2 {
-			m.run(callback.n, mapArg, mapArg, mapArg, ctx)
+		for range m.r.Intn(3) {
+			m.callback(callback.n, mapArg, mapArg, mapArg, m.read(ctx))
 		}
 	}
-	return flowValue{}
+	return m.anyNumber()
+}
+
+// callback runs a function that a helper calls. The kernel wants a number back.
+func (m *flowMachine) callback(fn int, args ...flowValue) {
+	if ret := m.run(fn, args...); ret.kind != flowScalar {
+		stop()
+	}
 }
 
 func (m *flowMachine) step(pc int, regs *[flowRegisters]flowValue) {
 	in := &m.flow.ins[pc]
 	switch in.OpCode.Class() {
 	case asm.LdClass:
-		regs[in.Dst] = flowValue{}
+		regs[in.Dst] = scalar(in.Constant)
 		if in.IsLoadFromMap() {
-			regs[in.Dst] = flowValue{kind: flowMap, n: m.flow.bits[in.Reference()]}
+			regs[in.Dst] = flowValue{kind: flowMap, n: m.flow.bits[loadedMap(in)]}
 		} else if in.IsLoadOfFunctionPointer() {
-			target, _, _ := m.flow.functionTarget(pc)
-			regs[in.Dst] = flowValue{kind: flowCode, n: target}
+			regs[in.Dst] = flowValue{kind: flowCode, n: m.layout.target(pc)}
 		}
 	case asm.LdXClass:
-		if regs[in.Src].kind == flowMap {
-			regs[in.Dst] = flowValue{}
-		} else {
-			regs[in.Dst] = *m.slot(regs[in.Src], in.Offset)
-		}
+		regs[in.Dst] = m.load(in, m.read(regs[in.Src]))
 	case asm.StClass, asm.StXClass:
 		m.store(in, regs)
 	default:
@@ -193,43 +306,106 @@ func (m *flowMachine) step(pc int, regs *[flowRegisters]flowValue) {
 	}
 }
 
-func (m *flowMachine) store(in *asm.Instruction, regs *[flowRegisters]flowValue) {
-	if regs[in.Dst].kind == flowMap {
-		return
+// load reads memory. What a map or the context holds is a number to the kernel,
+// and so is a slot read other than as the 8 bytes stored to it.
+func (m *flowMachine) load(in *asm.Instruction, from flowValue) flowValue {
+	switch from.kind {
+	case flowMap, flowCtx:
+		return m.anyNumber()
+	case flowStack:
+		held := *m.slot(from, in.Offset, in.OpCode.Size())
+		if in.OpCode.Size() != asm.DWord || (from.off+int(in.Offset))%8 != 0 {
+			return m.anyNumber()
+		}
+		return held
 	}
-	value := flowValue{}
+	stop()
+	return flowValue{}
+}
+
+func (m *flowMachine) store(in *asm.Instruction, regs *[flowRegisters]flowValue) {
+	to := m.read(regs[in.Dst])
+	value := scalar(int64(int32(in.Constant)))
 	if in.OpCode.Class() == asm.StXClass {
-		value = regs[in.Src]
+		value = m.read(regs[in.Src])
+	}
+	switch to.kind {
+	case flowMap, flowCtx:
+		return
+	case flowStack:
+	default:
+		stop()
 	}
 	// The kernel does not let a stack pointer into another frame.
-	if value.kind == flowStack && regs[in.Dst].n != len(m.frames)-1 {
-		panic(flowStop{})
+	if value.kind == flowStack && to.n != len(m.frames)-1 {
+		stop()
 	}
-	*m.slot(regs[in.Dst], in.Offset) = value
+	slot := m.slot(to, in.Offset, in.OpCode.Size())
+	if in.OpCode.Size() != asm.DWord || (to.off+int(in.Offset))%8 != 0 {
+		// Part of a slot: what it held is a number from now on.
+		value = m.anyNumber()
+	}
+	*slot = value
 }
 
 func (m *flowMachine) arithmetic(in *asm.Instruction, regs *[flowRegisters]flowValue) {
-	fromReg := in.OpCode.Source() == asm.RegSource
-	dst, src := regs[in.Dst], regs[in.Src]
+	src := scalar(int64(int32(in.Constant)))
+	if in.OpCode.Source() == asm.RegSource {
+		src = m.read(regs[in.Src])
+	}
+	op := in.OpCode.ALUOp()
+	if op != asm.Mov {
+		regs[in.Dst] = m.read(regs[in.Dst])
+	}
+	dst := regs[in.Dst]
 	switch {
-	case in.OpCode.ALUOp() == asm.Mov && fromReg:
+	case in.OpCode.Class() == asm.ALUClass:
+		dst = m.anyNumber()
+		if op == asm.Mov && src.kind == flowScalar {
+			dst = scalar(int64(uint32(src.num)))
+		}
+	case op == asm.Mov:
 		dst = src
-	case in.OpCode.ALUOp() == asm.Mov:
-		dst = flowValue{}
-	case fromReg: // an addition
-		if dst.kind != flowScalar && src.kind != flowScalar {
-			panic(flowStop{})
-		}
-		if dst.kind == flowScalar {
-			dst = src
-		}
-		if dst.kind == flowStack {
-			dst.off -= 8 * m.r.Intn(3)
-		}
-	case dst.kind == flowStack:
-		dst.off += int(in.Constant)
+	case op == asm.Add:
+		dst = m.add(dst, src, 1)
+	case op == asm.Sub:
+		dst = m.sub(dst, src)
+	case dst.pointer():
+		stop()
+	default:
+		dst = m.anyNumber()
 	}
 	regs[in.Dst] = dst
+}
+
+// add returns a + sign*b. The kernel does not add two pointers, nor to the
+// address of a function.
+func (m *flowMachine) add(a, b flowValue, sign int64) flowValue {
+	if b.pointer() {
+		a, b = b, a
+	}
+	switch {
+	case b.pointer() || a.kind == flowCode:
+		stop()
+	case a.kind == flowScalar:
+		return scalar(a.num + sign*b.num)
+	case a.kind == flowStack:
+		a.off += int(sign * b.num)
+	}
+	return a
+}
+
+// sub returns a - b. A pointer minus another is a number.
+func (m *flowMachine) sub(a, b flowValue) flowValue {
+	switch {
+	case !b.pointer():
+		return m.add(a, b, -1)
+	case !a.pointer():
+		stop()
+	case a.kind == flowStack && b.kind == flowStack && a.n == b.n:
+		return scalar(int64(a.off - b.off))
+	}
+	return m.anyNumber()
 }
 
 // randomFlowStep returns the instructions of one random step of function fn.
@@ -237,30 +413,38 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 	reg := func() asm.Register { return asm.Register(r.Intn(10)) }
 	off := func() int16 { return int16(-8 * (1 + r.Intn(3))) }
 	mapName := func() string { return fmt.Sprintf("m%d", r.Intn(4)) }
-	// callbackArg is a function's address, or one of two.
+	later := func() string { return fmt.Sprintf("f%d_start", fn+1+r.Intn(funcs-fn-1)) }
+	// callbackArg is a function's address, or one of two, or whatever a
+	// register holds.
 	callbackArg := func() asm.Instructions {
-		first, second := fmt.Sprintf("f%d_0", fn+1+r.Intn(funcs-fn-1)), fmt.Sprintf("f%d_0", fn+1+r.Intn(funcs-fn-1))
-		if r.Intn(3) > 0 {
-			return asm.Instructions{loadFuncPtr(asm.R2, first)}
+		switch r.Intn(4) {
+		case 0:
+			skip := asm.JNE.Imm(reg(), 1, "")
+			skip.Offset = 2 // over the second load
+			return asm.Instructions{loadFuncPtr(asm.R2, later()), skip, loadFuncPtr(asm.R2, later())}
+		case 1:
+			return asm.Instructions{asm.Mov.Reg(asm.R2, reg())}
 		}
-		skip := asm.JNE.Imm(reg(), 1, "")
-		skip.Offset = 2 // over the second load
-		return asm.Instructions{loadFuncPtr(asm.R2, first), skip, loadFuncPtr(asm.R2, second)}
+		return asm.Instructions{loadFuncPtr(asm.R2, later())}
 	}
 	stackArg := func(dst asm.Register) asm.Instructions {
 		return asm.Instructions{asm.Mov.Reg(dst, asm.RFP), asm.Add.Imm(dst, int32(off()))}
 	}
-	kind := r.Intn(24)
-	if kind >= 18 && kind < 22 && fn+1 < funcs {
-		callee := fmt.Sprintf("f%d_0", fn+1+r.Intn(funcs-fn-1))
+	jumpOps := []asm.JumpOp{asm.JEq, asm.JNE, asm.JGT, asm.JSLT, asm.JSet}
+	kind := r.Intn(36)
+	if kind >= 30 && fn+1 < funcs {
 		switch kind {
-		case 20:
+		case 30:
 			return append(concat(stackArg(asm.R3), callbackArg()), asm.FnLoop.Call())
-		case 21:
+		case 31:
 			return append(concat(stackArg(asm.R3), callbackArg()),
 				asm.LoadMapPtr(asm.R1, 0).WithReference(mapName()), asm.FnForEachMapElem.Call())
+		case 32:
+			return asm.Instructions{loadFuncPtr(reg(), later())}
+		case 33:
+			return concat(passArgs(r), asm.Instructions{asm.Mov.Imm(asm.R1+asm.Register(r.Intn(3)), int32(r.Intn(2))), callToSymbol(later())})
 		}
-		return append(stackArg(asm.R1+asm.Register(r.Intn(3))), callToSymbol(callee))
+		return concat(passArgs(r), stackArg(asm.R1+asm.Register(r.Intn(3))), asm.Instructions{callToSymbol(later())})
 	}
 	switch {
 	case kind < 3:
@@ -285,8 +469,64 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 		return asm.Instructions{asm.JEq.Imm(reg(), 0, label(r.Intn(steps)))}
 	case kind == 17:
 		return asm.Instructions{asm.JNE.Imm(reg(), int32(r.Intn(2)), label(r.Intn(steps)))}
+	case kind < 20:
+		return asm.Instructions{asm.Mov.Imm(reg(), int32(r.Intn(3)-1))}
+	case kind == 20:
+		return asm.Instructions{asm.Sub.Reg(reg(), reg())}
+	case kind == 21:
+		// A part of a slot, through the frame or another pointer.
+		return asm.Instructions{asm.StoreImm([]asm.Register{asm.RFP, reg()}[r.Intn(2)], off()+int16(4*r.Intn(2)), 7, asm.Word)}
+	case kind == 22:
+		op := jumpOps[r.Intn(len(jumpOps))]
+		return asm.Instructions{op.Reg(reg(), reg(), label(r.Intn(steps)))}
+	case kind == 23:
+		op := jumpOps[r.Intn(len(jumpOps))]
+		return asm.Instructions{op.Imm32(reg(), int32(r.Intn(3)), label(r.Intn(steps)))}
+	case kind == 24:
+		return asm.Instructions{asm.LoadMapPtr(asm.R1, 0).WithReference(mapName()), asm.Mov.Imm(asm.R2, 8),
+			asm.Mov.Imm(asm.R3, 0), asm.FnRingbufReserve.Call()}
+	case kind == 25:
+		// The value of the __kconfig variables, whose map has no name.
+		return asm.Instructions{asm.LoadMapValue(reg(), 0, 0)}
+	case kind == 26:
+		return asm.Instructions{asm.Add.Imm(reg(), int32(8*(r.Intn(3)-1)))}
+	case kind == 27:
+		return asm.Instructions{asm.Mov.Imm32(reg(), int32(r.Intn(2)))}
+	case kind == 28:
+		// A return on one side of a branch: the kernel refuses code that
+		// nothing reaches.
+		skip := asm.JEq.Imm(reg(), 0, "")
+		skip.Offset = 2
+		return asm.Instructions{skip, asm.Mov.Reg(asm.R0, reg()), asm.Return()}
 	}
 	return asm.Instructions{clearSlot(off())}
+}
+
+// passArgs gives the argument registers of a call values from those that a
+// call keeps, which the kernel requires before a function reads them.
+func passArgs(r *rand.Rand) asm.Instructions {
+	var out asm.Instructions
+	for arg := asm.R1; arg <= asm.R5; arg++ {
+		out = append(out, asm.Mov.Reg(arg, asm.R6+asm.Register(r.Intn(4))))
+	}
+	return out
+}
+
+// randomStart gives the registers r values to start with: a number, a map, or
+// a place in the frame.
+func randomStart(r *rand.Rand, regs ...asm.Register) asm.Instructions {
+	var out asm.Instructions
+	for _, reg := range regs {
+		switch r.Intn(3) {
+		case 0:
+			out = append(out, asm.Mov.Imm(reg, int32(r.Intn(3))))
+		case 1:
+			out = append(out, asm.LoadMapPtr(reg, 0).WithReference(fmt.Sprintf("m%d", r.Intn(4))))
+		default:
+			out = append(out, asm.Mov.Reg(reg, asm.RFP), asm.Add.Imm(reg, int32(-8*(1+r.Intn(3)))))
+		}
+	}
+	return out
 }
 
 func randomFlowProgram(r *rand.Rand) asm.Instructions {
@@ -294,13 +534,19 @@ func randomFlowProgram(r *rand.Rand) asm.Instructions {
 	var out asm.Instructions
 	for fn := range funcs {
 		label := func(i int) string { return fmt.Sprintf("f%d_%d", fn, i) }
+		start := randomStart(r, asm.R0, asm.R6, asm.R7, asm.R8, asm.R9)
+		if fn == 0 {
+			start = concat(start, randomStart(r, asm.R2, asm.R3, asm.R4, asm.R5))
+		}
+		start[0] = start[0].WithSymbol(fmt.Sprintf("f%d_start", fn))
+		out = append(out, start...)
 		steps := 10 + r.Intn(25)
 		for i := range steps {
 			step := randomFlowStep(r, fn, funcs, label, steps)
 			step[0] = step[0].WithSymbol(label(i))
 			out = append(out, step...)
 		}
-		out = append(out, asm.Return())
+		out = append(out, asm.Mov.Imm(asm.R0, int32(r.Intn(2))), asm.Return())
 	}
 	return out
 }
@@ -311,9 +557,38 @@ func flowStates(f *pluginFlow) []flowState {
 	return states
 }
 
+// imprecise returns where the analysis gave up on a value although the program
+// has nothing it cannot follow: no value from memory it does not know, fewer
+// functions whose address it takes than it tells apart, and only functions it
+// sees every call of (none is detached) and sees return from the first call
+// on. A call that the analysis does not see return, as when the constants it
+// passes make the function loop, gets a return value that can be anything
+// (returnFromAll). checked is false for a program that is not such.
+func imprecise(f *pluginFlow, states []flowState) (lost string, checked bool) {
+	if f.unseenReturns > 0 {
+		return "", false
+	}
+	for _, fn := range f.funcs {
+		if fn.detached {
+			return "", false
+		}
+	}
+	for i, st := range states {
+		if f.owner[i] < 0 {
+			continue
+		}
+		for r, o := range st.regs {
+			if o.unknown() || o.code&anyCode != 0 {
+				return fmt.Sprintf("instruction #%d: r%d is %+v, which can be anything", i, r, o), true
+			}
+		}
+	}
+	return "", true
+}
+
 // runRandomly executes the program once and returns what the analysis missed.
-func runRandomly(f *pluginFlow, states []flowState, r *rand.Rand) string {
-	m := &flowMachine{flow: f, states: states, r: r}
+func runRandomly(f *pluginFlow, states []flowState, r *rand.Rand) (wrong string, ran int) {
+	m := &flowMachine{flow: f, layout: newFlowLayout(f.ins), states: states, r: r}
 	func() {
 		defer func() {
 			if e := recover(); e != nil {
@@ -322,17 +597,18 @@ func runRandomly(f *pluginFlow, states []flowState, r *rand.Rand) string {
 				}
 			}
 		}()
-		m.run(0)
+		m.run(0, flowValue{kind: flowCtx})
 	}()
-	return m.wrong
+	return m.wrong, m.steps
 }
 
 func TestPluginFlow_CoversEveryExecution(t *testing.T) {
-	const programs = 2000
-	refused := 0
+	const programs = 3000
+	refused, steps, precise := 0, 0, 0
 	for seed := range int64(programs) {
 		r := rand.New(rand.NewSource(seed))
-		f, err := analyzePluginFlow(randomFlowProgram(r))
+		ins := randomFlowProgram(r)
+		f, err := analyzePluginFlow(ins, nil)
 		if err != nil {
 			// A callback that may be any function may be the running one.
 			if !strings.Contains(err.Error(), "calls itself") {
@@ -342,10 +618,19 @@ func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 			continue
 		}
 		states := flowStates(f)
+		lost, checked := imprecise(f, states)
+		if lost != "" {
+			t.Fatalf("seed %d: %s", seed, lost)
+		}
+		if checked {
+			precise++
+		}
 		for range 30 {
-			if wrong := runRandomly(f, states, r); wrong != "" {
+			wrong, ran := runRandomly(f, states, r)
+			if wrong != "" {
 				t.Fatalf("seed %d: %s", seed, wrong)
 			}
+			steps += ran
 		}
 		// Going over every block again must not change anything.
 		f.enqueueAll()
@@ -357,9 +642,26 @@ func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 				t.Fatalf("seed %d: no fixed point at instruction #%d: %+v, then %+v", seed, i, states[i].regs, st.regs)
 			}
 		}
+		// Nor must a second analysis of the same program.
+		again, err := analyzePluginFlow(ins, nil)
+		if err != nil {
+			t.Fatalf("seed %d: the second analysis failed: %v", seed, err)
+		}
+		for i, st := range flowStates(again) {
+			if st.regs != states[i].regs {
+				t.Fatalf("seed %d: the second analysis differs at instruction #%d", seed, i)
+			}
+		}
 	}
 	if refused > programs/2 {
 		t.Errorf("%d of %d programs were refused, which leaves too few to check", refused, programs)
 	}
-	t.Logf("%d of %d programs refused", refused, programs)
+	// The runs must get somewhere, or they check nothing.
+	if steps < programs*30*8 {
+		t.Errorf("the runs took %d steps in all, too few to check much", steps)
+	}
+	if precise < programs/10 {
+		t.Errorf("only %d programs were checked for values the analysis gave up on", precise)
+	}
+	t.Logf("%d of %d programs refused, %d steps run, %d checked for lost values", refused, programs, steps, precise)
 }

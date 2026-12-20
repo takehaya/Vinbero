@@ -151,6 +151,12 @@ const ExitProximityWindow = 64
 //     RO-enforce). roMaps == nil disables the check; production callers
 //     pass SharedReadOnlyMapNamesSet().
 func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
+	return validatePluginProgram(spec, nil, roMaps)
+}
+
+// validatePluginProgram is ValidatePluginProgram for a program of the ELF coll,
+// which can be nil.
+func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map[string]struct{}) error {
 	if spec == nil {
 		return fmt.Errorf("plugin ProgramSpec is nil")
 	}
@@ -179,7 +185,7 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 		)
 	}
 
-	flow, err := analyzePluginFlow(spec.Instructions)
+	flow, err := analyzePluginFlow(spec.Instructions, coll)
 	if err != nil {
 		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
 	}
@@ -216,7 +222,7 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 	// (notably tests under pkg/bpf that exercise the asm-level enforcer
 	// without going through ValidatePluginCollection).
 	if roMaps != nil {
-		if err := checkROWrites(spec, nil, roMaps); err != nil {
+		if err := checkROWrites(spec, coll, roMaps); err != nil {
 			return err
 		}
 	}
@@ -311,7 +317,7 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 	if err := checkMapReferences(spec, target); err != nil {
 		return nil, err
 	}
-	if err := ValidatePluginProgram(target, nil); err != nil {
+	if err := validatePluginProgram(target, spec, nil); err != nil {
 		return nil, err
 	}
 
@@ -635,7 +641,7 @@ func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map
 	if len(roMaps) == 0 {
 		return nil
 	}
-	flow, err := analyzePluginFlow(spec.Instructions)
+	flow, err := analyzePluginFlow(spec.Instructions, coll)
 	if err != nil {
 		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
 	}

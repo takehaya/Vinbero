@@ -190,21 +190,41 @@ func onlyQueries(in asm.Instruction, coll *ebpf.CollectionSpec, mapNames []strin
 	return len(mapNames) > 0
 }
 
-// kfuncArgs returns the registers that hold the arguments of the kfunc name, by
-// the prototype in the plugin's BTF, which the loader compares with the
-// kernel's. The others hold whatever the program last had there: clang leaves
-// a function's own arguments in place until it needs the registers. Without a
-// prototype all five count.
-func kfuncArgs(name string, coll *ebpf.CollectionSpec) helperArgs {
+// kfuncPrototype returns the prototype of the kfunc name in the plugin's BTF,
+// which the loader compares with the kernel's, or nil when there is none.
+func kfuncPrototype(name string, coll *ebpf.CollectionSpec) *btf.FuncProto {
 	if coll == nil || coll.Types == nil || name == "" {
-		return argsAll
+		return nil
 	}
 	var fn *btf.Func
 	if err := coll.Types.TypeByName(name, &fn); err != nil {
-		return argsAll
+		return nil
 	}
-	proto, ok := fn.Type.(*btf.FuncProto)
-	if !ok {
+	proto, _ := fn.Type.(*btf.FuncProto)
+	return proto
+}
+
+// kfuncReturnsNumber reports whether the kfunc name returns a number or
+// nothing, and not a pointer.
+func kfuncReturnsNumber(name string, coll *ebpf.CollectionSpec) bool {
+	proto := kfuncPrototype(name, coll)
+	if proto == nil {
+		return false
+	}
+	switch btf.UnderlyingType(proto.Return).(type) {
+	case *btf.Int, *btf.Enum, *btf.Void:
+		return true
+	}
+	return false
+}
+
+// kfuncArgs returns the registers that hold the arguments of the kfunc name, by
+// its prototype. The others hold whatever the program last had there: clang
+// leaves a function's own arguments in place until it needs the registers.
+// Without a prototype all five count.
+func kfuncArgs(name string, coll *ebpf.CollectionSpec) helperArgs {
+	proto := kfuncPrototype(name, coll)
+	if proto == nil {
 		return argsAll
 	}
 	args, next := argsNone, asm.R1

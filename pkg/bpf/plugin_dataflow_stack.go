@@ -13,14 +13,14 @@ type stackPlace struct {
 	frame, off int
 }
 
-// slot returns the stack slot at the place plus off. ok is false when that is
-// not a whole slot of the frame.
-func (p stackPlace) slot(off int16) (slot int, ok bool) {
-	at := p.off + int(off)
-	if at >= 0 || at < -8*flowStackSlots || at%8 != 0 {
-		return 0, false
+// slot returns the stack slot that the byte at the place plus off is in, and
+// whether that byte is its first. ok is false when it is not in the frame.
+func (p stackPlace) slot(off int16) (slot int, aligned, ok bool) {
+	at := p.off + int(off) + 8*flowStackSlots
+	if at < 0 || at >= 8*flowStackSlots {
+		return 0, false, false
 	}
-	return flowStackSlots + at/8, true
+	return at / 8, at%8 == 0, true
 }
 
 // stackSet is a set of places a pointer may point to. Equal sets have equal
