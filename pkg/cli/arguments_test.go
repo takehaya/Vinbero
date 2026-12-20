@@ -132,7 +132,7 @@ func TestCommandsRefuseStrayArguments(t *testing.T) {
 
 // A value after a space is not the value of a boolean flag. The command must
 // not run with the flag true and the flags after it dropped.
-func TestFlushRefusesSpacedYesValue(t *testing.T) {
+func TestSpacedBoolValueIsRefused(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		t.Errorf("request sent: %s", r.URL.Path)
 	}))
@@ -143,6 +143,8 @@ func TestFlushRefusesSpacedYesValue(t *testing.T) {
 		{"fdb", "flush", "--yes", "--keep-static", "false", "--bd-id", "100"},
 		{"vlan-table", "flush", "--yes", "true", "--table-id", "5"},
 		{"fdb", "flush", "--yes=false", "stray", "--bd-id", "100"},
+		{"headend-v4", "flush", "--yes", "true", "--vrf", "red"},
+		{"vrf", "policy", "--default-deny", "false"},
 	} {
 		err := NewApp().Run(append([]string{"vinbero", "-s", srv.URL}, args...))
 		if err == nil || !strings.Contains(err.Error(), "unexpected argument") {

@@ -23,6 +23,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cliargs"
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
@@ -71,6 +72,9 @@ func newApp() *cli.App {
 				Usage: "Enable BGP EVPN control plane",
 			},
 		},
+		// The daemon would otherwise start with the default config when a
+		// stray word precedes -c.
+		Before:                 cliargs.Stray,
 		Action:                 run,
 		EnableBashCompletion:   true,
 		UseShortOptionHandling: true,

@@ -2,19 +2,18 @@ package cli
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 
+	"github.com/takehaya/vinbero/pkg/cliargs"
 	"github.com/urfave/cli/v2"
 )
 
 // refuseStrayArguments makes every command under cmds that does not declare
 // positional arguments (Args: true) fail when it is given any.
 //
-// The flag parser stops at the first word that is neither a flag nor a flag's
-// value, and leaves it and everything after it as arguments. A command that
-// ignores them runs without the flags the user wrote: bd-peer flush --yes
-// false --bd-id 100 would flush the peers of every BD.
+// A command that ignored them would run without the flags after them
+// (cliargs.Stray): bd-peer flush --yes false --bd-id 100 would flush the peers
+// of every BD.
 //
 // NewApp applies it to the whole tree, so a new command is covered unless it
 // opts out. In a command group the stray word is one that names no subcommand.
@@ -26,7 +25,7 @@ func refuseStrayArguments(cmds []*cli.Command) {
 		}
 		before, after := cmd.Before, cmd.After
 		cmd.Before = func(c *cli.Context) error {
-			if err := strayArgumentError(c); err != nil || before == nil {
+			if err := cliargs.Stray(c); err != nil || before == nil {
 				return err
 			}
 			return before(c)
@@ -40,21 +39,11 @@ func refuseStrayArguments(cmds []*cli.Command) {
 				err = after(c)
 			}
 			if missesRequiredFlag(c) { // else Before ran and has checked
-				err = errors.Join(err, strayArgumentError(c))
+				err = errors.Join(err, cliargs.Stray(c))
 			}
 			return err
 		}
 	}
-}
-
-// strayArgumentError names the first argument of c's command, unless it is a
-// subcommand. Every command has at least the parser's own help subcommand.
-func strayArgumentError(c *cli.Context) error {
-	if c.NArg() == 0 || c.Command.Command(c.Args().First()) != nil {
-		return nil
-	}
-	return fmt.Errorf("unexpected argument %q to %q: any flags after it were not read",
-		c.Args().First(), c.Command.HelpName)
 }
 
 func missesRequiredFlag(c *cli.Context) bool {
