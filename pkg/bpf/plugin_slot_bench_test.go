@@ -448,6 +448,13 @@ func TestPluginSlotEquivalence(t *testing.T) {
 			})
 		}
 	})
+	t.Run("End with the flavor NONE", func(t *testing.T) {
+		s := newSlotEndScenario(t, h, endPlugin, slotEndFrame(t, []string{"fd00:1:100::3", slotBenchSID}, 1))
+		s.point = func(slot uint32) {
+			h.createSidFunctionWithFlavor(slotBenchSID+"/128", uint8(slot), uint8(vinberov1.Srv6LocalFlavor_SRV6_LOCAL_FLAVOR_NONE))
+		}
+		checkSlotArms(t, h, s, true)
+	})
 	t.Run("H.Encaps", func(t *testing.T) {
 		one, three := []string{"fc00::200"}, []string{"fc00::200", "fc00::300", "fc00::400"}
 		for _, tc := range []struct {
