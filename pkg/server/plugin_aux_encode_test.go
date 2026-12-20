@@ -425,3 +425,14 @@ func TestEncode_PrefixInvalid(t *testing.T) {
 		t.Fatal("expected prefix-length error")
 	}
 }
+
+// A type that refers to itself is refused. Walking it would overflow the
+// stack, which ends the process and not only the request.
+func TestEncode_SelfReferringType(t *testing.T) {
+	self := &btf.Typedef{Name: "self"}
+	self.Type = self
+	s := &btf.Struct{Name: "p_aux", Size: 4, Members: []btf.Member{{Name: "f", Type: self}}}
+	if _, err := EncodePluginAux(s, parseJSON(t, `{"f": 1}`)); err == nil {
+		t.Error("accepted a typedef of itself")
+	}
+}

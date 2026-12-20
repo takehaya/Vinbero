@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/cilium/ebpf/btf"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // EncodePluginAux serialises a JSON payload against a plugin's aux struct
@@ -43,6 +45,10 @@ import (
 func EncodePluginAux(t *btf.Struct, payload map[string]any) ([]byte, error) {
 	if t == nil {
 		return nil, fmt.Errorf("plugin aux type is nil")
+	}
+	// Registration checks this too; the functions below rely on it to end.
+	if err := bpf.ValidatePluginAuxLayout(t); err != nil {
+		return nil, fmt.Errorf("plugin aux type %s: %w", t.Name, err)
 	}
 	buf := make([]byte, t.Size)
 	if err := encodeStruct(buf, 0, t, payload); err != nil {
