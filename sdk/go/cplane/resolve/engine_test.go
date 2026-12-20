@@ -1,6 +1,7 @@
 package resolve_test
 
 import (
+	"net/netip"
 	"testing"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
@@ -32,14 +33,17 @@ func TestNewEngineRejectsMissingInputsAndDerivesLimits(t *testing.T) {
 			}
 		})
 	}
-	t.Run("defaults cover the view size", func(t *testing.T) {
+	// The numbers below are stated instead of derived, so that changing a default
+	// is a visible decision. sdk/cplane-route-api.md documents the two that bound
+	// the work: 2^20 units, and 256 units per path.
+	t.Run("zero limits take the defaults", func(t *testing.T) {
 		e, err := resolve.NewEngine(resolveView(t, routes.Limits{}), resolve.Limits{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := max(resolve.DefaultMaxWork, routes.DefaultMaxPaths*resolve.WorkPerPath)
-		if got := e.Limits(); got.MaxWork != want || got.MaxRules < 1 || got.MaxIssues < 1 {
-			t.Fatalf("got %+v, want work %d and positive rule/issue limits", got, want)
+		want := resolve.Limits{MaxRules: 16, MaxWork: 1 << 20, MaxIssues: 128}
+		if got := e.Limits(); got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
 	t.Run("a smaller view keeps the default floor", func(t *testing.T) {
@@ -47,12 +51,8 @@ func TestNewEngineRejectsMissingInputsAndDerivesLimits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := max(resolve.DefaultMaxWork, 1024*resolve.WorkPerPath)
-		if 1024*resolve.WorkPerPath >= resolve.DefaultMaxWork {
-			t.Fatal("fixture does not fall below the default work bound")
-		}
-		if got := e.Limits().MaxWork; got != want {
-			t.Fatalf("got work %d, want the default floor %d", got, want)
+		if got := e.Limits().MaxWork; got != 1<<20 {
+			t.Fatalf("got work %d, want the default floor %d", got, 1<<20)
 		}
 	})
 	t.Run("a larger view raises the work bound", func(t *testing.T) {
@@ -60,10 +60,7 @@ func TestNewEngineRejectsMissingInputsAndDerivesLimits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := 8192 * resolve.WorkPerPath
-		if want <= resolve.DefaultMaxWork {
-			t.Fatal("fixture does not exceed the default work bound")
-		}
+		const want = 8192 * 256
 		if got := e.Limits().MaxWork; got != want {
 			t.Fatalf("got work %d, want %d", got, want)
 		}
@@ -80,19 +77,56 @@ func TestNewEngineRejectsMissingInputsAndDerivesLimits(t *testing.T) {
 	})
 }
 
+func unnamed[T, V comparable](f resolve.Field[T, V]) resolve.Field[T, V] {
+	f.Name = ""
+	return f
+}
+
+func withoutGetter[T, V comparable](f resolve.Field[T, V]) resolve.Field[T, V] {
+	f.Get = nil
+	return f
+}
+
 func TestRegisterValidatesRuleShape(t *testing.T) {
+	sid := resolve.Field[vpnRoute, netip.Addr]{Name: "sid", Get: func(v vpnRoute) resolve.Value[netip.Addr] { return resolve.Known(v.Service.Address) }}
+	vpnPrefix := resolve.Field[vpnRoute, netip.Prefix]{Name: "vpn prefix", Get: func(v vpnRoute) resolve.Value[netip.Prefix] { return resolve.Known(v.Prefix) }}
+	prefix := resolve.Field[underlayRoute, netip.Prefix]{Name: "prefix", Get: func(v underlayRoute) resolve.Value[netip.Prefix] { return resolve.Known(v.Prefix) }}
+	equal := func(l resolve.Field[vpnRoute, netip.Prefix], r resolve.Field[underlayRoute, netip.Prefix]) func(*resolve.Rule[vpnRoute, underlayRoute]) {
+		return func(rule *resolve.Rule[vpnRoute, underlayRoute]) {
+			rule.Match = resolve.Equal(resolve.Left(l), resolve.Right(r))
+		}
+	}
+	contains := func(r resolve.Field[underlayRoute, netip.Prefix], l resolve.Field[vpnRoute, netip.Addr]) func(*resolve.Rule[vpnRoute, underlayRoute]) {
+		return func(rule *resolve.Rule[vpnRoute, underlayRoute]) {
+			rule.Match = resolve.Contains(resolve.Right(r), resolve.Left(l))
+		}
+	}
 	rank := func(name string, get func(underlayRoute) resolve.Value[int]) *resolve.Field[underlayRoute, int] {
 		return &resolve.Field[underlayRoute, int]{Name: name, Get: get}
 	}
+	longest := func(f resolve.Field[underlayRoute, netip.Prefix]) func(*resolve.Rule[vpnRoute, underlayRoute]) {
+		return func(rule *resolve.Rule[vpnRoute, underlayRoute]) {
+			rank := resolve.LongestPrefix(resolve.Right(f))
+			rule.Rank = &rank
+		}
+	}
 	for name, mutate := range map[string]func(*resolve.Rule[vpnRoute, underlayRoute]){
-		"empty name":             func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Name = "" },
-		"duplicate name":         func(*resolve.Rule[vpnRoute, underlayRoute]) {},
+		"empty name": func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Name = "" },
+		// The duplicate also behaves differently, so it would show if it
+		// replaced the rule that holds the name.
+		"duplicate name": func(r *resolve.Rule[vpnRoute, underlayRoute]) {
+			r.Name = vpnRule().Name
+			r.Left.Project = unusable(r.Left.Project, "refused rule evaluated")
+		},
 		"nil left projection":    func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Left.Project = nil },
 		"nil right projection":   func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Right.Project = nil },
 		"empty left families":    func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Left.Families = nil },
 		"empty right families":   func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Right.Families = nil },
 		"ungranted right family": func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Right.Families = []string{"ipv4_unicast"} },
 		"missing match":          func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Match = resolve.Condition[vpnRoute, underlayRoute]{} },
+		"unusable first condition in an all": func(r *resolve.Rule[vpnRoute, underlayRoute]) {
+			r.Match = resolve.All(resolve.Contains(resolve.Right(withoutGetter(prefix)), resolve.Left(sid)), r.Match)
+		},
 		"empty condition in an all": func(r *resolve.Rule[vpnRoute, underlayRoute]) {
 			r.Match = resolve.All(r.Match, resolve.Condition[vpnRoute, underlayRoute]{})
 		},
@@ -100,26 +134,53 @@ func TestRegisterValidatesRuleShape(t *testing.T) {
 		"rank without a name": func(r *resolve.Rule[vpnRoute, underlayRoute]) {
 			r.Rank = rank("", func(underlayRoute) resolve.Value[int] { return resolve.Known(0) })
 		},
-		"rank without a getter": func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Rank = rank("rank", nil) },
+		"rank without a getter":            func(r *resolve.Rule[vpnRoute, underlayRoute]) { r.Rank = rank("rank", nil) },
+		"longest prefix, unnamed field":    longest(unnamed(prefix)),
+		"longest prefix, unreadable field": longest(withoutGetter(prefix)),
+		"equal, unnamed left field":        equal(unnamed(vpnPrefix), prefix),
+		"equal, unreadable left field":     equal(withoutGetter(vpnPrefix), prefix),
+		"equal, unnamed right field":       equal(vpnPrefix, unnamed(prefix)),
+		"equal, unreadable right field":    equal(vpnPrefix, withoutGetter(prefix)),
+		"contains, unnamed left field":     contains(prefix, unnamed(sid)),
+		"contains, unreadable left field":  contains(prefix, withoutGetter(sid)),
+		"contains, unnamed right field":    contains(unnamed(prefix), sid),
+		"contains, unreadable right field": contains(withoutGetter(prefix), sid),
 	} {
 		t.Run(name, func(t *testing.T) {
-			e, _ := engine(t, routes.Limits{}, resolve.Limits{})
-			r := vpnRule()
-			if name != "duplicate name" {
-				r.Name = "case"
+			// engine registers one rule, which leaves room for exactly one more.
+			e, first := engine(t, routes.Limits{}, resolve.Limits{MaxRules: 2})
+			valid := vpnRule()
+			valid.Name = "case"
+			broken := valid
+			mutate(&broken)
+			if _, err := resolve.Register(e, broken); err == nil {
+				t.Fatalf("a rule with %s was accepted", name)
 			}
-			mutate(&r)
-			if _, err := resolve.Register(e, r); err == nil {
-				t.Fatal("rule accepted")
+			// A refused rule holds neither its name nor a place in the quota,
+			// and is not evaluated: each accepted rule reports the route once.
+			second, err := resolve.Register(e, valid)
+			if err != nil {
+				t.Fatalf("valid rule after the refusal: %v", err)
+			}
+			e.Update(replay(vpn(t)))
+			if got := e.Status().Issues; len(got) != 2 || got[0].Rule != vpnRule().Name || got[1].Rule != valid.Name {
+				t.Fatalf("want one issue from each accepted rule: %+v", got)
+			}
+			e.Update([]cplane.Event{underlay(t, "2001:db8::/32", "192.0.2.2", "2001:db8:ffff::1")})
+			if len(first.Results()) != 1 || len(second.Results()) != 1 {
+				t.Fatalf("want a pair in each accepted plan: first=%+v second=%+v", first.Results(), second.Results())
 			}
 		})
 	}
-	t.Run("rule quota", func(t *testing.T) {
-		e, _ := engine(t, routes.Limits{}, resolve.Limits{MaxRules: 1})
+	t.Run("a condition replaced after All does not enter the rule", func(t *testing.T) {
+		rest := []resolve.Condition[vpnRoute, underlayRoute]{resolve.Contains(resolve.Right(prefix), resolve.Left(sid))}
 		r := vpnRule()
-		r.Name = "second"
-		if _, err := resolve.Register(e, r); err == nil {
-			t.Fatal("rule quota ignored")
+		r.Match = resolve.All(r.Match, rest...)
+		rest[0] = resolve.Contains(resolve.Right(withoutGetter(prefix)), resolve.Left(sid))
+		e, p := probeEngine(t, r)
+		e.Update(replay(vpn(t), underlay(t, "2001:db8::/32", "192.0.2.2", "2001:db8:ffff::1")))
+		if len(p.Results()) != 1 || len(e.Status().Issues) != 0 {
+			t.Fatalf("want one pair and no issue: pairs=%+v status=%+v", p.Results(), e.Status())
 		}
 	})
 	t.Run("nil engine", func(t *testing.T) {

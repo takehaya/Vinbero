@@ -293,20 +293,23 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 // Check order is intentional:
 //  1. resolveProgramType     — the ELF declares a plain XDP program
 //  2. validatePluginMapKinds — the ELF's maps are of types plugins may use
-//  3. validatePluginMapTypes — BTF map types match shared-map declarations
-//  4. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax
-//  5. checkMapReferences     — maps are loaded by name, from the ELF's own
+//  3. validatePluginMapContents — no `.values` for a shared map, and none
+//     that refer to an unregistered program or a shared map
+//  4. validatePluginMapTypes — BTF map types match shared-map declarations
+//  5. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax
+//  6. checkMapReferences     — maps are loaded by name, from the ELF's own
 //     declarations
-//  6. validatePluginProgram  — epilogue/tail-call, forbidden helpers, exit
+//  7. validatePluginProgram  — epilogue/tail-call, forbidden helpers, exit
 //     proximity (called with roMaps==nil so RO-write runs separately below)
-//  7. checkROWrites          — only step that may be warn-downgraded
+//  8. checkROWrites          — only step that may be warn-downgraded
 //
-// Steps 1-6 always fatal. Step 7 returns ErrPluginROWrite, which a caller
-// running under ro_enforce=warn may choose to log instead of reject; the
+// Steps 1-7 always fatal. Step 8 returns ErrPluginROWrite, which a caller
+// running under ro_enforce=warn may choose to log instead of reject, unless
+// the error is an ErrPluginIntegrityMapWrite as well; the
 // returned ProgramSpec is non-nil in that case so the caller can proceed
 // with the same target the strict path would have produced.
 //
-// roMaps == nil skips step 7 entirely (used by tests / callers that have
+// roMaps == nil skips step 8 entirely (used by tests / callers that have
 // no shared-map context). Production callers pass SharedReadOnlyMapNamesSet().
 func ValidatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, roMaps map[string]struct{}) (*ebpf.ProgramSpec, error) {
 	if spec == nil {
@@ -333,6 +336,9 @@ func ValidatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, r
 	// any map-type or aux-size violation that came in alongside it,
 	// because the early return from ValidatePluginProgram would short-
 	// circuit the rest of the pipeline.
+	if err := validatePluginMapContents(spec, program); err != nil {
+		return nil, err
+	}
 	if err := validatePluginMapTypes(spec); err != nil {
 		return nil, err
 	}
