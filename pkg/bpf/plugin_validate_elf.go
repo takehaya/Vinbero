@@ -51,6 +51,7 @@ var pluginMapKinds = []ebpf.MapType{
 	ebpf.PerfEventArray, ebpf.StackTrace,
 	ebpf.ProgramArray, ebpf.ArrayOfMaps, ebpf.HashOfMaps,
 	ebpf.DevMap, ebpf.DevMapHash, ebpf.CPUMap, ebpf.XSKMap,
+	ebpf.SockMap, ebpf.SockHash,
 	ebpf.TaskStorage, ebpf.CgroupStorage, ebpf.Arena,
 }
 
@@ -58,9 +59,11 @@ var pluginMapKinds = []ebpf.MapType{
 // whether the program uses it or not: the loader creates them all.
 func validatePluginMapKinds(spec *ebpf.CollectionSpec) error {
 	for _, name := range slices.Sorted(maps.Keys(spec.Maps)) {
-		ms := spec.Maps[name]
-		if ms != nil && !slices.Contains(pluginMapKinds, ms.Type) {
-			return fmt.Errorf("plugin map %q has type %s, which a plugin may not declare", name, ms.Type)
+		// The loader also creates the template of a map-in-map's inner maps.
+		for ms := spec.Maps[name]; ms != nil; ms = ms.InnerMap {
+			if !slices.Contains(pluginMapKinds, ms.Type) {
+				return fmt.Errorf("plugin map %q has type %s, which a plugin may not declare", name, ms.Type)
+			}
 		}
 	}
 	return nil

@@ -63,17 +63,22 @@ func TestValidatePluginCollection_ProgramType(t *testing.T) {
 func TestValidatePluginCollection_MapKinds(t *testing.T) {
 	for typ, ok := range map[ebpf.MapType]bool{
 		ebpf.Hash: true, ebpf.PerCPUArray: true, ebpf.LPMTrie: true, ebpf.RingBuf: true, ebpf.ArrayOfMaps: true,
-		ebpf.DevMapHash:   true,
-		ebpf.StructOpsMap: false, ebpf.SockMap: false, ebpf.SkStorage: false, ebpf.CGroupStorage: false,
+		ebpf.DevMapHash: true, ebpf.SockHash: true,
+		ebpf.StructOpsMap: false, ebpf.SkStorage: false, ebpf.CGroupStorage: false,
 	} {
-		spec := dispatchTo(MapNameSidEndpointProgs)
-		spec.Maps["extra"] = &ebpf.MapSpec{Name: "extra", Type: typ}
-		_, err := ValidatePluginCollection(spec, "flow", roSet())
-		if (err == nil) != ok {
-			t.Errorf("%s: accepted = %v, want %v (%v)", typ, err == nil, ok, err)
-		}
-		if err != nil && (!strings.Contains(err.Error(), `"extra"`) || !strings.Contains(err.Error(), typ.String())) {
-			t.Errorf("error should name the map and its type, got: %v", err)
+		for where, extra := range map[string]*ebpf.MapSpec{
+			"declared": {Name: "extra", Type: typ},
+			"inner":    {Name: "extra", Type: ebpf.HashOfMaps, InnerMap: &ebpf.MapSpec{Type: typ}},
+		} {
+			spec := dispatchTo(MapNameSidEndpointProgs)
+			spec.Maps["extra"] = extra
+			_, err := ValidatePluginCollection(spec, "flow", roSet())
+			if (err == nil) != ok {
+				t.Errorf("%s %s: accepted = %v, want %v (%v)", where, typ, err == nil, ok, err)
+			}
+			if err != nil && (!strings.Contains(err.Error(), `"extra"`) || !strings.Contains(err.Error(), typ.String())) {
+				t.Errorf("error should name the map and its type, got: %v", err)
+			}
 		}
 	}
 }

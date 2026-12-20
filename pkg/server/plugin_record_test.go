@@ -358,6 +358,53 @@ func TestPluginRegisterPanicKeepsTheInvariant(t *testing.T) {
 	}
 }
 
+// The same with the real loader: the hook that runs after the slot has changed
+// panics, so the slot holds a program the old record does not name.
+func TestPluginRegisterPanicAfterSlotChangeBPF(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root for BPF_PROG_LOAD")
+	}
+	elf, err := os.ReadFile(recordFixture)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the plugin fixture: make -C sdk/examples/plugin-end")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Fatalf("ReadCollection: %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	mapOps := bpf.NewMapOperations(objs)
+	dir := t.TempDir()
+	s := NewPluginServer(mapOps, nil, bpf.ROEnforceEnforce, zap.NewNop())
+	s.SetRecordDir(dir)
+	const slot = 34
+	req := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end", BpfElf: elf}
+	if _, err := s.PluginRegister(context.Background(), connect.NewRequest(req)); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	mapOps.SetEndpointSlotHooks(func(uint32) { panic("hook") }, nil)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the hook did not run")
+			}
+		}()
+		_, _ = s.PluginRegister(context.Background(), connect.NewRequest(req))
+	}()
+
+	next := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+	next.SetRecordDir(dir)
+	next.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
+		t.Error("the next start loads a program")
+		return nil
+	}
+	next.RestoreRecorded()
+}
+
 // A recorded program that cannot be loaded leaves its slot empty and its
 // record in place, so a later start tries again; the others load.
 func TestRestoreRecordedSkipsUnloadable(t *testing.T) {
