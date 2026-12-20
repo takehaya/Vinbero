@@ -80,19 +80,18 @@ func TestMovedPortLeavesOldRecord(t *testing.T) {
 		t.Fatalf("CreateVrf: %v", err)
 	}
 
-	for _, at := range []struct {
-		when string
-		m    *ResourceManager
-	}{{"after the move", m}, {"after a start", restarted(t, m)}} {
-		t.Log(at.when)
+	check := func(m *ResourceManager) {
+		t.Helper()
 		for port, device := range map[string]string{
 			"mp-vb0": "br-b", "mp-bb0": "br-b",
 			"mp-vv0": "vrf-b", "mp-rt0": "vrf-b", "mp-bv0": "vrf-b",
 			"mp-stay0": "vrf-a",
 		} {
-			wantOnlyIn(t, at.m, port, device)
+			wantOnlyIn(t, m, port, device)
 		}
 	}
+	check(m)
+	check(restarted(t, m))
 }
 
 // The old record drops the port also when it lists another of its names.
@@ -229,4 +228,92 @@ func TestReconcileSettlesSharedMember(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A lookup that fails while a shared port is settled stops the start: taken
+// as a missing port or master, it would give the port away for good.
+func TestReconcileSharedMemberLookupFails(t *testing.T) {
+	for name, fail := range map[string]func(){
+		"port":   func() { linkByName = func(string) (netlink.Link, error) { return nil, unix.ENOBUFS } },
+		"master": func() { linkByIndex = func(int) (netlink.Link, error) { return nil, unix.ENOBUFS } },
+	} {
+		t.Run(name, func(t *testing.T) {
+			withTestNetns(t)
+			m := newTestManager(t)
+			addDummy(t, "lf-0")
+			if _, err := m.CreateBridge("br-b", 200, nil, "evi-b"); err != nil {
+				t.Fatalf("CreateBridge: %v", err)
+			}
+			if _, err := m.CreateBridge("br-a", 100, []string{"lf-0"}, "evi-a"); err != nil {
+				t.Fatalf("CreateBridge: %v", err)
+			}
+			m.state.Bridges[0].Members = []string{"lf-0"}
+			byName, byIndex := linkByName, linkByIndex
+			t.Cleanup(func() { linkByName, linkByIndex = byName, byIndex })
+			fail()
+			if err := m.Reconcile(); !errors.Is(err, unix.ENOBUFS) {
+				t.Errorf("Reconcile = %v, want ENOBUFS", err)
+			}
+			for _, b := range m.ListBridges() {
+				if !slices.Equal(b.Members, []string{"lf-0"}) {
+					t.Errorf("%s records %v after the failed start, want lf-0 still", b.Name, b.Members)
+				}
+			}
+		})
+	}
+}
+
+// A runtime add does not put a port into a device that took a managed
+// bridge's name.
+func TestAddBridgeMemberRefusesNonBridge(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	port := addDummy(t, "nb-0")
+	if _, err := m.CreateBridge("br-a", 100, []string{"nb-0"}, "evi-a"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if _, err := m.CreateBridge("br-b", 200, nil, "evi-b"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	delLink(t, "br-b")
+	if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "br-b"}, Table: 300}); errors.Is(err, unix.EOPNOTSUPP) {
+		t.Skipf("kernel lacks the vrf module: %v", err)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetNoMaster(port); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AddBridgeMember("br-b", "nb-0"); err == nil {
+		t.Error("a VRF under a managed bridge's name: want an error")
+	}
+	if got := masterOf(t, "nb-0"); got != 0 {
+		t.Errorf("nb-0 has master %d, want none", got)
+	}
+	if got, _ := m.GetBridgeByName("br-a"); !slices.Equal(got.Members, []string{"nb-0"}) {
+		t.Errorf("br-a records %v, want nb-0 still", got.Members)
+	}
+}
+
+// A runtime member put back into a bridge made again leaves the other
+// records as a declared one does.
+func TestRestoredRuntimeMemberLeavesOtherRecord(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	addDummy(t, "rr-0")
+	if _, err := m.CreateBridge("br-a", 100, nil, "evi-a"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if err := m.AddBridgeMember("br-a", "rr-0"); err != nil {
+		t.Fatalf("AddBridgeMember: %v", err)
+	}
+	if _, err := m.CreateBridge("br-b", 200, nil, "evi-b"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	m.state.Bridges[1].Members = []string{"rr-0"}
+	delLink(t, "br-a")
+	if _, err := m.CreateBridge("br-a", 100, nil, "evi-a"); err != nil {
+		t.Fatalf("CreateBridge again: %v", err)
+	}
+	wantOnlyIn(t, m, "rr-0", "br-a")
 }

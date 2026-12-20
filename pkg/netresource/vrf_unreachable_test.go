@@ -307,10 +307,9 @@ func TestDeleteVrfRemovesUnreachableDefault(t *testing.T) {
 func TestCreateVrfFailureRollsBack(t *testing.T) {
 	withTestNetns(t)
 	m := newTestManager(t)
+	createVrfOrSkip(t, m, "vrf-ok", 900, false)
 	if _, err := m.CreateVrf("vrf-bad", 100, []string{"nosuchif0"}, nil, false); err == nil {
 		t.Fatal("CreateVrf with a missing member: want an error")
-	} else if errors.Is(err, unix.EOPNOTSUPP) {
-		t.Skipf("kernel lacks the vrf module: %v", err)
 	}
 	if _, err := netlink.LinkByName("vrf-bad"); err == nil {
 		t.Error("the device of the failed create is still there")

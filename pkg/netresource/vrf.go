@@ -18,8 +18,7 @@ import (
 //
 // A tracked VRF gets the members its record lists along with the requested
 // ones (planRecorded), also when its device is gone and this call makes a new
-// one. That one is on the recorded table: another table is refused, as it is
-// for a device that is there.
+// one. Another table than the recorded one is refused.
 //
 // Unless noUnreachableDefault is set, the VRF's table gets an unreachable
 // default for IPv4 and IPv6 (see ensureUnreachableDefault), on a fresh create
@@ -41,15 +40,24 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 	}
 	existing, self := existingDevice(name)
 	if tracked, ok := m.GetVrfByName(name); ok {
-		if existing == nil && tracked.TableID != tableID {
+		// Also when a device on the requested table has taken the name: the
+		// recorded members and unreachable default belong to the other one.
+		if tracked.TableID != tableID {
 			return 0, fmt.Errorf("VRF %s is tracked with table %d, requested %d (delete it first to change tables)", name, tracked.TableID, tableID)
 		}
-		if err := m.planRecorded(&plan, name, self, tracked.Members); err != nil {
+		if err := m.planRecorded(&plan, name, self, tracked.Members, false); err != nil {
 			return 0, fmt.Errorf("VRF %s: %w", name, err)
 		}
 	}
 
+	// The table check looks at the ports the VRF is to have, so without those
+	// it lost.
 	records := m.ListVrfs()
+	for i := range records {
+		if records[i].Name == name {
+			records[i].Members = mergeMembers(records[i].Members, plan)
+		}
+	}
 	var ifindex uint32
 	var added []string
 	done := "adopting"
@@ -96,7 +104,7 @@ func (m *ResourceManager) adoptVrfDevice(records []ManagedVrf, link netlink.Link
 	if vrfLink.Table != tableID {
 		return 0, nil, fmt.Errorf("VRF %s exists with table %d, requested %d (delete it first to change tables)", name, vrfLink.Table, tableID)
 	}
-	mayClose, err := m.checkTable(records, name, tableID, plan.requested, noUnreachableDefault)
+	mayClose, err := m.checkTable(records, name, tableID, plan.portNames(), noUnreachableDefault)
 	if err != nil {
 		return 0, nil, fmt.Errorf("VRF %s: %w", name, err)
 	}
@@ -252,7 +260,7 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, plan mem
 // it added. records are the tracked VRFs (checkTable, which runs before the
 // device is made).
 func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, tableID uint32, plan memberPlan, enableL3mdevRule, noUnreachableDefault bool) (uint32, []string, error) {
-	mayClose, err := m.checkTable(records, name, tableID, plan.requested, noUnreachableDefault)
+	mayClose, err := m.checkTable(records, name, tableID, plan.portNames(), noUnreachableDefault)
 	if err != nil {
 		return 0, nil, fmt.Errorf("VRF %s: %w", name, err)
 	}
@@ -270,7 +278,7 @@ func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, ta
 		// Before the routes go, so no member's traffic falls through to main.
 		giveBack()
 		_ = m.removeUnreachableFamilies(tableID, added) // a failure is logged there
-		m.removeFailedDevice(name)
+		m.removeFailedDevice(vrf)
 		return 0, nil, err
 	}
 

@@ -37,7 +37,10 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 		if tracked.VRF != "" && ownerVRF != "" && tracked.VRF != ownerVRF {
 			return 0, fmt.Errorf("bridge %s is owned by vrf %q, requested %q", name, tracked.VRF, ownerVRF)
 		}
-		if err := m.planRecorded(&plan, name, self, tracked.Members); err != nil {
+		if err := m.planRecorded(&plan, name, self, tracked.Members, false); err != nil {
+			return 0, fmt.Errorf("bridge %s: %w", name, err)
+		}
+		if err := m.planRecorded(&plan, name, self, tracked.RuntimeMembers, true); err != nil {
 			return 0, fmt.Errorf("bridge %s: %w", name, err)
 		}
 	}
@@ -52,14 +55,6 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 	}
 	if err != nil {
 		return 0, err
-	}
-	// The runtime members come last, as in Reconcile and by its rules: none
-	// of them fails the call.
-	kept := m.enslaveRuntimeMembers(name, ifindex, tracked.RuntimeMembers)
-	for _, r := range tracked.RuntimeMembers {
-		if !slices.Contains(kept, r) {
-			plan.lost = append(plan.lost, r)
-		}
 	}
 	g := m.ensureBridgeInState(name, bdID, plan, ifindex, ownerVRF)
 	if err := m.waitDurable(g); err != nil {
@@ -207,7 +202,7 @@ func (m *ResourceManager) createBridgeNetlink(name string, plan memberPlan) (uin
 		return 0, fmt.Errorf("create bridge %s: %w", name, err)
 	}
 	fail := func(err error) (uint32, error) {
-		m.removeFailedDevice(name)
+		m.removeFailedDevice(bridge)
 		return 0, err
 	}
 

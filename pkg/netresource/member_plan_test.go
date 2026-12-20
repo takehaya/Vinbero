@@ -195,8 +195,14 @@ func TestRecreateVrfTakesRecordedMembers(t *testing.T) {
 		t.Fatalf("CreateVrf: %v", err)
 	}
 	delLink(t, "vrf-re")
-	if _, err := m.CreateBridge("br-op", 100, []string{"rv-moved0"}, "evi-op"); err != nil {
-		t.Fatalf("CreateBridge: %v", err)
+	other := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-op"}}
+	if err := netlink.LinkAdd(other); err != nil {
+		t.Fatal(err)
+	}
+	if moved, err := netlink.LinkByName("rv-moved0"); err != nil {
+		t.Fatal(err)
+	} else if err := netlink.LinkSetMaster(moved, other); err != nil {
+		t.Fatal(err)
 	}
 
 	if _, err := m.CreateVrf("vrf-re", 200, nil, nil, false); err == nil {
@@ -205,6 +211,18 @@ func TestRecreateVrfTakesRecordedMembers(t *testing.T) {
 	if _, err := netlink.LinkByName("vrf-re"); err == nil {
 		t.Error("the refused create made the device")
 	}
+	// Also when a device on that table has taken the name.
+	if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf-re"}, Table: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateVrf("vrf-re", 200, nil, nil, false); err == nil {
+		t.Error("a device on another table under the name of a tracked VRF: want an error")
+	}
+	if got := masterOf(t, "rv-a0"); got != 0 {
+		t.Errorf("rv-a0 has master %d after the refused adopt, want none", got)
+	}
+	wantUnreachable(t, 200, 0)
+	delLink(t, "vrf-re")
 
 	ifindex, err := m.CreateVrf("vrf-re", 100, nil, nil, false)
 	if err != nil {
@@ -213,7 +231,7 @@ func TestRecreateVrfTakesRecordedMembers(t *testing.T) {
 	if got := masterOf(t, "rv-a0"); got != int(ifindex) {
 		t.Errorf("rv-a0 has master %d, want vrf-re (%d)", got, ifindex)
 	}
-	if br, _ := m.GetBridgeByName("br-op"); masterOf(t, "rv-moved0") != int(br.Ifindex) {
+	if masterOf(t, "rv-moved0") != other.Index {
 		t.Error("rv-moved0 was taken from br-op though the request did not name it")
 	}
 	if got, _ := m.GetVrfByName("vrf-re"); !slices.Equal(got.Members, []string{"rv-a0"}) {
@@ -238,5 +256,73 @@ func TestRecreateBridgeKeepsIdentity(t *testing.T) {
 	}
 	if _, err := netlink.LinkByName("br-id"); err == nil {
 		t.Error("a refused create made the device")
+	}
+}
+
+// The table check sees the ports the VRF is to have, by their interface
+// names: a recorded port that is put back counts though the record has its
+// altname, and one that now has another master does not.
+func TestTableCheckSeesPlannedPorts(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	if err := netlink.LinkAddAltName(addDummy(t, "tc-0"), "tc-alternative-name"); err != nil {
+		t.Skipf("altnames: %v", err)
+	}
+	if _, err := m.CreateVrf("vrf-tc", 100, []string{"tc-alternative-name"}, nil, false); errors.Is(err, unix.EOPNOTSUPP) {
+		t.Skipf("kernel lacks the vrf module: %v", err)
+	} else if err != nil {
+		t.Fatalf("CreateVrf: %v", err)
+	}
+	m.FinishBoot()
+	m.SetTableCloseGuard(memberGuard("tc-0"))
+	port, err := netlink.LinkByName("tc-0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetNoMaster(port); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateVrf("vrf-tc", 100, nil, nil, false); err == nil {
+		t.Error("a recorded port with an L2 circuit went back into a closed VRF")
+	}
+	if got := masterOf(t, "tc-0"); got != 0 {
+		t.Errorf("tc-0 has master %d after the refused adopt, want none", got)
+	}
+
+	other := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-op"}}
+	if err := netlink.LinkAdd(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetMaster(port, other); err != nil {
+		t.Fatal(err)
+	}
+	m.SetTableCloseGuard(memberGuard("tc-0", "tc-alternative-name"))
+	if _, err := m.CreateVrf("vrf-tc", 100, nil, nil, false); err != nil {
+		t.Errorf("a port that stays in another device refused the adopt: %v", err)
+	}
+	if got, _ := m.GetVrfByName("vrf-tc"); len(got.Members) != 0 {
+		t.Errorf("vrf-tc still records %v", got.Members)
+	}
+}
+
+// The cleanup of a failed create removes the device it made, not one that
+// has its name by then.
+func TestRemoveFailedDeviceByIndex(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	made := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-made"}}
+	if err := netlink.LinkAdd(made); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetName(made, "br-renamed"); err != nil {
+		t.Fatal(err)
+	}
+	addDummy(t, "br-made")
+	m.removeFailedDevice(made)
+	if _, err := netlink.LinkByName("br-made"); err != nil {
+		t.Errorf("the other device with the name is gone: %v", err)
+	}
+	if _, err := netlink.LinkByName("br-renamed"); err == nil {
+		t.Error("the device of the failed create is still there")
 	}
 }

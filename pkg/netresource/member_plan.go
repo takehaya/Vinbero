@@ -48,16 +48,20 @@ func planMembers(requested []string) (memberPlan, error) {
 // Only a port without a master is taken. The request did not name these
 // ports, so one that has another master by now is not moved: it is lost to
 // this device. One that is not on the host stays in the record, and the next
-// create or start enslaves it once it is back.
-func (m *ResourceManager) planRecorded(p *memberPlan, device string, self int, recorded []string) error {
+// create or start enslaves it once it is back; a runtime member is lost, as
+// at a start: its workload is gone.
+func (m *ResourceManager) planRecorded(p *memberPlan, device string, self int, recorded []string, runtime bool) error {
 	for _, name := range recorded {
 		if slices.Contains(p.requested, name) {
 			continue
 		}
 		link, err := netlink.LinkByName(name)
 		if errors.As(err, &netlink.LinkNotFoundError{}) {
-			m.logger.Warn("a recorded member is not on the host; it stays recorded",
-				zap.String("device", device), zap.String("member", name))
+			m.logger.Warn("a recorded member is not on the host",
+				zap.String("device", device), zap.String("member", name), zap.Bool("kept_in_record", !runtime))
+			if runtime {
+				p.lost = append(p.lost, name)
+			}
 			continue
 		}
 		if err != nil {
@@ -72,6 +76,16 @@ func (m *ResourceManager) planRecorded(p *memberPlan, device string, self int, r
 		p.ports = append(p.ports, memberPort{name: name, link: link})
 	}
 	return nil
+}
+
+// portNames are the interface names of the ports to enslave, whatever names
+// they were given or recorded under.
+func (p memberPlan) portNames() []string {
+	out := make([]string, 0, len(p.ports))
+	for _, port := range p.ports {
+		out = append(out, port.link.Attrs().Name)
+	}
+	return out
 }
 
 // existingDevice looks up the device a create would make or adopt, and its
@@ -208,13 +222,12 @@ func (m *ResourceManager) restoreMaster(p memberPort) {
 	}
 }
 
-// removeFailedDevice deletes the device a failed create made.
-func (m *ResourceManager) removeFailedDevice(name string) {
-	link, err := netlink.LinkByName(name)
-	if err != nil {
-		return
-	}
-	if err := netlink.LinkDel(link); err != nil {
-		m.logger.Warn("cannot remove the device of a failed create", zap.String("name", name), zap.Error(err))
+// removeFailedDevice deletes the device a failed create made. made is the
+// object LinkAdd was given, which holds the new device's ifindex: the name
+// may be another device's by now.
+func (m *ResourceManager) removeFailedDevice(made netlink.Link) {
+	if err := netlink.LinkDel(made); err != nil {
+		m.logger.Warn("cannot remove the device of a failed create",
+			zap.String("name", made.Attrs().Name), zap.Error(err))
 	}
 }

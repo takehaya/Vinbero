@@ -107,7 +107,9 @@ func (m *ResourceManager) Reconcile() error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		empty = len(m.state.Bridges) == 0 && len(m.state.VRFs) == 0
-		m.settleSharedMembersLocked()
+		if err := m.settleSharedMembersLocked(); err != nil {
+			return fmt.Errorf("reconcile the members recorded in state %s: %w", m.statePath, err)
+		}
 
 		for i := range m.state.Bridges {
 			b := &m.state.Bridges[i]

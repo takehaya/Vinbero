@@ -1020,11 +1020,12 @@ func (m *Manager) SetDevice(name string, d Device) (VRF, error) {
 // CreateDevice creates (or adopts) the kernel VRF device through ops and
 // attaches the facet with the resulting ifindex. The netlink call runs before
 // any identity is allocated and outside m.mu (the same rule as Reconcile's
-// resolve: netlink can block and must not stall other mutations), so an ops
-// failure leaves the manager untouched. The facet lists the members the
-// device's record has (MemberRecorder), not only the requested ones. Callers serialize concurrent device
-// mutations (VrfServer.mu); the manager lock alone does not order two
-// CreateDevice calls' netlink phases.
+// resolve: netlink can block and must not stall other mutations), so a failed
+// create allocates no identity; one that only could not save its record
+// attaches the facet all the same. The facet lists the members the device's
+// record has (MemberRecorder), not only the requested ones. Callers serialize
+// concurrent device mutations (VrfServer.mu); the manager lock alone does not
+// order two CreateDevice calls' netlink phases.
 func (m *Manager) CreateDevice(name string, d Device, ops DeviceOps) (VRF, error) {
 	if err := validateDeviceName(name); err != nil {
 		return VRF{}, err
