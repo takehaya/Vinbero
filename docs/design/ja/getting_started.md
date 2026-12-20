@@ -231,10 +231,10 @@ vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 
 ## 一括削除 (flush)
 
-各リソース種別に `flush` サブコマンドがあり、そのマップ配下を一掃できます。誤操作防止のため **`--yes` 必須**。`--yes=false` を渡した場合は何も削除せず、エラーで終了します。
+`flush` サブコマンドは、次の 7 つのコマンドにだけあり、エントリをまとめて削除します。`vrf` など、ほかのコマンドにはありません。`hl2` と `vt` 以外の flush は、BGP や plugin が書いたエントリを残します (`hl2` と `vt` のエントリには owner の記録がありません)。誤操作防止のため **`--yes` 必須**。`--yes=false` を渡した場合は何も削除せず、エラーで終了します。
 
 ```bash
-vinbero sid flush --yes              # SID function 全消去
+vinbero sid flush --yes              # SID function
 vinbero hv4 flush --yes              # Headend v4 (global VRF。--vrf X でその VRF、--all-vrfs で全 VRF)
 vinbero hv6 flush --yes
 vinbero hl2 flush --yes
@@ -243,7 +243,9 @@ vinbero fdb flush --yes [--bd-id N] [--keep-static]
 vinbero vt flush --yes [--table-id N]
 ```
 
+フラグ以外の余分な語があると、flush は何も削除せずエラーで終了します。余分な語より後ろのフラグは読まれないため、そのまま実行すると `peer flush --yes false --bd-id 100` が全 BD の peer を消してしまうからです。真偽値のフラグの値は `--yes=false` のように `=` でつなぎます。位置引数を取る `headend-group get <group-id>` と `sid hold release PREFIX...` を除き、ほかのコマンドも同じように拒否します (`help`、`--help`、`--version` は表示だけで終わり、コマンドを実行しません)。
+
 `pin_maps: true` との併用で安全な使い方:
-- デモ / test 環境の reset: `sid flush --yes && hv4 flush --yes --all-vrfs && ...` で pin 済 map を空にしてから再投入
+- デモ / test 環境の reset: `sid flush --yes && hv4 flush --yes --all-vrfs && ...` で pin 済 map のエントリを消してから再投入
 - FDB の再学習: `fdb flush --yes --keep-static` で動的学習エントリだけ消す
 - BD 単位のマルテナント撤退: `peer flush --yes --bd-id 100 && fdb flush --yes --bd-id 100`

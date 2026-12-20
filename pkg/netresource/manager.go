@@ -92,12 +92,17 @@ func NewResourceManager(statePath string, logger *zap.Logger) (*ResourceManager,
 // continuing would persist a stale ifindex that the FDB watcher, the EVPN
 // enable/replay machinery, and the SID-reference delete guards all key on,
 // so they would silently operate on a dead (or kernel-reused) index.
-// A port two records list is settled on one of them first
-// (settleSharedMembersLocked).
+// A VRF recorded on a table the kernel reserves fails the boot before any
+// device or route is added. A port two records list is settled on one of
+// them next (settleSharedMembersLocked).
 // Called once at startup before any API requests.
 func (m *ResourceManager) Reconcile() error {
 	fix := func(name string, err error) error {
 		return fmt.Errorf("reconcile %s from state %s: %w (restore the device / its members, or remove the entry from the state file, then restart)", name, m.statePath, err)
+	}
+
+	if err := m.refuseReservedTables(); err != nil {
+		return err
 	}
 
 	// The locked section is a closure so the unlock is deferred (panic-safe)

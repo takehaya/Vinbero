@@ -7,7 +7,21 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 )
+
+// checkVrfTable refuses the routing tables the kernel's own ip rules look up
+// for the whole host: local (255), main (254) and default (253). As a VRF's
+// table, main would carry the VRF's traffic on the host's routes, and the
+// unreachable default in local, which is looked up first, would end every
+// lookup for a destination that is not the host's own address.
+func checkVrfTable(tableID uint32) error {
+	switch tableID {
+	case unix.RT_TABLE_DEFAULT, unix.RT_TABLE_MAIN, unix.RT_TABLE_LOCAL:
+		return fmt.Errorf("table %d is reserved by the kernel (253 default, 254 main, 255 local) and cannot be a VRF's table", tableID)
+	}
+	return nil
+}
 
 // CreateVrf creates (or idempotently adopts) the kernel VRF device and
 // persists it. On a persist failure the kernel device and the in-memory
@@ -29,8 +43,14 @@ import (
 // l3mdevRule is the VRF's enable_l3mdev_rule: nil when it is not given, which
 // leaves the rule to KeepL3mdevRule; true adds the rule now if it is missing;
 // false records the opt-out.
+//
+// A table the kernel reserves is refused before anything is touched
+// (checkVrfTable).
 func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []string, l3mdevRule *bool, noUnreachableDefault bool) (uint32, error) {
 	enableL3mdevRule := l3mdevRule != nil && *l3mdevRule
+	if err := checkVrfTable(tableID); err != nil {
+		return 0, fmt.Errorf("VRF %s: %w", name, err)
+	}
 	if err := m.checkUnreachableDefault(name, noUnreachableDefault); err != nil {
 		return 0, err
 	}
