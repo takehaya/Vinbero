@@ -643,6 +643,10 @@ type roJumps struct {
 // what a jump brings, and a few are enough for the loops a compiler emits.
 const maxROPasses = 16
 
+// errROPassLimit is the error of a program whose jumps checkROWrites cannot
+// follow within maxROPasses passes.
+var errROPassLimit = fmt.Errorf("its jumps need more than %d passes to follow", maxROPasses)
+
 // enter sets regs at a jump target to what the jumps there bring, joined with
 // what the instruction before it leaves when it continues to it. Where only
 // jumps lead, the one before ends another path, whose registers say nothing
@@ -995,9 +999,9 @@ func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map
 	}
 	for pass := 0; jumps.grew; pass++ {
 		if pass == maxROPasses {
-			return fmt.Errorf("plugin program %q cannot be checked: its jumps need more than %d passes to follow", spec.Name, maxROPasses)
+			return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, errROPassLimit)
 		}
-		jumps.grew, jumps.ended = false, false
+		jumps.grew, jumps.ended, jumps.unreached = false, false, false
 		regs, violations = [roRegisterCount]roRegisterIdentity{}, violations[:0]
 		mainBody := true
 		iter := ins.Iterate()
