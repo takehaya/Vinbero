@@ -609,9 +609,11 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	}
 	if old != nil {
 		a.holdPolicy(was, old)
-		// The data plane may still hold the version this one replaces.
-		path.stamped = old.stamped
 	}
+	// The data plane may still hold the version this one replaces, or one
+	// whose removal is still to be retried.
+	rk := vpnRouteKey{family: dk.family, prefix: dk.prefix, path: pk}
+	path.stamped = (old != nil && old.stamped) || a.vpnGroups.isStuck(dk, rk)
 	d, evicted, ok := a.vpnGroups.upsert(dk, pk, path)
 	if !ok {
 		// Refused by a bound. The reference just taken would otherwise pin
