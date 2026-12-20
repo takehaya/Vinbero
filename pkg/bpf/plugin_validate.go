@@ -581,48 +581,61 @@ func jumpTargetOffsets(ins asm.Instructions) map[asm.RawInstructionOffset]struct
 	return targets
 }
 
-// roForwardJumps holds, by jump target, what the registers hold at the jumps
-// seen so far that go there.
-type roForwardJumps struct {
+// roJumps holds, by jump target, what the registers hold at the jumps that go
+// there. A jump further down the program is seen only after its target, so the
+// scan runs again until no jump brings anything new (checkROWrites).
+type roJumps struct {
 	symbols map[string]asm.RawInstructionOffset
 	regs    map[asm.RawInstructionOffset]*[roRegisterCount]roRegisterIdentity
 	roMaps  map[string]struct{}
 	// ended says that the previous instruction does not continue to the next.
 	ended bool
+	// grew says that a jump brought something new in this pass.
+	grew bool
 }
 
+// maxROPasses bounds the passes of checkROWrites. Each pass can only add to
+// what a jump brings, and a few are enough for the loops a compiler emits.
+const maxROPasses = 16
+
 // enter replaces regs at an instruction that only jumps lead to: the one before
-// it ends another path, whose registers say nothing about this one. When all
-// the jumps come from further down, as into the body of a loop whose condition
-// is at its end, the registers stay as they are.
-func (f *roForwardJumps) enter(offset asm.RawInstructionOffset, regs *[roRegisterCount]roRegisterIdentity) {
-	if held := f.regs[offset]; f.ended && held != nil {
-		*regs = *held
+// it ends another path, whose registers say nothing about this one. Until the
+// jumps to it were seen, nothing reaches it.
+func (f *roJumps) enter(offset asm.RawInstructionOffset, regs *[roRegisterCount]roRegisterIdentity) {
+	if !f.ended {
+		return
 	}
+	if held := f.regs[offset]; held != nil {
+		*regs = *held
+		return
+	}
+	*regs = [roRegisterCount]roRegisterIdentity{}
 }
 
 // leave records where the instruction in at offset jumps to. Of two jumps to
 // one place, a read-only map counts before another map, and that before none.
-func (f *roForwardJumps) leave(
+func (f *roJumps) leave(
 	in *asm.Instruction, offset asm.RawInstructionOffset, regs *[roRegisterCount]roRegisterIdentity,
 ) {
 	op := in.OpCode.JumpOp()
 	f.ended = in.OpCode.Class().IsJump() && (op == asm.Ja || op == asm.Exit)
 	target, ok := jumpTargetOffset(in, offset, f.symbols)
-	if !ok || target <= offset {
+	if !ok {
 		return
 	}
 	held := f.regs[target]
 	if held == nil {
 		first := *regs
 		f.regs[target] = &first
+		f.grew = true
 		return
 	}
 	for r := range held {
 		_, heldRO := f.roMaps[held[r].mapName]
 		_, ro := f.roMaps[regs[r].mapName]
-		if held[r].mapName == "" || ro && !heldRO {
+		if held[r].mapName == "" && regs[r].mapName != "" || ro && !heldRO {
 			held[r] = regs[r]
+			f.grew = true
 		}
 	}
 }
@@ -882,7 +895,7 @@ func formatROViolations(specName string, violations []roViolation) error {
 // map-lookup returns, and constant/register pointer arithmetic (p += off
 // still points into the same map's value, so laundering a write through an
 // offset does not erase the map identity). Code that only jumps lead to starts
-// with what the registers hold at those jumps (roForwardJumps). At each
+// with what the registers hold at those jumps (roJumps). At each
 // subprogram boundary,
 // R1..R5 start with direct call-site map names; an RO map wins disagreements.
 // Seed-derived identities stop at branch targets, and nested calls propagate
@@ -919,34 +932,57 @@ func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map
 	subprogs := knownSubprogNames(ins)
 	targets := jumpTargetOffsets(ins)
 	entries := subprogMapEntries(ins, subprogs, roMaps)
-	jumps := roForwardJumps{
+	jumps := roJumps{
 		symbols: symbolOffsets(ins),
 		regs:    make(map[asm.RawInstructionOffset]*[roRegisterCount]roRegisterIdentity),
 		roMaps:  roMaps,
+		grew:    true,
 	}
-	mainBody := true
-	iter := ins.Iterate()
-	for iter.Next() {
-		i := iter.Index
-		in := *iter.Ins
-		jumps.enter(iter.Offset, &regs)
-		mainBody = roEnterSubprogram(i, in, subprogs, entries, &regs, mainBody)
-		if !mainBody {
-			roClearSeededAtTarget(iter.Offset, targets, &regs)
+	for pass := 0; jumps.grew; pass++ {
+		if pass == maxROPasses {
+			return fmt.Errorf("plugin program %q cannot be checked: its jumps need more than %d passes to follow", spec.Name, maxROPasses)
 		}
-		if v, bad := checkStoreInstruction(in, i, &regs, mainBody, roMaps); bad {
-			violations = append(violations, v)
+		jumps.grew, jumps.ended = false, false
+		regs, violations = [roRegisterCount]roRegisterIdentity{}, violations[:0]
+		mainBody := true
+		iter := ins.Iterate()
+		for iter.Next() {
+			i := iter.Index
+			in := *iter.Ins
+			jumps.enter(iter.Offset, &regs)
+			mainBody = roEnterSubprogram(i, in, subprogs, entries, &regs, mainBody)
+			if !mainBody {
+				roClearSeededAtTarget(iter.Offset, targets, &regs)
+			}
+			violations = append(violations, checkROInstruction(in, i, &regs, mainBody, coll, roMaps)...)
+			jumps.leave(iter.Ins, iter.Offset, &regs)
+			stepRORegisters(in, &regs)
 		}
-		if !onlyQueries(in, coll, regs[asm.R1].mapName) {
-			violations = append(violations, checkCallWrites(in, writtenArgs(in, coll), i, &regs, mainBody, roMaps)...)
-		}
-		jumps.leave(iter.Ins, iter.Offset, &regs)
-		stepRORegisters(in, &regs)
 	}
 	if len(violations) == 0 {
 		return nil
 	}
 	return formatROViolations(spec.Name, violations)
+}
+
+// checkROInstruction returns what the store or call in writes that a plugin
+// must not.
+func checkROInstruction(
+	in asm.Instruction,
+	idx int,
+	regs *[roRegisterCount]roRegisterIdentity,
+	mainBody bool,
+	coll *ebpf.CollectionSpec,
+	roMaps map[string]struct{},
+) []roViolation {
+	var out []roViolation
+	if v, bad := checkStoreInstruction(in, idx, regs, mainBody, roMaps); bad {
+		out = append(out, v)
+	}
+	if !onlyQueries(in, coll, regs[asm.R1].mapName) {
+		out = append(out, checkCallWrites(in, writtenArgs(in, coll), idx, regs, mainBody, roMaps)...)
+	}
+	return out
 }
 
 // roEnterSubprogram applies a subprogram boundary to the scan state. The
