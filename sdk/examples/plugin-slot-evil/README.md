@@ -8,7 +8,7 @@
 
 `plugin.c` は共有の PROG_ARRAY `sid_endpoint_progs` を `.values` 付きで宣言し、
 slot 1 (組み込みの End) に別の program `unchecked` を置こうとします。登録する
-program `plugin_slot_evil` 自体は契約を守っています。`.values` を書き込むのは
+program `plugin_slot_evil` 自体は命令の検査を通ります。`.values` を書き込むのは
 program ではなく loader なので、命令の検査では見つかりません。
 
 `pkg/bpf/plugin_validate_contents.go` がこの宣言を `ro_enforce` の設定に関係なく

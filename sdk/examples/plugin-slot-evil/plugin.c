@@ -1,9 +1,9 @@
 // plugin_slot_evil.c — Negative example for the Vinbero plugin SDK.
 //
-// The registered program keeps the plugin contract, but the ELF declares
-// contents for the shared PROG_ARRAY `sid_endpoint_progs`. A loader that
-// honoured them would put `unchecked` into slot 1, where the built-in End
-// lives. The validator in `pkg/bpf/plugin_validate_contents.go` must refuse
+// The registered program passes the checks of its instructions, but the ELF
+// declares contents for the shared PROG_ARRAY `sid_endpoint_progs`. A loader
+// that honoured them would put `unchecked` into slot 1, where the built-in
+// End lives. The validator in `pkg/bpf/plugin_validate_contents.go` must refuse
 // the ELF. `make sdk-test-negative` confirms the refusal in CI.
 //
 // Do not copy this as a starting point for real plugins; use the
