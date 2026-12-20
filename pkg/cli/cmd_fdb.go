@@ -88,12 +88,12 @@ func fdbCommand() *cli.Command {
 				Usage: "Delete FDB entries (requires --yes)",
 				Flags: []cli.Flag{
 					confirmFlag(),
-					&cli.UintFlag{Name: "bd-id", Usage: "Only flush this BD (default: all BDs)"},
+					&cli.UintFlag{Name: "bd-id", Usage: "Only flush this BD (default: all BDs; 0 is refused)"},
 					&cli.BoolFlag{Name: "keep-static", Usage: "Preserve user-configured static entries"},
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
-					bdID, err := uint32Flag(c, "bd-id")
+					bdID, err := flushScopeFlag(c, "bd-id")
 					if err != nil {
 						return err
 					}

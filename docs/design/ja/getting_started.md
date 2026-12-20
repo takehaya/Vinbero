@@ -243,6 +243,8 @@ vinbero fdb flush --yes [--bd-id N] [--keep-static]
 vinbero vt flush --yes [--table-id N]
 ```
 
+`--bd-id 0` と `--table-id 0` は拒否します。要求の上で 0 は「全部」を表し、ID 0 だけを選べないためです。全部を消すときはフラグを省き、ID 0 のエントリは `delete` で消します。
+
 フラグ以外の余分な語があると、flush は何も削除せずエラーで終了します。余分な語より後ろのフラグは読まれないため、そのまま実行すると `peer flush --yes false --bd-id 100` が全 BD の peer を消してしまうからです。真偽値のフラグの値は `--yes=false` のように `=` でつなぎます。位置引数を取る `headend-group get <group-id>` と `sid hold release PREFIX...` を除き、ほかのコマンドも同じように拒否します (`help`、`--help`、`--version` は表示だけで終わり、コマンドを実行しません)。
 
 `pin_maps: true` との併用で安全な使い方:
