@@ -21,7 +21,7 @@ type auxRelease struct {
 	idx    uint32
 	key    *LpmKeyV6 // the SID that referred to it (nil: not known)
 	due    time.Time
-	failed bool // a try failed and was logged
+	logged string // the failure last logged ("": none)
 }
 
 // releaseAuxAt queues idx, which the entry at key referred to, for
@@ -125,12 +125,14 @@ func (m *MapOperations) tryReleaseAux(r *auxRelease) bool {
 	return true
 }
 
-// logFailedRelease logs the first failure to release r.
+// logFailedRelease logs a failure to release r unless it is the one last
+// logged for r: a retry that keeps failing the same way logs once, and one
+// that fails at another step logs that.
 func (m *MapOperations) logFailedRelease(r *auxRelease, err error) {
-	if r.failed {
+	if err.Error() == r.logged {
 		return
 	}
-	r.failed = true
+	r.logged = err.Error()
 	prefix := ""
 	if r.key != nil {
 		prefix = lpmKeyV6ToString(r.key)

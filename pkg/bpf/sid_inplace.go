@@ -134,7 +134,10 @@ func (m *MapOperations) freeBuiltinAux(idx uint32) {
 func (m *MapOperations) CollectUnreferencedBuiltinAux() (int, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	return m.collectUnreferencedAuxLocked()
+	n, err := m.collectUnreferencedAuxLocked()
+	// The caller logs this failure; ReleaseDueAux logs only a later one.
+	m.auxCollectLogged = err != nil
+	return n, err
 }
 
 // collectUnreferencedAuxLocked is CollectUnreferencedBuiltinAux. It skips

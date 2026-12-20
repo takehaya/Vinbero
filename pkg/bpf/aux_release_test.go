@@ -3,6 +3,7 @@ package bpf
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,6 +113,35 @@ func TestAuxRelease_RetriesAFailedRelease(t *testing.T) {
 					n, m.AuxIndexOwner(idx), granted(t, m, idx))
 			}
 		})
+	}
+}
+
+// A release that keeps failing logs again when it fails at another step:
+// a log of the first step alone would hide why the grant stays.
+func TestAuxRelease_LogsAFailureAtAnotherStep(t *testing.T) {
+	const prefix = "fd00:1:a14::d/128"
+	m, idx, advance := releaseOps(t, prefix)
+	if _, err := m.UpdateSidFunctionInPlace(prefix, releaseOwner, 33, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	m.sidLogger = zap.New(core)
+	m.sidReadFault = func() error { return errors.New("injected read") }
+	m.grantDeleteFault = func(uint32) error { return errors.New("injected grant delete") }
+	advance(AuxReleaseGrace)
+	m.ReleaseDueAux()
+	m.sidReadFault = nil
+	for range 3 {
+		if n := m.ReleaseDueAux(); n != 0 || m.AuxIndexOwner(idx) != AuxOwnerBuiltin {
+			t.Fatalf("failing release: released %d, owner %q; want the index kept", n, m.AuxIndexOwner(idx))
+		}
+	}
+	var got []string
+	for _, e := range logs.FilterMessage("aux index of a changed or removed SID not released; trying again").All() {
+		got = append(got, e.ContextMap()["error"].(string))
+	}
+	if len(got) != 2 || !strings.Contains(got[0], "injected read") || !strings.Contains(got[1], "injected grant delete") {
+		t.Fatalf("logged %q, want the failed read once and then the failed grant delete once", got)
 	}
 }
 
@@ -246,19 +276,20 @@ func TestReleaseDueAux_CollectsAfterAFailedStartScan(t *testing.T) {
 	if err := m.objs.SidFunctionMap.Delete(key); err != nil { // as a killed run leaves it
 		t.Fatal(err)
 	}
+	core, logs := observer.New(zap.WarnLevel)
+	m.sidLogger = zap.New(core)
 	m.sidReadFault = func() error { return errors.New("injected") }
 	if _, err := m.CollectUnreferencedBuiltinAux(); err == nil || m.AuxIndexOwner(idx) != AuxOwnerBuiltin {
 		t.Fatalf("collection with a failing scan = %v, owner %q; want an error and the index kept", err, m.AuxIndexOwner(idx))
 	}
-	core, logs := observer.New(zap.WarnLevel)
-	m.sidLogger = zap.New(core)
 	for range 3 {
 		if n := m.ReleaseDueAux(); n != 0 {
 			t.Fatalf("released %d while the scan fails", n)
 		}
 	}
-	if n := logs.FilterMessage("aux indices no SID refers to not collected; trying again").Len(); n != 1 {
-		t.Fatalf("%d warnings for a scan that keeps failing, want 1", n)
+	// The start logs the failure it was given; the retries add nothing.
+	if n := logs.FilterMessage("aux indices no SID refers to not collected; trying again").Len(); n != 0 {
+		t.Fatalf("%d warnings from the retries of a start's failed scan, want 0", n)
 	}
 	m.sidReadFault = nil
 	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(idx) != "" || granted(t, m, idx) {
@@ -288,7 +319,18 @@ func TestReleaseDueAux_CollectsAnIndexAFailedReadKept(t *testing.T) {
 	if kept == 0 || m.AuxIndexOwner(kept) != AuxOwnerBuiltin {
 		t.Fatalf("index %d owner %q after the failed read, want it kept", kept, m.AuxIndexOwner(kept))
 	}
-	m.auxPutFault, m.sidReadFault = nil, nil
+	m.auxPutFault = nil
+	core, logs := observer.New(zap.WarnLevel)
+	m.sidLogger = zap.New(core)
+	for range 3 {
+		if n := m.ReleaseDueAux(); n != 0 || m.AuxIndexOwner(kept) != AuxOwnerBuiltin {
+			t.Fatalf("released %d while the scan fails, owner of the kept index %q", n, m.AuxIndexOwner(kept))
+		}
+	}
+	if n := logs.FilterMessage("aux indices no SID refers to not collected; trying again").Len(); n != 1 {
+		t.Fatalf("%d warnings for a scan that keeps failing, want 1", n)
+	}
+	m.sidReadFault = nil
 	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(kept) != "" {
 		t.Fatalf("released %d, owner of the kept index %q; want it free", n, m.AuxIndexOwner(kept))
 	}
