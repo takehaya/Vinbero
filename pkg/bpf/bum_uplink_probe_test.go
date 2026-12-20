@@ -1293,3 +1293,29 @@ func TestBumRebuildWaitsForARelease(t *testing.T) {
 		t.Error("a rebuild withdrew what the sync knows while a release was deleting")
 	}
 }
+
+// A failed scan also removes the devmaps a BD's earlier removal could not:
+// the BD is no longer counted as built, only as failed.
+func TestBumFailedScanClearsWhatAFailedRemovalLeft(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumsr-up")
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock() // what clearBDLocked leaves when its delete fails
+	delete(s.built, bumTestBD)
+	s.failed[bumTestBD] = struct{}{}
+	s.mu.Unlock()
+	s.listACs = func() (map[uint16][]bumAC, error) { return nil, unix.ENOMEM }
+	if err := s.SyncAll(); !errors.Is(err, unix.ENOMEM) {
+		t.Fatalf("SyncAll with a failed scan: %v, want ENOMEM", err)
+	}
+	if got := devmapEntries(t, h.objs.BumLocalMap, bumTestBD); got != nil {
+		t.Errorf("the local devmap an earlier removal left is still in after a failed scan: %v", got)
+	}
+}

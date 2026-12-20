@@ -1043,11 +1043,16 @@ func (s *BumDevmapSync) scanACs() (map[uint16][]bumAC, error) {
 
 // scanFailedLocked handles a SyncAll that could not read the maps it builds
 // from: which BD changed is not known, so every installed devmap may be stale
-// and is removed (failBDLocked), and the watch tries again (retryPending).
+// and is removed (failBDLocked), and so is any an earlier removal left, and
+// the watch tries again (retryPending).
 func (s *BumDevmapSync) scanFailedLocked(err error) error {
 	s.scanFailed = true
 	errs := []error{err}
-	for bd := range s.built {
+	bds := slices.Collect(maps.Keys(s.built))
+	for bd := range s.failed { // one whose devmaps could not be removed
+		bds = append(bds, bd)
+	}
+	for _, bd := range bds {
 		errs = append(errs, s.failBDLocked(bd, err))
 	}
 	return errors.Join(errs...)
