@@ -200,8 +200,10 @@ func (s *Store) sweepDue(t time.Time, interval time.Duration) bool {
 	return due
 }
 
-// List returns the records in the directory. A file that does not decode,
-// or is not named after the attachment it records, is skipped.
+// List returns the records in the directory. A file that cannot be read,
+// does not decode, or is not named after the attachment it records, is
+// skipped with a warning: the sweep cannot undo it, and its pod's DEL
+// undoes the attachment as one without a record.
 func (s *Store) List() ([]Attachment, error) {
 	entries, err := os.ReadDir(s.Dir)
 	if err != nil {
@@ -213,18 +215,34 @@ func (s *Store) List() ([]Attachment, error) {
 		if !e.Type().IsRegular() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(s.Dir, name))
+		a, err := s.readListed(name)
 		if err != nil {
-			continue
-		}
-		var a Attachment
-		if json.Unmarshal(data, &a) != nil || checkKey(a.ContainerID, a.IfName) != nil ||
-			s.path(a.ContainerID, a.IfName) != filepath.Join(s.Dir, name) {
+			warnf("sweep skips %s: %v", filepath.Join(s.Dir, name), err)
 			continue
 		}
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+// readListed reads the record file name of the directory, which must be
+// named after the attachment it records.
+func (s *Store) readListed(name string) (Attachment, error) {
+	data, err := os.ReadFile(filepath.Join(s.Dir, name))
+	if err != nil {
+		return Attachment{}, err
+	}
+	var a Attachment
+	if err := json.Unmarshal(data, &a); err != nil {
+		return Attachment{}, fmt.Errorf("%w: %v", errCorruptRecord, err)
+	}
+	if err := checkKey(a.ContainerID, a.IfName); err != nil {
+		return Attachment{}, err
+	}
+	if s.path(a.ContainerID, a.IfName) != filepath.Join(s.Dir, name) {
+		return Attachment{}, fmt.Errorf("records container %s interface %s, not the attachment the file is named after", a.ContainerID, a.IfName)
+	}
+	return a, nil
 }
 
 // vethMayGoFirst reports whether the veth and the address may go before

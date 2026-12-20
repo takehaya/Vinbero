@@ -84,10 +84,11 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 	daemon := p.Daemon(conf.Server)
 	u := undoFor(conf, args, false)
 
-	// ADD without DEL: start from scratch, releasing the old address.
-	if old, ok, err := store.Get(args.ContainerID, args.IfName); err != nil {
+	// ADD without DEL: start from scratch, releasing the old address. A
+	// record that does not decode is undone as one without a record.
+	if old, ok, corrupt, err := readRecord(store, args, conf); err != nil {
 		return nil, err
-	} else if ok {
+	} else if ok || corrupt {
 		if _, err := p.teardown(ctx, daemon, store, old, u); err != nil {
 			return nil, fmt.Errorf("clean up the previous attachment: %w", err)
 		}
@@ -335,28 +336,42 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	op.lockHeld()
 	ctx := context.Background()
 	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
-	a, ok, err := store.Get(args.ContainerID, args.IfName)
+	a, _, _, err := readRecord(store, args, conf)
 	if err != nil {
 		return err
-	}
-	if !ok {
-		// No record: ADD never got far, the record was lost, or this DEL
-		// repeats one that finished. The veth name is derived, so the
-		// data-plane state can still be undone; the kernel drops the route
-		// with the veth. An AC this plugin added goes with the veth, so the
-		// veth may go first here too.
-		host, _ := vethNames(args.ContainerID, args.IfName)
-		a = Attachment{
-			ContainerID: args.ContainerID, IfName: args.IfName,
-			Mode: conf.Mode, VRF: conf.VRF, TableID: conf.TableID,
-			Bridge: conf.Bridge, BdID: conf.BdID, HostVeth: host, Conf: args.StdinData,
-		}
 	}
 	withoutDaemon, err := p.teardown(ctx, p.Daemon(conf.Server), store, a, undoFor(conf, args, true))
 	if withoutDaemon {
 		op.withoutDaemon()
 	}
 	return err
+}
+
+// readRecord returns the record of the command's attachment (ok). Without
+// one, or when it does not decode (corrupt, reported with a warning), it
+// returns what can be derived without it: ADD never got far, the record was
+// lost or a crash left it empty, or this DEL repeats one that finished. The
+// veth name is derived, so the data-plane state can still be undone; the
+// kernel drops the route with the veth. An AC this plugin added goes with
+// the veth, so the veth may go first here too. Undoing the derived
+// attachment removes a corrupt record file with it.
+func readRecord(store *Store, args *skel.CmdArgs, conf *NetConf) (a Attachment, ok, corrupt bool, err error) {
+	a, ok, err = store.Get(args.ContainerID, args.IfName)
+	switch {
+	case errors.Is(err, errCorruptRecord):
+		warnf("%v; undoing container %s interface %s as an attachment without a record", err, args.ContainerID, args.IfName)
+		corrupt = true
+	case err != nil:
+		return Attachment{}, false, false, err
+	case ok:
+		return a, true, false, nil
+	}
+	host, _ := vethNames(args.ContainerID, args.IfName)
+	return Attachment{
+		ContainerID: args.ContainerID, IfName: args.IfName,
+		Mode: conf.Mode, VRF: conf.VRF, TableID: conf.TableID,
+		Bridge: conf.Bridge, BdID: conf.BdID, HostVeth: host, Conf: args.StdinData,
+	}, false, corrupt, nil
 }
 
 // undo is how teardown releases an attachment's address, and whether it

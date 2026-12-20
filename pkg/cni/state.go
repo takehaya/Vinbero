@@ -70,7 +70,13 @@ func checkKey(containerID, ifName string) error {
 	return nil
 }
 
-// Get returns the record, or ok=false when there is none.
+// errCorruptRecord is the error of a record file that does not decode: an
+// empty or partial file a crash left behind.
+var errCorruptRecord = errors.New("attachment record does not decode")
+
+// Get returns the record, or ok=false when there is none. A file that does
+// not decode, or records another attachment, is an error that wraps
+// errCorruptRecord.
 func (s *Store) Get(containerID, ifName string) (Attachment, bool, error) {
 	if err := checkKey(containerID, ifName); err != nil {
 		return Attachment{}, false, err
@@ -84,12 +90,20 @@ func (s *Store) Get(containerID, ifName string) (Attachment, bool, error) {
 	}
 	var a Attachment
 	if err := json.Unmarshal(data, &a); err != nil {
-		return Attachment{}, false, fmt.Errorf("decode %s: %w", s.path(containerID, ifName), err)
+		return Attachment{}, false, fmt.Errorf("%w: %s: %v", errCorruptRecord, s.path(containerID, ifName), err)
+	}
+	// A record of another attachment under this name (copied by hand) would
+	// undo that attachment's veth and lease: read it as one that does not
+	// decode.
+	if a.ContainerID != containerID || a.IfName != ifName {
+		return Attachment{}, false, fmt.Errorf("%w: %s records container %s interface %s", errCorruptRecord, s.path(containerID, ifName), a.ContainerID, a.IfName)
 	}
 	return a, true, nil
 }
 
-// Put writes the record atomically.
+// Put writes the record atomically and durably: the file reaches the disk
+// before the rename, and the rename before Put returns, so a crash leaves
+// the old record or the new one, never an empty file.
 func (s *Store) Put(a Attachment) error {
 	if err := checkKey(a.ContainerID, a.IfName); err != nil {
 		return err
@@ -103,10 +117,43 @@ func (s *Store) Put(a Attachment) error {
 	}
 	p := s.path(a.ContainerID, a.IfName)
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := writeSynced(tmp, data); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	if err := os.Rename(tmp, p); err != nil {
+		return err
+	}
+	return syncDir(s.Dir)
+}
+
+// writeSynced writes data to path and flushes it to the disk.
+func writeSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// syncDir flushes a directory's entries (a rename into it) to the disk.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // Delete removes the record; a missing one succeeds.

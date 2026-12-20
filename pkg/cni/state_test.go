@@ -116,12 +116,26 @@ func TestStoreListSkipsForeignEntries(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "sub.json"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.List()
+	var got []Attachment
+	var err error
+	out := captureStderr(t, func() { got, err = s.List() })
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || got[0].ContainerID != "c1" || got[0].IfName != "net1" {
 		t.Errorf("List = %+v, want only c1/net1", got)
+	}
+	// A record file the sweep cannot undo is named, so it does not keep
+	// its lease without a trace.
+	for _, name := range []string{"c2_net1.json", "bad.json", "a_b_net1.json", "c3_net1.json"} {
+		if !strings.Contains(out, filepath.Join(dir, name)) {
+			t.Errorf("List did not warn about %s; stderr:\n%s", name, out)
+		}
+	}
+	for _, name := range []string{".hidden.json", "notes.txt", "c4_net1.json.t", "sub.json"} {
+		if strings.Contains(out, name) {
+			t.Errorf("List warned about %s, which is no record file; stderr:\n%s", name, out)
+		}
 	}
 }
 
