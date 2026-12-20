@@ -107,6 +107,12 @@ func (l *Locator) validateNameAndPrefix() error {
 	if !l.Prefix.IsValid() || !l.Prefix.Addr().Is6() {
 		return fmt.Errorf("%w: prefix must be a valid IPv6 prefix", ErrInvalidLocator)
 	}
+	// An IPv4-mapped prefix would mint SIDs that the SID API refuses to
+	// install (bpf.ValidateSIDPrefix) and the data plane never sees as
+	// destinations.
+	if l.Prefix.Addr().Is4In6() {
+		return fmt.Errorf("%w: prefix must not be IPv4-mapped", ErrInvalidLocator)
+	}
 	return nil
 }
 

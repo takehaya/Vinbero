@@ -258,6 +258,11 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 			releaseLocatorSID()
 		}
 	}()
+	// Every later step reads trigger_prefix; refuse an IPv4 or IPv4-mapped
+	// one before any of them does (the install refuses it again).
+	if err := bpf.ValidateSIDPrefix(sidFunc.TriggerPrefix); err != nil {
+		return err
+	}
 
 	entry, aux, err := s.protoToEntry(sidFunc)
 	if err != nil {
@@ -1004,20 +1009,8 @@ func (s *SidFunctionServer) SidFunctionFlush(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	var count uint32
-	for prefix := range entries {
-		// A held address, or a SID another writer removed after the list,
-		// is not counted: only what this flush removed is.
-		removed, err := s.removeOneSidFunction(prefix)
-		if err == nil {
-			if removed {
-				count++
-			}
-			continue
-		}
-		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
-			continue // not RPC-owned: leave the SID and its circuit alone
-		}
+	count, err := s.flushSidFunctionsLocked(entries)
+	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	resp := &v1.SidFunctionFlushResponse{DeletedCount: count}
@@ -1027,6 +1020,36 @@ func (s *SidFunctionServer) SidFunctionFlush(
 		}
 	}
 	return connect.NewResponse(resp), nil
+}
+
+// flushSidFunctionsLocked removes the RPC-owned SIDs among entries and
+// returns how many it removed. A SID that cannot be removed does not stop
+// the others: the error names each failed prefix (the first few) and how
+// many SIDs were removed. A held address, or a SID another writer removed
+// after the list, is not counted. Caller holds s.mu.
+func (s *SidFunctionServer) flushSidFunctionsLocked(entries map[string]*bpf.SidFunctionEntry) (uint32, error) {
+	const shown = 5
+	var count uint32
+	var failed int
+	var first error
+	for prefix := range entries {
+		removed, err := s.removeOneSidFunction(prefix)
+		if removed {
+			count++
+		}
+		if err == nil || errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+			continue // not RPC-owned: leave the SID and its circuit alone
+		}
+		failed++
+		if failed <= shown {
+			first = errors.Join(first, fmt.Errorf("%s: %w", prefix, err))
+		}
+	}
+	if failed == 0 {
+		return count, nil
+	}
+	return count, fmt.Errorf("flush removed %d SIDs and could not remove %d (the first %d follow): %w",
+		count, failed, min(failed, shown), first)
 }
 
 // remapLbsSidFunction maps LBS behaviors onto their base behavior plus the

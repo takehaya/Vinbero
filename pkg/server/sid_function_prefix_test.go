@@ -1,0 +1,54 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"connectrpc.com/connect"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+)
+
+// A trigger prefix written as IPv4, or IPv4-mapped, becomes an LPM key over
+// IPv6 space the text does not name (0.0.0.0/0 is ::/0), so it is refused
+// before anything reads it.
+func TestCreateSidFunctionRefusesIPv4TriggerPrefix(t *testing.T) {
+	s := NewSidFunctionServer(nil, nil, nil, nil)
+	for _, prefix := range []string{"0.0.0.0/0", "10.0.0.0/24", "::ffff:10.0.0.0/120"} {
+		sf := &v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: prefix}
+		err := s.createOneSidFunction(sf)
+		if err == nil || !strings.Contains(err.Error(), "IPv6") {
+			t.Errorf("create %q: %v, want an IPv6 prefix error", prefix, err)
+		}
+	}
+}
+
+// A SID that cannot be removed does not stop the flush: the others go, and
+// the error says how many did.
+func TestSidFunctionFlushKeepsGoingPastAFailure(t *testing.T) {
+	s, mapOps := newLiveSidServer(t)
+	prefixes := []string{"fc00:7::1/128", "fc00:7::2/128", "fc00:7::3/128"}
+	for _, p := range prefixes {
+		createSid(t, s, &v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: p})
+	}
+	mapOps.FailSidOwnerDeleteForTest(errors.New("owner row stuck"))
+	t.Cleanup(func() { mapOps.FailSidOwnerDeleteForTest(nil) })
+
+	_, err := s.SidFunctionFlush(context.Background(), connect.NewRequest(&v1.SidFunctionFlushRequest{}))
+	if err == nil {
+		t.Fatal("flush succeeded with every owner-row delete failing")
+	}
+	if !strings.Contains(err.Error(), "removed 3 SIDs and could not remove 3") {
+		t.Errorf("flush error = %v, want the removed count and the failed count", err)
+	}
+	for _, p := range prefixes {
+		if !strings.Contains(err.Error(), p) {
+			t.Errorf("flush error does not name %s: %v", p, err)
+		}
+		if _, err := mapOps.GetSidFunction(p); err == nil {
+			t.Errorf("%s is still installed after the flush", p)
+		}
+	}
+}

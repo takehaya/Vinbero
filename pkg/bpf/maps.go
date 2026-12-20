@@ -1369,7 +1369,7 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 	if aux == nil && *entry == heldSidEntry {
 		return ErrHeldMarkerEntry
 	}
-	key, err := buildLpmKeyV6(triggerPrefix)
+	key, err := buildInstallLpmKeyV6(triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
 	}
@@ -1492,7 +1492,7 @@ func (m *MapOperations) createSidFunctionWithAuxIndex(triggerPrefix string, entr
 	if expectedAuxOwner == "" {
 		return fmt.Errorf("expectedAuxOwner must be non-empty")
 	}
-	key, err := buildLpmKeyV6(triggerPrefix)
+	key, err := buildInstallLpmKeyV6(triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
 	}
@@ -4000,9 +4000,47 @@ func buildLpmKeyV6(cidr string) (*LpmKeyV6, error) {
 	return key, nil
 }
 
+// lpmKeyV6ToString renders key in a form buildLpmKeyV6 reads back to the
+// same key. An IPv4-mapped address is written as IPv4 when the key came
+// from an IPv4 prefix (at most 32 bits) and as ::ffff:a.b.c.d otherwise,
+// since an IPv4 prefix longer than /32 does not parse.
 func lpmKeyV6ToString(key *LpmKeyV6) string {
-	ip := net.IP(key.Addr[:])
-	return fmt.Sprintf("%s/%d", ip.String(), key.Prefixlen)
+	addr := netip.AddrFrom16(key.Addr)
+	if addr.Is4In6() && key.Prefixlen <= 32 {
+		return fmt.Sprintf("%s/%d", addr.Unmap(), key.Prefixlen)
+	}
+	return fmt.Sprintf("%s/%d", addr, key.Prefixlen)
+}
+
+// ValidateSIDPrefix checks that a SID's trigger prefix is written as an
+// IPv6 prefix (or a bare IPv6 address, taken as /128). An IPv4 prefix or an
+// IPv4-mapped one is refused: its LPM key would cover IPv6 space the text
+// does not name (0.0.0.0/0 becomes ::/0, 10.0.0.0/24 and 10.1.0.0/24 both
+// become ::/24), and the data plane never sees IPv4-mapped destinations.
+func ValidateSIDPrefix(prefix string) error {
+	var addr netip.Addr
+	if p, err := netip.ParsePrefix(prefix); err == nil {
+		addr = p.Addr()
+	} else if a, aerr := netip.ParseAddr(prefix); aerr == nil {
+		addr = a
+	} else {
+		return fmt.Errorf("trigger_prefix %q is not an IPv6 prefix: %w", prefix, err)
+	}
+	if !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+		return fmt.Errorf("trigger_prefix %q must be an IPv6 prefix that is not IPv4-mapped", prefix)
+	}
+	return nil
+}
+
+// buildInstallLpmKeyV6 is buildLpmKeyV6 for a SID being installed: the
+// prefix must pass ValidateSIDPrefix. Removal and lookup keep the lenient
+// buildLpmKeyV6 so an entry an earlier version installed from an IPv4
+// prefix can still be named and removed.
+func buildInstallLpmKeyV6(cidr string) (*LpmKeyV6, error) {
+	if err := ValidateSIDPrefix(cidr); err != nil {
+		return nil, err
+	}
+	return buildLpmKeyV6(cidr)
 }
 
 func buildHeadendL2Key(ifindex uint32, vlanID uint16) *HeadendL2Key {
