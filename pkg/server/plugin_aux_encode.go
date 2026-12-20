@@ -460,22 +460,37 @@ func writePrefixFields(buf []byte, base uint32, s *btf.Struct, prefixLen uint8, 
 }
 
 // encodePrefixStructObject handles the object form {"prefix_len": ..,
-// "addr": "1.2.3.4"} for users that opt out of the string shorthand.
+// "addr": "1.2.3.4"} for users that opt out of the string shorthand. It
+// accepts what the string form can say: both fields, and a length within the
+// address. Left at 0, prefix_len would match every address, and past the
+// address's length a plugin matches none.
 // It reuses the generic struct walker by re-dispatching each field.
 func encodePrefixStructObject(buf []byte, base uint32, s *btf.Struct, payload map[string]any) error {
-	// Only prefix_len and addr are accepted.
 	for k := range payload {
 		if k != "prefix_len" && k != "addr" {
 			return fmt.Errorf("unknown field %q in %s", k, s.Name)
 		}
 	}
-	for _, m := range s.Members {
-		if m.Name != "prefix_len" && m.Name != "addr" {
-			continue
+	for _, k := range []string{"prefix_len", "addr"} {
+		if _, ok := payload[k]; !ok {
+			return fmt.Errorf("%s needs field %q", s.Name, k)
 		}
+	}
+	maxLen := int64(128)
+	if s.Name == "vinbero_ipv4_prefix_t" {
+		maxLen = 32
+	}
+	prefixLen, _, err := toInt64(payload["prefix_len"])
+	if err != nil {
+		return fmt.Errorf("field %q: %w", "prefix_len", err)
+	}
+	if prefixLen < 0 || prefixLen > maxLen {
+		return fmt.Errorf("field %q: %d is out of range 0 to %d", "prefix_len", prefixLen, maxLen)
+	}
+	for _, m := range s.Members {
 		val, ok := payload[m.Name]
 		if !ok {
-			continue
+			continue // padding
 		}
 		if err := encodeType(buf, base+uint32(m.Offset/8), m.Type, val); err != nil {
 			return fmt.Errorf("field %q: %w", m.Name, err)

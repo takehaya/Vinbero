@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"strings"
@@ -476,5 +477,43 @@ func TestEncodeTypePastTheEnd(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The object form of a prefix takes what the string form takes. A length of
+// 129 matches nothing and a missing one matches everything, so either turns a
+// filter into something else than what was written.
+func TestEncode_PrefixObject(t *testing.T) {
+	for _, c := range []struct {
+		prefix *btf.Struct
+		js     string
+		same   string // the string form that encodes alike; empty if refused
+	}{
+		{ipv6PrefixStruct(), `{"prefix_len": 32, "addr": "fc00:12::"}`, "fc00:12::/32"},
+		{ipv6PrefixStruct(), `{"prefix_len": 128, "addr": "fc00::1"}`, "fc00::1/128"},
+		{ipv6PrefixStruct(), `{"prefix_len": 0, "addr": "::"}`, "::/0"},
+		{ipv6PrefixStruct(), `{"prefix_len": "0x40", "addr": "fc00::"}`, "fc00::/64"},
+		{ipv4PrefixStruct(), `{"prefix_len": 32, "addr": "10.0.0.1"}`, "10.0.0.1/32"},
+		{ipv6PrefixStruct(), `{"prefix_len": 129, "addr": "fc00:12::"}`, ""},
+		{ipv6PrefixStruct(), `{"prefix_len": -1, "addr": "fc00:12::"}`, ""},
+		{ipv4PrefixStruct(), `{"prefix_len": 33, "addr": "10.0.0.1"}`, ""},
+		{ipv4PrefixStruct(), `{"prefix_len": "33", "addr": "10.0.0.1"}`, ""},
+		{ipv6PrefixStruct(), `{"addr": "fc00:12::"}`, ""},
+		{ipv6PrefixStruct(), `{"prefix_len": 32}`, ""},
+		{ipv6PrefixStruct(), `{"prefix_len": null, "addr": "fc00:12::"}`, ""},
+		{ipv6PrefixStruct(), `{}`, ""},
+	} {
+		s := &btf.Struct{Name: "p_aux", Size: c.prefix.Size, Members: []btf.Member{{Name: "net", Type: c.prefix}}}
+		got, err := EncodePluginAux(s, parseJSON(t, `{"net": `+c.js+`}`))
+		if c.same == "" {
+			if err == nil {
+				t.Errorf("%s %s: encoded as %x", c.prefix.Name, c.js, got)
+			}
+			continue
+		}
+		want, wantErr := EncodePluginAux(s, parseJSON(t, `{"net": "`+c.same+`"}`))
+		if err != nil || wantErr != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: got %x, %v; %s gives %x, %v", c.js, got, err, c.same, want, wantErr)
+		}
 	}
 }
