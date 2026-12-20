@@ -14,7 +14,6 @@ import (
 
 	"github.com/cilium/ebpf"
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
-	"github.com/takehaya/vinbero/pkg/fibmode"
 	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
@@ -439,11 +438,15 @@ type neighOps struct {
 	del        func(n netlink.Neigh) error
 }
 
-func kernelNeighOps() neighOps {
+// kernelNeighOps are the kernel's neighbour table, whose entries are made
+// managed with proto (neighProtocol or bumNeighProtocol).
+func kernelNeighOps(proto uint8) neighOps {
 	return neighOps{
-		list:       listNeighbours,
-		get:        getNeighbour,
-		setManaged: setNeighManaged,
+		list: listNeighbours,
+		get:  getNeighbour,
+		setManaged: func(ifindex uint32, ip net.IP, how neighMark) error {
+			return setNeighManaged(ifindex, ip, how, proto)
+		},
 		del: func(n netlink.Neigh) error {
 			// Only the key: the kernel deletes the entry whatever flags it
 			// carries.
@@ -453,11 +456,17 @@ func kernelNeighOps() neighOps {
 }
 
 // neighProtocol is the protocol (NDA_PROTOCOL) of the managed neighbour
-// entries vinberod makes, the keeper's and the BUM flood slots' alike
-// (`ip neigh show proto 240`). A vinberod that starts again tells by it the
-// entries an earlier one made from those of others, and gives back the ones
-// nothing uses any more.
+// entries the encapsulation next-hop keeper makes (`ip neigh show proto
+// 240`). A vinberod that starts again tells by it the entries an earlier
+// keeper made from those of others, and gives back the ones nothing uses any
+// more.
 const neighProtocol = 240
+
+// bumNeighProtocol is the protocol of the managed neighbour entries the BUM
+// flood slots make (KeepNeighResolved). No vinberod deletes those: a lookup
+// from an AC, which the keeper does not make, may still use one no slot uses
+// any more. They are left for the operator (`ip neigh flush proto 241`).
+const bumNeighProtocol = 241
 
 // neighEntry is a neighbour entry with its protocol, which the netlink
 // library does not read.
@@ -466,7 +475,7 @@ type neighEntry struct {
 	Protocol uint8
 }
 
-// ours reports whether the entry is still the managed one vinberod made
+// ours reports whether the entry is still the managed one the keeper made
 // (neighProtocol). NUD_NOARP alone does not say otherwise: an entry on a
 // device without ARP starts in it. A permanent one, and one that lost the
 // extern_learn vinberod sets, was replaced by someone since: the kernel keeps
@@ -547,7 +556,7 @@ const (
 	// protocol it has, and a missing one is ENOENT: made here, it would
 	// carry no protocol and nothing would give it back.
 	neighAgain neighMark = iota
-	// neighNew makes an entry of vinberod's (neighProtocol). One that
+	// neighNew makes an entry of vinberod's (the protocol given). One that
 	// exists is EEXIST: it may be someone else's by now.
 	neighNew
 	// neighTake makes an existing dynamic entry vinberod's. A missing one
@@ -556,8 +565,8 @@ const (
 )
 
 // setNeighManaged makes the neighbour entry of ip on ifindex managed
-// (NTF_EXT_MANAGED) and extern_learn.
-func setNeighManaged(ifindex uint32, ip net.IP, how neighMark) error {
+// (NTF_EXT_MANAGED) and extern_learn, with proto unless how is neighAgain.
+func setNeighManaged(ifindex uint32, ip net.IP, how neighMark, proto uint8) error {
 	flags := unix.NLM_F_REPLACE | unix.NLM_F_ACK
 	if how == neighNew {
 		flags = unix.NLM_F_CREATE | unix.NLM_F_EXCL | unix.NLM_F_ACK
@@ -569,15 +578,15 @@ func setNeighManaged(ifindex uint32, ip net.IP, how neighMark) error {
 	req.AddData(nl.NewRtAttr(netlink.NDA_DST, ipBytes(ip)))
 	req.AddData(nl.NewRtAttr(netlink.NDA_FLAGS_EXT, nl.Uint32Attr(netlink.NTF_EXT_MANAGED)))
 	if how != neighAgain {
-		req.AddData(nl.NewRtAttr(netlink.NDA_PROTOCOL, nl.Uint8Attr(neighProtocol)))
+		req.AddData(nl.NewRtAttr(netlink.NDA_PROTOCOL, nl.Uint8Attr(proto)))
 	}
 	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
 	return err
 }
 
 // makeNeighManaged makes the entry of ip on ifindex a managed one of
-// vinberod's, and reports whether it is. A static entry, and one someone else
-// made managed, stay as they are. It reads the entry first, as the kernel
+// vinberod's, and reports whether it is now the keeper's (ours). A static
+// entry, and one someone else made managed, stay as they are. It reads the entry first, as the kernel
 // gives whatever entry is there vinberod's protocol; a dynamic entry that
 // someone makes managed between the two calls cannot be told.
 func makeNeighManaged(ops neighOps, ifindex uint32, ip net.IP) (bool, error) {
@@ -626,28 +635,12 @@ var bumNeighClaims sync.Map
 // mutex and the keeper's mu, and outside the keeper's pmu.
 var bumNeighMu sync.Mutex
 
-// bumNeighReleased holds the next hops the BUM flood slots no longer use
-// (ReleaseNeighResolved), keyed like bumNeighClaims: the keeper takes them
-// over and gives back those no destination of its own uses
-// (adoptReleasedLocked).
-var bumNeighReleased sync.Map
-
-// ReleaseNeighResolved hands a next hop KeepNeighResolved kept, and no flood
-// slot uses any more, to the encapsulation next-hop keeper, which deletes
-// its managed entry at its next pass or sweep unless an encapsulation uses
-// it or the entry is not vinberod's.
+// ReleaseNeighResolved forgets the claim of a next hop KeepNeighResolved
+// kept and no flood slot uses any more. Its managed entry stays: one the BUM
+// flood slots made (bumNeighProtocol) is never deleted, and one the keeper
+// made is given back by the keeper once no encapsulation uses it.
 func ReleaseNeighResolved(ifindex uint32, ip net.IP) {
-	key := neighKey(ifindex, ip)
-	bumNeighClaims.Delete(key)
-	bumNeighReleased.Store(key, NeighTarget{Ifindex: ifindex, IP: ip})
-}
-
-// bumNeighsReleased reports whether ReleaseNeighResolved left the keeper
-// something to take over.
-func bumNeighsReleased() bool {
-	found := false
-	bumNeighReleased.Range(func(_, _ any) bool { found = true; return false })
-	return found
+	bumNeighClaims.Delete(neighKey(ifindex, ip))
 }
 
 func neighStatic(n netlink.Neigh) bool {
@@ -697,11 +690,12 @@ func neighManaged(n netlink.Neigh) bool { return n.FlagsExt&netlink.NTF_EXT_MANA
 // A next hop no destination uses any more is given back: the managed entry
 // the keeper made is deleted. Entries that were static (permanent, noarp),
 // made managed by someone else, or kept for the BUM flood slots are left
-// alone. Every entry vinberod makes managed carries neighProtocol, so the
-// keeper also gives back, unless the BUM flood slots hold them, the entries
-// an earlier vinberod made (adoptEarlierLocked) and those the BUM flood slots
-// gave up (ReleaseNeighResolved). An entry the keeper made again after a
-// flush is its own, unless the BUM flood slots hold it. Each pass lists the
+// alone. Every entry the keeper makes managed carries neighProtocol, so it
+// also gives back, unless the BUM flood slots hold them, the entries an
+// earlier vinberod's keeper made (adoptEarlierLocked). The BUM flood slots'
+// entries carry bumNeighProtocol and are never given back, as an AC's lookup
+// may use one. An entry the keeper made again after a flush is its own,
+// unless the BUM flood slots hold it. Each pass lists the
 // neighbour table once per device and family, and reads an entry alone again
 // right before it marks or deletes it.
 type EncapNeighKeeper struct {
@@ -756,18 +750,9 @@ type EncapNeighKeeper struct {
 	// beforeReleaseDel, when set (tests), runs right before a released
 	// entry is deleted, with pmu held.
 	beforeReleaseDel func(NeighTarget)
-	// owned are the next hops whose managed entry this keeper made or took
-	// over (adoptEarlierLocked, adoptReleasedLocked).
+	// owned are the next hops whose managed entry this keeper made, or an
+	// earlier vinberod's keeper made (adoptEarlierLocked).
 	owned map[string]NeighTarget
-	// adopted are the owned next hops the keeper took over rather than made
-	// for a destination of its own: a BUM flood slot, or an earlier vinberod,
-	// made them. Those were found by lookups the keeper does not make (from
-	// an AC, with a source), so one is given back only while the ip rules
-	// make its own lookups find the same (rulesNotPlain).
-	adopted map[string]struct{}
-	// rulesNotPlain says why the IPv6 ip rules are not all of the shape the
-	// kernel adds itself ("" when they are; fibmode.RulesNotPlain).
-	rulesNotPlain func() (string, error)
 	// unadopted are the families whose entries of an earlier vinberod are
 	// still to be taken over.
 	unadopted []int
@@ -988,7 +973,7 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 	k := &EncapNeighKeeper{
 		walk:    mapOps.EncapDestinations,
 		res:     defaultResolver(),
-		neigh:   kernelNeighOps(),
+		neigh:   kernelNeighOps(neighProtocol),
 		logger:  logger.Named("encap.neigh"),
 		resweep: encapNeighResweep,
 		wake:    make(chan struct{}, 1),
@@ -998,7 +983,6 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 		dests:   map[netip.Addr][]NeighTarget{},
 		missed:  map[netip.Addr]int{},
 		owned:   map[string]NeighTarget{},
-		adopted: map[string]struct{}{},
 		warned:  map[string]string{},
 
 		unresolved: map[netip.Addr]bool{},
@@ -1010,7 +994,6 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 	k.linkSt = netlinksub.New(k.logger, "encap next hops: links")
 	k.subRoutes = func() (*routeSub, error) { return subscribeRouteEvents(k.routeSt) }
 	k.ruleTables = ipv6RuleTables
-	k.rulesNotPlain = func() (string, error) { return fibmode.RulesNotPlain(unix.AF_INET6) }
 	k.subNeighs = k.subscribeNeighs
 	k.subLinks = k.subscribeLinks
 	k.linkList = netlink.LinkList
@@ -1221,7 +1204,7 @@ func (k *EncapNeighKeeper) runEvents(retry bool) error {
 		}
 	}
 	dsts := slices.Collect(maps.Keys(want))
-	if len(dsts) == 0 && !ev.rekeep && len(ev.relink) == 0 && !bumNeighsReleased() {
+	if len(dsts) == 0 && !ev.rekeep && len(ev.relink) == 0 {
 		return nil
 	}
 	if len(dsts) == 0 {
@@ -1307,7 +1290,7 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 		key := t.key()
 		n, exists := dump[t.IP.String()]
 		if exists && k.adoptable(key, n) {
-			k.adoptLocked(key, t) // an earlier vinberod's
+			k.owned[key] = t // an earlier vinberod's
 		}
 		if exists && neighStatic(n.Neigh) {
 			continue
@@ -1334,14 +1317,14 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 		}
 		delete(k.warned, "keep "+key)
 		if !mine {
-			continue // someone else's since the list
+			delete(k.owned, key) // someone else's since the list
+			continue
 		}
 		if _, known := k.owned[key]; !known {
 			k.logger.Info("keeping an encapsulation next hop resolved",
 				zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
 		}
 		k.owned[key] = t
-		delete(k.adopted, key) // made here for a destination of its own
 	}
 	return errs
 }
@@ -1353,7 +1336,6 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 // managed again (remarkAfterCarrier); a device whose entries could not all be
 // listed or kept has them marked again by the retry.
 func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
-	k.adoptReleasedLocked()
 	wanted := map[string]NeighTarget{}
 	for _, ts := range k.dests {
 		for _, t := range ts {
@@ -1414,15 +1396,11 @@ func (k *EncapNeighKeeper) releaseUnusedLocked(wanted map[string]NeighTarget) []
 		}
 	}
 	var errs []error
-	plain := k.rulesPlainOnce()
 	for key, t := range k.owned {
 		if !k.usersKnownLocked() {
 			break
 		}
 		if _, ok := wanted[key]; ok {
-			continue
-		}
-		if _, adopted := k.adopted[key]; adopted && !plain() {
 			continue
 		}
 		if err := k.releaseLocked(t, usedBy[key]); err != nil {
@@ -1432,65 +1410,9 @@ func (k *EncapNeighKeeper) releaseUnusedLocked(wanted map[string]NeighTarget) []
 	return errs
 }
 
-// rulesPlainOnce returns a check, made at most once, of whether the ip rules
-// let the keeper's lookups see every user of a next hop it took over
-// (adopted). A failed read of the rules says no.
-func (k *EncapNeighKeeper) rulesPlainOnce() func() bool {
-	checked, plain := false, false
-	return func() bool {
-		if checked {
-			return plain
-		}
-		checked = true
-		why, err := k.rulesNotPlain()
-		if err == nil && why == "" {
-			delete(k.warned, "rules")
-			plain = true
-			return true
-		}
-		if err != nil {
-			why = err.Error()
-		}
-		k.warnOnce("rules", "an IPv6 ip rule may send encapsulations or BUM copies to next hops vinberod's lookups "+
-			"do not see; the managed neighbours vinberod took over from the BUM flood slots or an earlier vinberod are kept",
-			nil, zap.String("rule", why))
-		return false
-	}
-}
-
-// adoptLocked takes the next hop t of key over (adopted), unless the keeper
-// owns it already. Callers hold mu.
-func (k *EncapNeighKeeper) adoptLocked(key string, t NeighTarget) {
-	if _, mine := k.owned[key]; mine {
-		return
-	}
-	k.owned[key] = t
-	k.adopted[key] = struct{}{}
-}
-
-// disownLocked forgets the next hop of key. Callers hold mu.
-func (k *EncapNeighKeeper) disownLocked(key string) {
-	delete(k.owned, key)
-	delete(k.adopted, key)
-}
-
-// adoptReleasedLocked takes over the next hops the BUM flood slots gave up
-// (ReleaseNeighResolved) and that none claimed again: the keeper gives back
-// each one no destination of its own uses, if vinberod made its entry.
-// Callers hold mu.
-func (k *EncapNeighKeeper) adoptReleasedLocked() {
-	bumNeighReleased.Range(func(key, v any) bool {
-		bumNeighReleased.Delete(key)
-		if _, claimed := bumNeighClaims.Load(key); !claimed {
-			k.adoptLocked(key.(string), v.(NeighTarget))
-		}
-		return true
-	})
-}
-
 // adoptable reports whether the keeper takes the entry n of key over: a
-// managed entry vinberod made (neighProtocol) that the BUM flood slots do not
-// hold.
+// managed entry the keeper made (neighProtocol) that the BUM flood slots do
+// not hold.
 func (k *EncapNeighKeeper) adoptable(key string, n neighEntry) bool {
 	if !n.ours() {
 		return false
@@ -1499,8 +1421,9 @@ func (k *EncapNeighKeeper) adoptable(key string, n neighEntry) bool {
 	return !bum
 }
 
-// adoptEarlierLocked takes over the managed entries an earlier vinberod made
-// (neighProtocol), so that those nothing uses any more are given back. A
+// adoptEarlierLocked takes over the managed entries an earlier vinberod's
+// keeper made (neighProtocol), so that those nothing uses any more are given
+// back. A
 // family whose list failed stays in unadopted for the next sweep. Callers
 // hold mu.
 func (k *EncapNeighKeeper) adoptEarlierLocked() error {
@@ -1516,7 +1439,7 @@ func (k *EncapNeighKeeper) adoptEarlierLocked() error {
 		for _, n := range neighs {
 			t := NeighTarget{Ifindex: uint32(n.LinkIndex), IP: n.IP}
 			if k.adoptable(t.key(), n) {
-				k.adoptLocked(t.key(), t)
+				k.owned[t.key()] = t
 			}
 		}
 	}
@@ -1569,7 +1492,7 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 		}
 	}
 	if _, bum := bumNeighClaims.Load(key); bum {
-		k.disownLocked(key) // the BUM flood slots hold it now
+		delete(k.owned, key) // the BUM flood slots hold it now
 		return nil
 	}
 	if !k.bumKnown() {
@@ -1579,7 +1502,7 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 		return fmt.Errorf("read the neighbour %s on %d: %w", t.IP, t.Ifindex, err) // still owned: retried later
 	}
 	if !exists || !n.ours() {
-		k.disownLocked(key) // gone, or someone changed it since
+		delete(k.owned, key) // gone, or someone changed it since
 		return nil
 	}
 	if k.beforeReleaseDel != nil {
@@ -1590,7 +1513,7 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 			zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
 		return err // still owned: retried later
 	}
-	k.disownLocked(key)
+	delete(k.owned, key)
 	delete(k.warned, "release "+key)
 	k.logger.Info("encapsulation next hop no longer used; managed neighbour removed",
 		zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))

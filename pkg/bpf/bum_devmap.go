@@ -109,13 +109,14 @@ type UplinkResolver func(q UplinkQuery) (BumUplink, error)
 // does, so without this a peer that only gets BUM would wait for other
 // traffic to resolve its uplink's next hop. Static entries (permanent,
 // noarp) and managed ones are left as they are; an entry made managed here
-// is marked vinberod's (neighProtocol). ReleaseNeighResolved gives it up.
+// is marked the BUM flood slots' (bumNeighProtocol), and no vinberod deletes
+// it. ReleaseNeighResolved forgets the claim.
 func KeepNeighResolved(ifindex uint32, ip net.IP) error {
 	// The encapsulation next-hop keeper never gives back a BUM next hop.
 	bumNeighMu.Lock()
 	defer bumNeighMu.Unlock()
 	bumNeighClaims.Store(neighKey(ifindex, ip), struct{}{})
-	if _, err := makeNeighManaged(kernelNeighOps(), ifindex, ip); err != nil {
+	if _, err := makeNeighManaged(kernelNeighOps(bumNeighProtocol), ifindex, ip); err != nil {
 		return fmt.Errorf("make neighbour %s on %d managed: %w", ip, ifindex, err)
 	}
 	return nil

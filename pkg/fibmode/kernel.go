@@ -124,17 +124,3 @@ func listTable(sock *nl.NetlinkSocket, strict bool, family int, table uint32) ([
 	}
 	return out, nil
 }
-
-// RulesNotPlain lists the ip rules of family in the calling thread's network
-// namespace and says why they are not all of the shape the kernel adds itself
-// ("" when they are): a rule that matches every packet and looks up local,
-// main, (IPv4) default or, through an l3mdev rule, a VRF's table, with main's
-// rule after every l3mdev one. Under such rules a lookup that names no input
-// device, source or mark finds what one from any device outside a VRF does.
-func RulesNotPlain(family int) (string, error) {
-	rules, err := listRules(family)
-	if err != nil {
-		return "", err
-	}
-	return checkRules(&Snapshot{Rules: rules}, family), nil
-}
