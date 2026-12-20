@@ -282,3 +282,17 @@ func TestPluginFlow_SameVerdictEveryTime(t *testing.T) {
 		t.Errorf("want the tail call into an unknown map refused, got %v", first)
 	}
 }
+
+// A pointer that may be a read-only map's or the plugin's own is refused, and
+// the error says why and what to write instead.
+func TestPluginFlow_MixedPointerIsExplained(t *testing.T) {
+	err := ValidatePluginProgram(conditionalPointer("plugin_counter_map", "tailcall_ctx_map"), roSet())
+	if err == nil || !strings.Contains(err.Error(), "elsewhere on another") {
+		t.Errorf("want the error to explain a pointer of two maps, got: %v", err)
+	}
+	err = ValidatePluginProgram(plugin(concat(lookupInto(asm.R6, "tailcall_ctx_map", "out"),
+		asm.Instructions{asm.StoreImm(asm.R6, 0, 1, asm.Word)})), roSet())
+	if err == nil || strings.Contains(err.Error(), "elsewhere on another") {
+		t.Errorf("want a plain error for a pointer of one map, got: %v", err)
+	}
+}

@@ -456,6 +456,8 @@ type roViolation struct {
 	// changesMap marks the map argument of a helper such as
 	// bpf_map_update_elem.
 	changesMap bool
+	// mixed marks a target that may also be memory other than the map.
+	mixed bool
 	// fatal marks a violation that must never be warn-downgraded: an
 	// integrity-map write, or a main-body store whose target could not be
 	// resolved (fail-closed, since a lost provenance cannot be proven to
@@ -514,7 +516,9 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 // into, and reports whether there is one.
 func (c *roCheck) addROMaps(at roViolation, target origin) bool {
 	found := false
-	for _, name := range c.flow.mapNames(target) {
+	names := c.flow.mapNames(target)
+	at.mixed = len(names) > 1 || target.stack != noStack
+	for _, name := range names {
 		if _, ro := c.roMaps[name]; !ro {
 			continue
 		}
@@ -537,8 +541,21 @@ func callName(in asm.Instruction) string {
 	return "a kfunc"
 }
 
+// mixedHint is what the error says about a pointer that may point into a
+// read-only map or into other memory.
+const mixedHint = "; the pointer may point there on one path or from one caller and elsewhere on another, " +
+	"which the check does not tell apart: keep pointers into read-only maps in variables and " +
+	"__noinline functions of their own (plugin-sdk.md)"
+
 // String describes the violation for the error the plugin author reads.
 func (v roViolation) String() string {
+	if v.mixed {
+		return v.describe() + mixedHint
+	}
+	return v.describe()
+}
+
+func (v roViolation) describe() string {
 	switch {
 	case v.mapName == "" && v.arg == asm.R0:
 		return fmt.Sprintf(

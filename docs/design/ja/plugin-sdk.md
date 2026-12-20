@@ -135,7 +135,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 
 プラグイン ELF が RO カテゴリのマップに write 命令 (`BPF_ST` / `BPF_STX` / `BPF_ATOMIC`) か、マップに書く helper の呼び出しを含んでいると、Phase 2 の asm レベル静的検証 (`pkg/bpf/plugin_validate.go::checkROWrites`) が **load 前に検出**します。検査は、pointer がどのマップを指し得るかを制御フローに沿って求めます (`pkg/bpf/plugin_dataflow.go`)。`bpf_map_lookup_elem` の戻り値、register 間の移動と加減算、stack への退避、BPF-to-BPF 関数の引数と戻り値を追い、分岐の合流点では両方の経路のマップを合わせます。どれか 1 つの経路でも RO マップを指し得る書き込みは拒否します。loader が CO-RE の再配置で offset を書き換える stack の読み書きは、どの位置か分からないものとして扱います。定数は値として追い、定数どうしを比べる分岐は通る側だけを見ます。`bpf_map_lookup_elem` の結果を 0 と比べた分岐では、stack に退避した同じ値の写しも 0 か pointer かが決まります。stack の 1 つの位置にしか向かない pointer を通した store は、`R10` からの store と同じくその位置の前の値を置き換えます。pointer の入った位置の一部 (`__u32` の半分など) に書くと、kernel と同じくその位置は数値になります。pointer どうしの差、整数の `__kconfig` 変数、BTF の宣言で整数を返す kfunc の戻り値は数値です。`bpf_ringbuf_reserve` が返すのは、渡した ring buffer の中の memory です。callback は、どの呼び出しにどの関数が渡り得るかを関数ごとに区別します。
 
-次の書き方は、実際には RO マップに書かないとしても検査が区別できないので拒否します。どれも `ro_enforce=warn` でも登録できません。
+次の書き方は、実際には RO マップに書かないとしても検査が区別できないので拒否します。どれも `ro_enforce=warn` でも登録できません。error は、pointer が経路や呼び出し元によって別の memory も指し得ることを示します。
 
 | 拒否される書き方 | 代わりの書き方 |
 |---|---|
