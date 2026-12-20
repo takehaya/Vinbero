@@ -349,8 +349,12 @@ func TestRefusedRuntimeMemberDoesNotFailAttach(t *testing.T) {
 		t.Fatal(err)
 	}
 	delLink(t, "br-rf")
-	if _, err := m.CreateBridge("br-rf", 100, nil, "evi-rf"); err != nil {
+	again, err := m.CreateBridge("br-rf", 100, nil, "evi-rf")
+	if err != nil {
 		t.Fatalf("attach over the gone bridge: %v", err)
+	}
+	if got := masterOf(t, "rf-ok0"); got != int(again) {
+		t.Errorf("rf-ok0 has master %d after the attach, want br-rf (%d)", got, again)
 	}
 	m2 := restarted(t, m)
 	ifindex, err := m2.CreateBridge("br-rf", 100, nil, "evi-rf")

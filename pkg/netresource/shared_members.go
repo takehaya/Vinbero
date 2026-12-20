@@ -33,14 +33,19 @@ type sharedPort struct {
 // the last device that declares it, or the first that has it as a runtime
 // member. Either way a warning names both devices. A failed lookup of a
 // shared port or its master is an error, not a port or master that is gone:
-// the choice is for good. Called by Reconcile with m.mu held.
+// the choice is for good. So is one of any declared member, which may be
+// another record's port under an altname. A runtime member's is not: it must
+// not block the boot, and is never taken from another master. Called by
+// Reconcile with m.mu held.
 func (m *ResourceManager) settleSharedMembersLocked() error {
 	for _, p := range m.recordedPortsLocked() {
-		if !slices.ContainsFunc(p.lists, func(l memberList) bool { return l.device != p.lists[0].device }) {
-			continue
+		shared := slices.ContainsFunc(p.lists, func(l memberList) bool { return l.device != p.lists[0].device })
+		declared := slices.ContainsFunc(p.lists, func(l memberList) bool { return !l.runtime })
+		if p.err != nil && (shared || declared) {
+			return fmt.Errorf("member %s of %s lookup: %w", p.name, p.lists[0].device, p.err)
 		}
-		if p.err != nil {
-			return fmt.Errorf("member %s, recorded in two devices, lookup: %w", p.name, p.err)
+		if !shared {
+			continue
 		}
 		keep, hasIt, err := p.holder()
 		if err != nil {
@@ -111,9 +116,13 @@ func (p *sharedPort) holder() (device string, hasIt bool, err error) {
 		if err != nil && !errors.As(err, &netlink.LinkNotFoundError{}) {
 			return "", false, fmt.Errorf("master of member %s lookup: %w", p.name, err)
 		}
-		for _, l := range p.lists {
-			if err == nil && slices.Contains(linkNames(master), l.device) {
-				return l.device, true, nil
+		if err == nil {
+			// The record under the master's own name comes before one under
+			// an altname of it.
+			for _, name := range linkNames(master) {
+				if slices.ContainsFunc(p.lists, func(l memberList) bool { return l.device == name }) {
+					return name, true, nil
+				}
 			}
 		}
 	}

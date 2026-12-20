@@ -345,3 +345,91 @@ func TestReconcileUnsharedMemberLookupFails(t *testing.T) {
 	}
 	wantOnlyIn(t, m, "ul-0", "br-a")
 }
+
+// The lookup of a declared member that fails stops the start also when the
+// other record has the port under another name: the two are not seen to be
+// one port then.
+func TestReconcileSharedMemberAltnameLookupFails(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	if err := netlink.LinkAddAltName(addDummy(t, "al-0"), "al-alternative-name"); err != nil {
+		t.Skipf("altnames: %v", err)
+	}
+	if _, err := m.CreateBridge("br-a", 100, []string{"al-0"}, "evi-a"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if _, err := m.CreateBridge("br-b", 200, nil, "evi-b"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	m.state.Bridges[1].Members = []string{"al-alternative-name"}
+	byName := linkByName
+	t.Cleanup(func() { linkByName = byName })
+	linkByName = func(name string) (netlink.Link, error) {
+		if name == "al-alternative-name" {
+			return nil, unix.ENOBUFS
+		}
+		return byName(name)
+	}
+	if err := m.Reconcile(); !errors.Is(err, unix.ENOBUFS) {
+		t.Errorf("Reconcile = %v, want ENOBUFS", err)
+	}
+	wantOnlyIn(t, m, "al-0", "br-a")
+
+	// With the lookup back, the two names are one port, and br-a has it.
+	linkByName = byName
+	if err := m.Reconcile(); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	wantOnlyIn(t, m, "al-0", "br-a")
+	if got, _ := m.GetBridgeByName("br-b"); len(got.Members) != 0 {
+		t.Errorf("br-b still records %v", got.Members)
+	}
+}
+
+// A device two records name, one by its altname, keeps the port in the
+// record under its own name.
+func TestSharedMemberKeptUnderPrimaryName(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	addDummy(t, "pn-0")
+	if _, err := m.CreateBridge("br-prod", 100, []string{"pn-0"}, "evi-p"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	br, err := netlink.LinkByName("br-prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAddAltName(br, "br-alias"); err != nil {
+		t.Skipf("altnames: %v", err)
+	}
+	m.state.Bridges = []ManagedBridge{{Name: "br-alias", BdID: 200, Members: []string{"pn-0"}}, m.state.Bridges[0]}
+	if err := m.settleSharedMembersLocked(); err != nil {
+		t.Fatal(err)
+	}
+	wantOnlyIn(t, m, "pn-0", "br-prod")
+}
+
+// A member removed by one of its names does not come back with the next
+// attach because the record had another.
+func TestRemovedMemberStaysRemovedByAnyName(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	if err := netlink.LinkAddAltName(addDummy(t, "rm-0"), "rm-alternative-name"); err != nil {
+		t.Skipf("altnames: %v", err)
+	}
+	if _, err := m.CreateBridge("br-a", 100, []string{"rm-alternative-name"}, "evi-a"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if err := m.RemoveBridgeMember("br-a", "rm-0"); err != nil {
+		t.Fatalf("RemoveBridgeMember: %v", err)
+	}
+	if _, err := m.CreateBridge("br-a", 100, nil, "evi-a"); err != nil {
+		t.Fatalf("CreateBridge again: %v", err)
+	}
+	if got := masterOf(t, "rm-0"); got != 0 {
+		t.Errorf("rm-0 has master %d after its removal and an attach, want none", got)
+	}
+	if got, _ := m.GetBridgeByName("br-a"); len(got.Members) != 0 {
+		t.Errorf("br-a still records %v", got.Members)
+	}
+}

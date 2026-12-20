@@ -87,9 +87,10 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 // the bridge's members, whether it was declared at attach time or added at
 // runtime. A port that is gone, or no longer enslaved to this bridge, only
 // loses its state entry; removing a port that is not a member succeeds. A
-// port that goes after its lookup (a pod's veth, which the kernel removes a
-// moment after the pod's network namespace) is gone too: the kernel answers
-// the release with ENODEV.
+// recorded altname of the port goes with it, or the next attach would put
+// the port back. A port that goes after its lookup (a pod's veth, which the
+// kernel removes a moment after the pod's network namespace) is gone too:
+// the kernel answers the release with ENODEV.
 func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
 	if _, ok := m.GetBridgeByName(bridge); !ok {
 		return fmt.Errorf("bridge %s is not managed", bridge)
@@ -102,9 +103,11 @@ func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
 	if m.memberByName != nil {
 		lookup = m.memberByName
 	}
+	names := []string{member}
 	port, err := lookup(member)
 	switch {
 	case err == nil:
+		names = memberPort{name: member, link: port}.names()
 		if port.Attrs().MasterIndex == br.Attrs().Index {
 			if err := netlink.LinkSetNoMaster(port); err != nil && !errors.Is(err, unix.ENODEV) {
 				return fmt.Errorf("release %s from %s: %w", member, bridge, err)
@@ -114,7 +117,7 @@ func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
 	default:
 		return fmt.Errorf("member %s lookup: %w", member, err)
 	}
-	isMember := func(n string) bool { return n == member }
+	isMember := func(n string) bool { return slices.Contains(names, n) }
 	m.mu.Lock()
 	for i := range m.state.Bridges {
 		e := &m.state.Bridges[i]
