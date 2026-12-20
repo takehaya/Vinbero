@@ -77,17 +77,12 @@ type sourceTracker struct {
 	gen uint64
 	// replayStart is the sequence of the last replay's start.
 	replayStart uint64
-	// beforeReplay is, until a replay is published, what the plugin had been
-	// handed before the replay (or the failed ones) for each path a group
-	// names: the replay's start clears it from paths. It makes no source
-	// live; a handoff judges the groups by it (settleReplayLocked). Nil when
-	// no replay is open. The groups are those of the last publication, as
-	// none is installed while a replay is open, so they bound it.
+	// beforeReplay is, while a replay is open, what the plugin had been
+	// handed before it for each path a group names: the replay's start
+	// clears that from paths. It makes no source live. A handoff puts back
+	// the paths nothing was handed for since (settleReplayLocked). The
+	// groups bound it, as none is declared while a replay is open.
 	beforeReplay map[uint64]*priorPath
-	// replaying is set from a replay's start to its publication. Only what
-	// is handed then is judged by beforeReplay: a live event handed outside
-	// a replay was judged when it was seen.
-	replaying bool
 	// overflowed is set when the tracker went over its bound: no source is
 	// live until the next replay starts.
 	overflowed bool
@@ -158,11 +153,7 @@ type sourcePath struct {
 	outGen uint64
 }
 
-// priorPath is a path's record from before a replay. handed and handedKey
-// are what the plugin was last shown before the latest replay. handedDigest
-// is the value before the first unpublished one, and zero, which no route
-// has, once a replay showed another: the groups may then be built from
-// either, so a dropped event is a loss whatever it says.
+// priorPath is a path's record from before the first unpublished replay.
 type priorPath struct {
 	key          sdk.BGPPathKey
 	handed       []string
@@ -170,12 +161,12 @@ type priorPath struct {
 	handedDigest [32]byte
 	left         map[string]uint64
 	outGen       uint64
-	// kept is the contexts the path has been in since before the first
-	// unpublished replay: those everything handed since showed it in.
-	// keptGen is the generation at which kept last shrank, so a group
-	// checked after it is not judged by it.
-	kept    []string
-	keptGen uint64
+	// changed is set once the path was handed as something else.
+	changed bool
+	// restored is set when a handoff put the path back, and liveSeq is then
+	// its newest live event.
+	restored bool
+	liveSeq  uint64
 }
 
 type lossMark struct {
@@ -339,12 +330,7 @@ func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (gone bool) {
 		if !condemned {
 			t.gen++
 		}
-		if path.left == nil {
-			path.left = map[string]uint64{}
-		}
-		for _, ctx := range left {
-			path.left[ctx] = t.gen
-		}
+		path.left = markLeft(path.left, left, t.gen)
 	}
 	noted := t.collision != nil
 	t.mu.Unlock()
@@ -409,60 +395,76 @@ func (t *sourceTracker) handOver(next *sourceTracker) {
 		next.traps = slices.Clone(t.traps)
 		next.mu.Unlock()
 	}
-	if t.beforeReplay == nil {
-		// The old worker may still begin a replay it had queued. What that
-		// shows counts as well (hand).
-		t.setAsideLocked()
-	}
 	t.closed, t.paths = true, map[uint64]*sourcePath{}
 }
 
-// settleReplayLocked ends a replay that was not published, for a handoff:
-// a path it has not shown yet is as it was before the replay, since only a
-// publication tells that the path is gone, and a group whose source it
-// showed outside the group's context is condemned. A path only such groups
-// name is left out; one past the tracker's bound too, and its groups are
-// condemned. The caller holds t.mu.
+// settleReplayLocked ends a replay that was not published, for a handoff.
+// Only a publication tells that a path the replay has not shown is gone, so
+// such a path is put back as it was before the replay, if nothing else was
+// handed for it since. That is done for the groups that then have all their
+// sources; the others are condemned, for the teardown to remove before the
+// groups are handed over. The caller holds t.mu.
 func (t *sourceTracker) settleReplayLocked() {
-	gone := map[string]bool{}
-	for h, prior := range t.beforeReplay {
-		t.condemnLeftLocked(h, prior, gone)
+	if t.beforeReplay == nil {
+		return
+	}
+	absent, lacking := map[string][]uint64{}, map[string]bool{}
+	for h, named := range t.named {
+		prior := t.beforeReplay[h]
+		for key, ctx := range named {
+			path := t.paths[h]
+			switch {
+			case path != nil && path.handed != nil:
+				lacking[key] = lacking[key] || !t.presentInContextLocked([]uint64{h}, ctx)
+			case prior == nil || prior.changed || !slices.Contains(prior.handed, ctx),
+				path != nil && path.seen != nil && !slices.Contains(path.seen.contexts, ctx):
+				lacking[key] = true
+			default:
+				absent[key] = append(absent[key], h)
+			}
+		}
 	}
 	for h, prior := range t.beforeReplay {
-		needed := false
-		for key := range t.named[h] {
-			needed = needed || !gone[key]
+		// The groups may be built from either value, so a dropped event is a
+		// loss whatever it says: no route has the zero digest.
+		if path := t.paths[h]; path != nil && path.handed != nil && path.handedDigest != prior.handedDigest {
+			path.handedDigest = [32]byte{}
 		}
-		if !needed {
-			continue
+	}
+	for key, sources := range absent {
+		if !lacking[key] && !t.restoreLocked(sources) {
+			lacking[key] = true
 		}
-		path := t.paths[h]
-		if path == nil {
-			if len(t.paths) >= t.limit {
-				t.gen++
-				prior.kept, prior.keptGen = nil, t.gen
-				t.condemnLeftLocked(h, prior, gone)
-				continue
-			}
-			path = t.newPathLocked(h, prior.key)
+	}
+	t.gen++
+	for key, lacks := range lacking {
+		if lacks {
+			t.condemned = append(t.condemned, condemnation{key: key, gen: t.gen, at: time.Now(), due: true})
 		}
-		if path.handed == nil {
-			path.handed, path.handedKey = prior.handed, prior.handedKey
-		}
-		path.handedDigest = prior.handedDigest
 	}
 }
 
-// condemnLeftLocked condemns the groups naming h in a context a replay
-// showed it out of, for the teardown to settle before the groups are handed
-// over, and adds them to gone. The caller holds t.mu.
-func (t *sourceTracker) condemnLeftLocked(h uint64, prior *priorPath, gone map[string]bool) {
-	for key, ctx := range t.named[h] {
-		if !slices.Contains(prior.kept, ctx) {
-			t.condemned = append(t.condemned, condemnation{key: key, gen: prior.keptGen, at: time.Now(), due: true})
-			gone[key] = true
+// restoreLocked puts back the paths of sources, or none if the tracker's
+// bound has no room for all. The caller holds t.mu.
+func (t *sourceTracker) restoreLocked(sources []uint64) bool {
+	missing := 0
+	for _, h := range sources {
+		if t.paths[h] == nil {
+			missing++
 		}
 	}
+	if len(t.paths)+missing > t.limit {
+		return false
+	}
+	for _, h := range sources {
+		prior, path := t.beforeReplay[h], t.paths[h]
+		if path == nil {
+			path = t.newPathLocked(h, prior.key)
+		}
+		path.handed, path.handedKey, path.handedDigest = prior.handed, prior.handedKey, prior.handedDigest
+		prior.restored, prior.liveSeq = true, path.lastSeq
+	}
+	return true
 }
 
 // lossAffects reports whether input-loss state is live: a path still lost
@@ -515,9 +517,9 @@ func (t *sourceTracker) pathLocked(h uint64, key sdk.BGPPathKey) (*sourcePath, b
 }
 
 // newPathLocked makes the record of a path. One a replay's start made the
-// tracker forget goes on from what it was: the replay alone took it out of
-// no context, and another path under its handle collides with it. The
-// caller holds t.mu.
+// tracker forget goes on from what it was, as the start took it out of no
+// context; another path under its handle collides with it. The caller holds
+// t.mu.
 func (t *sourceTracker) newPathLocked(h uint64, key sdk.BGPPathKey) *sourcePath {
 	path := &sourcePath{key: key, outGen: t.gen}
 	if prior := t.beforeReplay[h]; prior != nil {
@@ -817,10 +819,10 @@ func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, 
 	wake := false
 	t.mu.Lock()
 	t.handing = append(t.handing, seq)
-	if prior := t.beforeReplay[h]; prior != nil && t.replaying {
-		t.showLocked(h, prior, key, contexts, digest)
-	}
 	path := t.paths[h]
+	if prior := t.beforeReplay[h]; prior != nil {
+		t.showLocked(h, path, prior, key, seq, contexts, digest)
+	}
 	if path == nil {
 		if t.overflowed || len(contexts) == 0 || t.closed {
 			t.mu.Unlock()
@@ -857,26 +859,49 @@ func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, 
 }
 
 // showLocked notes what is handed for a path set aside while a replay is
-// open: the contexts it leaves and whether its value is another. The caller
-// holds t.mu.
-func (t *sourceTracker) showLocked(h uint64, prior *priorPath, key sdk.BGPPathKey, contexts []string, digest [32]byte) {
-	kept := intersect(prior.kept, contexts)
-	if key != prior.key {
-		kept = nil // another path under the handle: no group was built from it
+// open. A context the replay shows the path out of is marked as left; a live
+// event did that when it was seen. The caller holds t.mu.
+func (t *sourceTracker) showLocked(h uint64, path *sourcePath, prior *priorPath, key sdk.BGPPathKey, seq uint64, contexts []string, digest [32]byte) {
+	var left []string
+	for _, ctx := range prior.handed {
+		if key != prior.key || !slices.Contains(contexts, ctx) {
+			left = append(left, ctx)
+		}
 	}
-	if digest != prior.handedDigest {
-		prior.handedDigest = [32]byte{}
-	}
-	if len(kept) == len(prior.kept) {
+	prior.changed = prior.changed || len(left) > 0 || digest != prior.handedDigest
+	if prior.restored {
+		// Handed over after the registry switched and the handoff put the
+		// path back: the teardown removes what that was wrong for. A live
+		// event was judged when it was seen.
+		if seq <= prior.liveSeq {
+			return
+		}
+		t.gen++
+		for name, ctx := range t.named[h] {
+			if slices.Contains(left, ctx) {
+				t.condemned = append(t.condemned, condemnation{key: name, gen: t.gen, at: time.Now(), due: true})
+			}
+		}
 		return
 	}
-	t.gen++
-	prior.kept, prior.keptGen = kept, t.gen
-	if t.closed {
-		// Delivered after the registry switched: the handoff did not judge
-		// it.
-		t.condemnLeftLocked(h, prior, map[string]bool{})
+	if len(left) == 0 || path != nil && seq <= path.lastSeq {
+		return
 	}
+	prior.left = markLeft(prior.left, left, t.gen)
+	if path != nil {
+		path.left = markLeft(path.left, left, t.gen)
+	}
+}
+
+// markLeft records gen in marks for each of the contexts a path left.
+func markLeft(marks map[string]uint64, left []string, gen uint64) map[string]uint64 {
+	if marks == nil {
+		marks = make(map[string]uint64, len(left))
+	}
+	for _, ctx := range left {
+		marks[ctx] = gen
+	}
+	return marks
 }
 
 // forgetLocked drops a path the tracker has nothing to say about. The
@@ -885,17 +910,6 @@ func (t *sourceTracker) forgetLocked(h uint64, path *sourcePath) {
 	if path.handed == nil && path.seen == nil && !path.collided && path.lostSeq == 0 && path.equalDrop == nil {
 		delete(t.paths, h)
 	}
-}
-
-// intersect is the elements of a that are in b, in a new slice.
-func intersect(a, b []string) []string {
-	var both []string
-	for _, x := range a {
-		if slices.Contains(b, x) {
-			both = append(both, x)
-		}
-	}
-	return both
 }
 
 // beginReplay runs when the worker hands the plugin a replay's start: what
@@ -908,7 +922,7 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.replayStart, t.overflowed, t.replaying = seq, false, true
+	t.replayStart, t.overflowed = seq, false
 	t.setAsideLocked()
 	for h, path := range t.paths {
 		path.handed, path.handedKey = nil, ""
@@ -917,26 +931,20 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 }
 
 // setAsideLocked records in beforeReplay what was handed for the paths the
-// groups name. A replay that begins while another is open adds no path: it
-// only updates what was shown last. The caller holds t.mu.
+// groups name, unless an earlier replay is still unpublished: what that one
+// showed is no state the groups were built from. The caller holds t.mu.
 func (t *sourceTracker) setAsideLocked() {
-	first := t.beforeReplay == nil
-	if first {
-		t.beforeReplay = map[uint64]*priorPath{}
+	if t.beforeReplay != nil || t.closed {
+		return
 	}
+	t.beforeReplay = map[uint64]*priorPath{}
 	for h := range t.named {
-		path, prior := t.paths[h], t.beforeReplay[h]
-		if path == nil || path.handed == nil {
-			continue
-		}
-		if prior == nil {
-			if !first {
-				continue
+		if path := t.paths[h]; path != nil && path.handed != nil {
+			t.beforeReplay[h] = &priorPath{
+				key: path.key, handed: path.handed, handedKey: path.handedKey, handedDigest: path.handedDigest,
+				left: maps.Clone(path.left), outGen: path.outGen,
 			}
-			prior = &priorPath{key: path.key, handedDigest: path.handedDigest, left: path.left, outGen: path.outGen, kept: path.handed}
-			t.beforeReplay[h] = prior
 		}
-		prior.handed, prior.handedKey = path.handed, path.handedKey
 	}
 }
 
@@ -952,7 +960,7 @@ func (t *sourceTracker) published(groups map[string]*outputGroup) (unshown []str
 	if t.closed {
 		return nil, 0, false
 	}
-	t.beforeReplay, t.replaying = nil, false
+	t.beforeReplay = nil
 	for h, path := range t.paths {
 		if path.seen != nil && path.seen.seq < t.replayStart {
 			path.seen = nil

@@ -1154,30 +1154,30 @@ func TestSourcesHandoffDuringAReplay(t *testing.T) {
 	}
 }
 
-// A route of a replay the old worker hands over after the registry switched
-// still counts: the group of a context it shows the path out of is condemned
-// in the old tracker, whose teardown removes it.
+// A route of the replay the old worker hands over after the registry
+// switched still counts: the group of a context it shows the path out of is
+// condemned in the old tracker, whose teardown removes it. A live event seen
+// before does not count again.
 func TestSourcesReplayRouteHandedAfterTheSwap(t *testing.T) {
-	for name, startAfter := range map[string]bool{"replay begun before": false, "replay begun after": true} {
-		t.Run(name, func(t *testing.T) {
-			_, _, old := trackedOps(t)
-			_, _, next := trackedOps(t)
-			_, h := pathKeyOf("one")
-			handPath(old, "one", 1, "x", "y")
-			old.name("one-x", &outputGroup{context: "x", sources: []uint64{h}}, true)
-			old.name("one-y", &outputGroup{context: "y", sources: []uint64{h}}, true)
-			if startAfter {
-				old.handOver(next)
-				old.beginReplay(3)
-			} else {
-				old.beginReplay(3)
-				old.handOver(next)
-			}
-			handPath(old, "one", 4, "x")
-			if len(old.condemned) != 1 || old.condemned[0].key != "one-y" || old.condemned[0].gen == 0 {
-				t.Fatalf("condemned after the swap: %v, want one-y", old.condemned)
-			}
-		})
+	_, _, old := trackedOps(t)
+	_, _, next := trackedOps(t)
+	_, h := pathKeyOf("one")
+	handPath(old, "one", 1, "x", "y")
+	old.name("one-x", &outputGroup{context: "x", sources: []uint64{h}}, true)
+	old.name("one-y", &outputGroup{context: "y", sources: []uint64{h}}, true)
+	old.mu.Lock()
+	old.paths[h].lastSeq = 3
+	old.paths[h].seen = &seenEvent{seq: 3, contexts: []string{"x", "y"}}
+	old.mu.Unlock()
+	old.beginReplay(4)
+	old.handOver(next)
+	handPath(old, "one", 2)
+	if len(old.condemned) != 0 {
+		t.Fatalf("condemned for a superseded live event: %v", old.condemned)
+	}
+	handPath(old, "one", 5, "x")
+	if len(old.condemned) != 1 || old.condemned[0].key != "one-y" || old.condemned[0].gen == 0 {
+		t.Fatalf("condemned after the swap: %v, want one-y", old.condemned)
 	}
 }
 
@@ -1577,5 +1577,57 @@ func TestSourcesHandoffCondemnsOnEventsSeenBySuccessor(t *testing.T) {
 	})
 	if !installed(ops, "10.1.1.0/24") {
 		t.Fatalf("an adopted group of a live source went: %v", sortedV4(ops))
+	}
+}
+
+// A path handed as something else since a replay began, and cleared again by
+// a later one, is not put back: the groups may no longer match it. One whose
+// value went away and came back is as before.
+func TestSourcesHandoffDoesNotRestoreAChangedPath(t *testing.T) {
+	const a, b = "fd00:2::1", "fd00:2::99"
+	for _, tc := range []struct {
+		name   string
+		handed []string // live updates after the failed replay's start
+		again  bool     // a second replay starts and fails
+		kept   bool
+	}{
+		{"changed, then cleared", []string{b}, true, false},
+		{"changed and back", []string{b, a}, false, true},
+		{"unchanged, then cleared", []string{a}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, r, h := lossTracker(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE)
+			next, _, _ := lossTracker(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE)
+			next.groupsReset()
+			old.published(nil)
+			g := &outputGroup{context: "vpn", sources: []uint64{h}, gen: old.gen}
+			old.name("g", g, true)
+			old.beginReplay(3)
+			key, _ := inputSDKRoute(r).BGPKey()
+			seq := uint64(3)
+			for _, sid := range tc.handed {
+				seq++
+				ev := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", sid))
+				old.see(ev, seq)
+				old.hand(key, seq, []string{"vpn"}, routeContextKey(ev), routeDigest(ev))
+			}
+			if tc.again {
+				old.beginReplay(seq + 1)
+			}
+			old.handOver(next)
+			next.adopt(map[string]*outputGroup{"g": g})
+			if kept := len(old.condemned)+len(next.condemned) == 0; kept != tc.kept {
+				t.Fatalf("kept: %t, want %t", kept, tc.kept)
+			}
+			if !tc.kept || tc.again {
+				return
+			}
+			// The same value dropped is no loss.
+			next.see(r, seq+2)
+			next.dropped(r, seq+2)
+			if !next.live([]uint64{h}, "vpn") {
+				t.Fatal("a drop of the value the group was built from lost the path")
+			}
+		})
 	}
 }

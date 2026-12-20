@@ -577,9 +577,11 @@ group を消します。
 前の instance の replay が途中か、失敗したままで公開されていないときも、group を
 引き継ぎます。その replay がまだ渡していない path は、replay が始まる前の記録で
 移します。取り下げられたかどうかは、replay を公開するまで分からないためです。
-その replay が path を group の context の外で渡していれば、その group は引き継ぐ前に
-消します。記録する path が上限に達していて移せないときも、その path を挙げる group を
-消します。
+次のどれかに当たる path を挙げる group は、引き継ぐ前に消します。
+
+- その replay が group の context の外で渡した path
+- replay が始まった後に別の内容で渡し、続く replay がまだ渡し直していない path
+- 記録する path が上限に達していて、記録を移せない path
 
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が
