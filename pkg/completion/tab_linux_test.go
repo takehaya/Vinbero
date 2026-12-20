@@ -197,6 +197,7 @@ func TestRealZshTabCompletes(t *testing.T) {
 			{"variable with sh_word_split and another IFS", "setopt sh_word_split; IFS=$'\\n'; addr='http://x/a b'",
 				p + " --server $addr sid de\t", p + " --server $addr sid delete"},
 			{"brackets in the path", `ln -s bin 'a[1]'`, "./a[1]/" + p + " sid de\t", "./a[1]/" + p + " sid delete"},
+			{"element of an array", "parts=(sid)", p + " ${parts[1]} de\t", p + " ${parts[1]} delete"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
