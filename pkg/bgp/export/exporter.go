@@ -180,11 +180,11 @@ type Exporter struct {
 	// dirtyVRFs holds the VRFs whose last advertise or withdraw failed, and
 	// the claimed-behavior VRFs that could not check the plugin's SID; the
 	// underlay keeps the same mark (underlayState.dirty). pendingWithdraw
-	// holds the routes of claimed-behavior VRFs whose withdrawal failed in
-	// DisableVRF or Close, keyed by wire identity. The retry timer works
+	// holds the VPN routes whose withdrawal failed in DisableVRF or Close,
+	// keyed by wire identity. The retry timer works
 	// through them; retrying is set while it runs. Guarded by mu.
 	dirtyVRFs       map[string]struct{}
-	pendingWithdraw map[bgp.RouteKey]pendingClaimedWithdraw
+	pendingWithdraw map[bgp.RouteKey]pendingWithdrawal
 	retryTimer      *time.Timer
 	retryGen        uint64
 	retryBackoff    time.Duration
@@ -227,7 +227,7 @@ func New(advertiser bgp.RouteAdvertiser, sidOps SidOps, locators *locator.Manage
 		byTable:     make(map[uint32]*vrfState),
 		// For VRFs bound to a claimed endpoint behavior (claimed.go).
 		dirtyVRFs:       make(map[string]struct{}),
-		pendingWithdraw: make(map[bgp.RouteKey]pendingClaimedWithdraw),
+		pendingWithdraw: make(map[bgp.RouteKey]pendingWithdrawal),
 	}
 	// Nest the watcher's logger under bgp.export so its lines are attributable.
 	e.watcher = netlinkwatch.NewRouteWatcher(watcherSink{e}, e.logger)
@@ -504,8 +504,8 @@ func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 		if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
 			e.logger.Warn("withdraw on disable",
 				zap.String("vrf", vrfName), zap.String("prefix", key.Prefix), zap.Error(err))
-			if st.claimed != nil {
-				e.addPendingWithdrawLocked(key, pendingClaimedWithdraw{vrf: vrfName, behavior: st.binding.EndpointBehavior})
+			if !e.advertisedByOtherLocked(st, key) {
+				e.addPendingWithdrawLocked(key, pendingWithdrawal{vrf: vrfName, behavior: st.binding.EndpointBehavior})
 			}
 			continue
 		}
@@ -519,6 +519,22 @@ func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 	delete(e.vrfs, vrfName)
 	e.logger.Info("VRF disabled for auto advertise", zap.String("vrf", vrfName))
 	return st.table, true
+}
+
+// advertisedByOtherLocked reports whether a VRF other than st advertises key
+// too: two VRFs with the built-in SIDs may share an RD. Its route is the same
+// one, so a withdrawal left pending for st would remove it. The caller holds
+// e.mu.
+func (e *Exporter) advertisedByOtherLocked(st *vrfState, key bgp.RouteKey) bool {
+	for _, other := range e.vrfs {
+		if other == st {
+			continue
+		}
+		if _, ok := other.advertised[key]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // forgetVRF drops a VRF's state without withdrawing its routes or removing

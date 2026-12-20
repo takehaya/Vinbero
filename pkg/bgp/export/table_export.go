@@ -147,8 +147,8 @@ func (e *Exporter) exportAdvertiseLocked(t exportTarget, p netip.Prefix) (failed
 			append(slices.Clone(r.fields), zap.String("prefix", r.key.Prefix), zap.Error(err))...)
 		return true
 	}
-	// A claimed-behavior binding this VRF had before may have left the same
-	// route's withdrawal pending; this advertisement supersedes it.
+	// A binding disabled before may have left the same route's withdrawal
+	// pending; this advertisement supersedes it.
 	e.deletePendingWithdrawLocked(r.key)
 	t.set.advertised[r.key] = struct{}{}
 	e.logger.Info("auto-advertised "+t.kind+" prefix",

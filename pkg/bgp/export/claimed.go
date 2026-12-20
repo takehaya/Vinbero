@@ -102,12 +102,12 @@ func (e *Exporter) SetClaimedSIDResolver(r ClaimedSIDResolver) {
 	e.claimedSIDs = r
 }
 
-// pendingClaimedWithdraw records a claimed-behavior VRF route whose withdrawal
-// failed during DisableVRF or Close, tied to the VRF and endpoint behavior
-// that originated it so an unrelated VRF's SID removal or claim change is not
-// blocked by it. key is the RouteKey to withdraw; the pendingWithdraw map
+// pendingWithdrawal records a VPN route whose withdrawal failed during
+// DisableVRF or Close, tied to the VRF and endpoint behavior (0 for the
+// built-in SIDs) that originated it so an unrelated VRF's SID removal or
+// claim change is not blocked by it. key is the RouteKey to withdraw; the pendingWithdraw map
 // itself is keyed by its wire identity (canonicalPendingKey).
-type pendingClaimedWithdraw struct {
+type pendingWithdrawal struct {
 	vrf      string
 	behavior uint16
 	key      bgp.RouteKey
@@ -168,7 +168,7 @@ func canonicalizeRDNumeric(rd string) (string, bool) {
 	return rd, false
 }
 
-func (e *Exporter) addPendingWithdrawLocked(key bgp.RouteKey, meta pendingClaimedWithdraw) {
+func (e *Exporter) addPendingWithdrawLocked(key bgp.RouteKey, meta pendingWithdrawal) {
 	meta.key = key
 	e.pendingWithdraw[e.canonicalPendingKey(key)] = meta
 	e.scheduleRetryLocked()
@@ -284,15 +284,19 @@ func (e *Exporter) runRetryTimer(gen uint64) {
 
 // matchesClaimedScope reports whether a withdrawal error for (vrf, behavior)
 // belongs to the caller's target scope. An empty vrfName and empty behaviors
-// list matches every claimed VRF.
+// list matches every claimed VRF. A route of a VRF with the built-in SIDs
+// (behavior 0) is in no scope: it names no plugin's SID.
 func matchesClaimedScope(targetVRF string, targetBehaviors []uint16, vrf string, behavior uint16) bool {
+	if behavior == 0 {
+		return false
+	}
 	if targetVRF == "" && len(targetBehaviors) == 0 {
 		return true
 	}
 	if targetVRF != "" && vrf == targetVRF {
 		return true
 	}
-	return behavior != 0 && slices.Contains(targetBehaviors, behavior)
+	return slices.Contains(targetBehaviors, behavior)
 }
 
 // RefreshClaimedVRFs reconciles every VRF bound to a claimed endpoint
@@ -578,7 +582,7 @@ func (e *Exporter) withdrawClaimedKeysLocked(st *vrfState, keys []bgp.RouteKey) 
 	return firstErr
 }
 
-// retryPendingWithdrawsLocked retries every pending claimed-VRF withdrawal,
+// retryPendingWithdrawsLocked retries every pending withdrawal,
 // forgetting those that succeed, and returns the first error among entries
 // matching (targetVRF, targetBehaviors). The caller holds e.mu.
 func (e *Exporter) retryPendingWithdrawsLocked(targetVRF string, targetBehaviors []uint16) error {

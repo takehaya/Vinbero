@@ -385,7 +385,7 @@ func TestOnRouteRespectsMaxPrefixes(t *testing.T) {
 }
 
 // A flood of over-cap prefixes logs the cap-reached warning once, not once per
-// dropped prefix, and a withdraw that frees headroom re-arms the warning.
+// prefix held back, and a withdraw that frees headroom re-arms the warning.
 func TestOnRouteMaxPrefixesLogsOncePerCrossing(t *testing.T) {
 	core, logs := observer.New(zapcore.WarnLevel)
 	e, _, _ := newTestExporterLogger(t, zap.New(core))
@@ -401,11 +401,11 @@ func TestOnRouteMaxPrefixesLogsOncePerCrossing(t *testing.T) {
 	if n := logs.FilterMessage(msg).Len(); n != 1 {
 		t.Fatalf("a flood of over-cap prefixes must log once, got %d", n)
 	}
-	// Withdraw the advertised prefix to free headroom, then overflow again: the
-	// warning re-arms, so a second crossing logs once more.
+	// Withdrawing the advertised prefix re-arms the warning. A held-back
+	// prefix takes the place at once and another still waits, which is the
+	// second crossing; a further prefix logs nothing.
 	e.OnRoute(testTable, netip.MustParsePrefix("10.0.0.0/24"), false)
-	e.OnRoute(testTable, netip.MustParsePrefix("10.0.3.0/24"), true) // fills the freed slot
-	e.OnRoute(testTable, netip.MustParsePrefix("10.0.4.0/24"), true) // capped again, logs once more
+	e.OnRoute(testTable, netip.MustParsePrefix("10.0.3.0/24"), true)
 	if n := logs.FilterMessage(msg).Len(); n != 2 {
 		t.Errorf("a fresh crossing after freeing headroom must log again, got %d total", n)
 	}

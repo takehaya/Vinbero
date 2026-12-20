@@ -32,7 +32,7 @@ func TestBuiltinVRFFillsThePlaceAWithdrawFrees(t *testing.T) {
 	if _, err := e.EnableVRF(b); err != nil {
 		t.Fatalf("EnableVRF: %v", err)
 	}
-	for _, p := range []string{"10.0.0.0/24", "10.0.2.0/24", "10.0.1.0/24"} {
+	for _, p := range []string{"10.0.0.0/24", "10.0.5.0/24", "10.0.4.0/24", "10.0.3.0/24", "10.0.2.0/24", "10.0.1.0/24"} {
 		e.OnRoute(testTable, netip.MustParsePrefix(p), true)
 	}
 	if got := prefixesOf(adv.advertisedRoutes()); !slices.Equal(got, []string{"10.0.0.0/24"}) {
@@ -164,6 +164,56 @@ func TestUnderlayRetriesARefusedAdvertise(t *testing.T) {
 	arms.fire(t)
 	if got := unicastPrefixes(adv.unicast); !slices.Equal(got, []string{"2001:db8:1::/64"}) {
 		t.Errorf("advertised %v after the retry, want the refused prefix", got)
+	}
+}
+
+// A route whose withdraw failed when its VRF was disabled is withdrawn by the
+// retry timer: the VRF, and the state that named the route, are gone.
+func TestDisabledBuiltinVRFRetriesAFailedWithdraw(t *testing.T) {
+	arms := captureClaimedRetryTimer(t)
+	e, adv, _ := newTestExporter(t)
+	wf := &withdrawFailAdvertiser{fakeAdvertiser: adv}
+	e.advertiser = wf
+	if _, err := e.EnableVRF(testBinding()); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+	e.OnRoute(testTable, netip.MustParsePrefix("10.0.0.0/24"), true)
+	wf.setFail(true)
+	e.DisableVRF("vrf1")
+	// The route names no plugin's SID, so it holds back no SID removal.
+	if err := e.ReconcileClaimedVRFsFor("", nil); err != nil {
+		t.Errorf("a built-in VRF's pending withdraw failed the claimed VRFs' reconcile: %v", err)
+	}
+	wf.setFail(false)
+	arms.fire(t)
+	if got := keysOf(adv.withdrawnKeys()); !slices.Equal(got, []string{"10.0.0.0/24"}) {
+		t.Errorf("withdrawn %v, want the retry to withdraw the disabled VRF's route", got)
+	}
+}
+
+// A route another VRF with the same RD still advertises is the same BGP
+// route, so a failed withdraw of the disabled VRF is not retried over it.
+func TestDisabledBuiltinVRFLeavesARouteAnotherVRFAdvertises(t *testing.T) {
+	arms := captureClaimedRetryTimer(t)
+	e, adv, _ := newTestExporter(t)
+	wf := &withdrawFailAdvertiser{fakeAdvertiser: adv}
+	e.advertiser = wf
+	if _, err := e.EnableVRF(testBinding()); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+	e.resolver = fakeResolver{ifindex: 11, table: testTable + 1}
+	other := testBinding()
+	other.VRFName = "vrf2"
+	if _, err := e.EnableVRF(other); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+	p := netip.MustParsePrefix("10.0.0.0/24")
+	e.OnRoute(testTable, p, true)
+	e.OnRoute(testTable+1, p, true)
+	wf.setFail(true)
+	e.DisableVRF("vrf1")
+	if got := arms.take(); len(got) != 0 {
+		t.Errorf("a retry was armed for a route vrf2 advertises: %v", got)
 	}
 }
 
