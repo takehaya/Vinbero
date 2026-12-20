@@ -1169,12 +1169,17 @@ func TestSourcesReplayRouteHandedAfterTheSwap(t *testing.T) {
 		contexts []string
 		digest   [32]byte
 		live     bool // a newer live event was seen before the swap
+		shown    bool // a failed replay before showed the path unchanged
 		want     []string
 	}{
 		{name: "unchanged", contexts: []string{"x", "y"}},
 		{name: "out of y", contexts: []string{"x"}, want: []string{"one-y"}},
 		{name: "out of y, newer live event", contexts: []string{"x"}, live: true, want: []string{"one-y"}},
+		{name: "out of y, shown unchanged before", contexts: []string{"x"}, shown: true, want: []string{"one-y"}},
 		{name: "another value", contexts: []string{"x", "y"}, digest: [32]byte{1}, want: []string{"one-x", "one-y"}},
+		// A change of route targets changes the value too, which may be in
+		// what the group of x was built from.
+		{name: "out of y with another value", contexts: []string{"x"}, digest: [32]byte{1}, want: []string{"one-x", "one-y"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, old := trackedOps(t)
@@ -1183,6 +1188,9 @@ func TestSourcesReplayRouteHandedAfterTheSwap(t *testing.T) {
 			old.name("one-x", &outputGroup{context: "x", sources: []uint64{h}}, true)
 			old.name("one-y", &outputGroup{context: "y", sources: []uint64{h}}, true)
 			old.beginReplay(3)
+			if tc.shown {
+				handPath(old, "one", 3, "x", "y")
+			}
 			if tc.live {
 				old.mu.Lock()
 				old.paths[h] = old.newPathLocked(h, key)
@@ -1255,6 +1263,18 @@ func TestSourcesHandoffDuringAReplayIsBounded(t *testing.T) {
 		old.handOver(next)
 		return next, old.condemned
 	}
+	_, h1 := pathKeyOf("one")
+	_, h2 := pathKeyOf("two")
+	twoSources := func(old *sourceTracker) { // names both, with a replay open
+		old.published(nil)
+		handPath(old, "one", 4, "x")
+		handPath(old, "two", 5, "x")
+		old.name("g", &outputGroup{context: "x", sources: []uint64{h1, h2}, gen: old.gen}, true)
+		if len(old.condemned) != 0 {
+			t.Fatalf("condemned before the replay: %v", old.condemned)
+		}
+		old.beginReplay(6)
+	}
 	for name, during := range map[string]func(old *sourceTracker){
 		"removed": func(old *sourceTracker) {
 			old.name("g", &outputGroup{context: "x", sources: slices.Collect(maps.Keys(old.named))}, false)
@@ -1263,22 +1283,22 @@ func TestSourcesHandoffDuringAReplayIsBounded(t *testing.T) {
 			old.condemned = append(old.condemned, condemnation{key: "g", gen: old.gen + 1, due: true})
 		},
 		"condemned for another source": func(old *sourceTracker) {
-			_, h := pathKeyOf("one")
-			_, h2 := pathKeyOf("two")
-			old.published(nil)
-			handPath(old, "one", 4, "x")
-			handPath(old, "two", 5, "x")
-			old.name("g", &outputGroup{context: "x", sources: []uint64{h, h2}}, true)
-			old.beginReplay(6)
+			twoSources(old)
 			handPath(old, "two", 7)
+		},
+		"condemned for another source that came back": func(old *sourceTracker) {
+			twoSources(old)
+			handPath(old, "two", 7, "y")
+			old.beginReplay(8)
+			handPath(old, "two", 9, "x")
 		},
 		"condemned": func(old *sourceTracker) {
 			handPath(old, "one", 4, "y")
 			old.beginReplay(5)
 		},
 	} {
-		if next, _ := handOver(t, during); len(next.paths) != 0 {
-			t.Fatalf("%d paths handed over for a group that was %s", len(next.paths), name)
+		if next, _ := handOver(t, during); next.paths[h1] != nil {
+			t.Fatalf("a path was handed over for a group that was %s", name)
 		}
 	}
 	next, condemned := handOver(t, func(old *sourceTracker) {

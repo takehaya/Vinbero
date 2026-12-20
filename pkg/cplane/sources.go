@@ -161,6 +161,9 @@ type priorPath struct {
 	handedDigest [32]byte
 	left         map[string]uint64
 	outGen       uint64
+	// since is the generation the record was set aside at: a context left
+	// later was left during the replay.
+	since uint64
 	// changed is set once the path was handed as something else.
 	changed bool
 	// restored is set when a handoff put the path back.
@@ -412,6 +415,8 @@ func (t *sourceTracker) settleReplayLocked() {
 		for key, ctx := range named {
 			path := t.paths[h]
 			switch {
+			case prior != nil && prior.left[ctx] > prior.since:
+				lacking[key] = true
 			case path != nil && path.handed != nil:
 				lacking[key] = lacking[key] || !t.presentInContextLocked([]uint64{h}, ctx)
 			case prior == nil || prior.changed || !slices.Contains(prior.handed, ctx),
@@ -431,9 +436,7 @@ func (t *sourceTracker) settleReplayLocked() {
 	}
 	for _, c := range t.condemned {
 		// On its way out already: its sources need not be put back.
-		if len(absent[c.key]) > 0 {
-			lacking[c.key] = true
-		}
+		delete(absent, c.key)
 	}
 	for key, sources := range absent {
 		if !lacking[key] && !t.restoreLocked(sources) {
@@ -873,11 +876,12 @@ func (t *sourceTracker) showLocked(h uint64, path *sourcePath, prior *priorPath,
 		}
 	}
 	prior.changed = prior.changed || len(left) > 0 || digest != prior.handedDigest
-	if prior.restored {
-		// Handed over after the registry switched. The handoff would not
-		// have put back a changed path, so the teardown removes its groups.
+	if t.closed {
+		// Handed over after the registry switched, so the handoff did not
+		// judge it. It would not have put back a changed path at all.
+		changed := prior.restored && digest != prior.handedDigest
 		for name, ctx := range t.named[h] {
-			if digest != prior.handedDigest || slices.Contains(left, ctx) {
+			if changed || slices.Contains(left, ctx) {
 				t.gen++
 				t.condemned = append(t.condemned, condemnation{key: name, gen: t.gen, at: time.Now(), due: true})
 			}
@@ -943,7 +947,7 @@ func (t *sourceTracker) setAsideLocked() {
 		if path := t.paths[h]; path != nil && path.handed != nil {
 			t.beforeReplay[h] = &priorPath{
 				key: path.key, handed: path.handed, handedKey: path.handedKey, handedDigest: path.handedDigest,
-				left: maps.Clone(path.left), outGen: path.outGen,
+				left: maps.Clone(path.left), outGen: path.outGen, since: t.gen,
 			}
 		}
 	}
