@@ -451,6 +451,7 @@ func TestDemuxUnicastClaimAfterBothDelivered(t *testing.T) {
 func TestDemuxUnicastInstallAfterClaimIsRetried(t *testing.T) {
 	kf := newRefusingFib()
 	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	requests := countRetryRequests(a)
 	src := unicastDemuxFor(t, a)
 	src.handler(unicastFrom(fromA, sharedPrefix, hopA))
 	claimed := unicastFrom(fromB, sharedPrefix, hopB)
@@ -460,6 +461,9 @@ func TestDemuxUnicastInstallAfterClaimIsRetried(t *testing.T) {
 	src.handler(unicastWithdrawFrom(fromB, sharedPrefix))
 	if kf.has(sharedPrefix) {
 		t.Fatal("setup: the refused install left a route")
+	}
+	if n := requests.Load(); n != 1 {
+		t.Errorf("unicast retry requests = %d, want 1", n)
 	}
 	clear(kf.refuse)
 	if err := a.ReconcileUnicast(); err != nil {

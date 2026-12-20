@@ -107,22 +107,6 @@ func TestHandleRouteDropsBGPProtocol(t *testing.T) {
 	}
 }
 
-// A sink that does not redistribute can ask for any protocol, BGP's included.
-func TestRegisterProtocolsTakesBGP(t *testing.T) {
-	sink := &fakeSink{}
-	w := NewRouteWatcher(sink, zap.NewNop())
-	w.RegisterProtocols(unix.RT_TABLE_MAIN, unix.RTPROT_BGP)
-	for _, proto := range []int{unix.RTPROT_BGP, unix.RTPROT_STATIC} {
-		w.handleRouteUpdate(netlink.RouteUpdate{
-			Type:  unix.RTM_DELROUTE,
-			Route: newRoute(unix.RT_TABLE_MAIN, proto, mustIPNet(t, "2001:db8:9::/64")),
-		})
-	}
-	if len(sink.calls) != 1 || sink.calls[0].added {
-		t.Errorf("calls = %+v, want the removal of the BGP route only", sink.calls)
-	}
-}
-
 func TestHandleRouteIgnoresNilDst(t *testing.T) {
 	sink := &fakeSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())

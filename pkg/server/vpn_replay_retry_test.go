@@ -521,7 +521,7 @@ func TestVPNReplayerFailureDuringCooldownWaits(t *testing.T) {
 }
 
 // failingUnicast is an applier whose kernel routes never go in, and whose
-// tracked writes fail once.
+// tracked writes fail as scripted.
 type failingUnicast struct {
 	tracked                      *scriptedTracked
 	unicastCalls                 atomic.Int32
@@ -538,14 +538,16 @@ func (f *failingUnicast) ReconcileUnicast() error {
 
 // A unicast next hop that stays unreachable uses up its own retries only: with
 // the unicast routes in their cool-down, a failed write of another family is
-// retried at once.
+// retried at once, and again when that fails.
 func TestUnicastRetriesHaveTheirOwnBudget(t *testing.T) {
 	a := &failingUnicast{tracked: newScriptedTracked()}
 	s := &Server{logger: zap.NewNop(), tracked: a, vpnReplay: (&fakeVPNReplay{}).replay}
 	s.buildReplayers()
 	s.wireRetries()
 	defer func() { _ = s.Shutdown(t.Context()) }()
-	s.unicastReplayer.retryMin, s.unicastReplayer.retryMax = time.Millisecond, 2*time.Millisecond
+	for _, r := range []*vpnReplayer{s.replayer, s.unicastReplayer} {
+		r.retryMin, r.retryMax = time.Millisecond, 2*time.Millisecond
+	}
 
 	a.unicastFailed()
 	waitReplayerIdle(t, s.unicastReplayer)
@@ -555,7 +557,9 @@ func TestUnicastRetriesHaveTheirOwnBudget(t *testing.T) {
 	if n := a.tracked.calls.Load(); n != 0 {
 		t.Errorf("tracked passes for a unicast failure = %d, want none", n)
 	}
+	a.tracked.errs <- &apply.TrackedWriteError{VPN: 1}
 	a.trackedFailed()
+	waitTracked(t, a.tracked)
 	waitTracked(t, a.tracked)
 	waitReplayerIdle(t, s.replayer)
 	if n := a.unicastCalls.Load(); n != vpnReplayMaxRetries+1 {

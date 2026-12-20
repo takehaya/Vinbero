@@ -434,12 +434,13 @@ func TestUnicastFailedFirstInstallIsRetried(t *testing.T) {
 			if n := requests.Load(); n != 2 {
 				t.Errorf("unicast retry requests = %d, want one for each prefix", n)
 			}
+			logs.TakeAll()
 			var tw *TrackedWriteError
 			if err := a.ReconcileUnicast(); !errors.As(err, &tw) || tw.Unicast != 2 {
 				t.Fatalf("ReconcileUnicast with the installs still failing = %v, want 2 unicast routes pending", err)
 			}
-			if n := logs.FilterMessage("write pending unicast routes").Len(); n != 1 {
-				t.Errorf("error lines of the pass = %d, want 1", n)
+			if n := logs.TakeAll(); len(n) != 1 || n[0].Message != "write pending unicast routes" {
+				t.Errorf("error lines of the pass = %v, want the one for both prefixes", n)
 			}
 			if err := a.ReconcileUnicast(); err != nil {
 				t.Fatalf("ReconcileUnicast = %v", err)

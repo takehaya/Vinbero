@@ -934,8 +934,7 @@ func startBGPRuntime(
 	}
 
 	// Writes a unicast route again when the kernel dropped it. Started before
-	// the first route arrives, and only where one can: the watch follows every
-	// BGP route of the main table, other daemons' included. Stopped before
+	// the first route arrives, and only where one can. Stopped before
 	// CleanupFIB above.
 	if receivesUnicast(peers) {
 		stopWatch, err := bc.applier.WatchKernelRoutes(ctx)

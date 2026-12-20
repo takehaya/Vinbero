@@ -100,7 +100,7 @@ binding の変更による評価し直しは、RPC とは別の goroutine で非
 
 #### 書き込みに失敗したときの再試行
 
-受け取り直し、locator の登録、受信経路の処理で data plane への書き込みや撤去に失敗した場合は、同じ goroutine が再試行します。再試行の中身は、失敗に必要なものだけです。
+受け取り直し、locator の登録、受信経路の処理で data plane への書き込みや撤去に失敗した場合は、同じ goroutine が再試行します (unicast の kernel の経路は、別の goroutine が再試行します)。再試行の中身は、失敗に必要なものだけです。
 
 - applier が追跡している状態 (L3VPN の ECMP group、MUP のセッション、EVPN の bd_peer の書き換えと aliasing の segment) の書き込みや撤去の失敗は、追跡している状態を書き直す処理だけをもう一度行います。loc-rib は読み直しません。受信経路の処理で起きた失敗も、ここに入ります。
 - IPv6 unicast の prefix は、kernel への書き込みか撤去に失敗すると書き直し待ちになり、unicast の kernel の経路だけを書き直す処理で書き直します。kernel にまだ経路が無い prefix の最初の書き込みも、claim していた plugin が経路を手放した後の書き込みも同じです。書き直す時点で、どこかの peer が経路を広告していればその経路を書き込み、どの peer も広告していなければ撤去します。書き直し待ちは、書き込みか撤去が成功するまで続きます。
@@ -128,9 +128,11 @@ BGP の next hop は、そのまま kernel の経路の gateway にします。k
 interface が down になると、kernel はその interface を通る経路を消します。BGP の session が別の interface で続いていれば peer は経路を送り直さないので、vinberod が main table の変化を見て書き直します。`ipv6_unicast` を設定した neighbor が 1 つも無ければ、監視しません。
 
 - kernel から経路が消えると、すぐに書き直します。ほかの peer の経路に届く next hop があれば、その経路に切り替わります。どれも書き込めなければ、書き直し待ちになります。ほかのプログラムが消した場合も同じです。
-- 直結の network (address、RA、operator が足した経路) が main table に加わると、その中に next hop がある prefix をすべて書き直します。5 分の待ちの間でも、すぐに書き込みます。別の経路に切り替わっていた prefix は、優先する経路に戻ります。
+- gateway を持たない経路 (address を付けたときの connected の経路など、protocol は問いません) が main table に加わると、その中に next hop がある prefix のうち、優先する経路が kernel に無いものを書き込みます。5 分の待ちの間でも、すぐに書き込みます。別の経路に切り替わっていた prefix は、優先する経路に戻ります。
+- 変化の監視が途切れて (受信 buffer の溢れなど) 再開したときは、すべての prefix を kernel の経路と比べ、無いものを書き込みます。
 - `net.ipv6.route.skip_notify_on_dev_down` が 1 だと、interface が down になって消えた経路を kernel が知らせません。この場合、別の peer の経路へは切り替わらず、network が直結に戻ったときに書き直します。
 - carrier だけが落ちた場合は、kernel は経路を消しません。
+- graceful restart で前回の起動が残した経路が、peer が経路を送り直す前に消えた場合は、送り直されるまで書き込みません。
 
 ### service SID の運び方 (transposition)
 
