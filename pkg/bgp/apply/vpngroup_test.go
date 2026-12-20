@@ -857,6 +857,32 @@ func TestVPNGroup_ReadvertisedUnwrittenPathHoldsNoPolicy(t *testing.T) {
 	}
 }
 
+// A path advertised again to a prefix never written, whose retirement waits,
+// is not in the data plane: withdrawn again while another path stays, it
+// leaves no record.
+func TestVPNGroup_ReadvertisedUnwrittenPathLeavesNoRecord(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	dk := vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	rkA := vpnRouteKey{family: bgp.FamilyVPNv4, prefix: prefix, path: vpnPathKey{rd: "65000:1", source: bgp.PathSource{Peer: netip.MustParseAddr("fd00::1")}}}
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.deleteErr = errors.New("headend map busy")
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	fh.deleteErr = nil
+	if !a.vpnGroups.isStuck(dk, rkA) {
+		t.Fatal("the failed retirement left no record to retry")
+	}
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	a.Apply(vpnEvent(prefix, "65000:2", "fd00:1:1:b::", "fd00::2", false))
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if a.vpnGroups.isStuck(dk, rkA) || len(a.vpnGroups.placed[rkA]) != 0 {
+		t.Errorf("A is recorded (stuck %v, placed %v), although no write ever held it",
+			a.vpnGroups.stuck[dk], a.vpnGroups.placed[rkA])
+	}
+}
+
 // An UPDATE of a path pushed out at the bound while the group could not be
 // written without it retries that write too, also when the bound refuses the
 // new version.
