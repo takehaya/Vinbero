@@ -29,7 +29,8 @@ func TestValidatePluginProgram_ForbiddenHelper_XdpAdjustMeta(t *testing.T) {
 }
 
 // helperArgSpec looks mapName up and calls fn with the value pointer (moved a
-// few bytes in) in argument register arg, and stack pointers in the others.
+// few bytes in) in argument register arg, the plugin's own map in R1 if arg is
+// another, and stack pointers in the rest, so that only arg may be refused.
 func helperArgSpec(mapName string, call asm.Instruction, arg asm.Register) *ebpf.ProgramSpec {
 	lead := asm.Instructions{
 		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
@@ -41,11 +42,15 @@ func helperArgSpec(mapName string, call asm.Instruction, arg asm.Register) *ebpf
 		asm.Mov.Reg(asm.R6, asm.R0),
 	}
 	for r := asm.R1; r <= asm.R5; r++ {
-		if r == arg {
+		switch r {
+		case arg:
 			lead = append(lead, asm.Mov.Reg(r, asm.R6), asm.Add.Imm(r, 4))
-			continue
+		case asm.R1:
+			// A map helper gets a map of the plugin's own.
+			lead = append(lead, asm.LoadMapPtr(r, 0).WithReference("plugin_counter_map"))
+		default:
+			lead = append(lead, asm.Mov.Reg(r, asm.RFP), asm.Add.Imm(r, -64))
 		}
-		lead = append(lead, asm.Mov.Reg(r, asm.RFP), asm.Add.Imm(r, -64))
 	}
 	lead = append(lead, call, asm.Mov.Imm(asm.R0, 0).WithSymbol("done"))
 	return roSpec("helper_arg", lead)
@@ -286,10 +291,11 @@ func TestHelperWrittenArgs_AreTheOutputs(t *testing.T) {
 		for r := asm.R1; r <= asm.R5; r++ {
 			want := slices.Contains(helperOutputs[fn], r)
 			err := checkROWrites(helperArgSpec("tailcall_ctx_map", fn.Call(), r), nil, roSet())
-			// A map helper without a map in R1 is refused as well, for that.
-			got := err != nil && strings.Contains(err.Error(), `"tailcall_ctx_map"`)
-			if got != want {
-				t.Errorf("%s with the context in %s: refused = %v, want %v (%v)", fn, r, got, want, err)
+			if want && (err == nil || !strings.Contains(err.Error(), `"tailcall_ctx_map"`)) {
+				t.Errorf("%s with the context in %s: want it refused, got %v", fn, r, err)
+			}
+			if !want && err != nil {
+				t.Errorf("%s with the context in %s, which it does not write: %v", fn, r, err)
 			}
 		}
 	}
@@ -715,6 +721,111 @@ func TestHelperCName(t *testing.T) {
 	} {
 		if got := helperCName(fn); got != want {
 			t.Errorf("%v: got %q, want %q", fn, got, want)
+		}
+	}
+}
+
+// tctxThen looks up the value of tailcall_ctx_map into R6, with R9 holding
+// the context, and goes on with rest; a miss goes to "done".
+func tctxThen(rest asm.Instructions) *ebpf.ProgramSpec {
+	return roSpec("then", joinedIns(asm.Instructions{
+		asm.Mov.Reg(asm.R9, asm.R1),
+		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -4),
+		asm.FnMapLookupElem.Call(),
+		asm.JEq.Imm(asm.R0, 0, "done"),
+		asm.Mov.Reg(asm.R6, asm.R0),
+	}, rest, asm.Instructions{asm.Mov.Imm(asm.R0, 0).WithSymbol("done")}))
+}
+
+// A pointer that is 0 on one path and a lookup's result on the other is that
+// map's where a NULL check lets a store through: no store goes through 0. 0
+// plus a pointer is no longer 0.
+func TestValidatePluginROWrites_ZeroOrLookupJoin(t *testing.T) {
+	prog := func(own string) *ebpf.ProgramSpec {
+		return tctxThen(asm.Instructions{
+			asm.LoadMem(asm.R3, asm.R6, 0, asm.Byte),
+			asm.Mov.Imm(asm.R7, 0),
+			asm.JEq.Imm(asm.R3, 0, "join"),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(own),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -4),
+			asm.FnMapLookupElem.Call(),
+			asm.Mov.Reg(asm.R7, asm.R0),
+			asm.JEq.Imm(asm.R7, 0, "done").WithSymbol("join"),
+			asm.StoreImm(asm.R7, 0, 1, asm.Word),
+		})
+	}
+	if err := ValidatePluginProgram(prog("plugin_counter_map"), roSet()); err != nil {
+		t.Errorf("0 or the plugin's own map: %v", err)
+	}
+	if err := ValidatePluginProgram(prog("sid_aux_map"), roSet()); !errors.Is(err, ErrPluginROWrite) ||
+		!strings.Contains(err.Error(), "sid_aux_map") {
+		t.Errorf("0 or sid_aux_map: want the store refused, got %v", err)
+	}
+	sum := tctxThen(asm.Instructions{
+		asm.LoadMem(asm.R3, asm.R6, 0, asm.Byte),
+		asm.Mov.Imm(asm.R7, 0),
+		asm.Add.Reg(asm.R7, asm.R6),
+		asm.JEq.Imm(asm.R3, 0, "join"),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("plugin_counter_map"),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -4),
+		asm.FnMapLookupElem.Call(),
+		asm.Mov.Reg(asm.R7, asm.R0),
+		asm.JEq.Imm(asm.R7, 0, "done").WithSymbol("join"),
+		asm.StoreImm(asm.R7, 0, 1, asm.Word),
+	})
+	if err := ValidatePluginProgram(sum, roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("0 plus a pointer into tailcall_ctx_map, or the plugin's own map: want the store refused, got %v", err)
+	}
+}
+
+// A peek on one of two Bloom filters, chosen by a branch or by the caller of a
+// shared function, queries a value of the tail-call context. With a queue as
+// one of the two, the peek may write it.
+func TestValidatePluginROWrites_PeekOnEitherBloomFilter(t *testing.T) {
+	branch := tctxThen(asm.Instructions{
+		asm.LoadMem(asm.R3, asm.R6, 0, asm.Byte),
+		asm.JEq.Imm(asm.R3, 0, "second"),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("seen_a"),
+		asm.Ja.Label("peek"),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("seen_b").WithSymbol("second"),
+		asm.Mov.Reg(asm.R2, asm.R6).WithSymbol("peek"),
+		asm.Add.Imm(asm.R2, 4),
+		asm.FnMapPeekElem.Call(),
+	})
+	shared := buildSpec("shared", ebpf.XDP, joinedIns(tctxThen(asm.Instructions{
+		asm.LoadMapPtr(asm.R1, 0).WithReference("seen_a"),
+		asm.Mov.Reg(asm.R2, asm.R6),
+		callToSymbol("has"),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("seen_b"),
+		asm.Mov.Reg(asm.R2, asm.R6),
+		callToSymbol("has"),
+	}).Instructions, asm.Instructions{
+		asm.Add.Imm(asm.R2, 4).WithSymbol("has"),
+		asm.FnMapPeekElem.Call(),
+		asm.Return(),
+	}))
+	for name, prog := range map[string]*ebpf.ProgramSpec{"branch": branch, "shared function": shared} {
+		for _, second := range []ebpf.MapType{ebpf.BloomFilter, ebpf.Queue} {
+			spec := &ebpf.CollectionSpec{
+				Maps: map[string]*ebpf.MapSpec{
+					"tailcall_ctx_map": {Name: "tailcall_ctx_map"},
+					"seen_a":           {Name: "seen_a", Type: ebpf.BloomFilter},
+					"seen_b":           {Name: "seen_b", Type: second},
+				},
+				Programs: map[string]*ebpf.ProgramSpec{prog.Name: prog},
+			}
+			_, err := ValidatePluginCollection(spec, prog.Name, roSet())
+			if second == ebpf.BloomFilter && err != nil {
+				t.Errorf("%s, two Bloom filters: %v", name, err)
+			}
+			if second == ebpf.Queue && !errors.Is(err, ErrPluginIntegrityMapWrite) {
+				t.Errorf("%s, a Bloom filter and a queue: want the peek into tailcall_ctx_map refused, got %v", name, err)
+			}
 		}
 	}
 }

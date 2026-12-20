@@ -42,7 +42,7 @@ func (a helperArgs) has(r asm.Register) bool {
 // create the entry), and the ring and perf buffers.
 //
 // bpf_map_peek_elem only reads its value argument when the map is a Bloom
-// filter (onlyQueries).
+// filter (queriesBloomFilter).
 //
 // A helper that is not listed counts as writing through all five
 // (writtenArgs), so a helper added to the kernel stays refused with a pointer
@@ -178,14 +178,11 @@ func writtenArgs(in asm.Instruction, coll *ebpf.CollectionSpec) helperArgs {
 	return argsAll
 }
 
-// onlyQueries reports whether the call in is a bpf_map_peek_elem on a Bloom
-// filter, which reads the value it is given and looks for it. mapName is the
-// map in R1.
-func onlyQueries(in asm.Instruction, coll *ebpf.CollectionSpec, mapName string) bool {
-	if coll == nil || !in.IsBuiltinCall() || asm.BuiltinFunc(in.Constant) != asm.FnMapPeekElem {
-		return false
-	}
-	return isBloomFilter(coll.Maps[mapName])
+// queriesBloomFilter reports whether the call in is a bpf_map_peek_elem on a
+// map that is a Bloom filter on every path (r1), which reads its value
+// argument instead of writing it.
+func queriesBloomFilter(in asm.Instruction, r1 roRegisterIdentity) bool {
+	return r1.bloom && in.IsBuiltinCall() && asm.BuiltinFunc(in.Constant) == asm.FnMapPeekElem
 }
 
 // isBloomFilter reports whether spec is a Bloom filter or a map of them, whose

@@ -151,6 +151,11 @@ const ExitProximityWindow = 64
 //  6. Stores into vinbero shared read-only maps are rejected (the
 //     RO-enforce). roMaps == nil disables the check; production callers
 //     pass SharedReadOnlyMapNamesSet().
+//
+// Without the collection it cannot tell a Bloom filter or how many arguments
+// a kfunc has, so it refuses a bpf_map_peek_elem whose value is in a read-only
+// map, and a kfunc call while any of R1-R5 points into one, an argument or
+// not. ValidatePluginCollection knows both.
 func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
 	if spec == nil {
 		return fmt.Errorf("plugin ProgramSpec is nil")
@@ -477,6 +482,12 @@ type roRegisterIdentity struct {
 	// could not resolve (unresolved). The join keeps in mapName the map
 	// whose write is the worst (roJoin).
 	others, unresolved bool
+	// null says that the register holds the number 0. No store and no
+	// helper writes through 0, so a join takes what the other path brings.
+	null bool
+	// bloom says that the register holds a Bloom filter, or a map of them,
+	// on every path, so a bpf_map_peek_elem on it only queries.
+	bloom bool
 }
 
 // roRank orders what a write through a register may hit: an integrity map, a
@@ -497,8 +508,11 @@ func roRank(id roRegisterIdentity, roMaps map[string]struct{}) int {
 // roJoin returns what a register holds where two paths meet with a and b: the
 // one whose write is worse, which also may be the other.
 func roJoin(a, b roRegisterIdentity, roMaps map[string]struct{}) roRegisterIdentity {
-	if a == b {
+	switch {
+	case a == b || b.null:
 		return a
+	case a.null:
+		return b
 	}
 	w := a
 	if roRank(b, roMaps) > roRank(a, roMaps) {
@@ -509,6 +523,7 @@ func roJoin(a, b roRegisterIdentity, roMaps map[string]struct{}) roRegisterIdent
 	// A seed stops at a jump target in a function (roClearSeededAtTarget).
 	// What another path brought must not stop with it.
 	w.seeded = a.seeded && b.seeded
+	w.bloom = a.bloom && b.bloom
 	return w
 }
 
@@ -538,8 +553,26 @@ func stepROCall(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) {
 	}
 }
 
-// stepRORegisters applies one instruction's register transfer rules.
-func stepRORegisters(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) {
+// stepRONull applies an ALU instruction to the register that holds 0, and
+// reports whether nothing else is left to do.
+func stepRONull(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) bool {
+	if int(in.Dst) >= len(regs) {
+		return false
+	}
+	if in.OpCode.ALUOp() == asm.Mov && in.OpCode.Source() == asm.ImmSource && in.Constant == 0 {
+		regs[in.Dst] = roRegisterIdentity{null: true}
+		return true
+	}
+	if regs[in.Dst].null {
+		// 0 plus a pointer is that pointer, which the scan does not know.
+		regs[in.Dst] = roRegisterIdentity{}
+	}
+	return false
+}
+
+// stepRORegisters applies one instruction's register transfer rules. coll
+// tells a Bloom filter by its declaration.
+func stepRORegisters(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity, coll *ebpf.CollectionSpec) {
 	cls := in.OpCode.Class()
 	if cls == asm.StClass || cls == asm.StXClass {
 		stepROStore(in, regs)
@@ -550,8 +583,11 @@ func stepRORegisters(in asm.Instruction, regs *[roRegisterCount]roRegisterIdenti
 		return
 	}
 	op := in.OpCode
-	if (cls == asm.ALU64Class || cls == asm.ALUClass) &&
-		op.ALUOp() == asm.Mov && op.Source() == asm.RegSource {
+	alu := cls == asm.ALU64Class || cls == asm.ALUClass
+	if alu && stepRONull(in, regs) {
+		return
+	}
+	if alu && op.ALUOp() == asm.Mov && op.Source() == asm.RegSource {
 		src, dst := int(in.Src), int(in.Dst)
 		if dst >= 0 && dst < len(regs) && src >= 0 && src < len(regs) {
 			regs[dst] = regs[src]
@@ -567,6 +603,7 @@ func stepRORegisters(in asm.Instruction, regs *[roRegisterCount]roRegisterIdenti
 	}
 	if in.IsLoadFromMap() {
 		regs[dst] = roRegisterIdentity{mapName: in.Reference()}
+		regs[dst].bloom = coll != nil && isBloomFilter(coll.Maps[in.Reference()])
 	} else if (cls != asm.ALUClass && cls != asm.ALU64Class) ||
 		(in.OpCode.ALUOp() != asm.Add && in.OpCode.ALUOp() != asm.Sub) {
 		regs[dst] = roRegisterIdentity{}
@@ -698,6 +735,9 @@ func (f *roJumps) leave(
 type subprogRegisterEntry struct {
 	writableMap string
 	readOnlyMap string
+	// bloom says that every call passes a Bloom filter, as read before the
+	// call and not through the caller's own arguments.
+	bloom bool
 }
 
 func (e subprogRegisterEntry) identity() roRegisterIdentity {
@@ -705,7 +745,7 @@ func (e subprogRegisterEntry) identity() roRegisterIdentity {
 	if e.readOnlyMap != "" {
 		name = e.readOnlyMap
 	}
-	return roRegisterIdentity{mapName: name, seeded: name != ""}
+	return roRegisterIdentity{mapName: name, seeded: name != "" || e.bloom, bloom: e.bloom && e.readOnlyMap == ""}
 }
 
 func collectSubprogCallSites(
@@ -713,6 +753,7 @@ func collectSubprogCallSites(
 	subprogs map[string]struct{},
 	targets map[asm.RawInstructionOffset]struct{},
 	facts map[string][roRegisterCount]subprogRegisterEntry,
+	coll *ebpf.CollectionSpec,
 ) map[string][][roRegisterCount]roRegisterIdentity {
 	var regs [roRegisterCount]roRegisterIdentity
 	callSites := make(map[string][][roRegisterCount]roRegisterIdentity)
@@ -736,7 +777,7 @@ func collectSubprogCallSites(
 		if in.IsFunctionCall() {
 			callSites[in.Reference()] = append(callSites[in.Reference()], regs)
 		}
-		stepRORegisters(in, &regs)
+		stepRORegisters(in, &regs, coll)
 	}
 	return callSites
 }
@@ -756,6 +797,15 @@ func mergeCallSiteFacts(
 					break
 				}
 			}
+		}
+		// Only what no fact of another function gave, so that it does not
+		// change from one round to the next.
+		bloom := !slices.ContainsFunc(sites, func(site [roRegisterCount]roRegisterIdentity) bool {
+			return !site[r].bloom || site[r].seeded
+		})
+		if bloom != entry[r].bloom {
+			entry[r].bloom = bloom
+			added = true
 		}
 		if entry[r].writableMap == "" {
 			agreed := sites[0][r].mapName
@@ -781,13 +831,14 @@ func subprogMapEntries(
 	ins asm.Instructions,
 	subprogs map[string]struct{},
 	roMaps map[string]struct{},
+	coll *ebpf.CollectionSpec,
 ) map[string][roRegisterCount]roRegisterIdentity {
 	const maxCallFrames = 8
 	targets := jumpTargetOffsets(ins)
 	facts := make(map[string][roRegisterCount]subprogRegisterEntry)
 
 	for range maxCallFrames {
-		callSites := collectSubprogCallSites(ins, subprogs, targets, facts)
+		callSites := collectSubprogCallSites(ins, subprogs, targets, facts, coll)
 		added := false
 		for name, sites := range callSites {
 			updated, changed := mergeCallSiteFacts(facts[name], sites, roMaps)
@@ -990,7 +1041,7 @@ func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map
 	ins := spec.Instructions
 	subprogs := knownSubprogNames(ins)
 	targets := jumpTargetOffsets(ins)
-	entries := subprogMapEntries(ins, subprogs, roMaps)
+	entries := subprogMapEntries(ins, subprogs, roMaps, coll)
 	jumps := roJumps{
 		symbols: symbolOffsets(ins),
 		regs:    make(map[asm.RawInstructionOffset]*[roRegisterCount]roRegisterIdentity),
@@ -1021,7 +1072,7 @@ func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map
 				violations = append(violations, checkROInstruction(in, i, &regs, mainBody, coll, roMaps)...)
 			}
 			jumps.leave(iter.Ins, iter.Offset, &regs)
-			stepRORegisters(in, &regs)
+			stepRORegisters(in, &regs, coll)
 		}
 	}
 	if len(violations) == 0 {
@@ -1044,7 +1095,7 @@ func checkROInstruction(
 	if v, bad := checkStoreInstruction(in, idx, regs, mainBody, roMaps); bad {
 		out = append(out, v)
 	}
-	if regs[asm.R1].others || !onlyQueries(in, coll, regs[asm.R1].mapName) {
+	if !queriesBloomFilter(in, regs[asm.R1]) {
 		out = append(out, checkCallWrites(in, writtenArgs(in, coll), idx, regs, mainBody, roMaps)...)
 	}
 	return out
