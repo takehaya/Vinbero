@@ -215,14 +215,29 @@ func TestDecodeTranspositionWithoutLabelFieldIsInvalid(t *testing.T) {
 // same SID as the route view, so a transposed EVPN SID needs the EVPN label
 // there too, not only in the EVPN decoder.
 func TestPathToRouteEvent_TransposedEVPNKeepsBehavior(t *testing.T) {
-	p := rt2TransposedPath(t, 0xe00100, 16, 48)
+	// A 24-bit transposition, which a 20-bit label reading would refuse,
+	// must still give the route its behavior and custom Sub-Sub-TLVs.
+	custom := &gobgppkt.PrefixSIDUnknownTLV{
+		TLV:   gobgppkt.TLV{Type: gobgppkt.TLVType(bgp.MinCustomPrefixSIDSubSubTLVType), Length: 2},
+		Value: []byte{0xab, 0xcd},
+	}
+	info := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1:1::"), gobgppkt.END_DT2U,
+		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 16, 24, 48), custom)
+	p := rt2TransposedPath(t, 0xe00123, 24, 48)
+	p.Attrs = []gobgppkt.PathAttributeInterface{
+		gobgppkt.NewPathAttributePrefixSID(gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, info)),
+	}
 	p.PeerAddress = netip.MustParseAddr("2001:db8::2")
 	ev, ok := pathToRouteEvent(p)
 	if !ok || ev.EVPN == nil {
 		t.Fatalf("pathToRouteEvent = %+v, %v", ev, ok)
 	}
-	if ev.EVPN.SRv6SID != "fd00:1:1:e001::" || ev.EndpointBehavior != uint16(gobgppkt.END_DT2U) {
-		t.Errorf("SID/behavior = %q/%#x, want fd00:1:1:e001::/%#x", ev.EVPN.SRv6SID, ev.EndpointBehavior, uint16(gobgppkt.END_DT2U))
+	const want = "fd00:1:1:e001:2300::"
+	if ev.EVPN.SRv6SID != want || ev.EndpointBehavior != uint16(gobgppkt.END_DT2U) {
+		t.Errorf("SID/behavior = %q/%#x, want %s/%#x", ev.EVPN.SRv6SID, ev.EndpointBehavior, want, uint16(gobgppkt.END_DT2U))
+	}
+	if len(ev.PrefixSIDSubSubTLVs) != 1 || ev.PrefixSIDSubSubTLVs[0].Type != bgp.MinCustomPrefixSIDSubSubTLVType {
+		t.Errorf("PrefixSIDSubSubTLVs = %+v, want the custom Sub-Sub-TLV", ev.PrefixSIDSubSubTLVs)
 	}
 }
 

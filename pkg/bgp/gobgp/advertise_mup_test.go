@@ -40,7 +40,7 @@ func TestEncodeDecodeMUP_RoundTrip(t *testing.T) {
 		if !sidEqual(t, got.SRv6SID, in.SRv6SID) {
 			t.Errorf("sid = %q, want %q", got.SRv6SID, in.SRv6SID)
 		}
-		if _, gotSt, ok := srv6ServiceSIDBytes(p.Attrs, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); !ok || gotSt != st {
+		if _, gotSt, ok := srv6ServiceSIDBytes(p.Attrs, serviceLabel{}, gobgppkt.TLVTypeSRv6L3Service); !ok || gotSt != st {
 			t.Errorf("SID Structure = %+v (ok=%v), want %+v", gotSt, ok, st)
 		}
 	})

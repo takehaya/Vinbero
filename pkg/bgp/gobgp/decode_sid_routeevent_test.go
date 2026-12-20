@@ -67,3 +67,19 @@ func TestRouteEventIgnoresServiceTLVsAfterTheFirst(t *testing.T) {
 		t.Errorf("EndpointBehavior = %#x, want 0", ev.EndpointBehavior)
 	}
 }
+
+// An empty first Service TLV is well formed on the wire; the route then has
+// no service SID, even when a later Service TLV carries one.
+func TestRouteEventEmptyFirstServiceTLVHidesTheSecond(t *testing.T) {
+	empty := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service)
+	usable := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service,
+		gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00::1"), gobgppkt.END_DT4))
+
+	ev, ok := pathToRouteEvent(vpnPathWithPrefixSID(t, empty, usable))
+	if !ok || ev.VPN == nil {
+		t.Fatal("path not delivered as a VPN route")
+	}
+	if ev.VPN.SRv6SID != "" || ev.EndpointBehavior != 0 {
+		t.Errorf("SRv6SID/EndpointBehavior = %q/%#x, want none", ev.VPN.SRv6SID, ev.EndpointBehavior)
+	}
+}
