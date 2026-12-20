@@ -271,7 +271,7 @@ SDK は次の well-known typedef/struct を提供しており、encoder はこ�
 | `vinbero_ipv6_t` | `"fc00::1"` | `[16]u8` (network order) |
 | `struct vinbero_ipv4_prefix_t` | `"10.0.0.0/24"` | `{prefix_len u8, _pad[3], addr [4]u8}` |
 | `struct vinbero_ipv6_prefix_t` | `"fc00::/48"` | `{prefix_len u8, _pad[7], addr [16]u8}` |
-| プレーン整数 | `42` または `"42"` / `"0x2a"` (field の範囲を超える値は拒否。`__u64` の負の値だけは 2 の補数のまま入る) | native endian |
+| プレーン整数 | `42` または `"42"` / `"0x2a"` (JSON の数は `1.5e3` や `2.0` のように小数や指数で書いてもよいが、整数をちょうど表すものに限る。field の範囲を超える値は拒否。`__u64` の負の値だけは 2 の補数のまま入る) | native endian |
 | `__u8[N]` 配列 | `"aabbccdd..."` (hex 短縮) or `[0xaa, 0xbb, ...]` | そのままバイト列 |
 
 SDK の prefix 型には `{"prefix_len": 24, "addr": "10.0.0.0"}` の形も使えます。両方の field が必須で、`prefix_len` は IPv4 で 32、IPv6 で 128 までです。

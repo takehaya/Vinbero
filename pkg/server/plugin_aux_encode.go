@@ -235,17 +235,15 @@ func checkIntRange(u int64, bits uint, signed bool) error {
 	return nil
 }
 
-// int64FieldBits converts val for a 64-bit field. A JSON number that
-// json.Number.Int64 cannot parse is handled by wideJSONNumberBits, and an
-// unsigned field takes a numeric string up to 2^64-1; every other value goes
-// through toInt64, and its bits are written as they are (a negative value in
-// an unsigned field keeps its two's complement form).
+// int64FieldBits converts val for a 64-bit field. A JSON number is converted
+// by jsonNumberBits, and an unsigned field takes a numeric string up to
+// 2^64-1; every other value goes through toInt64, and its bits are written as
+// they are (a negative value in an unsigned field keeps its two's complement
+// form).
 func int64FieldBits(val any, signed bool) (uint64, error) {
 	switch v := val.(type) {
 	case json.Number:
-		if _, err := v.Int64(); err != nil {
-			return wideJSONNumberBits(v, signed)
-		}
+		return jsonNumberBits(v, signed)
 	case string:
 		if u, err := parseUintString(v); err == nil && !signed {
 			return u, nil
@@ -255,39 +253,71 @@ func int64FieldBits(val any, signed bool) (uint64, error) {
 	return uint64(u), err
 }
 
-// wideJSONNumberBits converts a JSON number that json.Number.Int64 cannot
-// parse (outside the int64 range, or written with a fraction or an
-// exponent) for a 64-bit field. An unsigned field takes plain decimal digits
-// up to 2^64-1 exactly. Whole numbers that fit an int64 keep the float64
-// conversion toInt64 applies, and fractional or unparsable numbers keep
-// toInt64's errors. A plain integer outside the field's range is rejected
-// as not fitting. A fraction or exponent form whose float64 value is -2^63 or
-// lies in [2^63, 2^64] is rejected without claiming it does not fit: float64
-// cannot tell those values apart exactly, so the caller is asked for plain
-// digits.
-func wideJSONNumberBits(n json.Number, signed bool) (uint64, error) {
-	if !signed {
-		if u, err := strconv.ParseUint(string(n), 10, 64); err == nil {
-			return u, nil
-		}
-	}
-	// Int64 refused these digits, so they lie outside the int64 range;
-	// float64 would round a value just below -2^63 to it.
-	if isPlainInteger(n) {
+// jsonNumberBits converts a JSON number for a 64-bit field: an int64 in two's
+// complement, or, for an unsigned field, up to 2^64-1.
+func jsonNumberBits(n json.Number, signed bool) (uint64, error) {
+	digits, err := jsonIntegerDigits(n)
+	if errors.Is(err, errIntegerTooLong) {
 		return 0, wideNotFit(n, signed)
 	}
-	f, err := n.Float64()
-	if err != nil || math.IsInf(f, 0) || f != math.Trunc(f) {
-		u, _, err := toInt64(n)
-		return uint64(u), err
+	if err != nil {
+		return 0, err
 	}
-	if f > math.MinInt64 && f < -math.MinInt64 {
-		return uint64(int64(f)), nil
+	if i, err := strconv.ParseInt(digits, 10, 64); err == nil {
+		return uint64(i), nil
 	}
-	if f == math.MinInt64 || f > 0 && f <= 1<<64 {
-		return 0, fmt.Errorf("value %s is too large to convert exactly from a fraction or exponent; write it as plain decimal digits", n)
+	if u, err := strconv.ParseUint(digits, 10, 64); err == nil && !signed {
+		return u, nil
 	}
 	return 0, wideNotFit(n, signed)
+}
+
+var errIntegerTooLong = errors.New("more than 20 digits")
+
+// jsonIntegerDigits writes the JSON number n as the decimal digits of the
+// integer it stands for, with a leading minus sign when it is negative:
+// "1.5e3" becomes "1500". It is exact, where float64 would round "2.0" past
+// 2^53 and drop a fraction below its precision. A fraction that is left over
+// is refused, and an integer of more than 20 digits, beyond any 64-bit
+// field, is reported as errIntegerTooLong.
+func jsonIntegerDigits(n json.Number) (string, error) {
+	text, negative := strings.CutPrefix(string(n), "-")
+	mantissa, exponent, hasExponent := strings.Cut(strings.ToLower(text), "e")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := whole + fraction
+	if digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return "", fmt.Errorf("invalid number %q", n)
+	}
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return "0", nil
+	}
+	shift := -len(fraction)
+	if hasExponent {
+		e, err := strconv.Atoi(exponent)
+		switch {
+		case errors.Is(err, strconv.ErrRange) && strings.HasPrefix(exponent, "-"):
+			return "", fmt.Errorf("expected integer, got fractional %v", n)
+		case errors.Is(err, strconv.ErrRange) || err == nil && e > 20:
+			return "", errIntegerTooLong
+		case err != nil:
+			return "", fmt.Errorf("invalid number %q", n)
+		}
+		shift += max(e, -len(text))
+	}
+	significant := strings.TrimRight(digits, "0")
+	shift += len(digits) - len(significant)
+	if shift < 0 {
+		return "", fmt.Errorf("expected integer, got fractional %v", n)
+	}
+	if len(significant)+shift > 20 {
+		return "", errIntegerTooLong
+	}
+	digits = significant + strings.Repeat("0", shift)
+	if negative {
+		digits = "-" + digits
+	}
+	return digits, nil
 }
 
 func wideNotFit(n json.Number, signed bool) error {
@@ -295,13 +325,6 @@ func wideNotFit(n json.Number, signed bool) error {
 		return fmt.Errorf("value %s does not fit in int64", n)
 	}
 	return fmt.Errorf("value %s does not fit in uint64", n)
-}
-
-// isPlainInteger reports whether n is written as decimal digits with an
-// optional leading minus sign.
-func isPlainInteger(n json.Number) bool {
-	digits := strings.TrimPrefix(string(n), "-")
-	return digits != "" && strings.Trim(digits, "0123456789") == ""
 }
 
 func encodeArray(buf []byte, off uint32, a *btf.Array, val any) error {
@@ -569,19 +592,15 @@ func sizeOf(t btf.Type) (uint32, error) {
 func toInt64(val any) (int64, bool, error) {
 	switch v := val.(type) {
 	case json.Number:
-		if i, err := v.Int64(); err == nil {
-			return i, i < 0, nil
+		digits, err := jsonIntegerDigits(v)
+		if err != nil && !errors.Is(err, errIntegerTooLong) {
+			return 0, false, err
 		}
-		// Int64 failed: either the value is fractional or it overflows
-		// int64. Accept only values that fit an int64 and are whole.
-		f, err := v.Float64()
+		i, err := strconv.ParseInt(digits, 10, 64)
 		if err != nil {
-			return 0, false, fmt.Errorf("invalid number %q: %w", v, err)
+			return 0, false, fmt.Errorf("value %s does not fit in int64", v)
 		}
-		if f != float64(int64(f)) {
-			return 0, false, fmt.Errorf("expected integer, got fractional %v", v)
-		}
-		return int64(f), f < 0, nil
+		return i, i < 0, nil
 	case float64:
 		if v != float64(int64(v)) {
 			return 0, false, fmt.Errorf("expected integer, got fractional %v", v)
