@@ -75,6 +75,10 @@ type Netops interface {
 	LinkUp(ifname string) error
 	// LinkDown takes a host interface down; a missing one succeeds.
 	LinkDown(ifname string) error
+	// ForwardReservedGroups makes the bridge of a pod port forward its
+	// frames to reserved group addresses instead of handing them to the
+	// node's stack on the port.
+	ForwardReservedGroups(hostIf string) error
 	// ConfigurePodL2 puts the pod address on the pod interface on-link (the
 	// whole prefix, no /32, no gateway) and brings it up. IPv6 and ARP ride
 	// the bridge domain, so no neighbour entry is written.
@@ -92,7 +96,7 @@ type Netops interface {
 	DelStaticFDB(hostIf string, mac net.HardwareAddr) error
 	CheckPodL2(p PodL2Config) error
 	// CheckL2Host verifies the host veth is a member of the bridge domain's
-	// bridge.
+	// bridge and ForwardReservedGroups is in effect.
 	CheckL2Host(hostIf, bridge string) error
 }
 

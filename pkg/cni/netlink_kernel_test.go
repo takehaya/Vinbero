@@ -225,6 +225,12 @@ func TestKernelNetopsL2Lifecycle(t *testing.T) {
 	if err := k.LinkUp(host); err != nil {
 		t.Fatalf("LinkUp: %v", err)
 	}
+	if err := k.CheckL2Host(host, "br-l2"); err == nil {
+		t.Error("CheckL2Host passed before ForwardReservedGroups")
+	}
+	if err := k.ForwardReservedGroups(host); err != nil {
+		t.Fatalf("ForwardReservedGroups: %v", err)
+	}
 	if err := k.CheckL2Host(host, "br-l2"); err != nil {
 		t.Errorf("CheckL2Host: %v", err)
 	}

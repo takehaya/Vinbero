@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 )
 
@@ -121,6 +122,21 @@ func listenUDP(t *testing.T, family int, addr unix.Sockaddr) int {
 	return fd
 }
 
+func setBridgeSTP(t *testing.T, br netlink.Link, on uint32) {
+	t.Helper()
+	req := nl.NewNetlinkRequest(unix.RTM_NEWLINK, unix.NLM_F_ACK)
+	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
+	msg.Index = int32(br.Attrs().Index)
+	req.AddData(msg)
+	info := nl.NewRtAttr(unix.IFLA_LINKINFO, nil)
+	info.AddRtAttr(nl.IFLA_INFO_KIND, nl.NonZeroTerminated("bridge"))
+	info.AddRtAttr(nl.IFLA_INFO_DATA, nil).AddRtAttr(nl.IFLA_BR_STP_STATE, nl.Uint32Attr(on))
+	req.AddData(info)
+	if _, err := req.Execute(unix.NETLINK_ROUTE, 0); err != nil {
+		t.Fatalf("set STP to %d: %v", on, err)
+	}
+}
+
 // podFrame is one way a pod can address a frame to the node.
 type podFrame struct {
 	name     string
@@ -129,6 +145,28 @@ type podFrame struct {
 	// tagged puts a priority tag (VLAN 0) on the frame, which the kernel
 	// takes off again.
 	tagged bool
+}
+
+func (e *isolationEnv) frames() []podFrame {
+	lldp := net.HardwareAddr{0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e}
+	lacp := net.HardwareAddr{0x01, 0x80, 0xc2, 0x00, 0x00, 0x02}
+	stp := net.HardwareAddr{0x01, 0x80, 0xc2, 0x00, 0x00, 0x00}
+	bcast := net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	zero, pod := netip.IPv4Unspecified(), netip.MustParseAddr("10.200.1.5")
+	pod6 := netip.MustParseAddr("2001:db8:1::5")
+	all := netip.MustParseAddr("255.255.255.255")
+	return []podFrame{
+		{"zero source to broadcast", bcast, zero, all, false},
+		{"zero source to all hosts", net.HardwareAddr{0x01, 0x00, 0x5e, 0x00, 0x00, 0x01}, zero, netip.MustParseAddr("224.0.0.1"), false},
+		{"to the bridge's MAC", e.br.Attrs().HardwareAddr, pod, e.nodeIP, false},
+		{"IPv6 to the bridge's MAC", e.br.Attrs().HardwareAddr, pod6, e.node6, false},
+		{"node address over the LLDP group", lldp, pod, e.nodeIP, false},
+		{"node address over the LLDP group, priority tag", lldp, pod, e.nodeIP, true},
+		{"node address over the LACP group", lacp, pod, e.nodeIP, false},
+		{"zero source to broadcast over the LLDP group", lldp, zero, all, false},
+		{"IPv6 over the LLDP group", lldp, pod6, e.node6, false},
+		{"node address over the STP group", stp, pod, e.nodeIP, false},
+	}
 }
 
 // build returns the frame, a UDP packet to the service with payload.
@@ -200,6 +238,90 @@ func (e *isolationEnv) reaches(t *testing.T, f podFrame, wait time.Duration) boo
 		svc = e.svc6
 	}
 	return receives(t, svc, want, wait)
+}
+
+// No frame of an L2 pod reaches the node's IP stack once ADD has hardened
+// the bridge and the port, whatever addresses it has, and the bridge still
+// carries the pod's frames to the other pods.
+func TestL2PodDoesNotReachTheNode(t *testing.T) {
+	e := newIsolationEnv(t)
+	k := kernelNetops{}
+	for _, f := range e.frames() {
+		if !e.reaches(t, f, 2*time.Second) {
+			t.Errorf("control: %s does not reach the node without the isolation", f.name)
+		}
+	}
+	if err := k.CheckBridgeHardening("br-l2"); err == nil {
+		t.Error("CheckBridgeHardening passed before HardenBridge")
+	}
+	for range 2 { // every ADD hardens the bridge again
+		if err := k.HardenBridge("br-l2"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := k.CheckBridgeHardening("br-l2"); err != nil {
+		t.Error(err)
+	}
+	if filters, err := netlink.FilterList(e.br, netlink.HANDLE_MIN_INGRESS); err != nil || len(filters) != 1 {
+		t.Errorf("filters on the bridge = %v, %v; want one", filters, err)
+	}
+	for _, port := range e.ports {
+		if err := k.ForwardReservedGroups(port); err != nil {
+			t.Fatal(err)
+		}
+		if err := k.CheckL2Host(port, "br-l2"); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, f := range e.frames() {
+		if e.reaches(t, f, 200*time.Millisecond) {
+			t.Errorf("%s reaches the node", f.name)
+		}
+	}
+	// With STP on, the bridge keeps the STP group to itself but for the
+	// port's setting.
+	setBridgeSTP(t, e.br, 1)
+	port, err := netlink.LinkByName(e.ports[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state, err := bridgePortAttr(port, nl.IFLA_BRPORT_STATE); err != nil || len(state) != 1 || state[0] != 3 {
+		t.Fatalf("port state with STP on = %v, %v; want forwarding (3)", state, err)
+	}
+	for _, f := range e.frames() {
+		if e.reaches(t, f, 200*time.Millisecond) {
+			t.Errorf("%s reaches the node with STP on", f.name)
+		}
+	}
+	setBridgeSTP(t, e.br, 0)
+
+	// Pod to pod, over the same bridge.
+	other, err := inNetns(e.podNS, func() (int, error) {
+		fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, int(htons(unix.ETH_P_ALL)))
+		if err != nil {
+			return 0, err
+		}
+		l, err := netlink.LinkByName("net2")
+		if err != nil {
+			return 0, err
+		}
+		return fd, unix.Bind(fd, &unix.SockaddrLinklayer{Ifindex: l.Attrs().Index, Protocol: htons(unix.ETH_P_ALL)})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(other) }()
+	for _, f := range e.frames() {
+		if f.dstMAC[0]&1 == 0 {
+			continue // to the bridge itself
+		}
+		e.seq++
+		want := fmt.Sprintf("frame-%d", e.seq)
+		e.send(t, "net1", f.build(want))
+		if !receives(t, other, want, time.Second) {
+			t.Errorf("%s does not reach the other pod", f.name)
+		}
+	}
 }
 
 // receives reads from fd for at most wait, until what it reads ends with

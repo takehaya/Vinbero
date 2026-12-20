@@ -370,18 +370,22 @@ pod が net1 に送ったフレームは host veth の XDP で処理します。
 
 ### bridge に L3 の役割を持たせない (host stack の分離)
 
-bridge domain の bridge は L2 専用です。IP アドレスも gateway も持ちません。ただし bridge device には host の IP 入力経路があり、pod が bridge の MAC 宛にフレームを送ると host stack に届きます。forwarding は underlay のために有効なので、それを塞がないと、pod が別 PE の SID 宛に送ったフレームが underlay へ出て別 tenant に decap されたり、IPv4/GTP-U が node のサービスや別 PE の headend に届いたりします。plugin は、pod の port を bridge に入れる前に (pod 側を down に保ったまま) bridge device でこの経路を両 family とも塞ぎ、CHECK で検証します。
+bridge domain の bridge は L2 専用です。IP アドレスも gateway も持ちません。ただし bridge device には host の IP 入力経路があり、pod が bridge の MAC 宛にフレームを送ると host stack に届きます。forwarding は underlay のために有効なので、それを塞がないと、pod が別 PE の SID 宛に送ったフレームが underlay へ出て別 tenant に decap されたり、IPv4/GTP-U が node のサービスや別 PE の headend に届いたりします。plugin は、pod の port を bridge に入れる前に (pod 側を down に保ったまま) bridge device でこの経路を両 family とも塞ぎ、port を up にする前に port の設定も入れ、CHECK でどちらも検証します。
 
 | 設定 | 値 | 塞ぐもの |
 |---|---|---|
+| bridge の tc ingress の filter `vinbero_cni_drop` | すべて drop | bridge が host stack に渡すフレームすべて (IPv4、IPv6、ARP、VLAN tag 付きを含みます)。下の sysctl で止まらない、送信元 0.0.0.0 の broadcast と link-local multicast もここで止まります |
+| pod の port の `group_fwd_mask` | 0xfffd | 予約 group address (`01:80:c2:00:00:0X`) 宛のフレーム。既定では bridge が転送せず、port の上で host stack に渡すので、bridge の設定が効きません。この設定で bridge はほかの multicast と同じく転送し、host stack に渡す分は上の filter で止まります |
 | `net.ipv6.conf.<bridge>.disable_ipv6` | 1 | bridge の IPv6 stack 全体 (link-local、ND 応答、IPv6 forwarding)。別 BD の SID 宛の SRv6 もここで止まります |
 | `net.ipv4.conf.<bridge>.forwarding` | 0 | bridge で受けた IPv4 の forwarding |
-| `net.ipv4.conf.<bridge>.rp_filter` | 1 | strict RPF。bridge は pod source への戻り経路を持たないので、local delivery・forwarding・broadcast が source 検証で落ちます |
+| `net.ipv4.conf.<bridge>.rp_filter` | 1 | strict RPF。bridge は pod source への戻り経路を持たないので、pod のアドレスを送信元にしたパケットは source 検証で落ちます。kernel は送信元 0.0.0.0 から 255.255.255.255 や link-local multicast (224.0.0.0/24) 宛のパケットを検証しないので、これだけでは足りません |
 | `net.ipv4.conf.<bridge>.arp_ignore` | 8 | local address 宛の ARP 応答 |
 | `net.ipv4.conf.<bridge>.{accept_local,route_localnet,proxy_arp}` | 0 | local source の受信、127/8 の route、proxy ARP |
 | `net.mpls.conf.<bridge>.input` | 0 | MPLS (kernel が対応する場合) |
 
-これらはどれも L2 の転送を壊しません。host veth の XDP は host stack より前に動き、decap の bridge への redirect は L2 送信 (IP 入力ではない) で、FDB 学習も L2 だからです。これらは bridge device の属性で、daemon の再起動では消えません (node の再起動では消えるので、bridge を宣言した node の準備に含めます)。**operator は bridge に IP アドレスや gateway を付けないでください。** 付けると分離が崩れます。
+これらはどれも L2 の転送を壊しません。host veth の XDP は host stack より前に動き、decap の bridge への redirect は L2 送信 (bridge の ingress を通らない) で、FDB 学習も L2 だからです。bridge の filter と sysctl は bridge device の属性で、daemon の再起動では消えません (bridge を作り直すか node を再起動すると消え、次の ADD が入れ直します)。`group_fwd_mask` は port が bridge にいる間だけ残ります。この設定を入れない版の plugin で作った pod の port には、pod を作り直すまで入りません。CHECK はその pod を失敗として報告します。filter は cls_bpf と clsact qdisc を使うので、kernel がこれらを持たなければ ADD は失敗します。
+
+filter を port でなく bridge に置くのは、vinberod が host veth の ingress に TCX の program を載せていて、その判定が後ろの tc filter を飛ばすからです。予約 group address 宛のフレーム (LLDP、LACP、802.1X など) は、同じ bridge domain のほかの pod にも届くようになります。別 node には、これまでも BUM として届いていました。bridge の上に VLAN interface を作っても、pod からのフレームは届きません。**operator は bridge に IP アドレスや gateway を付けないでください。** 付けると分離が崩れます。
 
 vinberod を通さず operator が `headend-l2` などで bridge domain を組む場合も、bridge を VRF device に enslave しない限り同じ露出があります。これは「VRF device に enslave されていない AC」の一例です ([vrf.md](vrf.md#local-sid-と-ac))。bridge に同じ sysctl を設定してください。
 
@@ -393,7 +397,7 @@ ADD は次の順です。VRF 0 への露出を避けるため、pod 側は最後
 2. config の bridge facet (と、binding を書いていれば binding) を確認します
 3. bridge を hardening します
 4. veth を作り、pod 側の TX checksum offload を切ります (pod 側は down。`txChecksumOffload: true` なら切りません)
-5. host veth を bridge の member にし、up にします
+5. host veth を bridge の member にし、予約 group address のフレームを bridge が転送するように port を設定してから (`group_fwd_mask`)、up にします
 6. `VrfAcAdd`、`HeadendL2Create` (`bd_id`)、`DeviceAttach` で front door を用意します
 7. tc BUM では pod MAC を bridge の static FDB に登録します
 8. 最後に pod 側に on-link アドレスを付けて up にします

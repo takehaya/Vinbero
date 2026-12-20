@@ -28,6 +28,10 @@ func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf 
 	if err := daemon.AddBridgeMember(ctx, conf.VRF, a.HostVeth); err != nil {
 		return nil, err
 	}
+	// Before the port comes up: no frame of the pod reaches the node's stack.
+	if err := p.Net.ForwardReservedGroups(a.HostVeth); err != nil {
+		return nil, err
+	}
 	if err := p.Net.LinkUp(a.HostVeth); err != nil {
 		return nil, err
 	}

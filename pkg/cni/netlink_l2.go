@@ -19,8 +19,10 @@ import (
 // bridge's MAC. With forwarding on (Vinbero needs it for the underlay), a
 // frame a pod addresses to another PE's SID would be routed out and decapsulated
 // into another tenant, and an IPv4/UDP packet could reach a node service or a
-// MUP headend. bridgeHardening closes that path for both families. None of
-// these settings touch the L2 data path: the host veth's XDP program runs
+// MUP headend. bridgeHardening closes that path for both families, but for
+// what the kernel accepts without a valid source: that, and everything else
+// the bridge would hand to the stack, is dropped before it (dropBridgeInput).
+// None of these settings touch the L2 data path: the host veth's XDP program runs
 // before the stack, the decap redirect is L2 transmit (not IP input), and
 // FDB learning is L2, so pod-to-pod forwarding is unaffected.
 //
@@ -44,7 +46,7 @@ func bridgeHardening() []sysctlSetting {
 		{"/proc/sys/net/ipv4/conf/%s/forwarding", "0", false,
 			"do not forward IPv4 packets received on the bridge"},
 		{"/proc/sys/net/ipv4/conf/%s/rp_filter", "1", false,
-			"strict reverse-path: the bridge has no route back to a pod source, so local delivery, forwarding and broadcast from pods fail source validation"},
+			"strict reverse-path: the bridge has no route back to a pod source, so packets from a pod's address fail source validation"},
 		{"/proc/sys/net/ipv4/conf/%s/arp_ignore", "8", false,
 			"never answer ARP for a local address on the bridge"},
 		{"/proc/sys/net/ipv4/conf/%s/accept_local", "0", false,
@@ -67,8 +69,12 @@ func readSysctl(path string) (string, error) {
 }
 
 func (kernelNetops) HardenBridge(bridge string) error {
-	if _, err := netlink.LinkByName(bridge); err != nil {
+	br, err := netlink.LinkByName(bridge)
+	if err != nil {
 		return fmt.Errorf("bridge %s: %w", bridge, err)
+	}
+	if err := dropBridgeInput(br); err != nil {
+		return fmt.Errorf("harden bridge %s (drop what it hands to the node's stack): %w", bridge, err)
 	}
 	for _, s := range bridgeHardening() {
 		path := fmt.Sprintf(s.path, bridge)
@@ -85,8 +91,14 @@ func (kernelNetops) HardenBridge(bridge string) error {
 }
 
 func (kernelNetops) CheckBridgeHardening(bridge string) error {
-	if _, err := netlink.LinkByName(bridge); err != nil {
+	br, err := netlink.LinkByName(bridge)
+	if err != nil {
 		return fmt.Errorf("bridge %s: %w", bridge, err)
+	}
+	if dropped, err := bridgeInputDropped(br); err != nil {
+		return err
+	} else if !dropped {
+		return fmt.Errorf("bridge %s is missing the tc filter %s that drops what it hands to the node's stack", bridge, inputDropName)
 	}
 	for _, s := range bridgeHardening() {
 		path := fmt.Sprintf(s.path, bridge)
@@ -218,6 +230,13 @@ func (kernelNetops) CheckL2Host(hostIf, bridge string) error {
 	}
 	if host.Attrs().MasterIndex != br.Attrs().Index {
 		return fmt.Errorf("host veth %s is not a member of bridge %s", hostIf, bridge)
+	}
+	mask, err := groupFwdMask(host)
+	if err != nil {
+		return err
+	}
+	if mask != reservedGroups {
+		return fmt.Errorf("host veth %s has group_fwd_mask %#x, want %#x: the bridge leaves frames to reserved group addresses to the node's stack", hostIf, mask, reservedGroups)
 	}
 	return nil
 }
