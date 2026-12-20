@@ -663,14 +663,17 @@ func TestNewGroupAvoidsAnIDAnyTriggerNames(t *testing.T) {
 		for _, owner := range []bpf.OwnerTag{"", bpf.OwnerBGPVPN(65001, "")} {
 			t.Run(name+" "+string(owner), func(t *testing.T) {
 				fh := &restartHeadend{fakeHeadend: newFakeHeadend()}
-				fh.v4created["10.0.0.0/24"] = &bpf.HeadendEntry{GroupId: 1} // the group is gone
+				// The groups are gone; the triggers of both families name them.
+				fh.v4created["10.0.0.0/24"] = &bpf.HeadendEntry{GroupId: 1}
+				fh.v6created["2001:db8::/64"] = &bpf.HeadendEntry{GroupId: 2}
 				if owner != "" {
 					fh.v4owners["10.0.0.0/24"] = owner
+					fh.v6owners["2001:db8::/64"] = owner
 				}
 				a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), opts...)
 				a.Apply(vpnRoute("10.1.0.0/24", "fd00:2:2:b::"))
-				if id := fh.v4created["10.1.0.0/24"].GroupId; id <= 1 {
-					t.Errorf("new group has id %d, which the trigger left in place names", id)
+				if id := fh.v4created["10.1.0.0/24"].GroupId; id <= 2 {
+					t.Errorf("new group has id %d, which a trigger left in place names", id)
 				}
 			})
 		}
@@ -736,5 +739,32 @@ func TestGracefulRestart_EarlierTriggerThatKeepsFailingAsksOnce(t *testing.T) {
 	a.Apply(withdraw)
 	if asked != 1 {
 		t.Errorf("capacity retry asked for %d times after the retirement failed to remove the same trigger, want 1", asked)
+	}
+}
+
+// A group delete the tracked pass retries for the earlier run, and that keeps
+// failing, is left to the pass's own retry: asking for another pass for it
+// would run pass after pass.
+func TestGracefulRestart_TrackedPassAsksForNothingForAGroupItFailsToRemove(t *testing.T) {
+	fh := earlierRun()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	asked := 0
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnRoute("10.7.0.0/24", "fd00:2:2:a::")) // waits for room
+	fh.delEcmpErr = errors.New("delete ecmp_path_map[3,0]: busy")
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("SweepRetained succeeded although the earlier groups stay")
+	}
+	if asked != 1 {
+		t.Fatalf("capacity retry asked for %d times after the sweep failed to remove the groups, want 1", asked)
+	}
+	for range 3 {
+		if err := a.ReconcileTracked(); err == nil {
+			t.Fatal("ReconcileTracked succeeded although the earlier groups stay")
+		}
+	}
+	if asked != 1 {
+		t.Errorf("capacity retry asked for %d times after tracked passes that failed to remove the groups, want 1", asked)
 	}
 }
