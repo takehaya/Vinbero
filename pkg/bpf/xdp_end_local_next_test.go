@@ -74,6 +74,27 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		_, out := h.run(pkt)
 		verifyDecapsulated(t, out, innerSrc, innerDst, false)
 	})
+
+	// After the pop the upper-layer header is not a tunnel payload, so the
+	// next SID has nothing to decapsulate: the packet is the kernel's, as
+	// when it arrives without an SRH from the wire.
+	t.Run("PSP End then End.DT6 leaves an ICMPv6 payload to the kernel", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionWithFlavor(first.String()+"/128", actionEnd, flavorPSP)
+		h.createSidFunctionWithVRF(second.String()+"/128", actionEndDT6, 0)
+		pkt, err := buildSRv6Packet(src, first, []net.IP{second, first}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ret, out := h.run(pkt)
+		if ret != XDP_PASS {
+			t.Fatalf("expected XDP_PASS, got %d", ret)
+		}
+		verifySRHAbsent(t, out)
+		if got := outPktDA(t, out); !got.Equal(second) {
+			t.Errorf("DA = %v, want %v", got, second)
+		}
+	})
 }
 
 // USP at SL=0 strips the SRH and leaves the next header to the kernel. It

@@ -12,7 +12,7 @@
 
 // End: Forward to next segment via FIB on updated DA (RFC 8986 Section 4.1).
 // A next segment that is a local SID runs that SID's behavior instead
-// (endpoint_redispatch_next); End.T does the same.
+// (endpoint_local_redispatch); End.T does the same.
 static __always_inline int process_end(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
@@ -24,7 +24,7 @@ static __always_inline int process_end(
     int action = endpoint_common_processing(&ectx, ctx, ip6h, srh, entry,
                                             l3_offset, ctx->ingress_ifindex, NULL);
     if (action >= 0) return action;
-    if (endpoint_redispatch_next(&ectx) != 0) return XDP_DROP;
+    if (endpoint_local_redispatch(ctx, l3_offset, &action)) return action;
     return endpoint_settle_hop_limit(&ectx, endpoint_fib_redirect(&ectx, ctx->ingress_ifindex));
 }
 
@@ -60,7 +60,7 @@ static __always_inline int process_end_t(
     int action = endpoint_common_processing(&ectx, ctx, ip6h, srh, entry,
                                             l3_offset, fib_ifindex, NULL);
     if (action >= 0) return action;
-    if (endpoint_redispatch_next(&ectx) != 0) return XDP_DROP;
+    if (endpoint_local_redispatch(ctx, l3_offset, &action)) return action;
     return endpoint_settle_hop_limit(&ectx, endpoint_fib_redirect(&ectx, fib_ifindex));
 }
 

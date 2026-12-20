@@ -149,20 +149,6 @@ static __always_inline int replace_maybe_psp(
     return 1;
 }
 
-// The DA produced by an advance can belong to a local SID -- another
-// REPLACE entry on this node (consecutive same-node C-SIDs), the same
-// entry again, or a terminal behavior. endpoint_local_redispatch
-// (srv6_endpoint_core.h) re-dispatches it, as it does for classic End.
-// The caller applies its own PSP first, so the dispatch shape follows
-// the packet.
-//
-// Each same-node C-SID costs one tail call, so a chain longer than the
-// kernel's tail-call limit (33) fails closed partway -- the REPLACE
-// analogue of uN's USID_SHIFT_MAX bound. uN can loop in place because
-// one /48 entry covers every uSID of the node; REPLACE C-SIDs are
-// distinct entries with distinct aux, so the chain has to go through the
-// dispatcher. More than 33 consecutive C-SIDs on one node is far outside
-// any real container plan.
 static __always_inline int replace_commit_csid(
     void *data_end,
     __u8 *da,
@@ -259,15 +245,12 @@ static __always_inline int replace_exhaust_container(
     // re-dispatch then follows the packet's post-PSP shape. End.X
     // forwards over the adjacency instead of by the DA, so only
     // End(REP) can land on itself.
-    int stripped = 0;
-    if (nsl == 0 && entry->flavor == SRV6_LOCAL_FLAVOR_PSP) {
-        if (endpoint_strip_srh_at(ctx, ip6h, srh, entry, l3_offset) != 0)
-            return XDP_DROP;
-        stripped = 1;
-    }
-    if (!is_endx &&
-        endpoint_local_redispatch(ctx, !stripped, l3_offset) != 0)
+    if (nsl == 0 && entry->flavor == SRV6_LOCAL_FLAVOR_PSP &&
+        endpoint_strip_srh_at(ctx, ip6h, srh, entry, l3_offset) != 0)
         return XDP_DROP;
+    int local_action;
+    if (!is_endx && endpoint_local_redispatch(ctx, l3_offset, &local_action))
+        return local_action;
     // End.X(REP) keeps the ingress context: its aux leading bytes
     // are a real nexthop, not a VRF ifindex. End(REP)/End.T(REP)
     // resolve through aux_vrf_or_ingress_ifindex -- zero for a
@@ -439,8 +422,9 @@ static __always_inline int process_end_replace_core(
     int r = replace_maybe_psp(ctx, ip6h, srh, entry, csid_bytes, l3_offset);
     if (r < 0)
         return XDP_DROP;
-    if (!is_endx && endpoint_local_redispatch(ctx, r == 0, l3_offset) != 0)
-        return XDP_DROP;
+    int local_action;
+    if (!is_endx && endpoint_local_redispatch(ctx, l3_offset, &local_action))
+        return local_action;
     // Same VRF resolution as the R06-R10 branch above.
     return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,
                         l3_offset,

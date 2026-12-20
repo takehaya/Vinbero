@@ -27,7 +27,7 @@
         TAILCALL_RETURN(ctx,XDP_DROP);                              \
     (srh) = (struct ipv6_sr_hdr *)_srh_ptr;                                   \
     if ((ip6h)->nexthdr != IPPROTO_ROUTING ||                                 \
-        (srh)->type != IPV6_SRCRT_TYPE_4)                                     \
+        ((struct ipv6_sr_hdr *)_srh_ptr)->type != IPV6_SRCRT_TYPE_4)          \
         TAILCALL_RETURN(ctx,XDP_DROP);                              \
 } while (0)
 
@@ -127,12 +127,15 @@
 // The no-SRH dispatcher reaches every slot with a tunnel payload (IPv4, IPv6
 // or Ethernet behind the IPv6 header), and a REPLACE-CSID SID re-dispatches a
 // packet whose SRH its PSP removed, so a Pattern A target can run without an
-// SRH. It does not parse one then: endpoint_nosrh_upper_layer (in
-// endpoint/tailcall_endpoint.c) decapsulates an IPv4 or IPv6 payload when
-// usd is 1 and the SID has the USD flavor, and hands the packet to the
-// kernel otherwise (RFC 8986 Sec.4.16.3 and Sec.4.1.1). usd is 1 for the
-// behaviors whose SRH path honours USD (End, End.AN, End.T).
-#define DEFINE_ENDPOINT_LOCALSID(prog_name, fn, usd)                          \
+// SRH. It does not parse one then: DEFINE_ENDPOINT_LOCALSID hands such a
+// packet to the kernel as the SID's upper-layer header (RFC 8986
+// Sec.4.1.1), as classic End.X and uA do. DEFINE_ENDPOINT_LOCALSID_OR
+// returns nosrh_action instead, an expression that may use ctx, tctx and
+// l3_off (the built-in End and End.AN decapsulate there for the USD flavor).
+#define DEFINE_ENDPOINT_LOCALSID(prog_name, fn)                               \
+    DEFINE_ENDPOINT_LOCALSID_OR(prog_name, fn, XDP_PASS)
+
+#define DEFINE_ENDPOINT_LOCALSID_OR(prog_name, fn, nosrh_action)              \
 SEC("xdp")                                                                    \
 int prog_name(struct xdp_md *ctx)                                             \
 {                                                                             \
@@ -141,8 +144,7 @@ int prog_name(struct xdp_md *ctx)                                             \
     TAILCALL_BOUND_L3OFF(tctx, l3_off);                                      \
                                                                               \
     if (tctx->dispatch_type == DISPATCH_NOSRH)                                \
-        TAILCALL_RETURN(ctx, endpoint_nosrh_upper_layer(ctx, tctx, NULL,      \
-                                                        l3_off, (usd)));      \
+        TAILCALL_RETURN(ctx, (nosrh_action));                                 \
                                                                               \
     struct ethhdr *eth;                                                       \
     struct ipv6hdr *ip6h;                                                     \
@@ -154,10 +156,13 @@ int prog_name(struct xdp_md *ctx)                                             \
     TAILCALL_RETURN(ctx, action);                                             \
 }
 
-// Pattern A endpoint: localsid with aux lookup. The no-SRH branch is the
-// one of DEFINE_ENDPOINT_LOCALSID; a USD decapsulation looks the exposed
-// packet up in the aux VRF (End.T), or on the ingress interface without one.
-#define DEFINE_ENDPOINT_LOCALSID_AUX(prog_name, fn, usd)                      \
+// Pattern A endpoint: localsid with aux lookup. A packet without an SRH is
+// handled as in DEFINE_ENDPOINT_LOCALSID; nosrh_action of
+// DEFINE_ENDPOINT_LOCALSID_AUX_OR may use aux as well (End.T).
+#define DEFINE_ENDPOINT_LOCALSID_AUX(prog_name, fn)                           \
+    DEFINE_ENDPOINT_LOCALSID_AUX_OR(prog_name, fn, XDP_PASS)
+
+#define DEFINE_ENDPOINT_LOCALSID_AUX_OR(prog_name, fn, nosrh_action)          \
 SEC("xdp")                                                                    \
 int prog_name(struct xdp_md *ctx)                                             \
 {                                                                             \
@@ -168,8 +173,7 @@ int prog_name(struct xdp_md *ctx)                                             \
     TAILCALL_BUILTIN_AUX_LOOKUP(tctx, aux);                                           \
                                                                               \
     if (tctx->dispatch_type == DISPATCH_NOSRH)                                \
-        TAILCALL_RETURN(ctx, endpoint_nosrh_upper_layer(ctx, tctx, aux,       \
-                                                        l3_off, (usd)));      \
+        TAILCALL_RETURN(ctx, (nosrh_action));                                 \
                                                                               \
     struct ethhdr *eth;                                                       \
     struct ipv6hdr *ip6h;                                                     \
