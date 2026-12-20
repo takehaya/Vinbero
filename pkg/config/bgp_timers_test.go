@@ -24,7 +24,7 @@ func TestLoadBGPPeerTimers(t *testing.T) {
 		{name: "smallest hold time", doc: peer("      hold_time_sec: 3\n"), hold: 3, keepals: 1},
 		{name: "largest hold time", doc: peer("      hold_time_sec: 65535\n"), hold: 65535, keepals: 21845},
 		{name: "zero keepalive", doc: peer("      hold_time_sec: 30\n      keepalive_sec: 0\n"), hold: 30, keepals: 10},
-		{name: "both given", doc: peer("      hold_time_sec: 180\n      keepalive_sec: 60\n"), hold: 180, keepals: 60},
+		{name: "both given", doc: peer("      hold_time_sec: 180\n      keepalive_sec: 45\n"), hold: 180, keepals: 45},
 		{name: "keepalive only", doc: peer("      keepalive_sec: 20\n"), hold: 90, keepals: 20},
 		{name: "hold time 1", doc: peer("      hold_time_sec: 1\n"), wantErr: "hold_time_sec 1 out of range (3..65535)"},
 		{name: "hold time 2", doc: peer("      hold_time_sec: 2\n"), wantErr: "hold_time_sec 2 out of range"},

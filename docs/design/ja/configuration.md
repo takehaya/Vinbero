@@ -11,7 +11,7 @@ internal:    # daemon 内部 (デバイス, BPF, server bind, logger)
   ...
 settings:    # 挙動フラグと map capacity
   ...
-bgp:         # in-process BGP (--bgp-enabled で起動したときだけ読む)
+bgp:         # in-process BGP (--bgp-enabled で起動したときだけ使う。値の検査は常に行う)
   ...
 vrfs:        # boot 時に宣言する VRF
   ...
@@ -20,6 +20,12 @@ prober:      # ECMP path group の liveness prober
 ```
 
 この一覧にないキーがあると、vinberod は起動せずエラーで終了します。エラーはファイル名と、キーの名前と行を示します (`vinbero.yml: invalid config: line 2: unknown key vrfs.default_denny` など)。以前の版は知らないキーを黙って読み飛ばしていたため、`default_denny` や `graceful_restart.enable` のような綴りの誤りがあると、その設定は既定値のまま起動していました。この版からは、そうしたキーが残っていると daemon が起動しなくなります。エラーに出たキーを直すか、消してください。
+
+次の書き方も、以前の版では警告なしに値が落ちていたため、エラーで止めます。
+
+- 値のないリストの要素 (`-` だけの行や `null`)。要素ごと落ち、後ろの要素の番号がずれていました。
+- 整数のキーに書いた小数 (`hold_time_sec: 0.5` など)。小数点以下が切り捨てられ、この例では既定値の 90 になっていました。
+- `---` で区切った 2 つ目以降の YAML document。読まれるのは最初の document だけでした。
 
 トップレベルの `x-` で始まるキーだけは読み飛ばします。YAML の anchor を置いておき、下で参照するために使えます。
 
@@ -291,7 +297,7 @@ WASM の plugin が使っている memory は `vinbero plugin cplane stats` の 
 | `hold_time_sec` | uint32 | `90` | OPEN で申し出る Hold Time。3 から 65535 まで。0 は省略と同じ |
 | `keepalive_sec` | uint32 | `hold_time_sec` の 3 分の 1 | session の Hold Time が `hold_time_sec` のときの KEEPALIVE の間隔。`hold_time_sec` より小さくする。0 は省略と同じ |
 
-Hold Time は、両端が OPEN で申し出た値の小さいほうになります。相手が短い Hold Time を申し出たときは、`keepalive_sec` によらずその 3 分の 1 の間隔で KEEPALIVE を送ります。`hold_time_sec` だけを短くした場合も、省略した `keepalive_sec` はその 3 分の 1 になります。以前の版は省略された `keepalive_sec` を 30 秒とし、範囲を検査しませんでした。そのため、`hold_time_sec: 9` の session は相手に切られ、65535 を超える `hold_time_sec` は OPEN で切り詰められていました。範囲を外れる値と、`hold_time_sec` 以上の `keepalive_sec` は、この版から読み込みで止まります。
+Hold Time は、両端が OPEN で申し出た値の小さいほうになります。相手が 0 を申し出た session では、KEEPALIVE を定期的に送りません。相手が短い Hold Time を申し出たときは、`keepalive_sec` によらずその 3 分の 1 の間隔で KEEPALIVE を送ります。`hold_time_sec` だけを短くした場合も、省略した `keepalive_sec` はその 3 分の 1 になります。以前の版は省略された `keepalive_sec` を 30 秒とし、範囲を検査しませんでした。そのため、`hold_time_sec: 9` の session は相手に切られ、65535 を超える `hold_time_sec` は OPEN で切り詰められていました。範囲を外れる値と、`hold_time_sec` 以上の `keepalive_sec` は、この版から読み込みで止まります。
 
 ### `bgp.vrf_bindings[]`
 
