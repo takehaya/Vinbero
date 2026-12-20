@@ -10,6 +10,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
@@ -852,14 +853,15 @@ func addRouteTarget(b *vrfbgp.Binding, fam string, rt *v1.VrfBgpRouteTarget) err
 		return connect.NewError(connect.CodeNotFound, fmt.Errorf("family %q not declared on binding (call AddFamily first)", fam))
 	}
 	// Existing RT: OR the direction (idempotent on identical (rt, direction)).
+	value := vpnid.CanonicalRouteTarget(rt.GetRt())
 	for i, existing := range fp.RouteTargets {
-		if existing.RT == rt.GetRt() {
+		if existing.RT == value {
 			fp.RouteTargets[i].Direction |= dir
 			b.Families[famKey] = fp
 			return nil
 		}
 	}
-	fp.RouteTargets = append(fp.RouteTargets, vrfbgp.RouteTarget{RT: rt.GetRt(), Direction: dir})
+	fp.RouteTargets = append(fp.RouteTargets, vrfbgp.RouteTarget{RT: value, Direction: dir})
 	b.Families[famKey] = fp
 	return nil
 }
@@ -867,7 +869,7 @@ func addRouteTarget(b *vrfbgp.Binding, fam string, rt *v1.VrfBgpRouteTarget) err
 // removeRouteTarget implements RemoveRouteTarget on a binding scratch.
 // Empty direction strips the entire RT; a specific direction clears only
 // that bit and removes the RT when the bitmask becomes 0. A missing entry
-// is idempotent success.
+// is idempotent success, unless rt could not be one.
 func removeRouteTarget(b *vrfbgp.Binding, fam, rt, direction string) error {
 	if rt == "" {
 		return fmt.Errorf("rt is required")
@@ -884,6 +886,7 @@ func removeRouteTarget(b *vrfbgp.Binding, fam, rt, direction string) error {
 	if !exists {
 		return nil
 	}
+	rt = vpnid.CanonicalRouteTarget(rt)
 	for i, existing := range fp.RouteTargets {
 		if existing.RT != rt {
 			continue
@@ -901,7 +904,9 @@ func removeRouteTarget(b *vrfbgp.Binding, fam, rt, direction string) error {
 		b.Families[famKey] = fp
 		return nil
 	}
-	return nil
+	// A malformed entry an earlier version saved is removed above by its exact
+	// spelling. Any other malformed value is a typo, not a missing entry.
+	return vrfbgp.ValidateRouteTarget(rt)
 }
 
 // addFamily implements AddFamily on a binding scratch. AlreadyExists is

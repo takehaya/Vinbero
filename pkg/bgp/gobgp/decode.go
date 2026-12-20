@@ -7,6 +7,7 @@ import (
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 )
 
 // decodeVPNRoute builds the Vinbero VPNRoute view of a received VPNv4 /
@@ -18,9 +19,7 @@ func decodeVPNRoute(p *apiutil.Path, fam bgp.Family) *bgp.VPNRoute {
 	var label uint32
 	if vpn, ok := p.Nlri.(*gobgppkt.LabeledVPNIPAddrPrefix); ok {
 		vr.Prefix = vpn.Prefix.String()
-		if vpn.RD != nil {
-			vr.RD = vpn.RD.String()
-		}
+		vr.RD = rdString(vpn.RD)
 		// RFC 9252 transposition may carry part of the SRv6 SID in the
 		// VPN label; decodeSRv6SID folds it back into the SID.
 		if len(vpn.Labels.Labels) > 0 {
@@ -310,8 +309,30 @@ func foldTransposedLabel(sid []byte, label uint32, length, offset uint8) bool {
 	return true
 }
 
+// rdString renders a route distinguisher in the canonical form of vpnid.ID,
+// tolerating a nil interface value. gobgp prints a 4-octet AS dotted
+// (1.4464:1), which would not match a binding that says 70000:1.
+func rdString(rd gobgppkt.RouteDistinguisherInterface) string {
+	if rd == nil {
+		return ""
+	}
+	if as4, ok := rd.(*gobgppkt.RouteDistinguisherFourOctetAS); ok {
+		return vpnid.FormatFourOctetAS(as4.Admin, as4.Assigned)
+	}
+	return rd.String()
+}
+
+// routeTargetString is rdString for a route target.
+func routeTargetString(rt gobgppkt.ExtendedCommunityInterface) string {
+	if as4, ok := rt.(*gobgppkt.FourOctetAsSpecificExtended); ok {
+		return vpnid.FormatFourOctetAS(as4.AS, as4.LocalAdmin)
+	}
+	return rt.String()
+}
+
 // decodeRouteTargets returns every route-target extended community on
-// the path, each rendered "as:admin" (e.g. "65000:100"). Non-RT
+// the path, each in the canonical form of vpnid.ID, which is the one bindings
+// hold (e.g. "65000:100", "70000:100"). Non-RT
 // communities (Site-of-Origin etc.) share the same wire types and are
 // distinguished by sub-type. The BGP MUP Extended Community uses sub-type 2
 // for a Direct Segment identifier with a 4-octet AS, which prints like a
@@ -325,7 +346,7 @@ func decodeRouteTargets(attrs []gobgppkt.PathAttributeInterface) []string {
 		}
 		for _, c := range ec.Value {
 			if typ, sub := c.GetTypes(); sub == gobgppkt.EC_SUBTYPE_ROUTE_TARGET && typ != gobgppkt.EC_TYPE_MUP {
-				rts = append(rts, c.String())
+				rts = append(rts, routeTargetString(c))
 			}
 		}
 	}

@@ -573,6 +573,19 @@ func TestEnableESSameRDDoesNotWithdraw(t *testing.T) {
 	}
 }
 
+// Another spelling of the RD in use is the same NLRI too.
+func TestEnableESOtherSpellingOfRDDoesNotWithdraw(t *testing.T) {
+	e, adv, _ := newTestEVPNExporter(t)
+	for _, rd := range []string{"70000:1", "1.4464:1"} {
+		if err := e.EnableES(testESI, rd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(adv.withdrawnES) != 0 {
+		t.Errorf("withdrew %v, the RT4 in use", adv.withdrawnES)
+	}
+}
+
 // A failed re-EnableES push must leave the prior RT4 intact (push-first): the
 // withdraw of the old advertisement only runs after the new push lands.
 func TestEnableESPushFailureKeepsPrior(t *testing.T) {

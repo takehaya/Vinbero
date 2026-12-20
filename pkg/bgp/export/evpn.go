@@ -12,6 +12,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/evpn"
 	"github.com/takehaya/vinbero/pkg/locator"
@@ -117,6 +118,9 @@ func (e *EVPNExporter) EnableES(esi [bpf.ESILen]byte, rd string) error {
 	if rd == "" {
 		return fmt.Errorf("rd is required for EVPN RT4 auto advertise")
 	}
+	// Another spelling of the RD in use is the same NLRI: withdrawn as the
+	// superseded one below, it would take the new RT4 with it.
+	rd = vpnid.Canonical(rd)
 	// ESI byte 0 is the type; bytes 1..6 are the MAC encoded as the ES-Import RT.
 	esImportRT := net.HardwareAddr(esi[1:7]).String()
 

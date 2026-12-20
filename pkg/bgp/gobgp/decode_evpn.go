@@ -55,9 +55,7 @@ func decodeEVPNEthernetAD(p *apiutil.Path, rt *gobgppkt.EVPNEthernetAutoDiscover
 		RTs:         decodeRouteTargets(p.Attrs),
 		NextHop:     decodeNextHop(p.Attrs),
 	}
-	if rt.RD != nil {
-		r.RD = rt.RD.String()
-	}
+	r.RD = rdString(rt.RD)
 	// Where the transposed Argument bits live differs between the two forms.
 	// A per-EVI route transposes into the NLRI's MPLS label like RT2/RT3 do,
 	// but a per-ES route sets that label to 0 and carries the bits in the
@@ -120,9 +118,7 @@ func decodeEVPNEthernetSegment(p *apiutil.Path, rt *gobgppkt.EVPNEthernetSegment
 		ESImportRT: decodeESImportRT(p.Attrs),
 		NextHop:    decodeNextHop(p.Attrs),
 	}
-	if rt.RD != nil {
-		r.RD = rt.RD.String()
-	}
+	r.RD = rdString(rt.RD)
 	return r
 }
 
@@ -138,9 +134,7 @@ func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) 
 		RTs:         decodeRouteTargets(p.Attrs),
 		NextHop:     decodeNextHop(p.Attrs),
 	}
-	if rt.RD != nil {
-		r.RD = rt.RD.String()
-	}
+	r.RD = rdString(rt.RD)
 	if len(rt.MacAddress) == 6 {
 		r.MAC = rt.MacAddress.String()
 	}
@@ -169,9 +163,7 @@ func decodeEVPNMulticast(p *apiutil.Path, rt *gobgppkt.EVPNMulticastEthernetTagR
 		RTs:         decodeRouteTargets(p.Attrs),
 		NextHop:     decodeNextHop(p.Attrs),
 	}
-	if rt.RD != nil {
-		r.RD = rt.RD.String()
-	}
+	r.RD = rdString(rt.RD)
 	label := pmsiLabel(p.Attrs)
 	r.SRv6SID = decodeSRv6SID(p.Attrs, label, gobgppkt.TLVTypeSRv6L2Service)
 	r.RemoteSrc = decodeRemoteSrc(p.Attrs, label, defaultLocatorPrefixLen)

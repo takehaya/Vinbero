@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"connectrpc.com/connect"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 )
 
 // validateMUPRouteFields rejects wire values that do not fit the narrower fields
@@ -33,10 +35,18 @@ func validateMUPRouteFields(r *v1.BgpMupRoute) error {
 // protoToMUPRoute converts a wire BgpMupRoute into the bgpd-agnostic form.
 // The caller must run validateMUPRouteFields first so the narrowing casts
 // below cannot wrap an out-of-range value.
+//
+// The RD and the route targets take their canonical form here, so a route is
+// tracked, matched to a binding by RD and listed the same whatever spelling the
+// request uses. One that does not parse is left for the encoder to refuse.
 func protoToMUPRoute(r *v1.BgpMupRoute) bgp.MUPRoute {
+	rts := slices.Clone(r.GetRouteTargets())
+	for i := range rts {
+		rts[i] = vpnid.Canonical(rts[i])
+	}
 	return bgp.MUPRoute{
-		RD:         r.GetRd(),
-		RTs:        r.GetRouteTargets(),
+		RD:         vpnid.Canonical(r.GetRd()),
+		RTs:        rts,
 		Prefix:     r.GetPrefix(),
 		Address:    r.GetAddress(),
 		TEID:       r.GetTeid(),

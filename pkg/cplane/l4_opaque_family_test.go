@@ -195,6 +195,24 @@ func TestL4OpaqueFamilyGuardRDStampingAndAntiSpoofing(t *testing.T) {
 		t.Fatalf("OpaqueRouteKey = %q, want %q", resolved.OpaqueRouteKey, hex.EncodeToString(wantKey))
 	}
 
+	// 3b. A 4-octet AS in the binding's RD is stamped whole, as a type 2 RD.
+	if err := vrfMgr.Bind(vrfbgp.Binding{VRFName: "vpn-as4", RD: "70000:100", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+		spec.Name: {RouteTargets: []vrfbgp.RouteTarget{{RT: "70000:100", Direction: vrfbgp.DirectionBoth}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	as4, err := NewGuard(Scope{
+		Locators: []string{"main"}, VRFs: []string{"vpn-as4"}, OpaqueFamilies: []string{string(spec.Name)},
+	}, locMgr, vrfMgr).resolveAdvertised(AdvertisedRoute{
+		Family: spec.Name, VRF: "vpn-as4", SRv6SID: "fd00:1:1:1::", NextHop: "fd00:1::1", OpaqueNLRI: nlri,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := as4.OpaqueNLRI[spec.RDOffset:spec.RDOffset+8], []byte{0, 2, 0, 1, 0x11, 0x70, 0, 100}; !bytes.Equal(got, want) {
+		t.Fatalf("stamped RD bytes = %x, want %x", got, want)
+	}
+
 	// 4. Exercise PluginOps.ReconcileAdvertised end-to-end: same-RD retention AND RD migration
 	// (old RD withdrawn, new RD advertised) on an already host-stamped live opaque route.
 	fakeAdv := &fakeOpaqueAdvertiser{fakeAdvertiser: &fakeAdvertiser{failWithdraw: "never"}}

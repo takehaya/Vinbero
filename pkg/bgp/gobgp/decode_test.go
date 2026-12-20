@@ -124,8 +124,8 @@ func TestDecodeRouteTargets_SkipsMUPFourOctetAS(t *testing.T) {
 		Value: []gobgppkt.ExtendedCommunityInterface{rt, mup},
 	}
 	got := decodeRouteTargets([]gobgppkt.PathAttributeInterface{ec})
-	if len(got) != 1 || got[0] != rt.String() {
-		t.Errorf("decodeRouteTargets = %v, want only %q", got, rt.String())
+	if len(got) != 1 || got[0] != "65546:7" {
+		t.Errorf("decodeRouteTargets = %v, want only 65546:7", got)
 	}
 }
 

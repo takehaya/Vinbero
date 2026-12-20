@@ -224,6 +224,9 @@ func TestVrfBgpBind_ConcurrentSameVRFStaysConsistent(t *testing.T) {
 
 		mb, mok := mgr.Get("vrf1")
 		eb, eok := exp.enabled["vrf1"]
+		if !mok {
+			t.Fatalf("iter %d: the accepted bind is gone", i)
+		}
 		if mok != eok {
 			t.Fatalf("iter %d: manager has vrf1=%v but exporter has vrf1=%v (desync)", i, mok, eok)
 		}

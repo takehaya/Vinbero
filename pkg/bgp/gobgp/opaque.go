@@ -175,7 +175,7 @@ func decodeOpaqueRoute(p *apiutil.Path, fam bgp.Family) *bgp.OpaqueRoute {
 		or.NLRI = n.RawBytes()
 		or.RouteKey = n.RouteKey()
 		if spec, ok := bgp.LookupOpaqueFamily(fam); ok && spec.HasRD && spec.RDOffset+8 <= len(or.NLRI) {
-			or.RD = gobgppkt.GetRouteDistinguisher(or.NLRI[spec.RDOffset : spec.RDOffset+8]).String()
+			or.RD = rdString(gobgppkt.GetRouteDistinguisher(or.NLRI[spec.RDOffset : spec.RDOffset+8]))
 		}
 	}
 	if sid, st, ok := srv6ServiceSIDBytes(p.Attrs, 0, gobgppkt.TLVTypeSRv6L3Service); ok {

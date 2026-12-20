@@ -10,11 +10,11 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/vrf"
 )
 
@@ -82,41 +82,20 @@ var rtBindableFamilies = []bgp.Family{
 	bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6,
 }
 
-// ValidateRouteTarget rejects RT strings the BGP layer cannot encode. Three
-// RFC 4360 / 5668 forms are accepted: "ASN:value" (2-octet AS, 4-octet value
-// or 4-octet AS, 2-octet value) and "IPv4:value". The split is on the LAST
-// colon so an IPv4-form RT round-trips unambiguously. Numeric tokens must be
-// in their canonical decimal form (no leading zeros) so two operator inputs
-// that name the same RT do not survive as two distinct entries downstream
-// (mergeLegacyRTs and the Families maps key on the raw string). This is a
-// syntax check; the gobgp adapter does the full extended-community encoding
-// at advertise time.
+// ValidateRouteTarget rejects RT strings the BGP layer cannot encode, so one
+// that could never match a route is refused where the operator wrote it. The
+// forms are those of vpnid.Parse, without leading zeros. An accepted RT may
+// still not be in the canonical form bindings hold: Normalize puts it there,
+// and a caller that compares it first has to use
+// vpnid.CanonicalRouteTarget.
 func ValidateRouteTarget(rt string) error {
 	if rt == "" {
 		return fmt.Errorf("route_target is required")
 	}
-	i := strings.LastIndex(rt, ":")
-	if i <= 0 || i == len(rt)-1 {
-		return fmt.Errorf("route_target %q: want ASN:value or IPv4:value", rt)
+	if err := vpnid.ValidateRouteTarget(rt); err != nil {
+		return fmt.Errorf("route_target %w", err)
 	}
-	left, right := rt[:i], rt[i+1:]
-	rightVal, err := strconv.ParseUint(right, 10, 32)
-	if err != nil {
-		return fmt.Errorf("route_target %q: value %q must be a non-negative integer", rt, right)
-	}
-	if strconv.FormatUint(rightVal, 10) != right {
-		return fmt.Errorf("route_target %q: value %q must be canonical decimal (no leading zeros)", rt, right)
-	}
-	if leftVal, err := strconv.ParseUint(left, 10, 32); err == nil {
-		if strconv.FormatUint(leftVal, 10) != left {
-			return fmt.Errorf("route_target %q: ASN %q must be canonical decimal (no leading zeros)", rt, left)
-		}
-		return nil
-	}
-	if ip, err := netip.ParseAddr(left); err == nil && ip.Is4() {
-		return nil
-	}
-	return fmt.Errorf("route_target %q: %q must be an integer ASN or IPv4 address", rt, left)
+	return nil
 }
 
 // ValidateFamily reports whether fam may appear in a binding's Families map.
@@ -268,25 +247,52 @@ func ParseEndpointBehavior(v uint32) (uint16, error) {
 // synthesized from it. The nil-vs-empty distinction keeps RemoveFamily from
 // being silently undone by a stale legacy list.
 //
-// Families is deep-copied before synthesis so Manager.Bind never stores a
+// Families is deep-copied (canonical) before synthesis so Manager.Bind never stores a
 // map that aliases the caller's input.
+//
+// The RD and the route targets come out in the canonical form of vpnid.ID,
+// the one received routes are decoded into: 1.4464:100 is stored as
+// 70000:100. One the config file and the API refuse is kept as it is; it can
+// only come from a state file an earlier version wrote.
 func (b Binding) Normalize() Binding {
-	out := b
+	out := b.canonical()
 	if out.Families == nil {
 		out.Families = legacyToFamilies(out.ImportRTs, out.ExportRTs)
 		return out
 	}
-	out.Families = cloneFamilies(out.Families)
 	out.ImportRTs, out.ExportRTs = familiesToLegacy(out.Families)
 	return out
 }
 
-// cloneFamilies returns a deep copy of fams so the result shares no map or
-// slice backing array with the input.
-func cloneFamilies(fams map[bgp.Family]FamilyPolicy) map[bgp.Family]FamilyPolicy {
-	out := make(map[bgp.Family]FamilyPolicy, len(fams))
-	for fam, fp := range fams {
-		out[fam] = FamilyPolicy{RouteTargets: append([]RouteTarget(nil), fp.RouteTargets...)}
+// canonical returns b with its RD and route targets in canonical form. Two
+// spellings of one route target become one entry with both directions. The
+// result shares no map or slice backing array with b.
+func (b Binding) canonical() Binding {
+	b.RD = vpnid.Canonical(b.RD)
+	b.Redistribute = slices.Clone(b.Redistribute)
+	b.ImportRTs = canonicalRTs(b.ImportRTs)
+	b.ExportRTs = canonicalRTs(b.ExportRTs)
+	if b.Families == nil {
+		return b
+	}
+	fams := make(map[bgp.Family]FamilyPolicy, len(b.Families))
+	for fam, fp := range b.Families {
+		rts := slices.Clone(fp.RouteTargets)
+		for i := range rts {
+			rts[i].RT = vpnid.CanonicalRouteTarget(rts[i].RT)
+		}
+		fams[fam] = FamilyPolicy{RouteTargets: DedupeRouteTargets(rts)}
+	}
+	b.Families = fams
+	return b
+}
+
+func canonicalRTs(rts []string) []string {
+	var out []string
+	for _, rt := range rts {
+		if rt = vpnid.CanonicalRouteTarget(rt); !slices.Contains(out, rt) {
+			out = append(out, rt)
+		}
 	}
 	return out
 }
@@ -571,7 +577,10 @@ func (m *Manager) StampSaved(b Binding) Binding {
 
 // BindingByRD returns the binding whose RD matches rd, used by the MUP
 // advertise path and EVPN auto-advertise to resolve a route's RD back to
-// its binding. An ambiguous RD returns ok=false: refusing to guess is safer
+// its binding. rd is compared as it is, in the canonical form received routes
+// have; a caller with an RD an operator wrote passes vpnid.Canonical of it.
+// The RD of a received route is not parsed again, because one of a type
+// vinbero does not know prints in a form that could read as another RD. An ambiguous RD returns ok=false: refusing to guess is safer
 // than originating with a map-iteration-order-dependent VRF/RD/RT.
 func (m *Manager) BindingByRD(rd string) (Binding, bool) {
 	if rd == "" {
