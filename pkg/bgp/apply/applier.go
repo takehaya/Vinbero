@@ -438,11 +438,12 @@ func (a *Applier) mupFailed() bool {
 
 // removeVPNPath drops one tracked path from one VRF's destination and
 // reconciles what remains. It reports false when that reconcile failed and
-// the data plane may still hold the path. Callers hold vpnMu.
-func (a *Applier) removeVPNPath(dk vpnDestKey, pk vpnPathKey) bool {
+// the data plane may still hold the path, along with what may hold it.
+// Callers hold vpnMu.
+func (a *Applier) removeVPNPath(dk vpnDestKey, pk vpnPathKey) (bool, stuckHold) {
 	d, old := a.vpnGroups.remove(dk, pk)
 	if d == nil {
-		return true
+		return true, holdsNothing
 	}
 	if old != nil {
 		// The removal event carries no color or next hop, so the reference
@@ -458,7 +459,7 @@ func (a *Applier) removeVPNPath(dk vpnDestKey, pk vpnPathKey) bool {
 	ok := a.reconcileVPNGroup(dk, d) || a.vpnGroups.dests[dk] == nil ||
 		(len(d.paths) > 0 && old != nil && !old.stamped) || d.writtenWithout(gen, pk)
 	a.vpnGroups.roomAfterRemoval(dk)
-	return ok
+	return ok, d.holdAfter(gen, old != nil && old.stamped)
 }
 
 // removeVPNRoute takes one received path out of every VRF it is placed in
@@ -475,13 +476,13 @@ func (a *Applier) removeVPNRoute(rk vpnRouteKey, keep []uint32) []uint32 {
 			continue
 		}
 		dk := rk.dest(v)
-		held := a.vpnGroups.stamped(dk, rk.path)
-		if a.removeVPNPath(dk, rk.path) {
+		ok, hold := a.removeVPNPath(dk, rk.path)
+		if ok {
 			a.vpnGroups.unstick(dk, rk)
 			continue
 		}
 		left = append(left, v)
-		a.vpnGroups.stick(dk, rk, held)
+		a.vpnGroups.stick(dk, rk, hold)
 	}
 	a.vpnGroups.setPlaced(rk, left)
 	return left
@@ -657,19 +658,19 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	written := a.reconcileVPNGroup(dk, d)
 	if evicted != nil {
 		// Only a path the data plane may still hold has a removal to retry.
-		a.evictVPNPath(dk, evicted.key, written || !evicted.path.stamped || d.writtenWithout(gen, evicted.key))
+		a.evictVPNPath(dk, evicted.key, written || d.writtenWithout(gen, evicted.key), d.holdAfter(gen, evicted.path.stamped))
 	}
 	return true
 }
 
 // evictVPNPath drops the placement in dk's VRF of a path upsert pushed out of
-// dk. While the group may still hold the path (gone is false), the record stays,
-// as for a withdrawn path, so that its withdraw retries the write. Callers hold
-// vpnMu.
-func (a *Applier) evictVPNPath(dk vpnDestKey, pk vpnPathKey, gone bool) {
+// dk. While the group or the trigger may still hold the path (hold, unless gone),
+// the record stays, as for a withdrawn path, so that its withdraw retries the
+// write. Callers hold vpnMu.
+func (a *Applier) evictVPNPath(dk vpnDestKey, pk vpnPathKey, gone bool, hold stuckHold) {
 	rk := vpnRouteKey{family: dk.family, prefix: dk.prefix, path: pk}
-	if !gone {
-		a.vpnGroups.stick(dk, rk, true)
+	if !gone && hold != holdsNothing {
+		a.vpnGroups.stick(dk, rk, hold)
 		return
 	}
 	a.vpnGroups.setPlaced(rk, slices.DeleteFunc(slices.Clone(a.vpnGroups.placed[rk]), func(v uint32) bool { return v == dk.vrf }))

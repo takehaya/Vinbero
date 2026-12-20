@@ -1165,3 +1165,50 @@ func TestVPNGroup_PolicyOfAFailedReplaceIsHeld(t *testing.T) {
 		t.Errorf("policy id %d is still held after the group was written without it", id)
 	}
 }
+
+// A path that left while only the trigger still mirrored it (the group was
+// written without it, the trigger write failed) keeps its record only as long
+// as that trigger: once the retirement removes the trigger, the data plane
+// holds nothing of it, also while the group delete keeps failing. The path
+// advertised again starts unstamped, so the SR Policies it moves through are
+// not held for a group that never had it.
+func TestVPNGroup_RecordOfATriggerOnlyPathGoesWithTheTrigger(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	dk := vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	steeredA := func(color uint32, withdraw bool) bgp.RouteEvent {
+		ev := vpnEvent(prefix, "65000:1", "fd00:1:1:f00::", "fd00::1", withdraw)
+		ev.VPN.Color = color
+		return ev
+	}
+	a.Apply(steeredA(100, false))
+	a.Apply(vpnEvent(prefix, "65000:2", "fd00:1:1:f01::", "fd00::2", false))
+	rkA := vpnRouteKey{family: bgp.FamilyVPNv4, prefix: prefix, path: vpnPathKey{rd: "65000:1", source: bgp.PathSource{Peer: netip.MustParseAddr("fd00::1")}}}
+
+	fh.createErr = errors.New("headend map busy")
+	a.Apply(steeredA(0, true)) // the group is written with B alone, the trigger still mirrors A
+	fh.createErr = nil
+	if !a.vpnGroups.isStuck(dk, rkA) {
+		t.Fatal("A's removal is not recorded while the trigger mirrors it")
+	}
+	fh.delEcmpErr = errors.New("delete ecmp_path_map[1,0]: busy")
+	a.Apply(vpnEvent(prefix, "65000:2", "fd00:1:1:f01::", "fd00::2", true))
+	if _, ok := fh.v4created[prefix]; ok {
+		t.Fatal("the retirement did not remove the trigger")
+	}
+	if a.vpnGroups.isStuck(dk, rkA) || slices.Contains(a.vpnGroups.placed[rkA], 0) {
+		t.Fatal("A's record outlived the trigger, the last thing that held it")
+	}
+
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	for i := range bpf.EcmpMaxPaths { // the members, all ahead of A
+		a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", 10+i), fmt.Sprintf("fd00:1:1:1%02x::", i), fmt.Sprintf("fd00::%x", 10+i), false))
+	}
+	for color := uint32(101); color <= 104; color++ {
+		a.Apply(steeredA(color, false))
+	}
+	if n := len(a.vpnGroups.dests[dk].heldPolicies); n > 1 {
+		t.Errorf("%d SR Policies held for A, which no write since the trigger's removal had", n)
+	}
+}

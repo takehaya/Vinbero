@@ -178,10 +178,9 @@ type vpnGroupTable struct {
 	// it, in ascending order. stuck indexes the records kept only because
 	// the path's removal from that destination failed: once the destination
 	// is written without the path, or retired, they are dropped (settled).
-	// Its value is whether the data plane may hold the path (it was stamped);
-	// a path never written is kept only to retry a failed retirement.
+	// Its value is what in the data plane may hold the path.
 	placed map[vpnRouteKey][]uint32
-	stuck  map[vpnDestKey]map[vpnRouteKey]bool
+	stuck  map[vpnDestKey]map[vpnRouteKey]stuckHold
 	ecmp   ecmpOps
 	logger *zap.Logger
 
@@ -206,6 +205,21 @@ type vpnGroupTable struct {
 	refused map[bgp.Family]struct{}
 	replay  map[bgp.Family]struct{}
 }
+
+// stuckHold is what in the data plane may hold a path whose removal from a
+// destination is still to be retried, each value covering less than the next.
+type stuckHold uint8
+
+const (
+	// holdsNothing: the path was never written; the record is kept only to
+	// retry a failed retirement.
+	holdsNothing stuckHold = iota
+	// holdsTrigger: the group was written without the path, but the trigger
+	// in place mirrors it. Removing the trigger leaves nothing of the path.
+	holdsTrigger
+	// holdsGroup: the group, or a replace of it that failed, may hold it.
+	holdsGroup
+)
 
 // vpnEvicted is a path upsert pushed out of a destination at maxPathsPerDest
 // to make room for one that comes before it.
@@ -246,7 +260,7 @@ func newVPNGroupTable(ecmp ecmpOps, localASN uint32, logger *zap.Logger) *vpnGro
 	return &vpnGroupTable{
 		dests:    make(map[vpnDestKey]*vpnDest),
 		placed:   make(map[vpnRouteKey][]uint32),
-		stuck:    make(map[vpnDestKey]map[vpnRouteKey]bool),
+		stuck:    make(map[vpnDestKey]map[vpnRouteKey]stuckHold),
 		refused:  make(map[bgp.Family]struct{}),
 		replay:   make(map[bgp.Family]struct{}),
 		ecmp:     ecmp,
@@ -273,35 +287,42 @@ func (t *vpnGroupTable) isStuck(dk vpnDestKey, rk vpnRouteKey) bool {
 // stuckHeld reports whether rk stays placed in dk to retry the removal of a
 // path the data plane may hold.
 func (t *vpnGroupTable) stuckHeld(dk vpnDestKey, rk vpnRouteKey) bool {
-	return t.stuck[dk][rk]
+	return t.stuck[dk][rk] != holdsNothing
 }
 
 // stick records that rk stays placed in dk only to retry its removal, and
-// whether the data plane may hold the path (held), which an earlier record
-// of a held path keeps true.
-func (t *vpnGroupTable) stick(dk vpnDestKey, rk vpnRouteKey, held bool) {
+// what may hold the path (hold), which an earlier record that says more keeps.
+func (t *vpnGroupTable) stick(dk vpnDestKey, rk vpnRouteKey, hold stuckHold) {
 	if t.stuck[dk] == nil {
-		t.stuck[dk] = map[vpnRouteKey]bool{}
+		t.stuck[dk] = map[vpnRouteKey]stuckHold{}
 	}
-	t.stuck[dk][rk] = t.stuck[dk][rk] || held
+	t.stuck[dk][rk] = max(t.stuck[dk][rk], hold)
+}
+
+// drop forgets the record of rk in dk and its placement there.
+func (t *vpnGroupTable) drop(dk vpnDestKey, rk vpnRouteKey) {
+	t.setPlaced(rk, slices.DeleteFunc(slices.Clone(t.placed[rk]), func(v uint32) bool { return v == dk.vrf }))
+	t.unstick(dk, rk)
 }
 
 // dropUnheld drops the records of dk kept only to retry its retirement, those
 // of paths the data plane cannot hold, now that dk has a path again.
 func (t *vpnGroupTable) dropUnheld(dk vpnDestKey) {
-	for rk, held := range t.stuck[dk] {
-		if held {
-			continue
+	for rk, hold := range t.stuck[dk] {
+		if hold == holdsNothing {
+			t.drop(dk, rk)
 		}
-		t.setPlaced(rk, slices.DeleteFunc(slices.Clone(t.placed[rk]), func(v uint32) bool { return v == dk.vrf }))
-		t.unstick(dk, rk)
 	}
 }
 
-// stamped reports whether dk holds pk's path and the data plane may hold it.
-func (t *vpnGroupTable) stamped(dk vpnDestKey, pk vpnPathKey) bool {
-	d := t.dests[dk]
-	return d != nil && d.paths[pk] != nil && d.paths[pk].stamped
+// triggerRemoved drops the records of dk that only the trigger held, now that
+// the trigger is gone.
+func (t *vpnGroupTable) triggerRemoved(dk vpnDestKey) {
+	for rk, hold := range t.stuck[dk] {
+		if hold == holdsTrigger {
+			t.drop(dk, rk)
+		}
+	}
 }
 
 // unstick forgets that: rk's removal from dk succeeded, or rk was placed
@@ -315,14 +336,15 @@ func (t *vpnGroupTable) unstick(dk vpnDestKey, rk vpnRouteKey) {
 
 // settled drops the records kept to retry a removal from dk, now that the
 // data plane holds dk without those paths, or not at all. The record of a path
-// keep reports, one the trigger in place still mirrors, stays.
+// keep reports, one the trigger in place still mirrors, stays as held by the
+// trigger alone: the group was just written without it.
 func (t *vpnGroupTable) settled(dk vpnDestKey, keep func(vpnPathKey) bool) {
-	for rk := range t.stuck[dk] {
+	for rk, hold := range t.stuck[dk] {
 		if keep != nil && keep(rk.path) {
+			t.stuck[dk][rk] = min(hold, holdsTrigger)
 			continue
 		}
-		t.setPlaced(rk, slices.DeleteFunc(slices.Clone(t.placed[rk]), func(v uint32) bool { return v == dk.vrf }))
-		t.unstick(dk, rk)
+		t.drop(dk, rk)
 	}
 }
 
@@ -581,6 +603,20 @@ func (d *vpnDest) writtenWithout(gen uint64, k vpnPathKey) bool {
 	return d.groupWrites != gen && !d.triggerNames(k)
 }
 
+// holdAfter is what may hold a path that left d, stamped when it did, after a
+// reconcile that started at the group write count gen and did not complete: a
+// group written since holds nothing of it, so only the trigger can.
+func (d *vpnDest) holdAfter(gen uint64, stamped bool) stuckHold {
+	switch {
+	case !stamped:
+		return holdsNothing
+	case d.groupWrites != gen:
+		return holdsTrigger
+	default:
+		return holdsGroup
+	}
+}
+
 func (d *vpnDest) members() []*vpnPath {
 	return selectVPNMembers(d.paths)
 }
@@ -829,6 +865,7 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		d.triggerWritten, d.triggerSteer = false, nil
 		a.vpnGroups.freed = true
 	}
+	a.vpnGroups.triggerRemoved(dk)
 	// The trigger goes first: while the group still exists a stale trigger
 	// forwards correctly, whereas deleting the group first would leave the
 	// trigger resolving to its fallback segments for no reason. The prober
