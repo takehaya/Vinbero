@@ -144,6 +144,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 | `__noinline` の関数に、ある呼び出しでは RO マップの値を、別の呼び出しでは自分のバッファを同じ引数で渡し、関数が引数を通して書く (引数どうしの関係や、引数と一緒に渡したフラグは追わない) | 関数を用途ごとに分けるか `__always_inline` にする |
 | 関数に stack の構造体を渡して pointer を書かせ、clang がその構造体と、RO マップの pointer を入れた別の構造体を同じ位置に置く (関数が呼び出し元の stack に書いた値は、前の値に足したものとして扱う) | pointer は戻り値で返すか、関数を `__always_inline` にする |
 | stack の `__u64` の配列を変数の添字で読んだ値を、自分のマップの offset に足して書く (stack に退避したどの pointer でもあり得るものとして扱う) | 添字が変数になる配列は `__u32` にするか、自分のマップに置く |
+| 1 つの `bpf_map_peek_elem` の呼び出しに、ある経路では Bloom filter と RO マップの値を、別の経路では queue や stack のマップと自分のバッファを渡す (マップと値の組を経路ごとには区別しない) | 経路ごとに、そのマップで `bpf_map_peek_elem` を呼ぶ |
 | lookup に失敗した NULL を stack に退避し、読み戻して数値として使う。2 つの lookup の結果が合流した後に退避した場合と、退避した位置より低いアドレスの stack を helper の出力先に渡した場合は、0 との比較が退避した写しに及ばない | NULL の代わりに定数の 0 を使う |
 
 entry body で書き込み先を解決できない場合 (kfunc が返した pointer など) は保守的に reject しますが、subprogram 内で未解決の書き込みは対象外です。パケットへの書き込みも entry body では解決できない書き込みになるため、パケットを書き換える処理は `__noinline` の subprogram に置きます (`sdk/examples/plugin-end/` の `plugin_end_process`)。CLI (`vbctl plugin validate`) は常に enforce で動き、サーバー側は段階導入のため `settings.validate.ro_enforce` で `warn` (audit ログのみ、デフォルト) と `enforce` (RPC 拒否) を切替できます。BPF stack (`R10` = frame pointer) への書き込みはローカル変数のためのもので map 書込ではないので除外されます。
