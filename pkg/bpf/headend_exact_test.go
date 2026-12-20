@@ -166,6 +166,31 @@ func TestHeadendDeleteExistedWithForeignOwnerRecord(t *testing.T) {
 	}
 }
 
+// On a kernel whose NextKey is not exact, a delete that conflicts with the
+// owner record of another producer reports the conflict without telling a
+// missing entry apart, which would take a walk per deleted prefix.
+func TestHeadendDeleteConflictWithoutExactNextKey(t *testing.T) {
+	m := headendTestOps(t)
+	exact := lpmNextKeyExact
+	lpmNextKeyExact = func() bool { return false }
+	t.Cleanup(func() { lpmNextKeyExact = exact })
+	const prefix = "2001:db8:1::/48"
+	if err := m.CreateHeadendV6(prefix, &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
+		t.Fatal(err)
+	}
+	key, err := BuildHeadendV6Key(0, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The record alone, as an interrupted delete leaves it.
+	if err := m.objs.HeadendV6Map.Delete(key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.DeleteHeadendV6Existed(0, prefix, OwnerRPC); !errors.Is(err, ErrEntryOwnerMismatch) {
+		t.Errorf("delete with a foreign record: %v, want ErrEntryOwnerMismatch", err)
+	}
+}
+
 // The prune a full plugin reconcile runs scans the owner maps. It used to
 // scan under headendLifecycle, so every reconcile held up the writes of
 // other producers (BGP) for the whole scan. With nothing to remove it now

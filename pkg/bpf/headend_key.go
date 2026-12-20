@@ -170,11 +170,14 @@ func deleteHeadendKey(main *ebpf.Map, owners *entryOwnerMap, key any, requester 
 // deleteHeadendExact is deleteHeadendKey for a caller that tells a missing
 // entry from a deleted one. An owner record of another producer without an
 // entry (what an interrupted delete leaves) is a missing entry too, not an
-// ownership conflict; the record stays for its owner. The caller holds
-// headendLifecycle.
+// ownership conflict; the record stays for its owner. On a kernel whose
+// LPM NextKey is not exact (lpmNextKeyExact) telling the two apart takes
+// a walk of the keys, and a batch delete of many entries of another
+// producer would walk once per entry, so there every conflict with the
+// record is reported. The caller holds headendLifecycle.
 func deleteHeadendExact[K comparable](main *ebpf.Map, owners *entryOwnerMap, key *K, requester OwnerTag, family string) (bool, error) {
 	existed, err := deleteHeadendKey(main, owners, key, requester, false, family)
-	if !errors.Is(err, ErrEntryOwnerMismatch) {
+	if !errors.Is(err, ErrEntryOwnerMismatch) || !lpmNextKeyExact() {
 		return existed, err
 	}
 	_, lookupErr := lookupHeadendExact(main, key, family)
