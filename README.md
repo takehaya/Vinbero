@@ -95,7 +95,9 @@ hosts can reach.
 > host, an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 <host>`) also works with the
 > default, unless `vinberod` runs in a container or network namespace of its
 > own. A client on the same host that connects to `[::1]` or to an interface
-> address has to use `127.0.0.1`. An explicit `bind` works as before.
+> address has to use `127.0.0.1`; so does the CLI
+> (`VINBERO_SERVER=http://127.0.0.1:8080`) where `localhost` is only `::1`. An
+> explicit `bind` works as before.
 
 See [`docs/design/ja/configuration.md`](./docs/design/ja/configuration.md) for
 the full field reference and [`docs/design/ja/persistence.md`](./docs/design/ja/persistence.md)
