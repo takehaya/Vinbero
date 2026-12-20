@@ -20,10 +20,12 @@ var bashCompletionPackage = "/usr/share/bash-completion/bash_completion"
 
 func interactiveShells() []interactiveShell {
 	bash := `PS1='$ '
+set -o emacs
 bind 'set bell-style none'
 bind -x '"\C-x\C-r": printf "%s\n" "$READLINE_LINE" >"$HOME/line"'
 `
 	zsh := `PS1='$ '
+bindkey -e
 autoload -Uz compinit && compinit -u -D
 __line() { print -r -- "$BUFFER" >"$HOME/line" }
 zle -N __line
@@ -107,6 +109,7 @@ func TestRealTabCompletes(t *testing.T) {
 			{"redirection", "", p + " 2>/dev/null sid de\t", p + " 2>/dev/null sid delete"},
 			{"redirection to a name with a colon", "", p + " >out:1 sid de\t", p + " >out:1 sid delete"},
 			{"number before a redirection", "", p + " --server 2 > out sid de\t", p + " --server 2 > out sid delete"},
+			{"two redirections", "", p + " </dev/null 2>/dev/null <a<b sid de\t", p + " </dev/null 2>/dev/null <a<b sid delete"},
 			{"file name of a redirection", "touch unique-name", p + " sid > uniq\t", p + " sid > unique-name"},
 			{"after an unknown user name", "", p + " --server ~nobody-here sid de\t", p + " --server ~nobody-here sid delete"},
 			{"set -u", "set -u", p + " sid de\t", p + " sid delete"},
@@ -142,6 +145,20 @@ func TestRealBashTabCompletes(t *testing.T) {
 	}
 }
 
+// A word may use the shell's last regular expression match, and TAB keeps it.
+// bash-completion 2 itself overwrites it.
+func TestRealBashTabKeepsTheLastMatch(t *testing.T) {
+	for _, sh := range interactiveShells() {
+		if sh.name != "bash without bash-completion" {
+			continue
+		}
+		line := testProg + " ${BASH_REMATCH[1]} de"
+		if got := typeTab(t, sh, "[[ sid =~ ^(sid)$ ]]", line+"\t"); got != line+"lete" {
+			t.Errorf("TAB in %q left %q, want %q", line, got, line+"lete")
+		}
+	}
+}
+
 // The words of the line are expanded only where that runs nothing.
 func TestRealTabRunsNoSubstitution(t *testing.T) {
 	const sub = "$(touch side-effect)"
@@ -153,6 +170,7 @@ func TestRealTabRunsNoSubstitution(t *testing.T) {
 			`"` + sub + `" de`, "`touch side-effect` de", "$((" + `a[` + sub + `]` + ")) de", "$((x)) de", "${y:-" + sub + "} de",
 			`"$a[x]" de`, "$a[x] de", "${a[x]} de", "<(touch side-effect) de",
 			"-- " + sub + "/", `-- "` + sub + `/`, "-- ${y:-" + sub + "}/", "-- $a[x]/", "-- ${a[x]}/", "-- $[x]/", "-- ${x@P}/", "-- `touch side-effect`/",
+			`-- "it's ` + sub + "/", "-- 'a'" + sub + "/", `-- $'a\'b'` + sub + "/", `-- "a"'b'"` + sub + "/",
 		} {
 			t.Run(sh.name+"/"+words, func(t *testing.T) {
 				typeTab(t, sh, setup, p+" sid "+words+"\t\t")
@@ -163,13 +181,17 @@ func TestRealTabRunsNoSubstitution(t *testing.T) {
 
 // Without candidates the shells complete a file name.
 func TestRealTabCompletesFileNames(t *testing.T) {
-	const setup = "mkdir dir; touch dir/unique-name; bindkey '^I' complete-word 2>/dev/null"
+	const setup = "mkdir dir '${a-b}'; touch dir/unique-name '${a-b}/unique-name'; bindkey '^I' complete-word 2>/dev/null"
 	for _, sh := range interactiveShells() {
-		for _, dir := range []string{"dir", "~/dir", "$HOME/dir", "${HOME}/dir"} {
+		for _, dir := range []string{"dir", "~/dir", "$HOME/dir", "${HOME}/dir", "'${a-b}"} {
 			t.Run(sh.name+"/"+dir, func(t *testing.T) {
 				line := testProg + " sid delete -- " + dir + "/uniq"
-				if got := typeTab(t, sh, setup, line+"\t"); got != line+"ue-name" {
-					t.Errorf("TAB in %q left %q, want %q", line, got, line+"ue-name")
+				want := line + "ue-name"
+				if strings.HasPrefix(dir, "'") {
+					want += "'"
+				}
+				if got := typeTab(t, sh, setup, line+"\t"); got != want {
+					t.Errorf("TAB in %q left %q, want %q", line, got, want)
 				}
 			})
 		}
@@ -194,6 +216,8 @@ func TestRealTabResolvesTheProgram(t *testing.T) {
 			{"tilde", "", "~/bin/" + p, false},
 			{"quoted variable", "", `"$HOME"/bin/` + p, false},
 			{"variables in braces", link("$HOME/alt") + "dir=alt", `"${HOME}/${dir}"/` + p, false},
+			{"number sign and dollar", link("$HOME/a#1/b$"), "~/a#1/b$/" + p, false},
+			{"quoted dollar", link("$HOME/b$"), `"$HOME/b$"/` + p, false},
 			{"quoted parentheses", link("$HOME/my tools (dev)"), `"$HOME/my tools (dev)"/` + p, false},
 			{"escapes", link("$HOME/my tools, 道具"), `~/my\ tools,\ 道具/` + p, false},
 			{"variable named like a local of the script", link("alt") + "word=./alt cur=./alt", "$word/../$cur/" + p, false},
@@ -248,7 +272,7 @@ func TestRealTabAfterDoubleDashDoesNotRunTheCommand(t *testing.T) {
 		for _, keys := range []string{
 			p + " sid delete --trigger-prefix fc00::1/128 --\t\t",
 			p + " sid delete --trigger-prefix fc00::1/128 -- \t\t",
-			p + " sid delete -- --trigger-prefix fc00::1/128" + left(26) + "\t\t",
+			p + " sid delete --trigger-prefix fc00::1/128 -- --vrf" + left(3) + "\t\t",
 		} {
 			t.Run(sh.name+"/"+keys, func(t *testing.T) {
 				typeTab(t, sh, "", keys)

@@ -15,21 +15,30 @@ compdef _{{prog}} {{prog}}
 # Matches a word whose expansion runs nothing: plain characters, backslash
 # escapes, quotes, and $name, ${name} or ${name[@]} outside single quotes. A "~"
 # at its start expands too. No other "[" may follow a name: zsh evaluates the
-# subscript, which can run a substitution in the value of a variable.
-__vinbero_completion_safe_word='^([^][:space:]'\''"\\$`;&|<>(){}*?#^[]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\})*"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\})+$'
+# subscript, which can run a substitution in the value of a variable. A "$" is
+# itself before "/" and at the end of the word or of the quotes.
+__vinbero_completion_safe_word='^([^][:space:]'\''"\\$`;&|<>(){}*?[]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$/)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$/)+\$?$'
 
-# Matches a word that _files would evaluate beyond $name, ${name} and ${name[1]}.
-__vinbero_completion_unsafe_path='`|\$([[(]|[A-Za-z0-9_]+\[([^0-9]|[0-9]+[^]0-9])|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}]))))'
+# Matches a word that _files would evaluate beyond $name, ${name} and
+# ${name[1]}: what quotes do not make literal.
+__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|[A-Za-z0-9_]+\[([^0-9]|[0-9]+[^]0-9])|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))'
 
 __{{prog}}_append() {
 	__vinbero_completion_args+=("$@")
 }
 
+# __{{prog}}_matches reports whether the word $1 matches the pattern $2. The
+# subshell keeps the user's MATCH and match, which a word may use.
+__{{prog}}_matches() {
+	setopt localoptions norematchpcre
+	( [[ $1 =~ $2 ]] )
+}
+
 # __{{prog}}_expand appends the fields of the word $1 to __vinbero_completion_args,
 # or the word as typed when its expansion could run something or fails.
 __{{prog}}_expand() {
-	setopt localoptions norematchpcre
-	if [[ $1 =~ $__vinbero_completion_safe_word ]] && eval "__{{prog}}_append $1" 2>/dev/null; then
+	setopt localoptions noglob # "#" and "^" are patterns in zsh's completion
+	if __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" && eval "__{{prog}}_append $1" 2>/dev/null; then
 		return
 	fi
 	__vinbero_completion_args+=("$1")
@@ -38,13 +47,12 @@ __{{prog}}_expand() {
 # __{{prog}}_candidates prints the program's candidates for the word $1 under the
 # cursor, with the words before it from $2 on. It runs in a subshell.
 __{{prog}}_candidates() {
-	setopt localoptions norematchpcre
 	local __vinbero_completion_cur=$1 __vinbero_completion_raw=$2 __vinbero_completion_prog __vinbero_completion_word
 	local -a __vinbero_completion_args
 	shift 2
 	# The program word must expand to one word, else the line runs another
 	# program. zsh has replaced an alias by its text before it completes.
-	[[ $__vinbero_completion_raw =~ $__vinbero_completion_safe_word ]] || return 0
+	__{{prog}}_matches "$__vinbero_completion_raw" "$__vinbero_completion_safe_word" || return 0
 	__{{prog}}_expand "$__vinbero_completion_raw"
 	(( ${#__vinbero_completion_args} == 1 )) || return 0
 	__vinbero_completion_prog=${__vinbero_completion_args[1]}
@@ -68,7 +76,6 @@ __{{prog}}_candidates() {
 }
 
 _{{prog}}() {
-	setopt localoptions norematchpcre
 	local -a __vinbero_completion_opts
 	local __vinbero_completion_word
 	# With interactive_comments the rest of a line from a word that starts with
@@ -84,7 +91,7 @@ _{{prog}}() {
 
 	if [[ "${__vinbero_completion_opts[1]}" != "" ]]; then
 		_describe 'values' __vinbero_completion_opts
-	elif [[ ${words[CURRENT]} =~ $__vinbero_completion_unsafe_path ]]; then
+	elif __{{prog}}_matches "${words[CURRENT]}" "$__vinbero_completion_unsafe_path"; then
 		return 1
 	else
 		_files

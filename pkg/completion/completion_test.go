@@ -155,6 +155,7 @@ func tabEnvironment(t *testing.T) (dir string, env []string, ranFile string) {
 		name, _, _ := strings.Cut(kv, "=")
 		switch {
 		case name == "0", name == "BASH_ENV", name == "ENV", name == "ZDOTDIR", name == "SHELL",
+			name == "INPUTRC", name == "EDITOR", name == "VISUAL", // set the editing mode
 			strings.HasPrefix(name, "COMPLETION_TEST_"), strings.HasPrefix(name, "VINBERO_"):
 			continue
 		}

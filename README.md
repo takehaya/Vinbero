@@ -153,12 +153,12 @@ eval "$(vinbero completion zsh)"
 
 Both need the completion of the shell itself. In zsh, run `autoload -Uz compinit && compinit` first. In bash, the `bash-completion` package is optional.
 
-If you keep the output in a file instead, write it again after an upgrade.
+If you keep the output in a file instead, write it again after an upgrade. With the old file, TAB can still evaluate the line.
 
 TAB does not run the command line you are typing, so the words before the cursor are not evaluated:
 
 - Quotes, backslashes, `~`, `$name`, `${name}` and `${name[@]}` are understood, and in bash also braces and file name patterns.
-- Anything else, such as `$(...)`, backticks, `$((...))`, `${name:-value}` or `$1`, is taken as typed. If such a word stands for a subcommand or for several words, the candidates after it are those of the wrong command. If it is in the path of `vinbero` itself, there are none.
+- Anything else, such as `$(...)`, backticks, `$((...))`, `${name:-value}`, `$1` or bash's `$"..."`, is taken as typed. If such a word stands for a subcommand or for several words, the candidates after it are those of the wrong command. If it is in the path of `vinbero` itself, there are none.
 - A word under the cursor that holds a substitution or arithmetic is not completed to a file name.
 
 Three cases are outside the reach of the completion script:

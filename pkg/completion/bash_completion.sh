@@ -28,8 +28,9 @@ __{{prog}}_split() {
         fi
         rest=${rest#"$piece"}
         if [[ $piece == [\<\>]* ]]; then
-            # The number in "2>" belongs to the redirection.
-            if [[ -n $gap || $n -eq 0 || ${words[n]} == *[!0-9]* ]]; then
+            # The number in "2>" belongs to the redirection. The next word takes
+            # the place of a redirection before this one.
+            if [[ -z $redirection && ( -n $gap || $n -eq 0 || ${words[n]} == *[!0-9]* ) ]]; then
                 n=$((n + 1))
             fi
             words[n]=
@@ -52,21 +53,28 @@ __{{prog}}_split() {
 
 # Matches a word whose expansion runs nothing: plain characters, which may form
 # braces or a file name pattern, backslash escapes, quotes, and $name, ${name}
-# or ${name[@]} outside single quotes. A "~" at its start expands too.
-__vinbero_completion_safe_word='^([^[:space:]'\''"\\$`;&|<>()#]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\})*"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\})+$'
+# or ${name[@]} outside single quotes. A "~" at its start expands too. A "$" is
+# itself before "/" and at the end of the word or of the quotes.
+__vinbero_completion_safe_word='^([^[:space:]'\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$/)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$/)+\$?$'
 
 # Matches a word that bash, when it completes a file name, would evaluate beyond
-# $name, ${name} and ${name[0]}.
-__vinbero_completion_unsafe_path='`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}]))))'
+# $name, ${name} and ${name[0]}: what quotes do not make literal.
+__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))'
 
 __{{prog}}_append() {
     __vinbero_completion_args+=("$@")
 }
 
+# __{{prog}}_matches reports whether the word $1 matches the pattern $2. The
+# subshell keeps the user's BASH_REMATCH, which a word may use.
+__{{prog}}_matches() {
+    ( [[ $1 =~ $2 ]] )
+}
+
 # __{{prog}}_expand appends the fields of the word $1 to __vinbero_completion_args,
 # or the word as typed when its expansion could run something or fails.
 __{{prog}}_expand() {
-    if [[ $1 =~ $__vinbero_completion_safe_word ]] && eval "__{{prog}}_append $1"; then
+    if __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" && eval "__{{prog}}_append $1"; then
         return 0
     fi
     __vinbero_completion_args+=("$1")
@@ -85,7 +93,7 @@ __{{prog}}_candidates() {
     # program. When it expands to itself it may be an alias, which only a word
     # as typed in a command line resolves.
     __vinbero_completion_args=()
-    [[ $__vinbero_completion_raw =~ $__vinbero_completion_safe_word ]] || return 0
+    __{{prog}}_matches "$__vinbero_completion_raw" "$__vinbero_completion_safe_word" || return 0
     __{{prog}}_expand "$__vinbero_completion_raw"
     [[ ${#__vinbero_completion_args[@]} -eq 1 ]] || return 0
     __vinbero_completion_prog=${__vinbero_completion_args[0]}
@@ -145,7 +153,7 @@ __{{prog}}_bash_autocomplete() {
             fi
         done <<<"$(__{{prog}}_candidates "$cur" "${words[@]}" 2>/dev/null)"
         # Without candidates bash completes a file name. bash 3.2 has no compopt.
-        if [[ $cur =~ $__vinbero_completion_unsafe_path ]]; then
+        if __{{prog}}_matches "$cur" "$__vinbero_completion_unsafe_path"; then
             compopt +o bashdefault +o default 2>/dev/null
         fi
         return 0
