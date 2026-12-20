@@ -464,13 +464,9 @@ func evpnAdTrigger(rd, esi string, etag uint32) string {
 	return fmt.Sprintf("rd=%s esi=%s etag=%d", rd, esi, etag)
 }
 
-// protoToAdvertiseEvpnMac validates a BgpEvpnMac advertise request and
-// converts it to a bgp.EVPNRoute. The SID / next-hop IPv6 checks happen in the
-// encoder; the MAC and optional ESI are validated here so a bad request is a
-// per-item error rather than a controller failure.
 // evpnSIDStructure returns the SID Structure an EVPN route advertises for
-// sid: the lengths of the registered locator that contains it, zero when
-// none does. A receiver takes the advertising PE's outer source from the
+// sid: the lengths of the registered locator it belongs to, zero when there
+// is none. A receiver takes the advertising PE's outer source from the
 // locator length in it, and assumes /48 without one. End.DT2U and End.DT2M
 // carry no argument, so ArgumentLen is 0 as for End.DT4 / End.DT6.
 func (s *BgpRouteServer) evpnSIDStructure(sid string) bgp.SIDStructure {
@@ -479,6 +475,10 @@ func (s *BgpRouteServer) evpnSIDStructure(sid string) bgp.SIDStructure {
 	return st
 }
 
+// protoToAdvertiseEvpnMac validates a BgpEvpnMac advertise request and
+// converts it to a bgp.EVPNRoute. The SID / next-hop IPv6 checks happen in the
+// encoder; the MAC and optional ESI are validated here so a bad request is a
+// per-item error rather than a controller failure.
 func protoToAdvertiseEvpnMac(m *v1.BgpEvpnMac) (bgp.EVPNRoute, error) {
 	hw, err := net.ParseMAC(m.GetMac())
 	if err != nil {

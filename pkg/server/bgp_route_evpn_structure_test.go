@@ -60,3 +60,30 @@ func TestBgpAdvertiseEvpn_SIDStructureFromLocator(t *testing.T) {
 		t.Errorf("RT1 = %+v, want structure %+v", fe.adPushed, want)
 	}
 }
+
+// With nested locators the structure is that of the locator the SID was
+// allocated from, not of the longer one that also contains it.
+func TestSIDStructureFromLocators_PrefersTheAllocatingLocator(t *testing.T) {
+	locs := locator.NewManager()
+	for _, l := range []locator.Locator{
+		{Name: "A", Prefix: netip.MustParsePrefix("fd00:1:2::/48"), BlockLen: 32, NodeLen: 16, ArgumentLen: 64},
+		{Name: "B", Prefix: netip.MustParsePrefix("fd00:1:2:10::/64"), BlockLen: 48, NodeLen: 16, ArgumentLen: 48},
+	} {
+		l.FunctionLen, l.Behavior = 16, locator.BehaviorClassic
+		l.FunctionAutoStart, l.FunctionAutoEnd = 0x10, 0xfffe
+		if err := locs.Add(&l); err != nil {
+			t.Fatalf("add locator %s: %v", l.Name, err)
+		}
+	}
+	if got := sidStructureFromLocators("fd00:1:2:10::", locs); got.LocatorBlockLen != 48 {
+		t.Errorf("unallocated SID: structure = %+v, want the longest locator's", got)
+	}
+	function := uint32(0x10)
+	sid, _, err := locs.AllocateSID("A", &function)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sidStructureFromLocators(sid.String(), locs); got.LocatorBlockLen != 32 {
+		t.Errorf("SID %s allocated from A: structure = %+v, want A's", sid, got)
+	}
+}
