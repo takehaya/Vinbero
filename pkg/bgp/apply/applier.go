@@ -459,7 +459,7 @@ func (a *Applier) removeVPNPath(dk vpnDestKey, pk vpnPathKey) (bool, stuckHold) 
 	ok := a.reconcileVPNGroup(dk, d) || a.vpnGroups.dests[dk] == nil ||
 		(len(d.paths) > 0 && old != nil && !old.stamped) || d.writtenWithout(gen, pk)
 	a.vpnGroups.roomAfterRemoval(dk)
-	return ok, d.holdAfter(gen, old != nil && old.stamped)
+	return ok, d.holdAfter(gen, old)
 }
 
 // removeVPNRoute takes one received path out of every VRF it is placed in
@@ -635,6 +635,7 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	// whose removal is still to be retried.
 	rk := vpnRouteKey{family: dk.family, prefix: dk.prefix, path: pk}
 	path.stamped = (old != nil && old.stamped) || a.vpnGroups.stuckHeld(dk, rk)
+	path.grouped = (old != nil && old.grouped) || a.vpnGroups.stuck[dk][rk] == holdsGroup
 	d, evicted, ok := a.vpnGroups.upsert(dk, pk, path)
 	if !ok {
 		// Refused by a bound. The reference just taken would otherwise pin
@@ -658,7 +659,7 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	written := a.reconcileVPNGroup(dk, d)
 	if evicted != nil {
 		// Only a path the data plane may still hold has a removal to retry.
-		a.evictVPNPath(dk, evicted.key, written || d.writtenWithout(gen, evicted.key), d.holdAfter(gen, evicted.path.stamped))
+		a.evictVPNPath(dk, evicted.key, written || d.writtenWithout(gen, evicted.key), d.holdAfter(gen, evicted.path))
 	}
 	return true
 }

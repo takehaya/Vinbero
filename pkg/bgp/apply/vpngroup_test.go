@@ -1212,3 +1212,32 @@ func TestVPNGroup_RecordOfATriggerOnlyPathGoesWithTheTrigger(t *testing.T) {
 		t.Errorf("%d SR Policies held for A, which no write since the trigger's removal had", n)
 	}
 }
+
+// A path that only the trigger mirrors, the group having been written without
+// it, is held by the trigger alone also when it leaves while the group write
+// fails: the group never had it. So the retirement that removes the trigger
+// leaves nothing of it, also while the group delete keeps failing.
+func TestVPNGroup_PathTheTriggerAloneHoldsLeavingWhileTheGroupFails(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	dk := vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	rkA := vpnRouteKey{family: bgp.FamilyVPNv4, prefix: prefix, path: vpnPathKey{rd: "65000:1", source: bgp.PathSource{Peer: netip.MustParseAddr("fd00::1")}}}
+
+	fh.createErr = errors.New("headend map busy")
+	// The same SID under an RD that comes first: the group holds B alone.
+	a.Apply(vpnEvent(prefix, "65000:0", "fd00:1:1:a::", "fd00::2", false))
+	fh.createErr = nil
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	fh.putEcmpErr = nil
+	fh.delEcmpErr = errors.New("delete ecmp_path_map[1,0]: busy")
+	a.Apply(vpnEvent(prefix, "65000:0", "fd00:1:1:a::", "fd00::2", true))
+	if _, ok := fh.v4created[prefix]; ok {
+		t.Fatal("the retirement did not remove the trigger")
+	}
+	if a.vpnGroups.isStuck(dk, rkA) || slices.Contains(a.vpnGroups.placed[rkA], 0) {
+		t.Error("A's record outlived the trigger, the only entry that held A")
+	}
+}

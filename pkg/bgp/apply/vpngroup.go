@@ -84,6 +84,12 @@ type vpnPath struct {
 	// waits for the removal from the destination of a version the data plane
 	// may hold (vpnGroupTable.stuck): that version may still be written.
 	stamped bool
+	// grouped records the part of stamped that is the group's: the path is a
+	// member of the group as last written, or of a replace that failed, or a
+	// new version of such a path, or of one whose removal the group may still
+	// owe (holdsGroup). A path stamped but not grouped is held by the trigger
+	// alone.
+	grouped bool
 }
 
 type vpnDest struct {
@@ -560,10 +566,10 @@ func (t *vpnGroupTable) remove(dk vpnDestKey, pk vpnPathKey) (*vpnDest, *vpnPath
 // other path.
 func (d *vpnDest) stampOnly(ms []*vpnPath) {
 	for _, p := range d.paths {
-		p.stamped = false
+		p.stamped, p.grouped = false, false
 	}
 	for _, m := range ms {
-		m.stamped = true
+		m.stamped, m.grouped = true, true
 	}
 }
 
@@ -571,10 +577,10 @@ func (d *vpnDest) stampOnly(ms []*vpnPath) {
 // data plane holds ms, and of the other paths only the one the trigger mirrors.
 func (d *vpnDest) stampGroup(ms []*vpnPath) {
 	for k, p := range d.paths {
-		p.stamped = d.triggerNames(k)
+		p.stamped, p.grouped = d.triggerNames(k), false
 	}
 	for _, m := range ms {
-		m.stamped = true
+		m.stamped, m.grouped = true, true
 	}
 }
 
@@ -603,17 +609,17 @@ func (d *vpnDest) writtenWithout(gen uint64, k vpnPathKey) bool {
 	return d.groupWrites != gen && !d.triggerNames(k)
 }
 
-// holdAfter is what may hold a path that left d, stamped when it did, after a
-// reconcile that started at the group write count gen and did not complete: a
-// group written since holds nothing of it, so only the trigger can.
-func (d *vpnDest) holdAfter(gen uint64, stamped bool) stuckHold {
+// holdAfter is what may hold p, a path that left d (nil when there was none),
+// after a reconcile that started at the group write count gen and did not
+// complete: a group written since holds nothing of it, so only the trigger can.
+func (d *vpnDest) holdAfter(gen uint64, p *vpnPath) stuckHold {
 	switch {
-	case !stamped:
+	case p == nil || !p.stamped:
 		return holdsNothing
-	case d.groupWrites != gen:
-		return holdsTrigger
-	default:
+	case p.grouped && d.groupWrites == gen:
 		return holdsGroup
+	default:
+		return holdsTrigger
 	}
 }
 
@@ -703,7 +709,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	d.installed = nil
 	if d.groupWritten {
 		for _, m := range ms {
-			m.stamped = true // a failed replace may leave it written
+			m.stamped, m.grouped = true, true // a failed replace may leave it written
 		}
 	}
 	if err := a.vpnGroups.ecmp.PutEcmpGroup(d.groupID, paths, owner); err != nil {
