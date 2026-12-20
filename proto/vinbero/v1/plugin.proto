@@ -174,7 +174,10 @@ message PluginAuxListRequest {
 
 message AuxIndexInfo {
   uint32 index = 1;
-  string owner = 2; // Persisted owner tag (e.g. "plugin:v1:endpoint:32").
+  // Persisted owner tag (e.g. "plugin:v1:endpoint:32"), or "reserved" for
+  // an index that SID entries refer to but that no one owns, which a start
+  // recovers from pinned maps of an older version and never persists.
+  string owner = 2;
 }
 
 message PluginAuxListResponse {

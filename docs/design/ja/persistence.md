@@ -396,11 +396,11 @@ Phase 2 で `aux_owner_map` (BPF ARRAY map) を `sid_aux_map` と同じ keyspace
 1. `aux_owner_map` を iterate して owner を再構築します。**独立 PluginAux も復元される**ため、SID に bind されていない索引も daemon 再起動を跨いで生存します。
 2. builtin の action (`EndpointPluginBase` 未満) を持つ `sid_function_map` の entry が参照する aux index に、`builtin` の owner タグが付いているかを確かめます。付いていない index が 1 つでもあれば起動を拒否します。
 
-builtin の action を持つ entry の aux は必ず vinberod が割り当て、割り当てる前に `aux_owner_map` に owner タグを書きます。タグが無いのは `aux_owner_map` からタグが失われたときだけです。
+builtin の action を持つ entry の aux は必ず vinberod が割り当て、割り当てる前に `aux_owner_map` に owner タグを書きます。タグが無いのは `aux_owner_map` からタグが失われたときです。SID が参照している plugin の aux を解放できた以前の版では、その index を後で得た builtin の SID のタグが、元の SID の削除で消えることもありました。どちらの場合も起動を止めます。
 
 plugin の範囲の action を持つ entry は確かめません。action からは aux の owner が分からないためです。control-plane plugin の local SID は plugin の slot を action に持ちますが、その aux は vinberod が割り当てます。
 
-plugin の範囲の entry が、タグの無い index や、ほかの entry も参照している `builtin` の index を参照していることがあります。SID が参照している plugin の aux を解放できた以前の版が残した状態です。このような index は `reserved` の所有として復元します。空きに戻すと別の SID に渡り、元の SID を削除したときにその SID の aux が消えるためです。また、control-plane plugin の SID をこの index のまま引き継ぐと、その decap の grant をもう一方の SID も使えるので、引き継がずに作り直します。`reserved` の index は SID の削除でも `vbctl plugin aux free` や `purge` でも解放せず、`aux_owner_map` にも書きません。参照する SID がすべて無くなった後の最初の起動で空きに戻ります。
+plugin の範囲の entry が、タグの無い index や、ほかの entry も参照している `builtin` の index を参照していることがあります。SID が参照している plugin の aux を解放できた以前の版が残した状態です。このような index は `reserved` の所有として復元します。空きに戻すと別の SID に渡り、元の SID を削除したときにその SID の aux が消えるためです。また、control-plane plugin の SID をこの index のまま引き継ぐと、その decap の grant をもう一方の SID も使えるので、引き継がずに作り直します。`reserved` の index は SID の削除でも `vbctl plugin aux free` や `purge` でも解放せず、`aux_owner_map` にも書きません。起動のたびに entry から決め直すので、参照する SID がすべて無くなった後の最初の起動で空きに戻り、`builtin` のタグを持ち、参照する SID が 1 つになった index は `builtin` に戻ります。`vbctl plugin aux list` では owner が `reserved` と表示されます。`reserved` の index の数だけ空きが減るので、`sid_function` の capacity に余裕が無い node では、起動の途中で SID を作れずに失敗することがあります。そのときは、`reserved` の index を参照している plugin の範囲の SID を削除してから、vinberod を起動し直してください。
 
 以前は `aux_owner_map` が空のとき、action が plugin の範囲なら plugin の owner と推して再構築していました。これでは control-plane plugin の local SID の aux に plugin の owner タグが付き、`vbctl plugin aux free` や `vbctl plugin aux purge` がその SID の aux を 0 で上書きして index を解放します。また、`RecoverAuxIndices` が失敗しても空の allocator で起動していたので、entry が参照している index を別の SID に払い出すことがありました。いまは owner を推さず、`aux_owner_map` を読めないときも起動を止めます。
 

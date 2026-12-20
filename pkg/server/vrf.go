@@ -511,7 +511,7 @@ func (s *VrfServer) sidReferenceRefusalLocked(ifindex uint32) string {
 	}
 	if granted {
 		return fmt.Sprintf("VRF is referenced by a plugin decap-VRF grant (aux index %d); "+
-			"the grant of a SID that was just changed is withdrawn within a few seconds, so retry if no SID uses this VRF", auxIdx)
+			"the grant of a SID that was just changed in place is withdrawn about a second later, and retried if that fails, so retry if no SID uses this VRF", auxIdx)
 	}
 	return ""
 }

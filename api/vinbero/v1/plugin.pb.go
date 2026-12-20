@@ -1202,7 +1202,10 @@ type AuxIndexInfo struct {
 	unknownFields protoimpl.UnknownFields
 
 	Index uint32 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
-	Owner string `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"` // Persisted owner tag (e.g. "plugin:v1:endpoint:32").
+	// Persisted owner tag (e.g. "plugin:v1:endpoint:32"), or "reserved" for
+	// an index that SID entries refer to but that no one owns, which a start
+	// recovers from pinned maps of an older version and never persists.
+	Owner string `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
 }
 
 func (x *AuxIndexInfo) Reset() {
