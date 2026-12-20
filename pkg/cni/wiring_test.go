@@ -254,6 +254,9 @@ type fakeDaemon struct {
 	// ready: the VRF and its binding are there; known: the VRF is, without
 	// a device.
 	ready, known bool
+	// ifindexOf, when set, finds the device EnsureVRF answers with, for tests
+	// with a VRF in the kernel.
+	ifindexOf func(vrf string) uint32
 	// bindErr, when set, is EnsureBinding's answer.
 	bindErr error
 }
@@ -277,7 +280,11 @@ func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) (
 	if err := f.r.hang(ctx, "vrf-create"); err != nil {
 		return 0, false, err
 	}
-	return 7, !f.known, f.r.do("rpc vrf-create %s %d", name, table)
+	ifindex := uint32(7)
+	if f.ifindexOf != nil {
+		ifindex = f.ifindexOf(name)
+	}
+	return ifindex, !f.known, f.r.do("rpc vrf-create %s %d", name, table)
 }
 func (f *fakeDaemon) DeleteVRF(_ context.Context, name string) error {
 	return f.r.do("rpc vrf-delete %s", name)
