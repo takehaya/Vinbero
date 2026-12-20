@@ -245,13 +245,21 @@ func (s *VrfServer) VrfCreate(
 		Created: make([]*v1.Vrf, 0),
 		Errors:  make([]*v1.OperationError, 0),
 	}
+	var done []string
 	for _, in := range req.Msg.Vrfs {
 		created, opErr := s.createOne(in)
 		if created != nil {
-			resp.Created = append(resp.Created, vrfToProto(*created))
+			done = append(done, created.Name)
 		}
 		if opErr != nil {
 			resp.Errors = append(resp.Errors, opErr)
+		}
+	}
+	// Read once all are done: a later item can take a port from the VRF of
+	// an earlier one.
+	for _, name := range done {
+		if v, ok := s.mgr.Get(name); ok {
+			resp.Created = append(resp.Created, vrfToProto(v))
 		}
 	}
 	// Also after an error: a device can be in place with its record unsaved.

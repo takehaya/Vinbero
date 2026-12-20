@@ -745,6 +745,47 @@ func TestVrfServer_Create(t *testing.T) {
 	}
 }
 
+// portMovingDeviceOps records members as pkg/netresource does: a port a create
+// names leaves the record of every other device.
+type portMovingDeviceOps struct {
+	*fakeVrfDeviceOps
+	members map[string][]string
+}
+
+func (o *portMovingDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev *bool, noUnreachable bool) (uint32, error) {
+	for dev := range o.members {
+		o.members[dev] = slices.DeleteFunc(o.members[dev], func(n string) bool { return slices.Contains(members, n) })
+	}
+	o.members[name] = append(o.members[name], members...)
+	return o.fakeVrfDeviceOps.CreateVrf(name, tableID, members, l3mdev, noUnreachable)
+}
+
+func (o *portMovingDeviceOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	vrfs = map[string][]string{}
+	for name, members := range o.members {
+		vrfs[name] = slices.Clone(members)
+	}
+	return vrfs, nil
+}
+
+// The answer is the state after the whole request: a port a later item takes
+// from the VRF of an earlier one is listed once.
+func TestVrfServer_CreateListsAMovedPortOnce(t *testing.T) {
+	s, _, dev := newTestVrfServerFull()
+	s.dev = &portMovingDeviceOps{fakeVrfDeviceOps: dev, members: map[string][]string{"vrf-a": {"eth1", "eth2"}}}
+	resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-a", TableId: 100}, {Name: "vrf-b", TableId: 200, Members: []string{"eth1"}}},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 0 || len(resp.Msg.Created) != 2 {
+		t.Fatalf("VrfCreate = %+v, %v, want two VRFs", resp, err)
+	}
+	for i, want := range [][]string{{"eth2"}, {"eth1"}} {
+		if got := resp.Msg.Created[i]; !slices.Equal(got.GetMembers(), want) {
+			t.Errorf("%s members = %v, want %v", got.GetName(), got.GetMembers(), want)
+		}
+	}
+}
+
 // no_unreachable_default reaches DeviceOps and VrfShow; unset, the device is
 // created with the unreachable default.
 func TestVrfServer_CreateNoUnreachableDefault(t *testing.T) {
