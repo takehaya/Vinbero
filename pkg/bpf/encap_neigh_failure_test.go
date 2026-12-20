@@ -392,8 +392,12 @@ func TestEncapNeighKeeperRescuesWithoutReleases(t *testing.T) {
 		k.Notify([]netip.Addr{b}) // written while the sweep runs
 		return nil, unix.ENOBUFS  // and a's lookup fails
 	}
-	if _, err := k.Sweep(); !errors.Is(err, unix.ENOBUFS) {
+	targets, err := k.Sweep()
+	if !errors.Is(err, unix.ENOBUFS) {
 		t.Fatalf("sweep whose dump failed: %v, want ENOBUFS", err)
+	}
+	if !slices.ContainsFunc(targets, func(t NeighTarget) bool { return t.key() == gw }) {
+		t.Errorf("the sweep returned %v, without the next hop %s it kept", targets, gw)
 	}
 	k.mu.Lock()
 	got, in := k.dests[b]

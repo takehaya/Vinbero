@@ -1114,7 +1114,6 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	defer k.syncWatchedLocked()
-	defer k.rescueDroppedLocked()
 	relink := k.takeLeftLocked(ev.relink)
 	aerr := k.adoptEarlierLocked()
 	k.walked = werr == nil
@@ -1155,6 +1154,7 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 		k.dropped[d] = k.dests[d]
 	}
 	err := k.resolveLocked(list, true, relink)
+	k.rescueDroppedLocked() // before the next hops are returned
 	if werr != nil {
 		werr = fmt.Errorf("%w: walk the encapsulation maps: %w", errNeedsSweep, werr)
 	}
