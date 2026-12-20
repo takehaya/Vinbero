@@ -105,7 +105,9 @@ func (s *builtinDeliveryState) keys() []string {
 // advertisement of a destination, and only the applier knows which paths share
 // one. So what it already has of the same family is sent again when it arrived
 // after a path delivered here, and nothing else is. The VPN applier keeps every
-// path of a prefix and needs no such repetition.
+// path of a prefix and needs no such repetition. The EVPN applier ignores the
+// repetition of a MAC route it holds: a MAC several PEs advertise goes to the
+// path delivered here even when a newer one was held.
 func (s *builtinDeliveryState) refresh(isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
 	var actions []bgp.RouteEvent
 	var deliveries []builtinArrival

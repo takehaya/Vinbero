@@ -286,6 +286,8 @@ unregister と forget の Refresh では behavior claim を保持し、その cl
 Refresh が built-in に渡すのは、委譲や claim の解放で扱いが変わった path だけで、到着した順に渡します。
 宛先ごとに最後の広告だけを残す applier があるため、VPN 以外の family では、渡した path より後に
 到着した同じ family の配送済みの path も、その順でもう一度渡します。
+EVPN の applier は保持中の MAC 経路の再送を無視するので、同じ MAC を複数の PE が広告し、その
+一部だけを委譲していた場合は、解放の後に古い PE の経路が残ることがあります。
 claim の解放そのものでは replay しません。
 解放後の live 更新、Refresh、RIB replay は現在の claim と delegation に従うため、保持中の独自 behavior の path も built-in に再配送され得ます。
 独自 path 自身の再広告は必要ありません。
