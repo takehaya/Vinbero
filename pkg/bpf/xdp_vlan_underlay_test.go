@@ -213,3 +213,28 @@ func TestXDPProgInsertPopsIngressVlan(t *testing.T) {
 		expectUntaggedRedirect(t, ret, out, nexthop)
 	})
 }
+
+// End.AM's return path de-masquerades the packet the service sends back on
+// its circuit {port, VLAN 7} and forwards it; the uplink gets it without
+// the circuit's tag.
+func TestXDPProgEndAMReturnPopsCircuitVlan(t *testing.T) {
+	h := newXDPTestHelper(t)
+	nexthop, _ := adjacencyEnv(t)
+	if _, err := h.mapOps.CreateServiceIngress(1, 7, &ServiceIngressEntry{
+		Behavior: SvcRetAM, InnerTypeMask: SvcInnerIPv6,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.mapOps.DeleteServiceIngress(1, 7) })
+	final := net.ParseIP("fc00:3::3")
+	// As the forward direction left it: SL 1, DA masqueraded as
+	// Segment List[0]. De-masquerading restores DA = Segment List[1].
+	segments := []net.IP{final, nexthop, net.ParseIP("fc00:a15a::1")}
+	pkt, err := buildSRv6PacketWithInnerIPv4(net.ParseIP("fc00::1"), final, segments, 1,
+		net.ParseIP("10.0.0.1"), net.ParseIP("172.0.2.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ret, out := h.runOnIfindex(tagFrame(pkt, 7), 1)
+	expectUntaggedRedirect(t, ret, out, nexthop)
+}
