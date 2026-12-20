@@ -380,7 +380,10 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 // taken, the FDB entry rewritten, and only then the old peer released, so the
 // MAC does not leave the map in between. The old state goes first only when none
 // of the paths can be had, which then do not include it: the index it frees may
-// be what one of them waits for.
+// be what one of them waits for. It stays, for the tracked pass to try again,
+// when a write failed for a path over its own bd_peer: removing that peer would
+// make the retry create it anew, which needs the source locator, and the MAC
+// would be gone while there is none.
 func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome {
 	mac, err := net.ParseMAC(fk.mac)
 	if err != nil {
@@ -389,7 +392,7 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 	}
 	prev, replaces := a.evpn.fdb[fk]
 	st, out := a.acquireFirstMacIP(mac, paths, prev, replaces)
-	if out != esDone && st.mac == nil && replaces {
+	if st.mac == nil && replaces && (out == esWaiting || !namesPeer(paths, prev.peer)) {
 		if !a.withdrawEVPNMac(fk, prev) {
 			return esFailed
 		}
@@ -435,6 +438,13 @@ func (a *Applier) acquireFirstMacIP(mac net.HardwareAddr, paths []evpnTarget, pr
 		}
 	}
 	return evpnFdbState{}, out
+}
+
+// namesPeer reports whether one of paths is over the bd_peer pk.
+func namesPeer(paths []evpnTarget, pk evpnPeerKey) bool {
+	return slices.ContainsFunc(paths, func(p evpnTarget) bool {
+		return p.bdID == pk.bdID && p.route.SRv6SID == pk.sid
+	})
 }
 
 // replaceEVPNMac puts st, whose bd_peer is taken, in the place of prev (if
@@ -702,11 +712,18 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 	mk := st.dpKey()
 	from, written := a.evpn.fdbFrom[mk]
 	_, unknown := a.evpn.fdbUnknown[mk]
-	if written && (from == fk || !a.backed(from)) || unknown {
+	switch {
+	case written && (from == fk || !a.backed(from)) || unknown:
 		if !a.handOffMac(fk, mk, st.mac) {
 			// The FDB entry is still there. Keep the ledgers so the tracked
 			// pass can find it; dropping them here would orphan the map entry
 			// and the peer reference it holds.
+			return false
+		}
+	case !written:
+		// There is no entry: it was fk's to write, and the write waits for a
+		// retry that fk's withdrawal ends. The latest of the others writes it.
+		if heir, heirSt, ok := a.survivingContrib(mk, fk); ok && !a.installEVPNFdb(heir, heirSt) {
 			return false
 		}
 	}

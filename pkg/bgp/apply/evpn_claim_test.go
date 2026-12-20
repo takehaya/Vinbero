@@ -763,3 +763,66 @@ func TestEVPNEntryOfAMovingRouteGoesToTheLatestLeft(t *testing.T) {
 		t.Errorf("MAC of bridge domain 100 forwards to %s, want the route that moved there", got)
 	}
 }
+
+// A route's ESI changes while the source locator is missing, and the rewrite of
+// its bd_peer fails. The MAC stays where it is until the tracked pass writes
+// the change: removing the peer first would leave the retry without a source
+// to write it again.
+func TestEVPNFailedPeerRewriteKeepsTheMacWithoutSourceLocator(t *testing.T) {
+	locs := locator.NewManager()
+	addTestLocator(t, locs, "fd00:1:1::/48")
+	a, fh := evpnApplierOn(t, locs)
+	r := claimHost(2, "65000:100")
+	a.Apply(evpnFrom(evpnPeerA, r))
+	if err := locs.Delete("LOC1", false); err != nil {
+		t.Fatal(err)
+	}
+	changed := *r
+	changed.ESI = [bpf.ESILen]byte{0, 1}
+	fh.FailBdPeerWrites(1)
+	a.Apply(evpnFrom(evpnPeerA, &changed))
+	if got := macSIDIn(fh, 100); got != r.SRv6SID {
+		t.Fatalf("MAC forwards to %s after the failed rewrite, want it kept", got)
+	}
+	reconcileTracked(t, a)
+	e := fh.fdb[fdbKey{100, r.MAC}]
+	if got := macSIDIn(fh, 100); got != r.SRv6SID || e.Esi != changed.ESI {
+		t.Errorf("after the tracked pass the MAC forwards to %s with ESI %x, want %s with %x", got, e.Esi, r.SRv6SID, changed.ESI)
+	}
+}
+
+// PE3's route keeps its installed state through a failed rewrite of its peer,
+// is announced again (the latest word on the host) and cannot write its entry.
+// The route of PE4 then installed is older and leaves the entry to it. When
+// PE3's route is withdrawn before the retry, PE4's gets the entry: with or
+// without another route holding it meanwhile.
+func TestEVPNWithdrawalOfAnUnwrittenLatestRouteHandsTheMacOn(t *testing.T) {
+	const rt = "65000:100"
+	for _, holderLeft := range []bool{false, true} {
+		t.Run(fmt.Sprintf("other route withdrawn=%v", holderLeft), func(t *testing.T) {
+			a, fh := evpnApplier(t)
+			pe2, pe3, pe4 := claimHost(2, rt), claimHost(3, rt), claimHost(4, rt)
+			pe4.RD = "65000:1"
+			viaPE5 := *pe3
+			viaPE5.NextHop = "fd00::5"
+			a.Apply(evpnFrom(evpnPeerA, pe3))
+			a.Apply(evpnFrom(evpnPeerA, pe2))
+			fh.FailBdPeerWrites(2)
+			a.Apply(evpnFrom(evpnPeerA, pe4))
+			a.Apply(evpnFrom(evpnPeerA, &viaPE5))
+			fh.FailBdPeerWrites(0)
+			if holderLeft {
+				a.Apply(evpnWithdrawFrom(evpnPeerA, pe2))
+			}
+			fh.fdbErr = errors.New("busy")
+			a.Apply(evpnFrom(evpnPeerA, pe3))
+			fh.fdbErr = nil
+			a.Apply(evpnFrom(evpnPeerB, pe4))
+			a.Apply(evpnWithdrawFrom(evpnPeerA, pe3))
+			reconcileTracked(t, a)
+			if got := macSIDIn(fh, 100); got != pe4.SRv6SID {
+				t.Errorf("MAC forwards to %s, want PE4's route, the latest left", got)
+			}
+		})
+	}
+}
