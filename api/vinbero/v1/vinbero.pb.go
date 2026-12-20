@@ -84,7 +84,9 @@ func (EsiRedundancyMode) EnumDescriptor() ([]byte, []int) {
 //   - End.DX2: oif (direct L2 output to specific interface)
 //   - End.DX2V: table_id (VLAN cross-connect table scope)
 //   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding)
-//   - End/End.X/End.T: basic SRv6 transit, no extra fields needed
+//   - End.X: nexthop (required, an IPv6 address)
+//   - End.M.GTP6.E: src_addr + dst_addr (required, IPv6 addresses of the outer header)
+//   - End/End.T: basic SRv6 transit, no extra fields needed
 type SidFunction struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -102,7 +104,7 @@ type SidFunction struct {
 	VrfName        string              `protobuf:"bytes,10,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`                                                  // VRF device name, resolved to an ifindex for the FIB lookup (End.T/DT4/DT6/DT46: optional; uT and END_T_REPLACE: required)
 	BdId           uint32              `protobuf:"varint,11,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`                                                          // Bridge Domain ID (End.DT2: FDB scope for MAC learning)
 	BridgeName     string              `protobuf:"bytes,12,opt,name=bridge_name,json=bridgeName,proto3" json:"bridge_name,omitempty"`                                         // Bridge device name (End.DT2: redirect target on FDB miss)
-	Segments       []string            `protobuf:"bytes,13,rep,name=segments,proto3" json:"segments,omitempty"`                                                               // Policy segment list (End.B6/End.B6.Encaps)
+	Segments       []string            `protobuf:"bytes,13,rep,name=segments,proto3" json:"segments,omitempty"`                                                               // Policy segment list (End.B6/End.B6.Encaps), IPv6 addresses other than ::
 	HeadendMode    Srv6HeadendBehavior `protobuf:"varint,14,opt,name=headend_mode,json=headendMode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"headend_mode,omitempty"` // Policy mode: H_INSERT, H_ENCAPS, etc. (End.B6)
 	ArgsOffset     uint32              `protobuf:"varint,15,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"`                                        // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions)
 	GtpV4SrcAddr   string              `protobuf:"bytes,16,opt,name=gtp_v4_src_addr,json=gtpV4SrcAddr,proto3" json:"gtp_v4_src_addr,omitempty"`                               // GTP4 outer IPv4 source address (End.M.GTP4.E)

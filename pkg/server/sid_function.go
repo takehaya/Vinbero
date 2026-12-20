@@ -695,6 +695,29 @@ func parseIPv6Nexthop(who, raw string) ([16]uint8, error) {
 	return nh.As16(), nil
 }
 
+// parseIPv6Address parses an address the data plane writes into a packet
+// or forwards to as IPv6: the empty string, an IPv4 or IPv4-mapped literal,
+// the unspecified address and a zone are refused instead of becoming ::
+// or ::ffff:a.b.c.d.
+func parseIPv6Address(who, raw string) ([16]uint8, error) {
+	a, err := netip.ParseAddr(raw)
+	if err != nil || !a.Is6() || a.Is4In6() || a.IsUnspecified() || a.Zone() != "" {
+		return [16]uint8{}, fmt.Errorf("%s must be an IPv6 address, got %q", who, raw)
+	}
+	return a.As16(), nil
+}
+
+// parseSIDSegments parses the segment list of an End.B6 policy or an End.AS
+// cache, each segment checked by parseIPv6Address.
+func parseSIDSegments(segs []string) ([bpf.MaxSegments][bpf.IPv6AddrLen]uint8, uint8, error) {
+	for i, seg := range segs {
+		if _, err := parseIPv6Address(fmt.Sprintf("segment %d", i), seg); err != nil {
+			return [bpf.MaxSegments][bpf.IPv6AddrLen]uint8{}, 0, err
+		}
+	}
+	return bpf.ParseSegments(segs)
+}
+
 // usidClaimAction reports whether an action participates in the uSID
 // function-CSID claim: uA (/64 inside an F3216 locator), and the
 // REPLACE-CSID behaviors, whose block + C-SID prefix can equally cover a
@@ -1342,7 +1365,7 @@ func (s *SidFunctionServer) buildActionAux(
 			return markIfVrfDevice(bpf.NewSidAuxL3Vrf(vrfIfindex), sidFunc.VrfName), nil
 		}
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X:
-		nexthop, err := bpf.ParseIPv6(sidFunc.Nexthop)
+		nexthop, err := parseIPv6Nexthop("END_X", sidFunc.Nexthop)
 		if err != nil {
 			return nil, err
 		}
@@ -1419,11 +1442,11 @@ func buildGtp6eAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	srcAddr, err := bpf.ParseIPv6(sidFunc.SrcAddr)
+	srcAddr, err := parseIPv6Address("END_M_GTP6_E src_addr", sidFunc.SrcAddr)
 	if err != nil {
 		return nil, err
 	}
-	dstAddr, err := bpf.ParseIPv6(sidFunc.DstAddr)
+	dstAddr, err := parseIPv6Address("END_M_GTP6_E dst_addr", sidFunc.DstAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -1717,11 +1740,11 @@ func (s *SidFunctionServer) buildServiceIngress(sidFunc *v1.SidFunction) (*bpf.S
 		if sidFunc.SrcAddr == "" {
 			return nil, fmt.Errorf("END_AS requires src_addr (outer IPv6 source of the re-encapsulation)")
 		}
-		srcAddr, err := bpf.ParseIPv6(sidFunc.SrcAddr)
+		srcAddr, err := parseIPv6Address("END_AS src_addr", sidFunc.SrcAddr)
 		if err != nil {
 			return nil, err
 		}
-		segments, numSegments, err := bpf.ParseSegments(sidFunc.Segments)
+		segments, numSegments, err := parseSIDSegments(sidFunc.Segments)
 		if err != nil {
 			return nil, err
 		}
@@ -1951,7 +1974,7 @@ func (s *SidFunctionServer) buildPolicyEntry(sidFunc *v1.SidFunction) (*bpf.Head
 		return nil, err
 	}
 
-	segments, numSegments, err := bpf.ParseSegments(sidFunc.Segments)
+	segments, numSegments, err := parseSIDSegments(sidFunc.Segments)
 	if err != nil {
 		return nil, err
 	}
