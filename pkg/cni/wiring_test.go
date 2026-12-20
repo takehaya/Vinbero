@@ -139,6 +139,10 @@ func (f fakeNet) HostLinks() (map[string]struct{}, error) {
 	})
 	return out, nil
 }
+func (f fakeNet) HasHostLink(name string) (there bool, err error) {
+	f.r.locked(func() { there = f.r.links[name] })
+	return there, nil
+}
 func (f fakeNet) CheckPod(p PodConfig) error {
 	return f.r.do("check-pod %s %s txcsum-off=%v", p.IfName, p.Address, p.TxChecksumOff)
 }

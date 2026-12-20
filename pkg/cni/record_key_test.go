@@ -22,13 +22,16 @@ func TestDelIgnoresRecordOfAnotherAttachment(t *testing.T) {
 	}
 	writeRecordFile(t, dir, "a", string(data))
 	hb, _ := vethNames("b", "net1")
-	r.calls = nil
+	r.calls, r.ipamDels = nil, nil
 	_ = captureStderr(t, func() { err = p.Del(testArgs("a", "tenant-a", 100, "")) })
 	if err != nil {
 		t.Fatalf("DEL: %v", err)
 	}
 	if !r.links[hb] || slices.ContainsFunc(r.calls, func(c string) bool { return strings.Contains(c, hb) }) {
 		t.Errorf("DEL of a touched b's veth %s:\n%s", hb, strings.Join(r.calls, "\n"))
+	}
+	if len(r.ipamDels) != 1 || r.ipamDels[0].ContainerID != "a" {
+		t.Errorf("IPAM DEL owners = %+v, want only a's", r.ipamDels)
 	}
 	if _, ok, _ := s.Get("b", "net1"); !ok {
 		t.Error("DEL of a removed b's record")

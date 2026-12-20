@@ -212,8 +212,9 @@ func (s *Store) sweepDue(t time.Time, interval time.Duration) bool {
 
 // List returns the records in the directory. A file that cannot be read,
 // does not decode, or is not named after the attachment it records, is
-// skipped with a warning: the sweep cannot undo it, and its pod's DEL
-// undoes the attachment as one without a record.
+// skipped with a warning: the sweep cannot undo it. Its pod's DEL undoes an
+// attachment whose file does not decode, or records another one, as one
+// without a record, and fails on a file it cannot read.
 func (s *Store) List() ([]Attachment, error) {
 	entries, err := os.ReadDir(s.Dir)
 	if err != nil {

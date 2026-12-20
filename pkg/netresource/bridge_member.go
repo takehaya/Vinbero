@@ -84,17 +84,19 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 // port that goes after its lookup (a pod's veth, which the kernel removes a
 // moment after the pod's network namespace) is gone too: the kernel answers
 // the release with ENODEV. A bridge device that is gone has no ports left,
-// so its members only lose their state entries too.
+// so its members only lose their state entries too; that includes a bridge
+// DeleteBridge removed and could not save the removal of, which is not
+// managed any more while its VRF still names it.
 func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
-	if _, ok := m.GetBridgeByName(bridge); !ok {
-		return fmt.Errorf("bridge %s is not managed", bridge)
-	}
+	_, managed := m.GetBridgeByName(bridge)
 	br, err := netlink.LinkByName(bridge)
 	switch {
 	case errors.As(err, &netlink.LinkNotFoundError{}):
 		br = nil
 	case err != nil:
 		return fmt.Errorf("bridge %s lookup: %w", bridge, err)
+	case !managed:
+		return fmt.Errorf("bridge %s is not managed", bridge)
 	}
 	lookup := netlink.LinkByName
 	if m.memberByName != nil {
