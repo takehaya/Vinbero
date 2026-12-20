@@ -61,7 +61,7 @@ pod から別 node の pod への packet は host veth の XDP で、pod の VRF
 | `rd` / `rts` / `locator` | 省略可 | BGP binding。3 つそろえて書きます。`rts[].family` は `vpnv4` / `vpnv6`、`direction` は `import` / `export` / `both` (省略時 `both`) |
 | `maxPrefixes` | 0 (無制限) | binding を作るときの広告数の上限 |
 | `deviceMode` | `generic` | host veth の XDP attach mode。`generic` / `driver` |
-| `mtu` | 1436 | veth 両端の MTU |
+| `mtu` | 1436 | veth 両端の MTU (1280..65535)。1280 未満の interface には kernel が IPv6 の状態を作らず、host veth を入口にした外側 IPv6 の経路の lookup が失敗するので、ADD は拒否します |
 | `txChecksumOffload` | `false` | `true` にすると pod 側 interface の TX checksum offload を残します。既定では ADD が切ります ([pod の TX checksum offload](#pod-の-tx-checksum-offload)) |
 | `dataDir` | `/var/lib/vinbero/cni` | attachment の記録を置く directory。記録は container ID と interface 名ごとの file で、DEL と CHECK が読みます。ADD の network configuration と `CNI_ARGS` も記録し、DEL の来ない pod の片付けに使います ([pod が DEL なしに消えたとき](#pod-が-del-なしに消えたとき)) |
 | `opLog` | 無し | ADD / DEL / CHECK の 1 回ごとに JSON を 1 行追記する file の絶対 path ([操作の記録](#操作の記録)) |
@@ -347,7 +347,7 @@ bridge domain (bridge device と `bd_id`) は node の vinberod config で事前
 | `vrf` | 必須 | bridge domain を持つ VRF の名前。config で bridge facet を宣言した VRF と一致させます。`tableId` は使えません |
 | `bridge` / `bdId` | 必須 | config で宣言した bridge device 名と `bd_id` (1..65535)。plugin は VRF がこの bridge facet を持つことを確認し、無ければ ADD を失敗させます |
 | `rd` / `rts` / `locator` | 省略可 | EVPN binding。3 つそろえて書きます。`rts[].family` は `evpn` だけです。書けば、binding が無い VRF に `redistribute` なしで binding を作ります。書かなければ config の binding を使います |
-| `mtu` | 1422 | underlay 1500 から外側 IPv6 (40)、SID 1 つの SRH (24)、内側 Ethernet (14) を引いた値です |
+| `mtu` | 1422 | 範囲は L3 と同じ 1280..65535 です (bridge の MTU は最小の port に合わせて下がり、1280 未満では hardening に使う bridge の IPv6 の設定も消えます)。既定値は underlay 1500 から外側 IPv6 (40)、SID 1 つの SRH (24)、内側 Ethernet (14) を引いた値です |
 | `deviceMode` / `dataDir` / `opLog` / `server` / `maxPrefixes` / `txChecksumOffload` | L3 と同じ | |
 | `ipam` | 必須 | IPv4 のみ。委譲先の IPAM。1 つの bridge domain は node 間で重ならない払い出しが要ります (whereabouts、または host-local を node ごとに range 分け) |
 
