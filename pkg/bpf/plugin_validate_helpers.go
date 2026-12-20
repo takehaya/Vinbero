@@ -121,16 +121,16 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 // writtenArgs returns the arguments through which the call in may write.
 // A call to another BPF function writes nothing by itself: its body is
 // scanned. A kfunc can write through any of its arguments, and its prototype
-// is not known here, so all five count.
-func writtenArgs(in asm.Instruction) helperArgs {
+// is not known here, so all five count. listed is false for a kfunc and for a
+// helper that is not in helperWrittenArgs.
+func writtenArgs(in asm.Instruction) (args helperArgs, listed bool) {
 	if in.IsFunctionCall() {
-		return argsNone
+		return argsNone, true
 	}
-	if !in.IsBuiltinCall() {
-		return argsAll
+	if in.IsBuiltinCall() {
+		if args, ok := helperWrittenArgs[asm.BuiltinFunc(in.Constant)]; ok {
+			return args, true
+		}
 	}
-	if args, ok := helperWrittenArgs[asm.BuiltinFunc(in.Constant)]; ok {
-		return args
-	}
-	return argsAll
+	return argsAll, false
 }
