@@ -57,6 +57,38 @@ func TestStartAuxRelease(t *testing.T) {
 	}
 }
 
+// The release frees an index soon after its grace period, whenever in the
+// release's own period the change was made: at most AuxReleaseTick late,
+// not up to a whole grace period, during which a full pool refuses changes.
+func TestStartAuxReleaseFreesSoonAfterTheGrace(t *testing.T) {
+	grace := bpf.AuxReleaseGrace
+	bpf.AuxReleaseGrace = 200 * time.Millisecond
+	t.Cleanup(func() { bpf.AuxReleaseGrace = grace })
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	m := bpf.NewMapOperations(objs)
+	v := &Vinbero{mapOps: m, logger: zap.NewNop()}
+	v.StartAuxRelease(context.Background())
+	t.Cleanup(func() { v.stopAuxRelease() })
+	// A fifth into a period of the grace's length: with one release per
+	// grace period, the index would wait until the end of the next one.
+	time.Sleep(bpf.AuxReleaseGrace / 5)
+	old := changedInPlace(t, m, "fd00:1:a19::3/128")
+	changed := time.Now()
+	for m.AuxIndexOwner(old) != "" {
+		if time.Since(changed) > 3*bpf.AuxReleaseGrace {
+			t.Fatal("the old index of an in-place change was not released")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if late := time.Since(changed); late > bpf.AuxReleaseGrace*3/2 {
+		t.Fatalf("old index released %v after the change, want within %v", late, bpf.AuxReleaseGrace*3/2)
+	}
+}
+
 // Close stops the release and leaves what waits to the next start: under
 // graceful restart the programs stay attached after Close, and a packet that
 // copied the entry before an in-place change may still read the old index.

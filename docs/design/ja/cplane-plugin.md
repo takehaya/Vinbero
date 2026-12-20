@@ -1082,7 +1082,7 @@ key の entry を新しい slot と aux index に書き換えます。LPM trie �
 見つからない瞬間はありません。address も変わらないので、その SID を使う経路は withdraw
 しません。古い aux index は、entry を読み終えた packet がまだ使っているかもしれないので
 1 秒待ち、grant を消してから解放します。解放に失敗すると、その index と SID の prefix を
-log に出し、解放できるまで約 1 秒ごとに試します。それまで grant が残るので、その VRF の
+log に出し、解放できるまで約 0.1 秒ごとに試します。それまで grant が残るので、その VRF の
 削除は拒否されます。address を hold するときに grant を消せなかった index と、entry の
 書き換えに失敗したときの新しい index も、同じように試し直します。SID そのものを
 外すときは、これまでどおりすぐに解放します。vinberod が止まるときは、待っている index を

@@ -382,13 +382,13 @@ func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 }
 
 // StartAuxRelease runs bpf.MapOperations.ReleaseDueAux every
-// bpf.AuxReleaseGrace until ctx is done or Close stops it: the old aux index
+// bpf.AuxReleaseTick until ctx is done or Close stops it: the old aux index
 // of an in-place change is freed once its grace period has passed, and a
 // failed release is tried again. Close leaves what is queued to the next
 // start, so that an in-place change keeps its grace period while the
 // programs stay attached.
 func (v *Vinbero) StartAuxRelease(ctx context.Context) {
-	v.stopAuxRelease = runSweep(ctx, bpf.AuxReleaseGrace, func() { v.mapOps.ReleaseDueAux() })
+	v.stopAuxRelease = runSweep(ctx, bpf.AuxReleaseTick(), func() { v.mapOps.ReleaseDueAux() })
 }
 
 // runSweep calls sweep every interval until ctx is done or the
