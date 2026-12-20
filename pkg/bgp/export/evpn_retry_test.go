@@ -343,7 +343,6 @@ func TestLoweredMaxPrefixesRetriesTheSameMAC(t *testing.T) {
 	if got := len(e.bds[100].advertised); got != 2 {
 		t.Fatalf("%d MACs recorded as advertised after the failed withdraw, want 2", got)
 	}
-	adv.withdrawErr = nil
 	if err := e.EnableBD(b, 100, 10); err != nil {
 		t.Fatalf("EnableBD: %v", err)
 	}
