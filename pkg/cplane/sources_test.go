@@ -1170,12 +1170,15 @@ func TestSourcesReplayRouteHandedAfterTheSwap(t *testing.T) {
 		digest   [32]byte
 		live     bool // a newer live event was seen before the swap
 		shown    bool // a failed replay before showed the path unchanged
+		late     bool // the replay begins after the swap
 		want     []string
 	}{
 		{name: "unchanged", contexts: []string{"x", "y"}},
 		{name: "out of y", contexts: []string{"x"}, want: []string{"one-y"}},
 		{name: "out of y, newer live event", contexts: []string{"x"}, live: true, want: []string{"one-y"}},
 		{name: "out of y, shown unchanged before", contexts: []string{"x"}, shown: true, want: []string{"one-y"}},
+		{name: "out of y, replay begun after", contexts: []string{"x"}, late: true, want: []string{"one-y"}},
+		{name: "unchanged, replay begun after", contexts: []string{"x", "y"}, late: true},
 		{name: "another value", contexts: []string{"x", "y"}, digest: [32]byte{1}, want: []string{"one-x", "one-y"}},
 		{name: "another value, shown unchanged before", contexts: []string{"x", "y"}, digest: [32]byte{1}, shown: true, want: []string{"one-x", "one-y"}},
 		// A change of route targets changes the value too, which may be in
@@ -1188,7 +1191,9 @@ func TestSourcesReplayRouteHandedAfterTheSwap(t *testing.T) {
 			handPath(old, "one", 1, "x", "y")
 			old.name("one-x", &outputGroup{context: "x", sources: []uint64{h}}, true)
 			old.name("one-y", &outputGroup{context: "y", sources: []uint64{h}}, true)
-			old.beginReplay(3)
+			if !tc.late {
+				old.beginReplay(3)
+			}
 			if tc.shown {
 				handPath(old, "one", 3, "x", "y")
 			}
@@ -1200,6 +1205,9 @@ func TestSourcesReplayRouteHandedAfterTheSwap(t *testing.T) {
 				old.mu.Unlock()
 			}
 			old.handOver(next)
+			if tc.late {
+				old.beginReplay(3)
+			}
 			old.hand(key, 4, tc.contexts, "k", tc.digest)
 			var got []string
 			for _, c := range old.condemned {
@@ -1704,5 +1712,40 @@ func TestSourcesHandoffKeepsTheValueOfAnUnnamedPath(t *testing.T) {
 		if got := next.paths[h].handedDigest == [32]byte{1}; got == named {
 			t.Fatalf("named %t: the value shown was kept: %t", named, got)
 		}
+	}
+}
+
+// The value a failed replay showed, handed again by the old worker after the
+// swap, removes nothing.
+func TestSourcesSameValueHandedAfterTheSwapKeepsTheGroup(t *testing.T) {
+	_, _, old := trackedOps(t)
+	_, _, next := trackedOps(t)
+	w, h := pathKeyOf("one")
+	key, _ := inputSDKRoute(w).BGPKey()
+	handPath(old, "one", 1, "x")
+	old.name("g", &outputGroup{context: "x", sources: []uint64{h}}, true)
+	old.beginReplay(3)
+	old.hand(key, 4, []string{"x"}, "k", [32]byte{1})
+	old.handOver(next)
+	old.hand(key, 5, []string{"x"}, "k", [32]byte{1})
+	if len(old.condemned) != 0 {
+		t.Fatalf("condemned: %v", old.condemned)
+	}
+}
+
+// A withdrawal seen during a replay and still to be delivered at the swap
+// keeps its own condemnation, which is due when the delivery returns.
+func TestSourcesHandoffLeavesASeenWithdrawalToItsDelivery(t *testing.T) {
+	_, _, old := trackedOps(t)
+	_, _, next := trackedOps(t)
+	w, h := pathKeyOf("one")
+	handPath(old, "one", 1, "x")
+	old.name("g", &outputGroup{context: "x", sources: []uint64{h}}, true)
+	old.beginReplay(3)
+	handPath(old, "one", 4, "x")
+	old.see(w, 5)
+	old.handOver(next)
+	if len(old.condemned) != 1 || old.condemned[0].due || old.condemned[0].seq != 5 {
+		t.Fatalf("condemned: %+v", old.condemned)
 	}
 }

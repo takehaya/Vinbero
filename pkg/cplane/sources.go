@@ -83,6 +83,9 @@ type sourceTracker struct {
 	// the paths nothing else was handed for since (settleReplayLocked). The
 	// groups installed when the replay began bound it.
 	beforeReplay map[uint64]*priorPath
+	// atClose is the same as the registry switched, when no replay was
+	// open: the old worker may still begin one it had queued.
+	atClose map[uint64]*priorPath
 	// overflowed is set when the tracker went over its bound: no source is
 	// live until the next replay starts.
 	overflowed bool
@@ -394,6 +397,9 @@ func (t *sourceTracker) handOver(next *sourceTracker) {
 		next.traps = slices.Clone(t.traps)
 		next.mu.Unlock()
 	}
+	if t.beforeReplay == nil {
+		t.atClose = t.namedPathsLocked()
+	}
 	t.closed, t.paths = true, map[uint64]*sourcePath{}
 }
 
@@ -413,23 +419,17 @@ func (t *sourceTracker) settleReplayLocked() {
 		for key, ctx := range named {
 			path := t.paths[h]
 			switch {
+			case path != nil && path.seen != nil && !slices.Contains(path.seen.contexts, ctx):
+				// Condemned when that event was seen, until its delivery.
 			case prior != nil && prior.left[ctx] > prior.since:
 				lacking[key] = true
 			case path != nil && path.handed != nil:
 				lacking[key] = lacking[key] || !t.presentInContextLocked([]uint64{h}, ctx)
-			case prior == nil || prior.changed || !slices.Contains(prior.handed, ctx),
-				path != nil && path.seen != nil && !slices.Contains(path.seen.contexts, ctx):
+			case prior == nil || prior.changed || !slices.Contains(prior.handed, ctx):
 				lacking[key] = true
 			default:
 				absent[key] = append(absent[key], h)
 			}
-		}
-	}
-	for h, prior := range t.beforeReplay {
-		// The groups may be built from either value, so a dropped event is a
-		// loss whatever it says: no route has the zero digest.
-		if path := t.paths[h]; path != nil && len(t.named[h]) > 0 && path.handed != nil && path.handedDigest != prior.handedDigest {
-			path.handedDigest = [32]byte{}
 		}
 	}
 	for _, c := range t.condemned {
@@ -441,10 +441,31 @@ func (t *sourceTracker) settleReplayLocked() {
 			lacking[key] = true
 		}
 	}
+	for h, prior := range t.beforeReplay {
+		t.forgetValueLocked(h, prior, lacking)
+	}
 	t.gen++
 	for key, lacks := range lacking {
 		if lacks {
 			t.condemned = append(t.condemned, condemnation{key: key, gen: t.gen, at: time.Now(), due: true})
+		}
+	}
+}
+
+// forgetValueLocked makes a dropped event for a path a loss whatever it
+// says, if the replay showed another value and a group that stays names the
+// path: it may be built from either. No route has the zero digest. prior
+// takes the value the plugin has now, which a late delivery is compared
+// with. The caller holds t.mu.
+func (t *sourceTracker) forgetValueLocked(h uint64, prior *priorPath, lacking map[string]bool) {
+	path := t.paths[h]
+	if path == nil || path.handed == nil || path.handedDigest == prior.handedDigest {
+		return
+	}
+	prior.handedDigest = path.handedDigest
+	for key := range t.named[h] {
+		if !lacking[key] {
+			path.handedDigest = [32]byte{}
 		}
 	}
 }
@@ -924,29 +945,33 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.replayStart, t.overflowed = seq, false
-	t.setAsideLocked()
+	switch {
+	case t.closed && t.beforeReplay == nil:
+		t.beforeReplay = t.atClose
+	case t.beforeReplay == nil:
+		// What an earlier unpublished replay showed is no state the groups
+		// were built from, so its record stays.
+		t.beforeReplay = t.namedPathsLocked()
+	}
 	for h, path := range t.paths {
 		path.handed, path.handedKey = nil, ""
 		t.forgetLocked(h, path)
 	}
 }
 
-// setAsideLocked records in beforeReplay what was handed for the paths the
-// groups name, unless an earlier replay is still unpublished: what that one
-// showed is no state the groups were built from. The caller holds t.mu.
-func (t *sourceTracker) setAsideLocked() {
-	if t.beforeReplay != nil || t.closed {
-		return
-	}
-	t.beforeReplay = map[uint64]*priorPath{}
+// namedPathsLocked is what was handed for each path a group names. The
+// caller holds t.mu.
+func (t *sourceTracker) namedPathsLocked() map[uint64]*priorPath {
+	named := map[uint64]*priorPath{}
 	for h := range t.named {
 		if path := t.paths[h]; path != nil && path.handed != nil {
-			t.beforeReplay[h] = &priorPath{
+			named[h] = &priorPath{
 				key: path.key, handed: path.handed, handedKey: path.handedKey, handedDigest: path.handedDigest,
 				left: maps.Clone(path.left), outGen: path.outGen, since: t.gen,
 			}
 		}
 	}
+	return named
 }
 
 // published runs when a replay was published. An event seen before the
