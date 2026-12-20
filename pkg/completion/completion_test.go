@@ -60,17 +60,17 @@ func testApp() *cli.App {
 	}
 }
 
-// bashDriver presses TAB on the last of its arguments. It stands in for the
-// bash-completion package, which need not be installed.
+// bashDriver presses TAB on the last of its arguments, which are the words of
+// the line as typed, separated by a blank.
 const bashDriver = `
-_init_completion() {
-    cur="${COMP_WORDS[COMP_CWORD]}" words=("${COMP_WORDS[@]}") cword=$COMP_CWORD
-}
 shopt -s expand_aliases
 eval "$COMPLETION_TEST_SETUP"
 eval "$COMPLETION_TEST_SCRIPT"
 COMP_WORDS=("$@")
 COMP_CWORD=$(($# - 1))
+printf -v COMP_LINE '%s ' "$@"
+COMP_LINE=${COMP_LINE% }
+COMP_POINT=${#COMP_LINE}
 __` + testProg + `_bash_autocomplete
 printf '%s\n' "${COMPREPLY[@]}"
 `

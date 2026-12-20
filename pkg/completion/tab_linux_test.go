@@ -80,7 +80,7 @@ func typeTab(t *testing.T, sh interactiveShell, setup, keys string) string {
 	// shell's own completion instead.
 	loaded := `complete -p ` + testProg + ` >/dev/null`
 	if strings.Contains(sh.setup, bashCompletionPackage) {
-		loaded += ` && declare -F _init_completion >/dev/null`
+		loaded += ` && { declare -F _get_comp_words_by_ref || declare -F _comp_initialize; } >/dev/null`
 	}
 	if sh.binary() == "zsh" {
 		loaded = `(( $+functions[_` + testProg + `] ))`
@@ -129,6 +129,8 @@ func TestRealTabCompletes(t *testing.T) {
 			{"redirection to a name with a colon", "", p + " >out:1 sid de\t", p + " >out:1 sid delete"},
 			{"number before a redirection", "", p + " --server 2 > out sid de\t", p + " --server 2 > out sid delete"},
 			{"two redirections", "", p + " </dev/null 2>/dev/null <a<b sid de\t", p + " </dev/null 2>/dev/null <a<b sid delete"},
+			{"redirection attached to a word", "", p + " sid</dev/null de\t", p + " sid</dev/null delete"},
+			{"redirection attached to a word before a flag", "", p + " sid delete</dev/null --tri\t", p + " sid delete</dev/null --trigger-prefix"},
 			{"file name of a redirection", "touch unique-name", p + " sid > uniq\t", p + " sid > unique-name"},
 			{"after an unknown user name", "", p + " --server ~nobody-here sid de\t", p + " --server ~nobody-here sid delete"},
 			{"set -u", "set -u", p + " sid de\t", p + " sid delete"},

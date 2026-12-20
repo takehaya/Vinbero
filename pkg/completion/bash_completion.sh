@@ -9,10 +9,11 @@
 # anything else, such as $(...), is passed to the program as typed.
 
 # __{{prog}}_split sets words to the words of the line up to the cursor, the last
-# of them being the word under the cursor, and leaves redirections out. It does
-# what _init_completion -n "=:" does where bash-completion 2 is not installed,
-# and joins what bash itself splits at "=", ":", "@" and the other characters
-# of COMP_WORDBREAKS. It fails when the cursor is on a redirection.
+# of them being the word under the cursor, and leaves redirections out, also one
+# attached to a word, as in "sid</dev/null", which _init_completion of
+# bash-completion keeps in the word. It joins what bash itself splits at "=",
+# ":", "@" and the other characters of COMP_WORDBREAKS. It fails when the cursor
+# is on a redirection.
 __{{prog}}_split() {
     local i piece typed gap n=0 redirection= rest=${COMP_LINE#*"${COMP_WORDS[0]}"}
     words=("${COMP_WORDS[0]}")
@@ -147,23 +148,18 @@ __{{prog}}_candidates() {
 
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
-        local cur prev words cword __vinbero_completion_line __vinbero_completion_word __vinbero_completion_unsafe=
+        local cur prev words cword __vinbero_completion_line __vinbero_completion_word
         local IFS=$' \t\n'
         COMPREPLY=()
-        # Without candidates bash completes a file name, and _init_completion does
-        # so for a redirection. bash 3.2 has no compopt.
+        # Without candidates bash completes a file name, also for a
+        # redirection. bash 3.2 has no compopt.
         if __{{prog}}_matches "${COMP_WORDS[COMP_CWORD]}" "$__vinbero_completion_unsafe_path" &&
             ! __{{prog}}_literal_dir "${COMP_WORDS[COMP_CWORD]}"; then
             compopt +o bashdefault +o default 2>/dev/null
-            __vinbero_completion_unsafe=1
         fi
-        if [[ -z $__vinbero_completion_unsafe ]] && declare -F _init_completion >/dev/null 2>&1; then
-            _init_completion -n "=:" || return
-        else
-            __{{prog}}_split || return
-            cword=$((${#words[@]} - 1))
-            cur=${words[cword]}
-        fi
+        __{{prog}}_split || return
+        cword=$((${#words[@]} - 1))
+        cur=${words[cword]}
         words=("${words[@]:0:$cword}")
         cur=${cur#"${cur%%[!$' \t\n']*}"} # it is a blank when the cursor is between two
         # The rest of a line from a word that starts with "#" is a comment.
