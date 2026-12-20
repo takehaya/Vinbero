@@ -82,6 +82,9 @@ type PluginServer struct {
 	// record (register, unregister, the start's reload), so two RPCs on one
 	// slot cannot leave a record that disagrees with the slot.
 	slotMu sync.Mutex
+	// slotWritten is set by load just before it changes the slot, for
+	// registerRecorded, which clears it. Guarded by slotMu.
+	slotWritten bool
 	// loadFn is load; tests replace it to fail or to stand in for the kernel.
 	loadFn func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error
 
@@ -371,15 +374,24 @@ func (s *PluginServer) PluginRegister(
 // skips an incomplete record). The record is written incomplete before the
 // slot changes and completed after; a failure in between writes the slot's
 // previous record back, and so does a panic of the loader, which net/http
-// recovers from while the daemon goes on. The caller holds slotMu.
+// recovers from while the daemon goes on. After a panic from the change of the
+// slot on, the slot may hold either program, and the record stays incomplete.
+// The caller holds slotMu.
 func (s *PluginServer) registerRecorded(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
 	previous, err := s.records.peek(msg.MapType, msg.Index)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("read the slot's record: %w", err))
 	}
-	loaded := false
+	s.slotWritten = false
+	panicked, loaded := true, false
 	defer func() {
 		if loaded {
+			return
+		}
+		if panicked && s.slotWritten {
+			s.logger.Error("registering a plugin panicked while it changed the slot; "+
+				"the next start leaves the slot empty",
+				zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index))
 			return
 		}
 		if rerr := s.records.restore(msg.MapType, msg.Index, previous); rerr != nil {
@@ -389,10 +401,13 @@ func (s *PluginServer) registerRecorded(msg *v1.PluginRegisterRequest, spec *ebp
 		}
 	}()
 	if err := s.records.save(msg, false); err != nil {
+		panicked = false
 		return connect.NewError(connect.CodeInternal, fmt.Errorf(
 			"record the plugin, so that a restart loads it again: %w", err))
 	}
-	if err := s.loadFn(msg, spec); err != nil {
+	err = s.loadFn(msg, spec)
+	panicked = false
+	if err != nil {
 		return err
 	}
 	loaded = true
@@ -488,6 +503,7 @@ func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.Collection
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("program %q disappeared after load", msg.Program))
 	}
 
+	s.slotWritten = true
 	if err := s.mapOps.RegisterPlugin(msg.MapType, msg.Index, prog.FD()); err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to register plugin: %w", err))
 	}

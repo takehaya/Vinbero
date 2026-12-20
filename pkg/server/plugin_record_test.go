@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -297,46 +296,65 @@ func TestPluginRegisterFailurePointsKeepTheInvariant(t *testing.T) {
 	}
 }
 
-// net/http recovers from a panic in a handler, so a loader that panics must
-// leave the record as it was, like one that returns an error.
-func TestPluginRegisterPanicKeepsRecord(t *testing.T) {
-	const slot = 32
+// net/http recovers from a panic in a handler. A loader that panics before it
+// changes the slot must leave the record as it was, like one that returns an
+// error. From the change on, the slot may hold the new program, and neither
+// record is right: the next start must load nothing.
+func TestPluginRegisterPanicKeepsTheInvariant(t *testing.T) {
 	elf, err := os.ReadFile(recordFixture)
-	if err != nil {
-		t.Skipf("plugin object not built: %v", err)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the plugin fixture: make -C sdk/examples/plugin-end")
 	}
-	progA := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end", BpfElf: elf}
-	s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
-	s.SetRecordDir(t.TempDir())
-	s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { return nil }
-	if _, err := s.PluginRegister(context.Background(), connect.NewRequest(progA)); err != nil {
-		t.Fatal(err)
-	}
-	before, err := s.records.peek(bpf.MapTypeEndpoint, slot)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { panic("loader") }
-	func() {
-		defer func() {
-			if recover() == nil {
-				t.Error("the panic was swallowed")
+	const slot = 32
+	req := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end", BpfElf: elf}
+	for _, tc := range []struct {
+		name        string
+		slotWritten bool
+		wantLoads   int
+	}{
+		{"before the slot changes", false, 1},
+		{"while the slot changes", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+			s.SetRecordDir(dir)
+			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { return nil }
+			if _, err := s.PluginRegister(context.Background(), connect.NewRequest(req)); err != nil {
+				t.Fatal(err)
 			}
-		}()
-		_, _ = s.PluginRegister(context.Background(), connect.NewRequest(progA))
-	}()
-	after, err := s.records.peek(bpf.MapTypeEndpoint, slot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(before, after) {
-		t.Error("the record was left as the failed registration wrote it")
-	}
-	// The slot lock was released too.
-	s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { return nil }
-	if _, err := s.PluginRegister(context.Background(), connect.NewRequest(progA)); err != nil {
-		t.Errorf("register after the panic: %v", err)
+
+			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
+				s.slotWritten = tc.slotWritten
+				panic("loader")
+			}
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Error("the panic was swallowed")
+					}
+				}()
+				_, _ = s.PluginRegister(context.Background(), connect.NewRequest(req))
+			}()
+
+			loads := 0
+			next := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+			next.SetRecordDir(dir)
+			next.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { loads++; return nil }
+			next.RestoreRecorded()
+			if loads != tc.wantLoads {
+				t.Errorf("the next start loads %d programs, want %d", loads, tc.wantLoads)
+			}
+
+			// The slot lock was released, and the slot can be registered again.
+			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { return nil }
+			if _, err := s.PluginRegister(context.Background(), connect.NewRequest(req)); err != nil {
+				t.Errorf("register after the panic: %v", err)
+			}
+		})
 	}
 }
 
