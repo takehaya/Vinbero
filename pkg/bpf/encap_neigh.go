@@ -351,21 +351,34 @@ type resolution struct {
 	// nhObject reports a route whose next hops could not be read (see
 	// routeTargets).
 	nhObject bool
+	// leftOut reports routes of the main table the dump left out
+	// (netlinksub.RoutesLeftOutError): routes with an encapsulation, whose
+	// next hop the data plane's lookup does not use.
+	leftOut error
 }
 
 // resolve returns the next hops of each destination. A failed lookup is in
-// the error, and its destination in partial.
+// the error, and its destination in partial. A failed dump of the main table
+// makes every destination partial; the rule lookups still run.
 func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
 	res := &resolution{targets: make(map[netip.Addr][]NeighTarget, len(dsts)), partial: map[netip.Addr]struct{}{}}
 	if len(dsts) == 0 {
 		return res, nil
 	}
+	var errs []error
 	routes, err := r.dumpMain()
-	if err != nil {
-		return nil, fmt.Errorf("dump the main table: %w", err)
+	var leftOut *netlinksub.RoutesLeftOutError
+	switch {
+	case err == nil:
+	case errors.As(err, &leftOut) && !errors.Is(err, netlink.ErrDumpInterrupted):
+		res.leftOut = err
+	default:
+		errs = append(errs, fmt.Errorf("dump the main table: %w", err))
+		for _, d := range dsts {
+			res.partial[d] = struct{}{}
+		}
 	}
 	main := newMainTable(routes)
-	var errs []error
 	for _, d := range dsts {
 		ip := net.IP(d.AsSlice())
 		seen := map[string]struct{}{}
@@ -907,9 +920,11 @@ func (k *EncapNeighKeeper) pass() error {
 func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink map[uint32]struct{}) error {
 	k.watchResolving(dsts)
 	res, rerr := k.res.resolve(dsts)
-	if res == nil {
-		k.warnOnce("resolve", "cannot resolve the next hops of encapsulation destinations", rerr)
-		return rerr
+	if res.leftOut != nil {
+		k.warnOnce("leftout", "routes of the main table the netlink library cannot decode are left out of the "+
+			"encapsulation next-hop resolution", res.leftOut)
+	} else if len(dsts) > 0 {
+		delete(k.warned, "leftout")
 	}
 	if rerr != nil {
 		k.warnOnce("resolve", "cannot resolve the next hop of some encapsulation destinations", rerr)

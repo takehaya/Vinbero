@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -175,4 +177,73 @@ func TestListTableRoutesIsStrict(t *testing.T) {
 			t.Fatalf("AF_UNSPEC dump of a missing table: %d routes, %v; want none and no error", len(routes), err)
 		}
 	})
+}
+
+// A route the netlink library cannot decode (a seg6 encapsulation with an
+// HMAC TLV) leaves only itself out of the table: the others are listed, with
+// a *RoutesLeftOutError that counts it, and a route in another table is not
+// counted.
+func TestListTableRoutesLeavesOutAnUndecodableRoute(t *testing.T) {
+	if _, err := exec.LookPath("ip"); err != nil {
+		t.Skip("needs iproute2 for the HMAC key")
+	}
+	inScratchNetns(t, func() {
+		routeTables(t, 2, 100)
+		// Run on this locked thread, so in the scratch namespace.
+		ip := func(stdin string, args ...string) {
+			t.Helper()
+			cmd := exec.Command("ip", args...)
+			cmd.Stdin = strings.NewReader(stdin)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Skipf("ip %v: %v: %s", args, err, out)
+			}
+		}
+		// A multipath route, so the members are decoded too.
+		ip("", "-6", "route", "add", "fc00:7::/64", "table", "100", "nexthop", "via", "fe80::1", "dev", "d0", "nexthop", "via", "fe80::2", "dev", "d0")
+		before := map[int][]string{}
+		for _, family := range []int{unix.AF_INET6, unix.AF_UNSPEC} {
+			routes, err := ListTableRoutes(family, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before[family] = nextHopStrings(routes)
+		}
+		ip("secret\n", "sr", "hmac", "set", "7", "sha256")
+		ip("", "-6", "route", "add", "fc00:5::/64", "encap", "seg6", "mode", "encap", "segs", "fc00::1", "hmac", "7", "dev", "d0", "table", "100")
+		ip("", "-6", "route", "add", "fc00:6::/64", "encap", "seg6", "mode", "encap", "segs", "fc00::1", "hmac", "7", "dev", "d0", "table", "200")
+		if _, err := netlink.RouteListFiltered(unix.AF_INET6, &netlink.Route{Table: 100}, netlink.RT_FILTER_TABLE); err == nil {
+			t.Skip("the netlink library decodes a seg6 HMAC route now")
+		}
+		for _, tc := range []struct {
+			family int
+			want   int
+		}{{unix.AF_INET6, 3}, {unix.AF_UNSPEC, 5}} {
+			got, err := ListTableRoutes(tc.family, 100)
+			var left *RoutesLeftOutError
+			if !errors.As(err, &left) || left.LeftOut != 1 {
+				t.Fatalf("family %d: error %v, want a RoutesLeftOutError with one route left out", tc.family, err)
+			}
+			if len(got) != tc.want {
+				t.Errorf("family %d: listed %v, want the %d decodable routes of table 100", tc.family, routeStrings(got), tc.want)
+			}
+			if g := nextHopStrings(got); !slices.Equal(g, before[tc.family]) {
+				t.Errorf("family %d: decoded %v, the library decoded %v before the HMAC route", tc.family, g, before[tc.family])
+			}
+		}
+	})
+}
+
+// nextHopStrings are the parts of routes decodeRoute decodes.
+func nextHopStrings(routes []netlink.Route) []string {
+	out := make([]string, 0, len(routes))
+	for _, r := range routes {
+		s := fmt.Sprintf("family %d table %d type %d proto %d scope %d tos %d flags %d dst %v src %v gw %v dev %d metric %d",
+			r.Family, r.Table, r.Type, r.Protocol, r.Scope, r.Tos, r.Flags, r.Dst, r.Src, r.Gw, r.LinkIndex, r.Priority)
+		for _, nh := range r.MultiPath {
+			s += fmt.Sprintf(" nexthop dev %d gw %v weight %d flags %d", nh.LinkIndex, nh.Gw, nh.Hops, nh.Flags)
+		}
+		out = append(out, s)
+	}
+	slices.Sort(out)
+	return out
 }

@@ -1,11 +1,13 @@
 package bpf
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"slices"
 	"testing"
 
+	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -56,5 +58,46 @@ func TestEncapNeighKeeperKeepsNexthopsOfAFailedLookup(t *testing.T) {
 	}
 	if !slices.Equal(nt.dels, []string{old}) {
 		t.Errorf("released = %v after a complete lookup moved the next hop, want %s", nt.dels, old)
+	}
+}
+
+// A failed dump of the main table does not stop the rule lookups: a new
+// destination still gets the next hop its rule lookup finds. A dump that
+// left out a route it could not decode is used as it is, and is no failure.
+func TestEncapNeighKeeperResolvesWithoutTheMainTable(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	var dumpErr error
+	k.res.dumpMain = func() ([]netlink.Route, error) {
+		if dumpErr != nil {
+			return nil, dumpErr
+		}
+		return main, &netlinksub.RoutesLeftOutError{LeftOut: 1, Err: errors.New("invalid SEG6 encap")}
+	}
+	k.res.ruleGet = func(net.IP) ([]netlink.Route, error) {
+		return []netlink.Route{route("fc00:2::/32", "fe80::7", 4)}, nil
+	}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+
+	dumpErr = errors.New("invalid SEG6 encap")
+	k.Notify([]netip.Addr{netip.MustParseAddr("fc00:2::1")})
+	if err := k.pass(); err == nil {
+		t.Error("a pass whose main-table dump failed reports no error")
+	}
+	if want := neighKey(4, net.ParseIP("fe80::7")); !slices.Contains(nt.sets, want) {
+		t.Errorf("managed %v with the main table unreadable, want the rule lookup's %s", nt.sets, want)
+	}
+
+	dumpErr = nil
+	k.Notify([]netip.Addr{netip.MustParseAddr("fc00:1::1")})
+	if err := k.pass(); err != nil {
+		t.Errorf("a dump that left out one route failed the pass: %v", err)
+	}
+	if want := neighKey(2, net.ParseIP("fe80::1")); !slices.Contains(nt.sets, want) {
+		t.Errorf("managed %v, want the main table's %s from a dump that left out one route", nt.sets, want)
 	}
 }
