@@ -726,7 +726,8 @@ func TestGracefulRestart_EarlierTriggerThatKeepsFailingAsksOnce(t *testing.T) {
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))
 	fh.putEcmpErr = errors.New("ecmp_group_map full")
 	a.Apply(vpnRoute("10.7.0.0/24", "fd00:2:2:a::")) // waits for room
-	fh.failDelete = map[string]bool{"10.9.0.0/24": true}
+	// Both fail, so no removal that succeeds asks for the pass.
+	fh.failDelete = map[string]bool{"10.0.0.0/24": true, "10.9.0.0/24": true}
 	if _, err := a.SweepRetained(); err == nil {
 		t.Fatal("SweepRetained succeeded although an earlier trigger stays")
 	}
@@ -747,6 +748,11 @@ func TestGracefulRestart_EarlierTriggerThatKeepsFailingAsksOnce(t *testing.T) {
 // would run pass after pass.
 func TestGracefulRestart_TrackedPassAsksForNothingForAGroupItFailsToRemove(t *testing.T) {
 	fh := earlierRun()
+	// No earlier trigger, whose removal would ask for the pass itself.
+	for _, p := range []string{"10.0.0.0/24", "10.9.0.0/24"} {
+		delete(fh.v4owners, p)
+		delete(fh.v4created, p)
+	}
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
 	asked := 0
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))

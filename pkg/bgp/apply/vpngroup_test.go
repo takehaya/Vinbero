@@ -1273,3 +1273,128 @@ func TestVPNGroup_WithdrawAgainLeavesNoRecordTheRetirementDropped(t *testing.T) 
 		t.Errorf("%d records, want B's alone, kept to retry the retirement", n)
 	}
 }
+
+// A path that left while the group write failed may be in the group. Once the
+// group is written without it, only the trigger that still mirrors it holds it,
+// so the retirement that removes the trigger leaves nothing of it.
+func TestVPNGroup_GroupWrittenWithoutAPathLeavesItToTheTrigger(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	dk := vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	a.Apply(vpnEvent(prefix, "65000:2", "fd00:1:1:b::", "fd00::2", false))
+	rkA := vpnRouteKey{family: bgp.FamilyVPNv4, prefix: prefix, path: vpnPathKey{rd: "65000:1", source: bgp.PathSource{Peer: netip.MustParseAddr("fd00::1")}}}
+
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	fh.putEcmpErr = nil
+	fh.createErr = errors.New("headend map busy")
+	if err := a.ReconcileTracked(); err == nil {
+		t.Fatal("ReconcileTracked succeeded although the trigger write fails")
+	}
+	fh.createErr = nil
+	if !a.vpnGroups.isStuck(dk, rkA) {
+		t.Fatal("A's removal is not recorded while the trigger mirrors it")
+	}
+	fh.delEcmpErr = errors.New("delete ecmp_path_map[1,0]: busy")
+	a.Apply(vpnEvent(prefix, "65000:2", "fd00:1:1:b::", "fd00::2", true))
+	if _, ok := fh.v4created[prefix]; ok {
+		t.Fatal("the retirement did not remove the trigger")
+	}
+	if a.vpnGroups.isStuck(dk, rkA) {
+		t.Error("A's record outlived the trigger, the only entry that held A")
+	}
+}
+
+// Room a tracked pass frees while a prefix still waits asks for another pass
+// once the pass is over.
+func TestVPNGroup_RoomTheTrackedPassFreesAsksForAnother(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	asked := 0
+	a.SetCapacityRetry(countTrackedOnly(t, &asked))
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	fh.delEcmpErr = errors.New("delete ecmp_path_map[1,0]: busy")
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	fh.delEcmpErr = nil
+	before := asked
+	if err := a.ReconcileTracked(); err == nil {
+		t.Fatal("ReconcileTracked succeeded although 10.1.0.0/24 still fails")
+	}
+	if _, ok := fh.ecmpGroups[1]; ok {
+		t.Fatal("the tracked pass did not remove the retired group")
+	}
+	if asked != before+1 {
+		t.Errorf("capacity retry asked for %d times after the pass freed a group, want 1", asked-before)
+	}
+}
+
+// A delete refused for another owner removed nothing, so it asks for nothing.
+func TestVPNGroup_DeleteRefusedForAnotherOwnerAsksForNothing(t *testing.T) {
+	for name, takeOver := range map[string]func(*fakeHeadend){
+		"trigger": func(fh *fakeHeadend) { fh.v4owners["10.0.0.0/24"] = bpf.OwnerRPC },
+		"group":   func(fh *fakeHeadend) { fh.ecmpOwners[1] = bpf.OwnerRPC },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			asked := 0
+			a.SetCapacityRetry(countTrackedOnly(t, &asked))
+			fh.createErr = errors.New("headend map busy") // the group alone is written
+			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+			fh.createErr = nil
+			if name == "trigger" {
+				a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false)) // written in full
+			}
+			fh.putEcmpErr = errors.New("ecmp_group_map full")
+			a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+			takeOver(fh)
+			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+			if asked != 0 {
+				t.Errorf("capacity retry asked for %d times after a delete another owner refused, want 0", asked)
+			}
+		})
+	}
+}
+
+// A failed delete counts as freed room once per write of the entry: written
+// again, the entry's next failed delete asks again.
+func TestVPNGroup_DeleteAfterTheEntryIsWrittenAgainAsksAgain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fail    func(*fakeHeadend)
+		rewrite func(*fakeHeadend) // what fails while the prefix is written again
+	}{
+		"trigger": {func(fh *fakeHeadend) { fh.deleteErr = errors.New("headend map busy") }, func(*fakeHeadend) {}},
+		// The trigger write fails, so its removal frees nothing and only the
+		// group delete can ask.
+		"group": {func(fh *fakeHeadend) { fh.delEcmpErr = errors.New("delete ecmp_path_map[1,0]: busy") },
+			func(fh *fakeHeadend) { fh.createErr = errors.New("headend map busy") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			asked := 0
+			a.SetCapacityRetry(countTrackedOnly(t, &asked))
+			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+			fh.putEcmpFailures.Store(1)
+			a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false)) // waits for room
+			tc.fail(fh)
+			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+			if asked != 1 {
+				t.Fatalf("capacity retry asked for %d times after the first failed delete, want 1", asked)
+			}
+			fh.deleteErr, fh.delEcmpErr = nil, nil
+			tc.rewrite(fh)
+			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+			fh.createErr = nil
+			tc.fail(fh)
+			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+			if asked != 2 {
+				t.Errorf("capacity retry asked for %d times after a failed delete of the entry written again, want 2", asked)
+			}
+		})
+	}
+}
