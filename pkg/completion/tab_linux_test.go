@@ -247,7 +247,7 @@ func TestRealBashTabCompletesVariables(t *testing.T) {
 			{"variable name", "", p + " --server $SERVE\t", p + " --server $SERVERS"},
 			{"array index as the target of a redirection", "", p + " sid > ${SERVERS[1\t", p + " sid > ${SERVERS[1]}"},
 			{"array name as the target of a redirection", "", p + " sid > ${SERVE\t", p + " sid > ${SERVERS["},
-			{"array index after a word break", "COMP_WORDBREAKS+=,", p + " --server a,${SERVERS[1\t", p + " --server a,${SERVERS[1]}"},
+			{"array index after a word break", `COMP_WORDBREAKS="$COMP_WORDBREAKS,"`, p + " --server a,${SERVERS[1\t", p + " --server a,${SERVERS[1]}"},
 			{"read-only prev", "readonly prev=1", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
