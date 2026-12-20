@@ -35,8 +35,12 @@ const (
 	// a name for each section, symbol or type that points to it, the called
 	// functions for each program, the types of a variable for each variable.
 	// Without it an ELF within the other limits costs the square of its size.
-	// The samples stay below 2 MiB, the vinbero data plane at 211 MiB.
+	// The samples stay below 4 MiB of each.
 	maxPluginCopiedSize = 256 << 20
+	// The parser turns an 8 byte instruction into 24 bytes, and a type of 12
+	// bytes into 64 to 96.
+	parsedCodeFactor = 3
+	parsedTypeFactor = 8
 )
 
 // LoadPluginCollectionSpec parses a plugin ELF the caller does not trust. An
@@ -66,14 +70,12 @@ func checkPluginELF(raw []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := checkPluginSections(f); err != nil {
-		return err
-	}
-	if err := checkPluginCopies(f); err != nil {
-		return err
-	}
-	if err := checkPluginLineInfo(f); err != nil {
-		return err
+	for _, check := range []func(*elf.File) error{
+		checkPluginSections, checkPluginSymbols, checkPluginTypes, checkPluginLineInfo,
+	} {
+		if err := check(f); err != nil {
+			return err
+		}
 	}
 	types, err := btf.LoadSpecFromReader(bytes.NewReader(raw))
 	if errors.Is(err, btf.ErrNotFound) {
@@ -81,6 +83,9 @@ func checkPluginELF(raw []byte) error {
 	}
 	if err != nil {
 		return fmt.Errorf("load BTF: %w", err)
+	}
+	if err := checkPluginVariables(f, types); err != nil {
+		return err
 	}
 	if err := checkPluginMapDefs(f, types); err != nil {
 		return err
@@ -140,9 +145,10 @@ func checkPluginSectionNames(raw []byte) error {
 	return checkCopied("section names", int(hdr.Shnum), longestString(table))
 }
 
-// checkPluginCopies bounds the names of symbols and types, and the code and
-// types the parser copies for each function and variable.
-func checkPluginCopies(f *elf.File) error {
+// checkPluginSymbols bounds the symbol names and the code the parser copies
+// for each program, and checks that variables lie inside their section: the
+// daemon writes its constants to where the symbol says.
+func checkPluginSymbols(f *elf.File) error {
 	symtab := f.SectionByType(elf.SHT_SYMTAB)
 	if symtab == nil {
 		return nil // the parser refuses the ELF
@@ -161,57 +167,90 @@ func checkPluginCopies(f *elf.File) error {
 	if err != nil {
 		return fmt.Errorf("read the symbols: %w", err)
 	}
-	named := 0
+	programs := 0
 	for _, sym := range symbols {
-		if definesCodeOrData(sym) {
-			named++
+		if int(sym.Section) >= len(f.Sections) {
+			continue // not in a section, such as SHN_ABS
+		}
+		sec := f.Sections[sym.Section]
+		if isProgramSymbol(sec, sym) {
+			programs++
+		}
+		if isPluginDataSection(sec.Name) && (sym.Value > sec.Size || sym.Size > sec.Size-sym.Value) {
+			return fmt.Errorf("symbol %q does not fit in section %q", sym.Name, sec.Name)
 		}
 	}
-	copied := 0
+	code := 0
 	for _, sec := range f.Sections {
 		if sec.Flags&elf.SHF_EXECINSTR != 0 {
-			copied += int(sec.Size)
-		}
-		if sec.Name != ".BTF" {
-			continue
-		}
-		copied += int(sec.Size)
-		if err := checkPluginTypeNames(f, sec); err != nil {
-			return err
+			code += int(sec.Size)
 		}
 	}
-	return checkCopied("functions and variables", named, copied)
+	return checkCopied("programs", programs, code*parsedCodeFactor)
 }
 
-// checkPluginTypeNames bounds the strings of .BTF, which the types and the
-// CO-RE relocations in .BTF.ext refer to. A type, member or enum value takes
-// 8 bytes or more. A relocation takes 16, and its access string grows up to
-// four times when it is parsed.
-func checkPluginTypeNames(f *elf.File, sec *elf.Section) error {
-	types, err := sec.Data()
-	if err != nil {
-		return fmt.Errorf("read .BTF: %w", err)
-	}
-	longest := longestString(types)
-	if err := checkCopied("type names", len(types)/8, longest); err != nil {
-		return err
-	}
-	if ext := f.Section(".BTF.ext"); ext != nil {
-		return checkCopied("CO-RE access strings", int(ext.Size/4), longest)
-	}
-	return nil
-}
-
-// definesCodeOrData reports whether the parser may make a program or a
-// variable of sym. It skips the labels clang leaves at basic blocks.
-func definesCodeOrData(sym elf.Symbol) bool {
-	switch elf.ST_TYPE(sym.Info) {
-	case elf.STT_SECTION, elf.STT_FILE:
+// isProgramSymbol reports whether the parser may make a program of sym.
+// Functions in .text are only called, and clang leaves LBB labels at basic
+// blocks.
+func isProgramSymbol(sec *elf.Section, sym elf.Symbol) bool {
+	if sec.Flags&elf.SHF_EXECINSTR == 0 || sec.Name == ".text" {
 		return false
+	}
+	switch elf.ST_TYPE(sym.Info) {
+	case elf.STT_FUNC:
+		return true
 	case elf.STT_NOTYPE:
 		return elf.ST_BIND(sym.Info) != elf.STB_LOCAL || !strings.HasPrefix(sym.Name, "LBB")
 	}
-	return true
+	return false
+}
+
+// isPluginDataSection matches the sections the parser makes variables from.
+func isPluginDataSection(name string) bool {
+	return name == ".bss" || strings.HasPrefix(name, ".data") || strings.HasPrefix(name, ".rodata")
+}
+
+// checkPluginVariables bounds the types the parser copies for each variable
+// BTF lists in a data section. It walks the list again for each section of
+// that name.
+func checkPluginVariables(f *elf.File, types *btf.Spec) error {
+	variables, size := 0, 0
+	for _, sec := range f.Sections {
+		if sec.Name == ".BTF" {
+			size += int(sec.Size)
+		}
+		var vars *btf.Datasec
+		if isPluginDataSection(sec.Name) && types.TypeByName(sec.Name, &vars) == nil {
+			variables += len(vars.Vars)
+		}
+	}
+	return checkCopied("variables", variables, size*parsedTypeFactor)
+}
+
+// checkPluginTypes bounds the strings of .BTF, which the types and the CO-RE
+// relocations in .BTF.ext refer to. A type, member or enum value takes 8 bytes
+// or more. A relocation takes 16, and its access string grows up to four times
+// when it is parsed.
+func checkPluginTypes(f *elf.File) error {
+	for _, sec := range f.Sections {
+		if sec.Name != ".BTF" {
+			continue
+		}
+		types, err := sec.Data()
+		if err != nil {
+			return fmt.Errorf("read .BTF: %w", err)
+		}
+		longest := longestString(types)
+		if err := checkCopied("type names", len(types)/8, longest); err != nil {
+			return err
+		}
+		if ext := f.Section(".BTF.ext"); ext != nil {
+			if err := checkCopied("CO-RE access strings", int(ext.Size/4), longest); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // checkPluginSections bounds the sizes the section headers declare.

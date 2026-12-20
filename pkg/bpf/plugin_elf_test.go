@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,14 +27,17 @@ type testSection struct {
 	size  uint64
 	align uint64
 
-	symbol  string
-	symbols int
+	symbol      string
+	symbols     int
+	symbolValue uint64
+	symbolSize  uint64
 }
 
 // buildELF writes a little-endian BPF ELF with the given sections, plus an
 // empty symbol table. Each section gets one global object symbol at offset 0
 // named "sym_<section>", because the parser skips data sections without one.
-// Equal names share one string.
+// Equal names share one string. The symbol of a section with code is a
+// function.
 func buildELF(t *testing.T, sections ...testSection) []byte {
 	t.Helper()
 	strtab := []byte{0}
@@ -48,10 +52,14 @@ func buildELF(t *testing.T, sections ...testSection) []byte {
 	}
 	symtab := make([]byte, elf.Sym64Size)
 	for i, s := range sections {
+		typ := elf.STT_OBJECT
+		if s.flags&elf.SHF_EXECINSTR != 0 {
+			typ = elf.STT_FUNC
+		}
 		var buf bytes.Buffer
 		mustWrite(t, &buf, elf.Sym64{
 			Name: addString(cmp.Or(s.symbol, "sym_"+s.name)), Shndx: uint16(i + 1),
-			Info: elf.ST_INFO(elf.STB_GLOBAL, elf.STT_OBJECT),
+			Info: elf.ST_INFO(elf.STB_GLOBAL, typ), Value: s.symbolValue, Size: s.symbolSize,
 		})
 		symtab = append(symtab, bytes.Repeat(buf.Bytes(), max(s.symbols, 1))...)
 	}
@@ -169,6 +177,9 @@ func TestLoadPluginCollectionSpec_RefusesDeclaredSizes(t *testing.T) {
 	outer[1].Type.(*btf.Array).Type = &btf.Pointer{Target: inner}
 	misaligned := maps(progArray("m", 8, 64))
 	misaligned[1].align = 1 << 32
+	u8 := &btf.Int{Name: "u8", Size: 1}
+	half := btf.VarSecinfo{Type: &btf.Var{Name: "CONFIG_Y", Linkage: btf.ExternVar,
+		Type: &btf.Array{Index: &btf.Int{Name: "u32", Size: 4}, Type: u8, Nelems: 1 << 31}}}
 	bigInt := &btf.Array{Index: &btf.Int{Name: "u32", Size: 4}, Type: &btf.Int{Name: "u8", Size: 1}, Nelems: huge}
 
 	cases := []struct {
@@ -193,6 +204,12 @@ func TestLoadPluginCollectionSpec_RefusesDeclaredSizes(t *testing.T) {
 		{"kconfig", []testSection{btfSection(t, &btf.Datasec{Name: ".kconfig",
 			Vars: []btf.VarSecinfo{{Type: &btf.Var{Name: "CONFIG_X", Type: bigInt, Linkage: btf.ExternVar}}}})},
 			".kconfig variables declare"},
+		{"kconfig sizes that wrap", []testSection{btfSection(t, &btf.Datasec{Name: ".kconfig",
+			Vars: []btf.VarSecinfo{half, half}})}, "does not fit in the 0 bytes of .kconfig"},
+		{"variable past its section", []testSection{{name: ".data", typ: elf.SHT_PROGBITS, data: make([]byte, 8),
+			symbolValue: 4, symbolSize: 8}}, "does not fit in section"},
+		{"variable whose end wraps", []testSection{{name: ".data", typ: elf.SHT_PROGBITS, data: make([]byte, 8),
+			symbolValue: 1<<64 - 4, symbolSize: 4}}, "does not fit in section"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -227,6 +244,35 @@ func TestLoadPluginCollectionSpec_BTFSize(t *testing.T) {
 	}
 }
 
+func TestLoadPluginCollectionSpec_MapsSize(t *testing.T) {
+	_, err := LoadPluginCollectionSpec(buildELF(t,
+		testSection{name: ".maps", typ: elf.SHT_PROGBITS, data: make([]byte, maxPluginMapsSize+1)}))
+	if err == nil || !strings.Contains(err.Error(), "section .maps is") {
+		t.Errorf("got error %v", err)
+	}
+}
+
+// The headers debug/elf would act on before the loader can look at its result.
+func TestLoadPluginCollectionSpec_Headers(t *testing.T) {
+	for _, c := range []struct {
+		name, want string
+		change     func(raw []byte)
+	}{
+		{"32-bit", "not a 64-bit ELF", func(raw []byte) { raw[elf.EI_CLASS] = byte(elf.ELFCLASS32) }},
+		{"section count elsewhere", "section count", func(raw []byte) { clear(raw[60:62]) }},
+		{"compressed section names", "section names are compressed", func(raw []byte) {
+			table := binary.LittleEndian.Uint64(raw[40:]) + 64*uint64(binary.LittleEndian.Uint16(raw[62:]))
+			binary.LittleEndian.PutUint64(raw[table+8:], uint64(elf.SHF_COMPRESSED))
+		}},
+	} {
+		raw := buildELF(t, testSection{name: "license", typ: elf.SHT_PROGBITS, data: []byte("GPL\x00")})
+		c.change(raw)
+		if _, err := LoadPluginCollectionSpec(raw); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got error %v", c.name, err)
+		}
+	}
+}
+
 func TestLoadPluginCollectionSpec_FileSize(t *testing.T) {
 	_, err := LoadPluginCollectionSpec(make([]byte, MaxPluginELFSize+1))
 	if err == nil || !strings.Contains(err.Error(), "the limit is") {
@@ -246,6 +292,8 @@ func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
 	for i := range members {
 		members[i] = btf.Member{Name: long, Type: &btf.Int{Name: "u32", Size: 4}}
 	}
+	v := btf.VarSecinfo{Type: &btf.Var{Name: "v", Type: members[0].Type, Linkage: btf.GlobalVar}, Size: 4}
+	data := &btf.Datasec{Name: ".data", Size: 4, Vars: slices.Repeat([]btf.VarSecinfo{v}, 5000)}
 	for _, c := range []struct {
 		want     string
 		sections []testSection
@@ -255,8 +303,11 @@ func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
 		{"type names", []testSection{btfSection(t, &btf.Struct{Name: "s", Members: members})}},
 		{"CO-RE access strings", []testSection{btfSection(t, &btf.Int{Name: long, Size: 4}),
 			{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: make([]byte, 64<<10)}}},
-		{"functions and variables", []testSection{{name: "xdp", typ: elf.SHT_PROGBITS, flags: elf.SHF_EXECINSTR,
-			data: make([]byte, 1<<20), symbols: 300}}},
+		{"programs", []testSection{{name: "xdp", typ: elf.SHT_PROGBITS, flags: elf.SHF_EXECINSTR,
+			data: make([]byte, 1<<20), symbols: 100}}},
+		// One variable, listed many times in BTF.
+		{"variables", []testSection{btfSection(t, data), {name: ".data", typ: elf.SHT_PROGBITS,
+			data: make([]byte, 4), symbol: "v", symbolSize: 4}}},
 	} {
 		t.Run(c.want, func(t *testing.T) {
 			raw := buildELF(t, c.sections...)

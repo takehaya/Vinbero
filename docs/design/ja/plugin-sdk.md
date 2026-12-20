@@ -126,7 +126,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 | `.BTF` | 512 KiB |
 | `.maps` | 1 MiB |
 
-map の定義が `.maps` に収まらない ELF、実際より多い line info を宣言する ELF、debug 情報以外の section を圧縮した ELF、64 bit でない ELF も拒否します。parser が参照のたびに複製するもの (section・symbol・型の名前、program が呼ぶ関数、変数の型) は、参照の数と大きさの積を 256 MiB までとします。付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満です。
+map の定義が `.maps` に収まらない ELF、実際より多い line info を宣言する ELF、debug 情報以外の section を圧縮した ELF、64 bit でない ELF も拒否します。parser が参照のたびに複製するもの (section・symbol・型の名前、program が呼ぶ関数、変数の型) は、種類ごとに、参照の数と展開後の大きさの積を 256 MiB までとします。付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満です。
 
 ### 利用可能な共有マップ
 
