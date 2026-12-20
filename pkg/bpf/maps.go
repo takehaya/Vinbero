@@ -1427,11 +1427,6 @@ func (m *MapOperations) GetSidFunctionExact(triggerPrefix string) (*SidFunctionE
 	return &entry, true, nil
 }
 
-// IsHeldSidEntry reports the value of a held SID address: it serves no SID.
-func IsHeldSidEntry(e *SidFunctionEntry) bool {
-	return e != nil && *e == heldSidEntry
-}
-
 // exactSidFunctionEntry returns the entry stored under exactly key.
 //
 // sid_function_map is an LPM trie, so Lookup may return a covering entry.
@@ -1869,6 +1864,63 @@ func (m *MapOperations) ListSidFunctions() (map[string]*SidFunctionEntry, error)
 		return nil, fmt.Errorf("failed to iterate SID function map: %w", err)
 	}
 	return result, nil
+}
+
+// SidSnapshot is a SID with the aux its entry refers to, read together.
+type SidSnapshot struct {
+	Entry    SidFunctionEntry
+	Aux      *SidAuxEntry // nil when the entry has none
+	AuxOwner string       // who owns Entry.AuxIndex, see AuxIndexOwner
+}
+
+// GetSidSnapshot returns the SID installed at exactly triggerPrefix with its
+// aux; false when there is none or the address is held. Reading the aux after
+// GetSidFunctionExact could meet an index that has gone to another SID in
+// between.
+func (m *MapOperations) GetSidSnapshot(triggerPrefix string) (SidSnapshot, bool, error) {
+	key, err := buildLpmKeyV6(triggerPrefix)
+	if err != nil {
+		return SidSnapshot{}, false, err
+	}
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	entry, exists, err := m.exactSidFunctionEntry(key)
+	if err != nil || !exists || entry == heldSidEntry {
+		return SidSnapshot{}, false, err
+	}
+	snap, err := m.sidSnapshotLocked(entry)
+	return snap, err == nil, err
+}
+
+// ListSidSnapshots is ListSidFunctions with each SID's aux, all read while
+// no SID changes.
+func (m *MapOperations) ListSidSnapshots() (map[string]SidSnapshot, error) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	entries, err := m.ListSidFunctions()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]SidSnapshot, len(entries))
+	for prefix, entry := range entries {
+		if out[prefix], err = m.sidSnapshotLocked(*entry); err != nil {
+			return nil, fmt.Errorf("%s: %w", prefix, err)
+		}
+	}
+	return out, nil
+}
+
+func (m *MapOperations) sidSnapshotLocked(entry SidFunctionEntry) (SidSnapshot, error) {
+	snap := SidSnapshot{Entry: entry}
+	if entry.AuxIndex == 0 {
+		return snap, nil
+	}
+	aux, err := m.GetSidAux(uint32(entry.AuxIndex))
+	if err != nil {
+		return SidSnapshot{}, err
+	}
+	snap.Aux, snap.AuxOwner = aux, m.AuxIndexOwner(uint32(entry.AuxIndex))
+	return snap, nil
 }
 
 // ===== Stats Map Operations =====

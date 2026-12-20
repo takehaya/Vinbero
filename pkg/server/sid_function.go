@@ -984,17 +984,17 @@ func (s *SidFunctionServer) SidFunctionList(
 	ctx context.Context,
 	req *connect.Request[v1.SidFunctionListRequest],
 ) (*connect.Response[v1.SidFunctionListResponse], error) {
-	entries, err := s.mapOps.ListSidFunctions()
+	snaps, err := s.mapOps.ListSidSnapshots()
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 
 	resp := &v1.SidFunctionListResponse{
-		SidFunctions: make([]*v1.SidFunction, 0, len(entries)),
+		SidFunctions: make([]*v1.SidFunction, 0, len(snaps)),
 	}
 
-	for prefix, entry := range entries {
-		sidFunc := s.entryToProto(prefix, entry)
+	for prefix, snap := range snaps {
+		sidFunc := s.snapshotToProto(prefix, snap)
 		resp.SidFunctions = append(resp.SidFunctions, sidFunc)
 	}
 
@@ -1006,7 +1006,9 @@ func (s *SidFunctionServer) SidFunctionGet(
 	ctx context.Context,
 	req *connect.Request[v1.SidFunctionGetRequest],
 ) (*connect.Response[v1.SidFunctionGetResponse], error) {
-	entry, ok, err := s.exactSidFunction(req.Msg.TriggerPrefix)
+	// Only the SID at exactly this prefix: the map is an LPM trie, and a
+	// covering SID is another SID.
+	snap, ok, err := s.mapOps.GetSidSnapshot(req.Msg.TriggerPrefix)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, err)
 	}
@@ -1016,21 +1018,10 @@ func (s *SidFunctionServer) SidFunctionGet(
 	}
 
 	resp := &v1.SidFunctionGetResponse{
-		SidFunction: s.entryToProto(req.Msg.TriggerPrefix, entry),
+		SidFunction: s.snapshotToProto(req.Msg.TriggerPrefix, snap),
 	}
 
 	return connect.NewResponse(resp), nil
-}
-
-// exactSidFunction returns the SID installed at exactly prefix.
-// sid_function_map is an LPM trie, so GetSidFunction answers with a
-// covering entry, which is another SID; a held address is no SID.
-func (s *SidFunctionServer) exactSidFunction(prefix string) (*bpf.SidFunctionEntry, bool, error) {
-	entry, ok, err := s.mapOps.GetSidFunctionExact(prefix)
-	if err != nil || !ok || bpf.IsHeldSidEntry(entry) {
-		return nil, false, err
-	}
-	return entry, true, nil
 }
 
 // SidFunctionFlush removes every SID function entry and releases aux.
@@ -2035,8 +2026,10 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 	}
 }
 
-// entryToProto converts a BPF map entry to a protobuf SidFunction
-func (s *SidFunctionServer) entryToProto(prefix string, entry *bpf.SidFunctionEntry) *v1.SidFunction {
+// snapshotToProto converts a SID read from the BPF maps to a protobuf
+// SidFunction.
+func (s *SidFunctionServer) snapshotToProto(prefix string, snap bpf.SidSnapshot) *v1.SidFunction {
+	entry := snap.Entry
 	sf := &v1.SidFunction{
 		Action:        v1.Srv6LocalAction(entry.Action),
 		TriggerPrefix: prefix,
@@ -2049,24 +2042,18 @@ func (s *SidFunctionServer) entryToProto(prefix string, entry *bpf.SidFunctionEn
 	// daemon allocated (plugin_aux_raw / plugin_aux_json, a control-plane
 	// plugin's), whose index would fail that create's owner check.
 	sf.AuxIndex = uint32(entry.AuxIndex)
-	daemonPluginAux := false
-	if entry.AuxIndex != 0 && isPluginAction(sf.Action) {
-		switch s.mapOps.AuxIndexOwner(uint32(entry.AuxIndex)) {
+	if snap.Aux == nil {
+		return sf
+	}
+	if isPluginAction(sf.Action) {
+		switch snap.AuxOwner {
 		case bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, uint32(entry.Action)):
 			sf.PluginAuxIndex = uint32(entry.AuxIndex)
 		case bpf.AuxOwnerBuiltin:
-			daemonPluginAux = true
+			sf.PluginAuxRaw = bpf.SidAuxPluginRawData(snap.Aux)
 		}
 	}
-
-	if entry.AuxIndex != 0 {
-		if aux, err := s.mapOps.GetSidAux(uint32(entry.AuxIndex)); err == nil && aux != nil {
-			s.populateSidProtoFromAux(sf, prefix, v1.Srv6LocalAction(entry.Action), aux)
-			if daemonPluginAux {
-				sf.PluginAuxRaw = bpf.SidAuxPluginRawData(aux)
-			}
-		}
-	}
+	s.populateSidProtoFromAux(sf, prefix, sf.Action, snap.Aux)
 	return sf
 }
 
