@@ -253,8 +253,9 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 // before the manager holds it. A success means the binding is applied and
 // saved; an error means the bindings in the manager and in the state file
 // are unchanged, and so is the exporter, unless the error says restoring one
-// of them failed. The EVPN auto-advertise of the VRF's bridge domain stays as the
-// previous binding had it.
+// of them failed. The EVPN auto-advertise of the VRF's bridge domain stays as
+// the previous binding had it; when only the last step (Bind) fails and the
+// previous binding cannot be enabled again, it is disabled and that is logged.
 //
 // The VRF object is ensured and saved first, so the exporter installs the
 // binding's SIDs for that object (Binding.VRFID) with its vrf_id on disk. A
@@ -345,6 +346,10 @@ func (s *VrfBgpServer) applyBinding(updated, prev vrfbgp.Binding, existed bool) 
 		return undoExporter(fmt.Errorf("binding of vrf %q not changed: %w: %v", updated.VRFName, errBindingNotSaved, err))
 	}
 	undoSave := func(err error) error {
+		if s.mgr.ConfigDeclared(updated.VRFName) {
+			// SaveWith wrote nothing.
+			return undoExporter(err)
+		}
 		if serr := s.mgr.Save(); serr != nil {
 			err = fmt.Errorf("%w; the state file still holds the rejected binding: %v", err, serr)
 		}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -14,12 +15,12 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-// evpnBindRequest binds vrfName with an EVPN export RT and loc as its
-// default locator.
+// evpnBindRequest binds vrfName with an EVPN export RT, loc as its default
+// locator, and a redistribute set, so the L3VPN exporter takes it too.
 func evpnBindRequest(vrfName, rt, loc string) *connect.Request[v1.VrfBgpBindRequest] {
 	return connect.NewRequest(&v1.VrfBgpBindRequest{
 		Bindings: []*v1.VrfBgpBinding{{
-			VrfName: vrfName, Rd: "65100:100", DefaultLocator: loc,
+			VrfName: vrfName, Rd: "65100:100", DefaultLocator: loc, Redistribute: []string{"connected"},
 			Families: map[string]*v1.VrfBgpFamily{
 				"evpn": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: rt, Direction: "both"}}},
 			},
@@ -230,5 +231,21 @@ func TestEvpnCoordinatorRestoreDoesNotKeepTheRefusedBinding(t *testing.T) {
 	s.evpn.Restore(prev)
 	if hook.enabled[100] {
 		t.Errorf("the bridge domain still advertises %+v", hook.bindings[100])
+	}
+}
+
+// A binding the config file declares is not in the state file, so a refused
+// change of it does not claim that the file holds the rejected binding.
+func TestVrfBgpBindRefusedConfigBindingDoesNotBlameTheStateFile(t *testing.T) {
+	s, mgr, store, _, hook := newEvpnPersistServer(t)
+	mgr.SetConfigDeclared([]string{"evi"})
+	hook.applyErr = errors.New("install End.DT2U SID")
+	store.setErr(errors.New("no space left on device"))
+	resp, err := s.VrfBgpBind(context.Background(), evpnBindRequest("evi", "65000:200", "LOC1"))
+	if err != nil || len(resp.Msg.GetErrors()) != 1 {
+		t.Fatalf("VrfBgpBind: %v %v, want one error", err, resp.Msg.GetErrors())
+	}
+	if reason := resp.Msg.GetErrors()[0].GetReason(); strings.Contains(reason, "state file") {
+		t.Errorf("the error blames the state file: %s", reason)
 	}
 }
