@@ -136,7 +136,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 
 - map の定義が `.maps` に収まらない、または実際より多い line info を宣言している。
 - `.values` を持つ map があるのに、`.maps` の alignment が 0 である (parser は `.values` の長さをこの値で割ります)。
-- グローバル変数の symbol が section の外を指している。
+- データの section (`.data`、`.rodata`、`.bss` など) にある symbol が、global か local かを問わず section の外を指している。
 - debug 情報以外の section を圧縮している。
 - `.BTF`、`.BTF.ext`、`.maps` のどれかが 2 つ以上ある。
 - 64 bit の ELF でない。
