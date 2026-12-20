@@ -1085,3 +1085,20 @@ func TestBumSyncAllClearsAVanishedBDsUnsureSlots(t *testing.T) {
 		t.Error("a retry is still pending for a BD whose ACs are gone")
 	}
 }
+
+// A claim whose entry could not be made the slots' stays when the slot
+// gives it up: the entry may still carry the keeper's protocol.
+func TestBumKeepsAClaimItCouldNotSettle(t *testing.T) {
+	inNewNetns(t)
+	const gone = 1 << 20 // no such device: the claim fails
+	ip := net.ParseIP("fe80::1")
+	key := neighKey(gone, ip)
+	t.Cleanup(func() { bumNeighClaims.Delete(key); bumNeighUnsettled.Delete(key) })
+	if err := KeepNeighResolved(gone, ip); err == nil {
+		t.Fatal("a claim on a missing device reports no error")
+	}
+	ReleaseNeighResolved(gone, ip)
+	if _, held := bumNeighClaims.Load(key); !held {
+		t.Error("the claim whose entry was not settled was forgotten")
+	}
+}

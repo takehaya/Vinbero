@@ -116,12 +116,21 @@ func KeepNeighResolved(ifindex uint32, ip net.IP) error {
 	// The encapsulation next-hop keeper never gives back a BUM next hop.
 	bumNeighMu.Lock()
 	defer bumNeighMu.Unlock()
-	bumNeighClaims.Store(neighKey(ifindex, ip), struct{}{})
+	key := neighKey(ifindex, ip)
+	bumNeighClaims.Store(key, struct{}{})
 	if err := claimNeigh(kernelNeighOps(bumNeighProtocol), ifindex, ip); err != nil {
+		bumNeighUnsettled.Store(key, struct{}{})
 		return fmt.Errorf("make neighbour %s on %d managed: %w", ip, ifindex, err)
 	}
+	bumNeighUnsettled.Delete(key)
 	return nil
 }
+
+// bumNeighUnsettled holds the claims whose last KeepNeighResolved failed:
+// the entry may still carry the keeper's protocol, so ReleaseNeighResolved
+// keeps the claim, and the keeper does not delete the entry, until a later
+// KeepNeighResolved succeeds.
+var bumNeighUnsettled sync.Map
 
 // claimNeigh makes the entry of ip on ifindex managed with ops' protocol
 // (makeNeighManaged), and gives an entry the keeper made (neighProtocol),

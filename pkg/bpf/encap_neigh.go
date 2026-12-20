@@ -640,8 +640,13 @@ var bumNeighMu sync.Mutex
 // ReleaseNeighResolved forgets the claim of a next hop KeepNeighResolved
 // kept and no flood slot uses any more. Its managed entry stays: it carries
 // bumNeighProtocol (claimNeigh), whoever made it, and no vinberod deletes it.
+// A claim whose last KeepNeighResolved failed stays (bumNeighUnsettled).
 func ReleaseNeighResolved(ifindex uint32, ip net.IP) {
-	bumNeighClaims.Delete(neighKey(ifindex, ip))
+	key := neighKey(ifindex, ip)
+	if _, unsettled := bumNeighUnsettled.Load(key); unsettled {
+		return // the entry may still be the keeper's
+	}
+	bumNeighClaims.Delete(key)
 }
 
 func neighStatic(n netlink.Neigh) bool {
