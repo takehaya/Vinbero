@@ -199,39 +199,81 @@ func TestHeadendPruneUnlistedScansWithoutTheLock(t *testing.T) {
 
 // headendKeyPresent matches a key exactly, as a walk of the keys would:
 // the first and the last key of the trie, a key between them, a key that
-// only a broader one covers, and a key of an empty trie.
+// only a broader one covers, and a key of an empty trie. The walk it falls
+// back to on a kernel whose NextKey is not exact answers the same.
 func TestHeadendKeyPresent(t *testing.T) {
+	for _, check := range []struct {
+		name    string
+		present func(*ebpf.Map, *HeadendV4Key) (bool, error)
+	}{
+		{"this kernel", headendKeyPresent[HeadendV4Key]},
+		{"walk", headendKeyListed[HeadendV4Key]},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			m := headendTestOps(t)
+			present := func(prefix string) bool {
+				t.Helper()
+				key, err := BuildHeadendV4Key(0, prefix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ok, err := check.present(m.objs.HeadendV4Map, key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return ok
+			}
+			if present("10.0.0.0/8") {
+				t.Error("a key of an empty trie is present")
+			}
+			stored := []string{"10.0.0.0/8", "10.1.0.0/16", "10.1.2.0/24", "192.168.0.0/24", "0.0.0.0/0"}
+			for _, p := range stored {
+				if err := m.CreateHeadendV4(p, &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, p := range stored {
+				if !present(p) {
+					t.Errorf("%s is stored but not present", p)
+				}
+			}
+			for _, p := range []string{"10.2.0.0/16", "10.1.3.0/24", "11.0.0.0/8", "192.168.0.0/25", "192.168.0.0/23"} {
+				if present(p) {
+					t.Errorf("%s is not stored but present", p)
+				}
+			}
+		})
+	}
+}
+
+// The probe answers what NextKey of this kernel does on a headend map:
+// beside a broader key and a stored key of the same length, NextKey from a
+// key that is not stored returns the first key only on a kernel with the
+// fix. Without the fix headendKeyPresent must walk, or a Get answers with
+// the covering entry.
+func TestLPMNextKeyExactProbe(t *testing.T) {
 	m := headendTestOps(t)
-	present := func(prefix string) bool {
-		t.Helper()
-		key, err := BuildHeadendV4Key(0, prefix)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ok, err := headendKeyPresent(m.objs.HeadendV4Map, key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return ok
-	}
-	if present("10.0.0.0/8") {
-		t.Error("a key of an empty trie is present")
-	}
-	stored := []string{"10.0.0.0/8", "10.1.0.0/16", "10.1.2.0/24", "192.168.0.0/24", "0.0.0.0/0"}
-	for _, p := range stored {
+	for _, p := range []string{"10.0.0.0/8", "10.1.0.0/16"} {
 		if err := m.CreateHeadendV4(p, &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, p := range stored {
-		if !present(p) {
-			t.Errorf("%s is stored but not present", p)
-		}
+	absent, err := BuildHeadendV4Key(0, "10.2.0.0/16")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, p := range []string{"10.2.0.0/16", "10.1.3.0/24", "11.0.0.0/8", "192.168.0.0/25", "192.168.0.0/23"} {
-		if present(p) {
-			t.Errorf("%s is not stored but present", p)
-		}
+	var next, first HeadendV4Key
+	nextErr := m.objs.HeadendV4Map.NextKey(absent, &next)
+	if err := m.objs.HeadendV4Map.NextKey(nil, &first); err != nil {
+		t.Fatal(err)
+	}
+	exact := nextErr == nil && next == first
+	t.Logf("NextKey exact on this kernel: %v", exact)
+	if probed := probeLPMNextKeyExact(); probed != exact {
+		t.Errorf("probe says %v, the headend map %v", probed, exact)
+	}
+	if _, err := m.GetHeadendV4Exact(0, "10.2.0.0/16"); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("Get of a prefix only 10.0.0.0/8 covers: %v, want ErrKeyNotExist", err)
 	}
 }
 

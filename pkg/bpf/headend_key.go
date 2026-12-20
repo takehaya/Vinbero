@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 )
 
 // headendKeyVRFBits is the length of the vrf_id field at the front of the
@@ -210,8 +211,12 @@ func lookupHeadendExact[K comparable](main *ebpf.Map, key *K, family string) (*H
 // main, in a few lookups whatever the size of the trie. Unlike a lookup,
 // NextKey matches the key exactly: from a stored key it returns the key
 // after it in the trie's order, or ErrKeyNotExist after the last one, and
-// from any other key it returns the first key, which follows no key.
+// from any other key it returns the first key, which follows no key. On a
+// kernel whose NextKey is not exact (lpmNextKeyExact) it walks the keys.
 func headendKeyPresent[K comparable](main *ebpf.Map, key *K) (bool, error) {
+	if !lpmNextKeyExact() {
+		return headendKeyListed(main, key)
+	}
 	var next, first K
 	nextErr := main.NextKey(key, &next)
 	if nextErr != nil && !errors.Is(nextErr, ebpf.ErrKeyNotExist) {
@@ -227,6 +232,51 @@ func headendKeyPresent[K comparable](main *ebpf.Map, key *K) (bool, error) {
 		return true, nil // the last key
 	}
 	return next != first, nil
+}
+
+// headendKeyListed is headendKeyPresent by a walk over every key: one
+// lookup per stored key.
+func headendKeyListed[K comparable](main *ebpf.Map, key *K) (bool, error) {
+	found := false
+	err := eachKey(main, func(k *K) bool {
+		found = *k == *key
+		return !found
+	})
+	return found, err
+}
+
+// lpmNextKeyExact reports whether NextKey on an LPM trie of this kernel
+// matches its key exactly. Before the fix "bpf: Fix exact match conditions
+// in trie_get_next_key()" (Linux 6.13, 6.12.5, 6.6.66) it took a stored key
+// of the same length that shares only the first bits for the key itself:
+// beside a stored 10.1.0.0/16 it answered the key after 10.1.0.0/16 for
+// 10.2.0.0/16, not the first key. The answer is probed once on a trie of
+// one key; a failed probe counts as not exact.
+var lpmNextKeyExact = sync.OnceValue(probeLPMNextKeyExact)
+
+func probeLPMNextKeyExact() bool {
+	type probeKey struct {
+		PrefixLen uint32
+		Addr      [4]byte
+	}
+	m, err := ebpf.NewMap(&ebpf.MapSpec{
+		Type:       ebpf.LPMTrie,
+		KeySize:    8,
+		ValueSize:  1,
+		MaxEntries: 1,
+		Flags:      unix.BPF_F_NO_PREALLOC,
+	})
+	if err != nil {
+		return false
+	}
+	defer func() { _ = m.Close() }()
+	stored := probeKey{PrefixLen: 16, Addr: [4]byte{10, 1}}
+	if err := m.Put(&stored, uint8(0)); err != nil {
+		return false
+	}
+	var next probeKey
+	err = m.NextKey(&probeKey{PrefixLen: 16, Addr: [4]byte{10, 2}}, &next)
+	return err == nil && next == stored
 }
 
 // GetHeadendV4Exact returns the entry of exactly triggerPrefix in VRF
