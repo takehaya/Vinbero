@@ -62,7 +62,7 @@ func TestSubscribe_SRPolicyPathsOfTwoPeers(t *testing.T) {
 	for i := range peers {
 		p := &peers[i]
 		if err := receiver.AddPeer(ctx, bgp.PeerConfig{
-			Neighbor: p.addr, PeerASN: 65001, HoldTimeSec: 90, KeepaliveSec: 30,
+			Neighbor: p.addr, PeerASN: 65001, Passive: true, HoldTimeSec: 90, KeepaliveSec: 30,
 			Families: []bgp.Family{bgp.FamilySRPolicyIPv6},
 		}); err != nil {
 			t.Fatalf("receiver AddPeer %s: %v", p.addr, err)

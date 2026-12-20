@@ -11,8 +11,10 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
+// srcA has the lowest peer address and the highest ADD-PATH identifier: the
+// address is compared first.
 var (
-	srcA  = bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::a")}
+	srcA  = bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::a"), PathID: 9}
 	srcB  = bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::b")}
 	srcB2 = bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::b"), PathID: 2}
 )
@@ -136,26 +138,30 @@ func TestSRPolicyTable_UpdateAndWithdrawActOnOwnPath(t *testing.T) {
 	}
 }
 
-// Apply hands the table the peer each route event came from. The snapshot
-// shows an NLRI two peers announce as one candidate.
-func TestApplier_SRPolicySurvivesOneReflectorsWithdraw(t *testing.T) {
+// Apply hands the table the peer and the ADD-PATH identifier each route event
+// came with. The snapshot shows an NLRI announced over several paths as one
+// candidate.
+func TestApplier_SRPolicySurvivesUntilLastPathIsWithdrawn(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	p := policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::"))
 	event := func(src bgp.PathSource, withdraw bool) bgp.RouteEvent {
 		return bgp.RouteEvent{Family: bgp.FamilySRPolicyIPv6, Source: src, SRPolicy: &p, IsWithdraw: withdraw}
 	}
-	a.Apply(event(srcA, false))
-	a.Apply(event(srcB, false))
+	sources := []bgp.PathSource{srcA, srcB, srcB2}
+	for _, src := range sources {
+		a.Apply(event(src, false))
+	}
 	if snap := activeSnapshot(t, a.ListSRPolicies(), 100); len(snap.Candidates) != 1 {
 		t.Fatalf("snapshot = %+v, want one candidate for the one NLRI", snap)
 	}
-	a.Apply(event(srcA, true))
-	if got := activeSegments(t, activeSnapshot(t, a.ListSRPolicies(), 100)); !slices.Equal(got, segs("fd00:1::")) {
-		t.Fatalf("active transport = %v, want the path the other reflector still announces", got)
+	for i, src := range sources {
+		if got := activeSegments(t, activeSnapshot(t, a.ListSRPolicies(), 100)); !slices.Equal(got, segs("fd00:1::")) {
+			t.Fatalf("active transport = %v after %d withdraws, want the path still announced", got, i)
+		}
+		a.Apply(event(src, true))
 	}
-	a.Apply(event(srcB, true))
 	if snaps := a.ListSRPolicies(); len(snaps) != 0 {
-		t.Errorf("policies = %+v after both withdrew, want none", snaps)
+		t.Errorf("policies = %+v after every path was withdrawn, want none", snaps)
 	}
 }

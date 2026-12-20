@@ -419,6 +419,10 @@ func TestDecodeSRPolicy_Originator(t *testing.T) {
 				community(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, "192.0.2.8", true),
 				community(gobgppkt.EC_SUBTYPE_ROUTE_ORIGIN, "192.0.2.3", true)),
 		}, bgp.Originator{ASN: 65001, Node: netip.MustParseAddr("192.0.2.3")}},
+		{"Route Origin ahead of ORIGINATOR_ID", []gobgppkt.PathAttributeInterface{
+			communities(community(gobgppkt.EC_SUBTYPE_ROUTE_ORIGIN, "192.0.2.3", true)),
+			originatorID,
+		}, bgp.Originator{ASN: 65001, Node: netip.MustParseAddr("192.0.2.3")}},
 		{"communities that name no origin address", []gobgppkt.PathAttributeInterface{
 			communities(
 				community(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, "192.0.2.8", true),
