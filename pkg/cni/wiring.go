@@ -513,12 +513,13 @@ func (p *Plugin) teardownUnrecorded(ctx context.Context, daemon Daemon, store *S
 	return unreachable, err
 }
 
-// neverWired reports whether the record, which this plugin wrote, has no
-// veth MACs: ADD stopped (or failed) before it created the veth, so nothing
-// of the attachment but, perhaps, its lease was made on the node, unless the
-// veth is there after all (ADD killed between creating it and recording its
-// MACs). An attachment readRecord derived without a record has none either.
-func (a Attachment) neverWired() bool { return len(a.Conf) > 0 && a.HostMAC == "" }
+// neverWired reports whether the record has no veth MACs: ADD stopped (or
+// failed) before it created the veth, so nothing of the attachment but,
+// perhaps, its lease was made on the node, unless the veth is there after
+// all (ADD killed between creating it and recording its MACs). Older plugins
+// recorded the MACs at the same point. An attachment readRecord derived
+// without a record has none either.
+func (a Attachment) neverWired() bool { return a.HostMAC == "" && a.PodMAC == "" }
 
 // releaseUnwired undoes an attachment that was never wired (neverWired)
 // and whose host veth is not there: the ADD stopped before it created the
@@ -626,7 +627,7 @@ func (p *Plugin) check(args *skel.CmdArgs, op *opRecorder) error {
 	if err != nil {
 		return err
 	}
-	if !ok {
+	if !ok || a.Derived {
 		return fmt.Errorf("no attachment recorded for container %s interface %s", args.ContainerID, args.IfName)
 	}
 	if a.isL2() {

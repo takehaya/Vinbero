@@ -3,11 +3,14 @@ package cni
 import (
 	"bytes"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/vishvananda/netlink"
 )
 
@@ -181,5 +184,74 @@ func TestHasHostLink(t *testing.T) {
 	}
 	if there, err := k.HasHostLink("vbnosuchlink"); err != nil || there {
 		t.Errorf("HasHostLink of a missing link = %v, %v", there, err)
+	}
+}
+
+// CHECK does not take what a failed DEL recorded for an attachment.
+func TestCheckIgnoresADerivedRecord(t *testing.T) {
+	p, r, _ := newTestPlugin(t, "10.100.1.5/24")
+	args := testArgs("c1", "tenant-a", 100, "")
+	r.fail = "ipam-del"
+	if err := p.Del(args); err == nil {
+		t.Fatal("DEL with IPAM DEL failing succeeded")
+	}
+	r.fail, r.calls = "", nil
+	if err := p.Check(args); err == nil || !strings.Contains(err.Error(), "no attachment recorded") || len(r.calls) != 0 {
+		t.Errorf("CHECK = %v after %v", err, r.calls)
+	}
+}
+
+// A record whose veth is not the attachment's own is undone as one without
+// a record: from the derived name, where the veth may still be.
+func TestDelIgnoresARecordWithAnotherVeth(t *testing.T) {
+	for _, veth := range []string{"", "vb00000000000"} {
+		p, r, dir := newTestPlugin(t, "10.100.1.5/24")
+		args := testArgs("c1", "tenant-a", 100, "")
+		if _, err := p.Add(args); err != nil {
+			t.Fatal(err)
+		}
+		s := &Store{Dir: dir}
+		a, _, _ := s.Get("c1", "net1")
+		host := a.HostVeth
+		a.HostVeth, a.HostMAC, a.PodMAC = veth, "", ""
+		if err := s.Put(a); err != nil {
+			t.Fatal(err)
+		}
+		r.calls = nil
+		_ = captureStderr(t, func() {
+			if err := p.Del(args); err != nil {
+				t.Fatal(err)
+			}
+		})
+		del, release := callIndex(r.calls, "veth-del "+host), callIndex(r.calls, "ipam-del")
+		if del < 0 || release < del {
+			t.Errorf("record with veth %q: calls %v, want the veth deleted before the lease", veth, r.calls)
+		}
+	}
+}
+
+// A record an older plugin wrote before it created the veth says nothing of
+// the node either: its lease goes without vinberod.
+func TestDelReleasesAnOlderUnwiredRecord(t *testing.T) {
+	for _, args := range []*skel.CmdArgs{testArgs("c1", "tenant-a", 100, ""), testArgsL2("c1", "")} {
+		p, r, dir := newTestPlugin(t, "10.100.1.5/24")
+		host, _ := vethNames("c1", "net1")
+		a := Attachment{ContainerID: "c1", IfName: "net1", VRF: "tenant-a", TableID: 100, HostVeth: host, Address: netip.MustParsePrefix("10.100.1.5/24")}
+		if strings.Contains(string(args.StdinData), `"l2"`) {
+			a.Mode, a.VRF, a.TableID = ModeL2, "tenant-l2", 0
+		}
+		s := &Store{Dir: dir}
+		if err := s.Put(a); err != nil {
+			t.Fatal(err)
+		}
+		r.down = true
+		_ = captureStderr(t, func() {
+			if err := p.Del(args); err != nil {
+				t.Errorf("DEL of an older record in mode %q: %v", a.Mode, err)
+			}
+		})
+		if _, ok, _ := s.Get("c1", "net1"); ok || len(r.ipamDels) != 1 {
+			t.Errorf("mode %q: record left %v, IPAM DELs %v", a.Mode, ok, r.ipamDels)
+		}
 	}
 }
