@@ -19,8 +19,7 @@
 # blank-separated word under the cursor, up to the cursor. bash splits COMP_WORDS also at the characters of
 # COMP_WORDBREAKS, such as "@" in a URL or "<": the pieces are joined where no
 # blank separates them, and the words then split at redirections. It fails when
-# the cursor is on a redirection. bash replaces only the piece under the cursor,
-# and __vinbero_completion_before_piece is set to the text of the word before it.
+# the cursor is on a redirection.
 __{{prog}}_split() {
     local __vinbero_completion_i __vinbero_completion_piece __vinbero_completion_gap __vinbero_completion_typed
     local __vinbero_completion_rest=${COMP_LINE#*"${COMP_WORDS[0]}"} __vinbero_completion_target= __vinbero_completion_last
@@ -43,7 +42,6 @@ __{{prog}}_split() {
         fi
     done
     __vinbero_completion_typed_word=${__vinbero_completion_blank[${#__vinbero_completion_blank[@]} - 1]}
-    __vinbero_completion_before_piece=${__vinbero_completion_typed_word%"$__vinbero_completion_piece"}
     __vinbero_completion_words=()
     for __vinbero_completion_piece in "${__vinbero_completion_blank[@]}"; do
         __{{prog}}_scan "$__vinbero_completion_piece"
@@ -279,13 +277,9 @@ __{{prog}}_candidates() {
     else
         __vinbero_completion_opts=$("$__vinbero_completion_prog" "${__vinbero_completion_args[@]}")
     fi
-    # What the program prints is text, no shell code. bash replaces only the
-    # piece of the word after its last word break, so the text before that
-    # piece comes off the candidates. Where it is quoted or holds an expansion,
-    # it cannot be matched with them.
-    [[ $__vinbero_completion_before_piece != *[\'\"\\\$\`]* ]] || return 0
+    # What the program prints is text, no shell code.
     __vinbero_completion_lines=()
-    __{{prog}}_lines "$__vinbero_completion_opts" "$__vinbero_completion_cur" "$__vinbero_completion_before_piece"
+    __{{prog}}_lines "$__vinbero_completion_opts" "$__vinbero_completion_cur" "$__vinbero_completion_before"
     printf '%s\n' ${__vinbero_completion_lines[@]+"${__vinbero_completion_lines[@]}"}
 }
 
@@ -304,21 +298,80 @@ __{{prog}}_lines() {
 }
 
 # __{{prog}}_unquote_cur sets __vinbero_completion_cur to the one field the
-# word under the cursor expands to, as in --"ser", and leaves it as typed where
-# it expands to none or several. The word is incomplete, so it names no file
-# yet: file name patterns stay off while it is expanded, and only then.
+# word under the cursor expands to, as in --"ser". Where expanding it could run
+# something, fails or gives none or several, as with an open quote, it takes
+# the word with its quotes and backslashes removed, as compgen does. The word
+# is incomplete, so it names no file yet: file name patterns stay off while it
+# is expanded, and only then.
 __{{prog}}_unquote_cur() {
     local -a __vinbero_completion_args=()
-    if [[ $- == *f* ]]; then
-        __{{prog}}_expand "$__vinbero_completion_cur"
-    else
+    local __vinbero_completion_noglob=1
+    if [[ $- != *f* ]]; then
+        __vinbero_completion_noglob=
         set -f
-        __{{prog}}_expand "$__vinbero_completion_cur"
-        set +f
     fi
-    if [[ ${#__vinbero_completion_args[@]} -eq 1 ]]; then
+    if __{{prog}}_matches "$__vinbero_completion_cur" "$__vinbero_completion_safe_word" &&
+        eval "__{{prog}}_append $__vinbero_completion_cur" 2>/dev/null &&
+        [[ ${#__vinbero_completion_args[@]} -eq 1 ]]; then
         __vinbero_completion_cur=${__vinbero_completion_args[0]}
+    else
+        __vinbero_completion_cur=$(__{{prog}}_dequote "$__vinbero_completion_cur")
     fi
+    [[ -n $__vinbero_completion_noglob ]] || set +f
+}
+
+# __{{prog}}_dequote prints the text $1 without its quotes and the
+# backslashes that escape a character, as bash compares a word with
+# candidates. In double quotes a backslash escapes only "$", a backtick, '"',
+# a backslash and a newline. It evaluates nothing.
+__{{prog}}_dequote() {
+    local __vinbero_completion_k __vinbero_completion_c __vinbero_completion_q= __vinbero_completion_out=
+    for ((__vinbero_completion_k = 0; __vinbero_completion_k < ${#1}; __vinbero_completion_k++)); do
+        __vinbero_completion_c=${1:__vinbero_completion_k:1}
+        if [[ $__vinbero_completion_c == "$__vinbero_completion_q" ]]; then
+            __vinbero_completion_q=
+        elif [[ -z $__vinbero_completion_q && ( $__vinbero_completion_c == \' || $__vinbero_completion_c == \" ) ]]; then
+            __vinbero_completion_q=$__vinbero_completion_c
+        elif [[ $__vinbero_completion_c == \\ && ( -z $__vinbero_completion_q ||
+            ( $__vinbero_completion_q == \" && ${1:__vinbero_completion_k+1:1} == [\$\`\"\\$'\n'] ) ) ]]; then
+            __vinbero_completion_k=$((__vinbero_completion_k + 1))
+            __vinbero_completion_out+=${1:__vinbero_completion_k:1}
+        else
+            __vinbero_completion_out+=$__vinbero_completion_c
+        fi
+    done
+    printf '%s' "$__vinbero_completion_out"
+}
+
+# __{{prog}}_replaced sets __vinbero_completion_before to the text of the word
+# under the cursor before the part that readline replaces with a candidate,
+# with its quotes removed. That part starts after an open quote, or else after
+# the last character of COMP_WORDBREAKS outside quotes, such as a "-" the user
+# has added there. It fails where that text holds an expansion, which the
+# candidates do not show, or reaches beyond the word.
+__{{prog}}_replaced() {
+    local __vinbero_completion_line=${COMP_LINE:0:COMP_POINT} __vinbero_completion_k __vinbero_completion_c
+    local __vinbero_completion_q= __vinbero_completion_start=0 __vinbero_completion_open=0
+    for ((__vinbero_completion_k = 0; __vinbero_completion_k < ${#__vinbero_completion_line}; __vinbero_completion_k++)); do
+        __vinbero_completion_c=${__vinbero_completion_line:__vinbero_completion_k:1}
+        if [[ $__vinbero_completion_c == "$__vinbero_completion_q" ]]; then
+            __vinbero_completion_q=
+        elif [[ -z $__vinbero_completion_q && ( $__vinbero_completion_c == \' || $__vinbero_completion_c == \" ) ]]; then
+            __vinbero_completion_q=$__vinbero_completion_c __vinbero_completion_open=$((__vinbero_completion_k + 1))
+        elif [[ $__vinbero_completion_c == \\ && $__vinbero_completion_q != \' ]]; then
+            __vinbero_completion_k=$((__vinbero_completion_k + 1))
+        elif [[ -z $__vinbero_completion_q && ( $__vinbero_completion_c == [$' \t\n'] || ${COMP_WORDBREAKS-} == *"$__vinbero_completion_c"* ) ]]; then
+            __vinbero_completion_start=$((__vinbero_completion_k + 1))
+        fi
+    done
+    if [[ -n $__vinbero_completion_q ]]; then
+        __vinbero_completion_start=$__vinbero_completion_open
+    fi
+    __vinbero_completion_line=${__vinbero_completion_line:__vinbero_completion_start}
+    [[ $__vinbero_completion_typed_word == *"$__vinbero_completion_line" ]] || return 1
+    __vinbero_completion_before=${__vinbero_completion_typed_word%"$__vinbero_completion_line"}
+    [[ $__vinbero_completion_before != *[\$\`]* ]] || return 1
+    __vinbero_completion_before=$(__{{prog}}_dequote "$__vinbero_completion_before")
 }
 
 # __{{prog}}_variables completes the name of a variable or the index of an
@@ -345,7 +398,7 @@ __{{prog}}_variables() {
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
         local __vinbero_completion_cur __vinbero_completion_word
-        local __vinbero_completion_typed_word __vinbero_completion_before_piece __vinbero_completion_split=0
+        local __vinbero_completion_typed_word __vinbero_completion_before __vinbero_completion_split=0
         local -a __vinbero_completion_words __vinbero_completion_lines
         if ! __{{prog}}_ifs_readonly; then
             local IFS=$' \t\n'
@@ -381,6 +434,7 @@ __{{prog}}_bash_autocomplete() {
                 fi
             done
         fi
+        __{{prog}}_replaced || return 0
         __vinbero_completion_lines=()
         __{{prog}}_lines "$(__{{prog}}_candidates "$__vinbero_completion_cur" ${__vinbero_completion_words[@]+"${__vinbero_completion_words[@]}"} 2>/dev/null)" "" ""
         COMPREPLY=(${__vinbero_completion_lines[@]+"${__vinbero_completion_lines[@]}"})

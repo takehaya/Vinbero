@@ -143,6 +143,10 @@ func TestRealTabCompletes(t *testing.T) {
 			{"at sign in a value", "", p + " --server http://x:80/a@b sid de\t", p + " --server http://x:80/a@b sid delete"},
 			{"quoted flag", "", p + ` --"ser"` + "\t", p + " --server"},
 			{"escape in a flag", "", p + ` sid delete --tr\i` + "\t", p + " sid delete --trigger-prefix"},
+			// The shells complete the text after an open quote, and close it.
+			{"open double quote", "", p + ` sid "de` + "\t", p + ` sid "delete"`},
+			{"open single quote", "", p + ` sid 'de` + "\t", p + ` sid 'delete'`},
+			{"trailing backslash", "", p + ` sid de\` + "\t", p + " sid delete"},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
@@ -178,6 +182,12 @@ func TestRealBashTabCompletes(t *testing.T) {
 			// bash replaces only the text after the last word break.
 			{"hyphen as a word break", `COMP_WORDBREAKS="$COMP_WORDBREAKS-"`, p + " sid delete --trigger-p\t", p + " sid delete --trigger-prefix"},
 			{"hyphen as a word break before a flag", `COMP_WORDBREAKS="$COMP_WORDBREAKS-"`, p + " --ser\t", p + " --server"},
+			// bash completes the text before the cursor, and after an open
+			// quote only the text after it.
+			{"cursor in closed quotes", "", p + ` sid "de"` + left(1) + "\t", p + ` sid "delete"`},
+			{"open quote in a flag", "", p + ` --"ser` + "\t", p + ` --"server"`},
+			{"open quote after a word break", `COMP_WORDBREAKS="$COMP_WORDBREAKS-"`, p + ` sid delete --trigger-"p` + "\t", p + ` sid delete --trigger-"prefix"`},
+			{"hyphen as a word break at the cursor", `COMP_WORDBREAKS="$COMP_WORDBREAKS-"`, p + " sid delete --trigger-\t", p + " sid delete --trigger-prefix"},
 			{"read-only IFS with a hyphen", `readonly IFS=$'\n-'`, p + " --ser\t", p + " --server"},
 			{"read-only IFS without a newline", "readonly IFS=:", p + " sid delete --tr\t", p + " sid delete --trigger-prefix"},
 		} {
@@ -233,6 +243,7 @@ func TestRealBashTabCompletesVariables(t *testing.T) {
 		for _, tc := range []struct{ name, setup, keys, want string }{
 			{"array index", "", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
 			{"array name", "", p + " --server ${SERVE\t", p + " --server ${SERVERS["},
+			// bash itself completes this one too, without the package.
 			{"variable name", "", p + " --server $SERVE\t", p + " --server $SERVERS"},
 			{"array index as the target of a redirection", "", p + " sid > ${SERVERS[1\t", p + " sid > ${SERVERS[1]}"},
 			{"array name as the target of a redirection", "", p + " sid > ${SERVE\t", p + " sid > ${SERVERS["},
