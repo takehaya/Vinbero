@@ -1197,6 +1197,145 @@ func TestSourcesCollisionBeforeTheGroupsArrive(t *testing.T) {
 	}
 }
 
+// An event a successor sees before the groups arrive, with a replay
+// unpublished, or an input loss it notes then, removes them as it would with
+// no handoff: an event when it is delivered or dropped, and not when a newer
+// event supersedes it before its drop; a loss at once under REMOVE and at
+// T_stale under KEEP, also when the path's record is gone by the adoption.
+// A successor that does not take the groups over keeps nothing of it.
+func TestSourcesEventBeforeTheGroupsArriveFollowsItsDelivery(t *testing.T) {
+	adv := EncodeRouteEvent(customInputRoute(t, "10.1.0.0/24", "fd00:2::1", "65000:1", false))
+	changed := EncodeRouteEvent(customInputRoute(t, "10.1.0.0/24", "fd00:2::2", "65000:1", false))
+	wd := EncodeRouteEvent(customInputRoute(t, "10.1.0.0/24", "fd00:2::1", "65000:1", true))
+	key, _ := inputSDKRoute(adv).BGPKey()
+	deliver := func(tr *sourceTracker, r *v1.PluginRoute, seq uint64, contexts ...string) {
+		tr.hand(key, seq, contexts, routeContextKey(r), routeDigest(r))
+		tr.delivered()
+	}
+	type step = func(tr *sourceTracker)
+	see := func(r *v1.PluginRoute, seq uint64) step { return func(tr *sourceTracker) { tr.see(r, seq) } }
+	drop := func(r *v1.PluginRoute, seq uint64) step { return func(tr *sourceTracker) { tr.dropped(r, seq) } }
+	hand := func(r *v1.PluginRoute, seq uint64, contexts ...string) step {
+		return func(tr *sourceTracker) { deliver(tr, r, seq, contexts...) }
+	}
+	// effect is what becomes of the group: removed now, or once a pending
+	// event is delivered, or at T_stale for a loss.
+	effect := func(tr *sourceTracker, g *outputGroup) []string {
+		set := map[string]bool{}
+		for _, c := range append(slices.Clone(tr.condemned), slices.Collect(maps.Values(tr.lossCondemned))...) {
+			switch {
+			case c.key != "g" || c.gen <= g.gen:
+			case c.due:
+				return []string{"removed"}
+			case c.loss:
+				set["at T_stale"] = true
+			default:
+				set["at delivery"] = true
+			}
+		}
+		return slices.Sorted(maps.Keys(set))
+	}
+	for _, policy := range []v1.CplaneInputLoss{v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE} {
+		spec := customInputPolicy(1, 0)
+		spec.OnInputLoss = policy
+		parsed, err := parseInputPolicy(spec, []bgp.Family{bgp.FamilyVPNv4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		loss := map[bool]string{false: "at T_stale", true: "removed"}[parsed.removeOnLoss]
+		for _, tc := range []struct {
+			name          string
+			before, after []step // before and after the groups arrive
+			want          []string
+		}{
+			{name: "superseded withdrawal dropped", before: []step{see(wd, 5), see(adv, 6), drop(wd, 5), hand(adv, 6, "vpn")}},
+			{name: "withdrawal delivered", before: []step{see(wd, 5), hand(wd, 5)}, want: []string{"removed"}},
+			{name: "withdrawal queued", before: []step{see(wd, 5)}, want: []string{"at delivery"}},
+			{name: "withdrawal delivered after", before: []step{see(wd, 5)}, after: []step{hand(wd, 5)}, want: []string{"removed"}},
+			{name: "change dropped", before: []step{see(changed, 5), drop(changed, 5)}, want: []string{loss}},
+			{
+				name:   "change dropped, withdrawal queued",
+				before: []step{see(changed, 5), drop(changed, 5), see(wd, 6)},
+				want:   map[bool][]string{false: {"at T_stale", "at delivery"}, true: {"removed"}}[parsed.removeOnLoss],
+			},
+			{
+				// Handing the withdrawal forgets the path, and its loss.
+				name:   "change dropped, withdrawal in the guest",
+				before: []step{see(changed, 5), drop(changed, 5), see(wd, 6), func(tr *sourceTracker) { tr.hand(key, 6, nil, routeContextKey(wd), routeDigest(wd)) }},
+				want:   map[bool][]string{false: {"at T_stale", "at delivery"}, true: {"removed"}}[parsed.removeOnLoss],
+			},
+			{name: "change dropped, then withdrawn", before: []step{see(changed, 5), drop(changed, 5), see(wd, 6), hand(wd, 6)}, want: []string{"removed"}},
+		} {
+			for _, handoff := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/handoff=%t", policy, tc.name, handoff), func(t *testing.T) {
+					tr := newSourceTracker(parsed, zap.NewNop())
+					g := &outputGroup{context: "vpn", sources: []uint64{tr.handle(key)}}
+					deliver(tr, adv, 1, "vpn")
+					tr.name("g", g, true)
+					tr.beginReplay(3)
+					deliver(tr, adv, 4, "vpn")
+					if handoff {
+						next := newSourceTracker(parsed, zap.NewNop())
+						tr.handOver(next)
+						tr = next
+					}
+					for _, s := range tc.before {
+						s(tr)
+					}
+					if handoff {
+						tr.adopt(map[string]*outputGroup{"g": g})
+					}
+					for _, s := range tc.after {
+						s(tr)
+					}
+					if got := effect(tr, g); !slices.Equal(got, tc.want) {
+						t.Fatalf("the group is %v, want %v", got, tc.want)
+					}
+					if handoff && (tr.inherited != nil || tr.takenOut != nil) {
+						t.Fatalf("the adoption left %v and %v", tr.inherited, tr.takenOut)
+					}
+				})
+			}
+		}
+	}
+	parsed, err := parseInputPolicy(customInputPolicy(1, 0), []bgp.Family{bgp.FamilyVPNv4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handedOver := func() *sourceTracker {
+		old, next := newSourceTracker(parsed, zap.NewNop()), newSourceTracker(parsed, zap.NewNop())
+		deliver(old, adv, 1, "vpn")
+		for _, name := range []string{"g", "h"} {
+			old.name(name, &outputGroup{context: "vpn", sources: []uint64{old.handle(key)}}, true)
+		}
+		old.beginReplay(3)
+		old.handOver(next)
+		return next
+	}
+	t.Run("bounded", func(t *testing.T) {
+		next := handedOver()
+		for i := range uint64(8) {
+			next.see(wd, 10+2*i)
+			deliver(next, wd, 10+2*i)
+			next.see(adv, 11+2*i)
+			deliver(next, adv, 11+2*i, "vpn")
+			next.see(changed, 30+i)
+			next.dropped(changed, 30+i)
+		}
+		if len(next.takenOut) != 2 {
+			t.Fatalf("kept %d records for two groups: %v", len(next.takenOut), next.takenOut)
+		}
+	})
+	t.Run("not taken over", func(t *testing.T) {
+		next := handedOver()
+		next.see(wd, 5)
+		next.adopt(nil)
+		if next.inherited != nil || next.takenOut != nil || len(next.condemned) != 0 {
+			t.Fatalf("kept %v, %v and %v", next.inherited, next.takenOut, next.condemned)
+		}
+	})
+}
+
 // A published replay that took one path out of a context leaves the groups
 // of the paths it showed unchanged to a later successor.
 func TestSourcesReplayLeavesOtherPathsGenerations(t *testing.T) {

@@ -82,10 +82,12 @@ type sourceTracker struct {
 	// the publication tells, so a handoff removes no group for it.
 	unpublished bool
 	// inherited is, from a handoff during such a replay to the adoption, the
-	// predecessor's named, and takenOut the groups in it that an event seen
-	// meanwhile took a source from.
+	// predecessor's named, and takenOut the condemnations of the groups in it
+	// that an event seen meanwhile took a source from, or an input loss
+	// affected. They follow their events as condemned and lossCondemned do,
+	// and the adoption stamps them into those.
 	inherited map[uint64]map[string]string
-	takenOut  map[string]bool
+	takenOut  []condemnation
 	// overflowed is set when the tracker went over its bound: no source is
 	// live until the next replay starts.
 	overflowed bool
@@ -314,7 +316,7 @@ func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (gone bool) {
 	condemned := t.condemnLocked(h, path, contexts, seq)
 	for name, ctx := range t.inherited[h] {
 		if path != nil && path.collided || !slices.Contains(contexts, ctx) {
-			t.takenOut[name] = true
+			t.takeOutLocked(condemnation{key: name, seq: seq, at: time.Now()})
 		}
 	}
 	if len(left) > 0 {
@@ -384,7 +386,7 @@ func (t *sourceTracker) handOver(next *sourceTracker) {
 		next.paths, next.gen, next.replayStart, next.overflowed = t.paths, t.gen, t.replayStart, t.overflowed
 		next.traps = slices.Clone(t.traps)
 		if next.unpublished = t.unpublished; t.unpublished {
-			next.inherited, next.takenOut = make(map[uint64]map[string]string, len(t.named)), map[string]bool{}
+			next.inherited, next.takenOut = make(map[uint64]map[string]string, len(t.named)), nil
 			for h, named := range t.named {
 				next.inherited[h] = maps.Clone(named)
 			}
@@ -581,7 +583,56 @@ func (p *sourcePath) differs(seq uint64) bool {
 func (t *sourceTracker) lostLocked(h uint64, path *sourcePath, at time.Time, wasLost bool) bool {
 	t.gen++
 	path.losses = recordLossMark(path.losses, t.gen, at, t.stale, wasLost)
+	for name := range t.inherited[h] {
+		// The path's record, and its loss marks with it, may be gone by
+		// the adoption.
+		t.takeOutLocked(condemnation{key: name, at: at, due: t.policy.removeOnLoss, loss: true})
+	}
 	return t.affectLocked(maps.Keys(t.named[h]), at)
+}
+
+// takeOutLocked keeps c for the adoption. A group a due record removes
+// needs no other, and its losses coalesce as in lossCondemned, so a group's
+// records are bounded by its events in flight. The caller holds t.mu.
+func (t *sourceTracker) takeOutLocked(c condemnation) {
+	for i := range t.takenOut {
+		o := &t.takenOut[i]
+		switch {
+		case o.key != c.key:
+		case o.due:
+			return
+		case o.loss && c.loss:
+			o.at, o.due = minTime(o.at, c.at), c.due
+			return
+		}
+	}
+	t.takenOut = append(t.takenOut, c)
+}
+
+// takenOutDueLocked makes the records of events seqs due, and keeps one
+// record of each group a due record removes. The caller holds t.mu.
+func (t *sourceTracker) takenOutDueLocked(seqs []uint64) {
+	removed := map[string]bool{}
+	for i := range t.takenOut {
+		c := &t.takenOut[i]
+		c.due = c.due || c.seq != 0 && slices.Contains(seqs, c.seq)
+		removed[c.key] = removed[c.key] || c.due
+	}
+	kept := map[string]bool{}
+	t.takenOut = slices.DeleteFunc(t.takenOut, func(c condemnation) bool {
+		if !removed[c.key] || c.due && !kept[c.key] {
+			kept[c.key] = kept[c.key] || c.due
+			return false
+		}
+		return true
+	})
+}
+
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // affectAll affects every group naming a source, after a trap: the
@@ -708,7 +759,9 @@ func (t *sourceTracker) cleanupDue(now time.Time) bool {
 
 // discardLocked drops the condemnations of event seq. The caller holds t.mu.
 func (t *sourceTracker) discardLocked(seq uint64) {
-	t.condemned = slices.DeleteFunc(t.condemned, func(c condemnation) bool { return c.seq == seq })
+	ofSeq := func(c condemnation) bool { return c.seq == seq }
+	t.condemned = slices.DeleteFunc(t.condemned, ofSeq)
+	t.takenOut = slices.DeleteFunc(t.takenOut, ofSeq)
 }
 
 // delivered makes the handed events' condemnations due: their delivery returned.
@@ -723,6 +776,9 @@ func (t *sourceTracker) delivered() {
 
 // dueLocked makes the condemnations of events seqs due. The caller holds t.mu.
 func (t *sourceTracker) dueLocked(seqs ...uint64) bool {
+	if len(t.takenOut) > 0 {
+		t.takenOutDueLocked(seqs)
+	}
 	found := false
 	for i := range t.condemned {
 		if slices.Contains(seqs, t.condemned[i].seq) {
@@ -1003,7 +1059,8 @@ func (t *sourceTracker) groupsReset() {
 // each group is checked as indexing checks it. While a replay is
 // unpublished a path not handed since it began says nothing: only the groups
 // an event took a source from since the handoff are condemned, as the ones
-// before it are in the predecessor's tracker.
+// before it are in the predecessor's tracker. Adopting nil, when the groups
+// are not taken over, forgets what the handoff left for the adoption.
 func (t *sourceTracker) adopt(groups map[string]*outputGroup) {
 	if t == nil {
 		return
@@ -1018,11 +1075,23 @@ func (t *sourceTracker) adopt(groups map[string]*outputGroup) {
 		switch {
 		case !t.unpublished:
 			condemned = t.staleLocked(key, g) || condemned
-		case t.overflowed || t.takenOut[key]:
+		case t.overflowed:
 			t.condemnStaleLocked(key)
 			condemned = true
 		default:
 			condemned = t.lostSinceLocked(key, g) || condemned
+		}
+	}
+	for _, c := range t.takenOut {
+		if g := groups[c.key]; g != nil && len(g.sources) > 0 {
+			t.gen++
+			if c.loss {
+				t.putLossCondemnationLocked(c.key, t.gen, c.at, c.due)
+			} else {
+				c.gen = t.gen
+				t.condemned = append(t.condemned, c)
+			}
+			condemned = true // due, or due at its T_stale
 		}
 	}
 	t.inherited, t.takenOut = nil, nil

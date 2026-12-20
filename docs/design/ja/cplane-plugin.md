@@ -581,6 +581,13 @@ group を消します。
 demux が受けた event が source を context から外した group と、入力の喪失や trap の
 影響を受けた group です。
 
+この間に、registry の切り替えから group を引き継ぐまでに新しい instance が受けた
+event と入力の喪失は、引き継いだときに instance が替わらないときと同じ扱いで
+効きます。event は、届け終えたか落としたときに group を消します。落とした event
+より新しい event をすでに受けていれば、その落とした event では消しません。
+喪失は、REMOVE ならすぐに、KEEP なら T_stale で消します。引き継がずに終わった
+instance は、これらの記録を捨てます。
+
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が
 `max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が
