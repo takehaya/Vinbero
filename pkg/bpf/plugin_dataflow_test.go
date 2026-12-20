@@ -25,6 +25,13 @@ func lookupInto(dst asm.Register, mapName, miss string) asm.Instructions {
 	}
 }
 
+// clearSlot is *(u64 *)(r10 + off) = 0. asm.StoreImm has no 8-byte form.
+func clearSlot(off int16) asm.Instruction {
+	in := asm.StoreImm(asm.RFP, off, 0, asm.Word)
+	in.OpCode = in.OpCode.SetSize(asm.DWord)
+	return in
+}
+
 func concat(parts ...asm.Instructions) asm.Instructions {
 	var out asm.Instructions
 	for _, p := range parts {
@@ -195,7 +202,7 @@ func TestPluginFlow_RegisterArithmetic(t *testing.T) {
 		"map": concat(lookupInto(asm.R7, "sid_aux_map", "out"),
 			asm.Instructions{asm.LoadMem(asm.R7, asm.R7, 0, asm.DWord)}),
 		"stack": {
-			asm.StoreImm(asm.RFP, -16, 8, asm.DWord),
+			clearSlot(-16),
 			asm.LoadMem(asm.R7, asm.RFP, -16, asm.DWord),
 		},
 		"atomic": concat(lookupInto(asm.R8, "plugin_other_map", "out"), asm.Instructions{
@@ -617,6 +624,28 @@ func TestPluginFlow_UnfollowableControlFlow(t *testing.T) {
 			asm.Return(),
 		},
 	), nil, "two functions")
+
+	// A function that is given its own frame runs twice.
+	self := asm.Instructions{
+		asm.Mov.Reg(asm.R1, asm.RFP).WithSymbol("self"),
+		asm.Add.Imm(asm.R1, -8),
+		callToSymbol("self"),
+		asm.Return(),
+	}
+	wantRefused(t, plugin(asm.Instructions{callToSymbol("self")}, self), nil, "calls itself")
+	// Also when it gets there through bpf_loop.
+	again := concat(loopOver("again", -8), asm.Instructions{asm.Mov.Imm(asm.R0, 0), asm.Return()})
+	again[0] = again[0].WithSymbol("again")
+	wantRefused(t, plugin(loopOver("again", -8), again), nil, "calls itself")
+
+	entry := asm.Instructions{}
+	functions := []asm.Instructions{}
+	for i := range maxFlowFunctions {
+		name := fmt.Sprintf("fn_%d", i)
+		entry = append(entry, callToSymbol(name))
+		functions = append(functions, asm.Instructions{asm.Mov.Imm(asm.R0, 0).WithSymbol(name), asm.Return()})
+	}
+	wantRefused(t, plugin(entry, functions...), nil, "more than 256 functions")
 
 	var blocks asm.Instructions
 	for range maxFlowBlocks + 1 {
