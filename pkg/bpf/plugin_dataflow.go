@@ -770,6 +770,12 @@ func (f *pluginFlow) enterCallbacks(in *asm.Instruction, fn int, st *flowState) 
 			args.regs[asm.R2] = st.regs[asm.R3]
 			f.callBack(st.regs[asm.R2], args, fn, st)
 			return
+		case asm.FnUserRingbufDrain:
+			// callback(dynptr, ctx)
+			args.regs[asm.R1] = origin{flags: originUnknown}
+			args.regs[asm.R2] = st.regs[asm.R3]
+			f.callBack(st.regs[asm.R2], args, fn, st)
+			return
 		case asm.FnForEachMapElem:
 			// callback(map, key, value, ctx), with pointers into the map
 			for r := asm.R1; r <= asm.R3; r++ {

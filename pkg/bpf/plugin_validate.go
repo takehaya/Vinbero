@@ -216,7 +216,7 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 	// (notably tests under pkg/bpf that exercise the asm-level enforcer
 	// without going through ValidatePluginCollection).
 	if roMaps != nil {
-		if err := checkROWrites(spec, roMaps); err != nil {
+		if err := checkROWrites(spec, nil, roMaps); err != nil {
 			return err
 		}
 	}
@@ -246,7 +246,11 @@ func checkTailCalls(flow *pluginFlow) (foreign []string, valid bool) {
 		if len(refused) == 0 {
 			valid = true
 		}
-		foreign = append(foreign, refused...)
+		for _, name := range refused {
+			if !slices.Contains(foreign, name) {
+				foreign = append(foreign, name)
+			}
+		}
 	})
 	return foreign, valid
 }
@@ -311,7 +315,7 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 	// alongside the error lets warn-mode callers proceed with the same
 	// program ref the strict path would have produced.
 	if roMaps != nil {
-		if err := checkROWrites(target, roMaps); err != nil {
+		if err := checkROWrites(target, spec.Types, roMaps); err != nil {
 			return target, err
 		}
 	}
@@ -459,7 +463,7 @@ func (c *roCheck) checkStore(idx int, in asm.Instruction, st *flowState, entryBo
 		return
 	}
 	if !target.resolved() {
-		c.violations = append(c.violations, roViolation{insIdx: idx, fatal: true})
+		c.add(roViolation{insIdx: idx, fatal: true})
 	}
 }
 
@@ -473,7 +477,7 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 	if in.OpCode.JumpOp() != asm.Call {
 		return
 	}
-	written, listed := writtenArgs(in)
+	written, listed := writtenArgs(in, c.types)
 	mutates := in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant))
 	for r := asm.R1; r <= asm.R5; r++ {
 		if !written.has(r) {
@@ -486,7 +490,7 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 		}
 		if target.unknown() || at.changesMap && target.maps == 0 {
 			at.fatal = true
-			c.violations = append(c.violations, at)
+			c.add(at)
 		}
 	}
 }
@@ -501,7 +505,7 @@ func (c *roCheck) addROMaps(at roViolation, target origin) bool {
 		}
 		at.mapName = name
 		_, at.fatal = integrityMapNames[name]
-		c.violations = append(c.violations, at)
+		c.add(at)
 		found = true
 	}
 	return found
@@ -545,36 +549,53 @@ func (v roViolation) String() string {
 	}
 }
 
-func formatROViolations(specName string, violations []roViolation) error {
-	details := make([]string, 0, len(violations))
-	integrity := false
-	for _, v := range violations {
-		if v.fatal {
-			integrity = true
-		}
+// err describes the violations of the program specName.
+func (c *roCheck) err(specName string) error {
+	details := make([]string, 0, len(c.violations)+1)
+	for _, v := range c.violations {
 		details = append(details, v.String())
 	}
-	if integrity {
+	if more := c.count - len(c.violations); more > 0 {
+		details = append(details, fmt.Sprintf("and %d more", more))
+	}
+	if c.fatal {
 		return fmt.Errorf(
 			"%w: %w: plugin program %q has %d disallowed map write(s); at least one targets a "+
 				"dispatch/aux integrity map or an unresolved entry-body address, which no plugin may "+
 				"write under any ro_enforce setting. Violations:\n  - %s",
-			ErrPluginIntegrityMapWrite, ErrPluginROWrite, specName, len(violations), strings.Join(details, "\n  - "),
+			ErrPluginIntegrityMapWrite, ErrPluginROWrite, specName, c.count, strings.Join(details, "\n  - "),
 		)
 	}
 	return fmt.Errorf(
 		"%w: plugin program %q has %d disallowed map write(s); shared RO "+
 			"maps are read-only from plugins (use scratch_map / stats_map "+
 			"or plugin-owned maps for state). Violations:\n  - %s",
-		ErrPluginROWrite, specName, len(violations), strings.Join(details, "\n  - "),
+		ErrPluginROWrite, specName, c.count, strings.Join(details, "\n  - "),
 	)
 }
 
+// maxListedViolations is how many violations an error describes. A program can
+// have one for every instruction and map, and the error is logged and sent to
+// the client.
+const maxListedViolations = 32
+
 // roCheck collects the violations of one program.
 type roCheck struct {
-	flow       *pluginFlow
-	roMaps     map[string]struct{}
-	violations []roViolation
+	flow   *pluginFlow
+	types  *btf.Spec // the ELF's BTF, or nil
+	roMaps map[string]struct{}
+
+	violations []roViolation // the first maxListedViolations
+	count      int           // all of them
+	fatal      bool          // whether any of them is fatal
+}
+
+func (c *roCheck) add(v roViolation) {
+	c.count++
+	c.fatal = c.fatal || v.fatal
+	if len(c.violations) < maxListedViolations {
+		c.violations = append(c.violations, v)
+	}
 }
 
 // checkROWrites scans the program -- the entry body and every subprogram --
@@ -598,7 +619,7 @@ type roCheck struct {
 // (it cannot be proven to miss an integrity map) but not inside a subprogram:
 // a packet is rewritten there, and a pointer a kfunc returned or a callback
 // was given is not known to the analysis.
-func checkROWrites(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
+func checkROWrites(spec *ebpf.ProgramSpec, types *btf.Spec, roMaps map[string]struct{}) error {
 	if len(roMaps) == 0 {
 		return nil
 	}
@@ -606,15 +627,15 @@ func checkROWrites(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
 	if err != nil {
 		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
 	}
-	check := &roCheck{flow: flow, roMaps: roMaps}
+	check := &roCheck{flow: flow, types: types, roMaps: roMaps}
 	flow.visit(func(i int, in asm.Instruction, st *flowState, entryBody bool) {
 		check.checkStore(i, in, st, entryBody)
 		check.checkCall(i, in, st, entryBody)
 	})
-	if len(check.violations) == 0 {
+	if check.count == 0 {
 		return nil
 	}
-	return formatROViolations(spec.Name, check.violations)
+	return check.err(spec.Name)
 }
 
 // checkExitProximity verifies every exit instruction in the main program

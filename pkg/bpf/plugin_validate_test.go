@@ -1443,7 +1443,7 @@ func TestCheckROWrites_EmptyROSetIsNoOp(t *testing.T) {
 		{"empty", map[string]struct{}{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := checkROWrites(prog, tc.roMap); err != nil {
+			if err := checkROWrites(prog, nil, tc.roMap); err != nil {
 				t.Fatalf("empty roMaps must skip the RO check, got: %v", err)
 			}
 		})
