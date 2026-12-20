@@ -129,7 +129,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 | `.kconfig` の変数の数 | 1024 |
 | parser が参照のたびに複製するものの合計 (展開後の大きさ) | 128 MiB |
 
-複製されるのは、section・symbol・型の名前、CO-RE の access string、program ごとのコード、グローバル変数ごとの型です。parser が変数にしない `static` や hidden の変数は数えません。section と symbol の名前は最も長いもの、型の名前と CO-RE の access string は参照する文字列の長さ、コードと型は ELF 全体の大きさで見積もります。line info のソース行は 1 回しか複製されないので数えません。このため、BTF の大きい ELF ほど置けるグローバル変数は減ります (`.BTF` が 18 KB なら 1 個あたり 60 KB 前後)。
+複製されるのは、section・symbol・型の名前、CO-RE の access string、program ごとのコード、グローバル変数ごとの型です。parser が変数にしない `static` や hidden の変数は数えません。section と symbol の名前は最も長いもの、型の名前と CO-RE の access string は参照する文字列の長さ、コードは実行可能な section の大きさの合計、型は `.BTF` を展開したときの大きさ (型、member、引数の数から求めます) で見積もります。line info のソース行は 1 回しか複製されないので数えません。このため、BTF の大きい ELF ほど置けるグローバル変数は減ります (`.BTF` が 18 KB なら 1 個あたり 60 KB 前後)。
 
 次の ELF も拒否します。
 

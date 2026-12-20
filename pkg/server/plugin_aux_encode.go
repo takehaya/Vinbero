@@ -276,10 +276,10 @@ var errIntegerTooLong = errors.New("more than 20 digits")
 
 // jsonIntegerDigits writes the JSON number n as the decimal digits of the
 // integer it stands for, with a leading minus sign when it is negative:
-// "1.5e3" becomes "1500". It is exact, where float64 would round "2.0" past
-// 2^53 and drop a fraction below its precision. A fraction that is left over
-// is refused, and an integer of more than 20 digits, beyond any 64-bit
-// field, is reported as errIntegerTooLong.
+// "1.5e3" becomes "1500". It is exact, where float64 would round
+// "9007199254740993.0" to 2^53 and drop a fraction below its precision. A
+// fraction that is left over is refused, and an integer of more than 20
+// digits, beyond any 64-bit field, is reported as errIntegerTooLong.
 func jsonIntegerDigits(n json.Number) (string, error) {
 	text, negative := strings.CutPrefix(string(n), "-")
 	mantissa, exponent, hasExponent := strings.Cut(strings.ToLower(text), "e")
@@ -582,9 +582,10 @@ func sizeOf(t btf.Type) (uint32, error) {
 	return 0, fmt.Errorf("cannot compute size of %T", t)
 }
 
-// toInt64 accepts JSON numbers (float64 after decoding) and numeric
-// strings ("42", "0x2a", "-1") within the int64 range. Returns value + whether
-// the source was negative so callers can bounds-check signed vs unsigned.
+// toInt64 accepts JSON numbers (json.Number, as decodePluginAuxJSON decodes
+// them; a float64 or Go integer is also taken) and numeric strings ("42",
+// "0x2a", "-1") within the int64 range. Returns value + whether the source
+// was negative so callers can bounds-check signed vs unsigned.
 func toInt64(val any) (int64, bool, error) {
 	switch v := val.(type) {
 	case json.Number:

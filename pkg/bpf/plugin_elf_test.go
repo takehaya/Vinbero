@@ -200,8 +200,10 @@ func typedefChain(t *testing.T, n int) testSection {
 	return testSection{name: ".BTF", typ: elf.SHT_PROGBITS, data: buf.Bytes()}
 }
 
-// Every ELF here is small and declares something large. Parsed without the
-// checks, they allocate from hundreds of MiB to tens of GiB or panic.
+// Every ELF here is small and is refused, with the reason named, before the
+// parser sees it. Parsed without the checks, most of them allocate from
+// hundreds of MiB to tens of GiB or panic; the parser refuses a few itself,
+// such as two .maps.
 func TestLoadPluginCollectionSpec_RefusesDeclaredSizes(t *testing.T) {
 	const huge = 1 << 28
 	anyBTF := btfSection(t, &btf.Int{Name: "u32", Size: 4})
@@ -343,6 +345,9 @@ func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
 	for i := range functions {
 		functions[i] = &btf.Func{Name: ".kconfig", Type: proto, Tags: []string{"tag"}}
 	}
+	// The symbols of code all point at its start, where the parser makes a
+	// single program. The budget charges each program symbol a copy of all the
+	// code, which is what programs that each call one large function cost.
 	code := func(size, symbols int) testSection {
 		return testSection{name: "xdp", typ: elf.SHT_PROGBITS, flags: elf.SHF_EXECINSTR, data: make([]byte, size), symbols: symbols}
 	}

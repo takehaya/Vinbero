@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -66,5 +69,45 @@ func TestRegisterWaitsWithoutTheSlotLock(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("parsing waited for slotMu")
+	}
+}
+
+// registerMu also covers the loading, which keeps the parsed spec in memory:
+// a second registration is not parsed until the first has been loaded.
+func TestRegisterParsesAfterTheLoadBeforeIt(t *testing.T) {
+	elf, err := os.ReadFile(recordFixture)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the plugin fixture: make -C sdk/examples/plugin-end")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+	s.SetRecordDir(t.TempDir())
+	loading, release := make(chan struct{}), make(chan struct{})
+	s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
+		close(loading)
+		<-release
+		return nil
+	}
+	register := func(req *v1.PluginRegisterRequest, done chan<- error) {
+		_, err := s.PluginRegister(context.Background(), connect.NewRequest(req))
+		done <- err
+	}
+	first, second := make(chan error, 1), make(chan error, 1)
+	go register(&v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: 33, Program: "plugin_end", BpfElf: elf}, first)
+	<-loading
+	go register(&v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: 34, Program: "prog", BpfElf: []byte("x")}, second)
+	select {
+	case err := <-second:
+		t.Fatalf("parsed while another registration was loading: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatalf("first registration: %v", err)
+	}
+	if err := <-second; connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("second registration: %v", err)
 	}
 }
