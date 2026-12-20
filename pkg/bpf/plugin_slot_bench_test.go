@@ -421,6 +421,14 @@ func TestPluginSlotEquivalence(t *testing.T) {
 		three := []string{"fd00:1:100::4", "fd00:1:100::3", slotBenchSID}
 		hopLimit1 := slotEndFrame(t, two, 1)
 		setPktHopLimit(t, hopLimit1, 1)
+		// The inner 45 00 00 xx is not an SRH with Segments Left xx.
+		noSRH, err := buildEncapsulatedPacketNoSRH(net.ParseIP("fd00:1:1::1"), net.ParseIP(slotBenchSID),
+			net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), innerTypeIPv4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shortSRH := slotEndFrame(t, two, 1)
+		shortSRH[ethHeaderLen+ipv6HeaderLen+1] = 2 // Last Entry 1 needs 4
 		for _, tc := range []struct {
 			name    string
 			frame   []byte
@@ -432,6 +440,8 @@ func TestPluginSlotEquivalence(t *testing.T) {
 			{"SL=1 QinQ", slotTagged(slotTagged(slotEndFrame(t, two, 1), 100), 200), true},
 			{"SL=0", slotEndFrame(t, two, 0), false},
 			{"hop limit 1", hopLimit1, false},
+			{"no SRH, IPv4 payload", noSRH, false},
+			{"segment list longer than the SRH", shortSRH, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				checkSlotArms(t, h, newSlotEndScenario(t, h, endPlugin, tc.frame), tc.changed)
