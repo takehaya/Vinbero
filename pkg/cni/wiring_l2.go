@@ -107,8 +107,10 @@ func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, store
 // that holds while vinberod does not answer too, and once the pod's network
 // namespace is gone the sweep (sweepOrphans) retries.
 func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) error {
-	downErr := p.Net.LinkDown(a.HostVeth)
-	errs := []error{downErr}
+	if err := p.Net.LinkDown(a.HostVeth); err != nil {
+		return err // undo nothing of a port that still carries frames
+	}
+	var errs []error
 	if a.PodMAC != "" {
 		if mac, err := net.ParseMAC(a.PodMAC); err == nil {
 			errs = append(errs, p.Net.DelStaticFDB(a.HostVeth, mac))
@@ -120,9 +122,8 @@ func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, a 
 	errs = append(errs, daemon.DetachDevice(dctx, a.HostVeth))
 	acErr := daemon.RemoveAC(dctx, a.VRF, a.HostVeth)
 	errs = append(errs, acErr)
-	// The port stays in the bridge while its AC, or the port itself, stays
-	// up: out of it, none of the bridge's settings hold for the pod.
-	if acErr == nil && downErr == nil {
+	// The port stays in the bridge with its AC.
+	if acErr == nil {
 		memErr := daemon.RemoveBridgeMember(dctx, a.VRF, a.HostVeth)
 		errs = append(errs, memErr)
 		if memErr == nil {

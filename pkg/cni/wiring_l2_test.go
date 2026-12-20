@@ -182,11 +182,14 @@ func TestDelL2KeepsRecordOnError(t *testing.T) {
 			if _, err := p.Add(args); err != nil {
 				t.Fatal(err)
 			}
-			r.fail = step
+			r.fail, r.calls = step, nil
 			if err := p.Del(args); err == nil {
 				t.Fatalf("DEL with %q failing succeeded", step)
 			}
 			for _, c := range r.calls {
+				if step == "link-down" && !strings.HasPrefix(c, step) && slices.Index(r.calls, c) > callIndex(r.calls, step) {
+					t.Errorf("%q ran for a port that is still up: %v", c, r.calls)
+				}
 				if strings.HasPrefix(c, "veth-del") || strings.HasPrefix(c, "ipam-del") || strings.HasPrefix(c, "rpc bridge-member-remove") {
 					t.Errorf("%q ran although %q failed: %v", c, step, r.calls)
 				}
