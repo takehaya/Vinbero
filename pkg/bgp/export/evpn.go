@@ -201,14 +201,15 @@ func (e *EVPNExporter) disableESLocked(esi [bpf.ESILen]byte) {
 // current state st, so EnableBD can skip a needless disable + SID re-mint + RT3
 // re-advertise. It compares only the fields that shape what this exporter
 // originates: the RD and export RTs scoped to FamilyEVPN (RT2/RT3 keys +
-// attributes), the default locator (SID minting + RemoteSrc) and the bridge
+// attributes), the default locator and its base (SID minting + RemoteSrc) and the bridge
 // ifindex (the End.DT2 L2 aux). Per-family scoping keeps a vpnv4-only RT
 // mutation from flapping RT3 + replayFDB. Receive-only fields (import RTs,
 // redistribute) do not affect origination, so changing them alone is a no-op
 // here. The RT2 MaxPrefixes cap is not compared: refreshBDLocked applies a
 // new one to the enabled bridge domain without touching its SIDs or RT3.
-func bdAdvertiseUnchanged(st *bdState, b vrfbgp.Binding, bridgeIfindex uint32) bool {
+func bdAdvertiseUnchanged(st *bdState, b vrfbgp.Binding, bridgeIfindex uint32, remoteSrc string) bool {
 	return st.bridgeIfindex == bridgeIfindex &&
+		st.remoteSrc == remoteSrc && // a locator registered again under its name may have moved
 		st.binding.RD == b.RD &&
 		st.binding.VRFID == b.VRFID && // the SIDs name the VRF object
 		st.binding.DefaultLocator == b.DefaultLocator &&
@@ -299,7 +300,7 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	// VrfBgpBind re-binds the same VRF on every call, so without this an unchanged
 	// re-bind would withdraw and re-originate RT3 + every RT2 and rewrite
 	// sid_function_map each time.
-	if st, ok := e.bds[bdID]; ok && bdAdvertiseUnchanged(st, b, bridgeIfindex) {
+	if st, ok := e.bds[bdID]; ok && bdAdvertiseUnchanged(st, b, bridgeIfindex, remoteSrc) {
 		e.refreshBDLocked(bdID, st, b)
 		return false, nil
 	}
