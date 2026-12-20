@@ -193,15 +193,12 @@ func (c *checker) mapping(to *target, n *yaml.Node) {
 	outermost := len(to.merged) == 0
 	to.merged[n] = true
 	own := map[string]*yaml.Node{}
-	var merges []*yaml.Node
+	var merges, mergeKeys []*yaml.Node
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], n.Content[i+1]
 		if isMergeKey(k) {
 			merges = append(merges, v)
-			if own["<<"] == nil {
-				own["<<"] = k
-			}
-			c.hideMergedName(to, k, outermost)
+			mergeKeys = append(mergeKeys, k)
 			continue
 		}
 		key := resolveAlias(k)
@@ -218,17 +215,22 @@ func (c *checker) mapping(to *target, n *yaml.Node) {
 			to.untyped[name] = true
 		}
 	}
+	if outermost {
+		hideMergedName(to, mergeKeys)
+	}
 	for _, v := range merges {
 		c.merge(to, v)
 	}
 }
 
-// hideMergedName records merge key k of the target's own mapping as a key
-// named "<<". The decoder counts it among the keys a merge must not replace,
-// so a key "<<" a merged mapping gives is never read.
-func (c *checker) hideMergedName(to *target, k *yaml.Node, outermost bool) {
-	if outermost && to.given["<<"] == nil {
-		to.given["<<"] = k
+// hideMergedName records the first of the merge keys of the target's own
+// mapping as a key named "<<", once the mapping's own keys are checked. The
+// decoder counts it among the keys a merge must not replace, so a key "<<"
+// a merged mapping gives is never read; one the mapping gives itself
+// through an alias is.
+func hideMergedName(to *target, mergeKeys []*yaml.Node) {
+	if len(mergeKeys) > 0 && to.given["<<"] == nil {
+		to.given["<<"] = mergeKeys[0]
 	}
 }
 
