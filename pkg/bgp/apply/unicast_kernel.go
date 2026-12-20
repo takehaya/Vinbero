@@ -27,8 +27,9 @@ func (a *Applier) WatchKernelRoutes(ctx context.Context) (stop func(), err error
 // reported again, as after a lost subscription, causes no write. When the
 // kernel's routes cannot be listed it returns the error, and writes only what
 // is known to be wrong in a network c connected: the rest of the pending
-// prefixes have their own retries. One log line tells the outcome, since one
-// interface can carry many prefixes.
+// prefixes have their own retries. Each prefix is written once for c. One log
+// line sums up the outcome, since one interface can carry many prefixes; a
+// route that goes over a less preferred path is logged for itself, as ever.
 func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 	written, failed := 0, 0
 	var example error
@@ -40,7 +41,9 @@ func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 			written++
 		}
 	}
+	done := make(map[netip.Prefix]struct{}, len(c.Gone))
 	for _, p := range c.Gone {
+		done[p] = struct{}{}
 		wrote, err := a.kernelRouteGone(p)
 		count(p, wrote, err)
 	}
@@ -48,10 +51,13 @@ func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 	if prefixes := a.unicastAffected(c); len(prefixes) > 0 {
 		var held map[kernelRoute]struct{}
 		held, listErr = a.heldUnicast()
-		if listErr != nil && len(c.Connected) == 0 {
-			prefixes = nil
+		if listErr != nil && c.Missed {
+			prefixes = a.unicastAffected(netlinkwatch.MainRouteChanges{Connected: c.Connected})
 		}
 		for _, p := range prefixes {
+			if _, ok := done[p]; ok {
+				continue
+			}
 			wrote, err := a.restoreUnicast(p, held)
 			count(p, wrote, err)
 		}

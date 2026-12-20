@@ -176,6 +176,7 @@ func TestUnicastKernelChangesWithoutListing(t *testing.T) {
 		writes int
 	}{
 		{netlinkwatch.MainRouteChanges{Missed: true}, 0},
+		{netlinkwatch.MainRouteChanges{Missed: true, Connected: []netip.Prefix{netip.MustParsePrefix("fd00:3::/64")}}, 0},
 		{netlinkwatch.MainRouteChanges{Connected: []netip.Prefix{netip.MustParsePrefix("fd00:1::/64")}}, 1},
 	} {
 		before := kf.writes
@@ -189,7 +190,8 @@ func TestUnicastKernelChangesWithoutListing(t *testing.T) {
 	wantGateway(t, kf, hopA)
 }
 
-// One interface can carry many prefixes: its loss is one log line.
+// One interface can carry many prefixes: its loss is one log line, and each
+// prefix is tried once, also when its network is connected again by then.
 func TestUnicastKernelChangesLogOnce(t *testing.T) {
 	core, logs := observer.New(zapcore.InfoLevel)
 	kf := newRefusingFib()
@@ -201,8 +203,15 @@ func TestUnicastKernelChangesLogOnce(t *testing.T) {
 	}
 	kf.refuse[hopA] = true
 	logs.TakeAll()
-	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Gone: prefixes}); err != nil {
+	before := kf.writes
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{
+		Gone:      prefixes,
+		Connected: []netip.Prefix{netip.MustParsePrefix("fd00:1::/64")},
+	}); err != nil {
 		t.Fatalf("kernelRoutesChanged = %v", err)
+	}
+	if n := kf.writes - before; n != len(prefixes) {
+		t.Errorf("writes = %d, want one for each of %d prefixes", n, len(prefixes))
 	}
 	lines := logs.TakeAll()
 	if len(lines) != 1 || lines[0].Level != zapcore.WarnLevel || lines[0].ContextMap()["failed"] != int64(len(prefixes)) {
