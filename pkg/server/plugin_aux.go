@@ -1,9 +1,7 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -35,11 +33,9 @@ func (s *PluginServer) encodePluginAuxPayload(mapType string, slot uint32, rawIn
 		return nil, fmt.Errorf("plugin at %s/%d has no <program>_aux BTF type; use raw payload",
 			mapType, slot)
 	}
-	dec := json.NewDecoder(bytes.NewReader([]byte(jsonIn)))
-	dec.UseNumber()
-	var payload map[string]any
-	if err := dec.Decode(&payload); err != nil {
-		return nil, fmt.Errorf("payload is not a valid JSON object: %w", err)
+	payload, err := decodePluginAuxJSON(jsonIn)
+	if err != nil {
+		return nil, fmt.Errorf("json payload: %w", err)
 	}
 	return EncodePluginAux(auxType, payload)
 }

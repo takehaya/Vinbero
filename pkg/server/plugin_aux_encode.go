@@ -4,7 +4,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/netip"
@@ -56,6 +58,25 @@ func EncodePluginAux(t *btf.Struct, payload map[string]any) ([]byte, error) {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// decodePluginAuxJSON decodes the one JSON object an aux payload consists of.
+// null is refused because it decodes to no fields at all, which would zero the
+// aux, and so is anything after the object, which would be ignored.
+func decodePluginAuxJSON(js string) (map[string]any, error) {
+	dec := json.NewDecoder(strings.NewReader(js))
+	dec.UseNumber()
+	var payload map[string]any
+	if err := dec.Decode(&payload); err != nil {
+		return nil, fmt.Errorf("not a valid JSON object: %w", err)
+	}
+	if payload == nil {
+		return nil, fmt.Errorf("not a JSON object: null")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("more data after the JSON object")
+	}
+	return payload, nil
 }
 
 // encodeStruct writes a JSON object into the struct's byte layout.
