@@ -44,6 +44,10 @@ type Attachment struct {
 	// remove_with_interface: it keeps the AC after the veth is gone, so the
 	// veth stays until the AC is removed.
 	DaemonKeepsAC bool `json:"daemonKeepsAC,omitempty"`
+	// Derived is set when a failed DEL without a usable record wrote this one
+	// from its command, for the sweep (teardownUnrecorded). A later command
+	// derives its own instead of trusting it.
+	Derived bool `json:"derived,omitempty"`
 }
 
 // isL2 reports whether the record is an L2 attachment.

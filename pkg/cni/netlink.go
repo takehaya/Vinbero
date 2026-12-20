@@ -66,6 +66,9 @@ type Netops interface {
 	// HostLinks lists the names of the interfaces in the host network
 	// namespace, in one dump.
 	HostLinks() (map[string]struct{}, error)
+	// HasHostLink reports whether the host network namespace has an
+	// interface of the name, without a dump.
+	HasHostLink(name string) (bool, error)
 
 	// --- L2 mode ---
 	// LinkUp brings a host interface up; a missing one is an error.
@@ -558,6 +561,14 @@ func (kernelNetops) CheckHost(h HostConfig) error {
 // kernel interrupts the dump (a link changed while it ran, as when pods
 // come and go).
 const linkDumpAttempts = 5
+
+func (k kernelNetops) HasHostLink(name string) (bool, error) {
+	_, err := k.hostLink(name)
+	if linkGone(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
 
 func (k kernelNetops) HostLinks() (map[string]struct{}, error) {
 	list := netlink.LinkList
