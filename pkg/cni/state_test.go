@@ -2,9 +2,11 @@ package cni
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -166,5 +168,35 @@ func TestReadOutageMalformed(t *testing.T) {
 	gotStart, gotLast, ok := s.readOutage()
 	if !ok || !gotStart.Equal(start) || !gotLast.Equal(start) {
 		t.Errorf("readOutage = %v, %v, %v", gotStart, gotLast, ok)
+	}
+}
+
+// Put syncs the new file before it takes the record's name, and the
+// directory after, so a crash finds the old record or the new one.
+func TestPutSyncsFileThenDirectory(t *testing.T) {
+	old := syncFile
+	t.Cleanup(func() { syncFile = old })
+	s := &Store{Dir: t.TempDir()}
+	record := s.path("c1", "net1")
+	var synced []string
+	syncFile = func(f *os.File) error {
+		_, err := os.Stat(record)
+		synced = append(synced, fmt.Sprintf("%s named=%v", filepath.Base(f.Name()), err == nil))
+		return nil
+	}
+	if err := s.Put(Attachment{ContainerID: "c1", IfName: "net1"}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Base(record) + ".tmp named=false", filepath.Base(s.Dir) + " named=true"}
+	if !slices.Equal(synced, want) {
+		t.Errorf("synced %q, want %q", synced, want)
+	}
+
+	syncFile = func(*os.File) error { return errors.New("disk full") }
+	if err := s.Put(Attachment{ContainerID: "c2", IfName: "net1"}); err == nil {
+		t.Error("Put succeeded although the file could not be synced")
+	}
+	if _, err := os.Stat(s.path("c2", "net1")); !os.IsNotExist(err) {
+		t.Errorf("a record that was not synced took its name: %v", err)
 	}
 }
