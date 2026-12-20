@@ -1166,3 +1166,45 @@ func TestBumRefusedEntryFailsTheBuild(t *testing.T) {
 		t.Error("only EINVAL for a missing device means the device is gone")
 	}
 }
+
+// A SyncAll that cannot read the maps it builds from removes every installed
+// devmap, as any of them may be stale, and the watch retries it.
+func TestBumFailedScanClearsTheDevmaps(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumsc-up")
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	if devmapEntries(t, h.objs.BumFloodMap, bumTestBD) == nil {
+		t.Fatal("no devmap after the first build")
+	}
+	listACs := s.listACs
+	s.listACs = func() (map[uint16][]bumAC, error) { return nil, unix.ENOMEM }
+	if err := s.SyncAll(); !errors.Is(err, unix.ENOMEM) {
+		t.Fatalf("SyncAll with a failed scan: %v, want ENOMEM", err)
+	}
+	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD); got != nil {
+		t.Errorf("the devmap is still in after a failed scan: %v", got)
+	}
+	if got := devmapEntries(t, h.objs.BumLocalMap, bumTestBD); got != nil {
+		t.Errorf("the local devmap is still in after a failed scan: %v", got)
+	}
+	if !s.retryPending() {
+		t.Error("a failed scan is not retried")
+	}
+	s.listACs = listACs
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD); len(got) != 2 {
+		t.Errorf("flood devmap after the retry = %v, want the AC and the slot", got)
+	}
+	if s.retryPending() {
+		t.Error("still retrying after the scan succeeded")
+	}
+}

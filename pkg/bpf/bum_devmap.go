@@ -171,6 +171,8 @@ type BumDevmapSync struct {
 	failed     map[uint16]struct{}
 	scanFailed bool
 	scanned    bool // a SyncAll read every BD since the last failed scan
+	// listACs reads the ACs of every BD (scanACs); tests replace it.
+	listACs func() (map[uint16][]bumAC, error)
 	// built holds what each BD's installed devmaps were built from: a
 	// rebuild that would produce the same ones leaves them alone.
 	// gen numbers the builds; each build's slot keys carry its number.
@@ -215,7 +217,7 @@ func NewBumDevmapSync(objs *BpfObjects, modeOf func(uint16) uint8, uplink Uplink
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &BumDevmapSync{
+	s := &BumDevmapSync{
 		objs:   objs,
 		egress: objs.BumRemoteEgress,
 		innerSpec: &ebpf.MapSpec{
@@ -244,6 +246,8 @@ func NewBumDevmapSync(objs *BpfObjects, modeOf func(uint16) uint8, uplink Uplink
 		retryPoll:  bumExcludedRetry,
 		routeSt:    netlinksub.New(logger, "xdp BUM: routes"),
 	}
+	s.listACs = s.scanACs
+	return s
 }
 
 // SetNativeXDP tells the sync that the data plane runs in native XDP
@@ -333,7 +337,7 @@ func (s *BumDevmapSync) SyncBD(bdID uint16) error {
 		return nil
 	}
 	defer s.releaseUnusedNeighsLocked()
-	acs, err := s.scanACs()
+	acs, err := s.listACs()
 	if err != nil {
 		s.unread[bdID] = struct{}{}
 		return s.failBDLocked(bdID, err)
@@ -1036,17 +1040,29 @@ func (s *BumDevmapSync) scanACs() (map[uint16][]bumAC, error) {
 	return out, nil
 }
 
+// scanFailedLocked handles a SyncAll that could not read the maps it builds
+// from: which BD changed is not known, so every installed devmap may be stale
+// and is removed (failBDLocked), and the watch tries again (retryPending).
+func (s *BumDevmapSync) scanFailedLocked(err error) error {
+	s.scanFailed = true
+	errs := []error{err}
+	for bd := range s.built {
+		errs = append(errs, s.failBDLocked(bd, err))
+	}
+	return errors.Join(errs...)
+}
+
 // SyncAll rebuilds every BD the maps know about, or whose last build
-// failed, and drops devmaps of BDs that no longer exist.
+// failed, and drops devmaps of BDs that no longer exist. A failed read of
+// those maps removes every installed devmap (scanFailedLocked).
 func (s *BumDevmapSync) SyncAll() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.releaseUnusedNeighsLocked()
 
-	acs, err := s.scanACs()
+	acs, err := s.listACs()
 	if err != nil {
-		s.scanFailed = true
-		return err
+		return s.scanFailedLocked(err)
 	}
 	bds := map[uint16]struct{}{}
 	for bd := range acs {
@@ -1066,8 +1082,7 @@ func (s *BumDevmapSync) SyncAll() error {
 			bds[uint16(outerKey)] = struct{}{}
 		}
 		if err := it.Err(); err != nil {
-			s.scanFailed = true
-			return fmt.Errorf("scan BUM devmaps: %w", err)
+			return s.scanFailedLocked(fmt.Errorf("scan BUM devmaps: %w", err))
 		}
 	}
 	s.scanFailed, s.scanned = false, true
