@@ -73,8 +73,8 @@ func readSysctl(path string) (string, error) {
 // its records, so another device may have taken the name: hardening that one
 // would cut it off. A bridge made again under the name (another ifindex than
 // vinberod's, unless that is 0) is refused too: vinberod's FDB watch and the
-// End.DT2U/DT2M SIDs still point to the old one, so the pod's MAC would not
-// be advertised and frames from other nodes would not reach it.
+// End.DT2U/DT2M SIDs still point to the old one, so with tc BUM the pod's
+// MAC may not be advertised and frames from other nodes may not reach it.
 func bridgeDevice(name string, ifindex uint32) (netlink.Link, error) {
 	l, err := netlink.LinkByName(name)
 	if err != nil {

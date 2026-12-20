@@ -394,13 +394,14 @@ vinberod を通さず operator が `headend-l2` などで bridge domain を組�
 ADD は次の順です。VRF 0 への露出を避けるため、pod 側は最後まで down に保ちます。
 
 1. attachment をアドレス無しで記録してから IPAM ADD で IPv4 アドレスを得て、記録に書き足します (L3 mode と同じです)
-2. config の bridge facet (と、binding を書いていれば binding) を確認します
-3. bridge を hardening します。vinberod は bridge の有無を自分の記録で答えるので、その名前の device が bridge でないとき、および Vinbero の外で作り直された bridge で ifindex が vinberod の記録と違うときは、何も変えずに ADD を失敗させます。vinberod の FDB の監視と End.DT2U/DT2M の SID は古い bridge を指したままで、pod の MAC が広告されず、ほかの node からのフレームも届かないためです。直すには vinberod を再起動します。CHECK も同じことを確かめます
-4. veth を作り、pod 側の TX checksum offload を切ります (pod 側は down。`txChecksumOffload: true` なら切りません)
-5. host veth を bridge の member にし、予約 group address のフレームを bridge が転送するように port を設定してから (`group_fwd_mask`)、up にします
-6. `VrfAcAdd`、`HeadendL2Create` (`bd_id`)、`DeviceAttach` で front door を用意します
-7. tc BUM では pod MAC を bridge の static FDB に登録します
-8. 最後に pod 側に on-link アドレスを付けて up にします
+2. config の bridge facet を確認します
+3. bridge を hardening します。vinberod は bridge の有無を自分の記録で答えるので、その名前の device が bridge でないとき、および Vinbero の外で作り直された bridge で ifindex が vinberod の記録と違うときは、何も変えずに (binding も作らずに) ADD を失敗させます。vinberod の FDB の監視と End.DT2U/DT2M の SID は古い bridge を指したままなので、tc BUM では pod の MAC が広告されず、ほかの node からのフレームも pod に届かないことがあるためです。直すには vinberod を再起動します。再起動した vinberod は新しい bridge を引き取ります。CHECK も同じことを確かめます
+4. binding を書いていれば、binding を確認し、無ければ作ります
+5. veth を作り、pod 側の TX checksum offload を切ります (pod 側は down。`txChecksumOffload: true` なら切りません)
+6. host veth を bridge の member にし、予約 group address のフレームを bridge が転送するように port を設定してから (`group_fwd_mask`)、up にします
+7. `VrfAcAdd`、`HeadendL2Create` (`bd_id`)、`DeviceAttach` で front door を用意します
+8. tc BUM では pod MAC を bridge の static FDB に登録します
+9. 最後に pod 側に on-link アドレスを付けて up にします
 
 DEL は記録の mode に従い、最初に host veth を down にしてから、逆順に static FDB、`HeadendL2Delete`、`DeviceDetach`、`VrfAcRemove`、bridge member の削除、veth の削除、IPAM DEL を行います。down にするのは、pod を動かしたまま net1 だけを外すときに、XDP と bridge から外れた host veth を通って pod が node の IP stack に届くのを防ぐためです。転送を先に止めてから AC と member を外し、AC と member が消えるまで veth と lease を解放しません。host veth を down にできないときは、何も外さずにエラーを返します。`VrfAcRemove` が失敗したときは、bridge からも外しません。`not_found` はその対象の成功として扱います。bridge の port になる前に ADD が失敗した host veth では、static FDB の削除に kernel が `EOPNOTSUPP` を返しますが、消す entry が無いので成功として扱います。netns 消失、veth 消失 (DEL の途中で消えた場合を含みます)、DEL の再実行に対応します。bridge domain と binding は最後の pod が消えても残します。host veth が無く、記録が無いか veth の MAC を持たない DEL は、L3 mode と同じく lease を解放して成功を返します ([ADD / DEL / CHECK](#add--del--check))。それ以外は、vinberod に届かない間も、L3 mode と違ってこの順を保ち ([vinberod に届かないとき](#vinberod-に届かないとき) の順は取りません)、記録を残してエラーを返します。pod の netns が消えて veth が無くなった後は、掃除 ([pod が DEL なしに消えたとき](#pod-が-del-なしに消えたとき)) が vinberod に届いたときに残りを片付けます。
 

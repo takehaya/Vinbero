@@ -71,15 +71,22 @@ func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf 
 	}, nil
 }
 
-// provisionBridgeDomain makes sure of the bridge domain, its binding and
-// the bridge's hardening, which every pod of the bridge domain shares. Only
-// making the binding takes the node lock (see provisionVRF): the rest is a
-// check, and fixed settings that ADDs at once write alike.
+// provisionBridgeDomain makes sure of the bridge domain, the bridge's
+// hardening and the binding, which every pod of the bridge domain shares.
+// Only making the binding takes the node lock (see provisionVRF): the rest is
+// a check, and fixed settings that ADDs at once write alike.
 func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
 	// The bridge domain is declared in the node's vinberod config. Fail the
 	// ADD if the facet is not there: the plugin never creates one.
 	ifindex, err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID)
 	if err != nil {
+		return err
+	}
+	// Close the bridge's path into the host stack before any pod port joins
+	// it (idempotent; the bridge may already carry other pods). It refuses
+	// a device that is not the bridge vinberod has, before the binding is
+	// made for it.
+	if err := p.Net.HardenBridge(conf.Bridge, ifindex); err != nil {
 		return err
 	}
 	if b := conf.binding(); b != nil {
@@ -88,15 +95,10 @@ func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, store
 			return err
 		}
 		if !ready {
-			if err := store.withNodeLock(ctx, func() error { return daemon.EnsureBinding(ctx, *b) }); err != nil {
-				return err
-			}
+			return store.withNodeLock(ctx, func() error { return daemon.EnsureBinding(ctx, *b) })
 		}
 	}
-	// Close the bridge's path into the host stack before any pod port joins
-	// it (idempotent; the bridge may already carry other pods). It refuses
-	// a device that is not the bridge vinberod has.
-	return p.Net.HardenBridge(conf.Bridge, ifindex)
+	return nil
 }
 
 // teardownL2 undoes an L2 attachment in reverse. The host veth goes down

@@ -34,9 +34,9 @@ func TestAddL2WiresInOrder(t *testing.T) {
 	want := []string{
 		"ipam-add host-local",
 		"rpc bd-verify tenant-l2 br-l2 100",
+		"harden br-l2",
 		"rpc vrf-bgp-list tenant-l2",
 		"rpc vrf-bgp-bind tenant-l2 65100:1 LOC1",
-		"harden br-l2",
 		"veth /var/run/netns/c1 net1 " + host + " mtu=1422",
 		"pod-txcsum-off /var/run/netns/c1 net1",
 		"rpc bridge-member-add tenant-l2 " + host,
@@ -95,6 +95,16 @@ func TestL2HardensTheBridgeVinberodHas(t *testing.T) {
 		if !slices.Contains(r.calls, c) {
 			t.Errorf("no %q: %v", c, r.calls)
 		}
+	}
+
+	// A bridge HardenBridge refuses gets no binding either: vinberod would
+	// advertise it with the old bridge.
+	r.calls, r.fail = nil, "harden br-l2"
+	if _, err := p.Add(testArgsL2("c2", `,"rd":"65100:1","rts":[{"family":"evpn","rt":"65000:100"}],"locator":"LOC1"`)); err == nil {
+		t.Fatal("ADD over a refused bridge succeeded")
+	}
+	if callIndex(r.calls, "rpc vrf-bgp-bind") >= 0 {
+		t.Errorf("bound the VRF of a refused bridge: %v", r.calls)
 	}
 }
 
