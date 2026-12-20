@@ -230,6 +230,18 @@ func TestRealTabDoesNotRunAnotherProgram(t *testing.T) {
 	}
 }
 
+// A wrapper may drop the completion flag; the program then must not take the
+// call for an ordinary command line.
+func TestRealTabThroughAWrapperThatDropsTheFlag(t *testing.T) {
+	p := testProg
+	wrapper := p + `() { "$HOME/bin/` + p + `" "$1" "$2" "$3" "$4"; }` + "\nexport " + guardedEnv + "=1"
+	for _, sh := range interactiveShells() {
+		t.Run(sh.name, func(t *testing.T) {
+			typeTab(t, sh, wrapper, p+" sid delete --trigger-prefix fc00::1/128 \t\t")
+		})
+	}
+}
+
 func TestRealTabAfterDoubleDashDoesNotRunTheCommand(t *testing.T) {
 	p := testProg
 	for _, sh := range interactiveShells() {

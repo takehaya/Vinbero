@@ -3,6 +3,7 @@ package completion
 import (
 	_ "embed"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -25,33 +26,76 @@ func RenderZsh(prog string) string {
 }
 
 // completionFlag is the argument with which the scripts ask for candidates.
+// They pass it last.
 const completionFlag = "--generate-bash-completion"
 
-// Run runs app with os.Args. With the completion flag anywhere among them it
-// only completes and never runs a command. urfave/cli by itself runs the
-// command when the flag is not the last argument, or when one of them is "--".
+// requestEnv is set by the scripts in the environment of the program they ask
+// for candidates. With it, the program knows the call for a completion request
+// also where a wrapper function or script has changed the arguments.
+const requestEnv = "VINBERO_COMPLETION_REQUEST"
+
+// Run runs app with os.Args, as a program's main does, and never runs a command
+// for a completion request. urfave/cli by itself runs the command when the
+// completion flag is not the last argument, or when an argument is "--".
 func Run(app *cli.App) error {
-	args, ok := completionArguments(os.Args)
+	args, ok := completionArguments(os.Args, os.Getenv(requestEnv) != "")
 	if !ok {
 		return nil
+	}
+	if app.EnableBashCompletion && args[len(args)-1] == completionFlag {
+		defer listOnlyCandidates()()
 	}
 	os.Args = args // urfave/cli reads the word being completed from os.Args
 	return app.Run(args)
 }
 
-// completionArguments returns the arguments to run the app with. For a
-// completion request they end with the completion flag: what follows it was
-// added by a wrapper, not typed. ok is false when there is nothing to complete,
-// because only positional arguments follow a "--".
-func completionArguments(args []string) (_ []string, ok bool) {
-	i := slices.Index(args, completionFlag)
-	if i < 0 {
+// completionArguments returns the arguments to run the app with. ok is false
+// when the call is a completion request with nothing to complete.
+//
+// In a request, the arguments end at the last completion flag: what follows it
+// was added by a wrapper. A "--" before it leaves only positional arguments,
+// and a missing flag means a wrapper has dropped it; neither has candidates.
+//
+// Outside a request the arguments are those of an ordinary command line,
+// where the flag can be the value of another flag. The one exception is the
+// request of a script written by an earlier version, which sent a "--" before
+// the flag when the user completed after one, and set no environment.
+func completionArguments(args []string, requested bool) (_ []string, ok bool) {
+	if !requested {
+		last := len(args) - 1
+		if last > 0 && args[last] == completionFlag && slices.Contains(args[:last], "--") {
+			return nil, false
+		}
 		return args, true
 	}
-	if slices.Contains(args[:i], "--") {
+	i := lastIndex(args, completionFlag)
+	if i < 1 || slices.Contains(args[1:i], "--") {
 		return nil, false
 	}
 	return args[:i+1], true
+}
+
+func lastIndex(args []string, arg string) int {
+	for i := len(args) - 1; i >= 0; i-- {
+		if args[i] == arg {
+			return i
+		}
+	}
+	return -1
+}
+
+// listOnlyCandidates makes the help and version texts empty, and returns the
+// function that restores them. urfave/cli prints them in place of candidates
+// when the line holds --help or --version, and the shell then offers their
+// words.
+func listOnlyCandidates() (restore func()) {
+	help, helpCustom, version := cli.HelpPrinter, cli.HelpPrinterCustom, cli.VersionPrinter
+	cli.HelpPrinter = func(io.Writer, string, interface{}) {}
+	cli.HelpPrinterCustom = func(io.Writer, string, interface{}, map[string]interface{}) {}
+	cli.VersionPrinter = func(*cli.Context) {}
+	return func() {
+		cli.HelpPrinter, cli.HelpPrinterCustom, cli.VersionPrinter = help, helpCustom, version
+	}
 }
 
 func Command() *cli.Command {

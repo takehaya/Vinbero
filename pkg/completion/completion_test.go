@@ -308,6 +308,42 @@ func TestTabDoesNotEvaluateTheHelpText(t *testing.T) {
 	}
 }
 
+// urfave/cli prints the help or version text where the line holds --help or
+// --version before a command. Run prints nothing there, so that no word of
+// those texts is offered.
+func TestTabAfterHelpOrVersionOffersNoText(t *testing.T) {
+	for _, sh := range testShells() {
+		for _, line := range [][]string{
+			{testProg, "--help", "sid", "NA"},
+			{testProg, "--help", "sid", ""},
+			{testProg, "--version", "sid", ""},
+			{testProg, "sid", "--help", "delete", ""},
+		} {
+			t.Run(sh.name+"/"+strings.Join(line[1:], " "), func(t *testing.T) {
+				sh.setup = "export " + guardedEnv + "=1"
+				if got := pressTab(t, sh, line...); len(got) != 0 {
+					t.Errorf("TAB on %q offered %q, want nothing", line, got)
+				}
+			})
+		}
+	}
+}
+
+// Outside a completion request the completion flag may be the value of
+// another flag, and the command line runs as typed.
+func TestRunRunsALineThatHoldsTheFlagAsAValue(t *testing.T) {
+	dir, env, ranFile := tabEnvironment(t)
+	cmd := exec.Command(filepath.Join(dir, "bin", testProg),
+		"sid", "delete", "--vrf", completionFlag, "--trigger-prefix", "fc00::1/128")
+	cmd.Env = append(env, guardedEnv+"=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if _, err := os.Stat(ranFile); err != nil {
+		t.Errorf("the command did not run: %v", err)
+	}
+}
+
 // A wrapper may put its own arguments after the completion flag.
 func TestTabThroughAWrapperDoesNotRunTheCommand(t *testing.T) {
 	body := `"$HOME/bin/` + testProg + `" "$@" --vrf=a`
@@ -331,22 +367,32 @@ PATH="$HOME/wrap:$PATH"`,
 }
 
 func TestCompletionArguments(t *testing.T) {
+	const flag = completionFlag
 	for _, tc := range []struct {
-		name string
-		args []string
-		want []string
-		ok   bool
+		name      string
+		requested bool
+		args      []string
+		want      []string
+		ok        bool
 	}{
-		{"no flag", []string{"p", "sid", "--", "x"}, []string{"p", "sid", "--", "x"}, true},
-		{"flag last", []string{"p", "sid", completionFlag}, []string{"p", "sid", completionFlag}, true},
-		{"arguments after the flag", []string{"p", "sid", completionFlag, "--vrf=a"}, []string{"p", "sid", completionFlag}, true},
-		{"double dash after the flag", []string{"p", "sid", completionFlag, "--"}, []string{"p", "sid", completionFlag}, true},
-		{"double dash before the flag", []string{"p", "sid", "--", completionFlag}, nil, false},
+		{"no request", false, []string{"p", "sid", "--", "x"}, []string{"p", "sid", "--", "x"}, true},
+		{"flag last", false, []string{"p", "sid", flag}, []string{"p", "sid", flag}, true},
+		// The value of --prog, not a request: the command runs as typed.
+		{"flag as a value", false, []string{"p", "validate", "--prog", flag, "--program", "x"},
+			[]string{"p", "validate", "--prog", flag, "--program", "x"}, true},
+		{"earlier script after a double dash", false, []string{"p", "sid", "--", flag}, nil, false},
+		{"request", true, []string{"p", "sid", flag}, []string{"p", "sid", flag}, true},
+		{"request with arguments after the flag", true, []string{"p", "sid", flag, "--vrf=a"}, []string{"p", "sid", flag}, true},
+		{"request with a double dash after the flag", true, []string{"p", "sid", flag, "--"}, []string{"p", "sid", flag}, true},
+		{"request with the flag typed as a value", true, []string{"p", "validate", "--prog", flag, "--p", flag},
+			[]string{"p", "validate", "--prog", flag, "--p", flag}, true},
+		{"request with a double dash before the flag", true, []string{"p", "sid", "--", flag}, nil, false},
+		{"request without the flag", true, []string{"p", "sid", "list"}, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := completionArguments(tc.args)
+			got, ok := completionArguments(tc.args, tc.requested)
 			if ok != tc.ok || !slices.Equal(got, tc.want) {
-				t.Errorf("completionArguments(%q) = %q, %v, want %q, %v", tc.args, got, ok, tc.want, tc.ok)
+				t.Errorf("completionArguments(%q, %v) = %q, %v, want %q, %v", tc.args, tc.requested, got, ok, tc.want, tc.ok)
 			}
 		})
 	}
