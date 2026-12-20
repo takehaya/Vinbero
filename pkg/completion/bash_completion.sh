@@ -42,7 +42,8 @@ __{{prog}}_bash_autocomplete() {
         elif [[ "$cur" == "-"* ]]; then
             args+=("$cur")
         fi
-        opts=$("$prog" "${args[@]}" --generate-bash-completion 2>/dev/null)
+        # "command" skips a wrapper function, which may add its own arguments.
+        opts=$(command "$prog" "${args[@]}" --generate-bash-completion 2>/dev/null)
         COMPREPLY=($(compgen -W "${opts}" -- ${cur}))
         return 0
     fi

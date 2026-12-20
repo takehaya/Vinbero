@@ -198,3 +198,17 @@ func TestBashTabResolvesTheProgram(t *testing.T) {
 		})
 	}
 }
+
+// A wrapper function that appends an argument would hide the completion flag,
+// which the program looks for at the end.
+func TestTabSkipsAWrapperFunction(t *testing.T) {
+	for _, sh := range testShells() {
+		t.Run(sh.name, func(t *testing.T) {
+			sh.script = testProg + `() { command ` + testProg + ` "$@" --vrf=a; }` + "\n" + sh.script
+			got := pressTab(t, sh, testProg, "sid", "delete", "--trigger-prefix", "fc00::1/128", "-")
+			if !slices.Contains(got, "--vrf") {
+				t.Errorf("TAB offered %q, want --vrf among them", got)
+			}
+		})
+	}
+}
