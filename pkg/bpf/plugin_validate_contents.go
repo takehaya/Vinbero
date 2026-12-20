@@ -9,20 +9,20 @@ import (
 )
 
 // validatePluginMapContents refuses the map contents (`.values`) a plugin ELF
-// may not declare. The loader, not the program, writes them, into the live map
-// when the name is a shared one, so no check of the program's instructions
-// sees the write and BPF_F_RDONLY_PROG does not stop it. The refusal is fatal
-// under every ro_enforce setting. Refused are:
+// may not declare for the program it registers. The loader, not the program,
+// acts on them, so no check of the program's instructions sees what they do.
+// The refusal is fatal under every ro_enforce setting. Refused are:
 //
-//   - contents for a shared map, which would replace what the daemon keeps
-//     there, such as the built-in program in a PROG_ARRAY slot
-//   - programs in a PROG_ARRAY of the plugin's own: only the registered
-//     program is checked and loaded, and it may not tail-call into that map
+//   - contents for a shared map. For a PROG_ARRAY the loader would write them
+//     into the live map, over the built-in program in a slot; for a map that
+//     holds neither programs nor maps it would ignore them without a word
+//   - a program other than the registered one in a PROG_ARRAY of the plugin's
+//     own: only the registered program is checked and loaded
 //   - a shared map inside a map of the plugin's own (map-in-map). checkROWrites
 //     attributes a store through the inner map to the outer one, which is right
 //     only while every inner map is the plugin's own. A program cannot put a
 //     map into a map-in-map, so the contents are the only way in
-func validatePluginMapContents(spec *ebpf.CollectionSpec) error {
+func validatePluginMapContents(spec *ebpf.CollectionSpec, program string) error {
 	shared := sharedMapNamesSet()
 	for _, name := range slices.Sorted(maps.Keys(spec.Maps)) {
 		ms := spec.Maps[name]
@@ -36,26 +36,37 @@ func validatePluginMapContents(spec *ebpf.CollectionSpec) error {
 				name,
 			)
 		}
-		if ms.Type == ebpf.ProgramArray {
-			return fmt.Errorf(
-				"plugin ELF puts programs into its own PROG_ARRAY %q; only the registered "+
-					"program is loaded and it may only tail-call into vinbero PROG_ARRAYs, "+
-					"so remove the `.values` initializer",
-				name,
-			)
+		if err := validateOwnedMapContents(name, ms, program, shared); err != nil {
+			return err
 		}
-		for _, kv := range ms.Contents {
-			inner, ok := kv.Value.(string)
-			if !ok {
-				continue
-			}
-			if _, ok := shared[inner]; ok {
+	}
+	return nil
+}
+
+// validateOwnedMapContents checks the programs and maps that the contents of
+// a plugin's own map refer to. The ELF reader gives those as names.
+func validateOwnedMapContents(name string, ms *ebpf.MapSpec, program string, shared map[string]struct{}) error {
+	for _, kv := range ms.Contents {
+		ref, ok := kv.Value.(string)
+		if !ok {
+			continue
+		}
+		if ms.Type == ebpf.ProgramArray {
+			if ref != program {
 				return fmt.Errorf(
-					"plugin ELF puts the shared map %q into its own map %q; refer to "+
-						"the shared map directly, so that writes to it can be checked",
-					inner, name,
+					"plugin ELF puts program %q into its own PROG_ARRAY %q, but only the "+
+						"registered program %q is loaded; remove it from the `.values` initializer",
+					ref, name, program,
 				)
 			}
+			continue
+		}
+		if _, ok := shared[ref]; ok {
+			return fmt.Errorf(
+				"plugin ELF puts the shared map %q into its own map %q; refer to "+
+					"the shared map directly, so that writes to it can be checked",
+				ref, name,
+			)
 		}
 	}
 	return nil

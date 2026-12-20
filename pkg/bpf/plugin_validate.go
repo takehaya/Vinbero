@@ -236,8 +236,8 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 // the CLI, and the SDK to keep the lookup/validation flow consistent.
 //
 // Check order is intentional:
-//  1. validatePluginMapContents — no `.values` the loader would write into
-//     a shared map
+//  1. validatePluginMapContents — no `.values` for a shared map, and none
+//     that refer to an unregistered program or a shared map
 //  2. validatePluginMapTypes — BTF map types match shared-map declarations
 //  3. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax
 //  4. ValidatePluginProgram  — XDP class, epilogue/tail-call, forbidden
@@ -272,7 +272,7 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 	// any map-type or aux-size violation that came in alongside it,
 	// because the early return from ValidatePluginProgram would short-
 	// circuit the rest of the pipeline.
-	if err := validatePluginMapContents(spec); err != nil {
+	if err := validatePluginMapContents(spec, program); err != nil {
 		return nil, err
 	}
 	if err := validatePluginMapTypes(spec); err != nil {

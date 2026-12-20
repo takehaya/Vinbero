@@ -28,9 +28,9 @@ func collectionWithMaps(maps map[string]*ebpf.MapSpec) *ebpf.CollectionSpec {
 	}
 }
 
-// The loader writes declared contents into the live map that replaces a
-// shared map's declaration, so an ELF that declares any is refused, whichever
-// shared map it is, and not with the error warn mode lets through.
+// What a shared map holds is the daemon's, so an ELF that declares contents
+// for one is refused, whichever shared map it is, and not with the error warn
+// mode lets through.
 func TestValidatePluginCollection_RefusesSharedMapContents(t *testing.T) {
 	for _, name := range append(SharedReadOnlyMapNames(), SharedReadWriteMapNames()...) {
 		t.Run(name, func(t *testing.T) {
@@ -65,12 +65,16 @@ func TestValidatePluginCollection_AcceptsOwnedMapContents(t *testing.T) {
 }
 
 // Only the registered program is checked and loaded, so a PROG_ARRAY of the
-// plugin's own that holds programs is refused before the load fails on them.
+// plugin's own that holds another one is refused before the load fails on it.
 func TestValidatePluginCollection_RefusesOwnedProgArrayContents(t *testing.T) {
 	ms := &ebpf.MapSpec{Name: "my_progs", Type: ebpf.ProgramArray, KeySize: 4, ValueSize: 4, MaxEntries: 1}
 	spec := collectionWithMaps(map[string]*ebpf.MapSpec{"my_progs": ms})
 	if _, err := ValidatePluginCollection(spec, "xdp_entry", roSet()); err != nil {
 		t.Fatalf("an empty PROG_ARRAY is refused: %v", err)
+	}
+	ms.Contents = []ebpf.MapKV{{Key: uint32(0), Value: "xdp_entry"}}
+	if _, err := ValidatePluginCollection(spec, "xdp_entry", roSet()); err != nil {
+		t.Fatalf("a PROG_ARRAY with the registered program is refused: %v", err)
 	}
 	ms.Contents = []ebpf.MapKV{{Key: uint32(0), Value: "other"}}
 	if _, err := ValidatePluginCollection(spec, "xdp_entry", roSet()); err == nil || !strings.Contains(err.Error(), "my_progs") {
