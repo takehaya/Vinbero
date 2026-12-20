@@ -170,11 +170,11 @@ eval "$(vinbero completion zsh)"
 Seven commands have a `flush` subcommand (requires `--yes`) that deletes their
 entries in one call: `sid-function`, `headend-v4`, `headend-v6`, `headend-l2`,
 `bd-peer`, `fdb` and `vlan-table`. The others, such as `vrf`, have none.
-`sid-function`, `headend-v4` and `headend-v6` keep the entries that BGP or a
-plugin wrote, and the last two cover only the global VRF unless given `--vrf` or
-`--all-vrfs`. Flush is useful together with `settings.pin_maps.enabled` for
-resetting persistent state without removing the pin directory. With
-`--yes=false` it deletes nothing and exits with an error.
+All but `headend-l2` and `vlan-table`, whose entries have no recorded owner, keep
+what BGP or a plugin wrote. `headend-v4` and `headend-v6` cover only the global
+VRF unless given `--vrf` or `--all-vrfs`. Flush is useful together with
+`settings.pin_maps.enabled` for resetting persistent state without removing the
+pin directory. With `--yes=false` it deletes nothing and exits with an error.
 
 Only `headend-group get <group-id>` and `sid-function hold release PREFIX...`
 take positional arguments. Every other command exits with an error when it is
