@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"connectrpc.com/connect"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // A trigger prefix written as IPv4, or IPv4-mapped, becomes an LPM key over
@@ -51,6 +53,30 @@ func TestSidFunctionFlushKeepsGoingPastAFailure(t *testing.T) {
 		if _, err := mapOps.GetSidFunction(p); err == nil {
 			t.Errorf("%s is still installed after the flush", p)
 		}
+	}
+}
+
+// Entries that stay because their removal fails do not stop the flush either.
+// Prefixes that do not parse stand for them.
+func TestSidFunctionFlushGoesPastEntriesThatStay(t *testing.T) {
+	s, mapOps := newLiveSidServer(t)
+	entries := map[string]*bpf.SidFunctionEntry{}
+	for i := range 7 {
+		p := fmt.Sprintf("fc00:7::%d/128", i+1)
+		createSid(t, s, &v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: p})
+		entries[p], entries[fmt.Sprintf("stuck-%d", i)] = nil, nil
+	}
+	count, err := s.flushSidFunctionsLocked(entries)
+	if err == nil || !strings.Contains(err.Error(), "removed 7 SIDs and reports an error for 7 (the first 5 follow)") ||
+		strings.Count(err.Error(), "stuck-") < 5 {
+		t.Errorf("flush error = %v, want both counts and five of the failed prefixes", err)
+	}
+	left, lerr := mapOps.ListSidFunctions()
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if count != 7 || len(left) != 0 {
+		t.Errorf("flush removed %d, %d left, want 7 and 0", count, len(left))
 	}
 }
 

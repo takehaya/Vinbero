@@ -419,7 +419,7 @@ sequenceDiagram
     V-->>Op: Created
 
     Note over Op,V: パケットフロー
-    Note right of V: 受信SRv6パケットのSIDがEnd.B6.Encapsにマッチ<br/>→ decap + 新しい外部ヘッダ付与<br/>→ バインドされたポリシーのsegment listで転送
+    Note right of V: 受信SRv6パケットのSIDがEnd.B6.Encapsにマッチ<br/>→ SRHを次のsegmentへ進めて宛先を更新し、パケット全体を新しい外部ヘッダで包む<br/>→ バインドされたポリシーのsegment listで転送
 ```
 
 **ユースケース:** ドメイン境界でのSRv6ポリシーの切り替え（inter-domain SRv6）
