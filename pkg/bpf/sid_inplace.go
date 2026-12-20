@@ -3,7 +3,8 @@ package bpf
 import (
 	"errors"
 	"fmt"
-	"slices"
+
+	"go.uber.org/zap"
 )
 
 // ErrNotInPlace reports that UpdateSidFunctionInPlace found no entry it may
@@ -130,18 +131,15 @@ func (m *MapOperations) freeBuiltinAux(idx uint32) {
 func (m *MapOperations) CollectUnreferencedBuiltinAux() int {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
+	refs, err := m.auxReferences()
+	if err != nil {
+		// Queue every index then: the release reads the entries again.
+		m.sidLog().Warn("SID entries not read; their aux indices are sorted out later", zap.Error(err))
+	}
 	for _, info := range m.ListAuxByOwner("", 0, false) {
-		if info.Owner == AuxOwnerBuiltin {
+		if _, used := refs[info.Index]; !used && info.Owner == AuxOwnerBuiltin {
 			m.queueAuxRelease(auxRelease{idx: info.Index, due: m.sidNow(), plugin: true})
 		}
-	}
-	// The release keeps those an entry refers to. Withheld ones wait, so
-	// drop the referenced from the queue here.
-	if refs, err := m.auxReferences(); err == nil {
-		m.auxReleases = slices.DeleteFunc(m.auxReleases, func(r auxRelease) bool {
-			_, used := refs[r.idx]
-			return used
-		})
 	}
 	return m.releaseQueuedAux(func(auxRelease) bool { return true })
 }

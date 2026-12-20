@@ -1097,7 +1097,9 @@ index を戻し、記録を古い宣言に書き戻して、古い組のまま�
 残ります。空きが無ければ、SID の作成、置き換え、`vbctl plugin aux alloc` は、解放を待っている index の
 うち最も古いものを待たずに解放して使います。宣言し直しで置き換えた SID の古い index だけは、
 空きが無くても待ちます。graceful restart の間は、前回の program が自分の grant を読み続けるので、
-plugin の SID が使っていた index を program の差し替えまで解放しません。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID と、
+plugin の SID が使っていた index を program の差し替えまで解放しません。その間に空きが足りなくなると
+宣言は失敗し、その SID は plugin が差し替えの後に宣言し直すまで止まります。input policy を持つ plugin は
+SID をいったん全部消して作り直すので、SID の数と同じだけの空きが要ります。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID と、
 locator か argument の長さを変える宣言は、これまでどおり entry を消して作り直します。
 entry が見つからないか、entry に owner の記録が無いときも作り直します。このときは、参照広告を
 withdraw しないまま作り直します。再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、

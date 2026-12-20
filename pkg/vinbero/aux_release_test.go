@@ -88,3 +88,30 @@ func TestAuxIndicesDoNotPileUpOverRestarts(t *testing.T) {
 		}
 	}
 }
+
+// Close releases what the last removals queued: the exporter removes its
+// SIDs when the daemon stops, after the release has ended.
+func TestCloseReleasesQueuedAux(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	m := bpf.NewMapOperations(objs)
+	const prefix = "fd00:1:a1d::1/128"
+	if err := m.CreateSidFunction(prefix, &bpf.SidFunctionEntry{Action: 33}, bpf.NewSidAuxPluginRaw([]byte{1}), bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteSidFunction(prefix, bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.CountAuxByOwner(bpf.AuxOwnerBuiltin); n != 1 {
+		t.Fatalf("%d indices waiting, want 1", n)
+	}
+	v := &Vinbero{cfg: &config.Config{}, obj: objs, mapOps: m, logger: zap.NewNop()}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.CountAuxByOwner(bpf.AuxOwnerBuiltin); n != 0 {
+		t.Fatalf("%d indices left after Close, want 0", n)
+	}
+}
