@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -87,5 +88,46 @@ func TestHeadendDeleteReportsErrors(t *testing.T) {
 				t.Errorf("refused delete: stdout=%q stderr=%q", out, errOut)
 			}
 		})
+	}
+}
+
+// The create commands send no segments when --segments is omitted or
+// empty, which the F-TEID modes, the plugin slots and a circuit in a
+// bridge domain take. An empty element of a list is sent as it is, for the
+// server to refuse.
+func TestHeadendCreateSegments(t *testing.T) {
+	hv4 := &rpc[v1.Headendv4CreateRequest, v1.Headendv4CreateResponse]{procedure: vinberov1connect.Headendv4ServiceHeadendv4CreateProcedure}
+	hv6 := &rpc[v1.Headendv6CreateRequest, v1.Headendv6CreateResponse]{procedure: vinberov1connect.Headendv6ServiceHeadendv6CreateProcedure}
+	hl2 := &rpc[v1.HeadendL2CreateRequest, v1.HeadendL2CreateResponse]{procedure: vinberov1connect.HeadendL2ServiceHeadendL2CreateProcedure}
+	run := vinberoCLI(t, hv4, hv6, hl2)
+	for _, cmd := range []struct {
+		name string
+		args []string
+		got  func() []string
+	}{
+		{"headend-v4", []string{"headend-v4", "create", "--trigger-prefix", "10.0.0.0/8", "--src-addr", "fc00::1", "--mode", "H_M_GTP4_D_TEID"},
+			func() []string { return hv4.got.Headendv4S[0].Segments }},
+		{"headend-v6", []string{"headend-v6", "create", "--trigger-prefix", "2001:db8::/32", "--src-addr", "fc00::1", "--mode", "16"},
+			func() []string { return hv6.got.Headendv6S[0].Segments }},
+		{"headend-l2", []string{"headend-l2", "create", "--interface", "eth1", "--vlan-id", "100", "--src-addr", "fc00::1", "--bd-id", "100"},
+			func() []string { return hl2.got.HeadendL2S[0].Segments }},
+	} {
+		for _, tc := range []struct {
+			flag []string
+			want []string
+		}{
+			{nil, nil},
+			{[]string{"--segments", ""}, nil},
+			{[]string{"--segments", "fc00::2,fc00::3"}, []string{"fc00::2", "fc00::3"}},
+			{[]string{"--segments", "fc00::2,"}, []string{"fc00::2", ""}},
+		} {
+			if _, errOut, err := run(append(slices.Clone(cmd.args), tc.flag...)...); err != nil {
+				t.Errorf("%s %q: %v %s", cmd.name, tc.flag, err, errOut)
+				continue
+			}
+			if got := cmd.got(); !slices.Equal(got, tc.want) {
+				t.Errorf("%s %q sent segments %q, want %q", cmd.name, tc.flag, got, tc.want)
+			}
+		}
 	}
 }

@@ -1,0 +1,96 @@
+package bpf
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/cilium/ebpf"
+)
+
+// ErrHeadendMode is wrapped by ValidateHeadendMode for a mode the headend
+// PROG_ARRAY of the map has nothing behind.
+var ErrHeadendMode = errors.New("no headend program for this mode")
+
+// headendModeInsert is SRV6_HEADEND_BEHAVIOR_H_INSERT.
+const headendModeInsert = 1
+
+// headendBuiltinTargets is, for each headend PROG_ARRAY, the built-in
+// program at each mode (the srv6_headend_behavior value the dispatcher
+// tail-calls with). populateProgArrays installs exactly these;
+// HeadendBuiltinModes reads the modes from the same table, so the API
+// accepts what the data plane runs.
+func headendBuiltinTargets(objs *BpfObjects) map[string]map[uint32]*ebpf.Program {
+	return map[string]map[uint32]*ebpf.Program{
+		MapTypeHeadendV4: {
+			2: objs.TailcallHeadendV4H_encaps,
+			4: objs.TailcallHeadendV4H_mGtp4D,
+			5: objs.TailcallHeadendV4H_encapsRed,
+			8: objs.TailcallHeadendV4H_mGtp4D_teid,
+		},
+		MapTypeHeadendV6: {
+			headendModeInsert: objs.TailcallHeadendV6H_insert,
+			2:                 objs.TailcallHeadendV6H_encaps,
+			5:                 objs.TailcallHeadendV6H_encapsRed,
+			7:                 objs.TailcallHeadendV6H_insertRed,
+			9:                 objs.TailcallHeadendV6H_mGtp6D,
+			10:                objs.TailcallHeadendV6H_mGtp6D_teid,
+		},
+		// Only the L2 behaviors: the dispatcher in l2_headend.c drops a
+		// frame it sends to an entry whose mode has no program here.
+		MapTypeHeadendL2: {
+			3: objs.TailcallHeadendL2H_encaps,
+			6: objs.TailcallHeadendL2H_encapsRed,
+		},
+	}
+}
+
+// HeadendBuiltinModes returns, in ascending order, the modes the headend
+// PROG_ARRAY of mapType (MapTypeHeadendV4, MapTypeHeadendV6 or
+// MapTypeHeadendL2) holds a built-in program at; nil for another map type.
+func HeadendBuiltinModes(mapType string) []uint32 {
+	progs, ok := headendBuiltinTargets(&BpfObjects{})[mapType]
+	if !ok {
+		return nil
+	}
+	modes := make([]uint32, 0, len(progs))
+	for mode := range progs {
+		modes = append(modes, mode)
+	}
+	slices.Sort(modes)
+	return modes
+}
+
+// ValidateHeadendMode refuses a mode an entry of the headend map mapType
+// cannot use. The dispatcher tail-calls into the map's PROG_ARRAY at the
+// entry's mode, so the mode must be one of the map's built-in programs or
+// a plugin slot, [HeadendPluginBase, HeadendProgMax). Any other mode
+// indexes an empty slot: the tail call fails, and the packet goes on
+// unencapsulated (headend_v4, headend_v6) or is dropped (headend_l2, for a
+// BD peer; a circuit whose mode is not an L2 behavior is skipped before).
+// Whether a plugin is registered in the slot is not checked: an entry may
+// be written before its plugin. The mode is taken as the uint32 it is on
+// the wire, so a value past the uint8 the map stores is refused instead of
+// wrapping onto another program.
+func ValidateHeadendMode(mapType string, mode uint32) error {
+	builtin := HeadendBuiltinModes(mapType)
+	if builtin == nil {
+		return fmt.Errorf("unknown headend map type %q", mapType)
+	}
+	if slices.Contains(builtin, mode) || (mode >= HeadendPluginBase && mode < HeadendProgMax) {
+		return nil
+	}
+	return fmt.Errorf("%w: mode %d in %s (built-in modes %v, plugin slots %d-%d)",
+		ErrHeadendMode, mode, mapType, builtin, HeadendPluginBase, HeadendProgMax-1)
+}
+
+// MaxHeadendSegments is how many segments an entry with mode can carry.
+// H.Insert (non-reduced) also writes the original destination into the
+// SRH, so it takes one less than the SRH holds and drops every packet of
+// an entry with more.
+func MaxHeadendSegments(mode uint32) int {
+	if mode == headendModeInsert {
+		return MaxSegments - 1
+	}
+	return MaxSegments
+}

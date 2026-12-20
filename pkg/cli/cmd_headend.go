@@ -22,8 +22,8 @@ func headendV4Command() *cli.Command {
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "trigger-prefix", Required: true, Usage: "IPv4 CIDR (e.g., 10.0.0.0/24)"},
 					&cli.StringFlag{Name: "src-addr", Required: true, Usage: "Outer IPv6 source address"},
-					&cli.StringFlag{Name: "segments", Required: true, Usage: "Segment list (comma-separated)"},
-					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS", Usage: "Headend mode (H_ENCAPS, H_INSERT, H_M_GTP4_D)"},
+					&cli.StringFlag{Name: "segments", Usage: "Segment list (comma-separated); every mode needs one except H_M_GTP4_D_TEID and the plugin slots"},
+					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS", Usage: "Headend mode (H_ENCAPS, H_ENCAPS_RED, H_M_GTP4_D, H_M_GTP4_D_TEID, or a headend_v4 plugin slot 16-31)"},
 					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in SID, 0..7 (for H.M.GTP4.D)"},
 					headendVRFFlag(),
 				},
@@ -41,7 +41,7 @@ func headendV4Command() *cli.Command {
 						Mode:          mode,
 						TriggerPrefix: c.String("trigger-prefix"),
 						SrcAddr:       c.String("src-addr"),
-						Segments:      strings.Split(c.String("segments"), ","),
+						Segments:      splitSegments(c.String("segments")),
 						ArgsOffset:    argsOffset,
 						VrfName:       c.String("vrf"),
 					}
@@ -133,8 +133,8 @@ func headendV6Command() *cli.Command {
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "trigger-prefix", Required: true, Usage: "IPv6 CIDR"},
 					&cli.StringFlag{Name: "src-addr", Required: true},
-					&cli.StringFlag{Name: "segments", Required: true, Usage: "Segment list (comma-separated)"},
-					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS", Usage: "Headend mode (H_ENCAPS, H_INSERT, H_M_GTP6_D)"},
+					&cli.StringFlag{Name: "segments", Usage: "Segment list (comma-separated); every mode needs one except H_M_GTP6_D_TEID and the plugin slots"},
+					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS", Usage: "Headend mode (H_ENCAPS, H_ENCAPS_RED, H_INSERT, H_INSERT_RED, H_M_GTP6_D, H_M_GTP6_D_TEID, or a headend_v6 plugin slot 16-31)"},
 					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in SID, 0..11 (for H.M.GTP6.D)"},
 					headendVRFFlag(),
 				},
@@ -152,7 +152,7 @@ func headendV6Command() *cli.Command {
 						Mode:          mode,
 						TriggerPrefix: c.String("trigger-prefix"),
 						SrcAddr:       c.String("src-addr"),
-						Segments:      strings.Split(c.String("segments"), ","),
+						Segments:      splitSegments(c.String("segments")),
 						ArgsOffset:    argsOffset,
 						VrfName:       c.String("vrf"),
 					}
@@ -245,7 +245,7 @@ func headendL2Command() *cli.Command {
 					&cli.StringFlag{Name: "interface", Required: true, Usage: "Customer-facing interface name"},
 					&cli.UintFlag{Name: "vlan-id", Required: true, Usage: "VLAN ID (0 for untagged)"},
 					&cli.StringFlag{Name: "src-addr", Required: true, Usage: "Outer IPv6 source address"},
-					&cli.StringFlag{Name: "segments", Required: true, Usage: "Segment list (comma-separated)"},
+					&cli.StringFlag{Name: "segments", Usage: "Segment list (comma-separated); required without --bd-id, whose BD peers have their own"},
 					&cli.UintFlag{Name: "bd-id", Usage: "Bridge Domain ID (0 = direct encap)"},
 					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS_L2", Usage: "Headend mode (H_ENCAPS_L2, H_ENCAPS_L2_RED)"},
 					&cli.StringFlag{Name: "esi", Usage: esiUsage},
@@ -268,7 +268,7 @@ func headendL2Command() *cli.Command {
 						InterfaceName: c.String("interface"),
 						VlanId:        vlanID,
 						SrcAddr:       c.String("src-addr"),
-						Segments:      strings.Split(c.String("segments"), ","),
+						Segments:      splitSegments(c.String("segments")),
 						BdId:          bdID,
 						Mode:          mode,
 						Esi:           c.String("esi"),
@@ -380,4 +380,14 @@ func formatHeadendVRF(name string, id uint32) string {
 	default:
 		return name
 	}
+}
+
+// splitSegments splits a comma-separated segment list; an omitted or empty
+// one is no segments, which the server takes or refuses by the mode. An
+// empty element of a longer list is kept, so the server refuses it.
+func splitSegments(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, ",")
 }

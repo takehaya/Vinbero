@@ -196,23 +196,9 @@ func (s *Headendv6Server) Headendv6Get(
 	return connect.NewResponse(resp), nil
 }
 
-// protoToEntry converts a protobuf Headendv6 to a BPF map entry
+// protoToEntry converts a protobuf Headendv6 to a BPF map entry. The
+// mode must have a program in headend_v6_progs (buildL3HeadendEntry).
 func (s *Headendv6Server) protoToEntry(headend *v1.Headendv6) (*bpf.HeadendEntry, error) {
-	srcAddr, err := bpf.ParseIPv6(headend.SrcAddr)
-	if err != nil {
-		return nil, err
-	}
-
-	dstAddr, err := bpf.ParseIPv6(headend.DstAddr)
-	if err != nil {
-		return nil, err
-	}
-
-	segments, numSegments, err := bpf.ParseSegments(headend.Segments)
-	if err != nil {
-		return nil, err
-	}
-
 	// H.M.GTP6.D writes the 5-byte Args.Mob.Session at args_offset, so offset+5
 	// must fit the 16-byte SID: max 11. The BPF drops anything larger, so reject
 	// it here for a create-time error instead of a silent per-packet drop.
@@ -220,14 +206,12 @@ func (s *Headendv6Server) protoToEntry(headend *v1.Headendv6) (*bpf.HeadendEntry
 		return nil, fmt.Errorf("args_offset must be 0-11, got %d", headend.ArgsOffset)
 	}
 
-	return &bpf.HeadendEntry{
-		Mode:        uint8(headend.Mode),
-		NumSegments: numSegments,
-		SrcAddr:     srcAddr,
-		DstAddr:     dstAddr,
-		Segments:    segments,
-		ArgsOffset:  uint8(headend.ArgsOffset),
-	}, nil
+	entry, err := buildL3HeadendEntry(bpf.MapTypeHeadendV6, headend.Mode, headend.SrcAddr, headend.DstAddr, headend.Segments)
+	if err != nil {
+		return nil, err
+	}
+	entry.ArgsOffset = uint8(headend.ArgsOffset)
+	return entry, nil
 }
 
 // entryToProto converts a BPF map entry to a protobuf Headendv6

@@ -206,11 +206,17 @@ service Headendv4Service {
 
 // Headendv4 represents an IPv4 prefix → SRv6 encapsulation rule.
 message Headendv4 {
-  Srv6HeadendBehavior mode = 1; // H.Insert or H.Encaps
+  // mode is H_ENCAPS, H_ENCAPS_RED, H_M_GTP4_D, H_M_GTP4_D_TEID or a
+  // headend_v4 plugin slot (16-31). Any other value, UNSPECIFIED included,
+  // is refused: headend_v4_progs has no program for it.
+  Srv6HeadendBehavior mode = 1;
   string trigger_prefix = 2; // IPv4 CIDR (e.g., "10.0.0.0/24")
   string src_addr = 3; // Outer IPv6 source address
   string dst_addr = 4; // Outer IPv6 destination (optional, usually derived from segments)
-  repeated string segments = 5; // SRv6 segment list
+  // segments are IPv6 addresses, at most 10. A built-in mode needs at
+  // least one, except H_M_GTP4_D_TEID, which uses the segments of the
+  // session it looks up.
+  repeated string segments = 5;
   uint32 args_offset = 6; // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP4.D)
   // vrf_name is the VRF the entry belongs to: the entry is keyed by
   // {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
@@ -276,10 +282,17 @@ service Headendv6Service {
 
 // Headendv6 represents an IPv6 prefix → SRv6 encapsulation rule.
 message Headendv6 {
+  // mode is H_INSERT, H_ENCAPS, H_ENCAPS_RED, H_INSERT_RED, H_M_GTP6_D,
+  // H_M_GTP6_D_TEID or a headend_v6 plugin slot (16-31). Any other value,
+  // UNSPECIFIED included, is refused: headend_v6_progs has no program for it.
   Srv6HeadendBehavior mode = 1;
   string trigger_prefix = 2; // IPv6 CIDR (e.g., "2001:db8::/32")
   string src_addr = 3;
   string dst_addr = 4;
+  // segments are IPv6 addresses, at most 10 (9 for H_INSERT, whose SRH
+  // also carries the original destination). A built-in mode needs at least
+  // one, except H_M_GTP6_D_TEID, which uses the segments of the session it
+  // looks up.
   repeated string segments = 5;
   uint32 args_offset = 6; // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP6.D)
   // vrf_name is the VRF the entry belongs to: the entry is keyed by

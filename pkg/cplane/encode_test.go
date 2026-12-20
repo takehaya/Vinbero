@@ -9,7 +9,7 @@ import (
 
 // The mode indexes the headend PROG_ARRAY, so one with nothing behind it
 // is an entry that looks installed and tail-calls into an empty slot: the
-// packet is dropped and nothing says why.
+// packet goes on unencapsulated and nothing says why.
 func TestHeadendModeMustHaveSomethingBehindIt(t *testing.T) {
 	src := netip.MustParseAddr("fd00:1::1")
 	entry := func(mode uint32) *v1.PluginHeadendEntry {
@@ -36,6 +36,67 @@ func TestHeadendModeMustHaveSomethingBehindIt(t *testing.T) {
 	for _, mode := range []uint32{11, 15, 32, 200} {
 		if _, _, err := DecodeHeadendEntry(entry(mode), AFv4, src); err == nil {
 			t.Errorf("mode %d was accepted; nothing is dispatched from it", mode)
+		}
+	}
+}
+
+// A behavior counts for the family whose PROG_ARRAY has its program:
+// H.Insert has none in headend_v4_progs, and the L2 behaviors and the
+// other family's GTP behavior none in either L3 array.
+func TestHeadendModeMustBelongToTheFamily(t *testing.T) {
+	src := netip.MustParseAddr("fd00:1::1")
+	for _, tc := range []struct {
+		af     AddressFamily
+		prefix string
+		mode   v1.Srv6HeadendBehavior
+		ok     bool
+	}{
+		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT, false},
+		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT_RED, false},
+		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2, false},
+		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D, false},
+		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D, true},
+		{AFv6, "2001:db8::/32", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT, true},
+		{AFv6, "2001:db8::/32", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED, false},
+		{AFv6, "2001:db8::/32", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D, false},
+	} {
+		_, _, err := DecodeHeadendEntry(&v1.PluginHeadendEntry{
+			TriggerPrefix: tc.prefix,
+			Segments:      []string{"fd00:2::1"},
+			Mode:          uint32(tc.mode),
+		}, tc.af, src)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s on %s: err = %v, want ok=%v", tc.mode, tc.prefix, err, tc.ok)
+		}
+	}
+}
+
+// A segment or source that parses as IPv6 but names no SRv6 node, and an
+// H.Insert list that leaves no room for the original destination in the
+// SRH, are refused: the data plane would lose every packet of the entry.
+func TestHeadendEntryAddressesMustBeUsable(t *testing.T) {
+	ten := []string{"fd00::1", "fd00::2", "fd00::3", "fd00::4", "fd00::5", "fd00::6", "fd00::7", "fd00::8", "fd00::9", "fd00::a"}
+	hInsert := uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT)
+	for _, tc := range []struct {
+		name     string
+		mode     uint32
+		segments []string
+		src      string
+		ok       bool
+	}{
+		{"H.Encaps with 10 segments", 0, ten, "fd00::99", true},
+		{"H.Insert with 9 segments", hInsert, ten[:9], "fd00::99", true},
+		{"H.Insert with 10 segments", hInsert, ten, "fd00::99", false},
+		{"unspecified segment", 0, []string{"::"}, "fd00::99", false},
+		{"IPv4-mapped segment", 0, []string{"::ffff:192.0.2.1"}, "fd00::99", false},
+		{"unspecified source", 0, ten[:1], "::", false},
+		{"IPv4-mapped source", 0, ten[:1], "::ffff:192.0.2.1", false},
+	} {
+		_, _, err := DecodeHeadendEntry(&v1.PluginHeadendEntry{
+			TriggerPrefix: "2001:db8::/32", Segments: tc.segments, Mode: tc.mode, SrcAddr: tc.src,
+		}, AFv6, netip.Addr{})
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err = %v, want ok=%v", tc.name, err, tc.ok)
 		}
 	}
 }

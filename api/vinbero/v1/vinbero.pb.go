@@ -1183,12 +1183,18 @@ type Headendv4 struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Mode          Srv6HeadendBehavior `protobuf:"varint,1,opt,name=mode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"mode,omitempty"`   // H.Insert or H.Encaps
+	// mode is H_ENCAPS, H_ENCAPS_RED, H_M_GTP4_D, H_M_GTP4_D_TEID or a
+	// headend_v4 plugin slot (16-31). Any other value, UNSPECIFIED included,
+	// is refused: headend_v4_progs has no program for it.
+	Mode          Srv6HeadendBehavior `protobuf:"varint,1,opt,name=mode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"mode,omitempty"`
 	TriggerPrefix string              `protobuf:"bytes,2,opt,name=trigger_prefix,json=triggerPrefix,proto3" json:"trigger_prefix,omitempty"` // IPv4 CIDR (e.g., "10.0.0.0/24")
 	SrcAddr       string              `protobuf:"bytes,3,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"`                   // Outer IPv6 source address
 	DstAddr       string              `protobuf:"bytes,4,opt,name=dst_addr,json=dstAddr,proto3" json:"dst_addr,omitempty"`                   // Outer IPv6 destination (optional, usually derived from segments)
-	Segments      []string            `protobuf:"bytes,5,rep,name=segments,proto3" json:"segments,omitempty"`                                // SRv6 segment list
-	ArgsOffset    uint32              `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"`         // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP4.D)
+	// segments are IPv6 addresses, at most 10. A built-in mode needs at
+	// least one, except H_M_GTP4_D_TEID, which uses the segments of the
+	// session it looks up.
+	Segments   []string `protobuf:"bytes,5,rep,name=segments,proto3" json:"segments,omitempty"`
+	ArgsOffset uint32   `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"` // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP4.D)
 	// vrf_name is the VRF the entry belongs to: the entry is keyed by
 	// {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
 	// 0); any other name must be an existing VRF, and a request naming an
@@ -1813,12 +1819,19 @@ type Headendv6 struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
+	// mode is H_INSERT, H_ENCAPS, H_ENCAPS_RED, H_INSERT_RED, H_M_GTP6_D,
+	// H_M_GTP6_D_TEID or a headend_v6 plugin slot (16-31). Any other value,
+	// UNSPECIFIED included, is refused: headend_v6_progs has no program for it.
 	Mode          Srv6HeadendBehavior `protobuf:"varint,1,opt,name=mode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"mode,omitempty"`
 	TriggerPrefix string              `protobuf:"bytes,2,opt,name=trigger_prefix,json=triggerPrefix,proto3" json:"trigger_prefix,omitempty"` // IPv6 CIDR (e.g., "2001:db8::/32")
 	SrcAddr       string              `protobuf:"bytes,3,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"`
 	DstAddr       string              `protobuf:"bytes,4,opt,name=dst_addr,json=dstAddr,proto3" json:"dst_addr,omitempty"`
-	Segments      []string            `protobuf:"bytes,5,rep,name=segments,proto3" json:"segments,omitempty"`
-	ArgsOffset    uint32              `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"` // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP6.D)
+	// segments are IPv6 addresses, at most 10 (9 for H_INSERT, whose SRH
+	// also carries the original destination). A built-in mode needs at least
+	// one, except H_M_GTP6_D_TEID, which uses the segments of the session it
+	// looks up.
+	Segments   []string `protobuf:"bytes,5,rep,name=segments,proto3" json:"segments,omitempty"`
+	ArgsOffset uint32   `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"` // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP6.D)
 	// vrf_name is the VRF the entry belongs to: the entry is keyed by
 	// {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
 	// 0); any other name must be an existing VRF, and a request naming an
