@@ -1,8 +1,6 @@
 package bpf
 
 import (
-	"math"
-
 	"github.com/cilium/ebpf/asm"
 )
 
@@ -36,7 +34,7 @@ type origin struct {
 	code  uint64 // by the bit numbers of pluginFlow.taken
 	stack stackSet
 	id    originID
-	num   int32
+	num   int64
 	flags originFlags
 }
 
@@ -47,10 +45,7 @@ var (
 
 // number returns the origin of the constant n.
 func number(n int64) origin {
-	if n < math.MinInt32 || n > math.MaxInt32 {
-		return otherValue
-	}
-	return origin{flags: originNumber, num: int32(n)}
+	return origin{flags: originNumber, num: n}
 }
 
 // isNumber reports whether the value is known to be the number o.num.
@@ -94,7 +89,7 @@ func (o origin) pointers() origin {
 
 // equalTo returns what is left of the value where it compares equal to n. A
 // value that is 0 is no pointer.
-func (o origin) equalTo(n int32) origin {
+func (o origin) equalTo(n int64) origin {
 	switch {
 	case o == origin{}:
 	case n == 0:
@@ -109,7 +104,7 @@ func (o origin) equalTo(n int32) origin {
 }
 
 // differentFrom returns what is left of the value where it is not n.
-func (o origin) differentFrom(n int32) origin {
+func (o origin) differentFrom(n int64) origin {
 	if o.flags == originNumber && o.num == n {
 		return o.withoutNumber()
 	}
@@ -168,7 +163,7 @@ func (f *pluginFlow) shift(o origin, delta int64) origin {
 	o.id = 0
 	o.stack = f.stacks.shift(o.stack, delta)
 	if o.flags&originNumber != 0 {
-		sum := number(int64(o.num) + delta)
+		sum := number(o.num + delta)
 		o.flags, o.num = sum.flags, sum.num
 	}
 	return o
@@ -189,9 +184,9 @@ func (f *pluginFlow) blur(o origin) origin {
 func (f *pluginFlow) add(o, p origin) origin {
 	switch {
 	case p.isNumber():
-		return f.shift(o, int64(p.num))
+		return f.shift(o, p.num)
 	case o.isNumber():
-		return f.shift(p, int64(o.num))
+		return f.shift(p, o.num)
 	}
 	sum := f.blur(f.union(o.pointers(), p.pointers()))
 	if o.maybeScalar() && p.maybeScalar() {
@@ -205,7 +200,7 @@ func (f *pluginFlow) add(o, p origin) origin {
 func (f *pluginFlow) sub(o, p origin) origin {
 	switch {
 	case p.isNumber():
-		return f.shift(o, -int64(p.num))
+		return f.shift(o, -p.num)
 	case !p.maybeScalar():
 		return otherValue
 	}
@@ -214,8 +209,11 @@ func (f *pluginFlow) sub(o, p origin) origin {
 
 // compareNumbers evaluates the condition of the jump in for the operands a and
 // b. ok is false when the operator is not known.
-func compareNumbers(in *asm.Instruction, a, b int32) (taken, ok bool) {
-	x, y := int64(a), int64(b)
+func compareNumbers(in *asm.Instruction, a, b int64) (taken, ok bool) {
+	x, y := a, b
+	if in.OpCode.Class() == asm.Jump32Class {
+		x, y = int64(int32(a)), int64(int32(b))
+	}
 	ux, uy := uint64(x), uint64(y)
 	if in.OpCode.Class() == asm.Jump32Class {
 		ux, uy = uint64(uint32(a)), uint64(uint32(b))
