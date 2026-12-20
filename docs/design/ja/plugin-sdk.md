@@ -142,7 +142,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 - `.BTF`、`.BTF.ext`、`.maps` のどれかが 2 つ以上ある。
 - 64 bit の ELF でない。
 
-付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満、複製の合計が 2 MiB 未満です。上限いっぱいの ELF では、parse に 0.5 GiB 前後のメモリを使います。サーバーは登録を 1 件ずつ処理します。
+付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満、複製の合計が 2 MiB 未満です。上限の範囲で最も重くなるように作った ELF は、深い型の連鎖でも 16 MiB の relocation でも、それぞれ parse に 250 MB 前後のメモリを使いました。これに上限 128 MiB の複製が加わります。これらを 1 つにまとめた ELF は測っていません。サーバーは登録を 1 件ずつ処理します。
 
 ### 利用可能な共有マップ
 

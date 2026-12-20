@@ -19,8 +19,11 @@ import (
 // ends the process, so the declared sizes are checked first. The sample
 // plugins are below 100 KiB with 18 KiB of BTF; the whole vinbero data plane
 // is 3 MiB with 90 KiB of BTF (it is no plugin, and its 47 programs are over
-// maxPluginCopiedSize). Parsing an ELF within the limits takes up to about half
-// a GiB, with the stack and the tables that grow with the size of the file.
+// maxPluginCopiedSize). Within the limits, the ELFs built to cost the most
+// each took up to 250 MB to parse (a deep type chain, mostly stack; 16 MiB of
+// relocations, in tables of about 13 bytes per byte), plus the copies, which
+// the budget bounds at 128 MiB. One ELF that combines them has not been
+// measured.
 const (
 	// MaxPluginELFSize bounds the ELF file itself.
 	MaxPluginELFSize = 4 << 20
