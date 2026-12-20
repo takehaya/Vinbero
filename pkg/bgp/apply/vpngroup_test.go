@@ -1241,3 +1241,35 @@ func TestVPNGroup_PathTheTriggerAloneHoldsLeavingWhileTheGroupFails(t *testing.T
 		t.Error("A's record outlived the trigger, the only entry that held A")
 	}
 }
+
+// A withdraw of a path whose record the retirement it runs drops (the trigger
+// that alone held the path is removed) is done: it does not record the path
+// again.
+func TestVPNGroup_WithdrawAgainLeavesNoRecordTheRetirementDropped(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	dk := vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	a.Apply(vpnEvent(prefix, "65000:2", "fd00:1:1:b::", "fd00::2", false))
+	rkA := vpnRouteKey{family: bgp.FamilyVPNv4, prefix: prefix, path: vpnPathKey{rd: "65000:1", source: bgp.PathSource{Peer: netip.MustParseAddr("fd00::1")}}}
+
+	fh.createErr = errors.New("headend map busy")
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", true)) // the trigger still mirrors A
+	fh.createErr = nil
+	fh.deleteErr = errors.New("headend map busy")
+	a.Apply(vpnEvent(prefix, "65000:2", "fd00:1:1:b::", "fd00::2", true))
+	fh.deleteErr = nil
+	fh.delEcmpErr = errors.New("delete ecmp_path_map[1,0]: busy")
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if _, ok := fh.v4created[prefix]; ok {
+		t.Fatal("the retirement did not remove the trigger")
+	}
+	if a.vpnGroups.isStuck(dk, rkA) || len(a.vpnGroups.placed[rkA]) != 0 {
+		t.Errorf("A is recorded again (stuck %v, placed %v) after the trigger that held it went",
+			a.vpnGroups.stuck[dk], a.vpnGroups.placed[rkA])
+	}
+	if n := len(a.vpnGroups.stuck[dk]); n != 1 {
+		t.Errorf("%d records, want B's alone, kept to retry the retirement", n)
+	}
+}

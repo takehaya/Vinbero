@@ -476,8 +476,11 @@ func (a *Applier) removeVPNRoute(rk vpnRouteKey, keep []uint32) []uint32 {
 			continue
 		}
 		dk := rk.dest(v)
+		// A record the reconcile dropped says the data plane holds nothing
+		// of the path any more (its trigger was removed, say).
+		wasStuck := a.vpnGroups.isStuck(dk, rk)
 		ok, hold := a.removeVPNPath(dk, rk.path)
-		if ok {
+		if ok || (wasStuck && !a.vpnGroups.isStuck(dk, rk)) {
 			a.vpnGroups.unstick(dk, rk)
 			continue
 		}
