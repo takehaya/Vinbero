@@ -2,14 +2,19 @@ package bpf
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 )
 
 // runFakeKeeper runs k as Run does, on subscriptions that deliver nothing.
@@ -104,8 +109,7 @@ func TestEncapNeighKeeperGivesBackWhatTheBUMSlotsRelease(t *testing.T) {
 	ReleaseNeighResolved(5, net.ParseIP("fe80::b"))
 	ReleaseNeighResolved(5, net.ParseIP("fe80::a"))
 	bumNeighClaims.Store(again, struct{}{}) // claimed again before the keeper looked
-	k.setFlag(false, true)
-	if err := k.pass(); err != nil {
+	if err := k.pass(); err != nil {        // no event asks for anything else
 		t.Fatal(err)
 	}
 	if !slices.Equal(nt.dels, []string{unused}) {
@@ -207,6 +211,18 @@ func TestNeighManagedProtocol(t *testing.T) {
 	if p, _ := proto("fe80::1"); p != neighProtocol {
 		t.Errorf("marked again: protocol %d, want %d kept", p, neighProtocol)
 	}
+	if err := setNeighManaged(ifindex, net.ParseIP("fe80::2"), false); !errors.Is(err, unix.ENOENT) {
+		t.Errorf("marking a missing entry again: %v, want ENOENT and no entry", err)
+	}
+	if _, ok, err := getNeighbour(ifindex, net.ParseIP("fe80::2")); ok || err != nil {
+		t.Errorf("read of a missing entry: found %v, %v", ok, err)
+	}
+	if err := netlink.NeighSet(&netlink.Neigh{
+		LinkIndex: int(ifindex), Family: netlink.FAMILY_V6, IP: net.ParseIP("fe80::2"),
+		State: netlink.NUD_NONE, Flags: netlink.NTF_EXT_LEARNED, FlagsExt: netlink.NTF_EXT_MANAGED,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := setNeighManaged(ifindex, net.ParseIP("fe80::2"), false); err != nil {
 		t.Fatal(err)
 	}
@@ -220,5 +236,177 @@ func TestNeighManagedProtocol(t *testing.T) {
 	}
 	if p, m := proto("fe80::3"); p != neighProtocol || !m {
 		t.Errorf("a BUM slot's entry: protocol %d managed %v, want %d and managed", p, m, neighProtocol)
+	}
+	for ip, ours := range map[string]bool{"fe80::1": true, "fe80::2": false} {
+		n, ok, err := getNeighbour(ifindex, net.ParseIP(ip))
+		if err != nil || !ok || n.ours() != ours || !neighManaged(n.Neigh) || !n.IP.Equal(net.ParseIP(ip)) {
+			t.Errorf("read of %s: %+v found %v, %v; want managed, vinberod's %v", ip, n, ok, err, ours)
+		}
+	}
+	if _, ok, err := getNeighbour(1<<30, net.ParseIP("fe80::1")); ok || err != nil {
+		t.Errorf("read on a device that is gone: found %v, %v", ok, err)
+	}
+}
+
+// managedNeigh is a managed entry as vinberod and others make it.
+func managedNeigh(ifindex int, ip string) netlink.Neigh {
+	return netlink.Neigh{LinkIndex: ifindex, IP: net.ParseIP(ip), Flags: netlink.NTF_EXT_LEARNED, FlagsExt: netlink.NTF_EXT_MANAGED}
+}
+
+// A keeper that does not know every user of its entries gives none back: at
+// start, with the walk of the maps, the dump of the main table or a rule
+// lookup failing, the entry of an earlier vinberod that an encapsulation
+// still uses stays. Once the retry succeeds, only the unused one goes.
+func TestEncapNeighKeeperHoldsReleasesUntilItKnowsTheUsers(t *testing.T) {
+	const used, stale = "2/fe80::1", "5/fe80::9"
+	for _, c := range []struct {
+		what  string
+		fail  func(k *EncapNeighKeeper)
+		retry func(k *EncapNeighKeeper) error
+	}{
+		{"the walk fails", func(k *EncapNeighKeeper) {
+			k.walk = func() ([]netip.Addr, error) { return nil, errors.New("interrupted") }
+		}, func(k *EncapNeighKeeper) error { _, err := k.Sweep(); return err }},
+		{"the main table cannot be read", func(k *EncapNeighKeeper) {
+			k.res.dumpMain = func() ([]netlink.Route, error) { return nil, unix.ENOBUFS }
+		}, (*EncapNeighKeeper).retryPass},
+		{"a rule lookup fails", func(k *EncapNeighKeeper) {
+			k.res.dumpMain = func() ([]netlink.Route, error) { return nil, nil }
+			k.res.ruleGet = func(net.IP) ([]netlink.Route, error) { return nil, unix.ENOBUFS }
+		}, (*EncapNeighKeeper).retryPass},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+			walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+			nt := &fakeNeighTable{
+				entries: map[string]netlink.Neigh{used: managedNeigh(2, "fe80::1"), stale: managedNeigh(5, "fe80::9")},
+				ours:    map[string]bool{used: true, stale: true},
+			}
+			k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+			k.unadopted = []int{netlink.FAMILY_V6}
+			walkFn, res := k.walk, k.res
+			c.fail(k)
+			if _, err := k.Sweep(); err == nil {
+				t.Fatal("the failed sweep reports no error")
+			}
+			if len(nt.dels) != 0 {
+				t.Fatalf("gave back %v after an incomplete sweep", nt.dels)
+			}
+			k.walk, k.res = walkFn, res
+			if err := c.retry(k); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(nt.dels, []string{stale}) {
+				t.Errorf("gave back %v after the retry, want only %s", nt.dels, stale)
+			}
+		})
+	}
+}
+
+// A failed list of an earlier vinberod's entries is made again by the next
+// sweep, which the watch runs after a wait (errNeedsSweep).
+func TestEncapNeighKeeperRetriesTheTakeover(t *testing.T) {
+	const stale = "5/fe80::9"
+	main, walk := []netlink.Route{}, []netip.Addr{}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{stale: managedNeigh(5, "fe80::9")}, ours: map[string]bool{stale: true}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.unadopted = []int{netlink.FAMILY_V6}
+	list := k.neigh.list
+	k.neigh.list = func(int, int) ([]neighEntry, error) { return nil, netlink.ErrDumpInterrupted }
+	if _, err := k.Sweep(); !errors.Is(err, errNeedsSweep) {
+		t.Fatalf("sweep whose takeover failed: %v, want errNeedsSweep", err)
+	}
+	k.neigh.list = list
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(nt.dels, []string{stale}) {
+		t.Errorf("gave back %v, want %s", nt.dels, stale)
+	}
+}
+
+// An entry someone else replaced after the pass listed its device's
+// neighbours is not deleted.
+func TestEncapNeighKeeperKeepsAReplacedEntry(t *testing.T) {
+	const used, old = "5/fe80::1", "5/fe80::9"
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 5)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{
+		entries: map[string]netlink.Neigh{used: managedNeigh(5, "fe80::1"), old: managedNeigh(5, "fe80::9")},
+		ours:    map[string]bool{used: true, old: true},
+	}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.unadopted = []int{netlink.FAMILY_V6}
+	list := k.neigh.list
+	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
+		out, err := list(ifindex, family)
+		if ifindex != 0 {
+			delete(nt.ours, old) // another controller's entry from here on
+		}
+		return out, err
+	}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	if len(nt.dels) != 0 {
+		t.Errorf("deleted %v, another controller's", nt.dels)
+	}
+}
+
+// A BUM flood slot that claims a next hop while the keeper is giving it back
+// ends with a managed entry: the claim waits for the delete and makes the
+// entry again.
+func TestBumClaimDuringARelease(t *testing.T) {
+	inNewNetns(t)
+	ifindex := dummyIfindex(t, "nclaim0")
+	l, err := netlink.LinkByIndex(int(ifindex))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetARPOn(l); err != nil { // a noarp entry is static
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(l); err != nil {
+		t.Fatal(err)
+	}
+	ns, err := netns.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ns.Close() })
+	ip := net.ParseIP("fe80::9")
+	t.Cleanup(func() { bumNeighClaims.Delete(neighKey(ifindex, ip)) })
+	if err := setNeighManaged(ifindex, ip, true); err != nil {
+		t.Fatal(err)
+	}
+	main, walk := []netlink.Route{}, []netip.Addr{}
+	k, _ := newFakeKeeper(t, &main, &walk, &fakeNeighTable{}, zap.NewNop())
+	k.neigh = kernelNeighOps()
+	k.unadopted = []int{netlink.FAMILY_V6}
+	claimed := make(chan error, 1)
+	k.beforeReleaseDel = func(NeighTarget) {
+		go func() {
+			runtime.LockOSThread() // never unlocked: the thread ends with the goroutine
+			if err := netns.Set(ns); err != nil {
+				claimed <- err
+				return
+			}
+			claimed <- KeepNeighResolved(ifindex, ip)
+		}()
+		time.Sleep(50 * time.Millisecond) // the claim is under way
+	}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-claimed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the keeper did not give the entry back, or the claim did not end")
+	}
+	if n, ok, err := getNeighbour(ifindex, ip); err != nil || !ok || !neighManaged(n.Neigh) {
+		t.Errorf("the claimed next hop's entry after the release: %+v found %v, %v; want it managed", n, ok, err)
 	}
 }

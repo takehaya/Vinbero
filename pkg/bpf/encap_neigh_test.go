@@ -410,8 +410,20 @@ func (f *fakeNeighTable) ops() neighOps {
 			}
 			return out, nil
 		},
+		get: func(ifindex uint32, ip net.IP) (neighEntry, bool, error) {
+			key := neighKey(ifindex, ip)
+			n, ok := f.entries[key]
+			e := neighEntry{Neigh: n}
+			if f.ours[key] {
+				e.Protocol = neighProtocol
+			}
+			return e, ok, nil
+		},
 		setManaged: func(ifindex uint32, ip net.IP, mine bool) error {
 			key := neighKey(ifindex, ip)
+			if _, ok := f.entries[key]; !ok && !mine {
+				return unix.ENOENT
+			}
 			f.sets = append(f.sets, key)
 			f.entries[key] = netlink.Neigh{LinkIndex: int(ifindex), IP: ip, FlagsExt: netlink.NTF_EXT_MANAGED, Flags: netlink.NTF_EXT_LEARNED}
 			if mine {
@@ -1087,7 +1099,7 @@ func TestEncapNeighKeeperConservativePrune(t *testing.T) {
 	}
 }
 
-// A release whose neighbour list or delete fails stays owned and is retried
+// A release whose read of the entry or delete fails stays owned and is retried
 // by a later pass until the entry is gone.
 func TestEncapNeighKeeperRetriesRelease(t *testing.T) {
 	d := netip.MustParseAddr("fc00:1::1")
@@ -1100,12 +1112,12 @@ func TestEncapNeighKeeperRetriesRelease(t *testing.T) {
 	}
 	oldKey := neighKey(2, net.ParseIP("fe80::1"))
 	ops := nt.ops()
-	failList, failDel := true, true
-	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
-		if failList && ifindex == 2 {
-			return nil, errors.New("dump interrupted")
+	failRead, failDel := true, true
+	k.neigh.get = func(ifindex uint32, ip net.IP) (neighEntry, bool, error) {
+		if failRead {
+			return neighEntry{}, false, unix.ENOBUFS
 		}
-		return ops.list(ifindex, family)
+		return ops.get(ifindex, ip)
 	}
 	k.neigh.del = func(n netlink.Neigh) error {
 		if failDel {
@@ -1122,9 +1134,9 @@ func TestEncapNeighKeeperRetriesRelease(t *testing.T) {
 	}
 	reroute()
 	if _, ok := k.owned[oldKey]; !ok {
-		t.Fatal("ownership dropped although the neighbour list failed")
+		t.Fatal("ownership dropped although the read of its entry failed")
 	}
-	failList = false
+	failRead = false
 	reroute()
 	if _, ok := k.owned[oldKey]; !ok {
 		t.Fatal("ownership dropped although the delete failed")

@@ -41,6 +41,11 @@ func (l *lockedNeighTable) ops() neighOps {
 			defer l.mu.Unlock()
 			return in.list(ifindex, family)
 		},
+		get: func(ifindex uint32, ip net.IP) (neighEntry, bool, error) {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			return in.get(ifindex, ip)
+		},
 		setManaged: func(ifindex uint32, ip net.IP, mine bool) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()

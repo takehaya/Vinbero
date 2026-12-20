@@ -111,6 +111,8 @@ type UplinkResolver func(q UplinkQuery) (BumUplink, error)
 // is marked vinberod's (neighProtocol). ReleaseNeighResolved gives it up.
 func KeepNeighResolved(ifindex uint32, ip net.IP) error {
 	// The encapsulation next-hop keeper never gives back a BUM next hop.
+	bumNeighMu.Lock()
+	defer bumNeighMu.Unlock()
 	bumNeighClaims.Store(neighKey(ifindex, ip), struct{}{})
 	neighs, err := listNeighbours(int(ifindex), ipFamily(ip))
 	if err != nil {

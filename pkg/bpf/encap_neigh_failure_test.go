@@ -261,3 +261,112 @@ func TestEncapNeighKeeperSubscribesBeforeItReads(t *testing.T) {
 		t.Errorf("Run did %v, want %v first", steps, want)
 	}
 }
+
+// A sweep whose walk failed does not lose a write it took from the queue and
+// did not see: the destination joins the set all the same.
+func TestEncapNeighKeeperFailedWalkKeepsWrites(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.walk = func() ([]netip.Addr, error) { return nil, errors.New("interrupted") }
+	k.Notify([]netip.Addr{netip.MustParseAddr("fc00:1::1")})
+	if _, err := k.Sweep(); !errors.Is(err, errNeedsSweep) {
+		t.Fatalf("sweep whose walk failed: %v, want errNeedsSweep", err)
+	}
+	if want := []string{neighKey(2, net.ParseIP("fe80::1"))}; !slices.Equal(nt.sets, want) {
+		t.Errorf("managed %v, want %v", nt.sets, want)
+	}
+}
+
+// A re-probe after a carrier came back that fails is reported and left to
+// the retry; one that finds the entry flushed makes it again as vinberod's.
+func TestEncapNeighKeeperReprobeFailures(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	set := k.neigh.setManaged
+	k.neigh.setManaged = func(uint32, net.IP, bool) error { return unix.ENOBUFS }
+	k.carrierUp(2)
+	if err := k.pass(); !errors.Is(err, unix.ENOBUFS) {
+		t.Fatalf("pass whose re-probe failed: %v, want ENOBUFS", err)
+	}
+	k.neigh.setManaged = set
+	nt.sets = nil
+	if err := k.retryPass(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(nt.sets, []string{key}) {
+		t.Errorf("the retry marked %v, want %s", nt.sets, key)
+	}
+
+	list := k.neigh.list
+	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
+		out, err := list(ifindex, family)
+		delete(nt.entries, key)
+		delete(nt.ours, key)
+		return out, err
+	}
+	k.carrierUp(2)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := nt.entries[key]; !ok || !nt.ours[key] {
+		t.Errorf("an entry flushed before its re-probe: present %v, vinberod's %v; want both", ok, nt.ours[key])
+	}
+}
+
+// What a pass could not finish waits for the retry: a pass another event
+// asks for does not take it up, so events do not shorten the wait.
+func TestEncapNeighKeeperEventsDoNotHurryTheRetry(t *testing.T) {
+	d := netip.MustParseAddr("fc00:1::1")
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	dumps := 0
+	k.res.dumpMain = func() ([]netlink.Route, error) { dumps++; return nil, unix.ENOBUFS }
+	k.Notify([]netip.Addr{d})
+	if err := k.pass(); err == nil {
+		t.Fatal("the failed pass reports no error")
+	}
+	for range 5 {
+		k.Notify([]netip.Addr{d})
+		if err := k.pass(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if dumps != 1 {
+		t.Errorf("writes of a known destination read the main table %d times, want 1", dumps)
+	}
+	if err := k.retryPass(); err == nil || dumps != 2 {
+		t.Errorf("the retry: %v after %d reads, want a failure and 2", err, dumps)
+	}
+
+	var r keeperRetry
+	failed := errors.New("failed")
+	r.done(failed, false)
+	if r.c == nil || r.wait != encapNeighRetryMin {
+		t.Fatalf("after a failure: %+v, want a retry in %v", r, encapNeighRetryMin)
+	}
+	r.done(nil, false)
+	if r.c == nil {
+		t.Error("a pass for an event that succeeded cancelled the retry")
+	}
+	for range 10 {
+		r.fired()
+		r.done(failed, true)
+	}
+	if r.wait != encapNeighRetryMax {
+		t.Errorf("wait after many failures = %v, want %v", r.wait, encapNeighRetryMax)
+	}
+	r.done(nil, true)
+	if r != (keeperRetry{}) {
+		t.Errorf("after a success: %+v, want no retry", r)
+	}
+}
