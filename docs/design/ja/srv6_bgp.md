@@ -59,7 +59,7 @@ flowchart LR
 - encap entry の生成: 一致した経路を H.Encaps の headend エントリ (segments = [service SID]) に変換し、{vrf_id, prefix} を鍵にした eBPF の LPM trie (headend map) へ、import RT が一致したすべての VRF の vrf_id で書きます。1 つの経路を複数の VRF が import すれば、それぞれの VRF に入ります。宛先は {VRF, family, prefix} ごとに 1 つの ECMP group を持ち、同じ VRF に入る別の PE (RD) の path だけが同じ group にまとまります。VRF の決定は RT だけで行い、RD は path を区別するためだけに使います。その family を RT 付きで宣言する binding が無い間は default-allow で、vrf_id 0 (global VRF) に書きます。書き込みには owner tag を付け、後で同じ owner の経路だけを正確に withdraw できるようにします。withdraw は RT を運ばないので、applier は path ごとに入れた VRF を記録しておき、記録したすべての VRF から外します。data plane は入口の AC が分類した VRF の entry だけを引くので、tenant の CE の口はその VRF の access circuit にします ([vrf.md](vrf.md#access-circuit-の無い-binding))。
 - encap source: outer の送信元 IPv6 は、設定したローカル locator の prefix から取ります。`vbctl locator create` で登録した locator も state file に保存し、再起動では binding の適用と BGP session の起動より前に戻すので、`bgp.global.source_locator` と binding の `default_locator` は最初に届いた経路と最初の auto-advertise から解決できます ([persistence.md](persistence.md#locator))。auto-advertise の service SID は、戻した locator から起動時に割り当て直すので、値は再起動の前と同じとは限りません。
 
-BGP の UPDATE は属性全体の暗黙の置換なので、applier は追跡済み NLRI の再広告が使えない内容になったときも withdraw と同じ撤去を行います。service SID が使えなくなった再広告 (空のほか、全ゼロの `::` のような routable でない値。decode 時の検証で不正と判定された場合を含む) は、L3VPN の headend エントリ、EVPN RT2 の FDB / bd_peer、RT3 の flood bd_peer、per-EVI A-D の aliasing 寄与、MUP ISD/DSD の discovery とその解決先のセッションを撤去してから読み飛ばします。EVPN RT2/RT3 の撤去は、その状態を教えた PE (next hop) からの再広告に限定します (per-EVI A-D は NLRI 単位で撤去します)。RT がどの import filter にも一致しなくなった再広告の撤去は、filter を持つ経路種別、つまり L3VPN、EVPN RT2/RT3 と per-EVI A-D (bridge-domain binding 不一致)、MUP の session route (T1ST/T2ST) に適用します。MUP の discovery route (ISD/DSD) は cross-VRF 解決のため import-RT filter を意図的に迂回するので、RT 不一致による撤去はありません。
+BGP の UPDATE は属性全体の暗黙の置換なので、applier は追跡済み NLRI の再広告が使えない内容になったときも withdraw と同じ撤去を行います。service SID が使えなくなった再広告 (空のほか、全ゼロの `::` のような routable でない値。decode 時の検証で不正と判定された場合を含む) は、L3VPN の headend エントリ、EVPN RT2 の FDB / bd_peer、RT3 の flood bd_peer、per-EVI A-D の aliasing 寄与、MUP ISD/DSD の discovery とその解決先のセッションを撤去してから読み飛ばします。EVPN の RT1/RT2/RT3 では、再広告が置き換えるのは同じ neighbor から受けた前の経路だけです。next hop が前と違っていても置き換え、ほかの neighbor から受けた経路があればそれに切り替えます (後述の「EVPN の経路を複数の neighbor から受けた場合」)。RT がどの import filter にも一致しなくなった再広告の撤去は、filter を持つ経路種別、つまり L3VPN、EVPN RT2/RT3 と per-EVI A-D (bridge-domain binding 不一致)、MUP の session route (T1ST/T2ST) に適用します。MUP の discovery route (ISD/DSD) は cross-VRF 解決のため import-RT filter を意図的に迂回するので、RT 不一致による撤去はありません。
 
 ```mermaid
 flowchart LR
@@ -267,6 +267,15 @@ flowchart LR
     FDB --> DP
     MC --> DP
 ```
+
+### EVPN の経路を複数の neighbor から受けた場合
+
+route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI)、RT2、RT3 の経路を neighbor ごと (ADD-PATH では path ごと) に覚え、NLRI ごとに 1 本を選んで data plane に反映します。RT4 も neighbor ごとに数えます。
+
+- 選ぶ順は、neighbor のアドレスの小さい順、同じ neighbor なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
+- 選んだ経路が withdraw されると、残りの経路へ切り替えます。FDB エントリ、flood 用 bd_peer、aliasing の member を撤去するのは、最後の経路が withdraw されたときだけです。gobgp は残った経路を送り直さないので、applier が覚えておきます。
+- 使えない内容 (RT がどの binding にも一致しない、SID が使えないなど) の経路は覚えません。その neighbor から受けた前の経路も捨てます。import 面が広がったときは、loc-rib の snapshot からすべての経路を受け直します。
+- per-ES A-D の mass withdraw は、その NLRI の最後の経路が withdraw されたときに働きます。mass withdraw で消した MAC は、その PE と segment を指す RT2 の経路ごと忘れるので、後から RT2 の withdraw が 1 本ずつ届いても戻りません。
 
 ### multi-homing (RT4 / DF election / split-horizon)
 

@@ -132,27 +132,25 @@ type evpnMcastKey struct {
 	origin string
 }
 
-// evpnMcastState records the BUM flood bd_peer an RT3 stands behind: the
-// bridge domain and End.DT2M SID it resolved to, the key of evpnTable.floods.
-type evpnMcastState struct {
-	evpnPeerKey
-	// pe is the advertising PE (the route's next hop), recorded so an
-	// unusable re-advertisement tears the flood peer down only when it
-	// comes from the same PE.
-	pe string
-}
-
-// evpnTable holds the EVPN applier's in-memory bookkeeping. peers, fdb, mcast
-// and floods are touched from the GoBGP RouteHandler goroutine (applyEVPN) and
-// from the RPC-driven ReplayEVPN; both take Applier.evpnMu, and any new
-// accessor must too. esMembers and DF election have their own lock: the operator path
-// (es create -> ReelectDF) re-runs election from the RPC goroutine, so esMu
-// serializes esMembers access and electDF (esMu nests inside evpnMu on the
-// applyEVPN path and is taken alone by ReelectDF -- one direction only).
+// evpnTable holds the EVPN applier's in-memory bookkeeping. paths, peers, fdb,
+// mcast and floods are touched from the GoBGP RouteHandler goroutine
+// (applyEVPN) and from the RPC-driven ReplayEVPN; both take Applier.evpnMu,
+// and any new accessor must too. esMembers and DF election have their own
+// lock: the operator path (es create -> ReelectDF) re-runs election from the
+// RPC goroutine, so esMu serializes esMembers access and electDF (esMu nests
+// inside evpnMu on the applyEVPN path and is taken alone by ReelectDF -- one
+// direction only).
 type evpnTable struct {
+	// paths holds the usable path of each source for every RT1, RT2 and RT3
+	// NLRI, in order of preference (see applyEVPNPath). The ledgers below hold
+	// what the preferred one installed. A path is not copied: the route it
+	// points to is the one the demux keeps too, and nobody writes to it.
+	paths map[evpnRouteKey][]evpnPath
 	peers map[evpnPeerKey]*evpnPeerState
 	fdb   map[evpnFdbKey]evpnFdbState
-	mcast map[evpnMcastKey]evpnMcastState
+	// mcast maps an RT3 to the flood bd_peer it stands behind, by the bridge
+	// domain and End.DT2M SID it resolved to (the key of floods).
+	mcast map[evpnMcastKey]evpnPeerKey
 	// floods holds the BUM flood bd_peers. RT3s that name one End.DT2M SID in
 	// one bridge domain share one: a PE that advertises its SID under a second
 	// RD or originating router IP must not get every BUM frame twice.
@@ -216,9 +214,10 @@ type evpnTable struct {
 
 func newEVPNTable() *evpnTable {
 	return &evpnTable{
+		paths:       make(map[evpnRouteKey][]evpnPath),
 		peers:       make(map[evpnPeerKey]*evpnPeerState),
 		fdb:         make(map[evpnFdbKey]evpnFdbState),
-		mcast:       make(map[evpnMcastKey]evpnMcastState),
+		mcast:       make(map[evpnMcastKey]evpnPeerKey),
 		floods:      make(map[evpnPeerKey]*evpnPeerState),
 		macsByES:    make(map[esMemberKey]map[evpnFdbKey]struct{}),
 		esMembers:   make(map[[bpf.ESILen]byte]map[string]struct{}),
@@ -295,32 +294,14 @@ func (a *Applier) applyEVPN(ev bgp.RouteEvent) {
 
 // applyEVPNLocked dispatches one EVPN route. Caller holds evpnMu.
 func (a *Applier) applyEVPNLocked(ev bgp.RouteEvent) {
-	r, withdraw := ev.EVPN, ev.IsWithdraw
-	switch r.Type {
-	case bgp.EVPNRouteTypeMACIP:
-		a.applyEVPNMacIP(r, withdraw)
-	case bgp.EVPNRouteTypeInclusiveMulticast:
-		a.applyEVPNInclusiveMulticast(r, withdraw)
+	switch ev.EVPN.Type {
+	case bgp.EVPNRouteTypeEthernetAD, bgp.EVPNRouteTypeMACIP, bgp.EVPNRouteTypeInclusiveMulticast:
+		a.applyEVPNPath(ev)
 	case bgp.EVPNRouteTypeEthernetSegment:
 		a.applyEVPNEthernetSegment(ev)
-	case bgp.EVPNRouteTypeEthernetAD:
-		a.applyEVPNEthernetAD(r, withdraw)
 	default:
 		// RT5 IP Prefix is not decoded, so it never reaches here.
 	}
-}
-
-// applyEVPNEthernetAD handles RT1 Ethernet A-D in both its forms (RFC 7432
-// §8.2, §8.4). The per-ES route declares a PE's attachment to the segment
-// and, on withdrawal, is the mass-withdraw signal; the per-EVI route carries
-// the aliasing SID. Both feed the segment ECMP groups in evpn_alias.go.
-// Caller holds evpnMu.
-func (a *Applier) applyEVPNEthernetAD(r *bgp.EVPNRoute, withdraw bool) {
-	if r.IsPerES() {
-		a.applyEVPNPerESAD(r, withdraw)
-		return
-	}
-	a.applyEVPNPerEVIAD(r, withdraw)
 }
 
 // ReplayEVPN re-applies the current EVPN loc-rib through the receive path.
@@ -340,11 +321,8 @@ func (a *Applier) applyEVPNEthernetAD(r *bgp.EVPNRoute, withdraw bool) {
 // dedicated goroutine fed by an unbounded queue, so the mgmt loop ListRoutes
 // waits on never blocks on our callback.
 //
-// The snapshot carries every known path per NLRI (best first), so where two
-// peers advertise the same NLRI with different attributes the last replayed
-// path wins -- the same last-write-wins the live stream has. RT4 instead
-// retains every NLRI/PathSource reference, so withdrawing one reflected path
-// does not remove another path's RX membership or DF candidacy.
+// The snapshot carries every known path per NLRI. Each is recorded by its
+// source, as on the live stream, so the order they come in does not matter.
 func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 	a.evpnMu.Lock()
 	defer a.evpnMu.Unlock()
@@ -370,58 +348,12 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 	return nil
 }
 
-func (a *Applier) applyEVPNMacIP(r *bgp.EVPNRoute, withdraw bool) {
-	if r.MAC == "" {
-		a.logger.Warn("EVPN RT2 has no MAC; skipping", zap.String("rd", r.RD))
-		return
-	}
-	fk := evpnFdbKey{rd: r.RD, etag: r.EthernetTag, mac: r.MAC, ip: r.IPAddr}
-
-	if withdraw {
-		// A withdrawal may carry no route targets, so the bridge domain and
-		// peer are recovered from the reverse index rather than re-resolved
-		// from RTs. An unknown withdraw is a no-op.
-		if st, ok := a.evpn.fdb[fk]; ok {
-			a.withdrawEVPNMac(fk, st)
-		}
-		return
-	}
-
+// installEVPNMacIP installs RT2 r, the preferred path of fk, in bridge domain
+// bdID.
+func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16) {
 	mac, err := net.ParseMAC(r.MAC)
 	if err != nil {
 		a.logger.Error("parse EVPN MAC", zap.String("mac", r.MAC), zap.Error(err))
-		return
-	}
-	// dropTracked fails closed for an unusable re-advertisement of a
-	// tracked NLRI: a BGP UPDATE is an implicit replace, so a MAC learned
-	// from an earlier advertisement must not keep forwarding over a path
-	// the route no longer backs (same rule as the per-EVI A-D applier).
-	// Teardown is confined to the PE that taught us the MAC (the EVPN
-	// next hop survives route reflection unchanged): an unusable claim
-	// from a different PE must not move or clear another PE's entry.
-	dropTracked := func() {
-		if st, ok := a.evpn.fdb[fk]; ok && st.pe == r.NextHop {
-			a.withdrawEVPNMac(fk, st)
-		}
-	}
-	bdID, ok := a.matchEVPNBD(r.RTs)
-	if !ok {
-		dropTracked()
-		a.logger.Warn("EVPN RT2 matches no bridge-domain binding; dropping",
-			zap.String("mac", r.MAC), zap.Strings("rts", r.RTs))
-		return
-	}
-	if r.SRv6SID == "" {
-		dropTracked()
-		a.logger.Warn("EVPN RT2 has no SRv6 SID; removing any previous entry",
-			zap.String("mac", r.MAC), zap.String("rd", r.RD))
-		return
-	}
-	// The End.DT2U SID must be a routable IPv6 SID; see isUsableSRv6SID.
-	if !isUsableSRv6SID(r.SRv6SID) {
-		dropTracked()
-		a.logger.Warn("EVPN RT2 SID is not a usable IPv6 SID; removing any previous entry",
-			zap.String("mac", r.MAC), zap.String("sid", r.SRv6SID))
 		return
 	}
 	pk := evpnPeerKey{bdID: bdID, sid: r.SRv6SID}
@@ -666,68 +598,19 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) {
 	}
 }
 
-// applyEVPNInclusiveMulticast installs (or withdraws) an RT3 Inclusive
-// Multicast route as a BUM flood bd_peer toward the advertising PE's End.DT2M
-// SID. The data-plane flood loop (tc_dispatch_bum_clones) replicates BUM
-// frames to every bd_peer in the bridge domain, so adding the End.DT2M entry
-// here is all the control plane has to do. RT3s with one SID share the flood
-// bd_peer (evpnTable.floods).
-func (a *Applier) applyEVPNInclusiveMulticast(r *bgp.EVPNRoute, withdraw bool) {
-	mk := evpnMcastKey{rd: r.RD, etag: r.EthernetTag, origin: r.IPAddr}
-
-	if withdraw {
-		// A withdrawal may carry no route targets, so the bridge domain and
-		// bd_peer index come from the reverse index. An unknown withdraw is a
-		// no-op.
-		if st, ok := a.evpn.mcast[mk]; ok {
-			a.withdrawEVPNMcast(mk, st)
-		}
-		return
-	}
-
-	// Same implicit-replace rule as RT2, confined to the same advertising
-	// PE: an unusable re-advertisement of a tracked NLRI tears the flood
-	// peer down instead of leaving it stale.
-	dropTracked := func() {
-		if st, ok := a.evpn.mcast[mk]; ok && st.pe == r.NextHop {
-			a.withdrawEVPNMcast(mk, st)
-		}
-	}
-	bdID, ok := a.matchEVPNBD(r.RTs)
-	if !ok {
-		dropTracked()
-		a.logger.Warn("EVPN RT3 matches no bridge-domain binding; dropping",
-			zap.String("rd", r.RD), zap.Strings("rts", r.RTs))
-		return
-	}
-	if r.SRv6SID == "" {
-		dropTracked()
-		a.logger.Warn("EVPN RT3 has no SRv6 SID; removing any previous flood peer", zap.String("rd", r.RD))
-		return
-	}
-	// The End.DT2M SID must be a routable IPv6 SID, same guard as RT2.
-	if !isUsableSRv6SID(r.SRv6SID) {
-		dropTracked()
-		a.logger.Warn("EVPN RT3 SID is not a usable IPv6 SID; removing any previous flood peer",
-			zap.String("rd", r.RD), zap.String("sid", r.SRv6SID))
-		return
-	}
-
+// installEVPNMcast installs RT3 r, the preferred path of mk, as a BUM flood
+// bd_peer toward the advertising PE's End.DT2M SID. The data-plane flood loop
+// (tc_dispatch_bum_clones) replicates BUM frames to every bd_peer in the
+// bridge domain, so adding the End.DT2M entry here is all the control plane
+// has to do. RT3s with one SID share the flood bd_peer (evpnTable.floods).
+func (a *Applier) installEVPNMcast(mk evpnMcastKey, r *bgp.EVPNRoute, bdID uint16) {
 	// Re-advertise: if nothing changed, leave the installed bd_peer untouched.
 	// If the BD or SID moved, tear the old flood peer down before rebuilding
 	// -- and only rebuild if the teardown actually freed the slot, or the
 	// old peer would keep replicating with nothing tracking it.
 	pk := evpnPeerKey{bdID: bdID, sid: r.SRv6SID}
 	if prev, ok := a.evpn.mcast[mk]; ok {
-		if prev.evpnPeerKey == pk {
-			// The forwarding state is unchanged, but the advertising PE may
-			// have moved (a next-hop change with the same SID); refresh the
-			// ledger so a later unusable UPDATE from the current PE still
-			// matches dropTracked's same-PE confinement.
-			if prev.pe != r.NextHop {
-				prev.pe = r.NextHop
-				a.evpn.mcast[mk] = prev
-			}
+		if prev == pk {
 			return
 		}
 		if !a.withdrawEVPNMcast(mk, prev) {
@@ -739,7 +622,7 @@ func (a *Applier) applyEVPNInclusiveMulticast(r *bgp.EVPNRoute, withdraw bool) {
 	if !a.acquireEVPNFloodPeer(pk, r) {
 		return
 	}
-	a.evpn.mcast[mk] = evpnMcastState{evpnPeerKey: pk, pe: r.NextHop}
+	a.evpn.mcast[mk] = pk
 	a.logger.Info("EVPN inclusive multicast (BUM) peer installed",
 		zap.String("rd", r.RD), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
 }
@@ -785,22 +668,22 @@ func (a *Applier) acquireEVPNFloodPeer(pk evpnPeerKey, r *bgp.EVPNRoute) bool {
 // must NOT keep the ledger: that would wedge it forever (every retry
 // keeps failing the same way) until the slot is reused, when the retry
 // would delete an unrelated peer.
-func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, st evpnMcastState) bool {
-	flood := a.evpn.floods[st.evpnPeerKey]
+func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, pk evpnPeerKey) bool {
+	flood := a.evpn.floods[pk]
 	if flood.refs > 1 {
 		flood.refs--
 		delete(a.evpn.mcast, mk)
 		return true
 	}
-	if existed, err := a.fdbBd.DeleteBdPeerOwned(st.bdID, flood.index, bpf.OwnerBGPEVPN(a.localASN)); err != nil && existed {
+	if existed, err := a.fdbBd.DeleteBdPeerOwned(pk.bdID, flood.index, bpf.OwnerBGPEVPN(a.localASN)); err != nil && existed {
 		a.logger.Error("delete EVPN BUM bd_peer",
-			zap.Uint16("bd_id", st.bdID), zap.Uint16("index", flood.index), zap.Error(err))
+			zap.Uint16("bd_id", pk.bdID), zap.Uint16("index", flood.index), zap.Error(err))
 		return false
 	} else if err != nil {
 		a.logger.Error("delete EVPN BUM bd_peer (slot already free)",
-			zap.Uint16("bd_id", st.bdID), zap.Uint16("index", flood.index), zap.Error(err))
+			zap.Uint16("bd_id", pk.bdID), zap.Uint16("index", flood.index), zap.Error(err))
 	}
-	delete(a.evpn.floods, st.evpnPeerKey)
+	delete(a.evpn.floods, pk)
 	delete(a.evpn.mcast, mk)
 	return true
 }
@@ -905,8 +788,9 @@ func buildL2HeadendEntryFrom(src [bpf.IPv6AddrLen]byte, sid string, bdID uint16,
 	return e, nil
 }
 
-// evpnUnwritten records that a received EVPN route could not be written.
-// Such a route is not tracked, so only another delivery of it can write it.
+// evpnUnwritten records that a received EVPN route could not be written. Its
+// path is recorded but no ledger entry is, and the tracked pass does not look
+// at paths, so only another event for the same NLRI can write it.
 // Inside a replay (Applier.ReplayAndReconcile) it is counted for that replay
 // to report; on the live path there is nothing to retry from. Only failures
 // another delivery of the same route can fix are recorded: an install, or
