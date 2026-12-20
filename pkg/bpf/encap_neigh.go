@@ -353,10 +353,10 @@ type resolution struct {
 	// nhObject reports a route whose next hops could not be read (see
 	// routeTargets).
 	nhObject bool
-	// leftOut reports routes of the main table the dump left out
-	// (netlinksub.RoutesLeftOutError): routes with an encapsulation, whose
-	// next hop the data plane's lookup does not use.
-	leftOut error
+	// undecoded is the error of a dump of the main table that came without
+	// the routes' encapsulations (netlinksub.RoutesUndecodedError), which a
+	// next hop does not need.
+	undecoded error
 }
 
 // resolve returns the next hops of each destination. A failed lookup is in
@@ -369,11 +369,11 @@ func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
 	}
 	var errs []error
 	routes, err := r.dumpMain()
-	var leftOut *netlinksub.RoutesLeftOutError
+	var undecoded *netlinksub.RoutesUndecodedError
 	switch {
 	case err == nil:
-	case errors.As(err, &leftOut) && !errors.Is(err, netlink.ErrDumpInterrupted):
-		res.leftOut = err
+	case errors.As(err, &undecoded) && !errors.Is(err, netlink.ErrDumpInterrupted):
+		res.undecoded = err
 	default:
 		errs = append(errs, fmt.Errorf("dump the main table: %w", err))
 		for _, d := range dsts {
@@ -1083,11 +1083,11 @@ func (k *EncapNeighKeeper) pass() error {
 func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink map[uint32]struct{}) error {
 	k.watchResolving(dsts)
 	res, rerr := k.res.resolve(dsts)
-	if res.leftOut != nil {
-		k.warnOnce("leftout", "routes of the main table the netlink library cannot decode are left out of the "+
-			"encapsulation next-hop resolution", res.leftOut)
+	if res.undecoded != nil {
+		k.warnOnce("undecoded", "the netlink library cannot decode a route of the main table; "+
+			"encapsulation next hops are resolved without the routes' encapsulations", res.undecoded)
 	} else if len(dsts) > 0 {
-		delete(k.warned, "leftout")
+		delete(k.warned, "undecoded")
 	}
 	if rerr != nil {
 		k.warnOnce("resolve", "cannot resolve the next hop of some encapsulation destinations", rerr)

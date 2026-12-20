@@ -77,7 +77,7 @@ func TestEncapNeighKeeperResolvesWithoutTheMainTable(t *testing.T) {
 		if dumpErr != nil {
 			return nil, dumpErr
 		}
-		return main, &netlinksub.RoutesLeftOutError{LeftOut: 1, Err: errors.New("invalid SEG6 encap")}
+		return main, &netlinksub.RoutesUndecodedError{LeftOut: 1, Err: errors.New("invalid SEG6 encap")}
 	}
 	k.res.ruleGet = func(net.IP) ([]netlink.Route, error) {
 		return []netlink.Route{route("fc00:2::/32", "fe80::7", 4)}, nil

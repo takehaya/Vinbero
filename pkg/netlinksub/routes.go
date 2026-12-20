@@ -7,6 +7,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
 
@@ -26,9 +27,10 @@ import (
 //
 // The netlink library refuses a whole dump when it cannot decode one of its
 // routes (a seg6 encapsulation carrying an HMAC TLV, for one). The table is
-// then read again and decoded here, without that route: the routes returned
-// come with a *RoutesLeftOutError, and a caller that can do with the rest of
-// the table uses them.
+// then read again and decoded here: every route without its encapsulation,
+// which is the part the library fails on, and without the routes that cannot
+// be decoded even so. The routes returned come with a *RoutesUndecodedError,
+// and a caller that needs no encapsulation (a next-hop lookup) uses them.
 func ListTableRoutes(family int, table uint32) ([]netlink.Route, error) {
 	h, err := netlink.NewHandle(unix.NETLINK_ROUTE)
 	if err != nil {
@@ -40,24 +42,25 @@ func ListTableRoutes(family int, table uint32) ([]netlink.Route, error) {
 	if err == nil || !undecoded(err) {
 		return routes, err
 	}
-	return listTableRoutesLeavingOut(family, table, err)
+	return listTableRoutesWithoutEncap(family, table, err)
 }
 
-// RoutesLeftOutError reports routes of a table ListTableRoutes left out
-// because the netlink library cannot decode them. The routes listed with it
-// are the rest of the table.
-type RoutesLeftOutError struct {
-	// LeftOut is how many routes of the table were left out.
+// RoutesUndecodedError reports a table the netlink library cannot decode.
+// The routes listed with it are the table's without any encapsulation: an
+// encapsulated route or multipath member is listed with its device and
+// gateway only.
+type RoutesUndecodedError struct {
+	// LeftOut is how many routes of the table are missing from the list.
 	LeftOut int
 	// Err is the library's error.
 	Err error
 }
 
-func (e *RoutesLeftOutError) Error() string {
-	return fmt.Sprintf("%d routes left out of the table: %v", e.LeftOut, e.Err)
+func (e *RoutesUndecodedError) Error() string {
+	return fmt.Sprintf("routes listed without their encapsulation, %d left out: %v", e.LeftOut, e.Err)
 }
 
-func (e *RoutesLeftOutError) Unwrap() error { return e.Err }
+func (e *RoutesUndecodedError) Unwrap() error { return e.Err }
 
 // undecoded reports whether a dump failed in the library's decoding rather
 // than on the socket: a socket error is an errno, and an interrupted dump
@@ -67,13 +70,10 @@ func undecoded(err error) bool {
 	return !errors.As(err, &errno) && !errors.Is(err, netlink.ErrDumpInterrupted)
 }
 
-// listTableRoutesLeavingOut lists the routes of a table, decoded by
-// decodeRoute, leaving out those it does not decode. libErr is why the
-// library's list failed.
-func listTableRoutesLeavingOut(family int, table uint32, libErr error) ([]netlink.Route, error) {
-	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
-	req.AddData(&nl.RtMsg{RtMsg: unix.RtMsg{Family: uint8(family)}})
-	msgs, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
+// listTableRoutesWithoutEncap lists the routes of a table, decoded by
+// decodeRoute. libErr is why the library's list failed.
+func listTableRoutesWithoutEncap(family int, table uint32, libErr error) ([]netlink.Route, error) {
+	msgs, err := dumpTable(family, table)
 	if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
 		return nil, err
 	}
@@ -93,7 +93,30 @@ func listTableRoutesLeavingOut(family int, table uint32, libErr error) ([]netlin
 			leftOut++
 		}
 	}
-	return routes, errors.Join(&RoutesLeftOutError{LeftOut: leftOut, Err: libErr}, err)
+	return routes, errors.Join(&RoutesUndecodedError{LeftOut: leftOut, Err: libErr}, err)
+}
+
+// dumpTable asks the kernel for the routes of a table as the library does for
+// ListTableRoutes: on a socket with strict checking, with the table in the
+// request. It returns the route messages undecoded.
+func dumpTable(family int, table uint32) ([][]byte, error) {
+	sock, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
+	if err != nil {
+		return nil, fmt.Errorf("open a route socket: %w", err)
+	}
+	defer sock.Close()
+	// Refused: the kernel sends every table, and the caller filters.
+	_ = unix.SetsockoptInt(sock.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK, 1)
+	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
+	req.Sockets = map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: sock}}
+	msg := &nl.RtMsg{RtMsg: unix.RtMsg{Family: uint8(family)}}
+	req.AddData(msg)
+	if table < 256 {
+		msg.Table = uint8(table)
+	} else {
+		req.AddData(nl.NewRtAttr(unix.RTA_TABLE, nl.Uint32Attr(table)))
+	}
+	return req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
 }
 
 // routeTable is the table of a route message: RTA_TABLE, which a table
@@ -114,10 +137,10 @@ func routeTable(m []byte) uint32 {
 // decodeRoute decodes the parts of a route message a next-hop lookup needs:
 // family, table, type, protocol, scope, TOS, flags, destination, preferred
 // source, device, input device, gateway, metric and the members of a
-// multipath route (device, gateway, weight, flags). It reports false for a
-// route it does not decode: one that is not IPv4 or IPv6, carries an
-// encapsulation, or names its next hop otherwise than with a gateway (via,
-// newdst), or a malformed message.
+// multipath route (device, gateway, weight, flags). It passes over an
+// encapsulation. It reports false for a route it does not decode: one that is
+// not IPv4 or IPv6, names its next hop otherwise than with a gateway (via,
+// newdst), or is malformed.
 func decodeRoute(m []byte) (netlink.Route, bool) {
 	msg := nl.DeserializeRtMsg(m)
 	if msg.Family != unix.AF_INET && msg.Family != unix.AF_INET6 {
@@ -153,7 +176,7 @@ func decodeRoute(m []byte) (netlink.Route, bool) {
 				return netlink.Route{}, false
 			}
 			r.MultiPath = nhs
-		case unix.RTA_ENCAP, unix.RTA_ENCAP_TYPE, unix.RTA_VIA, unix.RTA_NEWDST:
+		case unix.RTA_VIA, unix.RTA_NEWDST:
 			return netlink.Route{}, false
 		}
 	}
@@ -195,7 +218,7 @@ func decodeMultipath(b []byte) ([]*netlink.NexthopInfo, bool) {
 			switch a.Attr.Type {
 			case unix.RTA_GATEWAY:
 				info.Gw = net.IP(a.Value)
-			case unix.RTA_ENCAP, unix.RTA_ENCAP_TYPE, unix.RTA_VIA, unix.RTA_NEWDST:
+			case unix.RTA_VIA, unix.RTA_NEWDST:
 				return nil, false
 			}
 		}
