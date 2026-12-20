@@ -1060,7 +1060,9 @@ func TestEncapNeighKeeperRemakesAClaimedEntryForTheBUMSlots(t *testing.T) {
 }
 
 // A full rebuild also visits a BD it knows of only from a lookup it waits
-// for: one on the tc path whose ACs are gone leaves no retry pending.
+// for: one without a devmap whose ACs are gone leaves no retry pending. The
+// tc path records such a BD as unserved too, which is left out here to look
+// at the unsure slot alone.
 func TestBumSyncAllClearsAVanishedBDsUnsureSlots(t *testing.T) {
 	h := newXDPBumHelper(t)
 	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
@@ -1075,6 +1077,7 @@ func TestBumSyncAllClearsAVanishedBDsUnsureSlots(t *testing.T) {
 	if !s.retryPending() {
 		t.Fatal("a slot whose lookup failed is not retried")
 	}
+	delete(s.unserved, bumTestBD)
 	for _, key := range []HeadendL2Key{{Ifindex: 1, VlanId: 100}, {Ifindex: 2, VlanId: 200}} {
 		if err := h.objs.HeadendL2Map.Delete(&key); err != nil {
 			t.Fatal(err)
