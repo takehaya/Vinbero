@@ -1067,7 +1067,8 @@ func TestEncapNeighKeeperConservativePrune(t *testing.T) {
 
 	// Two complete misses in a row: dropped and given back. A writer that
 	// notifies b between the release check and the delete cannot get in: it
-	// waits for the delete, and the next pass resolves b again as new.
+	// waits for the delete. b then comes back at the end of the sweep or with
+	// the next pass, which makes its next hop again.
 	var writer sync.WaitGroup
 	k.beforeReleaseDel = func(tg NeighTarget) {
 		if tg.key() != bKey {
@@ -1089,9 +1090,6 @@ func TestEncapNeighKeeperConservativePrune(t *testing.T) {
 		}
 	}
 	writer.Wait()
-	if _, ok := k.dests[b]; ok {
-		t.Fatal("fc00:2::1 kept after two complete misses in a row")
-	}
 	if !slices.Equal(nt.dels, []string{bKey}) {
 		t.Errorf("released = %v, want %s", nt.dels, bKey)
 	}

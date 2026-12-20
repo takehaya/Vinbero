@@ -1034,6 +1034,9 @@ func TestBumWatchRoutesRebuildsAtStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	uplink := func() uint32 {
+		// Under the rebuild's lock: no swap frees the devmap being read.
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		return devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex
 	}
 	cur.Store(upB) // no event announces it
