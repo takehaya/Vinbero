@@ -150,6 +150,11 @@ func TestEncodeInt64BeyondInt64(t *testing.T) {
 		{"s64 fraction at int64 max", signed, "9223372036854775807.0", 0, "value 9223372036854775807.0" + exactMsg},
 		{"s64 exponent below int64", signed, "-9.3e18", 0, "value -9.3e18 does not fit in int64"},
 		{"s64 max", signed, "9223372036854775807", 1<<63 - 1, ""},
+		// float64 rounds these to -2^63.
+		{"s64 just below int64", signed, "-9223372036854775809", 0, "value -9223372036854775809 does not fit in int64"},
+		{"u64 just below int64", unsigned, "-9223372036854775809", 0, "value -9223372036854775809 does not fit in uint64"},
+		{"s64 exponent just below int64", signed, "-9.2233720368547758085e18", 0, "value -9.2233720368547758085e18" + exactMsg},
+		{"s64 exponent at -2^62", signed, "-4.611686018427387904e18", 3 << 62, ""}, // two's complement
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

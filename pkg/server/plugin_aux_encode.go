@@ -261,30 +261,40 @@ func int64FieldBits(val any, signed bool) (uint64, error) {
 // up to 2^64-1 exactly. Whole numbers that fit an int64 keep the float64
 // conversion toInt64 applies, and fractional or unparsable numbers keep
 // toInt64's errors. A plain integer outside the field's range is rejected
-// as not fitting. A fraction or exponent form whose float64 value lies in
-// [2^63, 2^64] is rejected without claiming it does not fit: float64 cannot
-// tell those values apart exactly, so the caller is asked for plain digits.
+// as not fitting. A fraction or exponent form whose float64 value is -2^63 or
+// lies in [2^63, 2^64] is rejected without claiming it does not fit: float64
+// cannot tell those values apart exactly, so the caller is asked for plain
+// digits.
 func wideJSONNumberBits(n json.Number, signed bool) (uint64, error) {
 	if !signed {
 		if u, err := strconv.ParseUint(string(n), 10, 64); err == nil {
 			return u, nil
 		}
 	}
+	// Int64 refused these digits, so they lie outside the int64 range;
+	// float64 would round a value just below -2^63 to it.
+	if isPlainInteger(n) {
+		return 0, wideNotFit(n, signed)
+	}
 	f, err := n.Float64()
 	if err != nil || math.IsInf(f, 0) || f != math.Trunc(f) {
 		u, _, err := toInt64(n)
 		return uint64(u), err
 	}
-	if f >= math.MinInt64 && f < -math.MinInt64 {
+	if f > math.MinInt64 && f < -math.MinInt64 {
 		return uint64(int64(f)), nil
 	}
-	if !isPlainInteger(n) && f > 0 && f <= 1<<64 {
+	if f == math.MinInt64 || f > 0 && f <= 1<<64 {
 		return 0, fmt.Errorf("value %s is too large to convert exactly from a fraction or exponent; write it as plain decimal digits", n)
 	}
+	return 0, wideNotFit(n, signed)
+}
+
+func wideNotFit(n json.Number, signed bool) error {
 	if signed {
-		return 0, fmt.Errorf("value %s does not fit in int64", n)
+		return fmt.Errorf("value %s does not fit in int64", n)
 	}
-	return 0, fmt.Errorf("value %s does not fit in uint64", n)
+	return fmt.Errorf("value %s does not fit in uint64", n)
 }
 
 // isPlainInteger reports whether n is written as decimal digits with an
