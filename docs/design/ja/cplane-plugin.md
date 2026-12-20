@@ -583,6 +583,9 @@ group を消します。
 - replay が始まった後に別の内容で渡し、続く replay がまだ渡し直していない path
 - 記録する path が上限に達していて、記録を移せない path
 
+その replay が path を別の内容で渡していたときは、group がどちらの内容から作られたか
+分からないので、次に渡すまでは、どの event を捨てても入力の喪失として扱います。
+
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が
 `max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が

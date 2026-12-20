@@ -1113,71 +1113,96 @@ func TestSourcesHandoffDuringAReplay(t *testing.T) {
 		{name: "withdrawn at the successor", after: func(next *sourceTracker) { next.see(w1, 11) }, want: []string{"one-x", "one-y"}},
 		{name: "published without any", during: func(old *sourceTracker) { old.published(nil) }, want: []string{"one-x", "one-y", "two-x"}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, _, old := trackedOps(t)
-			_, _, next := trackedOps(t)
-			handPath(old, "one", 1, "x", "y")
-			handPath(old, "two", 2, "x")
-			groups := map[string]*outputGroup{}
-			for key, g := range map[string]*outputGroup{
-				"one-x": {context: "x", sources: []uint64{h1}},
-				"one-y": {context: "y", sources: []uint64{h1}},
-				"two-x": {context: "x", sources: []uint64{h2}},
-			} {
-				g.gen = old.gen
-				groups[key] = g
-				old.name(key, g, true)
-			}
-			old.gen++ // a path made from here on is newer than the groups
-			old.beginReplay(3)
-			if old.live([]uint64{h1}, "x") {
-				t.Fatal("a path the replay has not shown is live")
-			}
-			if tc.during != nil {
-				tc.during(old)
-			}
-			old.handOver(next)
-			if tc.after != nil {
-				tc.after(next)
-			}
-			next.adopt(groups)
-			condemned := map[string]bool{}
-			for _, c := range slices.Concat(old.condemned, next.condemned) {
-				if groups[c.key].gen < c.gen {
-					condemned[c.key] = true
+		for _, advance := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/advance=%t", tc.name, advance), func(t *testing.T) {
+				_, _, old := trackedOps(t)
+				_, _, next := trackedOps(t)
+				handPath(old, "one", 1, "x", "y")
+				handPath(old, "two", 2, "x")
+				groups := map[string]*outputGroup{}
+				for key, g := range map[string]*outputGroup{
+					"one-x": {context: "x", sources: []uint64{h1}},
+					"one-y": {context: "y", sources: []uint64{h1}},
+					"two-x": {context: "x", sources: []uint64{h2}},
+				} {
+					g.gen = old.gen
+					groups[key] = g
+					old.name(key, g, true)
 				}
-			}
-			if got := slices.Sorted(maps.Keys(condemned)); !slices.Equal(got, tc.want) {
-				t.Fatalf("condemned: %v, want %v", got, tc.want)
-			}
-		})
+				if advance {
+					old.gen++ // a path made from here on is newer than the groups
+				}
+				old.beginReplay(3)
+				if old.live([]uint64{h1}, "x") {
+					t.Fatal("a path the replay has not shown is live")
+				}
+				if tc.during != nil {
+					tc.during(old)
+				}
+				old.handOver(next)
+				if tc.after != nil {
+					tc.after(next)
+				}
+				next.adopt(groups)
+				condemned := map[string]bool{}
+				for _, c := range slices.Concat(old.condemned, next.condemned) {
+					if groups[c.key].gen < c.gen {
+						condemned[c.key] = true
+					}
+				}
+				if got := slices.Sorted(maps.Keys(condemned)); !slices.Equal(got, tc.want) {
+					t.Fatalf("condemned: %v, want %v", got, tc.want)
+				}
+			})
+		}
 	}
 }
 
 // A route of the replay the old worker hands over after the registry
-// switched still counts: the group of a context it shows the path out of is
-// condemned in the old tracker, whose teardown removes it. A live event seen
-// before does not count again.
+// switched still counts: the groups it is wrong for are condemned in the old
+// tracker, whose teardown removes them.
 func TestSourcesReplayRouteHandedAfterTheSwap(t *testing.T) {
-	_, _, old := trackedOps(t)
-	_, _, next := trackedOps(t)
-	_, h := pathKeyOf("one")
-	handPath(old, "one", 1, "x", "y")
-	old.name("one-x", &outputGroup{context: "x", sources: []uint64{h}}, true)
-	old.name("one-y", &outputGroup{context: "y", sources: []uint64{h}}, true)
-	old.mu.Lock()
-	old.paths[h].lastSeq = 3
-	old.paths[h].seen = &seenEvent{seq: 3, contexts: []string{"x", "y"}}
-	old.mu.Unlock()
-	old.beginReplay(4)
-	old.handOver(next)
-	handPath(old, "one", 2)
-	if len(old.condemned) != 0 {
-		t.Fatalf("condemned for a superseded live event: %v", old.condemned)
-	}
-	handPath(old, "one", 5, "x")
-	if len(old.condemned) != 1 || old.condemned[0].key != "one-y" || old.condemned[0].gen == 0 {
-		t.Fatalf("condemned after the swap: %v, want one-y", old.condemned)
+	w, h := pathKeyOf("one")
+	key, _ := inputSDKRoute(w).BGPKey()
+	for _, tc := range []struct {
+		name     string
+		contexts []string
+		digest   [32]byte
+		live     bool // a newer live event was seen before the swap
+		want     []string
+	}{
+		{name: "unchanged", contexts: []string{"x", "y"}},
+		{name: "out of y", contexts: []string{"x"}, want: []string{"one-y"}},
+		{name: "out of y, newer live event", contexts: []string{"x"}, live: true, want: []string{"one-y"}},
+		{name: "another value", contexts: []string{"x", "y"}, digest: [32]byte{1}, want: []string{"one-x", "one-y"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, old := trackedOps(t)
+			_, _, next := trackedOps(t)
+			handPath(old, "one", 1, "x", "y")
+			old.name("one-x", &outputGroup{context: "x", sources: []uint64{h}}, true)
+			old.name("one-y", &outputGroup{context: "y", sources: []uint64{h}}, true)
+			old.beginReplay(3)
+			if tc.live {
+				old.mu.Lock()
+				old.paths[h] = old.newPathLocked(h, key)
+				old.paths[h].lastSeq = 9
+				old.paths[h].seen = &seenEvent{seq: 9, contexts: []string{"x", "y"}}
+				old.mu.Unlock()
+			}
+			old.handOver(next)
+			old.hand(key, 4, tc.contexts, "k", tc.digest)
+			var got []string
+			for _, c := range old.condemned {
+				if c.gen > 0 {
+					got = append(got, c.key)
+				}
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("condemned: %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -1233,6 +1258,9 @@ func TestSourcesHandoffDuringAReplayIsBounded(t *testing.T) {
 	for name, during := range map[string]func(old *sourceTracker){
 		"removed": func(old *sourceTracker) {
 			old.name("g", &outputGroup{context: "x", sources: slices.Collect(maps.Keys(old.named))}, false)
+		},
+		"condemned already": func(old *sourceTracker) {
+			old.condemned = append(old.condemned, condemnation{key: "g", gen: old.gen + 1, due: true})
 		},
 		"condemned for another source": func(old *sourceTracker) {
 			_, h := pathKeyOf("one")
@@ -1328,6 +1356,9 @@ func TestSourcesDropAfterAFailedReplay(t *testing.T) {
 		{other, other, true},
 	} {
 		for _, again := range []bool{false, true} {
+			if again && tc.shown == other {
+				continue // not put back: TestSourcesHandoffDoesNotRestoreAChangedPath
+			}
 			t.Run(fmt.Sprintf("shown=%s/dropped=%s/again=%t", tc.shown, tc.dropped, again), func(t *testing.T) {
 				old, r, h := lossTracker(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE)
 				next, _, _ := lossTracker(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE)

@@ -163,10 +163,8 @@ type priorPath struct {
 	outGen       uint64
 	// changed is set once the path was handed as something else.
 	changed bool
-	// restored is set when a handoff put the path back, and liveSeq is then
-	// its newest live event.
+	// restored is set when a handoff put the path back.
 	restored bool
-	liveSeq  uint64
 }
 
 type lossMark struct {
@@ -431,6 +429,12 @@ func (t *sourceTracker) settleReplayLocked() {
 			path.handedDigest = [32]byte{}
 		}
 	}
+	for _, c := range t.condemned {
+		// On its way out already: its sources need not be put back.
+		if len(absent[c.key]) > 0 {
+			lacking[c.key] = true
+		}
+	}
 	for key, sources := range absent {
 		if !lacking[key] && !t.restoreLocked(sources) {
 			lacking[key] = true
@@ -462,7 +466,7 @@ func (t *sourceTracker) restoreLocked(sources []uint64) bool {
 			path = t.newPathLocked(h, prior.key)
 		}
 		path.handed, path.handedKey, path.handedDigest = prior.handed, prior.handedKey, prior.handedDigest
-		prior.restored, prior.liveSeq = true, path.lastSeq
+		prior.restored = true
 	}
 	return true
 }
@@ -821,7 +825,7 @@ func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, 
 	t.handing = append(t.handing, seq)
 	path := t.paths[h]
 	if prior := t.beforeReplay[h]; prior != nil {
-		t.showLocked(h, path, prior, key, seq, contexts, digest)
+		t.showLocked(h, path, prior, key, contexts, digest)
 	}
 	if path == nil {
 		if t.overflowed || len(contexts) == 0 || t.closed {
@@ -859,9 +863,9 @@ func (t *sourceTracker) hand(key sdk.BGPPathKey, seq uint64, contexts []string, 
 }
 
 // showLocked notes what is handed for a path set aside while a replay is
-// open. A context the replay shows the path out of is marked as left; a live
-// event did that when it was seen. The caller holds t.mu.
-func (t *sourceTracker) showLocked(h uint64, path *sourcePath, prior *priorPath, key sdk.BGPPathKey, seq uint64, contexts []string, digest [32]byte) {
+// open, and marks the contexts that takes the path out of as left. The
+// caller holds t.mu.
+func (t *sourceTracker) showLocked(h uint64, path *sourcePath, prior *priorPath, key sdk.BGPPathKey, contexts []string, digest [32]byte) {
 	var left []string
 	for _, ctx := range prior.handed {
 		if key != prior.key || !slices.Contains(contexts, ctx) {
@@ -870,23 +874,20 @@ func (t *sourceTracker) showLocked(h uint64, path *sourcePath, prior *priorPath,
 	}
 	prior.changed = prior.changed || len(left) > 0 || digest != prior.handedDigest
 	if prior.restored {
-		// Handed over after the registry switched and the handoff put the
-		// path back: the teardown removes what that was wrong for. A live
-		// event was judged when it was seen.
-		if seq <= prior.liveSeq {
-			return
-		}
-		t.gen++
+		// Handed over after the registry switched. The handoff would not
+		// have put back a changed path, so the teardown removes its groups.
 		for name, ctx := range t.named[h] {
-			if slices.Contains(left, ctx) {
+			if digest != prior.handedDigest || slices.Contains(left, ctx) {
+				t.gen++
 				t.condemned = append(t.condemned, condemnation{key: name, gen: t.gen, at: time.Now(), due: true})
 			}
 		}
 		return
 	}
-	if len(left) == 0 || path != nil && seq <= path.lastSeq {
+	if len(left) == 0 {
 		return
 	}
+	t.gen++
 	prior.left = markLeft(prior.left, left, t.gen)
 	if path != nil {
 		path.left = markLeft(path.left, left, t.gen)
