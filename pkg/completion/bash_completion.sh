@@ -11,7 +11,7 @@ __{{prog}}_init_completion() {
 
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
-        local cur opts base words
+        local cur opts word words
         COMPREPLY=()
         cur="${COMP_WORDS[COMP_CWORD]}"
         if declare -F _init_completion >/dev/null 2>&1; then
@@ -20,8 +20,19 @@ __{{prog}}_bash_autocomplete() {
             __{{prog}}_init_completion -n "=:" || return
         fi
         words=("${words[@]:0:$cword}")
+        # The program completes only without a bare "--" among its arguments:
+        # with one it runs the command. Never call it with one.
+        for word in "${words[@]}"; do
+            if [[ "$word" == "--" ]]; then
+                return 0
+            fi
+        done
         if [[ "$cur" == "-"* ]]; then
-            requestComp="${words[*]} ${cur} --generate-bash-completion"
+            word="$cur"
+            if [[ "$word" == "--" ]]; then
+                word="-" # lists every flag; compgen keeps the long ones
+            fi
+            requestComp="${words[*]} ${word} --generate-bash-completion"
         else
             requestComp="${words[*]} --generate-bash-completion"
         fi

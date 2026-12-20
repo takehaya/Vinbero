@@ -8,6 +8,15 @@ _{{prog}}() {
 	local -a opts # Declare a local array
 	local current
 	current=${words[-1]} # -1 means "the last element"
+	# The program completes only without a bare "--" among its arguments: with
+	# one it runs the command. Never call it with one.
+	if (( ${words[(ie)--]} < ${#words} )); then
+		_files
+		return
+	fi
+	if [[ "$current" == "--" ]]; then
+		current="-" # lists every flag; _describe keeps the long ones
+	fi
 	if [[ "$current" == "-"* ]]; then
 		# Current word starts with a hyphen, so complete flags/options
 		opts=("${(@f)$(${words[@]:0:#words[@]-1} ${current} --generate-bash-completion)}")
