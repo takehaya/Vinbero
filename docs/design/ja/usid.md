@@ -118,7 +118,7 @@ container に自ノードの uSID が連続して並ぶことがあります。�
 
 - 同じ entry に再ヒットした場合は loop 内で続けて shift します。上限は 5 回で、F3216 の container が最大 6 uSID を持つことから導かれます
 - 別の local entry にヒットした場合は、その entry の action と aux で tailcall context を書き直し、対応する slot へ tail call します。別の uN でも、terminal behavior でも同じ扱いです。slot が空か context の書き込みに失敗した場合は fail-closed で drop します
-- ただし SRH の無いパケットには例外があります。ヒットした entry が uN / uA / uT のいずれでもなく、inner protocol が IPIP / IPv6 / Ethernet のいずれでもない場合は tail call せず kernel に渡します。これは no-SRH dispatcher が uN / uA / uT 以外の entry に課しているゲートと同じ条件です。tail call した先の slot も、SRH の無いパケットの upper-layer ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor で inner が IPIP / IPv6 なら decap し、それ以外は kernel に渡します。ほかの slot は SRH の有無で処理を分けるか、IPv6 の Next Header が type 4 の Routing header (SRH) でなければ drop します
+- ただし SRH の無いパケットには例外があります。ヒットした entry が uN / uA / uT のいずれでもなく、inner protocol が IPIP / IPv6 / Ethernet のいずれでもない場合は tail call せず kernel に渡します。これは no-SRH dispatcher が uN / uA / uT 以外の entry に課しているゲートと同じ条件です。tail call した先の組み込みの slot も、SRH の無いパケットの upper-layer ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor で inner が IPIP / IPv6 なら decap し、それ以外は kernel に渡します。ほかの組み込みの slot は SRH の有無で処理を分けるか、IPv6 の Next Header が type 4 の Routing header (SRH) でなければ drop します。plugin の slot は、SRH の無いパケットを dispatch type (`DISPATCH_NOSRH`) で自分で見分けます。SDK の `TAILCALL_PARSE_SRH` は SRH でなければ drop します
 - 自ノードのどの SID でもない場合は転送します
 
 uA はこの loop を持ちません。uA は adjacency へ転送する behavior なので、RFC 9800 Sec.4.1.2 のとおり、同じ uA が container に 2 回現れるなら adjacency も 2 回通るのが正しい挙動です。

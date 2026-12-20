@@ -155,9 +155,10 @@ static __always_inline int replace_maybe_psp(
 // to itself, so re-dispatch it to its own tail-call slot with its own
 // entry/aux context, exactly like uN's shift loop does. The caller
 // applies its own PSP first, so the dispatch shape follows the packet:
-// DISPATCH_LOCALSID while the SRH is present, DISPATCH_NOSRH with the
-// packet's nexthdr after a pop. Pointers are re-derived here because a
-// pop moves the packet.
+// DISPATCH_LOCALSID while a Routing header follows the IPv6 header (the
+// SRH, or after a pop another SRH that an End.B6.Insert upstream had put
+// behind it), DISPATCH_NOSRH with the packet's nexthdr otherwise.
+// Pointers are re-derived here because a pop moves the packet.
 //
 // Each same-node C-SID costs one tail call, so a chain longer than the
 // kernel's tail-call limit (33) fails closed partway -- the REPLACE
@@ -170,7 +171,7 @@ static __always_inline int replace_maybe_psp(
 // Returns 0 when no local entry matched (caller forwards by FIB); does
 // not return when the tail call succeeds; -1 on failure (fail closed).
 static __always_inline int replace_local_redispatch(
-    struct xdp_md *ctx, int srh_present, __u16 l3_offset)
+    struct xdp_md *ctx, __u16 l3_offset)
 {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -185,6 +186,7 @@ static __always_inline int replace_local_redispatch(
         return 0;
     if (sid_entry_is_held(next))
         return -1; // a held SID address: drop
+    int srh_present = ip6h->nexthdr == IPPROTO_ROUTING;
     __u8 dispatch = srh_present ? DISPATCH_LOCALSID : DISPATCH_NOSRH;
     __u8 inner = srh_present ? 0 : ip6h->nexthdr;
     if (tailcall_ctx_write_sid(next, l3_offset, dispatch,
@@ -293,14 +295,11 @@ static __always_inline int replace_exhaust_container(
     // re-dispatch then follows the packet's post-PSP shape. End.X
     // forwards over the adjacency instead of by the DA, so only
     // End(REP) can land on itself.
-    int stripped = 0;
-    if (nsl == 0 && entry->flavor == SRV6_LOCAL_FLAVOR_PSP) {
-        if (endpoint_strip_srh_at(ctx, ip6h, srh, entry, l3_offset) != 0)
-            return XDP_DROP;
-        stripped = 1;
-    }
+    if (nsl == 0 && entry->flavor == SRV6_LOCAL_FLAVOR_PSP &&
+        endpoint_strip_srh_at(ctx, ip6h, srh, entry, l3_offset) != 0)
+        return XDP_DROP;
     if (!is_endx &&
-        replace_local_redispatch(ctx, !stripped, l3_offset) != 0)
+        replace_local_redispatch(ctx, l3_offset) != 0)
         return XDP_DROP;
     // End.X(REP) keeps the ingress context: its aux leading bytes
     // are a real nexthop, not a VRF ifindex. End(REP)/End.T(REP)
@@ -473,7 +472,7 @@ static __always_inline int process_end_replace_core(
     int r = replace_maybe_psp(ctx, ip6h, srh, entry, csid_bytes, l3_offset);
     if (r < 0)
         return XDP_DROP;
-    if (!is_endx && replace_local_redispatch(ctx, r == 0, l3_offset) != 0)
+    if (!is_endx && replace_local_redispatch(ctx, l3_offset) != 0)
         return XDP_DROP;
     // Same VRF resolution as the R06-R10 branch above.
     return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,
