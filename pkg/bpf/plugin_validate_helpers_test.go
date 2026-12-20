@@ -188,3 +188,66 @@ func TestValidatePluginCollection_KfuncArgumentsByPrototype(t *testing.T) {
 		}
 	}
 }
+
+// loadBytesAtBranch calls bpf_xdp_load_bytes in a block that only a conditional
+// jump leads to, with output in R3 at that jump and other in R3 at the end of
+// the block laid out before it.
+func loadBytesAtBranch(output, other asm.Instruction) *ebpf.ProgramSpec {
+	return roSpec("branch", asm.Instructions{
+		asm.Mov.Reg(asm.R9, asm.R1),
+		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -4),
+		asm.FnMapLookupElem.Call(),
+		asm.JEq.Imm(asm.R0, 0, "done"),
+		asm.Mov.Reg(asm.R6, asm.R0),
+		output,
+		asm.LoadMem(asm.R7, asm.R9, 0, asm.Word),
+		asm.JEq.Imm(asm.R7, 0, "load"),
+		other,
+		asm.LoadMem(asm.R7, asm.R3, 0, asm.Byte),
+		asm.Ja.Label("done"),
+		asm.Mov.Reg(asm.R1, asm.R9).WithSymbol("load"),
+		asm.Mov.Imm(asm.R2, 0),
+		asm.Mov.Imm(asm.R4, 4),
+		asm.FnXdpLoadBytes.Call(),
+		asm.Mov.Imm(asm.R0, 0).WithSymbol("done"),
+	})
+}
+
+// What a block assigned before an unconditional jump does not reach the block
+// laid out after it.
+func TestValidatePluginROWrites_JumpEndsThePath(t *testing.T) {
+	stack, context := asm.Mov.Reg(asm.R3, asm.RFP), asm.Mov.Reg(asm.R3, asm.R6)
+	if err := ValidatePluginProgram(loadBytesAtBranch(stack, context), roSet()); err != nil {
+		t.Errorf("a stack buffer was taken for the context of another path: %v", err)
+	}
+	if err := ValidatePluginProgram(loadBytesAtBranch(context, stack), roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("the context at the jump was taken for a stack buffer of another path: %v", err)
+	}
+}
+
+// Of several jumps to a block, one that brings a read-only map is enough.
+func TestValidatePluginROWrites_JumpsToOneBlock(t *testing.T) {
+	prog := roSpec("two_jumps", asm.Instructions{
+		asm.Mov.Reg(asm.R9, asm.R1),
+		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -4),
+		asm.FnMapLookupElem.Call(),
+		asm.JEq.Imm(asm.R0, 0, "done"),
+		asm.Mov.Reg(asm.R3, asm.RFP),
+		asm.JEq.Imm(asm.R9, 1, "load"),
+		asm.Mov.Reg(asm.R3, asm.R0),
+		asm.JEq.Imm(asm.R9, 2, "load"),
+		asm.Ja.Label("done"),
+		asm.Mov.Imm(asm.R2, 0).WithSymbol("load"),
+		asm.FnXdpLoadBytes.Call(),
+		asm.Mov.Imm(asm.R0, 0).WithSymbol("done"),
+	})
+	if err := ValidatePluginProgram(prog, roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("want ErrPluginIntegrityMapWrite, got: %v", err)
+	}
+}

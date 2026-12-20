@@ -532,8 +532,8 @@ func stepRORegisters(in asm.Instruction, regs *[roRegisterCount]roRegisterIdenti
 	}
 }
 
-// jumpTargetOffsets returns branch targets in raw BPF instruction units.
-func jumpTargetOffsets(ins asm.Instructions) map[asm.RawInstructionOffset]struct{} {
+// symbolOffsets returns where each symbol is, in raw BPF instruction units.
+func symbolOffsets(ins asm.Instructions) map[string]asm.RawInstructionOffset {
 	symbols := make(map[string]asm.RawInstructionOffset)
 	iter := ins.Iterate()
 	for iter.Next() {
@@ -541,31 +541,90 @@ func jumpTargetOffsets(ins asm.Instructions) map[asm.RawInstructionOffset]struct
 			symbols[sym] = iter.Offset
 		}
 	}
+	return symbols
+}
 
+// jumpTargetOffset returns where the instruction in at offset jumps to, in raw
+// BPF instruction units. ok is false when it is not a jump.
+func jumpTargetOffset(
+	in *asm.Instruction,
+	offset asm.RawInstructionOffset,
+	symbols map[string]asm.RawInstructionOffset,
+) (target asm.RawInstructionOffset, ok bool) {
+	cls := in.OpCode.Class()
+	op := in.OpCode.JumpOp()
+	if !cls.IsJump() || op == asm.Call || op == asm.Exit {
+		return 0, false
+	}
+	if target, ok := symbols[in.Reference()]; ok && in.Reference() != "" {
+		return target, true
+	}
+	delta := int64(in.Offset)
+	if cls == asm.Jump32Class && op == asm.Ja {
+		delta = in.Constant
+	}
+	width := int64(in.Size() / asm.InstructionSize)
+	at := int64(offset) + width + delta
+	return asm.RawInstructionOffset(at), at >= 0
+}
+
+// jumpTargetOffsets returns branch targets in raw BPF instruction units.
+func jumpTargetOffsets(ins asm.Instructions) map[asm.RawInstructionOffset]struct{} {
+	symbols := symbolOffsets(ins)
 	targets := make(map[asm.RawInstructionOffset]struct{})
-	iter = ins.Iterate()
+	iter := ins.Iterate()
 	for iter.Next() {
-		in := iter.Ins
-		cls := in.OpCode.Class()
-		op := in.OpCode.JumpOp()
-		if !cls.IsJump() || op == asm.Call || op == asm.Exit {
-			continue
-		}
-		if target, ok := symbols[in.Reference()]; ok && in.Reference() != "" {
+		if target, ok := jumpTargetOffset(iter.Ins, iter.Offset, symbols); ok {
 			targets[target] = struct{}{}
-			continue
-		}
-		delta := int64(in.Offset)
-		if cls == asm.Jump32Class && op == asm.Ja {
-			delta = in.Constant
-		}
-		width := asm.RawInstructionOffset(in.Size() / asm.InstructionSize)
-		target := int64(iter.Offset) + int64(width) + delta
-		if target >= 0 {
-			targets[asm.RawInstructionOffset(target)] = struct{}{}
 		}
 	}
 	return targets
+}
+
+// roForwardJumps holds, by jump target, what the registers hold at the jumps
+// seen so far that go there.
+type roForwardJumps struct {
+	symbols map[string]asm.RawInstructionOffset
+	regs    map[asm.RawInstructionOffset]*[roRegisterCount]roRegisterIdentity
+	roMaps  map[string]struct{}
+	// ended says that the previous instruction does not continue to the next.
+	ended bool
+}
+
+// enter replaces regs at an instruction that only jumps lead to: the one before
+// it ends another path, whose registers say nothing about this one. When all
+// the jumps come from further down, as into the body of a loop whose condition
+// is at its end, the registers stay as they are.
+func (f *roForwardJumps) enter(offset asm.RawInstructionOffset, regs *[roRegisterCount]roRegisterIdentity) {
+	if held := f.regs[offset]; f.ended && held != nil {
+		*regs = *held
+	}
+}
+
+// leave records where the instruction in at offset jumps to. Of two jumps to
+// one place, a read-only map counts before another map, and that before none.
+func (f *roForwardJumps) leave(
+	in *asm.Instruction, offset asm.RawInstructionOffset, regs *[roRegisterCount]roRegisterIdentity,
+) {
+	op := in.OpCode.JumpOp()
+	f.ended = in.OpCode.Class().IsJump() && (op == asm.Ja || op == asm.Exit)
+	target, ok := jumpTargetOffset(in, offset, f.symbols)
+	if !ok || target <= offset {
+		return
+	}
+	held := f.regs[target]
+	if held == nil {
+		first := *regs
+		f.regs[target] = &first
+		return
+	}
+	for r := range held {
+		_, heldRO := f.roMaps[held[r].mapName]
+		_, ro := f.roMaps[regs[r].mapName]
+		if held[r].mapName == "" || ro && !heldRO {
+			held[r] = regs[r]
+		}
+	}
 }
 
 type subprogRegisterEntry struct {
@@ -822,7 +881,9 @@ func formatROViolations(specName string, violations []roViolation) error {
 // destination pointer was loaded from, following LoadMapPtr, register MOVs,
 // map-lookup returns, and constant/register pointer arithmetic (p += off
 // still points into the same map's value, so laundering a write through an
-// offset does not erase the map identity). At each subprogram boundary,
+// offset does not erase the map identity). Code that only jumps lead to starts
+// with what the registers hold at those jumps (roForwardJumps). At each
+// subprogram boundary,
 // R1..R5 start with direct call-site map names; an RO map wins disagreements.
 // Seed-derived identities stop at branch targets, and nested calls propagate
 // for at most the kernel's eight call frames.
@@ -855,11 +916,17 @@ func checkROWrites(spec *ebpf.ProgramSpec, types *btf.Spec, roMaps map[string]st
 	subprogs := knownSubprogNames(ins)
 	targets := jumpTargetOffsets(ins)
 	entries := subprogMapEntries(ins, subprogs, roMaps)
+	jumps := roForwardJumps{
+		symbols: symbolOffsets(ins),
+		regs:    make(map[asm.RawInstructionOffset]*[roRegisterCount]roRegisterIdentity),
+		roMaps:  roMaps,
+	}
 	mainBody := true
 	iter := ins.Iterate()
 	for iter.Next() {
 		i := iter.Index
 		in := *iter.Ins
+		jumps.enter(iter.Offset, &regs)
 		mainBody = roEnterSubprogram(i, in, subprogs, entries, &regs, mainBody)
 		if !mainBody {
 			roClearSeededAtTarget(iter.Offset, targets, &regs)
@@ -868,6 +935,7 @@ func checkROWrites(spec *ebpf.ProgramSpec, types *btf.Spec, roMaps map[string]st
 			violations = append(violations, v)
 		}
 		violations = append(violations, checkCallWrites(in, writtenArgs(in, types), i, &regs, mainBody, roMaps)...)
+		jumps.leave(iter.Ins, iter.Offset, &regs)
 		stepRORegisters(in, &regs)
 	}
 	if len(violations) == 0 {
