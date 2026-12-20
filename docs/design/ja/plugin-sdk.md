@@ -125,8 +125,20 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 | 全 section の宣言サイズの合計 (`.bss` を含む)、`.kconfig` の変数の合計 | 16 MiB |
 | `.BTF` | 512 KiB |
 | `.maps` | 1 MiB |
+| section の数 | 512 |
+| parser が参照のたびに複製するものの合計 (展開後の大きさ) | 128 MiB |
 
-map の定義が `.maps` に収まらない ELF、実際より多い line info を宣言する ELF、debug 情報以外の section を圧縮した ELF、64 bit でない ELF も拒否します。parser が参照のたびに複製するもの (section・symbol・型の名前、program が呼ぶ関数、変数の型) は、種類ごとに、参照の数と展開後の大きさの積を 256 MiB までとします。付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満です。
+複製されるのは、section・symbol・型の名前、program ごとのコード、グローバル変数ごとの型です。名前は最も長いもの、コードと型は ELF 全体の大きさで見積もります。このため、BTF の大きい ELF ほど置けるグローバル変数は減ります (`.BTF` が 18 KB なら 1 個あたり 60 KB 前後)。
+
+次の ELF も拒否します。
+
+- map の定義が `.maps` に収まらない、または実際より多い line info を宣言している。
+- グローバル変数の symbol が section の外を指している。
+- debug 情報以外の section を圧縮している。
+- `.BTF`、`.BTF.ext`、`.maps` のどれかが 2 つ以上ある。
+- 64 bit の ELF でない。
+
+付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満、複製の合計が 2 MiB 未満です。
 
 ### 利用可能な共有マップ
 
@@ -251,7 +263,7 @@ SDK は次の well-known typedef/struct を提供しており、encoder はこ�
 | プレーン整数 | `42` または `"42"` / `"0x2a"` (field の範囲を超える値は拒否。`__u64` の負の値だけは 2 の補数のまま入る) | native endian |
 | `__u8[N]` 配列 | `"aabbccdd..."` (hex 短縮) or `[0xaa, 0xbb, ...]` | そのままバイト列 |
 
-prefix 型には `{"prefix_len": 24, "addr": "10.0.0.0"}` の形も使えます。両方の field が必須で、`prefix_len` は IPv4 で 32、IPv6 で 128 までです。
+SDK の prefix 型には `{"prefix_len": 24, "addr": "10.0.0.0"}` の形も使えます。両方の field が必須で、`prefix_len` は IPv4 で 32、IPv6 で 128 までです。
 
 JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。
 

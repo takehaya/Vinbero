@@ -48,8 +48,8 @@ func EncodePluginAux(t *btf.Struct, payload map[string]any) ([]byte, error) {
 	if t == nil {
 		return nil, fmt.Errorf("plugin aux type is nil")
 	}
-	// Registration checks this too; the functions below rely on it to end and
-	// to keep each field's bytes out of the next.
+	// Registration checks this too; the functions below rely on it to end, and
+	// to write no more bytes than the field has.
 	if err := bpf.ValidatePluginAuxLayout(t); err != nil {
 		return nil, fmt.Errorf("plugin aux type %s: %w", t.Name, err)
 	}
@@ -467,7 +467,7 @@ func writePrefixFields(buf []byte, base uint32, s *btf.Struct, prefixLen uint8, 
 
 // encodePrefixStructObject handles the object form {"prefix_len": ..,
 // "addr": "1.2.3.4"} for users that opt out of the string shorthand. It
-// accepts what the string form can say: both fields, and a length within the
+// needs what the string form always has: both fields, and a length within the
 // address. Left at 0, prefix_len would match every address, and past the
 // address's length a plugin matches none.
 // It reuses the generic struct walker by re-dispatching each field.

@@ -31,16 +31,28 @@ const (
 	// maxPluginMapsSize bounds .maps. The parser allocates 32 bytes for each
 	// aligned slot of a .values array.
 	maxPluginMapsSize = 1 << 20
-	// maxPluginCopiedSize bounds what the parser copies once per reference:
-	// a name for each section, symbol or type that points to it, the called
-	// functions for each program, the types of a variable for each variable.
-	// Without it an ELF within the other limits costs the square of its size.
-	// The samples stay below 4 MiB of each.
-	maxPluginCopiedSize = 256 << 20
-	// The parser turns an 8 byte instruction into 24 bytes, and a type of 12
-	// bytes into 64 to 96.
+	// maxPluginSections bounds the number of sections.
+	maxPluginSections = 512
+	// maxPluginCopiedSize bounds, in bytes of memory, what the parser copies
+	// once per reference: a name for each section, symbol or type that points
+	// to it, the called functions for each program, the types of a variable
+	// for each variable. Without it an ELF within the other limits costs the
+	// square of its size. The samples need less than 2 MiB.
+	maxPluginCopiedSize = 128 << 20
+)
+
+// How the parser's copies relate to what the file holds.
+const (
+	// The ELF is opened, and its symbols are read, twice by the checks here
+	// and twice by the parser.
+	elfNameCopies = 4
+	// The types are decoded once by the checks and once by the parser.
+	btfDecodes = 2
+	// An 8 byte instruction takes 24 bytes.
 	parsedCodeFactor = 3
-	parsedTypeFactor = 8
+	// A decoded type, one of its members, and the slot for the tags of one
+	// function parameter.
+	parsedTypeSize, parsedMemberSize, parsedParamTagsSize = 96, 64, 24
 )
 
 // LoadPluginCollectionSpec parses a plugin ELF the caller does not trust. An
@@ -63,20 +75,29 @@ func checkPluginELF(raw []byte) error {
 	if len(raw) > MaxPluginELFSize {
 		return fmt.Errorf("ELF is %d bytes, the limit is %d", len(raw), MaxPluginELFSize)
 	}
-	if err := checkPluginSectionNames(raw); err != nil {
+	copies := copyBudget{left: maxPluginCopiedSize}
+	if err := checkPluginSectionNames(raw, &copies); err != nil {
 		return err
 	}
 	f, err := elf.NewFile(bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
-	for _, check := range []func(*elf.File) error{
-		checkPluginSections, checkPluginSymbols, checkPluginTypes, checkPluginLineInfo,
-	} {
-		if err := check(f); err != nil {
-			return err
-		}
+	if err := checkPluginSections(f); err != nil {
+		return err
 	}
+	if err := checkPluginSymbols(f, &copies); err != nil {
+		return err
+	}
+	typesSize, err := checkPluginTypes(f, &copies)
+	if err != nil {
+		return err
+	}
+	if err := checkPluginLineInfo(f); err != nil {
+		return err
+	}
+	// The BTF library only decodes the types that are looked up, so nothing
+	// above has cost more than the size of the file.
 	types, err := btf.LoadSpecFromReader(bytes.NewReader(raw))
 	if errors.Is(err, btf.ErrNotFound) {
 		return nil
@@ -84,7 +105,7 @@ func checkPluginELF(raw []byte) error {
 	if err != nil {
 		return fmt.Errorf("load BTF: %w", err)
 	}
-	if err := checkPluginVariables(f, types); err != nil {
+	if err := checkPluginVariables(f, types, typesSize, &copies); err != nil {
 		return err
 	}
 	if err := checkPluginMapDefs(f, types); err != nil {
@@ -93,11 +114,16 @@ func checkPluginELF(raw []byte) error {
 	return checkPluginKconfig(types)
 }
 
-// checkCopied refuses count copies of size bytes of what.
-func checkCopied(what string, count, size int) error {
-	if size != 0 && count > maxPluginCopiedSize/size {
-		return fmt.Errorf("%s: %d references to %d bytes, the limit is %d bytes in all", what, count, size, maxPluginCopiedSize)
+// copyBudget is what is left of maxPluginCopiedSize.
+type copyBudget struct{ left int }
+
+// take accounts for count copies of size bytes of what.
+func (b *copyBudget) take(what string, count, size int) error {
+	if size != 0 && count > b.left/size {
+		return fmt.Errorf("%s: %d copies of %d bytes exceed the %d bytes the parser may copy in all",
+			what, count, size, maxPluginCopiedSize)
 	}
+	b.left -= count * size
 	return nil
 }
 
@@ -114,7 +140,7 @@ func longestString(table []byte) int {
 // checkPluginSectionNames bounds the section names. debug/elf copies one per
 // section when it opens the file, so the headers are read by hand here. What
 // is out of range is left for debug/elf to report.
-func checkPluginSectionNames(raw []byte) error {
+func checkPluginSectionNames(raw []byte, copies *copyBudget) error {
 	if !bytes.HasPrefix(raw, []byte(elf.ELFMAG)) || len(raw) < elf.EI_NIDENT {
 		return nil
 	}
@@ -129,8 +155,9 @@ func checkPluginSectionNames(raw []byte) error {
 	if _, err := binary.Decode(raw, order, &hdr); err != nil {
 		return nil
 	}
-	if hdr.Shoff != 0 && hdr.Shnum == 0 {
-		return fmt.Errorf("the section count is missing or above 65279")
+	// 0 means that the count is kept elsewhere because it is above 65279.
+	if hdr.Shoff != 0 && hdr.Shnum == 0 || hdr.Shnum > maxPluginSections {
+		return fmt.Errorf("more than %d sections", maxPluginSections)
 	}
 	at := hdr.Shoff + uint64(hdr.Shstrndx)*uint64(hdr.Shentsize)
 	var names elf.Section64
@@ -142,13 +169,13 @@ func checkPluginSectionNames(raw []byte) error {
 	}
 	table := raw[min(names.Off, uint64(len(raw))):]
 	table = table[:min(names.Size, uint64(len(table)))]
-	return checkCopied("section names", int(hdr.Shnum), longestString(table))
+	return copies.take("section names", elfNameCopies*int(hdr.Shnum), longestString(table))
 }
 
 // checkPluginSymbols bounds the symbol names and the code the parser copies
 // for each program, and checks that variables lie inside their section: the
 // daemon writes its constants to where the symbol says.
-func checkPluginSymbols(f *elf.File) error {
+func checkPluginSymbols(f *elf.File, copies *copyBudget) error {
 	symtab := f.SectionByType(elf.SHT_SYMTAB)
 	if symtab == nil {
 		return nil // the parser refuses the ELF
@@ -160,7 +187,7 @@ func checkPluginSymbols(f *elf.File) error {
 	if err != nil {
 		return fmt.Errorf("read the symbol names: %w", err)
 	}
-	if err := checkCopied("symbol names", int(symtab.Size/elf.Sym64Size), longestString(names)); err != nil {
+	if err := copies.take("symbol names", elfNameCopies*int(symtab.Size/elf.Sym64Size), longestString(names)); err != nil {
 		return err
 	}
 	symbols, err := f.Symbols()
@@ -186,7 +213,7 @@ func checkPluginSymbols(f *elf.File) error {
 			code += int(sec.Size)
 		}
 	}
-	return checkCopied("programs", programs, code*parsedCodeFactor)
+	return copies.take("programs", programs, code*parsedCodeFactor)
 }
 
 // isProgramSymbol reports whether the parser may make a program of sym.
@@ -211,50 +238,155 @@ func isPluginDataSection(name string) bool {
 }
 
 // checkPluginVariables bounds the types the parser copies for each variable
-// BTF lists in a data section. It walks the list again for each section of
-// that name.
-func checkPluginVariables(f *elf.File, types *btf.Spec) error {
-	variables, size := 0, 0
+// BTF lists in a data section. The list is walked again for each section of
+// that name. typesSize, the size of all types, stands for those a variable
+// refers to.
+func checkPluginVariables(f *elf.File, types *btf.Spec, typesSize int, copies *copyBudget) error {
+	perSection := map[string]int{}
+	variables := 0
 	for _, sec := range f.Sections {
-		if sec.Name == ".BTF" {
-			size += int(sec.Size)
-		}
-		var vars *btf.Datasec
-		if isPluginDataSection(sec.Name) && types.TypeByName(sec.Name, &vars) == nil {
-			variables += len(vars.Vars)
-		}
-	}
-	return checkCopied("variables", variables, size*parsedTypeFactor)
-}
-
-// checkPluginTypes bounds the strings of .BTF, which the types and the CO-RE
-// relocations in .BTF.ext refer to. A type, member or enum value takes 8 bytes
-// or more. A relocation takes 16, and its access string grows up to four times
-// when it is parsed.
-func checkPluginTypes(f *elf.File) error {
-	for _, sec := range f.Sections {
-		if sec.Name != ".BTF" {
+		if !isPluginDataSection(sec.Name) {
 			continue
 		}
-		types, err := sec.Data()
-		if err != nil {
-			return fmt.Errorf("read .BTF: %w", err)
-		}
-		longest := longestString(types)
-		if err := checkCopied("type names", len(types)/8, longest); err != nil {
-			return err
-		}
-		if ext := f.Section(".BTF.ext"); ext != nil {
-			if err := checkCopied("CO-RE access strings", int(ext.Size/4), longest); err != nil {
-				return err
+		count, seen := perSection[sec.Name]
+		if !seen {
+			var vars *btf.Datasec
+			err := types.TypeByName(sec.Name, &vars)
+			if err != nil && !errors.Is(err, btf.ErrNotFound) {
+				return fmt.Errorf("find %s in BTF: %w", sec.Name, err)
 			}
+			if err == nil {
+				count = len(vars.Vars)
+			}
+			perSection[sec.Name] = count
 		}
+		variables += count
 	}
-	return nil
+	return copies.take("variables", variables, typesSize)
 }
 
-// checkPluginSections bounds the sizes the section headers declare.
+// checkPluginTypes bounds the types in .BTF and the strings they and the CO-RE
+// relocations in .BTF.ext refer to, and returns the size of the decoded types.
+// A type, member or enum value takes 8 bytes or more. A relocation takes 16,
+// and its access string grows up to four times when it is parsed.
+func checkPluginTypes(f *elf.File, copies *copyBudget) (int, error) {
+	sec := f.Section(".BTF")
+	if sec == nil {
+		return 0, nil
+	}
+	raw, err := sec.Data()
+	if err != nil {
+		return 0, fmt.Errorf("read .BTF: %w", err)
+	}
+	size, err := decodedTypesSize(raw, f.ByteOrder)
+	if err != nil {
+		return 0, fmt.Errorf("malformed .BTF: %w", err)
+	}
+	if err := copies.take("types", btfDecodes, size); err != nil {
+		return 0, err
+	}
+	longest := longestString(raw)
+	if err := copies.take("type names", btfDecodes*(len(raw)/8), longest); err != nil {
+		return 0, err
+	}
+	if ext := f.Section(".BTF.ext"); ext != nil {
+		return size, copies.take("CO-RE access strings", int(ext.Size/4), longest)
+	}
+	return size, nil
+}
+
+// decodedTypesSize returns roughly the memory the types of a .BTF section take
+// once they are decoded. It reads the wire format by hand, because the BTF
+// library only tells by decoding them: a function with tags gets a slot for
+// each parameter of its prototype, which many functions can share.
+func decodedTypesSize(raw []byte, order binary.ByteOrder) (int, error) {
+	var hdr struct {
+		Magic          uint16
+		Version, Flags uint8
+		HdrLen         uint32
+		TypeOff        uint32
+		TypeLen        uint32
+	}
+	if _, err := binary.Decode(raw, order, &hdr); err != nil {
+		return 0, err
+	}
+	start := uint64(hdr.HdrLen) + uint64(hdr.TypeOff)
+	end := start + uint64(hdr.TypeLen)
+	if hdr.Magic != 0xeb9f || end > uint64(len(raw)) {
+		return 0, fmt.Errorf("bad header")
+	}
+	types := raw[start:end]
+	size := 0
+	params := []int{0}      // by type ID, 0 for what is not a prototype
+	var prototypes []uint32 // of each function
+	for len(types) > 0 {
+		if len(types) < 12 {
+			return 0, io.ErrUnexpectedEOF
+		}
+		info, ref := order.Uint32(types[4:]), order.Uint32(types[8:])
+		kind, count := info>>24&0x1f, int(info&0xffff)
+		fixed, perMember := btfKindData(kind)
+		if perMember == 0 {
+			count = 0
+		}
+		length := 12 + fixed + count*perMember
+		if length > len(types) {
+			return 0, io.ErrUnexpectedEOF
+		}
+		types = types[length:]
+		size += parsedTypeSize + count*parsedMemberSize
+		params = append(params, 0)
+		switch kind {
+		case btfKindFunc:
+			prototypes = append(prototypes, ref)
+		case btfKindFuncProto:
+			params[len(params)-1] = count
+		}
+	}
+	for _, id := range prototypes {
+		if uint64(id) < uint64(len(params)) {
+			size += params[id] * parsedParamTagsSize
+		}
+	}
+	return size, nil
+}
+
+// BTF kinds, from include/uapi/linux/btf.h.
+const (
+	btfKindInt       = 1
+	btfKindArray     = 3
+	btfKindStruct    = 4
+	btfKindUnion     = 5
+	btfKindEnum      = 6
+	btfKindFunc      = 12
+	btfKindFuncProto = 13
+	btfKindVar       = 14
+	btfKindDatasec   = 15
+	btfKindDeclTag   = 17
+	btfKindEnum64    = 19
+)
+
+// btfKindData returns how many bytes follow the 12 bytes common to every type:
+// a fixed part, and one per member. The kinds not listed have neither.
+func btfKindData(kind uint32) (fixed, perMember int) {
+	switch kind {
+	case btfKindInt, btfKindVar, btfKindDeclTag:
+		return 4, 0
+	case btfKindArray:
+		return 12, 0
+	case btfKindStruct, btfKindUnion, btfKindDatasec, btfKindEnum64:
+		return 0, 12
+	case btfKindEnum, btfKindFuncProto:
+		return 0, 8
+	}
+	return 0, 0
+}
+
+// checkPluginSections bounds the sizes the section headers declare, and
+// refuses sections the parser would read in another way than the checks.
 func checkPluginSections(f *elf.File) error {
+	limits := map[string]uint64{".BTF": maxPluginBTFSize, ".maps": maxPluginMapsSize, ".BTF.ext": maxPluginDeclaredSize}
+	seen := map[string]bool{}
 	var total uint64
 	for _, sec := range f.Sections {
 		// The total never exceeds the limit, so the subtraction cannot wrap.
@@ -263,22 +395,34 @@ func checkPluginSections(f *elf.File) error {
 				sec.Name, sec.Size, maxPluginDeclaredSize)
 		}
 		total += sec.Size
-		if sec.Name == ".BTF" && sec.Size > maxPluginBTFSize {
-			return fmt.Errorf("section .BTF is %d bytes, the limit is %d", sec.Size, maxPluginBTFSize)
+		if limit, ok := limits[sec.Name]; ok {
+			if sec.Size > limit {
+				return fmt.Errorf("section %s is %d bytes, the limit is %d", sec.Name, sec.Size, limit)
+			}
+			// The checks read the first, the parser may read the last.
+			if seen[sec.Name] {
+				return fmt.Errorf("more than one section %s", sec.Name)
+			}
+			seen[sec.Name] = true
 		}
-		if sec.Name == ".maps" && sec.Size > maxPluginMapsSize {
-			return fmt.Errorf("section .maps is %d bytes, the limit is %d", sec.Size, maxPluginMapsSize)
-		}
-		// The size counted above is not the one that matters for these: code
-		// is decompressed to the end of the stream whatever size is declared,
-		// and the size of a .zdebug section is only read when it is opened.
-		// The parser never opens compressed debug information.
-		compressed := sec.Flags&elf.SHF_COMPRESSED != 0 || strings.HasPrefix(sec.Name, ".zdebug")
-		if compressed && (sec.Type != elf.SHT_PROGBITS || sec.Flags&elf.SHF_EXECINSTR != 0) {
+		if isCompressed(sec) && !isDebugInfo(sec) {
 			return fmt.Errorf("section %q is compressed, which is not supported", sec.Name)
 		}
 	}
 	return nil
+}
+
+// isCompressed covers SHF_COMPRESSED and the older .zdebug names. The parser
+// may read such a section to the end of the stream whatever size it declares.
+func isCompressed(sec *elf.Section) bool {
+	return sec.Flags&elf.SHF_COMPRESSED != 0 || strings.HasPrefix(sec.Name, ".zdebug")
+}
+
+// isDebugInfo reports whether sec is debug information, which the parser never
+// opens.
+func isDebugInfo(sec *elf.Section) bool {
+	named := strings.HasPrefix(sec.Name, ".debug") || strings.HasPrefix(sec.Name, ".zdebug")
+	return named && sec.Type == elf.SHT_PROGBITS && sec.Flags&elf.SHF_EXECINSTR == 0
 }
 
 // checkPluginLineInfo checks the record counts in the line_info part of

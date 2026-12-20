@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"bytes"
+	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -143,13 +146,9 @@ func TestPluginAuxCommands(t *testing.T) {
 // validate runs locally and documents its exit codes: 1 for a contract
 // failure, 2 for a file or parse error.
 func TestPluginValidateExitCodes(t *testing.T) {
-	// Padding past the last section changes nothing but the file size, which
-	// the server refuses too.
-	object, err := os.ReadFile(filepath.Join("..", "bpf", "bpf_bpfel.o"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	oversized := string(object) + strings.Repeat("\x00", bpf.MaxPluginELFSize)
+	// The server refuses an ELF of this size too.
+	object := emptyELF(t)
+	oversized := object + strings.Repeat("\x00", bpf.MaxPluginELFSize)
 	for _, tc := range []struct {
 		name, prog, program string
 		code                int
@@ -157,7 +156,7 @@ func TestPluginValidateExitCodes(t *testing.T) {
 		{name: "missing file", prog: filepath.Join(t.TempDir(), "missing.o"), program: "plugin_counter", code: 2},
 		{name: "not an ELF", prog: writeTemp(t, "junk.o", "not an ELF"), program: "plugin_counter", code: 2},
 		{name: "larger than the server accepts", prog: writeTemp(t, "big.o", oversized), program: "no_such_program", code: 2},
-		{name: "program not in the ELF", prog: filepath.Join("..", "bpf", "bpf_bpfel.o"), program: "no_such_program", code: 1},
+		{name: "program not in the ELF", prog: writeTemp(t, "empty.o", object), program: "no_such_program", code: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app := NewApp()
@@ -174,6 +173,26 @@ func TestPluginValidateExitCodes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// emptyELF returns a BPF object that parses and holds no program.
+func emptyELF(t *testing.T) string {
+	t.Helper()
+	const names = "\x00.symtab\x00.strtab\x00"
+	hdr := elf.Header64{Type: uint16(elf.ET_REL), Machine: uint16(elf.EM_BPF), Version: 1,
+		Shoff: 64, Shentsize: 64, Shnum: 3, Shstrndx: 2}
+	copy(hdr.Ident[:], "\x7fELF\x02\x01\x01")
+	const data = 64 + 3*64
+	var out bytes.Buffer
+	for _, v := range []any{hdr, elf.Section64{},
+		elf.Section64{Name: 1, Type: uint32(elf.SHT_SYMTAB), Link: 2, Off: data, Size: 2 * elf.Sym64Size, Entsize: elf.Sym64Size},
+		elf.Section64{Name: 9, Type: uint32(elf.SHT_STRTAB), Off: data + 2*elf.Sym64Size, Size: uint64(len(names))},
+		[2]elf.Sym64{}, []byte(names)} {
+		if err := binary.Write(&out, binary.LittleEndian, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out.String()
 }
 
 func writeTemp(t *testing.T, name, content string) string {

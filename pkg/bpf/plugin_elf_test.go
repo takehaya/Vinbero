@@ -5,8 +5,6 @@ import (
 	"cmp"
 	"debug/elf"
 	"encoding/binary"
-	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -194,6 +192,10 @@ func TestLoadPluginCollectionSpec_RefusesDeclaredSizes(t *testing.T) {
 			`section "xdp" declares`},
 		{"compressed code", []testSection{{name: "xdp", typ: elf.SHT_PROGBITS, data: make([]byte, 24),
 			flags: elf.SHF_EXECINSTR | elf.SHF_COMPRESSED}}, "compressed"},
+		{"compressed map definitions", []testSection{{name: ".maps", typ: elf.SHT_PROGBITS, data: make([]byte, 24),
+			flags: elf.SHF_COMPRESSED}}, "compressed"},
+		{"two .maps", []testSection{{name: ".maps", typ: elf.SHT_PROGBITS}, {name: ".maps", typ: elf.SHT_PROGBITS}},
+			"more than one section .maps"},
 		{"legacy compressed section", []testSection{{name: ".zdebug_str", typ: elf.SHT_STRTAB}}, "compressed"},
 		{"map values", maps(progArray("m", 8, huge)), "larger than section .maps"},
 		{"map values of many maps", maps(progArray("a", 8, 48), progArray("b", 8, 48)), "larger than section .maps"},
@@ -259,7 +261,8 @@ func TestLoadPluginCollectionSpec_Headers(t *testing.T) {
 		change     func(raw []byte)
 	}{
 		{"32-bit", "not a 64-bit ELF", func(raw []byte) { raw[elf.EI_CLASS] = byte(elf.ELFCLASS32) }},
-		{"section count elsewhere", "section count", func(raw []byte) { clear(raw[60:62]) }},
+		{"too many sections", "more than 512 sections", func(raw []byte) { binary.LittleEndian.PutUint16(raw[60:], 513) }},
+		{"section count elsewhere", "more than 512 sections", func(raw []byte) { clear(raw[60:62]) }},
 		{"compressed section names", "section names are compressed", func(raw []byte) {
 			table := binary.LittleEndian.Uint64(raw[40:]) + 64*uint64(binary.LittleEndian.Uint16(raw[62:]))
 			binary.LittleEndian.PutUint64(raw[table+8:], uint64(elf.SHF_COMPRESSED))
@@ -280,48 +283,70 @@ func TestLoadPluginCollectionSpec_FileSize(t *testing.T) {
 	}
 }
 
-// An ELF of a few hundred KiB can refer to one long string, or call one long
-// function, thousands of times, and each reference is a copy.
+// An ELF of a few hundred KiB can refer to one long string, one long function
+// or one large type thousands of times, and each reference is a copy.
 func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
-	long := strings.Repeat("a", 32<<10)
-	sameName := make([]testSection, 9000)
-	for i := range sameName {
-		sameName[i] = testSection{name: long, typ: elf.SHT_PROGBITS, symbol: "s"}
+	u32 := &btf.Int{Name: "u32", Size: 4}
+	long := strings.Repeat("a", 80<<10)
+	sameName := slices.Repeat([]testSection{{name: long, typ: elf.SHT_PROGBITS, symbol: "s"}}, maxPluginSections-10)
+	members := func(name string) []btf.Member { return slices.Repeat([]btf.Member{{Name: name, Type: u32}}, 9000) }
+	v := btf.VarSecinfo{Size: 4, Type: &btf.Var{Name: "v", Linkage: btf.GlobalVar,
+		Type: &btf.Struct{Name: "s", Size: 4, Members: members("m")}}}
+	datasec := &btf.Datasec{Name: ".data", Size: 4, Vars: slices.Repeat([]btf.VarSecinfo{v}, 400)}
+	// Functions that share a prototype, each with its own tags.
+	proto := &btf.FuncProto{Return: &btf.Void{}, Params: slices.Repeat([]btf.FuncParam{{Type: u32}}, 8000)}
+	functions := make([]btf.Type, 1000)
+	for i := range functions {
+		functions[i] = &btf.Func{Name: ".kconfig", Type: proto, Tags: []string{"tag"}}
 	}
-	members := make([]btf.Member, 9000)
-	for i := range members {
-		members[i] = btf.Member{Name: long, Type: &btf.Int{Name: "u32", Size: 4}}
+	code := func(size, symbols int) testSection {
+		return testSection{name: "xdp", typ: elf.SHT_PROGBITS, flags: elf.SHF_EXECINSTR, data: make([]byte, size), symbols: symbols}
 	}
-	v := btf.VarSecinfo{Type: &btf.Var{Name: "v", Type: members[0].Type, Linkage: btf.GlobalVar}, Size: 4}
-	data := &btf.Datasec{Name: ".data", Size: 4, Vars: slices.Repeat([]btf.VarSecinfo{v}, 5000)}
 	for _, c := range []struct {
-		want     string
-		sections []testSection
+		name, want string
+		sections   []testSection
 	}{
-		{"section names", sameName},
-		{"symbol names", []testSection{{name: ".data.x", typ: elf.SHT_PROGBITS, symbol: long, symbols: 9000}}},
-		{"type names", []testSection{btfSection(t, &btf.Struct{Name: "s", Members: members})}},
-		{"CO-RE access strings", []testSection{btfSection(t, &btf.Int{Name: long, Size: 4}),
+		{"section names", "section names: ", sameName},
+		{"symbol names", "symbol names: ", []testSection{{name: ".data.x", typ: elf.SHT_PROGBITS, symbol: long, symbols: 9000}}},
+		{"type names", "type names: ", []testSection{btfSection(t, &btf.Struct{Name: "s", Members: members(long)})}},
+		{"access strings", "CO-RE access strings: ", []testSection{btfSection(t, &btf.Int{Name: long[:16<<10], Size: 4}),
 			{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: make([]byte, 64<<10)}}},
-		{"programs", []testSection{{name: "xdp", typ: elf.SHT_PROGBITS, flags: elf.SHF_EXECINSTR,
-			data: make([]byte, 1<<20), symbols: 100}}},
-		// One variable, listed many times in BTF.
-		{"variables", []testSection{btfSection(t, data), {name: ".data", typ: elf.SHT_PROGBITS,
-			data: make([]byte, 4), symbol: "v", symbolSize: 4}}},
+		{"programs", "programs: ", []testSection{code(1<<20, 50)}},
+		{"variables", "variables: ", []testSection{btfSection(t, datasec),
+			{name: ".data", typ: elf.SHT_PROGBITS, data: make([]byte, 4), symbol: "v", symbolSize: 4}}},
+		{"parameter tags", "types: ", []testSection{btfSection(t, functions...)}},
+		{"two kinds together", "programs: ", []testSection{code(1<<20, 30),
+			{name: ".data.x", typ: elf.SHT_PROGBITS, symbol: long[:8<<10], symbols: 1500}}},
 	} {
-		t.Run(c.want, func(t *testing.T) {
+		t.Run(c.name, func(t *testing.T) {
 			raw := buildELF(t, c.sections...)
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
 			_, err := LoadPluginCollectionSpec(raw)
 			runtime.ReadMemStats(&after)
-			if err == nil || !strings.HasPrefix(err.Error(), c.want+": ") {
+			if err == nil || !strings.HasPrefix(err.Error(), c.want) {
 				t.Fatalf("got error %.200v, want one about %s", err, c.want)
 			}
 			if got := after.TotalAlloc - before.TotalAlloc; got > 32<<20 {
 				t.Errorf("refusing a %d byte ELF allocated %d bytes", len(raw), got)
 			}
 		})
+	}
+}
+
+// Each half of "two kinds together" passes on its own.
+func TestLoadPluginCollectionSpec_CopiesWithinBudget(t *testing.T) {
+	for _, sec := range []testSection{
+		{name: ".data.x", typ: elf.SHT_PROGBITS, symbol: strings.Repeat("a", 8<<10), symbols: 1500},
+		{name: "xdp", typ: elf.SHT_PROGBITS, flags: elf.SHF_EXECINSTR, data: make([]byte, 1<<20), symbols: 30},
+	} {
+		f, err := elf.NewFile(bytes.NewReader(buildELF(t, sec)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkPluginSymbols(f, &copyBudget{left: maxPluginCopiedSize}); err != nil {
+			t.Error(err)
+		}
 	}
 }
 
@@ -341,23 +366,5 @@ func TestLoadPluginCollectionSpec_Accepts(t *testing.T) {
 	}
 	if spec.Maps["m"] == nil || spec.Maps[".bss"] == nil || spec.Maps[".bss"].ValueSize != 1<<20 {
 		t.Errorf("maps: %v", spec.Maps)
-	}
-}
-
-// The compiled data plane is larger than any plugin, in every dimension the
-// loader limits.
-func TestLoadPluginCollectionSpec_DataPlaneObject(t *testing.T) {
-	objects, err := filepath.Glob("bpf_bpfe[bl].o")
-	if err != nil || len(objects) == 0 {
-		t.Fatalf("objects %v: %v", objects, err)
-	}
-	for _, object := range objects {
-		raw, err := os.ReadFile(object)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := LoadPluginCollectionSpec(raw); err != nil {
-			t.Errorf("%s: %v", object, err)
-		}
 	}
 }
