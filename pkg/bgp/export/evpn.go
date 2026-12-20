@@ -55,6 +55,7 @@ type bdState struct {
 	sidStr        string     // sid.String(), rendered once (constant per BD)
 	dt2mSID       netip.Addr // End.DT2M (RT3 BUM flood)
 	dt2mSIDStr    string
+	locPrefix     netip.Prefix // of the default locator the SIDs were cut from
 	remoteSrc     string
 	rt3Advertised bool
 	// local are the MACs the bridge holds, advertised or not, so a MAC whose
@@ -201,15 +202,15 @@ func (e *EVPNExporter) disableESLocked(esi [bpf.ESILen]byte) {
 // current state st, so EnableBD can skip a needless disable + SID re-mint + RT3
 // re-advertise. It compares only the fields that shape what this exporter
 // originates: the RD and export RTs scoped to FamilyEVPN (RT2/RT3 keys +
-// attributes), the default locator and its base (SID minting + RemoteSrc) and the bridge
+// attributes), the default locator and its prefix (SID minting + RemoteSrc) and the bridge
 // ifindex (the End.DT2 L2 aux). Per-family scoping keeps a vpnv4-only RT
 // mutation from flapping RT3 + replayFDB. Receive-only fields (import RTs,
 // redistribute) do not affect origination, so changing them alone is a no-op
 // here. The RT2 MaxPrefixes cap is not compared: refreshBDLocked applies a
 // new one to the enabled bridge domain without touching its SIDs or RT3.
-func bdAdvertiseUnchanged(st *bdState, b vrfbgp.Binding, bridgeIfindex uint32, remoteSrc string) bool {
+func bdAdvertiseUnchanged(st *bdState, b vrfbgp.Binding, bridgeIfindex uint32, locPrefix netip.Prefix) bool {
 	return st.bridgeIfindex == bridgeIfindex &&
-		st.remoteSrc == remoteSrc && // a locator registered again under its name may have moved
+		st.locPrefix == locPrefix && // a locator registered again under its name may have moved
 		st.binding.RD == b.RD &&
 		st.binding.VRFID == b.VRFID && // the SIDs name the VRF object
 		st.binding.DefaultLocator == b.DefaultLocator &&
@@ -245,26 +246,26 @@ func (e *EVPNExporter) CheckBD(b vrfbgp.Binding, bdID uint16) error {
 	return err
 }
 
-// checkBD is CheckBD for a normalized binding. It returns the base of
-// the binding's default locator.
-func (e *EVPNExporter) checkBD(b vrfbgp.Binding, bdID uint16) (remoteSrc string, err error) {
+// checkBD is CheckBD for a normalized binding. It returns the prefix
+// of the binding's default locator.
+func (e *EVPNExporter) checkBD(b vrfbgp.Binding, bdID uint16) (netip.Prefix, error) {
 	if _, err := bgp.ValidateIPv6NextHop(e.nextHop); err != nil {
-		return "", fmt.Errorf("vrf %q: bgp.global.next_hop %w", b.VRFName, err)
+		return netip.Prefix{}, fmt.Errorf("vrf %q: bgp.global.next_hop %w", b.VRFName, err)
 	}
 	if bdID == 0 {
-		return "", fmt.Errorf("vrf %q: bd_id is required for EVPN auto advertise", b.VRFName)
+		return netip.Prefix{}, fmt.Errorf("vrf %q: bd_id is required for EVPN auto advertise", b.VRFName)
 	}
 	if b.RD == "" {
-		return "", fmt.Errorf("vrf %q: rd is required for EVPN auto advertise", b.VRFName)
+		return netip.Prefix{}, fmt.Errorf("vrf %q: rd is required for EVPN auto advertise", b.VRFName)
 	}
 	if b.DefaultLocator == "" {
-		return "", fmt.Errorf("vrf %q: default_locator is required for EVPN auto advertise", b.VRFName)
+		return netip.Prefix{}, fmt.Errorf("vrf %q: default_locator is required for EVPN auto advertise", b.VRFName)
 	}
 	loc, ok := e.locators.Get(b.DefaultLocator)
 	if !ok {
-		return "", fmt.Errorf("vrf %q: unknown locator %q", b.VRFName, b.DefaultLocator)
+		return netip.Prefix{}, fmt.Errorf("vrf %q: unknown locator %q", b.VRFName, b.DefaultLocator)
 	}
-	return loc.Prefix.Masked().Addr().String(), nil
+	return loc.Prefix.Masked(), nil
 }
 
 // ApplyBD makes a bridge domain eligible for EVPN auto-advertise: it mints the
@@ -287,7 +288,7 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	// the synthesized EVPN RT list when a unit-test or legacy caller hands
 	// a binding whose Families map has not been populated.
 	b = b.Normalize()
-	remoteSrc, err := e.checkBD(b, bdID)
+	locPrefix, err := e.checkBD(b, bdID)
 	if err != nil {
 		return false, err
 	}
@@ -300,7 +301,7 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	// VrfBgpBind re-binds the same VRF on every call, so without this an unchanged
 	// re-bind would withdraw and re-originate RT3 + every RT2 and rewrite
 	// sid_function_map each time.
-	if st, ok := e.bds[bdID]; ok && bdAdvertiseUnchanged(st, b, bridgeIfindex, remoteSrc) {
+	if st, ok := e.bds[bdID]; ok && bdAdvertiseUnchanged(st, b, bridgeIfindex, locPrefix) {
 		e.refreshBDLocked(bdID, st, b)
 		return false, nil
 	}
@@ -331,7 +332,8 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 		sidStr:        dt2uSID.String(),
 		dt2mSID:       dt2mSID,
 		dt2mSIDStr:    dt2mSID.String(),
-		remoteSrc:     remoteSrc,
+		locPrefix:     locPrefix,
+		remoteSrc:     locPrefix.Addr().String(),
 		local:         make(map[bgp.EVPNMACKey]struct{}),
 		advertised:    make(map[bgp.EVPNMACKey]struct{}),
 		waiting:       make(map[bgp.EVPNMACKey]struct{}),
@@ -486,9 +488,6 @@ func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
 	for len(st.waiting) > 0 && (limit == 0 || uint32(len(st.advertised)) < limit) {
 		next := minKey(st.waiting, compareMACKeys)
 		delete(st.waiting, next)
-		if e.forgetGoneMACLocked(bdID, st, next) {
-			continue
-		}
 		if err := e.advertiseMACLocked(bdID, st, next); err != nil {
 			return
 		}
@@ -504,12 +503,11 @@ type localMACChecker interface {
 	LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool
 }
 
-// forgetGoneMACLocked forgets a MAC that is remembered but not advertised,
-// and no longer a local entry of fdb_map: it moved to another PE, or was
-// deleted or aged. The watcher does not report each of these, or reports it
-// after another MAC's removal, and an RT2 for it would draw traffic this PE
-// cannot deliver. A MAC that comes back is announced again. The caller holds
-// e.mu.
+// forgetGoneMACLocked forgets a remembered MAC that is no longer a local
+// entry of fdb_map: it moved to another PE, or was deleted or aged. The
+// watcher does not report each of these, or reports it after another MAC's
+// event, and an RT2 for it draws traffic this PE cannot deliver. A MAC that
+// comes back is announced again. The caller holds e.mu.
 func (e *EVPNExporter) forgetGoneMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey) bool {
 	c, ok := e.sidOps.(localMACChecker)
 	if !ok {
@@ -537,37 +535,36 @@ func (e *EVPNExporter) warnMACLimitLocked(bdID uint16, st *bdState) {
 }
 
 // reconcileMACsLocked makes the RT2s of st match the MACs the bridge holds:
-// it withdraws the RT2 of a MAC that left the bridge (whose withdraw failed
-// before), then those over the cap (one lowered since), the last in MAC
-// order first, then pushes, in MAC order, the RT2 of every MAC not
+// it withdraws the RT2 of a MAC that left the bridge (its withdraw failed
+// before, or nothing reported it), then those over the cap (one lowered
+// since), the last in MAC order first, then pushes, in MAC order, the RT2 of every MAC not
 // advertised yet while the cap leaves room. A failed withdraw is not made up
 // for by withdrawing another MAC: the next reconcile tries it again. The
 // caller holds e.mu.
 func (e *EVPNExporter) reconcileMACsLocked(bdID uint16, st *bdState) {
+	var held []bgp.EVPNMACKey // advertised, and still in the bridge
 	for _, key := range slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys) {
-		if _, held := st.local[key]; !held {
-			_ = e.withdrawMACLocked(bdID, st, key)
+		if _, ok := st.local[key]; ok && !e.forgetGoneMACLocked(bdID, st, key) {
+			held = append(held, key)
+			continue
 		}
+		_ = e.withdrawMACLocked(bdID, st, key)
 	}
-	if limit := st.binding.MaxPrefixes; limit > 0 && uint32(len(st.advertised)) > limit {
-		keys := slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys)
-		for _, key := range slices.Backward(keys[limit:]) {
+	if limit := st.binding.MaxPrefixes; limit > 0 && uint32(len(held)) > limit {
+		for _, key := range slices.Backward(held[limit:]) {
 			_ = e.withdrawMACLocked(bdID, st, key)
 		}
 	}
 	for _, key := range slices.SortedFunc(maps.Keys(st.local), compareMACKeys) {
-		if _, dup := st.advertised[key]; dup || e.forgetGoneMACLocked(bdID, st, key) {
-			continue
-		}
 		_ = e.advertiseMACLocked(bdID, st, key)
 	}
 }
 
 // advertiseMACLocked pushes the RT2 of a MAC the bridge holds, unless it is
-// advertised already or the BD's cap is reached. A MAC whose push fails
+// advertised already, no longer local, or the BD's cap is reached. A MAC whose push fails
 // stays in local for the next reconcile. The caller holds e.mu.
 func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey) error {
-	if _, dup := st.advertised[key]; dup {
+	if _, dup := st.advertised[key]; dup || e.forgetGoneMACLocked(bdID, st, key) {
 		return nil
 	}
 	if st.binding.MaxPrefixes > 0 && uint32(len(st.advertised)) >= st.binding.MaxPrefixes {

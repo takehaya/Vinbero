@@ -351,29 +351,100 @@ func TestLoweredMaxPrefixesRetriesTheSameMAC(t *testing.T) {
 	}
 }
 
-// A locator registered again under its name with another prefix changes what
-// the bridge domain advertises, so binding the same binding re-enables it.
+// A locator registered again under its name with another prefix, also one
+// with the same base, changes what the bridge domain advertises, so binding
+// the same binding re-enables it.
 func TestApplyBDFollowsALocatorMovedUnderItsName(t *testing.T) {
-	e, _, _ := newTestEVPNExporter(t)
-	b := evpnTestBinding()
-	if err := e.EnableBD(b, 100, 10); err != nil {
-		t.Fatalf("EnableBD: %v", err)
-	}
-	locs := locator.NewManager()
-	if err := locs.Add(&locator.Locator{
-		Name: "LOC1", Prefix: netip.MustParsePrefix("fd00:9:9::/48"),
-		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
-		Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	e.locators = locs
-	if enabled, err := e.ApplyBD(b, 100, 10); err != nil || !enabled {
-		t.Fatalf("ApplyBD = %v, %v; want a re-enable", enabled, err)
-	}
-	for _, p := range e.SIDsForBD(100) {
-		if !netip.MustParsePrefix("fd00:9:9::/48").Contains(netip.MustParsePrefix(p).Addr()) {
-			t.Errorf("SID %s is not of the locator's new prefix", p)
+	for _, loc := range []locator.Locator{
+		{Prefix: netip.MustParsePrefix("fd00:9:9::/48"), NodeLen: 16, ArgumentLen: 64},
+		{Prefix: netip.MustParsePrefix("fd00:1:1::/64"), NodeLen: 32, ArgumentLen: 48},
+	} {
+		e, _, _ := newTestEVPNExporter(t)
+		b := evpnTestBinding()
+		if err := e.EnableBD(b, 100, 10); err != nil {
+			t.Fatalf("EnableBD: %v", err)
+		}
+		loc.Name, loc.BlockLen, loc.FunctionLen = "LOC1", 32, 16
+		loc.Behavior, loc.FunctionAutoStart, loc.FunctionAutoEnd = locator.BehaviorClassic, 0x10, 0xfffe
+		locs := locator.NewManager()
+		if err := locs.Add(&loc); err != nil {
+			t.Fatal(err)
+		}
+		e.locators = locs
+		if enabled, err := e.ApplyBD(b, 100, 10); err != nil || !enabled {
+			t.Fatalf("%v: ApplyBD = %v, %v; want a re-enable", loc.Prefix, enabled, err)
+		}
+		for _, p := range e.SIDsForBD(100) {
+			if !loc.Prefix.Contains(netip.MustParsePrefix(p).Addr()) {
+				t.Errorf("SID %s is not of the locator's new prefix %v", p, loc.Prefix)
+			}
 		}
 	}
 }
+
+// capTwoMACs enables the bridge domain under max_prefixes 2 with two MACs
+// advertised, over an FDB the test can change.
+func capTwoMACs(t *testing.T) (*EVPNExporter, *fakeEVPNAdv, *fdbSidOps, vrfbgp.Binding, [2]net.HardwareAddr) {
+	t.Helper()
+	e, adv, sid := newTestEVPNExporter(t)
+	macs := [2]net.HardwareAddr{{0xaa, 0, 0, 0, 0, 1}, {0xaa, 0, 0, 0, 0, 2}}
+	fdb := &fdbSidOps{fakeSidOps: sid, local: map[string]bool{macs[0].String(): true, macs[1].String(): true}}
+	e.sidOps = fdb
+	b := evpnTestBinding()
+	b.MaxPrefixes = 2
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	e.OnLocalMAC(100, macs[0], true)
+	e.OnLocalMAC(100, macs[1], true)
+	return e, adv, fdb, b, macs
+}
+
+// Lowering max_prefixes withdraws an advertised MAC that moved to another PE
+// unreported, not the one that is still local.
+func TestLoweredMaxPrefixesKeepsTheLocalMAC(t *testing.T) {
+	e, adv, fdb, b, macs := capTwoMACs(t)
+	delete(fdb.local, macs[0].String())
+	b.MaxPrefixes = 1
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	if got := withdrawnMACs(adv.withdrawn); !slices.Equal(got, []string{macs[0].String()}) {
+		t.Errorf("RT2 withdrawn %v, want the MAC that moved away", got)
+	}
+}
+
+// A MAC that left the bridge but whose withdraw keeps failing does not cost
+// a MAC that is still there its place.
+func TestLoweredMaxPrefixesDoesNotCountADepartedMAC(t *testing.T) {
+	e, adv, _, b, macs := capTwoMACs(t)
+	adv.stuckMAC = macs[0].String()
+	e.OnLocalMAC(100, macs[0], false)
+	b.MaxPrefixes = 1
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	if len(adv.withdrawn) != 0 {
+		t.Errorf("RT2 withdrawn %v, want the MAC still in the bridge kept", withdrawnMACs(adv.withdrawn))
+	}
+}
+
+// An event that reaches the exporter after its MAC moved to another PE
+// advertises nothing.
+func TestOnLocalMACIgnoresAMACThatMovedAway(t *testing.T) {
+	e, adv, _, _, _ := capTwoMACs(t)
+	e.OnLocalMAC(100, macOf(9), false)
+	pushed := len(adv.pushed)
+	b := e.bds[100].binding
+	b.MaxPrefixes = 0
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	e.OnLocalMAC(100, macOf(9), true) // not in fdb_map
+	if len(adv.pushed) != pushed || len(e.bds[100].local) != 2 {
+		t.Errorf("RT2 pushed %v, %d MACs remembered; want nothing for a MAC that is not local",
+			pushedMACs(adv.pushed[pushed:]), len(e.bds[100].local))
+	}
+}
+
+func macOf(last byte) net.HardwareAddr { return net.HardwareAddr{0xaa, 0, 0, 0, 0, last} }

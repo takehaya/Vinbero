@@ -27,8 +27,9 @@ type fakeEVPNAdv struct {
 	pushedES       []bgp.EVPNRoute
 	withdrawnES    []bgp.EVPNESKey
 	pushErr        error
-	mcastErr       error // fails the RT3 pushes only
-	withdrawErr    error // fails the next RT2 withdrawal
+	mcastErr       error  // fails the RT3 pushes only
+	withdrawErr    error  // fails the next RT2 withdrawal
+	stuckMAC       string // its RT2 withdrawals fail
 }
 
 func (f *fakeEVPNAdv) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
@@ -40,6 +41,9 @@ func (f *fakeEVPNAdv) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
 }
 
 func (f *fakeEVPNAdv) WithdrawEVPNMac(_ context.Context, key bgp.EVPNMACKey) error {
+	if key.MAC == f.stuckMAC {
+		return errors.New("withdraw failed")
+	}
 	if err := f.withdrawErr; err != nil {
 		f.withdrawErr = nil
 		return err
