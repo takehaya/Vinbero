@@ -31,7 +31,7 @@ __{{prog}}_split() {
         __vinbero_completion_rest=${__vinbero_completion_rest#"$__vinbero_completion_gap"}
         if [[ $__vinbero_completion_i -eq $COMP_CWORD ]]; then
             # bash 3.2 gives the next word when the cursor is in front of it.
-            __vinbero_completion_typed=$((COMP_POINT - ${#COMP_LINE} + ${#__vinbero_completion_rest}))
+            __vinbero_completion_typed=$((__vinbero_completion_point - ${#COMP_LINE} + ${#__vinbero_completion_rest}))
             if [[ $__vinbero_completion_typed -lt 0 ]]; then __vinbero_completion_typed=0; fi
             __vinbero_completion_piece=${__vinbero_completion_piece:0:$__vinbero_completion_typed}
         fi
@@ -351,7 +351,7 @@ __{{prog}}_dequote() {
 # has added there. It fails where that text holds an expansion, which the
 # candidates do not show, or reaches beyond the word.
 __{{prog}}_replaced() {
-    local __vinbero_completion_line=${COMP_LINE:0:COMP_POINT} __vinbero_completion_k __vinbero_completion_c
+    local __vinbero_completion_line=${COMP_LINE:0:__vinbero_completion_point} __vinbero_completion_k __vinbero_completion_c
     local __vinbero_completion_q= __vinbero_completion_start=0 __vinbero_completion_open=0
     for ((__vinbero_completion_k = 0; __vinbero_completion_k < ${#__vinbero_completion_line}; __vinbero_completion_k++)); do
         __vinbero_completion_c=${__vinbero_completion_line:__vinbero_completion_k:1}
@@ -396,15 +396,26 @@ __{{prog}}_variables() {
     [[ $cur == \$* ]] && "$__vinbero_completion_complete"
 }
 
+# __{{prog}}_point sets __vinbero_completion_point to the number of characters
+# before the cursor. bash 3 gives COMP_POINT in bytes.
+__{{prog}}_point() {
+    __vinbero_completion_point=$COMP_POINT
+    if [[ ${BASH_VERSINFO[0]} -lt 4 ]]; then
+        __vinbero_completion_point=$( { LC_ALL=C; } 2>/dev/null; printf '%s.' "${COMP_LINE:0:COMP_POINT}")
+        __vinbero_completion_point=$((${#__vinbero_completion_point} - 1))
+    fi
+}
+
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
-        local __vinbero_completion_cur __vinbero_completion_word
+        local __vinbero_completion_cur __vinbero_completion_word __vinbero_completion_point
         local __vinbero_completion_typed_word __vinbero_completion_before __vinbero_completion_split=0
         local -a __vinbero_completion_words __vinbero_completion_lines
         if ! __{{prog}}_ifs_readonly; then
             local IFS=$' \t\n'
         fi
         COMPREPLY=()
+        __{{prog}}_point
         __{{prog}}_split || __vinbero_completion_split=1
         if __{{prog}}_variables; then
             return 0

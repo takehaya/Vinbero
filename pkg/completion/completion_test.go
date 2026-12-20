@@ -64,7 +64,9 @@ func testApp() *cli.App {
 }
 
 // bashDriver presses TAB on the last of its arguments, which are the words of
-// the line as typed, separated by a blank. It fails when the completion
+// the line as typed, separated by a blank. A setup may set
+// completion_test_after to words that follow the cursor. As bash 3 does, the
+// driver gives COMP_POINT there in bytes. It fails when the completion
 // function does, as where it calls a function that is not defined: such a
 // script would not complete anything, and so pass every test that wants no
 // command to run.
@@ -81,6 +83,13 @@ COMP_CWORD=$(($# - 1))
 printf -v COMP_LINE '%s ' "$@"
 COMP_LINE=${COMP_LINE% }
 COMP_POINT=${#COMP_LINE}
+if ((BASH_VERSINFO[0] < 4)); then
+	COMP_POINT=$(LC_ALL=C; echo "${#COMP_LINE}")
+fi
+if [[ -n ${completion_test_after-} ]]; then
+	COMP_WORDS+=($completion_test_after)
+	COMP_LINE+=" $completion_test_after"
+fi
 __` + testProg + `_bash_autocomplete
 status=$?
 if [[ $status -gt 1 ]]; then
@@ -333,6 +342,20 @@ func TestBashTabWithShellSettings(t *testing.T) {
 			}
 			if got := pressTab(t, sh, testProg, "sid", ""); !slices.Contains(got, "delete") {
 				t.Errorf("TAB after sid offered %q, want delete among them", got)
+			}
+		})
+	}
+}
+
+// bash 3 gives the position of the cursor in bytes. A character of more than
+// one byte before it must not move the word under the cursor. Only bash before
+// 4 can fail this test.
+func TestBashTabAfterAWideCharacter(t *testing.T) {
+	for _, sh := range []testShell{testShells()[0], testShells()[2]} {
+		t.Run(sh.name, func(t *testing.T) {
+			sh.setup = "LC_ALL=C.UTF-8\ncompletion_test_after=--help"
+			if got := pressTab(t, sh, testProg, "--server", "http://例.test", "sid", "de"); !slices.Contains(got, "delete") {
+				t.Errorf("TAB offered %q, want delete among them", got)
 			}
 		})
 	}
