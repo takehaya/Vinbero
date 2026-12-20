@@ -243,10 +243,11 @@ func srv6InformationSID(info *gobgppkt.SRv6InformationSubTLV, label serviceLabel
 // Sub-TLV. ok is false when a structure is present but semantically invalid
 // -- all off-the-wire values are attacker-controlled. Rejected shapes:
 // length fields that cannot fit a 128-bit SID, a transposition offset
-// without a transposition length, and -- for an L3 Service TLV, where RFC
-// 9252 §4.1 transposes function bits -- a transposition longer than the
-// Function field. On an L2 Service TLV the TL/FL relation is not checked:
-// EVPN routes transpose argument bits (§6.1/§6.2). TO+TL is bounded only
+// without a transposition length, a transposition that starts inside the
+// locator, and -- for an L3 Service TLV, where RFC 9252 §4.1 transposes
+// function bits -- a transposition longer than the Function field. On an
+// L2 Service TLV the TL/FL relation is not checked: a per-ES RT1 transposes
+// argument bits (§6.1.1). TO+TL is bounded only
 // by the 128-bit SID, not by LBL+LNL+FL+AL: FRR's classic-mode
 // advertisements place the transposed function AFTER the declared
 // structure (32/16/16/0 with TO=64 -- see TestDecodeSRv6SID_Transposition,
@@ -268,19 +269,18 @@ func sidStructureOf(info *gobgppkt.SRv6InformationSubTLV, l3 bool) (bgp.SIDStruc
 		if int(st.TranspositionOffset)+int(st.TranspositionLength) > 128 {
 			return bgp.SIDStructure{}, false
 		}
-		if l3 && st.TranspositionLength != 0 {
-			if st.TranspositionLength > st.FunctionLength {
-				return bgp.SIDStructure{}, false
-			}
-			// The label carries (part of) the Function, which sits after
-			// Locator Block + Node: a transposition offset inside the
-			// locator would let the label rewrite the locator itself.
-			// FRR's real offsets (48 for usid-f3216, 64 for classic) both
-			// satisfy this.
-			if int(st.TranspositionOffset) <
-				int(st.LocatorBlockLength)+int(st.LocatorNodeLength) {
-				return bgp.SIDStructure{}, false
-			}
+		if l3 && st.TranspositionLength > st.FunctionLength {
+			return bgp.SIDStructure{}, false
+		}
+		// The label carries (part of) the Function, or for an EVPN route the
+		// Function or the Argument, all of which sit after Locator Block +
+		// Node: a transposition offset inside the locator would let the
+		// label rewrite the locator itself, and with it the outer source an
+		// EVPN receiver derives. FRR's real offsets (48 for usid-f3216, 64
+		// for classic) both satisfy this.
+		if st.TranspositionLength != 0 && int(st.TranspositionOffset) <
+			int(st.LocatorBlockLength)+int(st.LocatorNodeLength) {
+			return bgp.SIDStructure{}, false
 		}
 		return bgp.SIDStructure{
 			LocatorBlockLen:     st.LocatorBlockLength,

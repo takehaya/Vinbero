@@ -132,7 +132,7 @@ service SID は RFC 9252 §4 の transposition で運ばれ、SID の一部が M
 - VPNv4 / VPNv6: NLRI の 20 bit の label。
 - EVPN: 24 bit のフィールド全体。RT2 と per-EVI の RT1 は NLRI の MPLS Label、RT3 は PMSI Tunnel attribute の label、per-ES の RT1 は ESI Label extended community の label を使います。
 
-transposition length がこの幅を超える SID は無効として使いません。label フィールドの無い経路 (MUP と opaque の NLRI、PMSI Tunnel attribute の無い RT3、ESI Label の無い per-ES の RT1) では、transposition を示す SID を無効とします。転置された bit を運ぶ場所が無く、SID を組み立てられないためです (RFC 9252 §7)。
+transposition length がこの幅を超える SID と、転置が locator (block と node) の中から始まる SID は無効として使いません。転置されるのは function か argument で、locator の中を書き換える転置は、EVPN では受信側が導く送信元まで変えてしまうためです。label フィールドの無い経路 (MUP と opaque の NLRI、PMSI Tunnel attribute の無い RT3、ESI Label の無い per-ES の RT1) では、transposition を示す SID を無効とします。転置された bit を運ぶ場所が無く、SID を組み立てられないためです (RFC 9252 §7)。
 
 Prefix-SID attribute に経路の種類の Service TLV (VPN と MUP は L3、EVPN は L2) が複数あるときは、最初の 1 つだけを見ます (RFC 9252 §7)。最初の TLV に使える SID が無ければ、後の TLV の SID は使わず、その経路は SID を持たないものとして扱います。endpoint behavior と custom の Sub-Sub-TLV も、SID と同じ Information Sub-TLV から取ります。
 

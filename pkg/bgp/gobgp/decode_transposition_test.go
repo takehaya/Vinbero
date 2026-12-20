@@ -225,3 +225,19 @@ func TestPathToRouteEvent_TransposedEVPNKeepsBehavior(t *testing.T) {
 		t.Errorf("SID/behavior = %q/%#x, want fd00:1:1:e001::/%#x", ev.EVPN.SRv6SID, ev.EndpointBehavior, uint16(gobgppkt.END_DT2U))
 	}
 }
+
+// An EVPN transposition carries Function or Argument bits, both after the
+// locator. One that starts inside the locator would let the label rewrite
+// the locator, and with it the outer source the receiver derives, so the
+// SID is invalid.
+func TestDecodeEVPN_TranspositionInsideTheLocatorIsInvalid(t *testing.T) {
+	info := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1::"), gobgppkt.END_DT2U,
+		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 24, 24, 32))
+	p := rt2TransposedPath(t, 0xe00123, 16, 48)
+	p.Attrs = []gobgppkt.PathAttributeInterface{
+		gobgppkt.NewPathAttributePrefixSID(gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, info)),
+	}
+	if got := decodeEVPNRoute(p); got.SRv6SID != "" || got.RemoteSrc != "" {
+		t.Errorf("SRv6SID/RemoteSrc = %q/%q, want none", got.SRv6SID, got.RemoteSrc)
+	}
+}
