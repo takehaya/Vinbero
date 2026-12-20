@@ -30,8 +30,8 @@ func changedInPlace(t *testing.T, m *bpf.MapOperations, prefix string) uint32 {
 
 // StartAuxRelease frees the old aux index of an in-place change once its
 // grace period has passed, and frees nothing after it is stopped, also when
-// it was started twice: the second start replaces the first, and runs
-// until its own context is done, not the first one's.
+// it was started twice: the second start stops the first, whose context is
+// still live, and runs until its own context is done, not the first one's.
 func TestStartAuxRelease(t *testing.T) {
 	grace := bpf.AuxReleaseGrace
 	bpf.AuxReleaseGrace = 20 * time.Millisecond
@@ -43,23 +43,41 @@ func TestStartAuxRelease(t *testing.T) {
 	t.Cleanup(func() { _ = objs.Close() })
 	m := bpf.NewMapOperations(objs)
 	v := &Vinbero{mapOps: m, logger: zap.NewNop()}
-	first, endFirst := context.WithCancel(context.Background())
-	v.StartAuxRelease(first)
-	v.StartAuxRelease(context.Background())
-	endFirst()
-	old := changedInPlace(t, m, "fd00:1:a19::1/128")
-	for deadline := time.Now().Add(10 * time.Second); m.AuxIndexOwner(old) != ""; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			v.stopAuxRelease()
-			t.Fatal("the old index of an in-place change was not released")
+	released := func(old uint32) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); m.AuxIndexOwner(old) != ""; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				v.stopAuxRelease()
+				t.Fatal("the old index of an in-place change was not released")
+			}
 		}
 	}
-	v.stopAuxRelease()
-	old = changedInPlace(t, m, "fd00:1:a19::2/128")
-	time.Sleep(5 * bpf.AuxReleaseGrace)
-	if m.AuxIndexOwner(old) != bpf.AuxOwnerBuiltin {
-		t.Fatal("an index was released after the stop")
+	kept := func(old uint32) {
+		t.Helper()
+		time.Sleep(5 * bpf.AuxReleaseGrace)
+		if m.AuxIndexOwner(old) != bpf.AuxOwnerBuiltin {
+			t.Fatal("an index was released after the stop")
+		}
 	}
+
+	// The first start's context stays live: a first release left running
+	// would free the index after the stop.
+	first, endFirst := context.WithCancel(context.Background())
+	t.Cleanup(endFirst)
+	v.StartAuxRelease(first)
+	v.StartAuxRelease(context.Background())
+	released(changedInPlace(t, m, "fd00:1:a19::1/128"))
+	v.stopAuxRelease()
+	kept(changedInPlace(t, m, "fd00:1:a19::2/128"))
+
+	// The end of the first start's context does not end the second's.
+	again, endAgain := context.WithCancel(context.Background())
+	v.StartAuxRelease(again)
+	v.StartAuxRelease(context.Background())
+	endAgain()
+	released(changedInPlace(t, m, "fd00:1:a19::3/128"))
+	v.stopAuxRelease()
+	kept(changedInPlace(t, m, "fd00:1:a19::4/128"))
 }
 
 // The release frees an index soon after its grace period, whenever in the
@@ -160,6 +178,10 @@ func TestStartAfterAKilledRunHasItsAuxIndices(t *testing.T) {
 				}
 				for i := range sids {
 					tc.leave(t, m, fmt.Sprintf("fd00:1:a1c::%x/128", i+1))
+				}
+				// Each SID's old index waits for its grace period.
+				if n := m.CountAuxByOwner(bpf.AuxOwnerBuiltin); n != tc.kept+sids {
+					t.Fatalf("%d indices allocated before the kill, want %d", n, tc.kept+sids)
 				}
 				_ = m.CloseSidIdentities() // killed: nothing else runs
 				next, _, err := recoverPinnedCollectionState(cfg, objs, zap.NewNop())
