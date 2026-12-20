@@ -446,6 +446,24 @@ func TestLoadPluginCollectionSpec_CopiesWithinBudget(t *testing.T) {
 	}
 }
 
+// ELF lets a section have alignment 0. The parser only divides by the
+// alignment of .maps for a .values array, so a .maps without one parses.
+func TestLoadPluginCollectionSpec_MapsWithoutAlignment(t *testing.T) {
+	u32 := &btf.Int{Name: "u32", Size: 4}
+	def := &btf.Struct{Size: 8, Members: []btf.Member{
+		{Name: "type", Type: &btf.Pointer{Target: &btf.Array{Index: u32, Type: u32, Nelems: 2}}}}}
+	maps := testSection{name: ".maps", typ: elf.SHT_PROGBITS, data: make([]byte, 8), align: 1 << 32}
+	raw := buildELF(t, btfSection(t, mapsDatasec(8, btf.VarSecinfo{
+		Type: &btf.Var{Name: "m", Type: def, Linkage: btf.GlobalVar}, Size: 8})), maps)
+	spec, err := LoadPluginCollectionSpec(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Maps["m"] == nil {
+		t.Errorf("maps: %v", spec.Maps)
+	}
+}
+
 // What a plugin may declare still parses: .bss, a PROG_ARRAY with empty
 // .values slots, line info that is there and compressed debug information.
 func TestLoadPluginCollectionSpec_Accepts(t *testing.T) {

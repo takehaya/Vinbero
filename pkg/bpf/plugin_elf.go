@@ -637,9 +637,6 @@ func checkPluginMapDefs(f *elf.File, types *btf.Spec) error {
 	if sec == nil {
 		return nil
 	}
-	if uint32(sec.Addralign) == 0 {
-		return fmt.Errorf("section .maps has alignment %d", sec.Addralign)
-	}
 	var defs *btf.Datasec
 	if err := types.TypeByName(".maps", &defs); err != nil {
 		return fmt.Errorf("find .maps in BTF: %w", err)
@@ -658,27 +655,31 @@ func checkPluginMapDefs(f *elf.File, types *btf.Spec) error {
 		if !ok {
 			continue
 		}
-		if err := checkValuesOffset(def, v.Size, true); err != nil {
+		if err := checkValues(def, v.Size, uint32(sec.Addralign), true); err != nil {
 			return fmt.Errorf("map %s: %w", va.Name, err)
 		}
 	}
 	return nil
 }
 
-// checkValuesOffset checks that the .values array of a map definition starts
-// inside the definition; the parser takes what lies between that start and
-// the end of the definition as its length, which would wrap otherwise. The
-// definition of an inner map is measured against the same variable.
-func checkValuesOffset(def *btf.Struct, size uint32, outer bool) error {
+// checkValues checks the .values array of a map definition. The parser divides
+// its length by the alignment of .maps, which ELF otherwise lets be 0, and it
+// takes what lies between the start of the array and the end of the
+// definition as that length, which would wrap if the array started outside.
+// The definition of an inner map is measured against the same variable.
+func checkValues(def *btf.Struct, size, align uint32, outer bool) error {
 	for _, m := range def.Members {
 		if m.Name != "values" {
 			continue
+		}
+		if align == 0 {
+			return fmt.Errorf("values in section .maps, which has alignment 0")
 		}
 		if m.Offset.Bytes() > size {
 			return fmt.Errorf("values start at byte %d of a %d byte definition", m.Offset.Bytes(), size)
 		}
 		if inner := valuesMapDef(m.Type); outer && inner != nil {
-			return checkValuesOffset(inner, size, false)
+			return checkValues(inner, size, align, false)
 		}
 	}
 	return nil
