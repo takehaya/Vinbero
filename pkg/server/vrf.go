@@ -846,6 +846,11 @@ func (s *VrfServer) VrfAcAdd(
 	resp, saved, err := s.acAddLocked(req)
 	s.mu.Unlock()
 	if err != nil {
+		if saved != nil {
+			if serr := saved(); serr != nil {
+				s.logger.Warn("VRF state not saved; the next successful save writes it, a restart before that loses the change", zap.Error(serr))
+			}
+		}
 		return nil, err
 	}
 	if err := saved(); err != nil {
@@ -855,7 +860,7 @@ func (s *VrfServer) VrfAcAdd(
 }
 
 // acAddLocked is VrfAcAdd's change. The caller holds mu, and waits for
-// saved after letting go of it.
+// saved after letting go of it, also with an error unless saved is nil.
 func (s *VrfServer) acAddLocked(req *connect.Request[v1.VrfAcAddRequest]) (*connect.Response[v1.VrfAcAddResponse], func() error, error) {
 	ac := req.Msg.GetAc()
 	if ac.GetVlan() > 4095 {
@@ -892,6 +897,14 @@ func (s *VrfServer) acAddLocked(req *connect.Request[v1.VrfAcAddRequest]) (*conn
 			err = fmt.Errorf("%w; the state file was not written either: %v", err, serr)
 		}
 		return nil, nil, connect.NewError(connect.CodeInternal, err)
+	}
+	// The reconcile skips an AC of the config whose interface is gone, but a
+	// request that names it must not be answered as if it were in effect.
+	if !added && !s.mgr.IsRuntimeAC(name, acVal) && s.mgr.SkippedAC(name, acVal) {
+		// The save holds a removal of ACs gone with their interface the
+		// reconcile made.
+		return nil, s.mgr.SaveLater(), connect.NewError(connect.CodeInternal,
+			fmt.Errorf("vrf %q: the config declares the ac, but it is not in effect: %w: %s", name, vrf.ErrInterfaceGone, acVal.Interface))
 	}
 	if added {
 		s.mgr.MarkRuntimeAC(name, acVal, ac.GetRemoveWithInterface())
