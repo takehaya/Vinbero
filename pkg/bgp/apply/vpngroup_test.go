@@ -1269,6 +1269,9 @@ func TestVPNGroup_PathTheTriggerAloneHoldsLeavingWhileTheGroupFails(t *testing.T
 	fh.putEcmpErr = errors.New("ecmp_group_map full")
 	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", true))
 	fh.putEcmpErr = nil
+	if hold := a.vpnGroups.stuck[dk][rkA]; hold != holdsTrigger || !slices.Contains(a.vpnGroups.placed[rkA], 0) {
+		t.Fatalf("A's record holds %v (placed %v), want holdsTrigger while the trigger mirrors A", hold, a.vpnGroups.placed[rkA])
+	}
 	fh.delEcmpErr = errors.New("delete ecmp_path_map[1,0]: busy")
 	a.Apply(vpnEvent(prefix, "65000:0", "fd00:1:1:a::", "fd00::2", true))
 	if _, ok := fh.v4created[prefix]; ok {
