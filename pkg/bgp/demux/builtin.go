@@ -69,7 +69,9 @@ func forwardingKey(ev bgp.RouteEvent) string {
 func (v *builtinView) refresh() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.dispatchLocked(v.state.refresh(v.claimed))
+	for _, key := range v.state.keys() {
+		v.dispatchLocked(v.state.refresh(key, v.claimed))
+	}
 }
 
 func (v *builtinView) handle(ev bgp.RouteEvent) {

@@ -70,85 +70,30 @@ func unicastEvent(peer string) bgp.RouteEvent {
 	return ev
 }
 
-// The unicast applier keeps the last advertisement of a prefix and drops the
-// prefix when any peer withdraws it. A refresh must leave it with the newest
-// path, whatever claim ended and also when the prefix was lost before.
+// The unicast and MUP appliers keep the last advertisement of a destination and
+// drop the destination when that path is withdrawn. A refresh leaves them with
+// the newest path, whatever claim ended, and does not pass through an older one.
 func TestRefreshBuiltinClaimsLeavesTheNewestPathInPlace(t *testing.T) {
-	const older, newer = "2001:db8::9", "2001:db8::5" // sorted against their arrival
+	const a, b = "2001:db8::9", "2001:db8::5" // sorted against their arrival
 	for _, tc := range []struct {
 		name     string
-		withdraw bool   // the newer path, before the refresh
-		claim    bool   // the newer path, before the refresh
-		want     string // next hop after the refresh
+		arrivals []string
+		withdraw string
+		claim    bool     // of the whole prefix, released by the refresh
+		want     []string // next hops the refresh sends
 	}{
-		{name: "unrelated claim", want: newer},
-		{name: "newer path withdrawn", withdraw: true, want: older},
-		{name: "newer path claimed", claim: true, want: ""}, // the claim withholds the whole prefix
+		{"unrelated claim", []string{a, b}, "", false, []string{b}},
+		{"advertised again", []string{a, b, a}, "", false, []string{a}},
+		{"newest withdrawn", []string{a, b}, b, false, []string{a}},
+		{"released", []string{a, b}, "", true, []string{a, b}},
+		{"released, advertised again", []string{a, b, a}, "", true, []string{b, a}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &fakeSource{}
 			d := New(src, src, nil)
-			nextHop := ""
-			if _, err := d.RegisterBuiltin("applier", nil, func(ev bgp.RouteEvent) {
-				nextHop = ev.Unicast.NextHop
-				if ev.IsWithdraw {
-					nextHop = ""
-				}
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := d.Start(); err != nil {
-				t.Fatal(err)
-			}
-			defer d.Stop()
-			src.emit(unicastEvent(older))
-			src.emit(unicastEvent(newer))
-			if tc.withdraw {
-				gone := unicastEvent(newer)
-				gone.IsWithdraw = true
-				src.emit(gone)
-			}
 			if tc.claim {
-				d.SetDelegation("p", func(ev bgp.RouteEvent) bool { return ev.Unicast.NextHop == newer })
+				d.SetDelegation("p", func(bgp.RouteEvent) bool { return true })
 			}
-			d.RefreshBuiltinClaims()
-			if nextHop != tc.want {
-				t.Fatalf("next hop after the refresh %q, want %q", nextHop, tc.want)
-			}
-			d.SetDelegation("p", nil)
-			d.RefreshBuiltinClaims()
-			if tc.claim && nextHop != newer {
-				t.Fatalf("next hop after the claim ended %q, want %q", nextHop, newer)
-			}
-		})
-	}
-}
-
-// The MUP applier keeps the last session of a UE prefix, and sessions that
-// differ in the TEID are different NLRIs. A refresh therefore delivers in
-// arrival order across NLRIs, the sessions the applier already had included: it
-// may have lost one to a newer session that was withheld later.
-func TestRefreshBuiltinClaimsDeliversInArrivalOrder(t *testing.T) {
-	session := func(peer string, teid uint32) bgp.RouteEvent {
-		ev := peerEvent(bgp.FamilyMUPIPv4, peer)
-		ev.MUP = &bgp.MUPRoute{Type: bgp.MUPRouteTypeT1ST, RD: "65000:1", Prefix: "10.0.0.1/32", TEID: teid}
-		return ev
-	}
-	for _, tc := range []struct {
-		name    string
-		claimed []uint32
-		teids   []uint32 // in arrival order
-		want    []uint32 // after the claim ends
-	}{
-		{"both withheld", []uint32{256, 512}, []uint32{512, 256}, []uint32{512, 256}},
-		{"the older withheld", []uint32{512}, []uint32{512, 256}, []uint32{512, 256}},
-		{"the newer withheld", []uint32{256}, []uint32{512, 256}, []uint32{512, 256}},
-		{"advertised again", []uint32{256, 512}, []uint32{512, 256, 512}, []uint32{256, 512}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			src := &fakeSource{}
-			d := New(src, src, nil)
-			d.SetDelegation("p", func(ev bgp.RouteEvent) bool { return ev.MUP != nil && slices.Contains(tc.claimed, ev.MUP.TEID) })
 			var got collector
 			if _, err := d.RegisterBuiltin("applier", nil, got.handle); err != nil {
 				t.Fatal(err)
@@ -157,73 +102,41 @@ func TestRefreshBuiltinClaimsDeliversInArrivalOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer d.Stop()
-			rib := map[uint32]bgp.RouteEvent{}
-			for i, teid := range tc.teids {
-				// The peers sort against the arrival order.
-				rib[teid] = session([]string{"192.0.2.9", "192.0.2.5", "192.0.2.9"}[i], teid)
-				src.emit(rib[teid])
+			for _, peer := range tc.arrivals {
+				src.emit(unicastEvent(peer))
 			}
-			// A walk of the RIB, which lists the paths in its own order, is
-			// not an arrival: neither a retraction nor a replay.
-			listed := []bgp.RouteEvent{rib[256], rib[512]}
-			if tc.teids[len(tc.teids)-1] == 512 {
+			// A walk of the RIB lists the paths in its own order. Neither a
+			// retraction nor a replay is an arrival.
+			newest := tc.arrivals[len(tc.arrivals)-1]
+			listed := []bgp.RouteEvent{unicastEvent(a), unicastEvent(b)}
+			if newest == b {
 				slices.Reverse(listed)
 			}
-			src.rib = map[bgp.Family][]bgp.RouteEvent{bgp.FamilyMUPIPv4: listed}
+			src.rib = map[bgp.Family][]bgp.RouteEvent{bgp.FamilyIPv6Unicast: listed}
 			d.RetractClaimedFromBuiltins()
-			if err := d.ReplayBuiltin("applier", []bgp.Family{bgp.FamilyMUPIPv4}); err != nil {
+			if err := d.ReplayBuiltin("applier", nil); err != nil {
 				t.Fatal(err)
 			}
+			if tc.withdraw != "" {
+				gone := unicastEvent(tc.withdraw)
+				gone.IsWithdraw = true
+				src.emit(gone)
+			}
 
-			// While the claims hold, a refresh brings back only the others.
 			before := got.len()
-			d.RefreshBuiltinClaims()
-			for _, ev := range got.got[before:] {
-				if ev.IsWithdraw || slices.Contains(tc.claimed, ev.MUP.TEID) {
-					t.Fatalf("refresh under the claim sent TEID %d, withdraw %v", ev.MUP.TEID, ev.IsWithdraw)
-				}
-			}
-			if others := got.len() - before; others != 2-len(tc.claimed) {
-				t.Fatalf("refresh under the claim sent %d sessions, want %d", others, 2-len(tc.claimed))
-			}
-
-			before = got.len()
 			d.SetDelegation("p", nil)
 			d.RefreshBuiltinClaims()
-			var teids []uint32
+			var hops []string
 			for _, ev := range got.got[before:] {
 				if ev.IsWithdraw {
-					t.Fatalf("refresh withdrew TEID %d", ev.MUP.TEID)
+					t.Fatalf("the refresh withdrew %s", ev.Unicast.NextHop)
 				}
-				teids = append(teids, ev.MUP.TEID)
+				hops = append(hops, ev.Unicast.NextHop)
 			}
-			if !slices.Equal(teids, tc.want) {
-				t.Fatalf("delivered TEIDs %v, want %v", teids, tc.want)
+			if !slices.Equal(hops, tc.want) {
+				t.Fatalf("the refresh sent next hops %v, want %v", hops, tc.want)
 			}
 		})
-	}
-}
-
-// The VPN applier keeps every path of a prefix, so a newer VPN path it already
-// has is not sent again after an older one it now gets.
-func TestRefreshBuiltinClaimsDoesNotRepeatVPNPaths(t *testing.T) {
-	src := &fakeSource{}
-	d := claimedDemux(t, src)
-	var got collector
-	if _, err := d.RegisterBuiltin("applier", nil, got.handle); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer d.Stop()
-	src.emit(vpnEvent("65000:1", "10.0.0.0/24", 0x8001))
-	src.emit(vpnEvent("65000:1", "10.0.1.0/24", 0))
-	before := got.len()
-	d.claims.Release("acl-prefix")
-	d.RefreshBuiltinClaims()
-	if got.len() != before+1 || got.got[before].VPN.Prefix != "10.0.0.0/24" {
-		t.Fatalf("refresh delivered %+v, want only the released path", got.got[before:])
 	}
 }
 

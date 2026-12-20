@@ -283,11 +283,8 @@ plugin が headend を書く VRF は plugin の設定で決まり、claimed path
 plugin が停止・復元失敗していても claim を保持している間は built-in に切り替えません。
 
 unregister と forget の Refresh では behavior claim を保持し、その claim に該当する保持経路の再広告を防ぎます。
-Refresh は path を到着した順に渡します。VPN の family では、委譲や claim の解放で扱いが変わった
-path だけを渡します。ほかの family には宛先ごとに最後の広告だけを残す applier があるので、保持中の
-path をすべて渡し直し、最も新しいものを残します。
-EVPN の applier は保持中の MAC 経路の再送を無視するので、同じ MAC を複数の PE が広告し、その
-一部だけを委譲していた場合は、解放の後に古い PE の経路が残ることがあります。
+Refresh は NLRI ごと (VPN では prefix ごと) に、扱いの変わった path を到着した順に渡し、最も新しい
+path は配送済みでも渡し直します。宛先ごとに最後の広告だけを残す applier に、最も新しい path を残すためです。
 claim の解放そのものでは replay しません。
 解放後の live 更新、Refresh、RIB replay は現在の claim と delegation に従うため、保持中の独自 behavior の path も built-in に再配送され得ます。
 独自 path 自身の再広告は必要ありません。

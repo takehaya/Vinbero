@@ -101,98 +101,35 @@ func (s *builtinDeliveryState) keys() []string {
 	return keys
 }
 
-// refresh re-evaluates every group from current retained paths after a claim or
-// a delegation ended. It withdraws what is claimed now, then delivers what is
-// not, in the order the paths arrived.
-//
-// The VPN applier keeps every path of a prefix, so it gets only the paths it
-// does not have. The others may keep only the last advertisement of a
-// destination, and only they know which paths share one. A path delivered
-// earlier may since have lost its destination to a path that was withdrawn, so
-// they get every path again, and the newest ends up in place. The EVPN applier
-// ignores the repetition of a MAC route it holds: a MAC several PEs advertise
-// goes to the path first delivered here even when a newer one was held.
-func (s *builtinDeliveryState) refresh(isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
-	type delivery struct {
-		group    *builtinGroup
-		path     routePath
-		excluded []uint32
-	}
-	var actions []bgp.RouteEvent
-	var deliveries []delivery
-	for _, key := range s.keys() {
-		g := s.groups[key]
-		for _, route := range g.routes {
-			s.changed(route)
-		}
-		plan, _ := s.plan(g, isClaimed)
-		actions = append(actions, g.withdrawUnplanned(plan)...)
-		for path, want := range plan {
-			if !want.deliver || g.routes[path].VPN != nil && g.holds(path, want) {
-				continue
-			}
-			deliveries = append(deliveries, delivery{g, path, want.excluded})
-		}
-	}
-	sort.Slice(deliveries, func(i, j int) bool {
-		a, b := deliveries[i], deliveries[j]
-		return a.group.arrived[a.path] < b.group.arrived[b.path]
-	})
-	for _, d := range deliveries {
-		actions = append(actions, d.group.deliver(d.path, d.excluded))
-	}
-	return actions
-}
-
-// holds reports whether the applier has the path in the form want describes.
-func (g *builtinGroup) holds(path routePath, want builtinDelivery) bool {
-	sent, ok := g.delivered[path]
-	return ok && slices.Equal(sent.ExcludedVRFs, want.excluded)
-}
-
-// deliver records the retained path as delivered, kept out of excluded, and
-// returns the event that does it.
-func (g *builtinGroup) deliver(path routePath, excluded []uint32) bgp.RouteEvent {
-	route := g.routes[path]
-	route.ExcludedVRFs = excluded
-	g.delivered[path] = route
-	return route
-}
-
-// withdrawUnplanned withdraws the delivered paths the plan does not deliver.
-func (g *builtinGroup) withdrawUnplanned(plan map[routePath]builtinDelivery) []bgp.RouteEvent {
-	var actions []bgp.RouteEvent
-	for _, previous := range sortedPaths(g.delivered) {
-		if plan[previous].deliver {
-			continue
-		}
-		gone := g.delivered[previous]
-		gone.IsWithdraw, gone.ExcludedVRFs = true, nil
-		actions = append(actions, gone)
-		delete(g.delivered, previous)
-	}
-	return actions
-}
-
-// deliverPlanned delivers, in arrival order, the planned paths the applier does
-// not have in their planned form, and the advertised one whatever it has.
-func (g *builtinGroup) deliverPlanned(plan map[routePath]builtinDelivery, advertised routePath) []bgp.RouteEvent {
-	paths := sortedPaths(g.routes)
-	sort.Slice(paths, func(i, j int) bool { return g.arrived[paths[i]] < g.arrived[paths[j]] })
-	var actions []bgp.RouteEvent
+// refresh re-evaluates one group from current retained paths after a claim
+// rollback or release. The view dispatches each group's actions before evaluating
+// the next. The newest path is sent even if it was delivered before: an applier
+// that keeps the last advertisement of a destination drops the destination when
+// that path is withdrawn, and gets the remaining one back here. Sending an older
+// path would replace the newest.
+func (s *builtinDeliveryState) refresh(key string, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
+	g := s.groups[key]
+	paths := g.arrivedPaths()
 	for _, path := range paths {
-		want := plan[path]
-		if want.deliver && (path == advertised || !g.holds(path, want)) {
-			actions = append(actions, g.deliver(path, want.excluded))
-		}
+		s.changed(g.routes[path])
 	}
-	return actions
+	if len(paths) == 0 {
+		return nil
+	}
+	return s.update(g.routes[paths[len(paths)-1]], false, key, false, isClaimed)
 }
 
 // arrive makes path the last of all that arrived.
 func (s *builtinDeliveryState) arrive(g *builtinGroup, path routePath) {
 	s.clock++
 	g.arrived[path] = s.clock
+}
+
+// arrivedPaths lists the retained paths in arrival order.
+func (g *builtinGroup) arrivedPaths() []routePath {
+	paths := sortedPaths(g.routes)
+	sort.Slice(paths, func(i, j int) bool { return g.arrived[paths[i]] < g.arrived[paths[j]] })
+	return paths
 }
 
 // handle takes a live event.
@@ -227,6 +164,7 @@ func (s *builtinDeliveryState) update(ev bgp.RouteEvent, retract bool, key strin
 	if retract && !isClaimed(ev) {
 		return nil
 	}
+	var actions []bgp.RouteEvent
 	g := s.groups[key]
 	if g == nil {
 		g = &builtinGroup{routes: make(map[routePath]bgp.RouteEvent), arrived: make(map[routePath]uint64), delivered: make(map[routePath]bgp.RouteEvent)}
@@ -244,9 +182,19 @@ func (s *builtinDeliveryState) update(ev bgp.RouteEvent, retract bool, key strin
 		}
 	}
 	plan, whole := s.plan(g, isClaimed)
-	_, delivered := g.delivered[path]
-	retracted := delivered && !plan[path].deliver
-	actions := g.withdrawUnplanned(plan)
+	retracted := false
+	for _, previous := range sortedPaths(g.delivered) {
+		if plan[previous].deliver {
+			continue
+		}
+		gone := g.delivered[previous]
+		gone.IsWithdraw, gone.ExcludedVRFs = true, nil
+		actions = append(actions, gone)
+		if previous == path {
+			retracted = true
+		}
+		delete(g.delivered, previous)
+	}
 	if (retract || !ev.IsWithdraw && !plan[path].deliver) && !retracted {
 		// The applier may have installed this path through an independent
 		// replay. Cleanup cannot depend solely on this view's history.
@@ -260,8 +208,19 @@ func (s *builtinDeliveryState) update(ev bgp.RouteEvent, retract bool, key strin
 		// this view never observed their advertisements.
 		actions = append(actions, ev)
 	}
-	// A withdrawn path is no longer among the routes, so it is never sent again.
-	actions = append(actions, g.deliverPlanned(plan, path)...)
+	for _, current := range g.arrivedPaths() {
+		want := plan[current]
+		if !want.deliver {
+			continue
+		}
+		if sent, ok := g.delivered[current]; ok && (ev.IsWithdraw || current != path) && slices.Equal(sent.ExcludedVRFs, want.excluded) {
+			continue
+		}
+		route := g.routes[current]
+		route.ExcludedVRFs = want.excluded
+		actions = append(actions, route)
+		g.delivered[current] = route
+	}
 	if len(g.routes) == 0 {
 		delete(s.groups, key)
 	}
