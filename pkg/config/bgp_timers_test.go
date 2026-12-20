@@ -54,3 +54,17 @@ func TestLoadBGPPeerTimers(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadBGPPeerTimersPerPeer checks that each peer's KEEPALIVE interval
+// comes from its own Hold Time.
+func TestLoadBGPPeerTimersPerPeer(t *testing.T) {
+	cfg, err := Load("bgp:\n  peers:\n    - {neighbor: 192.0.2.1, hold_time_sec: 9}\n    - {neighbor: 192.0.2.2, hold_time_sec: 180}\n")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for i, want := range []uint32{3, 60} {
+		if got := cfg.BGP.Peers[i].KeepaliveSec; got != want {
+			t.Errorf("bgp.peers[%d].keepalive_sec = %d, want %d", i, got, want)
+		}
+	}
+}

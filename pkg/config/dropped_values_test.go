@@ -114,3 +114,25 @@ func TestLoadKeepsWholeFloats(t *testing.T) {
 		t.Errorf("hold_time_sec = %d, want 1000", got)
 	}
 }
+
+// TestLoadKeepsTheWinningMergedValue checks that a fraction a merge brings
+// in but loses to another value leaves that value in place.
+func TestLoadKeepsTheWinningMergedValue(t *testing.T) {
+	for _, tc := range []struct {
+		name, doc     string
+		hold, keepals uint32
+	}{
+		{name: "overridden by the mapping", doc: "x-p: &p {hold_time_sec: 0.5}\nbgp:\n  peers:\n    - {<<: *p, hold_time_sec: 12}\n", hold: 12, keepals: 4},
+		{name: "overridden by an earlier merge", doc: "bgp:\n  peers:\n    - <<: [{hold_time_sec: 9}, {hold_time_sec: 12.5}]\n", hold: 9, keepals: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load(tc.doc)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if p := cfg.BGP.Peers[0]; p.HoldTimeSec != tc.hold || p.KeepaliveSec != tc.keepals {
+				t.Fatalf("hold_time_sec %d keepalive_sec %d, want %d and %d", p.HoldTimeSec, p.KeepaliveSec, tc.hold, tc.keepals)
+			}
+		})
+	}
+}
