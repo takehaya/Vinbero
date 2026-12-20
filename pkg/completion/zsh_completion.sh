@@ -54,10 +54,12 @@ __{{prog}}_unquote() {
 # __vinbero_completion_text names is the user's: set, and no local. The
 # completion system and this script have locals, such as line or state, that
 # hide the user's variables of the same name, and an unset local looks like an
-# unset variable.
+# unset variable. An escaped "$" names none, and the lookup must not fail where
+# the user has set nounset.
 __{{prog}}_visible() {
+	setopt localoptions unset
 	local __vinbero_completion_name
-	for __vinbero_completion_name in ${(s: :)${${__vinbero_completion_text//[^A-Za-z0-9_\$\{]/ }//\$/ \$}}; do
+	for __vinbero_completion_name in ${(s: :)${${${__vinbero_completion_text//\\?/ }//[^A-Za-z0-9_\$\{]/ }//\$/ \$}}; do
 		if [[ $__vinbero_completion_name != \$[A-Za-z_]* && $__vinbero_completion_name != \$\{[A-Za-z_]* ]]; then
 			continue
 		fi

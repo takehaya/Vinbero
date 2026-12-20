@@ -202,6 +202,9 @@ func TestRealZshTabCompletes(t *testing.T) {
 				p + " --server $addr sid de\t", p + " --server $addr sid delete"},
 			{"brackets in the path", `ln -s bin 'a[1]'`, "./a[1]/" + p + " sid de\t", "./a[1]/" + p + " sid delete"},
 			{"element of an array", "parts=(sid)", p + " ${parts[1]} de\t", p + " ${parts[1]} delete"},
+			{"escaped dollar with set -u", "unset missing; set -u", p + ` --server "http://x/\$missing" sid de` + "\t",
+				p + ` --server "http://x/\$missing" sid delete`},
+			{"unset variable with set -u", "unset missing; set -u", p + " --server $missing sid de\t", p + " --server $missing sid delete"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
