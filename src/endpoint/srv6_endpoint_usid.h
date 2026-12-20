@@ -278,7 +278,7 @@ static __always_inline int usid_forward(struct xdp_md *ctx, void *dst,
     __u32 out_ifindex;
     int r = srv6_fib_v6_result(ret, &p, eth, &out_ifindex);
     if (r == FIB_RESULT_REDIRECT)
-        return xdp_redirect_dev(out_ifindex);
+        return xdp_redirect_dev_l3(ctx, out_ifindex, l3_offset);
     if (dst) {
         if (r == FIB_RESULT_NO_NEIGH)
             return endpoint_adj_hand_over(ctx, &p);

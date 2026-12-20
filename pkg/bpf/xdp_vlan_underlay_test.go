@@ -1,8 +1,11 @@
 package bpf
 
 import (
+	"encoding/binary"
 	"net"
 	"testing"
+
+	"github.com/vishvananda/netlink"
 )
 
 // tagFrame inserts an 802.1Q tag with vid after the MAC addresses of an
@@ -59,4 +62,118 @@ func TestXDPProgDecapOnTaggedUnderlaySetsEtherType(t *testing.T) {
 			verifyDecapsulated(t, out, s, d, c.inner == innerTypeIPv4)
 		})
 	}
+}
+
+func etherTypeOf(pkt []byte) uint16 { return binary.BigEndian.Uint16(pkt[12:14]) }
+
+// expectUntaggedRedirect checks that a forwarded frame left untagged: the
+// Ethernet header is followed by the IPv6 header whose destination is da.
+func expectUntaggedRedirect(t *testing.T, ret uint32, out []byte, da net.IP) {
+	t.Helper()
+	if ret != XDP_REDIRECT {
+		t.Fatalf("expected XDP_REDIRECT, got %d", ret)
+	}
+	if et := etherTypeOf(out); et != 0x86DD {
+		t.Fatalf("EtherType = %#04x, want 0x86dd (the ingress VLAN tag popped)", et)
+	}
+	if got := outPktDA(t, out); !got.Equal(da) {
+		t.Fatalf("DA at offset 14 = %v, want %v", got, da)
+	}
+}
+
+// Transit behaviors forward the packet they received without a new outer
+// header. Received on a VLAN of the uplink, the frame leaves without that
+// tag: the next hop is on whatever device the lookup chose.
+func TestXDPProgTransitPopsIngressVlan(t *testing.T) {
+	h := newXDPTestHelper(t)
+	nexthop, _ := adjacencyEnv(t)
+	linkA, err := netlink.LinkByName("uadj-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, shifted, _ := net.ParseCIDR("fd00:ad:2::/48")
+	if err := netlink.RouteAdd(&netlink.Route{LinkIndex: linkA.Attrs().Index, Dst: shifted, Gw: nexthop}); err != nil {
+		t.Fatalf("route add: %v", err)
+	}
+	src := net.ParseIP("fd00:1:1::1")
+
+	endSID := net.ParseIP("fd00:1:100::5")
+	h.createSidFunction(endSID.String()+"/128", actionEnd)
+	endXSID := net.ParseIP("fd00:1:100::8")
+	var nh [16]byte
+	copy(nh[:], nexthop.To16())
+	h.createSidFunctionWithNexthop(endXSID.String()+"/128", actionEndX, nh)
+	h.createSidFunctionUsid("fd00:ad:1::/48", actionEndUn, 0, [16]byte{}, usidBlockLenBytes)
+
+	t.Run("End", func(t *testing.T) {
+		pkt, err := buildSRv6Packet(src, endSID, []net.IP{nexthop, endSID}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ret, out := h.run(tagFrame(pkt, 100))
+		expectUntaggedRedirect(t, ret, out, nexthop)
+	})
+	t.Run("End under two tags", func(t *testing.T) {
+		pkt, err := buildSRv6Packet(src, endSID, []net.IP{nexthop, endSID}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qinq := tagFrame(tagFrame(pkt, 100), 200)
+		qinq[12], qinq[13] = 0x88, 0xa8 // outer tag 802.1ad
+		ret, out := h.run(qinq)
+		expectUntaggedRedirect(t, ret, out, nexthop)
+	})
+	t.Run("End.X", func(t *testing.T) {
+		next := net.ParseIP("fd00:1:200::1")
+		pkt, err := buildSRv6Packet(src, endXSID, []net.IP{next, endXSID}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ret, out := h.run(tagFrame(pkt, 100))
+		expectUntaggedRedirect(t, ret, out, next)
+	})
+	t.Run("uN shift", func(t *testing.T) {
+		pkt, err := buildUsidIPv6Packet(src, net.ParseIP("fd00:ad:1:2::"), 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ret, out := h.run(tagFrame(pkt, 100))
+		expectUntaggedRedirect(t, ret, out, net.ParseIP("fd00:ad:2::"))
+	})
+	t.Run("handed to the kernel keeps its tag", func(t *testing.T) {
+		unrouted := net.ParseIP("fd00:1:300::1")
+		pkt, err := buildSRv6Packet(src, endSID, []net.IP{unrouted, endSID}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ret, out := h.run(tagFrame(pkt, 100))
+		if ret == XDP_REDIRECT {
+			t.Fatalf("an unrouted next segment was redirected")
+		}
+		if et := etherTypeOf(out); et != 0x8100 {
+			t.Fatalf("EtherType = %#04x, want the tag (0x8100) kept for the kernel", et)
+		}
+	})
+}
+
+// End.AM forward hands the masqueraded packet to the service over its
+// untagged circuit, so the underlay's tag stays behind.
+func TestXDPProgEndAMForwardPopsIngressVlan(t *testing.T) {
+	h := newXDPTestHelper(t)
+	svc := &SidAuxService{
+		IfaceOut: 1, IfaceIn: 1, VlanIn: 7, InnerType: SvcInnerIPv6,
+		Flags: SvcAuxFStaticMac, Dmac: [6]byte{0x02, 0, 0, 0, 0, 0x21}, Smac: [6]byte{0x02, 0, 0, 0, 0, 0x22},
+	}
+	if err := h.mapOps.CreateSidFunction("fc00:a15a::1/128", &SidFunctionEntry{Action: actionEndAM}, NewSidAuxService(svc), OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	final := net.ParseIP("fc00:3::3")
+	segments := []net.IP{final, net.ParseIP("fc00:4::4"), net.ParseIP("fc00:a15a::1")}
+	pkt, err := buildSRv6PacketWithInnerIPv4(net.ParseIP("fc00::1"), net.ParseIP("fc00:a15a::1"), segments, 2,
+		net.ParseIP("10.0.0.1"), net.ParseIP("172.0.2.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ret, out := h.run(tagFrame(pkt, 100))
+	expectUntaggedRedirect(t, ret, out, final)
 }

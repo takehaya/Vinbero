@@ -110,7 +110,7 @@ static __always_inline int endpoint_fib_redirect_core(struct endpoint_ctx *ectx,
 
     switch (fib_result) {
     case FIB_RESULT_REDIRECT:
-        return xdp_redirect_dev(ifindex);
+        return xdp_redirect_dev_l3(ectx->ctx, ifindex, ectx->l3_offset);
     case FIB_RESULT_DROP:
         return XDP_DROP;
     default:
