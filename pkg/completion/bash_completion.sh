@@ -196,12 +196,12 @@ __vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\'
 # __{{prog}}_literal_dir reports whether the word $1 ends in an open single
 # quote, and the directory of the text after that quote exists as it is. bash
 # completes that text alone, and then evaluates nothing. Before the quote may
-# stand plain text and closed quotes, $'...' and "..." without a backslash, and
-# "..." also without a "$" or a backtick.
+# stand plain text, $name and ${name}, and closed quotes: $'...' and "..."
+# without a backslash, and "..." also without a "$" or a backtick.
 __{{prog}}_literal_dir() {
     local __vinbero_completion_open=${1##*"'"}
     [[ $__vinbero_completion_open == */* && $__vinbero_completion_open != *\\* ]] || return 1
-    __{{prog}}_matches "${1%"'"*}" '^([^'\''"\\$`]|'\''[^'\'']*'\''|\$'\''[^'\''\\]*'\''|"[^"\\$`]*")*\$?$' &&
+    __{{prog}}_matches "${1%"'"*}" '^([^'\''"\\$`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|'\''[^'\'']*'\''|\$'\''[^'\''\\]*'\''|"[^"\\$`]*")*\$?$' &&
         [[ -d ${__vinbero_completion_open%/*} ]]
 }
 

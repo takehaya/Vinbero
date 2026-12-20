@@ -309,9 +309,9 @@ func TestRealTabRunsNoSubstitution(t *testing.T) {
 func TestRealTabCompletesFileNames(t *testing.T) {
 	const setup = "mkdir dir '${a-b}'; touch dir/unique-name '${a-b}/unique-name'; bindkey '^I' complete-word 2>/dev/null"
 	for _, sh := range interactiveShells() {
-		for _, dir := range []string{"dir", "~/dir", "$HOME/dir", "${HOME}/dir", "'${a-b}", "'${a-b}'", `\${a-b}`, `"\${a-b}"`, "$'${a-b}", "'.'/'${a-b}", `"."/'${a-b}`} {
-			if dir == "$'${a-b}" && sh.binary() == "zsh" {
-				continue // _files evaluates the text after "$'", as it did before
+		for _, dir := range []string{"dir", "~/dir", "$HOME/dir", "${HOME}/dir", "'${a-b}", "'${a-b}'", `\${a-b}`, `"\${a-b}"`, "$'${a-b}", "'.'/'${a-b}", `"."/'${a-b}`, "$HOME/'${a-b}"} {
+			if (dir == "$'${a-b}" || dir == "$HOME/'${a-b}") && sh.binary() == "zsh" {
+				continue // _files did not complete these before either, and evaluates the text after "$'"
 			}
 			t.Run(sh.name+"/"+dir, func(t *testing.T) {
 				line := testProg + " sid delete -- " + dir + "/uniq"
