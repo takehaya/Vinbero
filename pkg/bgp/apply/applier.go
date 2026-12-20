@@ -102,6 +102,9 @@ type Applier struct {
 	// on and drops every legacy binding's MUP traffic (legacyToFamilies
 	// does not synthesize MUP entries). Set from bgp.global.mup_default_allow.
 	mupDefaultAllow bool
+	// builtinBehaviors are the endpoint behaviors the applier recognizes;
+	// nil accepts every behavior. See WithBuiltinEndpointBehaviors.
+	builtinBehaviors map[uint16]struct{}
 	// MUP receive state, guarded by mupMu: the GoBGP RouteHandler goroutine
 	// applies routes (applyMUP), and VrfBgpService mutations re-reconcile
 	// installed downlinks when a binding's GTP4 source prefix changes
@@ -235,6 +238,7 @@ func (a *Applier) CleanupFIB() error {
 
 // Apply is the bgp.RouteHandler entry point.
 func (a *Applier) Apply(ev bgp.RouteEvent) {
+	ev = a.ignoreArgumentSIDOfUnknownBehavior(ev)
 	switch {
 	case ev.SRPolicy != nil:
 		a.srPolicy.apply(*ev.SRPolicy, ev.IsWithdraw)
