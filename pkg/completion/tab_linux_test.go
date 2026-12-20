@@ -83,7 +83,7 @@ func typeTab(t *testing.T, sh interactiveShell, setup, keys string) string {
 		loaded += ` && { declare -F _get_comp_words_by_ref || declare -F _comp_initialize; } >/dev/null`
 	}
 	if sh.binary() == "zsh" {
-		loaded = `(( $+functions[_` + testProg + `] ))`
+		loaded = `(( $+functions[_` + testProg + `] )) && [[ ${_comps[` + testProg + `]-} == _` + testProg + ` ]]`
 	}
 	term := startTerminal(t, dir, env, sh.setup+`eval "$COMPLETION_TEST_SCRIPT"`+"\n"+setup+"\n"+
 		loaded+` || : >"$HOME/setup-failed"`+"\n", path, sh.args...)

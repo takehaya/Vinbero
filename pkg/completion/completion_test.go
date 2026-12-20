@@ -207,8 +207,8 @@ func TestTabAfterDoubleDashDoesNotRunTheCommand(t *testing.T) {
 	}
 }
 
-// The words of the line are data: no comment, substitution, quoting or escape
-// in them may take effect on TAB.
+// The words of the line are data: no comment or substitution in them may take
+// effect on TAB, nor may a quote or an escape hide a "--" from the script.
 func TestTabDoesNotEvaluateTheLine(t *testing.T) {
 	for _, sh := range testShells() {
 		for _, rest := range [][]string{
