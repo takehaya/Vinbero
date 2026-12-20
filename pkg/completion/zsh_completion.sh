@@ -19,7 +19,7 @@ compdef _{{prog}} {{prog}}
 # itself before a backslash, before one of "/.,:%}", also with a "+" between,
 # before a blank in double quotes, and at the end of the word or of the quotes.
 # "$~", "$=" and "$^" are flags.
-__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|"([^"\\$`]|\\.)*")+$|^([^]['$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[/.,:%}'$' \t'']|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[/.,:%}]|\$\\.)+\$?$'
+__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|"([^"\\$`]|\\.)*")+$|^([^['$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[/.,:%}'$' \t'']|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[/.,:%}]|\$\\.)+\$?$'
 
 # Matches a word that _files would evaluate beyond $name, ${name} and
 # ${name[1]}: what quotes do not make literal.
