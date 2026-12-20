@@ -321,4 +321,7 @@ func TestBridgeMember_EnslavedRuntimeMembers(t *testing.T) {
 	if masterOf(t, "mem-r0") != taker.Attrs().Index {
 		t.Error("RemoveBridgeMember took the port out of the VRF")
 	}
+	if err := m.AddBridgeMember("br-rt", "mem-d0"); err == nil || masterOf(t, "mem-d0") != 0 {
+		t.Errorf("AddBridgeMember with a VRF of the bridge's name = %v", err)
+	}
 }
