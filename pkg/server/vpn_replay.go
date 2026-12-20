@@ -163,21 +163,27 @@ func (r *vpnReplayer) requestTrackedLocked() {
 		return
 	}
 	if r.running {
-		if !r.gaveUpAt.IsZero() {
-			// The cool-down ended while the one attempt allowed within it
-			// runs: what follows is a new series with its own budget, which
-			// a failure of that attempt does not spend (recordFailure hands
-			// it to the new series).
-			r.gaveUpAt = time.Time{}
-			r.attempts = 0
-			r.series++
-		}
+		r.cooldownOverLocked()
 		r.retryTracked = true
 		return
 	}
 	r.gaveUpAt = time.Time{}
 	r.dirtyTracked = true
 	r.startLocked()
+}
+
+// cooldownOverLocked is called with a worker running and the cool-down not
+// running (any more). If the cool-down ended while the one attempt allowed
+// within it runs, what follows is a new series with its own budget, which a
+// failure of that attempt does not spend (recordFailure hands it to the new
+// series).
+func (r *vpnReplayer) cooldownOverLocked() {
+	if r.gaveUpAt.IsZero() {
+		return
+	}
+	r.gaveUpAt = time.Time{}
+	r.attempts = 0
+	r.series++
 }
 
 // coolingLocked reports whether the last series gave up less than the
@@ -197,7 +203,8 @@ func (r *vpnReplayer) coolingLocked() bool {
 // A replay instead starts a series of its own, as request does, since the
 // routes it delivers again are delivered by nothing else. The tracked pass
 // alone starts one when none runs, except within the cool-down, where it is
-// one attempt whose failure starts the cool-down again.
+// one attempt whose failure starts the cool-down again; asked for after the
+// cool-down ended, while that attempt still runs, it starts a series.
 func (r *vpnReplayer) requestAfterFree(families []bgp.Family) {
 	if len(families) == 0 && r.tracked == nil {
 		return
@@ -218,6 +225,9 @@ func (r *vpnReplayer) requestAfterFree(families []bgp.Family) {
 	}
 	r.dirtyTracked = true
 	if r.running {
+		if !r.coolingLocked() {
+			r.cooldownOverLocked()
+		}
 		select {
 		case r.wake <- struct{}{}:
 		default:
