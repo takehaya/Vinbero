@@ -130,6 +130,20 @@ func TestHeadendForeignDeleteKeepsOwnerRecord(t *testing.T) {
 // another producer, is a missing entry and not a conflict. The record
 // stays; with the entry there, the conflict is reported.
 func TestHeadendDeleteExistedWithForeignOwnerRecord(t *testing.T) {
+	for _, exact := range []bool{true, false} {
+		t.Run(fmt.Sprintf("exact NextKey %v", exact), func(t *testing.T) {
+			if exact && !lpmNextKeyExact() {
+				t.Skip("NextKey of this kernel is not exact")
+			}
+			probed := lpmNextKeyExact
+			lpmNextKeyExact = func() bool { return exact }
+			t.Cleanup(func() { lpmNextKeyExact = probed })
+			testHeadendDeleteExistedWithForeignOwnerRecord(t)
+		})
+	}
+}
+
+func testHeadendDeleteExistedWithForeignOwnerRecord(t *testing.T) {
 	m := headendTestOps(t)
 	const broad, narrow = "2001:db8::/32", "2001:db8:1::/48"
 	entry := &HeadendEntry{Mode: 2, NumSegments: 1}
@@ -166,31 +180,6 @@ func TestHeadendDeleteExistedWithForeignOwnerRecord(t *testing.T) {
 	}
 }
 
-// On a kernel whose NextKey is not exact, a delete that conflicts with the
-// owner record of another producer reports the conflict without telling a
-// missing entry apart, which would take a walk per deleted prefix.
-func TestHeadendDeleteConflictWithoutExactNextKey(t *testing.T) {
-	m := headendTestOps(t)
-	exact := lpmNextKeyExact
-	lpmNextKeyExact = func() bool { return false }
-	t.Cleanup(func() { lpmNextKeyExact = exact })
-	const prefix = "2001:db8:1::/48"
-	if err := m.CreateHeadendV6(prefix, &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
-		t.Fatal(err)
-	}
-	key, err := BuildHeadendV6Key(0, prefix)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The record alone, as an interrupted delete leaves it.
-	if err := m.objs.HeadendV6Map.Delete(key); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.DeleteHeadendV6Existed(0, prefix, OwnerRPC); !errors.Is(err, ErrEntryOwnerMismatch) {
-		t.Errorf("delete with a foreign record: %v, want ErrEntryOwnerMismatch", err)
-	}
-}
-
 // The prune a full plugin reconcile runs scans the owner maps. It used to
 // scan under headendLifecycle, so every reconcile held up the writes of
 // other producers (BGP) for the whole scan. With nothing to remove it now
@@ -224,8 +213,9 @@ func TestHeadendPruneUnlistedScansWithoutTheLock(t *testing.T) {
 
 // headendKeyPresent matches a key exactly, as a walk of the keys would:
 // the first and the last key of the trie, a key between them, a key that
-// only a broader one covers, and a key of an empty trie. The walk it falls
-// back to on a kernel whose NextKey is not exact answers the same.
+// only a broader one covers, and a key of an empty trie. The walk, and the
+// walk that confirms a found key on a kernel whose NextKey is not exact,
+// answer the same.
 func TestHeadendKeyPresent(t *testing.T) {
 	for _, check := range []struct {
 		name    string
@@ -233,6 +223,12 @@ func TestHeadendKeyPresent(t *testing.T) {
 	}{
 		{"this kernel", headendKeyPresent[HeadendV4Key]},
 		{"walk", headendKeyListed[HeadendV4Key]},
+		{"NextKey not exact", func(m *ebpf.Map, k *HeadendV4Key) (bool, error) {
+			probed := lpmNextKeyExact
+			lpmNextKeyExact = func() bool { return false }
+			defer func() { lpmNextKeyExact = probed }()
+			return headendKeyPresent(m, k)
+		}},
 	} {
 		t.Run(check.name, func(t *testing.T) {
 			m := headendTestOps(t)

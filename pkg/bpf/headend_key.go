@@ -170,14 +170,11 @@ func deleteHeadendKey(main *ebpf.Map, owners *entryOwnerMap, key any, requester 
 // deleteHeadendExact is deleteHeadendKey for a caller that tells a missing
 // entry from a deleted one. An owner record of another producer without an
 // entry (what an interrupted delete leaves) is a missing entry too, not an
-// ownership conflict; the record stays for its owner. On a kernel whose
-// LPM NextKey is not exact (lpmNextKeyExact) telling the two apart takes
-// a walk of the keys, and a batch delete of many entries of another
-// producer would walk once per entry, so there every conflict with the
-// record is reported. The caller holds headendLifecycle.
+// ownership conflict; the record stays for its owner. The caller holds
+// headendLifecycle.
 func deleteHeadendExact[K comparable](main *ebpf.Map, owners *entryOwnerMap, key *K, requester OwnerTag, family string) (bool, error) {
 	existed, err := deleteHeadendKey(main, owners, key, requester, false, family)
-	if !errors.Is(err, ErrEntryOwnerMismatch) || !lpmNextKeyExact() {
+	if !errors.Is(err, ErrEntryOwnerMismatch) {
 		return existed, err
 	}
 	_, lookupErr := lookupHeadendExact(main, key, family)
@@ -214,12 +211,22 @@ func lookupHeadendExact[K comparable](main *ebpf.Map, key *K, family string) (*H
 // main, in a few lookups whatever the size of the trie. Unlike a lookup,
 // NextKey matches the key exactly: from a stored key it returns the key
 // after it in the trie's order, or ErrKeyNotExist after the last one, and
-// from any other key it returns the first key, which follows no key. On a
-// kernel whose NextKey is not exact (lpmNextKeyExact) it walks the keys.
+// from any other key it returns the first key, which follows no key. A
+// kernel whose NextKey is not exact (lpmNextKeyExact) may take a key that
+// is not stored for a stored one, but never the reverse, so there a key
+// it finds is confirmed by a walk of the keys and a key it does not find
+// is absent: an owner record without an entry costs no walk.
 func headendKeyPresent[K comparable](main *ebpf.Map, key *K) (bool, error) {
-	if !lpmNextKeyExact() {
-		return headendKeyListed(main, key)
+	present, err := headendKeyNext(main, key)
+	if err != nil || !present || lpmNextKeyExact() {
+		return present, err
 	}
+	return headendKeyListed(main, key)
+}
+
+// headendKeyNext is headendKeyPresent by NextKey alone, exact on a kernel
+// whose NextKey is exact.
+func headendKeyNext[K comparable](main *ebpf.Map, key *K) (bool, error) {
 	var next, first K
 	nextErr := main.NextKey(key, &next)
 	if nextErr != nil && !errors.Is(nextErr, ebpf.ErrKeyNotExist) {
