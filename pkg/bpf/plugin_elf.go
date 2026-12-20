@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 )
 
@@ -54,9 +55,10 @@ const (
 	// square of its size. The samples need less than 2 MiB.
 	maxPluginCopiedSize = 128 << 20
 	// maxPluginRelocatedNames bounds the bytes of names the parser hashes or
-	// compares as it relocates: for each relocation it looks up the name of
-	// the symbol, and for each load of an undefined symbol it compares that
-	// name with the name of every .kconfig variable. 4 GiB of them take about
+	// compares as it links: for each relocation, and for each call within a
+	// section (which names its target without a relocation), it looks up the
+	// name of the symbol, and for each load of an undefined symbol it compares
+	// that name with the name of every .kconfig variable. 4 GiB of them take about
 	// a tenth of a second; the samples take less than 1 MiB.
 	maxPluginRelocatedNames = 4 << 30
 )
@@ -111,7 +113,7 @@ func checkPluginELF(raw []byte) error {
 		return err
 	}
 	relocations := pluginRelocations(f)
-	variableNames, err := checkPluginSymbols(f, &copies, relocations)
+	variableNames, err := checkPluginSymbols(f, &copies, relocations+pluginInstructions(f))
 	if err != nil {
 		return err
 	}
@@ -202,7 +204,7 @@ func checkPluginSectionNames(raw []byte, copies *copyBudget) error {
 // for each program, and checks that variables lie inside their section: the
 // daemon writes its constants to where the symbol says. It returns the names
 // the parser may make variables of.
-func checkPluginSymbols(f *elf.File, copies *copyBudget, relocations int) (map[string]bool, error) {
+func checkPluginSymbols(f *elf.File, copies *copyBudget, lookups int) (map[string]bool, error) {
 	symtab := f.SectionByType(elf.SHT_SYMTAB)
 	if symtab == nil {
 		return nil, nil // the parser refuses the ELF
@@ -218,7 +220,7 @@ func checkPluginSymbols(f *elf.File, copies *copyBudget, relocations int) (map[s
 	if err := copies.take("symbol names", elfNameCopies*int(symtab.Size/elf.Sym64Size), longest); err != nil {
 		return nil, err
 	}
-	if err := checkRelocatedNames("symbol names", relocations, longest); err != nil {
+	if err := checkRelocatedNames("symbol names", lookups, longest); err != nil {
 		return nil, err
 	}
 	symbols, err := f.Symbols()
@@ -782,12 +784,24 @@ func pluginRelocations(f *elf.File) int {
 	return n
 }
 
-// checkRelocatedNames checks that names bytes of what for each of relocations
-// stay within maxPluginRelocatedNames.
-func checkRelocatedNames(what string, relocations, names int) error {
-	if names != 0 && relocations > maxPluginRelocatedNames/names {
-		return fmt.Errorf("%s: %d relocations each looking up %d bytes exceed the %d bytes the parser may look up in all",
-			what, relocations, names, maxPluginRelocatedNames)
+// pluginInstructions returns how many instructions the code sections hold,
+// counting each section header, as the parser does.
+func pluginInstructions(f *elf.File) int {
+	n := 0
+	for _, sec := range f.Sections {
+		if sec.Type == elf.SHT_PROGBITS && sec.Flags&elf.SHF_EXECINSTR != 0 {
+			n += int(sec.Size / asm.InstructionSize)
+		}
+	}
+	return n
+}
+
+// checkRelocatedNames checks that looking up names bytes of what lookups
+// times stays within maxPluginRelocatedNames.
+func checkRelocatedNames(what string, lookups, names int) error {
+	if names != 0 && lookups > maxPluginRelocatedNames/names {
+		return fmt.Errorf("%s: %d lookups of %d bytes each exceed the %d bytes the parser may look up in all",
+			what, lookups, names, maxPluginRelocatedNames)
 	}
 	return nil
 }

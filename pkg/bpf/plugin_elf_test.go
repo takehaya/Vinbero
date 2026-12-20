@@ -409,9 +409,10 @@ func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
 	}
 }
 
-// For each relocation the parser looks up the name of its symbol, and for a
-// load of an undefined symbol compares it with every .kconfig name. Long names
-// and many relocations held it for minutes.
+// For each relocation, and for each call within a section, the parser looks
+// up the name of a symbol, and for a load of an undefined symbol compares it
+// with every .kconfig name. Long names and many relocations or calls held it
+// for minutes.
 func TestLoadPluginCollectionSpec_RefusesRelocatedNames(t *testing.T) {
 	u8 := &btf.Int{Name: "u8", Size: 1}
 	// Room for 65536 relocations; the checks do not read them.
@@ -419,12 +420,15 @@ func TestLoadPluginCollectionSpec_RefusesRelocatedNames(t *testing.T) {
 	kconfig := btfSection(t, &btf.Datasec{Name: ".kconfig", Vars: slices.Repeat([]btf.VarSecinfo{{Type: &btf.Var{
 		Name: strings.Repeat("C", maxPluginKconfigName), Type: u8, Linkage: btf.ExternVar}}}, maxPluginKconfigVars)})
 	longSymbol := testSection{name: ".data.x", typ: elf.SHT_PROGBITS, symbol: strings.Repeat("s", 80<<10)}
+	// Room for 131072 instructions, each of which could call a function.
+	code := testSection{name: ".text", typ: elf.SHT_PROGBITS, flags: elf.SHF_EXECINSTR, data: make([]byte, 1<<20)}
 	for _, c := range []struct {
 		name, want string
 		sections   []testSection
 	}{
-		{"kconfig names", ".kconfig variable names: 65536 relocations", []testSection{kconfig, relocations}},
-		{"symbol names", "symbol names: 65536 relocations", []testSection{longSymbol, relocations}},
+		{"kconfig names", ".kconfig variable names: 65536 lookups", []testSection{kconfig, relocations}},
+		{"symbol names", "symbol names: 65536 lookups", []testSection{longSymbol, relocations}},
+		{"symbol names called", "symbol names: 131072 lookups", []testSection{longSymbol, code}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := LoadPluginCollectionSpec(buildELF(t, c.sections...))
