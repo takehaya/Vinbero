@@ -893,7 +893,7 @@ func removeRouteTarget(b *vrfbgp.Binding, fam, rt, direction string) error {
 	famKey := bgp.Family(fam)
 	fp, exists := b.Families[famKey]
 	if !exists {
-		return nil
+		return vrfbgp.ValidateRouteTarget(rt)
 	}
 	rt = vpnid.CanonicalRouteTarget(rt)
 	for i, existing := range fp.RouteTargets {

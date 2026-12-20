@@ -55,6 +55,12 @@ func TestRouteTargetEdits_DottedFourOctetAS(t *testing.T) {
 	if got := rts(); len(got) != 0 {
 		t.Fatalf("after the remove: %+v", got)
 	}
+	// The same typo under a family the binding does not declare.
+	if _, err := s.RemoveRouteTarget(context.Background(), connect.NewRequest(&v1.RemoveRouteTargetRequest{
+		VrfName: "a", Family: "vpnv6", Rt: "70000:65536",
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("removing 70000:65536 = %v, want InvalidArgument", err)
+	}
 	// Within one batch the entry an earlier op added is found too, before the
 	// binding is stored.
 	op := func(kind v1.RouteTargetOp_Kind, rt string) *v1.RouteTargetOp {
