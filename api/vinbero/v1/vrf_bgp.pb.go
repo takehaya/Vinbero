@@ -84,7 +84,8 @@ type VrfBgpBinding struct {
 	// expands these into the L3VPN families (vpnv4 + vpnv6) when families
 	// is empty; an EVPN policy must be declared under families. With families
 	// set, lists that disagree with them are refused; those of a binding read
-	// from the server may stay as they were read.
+	// from the server may stay as they were read, unless every family is
+	// removed: empty them too then, or they are expanded.
 	// TODO: drop in P2 and add `reserved 2, 3;` to prevent reuse.
 	ImportRts      []string `protobuf:"bytes,2,rep,name=import_rts,json=importRts,proto3" json:"import_rts,omitempty"`
 	ExportRts      []string `protobuf:"bytes,3,rep,name=export_rts,json=exportRts,proto3" json:"export_rts,omitempty"`

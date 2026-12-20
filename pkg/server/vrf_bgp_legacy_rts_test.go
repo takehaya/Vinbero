@@ -71,6 +71,18 @@ func TestBindingLegacyListsMustAgreeWithFamilies(t *testing.T) {
 	}
 }
 
+// A new binding may carry both forms when they say the same.
+func TestBindAcceptsAgreeingLegacyLists(t *testing.T) {
+	s := bindForRPC(t, "vrf1", map[string]*v1.VrfBgpFamily{"vpnv4": {}})
+	resp, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{{
+		VrfName: "new", ImportRts: []string{"65000:2", "65000:1"}, ExportRts: []string{"65000:1"},
+		Families: map[string]*v1.VrfBgpFamily{"evpn": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:1"}, {Rt: "65000:2", Direction: "import"}}}},
+	}}}))
+	if err != nil || len(resp.Msg.GetErrors()) != 0 || len(resp.Msg.GetBound()) != 1 {
+		t.Fatalf("VrfBgpBind: %v, %v, want the binding accepted", resp, err)
+	}
+}
+
 // A refused bind of a VRF that has no binding yet creates neither the binding
 // nor the VRF object.
 func TestBindRefusedForLegacyListsCreatesNothing(t *testing.T) {

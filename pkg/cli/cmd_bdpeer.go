@@ -84,7 +84,7 @@ func bdPeerCommand() *cli.Command {
 				Usage: "Delete BD peers (requires --yes)",
 				Flags: []cli.Flag{
 					confirmFlag(),
-					&cli.UintFlag{Name: "bd-id", Usage: "Only flush this BD (default: all BDs; 0 is refused)"},
+					&cli.UintFlag{Name: "bd-id", Usage: "Only flush this BD; 0 is refused", DefaultText: "all BDs"},
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)

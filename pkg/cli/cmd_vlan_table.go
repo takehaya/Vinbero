@@ -82,7 +82,7 @@ func vlanTableCommand() *cli.Command {
 				Usage: "Delete VLAN cross-connect entries (requires --yes)",
 				Flags: []cli.Flag{
 					confirmFlag(),
-					&cli.UintFlag{Name: "table-id", Usage: "Only flush this table (default: all tables; 0 is refused)"},
+					&cli.UintFlag{Name: "table-id", Usage: "Only flush this table; 0 is refused", DefaultText: "all tables"},
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
