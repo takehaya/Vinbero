@@ -153,7 +153,9 @@ const (
 // is fenced if it has an input policy, and then owes the removal. fault,
 // unless empty, is the cause a holder with an input policy shows as its
 // input fault from then on. It is recorded in the same step, so that a loss
-// landing while the death waits for applyMu does not replace it.
+// landing while the death waits for applyMu does not replace it. The input
+// closes before that wait: what waits for applyMu too (a group repair)
+// writes nothing more.
 func (p *PluginOps) die(fault string) deathOutcome {
 	p.mu.Lock()
 	switch p.gen {
@@ -162,6 +164,7 @@ func (p *PluginOps) die(fault string) deathOutcome {
 		p.mu.Unlock()
 		return deathRecorded
 	case genTakingOver, genHolds:
+		p.inputReady = false
 	default:
 		p.mu.Unlock()
 		return deathNone

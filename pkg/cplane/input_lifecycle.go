@@ -19,7 +19,7 @@ func (p *PluginOps) holdInputReplay() {
 
 // beginInputReplay starts a replay's input afresh. The worker of a dead
 // plugin still reaches a replay queued before the death: it changes
-// nothing (see markInputLost).
+// nothing (see failedAfterStopLocked).
 func (p *PluginOps) beginInputReplay() {
 	if !p.strictInputs {
 		return
@@ -80,14 +80,25 @@ func (p *PluginOps) noteInputLoss() { p.markInputLost(false) }
 // group is removed.
 func (p *PluginOps) noteStrictInputLoss() { p.markInputLost(true) }
 
-// markInputLost marks the input lost, unless the plugin is dead. A dead
-// plugin's input state is final: the fault stays what it died of, and no
-// cleanup becomes owed, since the death removes everything and nothing
-// would pay one owed after that. The state is read under p.mu, which the
-// death takes too: a caller's own look at it (isDead) may be out of date.
+// failedAfterStopLocked reports whether an input loss or failure reached a
+// dead or retired generation, whose input state is final: the fault stays
+// what it died of, and no cleanup becomes owed, since nothing would pay one
+// any more (a death has its own, a retired owner is its successor's). It
+// only makes a takeover unclean, so that the successor, or a registration
+// over state a failed unregistration left, flushes. A caller's own look at
+// the state (isDead) may be out of date by now; this one is not, as every
+// move takes p.mu too. The caller holds p.mu.
+func (p *PluginOps) failedAfterStopLocked() bool {
+	if !p.gen.dead() && !p.gen.fenced() {
+		return false
+	}
+	p.handoffUnclean = true
+	return true
+}
+
 func (p *PluginOps) markInputLost(strict bool) {
 	p.mu.Lock()
-	if !p.strictInputs || p.gen.dead() {
+	if !p.strictInputs || p.failedAfterStopLocked() {
 		p.mu.Unlock()
 		return
 	}
@@ -129,15 +140,15 @@ func (p *PluginOps) failInputSparing(reason string) error {
 	return p.failInputAs(reason, false)
 }
 
-// failInputAs changes nothing on a dead plugin (see markInputLost), whose
-// worker still prepares and delivers what was queued before the death.
+// failInputAs also runs on a dead plugin, whose worker still prepares and
+// delivers what was queued before the death.
 func (p *PluginOps) failInputAs(reason string, strict bool) error {
 	if !p.strictInputs {
 		return nil
 	}
 	p.applyMu.Lock()
 	p.mu.Lock()
-	if p.gen.dead() {
+	if p.failedAfterStopLocked() {
 		p.mu.Unlock()
 		p.applyMu.Unlock()
 		return nil

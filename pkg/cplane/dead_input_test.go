@@ -3,13 +3,17 @@ package cplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // routeSequence is the sequence of the batch's first event if it is a
@@ -44,7 +48,9 @@ func TestReplayQueuedBeforeTheDeathKeepsTheFault(t *testing.T) {
 		t.Run(loss.String(), func(t *testing.T) {
 			m, src, _, p, r0 := lossSources(t, loss)
 			const routes = maxRestarts + 3
-			replayed, queued := false, true
+			// The snapshot may still be queuing the replay when the test
+			// reads these.
+			var replayed, late atomic.Bool
 			hold, held := make(chan struct{}), make(chan struct{})
 			p.worker.submitBarrier(func() {
 				close(held)
@@ -53,7 +59,9 @@ func TestReplayQueuedBeforeTheDeathKeepsTheFault(t *testing.T) {
 				prepare := p.worker.prepare
 				p.worker.prepare = func(batch *v1.PluginEventBatch) (*v1.PluginEventBatch, error) {
 					if routeSequence(batch) == 0 {
-						replayed = replayed || p.isDead()
+						if p.isDead() {
+							replayed.Store(true)
+						}
 						return prepare(batch)
 					}
 					failed++
@@ -61,12 +69,13 @@ func TestReplayQueuedBeforeTheDeathKeepsTheFault(t *testing.T) {
 						// The last failure: the replay is queued behind
 						// the routes that are left.
 						deadline := time.Now().Add(10 * time.Second)
-						for len(p.worker.queue) <= routes-failed && queued {
-							queued = time.Now().Before(deadline)
+						for len(p.worker.queue) <= routes-failed && !late.Load() {
+							late.Store(time.Now().After(deadline))
 							time.Sleep(time.Millisecond)
 						}
 					}
-					p.worker.handler = func(context.Context, []byte) ([]byte, error) { return nil, errors.New("route trap") }
+					n := failed
+					p.worker.handler = func(context.Context, []byte) ([]byte, error) { return nil, fmt.Errorf("route trap %d", n) }
 					return prepare(batch)
 				}
 			})
@@ -76,12 +85,12 @@ func TestReplayQueuedBeforeTheDeathKeepsTheFault(t *testing.T) {
 			}
 			close(hold)
 			waitFor(t, "the death", p.isDead)
-			waitFor(t, "the worker to catch up", p.worker.caughtUp)
+			waitFor(t, "the replay to be prepared after the death", replayed.Load)
 			onWorker(t, p, func() {})
-			if !queued || !replayed {
-				t.Fatalf("setup: replay queued before the death %t, prepared after it %t", queued, replayed)
+			if late.Load() {
+				t.Fatal("setup: the replay was not queued before the death")
 			}
-			wantStopped(t, m, p.name, "route trap")
+			wantStopped(t, m, p.name, fmt.Sprintf("route trap %d", maxRestarts+1))
 		})
 	}
 }
@@ -100,6 +109,12 @@ func TestInputFailureAfterTheDeathChangesNothing(t *testing.T) {
 		// A drop read the plugin as running just before it died
 		// (dropInput), so it marks the loss after the death.
 		{"queue drop", func(_ *testing.T, _ *Manager, p *plugin) { p.ops.noteInputLoss() }},
+		// The same while an unregistration that fails is under way.
+		{"queue drop during an unregistration", func(_ *testing.T, _ *Manager, p *plugin) {
+			p.ops.retire()
+			p.ops.noteInputLoss()
+			p.ops.removalFailed()
+		}},
 		{"tracker over its bound", func(_ *testing.T, m *Manager, p *plugin) {
 			p.input.sources.mu.Lock()
 			p.input.sources.lossOwed = true
@@ -170,26 +185,115 @@ func TestLossWhileThePluginDiesKeepsTheCause(t *testing.T) {
 		t.Run(loss.String(), func(t *testing.T) {
 			m, _, _, p, _ := lossSources(t, loss)
 			m.applyMu.Lock()
+			unlock := sync.OnceFunc(m.applyMu.Unlock)
+			defer unlock()
 			p.worker.submitBarrier(func() {
 				m.mu.Lock()
 				p.restarts = maxRestarts
 				m.mu.Unlock()
 				p.worker.onFail(errors.New("injected failure"))
 			})
-			waitFor(t, "the last failure", func() bool {
-				m.mu.Lock()
-				defer m.mu.Unlock()
-				return p.restarts > maxRestarts
+			// The stop closes the input before it waits for the lock, so a
+			// group repair waiting for it too writes nothing more.
+			waitFor(t, "the stop to close the input", func() bool {
+				ready, _, _ := p.ops.InputState()
+				return !ready
 			})
-			// Give the worker time to reach the apply lock. A shorter wait
-			// cannot fail the test, only make it miss the window.
-			time.Sleep(50 * time.Millisecond)
+			if p.isDead() {
+				t.Error("stopped while a host operation held the apply lock")
+			}
 			p.worker.onDrop(m.routeBatch(vpnPath(t, "10.1.0.0/24", "fd00:2::99")))
-			m.applyMu.Unlock()
+			unlock()
 			waitFor(t, "the death", p.isDead)
 			onWorker(t, p, func() {})
 			p.input.sweeper.waitIdle()
 			wantStopped(t, m, p.name, "injected failure")
 		})
 	}
+}
+
+// A loss that reaches a plugin whose unregistration could not remove its
+// state, having read it as running before, leaves its stats alone, and the
+// next registration still flushes what is left.
+func TestLossAfterAFailedUnregistrationMakesTheTakeoverFlush(t *testing.T) {
+	m, _, ops, _, p := deadSetup(t, BackendNative)
+	ops.failDelete("10.1.0.0/24")
+	if err := m.Unregister(context.Background(), p.name); err == nil {
+		t.Fatal("an unregistration whose flush failed succeeded")
+	}
+	if p.ops.hasStrictInputFault() {
+		t.Fatal("setup: the takeover flushes without a loss")
+	}
+	p.ops.noteInputLoss()
+	if _, fault, pending := p.ops.InputState(); fault != "" || pending {
+		t.Fatalf("the loss left fault %q, cleanup pending %t", fault, pending)
+	}
+	if !p.ops.hasStrictInputFault() {
+		t.Fatal("a registration would keep what the failed unregistration left")
+	}
+}
+
+// secondListFails fails the second read of the headends' owners once
+// armed: the first removal after that succeeds, the next one fails.
+type secondListFails struct {
+	*fakeHeadendOps
+	armed atomic.Bool
+	calls atomic.Int32
+}
+
+func (f *secondListFails) ListHeadendV4Owners() (map[string]bpf.OwnerTag, error) {
+	if f.armed.Load() && f.calls.Add(1) == 2 {
+		return nil, errors.New("injected read failure")
+	}
+	return f.fakeHeadendOps.ListHeadendV4Owners()
+}
+
+// The worker's timer and the sweeper both retry a stopped plugin's removal.
+// When they meet, the one that succeeds ends it: the other does not remove
+// again, where a failure would leave the cleanup pending for good.
+func TestConcurrentRetriesEndTheDeadCleanupOnce(t *testing.T) {
+	ops := &secondListFails{fakeHeadendOps: newFakeHeadendOps()}
+	src := newFakeSource()
+	m, err := NewManager(ManagerConfig{AllowNative: true, Source: src, Claims: newFakeClaims(), Headend: ops,
+		EncapSource: testEncapSource, LocatorInfo: testLocators(), VRFBindings: testBindings()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close(context.Background()) })
+	if err := m.Register(context.Background(), lossRegistration(v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP, 0)); err != nil {
+		t.Fatal(err)
+	}
+	p := current(m)
+	waitDelivered(t, m, p.name)
+	for _, r := range resyncRoutes(t, 2) {
+		src.emit(p.name, r)
+	}
+	waitDelivered(t, m, p.name)
+	ops.failDelete("10.1.0.0/24")
+	kill(t, m, p)
+	if p.ops.generation() != genDeadRemoving {
+		t.Fatal("setup: the removal did not fail")
+	}
+	clearDeleteFailure(ops.fakeHeadendOps)
+	// Keep the plugin's own sweeper out of it.
+	p.input.sweeper.close()
+	m.applyMu.Lock()
+	ops.armed.Store(true)
+	var retries sync.WaitGroup
+	retries.Go(p.ops.RetryPending)      // the worker's timer
+	retries.Go(p.ops.retryInputCleanup) // the sweeper
+	// Both wait for the lock now. Taken again after they waited a while, it
+	// goes to them in turn, so the second retry gets it as soon as the
+	// first lets go of it.
+	time.Sleep(5 * time.Millisecond)
+	m.applyMu.Unlock()
+	m.applyMu.Lock()
+	time.Sleep(5 * time.Millisecond)
+	m.applyMu.Unlock()
+	retries.Wait()
+	ops.armed.Store(false)
+	if p.ops.generation() != genDeadRemoved {
+		t.Fatalf("after the retries: state %d, want removed", p.ops.generation())
+	}
+	wantStopped(t, m, p.name, "injected failure")
 }
