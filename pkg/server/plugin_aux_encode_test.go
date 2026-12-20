@@ -480,9 +480,11 @@ func TestEncodeTypePastTheEnd(t *testing.T) {
 	}
 }
 
-// The object form of a prefix takes what the string form takes. A length of
-// 129 matches nothing and a missing one matches everything, so either turns a
-// filter into something else than what was written.
+// The object form of a prefix needs what the string form always has: both
+// fields, and a length within the address. A length of 129 matches nothing and
+// a missing one matches everything, so either turns a filter into something
+// else than what was written. Its addr is checked as a field of the address
+// type is, which takes an IPv4-mapped IPv6 address the string form refuses.
 func TestEncode_PrefixObject(t *testing.T) {
 	for _, c := range []struct {
 		prefix *btf.Struct
