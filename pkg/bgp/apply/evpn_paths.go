@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"go.uber.org/zap"
@@ -48,7 +49,6 @@ func (k evpnRouteKey) fdb() evpnFdbKey {
 func (k evpnRouteKey) mcast() evpnMcastKey {
 	return evpnMcastKey{rd: k.rd, etag: k.etag, origin: k.ip}
 }
-func (k evpnRouteKey) esNLRI() esNLRIKey { return esNLRIKey{rd: k.rd, esi: k.esi} }
 func (k evpnRouteKey) eviAD() evpnEviADKey {
 	return evpnEviADKey{rd: k.rd, esi: k.esi, etag: k.etag}
 }
@@ -78,27 +78,94 @@ func (t *evpnTable) findPath(k evpnRouteKey, src bgp.PathSource) (int, bool) {
 	})
 }
 
-// setPath records the route src announces for k, in place of its earlier one.
-func (t *evpnTable) setPath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNRoute) {
+// replacePath records r as the route src announces for k, or that src announces
+// none when r is nil, and returns the one it announced before (nil without one).
+func (t *evpnTable) replacePath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNRoute) *bgp.EVPNRoute {
+	var old *bgp.EVPNRoute
 	i, known := t.findPath(k, src)
 	if known {
+		old = t.paths[k][i].route
+	}
+	switch {
+	case known && r != nil:
 		t.paths[k][i].route = r
-		return
+	case known:
+		t.paths[k] = slices.Delete(t.paths[k], i, i+1)
+		if len(t.paths[k]) == 0 {
+			delete(t.paths, k)
+			t.countAD(k, -1)
+		}
+	case r != nil:
+		if len(t.paths[k]) == 0 {
+			t.countAD(k, 1)
+		}
+		t.paths[k] = slices.Insert(t.paths[k], i, evpnPath{source: src, route: r})
 	}
-	t.paths[k] = slices.Insert(t.paths[k], i, evpnPath{source: src, route: r})
+	t.indexRT2(k, r)
+	t.indexRT2(k, old)
+	return old
 }
 
-// dropPath forgets the route src announced for k.
-func (t *evpnTable) dropPath(k evpnRouteKey, src bgp.PathSource) {
-	t.dropPaths(k, func(p evpnPath) bool { return p.source == src })
+// countAD counts the Ethernet A-D NLRIs with a path, for adTableFull.
+func (t *evpnTable) countAD(k evpnRouteKey, n int) {
+	switch {
+	case k.perES():
+		t.perESRoutes += n
+	case k.typ == bgp.EVPNRouteTypeEthernetAD:
+		t.perEVIRoutes += n
+	}
 }
 
-func (t *evpnTable) dropPaths(k evpnRouteKey, gone func(evpnPath) bool) {
-	if left := slices.DeleteFunc(t.paths[k], gone); len(left) > 0 {
-		t.paths[k] = left
+// adTableFull reports whether k is an Ethernet A-D NLRI without a path and
+// there is no room for another one. Further paths of a known NLRI do not
+// count: a second route reflector must not halve the table.
+func (t *evpnTable) adTableFull(k evpnRouteKey) bool {
+	if len(t.paths[k]) > 0 {
+		return false
+	}
+	if k.perES() {
+		return t.perESRoutes >= maxTrackedESADs
+	}
+	return t.perEVIRoutes >= maxTrackedEviADs
+}
+
+// esMemberOf is the attachment r is about, and whether it names one: a
+// single-homed MAC has no ESI.
+func esMemberOf(r *bgp.EVPNRoute) (esMemberKey, bool) {
+	return esMemberKey{esi: r.ESI, pe: r.NextHop}, r.ESI != ([bpf.ESILen]byte{}) && r.NextHop != ""
+}
+
+// indexRT2 brings rt2ByES in line for k after a path with route r was added
+// or removed. The mark of a departed PE goes with the last RT2 path over it.
+func (t *evpnTable) indexRT2(k evpnRouteKey, r *bgp.EVPNRoute) {
+	if r == nil || k.typ != bgp.EVPNRouteTypeMACIP {
 		return
 	}
-	delete(t.paths, k)
+	m, ok := esMemberOf(r)
+	if !ok {
+		return
+	}
+	if slices.ContainsFunc(t.paths[k], func(p evpnPath) bool { return p.route.ESI == m.esi && p.route.NextHop == m.pe }) {
+		if t.rt2ByES[m] == nil {
+			t.rt2ByES[m] = make(map[evpnRouteKey]struct{})
+		}
+		t.rt2ByES[m][k] = struct{}{}
+		return
+	}
+	delete(t.rt2ByES[m], k)
+	if len(t.rt2ByES[m]) == 0 {
+		delete(t.rt2ByES, m)
+		delete(t.esWithdrawn, m)
+	}
+}
+
+// departed reports whether r is an RT2 over an attachment its PE withdrew.
+func (t *evpnTable) departed(r *bgp.EVPNRoute) bool {
+	if r.Type != bgp.EVPNRouteTypeMACIP {
+		return false
+	}
+	_, gone := t.esWithdrawn[esMemberKey{esi: r.ESI, pe: r.NextHop}]
+	return gone
 }
 
 // applyEVPNPath records or forgets the path ev's source sent for an RT1, RT2
@@ -110,21 +177,22 @@ func (t *evpnTable) dropPaths(k evpnRouteKey, gone func(evpnPath) bool) {
 // that path whatever next hop it names, and leaves the other sources' alone.
 // Caller holds evpnMu.
 func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
-	r, k := ev.EVPN, evpnRouteKeyOf(ev.EVPN)
+	k, r := evpnRouteKeyOf(ev.EVPN), ev.EVPN
+	withdrawnPE := ""
 	if ev.IsWithdraw {
-		a.evpn.dropPath(k, ev.Source)
-		a.syncEVPNRoute(k, r.NextHop)
-		return
-	}
-	if _, err := a.resolveEVPNRoute(k, r); err != nil {
-		a.evpn.dropPath(k, ev.Source)
+		r, withdrawnPE = nil, ev.EVPN.NextHop
+	} else if _, err := a.resolveEVPNRoute(k, r); err != nil {
 		a.logger.Warn("EVPN route is not usable; dropping it and the one its source sent before",
 			zap.Uint8("route_type", uint8(r.Type)), zap.String("rd", r.RD), zap.String("mac", r.MAC),
 			zap.String("next_hop", r.NextHop), zap.Stringer("source", ev.Source), zap.Error(err))
-	} else {
-		a.evpn.setPath(k, ev.Source, r)
+		r = nil
 	}
-	a.syncEVPNRoute(k, "")
+	old := a.evpn.replacePath(k, ev.Source, r)
+	if k.perES() {
+		a.syncEVPNPerES(k, ev.Source, old, r, withdrawnPE)
+		return
+	}
+	a.syncEVPNRoute(k, r != nil)
 }
 
 // resolveEVPNRoute checks that r, a route of NLRI k, can be acted on, and
@@ -159,72 +227,140 @@ func (a *Applier) resolveEVPNRoute(k evpnRouteKey, r *bgp.EVPNRoute) (uint16, er
 	return bdID, nil
 }
 
-// adTableFull reports whether k is an Ethernet A-D NLRI the ledgers do not
-// hold and have no room for.
-func (t *evpnTable) adTableFull(k evpnRouteKey) bool {
-	if k.perES() {
-		_, known := t.esADByNLRI[k.esNLRI()]
-		return !known && len(t.esADByNLRI) >= maxTrackedESADs
-	}
-	_, known := t.eviAD[k.eviAD()]
-	return !known && len(t.eviAD) >= maxTrackedEviADs
-}
-
-// syncEVPNRoute installs the preferred path of k, or removes k's state when
-// no path is left. A recorded path that no binding imports any more is passed
-// over. withdrawnPE is the next hop of the withdrawal that led here, if one
-// did. Caller holds evpnMu.
-func (a *Applier) syncEVPNRoute(k evpnRouteKey, withdrawnPE string) {
+// preferredEVPNPath picks the path of k to install: the first one in order
+// that can be acted on. A recorded path that no binding imports any more is
+// passed over. So is an RT2 over an attachment its PE withdrew, unless there is
+// no other one and the segment's aliasing group still forwards for the MAC.
+func (a *Applier) preferredEVPNPath(k evpnRouteKey) (*bgp.EVPNRoute, uint16) {
+	var covered *bgp.EVPNRoute
+	var coveredBD uint16
 	for _, p := range a.evpn.paths[k] {
-		if bdID, err := a.resolveEVPNRoute(k, p.route); err == nil {
-			a.installEVPNRoute(k, p.route, bdID)
-			return
+		bdID, err := a.resolveEVPNRoute(k, p.route)
+		switch {
+		case err != nil:
+		case !a.evpn.departed(p.route):
+			return p.route, bdID
+		case covered == nil && a.esGroupCovers(esDestKey{bdID: bdID, esi: p.route.ESI}):
+			covered, coveredBD = p.route, bdID
 		}
 	}
-	a.removeEVPNRoute(k, withdrawnPE)
+	return covered, coveredBD
 }
 
-func (a *Applier) installEVPNRoute(k evpnRouteKey, r *bgp.EVPNRoute, bdID uint16) {
-	switch {
-	case k.typ == bgp.EVPNRouteTypeMACIP:
-		a.installEVPNMacIP(k.fdb(), r, bdID)
-	case k.typ == bgp.EVPNRouteTypeInclusiveMulticast:
-		a.installEVPNMcast(k.mcast(), r, bdID)
-	case k.perES():
-		a.installEVPNPerESAD(k.esNLRI(), r)
+// syncEVPNRoute installs the preferred path of k, or removes k's state when it
+// has none. announced says that an advertisement led here: a MAC it changes
+// moves to it, as the latest word on where the host is. A path that only takes
+// over from another one of its NLRI moves no MAC that was installed from a
+// different NLRI since. It reports whether the state is as it should be.
+// Caller holds evpnMu.
+func (a *Applier) syncEVPNRoute(k evpnRouteKey, announced bool) bool {
+	r, bdID := a.preferredEVPNPath(k)
+	if r == nil {
+		return a.removeEVPNRoute(k)
+	}
+	switch k.typ {
+	case bgp.EVPNRouteTypeMACIP:
+		return a.installEVPNMacIP(k.fdb(), r, bdID, announced)
+	case bgp.EVPNRouteTypeInclusiveMulticast:
+		return a.installEVPNMcast(k.mcast(), r, bdID)
 	default:
 		a.installEVPNPerEVIAD(k.eviAD(), r, bdID)
+		return true
 	}
 }
 
-// removeEVPNRoute removes what the ledgers hold for k. A withdrawal may carry
-// no attributes (MP_UNREACH has the NLRI only), so everything comes from the
-// ledgers; an NLRI they do not hold is a no-op, but for withdrawnPE of a
-// per-ES Ethernet A-D.
-func (a *Applier) removeEVPNRoute(k evpnRouteKey, withdrawnPE string) {
-	switch {
-	case k.typ == bgp.EVPNRouteTypeMACIP:
-		if st, ok := a.evpn.fdb[k.fdb()]; ok {
-			a.withdrawEVPNMac(k.fdb(), st)
-		}
-	case k.typ == bgp.EVPNRouteTypeInclusiveMulticast:
-		if pk, ok := a.evpn.mcast[k.mcast()]; ok {
-			a.withdrawEVPNMcast(k.mcast(), pk)
-		}
-	case k.perES():
-		a.withdrawEVPNPerESAD(k.esNLRI(), withdrawnPE)
+// removeEVPNRoute removes what the ledgers hold for k, and reports whether
+// nothing is left. A withdrawal may carry no attributes (MP_UNREACH has the
+// NLRI only), so everything comes from the ledgers; an NLRI they do not hold is
+// a no-op.
+func (a *Applier) removeEVPNRoute(k evpnRouteKey) bool {
+	switch k.typ {
+	case bgp.EVPNRouteTypeMACIP:
+		st, ok := a.evpn.fdb[k.fdb()]
+		return !ok || a.withdrawEVPNMac(k.fdb(), st)
+	case bgp.EVPNRouteTypeInclusiveMulticast:
+		pk, ok := a.evpn.mcast[k.mcast()]
+		return !ok || a.withdrawEVPNMcast(k.mcast(), pk)
 	default:
 		a.withdrawEVPNPerEVIAD(k.eviAD())
+		return true
 	}
 }
 
-// massWithdrawEVPNMac removes a MAC that a per-ES withdrawal covers (RFC 7432
-// §8.2). The RT2 paths over the departed PE's attachment are forgotten with
-// it: otherwise the withdrawal of one source's copy, which follows, would
-// install the MAC again over another source's copy. A path over another PE
-// takes the MAC over. Caller holds evpnMu.
-func (a *Applier) massWithdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) {
-	k := fk.route()
-	a.evpn.dropPaths(k, func(p evpnPath) bool { return p.route.NextHop == st.pe && p.route.ESI == st.esi })
-	a.syncEVPNRoute(k, "")
+// syncEVPNPerES brings a segment in line after src's path for the per-ES
+// Ethernet A-D NLRI k went from old to r (either may be nil). Unlike the other
+// types no path is preferred here: a PE is attached to the segment while any
+// path of any per-ES route names it, whatever RDs and next hops the others
+// carry, and its withdrawal of the last one is the mass withdraw of RFC 7432
+// §8.2.
+//
+// withdrawnPE is the next hop a synthetic withdrawal carries; it stands in for
+// a path that is not recorded. The wire's withdrawals have none, and then there
+// is no saying whose attachment it was. Caller holds evpnMu.
+func (a *Applier) syncEVPNPerES(k evpnRouteKey, src bgp.PathSource, old, r *bgp.EVPNRoute, withdrawnPE string) {
+	id := esADPath{rd: k.rd, source: src}
+	was := esMemberKey{esi: k.esi, pe: withdrawnPE}
+	if old != nil {
+		was.pe = old.NextHop
+		delete(a.evpn.esAD[was], id)
+	}
+	if r != nil {
+		a.attachES(esMemberKey{esi: k.esi, pe: r.NextHop}, id, r.SingleActive)
+	}
+	if was.pe != "" && len(a.evpn.esAD[was]) == 0 {
+		delete(a.evpn.esAD, was)
+		a.detachES(was)
+	} else if old != nil && r == nil {
+		// The Single-Active bit may have gone with the path.
+		a.reconcileESDestsForESI(k.esi)
+	}
+}
+
+// attachES records path id's statement that m's PE is attached. The MACs its
+// withdrawal had taken away come back with it: BGP does not send their
+// unchanged RT2s again.
+func (a *Applier) attachES(m esMemberKey, id esADPath, singleActive bool) {
+	if a.evpn.esAD[m] == nil {
+		a.evpn.esAD[m] = make(map[esADPath]bool)
+	}
+	a.evpn.esAD[m][id] = singleActive
+	_, returned := a.evpn.esWithdrawn[m]
+	delete(a.evpn.esWithdrawn, m)
+	a.reconcileESDestsForESI(m.esi)
+	if returned {
+		a.syncRT2sOver(m)
+	}
+}
+
+// detachES is the mass withdraw of one {ESI, PE}. The segment's groups shrink
+// first, so a MAC whose bridge domain still has a live aliasing group stays
+// where it is: forwarding converges onto the surviving PEs at group level, and
+// the departed PE's MACs go as their own withdrawals arrive, or when the group
+// dissolves. The others are torn down here, or move to a path over another PE:
+// one route instead of thousands. The mark covers every RT2 path over the
+// attachment, the installed one or not, so none of them takes a MAC over while
+// the PE is away. Caller holds evpnMu.
+func (a *Applier) detachES(m esMemberKey) {
+	if len(a.evpn.rt2ByES[m]) > 0 {
+		a.evpn.esWithdrawn[m] = struct{}{}
+	}
+	a.reconcileESDestsForESI(m.esi)
+	before := len(a.evpn.fdb)
+	a.syncRT2sOver(m)
+	a.logger.Info("EVPN mass withdraw", zap.String("pe", m.pe), zap.Int("macs", before-len(a.evpn.fdb)))
+}
+
+// syncRT2sOver syncs every RT2 that has a path over m.
+func (a *Applier) syncRT2sOver(m esMemberKey) {
+	for _, k := range slices.Collect(maps.Keys(a.evpn.rt2ByES[m])) {
+		a.syncEVPNRoute(k, false)
+	}
+}
+
+// esGroupCovers reports whether the aliasing group of dk forwards for the MACs
+// of its segment. installed != nil: the group write is known good. A dest whose
+// last reconcile failed may still list a withdrawn PE, so it does not count.
+func (a *Applier) esGroupCovers(dk esDestKey) bool {
+	d := a.evpn.esDests[dk]
+	return d != nil && d.active && d.installed != nil
 }

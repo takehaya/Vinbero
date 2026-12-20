@@ -172,26 +172,29 @@ type evpnTable struct {
 	macsByES map[esMemberKey]map[evpnFdbKey]struct{}
 
 	// Aliasing state (see evpn_alias.go), guarded by evpnMu like fdb.
-	// esAD records each PE's per-ES Ethernet A-D (value: the Single-Active
-	// bit -- true forbids aliasing), eviAD each per-EVI A-D contribution,
-	// esDests the programmed group per {bd, ESI}, and macContribs the RT2
-	// ledger entries sharing one data-plane {bd, MAC} key.
-	esAD map[esMemberKey]bool
-	// esADByNLRI maps a per-ES NLRI ({RD, ESI}) to the PE it last named,
-	// so a re-advertisement under a new next hop -- an implicit replace,
-	// the NLRI identity carries no PE -- drops the old PE's contribution.
-	esADByNLRI  map[esNLRIKey]string
-	eviAD       map[evpnEviADKey]eviADState
-	esDests     map[esDestKey]*esDest
-	macContribs map[macDPKey]map[evpnFdbKey]struct{}
+	// esAD records the per-ES Ethernet A-D paths that attach each PE to a
+	// segment (value: the Single-Active bit -- true forbids aliasing), eviAD
+	// each per-EVI A-D contribution, esDests the programmed group per {bd,
+	// ESI}, and macContribs the RT2 ledger entries sharing one data-plane {bd,
+	// MAC} key.
+	esAD map[esMemberKey]map[esADPath]bool
+	// perESRoutes and perEVIRoutes count the Ethernet A-D NLRIs in paths.
+	perESRoutes  int
+	perEVIRoutes int
+	eviAD        map[evpnEviADKey]eviADState
+	esDests      map[esDestKey]*esDest
+	macContribs  map[macDPKey]map[evpnFdbKey]struct{}
 	// fdbFrom names the contribution each shared FDB entry was last written
 	// from, so the withdrawal of another one leaves the entry alone.
 	fdbFrom map[macDPKey]evpnFdbKey
-	// esWithdrawn marks a {ESI, PE} whose per-ES A-D was withdrawn while an
-	// aliasing group still covered its MACs, so a later dissolve knows to
-	// finish the mass withdraw for them instead of pointing them back at
-	// the departed PE. Cleared when the PE re-advertises the per-ES route
-	// or its last indexed MAC drains.
+	// rt2ByES indexes the RT2s that have a path over each {ESI, PE}, whether
+	// it is the installed one or not (macsByES has the installed ones).
+	rt2ByES map[esMemberKey]map[evpnRouteKey]struct{}
+	// esWithdrawn marks a {ESI, PE} whose last per-ES A-D was withdrawn while
+	// RT2 paths over it are recorded. No MAC is installed over them, except
+	// behind an aliasing group that covers it (see preferredEVPNPath).
+	// Cleared when the PE re-advertises a per-ES route or the last of those
+	// paths goes.
 	esWithdrawn map[esMemberKey]struct{}
 	// esPending holds the segments the next ReconcileTracked looks at again:
 	// a write or teardown for them failed, or they could not be formed for
@@ -224,8 +227,8 @@ func newEVPNTable() *evpnTable {
 		esPaths:     make(map[esPathKey]esPeerKey),
 		esRefs:      make(map[esPeerKey]int),
 		esApplied:   make(map[esPeerKey]struct{}),
-		esAD:        make(map[esMemberKey]bool),
-		esADByNLRI:  make(map[esNLRIKey]string),
+		esAD:        make(map[esMemberKey]map[esADPath]bool),
+		rt2ByES:     make(map[esMemberKey]map[evpnRouteKey]struct{}),
 		eviAD:       make(map[evpnEviADKey]eviADState),
 		esDests:     make(map[esDestKey]*esDest),
 		macContribs: make(map[macDPKey]map[evpnFdbKey]struct{}),
@@ -349,12 +352,14 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 }
 
 // installEVPNMacIP installs RT2 r, the preferred path of fk, in bridge domain
-// bdID.
-func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16) {
+// bdID, and reports whether it is installed. Without announced (see
+// syncEVPNRoute) an FDB entry from another RT2 stays as it is, and r only
+// stands behind it.
+func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16, announced bool) bool {
 	mac, err := net.ParseMAC(r.MAC)
 	if err != nil {
 		a.logger.Error("parse EVPN MAC", zap.String("mac", r.MAC), zap.Error(err))
-		return
+		return false
 	}
 	pk := evpnPeerKey{bdID: bdID, sid: r.SRv6SID}
 
@@ -366,53 +371,62 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16)
 	// host joins or leaves a multi-homed segment (the ESI is not in the
 	// route key), and skipping it would leave the MAC in the wrong segment
 	// index -- missed by that segment's mass withdraw, kept in one it left.
+	st := evpnFdbState{bdID: bdID, mac: mac, peer: pk, esi: r.ESI, pe: r.NextHop}
+	mk := st.dpKey()
+	writeFdb := announced || !a.fdbFromOther(mk, fk) // as it is before prev goes
 	if prev, ok := a.evpn.fdb[fk]; ok {
 		if prev.peer == pk && prev.bdID == bdID && prev.esi == r.ESI && prev.pe == r.NextHop {
-			return
+			return true
 		}
 		a.withdrawEVPNMac(fk, prev)
 	}
 
 	src, ok := a.resolveEVPNMacIPSource(pk, r)
 	if !ok {
-		return
+		return false
 	}
 	entry, err := buildL2HeadendEntryFrom(src, r.SRv6SID, bdID, true)
 	if err != nil {
 		a.logger.Error("build EVPN headend entry",
 			zap.String("mac", r.MAC), zap.Error(err))
-		return
+		return false
 	}
 	rsrc := remoteSrcOrLocal(r.RemoteSrc, entry.SrcAddr)
-	idx, ok := a.acquireEVPNPeer(bdID, pk, r, entry, rsrc)
-	if !ok {
-		return
+	if !a.acquireEVPNPeer(bdID, pk, r, entry, rsrc) {
+		return false
 	}
-	// A MAC behind an aliased segment points at the segment's ES peer, so
-	// every all-active PE forwards for it; otherwise at the advertising PE's
-	// own peer. The per-PE peer is allocated either way: the RX path needs
-	// its reverse-map entry, and it is the fallback target when aliasing
-	// dissolves.
-	fdbIdx := idx
-	if d := a.evpn.esDests[esDestKey{bdID: bdID, esi: r.ESI}]; d != nil && d.active {
-		fdbIdx = d.peerIdx
-	}
-	st := evpnFdbState{bdID: bdID, mac: mac, peer: pk, esi: r.ESI, pe: r.NextHop}
-	if err := a.writeEVPNFdb(fk, st, fdbIdx); err != nil {
+	if writeFdb && !a.installEVPNFdb(fk, st) {
 		a.evpnUnwritten()
-		a.logger.Error("install EVPN FDB", zap.String("mac", r.MAC), zap.Error(err))
 		a.rollbackEVPNPeerOnFDBError(bdID, pk)
-		return
+		return false
 	}
 	a.evpn.fdb[fk] = st
 	a.indexMACByES(fk, st)
-	mk := st.dpKey()
 	if a.evpn.macContribs[mk] == nil {
 		a.evpn.macContribs[mk] = make(map[evpnFdbKey]struct{})
 	}
 	a.evpn.macContribs[mk][fk] = struct{}{}
 	a.logger.Info("EVPN MAC installed",
 		zap.String("mac", r.MAC), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
+	return true
+}
+
+// installEVPNFdb writes the FDB entry of contribution fk. A MAC behind an
+// aliased segment points at the segment's ES peer, so every all-active PE
+// forwards for it; otherwise at the advertising PE's own peer. The per-PE peer
+// is there either way: the RX path needs its reverse-map entry, and it is the
+// fallback target when aliasing dissolves.
+func (a *Applier) installEVPNFdb(fk evpnFdbKey, st evpnFdbState) bool {
+	idx, ok := a.fdbTargetIndex(st)
+	if !ok {
+		a.logger.Error("EVPN MAC has no peer to point at", zap.String("mac", st.mac.String()))
+		return false
+	}
+	if err := a.writeEVPNFdb(fk, st, idx); err != nil {
+		a.logger.Error("install EVPN FDB", zap.String("mac", st.mac.String()), zap.Error(err))
+		return false
+	}
+	return true
 }
 
 func (a *Applier) resolveEVPNMacIPSource(pk evpnPeerKey, r *bgp.EVPNRoute) ([bpf.IPv6AddrLen]byte, bool) {
@@ -432,7 +446,7 @@ func (a *Applier) resolveEVPNMacIPSource(pk evpnPeerKey, r *bgp.EVPNRoute) ([bpf
 	return st.src, true
 }
 
-func (a *Applier) acquireEVPNPeer(bdID uint16, pk evpnPeerKey, r *bgp.EVPNRoute, entry *bpf.HeadendEntry, rsrc [bpf.IPv6AddrLen]byte) (uint16, bool) {
+func (a *Applier) acquireEVPNPeer(bdID uint16, pk evpnPeerKey, r *bgp.EVPNRoute, entry *bpf.HeadendEntry, rsrc [bpf.IPv6AddrLen]byte) bool {
 	if st, tracked := a.evpn.peers[pk]; tracked {
 		// The PE already has a peer in this BD: refresh it in place and bump
 		// the reference count.
@@ -440,11 +454,11 @@ func (a *Applier) acquireEVPNPeer(bdID uint16, pk evpnPeerKey, r *bgp.EVPNRoute,
 			a.evpnUnwritten()
 			a.logger.Error("install EVPN bd_peer",
 				zap.Uint16("bd_id", bdID), zap.Error(err))
-			return 0, false
+			return false
 		}
 		st.refs++
 		st.src, st.esi = entry.SrcAddr, r.ESI
-		return st.index, true
+		return true
 	}
 	// Probe-and-create runs inside one critical section: probing here and
 	// creating later would race another writer (a plugin) onto the same free
@@ -453,10 +467,10 @@ func (a *Applier) acquireEVPNPeer(bdID uint16, pk evpnPeerKey, r *bgp.EVPNRoute,
 	newIdx, err := a.fdbBd.CreateBdPeerAtFreeIndexOwned(bdID, entry, r.ESI, rsrc, true, bpf.OwnerBGPEVPN(a.localASN))
 	if err != nil {
 		a.evpnPeerNotWritten(bdID, r, err)
-		return 0, false
+		return false
 	}
 	a.evpn.peers[pk] = &evpnPeerState{index: newIdx, refs: 1, src: entry.SrcAddr, esi: r.ESI}
-	return newIdx, true
+	return true
 }
 
 func (a *Applier) rollbackEVPNPeerOnFDBError(bdID uint16, pk evpnPeerKey) {
@@ -514,8 +528,6 @@ func (a *Applier) unindexMACByES(fk evpnFdbKey, st evpnFdbState) {
 	delete(macs, fk)
 	if len(macs) == 0 {
 		delete(a.evpn.macsByES, k)
-		// Nothing left for a deferred mass withdraw to finish.
-		delete(a.evpn.esWithdrawn, k)
 	}
 }
 
@@ -540,8 +552,9 @@ func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16) error
 // behind one FDB entry. The entry is deleted only with the last contribution.
 // While others survive it stays as it is if it was written from one of them,
 // and is re-installed from one of them otherwise, so a single withdrawal can
-// not tear down a MAC the remaining routes still back. Caller holds evpnMu.
-func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) {
+// not tear down a MAC the remaining routes still back. It reports whether the
+// contribution is gone. Caller holds evpnMu.
+func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 	mk := st.dpKey()
 	if a.fdbFromOther(mk, fk) {
 		// Nothing to write.
@@ -552,7 +565,7 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) {
 				// target. Keep every ledger so a later retry can hand off.
 				a.logger.Error("hand EVPN MAC to surviving PE",
 					zap.String("mac", st.mac.String()), zap.Error(err))
-				return
+				return false
 			}
 		} else {
 			// The ledgers disagree (no peer to point at); leave the entry as
@@ -567,7 +580,7 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) {
 		// the map entry and the peer reference it holds.
 		a.logger.Error("withdraw EVPN MAC",
 			zap.String("mac", st.mac.String()), zap.Error(err))
-		return
+		return false
 	}
 	delete(a.evpn.fdb, fk)
 	if contribs := a.evpn.macContribs[mk]; contribs != nil {
@@ -596,14 +609,16 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) {
 				zap.Uint16("bd_id", st.bdID), zap.Uint16("index", idx), zap.Error(err))
 		}
 	}
+	return true
 }
 
 // installEVPNMcast installs RT3 r, the preferred path of mk, as a BUM flood
 // bd_peer toward the advertising PE's End.DT2M SID. The data-plane flood loop
 // (tc_dispatch_bum_clones) replicates BUM frames to every bd_peer in the
 // bridge domain, so adding the End.DT2M entry here is all the control plane
-// has to do. RT3s with one SID share the flood bd_peer (evpnTable.floods).
-func (a *Applier) installEVPNMcast(mk evpnMcastKey, r *bgp.EVPNRoute, bdID uint16) {
+// has to do. RT3s with one SID share the flood bd_peer (evpnTable.floods). It
+// reports whether r stands behind its flood peer.
+func (a *Applier) installEVPNMcast(mk evpnMcastKey, r *bgp.EVPNRoute, bdID uint16) bool {
 	// Re-advertise: if nothing changed, leave the installed bd_peer untouched.
 	// If the BD or SID moved, tear the old flood peer down before rebuilding
 	// -- and only rebuild if the teardown actually freed the slot, or the
@@ -611,20 +626,21 @@ func (a *Applier) installEVPNMcast(mk evpnMcastKey, r *bgp.EVPNRoute, bdID uint1
 	pk := evpnPeerKey{bdID: bdID, sid: r.SRv6SID}
 	if prev, ok := a.evpn.mcast[mk]; ok {
 		if prev == pk {
-			return
+			return true
 		}
 		if !a.withdrawEVPNMcast(mk, prev) {
 			a.evpnUnwritten()
-			return
+			return false
 		}
 	}
 
 	if !a.acquireEVPNFloodPeer(pk, r) {
-		return
+		return false
 	}
 	a.evpn.mcast[mk] = pk
 	a.logger.Info("EVPN inclusive multicast (BUM) peer installed",
 		zap.String("rd", r.RD), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
+	return true
 }
 
 // acquireEVPNFloodPeer takes a reference to pk's flood bd_peer, installing it

@@ -58,7 +58,14 @@ func TestEVPNWithdrawKeepsTheOtherSourcesPath(t *testing.T) {
 			a.Apply(pe2)
 		}
 	}
-	twoMembers := func(_ *testing.T, fh *fakeHeadend) bool { return esGroupSize(fh) == 2 }
+	// groupOf is whether the group has two members; without PE2 it must keep
+	// PE3, and not be gone.
+	groupOf := func(t *testing.T, fh *fakeHeadend) bool {
+		if n := esGroupSize(fh); n != 1 && n != 2 {
+			t.Fatalf("the group has %d members, want PE3 and maybe PE2", n)
+		}
+		return esGroupSize(fh) == 2
+	}
 	routes := []struct {
 		name    string
 		route   *bgp.EVPNRoute
@@ -69,8 +76,8 @@ func TestEVPNWithdrawKeepsTheOtherSourcesPath(t *testing.T) {
 			func(t *testing.T, fh *fakeHeadend) bool { return macSID(t, fh, mac).IsValid() }},
 		{"RT3", rt3From("65000:100:2", "fd00::2", "fd00:2:2:24::").EVPN, func(*Applier) {},
 			func(_ *testing.T, fh *fakeHeadend) bool { return len(floodSIDs(fh)) == 1 }},
-		{"per-ES RT1", perES.EVPN, withPE3(perEVI), twoMembers},
-		{"per-EVI RT1", perEVI.EVPN, withPE3(perES), twoMembers},
+		{"per-ES RT1", perES.EVPN, withPE3(perEVI), groupOf},
+		{"per-EVI RT1", perEVI.EVPN, withPE3(perES), groupOf},
 	}
 	// The last pair is one neighbor's two ADD-PATH paths.
 	addPath := bgp.PathSource{Peer: evpnPeerA.Peer, PathID: 7}
@@ -98,13 +105,17 @@ func TestEVPNWithdrawKeepsTheOtherSourcesPath(t *testing.T) {
 }
 
 // Where two sources announce one NLRI with different attributes, the one with
-// the lower address is used whatever order they arrive in, and the other takes
-// over when it goes.
+// the lower address (or, for one neighbor, the lower path id) is used whatever
+// order they arrive in, and the other takes over when it goes.
 func TestEVPNPathChoiceDoesNotDependOnArrival(t *testing.T) {
 	const mac = "aa:bb:cc:00:00:01"
 	viaA := evpnFrom(evpnPeerA, rt2IP("65000:100", mac, "", "fd00:2:2:d2::", "fd00::2"))
 	viaB := evpnFrom(evpnPeerB, rt2IP("65000:100", mac, "", "fd00:3:3:d2::", "fd00::3"))
-	for name, order := range map[string][2]bgp.RouteEvent{"A first": {viaA, viaB}, "B first": {viaB, viaA}} {
+	pathB := evpnFrom(bgp.PathSource{Peer: evpnPeerA.Peer, PathID: 7}, viaB.EVPN)
+	for name, order := range map[string][2]bgp.RouteEvent{
+		"A first": {viaA, viaB}, "B first": {viaB, viaA},
+		"ADD-PATH, lower id first": {viaA, pathB}, "ADD-PATH, higher id first": {pathB, viaA},
+	} {
 		t.Run(name, func(t *testing.T) {
 			a, fh := evpnApplier(t)
 			a.Apply(order[0])
@@ -119,7 +130,9 @@ func TestEVPNPathChoiceDoesNotDependOnArrival(t *testing.T) {
 			if len(fh.bdPeers) != 1 {
 				t.Errorf("peers = %v, want only the one in use", fh.bdPeers)
 			}
-			a.Apply(evpnWithdrawFrom(evpnPeerB, viaB.EVPN))
+			for _, ev := range order {
+				a.Apply(evpnWithdrawFrom(ev.Source, ev.EVPN))
+			}
 			if len(fh.fdb) != 0 || len(a.evpn.paths) != 0 {
 				t.Errorf("left after the last withdrawal: fdb=%v paths=%v", fh.fdb, a.evpn.paths)
 			}
@@ -160,11 +173,22 @@ func TestEVPNUnusableUpdateWithNewNextHopEndsTheOldPath(t *testing.T) {
 			})
 			t.Run(rname+", "+mname+", two neighbors", func(t *testing.T) {
 				a, fh := evpnApplier(t)
+				other := r.build()
+				other.SRv6SID = "fd00:5:5::"
 				a.Apply(evpnFrom(evpnPeerA, r.build()))
-				a.Apply(evpnFrom(evpnPeerB, r.build()))
+				a.Apply(evpnFrom(evpnPeerB, other))
 				a.Apply(evpnFrom(evpnPeerA, bad))
-				if !r.present(t, fh) {
-					t.Error("the unusable route of one neighbor removed the other's")
+				if !r.present(t, fh) || len(fh.bdPeers) != 1 {
+					t.Fatalf("one neighbor's unusable route: peers=%v, want the other neighbor's", fh.bdPeers)
+				}
+				for _, e := range fh.bdPeers {
+					if got := netip.AddrFrom16(e.Segments[0]); got != netip.MustParseAddr("fd00:5:5::") {
+						t.Errorf("forwards to %v, want the other neighbor's SID", got)
+					}
+				}
+				a.Apply(evpnWithdrawFrom(evpnPeerB, other))
+				if len(fh.fdb) != 0 || len(fh.bdPeers) != 0 {
+					t.Errorf("left after the last withdrawal: fdb=%v peers=%v", fh.fdb, fh.bdPeers)
 				}
 			})
 		}
@@ -232,6 +256,204 @@ func TestEVPNMassWithdrawThroughTwoReflectors(t *testing.T) {
 	})
 }
 
+// segPE is one PE of evpnTestESI: its per-ES and per-EVI routes and the RT2 of
+// a host, all under the PE's own RD.
+type segPE struct{ n int }
+
+func (p segPE) addr() string { return fmt.Sprintf("fd00::%d", p.n) }
+func (p segPE) sid() string  { return fmt.Sprintf("fd00:%d:%d:d2::", p.n, p.n) }
+func (p segPE) rd() string   { return fmt.Sprintf("65000:100:%d", p.n) }
+func (p segPE) perES() *bgp.EVPNRoute {
+	return perESAD(p.addr(), evpnTestESI, false).EVPN
+}
+func (p segPE) perEVI() *bgp.EVPNRoute {
+	return perEVIAD(p.rd(), p.addr(), fmt.Sprintf("fd00:%d:%d:ad::", p.n, p.n), evpnTestESI).EVPN
+}
+func (p segPE) host(rd, mac string) *bgp.EVPNRoute {
+	return rt2From(rd, mac, p.sid(), p.addr(), evpnTestESI)
+}
+
+// A mass withdraw covers the paths that are not in use too: when the one in
+// use goes later, none over the departed PE takes the MAC over. The PE's
+// return brings the MAC back, since BGP does not send its RT2 again.
+func TestEVPNMassWithdrawCoversUnusedPaths(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	pe2, pe3 := segPE{2}, segPE{3}
+	a, fh := evpnApplier(t)
+	a.Apply(evpnFrom(evpnPeerB, pe3.perES()))
+	a.Apply(evpnFrom(evpnPeerB, pe3.host("65000:100", mac)))
+	a.Apply(evpnFrom(evpnPeerA, pe2.host("65000:100", mac)))
+	a.Apply(evpnWithdrawFrom(evpnPeerB, pe3.perES()))
+	if got := macSID(t, fh, mac).String(); got != pe2.sid() {
+		t.Fatalf("MAC forwards to %s, want the path in use over PE2", got)
+	}
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.host("65000:100", mac)))
+	if got := macSID(t, fh, mac); got.IsValid() {
+		t.Fatalf("MAC moved to %v, which left the segment", got)
+	}
+	a.Apply(evpnFrom(evpnPeerB, pe3.perES()))
+	if got := macSID(t, fh, mac).String(); got != pe3.sid() {
+		t.Errorf("MAC forwards to %s after PE3 is back on the segment, want PE3", got)
+	}
+}
+
+// PE4's group covers a MAC of PE2 with a second path over PE3, and another MAC
+// of PE3. PE2 and PE3 leave the segment, then the group dissolves. Neither MAC
+// may stay, whatever order the maps are walked in.
+func TestEVPNDissolveDoesNotDependOnMapOrder(t *testing.T) {
+	const shared, own = "aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"
+	pe2, pe3, pe4 := segPE{2}, segPE{3}, segPE{4}
+	for range 200 {
+		a, fh := evpnApplier(t)
+		for _, p := range []segPE{pe2, pe3, pe4} {
+			a.Apply(evpnFrom(evpnPeerA, p.perES()))
+		}
+		a.Apply(evpnFrom(evpnPeerA, pe4.perEVI()))
+		a.Apply(evpnFrom(evpnPeerA, pe2.host("65000:100", shared)))
+		a.Apply(evpnFrom(evpnPeerB, pe3.host("65000:100", shared)))
+		a.Apply(evpnFrom(evpnPeerB, pe3.host(pe3.rd(), own)))
+		a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.perES()))
+		a.Apply(evpnWithdrawFrom(evpnPeerA, pe3.perES()))
+		if !fh.HasFdb(100, shared) || !fh.HasFdb(100, own) {
+			t.Fatal("setup: PE4's group does not cover the MACs")
+		}
+		a.Apply(evpnWithdrawFrom(evpnPeerA, pe4.perEVI()))
+		if len(fh.fdb) != 0 || len(fh.bdPeers) != 0 {
+			t.Fatalf("left towards PEs that left the segment: fdb=%v peers=%v", fh.fdb, fh.bdPeers)
+		}
+	}
+}
+
+// PE2 left the segment while PE3's group covers its MAC, and the reflector
+// whose copy was in use withdraws it. The other copy, with another SID, keeps
+// the MAC on the group only as long as there is one.
+func TestEVPNMassWithdrawOutlivesPathChange(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	pe2, pe3 := segPE{2}, segPE{3}
+	a, fh := evpnApplier(t)
+	copyB := pe2.host(pe2.rd(), mac)
+	copyB.SRv6SID = "fd00:2:2:d3::"
+	a.Apply(evpnFrom(evpnPeerA, pe3.perES()))
+	a.Apply(evpnFrom(evpnPeerA, pe3.perEVI()))
+	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
+	a.Apply(evpnFrom(evpnPeerA, pe2.host(pe2.rd(), mac)))
+	a.Apply(evpnFrom(evpnPeerB, copyB))
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.perES()))
+	a.Apply(evpnWithdrawFrom(evpnPeerA, copyB))
+	idx, _ := esPeerOf(t, fh)
+	if e := fh.fdb[fdbKey{100, mac}]; e == nil || e.PeerIndex != idx {
+		t.Fatalf("FDB entry = %+v, want it on the group while one copy of the RT2 is left", e)
+	}
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe3.perEVI()))
+	if got := macSID(t, fh, mac); got.IsValid() {
+		t.Errorf("MAC fell back to %v, which left the segment", got)
+	}
+}
+
+// The host moved from PE2 to PE3. PE2's RT2 changes from one reflector's copy
+// to the other's, which says nothing new about the host.
+func TestEVPNPathChangeDoesNotUndoAMacMove(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := evpnApplier(t)
+	old := rt2IP("65000:100:2", mac, "", "fd00:2:2:d2::", "fd00::2")
+	a.Apply(evpnFrom(evpnPeerA, old))
+	a.Apply(evpnFrom(evpnPeerB, rt2IP("65000:100:2", mac, "", "fd00:2:2:d3::", "fd00::2")))
+	a.Apply(evpnFrom(evpnPeerA, rt2IP("65000:100:3", mac, "", "fd00:3:3:d2::", "fd00::3")))
+	a.Apply(evpnWithdrawFrom(evpnPeerA, old))
+	if got := macSID(t, fh, mac).String(); got != "fd00:3:3:d2::" {
+		t.Errorf("MAC forwards to %s, want to stay with PE3", got)
+	}
+}
+
+// A host moved between two aliased segments of one bridge domain. The old
+// segment dissolving leaves its MAC entry on the new segment's group.
+func TestEVPNDissolveLeavesMacOfAnotherSegment(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := aliasSegment(t, evpnTestESI)
+	newIdx, _ := esPeerOf(t, fh)
+	oldESI := [bpf.ESILen]byte{0, 9, 9}
+	oldEVI := perEVIAD("65000:100:8", "fd00::8", "fd00:8:8:ad::", oldESI)
+	a.Apply(perESAD("fd00::8", oldESI, false))
+	a.Apply(oldEVI)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2From("65000:100:8", mac, "fd00:8:8:d2::", "fd00::8", oldESI)})
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2From("65000:100:2", mac, "fd00:2:2:d2::", "fd00::2", evpnTestESI)})
+	a.Apply(withdrawn(oldEVI))
+	if e := fh.fdb[fdbKey{100, mac}]; e == nil || e.PeerIndex != newIdx {
+		t.Errorf("FDB entry = %+v, want it on the new segment's ES peer %d", e, newIdx)
+	}
+}
+
+// A PE is attached while any per-ES path names it: the same NLRI through
+// another reflector that names another PE, and a second NLRI under another RD,
+// neither replace nor end its attachment.
+func TestEVPNPerESAttachmentCountsEveryPath(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	pe2 := segPE{2}
+	sameNLRI, otherRD := segPE{3}.perES(), pe2.perES()
+	sameNLRI.RD = pe2.perES().RD
+	otherRD.RD = "65000:200:2"
+	for name, second := range map[string]bgp.RouteEvent{
+		"the NLRI through another PE": evpnFrom(evpnPeerA, sameNLRI),
+		"another RD":                  evpnFrom(evpnPeerB, otherRD),
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, fh := evpnApplier(t)
+			a.Apply(evpnFrom(evpnPeerB, pe2.perES()))
+			a.Apply(evpnFrom(evpnPeerB, pe2.host(pe2.rd(), mac)))
+			a.Apply(second)
+			a.Apply(evpnWithdrawFrom(second.Source, second.EVPN))
+			if got := macSID(t, fh, mac).String(); got != pe2.sid() {
+				t.Fatalf("MAC forwards to %s while PE2 is attached, want PE2", got)
+			}
+			a.Apply(evpnWithdrawFrom(evpnPeerB, pe2.perES()))
+			if fh.HasFdb(100, mac) {
+				t.Error("the last per-ES withdrawal left the MAC")
+			}
+		})
+	}
+}
+
+// One of two per-ES routes of a PE says Single-Active: the segment is not
+// aliased over it until that route goes.
+func TestEVPNPerESSingleActiveOnAnyPath(t *testing.T) {
+	a, fh := aliasSegment(t, evpnTestESI)
+	single := perESAD("fd00::2", evpnTestESI, true).EVPN
+	a.Apply(evpnFrom(evpnPeerB, single))
+	if n := esGroupSize(fh); n != 1 {
+		t.Fatalf("group of %d with PE2 Single-Active on one path, want only PE3", n)
+	}
+	a.Apply(evpnWithdrawFrom(evpnPeerB, single))
+	if n := esGroupSize(fh); n != 2 {
+		t.Errorf("group of %d after that path went, want both PEs", n)
+	}
+}
+
+// A loc-rib replay delivers the RT2 of a PE that left the segment again. That
+// is not news: the MAC stays away until the PE is back.
+func TestEVPNReplayDoesNotUndoMassWithdraw(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	pe2 := segPE{2}
+	host := evpnFrom(evpnPeerA, pe2.host(pe2.rd(), mac))
+	a, fh := evpnApplier(t)
+	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
+	a.Apply(host)
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.perES()))
+	if err := a.ReplayEVPN(func(h bgp.RouteHandler) error { h(host); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if fh.HasFdb(100, mac) {
+		t.Error("the replay installed a MAC over a PE that left the segment")
+	}
+	a.Apply(evpnFrom(evpnPeerA, pe2.perES()))
+	if !fh.HasFdb(100, mac) {
+		t.Error("the MAC did not come back with the PE")
+	}
+	a.Apply(evpnWithdrawFrom(evpnPeerA, host.EVPN))
+	if len(fh.fdb) != 0 || len(a.evpn.rt2ByES) != 0 {
+		t.Errorf("left after the withdrawal: fdb=%v index=%v", fh.fdb, a.evpn.rt2ByES)
+	}
+}
+
 // The bound on Ethernet A-D routes counts NLRIs: with the table full a new one
 // is refused and not recorded, and another source's path of a known one is
 // taken.
@@ -245,7 +467,7 @@ func TestEVPNEthernetADBoundCountsRoutesNotPaths(t *testing.T) {
 	for n := range maxTrackedESADs + 1 {
 		a.Apply(evpnFrom(evpnPeerA, nth(n)))
 	}
-	if n, p := len(a.evpn.esADByNLRI), len(a.evpn.paths); n != maxTrackedESADs || p != maxTrackedESADs {
+	if n, p := a.evpn.perESRoutes, len(a.evpn.paths); n != maxTrackedESADs || p != maxTrackedESADs {
 		t.Fatalf("tracked %d routes and the paths of %d, want %d each", n, p, maxTrackedESADs)
 	}
 	a.Apply(evpnFrom(evpnPeerB, nth(0)))

@@ -270,12 +270,13 @@ flowchart LR
 
 ### EVPN の経路を複数の neighbor から受けた場合
 
-route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI)、RT2、RT3 の経路を neighbor ごと (ADD-PATH では path ごと) に覚え、NLRI ごとに 1 本を選んで data plane に反映します。RT4 も neighbor ごとに数えます。
+route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI)、RT2、RT3 の経路を neighbor ごと (ADD-PATH では path ごと) に覚えます。per-EVI の RT1、RT2、RT3 は、NLRI ごとに 1 本を選んで data plane に反映します。per-ES の RT1 は選ばずに、どれか 1 本でも PE を指している間、その PE を segment に接続しているものとして扱います。RT4 も neighbor ごとに数えます。
 
 - 選ぶ順は、neighbor のアドレスの小さい順、同じ neighbor なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
 - 選んだ経路が withdraw されると、残りの経路へ切り替えます。FDB エントリ、flood 用 bd_peer、aliasing の member を撤去するのは、最後の経路が withdraw されたときだけです。gobgp は残った経路を送り直さないので、applier が覚えておきます。
 - 使えない内容 (RT がどの binding にも一致しない、SID が使えないなど) の経路は覚えません。その neighbor から受けた前の経路も捨てます。import 面が広がったときは、loc-rib の snapshot からすべての経路を受け直します。
-- per-ES A-D の mass withdraw は、その NLRI の最後の経路が withdraw されたときに働きます。mass withdraw で消した MAC は、その PE と segment を指す RT2 の経路ごと忘れるので、後から RT2 の withdraw が 1 本ずつ届いても戻りません。
+- 選び直しただけで経路の広告が届いたわけではないときは、別の NLRI の経路が書いた `fdb_map[bd, MAC]` を書き換えません。host が別の PE へ移った後に、移動元の PE の経路が neighbor の間で切り替わっても、MAC は移動先を指したままです。
+- per-ES A-D の mass withdraw は、その PE と segment を指す per-ES の経路が、RD と neighbor を問わず 1 本も無くなったときに働きます。PE が戻るまで、その PE と segment を指す RT2 の経路は、選ばれていなかったものも含めて使いません。詳細は [ecmp.md](./ecmp.md) の mass withdraw の節を参照してください。
 
 ### multi-homing (RT4 / DF election / split-horizon)
 
