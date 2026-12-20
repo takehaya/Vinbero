@@ -145,3 +145,29 @@ func TestLoadKeepsTheWinningMergedValue(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadReadsSignedPrefixedFloats checks that a float written as a binary
+// or octal integer with a sign after the prefix, which YAML reads, loads with
+// its value, and is refused where the field cannot hold it.
+func TestLoadReadsSignedPrefixedFloats(t *testing.T) {
+	for _, tc := range []struct {
+		doc  string
+		want int
+	}{
+		{doc: "settings: {fdb_aging_seconds: !!float 0o+10}\n", want: 8},
+		{doc: "settings: {fdb_aging_seconds: !!float 0b+100}\n", want: 4},
+		{doc: "settings: {fdb_aging_seconds: !!float -0o10}\n", want: -8},
+	} {
+		cfg, err := Load(tc.doc)
+		if err != nil {
+			t.Fatalf("Load(%q): %v", tc.doc, err)
+		}
+		if got := cfg.Setting.FdbAgingSeconds; got != tc.want {
+			t.Errorf("Load(%q): fdb_aging_seconds = %d, want %d", tc.doc, got, tc.want)
+		}
+	}
+	_, err := Load("bgp:\n  peers:\n    - hold_time_sec: !!float 0o-10\n")
+	if want := "line 3: bgp.peers[0].hold_time_sec: 0o-10 is not an integer it can hold"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Load = %v, want an error containing %q", err, want)
+	}
+}

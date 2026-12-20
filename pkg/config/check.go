@@ -156,8 +156,8 @@ func fits(v *big.Int, t reflect.Type) bool {
 }
 
 // writtenNumber is the exact number YAML reads in s, the text of a float: an
-// integer in any base YAML takes (!!float 010 is 8), or a decimal. It is
-// false for a number too large to hold exactly.
+// integer in any base YAML takes (!!float 010 is 8, !!float 0o+10 too), or a
+// decimal. It is false for a number too large to hold exactly.
 func writtenNumber(s string) (*big.Rat, bool) {
 	plain := strings.ReplaceAll(s, "_", "")
 	if i, err := strconv.ParseInt(plain, 0, 64); err == nil {
@@ -166,7 +166,38 @@ func writtenNumber(s string) (*big.Rat, bool) {
 	if u, err := strconv.ParseUint(plain, 0, 64); err == nil {
 		return new(big.Rat).SetUint64(u), true
 	}
+	if r, ok := prefixedInteger(plain); ok {
+		return r, true
+	}
 	return new(big.Rat).SetString(plain)
+}
+
+// prefixedInteger reads a binary or octal integer as yaml.v3 resolves one
+// strconv does not take with base 0: the digits after 0b or 0o may carry a
+// sign of their own (0o+10 is 8, 0o-10 is -8), and -0b or -0o negates digits
+// without one.
+func prefixedInteger(plain string) (*big.Rat, bool) {
+	for _, p := range []struct {
+		prefix string
+		base   int
+	}{{"0b", 2}, {"0o", 8}} {
+		if digits, ok := strings.CutPrefix(plain, p.prefix); ok {
+			if i, err := strconv.ParseInt(digits, p.base, 64); err == nil {
+				return new(big.Rat).SetInt64(i), true
+			}
+			if u, err := strconv.ParseUint(digits, p.base, 64); err == nil {
+				return new(big.Rat).SetUint64(u), true
+			}
+			return nil, false
+		}
+		if digits, ok := strings.CutPrefix(plain, "-"+p.prefix); ok {
+			if i, err := strconv.ParseInt("-"+digits, p.base, 64); err == nil {
+				return new(big.Rat).SetInt64(i), true
+			}
+			return nil, false
+		}
+	}
+	return nil, false
 }
 
 // target is a struct or a map being filled, by its own mapping and by those
