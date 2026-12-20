@@ -256,6 +256,8 @@ flowchart LR
     RT4["RT4 Ethernet Segment"] --> ESI["esi_map に DF を書く<br/>(service SID なし)"]
 ```
 
+受信側は、SID を持つ経路 (RT1、RT2、RT3) から広報した PE の outer source を導き、split-horizon と remote MAC の学習の鍵にします。outer source は SID を locator の長さで切ったアドレスで、長さは SID Structure Sub-Sub-TLV の locator block と locator node から取り、SID Structure が無ければ /48 とします。そのため Vinbero は RT1、RT2、RT3 の SID に SID Structure を付けて広報します。auto-advertise では binding の `default_locator` の、`vbctl bgp` の RPC による広報では SID を含む登録済みの locator の block、node、function の長さを載せ、argument 長は End.DT2U と End.DT2M が argument を使わないので 0 にします。Vinbero が実際に送る outer source は `bgp.global.source_locator` の prefix なので、`default_locator` と `source_locator` が別の locator だと、受信側の導く送信元と一致しません。この場合 bridge domain を有効にするときに warning を出します。
+
 ### 受信経路のインストール (RT2 / RT3)
 
 受信した RT2/RT3 は、L3VPN と同じ流れで bd へ落とします。

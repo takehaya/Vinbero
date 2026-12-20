@@ -726,8 +726,13 @@ type EVPNRoute struct {
 	MAC         string // RT2: "aa:bb:cc:dd:ee:ff"
 	IPAddr      string // RT2: optional host IP; RT3/RT4: originating router IP from NLRI
 	SRv6SID     string // End.DT2U (RT2, per-EVI RT1) / End.DT2M (RT3, per-ES RT1); "" if none
-	NextHop     string
-	ESImportRT  string // RT4: ES-Import route target ("aa:bb:cc:dd:ee:ff"); "" otherwise
+	// SIDStructure is the SID Structure Sub-Sub-TLV (RFC 9252 Sec. 3.2.1) of
+	// SRv6SID, zero when none is signalled. A receiver takes the advertising
+	// PE's locator length from it (see RemoteSrc), so a route originated
+	// from a locator that is not /48 must carry it.
+	SIDStructure SIDStructure
+	NextHop      string
+	ESImportRT   string // RT4: ES-Import route target ("aa:bb:cc:dd:ee:ff"); "" otherwise
 	// SingleActive is the ESI Label extended community's Single-Active bit
 	// (RFC 7432 §7.5), carried on a per-ES RT1. It says the segment is
 	// single-active, so only the DF forwards for it and the segment must NOT
@@ -737,9 +742,10 @@ type EVPNRoute struct {
 	// safe reading. Meaningless on other route types.
 	SingleActive bool
 	// RemoteSrc is the advertising PE's SRv6 encap source (the SID's locator
-	// base) for any route carrying a SID -- RT2, RT3 and either RT1 form --
-	// used as the RX reverse-map key for split-horizon and remote-MAC
-	// learning, distinct from the local TX encap source. "" if not derivable.
+	// base, its length from SIDStructure or /48 without one) for any route
+	// carrying a SID -- RT2, RT3 and either RT1 form -- used as the RX
+	// reverse-map key for split-horizon and remote-MAC learning, distinct
+	// from the local TX encap source. "" if not derivable.
 	RemoteSrc string
 }
 

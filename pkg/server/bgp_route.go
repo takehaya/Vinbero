@@ -218,6 +218,7 @@ func (s *BgpRouteServer) BgpAdvertiseEvpnMac(
 			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: evpnMacTrigger(m.GetRd(), m.GetEthernetTag(), m.GetMac()), Reason: err.Error()})
 			continue
 		}
+		route.SIDStructure = s.evpnSIDStructure(route.SRv6SID)
 		if err := s.evpn.PushEVPNMac(ctx, route); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: evpnMacTrigger(m.GetRd(), m.GetEthernetTag(), m.GetMac()), Reason: err.Error()})
 			continue
@@ -281,6 +282,7 @@ func (s *BgpRouteServer) BgpAdvertiseEvpnImet(
 			SRv6SID:     m.GetSid(),
 			NextHop:     m.GetNextHop(),
 		}
+		route.SIDStructure = s.evpnSIDStructure(route.SRv6SID)
 		if err := s.evpn.PushEVPNInclusiveMulticast(ctx, route); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: evpnImetTrigger(m.GetRd(), m.GetEthernetTag()), Reason: err.Error()})
 			continue
@@ -417,6 +419,7 @@ func (s *BgpRouteServer) BgpAdvertiseEvpnAd(
 			NextHop:      m.GetNextHop(),
 			SingleActive: m.GetSingleActive(),
 		}
+		route.SIDStructure = s.evpnSIDStructure(route.SRv6SID)
 		if err := s.evpn.PushEVPNEthernetAD(ctx, route); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: evpnAdTrigger(m.GetRd(), m.GetEsi(), m.GetEthernetTag()), Reason: err.Error()})
 			continue
@@ -465,6 +468,17 @@ func evpnAdTrigger(rd, esi string, etag uint32) string {
 // converts it to a bgp.EVPNRoute. The SID / next-hop IPv6 checks happen in the
 // encoder; the MAC and optional ESI are validated here so a bad request is a
 // per-item error rather than a controller failure.
+// evpnSIDStructure returns the SID Structure an EVPN route advertises for
+// sid: the lengths of the registered locator that contains it, zero when
+// none does. A receiver takes the advertising PE's outer source from the
+// locator length in it, and assumes /48 without one. End.DT2U and End.DT2M
+// carry no argument, so ArgumentLen is 0 as for End.DT4 / End.DT6.
+func (s *BgpRouteServer) evpnSIDStructure(sid string) bgp.SIDStructure {
+	st := sidStructureFromLocators(sid, s.locators)
+	st.ArgumentLen = 0
+	return st
+}
+
 func protoToAdvertiseEvpnMac(m *v1.BgpEvpnMac) (bgp.EVPNRoute, error) {
 	hw, err := net.ParseMAC(m.GetMac())
 	if err != nil {

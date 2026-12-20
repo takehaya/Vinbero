@@ -313,32 +313,25 @@ func srv6SIDLocatorLen(st bgp.SIDStructure) uint8 {
 	return uint8(n)
 }
 
-// decodeRemoteSrc derives the advertising PE's SRv6 encap source from a
-// received L2 service SID: the SID masked to its locator length. The length
-// comes from the SID Structure Sub-Sub-TLV; when that is absent it falls back
-// to fallbackLen. Returns "" if there is no usable SID. The End.DT2 RX path
-// keys split-horizon and remote-MAC learning on this remote source -- distinct
-// from the local encap source the bd_peer's SrcAddr holds for TX.
+// remoteSrcOf derives the advertising PE's SRv6 encap source from a received
+// L2 service SID: the SID masked to its locator length. The length comes
+// from the SID Structure Sub-Sub-TLV; when that is absent it falls back to
+// fallbackLen. Returns "" if the length is unusable. The End.DT2 RX path
+// keys split-horizon and remote-MAC learning on this remote source --
+// distinct from the local encap source the bd_peer's SrcAddr holds for TX.
 //
-// This assumes the remote PE's outer encap source equals its SID's locator base
-// (true Vinbero-to-Vinbero, where encapSource() returns the source-locator
-// prefix). A third-party PE that sources packets from an address outside the
-// SID locator (e.g. a loopback) would not match the data plane's full-outer-src
-// reverse-map key; third-party interop is future work.
-func decodeRemoteSrc(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, fallbackLen uint8) string {
-	sid, structure, ok := srv6ServiceSIDBytes(attrs, label, gobgppkt.TLVTypeSRv6L2Service)
-	if !ok {
-		return ""
-	}
+// This assumes the remote PE's outer encap source equals its SID's locator
+// base. A Vinbero PE sources from its bgp.global.source_locator and mints
+// EVPN SIDs from the VRF's default_locator, so the two must be one locator;
+// a third-party PE that sources packets from an address outside the SID
+// locator (e.g. a loopback) would not match the data plane's full-outer-src
+// reverse-map key.
+func remoteSrcOf(sid netip.Addr, structure bgp.SIDStructure, fallbackLen uint8) string {
 	locLen := srv6SIDLocatorLen(structure)
 	if locLen == 0 {
 		locLen = fallbackLen
 	}
-	addr, ok := netip.AddrFromSlice(sid)
-	if !ok {
-		return ""
-	}
-	prefix, err := addr.Prefix(int(locLen))
+	prefix, err := sid.Prefix(int(locLen))
 	if err != nil {
 		return ""
 	}

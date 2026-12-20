@@ -312,6 +312,7 @@ func initBGPControlPlane(
 			cfg.BGP.Global.NextHop,
 			lg,
 		)
+		bc.evpnExporter.SetSourceLocator(cfg.BGP.Global.SourceLocator)
 		bc.evpnCoord = server.NewEvpnCoordinator(
 			bc.evpnExporter,
 			// The coordinator resolves a binding's bridge domain through the

@@ -164,9 +164,11 @@ func encodeEVPNMulticastPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	attrs = append(attrs, gobgppkt.NewPathAttributePmsiTunnel(
 		gobgppkt.PMSI_TUNNEL_TYPE_INGRESS_REPL, false, 0, tid))
 
-	infoSubTLV := gobgppkt.NewSRv6InformationSubTLV(sid, gobgppkt.END_DT2M)
-	svcTLV := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, infoSubTLV)
-	attrs = append(attrs, gobgppkt.NewPathAttributePrefixSID(svcTLV))
+	psid, err := evpnPrefixSIDAttr(sid, gobgppkt.END_DT2M, r.SIDStructure)
+	if err != nil {
+		return nil, fmt.Errorf("EVPN RT3: %w", err)
+	}
+	attrs = append(attrs, psid)
 
 	mpReach, err := gobgppkt.NewPathAttributeMpReachNLRI(
 		gobgppkt.RF_EVPN, []gobgppkt.PathNLRI{{NLRI: nlri}}, nh)
@@ -225,9 +227,11 @@ func encodeEVPNMacPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	if len(ecs) > 0 {
 		attrs = append(attrs, gobgppkt.NewPathAttributeExtendedCommunities(ecs))
 	}
-	infoSubTLV := gobgppkt.NewSRv6InformationSubTLV(sid, gobgppkt.END_DT2U)
-	svcTLV := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, infoSubTLV)
-	attrs = append(attrs, gobgppkt.NewPathAttributePrefixSID(svcTLV))
+	psid, err := evpnPrefixSIDAttr(sid, gobgppkt.END_DT2U, r.SIDStructure)
+	if err != nil {
+		return nil, fmt.Errorf("EVPN RT2: %w", err)
+	}
+	attrs = append(attrs, psid)
 
 	mpReach, err := gobgppkt.NewPathAttributeMpReachNLRI(
 		gobgppkt.RF_EVPN, []gobgppkt.PathNLRI{{NLRI: nlri}}, nh)
@@ -429,9 +433,11 @@ func encodeEVPNEthernetADPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 		if err != nil || !sid.Is6() || sid.Is4In6() || sid.IsUnspecified() {
 			return nil, fmt.Errorf("EVPN per-EVI RT1 SID must be a usable IPv6 SID: %q", r.SRv6SID)
 		}
-		infoSubTLV := gobgppkt.NewSRv6InformationSubTLV(sid, gobgppkt.END_DT2U)
-		svcTLV := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, infoSubTLV)
-		attrs = append(attrs, gobgppkt.NewPathAttributePrefixSID(svcTLV))
+		psid, err := evpnPrefixSIDAttr(sid, gobgppkt.END_DT2U, r.SIDStructure)
+		if err != nil {
+			return nil, fmt.Errorf("EVPN per-EVI RT1: %w", err)
+		}
+		attrs = append(attrs, psid)
 	}
 
 	mpReach, err := gobgppkt.NewPathAttributeMpReachNLRI(
@@ -441,6 +447,30 @@ func encodeEVPNEthernetADPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	}
 	attrs = append(attrs, mpReach)
 	return &apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Attrs: attrs}, nil
+}
+
+// evpnPrefixSIDAttr builds the Prefix-SID attribute of an EVPN route: the
+// SID in an SRv6 L2 Service TLV, with the SID Structure Sub-Sub-TLV when st
+// is not zero. The receiver derives this PE's outer source from the SID's
+// locator length, which only the structure tells it. Vinbero sends the whole
+// SID, so a structure that signals a transposition, or one longer than 128
+// bits, would describe a SID the route does not carry and is refused.
+func evpnPrefixSIDAttr(sid netip.Addr, behavior gobgppkt.SRBehavior, st bgp.SIDStructure) (*gobgppkt.PathAttributePrefixSID, error) {
+	var subSubs []gobgppkt.PrefixSIDTLVInterface
+	if !st.IsZero() {
+		if st.TranspositionLen != 0 || st.TranspositionOffset != 0 {
+			return nil, fmt.Errorf("SID Structure with transposition %d/%d is not supported on advertise",
+				st.TranspositionLen, st.TranspositionOffset)
+		}
+		if int(st.LocatorBlockLen)+int(st.LocatorNodeLen)+int(st.FunctionLen)+int(st.ArgumentLen) > 128 {
+			return nil, fmt.Errorf("SID Structure %d/%d/%d/%d exceeds 128 bits",
+				st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen, st.ArgumentLen)
+		}
+		subSubs = append(subSubs, gobgppkt.NewSRv6SIDStructureSubSubTLV(
+			st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen, st.ArgumentLen, 0, 0))
+	}
+	info := gobgppkt.NewSRv6InformationSubTLV(sid, behavior, subSubs...)
+	return gobgppkt.NewPathAttributePrefixSID(gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, info)), nil
 }
 
 // arrayToESI is the inverse of esiToArray: it splits the RFC 7432 10-byte

@@ -51,6 +51,7 @@ type bdState struct {
 	sidStr        string     // sid.String(), rendered once (constant per BD)
 	dt2mSID       netip.Addr // End.DT2M (RT3 BUM flood)
 	dt2mSIDStr    string
+	structure     bgp.SIDStructure // SID Structure of both SIDs, from the default locator
 	remoteSrc     string
 	rt3Advertised bool
 	advertised    map[bgp.EVPNMACKey]struct{}
@@ -77,8 +78,11 @@ type EVPNExporter struct {
 	// nextHop is the BGP next hop stamped on every RT2: this PE's reachable IPv6
 	// address (its loopback), NOT the locator base -- same rule as the L3VPN path.
 	nextHop string
-	logger  *zap.Logger
-	bds     map[uint16]*bdState
+	// srcLocator names the locator whose prefix is this PE's outer source
+	// (bgp.global.source_locator), "" when unknown. See SetSourceLocator.
+	srcLocator string
+	logger     *zap.Logger
+	bds        map[uint16]*bdState
 	// es maps a locally-attached Ethernet Segment ID to the RD its RT4 was
 	// advertised with, so DisableES can build the withdraw key. RT4 carries no
 	// SRv6 SID, so there is no per-ES SID to track.
@@ -99,6 +103,34 @@ func NewEVPNExporter(evpn EVPNAdvertiser, sidOps SidOps, locators *locator.Manag
 		bds:      make(map[uint16]*bdState),
 		es:       make(map[[bpf.ESILen]byte]string),
 	}
+}
+
+// SetSourceLocator names the locator whose prefix this PE uses as the outer
+// source of its encapsulated frames (bgp.global.source_locator). A receiver
+// derives that source from the SIDs this exporter advertises, which come from
+// the binding's default_locator, so EnableBD warns when the two do not give
+// the same address. Call it before the first EnableBD.
+func (e *EVPNExporter) SetSourceLocator(name string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.srcLocator = name
+}
+
+// warnSourceLocatorMismatchLocked reports a bridge domain whose advertised
+// SIDs lead a receiver to an outer source this PE does not use. The caller
+// holds e.mu.
+func (e *EVPNExporter) warnSourceLocatorMismatchLocked(b vrfbgp.Binding, bdID uint16, remoteSrc string) {
+	if e.srcLocator == "" || e.srcLocator == b.DefaultLocator {
+		return
+	}
+	src, ok := e.locators.Get(e.srcLocator)
+	if !ok || src.Prefix.Masked().Addr().String() == remoteSrc {
+		return
+	}
+	e.logger.Warn("EVPN SIDs come from a locator other than the source locator; peers will not match this PE's frames to its routes",
+		zap.String("vrf", b.VRFName), zap.Uint16("bd_id", bdID),
+		zap.String("default_locator", b.DefaultLocator), zap.String("source_locator", e.srcLocator),
+		zap.String("derived_source", remoteSrc), zap.String("outer_source", src.Prefix.Masked().Addr().String()))
 }
 
 // EnableES advertises an EVPN RT4 (Ethernet Segment route) for a locally-attached
@@ -253,6 +285,16 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 		return fmt.Errorf("vrf %q: unknown locator %q", b.VRFName, b.DefaultLocator)
 	}
 	remoteSrc := loc.Prefix.Masked().Addr().String()
+	// A receiver derives this PE's outer source from the SID's locator
+	// length, which only the SID Structure tells it; without one it assumes
+	// /48. ArgumentLen is the advertised behavior's argument width, and
+	// End.DT2U and End.DT2M (without ESI filtering) use none, as End.DT4 /
+	// End.DT6 do in the L3VPN exporter.
+	structure := bgp.SIDStructure{
+		LocatorBlockLen: loc.BlockLen,
+		LocatorNodeLen:  loc.NodeLen,
+		FunctionLen:     loc.FunctionLen,
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -267,6 +309,7 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 	}
 	// Replace any existing enablement so a re-enable updates cleanly.
 	e.disableBDLocked(bdID)
+	e.warnSourceLocatorMismatchLocked(b, bdID, remoteSrc)
 
 	ref := bindingVRF(b)
 	dt2uSID, err := e.installL2SID(ref, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2U)
@@ -290,6 +333,7 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 		sidStr:        dt2uSID.String(),
 		dt2mSID:       dt2mSID,
 		dt2mSIDStr:    dt2mSID.String(),
+		structure:     structure,
 		remoteSrc:     remoteSrc,
 		advertised:    make(map[bgp.EVPNMACKey]struct{}),
 	}
@@ -298,13 +342,14 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 	// this node's End.DT2M. A failure is non-fatal: RT2 unicast still works, so
 	// log it and leave the BD enabled rather than failing the whole bridge.
 	r3 := bgp.EVPNRoute{
-		Type:        bgp.EVPNRouteTypeInclusiveMulticast,
-		RD:          b.RD,
-		RTs:         b.ExportRTsForFamily(bgp.FamilyEVPN),
-		EthernetTag: 0,
-		SRv6SID:     st.dt2mSIDStr,
-		NextHop:     e.nextHop,
-		RemoteSrc:   remoteSrc,
+		Type:         bgp.EVPNRouteTypeInclusiveMulticast,
+		RD:           b.RD,
+		RTs:          b.ExportRTsForFamily(bgp.FamilyEVPN),
+		EthernetTag:  0,
+		SRv6SID:      st.dt2mSIDStr,
+		SIDStructure: structure,
+		NextHop:      e.nextHop,
+		RemoteSrc:    remoteSrc,
 	}
 	if err := e.evpn.PushEVPNInclusiveMulticast(context.Background(), r3); err != nil {
 		e.logger.Error("advertise RT3 inclusive multicast",
@@ -418,11 +463,12 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 			// EthernetTag 0: VLAN-based EVI, one bridge domain = one EVI. ESI is
 			// left zero -- single-homed; multi-homing RT2 ESI is a future
 			// increment that needs the bridge's ES attribute.
-			EthernetTag: 0,
-			MAC:         macStr,
-			SRv6SID:     st.sidStr,
-			NextHop:     e.nextHop,
-			RemoteSrc:   st.remoteSrc,
+			EthernetTag:  0,
+			MAC:          macStr,
+			SRv6SID:      st.sidStr,
+			SIDStructure: st.structure,
+			NextHop:      e.nextHop,
+			RemoteSrc:    st.remoteSrc,
 		}
 		if err := e.evpn.PushEVPNMac(context.Background(), r); err != nil {
 			e.logger.Error("advertise RT2 for local MAC",

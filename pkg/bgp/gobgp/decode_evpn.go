@@ -1,6 +1,8 @@
 package gobgp
 
 import (
+	"net/netip"
+
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
@@ -68,9 +70,7 @@ func decodeEVPNEthernetAD(p *apiutil.Path, rt *gobgppkt.EVPNEthernetAutoDiscover
 		// would black-hole traffic landing on a non-DF.
 		singleActive = true
 	}
-	label := pathServiceLabel(p)
-	r.SRv6SID = decodeSRv6SID(p.Attrs, label, gobgppkt.TLVTypeSRv6L2Service)
-	r.RemoteSrc = decodeRemoteSrc(p.Attrs, label, defaultLocatorPrefixLen)
+	decodeEVPNServiceSID(p, r)
 	r.SingleActive = singleActive
 	return r
 }
@@ -135,9 +135,7 @@ func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) 
 	if rt.IPAddress.IsValid() && !rt.IPAddress.IsUnspecified() {
 		r.IPAddr = rt.IPAddress.String()
 	}
-	label := pathServiceLabel(p)
-	r.SRv6SID = decodeSRv6SID(p.Attrs, label, gobgppkt.TLVTypeSRv6L2Service)
-	r.RemoteSrc = decodeRemoteSrc(p.Attrs, label, defaultLocatorPrefixLen)
+	decodeEVPNServiceSID(p, r)
 	return r
 }
 
@@ -157,10 +155,25 @@ func decodeEVPNMulticast(p *apiutil.Path, rt *gobgppkt.EVPNMulticastEthernetTagR
 	if rt.RD != nil {
 		r.RD = rt.RD.String()
 	}
-	label := pathServiceLabel(p)
-	r.SRv6SID = decodeSRv6SID(p.Attrs, label, gobgppkt.TLVTypeSRv6L2Service)
-	r.RemoteSrc = decodeRemoteSrc(p.Attrs, label, defaultLocatorPrefixLen)
+	decodeEVPNServiceSID(p, r)
 	return r
+}
+
+// decodeEVPNServiceSID fills the route's SID, its SID Structure and the
+// advertising PE's outer source, all from the one Information Sub-TLV that
+// supplies the SID.
+func decodeEVPNServiceSID(p *apiutil.Path, r *bgp.EVPNRoute) {
+	sid, structure, ok := srv6ServiceSIDBytes(p.Attrs, pathServiceLabel(p), gobgppkt.TLVTypeSRv6L2Service)
+	if !ok {
+		return
+	}
+	addr, ok := netip.AddrFromSlice(sid)
+	if !ok {
+		return
+	}
+	r.SRv6SID = addr.String()
+	r.SIDStructure = structure
+	r.RemoteSrc = remoteSrcOf(addr, structure, defaultLocatorPrefixLen)
 }
 
 // defaultLocatorPrefixLen is the assumed SRv6 locator length (bits) when a
