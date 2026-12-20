@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,15 @@ var outageProbe = time.Second
 // sweepInterval is how often ADD and DEL look for attachments whose pod is
 // gone without a DEL (sweepOrphans). Tests change it.
 var sweepInterval = 10 * time.Second
+
+// sweepBudget bounds one sweep, its IPAM DELs and vinberod calls included:
+// the command that sweeps has done its own work, and its runtime still waits
+// for the result. What is left waits for the next sweep. Tests shorten it.
+var sweepBudget = 5 * time.Second
+
+// sweepAsk bounds the vinberod calls of one record in a sweep. Tests shorten
+// it.
+var sweepAsk = 2 * time.Second
 
 const (
 	// unreachableMarker holds when the current vinberod outage began and
@@ -254,6 +264,12 @@ func (a Attachment) vethMayGoFirst() bool {
 	return len(a.Conf) > 0 && !a.DaemonKeepsAC
 }
 
+// needsDaemon reports whether undoing the attachment, whose veth is gone,
+// needs vinberod's answer.
+func (a Attachment) needsDaemon() bool {
+	return !a.neverWired() && (a.isL2() || !a.vethMayGoFirst())
+}
+
 // releaseVethAndAddress deletes the veth and then releases the address. A
 // veth that could not be deleted keeps its address: the pod may still
 // use it, and a record kept for a retry is not swept while the veth is
@@ -337,8 +353,14 @@ func waitForDaemon(ctx context.Context, daemon Daemon, a Attachment, deadline ti
 // writing its record and creating its veth among them, is left to that
 // command. The command's own attachment (selfID, selfIf) is the command's
 // to undo, and a record of an older plugin has no network configuration to
-// release its address with; both are left alone. It returns how many it
-// undid.
+// release its address with; both are left alone.
+//
+// A sweep ends after sweepBudget. Each record gives vinberod sweepAsk to
+// answer; once it did not, the rest of the sweep does not ask it again
+// (undo.ask) and leaves the records that need its answer to the next
+// one. The sweep starts at a random record, so one that uses up the budget
+// every time does not keep the others from being undone. It returns how
+// many it undid.
 func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf string) int {
 	if !store.sweepDue(time.Now(), sweepInterval) {
 		return 0
@@ -353,15 +375,28 @@ func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf 
 		warnf("sweep %s: %v", store.Dir, err)
 		return 0
 	}
-	n := 0
+	ctx, cancel := context.WithTimeout(ctx, sweepBudget)
+	defer cancel()
+	rand.Shuffle(len(recs), func(i, j int) { recs[i], recs[j] = recs[j], recs[i] })
+	n, ask := 0, sweepAsk
 	for _, a := range recs {
+		if ctx.Err() != nil {
+			warnf("sweep %s: out of time, the rest is left to the next sweep", store.Dir)
+			break
+		}
 		if (a.ContainerID == selfID && a.IfName == selfIf) || len(a.Conf) == 0 || a.HostVeth == "" {
 			continue
 		}
 		if _, ok := links[a.HostVeth]; ok {
 			continue
 		}
-		undone, err := p.sweepOne(ctx, store, a.ContainerID, a.IfName)
+		if ask < 0 && a.needsDaemon() {
+			continue
+		}
+		undone, unreachable, err := p.sweepOne(ctx, store, a.ContainerID, a.IfName, ask)
+		if unreachable {
+			ask = -1
+		}
 		if err != nil {
 			warnf("undo container %s interface %s, whose veth %s is gone: %v", a.ContainerID, a.IfName, a.HostVeth, err)
 			continue
@@ -376,46 +411,48 @@ func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf 
 // sweepOne undoes one candidate of the sweep under its attachment lock, if
 // no command holds that lock, and if the record is still there and its
 // host veth still gone once the lock is held. It reports whether it undid
-// it.
-func (p *Plugin) sweepOne(ctx context.Context, store *Store, containerID, ifName string) (bool, error) {
+// it, and whether vinberod did not answer (ask: undo.ask).
+func (p *Plugin) sweepOne(ctx context.Context, store *Store, containerID, ifName string, ask time.Duration) (undone, unreachable bool, err error) {
 	lock, err := store.tryLockAttachment(containerID, ifName)
 	if errors.Is(err, errLockBusy) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer store.releaseAttachment(lock, containerID, ifName)
 	a, ok, err := store.Get(containerID, ifName)
 	if err != nil || !ok || len(a.Conf) == 0 {
-		return false, err
+		return false, false, err
 	}
 	links, err := p.Net.HostLinks()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if _, ok := links[a.HostVeth]; ok {
-		return false, nil
+		return false, false, nil
 	}
-	return true, p.undoOrphan(withHeldLock(ctx, lock), store, a)
+	unreachable, err = p.undoOrphan(withHeldLock(ctx, lock), store, a, ask)
+	return true, unreachable, err
 }
 
 // undoOrphan undoes an attachment with the network configuration and
 // CNI_ARGS its ADD recorded, as its DEL would have, without waiting for an
-// unreachable vinberod.
-func (p *Plugin) undoOrphan(ctx context.Context, store *Store, a Attachment) error {
+// unreachable vinberod, and reports whether it was.
+func (p *Plugin) undoOrphan(ctx context.Context, store *Store, a Attachment, ask time.Duration) (bool, error) {
 	conf, err := ParseTeardownConf(a.Conf)
 	if err != nil {
-		return fmt.Errorf("recorded network configuration: %w", err)
+		return false, fmt.Errorf("recorded network configuration: %w", err)
 	}
 	u := undo{
 		ipamType: conf.IPAM.Type,
 		conf:     a.Conf,
+		ask:      ask,
 		owner:    Owner{ContainerID: a.ContainerID, IfName: a.IfName, Args: a.CNIArgs},
 	}
 	if err := u.check(); err != nil {
-		return fmt.Errorf("recorded network configuration: %w", err)
+		return false, fmt.Errorf("recorded network configuration: %w", err)
 	}
-	_, err = p.teardown(ctx, p.Daemon(conf.Server), store, a, u)
-	return err
+	unreachable, err := p.teardown(ctx, p.Daemon(conf.Server), store, a, u)
+	return unreachable || daemonUnreachable(err), err
 }

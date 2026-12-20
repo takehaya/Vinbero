@@ -106,11 +106,13 @@ func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, a 
 			errs = append(errs, p.Net.DelStaticFDB(a.HostVeth, mac))
 		}
 	}
-	errs = append(errs, daemon.DeleteL2Circuit(ctx, a.HostVeth))
-	errs = append(errs, daemon.DetachDevice(ctx, a.HostVeth))
-	acErr := daemon.RemoveAC(ctx, a.VRF, a.HostVeth)
+	dctx, cancel := u.askContext(ctx)
+	defer cancel()
+	errs = append(errs, daemon.DeleteL2Circuit(dctx, a.HostVeth))
+	errs = append(errs, daemon.DetachDevice(dctx, a.HostVeth))
+	acErr := daemon.RemoveAC(dctx, a.VRF, a.HostVeth)
 	errs = append(errs, acErr)
-	memErr := daemon.RemoveBridgeMember(ctx, a.VRF, a.HostVeth)
+	memErr := daemon.RemoveBridgeMember(dctx, a.VRF, a.HostVeth)
 	errs = append(errs, memErr)
 	if acErr == nil && memErr == nil {
 		errs = append(errs, p.releaseVethAndAddress(ctx, a, u))

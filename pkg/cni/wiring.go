@@ -448,6 +448,18 @@ type undo struct {
 	// wait: DEL waits for vinberod (teardownWithoutDaemon); ADD and the
 	// sweep do not.
 	wait bool
+	// ask bounds the vinberod calls of the sweep's teardowns together: zero
+	// leaves each its own timeout, a negative one asks nothing and takes
+	// vinberod as unreachable.
+	ask time.Duration
+}
+
+// askContext bounds ctx by u.ask.
+func (u undo) askContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if u.ask == 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, u.ask)
 }
 
 // check refuses an undo that could not release the address, before
@@ -510,9 +522,15 @@ func (p *Plugin) teardown(ctx context.Context, daemon Daemon, store *Store, a At
 		}))
 	}
 	started := time.Now()
-	dctx, cancel := store.outageContext(ctx, started)
+	actx, cancelAsk := u.askContext(ctx)
+	dctx, cancel := store.outageContext(actx, started)
 	detachErr, acErr := releaseDaemon(dctx, daemon, a)
 	cancel()
+	cancelAsk()
+	if ctx.Err() != nil {
+		// The sweep's time ran out, not vinberod's: no outage.
+		return false, fmt.Errorf("the sweep ran out of time: %w", errors.Join(detachErr, acErr))
+	}
 	unreachable := daemonUnreachable(detachErr) || daemonUnreachable(acErr)
 	if unreachable && a.vethMayGoFirst() {
 		return p.teardownWithoutDaemon(ctx, daemon, store, a, u, started, errors.Join(detachErr, acErr), errs)
@@ -575,7 +593,7 @@ func (p *Plugin) releaseUnwired(ctx context.Context, daemon Daemon, store *Store
 	if err := p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner); err != nil {
 		return true, false, err
 	}
-	unreachable = forgetVeth(ctx, daemon, store, a)
+	unreachable = forgetVeth(ctx, daemon, store, a, u)
 	return true, unreachable, store.Delete(a.ContainerID, a.IfName)
 }
 
@@ -588,9 +606,11 @@ func (p *Plugin) releaseUnwired(ctx context.Context, daemon Daemon, store *Store
 // warned about. Like an L3 teardown, an L3 attachment's try records or ends
 // the outage (unreachableSince, reachable). It reports whether vinberod did
 // not answer.
-func forgetVeth(ctx context.Context, daemon Daemon, store *Store, a Attachment) bool {
+func forgetVeth(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) bool {
 	started := time.Now()
-	dctx, cancel := store.outageContext(ctx, started)
+	actx, cancelAsk := u.askContext(ctx)
+	defer cancelAsk()
+	dctx, cancel := store.outageContext(actx, started)
 	defer cancel()
 	if _, bounded := dctx.Deadline(); !bounded {
 		var cancelTry context.CancelFunc
@@ -620,6 +640,9 @@ func forgetVeth(ctx context.Context, daemon Daemon, store *Store, a Attachment) 
 	if err != nil {
 		warnf("container %s interface %s was never wired and has no veth %s; its address is released, and vinberod forgets the veth by itself: %v",
 			a.ContainerID, a.IfName, a.HostVeth, err)
+	}
+	if ctx.Err() != nil {
+		return false // the sweep's time ran out, not vinberod's: no outage
 	}
 	unreachable := slices.ContainsFunc(errs, daemonUnreachable)
 	switch {
