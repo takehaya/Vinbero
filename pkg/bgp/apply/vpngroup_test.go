@@ -827,6 +827,34 @@ func TestVPNGroup_ReadvertisedUnwrittenPathHoldsNoPolicy(t *testing.T) {
 	}
 }
 
+// An UPDATE of a path pushed out at the bound while the group could not be
+// written without it retries that write too, also when the bound refuses the
+// new version.
+func TestVPNGroup_RefusedUpdateOfAnEvictedPathRetriesTheWrite(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	for i := range maxPathsPerDest - 1 {
+		a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", i), "fd00:1:1:100::", fmt.Sprintf("fd00::%x", i+1), false))
+	}
+	a.Apply(vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false))
+	fh.putEcmpErr = errors.New("map busy")
+	a.Apply(vpnEvent(prefix, "65000:900", "fd00:1:1:0::", "fd00::900", false))
+	groupID := fh.v4created[prefix].GroupId
+	if sids := groupSIDs(t, fh, groupID); !slices.Contains(sids, "fd00:1:1:f00::") {
+		t.Fatalf("members = %v, want the failed write to leave the pushed-out path", sids)
+	}
+	fh.putEcmpErr = nil
+	// A new version that still comes last.
+	a.Apply(vpnEvent(prefix, "65000:800", "fd00:1:1:f01::", "fd00::800", false))
+	if sids := groupSIDs(t, fh, groupID); slices.Contains(sids, "fd00:1:1:f00::") {
+		t.Errorf("members = %v, want the pushed-out path gone", sids)
+	}
+	if len(a.vpnGroups.stuck) != 0 || len(a.vpnGroups.placed) != maxPathsPerDest {
+		t.Errorf("%d stuck and %d placed records, want 0 and %d", len(a.vpnGroups.stuck), len(a.vpnGroups.placed), maxPathsPerDest)
+	}
+}
+
 // A path pushed out at the bound stays a member while the group cannot be
 // written without it, so its withdraw retries that write.
 func TestVPNGroup_WithdrawOfAnEvictedPathRetriesTheWrite(t *testing.T) {

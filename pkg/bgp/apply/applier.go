@@ -595,11 +595,25 @@ func (a *Applier) placeVPNRoute(rk vpnRouteKey, path *vpnPath, vrfs []uint32) {
 		if a.upsertVPNPath(rk.dest(v), rk.path, &p) {
 			placed = append(placed, v)
 			a.vpnGroups.unstick(rk.dest(v), rk)
-		} else if a.vpnGroups.isStuck(rk.dest(v), rk) {
+		} else if a.retryStuckRemoval(rk.dest(v), rk) {
 			placed = append(placed, v) // pushed out before; its removal is still to be retried
 		}
 	}
 	a.vpnGroups.setPlaced(rk, placed)
+}
+
+// retryStuckRemoval retries, for an UPDATE of rk that a bound refused, the
+// removal of rk's earlier path from dk when it is still to be retried, as a
+// withdraw would. It reports whether the removal is still to be retried.
+// Callers hold vpnMu.
+func (a *Applier) retryStuckRemoval(dk vpnDestKey, rk vpnRouteKey) bool {
+	if !a.vpnGroups.isStuck(dk, rk) {
+		return false
+	}
+	if d := a.vpnGroups.dests[dk]; d != nil {
+		a.reconcileVPNGroup(dk, d)
+	}
+	return a.vpnGroups.isStuck(dk, rk)
 }
 
 // upsertVPNPath records one path in one VRF's destination and reconciles it.
