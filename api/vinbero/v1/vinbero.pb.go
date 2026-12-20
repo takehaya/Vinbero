@@ -94,7 +94,7 @@ type SidFunction struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Action         Srv6LocalAction     `protobuf:"varint,1,opt,name=action,proto3,enum=vinbero.v1.Srv6LocalAction" json:"action,omitempty"`                                   // Endpoint function type
+	Action         Srv6LocalAction     `protobuf:"varint,1,opt,name=action,proto3,enum=vinbero.v1.Srv6LocalAction" json:"action,omitempty"`                                   // Endpoint function type: a behavior with a data-plane program (not UNSPECIFIED, END_BM, END_S or END_BPF) or a plugin slot (32..63)
 	TriggerPrefix  string              `protobuf:"bytes,2,opt,name=trigger_prefix,json=triggerPrefix,proto3" json:"trigger_prefix,omitempty"`                                 // IPv6 CIDR that activates this SID (e.g., "fc00:1::1/128")
 	SrcAddr        string              `protobuf:"bytes,3,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"`                                                   // Source address for encapsulation
 	DstAddr        string              `protobuf:"bytes,4,opt,name=dst_addr,json=dstAddr,proto3" json:"dst_addr,omitempty"`                                                   // Destination address override

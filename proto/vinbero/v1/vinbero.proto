@@ -42,7 +42,7 @@ service SidFunctionService {
 //   - End.M.GTP6.E: src_addr + dst_addr (required, IPv6 addresses of the outer header)
 //   - End/End.T: basic SRv6 transit, no extra fields needed
 message SidFunction {
-  Srv6LocalAction action = 1; // Endpoint function type
+  Srv6LocalAction action = 1; // Endpoint function type: a behavior with a data-plane program (not UNSPECIFIED, END_BM, END_S or END_BPF) or a plugin slot (32..63)
   string trigger_prefix = 2; // IPv6 CIDR that activates this SID (e.g., "fc00:1::1/128")
   string src_addr = 3; // Source address for encapsulation
   string dst_addr = 4; // Destination address override

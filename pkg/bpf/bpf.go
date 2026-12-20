@@ -316,12 +316,10 @@ func incompatiblePinError(spec *ebpf.CollectionSpec, pinPath string, err error) 
 		pinPath, strings.Join(names, ", "), err)
 }
 
-// populateProgArrays registers all tail call target programs into their
-// respective PROG_ARRAY maps. Each index corresponds to the srv6_local_action
-// or srv6_headend_behavior enum value.
-func populateProgArrays(objs *BpfObjects) error {
-	// Endpoint PROG_ARRAY (indexed by srv6_local_action enum)
-	endpointProgs := map[uint32]*ebpf.Program{
+// endpointBuiltinProgs maps each built-in srv6_local_action to the program
+// sid_endpoint_progs holds for it (indexed by the enum value).
+func endpointBuiltinProgs(objs *BpfObjects) map[uint32]*ebpf.Program {
+	return map[uint32]*ebpf.Program{
 		1:  objs.TailcallEndpointEnd,
 		2:  objs.TailcallEndpointEndX,
 		3:  objs.TailcallEndpointEndT,
@@ -350,7 +348,21 @@ func populateProgArrays(objs *BpfObjects) error {
 		29: objs.TailcallEndpointEndReplace,
 		30: objs.TailcallEndpointEndX_replace,
 	}
-	for idx, prog := range endpointProgs {
+}
+
+// HasEndpointBuiltinProgram reports whether a built-in action has a program
+// in sid_endpoint_progs. A SID of any other built-in value tail-calls an
+// empty slot, and its packets go to the kernel unprocessed.
+func HasEndpointBuiltinProgram(action uint32) bool {
+	_, ok := endpointBuiltinProgs(&BpfObjects{})[action]
+	return ok
+}
+
+// populateProgArrays registers all tail call target programs into their
+// respective PROG_ARRAY maps. Each index corresponds to the srv6_local_action
+// or srv6_headend_behavior enum value.
+func populateProgArrays(objs *BpfObjects) error {
+	for idx, prog := range endpointBuiltinProgs(objs) {
 		if err := objs.SidEndpointProgs.Update(idx, prog, ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("sid_endpoint_progs[%d]: %w", idx, err)
 		}

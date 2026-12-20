@@ -1168,6 +1168,20 @@ func validateSidActionFields(sidFunc *v1.SidFunction) error {
 	return nil
 }
 
+// validateSidAction refuses an action no program runs: the dispatcher's
+// tail call to an empty slot fails and the packet goes to the kernel
+// unprocessed. That covers 0 (an update that forgot its action), the
+// built-in values without a program (End.BM, End.S, End.BPF, 31) and
+// anything at or past EndpointProgMax that is not a mapped alias. A plugin
+// slot is accepted before its plugin is registered, as it was.
+func validateSidAction(action v1.Srv6LocalAction) error {
+	if isPluginAction(action) || action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE ||
+		bpf.HasEndpointBuiltinProgram(uint32(action)) {
+		return nil
+	}
+	return fmt.Errorf("action %s has no data-plane program", action)
+}
+
 // isPluginAction reports an action in the endpoint plugin slot range.
 func isPluginAction(action v1.Srv6LocalAction) bool {
 	return uint32(action) >= bpf.EndpointPluginBase && uint32(action) < bpf.EndpointProgMax
@@ -1589,6 +1603,9 @@ func (s *SidFunctionServer) protoToEntry(sidFunc *v1.SidFunction) (*bpf.SidFunct
 		}
 		entry.AuxIndex = uint16(sidFunc.PluginAuxIndex)
 		return entry, nil, nil
+	}
+	if err := validateSidAction(v1.Srv6LocalAction(sidFunc.Action)); err != nil {
+		return nil, nil, err
 	}
 
 	var vrfIfindex uint32
