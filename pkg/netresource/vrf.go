@@ -30,9 +30,13 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 	if err := m.checkUnreachableDefault(name, noUnreachableDefault); err != nil {
 		return 0, err
 	}
+	plan, err := planMembers(members)
+	if err != nil {
+		return 0, err
+	}
 	records := m.ListVrfs()
 	if existing, err := netlink.LinkByName(name); err == nil {
-		ifindex, added, err := m.adoptVrfDevice(records, existing, name, tableID, members, enableL3mdevRule, noUnreachableDefault)
+		ifindex, added, err := m.adoptVrfDevice(records, existing, name, tableID, plan, enableL3mdevRule, noUnreachableDefault)
 		if err != nil {
 			return 0, err
 		}
@@ -44,7 +48,7 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 		return ifindex, nil
 	}
 
-	ifindex, added, err := m.createVrfNetlink(records, name, tableID, members, enableL3mdevRule, noUnreachableDefault)
+	ifindex, added, err := m.createVrfNetlink(records, name, tableID, plan, enableL3mdevRule, noUnreachableDefault)
 	if err != nil {
 		return 0, err
 	}
@@ -73,10 +77,11 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 // l3mdev rule added when asked, so an adopt is not silently weaker than a
 // fresh create. The table gets its unreachable default before any member is
 // enslaved, so no member's traffic falls through to main in between; a
-// failure after that removes the routes this call added. It returns the
-// families whose route this call added. Reconcile adopts state entries
-// through the same path. records are the tracked VRFs (checkTable).
-func (m *ResourceManager) adoptVrfDevice(records []ManagedVrf, link netlink.Link, name string, tableID uint32, members []string, enableL3mdevRule, noUnreachableDefault bool) (uint32, []string, error) {
+// failure after that gives the members it moved back to the master they had
+// and removes the routes this call added. It returns the families whose
+// route this call added. Reconcile adopts state entries through the same
+// path. records are the tracked VRFs (checkTable).
+func (m *ResourceManager) adoptVrfDevice(records []ManagedVrf, link netlink.Link, name string, tableID uint32, plan memberPlan, enableL3mdevRule, noUnreachableDefault bool) (uint32, []string, error) {
 	vrfLink, ok := link.(*netlink.Vrf)
 	if !ok {
 		return 0, nil, fmt.Errorf("link %s exists but is %s, not a VRF device", name, link.Type())
@@ -84,7 +89,7 @@ func (m *ResourceManager) adoptVrfDevice(records []ManagedVrf, link netlink.Link
 	if vrfLink.Table != tableID {
 		return 0, nil, fmt.Errorf("VRF %s exists with table %d, requested %d (delete it first to change tables)", name, vrfLink.Table, tableID)
 	}
-	mayClose, err := m.checkTable(records, name, tableID, members, noUnreachableDefault)
+	mayClose, err := m.checkTable(records, name, tableID, plan.requested, noUnreachableDefault)
 	if err != nil {
 		return 0, nil, fmt.Errorf("VRF %s: %w", name, err)
 	}
@@ -94,17 +99,18 @@ func (m *ResourceManager) adoptVrfDevice(records []ManagedVrf, link netlink.Link
 			return 0, nil, fmt.Errorf("VRF %s: %w", name, err)
 		}
 	}
+	giveBack := func() {}
 	fail := func(err error) (uint32, []string, error) {
+		// Before the routes go, so no member's traffic falls through to main.
+		giveBack()
 		_ = m.removeUnreachableFamilies(tableID, added) // a failure is logged there
 		return 0, nil, err
 	}
 	if err := netlink.LinkSetUp(link); err != nil {
 		return fail(fmt.Errorf("set VRF %s up: %w", name, err))
 	}
-	for _, member := range members {
-		if err := enslaveInterface(member, link); err != nil {
-			return fail(err)
-		}
+	if giveBack, err = m.enslavePorts(plan.ports, link); err != nil {
+		return fail(err)
 	}
 	if enableL3mdevRule {
 		if err := m.ensureL3mdevRule("enable_l3mdev_rule is set for VRF " + name); err != nil {
@@ -233,12 +239,13 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, members 
 
 // createVrfNetlink creates a VRF and enslaves members via netlink. Like the
 // adopt, it adds the unreachable default before enslaving any member. A
-// failure after the device exists removes the routes this call added and the
-// device itself, so a failed create leaves nothing behind. It returns the
-// families whose route it added. records are the tracked VRFs
-// (checkTable, which runs before the device is made).
-func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, tableID uint32, members []string, enableL3mdevRule, noUnreachableDefault bool) (uint32, []string, error) {
-	mayClose, err := m.checkTable(records, name, tableID, members, noUnreachableDefault)
+// failure after the device exists gives the members back to the master they
+// had and removes the routes this call added and the device itself, so a
+// failed create leaves nothing behind. It returns the families whose route
+// it added. records are the tracked VRFs (checkTable, which runs before the
+// device is made).
+func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, tableID uint32, plan memberPlan, enableL3mdevRule, noUnreachableDefault bool) (uint32, []string, error) {
+	mayClose, err := m.checkTable(records, name, tableID, plan.requested, noUnreachableDefault)
 	if err != nil {
 		return 0, nil, fmt.Errorf("VRF %s: %w", name, err)
 	}
@@ -251,14 +258,12 @@ func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, ta
 	}
 
 	var added []string
+	giveBack := func() {}
 	fail := func(err error) (uint32, []string, error) {
+		// Before the routes go, so no member's traffic falls through to main.
+		giveBack()
 		_ = m.removeUnreachableFamilies(tableID, added) // a failure is logged there
-		if link, lerr := netlink.LinkByName(name); lerr == nil {
-			if derr := netlink.LinkDel(link); derr != nil {
-				m.logger.Warn("cannot remove the VRF device of a failed create",
-					zap.String("name", name), zap.Error(derr))
-			}
-		}
+		m.removeFailedDevice(name)
 		return 0, nil, err
 	}
 
@@ -277,10 +282,8 @@ func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, ta
 		return fail(fmt.Errorf("set VRF %s up: %w", name, err))
 	}
 
-	for _, member := range members {
-		if err := enslaveInterface(member, link); err != nil {
-			return fail(err)
-		}
+	if giveBack, err = m.enslavePorts(plan.ports, link); err != nil {
+		return fail(err)
 	}
 
 	if enableL3mdevRule {

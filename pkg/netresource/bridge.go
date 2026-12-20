@@ -14,7 +14,14 @@ import (
 // record are NOT rolled back: the error is returned so the caller sees the
 // divergence, a retry re-adopts and converges, and the next successful
 // persist writes the whole state anyway.
+//
+// A create or adopt that fails before that gives every member it moved back
+// to the master it had, and removes the bridge it made.
 func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []string, ownerVRF string) (uint32, error) {
+	plan, err := planMembers(members)
+	if err != nil {
+		return 0, err
+	}
 	if existing, err := netlink.LinkByName(name); err == nil {
 		// bd_id and the owning VRF are not kernel attributes, so identity is
 		// verified against the state entry: a tracked bridge cannot silently
@@ -27,7 +34,7 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 				return 0, fmt.Errorf("bridge %s is owned by vrf %q, requested %q", name, tracked.VRF, ownerVRF)
 			}
 		}
-		ifindex, err := adoptBridgeDevice(existing, name, members)
+		ifindex, err := m.adoptBridgeDevice(existing, name, plan)
 		if err != nil {
 			return 0, err
 		}
@@ -38,7 +45,7 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 		return ifindex, nil
 	}
 
-	ifindex, err := createBridgeNetlink(name, members)
+	ifindex, err := m.createBridgeNetlink(name, plan)
 	if err != nil {
 		return 0, err
 	}
@@ -67,17 +74,15 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 // not silently weaker than a fresh create. Reconcile adopts state entries
 // through the same path; identity (bd_id / owner VRF) is checked by the
 // caller against the tracked entry, since it is not a kernel attribute.
-func adoptBridgeDevice(link netlink.Link, name string, members []string) (uint32, error) {
+func (m *ResourceManager) adoptBridgeDevice(link netlink.Link, name string, plan memberPlan) (uint32, error) {
 	if _, ok := link.(*netlink.Bridge); !ok {
 		return 0, fmt.Errorf("link %s exists but is %s, not a bridge device", name, link.Type())
 	}
 	if err := netlink.LinkSetUp(link); err != nil {
 		return 0, fmt.Errorf("set bridge %s up: %w", name, err)
 	}
-	for _, member := range members {
-		if err := enslaveInterface(member, link); err != nil {
-			return 0, err
-		}
+	if _, err := m.enslavePorts(plan.ports, link); err != nil {
+		return 0, err
 	}
 	return uint32(link.Attrs().Index), nil
 }
@@ -182,40 +187,31 @@ func (m *ResourceManager) ensureBridgeInState(name string, bdID uint16, members 
 	return
 }
 
-// createBridgeNetlink creates a bridge and enslaves members via netlink.
-// Does not touch ResourceManager state — caller is responsible for that.
-func createBridgeNetlink(name string, members []string) (uint32, error) {
+// createBridgeNetlink creates a bridge and enslaves members via netlink. A
+// failure after the device exists gives the members back and removes the
+// device, so a failed create leaves nothing behind. Does not touch
+// ResourceManager state — caller is responsible for that.
+func (m *ResourceManager) createBridgeNetlink(name string, plan memberPlan) (uint32, error) {
 	bridge := &netlink.Bridge{
 		LinkAttrs: netlink.LinkAttrs{Name: name},
 	}
 	if err := netlink.LinkAdd(bridge); err != nil {
 		return 0, fmt.Errorf("create bridge %s: %w", name, err)
 	}
+	fail := func(err error) (uint32, error) {
+		m.removeFailedDevice(name)
+		return 0, err
+	}
 
 	link, err := netlink.LinkByName(name)
 	if err != nil {
-		return 0, fmt.Errorf("find created bridge %s: %w", name, err)
+		return fail(fmt.Errorf("find created bridge %s: %w", name, err))
 	}
-
 	if err := netlink.LinkSetUp(link); err != nil {
-		return 0, fmt.Errorf("set bridge %s up: %w", name, err)
+		return fail(fmt.Errorf("set bridge %s up: %w", name, err))
 	}
-
-	for _, member := range members {
-		if err := enslaveInterface(member, link); err != nil {
-			return 0, err
-		}
+	if _, err := m.enslavePorts(plan.ports, link); err != nil {
+		return fail(err)
 	}
-
 	return uint32(link.Attrs().Index), nil
-}
-
-// enslaveInterface enslaves a member named at create or attach time to
-// master, moving it from another master if it has one (see enslave).
-func enslaveInterface(memberName string, master netlink.Link) error {
-	memberLink, err := netlink.LinkByName(memberName)
-	if err != nil {
-		return fmt.Errorf("member interface %s not found: %w", memberName, err)
-	}
-	return enslave(memberLink, master, true)
 }
