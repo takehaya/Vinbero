@@ -279,7 +279,7 @@ VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md)
 | `vrfs.default_deny` | bool | どの VRF にも分類されない ingress AC のパケットを drop する (global default-deny) |
 | `vrfs.deny_action` | string | default-deny 時の動作。`drop` (デフォルト) か `pass` |
 | `vrfs.entries[].name` | string | VRF 名。予約名 `global` は vrf_id 0 (underlay) に対応し、AC は持てるが kernel device は持てない |
-| `vrfs.entries[].table_id` | uint32 | 0 以外で kernel VRF device を作成 (既存 device は adopt)。End.DT4/DT6/DT46 の FIB lookup 先 |
+| `vrfs.entries[].table_id` | uint32 | 0 以外で kernel VRF device を作成 (既存 device は adopt)。End.DT4/DT6/DT46 の FIB lookup 先。kernel が予約する 253 (default)、254 (main)、255 (local) は使えず、指定すると起動を止める ([vrf.md](vrf.md#kernel-device-facet)) |
 | `vrfs.entries[].members` | []string | device に enslave する interface。`table_id` が必要 |
 | `vrfs.entries[].enable_l3mdev_rule` | bool | 省略: AC を持つ間、l3mdev ip rule が無ければ prio 1000 に足す。`true`: device の作成と adopt でも足す。`false`: 足さず、AC を持つ間は warning を出す。`table_id` が必要 ([vrf.md](vrf.md#l3mdev-rule)) |
 | `vrfs.entries[].no_unreachable_default` | bool | device の table に IPv4 / IPv6 の `unreachable default` を足さない。既定 (false) では足すので、table に無い宛先は main table へ進まずに止まる。値は起動時に state の記録より優先して当てはめ、変えた値は次の起動で効く (opt-out にすると Vinbero が足した経路を外す)。`table_id` が必要 |
