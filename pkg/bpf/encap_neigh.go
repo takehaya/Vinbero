@@ -1616,19 +1616,22 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 	defer k.pmu.Unlock()
 	key := t.key()
 	if k.rescuePLocked(droppedUsers) {
-		return nil // written again since the walk: still in use
+		clear(k.idleSince) // the rescued destinations' next hops were in use
+		return nil         // written again since the walk: still in use
 	}
 	for d := range k.pending {
 		if _, known := k.dests[d]; !known {
-			return nil // a new destination may use it: the next pass decides
+			clear(k.idleSince) // the wait starts again once it is resolved
+			return nil         // a new destination may use it: the next pass decides
 		}
 	}
 	if _, bum := bumNeighClaims.Load(key); bum {
 		delete(k.owned, key) // the BUM flood slots hold it now, and it stays when they give it up
 		return nil
 	}
-	if !k.bumKnown() {
-		return nil // given up just now, while another slot may use it
+	if !k.bumKnown() || k.bumUnknown() != k.bumUnknownSeen {
+		clear(k.idleSince) // unsure since the marks were checked
+		return nil         // given up just now, while another slot may use it
 	}
 	if err != nil {
 		return fmt.Errorf("read the neighbour %s on %d: %w", t.IP, t.Ifindex, err) // still owned: retried later
