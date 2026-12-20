@@ -59,13 +59,22 @@ internal:
 
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
-| `bind` | string | `0.0.0.0:8080` | Connect RPC サーバの待受アドレス |
+| `bind` | string | `127.0.0.1:8080` | Connect RPC サーバの待受アドレス |
 
 ```yaml
 internal:
   server:
     bind: "127.0.0.1:8080"
 ```
+
+API には認証がありません。API に接続できれば、誰でも XDP program を kernel に load したり、device を外して転送を止めたりできます。この port への到達は、ホストの root 権限と同じものとして扱ってください。既定の `127.0.0.1` でも、同じホストの一般ユーザは接続できます。
+
+loopback 以外のアドレスを指定すると、vinberod は起動時に warning を出します。動作は変わりません。別のホストから使う場合は、次のどちらかにします。
+
+- `bind` は既定のままにして、SSH の port forwarding を使う (`ssh -L 8080:127.0.0.1:8080 <host>`)。
+- `bind` に管理用 interface のアドレスを指定し、firewall で接続元を制限する。
+
+**移行**: 以前の既定は `0.0.0.0:8080` でした。`bind` を書かずに、別のホスト、別の network namespace、コンテナの公開 port から API を使っていた場合は、上のどちらかの設定が必要です。以前と同じ待受に戻すには `bind: "0.0.0.0:8080"` と書きます。`bind` を書いてある設定の動作は変わりません。
 
 ### `internal.logger.*`
 
@@ -327,7 +336,7 @@ internal:
   bpf:
     device_mode: driver
   server:
-    bind: "0.0.0.0:8080"
+    bind: "127.0.0.1:8080"
   logger:
     level: info
 

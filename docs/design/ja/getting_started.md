@@ -24,6 +24,8 @@ make build
 
 `vinbero.yml` にはデバイスとサーバーバインドの設定のみ記述します。VRF / Bridge 等のリソースは起動後に API / CLI 経由で設定します。全フィールドの一覧は [configuration.md](configuration.md)、再起動時に何が残る / 消えるかは [persistence.md](persistence.md) を参照してください。
 
+API には認証がないので、待受は loopback のままにしてください。別のホストから使う方法は [configuration.md](configuration.md#internalserver) にあります。
+
 ```yaml
 internal:
   devices:
@@ -32,7 +34,7 @@ internal:
   bpf:
     device_mode: generic
   server:
-    bind: "0.0.0.0:8080"
+    bind: "127.0.0.1:8080"
   logger:
     level: info
 

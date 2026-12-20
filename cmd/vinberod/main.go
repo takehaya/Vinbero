@@ -604,6 +604,18 @@ func unwireClaimedExport(maps claimedExportMaps) {
 	maps.SetEndpointSlotHooks(nil, nil)
 }
 
+// warnExposedAPI warns when the API listens on anything but loopback: it has
+// no authentication, and whoever reaches it can load programs into the kernel.
+// A host name other than localhost is not resolved, so it warns too.
+func warnExposedAPI(bind string, lg *zap.Logger) {
+	host, _, _ := net.SplitHostPort(bind)
+	if ip, err := netip.ParseAddr(host); host == "localhost" || err == nil && ip.IsLoopback() {
+		return
+	}
+	lg.Warn("the API has no authentication and other hosts may reach it; whoever does can load programs into the kernel and stop the forwarding. Restrict access to the port, or set internal.server.bind to a loopback address",
+		zap.String("bind", bind))
+}
+
 func run(cliCtx *cli.Context) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -622,6 +634,8 @@ func run(cliCtx *cli.Context) error {
 			lg.Warn("failed to cleanup logger", zap.Error(err))
 		}
 	}()
+
+	warnExposedAPI(cfg.InternalConfig.Server.BindAddress, lg)
 
 	// Whether an earlier run left its forwarding state for a graceful restart
 	// to keep. Read before NewVinbero, which pins the maps it creates.

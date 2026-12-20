@@ -59,7 +59,9 @@ type BpfConfig struct {
 
 // ServerConfig holds the gRPC/Connect server configuration
 type ServerConfig struct {
-	BindAddress string `yaml:"bind,omitempty" default:"0.0.0.0:8080"`
+	// BindAddress is where the API listens. The API has no authentication and
+	// loads programs into the kernel, so the default is loopback only.
+	BindAddress string `yaml:"bind,omitempty" default:"127.0.0.1:8080"`
 }
 
 func ConvToStrXDPAttachMode(name string) (link.XDPAttachFlags, error) {

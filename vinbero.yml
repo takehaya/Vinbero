@@ -5,7 +5,7 @@ internal:
   bpf:
     device_mode: "driver"
   server:
-    bind: "0.0.0.0:8080"
+    bind: "127.0.0.1:8080"
   logger:
     level: info      # debug, info, warn, error
     format: text     # text, json

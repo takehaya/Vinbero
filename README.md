@@ -71,7 +71,7 @@ internal:
   bpf:
     device_mode: "driver"  # or "generic"
   server:
-    bind: "0.0.0.0:8080"
+    bind: "127.0.0.1:8080"
   logger:
     level: info
 
@@ -81,6 +81,19 @@ settings:
     enabled: true         # optional: keep control-state across restarts
     path: /sys/fs/bpf/vinbero
 ```
+
+The API has no authentication, and whoever reaches it can load programs into the
+kernel and change or stop the forwarding. Treat access to it as root access to
+the host. `internal.server.bind` is therefore `127.0.0.1:8080` unless set
+otherwise, and `vinberod` logs a warning at startup when it is an address other
+hosts can reach.
+
+> **Migration:** the default used to be `0.0.0.0:8080`. If `internal.server.bind`
+> is not set and the API is used from another host, from another network
+> namespace or through a published container port, set it to an address those
+> clients can reach and let only them reach the port (firewall), or keep the
+> default and use an SSH tunnel
+> (`ssh -L 8080:127.0.0.1:8080 <host>`). An explicit `bind` works as before.
 
 See [`docs/design/ja/configuration.md`](./docs/design/ja/configuration.md) for
 the full field reference and [`docs/design/ja/persistence.md`](./docs/design/ja/persistence.md)
@@ -137,7 +150,7 @@ vinbero peer flush --yes --bd-id 100
 # JSON output
 vinbero --json sid list
 
-# Specify server address per command
+# Specify server address per command (a remote one needs internal.server.bind set)
 vinbero -s http://192.168.1.1:8080 sid list
 ```
 
