@@ -137,9 +137,21 @@ func TestXDPProgHeadendLeavesLinkTrafficToKernel(t *testing.T) {
 			binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], 8) // the options header only
 			return pkt
 		}, false},
-		{"UDP whose first byte reads as type 135", func(t *testing.T) []byte {
-			pkt := buildICMPv6To(t, "2001:db8:99::1", icmp6NeighSol)
-			pkt[ethHeaderLen+6] = 17 // UDP, source port 0x87xx
+		{"NS type byte past the payload length behind two headers", func(t *testing.T) []byte {
+			pkt := buildICMPv6BehindExts(t, "2001:db8:99::1", icmp6NeighSol, extHdr{ip6HopByHop, 16}, extHdr{ip6DstOpts, 8})
+			binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], 24) // both headers only
+			return pkt
+		}, false},
+		{"NS type byte at the end of the payload behind two headers", func(t *testing.T) []byte {
+			pkt := buildICMPv6BehindExts(t, "2001:db8:99::1", icmp6NeighSol, extHdr{ip6HopByHop, 16}, extHdr{ip6DstOpts, 8})
+			binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], 25) // and the type byte
+			return pkt
+		}, true},
+		{"UDP from source port 0x8700 (first byte 135)", func(t *testing.T) []byte {
+			pkt, err := buildUDPIPv6Packet(net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8:99::1"), 0x8700, 53)
+			if err != nil {
+				t.Fatal(err)
+			}
 			return pkt
 		}, false},
 	}
