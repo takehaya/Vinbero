@@ -185,7 +185,7 @@ func TestUpdateSidFunctionInPlaceRefusesWhatItDoesNotOwn(t *testing.T) {
 	}
 }
 
-// The start-time collection releases builtin aux indices no entry refers to
+// The start-time collection frees builtin aux indices no entry refers to
 // (left by a stop between allocating and switching, or before a release)
 // and keeps referenced ones and plugin-owned ones.
 func TestCollectUnreferencedBuiltinAux(t *testing.T) {
@@ -212,21 +212,9 @@ func TestCollectUnreferencedBuiltinAux(t *testing.T) {
 	if _, err := m.AllocPluginAux(pluginTag); err != nil {
 		t.Fatal(err)
 	}
-	// Programs of an earlier process may still run: nothing is freed before
-	// the take-over.
-	m.WithholdPluginAux(true)
-	if n := m.CollectUnreferencedBuiltinAux(); n != 0 || len(m.auxReleases) != 1 {
-		t.Fatalf("freed %d with %d waiting before the take-over, want 0 and 1", n, len(m.auxReleases))
-	}
-	m.WithholdPluginAux(false)
-	// Without that the start frees it at once; a failure is tried again.
-	m.grantDeleteFault = func(uint32) error { return errors.New("injected") }
-	if n := m.CollectUnreferencedBuiltinAux(); n != 0 || len(m.auxReleases) != 1 {
-		t.Fatalf("freed %d with %d waiting on a failing grant delete, want 0 and 1", n, len(m.auxReleases))
-	}
-	m.grantDeleteFault = nil
-	if n := m.CollectUnreferencedBuiltinAux(); n != 1 {
-		t.Fatalf("freed %d, want 1", n)
+	freed, err := m.CollectUnreferencedBuiltinAux()
+	if err != nil || freed != 1 {
+		t.Fatalf("freed %d, %v; want 1", freed, err)
 	}
 	if m.CountAuxByOwner(AuxOwnerBuiltin) != 1 || m.CountAuxByOwner(pluginTag) != 1 {
 		t.Fatalf("after the collection: builtin %d, plugin %d; want 1 and 1",

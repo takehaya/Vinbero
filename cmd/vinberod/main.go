@@ -766,7 +766,6 @@ func run(cliCtx *cli.Context) error {
 	if err := vin.TakeOverPrograms(); err != nil {
 		lg.Error("graceful restart: taking over the devices", zap.Error(err))
 	}
-	vin.GetMapOperations().WithholdPluginAux(false)
 
 	// Start the RPC server only after the exporter is watching, so a
 	// VrfBgpBind that arrives drives an already-running auto-advertise path

@@ -435,7 +435,7 @@ Phase 1d までは `vbctl plugin aux alloc` で払い出した「独立 aux」(S
 
 SID が参照している index は、どちらの経路でも解放できません。`vbctl plugin aux free` は参照している SID の prefix を示して `FailedPrecondition` を返します。`vbctl plugin aux purge` はその index を残し、ほかを解放して、残した index を応答の `in_use_indices` で知らせます。その SID を削除してから、もう一度実行してください。
 
-`PluginAuxFree` と `PluginAuxPurge` は index を plugin から取り上げて応答し、処理中のパケットが読み終わる 1 秒以上後に、`sid_aux_map` の zero-write と allocator slot の解放、`aux_owner_map` のクリアを行います。その間、`vbctl plugin aux list` では owner が `builtin:v1` になります。Phase 1d までは daemon 再起動まで回収されない問題がありましたが、Phase 2 ではオンライン回収が可能です。
+`PluginAuxPurge` は `sid_aux_map` の zero-write と allocator slot 解放、`aux_owner_map` のクリアを 1 RPC で行います。Phase 1d までは daemon 再起動まで回収されない問題がありましたが、Phase 2 ではオンライン回収が可能です。
 
 ## XDP program の attach
 
@@ -538,7 +538,7 @@ downgrade (flag の無い build に戻す) では、古い build がこの flag 
 
 plugin の local SID と、それを使う VRF の経路には、次の限界があります。
 
-- 再起動の前と違う宣言 (aux、slot、argument の長さ、locator) の SID は、entry を消してから作り直すので、その間その SID は止まります。decap VRF を持つ SID は、新しい aux index の grant を前回の program が読めないので、program の差し替えまで止まります。decap VRF を変える宣言は拒否します ([cplane-plugin.md](cplane-plugin.md))。
+- 再起動の前と違う宣言 (aux、slot、argument の長さ、locator) の SID は、entry を消してから作り直すので、その間その SID は止まります。decap VRF を変える宣言は拒否します ([cplane-plugin.md](cplane-plugin.md))。
 - input policy を持つ plugin は、restore が登録まで進むと状態をいったん全部消してから宣言し直すので、前回の entry を引き継がず、その SID は宣言し直すまで止まります ([cplane-plugin.md](cplane-plugin.md#local-sid-と-daemon-再起動))。
 - plugin の最初の宣言が 5 秒の待ちに間に合わないと、その SID を使う VRF の経路は、この node の End-of-RIB の後に BGP に入ります。相手はその間、その経路を消します。
 - 記録した XDP plugin を load し直せなかった slot は空のままです。登録し直すまで、その slot に dispatch する SID あての packet は落ち、その SID を使う VRF の経路も広報しません。登録し直せるのは RPC server の起動の後、つまり差し替えの後です。

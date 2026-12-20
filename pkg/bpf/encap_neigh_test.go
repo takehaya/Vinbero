@@ -581,8 +581,11 @@ func TestEncapMapWritersNotify(t *testing.T) {
 		"ServiceIngressMap": true, "SidAuxMap": true,
 	}
 	exempt := map[string]string{
-		"PutPluginAux":   "plugin-defined aux; End.B6 policies are built-in aux",
-		"freeBuiltinAux": "zeroes a freed aux slot",
+		"releaseSupersededBuiltinAux": "zeroes a freed aux slot",
+		"deleteSidFunctionInternal":   "zeroes the aux of a deleted SID",
+		"PutPluginAux":                "plugin-defined aux; End.B6 policies are built-in aux",
+		"freePluginAuxLocked":         "zeroes a freed aux slot",
+		"freeBuiltinAux":              "zeroes a freed aux slot",
 	}
 	fset := token.NewFileSet()
 	files, err := filepath.Glob("*.go")

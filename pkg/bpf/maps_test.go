@@ -279,7 +279,6 @@ func TestRecoverAuxIndices(t *testing.T) {
 	if err := h.mapOps.DeleteSidFunction("fc00:1::1/128", OwnerRPC); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	releaseAllAux(t, h.mapOps)
 
 	// Simulate restart: create fresh MapOperations and recover
 	freshMapOps := NewMapOperations(h.objs)
@@ -346,10 +345,9 @@ func TestFlushSidFunctions(t *testing.T) {
 		t.Errorf("post-flush count: got %d, want 0", len(after))
 	}
 
-	// Once the grace period is over the allocator has reclaimed the freed
-	// indices; the next allocation must pop one of them (1..3) rather than
-	// allocate a fresh index 4.
-	releaseAllAux(t, h.mapOps)
+	// Allocator should have reclaimed the freed indices; the next
+	// allocation must pop one of them (1..3) rather than allocate a
+	// fresh index 4.
 	entry := &SidFunctionEntry{Action: actionEndX}
 	if err := h.mapOps.CreateSidFunction("fc00:2::1/128", entry, NewSidAuxNexthop(nh), OwnerRPC); err != nil {
 		t.Fatalf("post-flush create: %v", err)
@@ -679,7 +677,6 @@ func TestSIDDeleteOwnerFailureStillReleasesBuiltinAux(t *testing.T) {
 	if _, exists := entries[prefix]; exists {
 		t.Fatal("dispatch was not removed before owner deletion")
 	}
-	releaseAllAux(t, h.mapOps)
 	if got := h.mapOps.auxAlloc.OwnerOf(uint32(entry.AuxIndex)); got != "" {
 		t.Fatalf("owner-delete failure leaked builtin aux: %q", got)
 	}
@@ -917,7 +914,6 @@ func TestDeleteSidFunctionPreservesPluginAux(t *testing.T) {
 	if err := h.mapOps.FreePluginAux(idx, owner); err != nil {
 		t.Errorf("FreePluginAux: %v", err)
 	}
-	releaseAllAux(t, h.mapOps)
 	if got := h.mapOps.auxAlloc.OwnerOf(idx); got != "" {
 		t.Errorf("aux owner after FreePluginAux: got %q, want \"\"", got)
 	}

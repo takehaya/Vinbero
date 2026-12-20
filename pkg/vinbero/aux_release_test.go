@@ -12,8 +12,24 @@ import (
 	"github.com/takehaya/vinbero/pkg/config"
 )
 
-// StartAuxRelease frees the aux index of a removed SID once its grace period
-// has passed, and frees nothing after it is stopped.
+var releaseOwner = bpf.OwnerPluginBundle("release")
+
+// changedInPlace creates a SID at prefix and changes it in place, and
+// returns the index it was switched away from.
+func changedInPlace(t *testing.T, m *bpf.MapOperations, prefix string) uint32 {
+	t.Helper()
+	entry := &bpf.SidFunctionEntry{Action: 33}
+	if err := m.CreateSidFunctionAs(prefix, entry, bpf.NewSidAuxPluginRaw([]byte{1}), releaseOwner, "test:release"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.UpdateSidFunctionInPlace(prefix, releaseOwner, 33, bpf.NewSidAuxPluginRaw([]byte{2}), 0); err != nil {
+		t.Fatal(err)
+	}
+	return uint32(entry.AuxIndex)
+}
+
+// StartAuxRelease frees the old aux index of an in-place change once its
+// grace period has passed, and frees nothing after it is stopped.
 func TestStartAuxRelease(t *testing.T) {
 	grace := bpf.AuxReleaseGrace
 	bpf.AuxReleaseGrace = 20 * time.Millisecond
@@ -24,94 +40,87 @@ func TestStartAuxRelease(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = objs.Close() })
 	m := bpf.NewMapOperations(objs)
-	removeSID := func() {
-		t.Helper()
-		const prefix = "fd00:1:a19::1/128"
-		if err := m.CreateSidFunction(prefix, &bpf.SidFunctionEntry{Action: 33}, bpf.NewSidAuxPluginRaw([]byte{1}), bpf.OwnerRPC); err != nil {
-			t.Fatal(err)
-		}
-		if err := m.DeleteSidFunction(prefix, bpf.OwnerRPC); err != nil {
-			t.Fatal(err)
-		}
-	}
 	v := &Vinbero{mapOps: m, logger: zap.NewNop()}
 	v.StartAuxRelease(context.Background())
-	removeSID()
-	for deadline := time.Now().Add(10 * time.Second); m.CountAuxByOwner(bpf.AuxOwnerBuiltin) != 0; time.Sleep(5 * time.Millisecond) {
+	old := changedInPlace(t, m, "fd00:1:a19::1/128")
+	for deadline := time.Now().Add(10 * time.Second); m.AuxIndexOwner(old) != ""; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			v.stopAuxRelease()
-			t.Fatal("the index of a removed SID was not released")
+			t.Fatal("the old index of an in-place change was not released")
 		}
 	}
 	v.stopAuxRelease()
-	removeSID()
+	old = changedInPlace(t, m, "fd00:1:a19::2/128")
 	time.Sleep(5 * bpf.AuxReleaseGrace)
-	if m.CountAuxByOwner(bpf.AuxOwnerBuiltin) != 1 {
+	if m.AuxIndexOwner(old) != bpf.AuxOwnerBuiltin {
 		t.Fatal("an index was released after the stop")
 	}
 }
 
-// A start can install its SIDs whatever the runs before it removed at their
-// end: the aux indices of those SIDs do not pile up in the pinned maps.
-func TestAuxIndicesDoNotPileUpOverRestarts(t *testing.T) {
+// Close stops the release and leaves what waits to the next start: under
+// graceful restart the programs stay attached after Close, and a packet that
+// copied the entry before an in-place change may still read the old index.
+func TestCloseKeepsTheGraceOfAnInPlaceChange(t *testing.T) {
 	objs, err := bpf.ReadCollection(nil, nil)
 	if err != nil {
 		t.Skipf("BPF collection load failed (needs sudo): %v", err)
 	}
 	t.Cleanup(func() { _ = objs.Close() })
-	const sids = 300 // of the 511 indices sid_aux_map has
-	prefix := func(i int) string { return fmt.Sprintf("fd00:1:a1c::%x/128", i+1) }
-	for _, closed := range []bool{true, false} { // false: the run was killed after its removals
-		for run := range 2 {
-			m, _, err := recoverPinnedCollectionState(&config.Config{}, objs, zap.NewNop())
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i := range sids {
-				if err := m.CreateSidFunctionAs(prefix(i), &bpf.SidFunctionEntry{Action: 33}, bpf.NewSidAuxPluginRaw([]byte{1}),
-					bpf.OwnerBuiltin, "test:pile-up"); err != nil {
-					t.Fatalf("closed %v, run %d, SID %d: %v", closed, run, i, err)
-				}
-			}
-			for i := range sids {
-				if err := m.DeleteSidFunction(prefix(i), bpf.OwnerBuiltin); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if closed {
-				m.ReleaseAllAux() // as Close does
-				if n := m.CountAuxByOwner(bpf.AuxOwnerBuiltin); n != 0 {
-					t.Fatalf("%d indices left by a closed run", n)
-				}
-			}
-			_ = m.CloseSidIdentities()
-		}
-	}
-}
-
-// Close releases what the last removals queued: the exporter removes its
-// SIDs when the daemon stops, after the release has ended.
-func TestCloseReleasesQueuedAux(t *testing.T) {
-	objs, err := bpf.ReadCollection(nil, nil)
-	if err != nil {
-		t.Skipf("BPF collection load failed (needs sudo): %v", err)
-	}
 	m := bpf.NewMapOperations(objs)
-	const prefix = "fd00:1:a1d::1/128"
-	if err := m.CreateSidFunction(prefix, &bpf.SidFunctionEntry{Action: 33}, bpf.NewSidAuxPluginRaw([]byte{1}), bpf.OwnerRPC); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.DeleteSidFunction(prefix, bpf.OwnerRPC); err != nil {
-		t.Fatal(err)
-	}
-	if n := m.CountAuxByOwner(bpf.AuxOwnerBuiltin); n != 1 {
-		t.Fatalf("%d indices waiting, want 1", n)
-	}
+	old := changedInPlace(t, m, "fd00:1:a1d::1/128")
 	v := &Vinbero{cfg: &config.Config{}, obj: objs, mapOps: m, logger: zap.NewNop()}
+	v.StartAuxRelease(context.Background())
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if n := m.CountAuxByOwner(bpf.AuxOwnerBuiltin); n != 0 {
-		t.Fatalf("%d indices left after Close, want 0", n)
+	if got := m.AuxIndexOwner(old); got != bpf.AuxOwnerBuiltin {
+		t.Fatalf("owner of the old index after Close = %q, want it kept for its grace period", got)
+	}
+}
+
+// A start, a graceful one included, can install its SIDs whatever the run
+// before it left: the aux indices of the SIDs it removed or changed in
+// place before it was killed are free again before anything is installed.
+func TestStartAfterAKilledRunHasItsAuxIndices(t *testing.T) {
+	const sids = 200 // of the 511 indices sid_aux_map has
+	for _, graceful := range []bool{false, true} {
+		for name, leave := range map[string]func(*testing.T, *bpf.MapOperations, string){
+			"removed": func(t *testing.T, m *bpf.MapOperations, prefix string) {
+				changedInPlace(t, m, prefix)
+				if err := m.DeleteSidFunction(prefix, releaseOwner); err != nil {
+					t.Fatal(err)
+				}
+			},
+			"changed in place": func(t *testing.T, m *bpf.MapOperations, prefix string) { changedInPlace(t, m, prefix) },
+		} {
+			t.Run(fmt.Sprintf("graceful %v, %s", graceful, name), func(t *testing.T) {
+				objs, err := bpf.ReadCollection(nil, nil)
+				if err != nil {
+					t.Skipf("BPF collection load failed (needs sudo): %v", err)
+				}
+				t.Cleanup(func() { _ = objs.Close() })
+				cfg := &config.Config{}
+				cfg.Setting.GracefulRestart.Enabled = graceful
+				m, _, err := recoverPinnedCollectionState(cfg, objs, zap.NewNop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range sids {
+					leave(t, m, fmt.Sprintf("fd00:1:a1c::%x/128", i+1))
+				}
+				_ = m.CloseSidIdentities() // killed: nothing else runs
+				next, _, err := recoverPinnedCollectionState(cfg, objs, zap.NewNop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = next.CloseSidIdentities() })
+				for i := range sids {
+					if err := next.CreateSidFunctionAs(fmt.Sprintf("fd00:1:a1e::%x/128", i+1), &bpf.SidFunctionEntry{Action: 33},
+						bpf.NewSidAuxPluginRaw([]byte{1}), releaseOwner, "test:release"); err != nil {
+						t.Fatalf("SID %d of the next start: %v", i, err)
+					}
+				}
+			})
+		}
 	}
 }

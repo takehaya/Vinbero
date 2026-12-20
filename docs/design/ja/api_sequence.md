@@ -752,10 +752,9 @@ sequenceDiagram
     V->>BPF: ListSidFunctions → keys[]
     loop 各 key
         V->>BPF: DeleteSidFunction(key)
-        V-->>V: aux index を解放待ちに入れる
+        V-->>V: auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
     end
     V-->>Op: {deleted_count: N}
-    V-->>V: 1 秒以上後: vinberod が割り当てた aux を 0 にして index を解放
 ```
 
 partial flush 対応: `FdbFlush` は `bd_id` / `keep_static` で、`BdPeerFlush` は `bd_id` で、`VlanTableFlush` は `table_id` で範囲を絞れる。CLI では `--yes` 必須 (`vinbero sid flush --yes`)。

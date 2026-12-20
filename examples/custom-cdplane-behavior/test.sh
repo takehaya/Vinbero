@@ -226,13 +226,8 @@ withdrawn() {
         jq -e --arg sid "$sid/128" 'all((. // [])[]; .trigger_prefix != $sid)' <<< "$sids" >/dev/null
 }
 wait_for "Unregister retracted the headend and plugin SID" withdrawn
-# The grant goes with the SID. Its aux stays for the one-second grace period,
-# for packets the SID dispatched just before, and is then cleared.
+"$BPFTOOL_BIN" -j map lookup id "$aux_map" key hex "${aux_key[@]}" | jq -e 'all(.value[]; . == "0x00")' >/dev/null
 "$BPFTOOL_BIN" -j map dump id "$grant_map" | jq -e 'length == 0' >/dev/null
-aux_cleared() {
-    "$BPFTOOL_BIN" -j map lookup id "$aux_map" key hex "${aux_key[@]}" | jq -e 'all(.value[]; . == "0x00")' >/dev/null
-}
-wait_for "the removed SID's aux was cleared" aux_cleared
 print_success "Unregister cleared the host-managed aux and VRF grant"
 ping_rc=0
 replies=$(ip netns exec "$HOST1" ping -c 2 -W 1 10.2.0.10 2>&1) || ping_rc=$?

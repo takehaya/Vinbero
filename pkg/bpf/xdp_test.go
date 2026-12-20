@@ -4422,8 +4422,7 @@ func TestEndtVRFGrantReferences(t *testing.T) {
 // keyed by it, or a freed-then-reused index would let a stale grant apply to
 // an unrelated SID. The control plane's own release deletes the grant, but the
 // operator escape hatch (ForceDeleteSidFunction) and any direct delete bypass
-// it, so the guarantee lives in releaseAux, which every index goes through
-// before it is free.
+// it, so the guarantee lives in deleteSidFunctionInternal.
 func TestForceDeleteSidFunctionRemovesEndtVRFGrant(t *testing.T) {
 	h := newXDPTestHelper(t)
 	const pluginSlot = uint32(32)
@@ -4441,11 +4440,7 @@ func TestForceDeleteSidFunctionRemovesEndtVRFGrant(t *testing.T) {
 		t.Fatalf("force delete: %v", err)
 	}
 
-	// Once the aux index is free, the grant must be gone too.
-	releaseAllAux(t, h.mapOps)
-	if owner := h.mapOps.AuxIndexOwner(auxIdx); owner != "" {
-		t.Fatalf("aux index %d still owned by %q after its release", auxIdx, owner)
-	}
+	// The force delete freed the aux index, so the grant must be gone too.
 	if err := h.objs.PluginEndtVrfMap.Lookup(auxIdx, &val); !errors.Is(err, ebpf.ErrKeyNotExist) {
 		t.Fatalf("grant survived ForceDeleteSidFunction (err=%v); a reused aux index would inherit a stale VRF", err)
 	}

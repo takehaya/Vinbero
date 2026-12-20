@@ -1081,10 +1081,12 @@ key の entry を新しい slot と aux index に書き換えます。LPM trie �
 読む側から見て一度に起きるので、packet は古い組か新しい組のどちらかで処理され、SID が
 見つからない瞬間はありません。address も変わらないので、その SID を使う経路は withdraw
 しません。古い aux index は、entry を読み終えた packet がまだ使っているかもしれないので
-1 秒以上待ち、grant を消してから解放します。解放に失敗すると、その index と SID の prefix を
+1 秒待ち、grant を消してから解放します。解放に失敗すると、その index と SID の prefix を
 log に出し、解放できるまで約 1 秒ごとに試します。それまで grant が残るので、その VRF の
-削除は拒否されます。SID を外すとき、作り直すとき、address を hold するときも、aux index は同じように
-待ってから解放します。ただし SID を外すときと hold するときの grant は、待たずに消します。
+削除は拒否されます。address を hold するときに grant を消せなかった index も、同じように
+試し直します。SID そのものを外すときは、これまでどおりすぐに解放します。vinberod が
+止まるときは、待っている index を解放せずに残し、次の起動で解放します。graceful restart
+では、止まった後も program が packet を処理し続けるためです。
 
 inventory の記録は entry より先に新しい宣言で書きます。途中で失敗したら、書いた新しい
 index を戻し、記録を古い宣言に書き戻して、古い組のまま宣言を失敗させます。書き戻しにも
@@ -1093,13 +1095,8 @@ index を戻し、記録を古い宣言に書き戻して、古い組のまま�
 残ったら、次の起動で grant と一緒に解放します。
 
 置き換えの間は、1 つの SID が aux index を 2 つ (decap SID なら grant も 2 つ) 使います。
-空きより多くの SID を一度に変えると、足りない分の宣言は失敗し、古い組のまま
-残ります。空きが無ければ、SID の作成、置き換え、`vbctl plugin aux alloc` は、解放を待っている index の
-うち最も古いものを待たずに解放して使います。宣言し直しで置き換えた SID の古い index だけは、
-空きが無くても待ちます。graceful restart の間は、前回の program が自分の grant を読み続けるので、
-plugin の SID が使っていた index を program の差し替えまで解放しません。その間に空きが足りなくなると
-宣言は失敗し、その SID は plugin が差し替えの後に宣言し直すまで止まります。input policy を持つ plugin は
-SID をいったん全部消して作り直すので、SID の数と同じだけの空きが要ります。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID と、
+空きの半分を超える数の SID を一度に変えると、足りない分の宣言は失敗し、古い組のまま
+残ります。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID と、
 locator か argument の長さを変える宣言は、これまでどおり entry を消して作り直します。
 entry が見つからないか、entry に owner の記録が無いときも作り直します。このときは、参照広告を
 withdraw しないまま作り直します。再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、

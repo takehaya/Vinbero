@@ -175,8 +175,9 @@ func recoverPinnedCollectionState(cfg *config.Config, obj *bpf.BpfObjects, logge
 	}
 	// A stop or a failure between allocating a SID's aux index and switching
 	// to it (or releasing the one it replaced) leaves an index nothing uses.
-	mapOps.WithholdPluginAux(cfg.Setting.GracefulRestart.Enabled)
-	if n := mapOps.CollectUnreferencedBuiltinAux(); n > 0 {
+	if n, err := mapOps.CollectUnreferencedBuiltinAux(); err != nil {
+		logger.Warn("collecting unreferenced SID aux indices", zap.Error(err))
+	} else if n > 0 {
 		logger.Info("freed SID aux indices no entry refers to", zap.Int("aux_indices", n))
 	}
 	if err := mapOps.RecoverBdFloodSlots(); err != nil {
@@ -380,8 +381,12 @@ func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 	return nil
 }
 
-// StartAuxRelease frees the aux indices of changed and removed SIDs, each
-// once bpf.AuxReleaseGrace has passed, until ctx is done or Close stops it.
+// StartAuxRelease runs bpf.MapOperations.ReleaseDueAux every
+// bpf.AuxReleaseGrace until ctx is done or Close stops it: the old aux index
+// of an in-place change is freed once its grace period has passed, and a
+// failed release is tried again. Close leaves what is queued to the next
+// start, so that an in-place change keeps its grace period while the
+// programs stay attached.
 func (v *Vinbero) StartAuxRelease(ctx context.Context) {
 	v.stopAuxRelease = runSweep(ctx, bpf.AuxReleaseGrace, func() { v.mapOps.ReleaseDueAux() })
 }
@@ -622,9 +627,6 @@ func (v *Vinbero) Close() error {
 	if v.stopAuxRelease != nil {
 		v.stopAuxRelease()
 		v.stopAuxRelease = nil
-	}
-	if v.mapOps != nil {
-		v.mapOps.ReleaseAllAux()
 	}
 
 	if v.fdbWatcher != nil {

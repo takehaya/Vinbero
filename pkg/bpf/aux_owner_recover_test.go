@@ -202,7 +202,9 @@ func TestRecoverAuxIndices_ReservesAnIndexNoSIDOwnsAlone(t *testing.T) {
 			if err := next.RecoverAuxIndices(); err != nil {
 				t.Fatal(err)
 			}
-			next.CollectUnreferencedBuiltinAux()
+			if _, err := next.CollectUnreferencedBuiltinAux(); err != nil {
+				t.Fatal(err)
+			}
 			if got := next.AuxIndexOwner(idx); got != "" {
 				t.Fatalf("owner of index %d at the next start = %q, want it free", idx, got)
 			}
