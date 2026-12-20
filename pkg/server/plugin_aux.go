@@ -218,8 +218,11 @@ func (s *PluginServer) PluginAuxPurge(
 	ownerTag := bpf.AuxOwnerPluginTag(msg.MapType, msg.Slot)
 	n, inUse, err := s.mapOps.FreeAllByOwner(ownerTag)
 	if err != nil {
+		// The error carries no response: name the kept indices here, so that
+		// they can be told apart from those whose cleanup failed.
 		return nil, connect.NewError(connect.CodeInternal,
-			fmt.Errorf("purged %d aux indices of %s/%d, not all: %w", n, msg.MapType, msg.Slot, err))
+			fmt.Errorf("purged %d aux indices of %s/%d, not all; kept %v as SIDs refer to them: %w",
+				n, msg.MapType, msg.Slot, inUse, err))
 	}
 	return connect.NewResponse(&v1.PluginAuxPurgeResponse{PurgedCount: uint32(n), InUseIndices: inUse}), nil
 }

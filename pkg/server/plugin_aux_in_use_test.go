@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -139,5 +141,33 @@ func TestPluginAuxAlloc_WaitsForThePurgeLock(t *testing.T) {
 	s.slotMu.Unlock()
 	if err := <-done; err != nil || m.CountAuxByOwner(owner) != 1 {
 		t.Fatalf("allocation after the purge: %v, %d indices", err, m.CountAuxByOwner(owner))
+	}
+}
+
+// A purge that cannot free every index still names the ones it kept because
+// a SID refers to them: they need the SID removed, the others a retry.
+func TestPluginAuxPurge_FailureNamesTheIndicesInUse(t *testing.T) {
+	ctx := context.Background()
+	m := headendRPCMapOps(t)
+	s := NewPluginServer(m, nil, bpf.ROEnforceWarn, zap.NewNop())
+	const slot = bpf.EndpointPluginBase
+	var idx [3]uint32
+	for i := range idx {
+		resp, err := s.PluginAuxAlloc(ctx, connect.NewRequest(&v1.PluginAuxAllocRequest{
+			MapType: bpf.MapTypeEndpoint, Slot: slot, Payload: &v1.PluginAuxAllocRequest_Raw{Raw: []byte{1}}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx[i] = resp.Msg.Index
+	}
+	if err := m.CreateSidFunctionWithAuxIndex("fd00:1:a13::2/128", &bpf.SidFunctionEntry{Action: slot, AuxIndex: uint16(idx[0])},
+		bpf.AuxOwnerPluginTag(bpf.MapTypeEndpoint, slot), bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	m.FailPluginAuxZeroForTest(errors.New("injected"), func(i uint32) bool { return i == idx[2] })
+	t.Cleanup(func() { m.FailPluginAuxZeroForTest(nil, nil) })
+	_, err := s.PluginAuxPurge(ctx, connect.NewRequest(&v1.PluginAuxPurgeRequest{MapType: bpf.MapTypeEndpoint, Slot: slot}))
+	if connect.CodeOf(err) != connect.CodeInternal || !strings.Contains(err.Error(), fmt.Sprintf("kept [%d]", idx[0])) {
+		t.Fatalf("purge with a failing zero-write = %v; want Internal naming kept index %d", err, idx[0])
 	}
 }

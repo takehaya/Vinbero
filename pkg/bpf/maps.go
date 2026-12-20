@@ -230,6 +230,9 @@ type MapOperations struct {
 	// grantDeleteFault, set only by tests, fails DeleteEndtVRFGrant before
 	// the map is touched.
 	grantDeleteFault func(auxIndex uint32) error
+	// auxZeroFault, set only by tests, fails the zero-write of a freed
+	// plugin aux index before it is made (guarded by sidLifecycle).
+	auxZeroFault func(idx uint32) error
 	// sidReadFault, set only by tests, fails the reads of sid_function_map
 	// that exactSidFunctionEntry and auxReferenceCounts make.
 	sidReadFault func() error
@@ -1686,6 +1689,11 @@ func (m *MapOperations) FreePluginAux(idx uint32, owner string) error {
 // unreferenced. The caller holds sidLifecycle.
 func (m *MapOperations) freePluginAuxLocked(idx uint32, owner string) error {
 	return m.auxAlloc.WithOwnerLocked(idx, owner, func() error {
+		if m.auxZeroFault != nil {
+			if err := m.auxZeroFault(idx); err != nil {
+				return fmt.Errorf("failed to zero plugin aux entry: %w", err)
+			}
+		}
 		var zero SidAuxEntry
 		if err := m.objs.SidAuxMap.Put(idx, &zero); err != nil {
 			return fmt.Errorf("failed to zero plugin aux entry: %w", err)
@@ -1693,6 +1701,24 @@ func (m *MapOperations) freePluginAuxLocked(idx uint32, owner string) error {
 		m.auxAlloc.freeOwnerLocked(idx)
 		return nil
 	})
+}
+
+// FailPluginAuxZeroForTest makes the zero-write of a plugin aux index that
+// FreePluginAux or FreeAllByOwner frees fail with err for the indices fail
+// selects (nil err restores it). Only tests call it.
+func (m *MapOperations) FailPluginAuxZeroForTest(err error, fail func(idx uint32) bool) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	if err == nil {
+		m.auxZeroFault = nil
+		return
+	}
+	m.auxZeroFault = func(idx uint32) error {
+		if fail(idx) {
+			return err
+		}
+		return nil
+	}
 }
 
 // DeleteSidFunction removes a SID function entry after verifying that
