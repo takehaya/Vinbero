@@ -438,7 +438,7 @@ func (a *Applier) mupFailed() bool {
 
 // removeVPNPath drops one tracked path from one VRF's destination and
 // reconciles what remains. It reports false when that reconcile failed and
-// the destination is still tracked. Callers hold vpnMu.
+// the data plane may still hold the path. Callers hold vpnMu.
 func (a *Applier) removeVPNPath(dk vpnDestKey, pk vpnPathKey) bool {
 	d, old := a.vpnGroups.remove(dk, pk)
 	if d == nil {
@@ -450,7 +450,10 @@ func (a *Applier) removeVPNPath(dk vpnDestKey, pk vpnPathKey) bool {
 		// to release.
 		a.holdPolicy(d, old)
 	}
-	ok := a.reconcileVPNGroup(dk, d) || a.vpnGroups.dests[dk] == nil
+	// A group written without the path holds nothing of it even when the
+	// trigger write then failed, unless the trigger mirrors the path.
+	gen := d.groupWrites
+	ok := a.reconcileVPNGroup(dk, d) || a.vpnGroups.dests[dk] == nil || d.writtenWithout(gen, pk)
 	a.vpnGroups.roomAfterRemoval(dk)
 	return ok
 }
@@ -623,10 +626,11 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 		// A path left out may come before this one now.
 		a.vpnGroups.roomAfterMove(dk)
 	}
+	gen := d.groupWrites
 	written := a.reconcileVPNGroup(dk, d)
 	if evicted != nil {
-		// Only a path the group may still hold has a removal to retry.
-		a.evictVPNPath(dk, evicted.key, written || !evicted.path.stamped)
+		// Only a path the data plane may still hold has a removal to retry.
+		a.evictVPNPath(dk, evicted.key, written || !evicted.path.stamped || d.writtenWithout(gen, evicted.key))
 	}
 	return true
 }

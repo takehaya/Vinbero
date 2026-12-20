@@ -75,9 +75,10 @@ type vpnPath struct {
 	// nh is the advertising PE's BGP next hop, the destination the
 	// liveness prober terminates this path's probe at.
 	nh string
-	// stamped records that the group may hold this path, and so name the
-	// policy of steer: it is a member of the group as last written, or of a
-	// replace that failed and may have written some of its members.
+	// stamped records that the data plane may hold this path, and so name
+	// the policy of steer: it is a member of the group as last written, or of
+	// a replace that failed and may have written some of its members, or the
+	// trigger as last written mirrors its route (vpnDest.triggerKey).
 	stamped bool
 }
 
@@ -121,6 +122,16 @@ type vpnDest struct {
 	// the trigger succeeded and the entry has not been removed since, so
 	// removing it frees room in the data plane.
 	groupWritten, triggerWritten bool
+	// triggerKey is the path the trigger as last written mirrors, and
+	// triggerSteer the SR Policy that path steered onto (nil while
+	// !triggerWritten): until the trigger is written again it names them,
+	// whatever the group holds.
+	triggerKey   vpnPathKey
+	triggerSteer *policyKey
+	// groupWrites counts the successful writes of the group, so a caller can
+	// tell that the group was written without a path that just left it
+	// (writtenWithout).
+	groupWrites uint64
 	// heldPolicies are SR Policies that paths no longer in paths steered
 	// onto, each with one reference of those paths. The group or the trigger
 	// may name their ids until a write (or the retirement) completes, so an
@@ -477,6 +488,41 @@ func (d *vpnDest) stampOnly(ms []*vpnPath) {
 	}
 }
 
+// stampGroup records, after a successful write of the group with ms, that the
+// data plane holds ms, and of the other paths only the one the trigger mirrors.
+func (d *vpnDest) stampGroup(ms []*vpnPath) {
+	for k, p := range d.paths {
+		p.stamped = d.triggerNames(k)
+	}
+	for _, m := range ms {
+		m.stamped = true
+	}
+}
+
+// triggerNames reports whether the trigger in place mirrors the path of k.
+func (d *vpnDest) triggerNames(k vpnPathKey) bool {
+	return d.triggerWritten && d.triggerKey == k
+}
+
+// setTrigger records that the trigger is written mirroring m.
+func (d *vpnDest) setTrigger(m *vpnPath) {
+	for k, p := range d.paths {
+		if p == m {
+			d.triggerKey = k
+			break
+		}
+	}
+	d.triggerSteer = m.steer
+	d.triggerWritten = true
+}
+
+// writtenWithout reports whether the group was written since the count gen
+// was taken and the trigger does not mirror k: the data plane holds nothing of
+// k's path, which left d before that write.
+func (d *vpnDest) writtenWithout(gen uint64, k vpnPathKey) bool {
+	return d.groupWrites != gen && !d.triggerNames(k)
+}
+
 func (d *vpnDest) members() []*vpnPath {
 	return selectVPNMembers(d.paths)
 }
@@ -527,9 +573,11 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// write or an SR Policy change it could not follow unregisters it, and
 	// only a rewrite registers it again.
 	if slices.Equal(fingerprint, d.installed) && d.probed {
-		// The members may be new records of paths advertised again unchanged.
+		// The members may be new records of paths advertised again unchanged,
+		// and the trigger mirrors the first as it was written.
+		d.setTrigger(ms[0])
 		d.stampOnly(ms)
-		a.releaseHeldPolicies(d)
+		a.releaseHeldPolicies(d, nil)
 		return true
 	}
 
@@ -589,9 +637,11 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	a.prober.Register(d.groupID, a.probeTargets(paths, dsts))
 	d.probed = true
 	d.groupWritten = true
-	for _, m := range ms {
-		m.stamped = true
-	}
+	d.groupWrites++
+	// The group holds ms alone now; until the trigger is written below, it
+	// still names the path and policy it mirrored.
+	d.stampGroup(ms)
+	a.releaseHeldPolicies(d, d.triggerSteer)
 	d.src, d.hasSrc = src, true
 
 	// The trigger mirrors the first member so the fallback forwards the same
@@ -614,9 +664,9 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	}
 	d.installed = fingerprint
 	d.writeFailed = false
-	d.triggerWritten = true
+	d.setTrigger(ms[0])
 	d.stampOnly(ms)
-	a.releaseHeldPolicies(d)
+	a.releaseHeldPolicies(d, nil)
 	a.vpnGroups.settled(dk)
 	a.dropRetainedTriggerLocked(dk)
 	a.logger.Info("VPN prefix programmed",
@@ -711,7 +761,7 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		return a.vpnFailed()
 	}
 	if earlier := a.dropRetainedTriggerLocked(dk); d.triggerWritten || earlier {
-		d.triggerWritten = false
+		d.triggerWritten, d.triggerSteer = false, nil
 		a.vpnGroups.freed = true
 	}
 	// The trigger goes first: while the group still exists a stale trigger
@@ -725,7 +775,7 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		return a.vpnFailed()
 	}
 	a.prober.Unregister(d.groupID)
-	a.releaseHeldPolicies(d)
+	a.releaseHeldPolicies(d, nil)
 	delete(a.vpnGroups.dests, dk)
 	a.vpnGroups.settled(dk)
 	a.vpnGroups.freeIDs = append(a.vpnGroups.freeIDs, d.groupID)
@@ -758,13 +808,17 @@ func (a *Applier) holdPolicy(d *vpnDest, p *vpnPath) {
 }
 
 // releaseHeldPolicies gives up the references holdPolicy kept, now that d's
-// group and trigger are written without the paths that had them, or are gone.
-// Callers hold vpnMu.
-func (a *Applier) releaseHeldPolicies(d *vpnDest) {
+// group and trigger are written without the paths that had them, or are gone,
+// except the one of keep, a policy the trigger in place still names. Callers
+// hold vpnMu.
+func (a *Applier) releaseHeldPolicies(d *vpnDest, keep *policyKey) {
 	for k := range d.heldPolicies {
+		if keep != nil && k == *keep {
+			continue
+		}
 		a.srPolicy.unref(k.color, k.endpoint)
+		delete(d.heldPolicies, k)
 	}
-	clear(d.heldPolicies)
 }
 
 // createTrigger writes the trigger entry of vrfID.

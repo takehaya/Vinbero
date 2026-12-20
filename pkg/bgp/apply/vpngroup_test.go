@@ -763,6 +763,59 @@ func TestVPNGroup_EvictionsOfAnUnwrittenPrefixLeaveNoRecord(t *testing.T) {
 	}
 }
 
+// While the trigger cannot be written, a group written without a path holds
+// nothing of it: only the path the trigger in place mirrors keeps a record and
+// a policy reference when it leaves. Paths that keep coming before the others
+// leave no records behind.
+func TestVPNGroup_FailingTriggerKeepsOnlyItsOwnPathsRecord(t *testing.T) {
+	const prefix = "10.0.0.0/24"
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	steered := func(rd, sid, peer string) bgp.RouteEvent {
+		ev := vpnEvent(prefix, rd, sid, peer, false)
+		ev.VPN.Color = 100
+		return ev
+	}
+	a.Apply(steered("65000:9999", "fd00:1:1:ffff::", "fd00::ffff"))
+	triggerPolicy := a.srPolicy.idOf(100, netip.MustParseAddr("fd00::ffff"))
+	if triggerPolicy == 0 || fh.v4created[prefix].PolicyId != triggerPolicy {
+		t.Fatalf("policy id %d is not stamped on the trigger", triggerPolicy)
+	}
+	fh.createErr = errors.New("trigger map busy")
+	for i := range 4 * maxPathsPerDest { // each comes before the ones already there
+		a.Apply(steered(fmt.Sprintf("65000:%d", i), fmt.Sprintf("fd00:1:1:%x::", 0xfff-i), fmt.Sprintf("fd00::%x", i+1)))
+	}
+	d := a.vpnGroups.dests[vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}]
+	if d == nil || len(d.paths) != maxPathsPerDest {
+		t.Fatalf("destination does not hold %d paths", maxPathsPerDest)
+	}
+	// The paths held, and the trigger's own one, which it still names.
+	if n := len(a.vpnGroups.placed); n != maxPathsPerDest+1 {
+		t.Errorf("%d placed records, want %d", n, maxPathsPerDest+1)
+	}
+	if n := len(a.vpnGroups.stuck[vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}]); n != 1 {
+		t.Errorf("%d stuck records, want the trigger's path alone", n)
+	}
+	if n := len(d.heldPolicies); n != 1 {
+		t.Errorf("%d held policies, want the trigger's alone", n)
+	}
+	if got := a.srPolicy.idOf(100, netip.MustParseAddr("fd00::ffff")); got != triggerPolicy {
+		t.Errorf("policy id of the trigger = %d, want %d held", got, triggerPolicy)
+	}
+	if n := len(a.srPolicy.byKey); n != maxPathsPerDest+1 {
+		t.Errorf("%d policies referenced, want %d", n, maxPathsPerDest+1)
+	}
+
+	fh.createErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if len(a.vpnGroups.placed) != maxPathsPerDest || len(a.vpnGroups.stuck) != 0 || len(d.heldPolicies) != 0 {
+		t.Errorf("%d placed, %d stuck records and %d held policies after the trigger was written, want %d, 0 and 0",
+			len(a.vpnGroups.placed), len(a.vpnGroups.stuck), len(d.heldPolicies), maxPathsPerDest)
+	}
+}
+
 // A path that was a member until paths before it took its place is not in the
 // group as last written, so its policy is not held when it leaves.
 func TestVPNGroup_PolicyOfAFormerMemberIsNotHeld(t *testing.T) {
