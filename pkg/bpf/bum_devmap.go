@@ -1151,6 +1151,9 @@ func (s *BumDevmapSync) SyncAll() error {
 			bds[bd] = struct{}{}
 		}
 	}
+	for bd := range s.unserved { // or that the tc path serves for now
+		bds[bd] = struct{}{}
+	}
 	var outerKey uint32
 	var innerID ebpf.MapID
 	for _, outer := range []*ebpf.Map{s.objs.BumFloodMap, s.objs.BumLocalMap} {

@@ -1135,3 +1135,34 @@ func TestClaimNeighMakesAnEntryThatWentMeanwhile(t *testing.T) {
 		})
 	}
 }
+
+// A full rebuild also visits a BD the tc path serves because its ACs
+// disagree: once its ACs are gone, no retry stays pending.
+func TestBumSyncAllClearsAVanishedSplitBD(t *testing.T) {
+	h := newXDPBumHelper(t)
+	upA, upB := dummyIfindex(t, "bumsplit-u1"), dummyIfindex(t, "bumsplit-u2")
+	ifA, ifB := dummyIfindex(t, "bumsplit-a"), dummyIfindex(t, "bumsplit-b")
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(q UplinkQuery) (BumUplink, error) {
+		up := BumUplink{Ifindex: upA, Nexthop: net.ParseIP("fd00::1")}
+		if q.AC == ifB {
+			up.Ifindex = upB
+		}
+		return up, nil
+	}, zap.NewNop())
+	h.bumAC(ifA)
+	h.bumAC(ifB)
+	createFloodPeer(t, h, 0)
+	_ = s.SyncBD(bumTestBD)
+	if !s.retryPending() {
+		t.Fatal("a BD whose ACs disagree is not retried")
+	}
+	for _, ifindex := range []uint32{ifA, ifB} {
+		if err := h.objs.HeadendL2Map.Delete(&HeadendL2Key{Ifindex: ifindex, VlanId: 100}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = s.SyncAll()
+	if s.retryPending() {
+		t.Error("a retry is still pending for a BD whose ACs are gone")
+	}
+}
