@@ -404,14 +404,18 @@ func (p *Plugin) sweepOne(ctx context.Context, store *Store, containerID, ifName
 // CNI_ARGS its ADD recorded, as its DEL would have, without waiting for an
 // unreachable vinberod.
 func (p *Plugin) undoOrphan(ctx context.Context, store *Store, a Attachment) error {
-	conf, err := ParseConf(a.Conf)
+	conf, err := ParseTeardownConf(a.Conf)
 	if err != nil {
 		return fmt.Errorf("recorded network configuration: %w", err)
 	}
-	_, err = p.teardown(ctx, p.Daemon(conf.Server), store, a, undo{
+	u := undo{
 		ipamType: conf.IPAM.Type,
 		conf:     a.Conf,
 		owner:    Owner{ContainerID: a.ContainerID, IfName: a.IfName, Args: a.CNIArgs},
-	})
+	}
+	if err := u.check(); err != nil {
+		return fmt.Errorf("recorded network configuration: %w", err)
+	}
+	_, err = p.teardown(ctx, p.Daemon(conf.Server), store, a, u)
 	return err
 }

@@ -322,7 +322,7 @@ func (p *Plugin) Del(args *skel.CmdArgs) error {
 }
 
 func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
-	conf, err := ParseConf(args.StdinData)
+	conf, err := ParseTeardownConf(args.StdinData)
 	if err != nil {
 		return err
 	}
@@ -340,7 +340,11 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	if err != nil {
 		return err
 	}
-	withoutDaemon, err := p.teardown(ctx, p.Daemon(conf.Server), store, a, undoFor(conf, args, true))
+	u := undoFor(conf, args, true)
+	if err := u.check(); err != nil {
+		return err
+	}
+	withoutDaemon, err := p.teardown(ctx, p.Daemon(conf.Server), store, a, u)
 	if withoutDaemon {
 		op.withoutDaemon()
 	}
@@ -384,6 +388,15 @@ type undo struct {
 	// wait: DEL waits for vinberod (teardownWithoutDaemon); ADD and the
 	// sweep do not.
 	wait bool
+}
+
+// check refuses an undo that could not release the address, before
+// anything is undone: its IPAM DEL needs the IPAM plugin's name.
+func (u undo) check() error {
+	if u.ipamType == "" {
+		return fmt.Errorf("ipam.type is required to release the address")
+	}
+	return nil
 }
 
 // undoFor is the undo of the command's own attachment.

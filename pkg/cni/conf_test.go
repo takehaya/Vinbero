@@ -112,3 +112,18 @@ func TestParseConfRejects(t *testing.T) {
 		})
 	}
 }
+
+// ParseTeardownConf decodes and fills in the defaults without ADD's
+// validation; a relative opLog is dropped rather than failing the undo.
+func TestParseTeardownConf(t *testing.T) {
+	c, err := ParseTeardownConf([]byte(`{"name":"n","mtu":40,"tableId":254,"deviceMode":"x","opLog":"rel.jsonl","ipam":{"type":"host-local"}}`))
+	if err != nil {
+		t.Fatalf("ParseTeardownConf: %v", err)
+	}
+	if c.OpLog != "" || c.TableID != 254 || c.Mode != ModeL3 || c.DataDir != defaultDataDir || c.Server != defaultServer || c.IPAM.Type != "host-local" {
+		t.Errorf("conf = %+v", c)
+	}
+	if _, err := ParseTeardownConf([]byte(`{not json`)); err == nil {
+		t.Error("ParseTeardownConf accepted a configuration that does not decode")
+	}
+}

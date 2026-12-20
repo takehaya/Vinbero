@@ -79,3 +79,79 @@ func TestAddReplacesCorruptRecord(t *testing.T) {
 		t.Errorf("record after Add = %+v, %v, %v", a, ok, err)
 	}
 }
+
+// DEL checks only what undoing reads. A network configuration ADD refused
+// (an mtu below the minimum) does not fail the DEL that follows, and one
+// that became invalid after ADD (here an mtu and a reserved table) still
+// lets DEL undo the pod's attachment from its record.
+func TestDelWithConfigurationADDWouldRefuse(t *testing.T) {
+	p, r, dir := newTestPlugin(t, "10.100.1.5/24")
+	refused := testArgs("c0", "tenant-a", 100, `,"mtu":40`)
+	if _, err := p.Add(refused); err == nil {
+		t.Fatal("ADD accepted mtu 40")
+	}
+	if err := p.Del(refused); err != nil {
+		t.Errorf("DEL after a refused ADD: %v", err)
+	}
+
+	if _, err := p.Add(testArgs("c1", "tenant-a", 100, "")); err != nil {
+		t.Fatal(err)
+	}
+	host, _ := vethNames("c1", "net1")
+	r.calls = nil
+	invalid := testArgs("c1", "tenant-a", 254, `,"mtu":40,"deviceMode":"bogus"`)
+	if err := p.Del(invalid); err != nil {
+		t.Fatalf("DEL with a configuration that became invalid after ADD: %v", err)
+	}
+	for _, call := range []string{"route-del " + host + " table=100 10.100.1.5", "veth-del " + host, "ipam-del host-local"} {
+		if !slices.Contains(r.calls, call) {
+			t.Errorf("DEL did not run %q:\n%s", call, strings.Join(r.calls, "\n"))
+		}
+	}
+	if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); ok {
+		t.Error("record stayed")
+	}
+
+	// Without the IPAM plugin's name nothing can release the address: DEL
+	// fails before it undoes anything.
+	if _, err := p.Add(testArgs("c2", "tenant-a", 100, "")); err != nil {
+		t.Fatal(err)
+	}
+	r.calls = nil
+	noIPAM := testArgs("c2", "tenant-a", 100, "")
+	noIPAM.StdinData = []byte(strings.Replace(string(noIPAM.StdinData), `"ipam":{"type":"host-local"}`, `"ipam":{}`, 1))
+	if err := p.Del(noIPAM); err == nil || !strings.Contains(err.Error(), "ipam.type") {
+		t.Errorf("DEL without ipam.type = %v, want an error naming it", err)
+	}
+	if len(r.calls) != 0 {
+		t.Errorf("DEL without ipam.type undid %v", r.calls)
+	}
+}
+
+// The sweep undoes a gone pod whose recorded configuration the current
+// plugin would refuse in an ADD.
+func TestSweepUndoesRecordInvalidNow(t *testing.T) {
+	sweepEvery(t, 0)
+	p, r, dir := newTestPlugin(t, "10.100.1.5/24")
+	if _, err := p.Add(testArgs("gone", "tenant-a", 100, "")); err != nil {
+		t.Fatal(err)
+	}
+	s := &Store{Dir: dir}
+	a, _, _ := s.Get("gone", "net1")
+	a.Conf = testArgs("gone", "tenant-a", 100, `,"mtu":40`).StdinData
+	if err := s.Put(a); err != nil {
+		t.Fatal(err)
+	}
+	goneVeth, _ := vethNames("gone", "net1")
+	delete(r.links, goneVeth)
+	r.ipamDels = nil
+	if _, err := p.Add(testArgs("new", "tenant-a", 100, "")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := s.Get("gone", "net1"); ok {
+		t.Error("the sweep left the record of the gone pod")
+	}
+	if !slices.ContainsFunc(r.ipamDels, func(o Owner) bool { return o.ContainerID == "gone" }) {
+		t.Errorf("IPAM DEL owners = %+v, want the gone pod's", r.ipamDels)
+	}
+}
