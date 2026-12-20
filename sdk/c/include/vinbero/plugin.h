@@ -81,13 +81,15 @@
  *       ELFs built against v5 headers that do not write them still load:
  *       the loader gives their shared-map declarations the live flags.
  *       PluginRegister also refuses, whatever headers the ELF was built
- *       against: bpf_xdp_adjust_meta; a helper output into a read-only
+ *       against (BREAKING for plugins that do one of these):
+ *       bpf_xdp_adjust_meta; a helper output into a read-only
  *       map; a write or tail call that reaches a map plugins may not use
  *       on any path; a map loaded by file descriptor; a tail call from an
  *       endpoint slot into headend_*_progs or the other way round; a
  *       program of another type than XDP (a section name that says
- *       nothing about the type is loaded as XDP); and map types an XDP
- *       program cannot use.
+ *       nothing about the type is loaded as XDP, but cilium/ebpf matches
+ *       names by prefix, so SEC("tc_acl") is a tc program: use
+ *       SEC("xdp")); and map types an XDP program cannot use.
  *
  * Version bumps are additive unless a bump note above says BREAKING.
  * Plugins compiled against an older SDK remain valid across additive
