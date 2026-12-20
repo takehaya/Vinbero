@@ -128,13 +128,23 @@ type teardownFields struct {
 // validation: a configuration ADD refused, or one that became invalid after
 // ADD (edited, or checked by a stricter plugin), must still let the pod's
 // attachment be undone. Only the fields undoing reads (teardownFields) are
-// decoded, so a field of the wrong type elsewhere (an "mtu" string) does
-// not fail it. What they hold is checked where it is read; an opLog that
-// is not an absolute path is dropped with a warning.
+// decoded, and one of the wrong type (a "tableId" string) is left out with
+// a warning, except dataDir: the record says what ADD ran with. What they hold is checked
+// where it is read; an opLog that is not an absolute path is dropped with a
+// warning.
 func ParseTeardownConf(data []byte) (*NetConf, error) {
+	// Without the directory of the records DEL would undo a pod it knows
+	// nothing of, and leave its record.
+	var where struct {
+		DataDir string `json:"dataDir"`
+	}
+	if err := json.Unmarshal(data, &where); err != nil {
+		return nil, fmt.Errorf("parse network configuration: %w", err)
+	}
+	// On a value of the wrong type Unmarshal still decodes the other fields.
 	var f teardownFields
 	if err := json.Unmarshal(data, &f); err != nil {
-		return nil, fmt.Errorf("parse network configuration: %w", err)
+		warnf("network configuration: %v; undoing without it", err)
 	}
 	c := &NetConf{
 		Server: f.Server, Mode: f.Mode, VRF: f.VRF, TableID: f.TableID,

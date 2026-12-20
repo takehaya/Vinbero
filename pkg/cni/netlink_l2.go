@@ -209,10 +209,6 @@ func (kernelNetops) CheckL2Host(hostIf, bridge string) error {
 	return nil
 }
 
-// ntfSticky is NTF_STICKY (include/uapi/linux/neighbour.h), which the
-// netlink package does not name.
-const ntfSticky = 0x40
-
 func fdbNeigh(lookup func(string) (netlink.Link, error), hostIf string, mac net.HardwareAddr) (*netlink.Neigh, netlink.Link, error) {
 	l, err := lookup(hostIf)
 	if err != nil {
@@ -240,7 +236,7 @@ func (kernelNetops) AddStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	// does not move the entry to that port. A moved entry would stay, and
 	// stay advertised, after DEL removed the pod's port, which finds no
 	// entry on it to remove.
-	n.Flags |= ntfSticky
+	n.Flags |= netlink.NTF_STICKY
 	// Replace, not append: a retried ADD must not leave two FDB entries for
 	// the same MAC. A static entry on a bridge port (not the port's own
 	// MAC) is synced to fdb_map and advertised as RT2 by the FDB watcher.

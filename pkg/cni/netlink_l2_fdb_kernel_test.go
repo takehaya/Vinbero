@@ -138,6 +138,22 @@ func TestStaticFDBStaysOnPodPort(t *testing.T) {
 		t.Fatalf("AddStaticFDB: %v", err)
 	}
 	waitOperUp(t, "vbpod", "vbother")
+	// The frames do move an entry that is not sticky.
+	plainMAC := net.HardwareAddr{0x02, 0x00, 0x5e, 0x10, 0x20, 0x32}
+	plain, _, err := fdbNeigh(netlink.LinkByName, "vbpod", plainMAC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.NeighSet(plain); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; onlyOn(fdbPorts(t, br, plainMAC), pod.Attrs().Index); i++ {
+		if i == 200 {
+			t.Fatal("frames from another port never moved an entry that is not sticky")
+		}
+		sendFrom(t, other, plainMAC)
+		time.Sleep(10 * time.Millisecond)
+	}
 	// Learning is asynchronous to the send: keep sending for a while, and
 	// fail as soon as the entry has moved.
 	for range 20 {
