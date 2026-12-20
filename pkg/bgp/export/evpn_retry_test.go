@@ -579,3 +579,38 @@ func replaceLocator(t *testing.T, e *EVPNExporter, moved *locator.Locator) {
 		t.Fatal(err)
 	}
 }
+
+// A locator force-deleted and registered again with the same prefix after
+// the enable drops the allocation of the bridge domain's SIDs. Binding the
+// same binding again then installs SIDs the locator counts as allocated and
+// removes the earlier ones, instead of keeping SIDs nothing records.
+func TestApplyBDReenablesSIDsWhoseAllocationAForcedDeleteDropped(t *testing.T) {
+	e, _, sid := newTestEVPNExporter(t)
+	b := evpnTestBinding()
+	if enabled, err := e.ApplyBD(b, 100, 10); err != nil || !enabled {
+		t.Fatalf("first ApplyBD = %v, %v; want an enable", enabled, err)
+	}
+	before := e.SIDsForBD(100)
+	same, ok := e.locators.Get("LOC1")
+	if !ok {
+		t.Fatal("LOC1 is not registered")
+	}
+	replaceLocator(t, e, &same)
+	enabled, err := e.ApplyBD(b, 100, 10)
+	if err != nil || !enabled {
+		t.Fatalf("ApplyBD of the same binding = %v, %v; want a re-enable", enabled, err)
+	}
+	for _, p := range e.SIDsForBD(100) {
+		if bound, ok := e.locators.BindingOf(netip.MustParsePrefix(p).Addr()); !ok || bound.LocatorName != "LOC1" {
+			t.Errorf("SID %s is not allocated from LOC1: %+v, %v", p, bound, ok)
+		}
+	}
+	for _, p := range before {
+		if !slices.Contains(sid.deleted, p) {
+			t.Errorf("earlier SID %s was not removed: deleted %v", p, sid.deleted)
+		}
+	}
+	if err := e.locators.Delete("LOC1", false); err == nil {
+		t.Error("LOC1 was deleted while the bridge domain's SIDs come from it")
+	}
+}

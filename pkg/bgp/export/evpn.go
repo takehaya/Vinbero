@@ -277,8 +277,8 @@ func (e *EVPNExporter) checkBD(b vrfbgp.Binding, bdID uint16) (netip.Prefix, err
 // bridge domain and its Linux bridge device -- both come from the VRF's bridge
 // facet, needed for the L2 aux entry and the exporter's per-BD keying. A zero
 // bdID, or a binding without an RD or a default locator, is rejected. It is
-// idempotent: a re-enable whose advertisement-affecting fields are unchanged
-// keeps the SIDs and the RT3, pushes the RT3 again if its push failed, and
+// idempotent: a re-enable whose advertisement-affecting fields are unchanged,
+// and whose SIDs the locator still counts as allocated, keeps the SIDs and the RT3, pushes the RT3 again if its push failed, and
 // brings the RT2s in line with the MACs the bridge holds (refreshBDLocked):
 // it withdraws those of MACs no longer local, pushes again those whose push
 // failed, and fills or trims to a changed max_prefixes. Any real change
@@ -305,8 +305,10 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	// that would otherwise flap the bridge domain's routes for no change. A
 	// VrfBgpBind re-binds the same VRF on every call, so without this an unchanged
 	// re-bind would withdraw and re-originate RT3 + every RT2 and rewrite
-	// sid_function_map each time.
-	if st, ok := e.bds[bdID]; ok && bdAdvertiseUnchanged(st, b, bridgeIfindex, locPrefix) {
+	// sid_function_map each time. SIDs whose allocation a forced locator
+	// delete dropped are not kept: the locator would no longer count them.
+	if st, ok := e.bds[bdID]; ok && bdAdvertiseUnchanged(st, b, bridgeIfindex, locPrefix) &&
+		e.sidsAllocated(b.DefaultLocator, locPrefix, st.sid, st.dt2mSID) {
 		e.refreshBDLocked(bdID, st, b)
 		return false, nil
 	}
@@ -372,14 +374,20 @@ func (e *EVPNExporter) sidsLocatorPrefix(b vrfbgp.Binding, sids ...netip.Addr) (
 	loc, ok := e.locators.Get(b.DefaultLocator)
 	if ok {
 		prefix := loc.Prefix.Masked()
-		if !slices.ContainsFunc(sids, func(sid netip.Addr) bool {
-			bound, ok := e.locators.BindingOf(sid)
-			return !ok || bound.LocatorName != b.DefaultLocator || !prefix.Contains(sid)
-		}) {
+		if e.sidsAllocated(b.DefaultLocator, prefix, sids...) {
 			return prefix, nil
 		}
 	}
 	return netip.Prefix{}, fmt.Errorf("vrf %q: locator %q was deleted while its SIDs were allocated; bind again", b.VRFName, b.DefaultLocator)
+}
+
+// sidsAllocated reports whether the locator manager records every sid as
+// allocated from the locator named name, and each lies in prefix.
+func (e *EVPNExporter) sidsAllocated(name string, prefix netip.Prefix, sids ...netip.Addr) bool {
+	return !slices.ContainsFunc(sids, func(sid netip.Addr) bool {
+		bound, ok := e.locators.BindingOf(sid)
+		return !ok || bound.LocatorName != name || !prefix.Contains(sid)
+	})
 }
 
 // pushRT3Locked advertises the bridge domain's RT3 (Inclusive Multicast) so
