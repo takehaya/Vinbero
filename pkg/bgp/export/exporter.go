@@ -230,7 +230,7 @@ func New(advertiser bgp.RouteAdvertiser, sidOps SidOps, locators *locator.Manage
 		pendingWithdraw: make(map[bgp.RouteKey]pendingClaimedWithdraw),
 	}
 	// Nest the watcher's logger under bgp.export so its lines are attributable.
-	e.watcher = netlinkwatch.NewRouteWatcher(e, e.logger)
+	e.watcher = netlinkwatch.NewRouteWatcher(watcherSink{e}, e.logger)
 	return e
 }
 
@@ -490,8 +490,8 @@ func (e *Exporter) enableClaimedLocked(st *vrfState) {
 // Endpoint SIDs back to the locator pool. It returns the routing table the VRF
 // used (so a caller can unregister it) and ok=false for an unknown VRF. A VRF
 // bound to a plugin's endpoint behavior has no SID of the exporter's to
-// release, and a withdrawal that fails for it is kept and retried
-// (pendingWithdraw): its route names a SID that may be about to go.
+// release. A withdrawal that fails is kept and retried (pendingWithdraw): its
+// route names a SID that goes, or may be about to.
 func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -655,19 +655,19 @@ func (e *Exporter) enableAndWatch(b vrfbgp.Binding, replay bool) error {
 	if err != nil {
 		return err
 	}
-	if err := e.watcher.RegisterTable(table, b.Redistribute); err != nil {
-		e.DisableVRF(b.VRFName)
-		return err
-	}
-	if replay {
+	err = e.watcher.RegisterTable(table, b.Redistribute)
+	if err == nil && replay {
 		// Have the watcher list the table's existing routes. It does so on
 		// its own goroutine, so a VrfBgpBind RPC returns without waiting for
 		// a full table walk, between two route events, under this
 		// registration: a listing that a re-bind overtakes delivers nothing.
 		// A listing that fails is retried.
-		e.watcher.SyncTable(table)
+		err = e.watcher.SyncTable(table)
 	}
-	return nil
+	if err != nil {
+		e.DisableVRF(b.VRFName)
+	}
+	return err
 }
 
 // RemoveVRF disables a VRF binding at runtime (e.g. from a VrfBgpUnbind RPC):
@@ -688,14 +688,38 @@ func (e *Exporter) removeVRFLocked(vrfName string) {
 	}
 }
 
+// watcherSink is the exporter as its watcher's RouteSink.
+type watcherSink struct{ e *Exporter }
+
+// OnRoute is Exporter.OnRoute for a change that is still current. The watcher
+// calls it without its lock, so a re-bind can replace the table's
+// registration, and the VRF behind it, between the watcher's check and this
+// call; the new registration may not redistribute the route's protocol, and
+// would then never report its removal. A re-bind drops the registration
+// between disabling the old VRF and enabling the new one, both under e.mu, so
+// a change the watcher does not hold any more belongs to neither.
+func (s watcherSink) OnRoute(table uint32, prefix netip.Prefix, added bool) {
+	s.e.mu.Lock()
+	defer s.e.mu.Unlock()
+	if s.e.watcher.Holds(table, prefix) != added {
+		return
+	}
+	s.e.onRouteLocked(table, prefix, added)
+}
+
 // OnRoute reacts to a prefix appearing (added=true) or being removed
-// (added=false) in a routing table. It is the RouteWatcher (RouteSink)
-// callback. A main-table prefix is advertised as IPv6 unicast underlay; a
+// (added=false) in a routing table. The RouteWatcher calls it through
+// watcherSink. A main-table prefix is advertised as IPv6 unicast underlay; a
 // prefix in a VRF table is advertised as a VPN route; a prefix in any other
 // table is ignored.
 func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.onRouteLocked(table, prefix, added)
+}
+
+// onRouteLocked is OnRoute. The caller holds e.mu.
+func (e *Exporter) onRouteLocked(table uint32, prefix netip.Prefix, added bool) {
 	if e.underlay != nil && table == unix.RT_TABLE_MAIN {
 		e.applyUnderlay(prefix, added)
 		return

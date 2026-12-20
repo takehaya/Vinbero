@@ -166,3 +166,20 @@ func TestUnderlayRetriesARefusedAdvertise(t *testing.T) {
 		t.Errorf("advertised %v after the retry, want the refused prefix", got)
 	}
 }
+
+// A route the watcher checked under a registration that a re-bind replaced
+// before the exporter got it is dropped: the new binding may not redistribute
+// its protocol, and would never hear of its removal.
+func TestWatcherSinkDropsARouteOfAReplacedRegistration(t *testing.T) {
+	e, adv, _ := newTestExporter(t)
+	if _, err := e.EnableVRF(testBinding()); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+	if err := e.watcher.RegisterTable(testTable, []string{"connected"}); err != nil {
+		t.Fatal(err)
+	}
+	watcherSink{e}.OnRoute(testTable, netip.MustParsePrefix("10.0.0.0/24"), true)
+	if got := adv.advertisedRoutes(); len(got) != 0 {
+		t.Errorf("advertised %v, want nothing the current registration did not deliver", prefixesOf(got))
+	}
+}

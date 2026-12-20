@@ -679,9 +679,8 @@ func TestRemoveVRFWithdrawsAndUnregisters(t *testing.T) {
 	if len(sid.deleted) != 2 {
 		t.Errorf("RemoveVRF must release both Endpoint SIDs, got %d", len(sid.deleted))
 	}
-	// The table must be unregistered: DumpTable now reports it as not registered,
-	// a pure check that returns before touching netlink.
-	if err := e.watcher.DumpTable(testTable); err == nil {
+	// The table must be unregistered: SyncTable now reports it as not registered.
+	if err := e.watcher.SyncTable(testTable); err == nil {
 		t.Error("RemoveVRF must unregister the table from the watcher")
 	}
 }
