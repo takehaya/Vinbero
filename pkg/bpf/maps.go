@@ -1895,8 +1895,7 @@ func (m *MapOperations) GetSidSnapshot(triggerPrefix string) (SidSnapshot, bool,
 	if err != nil || !exists || entry == heldSidEntry {
 		return SidSnapshot{}, false, err
 	}
-	snap, err := m.sidSnapshotLocked(entry)
-	return snap, err == nil, err
+	return m.sidSnapshotLocked(triggerPrefix, entry), true, nil
 }
 
 // ListSidSnapshots is ListSidFunctions with each SID's aux, all read while
@@ -1910,24 +1909,28 @@ func (m *MapOperations) ListSidSnapshots() (map[string]SidSnapshot, error) {
 	}
 	out := make(map[string]SidSnapshot, len(entries))
 	for prefix, entry := range entries {
-		if out[prefix], err = m.sidSnapshotLocked(*entry); err != nil {
-			return nil, fmt.Errorf("%s: %w", prefix, err)
-		}
+		out[prefix] = m.sidSnapshotLocked(prefix, *entry)
 	}
 	return out, nil
 }
 
-func (m *MapOperations) sidSnapshotLocked(entry SidFunctionEntry) (SidSnapshot, error) {
+// sidSnapshotLocked reads the aux of entry. An aux that cannot be read (an
+// entry written outside the API with an index past sid_aux_map) leaves Aux
+// nil, so the SID is still reported, without its aux, and one such entry
+// does not fail a whole List.
+func (m *MapOperations) sidSnapshotLocked(prefix string, entry SidFunctionEntry) SidSnapshot {
 	snap := SidSnapshot{Entry: entry}
 	if entry.AuxIndex == 0 {
-		return snap, nil
+		return snap
 	}
 	aux, err := m.GetSidAux(uint32(entry.AuxIndex))
 	if err != nil {
-		return SidSnapshot{}, err
+		m.sidLog().Warn("SID reported without its aux", zap.String("prefix", prefix),
+			zap.Uint16("aux_index", entry.AuxIndex), zap.Error(err))
+		return snap
 	}
 	snap.Aux, snap.AuxOwner = aux, m.AuxIndexOwner(uint32(entry.AuxIndex))
-	return snap, nil
+	return snap
 }
 
 // ===== Stats Map Operations =====
