@@ -84,6 +84,7 @@ eval "$COMPLETION_TEST_SETUP"
 eval "$COMPLETION_TEST_SCRIPT"
 words=("$@")
 CURRENT=$#
+PREFIX=${words[-1]}
 _` + testProg + `
 `
 

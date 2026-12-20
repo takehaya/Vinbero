@@ -9,7 +9,7 @@ import (
 )
 
 // interactiveShell starts sh interactively on a terminal, with the script
-// loaded the way the README says, and extra run before the script.
+// loaded the way the README says.
 type interactiveShell struct {
 	name  string
 	args  []string
@@ -49,7 +49,7 @@ func (sh interactiveShell) script() string {
 	return RenderBash(testProg)
 }
 
-// typeTab starts sh, runs setup in it, loads the script and types keys. It
+// typeTab starts sh, loads the script, runs setup in it and types keys. It
 // returns the line the editor holds then, with its words single-spaced, and
 // fails the test when the program ran its command.
 func typeTab(t *testing.T, sh interactiveShell, setup, keys string) string {
@@ -72,7 +72,7 @@ func typeTab(t *testing.T, sh interactiveShell, setup, keys string) string {
 	}
 	dir, env, ranFile := tabEnvironment(t)
 	env = append(env, "TERM=xterm", "LC_ALL=C.UTF-8", "COMPLETION_TEST_SCRIPT="+sh.script())
-	term := startTerminal(t, dir, env, sh.setup+setup+"\n"+`eval "$COMPLETION_TEST_SCRIPT"`, path, sh.args...)
+	term := startTerminal(t, dir, env, sh.setup+`eval "$COMPLETION_TEST_SCRIPT"`+"\n"+setup, path, sh.args...)
 	line := term.tab(keys)
 	if ran, err := os.ReadFile(ranFile); err == nil {
 		t.Errorf("TAB in %q ran the command: %s", keys, ran)
@@ -80,7 +80,7 @@ func typeTab(t *testing.T, sh interactiveShell, setup, keys string) string {
 	if _, err := os.Stat(filepath.Join(dir, "side-effect")); err == nil {
 		t.Errorf("TAB in %q ran a command substitution of the line", keys)
 	}
-	return strings.Join(strings.Fields(line), " ")
+	return strings.Join(strings.FieldsFunc(line, func(r rune) bool { return r == ' ' }), " ")
 }
 
 // left moves the cursor n characters to the left.
@@ -130,13 +130,34 @@ func TestRealBashTabCompletes(t *testing.T) {
 			continue
 		}
 		for _, tc := range []struct{ name, setup, keys, want string }{
-			// zsh passes these two as typed.
 			{"braces", "", p + " s{id,} de\t", p + " s{id,} delete"},
+			// zsh passes a pattern as typed.
 			{"file name pattern", "touch sid", p + " s?d de\t", p + " s?d delete"},
+			{"number sign without comments", "shopt -u interactive_comments", p + " sid delete --vrf #x --tri\t", p + " sid delete --vrf #x --trigger-prefix"},
 			// The candidates are "help" and "h".
 			{"cursor between two blanks", "", p + " sid delete  fc00::1/128" + left(12) + "\t", p + " sid delete h fc00::1/128"},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
+				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
+					t.Errorf("TAB in %q left %q, want %q", tc.keys, got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestRealZshTabCompletes(t *testing.T) {
+	p := testProg
+	for _, sh := range interactiveShells() {
+		if sh.binary() != "zsh" {
+			continue
+		}
+		for _, tc := range []struct{ name, setup, keys, want string }{
+			{"cursor in a flag", "setopt complete_in_word", p + " sid delete --tr-prefix x -" + left(11) + "\t", p + " sid delete --trigger-prefix x -"},
+			{"variable split into words", "setopt sh_word_split; list='--server x sid'", p + " $list de\t", p + " $list delete"},
+			{"brackets in the path", `ln -s bin 'a[1]'`, "./a[1]/" + p + " sid de\t", "./a[1]/" + p + " sid delete"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
 					t.Errorf("TAB in %q left %q, want %q", tc.keys, got, tc.want)
 				}
@@ -170,8 +191,11 @@ func TestRealTabRunsNoSubstitution(t *testing.T) {
 			`"` + sub + `" de`, "`touch side-effect` de", "$((" + `a[` + sub + `]` + ")) de", "$((x)) de", "${y:-" + sub + "} de",
 			`"$a[x]" de`, "$a[x] de", "${a[x]} de", "<(touch side-effect) de",
 			"-- " + sub + "/", `-- "` + sub + `/`, "-- ${y:-" + sub + "}/", "-- $a[x]/", "-- ${a[x]}/", "-- $[x]/", "-- ${x@P}/", "-- `touch side-effect`/",
-			`-- "it's ` + sub + "/", "-- 'a'" + sub + "/", `-- $'a\'b'` + sub + "/", `-- "a"'b'"` + sub + "/",
+			">$[x]/", "-- #$[x]/", "-- '$[x]/", "-- $'" + sub + "/", "-- '${a[x]}/", "-- '${x@P}/", `-- "it's ` + sub + "/", "-- 'a'" + sub + "/", `-- $'a\'b'` + sub + "/", `-- "a"'b'"` + sub + "/",
 		} {
+			if words[0] == '>' && sh.binary() == "zsh" {
+				continue // zsh completes a redirection without the script
+			}
 			t.Run(sh.name+"/"+words, func(t *testing.T) {
 				typeTab(t, sh, setup, p+" sid "+words+"\t\t")
 			})
@@ -217,6 +241,9 @@ func TestRealTabResolvesTheProgram(t *testing.T) {
 			{"quoted variable", "", `"$HOME"/bin/` + p, false},
 			{"variables in braces", link("$HOME/alt") + "dir=alt", `"${HOME}/${dir}"/` + p, false},
 			{"number sign and dollar", link("$HOME/a#1/b$"), "~/a#1/b$/" + p, false},
+			{"dollar before a dot", link("$HOME/a$.1"), "~/a$.1/" + p, false},
+			{"wide blank", link("$HOME/会議　資料"), "~/会議　資料/" + p, false},
+			{"braces around one word", link("$HOME/a{b}"), "~/a{b}/" + p, false},
 			{"quoted dollar", link("$HOME/b$"), `"$HOME/b$"/` + p, false},
 			{"quoted parentheses", link("$HOME/my tools (dev)"), `"$HOME/my tools (dev)"/` + p, false},
 			{"escapes", link("$HOME/my tools, 道具"), `~/my\ tools,\ 道具/` + p, false},

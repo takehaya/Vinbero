@@ -33,9 +33,13 @@ func TestCompletionRequestRunsNoCommand(t *testing.T) {
 		{"VINBERO_COMPLETION_REQUEST=", true},
 	} {
 		cmd := exec.Command(self, "completion", "bash", "--", "--generate-bash-completion")
-		cmd.Env = append(os.Environ(), runMainEnv+"=1", tc.env)
-		if out, err := cmd.Output(); (err != nil) != tc.failed || len(out) != 0 {
-			t.Errorf("with %s: got error %v and output %q, want failure %v and no output", tc.env, err, out, tc.failed)
+		cmd.Env = append(os.Environ(), runMainEnv+"=1", "0=", tc.env)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if (err != nil) != tc.failed || len(out) != 0 || strings.Contains(stderr.String(), "earlier version") != tc.failed {
+			t.Errorf("with %s: got error %v, output %q and message %q, want failure %v and no output",
+				tc.env, err, out, stderr.String(), tc.failed)
 		}
 	}
 }
@@ -57,7 +61,7 @@ func TestCompletionRequestListsCandidates(t *testing.T) {
 		{[]string{"completion", "bash", "--", "--generate-bash-completion", "--json"}, ""},
 	} {
 		cmd := exec.Command(self, tc.args...)
-		cmd.Env = append(os.Environ(), runMainEnv+"=1", "VINBERO_COMPLETION_REQUEST=1")
+		cmd.Env = append(os.Environ(), runMainEnv+"=1", "0=", "VINBERO_COMPLETION_REQUEST=1")
 		out, err := cmd.Output()
 		got := strings.Fields(string(out))
 		if err != nil || (tc.want == "") != (len(got) == 0) || tc.want != "" && !slices.Contains(got, tc.want) {

@@ -18,7 +18,7 @@ __{{prog}}_split() {
     words=("${COMP_WORDS[0]}")
     for ((i = 1; i <= COMP_CWORD; i++)); do
         piece=${COMP_WORDS[i]}
-        gap=${rest%%[![:space:]]*}
+        gap=${rest%%[!$' \t\n']*}
         rest=${rest#"$gap"}
         if [[ $i -eq $COMP_CWORD ]]; then
             # bash 3.2 gives the next word when the cursor is in front of it.
@@ -54,12 +54,14 @@ __{{prog}}_split() {
 # Matches a word whose expansion runs nothing: plain characters, which may form
 # braces or a file name pattern, backslash escapes, quotes, and $name, ${name}
 # or ${name[@]} outside single quotes. A "~" at its start expands too. A "$" is
-# itself before "/" and at the end of the word or of the quotes.
-__vinbero_completion_safe_word='^([^[:space:]'\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$/)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$/)+\$?$'
+# itself before one of "/.,:%" and at the end of the word or of the quotes.
+__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[/.,:%])*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[/.,:%])+\$?$'
 
 # Matches a word that bash, when it completes a file name, would evaluate beyond
-# $name, ${name} and ${name[0]}: what quotes do not make literal.
-__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))'
+# $name, ${name} and ${name[0]}: what quotes do not make literal, and, since bash
+# then evaluates it in single quotes too, what can run a substitution in the
+# value of a variable.
+__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))|\$(\[|\(\(|\{[^}]*[[@!:])'
 
 __{{prog}}_append() {
     __vinbero_completion_args+=("$@")
@@ -74,7 +76,8 @@ __{{prog}}_matches() {
 # __{{prog}}_expand appends the fields of the word $1 to __vinbero_completion_args,
 # or the word as typed when its expansion could run something or fails.
 __{{prog}}_expand() {
-    if __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" && eval "__{{prog}}_append $1"; then
+    if [[ $1 != "#"* ]] && __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" &&
+        eval "__{{prog}}_append $1"; then
         return 0
     fi
     __vinbero_completion_args+=("$1")
@@ -85,6 +88,7 @@ __{{prog}}_expand() {
 __{{prog}}_candidates() {
     # The locals of the completion function would hide the user's variables of
     # the same names from the words. Unset here, they show them again.
+    shopt -u localvar_unset 2>/dev/null
     unset -v cur prev words cword IFS __vinbero_completion_line __vinbero_completion_word
     __vinbero_completion_cur=$1
     __vinbero_completion_raw=$2
@@ -129,10 +133,16 @@ __{{prog}}_candidates() {
 
 __{{prog}}_bash_autocomplete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
-        local cur prev words cword __vinbero_completion_line __vinbero_completion_word
+        local cur prev words cword __vinbero_completion_line __vinbero_completion_word __vinbero_completion_unsafe=
         local IFS=$' \t\n'
         COMPREPLY=()
-        if declare -F _init_completion >/dev/null 2>&1; then
+        # Without candidates bash completes a file name, and _init_completion does
+        # so for a redirection. bash 3.2 has no compopt.
+        if __{{prog}}_matches "${COMP_WORDS[COMP_CWORD]}" "$__vinbero_completion_unsafe_path"; then
+            compopt +o bashdefault +o default 2>/dev/null
+            __vinbero_completion_unsafe=1
+        fi
+        if [[ -z $__vinbero_completion_unsafe ]] && declare -F _init_completion >/dev/null 2>&1; then
             _init_completion -n "=:" || return
         else
             __{{prog}}_split || return
@@ -140,22 +150,20 @@ __{{prog}}_bash_autocomplete() {
             cur=${words[cword]}
         fi
         words=("${words[@]:0:$cword}")
-        cur=${cur#"${cur%%[![:space:]]*}"} # it is a blank when the cursor is between two
+        cur=${cur#"${cur%%[!$' \t\n']*}"} # it is a blank when the cursor is between two
         # The rest of a line from a word that starts with "#" is a comment.
-        for __vinbero_completion_word in "${words[@]}" "$cur"; do
-            if [[ $__vinbero_completion_word == "#"* ]]; then
-                return 0
-            fi
-        done
+        if shopt -q interactive_comments; then
+            for __vinbero_completion_word in "${words[@]}" "$cur"; do
+                if [[ $__vinbero_completion_word == "#"* ]]; then
+                    return 0
+                fi
+            done
+        fi
         while IFS= read -r __vinbero_completion_line; do
             if [[ -n $__vinbero_completion_line ]]; then
                 COMPREPLY+=("$__vinbero_completion_line")
             fi
         done <<<"$(__{{prog}}_candidates "$cur" "${words[@]}" 2>/dev/null)"
-        # Without candidates bash completes a file name. bash 3.2 has no compopt.
-        if __{{prog}}_matches "$cur" "$__vinbero_completion_unsafe_path"; then
-            compopt +o bashdefault +o default 2>/dev/null
-        fi
         return 0
     fi
 }

@@ -52,6 +52,17 @@ func openPseudoTerminal(t *testing.T) (master, slave *os.File) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The shell gives this mode back while it runs a command. Without it, the
+	// terminal would take keys typed then, such as C-r, as its own.
+	mode, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode.Lflag &^= unix.ICANON | unix.IEXTEN | unix.ISIG | unix.ECHO
+	mode.Cc[unix.VMIN] = 1
+	if err := unix.IoctlSetTermios(int(slave.Fd()), unix.TCSETS, mode); err != nil {
+		t.Fatal(err)
+	}
 	return master, slave
 }
 

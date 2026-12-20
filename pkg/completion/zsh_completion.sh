@@ -6,22 +6,21 @@ compdef _{{prog}} {{prog}}
 #
 # The completion function never runs the command line being typed, nor any
 # command substitution in it. The words before the cursor are expanded without
-# being evaluated: quotes, backslashes, a leading "~", $name, ${name} and
-# ${name[@]} take effect as in the shell; a word with anything else, such as
-# $(...), is passed to the program as typed. Bound to TAB, zsh's default widget
-# expand-or-complete expands the word under the cursor, and runs its command
-# substitutions, before it calls any completion function.
+# being evaluated: quotes, backslashes, a leading "~", braces, $name, ${name}
+# and ${name[@]} take effect as in the shell; a word with anything else, such as
+# $(...), is passed to the program as typed. The README says
+# where zsh itself evaluates the word under the cursor.
 
 # Matches a word whose expansion runs nothing: plain characters, backslash
 # escapes, quotes, and $name, ${name} or ${name[@]} outside single quotes. A "~"
-# at its start expands too. No other "[" may follow a name: zsh evaluates the
+# at its start expands too. No "[" may stand in a word with a "$": zsh evaluates the
 # subscript, which can run a substitution in the value of a variable. A "$" is
-# itself before "/" and at the end of the word or of the quotes.
-__vinbero_completion_safe_word='^([^][:space:]'\''"\\$`;&|<>(){}*?[]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$/)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$/)+\$?$'
+# itself before one of "/.,:%" and at the end of the word or of the quotes.
+__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|"([^"\\$`]|\\.)*")+$|^([^]['$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[/.,:%])*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[/.,:%])+\$?$'
 
 # Matches a word that _files would evaluate beyond $name, ${name} and
 # ${name[1]}: what quotes do not make literal.
-__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|[A-Za-z0-9_]+\[([^0-9]|[0-9]+[^]0-9])|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))'
+__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*|\$'\''([^'\''\\]|\\.)*)?(`|\$([[(]|[A-Za-z0-9_]+\[([^0-9]|[0-9]+[^]0-9])|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))'
 
 __{{prog}}_append() {
 	__vinbero_completion_args+=("$@")
@@ -37,15 +36,21 @@ __{{prog}}_matches() {
 # __{{prog}}_expand appends the fields of the word $1 to __vinbero_completion_args,
 # or the word as typed when its expansion could run something or fails.
 __{{prog}}_expand() {
-	setopt localoptions noglob # "#" and "^" are patterns in zsh's completion
-	if __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" && eval "__{{prog}}_append $1" 2>/dev/null; then
+	setopt localoptions noglob
+	# The completion system has turned this option of the user off.
+	if [[ ${_comp_caller_options[shwordsplit]-} == on ]]; then
+		setopt shwordsplit
+	fi
+	# "~[name]" calls a function of the user.
+	if [[ $1 != ("#"|"~[")* ]] && __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" &&
+		eval "__{{prog}}_append $1" 2>/dev/null; then
 		return
 	fi
 	__vinbero_completion_args+=("$1")
 }
 
-# __{{prog}}_candidates prints the program's candidates for the word $1 under the
-# cursor, with the words before it from $2 on. It runs in a subshell.
+# __{{prog}}_candidates prints the program's candidates for $1, the part of the
+# word under the cursor that is before it, with the words before it from $2 on. It runs in a subshell.
 __{{prog}}_candidates() {
 	local __vinbero_completion_cur=$1 __vinbero_completion_raw=$2 __vinbero_completion_prog __vinbero_completion_word
 	local -a __vinbero_completion_args
@@ -87,7 +92,7 @@ _{{prog}}() {
 			fi
 		done
 	fi
-	__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "${words[CURRENT]}" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
+	__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "$PREFIX" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
 
 	if [[ "${__vinbero_completion_opts[1]}" != "" ]]; then
 		_describe 'values' __vinbero_completion_opts

@@ -157,13 +157,13 @@ If you keep the output in a file instead, write it again after an upgrade. With 
 
 TAB does not run the command line you are typing, so the words before the cursor are not evaluated:
 
-- Quotes, backslashes, `~`, `$name`, `${name}` and `${name[@]}` are understood, and in bash also braces and file name patterns.
-- Anything else, such as `$(...)`, backticks, `$((...))`, `${name:-value}`, `$1` or bash's `$"..."`, is taken as typed. If such a word stands for a subcommand or for several words, the candidates after it are those of the wrong command. If it is in the path of `vinbero` itself, there are none.
+- Quotes, backslashes, `~`, `$name`, `${name}`, `${name[@]}` and `{a,b}` are understood, and in bash also file name patterns.
+- Anything else, such as `$(...)`, backticks, `$((...))`, `${name:-value}`, `$1` or bash's `$"..."`, is taken as typed. If such a word stands for a subcommand or for several words, the candidates after it are those of the wrong command. If it is in the path of `vinbero` itself, there are none. The same holds for an alias that bash expands in an argument, after an alias of `vinbero` that ends in a blank.
 - A word under the cursor that holds a substitution or arithmetic is not completed to a file name.
 
 Three cases are outside the reach of the completion script:
 
-- By default, zsh expands the word under the cursor before it asks for completions. A command substitution in that word, as in `vinbero plugin validate --program $(cmd)`, runs on TAB, with any program. `bindkey '^I' complete-word` turns that off.
+- zsh itself evaluates the word under the cursor, with any program: its default TAB widget expands the word before it asks for completions, and the option `auto_param_slash` looks up a word that ends in `$name`. A command substitution in that word, as in `vinbero plugin validate --program $(cmd)`, then runs on TAB. `bindkey '^I' complete-word` and `unsetopt auto_param_slash` turn this off, except for the file name of a redirection such as `>$(cmd)/`.
 - bash 3.2 evaluates an array subscript and `$[...]` in the word under the cursor when it completes a file name, with any program. A variable used there can hold a command substitution, which then runs.
 - A wrapper around `vinbero` that clears the environment, as `sudo` does, and also drops the last argument or adds one after it, can make TAB run the command.
 
