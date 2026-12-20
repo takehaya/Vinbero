@@ -1177,6 +1177,7 @@ func TestSourcesReplayRouteHandedAfterTheSwap(t *testing.T) {
 		{name: "out of y, newer live event", contexts: []string{"x"}, live: true, want: []string{"one-y"}},
 		{name: "out of y, shown unchanged before", contexts: []string{"x"}, shown: true, want: []string{"one-y"}},
 		{name: "another value", contexts: []string{"x", "y"}, digest: [32]byte{1}, want: []string{"one-x", "one-y"}},
+		{name: "another value, shown unchanged before", contexts: []string{"x", "y"}, digest: [32]byte{1}, shown: true, want: []string{"one-x", "one-y"}},
 		// A change of route targets changes the value too, which may be in
 		// what the group of x was built from.
 		{name: "out of y with another value", contexts: []string{"x"}, digest: [32]byte{1}, want: []string{"one-x", "one-y"}},
@@ -1680,5 +1681,28 @@ func TestSourcesHandoffDoesNotRestoreAChangedPath(t *testing.T) {
 				t.Fatal("a drop of the value the group was built from lost the path")
 			}
 		})
+	}
+}
+
+// Only a path a group names is marked as of unknown value at a handoff: one
+// whose groups are gone keeps the value the replay showed.
+func TestSourcesHandoffKeepsTheValueOfAnUnnamedPath(t *testing.T) {
+	for _, named := range []bool{true, false} {
+		_, _, old := trackedOps(t)
+		_, _, next := trackedOps(t)
+		w, h := pathKeyOf("one")
+		key, _ := inputSDKRoute(w).BGPKey()
+		handPath(old, "one", 1, "x")
+		g := &outputGroup{context: "x", sources: []uint64{h}}
+		old.name("g", g, true)
+		old.beginReplay(3)
+		if !named {
+			old.name("g", g, false)
+		}
+		old.hand(key, 4, []string{"x"}, "k", [32]byte{1})
+		old.handOver(next)
+		if got := next.paths[h].handedDigest == [32]byte{1}; got == named {
+			t.Fatalf("named %t: the value shown was kept: %t", named, got)
+		}
 	}
 }

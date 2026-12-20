@@ -80,8 +80,8 @@ type sourceTracker struct {
 	// beforeReplay is, while a replay is open, what the plugin had been
 	// handed before it for each path a group names: the replay's start
 	// clears that from paths. It makes no source live. A handoff puts back
-	// the paths nothing was handed for since (settleReplayLocked). The
-	// groups bound it, as none is declared while a replay is open.
+	// the paths nothing else was handed for since (settleReplayLocked). The
+	// groups installed when the replay began bound it.
 	beforeReplay map[uint64]*priorPath
 	// overflowed is set when the tracker went over its bound: no source is
 	// live until the next replay starts.
@@ -166,8 +166,6 @@ type priorPath struct {
 	since uint64
 	// changed is set once the path was handed as something else.
 	changed bool
-	// restored is set when a handoff put the path back.
-	restored bool
 }
 
 type lossMark struct {
@@ -430,7 +428,7 @@ func (t *sourceTracker) settleReplayLocked() {
 	for h, prior := range t.beforeReplay {
 		// The groups may be built from either value, so a dropped event is a
 		// loss whatever it says: no route has the zero digest.
-		if path := t.paths[h]; path != nil && path.handed != nil && path.handedDigest != prior.handedDigest {
+		if path := t.paths[h]; path != nil && len(t.named[h]) > 0 && path.handed != nil && path.handedDigest != prior.handedDigest {
 			path.handedDigest = [32]byte{}
 		}
 	}
@@ -469,7 +467,6 @@ func (t *sourceTracker) restoreLocked(sources []uint64) bool {
 			path = t.newPathLocked(h, prior.key)
 		}
 		path.handed, path.handedKey, path.handedDigest = prior.handed, prior.handedKey, prior.handedDigest
-		prior.restored = true
 	}
 	return true
 }
@@ -878,10 +875,9 @@ func (t *sourceTracker) showLocked(h uint64, path *sourcePath, prior *priorPath,
 	prior.changed = prior.changed || len(left) > 0 || digest != prior.handedDigest
 	if t.closed {
 		// Handed over after the registry switched, so the handoff did not
-		// judge it. It would not have put back a changed path at all.
-		changed := prior.restored && digest != prior.handedDigest
+		// judge it, and the successor does not know of another value.
 		for name, ctx := range t.named[h] {
-			if changed || slices.Contains(left, ctx) {
+			if digest != prior.handedDigest || slices.Contains(left, ctx) {
 				t.gen++
 				t.condemned = append(t.condemned, condemnation{key: name, gen: t.gen, at: time.Now(), due: true})
 			}
