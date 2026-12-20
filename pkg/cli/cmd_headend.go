@@ -245,7 +245,7 @@ func headendL2Command() *cli.Command {
 					&cli.StringFlag{Name: "interface", Required: true, Usage: "Customer-facing interface name"},
 					&cli.UintFlag{Name: "vlan-id", Required: true, Usage: "VLAN ID (0 for untagged)"},
 					&cli.StringFlag{Name: "src-addr", Required: true, Usage: "Outer IPv6 source address"},
-					&cli.StringFlag{Name: "segments", Usage: "Segment list (comma-separated); required without --bd-id, whose BD peers have their own"},
+					&cli.StringFlag{Name: "segments", Usage: "Segment list (comma-separated); required when --bd-id is 0; in a bridge domain the BD peers have their own"},
 					&cli.UintFlag{Name: "bd-id", Usage: "Bridge Domain ID (0 = direct encap)"},
 					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS_L2", Usage: "Headend mode (H_ENCAPS_L2, H_ENCAPS_L2_RED)"},
 					&cli.StringFlag{Name: "esi", Usage: esiUsage},

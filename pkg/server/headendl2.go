@@ -346,14 +346,11 @@ func l2HeadendMode(mode v1.Srv6HeadendBehavior, allowPlugin bool) (uint8, error)
 		return uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), nil
 	}
 	m, err := headendMode(bpf.MapTypeHeadendL2, mode)
-	if err != nil {
-		return 0, err
+	if !allowPlugin && (err != nil || isHeadendPluginSlot(m)) {
+		return 0, fmt.Errorf("mode %s: a circuit takes H_ENCAPS_L2 or H_ENCAPS_L2_RED "+
+			"(a headend_l2 plugin runs from the mode of a BD peer)", modeName(mode))
 	}
-	if isHeadendPluginSlot(m) && !allowPlugin {
-		return 0, fmt.Errorf("mode %d is a plugin slot: a circuit takes H_ENCAPS_L2 or H_ENCAPS_L2_RED, "+
-			"and a headend_l2 plugin runs from the mode of a BD peer", m)
-	}
-	return m, nil
+	return m, err
 }
 
 // buildL2HeadendEntry builds an L2 entry with mode m, bridge domain bdID

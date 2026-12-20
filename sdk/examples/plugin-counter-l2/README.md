@@ -35,7 +35,9 @@ vinbero bd-peer create --bd-id 100 --src-addr fc00:1::1 \
 
 plugin を通るのは、宛先 MAC の FDB entry がこの peer を指すフレームだけである。その entry は、
 End.DT2 で受けたフレームの外側の送信元が peer の `--src-addr` と一致したときに学習される。
-一致しない間は unknown unicast として BUM の複製になり、plugin は呼ばれない。
+一致しない間は unknown unicast として BUM の複製になり、plugin は呼ばれない。同じ BD に
+`--src-addr` が同じ peer を複数作ると、学習した entry は最後に作った peer を指すので、plugin を通す
+peer の `--src-addr` は BD の中で重ねない。
 
 HL2 回線 (`hl2 create`) の mode は `H_ENCAPS_L2` か `H_ENCAPS_L2_RED` だけを受け付け、
 スロット値は拒否する。dispatcher はこの 2 つ以外の mode の回線を回線なしとして扱い、
