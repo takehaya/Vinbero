@@ -79,8 +79,12 @@ func TestStoreGetUnreadableRecord(t *testing.T) {
 		t.Skip("root reads a mode 0000 file")
 	}
 	s := &Store{Dir: t.TempDir()}
-	if err := s.Put(Attachment{ContainerID: "c1", IfName: "net1"}); err != nil {
+	host, _ := vethNames("c1", "net1")
+	if err := s.Put(Attachment{ContainerID: "c1", IfName: "net1", HostVeth: host}); err != nil {
 		t.Fatal(err)
+	}
+	if _, ok, err := s.Get("c1", "net1"); err != nil || !ok {
+		t.Fatalf("Get of the readable record = %v, %v", ok, err)
 	}
 	if err := os.Chmod(s.path("c1", "net1"), 0); err != nil {
 		t.Fatal(err)
@@ -96,11 +100,13 @@ func TestStoreGetUnreadableRecord(t *testing.T) {
 func TestStoreListSkipsForeignEntries(t *testing.T) {
 	dir := t.TempDir()
 	s := &Store{Dir: dir}
-	if err := s.Put(Attachment{ContainerID: "c1", IfName: "net1", VRF: "tenant-a"}); err != nil {
+	host, _ := vethNames("c1", "net1")
+	if err := s.Put(Attachment{ContainerID: "c1", IfName: "net1", VRF: "tenant-a", HostVeth: host}); err != nil {
 		t.Fatal(err)
 	}
 	files := map[string]string{
-		"c2_net1.json":   `{"containerId":"other","ifName":"net1"}`, // name and record disagree
+		"c5_net1.json":   `{"containerId":"c5","ifName":"net1","hostVeth":"` + host + `"}`, // another attachment's veth
+		"c2_net1.json":   `{"containerId":"other","ifName":"net1"}`,                        // name and record disagree
 		"bad.json":       `{not json`,
 		".hidden.json":   `{"containerId":"h","ifName":"net1"}`,
 		"notes.txt":      `x`,
