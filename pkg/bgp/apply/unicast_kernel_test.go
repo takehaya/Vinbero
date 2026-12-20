@@ -70,7 +70,8 @@ func TestUnicastKernelRouteGone(t *testing.T) {
 // When a network becomes connected, the prefixes with a next hop in it get
 // their preferred route, whatever kept it out: a refused install, a fallback to
 // another path, or a removal the kernel did not report. A route the kernel still
-// holds is not written, so the change can be reported any number of times.
+// holds is not written unless the prefix is pending, so the change can be
+// reported any number of times.
 func TestUnicastNetworkConnected(t *testing.T) {
 	connected := func(networks ...string) (c netlinkwatch.MainRouteChanges) {
 		for _, n := range networks {
@@ -161,8 +162,8 @@ type failingList struct{ *refusingFib }
 
 func (failingList) List() ([]fib.Route, error) { return nil, netlink.ErrDumpInterrupted }
 
-// Without a listing, a route the kernel may still hold is not written again, and
-// a pending prefix only when its next hop is in a connected network; the error asks for another call, and that one, which
+// Without a listing, an installed route that is not pending is not written again,
+// and a pending one only when its next hop is in a connected network; the error asks for another call, and that one, which
 // connects nothing, leaves the pending prefixes to their own retries.
 func TestUnicastKernelChangesWithoutListing(t *testing.T) {
 	kf := newRefusingFib()
@@ -177,7 +178,7 @@ func TestUnicastKernelChangesWithoutListing(t *testing.T) {
 	}{
 		{netlinkwatch.MainRouteChanges{Missed: true}, 0},
 		{netlinkwatch.MainRouteChanges{Missed: true, Connected: []netip.Prefix{netip.MustParsePrefix("fd00:3::/64")}}, 0},
-		{netlinkwatch.MainRouteChanges{Connected: []netip.Prefix{netip.MustParsePrefix("fd00:1::/64")}}, 1},
+		{netlinkwatch.MainRouteChanges{Missed: true, Connected: []netip.Prefix{netip.MustParsePrefix("fd00:1::/64")}}, 1},
 	} {
 		before := kf.writes
 		if err := a.kernelRoutesChanged(tc.c); !errors.Is(err, netlink.ErrDumpInterrupted) {
@@ -218,8 +219,8 @@ func TestUnicastKernelRouteLostAgain(t *testing.T) {
 	wantGateway(t, kf, hopB)
 }
 
-// One interface can carry many prefixes: its loss is one log line, and each
-// prefix is tried once, also when its network is connected again by then.
+// One interface can carry many prefixes: its loss is one log line when none has
+// another path.
 func TestUnicastKernelChangesLogOnce(t *testing.T) {
 	core, logs := observer.New(zapcore.InfoLevel)
 	kf := newRefusingFib()
@@ -231,15 +232,8 @@ func TestUnicastKernelChangesLogOnce(t *testing.T) {
 	}
 	kf.refuse[hopA] = true
 	logs.TakeAll()
-	before := kf.writes
-	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{
-		Gone:      prefixes,
-		Connected: []netip.Prefix{netip.MustParsePrefix("fd00:1::/64")},
-	}); err != nil {
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Gone: prefixes}); err != nil {
 		t.Fatalf("kernelRoutesChanged = %v", err)
-	}
-	if n := kf.writes - before; n != len(prefixes) {
-		t.Errorf("writes = %d, want one for each of %d prefixes", n, len(prefixes))
 	}
 	lines := logs.TakeAll()
 	if len(lines) != 1 || lines[0].Level != zapcore.WarnLevel || lines[0].ContextMap()["failed"] != int64(len(prefixes)) {

@@ -23,13 +23,16 @@ func (a *Applier) WatchKernelRoutes(ctx context.Context) (stop func(), err error
 
 // kernelRoutesChanged writes the routes that c says are gone, and those that c
 // may have made possible or have hidden the loss of (unicastAffected). Of the
-// latter it leaves alone what the kernel still holds, so a change that is
-// reported again, as after a lost subscription, causes no write. When the
-// kernel's routes cannot be listed it returns the error, and writes only what
-// is known to be wrong in a network c connected: the rest of the pending
-// prefixes have their own retries. A prefix that fails is tried once for c. One
-// log line sums up the outcome, since one interface can carry many prefixes; a
-// route that goes over a less preferred path is logged for itself, as ever.
+// latter it writes a pending prefix again, and leaves alone any other whose
+// route the kernel still holds, so a change that is reported again, as after a
+// lost subscription, causes no write for those. When the kernel's routes cannot
+// be listed it returns the error, and writes only pending prefixes in a network
+// c connected: the others have their own retries.
+//
+// One log line sums up the outcome, since one interface can carry many
+// prefixes; a prefix that is gone and whose network is connected again can be
+// tried, and counted, twice. A route that goes over a less preferred path is
+// logged for itself, as ever.
 func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 	written, failed := 0, 0
 	var example error
@@ -41,13 +44,9 @@ func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 			written++
 		}
 	}
-	tried := make(map[netip.Prefix]struct{})
 	for _, p := range c.Gone {
 		wrote, err := a.kernelRouteGone(p)
 		count(p, wrote, err)
-		if err != nil {
-			tried[p] = struct{}{}
-		}
 	}
 	var listErr error
 	if prefixes := a.unicastAffected(c); len(prefixes) > 0 {
@@ -57,9 +56,6 @@ func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 			prefixes = a.unicastAffected(netlinkwatch.MainRouteChanges{Connected: c.Connected})
 		}
 		for _, p := range prefixes {
-			if _, ok := tried[p]; ok {
-				continue
-			}
 			wrote, err := a.restoreUnicast(p, held)
 			count(p, wrote, err)
 		}
