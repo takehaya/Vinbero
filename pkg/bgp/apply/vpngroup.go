@@ -126,6 +126,12 @@ type vpnDest struct {
 	// the trigger succeeded and the entry has not been removed since, so
 	// removing it frees room in the data plane.
 	groupWritten, triggerWritten bool
+	// groupDeleteAsked and triggerDeleteAsked record that a failed delete of
+	// the group or the trigger as last written already counted as room that
+	// may be freed (vpnGroupTable.deleteFailed): another failed attempt at the
+	// same entry frees nothing that attempt, and the pass it asked for, did
+	// not already use. A write of the entry clears them.
+	groupDeleteAsked, triggerDeleteAsked bool
 	// triggerKey is the path the trigger as last written mirrors, and
 	// triggerSteer the SR Policy that path steered onto (nil while
 	// !triggerWritten): until the trigger is written again it names them,
@@ -214,12 +220,13 @@ type vpnEvicted struct {
 // freed room. Within the tracked pass the failure is left to the pass's retry,
 // which writes the waiting destinations again anyway: asking for a pass there
 // would run pass after pass while the delete keeps failing. A delete refused
-// for another owner removed nothing.
-func (t *vpnGroupTable) deleteFailed(err error) {
+// for another owner removed nothing. It reports whether it recorded the room.
+func (t *vpnGroupTable) deleteFailed(err error) bool {
 	if t.tracking || errors.Is(err, bpf.ErrEntryOwnerMismatch) {
-		return
+		return false
 	}
 	t.freed = true
+	return true
 }
 
 // writeWaiting reports whether some destination waits for a write that
@@ -552,6 +559,7 @@ func (d *vpnDest) setTrigger(m *vpnPath) {
 	}
 	d.triggerSteer = m.steer
 	d.triggerWritten = true
+	d.triggerDeleteAsked = false
 }
 
 // writtenWithout reports whether the group was written since the count gen
@@ -675,6 +683,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	a.prober.Register(d.groupID, a.probeTargets(paths, dsts))
 	d.probed = true
 	d.groupWritten = true
+	d.groupDeleteAsked = false
 	d.groupWrites++
 	// The group holds ms alone now; until the trigger is written below, it
 	// still names the path and policy it mirrored.
@@ -799,8 +808,8 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		// The old trigger still may reference this ID. Keep the group and
 		// its tracking until a later withdrawal or replacement can retry;
 		// reusing its ID for another prefix would redirect the old traffic.
-		if d.triggerWritten || a.hasRetainedTriggerLocked(dk) {
-			a.vpnGroups.deleteFailed(err)
+		if (d.triggerWritten || a.hasRetainedTriggerLocked(dk)) && !d.triggerDeleteAsked {
+			d.triggerDeleteAsked = a.vpnGroups.deleteFailed(err)
 		}
 		return a.vpnFailed()
 	}
@@ -816,8 +825,8 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	if err := a.vpnGroups.ecmp.DeleteEcmpGroup(d.groupID, owner); err != nil {
 		a.logger.Error("delete ECMP group",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID), zap.Error(err))
-		if d.groupWritten {
-			a.vpnGroups.deleteFailed(err)
+		if d.groupWritten && !d.groupDeleteAsked {
+			d.groupDeleteAsked = a.vpnGroups.deleteFailed(err)
 		}
 		return a.vpnFailed()
 	}

@@ -503,6 +503,33 @@ func TestVPNGroup_FailedGroupDeleteAsksForTheWaitingWrite(t *testing.T) {
 	}
 }
 
+// A delete that keeps failing asks for the pass for a prefix waiting for room
+// once: a later attempt at the same entry frees nothing the first one, and the
+// pass it asked for, did not already use.
+func TestVPNGroup_DeleteThatKeepsFailingAsksOnce(t *testing.T) {
+	for name, fail := range map[string]func(*fakeHeadend){
+		"trigger": func(fh *fakeHeadend) { fh.deleteErr = errors.New("headend map busy") },
+		"group":   func(fh *fakeHeadend) { fh.delEcmpErr = errors.New("delete ecmp_path_map[1,0]: busy") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			asked := 0
+			a.SetCapacityRetry(countTrackedOnly(t, &asked))
+			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+			fh.putEcmpErr = errors.New("ecmp_group_map full")
+			a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+			fail(fh)
+			for range 5 {
+				a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+			}
+			if asked != 1 {
+				t.Errorf("capacity retry asked for %d times while the delete kept failing, want 1", asked)
+			}
+		})
+	}
+}
+
 // Retiring a prefix that never wrote its group or trigger frees no room, so
 // it does not ask for a pass for another prefix that waits for room.
 func TestVPNGroup_RetiringAnUnwrittenPrefixAsksForNothing(t *testing.T) {
