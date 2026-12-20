@@ -13,8 +13,8 @@ import (
 // The no-SRH dispatcher hands a tunnel payload (IPv4 or IPv6 behind the
 // outer IPv6 header, no SRH) to whatever behavior the SID has. End, End.AN,
 // End.T, End.B6 and the other Pattern A targets used to parse the inner
-// header as an SRH; they now decapsulate for the USD flavor and hand
-// everything else to the kernel.
+// header as an SRH. End, End.AN and End.T now decapsulate for the USD
+// flavor; every other packet goes to the kernel.
 func TestXDPProgEndNoSRH(t *testing.T) {
 	outerSrc := net.ParseIP("fd00:1::1")
 	in4s, in4d := net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2")
