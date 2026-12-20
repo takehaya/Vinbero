@@ -161,6 +161,11 @@ candidate は BGP で運ぶときは NLRI {distinguisher, color, endpoint} と T
 
 operator がローカル定義した SR Policy と BGP で学習した SR Policy は、同じ {color, endpoint} のテーブルで競合し、同じ規則で active を決めます。
 
+同じ NLRI を複数の peer (冗長な route reflector など) が広告しても、candidate は 1 つです。経路は peer ごと (ADD-PATH では path ごと) に覚え、その中から 1 本を選んで candidate の preference と segment list にします。
+
+- 選ぶ順は、segment list を転送に乗せられる経路が先で、次に peer のアドレスの小さい順、同じ peer なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
+- 使っている経路が withdraw されるか、その peer との session が切れると、残りの経路へ切り替えます。candidate が消えるのは、最後の経路が withdraw されたときだけです。
+
 ## color 紐付け (auto-steering) のメンタルモデル
 
 ### 経路と SR Policy を結ぶ

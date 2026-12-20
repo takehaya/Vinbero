@@ -54,6 +54,9 @@ func (f *fakePolicyMap) DeleteSRPolicy(id uint32) error {
 	return nil
 }
 
+// testSource is the peer the tests that need only one send from.
+var testSource = bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::a")}
+
 func segs(addrs ...string) []netip.Addr {
 	out := make([]netip.Addr, len(addrs))
 	for i, a := range addrs {
@@ -77,14 +80,14 @@ func newTestTable() (*srPolicyTable, *fakePolicyMap) {
 
 func TestSRPolicyTable_InstallAndWithdraw(t *testing.T) {
 	tbl, fm := newTestTable()
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:200:0:1::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:200:0:1::")), testSource, false)
 
 	id := tbl.idOf(100, netip.MustParseAddr("2001:db8::2"))
 	if got, ok := fm.current[id]; !ok || len(got) != 1 || got[0] != netip.MustParseAddr("fd00:200:0:1::") {
 		t.Fatalf("after install, map[%d] = %v, want [fd00:200:0:1::]", id, got)
 	}
 
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:200:0:1::")), true)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:200:0:1::")), testSource, true)
 	if _, ok := fm.current[id]; ok {
 		t.Errorf("after withdraw, map[%d] still present", id)
 	}
@@ -96,8 +99,8 @@ func TestSRPolicyTable_InstallAndWithdraw(t *testing.T) {
 // Higher preference wins; withdrawing the active path promotes the runner-up.
 func TestSRPolicyTable_PreferenceSelectionAndFailover(t *testing.T) {
 	tbl, fm := newTestTable()
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), false)
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 200, "fd00:2::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 200, "fd00:2::")), testSource, false)
 
 	id := tbl.idOf(100, netip.MustParseAddr("2001:db8::2"))
 	if got := fm.current[id]; len(got) != 1 || got[0] != netip.MustParseAddr("fd00:2::") {
@@ -105,7 +108,7 @@ func TestSRPolicyTable_PreferenceSelectionAndFailover(t *testing.T) {
 	}
 
 	// Withdraw the winner -> the preference-100 path takes over.
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 200, "fd00:2::")), true)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 200, "fd00:2::")), testSource, true)
 	if got := fm.current[id]; len(got) != 1 || got[0] != netip.MustParseAddr("fd00:1::") {
 		t.Errorf("after failover active = %v, want fd00:1::", got)
 	}
@@ -115,9 +118,9 @@ func TestSRPolicyTable_PreferenceSelectionAndFailover(t *testing.T) {
 // (origin tie-break, RFC 9256 §2.4: local 30 > BGP 20).
 func TestSRPolicyTable_LocalBeatsBGPOnTie(t *testing.T) {
 	tbl, fm := newTestTable()
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:b9::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:b9::")), testSource, false)
 	local := bgp.CandidatePath{Origin: bgp.OriginLocal, Distinguisher: 1, Preference: 100, SegmentList: segs("fd00:10ca::")}
-	tbl.apply(policy(100, "2001:db8::2", local), false)
+	tbl.apply(policy(100, "2001:db8::2", local), testSource, false)
 
 	id := tbl.idOf(100, netip.MustParseAddr("2001:db8::2"))
 	if got := fm.current[id]; len(got) != 1 || got[0] != netip.MustParseAddr("fd00:10ca::") {
@@ -128,9 +131,9 @@ func TestSRPolicyTable_LocalBeatsBGPOnTie(t *testing.T) {
 // Equal preference and origin -> lowest distinguisher wins, deterministically.
 func TestSRPolicyTable_DistinguisherTiebreak(t *testing.T) {
 	tbl, fm := newTestTable()
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(5, 100, "fd00:5::")), false)
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 100, "fd00:2::")), false)
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(9, 100, "fd00:9::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(5, 100, "fd00:5::")), testSource, false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 100, "fd00:2::")), testSource, false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(9, 100, "fd00:9::")), testSource, false)
 
 	id := tbl.idOf(100, netip.MustParseAddr("2001:db8::2"))
 	if got := fm.current[id]; len(got) != 1 || got[0] != netip.MustParseAddr("fd00:2::") {
@@ -142,8 +145,8 @@ func TestSRPolicyTable_DistinguisherTiebreak(t *testing.T) {
 // the eligible lower-preference path is chosen instead.
 func TestSRPolicyTable_EmptySegmentListIneligible(t *testing.T) {
 	tbl, fm := newTestTable()
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 200 /* empty */)), false)
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 100, "fd00:0c::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 200 /* empty */)), testSource, false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 100, "fd00:0c::")), testSource, false)
 
 	id := tbl.idOf(100, netip.MustParseAddr("2001:db8::2"))
 	if got := fm.current[id]; len(got) != 1 || got[0] != netip.MustParseAddr("fd00:0c::") {
@@ -155,9 +158,9 @@ func TestSRPolicyTable_EmptySegmentListIneligible(t *testing.T) {
 func TestSRPolicyTable_DiffSkip(t *testing.T) {
 	tbl, fm := newTestTable()
 	p := policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::"))
-	tbl.apply(p, false)
-	tbl.apply(p, false)
-	tbl.apply(p, false)
+	tbl.apply(p, testSource, false)
+	tbl.apply(p, testSource, false)
+	tbl.apply(p, testSource, false)
 	if len(fm.upserts) != 1 {
 		t.Errorf("upserts = %d, want 1 (redundant writes skipped)", len(fm.upserts))
 	}
@@ -177,7 +180,7 @@ func TestSRPolicyTable_PolicyIDStability(t *testing.T) {
 		t.Errorf("distinct keys share policy_id %d", a1)
 	}
 	// An update to the policy keeps the same id.
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, false)
 	if a3 := tbl.idOf(100, ep); a3 != a1 {
 		t.Errorf("policy_id changed after apply: %d -> %d", a1, a3)
 	}
@@ -195,7 +198,7 @@ func TestSRPolicyTable_OrderIndependence(t *testing.T) {
 		t.Fatalf("map entry present before SR Policy arrived")
 	}
 	// SR Policy arrives later for the same key -> same id populated.
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, false)
 	if got, ok := fm.current[id]; !ok || got[0] != netip.MustParseAddr("fd00:1::") {
 		t.Errorf("after policy arrival map[%d] = %v, want fd00:1::", id, got)
 	}
@@ -204,7 +207,7 @@ func TestSRPolicyTable_OrderIndependence(t *testing.T) {
 // Withdrawing a key that was never installed is a no-op (no panic, no delete).
 func TestSRPolicyTable_WithdrawUnknown(t *testing.T) {
 	tbl, fm := newTestTable()
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), true)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, true)
 	if len(fm.deletes) != 0 || len(fm.upserts) != 0 {
 		t.Errorf("withdraw of unknown policy touched the map: upserts=%v deletes=%v", fm.upserts, fm.deletes)
 	}
@@ -241,7 +244,7 @@ func TestSRPolicyTable_NoReapWhileCandidateOrRefRemains(t *testing.T) {
 	ep := netip.MustParseAddr("2001:db8::2")
 
 	id := tbl.ref(100, ep)
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, false)
 
 	// Drop the route reference: the candidate path keeps the policy alive.
 	tbl.unref(100, ep)
@@ -253,7 +256,7 @@ func TestSRPolicyTable_NoReapWhileCandidateOrRefRemains(t *testing.T) {
 	}
 
 	// Withdraw the candidate too: now nothing references it -> reaped.
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), true)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, true)
 	if got := tbl.idOf(100, ep); got != 0 {
 		t.Errorf("policy not reaped after candidate withdraw (idOf=%d)", got)
 	}
@@ -277,9 +280,9 @@ func TestSRPolicyTable_TooLongCandidateIneligible(t *testing.T) {
 	// Higher preference, but uninstallable.
 	tbl.apply(bgp.SRPolicy{Color: 100, Endpoint: ep, Candidates: []bgp.CandidatePath{
 		{Origin: bgp.OriginBGP, Distinguisher: 1, Preference: 300, SegmentList: long},
-	}}, false)
+	}}, testSource, false)
 	// Lower preference, but installable.
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 100, "fd00:200:0:1::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 100, "fd00:200:0:1::")), testSource, false)
 
 	id := tbl.idOf(100, ep)
 	got, ok := fm.current[id]
@@ -295,14 +298,14 @@ func TestSRPolicyTable_GCDeleteFailureKeepsState(t *testing.T) {
 	tbl, fm := newTestTable()
 	ep := netip.MustParseAddr("2001:db8::2")
 	id := tbl.ref(100, ep)
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, false)
 	if _, ok := fm.current[id]; !ok {
 		t.Fatalf("policy not installed")
 	}
 
 	fm.deleteErr = errors.New("boom")
-	tbl.unref(100, ep)                                                       // refs->0 (candidate still present -> no gc delete yet)
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), true) // withdraw candidate: reconcile + gc both attempt the delete and fail
+	tbl.unref(100, ep)                                                                   // refs->0 (candidate still present -> no gc delete yet)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, true) // withdraw candidate: reconcile + gc both attempt the delete and fail
 	if tbl.idOf(100, ep) != id {
 		t.Fatalf("state reaped despite delete failure -- id %d could be reused while its map entry persists", id)
 	}
@@ -311,7 +314,7 @@ func TestSRPolicyTable_GCDeleteFailureKeepsState(t *testing.T) {
 	}
 
 	fm.deleteErr = nil
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), true) // retry: delete now succeeds -> reaped
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, true) // retry: delete now succeeds -> reaped
 	if tbl.idOf(100, ep) != 0 {
 		t.Errorf("state not reaped after the delete succeeded on retry")
 	}
@@ -324,13 +327,13 @@ func TestSRPolicyTable_ReconcileDeleteFailureKeepsInstalled(t *testing.T) {
 	tbl, fm := newTestTable()
 	ep := netip.MustParseAddr("2001:db8::2")
 	id := tbl.ref(100, ep) // refs>0 throughout so gc never reaps; isolates reconcile
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, false)
 
 	fm.deleteErr = errors.New("boom")
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), true) // withdraw -> reconcile delete fails -> installed retained
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, true) // withdraw -> reconcile delete fails -> installed retained
 
 	fm.deleteErr = nil
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 100, "fd00:2::")), false) // new active path must still be written
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(2, 100, "fd00:2::")), testSource, false) // new active path must still be written
 	if got := fm.current[id]; len(got) != 1 || got[0] != netip.MustParseAddr("fd00:2::") {
 		t.Errorf("after a failed delete then a new candidate, active = %v, want fd00:2::", got)
 	}
@@ -342,7 +345,7 @@ func TestSRPolicyTable_UnrefUnknownIsNoop(t *testing.T) {
 	tbl, _ := newTestTable()
 	ep := netip.MustParseAddr("2001:db8::2")
 	tbl.unref(100, ep) // never referenced
-	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::")), testSource, false)
 	tbl.unref(100, ep) // candidate exists but refs == 0
 	if got := tbl.idOf(100, ep); got == 0 {
 		t.Errorf("policy reaped by spurious unref")

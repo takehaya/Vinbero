@@ -1,0 +1,147 @@
+package apply
+
+import (
+	"net/netip"
+	"slices"
+	"testing"
+
+	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
+)
+
+var (
+	srcA  = bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::a")}
+	srcB  = bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::b")}
+	srcB2 = bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::b"), PathID: 2}
+)
+
+// installedTransport is what the policy map holds for {100, 2001:db8::2}, the
+// policy the tests here use, or nil.
+func installedTransport(tbl *srPolicyTable, fm *fakePolicyMap) []netip.Addr {
+	return fm.current[tbl.idOf(100, netip.MustParseAddr("2001:db8::2"))]
+}
+
+// Two peers announce the same NLRI. The policy stays while one of them still
+// does, and goes with the last one.
+func TestSRPolicyTable_WithdrawKeepsOtherPeersPath(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second bgp.PathSource
+	}{
+		{"the selected path first", srcA, srcB},
+		{"the other path first", srcB, srcA},
+		{"two paths of one peer", srcB, srcB2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl, fm := newTestTable()
+			p := policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::"))
+			gone := policy(100, "2001:db8::2", bgpCand(1, 100)) // a withdraw carries no segments
+			tbl.apply(p, srcA, false)
+			tbl.apply(p, srcB, false)
+			tbl.apply(p, srcB2, false)
+			for _, src := range []bgp.PathSource{srcA, srcB, srcB2} {
+				if src != tc.first && src != tc.second {
+					tbl.apply(gone, src, true)
+				}
+			}
+
+			tbl.apply(gone, tc.first, true)
+			if got := installedTransport(tbl, fm); !slices.Equal(got, segs("fd00:1::")) {
+				t.Fatalf("transport = %v after one withdraw, want the path still announced", got)
+			}
+			if len(fm.deletes) != 0 || len(fm.upserts) != 1 {
+				t.Errorf("a withdraw that changes no transport wrote the map: upserts=%v deletes=%v", fm.upserts, fm.deletes)
+			}
+
+			tbl.apply(gone, tc.second, true)
+			if len(fm.current) != 0 {
+				t.Errorf("map = %v after the last withdraw, want it empty", fm.current)
+			}
+			if id := tbl.idOf(100, p.Endpoint); id != 0 {
+				t.Errorf("policy id %d still held after the last withdraw", id)
+			}
+		})
+	}
+}
+
+// The transport of an NLRI its peers announce differently does not depend on
+// which path arrived last, and moves to the next path when the selected one is
+// withdrawn.
+func TestSRPolicyTable_PathOfOneCandidateIgnoresArrivalOrder(t *testing.T) {
+	paths := map[bgp.PathSource]bgp.SRPolicy{
+		srcA:  policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:a::")),
+		srcB:  policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:b::")),
+		srcB2: policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:b2::")),
+	}
+	for _, order := range [][]bgp.PathSource{
+		{srcA, srcB, srcB2}, {srcA, srcB2, srcB}, {srcB, srcA, srcB2},
+		{srcB, srcB2, srcA}, {srcB2, srcA, srcB}, {srcB2, srcB, srcA},
+	} {
+		tbl, fm := newTestTable()
+		for _, src := range order {
+			tbl.apply(paths[src], src, false)
+		}
+		for _, want := range []struct {
+			src     bgp.PathSource
+			segment string
+		}{{srcA, "fd00:a::"}, {srcB, "fd00:b::"}, {srcB2, "fd00:b2::"}} {
+			if got := installedTransport(tbl, fm); !slices.Equal(got, segs(want.segment)) {
+				t.Errorf("arrival order %v: transport = %v, want %s of %s", order, got, want.segment, want.src)
+			}
+			tbl.apply(paths[want.src], want.src, true)
+		}
+	}
+}
+
+// A path that cannot be installed does not stand in for one of the same NLRI
+// that can.
+func TestSRPolicyTable_UninstallablePathYieldsToOtherPeers(t *testing.T) {
+	tbl, fm := newTestTable()
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:b::")), srcB, false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100)), srcA, false)
+	if got := installedTransport(tbl, fm); !slices.Equal(got, segs("fd00:b::")) {
+		t.Errorf("transport = %v, want the installable path of the other peer", got)
+	}
+}
+
+// An UPDATE replaces the path its own peer sent before, and a withdraw from a
+// peer that announced nothing changes nothing.
+func TestSRPolicyTable_UpdateAndWithdrawActOnOwnPath(t *testing.T) {
+	tbl, fm := newTestTable()
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:a::")), srcA, false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:a2::")), srcA, false)
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100)), srcB, true)
+	if got := installedTransport(tbl, fm); !slices.Equal(got, segs("fd00:a2::")) {
+		t.Fatalf("transport = %v, want the peer's latest path", got)
+	}
+	tbl.apply(policy(100, "2001:db8::2", bgpCand(1, 100)), srcA, true)
+	if len(fm.current) != 0 {
+		t.Errorf("map = %v after the only peer withdrew, want it empty", fm.current)
+	}
+}
+
+// Apply hands the table the peer each route event came from. The snapshot
+// shows an NLRI two peers announce as one candidate.
+func TestApplier_SRPolicySurvivesOneReflectorsWithdraw(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	p := policy(100, "2001:db8::2", bgpCand(1, 100, "fd00:1::"))
+	event := func(src bgp.PathSource, withdraw bool) bgp.RouteEvent {
+		return bgp.RouteEvent{Family: bgp.FamilySRPolicyIPv6, Source: src, SRPolicy: &p, IsWithdraw: withdraw}
+	}
+	a.Apply(event(srcA, false))
+	a.Apply(event(srcB, false))
+	if snap := activeSnapshot(t, a.ListSRPolicies(), 100); len(snap.Candidates) != 1 {
+		t.Fatalf("snapshot = %+v, want one candidate for the one NLRI", snap)
+	}
+	a.Apply(event(srcA, true))
+	if got := activeSegments(t, activeSnapshot(t, a.ListSRPolicies(), 100)); !slices.Equal(got, segs("fd00:1::")) {
+		t.Fatalf("active transport = %v, want the path the other reflector still announces", got)
+	}
+	a.Apply(event(srcB, true))
+	if snaps := a.ListSRPolicies(); len(snaps) != 0 {
+		t.Errorf("policies = %+v after both withdrew, want none", snaps)
+	}
+}

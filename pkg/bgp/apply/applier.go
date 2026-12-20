@@ -234,7 +234,7 @@ func (a *Applier) CleanupFIB() error {
 func (a *Applier) Apply(ev bgp.RouteEvent) {
 	switch {
 	case ev.SRPolicy != nil:
-		a.srPolicy.apply(*ev.SRPolicy, ev.IsWithdraw)
+		a.srPolicy.apply(*ev.SRPolicy, ev.Source, ev.IsWithdraw)
 	case ev.VPN != nil:
 		a.applyVPN(ev.VPN, ev.Source, ev.IsWithdraw, ev.ExcludedVRFs)
 	case ev.Unicast != nil:
@@ -250,7 +250,7 @@ func (a *Applier) Apply(ev bgp.RouteEvent) {
 // local) SR Policy through the same state machine as BGP-received ones.
 // It is the entry point for the SRPolicyService CRUD handlers.
 func (a *Applier) ApplyLocalSRPolicy(p bgp.SRPolicy, withdraw bool) {
-	a.srPolicy.apply(p, withdraw)
+	a.srPolicy.apply(p, bgp.PathSource{}, withdraw)
 }
 
 // ListSRPolicies returns a snapshot of every known SR Policy (local and

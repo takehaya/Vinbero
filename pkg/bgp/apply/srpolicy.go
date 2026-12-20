@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"cmp"
 	"errors"
 	"net/netip"
 	"slices"
@@ -62,20 +63,75 @@ type policyKey struct {
 
 // candidateID identifies a candidate path within a policy. Origin
 // disambiguates a locally configured path from a BGP-learned one that
-// happens to share a distinguisher.
+// happens to share a distinguisher. For a BGP-learned one the policy key and
+// the distinguisher are the NLRI, which several peers may announce: together
+// they are one candidate (see candidatePaths).
 type candidateID struct {
 	origin        bgp.Origin
 	distinguisher uint32
+}
+
+// candidatePaths are the BGP paths received for one candidate path's NLRI, by
+// the source each came from. Every peer's path is delivered, and gobgp does
+// not send the others again when one is withdrawn, so the candidate has to
+// live on what is recorded here. A locally configured candidate has one, under
+// the zero PathSource.
+type candidatePaths map[bgp.PathSource]bgp.CandidatePath
+
+// selected is the path that stands for the candidate: RFC 9256 Section 2.5
+// has BGP supply one path per NLRI. An installable path goes before one that
+// is not, then the order is by peer address and ADD-PATH identifier. It does
+// not depend on which path arrived last, so nodes and runs with the same paths
+// choose alike. BGP's own preference (LOCAL_PREF, AS path, MED) is not looked
+// at: a received SR Policy does not carry it.
+func (c candidatePaths) selected() bgp.CandidatePath {
+	var best bgp.CandidatePath
+	var bestSrc bgp.PathSource
+	found := false
+	for src, p := range c {
+		if !found || betterSource(src, p, bestSrc, best) {
+			best, bestSrc, found = p, src, true
+		}
+	}
+	return best
+}
+
+// betterSource reports whether path a from aSrc goes before path b from bSrc
+// as the path of the candidate both were received for.
+func betterSource(aSrc bgp.PathSource, a bgp.CandidatePath, bSrc bgp.PathSource, b bgp.CandidatePath) bool {
+	if installable(a) != installable(b) {
+		return installable(a)
+	}
+	return cmp.Or(aSrc.Peer.Compare(bSrc.Peer), cmp.Compare(aSrc.PathID, bSrc.PathID)) < 0
 }
 
 type policyState struct {
 	id   uint32
 	refs uint32 // steering routes pointing at this id; gc collects when 0
 	// candidates are the candidate paths known for this {color, endpoint}.
-	candidates map[candidateID]bgp.CandidatePath
+	// One without a path is not in it.
+	candidates map[candidateID]candidatePaths
 	// installed is the transport SID list last written to sr_policy_map,
 	// or nil when no map entry exists. Used to skip redundant writes.
 	installed []netip.Addr
+}
+
+// setPath records src's path for candidate cid, in place of the one src sent
+// before.
+func (st *policyState) setPath(cid candidateID, src bgp.PathSource, cp bgp.CandidatePath) {
+	if st.candidates[cid] == nil {
+		st.candidates[cid] = make(candidatePaths)
+	}
+	st.candidates[cid][src] = cp
+}
+
+// dropPath forgets src's path for candidate cid, and the candidate with its
+// last path.
+func (st *policyState) dropPath(cid candidateID, src bgp.PathSource) {
+	delete(st.candidates[cid], src)
+	if len(st.candidates[cid]) == 0 {
+		delete(st.candidates, cid)
+	}
 }
 
 // srPolicyTable is the in-memory SR Policy state machine. It aggregates
@@ -189,11 +245,12 @@ func (t *srPolicyTable) idOf(color uint32, endpoint netip.Addr) uint32 {
 
 // apply merges an SR Policy event (one candidate path) into the table and
 // reconciles the data plane. The same path serves BGP reception and local
-// CRUD; withdraw removes the candidate.
-func (t *srPolicyTable) apply(p bgp.SRPolicy, withdraw bool) {
+// CRUD, whose src is the zero PathSource; withdraw removes the path src sent,
+// and the candidate once no source has one.
+func (t *srPolicyTable) apply(p bgp.SRPolicy, src bgp.PathSource, withdraw bool) {
 	key := policyKey{color: p.Color, endpoint: p.Endpoint}
 	t.mu.Lock()
-	changed := t.applyLocked(p, withdraw)
+	changed := t.applyLocked(p, src, withdraw)
 	t.mu.Unlock()
 	t.notifyTransportChange(changed, key)
 }
@@ -202,7 +259,7 @@ func (t *srPolicyTable) apply(p bgp.SRPolicy, withdraw bool) {
 // mutate atomically (applyLocalCapped) can do so under one lock acquisition.
 // It reports whether the installed transport changed; the caller owes a
 // notifyTransportChange AFTER releasing t.mu (the hook re-enters the table).
-func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, withdraw bool) bool {
+func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw bool) bool {
 	key := policyKey{color: p.Color, endpoint: p.Endpoint}
 	st := t.byKey[key]
 	if st == nil {
@@ -214,9 +271,9 @@ func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, withdraw bool) bool {
 	for _, cp := range p.Candidates {
 		cid := candidateID{origin: cp.Origin, distinguisher: cp.Distinguisher}
 		if withdraw {
-			delete(st.candidates, cid)
+			st.dropPath(cid, src)
 		} else {
-			st.candidates[cid] = cp
+			st.setPath(cid, src, cp)
 		}
 	}
 	changed := t.reconcile(key, st)
@@ -259,7 +316,7 @@ func (t *srPolicyTable) applyLocalCapped(p bgp.SRPolicy, max uint32) error {
 			return ErrSRPolicyLimitReached
 		}
 	}
-	changed := t.applyLocked(p, false)
+	changed := t.applyLocked(p, bgp.PathSource{}, false)
 	t.mu.Unlock()
 	t.notifyTransportChange(changed, policyKey{color: p.Color, endpoint: p.Endpoint})
 	return nil
@@ -281,7 +338,7 @@ func (t *srPolicyTable) ensureState(key policyKey) *policyState {
 	if st := t.byKey[key]; st != nil {
 		return st
 	}
-	st := &policyState{id: t.allocID(key), candidates: make(map[candidateID]bgp.CandidatePath)}
+	st := &policyState{id: t.allocID(key), candidates: make(map[candidateID]candidatePaths)}
 	t.byKey[key] = st
 	return st
 }
@@ -385,18 +442,15 @@ func (t *srPolicyTable) transportOf(policyID uint32) []netip.Addr {
 }
 
 // bestCandidate selects the active candidate path (RFC 9256 §2.9 subset).
-// A candidate is eligible only if its transport list is installable: a
-// non-empty list (an empty one would blackhole) that still leaves room for
-// the route's service SID composed onto the tail. UpsertSRPolicy rejects a
-// transport of MaxSegments or longer, so such a candidate could win
-// best-path yet never install, silently leaving the policy down -- treat it
-// as ineligible here instead. Among eligible candidates the winner is the
+// Each candidate is the path its sources select for it; it is eligible only
+// if that path is installable. Among eligible candidates the winner is the
 // strict order in betterCandidate. ok is false when none is eligible.
-func bestCandidate(cands map[candidateID]bgp.CandidatePath) (bgp.CandidatePath, bool) {
+func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, bool) {
 	var best bgp.CandidatePath
 	found := false
-	for _, c := range cands {
-		if len(c.SegmentList) == 0 || len(c.SegmentList) >= bpf.MaxSegments {
+	for _, paths := range cands {
+		c := paths.selected()
+		if !installable(c) {
 			continue
 		}
 		if !found || betterCandidate(c, best) {
@@ -404,6 +458,15 @@ func bestCandidate(cands map[candidateID]bgp.CandidatePath) (bgp.CandidatePath, 
 		}
 	}
 	return best, found
+}
+
+// installable reports whether c's transport list can be programmed: a
+// non-empty list (an empty one would blackhole) that still leaves room for
+// the route's service SID composed onto the tail. UpsertSRPolicy rejects a
+// transport of MaxSegments or longer, so such a path could win the selection
+// yet never install, silently leaving the policy down.
+func installable(c bgp.CandidatePath) bool {
+	return len(c.SegmentList) > 0 && len(c.SegmentList) < bpf.MaxSegments
 }
 
 // betterCandidate reports whether a should win over b: higher Preference,
@@ -430,7 +493,8 @@ type SRPolicySnapshot struct {
 	Candidates []CandidateSnapshot
 }
 
-// CandidateSnapshot is one candidate path within an SRPolicySnapshot.
+// CandidateSnapshot is one candidate path within an SRPolicySnapshot. One
+// that several peers announce appears once, as the path selected for it.
 // Active marks the path currently installed in the data plane.
 type CandidateSnapshot struct {
 	Origin        bgp.Origin
@@ -449,7 +513,8 @@ func (t *srPolicyTable) list() []SRPolicySnapshot {
 	for key, st := range t.byKey {
 		best, hasBest := bestCandidate(st.candidates)
 		snap := SRPolicySnapshot{Color: key.color, Endpoint: key.endpoint, PolicyID: st.id}
-		for cid, cp := range st.candidates {
+		for cid, paths := range st.candidates {
+			cp := paths.selected()
 			snap.Candidates = append(snap.Candidates, CandidateSnapshot{
 				Origin:        cp.Origin,
 				Distinguisher: cp.Distinguisher,
