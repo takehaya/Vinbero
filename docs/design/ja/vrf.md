@@ -249,7 +249,7 @@ removed the entries an earlier run's BGP applier wrote under another ASN; BGP in
   earlier_asn=65000 local_asn=65001 entries=12
 ```
 
-`--bgp-enabled` を付けずに起動した場合も、前回の applier が書いた entry を、ASN に関係なく同じく消します (applier の ECMP group は、VPN のものも消します)。残すと、取り消しを受け取る session が無いまま前回の PE へ encap し続けます。`headend-v4 delete` や `flush` は operator の entry だけを対象にするので、操作でも消せません。消した ASN ごとに次の 1 行を log に出します。
+`--bgp-enabled` を付けずに起動した場合も、前回の applier が書いた entry を、ASN に関係なく同じく消します (applier の ECMP group は、VPN のものも消します)。残すと、取り消しを受け取る session が無いまま前回の PE へ encap し続けます。`headend-v4 delete` や `flush` は operator の entry だけを対象にするので、操作でも消せません。BGP を有効にした起動と同じく、学習した remote の MAC のうち、もう無い peer を指すものも毎回消します。前回の起動が applier の peer を消したところで失敗していると、それを示す owner がもう残っていないためです。消した ASN ごとに次の 1 行を log に出します。
 
 ```text
 removed the entries an earlier run's BGP applier wrote: BGP is disabled, so nothing would update or withdraw them

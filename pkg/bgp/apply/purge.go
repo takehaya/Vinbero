@@ -246,6 +246,22 @@ func purgeVPNGroups(ops ecmpOps, asn uint32) (int, error) {
 	return removed, errors.Join(errs...)
 }
 
+// PurgeDanglingLearnedFDB removes the remote MACs the data plane learned
+// that point at a peer index no peer holds (see sweepDanglingLearnedFDB),
+// for a start with no applier, which PurgeBuiltinEVPN would otherwise run
+// on every start: a purge that removed an earlier run's peers and then
+// failed leaves no owner behind to say that a sweep is still owed. It
+// returns how many it removed; on any failure (each is logged) it returns
+// an error, and the start stops.
+func PurgeDanglingLearnedFDB(ops fdbBdOps, logger *zap.Logger) (int, error) {
+	a := &Applier{fdbBd: ops, logger: logger.Named("bgp.apply")}
+	n, ok := a.sweepDanglingLearnedFDB()
+	if !ok {
+		return n, errors.New("the learned MACs that point at a removed peer could not all be removed (each failure is logged above)")
+	}
+	return n, nil
+}
+
 // purgeBuiltinMUPUplinks removes the MUP uplink entries the applier of
 // localASN owns, in every instance.
 func purgeBuiltinMUPUplinks(ops HeadendPurgeOps, localASN uint32) (int, error) {

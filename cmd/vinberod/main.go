@@ -1563,18 +1563,37 @@ func finalizeRestoredVRFs(declared, held []string, mgr *vrf.Manager, prog vrf.Pr
 // session to withdraw them, the operator's commands cannot remove them, and
 // they refuse this run's writes and removals for the same prefix, MAC or
 // peer. Then, with BGP enabled, those of localASN (purgeBGPHeadends,
-// purgeBGPEVPN).
+// purgeBGPEVPN); with BGP disabled, the learned MACs that point at a
+// removed peer (purgeDanglingLearnedFDB).
 func purgeEarlierBGPState(ops apply.PurgeOps, bgpEnabled bool, localASN uint32, gracefulRestart bool, lg *zap.Logger) error {
 	if err := purgeEarlierBGPASNs(ops, bgpEnabled, localASN, lg); err != nil {
 		return err
 	}
 	if !bgpEnabled {
-		return nil
+		return purgeDanglingLearnedFDB(ops, lg)
 	}
 	if err := purgeBGPHeadends(ops, localASN, gracefulRestart, lg); err != nil {
 		return err
 	}
 	return purgeBGPEVPN(ops, localASN, lg)
+}
+
+// purgeDanglingLearnedFDB removes, on a start with BGP disabled, the
+// learned MACs that point at a peer no longer installed
+// (apply.PurgeDanglingLearnedFDB), as the EVPN purge of a start with BGP
+// does every time: if an earlier start removed the BGP applier's peers and
+// then failed, no applier's owner is left to have purgeEarlierBGPASNs do
+// it, and such a MAC would send known unicast to the next peer given the
+// index. A failure is fatal.
+func purgeDanglingLearnedFDB(ops apply.PurgeOps, lg *zap.Logger) error {
+	n, err := apply.PurgeDanglingLearnedFDB(ops, lg)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		lg.Info("removed the learned MACs that point at a peer no longer installed", zap.Int("entries", n))
+	}
+	return nil
 }
 
 // purgeEarlierBGPASNs removes everything the BGP applier of each ASN wrote

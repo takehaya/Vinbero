@@ -185,3 +185,53 @@ func TestPurgeEarlierBGPStateWithBGPDisabled(t *testing.T) {
 		t.Errorf("v4 entries left = %v %v, want the operator's only", ids, err)
 	}
 }
+
+// A start with BGP disabled removes the learned MACs that point at a peer
+// no longer installed even when no BGP applier's entry is left: an earlier
+// start may have removed the applier's peers and then failed on them. A
+// learned MAC whose peer is there, and a static one, stay.
+func TestPurgeEarlierBGPStateWithBGPDisabledRemovesDanglingLearnedMACs(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	m := bpf.NewMapOperations(objs)
+	l2 := applierEntry(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+	l2.BdId = 100
+	if err := m.CreateBdPeer(100, 0, l2, [bpf.ESILen]byte{}, [bpf.IPv6AddrLen]byte{}, true); err != nil {
+		t.Fatal(err)
+	}
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{0x02, 0, 0, 0, 0, b} }
+	// Learned, as the data plane writes them: no owner.
+	for _, c := range []struct {
+		b      byte
+		peer   uint16
+		static uint8
+	}{{1, 3, 0}, {2, 0, 0}, {3, 3, 1}} {
+		k := bpf.FdbKey{BdId: 100}
+		copy(k.Mac[:], mac(c.b))
+		e := bpf.FdbEntry{IsRemote: 1, IsStatic: c.static, PeerIndex: c.peer, BdId: 100, LastSeen: 1}
+		if err := objs.FdbMap.Put(&k, &e); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := purgeEarlierBGPState(m, false, 65001, false, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	fdbs, err := m.ListFdb()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		b    byte
+		want bool
+	}{{1, false}, {2, true}, {3, true}} {
+		k := bpf.FdbKey{BdId: 100}
+		copy(k.Mac[:], mac(c.b))
+		if _, got := fdbs[k]; got != c.want {
+			t.Errorf("FDB %s present = %v, want %v", mac(c.b), got, c.want)
+		}
+	}
+}
