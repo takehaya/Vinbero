@@ -76,15 +76,22 @@ static __noinline int plugin_end_process(struct xdp_md *ctx,
     struct ipv6hdr *ip6h = data + l3_offset;
     if ((void *)(ip6h + 1) > data_end)
         return XDP_DROP;
+    // A packet without an SRH reaches the slot too (DISPATCH_NOSRH). What
+    // follows its IPv6 header is the SID's upper-layer header, which must
+    // not be read as an SRH: it is the kernel's.
+    if (ip6h->nexthdr != IPPROTO_ROUTING)
+        return XDP_PASS;
     struct ipv6_sr_hdr *srh = (void *)(ip6h + 1);
     if ((void *)srh + 8 > data_end)
         return XDP_DROP;
+    if (srh->type != IPV6_SRCRT_TYPE_4)
+        return XDP_PASS;
 
     __u8 segments_left = srh->segments_left;
     if (segments_left == 0)
         return XDP_PASS; // the last segment: local delivery
     __u8 new_sl = segments_left - 1;
-    if (new_sl > srh->first_segment || new_sl >= MAX_SEGMENTS)
+    if (!srh_has_segment(srh, new_sl) || new_sl >= MAX_SEGMENTS)
         return XDP_DROP;
 
     if (ip6h->hop_limit <= 1)
