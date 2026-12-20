@@ -1023,3 +1023,55 @@ func TestBumWatchRoutesRebuildsAtStart(t *testing.T) {
 		t.Errorf("slot uplink = %d once the watch started, want %d", got, upB)
 	}
 }
+
+// A build that fails leaves no devmap of the BD's old members behind: the
+// BD takes the tc path, and the watch builds it again with no event, once
+// building works.
+func TestBumFailedBuildClearsAndRetries(t *testing.T) {
+	h := newXDPBumHelper(t)
+	core, logs := observer.New(zap.WarnLevel)
+	up := dummyIfindex(t, "bumf-up")
+	ifA, ifB := dummyIfindex(t, "bumf-a"), dummyIfindex(t, "bumf-b")
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.New(core))
+	s.retryPoll = 5 * time.Millisecond
+	h.bumAC(ifA)
+	h.bumAC(ifB)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncBD(bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[ifB]; !ok {
+		t.Fatal("the AC is not in the first devmap")
+	}
+
+	// ifB leaves the BD, and the devmaps of the rebuild cannot be made.
+	if err := h.objs.HeadendL2Map.Delete(&HeadendL2Key{Ifindex: ifB, VlanId: 100}); err != nil {
+		t.Fatal(err)
+	}
+	s.innerSpec.KeySize = 0
+	if err := s.SyncBD(bumTestBD); err == nil {
+		t.Fatal("a build whose devmap cannot be made reported no error")
+	}
+	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD); got != nil {
+		t.Errorf("the devmap of the old members is still in after the build failed: %v", got)
+	}
+	if got := devmapEntries(t, h.objs.BumLocalMap, bumTestBD); got != nil {
+		t.Errorf("the local devmap of the old members is still in after the build failed: %v", got)
+	}
+	if n := logs.FilterMessageSnippet("replicates BUM in tc mode").Len(); n != 1 {
+		t.Errorf("warned %d times about the tc path, want 1", n)
+	}
+	if !s.retryPending() {
+		t.Fatal("a failed build is not retried")
+	}
+
+	s.innerSpec.KeySize = 4
+	startWatch(t, s)
+	waitUntil(t, "the failed build was not retried", func() bool { return !s.retryPending() })
+	got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)
+	if _, ok := got[ifA]; !ok || len(got) != 2 || got[BumSlotKeyBase].Ifindex != up {
+		t.Errorf("flood devmap after the retry = %v, want %d and the slot", got, ifA)
+	}
+}
