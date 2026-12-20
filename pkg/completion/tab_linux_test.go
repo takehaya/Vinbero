@@ -74,7 +74,8 @@ func typeTab(t *testing.T, sh interactiveShell, setup, keys string) string {
 			t.Skipf("bash %q cannot show its line buffer", out)
 		}
 	}
-	env = append(env, "TERM=xterm", "LC_ALL=C.UTF-8", "COMPLETION_TEST_SCRIPT="+sh.script())
+	// INPUTRC: readline's system settings could turn completion off.
+	env = append(env, "TERM=xterm", "LC_ALL=C.UTF-8", "INPUTRC=/dev/null", "COMPLETION_TEST_SCRIPT="+sh.script())
 	// A setup that leaves the script or the package unloaded would test the
 	// shell's own completion instead.
 	loaded := `complete -p ` + testProg + ` >/dev/null`
