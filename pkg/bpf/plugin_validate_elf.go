@@ -24,8 +24,16 @@ func resolveProgramType(spec *ebpf.ProgramSpec) error {
 		return fmt.Errorf("plugin program %q must be SEC(\"xdp\") (section %q attaches it as %s)",
 			spec.Name, spec.SectionName, spec.AttachType)
 	}
+	if spec.Flags&xdpHasFrags != 0 {
+		return fmt.Errorf("plugin program %q must be SEC(\"xdp\") (section %q makes it a program for "+
+			"multi-buffer packets, which the kernel does not put into a PROG_ARRAY beside vinbero's)",
+			spec.Name, spec.SectionName)
+	}
 	return nil
 }
+
+// xdpHasFrags is BPF_F_XDP_HAS_FRAGS.
+const xdpHasFrags = 1 << 5
 
 // pluginMapKinds are the map types a plugin ELF may declare: those an XDP
 // program can use. The loader does more than create a map for some other types.

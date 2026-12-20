@@ -27,19 +27,21 @@ func TestValidatePluginCollection_ProgramType(t *testing.T) {
 		section string
 		typ     ebpf.ProgramType
 		attach  ebpf.AttachType
+		flags   uint32
 		want    string
 	}{
-		{"xdp", "xdp", ebpf.XDP, ebpf.AttachNone, ""},
-		{"xdp attach type", "xdp", ebpf.XDP, ebpf.AttachXDP, ""},
-		{"unspecified", "plugin", ebpf.UnspecifiedProgram, ebpf.AttachNone, ""},
-		{"tc", "tc", ebpf.SchedCLS, ebpf.AttachNone, "SchedCLS"},
-		{"devmap", "xdp/devmap", ebpf.XDP, ebpf.AttachXDPDevMap, "xdp/devmap"},
-		{"cpumap", "xdp/cpumap", ebpf.XDP, ebpf.AttachXDPCPUMap, "xdp/cpumap"},
+		{"xdp", "xdp", ebpf.XDP, ebpf.AttachNone, 0, ""},
+		{"xdp attach type", "xdp", ebpf.XDP, ebpf.AttachXDP, 0, ""},
+		{"unspecified", "plugin", ebpf.UnspecifiedProgram, ebpf.AttachNone, 0, ""},
+		{"tc", "tc", ebpf.SchedCLS, ebpf.AttachNone, 0, "SchedCLS"},
+		{"devmap", "xdp/devmap", ebpf.XDP, ebpf.AttachXDPDevMap, 0, "xdp/devmap"},
+		{"cpumap", "xdp/cpumap", ebpf.XDP, ebpf.AttachXDPCPUMap, 0, "xdp/cpumap"},
+		{"frags", "xdp.frags", ebpf.XDP, ebpf.AttachXDP, 1 << 5, "multi-buffer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spec := dispatchTo(MapNameSidEndpointProgs)
 			prog := spec.Programs["flow"]
-			prog.Type, prog.AttachType, prog.SectionName = tc.typ, tc.attach, tc.section
+			prog.Type, prog.AttachType, prog.Flags, prog.SectionName = tc.typ, tc.attach, tc.flags, tc.section
 			target, err := ValidatePluginCollection(spec, "flow", roSet())
 			if tc.want == "" {
 				if err != nil {
