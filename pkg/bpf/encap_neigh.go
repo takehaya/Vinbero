@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -339,26 +340,38 @@ func defaultResolver() resolver {
 	}
 }
 
-// resolve returns the next hops of each destination. nhObject reports a
-// route whose next hops could not be read (see routeTargets).
-func (r resolver) resolve(dsts []netip.Addr) (map[netip.Addr][]NeighTarget, bool, error) {
-	out := make(map[netip.Addr][]NeighTarget, len(dsts))
+// resolution is what one resolution found.
+type resolution struct {
+	// targets are the next hops of each destination.
+	targets map[netip.Addr][]NeighTarget
+	// partial are the destinations a failed lookup may have left without
+	// some of their next hops: their next hops so far are kept as well
+	// (resolveLocked).
+	partial map[netip.Addr]struct{}
+	// nhObject reports a route whose next hops could not be read (see
+	// routeTargets).
+	nhObject bool
+}
+
+// resolve returns the next hops of each destination. A failed lookup is in
+// the error, and its destination in partial.
+func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
+	res := &resolution{targets: make(map[netip.Addr][]NeighTarget, len(dsts)), partial: map[netip.Addr]struct{}{}}
 	if len(dsts) == 0 {
-		return out, false, nil
+		return res, nil
 	}
 	routes, err := r.dumpMain()
 	if err != nil {
-		return nil, false, fmt.Errorf("dump the main table: %w", err)
+		return nil, fmt.Errorf("dump the main table: %w", err)
 	}
 	main := newMainTable(routes)
-	nhObject := false
 	var errs []error
 	for _, d := range dsts {
 		ip := net.IP(d.AsSlice())
 		seen := map[string]struct{}{}
 		var targets []NeighTarget
 		addAll := func(ts []NeighTarget, nh bool) {
-			nhObject = nhObject || nh
+			res.nhObject = res.nhObject || nh
 			for _, t := range ts {
 				if _, dup := seen[t.key()]; !dup {
 					seen[t.key()] = struct{}{}
@@ -377,11 +390,22 @@ func (r resolver) resolve(dsts []netip.Addr) (map[netip.Addr][]NeighTarget, bool
 			}
 		case isRejectRouteErr(err):
 		default:
+			res.partial[d] = struct{}{}
 			errs = append(errs, fmt.Errorf("route lookup for %s: %w", d, err))
 		}
-		out[d] = targets
+		res.targets[d] = targets
 	}
-	return out, nhObject, errors.Join(errs...)
+	return res, errors.Join(errs...)
+}
+
+// withKept adds to ts the next hops in kept it does not hold.
+func withKept(ts, kept []NeighTarget) []NeighTarget {
+	for _, t := range kept {
+		if !slices.ContainsFunc(ts, func(o NeighTarget) bool { return o.key() == t.key() }) {
+			ts = append(ts, t)
+		}
+	}
+	return ts
 }
 
 // ===== Neighbour entries =====
@@ -877,12 +901,13 @@ func (k *EncapNeighKeeper) pass() error {
 
 // resolveLocked resolves dsts and merges them into the set: replace makes
 // dsts the whole set (a destination not in it is dropped), otherwise they
-// are added. Then the neighbour entries are brought in line (applyLocked,
-// with relink).
+// are added. A destination whose lookup failed keeps the next hops it had
+// besides those found, so a failed lookup never gives one back. Then the
+// neighbour entries are brought in line (applyLocked, with relink).
 func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink map[uint32]struct{}) error {
 	k.watchResolving(dsts)
-	resolved, nhObject, rerr := k.res.resolve(dsts)
-	if resolved == nil {
+	res, rerr := k.res.resolve(dsts)
+	if res == nil {
 		k.warnOnce("resolve", "cannot resolve the next hops of encapsulation destinations", rerr)
 		return rerr
 	}
@@ -891,17 +916,23 @@ func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink
 	} else {
 		delete(k.warned, "resolve")
 	}
-	if nhObject {
+	if res.nhObject {
 		k.warnOnce("nhobject", "an encapsulation destination is routed through a nexthop object whose next hops "+
 			"vinberod cannot read; set net.ipv4.nexthop_compat_mode=1 (it covers IPv6 too) so its neighbour is kept resolved", nil)
 	}
+	next := k.dests
 	if replace {
-		k.dests = resolved
-	} else {
-		for d, ts := range resolved {
-			k.dests[d] = ts
-		}
+		next = make(map[netip.Addr][]NeighTarget, len(res.targets))
 	}
+	for d, ts := range res.targets {
+		// A failed lookup may have missed a next hop the destination still
+		// uses: what it had stays until a complete resolution.
+		if _, partial := res.partial[d]; partial {
+			ts = withKept(ts, k.dests[d])
+		}
+		next[d] = ts
+	}
+	k.dests = next
 	return errors.Join(rerr, k.applyLocked(relink))
 }
 
