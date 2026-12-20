@@ -1451,7 +1451,8 @@ bridge domain、または VRF と MUP の経路種別に当たる経路に限り
 委譲とみなした経路と同じ NLRI の別の path も、VPN 以外の family の規則どおり built-in から
 外れます。
 委譲を保っている plugin は、restore の失敗時に warning で log に出します。
-manifest を JSON として読めないときは委譲の内容も分からないので、保てません。
+manifest そのものを読めないとき (JSON の構文の誤りや、型の合わない値がある場合) は委譲の
+内容も分からないので、保てません。
 
 戻し方は、誤りの場所で違います。設定から外した opaque family が原因なら、設定に戻して
 daemon を再起動すれば、保存した登録のまま restore されます。`ipv4_unicast` が原因のときは
