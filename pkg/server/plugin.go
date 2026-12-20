@@ -475,18 +475,31 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 		}
 	}
 
-	for name, value := range s.bpfConstants {
+	if err := setConstants(spec, s.bpfConstants); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	return spec, nil
+}
+
+// setConstants gives the variables of spec that the daemon has constants for
+// their values, in name order, so that the error names the same variable each
+// time.
+func setConstants(spec *ebpf.CollectionSpec, constants map[string]any) error {
+	names := make([]string, 0, len(constants))
+	for name := range constants {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
 		varSpec, ok := spec.Variables[name]
 		if !ok {
 			continue
 		}
-		if err := varSpec.Set(value); err != nil {
-			return nil, connect.NewError(connect.CodeInternal,
-				fmt.Errorf("failed to rewrite BPF constant %s: %w", name, err))
+		if err := varSpec.Set(constants[name]); err != nil {
+			return fmt.Errorf("failed to rewrite BPF constant %s: %w", name, err)
 		}
 	}
-
-	return spec, nil
+	return nil
 }
 
 // load links spec to the shared maps, loads it and puts the program into
