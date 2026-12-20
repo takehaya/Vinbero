@@ -174,3 +174,61 @@ func TestLocatorOfSID_ReservationBeforeItsLocator(t *testing.T) {
 		t.Errorf("LocatorOfSID = %q, %v; want A", got.Name, ok)
 	}
 }
+
+// A function an allocation is still checking, or has refused, is not
+// allocated: LocatorOfSID answers with the nested locator that contains the
+// SID. Once the allocation keeps the function, the outer locator owns it.
+func TestLocatorOfSID_PassesOverAFunctionBeingChecked(t *testing.T) {
+	mk := func(name, prefix string, block, node, arg uint8) Locator {
+		return Locator{Name: name, Prefix: netip.MustParsePrefix(prefix), BlockLen: block, NodeLen: node, FunctionLen: 16,
+			ArgumentLen: arg, Behavior: BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe}
+	}
+	sid := netip.MustParseAddr("fd00:1:2:10::")
+	allocs := map[string]func(*Manager, func(netip.Prefix) error) (netip.Addr, error){
+		"AllocateUsableSID": func(m *Manager, usable func(netip.Prefix) error) (netip.Addr, error) {
+			got, _, err := m.AllocateUsableSID("A", nil, usable)
+			return got, err
+		},
+		"AllocateUsableReservedSID": func(m *Manager, usable func(netip.Prefix) error) (netip.Addr, error) {
+			got, _, err := m.AllocateUsableReservedSID("k", "A", usable)
+			return got, err
+		},
+	}
+	for name, alloc := range allocs {
+		for _, refuse := range []bool{true, false} {
+			m := NewManager()
+			a, b := mk("A", "fd00:1:2::/48", 32, 16, 64), mk("B", "fd00:1:2:10::/64", 48, 16, 48)
+			if err := m.Add(&a); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Add(&b); err != nil {
+				t.Fatal(err)
+			}
+			var during []string
+			usable := func(fn netip.Prefix) error {
+				got, _ := m.LocatorOfSID(sid)
+				during = append(during, got.Name)
+				if refuse && fn.Contains(sid) {
+					return errors.New("refused")
+				}
+				return nil
+			}
+			got, err := alloc(m, usable)
+			if err != nil {
+				t.Fatalf("%s refuse=%v: %v", name, refuse, err)
+			}
+			for i, n := range during {
+				if n != "B" {
+					t.Errorf("%s refuse=%v: LocatorOfSID during check %d = %q, want B", name, refuse, i, n)
+				}
+			}
+			want := "A"
+			if refuse {
+				want = "B"
+			}
+			if loc, _ := m.LocatorOfSID(sid); loc.Name != want {
+				t.Errorf("%s refuse=%v: LocatorOfSID after allocating %v = %q, want %s", name, refuse, got, loc.Name, want)
+			}
+		}
+	}
+}

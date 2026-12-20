@@ -45,6 +45,12 @@ type Manager struct {
 	bindings     BindingTable
 	reservations map[string]SIDReservation
 	reservedSIDs map[netip.Addr]string
+	// checking holds the SIDs that AllocateUsableSID and
+	// AllocateUsableReservedSID have bound but not yet kept or freed, each
+	// with the token of the allocation that bound it. LocatorOfSID does not
+	// take a locator from them.
+	checking  map[netip.Addr]uint64
+	nextCheck uint64
 }
 
 // NewManager returns a manager backed by an in-memory binding table.
@@ -54,6 +60,7 @@ func NewManager() *Manager {
 		bindings:     NewBindingTable(),
 		reservations: make(map[string]SIDReservation),
 		reservedSIDs: make(map[netip.Addr]string),
+		checking:     make(map[netip.Addr]uint64),
 	}
 }
 
@@ -185,10 +192,15 @@ func (m *Manager) findByContainingLocked(addr netip.Addr) (Locator, bool) {
 // that contains it when no allocation is recorded. Nested locators may both
 // contain a SID, and only the record tells which one it belongs to: ok is
 // false when it names a locator that is not registered (a restored SID
-// reservation may precede its locator), not another locator's layout.
+// reservation may precede its locator), not another locator's layout. A
+// function that an allocation is still checking is not yet allocated, and
+// one it refuses never is: its binding is passed over.
 func (m *Manager) LocatorOfSID(sid netip.Addr) (Locator, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if _, pending := m.checking[sid]; pending {
+		return m.findByContainingLocked(sid)
+	}
 	if b, ok := m.bindings.Lookup(sid); ok {
 		e, ok := m.entries[b.LocatorName]
 		if !ok {
