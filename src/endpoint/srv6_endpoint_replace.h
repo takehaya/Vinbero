@@ -151,13 +151,10 @@ static __always_inline int replace_maybe_psp(
 
 // The DA produced by an advance can belong to a local SID -- another
 // REPLACE entry on this node (consecutive same-node C-SIDs), the same
-// entry again, or a terminal behavior. XDP cannot reach it by forwarding
-// to itself, so re-dispatch it to its own tail-call slot with its own
-// entry/aux context, exactly like uN's shift loop does. The caller
-// applies its own PSP first, so the dispatch shape follows the packet:
-// DISPATCH_LOCALSID while the SRH is present, DISPATCH_NOSRH with the
-// packet's nexthdr after a pop. Pointers are re-derived here because a
-// pop moves the packet.
+// entry again, or a terminal behavior. endpoint_local_redispatch
+// (srv6_endpoint_core.h) re-dispatches it, as it does for classic End.
+// The caller applies its own PSP first, so the dispatch shape follows
+// the packet.
 //
 // Each same-node C-SID costs one tail call, so a chain longer than the
 // kernel's tail-call limit (33) fails closed partway -- the REPLACE
@@ -166,33 +163,6 @@ static __always_inline int replace_maybe_psp(
 // distinct entries with distinct aux, so the chain has to go through the
 // dispatcher. More than 33 consecutive C-SIDs on one node is far outside
 // any real container plan.
-//
-// Returns 0 when no local entry matched (caller forwards by FIB); does
-// not return when the tail call succeeds; -1 on failure (fail closed).
-static __always_inline int replace_local_redispatch(
-    struct xdp_md *ctx, int srh_present, __u16 l3_offset)
-{
-    void *data = (void *)(long)ctx->data;
-    void *data_end = (void *)(long)ctx->data_end;
-    struct ipv6hdr *ip6h = (struct ipv6hdr *)(data + l3_offset);
-    if ((void *)(ip6h + 1) > data_end)
-        return -1;
-    struct lpm_key_v6 key = { .prefixlen = 128 };
-    __builtin_memcpy(key.addr, &ip6h->daddr, IPV6_ADDR_LEN);
-    struct sid_function_entry *next =
-        bpf_map_lookup_elem(&sid_function_map, &key);
-    if (!next)
-        return 0;
-    if (sid_entry_is_held(next))
-        return -1; // a held SID address: drop
-    __u8 dispatch = srh_present ? DISPATCH_LOCALSID : DISPATCH_NOSRH;
-    __u8 inner = srh_present ? 0 : ip6h->nexthdr;
-    if (tailcall_ctx_write_sid(next, l3_offset, dispatch,
-                               inner, next->action) == 0)
-        bpf_tail_call(ctx, &sid_endpoint_progs, next->action);
-    return -1; // empty slot or ctx write failure: fail closed
-}
-
 static __always_inline int replace_commit_csid(
     void *data_end,
     __u8 *da,
@@ -300,7 +270,7 @@ static __always_inline int replace_exhaust_container(
         stripped = 1;
     }
     if (!is_endx &&
-        replace_local_redispatch(ctx, !stripped, l3_offset) != 0)
+        endpoint_local_redispatch(ctx, !stripped, l3_offset) != 0)
         return XDP_DROP;
     // End.X(REP) keeps the ingress context: its aux leading bytes
     // are a real nexthop, not a VRF ifindex. End(REP)/End.T(REP)
@@ -473,7 +443,7 @@ static __always_inline int process_end_replace_core(
     int r = replace_maybe_psp(ctx, ip6h, srh, entry, csid_bytes, l3_offset);
     if (r < 0)
         return XDP_DROP;
-    if (!is_endx && replace_local_redispatch(ctx, r == 0, l3_offset) != 0)
+    if (!is_endx && endpoint_local_redispatch(ctx, r == 0, l3_offset) != 0)
         return XDP_DROP;
     // Same VRF resolution as the R06-R10 branch above.
     return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,

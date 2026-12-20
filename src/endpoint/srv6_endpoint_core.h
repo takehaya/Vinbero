@@ -467,6 +467,44 @@ static __always_inline int endpoint_handle_usp(
     return endpoint_fib_redirect(&ectx, fib_ifindex);
 }
 
+// The DA an advance produced (End, End.T, End.AN, REPLACE-CSID) can be a
+// local SID of this node: the segment list names two SIDs of the same node
+// in a row, e.g. [End, End.DT4]. XDP cannot reach it by forwarding to
+// itself, and the kernel would route the packet by the DA without running
+// the SID's behavior, so re-dispatch it to its own tail-call slot with its
+// own entry/aux context, exactly like uN's shift loop does. The caller
+// applies its own PSP first, so the dispatch shape follows the packet:
+// DISPATCH_LOCALSID while the SRH is present, DISPATCH_NOSRH with the
+// packet's nexthdr after a pop. Pointers are re-derived here because a
+// pop moves the packet. The hop limit the advance spent stands: the SID
+// re-dispatched to is a further segment of the path.
+//
+// Returns 0 when no local entry matched (caller forwards by FIB); does
+// not return when the tail call succeeds; -1 on failure (fail closed).
+static __always_inline int endpoint_local_redispatch(
+    struct xdp_md *ctx, int srh_present, __u16 l3_offset)
+{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    struct ipv6hdr *ip6h = (struct ipv6hdr *)(data + l3_offset);
+    if ((void *)(ip6h + 1) > data_end)
+        return -1;
+    struct lpm_key_v6 key = { .prefixlen = 128 };
+    __builtin_memcpy(key.addr, &ip6h->daddr, IPV6_ADDR_LEN);
+    struct sid_function_entry *next =
+        bpf_map_lookup_elem(&sid_function_map, &key);
+    if (!next)
+        return 0;
+    if (sid_entry_is_held(next))
+        return -1; // a held SID address: drop
+    __u8 dispatch = srh_present ? DISPATCH_LOCALSID : DISPATCH_NOSRH;
+    __u8 inner = srh_present ? 0 : ip6h->nexthdr;
+    if (tailcall_ctx_write_sid(next, l3_offset, dispatch,
+                               inner, next->action) == 0)
+        bpf_tail_call(ctx, &sid_endpoint_progs, next->action);
+    return -1; // empty slot or ctx write failure: fail closed
+}
+
 // ========================================================================
 // Common End/End.X/End.T Pipeline
 // ========================================================================
@@ -536,6 +574,18 @@ static __always_inline int endpoint_common_processing(
             return XDP_DROP;
 
     return -1;
+}
+
+// After endpoint_common_processing advanced the segment list (End, End.T,
+// End.AN): re-dispatch a next segment that is a local SID
+// (endpoint_local_redispatch), with the SRH unless this SID's PSP popped
+// it. End.X forwards over its adjacency, whatever the next segment is, and
+// does not call this. Returns 0 when the caller forwards by FIB, -1 to drop.
+static __always_inline int endpoint_redispatch_next(struct endpoint_ctx *ectx)
+{
+    int popped = ectx->new_sl == 0 &&
+                 ectx->entry->flavor == SRV6_LOCAL_FLAVOR_PSP;
+    return endpoint_local_redispatch(ectx->ctx, !popped, ectx->l3_offset);
 }
 
 // endpoint_settle_hop_limit reconciles the decrement made while advancing
