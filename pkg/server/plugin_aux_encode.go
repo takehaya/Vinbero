@@ -236,13 +236,19 @@ func checkIntRange(u int64, bits uint, signed bool) error {
 }
 
 // int64FieldBits converts val for a 64-bit field. A JSON number that
-// json.Number.Int64 cannot parse is handled by wideJSONNumberBits; every
-// other value goes through toInt64, and its bits are written as they are
-// (a negative value in an unsigned field keeps its two's complement form).
+// json.Number.Int64 cannot parse is handled by wideJSONNumberBits, and an
+// unsigned field takes a numeric string up to 2^64-1; every other value goes
+// through toInt64, and its bits are written as they are (a negative value in
+// an unsigned field keeps its two's complement form).
 func int64FieldBits(val any, signed bool) (uint64, error) {
-	if n, ok := val.(json.Number); ok {
-		if _, err := n.Int64(); err != nil {
-			return wideJSONNumberBits(n, signed)
+	switch v := val.(type) {
+	case json.Number:
+		if _, err := v.Int64(); err != nil {
+			return wideJSONNumberBits(v, signed)
+		}
+	case string:
+		if u, err := parseUintString(v); err == nil && !signed {
+			return u, nil
 		}
 	}
 	u, _, err := toInt64(val)
@@ -548,8 +554,8 @@ func sizeOf(t btf.Type) (uint32, error) {
 }
 
 // toInt64 accepts JSON numbers (float64 after decoding) and numeric
-// strings ("42", "0x2a", "-1"). Returns value + whether the source was
-// negative so callers can bounds-check signed vs unsigned.
+// strings ("42", "0x2a", "-1") within the int64 range. Returns value + whether
+// the source was negative so callers can bounds-check signed vs unsigned.
 func toInt64(val any) (int64, bool, error) {
 	switch v := val.(type) {
 	case json.Number:
@@ -576,26 +582,37 @@ func toInt64(val any) (int64, bool, error) {
 	case int64:
 		return v, v < 0, nil
 	case string:
-		s := strings.TrimSpace(v)
-		if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
-			u, err := strconv.ParseUint(s[2:], 16, 64)
-			if err != nil {
-				return 0, false, fmt.Errorf("invalid hex integer %q: %w", v, err)
-			}
-			return int64(u), false, nil
-		}
-		i, err := strconv.ParseInt(s, 10, 64)
+		i, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 		if err == nil {
 			return i, i < 0, nil
 		}
-		// Accept unsigned 64-bit values that overflow int64.
-		u, err2 := strconv.ParseUint(s, 10, 64)
-		if err2 == nil {
-			return int64(u), false, nil
+		u, err := parseUintString(v)
+		if err != nil {
+			return 0, false, err
 		}
-		return 0, false, fmt.Errorf("invalid integer %q", v)
+		if u > math.MaxInt64 {
+			return 0, false, fmt.Errorf("value %s does not fit in int64", strings.TrimSpace(v))
+		}
+		return int64(u), false, nil
 	}
 	return 0, false, fmt.Errorf("expected number or numeric string, got %T", val)
+}
+
+// parseUintString parses "42" or "0x2a", up to 2^64-1.
+func parseUintString(v string) (uint64, error) {
+	s := strings.TrimSpace(v)
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		u, err := strconv.ParseUint(s[2:], 16, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid hex integer %q: %w", v, err)
+		}
+		return u, nil
+	}
+	u, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer %q", v)
+	}
+	return u, nil
 }
 
 func fieldNameList(s *btf.Struct) string {
