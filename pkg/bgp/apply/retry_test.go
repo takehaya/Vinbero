@@ -131,38 +131,28 @@ func TestReconcileTrackedRemovesWithoutSourceLocator(t *testing.T) {
 	}
 }
 
-// A replay counts only the EVPN routes its own deliveries could not write.
-// A live delivery's failure is not the replay's, and a replay that delivers
-// no EVPN route reports no EVPN failure.
-func TestReplayCountsOnlyItsOwnEVPNFailures(t *testing.T) {
+// An EVPN route whose first write fails, live or in a replay, is written by the
+// tracked pass that follows the replay, and the replay asks for no other one.
+func TestReplayWritesFailedEVPNRoutes(t *testing.T) {
 	a, fh := evpnApplier(t)
-	failing := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2("aa:bb:cc:00:00:01", "fd00:2:2:d2::")}
+	live := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2("aa:bb:cc:00:00:01", "fd00:2:2:d2::")}
+	replayed := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2("aa:bb:cc:00:00:02", "fd00:3:3:d2::")}
+	fh.FailBdPeerWrites(1)
+	a.Apply(live)
 	err := a.ReplayAndReconcile(func(scope ReplayScope) error {
-		fh.FailBdPeerWrites(1)
-		a.Apply(failing) // live, before the replay holds delivery off
 		return scope(func() error {
-			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:2:2:a::", "fd00::2", false))
+			fh.FailBdPeerWrites(1)
+			a.Apply(replayed)
 			return nil
 		})
 	})
 	if err != nil {
-		t.Errorf("replay = %v, want nil: the failed EVPN write was not the replay's", err)
+		t.Errorf("replay = %v, want nil", err)
 	}
-
-	if !fh.HasFdb(100, failing.EVPN.MAC) {
-		t.Error("the tracked pass after the replay did not write the live route")
-	}
-
-	fh.FailBdPeerWrites(1)
-	err = a.ReplayAndReconcile(func(scope ReplayScope) error {
-		return scope(func() error {
-			a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2("aa:bb:cc:00:00:02", "fd00:3:3:d2::")})
-			return nil
-		})
-	})
-	var uw *UnwrittenRoutesError
-	if !errors.As(err, &uw) || uw.Family != bgp.FamilyEVPN || uw.Routes != 1 {
-		t.Errorf("replay = %v, want 1 unwritten EVPN route", err)
+	for _, ev := range []bgp.RouteEvent{live, replayed} {
+		if !fh.HasFdb(100, ev.EVPN.MAC) {
+			t.Errorf("MAC %s is not installed", ev.EVPN.MAC)
+		}
 	}
 }
 

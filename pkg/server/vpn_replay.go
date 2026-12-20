@@ -377,15 +377,11 @@ func classifyReplayError(err error, families []bgp.Family) (again []bgp.Family, 
 			return
 		}
 		var tw *apply.TrackedWriteError
-		var uw *apply.UnwrittenRoutesError
 		switch {
 		case errors.Is(e, bgp.ErrSessionNotStarted):
 		case errors.As(e, &tw):
 			tracked = true
 			failing += tw.Failed()
-		case errors.As(e, &uw):
-			add(uw.Family)
-			failing += uw.Routes
 		case len(families) == 0:
 			// The tracked pass alone failed in a way it did not count.
 			tracked = true

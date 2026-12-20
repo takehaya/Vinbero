@@ -170,7 +170,7 @@ L2 経路は従来 flow hash を計算していなかったので、`try_l2_head
 
 per-ES A-D の withdraw は segment 全体が当該 PE から失われたという主張です (RFC 7432 8.2)。MAC ごとの withdraw を待つと、segment が数千の MAC を抱えている間ずっと black-hole が続きます。この signal が存在する理由がそこにあります。
 
-aliasing が効いている segment では、withdraw はまず group から当該 PE の member を外します。収束は group の 1 回の書き換えで済み、MAC の FDB エントリは ES peer を指したまま残ります。生存 PE がまだ転送できるからです。当該 PE の RT2 台帳は、後続の RT2 withdraw が到着するたびに contribution として drain されます。group が後から畳まれたときは、残っている当該 PE の MAC もそこで撤去します。group が残らない場合 (aliasing が組めていない、または最後の PE だった場合) は従来どおり、`{ESI, PE}` の逆引き index からその PE が教えた MAC をまとめて撤去します。
+aliasing が効いている segment では、withdraw はまず group から当該 PE の member を外します。収束は group の 1 回の書き換えで済み、MAC の FDB エントリは ES peer を指したまま残ります。生存 PE がまだ転送できるからです。ただし、同じ NLRI の RT2 を、別の PE を指す経路として別の neighbor からも受けていれば、MAC はその経路に切り替わります。当該 PE の RT2 台帳は、後続の RT2 withdraw が到着するたびに contribution として drain されます。group が後から畳まれたときは、残っている当該 PE の MAC もそこで撤去します。group が残らない場合 (aliasing が組めていない、または最後の PE だった場合) は従来どおり、`{ESI, PE}` の逆引き index からその PE が教えた MAC をまとめて撤去します。
 
 withdraw が名指しする PE は、その neighbor から受けていた per-ES の経路から引きます。実際の BGP withdraw は MP_UNREACH で NLRI (`{RD, ESI}`) だけを運び、next hop 属性を持たないためです。当初の実装は event の next hop に依存していて、unit test の合成 event (next hop 入り) では通るのに wire の withdraw は黙って落ちる、という形で evpn-multihoming の interop 検証が見つけた欠陥でした。受けた覚えの無い経路の withdraw は、next hop が無ければ no-op にします。
 
@@ -178,7 +178,7 @@ PE が segment に接続しているかどうかは、`{ESI, PE}` を指す per-
 
 single-homed の MAC (ESI が全ゼロ) は index しません。属する segment が無いので、per-ES の withdraw がその MAC についての主張になり得ないためです。per-EVI の withdraw は mass withdraw として扱わず、group の member を 1 つ外すだけです。member が尽きたら group と ES peer を畳み、FDB エントリを広告元 PE の bd_peer に戻します。
 
-mass withdraw の後も RT2 の経路は BGP に残っていて、loc-rib の replay で届き直します。そのため、withdraw された `{ESI, PE}` に印 (`esWithdrawn`) を付け、印がある間はその PE と segment を指す RT2 の経路を使いません (aliasing の group が覆っている MAC を除きます)。per-ES の経路が再広告されると印を外し、覚えていた RT2 の経路から MAC を戻します。gobgp は変わらない RT2 を送り直さないので、RT2 の再広告は待ちません。RT2 の経路がいったん無くなっても、PE が戻るまで印は残ります。plugin が claim していた RT2 を手放したときのように、同じ経路がもう一度届くことがあるためです。印の数には per-ES の経路と同じ上限があります。
+mass withdraw の後も RT2 の経路は BGP に残っていて、loc-rib の replay で届き直します。そのため、withdraw された `{ESI, PE}` に印 (`esWithdrawn`) を付け、印がある間はその PE と segment を指す RT2 の経路を使いません (aliasing の group が覆っている MAC を除きます)。per-ES の経路が再広告されると印を外し、覚えていた RT2 の経路から MAC を戻します。gobgp は変わらない RT2 を送り直さないので、RT2 の再広告は待ちません。RT2 の経路がいったん無くなっても、PE が戻るまで印は残ります。plugin が claim していた RT2 を手放したときのように、同じ経路がもう一度届くことがあるためです。印の数には per-ES の経路と同じ上限があり、超えるときは RT2 の経路が無い印から消します。
 
 ## prober
 

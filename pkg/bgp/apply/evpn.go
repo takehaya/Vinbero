@@ -115,6 +115,26 @@ type evpnFdbState struct {
 	pe  string
 }
 
+// fdbClaim is the contribution an FDB entry is from, and the place of the
+// advertisement that moved the MAC there among all that did: a later one takes
+// the MAC, an earlier one that is written late does not. seq is 0 for a
+// contribution that inherited the entry from one that went, and inheritedSeq
+// for an heir that could not be rewritten at once and comes back to it.
+type fdbClaim struct {
+	from evpnFdbKey
+	seq  uint64
+}
+
+// inheritedSeq is after 0 and before the place of any advertisement.
+const inheritedSeq = 1
+
+// owedClaim is the place of an RT2 that is still to be installed, in the
+// bridge domain it was for.
+type owedClaim struct {
+	seq  uint64
+	bdID uint16
+}
+
 // dpKey is the FDB entry the contribution stands behind.
 func (st evpnFdbState) dpKey() macDPKey {
 	return macDPKey{bdID: st.bdID, mac: st.mac.String()}
@@ -191,7 +211,12 @@ type evpnTable struct {
 	// fdbFrom names the contribution each FDB entry was last written from, so
 	// the withdrawal of another one leaves the entry alone. A MAC that is not
 	// in it has no entry.
-	fdbFrom map[macDPKey]evpnFdbKey
+	fdbFrom map[macDPKey]fdbClaim
+	// claims counts the advertisements that moved a MAC, for fdbClaim.seq.
+	claims uint64
+	// owed holds the claim of each RT2 that could not be installed yet, for
+	// when it is.
+	owed map[evpnRouteKey]owedClaim
 	// rt2ByES indexes the RT2s that have a path over each {ESI, PE}, whether
 	// it is the installed one or not (macsByES has the installed ones).
 	rt2ByES map[esMemberKey]map[evpnRouteKey]struct{}
@@ -210,15 +235,11 @@ type evpnTable struct {
 	esSrc      [bpf.IPv6AddrLen]byte
 	esSrcValid bool
 	// routePending holds the RT2s and RT3s a write failed for, for the next
-	// ReconcileTracked to sync again. The value says that the MAC is to move to
-	// the route when that succeeds (see syncEVPNRoute).
-	routePending map[evpnRouteKey]bool
+	// ReconcileTracked to sync again.
+	routePending map[evpnRouteKey]struct{}
 	// writeFailed records that a write of tracked EVPN state (a segment, a
 	// route in routePending or the removal of a bd_peer) failed while evpnMu was held; see Applier.flushTrackedFailure.
 	writeFailed bool
-	// replayUnwritten is set while ReplayAndReconcile delivers a replay, and
-	// counts the routes that delivery could not write (see evpnUnwritten).
-	replayUnwritten *int
 	// Segment group id allocation, in the partition above esGroupIDBase.
 	nextGroupID  uint32
 	freeGroupIDs []uint32
@@ -241,11 +262,13 @@ func newEVPNTable() *evpnTable {
 		eviAD:       make(map[evpnEviADKey]eviADState),
 		esDests:     make(map[esDestKey]*esDest),
 		macContribs: make(map[macDPKey]map[evpnFdbKey]struct{}),
-		fdbFrom:     make(map[macDPKey]evpnFdbKey),
+		fdbFrom:     make(map[macDPKey]fdbClaim),
+		claims:      inheritedSeq,
+		owed:        make(map[evpnRouteKey]owedClaim),
 		esWithdrawn: make(map[esMemberKey]struct{}),
 		esPending:   make(map[esDestKey]struct{}),
 
-		routePending: make(map[evpnRouteKey]bool),
+		routePending: make(map[evpnRouteKey]struct{}),
 	}
 }
 
@@ -348,14 +371,15 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 }
 
 // installEVPNMacIP installs RT2 r, the preferred path of fk, in bridge domain
-// bdID. takes says that the MAC moves to r even if its FDB entry is from
-// another RT2 (see syncEVPNRoute); otherwise r only stands behind that entry.
+// bdID. The MAC moves to r if its FDB entry is from fk already, from no route
+// that still asks for it, or from an advertisement before r's (fdbClaim).
+// Otherwise r only stands behind the entry.
 //
 // What fk had installed is replaced, not removed first: the new bd_peer is
 // taken, the FDB entry rewritten, and only then the old peer released, so the
 // MAC does not leave the map in between. If the new peer cannot be had, the old
 // state stays for as long as a path still asks for it.
-func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16, takes bool) esOutcome {
+func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16) esOutcome {
 	mac, err := net.ParseMAC(r.MAC)
 	if err != nil {
 		a.logger.Error("parse EVPN MAC", zap.String("mac", r.MAC), zap.Error(err))
@@ -371,13 +395,22 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16,
 	// multi-homed segment (the ESI is not in the route key), and skipping it
 	// would leave the MAC in the wrong segment index.
 	if replaces && prev.peer == pk && prev.esi == st.esi && prev.pe == st.pe {
-		if _, written := a.evpn.fdbFrom[mk]; written || a.installEVPNFdb(fk, st) {
+		if _, written := a.evpn.fdbFrom[mk]; written || a.installEVPNFdb(fk, st, 0) {
 			return esDone
 		}
-		a.evpnUnwritten()
 		return esFailed
 	}
-	takes = takes || !a.fdbFromOther(mk, fk)
+	claim, owed := a.evpn.fdbFrom[mk], a.evpn.owed[fk.route()]
+	if owed.bdID != bdID {
+		owed = owedClaim{bdID: bdID}
+	}
+	if claim.from == fk {
+		// It keeps its place even if the entry goes to another route before r
+		// can be installed.
+		owed.seq = max(owed.seq, claim.seq, inheritedSeq)
+	}
+	a.evpn.owed[fk.route()] = owed
+	takes := owed.seq > claim.seq || !a.fdbFromOther(mk, fk)
 
 	out := a.acquireEVPNPeer(pk, r)
 	if replaces && (prev.dpKey() != mk || out != esDone && !a.asksFor(fk, prev)) {
@@ -387,7 +420,6 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16,
 			if out == esDone {
 				a.releaseEVPNPeer(a.evpn.peers, pk)
 			}
-			a.evpnUnwritten()
 			return esFailed
 		}
 		replaces = false
@@ -398,8 +430,7 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, r *bgp.EVPNRoute, bdID uint16,
 	if out != esDone {
 		return out
 	}
-	if takes && !a.installEVPNFdb(fk, st) {
-		a.evpnUnwritten()
+	if takes && !a.installEVPNFdb(fk, st, owed.seq) {
 		a.releaseEVPNPeer(a.evpn.peers, pk)
 		return esFailed
 	}
@@ -435,13 +466,13 @@ func (a *Applier) asksFor(fk evpnFdbKey, st evpnFdbState) bool {
 // forwards for it; otherwise at the advertising PE's own peer. The per-PE peer
 // is there either way: the RX path needs its reverse-map entry, and it is the
 // fallback target when aliasing dissolves.
-func (a *Applier) installEVPNFdb(fk evpnFdbKey, st evpnFdbState) bool {
+func (a *Applier) installEVPNFdb(fk evpnFdbKey, st evpnFdbState, seq uint64) bool {
 	idx, ok := a.fdbTargetIndex(st)
 	if !ok {
 		a.logger.Error("EVPN MAC has no peer to point at", zap.String("mac", st.mac.String()))
 		return false
 	}
-	if err := a.writeEVPNFdb(fk, st, idx); err != nil {
+	if err := a.writeEVPNFdb(fk, st, idx, seq); err != nil {
 		a.logger.Error("install EVPN FDB", zap.String("mac", st.mac.String()), zap.Error(err))
 		return false
 	}
@@ -483,7 +514,6 @@ func (a *Applier) acquireEVPNPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
 		// The PE already has a peer in this BD: refresh it in place and bump
 		// the reference count.
 		if err := a.fdbBd.CreateBdPeerOwned(bdID, st.index, entry, r.ESI, rsrc, true, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
-			a.evpnUnwritten()
 			a.logger.Error("install EVPN bd_peer",
 				zap.Uint16("bd_id", bdID), zap.Error(err))
 			return esFailed
@@ -580,12 +610,12 @@ func (a *Applier) unindexMACByES(fk evpnFdbKey, st evpnFdbState) {
 
 // writeEVPNFdb writes the FDB entry of contribution fk, pointing at bd_peer
 // idx, and records that the entry is from it. Caller holds evpnMu.
-func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16) error {
+func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16, seq uint64) error {
 	fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: idx, BdId: st.bdID, Esi: st.esi}
 	if err := a.fdbBd.CreateFdbOwned(st.bdID, st.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
 		return err
 	}
-	a.evpn.fdbFrom[st.dpKey()] = fk
+	a.evpn.fdbFrom[st.dpKey()] = fdbClaim{from: fk, seq: seq}
 	return nil
 }
 
@@ -607,7 +637,7 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 		// Nothing to write.
 	} else if sfk, sst, ok := a.survivingContrib(mk, fk, st); ok {
 		if idx, resolvable := a.fdbTargetIndex(sst); resolvable {
-			if err := a.writeEVPNFdb(sfk, sst, idx); err != nil {
+			if err := a.writeEVPNFdb(sfk, sst, idx, 0); err != nil {
 				// The FDB entry still points at the withdrawn contribution's
 				// target. Keep every ledger so the tracked pass can hand off.
 				a.logger.Error("hand EVPN MAC to surviving PE",
@@ -660,19 +690,39 @@ func (a *Applier) forgetEVPNMac(fk evpnFdbKey, st evpnFdbState) {
 func (a *Applier) installEVPNMcast(mk evpnMcastKey, r *bgp.EVPNRoute, bdID uint16) esOutcome {
 	// If nothing changed, leave the installed bd_peer untouched.
 	pk := evpnPeerKey{bdID: bdID, sid: r.SRv6SID}
-	if prev, ok := a.evpn.mcast[mk]; ok {
-		if prev == pk {
-			return esDone
-		}
-		a.withdrawEVPNMcast(mk, prev)
+	prev, replaces := a.evpn.mcast[mk]
+	if replaces && prev == pk {
+		return esDone
 	}
-	if out := a.acquireEVPNFloodPeer(pk, r); out != esDone {
+	// As for an RT2, the new peer first: the old one goes before it only if
+	// the new one cannot be had and no path asks for the old one any more.
+	out := a.acquireEVPNFloodPeer(pk, r)
+	if out != esDone && replaces && !a.asksForFlood(mk, prev) {
+		a.withdrawEVPNMcast(mk, prev)
+		replaces = false
+		if out == esWaiting {
+			out = a.acquireEVPNFloodPeer(pk, r) // the slot it waited for may be free now
+		}
+	}
+	if out != esDone {
 		return out
+	}
+	if replaces {
+		a.withdrawEVPNMcast(mk, prev)
 	}
 	a.evpn.mcast[mk] = pk
 	a.logger.Info("EVPN inclusive multicast (BUM) peer installed",
 		zap.String("rd", r.RD), zap.Uint16("bd_id", bdID), zap.String("sid", r.SRv6SID))
 	return esDone
+}
+
+// asksForFlood reports whether a path of mk still asks for the flood peer pk.
+func (a *Applier) asksForFlood(mk evpnMcastKey, pk evpnPeerKey) bool {
+	k := evpnRouteKey{typ: bgp.EVPNRouteTypeInclusiveMulticast, rd: mk.rd, etag: mk.etag, ip: mk.origin}
+	return slices.ContainsFunc(a.evpn.paths[k], func(p evpnPath) bool {
+		bdID, err := a.resolveEVPNRoute(k, p.route)
+		return err == nil && pk == evpnPeerKey{bdID: bdID, sid: p.route.SRv6SID}
+	})
 }
 
 // acquireEVPNFloodPeer takes a reference to pk's flood bd_peer, installing it
@@ -683,7 +733,14 @@ func (a *Applier) acquireEVPNFloodPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutco
 		st.refs++
 		return esDone
 	}
-	entry, err := a.buildL2HeadendEntry(r.SRv6SID, pk.bdID, false)
+	src, err := a.encapSource()
+	if err != nil && tracked {
+		src, err = st.src, nil // still in the map with the source it carries
+	}
+	var entry *bpf.HeadendEntry
+	if err == nil {
+		entry, err = buildL2HeadendEntryFrom(src, r.SRv6SID, pk.bdID, false)
+	}
 	if err != nil {
 		a.logger.Error("build EVPN RT3 headend entry",
 			zap.String("rd", r.RD), zap.Error(err))
@@ -701,7 +758,6 @@ func (a *Applier) acquireEVPNFloodPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutco
 	if tracked {
 		// Its removal failed; write it anew at the index it holds.
 		if err := a.fdbBd.CreateBdPeerOwned(pk.bdID, st.index, entry, r.ESI, noRemoteSrc, false, owner); err != nil {
-			a.evpnUnwritten()
 			a.logger.Error("install EVPN BUM bd_peer",
 				zap.Uint16("bd_id", pk.bdID), zap.Uint16("index", st.index), zap.Error(err))
 			return esFailed
@@ -787,22 +843,12 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte) {
 		zap.String("df", df.String()), zap.Int("candidates", len(cands)))
 }
 
-// buildL2HeadendEntry assembles an H.Encaps.L2 entry that encapsulates the
+// buildL2HeadendEntryFrom assembles an H.Encaps.L2 entry that encapsulates the
 // matched L2 frame toward a remote PE's L2 service SID -- End.DT2U for an RT2
-// unicast peer, End.DT2M for an RT3 BUM flood peer. SrcAddr is the local encap
+// unicast peer, End.DT2M for an RT3 BUM flood peer. src is the local encap
 // source (the outer IPv6 source on the wire); the destination is the SID, taken
 // from Segments[0] by the data plane, so DstAddr is left unset to match the
 // server's L2 peer construction.
-func (a *Applier) buildL2HeadendEntry(sid string, bdID uint16, floodExclude bool) (*bpf.HeadendEntry, error) {
-	src, err := a.encapSource()
-	if err != nil {
-		return nil, err
-	}
-	return buildL2HeadendEntryFrom(src, sid, bdID, floodExclude)
-}
-
-// buildL2HeadendEntryFrom is buildL2HeadendEntry with the encapsulation
-// source already resolved (see buildHeadendEntryFrom).
 func buildL2HeadendEntryFrom(src [bpf.IPv6AddrLen]byte, sid string, bdID uint16, floodExclude bool) (*bpf.HeadendEntry, error) {
 	segments, numSegments, err := bpf.ParseSegments([]string{sid})
 	if err != nil {
@@ -823,30 +869,17 @@ func buildL2HeadendEntryFrom(src [bpf.IPv6AddrLen]byte, sid string, bdID uint16,
 	return e, nil
 }
 
-// evpnUnwritten records that a received EVPN route could not be written. Inside
-// a replay (Applier.ReplayAndReconcile) it is counted for that replay to
-// report. The tracked pass retries the route either way (syncEVPNRoute). Only
-// failures another delivery of the same route can fix are recorded: an install,
-// or the teardown a replacing route has to do first. Caller holds evpnMu.
-func (a *Applier) evpnUnwritten() {
-	if a.evpn.replayUnwritten != nil {
-		*a.evpn.replayUnwritten++
-	}
-}
-
 // evpnPeerNotWritten reports a new bd_peer of route r that could not be
 // allocated. A range of the bridge domain that is full is not a failure to
 // retry: the map operations call the daemon back when an index of that range
 // is freed, and the daemon replays the EVPN routes then (see
-// bpf.MapOperations.SetBdPeerFreedHook), so it is not counted as unwritten.
-// Any other failure is. Caller holds evpnMu.
+// bpf.MapOperations.SetBdPeerFreedHook). Any other failure is.
 func (a *Applier) evpnPeerNotWritten(bdID uint16, r *bgp.EVPNRoute, err error) esOutcome {
 	if errors.Is(err, bpf.ErrBdPeerRangeFull) {
 		a.logger.Warn("EVPN route not installed: the bridge domain has no free peer index; it is installed when one is freed",
 			zap.Uint16("bd_id", bdID), zap.String("rd", r.RD), zap.String("next_hop", r.NextHop), zap.Error(err))
 		return esWaiting
 	}
-	a.evpnUnwritten()
 	a.logger.Error("install EVPN bd_peer",
 		zap.Uint16("bd_id", bdID), zap.String("rd", r.RD), zap.String("sid", r.SRv6SID), zap.Error(err))
 	return esFailed
@@ -859,7 +892,7 @@ func (a *Applier) evpnPeerNotWritten(bdID uint16, r *bgp.EVPNRoute, err error) e
 func (a *Applier) retryEVPNRoutes() int {
 	failed := 0
 	for _, k := range sortedRouteKeys(a.evpn.routePending) {
-		if a.syncEVPNRoute(k, false) == esFailed {
+		if a.syncEVPNRoute(k) == esFailed {
 			failed++
 		}
 	}

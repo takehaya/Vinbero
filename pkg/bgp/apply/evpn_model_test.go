@@ -290,7 +290,7 @@ func TestEVPNRandomRoutesMatchTheDataPlane(t *testing.T) {
 					"paths": len(e.paths), "peers": len(e.peers), "fdb": len(e.fdb), "mcast": len(e.mcast), "floods": len(e.floods),
 					"macsByES": len(e.macsByES), "rt2ByES": len(e.rt2ByES), "esAD": len(e.esAD), "eviAD": len(e.eviAD), "esDests": len(e.esDests),
 					"macContribs": len(e.macContribs), "fdbFrom": len(e.fdbFrom), "esPending": len(e.esPending),
-					"routePending": len(e.routePending), "perESRoutes": e.perESRoutes, "perEVIRoutes": e.perEVIRoutes,
+					"routePending": len(e.routePending), "owed": len(e.owed), "perESRoutes": e.perESRoutes, "perEVIRoutes": e.perEVIRoutes,
 				} {
 					if n != 0 {
 						t.Errorf("%s holds %d entries after every route was withdrawn", name, n)

@@ -512,9 +512,14 @@ func TestEVPNPerEVIPathOfAttachedPECounts(t *testing.T) {
 	a.Apply(evpnFrom(evpnPeerA, pe3.perES()))
 	a.Apply(evpnFrom(evpnPeerA, pe2.perEVI()))
 	a.Apply(evpnFrom(evpnPeerB, same))
+	if n := esGroupSize(fh); n != 2 {
+		t.Fatalf("group of %d with both attached, want 2", n)
+	}
 	a.Apply(evpnWithdrawFrom(evpnPeerA, pe2.perES()))
-	if n := esGroupSize(fh); n != 1 {
-		t.Errorf("group of %d after PE2 left, want PE3", n)
+	_, es := esPeerOf(t, fh)
+	want := netip.MustParseAddr(same.SRv6SID).As16()
+	if paths := fh.ecmpGroups[es.GroupId]; len(paths) != 1 || paths[0].Entry.Segments[0] != want {
+		t.Errorf("group = %v after PE2 left, want PE3's SID only", paths)
 	}
 }
 

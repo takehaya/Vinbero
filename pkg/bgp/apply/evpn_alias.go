@@ -618,10 +618,14 @@ func (a *Applier) reconcileESKeyOnce(dk esDestKey) esOutcome {
 // They are the MACs the group would have kept, had it formed before the mass
 // withdraw.
 func (a *Applier) adoptDepartedMacs(esi [bpf.ESILen]byte) {
-	for _, m := range slices.Collect(maps.Keys(a.evpn.esWithdrawn)) {
+	routes := map[evpnRouteKey]struct{}{}
+	for m := range a.evpn.esWithdrawn {
 		if m.esi == esi {
-			a.syncRT2sOver(m)
+			maps.Copy(routes, a.evpn.rt2ByES[m])
 		}
+	}
+	for _, k := range sortedRouteKeys(routes) {
+		a.syncEVPNRoute(k)
 	}
 }
 
@@ -803,7 +807,8 @@ func (a *Applier) pointSegmentMacs(dk esDestKey) bool {
 	ok := true
 	for _, fk := range a.segmentMacs(dk) {
 		st := a.evpn.fdb[fk]
-		if a.evpn.fdbFrom[st.dpKey()] != fk || a.departing(st) {
+		claim := a.evpn.fdbFrom[st.dpKey()]
+		if claim.from != fk || a.departing(st) {
 			continue // not from here, or still to be removed: not towards a PE that left
 		}
 		idx, resolvable := a.fdbTargetIndex(st)
@@ -815,7 +820,7 @@ func (a *Applier) pointSegmentMacs(dk esDestKey) bool {
 			ok = false
 			continue
 		}
-		if err := a.writeEVPNFdb(fk, st, idx); err != nil {
+		if err := a.writeEVPNFdb(fk, st, idx, claim.seq); err != nil {
 			a.logger.Error("repoint EVPN MAC of a segment",
 				zap.String("mac", st.mac.String()), zap.Error(err))
 			ok = false
@@ -834,7 +839,7 @@ func (a *Applier) pointSegmentMacs(dk esDestKey) bool {
 func (a *Applier) sweepSegmentMacs(dk esDestKey) bool {
 	ok := true
 	for _, fk := range a.segmentMacs(dk) {
-		if a.syncEVPNRoute(fk.route(), false) != esFailed {
+		if a.syncEVPNRoute(fk.route()) != esFailed {
 			continue
 		}
 		if _, held := a.evpn.fdb[fk]; held {
@@ -881,8 +886,9 @@ func (a *Applier) freeESPeerIndex(bdID uint16) uint16 {
 
 // pickContrib selects a contribution of the shared {bd, MAC} data-plane
 // key, deterministically (lowest {rd, etag, ip}) so every caller converges on
-// the same one regardless of map iteration order. Contributions that are on
-// their way out, and those for which skip returns true, are not considered.
+// the same one regardless of map iteration order. Contributions that
+// no path asks for any more, and those for which skip returns true, are not
+// considered.
 func (a *Applier) pickContrib(mk macDPKey, skip func(evpnFdbKey, evpnFdbState) bool) (evpnFdbKey, evpnFdbState, bool) {
 	var (
 		best   evpnFdbKey
@@ -891,7 +897,7 @@ func (a *Applier) pickContrib(mk macDPKey, skip func(evpnFdbKey, evpnFdbState) b
 	)
 	for fk := range a.evpn.macContribs[mk] {
 		st, ok := a.evpn.fdb[fk]
-		if !ok || !a.evpn.backed(fk) || a.departing(st) || skip(fk, st) {
+		if !ok || !a.backed(fk) || skip(fk, st) {
 			continue
 		}
 		if !found || cmp.Or(cmp.Compare(fk.rd, best.rd), cmp.Compare(fk.etag, best.etag), cmp.Compare(fk.ip, best.ip)) < 0 {
@@ -915,8 +921,8 @@ func (a *Applier) survivingContrib(mk macDPKey, fk evpnFdbKey, st evpnFdbState) 
 // fdbFromOther reports whether the FDB entry of mk was last written from a
 // contribution other than fk that still backs it.
 func (a *Applier) fdbFromOther(mk macDPKey, fk evpnFdbKey) bool {
-	from, written := a.evpn.fdbFrom[mk]
-	return written && from != fk && a.evpn.backed(from)
+	claim, written := a.evpn.fdbFrom[mk]
+	return written && claim.from != fk && a.backed(claim.from)
 }
 
 // fdbTargetIndex resolves where a contribution's FDB entry should point: the

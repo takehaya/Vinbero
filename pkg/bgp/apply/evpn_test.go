@@ -788,3 +788,29 @@ func TestApplier_EVPNMassWithdraw(t *testing.T) {
 		}
 	})
 }
+
+// evpnTwoBDApplier is evpnApplier with a second bridge domain, bd 200 under RT
+// "65000:200", and the manager that holds the bindings.
+func evpnTwoBDApplier(t *testing.T, locs *locator.Manager) (*Applier, *fakeHeadend, *vrfbgp.Manager) {
+	t.Helper()
+	fh, vm := newFakeHeadend(), vrfbgp.NewManager()
+	for i, bd := range []uint16{100, 200} {
+		name := fmt.Sprintf("evi-%d", bd)
+		if _, err := vm.VRF().SetBridge(name, vrf.Bridge{Name: fmt.Sprintf("br%d", bd), BdID: bd, Ifindex: uint32(5 + i)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := vm.Bind(evpnBinding(name, fmt.Sprintf("65000:%d", bd))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return NewApplier(fh, locs, vm, &fakeFib{}, "LOC1", 65000, zap.NewNop()), fh, vm
+}
+
+// evpnBinding imports rts into VRF name under the evpn family.
+func evpnBinding(name string, rts ...string) vrfbgp.Binding {
+	var targets []vrfbgp.RouteTarget
+	for _, rt := range rts {
+		targets = append(targets, vrfbgp.RouteTarget{RT: rt, Direction: vrfbgp.DirectionImport})
+	}
+	return vrfbgp.Binding{VRFName: name, Families: map[bgp.Family]vrfbgp.FamilyPolicy{bgp.FamilyEVPN: {RouteTargets: targets}}}
+}

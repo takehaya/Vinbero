@@ -1,0 +1,288 @@
+package apply
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"testing"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
+)
+
+// claimHost is the RT2 of one MAC from PE n under RD 65000:n, for the bridge
+// domain that imports rt.
+func claimHost(n int, rt string) *bgp.EVPNRoute {
+	r := rt2IP(fmt.Sprintf("65000:%d", n), "aa:bb:cc:00:00:01", "", fmt.Sprintf("fd00:%d:%d:d2::", n, n), fmt.Sprintf("fd00::%d", n))
+	r.RTs = []string{rt}
+	return r
+}
+
+// macSIDIn is macSID for bridge domain bd.
+func macSIDIn(fh *fakeHeadend, bd uint16) string {
+	e := fh.fdb[fdbKey{bd, "aa:bb:cc:00:00:01"}]
+	if e == nil || fh.bdPeers[bdPeerKey{bd, e.PeerIndex}] == nil {
+		return "nowhere"
+	}
+	return netip.AddrFrom16(fh.bdPeers[bdPeerKey{bd, e.PeerIndex}].Segments[0]).String()
+}
+
+// The order of the advertisements decides where a MAC is, also when some of
+// them are written late. In each case the host is behind PE3.
+func TestEVPNLateWritesKeepTheOrderOfMoves(t *testing.T) {
+	const rt, other = "65000:100", "65000:200"
+	pe2, pe3, pe4 := claimHost(2, rt), claimHost(3, rt), claimHost(4, rt)
+	failed := func(a *Applier, fh *fakeHeadend, r *bgp.EVPNRoute) {
+		fh.fdbErr = errors.New("busy")
+		a.Apply(evpnFrom(evpnPeerA, r))
+		fh.fdbErr = nil
+	}
+	for name, events := range map[string]func(*Applier, *fakeHeadend){
+		"the same MAC appears in another bridge domain": func(a *Applier, fh *fakeHeadend) {
+			a.Apply(evpnFrom(evpnPeerA, pe2))
+			failed(a, fh, pe3)
+			a.Apply(evpnFrom(evpnPeerA, claimHost(5, other)))
+		},
+		"another copy of the old route arrives": func(a *Applier, fh *fakeHeadend) {
+			a.Apply(evpnFrom(evpnPeerA, pe2))
+			failed(a, fh, pe3)
+			a.Apply(evpnFrom(evpnPeerB, pe2))
+		},
+		"two moves fail in a row": func(a *Applier, fh *fakeHeadend) {
+			a.Apply(evpnFrom(evpnPeerA, pe2))
+			failed(a, fh, pe4)
+			failed(a, fh, pe3)
+		},
+		"an older move fails and a newer one does not": func(a *Applier, fh *fakeHeadend) {
+			a.Apply(evpnFrom(evpnPeerA, pe2))
+			failed(a, fh, pe4)
+			a.Apply(evpnFrom(evpnPeerA, pe3))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, fh, _ := evpnTwoBDApplier(t, testLocatorManager(t))
+			events(a, fh)
+			reconcileTracked(t, a)
+			if got := macSIDIn(fh, 100); got != pe3.SRv6SID {
+				t.Errorf("MAC forwards to %s, want PE3", got)
+			}
+		})
+	}
+}
+
+// PE3 has the MAC only because the route that moved it there went. One of its
+// two paths goes and the other cannot be written at once. It is still PE3's.
+func TestEVPNHeirKeepsTheMacThroughAFailedTakeover(t *testing.T) {
+	a, fh := evpnApplier(t)
+	const rt = "65000:100"
+	pe3, pe4, pe5 := claimHost(3, rt), claimHost(4, rt), claimHost(5, rt)
+	other := *pe3
+	other.SRv6SID = "fd00:3:3:d3::"
+	a.Apply(evpnFrom(evpnPeerA, pe3))
+	a.Apply(evpnFrom(evpnPeerB, &other))
+	a.Apply(evpnFrom(evpnPeerA, pe4))
+	a.Apply(evpnFrom(evpnPeerA, pe5))
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe5))
+	if got := macSIDIn(fh, 100); got != pe3.SRv6SID {
+		t.Fatalf("setup: MAC forwards to %s, want PE3 as the heir", got)
+	}
+	fh.FailBdPeerWrites(1)
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe3))
+	reconcileTracked(t, a)
+	if got := macSIDIn(fh, 100); got != other.SRv6SID {
+		t.Errorf("MAC forwards to %s after the tracked pass, want PE3's other path", got)
+	}
+}
+
+// The path that takes over is for another bridge domain, where the host was
+// seen elsewhere since. Holding the MAC in the first one gives it no claim.
+func TestEVPNTakeoverInAnotherBDMovesNoMac(t *testing.T) {
+	a, fh, _ := evpnTwoBDApplier(t, testLocatorManager(t))
+	inUse, backup := claimHost(2, "65000:100"), claimHost(3, "65000:200")
+	backup.RD = inUse.RD
+	pe4 := claimHost(4, "65000:200")
+	a.Apply(evpnFrom(evpnPeerA, inUse))
+	a.Apply(evpnFrom(evpnPeerB, backup))
+	a.Apply(evpnFrom(evpnPeerA, pe4))
+	a.Apply(evpnWithdrawFrom(evpnPeerA, inUse))
+	if got := macSIDIn(fh, 200); got != pe4.SRv6SID {
+		t.Errorf("MAC in bd 200 forwards to %s, want to stay with PE4", got)
+	}
+	if got := macSIDIn(fh, 100); got != "nowhere" {
+		t.Errorf("MAC in bd 100 forwards to %s after its route went", got)
+	}
+}
+
+// The replacement of a route cannot be written. What it had installed is still
+// announced by another neighbor, so it keeps backing the MAC when the other
+// route of that MAC goes, also while there is no index for the replacement.
+func TestEVPNFailedReplacementKeepsBackingTheMac(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := evpnApplier(t)
+	fill := func(n int) {
+		a.Apply(evpnFrom(evpnPeerA, rt2IP("65000:9", fmt.Sprintf("aa:bb:cc:00:01:%02x", n), "", fmt.Sprintf("fd00:9:%x:d2::", n), "fd00::9")))
+	}
+	for n := range bpf.MaxUnicastPeersPerBd - 2 {
+		fill(n)
+	}
+	first := rt2IP("65000:1", mac, "", "fd00:2:2:d2::", "fd00::2")
+	a.Apply(evpnFrom(evpnPeerB, first))
+	a.Apply(evpnFrom(evpnPeerB, rt2IP("65000:2", mac, "", "fd00:2:2:d2::", "fd00::2")))
+	fh.fdbErr = errors.New("busy")
+	a.Apply(evpnFrom(evpnPeerA, rt2IP("65000:2", mac, "", "fd00:3:3:d2::", "fd00::3")))
+	fh.fdbErr = nil
+	fill(bpf.MaxUnicastPeersPerBd) // takes the index the replacement gave back
+	a.Apply(evpnWithdrawFrom(evpnPeerB, first))
+	if got := macSID(t, fh, mac).String(); got != "fd00:2:2:d2::" {
+		t.Fatalf("MAC forwards to %s, want the route that is still announced", got)
+	}
+	reconcileTracked(t, a)
+	if got := macSID(t, fh, mac).String(); got != "fd00:2:2:d2::" {
+		t.Errorf("MAC forwards to %s after the tracked pass, want it kept without a free index", got)
+	}
+}
+
+// A route whose import was taken back is not what a MAC falls back to.
+func TestEVPNSurvivorMustStillBeImported(t *testing.T) {
+	a, fh, vm := evpnTwoBDApplier(t, testLocatorManager(t))
+	if err := vm.Bind(evpnBinding("evi-100", "65000:100", "65000:101")); err != nil {
+		t.Fatal(err)
+	}
+	a.Apply(evpnFrom(evpnPeerA, claimHost(2, "65000:101")))
+	pe3 := claimHost(3, "65000:100")
+	a.Apply(evpnFrom(evpnPeerA, pe3))
+	if err := vm.Bind(evpnBinding("evi-100", "65000:100")); err != nil {
+		t.Fatal(err)
+	}
+	a.Apply(evpnWithdrawFrom(evpnPeerA, pe3))
+	if got := macSIDIn(fh, 100); got != "nowhere" {
+		t.Errorf("MAC fell back to %s, which no VRF imports any more", got)
+	}
+}
+
+// An RT3 whose replacement cannot be installed keeps its flood peer for as long
+// as a neighbor announces it: without the source locator, and when an RT3 comes
+// back before its failed removal was retried.
+func TestEVPNRT3KeepsItsPeerWithoutSourceLocator(t *testing.T) {
+	locs := locator.NewManager()
+	addTestLocator(t, locs, "fd00:1:1::/48")
+	a, fh := evpnApplierOn(t, locs)
+	old := rt3From("65000:1", "fd00::2", "fd00:2:2:24::").EVPN
+	better := rt3From("65000:1", "fd00::2", "fd00:2:2:25::").EVPN
+	a.Apply(evpnFrom(evpnPeerB, old))
+	if err := locs.Delete("LOC1", false); err != nil {
+		t.Fatal(err)
+	}
+	a.Apply(evpnFrom(evpnPeerA, better))
+	if got := floodSIDs(fh); len(got) != 1 || got[0] != old.SRv6SID {
+		t.Fatalf("flood peers = %v, want the one that is still announced", got)
+	}
+	a.Apply(evpnWithdrawFrom(evpnPeerA, better))
+
+	fh.bdPeerDelErr = errors.New("busy")
+	a.Apply(evpnWithdrawFrom(evpnPeerB, old))
+	fh.bdPeerDelErr = nil
+	a.Apply(evpnFrom(evpnPeerB, old))
+	reconcileTracked(t, a)
+	if got := floodSIDs(fh); len(got) != 1 || got[0] != old.SRv6SID {
+		t.Errorf("flood peers = %v after the RT3 came back, want its peer", got)
+	}
+}
+
+// The per-ES route with an all-zero ESI is refused, and its withdrawal, which
+// the demux sends with the next hop, is no statement about single-homed MACs.
+// The withdrawal of a route that was not accepted is none about later RT2s.
+func TestEVPNWithdrawalOfRefusedPerESMarksNothing(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	for name, esi := range map[string][bpf.ESILen]byte{"zero ESI": {}, "never accepted": evpnTestESI} {
+		t.Run(name, func(t *testing.T) {
+			a, fh := evpnApplier(t)
+			a.Apply(withdrawn(perESAD("fd00::2", esi, false)))
+			a.Apply(evpnFrom(evpnPeerA, rt2From("65000:100", mac, "fd00:2:2:d2::", "fd00::2", esi)))
+			if !fh.HasFdb(100, mac) {
+				t.Error("the RT2 was not installed")
+			}
+		})
+	}
+}
+
+// The marks of departed PEs are bounded, the latest departure is always marked,
+// and one that an RT2 depends on is not given up.
+func TestEVPNDepartedMarksAreBounded(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	a, fh := evpnApplier(t)
+	depart := func(n int) {
+		r := perESAD(fmt.Sprintf("fd00:f::%x", n), evpnTestESI, false).EVPN
+		a.Apply(evpnFrom(evpnPeerA, r))
+		a.Apply(evpnWithdrawFrom(evpnPeerA, r))
+	}
+	held := rt2From("65000:1", mac, "fd00:2:2:d2::", "fd00:f::1", evpnTestESI)
+	a.Apply(evpnFrom(evpnPeerA, held))
+	for n := 1; n <= maxTrackedESADs+10; n++ {
+		depart(n)
+	}
+	if n := len(a.evpn.esWithdrawn); n != maxTrackedESADs {
+		t.Errorf("%d marks, want the bound %d", n, maxTrackedESADs)
+	}
+	last := rt2From("65000:2", mac, "fd00:3:3:d2::", fmt.Sprintf("fd00:f::%x", maxTrackedESADs+10), evpnTestESI)
+	a.Apply(evpnFrom(evpnPeerA, last))
+	a.Apply(evpnFrom(evpnPeerB, held))
+	if fh.HasFdb(100, mac) {
+		t.Errorf("MAC installed towards %v, which left the segment", macSID(t, fh, mac))
+	}
+}
+
+// A per-ES path is replaced by one that names another PE, and the MAC of the
+// PE that left cannot be removed at once. It must not be pointed at that PE.
+func TestEVPNReplacedAttachmentDoesNotPointAtDepartedPE(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	pe2, pe3 := segPE{2}, segPE{3}
+	a, fh := evpnApplier(t)
+	for _, r := range []*bgp.EVPNRoute{pe2.perES(), pe2.perEVI(), pe2.host(pe2.rd(), mac)} {
+		a.Apply(evpnFrom(evpnPeerA, r))
+	}
+	replaced := pe3.perES()
+	replaced.RD = pe2.perES().RD
+	fh.fdbDelErr = errors.New("busy")
+	a.Apply(evpnFrom(evpnPeerA, replaced))
+	fh.fdbDelErr = nil
+	if idx, _ := esPeerOf(t, fh); fh.fdb[fdbKey{100, mac}].PeerIndex != idx {
+		t.Errorf("MAC points at index %d, want it left on the ES peer %d", fh.fdb[fdbKey{100, mac}].PeerIndex, idx)
+	}
+	reconcileTracked(t, a)
+	if len(fh.fdb) != 0 || len(fh.ecmpGroups) != 0 {
+		t.Errorf("after the tracked pass: fdb=%v groups=%v, want none", fh.fdb, fh.ecmpGroups)
+	}
+}
+
+// Two RT2s back one MAC over departed PEs of one segment, and one has a path
+// over another segment. Which of them the forming group adopts first decides
+// who has the MAC, so it must not depend on the order of a map.
+func TestEVPNAdoptionDoesNotDependOnMapOrder(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	pe2, pe3, pe4 := segPE{2}, segPE{3}, segPE{4}
+	otherESI := [bpf.ESILen]byte{0, 9, 9}
+	perES5 := perESAD("fd00::5", otherESI, false).EVPN
+	outcomes := map[string]int{}
+	for range 100 {
+		a, fh := evpnApplier(t)
+		for _, r := range []*bgp.EVPNRoute{
+			pe2.perES(), pe3.perES(), perES5,
+			pe2.host("65000:1", mac), pe3.host("65000:2", mac),
+		} {
+			a.Apply(evpnFrom(evpnPeerA, r))
+		}
+		a.Apply(evpnFrom(evpnPeerB, rt2From("65000:1", mac, "fd00:5:5:d2::", "fd00::5", otherESI)))
+		for _, r := range []*bgp.EVPNRoute{pe2.perES(), pe3.perES(), perES5} {
+			a.Apply(evpnWithdrawFrom(evpnPeerA, r))
+		}
+		for _, r := range []*bgp.EVPNRoute{pe4.perES(), pe4.perEVI(), perES5} {
+			a.Apply(evpnFrom(evpnPeerA, r))
+		}
+		outcomes[macTargets(fh)[mac]]++
+	}
+	if len(outcomes) != 1 {
+		t.Errorf("the same events led to %v", outcomes)
+	}
+}

@@ -184,6 +184,7 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 			zap.String("next_hop", r.NextHop), zap.Stringer("source", ev.Source), zap.Error(err))
 		r = nil
 	}
+	before, beforeBD := a.preferredEVPNPath(k)
 	old := a.evpn.replacePath(k, ev.Source, r)
 	switch {
 	case k.perES():
@@ -191,8 +192,21 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 	case k.typ == bgp.EVPNRouteTypeEthernetAD:
 		a.syncEVPNPerEVI(evpnEviADKey{rd: k.rd, esi: k.esi, etag: k.etag, source: ev.Source}, r, bdID)
 	default:
-		a.syncEVPNRoute(k, r != nil)
+		if k.typ == bgp.EVPNRouteTypeMACIP && r != nil && !(before != nil && beforeBD == bdID && sameL2Target(before, r)) {
+			if now, _ := a.preferredEVPNPath(k); now == r {
+				// News of where the host is. Another copy of what is known
+				// is not, nor is a path that is not used.
+				a.evpn.claims++
+				a.evpn.owed[k] = owedClaim{seq: a.evpn.claims, bdID: bdID}
+			}
+		}
+		a.syncEVPNRoute(k)
 	}
+}
+
+// sameL2Target reports whether two RT2s send their MAC to the same place.
+func sameL2Target(x, y *bgp.EVPNRoute) bool {
+	return x.SRv6SID == y.SRv6SID && x.ESI == y.ESI && x.NextHop == y.NextHop
 }
 
 // resolveEVPNRoute checks that r, a route of NLRI k, can be acted on, and
@@ -250,49 +264,35 @@ func (a *Applier) preferredEVPNPath(k evpnRouteKey) (*bgp.EVPNRoute, uint16) {
 // syncEVPNRoute installs the preferred path of the RT2 or RT3 k, or removes k's
 // state when it has none.
 //
-// announced says that an advertisement led here: a MAC it changes moves to it,
-// as the latest word on where the host is. A path that only takes over from
+// An advertisement that changes where a MAC goes moves the MAC, as the latest
+// word on where the host is (evpnTable.owed). A path that only takes over from
 // another one of its NLRI keeps the MAC if that one had it, and moves no MAC
 // that was installed from a different NLRI since.
 //
 // BGP sends nothing more when a write fails here, so the route goes to
 // routePending for the tracked pass. Caller holds evpnMu.
-func (a *Applier) syncEVPNRoute(k evpnRouteKey, announced bool) esOutcome {
-	takes := announced || a.evpn.routePending[k] || a.evpn.hasMac(k)
-	out := a.writeEVPNRoute(k, takes)
+func (a *Applier) syncEVPNRoute(k evpnRouteKey) esOutcome {
+	out := a.writeEVPNRoute(k)
 	if out == esFailed {
-		a.evpn.routePending[k] = takes
+		a.evpn.routePending[k] = struct{}{}
 		a.evpn.writeFailed = true
 		return out
 	}
 	delete(a.evpn.routePending, k)
-	if announced && a.evpn.hasMac(k) {
-		// A route that is still to be written does not take the MAC back.
-		for other := range a.evpn.routePending {
-			if other.typ == k.typ && other.mac == k.mac {
-				a.evpn.routePending[other] = false
-			}
-		}
+	if out == esDone {
+		delete(a.evpn.owed, k)
 	}
 	return out
 }
 
-// hasMac reports whether k is an RT2 and the FDB entry of its MAC is from it.
-func (t *evpnTable) hasMac(k evpnRouteKey) bool {
-	if k.typ != bgp.EVPNRouteTypeMACIP {
-		return false
-	}
-	st, held := t.fdb[k.fdb()]
-	return held && t.fdbFrom[st.dpKey()] == k.fdb()
-}
-
-func (a *Applier) writeEVPNRoute(k evpnRouteKey, takes bool) esOutcome {
+func (a *Applier) writeEVPNRoute(k evpnRouteKey) esOutcome {
 	r, bdID := a.preferredEVPNPath(k)
 	switch {
 	case r == nil:
+		delete(a.evpn.owed, k)
 		return a.removeEVPNRoute(k)
 	case k.typ == bgp.EVPNRouteTypeMACIP:
-		return a.installEVPNMacIP(k.fdb(), r, bdID, takes)
+		return a.installEVPNMacIP(k.fdb(), r, bdID)
 	default:
 		return a.installEVPNMcast(k.mcast(), r, bdID)
 	}
@@ -312,13 +312,12 @@ func (a *Applier) removeEVPNRoute(k evpnRouteKey) esOutcome {
 	return esDone
 }
 
-// backed reports whether contribution fk is in the ledger and is what its
-// route asks for. One in routePending is there only because it could not be
-// removed or replaced, and must not keep a MAC for other routes.
-func (t *evpnTable) backed(fk evpnFdbKey) bool {
-	_, held := t.fdb[fk]
-	_, pending := t.routePending[fk.route()]
-	return held && !pending
+// backed reports whether contribution fk is in the ledger and a path still asks
+// for what it installed. One that could not be removed or replaced yet, or whose
+// import was taken back, must not keep a MAC for other routes.
+func (a *Applier) backed(fk evpnFdbKey) bool {
+	st, held := a.evpn.fdb[fk]
+	return held && a.asksFor(fk, st)
 }
 
 // departing reports whether st is over an attachment its PE withdrew and no
@@ -345,16 +344,43 @@ func (a *Applier) syncEVPNPerES(k evpnRouteKey, src bgp.PathSource, old, r *bgp.
 		was.pe = old.NextHop
 		delete(a.evpn.esAD[was], id)
 	}
+	leaves := was.pe != "" && k.esi != [bpf.ESILen]byte{} && len(a.evpn.esAD[was]) == 0 && (r == nil || r.NextHop != was.pe)
+	_, marked := a.evpn.esWithdrawn[was]
+	if leaves {
+		// Marked before anything is reconciled, so a group that dissolves
+		// meanwhile does not point its MACs back at the PE.
+		delete(a.evpn.esAD, was)
+		a.markDeparted(was)
+	}
 	if r != nil {
 		a.attachES(esMemberKey{esi: k.esi, pe: r.NextHop}, id, r.SingleActive)
 	}
-	if was.pe != "" && len(a.evpn.esAD[was]) == 0 {
-		delete(a.evpn.esAD, was)
+	switch {
+	case leaves:
 		a.detachES(was)
-	} else if old != nil && r == nil {
+		if old == nil && !marked {
+			// The route was never accepted here (a plugin claimed it, say), so
+			// its PE is not waited for.
+			delete(a.evpn.esWithdrawn, was)
+		}
+	case old != nil && r == nil:
 		// The Single-Active bit may have gone with the path.
 		a.reconcileESDestsForESI(k.esi)
 	}
+}
+
+// markDeparted marks m. The marks are bounded like the routes they come from:
+// past that, ones that no RT2 depends on make room.
+func (a *Applier) markDeparted(m esMemberKey) {
+	for old := range a.evpn.esWithdrawn {
+		if len(a.evpn.esWithdrawn) < maxTrackedESADs {
+			break
+		}
+		if len(a.evpn.rt2ByES[old]) == 0 {
+			delete(a.evpn.esWithdrawn, old)
+		}
+	}
+	a.evpn.esWithdrawn[m] = struct{}{}
 }
 
 // attachES records path id's statement that m's PE is attached. The MACs its
@@ -378,15 +404,10 @@ func (a *Applier) attachES(m esMemberKey, id esADPath, singleActive bool) {
 // where it is: forwarding converges onto the surviving PEs at group level, and
 // the departed PE's MACs go as their own withdrawals arrive, or when the group
 // dissolves. The others are torn down here, or move to a path over another PE:
-// one route instead of thousands. The mark covers every RT2 path over the
+// one route instead of thousands. The mark (markDeparted) covers every RT2 path over the
 // attachment, the installed one or not, so none of them takes a MAC over while
 // the PE is away. Caller holds evpnMu.
 func (a *Applier) detachES(m esMemberKey) {
-	// The marks are bounded like the routes they come from. Past that only a
-	// mark that RT2s depend on now is worth its place.
-	if len(a.evpn.rt2ByES[m]) > 0 || len(a.evpn.esWithdrawn) < maxTrackedESADs {
-		a.evpn.esWithdrawn[m] = struct{}{}
-	}
 	a.reconcileESDestsForESI(m.esi)
 	before := len(a.evpn.fdb)
 	a.syncRT2sOver(m)
@@ -396,7 +417,7 @@ func (a *Applier) detachES(m esMemberKey) {
 // syncRT2sOver syncs every RT2 that has a path over m.
 func (a *Applier) syncRT2sOver(m esMemberKey) {
 	for _, k := range sortedRouteKeys(a.evpn.rt2ByES[m]) {
-		a.syncEVPNRoute(k, false)
+		a.syncEVPNRoute(k)
 	}
 }
 

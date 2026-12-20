@@ -64,8 +64,8 @@ func TestApplier_EVPNRT3DeleteMissingKeyDropsLedger(t *testing.T) {
 		delete(fh.bdPeers, k)
 	}
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt3("fd00:2:2:24::")})
-	if len(a.evpn.mcast) != 0 {
-		t.Errorf("mcast ledger kept for an already-free slot: %v", a.evpn.mcast)
+	if len(a.evpn.mcast) != 0 || len(a.evpn.floods) != 0 {
+		t.Errorf("ledger kept for an already-free slot: mcast=%v floods=%v", a.evpn.mcast, a.evpn.floods)
 	}
 	// Without the existed=false handling the ledger would be wedged: every
 	// retry keeps failing, and once the slot is reused the retry deletes an

@@ -1,7 +1,6 @@
 package apply
 
 import (
-	"errors"
 	"fmt"
 	"testing"
 
@@ -81,9 +80,8 @@ func TestEVPNEightRT3AndEightRT2InOneBD(t *testing.T) {
 	}
 }
 
-// With every flood slot taken, a further RT3 is not installed and is not
-// counted as a route the replay failed to write (the replayer would retry it
-// for a minute for nothing); once a slot is freed, the replay that the freed
+// With every flood slot taken, a further RT3 is not installed and is no failure
+// of the replay (the replayer would retry it for a minute for nothing); once a slot is freed, the replay that the freed
 // slot asks for installs it.
 func TestEVPNRT3ReplayedAfterFloodSlotFreed(t *testing.T) {
 	a, fh := evpnApplier(t)
@@ -100,9 +98,8 @@ func TestEVPNRT3ReplayedAfterFloodSlotFreed(t *testing.T) {
 	err := a.ReplayAndReconcile(func(scope ReplayScope) error {
 		return scope(func() error { return a.ReplayEVPN(snapshot) })
 	})
-	var uw *UnwrittenRoutesError
-	if errors.As(err, &uw) {
-		t.Errorf("replay = %v: an RT3 that found the flood slots full counted as unwritten", err)
+	if err != nil {
+		t.Errorf("replay = %v: an RT3 that found the flood slots full counted as a failure", err)
 	}
 	if _, ok := a.evpn.mcast[evpnMcastKey{rd: ninth.EVPN.RD}]; ok {
 		t.Fatal("the ninth RT3 was installed with every flood slot taken")
