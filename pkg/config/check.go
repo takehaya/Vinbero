@@ -141,7 +141,8 @@ type target struct {
 	// untyped has the keys of the target's own mapping that YAML reads as
 	// something other than a string, such as 220. Decoding into a map with
 	// string keys converts them, but a merge compares the merged keys with
-	// them unconverted, so a merged key of the same name replaces them.
+	// them unconverted, so a merged key of the same name replaces them,
+	// unless its value is a null the value type keeps.
 	untyped map[string]bool
 	// merged has the mappings already merged, so that a merge that comes
 	// back to one, itself included, ends.
@@ -170,7 +171,7 @@ func (c *checker) mapping(to *target, n *yaml.Node) {
 		if own[name] == nil {
 			own[name] = k
 		}
-		if outermost && key.ShortTag() != "!!str" {
+		if outermost && !decodesToString(key) {
 			to.untyped[name] = true
 		}
 	}
@@ -190,14 +191,7 @@ func (c *checker) entry(to *target, k, v *yaml.Node, name string, earlier *yaml.
 		label = `""`
 	}
 	path := strings.TrimPrefix(to.path+"."+label, ".")
-	switch first := to.given[name]; {
-	case earlier != nil:
-		c.report(k, "key %s is already defined at line %d", path, earlier.Line)
-		return
-	case first != nil && to.untyped[name]:
-		c.report(first, "key %s would be replaced by the merged one at line %d; quote it", path, k.Line)
-		return
-	case first != nil:
+	if c.givenBefore(to, k, v, name, path, earlier) {
 		return
 	}
 	to.given[name] = k
@@ -207,6 +201,53 @@ func (c *checker) entry(to *target, k, v *yaml.Node, name string, earlier *yaml.
 		return
 	}
 	c.value(v, vt, path)
+}
+
+// givenBefore reports whether key k, called name, is given already and so
+// not read, and reports any value the decoder would lose for it. earlier is
+// as for entry.
+func (c *checker) givenBefore(to *target, k, v *yaml.Node, name, path string, earlier *yaml.Node) bool {
+	first := to.given[name]
+	switch {
+	case earlier != nil:
+		c.report(k, "key %s is already defined at line %d", path, earlier.Line)
+	case first == nil:
+		return false
+	case !to.untyped[name]:
+	case isNull(resolveAlias(v)) && !nullReplaces(to.t, name):
+		// It leaves the value in place but takes the name, so that a
+		// later merge of it is skipped.
+		delete(to.untyped, name)
+	default:
+		c.report(first, "key %s would be replaced by the merged one at line %d; quote it", path, k.Line)
+	}
+	return true
+}
+
+// nullReplaces reports whether the decoder sets a null given for key name
+// of a t, which it does only for the kinds that have nil.
+func nullReplaces(t reflect.Type, name string) bool {
+	vt, ok := keyType(t, name)
+	if !ok {
+		return true
+	}
+	switch vt.Kind() {
+	case reflect.Interface, reflect.Pointer, reflect.Map, reflect.Slice:
+		return true
+	}
+	return false
+}
+
+// decodesToString reports whether key k decodes into an interface as a
+// string, which is how the decoder records the keys a merge must not
+// replace.
+func decodesToString(k *yaml.Node) bool {
+	var v any
+	if k.Decode(&v) != nil {
+		return false
+	}
+	_, ok := v.(string)
+	return ok
 }
 
 // merge checks the mapping, or the list of them, that a merge key brings in.
