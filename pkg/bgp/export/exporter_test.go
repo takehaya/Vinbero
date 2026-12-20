@@ -422,7 +422,7 @@ func TestCloseDisablesEveryVRF(t *testing.T) {
 
 func TestOnRouteUnderlayAdvertisesIPv6Unicast(t *testing.T) {
 	e, adv, _ := newTestExporter(t)
-	e.underlay = &underlayState{advertised: make(map[bgp.RouteKey]struct{})}
+	e.underlay = newUnderlayState()
 	e.OnRoute(unix.RT_TABLE_MAIN, netip.MustParsePrefix("2001:db8:ff::1/128"), true)
 	if len(adv.unicast) != 1 {
 		t.Fatalf("want 1 IPv6 unicast advertised, got %d", len(adv.unicast))
@@ -473,7 +473,7 @@ func TestOnRouteUnderlayRespectsMaxPrefixes(t *testing.T) {
 	e := New(adv, &fakeSidOps{}, locator.NewManager(), vrfbgp.NewManager(),
 		fakeResolver{ifindex: 10, table: testTable}, "2001:db8:ff::1",
 		UnderlayConfig{Redistribute: []string{"connected"}, MaxPrefixes: 1}, zap.NewNop())
-	e.underlay = &underlayState{advertised: make(map[bgp.RouteKey]struct{})}
+	e.underlay = newUnderlayState()
 	e.OnRoute(unix.RT_TABLE_MAIN, netip.MustParsePrefix("2001:db8:1::/64"), true)
 	e.OnRoute(unix.RT_TABLE_MAIN, netip.MustParsePrefix("2001:db8:2::/64"), true)
 	if len(adv.unicast) != 1 {

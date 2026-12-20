@@ -71,11 +71,12 @@ type claimedPath struct {
 // plugin's endpoint behavior. The exporter mints no SID for it: the routes
 // name the SID the claiming plugin holds for decapsulation into the VRF, and
 // exist only while the resolver vouches for one (fail-closed).
+//
+// The prefixes the VRF table holds, advertised or not, are the vrfState's
+// (prefixExport.local): they are remembered so the VRF can be advertised
+// once the plugin's SID appears, whatever order the plugin and the routes
+// come in.
 type claimedState struct {
-	// local are the redistributed prefixes the VRF table holds, advertised
-	// or not. They are remembered so the VRF can be advertised once the
-	// plugin's SID appears, whatever order the plugin and the routes come in.
-	local map[netip.Prefix]struct{}
 	// current is what the resolver last answered; the zero value while it
 	// answers no.
 	current claimedPath
@@ -87,8 +88,7 @@ type claimedState struct {
 
 func newClaimedState() *claimedState {
 	return &claimedState{
-		local: make(map[netip.Prefix]struct{}),
-		sent:  make(map[bgp.RouteKey]claimedPath),
+		sent: make(map[bgp.RouteKey]claimedPath),
 	}
 }
 
@@ -403,14 +403,14 @@ func (e *Exporter) reconcileClaimedLocked(st *vrfState, path claimedPath, ok, re
 	if c.current != path {
 		e.logger.Info("plugin SID resolved for the VRF's claimed endpoint behavior; advertising its VRF-local prefixes",
 			zap.String("vrf", vrf), zap.Uint16("endpoint_behavior", behavior),
-			zap.String("sid", path.sid.String()), zap.Int("prefixes", len(c.local)))
+			zap.String("sid", path.sid.String()), zap.Int("prefixes", len(st.local)))
 		c.current = path
 	}
 	// Withdraw what the table no longer holds first, so max_prefixes frees
 	// its places before the waiting prefixes are considered. Those go in
 	// prefix order, so which of them a cap admits does not follow map order.
-	wanted := make(map[bgp.RouteKey]struct{}, len(c.local))
-	for p := range c.local {
+	wanted := make(map[bgp.RouteKey]struct{}, len(st.local))
+	for p := range st.local {
 		wanted[e.buildVPNRoute(st, p).Key()] = struct{}{}
 	}
 	var unwanted []bgp.RouteKey
@@ -421,7 +421,7 @@ func (e *Exporter) reconcileClaimedLocked(st *vrfState, path claimedPath, ok, re
 	}
 	firstErr := e.withdrawClaimedKeysLocked(st, unwanted)
 	failed := firstErr != nil
-	for _, p := range slices.SortedFunc(maps.Keys(c.local), comparePrefixes) {
+	for _, p := range slices.SortedFunc(maps.Keys(st.local), comparePrefixes) {
 		err, advFailed := e.advertiseClaimedLocked(st, p)
 		failed = failed || advFailed
 		if err != nil && firstErr == nil {
@@ -440,9 +440,9 @@ func (e *Exporter) onClaimedRoute(st *vrfState, prefix netip.Prefix, added bool)
 	c := st.claimed
 	prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits())
 	if added {
-		c.local[prefix] = struct{}{}
+		st.local[prefix] = struct{}{}
 	} else {
-		delete(c.local, prefix)
+		delete(st.local, prefix)
 	}
 	path, ok, readErr := e.resolveClaimedLocked(st)
 	if !ok && !c.current.sid.IsValid() {

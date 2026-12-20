@@ -94,32 +94,31 @@ type UnderlayConfig struct {
 }
 
 // vrfState is the per-VRF export bookkeeping: the binding, the resolved table,
-// the two Endpoint SIDs minted from the binding's locator, and the set of
-// prefixes currently advertised (so DisableVRF can withdraw them all and a
-// per-prefix withdraw can drop exactly one).
+// the two Endpoint SIDs minted from the binding's locator, and the prefixes
+// the table holds and the routes advertised for them (so DisableVRF can
+// withdraw them all, a per-prefix withdraw can drop exactly one, and a
+// prefix not advertised yet can be later).
 type vrfState struct {
-	binding    vrfbgp.Binding
-	table      uint32
-	ifindex    uint32 // the VRF l3mdev device, for the re-bind idempotency check
-	v4SID      netip.Addr
-	v6SID      netip.Addr
-	advertised map[bgp.RouteKey]struct{}
-	// atLimit is set once the VRF crosses into the MaxPrefixes-capped state, so
-	// the cap-reached warning logs once per crossing instead of once per dropped
-	// prefix. A withdraw that frees headroom clears it.
-	atLimit bool
+	binding vrfbgp.Binding
+	table   uint32
+	ifindex uint32 // the VRF l3mdev device, for the re-bind idempotency check
+	v4SID   netip.Addr
+	v6SID   netip.Addr
+	prefixExport
 	// claimed is set for a binding whose EndpointBehavior names a plugin's
 	// codepoint. Such a VRF has no v4SID / v6SID: its routes name the
 	// plugin's SID. Nil for the built-in End.DT4 / End.DT6.
 	claimed *claimedState
 }
 
-// underlayState tracks the IPv6 unicast underlay prefixes advertised from the
-// main routing table.
+// underlayState tracks the IPv6 unicast underlay prefixes the main routing
+// table holds and those advertised from it.
 type underlayState struct {
-	advertised map[bgp.RouteKey]struct{}
-	// atLimit mirrors vrfState.atLimit for the underlay MaxPrefixes cap.
-	atLimit bool
+	prefixExport
+}
+
+func newUnderlayState() *underlayState {
+	return &underlayState{prefixExport: newPrefixExport()}
 }
 
 // Exporter advertises VRF-local prefixes as VPNv4 / VPNv6 routes and main-table
@@ -256,7 +255,7 @@ func (e *Exporter) Start(ctx context.Context) error {
 	}
 	if len(e.underlayCfg.Redistribute) > 0 {
 		e.mu.Lock()
-		e.underlay = &underlayState{advertised: make(map[bgp.RouteKey]struct{})}
+		e.underlay = newUnderlayState()
 		e.mu.Unlock()
 		if err := e.watcher.RegisterTable(unix.RT_TABLE_MAIN, e.underlayCfg.Redistribute); err != nil {
 			e.unwind(enabled)
@@ -440,10 +439,10 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	}
 
 	st := &vrfState{
-		binding:    b,
-		table:      table,
-		ifindex:    ifindex,
-		advertised: make(map[bgp.RouteKey]struct{}),
+		binding:      b,
+		table:        table,
+		ifindex:      ifindex,
+		prefixExport: newPrefixExport(),
 	}
 	if claimed {
 		e.enableClaimedLocked(st)
@@ -727,68 +726,31 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 		}
 		return
 	}
-	vr := e.buildVPNRoute(st, prefix)
-	key := vr.Key()
-	if added && len(vr.RTs) == 0 {
-		// Binding declares no export RTs for vr.Family (e.g. a vpnv4-only
-		// binding handling a v6 prefix in the same VRF table). Originating a
+	e.onBuiltinRoute(st, prefix, added)
+}
+
+// onBuiltinRoute is OnRoute for a VRF with the built-in End.DT4 / End.DT6
+// SIDs. The caller holds e.mu.
+func (e *Exporter) onBuiltinRoute(st *vrfState, prefix netip.Prefix, added bool) {
+	prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits())
+	t := e.builtinTarget(st)
+	if !added {
+		e.exportRemoveLocked(t, prefix)
+		return
+	}
+	if r, ok := t.route(prefix); !ok {
+		// Binding declares no export RTs for the prefix's family (e.g. a
+		// vpnv4-only binding handling a v6 prefix in the same VRF table). A
 		// VPN NLRI with no RT extended-communities is unimportable on every
-		// peer, so skip it rather than push wire-unusable advertisement.
+		// peer, so it is not advertised.
 		e.logger.Warn("VRF prefix has no export RTs for its family; skip auto-advertise",
-			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
-			zap.String("family", vr.Family.String()))
-		return
+			zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.key.Prefix),
+			zap.String("family", r.key.Family.String()))
 	}
-	if added {
-		if _, dup := st.advertised[key]; dup {
-			// Already advertised (a replay of the existing routes or a duplicate
-			// RTM_NEWROUTE); the gobgp path is unchanged, so skip the redundant
-			// AddPath and log.
-			return
-		}
-		if st.binding.MaxPrefixes > 0 && uint32(len(st.advertised)) >= st.binding.MaxPrefixes {
-			// Per-VRF prefix cap reached: do not originate more, bounding the
-			// blast radius of a flood of VRF-local routes. max_prefixes is a
-			// nondeterministic admission cap, not a deterministic selection: which
-			// prefixes land under the cap follows dump/event order. Log once per
-			// crossing into the capped state so a flood does not also flood the
-			// log; atLimit clears when a withdraw frees headroom.
-			if !st.atLimit {
-				e.logger.Warn("VRF prefix limit reached; capping auto-advertise",
-					zap.String("vrf", st.binding.VRFName),
-					zap.Uint32("max", st.binding.MaxPrefixes))
-				st.atLimit = true
-			}
-			return
-		}
-		if err := e.advertiser.Advertise(context.Background(), vr); err != nil {
-			e.logger.Error("advertise VRF-local prefix",
-				zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix), zap.Error(err))
-			return
-		}
-		// A claimed-behavior binding this VRF had before may have left the
-		// same route's withdrawal pending; this advertisement supersedes it.
-		e.deletePendingWithdrawLocked(key)
-		st.advertised[key] = struct{}{}
-		e.logger.Info("auto-advertised VRF-local prefix",
-			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
-			zap.String("sid", vr.SRv6SID))
-		return
-	}
-	if _, ok := st.advertised[key]; !ok {
-		// We never advertised this prefix (skipped by max-prefix, or a failed
-		// initial Advertise): do not withdraw -- the same NLRI could belong to
-		// another owner in the gobgp tracking map.
-		return
-	}
-	if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
-		e.logger.Error("withdraw VRF-local prefix",
-			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix), zap.Error(err))
-		return
-	}
-	delete(st.advertised, key)
-	// Headroom freed: allow the cap-reached warning to fire again if it refills.
-	st.atLimit = false
+	// max_prefixes is a nondeterministic admission cap, not a deterministic
+	// selection: which prefixes land under it follows dump/event order. One
+	// held back is advertised when a withdraw frees a place.
+	e.exportAddLocked(t, prefix)
 }
 
 // applyUnderlay advertises or withdraws a main-table prefix as an IPv6 unicast
@@ -804,44 +766,12 @@ func (e *Exporter) applyUnderlay(prefix netip.Prefix, added bool) {
 	if addr.IsLinkLocalUnicast() || addr.IsUnspecified() || prefix.Bits() == 0 {
 		return
 	}
-	ur := bgp.UnicastRoute{Prefix: prefix.String(), NextHop: e.nextHop}
-	key := bgp.RouteKey{Family: bgp.FamilyIPv6Unicast, Prefix: ur.Prefix}
+	t := e.underlayTarget()
 	if added {
-		if _, dup := e.underlay.advertised[key]; dup {
-			return
-		}
-		if e.underlayCfg.MaxPrefixes > 0 && uint32(len(e.underlay.advertised)) >= e.underlayCfg.MaxPrefixes {
-			// Same nondeterministic admission cap as the VRF path; log once per
-			// crossing so an underlay route flood does not flood the log.
-			if !e.underlay.atLimit {
-				e.logger.Warn("underlay prefix limit reached; capping auto-advertise",
-					zap.String("prefix", ur.Prefix), zap.Uint32("max", e.underlayCfg.MaxPrefixes))
-				e.underlay.atLimit = true
-			}
-			return
-		}
-		if err := e.advertiser.AdvertiseUnicast(context.Background(), ur); err != nil {
-			e.logger.Error("advertise underlay prefix",
-				zap.String("prefix", ur.Prefix), zap.Error(err))
-			return
-		}
-		e.underlay.advertised[key] = struct{}{}
-		e.logger.Info("auto-advertised underlay prefix", zap.String("prefix", ur.Prefix))
+		e.exportAddLocked(t, prefix)
 		return
 	}
-	if _, ok := e.underlay.advertised[key]; !ok {
-		// Never advertised (filtered, or a failed AdvertiseUnicast); skip the
-		// withdraw so we don't touch another owner's same-NLRI path.
-		return
-	}
-	if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
-		e.logger.Error("withdraw underlay prefix",
-			zap.String("prefix", ur.Prefix), zap.Error(err))
-		return
-	}
-	delete(e.underlay.advertised, key)
-	// Headroom freed: allow the cap-reached warning to fire again if it refills.
-	e.underlay.atLimit = false
+	e.exportRemoveLocked(t, prefix)
 }
 
 // buildVPNRoute composes the VPNv4 / VPNv6 advertisement for a VRF-local
