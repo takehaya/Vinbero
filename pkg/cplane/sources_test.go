@@ -1234,6 +1234,16 @@ func TestSourcesHandoffDuringAReplayIsBounded(t *testing.T) {
 		"removed": func(old *sourceTracker) {
 			old.name("g", &outputGroup{context: "x", sources: slices.Collect(maps.Keys(old.named))}, false)
 		},
+		"condemned for another source": func(old *sourceTracker) {
+			_, h := pathKeyOf("one")
+			_, h2 := pathKeyOf("two")
+			old.published(nil)
+			handPath(old, "one", 4, "x")
+			handPath(old, "two", 5, "x")
+			old.name("g", &outputGroup{context: "x", sources: []uint64{h, h2}}, true)
+			old.beginReplay(6)
+			handPath(old, "two", 7)
+		},
 		"condemned": func(old *sourceTracker) {
 			handPath(old, "one", 4, "y")
 			old.beginReplay(5)
@@ -1301,30 +1311,71 @@ func TestSourcesLeavingOneContextKeepsTheOther(t *testing.T) {
 	}
 }
 
-// After a replay that showed another value of the path and failed, the
-// successor judges a dropped event by the value the groups were built from.
-func TestSourcesDropAfterAFailedReplayIsJudgedByTheGroupsValue(t *testing.T) {
-	for _, again := range []bool{false, true} {
-		for name, lost := range map[string]bool{"fd00:2::1": false, "fd00:2::11": true} {
-			t.Run(fmt.Sprintf("%s/again=%t", name, again), func(t *testing.T) {
+// After a replay that failed, the successor judges a dropped event by the
+// value the groups were built from. If the replay showed another value, the
+// groups may be built from either and every drop is a loss.
+func TestSourcesDropAfterAFailedReplay(t *testing.T) {
+	const before, other = "fd00:2::1", "fd00:2::11"
+	for _, tc := range []struct {
+		shown, dropped string
+		lost           bool
+	}{
+		{"", before, false},
+		{"", other, true},
+		{before, before, false},
+		{before, other, true},
+		{other, before, true},
+		{other, other, true},
+	} {
+		for _, again := range []bool{false, true} {
+			t.Run(fmt.Sprintf("shown=%s/dropped=%s/again=%t", tc.shown, tc.dropped, again), func(t *testing.T) {
 				old, r, h := lossTracker(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE)
 				next, _, _ := lossTracker(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE)
 				old.published(nil)
 				key, _ := inputSDKRoute(r).BGPKey()
-				shown := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::11"))
 				old.beginReplay(3)
-				old.hand(key, 4, []string{"vpn"}, routeContextKey(shown), routeDigest(shown))
+				if tc.shown != "" {
+					shown := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", tc.shown))
+					old.hand(key, 4, []string{"vpn"}, routeContextKey(shown), routeDigest(shown))
+				}
 				if again {
 					old.beginReplay(5)
 				}
 				old.handOver(next)
-				dropped := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", name))
+				dropped := EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", tc.dropped))
 				next.see(dropped, 6)
 				next.dropped(dropped, 6)
-				if got := !next.live([]uint64{h}, "vpn"); got != lost {
-					t.Fatalf("the drop of %s lost the path: %t, want %t", name, got, lost)
+				if got := !next.live([]uint64{h}, "vpn"); got != tc.lost {
+					t.Fatalf("lost: %t, want %t", got, tc.lost)
 				}
 			})
+		}
+	}
+}
+
+// A withdrawal seen before a group was declared again, and handed by the old
+// worker only after the swap, does not remove the group: it was judged when
+// it was seen.
+func TestSourcesLiveEventHandedAfterTheSwapIsNotJudgedAgain(t *testing.T) {
+	_, _, old := trackedOps(t)
+	_, _, next := trackedOps(t)
+	w, h := pathKeyOf("one")
+	handPath(old, "one", 1, "x")
+	old.name("g", &outputGroup{context: "x", sources: []uint64{h}}, true)
+	old.see(w, 2)
+	// Advertised again in x, and the group declared from that.
+	old.mu.Lock()
+	old.paths[h].seen = &seenEvent{seq: 3, contexts: []string{"x"}}
+	old.mu.Unlock()
+	g := &outputGroup{context: "x", sources: []uint64{h}, gen: old.gen}
+	old.name("g", g, true)
+	old.handOver(next)
+	handPath(old, "one", 2)
+	handPath(old, "one", 3, "x")
+	next.adopt(map[string]*outputGroup{"g": g})
+	for _, c := range slices.Concat(old.condemned, next.condemned) {
+		if g.gen < c.gen {
+			t.Fatalf("condemned: %+v, the group is of generation %d", c, g.gen)
 		}
 	}
 }
