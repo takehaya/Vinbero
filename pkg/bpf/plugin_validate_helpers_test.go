@@ -222,6 +222,14 @@ var xdpHelpers = []asm.BuiltinFunc{
 	asm.FnXdpStoreBytes,
 }
 
+// alsoListedHelpers are in helperWrittenArgs besides xdpHelpers: helpers that
+// the kernel gives to networking programs in general.
+var alsoListedHelpers = []asm.BuiltinFunc{
+	asm.FnGetNetnsCookie, asm.FnKtimeGetCoarseNs, asm.FnSkcToMptcpSock, asm.FnSkcToTcp6Sock,
+	asm.FnSkcToTcpRequestSock, asm.FnSkcToTcpSock, asm.FnSkcToTcpTimewaitSock, asm.FnSkcToUdp6Sock,
+	asm.FnSkcToUnixSock,
+}
+
 // helperOutputs are the arguments that the helpers write through, by what each
 // helper does in the kernel's source, not by the argument type its prototype
 // declares. A helper that is not here writes through none. The callback of
@@ -280,6 +288,16 @@ func TestHelperWrittenArgs_AreTheOutputs(t *testing.T) {
 		_, listed := helperWrittenArgs[fn]
 		if _, forbidden := ForbiddenHelpers[fn]; !listed && !forbidden {
 			t.Errorf("%s is neither in helperWrittenArgs nor forbidden", fn)
+		}
+	}
+	for _, fn := range alsoListedHelpers {
+		if _, listed := helperWrittenArgs[fn]; !listed {
+			t.Errorf("%s is not in helperWrittenArgs", fn)
+		}
+	}
+	for fn := range helperWrittenArgs {
+		if !slices.Contains(xdpHelpers, fn) && !slices.Contains(alsoListedHelpers, fn) {
+			t.Errorf("%s is in helperWrittenArgs but in neither list of this test", fn)
 		}
 	}
 	for fn := range helperOutputs {
