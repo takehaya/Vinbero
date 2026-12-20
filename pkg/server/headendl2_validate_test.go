@@ -63,6 +63,31 @@ func TestHeadendL2CreateChecks(t *testing.T) {
 	}
 }
 
+// The source and segments of an L2 entry must name SRv6 nodes only where
+// the data plane sends with them: a BD peer and a circuit without a bridge
+// domain. A circuit in a bridge domain sends with its peers' and keeps
+// taking what it took before.
+func TestL2EntryAddressesOnlyWhereRead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hl2  *v1.HeadendL2
+		ok   bool
+	}{
+		{"no BD, loopback source", &v1.HeadendL2{SrcAddr: "::1", Segments: segs("fc00::1")}, false},
+		{"no BD, loopback segment", &v1.HeadendL2{SrcAddr: "fc00::9", Segments: segs("::1")}, false},
+		{"BD, loopback source", &v1.HeadendL2{BdId: 100, SrcAddr: "::1", Segments: segs("fc00::1")}, true},
+		{"BD, loopback segment", &v1.HeadendL2{BdId: 100, SrcAddr: "fc00::9", Segments: segs("::1")}, true},
+		{"BD, unparsable source", &v1.HeadendL2{BdId: 100, SrcAddr: "nope"}, false},
+	} {
+		if _, err := circuitEntry(tc.hl2); (err == nil) != tc.ok {
+			t.Errorf("%s: circuitEntry = %v, want ok=%v", tc.name, err, tc.ok)
+		}
+	}
+	if _, err := bdPeerEntry(&v1.BdPeer{BdId: 100, SrcAddr: "::1", Segments: segs("fc00::1")}); err == nil {
+		t.Error("bdPeerEntry took a loopback source")
+	}
+}
+
 // A BD peer needs a bridge domain that looks peers up (1-65535), a segment
 // for its BUM copies, and a mode headend_l2_progs runs; a plugin slot is
 // how a headend_l2 plugin is selected, so it is accepted here.

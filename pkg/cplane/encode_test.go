@@ -97,6 +97,11 @@ func TestHeadendEntryAddressesMustBeUsable(t *testing.T) {
 		{"unspecified source with a zone", 0, ten[:1], "::%eth0", false},
 		{"multicast source", 0, ten[:1], "ff02::1", false},
 		{"IPv4-mapped source", 0, ten[:1], "::ffff:192.0.2.1", false},
+		{"loopback source", 0, ten[:1], "::1", false},
+		{"H.Insert keeps the packet's source", hInsert, ten[:1], "::1", true},
+		{"H.Insert.Red keeps the packet's source", uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT_RED), ten[:1], "::1", true},
+		{"F-TEID takes the session's source", uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D_TEID), ten[:1], "::1", true},
+		{"H.Insert with an IPv4 source", hInsert, ten[:1], "192.0.2.1", false},
 	} {
 		_, _, err := DecodeHeadendEntry(&v1.PluginHeadendEntry{
 			TriggerPrefix: "2001:db8::/32", Segments: tc.segments, Mode: tc.mode, SrcAddr: tc.src,

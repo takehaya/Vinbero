@@ -102,12 +102,11 @@ func l3HeadendMinSegments(mode uint8) int {
 	return 1
 }
 
-// parseL3Source parses src_addr. H.Insert keeps the packet's own source and
-// reads no src_addr, so any value an earlier version took still passes.
-func parseL3Source(mode v1.Srv6HeadendBehavior, src string) ([bpf.IPv6AddrLen]uint8, error) {
-	switch mode {
-	case v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT,
-		v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT_RED:
+// parseL3Source parses src_addr. It must name an SRv6 node only for a mode
+// that writes it into the packet (bpf.HeadendModeReadsSrc); for the others
+// any value an earlier version took still passes.
+func parseL3Source(mode uint8, src string) ([bpf.IPv6AddrLen]uint8, error) {
+	if !bpf.HeadendModeReadsSrc(uint32(mode)) {
 		return bpf.ParseIPv6(src)
 	}
 	return parseSRv6Addr("src_addr", src)
@@ -122,7 +121,7 @@ func buildL3HeadendEntry(mapType string, mode v1.Srv6HeadendBehavior, src, dst s
 	if err != nil {
 		return nil, err
 	}
-	srcAddr, err := parseL3Source(mode, src)
+	srcAddr, err := parseL3Source(m, src)
 	if err != nil {
 		return nil, err
 	}

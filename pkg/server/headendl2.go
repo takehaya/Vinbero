@@ -353,17 +353,27 @@ func l2HeadendMode(mode v1.Srv6HeadendBehavior, allowPlugin bool) (uint8, error)
 	return m, err
 }
 
-// buildL2HeadendEntry builds an L2 entry with mode m, bridge domain bdID
-// and at least minSegments segments.
-func buildL2HeadendEntry(srcAddrStr string, segments []string, m uint8, bdID uint32, minSegments int) (*bpf.HeadendEntry, error) {
+// buildL2HeadendEntry builds an L2 entry with mode m and bridge domain
+// bdID. With encaps the data plane puts the entry's own source and segments
+// into the packets it sends, so they must name SRv6 nodes and there must be
+// a segment. Without it nothing reads them, and any value an earlier
+// version took still passes.
+func buildL2HeadendEntry(srcAddrStr string, segments []string, m uint8, bdID uint32, encaps bool) (*bpf.HeadendEntry, error) {
 	if bdID > maxBdID {
 		return nil, fmt.Errorf("bd_id %d out of range (max %d)", bdID, maxBdID)
 	}
-	srcAddr, err := parseSRv6Addr("src_addr", srcAddrStr)
+	parseSrc, parseSegs := bpf.ParseIPv6, bpf.ParseSegments
+	if encaps {
+		parseSrc = func(s string) ([bpf.IPv6AddrLen]uint8, error) { return parseSRv6Addr("src_addr", s) }
+		parseSegs = func(s []string) ([bpf.MaxSegments][bpf.IPv6AddrLen]uint8, uint8, error) {
+			return parseSRv6Segments(s, 1)
+		}
+	}
+	srcAddr, err := parseSrc(srcAddrStr)
 	if err != nil {
 		return nil, err
 	}
-	segs, numSegments, err := parseSRv6Segments(segments, minSegments)
+	segs, numSegments, err := parseSegs(segments)
 	if err != nil {
 		return nil, err
 	}
@@ -377,9 +387,9 @@ func buildL2HeadendEntry(srcAddrStr string, segments []string, m uint8, bdID uin
 }
 
 // circuitEntry builds the entry of an L2 circuit. A circuit without a
-// bridge domain encapsulates every frame with its own segments, so it
-// needs one. A circuit in a bridge domain sends with the segments of the
-// BD peers, and may have none.
+// bridge domain encapsulates every frame with its own source and segments.
+// A circuit in a bridge domain sends with those of the BD peers, so its
+// own are not read and may be left out.
 func circuitEntry(headend *v1.HeadendL2) (*bpf.HeadendEntry, error) {
 	if headend.VlanId > maxVLANID {
 		return nil, fmt.Errorf("vlan_id %d out of range (0..%d)", headend.VlanId, maxVLANID)
@@ -388,11 +398,7 @@ func circuitEntry(headend *v1.HeadendL2) (*bpf.HeadendEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	minSegments := 0
-	if headend.BdId == 0 {
-		minSegments = 1
-	}
-	return buildL2HeadendEntry(headend.SrcAddr, headend.Segments, m, headend.BdId, minSegments)
+	return buildL2HeadendEntry(headend.SrcAddr, headend.Segments, m, headend.BdId, headend.BdId == 0)
 }
 
 // protoToEntry converts a protobuf HeadendL2 to a BPF map entry

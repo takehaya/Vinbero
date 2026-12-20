@@ -251,7 +251,13 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 		return "", nil, fmt.Errorf("headend entry for %q has no source address and the daemon has no encap source to lend it",
 			in.GetTriggerPrefix())
 	}
-	if !bpf.IsSRv6NodeAddr(src) {
+	// Only a mode that writes the source into the packet needs it to name
+	// a node; H.Insert keeps the packet's own and F-TEID takes the
+	// session's, so a placeholder there passes as it always did.
+	if !src.Is6() {
+		return "", nil, fmt.Errorf("source address of %q is not IPv6", in.GetTriggerPrefix())
+	}
+	if bpf.HeadendModeReadsSrc(declared) && !bpf.IsSRv6NodeAddr(src) {
 		return "", nil, fmt.Errorf("source address of %q is not an IPv6 node address", in.GetTriggerPrefix())
 	}
 	entry.SrcAddr = src.As16()

@@ -13,8 +13,13 @@ import (
 // PROG_ARRAY of the map has nothing behind.
 var ErrHeadendMode = errors.New("no headend program for this mode")
 
-// headendModeInsert is SRV6_HEADEND_BEHAVIOR_H_INSERT.
-const headendModeInsert = 1
+// The srv6_headend_behavior values this file names.
+const (
+	headendModeInsert    = 1  // H_INSERT
+	headendModeInsertRed = 7  // H_INSERT_RED
+	headendModeGtp4Teid  = 8  // H_M_GTP4_D_TEID
+	headendModeGtp6Teid  = 10 // H_M_GTP6_D_TEID
+)
 
 // headendBuiltinTargets is, for each headend PROG_ARRAY, the built-in
 // program at each mode (the srv6_headend_behavior value the dispatcher
@@ -94,6 +99,19 @@ func MaxHeadendSegments(mode uint32) int {
 		return MaxSegments - 1
 	}
 	return MaxSegments
+}
+
+// HeadendModeReadsSrc reports whether the program of a headend_v4 or
+// headend_v6 entry with mode writes the entry's src_addr into the packet.
+// H.Insert and H.Insert.Red keep the packet's own source, and the F-TEID
+// modes encapsulate with the source of the session they look up. A plugin
+// slot is taken to read it.
+func HeadendModeReadsSrc(mode uint32) bool {
+	switch mode {
+	case headendModeInsert, headendModeInsertRed, headendModeGtp4Teid, headendModeGtp6Teid:
+		return false
+	}
+	return true
 }
 
 // IsSRv6NodeAddr reports whether a can be a segment or the source of an

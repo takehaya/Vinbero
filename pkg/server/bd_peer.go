@@ -184,5 +184,5 @@ func bdPeerEntry(peer *v1.BdPeer) (*bpf.HeadendEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildL2HeadendEntry(peer.SrcAddr, peer.Segments, m, peer.BdId, 1)
+	return buildL2HeadendEntry(peer.SrcAddr, peer.Segments, m, peer.BdId, true)
 }
