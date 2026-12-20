@@ -124,10 +124,10 @@ func fillMUPSIDStructure(mr bgp.MUPRoute, locators *locator.Manager, layout mupS
 // sidStructureFromLocators derives the RFC 9252 SID Structure for an SRv6
 // service SID from the registered locator it was allocated from, or else the
 // longest one that contains it (zero when no locator matches). The binding
-// comes first because a nested locator may also contain the SID. ArgumentLen is the behavior's actual argument width
-// (RFC 9252 3.2.1.1); the lengths need not sum to 128, so a uSID locator
-// correctly advertises 32/16/16/0 with the container tail outside the
-// structure.
+// comes first because a nested locator may also contain the SID. ArgumentLen
+// is the behavior's actual argument width (RFC 9252 3.2.1.1); the lengths
+// need not sum to 128, so a uSID locator correctly advertises 32/16/16/0
+// with the container tail outside the structure.
 func sidStructureFromLocators(sidStr string, locators *locator.Manager) bgp.SIDStructure {
 	if locators == nil || sidStr == "" {
 		return bgp.SIDStructure{}

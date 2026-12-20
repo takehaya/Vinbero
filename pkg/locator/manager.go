@@ -154,9 +154,9 @@ func (m *Manager) Get(name string) (Locator, bool) {
 }
 
 // FindByContaining returns the registered locator whose Prefix covers addr,
-// or ok=false when no locator owns it. When nested locator prefixes cover addr the longest
-// prefix wins, so the derived structure does not flap with map iteration
-// order; longest-match alone is deterministic because two
+// or ok=false when no locator owns it. When nested locator prefixes cover
+// addr the longest prefix wins, so the result does not flap with map
+// iteration order; longest-match alone is deterministic because two
 // same-length prefixes containing the same addr would be the same prefix,
 // which Add rejects.
 func (m *Manager) FindByContaining(addr netip.Addr) (Locator, bool) {
@@ -183,14 +183,18 @@ func (m *Manager) findByContainingLocked(addr netip.Addr) (Locator, bool) {
 
 // LocatorOfSID returns the locator sid was allocated from, or the longest one
 // that contains it when no allocation is recorded. Nested locators may both
-// contain a SID, and only the record tells which one it belongs to.
+// contain a SID, and only the record tells which one it belongs to: ok is
+// false when it names a locator that is not registered (a restored SID
+// reservation may precede its locator), not another locator's layout.
 func (m *Manager) LocatorOfSID(sid netip.Addr) (Locator, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if b, ok := m.bindings.Lookup(sid); ok {
-		if e, ok := m.entries[b.LocatorName]; ok {
-			return *e.loc, true
+		e, ok := m.entries[b.LocatorName]
+		if !ok {
+			return Locator{}, false
 		}
+		return *e.loc, true
 	}
 	return m.findByContainingLocked(sid)
 }

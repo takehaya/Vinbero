@@ -2,6 +2,7 @@ package locator
 
 import (
 	"errors"
+	"net/netip"
 	"sync"
 	"testing"
 )
@@ -144,5 +145,32 @@ func TestSIDReservationsShareAllocationLock(t *testing.T) {
 	wg.Wait()
 	if got := m.bindings.ListByLocator(loc.Name); len(got) != 0 {
 		t.Fatalf("leaked bindings: %v", got)
+	}
+}
+
+// A restored reservation may precede its locator. LocatorOfSID must not
+// answer with a nested locator that is registered and also contains the SID.
+func TestLocatorOfSID_ReservationBeforeItsLocator(t *testing.T) {
+	mk := func(name, prefix string, block, node, arg uint8) Locator {
+		return Locator{Name: name, Prefix: netip.MustParsePrefix(prefix), BlockLen: block, NodeLen: node, FunctionLen: 16,
+			ArgumentLen: arg, Behavior: BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe}
+	}
+	a, b := mk("A", "fd00:1:2::/48", 32, 16, 64), mk("B", "fd00:1:2:10::/64", 48, 16, 48)
+	m := NewManager()
+	if err := m.RestoreSIDReservations([]SIDReservation{{Key: "k", Locator: a, Function: 0x10}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Add(&b); err != nil {
+		t.Fatal(err)
+	}
+	sid := netip.MustParseAddr("fd00:1:2:10::")
+	if got, ok := m.LocatorOfSID(sid); ok {
+		t.Errorf("LocatorOfSID before A is registered = %q, want none", got.Name)
+	}
+	if err := m.Add(&a); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := m.LocatorOfSID(sid); !ok || got.Name != "A" {
+		t.Errorf("LocatorOfSID = %q, %v; want A", got.Name, ok)
 	}
 }
