@@ -16,7 +16,8 @@ import (
 
 // testSection is one section of a crafted ELF. size overrides the size the
 // header declares; align defaults to 8. symbol and symbols override the name
-// and the number of its symbols.
+// and the number of its symbols; local makes them static, and symbolOther
+// sets their visibility.
 type testSection struct {
 	name  string
 	typ   elf.SectionType
@@ -29,6 +30,8 @@ type testSection struct {
 	symbols     int
 	symbolValue uint64
 	symbolSize  uint64
+	local       bool
+	symbolOther elf.SymVis
 }
 
 // buildELF writes a little-endian BPF ELF with the given sections, plus an
@@ -54,10 +57,14 @@ func buildELF(t *testing.T, sections ...testSection) []byte {
 		if s.flags&elf.SHF_EXECINSTR != 0 {
 			typ = elf.STT_FUNC
 		}
+		bind := elf.STB_GLOBAL
+		if s.local {
+			bind = elf.STB_LOCAL
+		}
 		var buf bytes.Buffer
 		mustWrite(t, &buf, elf.Sym64{
 			Name: addString(cmp.Or(s.symbol, "sym_"+s.name)), Shndx: uint16(i + 1),
-			Info: elf.ST_INFO(elf.STB_GLOBAL, typ), Value: s.symbolValue, Size: s.symbolSize,
+			Info: elf.ST_INFO(bind, typ), Other: uint8(s.symbolOther), Value: s.symbolValue, Size: s.symbolSize,
 		})
 		symtab = append(symtab, bytes.Repeat(buf.Bytes(), max(s.symbols, 1))...)
 	}
@@ -338,6 +345,32 @@ func TestLoadPluginCollectionSpec_RefusesCopies(t *testing.T) {
 	}
 }
 
+// The parser makes no variable of a static, hidden or compiler-internal
+// symbol and copies no types for it, however often BTF lists it.
+func TestLoadPluginCollectionSpec_SkippedVariablesCostNothing(t *testing.T) {
+	u32 := &btf.Int{Name: "u32", Size: 4}
+	members := slices.Repeat([]btf.Member{{Name: "m", Type: u32}}, 9000)
+	for _, c := range []struct {
+		name string
+		sec  testSection
+	}{
+		{"static", testSection{symbol: "v", local: true}},
+		{"hidden", testSection{symbol: "v", symbolOther: elf.STV_HIDDEN}},
+		{"internal", testSection{symbol: ".v"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			v := btf.VarSecinfo{Size: 4, Type: &btf.Var{Name: c.sec.symbol, Linkage: btf.StaticVar,
+				Type: &btf.Struct{Name: "s", Size: 4, Members: members}}}
+			datasec := &btf.Datasec{Name: ".data", Size: 4, Vars: slices.Repeat([]btf.VarSecinfo{v}, 400)}
+			data := c.sec
+			data.name, data.typ, data.data, data.symbolSize = ".data", elf.SHT_PROGBITS, make([]byte, 4), 4
+			if _, err := LoadPluginCollectionSpec(buildELF(t, btfSection(t, datasec), data)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // Each half of "two kinds together" passes on its own.
 func TestLoadPluginCollectionSpec_CopiesWithinBudget(t *testing.T) {
 	for _, sec := range []testSection{
@@ -348,7 +381,7 @@ func TestLoadPluginCollectionSpec_CopiesWithinBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := checkPluginSymbols(f, &copyBudget{left: maxPluginCopiedSize}); err != nil {
+		if _, err := checkPluginSymbols(f, &copyBudget{left: maxPluginCopiedSize}); err != nil {
 			t.Error(err)
 		}
 	}

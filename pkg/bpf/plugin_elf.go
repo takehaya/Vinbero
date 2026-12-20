@@ -91,7 +91,8 @@ func checkPluginELF(raw []byte) error {
 	if err := checkPluginSections(f); err != nil {
 		return err
 	}
-	if err := checkPluginSymbols(f, &copies); err != nil {
+	variableNames, err := checkPluginSymbols(f, &copies)
+	if err != nil {
 		return err
 	}
 	typesSize, err := checkPluginTypes(f, &copies)
@@ -110,7 +111,7 @@ func checkPluginELF(raw []byte) error {
 	if err != nil {
 		return fmt.Errorf("load BTF: %w", err)
 	}
-	if err := checkPluginVariables(f, types, typesSize, &copies); err != nil {
+	if err := checkPluginVariables(f, types, variableNames, typesSize, &copies); err != nil {
 		return err
 	}
 	if err := checkPluginMapDefs(f, types); err != nil {
@@ -179,26 +180,28 @@ func checkPluginSectionNames(raw []byte, copies *copyBudget) error {
 
 // checkPluginSymbols bounds the symbol names and the code the parser copies
 // for each program, and checks that variables lie inside their section: the
-// daemon writes its constants to where the symbol says.
-func checkPluginSymbols(f *elf.File, copies *copyBudget) error {
+// daemon writes its constants to where the symbol says. It returns the names
+// the parser may make variables of.
+func checkPluginSymbols(f *elf.File, copies *copyBudget) (map[string]bool, error) {
 	symtab := f.SectionByType(elf.SHT_SYMTAB)
 	if symtab == nil {
-		return nil // the parser refuses the ELF
+		return nil, nil // the parser refuses the ELF
 	}
 	if int(symtab.Link) >= len(f.Sections) || f.Sections[symtab.Link].Type != elf.SHT_STRTAB {
-		return fmt.Errorf("the symbol table has no string table")
+		return nil, fmt.Errorf("the symbol table has no string table")
 	}
 	names, err := f.Sections[symtab.Link].Data()
 	if err != nil {
-		return fmt.Errorf("read the symbol names: %w", err)
+		return nil, fmt.Errorf("read the symbol names: %w", err)
 	}
 	if err := copies.take("symbol names", elfNameCopies*int(symtab.Size/elf.Sym64Size), longestString(names)); err != nil {
-		return err
+		return nil, err
 	}
 	symbols, err := f.Symbols()
 	if err != nil {
-		return fmt.Errorf("read the symbols: %w", err)
+		return nil, fmt.Errorf("read the symbols: %w", err)
 	}
+	variables := map[string]bool{}
 	programs := 0
 	for _, sym := range symbols {
 		if int(sym.Section) >= len(f.Sections) {
@@ -208,8 +211,14 @@ func checkPluginSymbols(f *elf.File, copies *copyBudget) error {
 		if isProgramSymbol(sec, sym) {
 			programs++
 		}
-		if isPluginDataSection(sec.Name) && (sym.Value > sec.Size || sym.Size > sec.Size-sym.Value) {
-			return fmt.Errorf("symbol %q does not fit in section %q", sym.Name, sec.Name)
+		if !isPluginDataSection(sec.Name) {
+			continue
+		}
+		if sym.Value > sec.Size || sym.Size > sec.Size-sym.Value {
+			return nil, fmt.Errorf("symbol %q does not fit in section %q", sym.Name, sec.Name)
+		}
+		if isVariableSymbol(sym) {
+			variables[sym.Name] = true
 		}
 	}
 	code := 0
@@ -218,7 +227,17 @@ func checkPluginSymbols(f *elf.File, copies *copyBudget) error {
 			code += int(sec.Size)
 		}
 	}
-	return copies.take("programs", programs, code*parsedCodeFactor)
+	return variables, copies.take("programs", programs, code*parsedCodeFactor)
+}
+
+// isVariableSymbol reports whether the parser makes a variable of sym, a
+// symbol in a data section: it skips static, hidden and compiler-internal
+// ones.
+func isVariableSymbol(sym elf.Symbol) bool {
+	bind, visibility := elf.ST_BIND(sym.Info), elf.ST_VISIBILITY(sym.Other)
+	return (bind == elf.STB_GLOBAL || bind == elf.STB_WEAK) &&
+		visibility != elf.STV_HIDDEN && visibility != elf.STV_INTERNAL &&
+		!strings.HasPrefix(sym.Name, ".")
 }
 
 // isProgramSymbol reports whether the parser may make a program of sym.
@@ -243,10 +262,11 @@ func isPluginDataSection(name string) bool {
 }
 
 // checkPluginVariables bounds the types the parser copies for each variable
-// BTF lists in a data section. The list is walked again for each section of
+// BTF lists in a data section under the name of a variable symbol (names);
+// the parser skips the others. The list is walked again for each section of
 // that name. typesSize, the size of all types, stands for those a variable
 // refers to.
-func checkPluginVariables(f *elf.File, types *btf.Spec, typesSize int, copies *copyBudget) error {
+func checkPluginVariables(f *elf.File, types *btf.Spec, names map[string]bool, typesSize int, copies *copyBudget) error {
 	perSection := map[string]int{}
 	variables := 0
 	for _, sec := range f.Sections {
@@ -261,13 +281,24 @@ func checkPluginVariables(f *elf.File, types *btf.Spec, typesSize int, copies *c
 				return fmt.Errorf("find %s in BTF: %w", sec.Name, err)
 			}
 			if err == nil {
-				count = len(vars.Vars)
+				count = countVariables(vars, names)
 			}
 			perSection[sec.Name] = count
 		}
 		variables += count
 	}
 	return copies.take("variables", variables, typesSize)
+}
+
+// countVariables counts the variables of vars that are named in names.
+func countVariables(vars *btf.Datasec, names map[string]bool) int {
+	count := 0
+	for _, v := range vars.Vars {
+		if names[v.Type.TypeName()] {
+			count++
+		}
+	}
+	return count
 }
 
 // checkPluginTypes bounds the types in .BTF and the strings they and the CO-RE
