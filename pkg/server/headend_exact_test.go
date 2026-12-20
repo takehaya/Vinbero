@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -21,7 +22,7 @@ func TestHeadendGetAndDeleteExactPrefix(t *testing.T) {
 		name           string
 		create         func(prefix string) error
 		get            func(prefix string) error
-		del            func(prefix string) (*v1.OperationError, []string)
+		del            func(prefix string) (*v1.OperationError, []string, error)
 		broad, covered string
 	}
 	v4 := NewHeadendv4Server(m, nil)
@@ -33,7 +34,7 @@ func TestHeadendGetAndDeleteExactPrefix(t *testing.T) {
 				resp, err := v4.Headendv4Create(ctx, connect.NewRequest(&v1.Headendv4CreateRequest{Headendv4S: []*v1.Headendv4{
 					{Mode: hEncaps, TriggerPrefix: p, SrcAddr: "fc00::1", Segments: segs("fc00:2::1")}}}))
 				if err == nil && len(resp.Msg.Errors) > 0 {
-					t.Fatalf("create %s: %v", p, resp.Msg.Errors)
+					return fmt.Errorf("create %s: %v", p, resp.Msg.Errors)
 				}
 				return err
 			},
@@ -41,15 +42,15 @@ func TestHeadendGetAndDeleteExactPrefix(t *testing.T) {
 				_, err := v4.Headendv4Get(ctx, connect.NewRequest(&v1.Headendv4GetRequest{TriggerPrefix: p}))
 				return err
 			},
-			del: func(p string) (*v1.OperationError, []string) {
+			del: func(p string) (*v1.OperationError, []string, error) {
 				resp, err := v4.Headendv4Delete(ctx, connect.NewRequest(&v1.Headendv4DeleteRequest{TriggerPrefixes: []string{p}}))
 				if err != nil {
-					t.Fatal(err)
+					return nil, nil, err
 				}
 				if len(resp.Msg.Errors) > 0 {
-					return resp.Msg.Errors[0], resp.Msg.DeletedTriggerPrefixes
+					return resp.Msg.Errors[0], resp.Msg.DeletedTriggerPrefixes, nil
 				}
-				return nil, resp.Msg.DeletedTriggerPrefixes
+				return nil, resp.Msg.DeletedTriggerPrefixes, nil
 			},
 		},
 		{
@@ -58,7 +59,7 @@ func TestHeadendGetAndDeleteExactPrefix(t *testing.T) {
 				resp, err := v6.Headendv6Create(ctx, connect.NewRequest(&v1.Headendv6CreateRequest{Headendv6S: []*v1.Headendv6{
 					{Mode: hEncaps, TriggerPrefix: p, SrcAddr: "fc00::1", Segments: segs("fc00:2::1")}}}))
 				if err == nil && len(resp.Msg.Errors) > 0 {
-					t.Fatalf("create %s: %v", p, resp.Msg.Errors)
+					return fmt.Errorf("create %s: %v", p, resp.Msg.Errors)
 				}
 				return err
 			},
@@ -66,15 +67,15 @@ func TestHeadendGetAndDeleteExactPrefix(t *testing.T) {
 				_, err := v6.Headendv6Get(ctx, connect.NewRequest(&v1.Headendv6GetRequest{TriggerPrefix: p}))
 				return err
 			},
-			del: func(p string) (*v1.OperationError, []string) {
+			del: func(p string) (*v1.OperationError, []string, error) {
 				resp, err := v6.Headendv6Delete(ctx, connect.NewRequest(&v1.Headendv6DeleteRequest{TriggerPrefixes: []string{p}}))
 				if err != nil {
-					t.Fatal(err)
+					return nil, nil, err
 				}
 				if len(resp.Msg.Errors) > 0 {
-					return resp.Msg.Errors[0], resp.Msg.DeletedTriggerPrefixes
+					return resp.Msg.Errors[0], resp.Msg.DeletedTriggerPrefixes, nil
 				}
-				return nil, resp.Msg.DeletedTriggerPrefixes
+				return nil, resp.Msg.DeletedTriggerPrefixes, nil
 			},
 		},
 	} {
@@ -85,13 +86,21 @@ func TestHeadendGetAndDeleteExactPrefix(t *testing.T) {
 			if err := f.get(f.covered); connect.CodeOf(err) != connect.CodeNotFound {
 				t.Errorf("Get(%s) with only %s present: err = %v, want NotFound", f.covered, f.broad, err)
 			}
-			if opErr, deleted := f.del(f.covered); opErr == nil || !isNotFound(opErr) || len(deleted) != 0 {
+			opErr, deleted, err := f.del(f.covered)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if opErr == nil || !isNotFound(opErr) || len(deleted) != 0 {
 				t.Errorf("Delete(%s): error %v, deleted %v; want a not-found error", f.covered, opErr, deleted)
 			}
 			if err := f.get(f.broad); err != nil {
 				t.Errorf("Get(%s) after deleting %s: %v", f.broad, f.covered, err)
 			}
-			if opErr, deleted := f.del(f.broad); opErr != nil || len(deleted) != 1 {
+			opErr, deleted, err = f.del(f.broad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if opErr != nil || len(deleted) != 1 {
 				t.Errorf("Delete(%s): error %v, deleted %v; want it deleted", f.broad, opErr, deleted)
 			}
 			if err := f.get(f.broad); connect.CodeOf(err) != connect.CodeNotFound {
