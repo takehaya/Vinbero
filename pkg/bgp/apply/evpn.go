@@ -73,14 +73,17 @@ type evpnPeerKey struct {
 	sid  string
 }
 
-// evpnFdbKey is the stable identity of an RT2 NLRI ({RD, EthernetTag, MAC}),
-// used as a reverse index so a withdrawal -- whose path attributes (route
-// targets, Prefix-SID) may be absent -- can still find the bridge domain and
-// peer the advertisement installed.
+// evpnFdbKey is the stable identity of an RT2 NLRI ({RD, EthernetTag, MAC,
+// IP}), used as a reverse index so a withdrawal -- whose path attributes
+// (route targets, Prefix-SID) may be absent -- can still find the bridge
+// domain and peer the advertisement installed. ip is "" for a MAC-only route:
+// a PE may advertise that one and one per host address, and each of them
+// backs the MAC on its own.
 type evpnFdbKey struct {
 	rd   string
 	etag uint32
 	mac  string
+	ip   string
 }
 
 type evpnPeerState struct {
@@ -106,6 +109,11 @@ type evpnFdbState struct {
 	// indexed: there is no segment to converge off.
 	esi [bpf.ESILen]byte
 	pe  string
+}
+
+// dpKey is the FDB entry the contribution stands behind.
+func (st evpnFdbState) dpKey() macDPKey {
+	return macDPKey{bdID: st.bdID, mac: st.mac.String()}
 }
 
 // esMemberKey identifies one PE's contribution to one Ethernet Segment.
@@ -179,6 +187,9 @@ type evpnTable struct {
 	eviAD       map[evpnEviADKey]eviADState
 	esDests     map[esDestKey]*esDest
 	macContribs map[macDPKey]map[evpnFdbKey]struct{}
+	// fdbFrom names the contribution each shared FDB entry was last written
+	// from, so the withdrawal of another one leaves the entry alone.
+	fdbFrom map[macDPKey]evpnFdbKey
 	// esWithdrawn marks a {ESI, PE} whose per-ES A-D was withdrawn while an
 	// aliasing group still covered its MACs, so a later dissolve knows to
 	// finish the mass withdraw for them instead of pointing them back at
@@ -219,6 +230,7 @@ func newEVPNTable() *evpnTable {
 		eviAD:       make(map[evpnEviADKey]eviADState),
 		esDests:     make(map[esDestKey]*esDest),
 		macContribs: make(map[macDPKey]map[evpnFdbKey]struct{}),
+		fdbFrom:     make(map[macDPKey]evpnFdbKey),
 		esWithdrawn: make(map[esMemberKey]struct{}),
 		esPending:   make(map[esDestKey]struct{}),
 	}
@@ -363,7 +375,7 @@ func (a *Applier) applyEVPNMacIP(r *bgp.EVPNRoute, withdraw bool) {
 		a.logger.Warn("EVPN RT2 has no MAC; skipping", zap.String("rd", r.RD))
 		return
 	}
-	fk := evpnFdbKey{rd: r.RD, etag: r.EthernetTag, mac: r.MAC}
+	fk := evpnFdbKey{rd: r.RD, etag: r.EthernetTag, mac: r.MAC, ip: r.IPAddr}
 
 	if withdraw {
 		// A withdrawal may carry no route targets, so the bridge domain and
@@ -453,17 +465,16 @@ func (a *Applier) applyEVPNMacIP(r *bgp.EVPNRoute, withdraw bool) {
 	if d := a.evpn.esDests[esDestKey{bdID: bdID, esi: r.ESI}]; d != nil && d.active {
 		fdbIdx = d.peerIdx
 	}
-	fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: fdbIdx, BdId: bdID, Esi: r.ESI}
-	if err := a.fdbBd.CreateFdbOwned(bdID, mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
+	st := evpnFdbState{bdID: bdID, mac: mac, peer: pk, esi: r.ESI, pe: r.NextHop}
+	if err := a.writeEVPNFdb(fk, st, fdbIdx); err != nil {
 		a.evpnUnwritten()
 		a.logger.Error("install EVPN FDB", zap.String("mac", r.MAC), zap.Error(err))
 		a.rollbackEVPNPeerOnFDBError(bdID, pk)
 		return
 	}
-	st := evpnFdbState{bdID: bdID, mac: mac, peer: pk, esi: r.ESI, pe: r.NextHop}
 	a.evpn.fdb[fk] = st
 	a.indexMACByES(fk, st)
-	mk := macDPKey{bdID: bdID, mac: mac.String()}
+	mk := st.dpKey()
 	if a.evpn.macContribs[mk] == nil {
 		a.evpn.macContribs[mk] = make(map[evpnFdbKey]struct{})
 	}
@@ -576,22 +587,35 @@ func (a *Applier) unindexMACByES(fk evpnFdbKey, st evpnFdbState) {
 	}
 }
 
+// writeEVPNFdb writes the FDB entry of contribution fk, pointing at bd_peer
+// idx, and records that the entry is from it. Caller holds evpnMu.
+func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16) error {
+	fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: idx, BdId: st.bdID, Esi: st.esi}
+	if err := a.fdbBd.CreateFdbOwned(st.bdID, st.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
+		return err
+	}
+	a.evpn.fdbFrom[st.dpKey()] = fk
+	return nil
+}
+
 // withdrawEVPNMac removes one RT2's contribution to the FDB and releases its
 // peer reference, deleting the bd_peer when the last MAC stops referencing
 // it.
 //
 // The data-plane key {bd, MAC} is shared: with all-active multi-homing every
-// attached PE advertises the MAC under its own RD, so several fdb-ledger
-// entries stand behind one FDB entry. The entry is deleted only with the
-// last contribution; while others survive it is re-installed from one of
-// them, so a single PE's withdrawal can no longer tear down a MAC the
-// remaining PEs still back. Caller holds evpnMu.
+// attached PE advertises the MAC under its own RD, and one PE may advertise
+// it alone and with each host address, so several fdb-ledger entries stand
+// behind one FDB entry. The entry is deleted only with the last contribution.
+// While others survive it stays as it is if it was written from one of them,
+// and is re-installed from one of them otherwise, so a single withdrawal can
+// not tear down a MAC the remaining routes still back. Caller holds evpnMu.
 func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) {
-	mk := macDPKey{bdID: st.bdID, mac: st.mac.String()}
-	if sfk, sst, ok := a.survivingContrib(mk, fk); ok {
+	mk := st.dpKey()
+	if a.fdbFromOther(mk, fk) {
+		// Nothing to write.
+	} else if sfk, sst, ok := a.survivingContrib(mk, fk, st); ok {
 		if idx, resolvable := a.fdbTargetIndex(sst); resolvable {
-			fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: idx, BdId: sst.bdID, Esi: sst.esi}
-			if err := a.fdbBd.CreateFdbOwned(sst.bdID, sst.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
+			if err := a.writeEVPNFdb(sfk, sst, idx); err != nil {
 				// The FDB entry still points at the withdrawn contribution's
 				// target. Keep every ledger so a later retry can hand off.
 				a.logger.Error("hand EVPN MAC to surviving PE",
@@ -618,6 +642,7 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) {
 		delete(contribs, fk)
 		if len(contribs) == 0 {
 			delete(a.evpn.macContribs, mk)
+			delete(a.evpn.fdbFrom, mk)
 		}
 	}
 	a.unindexMACByES(fk, st)

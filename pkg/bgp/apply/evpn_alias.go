@@ -920,8 +920,7 @@ func (a *Applier) teardownESDest(dk esDestKey, d *esDest) bool {
 func (a *Applier) repointSegmentMacs(dk esDestKey, toIdx uint16) bool {
 	ok := true
 	a.forEachSegmentMac(dk, func(fk evpnFdbKey, st evpnFdbState) {
-		fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: toIdx, BdId: st.bdID, Esi: st.esi}
-		if err := a.fdbBd.CreateFdbOwned(st.bdID, st.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
+		if err := a.writeEVPNFdb(fk, st, toIdx); err != nil {
 			a.logger.Error("repoint EVPN MAC to ES peer",
 				zap.String("mac", st.mac.String()), zap.Error(err))
 			ok = false
@@ -954,17 +953,17 @@ func (a *Applier) sweepSegmentMacs(dk esDestKey) bool {
 		// The data-plane key is shared across the MAC's contributions;
 		// write it once, from the deterministic representative, so the
 		// post-dissolve target does not depend on map iteration order.
-		mk := macDPKey{bdID: st.bdID, mac: st.mac.String()}
+		mk := st.dpKey()
 		if _, done := handled[mk]; done {
 			return
 		}
 		handled[mk] = struct{}{}
-		_, repSt, found := a.pickContrib(mk, func(_ evpnFdbKey, cst evpnFdbState) bool {
+		repKey, repSt, found := a.pickContrib(mk, func(_ evpnFdbKey, cst evpnFdbState) bool {
 			_, w := a.evpn.esWithdrawn[esMemberKey{esi: cst.esi, pe: cst.pe}]
 			return w
 		})
 		if !found {
-			repSt = st
+			repKey, repSt = fk, st
 		}
 		ps, resolvable := a.evpn.peers[repSt.peer]
 		if !resolvable {
@@ -975,8 +974,7 @@ func (a *Applier) sweepSegmentMacs(dk esDestKey) bool {
 			ok = false
 			return
 		}
-		fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: ps.index, BdId: repSt.bdID, Esi: repSt.esi}
-		if err := a.fdbBd.CreateFdbOwned(repSt.bdID, repSt.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
+		if err := a.writeEVPNFdb(repKey, repSt, ps.index); err != nil {
 			a.logger.Error("repoint EVPN MAC to per-PE peer",
 				zap.String("mac", repSt.mac.String()), zap.Error(err))
 			ok = false
@@ -1020,7 +1018,7 @@ func (a *Applier) freeESPeerIndex(bdID uint16) uint16 {
 }
 
 // pickContrib selects a contribution of the shared {bd, MAC} data-plane
-// key, deterministically (lowest {rd, etag}) so every caller converges on
+// key, deterministically (lowest {rd, etag, ip}) so every caller converges on
 // the same one regardless of map iteration order. Contributions for which
 // skip returns true are not considered.
 func (a *Applier) pickContrib(mk macDPKey, skip func(evpnFdbKey, evpnFdbState) bool) (evpnFdbKey, evpnFdbState, bool) {
@@ -1034,7 +1032,7 @@ func (a *Applier) pickContrib(mk macDPKey, skip func(evpnFdbKey, evpnFdbState) b
 		if !ok || skip(fk, st) {
 			continue
 		}
-		if !found || fk.rd < best.rd || (fk.rd == best.rd && fk.etag < best.etag) {
+		if !found || cmp.Or(cmp.Compare(fk.rd, best.rd), cmp.Compare(fk.etag, best.etag), cmp.Compare(fk.ip, best.ip)) < 0 {
 			best, bestSt, found = fk, st, true
 		}
 	}
@@ -1042,9 +1040,25 @@ func (a *Applier) pickContrib(mk macDPKey, skip func(evpnFdbKey, evpnFdbState) b
 }
 
 // survivingContrib picks the contribution that re-installs a shared {bd,
-// MAC} FDB entry after another contribution withdraws.
-func (a *Applier) survivingContrib(mk macDPKey, withdrawn evpnFdbKey) (evpnFdbKey, evpnFdbState, bool) {
-	return a.pickContrib(mk, func(fk evpnFdbKey, _ evpnFdbState) bool { return fk == withdrawn })
+// MAC} FDB entry after contribution fk withdraws. One behind the same bd_peer
+// comes first: a PE that withdraws the MAC with one host address and still
+// advertises it otherwise keeps it.
+func (a *Applier) survivingContrib(mk macDPKey, fk evpnFdbKey, st evpnFdbState) (evpnFdbKey, evpnFdbState, bool) {
+	if sfk, sst, ok := a.pickContrib(mk, func(k evpnFdbKey, s evpnFdbState) bool { return k == fk || s.peer != st.peer }); ok {
+		return sfk, sst, true
+	}
+	return a.pickContrib(mk, func(k evpnFdbKey, _ evpnFdbState) bool { return k == fk })
+}
+
+// fdbFromOther reports whether the FDB entry of mk was last written from a
+// contribution that is still in the ledger and is not fk.
+func (a *Applier) fdbFromOther(mk macDPKey, fk evpnFdbKey) bool {
+	from, written := a.evpn.fdbFrom[mk]
+	if !written || from == fk {
+		return false
+	}
+	_, held := a.evpn.fdb[from]
+	return held
 }
 
 // fdbTargetIndex resolves where a contribution's FDB entry should point: the

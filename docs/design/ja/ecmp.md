@@ -162,7 +162,7 @@ group の置き場所は既存の bd_peer 機構を再利用します。`{bridge
 
 group の member は、per-EVI A-D を広告している PE のうち、per-ES A-D で all-active を宣言している PE の per-EVI SID です。member 集合は経路 state (`eviAD` / `esAD` の台帳) から reconcile のたびに導出し、SID で決定的に sort、同一 SID (anycast) は dedupe、データプレーンの上限 8 で cap します。L3VPN の `vpngroup` と同じ判断です。group_id は `0x80000000` 以上を EVPN 用に区切り、L3VPN 側の allocator と衝突しないようにします。owner は `OwnerBGPEVPNGroup` で、再起動時に前世代の group を sweep してから rib replay で再構築します。
 
-FDB が特定の PE でなく segment を指すことは、multi-PE same-MAC の withdraw 欠陥の修正でもあります。all-active では複数 PE が同じ MAC を各自の RD で広告しますが、データプレーンの key `{bd, MAC}` は 1 つしかありません。従来は最初の 1 PE の withdraw が共有エントリごと消していました。今は contribution を `{bd, MAC}` ごとに数え、最後の contribution が消えたときだけ FDB を削除します。aliasing が無い形 (ESI ゼロや A-D 不在) で複数 PE が同じ MAC を広告していた場合は、生き残った contribution から決定的に選んだ 1 つで FDB を再 install します。
+FDB が特定の PE でなく segment を指すことは、multi-PE same-MAC の withdraw 欠陥の修正でもあります。all-active では複数 PE が同じ MAC を各自の RD で広告しますが、データプレーンの key `{bd, MAC}` は 1 つしかありません。従来は最初の 1 PE の withdraw が共有エントリごと消していました。今は contribution を `{bd, MAC}` ごとに数え、最後の contribution が消えたときだけ FDB を削除します。aliasing が無い形 (ESI ゼロや A-D 不在) で複数 PE が同じ MAC を広告していた場合、FDB を書いた contribution が消えたときは、生き残った contribution から決定的に選んだ 1 つで FDB を再 install します。
 
 L2 経路は従来 flow hash を計算していなかったので、`try_l2_headend` に `ecmp_flow_hash_l2` を足しました。payload が IP なら inner の 5-tuple を hash し (VLAN は 2 段まで剥いで L3 offset を出します)、ARP のような非 IP frame は MAC pair + ethertype に fallback します。この hash は path 選択と outer flow label の両方に使うため、H.Encaps.L2 の encap も outer flow label を刻むようになり、underlay の ECMP が PE ペア間で分散できます。
 
