@@ -215,7 +215,8 @@ func lookupHeadendExact[K comparable](main *ebpf.Map, key *K, family string) (*H
 // kernel whose NextKey is not exact (lpmNextKeyExact) may take a key that
 // is not stored for a stored one, but never the reverse, so there a key
 // it finds is confirmed by a walk of the keys and a key it does not find
-// is absent: an owner record without an entry costs no walk.
+// is absent and costs no walk. An owner record without an entry costs a
+// walk only where NextKey takes its key for a stored one.
 func headendKeyPresent[K comparable](main *ebpf.Map, key *K) (bool, error) {
 	present, err := headendKeyNext(main, key)
 	if err != nil || !present || lpmNextKeyExact() {
