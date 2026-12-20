@@ -390,9 +390,9 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 	} else if lcAttr != nil {
 		attrs = append(attrs, lcAttr)
 	}
-	nh, err := netip.ParseAddr(r.NextHop)
+	nh, err := bgp.ValidateIPv6NextHop(r.NextHop)
 	if err != nil {
-		return nil, fmt.Errorf("parse nexthop %q: %w", r.NextHop, err)
+		return nil, fmt.Errorf("next hop %w", err)
 	}
 	mpReach, err := gobgppkt.NewPathAttributeMpReachNLRI(family, []gobgppkt.PathNLRI{{NLRI: nlri}}, nh)
 	if err != nil {
@@ -413,9 +413,9 @@ func encodeUnicastPath(r bgp.UnicastRoute) (*apiutil.Path, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build IPv6 NLRI: %w", err)
 	}
-	nh, err := netip.ParseAddr(r.NextHop)
+	nh, err := bgp.ValidateIPv6NextHop(r.NextHop)
 	if err != nil {
-		return nil, fmt.Errorf("parse nexthop %q: %w", r.NextHop, err)
+		return nil, fmt.Errorf("next hop %w", err)
 	}
 	mpReach, err := gobgppkt.NewPathAttributeMpReachNLRI(
 		gobgppkt.RF_IPv6_UC, []gobgppkt.PathNLRI{{NLRI: nlri}}, nh)

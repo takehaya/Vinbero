@@ -117,6 +117,12 @@ service SID は RFC 9252 §4 の transposition で運ばれ、SID の一部が M
 
 逆方向に、Vinbero はローカルの顧客 prefix を service SID 付きの VPN 経路として広報できます。広報した経路は family・prefix・RD の組で識別し、取り消し (withdraw) もこの識別で行います。VPNv4 と VPNv6 は family が違うだけで、同じ仕組みです。
 
+VPN 経路と IPv6 unicast 経路は、BGP に渡す前に値を検査します。合わない経路は広報せず、RPC ではその経路だけのエラーになります。
+
+- VPN 経路の family は `vpnv4` か `vpnv6` だけです。
+- prefix は family と同じ address family で書きます。VPNv4 は IPv4、VPNv6 と IPv6 unicast は IPv6 で、IPv4-mapped 表記 (`::ffff:10.0.0.0/120` など) は受け付けません。NLRI には address family を示す情報がないので、食い違った prefix は peer で別の prefix として読まれるか、UPDATE の解釈に失敗して session が切れます。
+- service SID と next hop は global scope の IPv6 unicast address です。IPv4、IPv4-mapped 表記、`::`、loopback、link-local、multicast、zone 付きの address は受け付けません。MUP の経路の SID と next hop、opaque family の経路の SID にも同じ検査をします。
+
 広報は VRF ごとに行います。auto-advertise は binding の VRF の kernel table を見て、その VRF の RD、export RT、その VRF の End.DT4/DT6 の SID で経路を出します。2 つの VRF が同じ prefix を持っていても、RD が違えば別の経路として広報され、受信側では RT で別々の VRF に入ります。同じ RD を 2 つの VRF に付けると、同じ prefix の経路は BGP で 1 つになるので、VRF ごとに別の RD を使います。
 
 binding の `endpoint_behavior` は、auto-advertise が経路に付ける service SID の出所を決めます。0 (既定) は上のとおり、`default_locator` から割り当てた End.DT4 / End.DT6 の SID です。0x8000 から 0xFFFE の値は control plane plugin が claim する behavior の codepoint で、その VRF の経路を plugin の SID で広報します ([cplane-plugin.md](cplane-plugin.md#vrf-の-auto-advertise-を-plugin-の-sid-で出す))。それ以外の値は、config の読み込み、`vbctl vrf-bgp bind`、state file からの復元のどれでも拒否します。config には 10 進か `0x` 付きの整数で書きます。小数などの整数でない値も読み込みで拒否します。

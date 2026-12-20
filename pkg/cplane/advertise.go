@@ -718,9 +718,9 @@ func normalizeAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	if r.NextHop == "" {
 		return r, fmt.Errorf("advertise: %s %s has no next hop", r.Family, r.Prefix)
 	}
-	nh, err := netip.ParseAddr(r.NextHop)
+	nh, err := bgp.ValidateIPv6NextHop(r.NextHop)
 	if err != nil {
-		return r, fmt.Errorf("advertise: %s %s next hop %q: %w", r.Family, r.Prefix, r.NextHop, err)
+		return r, fmt.Errorf("advertise: %s %s next hop %w", r.Family, r.Prefix, err)
 	}
 	r.NextHop = nh.String()
 	return r, nil

@@ -29,10 +29,11 @@ import (
 // ValidateIPv6NextHop validates a BGP next hop for an advertised SRv6 route and
 // returns the parsed address. SRv6 VPN / SR Policy / MUP / EVPN transport is
 // IPv6-only, so the next hop must be a specific, routable IPv6 address: empty,
-// IPv4, v4-in-6, and the unspecified address (::) are all rejected. :: in
-// particular would originate a blackhole next hop no receiving PE can forward
-// toward, reachable over the unauthenticated RPC surface. Shared by every
-// advertise path (pkg/bgp/export, pkg/server) so they enforce it identically.
+// IPv4, v4-in-6, and the unspecified address (::) are all rejected. GoBGP
+// replaces :: with the local address of the peering session, which is not
+// what the caller asked for. The wire carries no zone, so an address that
+// names one is rejected too. The encoders of VPN, unicast and MUP routes, the
+// VRF and EVPN exporters and the RPC handlers share it.
 func ValidateIPv6NextHop(nextHop string) (netip.Addr, error) {
 	// Messages are subject-neutral so each caller can prefix the source (e.g.
 	// "bgp.global.next_hop") without repeating the word "next_hop".
@@ -47,7 +48,7 @@ func ValidateIPv6NextHop(nextHop string) (netip.Addr, error) {
 	// reject IPv4 / v4-in-6, and the unspecified (::), loopback (::1),
 	// link-local (fe80::/10), and multicast (ff00::/8) addresses, which would all
 	// originate a route no PE can use.
-	if !a.Is6() || a.Is4In6() || a.IsUnspecified() || a.IsLoopback() ||
+	if !a.Is6() || a.Is4In6() || a.Zone() != "" || a.IsUnspecified() || a.IsLoopback() ||
 		a.IsLinkLocalUnicast() || a.IsMulticast() {
 		return netip.Addr{}, fmt.Errorf("%q must be a routable IPv6 address", nextHop)
 	}

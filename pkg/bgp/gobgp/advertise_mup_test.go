@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -14,6 +15,35 @@ import (
 func sidEqual(t *testing.T, got, want string) bool {
 	t.Helper()
 	return netip.MustParseAddr(got) == netip.MustParseAddr(want)
+}
+
+// All four route types finish in one place, which takes the next hop the other
+// SRv6 routes take.
+func TestEncodeMUPRefusesUnusableNextHop(t *testing.T) {
+	encoders := map[string]struct {
+		encode func(bgp.MUPRoute) (*apiutil.Path, error)
+		route  bgp.MUPRoute
+	}{
+		"ISD":  {encodeMUPISDPath, bgp.MUPRoute{Prefix: "192.0.2.0/24"}},
+		"DSD":  {encodeMUPDSDPath, bgp.MUPRoute{Address: "192.0.2.1"}},
+		"T1ST": {encodeMUPT1STPath, bgp.MUPRoute{Prefix: "10.0.0.2/32", Endpoint: "192.0.2.1"}},
+		"T2ST": {encodeMUPT2STPath, bgp.MUPRoute{Endpoint: "192.0.2.1", TEIDLen: 32}},
+	}
+	for name, tc := range encoders {
+		t.Run(name, func(t *testing.T) {
+			tc.route.RD = "65000:100"
+			for nh, wantErr := range map[string]string{
+				"fd00:1::1": "",
+				"":          "next hop is required",
+				"10.1.1.1":  "must be a routable IPv6 address",
+				"::":        "must be a routable IPv6 address",
+			} {
+				tc.route.NextHop = nh
+				_, err := tc.encode(tc.route)
+				checkValidateError(t, "encode with next hop "+nh, err, wantErr)
+			}
+		})
+	}
 }
 
 // Each encoder is the inverse of decodeMUPRoute: encode a MUPRoute, decode the

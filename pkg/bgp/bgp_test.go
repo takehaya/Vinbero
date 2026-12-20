@@ -83,6 +83,8 @@ func TestValidateIPv6NextHop(t *testing.T) {
 		{in: "::1", wantErr: true},              // loopback
 		{in: "fe80::1", wantErr: true},          // link-local
 		{in: "ff02::1", wantErr: true},          // multicast
+		{in: "fd00:1::1%eth0", wantErr: true},   // zone, not on the wire
+		{in: "::%eth0", wantErr: true},          // :: on the wire
 	}
 	for _, tc := range tests {
 		t.Run(tc.in, func(t *testing.T) {

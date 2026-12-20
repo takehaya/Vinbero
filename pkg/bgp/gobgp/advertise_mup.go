@@ -174,9 +174,9 @@ func mupFinishPath(nlri *gobgppkt.MUPNLRI, r bgp.MUPRoute, withSegmentID bool, s
 		}
 		attrs = append(attrs, psid)
 	}
-	nh, err := netip.ParseAddr(r.NextHop)
+	nh, err := bgp.ValidateIPv6NextHop(r.NextHop)
 	if err != nil {
-		return nil, fmt.Errorf("parse nexthop %q: %w", r.NextHop, err)
+		return nil, fmt.Errorf("next hop %w", err)
 	}
 	// The NLRI constructor set the AFI from the route's address family; the
 	// MP_REACH family and the Path family must match it (RF_MUP_IPv4 vs IPv6).

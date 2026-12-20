@@ -92,7 +92,11 @@ func TestValidateVPNRoute(t *testing.T) {
 		{"too many large communities", func(r *bgp.VPNRoute) {
 			r.LargeCommunities = manyLargeCommunities(bgp.MaxLargeCommunities + 1)
 		}, "limit 32"},
-		{"unparsable next hop", func(r *bgp.VPNRoute) { r.NextHop = "not-an-address" }, "parse nexthop"},
+		{"unparsable next hop", func(r *bgp.VPNRoute) { r.NextHop = "not-an-address" }, "next hop \"not-an-address\" is not a valid IP address"},
+		{"missing next hop", func(r *bgp.VPNRoute) { r.NextHop = "" }, "next hop is required"},
+		{"IPv4 next hop", func(r *bgp.VPNRoute) { r.NextHop = "10.1.1.1" }, "must be a routable IPv6 address"},
+		{"IPv4-mapped next hop", func(r *bgp.VPNRoute) { r.NextHop = "::ffff:10.1.1.1" }, "must be a routable IPv6 address"},
+		{"unspecified next hop", func(r *bgp.VPNRoute) { r.NextHop = "::" }, "must be a routable IPv6 address"},
 	}
 
 	s := newTestSession(t)
@@ -124,7 +128,11 @@ func TestValidateUnicastRoute(t *testing.T) {
 		{"IPv4 prefix", func(r *bgp.UnicastRoute) { r.Prefix = "10.0.0.0/24" }, "is not IPv6"},
 		{"IPv4 default route", func(r *bgp.UnicastRoute) { r.Prefix = "0.0.0.0/0" }, "is not IPv6"},
 		{"IPv4-mapped prefix", func(r *bgp.UnicastRoute) { r.Prefix = "::ffff:10.0.0.0/120" }, "is not IPv6"},
-		{"unparsable next hop", func(r *bgp.UnicastRoute) { r.NextHop = "not-an-address" }, "parse nexthop"},
+		{"unparsable next hop", func(r *bgp.UnicastRoute) { r.NextHop = "not-an-address" }, "next hop \"not-an-address\" is not a valid IP address"},
+		{"missing next hop", func(r *bgp.UnicastRoute) { r.NextHop = "" }, "next hop is required"},
+		{"IPv4 next hop", func(r *bgp.UnicastRoute) { r.NextHop = "10.1.1.1" }, "must be a routable IPv6 address"},
+		{"IPv4-mapped next hop", func(r *bgp.UnicastRoute) { r.NextHop = "::ffff:10.1.1.1" }, "must be a routable IPv6 address"},
+		{"unspecified next hop", func(r *bgp.UnicastRoute) { r.NextHop = "::" }, "must be a routable IPv6 address"},
 		{"duplicate large community", func(r *bgp.UnicastRoute) {
 			r.LargeCommunities = []bgp.LargeCommunity{{GlobalAdmin: 1, LocalData1: 2, LocalData2: 3}, {GlobalAdmin: 1, LocalData1: 2, LocalData2: 3}}
 		}, "duplicate large community 1:2:3"},
