@@ -119,6 +119,8 @@ service SID は RFC 9252 §4 の transposition で運ばれ、SID の一部が M
 
 広報は VRF ごとに行います。auto-advertise は binding の VRF の kernel table を見て、その VRF の RD、export RT、その VRF の End.DT4/DT6 の SID で経路を出します。2 つの VRF が同じ prefix を持っていても、RD が違えば別の経路として広報され、受信側では RT で別々の VRF に入ります。同じ RD を 2 つの VRF に付けると、同じ prefix の経路は BGP で 1 つになるので、VRF ごとに別の RD を使います。
 
+binding の RT は family と方向ごとに持ちます。`vbctl vrf-bgp update` は、RT のフラグが指定した family と方向だけを置き換え、残りは保存済みの値のままにします。`--import-rts` は vpnv4 と vpnv6 の import を、`--export-rts` は同じ 2 つの family の export を、`--rt FAMILY:RT[:DIRECTION]` はその family のその方向 (省略時は両方向) を置き換えます。`--import-rts ""` のように空の値を渡すと、その方向の RT を消します。`vrf-bgp bind` は binding 全体を置き換えるので、一部だけを変えるときは `update` を使います。`--rt` と `--import-rts` / `--export-rts` は併用できません。API でも、`families` と食い違う `import_rts` / `export_rts` を持つ要求は、一覧のほうが黙って捨てられないように拒否します。`VrfBgpList` で読んだ binding は両方を持ちますが、`families` だけを書き換えてそのまま `UpdateBinding` に送れます。
+
 binding の `endpoint_behavior` は、auto-advertise が経路に付ける service SID の出所を決めます。0 (既定) は上のとおり、`default_locator` から割り当てた End.DT4 / End.DT6 の SID です。0x8000 から 0xFFFE の値は control plane plugin が claim する behavior の codepoint で、その VRF の経路を plugin の SID で広報します ([cplane-plugin.md](cplane-plugin.md#vrf-の-auto-advertise-を-plugin-の-sid-で出す))。それ以外の値は、config の読み込み、`vbctl vrf-bgp bind`、state file からの復元のどれでも拒否します。config には 10 進か `0x` 付きの整数で書きます。小数などの整数でない値も読み込みで拒否します。
 
 - exporter は End.DT4 / End.DT6 の SID を割り当てません。`default_locator` は要らず、書いてあっても使いません。`rd` は要ります。

@@ -16,17 +16,14 @@ func TestVrfBgpBindAndUnbind(t *testing.T) {
 		resp: &v1.VrfBgpUnbindResponse{UnboundVrfNames: []string{"tenant-a"}}}
 
 	checkRequests(t, []fakeRPC{bind, unbind}, []requestCase{
-		{name: "bind with legacy lists and families", rpc: bind,
+		{name: "bind with families", rpc: bind,
 			args: []string{"vrf-bgp", "bind", "--vrf", "tenant-a",
-				"--import-rts", "65000:1, 65000:2", "--export-rts", "65000:3",
 				"--rt", "vpnv4:65000:200:import", "--rt", "mup_ipv4:100:6000:export",
 				"--default-locator", "loc1", "--rd", "65100:200",
 				"--redistribute", "connected, static", "--max-prefixes", "1000",
 				"--mup-gtp4-source-prefix", "fc00:1::/96", "--endpoint-behavior", "0x8001"},
 			want: &v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{{
 				VrfName:        "tenant-a",
-				ImportRts:      []string{"65000:1", "65000:2"},
-				ExportRts:      []string{"65000:3"},
 				DefaultLocator: "loc1",
 				Rd:             "65100:200",
 				Redistribute:   []string{"connected", "static"},
@@ -37,6 +34,11 @@ func TestVrfBgpBindAndUnbind(t *testing.T) {
 				},
 				MupGtp4SourcePrefix: "fc00:1::/96",
 				EndpointBehavior:    0x8001,
+			}}}},
+		{name: "bind with legacy lists", rpc: bind,
+			args: []string{"vrf-bgp", "bind", "--vrf", "tenant-a", "--import-rts", "65000:1, 65000:2", "--export-rts", "65000:3"},
+			want: &v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{{
+				VrfName: "tenant-a", ImportRts: []string{"65000:1", "65000:2"}, ExportRts: []string{"65000:3"},
 			}}}},
 		{name: "bind without RTs", rpc: bind, args: []string{"vrf-bgp", "bind", "--vrf", "tenant-b"},
 			want: &v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{{VrfName: "tenant-b"}}}},
@@ -119,8 +121,8 @@ func TestVrfBgpListTable(t *testing.T) {
 }
 
 // update is a patch: every flag the caller did not pass keeps the stored
-// value. The RT inputs are one group, so touching any of them replaces the
-// stored families instead of merging with them.
+// value. TestVrfBgpUpdateKeepsUnnamedRouteTargets covers what each RT flag
+// replaces.
 func TestVrfBgpUpdatePreservesOmittedFields(t *testing.T) {
 	prior := &v1.VrfBgpBinding{
 		VrfName:             "tenant-a",
@@ -169,8 +171,8 @@ func TestVrfBgpUpdatePreservesOmittedFields(t *testing.T) {
 				b.Rd = "65100:999"
 				b.EndpointBehavior = 0
 			})},
-		// Touching --rt replaces the family map and clears the legacy lists,
-		// which the caller did not pass.
+		// --rt replaces both directions of the one stored family, and the
+		// legacy lists are left to the server.
 		{name: "families replaced", rpc: update,
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--rt", "vpnv4:65000:999"},
 			want: full(func(b *v1.VrfBgpBinding) {
