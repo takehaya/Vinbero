@@ -662,38 +662,68 @@ func TestManager_Reconcile_RenamedMidway(t *testing.T) {
 	}
 }
 
-// An interface that is there for one VLAN AC and gone, or another one, for
-// the next fails the reconcile: the first would stay on a port that is not
-// the AC's.
+// When an interface changes between the lookups of two of its VLAN ACs, the
+// reconcile resolves all ACs again, so it programs what is there now for
+// both, config-declared or runtime; one that keeps changing fails it.
 func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
-	for name, second := range map[string]func() (uint32, error){
-		"gone":    func() (uint32, error) { return 0, fmt.Errorf("%w: p", ErrInterfaceGone) },
-		"another": func() (uint32, error) { return 42, nil },
+	for name, tc := range map[string]struct {
+		// answers are the ifindexes of the lookups in turn, 0 for none; the
+		// last one stays.
+		answers []uint32
+		// want is the ifindex both ACs get, 0 for none.
+		want    uint32
+		wantErr bool
+	}{
+		"came":     {answers: []uint32{0, 41}, want: 41},
+		"went":     {answers: []uint32{41, 0}},
+		"replaced": {answers: []uint32{41, 42}, want: 42},
+		"unstable": {answers: []uint32{41, 0, 41, 0, 41, 0}, wantErr: true},
 	} {
-		t.Run(name, func(t *testing.T) {
-			m := NewManager()
-			m.ifindexExists = func(uint32) (bool, error) { return false, nil }
-			for vrfName, vlan := range map[string]uint16{"a": 100, "c": 200} {
-				if _, err := m.AddAC(vrfName, AC{"p", vlan}); err != nil {
+		for kind, runtime := range map[string]bool{"config": false, "runtime": true} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				m := NewManager()
+				m.ifindexExists = func(uint32) (bool, error) { return false, nil }
+				for vrfName, ac := range map[string]AC{"a": {"p", 100}, "c": {"p", 200}} {
+					if _, err := m.AddAC(vrfName, ac); err != nil {
+						t.Fatal(err)
+					}
+					if runtime {
+						m.MarkRuntimeAC(vrfName, ac, false)
+					}
+				}
+				if err := m.Reconcile(resolver(map[string]uint32{"p": 31}), &fakeProg{}); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if err := m.Reconcile(resolver(map[string]uint32{"p": 31}), &fakeProg{}); err != nil {
-				t.Fatal(err)
-			}
-			asked := 0
-			fp := &fakeProg{}
-			err := m.Reconcile(func(string) (uint32, error) {
-				asked++
-				if asked == 1 {
-					return 41, nil
+				answers := tc.answers
+				fp := &fakeProg{}
+				err := m.Reconcile(func(n string) (uint32, error) {
+					idx := answers[0]
+					if len(answers) > 1 {
+						answers = answers[1:]
+					}
+					if idx == 0 {
+						return 0, fmt.Errorf("%w: %s", ErrInterfaceGone, n)
+					}
+					return idx, nil
+				}, fp)
+				if tc.wantErr {
+					if err == nil || fp.mapping != nil {
+						t.Errorf("Reconcile = %v, programmed %v, want an error and no write", err, fp.mapping)
+					}
+					return
 				}
-				return second()
-			}, fp)
-			if err == nil || fp.mapping != nil {
-				t.Errorf("Reconcile = %v, programmed %v, want an error and no write", err, fp.mapping)
-			}
-		})
+				want := map[bpf.IngressACKey]uint32{}
+				if tc.want != 0 {
+					idA, _ := m.IDForName("a")
+					idC, _ := m.IDForName("c")
+					want[bpf.IngressACKey{Ifindex: tc.want, VlanId: 100}] = idA
+					want[bpf.IngressACKey{Ifindex: tc.want, VlanId: 200}] = idC
+				}
+				if err != nil || !maps.Equal(fp.mapping, want) {
+					t.Errorf("Reconcile = %v, programmed %v, want %v", err, fp.mapping, want)
+				}
+			})
+		}
 	}
 }
 
@@ -889,36 +919,6 @@ func TestManager_Reconcile_ACGoneWithInterfaceIsForgotten(t *testing.T) {
 	}
 	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
 		t.Errorf("added again without its interface: %v, want ErrInterfaceGone", err)
-	}
-}
-
-// An interface recreated while a reconcile runs is gone for all of its VLAN
-// ACs or for none: with only some of them in the map, the others' packets
-// would be classified into the global VRF.
-func TestManager_Reconcile_InterfaceRecreatedMidway(t *testing.T) {
-	m := NewManager()
-	m.ifindexExists = func(uint32) (bool, error) { return false, nil }
-	for name, vlan := range map[string]uint16{"a": 100, "b": 200} {
-		if _, err := m.AddAC(name, AC{"eth1", vlan}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := m.Reconcile(resolver(map[string]uint32{"eth1": 31}), &fakeProg{}); err != nil {
-		t.Fatal(err)
-	}
-	asked := 0
-	fp := &fakeProg{}
-	if err := m.Reconcile(func(n string) (uint32, error) {
-		asked++
-		if asked == 1 {
-			return 0, fmt.Errorf("%w: %s", ErrInterfaceGone, n)
-		}
-		return 32, nil
-	}, fp); err != nil {
-		t.Fatal(err)
-	}
-	if len(fp.mapping) != 0 {
-		t.Errorf("mapping = %v, want neither VLAN of eth1", fp.mapping)
 	}
 }
 

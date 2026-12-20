@@ -1512,13 +1512,29 @@ type resolvedACs struct {
 	programmed map[runtimeACKey]uint32
 }
 
+// resolveTries is how often resolveACs resolves the ACs when interfaces
+// change under it.
+const resolveTries = 3
+
 // resolveACs maps every AC of the snapshot to its {ifindex, vlan} key. An AC
 // whose interface is gone is left out of the mapping (mayBeGone) or fails
-// the whole reconcile.
-func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error)) (resolvedACs, error) {
+// the whole reconcile. When an interface changes between two of its ACs, all
+// are resolved again: the ones resolved before the change may be on a port
+// that is not theirs, or left out although it is there.
+func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, error)) (res resolvedACs, err error) {
+	for range resolveTries {
+		res, err = m.resolveACsOnce(snaps, resolve)
+		if !errors.Is(err, errInterfaceChanged) {
+			break
+		}
+	}
+	return res, err
+}
+
+func (m *Manager) resolveACsOnce(snaps []acSnapshot, resolve func(string) (uint32, error)) (resolvedACs, error) {
 	res := resolvedACs{mapping: map[bpf.IngressACKey]uint32{}, programmed: map[runtimeACKey]uint32{}}
 	prev, confirm := m.lastResolved()
-	r := &acResolver{resolve: resolve, prev: prev, confirm: confirm, next: map[string]uint32{}, gone: map[string]error{}}
+	r := &acResolver{resolve: resolve, prev: prev, confirm: confirm, next: map[string]uint32{}, gone: map[string]bool{}}
 	for _, s := range snaps {
 		for _, ac := range s.acs {
 			key := runtimeACKey{s.name, ac}
@@ -1700,34 +1716,36 @@ func (m *Manager) setResolved(next map[string]uint32) {
 // mapped keeps its ifindex when confirm says the interface is still named
 // so, which costs no rtnl_lock; any other name goes to resolve. Names are
 // unique in a namespace, so a confirmed ifindex is what resolve would
-// return now. The VLAN ACs of one interface are never split: a name found
-// gone stays gone for the rest of the reconcile, and one that resolved and
-// then answers differently fails it.
+// return now. A name that answers differently for a later AC is
+// errInterfaceChanged.
 type acResolver struct {
 	resolve func(string) (uint32, error)
 	prev    map[string]uint32
 	confirm func(uint32, string) bool
 	next    map[string]uint32
-	// gone are the names this reconcile found no interface for, with the
-	// resolver's error.
-	gone map[string]error
+	// gone are the names this run found no interface for.
+	gone map[string]bool
 }
 
+// errInterfaceChanged: an interface came, went or was replaced while the ACs
+// were resolved.
+var errInterfaceChanged = errors.New("the interface changed while the ACs were resolved")
+
 func (r *acResolver) ifindex(name string) (uint32, error) {
-	if err, ok := r.gone[name]; ok {
+	idx, err := r.lookup(name)
+	gone := errors.Is(err, ErrInterfaceGone)
+	if err != nil && !gone {
 		return 0, err
 	}
-	idx, err := r.lookup(name)
-	seen, again := r.next[name]
-	switch {
-	case again && errors.Is(err, ErrInterfaceGone), again && err == nil && idx != seen:
-		return 0, fmt.Errorf("the interface (ifindex %d) changed during the reconcile", seen)
-	case err == nil:
-		r.next[name] = idx
-	case errors.Is(err, ErrInterfaceGone):
-		r.gone[name] = err
+	if seen, ok := r.next[name]; r.gone[name] && !gone || ok && (gone || idx != seen) {
+		return 0, errInterfaceChanged
 	}
-	return idx, err
+	if gone {
+		r.gone[name] = true
+		return 0, err
+	}
+	r.next[name] = idx
+	return idx, nil
 }
 
 func (r *acResolver) lookup(name string) (uint32, error) {
