@@ -89,7 +89,7 @@ struct tailcall_ctx {
 プラグインは以下のいずれかで終わる必要があります:
 
 1. **リーフ**: `tailcall_epilogue(ctx, action)` を経由して return
-2. **ディスパッチャへの戻し**: `sid_endpoint_progs` / `headend_v4_progs` / `headend_v6_progs` のいずれかへ `bpf_tail_call`
+2. **ディスパッチャへの戻し**: 登録したスロットと同じ種類の PROG_ARRAY へ `bpf_tail_call`。`endpoint` のスロットからは `sid_endpoint_progs`、`headend_v4` / `headend_v6` / `headend_l2` のスロットからは `headend_v4_progs` / `headend_v6_progs` / `headend_l2_progs`
 
 ```c
 /* OK — リーフ */
@@ -99,7 +99,7 @@ return tailcall_epilogue(ctx, XDP_PASS);
 bpf_tail_call(ctx, &sid_endpoint_progs, next_action);
 return tailcall_epilogue(ctx, XDP_DROP);
 
-/* NG — 統計が記録されない */
+/* NG — 統計が記録されない (検査では見つからないことがある) */
 return XDP_DROP;
 
 /* NG — 自作 PROG_ARRAY へは脱出できない */
@@ -107,6 +107,8 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 ```
 
 組み込みの endpoint (`sid_endpoint_progs` の組み込みスロット) は、`tailcall_ctx.vrf_id` が 0 でなければ処理せずに drop します。local SID は global VRF の入口にだけ使えるので、tenant の AC から来たパケットを扱う headend プラグインがそこへ委譲しても、組み込みの behavior は動きません。
+
+種類をまたぐ tail call を拒否するのは、`struct tailcall_ctx` の union を endpoint と headend の program が別の型として読むためです。endpoint のプラグインから H.Encaps に渡すと、SID の flavor が segment 数として読まれ、segment は同じ CPU が直前に処理した別のパケットのものになります。組み込みの program の側でも `dispatch_type` を確かめ、種類の合わない context なら drop します。
 
 `VINBERO_PLUGIN` を使う場合は `return XDP_DROP;` のように素の return で OK — ラッパーが必ず `tailcall_epilogue` を通します。`TAILCALL_PARSE_SRH` など直書きしたい高度なケースでは `SEC("xdp") int name(...)` を自分で書き、手動で `tailcall_epilogue` を呼んでください。
 
@@ -117,10 +119,15 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 - `bpf_redirect`、`bpf_redirect_map`、`bpf_redirect_neigh`、`bpf_redirect_peer`、`bpf_xdp_output`
 - `bpf_xdp_adjust_meta`。同じ port の tc ingress の program は、XDP の metadata に書かれた出口の device と next hop へパケットを送ります ([forwarding_model.md](forwarding_model.md#decap-後の転送))。plugin が metadata を書けると、grant の無い VRF の interface にも送れてしまいます。plugin から tc の program へ値を渡す用途にも使えません
 
+プログラムは `SEC("xdp")` でなければなりません。`SEC("tc")` などのほかの型と、`SEC("xdp/devmap")`、`SEC("xdp/cpumap")` は拒否します。ELF が宣言するマップの型も、XDP の program が使えるもの (`HASH`、`ARRAY`、`LPM_TRIE`、`RINGBUF` などと、それらの per-CPU 版や LRU 版、map-in-map) に限ります。`STRUCT_OPS`、`SOCKMAP`、`SK_STORAGE` などは、使っていなくても拒否します。
+
+`tailcall_epilogue` を通らない return の検査は簡易なものです。exit 命令の手前 64 命令以内に `tailcall_epilogue` か `bpf_tail_call` の呼び出しがあるかどうかだけを、命令の並び順で見ます。別の経路の呼び出しの近くにある素の return や、`bpf_tail_call` が失敗した後の素の return は通ってしまい、その経路のパケットは統計に数えられません。確実に数えるには `VINBERO_PLUGIN` を使ってください。
+
 CLI で事前チェック可能:
 
 ```bash
-vinbero plugin validate --prog plugin.o --program my_plugin
+vinbero plugin validate --prog plugin.o --program my_plugin --type endpoint
+# --type は登録先のスロットの種類。省略すると tail call の種類は、endpoint と headend が混ざっていないことだけを確かめる
 # exit 0 = OK, 1 = 契約違反, 2 = ファイル/パースエラー
 ```
 
@@ -131,7 +138,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 | カテゴリ | マップ例 | 用途 | プラグインの扱い |
 |---|---|---|---|
 | **Read-Only** (24 本) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map` | ルーティング / BD / ESI などの制御状態 | 読み取りのみ。`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` 以外の 21 本は kernel が書き込みを拒否する (下記) |
-| **Read-Write** (13 本) | `scratch_map`, `stats_map`, `slot_stats_endpoint`, `slot_stats_headend_v4`, `slot_stats_headend_v6`, `slot_stats_headend_l2`, `slot_stats_service_return`, `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `ad_cache_map`, `service_return_progs` | 統計 / scratch / cache / PROG_ARRAY | 書き込み可 (ただし `slot_stats_*` は epilogue 経由、PROG_ARRAY は `bpf_tail_call` 専用) |
+| **Read-Write** (13 本) | `scratch_map`, `stats_map`, `slot_stats_endpoint`, `slot_stats_headend_v4`, `slot_stats_headend_v6`, `slot_stats_headend_l2`, `slot_stats_service_return`, `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `ad_cache_map`, `service_return_progs` | 統計 / scratch / cache / PROG_ARRAY | `scratch_map` は 1 パケットの処理中の作業領域として書き込み可。`stats_map` と `slot_stats_*` は vinbero 全体の統計で、書くのは `tailcall_epilogue` だけ (検査は通るが、直接書くと `vinbero stats show` の値が壊れる)。PROG_ARRAY は `bpf_tail_call` 専用。プラグインの状態は独自のマップに置く |
 
 プラグイン ELF が RO カテゴリのマップに write 命令 (`BPF_ST` / `BPF_STX` / `BPF_ATOMIC`) か、マップに書く helper の呼び出しを含んでいると、Phase 2 の asm レベル静的検証 (`pkg/bpf/plugin_validate.go::checkROWrites`) が **load 前に検出**します。検査は、pointer がどのマップを指し得るかを制御フローに沿って求めます (`pkg/bpf/plugin_dataflow.go`)。`bpf_map_lookup_elem` の戻り値、register 間の移動と加減算、stack への退避、BPF-to-BPF 関数の引数と戻り値を追い、分岐の合流点では両方の経路のマップを合わせます。どれか 1 つの経路でも RO マップを指し得る書き込みは拒否します。条件によって自分のマップか RO マップを指す 1 つの pointer 変数に書く形は、実際には RO の側で書かないとしても拒否されるので、変数を分けてください。entry body で書き込み先を解決できない場合 (kfunc が返した pointer など) は保守的に reject しますが、subprogram 内で未解決の書き込みは対象外です。パケットへの書き込みも entry body では解決できない書き込みになるため、パケットを書き換える処理は `__noinline` の subprogram に置きます (`sdk/examples/plugin-end/` の `plugin_end_process`)。CLI (`vbctl plugin validate`) は常に enforce で動き、サーバー側は段階導入のため `settings.validate.ro_enforce` で `warn` (audit ログのみ、デフォルト) と `enforce` (RPC 拒否) を切替できます。BPF stack (`R10` = frame pointer) への書き込みはローカル変数のためのもので map 書込ではないので除外されます。
 
@@ -156,7 +163,7 @@ RO の 24 本のうち、vinbero 自身の program が書かない 21 本は `BP
 
 **破壊的な変更**: 21 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 3 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
 
-- 21 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (登録時に新規作成されます) か `scratch_map` に置きます。
+- 21 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (登録時に新規作成されます) に置きます。
 - control plane に変えてほしい状態は、cplane plugin の宣言や RPC で control plane に渡します。
 - 古い SDK の header で build した plugin も、そのまま登録できます。loader が共有 map の宣言の flag と容量を実 map に合わせてから差し替えるためです。書き込みを含む plugin だけが拒否されます。
 

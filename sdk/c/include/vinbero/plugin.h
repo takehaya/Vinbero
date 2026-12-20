@@ -17,8 +17,12 @@
  *     TAILCALL_PARSE_SRH, TAILCALL_AUX_LOOKUP)
  *
  * Return contract: write `return tailcall_epilogue(ctx, action);` at every
- * exit of the plugin program. The server-side validator checks for at
- * least one BPF_CALL to tailcall_epilogue and rejects plugins without it.
+ * exit of the plugin program. The server-side validator only checks this
+ * roughly: the program must call tailcall_epilogue or bpf_tail_call, and each
+ * exit must come within 64 instructions after such a call in the object file.
+ * A direct `return XDP_DROP;` near another path's call passes, and the packets
+ * that take it are missing from the stats. VINBERO_PLUGIN(name) below is the
+ * way to have every packet counted.
  */
 
 /* xdp_map.h must come before xdp_tailcall_helpers.h: the helpers call
@@ -107,7 +111,9 @@
  *     call, so path coverage is structural, not validator-dependent.
  *
  * Plugins that need to bpf_tail_call into a vinbero PROG_ARRAY can do
- * so from inside the body: on success the tail call does not return, so
+ * so from inside the body, into the kind of array they are registered in:
+ * sid_endpoint_progs from an endpoint slot, headend_*_progs from a headend
+ * slot. On success the tail call does not return, so
  * the wrapper's epilogue is unreachable; on failure the body falls
  * through to `return XDP_DROP;` and the wrapper records that.
  *

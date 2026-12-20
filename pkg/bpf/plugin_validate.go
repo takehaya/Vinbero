@@ -146,10 +146,10 @@ const ExitProximityWindow = 64
 //     kfuncs by extending the denylist if a concrete abuse emerges.
 //  5. Every exit instruction must be preceded, within ExitProximityWindow
 //     instructions, by a tailcall_epilogue call or a vinbero PROG_ARRAY
-//     tail-call. This is a structural check, not a full CFG analysis —
-//     plugins built with VINBERO_PLUGIN always pass because the macro
-//     produces a single exit; hand-written plugins must keep each return
-//     close to an epilogue or tail-call.
+//     tail-call. This is a rough check by distance: a return that skips
+//     the epilogue passes when another path's call is laid out near it.
+//     Only VINBERO_PLUGIN, whose single exit goes through the epilogue,
+//     guarantees that every packet is counted.
 //  6. Stores into vinbero shared read-only maps are rejected (the
 //     RO-enforce). roMaps == nil disables the check; production callers
 //     pass SharedReadOnlyMapNamesSet().
@@ -599,8 +599,8 @@ func formatROViolations(specName string, violations []roViolation) error {
 	}
 	return fmt.Errorf(
 		"%w: plugin program %q has %d disallowed map write(s); shared RO "+
-			"maps are read-only from plugins (use scratch_map / stats_map "+
-			"or plugin-owned maps for state). Violations:\n  - %s",
+			"maps are read-only from plugins (keep state in a map the plugin "+
+			"declares itself). Violations:\n  - %s",
 		ErrPluginROWrite, specName, len(violations), strings.Join(details, "\n  - "),
 	)
 }
@@ -660,10 +660,10 @@ func checkROWrites(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
 // the main program, and those have their own exit that we must not
 // mistake for a plugin exit.
 //
-// This guards against hand-written plugins that forget the epilogue on
-// one branch but happen to have a call-site presence on another. Full
-// CFG analysis would be stronger but adds complexity the current threat
-// model does not warrant.
+// This catches hand-written plugins that forget the epilogue on a branch
+// far from any call. It goes by distance in the file and not by control
+// flow, so a direct return close to another path's call passes. Only the
+// counters lose by it: the packets of that return are not counted.
 func checkExitProximity(spec *ebpf.ProgramSpec) error {
 	ins := spec.Instructions
 	subprogs := knownSubprogNames(ins)

@@ -467,8 +467,7 @@ func TestValidatePluginROWrites_DirectROAtomic(t *testing.T) {
 	}
 }
 
-// Writes targeting an RW map (scratch_map / stats_map) are the supported
-// way for plugins to keep mutable state and must pass.
+// Writes targeting an RW map pass, such as the scratch buffer.
 func TestValidatePluginROWrites_RWAllowed(t *testing.T) {
 	lead := asm.Instructions{
 		asm.LoadMapPtr(asm.R1, 0).WithReference("scratch_map"),

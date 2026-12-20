@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cilium/ebpf/asm"
 )
 
 // A plugin may only hand the packet to programs that read the tail-call
@@ -50,5 +52,17 @@ func TestValidatePluginCollection_TailCallKindWithoutSlot(t *testing.T) {
 	_, err := ValidatePluginCollection(dispatchTo(MapNameSidEndpointProgs, MapNameHeadendV6Progs), "flow", roSet())
 	if err == nil || !strings.Contains(err.Error(), "both") && !strings.Contains(err.Error(), "endpoint and headend") {
 		t.Errorf("no slot accepts both kinds, got: %v", err)
+	}
+}
+
+// The advice for a refused write must not be to overwrite the daemon's
+// counters.
+func TestValidatePluginROWrites_AdviceIsNotStatsMap(t *testing.T) {
+	err := ValidatePluginProgram(roSpec("advice", asm.Instructions{
+		asm.LoadMapPtr(asm.R1, 0).WithReference("headend_l2_map"),
+		asm.StoreImm(asm.R1, 0, 1, asm.Word),
+	}), roSet())
+	if err == nil || strings.Contains(err.Error(), "stats_map") || !strings.Contains(err.Error(), "declares itself") {
+		t.Fatalf("got: %v", err)
 	}
 }
