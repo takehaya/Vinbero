@@ -182,9 +182,16 @@ candidate は BGP で運ぶときは NLRI {distinguisher, color, endpoint} と T
 
 ### active の選び方
 
-同じ {color, endpoint} に複数の candidate があるとき、preference の高い順、次に origin の強い順、最後に distinguisher の小さい順で active を 1 つ選びます (RFC 9256 §2.9)。segment list が空、または長すぎて転送に乗せられない candidate は選びません。
+同じ {color, endpoint} に複数の candidate があるとき、preference の高い順、次に origin の強い順、次に originator の小さい順、最後に distinguisher の大きい順で active を 1 つ選びます (RFC 9256 §2.9)。segment list が空、または長すぎて転送に乗せられない candidate は選びません。
+
+originator は candidate を出した node で、AS 番号とアドレスの組です。AS 番号、アドレスの順に比べます。BGP で学習した candidate では、AS 番号は AS_PATH の最後の AS です。最後が AS_SET ならその中の最小の AS、confederation の segment を除いて AS が無ければ peer の AS とします。アドレスは、IPv4 アドレス形式の Route Origin community、ORIGINATOR_ID、peer の Router ID の順に、最初にあるものを使います (RFC 9830 §2.1)。Route Origin community が複数あれば、最小のアドレスを使います。
 
 operator がローカル定義した SR Policy と BGP で学習した SR Policy は、同じ {color, endpoint} のテーブルで競合し、同じ規則で active を決めます。
+
+同じ NLRI を複数の peer (冗長な route reflector など) が広告しても、candidate は 1 つです。経路は peer ごと (ADD-PATH では path ごと) に覚え、その中から 1 本を選んで candidate の preference と segment list にします。
+
+- 選ぶ順は、segment list を転送に乗せられる経路が先で、次に originator の小さい順、peer のアドレスの小さい順、同じ peer なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH の長さ、MED は見ません。
+- 使っている経路が withdraw されるか、peer との session が切れて取り除かれると、残りの経路へ切り替えます。candidate が消えるのは、最後の経路が無くなったときだけです。
 
 ## color 紐付け (auto-steering) のメンタルモデル
 
