@@ -168,13 +168,13 @@ type flowFunc struct {
 	root bool
 
 	// spilled is what any function ever stored to each slot of this one's
-	// frame, and foreign the part that other functions stored there, through
-	// a pointer they were given.
+	// frame, and foreign the part that detached functions stored there.
 	spilled, foreign [flowStackSlots]origin
 
 	// outer is what the frames of the functions below this one on the call
-	// stack held when they called towards it, by the function of the frame.
-	outer map[int]*[flowStackSlots]origin
+	// stack held when they called towards it, by the function of the frame, and
+	// wrote what this function and those it calls stored there since.
+	outer, wrote frameTable
 	// detached marks a function that may be called from a place that is not
 	// known, or one called from such a function. What outer says about a frame
 	// is then not complete.
@@ -374,7 +374,8 @@ func (f *pluginFlow) function(target int) *flowFunc {
 		}
 		fn = &flowFunc{
 			callers: make(map[int]struct{}),
-			outer:   make(map[int]*[flowStackSlots]origin),
+			outer:   make(frameTable),
+			wrote:   make(frameTable),
 		}
 		f.funcs[target] = fn
 	}
@@ -604,7 +605,12 @@ func (f *pluginFlow) storeStack(st *flowState, fn int, in *asm.Instruction, valu
 		grew = f.grow(&owner.spilled[slot], value) || grew
 		switch {
 		case p.frame != fn:
-			grew = f.grow(&owner.foreign[slot], value) || grew
+			wrote := f.funcs[fn].wrote
+			grew = f.growFrame(wrote, p.frame, nil) || grew
+			grew = f.grow(&wrote[p.frame][slot], value) || grew
+			if f.funcs[fn].detached {
+				grew = f.grow(&owner.foreign[slot], value) || grew
+			}
 		case in.Dst == asm.R10:
 			st.setSlot(slot, value)
 		default:
@@ -617,6 +623,30 @@ func (f *pluginFlow) storeStack(st *flowState, fn int, in *asm.Instruction, valu
 		f.spilled, f.stray = spilled, stray
 		f.enqueueAll()
 	}
+}
+
+// frameTable holds the stack slots of functions' frames, by function.
+type frameTable map[int]*[flowStackSlots]origin
+
+// growFrame unites slots, which may be nil, into what table has for frame. It
+// reports whether that changed the table. That the frame is there at all counts
+// too: passFrames goes by it.
+func (f *pluginFlow) growFrame(table frameTable, frame int, slots *[flowStackSlots]origin) bool {
+	held, known := table[frame]
+	if !known {
+		f.steps += outerFrameWork
+		held = new([flowStackSlots]origin)
+		table[frame] = held
+	}
+	if slots == nil {
+		return !known
+	}
+	f.steps += flowStackSlots / 4
+	grew := !known
+	for i := range slots {
+		grew = f.grow(&held[i], slots[i]) || grew
+	}
+	return grew
 }
 
 // grow unites value into o and reports whether that changed it.
@@ -669,7 +699,11 @@ func (f *pluginFlow) loadStack(st *flowState, fn int, base stackSet, off int16) 
 func (f *pluginFlow) outerSlot(fn, frame, slot int) origin {
 	reader, owner := f.funcs[fn], f.funcs[frame]
 	if held := reader.outer[frame]; held != nil && !reader.detached {
-		return f.union(held[slot], owner.foreign[slot])
+		o := f.union(held[slot], owner.foreign[slot])
+		if wrote := reader.wrote[frame]; wrote != nil {
+			o = f.union(o, wrote[slot])
+		}
+		return o
 	}
 	return owner.spilled[slot]
 }
@@ -684,28 +718,12 @@ func (f *pluginFlow) passFrames(callee, fn int, st *flowState) {
 		f.refuse = fmt.Errorf("the function at instruction #%d calls itself with a pointer into its own stack frame", callee)
 		return
 	}
-	grew := false
 	to, from := f.function(callee), f.funcs[fn]
-	pass := func(frame int, slots *[flowStackSlots]origin) {
-		f.steps += flowStackSlots / 4
-		held := to.outer[frame]
-		if held == nil {
-			f.steps += outerFrameWork
-			held = new([flowStackSlots]origin)
-			to.outer[frame] = held
-			grew = true
+	grew := f.growFrame(to.outer, fn, st.slots)
+	for _, table := range []frameTable{from.outer, from.wrote} {
+		for frame, slots := range table {
+			grew = f.growFrame(to.outer, frame, slots) || grew
 		}
-		for i := range slots {
-			grew = f.grow(&held[i], slots[i]) || grew
-		}
-	}
-	own := st.slots
-	if own == nil {
-		own = new([flowStackSlots]origin)
-	}
-	pass(fn, own)
-	for frame, slots := range from.outer {
-		pass(frame, slots)
 	}
 	if from.detached && !to.detached {
 		to.detached = true
@@ -716,10 +734,41 @@ func (f *pluginFlow) passFrames(callee, fn int, st *flowState) {
 	}
 }
 
+// applyWrites brings what the function callee stored to other frames into the
+// state of its caller fn after the call.
+func (f *pluginFlow) applyWrites(callee, fn int, st *flowState) {
+	to, from := f.funcs[fn], f.function(callee)
+	grew := false
+	for frame, slots := range from.wrote {
+		if frame != fn {
+			grew = f.growFrame(to.wrote, frame, slots) || grew
+			continue
+		}
+		f.steps += flowStackSlots / 4
+		for i := range slots {
+			st.setSlot(i, f.union(st.slot(i), slots[i]))
+		}
+	}
+	if grew {
+		f.enqueueAll()
+	}
+}
+
 // passesStack reports whether an argument in st may lead to a stack frame.
 func passesStack(st *flowState) bool {
 	for r := asm.R1; r <= asm.R5; r++ {
 		if st.regs[r].stack != noStack || st.regs[r].unknown() {
+			return true
+		}
+	}
+	return false
+}
+
+// passesPlace reports whether an argument in st is known to point into a stack
+// frame.
+func passesPlace(st *flowState) bool {
+	for r := asm.R1; r <= asm.R5; r++ {
+		if st.regs[r].stack != noStack {
 			return true
 		}
 	}
@@ -738,7 +787,12 @@ func (f *pluginFlow) callBack(callback origin, args flowState, fn int, st *flowS
 		return
 	}
 	// It can be any function the program takes the address of, also one that
-	// is only seen later (takeAddress).
+	// is only seen later (takeAddress), which brings the analysis back here.
+	if passesPlace(&args) {
+		for target := range f.callbacks {
+			f.passFrames(target, fn, st)
+		}
+	}
 	if grew := f.join(&f.anyArgs, &args); grew || !f.anyCalled {
 		f.anyCalled = true
 		for target := range f.callbacks {
@@ -756,6 +810,8 @@ func (f *pluginFlow) takeAddress(target int) {
 	f.callbacks[target] = struct{}{}
 	if f.anyCalled {
 		f.enterDetached(target, f.anyArgs)
+		// The calls that can reach any callback can now reach this one too.
+		f.enqueueAll()
 	}
 }
 
@@ -841,7 +897,7 @@ func (f *pluginFlow) step(i, fn int, st *flowState) {
 	case asm.ALUClass, asm.ALU64Class:
 		f.stepALU(in, st)
 	case asm.JumpClass, asm.Jump32Class:
-		f.stepCall(i, st)
+		f.stepCall(i, fn, st)
 	}
 }
 
@@ -953,8 +1009,26 @@ func (f *pluginFlow) stepALU(in *asm.Instruction, st *flowState) {
 	}
 }
 
-// stepCall sets R0 to what a call may return and drops the argument registers.
-func (f *pluginFlow) stepCall(i int, st *flowState) {
+// applyCallbackWrites is applyWrites for the callback of a helper call.
+func (f *pluginFlow) applyCallbackWrites(in *asm.Instruction, fn int, st *flowState) {
+	switch asm.BuiltinFunc(in.Constant) {
+	case asm.FnLoop, asm.FnForEachMapElem, asm.FnUserRingbufDrain:
+	default:
+		return
+	}
+	callback := st.regs[asm.R2]
+	if callback.code > 0 && !callback.unknown() {
+		f.applyWrites(int(callback.code)-1, fn, st)
+		return
+	}
+	for target := range f.callbacks {
+		f.applyWrites(target, fn, st)
+	}
+}
+
+// stepCall sets R0 to what a call may return, drops the argument registers, and
+// applies what the functions it calls did to the stack.
+func (f *pluginFlow) stepCall(i, fn int, st *flowState) {
 	in := &f.ins[i]
 	if in.OpCode.JumpOp() != asm.Call {
 		return
@@ -963,9 +1037,11 @@ func (f *pluginFlow) stepCall(i int, st *flowState) {
 	switch {
 	case in.IsBuiltinCall():
 		ret = helperReturn(asm.BuiltinFunc(in.Constant), st)
+		f.applyCallbackWrites(in, fn, st)
 	case in.IsFunctionCall():
 		if target, ok, err := f.functionTarget(i); err == nil && ok {
 			ret = f.funcs[target].ret
+			f.applyWrites(target, fn, st)
 		}
 	}
 	st.regs[asm.R0] = ret

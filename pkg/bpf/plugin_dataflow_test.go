@@ -517,6 +517,99 @@ func TestPluginFlow_FrameWrittenByAnotherFunction(t *testing.T) {
 	wantRefused(t, plugin(entry, both, fill("tailcall_ctx_map"), storeThrough("put", 0)),
 		ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
 	wantAccepted(t, plugin(entry, both, fill("plugin_other_map"), storeThrough("put", 0)))
+
+	// A function also reads back what it wrote there itself.
+	self := concat(
+		asm.Instructions{asm.Mov.Reg(asm.R9, asm.R1).WithSymbol("both")},
+		lookupInto(asm.R6, "tailcall_ctx_map", "both_out"),
+		asm.Instructions{
+			asm.StoreMem(asm.R9, 0, asm.R6, asm.DWord),
+			asm.LoadMem(asm.R3, asm.R9, 0, asm.DWord),
+			asm.StoreImm(asm.R3, 0, 1, asm.Word),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("both_out"),
+			asm.Return(),
+		})
+	wantRefused(t, plugin(entry, self), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
+// Two functions fill in structs that clang gave the same slot. The caller clears
+// it in between, so what the first one left there is gone.
+func TestPluginFlow_ReusedOutParameter(t *testing.T) {
+	fill := func(name, mapName string) asm.Instructions {
+		return concat(
+			asm.Instructions{asm.Mov.Reg(asm.R9, asm.R1).WithSymbol(name)},
+			lookupInto(asm.R6, mapName, name+"_out"),
+			asm.Instructions{
+				asm.StoreMem(asm.R9, 0, asm.R6, asm.DWord),
+				asm.Mov.Imm(asm.R0, 0).WithSymbol(name + "_out"),
+				asm.Return(),
+			})
+	}
+	call := func(callee string) asm.Instructions {
+		return asm.Instructions{
+			clearSlot(-16),
+			asm.Mov.Reg(asm.R1, asm.RFP),
+			asm.Add.Imm(asm.R1, -16),
+			callToSymbol(callee),
+		}
+	}
+	use := asm.Instructions{
+		asm.LoadMem(asm.R3, asm.RFP, -16, asm.DWord),
+		asm.StoreImm(asm.R3, 0, 1, asm.Word),
+	}
+	functions := []asm.Instructions{fill("fill_ctx", "tailcall_ctx_map"), fill("fill_own", "plugin_counter_map")}
+	wantAccepted(t, plugin(concat(call("fill_ctx"), call("fill_own"), use), functions...))
+	wantRefused(t, plugin(concat(call("fill_own"), call("fill_ctx"), use), functions...),
+		ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
+// A callback that is one of several and starts itself again with its own frame
+// runs twice, like one that is known.
+func TestPluginFlow_ReenteredUnknownCallback(t *testing.T) {
+	entry := asm.Instructions{
+		clearSlot(-16),
+		loadFuncPtr(asm.R6, "one"),
+		asm.JEq.Imm(asm.R9, 0, "chosen"),
+		loadFuncPtr(asm.R6, "two"),
+		asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord).WithSymbol("chosen"),
+		asm.Mov.Imm(asm.R1, 1),
+		asm.Mov.Reg(asm.R2, asm.R6),
+		asm.Mov.Reg(asm.R3, asm.RFP),
+		asm.Add.Imm(asm.R3, -16),
+		asm.Mov.Imm(asm.R4, 0),
+		asm.FnLoop.Call(),
+	}
+	// one(index, ctx): write through ctx->p, then run ctx->cb with a ctx of its
+	// own that holds the tail-call context.
+	one := concat(
+		asm.Instructions{
+			asm.Mov.Reg(asm.R7, asm.R2).WithSymbol("one"),
+			asm.LoadMem(asm.R3, asm.R7, 0, asm.DWord),
+			asm.JEq.Imm(asm.R3, 0, "one_lookup"),
+			asm.StoreImm(asm.R3, 0, 1, asm.Word),
+			asm.Ja.Label("one_out"),
+		},
+		func() asm.Instructions {
+			lookup := lookupInto(asm.R6, "tailcall_ctx_map", "one_out")
+			lookup[0] = lookup[0].WithSymbol("one_lookup")
+			return lookup
+		}(),
+		asm.Instructions{
+			asm.StoreMem(asm.RFP, -24, asm.R6, asm.DWord),
+			asm.LoadMem(asm.R2, asm.R7, 8, asm.DWord),
+			asm.StoreMem(asm.RFP, -16, asm.R2, asm.DWord),
+			asm.Mov.Imm(asm.R1, 1),
+			asm.Mov.Reg(asm.R3, asm.RFP),
+			asm.Add.Imm(asm.R3, -24),
+			asm.Mov.Imm(asm.R4, 0),
+			asm.FnLoop.Call(),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("one_out"),
+			asm.Return(),
+		})
+	two := asm.Instructions{asm.Mov.Imm(asm.R0, 0).WithSymbol("two"), asm.Return()}
+	if err := ValidatePluginProgram(plugin(entry, one, two), roSet()); err == nil {
+		t.Fatal("accepted")
+	}
 }
 
 // A pointer that a function returns is followed into the caller and from

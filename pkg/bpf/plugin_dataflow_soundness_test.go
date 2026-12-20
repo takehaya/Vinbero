@@ -3,6 +3,7 @@ package bpf
 import (
 	"fmt"
 	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf/asm"
@@ -236,6 +237,16 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 	reg := func() asm.Register { return asm.Register(r.Intn(10)) }
 	off := func() int16 { return int16(-8 * (1 + r.Intn(3))) }
 	mapName := func() string { return fmt.Sprintf("m%d", r.Intn(4)) }
+	// callbackArg is a function's address, or one of two.
+	callbackArg := func() asm.Instructions {
+		first, second := fmt.Sprintf("f%d_0", fn+1+r.Intn(funcs-fn-1)), fmt.Sprintf("f%d_0", fn+1+r.Intn(funcs-fn-1))
+		if r.Intn(3) > 0 {
+			return asm.Instructions{loadFuncPtr(asm.R2, first)}
+		}
+		skip := asm.JNE.Imm(reg(), 1, "")
+		skip.Offset = 2 // over the second load
+		return asm.Instructions{loadFuncPtr(asm.R2, first), skip, loadFuncPtr(asm.R2, second)}
+	}
 	stackArg := func(dst asm.Register) asm.Instructions {
 		return asm.Instructions{asm.Mov.Reg(dst, asm.RFP), asm.Add.Imm(dst, int32(off()))}
 	}
@@ -244,9 +255,9 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 		callee := fmt.Sprintf("f%d_0", fn+1+r.Intn(funcs-fn-1))
 		switch kind {
 		case 20:
-			return append(stackArg(asm.R3), loadFuncPtr(asm.R2, callee), asm.FnLoop.Call())
+			return append(concat(stackArg(asm.R3), callbackArg()), asm.FnLoop.Call())
 		case 21:
-			return append(stackArg(asm.R3), loadFuncPtr(asm.R2, callee),
+			return append(concat(stackArg(asm.R3), callbackArg()),
 				asm.LoadMapPtr(asm.R1, 0).WithReference(mapName()), asm.FnForEachMapElem.Call())
 		}
 		return append(stackArg(asm.R1+asm.Register(r.Intn(3))), callToSymbol(callee))
@@ -317,11 +328,18 @@ func runRandomly(f *pluginFlow, states []flowState, r *rand.Rand) string {
 }
 
 func TestPluginFlow_CoversEveryExecution(t *testing.T) {
-	for seed := range int64(2000) {
+	const programs = 2000
+	refused := 0
+	for seed := range int64(programs) {
 		r := rand.New(rand.NewSource(seed))
 		f, err := analyzePluginFlow(randomFlowProgram(r))
 		if err != nil {
-			t.Fatalf("seed %d: %v", seed, err)
+			// A callback that may be any function may be the running one.
+			if !strings.Contains(err.Error(), "calls itself") {
+				t.Fatalf("seed %d: %v", seed, err)
+			}
+			refused++
+			continue
 		}
 		states := flowStates(f)
 		for range 30 {
@@ -340,4 +358,8 @@ func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 			}
 		}
 	}
+	if refused > programs/2 {
+		t.Errorf("%d of %d programs were refused, which leaves too few to check", refused, programs)
+	}
+	t.Logf("%d of %d programs refused", refused, programs)
 }
