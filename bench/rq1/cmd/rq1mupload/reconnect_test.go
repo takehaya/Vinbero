@@ -167,7 +167,7 @@ func TestReceiverRestartOverRealSessions(t *testing.T) {
 	if err := source.AddPeer(ctx, peer); err != nil {
 		t.Fatal(err)
 	}
-	if err := source.Advertise(ctx, vpnRoute("10.1.0.1/32", sidA, "127.0.0.1", 0)); err != nil {
+	if err := source.Advertise(ctx, vpnRoute("10.1.0.1/32", sidA, "fd00::1", 0)); err != nil {
 		t.Fatal(err)
 	}
 	var buf syncBuffer
