@@ -100,7 +100,8 @@ func ParseROEnforceMode(s string) (ROEnforceMode, error) {
 // ValidTailCallMaps lists the vinbero-managed PROG_ARRAYs a plugin is allowed
 // to bpf_tail_call into. Dispatching back to a vinbero PROG_ARRAY is how a
 // plugin hands control to another validated slot; tail-calling into a plugin-
-// owned map would escape the validation boundary.
+// owned map would escape the validation boundary. Which of them a program may
+// use depends on the slot it is registered in (tailCallMapsFor).
 var ValidTailCallMaps = []string{
 	MapNameSidEndpointProgs,
 	MapNameHeadendV4Progs,
@@ -137,7 +138,9 @@ const ExitProximityWindow = 64
 //  2. The program either references tailcall_epilogue (leaf) or
 //     bpf_tail_calls into one of ValidTailCallMaps (handoff). Programs
 //     that do neither are rejected.
-//  3. bpf_tail_call into any other map is rejected.
+//  3. bpf_tail_call into any other map is rejected, and so is a program
+//     that tail-calls into endpoint and headend arrays both.
+//     ValidatePluginForSlot narrows this to the arrays of the slot's kind.
 //  4. Forbidden helpers (ForbiddenHelpers) are rejected — they let a plugin
 //     bypass vinbero dispatch. Kfunc calls are allowed; restrict specific
 //     kfuncs by extending the denylist if a concrete abuse emerges.
@@ -151,6 +154,12 @@ const ExitProximityWindow = 64
 //     RO-enforce). roMaps == nil disables the check; production callers
 //     pass SharedReadOnlyMapNamesSet().
 func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
+	return validatePluginProgram(spec, "", roMaps)
+}
+
+// validatePluginProgram is ValidatePluginProgram for a slot of mapType; ""
+// means that the slot is not known.
+func validatePluginProgram(spec *ebpf.ProgramSpec, mapType string, roMaps map[string]struct{}) error {
 	if spec == nil {
 		return fmt.Errorf("plugin ProgramSpec is nil")
 	}
@@ -183,24 +192,30 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 	if err != nil {
 		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
 	}
-	foreignTailCalls, hasValidTailCall := checkTailCalls(flow)
+	allowed, err := tailCallMapsFor(mapType)
+	if err != nil {
+		return err
+	}
+	foreignTailCalls, targets := checkTailCalls(flow, allowed)
 	if len(foreignTailCalls) > 0 {
 		return fmt.Errorf(
 			"plugin program %q calls bpf_tail_call with unauthorized map(s) %v "+
-				"(plugins may only tail-call into vinbero PROG_ARRAYs: %s); "+
-				"use a static `&sid_endpoint_progs` / `&headend_v4_progs` / "+
-				"`&headend_v6_progs` reference, or return via tailcall_epilogue. "+
+				"(a plugin%s may only tail-call into: %s); "+
+				"use a static reference such as `&%s`, or return via tailcall_epilogue. "+
 				"\"(dynamic)\" means R2 is not a known map on every path to the call",
-			spec.Name, foreignTailCalls, strings.Join(ValidTailCallMaps, ", "),
+			spec.Name, foreignTailCalls, inSlotOf(mapType), strings.Join(allowed, ", "), allowed[0],
 		)
 	}
+	if err := checkOneTailCallKind(spec, targets); err != nil {
+		return err
+	}
 
-	if !hasEpilogue && !hasValidTailCall {
+	if !hasEpilogue && len(targets) == 0 {
 		return fmt.Errorf(
 			"plugin program %q neither calls %s nor tail-calls into a vinbero "+
 				"PROG_ARRAY; write `return tailcall_epilogue(ctx, action);` at every exit, "+
 				"or bpf_tail_call into one of (%s)",
-			spec.Name, SymTailcallEpilogue, strings.Join(ValidTailCallMaps, ", "),
+			spec.Name, SymTailcallEpilogue, strings.Join(allowed, ", "),
 		)
 	}
 
@@ -224,55 +239,70 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 	return nil
 }
 
+// inSlotOf names the slot kind for an error message.
+func inSlotOf(mapType string) string {
+	if mapType == "" {
+		return ""
+	}
+	return " in a slot of type " + mapType
+}
+
 // checkTailCalls resolves the map (R2) of every bpf_tail_call in the program,
 // its subprograms included. A call is valid when every path brings a map of
-// ValidTailCallMaps to it. Otherwise foreign names the maps that are not, or
-// "(dynamic)" when R2 may be something that is not a known map.
-func checkTailCalls(flow *pluginFlow) (foreign []string, valid bool) {
+// allowed to it, and targets lists those maps. Otherwise foreign names the maps
+// that are not allowed, or "(dynamic)" when R2 may be something that is not a
+// known map.
+func checkTailCalls(flow *pluginFlow, allowed []string) (foreign, targets []string) {
 	flow.visit(func(_ int, in asm.Instruction, st *flowState, _ bool) {
 		if !isBpfTailCall(in) {
 			return
 		}
 		target := st.regs[asm.R2]
-		var refused []string
 		for _, name := range flow.mapNames(target) {
-			if !slices.Contains(ValidTailCallMaps, name) {
-				refused = append(refused, name)
+			if !slices.Contains(allowed, name) {
+				foreign = append(foreign, name)
+			} else if !slices.Contains(targets, name) {
+				targets = append(targets, name)
 			}
 		}
 		if target.maps == 0 || target.flags != 0 {
-			refused = append(refused, "(dynamic)")
+			foreign = append(foreign, "(dynamic)")
 		}
-		if len(refused) == 0 {
-			valid = true
-		}
-		foreign = append(foreign, refused...)
 	})
-	return foreign, valid
+	return foreign, targets
 }
 
-// ValidatePluginCollection locates the named program in spec, checks that it
-// is an XDP program, and enforces the plugin contract on it. Used by the server,
-// the CLI, and the SDK to keep the lookup/validation flow consistent.
+// ValidatePluginCollection is ValidatePluginForSlot for a slot that is not
+// known. It cannot tell whether the arrays the program tail-calls into are
+// those of the slot it will be registered in.
+func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps map[string]struct{}) (*ebpf.ProgramSpec, error) {
+	return ValidatePluginForSlot(spec, program, "", roMaps)
+}
+
+// ValidatePluginForSlot locates the named program in spec and enforces the
+// plugin contract on it for a slot of mapType (PluginRegistrableMapTypes).
+// Used by the server, the CLI, and the SDK to keep the lookup/validation flow
+// consistent.
 //
 // Check order is intentional:
-//  1. validatePluginMapTypes — BTF map types match shared-map declarations
-//  2. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax
-//  3. checkMapReferences     — maps are loaded by name, from the ELF's own
+//  1. resolveProgramType     — the ELF declares a plain XDP program
+//  2. validatePluginMapKinds — the ELF's maps are of types plugins may use
+//  3. validatePluginMapTypes — BTF map types match shared-map declarations
+//  4. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax
+//  5. checkMapReferences     — maps are loaded by name, from the ELF's own
 //     declarations
-//  4. ValidatePluginProgram  — XDP class, epilogue/tail-call, forbidden
-//     helpers, exit proximity (called with roMaps==nil so RO-write runs
-//     separately below)
-//  5. checkROWrites          — only step that may be warn-downgraded
+//  6. validatePluginProgram  — epilogue/tail-call, forbidden helpers, exit
+//     proximity (called with roMaps==nil so RO-write runs separately below)
+//  7. checkROWrites          — only step that may be warn-downgraded
 //
-// Steps 1-4 always fatal. Step 5 returns ErrPluginROWrite, which a caller
+// Steps 1-6 always fatal. Step 7 returns ErrPluginROWrite, which a caller
 // running under ro_enforce=warn may choose to log instead of reject; the
 // returned ProgramSpec is non-nil in that case so the caller can proceed
 // with the same target the strict path would have produced.
 //
-// roMaps == nil skips step 5 entirely (used by tests / callers that have
+// roMaps == nil skips step 7 entirely (used by tests / callers that have
 // no shared-map context). Production callers pass SharedReadOnlyMapNamesSet().
-func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps map[string]struct{}) (*ebpf.ProgramSpec, error) {
+func ValidatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, roMaps map[string]struct{}) (*ebpf.ProgramSpec, error) {
 	if spec == nil {
 		return nil, fmt.Errorf("plugin CollectionSpec is nil")
 	}
@@ -306,7 +336,7 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 	if err := checkMapReferences(spec, target); err != nil {
 		return nil, err
 	}
-	if err := ValidatePluginProgram(target, nil); err != nil {
+	if err := validatePluginProgram(target, mapType, nil); err != nil {
 		return nil, err
 	}
 

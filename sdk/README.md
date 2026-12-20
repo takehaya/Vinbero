@@ -36,8 +36,9 @@ See [plugin-sdk.md](../docs/design/ja/plugin-sdk.md#headend-map-の-key) for a l
 ## Return contract
 
 Plugins either return through `tailcall_epilogue(ctx, action)` (leaf) or
-`bpf_tail_call` into one of the vinbero PROG_ARRAYs (handoff). The
-server validator rejects ELFs that satisfy neither.
+`bpf_tail_call` into a vinbero PROG_ARRAY of the kind they are registered
+in (handoff): `sid_endpoint_progs` from an endpoint slot, `headend_*_progs`
+from a headend slot. The server validator rejects ELFs that satisfy neither.
 
 The recommended way to write a plugin is the `VINBERO_PLUGIN(name)`
 macro, which generates a `SEC("xdp")` wrapper that always returns
@@ -101,7 +102,7 @@ Use this checkout for the documentation, examples, and Go packages.
    `VINBERO_SDK_ROOT` / `VINBERO_CORE_ROOT` for local builds).
 2. Validate locally before uploading:
    ```
-   vinbero plugin validate --prog plugin.o --program my_plugin
+   vinbero plugin validate --prog plugin.o --program my_plugin --type endpoint
    ```
 3. Register with a running vinbero:
    ```

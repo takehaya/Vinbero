@@ -437,7 +437,7 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 	}
 
 	roSet := bpf.SharedReadOnlyMapNamesSet()
-	if _, err := bpf.ValidatePluginCollection(spec, msg.Program, roSet); err != nil {
+	if _, err := bpf.ValidatePluginForSlot(spec, msg.Program, msg.MapType, roSet); err != nil {
 		if s.roEnforce == bpf.ROEnforceWarn && errors.Is(err, bpf.ErrPluginROWrite) &&
 			!errors.Is(err, bpf.ErrPluginIntegrityMapWrite) {
 			s.logger.Warn("plugin RO write violation (warn-only)",
