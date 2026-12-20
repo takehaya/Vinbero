@@ -233,32 +233,53 @@ func TestLocatorOfSID_PassesOverAFunctionBeingChecked(t *testing.T) {
 	}
 }
 
-// A forced delete takes the binding of a function being checked with it.
-// Whatever binds the address next decides LocatorOfSID, while the check
-// still runs and after it: a new allocation from the re-added locator, or a
-// restored reservation of a locator not yet registered again.
-func TestLocatorOfSID_ForcedDeleteDuringCheck(t *testing.T) {
+// A forced delete, or a release of the SID, takes the binding of a function
+// being checked with it. Whatever binds the address next decides
+// LocatorOfSID, while the check still runs and after it: a new allocation
+// from the re-added locator, or a restored reservation, whose locator may
+// not be registered again yet.
+func TestLocatorOfSID_BindingTakenDuringCheck(t *testing.T) {
 	mk := func(name, prefix string, block, node, arg uint8) Locator {
 		return Locator{Name: name, Prefix: netip.MustParsePrefix(prefix), BlockLen: block, NodeLen: node, FunctionLen: 16,
 			ArgumentLen: arg, Behavior: BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe}
 	}
 	sid := netip.MustParseAddr("fd00:1:2:10::")
 	fn := uint32(0x10)
-	for name, rebind := range map[string]func(*Manager, Locator) (string, bool){
-		"reallocated": func(m *Manager, a Locator) (string, bool) {
+	refused := errors.New("refused")
+	restore := func(m *Manager, a Locator) {
+		if err := m.RestoreSIDReservations([]SIDReservation{{Key: "k", Locator: a, Function: fn}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type outcome struct {
+		name   string
+		ok     bool
+		refuse error
+	}
+	for name, rebind := range map[string]func(*Manager, Locator) outcome{
+		"released, then restored": func(m *Manager, a Locator) outcome {
+			m.ReleaseSID(sid)
+			restore(m, a)
+			return outcome{"A", true, refused}
+		},
+		"forced delete, then reallocated": func(m *Manager, a Locator) outcome {
+			if err := m.Delete("A", true); err != nil {
+				t.Fatal(err)
+			}
 			if err := m.Add(&a); err != nil {
 				t.Fatal(err)
 			}
 			if _, _, err := m.AllocateSID("A", &fn); err != nil {
 				t.Fatal(err)
 			}
-			return "A", true
+			return outcome{"A", true, nil}
 		},
-		"restored reservation": func(m *Manager, a Locator) (string, bool) {
-			if err := m.RestoreSIDReservations([]SIDReservation{{Key: "k", Locator: a, Function: fn}}); err != nil {
+		"forced delete, then restored": func(m *Manager, a Locator) outcome {
+			if err := m.Delete("A", true); err != nil {
 				t.Fatal(err)
 			}
-			return "", false
+			restore(m, a)
+			return outcome{"", false, nil}
 		},
 	} {
 		m := NewManager()
@@ -269,23 +290,72 @@ func TestLocatorOfSID_ForcedDeleteDuringCheck(t *testing.T) {
 		if err := m.Add(&b); err != nil {
 			t.Fatal(err)
 		}
-		var wantName string
-		var wantOK bool
+		var want outcome
 		usable := func(netip.Prefix) error {
-			if err := m.Delete("A", true); err != nil {
-				t.Fatal(err)
+			want = rebind(m, a)
+			if got, ok := m.LocatorOfSID(sid); got.Name != want.name || ok != want.ok {
+				t.Errorf("%s: LocatorOfSID during the check = %q, %v; want %q, %v", name, got.Name, ok, want.name, want.ok)
 			}
-			wantName, wantOK = rebind(m, a)
-			if got, ok := m.LocatorOfSID(sid); got.Name != wantName || ok != wantOK {
-				t.Errorf("%s: LocatorOfSID during the check = %q, %v; want %q, %v", name, got.Name, ok, wantName, wantOK)
-			}
-			return nil
+			return want.refuse
 		}
-		if _, _, err := m.AllocateUsableSID("A", nil, usable); !errors.Is(err, ErrLocatorNotFound) {
-			t.Errorf("%s: AllocateUsableSID = %v, want ErrLocatorNotFound", name, err)
+		_, _, err := m.AllocateUsableSID("A", &fn, usable)
+		if wantErr := want.refuse; wantErr == nil && !errors.Is(err, ErrLocatorNotFound) || wantErr != nil && !errors.Is(err, wantErr) {
+			t.Errorf("%s: AllocateUsableSID = %v", name, err)
 		}
-		if got, ok := m.LocatorOfSID(sid); got.Name != wantName || ok != wantOK {
-			t.Errorf("%s: LocatorOfSID after the check = %q, %v; want %q, %v", name, got.Name, ok, wantName, wantOK)
+		if got, ok := m.LocatorOfSID(sid); got.Name != want.name || ok != want.ok {
+			t.Errorf("%s: LocatorOfSID after the check = %q, %v; want %q, %v", name, got.Name, ok, want.name, want.ok)
 		}
+	}
+}
+
+// An allocation whose binding a forced delete took does not, when it
+// returns, end the check of another allocation that bound the same address
+// since.
+func TestLocatorOfSID_KeepsAnotherAllocationsCheck(t *testing.T) {
+	mk := func(name, prefix string, block, node, arg uint8) Locator {
+		return Locator{Name: name, Prefix: netip.MustParsePrefix(prefix), BlockLen: block, NodeLen: node, FunctionLen: 16,
+			ArgumentLen: arg, Behavior: BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe}
+	}
+	sid := netip.MustParseAddr("fd00:1:2:10::")
+	fn := uint32(0x10)
+	m := NewManager()
+	a, b := mk("A", "fd00:1:2::/48", 32, 16, 64), mk("B", "fd00:1:2:10::/64", 48, 16, 48)
+	if err := m.Add(&a); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Add(&b); err != nil {
+		t.Fatal(err)
+	}
+	checking, resume, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	first := func(netip.Prefix) error {
+		if err := m.Delete("A", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Add(&a); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			_, _, err := m.AllocateUsableSID("A", &fn, func(netip.Prefix) error {
+				close(checking)
+				<-resume
+				return nil
+			})
+			done <- err
+		}()
+		<-checking
+		return nil
+	}
+	if _, _, err := m.AllocateUsableSID("A", nil, first); !errors.Is(err, ErrLocatorNotFound) {
+		t.Errorf("first allocation = %v, want ErrLocatorNotFound", err)
+	}
+	if got, _ := m.LocatorOfSID(sid); got.Name != "B" {
+		t.Errorf("LocatorOfSID while the second allocation checks = %q, want B", got.Name)
+	}
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatalf("second allocation: %v", err)
+	}
+	if got, _ := m.LocatorOfSID(sid); got.Name != "A" {
+		t.Errorf("LocatorOfSID after the second allocation = %q, want A", got.Name)
 	}
 }
