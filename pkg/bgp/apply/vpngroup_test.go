@@ -1016,6 +1016,8 @@ func TestVPNGroup_FailingTriggerKeepsOnlyItsOwnPathsRecord(t *testing.T) {
 // record that lets its withdraw rewrite the group without it.
 func TestVPNGroup_EvictedUpdateOfAWrittenPathKeepsItsRecord(t *testing.T) {
 	const prefix = "10.0.0.0/24"
+	dk := vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}
+	rk0 := vpnRouteKey{family: bgp.FamilyVPNv4, prefix: prefix, path: vpnPathKey{rd: "65000:0", source: bgp.PathSource{Peer: netip.MustParseAddr("fd00::1")}}}
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	fillPathBound(a, prefix) // 65000:0 is the first member, fd00:1:1:100::
@@ -1026,6 +1028,9 @@ func TestVPNGroup_EvictedUpdateOfAWrittenPathKeepsItsRecord(t *testing.T) {
 	a.Apply(vpnEvent(prefix, "65000:900", "fd00:1:1:0::", "fd00::900", false))
 	if sids := groupSIDs(t, fh, groupID); !slices.Contains(sids, "fd00:1:1:100::") {
 		t.Fatalf("members = %v, want the failed writes to leave the old version", sids)
+	}
+	if hold := a.vpnGroups.stuck[dk][rk0]; hold != holdsGroup {
+		t.Errorf("the pushed-out path's record holds %v, want holdsGroup: the group still has its old version", hold)
 	}
 	fh.putEcmpErr = nil
 	a.Apply(vpnEvent(prefix, "65000:0", "fd00:1:1:fff::", "fd00::1", true))
@@ -1042,6 +1047,8 @@ func TestVPNGroup_EvictedUpdateOfAWrittenPathKeepsItsRecord(t *testing.T) {
 // lets its withdraw rewrite the group without the old version.
 func TestVPNGroup_EvictedReadvertisementOfAStuckPathKeepsItsRecord(t *testing.T) {
 	const prefix = "10.0.0.0/24"
+	dk := vpnDestKey{vrf: 0, family: bgp.FamilyVPNv4, prefix: prefix}
+	rk0 := vpnRouteKey{family: bgp.FamilyVPNv4, prefix: prefix, path: vpnPathKey{rd: "65000:0", source: bgp.PathSource{Peer: netip.MustParseAddr("fd00::1")}}}
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	fillPathBound(a, prefix) // 65000:0 is the first member, fd00:1:1:100::
@@ -1054,6 +1061,9 @@ func TestVPNGroup_EvictedReadvertisementOfAStuckPathKeepsItsRecord(t *testing.T)
 	a.Apply(vpnEvent(prefix, "65000:900", "fd00:1:1:0::", "fd00::900", false))
 	if sids := groupSIDs(t, fh, groupID); !slices.Contains(sids, "fd00:1:1:100::") {
 		t.Fatalf("members = %v, want the failed writes to leave the old version", sids)
+	}
+	if hold := a.vpnGroups.stuck[dk][rk0]; hold != holdsGroup {
+		t.Errorf("the pushed-out path's record holds %v, want holdsGroup: the group still has its old version", hold)
 	}
 	fh.putEcmpErr = nil
 	a.Apply(vpnEvent(prefix, "65000:0", "fd00:1:1:fff::", "fd00::1", true))
