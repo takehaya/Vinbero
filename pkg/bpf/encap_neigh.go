@@ -1246,8 +1246,9 @@ const sweepsBeforeRelease = 2
 // part-way may add destinations, never remove them, and gives nothing back.
 func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 	// Events from before the walk are covered by it if it is complete,
-	// except a carrier that came back; writes from its start to the end of
-	// the releases are collected.
+	// except a carrier that came back and a write notified before it that
+	// the walk may not see yet; writes from its start to the end of the
+	// releases are collected.
 	ev := k.takeEvents()
 	k.pmu.Lock()
 	k.walkNotified = map[netip.Addr]struct{}{}
@@ -1281,11 +1282,12 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 	for d := range notified {
 		seen[d] = struct{}{}
 	}
-	if werr != nil {
-		// Incomplete: add what was seen and what was written before the
-		// walk, which it may have missed, and keep the rest.
-		maps.Copy(seen, ev.pending)
-	}
+	// What was written before the walk is added even when the walk missed
+	// it: a writer notifies before it writes (encapWriting), and an End.B6
+	// SID is published after its aux, so the entry may land after the walk.
+	// One that stays absent is dropped once later sweeps miss it. An
+	// incomplete walk also keeps the rest.
+	maps.Copy(seen, ev.pending)
 	for d := range ev.pending {
 		if _, known := k.dests[d]; !known {
 			// Written before the walk and gone by it, it may have used any

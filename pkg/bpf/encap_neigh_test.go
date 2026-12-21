@@ -1021,9 +1021,13 @@ func TestEncapNeighKeeperWaitsAgainForADestinationASweepTook(t *testing.T) {
 	if len(nt.dels) != 0 {
 		t.Errorf("released %v in the sweep that took a destination that used it", nt.dels)
 	}
-	clock = clock.Add(encapNeighReleaseGrace)
-	if _, err := k.Sweep(); err != nil {
-		t.Fatalf("Sweep: %v", err)
+	// The sweep keeps the destination until two sweeps miss it; its next
+	// hop goes one wait after that.
+	for range sweepsBeforeRelease + 1 {
+		clock = clock.Add(encapNeighReleaseGrace)
+		if _, err := k.Sweep(); err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
 	}
 	if !slices.Equal(nt.dels, []string{neighKey(2, net.ParseIP("fe80::1"))}) {
 		t.Errorf("released %v after another wait, want fe80::1", nt.dels)
@@ -1643,7 +1647,9 @@ func TestEncapNeighKeeperConservativePrune(t *testing.T) {
 			k.Notify([]netip.Addr{b})
 		}()
 	}
-	for range sweepsBeforeRelease {
+	// The first sweep takes the write before the release above, which
+	// counts as seen; the misses start after it.
+	for range sweepsBeforeRelease + 1 {
 		if _, err := k.Sweep(); err != nil {
 			t.Fatal(err)
 		}
@@ -1713,5 +1719,38 @@ func TestEncapNeighKeeperRetriesRelease(t *testing.T) {
 	}
 	if _, ok := nt.entries[oldKey]; ok {
 		t.Error("the entry was not removed on the retry")
+	}
+}
+
+// A sweep keeps a destination notified before its walk that the walk does
+// not find: a writer notifies before it writes, and an End.B6 SID is
+// published after its aux, so the entry may land after the walk. A
+// destination that stays absent is dropped once two sweeps miss it.
+func TestEncapNeighKeeperSweepKeepsANotifiedDestinationItsWalkMissed(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	d := netip.MustParseAddr("fc00:2::1")
+	k.Notify([]netip.Addr{d}) // the entry lands after the next walk
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if _, ok := k.dests[d]; !ok {
+		t.Fatalf("the sweep dropped %s, notified before its walk", d)
+	}
+	if _, ok := nt.entries[neighKey(2, net.ParseIP("fe80::2"))]; !ok {
+		t.Errorf("the next hop of %s is not managed", d)
+	}
+	for range sweepsBeforeRelease {
+		if _, err := k.Sweep(); err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
+	}
+	if _, ok := k.dests[d]; ok {
+		t.Errorf("%s, in no map, is still in the set after %d sweeps", d, sweepsBeforeRelease)
 	}
 }
