@@ -187,6 +187,9 @@ type BumDevmapSync struct {
 	releaseNeigh func(ifindex uint32, nexthop net.IP)
 	neighsOf     map[uint16]map[uint16][]BumUplink // BD, slot
 	kept         map[string]BumUplink
+	// putOff are the BDs whose next hops a rebuild keeps once every devmap
+	// of it is in or out (keepPutOffLocked).
+	putOff []bdNeighs
 	// unserved holds the xdp-mode BDs the sync leaves on the tc path,
 	// with the reason (unservable), so the change is logged once.
 	unserved map[uint16]string
@@ -413,7 +416,7 @@ func (s *BumDevmapSync) SyncBDs(bdIDs ...uint16) error {
 	seen := map[string]error{}
 	var builds []*bdBuild
 	for _, bd := range bdIDs {
-		b, err := s.buildBDLocked(bd, acs[bd], seen)
+		b, err := s.buildBDLocked(bd, acs[bd])
 		errs = append(errs, err)
 		if b != nil {
 			builds = append(builds, b)
@@ -732,7 +735,7 @@ func deviceGone(err error, ifindex uint32) bool {
 
 // buildBDLocked builds the devmaps of one BD. A BD that gets no devmap is
 // cleared right away, and the build is nil.
-func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, seen map[string]error) (*bdBuild, error) {
+func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC) (*bdBuild, error) {
 	if s.modeOf(bdID) != BumModeXDP || len(acs) == 0 {
 		return nil, s.clearBDLocked(bdID, "")
 	}
@@ -758,17 +761,15 @@ func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, seen map[string]
 	if reason == "" && split {
 		reason = splitACsReason
 	}
-	// The tc path needs the next hops resolved just the same. The devmaps go
-	// first: keeping a next hop may wait on netlink, and the old devmaps
-	// still send to the BD's old members.
+	// The tc path needs the next hops resolved just the same, once the
+	// rebuild's devmaps are in or out (keepPutOffLocked).
 	if reason != "" {
 		err := s.clearBDLocked(bdID, reason)
-		s.keepNeighsLocked(bdID, slots, seen)
+		s.putOffKeepLocked(bdID, slots)
 		return nil, err
 	}
 	fail := func(err error) (*bdBuild, error) {
-		_ = s.withdrawDevmapsLocked(bdID) // failBDLocked does it again and reports
-		s.keepNeighsLocked(bdID, slots, seen)
+		s.putOffKeepLocked(bdID, slots)
 		return nil, s.failBDLocked(bdID, err)
 	}
 	if (len(slots) > 0 || s.native) && s.egress == nil {
@@ -778,7 +779,7 @@ func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, seen map[string]
 	want := devmapKey{acs: ifindexes, slots: slotKeys(slots)}
 	if s.devmapsCurrentLocked(bdID, want) {
 		delete(s.failed, bdID)
-		s.keepNeighsLocked(bdID, slots, seen)
+		s.putOffKeepLocked(bdID, slots)
 		return nil, nil
 	}
 
@@ -884,16 +885,19 @@ func linkGone(ifindex uint32) bool {
 // installLocked swaps the builds' devmaps in. In native XDP every device
 // they send to gets its bum_tx_map entry first (SetNativeXDP); a BD whose
 // device finds no room there runs in tc mode instead. Builds are closed.
+// Then it keeps the next hops of the builds and of the BDs whose build put
+// them off (keepPutOffLocked).
 func (s *BumDevmapSync) installLocked(builds []*bdBuild, seen map[string]error) error {
+	defer s.keepPutOffLocked(seen)
 	defer func() {
 		for _, b := range builds {
 			b.close()
 		}
 	}()
+	for _, b := range builds { // the tc path needs them too
+		s.putOffKeepLocked(b.bd, b.slots)
+	}
 	if s.released {
-		for _, b := range builds { // the tc path still uses them
-			s.keepNeighsLocked(b.bd, b.slots, seen)
-		}
 		return nil
 	}
 	failed := map[uint16]error{}
@@ -918,9 +922,6 @@ func (s *BumDevmapSync) installLocked(builds []*bdBuild, seen map[string]error) 
 		}
 	}
 
-	// Every devmap is swapped in, or a failed one taken out, before any next
-	// hop is kept: keeping one may wait on netlink, and meanwhile the old
-	// devmaps of the BDs not yet swapped would still send to old members.
 	var errs []error
 	for _, b := range builds {
 		err := failed[b.bd]
@@ -930,9 +931,6 @@ func (s *BumDevmapSync) installLocked(builds []*bdBuild, seen map[string]error) 
 		if err != nil {
 			errs = append(errs, s.failBDLocked(b.bd, err))
 		}
-	}
-	for _, b := range builds {
-		s.keepNeighsLocked(b.bd, b.slots, seen) // the tc path needs them too
 	}
 	return errors.Join(errs...)
 }
@@ -974,6 +972,29 @@ func (s *BumDevmapSync) failBDLocked(bdID uint16, err error) error {
 	cerr := s.clearBDLocked(bdID, reason)
 	s.failed[bdID] = struct{}{}
 	return errors.Join(err, cerr)
+}
+
+// bdNeighs is a BD's flood slots whose next hops are to be kept.
+type bdNeighs struct {
+	bd    uint16
+	slots []bumSlot
+}
+
+// putOffKeepLocked has the rebuild keep the next hops of bd's slots once
+// every devmap of it is swapped in, or taken out (keepPutOffLocked): keeping
+// one may wait on netlink, and meanwhile the old devmaps of a BD not yet
+// swapped would still send to its old members.
+func (s *BumDevmapSync) putOffKeepLocked(bd uint16, slots []bumSlot) {
+	s.putOff = append(s.putOff, bdNeighs{bd: bd, slots: slots})
+}
+
+// keepPutOffLocked keeps the next hops putOffKeepLocked put off.
+func (s *BumDevmapSync) keepPutOffLocked(seen map[string]error) {
+	putOff := s.putOff
+	s.putOff = nil
+	for _, k := range putOff {
+		s.keepNeighsLocked(k.bd, k.slots, seen)
+	}
 }
 
 // keepNeighsLocked keeps the next hops of a BD's flood slots resolved. A slot
@@ -1211,7 +1232,7 @@ func (s *BumDevmapSync) SyncAll() error {
 		seen   = map[string]error{}
 	)
 	for bd := range bds {
-		b, err := s.buildBDLocked(bd, acs[bd], seen)
+		b, err := s.buildBDLocked(bd, acs[bd])
 		if err != nil {
 			errs = append(errs, err)
 		}
