@@ -153,7 +153,7 @@ eval "$(vinbero completion zsh)"
 
 Both need the completion of the shell itself. In zsh, run `autoload -Uz compinit && compinit` first. In bash, the `bash-completion` package is optional.
 
-If you keep the output in a file instead, write it again after an upgrade. With the old file, TAB can still evaluate the line.
+If you keep the output in a file instead, write it again after an upgrade. With the old file, TAB can still evaluate the line. A command line that ends in `--generate-bash-completion` after a `--`, as the old scripts send it, fails with a message to generate the script again, also where you type it yourself.
 
 TAB does not run the command line you are typing, so the words before the cursor are not evaluated:
 
