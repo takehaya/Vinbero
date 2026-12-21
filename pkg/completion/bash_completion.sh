@@ -565,6 +565,11 @@ __{{prog}}_bash_complete() {
                 fi
             done
         fi
+        # No candidate starts with "$". bash completes the name of a variable,
+        # as in $sub, itself.
+        if __{{prog}}_matches "$__vinbero_completion_cur" '^\$\{?[A-Za-z_][A-Za-z0-9_]*$'; then
+            return 0
+        fi
         __{{prog}}_replaced || return 0
         __vinbero_completion_lines=()
         __{{prog}}_lines "$(__{{prog}}_candidates "$__vinbero_completion_cur" ${__vinbero_completion_words[@]+"${__vinbero_completion_words[@]}"} 2>/dev/null)" "" ""
