@@ -50,8 +50,9 @@ func sharedPickHint(foreign []string) string {
 		return ""
 	}
 	return "; if a function that programs share picks the array by an argument, give it the same " +
-		"constant on every path of one program as the argument itself, not kept in a variable of fewer than 8 bytes, "+
-		"set through a pointer by another function or combined with another value (plugin-sdk.md)"
+		"constant on every path of one program as the argument itself, not kept in a variable of fewer than 8 bytes, " +
+		"set through a pointer by another function, combined with another value or spilled to the stack in a program " +
+		"that stores to a stack place computed at run time (plugin-sdk.md)"
 }
 
 // checkOneTailCallKind refuses a program that no slot accepts, because it

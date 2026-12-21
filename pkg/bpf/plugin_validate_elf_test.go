@@ -28,9 +28,13 @@ func dispatchTo(mapNames ...string) *ebpf.CollectionSpec {
 // The type comes from the section of a compiled object as cilium/ebpf reads
 // it: SEC("xdp") is accepted as XDP, SEC("tc") is refused.
 func TestValidatePluginCollection_ProgramTypeFromELF(t *testing.T) {
-	for _, tc := range []struct{ object, program, want string }{
-		{"plugin-counter/plugin.o", "plugin_counter", ""},
-		{"plugin-counter-evil/tc_section.o", "tc_section_evil", `got type SchedCLS from section "tc"`},
+	for _, tc := range []struct {
+		object, program string
+		parsed          ebpf.ProgramType // what cilium/ebpf takes the section for
+		want            string
+	}{
+		{"plugin-counter/plugin.o", "plugin_counter", ebpf.XDP, ""},
+		{"plugin-counter-evil/tc_section.o", "tc_section_evil", ebpf.SchedCLS, `got type SchedCLS from section "tc"`},
 	} {
 		spec, err := ebpf.LoadCollectionSpec("../../sdk/examples/" + tc.object)
 		if errors.Is(err, os.ErrNotExist) {
@@ -38,6 +42,9 @@ func TestValidatePluginCollection_ProgramTypeFromELF(t *testing.T) {
 		}
 		if err != nil {
 			t.Fatal(err)
+		}
+		if prog := spec.Programs[tc.program]; prog == nil || prog.Type != tc.parsed {
+			t.Fatalf("%s: want %s parsed as %s, got %+v", tc.object, tc.program, tc.parsed, prog)
 		}
 		target, err := ValidatePluginCollection(spec, tc.program, SharedReadOnlyMapNamesSet())
 		switch {

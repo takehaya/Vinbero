@@ -44,6 +44,12 @@ Plugins either return through `tailcall_epilogue(ctx, action)` (leaf) or
 in (handoff): `sid_endpoint_progs` from an endpoint slot, `headend_v4_progs`,
 `headend_v6_progs` or `headend_l2_progs` from a headend slot, and never
 `service_return_progs`. The server validator rejects ELFs that satisfy neither.
+It also wants each exit of the entry function to have the `tailcall_epilogue`
+call or the `bpf_tail_call` within 64 instructions before it, and looks only at
+calls in the entry function itself: an entry that hands the packet on through a
+`__noinline` function, and returns without calling the epilogue, is rejected.
+Make such a function `__always_inline`, or keep the `bpf_tail_call` in the
+entry (`docs/design/ja/plugin-sdk.md`).
 
 The recommended way to write a plugin is the `VINBERO_PLUGIN(name)`
 macro, which generates a `SEC("xdp")` wrapper that always returns

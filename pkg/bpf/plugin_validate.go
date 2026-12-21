@@ -328,7 +328,7 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 // running under ro_enforce=warn may choose to log instead of reject, unless
 // the error is an ErrPluginIntegrityMapWrite as well; the
 // returned ProgramSpec is non-nil in that case so the caller can proceed
-// with the same target the strict path would have produced. Step 5 can also
+// with the same target the strict path would have produced. Step 7 can also
 // fail with an error that wraps neither, for a program the analysis cannot
 // follow (an indirect jump, a function re-entered with a pointer into its own
 // frame, a program over the kernel's limits or the analysis's work bound);

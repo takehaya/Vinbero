@@ -182,6 +182,17 @@ func TestValidatePluginForSlot_ConstantThroughSwapAndHelper(t *testing.T) {
 		asm.LoadMem(asm.R2, asm.RFP, -8, asm.DWord),
 		asm.Mov.Reg(asm.R1, asm.R6),
 	}
+	// A number stored at a stack place computed at run time may be what any
+	// later load from the stack reads, so the spilled constant is no longer
+	// one, and the error says so.
+	stray := concat(asm.Instructions{
+		asm.LoadMem(asm.R7, asm.R1, 0, asm.Word),
+		asm.And.Imm(asm.R7, 8),
+		asm.Mov.Reg(asm.R8, asm.RFP),
+		asm.Add.Reg(asm.R8, asm.R7),
+		asm.Mov.Imm(asm.R9, 5),
+		asm.StoreMem(asm.R8, -32, asm.R9, asm.DWord),
+	}, helper)
 	spec := dispatchTo(MapNameSidEndpointProgs, MapNameHeadendV4Progs)
 	spec.Programs = map[string]*ebpf.ProgramSpec{}
 	for _, tc := range []struct {
@@ -189,16 +200,25 @@ func TestValidatePluginForSlot_ConstantThroughSwapAndHelper(t *testing.T) {
 		before    asm.Instructions
 		endpoint  int32    // what the function compares the converted argument with
 		arguments [2]int32 // what the endpoint and the headend program give it
+		refused   bool     // also from the slot of its own type
 	}{
-		{"swap", swap, 1, [2]int32{0x01000000, 1}},
-		{"helper", helper, 0, [2]int32{0, 1}},
+		{"swap", swap, 1, [2]int32{0x01000000, 1}, false},
+		{"helper", helper, 0, [2]int32{0, 1}, false},
+		{"stray", stray, 0, [2]int32{0, 1}, true},
 	} {
 		name, before := tc.name, tc.before
 		for headend, slot := range []string{MapTypeEndpoint, MapTypeHeadendV4} {
 			program := fmt.Sprintf("%s_%s", name, slot)
 			spec.Programs[program] = plugin(asm.Instructions{asm.Mov.Imm(asm.R2, tc.arguments[headend]), callToSymbol(name)},
 				handoff(name, tc.endpoint, before))
-			if _, err := ValidatePluginForSlot(spec, program, slot, roSet()); err != nil {
+			_, err := ValidatePluginForSlot(spec, program, slot, roSet())
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), "a stack place computed at run time") {
+					t.Errorf("%s in a slot of type %s: want refused with the hint on stray stores, got %v", program, slot, err)
+				}
+				continue
+			}
+			if err != nil {
 				t.Errorf("%s in a slot of type %s: %v", program, slot, err)
 			}
 			other := []string{MapTypeHeadendV4, MapTypeEndpoint}[headend]
