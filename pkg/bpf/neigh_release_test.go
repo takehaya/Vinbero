@@ -558,7 +558,7 @@ func TestEncapNeighKeeperHoldsReleasesForUnknownUsers(t *testing.T) {
 		k.bumKnown = func() bool { return known }
 		get := k.neigh.get
 		k.neigh.get = func(ifindex uint32, ip net.IP) (neighEntry, bool, error) {
-			if ifindex == 5 { // the entry to delete: the pass has looked already
+			if ifindex == 5 && releasing() { // the entry to delete: the pass has looked already
 				known = false
 			}
 			return get(ifindex, ip)

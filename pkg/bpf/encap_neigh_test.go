@@ -787,6 +787,18 @@ func TestEncapNeighKeeperWaitsAgainAfterTheBUMSyncWasUnsure(t *testing.T) {
 	}
 }
 
+// releasing reports whether a neighbour read is the one a release makes
+// right before its delete (releaseLocked), the only read of a keeper pass
+// made with bumNeighMu held: a check that runs earlier in the pass, on a
+// read of its own, would otherwise hide whether the release checks again.
+func releasing() bool {
+	if bumNeighMu.TryLock() {
+		bumNeighMu.Unlock()
+		return false
+	}
+	return true
+}
+
 // A release the keeper leaves because a new destination is queued starts
 // the wait again: the queued destination may use the next hop until a route
 // moves it away.
@@ -820,7 +832,7 @@ func TestEncapNeighKeeperWaitsAgainAfterALeftRelease(t *testing.T) {
 			clock = clock.Add(encapNeighReleaseGrace)
 			get, blocked := k.neigh.get, false
 			k.neigh.get = func(ifindex uint32, ip net.IP) (neighEntry, bool, error) {
-				if !blocked { // the release's own read
+				if !blocked && releasing() { // the release's own read
 					blocked = true
 					c.block(k, &unknown)
 				}
