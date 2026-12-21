@@ -100,7 +100,7 @@ __{{prog}}_expand() {
 	# The completion system has set these options its own way. Expand as the
 	# user's shell would.
 	for __vinbero_completion_option in cshjunkiequotes ignorebraces ignoreclosebraces ksharrays \
-		posixidentifiers rcexpandparam rcquotes shwordsplit unset; do
+		octalzeroes posixidentifiers rcexpandparam rcquotes shwordsplit unset; do
 		case ${_comp_caller_options[$__vinbero_completion_option]-} in
 		(on) setopt $__vinbero_completion_option ;;
 		(off) unsetopt $__vinbero_completion_option ;;

@@ -231,6 +231,9 @@ func TestRealZshTabCompletes(t *testing.T) {
 				p + ` --server "http://x/\$missing" sid delete`},
 			{"unset variable with set -u", "unset missing; set -u", p + " --server $missing sid de\t", p + " --server $missing sid delete"},
 			{"unset variable with a wide name", "unset 変数", p + " --server $変数 sid de\t", p + " --server $変数 sid delete"},
+			// The completion system turns octal_zeroes off.
+			{"subscript with a leading zero", "setopt octalzeroes; servers=(a b c d e f g http://x)",
+				p + " --server ${servers[010]} sid de\t", p + " --server ${servers[010]} sid delete"},
 			{"unset variable with a wide letter in its name", "addr=x; unset addré", p + " --server $addré sid de\t", p + " --server $addré sid delete"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
