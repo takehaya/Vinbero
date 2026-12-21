@@ -1244,9 +1244,17 @@ func TestBumRebuildSwapsEveryDevmapBeforeKeepingNexthops(t *testing.T) {
 	if err := s.SyncAll(); err != nil {
 		t.Fatal(err)
 	}
+	if atFirstKeep == nil {
+		t.Fatal("the rebuild kept no next hop")
+	}
 	for bd, ac := range map[uint16]uint32{bumTestBD: b1, bd2: b2} {
 		if _, in := atFirstKeep[bd][ac]; in {
 			t.Errorf("BD %d still sent to AC %d when the first next hop was kept: %v", bd, ac, atFirstKeep[bd])
+		}
+	}
+	for bd, ac := range map[uint16]uint32{bumTestBD: a1, bd2: a2} {
+		if _, in := atFirstKeep[bd][ac]; !in {
+			t.Errorf("BD %d did not send to AC %d when the first next hop was kept: %v", bd, ac, atFirstKeep[bd])
 		}
 	}
 }
