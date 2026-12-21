@@ -183,10 +183,25 @@ func (m *MapOperations) EncapDestinations() ([]netip.Addr, error) {
 	return out, errors.Join(errs...)
 }
 
-// adCacheDsts adds to set the destination of each End.AD cached header.
+// adCacheDsts adds to set the destination of each End.AD cached header. A
+// forward packet rewrites a row in place, its sequence counter odd while it
+// writes (srv6_endpoint_proxy.h): a row is read again until two reads agree
+// on an even counter, as the return path does, and a row that does not
+// settle fails the read, since its destination may be either header's.
 func (m *MapOperations) adCacheDsts(set map[netip.Addr]struct{}) error {
+	mp := m.objs.AdCacheMap
+	if mp == nil {
+		return nil
+	}
+	key := make([]byte, mp.KeySize())
 	var ad AdCacheVal
-	return iterateValues(m.objs.AdCacheMap, &ad, func() {
+	var unsettled int
+	it := mp.Iterate()
+	for it.Next(key, &ad) {
+		if !settleAdCacheRow(mp, key, &ad) {
+			unsettled++
+			continue
+		}
 		// The cached outer IPv6 header, ready to prepend: DA at offset 24.
 		if ad.Valid != 0 && ad.HdrLen >= 40 {
 			var da [IPv6AddrLen]byte
@@ -195,7 +210,33 @@ func (m *MapOperations) adCacheDsts(set map[netip.Addr]struct{}) error {
 				set[a] = struct{}{}
 			}
 		}
-	})
+	}
+	if err := it.Err(); err != nil {
+		return fmt.Errorf("iterate %s: %w", mp.String(), err)
+	}
+	if unsettled > 0 {
+		return fmt.Errorf("%s: %d rows kept changing while read", mp.String(), unsettled)
+	}
+	return nil
+}
+
+// settleAdCacheRow reads the End.AD cache row of key again until two reads
+// agree on an even sequence counter, starting from ad, and leaves the agreed
+// row in ad. A row deleted meanwhile is left invalid. It reports whether the
+// row settled.
+func settleAdCacheRow(mp *ebpf.Map, key []byte, ad *AdCacheVal) bool {
+	for range 4 {
+		var again AdCacheVal
+		if err := mp.Lookup(key, &again); err != nil {
+			ad.Valid = 0
+			return errors.Is(err, ebpf.ErrKeyNotExist)
+		}
+		if ad.Seq%2 == 0 && again.Seq == ad.Seq {
+			return true
+		}
+		*ad = again
+	}
+	return false
 }
 
 // seededEncapDestinations returns the encapsulation destinations the data

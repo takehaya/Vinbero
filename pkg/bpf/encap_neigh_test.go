@@ -81,6 +81,38 @@ func TestEncapDestinations(t *testing.T) {
 	}
 }
 
+// An End.AD cache row a forward packet is rewriting (its sequence counter
+// odd) is not taken for what it holds: the read reports it, so the keeper
+// gives nothing back on it, and the row is read once the counter is even.
+func TestEncapDestinationsWaitForAnAdCacheRowToSettle(t *testing.T) {
+	h := newXDPTestHelper(t)
+	da := netip.MustParseAddr("fc00:ad::1")
+	row := func(seq uint64) *AdCacheVal {
+		ad := &AdCacheVal{Seq: seq, HdrLen: 64, Valid: 1}
+		ad.Hdr[0] = 0x60
+		b := da.As16()
+		copy(ad.Hdr[24:40], b[:])
+		return ad
+	}
+	key := &ServiceIngressKey{Ifindex: 1, VlanId: 7}
+	if err := h.objs.AdCacheMap.Put(key, row(3)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.mapOps.EncapDestinations(); err == nil {
+		t.Error("a row being rewritten was read as settled")
+	}
+	if _, err := h.mapOps.seededEncapDestinations(); err == nil {
+		t.Error("a row being rewritten was read as settled by the cache read")
+	}
+	if err := h.objs.AdCacheMap.Put(key, row(4)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := h.mapOps.seededEncapDestinations()
+	if err != nil || !slices.Equal(got, []netip.Addr{da}) {
+		t.Errorf("seeded = %v, %v; want %v", got, err, da)
+	}
+}
+
 // encapNeighEnv is a namespace pair: this test's namespace (the PE) reaches
 // the underlay gateway over a veth whose peer sits in its own namespace and
 // answers Neighbor Solicitations for two addresses, gw1 and gw2. The SIDs
