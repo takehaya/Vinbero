@@ -67,6 +67,8 @@ __{{prog}}_visible() {
 		case ${(tP)__vinbero_completion_name} in
 		("" | *-local*) return 1 ;;
 		esac
+		# With typeset_to_unset a declared variable can have a type and no value.
+		(( ${(P)+__vinbero_completion_name} )) || return 1
 	done
 }
 
