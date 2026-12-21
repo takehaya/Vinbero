@@ -2086,9 +2086,9 @@ func (k *EncapNeighKeeper) deletedNeigh(ifindex int, ip net.IP) bool {
 	return wanted || owned
 }
 
-// deletedOnTunnel reports whether a deleted entry that deletedNeigh did not
-// know may still be one the keeper keeps: on an IPv6 tunnel the update
-// carries the tunnel's remote for the address. Every owned entry of the
+// deletedOnTunnel reports whether a deleted entry may be one the keeper keeps
+// whatever address the update gives: on an IPv6 tunnel it carries the
+// tunnel's remote for the address. Every owned entry of the
 // device is then noted (regone), and the set's next hops are checked by the
 // pass.
 func (k *EncapNeighKeeper) deletedOnTunnel(ifindex int) bool {
@@ -2233,9 +2233,14 @@ func (c carrierState) cameUp(u netlink.LinkUpdate) bool {
 
 func (k *EncapNeighKeeper) handleNeighUpdate(u netlink.NeighUpdate, rearm map[int32]time.Time, pending func()) {
 	switch {
-	case u.Type == unix.RTM_DELNEIGH && (k.deletedNeigh(u.LinkIndex, u.IP) || k.deletedOnTunnel(u.LinkIndex)):
-		k.setFlag(false, true)
-		pending()
+	case u.Type == unix.RTM_DELNEIGH:
+		// Both: on an IPv6 tunnel the address may be the tunnel's remote,
+		// which may also be the address of another next hop.
+		kept := k.deletedNeigh(u.LinkIndex, u.IP)
+		if onTunnel := k.deletedOnTunnel(u.LinkIndex); kept || onTunnel {
+			k.setFlag(false, true)
+			pending()
+		}
 	case u.Type == unix.RTM_NEWNEIGH && u.State == netlink.NUD_FAILED:
 		dev := int32(u.LinkIndex)
 		if until, ok := rearm[dev]; ok && time.Now().Before(until) && k.keepsNeigh(u.LinkIndex, u.IP) {

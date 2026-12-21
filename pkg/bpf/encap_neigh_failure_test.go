@@ -1037,16 +1037,18 @@ func TestEncapNeighKeeperRemakesADeletedIdleNexthopOnATunnel(t *testing.T) {
 	if err := k.pass(); err != nil {
 		t.Fatal(err)
 	}
-	key := neighKey(2, net.ParseIP("fe80::1"))
-	delete(nt.entries, key) // flushed, the link staying up
-	delete(nt.ours, key)
-	k.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_DELNEIGH,
-		Neigh: netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("2001:db8::9")}}, nil, func() {}) // the tunnel's remote
-	if err := k.pass(); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := nt.entries[key]; !ok || !nt.ours[key] {
-		t.Errorf("want the deleted %s made again as the keeper's", key)
+	key := neighKey(2, net.ParseIP("fe80::1"))                  // flushed, the link staying up
+	for _, remote := range []string{"2001:db8::9", "fe80::5"} { // the tunnel's remote, maybe another next hop's address
+		delete(nt.entries, key)
+		delete(nt.ours, key)
+		k.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_DELNEIGH,
+			Neigh: netlink.Neigh{LinkIndex: 2, IP: net.ParseIP(remote)}}, nil, func() {})
+		if err := k.pass(); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := nt.entries[key]; !ok || !nt.ours[key] {
+			t.Errorf("remote %s: want the deleted %s made again as the keeper's", remote, key)
+		}
 	}
 }
 
