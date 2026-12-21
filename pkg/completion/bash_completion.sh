@@ -347,7 +347,8 @@ __{{prog}}_unquote_cur() {
 # __{{prog}}_dequote prints the text $1 without its quotes and the
 # backslashes that escape a character, as bash compares a word with
 # candidates. In double quotes a backslash escapes only "$", a backtick, '"',
-# a backslash and a newline. It evaluates nothing.
+# a backslash and a newline. A backslash at the end goes in any quotes. It
+# evaluates nothing.
 __{{prog}}_dequote() {
     local __vinbero_completion_k __vinbero_completion_c __vinbero_completion_q= __vinbero_completion_out=
     for ((__vinbero_completion_k = 0; __vinbero_completion_k < ${#1}; __vinbero_completion_k++)); do
@@ -356,6 +357,8 @@ __{{prog}}_dequote() {
             __vinbero_completion_q=
         elif [[ -z $__vinbero_completion_q && ( $__vinbero_completion_c == \' || $__vinbero_completion_c == \" ) ]]; then
             __vinbero_completion_q=$__vinbero_completion_c
+        elif [[ $__vinbero_completion_c == \\ && $((__vinbero_completion_k + 1)) -eq ${#1} ]]; then
+            : # the escape of a character not typed yet, also in quotes
         elif [[ $__vinbero_completion_c == \\ && ( -z $__vinbero_completion_q ||
             ( $__vinbero_completion_q == \" && ${1:__vinbero_completion_k+1:1} == [\$\`\"\\$'\n'] ) ) ]]; then
             __vinbero_completion_k=$((__vinbero_completion_k + 1))

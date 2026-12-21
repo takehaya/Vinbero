@@ -199,6 +199,9 @@ func TestRealBashTabCompletes(t *testing.T) {
 			// quote only the text after it.
 			{"cursor in closed quotes", "", p + ` sid "de"` + left(1) + "\t", p + ` sid "delete"`},
 			{"open quote in a flag", "", p + ` --"ser` + "\t", p + ` --"server"`},
+			// zsh makes a pattern of these.
+			{"trailing backslash in double quotes", "", p + ` sid "de\` + "\t", p + ` sid "delete"`},
+			{"trailing backslash in single quotes", "", p + ` sid 'de\` + "\t", p + ` sid 'delete'`},
 			// After an open single quote bash evaluates nothing where the
 			// directory exists as it is, as the current one does.
 			{"file name without a directory after an open quote", "touch '${a-b}-unique-name'", p + ` sid '${a-b}-uni` + "\t", p + ` sid '${a-b}-unique-name'`},
