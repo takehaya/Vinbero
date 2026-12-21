@@ -79,13 +79,14 @@ __{{prog}}_ifs() {
 		[[ ${_comp_caller_options[shwordsplit]-} == on && $__vinbero_completion_bare == *\$[A-Za-z_\{]* ]]
 }
 
-# __{{prog}}_wide_name reports whether the word $1 has a "$" before a character
-# that zsh takes for part of a name, as in $変数, although the patterns of this
-# script know only ASCII names. Such a word is passed as typed.
+# __{{prog}}_wide_name reports whether the word $1 has a "$" before a name in
+# which zsh takes a character other than an ASCII letter, digit or "_" for part
+# of it, as in $変数 or $addré, although the patterns of this script know only
+# ASCII names. Such a word is passed as typed.
 __{{prog}}_wide_name() {
 	setopt localoptions extendedglob noshglob
 	# A string, so that the script also loads with sh_glob set.
-	local __vinbero_completion_pattern='*$(+|)([[:IDENT:]]~[A-Za-z0-9_])*'
+	local __vinbero_completion_pattern='*$(+|)[A-Za-z0-9_]#([[:IDENT:]]~[A-Za-z0-9_])*'
 	[[ $1 == ${~__vinbero_completion_pattern} ]]
 }
 
