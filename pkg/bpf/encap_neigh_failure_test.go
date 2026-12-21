@@ -1141,3 +1141,39 @@ func TestEncapNeighKeeperForgetsAnIdleEntrySomeoneReplaced(t *testing.T) {
 		t.Errorf("made %s again, which no destination uses and someone else made", key)
 	}
 }
+
+// A whole resolution that cannot read an idle kept entry to see whether
+// someone replaced it fails, and its retry reads it again.
+func TestEncapNeighKeeperRetriesAFailedReadOfAnIdleEntry(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	nt.entries[key] = netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1"), State: netlink.NUD_PERMANENT}
+	delete(nt.ours, key)                                       // someone else's static entry now
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3)} // and the route leaves it
+	get := k.neigh.get
+	failed := false
+	k.neigh.get = func(ifindex uint32, ip net.IP) (neighEntry, bool, error) {
+		if neighKey(ifindex, ip) == key && !failed {
+			failed = true
+			return neighEntry{}, false, unix.ENOBUFS
+		}
+		return get(ifindex, ip)
+	}
+	k.setFlag(true, false)
+	if err := k.pass(); !errors.Is(err, unix.ENOBUFS) {
+		t.Fatalf("pass: %v, want the failed read", err)
+	}
+	if err := k.retryPass(); err != nil {
+		t.Fatal(err)
+	}
+	if _, owned := k.owned[key]; owned {
+		t.Error("the retry did not read the idle entry again: still owned")
+	}
+}

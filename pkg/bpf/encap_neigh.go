@@ -1663,7 +1663,7 @@ func (k *EncapNeighKeeper) applyLocked(release bool, relink map[uint32]struct{})
 		}
 	}
 	if release {
-		k.forgetReplacedIdleLocked(wanted, relink)
+		errs = append(errs, k.forgetReplacedIdleLocked(wanted, relink)...)
 	}
 	errs = append(errs, k.remarkIdleLocked(wanted, relink, failedDevs)...)
 	errs = append(errs, k.releaseUnusedLocked(wanted, release)...)
@@ -1715,19 +1715,24 @@ func (k *EncapNeighKeeper) remark(t NeighTarget) (bool, error) {
 // owned entry no destination uses that the re-probe does not read anyway,
 // and forgets one someone replaced: deleted by its new owner during the
 // release grace, it would otherwise be made again as the keeper's. A read
-// that fails leaves the entry for the next one, and the release reads it
-// again before it deletes.
-func (k *EncapNeighKeeper) forgetReplacedIdleLocked(wanted map[string]NeighTarget, relink map[uint32]struct{}) {
+// that fails is an error, which the retry reads again.
+func (k *EncapNeighKeeper) forgetReplacedIdleLocked(wanted map[string]NeighTarget, relink map[uint32]struct{}) []error {
+	var errs []error
 	for key, t := range k.owned {
 		_, used := wanted[key]
 		_, up := relink[t.Ifindex]
 		if used || up {
 			continue
 		}
-		if n, exists, err := k.neigh.get(t.Ifindex, t.IP); err == nil && exists && !n.ours() {
+		n, exists, err := k.neigh.get(t.Ifindex, t.IP)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("read the neighbour %s on %d: %w", t.IP, t.Ifindex, err))
+		case exists && !n.ours():
 			delete(k.owned, key)
 		}
 	}
+	return errs
 }
 
 // remarkIdleLocked runs the carrier re-probe of the devices in relink over the
