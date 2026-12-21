@@ -555,6 +555,118 @@ func TestCrossServiceAtomicSerializationAndRollbackAndNonCanonicalRDExportRT(t *
 	}
 }
 
+func TestCrossServiceWithdrawGuardsAndEVPNNextHopRollback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	ctrl := newStatefulSRPolicyCtrl()
+	srAdv := &fakeSRPolicyAdv{}
+	mupCtrl := &fakeMUPController{}
+	evpnCtrl := &fakeEvpnAdv{}
+	routeMu := &sync.Mutex{}
+
+	sp := NewSrPolicyServer(ctrl, srAdv, "2001:db8::1", 0)
+	ms := NewMupServer(mupCtrl, "2001:db8::1", 0, nil, nil)
+	bs := NewBgpRouteServer(nil, srAdv, evpnCtrl, mupCtrl, nil, nil)
+	sp.SetStore(res)
+	ms.SetStore(res)
+	bs.SetStore(res)
+	sp.SetOpMutex(routeMu)
+	ms.SetOpMutex(routeMu)
+	bs.SetOpMutex(routeMu)
+	ms.SetConflictCheck(bs.HasMupRoute)
+	bs.SetMupConflictCheck(ms.HasRoute)
+	sp.SetConflictCheck(bs.HasSrPolicy)
+	bs.SetSrPolicyConflictCheck(sp.HasAdvertisedPolicy)
+
+	// 1. MupService-owned route cannot be withdrawn via BgpWithdrawMup.
+	if resp, err := ms.MupCreate(context.Background(), connect.NewRequest(&v1.MupCreateRequest{
+		Routes: []*v1.BgpMupRoute{{RouteType: "dsd", Rd: "65000:1", Address: "192.0.2.88", Srv6Sid: "fd00:1:1:88::"}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("MupCreate: %v %v", err, resp.Msg.Errors)
+	}
+	if resp, err := bs.BgpWithdrawMup(context.Background(), connect.NewRequest(&v1.BgpWithdrawMupRequest{
+		Routes: []*v1.BgpMupRoute{{RouteType: "dsd", Rd: "65000:1", Address: "192.0.2.88"}},
+	})); err != nil || len(resp.Msg.Errors) != 1 || len(mupCtrl.wdDSD) != 0 {
+		t.Fatalf("expected BgpWithdrawMup rejected without GoBGP withdraw: err=%v opErrs=%v wd=%d", err, resp.Msg.Errors, len(mupCtrl.wdDSD))
+	}
+
+	// 2. BgpRouteService-owned MUP route cannot be deleted via MupDelete.
+	if resp, err := bs.BgpAdvertiseMup(context.Background(), connect.NewRequest(&v1.BgpAdvertiseMupRequest{
+		Routes: []*v1.BgpMupRoute{{RouteType: "dsd", Rd: "65000:1", Address: "192.0.2.89", Srv6Sid: "fd00:1:1:89::", NextHop: "2001:db8::1"}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("BgpAdvertiseMup: %v %v", err, resp.Msg.Errors)
+	}
+	if resp, err := ms.MupDelete(context.Background(), connect.NewRequest(&v1.MupDeleteRequest{
+		Routes: []*v1.BgpMupRoute{{RouteType: "dsd", Rd: "65000:1", Address: "192.0.2.89"}},
+	})); err != nil || len(resp.Msg.Errors) != 1 || len(mupCtrl.wdDSD) != 0 {
+		t.Fatalf("expected MupDelete rejected without GoBGP withdraw: err=%v opErrs=%v wd=%d", err, resp.Msg.Errors, len(mupCtrl.wdDSD))
+	}
+
+	// 3. SrPolicyService-owned advertised policy cannot be withdrawn via BgpWithdrawSrPolicy(dist=0).
+	if resp, err := sp.SrPolicyCreate(context.Background(), connect.NewRequest(&v1.SrPolicyCreateRequest{
+		Policies: []*v1.SrPolicyDef{{Color: 300, Endpoint: "2001:db8::30", Segments: []string{"fc00:1::1"}, Advertise: true}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("SrPolicyCreate: %v %v", err, resp.Msg.Errors)
+	}
+	if resp, err := bs.BgpWithdrawSrPolicy(context.Background(), connect.NewRequest(&v1.BgpWithdrawSrPolicyRequest{
+		Keys: []*v1.BgpSrPolicyKey{{Color: 300, Endpoint: "2001:db8::30", Distinguisher: 0}},
+	})); err != nil || len(resp.Msg.Errors) != 1 || len(srAdv.withdrawn) != 0 {
+		t.Fatalf("expected BgpWithdrawSrPolicy rejected without GoBGP withdraw: err=%v opErrs=%v wd=%d", err, resp.Msg.Errors, len(srAdv.withdrawn))
+	}
+
+	// 4. Non-advertised local SR Policy Create/Delete must not withdraw an independent BgpRouteService dist=0 advertisement.
+	if resp, err := bs.BgpAdvertiseSrPolicy(context.Background(), connect.NewRequest(&v1.BgpAdvertiseSrPolicyRequest{
+		Policies: []*v1.BgpSrPolicy{{Color: 400, Endpoint: "2001:db8::40", Distinguisher: 0, Segments: []string{"fc00:1::1"}, NextHop: "2001:db8::1"}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("BgpAdvertiseSrPolicy: %v %v", err, resp.Msg.Errors)
+	}
+	if resp, err := sp.SrPolicyCreate(context.Background(), connect.NewRequest(&v1.SrPolicyCreateRequest{
+		Policies: []*v1.SrPolicyDef{{Color: 400, Endpoint: "2001:db8::40", Segments: []string{"fc00:1::2"}, Advertise: false}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("local SrPolicyCreate(advertise=false): %v %v", err, resp.Msg.Errors)
+	}
+	if resp, err := sp.SrPolicyDelete(context.Background(), connect.NewRequest(&v1.SrPolicyDeleteRequest{
+		Keys: []*v1.SrPolicyKey{{Color: 400, Endpoint: "2001:db8::40"}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("local SrPolicyDelete: %v %v", err, resp.Msg.Errors)
+	}
+	if len(srAdv.withdrawn) != 0 {
+		t.Fatalf("non-advertised local SR Policy create/delete withdrew BgpRouteService advertisement: withdrawn=%+v", srAdv.withdrawn)
+	}
+
+	// 5. EVPN IMET and ES NextHop-change save failure withdraws new NLRI before re-pushing prev.
+	if resp, err := bs.BgpAdvertiseEvpnImet(context.Background(), connect.NewRequest(&v1.BgpAdvertiseEvpnImetRequest{
+		Imets: []*v1.BgpEvpnImet{{Rd: "65000:1", EthernetTag: 10, Sid: "fd00:1:1:10::", NextHop: "2001:db8::1"}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("initial IMET: %v %v", err, resp.Msg.Errors)
+	}
+	if resp, err := bs.BgpAdvertiseEvpnEs(context.Background(), connect.NewRequest(&v1.BgpAdvertiseEvpnEsRequest{
+		Segments: []*v1.BgpEvpnEs{{Rd: "65000:1", Esi: "00:11:22:33:44:55:66:77:88:99", EsImportRt: "00:11:22:33:44:55", NextHop: "2001:db8::1"}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("initial ES: %v %v", err, resp.Msg.Errors)
+	}
+	bs.SetStore(failingBgpRouteStore{err: errors.New("save failed")})
+	if resp, err := bs.BgpAdvertiseEvpnImet(context.Background(), connect.NewRequest(&v1.BgpAdvertiseEvpnImetRequest{
+		Imets: []*v1.BgpEvpnImet{{Rd: "65000:1", EthernetTag: 10, Sid: "fd00:1:1:10::", NextHop: "2001:db8::2"}},
+	})); err != nil || len(resp.Msg.Errors) != 1 {
+		t.Fatalf("expected IMET save failure, got err=%v opErrs=%v", err, resp.Msg.Errors)
+	}
+	if len(evpnCtrl.mcastWithdrawn) != 1 {
+		t.Fatalf("IMET NextHop-change rollback did not withdraw new NLRI before re-pushing prev: mcastWithdrawn=%d", len(evpnCtrl.mcastWithdrawn))
+	}
+	if resp, err := bs.BgpAdvertiseEvpnEs(context.Background(), connect.NewRequest(&v1.BgpAdvertiseEvpnEsRequest{
+		Segments: []*v1.BgpEvpnEs{{Rd: "65000:1", Esi: "00:11:22:33:44:55:66:77:88:99", EsImportRt: "00:11:22:33:44:55", NextHop: "2001:db8::2"}},
+	})); err != nil || len(resp.Msg.Errors) != 1 {
+		t.Fatalf("expected ES save failure, got err=%v opErrs=%v", err, resp.Msg.Errors)
+	}
+	if len(evpnCtrl.esWithdrawn) != 1 {
+		t.Fatalf("ES NextHop-change rollback did not withdraw new NLRI before re-pushing prev: esWithdrawn=%d", len(evpnCtrl.esWithdrawn))
+	}
+}
+
 func BenchmarkMupRoutes1000SaveAndRestore(b *testing.B) {
 	const count = 1000
 	routes := make([]netresource.ManagedMupRoute, count)

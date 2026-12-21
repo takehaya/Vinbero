@@ -317,6 +317,9 @@ func (s *BgpRouteServer) withdrawOneSrPolicy(ctx context.Context, k *v1.BgpSrPol
 		Endpoint:      endpoint,
 		Distinguisher: k.GetDistinguisher(),
 	}
+	if key.Distinguisher == 0 && s.srPolicyConflictCheck != nil && s.srPolicyConflictCheck(key.Color, key.Endpoint) {
+		return fmt.Errorf("SR Policy %s (dist=0) is managed by SrPolicyService; use SrPolicyDelete or SrPolicyUpdate", srPolicyTrigger(key.Color, key.Endpoint.String()))
+	}
 	matchPol := func(sp netresource.ManagedBgpSrPolicy) bool {
 		return sp.Color == key.Color && canonicalAddr(sp.Endpoint) == key.Endpoint.String() && sp.Distinguisher == key.Distinguisher
 	}

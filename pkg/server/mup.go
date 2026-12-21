@@ -412,6 +412,9 @@ func (s *MupServer) deleteOne(ctx context.Context, r *v1.BgpMupRoute) error {
 	defer s.opMu.Unlock()
 	mr.RD = canonicalizeRD(s.advertiser, mr.RD)
 	key := mupKeyFor(mr)
+	if s.conflictCheck != nil && s.conflictCheck(key) {
+		return fmt.Errorf("MUP route %s is advertised by BgpRouteService; use BgpWithdrawMup", mupRouteID(r))
+	}
 	prev, existed, prevUnrestored, err := s.removePersistedLocked(key)
 	if err != nil {
 		return err

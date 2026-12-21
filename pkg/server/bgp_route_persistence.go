@@ -510,25 +510,31 @@ func (s *BgpRouteServer) rollbackEvpnMac(ctx context.Context, key bgp.EVPNMACKey
 }
 
 func (s *BgpRouteServer) rollbackEvpnImet(ctx context.Context, key bgp.EVPNMcastKey, prev netresource.ManagedBgpEvpnImet, hadPrev bool) error {
-	if hadPrev {
-		return s.evpn.PushEVPNInclusiveMulticast(ctx, bgp.EVPNRoute{
-			Type: bgp.EVPNRouteTypeInclusiveMulticast, RD: prev.RD, RTs: slices.Clone(prev.RouteTargets),
-			EthernetTag: prev.EthernetTag, SRv6SID: prev.SID, NextHop: prev.NextHop,
-		})
+	wdErr := s.evpn.WithdrawEVPNInclusiveMulticast(ctx, key)
+	if !hadPrev {
+		return wdErr
 	}
-	return s.evpn.WithdrawEVPNInclusiveMulticast(ctx, key)
+	pushErr := s.evpn.PushEVPNInclusiveMulticast(ctx, bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeInclusiveMulticast, RD: prev.RD, RTs: slices.Clone(prev.RouteTargets),
+		EthernetTag: prev.EthernetTag, SRv6SID: prev.SID, NextHop: prev.NextHop,
+	})
+	return errors.Join(wdErr, pushErr)
 }
 
 func (s *BgpRouteServer) rollbackEvpnEs(ctx context.Context, key bgp.EVPNESKey, prev netresource.ManagedBgpEvpnEs, hadPrev bool) error {
-	if hadPrev {
-		if esi, err := bpf.ParseValidESI(prev.ESI); err == nil {
-			return s.evpn.PushEVPNEthernetSegment(ctx, bgp.EVPNRoute{
-				Type: bgp.EVPNRouteTypeEthernetSegment, RD: prev.RD, ESI: esi,
-				ESImportRT: prev.EsImportRT, NextHop: prev.NextHop,
-			})
-		}
+	wdErr := s.evpn.WithdrawEVPNEthernetSegment(ctx, key)
+	if !hadPrev {
+		return wdErr
 	}
-	return s.evpn.WithdrawEVPNEthernetSegment(ctx, key)
+	esi, err := bpf.ParseValidESI(prev.ESI)
+	if err != nil {
+		return errors.Join(wdErr, err)
+	}
+	pushErr := s.evpn.PushEVPNEthernetSegment(ctx, bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeEthernetSegment, RD: prev.RD, ESI: esi,
+		ESImportRT: prev.EsImportRT, NextHop: prev.NextHop,
+	})
+	return errors.Join(wdErr, pushErr)
 }
 
 func (s *BgpRouteServer) rollbackEvpnAd(ctx context.Context, key bgp.EVPNADKey, prev netresource.ManagedBgpEvpnAd, hadPrev bool) error {

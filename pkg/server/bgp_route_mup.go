@@ -238,6 +238,9 @@ func (s *BgpRouteServer) withdrawOneMup(ctx context.Context, r *v1.BgpMupRoute) 
 	defer s.opMu.Unlock()
 	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	key := mupKeyFor(mr)
+	if s.mupConflictCheck != nil && s.mupConflictCheck(key) {
+		return fmt.Errorf("MUP route %s is managed by MupService; use MupDelete", mupRouteID(r))
+	}
 	matchMup := func(m netresource.ManagedMupRoute) bool {
 		pmr, err := parseManagedMUPRoute(m)
 		if err != nil {

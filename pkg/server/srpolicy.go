@@ -288,6 +288,9 @@ func (s *SrPolicyServer) syncAdvertise(ctx context.Context, advertise bool, p bg
 		return nil
 	}
 	if !advertise {
+		if s.conflictCheck != nil && s.conflictCheck(srPolicyAdvertiseKey(p)) {
+			return nil
+		}
 		return s.advertiser.WithdrawPolicy(ctx, srPolicyAdvertiseKey(p))
 	}
 	nh, err := bgp.ValidateIPv6NextHop(s.nextHop)
@@ -380,8 +383,9 @@ func (s *SrPolicyServer) deleteOne(ctx context.Context, key *v1.SrPolicyKey) err
 		return nil
 	}
 	lp := apply.LocalSRPolicy(key.GetColor(), endpoint, nil, 0)
-	if s.advertiser != nil {
-		if err := s.advertiser.WithdrawPolicy(ctx, srPolicyAdvertiseKey(lp)); err != nil {
+	advKey := srPolicyAdvertiseKey(lp)
+	if s.advertiser != nil && (s.conflictCheck == nil || !s.conflictCheck(advKey)) {
+		if err := s.advertiser.WithdrawPolicy(ctx, advKey); err != nil {
 			rbSnap := s.restoreState(k, prev, hadPrev, prevUnrestored)
 			if rbErr := s.saveSnapshot(rbSnap); rbErr != nil {
 				return errors.Join(err, fmt.Errorf("re-persist SR Policy after withdraw failure: %w", rbErr))
