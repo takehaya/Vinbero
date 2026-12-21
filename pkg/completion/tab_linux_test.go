@@ -421,11 +421,14 @@ func TestRealTabCompletesAFileNameAfterASignedSubscript(t *testing.T) {
 		`[[ -z ${BASH_VERSION-} ]] || ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 402)) || : >"$HOME/skip"`
 	for _, sh := range interactiveShells() {
 		keys, want := p+` sid delete -- "${parts[-1]}/uniq`, p+` sid delete -- "${parts[-1]}/unique-name"`
-		// bash 5.2 escapes the "$" of the word when it completes it, with the
-		// script of urfave/cli too.
-		escaped := p + ` sid delete -- "\${parts[-1]}/unique-name"`
+		// bash before 5.3 escapes the "$" of the word when it completes it,
+		// with the script of urfave/cli too.
+		escaped := ""
+		if bashBefore(sh, 503) {
+			escaped = p + ` sid delete -- "\${parts[-1]}/unique-name"`
+		}
 		if sh.binary() == "zsh" {
-			keys, want, escaped = p+" sid delete -- ${parts[-1]}/uniq", p+" sid delete -- ${parts[-1]}/unique-name", ""
+			keys, want = p+" sid delete -- ${parts[-1]}/uniq", p+" sid delete -- ${parts[-1]}/unique-name"
 		}
 		t.Run(sh.name, func(t *testing.T) {
 			if got := typeTab(t, sh, setup, keys+"\t"); got != want && (escaped == "" || got != escaped) {
@@ -563,4 +566,18 @@ func TestRealTabAfterDoubleDashDoesNotRunTheCommand(t *testing.T) {
 			})
 		}
 	}
+}
+
+// bashBefore reports whether sh is a bash older than the version given as
+// major * 100 + minor.
+func bashBefore(sh interactiveShell, version int) bool {
+	if sh.binary() != "bash" {
+		return false
+	}
+	out, err := exec.Command("bash", "--norc", "--noprofile", "-c", `echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))`).Output()
+	if err != nil {
+		return false
+	}
+	got, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	return err == nil && got < version
 }
