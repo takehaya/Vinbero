@@ -1818,3 +1818,51 @@ func TestEncapNeighKeeperHoldsReleasesWhileAWriteIsInFlight(t *testing.T) {
 		t.Errorf("released %v after the write, want fe80::1", nt.dels)
 	}
 }
+
+// An End.B6 install notifies its policy's destination once more after the
+// SID that refers to the policy is published, and counts as a write in
+// flight until then: the aux write's own notifications come before the
+// data plane can use it. So does an in-place change, whose SID switches to
+// the new policy last.
+func TestEndB6NotifiesAfterTheSIDIsPublished(t *testing.T) {
+	h := newXDPTestHelper(t)
+	src, _ := ParseIPv6("fc00:e01::1")
+	segs, n, err := ParseSegments([]string{"fc00:d08::1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := buildLpmKeyV6("fc00:b6::1/128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type seen struct {
+		aux      int // the SID's aux index, -1 before it is published
+		inFlight bool
+	}
+	var at []seen
+	h.mapOps.SetEncapChangeHook(func([]netip.Addr) {
+		var e SidFunctionEntry
+		s := seen{aux: -1, inFlight: h.mapOps.encapWrites.Load() > 0}
+		if h.objs.SidFunctionMap.Lookup(key, &e) == nil {
+			s.aux = int(e.AuxIndex)
+		}
+		at = append(at, s)
+	})
+	t.Cleanup(func() { h.mapOps.SetEncapChangeHook(nil) })
+	h.createSidFunctionB6("fc00:b6::1/128", actionEndB6Encaps, modeHEncaps, src, segs, n)
+	if len(at) == 0 || at[len(at)-1].aux < 0 || !at[len(at)-1].inFlight {
+		t.Errorf("install: %+v at the notifications, want the last after the publish, in flight", at)
+	}
+	at = nil
+	aux := NewSidAuxB6Policy(&HeadendEntry{Mode: modeHEncaps, NumSegments: n, SrcAddr: src, Segments: segs})
+	idx, err := h.mapOps.UpdateSidFunctionInPlace("fc00:b6::1/128", OwnerRPC, actionEndB6Encaps, aux, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(at) == 0 || at[len(at)-1].aux != int(idx) || !at[len(at)-1].inFlight {
+		t.Errorf("in-place change to aux %d: %+v at the notifications, want the last after the switch, in flight", idx, at)
+	}
+	if h.mapOps.encapWritesInFlight() {
+		t.Error("a write is still counted in flight after the change")
+	}
+}

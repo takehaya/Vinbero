@@ -88,6 +88,9 @@ func undoInPlaceAux(s inPlaceSteps, idx uint32, granted bool) {
 // by CollectUnreferencedBuiltinAux at the next start. It returns the new aux
 // index (0 when aux is nil).
 func (m *MapOperations) UpdateSidFunctionInPlace(triggerPrefix string, owner OwnerTag, slot uint8, aux *SidAuxEntry, grantIfindex uint32) (uint32, error) {
+	// Around the switch to the new policy too: the aux write notifies before
+	// the data plane can reach it (allocAndPutBuiltinAux).
+	defer m.encapWriting(sidPolicyDst(&SidFunctionEntry{Action: slot}, aux)...)()
 	key, err := buildLpmKeyV6(triggerPrefix)
 	if err != nil {
 		return 0, fmt.Errorf("failed to build LPM key: %w", err)

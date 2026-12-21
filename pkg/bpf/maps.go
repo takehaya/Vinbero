@@ -1369,6 +1369,9 @@ func (m *MapOperations) CreateSidFunctionAs(triggerPrefix string, entry *SidFunc
 }
 
 func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag, id sidhold.Identity) error {
+	// Around the SID's publish too: the aux write notifies before the data
+	// plane can reach the policy (allocAndPutBuiltinAux).
+	defer m.encapWriting(sidPolicyDst(entry, aux)...)()
 	if aux == nil && *entry == heldSidEntry {
 		return ErrHeldMarkerEntry
 	}
