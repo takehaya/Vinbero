@@ -626,3 +626,33 @@ func TestEncapNeighKeeperRescueKeepsTheReprobe(t *testing.T) {
 		t.Errorf("marked %v after the rescue, want %s re-probed", nt.sets, key)
 	}
 }
+
+// A carrier that comes back on a device whose only next hop a route left,
+// and which the keeper keeps through the release grace, re-probes that
+// entry: a route that takes it back finds it managed and would not.
+func TestEncapNeighKeeperReprobesAnIdleNexthop(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3)} // the route leaves fe80::1 on 2
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if !k.hasNexthopsOn(2) {
+		t.Fatal("a carrier coming back on the device of a kept entry is ignored")
+	}
+	k.carrierUp(2)
+	nt.sets = nil
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if key := neighKey(2, net.ParseIP("fe80::1")); !slices.Equal(nt.sets, []string{key}) {
+		t.Errorf("marked %v after the carrier came back, want %s re-probed", nt.sets, key)
+	}
+}

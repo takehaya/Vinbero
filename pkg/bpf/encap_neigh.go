@@ -1542,6 +1542,7 @@ func (k *EncapNeighKeeper) applyLocked(release bool, relink map[uint32]struct{})
 			failedDevs[uint32(g.ifindex)] = struct{}{}
 		}
 	}
+	errs = append(errs, k.remarkIdleLocked(wanted, relink, failedDevs)...)
 	errs = append(errs, k.releaseUnusedLocked(wanted, release)...)
 	if len(errs) > 0 {
 		k.recheck = true
@@ -1581,6 +1582,27 @@ func (k *EncapNeighKeeper) remark(t NeighTarget) (bool, error) {
 		return false, fmt.Errorf("re-probe %s on %d: %w", t.IP, t.Ifindex, err)
 	}
 	return false, nil
+}
+
+// remarkIdleLocked runs the carrier re-probe of the devices in relink over the
+// owned entries no destination uses now: a route that takes one back within
+// the release grace finds it managed and would not re-probe it. One that is
+// gone or no longer managed is left: it is not wanted. A device whose re-probe
+// failed goes into failedDevs.
+func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relink, failedDevs map[uint32]struct{}) []error {
+	var errs []error
+	for key, t := range k.owned {
+		_, up := relink[t.Ifindex]
+		_, used := wanted[key]
+		if !up || used {
+			continue
+		}
+		if _, err := k.remark(t); err != nil {
+			errs = append(errs, err)
+			failedDevs[t.Ifindex] = struct{}{}
+		}
+	}
+	return errs
 }
 
 // usersKnownLocked reports whether the keeper knows every user of an owned
@@ -1867,12 +1889,20 @@ func (k *EncapNeighKeeper) keepsNeigh(ifindex int, ip net.IP) bool {
 	return wanted || owned
 }
 
-// hasNexthopsOn reports whether a next hop of the set is on ifindex.
+// hasNexthopsOn reports whether a next hop of the set, or an entry the keeper
+// owns (one a route left keeps it through the release grace), is on ifindex.
 func (k *EncapNeighKeeper) hasNexthopsOn(ifindex int) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	_, ok := k.wantedDevs[uint32(ifindex)]
-	return ok
+	if _, ok := k.wantedDevs[uint32(ifindex)]; ok {
+		return true
+	}
+	for _, t := range k.owned {
+		if t.Ifindex == uint32(ifindex) {
+			return true
+		}
+	}
+	return false
 }
 
 // Run sweeps once and then follows writes, route changes, deleted entries,
