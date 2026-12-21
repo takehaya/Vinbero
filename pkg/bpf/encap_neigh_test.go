@@ -1151,13 +1151,36 @@ func TestEncapNeighKeeperResolution(t *testing.T) {
 	}
 }
 
+// deferredWriting returns where body defers encapWriting(...)() as one of its
+// own statements, or token.NoPos: the call notifies there, before the
+// writes that follow, and the deferred call of what it returns when the
+// function returns, after them. Deferring encapWriting(...) itself, or the
+// whole call in a closure, would notify only after; calling it without the
+// defer, only before.
+func deferredWriting(body *ast.BlockStmt) token.Pos {
+	for _, st := range body.List {
+		d, ok := st.(*ast.DeferStmt)
+		if !ok {
+			continue
+		}
+		inner, ok := d.Call.Fun.(*ast.CallExpr)
+		if !ok {
+			continue
+		}
+		if sel, ok := inner.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "encapWriting" {
+			return d.Pos()
+		}
+	}
+	return token.NoPos
+}
+
 // Every function in this package that writes an encapsulation map hands the
-// written destinations to the keeper before its first write
+// written destinations to the keeper before its first write and after it
 // (encapWriting), or is listed here with the reason it does not. A new
-// writer that forgets fails this test; so does one that defers
-// encapWriting(...) itself, which would notify only after. Before, not after: the data plane
-// may use a written entry at once, and a release decides against the
-// destinations notified so far (releaseLocked).
+// writer that forgets fails this test, and so does one that does not defer
+// encapWriting(...)() itself (deferredWriting). Before, not only after: the
+// data plane may use a written entry at once, and a release decides against
+// the destinations notified so far (releaseLocked).
 func TestEncapMapWritersNotify(t *testing.T) {
 	encapMaps := map[string]bool{
 		"HeadendV4Map": true, "HeadendV6Map": true, "MupUplinkV4Map": true, "MupUplinkV6Map": true,
@@ -1190,20 +1213,13 @@ func TestEncapMapWritersNotify(t *testing.T) {
 			if !ok || fn.Body == nil {
 				continue
 			}
-			writes, firstWrite, notifyAt := "", token.NoPos, token.NoPos
+			writes, firstWrite, notifyAt := "", token.NoPos, deferredWriting(fn.Body)
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
 					return true
 				}
 				switch fun := call.Fun.(type) {
-				case *ast.CallExpr:
-					// encapWriting(...)(): the call notifies before, and
-					// the deferred call of what it returns after. A defer
-					// of encapWriting(...) alone would notify only after.
-					if sel, ok := fun.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "encapWriting" && notifyAt == token.NoPos {
-						notifyAt = call.Pos()
-					}
 				case *ast.SelectorExpr:
 					if inner, ok := fun.X.(*ast.SelectorExpr); ok && encapMaps[inner.Sel.Name] {
 						switch fun.Sel.Name {
