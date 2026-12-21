@@ -256,6 +256,11 @@ func TestBumDevmapSyncAt32Slots(t *testing.T) {
 	if reason := s.unserved[bumTestBD]; reason == "" {
 		t.Error("the BD is not recorded as falling back")
 	}
+	// Which uplinks the peers take follows the routes and the gateways'
+	// reachability, which may change with no notification.
+	if !s.retryPending() {
+		t.Error("a BD of too many uplinks is not retried")
+	}
 	if sl := bumSlotsOf(t, h.objs, bumTestBD); sl != (BpfBumSlots{}) {
 		t.Errorf("bum_slots of a BD without devmap = %+v, want none", sl)
 	}

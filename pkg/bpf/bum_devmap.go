@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -477,6 +478,18 @@ func (s *BumDevmapSync) ingressVrf(ifindex uint32, vlan uint16) (uint32, bool, e
 const splitACsReason = "its ACs resolve a peer differently (an iif ip rule, a VRF, or an AC with no usable route), " +
 	"and its devmap holds one uplink per peer"
 
+// tooManyUplinksReason starts the reason of a BD whose flood peers leave
+// through more uplinks than a plan holds. Unlike the other reasons of
+// unservable, it follows the routes and the gateways' reachability, so the
+// retry builds the BD again (mayComeBack).
+const tooManyUplinksReason = "its flood peers leave through "
+
+// mayComeBack reports whether a BD that fell back for reason may be served
+// again with no change to its configuration.
+func mayComeBack(reason string) bool {
+	return reason == splitACsReason || strings.HasPrefix(reason, tooManyUplinksReason)
+}
+
 // unservable returns why xdp mode cannot serve a BD with these ACs and
 // flood slots, or "". Such a BD gets no devmap, so its BUM takes the tc
 // path and the bridge (BUM_XDP_FALLBACK).
@@ -502,7 +515,7 @@ func unservable(acs []bumAC, ifindexes []uint32, slots []bumSlot) string {
 		uplinks[sl.uplink] = struct{}{}
 	}
 	if len(uplinks) > BumPlanMaxUplinks {
-		return fmt.Sprintf("its flood peers leave through %d uplinks, and a frame's replication plan holds %d",
+		return fmt.Sprintf(tooManyUplinksReason+"%d uplinks, and a frame's replication plan holds %d",
 			len(uplinks), BumPlanMaxUplinks)
 	}
 	return ""
@@ -1402,8 +1415,9 @@ const bumExcludedRetry = 30 * time.Second
 
 // retryPending reports whether a rebuild could bring something back: a
 // build, a lookup or a scan of the maps that failed, a next hop that could
-// not be kept resolved, a slot left out, a BD whose ACs disagree. A BD that
-// xdp mode cannot serve for its configuration cannot come back: its slots
+// not be kept resolved, a slot left out, a BD whose ACs disagree or whose
+// peers take too many uplinks. A BD that xdp mode cannot serve for its
+// configuration cannot come back: its slots
 // stay recorded, so they warn once, but only a BD that may return counts.
 func (s *BumDevmapSync) retryPending() bool {
 	s.mu.Lock()
@@ -1418,12 +1432,12 @@ func (s *BumDevmapSync) retryPending() bool {
 		return true
 	}
 	for key := range s.excluded {
-		if reason, unserved := s.unserved[key.bd]; !unserved || reason == splitACsReason {
+		if reason, unserved := s.unserved[key.bd]; !unserved || mayComeBack(reason) {
 			return true
 		}
 	}
 	for _, reason := range s.unserved {
-		if reason == splitACsReason {
+		if mayComeBack(reason) {
 			return true
 		}
 	}
