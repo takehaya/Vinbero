@@ -449,7 +449,6 @@ func (s *Server) Setup() {
 		_, _ = w.Write([]byte("OK"))
 	})
 
-	// Prometheus metrics endpoint (per-server registry, no global state).
 	metricsHandler, _ := metrics.NewHandler(s.metricsSources(pluginServer))
 	s.mux.Handle("/metrics", metricsHandler)
 	s.logger.Info("Registered Prometheus metrics endpoint", zap.String("path", "/metrics"))
@@ -458,17 +457,17 @@ func (s *Server) Setup() {
 func (s *Server) metricsSources(pluginServer *PluginServer) metrics.Sources {
 	src := metrics.Sources{
 		StatsEnabled: s.cfg != nil && s.cfg.Setting.EnableStats,
-		Plugins:      pluginServer,
 		BGPPeers:     s.bgpPeersSrc,
 		L3Export:     s.l3ExportSrc,
 		EVPNExport:   s.evpnExportSrc,
 		Prober:       s.proberSrc,
+		Cplane:       s.cplaneMgr,
+	}
+	if pluginServer != nil {
+		src.Plugins = pluginServer
 	}
 	if s.mapOps != nil {
 		src.Dataplane = s.mapOps
-	}
-	if s.cplaneMgr != nil {
-		src.Cplane = s.cplaneMgr
 	}
 	return src
 }

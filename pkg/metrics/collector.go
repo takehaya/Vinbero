@@ -78,7 +78,7 @@ func NewHandler(src Sources) (http.Handler, *prometheus.Registry) {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		NewCollector(src),
 	)
-	return promhttp.HandlerFor(reg, promhttp.HandlerOpts{}), reg
+	return promhttp.HandlerFor(reg, promhttp.HandlerOpts{MaxRequestsInFlight: 4}), reg
 }
 
 // Collector implements prometheus.Collector by snapshotting Vinbero's kernel
@@ -291,7 +291,6 @@ func NewCollector(src Sources) *Collector {
 	}
 }
 
-// Describe sends all metric descriptors to ch.
 func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	descs := []*prometheus.Desc{
 		c.statsEnabled, c.xdpPackets, c.xdpBytes, c.slotPackets, c.slotBytes,
@@ -309,7 +308,6 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	}
 }
 
-// Collect snapshots every configured subsystem and emits Prometheus metrics.
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.statsEnabled, prometheus.GaugeValue, boolFloat(c.src.StatsEnabled))
 	c.collectDataplane(ch)
@@ -368,11 +366,7 @@ func (c *Collector) collectSlotStats(ch chan<- prometheus.Metric) {
 
 func (c *Collector) collectMapUsage(ch chan<- prometheus.Metric) {
 	usages, err := c.src.Dataplane.ReadMapUsage()
-	if err != nil {
-		ch <- prometheus.MustNewConstMetric(c.scrapeSuccess, prometheus.GaugeValue, 0, "bpf_maps")
-		return
-	}
-	ch <- prometheus.MustNewConstMetric(c.scrapeSuccess, prometheus.GaugeValue, 1, "bpf_maps")
+	ch <- prometheus.MustNewConstMetric(c.scrapeSuccess, prometheus.GaugeValue, boolFloat(err == nil), "bpf_maps")
 	for _, u := range usages {
 		ch <- prometheus.MustNewConstMetric(c.mapEntries, prometheus.GaugeValue, float64(u.Entries), u.Name)
 		ch <- prometheus.MustNewConstMetric(c.mapCapacity, prometheus.GaugeValue, float64(u.MaxEntries), u.Name)
@@ -439,7 +433,9 @@ func (c *Collector) collectProber(ch chan<- prometheus.Metric) {
 			dst = p.Dst.String()
 		}
 		ch <- prometheus.MustNewConstMetric(c.proberPathUp, prometheus.GaugeValue, boolFloat(p.Up), gid, pidx, dst)
-		ch <- prometheus.MustNewConstMetric(c.proberPathRTT, prometheus.GaugeValue, p.RTT.Seconds(), gid, pidx, dst)
+		if p.Probeable && !p.LastReply.IsZero() {
+			ch <- prometheus.MustNewConstMetric(c.proberPathRTT, prometheus.GaugeValue, p.RTT.Seconds(), gid, pidx, dst)
+		}
 		ch <- prometheus.MustNewConstMetric(c.proberPathMiss, prometheus.GaugeValue, float64(p.MissStreak), gid, pidx, dst)
 		ch <- prometheus.MustNewConstMetric(c.proberPathTrans, prometheus.CounterValue, float64(p.Transitions), gid, pidx, dst)
 	}

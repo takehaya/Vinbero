@@ -1,6 +1,9 @@
 package export
 
-import "slices"
+import (
+	"cmp"
+	"slices"
+)
 
 // VRFExportSnapshot captures one VRF's current auto-advertise state.
 type VRFExportSnapshot struct {
@@ -28,9 +31,6 @@ type BDExportSnapshot struct {
 // ExportStats returns a point-in-time snapshot of L3VPN and underlay
 // auto-advertise counts for observability.
 func (e *Exporter) ExportStats() ([]VRFExportSnapshot, UnderlayExportSnapshot) {
-	if e == nil {
-		return nil, UnderlayExportSnapshot{}
-	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -43,13 +43,7 @@ func (e *Exporter) ExportStats() ([]VRFExportSnapshot, UnderlayExportSnapshot) {
 		})
 	}
 	slices.SortFunc(vrfs, func(a, b VRFExportSnapshot) int {
-		if a.VRFName < b.VRFName {
-			return -1
-		}
-		if a.VRFName > b.VRFName {
-			return 1
-		}
-		return 0
+		return cmp.Compare(a.VRFName, b.VRFName)
 	})
 
 	var ul UnderlayExportSnapshot
@@ -66,9 +60,6 @@ func (e *Exporter) ExportStats() ([]VRFExportSnapshot, UnderlayExportSnapshot) {
 // ExportStats returns a point-in-time snapshot of EVPN bridge-domain MAC/RT3
 // and Ethernet Segment RT4 advertisement counts for observability.
 func (e *EVPNExporter) ExportStats() ([]BDExportSnapshot, int) {
-	if e == nil {
-		return nil, 0
-	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -83,13 +74,7 @@ func (e *EVPNExporter) ExportStats() ([]BDExportSnapshot, int) {
 		})
 	}
 	slices.SortFunc(bds, func(a, b BDExportSnapshot) int {
-		if a.BdID < b.BdID {
-			return -1
-		}
-		if a.BdID > b.BdID {
-			return 1
-		}
-		return 0
+		return cmp.Compare(a.BdID, b.BdID)
 	})
 	return bds, len(e.es)
 }

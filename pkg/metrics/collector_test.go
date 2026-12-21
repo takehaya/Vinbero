@@ -124,7 +124,8 @@ func fullTestSources() Sources {
 			es:  2,
 		},
 		Prober: fakeProber{
-			{GroupID: 1, PathIndex: 0, Dst: netip.MustParseAddr("fd00:2::1"), Probeable: true, Up: true, RTT: 2 * time.Millisecond, MissStreak: 0, Transitions: 3},
+			{GroupID: 1, PathIndex: 0, Dst: netip.MustParseAddr("fd00:2::1"), Probeable: true, Up: true, RTT: 2 * time.Millisecond, LastReply: time.Unix(1700000000, 0), MissStreak: 0, Transitions: 3},
+			{GroupID: 1, PathIndex: 1, Probeable: false, Up: true},
 		},
 		Cplane: fakeCplane{
 			{Name: "obs", Backend: "wasm", Dead: false, HeadendEntries: 4, AdvertisedRoutes: 2, LocalSIDs: 1, DroppedEvents: 1, Quarantined: 0, Restarts: 0, MemoryPages: 4},
@@ -166,8 +167,12 @@ vinbero_xdp_packets_total{counter="rx_packets"} 42
 # TYPE vinbero_xdp_slot_packets_total counter
 vinbero_xdp_slot_packets_total{map_type="endpoint",name="End",slot="1"} 10
 vinbero_xdp_slot_packets_total{map_type="endpoint",name="plugin:my_counter",slot="32"} 5
+# HELP vinbero_prober_path_rtt_seconds Most recent probe round-trip time for an ECMP path in seconds.
+# TYPE vinbero_prober_path_rtt_seconds gauge
+vinbero_prober_path_rtt_seconds{dst="fd00:2::1",group_id="1",path_index="0"} 0.002
 # HELP vinbero_prober_path_up Liveness of a probed ECMP path (1 = up, 0 = down).
 # TYPE vinbero_prober_path_up gauge
+vinbero_prober_path_up{dst="",group_id="1",path_index="1"} 1
 vinbero_prober_path_up{dst="fd00:2::1",group_id="1",path_index="0"} 1
 # HELP vinbero_cplane_plugin_memory_bytes Current linear memory size in bytes for a WASM control-plane plugin.
 # TYPE vinbero_cplane_plugin_memory_bytes gauge
@@ -179,6 +184,7 @@ vinbero_cplane_plugin_memory_bytes{backend="wasm",name="obs"} 262144
 		"vinbero_bpf_map_entries",
 		"vinbero_xdp_packets_total",
 		"vinbero_xdp_slot_packets_total",
+		"vinbero_prober_path_rtt_seconds",
 		"vinbero_prober_path_up",
 		"vinbero_cplane_plugin_memory_bytes",
 	); err != nil {
@@ -192,18 +198,22 @@ func TestCollector_PartialErrorsAndDisabledSubsystems(t *testing.T) {
 		Dataplane: &fakeDataplane{
 			statsErr: errors.New("stats boom"),
 			usage:    []bpf.MapUsage{{Name: "fdb_map", Entries: 1, MaxEntries: 1024}},
+			usageErr: errors.New("partial map iteration error"),
 		},
 		BGPPeers: fakeBGPPeers{err: errors.New("bgp boom")},
 	}
 	c := NewCollector(src)
 	const want = `
+# HELP vinbero_bpf_map_entries Current number of live entries in a Vinbero control BPF map.
+# TYPE vinbero_bpf_map_entries gauge
+vinbero_bpf_map_entries{map="fdb_map"} 1
 # HELP vinbero_prober_enabled Whether the active SRv6 ECMP path prober is enabled (1 or 0).
 # TYPE vinbero_prober_enabled gauge
 vinbero_prober_enabled 0
 # HELP vinbero_scrape_success Whether scraping a Vinbero metrics subsystem succeeded (1 or 0).
 # TYPE vinbero_scrape_success gauge
 vinbero_scrape_success{subsystem="bgp_peers"} 0
-vinbero_scrape_success{subsystem="bpf_maps"} 1
+vinbero_scrape_success{subsystem="bpf_maps"} 0
 vinbero_scrape_success{subsystem="xdp_slot_stats"} 1
 vinbero_scrape_success{subsystem="xdp_stats"} 0
 # HELP vinbero_xdp_stats_enabled Whether XDP data-plane statistics collection (settings.enable_stats) is enabled (1 or 0).
@@ -211,6 +221,7 @@ vinbero_scrape_success{subsystem="xdp_stats"} 0
 vinbero_xdp_stats_enabled 0
 `
 	if err := testutil.CollectAndCompare(c, strings.NewReader(want),
+		"vinbero_bpf_map_entries",
 		"vinbero_prober_enabled",
 		"vinbero_scrape_success",
 		"vinbero_xdp_stats_enabled",
@@ -242,18 +253,27 @@ func TestNewHandler_ServesPrometheusAndProcessMetrics(t *testing.T) {
 	}
 }
 
-func BenchmarkMetricsScrape_8192Entries(b *testing.B) {
+func BenchmarkMetricsScrape(b *testing.B) {
 	src := fullTestSources()
-	// Simulate realistic 16 control maps plus 43 XDP counters and 20 BGP peers.
 	dp := src.Dataplane.(*fakeDataplane)
+	dp.stats = make([]bpf.AggregatedStats, 43)
+	for i := range dp.stats {
+		dp.stats[i] = bpf.AggregatedStats{Name: "CTR_" + string(rune('A'+i%26)) + "_" + string(rune('0'+i/26)), Packets: uint64(i * 10), Bytes: uint64(i * 100)}
+	}
 	dp.usage = make([]bpf.MapUsage, 16)
 	for i := range dp.usage {
-		dp.usage[i] = bpf.MapUsage{Name: "map_" + string(rune('a'+i)), Entries: 8192, MaxEntries: 16384}
+		dp.usage[i] = bpf.MapUsage{Name: "map_" + string(rune('a'+i)), Entries: 512, MaxEntries: 16384}
 	}
+	peers := make([]bgp.PeerState, 20)
+	for i := range peers {
+		peers[i] = bgp.PeerState{Neighbor: "2001:db8::" + string(rune('a'+i)), PeerASN: uint32(65000 + i), SessionState: "established"}
+	}
+	src.BGPPeers = fakeBGPPeers{peers: peers}
+
 	h, _ := NewHandler(src)
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {

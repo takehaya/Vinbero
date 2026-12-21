@@ -1,10 +1,14 @@
 package bpf
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/cilium/ebpf"
 )
+
+// auxReservedSlot is the fixed sentinel slot in sid_aux_map ("no aux").
+const auxReservedSlot uint32 = 0
 
 // MapUsage reports the current number of entries and configured capacity
 // of one BPF map.
@@ -15,11 +19,12 @@ type MapUsage struct {
 }
 
 // ReadMapUsage counts live entries and reads MaxEntries for each control-plane
-// BPF map in the collection. Array maps (like sid_aux_map) are counted by their
-// allocated entries when tracked via their owner map, or by non-zero keys for
-// hash/LPM maps.
+// BPF map in the collection. Hash and LPM maps are counted via BPF_MAP_GET_NEXT_KEY;
+// sid_aux_map (an ARRAY map) is counted via non-empty owner tags in aux_owner_map.
+// On per-map errors (e.g. concurrent FDB churn), partial results for the remaining
+// maps are still returned alongside the joined error.
 func (m *MapOperations) ReadMapUsage() ([]MapUsage, error) {
-	if m == nil || m.objs == nil {
+	if m.objs == nil {
 		return nil, nil
 	}
 	type namedMap struct {
@@ -45,24 +50,27 @@ func (m *MapOperations) ReadMapUsage() ([]MapUsage, error) {
 	}
 
 	out := make([]MapUsage, 0, len(targets)+1)
+	var errs []error
 	for _, t := range targets {
 		if t.m == nil {
 			continue
 		}
 		usage, err := measureMapUsage(t.name, t.m)
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
+			continue
 		}
 		out = append(out, usage)
 	}
-	if m.objs.SidAuxMap != nil {
+	if m.objs.SidAuxMap != nil && m.objs.AuxOwnerMap != nil {
 		usage, err := measureAuxMapUsage(m.objs.SidAuxMap, m.objs.AuxOwnerMap)
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
+		} else {
+			out = append(out, usage)
 		}
-		out = append(out, usage)
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 func measureMapUsage(name string, m *ebpf.Map) (MapUsage, error) {
@@ -70,15 +78,21 @@ func measureMapUsage(name string, m *ebpf.Map) (MapUsage, error) {
 	if err != nil {
 		return MapUsage{}, fmt.Errorf("%s info: %w", name, err)
 	}
-	keyBuf := make([]byte, info.KeySize)
-	valBuf := make([]byte, info.ValueSize)
-	iter := m.Iterate()
+	cur := make([]byte, info.KeySize)
+	next := make([]byte, info.KeySize)
+	var prev any
 	count := 0
-	for iter.Next(&keyBuf, &valBuf) {
+	for {
+		err := m.NextKey(prev, next)
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			break
+		}
+		if err != nil {
+			return MapUsage{}, fmt.Errorf("%s next_key: %w", name, err)
+		}
 		count++
-	}
-	if err := iter.Err(); err != nil {
-		return MapUsage{}, fmt.Errorf("%s iterate: %w", name, err)
+		cur, next = next, cur
+		prev = cur
 	}
 	return MapUsage{
 		Name:       name,
@@ -87,27 +101,22 @@ func measureMapUsage(name string, m *ebpf.Map) (MapUsage, error) {
 	}, nil
 }
 
-// measureAuxMapUsage counts occupied slots in the fixed-size sid_aux_map
-// ARRAY by checking non-empty owner tags in its paired aux_owner_map.
-// Slot 0 is the reserved "no aux" sentinel and is excluded from the count.
 func measureAuxMapUsage(auxMap, ownerMap *ebpf.Map) (MapUsage, error) {
 	info, err := auxMap.Info()
 	if err != nil {
 		return MapUsage{}, fmt.Errorf("sid_aux_map info: %w", err)
 	}
 	count := 0
-	if ownerMap != nil {
-		var idx uint32
-		var owner BpfAuxOwner
-		iter := ownerMap.Iterate()
-		for iter.Next(&idx, &owner) {
-			if idx != 0 && owner.Tag[0] != 0 {
-				count++
-			}
+	var idx uint32
+	var owner BpfAuxOwner
+	iter := ownerMap.Iterate()
+	for iter.Next(&idx, &owner) {
+		if idx != auxReservedSlot && owner.Tag[0] != 0 {
+			count++
 		}
-		if err := iter.Err(); err != nil {
-			return MapUsage{}, fmt.Errorf("aux_owner_map iterate: %w", err)
-		}
+	}
+	if err := iter.Err(); err != nil {
+		return MapUsage{}, fmt.Errorf("aux_owner_map iterate: %w", err)
 	}
 	return MapUsage{
 		Name:       "sid_aux_map",
