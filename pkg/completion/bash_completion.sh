@@ -292,7 +292,6 @@ __{{prog}}_candidates() {
         __vinbero_completion_args+=("$__vinbero_completion_cur")
     fi
     __vinbero_completion_args+=("--generate-bash-completion")
-    __{{prog}}_ifs_readonly || IFS=$' \t\n'
     export VINBERO_COMPLETION_REQUEST=1
     if [[ $__vinbero_completion_prog == "$__vinbero_completion_raw" ]]; then
         __vinbero_completion_opts=$(eval "${__vinbero_completion_options-}"

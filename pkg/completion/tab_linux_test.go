@@ -223,6 +223,9 @@ func TestRealBashTabCompletes(t *testing.T) {
 			// The program is called with the user's options.
 			{"wrapper that matches without regard to case", "shopt -s nocasematch; profile=Dev; " + p + `() { [[ $profile == dev ]] && command ` + p + ` "$@"; }`,
 				p + " sid de\t", p + " sid delete"},
+			// Also with the user's IFS, which zsh's completion system hides.
+			{"wrapper that splits with the user's IFS", "IFS=$' \\t\\n,'; profile=dev,localhost; " + p + `() { local name addr; read -r name addr <<<"$profile"; [[ $name == dev ]] && command ` + p + ` --server "$addr" "$@"; }`,
+				p + " sid de\t", p + " sid delete"},
 			{"keyword option and a file name", "set -k; touch unique-name", p + " sid > uni\t", p + " sid > unique-name"},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
