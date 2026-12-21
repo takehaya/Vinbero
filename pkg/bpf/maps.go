@@ -2170,6 +2170,7 @@ func (m *MapOperations) DeleteMupUplinkV6(instance uint32, endpoint string, teid
 // error, so a failure leaves the old classification fully in place. A change
 // rebuilds the BUM devmaps: an AC's VRF decides its copies' outer lookup.
 func (m *MapOperations) SetIngressVrf(mapping map[IngressACKey]uint32) error {
+	defer m.holdReleases()() // until the rebuild is done
 	old := make(map[IngressACKey]uint32)
 	var key IngressACKey
 	var val uint32
@@ -2227,6 +2228,7 @@ func (m *MapOperations) SetIngressVrf(mapping map[IngressACKey]uint32) error {
 // denyAction) an unmapped AC instead of falling into the global VRF (vrf 0).
 // A change rebuilds the BUM devmaps, as SetIngressVrf does.
 func (m *MapOperations) SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8) error {
+	defer m.holdReleases()() // until the rebuild is done
 	var key uint32
 	var prev IngressPolicy
 	_ = m.objs.IngressPolicyMap.Lookup(&key, &prev)

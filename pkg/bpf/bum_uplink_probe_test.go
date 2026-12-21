@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
@@ -1771,12 +1772,20 @@ func TestBumFailedScanClearsWhatAFailedRemovalLeft(t *testing.T) {
 	}
 }
 
-// A bridge-domain peer writer holds the keeper's releases back until its
-// BUM rebuild has looked the slots up: the rebuild claims a next hop only
-// an AC's lookup selects, after the write's own notifications end.
-func TestBdPeerWritersHoldReleasesThroughTheBumRebuild(t *testing.T) {
+// A writer whose BUM rebuild follows its write (a bridge-domain peer
+// created or rewritten, a change to the front door's classification) holds
+// the keeper's releases back until the rebuild has looked the slots up, and
+// first waits for a release already running (a call of the hook with no
+// destination): the rebuild claims a next hop only an AC's lookup selects.
+func TestBumRebuildingWritersHoldReleases(t *testing.T) {
 	h := newXDPBumHelper(t)
-	var lookups, held int
+	var lookups, held, waits int
+	h.mapOps.SetEncapChangeHook(func(dsts []netip.Addr) {
+		if len(dsts) == 0 {
+			waits++
+		}
+	})
+	t.Cleanup(func() { h.mapOps.SetEncapChangeHook(nil) })
 	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP },
 		func(UplinkQuery) (BumUplink, error) {
 			lookups++
@@ -1810,13 +1819,20 @@ func TestBdPeerWritersHoldReleasesThroughTheBumRebuild(t *testing.T) {
 		{"update", func() error {
 			return errors.Join(h.mapOps.UpdateBdPeersOwned(bumTestBD, []BdPeerUpdate{{Index: 0, Entry: peer("fc00:100:3::1")}}, OwnerRPC)...)
 		}},
+		{"ingress VRF", func() error {
+			return h.mapOps.SetIngressVrf(map[IngressACKey]uint32{{Ifindex: 1, VlanId: 100}: 0})
+		}},
+		{"ingress policy", func() error { return h.mapOps.SetIngressPolicy(true, false, 0) }},
 	} {
-		lookups, held = 0, 0
+		lookups, held, waits = 0, 0, 0
 		if err := w.write(); err != nil {
 			t.Fatalf("%s: %v", w.name, err)
 		}
 		if lookups == 0 || held != lookups {
 			t.Errorf("%s: %d of the rebuild's %d lookups ran with the releases held, want every one", w.name, held, lookups)
+		}
+		if waits == 0 {
+			t.Errorf("%s: did not wait for a release already running", w.name)
 		}
 		if h.mapOps.encapWritesInFlight() {
 			t.Errorf("%s: the releases are still held after the write", w.name)

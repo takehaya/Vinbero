@@ -26,7 +26,8 @@ import (
 // SetEncapChangeHook installs fn to receive the outer destinations of every
 // map write that can add an encapsulation (headend, MUP session, ECMP path,
 // SR policy, L2 headend, BD peer, End.B6 SID, service-return circuit); nil
-// removes it. fn must not block. The EncapNeighKeeper uses it to resolve a
+// removes it. fn must not block, and is called with no destination to
+// wait for a release already running (holdReleases). The EncapNeighKeeper uses it to resolve a
 // new destination at once. TestEncapMapWritersNotify fails when a writer of
 // one of those maps does not call encapWriting before it writes.
 func (m *MapOperations) SetEncapChangeHook(fn func(dsts []netip.Addr)) {
@@ -63,17 +64,22 @@ func (m *MapOperations) encapWriting(dsts ...netip.Addr) func() {
 }
 
 // holdReleases holds the keeper's releases back until the returned func
-// runs, as a write between its two notifications does (encapWriting). A
-// bridge-domain peer writer takes it before its write and gives it up after
-// its BUM rebuild: a flood slot looks its peer up from the AC, which may
-// select a next hop the keeper's own lookups do not, and only the rebuild,
-// after the write's notifications, claims that next hop. The write's own
-// first notification waits for a release already running.
+// runs, as a write between its two notifications does (encapWriting), and
+// waits for a release already running: a call of the hook with no
+// destination takes the lock a release holds. A writer whose BUM rebuild
+// follows its write takes it before the write and gives it up after the
+// rebuild (a bridge-domain peer created or rewritten, a change to the front
+// door's classification): a flood slot looks its peer up from the AC, which
+// may select a next hop the keeper's own lookups do not, and only the
+// rebuild claims that next hop.
 func (m *MapOperations) holdReleases() func() {
 	if m == nil {
 		return func() {}
 	}
 	m.encapWrites.Add(1)
+	if fn := m.encapHook.Load(); fn != nil {
+		(*fn)(nil)
+	}
 	return func() { m.encapWrites.Add(-1) }
 }
 
