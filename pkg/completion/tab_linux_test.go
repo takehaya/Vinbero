@@ -273,6 +273,8 @@ func TestRealBashTabCompletesVariables(t *testing.T) {
 			{"array name as the target of a redirection", "", p + " sid > ${SERVE\t", p + " sid > ${SERVERS["},
 			{"array index after a word break", `COMP_WORDBREAKS="$COMP_WORDBREAKS,"`, p + " --server a,${SERVERS[1\t", p + " --server a,${SERVERS[1]}"},
 			{"read-only prev", "readonly prev=1", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
+			// The script's own variables are no candidates.
+			{"variable named like the script's", "__vinbero_server=x", p + " --server $__vinbero_\t", p + " --server $__vinbero_server"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, arrays+"\n"+tc.setup, tc.keys); got != tc.want {

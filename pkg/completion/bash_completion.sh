@@ -427,7 +427,15 @@ __{{prog}}_variables() {
     fi
     local cur 2>/dev/null || return 1
     "$__vinbero_completion_get" -n "=:<>&" cur 2>/dev/null || return 1
-    [[ $cur == \$* ]] && "$__vinbero_completion_complete"
+    [[ $cur == \$* ]] && "$__vinbero_completion_complete" || return 1
+    # The names of the script's own variables are no candidates.
+    local -a __vinbero_completion_names=()
+    for __vinbero_completion_get in ${COMPREPLY[@]+"${COMPREPLY[@]}"}; do
+        if [[ $__vinbero_completion_get != *__vinbero_completion_* ]]; then
+            __vinbero_completion_names+=("$__vinbero_completion_get")
+        fi
+    done
+    COMPREPLY=(${__vinbero_completion_names[@]+"${__vinbero_completion_names[@]}"})
 }
 
 # __{{prog}}_point sets __vinbero_completion_point to the number of characters
