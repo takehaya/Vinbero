@@ -179,6 +179,8 @@ func TestRealBashTabCompletes(t *testing.T) {
 				p + " sid de\t", p + " sid delete"},
 			{"redirection to a descriptor variable", `((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 401)) || : >"$HOME/skip"`,
 				p + " {fd}</dev/null sid de\t", p + " {fd}</dev/null sid delete"},
+			{"redirection to a descriptor array element", `((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 401)) || : >"$HOME/skip"`,
+				p + " {fd[0]}</dev/null sid de\t", p + " {fd[0]}</dev/null sid delete"},
 			{"redirections without word breaks", "COMP_WORDBREAKS=${COMP_WORDBREAKS//[<>]}",
 				p + " </dev/null 2>/dev/null sid</dev/null de\t", p + " </dev/null 2>/dev/null sid</dev/null delete"},
 			// bash itself calls no completion function after a "&", also in "2>&1".

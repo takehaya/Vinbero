@@ -171,13 +171,19 @@ __{{prog}}_scan_part() {
 }
 
 # __{{prog}}_descriptor reports whether $1, written before a redirection
-# operator, names the descriptor: a number or, from bash 4.1, a {name}.
+# operator, names the descriptor: a number or, from bash 4.1, a {name}, also
+# with a subscript.
 __{{prog}}_descriptor() {
     if [[ -n $1 && $1 != *[!0-9]* ]]; then
         return 0
     fi
-    [[ $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1])) -ge 401 && $1 == \{[A-Za-z_]*\} &&
-        ${1:1:${#1}-2} != *[!A-Za-z0-9_]* ]]
+    [[ $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1])) -ge 401 && $1 == \{[A-Za-z_]*\} ]] || return 1
+    set -- "${1:1:${#1}-2}"
+    # The name may have a subscript, as in {fd[0]}.
+    if [[ $1 == *\[*\] ]]; then
+        set -- "${1%%\[*}"
+    fi
+    [[ $1 != *[!A-Za-z0-9_]* ]]
 }
 
 # __{{prog}}_safe_word reports whether expanding the word $1 runs nothing: it
