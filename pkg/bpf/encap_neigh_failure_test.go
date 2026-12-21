@@ -517,3 +517,42 @@ func TestEncapNeighKeeperReprobeRereadsTheEntry(t *testing.T) {
 		t.Errorf("marked %v, entry %+v; want the replaced entry left as it is", nt.sets, nt.entries[key])
 	}
 }
+
+// A carrier re-probe that finds the entry no longer managed when it reads it
+// again (flushed and learned again as a dynamic entry since the list) makes it
+// managed again, as a pass does with any entry that is not managed, instead of
+// counting the re-probe as done.
+func TestEncapNeighKeeperReprobeRemakesAnUnmanagedEntry(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	nt := &fakeNeighTable{
+		entries: map[string]netlink.Neigh{key: {
+			LinkIndex: 2, IP: net.ParseIP("fe80::1"), State: netlink.NUD_FAILED,
+			Flags: netlink.NTF_EXT_LEARNED, FlagsExt: netlink.NTF_EXT_MANAGED,
+		}},
+		ours: map[string]bool{key: true},
+	}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	list := k.neigh.list
+	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
+		out, err := list(ifindex, family)
+		nt.entries[key] = netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1"), State: netlink.NUD_STALE}
+		delete(nt.ours, key)
+		return out, err
+	}
+	k.carrierUp(2)
+	nt.sets = nil
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(nt.sets, []string{key}) || !neighManaged(nt.entries[key]) || !nt.ours[key] {
+		t.Errorf("marked %v, entry %+v; want the dynamic entry made managed and vinberod's again", nt.sets, nt.entries[key])
+	}
+	if _, owned := k.owned[key]; !owned {
+		t.Error("the keeper does not own the entry it made managed again")
+	}
+}

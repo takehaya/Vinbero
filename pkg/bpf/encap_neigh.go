@@ -1366,7 +1366,7 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 			if !gone {
 				continue
 			}
-			// Flushed since the list: made below.
+			// Flushed or no longer managed since the list: made below.
 		}
 		mine, err := k.makeManaged(t)
 		if err != nil {
@@ -1457,13 +1457,15 @@ func (k *EncapNeighKeeper) applyLocked(release bool, relink map[uint32]struct{})
 // its carrier back, so that the kernel probes it at once. It reads the entry
 // alone right before, and leaves one that someone changed since the list
 // (remarkAfterCarrier): a mark would make it look vinberod's again. It
-// reports whether the entry is gone, to be made again.
+// reports whether the entry is to be made again: gone, or no longer managed
+// (flushed and learned again, or replaced by a dynamic or static one), which
+// makeManaged handles like any entry that is not managed.
 func (k *EncapNeighKeeper) remark(t NeighTarget) (bool, error) {
 	n, exists, err := k.neigh.get(t.Ifindex, t.IP)
 	switch {
 	case err != nil:
 		return false, fmt.Errorf("read the neighbour %s on %d: %w", t.IP, t.Ifindex, err)
-	case !exists:
+	case !exists, !neighManaged(n.Neigh):
 		return true, nil
 	case !remarkAfterCarrier(n.Neigh):
 		return false, nil
