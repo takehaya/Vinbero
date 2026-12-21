@@ -205,6 +205,11 @@ func TestValidatePluginProgram_ForbiddenHelper_RedirectMap(t *testing.T) {
 	if !strings.Contains(err.Error(), "bpf_redirect_map") {
 		t.Errorf("error should name the forbidden helper, got: %v", err)
 	}
+	// The epilogue only returns the action, so the advice is an action or
+	// a built-in that forwards, not a redirect through the epilogue.
+	if !strings.Contains(err.Error(), "return XDP_PASS, XDP_TX or XDP_DROP through tailcall_epilogue") {
+		t.Errorf("error should say what a plugin returns instead, got: %v", err)
+	}
 }
 
 // Kfuncs are allowed so plugins can access BPF-exposed kernel APIs.

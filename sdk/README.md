@@ -37,6 +37,11 @@ their enum value) and room for more; plugins cannot be registered there.
 | `headend_v6_progs`   | `headend_v6` | 0-15                  | **16-31** |
 | `headend_l2_progs`   | `headend_l2` | 0-15                  | **16-31** |
 
+The L2 headend dispatcher currently tail-calls only for an entry whose mode is
+H.Encaps.L2 or H.Encaps.L2.Red (`headend_should_encaps_l2_any` in
+`src/headend/srv6_headend.h`), so a plugin registered in a `headend_l2` slot
+passes validation but no packet reaches it yet.
+
 ## Return contract
 
 Plugins either return through `tailcall_epilogue(ctx, action)` (leaf) or

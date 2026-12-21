@@ -120,8 +120,8 @@ var ValidTailCallMaps = []string{
 // what a frame arrives with before a plugin runs, so a plugin that could make
 // room for metadata could write that decision itself.
 var ForbiddenHelpers = map[asm.BuiltinFunc]string{
-	asm.FnRedirect:      "bpf_redirect (go through tailcall_epilogue)",
-	asm.FnRedirectMap:   "bpf_redirect_map (go through tailcall_epilogue)",
+	asm.FnRedirect:      "bpf_redirect",
+	asm.FnRedirectMap:   "bpf_redirect_map",
 	asm.FnRedirectNeigh: "bpf_redirect_neigh",
 	asm.FnRedirectPeer:  "bpf_redirect_peer",
 	asm.FnXdpOutput:     "bpf_xdp_output",
@@ -196,8 +196,9 @@ func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, ma
 	}
 	if len(forbiddenHits) > 0 {
 		return fmt.Errorf(
-			"plugin program %q calls forbidden helper(s) %v; redirect decisions "+
-				"must flow through tailcall_epilogue or a vinbero PROG_ARRAY",
+			"plugin program %q calls forbidden helper(s) %v; a plugin does not pick the "+
+				"egress itself: return XDP_PASS, XDP_TX or XDP_DROP through tailcall_epilogue, "+
+				"or tail-call into a vinbero PROG_ARRAY whose built-in forwards the packet",
 			spec.Name, forbiddenHits,
 		)
 	}

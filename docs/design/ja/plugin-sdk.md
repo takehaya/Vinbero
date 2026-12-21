@@ -15,6 +15,8 @@ Vinbero は XDP メインから各処理ステージの PROG_ARRAY へ `bpf_tail
 | `headend_v6_progs`   | `headend_v6` | headend IPv6     | 0-15 | **16-31** |
 | `headend_l2_progs`   | `headend_l2` | headend L2       | 0-15 | **16-31** |
 
+L2 headend の dispatcher は、今のところ mode が H.Encaps.L2 か H.Encaps.L2.Red の entry でしか tail call しません (`src/headend/srv6_headend.h` の `headend_should_encaps_l2_any`)。このため `headend_l2` の slot に登録した plugin は、検査を通っても packet が届きません。
+
 ## SDK ヘッダ
 
 | ヘッダ | 内容 |
@@ -177,7 +179,7 @@ ELF が共有マップ (RO と RW の両方) に `.values` などで中身を宣
 
 プラグイン独自の map-in-map (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) の `.values` に共有マップを入れた ELF も、同じく拒否します。静的検査は内側のマップへの書き込みを外側のマップへの書き込みとみなすので、共有マップへの書き込みを見落とすためです。プラグイン独自のマップは入れられます。
 
-1 つの ELF に複数の program を入れて、別々の slot に名前で登録できます。kernel に load するのは `--program` で指定した 1 本だけで、検査もその program に対して行います。program どうしが同じ `__noinline` の関数を使い、引数で tail call 先の PROG_ARRAY を選ぶ場合、引数が定数なら、検査は program ごとに選ばれる側だけを見ます。パケットなど実行時に決まる値で選ぶと、どちらの PROG_ARRAY にも tail call し得るものとして扱います。選ぶ先が endpoint と headend の PROG_ARRAY にまたがると、どの種類の slot でも拒否します。headend の 3 つの PROG_ARRAY の間で選ぶ関数は、headend の slot なら通ります。8 byte より短い stack の変数 (`volatile __u32` など) に入れた定数、別の `__noinline` の関数が pointer を通して呼び出し元の stack に書いた定数 (`set_kind(&slot, 1)` など。関数が呼び出し元の stack に書いた値は前の値に足したものとして扱います)、定数と実行時に決まる値を組み合わせた値 (`kind & x` など)、実行時に決まる stack の位置 (添字が変数の stack の配列など) に数値を書く program で stack に退避した定数 (その位置がどこか分からないので、stack から読むどの値にもその数値が加わります)、長さが定数でない helper の出力先より上に退避した定数 (helper を包む `__noinline` の関数を違う定数の長さで呼ぶと、引数はすべての呼び出しを合わせて扱うので長さは定数でなくなり、出力先から frame の上端までが書き換わり得るものとして扱います)、1 つの program の中で経路によって違う定数 (`if (x) return pick(ctx, 1); return pick(ctx, 2);` を clang が 1 つの呼び出しにまとめたものなど) は、実行時に決まる値として扱います。1 つの program からは、どの経路でも同じ定数を引数そのものとして直接渡し、関数の中でもその引数で選んでください。プラグイン独自の PROG_ARRAY に、指定した program 以外の program を `.values` で入れた ELF は、その program を load しないので拒否します。
+1 つの ELF に複数の program を入れて、別々の slot に名前で登録できます。kernel に load するのは `--program` で指定した 1 本だけで、検査もその program に対して行います。program どうしが同じ `__noinline` の関数を使い、引数で tail call 先の PROG_ARRAY を選ぶ場合、引数が定数なら、検査は program ごとに選ばれる側だけを見ます。パケットなど実行時に決まる値で選ぶと、どちらの PROG_ARRAY にも tail call し得るものとして扱います。選ぶ先が endpoint と headend の PROG_ARRAY にまたがると、どの種類の slot でも拒否します。headend の 3 つの PROG_ARRAY の間で選ぶ関数は、headend の slot なら通ります。8 byte より短い stack の変数 (`volatile __u32` など) に入れた定数、別の `__noinline` の関数が pointer を通して呼び出し元の stack に書いた定数 (`set_kind(&slot, 1)` など。関数が呼び出し元の stack に書いた値は前の値に足したものとして扱います)、その関数がどこかの呼び出しで書く位置から読んだ定数 (書くのが読んだ後の呼び出しでも、関数が書く位置は、その関数のどの呼び出しでも書かれ得るものとして扱います)、定数と実行時に決まる値を組み合わせた値 (`kind & x` など)、実行時に決まる stack の位置 (添字が変数の stack の配列など) に数値を書く program で stack に退避した定数 (その位置がどこか分からないので、stack から読むどの値にもその数値が加わります)、長さが定数でない helper の出力先より上に退避した定数 (helper を包む `__noinline` の関数を違う定数の長さで呼ぶと、引数はすべての呼び出しを合わせて扱うので長さは定数でなくなり、出力先から frame の上端までが書き換わり得るものとして扱います)、1 つの program の中で経路によって違う定数 (`if (x) return pick(ctx, 1); return pick(ctx, 2);` を clang が 1 つの呼び出しにまとめたものなど) は、実行時に決まる値として扱います。1 つの program からは、どの経路でも同じ定数を引数そのものとして直接渡し、関数の中でもその引数で選んでください。プラグイン独自の PROG_ARRAY に、指定した program 以外の program を `.values` で入れた ELF は、その program を load しないので拒否します。
 
 以前の版で登録し、記録が残っているプラグインも、起動時に同じ検査を受けます。拒否されたプラグインの slot は空のままになり、その理由が warn のログに出ます。
 
