@@ -727,3 +727,36 @@ func TestEncapNeighKeeperRemakesAFlushedIdleNexthop(t *testing.T) {
 		t.Error("the keeper does not own the entry it made again")
 	}
 }
+
+// An entry a route left that the keeper still keeps through the release
+// grace is made again when it is deleted with its link up: a route that takes
+// the next hop back within the grace would otherwise find it unresolved.
+func TestEncapNeighKeeperRemakesADeletedIdleNexthop(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3)} // the route leaves fe80::1 on 2
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	delete(nt.entries, key) // flushed, the link staying up
+	delete(nt.ours, key)
+	k.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_DELNEIGH,
+		Neigh: netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1")}}, nil, func() {})
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := nt.entries[key]; !ok || !nt.ours[key] {
+		t.Errorf("want the deleted %s made again as the keeper's", key)
+	}
+	if _, owned := k.owned[key]; !owned {
+		t.Error("the keeper does not own the entry it made again")
+	}
+}

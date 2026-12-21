@@ -889,6 +889,10 @@ type EncapNeighKeeper struct {
 	// destination it rescues afterwards has its next hops there re-probed by
 	// the next pass (rescuePLocked).
 	relinked map[uint32]struct{}
+	// regone are the owned entries no destination uses that were deleted
+	// (deletedNeigh): the next pass makes them again, so that a route that
+	// takes one back within the release grace finds it resolved.
+	regone map[string]struct{}
 	// wanted and wantedDevs are the next hops of the set and their
 	// devices, as of the last pass; the watch reads them.
 	wanted     map[string]struct{}
@@ -1610,18 +1614,23 @@ func (k *EncapNeighKeeper) remark(t NeighTarget) (bool, error) {
 }
 
 // remarkIdleLocked runs the carrier re-probe of the devices in relink over the
-// owned entries no destination uses now: a route that takes one back within
-// the release grace finds it managed and would not re-probe it. One that is
-// gone or no longer managed (the carrier loss flushed it) is made again, so
-// that it is resolved through the grace like the others; one someone else
-// made since is no longer the keeper's. A device whose re-probe failed goes
-// into failedDevs.
+// owned entries no destination uses now, and over those deleted since the
+// last pass (regone): a route that takes one back within the release grace
+// finds it managed and would not re-probe it, or make it again. One that is
+// gone or no longer managed (the carrier loss or a flush removed it) is made
+// again, so that it is resolved through the grace like the others; one
+// someone else made since is no longer the keeper's. A device whose re-probe
+// failed goes into failedDevs, and a deleted entry not made again stays in
+// regone for the retry.
 func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relink, failedDevs map[uint32]struct{}) []error {
 	var errs []error
+	regone := k.regone
+	k.regone = nil
 	for key, t := range k.owned {
 		_, up := relink[t.Ifindex]
+		_, deleted := regone[key]
 		_, used := wanted[key]
-		if !up || used {
+		if !(up || deleted) || used {
 			continue
 		}
 		gone, err := k.remark(t)
@@ -1634,9 +1643,19 @@ func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relin
 		if err != nil {
 			errs = append(errs, err)
 			failedDevs[t.Ifindex] = struct{}{}
+			if deleted {
+				k.noteRegoneLocked(key)
+			}
 		}
 	}
 	return errs
+}
+
+func (k *EncapNeighKeeper) noteRegoneLocked(key string) {
+	if k.regone == nil {
+		k.regone = map[string]struct{}{}
+	}
+	k.regone[key] = struct{}{}
 }
 
 // usersKnownLocked reports whether the keeper knows every user of an owned
@@ -1925,6 +1944,21 @@ func (k *EncapNeighKeeper) keepsNeigh(ifindex int, ip net.IP) bool {
 	return wanted || owned
 }
 
+// deletedNeigh reports whether a deleted entry is to be made again, as
+// keepsNeigh does, and notes an owned one no destination uses (regone): a
+// pass makes only the set's next hops, and remarkIdleLocked this one.
+func (k *EncapNeighKeeper) deletedNeigh(ifindex int, ip net.IP) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	key := neighKey(uint32(ifindex), ip)
+	_, wanted := k.wanted[key]
+	_, owned := k.owned[key]
+	if owned && !wanted {
+		k.noteRegoneLocked(key)
+	}
+	return wanted || owned
+}
+
 // hasNexthopsOn reports whether a next hop of the set, or an entry the keeper
 // owns (one a route left keeps it through the release grace), is on ifindex.
 func (k *EncapNeighKeeper) hasNexthopsOn(ifindex int) bool {
@@ -2043,7 +2077,7 @@ func (c carrierState) cameUp(u netlink.LinkUpdate) bool {
 
 func (k *EncapNeighKeeper) handleNeighUpdate(u netlink.NeighUpdate, rearm map[int32]time.Time, pending func()) {
 	switch {
-	case u.Type == unix.RTM_DELNEIGH && k.keepsNeigh(u.LinkIndex, u.IP):
+	case u.Type == unix.RTM_DELNEIGH && k.deletedNeigh(u.LinkIndex, u.IP):
 		k.setFlag(false, true)
 		pending()
 	case u.Type == unix.RTM_NEWNEIGH && u.State == netlink.NUD_FAILED:
