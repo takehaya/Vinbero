@@ -23,18 +23,18 @@
 | Headend v4 / v6 (`hv4` / `hv6 create`) | `pin_maps` | BGP を有効にした起動では、BGP の applier が書いた entry を全 VRF から消す ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。`graceful_restart` では VPN の entry を残し、経路を受け直さなかった分だけを後で消す ([graceful restart](#graceful-restart)) |
 | BD peer / VLAN table / 静的 FDB (`peer`、`vt`、`fdb create`) | `pin_maps` | FDB は学習でも埋まる。BGP を有効にした起動では、BGP の applier が書いた EVPN の FDB と peer を消す。peer の index の範囲に合わない entry が残っていれば起動を拒否する ([BD peer の index](#bd-peer-の-index)) |
 | BGP で受信した経路 (headend、EVPN の FDB と peer、ES の member と DF 選出、SR Policy) | BGP | session が上がって経路を受け直すと書き直す。`graceful_restart` では VPNv4 / VPNv6 / IPv6 unicast の転送を受け直すまで続ける |
-| operator の BGP 広告 (`bgp advertise-*`)、MUP route (`mup create`)、local SR Policy (`sr-policy`) | 戻らない | `pin_maps` の有無にかかわらず、再起動の後に API から入れ直す |
+| operator の BGP 広告 (`bgp advertise-*`)、MUP route (`mup create`)、local SR Policy (`sr-policy`) | `state.json` | `--bgp-enabled` で起動したとき、BGP neighbor への接続開始前に自動で再登録・再広告する (`pin_maps` の有無を問わない) ([operator の BGP 広告・MUP・local SR Policy](#operator-の-bgp-広告muplocal-sr-policy)) |
 | 登録済み XDP plugin (`PROG_ARRAY`) | 登録の記録 (state file と同じ directory の `xdp-plugins/`) | 起動の初めに、記録した ELF を同じ slot に load し直す ([Plugin 登録](#plugin-登録)) |
 | XDP プログラムの attach | 戻らない (fd とともに消える)。`graceful_restart` では pin した link が残る | 起動時に `internal.devices` と `state.json` の device に attach し直す。`graceful_restart` では残った link を引き継ぐ ([XDP program の attach](#xdp-program-の-attach)) |
 | Global stats / per-slot stats | 戻らない (pin しない) | 自然増加で埋まる |
 
-API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、locator、auto-advertise) と、EVPN auto-advertise で組んだ L2 segment (bridge facet、member、AC、回線、binding、locator) は、`pin_maps: false` でも再起動の後に何も入れ直さずに戻ります。`sid create` と `bgp advertise-evpn-*` で手で組んだ L2 segment は、SID が `pin_maps` でだけ残り、BGP 広告はどちらでも残らないので、入れ直しが要ります。
+API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、locator、auto-advertise) と、EVPN auto-advertise で組んだ L2 segment (bridge facet、member、AC、回線、binding、locator) は、`pin_maps: false` でも再起動の後に何も入れ直さずに戻ります。`bgp advertise-*`、`mup create`、`sr-policy create` で登録した経路やポリシーも `state.json` に保存され、`--bgp-enabled` の再起動で自動復旧します (`sid create`、`hv4`/`hv6 create`、`peer`、`vt`、`fdb create` など data plane map に直接登録する entry は `pin_maps: true` が必要)。
 
 デフォルトは **外部コントローラが source of truth** として振る舞う設計 (`pin_maps: false`)。SRv6 制御状態は API クライアント側で保持します。`pin_maps: true` に切り替えれば kernel 側に BPF マップを残せるので、daemon 単体でステートフル運用できます。
 
 ## 永続化層: `state.json`
 
-`state.json` に永続化するのは **Network Resource (Bridge / VRF)、実行時に attach した device、VRF オブジェクトの vrf_id と実行時に足した AC、API で作った VRF の BGP binding、L2 headend の回線、locator、Ethernet Segment、VRF の ingress policy、auto-advertise の service SID (L3 VRF と EVPN bridge domain)** です。保存先は `settings.state_path` (デフォルト `/var/lib/vinbero/state.json`)。
+`state.json` に永続化するのは **Network Resource (Bridge / VRF)、実行時に attach した device、VRF オブジェクトの vrf_id と実行時に足した AC、API で作った VRF の BGP binding、L2 headend の回線、locator、Ethernet Segment、VRF の ingress policy、auto-advertise の service SID (L3 VRF と EVPN bridge domain)、および operator の local SR Policy / MUP route / BGP 広告** です。保存先は `settings.state_path` (デフォルト `/var/lib/vinbero/state.json`)。
 
 control-plane plugin の module と登録内容は別の [cplane store](cplane-plugin.md)
 に保存されます。store 有効時は `local-sids/state.json` に local SID の名前と address、
@@ -286,6 +286,21 @@ auto-advertise の exporter が作った L3 の End.DT4 / End.DT6 と EVPN の E
 
 `graceful_restart: true` で pin 済みの entry と link が残っている間、daemon が止まっている間は前回の program が前回の entry で転送を続けます。その間に別の VRF が同じ ifindex で作られると、起動して SID を消すまでは、その SID あての packet はその VRF に decap されます。
 
+### operator の BGP 広告・MUP・local SR Policy
+
+API から登録した以下の BGP 制御状態は、`pin_maps` の有無にかかわらず `state.json` に保存します。
+
+- `runtime_sr_policies`: `SrPolicyCreate` / `SrPolicyUpdate` で登録した local SR Policy (`advertise: true` の有無を含む)。`SrPolicyDelete` で消えます
+- `runtime_mup_routes`: `MupCreate` / `MupUpdate` で登録した local MUP 経路 (ISD / DSD / T1ST / T2ST)。`MupDelete` で消えます
+- `runtime_bgp_routes`: `BgpRouteService` (`bgp advertise-vpn` / `advertise-unicast` / `advertise-sr-policy` / `advertise-evpn-*` / `advertise-mup`) で手動広告した経路。対応する `bgp withdraw*` で消えます
+
+挙動は次のとおりです。
+
+- 起動時の復元は `--bgp-enabled` で起動したときだけ行い、GoBGP speaker の起動・locator / VRF binding / cplane plugin の復元が終わった後、BGP neighbor への接続 (`addBGPPeersThenListen`) の前に実行します。これにより、ピア接続直後の初回 Update / End-of-RIB より前にすべての経路が RIB へ載り、再起動後も `sr-policy list` や `mup list`、および `withdraw` / `delete` RPC がそのまま使えます
+- `--bgp-enabled` なしで起動したときはこれらの field に触れず、`state.json` 上の記録をそのまま保持します
+- 作成・更新 RPC で `state.json` への保存に失敗した場合は、メモリ・applier・GoBGP の変更をロールバックして item ごとのエラーを返します。削除・withdraw RPC では `state.json` からの削除に失敗すると BGP 経路を withdraw せずにエラーを返します
+- これらの field にこの版が知らないキーが含まれる場合、他の runtime record と同じく起動を拒否します
+
 ### 1 つの host で複数の vinberod
 
 1 つの host で複数の vinberod を動かすときは、`settings.state_path` をそれぞれ別にします。`settings.pin_maps.path` も別にします。`pin_maps` を無効にしていても、起動時にこの path の下の `links/` に残った link を外すためです (`graceful_restart` が無効のとき)。同じ file を共有すると、ほかの daemon の回線を自分の interface と照合して消し、ほかの daemon の locator、Ethernet Segment、policy を自分のものとして戻します (examples は daemon ごとに別の file を使います)。
@@ -524,7 +539,7 @@ downgrade (flag の無い build に戻す) では、古い build がこの flag 
 | auto-advertise | 相手の経路 (stale)、End.DT4 / DT6 の SID | 同じ SID で、VRF table にある prefix を広告し直す。neighbor を足す前に広告し終えるのを待つので、この node の End-of-RIB より先に届く (待つのは最大 5 秒で、それを超えると End-of-RIB が先に届きうる)。table から消えた prefix は、この node の End-of-RIB で相手が消す |
 | EVPN auto-advertise | 残らない (停止で withdraw し、pin 済み SID も起動時に掃除する) | `state.json` の `service_sids` に保存した同じ End.DT2 / DT2M SID で作り直し、起動で広告し直す |
 | operator の RPC の entry (`sid`、`hv4` / `hv6`、`peer`、`fdb` など) | pin した map の entry (`pin_maps` で残り、`graceful_restart` には関係しない) | そのまま |
-| operator の BGP 広告 (`bgp advertise-*`) | 相手の経路 (stale) だけ | 広告し直さない。この node の End-of-RIB で相手が消すので、再起動の後に入れ直す |
+| operator の BGP 広告 (`bgp advertise-*`)・MUP (`mup create`)・local SR Policy (`sr-policy`) | `state.json`、および VPNv4 / VPNv6 / IPv6 unicast では相手の経路 (stale) | neighbor を足す前に `state.json` から再登録・再広告する。VPNv4 / VPNv6 / IPv6 unicast はこの node の End-of-RIB より前に更新され、EVPN / MUP / SR Policy は session 確立後に再広告される |
 | cplane plugin | 登録 (cplane store。`settings.cplane_plugins.enabled` で `--bgp-enabled` のとき)、pin した map の entry | neighbor を足す前に restore し、最初の宣言を最大 5 秒待つ。local SID は、宣言が pin した entry と同じなら entry を残し、違えば作り直す。宣言しなかった entry は消す。headend などは、経路が届く前に宣言すると、その間 entry が消える |
 | XDP plugin | 登録の記録 | 起動の初め (device の attach、cplane plugin の restore、差し替えより前) に、記録した ELF を同じ slot に load し直す。plugin が自分で持つ map は空から始まる |
 
@@ -556,7 +571,7 @@ plugin の local SID と、それを使う VRF の経路には、次の限界が
 5. SID / Headend を再投入:
    - `pin_maps: false`: **外部コントローラから全部再投入**
    - `pin_maps: true`: RPC で入れたエントリは bpffs から復元されるので再投入不要。BGP を有効にした起動では、BGP の applier が書いたエントリは起動時に消え、経路を受信し直すと戻ります。`graceful_restart` を有効にすると、VPNv4 / VPNv6 / IPv6 unicast のエントリは消えず、受け直すまでそのまま転送します ([graceful restart](#graceful-restart))
-   - L2 headend の回線、locator、Ethernet Segment はどちらの場合も `state.json` から戻るので、再投入は不要です
+   - L2 headend の回線、locator、Ethernet Segment、auto-advertise の service SID、および `--bgp-enabled` 時の local SR Policy・local MUP 経路・operator の BGP 広告は、どちらの場合も `state.json` から戻るので再投入は不要です
 6. XDP plugin は登録の記録から load し直すので、登録し直す必要はありません。ELF を変えるときだけ `vinbero plugin register` で登録し直します
 7. トラフィック監視 (`vinbero stats show`, `stats slot show`) で正常性確認
 

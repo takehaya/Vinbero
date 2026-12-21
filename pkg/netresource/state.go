@@ -42,6 +42,15 @@ type ManagedState struct {
 	// minted for, ordered by SID. Absent on a file written before they were
 	// recorded: a graceful restart then takes back none of the SIDs.
 	ServiceSIDs []ManagedServiceSID `json:"service_sids,omitempty"`
+	// RuntimeSrPolicies are operator-defined local SR Policies
+	// (SrPolicyCreate/Update), ordered by Color and Endpoint.
+	RuntimeSrPolicies []ManagedSrPolicy `json:"runtime_sr_policies,omitempty"`
+	// RuntimeMupRoutes are local BGP MUP routes (MupCreate/Update),
+	// ordered by route type and identifying fields.
+	RuntimeMupRoutes []ManagedMupRoute `json:"runtime_mup_routes,omitempty"`
+	// RuntimeBgpRoutes are explicit operator BGP advertisements
+	// (BgpRouteService), grouped by route family/type.
+	RuntimeBgpRoutes *ManagedBgpRoutes `json:"runtime_bgp_routes,omitempty"`
 }
 
 // ManagedVrfBinding is one VRF's BGP binding as it was in memory. The legacy

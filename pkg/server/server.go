@@ -89,6 +89,10 @@ type Server struct {
 	bgpPeersSrc   metrics.BGPPeerSource
 	l3ExportSrc   metrics.L3ExportSource
 	evpnExportSrc metrics.EVPNExportSource
+
+	bgpRouteSrv *BgpRouteServer
+	srPolicySrv *SrPolicyServer
+	mupSrv      *MupServer
 }
 
 // SetOnClaimedSID registers a callback invoked when LocatorCreate binds a
@@ -148,7 +152,38 @@ func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresourc
 		}
 		s.replayer = newVPNReplayer(s.vpnReplay, tracked, s.logger)
 	}
+	s.initBGPRuntimeServers()
 	return s
+}
+
+func (s *Server) initBGPRuntimeServers() {
+	var nextHop string
+	var maxPolicies, maxMupRoutes uint32
+	if s.cfg != nil {
+		nextHop = s.cfg.BGP.Global.NextHop
+		maxPolicies = s.cfg.BGP.Global.SrPolicyMaxPolicies
+		maxMupRoutes = s.cfg.BGP.Global.MupMaxRoutes
+	}
+	s.bgpRouteSrv = NewBgpRouteServer(s.advertiser, s.srPolicyAdv, s.evpnAdv, s.mupAdv, s.vrfBgpMgr, s.locatorMgr)
+	s.srPolicySrv = NewSrPolicyServer(s.srPolicyCtrl, s.srPolicyAdv, nextHop, maxPolicies)
+	s.mupSrv = NewMupServer(s.mupAdv, nextHop, maxMupRoutes, s.vrfBgpMgr, s.locatorMgr)
+	if s.mapOps != nil && s.logger != nil {
+		s.bgpRouteSrv.SetSidFunctionReader(s.mapOps, s.logger.Named("bgp_route"))
+		s.mupSrv.SetSidFunctionReader(s.mapOps, s.logger.Named("mup"))
+	}
+	if s.resMgr != nil {
+		s.bgpRouteSrv.SetStore(s.resMgr)
+		s.srPolicySrv.SetStore(s.resMgr)
+		s.mupSrv.SetStore(s.resMgr)
+	}
+	routeMu := &sync.Mutex{}
+	s.bgpRouteSrv.SetOpMutex(routeMu)
+	s.srPolicySrv.SetOpMutex(routeMu)
+	s.mupSrv.SetOpMutex(routeMu)
+	s.mupSrv.SetConflictCheck(s.bgpRouteSrv.HasMupRoute)
+	s.bgpRouteSrv.SetMupConflictCheck(s.mupSrv.HasRoute)
+	s.srPolicySrv.SetConflictCheck(s.bgpRouteSrv.HasSrPolicy)
+	s.bgpRouteSrv.SetSrPolicyConflictCheck(s.srPolicySrv.HasAdvertisedPolicy)
 }
 
 // VrfManager returns the first-class VRF manager (ingress facet) so the daemon
@@ -202,6 +237,20 @@ func (s *Server) pluginService() *PluginServer {
 		s.plugins = NewPluginServerFromConfig(s.cfg, s.mapOps, s.logger)
 	}
 	return s.plugins
+}
+
+// RestoreBGPRuntimeState re-installs saved local SR Policies, local MUP
+// routes, and operator BGP advertisements from the resource manager before BGP
+// neighbors connect. A no-op when no resource manager is wired.
+func (s *Server) RestoreBGPRuntimeState(ctx context.Context) error {
+	if s.resMgr == nil {
+		return nil
+	}
+	return errors.Join(
+		s.srPolicySrv.Restore(ctx, s.resMgr.RuntimeSrPolicies()),
+		s.mupSrv.Restore(ctx, s.resMgr.RuntimeMupRoutes()),
+		s.bgpRouteSrv.Restore(ctx, s.resMgr.RuntimeBgpRoutes()),
+	)
 }
 
 // SetPluginServer makes the server serve p, which the start built early to
@@ -274,36 +323,15 @@ func (s *Server) Setup() {
 	s.mux.Handle(vrfBgpPath, vrfBgpHandler)
 	s.logger.Info("Registered VrfBgpService", zap.String("path", vrfBgpPath))
 
-	// BgpRoute service (operator-explicit BGP advertise / withdraw). The
-	// VRF binding registry lets BgpAdvertiseMup auto-fill an empty RTs
-	// list from the binding whose RD matches the route, mirroring MupCreate.
-	bgpRouteServer := NewBgpRouteServer(s.advertiser, s.srPolicyAdv, s.evpnAdv, s.mupAdv, s.vrfBgpMgr, s.locatorMgr)
-	// BgpAdvertiseMup (and MupCreate/Update below) derive an ISD's SID
-	// Structure from the interwork SID function in the maps.
-	if s.mapOps != nil {
-		bgpRouteServer.SetSidFunctionReader(s.mapOps, s.logger.Named("bgp_route"))
-	}
-	bgpRoutePath, bgpRouteHandler := vinberov1connect.NewBgpRouteServiceHandler(bgpRouteServer)
+	bgpRoutePath, bgpRouteHandler := vinberov1connect.NewBgpRouteServiceHandler(s.bgpRouteSrv)
 	s.mux.Handle(bgpRoutePath, bgpRouteHandler)
 	s.logger.Info("Registered BgpRouteService", zap.String("path", bgpRoutePath))
 
-	// SrPolicy service (color-based steering; local CRUD + read-only view
-	// of BGP-learned policies). srPolicyCtrl is nil when BGP is disabled,
-	// in which case the RPCs return FailedPrecondition. srPolicyAdv +
-	// next_hop let a local policy with advertise=true originate into SAFI 73.
-	srPolicyServer := NewSrPolicyServer(s.srPolicyCtrl, s.srPolicyAdv, s.cfg.BGP.Global.NextHop, s.cfg.BGP.Global.SrPolicyMaxPolicies)
-	srPolicyPath, srPolicyHandler := vinberov1connect.NewSrPolicyServiceHandler(srPolicyServer)
+	srPolicyPath, srPolicyHandler := vinberov1connect.NewSrPolicyServiceHandler(s.srPolicySrv)
 	s.mux.Handle(srPolicyPath, srPolicyHandler)
 	s.logger.Info("Registered SrPolicyService", zap.String("path", srPolicyPath))
 
-	// Mup service (local BGP MUP route origination, SAFI 85). Nil mupAdv
-	// makes the RPCs return FailedPrecondition. The VRF binding registry
-	// lets MupCreate/Update auto-fill an empty RTs list from the binding
-	// whose RD matches.
-	mupServer := NewMupServer(s.mupAdv, s.cfg.BGP.Global.NextHop, s.cfg.BGP.Global.MupMaxRoutes, s.vrfBgpMgr, s.locatorMgr)
-	if s.mapOps != nil {
-		mupServer.SetSidFunctionReader(s.mapOps, s.logger.Named("mup"))
-	}
+	mupServer := s.mupSrv
 	proberServer := NewProberServer(s.proberSrc, s.proberIntervalMs, s.proberMultiplier)
 	proberPath, proberHandler := vinberov1connect.NewProberServiceHandler(proberServer)
 	s.mux.Handle(proberPath, proberHandler)
