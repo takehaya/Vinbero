@@ -1549,6 +1549,23 @@ func (k *EncapNeighKeeper) makeManaged(t NeighTarget) (bool, error) {
 	return makeNeighManaged(k.neigh, t.Ifindex, t.IP)
 }
 
+// makeMissing makes the entry of t managed only if it is still missing, and
+// reports whether it is the keeper's, as makeManaged does. An entry someone
+// made since the read, a dynamic one the kernel learned included, is not the
+// keeper's: no destination uses t, so it is not taken over.
+func (k *EncapNeighKeeper) makeMissing(t NeighTarget) (bool, error) {
+	bumNeighMu.Lock()
+	defer bumNeighMu.Unlock()
+	if _, bum := bumNeighClaims.Load(t.key()); bum {
+		return false, k.claim(t.Ifindex, t.IP)
+	}
+	err := k.neigh.setManaged(t.Ifindex, t.IP, neighNew)
+	if errors.Is(err, unix.EEXIST) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // applyLocked makes every next hop of the set managed, reading each device's
 // neighbours once, and with release gives back the owned ones no destination
 // has used for releaseGrace, unless the keeper may not know every user
@@ -1688,7 +1705,7 @@ func (k *EncapNeighKeeper) remarkIdleOneLocked(key string, t NeighTarget, up boo
 			return nil
 		} // gone since the read: made again
 	}
-	mine, err := k.makeManaged(t)
+	mine, err := k.makeMissing(t)
 	switch {
 	case errors.Is(err, unix.ENODEV):
 		delete(k.owned, key) // the device went, and its entries with it

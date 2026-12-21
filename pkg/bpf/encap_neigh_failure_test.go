@@ -929,3 +929,44 @@ func TestEncapNeighKeeperForgetsAnIdleNexthopWhoseDeviceWent(t *testing.T) {
 		t.Error("a retry is pending for an entry of a device that went")
 	}
 }
+
+// An idle kept entry found missing is made again only if it is still
+// missing: a dynamic one the kernel learned since the read is not taken
+// over, as the keeper would delete it once its wait ends.
+func TestEncapNeighKeeperDoesNotTakeAnEntryLearnedAfterTheRead(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3)} // the route leaves fe80::1 on 2
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	delete(nt.entries, key) // flushed
+	delete(nt.ours, key)
+	k.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_DELNEIGH,
+		Neigh: netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1")}}, nil, func() {})
+	get := k.neigh.get
+	k.neigh.get = func(ifindex uint32, ip net.IP) (neighEntry, bool, error) {
+		n, ok, err := get(ifindex, ip)
+		if neighKey(ifindex, ip) == key && !ok { // learned right after this read
+			nt.entries[key] = netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1"), State: netlink.NUD_REACHABLE}
+		}
+		return n, ok, err
+	}
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if nt.ours[key] {
+		t.Errorf("took over the entry learned after the read: %+v", nt.entries[key])
+	}
+	if _, owned := k.owned[key]; owned {
+		t.Error("the keeper still owns an entry someone else made")
+	}
+}
