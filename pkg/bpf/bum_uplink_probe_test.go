@@ -1319,6 +1319,55 @@ func TestBumMovedACLeavesItsOldBDFirst(t *testing.T) {
 	}
 }
 
+// An AC moved between bridge domains is rebuilt out of one and into the
+// other as one rebuild: a next hop only the moved AC's lookup selects is not
+// given up between the two, where the keeper could take it for unused.
+func TestBumMovedACKeepsItsNexthopAcrossTheRebuilds(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumm-up")
+	x, y, z := dummyIfindex(t, "bumm-x"), dummyIfindex(t, "bumm-y"), dummyIfindex(t, "bumm-z")
+	const bd2 = bumTestBD + 1
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(q UplinkQuery) (BumUplink, error) {
+		if q.AC == y { // an iif rule of the moved AC selects another gateway
+			return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::9")}, nil
+		}
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.mapOps.SetBumDevmapSync(s)
+	t.Cleanup(func() { h.mapOps.SetBumDevmapSync(nil) })
+	s.SetNeighKeeper(func(uint32, net.IP) error { return nil })
+	var released []string
+	s.SetNeighRelease(func(ifindex uint32, ip net.IP) { released = append(released, neighKey(ifindex, ip)) })
+	src, _ := ParseIPv6("fc00::1")
+	segs, n, _ := ParseSegments([]string{"fc00::200"})
+	ac := func(ifindex uint32, bd uint16) {
+		t.Helper()
+		if err := h.mapOps.CreateHeadendL2(ifindex, 100, &HeadendEntry{
+			Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: n,
+			SrcAddr: src, Segments: segs, BdId: bd,
+		}, [ESILen]byte{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createFloodPeer(t, h, 0)
+	psrc, _ := ParseIPv6("fc00:1::5")
+	psegs, pn, _ := ParseSegments([]string{"fc00:100:9::1"})
+	if err := h.mapOps.CreateBdPeer(bd2, 0, &HeadendEntry{
+		Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: pn,
+		SrcAddr: psrc, Segments: psegs,
+	}, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
+		t.Fatal(err)
+	}
+	ac(x, bumTestBD)
+	ac(y, bumTestBD)
+	ac(z, bd2)
+	released = nil
+	ac(y, bd2)
+	if len(released) != 0 {
+		t.Errorf("gave up %v while the moved AC still used it", released)
+	}
+}
+
 // A devmap that refuses an entry for a device that exists fails the build,
 // and the watch retries it: left out, the AC would get no BUM and nothing
 // would say so. Only a device that is gone is left out.

@@ -383,14 +383,31 @@ type devmapVal struct {
 }
 
 // SyncBD rebuilds the devmaps of one bridge domain.
-func (s *BumDevmapSync) SyncBD(bdID uint16) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if bdID == 0 {
+func (s *BumDevmapSync) SyncBD(bdID uint16) error { return s.SyncBDs(bdID) }
+
+// SyncBDs rebuilds the devmaps of the bridge domains in order, as one
+// rebuild: the flood slots' next hops count as known (neighsKnown), and those
+// no slot uses are given up, only once the last is done. Between two separate
+// rebuilds, an AC moved from the first domain to the second would be known in
+// neither, and the next hops only its new domain uses taken for unused.
+func (s *BumDevmapSync) SyncBDs(bdIDs ...uint16) error {
+	bdIDs = slices.DeleteFunc(slices.Clone(bdIDs), func(bd uint16) bool { return bd == 0 })
+	if len(bdIDs) == 0 {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.rebuildingLocked()
 	defer s.releaseUnusedNeighsLocked()
+	var errs []error
+	for _, bd := range bdIDs {
+		errs = append(errs, s.syncBDLocked(bd))
+	}
+	return errors.Join(errs...)
+}
+
+// syncBDLocked rebuilds one bridge domain within a rebuild (SyncBDs).
+func (s *BumDevmapSync) syncBDLocked(bdID uint16) error {
 	acs, err := s.listACs()
 	if err != nil {
 		s.unread[bdID] = struct{}{}
@@ -1538,10 +1555,9 @@ func (m *MapOperations) resyncBum(bdIDs ...uint16) {
 	if s == nil {
 		return
 	}
-	for _, bd := range bdIDs {
-		if err := s.SyncBD(bd); err != nil {
-			s.logger.Warn("xdp BUM: devmap rebuild failed", zap.Uint16("bd_id", bd), zap.Error(err))
-		}
+	// One rebuild: an AC that moved between them is never in neither.
+	if err := s.SyncBDs(bdIDs...); err != nil {
+		s.logger.Warn("xdp BUM: devmap rebuild failed", zap.Uint16s("bd_ids", bdIDs), zap.Error(err))
 	}
 }
 
