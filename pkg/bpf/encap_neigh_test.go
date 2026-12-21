@@ -1154,7 +1154,8 @@ func TestEncapNeighKeeperResolution(t *testing.T) {
 // Every function in this package that writes an encapsulation map hands the
 // written destinations to the keeper before its first write
 // (encapWriting), or is listed here with the reason it does not. A new
-// writer that forgets fails this test. Before, not after: the data plane
+// writer that forgets fails this test; so does one that defers
+// encapWriting(...) itself, which would notify only after. Before, not after: the data plane
 // may use a written entry at once, and a release decides against the
 // destinations notified so far (releaseLocked).
 func TestEncapMapWritersNotify(t *testing.T) {
@@ -1196,10 +1197,14 @@ func TestEncapMapWritersNotify(t *testing.T) {
 					return true
 				}
 				switch fun := call.Fun.(type) {
-				case *ast.SelectorExpr:
-					if fun.Sel.Name == "encapWriting" && notifyAt == token.NoPos {
+				case *ast.CallExpr:
+					// encapWriting(...)(): the call notifies before, and
+					// the deferred call of what it returns after. A defer
+					// of encapWriting(...) alone would notify only after.
+					if sel, ok := fun.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "encapWriting" && notifyAt == token.NoPos {
 						notifyAt = call.Pos()
 					}
+				case *ast.SelectorExpr:
 					if inner, ok := fun.X.(*ast.SelectorExpr); ok && encapMaps[inner.Sel.Name] {
 						switch fun.Sel.Name {
 						case "Put", "Update", "BatchUpdate":
