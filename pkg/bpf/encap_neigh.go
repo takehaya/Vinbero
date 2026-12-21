@@ -823,6 +823,10 @@ type EncapNeighKeeper struct {
 	// unresolved ones on the devices in reprobe marked again.
 	recheck bool
 	reprobe map[uint32]struct{}
+	// relinked are the devices whose carrier re-probe the last pass ran: a
+	// destination it rescues afterwards has its next hops there re-probed by
+	// the next pass (rescuePLocked).
+	relinked map[uint32]struct{}
 	// wanted and wantedDevs are the next hops of the set and their
 	// devices, as of the last pass; the watch reads them.
 	wanted     map[string]struct{}
@@ -1474,6 +1478,7 @@ func (k *EncapNeighKeeper) applyLocked(release bool, relink map[uint32]struct{})
 	}
 	k.wanted = make(map[string]struct{}, len(wanted))
 	k.wantedDevs = map[uint32]struct{}{}
+	k.relinked = relink
 	byDev := map[neighGroup][]NeighTarget{}
 	for key, t := range wanted {
 		k.wanted[key] = struct{}{}
@@ -1752,7 +1757,9 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 // (queued, or collected by the sweep), and reports whether there was one.
 // A rescue ends the releases and asks for one more pass, which resolves the
 // set again and so makes any next hop of the rescued destinations released
-// earlier in this one again. Callers hold mu and pmu.
+// earlier in this one again. A next hop of theirs the pass did not check, on
+// a device whose carrier re-probe the pass ran, is re-probed by that one
+// too. Callers hold mu and pmu.
 func (k *EncapNeighKeeper) rescuePLocked(dsts []netip.Addr) bool {
 	rescued := false
 	for _, d := range dsts {
@@ -1762,6 +1769,10 @@ func (k *EncapNeighKeeper) rescuePLocked(dsts []netip.Addr) bool {
 			k.dests[d] = k.dropped[d]
 			k.unresolved[d] = true // its routes were not read this time
 			for _, t := range k.dests[d] {
+				_, checked := k.wanted[t.key()]
+				if _, up := k.relinked[t.Ifindex]; up && !checked {
+					k.relink[t.Ifindex] = struct{}{} // its re-probe ran without it
+				}
 				k.wanted[t.key()] = struct{}{}
 				k.wantedDevs[t.Ifindex] = struct{}{}
 			}

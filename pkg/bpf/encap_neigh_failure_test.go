@@ -588,3 +588,41 @@ func TestEncapNeighKeeperReprobeRemakesAnUnmanagedEntry(t *testing.T) {
 		t.Error("the keeper does not own the entry it made managed again")
 	}
 }
+
+// A destination a sweep drops and then rescues keeps the carrier re-probe of
+// its next hop: the sweep took the device's carrier event and ran the
+// re-probe without the destination's next hop, so the next pass runs it.
+func TestEncapNeighKeeperRescueKeepsTheReprobe(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::3", 3)}
+	a, b := netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1")
+	walk := []netip.Addr{a, b}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	walk = []netip.Addr{a}
+	if _, err := k.Sweep(); err != nil { // b missed once
+		t.Fatal(err)
+	}
+	k.carrierUp(3)
+	dump := k.res.dumpMain
+	k.res.dumpMain = func() ([]netlink.Route, error) {
+		k.Notify([]netip.Addr{b}) // written again after the walk: rescued
+		return dump()
+	}
+	if _, err := k.Sweep(); err != nil { // b missed twice, dropped, rescued
+		t.Fatal(err)
+	}
+	if _, in := k.dests[b]; !in {
+		t.Fatal("the destination written during the sweep was not rescued")
+	}
+	k.res.dumpMain = dump
+	nt.sets = nil
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if key := neighKey(3, net.ParseIP("fe80::3")); !slices.Contains(nt.sets, key) {
+		t.Errorf("marked %v after the rescue, want %s re-probed", nt.sets, key)
+	}
+}
