@@ -446,16 +446,23 @@ __{{prog}}_point() {
 }
 
 # With set -k, local would take no assignment and list the variables instead,
-# so the option is off while the script completes.
+# and with nocasematch the candidates would be compared with the word without
+# regard to case, while readline replaces it with them as they are. Both are
+# off while the script completes.
 __{{prog}}_bash_autocomplete() {
-    if [[ $- != *k* ]]; then
+    if [[ $- != *k* ]] && ! shopt -q nocasematch; then
         __{{prog}}_bash_complete
         return
     fi
+    set -- "$-" "$(shopt -p nocasematch)"
     set +k
+    shopt -u nocasematch
     __{{prog}}_bash_complete
-    set -- "$?"
-    set -k
+    set -- "$?" "$@"
+    if [[ $2 == *k* ]]; then
+        set -k
+    fi
+    eval "$3"
     return "$1"
 }
 

@@ -196,6 +196,9 @@ func TestRealBashTabCompletes(t *testing.T) {
 			{"read-only IFS without a newline", "readonly IFS=:", p + " sid delete --tr\t", p + " sid delete --trigger-prefix"},
 			// With set -k, local takes no assignment.
 			{"keyword option", "set -k", p + " --ser\t", p + " --server"},
+			// bash compares the candidates with the word by case, also with
+			// nocasematch, and else completes a file name.
+			{"case-insensitive matching", "shopt -s nocasematch; touch DEMO", p + " sid DE\t", p + " sid DEMO"},
 			{"keyword option and a file name", "set -k; touch unique-name", p + " sid > uni\t", p + " sid > unique-name"},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
