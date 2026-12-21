@@ -852,3 +852,41 @@ func TestEncapNeighKeeperRemakesADeletedNexthopAfterAFailedPass(t *testing.T) {
 		t.Errorf("want the deleted %s made again as the keeper's", key)
 	}
 }
+
+// An owned entry no destination uses that someone replaced with one that is
+// not managed (a dynamic one included) is no longer the keeper's: it is
+// neither taken over nor deleted.
+func TestEncapNeighKeeperLeavesAReplacedIdleNexthop(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	clock := time.Unix(1000, 0)
+	k.now = func() time.Time { return clock }
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3)} // the route leaves fe80::1 on 2
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	nt.entries[key] = netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1"), State: netlink.NUD_REACHABLE}
+	delete(nt.ours, key)
+	clock = clock.Add(encapNeighReleaseGrace)
+	k.regoneAllOwned() // the neighbour subscription came back
+	k.carrierUp(2)
+	k.setFlag(true, false)
+	nt.sets = nil
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(nt.sets, key) || len(nt.dels) != 0 {
+		t.Errorf("marked %v, deleted %v; want the replaced %s left alone", nt.sets, nt.dels, key)
+	}
+	if _, owned := k.owned[key]; owned {
+		t.Error("the keeper still owns the replaced entry")
+	}
+}

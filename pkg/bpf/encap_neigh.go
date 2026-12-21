@@ -1629,14 +1629,12 @@ func (k *EncapNeighKeeper) remark(t NeighTarget) (bool, error) {
 }
 
 // remarkIdleLocked runs the carrier re-probe of the devices in relink over the
-// owned entries no destination uses now, and over those deleted since the
-// last pass (regone): a route that takes one back within the release grace
-// finds it managed and would not re-probe it, or make it again. One that is
-// gone or no longer managed (the carrier loss or a flush removed it) is made
-// again, so that it is resolved through the grace like the others; one
-// someone else made since is no longer the keeper's. A device whose re-probe
-// failed goes into failedDevs, and a deleted entry not made again, by this
-// or by the pass for a next hop of the set, stays in regone for the retry.
+// owned entries no destination uses now, and makes again those deleted since
+// the last pass (regone): a route that takes one back within the release
+// grace finds it managed and would not re-probe it, or make it again
+// (remarkIdleOneLocked). A device whose re-probe failed goes into
+// failedDevs, and a deleted entry not made again, by this or by the pass for
+// a next hop of the set, stays in regone for the retry.
 func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relink, failedDevs map[uint32]struct{}) []error {
 	var errs []error
 	regone := k.regone
@@ -1653,14 +1651,7 @@ func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relin
 			}
 			continue
 		}
-		gone, err := k.remark(t)
-		if err == nil && gone {
-			var mine bool
-			if mine, err = k.makeManaged(t); err == nil && !mine {
-				delete(k.owned, key)
-			}
-		}
-		if err != nil {
+		if err := k.remarkIdleOneLocked(key, t, up); err != nil {
 			errs = append(errs, err)
 			failedDevs[t.Ifindex] = struct{}{}
 			if deleted {
@@ -1669,6 +1660,42 @@ func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relin
 		}
 	}
 	return errs
+}
+
+// remarkIdleOneLocked marks an owned entry no destination uses managed again
+// after its device got its carrier back (up), as remark does, and makes it
+// again if it is gone (the carrier loss or a flush removed it), so that it
+// is resolved through the grace like the others. Only a missing entry is
+// made again: one someone else made since, a dynamic one the kernel learned
+// included, is no longer the keeper's, which would otherwise take it over
+// and, its wait over, delete it.
+func (k *EncapNeighKeeper) remarkIdleOneLocked(key string, t NeighTarget, up bool) error {
+	n, exists, err := k.neigh.get(t.Ifindex, t.IP)
+	switch {
+	case err != nil:
+		return fmt.Errorf("read the neighbour %s on %d: %w", t.IP, t.Ifindex, err)
+	case exists && !n.ours():
+		delete(k.owned, key)
+		return nil
+	case exists && (!up || !remarkAfterCarrier(n.Neigh)):
+		return nil
+	case exists:
+		err = k.neigh.setManaged(t.Ifindex, t.IP, neighAgain)
+		if !errors.Is(err, unix.ENOENT) {
+			if err != nil {
+				return fmt.Errorf("re-probe %s on %d: %w", t.IP, t.Ifindex, err)
+			}
+			return nil
+		} // gone since the read: made again
+	}
+	mine, err := k.makeManaged(t)
+	switch {
+	case err != nil:
+		return err
+	case !mine:
+		delete(k.owned, key)
+	}
+	return nil
 }
 
 func (k *EncapNeighKeeper) noteRegoneLocked(key string) {
