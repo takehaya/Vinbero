@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -147,6 +148,72 @@ func TestValidatePluginForSlot_SharedFunctionPicksByConstant(t *testing.T) {
 			!strings.Contains(err.Error(), "same constant on every path")) {
 			t.Errorf("%s in a slot of type %s: want %s refused with the hint on shared functions, got %v",
 				tc.program, tc.slot, tc.foreign, err)
+		}
+	}
+}
+
+// The constant that picks the array stays one through a byte-order conversion,
+// and past a helper that writes the stack below the slot it is spilled to.
+func TestValidatePluginForSlot_ConstantThroughSwapAndHelper(t *testing.T) {
+	handoff := func(name string, before asm.Instructions) asm.Instructions {
+		out := concat(before,
+			asm.Instructions{asm.JEq.Imm(asm.R2, 0, name+"_endpoint")},
+			tailCallTo(MapNameHeadendV4Progs, 2),
+			asm.Instructions{asm.Ja.Label(name + "_out")},
+			tailCallTo(MapNameSidEndpointProgs, 1),
+			asm.Instructions{asm.Mov.Imm(asm.R0, 1).WithSymbol(name + "_out"), asm.Return()},
+		)
+		out[0] = out[0].WithSymbol(name)
+		out[len(out)-6] = out[len(out)-6].WithSymbol(name + "_endpoint")
+		return out
+	}
+	swap := asm.Instructions{asm.HostTo(asm.BE, asm.R2, asm.Word)}
+	helper := asm.Instructions{
+		asm.Mov.Reg(asm.R6, asm.R1),
+		asm.StoreMem(asm.RFP, -8, asm.R2, asm.DWord),
+		asm.Mov.Reg(asm.R1, asm.R6),
+		asm.Mov.Imm(asm.R2, 0),
+		asm.Mov.Reg(asm.R3, asm.RFP),
+		asm.Add.Imm(asm.R3, -16),
+		asm.Mov.Imm(asm.R4, 4),
+		asm.FnXdpLoadBytes.Call(),
+		asm.LoadMem(asm.R2, asm.RFP, -8, asm.DWord),
+		asm.Mov.Reg(asm.R1, asm.R6),
+	}
+	spec := dispatchTo(MapNameSidEndpointProgs, MapNameHeadendV4Progs)
+	spec.Programs = map[string]*ebpf.ProgramSpec{}
+	for name, before := range map[string]asm.Instructions{"swap": swap, "helper": helper} {
+		for headend, slot := range []string{MapTypeEndpoint, MapTypeHeadendV4} {
+			program := fmt.Sprintf("%s_%s", name, slot)
+			spec.Programs[program] = plugin(asm.Instructions{asm.Mov.Imm(asm.R2, int32(headend)), callToSymbol(name)},
+				handoff(name, before))
+			if _, err := ValidatePluginForSlot(spec, program, slot, roSet()); err != nil {
+				t.Errorf("%s in a slot of type %s: %v", program, slot, err)
+			}
+			other := []string{MapTypeHeadendV4, MapTypeEndpoint}[headend]
+			if _, err := ValidatePluginForSlot(spec, program, other, roSet()); err == nil {
+				t.Errorf("%s in a slot of type %s: accepted", program, other)
+			}
+		}
+	}
+}
+
+// A program that only hands the packet on, and returns without the epilogue
+// where the tail call fails, is accepted in each slot type for its own array.
+func TestValidatePluginForSlot_HandoffOnly(t *testing.T) {
+	for _, tc := range []struct{ array, slot string }{
+		{MapNameSidEndpointProgs, MapTypeEndpoint},
+		{MapNameHeadendV4Progs, MapTypeHeadendV4},
+		{MapNameHeadendV6Progs, MapTypeHeadendV6},
+		{MapNameHeadendL2Progs, MapTypeHeadendL2},
+	} {
+		spec := &ebpf.CollectionSpec{
+			Maps: map[string]*ebpf.MapSpec{tc.array: {Name: tc.array, Type: ebpf.ProgramArray}},
+			Programs: map[string]*ebpf.ProgramSpec{"handoff": buildSpec("handoff", ebpf.XDP,
+				concat(tailCallTo(tc.array, 1), asm.Instructions{asm.Mov.Imm(asm.R0, 1), asm.Return()}))},
+		}
+		if _, err := ValidatePluginForSlot(spec, "handoff", tc.slot, roSet()); err != nil {
+			t.Errorf("%s from a slot of type %s: %v", tc.array, tc.slot, err)
 		}
 	}
 }
