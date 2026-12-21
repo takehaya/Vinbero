@@ -342,7 +342,9 @@ func TestBashTabDoesNotEvaluateASubstitutionInTheProgram(t *testing.T) {
 // Bash before 4.4 takes an empty array for an unset variable, and bash 3.2
 // joins a slice of an array when IFS holds no space.
 func TestBashTabWithShellSettings(t *testing.T) {
-	for _, setup := range []string{"set -u", `IFS=$'\n'`, `readonly IFS=$'\n'`, "set -k", "readonly LC_ALL=C"} {
+	// Before bash 5.0, which has no localvar_unset, turning it off fails, and
+	// with set -e that ended the shell.
+	for _, setup := range []string{"set -u", `IFS=$'\n'`, `readonly IFS=$'\n'`, "set -k", "readonly LC_ALL=C", "shopt -s nocasematch; set -e"} {
 		t.Run(setup, func(t *testing.T) {
 			sh := testShells()[0]
 			sh.setup = setup

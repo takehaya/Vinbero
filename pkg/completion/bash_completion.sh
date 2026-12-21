@@ -497,6 +497,14 @@ __{{prog}}_point() {
     fi
 }
 
+# With set -e a command of the completion that fails, as many do while it
+# tries one way after another, would end the shell. Called as the first command
+# of a || list, a function runs with set -e ignored throughout.
+__{{prog}}_bash_autocomplete() {
+    __{{prog}}_bash_options || return
+    return 0
+}
+
 # With set -k, local would take no assignment and list the variables instead,
 # and a word such as X=1 would not reach the append of a word's fields. With
 # nocasematch the candidates would be compared with the word without regard to
@@ -504,7 +512,7 @@ __{{prog}}_point() {
 # bash-completion cannot set cur. All three are off while the script completes,
 # and its first argument turns them on again for the call of the program, which
 # may be a function of the user.
-__{{prog}}_bash_autocomplete() {
+__{{prog}}_bash_options() {
     if [[ $- != *k* ]] && ! shopt -q nocasematch && ! shopt -q localvar_unset 2>/dev/null; then
         __{{prog}}_bash_complete
         return

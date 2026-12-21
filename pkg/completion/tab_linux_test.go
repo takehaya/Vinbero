@@ -144,6 +144,9 @@ func TestRealTabCompletes(t *testing.T) {
 			{"file name of a redirection", "touch unique-name", p + " sid > uniq\t", p + " sid > unique-name"},
 			{"after an unknown user name", "", p + " --server ~nobody-here sid de\t", p + " --server ~nobody-here sid delete"},
 			{"set -u", "set -u", p + " sid de\t", p + " sid delete"},
+			// A command of the completion that fails must not end the shell.
+			{"set -e", "set -e", p + " sid de\t", p + " sid delete"},
+			{"file name of a redirection with set -e", "touch unique-name; set -e", p + " sid > uniq\t", p + " sid > unique-name"},
 			// The expansion fails, so the word reaches the program as typed.
 			{"unset variable with set -u", "unset missing; set -u", p + " --server $missing sid delete --tri\t", p + " --server $missing sid delete --trigger-prefix"},
 			// The completion system of zsh has locals of these names.
@@ -240,6 +243,7 @@ func TestRealBashTabCompletes(t *testing.T) {
 			{"wrapper that splits with the user's IFS", "IFS=$' \\t\\n,'; profile=dev,localhost; " + p + `() { local name addr; read -r name addr <<<"$profile"; [[ $name == dev ]] && command ` + p + ` --server "$addr" "$@"; }`,
 				p + " sid de\t", p + " sid delete"},
 			{"keyword option and a file name", "set -k; touch unique-name", p + " sid > uni\t", p + " sid > unique-name"},
+			{"keyword option and a file name with set -e", "set -k; touch unique-name; set -e", p + " sid > uni\t", p + " sid > unique-name"},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
