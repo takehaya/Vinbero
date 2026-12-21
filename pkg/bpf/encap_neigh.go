@@ -62,6 +62,21 @@ func (m *MapOperations) encapWriting(dsts ...netip.Addr) func() {
 	}
 }
 
+// holdReleases holds the keeper's releases back until the returned func
+// runs, as a write between its two notifications does (encapWriting). A
+// bridge-domain peer writer takes it before its write and gives it up after
+// its BUM rebuild: a flood slot looks its peer up from the AC, which may
+// select a next hop the keeper's own lookups do not, and only the rebuild,
+// after the write's notifications, claims that next hop. The write's own
+// first notification waits for a release already running.
+func (m *MapOperations) holdReleases() func() {
+	if m == nil {
+		return func() {}
+	}
+	m.encapWrites.Add(1)
+	return func() { m.encapWrites.Add(-1) }
+}
+
 // encapWritesInFlight reports whether a write is between its two
 // notifications (encapWriting).
 func (m *MapOperations) encapWritesInFlight() bool {

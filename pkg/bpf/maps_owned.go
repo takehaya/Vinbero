@@ -161,7 +161,9 @@ func (m *MapOperations) DeleteFdbOwned(bdID uint16, mac net.HardwareAddr, owner 
 func (m *MapOperations) CreateBdPeerOwned(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool, owner OwnerTag) error {
 	// Success or not, the xdp-mode devmap follows whatever bd_peer_map
 	// holds afterwards, rollbacks included. The rebuild runs once per
-	// public call, after the lock is released.
+	// public call, after the lock is released, and the keeper's releases
+	// wait for it (holdReleases).
+	defer m.holdReleases()()
 	defer m.resyncBum(bdID)
 	m.bdPeerLifecycle.Lock()
 	defer m.bdPeerLifecycle.Unlock()
@@ -255,6 +257,7 @@ func (m *MapOperations) UpdateBdPeersOwned(bdID uint16, updates []BdPeerUpdate, 
 	if len(updates) == 0 {
 		return errs
 	}
+	defer m.holdReleases()() // until the rebuild is done
 	defer m.resyncBum(bdID)
 	m.bdPeerLifecycle.Lock()
 	defer m.bdPeerLifecycle.Unlock()
@@ -276,6 +279,7 @@ func (m *MapOperations) UpdateBdPeersOwned(bdID uint16, updates []BdPeerUpdate, 
 // section. A full range returns ErrBdPeerRangeFull, and the next freed index
 // of that range in this BD runs the hook SetBdPeerFreedHook installed.
 func (m *MapOperations) CreateBdPeerAtFreeIndexOwned(bdID uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool, owner OwnerTag) (uint16, error) {
+	defer m.holdReleases()() // until the rebuild is done
 	defer m.notifyBdPeerFreed()
 	defer m.resyncBum(bdID)
 	m.bdPeerLifecycle.Lock()

@@ -1770,3 +1770,56 @@ func TestBumFailedScanClearsWhatAFailedRemovalLeft(t *testing.T) {
 		t.Errorf("the local devmap an earlier removal left is still in after a failed scan: %v", got)
 	}
 }
+
+// A bridge-domain peer writer holds the keeper's releases back until its
+// BUM rebuild has looked the slots up: the rebuild claims a next hop only
+// an AC's lookup selects, after the write's own notifications end.
+func TestBdPeerWritersHoldReleasesThroughTheBumRebuild(t *testing.T) {
+	h := newXDPBumHelper(t)
+	var lookups, held int
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP },
+		func(UplinkQuery) (BumUplink, error) {
+			lookups++
+			if h.mapOps.encapWritesInFlight() {
+				held++
+			}
+			return BumUplink{Ifindex: 1}, nil
+		}, zap.NewNop())
+	h.bumAC(1)
+	h.mapOps.SetBumDevmapSync(s)
+	t.Cleanup(func() { h.mapOps.SetBumDevmapSync(nil) })
+	src, _ := ParseIPv6("fc00:1::5")
+	peer := func(seg string) *HeadendEntry {
+		segs, n, _ := ParseSegments([]string{seg})
+		return &HeadendEntry{
+			Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: n,
+			SrcAddr: src, Segments: segs,
+		}
+	}
+	for _, w := range []struct {
+		name  string
+		write func() error
+	}{
+		{"create", func() error {
+			return h.mapOps.CreateBdPeerOwned(bumTestBD, 0, peer("fc00:100:1::1"), [ESILen]byte{}, [IPv6AddrLen]byte{}, false, OwnerRPC)
+		}},
+		{"create at a free index", func() error {
+			_, err := h.mapOps.CreateBdPeerAtFreeIndexOwned(bumTestBD, peer("fc00:100:2::1"), [ESILen]byte{}, [IPv6AddrLen]byte{}, false, OwnerRPC)
+			return err
+		}},
+		{"update", func() error {
+			return errors.Join(h.mapOps.UpdateBdPeersOwned(bumTestBD, []BdPeerUpdate{{Index: 0, Entry: peer("fc00:100:3::1")}}, OwnerRPC)...)
+		}},
+	} {
+		lookups, held = 0, 0
+		if err := w.write(); err != nil {
+			t.Fatalf("%s: %v", w.name, err)
+		}
+		if lookups == 0 || held != lookups {
+			t.Errorf("%s: %d of the rebuild's %d lookups ran with the releases held, want every one", w.name, held, lookups)
+		}
+		if h.mapOps.encapWritesInFlight() {
+			t.Errorf("%s: the releases are still held after the write", w.name)
+		}
+	}
+}
