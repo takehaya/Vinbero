@@ -1268,7 +1268,9 @@ func TestBumMovedACLeavesItsOldBDFirst(t *testing.T) {
 	up := dummyIfindex(t, "bumv-up")
 	x, y, z := dummyIfindex(t, "bumv-x"), dummyIfindex(t, "bumv-y"), dummyIfindex(t, "bumv-z")
 	const bd2 = bumTestBD + 1
-	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+	var queried []uint32 // the ACs the builds look up, in order
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(q UplinkQuery) (BumUplink, error) {
+		queried = append(queried, q.AC)
 		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
 	}, zap.NewNop())
 	h.mapOps.SetBumDevmapSync(s)
@@ -1308,10 +1310,13 @@ func TestBumMovedACLeavesItsOldBDFirst(t *testing.T) {
 	if _, in := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[y]; !in {
 		t.Fatal("the AC is not in its first BD's devmap")
 	}
-	watching = true
+	watching, queried = true, nil
 	ac(y, bd2)
 	if oldAtFirstKeep == nil {
 		t.Fatal("the move kept no next hop")
+	}
+	if len(queried) == 0 || queried[0] != x {
+		t.Errorf("the builds looked up %v, want the BD the AC left (%d) first", queried, x)
 	}
 	if _, in := oldAtFirstKeep[y]; in {
 		t.Errorf("the old BD still sent to the moved AC when the first next hop was kept: %v", oldAtFirstKeep)
