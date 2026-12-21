@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 
 	"go.uber.org/zap"
@@ -82,11 +83,18 @@ type Server struct {
 	// set over the API; nil saves nothing.
 	locatorStore   LocatorStore
 	vrfPolicyStore func(vrf.Policy) error
+	onClaimedSID   func(netip.Addr)
 
 	// Optional read-only observability sources exposed on /metrics.
 	bgpPeersSrc   metrics.BGPPeerSource
 	l3ExportSrc   metrics.L3ExportSource
 	evpnExportSrc metrics.EVPNExportSource
+}
+
+// SetOnClaimedSID registers a callback invoked when LocatorCreate binds a
+// pre-existing SID entry in sid_function_map. Call before Setup.
+func (s *Server) SetOnClaimedSID(fn func(netip.Addr)) {
+	s.onClaimedSID = fn
 }
 
 // SetRuntimeStores hands the server what saves the locators, the Ethernet
@@ -313,6 +321,9 @@ func (s *Server) Setup() {
 	sidFunctionServer := NewSidFunctionServer(s.mapOps, pluginServer, s.locatorMgr, s.logger.Named("sid_function"))
 	if s.locatorStore != nil {
 		sidFunctionServer.SetLocatorStore(s.locatorStore)
+	}
+	if s.onClaimedSID != nil {
+		sidFunctionServer.SetOnClaimedSID(s.onClaimedSID)
 	}
 	if s.vrfBgpMgr != nil {
 		vrfMgr := s.vrfBgpMgr.VRF()

@@ -329,6 +329,26 @@ func (r *RetainedSIDs) Pending() int {
 	return len(r.pending) + len(r.pendingOrphans)
 }
 
+// ClaimOrphan promotes an earlier-run orphan SID that a newly registered
+// locator just bound into the kept/pending set so Sweep deletes the stale
+// entry and releases its binding rather than treating it as a new allocation.
+func (r *RetainedSIDs) ClaimOrphan(sid netip.Addr) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if o, ok := r.orphans[sid]; ok {
+		delete(r.orphans, sid)
+		r.kept[sid] = o
+		return
+	}
+	if o, ok := r.pendingOrphans[sid]; ok {
+		delete(r.pendingOrphans, sid)
+		r.pending[sid] = o
+	}
+}
+
 // ActiveSIDs returns the earlier-run SIDs still tracked (kept, adopted, or
 // pending removal), so boot-time record pruning leaves them for the sweep.
 func (r *RetainedSIDs) ActiveSIDs() []netip.Addr {

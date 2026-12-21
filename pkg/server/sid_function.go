@@ -84,7 +84,8 @@ type SidFunctionServer struct {
 	afterCircuitRead func(prefix string)
 	// vrfPorts lists the VRF member ports whose packets local SIDs take
 	// (vrf.Manager.SIDPortsWithoutAC); nil checks nothing.
-	vrfPorts func() ([]vrf.SIDPort, error)
+	vrfPorts     func() ([]vrf.SIDPort, error)
+	onClaimedSID func(netip.Addr)
 }
 
 // SetVRFPortCheck installs the lister SidFunctionCreate uses to name the
@@ -1977,6 +1978,14 @@ func (s *SidFunctionServer) DeleteLocatorGuarded(name string, force bool) error 
 	return s.locatorMgr.DeleteAndCommit(name, force, commit)
 }
 
+// SetOnClaimedSID registers a hook called for each pre-existing SID bound by
+// AddLocatorAndClaim after the locator is committed.
+func (s *SidFunctionServer) SetOnClaimedSID(fn func(netip.Addr)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onClaimedSID = fn
+}
+
 // AddLocatorAndClaim registers loc and, in the same critical section,
 // claims the function of every installed SID inside it: uA and /64-shaped
 // REPLACE-CSID entries for uSID locators, plus any canonical SID whose
@@ -2017,6 +2026,11 @@ func (s *SidFunctionServer) AddLocatorAndClaim(loc *locator.Locator) error {
 		}
 		_ = s.locatorMgr.Delete(loc.Name, true)
 		return err
+	}
+	if s.onClaimedSID != nil {
+		for _, sid := range claimed {
+			s.onClaimedSID(sid)
+		}
 	}
 	return nil
 }

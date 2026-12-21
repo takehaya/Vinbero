@@ -381,6 +381,37 @@ func TestRetainSIDsPreservesL3RecordsAbsentFromMap(t *testing.T) {
 	}
 }
 
+func TestRetainSIDsClaimOrphanSweptAndReleased(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+
+	// Start with an empty locator manager so earlier-run SIDs become orphans.
+	locs := locator.NewManager()
+	r := RetainSIDs(inv, locs, NewServiceSIDRecords(&memSIDStore{}, zap.NewNop()), mapResolver{}, zap.NewNop())
+	if len(r.orphans) == 0 {
+		t.Fatal("expected orphaned earlier-run SIDs when locator is absent")
+	}
+
+	// Locator is registered before Sweep and binds the pre-existing orphan SID.
+	addClassicLocator(t, locs, "LOC1", "fd00:1:1::/48")
+	orphanSID := netip.MustParseAddr("fd00:1:1:10::")
+	fn := uint32(0x10)
+	if _, _, err := locs.AllocateSID("LOC1", &fn); err != nil {
+		t.Fatalf("bind orphan SID: %v", err)
+	}
+	r.ClaimOrphan(orphanSID)
+
+	if removed := r.Sweep(); removed == 0 {
+		t.Fatal("Sweep removed 0 SIDs; claimed orphan was not swept")
+	}
+	if !slices.Contains(inv.deleted, orphanSID.String()+"/128") {
+		t.Fatalf("claimed orphan %s was not deleted by Sweep (deleted=%v)", orphanSID, inv.deleted)
+	}
+	if _, _, err := locs.AllocateSID("LOC1", &fn); err != nil {
+		t.Fatalf("claimed orphan function 0x10 not released after Sweep: %v", err)
+	}
+}
+
 type resolvedVRF struct {
 	ifindex uint32
 	table   uint32

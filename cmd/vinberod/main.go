@@ -761,6 +761,9 @@ func run(cliCtx *cli.Context) error {
 	srv.SetL2Circuits(vin.L2Circuits())
 	srv.SetRuntimeStores(locatorStateStore{res: vin.GetResourceManager(), configNames: configLocators},
 		vin.EthernetSegments(), vrfPolicyStore(vin.GetResourceManager(), cfg.VRFs))
+	if bc.retainedSIDs != nil {
+		srv.SetOnClaimedSID(bc.retainedSIDs.ClaimOrphan)
+	}
 	if liveProber != nil {
 		srv.SetProber(liveProber, proberIntervalMs, proberMultiplier)
 	}
