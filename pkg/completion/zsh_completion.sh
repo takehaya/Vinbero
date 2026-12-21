@@ -173,10 +173,13 @@ _{{prog}}() {
 	__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "$PREFIX" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
 
 	# Where no candidate starts with the word, a file name may, as in
-	# --prog pro before another flag.
+	# --prog pro before another flag, but only after the last matcher of the
+	# matcher-list style, as a later one may still match a candidate.
 	if [[ "${__vinbero_completion_opts[1]}" != "" ]] && _describe 'values' __vinbero_completion_opts; then
 		return 0
 	elif __{{prog}}_unsafe_path "${words[CURRENT]}"; then
+		return 1
+	elif [[ "${__vinbero_completion_opts[1]}" != "" && -n ${_matchers+set} ]] && (( ${_matcher_num:-1} < ${#_matchers} )); then
 		return 1
 	fi
 	_files
