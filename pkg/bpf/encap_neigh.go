@@ -1312,7 +1312,8 @@ func (k *EncapNeighKeeper) runEvents(retry bool) error {
 // notification (walkSeeded), which only a walk finds: a resolution of the
 // whole set that may give next hops back must know their users. It reports
 // whether the set is whole; when the destinations cannot all be read, nothing
-// is given back and the retry checks again (recheck).
+// is given back, the waits start again, as a user may be among those not read,
+// and the retry checks again (recheck).
 func (k *EncapNeighKeeper) addSeededLocked(want map[netip.Addr]struct{}) (bool, error) {
 	seeded, err := k.walkSeeded()
 	for _, d := range seeded {
@@ -1320,6 +1321,7 @@ func (k *EncapNeighKeeper) addSeededLocked(want map[netip.Addr]struct{}) (bool, 
 		want[d] = struct{}{}
 	}
 	if err != nil {
+		clear(k.idleSince)
 		k.recheck = true
 		return false, fmt.Errorf("read the End.AD cache: %w", err)
 	}

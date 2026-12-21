@@ -1030,7 +1030,18 @@ func TestEncapNeighKeeperReadsSeededDestinationsBeforeARelease(t *testing.T) {
 	if len(nt.dels) != 0 {
 		t.Fatalf("released %v while the End.AD cache could not be read", nt.dels)
 	}
-	seeded, seedErr = []netip.Addr{netip.MustParseAddr("fc00:2::1")}, nil // a forward packet seeded it
+	// The read that failed may have hidden a user that has gone since: the
+	// wait starts again.
+	seedErr = nil
+	clock = clock.Add(time.Second)
+	if err := k.retryPass(); err != nil {
+		t.Fatalf("retryPass: %v", err)
+	}
+	if len(nt.dels) != 0 {
+		t.Fatalf("released %v right after the End.AD cache could not be read", nt.dels)
+	}
+	seeded = []netip.Addr{netip.MustParseAddr("fc00:2::1")} // a forward packet seeded it
+	clock = clock.Add(encapNeighReleaseGrace)
 	k.setFlag(true, false)
 	if err := k.pass(); err != nil {
 		t.Fatalf("pass: %v", err)
