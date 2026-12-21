@@ -367,3 +367,18 @@ func kfuncArgs(name string, coll *ebpf.CollectionSpec) helperArgs {
 	}
 	return args
 }
+
+// helperReturnsPointer lists the helpers whose prototype returns a pointer
+// (RET_PTR_TO_*). Every other helper up to bpf_cgrp_storage_delete, the last
+// one the kernel added, returns a number or nothing.
+var helperReturnsPointer = map[asm.BuiltinFunc]bool{
+	asm.FnMapLookupElem: true, asm.FnMapLookupPercpuElem: true, asm.FnGetLocalStorage: true,
+	asm.FnRingbufReserve: true, asm.FnDynptrData: true, asm.FnKptrXchg: true,
+	asm.FnSkLookupTcp: true, asm.FnSkLookupUdp: true, asm.FnSkcLookupTcp: true,
+	asm.FnSkFullsock: true, asm.FnTcpSock: true, asm.FnGetListenerSock: true, asm.FnSockFromFile: true,
+	asm.FnSkcToTcp6Sock: true, asm.FnSkcToTcpSock: true, asm.FnSkcToTcpTimewaitSock: true,
+	asm.FnSkcToTcpRequestSock: true, asm.FnSkcToUdp6Sock: true, asm.FnSkcToUnixSock: true,
+	asm.FnSkcToMptcpSock: true,
+	asm.FnSkStorageGet: true, asm.FnTaskStorageGet: true, asm.FnInodeStorageGet: true, asm.FnCgrpStorageGet: true,
+	asm.FnPerCpuPtr: true, asm.FnThisCpuPtr: true, asm.FnGetCurrentTaskBtf: true, asm.FnTaskPtRegs: true,
+}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -734,6 +735,14 @@ func (f *pluginFlow) condition(in *asm.Instruction, st *flowState) (taken, next 
 	default:
 		return &yes, &no
 	}
+	if src.num == 0 && dst.neverZero() {
+		// A pointer that is not the NULL of a failed lookup is no 0, as
+		// the kernel knows it (reg_not_null).
+		if equal == &yes {
+			return nil, &no
+		}
+		return &yes, nil
+	}
 	f.refine(equal, reg, func(o origin) origin { return o.equalTo(src.num) })
 	f.refine(different, reg, func(o origin) origin { return o.differentFrom(src.num) })
 	return &yes, &no
@@ -1147,6 +1156,11 @@ func (f *pluginFlow) enterCallbacks(in *asm.Instruction, fn int, st *flowState) 
 		f.callBack(st.regs[asm.R2], args, fn, st)
 		return
 	}
+	if in.IsBuiltinCall() {
+		// No other helper takes a function: the kernel's helpers are
+		// fixed, and those that do are above.
+		return
+	}
 	for r := asm.R1; r <= asm.R5; r++ {
 		if st.regs[r].code == 0 {
 			continue
@@ -1254,11 +1268,78 @@ func (f *pluginFlow) load(st *flowState, fn int, base asm.Register, in *asm.Inst
 	if from.unknown() {
 		return f.union(out, unknownValue)
 	}
-	if !from.onlyStack() {
+	switch {
+	case from.onlyStack():
+	case from.resolved() && from.code == 0 && f.valuesHoldNumbers(from):
+		out = f.union(out, scalarValue)
+	default:
 		out = f.union(out, otherValue)
 	}
 	return out
 }
+
+// valuesHoldNumbers reports whether 8 bytes read from a value of any map that o
+// may point into are a number to the kernel: none of the values has a kptr,
+// the one kind of field the kernel lets a program read a pointer from.
+func (f *pluginFlow) valuesHoldNumbers(o origin) bool {
+	if o.maps == 0 {
+		return false
+	}
+	for _, name := range f.mapNames(o) {
+		if name == kconfigMap {
+			continue // integers, booleans and strings of the kernel config
+		}
+		if f.coll == nil {
+			return false
+		}
+		spec := f.coll.Maps[name]
+		if spec != nil && (spec.Type == ebpf.ArrayOfMaps || spec.Type == ebpf.HashOfMaps) {
+			spec = spec.InnerMap
+		}
+		if spec == nil || holdsKptr(spec.Value, nil) {
+			return false
+		}
+	}
+	return true
+}
+
+// holdsKptr reports whether a value of type t has a kptr field.
+func holdsKptr(t btf.Type, seen map[btf.Type]bool) bool {
+	if t == nil || seen[t] {
+		return false
+	}
+	if seen == nil {
+		seen = map[btf.Type]bool{}
+	}
+	seen[t] = true
+	switch v := t.(type) {
+	case *btf.Pointer:
+		tag, ok := v.Target.(*btf.TypeTag)
+		return ok && strings.Contains(tag.Value, "kptr")
+	case *btf.Struct:
+		return slices.ContainsFunc(v.Members, func(m btf.Member) bool { return holdsKptr(m.Type, seen) })
+	case *btf.Union:
+		return slices.ContainsFunc(v.Members, func(m btf.Member) bool { return holdsKptr(m.Type, seen) })
+	case *btf.Datasec:
+		return slices.ContainsFunc(v.Vars, func(m btf.VarSecinfo) bool { return holdsKptr(m.Type, seen) })
+	case *btf.Array:
+		return holdsKptr(v.Type, seen)
+	case *btf.Var:
+		return holdsKptr(v.Type, seen)
+	case *btf.Typedef:
+		return holdsKptr(v.Type, seen)
+	case *btf.Const:
+		return holdsKptr(v.Type, seen)
+	case *btf.Volatile:
+		return holdsKptr(v.Type, seen)
+	case *btf.Restrict:
+		return holdsKptr(v.Type, seen)
+	case *btf.TypeTag:
+		return holdsKptr(v.Type, seen)
+	}
+	return false
+}
+
 
 func (f *pluginFlow) stepStore(in *asm.Instruction, fn int, st *flowState) {
 	if in.OpCode.Class() == asm.StXClass && in.OpCode.Mode() == asm.AtomicMode {
@@ -1402,8 +1483,8 @@ func callReturn(in *asm.Instruction, coll *ebpf.CollectionSpec, st *flowState) o
 	case asm.FnDynptrData:
 		return unknownValue // the memory behind the dynptr
 	}
-	if _, listed := helperWrittenArgs[fn]; listed {
-		return otherValue
+	if fn <= asm.FnCgrpStorageDelete && !helperReturnsPointer[fn] {
+		return scalarValue
 	}
 	return unknownValue
 }
