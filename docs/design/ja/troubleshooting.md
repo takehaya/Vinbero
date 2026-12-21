@@ -1,0 +1,97 @@
+# トラブルシューティングと統計カウンタ
+
+このドキュメントは、Vinbero の XDP / TC データプレーンでパケットがドロップまたはカーネルへフォールバックした原因を、統計カウンタから切り分ける手順を説明します。
+
+## 1. 統計カウンタの有効化と確認
+
+`vinbero.yml` で `settings.enable_stats: true` を設定して `vinberod` を起動します。`enable_stats` は `.rodata` の `const volatile` 変数として定義されており、既定値 (`false`) では BPF プログラムのロード時にカーネルの BPF verifier がカウンタ更新経路を dead-code 除去するためホットパスのコストは 0 になり、カウンタはすべて 0 を返します。
+
+```yaml
+settings:
+  enable_stats: true
+```
+
+起動後、グローバルカウンタとスロット別カウンタを確認します。
+
+```bash
+# グローバル統計 (パケット数・バイト数)
+vinbero stats show
+
+# tail-call スロット別の実行回数 (endpoint / headend_v4 / headend_v6 / headend_l2 / service_return)
+vinbero stats slot show
+
+# カウンタのリセット (再現前後の差分確認用)
+vinbero stats reset
+vinbero stats slot reset
+```
+
+`stats show` の `DROP` や `PASS` が増えている場合は、以下の原因別カウンタでどの経路が発火したかを特定します。
+
+## 2. 統計カウンタ一覧と対処
+
+### 全体アクション
+
+| カウンタ | 意味 |
+|---|---|
+| `RX_PACKETS` | XDP エントリ (`vinbero_main`) が受信した全パケット数 |
+| `PASS` | `XDP_PASS` でカーネルスタックへ渡したパケット数 |
+| `DROP` | `XDP_DROP` で破棄したパケット数 |
+| `REDIRECT` | `XDP_REDIRECT` で出力インターフェースへ転送したパケット数 |
+| `ABORTED` | `XDP_ABORTED` が発生した回数 (BPF 実行異常) |
+
+### Ingress VRF / パース / SRH / Hop Limit
+
+| カウンタ | 原因 | 確認・対処 |
+|---|---|---|
+| `VRF_DENY_DROP` | `vrfs.default_deny: true` で、どの VRF の AC にも属さない入力ポート/VLAN のパケットを破棄した | `vinbero vrf show` で AC 設定を確認する。underlay ポートは `global` VRF の AC に登録する |
+| `VLAN_UNMAPPED_DROP` | テナント VRF に属するポートに未登録の VLAN タグが到着した、または End.DX2V で内側フレームが非 VLAN タグ / VLAN テーブル未登録だった | 必要な VLAN を `vinbero vrf ac-add`、`vinbero hl2 create`、または `vinbero vt create` で登録する |
+| `PKT_PARSE_DROP` | パケット長不足、必須 aux 欠落、`bpf_xdp_adjust_head` 失敗、segment 数の不正で破棄した | 入力フレームの MTU・VLAN タグ長と、対象 SID / Headend エントリの aux 設定を確認する |
+| `SRH_INVALID_DROP` | SRH の `segments_left > first_segment + 1` (reduced SRH を含む範囲超過)、`hdrlen` 不足、または PSP/USP の SRH 除去に失敗した | 送信元ノードが生成した SRH の `Hdr Ext Len`・`Last Entry`・`Segments Left` を確認する |
+| `HOP_LIMIT_DROP` | トランジット SID (End / End.X / End.T / uN / uA / uT / REPLACE) または End.X USD の内側パケットで Hop Limit / TTL が 1 以下だった | ルーティングループの有無と送信側の初期 Hop Limit / TTL を確認する |
+
+### Headend 外側カプセル化 / ECMP
+
+| カウンタ | 原因 | 確認・対処 |
+|---|---|---|
+| `ENCAP_FIB_DROP` | Headend 外側 IPv6 の `bpf_fib_lookup` が `blackhole` / `unreachable` / `prohibit` を返した (L2 Headend および End.AS / End.AD 復路では隣接未解決も含む) | `ip -6 route get <SID>` でアンダーレイ経路を確認する |
+| `ENCAP_NO_NEIGH_PASS` | L3 Headend や End.AM 復路の外側 IPv6 経路はあるが隣接 (NDP) が未解決のため、NDP 解決を促す目的でカーネルへ `XDP_PASS` した | `ip -6 neigh show` でネクストホップの状態を確認する。定常的に増える場合は L2 到達性を確認する |
+| `ECMP_DEAD_DROP` | ECMP グループ参照エントリで生存パスが 0 本だった | `vinbero prober status` と BGP 経路の受信状態を確認する |
+
+### Decap / Adjacency / 機能別ドロップ
+
+| カウンタ | 原因 | 確認・対処 |
+|---|---|---|
+| `DECAP_REDIRECT` | End.DT4/DT6/DT46・End.DX4/DX6 の decap 後 FIB 転送が成功した | 正常系 |
+| `DECAP_FIB_DROP` | decap 後の内側 FIB が `blackhole` / `unreachable` / `prohibit` で破棄した | `ip route show table <vrf_table>` で VRF 内の経路を確認する |
+| `DECAP_KERNEL` | decap 後のパケットをカーネルへ渡した (同一ポートまたは TC 経由の `NO_NEIGH`) | 一時的な ARP/NDP 解決で増える。継続する場合は隣接到達性を確認する |
+| `DECAP_NOT_HANDED` | VRF table での decap 後 lookup が転送不可 (`NOT_FWDED` 等) またはエラーで破棄した | VRF デバイスの `forwarding` sysctl と経路種別を確認する |
+| `DECAP_META_FAIL` | VRF 内の `NO_NEIGH` で XDP metadata 領域を確保できず破棄した | NIC ドライバの XDP headroom / metadata 対応状況を確認する |
+| `DECAP_TC_NEIGH` | TC へ引き継いだ decap パケットを `bpf_redirect_neigh` で送信した | 正常な隣接解決フォールバック |
+| `DECAP_PROTO_DROP` | End.DT46 / USD / L2 decap (End.DX2・End.DT2・End.DX2V) で未対応の内側プロトコル (`nexthdr`) を受信した | 送信側 Headend の encap モードと受信側 SID action の組み合わせを確認する |
+| `ADJ_HANDED` / `ADJ_TC_NEIGH` | uA / End.X(REP) / End.X USD の隣接未解決を TC の `bpf_redirect_neigh` へ引き継いだ | 一時的な NDP 解決で増える |
+| `ADJ_DROP` / `ADJ_META_FAIL` | 設定した adjacency への経路が解決不能、または XDP metadata 確保失敗で破棄した | SID に設定した `nexthop` への経路と NIC の metadata 対応を確認する |
+| `USID_DROP` | uN / uA / uT で aux の block 長不正、LBS 変換失敗、held SID、uT の未解決 FIB、またはローカル再ディスパッチに失敗した | `vinbero sid get --trigger-prefix <SID>` または `vinbero --json sid list` で uSID prefix・block 長・VRF 紐付けを確認する |
+| `REPLACE_CSID_DROP` | REPLACE-CSID で aux 設定不正、コンテナ境界超過、未解決 FIB、またはローカル再ディスパッチに失敗した | C-SID 長 (16/32 bit) と SRH コンテナ構成を確認する |
+| `GTP_DROP` | H.M.GTP4.D / H.M.GTP6.D / End.M.GTP6.D / End.M.GTP4.E / End.M.GTP6.E で GTP-U 長さ不正、`args_offset` 範囲外、または内側プロトコル異常で破棄した | GTP-U パケット形式と SID/Headend の `args_offset` を確認する |
+| `SERVICE_PROXY_DROP` | End.AS / End.AD / End.AM の往路または復路 (`service_return`) でキャッシュ未学習・プロトコル不一致・aux 不正が発生した (復路の外側 FIB 失敗は `ENCAP_FIB_DROP` / `ENCAP_NO_NEIGH_PASS` に計上される) | `vinbero sid list` の `IFACE_IN` / `OIF` / `INNER` とサービス側 IF の設定を確認する |
+| `L2_HAIRPIN_DROP` | XDP モード BD で学習済み出力ポートが入力ポートと一致したためヘアピン防止で破棄した | `vinbero fdb list` で MAC 学習先インターフェースを確認する |
+
+### L2VPN BUM / Multi-homing
+
+| カウンタ | 意味 |
+|---|---|
+| `SPLIT_HORIZON_TX` / `SPLIT_HORIZON_RX` | Multi-homing の Split-Horizon で複製をスキップまたは受信破棄した回数 |
+| `NON_DF_DROP` | 非 DF (Designated Forwarder) PE で DT2M の BUM フレームを破棄した回数 |
+| `BUM_XDP_FLOOD` / `BUM_XDP_LOCAL_FLOOD` / `BUM_XDP_FALLBACK` | XDP モード BUM の複製回数と TC パスへのフォールバック回数 |
+| `BUM_EGRESS_TX` / `BUM_EGRESS_DROP` / `BUM_EGRESS_NO_NEIGH` | devmap egress でのリモート PE 向け複製成功・失敗・隣接未解決数 |
+| `BUM_UPLINK_MISMATCH` / `BUM_PLAN_STALE` / `BUM_PLAN_SURPLUS` / `BUM_SHARED_BUFFER` / `BUM_XDP_META_FAIL` | XDP モード BUM 複製計画の不一致・共有バッファ検出・metadata 確保失敗 |
+
+## 3. パケット単位のライブ追跡には `bpf-ninja` を使う
+
+Vinbero のデータプレーンはホットパスの遅延と命令数を最小限に保つため、リングバッファや perf イベントによるパケットごとのトレース送信機能を内蔵していません。
+
+統計カウンタで「どのドロップ理由が増えているか」を絞り込んだあと、**実際のパケットヘッダや XDP / TC / カーネル関数ごとの返り値 (`XDP_DROP` / `XDP_PASS` / `XDP_REDIRECT`) をリアルタイムに追跡したい場合**は、専用の eBPF パケットトレーサである **[bpf-ninja](https://github.com/takehaya/bpf-ninja)** を併用してください。
+
+1. `vinbero stats show` と `vinbero stats slot show` で、増えているドロップ理由カウンタと実行スロットを特定する。
+2. `bpf-ninja` を対象ノードで実行し、該当インターフェースや XDP / TC プログラム (`vinbero_main`、`tailcall_endpoint_*`、`tailcall_headend_*`、`vinbero_tc_ingress`) を通過するパケットのヘッダ内容と各フックの verdict をライブ観測する。
+3. 必要に応じて `vinbero stats reset` 後に最小限の再現パケットを流し、カウンタ増分と `bpf-ninja` のトレースを突き合わせる。

@@ -183,8 +183,10 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
         if (usid_arg_is_zero(da, arg_off))
             return 0;
 
-        if (ip6h->hop_limit <= 1)
+        if (ip6h->hop_limit <= 1) {
+            STATS_INC(STATS_HOP_LIMIT_DROP, ctx->data_end - ctx->data);
             return -1;
+        }
         ip6h->hop_limit--;
 
         if (aux->usid.target_block_len_bytes) {
@@ -193,8 +195,10 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
             // leading bytes, so the same entry cannot re-match and the
             // loop falls out through the normal re-lookup below (the
             // USID_SHIFT_MAX bound backstops a hand-installed entry).
-            if (usid_shift_lbs(da, arg_off, aux) != 0)
+            if (usid_shift_lbs(da, arg_off, aux) != 0) {
+                STATS_INC(STATS_USID_DROP, ctx->data_end - ctx->data);
                 return -1;
+            }
         } else {
             usid_shift(da, arg_off);
         }
@@ -205,8 +209,10 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
             bpf_map_lookup_elem(&sid_function_map, &key);
         if (!next)
             return 1;
-        if (sid_entry_is_held(next))
+        if (sid_entry_is_held(next)) {
+            STATS_INC(STATS_USID_DROP, ctx->data_end - ctx->data);
             return -1; // a held SID address: drop, never the kernel
+        }
         if (next->action != entry->action ||
             next->aux_index != entry->aux_index) {
             // Carry over the no-SRH dispatcher's eligibility rule. Most
@@ -226,6 +232,7 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
             if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type,
                                        inner_proto, next->action) == 0)
                 bpf_tail_call(ctx, &sid_endpoint_progs, next->action);
+            STATS_INC(STATS_USID_DROP, ctx->data_end - ctx->data);
             return -1; // empty slot or ctx write failure: fail closed
         }
         // The same uN entry again: keep shifting.
@@ -233,7 +240,10 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
     // An F3216 container holds up to 6 uSIDs of this same entry: after the
     // 5th shift the Argument must be zero, which is the classic End
     // fall-through, not a drop.
-    return usid_arg_is_zero(da, arg_off) ? 0 : -1;
+    if (usid_arg_is_zero(da, arg_off))
+        return 0;
+    STATS_INC(STATS_USID_DROP, ctx->data_end - ctx->data);
+    return -1;
 }
 
 // Forward on the shifted DA. dst == NULL looks up the DA itself (uN);
@@ -257,7 +267,8 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
 // (endpoint_adj_hand_over), which leaves via the adjacency and keeps the
 // hop limit spent here.
 static __always_inline int usid_forward(struct xdp_md *ctx, void *dst,
-                                        __u16 l3_offset, __u32 fib_ifindex)
+                                        __u16 l3_offset, __u32 fib_ifindex,
+                                        enum stats_counter fib_drop_counter)
 {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -294,7 +305,7 @@ static __always_inline int usid_forward(struct xdp_md *ctx, void *dst,
         ip6h->hop_limit++;
         return XDP_PASS;
     }
-    return XDP_DROP;
+    return xdp_drop_stat(fib_drop_counter, data_end - data);
 }
 
 // uN / uT core, shared by the SRH and no-SRH dispatch paths. uT
@@ -324,7 +335,8 @@ static __always_inline int process_end_un_core(
     if (r == 1)
         return usid_forward(ctx, NULL, l3_offset,
                             is_ut ? aux_vrf_or_ingress_ifindex(aux, ctx)
-                                  : ctx->ingress_ifindex);
+                                  : ctx->ingress_ifindex,
+                            STATS_USID_DROP);
     if (r == 2) {
         // The shifted DA is a local SID that needs an SRH this packet does
         // not have. The kernel owns that address, so let it decide.
@@ -393,17 +405,17 @@ static __always_inline int process_end_ua_core(
     __u8 *da = (__u8 *)&ip6h->daddr;
     if (!usid_arg_is_zero(da, USID_UA_ARG_OFF)) {
         if (ip6h->hop_limit <= 1)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
         ip6h->hop_limit--;
         if (aux->usid.target_block_len_bytes) {
             // End.XLBS with NEXT-C-SID (RFC 9800 Sec.7.2.1)
             if (usid_shift_lbs(da, USID_UA_ARG_OFF, aux) != 0)
-                return XDP_DROP;
+                return xdp_drop_ctx(ctx, STATS_USID_DROP);
         } else {
             usid_shift(da, USID_UA_ARG_OFF);
         }
         return usid_forward(ctx, aux->usid.nexthop, l3_offset,
-                            ctx->ingress_ifindex);
+                            ctx->ingress_ifindex, STATS_USID_DROP);
     }
 
     // Nothing was shifted on this path (uA returns above whenever it
