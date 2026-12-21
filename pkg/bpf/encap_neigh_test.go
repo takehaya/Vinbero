@@ -1168,7 +1168,7 @@ func TestEncapNeighKeeperResolution(t *testing.T) {
 // writes that follow, and the deferred call of what it returns when the
 // function returns, after them. Deferring encapWriting(...) itself, or the
 // whole call in a closure, would notify only after; calling it without the
-// defer, only before.
+// defer, only before; calling it with no destination, never.
 func deferredWriting(body *ast.BlockStmt) token.Pos {
 	for _, st := range body.List {
 		d, ok := st.(*ast.DeferStmt)
@@ -1179,7 +1179,7 @@ func deferredWriting(body *ast.BlockStmt) token.Pos {
 		if !ok {
 			continue
 		}
-		if sel, ok := inner.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "encapWriting" {
+		if sel, ok := inner.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "encapWriting" && len(inner.Args) > 0 {
 			return d.Pos()
 		}
 	}
