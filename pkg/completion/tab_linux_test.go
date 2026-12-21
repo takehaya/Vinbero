@@ -261,7 +261,11 @@ func TestRealZshTabCompletes(t *testing.T) {
 			continue
 		}
 		for _, tc := range []struct{ name, setup, keys, want string }{
-			{"cursor in a flag", "setopt complete_in_word", p + " sid delete --tr-prefix x --help" + left(16) + "\t", p + " sid delete --trigger-prefix x --help"},
+			// The whole word starts no flag, so zsh completes a file name, as
+			// where the whole word reached the program, although
+			// --trigger-prefix fits the text before and after the cursor.
+			{"file name with the cursor in a word that fits a flag", "setopt complete_in_word; touch -- --trace.ix", p + " sid delete --trix x --help" + left(11) + "\t",
+				p + " sid delete --trace.ix x --help"},
 			// The program offers --trigger-prefix for --tri, which does not fit ".o".
 			{"file name with the cursor in it", "setopt complete_in_word; touch -- --trigger.o", p + " sid delete --vrf --tri.o" + left(2) + "\t",
 				p + " sid delete --vrf --trigger.o"},

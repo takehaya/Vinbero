@@ -36,19 +36,18 @@ __{{prog}}_unsafe_path() {
 	__{{prog}}_matches "$1" '^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*|\$'\''([^'\''\\]|\\.)*)?(`|\$([[(]|[A-Za-z0-9_]+\[([^-+0-9]|[-+0-9]+[^]+0-9-])|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^-+0-9@*]|[-+0-9@*]+([^]+0-9-]|\][^}])))))'
 }
 
-# __{{prog}}_flag_fits reports whether one of the flags from $2 on starts
-# with the word $1 and is longer, as the program matches a flag with the word
-# under the cursor: without up to two leading dashes.
-__{{prog}}_flag_fits() {
+# __{{prog}}_keep_flags keeps those of the candidates that start with the word
+# $1 and are longer, without up to two leading dashes, as the program matches
+# its flags with the word under the cursor.
+__{{prog}}_keep_flags() {
 	local __vinbero_completion_flag __vinbero_completion_start=${${1#-}#-}
-	shift
-	for __vinbero_completion_flag in "$@"; do
-		__vinbero_completion_flag=${${__vinbero_completion_flag#-}#-}
-		if [[ $__vinbero_completion_flag == "$__vinbero_completion_start"?* ]]; then
-			return 0
+	local -a __vinbero_completion_kept
+	for __vinbero_completion_flag in "${(@)__vinbero_completion_opts}"; do
+		if [[ ${${__vinbero_completion_flag#-}#-} == "$__vinbero_completion_start"?* ]]; then
+			__vinbero_completion_kept+=("$__vinbero_completion_flag")
 		fi
 	done
-	return 1
+	__vinbero_completion_opts=("${(@)__vinbero_completion_kept}")
 }
 
 __{{prog}}_append() {
@@ -201,16 +200,16 @@ _{{prog}}() {
 	fi
 	__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "$__vinbero_completion_word" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
 
-	# Before, the whole word reached the program, which offered no flag that
-	# does not start with it, and zsh then completed a file name, as for
-	# --tri.o. It still does there, also where no candidate fits the text after
-	# the cursor. Other candidates of the program do not depend on the word, so
-	# a later matcher or completer may still match them, and no file name is
-	# offered for them.
+	# Before, the whole word reached the program, which offered only the flags
+	# that start with it, and zsh completed a file name where there were none,
+	# as for --tri.o. It still does so. Other candidates of the program do not
+	# depend on the word.
+	if [[ -n $SUFFIX && $PREFIX$SUFFIX == -* ]]; then
+		__{{prog}}_keep_flags "$PREFIX$SUFFIX"
+	fi
 	if [[ "${__vinbero_completion_opts[1]}" != "" ]]; then
-		_describe 'values' __vinbero_completion_opts && return 0
-		[[ -n $SUFFIX && $PREFIX$SUFFIX == -* ]] || return 1
-		__{{prog}}_flag_fits "$PREFIX$SUFFIX" "${(@)__vinbero_completion_opts}" && return 1
+		_describe 'values' __vinbero_completion_opts
+		return
 	fi
 	if __{{prog}}_unsafe_path "${words[CURRENT]}"; then
 		return 1
