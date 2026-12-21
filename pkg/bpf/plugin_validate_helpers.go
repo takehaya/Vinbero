@@ -21,6 +21,42 @@ const (
 	argsAll             = argR1 | argR2 | argR3 | argR4 | argR5
 )
 
+// helperSizedArgs lists the written arguments of helperWrittenArgs that are
+// memory whose length the helper takes in the next argument, an
+// ARG_CONST_SIZE or ARG_CONST_SIZE_OR_ZERO that the verifier checks the memory
+// against: the helper writes no further. bpf_fib_lookup writes the struct of
+// its params, and refuses a length shorter than that.
+var helperSizedArgs = map[asm.BuiltinFunc]helperArgs{
+	asm.FnXdpLoadBytes:        argR3,
+	asm.FnFibLookup:           argR2,
+	asm.FnGetCurrentComm:      argR1,
+	asm.FnGetNsCurrentPidTgid: argR3,
+	asm.FnGetTaskStack:        argR2,
+	asm.FnGetBranchSnapshot:   argR1,
+	asm.FnSnprintf:            argR1,
+	asm.FnSnprintfBtf:         argR1,
+	asm.FnProbeReadKernel:     argR1,
+	asm.FnProbeReadKernelStr:  argR1,
+	asm.FnProbeReadUser:       argR1,
+	asm.FnProbeReadUserStr:    argR1,
+	asm.FnPerfEventReadValue:  argR3,
+	asm.FnDynptrFromMem:       argR1,
+	asm.FnDynptrRead:          argR1,
+}
+
+// helperOutputSize returns how many bytes the helper call in writes through
+// argument r, or -1 when that is not known: its length argument is not a
+// constant, or the helper has none.
+func helperOutputSize(in *asm.Instruction, r asm.Register, st *flowState) int64 {
+	if !in.IsBuiltinCall() || !helperSizedArgs[asm.BuiltinFunc(in.Constant)].has(r) {
+		return -1
+	}
+	if size := st.regs[r+1]; size.isNumber() && size.num >= 0 {
+		return size.num
+	}
+	return -1
+}
+
 // has reports whether the set contains argument register r (R1..R5).
 func (a helperArgs) has(r asm.Register) bool {
 	return r >= asm.R1 && r <= asm.R5 && a&(1<<(r-asm.R1)) != 0
