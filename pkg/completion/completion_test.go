@@ -487,6 +487,7 @@ func TestTabExpandsWordsAsTheUsersShellDoes(t *testing.T) {
 			line  []string
 			want  string
 		}{
+			{"", []string{testProg, "${parts[1]}", "de"}, "delete"}, // a in zsh without ksh_arrays
 			{"", []string{testProg, "--server", "${parts[-1]}", "sid", "de"}, "delete"},
 			{"", []string{testProg, "--server", "x", `"${extras[@]}"`, "sid", "de"}, "delete"},
 			{"set -u", []string{testProg, "--server", "$missing", "sid", "delete", "--tri"}, "--trigger-prefix"},
