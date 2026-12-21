@@ -141,7 +141,7 @@ func TestRealTabCompletes(t *testing.T) {
 			// The completion system of zsh has locals of these names.
 			{"variable named like a local of the shell", "line=http://x", p + " --server $line sid de\t", p + " --server $line sid delete"},
 			{"variable in braces named like a local of the shell", "state=http://x", p + " --server ${state} sid de\t", p + " --server ${state} sid delete"},
-			{"empty array in quotes", "extras=()", p + ` --server "http://x${extras[@]}" sid de` + "\t", p + ` --server "http://x${extras[@]}" sid delete`},
+			{"empty array in quotes", "extras=()", p + ` "sid${extras[@]}" de` + "\t", p + ` "sid${extras[@]}" delete`},
 			{"empty array in quotes as a word", "extras=()", p + ` --server x "${extras[@]}" sid de` + "\t", p + ` --server x "${extras[@]}" sid delete`},
 			{"at sign in a value", "", p + " --server http://x:80/a@b sid de\t", p + " --server http://x:80/a@b sid delete"},
 			{"quoted flag", "", p + ` --"ser"` + "\t", p + " --server"},
