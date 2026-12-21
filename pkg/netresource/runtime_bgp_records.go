@@ -1,0 +1,386 @@
+package netresource
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+)
+
+// ManagedSrPolicy is one operator-defined local SR Policy (SrPolicyService).
+type ManagedSrPolicy struct {
+	Color      uint32   `json:"color"`
+	Endpoint   string   `json:"endpoint"`
+	Preference uint32   `json:"preference,omitempty"`
+	Segments   []string `json:"segments"`
+	Advertise  bool     `json:"advertise,omitempty"`
+}
+
+func (p *ManagedSrPolicy) UnmarshalJSON(data []byte) error {
+	type plain ManagedSrPolicy
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("runtime_sr_policies: %w (a newer vinberod may have written it)", err)
+	}
+	*p = ManagedSrPolicy(v)
+	return nil
+}
+
+// ManagedMupRoute is one locally-originated MUP route (MupService or
+// BgpAdvertiseMup).
+type ManagedMupRoute struct {
+	RouteType    string   `json:"route_type"`
+	RD           string   `json:"rd"`
+	RouteTargets []string `json:"route_targets,omitempty"`
+	Prefix       string   `json:"prefix,omitempty"`
+	Address      string   `json:"address,omitempty"`
+	TEID         uint32   `json:"teid,omitempty"`
+	TEIDLen      uint32   `json:"teid_len,omitempty"`
+	QFI          uint32   `json:"qfi,omitempty"`
+	RQI          uint32   `json:"rqi,omitempty"`
+	Endpoint     string   `json:"endpoint,omitempty"`
+	Source       string   `json:"source,omitempty"`
+	SegmentID2   uint32   `json:"segment_id2,omitempty"`
+	SegmentID4   uint32   `json:"segment_id4,omitempty"`
+	SRv6SID      string   `json:"srv6_sid,omitempty"`
+	NextHop      string   `json:"next_hop,omitempty"`
+}
+
+func (r *ManagedMupRoute) UnmarshalJSON(data []byte) error {
+	type plain ManagedMupRoute
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("runtime_mup_routes: %w (a newer vinberod may have written it)", err)
+	}
+	*r = ManagedMupRoute(v)
+	return nil
+}
+
+// ManagedBgpRoutes groups explicit operator BGP advertisements
+// (BgpRouteService) by route type.
+type ManagedBgpRoutes struct {
+	VPN      []ManagedBgpVpnRoute     `json:"vpn,omitempty"`
+	Unicast  []ManagedBgpUnicastRoute `json:"unicast,omitempty"`
+	SrPolicy []ManagedBgpSrPolicy     `json:"sr_policy,omitempty"`
+	EvpnMac  []ManagedBgpEvpnMac      `json:"evpn_mac,omitempty"`
+	EvpnImet []ManagedBgpEvpnImet     `json:"evpn_imet,omitempty"`
+	EvpnEs   []ManagedBgpEvpnEs       `json:"evpn_es,omitempty"`
+	EvpnAd   []ManagedBgpEvpnAd       `json:"evpn_ad,omitempty"`
+	Mup      []ManagedMupRoute        `json:"mup,omitempty"`
+}
+
+func (r *ManagedBgpRoutes) UnmarshalJSON(data []byte) error {
+	type plain ManagedBgpRoutes
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("runtime_bgp_routes: %w (a newer vinberod may have written it)", err)
+	}
+	*r = ManagedBgpRoutes(v)
+	return nil
+}
+
+// Empty reports whether all advertisement slices in r are empty.
+func (r *ManagedBgpRoutes) Empty() bool {
+	if r == nil {
+		return true
+	}
+	return len(r.VPN) == 0 && len(r.Unicast) == 0 && len(r.SrPolicy) == 0 &&
+		len(r.EvpnMac) == 0 && len(r.EvpnImet) == 0 && len(r.EvpnEs) == 0 &&
+		len(r.EvpnAd) == 0 && len(r.Mup) == 0
+}
+
+type ManagedBgpVpnRoute struct {
+	Family       string   `json:"family"`
+	Prefix       string   `json:"prefix"`
+	RD           string   `json:"rd"`
+	RouteTargets []string `json:"route_targets,omitempty"`
+	SRv6SID      string   `json:"srv6_sid"`
+	NextHop      string   `json:"next_hop"`
+	Color        uint32   `json:"color,omitempty"`
+}
+
+func (r *ManagedBgpVpnRoute) UnmarshalJSON(data []byte) error {
+	type plain ManagedBgpVpnRoute
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("runtime_bgp_routes.vpn: %w (a newer vinberod may have written it)", err)
+	}
+	*r = ManagedBgpVpnRoute(v)
+	return nil
+}
+
+type ManagedBgpUnicastRoute struct {
+	Prefix  string `json:"prefix"`
+	NextHop string `json:"next_hop"`
+}
+
+func (r *ManagedBgpUnicastRoute) UnmarshalJSON(data []byte) error {
+	type plain ManagedBgpUnicastRoute
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("runtime_bgp_routes.unicast: %w (a newer vinberod may have written it)", err)
+	}
+	*r = ManagedBgpUnicastRoute(v)
+	return nil
+}
+
+type ManagedBgpSrPolicy struct {
+	Color         uint32   `json:"color"`
+	Endpoint      string   `json:"endpoint"`
+	Distinguisher uint32   `json:"distinguisher,omitempty"`
+	Preference    uint32   `json:"preference,omitempty"`
+	Segments      []string `json:"segments"`
+	NextHop       string   `json:"next_hop"`
+}
+
+func (r *ManagedBgpSrPolicy) UnmarshalJSON(data []byte) error {
+	type plain ManagedBgpSrPolicy
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("runtime_bgp_routes.sr_policy: %w (a newer vinberod may have written it)", err)
+	}
+	*r = ManagedBgpSrPolicy(v)
+	return nil
+}
+
+type ManagedBgpEvpnMac struct {
+	RD           string   `json:"rd"`
+	RouteTargets []string `json:"route_targets,omitempty"`
+	ESI          string   `json:"esi,omitempty"`
+	EthernetTag  uint32   `json:"ethernet_tag,omitempty"`
+	MAC          string   `json:"mac"`
+	SID          string   `json:"sid"`
+	NextHop      string   `json:"next_hop"`
+}
+
+func (r *ManagedBgpEvpnMac) UnmarshalJSON(data []byte) error {
+	type plain ManagedBgpEvpnMac
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("runtime_bgp_routes.evpn_mac: %w (a newer vinberod may have written it)", err)
+	}
+	*r = ManagedBgpEvpnMac(v)
+	return nil
+}
+
+type ManagedBgpEvpnImet struct {
+	RD           string   `json:"rd"`
+	RouteTargets []string `json:"route_targets,omitempty"`
+	EthernetTag  uint32   `json:"ethernet_tag,omitempty"`
+	SID          string   `json:"sid"`
+	NextHop      string   `json:"next_hop"`
+}
+
+func (r *ManagedBgpEvpnImet) UnmarshalJSON(data []byte) error {
+	type plain ManagedBgpEvpnImet
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("runtime_bgp_routes.evpn_imet: %w (a newer vinberod may have written it)", err)
+	}
+	*r = ManagedBgpEvpnImet(v)
+	return nil
+}
+
+type ManagedBgpEvpnEs struct {
+	RD         string `json:"rd"`
+	ESI        string `json:"esi"`
+	EsImportRT string `json:"es_import_rt"`
+	NextHop    string `json:"next_hop"`
+}
+
+func (r *ManagedBgpEvpnEs) UnmarshalJSON(data []byte) error {
+	type plain ManagedBgpEvpnEs
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("runtime_bgp_routes.evpn_es: %w (a newer vinberod may have written it)", err)
+	}
+	*r = ManagedBgpEvpnEs(v)
+	return nil
+}
+
+type ManagedBgpEvpnAd struct {
+	RD           string   `json:"rd"`
+	RouteTargets []string `json:"route_targets,omitempty"`
+	ESI          string   `json:"esi"`
+	EthernetTag  uint32   `json:"ethernet_tag,omitempty"`
+	SID          string   `json:"sid,omitempty"`
+	NextHop      string   `json:"next_hop"`
+	SingleActive bool     `json:"single_active,omitempty"`
+}
+
+func (r *ManagedBgpEvpnAd) UnmarshalJSON(data []byte) error {
+	type plain ManagedBgpEvpnAd
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("runtime_bgp_routes.evpn_ad: %w (a newer vinberod may have written it)", err)
+	}
+	*r = ManagedBgpEvpnAd(v)
+	return nil
+}
+
+// RuntimeSrPolicies returns a deep copy of saved local SR Policies.
+func (m *ResourceManager) RuntimeSrPolicies() []ManagedSrPolicy {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return cloneSrPolicies(m.state.RuntimeSrPolicies)
+}
+
+// SaveRuntimeSrPolicies records local SR Policies in deterministic order and
+// writes the state file atomically, reverting on write failure.
+func (m *ResourceManager) SaveRuntimeSrPolicies(policies []ManagedSrPolicy) error {
+	c := cloneSrPolicies(policies)
+	slices.SortFunc(c, compareSrPolicy)
+	if len(c) == 0 {
+		c = nil
+	}
+	return saveReverting(m, func(s *ManagedState) *[]ManagedSrPolicy { return &s.RuntimeSrPolicies }, c, "local SR policies")
+}
+
+// RuntimeMupRoutes returns a deep copy of saved local MUP routes.
+func (m *ResourceManager) RuntimeMupRoutes() []ManagedMupRoute {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return cloneMupRoutes(m.state.RuntimeMupRoutes)
+}
+
+// SaveRuntimeMupRoutes records local MUP routes in deterministic order and
+// writes the state file atomically, reverting on write failure.
+func (m *ResourceManager) SaveRuntimeMupRoutes(routes []ManagedMupRoute) error {
+	c := cloneMupRoutes(routes)
+	slices.SortFunc(c, compareMupRoute)
+	if len(c) == 0 {
+		c = nil
+	}
+	return saveReverting(m, func(s *ManagedState) *[]ManagedMupRoute { return &s.RuntimeMupRoutes }, c, "MUP routes")
+}
+
+// RuntimeBgpRoutes returns a deep copy of saved operator BGP advertisements,
+// or nil when none are saved.
+func (m *ResourceManager) RuntimeBgpRoutes() *ManagedBgpRoutes {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return cloneBgpRoutes(m.state.RuntimeBgpRoutes)
+}
+
+// SaveRuntimeBgpRoutes records operator BGP advertisements in deterministic
+// order and writes the state file atomically, reverting on write failure.
+func (m *ResourceManager) SaveRuntimeBgpRoutes(routes *ManagedBgpRoutes) error {
+	c := normalizeBgpRoutes(routes)
+	return saveReverting(m, func(s *ManagedState) **ManagedBgpRoutes { return &s.RuntimeBgpRoutes }, c, "BGP routes")
+}
+
+func cloneSrPolicies(in []ManagedSrPolicy) []ManagedSrPolicy {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ManagedSrPolicy, len(in))
+	for i, p := range in {
+		p.Segments = slices.Clone(p.Segments)
+		out[i] = p
+	}
+	return out
+}
+
+func cloneMupRoutes(in []ManagedMupRoute) []ManagedMupRoute {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ManagedMupRoute, len(in))
+	for i, r := range in {
+		r.RouteTargets = slices.Clone(r.RouteTargets)
+		out[i] = r
+	}
+	return out
+}
+
+func cloneBgpRoutes(in *ManagedBgpRoutes) *ManagedBgpRoutes {
+	if in == nil || in.Empty() {
+		return nil
+	}
+	out := &ManagedBgpRoutes{
+		Unicast: slices.Clone(in.Unicast),
+		EvpnEs:  slices.Clone(in.EvpnEs),
+		Mup:     cloneMupRoutes(in.Mup),
+	}
+	if len(in.VPN) > 0 {
+		out.VPN = make([]ManagedBgpVpnRoute, len(in.VPN))
+		for i, r := range in.VPN {
+			r.RouteTargets = slices.Clone(r.RouteTargets)
+			out.VPN[i] = r
+		}
+	}
+	if len(in.SrPolicy) > 0 {
+		out.SrPolicy = make([]ManagedBgpSrPolicy, len(in.SrPolicy))
+		for i, r := range in.SrPolicy {
+			r.Segments = slices.Clone(r.Segments)
+			out.SrPolicy[i] = r
+		}
+	}
+	if len(in.EvpnMac) > 0 {
+		out.EvpnMac = make([]ManagedBgpEvpnMac, len(in.EvpnMac))
+		for i, r := range in.EvpnMac {
+			r.RouteTargets = slices.Clone(r.RouteTargets)
+			out.EvpnMac[i] = r
+		}
+	}
+	if len(in.EvpnImet) > 0 {
+		out.EvpnImet = make([]ManagedBgpEvpnImet, len(in.EvpnImet))
+		for i, r := range in.EvpnImet {
+			r.RouteTargets = slices.Clone(r.RouteTargets)
+			out.EvpnImet[i] = r
+		}
+	}
+	if len(in.EvpnAd) > 0 {
+		out.EvpnAd = make([]ManagedBgpEvpnAd, len(in.EvpnAd))
+		for i, r := range in.EvpnAd {
+			r.RouteTargets = slices.Clone(r.RouteTargets)
+			out.EvpnAd[i] = r
+		}
+	}
+	return out
+}
+
+func normalizeBgpRoutes(in *ManagedBgpRoutes) *ManagedBgpRoutes {
+	c := cloneBgpRoutes(in)
+	if c == nil {
+		return nil
+	}
+	slices.SortFunc(c.VPN, func(a, b ManagedBgpVpnRoute) int {
+		return cmp.Or(cmp.Compare(a.Family, b.Family), cmp.Compare(a.RD, b.RD), cmp.Compare(a.Prefix, b.Prefix))
+	})
+	slices.SortFunc(c.Unicast, func(a, b ManagedBgpUnicastRoute) int {
+		return cmp.Compare(a.Prefix, b.Prefix)
+	})
+	slices.SortFunc(c.SrPolicy, func(a, b ManagedBgpSrPolicy) int {
+		return cmp.Or(cmp.Compare(a.Color, b.Color), cmp.Compare(a.Endpoint, b.Endpoint), cmp.Compare(a.Distinguisher, b.Distinguisher))
+	})
+	slices.SortFunc(c.EvpnMac, func(a, b ManagedBgpEvpnMac) int {
+		return cmp.Or(cmp.Compare(a.RD, b.RD), cmp.Compare(a.EthernetTag, b.EthernetTag), cmp.Compare(a.MAC, b.MAC))
+	})
+	slices.SortFunc(c.EvpnImet, func(a, b ManagedBgpEvpnImet) int {
+		return cmp.Or(cmp.Compare(a.RD, b.RD), cmp.Compare(a.EthernetTag, b.EthernetTag))
+	})
+	slices.SortFunc(c.EvpnEs, func(a, b ManagedBgpEvpnEs) int {
+		return cmp.Or(cmp.Compare(a.RD, b.RD), cmp.Compare(a.ESI, b.ESI))
+	})
+	slices.SortFunc(c.EvpnAd, func(a, b ManagedBgpEvpnAd) int {
+		return cmp.Or(cmp.Compare(a.RD, b.RD), cmp.Compare(a.ESI, b.ESI), cmp.Compare(a.EthernetTag, b.EthernetTag))
+	})
+	slices.SortFunc(c.Mup, compareMupRoute)
+	return c
+}
+
+func compareSrPolicy(a, b ManagedSrPolicy) int {
+	return cmp.Or(cmp.Compare(a.Color, b.Color), cmp.Compare(a.Endpoint, b.Endpoint))
+}
+
+func compareMupRoute(a, b ManagedMupRoute) int {
+	return cmp.Or(
+		cmp.Compare(a.RouteType, b.RouteType),
+		cmp.Compare(a.RD, b.RD),
+		cmp.Compare(a.Prefix, b.Prefix),
+		cmp.Compare(a.Address, b.Address),
+		cmp.Compare(a.Endpoint, b.Endpoint),
+		cmp.Compare(a.TEID, b.TEID),
+		cmp.Compare(a.TEIDLen, b.TEIDLen),
+	)
+}

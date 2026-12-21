@@ -23,18 +23,18 @@
 | Headend v4 / v6 (`hv4` / `hv6 create`) | `pin_maps` | BGP を有効にした起動では、BGP の applier が書いた entry を全 VRF から消す ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。`graceful_restart` では VPN の entry を残し、経路を受け直さなかった分だけを後で消す ([graceful restart](#graceful-restart)) |
 | BD peer / VLAN table / 静的 FDB (`peer`、`vt`、`fdb create`) | `pin_maps` | FDB は学習でも埋まる。BGP を有効にした起動では、BGP の applier が書いた EVPN の FDB と peer を消す。peer の index の範囲に合わない entry が残っていれば起動を拒否する ([BD peer の index](#bd-peer-の-index)) |
 | BGP で受信した経路 (headend、EVPN の FDB と peer、ES の member と DF 選出、SR Policy) | BGP | session が上がって経路を受け直すと書き直す。`graceful_restart` では VPNv4 / VPNv6 / IPv6 unicast の転送を受け直すまで続ける |
-| operator の BGP 広告 (`bgp advertise-*`)、MUP route (`mup create`)、local SR Policy (`sr-policy`) | 戻らない | `pin_maps` の有無にかかわらず、再起動の後に API から入れ直す |
+| operator の BGP 広告 (`bgp advertise-*`)、MUP route (`mup create`)、local SR Policy (`sr-policy`) | `state.json` | `--bgp-enabled` で起動したとき、BGP neighbor への接続開始前に自動で再登録・再広告する (`pin_maps` の有無を問わない) ([operator の BGP 広告・MUP・local SR Policy](#operator-の-bgp-広告muplocal-sr-policy)) |
 | 登録済み XDP plugin (`PROG_ARRAY`) | 登録の記録 (state file と同じ directory の `xdp-plugins/`) | 起動の初めに、記録した ELF を同じ slot に load し直す ([Plugin 登録](#plugin-登録)) |
 | XDP プログラムの attach | 戻らない (fd とともに消える)。`graceful_restart` では pin した link が残る | 起動時に `internal.devices` と `state.json` の device に attach し直す。`graceful_restart` では残った link を引き継ぐ ([XDP program の attach](#xdp-program-の-attach)) |
 | Global stats / per-slot stats | 戻らない (pin しない) | 自然増加で埋まる |
 
-API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、locator、auto-advertise) と、EVPN auto-advertise で組んだ L2 segment (bridge facet、member、AC、回線、binding、locator) は、`pin_maps: false` でも再起動の後に何も入れ直さずに戻ります。`sid create` と `bgp advertise-evpn-*` で手で組んだ L2 segment は、SID が `pin_maps` でだけ残り、BGP 広告はどちらでも残らないので、入れ直しが要ります。
+API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、locator、auto-advertise) と、EVPN auto-advertise で組んだ L2 segment (bridge facet、member、AC、回線、binding、locator) は、`pin_maps: false` でも再起動の後に何も入れ直さずに戻ります。`bgp advertise-*`、`mup create`、`sr-policy create` で登録した経路やポリシーも `state.json` に保存され、`--bgp-enabled` の再起動で自動復旧します (`sid create` の手動 SID のみ `pin_maps: true` が必要)。
 
 デフォルトは **外部コントローラが source of truth** として振る舞う設計 (`pin_maps: false`)。SRv6 制御状態は API クライアント側で保持します。`pin_maps: true` に切り替えれば kernel 側に BPF マップを残せるので、daemon 単体でステートフル運用できます。
 
 ## 永続化層: `state.json`
 
-`state.json` に永続化するのは **Network Resource (Bridge / VRF)、実行時に attach した device、VRF オブジェクトの vrf_id と実行時に足した AC、API で作った VRF の BGP binding、L2 headend の回線、locator、Ethernet Segment、VRF の ingress policy、auto-advertise の service SID (L3 VRF と EVPN bridge domain)** です。保存先は `settings.state_path` (デフォルト `/var/lib/vinbero/state.json`)。
+`state.json` に永続化するのは **Network Resource (Bridge / VRF)、実行時に attach した device、VRF オブジェクトの vrf_id と実行時に足した AC、API で作った VRF の BGP binding、L2 headend の回線、locator、Ethernet Segment、VRF の ingress policy、auto-advertise の service SID (L3 VRF と EVPN bridge domain)、および operator の local SR Policy / MUP route / BGP 広告** です。保存先は `settings.state_path` (デフォルト `/var/lib/vinbero/state.json`)。
 
 control-plane plugin の module と登録内容は別の [cplane store](cplane-plugin.md)
 に保存されます。store 有効時は `local-sids/state.json` に local SID の名前と address、
@@ -285,6 +285,21 @@ auto-advertise の exporter が作った L3 の End.DT4 / End.DT6 と EVPN の E
 - `service_sids` 自体を知らない古い版の vinberod はこの field を読まずに起動し、次に state.json を書くときに消します。`service_sids` は読むが `bd_id` を知らない版へ downgrade する場合、EVPN の記録 (`bd_id` 付き) が含まれると起動時に未知の field として拒否されるため、downgrade 前に `service_sids` から EVPN の記録を取り除くか state.json を控えてください
 
 `graceful_restart: true` で pin 済みの entry と link が残っている間、daemon が止まっている間は前回の program が前回の entry で転送を続けます。その間に別の VRF が同じ ifindex で作られると、起動して SID を消すまでは、その SID あての packet はその VRF に decap されます。
+
+### operator の BGP 広告・MUP・local SR Policy
+
+API から登録した以下の BGP 制御状態は、`pin_maps` の有無にかかわらず `state.json` に保存します。
+
+- `runtime_sr_policies`: `SrPolicyCreate` / `SrPolicyUpdate` で登録した local SR Policy (`advertise: true` の有無を含む)。`SrPolicyDelete` で消えます
+- `runtime_mup_routes`: `MupCreate` / `MupUpdate` で登録した local MUP 経路 (ISD / DSD / T1ST / T2ST)。`MupDelete` で消えます
+- `runtime_bgp_routes`: `BgpRouteService` (`bgp advertise-vpn` / `advertise-unicast` / `advertise-sr-policy` / `advertise-evpn-*` / `advertise-mup`) で手動広告した経路。対応する `bgp withdraw*` で消えます
+
+挙動は次のとおりです。
+
+- 起動時の復元は `--bgp-enabled` で起動したときだけ行い、GoBGP speaker の起動・locator / VRF binding / cplane plugin の復元が終わった後、BGP neighbor への接続 (`addBGPPeersThenListen`) の前に実行します。これにより、ピア接続直後の初回 Update / End-of-RIB より前にすべての経路が RIB へ載り、再起動後も `sr-policy list` や `mup list`、および `withdraw` / `delete` RPC がそのまま使えます
+- `--bgp-enabled` なしで起動したときはこれらの field に触れず、`state.json` 上の記録をそのまま保持します
+- 作成・更新 RPC で `state.json` への保存に失敗した場合は、メモリ・applier・GoBGP の変更をロールバックして item ごとのエラーを返します。削除・withdraw RPC では `state.json` からの削除に失敗すると BGP 経路を withdraw せずにエラーを返します
+- これらの field にこの版が知らないキーが含まれる場合、他の runtime record と同じく起動を拒否します
 
 ### 1 つの host で複数の vinberod
 

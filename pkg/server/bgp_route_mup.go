@@ -143,20 +143,34 @@ func (s *BgpRouteServer) BgpAdvertiseMup(
 		Errors:     make([]*v1.OperationError, 0),
 	}
 	for _, r := range req.Msg.Routes {
-		mr, err := parseMUPRoute(r)
-		if err != nil {
-			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
-			continue
-		}
-		mr.RTs = fillMUPExportRTs(mr, s.vrfBindings)
-		mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
-		if err := pushMUPRoute(ctx, s.mup, mr); err != nil {
+		if err := s.advertiseOneMup(ctx, r); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
 			continue
 		}
 		resp.Advertised = append(resp.Advertised, r)
 	}
 	return connect.NewResponse(resp), nil
+}
+
+func (s *BgpRouteServer) advertiseOneMup(ctx context.Context, r *v1.BgpMupRoute) error {
+	mr, err := parseMUPRoute(r)
+	if err != nil {
+		return err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	mr.RTs = fillMUPExportRTs(mr, s.vrfBindings)
+	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
+	if err := pushMUPRoute(ctx, s.mup, mr); err != nil {
+		return err
+	}
+	key := mupKeyFor(mr)
+	rec := managedMupFromRoute(mr)
+	if prev, hadPrev, err := persistBgpUpsert(s.persist, s.persist.mup, key, rec); err != nil {
+		s.rollbackBgpMup(ctx, mr, prev, hadPrev)
+		return err
+	}
+	return nil
 }
 
 func (s *BgpRouteServer) BgpWithdrawMup(
@@ -171,16 +185,32 @@ func (s *BgpRouteServer) BgpWithdrawMup(
 		Errors:    make([]*v1.OperationError, 0),
 	}
 	for _, r := range req.Msg.Routes {
-		mr, err := parseMUPRoute(r)
-		if err != nil {
-			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
-			continue
-		}
-		if err := withdrawMUPRoute(ctx, s.mup, mr); err != nil {
+		if err := s.withdrawOneMup(ctx, r); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
 			continue
 		}
 		resp.Withdrawn = append(resp.Withdrawn, r)
 	}
 	return connect.NewResponse(resp), nil
+}
+
+func (s *BgpRouteServer) withdrawOneMup(ctx context.Context, r *v1.BgpMupRoute) error {
+	mr, err := parseMUPRoute(r)
+	if err != nil {
+		return err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	key := mupKeyFor(mr)
+	prev, hadPrev, err := persistBgpDelete(s.persist, s.persist.mup, key)
+	if err != nil {
+		return err
+	}
+	if err := withdrawMUPRoute(ctx, s.mup, mr); err != nil {
+		if hadPrev {
+			persistBgpReinsert(s.persist, s.persist.mup, key, prev)
+		}
+		return err
+	}
+	return nil
 }

@@ -1,0 +1,339 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"connectrpc.com/connect"
+	"go.uber.org/zap"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/netresource"
+)
+
+type failingSrPolicyStore struct {
+	err error
+}
+
+func (f failingSrPolicyStore) SaveRuntimeSrPolicies([]netresource.ManagedSrPolicy) error {
+	return f.err
+}
+
+type failingMupStore struct {
+	err error
+}
+
+func (f failingMupStore) SaveRuntimeMupRoutes([]netresource.ManagedMupRoute) error {
+	return f.err
+}
+
+type failingBgpRouteStore struct {
+	err error
+}
+
+func (f failingBgpRouteStore) SaveRuntimeBgpRoutes(*netresource.ManagedBgpRoutes) error {
+	return f.err
+}
+
+func TestSrPolicyServer_PersistRestoreAndRollback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := &fakeSRPolicyCtrl{}
+	adv := &fakeSRPolicyAdv{}
+	s := NewSrPolicyServer(ctrl, adv, "2001:db8:ff::1", 0)
+	s.SetStore(res)
+
+	resp, err := s.SrPolicyCreate(context.Background(), connect.NewRequest(&v1.SrPolicyCreateRequest{
+		Policies: []*v1.SrPolicyDef{{
+			Color: 100, Endpoint: "fd00:2::1", Preference: 200,
+			Segments: []string{"fd00:10::1"}, Advertise: true,
+		}},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("SrPolicyCreate: err=%v opErrs=%v", err, resp.Msg.Errors)
+	}
+	if len(res.RuntimeSrPolicies()) != 1 || !res.RuntimeSrPolicies()[0].Advertise {
+		t.Fatalf("persisted policies = %+v, want 1 advertised", res.RuntimeSrPolicies())
+	}
+
+	res2, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl2 := &fakeSRPolicyCtrl{}
+	adv2 := &fakeSRPolicyAdv{}
+	s2 := NewSrPolicyServer(ctrl2, adv2, "2001:db8:ff::1", 0)
+	s2.SetStore(res2)
+	if err := s2.Restore(context.Background(), res2.RuntimeSrPolicies()); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if len(ctrl2.applied) != 1 || ctrl2.applied[0].withdraw || len(adv2.pushed) != 1 {
+		t.Fatalf("policy not restored: applied=%+v pushed=%d", ctrl2.applied, len(adv2.pushed))
+	}
+
+	ctrl3 := &fakeSRPolicyCtrl{}
+	adv3 := &fakeSRPolicyAdv{}
+	s3 := NewSrPolicyServer(ctrl3, adv3, "2001:db8:ff::1", 0)
+	s3.SetStore(failingSrPolicyStore{err: errors.New("disk full")})
+	resp3, err := s3.SrPolicyCreate(context.Background(), connect.NewRequest(&v1.SrPolicyCreateRequest{
+		Policies: []*v1.SrPolicyDef{{Color: 101, Endpoint: "fd00:2::1", Segments: []string{"fd00:10::1"}, Advertise: true}},
+	}))
+	if err != nil || len(resp3.Msg.Errors) != 1 {
+		t.Fatalf("expected per-item error on save failure, got err=%v opErrs=%v", err, resp3.Msg.Errors)
+	}
+	if len(ctrl3.applied) != 2 || !ctrl3.applied[1].withdraw {
+		t.Fatalf("failed save did not roll back local SR Policy: applied=%+v", ctrl3.applied)
+	}
+	if len(adv3.withdrawn) != 1 {
+		t.Fatalf("failed save did not withdraw BGP SR Policy, withdrawn=%d", len(adv3.withdrawn))
+	}
+}
+
+func TestMupServer_PersistRestoreAndRollback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adv := &fakeMUPController{}
+	s := NewMupServer(adv, "2001:db8:ff::1", 0, nil, nil)
+	s.SetStore(res)
+
+	resp, err := s.MupCreate(context.Background(), connect.NewRequest(&v1.MupCreateRequest{
+		Routes: []*v1.BgpMupRoute{{
+			RouteType: "dsd", Rd: "65000:1", Address: "192.0.2.10", Srv6Sid: "fd00:1:1:10::",
+		}},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("MupCreate: err=%v opErrs=%v", err, resp.Msg.Errors)
+	}
+	if len(res.RuntimeMupRoutes()) != 1 {
+		t.Fatalf("persisted MUP routes = %+v, want 1", res.RuntimeMupRoutes())
+	}
+
+	res2, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	adv2 := &fakeMUPController{}
+	s2 := NewMupServer(adv2, "2001:db8:ff::1", 0, nil, nil)
+	s2.SetStore(res2)
+	if err := s2.Restore(context.Background(), res2.RuntimeMupRoutes()); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	listResp, err := s2.MupList(context.Background(), connect.NewRequest(&v1.MupListRequest{}))
+	if err != nil || len(listResp.Msg.Routes) != 1 || len(adv2.pushedDSD) != 1 {
+		t.Fatalf("restored MupList=%d pushed=%d err=%v", len(listResp.Msg.Routes), len(adv2.pushedDSD), err)
+	}
+
+	adv3 := &fakeMUPController{}
+	s3 := NewMupServer(adv3, "2001:db8:ff::1", 0, nil, nil)
+	s3.SetStore(failingMupStore{err: errors.New("disk full")})
+	resp3, err := s3.MupCreate(context.Background(), connect.NewRequest(&v1.MupCreateRequest{
+		Routes: []*v1.BgpMupRoute{{RouteType: "dsd", Rd: "65000:1", Address: "192.0.2.11", Srv6Sid: "fd00:1:1:11::"}},
+	}))
+	if err != nil || len(resp3.Msg.Errors) != 1 {
+		t.Fatalf("expected save failure opErr, got err=%v opErrs=%v", err, resp3.Msg.Errors)
+	}
+	if len(s3.routes) != 0 || len(adv3.wdDSD) != 1 {
+		t.Fatalf("failed save not rolled back: routes=%d withdrawn=%d", len(s3.routes), len(adv3.wdDSD))
+	}
+}
+
+func TestBgpRouteServer_PersistRestoreWithdrawAndRollback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fa := &fakeAdvertiser{}
+	fp := &fakeSRPolicyAdv{}
+	fe := &fakeEvpnAdv{}
+	fm := &fakeMUPController{}
+	s := NewBgpRouteServer(fa, fp, fe, fm, nil, nil)
+	s.SetStore(res)
+
+	if r, err := s.BgpAdvertiseVpn(context.Background(), connect.NewRequest(&v1.BgpAdvertiseVpnRequest{
+		Routes: []*v1.BgpVpnRoute{{Family: "vpnv4", Prefix: "10.0.0.0/24", Rd: "65000:1", RouteTargets: []string{"65000:1"}, Srv6Sid: "fd00:1:1:10::", NextHop: "2001:db8::1"}},
+	})); err != nil || len(r.Msg.Errors) != 0 {
+		t.Fatalf("BgpAdvertiseVpn: %v %v", err, r.Msg.Errors)
+	}
+	if r, err := s.BgpAdvertiseUnicast(context.Background(), connect.NewRequest(&v1.BgpAdvertiseUnicastRequest{
+		Routes: []*v1.BgpUnicastRoute{{Prefix: "2001:db8:1::/48", NextHop: "2001:db8::1"}},
+	})); err != nil || len(r.Msg.Errors) != 0 {
+		t.Fatalf("BgpAdvertiseUnicast: %v %v", err, r.Msg.Errors)
+	}
+	if r, err := s.BgpAdvertiseEvpnMac(context.Background(), connect.NewRequest(&v1.BgpAdvertiseEvpnMacRequest{
+		Macs: []*v1.BgpEvpnMac{{Rd: "65000:10", RouteTargets: []string{"65000:10"}, Mac: "AA:BB:CC:DD:EE:FF", Sid: "fd00:1:1:20::", NextHop: "2001:db8::1"}},
+	})); err != nil || len(r.Msg.Errors) != 0 {
+		t.Fatalf("BgpAdvertiseEvpnMac: %v %v", err, r.Msg.Errors)
+	}
+
+	res2, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fa2 := &fakeAdvertiser{}
+	fe2 := &fakeEvpnAdv{}
+	s2 := NewBgpRouteServer(fa2, &fakeSRPolicyAdv{}, fe2, &fakeMUPController{}, nil, nil)
+	s2.SetStore(res2)
+	if err := s2.Restore(context.Background(), res2.RuntimeBgpRoutes()); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if len(fa2.vpn) != 1 || len(fa2.unicast) != 1 || len(fe2.pushed) != 1 {
+		t.Fatalf("restored counts vpn=%d unicast=%d evpnMac=%d, want 1/1/1", len(fa2.vpn), len(fa2.unicast), len(fe2.pushed))
+	}
+
+	if r, err := s2.BgpWithdraw(context.Background(), connect.NewRequest(&v1.BgpWithdrawRequest{
+		Keys: []*v1.BgpRouteKey{
+			{Family: "vpnv4", Prefix: "10.0.0.0/24", Rd: "65000:1"},
+			{Family: "ipv6_unicast", Prefix: "2001:db8:1::/48"},
+		},
+	})); err != nil || len(r.Msg.Errors) != 0 {
+		t.Fatalf("BgpWithdraw: %v %v", err, r.Msg.Errors)
+	}
+	if r, err := s2.BgpWithdrawEvpnMac(context.Background(), connect.NewRequest(&v1.BgpWithdrawEvpnMacRequest{
+		Keys: []*v1.BgpEvpnMacKey{{Rd: "65000:10", Mac: "aa:bb:cc:dd:ee:ff"}},
+	})); err != nil || len(r.Msg.Errors) != 0 {
+		t.Fatalf("BgpWithdrawEvpnMac: %v %v", err, r.Msg.Errors)
+	}
+	if got := res2.RuntimeBgpRoutes(); got != nil {
+		t.Fatalf("RuntimeBgpRoutes after withdrawing all = %+v, want nil", got)
+	}
+
+	fa3 := &fakeAdvertiser{}
+	s3 := NewBgpRouteServer(fa3, nil, nil, nil, nil, nil)
+	s3.SetStore(failingBgpRouteStore{err: errors.New("disk full")})
+	resp3, err := s3.BgpAdvertiseVpn(context.Background(), connect.NewRequest(&v1.BgpAdvertiseVpnRequest{
+		Routes: []*v1.BgpVpnRoute{{Family: "vpnv4", Prefix: "10.9.0.0/24", Rd: "65000:9", RouteTargets: []string{"65000:9"}, Srv6Sid: "fd00:1:1:99::", NextHop: "2001:db8::1"}},
+	}))
+	if err != nil || len(resp3.Msg.Errors) != 1 || len(resp3.Msg.Advertised) != 0 {
+		t.Fatalf("expected save failure rollback: err=%v adv=%d errs=%v", err, len(resp3.Msg.Advertised), resp3.Msg.Errors)
+	}
+	if len(fa3.withdrawn) != 1 {
+		t.Fatalf("failed save did not withdraw VPN route: withdrawn=%d", len(fa3.withdrawn))
+	}
+}
+
+func TestMupServer_CanonicalDeleteAndRestoreCap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adv := &fakeMUPController{}
+	s := NewMupServer(adv, "2001:db8:ff::1", 0, nil, nil)
+	s.SetStore(res)
+
+	resp, err := s.MupCreate(context.Background(), connect.NewRequest(&v1.MupCreateRequest{
+		Routes: []*v1.BgpMupRoute{
+			{RouteType: "dsd", Rd: "65000:1", Address: "2001:db8::0001", Srv6Sid: "fd00:1:1:10::"},
+			{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::0002", Teid: 0x12345678, TeidLen: 16, Srv6Sid: "fd00:1:1:11::"},
+		},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("MupCreate: err=%v opErrs=%v", err, resp.Msg.Errors)
+	}
+
+	delResp, err := s.MupDelete(context.Background(), connect.NewRequest(&v1.MupDeleteRequest{
+		Routes: []*v1.BgpMupRoute{
+			{RouteType: "dsd", Rd: "65000:1", Address: "2001:db8::1"},
+			{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::2", Teid: 0x12340000, TeidLen: 16},
+		},
+	}))
+	if err != nil || len(delResp.Msg.Errors) != 0 {
+		t.Fatalf("MupDelete: err=%v opErrs=%v", err, delResp.Msg.Errors)
+	}
+	if len(res.RuntimeMupRoutes()) != 0 {
+		t.Fatalf("canonical MupDelete left persisted routes: %+v", res.RuntimeMupRoutes())
+	}
+
+	capped := NewMupServer(&fakeMUPController{}, "2001:db8:ff::1", 1, nil, nil)
+	rerr := capped.Restore(context.Background(), []netresource.ManagedMupRoute{
+		{RouteType: "dsd", RD: "65000:1", Address: "2001:db8::1", SRv6SID: "fd00:1:1:10::"},
+		{RouteType: "dsd", RD: "65000:1", Address: "2001:db8::2", SRv6SID: "fd00:1:1:11::"},
+	})
+	if rerr == nil || !strings.Contains(rerr.Error(), "mup_max_routes=1") {
+		t.Fatalf("expected maxRoutes error, got %v", rerr)
+	}
+	if len(capped.routes) != 1 {
+		t.Fatalf("capped restore installed %d routes, want 1", len(capped.routes))
+	}
+}
+
+func TestRestorePartialErrorsPreserveStateAndWrapErrors(t *testing.T) {
+	ctrl := &fakeSRPolicyCtrl{}
+	adv := &fakeSRPolicyAdv{}
+	s := NewSrPolicyServer(ctrl, adv, "", 0)
+	err := s.Restore(context.Background(), []netresource.ManagedSrPolicy{{
+		Color: 100, Endpoint: "fd00:2::1", Segments: []string{"fd00:10::1"}, Advertise: true,
+	}})
+	if err == nil {
+		t.Fatalf("expected advertise error with empty nextHop")
+	}
+	if len(ctrl.applied) != 1 || ctrl.applied[0].withdraw {
+		t.Fatalf("local SR Policy should remain installed on advertise failure: %+v", ctrl.applied)
+	}
+	if len(s.saved) != 1 {
+		t.Fatalf("s.saved should keep restored local policy, got %d", len(s.saved))
+	}
+
+	pushErr := errors.New("gobgp push failed")
+	fe := &fakeEvpnAdv{err: pushErr}
+	bs := NewBgpRouteServer(nil, nil, fe, nil, nil, nil)
+	rerr := bs.Restore(context.Background(), &netresource.ManagedBgpRoutes{
+		EvpnMac: []netresource.ManagedBgpEvpnMac{{
+			RD: "65000:10", MAC: "aa:bb:cc:dd:ee:ff", SID: "fd00:1:1:20::", NextHop: "2001:db8::1",
+		}},
+	})
+	if !errors.Is(rerr, pushErr) {
+		t.Fatalf("Restore EVPN MAC push error = %v, want wrapped %v", rerr, pushErr)
+	}
+}
+
+func BenchmarkMupRoutes1000SaveAndRestore(b *testing.B) {
+	const count = 1000
+	routes := make([]netresource.ManagedMupRoute, count)
+	for i := range count {
+		routes[i] = netresource.ManagedMupRoute{
+			RouteType: "t1st",
+			RD:        "65000:1",
+			Prefix:    fmt.Sprintf("10.%d.%d.0/24", i/256, i%256),
+			TEID:      uint32(i + 1),
+			Endpoint:  "192.0.2.1",
+			SRv6SID:   "fd00:1:1:10::",
+			NextHop:   "2001:db8:ff::1",
+		}
+	}
+	b.ResetTimer()
+	for range b.N {
+		path := filepath.Join(b.TempDir(), "state.json")
+		res, err := netresource.NewResourceManager(path, zap.NewNop())
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := res.SaveRuntimeMupRoutes(routes); err != nil {
+			b.Fatal(err)
+		}
+		res2, err := netresource.NewResourceManager(path, zap.NewNop())
+		if err != nil {
+			b.Fatal(err)
+		}
+		s := NewMupServer(&fakeMUPController{}, "2001:db8:ff::1", 0, nil, nil)
+		s.SetStore(res2)
+		if err := s.Restore(context.Background(), res2.RuntimeMupRoutes()); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

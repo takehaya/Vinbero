@@ -1037,7 +1037,12 @@ func startBGPRuntime(
 	}
 	stopAutoAdvertise, err := startPluginsAutoAdvertiseThenPeers(ctx, cplaneMgr, autoAdvertise,
 		cfg.Setting.GracefulRestart.Enabled, autoAdvertiseReplayBound,
-		func() error { return addBGPPeersThenListen(ctx, bc.session, peers) }, lg)
+		func() error {
+			if rerr := srv.RestoreBGPRuntimeState(ctx); rerr != nil {
+				lg.Warn("restoring persisted operator BGP routes / MUP routes / SR policies", zap.Error(rerr))
+			}
+			return addBGPPeersThenListen(ctx, bc.session, peers)
+		}, lg)
 	if stopAutoAdvertise != nil {
 		cleanups = append(cleanups, stopAutoAdvertise)
 	}

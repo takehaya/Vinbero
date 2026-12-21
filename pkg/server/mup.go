@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"sync"
 
@@ -12,15 +13,17 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
 )
 
-// mupLocalKey identifies one locally-originated MUP route. typ is first so an
-// ISD {rd,prefix} can never collide with a T1ST {rd,prefix,teid=0}. Only the
-// fields that identify each route type are set (the rest stay zero), matching
-// the per-type BGP withdraw keys, so the key a create stores equals the key a
-// delete derives.
+// MupRouteStore persists locally-originated MUP routes across restarts.
+type MupRouteStore interface {
+	SaveRuntimeMupRoutes([]netresource.ManagedMupRoute) error
+}
+
+// mupLocalKey identifies one locally-originated MUP route.
 type mupLocalKey struct {
 	typ      bgp.MUPRouteType
 	rd       string
@@ -35,38 +38,26 @@ func mupKeyFor(mr bgp.MUPRoute) mupLocalKey {
 	k := mupLocalKey{typ: mr.Type, rd: mr.RD}
 	switch mr.Type {
 	case bgp.MUPRouteTypeISD:
-		k.prefix = mr.Prefix
+		k.prefix = canonicalPrefix(mr.Prefix)
 	case bgp.MUPRouteTypeDSD:
-		k.address = mr.Address
+		k.address = canonicalAddr(mr.Address)
 	case bgp.MUPRouteTypeT1ST:
-		k.prefix = mr.Prefix
+		k.prefix = canonicalPrefix(mr.Prefix)
 		k.teid = mr.TEID
 	case bgp.MUPRouteTypeT2ST:
-		k.endpoint = mr.Endpoint
-		k.teid = mr.TEID
+		k.endpoint = canonicalAddr(mr.Endpoint)
+		k.teid = maskTEID(mr.TEID, mr.TEIDLen)
 		k.teidLen = mr.TEIDLen
 	}
 	return k
 }
 
 // MupServer is the Connect RPC handler for MupService. It originates a
-// node's local BGP MUP routes (SAFI 85) and tracks them in an in-memory
-// table so MupList can report them. advertiser is non-nil exactly when the
-// in-process BGP speaker is up; nextHop is the default BGP next hop
-// (bgp.global.next_hop) used when a route does not carry its own.
-//
-// mu guards routes + pending only -- it is NOT held across the gobgp
-// Push/Withdraw I/O, so a wedged gobgp management channel cannot block
-// MupList. To keep the cap exact under concurrent creates, a new route
-// reserves a slot (pending++) before Push and finalizes (pending--, store
-// on success) after; the cap counts routes+pending.
-//
-// vrfBindings is the shared VRF<->BGP binding registry. When a Create or
-// Update request carries an empty RTs list and a binding with matching RD
-// declares the route's MUP family with export RTs, those RTs are
-// auto-filled before Push. Nil disables auto-fill.
+// node's local BGP MUP routes (SAFI 85) and tracks them in memory and in the
+// optional state store so MupList and restarts preserve them.
 type MupServer struct {
 	mu          sync.Mutex
+	persistMu   sync.Mutex
 	pending     int // NEW routes whose Push is in flight, reserved against the cap
 	maxRoutes   uint32
 	advertiser  bgp.MUPController
@@ -74,6 +65,7 @@ type MupServer struct {
 	vrfBindings *vrfbgp.Manager
 	locators    *locator.Manager
 	layout      mupSIDLayout
+	store       MupRouteStore
 	routes      map[mupLocalKey]bgp.MUPRoute
 }
 
@@ -88,18 +80,48 @@ func NewMupServer(advertiser bgp.MUPController, nextHop string, maxRoutes uint32
 	}
 }
 
-// fillMUPSIDStructure derives the SRv6 SID Structure (RFC 9252 §3.2.1.1) from
-// the locator that owns mr.SRv6SID. Without this the receiver defaults the
-// locator length to 0, registers BGP NHT under ::/0, and the path stays
-// NEXT_HOP_UNREACHABLE on every DSD. Operator-supplied non-zero structures win,
-// so an explicit override is still possible.
-//
-// An ISD's Function and Argument come from the interwork function that
-// executes its SID (isdSIDStructure), not from the locator: the argument
-// starts at that function's args_offset, which the locator's function length
-// need not match. When that cannot be derived, the ISD keeps the locator
-// layout and a warning names the SID. DSD, T1ST and T2ST always use the
-// locator layout.
+// SetStore wires durable persistence for local MUP routes.
+func (s *MupServer) SetStore(store MupRouteStore) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.store = store
+}
+
+// Restore re-originates saved local MUP routes at daemon startup without
+// re-writing the state file.
+func (s *MupServer) Restore(ctx context.Context, saved []netresource.ManagedMupRoute) error {
+	if s.advertiser == nil || len(saved) == 0 {
+		return nil
+	}
+	var errs []error
+	for _, rec := range saved {
+		r := managedMupToProto(rec)
+		mr, err := s.prepareMUPRoute(r)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("restore mup %s: %w", mupRouteID(r), err))
+			continue
+		}
+		key := mupKeyFor(mr)
+		reserved, err := s.reserveCapSlot(key)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("restore mup %s: %w", mupRouteID(r), err))
+			continue
+		}
+		if err := pushMUPRoute(ctx, s.advertiser, mr); err != nil {
+			s.releaseCapSlot(reserved)
+			errs = append(errs, fmt.Errorf("restore mup %s: %w", mupRouteID(r), err))
+			continue
+		}
+		s.mu.Lock()
+		if reserved {
+			s.pending--
+		}
+		s.routes[key] = mr
+		s.mu.Unlock()
+	}
+	return errors.Join(errs...)
+}
+
 func fillMUPSIDStructure(mr bgp.MUPRoute, locators *locator.Manager, layout mupSIDLayout) bgp.SIDStructure {
 	if !mr.SIDStructure.IsZero() {
 		return mr.SIDStructure
@@ -121,12 +143,6 @@ func fillMUPSIDStructure(mr bgp.MUPRoute, locators *locator.Manager, layout mupS
 	return isd
 }
 
-// sidStructureFromLocators derives the RFC 9252 SID Structure for an SRv6
-// service SID from the registered locator that contains it (zero when no
-// locator matches). ArgumentLen is the behavior's actual argument width
-// (RFC 9252 3.2.1.1); the lengths need not sum to 128, so a uSID locator
-// correctly advertises 32/16/16/0 with the container tail outside the
-// structure.
 func sidStructureFromLocators(sidStr string, locators *locator.Manager) bgp.SIDStructure {
 	if locators == nil || sidStr == "" {
 		return bgp.SIDStructure{}
@@ -152,13 +168,6 @@ func (s *MupServer) disabledErr() error {
 		errors.New("MUP service requires the in-process BGP speaker (--bgp-enabled)"))
 }
 
-// fillMUPExportRTs returns the RTs that should be attached to mr at advertise
-// time. Priority: explicit mr.RTs > binding-derived export RTs > empty. The
-// binding is looked up by RD and the family is derived from the route's
-// mobile-user-plane address. A nil registry, an ambiguous RD (multiple
-// bindings share it), or a binding that does not declare the matching
-// mup_ipv* family all leave mr.RTs unchanged — operators who already pass
-// --route-targets always win.
 func fillMUPExportRTs(mr bgp.MUPRoute, vrfBindings *vrfbgp.Manager) []string {
 	if len(mr.RTs) > 0 || vrfBindings == nil || mr.RD == "" {
 		return mr.RTs
@@ -177,67 +186,112 @@ func fillMUPExportRTs(mr bgp.MUPRoute, vrfBindings *vrfbgp.Manager) []string {
 	return mr.RTs
 }
 
-// upsert handles both Create and Update: each is an idempotent originate of
-// the MUP route keyed by its type + identifying fields. The route is stored
-// only after a successful Push, so MupList never reports a route the encoder
-// rejected.
-//
-// The cap-and-reserve dance (pending counter) admits a NEW route under the
-// cap atomically while Push runs outside the lock; an update of an existing
-// key is always allowed. The counter is conservative -- it can over-count
-// but never under-count -- so the cap is never exceeded.
+func (s *MupServer) prepareMUPRoute(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
+	mr, err := parseMUPRoute(r)
+	if err != nil {
+		return bgp.MUPRoute{}, err
+	}
+	if mr.NextHop == "" {
+		mr.NextHop = s.nextHop
+	}
+	if _, err := bgp.ValidateIPv6NextHop(mr.NextHop); err != nil {
+		return bgp.MUPRoute{}, fmt.Errorf("bgp.global.next_hop %v (or set --next-hop)", err)
+	}
+	mr.RTs = fillMUPExportRTs(mr, s.vrfBindings)
+	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
+	return mr, nil
+}
+
 func (s *MupServer) upsert(ctx context.Context, routes []*v1.BgpMupRoute) []*v1.OperationError {
 	errs := make([]*v1.OperationError, 0)
 	for _, r := range routes {
-		mr, err := parseMUPRoute(r)
-		if err != nil {
+		if err := s.upsertOne(ctx, r); err != nil {
 			errs = append(errs, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
-			continue
 		}
-		if mr.NextHop == "" {
-			mr.NextHop = s.nextHop
-		}
-		if _, err := bgp.ValidateIPv6NextHop(mr.NextHop); err != nil {
-			errs = append(errs, &v1.OperationError{
-				TriggerPrefix: mupRouteID(r),
-				Reason:        fmt.Sprintf("bgp.global.next_hop %v (or set --next-hop)", err),
-			})
-			continue
-		}
-		mr.RTs = fillMUPExportRTs(mr, s.vrfBindings)
-		mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
-
-		key := mupKeyFor(mr)
-		s.mu.Lock()
-		_, exists := s.routes[key]
-		if !exists && s.maxRoutes > 0 && uint32(len(s.routes)+s.pending) >= s.maxRoutes {
-			s.mu.Unlock()
-			errs = append(errs, &v1.OperationError{
-				TriggerPrefix: mupRouteID(r),
-				Reason:        fmt.Sprintf("MUP route limit reached (mup_max_routes=%d)", s.maxRoutes),
-			})
-			continue
-		}
-		if !exists {
-			s.pending++
-		}
-		s.mu.Unlock()
-
-		err = pushMUPRoute(ctx, s.advertiser, mr)
-
-		s.mu.Lock()
-		if !exists {
-			s.pending--
-		}
-		if err != nil {
-			s.mu.Unlock()
-			errs = append(errs, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
-			continue
-		}
-		s.routes[key] = mr
-		s.mu.Unlock()
 	}
 	return errs
+}
+
+func (s *MupServer) upsertOne(ctx context.Context, r *v1.BgpMupRoute) error {
+	mr, err := s.prepareMUPRoute(r)
+	if err != nil {
+		return err
+	}
+	key := mupKeyFor(mr)
+	reserved, err := s.reserveCapSlot(key)
+	if err != nil {
+		return err
+	}
+	if err := pushMUPRoute(ctx, s.advertiser, mr); err != nil {
+		s.releaseCapSlot(reserved)
+		return err
+	}
+	return s.commitUpsert(ctx, key, mr, reserved)
+}
+
+func (s *MupServer) reserveCapSlot(key mupLocalKey) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.routes[key]; exists {
+		return false, nil
+	}
+	if s.maxRoutes > 0 && uint32(len(s.routes)+s.pending) >= s.maxRoutes {
+		return false, fmt.Errorf("MUP route limit reached (mup_max_routes=%d)", s.maxRoutes)
+	}
+	s.pending++
+	return true, nil
+}
+
+func (s *MupServer) releaseCapSlot(reserved bool) {
+	if !reserved {
+		return
+	}
+	s.mu.Lock()
+	s.pending--
+	s.mu.Unlock()
+}
+
+func (s *MupServer) commitUpsert(ctx context.Context, key mupLocalKey, mr bgp.MUPRoute, reserved bool) error {
+	s.persistMu.Lock()
+	s.mu.Lock()
+	if reserved {
+		s.pending--
+	}
+	prev, hadPrev := s.routes[key]
+	s.routes[key] = mr
+	snap := s.snapshotManagedLocked()
+	s.mu.Unlock()
+
+	var saveErr error
+	if s.store != nil {
+		saveErr = s.store.SaveRuntimeMupRoutes(snap)
+	}
+	if saveErr != nil {
+		s.mu.Lock()
+		if hadPrev {
+			s.routes[key] = prev
+		} else {
+			delete(s.routes, key)
+		}
+		s.mu.Unlock()
+		s.persistMu.Unlock()
+		if hadPrev {
+			_ = pushMUPRoute(ctx, s.advertiser, prev)
+		} else {
+			_ = withdrawMUPRoute(ctx, s.advertiser, mr)
+		}
+		return saveErr
+	}
+	s.persistMu.Unlock()
+	return nil
+}
+
+func (s *MupServer) snapshotManagedLocked() []netresource.ManagedMupRoute {
+	out := make([]netresource.ManagedMupRoute, 0, len(s.routes))
+	for _, mr := range s.routes {
+		out = append(out, managedMupFromRoute(mr))
+	}
+	return out
 }
 
 func (s *MupServer) MupCreate(
@@ -269,22 +323,65 @@ func (s *MupServer) MupDelete(
 	}
 	errs := make([]*v1.OperationError, 0)
 	for _, r := range req.Msg.GetRoutes() {
-		mr, err := parseMUPRoute(r)
-		if err != nil {
+		if err := s.deleteOne(ctx, r); err != nil {
 			errs = append(errs, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
-			continue
 		}
-		// Withdraw outside the lock (it never spans gobgp I/O), then drop
-		// the table entry. WithdrawMUP* no-ops for an unadvertised route.
-		if err := withdrawMUPRoute(ctx, s.advertiser, mr); err != nil {
-			errs = append(errs, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
-			continue
-		}
-		s.mu.Lock()
-		delete(s.routes, mupKeyFor(mr))
-		s.mu.Unlock()
 	}
 	return connect.NewResponse(&v1.MupDeleteResponse{Errors: errs}), nil
+}
+
+func (s *MupServer) deleteOne(ctx context.Context, r *v1.BgpMupRoute) error {
+	mr, err := parseMUPRoute(r)
+	if err != nil {
+		return err
+	}
+	key := mupKeyFor(mr)
+	prev, existed, err := s.removePersisted(key)
+	if err != nil {
+		return err
+	}
+	if err := withdrawMUPRoute(ctx, s.advertiser, mr); err != nil {
+		if existed {
+			s.reinsertPersisted(key, prev)
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *MupServer) removePersisted(key mupLocalKey) (bgp.MUPRoute, bool, error) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	prev, existed := s.routes[key]
+	if !existed {
+		s.mu.Unlock()
+		return bgp.MUPRoute{}, false, nil
+	}
+	delete(s.routes, key)
+	snap := s.snapshotManagedLocked()
+	s.mu.Unlock()
+	if s.store != nil {
+		if err := s.store.SaveRuntimeMupRoutes(snap); err != nil {
+			s.mu.Lock()
+			s.routes[key] = prev
+			s.mu.Unlock()
+			return bgp.MUPRoute{}, false, err
+		}
+	}
+	return prev, true, nil
+}
+
+func (s *MupServer) reinsertPersisted(key mupLocalKey, prev bgp.MUPRoute) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	s.routes[key] = prev
+	snap := s.snapshotManagedLocked()
+	s.mu.Unlock()
+	if s.store != nil {
+		_ = s.store.SaveRuntimeMupRoutes(snap)
+	}
 }
 
 func (s *MupServer) MupList(
@@ -300,7 +397,6 @@ func (s *MupServer) MupList(
 		out = append(out, mupRouteToProto(mr))
 	}
 	s.mu.Unlock()
-	// Stable order for a deterministic CLI table / test assertions.
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].GetRouteType() != out[j].GetRouteType() {
 			return out[i].GetRouteType() < out[j].GetRouteType()
@@ -310,9 +406,46 @@ func (s *MupServer) MupList(
 	return connect.NewResponse(&v1.MupListResponse{Routes: out}), nil
 }
 
-// mupRouteToProto is the reverse of protoToMUPRoute, for MupList. route_type
-// comes from MUPRouteType.String() (isd/dsd/t1st/t2st); the uint8 fields widen
-// back to uint32.
+func managedMupFromRoute(mr bgp.MUPRoute) netresource.ManagedMupRoute {
+	return netresource.ManagedMupRoute{
+		RouteType:    mr.Type.String(),
+		RD:           mr.RD,
+		RouteTargets: slices.Clone(mr.RTs),
+		Prefix:       mr.Prefix,
+		Address:      mr.Address,
+		TEID:         mr.TEID,
+		TEIDLen:      uint32(mr.TEIDLen),
+		QFI:          uint32(mr.QFI),
+		RQI:          uint32(mr.RQI),
+		Endpoint:     mr.Endpoint,
+		Source:       mr.Source,
+		SegmentID2:   uint32(mr.SegmentID2),
+		SegmentID4:   mr.SegmentID4,
+		SRv6SID:      mr.SRv6SID,
+		NextHop:      mr.NextHop,
+	}
+}
+
+func managedMupToProto(rec netresource.ManagedMupRoute) *v1.BgpMupRoute {
+	return &v1.BgpMupRoute{
+		RouteType:    rec.RouteType,
+		Rd:           rec.RD,
+		RouteTargets: slices.Clone(rec.RouteTargets),
+		Prefix:       rec.Prefix,
+		Address:      rec.Address,
+		Teid:         rec.TEID,
+		TeidLen:      rec.TEIDLen,
+		Qfi:          rec.QFI,
+		Rqi:          rec.RQI,
+		Endpoint:     rec.Endpoint,
+		Source:       rec.Source,
+		SegmentId2:   rec.SegmentID2,
+		SegmentId4:   rec.SegmentID4,
+		Srv6Sid:      rec.SRv6SID,
+		NextHop:      rec.NextHop,
+	}
+}
+
 func mupRouteToProto(mr bgp.MUPRoute) *v1.BgpMupRoute {
 	return &v1.BgpMupRoute{
 		RouteType:    mr.Type.String(),
