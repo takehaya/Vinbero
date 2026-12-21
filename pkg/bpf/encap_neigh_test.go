@@ -1148,8 +1148,11 @@ func TestEncapNeighKeeperResolution(t *testing.T) {
 }
 
 // Every function in this package that writes an encapsulation map hands the
-// written destinations to the keeper (encapWrote), or is listed here with
-// the reason it does not. A new writer that forgets fails this test.
+// written destinations to the keeper before its first write
+// (encapWriting), or is listed here with the reason it does not. A new
+// writer that forgets fails this test. Before, not after: the data plane
+// may use a written entry at once, and a release decides against the
+// destinations notified so far (releaseLocked).
 func TestEncapMapWritersNotify(t *testing.T) {
 	encapMaps := map[string]bool{
 		"HeadendV4Map": true, "HeadendV6Map": true, "MupUplinkV4Map": true, "MupUplinkV6Map": true,
@@ -1182,7 +1185,7 @@ func TestEncapMapWritersNotify(t *testing.T) {
 			if !ok || fn.Body == nil {
 				continue
 			}
-			writes, notifies := "", false
+			writes, firstWrite, notifyAt := "", token.NoPos, token.NoPos
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
@@ -1190,13 +1193,16 @@ func TestEncapMapWritersNotify(t *testing.T) {
 				}
 				switch fun := call.Fun.(type) {
 				case *ast.SelectorExpr:
-					if fun.Sel.Name == "encapWrote" {
-						notifies = true
+					if fun.Sel.Name == "encapWriting" && notifyAt == token.NoPos {
+						notifyAt = call.Pos()
 					}
 					if inner, ok := fun.X.(*ast.SelectorExpr); ok && encapMaps[inner.Sel.Name] {
 						switch fun.Sel.Name {
 						case "Put", "Update", "BatchUpdate":
 							writes = inner.Sel.Name
+							if firstWrite == token.NoPos {
+								firstWrite = call.Pos()
+							}
 						}
 					}
 				case *ast.Ident:
@@ -1204,6 +1210,9 @@ func TestEncapMapWritersNotify(t *testing.T) {
 						if len(call.Args) > 0 {
 							if sel, ok := call.Args[0].(*ast.SelectorExpr); ok && encapMaps[sel.Sel.Name] {
 								writes = sel.Sel.Name
+								if firstWrite == token.NoPos {
+									firstWrite = call.Pos()
+								}
 							}
 						}
 					}
@@ -1217,8 +1226,8 @@ func TestEncapMapWritersNotify(t *testing.T) {
 			if _, ok := exempt[fn.Name.Name]; ok {
 				continue
 			}
-			if !notifies {
-				t.Errorf("%s: %s writes %s but does not call encapWrote", fset.Position(fn.Pos()), fn.Name.Name, writes)
+			if notifyAt == token.NoPos || notifyAt > firstWrite {
+				t.Errorf("%s: %s writes %s but does not call encapWriting before it", fset.Position(fn.Pos()), fn.Name.Name, writes)
 			}
 		}
 	}

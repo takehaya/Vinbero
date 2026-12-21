@@ -28,7 +28,7 @@ import (
 // SR policy, L2 headend, BD peer, End.B6 SID, service-return circuit); nil
 // removes it. fn must not block. The EncapNeighKeeper uses it to resolve a
 // new destination at once. TestEncapMapWritersNotify fails when a writer of
-// one of those maps does not call encapWrote.
+// one of those maps does not call encapWriting before it writes.
 func (m *MapOperations) SetEncapChangeHook(fn func(dsts []netip.Addr)) {
 	if fn == nil {
 		m.encapHook.Store(nil)
@@ -37,12 +37,23 @@ func (m *MapOperations) SetEncapChangeHook(fn func(dsts []netip.Addr)) {
 	m.encapHook.Store(&fn)
 }
 
-// encapWrote hands the destinations of a write to the hook. A failed write
-// may notify too: a destination the maps do not hold is dropped by the
-// keeper's next resweep.
-func (m *MapOperations) encapWrote(dsts ...netip.Addr) {
+// encapWriting hands the destinations of a write to the hook before the
+// write, and returns the same notification for after it; a writer calls
+// `defer m.encapWriting(dsts...)()` before it touches a map. The data plane
+// may use an entry as soon as it lands, and a release of a next hop decides
+// against the destinations notified so far (releaseLocked): notified only
+// after, a write could land, select a next hop and still have it given back.
+// The notification after resolves the destination again once the write is
+// in. A failed write notifies too: a destination the maps do not hold is
+// dropped by the keeper's later resweeps.
+func (m *MapOperations) encapWriting(dsts ...netip.Addr) func() {
+	m.encapWrote(dsts)
+	return func() { m.encapWrote(dsts) }
+}
+
+func (m *MapOperations) encapWrote(dsts []netip.Addr) {
 	// A nil receiver is a caller whose write was refused before any map
-	// was touched; the deferred notification has nothing to say.
+	// was touched; the notification has nothing to say.
 	if m == nil || len(dsts) == 0 {
 		return
 	}
@@ -1814,9 +1825,10 @@ type neighGroup struct{ ifindex, family int }
 // releaseLocked gives back one owned next hop no destination of the set
 // uses; droppedUsers are the destinations this sweep drops that used it.
 // The check for a write of one of them and the delete of the entry both run
-// under pmu, the lock Notify takes, so a write lands either before the check
-// (the destination goes back into the set and the entry stays) or after the
-// delete (the next pass resolves the destination again, as a new one). A
+// under pmu, the lock Notify takes, and a writer notifies before it writes
+// (encapWriting), so a write either is notified before the check (the
+// destination goes back into the set and the entry stays) or lands after
+// the delete (the next pass resolves the destination again, as a new one). A
 // release is rare and the delete is one netlink call, so that is as long as
 // a writer can wait. bumNeighMu does the same for a claim of the BUM flood
 // slots. The entry is read right before the delete, as someone else may have

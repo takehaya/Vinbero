@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -43,7 +44,8 @@ func ecmpPathSlots(t *testing.T, m *ebpf.Map, groupID uint32) []uint32 {
 
 // PutEcmpGroup validates the whole request (group id, path count, then per
 // path: nil, segment count, weight) before it checks the owner, and
-// notifies the outer destinations of the paths even when it refuses.
+// notifies the outer destinations of the paths, before and after the
+// write, even when it refuses.
 func TestPutEcmpGroupValidation(t *testing.T) {
 	h := newXDPTestHelper(t)
 	var notified [][]netip.Addr
@@ -91,8 +93,8 @@ func TestPutEcmpGroupValidation(t *testing.T) {
 		case c.is == nil && (err == nil || err.Error() != c.want):
 			t.Errorf("%s: err = %v, want %q", c.name, err, c.want)
 		}
-		if want := ecmpPathDsts(c.paths); len(want) > 0 && (len(notified) != 1 || len(notified[0]) != len(want)) {
-			t.Errorf("%s: notified %v, want one notification of %v", c.name, notified, want)
+		if want := ecmpPathDsts(c.paths); len(want) > 0 && (len(notified) != 2 || !slices.Equal(notified[0], want) || !slices.Equal(notified[1], want)) {
+			t.Errorf("%s: notified %v, want %v before and after the write", c.name, notified, want)
 		}
 	}
 	if info, _, err := h.mapOps.GetEcmpGroup(6); err != nil || info != nil {

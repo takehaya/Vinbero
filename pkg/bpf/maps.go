@@ -1121,7 +1121,7 @@ func SidAuxB6PolicyData(entry *SidAuxEntry) *HeadendEntry {
 // caller can restore it if a later step of its transaction fails. A bind
 // attempt by a different SID is a conflict.
 func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entry *ServiceIngressEntry) (*ServiceIngressEntry, error) {
-	defer m.encapWrote(serviceIngressDst(entry)...)
+	defer m.encapWriting(serviceIngressDst(entry)...)()
 	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
 	err := m.objs.ServiceIngressMap.Update(&key, entry, ebpf.UpdateNoExist)
 	if err == nil {
@@ -1148,7 +1148,7 @@ func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entr
 // RestoreServiceIngress puts back a previously captured binding (rollback
 // path of CreateServiceIngress's same-SID update).
 func (m *MapOperations) RestoreServiceIngress(ifindex uint32, vlanID uint16, entry *ServiceIngressEntry) error {
-	defer m.encapWrote(serviceIngressDst(entry)...)
+	defer m.encapWriting(serviceIngressDst(entry)...)()
 	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
 	if err := m.objs.ServiceIngressMap.Update(&key, entry, ebpf.UpdateAny); err != nil {
 		return fmt.Errorf("failed to restore service ingress entry: %w", err)
@@ -1309,7 +1309,7 @@ func ParseIPv6(addr string) ([IPv6AddrLen]uint8, error) {
 // CreateSidFunctionWithAuxIndex consumes an aux index that is already
 // owned by a plugin.
 func (m *MapOperations) allocAndPutBuiltinAux(key *LpmKeyV6, entry *SidFunctionEntry, aux *SidAuxEntry) error {
-	defer m.encapWrote(sidPolicyDst(entry, aux)...)
+	defer m.encapWriting(sidPolicyDst(entry, aux)...)()
 	idx, err := m.auxAlloc.AllocOwner(AuxOwnerBuiltin)
 	if err != nil {
 		return fmt.Errorf("failed to allocate aux index: %w", err)
@@ -1985,7 +1985,7 @@ func (m *MapOperations) CreateHeadendV4(triggerPrefix string, entry *HeadendEntr
 // CreateHeadendV4In is CreateHeadendV4 for the entry of triggerPrefix in
 // VRF vrfID. The same prefix in two VRFs is two entries with their own owners.
 func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, entry *HeadendEntry, owner OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWriting(headendDst(entry)...)()
 	key, err := BuildHeadendV4Key(vrfID, triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
@@ -2252,7 +2252,7 @@ func (m *MapOperations) CreateHeadendV6(triggerPrefix string, entry *HeadendEntr
 // CreateHeadendV6In is CreateHeadendV6 for the entry of triggerPrefix in
 // VRF vrfID. The same prefix in two VRFs is two entries with their own owners.
 func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, entry *HeadendEntry, owner OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWriting(headendDst(entry)...)()
 	key, err := BuildHeadendV6Key(vrfID, triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
@@ -2334,7 +2334,7 @@ func (m *MapOperations) ListHeadendV6IDs() (map[HeadendID]*HeadendEntry, error) 
 // is value-atomic, so a policy change never exposes a torn segment list,
 // and it is O(1) regardless of how many routes steer onto the policy.
 func (m *MapOperations) UpsertSRPolicy(policyID uint32, transport []netip.Addr) error {
-	defer m.encapWrote(firstAddr(transport)...)
+	defer m.encapWriting(firstAddr(transport)...)()
 	// policy_id 0 is the "no steering" sentinel in the headend entry, so the
 	// XDP program never looks it up; an sr_policy_map[0] entry would be dead.
 	// Reject it to catch a caller that handed out 0 (e.g. an exhausted id).
@@ -2479,7 +2479,7 @@ type EcmpPath struct {
 // letting them mask freshly installed paths would starve those paths until
 // the prober's next write. The prober re-registers after a group change.
 func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner OwnerTag) error {
-	defer m.encapWrote(ecmpPathDsts(paths)...)
+	defer m.encapWriting(ecmpPathDsts(paths)...)()
 	if err := validateEcmpGroup(groupID, paths); err != nil {
 		return err
 	}
@@ -2578,7 +2578,7 @@ func (m *MapOperations) trimReplacedEcmpGroup(groupID uint32, n int) error {
 // without touching its siblings or the group info. pathIndex must already
 // be covered by the group's num_paths; use PutEcmpGroup to grow or shrink.
 func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEntry, requester OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWriting(headendDst(entry)...)()
 	if groupID == EcmpGroupNone {
 		return fmt.Errorf("ecmp group id 0 is the no-group sentinel")
 	}
@@ -2803,7 +2803,7 @@ func (m *MapOperations) DeleteEcmpLive(groupID uint32) error {
 // single-homing and skips the side-table write. The BD's local ESI is derived
 // from its ACs (see deriveBdLocalEsi).
 func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *HeadendEntry, esi [ESILen]byte) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWriting(headendDst(entry)...)()
 	key := buildHeadendL2Key(ifindex, vlanID)
 	touched := []uint16{entry.BdId}
 	defer func() { m.resyncBum(touched...) }() // after the unlock below
@@ -3318,7 +3318,7 @@ func (m *MapOperations) CreateBdPeer(bdID, index uint16, entry *HeadendEntry, es
 }
 
 func (m *MapOperations) createBdPeerLocked(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWriting(headendDst(entry)...)()
 	// Snapshot whatever the slot holds before touching it: a create is
 	// also the refresh path for an already-installed peer, and a partial
 	// failure must put the PREVIOUS state back, not roll forward to an

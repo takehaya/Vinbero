@@ -3,6 +3,7 @@ package bpf
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -166,8 +167,8 @@ func TestCreateBdPeerLockedSteps(t *testing.T) {
 			if errors.Is(err, ErrBdPeerForwardLeaked) != c.leaked {
 				t.Errorf("ErrBdPeerForwardLeaked = %v, want %v", !c.leaked, c.leaked)
 			}
-			if len(notified) != 1 || notified[0] != netip.MustParseAddr("fd00::1") {
-				t.Errorf("notified %v, want fd00::1", notified)
+			if fd := netip.MustParseAddr("fd00::1"); !slices.Equal(notified, []netip.Addr{fd, fd}) {
+				t.Errorf("notified %v, want fd00::1 before and after the write", notified)
 			}
 			if c.fwd != "bad" {
 				var got HeadendEntry
