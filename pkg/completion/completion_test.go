@@ -471,3 +471,24 @@ func TestCompletionArguments(t *testing.T) {
 		})
 	}
 }
+
+// An empty array in quotes gives no word, also where the user has set
+// ksh_arrays in zsh.
+func TestTabExpandsWordsAsTheUsersShellDoes(t *testing.T) {
+	for _, sh := range testShells() {
+		sh.setup = "extras=()"
+		if sh.binary() == "zsh" {
+			sh.setup += "\ntypeset -A _comp_caller_options; _comp_caller_options=(ksharrays on)"
+		}
+		for _, line := range [][]string{
+			{testProg, "--server", "x", `"${extras[@]}"`, "sid", "de"},
+		} {
+			t.Run(sh.name+"/"+strings.Join(line, " "), func(t *testing.T) {
+				t.Parallel()
+				if got := pressTab(t, sh, line...); !slices.Equal(got, []string{"delete"}) {
+					t.Errorf("TAB on %q gave %q, want delete", line, got)
+				}
+			})
+		}
+	}
+}

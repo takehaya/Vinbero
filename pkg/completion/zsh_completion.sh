@@ -64,9 +64,10 @@ __{{prog}}_unquote() {
 # completion system and this script have locals, such as line or state, that
 # hide the user's variables of the same name, and an unset local looks like an
 # unset variable. An escaped "$" names none, and the lookup must not fail where
-# the user has set nounset.
+# the user has set nounset. With ksh_arrays ${+name} would look at the first
+# element of an array, which an empty one lacks.
 __{{prog}}_visible() {
-	setopt localoptions unset
+	setopt localoptions unset noksharrays
 	local __vinbero_completion_name
 	for __vinbero_completion_name in ${(s: :)${${${__vinbero_completion_text//\\?/ }//[^A-Za-z0-9_\$\{]/ }//\$/ \$}}; do
 		if [[ $__vinbero_completion_name != \$[A-Za-z_]* && $__vinbero_completion_name != \$\{[A-Za-z_]* ]]; then
