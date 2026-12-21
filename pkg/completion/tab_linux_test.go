@@ -375,8 +375,9 @@ func TestRealBashTabKeepsTheLastMatch(t *testing.T) {
 		if sh.name != "bash without bash-completion" {
 			continue
 		}
+		// The second TAB, after C-u, needs the match that the first one kept.
 		line := testProg + " ${BASH_REMATCH[1]} de"
-		if got := typeTab(t, sh, "[[ sid =~ ^(sid)$ ]]", line+"\t"); got != line+"lete" {
+		if got := typeTab(t, sh, "[[ sid =~ ^(sid)$ ]]", line+"\t\x15"+line+"\t"); got != line+"lete" {
 			t.Errorf("TAB in %q left %q, want %q", line, got, line+"lete")
 		}
 	}
