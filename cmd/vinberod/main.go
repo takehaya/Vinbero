@@ -229,8 +229,6 @@ func initBGPControlPlane(
 	if gracefulRestart {
 		bc.retainedSIDs = export.RetainSIDs(vin.GetMapOperations(), locatorMgr, bc.serviceSIDRecords,
 			export.NetlinkVRFResolver{}, lg.Named("bgp.export"))
-	} else {
-		bc.serviceSIDRecords.ForgetEarlierRun()
 	}
 	// Then every other installed SID's function, so no allocation hands out
 	// the address of an entry that is still installed.
@@ -335,6 +333,7 @@ func initBGPControlPlane(
 			cfg.BGP.Global.NextHop,
 			lg,
 		)
+		bc.evpnExporter.SetServiceSIDRecords(bc.serviceSIDRecords)
 		bc.evpnCoord = server.NewEvpnCoordinator(
 			bc.evpnExporter,
 			// The coordinator resolves a binding's bridge domain through the
@@ -351,6 +350,7 @@ func initBGPControlPlane(
 		)
 		bc.evpnES = bc.evpnExporter
 	}
+	reserveSavedServiceSIDs(cfg, vrfBgpMgr, locatorMgr, bc.serviceSIDRecords)
 	return bc, nil
 }
 
@@ -1047,6 +1047,7 @@ func startBGPRuntime(
 		return nil, err
 	}
 	cleanups = append(cleanups, expCleanups...)
+	finishBootServiceSIDs(bc, locatorMgr)
 	if restartSync != nil {
 		// Stopped first on shutdown, so no sweep runs while the daemon
 		// tears down: what is left is the next run's to sweep. Armed only

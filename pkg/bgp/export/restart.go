@@ -98,7 +98,7 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 		pending:        make(map[netip.Addr]retainedSID),
 		pendingOrphans: make(map[netip.Addr]retainedSID),
 	}
-	defer func() { records.keepOnly(r.kept) }()
+	defer func() { records.keepOnlyL3(r.kept) }()
 	inv, ok := sidOps.(sidInventory)
 	if !ok {
 		return r
@@ -324,6 +324,27 @@ func (r *RetainedSIDs) Pending() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.pending) + len(r.pendingOrphans)
+}
+
+// ActiveSIDs returns the earlier-run SIDs still tracked (kept, adopted, or
+// pending removal), so boot-time record pruning leaves them for the sweep.
+func (r *RetainedSIDs) ActiveSIDs() []netip.Addr {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]netip.Addr, 0, len(r.kept)+len(r.adopted)+len(r.pending))
+	for sid := range r.kept {
+		out = append(out, sid)
+	}
+	for sid := range r.adopted {
+		out = append(out, sid)
+	}
+	for sid := range r.pending {
+		out = append(out, sid)
+	}
+	return out
 }
 
 func (r *RetainedSIDs) sweepKeptLocked() int {

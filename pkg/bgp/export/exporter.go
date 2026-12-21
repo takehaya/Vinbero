@@ -460,7 +460,7 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		// Roll the End.DT4 SID back so a half-enabled VRF leaves no orphan. One
 		// the earlier run installed goes back to the retained SIDs instead
 		// (removeEndpointSID): its stale routes still need it.
-		e.removeEndpointSID(v4SID)
+		e.removeEndpointSID(v4SID, true)
 		return 0, fmt.Errorf("vrf %q: install End.DT6 SID: %w", b.VRFName, err)
 	}
 
@@ -499,6 +499,10 @@ func (e *Exporter) enableClaimedLocked(st *vrfState) {
 // release, and a withdrawal that fails for it is kept and retried
 // (pendingWithdraw): its route names a SID that may be about to go.
 func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
+	return e.disableVRF(vrfName, true)
+}
+
+func (e *Exporter) disableVRF(vrfName string, dropRecords bool) (uint32, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	st, ok := e.vrfs[vrfName]
@@ -518,13 +522,36 @@ func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 		e.deletePendingWithdrawLocked(key)
 	}
 	if st.claimed == nil {
-		e.removeEndpointSID(st.v4SID)
-		e.removeEndpointSID(st.v6SID)
+		e.removeEndpointSID(st.v4SID, dropRecords)
+		e.removeEndpointSID(st.v6SID, dropRecords)
 	}
 	delete(e.byTable, st.table)
 	delete(e.vrfs, vrfName)
 	e.logger.Info("VRF disabled for auto advertise", zap.String("vrf", vrfName))
 	return st.table, true
+}
+
+// ActiveServiceSIDs returns the End.DT4 and End.DT6 SIDs currently active for
+// built-in VRFs.
+func (e *Exporter) ActiveServiceSIDs() []netip.Addr {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]netip.Addr, 0, len(e.vrfs)*2)
+	for _, st := range e.vrfs {
+		if st.claimed != nil {
+			continue
+		}
+		if st.v4SID.IsValid() {
+			out = append(out, st.v4SID)
+		}
+		if st.v6SID.IsValid() {
+			out = append(out, st.v6SID)
+		}
+	}
+	return out
 }
 
 // forgetVRF drops a VRF's state without withdrawing its routes or removing
@@ -550,7 +577,7 @@ func (e *Exporter) Close() {
 	}
 	e.mu.Unlock()
 	for _, name := range names {
-		e.DisableVRF(name)
+		e.disableVRF(name, false)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -908,7 +935,8 @@ func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, if
 		return sid, nil
 	}
 	id := sidhold.VRF(ref, action)
-	sid, _, err := e.locators.AllocateUsableSID(locatorName, nil, usableFor(e.sidOps, bpf.OwnerBuiltin, id))
+	key := serviceSIDKey{vrf: ref.Name, action: action}
+	sid, err := allocatePreferredOrNew(e.locators, e.sidOps, e.records, key, locatorName, id)
 	if err != nil {
 		return netip.Addr{}, err
 	}
@@ -926,15 +954,16 @@ func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, if
 // removeEndpointSID deletes the Endpoint SID from sid_function_map and returns
 // its function to the locator pool. Best-effort: a delete failure is logged,
 // not propagated, so teardown of the rest of the VRF still proceeds; the
-// function is then kept, since the entry may still be installed. The caller
-// holds e.mu.
+// function is then kept, since the entry may still be installed. When
+// dropRecord is false (daemon shutdown), the persisted ServiceSIDRecords entry
+// is kept so the next start reuses the same SID. The caller holds e.mu.
 //
 // Before the sweep of a graceful restart, a SID the earlier run installed
 // goes back to the retained SIDs instead (RetainedSIDs.giveBack): the peers
 // may still hold the earlier routes naming it, and the sweep removes it.
 // This covers every way a VRF that took one is disabled: an unbind, a failed
 // enable, a re-bind.
-func (e *Exporter) removeEndpointSID(sid netip.Addr) {
+func (e *Exporter) removeEndpointSID(sid netip.Addr, dropRecord bool) {
 	if e.retained.giveBack(sid) {
 		return
 	}
@@ -950,6 +979,8 @@ func (e *Exporter) removeEndpointSID(sid netip.Addr) {
 		e.logger.Warn("delete Endpoint SID failed after the entry was removed; releasing its function",
 			zap.String("sid", sid.String()), zap.Error(err))
 	}
-	e.records.drop(sid)
+	if dropRecord {
+		e.records.drop(sid)
+	}
 	e.locators.ReleaseSID(sid)
 }

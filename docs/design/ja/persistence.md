@@ -18,8 +18,8 @@
 | L2 headend の回線 (`hl2 create`) と ESI | `state.json` | VRF table を閉じるかの判断と XDP attach より前に復元 ([L2 headend の回線](#l2-headend-の回線)) |
 | Ethernet Segment (`es create`、`es df-set` / `df-clear`) | `state.json` | 回線より前、XDP attach より前に復元 ([Ethernet Segment](#ethernet-segment)) |
 | cplane plugin の module、SID 名と割り当て | cplane store (有効時) | locator 登録より前に予約を復元。再宣言が pin した entry と同じなら entry を残して grant だけ書き、違えば作り直す |
-| auto-advertise の service SID (End.DT4 / DT6 / DT46、End.DT2U / DT2M) と広告 | binding と locator から作り直す | 起動時に exporter が割り当て直す。値は再起動の前と同じとは限らない ([locator](#locator))。`graceful_restart` では、End.DT4 / DT6 は前回の SID を、同じ VRF にだけ引き継ぐ ([auto-advertise の service SID](#auto-advertise-の-service-sid)) |
-| SID function / aux (`sid create`)、SID owner | `pin_maps` | `locator_ref` で割り当てた SID は、locator の割り当て状態 (使用中の function) が戻らない ([locator](#locator)) |
+| auto-advertise の service SID (End.DT4 / DT6 / DT2U / DT2M) と広告 | `state.json` + binding / locator | 起動時に `service_sids` に保存された SID を同じ VRF / bridge domain と locator で再利用する (`pin_maps` や `graceful_restart` の有無を問わない) ([auto-advertise の service SID](#auto-advertise-の-service-sid)) |
+| SID function / aux (`sid create`)、SID owner | `pin_maps` | 起動時および実行時の `locator create` で、pin 済み / 既存 entry の canonical な SID の function を locator の allocator で使用中に戻す ([locator](#locator)) |
 | Headend v4 / v6 (`hv4` / `hv6 create`) | `pin_maps` | BGP を有効にした起動では、BGP の applier が書いた entry を全 VRF から消す ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。`graceful_restart` では VPN の entry を残し、経路を受け直さなかった分だけを後で消す ([graceful restart](#graceful-restart)) |
 | BD peer / VLAN table / 静的 FDB (`peer`、`vt`、`fdb create`) | `pin_maps` | FDB は学習でも埋まる。BGP を有効にした起動では、BGP の applier が書いた EVPN の FDB と peer を消す。peer の index の範囲に合わない entry が残っていれば起動を拒否する ([BD peer の index](#bd-peer-の-index)) |
 | BGP で受信した経路 (headend、EVPN の FDB と peer、ES の member と DF 選出、SR Policy) | BGP | session が上がって経路を受け直すと書き直す。`graceful_restart` では VPNv4 / VPNv6 / IPv6 unicast の転送を受け直すまで続ける |
@@ -191,8 +191,8 @@ binding と同じく、state.json の rename が済んだ後に directory の fs
 - 復元は BGP の有無に関係なく、登録した順に行います。cplane plugin の SID 予約の復元と config の locator の登録の後、BGP の applier、exporter、plugin、session、RPC server の前です。予約の後なので、plugin が持つ function は locator を戻した時点で使用中になります。binding の適用と広告より前なので、auto-advertise の SID、受信した経路の encap source (`bgp.global.source_locator`)、plugin の locator 参照は、最初から戻した locator を使います
 - config が同じ名前の locator を `bgp.locators` で宣言している、または config の locator が同じ prefix を持つ場合は config を使い、保存した locator は捨てて state.json から消します。warning を 1 行出します。後で config から消しても、保存していた locator は戻りません
 - config が宣言する名前の locator を API で作る (BGP を無効にして起動したときなど)、または消す変更は、メモリには反映しますが保存しません。名前は BGP の有無に関係なく config のものです
-- 戻した locator からの割り当ては、起動の後に改めて行います。binding の auto-advertise が作る End.DT4 / DT6 / DT46 と EVPN の End.DT2U / DT2M は、exporter が起動時に割り当て直します。値は割り当ての順で決まるので、再起動の前と同じとは限りません。config の locator も同じです
-- 起動時に、locator を登録して前回の予約 (plugin の inventory、graceful restart で引き継ぐ auto-advertise の SID) を取った後、pin した map に残る entry のうち、登録した locator がその function に作る SID と address が一致するもの (argument の bit などを持つ直接の SID は除きます) の function を、すべて使用中にします。`sid create --locator-ref` で割り当てた SID の entry も `pin_maps` で残るので、再起動の後の自動の割り当て (auto-advertise の SID、別の `sid create --locator-ref` など) が同じ値を取って entry を上書きすることはありません。使用中の印は、その entry を消すとき (/128 の SID か uA の `sid delete`、plugin の残った entry の掃除、下の auto-advertise の SID の掃除) に外します。同じ address に別の entry が残っているとき、entry を消せなかったとき、掃除の前に entry が消えるか置き換わっていたときは外しません (次の起動まで使用中のままです)。/128 より短い prefix の SID (uA を除く) は、消しても次の再起動まで使用中のままです。起動の後に API で登録した locator の entry は対象外です
+- 戻した locator からの割り当てのうち、binding の auto-advertise が作る End.DT4 / DT6 と EVPN の End.DT2U / DT2M は、`state.json` の `service_sids` に記録された前回の SID を優先して再利用します ([auto-advertise の service SID](#auto-advertise-の-service-sid))。新規の VRF や bridge domain に割り当てる前に既存分の function を予約するため、起動順や追加の VRF によって既存の SID 値がずれることはありません
+- 起動時に、locator を登録して前回の予約 (plugin の inventory、graceful restart で引き継ぐ auto-advertise の SID) を取った後、pin した map に残る entry のうち、登録した locator がその function に作る SID と address が一致するもの (argument の bit などを持つ直接の SID は除きます) の function を、すべて使用中にします。`sid create --locator-ref` で割り当てた SID の entry も `pin_maps` で残るので、再起動の後の自動の割り当て (auto-advertise の SID、別の `sid create --locator-ref` など) が同じ値を取って entry を上書きすることはありません。使用中の印は、その entry を消すとき (/128 の SID か uA の `sid delete`、plugin の残った entry の掃除、下の auto-advertise の SID の掃除) に外します。同じ address に別の entry が残っているとき、entry を消せなかったとき、掃除の前に entry が消えるか置き換わっていたときは外しません (次の起動まで使用中のままです)。/128 より短い prefix の SID (uA を除く) は、消しても次の再起動まで使用中のままです。起動の後に API (`locator create`) で登録した locator でも、その時点で `sid_function_map` に存在する uA / REPLACE-CSID および canonical な SID の function を同じ critical section で使用中に取り込みます
 - 前回の auto-advertise や EVPN の exporter が作った SID で、この起動が引き継がなかったもの (graceful restart では EVPN の End.DT2U / DT2M、graceful restart を使わないときは End.DT4 / DT6 も) は、graceful restart の掃除で消します。graceful restart を使わないときは起動時に消します。entry を消せなかった SID の function は使用中のまま残します
 - locator の自動の割り当ては、空いている function を位置の順に渡します。解放した function は、位置がまだ届いていなければ位置をその先へ進め、届いていれば位置を戻さないので、自動の割り当てが auto の範囲を一周するまで渡しません。function を明示した割り当ては、解放した function もすぐに取れます。位置は保存しないので、daemon の再起動の後は範囲の先頭から始まります
 - auto-advertise の SID を消せなかったときは、その function を解放せずに使用中のまま残します (EVPN の SID と同じです)
@@ -263,22 +263,25 @@ locator、Ethernet Segment、policy の保存も、binding と同じく、state.
 
 ### auto-advertise の service SID
 
-auto-advertise の exporter が作った End.DT4 / End.DT6 の SID は、その SID を作った VRF の名前とともに `service_sids` に SID の順で保存します。SID を作ると記録を足し、SID を消すと記録も消します。graceful restart で、この SID を引き継ぐ VRF を決めるための記録です。pin した entry が持つのは VRF の device の ifindex だけで、再起動の間に VRF を消して別の VRF を作ると、別の VRF の device が同じ ifindex になることがあるためです。
+auto-advertise の exporter が作った L3 の End.DT4 / End.DT6 と EVPN の End.DT2 / End.DT2M の SID は、対象の VRF 名 (EVPN では `bd_id` と VRF 名) とともに `service_sids` に SID の順で保存します。SID を作ると記録を足し、VRF の unbind や bridge の detach など明示的な無効化で記録を消します。daemon の通常終了 (`SIGTERM` 等) では記録を残すため、次回の起動でも同じ VRF / bridge domain に同じ SID 値を再割り当てします (`pin_maps` や `graceful_restart` の有無を問いません)。
 
 ```json
 "service_sids": [
   {"sid": "fd00:1:1:10::", "vrf": "vrf-a", "behavior": "End.DT4"},
-  {"sid": "fd00:1:1:11::", "vrf": "vrf-a", "behavior": "End.DT6"}
+  {"sid": "fd00:1:1:11::", "vrf": "vrf-a", "behavior": "End.DT6"},
+  {"sid": "fd00:1:1:12::", "vrf": "evi100", "bd_id": 100, "behavior": "End.DT2"},
+  {"sid": "fd00:1:1:13::", "vrf": "evi100", "bd_id": 100, "behavior": "End.DT2M"}
 ]
 ```
 
-VRF が前回の SID を引き継ぐのは、同じ VRF のときだけです。記録の VRF の名前と behavior が一致し、その VRF の device の ifindex が entry の ifindex と一致することが条件です。
+起動時の扱いは次のとおりです。
 
-- 起動時に、記録の VRF が無いか、その VRF の device が entry と別の ifindex になっていれば、その SID をすぐに消します。その ifindex の device は、別の VRF のものか、どの VRF のものでもないためです。相手の stale の経路がその SID に送る packet は、別の VRF に decap されずに落ちます。log に `graceful restart: the VRF a service SID of the earlier run was minted for no longer has the device it decaps into; removing the SID now` を SID ごとに 1 行出します。消せなかった SID は掃除まで残しますが、どの VRF も引き継ぎません
-- `service_sids` を持たない state.json から起動したときや、記録を書けないまま daemon が止まったときは、SID に記録がありません。記録の無い SID は、どの VRF も引き継ぎません。VRF は新しい SID を作って広告し、前回の SID は掃除まで前回の device に decap し続けて、掃除で消えます。相手は新しい SID の経路で前回の経路を置き換えるので、転送は続きます。log に `graceful restart: no record names the VRF of a service SID of the earlier run` を SID ごとに 1 行出します
-- 記録の書き込みに失敗しても、SID の作成と削除はそのまま進みます。warning を出し、記録の変更はメモリに残して、次に state.json を書くときに書きます。その前に daemon が止まると、作った SID の記録は無く、消した SID の記録は残ります。残った記録の SID を別の VRF 用に作り直していても、記録の VRF が引き継ぐのは、その VRF の device が entry の ifindex のときだけです
-- `graceful_restart` を使わない起動では、前回の SID を起動時に消すので、記録もすべて消します
-- この版が知らない field を持つ記録は起動を拒否します。SID、VRF、behavior を解釈できない記録は warning を出して読み飛ばし、その SID はどの VRF も引き継ぎません
+- 通常再起動 (`graceful_restart: false`): 起動時に有効な VRF binding と bridge domain の保存済み SID を、ほかの割り当て (新規 VRF や plugin の復元) より先に locator 上で予約し、exporter がその SID で entry を作り直します。binding の `default_locator` を変えた場合や、別の固定 SID / plugin に function を取られている場合は新しい SID を採番して記録を更新します。起動後に無効になっていた VRF / bridge domain の古い記録は自動で整理します
+- `graceful_restart: true`: End.DT4 / End.DT6 は pin 済みの entry をそのまま引き継ぎます。引き継ぐのは、記録の VRF の名前と behavior が一致し、その VRF の device の ifindex が entry の ifindex と一致するときだけです。EVPN の End.DT2 / End.DT2M も保存済み SID を優先して同じ値で再作成します
+- 起動時に、記録の VRF が無いか、その VRF の device が entry と別の ifindex になっていれば (`graceful_restart: true`)、その SID をすぐに消します。その ifindex の device は、別の VRF のものか、どの VRF のものでもないためです。相手の stale の経路がその SID に送る packet は、別の VRF に decap されずに落ちます。log に `graceful restart: the VRF a service SID of the earlier run was minted for no longer has the device it decaps into; removing the SID now` を SID ごとに 1 行出します。消せなかった SID は掃除まで残しますが、どの VRF も引き継ぎません
+- `service_sids` を持たない state.json から起動したときや、記録を書けないまま daemon が止まったときは、SID に記録がありません。`graceful_restart: true` では記録の無い SID をどの VRF も引き継がず、新しい SID を作って広告し、前回の SID は掃除で消えます。log に `graceful restart: no record names the VRF of a service SID of the earlier run` を SID ごとに 1 行出します
+- 記録の書き込みに失敗しても、SID の作成と削除はそのまま進みます。warning を出し、記録の変更はメモリに残して、次に state.json を書くときに書きます
+- この版が知らない field を持つ記録は起動を拒否します。SID、VRF / `bd_id`、behavior を解釈できない記録は warning を出して読み飛ばします
 - この field を知らない版の vinberod は、field を読まずに起動し、次に state.json を書くときに消します
 
 daemon が止まっている間は、前回の program が前回の entry で転送を続けます。その間に別の VRF が同じ ifindex で作られると、起動して SID を消すまでは、その SID あての packet はその VRF に decap されます。

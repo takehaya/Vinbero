@@ -1819,3 +1819,69 @@ func TestAddLocatorAndClaim_ClaimsDoNotOutliveTheLocator(t *testing.T) {
 		t.Fatalf("re-add after the locator was deleted: %v", err)
 	}
 }
+
+func TestAddLocatorAndClaim_ClaimsPreexistingCanonicalSIDs(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	mgr := locator.NewManager()
+	s := NewSidFunctionServer(bpf.NewMapOperations(objs), nil, mgr, nil)
+
+	const (
+		classicSID = "fd00:1:1:10::/128"
+		argSID     = "fd00:1:1:11::1/128"
+		usidSID    = "fd00:aaaa:b002:c010::/128"
+	)
+	for _, prefix := range []string{classicSID, argSID, usidSID} {
+		if err := s.createOneSidFunction(&v1.SidFunction{
+			Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+			TriggerPrefix: prefix,
+		}); err != nil {
+			t.Fatalf("create %s: %v", prefix, err)
+		}
+		defer func(p string) { _ = s.deleteOneSidFunction(p) }(prefix)
+	}
+
+	classicLoc := &locator.Locator{
+		Name:              "classic1",
+		Prefix:            netip.MustParsePrefix("fd00:1:1::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 0x10,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(classicLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(classic): %v", err)
+	}
+	fn10 := uint32(0x10)
+	if _, _, err := mgr.AllocateSID("classic1", &fn10); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("canonical classic SID 0x10 not claimed: err = %v", err)
+	}
+	fn11 := uint32(0x11)
+	if _, _, err := mgr.AllocateSID("classic1", &fn11); err != nil {
+		t.Fatalf("non-canonical argument SID 0x11::1 should not be claimed: err = %v", err)
+	}
+
+	usidLoc := &locator.Locator{
+		Name:              "usid1",
+		Prefix:            netip.MustParsePrefix("fd00:aaaa:b002::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		Behavior:          locator.BehaviorUSID,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xffff,
+	}
+	if err := s.AddLocatorAndClaim(usidLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(usid): %v", err)
+	}
+	fnC010 := uint32(0xc010)
+	if _, _, err := mgr.AllocateSID("usid1", &fnC010); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("canonical uSID /128 0xc010 not claimed: err = %v", err)
+	}
+}
