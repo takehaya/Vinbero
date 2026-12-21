@@ -2961,11 +2961,8 @@ func (m *MapOperations) HasHeadendL2(ifindex uint32) (bool, error) {
 // and an entry already gone counts as removed.
 func (m *MapOperations) DeleteHeadendL2Where(match func(ifindex uint32) bool) (int, error) {
 	touched := map[uint16]struct{}{}
-	defer func() { // one devmap rebuild per BD, after the unlock below
-		for bd := range touched {
-			m.resyncBum(bd)
-		}
-	}()
+	// One devmap rebuild of every BD touched, after the unlock below.
+	defer func() { m.resyncBum(slices.Sorted(maps.Keys(touched))...) }()
 	m.headendL2Lifecycle.Lock()
 	defer m.headendL2Lifecycle.Unlock()
 	entries, err := m.ListHeadendL2()
@@ -3906,14 +3903,11 @@ func (m *MapOperations) FlushBdPeers(bdID uint16) (uint32, error) {
 	// Snapshot and delete under one critical section: a slot deleted and
 	// re-created by a concurrent writer between the two would otherwise be
 	// flushed as if it were the snapshotted peer.
-	// One devmap rebuild per BD touched, not per peer, after the lock.
+	// One devmap rebuild of every BD touched, not one per peer or per BD,
+	// after the lock.
 	touched := map[uint16]struct{}{}
 	defer m.notifyBdPeerFreed()
-	defer func() {
-		for bd := range touched {
-			m.resyncBum(bd)
-		}
-	}()
+	defer func() { m.resyncBum(slices.Sorted(maps.Keys(touched))...) }()
 	m.bdPeerLifecycle.Lock()
 	defer m.bdPeerLifecycle.Unlock()
 	var (

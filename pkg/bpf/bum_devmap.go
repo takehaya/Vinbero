@@ -1566,9 +1566,9 @@ func (m *MapOperations) bumNeighsUnknown() uint64 {
 	return s.neighsUnknown.Load()
 }
 
-// resyncBum rebuilds a BD's devmaps after a mutation. Errors are logged by
-// the sync, not returned: the authoritative maps are already written. A BD
-// whose build failed takes the tc path until the route watch, or the next
+// resyncBum rebuilds the devmaps of the BDs a mutation touched, as one
+// rebuild (SyncBDs). Errors are logged by the sync, not returned: the
+// authoritative maps are already written. A BD whose build failed takes the tc path until the route watch, or the next
 // mutation or route change, builds it again (failBDLocked).
 func (m *MapOperations) resyncBum(bdIDs ...uint16) {
 	m.bumMu.Lock()

@@ -1259,6 +1259,65 @@ func TestBumRebuildSwapsEveryDevmapBeforeKeepingNexthops(t *testing.T) {
 	}
 }
 
+// A delete of ACs in several BDs rebuilds them as one rebuild: every BD
+// loses the deleted ACs before any next hop is kept, which may wait on
+// netlink while a BD rebuilt later still sends to its deleted AC.
+func TestBumDeleteWhereRebuildsTheBDsAsOne(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumq-up")
+	a1, b1 := dummyIfindex(t, "bumq-a1"), dummyIfindex(t, "bumq-b1")
+	a2, b2 := dummyIfindex(t, "bumq-a2"), dummyIfindex(t, "bumq-b2")
+	const bd2 = bumTestBD + 1
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.mapOps.SetBumDevmapSync(s)
+	t.Cleanup(func() { h.mapOps.SetBumDevmapSync(nil) })
+	var atFirstKeep map[uint16]map[uint32]devmapVal
+	record := false
+	s.SetNeighKeeper(func(uint32, net.IP) error {
+		if record && atFirstKeep == nil {
+			atFirstKeep = map[uint16]map[uint32]devmapVal{
+				bumTestBD: devmapEntries(t, h.objs.BumFloodMap, bumTestBD),
+				bd2:       devmapEntries(t, h.objs.BumFloodMap, bd2),
+			}
+		}
+		return nil
+	})
+	src, _ := ParseIPv6("fc00::1")
+	segs, n, _ := ParseSegments([]string{"fc00::200"})
+	createFloodPeer(t, h, 0)
+	psrc, _ := ParseIPv6("fc00:1::5")
+	psegs, pn, _ := ParseSegments([]string{"fc00:100:9::1"})
+	if err := h.mapOps.CreateBdPeer(bd2, 0, &HeadendEntry{
+		Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: pn,
+		SrcAddr: psrc, Segments: psegs,
+	}, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
+		t.Fatal(err)
+	}
+	h.createHeadendL2Entry(a1, 100, src, segs, n, bumTestBD)
+	h.createHeadendL2Entry(b1, 100, src, segs, n, bumTestBD)
+	h.createHeadendL2Entry(a2, 100, src, segs, n, bd2)
+	h.createHeadendL2Entry(b2, 100, src, segs, n, bd2)
+	for bd, ac := range map[uint16]uint32{bumTestBD: b1, bd2: b2} {
+		if _, in := devmapEntries(t, h.objs.BumFloodMap, bd)[ac]; !in {
+			t.Fatalf("AC %d is not in the first devmap of BD %d", ac, bd)
+		}
+	}
+	record = true
+	if n, err := h.mapOps.DeleteHeadendL2Where(func(i uint32) bool { return i == b1 || i == b2 }); err != nil || n != 2 {
+		t.Fatalf("DeleteHeadendL2Where = %d, %v; want 2, nil", n, err)
+	}
+	if atFirstKeep == nil {
+		t.Fatal("the rebuild kept no next hop")
+	}
+	for bd, ac := range map[uint16]uint32{bumTestBD: b1, bd2: b2} {
+		if _, in := atFirstKeep[bd][ac]; in {
+			t.Errorf("BD %d still sent to AC %d when the first next hop was kept: %v", bd, ac, atFirstKeep[bd])
+		}
+	}
+}
+
 // An AC moved to another BD is taken out of its old BD's devmaps, and put
 // into the new BD's, before any next hop is kept: keeping one may wait on
 // netlink, and meanwhile the AC would get the old BD's BUM, or miss the new
