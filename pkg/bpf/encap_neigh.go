@@ -1506,7 +1506,7 @@ func (k *EncapNeighKeeper) dumpDeviceNeighbours(byDev map[neighGroup][]NeighTarg
 	var errs []error
 	for g := range byDev {
 		neighs, err := k.neigh.list(g.ifindex, g.family)
-		if err != nil {
+		if err != nil && !errors.Is(err, unix.ENODEV) { // a device gone has none
 			errs = append(errs, fmt.Errorf("list the neighbours of %d: %w", g.ifindex, err))
 			continue
 		}
@@ -1552,25 +1552,39 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 			}
 			// Flushed or no longer managed since the list: made below.
 		}
-		mine, err := k.makeManaged(t)
-		if err != nil {
-			k.warnOnce("keep "+key, "cannot keep an encapsulation next hop resolved", err,
-				zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
+		if err := k.keepLocked(key, t); err != nil {
 			errs = append(errs, err)
-			continue
 		}
-		delete(k.warned, "keep "+key)
-		if !mine {
-			delete(k.owned, key) // someone else's since the list
-			continue
-		}
-		if _, known := k.owned[key]; !known {
-			k.logger.Info("keeping an encapsulation next hop resolved",
-				zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
-		}
-		k.owned[key] = t
 	}
 	return errs
+}
+
+// keepLocked makes the entry of t managed and records whether it is the
+// keeper's. A device that went took its entries with it: nothing to keep or
+// retry, though a next hop the set keeps (a lookup that failed) may still
+// name it.
+func (k *EncapNeighKeeper) keepLocked(key string, t NeighTarget) error {
+	mine, err := k.makeManaged(t)
+	switch {
+	case errors.Is(err, unix.ENODEV):
+		delete(k.owned, key)
+		return nil
+	case err != nil:
+		k.warnOnce("keep "+key, "cannot keep an encapsulation next hop resolved", err,
+			zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
+		return err
+	}
+	delete(k.warned, "keep "+key)
+	if !mine {
+		delete(k.owned, key) // someone else's since the list
+		return nil
+	}
+	if _, known := k.owned[key]; !known {
+		k.logger.Info("keeping an encapsulation next hop resolved",
+			zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
+	}
+	k.owned[key] = t
+	return nil
 }
 
 // makeManaged makes the entry of t managed (makeNeighManaged) and reports
