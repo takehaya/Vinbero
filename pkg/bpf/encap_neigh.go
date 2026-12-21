@@ -1561,13 +1561,16 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 
 // keepLocked makes the entry of t managed and records whether it is the
 // keeper's. A device that went took its entries with it: nothing to keep or
-// retry, though a next hop the set keeps (a lookup that failed) may still
-// name it.
+// retry. A next hop the set kept on it (its destination's lookup failed) is
+// dropped from the set, as a device made later may take its index.
 func (k *EncapNeighKeeper) keepLocked(key string, t NeighTarget) error {
 	mine, err := k.makeManaged(t)
 	switch {
 	case errors.Is(err, unix.ENODEV):
 		delete(k.owned, key)
+		for d, ts := range k.dests {
+			k.dests[d] = slices.DeleteFunc(ts, func(x NeighTarget) bool { return x.key() == key })
+		}
 		return nil
 	case err != nil:
 		k.warnOnce("keep "+key, "cannot keep an encapsulation next hop resolved", err,

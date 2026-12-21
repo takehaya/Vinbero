@@ -1053,11 +1053,13 @@ func TestEncapNeighKeeperRemakesADeletedIdleNexthopOnATunnel(t *testing.T) {
 }
 
 // A next hop the set keeps on a device that went (its destination's lookup
-// fails, so it keeps what it had) is neither an error nor retried: the
-// device took its entries with it.
-func TestEncapNeighKeeperDoesNotRetryANexthopWhoseDeviceWent(t *testing.T) {
+// fails, so it keeps what it had) is neither an error nor retried, and is
+// dropped from the set: the device took its entries with it, and a device
+// made later may take its index.
+func TestEncapNeighKeeperDropsANexthopWhoseDeviceWent(t *testing.T) {
 	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
-	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	d := netip.MustParseAddr("fc00:1::1")
+	walk := []netip.Addr{d}
 	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
 	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
 	if _, err := k.Sweep(); err != nil {
@@ -1066,25 +1068,32 @@ func TestEncapNeighKeeperDoesNotRetryANexthopWhoseDeviceWent(t *testing.T) {
 	key := neighKey(2, net.ParseIP("fe80::1"))
 	delete(nt.entries, key) // device 2 went, and its entries with it
 	delete(nt.ours, key)
-	set := k.neigh.setManaged
+	set, list := k.neigh.setManaged, k.neigh.list
 	k.neigh.setManaged = func(ifindex uint32, ip net.IP, how neighMark) error {
 		if ifindex == 2 {
 			return unix.ENODEV
 		}
 		return set(ifindex, ip, how)
 	}
+	k.neigh.list = func(ifindex, family int) ([]neighEntry, error) {
+		if ifindex == 2 {
+			return nil, unix.ENODEV
+		}
+		return list(ifindex, family)
+	}
 	k.res.dumpMain = func() ([]netlink.Route, error) { return nil, unix.ENOBUFS } // the destination keeps fe80::1
-	k.setFlag(false, true)
-	if err := k.pass(); err != nil && !errors.Is(err, unix.ENOBUFS) {
-		t.Fatalf("pass: %v", err)
+	k.setFlag(true, false)
+	if err := k.pass(); !errors.Is(err, unix.ENOBUFS) || errors.Is(err, unix.ENODEV) {
+		t.Fatalf("pass: %v, want only the failed lookup", err)
 	}
-	if ts := k.dests[netip.MustParseAddr("fc00:1::1")]; len(ts) != 1 || ts[0].key() != key {
-		t.Fatalf("next hops %v, want %s kept", ts, key)
+	if ts := k.dests[d]; slices.ContainsFunc(ts, func(x NeighTarget) bool { return x.key() == key }) {
+		t.Errorf("next hops %v: %s, on a device that went, is still in the set", ts, key)
 	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3)}
 	k.res.dumpMain = func() ([]netlink.Route, error) { return main, nil }
-	k.setFlag(false, true)
-	if err := k.pass(); err != nil {
-		t.Fatalf("pass: %v, want no error for a device that went", err)
+	k.setFlag(true, false)
+	if err := k.retryPass(); err != nil {
+		t.Fatalf("retryPass: %v", err)
 	}
 	if k.recheck {
 		t.Error("a retry is pending for a next hop whose device went")
