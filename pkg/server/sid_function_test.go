@@ -1918,3 +1918,65 @@ func TestAddLocatorAndClaim_ClaimsPreexistingCanonicalSIDs(t *testing.T) {
 		t.Fatalf("DeleteLocatorGuarded(short1, false) wedged by /64 END claim: %v", err)
 	}
 }
+
+func TestAddLocatorAndClaim_NestedNonCanonicalDoesNotStealCanonicalOwner(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	mgr := locator.NewManager()
+	s := NewSidFunctionServer(bpf.NewMapOperations(objs), nil, mgr, nil)
+
+	// More-specific /56 locator (function_len=8, bits 56..63) cannot canonically
+	// reproduce fd00:3:3:1:200::/128 (non-zero bits 64..71 in its argument space).
+	subLoc := &locator.Locator{
+		Name:              "sub56",
+		Prefix:            netip.MustParsePrefix("fd00:3:3:0100::/56"),
+		BlockLen:          40,
+		NodeLen:           16,
+		FunctionLen:       8,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfe,
+	}
+	if err := s.AddLocatorAndClaim(subLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(sub56): %v", err)
+	}
+
+	const sidPrefix = "fd00:3:3:0100:0200::/128"
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+		TriggerPrefix: sidPrefix,
+	}); err != nil {
+		t.Fatalf("create %s: %v", sidPrefix, err)
+	}
+
+	// Enclosing /48 locator (function_len=24, bits 48..71) CAN canonically
+	// reproduce sidPrefix (fn = 0x010002), so it must bind (not merely Occupy) it.
+	parentLoc := &locator.Locator{
+		Name:              "parent48",
+		Prefix:            netip.MustParsePrefix("fd00:3:3::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       24,
+		ArgumentLen:       56,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfffffe,
+	}
+	if err := s.AddLocatorAndClaim(parentLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(parent48): %v", err)
+	}
+	fn := uint32(0x010002)
+	if _, _, err := mgr.AllocateSID("parent48", &fn); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("expected parent48 fn 0x%x in use before delete, got %v", fn, err)
+	}
+	if err := s.deleteOneSidFunction(sidPrefix); err != nil {
+		t.Fatalf("delete %s: %v", sidPrefix, err)
+	}
+	if _, _, err := mgr.AllocateSID("parent48", &fn); err != nil {
+		t.Fatalf("parent48 fn 0x%x not released after deleting SID: %v", fn, err)
+	}
+}

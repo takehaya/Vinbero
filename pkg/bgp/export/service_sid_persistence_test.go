@@ -332,6 +332,55 @@ func TestUnwindPreservesServiceSIDRecords(t *testing.T) {
 	}
 }
 
+func TestRetainSIDsPreservesL3RecordsAbsentFromMap(t *testing.T) {
+	locs := locator.NewManager()
+	addClassicLocator(t, locs, "LOC1", "fd00:1:1::/48")
+	savedDT4 := netip.MustParseAddr("fd00:1:1:10::")
+	savedDT6 := netip.MustParseAddr("fd00:1:1:11::")
+	store := &memSIDStore{recs: []ServiceSIDRecord{
+		{SID: savedDT4, VRF: "vrf-b", Action: endpointActionDT4},
+		{SID: savedDT6, VRF: "vrf-b", Action: endpointActionDT6},
+	}}
+	recs := NewServiceSIDRecords(store, zap.NewNop())
+
+	// Pinned maps exist but contain no earlier L3 SIDs (e.g. normal stop with
+	// pin_maps: true followed by enabling graceful_restart: true).
+	emptyInv := &inventorySidOps{
+		fakeSidOps: &fakeSidOps{},
+		entries:    map[string]*bpf.SidFunctionEntry{},
+		owners:     map[string]bpf.OwnerTag{},
+		aux:        map[uint32]*bpf.SidAuxEntry{},
+	}
+	_ = RetainSIDs(emptyInv, locs, recs, mapResolver{"vrf-b": 10}, zap.NewNop())
+	if len(store.recs) != 2 {
+		t.Fatalf("RetainSIDs wiped L3 records absent from map: got %+v", store.recs)
+	}
+
+	recs.ReserveTargets(locs, []ServiceSIDTarget{
+		{VRF: "vrf-a", Action: endpointActionDT4, LocatorName: "LOC1"},
+		{VRF: "vrf-a", Action: endpointActionDT6, LocatorName: "LOC1"},
+		{VRF: "vrf-b", Action: endpointActionDT4, LocatorName: "LOC1"},
+		{VRF: "vrf-b", Action: endpointActionDT6, LocatorName: "LOC1"},
+	})
+	res := &multiVRFResolver{vrfs: map[string]resolvedVRF{
+		"vrf-a": {ifindex: 11, table: 101},
+		"vrf-b": {ifindex: 10, table: 100},
+	}}
+	sidOps := &fakeSidOps{}
+	exp := New(&fakeAdvertiser{}, sidOps, locs, vrfbgp.NewManager(), res, "2001:db8:ff::1", UnderlayConfig{}, zap.NewNop())
+	exp.SetServiceSIDRecords(recs)
+	if _, err := exp.EnableVRF(makeL3Binding("vrf-a", "65000:1", "LOC1")); err != nil {
+		t.Fatalf("EnableVRF(vrf-a): %v", err)
+	}
+	if _, err := exp.EnableVRF(makeL3Binding("vrf-b", "65000:2", "LOC1")); err != nil {
+		t.Fatalf("EnableVRF(vrf-b): %v", err)
+	}
+	vrfBSIDs := []string{sidOps.created[2].prefix, sidOps.created[3].prefix}
+	if !slices.Contains(vrfBSIDs, savedDT4.String()+"/128") || !slices.Contains(vrfBSIDs, savedDT6.String()+"/128") {
+		t.Fatalf("vrf-b did not reuse saved SIDs: got %v want %s and %s", vrfBSIDs, savedDT4, savedDT6)
+	}
+}
+
 type resolvedVRF struct {
 	ifindex uint32
 	table   uint32

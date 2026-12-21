@@ -2123,7 +2123,27 @@ func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, p netip.Pre
 		return fn, false, true
 	}
 	_, hasBinding := s.locatorMgr.BindingOf(sid)
-	owner, found := s.locatorMgr.FindByContaining(sid)
+	owner, found := s.longestCanonicalLocator(sid)
 	bindOwner := !hasBinding && (!found || owner.Name == loc.Name)
 	return fn, bindOwner, true
+}
+
+func (s *SidFunctionServer) longestCanonicalLocator(sid netip.Addr) (locator.Locator, bool) {
+	var best locator.Locator
+	found := false
+	for _, cand := range s.locatorMgr.List() {
+		fn, ok, err := cand.ParseSID(sid)
+		if err != nil || !ok {
+			continue
+		}
+		built, err := cand.BuildSID(fn)
+		if err != nil || built != sid {
+			continue
+		}
+		if !found || cand.Prefix.Bits() > best.Prefix.Bits() {
+			best = cand
+			found = true
+		}
+	}
+	return best, found
 }

@@ -156,20 +156,15 @@ func (r *ServiceSIDRecords) drop(sid netip.Addr) {
 	r.saveLocked()
 }
 
-func (r *ServiceSIDRecords) keepOnlyL3(keep map[netip.Addr]retainedSID) {
-	if r == nil {
+func (r *ServiceSIDRecords) dropAll(sids map[netip.Addr]struct{}) {
+	if r == nil || len(sids) == 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := len(r.recs)
-	for sid, rec := range r.recs {
-		if isL2ServiceAction(rec.Action) {
-			continue
-		}
-		if _, ok := keep[sid]; !ok {
-			delete(r.recs, sid)
-		}
+	for sid := range sids {
+		delete(r.recs, sid)
 	}
 	if len(r.recs) != n {
 		r.saveLocked()

@@ -98,7 +98,6 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 		pending:        make(map[netip.Addr]retainedSID),
 		pendingOrphans: make(map[netip.Addr]retainedSID),
 	}
-	defer func() { records.keepOnlyL3(r.kept) }()
 	inv, ok := sidOps.(sidInventory)
 	if !ok {
 		return r
@@ -109,12 +108,14 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 		logger.Error("graceful restart: list the service SIDs an earlier run installed; new ones are minted", zap.Error(err))
 		return r
 	}
+	dropped := make(map[netip.Addr]struct{})
 	for prefix, entry := range entries {
 		if entry.Action != endpointActionDT4 && entry.Action != endpointActionDT6 {
 			continue
 		}
-		r.retain(inv, prefix, entry)
+		r.retain(inv, prefix, entry, dropped)
 	}
+	records.dropAll(dropped)
 	logger.Info("graceful restart: keeping the service SIDs of the earlier run",
 		zap.Int("sids", len(r.kept)), zap.Int("unreserved", len(r.orphans)))
 	return r
@@ -123,7 +124,7 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 // retain records one earlier-run SID: kept when its function could be
 // reserved, an orphan otherwise. A SID that is not the exporter's (another
 // owner, not a /128) is skipped.
-func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFunctionEntry) {
+func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFunctionEntry, dropped map[netip.Addr]struct{}) {
 	sid, ok := exporterSID(inv, prefix)
 	if !ok {
 		return
@@ -133,11 +134,13 @@ func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFun
 		r.logger.Warn("graceful restart: service SID of an earlier run cannot be taken back; it is removed at the sweep",
 			zap.String("sid", prefix), zap.Error(err))
 		r.orphans[sid] = retainedSID{action: entry.Action, auxIndex: entry.AuxIndex}
+		dropped[sid] = struct{}{}
 		return
 	}
 	rs.vrf = r.recordedVRF(sid, rs.action)
 	if rs.vrf != "" && !r.vrfHoldsDevice(sid, rs) {
 		if r.removeNow(sid) {
+			dropped[sid] = struct{}{}
 			return
 		}
 		rs.vrf = "" // still installed: kept for the sweep, taken back by none
