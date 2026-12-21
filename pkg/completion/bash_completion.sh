@@ -12,8 +12,11 @@
 # The variables of the script all have the prefix __vinbero_completion_, so
 # that none of them hides a variable of the user that a word uses, or fails
 # where the user has made one of that name read-only, unless the user's
-# variable has that prefix too. The one exception is cur, which bash-completion
-# reads when it completes the name of a variable.
+# variable has that prefix too. The exceptions are cur, which bash-completion
+# reads when it completes the name of a variable, and cur, prev, words and
+# cword, which bash-completion 2.12 and later set when they complete the file
+# name of a redirection. Where one of these is read-only, bash completes that
+# file name itself.
 
 # __{{prog}}_split sets __vinbero_completion_words to the words of the line up
 # to the cursor, the last of them being the word under the cursor, and leaves
@@ -453,7 +456,7 @@ __{{prog}}_variables() {
 # helper leaves out "." and "..". Elsewhere bash completes it.
 __{{prog}}_redirection() {
     declare -F _comp_initialize >/dev/null || return 1
-    local cur prev words cword comp_args 2>/dev/null || return 1
+    local cur prev words cword 2>/dev/null || return 1
     _comp_initialize -n "=:" 2>/dev/null
 }
 

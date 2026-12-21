@@ -307,10 +307,14 @@ func TestRealBashTabCompletesARedirectionWithThePackage(t *testing.T) {
 			continue
 		}
 		setup := `declare -F _comp_initialize >/dev/null || : >"$HOME/skip"` + "\ntouch .hidden"
-		for _, keys := range []string{p + " sid > .", p + " sid 2>."} {
-			t.Run(keys, func(t *testing.T) {
-				if got, want := typeTab(t, sh, setup, keys+"\t"), keys+"hidden"; got != want {
-					t.Errorf("TAB in %q left %q, want %q", keys, got, want)
+		for _, tc := range []struct{ setup, keys string }{
+			{"", p + " sid > ."},
+			{"", p + " sid 2>."},
+			{"readonly comp_args=1", p + " sid > ."},
+		} {
+			t.Run(tc.setup+tc.keys, func(t *testing.T) {
+				if got, want := typeTab(t, sh, setup+"\n"+tc.setup, tc.keys+"\t"), tc.keys+"hidden"; got != want {
+					t.Errorf("TAB in %q left %q, want %q", tc.keys, got, want)
 				}
 			})
 		}
