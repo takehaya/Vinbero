@@ -42,13 +42,16 @@ func tailCallMapsFor(mapType string) ([]string, error) {
 // sharedPickHint is what an error about a tail call into a vinbero PROG_ARRAY
 // of the other kind adds. The check follows a constant that a function shared
 // by programs picks the array by, but not one stored in a stack variable of
-// fewer than 8 bytes, nor two constants that meet where paths join.
+// fewer than 8 bytes or by another function into its caller's stack, one
+// combined with a number not known, nor two constants that meet where paths
+// join.
 func sharedPickHint(foreign []string) string {
 	if !slices.ContainsFunc(foreign, func(name string) bool { return slices.Contains(ValidTailCallMaps, name) }) {
 		return ""
 	}
 	return "; if a function that programs share picks the array by an argument, give it the same " +
-		"constant on every path of one program, and do not keep it in a variable of fewer than 8 bytes (plugin-sdk.md)"
+		"constant on every path of one program as the argument itself, not kept in a variable of fewer than 8 bytes, "+
+		"set through a pointer by another function or combined with another value (plugin-sdk.md)"
 }
 
 // checkOneTailCallKind refuses a program that no slot accepts, because it
