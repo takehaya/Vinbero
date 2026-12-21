@@ -952,6 +952,42 @@ func TestEncapNeighKeeperWaitsAgainForANewDestination(t *testing.T) {
 	}
 }
 
+// A sweep that takes a queued destination new to the set starts the waits
+// again even when its walk no longer finds it: it may have used any next hop
+// between its write and its removal.
+func TestEncapNeighKeeperWaitsAgainForADestinationASweepTook(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	clock := time.Unix(1000, 0)
+	k.now = func() time.Time { return clock }
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2), route("fc00:2::/32", "fe80::1", 2)}
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	clock = clock.Add(encapNeighReleaseGrace)
+	k.Notify([]netip.Addr{netip.MustParseAddr("fc00:2::1")}) // written, and removed before the sweep
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(nt.dels) != 0 {
+		t.Errorf("released %v in the sweep that took a destination that used it", nt.dels)
+	}
+	clock = clock.Add(encapNeighReleaseGrace)
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if !slices.Equal(nt.dels, []string{neighKey(2, net.ParseIP("fe80::1"))}) {
+		t.Errorf("released %v after another wait, want fe80::1", nt.dels)
+	}
+}
+
 // The main table index picks the longest prefix and, among equal prefixes,
 // the lowest metric. A reject route and a nexthop-object route have no next
 // hop; the latter is warned about once, however many passes see it, and a

@@ -1180,6 +1180,15 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 		// walk, which it may have missed, and keep the rest.
 		maps.Copy(seen, ev.pending)
 	}
+	for d := range ev.pending {
+		if _, known := k.dests[d]; !known {
+			// Written before the walk and gone by it, it may have used any
+			// next hop meanwhile: the waits start again, as for a new
+			// destination that a pass resolves (resolveLocked).
+			clear(k.idleSince)
+			break
+		}
+	}
 	list := make([]netip.Addr, 0, len(seen))
 	for d := range seen {
 		list = append(list, d)
