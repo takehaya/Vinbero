@@ -153,6 +153,10 @@ func TestRealTabCompletes(t *testing.T) {
 			{"open double quote", "", p + ` sid "de` + "\t", p + ` sid "delete"`},
 			{"open single quote", "", p + ` sid 'de` + "\t", p + ` sid 'delete'`},
 			{"trailing backslash", "", p + ` sid de\` + "\t", p + " sid delete"},
+			// After --tri the program offers --trigger-prefix, which does not
+			// start with pro, as vinbero offers --program after --prog.
+			{"file name where no candidate matches", "touch probe.o", p + " sid delete --tri pro --vrf x" + left(8) + "\t",
+				p + " sid delete --tri probe.o --vrf x"},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {

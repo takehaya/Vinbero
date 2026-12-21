@@ -171,13 +171,14 @@ _{{prog}}() {
 	fi
 	__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "$PREFIX" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
 
-	if [[ "${__vinbero_completion_opts[1]}" != "" ]]; then
-		_describe 'values' __vinbero_completion_opts
+	# Where no candidate starts with the word, a file name may, as in
+	# --prog pro before another flag.
+	if [[ "${__vinbero_completion_opts[1]}" != "" ]] && _describe 'values' __vinbero_completion_opts; then
+		return 0
 	elif __{{prog}}_unsafe_path "${words[CURRENT]}"; then
 		return 1
-	else
-		_files
 	fi
+	_files
 }
 
 # Don't run the completion function when being source-ed or eval-ed.
