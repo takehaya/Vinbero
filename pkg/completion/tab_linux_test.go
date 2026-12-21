@@ -127,8 +127,8 @@ func TestRealTabCompletes(t *testing.T) {
 			// The words after the cursor must not reach the program.
 			{"cursor before --help", "", p + " sid de --help" + left(7) + "\t", p + " sid delete --help"},
 			{"array", "list=(--server x)", p + ` "${list[@]}" sid de` + "\t", p + ` "${list[@]}" sid delete`},
-			// bash takes a negative subscript from 4.3.
-			{"negative subscript", `parts=(a sid); [[ -z ${BASH_VERSION-} ]] || ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403)) || : >"$HOME/skip"`,
+			// bash takes a negative subscript from 4.2.
+			{"negative subscript", `parts=(a sid); [[ -z ${BASH_VERSION-} ]] || ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 402)) || : >"$HOME/skip"`,
 				p + " ${parts[-1]} de\t", p + " ${parts[-1]} delete"},
 			{"value with colons", "", p + " --server=http://[::1]:80 sid de\t", p + " --server=http://[::1]:80 sid delete"},
 			{"quoted value with a colon", "", p + ` --server "a b":c sid de` + "\t", p + ` --server "a b":c sid delete`},
