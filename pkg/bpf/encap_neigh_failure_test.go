@@ -66,7 +66,8 @@ func TestEncapNeighKeeperKeepsNexthopsOfAFailedLookup(t *testing.T) {
 
 // A failed dump of the main table does not stop the rule lookups: a new
 // destination still gets the next hop its rule lookup finds. A dump that
-// left out a route it could not decode is used as it is, and is no failure.
+// left out a route it could not decode is used, and is no failure
+// (TestEncapNeighKeeperKeepsNexthopsWhileARouteIsLeftOut).
 func TestEncapNeighKeeperResolvesWithoutTheMainTable(t *testing.T) {
 	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
 	walk := []netip.Addr{}
@@ -102,6 +103,36 @@ func TestEncapNeighKeeperResolvesWithoutTheMainTable(t *testing.T) {
 	}
 	if want := neighKey(2, net.ParseIP("fe80::1")); !slices.Contains(nt.sets, want) {
 		t.Errorf("managed %v, want the main table's %s from a dump that left out one route", nt.sets, want)
+	}
+}
+
+// A main-table dump that left out a route it could not decode even without
+// its encapsulation may lack a destination's longest match: what the other
+// routes give is added to what the destination had, and nothing is given
+// back while such a route stays, with no retry, as for a route whose next
+// hops cannot be read.
+func TestEncapNeighKeeperKeepsNexthopsWhileARouteIsLeftOut(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/48", "fe80::1", 2), route("fc00::/16", "fe80::9", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	k.res.dumpMain = func() ([]netlink.Route, error) { // the /48 cannot be decoded
+		return main[1:], &netlinksub.RoutesUndecodedError{LeftOut: 1, Err: errors.New("invalid SEG6 encap")}
+	}
+	for range 2 {
+		if _, err := k.Sweep(); err != nil {
+			t.Fatalf("a sweep with a route left out failed: %v", err)
+		}
+	}
+	gw := neighKey(2, net.ParseIP("fe80::1"))
+	if len(nt.dels) != 0 || !nt.ours[gw] {
+		t.Errorf("released %v with the route that uses %s left out of the dump", nt.dels, gw)
+	}
+	if k.usersKnownLocked() {
+		t.Error("every user counts as known while a route is left out of the dump")
 	}
 }
 

@@ -415,6 +415,11 @@ type resolution struct {
 	// the routes' encapsulations (netlinksub.RoutesUndecodedError), which a
 	// next hop does not need.
 	undecoded error
+	// leftOut are the destinations of a resolution whose main-table dump left
+	// out routes it could not decode even so: one may be a destination's
+	// longest match. Like unreadable ones, they keep what they had and hold
+	// releases back, with no retry: the route stays as it is.
+	leftOut map[netip.Addr]struct{}
 }
 
 // resolve returns the next hops of each destination. A failed lookup is in
@@ -435,6 +440,9 @@ func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
 	case err == nil:
 	case errors.As(err, &undecoded) && !errors.Is(err, netlink.ErrDumpInterrupted):
 		res.undecoded = err
+		if undecoded.LeftOut > 0 {
+			res.leftOut = addrSet(dsts)
+		}
 	default:
 		errs = append(errs, fmt.Errorf("dump the main table: %w", err))
 		for _, d := range dsts {
@@ -475,6 +483,15 @@ func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
 		res.targets[d] = targets
 	}
 	return res, errors.Join(errs...)
+}
+
+// addrSet is the set of addrs.
+func addrSet(addrs []netip.Addr) map[netip.Addr]struct{} {
+	set := make(map[netip.Addr]struct{}, len(addrs))
+	for _, a := range addrs {
+		set[a] = struct{}{}
+	}
+	return set
 }
 
 // withKept adds to ts the next hops in kept it does not hold.
@@ -1415,7 +1432,8 @@ func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace, whole bool,
 		// until a complete resolution.
 		_, partial := res.partial[d]
 		_, unreadable := res.unreadable[d]
-		if partial || unreadable {
+		_, leftOut := res.leftOut[d]
+		if partial || unreadable || leftOut {
 			ts = withKept(ts, k.dests[d])
 			k.unresolved[d] = partial
 		} else {
