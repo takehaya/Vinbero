@@ -253,6 +253,9 @@ func TestNewHandler_ServesPrometheusAndProcessMetrics(t *testing.T) {
 	}
 }
 
+// BenchmarkMetricsScrape measures Prometheus collector and HTTP exposition
+// overhead (kernel BPF map traversal over 8192 entries is benchmarked in
+// pkg/bpf.BenchmarkReadMapUsage8192).
 func BenchmarkMetricsScrape(b *testing.B) {
 	src := fullTestSources()
 	dp := src.Dataplane.(*fakeDataplane)
