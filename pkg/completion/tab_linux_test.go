@@ -119,8 +119,9 @@ func TestRealTabCompletes(t *testing.T) {
 			{"quoted subcommand", "", p + ` "sid" de` + "\t", p + ` "sid" delete`},
 			{"subcommand in a variable", "sub=sid", p + ` $sub de` + "\t", p + ` $sub delete`},
 			{"quoted subcommand before a flag", "", p + ` sid "delete" --tri` + "\t", p + ` sid "delete" --trigger-prefix`},
-			{"cursor before an argument", "", p + " sid delete --tri fc00::1/128" + left(12) + "\t",
-				p + " sid delete --trigger-prefix fc00::1/128"},
+			// The word under the cursor is not the last one.
+			{"cursor before an argument", "", p + " sid delete --tri fc00::1/128 --vrf" + left(18) + "\t",
+				p + " sid delete --trigger-prefix fc00::1/128 --vrf"},
 			{"cursor before a flag", "", p + " sid delete --v fc00::1/128 --trigger-prefix" + left(29) + "\t",
 				p + " sid delete --vrf fc00::1/128 --trigger-prefix"},
 			// The words after the cursor must not reach the program.
