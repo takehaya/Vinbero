@@ -262,6 +262,9 @@ func TestRealZshTabCompletes(t *testing.T) {
 		}
 		for _, tc := range []struct{ name, setup, keys, want string }{
 			{"cursor in a flag", "setopt complete_in_word", p + " sid delete --tr-prefix x --help" + left(16) + "\t", p + " sid delete --trigger-prefix x --help"},
+			// The program offers --trigger-prefix for --tri, which does not fit ".o".
+			{"file name with the cursor in it", "setopt complete_in_word; touch -- --trigger.o", p + " sid delete --vrf --tri.o" + left(2) + "\t",
+				p + " sid delete --vrf --trigger.o"},
 			{"braces with ignore_braces", `setopt ignore_braces; mkdir 'a{b,c}' && ln -s "$HOME/bin/` + p + `" 'a{b,c}/'`,
 				"./a{b,c}/" + p + " sid de\t", "./a{b,c}/" + p + " sid delete"},
 			{"script loaded with sh_glob", "unfunction _" + p + "; setopt sh_glob; eval \"$COMPLETION_TEST_SCRIPT\"", p + " sid de\t", p + " sid delete"},

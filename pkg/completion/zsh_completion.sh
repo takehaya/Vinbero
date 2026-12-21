@@ -178,13 +178,18 @@ _{{prog}}() {
 	fi
 	__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "$PREFIX" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
 
+	# With complete_in_word and the cursor inside a word, the program gets only
+	# the text before the cursor, as --tri of --tri.o, and its candidates may
+	# not fit the text after it. A file name may, as it did where the whole word
+	# reached the program and it had none.
 	if [[ "${__vinbero_completion_opts[1]}" != "" ]]; then
-		_describe 'values' __vinbero_completion_opts
-	elif __{{prog}}_unsafe_path "${words[CURRENT]}"; then
-		return 1
-	else
-		_files
+		_describe 'values' __vinbero_completion_opts && return 0
+		[[ -n $SUFFIX ]] || return 1
 	fi
+	if __{{prog}}_unsafe_path "${words[CURRENT]}"; then
+		return 1
+	fi
+	_files
 }
 
 # Don't run the completion function when being source-ed or eval-ed.
