@@ -188,6 +188,10 @@ func TestRealBashTabCompletes(t *testing.T) {
 			// quote only the text after it.
 			{"cursor in closed quotes", "", p + ` sid "de"` + left(1) + "\t", p + ` sid "delete"`},
 			{"open quote in a flag", "", p + ` --"ser` + "\t", p + ` --"server"`},
+			// After an open single quote bash evaluates nothing where the
+			// directory exists as it is, as the current one does.
+			{"file name without a directory after an open quote", "touch '${a-b}-unique-name'", p + ` sid '${a-b}-uni` + "\t", p + ` sid '${a-b}-unique-name'`},
+			{"file name with a backslash after an open quote", `mkdir '${a-b}'; touch '${a-b}/un\ique-name'`, p + ` sid '${a-b}/un\i` + "\t", p + ` sid '${a-b}/un\ique-name'`},
 			// readline takes a backslash in single quotes for itself, also in
 			// $'...', so it sees no open quote here and replaces 'de.
 			{"open quote after ANSI-C quotes", "", p + ` --server $'it\'s' sid 'de` + "\t", p + ` --server $'it\'s' sid delete`},

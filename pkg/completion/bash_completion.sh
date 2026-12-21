@@ -194,14 +194,16 @@ __vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*
 __vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))|^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*'\''[^'\'']*\$(\[|\(\(|\{[A-Za-z0-9_]*(\[([^]0-9@*]|[0-9@*]+([^]0-9]|\][^}]))|[^][A-Za-z0-9_}][^}]*\}))[^'\'']*$|^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*\$'\''([^'\''\\]|\\.)*\$(\[|\(\(|\{[A-Za-z0-9_]*(\[([^]0-9@*]|[0-9@*]+([^]0-9]|\][^}]))|[^][A-Za-z0-9_}][^}]*\}))([^'\''\\]|\\.)*\\?$'
 
 # __{{prog}}_literal_dir reports whether the word $1 ends in an open single
-# quote, and the directory of the text after that quote exists as it is. bash
-# completes that text alone, and then evaluates nothing. Before the quote may
+# quote, and the directory of the text after that quote exists as it is: the
+# current one where that text has no "/". bash completes that text alone, and
+# then evaluates nothing, also with a backslash in it. Before the quote may
 # stand plain text, backslash escapes, $name and ${name}, and closed quotes
 # without a backslash: $'...', and "..." with no "$" other than in $name and
 # ${name}, and no backtick.
 __{{prog}}_literal_dir() {
     local __vinbero_completion_open=${1##*"'"}
-    [[ $__vinbero_completion_open == */* && $__vinbero_completion_open != *\\* ]] || return 1
+    [[ $1 == *"'"* ]] || return 1
+    [[ $__vinbero_completion_open == */* ]] || __vinbero_completion_open=./$__vinbero_completion_open
     __{{prog}}_matches "${1%"'"*}" '^([^'\''"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|'\''[^'\'']*'\''|\$'\''[^'\''\\]*'\''|"([^"\\$`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*")*\$?$' &&
         [[ -d ${__vinbero_completion_open%/*} ]]
 }
