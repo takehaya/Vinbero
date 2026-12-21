@@ -172,10 +172,10 @@ _{{prog}}() {
 	fi
 	__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "$PREFIX" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
 
-	# A flag never matches a word without a "-" at its start, as where the
+	# A flag never matches a word that has begun without a "-", as where the
 	# program offers --program after --prog. Without other candidates a file
 	# name may.
-	if [[ $PREFIX != -* ]]; then
+	if [[ -n $PREFIX && $PREFIX != -* ]]; then
 		__vinbero_completion_opts=("${(@)__vinbero_completion_opts:#-*}")
 	fi
 	if [[ "${__vinbero_completion_opts[1]}" != "" ]]; then

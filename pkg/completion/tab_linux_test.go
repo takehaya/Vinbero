@@ -160,6 +160,8 @@ func TestRealTabCompletes(t *testing.T) {
 			{"trailing backslash", "", p + ` sid de\` + "\t", p + " sid delete"},
 			// After --tri the program offers --trigger-prefix, which does not
 			// start with pro, as vinbero offers --program after --prog.
+			// After a partial flag the program offers the flags it may be.
+			{"flag at an empty word after a partial flag", "", p + " sid delete --tri \t", p + " sid delete --tri --trigger-prefix"},
 			{"file name where no candidate matches", "touch probe.o", p + " sid delete --tri pro --vrf x" + left(8) + "\t",
 				p + " sid delete --tri probe.o --vrf x"},
 		} {
